@@ -822,10 +822,16 @@ test('日报专项修复边界：永续停止与单所停滞不误报 all_live�
   assert.equal(disabledDex.facts.sources.find(s => s.id === 'dex')?.status, 'disabled');
   assert.equal(dex503Col.facts.sources.find(s => s.id === 'dex')?.status, 'unavailable');
   assert.equal(dex404Col.facts.sources.find(s => s.id === 'dex')?.status, 'ok');
-  for (const [status, body] of [[503, null], [200, null], [200, { live: 'invalid' }], [404, null]] as const) {
+  for (const body of [{ live: { positions: [] } }, { scalp: { positions: [] } }, { arb: { candidates: [] } },
+    { arb: { summary: { openPositions: 0 }, candidateCount: 0 } }]) {
+    const report = await collectDailyReportContext(makeBase({ dexForward: async () => ({ status: 200, body }) }), readOptions);
+    assert.equal(report.facts.sources.find(s => s.id === 'dex')?.status, 'ok');
+  }
+  for (const [status, body] of [[503, null], [200, null], [200, { live: 'invalid' }], [200, { live: {} }],
+    [200, { state: { error: 'reader down' } }], [404, null], [404, {}]] as const) {
     const paths: string[] = [];
     const report = await collectDailyReportContext(makeBase({
-      dexForward: async req => { paths.push(req.path); return { status, body }; },
+      dexForward: async req => { paths.push(req.path); return { status: req.path === 'report-summary' ? status : 200, body }; },
     }), readOptions);
     assert.equal(paths.length, status === 404 ? 5 : 1);
     assert.equal(report.facts.sources.find(s => s.id === 'dex')?.status, 'unavailable');

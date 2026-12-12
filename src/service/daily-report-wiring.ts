@@ -791,15 +791,22 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
         }
       };
       const fast = await read('report-summary');
+      // 真实的空列表是有效读数。空对象和错误封装不能被投影器转换成正常的零仓。
+      const project = (state: unknown, live: unknown, scalp: unknown, arb: unknown) => {
+        const result = {
+          state: isObj(state) && Array.isArray(state.rows) ? projectDexState(state) : null,
+          live: isObj(live) && Array.isArray(live.positions) ? projectDexLive(live) : null,
+          scalp: isObj(scalp) && Array.isArray(scalp.positions) ? projectDexScalp(scalp) : null,
+          arb: isObj(arb) && (Array.isArray(arb.candidates)
+            || (isObj(arb.summary) && Number.isFinite(arb.summary.openPositions) && Number.isFinite(arb.candidateCount)))
+            ? projectDexArb(arb) : null,
+        };
+        if (!Object.values(result).some(Boolean)) throw new Error('DEX 摘要缺少有效数据');
+        return result;
+      };
       if (fast && fast.status === 200 && isObj(fast.body)) {
         const body = fast.body;
-        if (![body.state, body.live, body.scalp, body.arb].some(isObj)) throw new Error('DEX 摘要缺少有效数据');
-        return {
-          state: projectDexState(body.state),
-          live: projectDexLive(body.live),
-          scalp: projectDexScalp(body.scalp),
-          arb: projectDexArb(body.arb),
-        };
+        return project(body.state, body.live, body.scalp, body.arb);
       }
       // Backward compatibility when executor talks to an older DEX process without GET report-summary (404).
       // If fast failed (null / timeout / 5xx), do not fall through to 4 heavier IPC calls.
@@ -814,13 +821,7 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
         readOk('scalp'),
         readOk('arb'),
       ]);
-      if (![stateRaw, liveRaw, scalpRaw, arbRaw].some(isObj)) throw new Error('DEX 旧版接口均不可用');
-      return {
-        state: projectDexState(stateRaw),
-        live: projectDexLive(liveRaw),
-        scalp: projectDexScalp(scalpRaw),
-        arb: projectDexArb(arbRaw),
-      };
+      return project(stateRaw, liveRaw, scalpRaw, arbRaw);
     };
   }
 

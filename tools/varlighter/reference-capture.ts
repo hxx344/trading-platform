@@ -34,11 +34,11 @@ export function exportServer(dir: string, version: number, host: string, peer: s
   return server;
 }
 
-export function startCapture(dir: string, version: number) {
+export function startCapture(dir: string, version: number, onSampleSealed?: () => void) {
   const reference = process.env.XYZ_REFERENCE;
   const peer = process.env.XYZ_PEER;
   if (!reference || !/^0x[a-fA-F0-9]{40}$/.test(reference) || (peer && !tailAddress(peer))) throw Error('采集参数错误');
-  const spool = openSpool(dir, version);
+  const spool = openSpool(dir, version, onSampleSealed);
   let server: Server | undefined;
   function shutdown() {
     const previous = server;

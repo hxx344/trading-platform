@@ -106,7 +106,7 @@ test('采集启动核实签名和内容，坏版退回旧版并在停止时封�
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
   const bundle = (version: number, broken = false) => {
     const sources = Object.fromEntries(files.map(f => [f, '']));
-    sources['reference-capture.ts'] = "import { writeFileSync } from 'node:fs';export function startCapture(dir, n) {return () => writeFileSync(dir+'.closed',String(n))}";
+    sources['reference-capture.ts'] = "import { writeFileSync } from 'node:fs';export function startCapture(dir, n, ready) {return () => { if(n === 1) ready(); writeFileSync(dir+'.closed',String(n)); }}";
     if (broken) sources['reference-capture.ts'] = 'export function startCapture(){ throw Error("stream failed") }';
     const hashes = Object.fromEntries(files.map(name => [name, sha(sources[name])]));
     const body = JSON.stringify({ channel: BRANCH, version, commit: '3'.repeat(40), hashes });
@@ -122,6 +122,17 @@ test('采集启动核实签名和内容，坏版退回旧版并在停止时封�
   assert.equal(existsSync(join(dir, 'segments.closed')), false);
   stop();
   assert.equal(readFileSync(join(dir, 'segments.closed'), 'utf8'), '1');
+  for (const version of [2, 3]) {
+    // 模拟已返回关闭函数，但尚未封口首个正常样本便崩溃。观察版本仍照常前进。
+    writeFileSync(file, JSON.stringify({ highest: version, active: bundle(version), previous: bundle(version - 1) }));
+    const failed = await recorder(dir, publicKey);
+    writeFileSync(join(dir, 'capture-failed'), String(version));
+    failed();
+    const recover = await recorder(dir, publicKey);
+    recover();
+    assert.equal(readFileSync(join(dir, 'segments.closed'), 'utf8'), '1');
+  }
+  rmSync(join(dir, 'capture-failed'));
   for (const version of [2, 3]) {
     writeFileSync(file, JSON.stringify({ highest: version, active: bundle(version, true), previous: bundle(version - 1, version === 3) }));
     const end = await recorder(dir, publicKey);

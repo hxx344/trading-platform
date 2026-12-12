@@ -157,7 +157,7 @@ export async function recorder(dir: string, key = publicKey) {
   const original = readFileSync(path, 'utf8');
   const state: State = JSON.parse(original);
   const blocked = join(dir, 'capture-failed');
-  // 观察程序启动成功不代表录制程序可启动。为录制单独保留已实际启动的签名副本。
+  // 观察程序启动成功不代表录制程序可启动。为录制单独保留已封存有效双腿样本的签名副本。
   const fallback = join(dir, 'capture-good.json');
   let known: Bundle | undefined;
   try { if (existsSync(fallback)) known = JSON.parse(readFileSync(fallback, 'utf8')); }
@@ -166,7 +166,7 @@ export async function recorder(dir: string, key = publicKey) {
   const tmp = mkdtempSync(join(tmpdir(), 'xyz-capture-'));
   let close: (() => void) | undefined;
   let version = 0;
-  let selected: Bundle | undefined;
+  let promoted = false;
   const tried = new Set<number>();
   for (const current of [state.active, known, state.previous]) {
     if (!current) continue;
@@ -177,10 +177,13 @@ export async function recorder(dir: string, key = publicKey) {
       const build = mkdtempSync(join(tmp, 'run-'));
       for (const name of files) writeFileSync(join(build, name), current.sources[name], { flag: 'wx', mode: 0o600 });
       const worker = await import(pathToFileURL(join(build, 'reference-capture.ts')).href);
-      const started = worker.startCapture(join(dir, 'segments'), m.version);
+      const started = worker.startCapture(join(dir, 'segments'), m.version, () => {
+        if (promoted || version !== m.version) return;
+        try { save(dir, 'capture-good.json', current); promoted = true; }
+        catch { console.error('未能保存采集回退副本，等待下一次封口'); }
+      });
       if (typeof started !== 'function') throw Error('采集未就绪');
       close = started;
-      selected = current;
       version = m.version;
       break;
     } catch { console.error('无法激活采集程序，尝试上一版'); }
@@ -189,8 +192,6 @@ export async function recorder(dir: string, key = publicKey) {
     rmSync(tmp, { recursive: true, force: true });
     throw Error('没有可用采集程序');
   }
-  try { save(dir, 'capture-good.json', selected); }
-  catch { console.error('未能保存采集回退副本'); }
   console.log('采集版本 r' + version);
   const bad = () => writeFileSync(blocked, String(version), { mode: 0o600, flush: true });
   const stop = () => {

@@ -61,7 +61,7 @@ export function readSegment(dir: string, name: string) {
 }
 
 /** 单写者。只在首次打开时扫描目录，之后按封口顺序滚动保留。 */
-export function openSpool(dir: string, version: number) {
+export function openSpool(dir: string, version: number, onSampleSealed?: () => void) {
   if (!Number.isSafeInteger(version) || version < 1) throw Error('无效的采集版本');
   if (!directory(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
   const root = directory(dir)!;
@@ -69,7 +69,7 @@ export function openSpool(dir: string, version: number) {
   let used = files.reduce((n, f) => n + f.size, 0);
   let last = files.at(-1);
   let previous = last?.at;
-  let start = 0, bytes = 0, closed = false;
+  let start = 0, bytes = 0, closed = false, hasSample = false;
   const lines: Buffer[] = [];
   let gap = last ? 'restart' : '';
 
@@ -118,6 +118,10 @@ export function openSpool(dir: string, version: number) {
       files.push(last);
       used += data.length;
       lines.length = bytes = 0;
+      if (hasSample) {
+        hasSample = false;
+        onSampleSealed?.();
+      }
     }
     trim();
   }
@@ -159,6 +163,7 @@ export function openSpool(dir: string, version: number) {
         return;
       }
       push(line, at);
+      if (row.kind === 'sample') hasSample = true;
     },
     close() {
       if (closed) return;

@@ -22,6 +22,25 @@ function records(dir: string) {
   });
 }
 
+test('只有有效双腿样本封口后才能确认回退副本', t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: T });
+  const dir = join(makeTempDir('dex-spool-', t), 'segments');
+  let promotions = 0;
+  const spool = openSpool(dir, 3, () => {
+    assert.ok(records(dir).some(row => row.kind === 'sample'));
+    promotions++;
+  });
+  t.after(() => spool.close());
+  spool.write({ kind: 'connect' });
+  spool.write({ kind: 'gap' });
+  t.mock.timers.tick(60_000);
+  spool.write({ kind: 'sample' });
+  assert.equal(promotions, 0);
+  t.mock.timers.tick(60_000);
+  assert.equal(promotions, 1);
+  spool.close();
+});
+
 test('分钟封口，只有完整包可列举，版本不能由记录覆盖，关闭幂等', t => {
   t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: T });
   const dir = join(makeTempDir('dex-spool-', t), 'segments');

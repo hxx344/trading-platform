@@ -415,6 +415,43 @@ test('HlXyzClient 核单按 cloid 匹配成交记录并正确签名', async () =
   assert.equal(res.avgPrice, '48.25');
 });
 
+test('Hyperliquid IOC 的 9.99/10 是部分成交，未终结、截断或数量冲突均不可当作全成', async () => {
+  const cloid = '0x' + 'ef'.repeat(16);
+  const key = { address: TEST_USER_ADDR, privateKey: TEST_AGENT_KEY, agent: TEST_AGENT_ADDR, validUntil: Date.now() + 60_000 };
+  let st = 'canceled', truncated = false, last = '0.09', remaining = '0.01';
+  const client = createHlXyzClient({ fetchImpl: async (_url, init) => {
+    const body = JSON.parse(String(init?.body));
+    if (body.type === 'orderStatus') {
+      return Response.json({ status: 'order', order: { status: st, order: { oid: 42, origSz: '10', sz: remaining, cloid } } });
+    }
+    if (body.type === 'userFillsByTime') {
+      const fills = ['9.9', last].map(sz => ({ cloid, oid: 42, sz, px: '25' }));
+      return Response.json(truncated ? [...fills, ...Array(1998).fill({ oid: 77 })] : fills);
+    }
+    return Response.json({ status: 'ok', response: { data: { statuses: [{ filled: { totalSz: '9.99', avgPx: '25', oid: 42 } }] } } });
+  } });
+  const args = { key, cloid, coin: 'xyz:URNM', signal: new AbortController().signal };
+  const placed = await client.placeIocOrder({ ...args, side: 'short', price: 25, size: 10, reduceOnly: false, assetId: 110001, szDecimals: 2 });
+  assert.deepEqual([placed.outcome, placed.filledQty], ['partial', '9.99']);
+  const query = () => client.reconcileOrder({ ...args, requestedQty: '10', sinceMs: Date.now() - 5_000 });
+  const checked = await query();
+  assert.deepEqual([checked.outcome, checked.filledQty], ['partial', '9.99']);
+  st = 'open';
+  assert.equal((await query()).outcome, 'uncertain');
+  st = 'canceled';
+  truncated = true;
+  assert.equal((await query()).outcome, 'uncertain');
+  truncated = false;
+  last = '0.11';
+  assert.equal((await query()).outcome, 'uncertain');
+  last = '0.08';
+  assert.equal((await query()).outcome, 'uncertain');
+  last = '0.1';
+  remaining = '0';
+  st = 'filled';
+  assert.equal((await query()).outcome, 'filled');
+});
+
 test('HlXyzClient 核单严格遵守 L093：unknownOid、2000 截断成交与 origSz>sz 零成交均保持 uncertain', async () => {
   const cloid = '0x' + 'cd'.repeat(16);
   const baseKey = { address: TEST_USER_ADDR, privateKey: TEST_AGENT_KEY, agent: TEST_AGENT_ADDR, validUntil: Date.now() + 60_000 };
@@ -677,7 +714,12 @@ function liveHarness(t: TestContext) {
     },
     queryOrder: p => api.query(p.clientOrderId),
   };
-  const start = () => createExDivEngine({ store, feed, accounts, hlClient, now, binanceAdapter });
+  const checks = { conflicts: [] as string[], onRead: () => {} };
+  const start = () => createExDivEngine({
+    store, feed, accounts, hlClient, now, binanceAdapter,
+    externalOilConflicts: () => checks.conflicts,
+    async remoteOilConflicts() { checks.onRead(); return []; },
+  });
   let engine = start();
   engine.saveSettings({ expectedRevision: 1, settings: { mode: 'live' } }, 'live', 's1');
   engine.upsertEvent(liveEvent);
@@ -693,7 +735,8 @@ function liveHarness(t: TestContext) {
     await engine.executeClose({ requestId, previewId }, requestId, subject, signal) as { position: ExDivPosition; job: ExDivJob };
   return {
     get engine() { return engine; }, get store() { return store; },
-    remote, placed, api, missing, open, close, credentials,
+    remote, placed, api, missing, open, close, credentials, checks, feed,
+    setClock(ms: number) { clock = ms; },
     restart() { store.close(); store = openExDivStore(dataDir, now); engine = start(); },
     arm() {
       engine.saveAutoRule({
@@ -703,6 +746,70 @@ function liveHarness(t: TestContext) {
     },
     exitWindow() { clock = Date.UTC(2026, 11, 29, 1, 20); },
   };
+}
+
+test('等待远端核仓期间其他模块占用同一合约，写入意图前须再次拦截', async t => {
+  const h = liveHarness(t);
+  const { previewId } = await h.engine.previewOpen({ eventId: liveEvent.id, notionalLeg1Usd: 250 }, signal);
+  h.checks.onRead = () => { h.checks.conflicts = ['AAAUSDT 在远端核仓期间被原生跨所占用']; };
+  const body = { requestId: 'race', previewId, confirmUnverifiedExemption: true };
+  await assert.rejects(h.engine.executeOpen(body, body.requestId, 's1', signal), { code: 'l205_conflict' });
+  assert.equal(h.placed.length, 0);
+  assert.equal(h.store.listInFlightJobs().length, 0);
+  h.checks.conflicts = [];
+  h.checks.onRead = () => {};
+  assert.ok(await h.open(peerEvent.id));
+});
+
+for (const change of ['规则停用', '手动单占满额度']) {
+  test('自动规则等待行情时发生' + change + '，不再额外发送', async t => {
+    const h = liveHarness(t);
+    h.arm();
+    await h.engine.refreshQuotes(signal);
+    const fetchQuote = h.feed.fetchEventQuote;
+    h.feed.fetchEventQuote = async (...args) => {
+      h.feed.fetchEventQuote = fetchQuote;
+      if (change === '规则停用') {
+        h.engine.saveAutoRule({ eventId: liveEvent.id, enabled: false, mode: 'live', confirmUnverifiedExemption: true }, 'off', 's1');
+      } else {
+        await h.open();
+      }
+      return fetchQuote(...args);
+    };
+    await h.engine.evaluateAutoRules(signal);
+    const stopped = change === '规则停用';
+    assert.equal(h.placed.length, stopped ? 0 : 2);
+    assert.equal(h.store.listActivePositions().length, stopped ? 0 : 1);
+    const rule = h.store.getAutoRuleByEvent(liveEvent.id)!;
+    assert.equal(rule.enabled, !stopped);
+    assert.match(rule.lastError ?? '', stopped ? /规则已变更或停用/ : /剩余额度不足/);
+  });
+}
+
+for (const change of ['负资金费', '净收益', '开仓窗口']) {
+  test('自动开仓按预览行情和受理时刻重新核对' + change, async t => {
+    const h = liveHarness(t);
+    h.arm();
+    const stop = h.store.getEvent(liveEvent.id)!.cutoffUtcMs - 5 * 60_000;
+    h.setClock(stop - 1_000);
+    await h.engine.refreshQuotes(signal);
+    const fetchQuote = h.feed.fetchEventQuote;
+    h.feed.fetchEventQuote = async (...args) => {
+      const q = await fetchQuote(...args);
+      if (change === '负资金费') q.leg1!.fundingRate = -0.01;
+      if (change === '净收益') q.leg1!.bids = [{ price: 20, size: 1000 }];
+      return q;
+    };
+    let reads = 0;
+    h.checks.onRead = () => {
+      if (++reads === 2 && change === '开仓窗口') h.setClock(stop + 1);
+    };
+    await h.engine.evaluateAutoRules(signal);
+    assert.equal(reads, 2);
+    assert.equal(h.placed.length, 0);
+    assert.equal(h.store.listActivePositions().length, 0);
+    assert.match(h.store.getAutoRuleByEvent(liveEvent.id)!.lastError ?? '', new RegExp(change));
+  });
 }
 
 for (const failure of ['首腿回报', '最终持仓', '最终任务']) {

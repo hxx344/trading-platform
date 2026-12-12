@@ -3,6 +3,7 @@
 // 严格执行 5 位有效数字 / 6 - szDecimals 价格精度、expiresAfter、cloid 查单与成交核对（L039/L093/L212）。
 import { randomBytes } from 'node:crypto';
 import { anySignal } from '../any-signal.mjs';
+import { fromUnits, units } from '../decimal.ts';
 import type { FetchLike } from '../live/http.ts';
 import {
   cancelByCloidAction, iocOrderActionText, signL1Action,
@@ -223,15 +224,16 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
       }
       if (first.filled && typeof first.filled === 'object') {
         const filled = first.filled as { totalSz?: unknown; avgPx?: unknown; oid?: unknown };
-        const filledQty = typeof filled.totalSz === 'string' && filled.totalSz ? filled.totalSz : '0';
+        const qty = units(String(filled.totalSz));
+        const requested = units(sizeText);
         const avgPrice = typeof filled.avgPx === 'string' && filled.avgPx ? filled.avgPx : null;
         const remoteOrderId = filled.oid !== undefined ? String(filled.oid) : null;
-        const reqNum = Number(sizeText);
-        const fillNum = Number(filledQty);
-        const isFull = Number.isFinite(fillNum) && Number.isFinite(reqNum) && fillNum >= reqNum * 0.999;
+        if (qty <= 0n || qty > requested) {
+          return { outcome: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId, error: 'Hyperliquid 成交数量与委托不符' };
+        }
         return {
-          outcome: fillNum > 0 ? (isFull ? 'filled' : 'partial') : 'canceled',
-          filledQty,
+          outcome: qty === requested ? 'filled' : 'partial',
+          filledQty: fromUnits(qty),
           avgPrice,
           remoteOrderId,
           error: null,
@@ -283,41 +285,40 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
 
       // L093: userFillsByTime 必须返回完整数组；非数组或命中 2000 条单页截断上限不得据此判零成交
       const fillsComplete = Array.isArray(fillsRaw) && fillsRaw.length < 2_000;
-      let fillQty = 0;
+      let fillQty = 0n;
       let fillNotional = 0;
       if (Array.isArray(fillsRaw)) {
         for (const item of fillsRaw as Record<string, unknown>[]) {
           const sameCloid = typeof item.cloid === 'string' && item.cloid.toLowerCase() === params.cloid.toLowerCase();
           const sameOid = oidStr !== null && item.oid !== undefined && String(item.oid) === oidStr;
           if (!sameCloid && !sameOid) continue;
-          const sz = Number(item.sz);
+          const sz = units(String(item.sz));
           const px = Number(item.px);
-          if (Number.isFinite(sz) && sz > 0 && Number.isFinite(px) && px > 0) {
-            fillQty += sz;
-            fillNotional += sz * px;
-          }
+          if (sz <= 0n || !Number.isFinite(px) || px <= 0) throw new Error('Hyperliquid 成交明细无效');
+          fillQty += sz;
+          fillNotional += Number(fromUnits(sz)) * px;
         }
       }
 
-      const reqNum = Number(params.requestedQty);
-      if (fillQty > 0) {
-        const avg = fillNotional / fillQty;
-        const isFull = Number.isFinite(reqNum) && reqNum > 0 && fillQty >= reqNum * 0.999;
-        if (!fillsComplete && !isFull) {
-          return {
-            outcome: 'uncertain',
-            filledQty: stripTrailingZeros(fillQty.toFixed(8)),
-            avgPrice: stripTrailingZeros(avg.toFixed(6)),
-            remoteOrderId: oidStr,
-            error: 'Hyperliquid 成交历史达到单页截断上限，部分成交可能未完整拉取',
-          };
-        }
+      const requested = units(params.requestedQty);
+      const st = String(statusObj.order?.status ?? '').toLowerCase();
+      if (fillQty > 0n) {
+        const filledQty = fromUnits(fillQty);
+        const avg = fillNotional / Number(filledQty);
+        const full = fillQty === requested;
+        const original = orderInfo?.origSz == null ? null : units(String(orderInfo.origSz));
+        const remaining = orderInfo?.sz == null ? null : units(String(orderInfo.sz));
+        // 只有可归属的终态才能结束核对。部分成交须能与终态剩余量逐位对上。
+        const terminal = statusObj.status === 'order' && fillsComplete && fillQty <= requested
+          && (original === null || original === requested)
+          && (orderInfo?.cloid == null || String(orderInfo.cloid).toLowerCase() === params.cloid.toLowerCase())
+          && (full ? st === 'filled' : st === 'canceled' && original !== null && remaining === original - fillQty);
         return {
-          outcome: isFull ? 'filled' : 'partial',
-          filledQty: stripTrailingZeros(fillQty.toFixed(8)),
+          outcome: terminal ? (full ? 'filled' : 'partial') : 'uncertain',
+          filledQty,
           avgPrice: stripTrailingZeros(avg.toFixed(6)),
           remoteOrderId: oidStr,
-          error: null,
+          error: terminal ? null : 'Hyperliquid 成交历史截断、委托未终结或累计数量与原单不符',
         };
       }
 
@@ -332,7 +333,6 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
       }
 
       if (statusObj?.status === 'order') {
-        const st = String(statusObj.order?.status ?? '').toLowerCase();
         const origSz = Number(orderInfo?.origSz);
         const remSz = Number(orderInfo?.sz);
         const impliedFilled = Number.isFinite(origSz) && Number.isFinite(remSz) && origSz > remSz + 1e-12

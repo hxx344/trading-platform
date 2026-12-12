@@ -16,7 +16,7 @@ import type { ExDivMarketFeed } from './market-feed.ts';
 import { computeEventPricing } from './pricing.ts';
 import type { ExDivStore, TradeRequestRecord } from './store.ts';
 import {
-  sanitizeErrorText, type ExDivAutoRule, type ExDivEvent, type ExDivEventRowView,
+  sanitizeErrorText, type ExDivAutoRule, type ExDivEvent, type ExDivEventQuote, type ExDivEventRowView,
   type ExDivJob, type ExDivJobLeg, type ExDivLegQuote, type ExDivMode, type ExDivPosition,
   type ExDivPreview, type ExDivSettings, type ExDivSide, type ExDivStateView, type ExDivVenue,
 } from './types.ts';
@@ -28,6 +28,8 @@ const LEG2_MAX_ATTEMPTS = 2;
 interface CheckedPreview {
   preview: ExDivPreview;
   event: ExDivEvent;
+  settingsRevision: number;
+  autoQuote?: ExDivEventQuote;
   positionHash: string | null;
   accounts: Partial<Record<ExDivVenue, string>>;
   leg2Quote: Pick<ExDivLegQuote, 'stepSize' | 'tickSize' | 'bid' | 'ask'>;
@@ -775,19 +777,22 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     }
   }
 
+  function checkSharedBinance(event: ExDivEvent): string[] {
+    const symbols = [event.leg1, event.leg2].filter(l => l.venue === 'binance').map(l => l.symbol);
+    const conflicts = options.externalOilConflicts?.(symbols) ?? [];
+    if (conflicts.length) {
+      throw new ContractError(409, 'l205_conflict', `共享 Binance 账户冲突（L205 隔离）：${conflicts.join('；')}`);
+    }
+    return symbols;
+  }
+
   async function checkLivePrerequisites(event: ExDivEvent, mode: 'shadow' | 'live', action: 'open' | 'close', signal: AbortSignal) {
     checkUnsettled(event, mode);
     const keys = liveAccountKeys(event, mode);
     if (mode !== 'live') return keys;
     const settings = store.getSettings();
     if (settings.binanceSource === 'oil') {
-      const bnSyms = [event.leg1, event.leg2].filter(l => l.venue === 'binance').map(l => l.symbol);
-      if (options.externalOilConflicts) {
-        const conflicts = options.externalOilConflicts(bnSyms);
-        if (conflicts.length > 0) {
-          throw new ContractError(409, 'l205_conflict', `共享 Binance 账户冲突（L205 隔离）：${conflicts.join('；')}`);
-        }
-      }
+      const bnSyms = checkSharedBinance(event);
       // 仅实盘开仓做远端 Binance 持仓/挂单核查（平仓减险不因远端自有持仓被拦截，L084/L205）
       if (action === 'open' && options.remoteOilConflicts && bnSyms.length > 0) {
         const remoteConflicts = await options.remoteOilConflicts(bnSyms, ownLiveBinanceSymbols(), signal);
@@ -799,8 +804,28 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     return keys;
   }
 
+  function autoEntryCheck(event: ExDivEvent, quote: ExDivEventQuote | null, rule: ExDivAutoRule,
+    settings: ExDivSettings, at: number, notionalLeg1Usd: number) {
+    const pricing = computeEventPricing(event, quote, {
+      nowMs: at, notionalLeg1Usd, binanceTakerFeeBp: settings.binanceTakerFeeBp,
+      hlTakerFeeBp: settings.hlTakerFeeBp, maxQuoteAgeMs: settings.maxQuoteAgeMs,
+      exitHoldMinutes: rule.exitAfterCutoffMinutes, entryLeadMinutes: rule.entryLeadMinutes,
+    });
+    const negative = (leg: ExDivLegQuote | null | undefined) => leg ? Math.max(0, -leg.fundingRate * 10_000) : NaN;
+    const funding = Math.max(negative(quote?.leg1), event.leg2.openSide === 'short' ? negative(quote?.leg2) : 0);
+    const inWindow = pricing.msToCutoff <= rule.entryLeadMinutes * 60_000
+      && pricing.msToCutoff >= rule.entryStopBeforeMinutes * 60_000;
+    const problem = !inWindow ? '已超出开仓窗口'
+      : !pricing.executable ? pricing.blockReasons.join('；')
+      : !(funding <= rule.maxNegFundingBp) ? `做空腿负资金费 ${funding.toFixed(1)} bp 超出上限 ${rule.maxNegFundingBp} bp 或不可用`
+      : !(pricing.netYieldLeg1Bp >= rule.minNetYieldBp) ? '净收益未达到开仓门槛'
+      : null;
+    return { pricing, problem, inWindow };
+  }
+
   async function buildPreview(params: {
     action: 'open' | 'close';
+    autoOpen?: boolean;
     eventId?: string;
     positionId?: string;
     notionalLeg1Usd?: number;
@@ -931,6 +956,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     const { stepSize, tickSize, bid, ask } = quote.leg2;
     return {
       preview, event, accounts: accountKeys, positionHash: position ? hashPayload(position) : null,
+      settingsRevision: settings.revision, ...(params.autoOpen ? { autoQuote: quote } : {}),
       leg2Quote: { stepSize, tickSize, bid, ask },
     };
   }
@@ -1095,6 +1121,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       }
       const current = store.getEvent(event.id);
       if (!current) throw new ContractError(404, 'event_not_found', '除息事件不存在');
+      const settings = store.getSettings();
       if (now() >= preview.expiresAt) throw new ContractError(409, 'preview_expired', '预览已过期，请重新预览');
       if (operation === 'open') {
         if (tradingTerms(current) !== tradingTerms(event) || current.updatedAt !== event.updatedAt) {
@@ -1108,6 +1135,9 @@ export function createExDivEngine(options: ExDivEngineOptions) {
           && !confirmUnverifiedExemption) {
           throw new ContractError(400, 'unverified_exemption_required', '该标的不在当前 Binance 豁免名单中，请勾选确认后再提交实盘委托');
         }
+      }
+      if (operation === 'open' && settings.revision !== checked.settingsRevision) {
+        throw new ContractError(409, 'settings_changed', '开仓设置已变更，请重新预览');
       }
       checkUnsettled(event, preview.mode);
       const keys = liveAccountKeys(event, preview.mode);
@@ -1129,10 +1159,13 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       if (autoRule) {
         const active = store.getAutoRuleByEvent(event.id);
         if (!current.enabled || !active?.enabled || active.id !== autoRule.id || active.updatedAt !== autoRule.updatedAt
-          || active.mode !== preview.mode || store.getSettings().mode === 'monitor') {
+          || active.mode !== preview.mode || settings.mode === 'monitor') {
           throw new ContractError(409, 'rule_changed', '自动规则已变更或停用，本次不发单');
         }
         if (operation === 'open') {
+          const entry = autoEntryCheck(current, checked.autoQuote ?? null, active, settings, now(), preview.notionalLeg1Usd);
+          if (entry.problem !== null) throw new ContractError(409, 'entry_changed', `暂缓开仓：${entry.problem}`);
+          preview.pricing = entry.pricing;
           const used = store.listActivePositions().filter(p => p.eventId === event.id && p.mode === preview.mode)
             .reduce((sum, p) => sum + p.notionalLeg1Usd, 0);
           if (Math.round((used + preview.notionalLeg1Usd) * 100) > Math.round(active.maxTotalNotionalUsd * 100)) {
@@ -1140,6 +1173,8 @@ export function createExDivEngine(options: ExDivEngineOptions) {
           }
         }
       }
+      // 远端查询让出过执行权，本地互斥检查与写入意图之间不得再异步等待。
+      if (preview.mode === 'live' && settings.binanceSource === 'oil') checkSharedBinance(event);
       const job: ExDivJob = {
         id: jobId, requestId, eventId: event.id, positionId: existingPos?.id ?? null,
         action: operation, mode: preview.mode, source: autoRule ? 'auto' : 'manual', status: 'running',
@@ -1706,15 +1741,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       if (rule.mode === 'shadow' && settings.mode === 'monitor') continue;
 
       const quote = feed.getCachedQuote(event.id);
-      const pricing = computeEventPricing(event, quote, {
-        nowMs: t,
-        notionalLeg1Usd: rule.sliceNotionalUsd,
-        binanceTakerFeeBp: settings.binanceTakerFeeBp,
-        hlTakerFeeBp: settings.hlTakerFeeBp,
-        maxQuoteAgeMs: settings.maxQuoteAgeMs,
-        exitHoldMinutes: rule.exitAfterCutoffMinutes,
-        entryLeadMinutes: rule.entryLeadMinutes,
-      });
+      const { inWindow, problem } = autoEntryCheck(event, quote, rule, settings, t, rule.sliceNotionalUsd);
 
       const activeForEvent = store.listActivePositions().filter(p => p.eventId === event.id && p.mode === rule.mode);
       const openPositions = activeForEvent.filter(p => p.status === 'open');
@@ -1754,26 +1781,16 @@ export function createExDivEngine(options: ExDivEngineOptions) {
               : '自动平仓未成交，等待下一轮重试';
         }
         // 2. 除息切价前窗口内满足净收益门槛自动分批建仓
-        else if (
-          !hasAttention
-          && pricing.executable
-          && pricing.msToCutoff <= rule.entryLeadMinutes * 60_000
-          && pricing.msToCutoff >= rule.entryStopBeforeMinutes * 60_000
-          && pricing.netYieldLeg1Bp >= rule.minNetYieldBp
-        ) {
-          const leg1NegFundingBp = quote?.leg1 ? Math.max(0, -quote.leg1.fundingRate * 10_000) : 0;
-          const leg2NegFundingBp = event.leg2.openSide === 'short' && quote?.leg2
-            ? Math.max(0, -quote.leg2.fundingRate * 10_000)
-            : 0;
-          const worstNegFundingBp = Math.max(leg1NegFundingBp, leg2NegFundingBp);
+        else if (!hasAttention && inWindow) {
           const openNotional = openPositions.reduce((s, p) => s + p.notionalLeg1Usd, 0);
           const remaining = rule.maxTotalNotionalUsd - openNotional;
-          if (worstNegFundingBp > rule.maxNegFundingBp) {
-            lastAction = `暂缓开仓：做空腿负资金费 ${worstNegFundingBp.toFixed(1)} bp > 上限 ${rule.maxNegFundingBp} bp`;
+          if (problem !== null) {
+            lastAction = `暂缓开仓：${problem}`;
           } else if (remaining >= 10) {
             const slice = Math.min(rule.sliceNotionalUsd, remaining);
             const checked = await buildPreview({
               action: 'open',
+              autoOpen: true,
               eventId: event.id,
               notionalLeg1Usd: slice,
               mode: rule.mode,
@@ -1788,7 +1805,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
               signal,
             });
             if (res.job.status === 'completed') {
-              lastAction = `已自动建仓 $${slice.toFixed(0)}（净收益 ${pricing.netYieldLeg1Bp.toFixed(1)} bp）`;
+              lastAction = `已自动建仓 $${slice.toFixed(0)}（净收益 ${checked.preview.pricing.netYieldLeg1Bp.toFixed(1)} bp）`;
             } else if (res.job.status === 'attention') {
               lastAction = '自动建仓转人工核对，已锁定合约';
               lastError = res.job.message;

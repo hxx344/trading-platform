@@ -1,0 +1,153 @@
+// 单次运行。systemd 定时触发，进程退出即释放资源。信任根随首次安装固定，不通过通道更新。
+import { createHash, createPublicKey, verify } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+export const BRANCH = 'codex/xyz-io-stable';
+const raw = 'https://raw.githubusercontent.com/hxx344/trading-platform/';
+export const channelUrl = raw + BRANCH + '/channel.json';
+export const files = ['reference-types.ts', 'reference-history.ts', 'reference-inventory.ts', 'reference-replay.ts',
+  'reference-observe.ts', 'reference-lab.ts'] as const;
+export const publicKey = createPublicKey({ format: 'der', type: 'spki',
+  key: Buffer.from('MCowBQYDK2VwAyEANhCQfLC3RABmth7NOkZVkd9b1MOBc1eTSQne61zkMkI=', 'base64') });
+export const sha = (body: string) => createHash('sha256').update(body).digest('hex');
+export type Sources = Record<string, string>;
+export interface Envelope { body: string; signature: string }
+export interface Bundle { release: Envelope; sources: Sources }
+export interface Manifest {
+  channel: string; version: number; commit: string; hashes: Record<string, string>;
+}
+interface State { highest: number; active?: Bundle; previous?: Bundle }
+type Report = { ok: true; at: number; data: object };
+type Result = Report | 'unavailable' | 'broken';
+const LIMIT = 256 * 1024;
+
+export function manifest(release: Envelope, key = publicKey): Manifest {
+  const { body, signature } = release;
+  if (typeof body !== 'string' || body.length > 4096 || typeof signature !== 'string'
+    || !verify(null, Buffer.from(body), key, Buffer.from(signature, 'base64'))) throw Error('通道签名无效');
+  const m: Manifest = JSON.parse(body);
+  if (m.channel !== BRANCH || !Number.isSafeInteger(m.version) || m.version <= 0
+    || !/^[a-f0-9]{40}$/.test(m.commit) || Object.keys(m.hashes).length !== files.length
+    || !files.every(name => /^[a-f0-9]{64}$/.test(m.hashes[name]))) throw Error('更新清单格式错误');
+  return m;
+}
+
+async function download(url: string): Promise<string> {
+  const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(15_000), credentials: 'omit' });
+  if (!response.ok || !response.body) throw Error('未取得更新');
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  for await (const chunk of response.body) {
+    total += chunk.length;
+    if (total > LIMIT) throw Error('更新超出大小限制');
+    parts.push(chunk);
+  }
+  return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(parts));
+}
+
+function save(dir: string, name: string, value: unknown) {
+  const path = join(dir, name);
+  writeFileSync(path + '.new', JSON.stringify(value) + '\n', { mode: 0o600, flush: true });
+  renameSync(path + '.new', path);
+}
+
+// 每次都在空目录从已验签的内容运行，断电不留下半套活跃代码。子进程不继承发布机环境。
+export function launch(sources: Sources, check: boolean): Result {
+  const dir = mkdtempSync(join(tmpdir(), 'xyz-lab-'));
+  try {
+    for (const name of files) writeFileSync(join(dir, name), sources[name], { flag: 'wx', mode: 0o600 });
+    const { XYZ_REFERENCE, XYZ_ACCOUNT, IO_ACCOUNT, SystemRoot } = process.env;
+    const child = spawnSync(process.execPath, ['reference-lab.ts', check ? '--self-test' : '--observe'], {
+      cwd: dir, windowsHide: true, timeout: check ? 8000 : 60_000, killSignal: 'SIGKILL', maxBuffer: LIMIT,
+      encoding: 'utf8', env: { XYZ_REFERENCE, XYZ_ACCOUNT, IO_ACCOUNT, SystemRoot },
+    });
+    if (!check && child.status === 75) return 'unavailable';
+    if (child.status !== 0) return 'broken';
+    try {
+      const output = JSON.parse(child.stdout);
+      if (output?.ok === true && Number.isSafeInteger(output.at) && output.data && typeof output.data === 'object'
+        && Math.abs(Date.now() - output.at) < 90_000) return output;
+    } catch { /* 按启动失败处理，避免打印子进程的原始应答。 */ }
+    return 'broken';
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+export async function cycle(dir: string, { key = publicKey, get = download, run = launch } = {}) {
+  const path = join(dir, 'versions.json');
+  const state: State = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : { highest: 0 };
+  if (!Number.isSafeInteger(state.highest) || state.highest < 0) throw Error('版本状态损坏');
+  function checked(b: Bundle) {
+    const m = manifest(b.release, key);
+    if (!files.every(name => typeof b.sources[name] === 'string' && sha(b.sources[name]) === m.hashes[name]))
+      throw Error('版本文件校验失败');
+    return m;
+  }
+  function report(bundle: Bundle, status: string, result: Result) {
+    const { version, commit } = checked(bundle);
+    const ok = typeof result !== 'string';
+    save(dir, 'latest.json', { version, commit, status, ok, checkedAt: Date.now(), observation: ok ? result : null });
+    return { version, status, ok };
+  }
+  function attempt(bundle: Bundle, test: boolean): Result {
+    try {
+      checked(bundle);
+      if (test && typeof run(bundle.sources, true) === 'string') return 'broken';
+      return run(bundle.sources, false);
+    } catch { return 'broken'; }
+  }
+
+  let status = 'current', candidate: Bundle | undefined;
+  try {
+    const release: Envelope = JSON.parse(await get(channelUrl));
+    const m = manifest(release, key);
+    if (m.version > state.highest) {
+      const sources = Object.fromEntries(await Promise.all(files.map(async name =>
+        [name, await get(raw + m.commit + '/tools/varlighter/' + name)])));
+      checked({ release, sources });
+      candidate = { release, sources };
+    } else if (m.version !== state.highest || m.version !== (state.active && manifest(state.active.release, key).version)
+      || state.active?.release.body !== release.body) status = 'ignored';
+  } catch { status = 'update-unavailable'; }
+
+  if (candidate) {
+    const result = attempt(candidate, true);
+    const version = checked(candidate).version;
+    if (typeof result !== 'string') {
+      save(dir, 'versions.json', { highest: version, active: candidate, previous: state.active });
+      return report(candidate, 'upgraded', result);
+    }
+    if (result === 'broken') {
+      state.highest = version; // 不反复激活故障版
+      save(dir, 'versions.json', state);
+      status = 'rejected';
+    } else status = 'deferred'; // 外部数据暂不可用不等于代码故障
+  }
+
+  if (!state.active) throw Error('尚无可用版本，状态 ' + status);
+  const result = attempt(state.active, false);
+  if (result !== 'broken') return report(state.active, status, result);
+  if (state.previous) {
+    const previous = attempt(state.previous, true);
+    if (typeof previous !== 'string') {
+      save(dir, 'versions.json', { highest: state.highest, active: state.previous });
+      return report(state.previous, 'rolled-back', previous);
+    }
+  }
+  throw Error('当前版本运行失败，未切换到未验证版本');
+}
+
+if (import.meta.main) {
+  if (process.getuid?.() === 0) throw Error('仅限独立低权限服务');
+  try {
+    const result = await cycle(process.cwd());
+    console.log(JSON.stringify(result));
+    if (!result.ok) process.exitCode = 75;
+  } catch {
+    save(process.cwd(), 'latest.json', { ok: false, checkedAt: Date.now() });
+    console.error('原型更新或运行失败，等待下一轮');
+    process.exitCode = 1;
+  }
+}

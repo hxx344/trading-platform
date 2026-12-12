@@ -7224,6 +7224,14 @@ export class ApyxFlashLoopEngine {
           this.lastError = '签名前复核折价已偏离所选档位或安全上限，等待重新报价';
           throw new ContractError(409, 'post_quote_discount_rejected', this.lastError);
         }
+        // 保证金按报价时的锚和汇率预检，休市及档位还决定开仓上限。不能用新值配旧的保证金检查和额度。
+        if (entry.cappedCr !== ctx.cappedCr || effectiveAnchorCr !== ctx.effectiveAnchorCr || vaultRate18 !== ctx.vaultRate18
+          || entry.offHours !== ctx.offHours || entry.activeLadderRungIndex !== ctx.activeLadderRungIndex
+          || entry.realAnchorLtvCapBps !== ctx.realAnchorLtvCapBps || entry.oraclePrice24 !== ctx.oraclePrice24
+          || (entry.offHours && entry.projectedLtvPct !== null && entry.projectedLtvPct >= chosenPolicy.offHoursOpenMaxSafeLtvPct)) {
+          this.lastError = '签名前开仓预检基准已变化或已达休市开仓上限，等待重新报价并核对保证金';
+          throw new ContractError(409, 'sizing_rejected', this.lastError);
+        }
         checkQuotedNetEv(totalLoanRaw, finalFlashRaw, selected.expectedOutRaw, effectiveMinColOut, beforeSign, latestContext, basis);
       }
       const signed = signFlashLoopOperatorTx(plan, liveWallet.operatorPrivateKey);

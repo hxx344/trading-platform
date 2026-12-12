@@ -15535,9 +15535,17 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
       chain.debtUsdc = 26_000_000_000n;
       chain.borrowShares = chain.debtUsdc * 1_000_000n;
       currentOpenPrice = 1.285;
-      snap = makeSnapshot({ now: nowMs, blockNumber: blk, cappedCrUpdatedAt: crAtMs, cappedCr: 0.99, vaultRate: 1.45,
+      const daytime = makeSnapshot({ now: nowMs, blockNumber: blk, cappedCrUpdatedAt: crAtMs, cappedCr: 0.99, vaultRate: 1.45,
         apyInApx: 1.43, apxBuy: 0.89543, apxSell: 0.892 });
-      for (const change of ['cr', 'vaultRate', 'invalidAnchor'] as const) {
+      for (const change of ['cr', 'vaultRate', 'invalidAnchor', 'rateUp', 'offHours'] as const) {
+        snap = daytime;
+        chain.crUpdatedAtSec = BigInt(crAtMs / 1000);
+        if (change === 'offHours') {
+          // 35,000 × 1.45 × 0.99 × 64%。10% 档日盘可以加仓，休市上限为 63%。
+          chain.debtUsdc = 32_155_200_000n;
+          chain.borrowShares = chain.debtUsdc * 1_000_000n;
+          chain.ltvBps = 6400n;
+        }
         chain.cr = 99_000_000n;
         chain.vaultRate = 1_450_000_000_000_000_000n;
         await refresh();
@@ -15545,10 +15553,26 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
         afterSimulation = async () => {
           if (change === 'cr') chain.cr = 98_000_000n;
           else if (change === 'invalidAnchor') chain.cr = 10_000_000n;
+          else if (change === 'rateUp') chain.vaultRate = 1_460_000_000_000_000_000n;
+          else if (change === 'offHours') {
+            const updated = nowMs - 3 * 3_600_000;
+            chain.crUpdatedAtSec = BigInt(updated / 1000);
+            snap = makeSnapshot({ now: nowMs, blockNumber: blk, cappedCrUpdatedAt: updated, cappedCr: 0.99,
+              cappedCrOffHours: true, vaultRate: 1.45, apyInApx: 1.43, apxBuy: 0.89543, apxSell: 0.892 });
+          }
           else chain.vaultRate = 1_440_000_000_000_000_000n;
           await refresh();
+          if (change === 'offHours') {
+            const ctx = exec.deriveMarketContext(snap, 100) as typeof ctxRung0;
+            assert.equal(ctx.offHours, true);
+            assert.equal(ctx.effectiveAnchorCr, 0.99);
+            assert.equal(ctx.realAnchorLtvCapBps, 6300);
+            assert.equal(ctx.projectedLtvPct, 64);
+          }
         };
-        await assert.rejects(() => runOpen(), change === 'invalidAnchor' ? /签名前缺少有效的净值锚/ : /签名前.*折价/);
+        const rejection = change === 'invalidAnchor' ? /签名前缺少有效的净值锚/
+          : change === 'rateUp' || change === 'offHours' ? /签名前.*预检基准已变化/ : /签名前.*折价/;
+        await assert.rejects(() => runOpen(), rejection);
         assert.equal(simulationCount, simulations + 1);
         assert.equal(builderCalls.length, sent);
         assert.equal(engine.store.listPendingExecTxs('live').length, 0);
@@ -15556,6 +15580,8 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
       }
       snap = savedSnap;
       chain.cr = 99_000_000n;
+      chain.crUpdatedAtSec = BigInt(crAtMs / 1000);
+      chain.ltvBps = 0n;
       chain.vaultRate = 1_450_000_000_000_000_000n;
 
       // 配置 5 万、金库 10 万时首档可借到 2.5 万，降为 4 万后首档限额只有 2 万。

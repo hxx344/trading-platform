@@ -300,6 +300,7 @@ export function computeKyberCommittedUsdc(
 }
 
 const kyberOrderConflictKey = (orderHash: string) => `kyber_order_fill_conflict:${orderHash}`;
+const zeroRemainderGapKey = (orderHash: string) => `kyber_zero_remainder_gap:${orderHash}`;
 
 type KyberMinedReceipt = { transactionHash?: string; blockHash?: string; blockNumber?: string; status?: string; logs?: unknown };
 
@@ -330,9 +331,9 @@ export function isLiveKyberOrderInVault(order: ApyxKyberOrderRecord, vault: stri
     && (order.vaultAddress === null || lower(order.vaultAddress) === address);
 }
 
-function hasCancelableRemainder(order: ApyxKyberOrderRecord | null, vault: string | null): order is ApyxKyberOrderRecord {
-  return !!order && isLiveKyberOrderInVault(order, vault) && isTrackingKyberStatus(order.status)
-    && BigInt(order.filledMakingRaw) < BigInt(order.makingAmountRaw);
+function hasCancelableRemainder(order: ApyxKyberOrderRecord | null, host: KyberEngineHost): order is ApyxKyberOrderRecord {
+  return !!order && isLiveKyberOrderInVault(order, host.getVaultAddress()) && isTrackingKyberStatus(order.status)
+    && BigInt(order.filledMakingRaw) < BigInt(order.makingAmountRaw) && !host.store.getMeta(zeroRemainderGapKey(order.orderHash));
 }
 
 export function kyberHedgeBindingMatches(position: ApyxPositionRecord, vault: string | null, accountKey: string | null): boolean {
@@ -1122,6 +1123,15 @@ export class ApyxKyberChannel {
 
         const dustCancelOrders = new Set<string>();
         fills.sort((a, b) => a.blockNumber - b.blockNumber || a.logIndex - b.logIndex);
+        // 终笔可能先于早期成交到达，甚至尚未达到预对冲确认数。先按单持久化禁撤提示，再处理本批任何成交。
+        for (const event of fills) {
+          if (event.remainingMakerAmount !== 0n) continue;
+          const order = trackedByHash.get(event.orderHash.toLowerCase());
+          if (!order || !isTrackingKyberStatus(order.status) || !isLiveKyberOrderInVault(order, host.getVaultAddress())) continue;
+          const key = zeroRemainderGapKey(order.orderHash);
+          const hint = `${event.blockNumber}:${event.blockHash}`;
+          if (host.store.getMeta(key) !== hint) host.store.setMeta(key, hint);
+        }
         for (const decoded of fills) {
           signal.throwIfAborted();
           const order = trackedByHash.get(decoded.orderHash.toLowerCase());
@@ -1251,7 +1261,7 @@ export class ApyxKyberChannel {
             if (dustRes) {
               filledCount += 1;
               if (dustRes.position && cfg.kyberProvisionalHedgeEnabled) await this.hedgeFill(host, cfg, signal, dustRes.position.id, decoded, true);
-              if (hasCancelableRemainder(dustRes.order, host.getVaultAddress()) && nowSec < dustRes.order.expiredAt) {
+              if (hasCancelableRemainder(dustRes.order, host) && nowSec < dustRes.order.expiredAt) {
                 dustCancelOrders.add(dustRes.order.orderHash);
               }
             }
@@ -1260,7 +1270,7 @@ export class ApyxKyberChannel {
 
         // 同批后续成交可能已补满第一笔碎单，不得据旧余量触发整个金库撤单。
         const dustTargets = [...dustCancelOrders].map(hash => host.store.getKyberOrder(hash))
-          .filter((o): o is ApyxKyberOrderRecord => hasCancelableRemainder(o, host.getVaultAddress()) && host.now() < o.expiredAt * 1000);
+          .filter((o): o is ApyxKyberOrderRecord => hasCancelableRemainder(o, host) && host.now() < o.expiredAt * 1000);
         if (dustTargets.length > 0) {
           signal.throwIfAborted();
           dustCancelTriggered = true;
@@ -1340,7 +1350,11 @@ export class ApyxKyberChannel {
           const hintKey = kyberFillBlockKey(order.orderHash, fill.txHash);
           const exactAmounts = match && match.makingAmount === BigInt(fill.makingAmountRaw)
             && match.takingAmount === BigInt(fill.takingAmountRaw);
-          if (order.status === 'attention' && (!verified.conservationOk || verified.awaitingCancelEvidence)) {
+          const gapKey = zeroRemainderGapKey(order.orderHash);
+          const zeroGap = host.store.getMeta(gapKey) !== null;
+          const shortOfTerminal = zeroGap && BigInt(order.filledMakingRaw) < BigInt(order.makingAmountRaw);
+          if ((order.status === 'attention' || shortOfTerminal) && (!verified.conservationOk || verified.awaitingCancelEvidence
+            || verified.totalMakingRaw > BigInt(order.filledMakingRaw))) {
             // 本单还有未终局成交时到期分支不会接手，须在这里补扫重叠窗口以外的旧块。
             enqueueRescan(order, finalizedBlock, true);
             continue;
@@ -1353,6 +1367,8 @@ export class ApyxKyberChannel {
           if (exactAmounts && verified.conservationOk) {
             if (await this.holdCrossOrderFill(host, match)) continue;
             if (!host.store.promoteKyberProvisionalFill(fill.txHash, fill.logIndex, host.now(), match)) continue;
+            if (zeroGap && verified.terminalOnchain && verified.totalMakingRaw === BigInt(order.filledMakingRaw)
+              && !host.store.hasProvisionalKyberFillForOrder(order.orderHash)) host.store.setMeta(gapKey, null);
             if (host.store.getMeta(hintKey) !== null) host.store.setMeta(hintKey, null);
             if (fill.positionId) await this.hedgeFill(host, cfg, signal, fill.positionId, match, false);
           } else if (sameTx.length === 0) {
@@ -1375,6 +1391,32 @@ export class ApyxKyberChannel {
 
     // 3) 到期只结束未来可成交的部分；先等成交扫描追平最终块，并核清已有预对冲及碎单。
     if (!scanCoversFinalized || signal.aborted) return { filledCount, dustCancelTriggered };
+    // 未够确认数的终笔可能已重组。须由规范祖先和最终块的协议余量共同证明，才能恢复撤单。
+    for (const order of activeOrders) {
+      const key = zeroRemainderGapKey(order.orderHash);
+      const hint = host.store.getMeta(key);
+      if (!hint || host.store.hasProvisionalKyberFillForOrder(order.orderHash)) continue;
+      const [height, hash] = hint.split(':');
+      if (!hash || !Number.isSafeInteger(Number(height)) || Number(height) > finalizedBlock.number) continue;
+      try {
+        const canonical = await verifyKyberBlockFinalized(rpc, Number(height), finalizedBlock, this.finalityProgress);
+        if (signal.aborted) break;
+        if (canonical === hash) {
+          enqueueRescan(order, finalizedBlock, true);
+          continue;
+        }
+        const rem = await readKyberRemainingRawAtBlock(rpc, order.orderHash as Hex, finalizedBlock.hash as Hex);
+        const current = host.store.getKyberOrder(order.orderHash);
+        if (signal.aborted || host.store.getMeta(key) !== hint || !current || !isTrackingKyberStatus(current.status)
+          || host.store.hasProvisionalKyberFillForOrder(order.orderHash)) continue;
+        const filled = BigInt(current.filledMakingRaw);
+        if ((rem === 0n && filled === 0n) || (rem > 1n && rem - 1n === BigInt(current.makingAmountRaw) - filled)) {
+          host.store.setMeta(key, null);
+        } else enqueueRescan(current, finalizedBlock, true);
+      } catch (err) {
+        if (!signal.aborted) host.log(`核对 Kyber 尾笔余量提示失败：${sanitizeExecError(err)}`);
+      }
+    }
     const expiredOrders = [...host.store.listActiveKyberOrders('live'), ...host.store.listLiveAttentionKyberOrders()
       .filter(order => attention.includes(order.orderHash))]
       .filter(order => finalizedBlock.timestamp > order.expiredAt + 60)
@@ -1691,7 +1733,7 @@ export class ApyxKyberChannel {
     const vault = host.getVaultAddress();
     const targetOrders = orders.filter(order => isLiveKyberOrderInVault(order, vault))
       .map(order => host.store.getKyberOrder(order.orderHash))
-      .filter((order): order is ApyxKyberOrderRecord => hasCancelableRemainder(order, vault)
+      .filter((order): order is ApyxKyberOrderRecord => hasCancelableRemainder(order, host)
         && (options.urgentGas || options.forceAdvanceNonce || !this.hasPendingCancel(host, order)));
     if (targetOrders.length === 0) return;
 
@@ -1731,7 +1773,7 @@ export class ApyxKyberChannel {
         allowAfterTipReceipt: options.allowAfterTipReceipt ?? true,
       });
       if (!res.tx && (res.errorCode === 'fee_too_high' || res.errorCode === 'gas_too_high' || res.errorCode === 'low_eth_gas')
-        && targetOrders.some(order => hasCancelableRemainder(host.store.getKyberOrder(order.orderHash), host.getVaultAddress()))) {
+        && targetOrders.some(order => hasCancelableRemainder(host.store.getKyberOrder(order.orderHash), host))) {
         host.log(`Kyber cancelProtocolOrders 因 ${res.errorCode} 受阻，自动回退 O(1) advanceProtocolNonce() 硬撤`);
         actualAdvanceNonce = true;
         res = await host.executeVaultOperatorTx({ kind: 'advance_kyber_nonce' }, {

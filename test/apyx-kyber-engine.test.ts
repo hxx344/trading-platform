@@ -380,8 +380,8 @@ function makeFeeLog(opts: {
   };
 }
 
-function makeKyberRecoveryFixture(t: TestContext) {
-  const store = new ApyxExecStore(':memory:');
+function makeKyberRecoveryFixture(t: TestContext, dbFile = ':memory:') {
+  const store = new ApyxExecStore(dbFile);
   t.after(() => store.close());
   const chain = { latest: 5000, finalized: 4990, canonicalLogsAvailable: true,
     onRange: undefined as ((from: number, to: number) => unknown) | undefined };
@@ -456,7 +456,7 @@ function makeKyberRecoveryFixture(t: TestContext) {
     cfg: { ...DEFAULT_APYX_EXEC_CONFIG, kyberProvisionalHedgeEnabled: false }, effectiveHedgeRatio: 1,
     strcLivePrice: 100, strcRules: STRC_RULES, signal,
   });
-  return { store, chain, logs, ranges, remainingCalls, halts, binance, timestamp, addOrder, poll, host, receipts };
+  return { store, chain, logs, ranges, remaining, remainingCalls, halts, binance, timestamp, addOrder, poll, host, receipts };
 }
 
 test('Kyber 撤单失败按撤前状态、迟到的提交响应和实收数量恢复', async t => {
@@ -638,6 +638,88 @@ test('Kyber 待核单已有未终局碎单或成交时，仍补扫早期成交�
     assert.equal(store.listKyberFillEventsByOrder(orderHash).length, missing === 'fill' ? 2 : 1);
     assert.equal(store.hasProvisionalKyberFillForOrder(orderHash), false);
     assert.equal(binance.orders.length, 1);
+  });
+});
+
+test('Kyber 活动单只见零余量尾单，重启后仍停撤并补齐更早的成交', async t => {
+  await t.test('未够确认数的零余量提示先停撤，规范块证明已重组且尚有余量才恢复', async t => {
+    const { store, chain, host, logs, addOrder } = makeKyberRecoveryFixture(t);
+    const height = chain.latest;
+    const orderHash = addOrder(1, height - 2, 499_000_001n, { makingAmountRaw: '500000000', takingAmountRaw: String(500n * 10n ** 18n) });
+    logs.push(makeOrderFilledLog({ orderHash, remainingMakerAmount: 499_000_000n, makingAmount: 1_000_000n,
+      takingAmount: 10n ** 18n, txHash: blockHashFor(92_000), logIndex: 0, blockNumber: height - 1, blockHash: blockHashFor(height - 1) }));
+    logs.push(makeOrderFilledLog({ orderHash, remainingMakerAmount: 0n, makingAmount: 499_000_000n,
+      takingAmount: 499n * 10n ** 18n, txHash: blockHashFor(92_001), logIndex: 0, blockNumber: height, blockHash: blockHashFor(99_000) }));
+    let sent = 0;
+    host.executeVaultOperatorTx = async () => { sent++; return { tx: null }; };
+    const channel = new ApyxKyberChannel();
+    const poll = () => channel.pollOrdersAndFills(host, { cfg: { ...DEFAULT_APYX_EXEC_CONFIG, kyberProvisionalHedgeEnabled: true },
+      effectiveHedgeRatio: 1, strcLivePrice: 100, strcRules: STRC_RULES, signal: new AbortController().signal });
+    await poll();
+    assert.equal(sent, 0);
+    assert.equal(store.getKyberOrder(orderHash)?.filledMakingRaw, '1000000');
+    logs.pop();
+    chain.latest += 2;
+    chain.finalized = height;
+    await poll();
+    await channel.cancelOrderBatch(host, [store.getKyberOrder(orderHash)!], '规范块证明余量', new AbortController().signal);
+    assert.equal(sent, 1);
+  });
+  for (const earlyDust of [0n, 400_000n]) await t.test(earlyDust ? '同批还有一笔碎单' : '仅剩尾单', async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'apyx-kyber-terminal-'));
+    const db = join(dir, APYX_EXEC_DB_FILE);
+    const f = makeKyberRecoveryFixture(t, db);
+    let restored: typeof f | undefined;
+    t.after(() => { f.store.close(); restored?.store.close(); rmSync(dir, { recursive: true, force: true }); });
+    const height = f.chain.finalized - 20;
+    const initial = { makingAmountRaw: '500000000', takingAmountRaw: String(500n * 10n ** 18n),
+      expiredAt: f.timestamp(f.chain.latest) + 90, orderJson: '{}' };
+    const orderHash = f.addOrder(1, height, 1n, initial);
+    const other = f.addOrder(2, height, 0n, initial);
+    const attempts: string[] = [];
+    const execute: KyberEngineHost['executeVaultOperatorTx'] = async action => {
+      attempts.push(action.kind);
+      return { tx: null, errorCode: 'gas_too_high' };
+    };
+    f.host.executeVaultOperatorTx = execute;
+    const fill = (step: number, makingAmount: bigint, remainingMakerAmount: bigint) => makeOrderFilledLog({
+      orderHash, makingAmount, remainingMakerAmount, takingAmount: makingAmount * 10n ** 12n,
+      txHash: blockHashFor(91_000 + step), logIndex: 1, blockNumber: height + step, blockHash: blockHashFor(height + step),
+    });
+    if (earlyDust) f.logs.push(fill(2, earlyDust, 1_000_000n));
+    f.logs.push(fill(3, 1_000_000n, 0n));
+    const first = await f.poll();
+    assert.deepEqual(attempts, []);
+    assert.equal(first.dustCancelTriggered, false);
+    assert.equal(f.store.getKyberOrder(orderHash)?.filledMakingRaw, String(earlyDust + 1_000_000n));
+    assert.equal(f.store.hasProvisionalKyberFillForOrder(orderHash), true);
+    assert.equal(f.binance.orders.length, 0);
+    f.store.close();
+
+    restored = makeKyberRecoveryFixture(t, db);
+    const { store, host, poll, logs, binance } = restored;
+    restored.remaining.set(orderHash, 1n);
+    restored.remaining.set(other, 0n);
+    logs.push(...f.logs);
+    host.executeVaultOperatorTx = execute;
+    host.getOnchainWallet = () => makeWalletState();
+    host.getOnchainVault = () => makeVaultState(3);
+    host.getOperatorPrivateKey = () => OP_PK;
+    host.getVaultDomain = () => ({ domainName: 'VaultCore', domainVersion: '1' });
+    await new ApyxKyberChannel().syncBuyLadder(host, {
+      anchor: { ok: true, anchorCr: 1, cappedCr: 1, liveEstimatedCr: 1, strcAdjusted: false, reason: null },
+      snap: makeMockSnap(), strcLivePrice: 100, strcRules: STRC_RULES, effectiveHedgeRatio: 1, signal: new AbortController().signal,
+      cfg: { ...DEFAULT_APYX_EXEC_CONFIG, kyberEnabled: true, kyberSharePct: 100, tiers: [{ discountPct: 0, amountUsdc: 500, enabled: true }] },
+    });
+    assert.deepEqual(attempts, []);
+    logs.push(fill(1, 499_000_000n - earlyDust, 1_000_000n + earlyDust));
+    for (let i = 0; i < 4; i++) await poll();
+    assert.deepEqual(attempts, []);
+    assert.equal(store.getKyberOrder(orderHash)?.status, 'filled');
+    assert.equal(store.getKyberOrder(orderHash)?.filledMakingRaw, '500000000');
+    assert.equal(store.hasProvisionalKyberFillForOrder(orderHash), false);
+    assert.equal(binance.orders.length, 1);
+    assert.equal(store.getKyberOrder(other)?.status, 'open');
   });
 });
 

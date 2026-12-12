@@ -72,7 +72,11 @@ test('#97 换信号日、方向、迟到预览、409 后 503、离开再进', as
   // The same day with a different side also invalidates confirmation without relying on a date change.
   const current = engine.stateView();
   await page.route('**/api/options/state', route => json(route, { ...current, m50: { ...current.m50, signal: { ...current.m50.signal, side: 'Put' } } }));
-  await page.route('**/api/options/preview?*', route => json(route, stalePreview));
+  // The old Call poll can arrive before the state refresh. Serve Put only for the new signal key.
+  await page.route('**/api/options/preview?*', route => {
+    const signal = new URL(route.request().url()).searchParams.get('signal');
+    return signal === `${current.m50.day}|Put` ? json(route, stalePreview) : route.continue();
+  });
   await page.clock.fastForward(5_000);
   await visibleText(leg, /卖出 Put/);
   assert.ok(!await risk.isChecked());

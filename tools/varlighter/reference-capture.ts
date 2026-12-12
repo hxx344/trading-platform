@@ -131,7 +131,7 @@ function readIteration(path: string): Iteration | null {
 function recent(rounds: Round[], round: Round) {
   const list = [round, ...rounds.filter(r => r.kind !== round.kind || r.from !== round.from || r.to !== round.to)];
   // 两类各留最新一条，不能因另一类的密集更新而丢掉回放窗口的截止时间。
-  if (list.length > 8) list.splice(list.slice(0, 8).every(r => r.kind === round.kind) ? 7 : 8, 1);
+  if (list.length > 8) list.splice(list[8].kind !== round.kind && list.slice(0, 8).every(r => r.kind === round.kind) ? 7 : 8, 1);
   return list;
 }
 

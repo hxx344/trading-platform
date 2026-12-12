@@ -115,7 +115,7 @@ test('只接受指定设备的短完整回传，丢应答重发幂等，迟到�
   for (let i = 2; i < 15; i++) assert.equal(await put({ ...completed, revision: i, round: { ...speed, to: speed.to + i } }), 200);
   const restored = restart().view();
   assert.equal(restored.iteration!.rounds.length, 8);
-  assert.equal(restored.iteration!.rounds[0].to, speed.to + 14);
+  assert.deepEqual(restored.iteration!.rounds.map(r => r.to - speed.to), [14, 13, 12, 11, 10, 9, 8, 7]);
   assert.deepEqual(snapshotView(restored, Date.now()).snapshot, restored);
 });
 

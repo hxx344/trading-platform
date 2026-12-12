@@ -18,6 +18,7 @@ const ALL_MODULES_SHELL = {
     asset: true,
     news: true,
     varScreener: true,
+    tokenRegime: true,
     varlighter: true,
     cexWick: true,
     exdivArb: true,
@@ -66,13 +67,13 @@ async function openSidebarPage(t, size, { withTokenNotice = false } = {}) {
     job: null,
   }));
   await page.goto(site.origin + '/#/logs');
-  await page.locator('aside.sidebar nav .nav-item').nth(25).waitFor({ state: 'attached' });
+  await page.locator('aside.sidebar nav .nav-item').nth(26).waitFor({ state: 'attached' });
   if (withTokenNotice) await page.locator('aside.sidebar [data-read-token-nav]').waitFor({ state: 'attached' });
   return page;
 }
 
 describe('sidebar two-column layout', { concurrency: 2 }, () => {
-  test('桌面 1280×800：26 项全量模块分两列展示、无文字截断、右列激活条不越界，折叠切换回单列图标栏', async t => {
+  test('桌面 1280×800：27 项全量模块分两列展示、无文字截断、右列激活条不越界，折叠切换回单列图标栏', async t => {
     const page = await openSidebarPage(t, viewport, { withTokenNotice: true });
 
     const desktop = await page.evaluate(() => {
@@ -122,9 +123,9 @@ describe('sidebar two-column layout', { concurrency: 2 }, () => {
     assert.equal(desktop.workspaceLeft, 264, '工作区应紧接 264px 侧栏');
     assert.equal(desktop.pageOverflow, 0, '1280 视口下整页不应横向溢出');
     assert.equal(desktop.navOverflowX, 0, '侧栏导航内部不应横向溢出');
-    assert.equal(desktop.totalItems, 26, '应渲染全部 26 个菜单项');
+    assert.equal(desktop.totalItems, 27, '应渲染全部 27 个菜单项');
     assert.equal(desktop.inlineStyles, 0, '侧栏不应包含内联 style=');
-    assert.ok(desktop.navScrollHeight <= desktop.navClientHeight, `1280×800 下全量 26 项两列应无需滚动：scrollHeight=${desktop.navScrollHeight}, clientHeight=${desktop.navClientHeight}`);
+    assert.ok(desktop.navScrollHeight <= desktop.navClientHeight, `1280×800 下全量 27 项两列应无需滚动：scrollHeight=${desktop.navScrollHeight}, clientHeight=${desktop.navClientHeight}`);
 
     // 验证多条目工作区呈两列排布（如交易中心 8 项、系统 5 项）
     assert.deepEqual(desktop.groups.find(g => g.label === '研究室')?.items.map(item => item.text), ['XYZ–IO 迭代']);
@@ -141,7 +142,7 @@ describe('sidebar two-column layout', { concurrency: 2 }, () => {
     assert.equal(activeLogs.beforeLeft, '0px', '展开两列态下激活指示条应在当前项左缘内侧');
     assert.ok(activeLogs.left > system.items[0].right, '日志应在系统组右列');
 
-    // 验证全量 26 项无横向截断（含设置页只读令牌到期提示换行后不横向溢出）
+    // 验证全量 27 项无横向截断（含设置页只读令牌到期提示换行后不横向溢出）
     for (const group of desktop.groups) {
       for (const item of group.items) {
         assert.ok(item.textOverflow <= 1, `菜单项「${item.text}」不应被横向截断（overflow=${item.textOverflow}）`);

@@ -482,6 +482,12 @@ interface CustomLegDraft {
 let customLegSeq = 0;
 const nextCustomLegKey = () => `leg-${++customLegSeq}`;
 
+function matchesCustomSelection(leg: CustomLegDraft): boolean {
+  const meta = parseOptionSymbolMeta(leg.symbol);
+  return meta !== null && leg.expiry !== null && meta.expiryMs === leg.expiry
+    && meta.optionType === leg.optionType && meta.strike === leg.strike;
+}
+
 function draftFromSymbol(symbol: string, side: Side, qty: string, expiryOverride?: number | null): CustomLegDraft {
   const clean = symbol.trim().toUpperCase();
   const meta = parseOptionSymbolMeta(clean);
@@ -636,12 +642,8 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
         if (leg.expiry === null) return leg;
         const rows = rowsByExpiry[leg.expiry];
         if (!rows?.length) return leg;
-        const meta = parseOptionSymbolMeta(leg.symbol);
-        const aligned = meta !== null && meta.expiryMs === leg.expiry && meta.optionType === leg.optionType && (leg.strike === null || meta.strike === leg.strike);
-        if (aligned) return leg;
-        const takenByOthers = new Set(current.filter(other => other.key !== leg.key).map(other => other.symbol));
-        const exact = leg.strike !== null ? rows.find(r => r.optionType === leg.optionType && r.strike === leg.strike) : undefined;
-        const matched = exact ?? pickContractRow(leg.expiry, leg.optionType, leg.strike, takenByOthers);
+        if (matchesCustomSelection(leg)) return leg;
+        const matched = rows.find(r => r.expiry === leg.expiry && r.optionType === leg.optionType && r.strike === leg.strike);
         if (!matched || matched.symbol === leg.symbol) return leg;
         changed = true;
         return { ...leg, symbol: matched.symbol, expiry: matched.expiry, strike: matched.strike, optionType: matched.optionType };
@@ -651,14 +653,16 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
   }, [isManualCustom, deskEnabled, activeTab, customLegs, rowsByExpiry, expiryRowErrors, knownExpiries, ensureExpiryRows]);
 
   const pendingCustomExpiryLeg = isManualCustom
-    ? customLegs.find(leg => leg.expiry !== null && knownExpiries.includes(leg.expiry) && parseOptionSymbolMeta(leg.symbol)?.expiryMs !== leg.expiry) ?? null
+    ? customLegs.find(leg => !matchesCustomSelection(leg)) ?? null
     : null;
   const pendingExpiryError = pendingCustomExpiryLeg?.expiry != null ? expiryRowErrors[pendingCustomExpiryLeg.expiry] ?? null : null;
   const customSyncProblem = !pendingCustomExpiryLeg
     ? null
     : pendingExpiryError
       ? `${utcDate(pendingCustomExpiryLeg.expiry)} 期权链加载失败：${pendingExpiryError}（点“立即刷新”或重选到期日重试）`
-      : `正在同步 ${utcDate(pendingCustomExpiryLeg.expiry)} 期权链合约，请稍候…`;
+      : pendingCustomExpiryLeg.expiry === null || rowsByExpiry[pendingCustomExpiryLeg.expiry]?.length
+        ? '没有匹配所选到期日、类型和行权价的期权合约，请重新选择。'
+        : `正在同步 ${utcDate(pendingCustomExpiryLeg.expiry)} 期权链合约，请稍候…`;
 
   const customDraft = validateCustomDraft(customLegs, customHedgeSide, customHedgeQty);
   const customDraftKey = isManualCustom
@@ -666,7 +670,7 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
       legs: customDraft.legs,
       hedge: customDraft.hedge,
       err: customDraft.error,
-      pending: pendingCustomExpiryLeg ? `${pendingCustomExpiryLeg.key}:${pendingCustomExpiryLeg.expiry}` : '',
+      selection: customLegs.map(({ expiry, optionType, strike }) => [expiry, optionType, strike]),
     })
     : '';
   const customMarketTick = market.data?.at ?? data?.market.at ?? 0;
@@ -803,10 +807,7 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
     setCustomLegs(current => current.map(leg => {
       if (leg.key !== key) return leg;
       const rows = nextExpiry !== null ? (rowsByExpiry[nextExpiry] ?? (market.data?.expiry === nextExpiry ? market.data.rows : [])) : [];
-      if (!rows.length) return { ...leg, expiry: nextExpiry, strike: nextStrike, optionType: nextType };
-      const exact = nextStrike !== null ? rows.find(r => r.optionType === nextType && r.strike === nextStrike) : undefined;
-      const takenByOthers = new Set(current.filter(other => other.key !== key).map(other => other.symbol));
-      const matched = exact ?? pickContractRow(nextExpiry!, nextType, nextStrike ?? leg.strike, takenByOthers);
+      const matched = rows.find(r => r.expiry === nextExpiry && r.optionType === nextType && r.strike === nextStrike);
       if (!matched) return { ...leg, expiry: nextExpiry, strike: nextStrike, optionType: nextType };
       return { ...leg, symbol: matched.symbol, expiry: matched.expiry, strike: matched.strike, optionType: matched.optionType };
     }));

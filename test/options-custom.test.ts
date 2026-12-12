@@ -891,6 +891,73 @@ test('多组并发失败路径与边界：pmBaseline 保护与失败回清、sta
   }
 });
 
+test('多组退役：旧组连续耗尽七天分窗的共享预算，下一轮仍会核实健康组并保留旧组保证金基线', async t => {
+  const s = setup();
+  try {
+    s.fake.marginMode = 'PORTFOLIO_MARGIN';
+    await s.market.refresh();
+    const open = async (symbol: string, requestId: string) => {
+      const plan = await s.engine.createPlan({ operation: 'open', mode: 'manual_custom', customLegs: [{ symbol, side: 'Buy', qty: '0.1' }] });
+      const { taskId } = await s.engine.startTask({ planId: plan.planId, requestId, confirmLive: true });
+      await until(() => TERMINAL.includes(s.engine.state().tasks[taskId]!.status));
+      assert.equal(s.engine.state().tasks[taskId]!.status, 'completed');
+      return taskId;
+    };
+    const slow = symbolOf(98_000, 'P', NEAR_DAY), fast = symbolOf(102_000, 'C', FAR_DAY);
+    const first = await open(slow, 'retire-slow-01'), second = await open(fast, 'retire-fast-02');
+    const state = s.engine.state();
+    state.tasks[first]!.acceptedAt -= 150 * DAY_MS;
+    const accepted = state.tasks[second]!.acceptedAt;
+    const baseline = state.pmBaseline;
+    assert.ok(baseline);
+    s.hooks.skewMs += HOUR_MS;
+    s.fake.positions.clear();
+    s.fake.closed.push({ symbol: fast, side: 'Buy', qty: '0.1', openTime: String(accepted), closeTime: String(accepted + 1_000), orderId: 'closed-fast' });
+
+    // Advance only the retirement deadline. All reads use the real client against FakeOptions.
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    let clock = 0, deadline = 0, budget = new AbortController();
+    t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+      if (ms !== 120_000) return timeout(ms);
+      deadline = clock + ms;
+      budget = new AbortController();
+      return budget.signal;
+    });
+    const fetch = s.fake.fetch;
+    const visited: string[] = [];
+    let positionsRead = 0;
+    s.fake.fetch = async (url, init) => {
+      const request = new URL(url);
+      if (request.pathname === '/v5/position/list') positionsRead++;
+      if (request.pathname === '/v5/position/get-closed-positions') {
+        const symbol = request.searchParams.get('symbol')!;
+        visited.push(symbol);
+        if (symbol === slow) clock += 6_000;
+        if (clock >= deadline) {
+          budget.abort();
+          throw budget.signal.reason;
+        }
+      }
+      return fetch(url, init);
+    };
+    await s.engine.reconcileOnce();
+    assert.deepEqual(visited, Array(20).fill(slow));
+    assert.equal(state.tasks[second]!.strategyStatus, 'open');
+    visited.length = 0;
+    positionsRead = 0;
+    await s.engine.reconcileOnce();
+    assert.equal(visited[0], fast);
+    assert.equal(positionsRead, 2);
+    assert.equal(state.tasks[second]!.strategyStatus, 'closed');
+    assert.equal(state.tasks[first]!.strategyStatus, 'open');
+    assert.deepEqual(state.pmBaseline, baseline);
+    assert.match(s.engine.stateView().positionsError ?? '', /平仓历史失败/);
+  } finally {
+    await s.engine.close();
+    s.dispose();
+  }
+});
+
 test('manual_custom 预览、永续缩放与端到端边界：固定目标按实际成交比例缩放、不污染 AI 提案、并发多组与平仓提醒', async () => {
   assert.equal(isCustomMode('ai_custom'), true);
   assert.equal(isCustomMode('manual_custom'), true);

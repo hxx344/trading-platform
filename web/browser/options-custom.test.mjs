@@ -60,6 +60,55 @@ async function setupDeskSite(t) {
 }
 
 describe('options manual_custom UI', { concurrency: 2 }, () => {
+  test('跨期组合在同到期日切换 Put 到 Call，链请求迟到、失败或重试都不会提交旧合约', async t => {
+    const { site, at } = await setupDeskSite(t);
+    const page = await openPage(t, browser, site, viewport);
+    await freeze(page, new Date(at).toISOString());
+    await page.goto(site.origin + '/#/options');
+    await page.locator('#optionsStrategy').selectOption('manual_custom');
+    await visibleText(page.locator('.chain-table'), /98,000/);
+    const held = Promise.withResolvers();
+    const expiryPattern = `**/api/options/market?expiry=${NEXT_EXPIRY}`;
+    await page.route(expiryPattern, async route => {
+      await held.promise;
+      await json(route, { message: '远月暂不可用' }, 502);
+    });
+    const farPut = symbolOf(102_000, 'P', '22NOV26');
+    const plans = [], previews = [];
+    page.on('request', req => {
+      if (req.url().endsWith('/api/options/plans')) plans.push(req.postDataJSON());
+      if (req.url().endsWith('/api/options/custom-preview')) previews.push(req.postDataJSON());
+    });
+    await page.locator('#customStrategyJson').fill(JSON.stringify({ legs: [
+      { symbol: PUT_98, side: 'Buy', qty: '0.1' }, { symbol: farPut, side: 'Buy', qty: '0.1' },
+    ] }));
+    await page.locator('#customJsonImportBtn').click();
+    await page.locator('.custom-cross-note').waitFor();
+    const risk = page.locator('.execution .confirm input[type="checkbox"]');
+    const open = page.getByRole('button', { name: '实盘开仓自定义组合' });
+    await risk.check();
+    assert.equal(await open.isEnabled(), true);
+    const before = previews.length;
+    await page.getByLabel('第 2 条腿类型').selectOption('Call');
+    assert.equal(await risk.isChecked(), false);
+    await risk.check();
+    assert.equal(await open.isDisabled(), true);
+    held.resolve();
+    await visibleText(page.locator('.strategy-panel'), /期权链加载失败：远月暂不可用/);
+    assert.equal(await open.isDisabled(), true);
+    assert.equal(previews.length, before);
+    assert.deepEqual(plans, []);
+    await page.unroute(expiryPattern);
+    await page.getByRole('button', { name: '立即刷新' }).click();
+    await page.locator('.custom-cross-note').waitFor();
+    assert.equal(await risk.isChecked(), false);
+    await risk.check();
+    await open.click();
+    await until(() => plans.length === 1);
+    assert.equal(plans[0].legs[1].symbol, CALL_102_FAR);
+    assert.ok(previews.length > before && previews.slice(before).every(p => p.legs[1].symbol === CALL_102_FAR));
+  });
+
   test('桌面 1280px：JSON 导入校验、跨期/单期预览切换、同步永续实盘开仓及多组并发与按组平仓', async t => {
     const { site, at, getEngine } = await setupDeskSite(t);
     const page = await openPage(t, browser, site, viewport);

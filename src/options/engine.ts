@@ -779,6 +779,9 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     return positions.rows;
   }
 
+  // A timed-out pass gives the next group first use of the full budget. Never carry partial history across passes.
+  let nextRetirementGroup: string | undefined;
+
   /**
    * A tracked leg the account no longer holds is retired only on closing evidence: the venue's closed-position history
    * since its group's opening covers at least the tracked (and opened) quantity, and a second position read still lacks it.
@@ -791,7 +794,10 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       const absent = Object.entries(state.trackedGroups[groupId] ?? {}).filter(([key]) => !present.has(key));
       if (absent.length) absentByGroup.push({ groupId, absent });
     }
+    const start = absentByGroup.findIndex(item => item.groupId === nextRetirementGroup);
+    nextRetirementGroup = undefined;
     if (!absentByGroup.length) return;
+    if (start > 0) absentByGroup.push(...absentByGroup.splice(0, start));
 
     const CLOCK_SKEW_SLACK_MS = 60_000;
     const end = now(), upper = end + CLOCK_SKEW_SLACK_MS;
@@ -883,7 +889,11 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
           }
         } catch (error) {
           groupErrors.push(`组合 ${groupId} 核对 ${symbol} 平仓历史失败：${describe(error)}`);
-          if (signal.aborted) { aborted = true; break; }
+          if (signal.aborted) {
+            nextRetirementGroup = absentByGroup[1]?.groupId;
+            aborted = true;
+            break;
+          }
           continue;
         }
         if (total + EPSILON >= required) {

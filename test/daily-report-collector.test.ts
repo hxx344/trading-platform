@@ -817,6 +817,22 @@ test('日报专项修复边界：永续停止与单所停滞不误报 all_live�
   }), { includeNews: false, includeOpportunities: false, now: NOW, signal: new AbortController().signal });
   assert.deepEqual(errPaths, ['report-summary'], 'DEX 断连或超时不得继续回退发 4 次重 IPC');
   assert.equal(dex503Col.payload.strategies.dex, undefined);
+  const readOptions = { includeNews: false, includeOpportunities: false, now: NOW, signal: new AbortController().signal };
+  const disabledDex = await collectDailyReportContext(makeBase({}), readOptions);
+  assert.equal(disabledDex.facts.sources.find(s => s.id === 'dex')?.status, 'disabled');
+  assert.equal(dex503Col.facts.sources.find(s => s.id === 'dex')?.status, 'unavailable');
+  assert.equal(dex404Col.facts.sources.find(s => s.id === 'dex')?.status, 'ok');
+  for (const [status, body] of [[503, null], [200, null], [200, { live: 'invalid' }], [404, null]] as const) {
+    const paths: string[] = [];
+    const report = await collectDailyReportContext(makeBase({
+      dexForward: async req => { paths.push(req.path); return { status, body }; },
+    }), readOptions);
+    assert.equal(paths.length, status === 404 ? 5 : 1);
+    assert.equal(report.facts.sources.find(s => s.id === 'dex')?.status, 'unavailable');
+    assert.equal(report.facts.moduleCounts.enabled, disabledDex.facts.moduleCounts.enabled + 1);
+    assert.equal(report.facts.moduleCounts.unavailable, disabledDex.facts.moduleCounts.unavailable + 1);
+    assert.equal(report.payload.strategies.dex, undefined);
+  }
 
   // D) 未配对的【服务启动】（OOM / SIGKILL 崩溃循环）与多余的第 2 次启动不得被过滤；跨 24h 边界的配对正常折叠
   const logsCol = await collectDailyReportContext(makeBase({

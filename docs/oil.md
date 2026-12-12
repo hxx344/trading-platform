@@ -639,3 +639,5 @@
    - **非目标**：原油实时盘口循环（`src/dual-leg/market-reader.ts`）及页面实时价差表暂不新增 Var 行；原油两腿、跨所、自动规则、海力士、金油不放行 Var；不在真实账户运行实盘下单或 `probes/`。
    - **实际验证**：见 [2026-12-11-oil-four-leg-var.md](reviews/2026-12-11-oil-four-leg-var.md)。已完成 `pnpm check`、`pnpm build:web`、定向单测与回归（`test/variational-oil.test.ts`、`test/four-leg.test.ts`、`test/oil-form.test.ts`、`test/oil-rules.test.ts`、`test/oil-rules-form.test.ts`、`test/four-leg-metrics.test.ts`、`test/four-leg-order-ack.test.ts`、`test/contract.test.ts`、`test/variational-send-fence.test.ts`、`test/native-spread.test.ts`、`test/native-spread-details.test.ts`、`test/executor.test.ts`、`test/feishu-alerts.test.ts`、`test/feishu-card.test.ts`、`web/test/order-confirm.test.mjs`、`web/test/page-transport.test.mjs`、`web/test/api.test.mjs`）、`web/browser/hynix.test.mjs`（7/7），`scripts/dev-hynix.ts` + Playwright（1280/390 视口，含动态剥离 Var 账户回落与零溢出/零页面报错），并完成 R3 高深度首轮审查与 `flash` 增量复审（0 P0 / 0 P1）。Windows 上 `test/oil.test.ts` 因目录 `fsync` 限制报 `EPERM`，由 Linux CI 覆盖。
    - **待实测事项**：真实账户 Var `BZ`/`CL` 询价、下单、活动委托与持仓回报仅经模拟/桩单测核验，真钱首跑须用户当次明确授权。
+
+四腿资金费刷新失败时，表单和预览均显示不可用及原因，即使上次行情还在有效期内也暂停显示合计。读取恢复后重新计算。#190 仅影响展示，无配置变更，可随程序回退至 v0.269.2。

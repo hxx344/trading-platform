@@ -58,6 +58,10 @@ test('four-leg funding: a missing rate, a failed read or a stale quote is unavai
   assert.deepEqual(missing, { ok: false, reason: 'binance CL 资金费率暂不可用' });
   const failed = fourLegFunding(legs, () => ({ quote: null, error: '读取失败（行情监控未开启或暂不可用）' }), name, now);
   assert.deepEqual(failed, { ok: false, reason: '读取失败（行情监控未开启或暂不可用）' });
+  const cached = (venue: string) => quote(venue, [70, 0.0001, 8], [66, 0.0001, 8]);
+  const refreshFailed = fourLegFunding(legs, venue => ({ quote: cached(venue), error: venue === 'binance' ? '刷新失败' : '' }), name, now);
+  assert.deepEqual(refreshFailed, { ok: false, reason: '刷新失败' });
+  assert.equal(fourLegFunding(legs, venue => ({ quote: cached(venue), error: '' }), name, now).ok, true);
   const stale = fourLegFunding(legs, venue => ({ quote: quote(venue, [70, 0.0001, 8], [66, 0.0001, 8]), error: '' }), name, now + 120_000);
   assert.equal(stale.ok, false);
 });

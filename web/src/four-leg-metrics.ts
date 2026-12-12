@@ -46,7 +46,7 @@ export function fourLegFunding(legs: readonly FundingLeg[], read: (venue: string
   for (const leg of legs) {
     const name = `${venueName(leg.venue)} ${SHORT[leg.symbol] ?? leg.symbol}`;
     const { quote, error } = read(leg.venue);
-    if (!quote) return { ok: false, reason: error || `${venueName(leg.venue)} 资金费读取中` };
+    if (error || !quote) return { ok: false, reason: error || `${venueName(leg.venue)} 资金费读取中` };
     if (externalQuoteStale(quote, now)) return { ok: false, reason: `${venueName(leg.venue)} 资金费报价已过期` };
     const side = leg.symbol === 'BZUSDT' ? quote.left : leg.symbol === 'CLUSDT' ? quote.right : null;
     if (!side || side.fundingRate === null || side.fundingPrice === null || !side.fundingIntervalHours) return { ok: false, reason: `${name} 资金费率暂不可用` };

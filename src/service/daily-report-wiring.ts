@@ -793,7 +793,7 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
       const fast = await read('report-summary');
       if (fast && fast.status === 200 && isObj(fast.body)) {
         const body = fast.body;
-        if (!body.state && !body.live && !body.scalp && !body.arb) return null;
+        if (![body.state, body.live, body.scalp, body.arb].some(isObj)) throw new Error('DEX 摘要缺少有效数据');
         return {
           state: projectDexState(body.state),
           live: projectDexLive(body.live),
@@ -803,7 +803,7 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
       }
       // Backward compatibility when executor talks to an older DEX process without GET report-summary (404).
       // If fast failed (null / timeout / 5xx), do not fall through to 4 heavier IPC calls.
-      if (!fast || fast.status !== 404) return null;
+      if (!fast || fast.status !== 404) throw new Error('DEX 摘要读取失败');
       const readOk = async (path: string) => {
         const reply = await read(path);
         return reply && reply.status === 200 ? reply.body : null;
@@ -814,7 +814,7 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
         readOk('scalp'),
         readOk('arb'),
       ]);
-      if (!stateRaw && !liveRaw && !scalpRaw && !arbRaw) return null;
+      if (![stateRaw, liveRaw, scalpRaw, arbRaw].some(isObj)) throw new Error('DEX 旧版接口均不可用');
       return {
         state: projectDexState(stateRaw),
         live: projectDexLive(liveRaw),

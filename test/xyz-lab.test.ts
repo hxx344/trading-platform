@@ -5,12 +5,14 @@ import http, { type IncomingMessage, type RequestOptions, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
 import { createReadTokens, READ_SCOPES } from '../src/read-token.ts';
-import { createXyzLabReader, snapshotView, type LabSnapshot, type PairResult } from '../src/service/xyz-lab.ts';
+import { createXyzLabReader, snapshotView, type LabResearch, type LabSnapshot, type PairResult } from '../src/service/xyz-lab.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
 import { createHarness } from './harness.ts';
 
 const now = Date.UTC(2026, 11, 12, 1);
 const symbols = ['NVDA', 'DRAM', 'SNDK', 'EWY', 'MU', 'SOXL', 'NBIS'];
+const v1: LabSnapshot = JSON.parse(readFileSync(new URL('./fixtures/xyz-lab-v1.json', import.meta.url), 'utf8'));
+const research: LabResearch = JSON.parse(readFileSync(new URL('./fixtures/xyz-lab-research.json', import.meta.url), 'utf8'));
 function example(t = now) {
   const pairs: PairResult[] = symbols.map(symbol => ({
     symbol, samples: 45, gaps: 0, signals: 3, entries: 1, netUsd: -1.25, drawdownUsd: 1.5,
@@ -26,14 +28,58 @@ function example(t = now) {
 }
 
 test('XYZ–IO schema 1 接受运行 v4 已发布 v5 的独立原型摘要，发布号不能回退', () => {
-  const input: unknown = JSON.parse(readFileSync(new URL('./fixtures/xyz-lab-v1.json', import.meta.url), 'utf8'));
-  const view = snapshotView(input, now);
-  assert.deepEqual(view, { now, state: 'ok', snapshot: input });
+  const view = snapshotView(v1, now);
+  assert.deepEqual(view, { now, state: 'ok', snapshot: v1 });
   const s = view.snapshot!;
   assert.equal(s.version, 4);
   assert.equal(s.iteration!.published, 5);
   assert.equal(snapshotView({ ...s, stream: null, iteration: null }, s.startedAt).state, 'waiting');
   assert.throws(() => snapshotView({ ...s, iteration: { ...s.iteration, revision: 4, published: 4 } }, now, s));
+});
+
+test('XYZ–IO 按本任轮次核实研究进度，性能、回放和指挥交接各自更新', () => {
+  const read = (r: LabResearch) => snapshotView({ ...v1, research: r }, now).snapshot!.research;
+  assert.deepEqual(read(research), research);
+  assert.notEqual(read(research)?.rows, research.rows);
+  const handover = { ...research, phase: 'handover' as const, limit: 2, focus: null };
+  assert.deepEqual(read(handover), handover);
+  const next = { ...handover, generation: 2, completed: 0, phase: 'idle' as const, trial: null };
+  assert.deepEqual(read(next), next);
+  const none = { ...next, generation: 1, rows: [] };
+  assert.deepEqual(read(none), none);
+  // 回放和研究窗口可以分开更新，按七标的合计核对同窗口，性能记录不参与。
+  const shifted = { ...research, rows: research.rows.map(row => ({ ...row, to: row.to - 1, samples: 125 })) };
+  assert.deepEqual(read(shifted), shifted);
+  assert.deepEqual(snapshotView({ ...v1, iteration: null, research }, now).snapshot!.research, research);
+  assert.deepEqual(snapshotView({ ...v1, research: null }, now).snapshot, { ...v1, research: null });
+  const previous = snapshotView({ ...v1, research }, now).snapshot;
+  assert.equal(snapshotView({ ...v1, research: { ...research, focus: null } }, now, previous).snapshot!.research, null);
+  assert.equal(snapshotView({ ...v1, research: { ...none, at: now + 1 } }, now + 1, previous).snapshot!.research, null);
+  assert.deepEqual(snapshotView({ ...v1, research: { ...next, at: now + 1 } }, now + 1, previous).snapshot!.research,
+    { ...next, at: now + 1 });
+  assert.throws(() => snapshotView({ ...v1, research, address: 'private' }, now));
+  assert.throws(() => snapshotView({ ...v1, research, iteration: { ...v1.iteration, trial: null } }, now));
+});
+
+test('XYZ–IO 拒绝错位轮次、严重时差、未核实文字与多余字段，仅撤下研究扩展', () => {
+  const [latest, earlier] = research.rows;
+  const change = (fields: object) => ({ rows: [{ ...latest, ...fields }, earlier] });
+  for (const invalid of [
+    { schema: 2 }, { at: now + 1 }, { generation: 0 }, { generation: 1_000_000 }, { completed: 1 }, { completed: -1 },
+    { limit: 0 }, { limit: 1001 }, { limit: 1 }, { limit: 2 }, { phase: 'idle' }, { phase: 'handover', focus: null },
+    { phase: 'done' }, { rows: [] }, { rows: Array(7).fill(latest) }, { path: 'private' }, { focus: '密钥' },
+    { focus: '观察'.repeat(25) }, { trial: { at: now + 1, state: 'flat' } }, { trial: { ...research.trial, id: 'private' } },
+    { at: now - 1, trial: { at: now, state: 'partial' } }, { trial: { at: now, state: 'unknown' } },
+    change({ version: 3 }), change({ samples: 13 }), change({ generation: 2 }), change({ round: 1 }),
+    change({ from: earlier.to - 1 }), change({ to: now + 1 }), change({ to: latest.from }), change({ samples: 0 }),
+    change({ finding: '结'.repeat(181) }), change({ topic: '题'.repeat(49) }), change({ next: '测'.repeat(101) }),
+    change({ conclusion: '原始结论' }), change({ finding: '观察 0xabc' }), change({ finding: '编号 12345678' }),
+    change({ topic: '检查 APIkey' }), change({ topic: '服务 127.0.0.1' }), change({ next: '复核\n结果' }),
+    change({ next: '参数 /tmp' }), change({ next: ' 复核' }), change({ next: 'NVDA' }),
+  ]) {
+    const view = snapshotView({ ...v1, research: { ...research, ...invalid } }, now);
+    assert.deepEqual(view, { now, state: 'ok', snapshot: { ...v1, research: null } }, JSON.stringify(invalid));
+  }
 });
 
 test('XYZ–IO 采集与迭代各自按源时间判断，重启后可保留上轮研究', () => {
@@ -99,7 +145,7 @@ test('XYZ–IO 只读回环请求合并并发、拒绝重定向及超长正文�
   let reply: (res: ServerResponse) => void = res => res.end(json.padEnd(32 * 1024));
   const seen: string[] = [];
   const server = http.createServer((req, res) => {
-    seen.push([req.method, req.url, req.headers['x-xyz-lab']].join(' '));
+    seen.push([req.method, req.url, req.headers['x-xyz-lab'], req.headers['x-xyz-research']].join(' '));
     res.setHeader('Content-Type', 'application/json');
     reply(res);
   });
@@ -115,7 +161,7 @@ test('XYZ–IO 只读回环请求合并并发、拒绝重定向及超长正文�
   });
   const read = createXyzLabReader();
   const results = await Promise.all(Array.from({ length: 10 }, read));
-  assert.deepEqual(seen, ['GET /v1/progress 1']);
+  assert.deepEqual(seen, ['GET /v1/progress 1 1']);
   assert.equal(options[0].hostname, '127.0.0.1');
   assert.equal(options[0].port, 18744);
   assert.equal(options[0].agent, false);
@@ -147,6 +193,16 @@ test('XYZ–IO 只读回环请求合并并发、拒绝重定向及超长正文�
   clock.mock.restore();
   reply = res => res.end(json);
   assert.equal((await read()).state, 'ok');
+  const fresh = { ...research, at: s.startedAt, completed: 0, rows: [], trial: null };
+  const older = { ...fresh, at: fresh.at - 1 };
+  reply = res => res.end(JSON.stringify({ ...s, research: fresh }));
+  assert.deepEqual((await read()).snapshot?.research, fresh);
+  reply = res => res.end(JSON.stringify({ ...s, research: older }));
+  for (let i = 0; i < 2; i++) assert.deepEqual((await read()).snapshot, { ...s, research: null });
+  reply = res => res.end(JSON.stringify({ ...s, research: fresh }));
+  assert.deepEqual((await read()).snapshot?.research, fresh);
+  reply = res => res.end(JSON.stringify({ ...s, startedAt: s.startedAt + 1, research: older }));
+  assert.deepEqual((await read()).snapshot?.research, older);
 });
 
 test('XYZ–IO 仅允许已登录会话无参数 GET，拒绝全部范围的只读令牌', async t => {

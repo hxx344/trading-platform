@@ -11,19 +11,31 @@ export type LabRound = { from: number; to: number; version: number } & (
 );
 export type LabStage = 'sync' | 'replay' | 'review' | 'done' | 'blocked';
 export type LabIteration = { revision: number; at: number; published: number; stage: LabStage; rounds: LabRound[] };
+export type LabStudy = {
+  generation: number; round: number; version: number; from: number; to: number; samples: number;
+  topic: string | null; finding: string | null; next: string | null;
+};
+const TRIAL_STATES = ['preparing', 'released', 'blocked', 'unfilled', 'flat', 'partial', 'review'] as const;
+export type LabResearch = {
+  schema: 1; at: number; generation: number; completed: number; limit: number;
+  phase: 'idle' | 'running' | 'handover'; focus: string | null; rows: LabStudy[];
+  trial: { at: number; state: typeof TRIAL_STATES[number] } | null;
+};
 export type LabStream = {
   from: number; to: number; cpuPercent: number; rssBytes: number;
   pairs: { symbol: string; xyz: number; io: number; advances: number; samples: number; stale: number }[];
 };
 export type LabSnapshot = {
   schema: 1; version: number; startedAt: number; segments: number; bytes: number; lastSealMs: number | null;
-  stream: LabStream | null; iteration: LabIteration | null;
+  stream: LabStream | null; iteration: LabIteration | null; research?: LabResearch | null;
 };
 export type XyzLabView = {
   now: number; state: 'ok' | 'waiting' | 'quiet' | 'unpaired' | 'stale' | 'offline' | 'error'; snapshot: LabSnapshot | null;
 };
 
 const SYMBOLS = ['NVDA', 'DRAM', 'SNDK', 'EWY', 'MU', 'SOXL', 'NBIS'];
+const DISPLAY_WORDS = new Set([...SYMBOLS, 'XYZ', 'IO', 'WS', 'HTTP', 'REST', 'IOC', 'API', 'P', 'bp', 'ms', 's',
+  'USDC', 'USD', 'CPU', 'RSS', 'MiB', 'GB', 'r', 'k']);
 const LIMIT = 32 * 1024;
 const DAY = 86_400_000;
 const count = (value: unknown, minimum = 0) => integer(value, minimum, 1e13 - 1, '计数');
@@ -97,8 +109,51 @@ function readIteration(value: unknown, now: number): LabIteration {
   return { revision: count(row.revision, 1), at, published, stage, rounds };
 }
 
-export function snapshotView(input: unknown, now: number, previous: LabSnapshot | null = null): XyzLabView {
-  const row = exactSecretKeys(input, ['schema', 'version', 'startedAt', 'segments', 'bytes', 'lastSealMs', 'stream', 'iteration']);
+// 仅接收专门撰写的展示短句，和原型各自校验。不得回退为实验日志或原始结论。
+function displayText(value: unknown, max: number): string | null {
+  if (value === null) return null;
+  if (typeof value !== 'string' || !value.length || value.length > max || value.trim() !== value ||
+      !/\p{Script=Han}/u.test(value) || /[^\p{Script=Han}a-zA-Z0-9 ，。！？、（）%＋+−–×≥≤≈.·-]/u.test(value) ||
+      /\d{8}|(?:\d+\.){2}|[.](?!\d)|\b0x|(?:私钥|密钥|密码|令牌|签名串)/iu.test(value) ||
+      !(value.match(/[a-zA-Z]+/g) ?? []).every(word => DISPLAY_WORDS.has(word))) throw Error('展示短句无效');
+  return value;
+}
+
+function readResearch(value: unknown, now: number, iteration: LabIteration | null): LabResearch {
+  const row = exactSecretKeys(value, ['schema', 'at', 'generation', 'completed', 'limit', 'phase', 'focus', 'rows', 'trial']);
+  const at = integer(row.at, 1, now, '回传时间');
+  const generation = integer(row.generation, 1, 999_999, '任次'), limit = integer(row.limit, 1, 1000, '任期');
+  const completed = integer(row.completed, 0, limit, '有效轮次'), total = (generation - 1) * limit + completed;
+  const phase = oneOf(row.phase, ['idle', 'running', 'handover'], '指挥阶段'), focus = displayText(row.focus, 48);
+  if (row.schema !== 1 || (phase === 'handover') !== (completed === limit) || (phase !== 'running' && focus !== null) ||
+      !Array.isArray(row.rows) || row.rows.length !== Math.min(6, total)) throw Error('研究进度无效');
+  const rows: LabStudy[] = [];
+  for (const item of row.rows) {
+    const r = exactSecretKeys(item, ['generation', 'round', 'version', 'from', 'to', 'samples', 'topic', 'finding', 'next']);
+    const index = total - rows.length - 1;
+    const owner = Math.floor(index / limit) + 1, round = index % limit + 1;
+    const from = count(r.from, 1), to = count(r.to, 1), version = count(r.version, 1), samples = count(r.samples, 1);
+    if (r.generation !== owner || r.round !== round || to <= from || to - from > DAY || to > (rows.at(-1)?.from ?? at)) {
+      throw Error('研究轮次或窗口无效');
+    }
+    const replay = iteration?.rounds.find(x => x.kind === 'replay' && x.from === from && x.to === to);
+    if (replay?.kind === 'replay' && (replay.version !== version || replay.pairs.reduce((sum, p) => sum + p.samples, 0) !== samples)) {
+      throw Error('研究与回放不符');
+    }
+    rows.push({ generation: owner, round, version, from, to, samples, topic: displayText(r.topic, 48),
+      finding: displayText(r.finding, 180), next: displayText(r.next, 100) });
+  }
+  let trial: LabResearch['trial'] = null;
+  if (row.trial !== null) {
+    const t = exactSecretKeys(row.trial, ['at', 'state']);
+    trial = { at: integer(t.at, 1, at, '测时记录时间'), state: oneOf(t.state, TRIAL_STATES, '测时状态') };
+  }
+  return { schema: 1, at, generation, completed, limit, phase, focus, rows, trial };
+}
+
+export function snapshotView(input: unknown, now: number, previous: LabSnapshot | null = null,
+  verifiedResearch = previous?.research): XyzLabView {
+  const row = exactSecretKeys(input, ['schema', 'version', 'startedAt', 'segments', 'bytes', 'lastSealMs', 'stream', 'iteration'], ['research']);
   const version = count(row.version, 1), startedAt = count(row.startedAt, 1);
   if (row.schema !== 1 || startedAt > now) throw Error('摘要无效');
   const stream = row.stream === null ? null : readStream(row.stream, startedAt, now);
@@ -118,17 +173,31 @@ export function snapshotView(input: unknown, now: number, previous: LabSnapshot 
   }
   const state = now - (stream?.to ?? startedAt) > 45_000 ? 'stale' : !stream ? 'waiting'
     : !stream.pairs.some(p => p.xyz || p.io) ? 'quiet' : !stream.pairs.some(p => p.samples) ? 'unpaired' : 'ok';
-  return { now, state, snapshot: {
+  const snapshot: LabSnapshot = {
     schema: 1, version, startedAt, segments: count(row.segments), bytes: count(row.bytes),
     lastSealMs: row.lastSealMs === null ? null : metric(row.lastSealMs), stream, iteration,
-  } };
+  };
+  // 旧版省略扩展。新原型尚未回传或扩展无效时，仅撤下本次研究展示，独立采集与验证仍可读取。
+  if (Object.hasOwn(row, 'research')) {
+    try {
+      const next = row.research === null ? null : readResearch(row.research, now, iteration);
+      if (next && verifiedResearch && previous && startedAt <= previous.startedAt &&
+          (next.at < verifiedResearch.at || next.generation < verifiedResearch.generation ||
+            (next.generation === verifiedResearch.generation && next.completed < verifiedResearch.completed) ||
+            (next.at === verifiedResearch.at && JSON.stringify(next) !== JSON.stringify(verifiedResearch)))) throw Error('研究进度倒退');
+      snapshot.research = next;
+    } catch {
+      snapshot.research = null;
+    }
+  }
+  return { now, state, snapshot };
 }
 
 // 固定回环地址、独立连接，不使用全局代理或跟随重定向。截止时间覆盖建连、响应头和整个响应体。
 async function progress(): Promise<unknown> {
   const res = await new Promise<IncomingMessage>((resolve, reject) => {
     const req = http.get({ hostname: '127.0.0.1', port: 18744, path: '/v1/progress', agent: false,
-      headers: { 'X-XYZ-Lab': '1' }, signal: AbortSignal.timeout(1500), maxHeaderSize: 4096 }, resolve);
+      headers: { 'X-XYZ-Lab': '1', 'X-XYZ-Research': '1' }, signal: AbortSignal.timeout(1500), maxHeaderSize: 4096 }, resolve);
     req.on('error', reject);
     req.on('upgrade', (_, socket) => { socket.destroy(); reject(Error('响应无效')); });
   });
@@ -150,10 +219,14 @@ async function progress(): Promise<unknown> {
 
 export function createXyzLabReader(): () => Promise<XyzLabView> {
   let previous: LabSnapshot | null = null;
+  // 无效或缺失的扩展不能降低同一次运行中已核实的研究水位，也不能继续当作有效内容展示。
+  let verifiedResearch: LabResearch | null = null;
   let pending: Promise<XyzLabView> | undefined;
   async function load(): Promise<XyzLabView> {
     try {
-      const view = snapshotView(await progress(), Date.now(), previous);
+      const view = snapshotView(await progress(), Date.now(), previous, verifiedResearch);
+      if (!previous || (view.snapshot && view.snapshot.startedAt > previous.startedAt)) verifiedResearch = null;
+      if (view.snapshot?.research) verifiedResearch = view.snapshot.research;
       previous = view.snapshot;
       return view;
     } catch (error) {

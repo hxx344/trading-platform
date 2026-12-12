@@ -1,11 +1,17 @@
 import { useState } from 'react';
 import { Activity, ChevronDown, ClipboardCheck, FlaskConical, RefreshCw, Server } from 'lucide-react';
-import type { LabRound, LabSnapshot, LabStage, LabStream, PairResult, XyzLabView } from '../../src/service/xyz-lab.ts';
+import type { LabResearch, LabRound, LabSnapshot, LabStage, LabStream, LabStudy, PairResult, XyzLabView } from '../../src/service/xyz-lab.ts';
 import { Callout, StatePanel, TableEmpty } from './StateViews.tsx';
 import { useCoarseNow, useLiveResource } from './use-live-resource.ts';
 
 const STAGES: Record<LabStage, string> = { sync: '同步中', replay: '回放中', review: '复核中', done: '已完成', blocked: '受阻' };
+const PHASES = { idle: '空闲', running: '研究中', handover: '交接中' };
+const TRIALS = {
+  preparing: '准备中', released: '工具已发布，待服务器回执', blocked: '预检受阻', unfilled: '未成交',
+  flat: '双腿成交，持仓已归零', partial: '部分成交，持仓已归零', review: '需要人工核账',
+};
 const HOUR = 3_600_000;
+const REFRESH_SECONDS = 2;
 const CHECK_MINUTES = 15;
 const LATE_MINUTES = 2 * CHECK_MINUTES;
 const stamp = (at: number) => new Date(at + 8 * HOUR).toISOString().slice(0, 19).replace('T', ' ');
@@ -66,19 +72,91 @@ function outcome(round: LabRound) {
   };
 }
 
+function Study({ row, rounds, latest }: { row: LabStudy; rounds: LabRound[]; latest: boolean }) {
+  // 研究账本与验证窗口独立滚动，不能按数组下标或单独按版本联读。
+  const replay = rounds.find(r => r.kind === 'replay' && r.version === row.version && r.from === row.from && r.to === row.to);
+  const proof = replay?.kind === 'replay' ? replay.pairs.reduce((total, p) => ({
+    samples: total.samples + p.samples, signals: total.signals + p.signals,
+    entries: total.entries + p.entries, gaps: total.gaps + p.gaps,
+  }), { samples: 0, signals: 0, entries: 0, gaps: 0 }) : null;
+  return <article className="xyz-study">
+    <div className="xyz-line">
+      <b>{latest && '最近完成 · '}第 {row.generation} 任 · 第 {row.round} 轮</b>
+      <span>r{row.version} · 证据窗口 {period(row)}</span>
+    </div>
+    <h3>{row.topic ?? '课题未回传'}</h3>
+    <dl>
+      <dt>发现</dt><dd>{row.finding ?? '未回传'}</dd>
+      <dt>下一步</dt><dd>{row.next ?? '未回传'}</dd>
+    </dl>
+    <div className="xyz-evidence">
+      <span>双腿样本 <b>{count(row.samples)}</b></span>
+      {proof?.samples === row.samples ? <>
+        <span>配对信号 <b>{count(proof.signals)}</b></span>
+        <span>模拟入场 <b>{count(proof.entries)}</b></span>
+        <span>缺口行 <b className={proof.gaps ? 'xyz-warn' : undefined}>{count(proof.gaps)}</b></span>
+      </> : <span>暂无与本轮对应的模拟回放</span>}
+    </div>
+  </article>;
+}
+
+function Research({ research, snapshot, old, now }: {
+  research: LabResearch; snapshot: LabSnapshot; old: boolean; now: number;
+}) {
+  const { generation, completed, limit, phase, at, trial, rows, focus } = research;
+  const { iteration, stream } = snapshot;
+  const late = now - at > LATE_MINUTES * 60_000;
+  const task = phase === 'running' ? focus ?? '本轮课题未回传' : phase === 'handover' ? '等待下一任指挥接手' : '等待下一轮研究';
+  return <>
+    {late && <Callout tone="warning">研究进度超过 {LATE_MINUTES} 分钟未更新，当前阶段尚未确认。</Callout>}
+    <section className="panel xyz-research" aria-label="研究进度">
+      <header className="xyz-lead">
+        <div>
+          <h2><FlaskConical size={16} aria-hidden />第 {generation} 任指挥
+            <span className={old || late ? 'xyz-warn' : undefined}>{(old || late) && '上次阶段 · '}{PHASES[phase]}</span>
+          </h2>
+          <p>{task}</p>
+          <div className="xyz-line"><span>进度回传 {stamp(at)}</span><span>本机约每 {CHECK_MINUTES} 分钟检查一次</span></div>
+        </div>
+        <div className="xyz-term">
+          <div className="xyz-line"><span>本任有效轮次</span><strong>{count(completed)} / {count(limit)}</strong></div>
+          <progress aria-label="本任有效轮次" value={completed} max={limit} />
+          <small>每满 {count(limit)} 轮交接</small>
+        </div>
+      </header>
+      {rows.length ? <Study latest row={rows[0]} rounds={iteration?.rounds ?? []} /> : <TableEmpty>尚无已核实的研究轮次</TableEmpty>}
+      <div className="cs-meta xyz-trial">
+        <span>NVDA 单次测时 · <b className={trial?.state === 'review' || trial?.state === 'blocked' ? 'xyz-warn' : undefined}>
+          {trial ? TRIALS[trial.state] : '未回传'}</b></span>
+        {trial && <span>测时记录 {stamp(trial.at)}</span>}
+      </div>
+      <div className="cs-meta">
+        <span>{old ? '上次运行版' : '采集运行版'} r{snapshot.version} · 最近核实发布版 {iteration ? 'r' + iteration.published : '未知'}</span>
+        <span>{stream ? '采集截止 ' + stamp(stream.to) : '尚无完整采集窗口'}</span>
+      </div>
+      {rows.length > 1 && <details className="cs-event xyz-past">
+        <summary>回看此前 {rows.length - 1} 轮研究<ChevronDown size={16} aria-hidden /></summary>
+        {rows.slice(1).map(row => <Study key={row.generation + '-' + row.round} row={row} rounds={iteration?.rounds ?? []} latest={false} />)}
+      </details>}
+    </section>
+  </>;
+}
+
 function Overview({ snapshot, now, old }: { snapshot: LabSnapshot; now: number; old: boolean }) {
   const { version, iteration } = snapshot;
   const late = iteration && now - iteration.at > LATE_MINUTES * 60_000;
   const latest = iteration?.rounds[0];
   const result = latest && outcome(latest);
   return <>
+    <Callout>{snapshot.research === undefined ? '当前原型仅提供采集和验证摘要，尚无指挥轮次与课题。'
+      : '研究进度尚未回传或未通过校验，暂时只显示采集和验证摘要。'}</Callout>
     <div className="cs-summary xyz-summary">
       <div><span><Server size={16} aria-hidden />{old ? '上次运行版' : '采集运行版'}</span>
         <strong>r{version}</strong>
         <small>最近核实发布版 {iteration ? 'r' + iteration.published : '未知'}</small>
         <small>采集约每 15 秒更新</small>
       </div>
-      <div><span><FlaskConical size={16} aria-hidden />{old || late ? '上次迭代阶段' : '本机迭代阶段'}</span>
+      <div><span><FlaskConical size={16} aria-hidden />{old || late ? '上次验证阶段' : '本机验证阶段'}</span>
         <strong className={iteration?.stage === 'blocked' || late ? 'xyz-warn' : undefined}>
           {iteration ? STAGES[iteration.stage] : '等待进度'}
         </strong>
@@ -144,39 +222,51 @@ function Replay({ pairs }: { pairs: PairResult[] }) {
   </>;
 }
 
-function RoundDetail({ round, first }: { round: LabRound; first: boolean }) {
+function RoundDetail({ round, first, showReason }: { round: LabRound; first: boolean; showReason: boolean }) {
   const [opened, setOpened] = useState(first);
   const result = outcome(round);
   return <details className="cs-event xyz-round" open={opened} onToggle={e => setOpened(e.currentTarget.open)}>
     <summary><b>{round.kind === 'performance' ? '本机性能' : '模拟回放'} · r{round.version}</b>
       <span>{period(round)}</span><b>{result.title}</b><ChevronDown size={16} aria-hidden /></summary>
-    {round.kind === 'replay' ? <Replay pairs={round.pairs} /> :
+    {round.kind === 'replay' ? <>
+      {showReason && <div className="cs-meta"><span>{result.detail}</span></div>}
+      <Replay pairs={round.pairs} />
+    </> :
       <div className="cs-meta"><span>真实窗口 · 本机回放耗时</span><b>{result.detail}</b></div>}
   </details>;
 }
 
-function History({ rounds }: { rounds: LabRound[] }) {
+function History({ snapshot, old, now }: { snapshot: LabSnapshot; old: boolean; now: number }) {
+  const { iteration, research } = snapshot;
+  const rounds = iteration?.rounds ?? [];
+  const late = iteration && now - iteration.at > LATE_MINUTES * 60_000;
   return <section className="panel">
     <div className="panel-heading"><h2><ClipboardCheck size={16} aria-hidden />验证记录</h2>
       <span className="status-line">按回传顺序 · 时间为回放窗口</span></div>
+    {research && iteration && <div className="cs-meta xyz-metrics">
+      <span className={late || iteration.stage === 'blocked' ? 'xyz-warn' : undefined}>
+        {old || late ? '上次验证阶段' : '本机验证阶段'} · {STAGES[iteration.stage]}{late && '（超过 ' + LATE_MINUTES + ' 分钟未更新）'}
+      </span>
+      <span>验证回传 {stamp(iteration.at)}</span>
+    </div>}
     {!rounds.length && <TableEmpty>等待首份验证记录</TableEmpty>}
     {rounds.map((round, index) => <RoundDetail key={[round.kind, round.version, round.from, round.to].join('-')}
-      round={round} first={index === 0} />)}
+      round={round} first={index === 0} showReason={!!research || index > 0} />)}
   </section>;
 }
 
 export function XyzLabPage({ onExpired }: { onExpired: () => void }) {
-  const { data, status, receivedAt, error, refresh } = useLiveResource<XyzLabView>('/api/xyz-lab', { intervalMs: 10_000, parse: parseView, onExpired });
+  const { data, status, receivedAt, error, refresh } = useLiveResource<XyzLabView>('/api/xyz-lab', { intervalMs: REFRESH_SECONDS * 1000, parse: parseView, onExpired });
   const localNow = useCoarseNow(5_000, receivedAt);
   const now = (data?.now ?? 0) + (receivedAt === null ? 0 : Math.max(0, localNow - receivedAt));
   const snapshot = data?.snapshot;
   const stream = snapshot?.stream;
-  const stale = snapshot && now - (stream?.to ?? snapshot.startedAt) > 45_000;
+  const stale = data?.state === 'stale' || !!snapshot && now - (stream?.to ?? snapshot.startedAt) > 45_000;
   const problem = status === 'offline' ? '网络离线' : error instanceof SummaryUnavailable ? error.message
-    : error ? '刷新失败' : data && (ISSUES[data.state] ?? (stale ? ISSUES.stale : null));
+    : error ? '刷新失败' : data && data.state !== 'stale' && ISSUES[data.state];
   return <div className="feature-stack cs-page xyz-page" data-xyz-lab>
     <header className="wb-heading">
-      <div><h1>XYZ–IO 迭代</h1><p>只读研究 · 每 10 秒刷新 · 北京时间</p></div>
+      <div><h1>XYZ–IO 迭代</h1><p>只读研究 · 每 {REFRESH_SECONDS} 秒刷新 · 北京时间</p></div>
       <div className="cs-controls">
         {data && <span className="status-line">平台查询 {stamp(data.now)}</span>}
         <button type="button" className="button secondary" disabled={status === 'loading'} onClick={() => void refresh()}>
@@ -187,11 +277,13 @@ export function XyzLabPage({ onExpired }: { onExpired: () => void }) {
       ? <Callout tone="warning">{problem}，保留上次快照。{stream ? '采集窗口截止 ' + stamp(stream.to) + '。' : '自 ' + stamp(snapshot.startedAt) + ' 启动后尚无完整采集窗口。'}</Callout>
       : <StatePanel kind="error" title={problem} detail="暂时没有可用快照，恢复连接后自动重试。" />)}
     {!data && !problem && <StatePanel kind="loading" title="正在读取迭代进度" />}
-    {!problem && data?.state === 'quiet' && <Callout tone="warning">采集进程有响应，最近窗口未收到盘口帧。下方验证记录来自历史窗口。</Callout>}
-    {!problem && data?.state === 'unpaired' && <Callout tone="warning">最近窗口收到盘口帧，但没有合格的双腿样本。下方验证记录来自历史窗口。</Callout>}
-    {snapshot && <Overview snapshot={snapshot} now={now} old={!!problem} />}
-    {data?.state === 'waiting' && !problem && <Callout>等待首个 15 秒窗口，采集统计尚未形成。</Callout>}
-    {snapshot && <History rounds={snapshot.iteration?.rounds ?? []} />}
+    {!problem && stale && <Callout tone="warning">采集已过期，超过 45 秒未收到完整窗口。{stream && '采集截止 ' + stamp(stream.to) + '。'}</Callout>}
+    {!problem && !stale && data?.state === 'quiet' && <Callout tone="warning">采集进程有响应，最近窗口未收到盘口帧。下方验证记录来自历史窗口。</Callout>}
+    {!problem && !stale && data?.state === 'unpaired' && <Callout tone="warning">最近窗口收到盘口帧，但没有合格的双腿样本。下方验证记录来自历史窗口。</Callout>}
+    {snapshot && (snapshot.research ? <Research research={snapshot.research} snapshot={snapshot} now={now} old={!!problem} />
+      : <Overview snapshot={snapshot} now={now} old={!!problem} />)}
+    {data?.state === 'waiting' && !problem && !stale && <Callout>等待首个 15 秒窗口，采集统计尚未形成。</Callout>}
+    {snapshot && <History snapshot={snapshot} now={now} old={!!problem} />}
     {snapshot && stream && <Capture stream={stream} snapshot={snapshot} />}
   </div>;
 }

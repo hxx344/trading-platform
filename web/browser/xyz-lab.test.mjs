@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { after, before, test } from 'node:test';
 import { join } from 'node:path';
+import { snapshotView } from '../../src/service/xyz-lab.ts';
 import { hidden, launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
 
 let browser;
@@ -35,6 +37,7 @@ for (const size of [viewport, mobile]) test('研究室迭代状态、时效、�
   view = { now, state: 'ok', snapshot };
   await refresh.click();
   await panel.getByText('已完成', { exact: true }).waitFor();
+  await panel.getByText(/当前原型仅提供采集和验证摘要/).waitFor();
   const replayTable = panel.getByRole('table', { name: '按标的统计模拟回放' });
   assert.equal(await replayTable.locator('tbody tr').count(), 7);
   assert.equal(await replayTable.getByText('—', { exact: true }).count(), 14);
@@ -91,4 +94,86 @@ for (const size of [viewport, mobile]) test('研究室迭代状态、时效、�
     await hidden(page, false);
     await panel.getByText('复核中', { exact: true }).waitFor();
   }
+});
+
+const source = JSON.parse(readFileSync(new URL('../../test/fixtures/xyz-lab-v1.json', import.meta.url), 'utf8'));
+const sample = JSON.parse(readFileSync(new URL('../../test/fixtures/xyz-lab-research.json', import.meta.url), 'utf8'));
+const progress = {
+  ...sample, completed: 6,
+  rows: [
+    ...sample.rows.map(r => ({ ...r, round: r.round + 4 })),
+    ...['复核七个标的的缺口', '检查时间戳推进', '统计双腿信号', '校验首个窗口'].map((topic, i) => ({
+      ...sample.rows[1], round: 4 - i, topic, finding: null,
+      from: sample.rows[1].from - (i + 1) * 60_000, to: sample.rows[1].to - (i + 1) * 60_000,
+    })),
+  ],
+};
+
+for (const size of [viewport, mobile]) test('研究室课题、交接、证据窗口与单次测时 ' + size.width, async t => {
+  const { at, rows } = progress;
+  let view = snapshotView({ ...source, research: progress }, at);
+  const site = await serve(t, () => ({ views: { xyzLab: async () => view } }));
+  const page = await openPage(t, browser, site, size);
+  await page.goto(site.origin + '/#/xyz-lab');
+  const panel = page.locator('[data-xyz-lab]');
+  const research = panel.getByRole('region', { name: '研究进度' });
+  const bar = research.getByRole('progressbar', { name: '本任有效轮次' });
+  const refresh = panel.getByRole('button', { name: '刷新' });
+  const latest = research.locator('article').first();
+  await research.getByText(progress.focus).waitFor();
+  assert.equal(await bar.getAttribute('value'), '6');
+  assert.equal(await bar.getAttribute('max'), '12');
+  for (const text of [rows[0].topic, rows[0].finding, rows[0].next, '双腿样本 14', '配对信号 3', '模拟入场 3', '缺口行 1']) {
+    await latest.getByText(text, { exact: true }).waitFor();
+  }
+  await research.getByText('工具已发布，待服务器回执').waitFor();
+  await research.getByText('测时记录 2026-12-12 08:59:30').waitFor();
+  assert.equal(await research.getByText(/未下单|未成交/).count(), 0);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+  if (process.env.TP_LAB_SHOTS) {
+    await page.screenshot({ path: join(process.env.TP_LAB_SHOTS, 'research-' + size.width + '.png'), fullPage: true, animations: 'disabled' });
+  }
+  const past = research.getByText('回看此前 5 轮研究');
+  await past.focus();
+  await page.keyboard.press('Enter');
+  await research.getByText(rows[1].finding).waitFor();
+  assert.equal(await research.getByRole('article').count(), 6);
+  assert.equal(await research.getByText('暂无与本轮对应的模拟回放').count(), 5);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+  const handover = { ...progress, completed: 12, phase: 'handover', focus: null,
+    rows: rows.map(row => ({ ...row, round: row.round + 6, from: row.from - 1 })), trial: { at, state: 'review' } };
+  view = snapshotView({ ...source, research: handover }, at + 46_000);
+  await page.waitForResponse(r => r.url().endsWith('/api/xyz-lab'), { timeout: 5_000 });
+  await research.getByText('等待下一任指挥接手').waitFor();
+  await panel.getByText(/采集已过期/).waitFor();
+  await research.getByText('交接中', { exact: true }).waitFor();
+  await research.getByText('需要人工核账').waitFor();
+  assert.equal(await bar.getAttribute('value'), '12');
+  await latest.getByText('暂无与本轮对应的模拟回放').waitFor();
+  assert.equal(await latest.getByText(/配对信号|模拟入场|缺口行/).count(), 0);
+  assert.ok(await research.getByText(rows[1].finding).isVisible(), '刷新后保留展开状态');
+  const later = at + 31 * 60_000;
+  const idle = { ...handover, generation: 2, completed: 0, phase: 'idle', trial: null };
+  view = snapshotView({ ...source, stream: { ...source.stream, from: later - 15_000, to: later }, research: idle }, later);
+  await refresh.click();
+  await panel.getByText(/研究进度超过 30 分钟未更新/).waitFor();
+  await research.getByText('上次阶段 · 空闲').waitFor();
+  await research.getByText(/第 2 任指挥/).waitFor();
+  await latest.getByText(/最近完成 · 第 1 任 · 第 12 轮/).waitFor();
+  await research.getByText('NVDA 单次测时 · 未回传').waitFor();
+  assert.equal(await bar.getAttribute('value'), '0');
+  assert.equal(await panel.getByText(/采集已过期/).count(), 0);
+  view = { now: later, state: 'error', snapshot: null };
+  await refresh.click();
+  await panel.getByText(/摘要异常.*保留上次快照/).waitFor();
+  await latest.getByText(rows[0].finding).waitFor();
+  view = snapshotView({ ...source, research: null }, at);
+  await refresh.click();
+  await panel.getByText(/研究进度尚未回传或未通过校验/).waitFor();
+  assert.equal(await research.count(), 0);
+  assert.equal(await panel.getByRole('table', { name: '按标的统计模拟回放' }).locator('tbody tr').count(), 7);
+  view = snapshotView({ ...source, research: { ...idle, generation: 1, rows: [] } }, at);
+  await refresh.click();
+  await research.getByText('尚无已核实的研究轮次').waitFor();
+  assert.equal(await research.locator('article').count(), 0);
 });

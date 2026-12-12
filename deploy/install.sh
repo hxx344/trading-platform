@@ -1944,6 +1944,12 @@ reconcile_crowdsec() {
   if [[ -e "$observer_dir" || -L "$observer_dir" ]]; then
     if ! owned_observer_unit "$UNIT_DIR/$observer.service" ||
         [[ ! -d "$observer_dir" || -L "$observer_dir" || $(stat -c '%u:%G %a' -- "$observer_dir") != "0:$SERVICE_USER 750" ]]; then
+      # Stop only our own pair before systemd can change a repurposed directory on the next firing.
+      if owned_observer_unit "$UNIT_DIR/$observer.service" && owned_observer_unit "$UNIT_DIR/$observer.timer"; then
+        steady systemctl disable --now --quiet "$observer.timer" || return 1
+        steady systemctl stop "$observer.service" || return 1
+        changes+=('已停止拦截统计采集（运行目录已被其他服务使用）')
+      fi
       skipped+=('拦截统计（保留已有同名目录）')
       return 0
     fi

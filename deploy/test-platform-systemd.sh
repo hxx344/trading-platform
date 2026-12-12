@@ -1003,6 +1003,8 @@ const dir = process.argv[2];
 writeFileSync(dir + '/wal-ready', '');
 const deadline = Date.now() + 90000;
 while (existsSync(dir) && !existsSync(dir + '/wal-done') && Date.now() < deadline) await delay(100);
+// The following tests have no writer holding WAL sidecars open on the read-only mount.
+db.exec('PRAGMA busy_timeout=2000; PRAGMA journal_mode=DELETE');
 db.close();
 JS
 wal_pid=$!
@@ -1023,8 +1025,23 @@ if runuser -u "$service" -- test -w "$snapshot" || runuser -u "$service" -- test
    runuser -u "$control" -- test -r "$snapshot"; then echo 'CrowdSec isolation failure' >&2; exit 1; fi
 body=$(curl --noproxy '*' -fsS --max-time 3 -b "$fixture/cookie" "$(url /api/crowdsec)")
 [[ "$body" == *'"packets":42'* && "$body" != *fixture-private* ]]
+# A live timer must not reclaim a directory that changed owner between installations.
+chgrp "$control" "$observer_dir"
+chmod 0770 "$observer_dir"
+touch "$observer_dir/unrelated"
+install_release 8
+if systemctl is-active --quiet "$service-crowdsec.timer" || systemctl is-enabled --quiet "$service-crowdsec.timer"; then
+  echo 'Observer still armed on repurposed directory' >&2; exit 1
+fi
+[[ $(stat -c '%U:%G %a' "$observer_dir") == "root:$control 770" && -f "$observer_dir/unrelated" ]]
+chgrp "$service" "$observer_dir"
+chmod 0750 "$observer_dir"
+install_release 8
+systemctl is-active --quiet "$service-crowdsec.timer"
+login
 # Reject a linked source, retain the good sample, and report a failed first read without leaking details.
 systemctl stop "$service-crowdsec.timer"
+systemctl stop "$service-crowdsec.service"
 if TP_UPDATE_DIR="$observer_dir/subdir" install_release 8; then echo 'Observer directory reassigned' >&2; exit 1; fi
 grep -q '与已启用的拦截统计目录重叠' "$fixture/out"
 [[ ! -e "$observer_dir/subdir" ]]
@@ -1045,7 +1062,6 @@ mv -Tf "$db_path.saved" "$db_path"
 systemctl reset-failed "$service-crowdsec.service"
 systemctl start "$service-crowdsec.service"
 grep -Fq '"packets":42' "$snapshot"
-touch "$observer_dir/unrelated"
 echo 'Roll back to the last two-process release and upgrade to the independent market again'
 bash "$root/deploy/install.sh" --package "$previous" >"$fixture/out" 2>&1
 [[ ! -e "$unitdir/$service-crowdsec.timer" && ! -e "$unitdir/$service-crowdsec.service" && ! -e "$snapshot" ]]

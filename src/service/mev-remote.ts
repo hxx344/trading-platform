@@ -46,7 +46,15 @@ export function openRemoteMev(options: RemoteMevOptions): MevManager {
   const ownPool: KeepAliveHttpPool | null = options.fetchImpl && options.fetchImpl !== fetch ? null : createKeepAlivePool();
   const fetchImpl = ownPool ? ownPool.fetch : createKeepAliveFetch(options.fetchImpl);
   const pollIntervalMs = options.pollMs ?? STATUS_POLL_MS;
-  const say = (key: string, text: string) => { try { options.notify(key, text); } catch { /* 忽略通知错误 */ } };
+  const say = async (key: string, text: string): Promise<boolean> => {
+    try {
+      await options.notify(key, text);
+      return true; // 已有相同的持久化回执也算成功。
+    } catch {
+      options.log('mev-remote: 节点状态告警入队失败，下轮重试');
+      return false;
+    }
+  };
 
   let shut = false;
   let abort = new AbortController();
@@ -187,7 +195,7 @@ export function openRemoteMev(options: RemoteMevOptions): MevManager {
       }
     }
     if (!signal.aborted && (status.droppedAlerts ?? 0) > 0) {
-      say(`mev:worker-alert-overflow:${status.instanceId}:${status.droppedAlerts}`,
+      await say(`mev:worker-alert-overflow:${status.instanceId}:${status.droppedAlerts}`,
         `【ETH MEV 告警积压】远端节点已淘汰 ${status.droppedAlerts} 条未确认告警，请核对节点日志`);
     }
     return ids;
@@ -222,9 +230,12 @@ export function openRemoteMev(options: RemoteMevOptions): MevManager {
       }
       lastInstanceId = status.instanceId;
       lastError = null;
-      if (offlineAlerted) say(`mev:worker-online:${lastHeartbeatAt}`, `【ETH MEV 远端节点已恢复】${config.workerId ?? urlHost} 重新连通主平台`);
       offlineSince = null;
-      offlineAlerted = false;
+      if (offlineAlerted) {
+        const delivered = await say(`mev:worker-online:${lastHeartbeatAt}`, `【ETH MEV 远端节点已恢复】${config.workerId ?? urlHost} 重新连通主平台`);
+        if (epoch !== pollEpoch || shut) return;
+        if (delivered) offlineAlerted = false;
+      }
       if (status.operator) lastOperator = status.operator;
       if (status.owner) lastOwner = status.owner;
       const ids = await receiveAlerts(status, localAbort.signal);
@@ -237,20 +248,25 @@ export function openRemoteMev(options: RemoteMevOptions): MevManager {
       const stage = (state?.setup as Partial<MevSetupView> | undefined)?.stage;
       const worker = state?.worker as Partial<MevStateView['worker']> | undefined;
       const setupOnly = state?.mode === undefined && (stage === 'none' || stage === 'wallet' || stage === 'deploying');
-      if (!setupOnly && !((state?.mode === 'live' || state?.mode === 'observe') && state.settings
-        && typeof state.settings === 'object' && !Array.isArray(state.settings)
+      const obj = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
+      if (!setupOnly && !((state?.mode === 'live' || state?.mode === 'observe')
+        && obj(state.settings) && Number.isFinite(state.settings.minNetUsd)
+        && obj(state.verification) && typeof state.verification.ok === 'boolean'
+        && obj(state.today) && Array.isArray(state.today.profits) && obj(state.today.observed)
+        && [state.directory, state.counters, state.totals, worker?.mevShare, worker?.mempool, worker?.discovery].every(obj)
+        && [state.transactions, state.builders, state.tokens, state.pools, state.opportunities].every(Array.isArray)
         && (worker?.status === 'online' || worker?.status === 'degraded') && worker.stale === false
-        && (worker.instanceId == null || worker.instanceId === status.instanceId))) {
+        && worker.instanceId === status.instanceId)) {
         throw new Error('远端完整状态缺失或无效');
       }
       lastState = state;
       lastStateAt = now();
       stateError = null;
       stateFailureSince = null;
-      if (stateAlerted) say(`mev:state-online:${lastStateAt}`, `【ETH MEV 完整状态已恢复】${config.workerId ?? urlHost} 已取得最新快照`);
-      stateAlerted = false;
       if (typeof state.operator === 'string') lastOperator = state.operator;
       if (typeof state.owner === 'string') lastOwner = state.owner;
+      if (stateAlerted && await say(`mev:state-online:${lastStateAt}`, `【ETH MEV 完整状态已恢复】${config.workerId ?? urlHost} 已取得最新快照`)
+        && epoch === pollEpoch && !shut) stateAlerted = false;
     } catch (err) {
       // L089：被更新的写操作或新一轮轮询淘汰的迟到失败不得污染最新在线状态
       if (epoch !== pollEpoch || shut) return;
@@ -258,18 +274,18 @@ export function openRemoteMev(options: RemoteMevOptions): MevManager {
         stateError = `完整状态读取失败：${sanitizeEthError(err)}`;
         stateFailureSince ??= at;
         if (!stateAlerted && now() - stateFailureSince >= OFFLINE_ALERT_MS) {
-          stateAlerted = true;
           options.log(`mev-remote: ${urlHost} ${stateError}`);
-          say(`mev:state-failed:${stateFailureSince}`, `【ETH MEV 完整状态读取失败】${config.workerId ?? urlHost} 心跳正常，已超过 30 秒未能取得完整快照`);
+          if (await say(`mev:state-failed:${stateFailureSince}`, `【ETH MEV 完整状态读取失败】${config.workerId ?? urlHost} 心跳正常，已超过 30 秒未能取得完整快照`)
+            && epoch === pollEpoch && !shut) stateAlerted = true;
         }
         return;
       }
       lastError = sanitizeEthError(err);
       if (offlineSince === null) offlineSince = at;
       if (!offlineAlerted && at - offlineSince >= OFFLINE_ALERT_MS) {
-        offlineAlerted = true;
         options.log(`mev-remote: 远端节点 ${urlHost} 已失联超过 30 秒：${lastError}`);
-        say(`mev:worker-offline:${offlineSince}`, `【ETH MEV 远端节点失联】${config.workerId ?? urlHost} 已无法连接（${lastError}），请检查节点机与网络`);
+        if (await say(`mev:worker-offline:${offlineSince}`, `【ETH MEV 远端节点失联】${config.workerId ?? urlHost} 已无法连接（${lastError}），请检查节点机与网络`)
+          && epoch === pollEpoch && !shut) offlineAlerted = true;
       }
     } finally {
       if (receipt && epoch === pollEpoch && !shut) {
@@ -283,10 +299,16 @@ export function openRemoteMev(options: RemoteMevOptions): MevManager {
     }
   }
 
+  function freshness(at: number) {
+    return {
+      stale: lastStateAt === null || at - lastStateAt > STALE_AFTER_MS,
+      disconnected: lastHeartbeatAt === null || at - lastHeartbeatAt > STALE_AFTER_MS,
+    };
+  }
+
   function decoratedState(): unknown {
     const at = now();
-    const stale = lastStateAt === null || at - lastStateAt > STALE_AFTER_MS;
-    const disconnected = lastHeartbeatAt === null || at - lastHeartbeatAt > STALE_AFTER_MS;
+    const { stale, disconnected } = freshness(at);
     const workerStatus = incompatible ? 'incompatible' : disconnected ? 'offline' : stateError || stale ? 'degraded' : 'online';
     const error = lastError ?? stateError;
     const setupFallback: MevSetupView = {
@@ -371,7 +393,8 @@ export function openRemoteMev(options: RemoteMevOptions): MevManager {
     },
     async start(body, subject) {
       if (incompatible) throw new MevError(503, 'mev_worker_incompatible', '远端 MEV Worker 协议版本不兼容，已停止转发写操作');
-      if (!lastState?.mode || offlineSince !== null || stateFailureSince !== null || lastStateAt === null || now() - lastStateAt > STALE_AFTER_MS) {
+      const { stale, disconnected } = freshness(now());
+      if (!lastState?.mode || offlineSince !== null || stateFailureSince !== null || disconnected || stale) {
         throw new MevError(503, 'mev_worker_offline', `远端 MEV Worker 离线或状态已过期（${urlHost}），恢复在线前不允许开始实盘`);
       }
       invalidatePolls();

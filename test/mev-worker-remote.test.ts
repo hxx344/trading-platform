@@ -126,20 +126,40 @@ test('Worker 配置与 LoadCredential 密钥加载：遵守 L211，拒绝私钥�
   assert.throws(() => loadWorkerFiles(cfgPath, secPath), /不能与 owner 或 executor 相同/);
 });
 
+function engineSnapshot(instanceId = 'i1', minNetUsd = 1) {
+  return {
+    mode: 'observe', settings: { ...DEFAULT_SETTINGS, minNetUsd },
+    worker: { mode: 'remote', instanceId, status: 'online', stale: false, lastHeartbeatAt: Date.now(), error: null,
+      mevShare: {}, mempool: {}, discovery: {} },
+    today: { profits: [], observed: { count: 0, netUsd: 0 }, gasSpentEth: 0, bribeEth: 0, reservedEth: 0, budgetEth: 1, success: 0, reverted: 0 },
+    verification: { ok: true, checkedAt: Date.now(), reason: null },
+    directory: { pools: 0, usable: 0, cycles: 0 }, counters: { blocks: 0, candidates: 0, simulated: 0 }, totals: {},
+    transactions: [], pools: [], tokens: [], opportunities: [], builders: [],
+  };
+}
+
 test('心跳正常不能续期旧快照，持续失败告警且仅完整恢复后解除', async t => {
   let clock = 10_000, failure: '503' | 'malformed' | 'timeout' | null = null;
   const notices: string[] = [];
+  let attempts = 0;
+  let missing = 'today';
   const remote = openRemoteMev({
     config: { mode: 'remote', url: 'http://127.0.0.1:49991', workerId: 'w1' },
-    secrets: { controlToken: TOKEN }, now: () => clock, log() {}, notify(key) { notices.push(key); },
+    secrets: { controlToken: TOKEN }, now: () => clock, log() {}, notify(key) {
+      if (++attempts === 1) throw new Error('outbox unavailable');
+      notices.push(key);
+    },
     fetchImpl: async url => {
       const headers = { [MEV_WORKER_HEADERS.protocol]: '1' };
       if (String(url).endsWith('/status')) return Response.json({ instanceId: 'i1', alerts: [] }, { headers });
       assert.ok(String(url).endsWith('/state'));
       if (failure === '503') return Response.json({ message: '不可用' }, { status: 503, headers });
-      if (failure === 'malformed') return Response.json({}, { headers });
+      if (failure === 'malformed') {
+        const partial = engineSnapshot('i1', clock);
+        return new Response(JSON.stringify(partial, (k, v) => k === missing ? undefined : v), { headers });
+      }
       if (failure === 'timeout') throw new Error('timeout');
-      return Response.json({ mode: 'observe', settings: { minNetUsd: clock }, worker: { status: 'online', stale: false, error: null } }, { headers });
+      return Response.json(engineSnapshot('i1', clock), { headers });
     },
   });
   t.after(() => remote.shutdown());
@@ -160,9 +180,16 @@ test('心跳正常不能续期旧快照，持续失败告警且仅完整恢复�
   assert.equal(read().worker.status, 'degraded');
   assert.match(read().worker.error ?? '', /完整状态/);
   assert.equal(read().settings.minNetUsd, 10_000);
+  for (missing of ['verification', 'transactions', 'instanceId', 'settings']) {
+    await poll();
+    assert.equal(read().worker.stale, true, missing);
+    assert.equal(read().settings.minNetUsd, 10_000);
+  }
   await assert.rejects(() => remote.views.start({ confirm: OPERATOR }), { code: 'mev_worker_offline' });
   clock += 15_000;
   failure = 'timeout';
+  await poll();
+  assert.deepEqual(notices, [], '通知入队失败不能当作已发送');
   await poll();
   await poll();
   assert.deepEqual(notices, ['mev:state-failed:10000']);
@@ -172,6 +199,29 @@ test('心跳正常不能续期旧快照，持续失败告警且仅完整恢复�
   assert.equal(read().worker.error, null);
   assert.equal(read().settings.minNetUsd, clock);
   assert.deepEqual(notices, ['mev:state-failed:10000', 'mev:state-online:41000']);
+});
+
+test('心跳早于完整快照过期，页面失联与后端实盘启动同步拦截', async t => {
+  let clock = 1_000, done = false, starts = 0;
+  const remote = openRemoteMev({
+    config: { mode: 'remote', url: 'http://127.0.0.1:49991', workerId: 'w1' },
+    secrets: { controlToken: TOKEN }, log() {}, notify() {}, now: () => clock,
+    fetchImpl: async url => {
+      const headers = { [MEV_WORKER_HEADERS.protocol]: '1' };
+      if (String(url).endsWith('/status')) return Response.json({ instanceId: 'i1', alerts: [] }, { headers });
+      if (String(url).endsWith('/live/start')) starts++;
+      clock += 5_000;
+      return Response.json(engineSnapshot(), { headers });
+    },
+  });
+  t.after(() => remote.shutdown());
+  await remote.loop({ stopped: () => done, pause: async () => { done = true; } });
+  clock += 11_000;
+  const { worker } = remote.views.state() as { worker: { status: string; stale: boolean } };
+  assert.equal(worker.status, 'offline');
+  assert.equal(worker.stale, false);
+  await assert.rejects(remote.views.start({ confirm: OPERATOR }), { code: 'mev_worker_offline' });
+  assert.equal(starts, 0);
 });
 
 test('重启后不能借前一实例的快照启动，准备中和跨实例应答也不得放行', async t => {
@@ -185,7 +235,7 @@ test('重启后不能借前一实例的快照启动，准备中和跨实例应�
       if (String(url).endsWith('/live/start')) { starts++; return Response.json({}, { headers }); }
       if (!snapshot) throw new Error('读取中断');
       return Response.json(setupOnly ? { setup: { stage: 'wallet', error: null } }
-        : { mode: 'observe', settings: {}, worker: { instanceId: snapshot, status: 'online', stale: false } }, { headers });
+        : engineSnapshot(snapshot), { headers });
     },
   });
   t.after(() => remote.shutdown());
@@ -514,13 +564,13 @@ test('Worker 未配 executor 不落盘私钥，远端 URL 拒绝路径前缀，�
         new Promise<void>(r => { releaseSlowPoll = r; }).then(() => {
           if (!res.destroyed) {
             res.writeHead(200, headers);
-            res.end(JSON.stringify({ mode: 'observe', settings: { minNetUsd: snap }, worker: { mode: 'remote', status: 'online', stale: false, lastHeartbeatAt: Date.now(), error: null } }));
+            res.end(JSON.stringify(engineSnapshot('i1', snap)));
           }
         });
         return;
       }
       res.writeHead(200, headers);
-      res.end(JSON.stringify({ mode: 'observe', settings: { minNetUsd: snap }, worker: { mode: 'remote', status: 'online', stale: false, lastHeartbeatAt: Date.now(), error: null } }));
+      res.end(JSON.stringify(engineSnapshot('i1', snap)));
       return;
     }
     if (req.method === 'POST' && url.pathname === '/worker/v1/settings') {

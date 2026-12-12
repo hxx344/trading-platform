@@ -15,7 +15,7 @@ type Rotation = Owner & {
 
 const lockName = createHash('sha256').update('xyz-io-lab/rotation').digest('hex');
 const uuid = (s: unknown): s is string => typeof s === 'string'
-  && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(s);
+  && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/.test(s);
 const positive = (n: number) => Number.isSafeInteger(n) && n > 0;
 
 function validate(s: Rotation) {
@@ -38,7 +38,10 @@ function validate(s: Rotation) {
 }
 
 function ledger(dir: string) {
-  return readFileSync(join(dir, 'experiments.jsonl'), 'utf8').split('\n').flatMap((line, i) => {
+  const raw = readFileSync(join(dir, 'experiments.jsonl'), 'utf8');
+  const lines = raw.split('\n');
+  if (raw && !raw.endsWith('\n')) throw Error('experiments.jsonl 第 ' + lines.length + ' 行未换行，请先备份并核实尾行');
+  return lines.flatMap((line, i) => {
     if (!line.trim()) return [];
     try {
       const row = JSON.parse(line);

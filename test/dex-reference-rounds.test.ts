@@ -9,7 +9,8 @@ import { LAB_SYMBOLS } from '../tools/varlighter/reference-capture.ts';
 
 function setup(t: TestContext, limit = 12) {
   const dir = makeTempDir('lab-rounds-', t);
-  const owner = randomUUID(), automationId = randomUUID(), next = randomUUID(), newId = randomUUID();
+  const owner = 'a' + randomUUID().slice(1), automationId = 'b' + randomUUID().slice(1);
+  const next = randomUUID(), newId = randomUUID();
   const state = join(dir, 'rotation.json');
   writeFileSync(join(dir, 'experiments.jsonl'), '');
   writeFileSync(state, JSON.stringify({ owner, automationId, limit, lastTo: 100, generation: 1,
@@ -134,7 +135,9 @@ test('第二次交班拒绝复用第一任会话或任务', t => {
   const another = randomUUID(), candidate = randomUUID();
   writeFileSync(state, JSON.stringify({ ...second, ids: ['second'], completed: 1, pending: { ticket: another } }));
   assert.throws(() => act(next, 'bind', another, owner));
+  assert.throws(() => act(next, 'bind', another, owner.toUpperCase()));
   act(next, 'bind', another, candidate);
+  assert.throws(() => act(candidate, 'stage', another, automationId.toUpperCase()));
   assert.throws(() => act(candidate, 'stage', another, automationId));
   const fresh = randomUUID();
   act(candidate, 'stage', another, fresh);
@@ -145,7 +148,11 @@ test('账本中断报告坏行，恢复前不覆盖、不领新轮次', t => {
   const { act, owner, begin, complete, dir } = setup(t);
   complete(100);
   const ledger = join(dir, 'experiments.jsonl');
-  appendFileSync(ledger, '{"id":');
+  const good = readFileSync(ledger, 'utf8');
+  writeFileSync(ledger, good.trimEnd());
+  assert.throws(begin, /第 1 行未换行/);
+  assert.equal(readFileSync(ledger, 'utf8'), good.trimEnd());
+  writeFileSync(ledger, good + '{"id":\n');
   const broken = readFileSync(ledger, 'utf8');
   assert.throws(begin, /第 2 行/);
   assert.equal(readFileSync(ledger, 'utf8'), broken);

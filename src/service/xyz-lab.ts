@@ -91,7 +91,8 @@ function readIteration(value: unknown, now: number): LabIteration {
   if (stage === 'done' && !rounds.length) throw Error('缺少完成记录');
   for (const [i, round] of rounds.entries()) {
     if (rounds.slice(0, i).some(newer => newer.kind === round.kind &&
-      (newer.to < round.to || (newer.to === round.to && newer.from === round.from)))) throw Error('历史窗口无效');
+      (newer.to < round.to || (newer.to === round.to && newer.from === round.from) ||
+        (round.kind === 'replay' && newer.from < round.to)))) throw Error('历史窗口无效');
   }
   return { revision: count(row.revision, 1), at, published, stage, rounds };
 }

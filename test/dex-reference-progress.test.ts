@@ -179,7 +179,9 @@ test('展示记录异常时拒绝覆盖并保留原片，采集与索引仍独�
   const file = join(dir, 'progress-v1.json');
   const speed = { kind: 'performance', version: 3, from: started, to: started + 1000, samples: 7, beforeMs: 25, afterMs: 4 };
   const broken = (rounds: unknown[]) => JSON.stringify({ revision: 3, at: Date.now(), stage: 'done', published: 4, rounds });
-  for (const bytes of [broken([]), broken([speed, { ...speed, to: speed.to + 1 }]), 'damaged']) {
+  const replay = { kind: 'replay', version: 4, from: started, to: started + 1000,
+    pairs: LAB_SYMBOLS.map(symbol => ({ symbol, samples: 1, gaps: 0, signals: 0, entries: 0, netUsd: null, drawdownUsd: null })) };
+  for (const bytes of [broken([replay, { ...replay, to: replay.to - 1 }]), broken([]), broken([speed, { ...speed, to: speed.to + 1 }]), 'damaged']) {
     writeFileSync(file, bytes);
     const state = restart();
     assert.equal(state.update(updateFor(state.generation)), 503);
@@ -195,4 +197,15 @@ test('展示记录异常时拒绝覆盖并保留原片，采集与索引仍独�
   spool.close();
   assert.equal(spool.reader.index().spool.segments, 1);
   assert.equal(readFileSync(file, 'utf8'), 'damaged');
+});
+test('先前迭代的收件时间超前时不投影，服务器时钟追平后自动恢复', async t => {
+  const { dir, restart } = fixture(t);
+  const at = Date.now() + 60_000;
+  writeFileSync(join(dir, 'progress-v1.json'), JSON.stringify({ revision: 3, at, stage: 'review', published: 4, rounds: [] }));
+  const state = restart();
+  const server = progressServer(state);
+  assert.equal((await call(server, { local: true })).status, 503);
+  t.mock.method(Date, 'now', () => at);
+  assert.equal((await call(server, { local: true })).status, 200);
+  assert.equal(state.view().iteration!.at, at);
 });

@@ -122,7 +122,7 @@ function readIteration(path: string): Iteration | null {
     for (const [i, r] of it.rounds.entries()) {
       validateRound(r, it.at, it.published);
       if (it.rounds.slice(0, i).some(newer => newer.kind === r.kind &&
-        (newer.to < r.to || (newer.to === r.to && newer.from === r.from)))) throw Error('历史窗口无效');
+        (newer.to < r.to || (newer.to === r.to && newer.from === r.from) || (r.kind === 'replay' && newer.from < r.to)))) throw Error('历史窗口无效');
     }
     return it;
   } finally { closeSync(fd); }
@@ -146,7 +146,7 @@ function storeProgress(dir: string, reader: Reader, version: number) {
   return {
     generation,
     read() {
-      if (unreadable) throw Error('摘要不可读');
+      if (unreadable || (current && current.at > Date.now())) throw Error('摘要不可读');
       return current;
     },
     update(input: Update) {

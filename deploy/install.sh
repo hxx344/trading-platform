@@ -546,7 +546,12 @@ for component_dir in "$APP_DIR" "$CONF_DIR" "$DATA_DIR" "$IMPORT_DIR" "$UPDATE_D
         "$observer_dir" == "${component_path%/}/"* ]]; then
     # An older site's overrides take precedence. Conversely never reassign a live
     # RuntimeDirectory to another service or handoff, even before the first sample.
-    if owned_observer_unit "$UNIT_DIR/$SERVICE-crowdsec.service"; then fail '服务目录与已启用的拦截统计目录重叠，已保留原目录。'; fi
+    # A modified or linked unit can still be active. File ownership is only
+    # sufficient for replacement/removal, never required to reserve its path.
+    if [[ -e "$UNIT_DIR/$SERVICE-crowdsec.service" || -L "$UNIT_DIR/$SERVICE-crowdsec.service" ]] ||
+       { [[ "$TEST_MODE" != 1 ]] && [[ -n "$(systemctl show -p FragmentPath --value "$SERVICE-crowdsec.service" 2>/dev/null || true)" ]]; }; then
+      fail '服务目录与已启用的拦截统计目录重叠，已保留原目录。'
+    fi
     observer_overlap=1
   fi
   if [[ "$component_path" == "$market_state_path" || "$component_path" == "$market_state_path/"* ||

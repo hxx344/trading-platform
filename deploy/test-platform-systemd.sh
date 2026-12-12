@@ -1028,6 +1028,11 @@ systemctl stop "$service-crowdsec.timer"
 if TP_UPDATE_DIR="$observer_dir/subdir" install_release 8; then echo 'Observer directory reassigned' >&2; exit 1; fi
 grep -q '与已启用的拦截统计目录重叠' "$fixture/out"
 [[ ! -e "$observer_dir/subdir" ]]
+chmod 0600 "$unitdir/$service-crowdsec.service"
+if TP_IMPORT_DIR="$observer_dir" install_release 8; then echo 'Observer directory taken over after mode drift' >&2; exit 1; fi
+grep -q '与已启用的拦截统计目录重叠' "$fixture/out"
+[[ $(stat -c '%U:%G %a' "$observer_dir") == "root:$service 750" && $(stat -c %a "$unitdir/$service-crowdsec.service") == 600 ]]
+chmod 0644 "$unitdir/$service-crowdsec.service"
 mv "$db_path" "$db_path.saved"
 ln -s "$db_path.saved" "$db_path"
 if systemctl start "$service-crowdsec.service"; then echo 'Accepted linked CrowdSec database' >&2; exit 1; fi

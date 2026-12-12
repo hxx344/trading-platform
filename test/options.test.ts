@@ -133,6 +133,12 @@ test('成交采样只查询已发送且仍在途或台账待补齐的委托', as
   s.fake.modes.set(symbolOf(116000, 'C'), 'rest');
   let release = () => {};
   const gate = new Promise<void>(resolve => { release = resolve; });
+  // A fill may reach the ledger before the closed-order query confirms its terminal status.
+  let confirmOrder = () => {};
+  const history = new Promise<void>(resolve => { confirmOrder = resolve; });
+  s.hooks.reply = (url, init) => {
+    if (url.pathname === '/v5/order/history') return history.then(() => s.fake.fetch(url.href, init));
+  };
   try {
     s.fake.tickerGate = gate;
     const { started } = await open(s);
@@ -142,6 +148,13 @@ test('成交采样只查询已发送且仍在途或台账待补齐的委托', as
     assert.ok(!s.fake.calls.some(call => call.path === '/v5/execution/list'), '首笔委托还在等盘口时跳过成交采样');
     release();
     await until(() => s.store.executions().length === 1);
+    const filled = s.store.executions()[0]!.orderLinkId;
+    assert.equal(s.engine.state().journal[filled]!.terminal, false);
+    const pendingOffset = s.fake.calls.length;
+    await until(() => s.fake.calls.slice(pendingOffset).some(call =>
+      call.path === '/v5/execution/list' && call.params.get('orderLinkId') === filled));
+    confirmOrder();
+    await until(() => s.engine.state().journal[filled]!.terminal);
     const resting = [...s.fake.orders.values()].find(order => order.status === 'New')!.link;
     const offset = s.fake.calls.length;
     const samples = () => s.fake.calls.slice(offset).filter(call => call.path === '/v5/execution/list');
@@ -150,7 +163,7 @@ test('成交采样只查询已发送且仍在途或台账待补齐的委托', as
     assert.ok(s.fake.calls.slice(offset).some(call => call.path === '/v5/order/realtime'), '在途状态继续实时查询');
     s.engine.stopTask(started.taskId);
     await finished(s, started.taskId);
-  } finally { release(); await s.engine.close(); s.dispose(); }
+  } finally { release(); confirmOrder(); await s.engine.close(); s.dispose(); }
 });
 
 test('期权：平仓只平跟踪数量、reduceOnly，全部成交后策略结束并清空跟踪', async () => {

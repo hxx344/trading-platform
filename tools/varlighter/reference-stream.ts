@@ -1,3 +1,4 @@
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { book } from './reference-observe.ts';
 import type { ReferenceFill, ReferenceSample } from './reference-types.ts';
 
@@ -36,23 +37,149 @@ function depth(levels: NonNullable<ReturnType<typeof book>>['bids']) {
 }
 
 type Leg = { at: number; received: number; bid: number; ask: number; bid1k: number; ask1k: number };
+type Gap = { reason: string; aAt: number | null; bAt: number | null; first: number; last: number; count: number };
+
+// 每个桶含右端点，最后一桶无上限。负值单列，提前到达的时间戳不更新盘口水位。
+const BUCKETS_MS = [-1, 0, 10, 25, 50, 100, 250, 500, 1_000, 1_999, 4_999, 9_999];
+const histogram = () => ({ min: null as number | null, max: null as number | null, bins: Array<number>(BUCKETS_MS.length + 1).fill(0) });
+function observe(h: ReturnType<typeof histogram>, ms: number) {
+  if (h.min === null || ms < h.min) h.min = ms;
+  if (h.max === null || ms > h.max) h.max = ms;
+  let i = 0;
+  while (i < BUCKETS_MS.length && ms > BUCKETS_MS[i]) i++;
+  h.bins[i]++;
+}
+
+function diagnostics(publish: (metrics: Row) => void) {
+  const loop = monitorEventLoopDelay({ resolution: 20 });
+  loop.enable();
+  const received = new Map<string, number>();
+  function counters() {
+    return {
+      legs: Object.fromEntries([...COINS].map(key => [key, {
+        messages: 0, advances: 0, repeats: 0, reversed: 0, future: 0, invalidTime: 0,
+        intervalMs: histogram(), lagMs: histogram(),
+      }])),
+      pairs: Object.fromEntries(SYMBOLS.map(s => [pairKey(s), { samples: 0, gaps: {} as Record<string, number>, gapRows: {} as Record<string, number> }])),
+      gaps: {} as Record<string, number>, gapRows: {} as Record<string, number>, pulseGaps: {} as Record<string, number>,
+    };
+  }
+  let stats = counters(), from = Date.now(), start = performance.now(), cpu = process.cpuUsage();
+  const add = (map: Record<string, number>, reason: string) => { map[reason] = (map[reason] ?? 0) + 1; };
+  return {
+    book(key: string, now: number, at: number | null, prev: number | undefined) {
+      const leg = stats.legs[key], last = received.get(key);
+      leg.messages++;
+      if (last !== undefined) observe(leg.intervalMs, now - last);
+      received.set(key, now);
+      if (at === null) { leg.invalidTime++; return; }
+      observe(leg.lagMs, now - at);
+      if (at > now) leg.future++;
+      else if (prev === at) leg.repeats++;
+      else if (prev !== undefined && prev > at) leg.reversed++;
+      else leg.advances++;
+    },
+    sample(pair: string) { stats.pairs[pair].samples++; },
+    gap(s: string, reason: string, field: 'gaps' | 'gapRows', pulse = false) {
+      add(stats[field], reason);
+      if (s) add(stats.pairs[pairKey(s)][field], reason);
+      if (pulse) add(stats.pulseGaps, reason);
+    },
+    resetIntervals() { received.clear(); },
+    snapshot(to: number) {
+      const current = process.cpuUsage(), end = performance.now();
+      const report = {
+        from, to, elapsedMs: end - start, cpuUserUs: current.user - cpu.user, cpuSystemUs: current.system - cpu.system,
+        rssBytes: process.memoryUsage.rss(), bucketUpperMs: [...BUCKETS_MS],
+        eventLoopMs: { resolution: 20, count: loop.count, p95: loop.count ? loop.percentile(95) / 1e6 : null, max: loop.count ? loop.max / 1e6 : null },
+        ...stats,
+      };
+      from = to; start = end; cpu = current;
+      loop.reset();
+      stats = counters();
+      publish(report);
+    },
+    close() { loop.disable(); },
+  };
+}
 
 /** 单连接只读采集。采样、断点、成交均保留本机收到消息的时刻，重连不能复用之前的半幅盘口。 */
-export function startStream(reference: string, emit: (row: Row) => void, onStuck?: () => void): () => void {
+export function startStream(reference: string, emit: (row: Row) => void, onStuck?: () => void, onMetrics?: (metrics: Row) => void): () => void {
   if (!/^0x[0-9a-fA-F]{40}$/.test(reference)) throw new Error('公开地址无效');
   const own = (v: unknown) => typeof v === 'string' && v.toLowerCase() === reference.toLowerCase();
   const seen = new Set<string>();
-  const lastSample = new Map<string, number>(), lastGap = new Map<string, number>(), newest = new Map<string, number>();
+  const lastSample = new Map<string, number>(), lastGap = new Map<string, Gap>(), newest = new Map<string, number>();
+  const pending = new Map<string, Leg>(), metrics = onMetrics && diagnostics(onMetrics);
+  let latest = Date.now();
   let stopped = false, retryMs = 1_000, active: WebSocket | null = null;
   let pulse: NodeJS.Timeout | undefined, retry: NodeJS.Timeout | undefined;
 
-  function gap(s: string, reason: string, now: number, aAt: number | null = null, bAt: number | null = null) {
-    const last = lastGap.get(s);
-    if (last !== undefined && now >= last && now - last < 1_000) return;
-    lastGap.set(s, now);
+  function writeGap(s: string, { reason, aAt, bAt, first, last, count }: Gap, now: number) {
+    metrics?.gap(s, reason, 'gapRows');
     emit({ kind: 'gap', observedAt: now, symbol: s ? pairKey(s) : null, reason, aAt, bAt,
-      aLagMs: aAt === null ? null : now - aAt, bLagMs: bAt === null ? null : now - bAt,
+      ...(count ? { firstObservedAt: first, lastObservedAt: last, occurrences: count } : {}),
+      aLagMs: aAt === null ? null : last - aAt, bLagMs: bAt === null ? null : last - bAt,
       skewMs: aAt === null || bAt === null ? null : Math.abs(aAt - bAt) });
+  }
+
+  // 首条立即写出，汇总只计后续重复。observedAt 按写出顺序走，不能倒填时间造成假回拨。
+  function flush(s: string, now: number, keep = false) {
+    const run = lastGap.get(s);
+    if (run?.count) {
+      writeGap(s, run, now);
+      run.count = 0;
+    }
+    if (!keep) lastGap.delete(s);
+  }
+
+  function flushAll(now: number, keep = false) {
+    for (const s of lastGap.keys()) flush(s, now, keep);
+  }
+
+  function gap(s: string, reason: string, now: number, aAt: number | null = null, bAt: number | null = null, pulse = false) {
+    metrics?.gap(s, reason, 'gaps', pulse);
+    if (s) {
+      pending.delete('xyz:' + s);
+      pending.delete('io:' + s);
+    } else pending.clear();
+    const run = lastGap.get(s);
+    if (run?.reason === reason) {
+      if (reason === 'stale' || reason === 'missingLeg') {
+        if (run.aAt === aAt && run.bAt === bAt) {
+          if (!run.count) run.first = now;
+          run.last = now;
+          run.count++;
+          return;
+        }
+      } else if (now - run.last < 1_000) return;
+    }
+    if (s) flush(s, now);
+    else flushAll(now);
+    const next = { reason, aAt, bAt, first: now, last: now, count: 0 };
+    lastGap.set(s, next);
+    writeGap(s, next, now);
+  }
+
+  function clock() {
+    const now = Date.now();
+    if (now < latest) {
+      // 先按回拨前最后见到的时间结清，避免发出倒置的缺口区间。
+      flushAll(latest);
+      for (const s of SYMBOLS) {
+        const a = pending.get('xyz:' + s), b = pending.get('io:' + s);
+        if ((a && a.received > now) || (b && b.received > now)) gap(s, 'future', now, a?.at ?? null, b?.at ?? null);
+      }
+      gap('', 'clock_rollback', now);
+      metrics?.resetIntervals();
+    }
+    latest = now;
+    return now;
+  }
+
+  // 在标记和成交之前写出对应标的的缺口，同毫秒也按实际接收顺序失效。
+  function beforeAccountEvent(key: string, now: number) {
+    flush(key.slice(key.indexOf(':') + 1), now);
+    lastGap.delete('');
   }
 
   function disconnect(reason: string) {
@@ -60,7 +187,11 @@ export function startStream(reference: string, emit: (row: Row) => void, onStuck
     active = null;
     clearInterval(pulse);
     try { ws?.close(); } catch { /* 连接可能尚未建立。 */ }
-    emit({ kind: 'disconnect', observedAt: Date.now(), reason });
+    const now = clock();
+    flushAll(now);
+    pending.clear();
+    metrics?.resetIntervals();
+    emit({ kind: 'disconnect', observedAt: now, reason });
     if (!stopped) {
       if (ws && onStuck) setTimeout(() => {
         if (!stopped && ws.readyState !== WebSocket.CLOSED) onStuck();
@@ -75,8 +206,8 @@ export function startStream(reference: string, emit: (row: Row) => void, onStuck
     let ws: WebSocket;
     try { active = ws = new WebSocket('wss://api.hyperliquid.xyz/ws'); }
     catch { disconnect('connection'); return; }
-    const pending = new Map<string, Leg>(), times = new Map<string, number>();
-    let started = Date.now();
+    const times = new Map<string, number>();
+    let started = clock();
     let opened = false, confirmed = false, firstFills = true, lastBook = started, lastPing = started;
 
     function update(row: Row, now: number) {
@@ -85,9 +216,8 @@ export function startStream(reference: string, emit: (row: Row) => void, onStuck
       const symbol = key.slice(key.indexOf(':') + 1), xyz = 'xyz:' + symbol, io = 'io:' + symbol;
       const at = id(row.time) && row.time ? row.time : null;
       const prev = newest.get(key);
+      metrics?.book(key, now, at, prev);
       function reject(reason: string) {
-        pending.delete(xyz);
-        pending.delete(io);
         gap(symbol, reason, now, key === xyz ? at : times.get(xyz) ?? null, key === io ? at : times.get(io) ?? null);
       }
       if (!at || at > now) return reject(at ? 'future' : 'timestamp');
@@ -101,6 +231,7 @@ export function startStream(reference: string, emit: (row: Row) => void, onStuck
       lastBook = now;
       const bid1k = depth(snapshot.bids), ask1k = depth(snapshot.asks);
       if (!bid1k || !ask1k) return reject('depth');
+      flush(symbol, now);
       pending.set(key, { at, received: now, bid: Number(snapshot.bids[0].price) / 1e8, ask: Number(snapshot.asks[0].price) / 1e8, bid1k, ask1k });
       const a = pending.get(xyz), b = pending.get(io);
       if (!a || !b) return;
@@ -117,13 +248,15 @@ export function startStream(reference: string, emit: (row: Row) => void, onStuck
         aAt: a.at, aDepthAt: a.at, aIndex: null, aBid0: a.bid, aAsk0: a.ask, aBid1k: a.bid1k, aAsk1k: a.ask1k,
         bAt: b.at, bDepthAt: b.at, bIndex: null, bBid0: b.bid, bAsk0: b.ask, bBid1k: b.bid1k, bAsk1k: b.ask1k,
       };
+      lastGap.delete('');
+      metrics?.sample(sample.symbol);
       emit({ kind: 'sample', observedAt: now, aReceivedAt: a.received, bReceivedAt: b.received, ...sample });
     }
 
     ws.onopen = () => {
       if (ws !== active) return;
       opened = true;
-      started = lastBook = lastPing = Date.now();
+      started = lastBook = lastPing = clock();
       const subscriptions = [{ type: 'userFills', user: reference, aggregateByTime: false }, { type: 'orderUpdates', user: reference },
         ...Array.from(COINS, coin => ({ type: 'l2Book', coin }))];
       try { for (const subscription of subscriptions) ws.send(JSON.stringify({ method: 'subscribe', subscription })); }
@@ -132,14 +265,14 @@ export function startStream(reference: string, emit: (row: Row) => void, onStuck
     };
     ws.onmessage = event => {
       if (ws !== active || !opened) return;
-      const now = Date.now();
+      const now = clock();
       let msg: Row | null = null;
       try { if (typeof event.data === 'string' && event.data.length <= 4_194_304) msg = record(JSON.parse(event.data)); }
       catch { /* 帧内容不进入日志。 */ }
-      if (!msg) { pending.clear(); gap('', 'invalidFrame', now); return; }
+      if (!msg) { gap('', 'invalidFrame', now); return; }
       const data = record(msg.data);
       if (msg.channel === 'l2Book') {
-        if (!data || !coin(data.coin)) { pending.clear(); gap('', 'invalidBook', now); return; }
+        if (!data || !coin(data.coin)) { gap('', 'invalidBook', now); return; }
         update(data, now);
       }
       if (msg.channel === 'error') gap('', 'subscription', now);
@@ -167,6 +300,7 @@ export function startStream(reference: string, emit: (row: Row) => void, onStuck
           if (seen.has(key)) continue;
           seen.add(key);
           if (seen.size > 20_000) seen.delete(seen.values().next().value!);
+          beforeAccountEvent(f.coin, now);
           emit({ kind: 'fill', observedAt: now, isSnapshot, ...f });
         }
       }
@@ -174,6 +308,7 @@ export function startStream(reference: string, emit: (row: Row) => void, onStuck
         const update = record(item), order = record(update?.order);
         if (!update || !order || !coin(order.coin) || !id(order.oid) || !id(update.statusTimestamp)
           || (update.user !== undefined && !own(update.user)) || (order.user !== undefined && !own(order.user))) continue;
+        beforeAccountEvent(order.coin, now);
         emit({ kind: 'order', observedAt: now, coin: order.coin, oid: order.oid, at: update.statusTimestamp,
           reduceOnly: typeof order.reduceOnly === 'boolean' ? order.reduceOnly : null });
       }
@@ -182,7 +317,7 @@ export function startStream(reference: string, emit: (row: Row) => void, onStuck
     ws.onerror = () => { if (active === ws) disconnect('error'); };
     pulse = setInterval(() => {
       if (active !== ws) return;
-      const now = Date.now();
+      const now = clock();
       if (now < lastBook || now - lastBook >= 20_000 || (!confirmed && now - started >= 30_000)) return disconnect('timeout');
       if (!opened) return;
       if (confirmed && now - started >= 60_000) retryMs = 1_000;
@@ -193,16 +328,23 @@ export function startStream(reference: string, emit: (row: Row) => void, onStuck
       if (now - started < TTL_MS) return;
       for (const s of SYMBOLS) {
         const a = times.get('xyz:' + s) ?? null, b = times.get('io:' + s) ?? null;
-        if (!a || !b || now - Math.min(a, b) >= TTL_MS) gap(s, !a || !b ? 'missingLeg' : 'stale', now, a, b);
+        if (!a || !b || now - Math.min(a, b) >= TTL_MS) gap(s, !a || !b ? 'missingLeg' : 'stale', now, a, b, true);
       }
     }, 1_000);
   }
 
   connect();
+  const period = setInterval(() => {
+    const now = clock();
+    flushAll(now, true);
+    metrics?.snapshot(now);
+  }, 15_000).unref();
   return () => {
     if (stopped) return;
     stopped = true;
     clearTimeout(retry);
+    clearInterval(period);
+    metrics?.close();
     if (active) disconnect('stop');
   };
 }

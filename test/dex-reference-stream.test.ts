@@ -7,7 +7,7 @@ const user = '0x' + 'a'.repeat(40);
 const level = (px: string, sz = '20') => ({ px, sz, n: 1 });
 const levels = [[level('100', '2'), level('99')], [level('101')]];
 
-function capture(t: TestContext, stuck?: () => void) {
+function capture(t: TestContext, stuck?: () => void, onMetrics?: Parameters<typeof startStream>[3]) {
   t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: NOW });
   const original = Object.getOwnPropertyDescriptor(globalThis, 'WebSocket')!;
   const sockets: Socket[] = [], rows: Record<string, unknown>[] = [];
@@ -28,7 +28,7 @@ function capture(t: TestContext, stuck?: () => void) {
   }
   Object.defineProperty(globalThis, 'WebSocket', { value: Socket, configurable: true });
   t.after(() => { Object.defineProperty(globalThis, 'WebSocket', original); });
-  const stop = startStream(user, row => rows.push(row), stuck);
+  const stop = startStream(user, row => rows.push(row), stuck, onMetrics);
   t.after(stop);
   const first = sockets[0];
   first.onopen!();
@@ -183,4 +183,129 @@ test('盘口始终更新也不能掩盖用户成交订阅未确认', t => {
   }
   assert.equal(of('disconnect')[0].reason, 'timeout');
   assert.ok(first.closed);
+});
+
+const mu = 'xyz:MU|entropy:MU';
+function seconds(t: TestContext, count: number) {
+  for (let i = 0; i < count; i++) t.mock.timers.tick(1_000);
+}
+
+test('分窗统计真实盘口、推进、负时差和采样，巡检与写出分开计数，诊断不进入分片', t => {
+  const reports: Record<string, unknown>[] = [];
+  const { first, rows, stop } = capture(t, undefined, m => reports.push(m));
+  first.frame('userFills', { user, fills: [] });
+  first.frame('orderUpdates', [{ order: { coin: 'xyz:PRIVATE', oid: 55 }, statusTimestamp: NOW }]);
+  first.book('io:PRIVATE');
+  first.book('xyz:MU', NOW - 50);
+  first.book('xyz:MU', NOW - 50);
+  first.book('io:MU');
+  t.mock.timers.tick(10);
+  first.book('xyz:MU', NOW + 20);
+  first.book('xyz:MU', NOW - 51);
+  first.book('xyz:MU', 0);
+  first.book('xyz:MU', NOW);
+  first.book('io:NVDA', NOW - 2_000);
+  seconds(t, 14);
+  assert.equal(reports.length, 0);
+  t.mock.timers.tick(990);
+  assert.equal(reports.length, 1);
+  const json = JSON.stringify(reports[0]);
+  for (const key of [user, 'PRIVATE', 'oid', 'reduceOnly']) assert.ok(!json.includes(key));
+  const report = JSON.parse(json), leg = report.legs['xyz:MU'];
+  assert.deepEqual([report.from, report.to], [NOW, NOW + 15_000]);
+  assert.ok(report.cpuUserUs >= 0 && report.cpuSystemUs >= 0 && report.rssBytes > 0 && report.elapsedMs >= 0);
+  assert.ok(report.eventLoopMs.count >= 0);
+  assert.equal(Object.keys(report.legs).length, 14);
+  assert.deepEqual([leg.messages, leg.advances, leg.repeats, leg.reversed, leg.future, leg.invalidTime], [6, 2, 1, 1, 1, 1]);
+  assert.deepEqual([leg.intervalMs.min, leg.intervalMs.max, leg.lagMs.min, leg.lagMs.max, leg.lagMs.bins[0]], [0, 10, -10, 61, 1]);
+  assert.equal(leg.lagMs.bins.length, report.bucketUpperMs.length + 1);
+  assert.equal(report.pairs[mu].samples, 1);
+  assert.equal(report.gaps.stale, report.pulseGaps.stale + 1);
+  assert.ok(report.gaps.stale >= 14 && report.gapRows.stale === 3);
+  assert.ok(report.pairs[mu].gaps.stale > report.pairs[mu].gapRows.stale);
+  first.book('xyz:MU', NOW);
+  first.book('xyz:SOXL');
+  seconds(t, 15);
+  const next = JSON.parse(JSON.stringify(reports[1]));
+  assert.equal(next.from, report.to);
+  assert.deepEqual([next.legs['xyz:MU'].messages, next.legs['xyz:MU'].repeats, next.pairs[mu].samples], [1, 1, 0]);
+  assert.equal(JSON.stringify(reports[0]), json);
+  assert.ok(rows.every(r => !('rssBytes' in r) && r.kind !== 'metrics'));
+  stop();
+  seconds(t, 30);
+  assert.equal(reports.length, 2);
+});
+
+test('缺腿首条立即留证，来源或原因改变分段，恢复前汇总重复次数和实际观察区间', t => {
+  const { first, of, rows } = capture(t);
+  seconds(t, 4);
+  const gaps = () => of('gap').filter(g => g.symbol === mu);
+  assert.deepEqual(gaps().map(g => [g.observedAt, g.reason]), [[NOW + 2_000, 'missingLeg']]);
+  first.book('io:MU', NOW + 1_500);
+  first.book('xyz:MU', NOW + 1_600);
+  seconds(t, 2);
+  t.mock.timers.tick(50);
+  first.book('xyz:MU'); first.book('io:MU');
+  assert.deepEqual(gaps().map(g => [g.reason, g.aAt, g.bAt, g.occurrences ?? 1]), [
+    ['missingLeg', null, null, 1], ['missingLeg', null, null, 2], ['stale', null, NOW + 1_500, 1],
+    ['stale', NOW + 1_600, NOW + 1_500, 1], ['stale', NOW + 1_600, NOW + 1_500, 2],
+  ]);
+  const end = gaps().at(-1)!;
+  assert.deepEqual([end.firstObservedAt, end.lastObservedAt, end.observedAt, end.bLagMs], [NOW + 5_000, NOW + 6_000, NOW + 6_050, 4_500]);
+  assert.equal(rows.at(-2), end);
+  assert.equal(rows.at(-1)?.kind, 'sample');
+});
+
+test('同毫秒的委托与成交前各自封口，其他标的先写出的事件不被插队', t => {
+  const { first, rows } = capture(t);
+  first.book('xyz:MU'); first.book('io:MU');
+  seconds(t, 4);
+  const order = (coin: string) => first.frame('orderUpdates', [{ order: { coin, oid: 1, reduceOnly: false }, statusTimestamp: Date.now() }]);
+  order('io:NVDA');
+  t.mock.timers.tick(10);
+  order('xyz:MU');
+  t.mock.timers.tick(990);
+  seconds(t, 2);
+  first.frame('userFills', { user, isSnapshot: false, fills: [{ coin: 'xyz:MU', time: Date.now(), oid: 1, tid: 2,
+    px: '100', sz: '1', fee: '0', startPosition: '0', closedPnl: '0', side: 'B' }] });
+  assert.deepEqual(rows.filter(r => r.symbol === mu || r.coin === 'xyz:MU').map(r => [r.kind, r.observedAt, r.occurrences]), [
+    ['sample', NOW, undefined], ['gap', NOW + 2_000, undefined], ['gap', NOW + 4_010, 2], ['order', NOW + 4_010, undefined],
+    ['gap', NOW + 5_000, undefined], ['gap', NOW + 7_000, 2], ['fill', NOW + 7_000, undefined],
+  ]);
+  assert.ok(rows.every((row, i) => !i || Number(row.observedAt) >= Number(rows[i - 1].observedAt)));
+});
+
+test('巡检和全局缺口均作废此前的单腿，重复旧源帧不能补齐', t => {
+  const { first, of } = capture(t);
+  t.mock.timers.tick(1_900);
+  first.book('xyz:MU');
+  t.mock.timers.tick(100);
+  first.book('io:MU');
+  first.book('xyz:MU', NOW + 1_900);
+  assert.equal(of('sample').length, 0);
+  first.frame('error', {});
+  first.book('xyz:MU');
+  assert.equal(of('sample').length, 0);
+  t.mock.timers.tick(1);
+  first.book('io:MU');
+  assert.equal(of('sample').length, 1);
+});
+
+test('回拨前结清重复缺口，断开、重连和停止都不跨段合并', t => {
+  const { first, of, sockets, stop } = capture(t);
+  seconds(t, 4);
+  t.mock.timers.setTime(NOW + 2_500);
+  first.book('xyz:MU');
+  const merged = () => of('gap').filter(g => g.symbol === mu && g.occurrences);
+  assert.deepEqual([merged()[0].firstObservedAt, merged()[0].lastObservedAt, merged()[0].observedAt], [NOW + 3_000, NOW + 4_000, NOW + 4_000]);
+  assert.ok(of('gap').some(g => g.reason === 'clock_rollback' && g.observedAt === NOW + 2_500));
+  seconds(t, 5);
+  first.close();
+  assert.equal(merged().length, 2);
+  seconds(t, 1);
+  sockets[1].onopen!();
+  seconds(t, 4);
+  stop(); stop();
+  assert.deepEqual(merged().map(g => g.aAt), [null, NOW + 2_500, null]);
+  assert.equal(merged()[2].occurrences, 2);
 });

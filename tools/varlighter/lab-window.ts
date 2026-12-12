@@ -11,7 +11,8 @@ export function windowReport(dir: string, symbol: string, from: number, to: numb
     || !/^[A-Za-z0-9._-]{1,32}$/.test(symbol)) throw Error('标的或时段无效，单次最多一天');
   const pair = 'xyz:' + symbol + '|entropy:' + symbol;
   const fills: ReferenceFill[] = [], samples: ReferenceSample[] = [], delays: number[] = [];
-  const flags = new Map<string, boolean | null>(), seen = new Set<string>(), versions = new Set<number>();
+  const flags = new Map<string, boolean | null>(), seen = new Map<string, number>(), versions = new Set<number>();
+  let unknownUpdates = 0;
   const xyzLatency: number[] = [], ioLatency: number[] = [];
   let gaps = 0, snapshots = 0, previous = -1;
   for (const name of listSegments(dir)) {
@@ -41,12 +42,16 @@ export function windowReport(dir: string, symbol: string, from: number, to: numb
       const key = e.coin + ':' + e.oid;
       if (e.kind === 'fill' && e.isSnapshot !== false) { snapshots++; continue; }
       if (!Number.isSafeInteger(e.at) || e.at > at || at - e.at > 2000) { gaps++; continue; }
-      if (e.kind === 'order' && typeof e.reduceOnly === 'boolean') {
+      if (e.kind === 'order') {
+        if (typeof e.reduceOnly !== 'boolean') { unknownUpdates++; continue; }
         flags.set(key, flags.has(key) && flags.get(key) !== e.reduceOnly ? null : e.reduceOnly);
       } else if (e.kind === 'fill') {
         const id = e.coin + ':' + e.tid;
-        if (seen.has(id)) continue;
-        seen.add(id);
+        if (seen.has(id)) {
+          if (seen.get(id) !== e.at) gaps++;
+          continue;
+        }
+        seen.set(id, e.at);
         // 双腿按接收时刻配对。晚到的 reduceOnly 标记不能为已发生的入场补证。
         fills.push({ ...e, at, reduceOnly: flags.get(key) ?? null });
       }
@@ -66,12 +71,12 @@ export function windowReport(dir: string, symbol: string, from: number, to: numb
   for (const mode of ['direction', 'inventory', 'guarded'] as const) {
     for (const slipBps of [1, 3]) {
       const r = replayReference({ symbol, events, samples, funding: [], from, to, mode, clipUsd: 300,
-        delayMs: 0, maxAgeMs: 2000, feeBps: 0.864, slipBps });
+        delayMs: 1, maxAgeMs: 2000, feeBps: 0.864, slipBps });
       const unknown = incomplete || (mode !== 'direction' && stats.orders.unknown);
       variants.push({ ...r, slipBps, netUsd: unknown ? null : r.netUsd, maxDrawdownUsd: unknown ? null : r.maxDrawdownUsd });
     }
   }
-  return { symbol, from, to, versions: [...versions], snapshots, samples: samples.length, gaps, holes, edges,
+  return { symbol, from, to, versions: [...versions], snapshots, unknownUpdates, samples: samples.length, gaps, holes, edges,
     lagMs: percentiles(delays), xyzLagMs: percentiles(xyzLatency), ioLagMs: percentiles(ioLatency),
     orders: summary.orders, events: stats?.events, variants };
 }

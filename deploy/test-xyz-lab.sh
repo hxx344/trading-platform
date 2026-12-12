@@ -42,7 +42,12 @@ writeFileSync(work + '/keys.env', 'TP_DEX_KEYS=' + Buffer.from(JSON.stringify(co
 JS
 ref=0x1111111111111111111111111111111111111111
 sudo install -m 600 "$work/keys.env" /etc/trading-platform-dex/keys.env
-sudo bash "$work/install.sh" "$ref" --import || { sudo journalctl -u xyz-io-lab.service --no-pager; exit 1; }
+# 在一次性 runner 本机模拟专网网卡和指定设备，不访问真实账户或外部网络。
+sudo ip link add tailscale0 type dummy
+sudo ip addr add 100.101.10.200/32 dev tailscale0
+sudo ip link set tailscale0 up
+sudo ip addr add 100.101.10.201/32 dev lo
+sudo bash "$work/install.sh" "$ref" --import --peer 100.101.10.201 || { sudo journalctl -u xyz-io-lab.service --no-pager; exit 1; }
 systemctl is-active --quiet xyz-io-lab.timer
 systemctl show xyz-io-lab.service --property=DynamicUser | grep -qx DynamicUser=yes
 [[ $(sudo grep -c '^\(XYZ_REFERENCE\|XYZ_ACCOUNT\|IO_ACCOUNT\)=' /opt/xyz-io-lab/accounts.env) == 3 ]]
@@ -53,10 +58,9 @@ sudo bash "$work/install.sh" "$ref" --import | grep -q '跳过重新安装'
 sudo systemctl start xyz-io-lab.service
 sudo grep -q '"status":"current"' /var/lib/xyz-io-lab/latest.json
 systemctl is-active --quiet xyz-io-lab-capture.service
-for _ in {1..30}; do
-  if sudo test -d /var/lib/xyz-io-lab/segments; then break; fi
-  sleep 0.5
-done
+probe=(curl --noproxy '*' -sS --max-time 3 -H 'X-XYZ-Lab: 1' http://100.101.10.200:18743/v1/index)
+"${probe[@]}" --interface 100.101.10.201 --retry 5 --retry-connrefused --retry-delay 1 -f | grep -q '"version":1'
+[[ $("${probe[@]}" -o /dev/null -w '%{http_code}') == 403 ]]
 sudo systemctl stop xyz-io-lab-capture.service
 sudo find /var/lib/xyz-io-lab/segments -name '*.jsonl.gz' -exec gzip -cd {} \; | grep '"kind":"connect"'
 sudo systemctl disable xyz-io-lab-capture.service

@@ -1,7 +1,7 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { exportServer, PORT, tailAddress } from '../tools/varlighter/reference-capture.ts';
@@ -64,6 +64,11 @@ test('增量取回校验内容、拒绝错误清单和坏包，离线回放拒�
   const read = async (_host: string, path: string) => path === '/v1/index' ? index(names) : readFileSync(join(src, names[0]));
   await assert.rejects(sync(host, dir, async () => index(['../env'])), /清单/);
   await assert.rejects(sync(host, dir, async (_, path) => path === '/v1/index' ? index(names) : Buffer.from('bad')), /摘要/);
+  const storage = join(dir, sha(host));
+  rmdirSync(storage);
+  symlinkSync(src, storage, process.platform === 'win32' ? 'junction' : 'dir');
+  try { await assert.rejects(sync(host, dir, read), /缓存目录/); }
+  finally { unlinkSync(storage); }
   const result = await sync(host, dir, read);
   assert.equal(result.received, 1);
   assert.equal((await sync(host, dir, read)).reused, 1);
@@ -75,12 +80,34 @@ test('增量取回校验内容、拒绝错误清单和坏包，离线回放拒�
   assert.equal(window.variants[0].netUsd, null);
 });
 
+test('同毫秒的在先盘口不可成交，编号跨时刻重复降级，未知标记单列', t => {
+  const dir = fixture(t), spool = openSpool(dir, 2);
+  const at = Date.now();
+  spool.write({ kind: 'sample', observedAt: at, receivedAt: at, t: at, decisionAt: at, symbol: 'xyz:MU|entropy:MU', ratio: 1,
+    aReceivedAt: at, bReceivedAt: at, aAt: at, bAt: at, aDepthAt: at, bDepthAt: at, aIndex: null, bIndex: null,
+    aAsk0: 100, aBid0: 100, aAsk1k: 100, aBid1k: 100, bAsk0: 100, bBid0: 100, bAsk1k: 100, bBid1k: 100 });
+  for (const [i, coin] of ['xyz:MU', 'io:MU'].entries()) {
+    spool.write({ kind: 'order', coin, at, observedAt: at, oid: i, reduceOnly: null });
+    for (const time of [at, at + 50]) {
+      spool.write({ kind: 'fill', coin, at: time, observedAt: time, pos: 0, qty: 1, price: 100, feeUsd: 0, realizedPnlUsd: 0,
+        side: i ? 'sell' : 'buy', isSnapshot: false, oid: i, tid: i });
+    }
+  }
+  spool.close();
+  const r = windowReport(dir, 'MU', at, at + 100);
+  assert.equal(r.variants[0].entries, 0);
+  assert.equal(r.variants[0].netUsd, null);
+  assert.equal(r.unknownUpdates, 2);
+  assert.ok(r.gaps >= 2);
+});
+
 test('采集启动核实签名和内容，坏版退回旧版并在停止时封口', async t => {
   const dir = fixture(t);
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
-  const bundle = (version: number) => {
+  const bundle = (version: number, broken = false) => {
     const sources = Object.fromEntries(files.map(f => [f, '']));
     sources['reference-capture.ts'] = "import { writeFileSync } from 'node:fs';export function startCapture(dir, n) {return () => writeFileSync(dir+'.closed',String(n))}";
+    if (broken) sources['reference-capture.ts'] = 'export function startCapture(){ throw Error("stream failed") }';
     const hashes = Object.fromEntries(files.map(name => [name, sha(sources[name])]));
     const body = JSON.stringify({ channel: BRANCH, version, commit: '3'.repeat(40), hashes });
     return { release: { body, signature: sign(null, Buffer.from(body), privateKey).toString('base64') }, sources };
@@ -95,4 +122,11 @@ test('采集启动核实签名和内容，坏版退回旧版并在停止时封�
   assert.equal(existsSync(join(dir, 'segments.closed')), false);
   stop();
   assert.equal(readFileSync(join(dir, 'segments.closed'), 'utf8'), '1');
+  for (const version of [2, 3]) {
+    writeFileSync(file, JSON.stringify({ highest: version, active: bundle(version, true), previous: bundle(version - 1, version === 3) }));
+    const end = await recorder(dir, publicKey);
+    rmSync(join(dir, 'segments.closed'));
+    end();
+    assert.equal(readFileSync(join(dir, 'segments.closed'), 'utf8'), '1');
+  }
 });

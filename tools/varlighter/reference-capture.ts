@@ -40,29 +40,40 @@ export function startCapture(dir: string, version: number) {
   if (!reference || !/^0x[a-fA-F0-9]{40}$/.test(reference) || (peer && !tailAddress(peer))) throw Error('采集参数错误');
   const spool = openSpool(dir, version);
   let server: Server | undefined;
-  function serve() {
+  function shutdown() {
+    const previous = server;
+    server = undefined;
+    previous?.closeAllConnections();
+    previous?.close();
+  }
+  function refresh() {
     const host = localAddress();
-    if (server && (!host || server.address() && (server.address() as { address: string }).address !== host)) {
-      server.closeAllConnections(); server.close(); server = undefined;
-    }
+    const bound = server?.address();
+    if (server && (!host || (bound && typeof bound !== 'string' && bound.address !== host))) shutdown();
     if (!server && peer && host && host !== peer) {
       const next = exportServer(dir, version, host, peer);
       server = next;
       next.on('error', () => {
-        next.closeAllConnections(); next.close();
-        if (server === next) server = undefined;
+        if (server === next) shutdown();
         console.error('研究分片暂不可取回，采集继续');
       });
       next.listen(PORT, host);
     }
   }
-  const stop = startStream(reference, row => spool.write(row));
+  function serve() {
+    try { refresh(); } catch {
+      shutdown();
+      console.error('暂时无法读取专网接口，采集继续');
+    }
+  }
+  let stop: () => void;
+  try { stop = startStream(reference, row => spool.write(row), () => process.kill(process.pid, 'SIGTERM')); }
+  catch (err) { spool.close(); throw err; }
   const timer = peer ? setInterval(serve, 30_000) : undefined;
   if (peer) serve();
   return () => {
     clearInterval(timer);
-    server?.closeAllConnections(); server?.close();
-    stop();
-    spool.close();
+    shutdown();
+    try { stop(); } finally { spool.close(); }
   };
 }

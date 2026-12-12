@@ -1,7 +1,7 @@
 // 本地只取回服务端已封口的数据，既不发送 API 令牌也不访问交易所。
 import { createHash } from 'node:crypto';
 import { get } from 'node:http';
-import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
@@ -32,6 +32,12 @@ export async function sync(host: string, root: string, read = request) {
   if (!tailAddress(host)) throw Error('需要指定服务器的 Tailscale IPv4');
   const storage = join(root, digest(host));
   mkdirSync(storage, { recursive: true });
+  const initial = lstatSync(storage);
+  function verifyDirectory() {
+    const now = lstatSync(storage);
+    if (!now.isDirectory() || now.dev !== initial.dev || now.ino !== initial.ino) throw Error('本地缓存目录异常');
+  }
+  verifyDirectory();
   const index = JSON.parse((await read(host, '/v1/index')).toString('utf8'));
   if (!Number.isSafeInteger(index.version) || index.version < 1 || !Number.isSafeInteger(index.at)
     || !Array.isArray(index.files) || index.files.length > 4096 || typeof index.truncated !== 'boolean'
@@ -52,8 +58,10 @@ export async function sync(host: string, root: string, read = request) {
       if (!Number.isSafeInteger(row.version) || !Number.isSafeInteger(row.observedAt)
         || !['sample', 'gap', 'fill', 'order', 'connect', 'disconnect'].includes(row.kind)) throw Error('无效事件');
     }
+    verifyDirectory();
     const part = file + '.' + process.pid + '.part';
     writeFileSync(part, bytes, { flag: 'wx', mode: 0o600, flush: true });
+    verifyDirectory();
     renameSync(part, file);
     received++;
   }

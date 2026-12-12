@@ -7,7 +7,7 @@ const user = '0x' + 'a'.repeat(40);
 const level = (px: string, sz = '20') => ({ px, sz, n: 1 });
 const levels = [[level('100', '2'), level('99')], [level('101')]];
 
-function capture(t: TestContext) {
+function capture(t: TestContext, stuck?: () => void) {
   t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: NOW });
   const original = Object.getOwnPropertyDescriptor(globalThis, 'WebSocket')!;
   const sockets: Socket[] = [], rows: Record<string, unknown>[] = [];
@@ -17,6 +17,8 @@ function capture(t: TestContext) {
     onerror?: () => void;
     onmessage?: (e: { data: string }) => void;
     sent: { method: string; subscription: { type: string; coin?: string; user?: string } }[] = [];
+    static CLOSED = 3;
+    readyState = 1;
     closed = false;
     constructor(url: string) { assert.equal(url, 'wss://api.hyperliquid.xyz/ws'); sockets.push(this); }
     close() { this.closed = true; this.onclose?.(); }
@@ -26,7 +28,7 @@ function capture(t: TestContext) {
   }
   Object.defineProperty(globalThis, 'WebSocket', { value: Socket, configurable: true });
   t.after(() => { Object.defineProperty(globalThis, 'WebSocket', original); });
-  const stop = startStream(user, row => rows.push(row));
+  const stop = startStream(user, row => rows.push(row), stuck);
   t.after(stop);
   const first = sockets[0];
   first.onopen!();
@@ -94,8 +96,21 @@ test('成交只保留目标公开规范化字段，快照、首次到达与明�
   first.frame('orderUpdates', [{ order: f, statusTimestamp: NOW }, { order: { ...f, reduceOnly: false }, statusTimestamp: NOW }]);
   assert.deepEqual(of('fill').map(r => [r.coin, r.observedAt, r.isSnapshot, r.side, r.reduceOnly]),
     [['xyz:MU', NOW, true, 'buy', null], ['io:MU', NOW + 15, false, 'sell', null]]);
-  assert.deepEqual(of('order'), [{ kind: 'order', coin: 'xyz:MU', oid: 11, observedAt: NOW + 15, at: NOW, reduceOnly: false }]);
+  assert.deepEqual(of('order'), [null, false].map(reduceOnly =>
+    ({ kind: 'order', coin: 'xyz:MU', oid: 11, observedAt: NOW + 15, at: NOW, reduceOnly })));
   for (const forbidden of [user, 'sensitive', 'private', 'cloid', 'hash']) assert.ok(!JSON.stringify(rows).includes(forbidden));
+});
+
+test('目标成交列表损坏必须留缺口，其他市场不影响配对', t => {
+  const { first, of } = capture(t);
+  first.frame('userFills', { user, fills: [{ coin: 'BTC' }] });
+  assert.equal(of('gap').length, 0);
+  for (const fills of [null, [null], [{}], [{ coin: 'io:' }]]) {
+    first.frame('userFills', { user, isSnapshot: false, fills });
+    t.mock.timers.tick(1000);
+    first.book('xyz:MU'); first.book('io:MU');
+  }
+  assert.equal(of('gap').filter(g => g.reason === 'invalidFill').length, 4);
 });
 
 test('接收两腿间发生时钟回拨，先到的未来价不能进入样本', t => {
@@ -148,6 +163,16 @@ test('发送应用心跳，只有 pong 不能证明盘口在线，连接超时�
   assert.ok(sockets[1].closed);
   t.mock.timers.tick(60_000);
   assert.equal(sockets.length, 2);
+});
+
+test('旧连接无关闭应答时通知采集宿主退出重启', t => {
+  let resets = 0;
+  const { first } = capture(t, () => { resets++; });
+  first.onerror!();
+  t.mock.timers.tick(4999);
+  assert.equal(resets, 0);
+  t.mock.timers.tick(1);
+  assert.equal(resets, 1);
 });
 
 test('盘口始终更新也不能掩盖用户成交订阅未确认', t => {

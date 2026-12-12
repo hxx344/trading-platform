@@ -38,7 +38,7 @@ function depth(levels: NonNullable<ReturnType<typeof book>>['bids']) {
 type Leg = { at: number; received: number; bid: number; ask: number; bid1k: number; ask1k: number };
 
 /** 单连接只读采集。采样、断点、成交均保留本机收到消息的时刻，重连不能复用之前的半幅盘口。 */
-export function startStream(reference: string, emit: (row: Row) => void): () => void {
+export function startStream(reference: string, emit: (row: Row) => void, onStuck?: () => void): () => void {
   if (!/^0x[0-9a-fA-F]{40}$/.test(reference)) throw new Error('公开地址无效');
   const own = (v: unknown) => typeof v === 'string' && v.toLowerCase() === reference.toLowerCase();
   const seen = new Set<string>();
@@ -62,6 +62,9 @@ export function startStream(reference: string, emit: (row: Row) => void): () => 
     try { ws?.close(); } catch { /* 连接可能尚未建立。 */ }
     emit({ kind: 'disconnect', observedAt: Date.now(), reason });
     if (!stopped) {
+      if (ws && onStuck) setTimeout(() => {
+        if (!stopped && ws.readyState !== WebSocket.CLOSED) onStuck();
+      }, 5000).unref();
       retry = setTimeout(connect, retryMs);
       retryMs = Math.min(30_000, retryMs * 2);
     }
@@ -144,14 +147,20 @@ export function startStream(reference: string, emit: (row: Row) => void): () => 
         const sub = record(data?.subscription);
         if (sub?.type === 'userFills' && own(sub.user)) confirmed = true;
       }
-      if (msg.channel === 'userFills' && data && own(data.user) && Array.isArray(data.fills)) {
+      if (msg.channel === 'userFills') {
+        if (!data || typeof data.user !== 'string') { gap('', 'invalidFill', now); return; }
+        if (!own(data.user)) return;
+        if (!Array.isArray(data.fills)) { gap('', 'invalidFill', now); return; }
         if (data.isSnapshot !== undefined && typeof data.isSnapshot !== 'boolean') { gap('', 'invalidFill', now); return; }
         confirmed = true;
         const isSnapshot = data.isSnapshot ?? firstFills;
         firstFills = false;
         for (const item of data.fills) {
           const raw = record(item);
-          if (!raw || !coin(raw.coin) || (raw.user !== undefined && !own(raw.user))) continue;
+          if (!raw || typeof raw.coin !== 'string' || !raw.coin || (raw.user !== undefined && !own(raw.user))) {
+            gap('', 'invalidFill', now); continue;
+          }
+          if (!/^(xyz|io):/.test(raw.coin)) continue;
           const f = fill(raw);
           if (!f) { gap('', 'invalidFill', now); continue; }
           const key = `${f.coin}:${f.at}:${f.tid}`;
@@ -163,9 +172,10 @@ export function startStream(reference: string, emit: (row: Row) => void): () => 
       }
       if (msg.channel === 'orderUpdates' && Array.isArray(msg.data)) for (const item of msg.data) {
         const update = record(item), order = record(update?.order);
-        if (!update || !order || !coin(order.coin) || !id(order.oid) || typeof order.reduceOnly !== 'boolean' || !id(update.statusTimestamp)
+        if (!update || !order || !coin(order.coin) || !id(order.oid) || !id(update.statusTimestamp)
           || (update.user !== undefined && !own(update.user)) || (order.user !== undefined && !own(order.user))) continue;
-        emit({ kind: 'order', observedAt: now, coin: order.coin, oid: order.oid, at: update.statusTimestamp, reduceOnly: order.reduceOnly });
+        emit({ kind: 'order', observedAt: now, coin: order.coin, oid: order.oid, at: update.statusTimestamp,
+          reduceOnly: typeof order.reduceOnly === 'boolean' ? order.reduceOnly : null });
       }
     };
     ws.onclose = () => { if (active === ws) disconnect('closed'); };

@@ -118,6 +118,7 @@ TasksMax=48
 EOF
 sed -e 's/^Type=oneshot$/Type=simple\nRestart=always\nRestartSec=8s\nTimeoutStopSec=12s/' \
   -e 's/^Description=.*/Description=XYZ IO market stream/' \
+  -e '/^RestrictAddressFamilies=/s/$/ AF_NETLINK/' \
   -e 's|/accounts.env$|/capture.env|' \
   -e 's|^ExecStart=/usr/bin/flock -n .lock \(.*\)$|ExecStart=/usr/bin/flock -n -F .capture.lock \1 --capture|' \
   "$work/service" >"$work/capture"

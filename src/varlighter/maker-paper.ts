@@ -258,6 +258,7 @@ export interface MakerPaperCallbacks {
   onOrderUpdate?: (order: MakerOrderRecord) => void;
   onOrderHedgeBackfill?: (orderId: string, patch: { hedgePrice: number; hedgeAt: number; hedgeSlipBps: number }) => void;
   onTradeClosed?: (trade: MakerTradeRecord) => void;
+  onTradeMarkout?: (tradeId: string, patch: Pick<MakerTradeRecord, 'markout1sBps' | 'markout3sBps' | 'markout10sBps'>) => void;
   onStateChanged?: () => void;
   onEvent?: (at: number, symbol: string | null, message: string) => void;
 }
@@ -1388,7 +1389,14 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
     }
   };
 
-  const stepMarkouts = (nowMs: number, lookupContext: (pairKey: string) => MakerPairMarketContext | undefined, onBackfillTrade?: (tradeId: string, patch: { markout1sBps: number | null; markout3sBps: number | null; markout10sBps: number | null }) => void) => {
+  const backfillSlices = (mo: MakerPendingMarkout, order: MakerPaperOrder, write: MakerPaperCallbacks['onTradeMarkout']) => {
+    if (!write || !mo.tradeIds.length) return;
+    const { markout1sBps, markout3sBps, markout10sBps } = order;
+    if (markout1sBps === null && markout3sBps === null && markout10sBps === null) return;
+    for (const id of mo.tradeIds) write(id, { markout1sBps, markout3sBps, markout10sBps });
+  };
+
+  const stepMarkouts = (nowMs: number, lookupContext: (pairKey: string) => MakerPairMarketContext | undefined, onBackfillTrade?: MakerPaperCallbacks['onTradeMarkout']) => {
     for (const [id, mo] of pendingMarkouts) {
       const elapsed = nowMs - mo.filledAt;
       if (elapsed < 1_000) continue;
@@ -1447,27 +1455,19 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
           pos.markout3sBps = order.markout3sBps;
           pos.markout10sBps = order.markout10sBps;
         }
-        if (mo.tradeIds.length > 0 && onBackfillTrade) {
-          for (const tradeId of mo.tradeIds) {
-            onBackfillTrade(tradeId, {
-              markout1sBps: order.markout1sBps,
-              markout3sBps: order.markout3sBps,
-              markout10sBps: order.markout10sBps,
-            });
-          }
-        }
+        backfillSlices(mo, order, onBackfillTrade);
       }
       if (mo.done10s) pendingMarkouts.delete(id);
     }
   };
 
   const copyOrder = (o: MakerPaperOrder): MakerPaperOrder => ({ ...o, matchedTids: o.matchedTids?.slice() });
-  // 仅持久化在途与短时回填所需数据，不把活跃挂单作为可再次挂出的订单恢复。
+  // 部分成交的余单可能仍在盘口，而对冲和 Markout 都已结束。重启只收敛终态，不重新上架。
   const recoveryState = () => {
     const ids = new Set([...recentCancelNotes.keys(), ...pendingMarkouts.keys()]);
     for (const h of pendingHedges.values()) ids.add(h.orderId);
     for (const o of activeOrders.values()) {
-      if (o.status === 'pending_cancel' && o.strictness === 'strict') ids.add(o.id);
+      if (o.filledQty > QTY_EPS || (o.status === 'pending_cancel' && o.strictness === 'strict')) ids.add(o.id);
     }
     return {
       version: 1,
@@ -1514,6 +1514,8 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
     for (const [id, mo] of saved.markouts) {
       const order = ordersById.get(id);
       if (!order) continue;
+      // 订单采样可能已落盘、分片却还没回填。丢弃到期采样任务前重放已知值，不使用重启后的报价。
+      backfillSlices(mo, order, callbacks.onTradeMarkout);
       const age = bootAt - mo.filledAt;
       // 已错过的采样点保留缺失；仅等待启动后尚未到期的采样。
       const done1s = mo.done1s || age > 1_000 || order.markout1sBps !== null || order.markoutL1sBps !== null;
@@ -2256,7 +2258,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
     tickTimers(
       nowMs: number,
       lookupContext: (pairKey: string) => MakerPairMarketContext | undefined,
-      onBackfillTrade?: (tradeId: string, patch: { markout1sBps: number | null; markout3sBps: number | null; markout10sBps: number | null }) => void,
+      onBackfillTrade = callbacks.onTradeMarkout,
     ): void {
       rollDay(nowMs);
       pruneCancelEvidence(nowMs);

@@ -246,14 +246,6 @@ export function createMakerEngine(options: MakerEngineOptions) {
     }
   };
 
-  const enqueueMarkoutRetry = (tradeId: string, patch: { markout1sBps: number | null; markout3sBps: number | null; markout10sBps: number | null }) => {
-    pendingMarkoutPatches.delete(tradeId);
-    pendingMarkoutPatches.set(tradeId, patch);
-    while (pendingMarkoutPatches.size > RETRY_QUEUE_MAX) {
-      pendingMarkoutPatches.delete(pendingMarkoutPatches.keys().next().value!);
-    }
-  };
-
   const enqueueOrderHedgeRetry = (orderId: string, patch: { hedgePrice: number; hedgeAt: number; hedgeSlipBps: number }) => {
     pendingOrderHedgePatches.delete(orderId);
     pendingOrderHedgePatches.set(orderId, patch);
@@ -288,6 +280,10 @@ export function createMakerEngine(options: MakerEngineOptions) {
           logDbError('预测挂单对冲价补写失败', error);
         }
       },
+      onTradeMarkout: (tradeId, patch) => {
+        dataEpoch++;
+        pendingMarkoutPatches.set(tradeId, patch);
+      },
       onTradeClosed: trade => {
         dataEpoch++;
         // 写库失败会暂停报价。已有未提交分片时保留全部分片，由下一次 flush 连同账本一起重试。
@@ -318,19 +314,24 @@ export function createMakerEngine(options: MakerEngineOptions) {
   );
   booting = false;
   // 启动时已把遗留挂单统一标为 canceled，部分成交的实际终态必须立即回填，不能等下一个行情采样。
-  if (pendingOrderWrites.size > 0) flush(true);
+  if (pendingOrderWrites.size > 0 || pendingMarkoutPatches.size > 0) flush(true);
 
   function persistRuntimeAndPositions(at: number): void {
     const positions = sim.activePositions();
     const save = () => {
       for (const trade of pendingTradeWrites.values()) store.upsertMakerTrade(trade);
+      // 分片回填与采样任务出队原子提交。回滚后库里仍保留 tradeIds，下次启动可按原订单补写。
+      for (const [id, p] of pendingMarkoutPatches) {
+        store.backfillMakerTradeMarkout(id, p.markout1sBps, p.markout3sBps, p.markout10sBps);
+      }
       store.setState(MAKER_RUNTIME_KEY, sim.persistedRuntime(), at);
       store.setState(MAKER_ACTIVE_KEY, positions, at);
     };
     // 成交与从对冲队列移除对应分片必须同进同退。配置写入的外层事务失败时，withDbAtomicity 会一并恢复队列。
-    if (pendingTradeWrites.size > 0 || sim.pendingHedgeCount() > 0 || positions.length > 0) store.writeLiveTransaction(save);
+    if (pendingTradeWrites.size > 0 || pendingMarkoutPatches.size > 0 || sim.pendingHedgeCount() > 0 || positions.length > 0) store.writeLiveTransaction(save);
     else save();
     pendingTradeWrites.clear();
+    pendingMarkoutPatches.clear();
     sim.consumeDirty();
   }
 
@@ -348,17 +349,6 @@ export function createMakerEngine(options: MakerEngineOptions) {
         break;
       }
     }
-    while (pendingMarkoutPatches.size && drainedOk) {
-      const [id, p] = pendingMarkoutPatches.entries().next().value!;
-      try {
-        store.backfillMakerTradeMarkout(id, p.markout1sBps, p.markout3sBps, p.markout10sBps);
-        pendingMarkoutPatches.delete(id);
-      } catch (error) {
-        drainedOk = false;
-        logDbError('预测挂单 Markout 补写失败', error);
-        break;
-      }
-    }
     while (pendingOrderHedgePatches.size && drainedOk) {
       const [id, p] = pendingOrderHedgePatches.entries().next().value!;
       try {
@@ -371,7 +361,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
       }
     }
 
-    if (drainedOk && (force || pendingTradeWrites.size > 0 || sim.consumeDirty() || t - lastFlushMs >= STATE_FLUSH_INTERVAL_MS)) {
+    if (drainedOk && (force || pendingTradeWrites.size > 0 || pendingMarkoutPatches.size > 0 || sim.consumeDirty() || t - lastFlushMs >= STATE_FLUSH_INTERVAL_MS)) {
       try {
         persistRuntimeAndPositions(t);
         lastFlushMs = t;
@@ -544,20 +534,6 @@ export function createMakerEngine(options: MakerEngineOptions) {
         const entry = candidateByPair.get(pairKey);
         return entry ? contextOf(entry, nowMs, snap) : undefined;
       },
-      (tradeId, patch) => {
-        dataEpoch++;
-        const pending = pendingTradeWrites.get(tradeId);
-        if (pending) {
-          pendingTradeWrites.set(tradeId, { ...pending, ...patch });
-          return;
-        }
-        try {
-          store.backfillMakerTradeMarkout(tradeId, patch.markout1sBps, patch.markout3sBps, patch.markout10sBps);
-        } catch (error) {
-          enqueueMarkoutRetry(tradeId, patch);
-          logDbError('预测挂单 Markout 回填失败', error);
-        }
-      },
     );
   }
 
@@ -570,11 +546,14 @@ export function createMakerEngine(options: MakerEngineOptions) {
   function ensureTimer(): void {
     if (closed || timerHandle !== null) return;
     timerHandle = setInterval(() => {
-      if (closed || !options.streamsRunning()) return;
+      if (closed) return;
       const cfg = sim.config();
       const hasWork = cfg.on || sim.pendingPairs().size > 0 || sim.activePositions().length > 0;
-      if (!hasWork) return;
-      tick(now());
+      if (hasWork && options.streamsRunning()) tick(now());
+      else if (pendingMarkoutPatches.size || pendingTradeWrites.size || pendingOrderWrites.size || pendingOrderHedgePatches.size) {
+        // 停用且已平仓时也需要重试落库，不因重试启动行情或下单。
+        flush(true);
+      }
     }, TIMER_STEP_MS);
     timerHandle.unref?.();
   }

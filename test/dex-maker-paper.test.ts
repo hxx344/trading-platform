@@ -2433,6 +2433,108 @@ test('strict 同侧改挂的两次盘口时钟偏移不同，旧单来源窗口�
   assert.equal(sim.activePositions()[0]?.qty, old.qty + 0.5);
 });
 
+function preparePartialMakerClose(fx: ReturnType<typeof createCancelFixture>) {
+  const { maker } = fx;
+  maker.updateConfig({ pairs: { [PAIR]: { exitEdgeBps: -2, minQuoteLifeMs: 20_000 } } });
+  const active = () => maker.view({ touch: false }).activeOrders;
+  const fill = (ord: MakerOrderRecord, size: number, tid: number) => {
+    const time = fx.advance(30);
+    maker.onEntropyTrades(ENT_SPEC.id, [{
+      coin: 'io:NVDA', price: ord.side === 'buy' ? 180 : 185, takerSide: ord.side === 'buy' ? 'sell' : 'buy',
+      size, time, tid, receivedAt: time,
+    }]);
+    maker.tick(fx.advance(210));
+  };
+  const entry = active().find(o => o.role === 'open' && o.side === 'buy')!;
+  assert.equal(entry.qty, 1.6);
+  fill(entry, entry.qty, 401);
+  maker.tick(fx.advance(250)); // 等反侧开仓单撤清后挂出减仓单。
+  const close = active().find(o => o.role === 'close')!;
+  assert.ok(close);
+  fill(close, 0.6, 402);
+  return { entry, close, fill };
+}
+
+test('strict SQLite 部分平仓余单仍 resting，10 秒 Markout 结束后重启保留成交终态和漏斗', () => withTempDir('tp-maker-resting-close-', dir => {
+  const store = openVarLighterStore(join(dir, VARLIGHTER_FILE));
+  const fx = createCancelFixture(store);
+  let maker = fx.maker;
+  try {
+    const { close } = preparePartialMakerClose(fx);
+    const active = () => maker.view({ touch: false }).activeOrders;
+    maker.tick(fx.advance(10_000));
+    const rest = active().find(o => o.id === close.id)!;
+    assert.equal(rest.status, 'resting');
+    assert.equal(rest.filledQty, 0.6);
+    assert.ok(rest.hedgePrice);
+    assert.notEqual(rest.markoutL10sBps, null);
+    assert.equal(maker.positions()[0]?.closingPending, false);
+    maker.close();
+
+    maker = fx.build();
+    const view = maker.telemetryView();
+    assert.equal(view.orders.find(o => o.id === close.id)?.status, 'filled');
+    assert.equal(view.funnel.filledNormal, 2);
+    assert.deepEqual(view.funnel, maker.runtime().funnel);
+    assert.deepEqual(view.trades.map(t => t.qty), [0.6]);
+    assert.equal(maker.positions()[0]?.qty, 1);
+    assert.equal(maker.positions()[0]?.hedgedQty, 1);
+    assert.equal(active().length, 0);
+  } finally {
+    maker.close();
+    store.close();
+  }
+}));
+
+test('strict SQLite 10 秒 Markout 已写订单但分片回填失败，恢复时仅重放原样本并可再次重试', t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  for (const secondRestart of [false, true]) withTempDir('tp-maker-markout-retry-', dir => {
+    const path = join(dir, VARLIGHTER_FILE);
+    const store = openVarLighterStore(path);
+    const fault = new DatabaseSync(path);
+    const fx = createCancelFixture(store);
+    let maker = fx.maker;
+    try {
+      const { entry, close, fill } = preparePartialMakerClose(fx);
+      const secondQty = secondRestart ? 0.4 : 1;
+      fill(close, secondQty, 403);
+      maker.updateConfig({ on: false });
+      maker.tick(fx.advance(500));
+      assert.equal(maker.telemetryView().trades.length, 2);
+      fault.exec(`CREATE TRIGGER fail_markout BEFORE UPDATE OF markout_10s_bps ON maker_trades
+        WHEN NEW.markout_10s_bps IS NOT NULL BEGIN SELECT RAISE(ABORT, 'markout full'); END`);
+      const at = fx.advance(10_000);
+      maker.onBinanceTick('NVDAUSDT', { bid: 182.14, ask: 182.19, bidQty: 5, askQty: 5, at }, at);
+      maker.tick();
+      const sampled = maker.telemetryView().orders.find(o => o.id === entry.id)!;
+      assert.ok(sampled.markout10sBps !== null && sampled.markout10sBps > 0);
+      assert.deepEqual(maker.telemetryView().trades.map(tr => tr.markout10sBps), [null, null]);
+      maker.close();
+
+      fx.advance(12_000);
+      maker = fx.build(); // 无新行情，首次恢复仍无法回填。
+      assert.equal(maker.view({ touch: false }).dbPaused, true);
+      if (secondRestart) maker.close();
+      fault.exec('DROP TRIGGER fail_markout');
+      if (secondRestart) maker = fx.build();
+      else {
+        assert.equal(maker.positions().length, 0);
+        maker.start();
+        t.mock.timers.tick(100); // 停用且空仓时仍需重试尚未提交的分片。
+      }
+      const rows = maker.telemetryView().trades;
+      assert.deepEqual(rows.map(tr => tr.markout10sBps), [sampled.markout10sBps, sampled.markout10sBps]);
+      assert.deepEqual(rows.map(tr => tr.qty).sort(), [0.6, secondQty].sort());
+      assert.equal(maker.positions()[0]?.qty ?? 0, secondRestart ? 0.6 : 0);
+      assert.equal(maker.view({ touch: false }).dbPaused, false);
+    } finally {
+      maker.close();
+      fault.close();
+      store.close();
+    }
+  });
+});
+
 test('strict SQLite 重启时收敛已对冲的部分成交，即使首拍无盘口也同步订单和漏斗', () => {
   for (const duringCancel of [false, true]) withTempDir('tp-maker-terminal-', dir => {
     const store = openVarLighterStore(join(dir, VARLIGHTER_FILE));

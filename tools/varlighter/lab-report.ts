@@ -1,4 +1,5 @@
 // 本机按服务器封口的时间窗口回放。专网回传仅写展示摘要，不传文件、账户或委托。
+import { randomInt } from 'node:crypto';
 import { request } from 'node:http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -26,7 +27,7 @@ async function exchange(host: string, input?: Update) {
   if (!tailAddress(host)) throw Error('专网主机无效');
   const body = input && Buffer.from(JSON.stringify(input));
   const headers = { 'X-XYZ-Lab': '1', ...(body && { 'Content-Type': 'application/json', 'Content-Length': body.length }) };
-  return new Promise<{ data: Buffer; localReady: boolean }>((resolve, reject) => {
+  return new Promise<{ data: Buffer; localReady: boolean; generation: number }>((resolve, reject) => {
     const req = request({ host, port: PORT, agent: false, headers, signal: AbortSignal.timeout(15_000),
       method: body ? 'POST' : 'GET', path: body ? '/v1/result' : '/v1/progress' }, res => {
       if (res.statusCode !== 200) { res.destroy(); reject(Error('迭代摘要请求失败')); return; }
@@ -38,7 +39,8 @@ async function exchange(host: string, input?: Update) {
         if (bytes > 32 * 1024) { res.destroy(Error('迭代摘要超长')); return; }
         blocks.push(block);
       });
-      res.on('end', () => res.complete ? resolve({ data: Buffer.concat(blocks), localReady: res.headers['x-xyz-local'] === '1' })
+      res.on('end', () => res.complete ? resolve({ data: Buffer.concat(blocks),
+        generation: Number(res.headers['x-xyz-generation']), localReady: res.headers['x-xyz-local'] === '1' })
         : reject(Error('摘要未收齐')));
     });
     req.on('error', reject);
@@ -47,15 +49,15 @@ async function exchange(host: string, input?: Update) {
 }
 
 export async function getProgress(host: string) {
-  const { data, localReady } = await exchange(host);
+  const { data, localReady, generation } = await exchange(host);
   const view = JSON.parse(data.toString());
-  if (view.schema !== 1 || !Number.isSafeInteger(view.version) || view.version < 1 || !Number.isSafeInteger(view.startedAt)
+  if (!Number.isSafeInteger(generation) || generation < 1 || view.schema !== 1 || !Number.isSafeInteger(view.version) || view.version < 1 || !Number.isSafeInteger(view.startedAt)
     || (view.iteration !== null && (!Number.isSafeInteger(view.iteration.revision) || !Array.isArray(view.iteration.rounds)))) {
     throw Error('不支持该摘要版本');
   }
   const last = view.iteration?.rounds.find((r: Round) => r.kind === 'replay');
   if (last && !Number.isSafeInteger(last.to)) throw Error('非法窗口');
-  return { localReady, version: Number(view.version), startedAt: Number(view.startedAt),
+  return { generation, localReady, version: Number(view.version), startedAt: Number(view.startedAt),
     revision: Number(view.iteration?.revision ?? 0), lastTo: last ? Number(last.to) : null };
 }
 
@@ -74,10 +76,11 @@ export function replayRound(storage: string, from: number, to: number, version: 
 
 export async function publisher(host: string) {
   const [initial, published] = await Promise.all([getProgress(host), publishedVersion()]);
+  const task = randomInt(1, 1e13);
   let revision = initial.revision;
   if (published < initial.version) throw Error('通道尚未刷新');
   async function send(stage: Stage, round: Round | null = null) {
-    await exchange(host, { revision, published, stage, round });
+    await exchange(host, { generation: initial.generation, task, revision, published, stage, round });
     revision++;
   }
   return { initial, published, send };
@@ -88,7 +91,8 @@ export function reportWindow(initial: Awaited<ReturnType<typeof getProgress>>, r
   if (result.remaining || result.truncated || !latest || initial.version !== version) throw Error('同步未闭合或发生升级');
   const records = gunzipSync(readSegment(storage, latest), { maxOutputLength: MAX_RAW_BYTES }).toString().trimEnd();
   const last = JSON.parse(records.slice(records.lastIndexOf('\n') + 1));
-  const to = last.observedAt + 1;
+  // 大小封口可能将同一毫秒分到下一片。等看到更晚时间再计入这一毫秒。
+  const to = last.observedAt;
   const from = Math.max(initial.startedAt, initial.lastTo ?? 0);
   if (last.version !== version || !Number.isSafeInteger(to) || to > result.serverAt || to <= from) {
     throw Error('没有当前运行期的新完整窗口');
@@ -109,7 +113,7 @@ async function run(host: string, bounds: string[]) {
     const round = replayRound(synced.storage, from, to, synced.version);
     await send('review');
     const current = await getProgress(host);
-    if (current.version !== initial.version || current.startedAt !== initial.startedAt || current.revision !== initial.revision + 3) {
+    if (current.generation !== initial.generation || current.version !== initial.version || current.startedAt !== initial.startedAt || current.revision !== initial.revision + 3) {
       throw Error('运行期或迭代修订号变化');
     }
     await send('done', round);

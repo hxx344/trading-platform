@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomInt } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -75,8 +75,8 @@ export type Round = { from: number; to: number; version: number } & (
   | { kind: 'replay'; pairs: Score[] }
   | { kind: 'performance'; samples: number; beforeMs: number; afterMs: number }
 );
-export type Update = { revision: number; published: number; stage: Stage; round: Round | null };
-type Iteration = Omit<Update, 'round'> & { at: number; rounds: Round[] };
+export type Update = { generation: number; task: number; revision: number; published: number; stage: Stage; round: Round | null };
+type Iteration = Omit<Update, 'round' | 'generation' | 'task'> & { at: number; rounds: Round[] };
 const count = (n: number) => Number.isSafeInteger(n) && n >= 0 && n < 1e13;
 const positive = (n: number) => count(n) && n > 0;
 function fields(obj: unknown, keys: string) {
@@ -118,39 +118,63 @@ function readIteration(path: string): Iteration | null {
     fields(it, 'at published revision rounds stage');
     if (!positive(it.revision) || !positive(it.at) || !positive(it.published) || !stages.includes(it.stage)
       || !Array.isArray(it.rounds) || it.rounds.length > 8) throw Error('摘要无效');
-    for (const r of it.rounds) validateRound(r, it.at, it.published);
+    if (it.stage === 'done' && !it.rounds.length) throw Error('缺少迭代结果');
+    for (const [i, r] of it.rounds.entries()) {
+      validateRound(r, it.at, it.published);
+      if (it.rounds.slice(0, i).some(newer => newer.kind === r.kind &&
+        (newer.to < r.to || (newer.to === r.to && newer.from === r.from)))) throw Error('历史窗口无效');
+    }
     return it;
   } finally { closeSync(fd); }
 }
 
-function storeProgress(dir: string, reader: Reader) {
+function recent(rounds: Round[], round: Round) {
+  const list = [round, ...rounds.filter(r => r.kind !== round.kind || r.from !== round.from || r.to !== round.to)];
+  // 两类各留最新一条，不能因另一类的密集更新而丢掉回放窗口的截止时间。
+  if (list.length > 8) list.splice(list.slice(0, 8).every(r => r.kind === round.kind) ? 7 : 8, 1);
+  return list;
+}
+
+function storeProgress(dir: string, reader: Reader, version: number) {
   const path = join(dir, 'progress-v1.json');
+  // 每次进程启动重新生成。不同轮次不得共用修订应答或抢写执行中的任务。
+  const generation = randomInt(1, 1e13);
+  let active: { task: number; until: number } | null = null, accepted = '';
   let current: Iteration | null = null, unreadable = false;
   try { reader.checkDirectory(); current = readIteration(path); }
   catch { unreadable = true; console.error('迭代摘要不可读，保留原文件并继续采集'); }
   return {
-    read: () => current,
+    generation,
+    read() {
+      if (unreadable) throw Error('摘要不可读');
+      return current;
+    },
     update(input: Update) {
       if (unreadable) return 503;
       const now = Date.now(), previous = current?.revision ?? 0;
-      fields(input, 'published revision round stage');
-      const { revision, published, stage, round } = input;
-      if (!count(revision) || !positive(published) || !stages.includes(stage)
-        || (stage === 'done') !== (round !== null)) return 400;
+      fields(input, 'generation published revision round stage task');
+      const { revision, published, stage, round, task } = input;
+      if (!count(revision) || !positive(published) || !positive(task) || !stages.includes(stage)
+        || (stage === 'done' ? !round || typeof round !== 'object' : round !== null)) return 400;
+      if (input.generation !== generation) return 409;
       if (round) validateRound(round, now, published);
-      if (revision !== previous) {
-        // 应答丢失时，仅同一笔请求可重发。迟到的旧任务不能覆盖新进度。
-        return current && revision + 1 === previous && published === current.published && stage === current.stage
-          && (!round || JSON.stringify(round) === JSON.stringify(current.rounds[0])) ? 200 : 409;
-      }
+      const receipt = JSON.stringify(input);
+      if (revision !== previous) return receipt === accepted ? 200 : 409;
+      if (active && active.task !== task && performance.now() < active.until) return 409;
+      if ((stage === 'blocked' || stage === 'replay' || stage === 'review') && active?.task !== task) return 409;
       if (current && (current.at > now || current.published > published)) return 409;
       const rounds = current?.rounds ?? [];
       if (round && rounds.some(r => r.kind === round.kind && r.to > round.to)) return 409;
+      if (round?.kind === 'replay' && (round.version !== version ||
+        rounds.some(r => r.kind === 'replay' && r.to > round.from && (r.from !== round.from || r.to !== round.to)))) return 409;
       const next: Iteration = { revision: previous + 1, at: now, stage, published,
-        rounds: round ? [round, ...rounds.filter(r => r.kind !== round.kind || r.from !== round.from || r.to !== round.to)].slice(0, 8) : rounds };
+        rounds: round ? recent(rounds, round) : rounds };
       const bytes = JSON.stringify(next);
       if (Buffer.byteLength(bytes) > VIEW_LIMIT / 2) return 413;
       reader.checkDirectory();
+      try {
+        if (JSON.stringify(readIteration(path)) !== JSON.stringify(current)) throw Error('摘要已变化');
+      } catch { unreadable = true; return 503; }
       const part = join(dir, '.progress-' + randomBytes(12).toString('hex'));
       const fd = openSync(part, 'wx', 0o600);
       try {
@@ -162,6 +186,8 @@ function storeProgress(dir: string, reader: Reader) {
         unlinkSync(part);
         throw err;
       }
+      accepted = receipt;
+      active = stage === 'done' || stage === 'blocked' ? null : { task, until: performance.now() + 600_000 };
       current = next;
       return 200;
     },
@@ -187,9 +213,9 @@ function publicStream(stats: Record<string, unknown> | undefined) {
 
 // 与采集进程同寿命。重绑专网端口时仍使用同一个修订号和同一份内存快照。
 export function progressState(dir: string, version: number, reader: Reader, metrics?: () => Record<string, unknown> | undefined) {
-  const startedAt = Date.now(), store = storeProgress(dir, reader);
+  const startedAt = Date.now(), store = storeProgress(dir, reader, version);
   return {
-    update: store.update,
+    generation: store.generation, update: store.update,
     view() {
       const { spool } = reader.index();
       return { schema: 1 as const, version, startedAt, segments: spool.segments, bytes: spool.compressedBytes,
@@ -264,7 +290,8 @@ export function exportServer(dir: string, version: number, host: string, peer: s
       if (!req.url || req.url.length > MAX_PATH) { res.writeHead(404).end(); return; }
       if (req.url === '/v1/progress') {
         res.setHeader('X-XYZ-Local', localReady() ? '1' : '0');
-        sendProgress(res, progress);
+        res.setHeader('X-XYZ-Generation', progress.generation);
+        try { sendProgress(res, progress); } catch { res.writeHead(503).end(); }
       } else if (req.url === '/v1/index') {
         const { spool, ...index } = reader.index();
         const telemetry = { spool, stream: metrics?.() ?? null };

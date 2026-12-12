@@ -158,8 +158,11 @@ probe=(curl --noproxy '*' -sS --max-time 3 -H 'X-XYZ-Lab: 1' http://100.101.10.2
 # 平台独立账户只需访问回环摘要，只有专网指定设备能提交数字和枚举。
 local_view=(curl --noproxy '*' -sS --max-time 3 -H 'X-XYZ-Lab: 1' http://127.0.0.1:18744/v1/progress)
 "${local_view[@]}" -f | grep -q '"iteration":null'
+generation=$(curl --noproxy '*' -fsS --max-time 3 -D - -o /dev/null -H 'X-XYZ-Lab: 1' --interface 100.101.10.201 \
+  http://100.101.10.200:18743/v1/progress | awk 'tolower($1) == "x-xyz-generation:" {sub(/\r$/, "", $2);print $2}')
+[[ $generation =~ ^[0-9]+$ ]]
 post=(curl --noproxy '*' -sS --max-time 3 -H 'X-XYZ-Lab: 1' -H 'Content-Type: application/json'
-  --data-binary '{"revision":0,"published":1,"stage":"sync","round":null}' http://100.101.10.200:18743/v1/result)
+  --data-binary '{"generation":'"$generation"',"task":1,"revision":0,"published":1,"stage":"sync","round":null}' http://100.101.10.200:18743/v1/result)
 [[ $("${post[@]}" -o /dev/null -w '%{http_code}') == 403 ]]
 "${post[@]}" --interface 100.101.10.201 -f
 "${local_view[@]}" -f | grep -q '"stage":"sync"'

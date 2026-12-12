@@ -20,7 +20,7 @@ export type LabSnapshot = {
   stream: LabStream | null; iteration: LabIteration | null;
 };
 export type XyzLabView = {
-  now: number; state: 'ok' | 'waiting' | 'stale' | 'offline' | 'error'; snapshot: LabSnapshot | null;
+  now: number; state: 'ok' | 'waiting' | 'quiet' | 'unpaired' | 'stale' | 'offline' | 'error'; snapshot: LabSnapshot | null;
 };
 
 const SYMBOLS = ['NVDA', 'DRAM', 'SNDK', 'EWY', 'MU', 'SOXL', 'NBIS'];
@@ -87,8 +87,13 @@ function readIteration(value: unknown, now: number): LabIteration {
   const at = count(row.at, 1), published = count(row.published, 1);
   if (at > now || !Array.isArray(row.rounds) || row.rounds.length > 8) throw Error('研究记录无效');
   const stage = oneOf(row.stage, ['sync', 'replay', 'review', 'done', 'blocked'], '研究阶段');
-  return { revision: count(row.revision, 1), at, published, stage,
-    rounds: Array.from(row.rounds, round => readRound(round, at, published)) };
+  const rounds = Array.from(row.rounds, round => readRound(round, at, published));
+  if (stage === 'done' && !rounds.length) throw Error('缺少完成记录');
+  for (const [i, round] of rounds.entries()) {
+    if (rounds.slice(0, i).some(newer => newer.kind === round.kind &&
+      (newer.to < round.to || (newer.to === round.to && newer.from === round.from)))) throw Error('历史窗口无效');
+  }
+  return { revision: count(row.revision, 1), at, published, stage, rounds };
 }
 
 export function snapshotView(input: unknown, now: number, previous: LabSnapshot | null = null): XyzLabView {
@@ -107,7 +112,8 @@ export function snapshotView(input: unknown, now: number, previous: LabSnapshot 
       throw Error('摘要倒退');
     }
   }
-  const state = now - (stream?.to ?? startedAt) > 45_000 ? 'stale' : stream ? 'ok' : 'waiting';
+  const state = now - (stream?.to ?? startedAt) > 45_000 ? 'stale' : !stream ? 'waiting'
+    : !stream.pairs.some(p => p.xyz || p.io) ? 'quiet' : !stream.pairs.some(p => p.samples) ? 'unpaired' : 'ok';
   return { now, state, snapshot: {
     schema: 1, version, startedAt, segments: count(row.segments), bytes: count(row.bytes),
     lastSealMs: row.lastSealMs === null ? null : metric(row.lastSealMs), stream, iteration,

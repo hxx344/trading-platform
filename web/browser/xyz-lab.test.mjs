@@ -43,10 +43,20 @@ for (const size of [viewport, mobile]) test('研究室迭代状态、时效、�
   if (process.env.TP_LAB_SHOTS) {
     await page.screenshot({ path: join(process.env.TP_LAB_SHOTS, 'lab-' + size.width + '.png'), fullPage: true, animations: 'disabled' });
   }
+  await panel.getByText(/所有标的均有数据缺口/).waitFor();
   const perf = panel.locator('.xyz-round').last();
   await perf.locator('summary').click();
   await perf.getByText(/119 ms.*19.4 ms/).waitFor();
-  view = { now: now + 46_000, state: 'stale', snapshot };
+  const inserted = { ...performance, from: now - 600_000, to: now - 300_000, beforeMs: 100, afterMs: 10 };
+  const more = { ...snapshot, iteration: { ...iteration, revision: 6, rounds: [inserted, replay, performance] } };
+  for (const state of ['quiet', 'unpaired']) {
+    view = { now, state, snapshot: { ...more, stream: { ...more.stream,
+      pairs: symbols.map(symbol => ({ symbol, xyz: state === 'quiet' ? 0 : 1, io: 0, advances: 0, samples: 0, stale: 14 })) } } };
+    await refresh.click();
+    await panel.getByText(state === 'quiet' ? /未收到盘口帧/ : /没有合格的双腿样本/).waitFor();
+    assert.ok(await perf.getByText(/119 ms.*19.4 ms/).isVisible(), '新轮次插入后已展开记录不关闭');
+  }
+  view = { now: now + 46_000, state: 'stale', snapshot: more };
   await refresh.click();
   await panel.getByText(/采集已过期/).first().waitFor();
   assert.ok(await perf.getByText(/119 ms.*19.4 ms/).isVisible());

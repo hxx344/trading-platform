@@ -52,6 +52,8 @@ test('XYZ–IO 拒绝额外字段、错位标的、无效窗口和异常数值',
     { schema: 2 }, { version: 0 }, { address: 'private' }, { lastSealMs: -1 }, { bytes: NaN }, { segments: 2.5 },
     { stream: { ...s.stream, pairs: s.stream.pairs.slice(1) } }, { stream: { ...s.stream, cpuPercent: Infinity } },
     { stream: { ...s.stream, pairs: s.stream.pairs.map(p => ({ ...p, advances: 12 })) } },
+    { iteration: { ...it, rounds: [] } }, { iteration: { ...it, rounds: [speed, speed] } },
+    { iteration: { ...it, rounds: [speed, replay, { ...speed, to: speed.to + 1 }] } },
     { iteration: { ...it, stage: 'unknown' } }, { iteration: { ...it, rounds: Array(9).fill(speed) } },
     rounds({ ...replay, from: replay.to - 86_400_001 }), rounds({ ...speed, to: speed.from }),
     rounds({ ...speed, to: it.at + 1 }), rounds({ ...speed, afterMs: 0 }), rounds({ ...speed, version: 6 }),
@@ -153,4 +155,17 @@ test('XYZ–IO 仅允许已登录会话无参数 GET，拒绝全部范围的只�
   assert.equal(reads, 0);
   assert.deepEqual(await (await fetch(path, { headers: { cookie } })).json(), { now, state: 'offline', snapshot: null });
   assert.equal(reads, 1);
+});
+
+test('空窗口仍有心跳，只有重新收到合格双腿样本才恢复正常', () => {
+  const s = example();
+  const next = (t: number, xyz: number) => ({ ...s, stream: { ...s.stream, from: t - 15_000, to: t,
+    pairs: s.stream.pairs.map(row => ({ ...row, xyz, io: 0, samples: 0, advances: xyz })) } });
+  const empty = snapshotView(next(now - 15_000, 0), now);
+  assert.equal(empty.state, 'quiet');
+  const quiet = snapshotView(next(now, 0), now, empty.snapshot);
+  assert.equal(quiet.state, 'quiet');
+  assert.equal(snapshotView(next(now, 0), now + 45_001).state, 'stale');
+  assert.equal(snapshotView(next(now, 1), now, quiet.snapshot).state, 'unpaired');
+  assert.equal(snapshotView(s, now, quiet.snapshot).state, 'ok');
 });

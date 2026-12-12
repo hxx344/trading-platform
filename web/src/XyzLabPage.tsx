@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { Activity, ChevronDown, ClipboardCheck, FlaskConical, RefreshCw, Server } from 'lucide-react';
 import type { LabRound, LabSnapshot, LabStage, LabStream, PairResult, XyzLabView } from '../../src/service/xyz-lab.ts';
 import { Callout, StatePanel, TableEmpty } from './StateViews.tsx';
@@ -15,7 +16,7 @@ function period({ from, to }: { from: number; to: number }) {
   return start + ' – ' + (start.slice(0, 10) === end.slice(0, 10) ? end.slice(11) : end);
 }
 
-const ISSUES = { offline: '采集离线', error: '摘要异常', stale: '采集已过期', waiting: null, ok: null };
+const ISSUES = { offline: '采集离线', error: '摘要异常', stale: '采集已过期', waiting: null, quiet: null, unpaired: null, ok: null };
 // 断开时平台仍返回 200。若平台也没有快照，交给共享读取层保留上一份，401 等失效时同步清空。
 class SummaryUnavailable extends Error {}
 function parseView(raw: unknown): XyzLabView {
@@ -27,9 +28,9 @@ function parseView(raw: unknown): XyzLabView {
 }
 
 function unavailable(pair: PairResult) {
-  if (!pair.signals) return '无配对信号';
   if (!pair.samples) return '无样本';
-  if (pair.gaps) return '有缺口';
+  if (pair.gaps) return pair.signals ? '有缺口' : '有缺口，未配对';
+  if (!pair.signals) return '无配对信号';
   if (!pair.entries) return '无入场';
   return pair.netUsd === null || pair.drawdownUsd === null ? '证据不全' : null;
 }
@@ -57,7 +58,8 @@ function outcome(round: LabRound) {
     title: valid ? valid + ' / ' + round.pairs.length + ' 个标的可评估' : '暂无法评估收益',
     detail: valid
       ? '模拟盈利 ' + wins + ' 个 · 亏损 ' + losses + ' 个 · 持平 ' + (valid - wins - losses) + ' 个'
-      : reasons.get('无配对信号') === round.pairs.length ? '本轮未匹配到参考地址的双腿成交'
+      : reasons.get('有缺口，未配对') === round.pairs.length ? '所有标的均有数据缺口，未匹配到双腿成交'
+        : reasons.get('无配对信号') === round.pairs.length ? '本轮未匹配到参考地址的双腿成交'
         : Array.from(reasons, ([reason, n]) => reason + ' ' + n + ' 个').join(' · '),
   };
 }
@@ -140,20 +142,24 @@ function Replay({ pairs }: { pairs: PairResult[] }) {
   </>;
 }
 
+function RoundDetail({ round, first }: { round: LabRound; first: boolean }) {
+  const [opened, setOpened] = useState(first);
+  const result = outcome(round);
+  return <details className="cs-event xyz-round" open={opened} onToggle={e => setOpened(e.currentTarget.open)}>
+    <summary><b>{round.kind === 'performance' ? '本机性能' : '模拟回放'} · r{round.version}</b>
+      <span>{period(round)}</span><b>{result.title}</b><ChevronDown size={16} aria-hidden /></summary>
+    {round.kind === 'replay' ? <Replay pairs={round.pairs} /> :
+      <div className="cs-meta"><span>真实窗口 · 本机回放耗时</span><b>{result.detail}</b></div>}
+  </details>;
+}
+
 function History({ rounds }: { rounds: LabRound[] }) {
   return <section className="panel">
     <div className="panel-heading"><h2><ClipboardCheck size={16} aria-hidden />验证记录</h2>
       <span className="status-line">按回传顺序 · 时间为回放窗口</span></div>
     {!rounds.length && <TableEmpty>等待首份验证记录</TableEmpty>}
-    {rounds.map((round, index) => {
-      const result = outcome(round);
-      return <details className="cs-event xyz-round" key={[round.kind, round.version, round.from, round.to, index].join('-')} open={index === 0}>
-        <summary><b>{round.kind === 'performance' ? '本机性能' : '模拟回放'} · r{round.version}</b>
-          <span>{period(round)}</span><b>{result.title}</b><ChevronDown size={16} aria-hidden /></summary>
-        {round.kind === 'replay' ? <Replay pairs={round.pairs} /> :
-          <div className="cs-meta"><span>真实窗口 · 本机回放耗时</span><b>{result.detail}</b></div>}
-      </details>;
-    })}
+    {rounds.map((round, index) => <RoundDetail key={[round.kind, round.version, round.from, round.to].join('-')}
+      round={round} first={index === 0} />)}
   </section>;
 }
 
@@ -179,6 +185,8 @@ export function XyzLabPage({ onExpired }: { onExpired: () => void }) {
       ? <Callout tone="warning">{problem}，保留上次快照。{stream ? '采集窗口截止 ' + stamp(stream.to) + '。' : '自 ' + stamp(snapshot.startedAt) + ' 启动后尚无完整采集窗口。'}</Callout>
       : <StatePanel kind="error" title={problem} detail="暂时没有可用快照，恢复连接后自动重试。" />)}
     {!data && !problem && <StatePanel kind="loading" title="正在读取迭代进度" />}
+    {!problem && data?.state === 'quiet' && <Callout tone="warning">采集进程有响应，最近窗口未收到盘口帧。下方验证记录来自历史窗口。</Callout>}
+    {!problem && data?.state === 'unpaired' && <Callout tone="warning">最近窗口收到盘口帧，但没有合格的双腿样本。下方验证记录来自历史窗口。</Callout>}
     {snapshot && <Overview snapshot={snapshot} now={now} old={!!problem} />}
     {data?.state === 'waiting' && !problem && <Callout>等待首个 15 秒窗口，采集统计尚未形成。</Callout>}
     {snapshot && <History rounds={snapshot.iteration?.rounds ?? []} />}

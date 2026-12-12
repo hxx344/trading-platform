@@ -1559,3 +1559,7 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
   .xyz-page .wb-heading{gap:var(--space-sm)}
   .xyz-page .cs-controls{justify-content:space-between;flex:1 1 auto;align-self:stretch}
 }
+/* 研究室加入后，短桌面展开全部八个工作区时保持两列无需纵向滚动。 */
+@media(min-width:901px) and (max-height:840px){
+  .app-shell:not(.sidebar-collapsed)>.sidebar nav:has(.nav-group:nth-child(8)) .nav-item{min-height:26px;padding-block:3px}
+}

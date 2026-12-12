@@ -13907,8 +13907,7 @@ async function createLoopRecoveryFixture(t: TestContext) {
 
 type LoopRecoveryFixture = Awaited<ReturnType<typeof createLoopRecoveryFixture>>;
 
-function insertPendingSale(f: LoopRecoveryFixture, original: boolean, nonce = 5) {
-  const units = original ? 1000 : 2000;
+function insertPendingSale(f: LoopRecoveryFixture, original: boolean, nonce = 5, units = original ? 1000 : 2000) {
   const id = original ? 'original' : 'replacement';
   const createdAt = f.now() - (original ? 60_000 : 0);
   f.engine.store.updatePosition({ ...f.engine.store.getPosition(f.id)!, status: 'unwinding' });
@@ -13925,7 +13924,7 @@ function insertPendingSale(f: LoopRecoveryFixture, original: boolean, nonce = 5)
 }
 
 test('同 nonce 减险接手经维护、回执和两次重启只记胜出的一笔', async t => {
-  const cases = ['original', 'replacement', 'dropped', 'manualHold', 'pendingReceipt', 'advanced'] as const;
+  const cases = ['original', 'stepRemainder', 'replacement', 'dropped', 'manualHold', 'pendingReceipt', 'advanced'] as const;
   for (const scenario of cases) await t.test(scenario, async t => {
     const f = await createLoopRecoveryFixture(t);
     const { chain, id, debt, collateral, usd, apy, calls, binance } = f;
@@ -13937,7 +13936,8 @@ test('同 nonce 减险接手经维护、回执和两次重启只记胜出的一�
     chain.usdcBalance = 0n;
     chain.ltvBps = 8200n;
     chain.healthFactor1e4 = 10_400n;
-    const old = insertPendingSale(f, true);
+    const oldUnits = scenario === 'stepRemainder' ? 1001 : 1000;
+    const old = insertPendingSale(f, true, chain.operatorNonce, oldUnits);
     if (scenario === 'pendingReceipt') f.receipt(old, old.targetBlock!, []);
     if (scenario === 'advanced') chain.operatorNonce++;
     await f.tick();
@@ -13968,12 +13968,12 @@ test('同 nonce 减险接手经维护、回执和两次重启只记胜出的一�
       assert.equal(binance.placed.length, 0);
       f.advance();
     }
-    const [winner, loser] = scenario === 'original' || scenario === 'manualHold' ? [old, next] : [next, old];
+    const [winner, loser] = scenario === 'replacement' || scenario === 'dropped' ? [next, old] : [old, next];
     const height = winner === old ? old.targetBlock! : chain.blockNumber;
     chain.operatorNonce++;
     chain.nonceAtBlock = h => h >= height ? winner.nonce + 1 : winner.nonce;
     chain.finalizedBlockNumber = height - 1;
-    const withdrawn = winner === old ? 1000n * apy : collateral;
+    const withdrawn = winner === old ? BigInt(oldUnits) * apy : collateral;
     const assets = winner === old ? 1150n * usd : debt;
     chain.debtUsdc -= assets;
     chain.borrowShares -= assets * usd;
@@ -13983,6 +13983,11 @@ test('同 nonce 减险接手经维护、回执和两次重启只记胜出的一�
     await f.tick();
     assert.equal(f.engine.store.getTx(winner.id)?.finalityState, 'tip_confirmed');
     if (winner === old) assert.equal(f.engine.store.getPosition(id)?.status, 'unwinding');
+    if (scenario === 'stepRemainder') {
+      // 应平 1.001，步长 0.01，剩余 0.001 未达下单门槛。终局当拍应恢复 hedged。
+      assert.equal(Number(f.engine.store.getPosition(id)?.unwoundHedgeQty), 1);
+      assert.equal(binance.placed.length, 1);
+    }
     const holdKey = `manual_sale_unwind:${id}:${withdrawn}/${collateral}`;
     if (scenario === 'manualHold') f.engine.store.setMeta(holdKey, JSON.stringify({ reason: '核对历史对冲' }));
     await f.tick();
@@ -15518,9 +15523,6 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
         simulationDelay = 0;
       }
 
-      // 配置 5 万、金库 10 万时首档可借到 2.5 万，降为 4 万后首档限额只有 2 万。
-      chain.debtUsdc = 19_000_000_000n;
-      chain.borrowShares = chain.debtUsdc * 1_000_000n;
       const refresh = async () => {
         await exec.refreshWalletOnchainState(new AbortController().signal, true);
       };
@@ -15528,6 +15530,38 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
         blockNumber: chain.blockNumber, snap, ctx, routerPreference: 'auto', equityUsdc: 2_000,
         expectedEpoch: 1, expectedSessionId: started.sessionId, signal: new AbortController().signal, manual: false,
       });
+      // 预模拟时 CR 或汇率变动。原交易编码的 minOut 只能保住旧 NAV 的 10% 档，不能沿用其 4 万额度。
+      const savedSnap = snap;
+      chain.debtUsdc = 26_000_000_000n;
+      chain.borrowShares = chain.debtUsdc * 1_000_000n;
+      currentOpenPrice = 1.285;
+      snap = makeSnapshot({ now: nowMs, blockNumber: blk, cappedCrUpdatedAt: crAtMs, cappedCr: 0.99, vaultRate: 1.45,
+        apyInApx: 1.43, apxBuy: 0.89543, apxSell: 0.892 });
+      for (const change of ['cr', 'vaultRate', 'invalidAnchor'] as const) {
+        chain.cr = 99_000_000n;
+        chain.vaultRate = 1_450_000_000_000_000_000n;
+        await refresh();
+        const sent = builderCalls.length, simulations = simulationCount;
+        afterSimulation = async () => {
+          if (change === 'cr') chain.cr = 98_000_000n;
+          else if (change === 'invalidAnchor') chain.cr = 10_000_000n;
+          else chain.vaultRate = 1_440_000_000_000_000_000n;
+          await refresh();
+        };
+        await assert.rejects(() => runOpen(), change === 'invalidAnchor' ? /签名前缺少有效的净值锚/ : /签名前.*折价/);
+        assert.equal(simulationCount, simulations + 1);
+        assert.equal(builderCalls.length, sent);
+        assert.equal(engine.store.listPendingExecTxs('live').length, 0);
+        afterSimulation = undefined;
+      }
+      snap = savedSnap;
+      chain.cr = 99_000_000n;
+      chain.vaultRate = 1_450_000_000_000_000_000n;
+
+      // 配置 5 万、金库 10 万时首档可借到 2.5 万，降为 4 万后首档限额只有 2 万。
+      chain.debtUsdc = 19_000_000_000n;
+      chain.borrowShares = chain.debtUsdc * 1_000_000n;
+      currentOpenPrice = 1.306305;
       for (const step of ['simulation', 'quote', 'queued', 'position'] as const) {
         chain.guardConfig.maxTotalDebt = 100_000_000_000n;
         await refresh();

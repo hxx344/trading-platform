@@ -6525,10 +6525,10 @@ export class ApyxFlashLoopEngine {
       };
       const estGasUsd = (Number(550_000n * (baseFeeWei + staticTipWei)) / 1e18) * ethPriceUsd;
       const maxBribeUsd = maxBribeWeiCap > 0n ? (Number(maxBribeWeiCap) / 1e18) * ethPriceUsd : 0;
-      const { vaultRate18, effectiveAnchorCr } = ctx;
+      const quoteBasis = { vaultRate18: ctx.vaultRate18, effectiveAnchorCr: ctx.effectiveAnchorCr };
       // 报价缩量和签名前使用同一组实际借款、总支出和预计产出。预模拟可能跨越费率有效期。
       const checkQuotedNetEv = (total: bigint, flash: bigint, expectedOut: bigint, minOut: bigint,
-        snapshot: ApyxSnapshotView, rates: typeof ctx) => {
+        snapshot: ApyxSnapshotView, rates: typeof ctx, basis: typeof quoteBasis) => {
         if (rates.borrowApy === null) {
           if (this.mode === 'live') throw new ContractError(409, 'morpho_apy_missing', '实盘缺少 Morpho 实时借款 APY 数据');
           return;
@@ -6538,8 +6538,7 @@ export class ApyxFlashLoopEngine {
           totalLoanRaw: total,
           flashAmountLoanRaw: flash,
           estimatedColOut18: mevShareHint && minOut > expectedOut ? minOut : expectedOut,
-          vaultRate18,
-          effectiveAnchorCr,
+          ...basis,
           targetExitCrRatioPct: cfg.targetExitCrRatioPct,
           currentBorrowApyPct: rates.borrowApy * 100,
           morphoTotalSupplyLoanRaw: rates.totalSupplyRaw !== null && rates.totalSupplyRaw > 0n ? rates.totalSupplyRaw : null,
@@ -6908,7 +6907,7 @@ export class ApyxFlashLoopEngine {
             this.lastError = postCheck.reason ?? '报价后实际成交折价偏离安全区间';
             throw new ContractError(409, 'post_quote_discount_rejected', this.lastError);
           }
-          checkQuotedNetEv(candTotalLoanRaw, candFlashRaw, candSelected.expectedOutRaw, candMinColOut, this.getMonitorSnapshot(), ctx);
+          checkQuotedNetEv(candTotalLoanRaw, candFlashRaw, candSelected.expectedOutRaw, candMinColOut, this.getMonitorSnapshot(), ctx, quoteBasis);
         }
 
         chosenPolicy = attemptPolicy;
@@ -7208,7 +7207,25 @@ export class ApyxFlashLoopEngine {
 
       const beforeSign = manual ? params.snap : this.getMonitorSnapshot();
       const latestContext = checkOpeningWindow(Number(deadlineBlock) - plan.blockNumber, beforeSign);
-      if (!manual) checkQuotedNetEv(totalLoanRaw, finalFlashRaw, selected.expectedOutRaw, effectiveMinColOut, beforeSign, latestContext);
+      const entry = manual ? ctx : latestContext;
+      const { vaultRate18, effectiveAnchorCr } = entry;
+      if (vaultRate18 === null || effectiveAnchorCr === null || (!manual && !latestContext.anchorOk)) {
+        throw new ContractError(409, 'post_quote_discount_rejected', '签名前缺少有效的净值锚或金库汇率，等待重新报价');
+      }
+      if (!manual) {
+        // 已模拟的 calldata 无法原地抬高 minOut。锚价变化后必须仍满足实际采用的档位（包括降档和 MEV 预瞄）。
+        const basis = { vaultRate18, effectiveAnchorCr };
+        const navAt = (apyAmountRaw18: bigint) => computeApyFullNavMetrics({
+          marketKey: marketMeta.marketKey, loanAmountRaw: totalLoanRaw, apyAmountRaw18, ...basis,
+        });
+        const expectedOut = mevShareHint && effectiveMinColOut > selected.expectedOutRaw ? effectiveMinColOut : selected.expectedOutRaw;
+        if (!(compareApyDiscountPct(navAt(effectiveMinColOut), chosenPolicy.activeMinDiscountPct) >= 0)
+          || !(compareApyDiscountPct(navAt(expectedOut), effectiveMaxDiscountPct) <= 0)) {
+          this.lastError = '签名前复核折价已偏离所选档位或安全上限，等待重新报价';
+          throw new ContractError(409, 'post_quote_discount_rejected', this.lastError);
+        }
+        checkQuotedNetEv(totalLoanRaw, finalFlashRaw, selected.expectedOutRaw, effectiveMinColOut, beforeSign, latestContext, basis);
+      }
       const signed = signFlashLoopOperatorTx(plan, liveWallet.operatorPrivateKey);
       const nowMs = this.now();
       const txId = randomUUID();
@@ -7223,9 +7240,9 @@ export class ApyxFlashLoopEngine {
         minApyOutRaw: effectiveMinColOut.toString(),
         routerMode: selected.routerMode,
         routerAddress: selectedRouterAddress,
-        entryAnchorCr: ctx.effectiveAnchorCr,
-        entryVaultRate: ctx.vaultRate ?? 1,
-        entryVaultRate18: ctx.vaultRate18.toString(),
+        entryAnchorCr: effectiveAnchorCr,
+        entryVaultRate: entry.vaultRate ?? 1,
+        entryVaultRate18: vaultRate18.toString(),
         hedgeRatio: enableHedge ? cfg.hedgeRatio : 0,
         enableBinanceHedge: enableHedge,
         binanceAccountKey: boundBinanceAccountKey,
@@ -9250,7 +9267,9 @@ export class ApyxFlashLoopEngine {
                   || this.store.getMeta(`late_open_sale:${pos.id}`) || this.store.getMeta(`manual_short_close:${pos.id}`)
                   || this.store.getMeta(`manual_sale_unwind:${saleUnwindTarget(pos)}`)) continue;
                 const closed = BigInt(pos.closedCollateralApyRaw);
-                if (closed >= BigInt(pos.collateralApyRaw) || cmp(cumulativeUnwindForCollateral(pos, closed), pos.unwoundHedgeQty) !== 0) continue;
+                if (closed >= BigInt(pos.collateralApyRaw)) continue;
+                const gap = sub(cumulativeUnwindForCollateral(pos, closed), pos.unwoundHedgeQty);
+                if (cmp(gap, '0') < 0 || (!isZero(gap) && !partialSaleRemainder(pos, gap, this.hedger.lastRules()))) continue;
                 this.finishSaleUnwind(pos);
               }
             }

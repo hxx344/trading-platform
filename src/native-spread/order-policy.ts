@@ -46,9 +46,13 @@ export const nativePairPolicy: PairExecutionPolicy = {
     },
     checkLeadBudget(job, leg, notional, quote) {
       if (!job.nativeOpenCap) return;
+      const exposure = units(leg.quantity) * units(leg.instrument.contractSize);
+      if (job.nativeOpenFloor && exposure * units(quote.bid) < units(job.nativeOpenFloor) * units('1') ** 2n) {
+        reject('native_budget', `发送前 ${VENUE_NAMES[leg.venue]} 名义额低于每腿开仓下限 ${job.nativeOpenFloor} U，未发送`, 409);
+      }
       const price = cmp(leg.priceBound ?? '0', quote.ask) > 0 ? leg.priceBound! : quote.ask;
       if (cmp(notional(), job.nativeOpenCap) > 0 ||
-        units(leg.quantity) * units(leg.instrument.contractSize) * units(price) > units(job.nativeOpenCap) * units('1') ** 2n) {
+        exposure * units(price) > units(job.nativeOpenCap) * units('1') ** 2n) {
         reject('native_budget', `发送前 ${VENUE_NAMES[leg.venue]} 名义额超过每腿开仓上限 ${job.nativeOpenCap} USDT，未发送`, 409);
       }
     },

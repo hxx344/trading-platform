@@ -132,7 +132,7 @@ interface PreviewBase {
   batches?: string[];
   notes: string[];
 }
-export interface PairPreview extends PreviewBase { intent: PairIntent; legs: PairLegs; rebalance?: undefined; nativeOpenCap?: string }
+export interface PairPreview extends PreviewBase { intent: PairIntent; legs: PairLegs; rebalance?: undefined; nativeOpenCap?: string; nativeOpenFloor?: string }
 interface PairPlan { plan: PairPreview; quoteEvidence: readonly [Quote, Quote] }
 /** before and after: USDT notional at the preview's book midpoints; after is the estimate once the order fills in full. */
 export interface RebalancePreview extends PreviewBase {
@@ -160,6 +160,7 @@ interface JobBase {
   market?: 'native';
   /** Server-owned rule budget, rechecked on both books before sending the opening lead. */
   nativeOpenCap?: string;
+  nativeOpenFloor?: string;
   id: string;
   status: JobStatus;
   reason: string | null;

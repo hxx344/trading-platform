@@ -29,7 +29,7 @@ export function encodeRule({ renewContinuation: _renewContinuation, ...rule }: R
   if (!ladder && openStrategy !== 'sustained-30s') return JSON.stringify(rule);
   // v0.165.0 strictly parses the ticket and round-trips the enclosing rule fields.
   const stored: StoredRule = { ...rule, ticket: { ...rule.ticket, automation } };
-  // Do not expose a sustainedOpen marker for ladders. v0.269.1 would resume a single-size rule.
+  // Do not expose a sustainedOpen marker for ladders. v0.269.2 would resume a single-size rule.
   const recovery: SustainedOpen = {};
   if (ladder) stored.amountLadder = Object.assign(recovery, { ladder, openStrategy });
   else stored.sustainedOpen = recovery;

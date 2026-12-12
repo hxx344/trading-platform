@@ -20,7 +20,7 @@ export function sizeLadder(instruments: readonly [Instrument, Instrument], books
   const legLimit = (i: Instrument) => units(min(i.maxQuantity, i.maxMarketQuantity)) * units(i.contractSize) / scale;
   const maxQuantity = fromUnits(smallest(legLimit(long), legLimit(short)) / units(step) * units(step));
   const price = max(max(books[0].ask, books[1].ask), bandEdge(books[0].ask, slippageBps, 'up', long.tickSize));
-  return { price, step, minQuantity, maxQuantity, minNotional: max(long.minNotional, short.minNotional) };
+  return { price, step, minQuantity, maxQuantity, longMinimum: long.minNotional, shortMinimum: short.minNotional };
 }
 
 export function ladderTargets(ladder: NativeLadder) {
@@ -31,18 +31,18 @@ export function ladderTargets(ladder: NativeLadder) {
 
 function minimumLots(ladder: NativeLadder, books: NativeBooks) {
   const sizing = ladder.sizing!;
-  const minValue = max(ladder.minOrderUsdt, sizing.minNotional);
   const step = units(sizing.step);
-  const count = ceil(units(minValue) * scale, units(min(books[0].bid, books[1].bid)) * step);
+  const required = (floor: string, bid: string) => ceil(units(max(ladder.minOrderUsdt, floor)) * scale, units(bid) * step);
+  const long = required(sizing.longMinimum, books[0].bid), short = required(sizing.shortMinimum, books[1].bid);
+  const count = long > short ? long : short;
   return count * step < units(sizing.minQuantity) ? units(sizing.minQuantity) / step : count;
 }
 
-/** Leave enough for a final open when a split into legal orders is possible. */
+/** Reserve the minimum for every subsequent order whenever the entire amount can be split. */
 function clip(remaining: bigint, limit: bigint, minimum: bigint) {
   if (limit < minimum || remaining < minimum) return 0n;
-  if (remaining <= limit) return remaining;
-  if (remaining - limit < minimum && remaining >= 2n * minimum) return remaining - minimum;
-  return limit;
+  const orders = ceil(remaining, limit);
+  return remaining < orders * minimum ? limit : smallest(limit, remaining - (orders - 1n) * minimum);
 }
 
 export function initialLadderQuantity(ladder: NativeLadder, books: NativeBooks) {
@@ -60,23 +60,27 @@ export function initialLadderQuantity(ladder: NativeLadder, books: NativeBooks) 
 
 export interface LadderMove { action: 'open' | 'close'; quantity: string; index: number; openCap?: string }
 
-/** A lower tier's close threshold also unwinds all higher tiers. Use the confirmed grid even after a partial fill. */
-export function ladderClose(ladder: NativeLadder, held: string, books: NativeBooks): LadderMove | null {
-  if (held === '0') return null;
+/** Largest reduction first. Compute quantities before asking for size-dependent prices. */
+export function closeCandidates(ladder: NativeLadder, held: string): LadderMove[] {
+  if (held === '0') return [];
   const sizing = ladder.sizing!, step = units(sizing.step);
   const targets = ladderTargets(ladder);
-  const index = ladder.levels.findIndex(level => meetsThreshold('close', books, level.closePercent));
-  if (index < 0) return null;
-  const amount = units(held) - units(targets[index - 1] ?? '0');
-  if (amount <= 0n) return null;
+  const total = units(held) / step;
   const minimum = units(sizing.minQuantity) / step;
   const limit = smallest(lots(ladder.maxOrderUsdt, sizing.price, step), units(sizing.maxQuantity) / step);
-  const count = clip(amount / step, limit, minimum);
-  if (!count) {
-    if (index === 0) reject('native_position', '剩余持仓低于两所共同最小数量，请人工核对', 409);
-    return null;
+  if (limit < minimum || total < ceil(total, limit) * minimum) {
+    reject('native_position', '剩余持仓无法按两所最小数量和单笔上限拆分，请人工核对', 409);
   }
-  return { action: 'close', quantity: fromUnits(count * step), index };
+  const candidates: LadderMove[] = [];
+  for (let index = 0; index < targets.length; index++) {
+    const amount = total - units(targets[index - 1] ?? '0') / step;
+    if (amount < minimum) break;
+    const proposed = clip(amount, limit, minimum);
+    // An intermediate tier must leave a position that can still be closed in full.
+    const count = smallest(proposed, total - ceil(total - proposed, limit) * minimum);
+    if (count >= minimum) candidates.push({ action: 'close', quantity: fromUnits(count * step), index });
+  }
+  return candidates;
 }
 
 /** Recheck the whole tier's value at both current asks, then bind the remaining budget to this job. */
@@ -85,8 +89,8 @@ export function ladderOpen(ladder: NativeLadder, held: string, books: NativeBook
   const index = ladder.levels.findLastIndex(level => meetsThreshold('open', books, level.openPercent));
   if (index < 0) return null;
   const level = ladder.levels[index]!;
-  const price = max(books[0].ask, books[1].ask);
-  const target = smallest(lots(level.targetUsdt, price, step), lots(level.targetUsdt, sizing.price, step));
+  const price = max(sizing.price, max(books[0].ask, books[1].ask));
+  const target = lots(level.targetUsdt, price, step);
   const limit = smallest(lots(ladder.maxOrderUsdt, price, step), units(sizing.maxQuantity) / step);
   const quantity = clip(target - units(held) / step, limit, minimumLots(ladder, books)) * step;
   if (!quantity) return null;

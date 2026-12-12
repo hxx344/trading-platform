@@ -16,8 +16,8 @@ const ticket = (changes: Partial<NativeLadder> = {}) => ({
   automation: { openPercent: '1', closePercent: '0', maxLegUsdt: '3000', rounds: 1,
     ladder: { levels, minOrderUsdt: '20', maxOrderUsdt: '400', repeat: false, ...changes } },
 });
-async function fixture(run: (h: Harness) => Promise<void>) {
-  const h = createHarness({ nativeSpread: true });
+async function fixture(run: (h: Harness) => Promise<void>, notionalLimits?: { perJob: string; totalOpen: string }) {
+  const h = createHarness({ nativeSpread: true, notionalLimits });
   try { bindAccounts(h.ex); await run(h); } finally { h.ex.close(); h.dispose(); }
 }
 const command = (previewId: string) => ({ previewId, requestId: randomUUID(), confirmLive: true as const });
@@ -139,6 +139,75 @@ test('持续循环在清零后再开，只平不开保留在途成交和原号�
   assert.equal(h.ex.nativeState().jobs.length, 3);
   h.bybit.setBook('BTCUSDT', { bid: '98998', ask: '98999' });
   assert.equal(await order(h, 'close', '0.004'), '0');
+  assert.equal(rule(h).phase, 'ended');
+}));
+
+test('三笔拆分为全部后续订单预留最小量，跳档加仓再清仓不产生不可交易零头', () => fixture(async h => {
+  for (const venue of [h.binance, h.bybit]) {
+    venue.instruments.get('BTCUSDT')!.minQuantity = '0.01';
+  }
+  h.binance.setBook('BTCUSDT', { bid: '96999', ask: '97000' });
+  await start(h, { maxOrderUsdt: '1200' });
+  for (const expected of ['0.01', '0.02', '0.03']) assert.equal(await order(h, 'open', '0.01'), expected);
+  h.bybit.setBook('BTCUSDT', { bid: '96997', ask: '96998' });
+  for (const expected of ['0.02', '0.01', '0']) assert.equal(await order(h, 'close', '0.01'), expected);
+  assert.equal(rule(h).phase, 'ended');
+}));
+
+test('价格下跌不把原本单笔最多 4 步的仓位扩为不可拆分的 5 步', () => fixture(async h => {
+  for (const venue of [h.binance, h.bybit]) venue.instruments.get('BTCUSDT')!.minQuantity = '0.003';
+  await start(h, { levels: [{ ...levels[0]!, targetUsdt: '500' }, levels[1]!, levels[2]!] });
+  h.binance.setBook('BTCUSDT', { bid: '78999', ask: '79000' });
+  h.bybit.setBook('BTCUSDT', { bid: '79992', ask: '79993' });
+  assert.equal(await order(h, 'open', '0.004'), '0.004');
+  await h.ex.tickNative();
+  assert.equal(h.ex.nativeState().jobs.length, 1);
+  h.bybit.setBook('BTCUSDT', { bid: '78997', ask: '78998' });
+  assert.equal(await order(h, 'close', '0.004'), '0');
+}));
+
+test('下限随任务落库，最新买一跌破单笔开仓下限时即使价差更优也不能发首腿', () => fixture(async h => {
+  await start(h, { minOrderUsdt: '395' });
+  await h.ex.tickNative();
+  const id = rule(h).jobId!;
+  assert.equal(h.store.db.prepare("SELECT json_extract(json,'$.nativeOpenFloor') AS floor FROM jobs WHERE id=?").get(id)!.floor, '395');
+  h.binance.setBook('BTCUSDT', { bid: '98000', ask: '98001' });
+  const outcome = await settle(h, id);
+  assert.equal(outcome.endCode, 'native_budget', JSON.stringify([outcome.status, outcome.reason, outcome.legs.map(leg => leg.filledBarrels)]));
+  assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [0, 0]);
+  await h.ex.tickNative();
+  assert.deepEqual([rule(h).held, rule(h).phase], ['0', 'waiting']);
+}));
+
+test('按各腿买一分别核对交易所最低金额，不把空腿门槛用到多腿', () => fixture(async h => {
+  h.bybit.instruments.get('BTCUSDT')!.minNotional = '99.9';
+  await start(h, { maxOrderUsdt: '101' });
+  assert.equal(await order(h, 'open', '0.001'), '0.001');
+}));
+
+test('执行器累计开仓额度不足拒绝加仓后，已有持仓仍可按条件清零', () => fixture(async h => {
+  await start(h);
+  await order(h, 'open', '0.004');
+  await h.ex.tickNative();
+  assert.match(rule(h).note, /累计开仓/);
+  assert.equal(rule(h).phase, 'holding');
+  assert.equal(h.ex.nativeState().jobs.length, 1);
+  h.bybit.setBook('BTCUSDT', { bid: '98998', ask: '98999' });
+  assert.equal(await order(h, 'close', '0.004'), '0');
+}, { perJob: '450', totalOpen: '500' }));
+
+test('在途规则已立即停止时，其他窗口切换只平不开收到可回查的拒绝', () => fixture(async h => {
+  const id = await start(h);
+  await h.ex.tickNative();
+  h.ex.stopNative(id, { session: SESSION, requestId: randomUUID() });
+  const request = { session: SESSION, requestId: randomUUID(), closeOnly: true as const };
+  for (let i = 0; i < 2; i++) assert.throws(() => h.ex.stopNative(id, request), { code: 'native_stopping' });
+  const result = await h.ex.tradeRequestReaders.execution.read({ domain: 'execution', operation: 'native-stop', requestId: request.requestId },
+    { subject: SESSION, signal: new AbortController().signal });
+  assert.equal(result.state, 'rejected');
+  assert.equal(rule(h).closeOnly, undefined);
+  assert.equal((await settle(h, rule(h).jobId!)).status, 'completed');
+  await h.ex.tickNative();
   assert.equal(rule(h).phase, 'ended');
 }));
 

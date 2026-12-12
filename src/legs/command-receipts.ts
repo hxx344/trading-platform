@@ -135,18 +135,26 @@ export function replayedCommand(db: DatabaseSync, requestId: string, kind: strin
 }
 
 /** Stop commits its established business state and its original command together. */
-export function applyStopCommand<T>(db: DatabaseSync, write: <R>(operation: () => R) => R, command: CommandInput, apply: () => T, replay: () => T): T {
-  return write(() => {
+export function applyStopCommand<T>(db: DatabaseSync, write: <R>(operation: () => R) => R, command: CommandInput, apply: () => T, replay: () => T,
+  precondition?: () => ContractError | undefined): T {
+  const decision = write(() => {
     const prior = readIdentity(db, command.requestId, { expected: command });
     if (prior) {
       if (prior.refusal_code) reject(prior.refusal_code, prior.refusal_message ?? '原请求已拒绝', 409);
-      return replay();
+      return { ok: true as const, value: replay() };
     }
     verifyNativeNumber(db, command.requestId);
+    const refusal = precondition?.();
+    if (refusal) {
+      recordCommandRefusal(db, command, refusal);
+      return { ok: false as const, refusal };
+    }
     // A conflict from the original command table vetoes the action before changing any business state.
     recordCommand(db, command);
-    return apply();
+    return { ok: true as const, value: apply() };
   });
+  if (!decision.ok) throw decision.refusal;
+  return decision.value;
 }
 
 export function decidePreviewCommand<T>(db: DatabaseSync, write: <R>(operation: () => R) => R, command: CommandInput, run: () => T): T {

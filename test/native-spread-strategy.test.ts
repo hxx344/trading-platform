@@ -513,13 +513,13 @@ test('两次同版接管都核对了同一在途任务时可继续管理该规�
 }));
 
 const rollback269Source = process.env.TP_NATIVE_ROLLBACK_269_SOURCE;
-test('v0.269.1 接管梯度规则仅核对已受理任务，旧版停止后升级不重开', { skip: !rollback269Source && '未设置 TP_NATIVE_ROLLBACK_269_SOURCE' }, async t => {
+test('v0.269.2 接管梯度规则仅核对已受理任务，旧版停止后升级不重开', { skip: !rollback269Source && '未设置 TP_NATIVE_ROLLBACK_269_SOURCE' }, async t => {
   assert.ok(rollback269Source);
-  assert.equal(JSON.parse(readFileSync(resolve(rollback269Source, 'package.json'), 'utf8')).version, '0.269.1');
+  assert.equal(JSON.parse(readFileSync(resolve(rollback269Source, 'package.json'), 'utf8')).version, '0.269.2');
   const [executor, rules, store] = await Promise.all(['executor.ts', 'native-spread/rules.ts', 'store.ts']
     .map(file => import(pathToFileURL(resolve(rollback269Source, 'src', file)).href)));
   const legacy: LegacyNative = { createExecutor: executor.createExecutor, createNativeRules: rules.createNativeRules, openStore: store.openStore };
-  for (const phase of ['waiting', 'holding', 'working']) await t.test(phase, () => fixture(async (h, controls) => {
+  for (const phase of ['waiting', 'holding', 'working', 'adding']) await t.test(phase, () => fixture(async (h, controls) => {
     const { id } = await h.ex.nativePreview(sustainedLadder, SESSION);
     h.ex.startNative(confirm(id), SESSION);
     if (phase !== 'waiting') {
@@ -527,18 +527,27 @@ test('v0.269.1 接管梯度规则仅核对已受理任务，旧版停止后升�
       const job = h.ex.nativeState().jobs[0]!;
       assert.equal((await settle(h, job.id)).status, 'completed');
       if (phase === 'holding') await sample(h);
+      if (phase === 'adding') {
+        await sample(h);
+        assert.equal(h.ex.nativeState().rules[0]!.held, '0.004');
+        for (let i = 0; i <= 6; i++) await sample(h, 5_000);
+        const next = h.ex.nativeState().rules[0]!.jobId!;
+        assert.notEqual(next, job.id);
+        assert.equal((await settle(h, next)).status, 'completed');
+      }
     }
-    assert.equal(h.ex.nativeState().rules[0]!.phase, phase);
+    assert.equal(h.ex.nativeState().rules[0]!.phase, phase === 'adding' ? 'working' : phase);
     controls.rollback(legacy);
     await sample(h);
     const rule = h.ex.nativeState().rules[0]!;
-    assert.equal(rule.phase, phase === 'working' ? 'ended' : 'review');
+    assert.equal(rule.phase, phase === 'working' || phase === 'adding' ? 'ended' : 'review');
     assert.equal(rule.positionVerified, false);
     h.ex.stopNative(id);
     controls.restart();
     await sample(h);
     assert.equal(h.ex.nativeState().rules[0]!.phase, 'ended');
-    assert.equal(h.ex.nativeState().jobs.length, phase === 'waiting' ? 0 : 1);
+    assert.equal(h.ex.nativeState().jobs.length, phase === 'waiting' ? 0 : phase === 'adding' ? 2 : 1);
+    if (phase === 'adding') assert.equal(h.ex.nativeState().rules[0]!.positionVerified, false);
   }));
 });
 

@@ -22,10 +22,11 @@ function marketCondition(market: Market): JobMarketFilter {
 export const legacyPairRecords: PairJobRecords = {
   marketOfJob,
   marketCondition,
-  jobFields(plan: Preview): Pick<Job, 'market' | 'nativeOpenCap'> {
+  jobFields(plan: Preview): Pick<Job, 'market' | 'nativeOpenCap' | 'nativeOpenFloor'> {
     return {
       ...(plan.intent.market === 'native' ? { market: 'native' } : {}),
       ...(!plan.rebalance && plan.nativeOpenCap ? { nativeOpenCap: plan.nativeOpenCap } : {}),
+      ...(!plan.rebalance && plan.nativeOpenFloor ? { nativeOpenFloor: plan.nativeOpenFloor } : {}),
     };
   },
 };

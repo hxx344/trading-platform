@@ -268,6 +268,9 @@ export interface NativeForm extends NativePair {
 }
 export const blankLevel = () => ({ openPercent: '', closePercent: '', targetUsdt: '' });
 export const emptyLadder = () => ({ levels: [blankLevel(), blankLevel()], minOrderUsdt: '', maxOrderUsdt: '', repeat: false });
+export function resetNativeRepeat(form: NativeForm): NativeForm {
+  return form.ladder?.repeat ? { ...form, ladder: { ...form.ladder, repeat: false }, rounds: '1' } : form;
+}
 export function makeNativeTicket(form: NativeForm) {
   const draft = form.mode === 'auto' && form.sizingMode === 'ladder' ? form.ladder ?? emptyLadder() : undefined;
   const ladder = draft && {

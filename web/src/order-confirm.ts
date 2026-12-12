@@ -16,10 +16,10 @@ export const statusOf = (error: unknown): number | undefined => {
   return typeof status === 'number' ? status : undefined;
 };
 
-export async function confirmPendingStop(dialog: DialogConfirmGuard, original: TradeRequestForReplacement, verify: () => Promise<boolean>) {
+export async function confirmPendingStop(dialog: DialogConfirmGuard, original: TradeRequestForReplacement, verify: () => Promise<boolean>, action: '停止' | '只平不开' = '停止') {
   const result = original.settled === 'accepted' ? '已受理' : original.settled === 'rejected' ? '已被拒绝' : '尚未核实';
-  const message = '原停止请求 ' + original.requestId + ' ' + result + '。确认后重新核对当前目标，仍可停止时发出新请求。原编号可查询。';
-  if (!await dialog.confirm(message, { title: '再次停止', confirmLabel: '核对并停止', tone: 'danger' }) || !dialog.isAlive()) return false;
+  const message = '原' + action + '请求 ' + original.requestId + ' ' + result + '。确认后重新核对当前目标，仍可' + action + '时发出新请求。原编号可查询。';
+  if (!await dialog.confirm(message, { title: '再次' + action, confirmLabel: '核对并' + action, tone: 'danger' }) || !dialog.isAlive()) return false;
   if (!await verify()) throw new Error('当前目标已变化或已停止，请刷新核对。原请求编号仍可查询。');
   return dialog.isAlive();
 }

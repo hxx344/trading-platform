@@ -10,13 +10,13 @@ import { Choice, JobsSection } from './trading-shared.tsx';
 import './trading.css';
 import type { OilJob } from './oil-types.ts';
 import { errorText, type OrderConfirmMessage } from './order-confirm.ts';
-import { readTradeRequest, tradeAcceptanceText, tradeRejectionText, tradeRequests } from './trade-request-client.ts';
+import { readTradeRequest, tradeAcceptanceText, tradeRejectionText, TradeRequestRejected, tradeRequests } from './trade-request-client.ts';
 import { confirmPendingStop } from './order-confirm.ts';
 import { StatePanel } from './StateViews.tsx';
 import { useLiveResource } from './use-live-resource.ts';
 import {
   balanceCurrencyLabel, checkNativePreview, emptyLadder, formatFundingRate, formatNativeMoney, formatNativePercent, formatNativePrice, formatNativeQty, hasOkxMarginMismatch, makeNativeTicket,
-  nativeAssetClassLabel, nativeFundingKey, nativeFundingPath, nativeMarginModeLabel, nativeReadState, prefillNativeClose, VENUE_SETTLE, type NativeForm, type NativeSlotState,
+  nativeAssetClassLabel, nativeFundingKey, nativeFundingPath, nativeMarginModeLabel, nativeReadState, prefillNativeClose, resetNativeRepeat, VENUE_SETTLE, type NativeForm, type NativeSlotState,
 } from './native-spread-form.ts';
 import { isNativeCommand, nativeAcceptedId, nativeCommandStore, nativePreview, type NativeCommand, type NativePreview } from './native-spread-requests.ts';
 import { NativeSpreadDetails } from './NativeSpreadDetails.tsx';
@@ -796,8 +796,10 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
   const setFormSynced: typeof setForm = useCallback(updater => {
     setForm(prev => {
       const next = typeof updater === 'function' ? updater(prev) : updater;
-      if (next.longVenue !== prev.longVenue || next.shortVenue !== prev.shortVenue) venuesSynced.current = true;
-      return next;
+      const changedVenues = next.longVenue !== prev.longVenue || next.shortVenue !== prev.shortVenue;
+      if (changedVenues) venuesSynced.current = true;
+      return changedVenues || next.symbol !== prev.symbol || next.mode !== prev.mode || next.sizingMode !== prev.sizingMode
+        ? resetNativeRepeat(next) : next;
     });
   }, []);
   useEffect(() => {
@@ -817,7 +819,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
   const dialog = useDialogGuard();
   const refresh = desk.refresh;
   const accepted = useCallback((id: string | null) => {
-    if (id === null) setForm(prev => prev.openStrategy === 'sustained-30s' ? { ...prev, openStrategy: 'immediate' } : prev);
+    if (id === null) setForm(prev => resetNativeRepeat(prev.openStrategy === 'sustained-30s' ? { ...prev, openStrategy: 'immediate' } : prev));
     track(id);
     void refresh();
   }, [refresh]);
@@ -865,11 +867,16 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
         replacePending: original => confirmPendingStop(dialog, original, async () => {
           const current = (await api<Desk>('/api/native-spread/state')).rules.find(item => item.id === rule.id);
           return !!current && current.phase !== 'ended' && !current.stopping && (!closeOnly || !current.closeOnly);
-        }),
+        }, closeOnly ? '只平不开' : '停止'),
       });
       setError(''); void desk.refresh();
     }
-    catch (e) { if (dialog.isAlive()) setError(e instanceof Error ? e.message : '停止规则未收到应答'); }
+    catch (e) {
+      if (!dialog.isAlive()) return;
+      setError(closeOnly && e instanceof TradeRequestRejected ? '只平不开请求被拒绝，请核对规则状态。已停止的规则需人工管理余仓。'
+        : e instanceof Error ? e.message : label + '未收到应答');
+      void desk.refresh();
+    }
   }
   return <div className="trading-page oil-page">
     <header className="trading-panel-heading">

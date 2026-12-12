@@ -1,13 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { ContractError, isCexVenue, parseConfirm, reject, type Action, type Quote } from '../contracts.ts';
-import { add, cmp, isMultiple, min, mul, sub, units } from '../decimal.ts';
+import { add, cmp, isMultiple, mul, sub, units } from '../decimal.ts';
 import { applyStopCommand, commandDigest, decidePreviewCommand, replayedCommand, rethrowCommandWrite } from '../legs/command-receipts.ts';
 import { meetsThreshold, parseNativeTicket, sameNativePair, spreadPercent, spreadPrices, type NativePair } from '../native-contracts.ts';
 import { createQuoteClock, crossedClockStep, type QuoteClockBasis } from './clock.ts';
 import { acceptNativeIntent, type NativeRuleBooks, type NativeRuleHooks, type NativeRulePreview } from './execution.ts';
 import { decodeRule, encodeRule, type Phase, type Principal, type Rule, type RuleTicket } from './records.ts';
-import { ladderClose, ladderOpen, ladderTargets, type LadderMove } from './ladder.ts';
+import { closeCandidates, ladderOpen, ladderTargets, type LadderMove } from './ladder.ts';
 import { checkOpenSource, coversNextObservation, nativeOpenStrategy, type NativeOpenTime } from './strategy.ts';
 
 type Strategy = ReturnType<typeof nativeOpenStrategy>;
@@ -121,7 +121,6 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       const rule = read(id);
       if (rule.phase !== 'ended' && !rule.stopping) {
         if (request?.closeOnly) {
-          if (!rule.ticket.automation.ladder || rule.phase === 'review') reject('native_rule', '仅运行中的金额梯度可切换只平不开', 409);
           rule.closeOnly = true;
           openChecks.delete(id);
           if (inFlight(rule.phase)) rule.note = '在途任务结清后只平不开';
@@ -138,7 +137,12 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     };
     if (!request) return hooks.fence(apply);
     const kind = 'native-stop', digest = commandDigest({ kind, id, ...(request.closeOnly ? { closeOnly: true } : {}) });
-    return applyStopCommand(db, hooks.fence, { ...request, kind, digest, target: id, acceptedAt: hooks.now() }, apply, () => view(read(id)));
+    return applyStopCommand(db, hooks.fence, { ...request, kind, digest, target: id, acceptedAt: hooks.now() }, apply, () => view(read(id)),
+      request.closeOnly ? () => {
+        const rule = read(id);
+        if (rule.stopping || rule.phase === 'ended') return new ContractError(409, 'native_stopping', '规则已停止或正在停止，请核对剩余仓位');
+        if (!rule.ticket.automation.ladder || rule.phase === 'review') return new ContractError(409, 'native_rule', '仅运行中的金额梯度可切换只平不开');
+      } : undefined);
   }
   function review(rule: Rule, reason: string) {
     openChecks.delete(rule.id); sources.delete(rule.id);
@@ -299,20 +303,32 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       const latest = read(rule.id);
       return !latest.stopping && latest.phase === rule.phase && latest.closeOnly === rule.closeOnly;
     };
-    const obsQuantity = rule.held === '0' ? rule.ticket.quantity : ladder ? min(rule.held, rule.ticket.quantity) : rule.held;
+    const closes = ladder ? closeCandidates(ladder, rule.held) : [];
+    const obsQuantity = closes[0]?.quantity ?? (rule.held === '0' ? rule.ticket.quantity : rule.held);
     if (observeOpen) quoteClock.observe(sampleClock());
     let incoming = await hooks.books(rule.ticket, obsQuantity);
     if (!current()) return;
     let move: LadderMove | null = null;
     if (ladder) {
-      const decide = (quotes: NativeRuleBooks) => ladderClose(ladder, rule.held, quotes)
-        ?? (rule.closeOnly ? null : ladderOpen(ladder, rule.held, quotes));
-      move = decide(incoming);
-      if (move && move.quantity !== obsQuantity && [rule.ticket.longVenue, rule.ticket.shortVenue].includes('variational')) {
+      const rfq = [rule.ticket.longVenue, rule.ticket.shortVenue].includes('variational');
+      let quoted = obsQuantity;
+      for (const candidate of closes) {
+        if (rfq && candidate.quantity !== quoted) {
+          quoted = candidate.quantity;
+          incoming = await hooks.books(rule.ticket, quoted);
+          if (!current()) return;
+        }
+        if (meetsThreshold('close', incoming, ladder.levels[candidate.index]!.closePercent)) {
+          move = candidate;
+          break;
+        }
+      }
+      if (!move && !rule.closeOnly) move = ladderOpen(ladder, rule.held, incoming);
+      if (rfq && move?.action === 'open' && move.quantity !== quoted) {
         incoming = await hooks.books(rule.ticket, move.quantity);
         if (!current()) return;
-        const exact = decide(incoming);
-        if (!exact || exact.action !== move.action || exact.quantity !== move.quantity || exact.index !== move.index) move = null;
+        const exact = ladderOpen(ladder, rule.held, incoming);
+        move = exact?.quantity === move.quantity ? exact : null;
       }
       if (!move) {
         openChecks.delete(rule.id);
@@ -349,7 +365,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     const session = ruleSession(rule.id);
     const observePreviewClock = continuous ? watchPreviewClock(timing) : undefined;
     const openCap = action === 'open' ? move?.openCap ?? spec.maxLegUsdt : undefined;
-    const plan = await hooks.preview(ticket, session, bounds, openCap, observePreviewClock);
+    const plan = await hooks.preview(ticket, session, bounds, openCap ? { cap: openCap, floor: ladder?.minOrderUsdt } : undefined, observePreviewClock);
     if (!current()) return;
     validatePlan(rule, plan, action);
     if (ladder && openCap && (cmp(plan.notional, openCap) > 0 || !plan.quoteEvidence ||
@@ -393,7 +409,8 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
           continue;
         }
         const transient = error instanceof ContractError && (['quote_window', 'quote_stale', 'quote_incomplete', 'quote_future', 'price_moved', 'native_budget', 'venue_read_failed'].includes(error.code)
-          || (!!latest.ticket.automation.ladder && error.code === 'min_notional'));
+          || (!!latest.ticket.automation.ladder && (error.code === 'min_notional' || error.code === 'notional_total_cap'
+            || (error.code === 'notional_job_cap' && observations.get(rule.id)?.action === 'open'))));
         if (!transient) review(latest, note);
         else if (latest.note !== note) { latest.note = note; save(latest); }
       }

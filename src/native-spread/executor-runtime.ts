@@ -8,6 +8,7 @@ import type { createExecutorCore, FourLegPreview, PairPreview, Preview, Job } fr
 import { nativeIntent, NATIVE_PORTFOLIO_READ_MS, parseNativeTicket, type NativePair, type NativeTicket } from '../native-contracts.ts';
 import type { Store } from '../store.ts';
 import type { createNativeRules as CreateNativeRules } from './rules.ts';
+import type { NativeOpenBudget } from './execution.ts';
 import { initialLadderQuantity, sizeLadder } from './ladder.ts';
 
 type Core = ReturnType<typeof createExecutorCore>;
@@ -34,7 +35,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
   const activeNativeBindings = () => VENUES.map(pairExecution.boundAccount)
     .filter((binding): binding is AccountBinding => binding !== undefined && byVenue.get(binding.venue)?.available?.() !== false);
   const requireNative = () => nativeRules ?? reject('native_unavailable', nativeError ?? '请在设置中导入原油执行账户或配置 Variational 会话以启用原生跨所套利', 503);
-  async function prepareNative(ticket: NativeTicket, session: string, bounds?: [string, string], openCap?: string, onQuoteRead?: () => void, signal?: AbortSignal) {
+  async function prepareNative(ticket: NativeTicket, session: string, bounds?: [string, string], budget?: NativeOpenBudget, onQuoteRead?: () => void, signal?: AbortSignal) {
     signal?.throwIfAborted();
     assertWriter();
     if (pairExecution.draining) reject('shutting_down', '服务正在停止', 503);
@@ -64,11 +65,14 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       const current = sizeLadder([long.instrument, short.instrument], pair.quoteEvidence, ticket.slippageBps);
       const sizing = ticket.automation.ladder.sizing;
       if (current.step !== sizing.step || current.minQuantity !== sizing.minQuantity ||
-        current.maxQuantity !== sizing.maxQuantity || current.minNotional !== sizing.minNotional) {
+        current.maxQuantity !== sizing.maxQuantity || current.longMinimum !== sizing.longMinimum || current.shortMinimum !== sizing.shortMinimum) {
         reject('native_instrument', '换算期间两所数量限制发生变化，请重新预览', 409);
       }
     }
-    if (openCap && ticket.action === 'open') pair.plan.nativeOpenCap = openCap;
+    if (budget && ticket.action === 'open') {
+      pair.plan.nativeOpenCap = budget.cap;
+      if (budget.floor) pair.plan.nativeOpenFloor = budget.floor;
+    }
     checkExternalNativeConflict?.(ticket.symbol, [ticket.longVenue, ticket.shortVenue]);
     requireNative().guard(ticket, session);
     storePreview(pair.plan, session);

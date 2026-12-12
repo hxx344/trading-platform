@@ -6,7 +6,7 @@ export interface JobMarketFilter { where: string; params: readonly string[] }
 export interface PairJobRecords {
   marketOfJob(job: Pick<Job, 'market' | 'legs'>): Market;
   marketCondition(market: Market): JobMarketFilter;
-  jobFields(plan: Preview): Pick<Job, 'market' | 'nativeOpenCap'>;
+  jobFields(plan: Preview): Pick<Job, 'market' | 'nativeOpenCap' | 'nativeOpenFloor'>;
 }
 
 export interface JobFillLeg { accountKey: string; side: PositionSide; symbol: string; filled: string; uncertain: boolean }

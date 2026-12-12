@@ -30,9 +30,11 @@ interface NativeRuleResult {
 /** A refusal throws. An unknown reply still requires a positive receipt for the original command. */
 type NativeRuleAcceptance = { accepted: true; job: { id: string } } | { accepted: 'unknown' };
 
+export interface NativeOpenBudget { cap: string; floor?: string }
+
 export interface NativeRuleExecution {
   /** onQuoteRead observes each internal leg read before the preview result is delivered. */
-  preview(ticket: NativeTicket, session: string, bounds: [string, string], openCap?: string, onQuoteRead?: () => void): Promise<NativeRulePreview>;
+  preview(ticket: NativeTicket, session: string, bounds: [string, string], budget?: NativeOpenBudget, onQuoteRead?: () => void): Promise<NativeRulePreview>;
   confirmInTransaction(body: Confirm, session: string, sampleAcceptanceTime?: () => number): NativeRuleAcceptance;
   confirmedJob?(requestId: string, previewId: string, session: string): string | null;
   job(id: string): NativeRuleResult;

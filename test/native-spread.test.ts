@@ -666,6 +666,41 @@ test('Var 梯度补仓须按剩余量重新询价，整笔达标而余量报价�
   assert.equal(next?.legs[0]?.plannedQuantity, '0.004');
 }));
 
+test('Var 只平不开时大单价差未达标也检查实际降档小单的报价', t => variationalPairFixture(async (h, variational) => {
+  h.binance.setBook(manual.symbol, { bid: '97999', ask: '98000' });
+  variational.setBook(manual.symbol, { bid: '99992', ask: '99993' });
+  const ladder = { minOrderUsdt: '10', maxOrderUsdt: '600', repeat: false, levels: [
+    { openPercent: '1', closePercent: '0.2', targetUsdt: '1000' },
+    { openPercent: '2', closePercent: '1', targetUsdt: '2000' },
+  ] };
+  const { id } = await h.ex.nativePreview({ ...manual, shortVenue: 'variational', quantity: '0',
+    automation: { ...auto.automation, maxLegUsdt: '2000', ladder } }, SESSION);
+  h.ex.startNative(confirm(id), SESSION);
+  for (let i = 0; i < 2; i++) {
+    await h.ex.tickNative();
+    const job = h.ex.nativeState().rules[0]!.jobId!;
+    assert.equal((await settle(h, job)).status, 'completed');
+    await h.ex.tickNative();
+    h.advance(5000);
+  }
+  assert.equal(h.ex.nativeState().rules[0]!.held, '0.012');
+  h.ex.stopNative(id, { session: SESSION, requestId: randomUUID(), closeOnly: true });
+  h.binance.setBook(manual.symbol, { bid: '100000', ask: '100001' });
+  const quote = variational.quote.bind(variational);
+  const rfq = t.mock.method(variational as VenueConnector, 'quote', async (symbol: string, options: QuoteOptions) => {
+    variational.setBook(symbol, options.quantity === '0.002'
+      ? { bid: '100899', ask: '100900' } : { bid: '101099', ask: '101100' });
+    return quote(symbol, options);
+  });
+  await h.ex.tickNative();
+  assert.deepEqual(rfq.mock.calls.slice(0, 2).map(call => call.arguments[1].quantity), ['0.006', '0.002']);
+  const job = h.ex.nativeState().jobs.find(job => job.status === 'accepted')!;
+  assert.deepEqual([job.action, job.legs[0]!.plannedQuantity], ['close', '0.002']);
+  assert.equal((await settle(h, job.id)).status, 'completed');
+  await h.ex.tickNative();
+  assert.equal(h.ex.nativeState().rules[0]!.held, '0.01');
+}));
+
 test('Var 冷合约目录与按量询价并发，同窗首份询价可直接用于页面预览', t => variationalPairFixture(async (h, variational) => {
   let finishDirectory!: () => void;
   const directory = new Promise<void>(resolve => { finishDirectory = resolve; });

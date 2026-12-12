@@ -6,7 +6,7 @@ export interface NativePair { symbol: string; longVenue: Venue; shortVenue: Venu
 const NATIVE_OPEN_STRATEGIES = ['immediate', 'sustained-30s'] as const;
 export type NativeOpenStrategyId = typeof NATIVE_OPEN_STRATEGIES[number];
 export interface NativeLevel { openPercent: string; closePercent: string; targetUsdt: string }
-export interface LadderSizing { price: string; step: string; minQuantity: string; maxQuantity: string; minNotional: string }
+export interface LadderSizing { price: string; step: string; minQuantity: string; maxQuantity: string; longMinimum: string; shortMinimum: string }
 export interface NativeLadder {
   levels: NativeLevel[]; minOrderUsdt: string; maxOrderUsdt: string; repeat: boolean;
   /** Only the executor supplies the sizing in a confirmed plan. */
@@ -44,11 +44,12 @@ function parseLadder(value: unknown): NativeLadder {
   }
   const ladder: NativeLadder = { levels, minOrderUsdt, maxOrderUsdt, repeat: input.repeat };
   if (input.sizing !== undefined) {
-    const raw = exactKeys(input.sizing, ['price', 'step', 'minQuantity', 'maxQuantity', 'minNotional']);
+    const raw = exactKeys(input.sizing, ['price', 'step', 'minQuantity', 'maxQuantity', 'longMinimum', 'shortMinimum']);
     ladder.sizing = {
       price: decimalField(raw.price, '换算价格'), step: decimalField(raw.step, '共同步长'),
       minQuantity: decimalField(raw.minQuantity, '最小下单量'), maxQuantity: decimalField(raw.maxQuantity, '最大下单量'),
-      minNotional: decimalField(raw.minNotional, '交易所最小名义额', 'nonnegative'),
+      longMinimum: decimalField(raw.longMinimum, '多腿最小名义额', 'nonnegative'),
+      shortMinimum: decimalField(raw.shortMinimum, '空腿最小名义额', 'nonnegative'),
     };
   }
   return ladder;

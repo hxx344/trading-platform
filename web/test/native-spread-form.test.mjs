@@ -4,7 +4,7 @@ import {
   balanceCurrencyLabel, checkNativePreview, formatFundingRate, formatNativeMoney, formatNativePercent, formatNativePrice, formatNativeQty, hasOkxMarginMismatch,
   matchNativeSymbols, nativeFundingKey, nativeFundingPath,
   isPortfolioStale, makeNativeTicket, nativeAssetClassLabel, nativeMarginModeLabel, nativeOpportunity, nativePair, nativeReadState,
-  prefillNativeClose, prepareNativeSpreadImport, prepareVarNativeSpreadImport, varScreenerNativeHref,
+  prefillNativeClose, prepareNativeSpreadImport, prepareVarNativeSpreadImport, resetNativeRepeat, varScreenerNativeHref,
 } from '../src/native-spread-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
 
@@ -324,13 +324,15 @@ test('金额梯度只发送用户档位，忽略旧数量并逐档核对服务�
   assert.throws(() => checkNativePreview(sent, sent), /换算|梯度数量/);
   const received = structuredClone(sent);
   received.quantity = '0.04';
-  received.automation.ladder.sizing = { price: '2000', step: '0.01', minQuantity: '0.01', maxQuantity: '10', minNotional: '5' };
+  received.automation.ladder.sizing = { price: '2000', step: '0.01', minQuantity: '0.01', maxQuantity: '10', longMinimum: '5', shortMinimum: '10' };
   checkNativePreview(sent, received);
   received.automation.ladder.levels[1].openPercent = '3';
   assert.throws(() => checkNativePreview(sent, received), /不一致/);
   assert.equal(makeNativeTicket({ ...form, sizingMode: 'fixed' }).automation.ladder, undefined);
   assert.equal(makeNativeTicket({ ...form, mode: 'close' }).automation, undefined);
   assert.equal(makeNativeTicket({ ...form, mode: 'close' }).quantity, '0.025');
+  const next = makeNativeTicket(resetNativeRepeat(form));
+  assert.deepEqual([next.automation.ladder.repeat, next.automation.rounds, sent.automation.ladder.repeat], [false, 1, true]);
 });
 
 test('手动平仓与自动开平仓请求各自校验适用的参数', () => {

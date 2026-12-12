@@ -11,6 +11,15 @@ const accepted = (value, kind = 'job') => ({
   state: 'accepted', receipt: { acceptedAt: 123, reference: { kind, id: 'original' } }, result: { state: 'available', value },
 });
 
+test('原只平不开请求未核实时，再次确认保留相同动作并核查当前规则', async () => {
+  const { confirms, dialog } = setup();
+  const prior = { requestId: executionId(1), settled: 'unknown' };
+  assert.equal(await confirmPendingStop(dialog, prior, async () => true, '只平不开'), true);
+  assert.match(confirms[0].text, /只平不开.*尚未核实/);
+  assert.equal(confirms[0].opts.confirmLabel, '核对并只平不开');
+  await assert.rejects(confirmPendingStop(dialog, prior, async () => false, '只平不开'), /当前目标已变化/);
+});
+
 function setup({ previewId = 'prev-1', confirmAnswer = true } = {}) {
   let busy = false, currentId = previewId, unanswered = null, message = null, alive = true, seq = 0;
   let resolution = { state: 'unknown' };

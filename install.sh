@@ -290,36 +290,106 @@ if ! supported "$node"; then
   fi
 fi
 changed=0
-if [[ ! -e $app/accounts.env ]]; then
-  printf 'XYZ_REFERENCE=%s\n' "$ref" >"$work/accounts.env"
-  if ((copy)); then
-    "$node" --input-type=module - >>"$work/accounts.env" <<'JS'
-import { readFileSync, lstatSync } from 'node:fs';
-try {
+# 先核对两份配置。只允许补齐本脚本写出的单行参考地址，避免覆盖已有账户或改动取回范围。
+matches_one() {
+  [[ $(grep -Ec "^[[:space:]]*$2[[:space:]]*=" "$1") == 1 ]] && grep -Fqx "$2=$3" "$1"
+}
+for config in "$app/accounts.env" "$app/capture.env"; do
+  if [[ -e $config || -L $config ]]; then
+    [[ -f $config && ! -L $config && $(stat -c '%u:%h:%a' "$config") == 0:1:600 ]] || fail '已有配置须为 root:0600 的单链接普通文件'
+    matches_one "$config" XYZ_REFERENCE "$ref" || fail '已有其他参考地址，原配置保留'
+  fi
+done
+if [[ -e $app/capture.env && -n $peer ]]; then
+  matches_one "$app/capture.env" XYZ_PEER "$peer" || fail '已配置其他取回范围，未修改'
+fi
+
+# Linux 默认 ACL 可能替代 umask，明确创建与下次安装校验一致的权限。
+install -m 600 /dev/null "$work/accounts.env"
+printf 'XYZ_REFERENCE=%s\n' "$ref" >"$work/accounts.env"
+imported=0
+if ((copy)) && { [[ ! -e $app/accounts.env ]] || cmp -s "$work/accounts.env" "$app/accounts.env"; }; then
+  if timeout 5s "$node" --input-type=module - >"$work/imported" <<'XYZ_LAB_IMPORT'
+import { readFileSync, lstatSync, writeFileSync } from 'node:fs';
+import { get } from 'node:http';
+const socketPath = '/run/trading-platform-dex/dex.sock';
+const stat = path => lstatSync(path, { throwIfNoEntry: false });
+let reason = '无法读取本机 DEX 账户接口';
+const valid = x => typeof x === 'string' && /^0x[0-9a-fA-F]{40}$/.test(x);
+const only = (obj, fields) => obj && typeof obj === 'object' && !Array.isArray(obj)
+  && Object.keys(obj).every(key => fields.includes(key));
+// 保持与 src/dex/keys.ts 的 v1 校验一致，拼错的 XYZ 不能按缺省同址处理。
+function checkAccounts(src) {
+  if (!only(src, ['lighter', 'rh', 'entropy', 'xyz', 'entropy_scalp'])) throw Error();
+  for (const [venue, value] of Object.entries(src)) {
+    if (venue === 'lighter' || venue === 'rh') {
+      const index = value?.accountIndex;
+      if (!only(value, ['accountIndex']) || !Number.isSafeInteger(index) || index < 0 || index > 2 ** 48 - 2) throw Error();
+    } else if (!only(value, ['address']) || !valid(value.address)) throw Error();
+  }
+  return src;
+}
+async function online() {
+  const response = await new Promise((resolve, reject) => {
+    get({ socketPath, path: '/dex/v1/accounts', agent: false, signal: AbortSignal.timeout(2500) }, resolve)
+      .on('error', reject);
+  });
+  if (response.statusCode !== 200) { response.destroy(); throw Error(); }
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of response) {
+    if ((size += chunk.length) > 16384) throw Error();
+    chunks.push(chunk);
+  }
+  reason = 'DEX 账户接口未返回有效配置';
+  const state = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  if (!only(state, ['accounts', 'problem']) || state.problem !== null) throw Error();
+  return checkAccounts(state.accounts);
+}
+function offline() {
+  // 不打开页面凭据。平台离线且可能存在页面覆盖时，不能使用旧的安装地址。
+  reason = 'DEX 服务离线，无法确认页面账户';
+  if (stat('/var/lib/trading-platform-dex/live-keys.json')) throw Error();
   const dir = '/etc/trading-platform-dex', file = dir + '/keys.env';
+  reason = '未找到本机 DEX 服务或公开地址文件';
   const d = lstatSync(dir), f = lstatSync(file);
+  reason = '公开地址文件权限或格式不符';
   if (!d.isDirectory() || d.uid !== 0 || (d.mode & 0o022) || !f.isFile() || f.uid !== 0 ||
       f.nlink !== 1 || (f.mode & 0o077) || f.size > 8224) throw Error();
-  const [, raw] = /^TP_DEX_KEYS=([A-Za-z0-9_-]+)\n?$/.exec(readFileSync(file, 'utf8'));
-  const src = JSON.parse(Buffer.from(raw, 'base64url').toString());
-  const io = src.entropy?.address, xyz = src.xyz === undefined ? io : src.xyz?.address;
-  if (src.version !== 1 || ![xyz, io].every(x => typeof x === 'string' && /^0x[0-9a-fA-F]{40}$/.test(x))) throw Error();
-  console.log('XYZ_ACCOUNT=' + xyz + '\nIO_ACCOUNT=' + io);
-} catch { console.error('未导入，账户文件或公开地址无效'); process.exitCode = 1; }
-JS
+  const [, raw] = /^TP_DEX_KEYS=([A-Za-z0-9_-]{1,8192})\n?$/.exec(readFileSync(file, 'utf8'));
+  const { version, ...accounts } = JSON.parse(Buffer.from(raw, 'base64url').toString());
+  if (version !== 1) throw Error();
+  return checkAccounts(accounts);
+}
+try {
+  const socket = stat(socketPath);
+  if (socket && !socket.isSocket()) throw Error();
+  const src = socket ? await online() : offline();
+  reason = '主 Entropy 公开地址缺失';
+  if (!src.entropy) throw Error();
+  const io = src.entropy.address, xyz = src.xyz?.address ?? io;
+  reason = '无法写入临时地址副本';
+  writeFileSync(1, 'XYZ_ACCOUNT=' + xyz + '\nIO_ACCOUNT=' + io + '\n');
+} catch { console.error(reason); process.exitCode = 1; }
+XYZ_LAB_IMPORT
+  then
+    cat "$work/imported" >>"$work/accounts.env"
+    imported=1
+  else
+    echo '未导入自有账户，继续采集公开行情。平台就绪后可重跑同一命令补录。' >&2
   fi
+elif ((copy)); then
+  echo '保留已有账户配置，跳过导入'
+fi
+if [[ ! -e $app/accounts.env ]] || ((imported)); then
   mv -T "$work/accounts.env" "$app/accounts.env"
-  changed=1
-else
-  grep -Fqx "XYZ_REFERENCE=$ref" "$app/accounts.env" || fail '已有其他参考地址，原配置保留'
-  echo '沿用现有配置，跳过导入'
+  if ((imported)); then echo '已导入 XYZ 和 IO 公开地址，定时观察将使用该副本'; fi
 fi
 if [[ ! -e $app/capture.env ]]; then
+  install -m 600 /dev/null "$work/capture.env"
   printf 'XYZ_REFERENCE=%s\nXYZ_PEER=%s\n' "$ref" "$peer" >"$work/capture.env"
   mv -T "$work/capture.env" "$app/capture.env"
   changed=1
-elif [[ -n $peer ]]; then
-  grep -Fqx "XYZ_PEER=$peer" "$app/capture.env" || fail '已配置其他取回范围，未修改'
 fi
 
 cat >"$work/service" <<EOF

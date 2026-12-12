@@ -246,14 +246,6 @@ export function createMakerEngine(options: MakerEngineOptions) {
     }
   };
 
-  const enqueueTradeRetry = (trade: MakerTradeRecord) => {
-    pendingTradeWrites.delete(trade.id);
-    pendingTradeWrites.set(trade.id, trade);
-    while (pendingTradeWrites.size > RETRY_QUEUE_MAX) {
-      pendingTradeWrites.delete(pendingTradeWrites.keys().next().value!);
-    }
-  };
-
   const enqueueMarkoutRetry = (tradeId: string, patch: { markout1sBps: number | null; markout3sBps: number | null; markout10sBps: number | null }) => {
     pendingMarkoutPatches.delete(tradeId);
     pendingMarkoutPatches.set(tradeId, patch);
@@ -270,11 +262,16 @@ export function createMakerEngine(options: MakerEngineOptions) {
     }
   };
 
+  let booting = true;
   const sim = createMakerPaperSimulator(
     {
       now,
       onOrderUpdate: order => {
         dataEpoch++;
+        if (booting || pendingOrderWrites.has(order.id)) {
+          enqueueOrderRetry(order);
+          return;
+        }
         try {
           store.upsertMakerOrder(order);
         } catch (error) {
@@ -293,13 +290,13 @@ export function createMakerEngine(options: MakerEngineOptions) {
       },
       onTradeClosed: trade => {
         dataEpoch++;
+        // 写库失败会暂停报价。已有未提交分片时保留全部分片，由下一次 flush 连同账本一起重试。
+        const retrying = pendingTradeWrites.size > 0;
+        pendingTradeWrites.set(trade.id, trade);
+        if (retrying) return;
         try {
-          store.writeLiveTransaction(() => {
-            store.upsertMakerTrade(trade);
-            persistRuntimeAndPositions(trade.closedAt);
-          });
+          persistRuntimeAndPositions(trade.closedAt);
         } catch (error) {
-          enqueueTradeRetry(trade);
           logDbError('预测挂单成交写库失败，已暂停新挂单等待恢复', error);
         }
       },
@@ -314,12 +311,26 @@ export function createMakerEngine(options: MakerEngineOptions) {
         }
       },
     },
-    { config: savedConfig, runtime: savedRuntime, positions: savedPositions },
+    {
+      config: savedConfig, runtime: savedRuntime, positions: savedPositions,
+      storedOrder: o => store.makerOrdersRecent(o.createdAt, o.createdAt, o.pairKey, 500).find(row => row.id === o.id),
+    },
   );
+  booting = false;
+  // 启动时已把遗留挂单统一标为 canceled，部分成交的实际终态必须立即回填，不能等下一个行情采样。
+  if (pendingOrderWrites.size > 0) flush(true);
 
   function persistRuntimeAndPositions(at: number): void {
-    store.setState(MAKER_RUNTIME_KEY, sim.persistedRuntime(), at);
-    store.setState(MAKER_ACTIVE_KEY, sim.activePositions(), at);
+    const positions = sim.activePositions();
+    const save = () => {
+      for (const trade of pendingTradeWrites.values()) store.upsertMakerTrade(trade);
+      store.setState(MAKER_RUNTIME_KEY, sim.persistedRuntime(), at);
+      store.setState(MAKER_ACTIVE_KEY, positions, at);
+    };
+    // 成交与从对冲队列移除对应分片必须同进同退。配置写入的外层事务失败时，withDbAtomicity 会一并恢复队列。
+    if (pendingTradeWrites.size > 0 || sim.pendingHedgeCount() > 0 || positions.length > 0) store.writeLiveTransaction(save);
+    else save();
+    pendingTradeWrites.clear();
     sim.consumeDirty();
   }
 
@@ -334,17 +345,6 @@ export function createMakerEngine(options: MakerEngineOptions) {
       } catch (error) {
         drainedOk = false;
         logDbError('预测挂单订单补写失败', error);
-        break;
-      }
-    }
-    while (pendingTradeWrites.size && drainedOk) {
-      const [id, trade] = pendingTradeWrites.entries().next().value!;
-      try {
-        store.upsertMakerTrade(trade);
-        pendingTradeWrites.delete(id);
-      } catch (error) {
-        drainedOk = false;
-        logDbError('预测挂单成交补写失败', error);
         break;
       }
     }
@@ -371,17 +371,15 @@ export function createMakerEngine(options: MakerEngineOptions) {
       }
     }
 
-    if (drainedOk && (force || sim.consumeDirty() || t - lastFlushMs >= STATE_FLUSH_INTERVAL_MS)) {
+    if (drainedOk && (force || pendingTradeWrites.size > 0 || sim.consumeDirty() || t - lastFlushMs >= STATE_FLUSH_INTERVAL_MS)) {
       try {
-        // 仅涉及持仓与在途对冲时需要同事务保存两份状态。空仓的盘口/排队变化沿用普通写入。
-        if (sim.pendingHedgeCount() > 0 || sim.activePositions().length > 0) {
-          store.writeLiveTransaction(() => persistRuntimeAndPositions(t));
-        } else persistRuntimeAndPositions(t);
+        persistRuntimeAndPositions(t);
         lastFlushMs = t;
         if (sim.dbStatus().paused && pendingOrderWrites.size === 0 && pendingTradeWrites.size === 0 && pendingMarkoutPatches.size === 0 && pendingOrderHedgePatches.size === 0) {
           sim.setDbProblem(null);
         }
       } catch (error) {
+        sim.markDirty();
         logDbError('预测挂单状态写库失败，暂停新挂单等待恢复', error);
       }
     }
@@ -548,6 +546,11 @@ export function createMakerEngine(options: MakerEngineOptions) {
       },
       (tradeId, patch) => {
         dataEpoch++;
+        const pending = pendingTradeWrites.get(tradeId);
+        if (pending) {
+          pendingTradeWrites.set(tradeId, { ...pending, ...patch });
+          return;
+        }
         try {
           store.backfillMakerTradeMarkout(tradeId, patch.markout1sBps, patch.markout3sBps, patch.markout10sBps);
         } catch (error) {
@@ -860,7 +863,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         hedgeVenue: _hv, entropySymbol: _es, hedgeSide: _hs, placeEffectiveAt: _pe, cancelEffectiveAt: _ce,
         restingExchangeMs: _re, accumulatedFillableSz: _af, filledDuringCancelQty: _fc, fillSeq: _fs,
         hedgedQty: _hq, hedgedPxSum: _hp, hedgedSlipSum: _hsl, sharedSizeDecimals: _sd, minExecQty: _mq,
-        seenSameSideAtPx: _ss, priceDecimalsE: _pd, reducePositionId: _rp, matchedTids: _mt,
+        seenSameSideAtPx: _ss, priceDecimalsE: _pd, reducePositionId: _rp, matchedTids: _mt, priorCancelExchangeMs: _pc,
         entropyGrossFeeBps: _eg, entropyRebateRate: _er, entropyNetFeeBps: _en, lighterTakerFeeBps: _lt,
         ...rec
       }) => rec),
@@ -992,6 +995,10 @@ export function createMakerEngine(options: MakerEngineOptions) {
       'reset',
       () => store.writeLiveTransaction(() => {
         result = sim.resetPaper();
+        pendingOrderWrites.clear();
+        pendingTradeWrites.clear();
+        pendingMarkoutPatches.clear();
+        pendingOrderHedgePatches.clear();
         store.resetMakerPaper(t, sim.runtime());
         store.setState(MAKER_SINCE_KEY, t, t);
       }),

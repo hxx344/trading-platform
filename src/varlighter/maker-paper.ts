@@ -137,6 +137,8 @@ export interface MakerBookSample {
 
 export interface MakerPaperOrder extends MakerOrderRecord {
   reducePositionId?: string;
+  /** 同侧前单撤单生效的来源时间上界，与本单的盘口投影独立。 */
+  priorCancelExchangeMs?: number;
   matchedTids?: number[];
   hedgeVenue: 'lighter' | 'rh';
   entropySymbol: string;
@@ -373,6 +375,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
   config?: unknown;
   runtime?: unknown;
   positions?: unknown;
+  storedOrder?: (order: MakerPaperOrder) => MakerOrderRecord | undefined;
 }) {
   const { now } = callbacks;
   let config: MakerConfig = initial?.config !== undefined ? loadMakerConfig(initial.config).config : { ...DEFAULT_MAKER_CONFIG, limits: { ...DEFAULT_MAKER_LIMITS }, paper: { ...DEFAULT_MAKER_PAPER }, pairs: {} };
@@ -475,7 +478,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       hedgeVenue: _hv, entropySymbol: _es, hedgeSide: _hs, placeEffectiveAt: _pe, cancelEffectiveAt: _ce,
       restingExchangeMs: _re, accumulatedFillableSz: _af, filledDuringCancelQty: _fc, fillSeq: _fs,
       hedgedQty: _hq, hedgedPxSum: _hp, hedgedSlipSum: _hsl, sharedSizeDecimals: _sd, minExecQty: _mq,
-      seenSameSideAtPx: _ss, priceDecimalsE: _pd, reducePositionId: _rp, matchedTids: _mt,
+      seenSameSideAtPx: _ss, priceDecimalsE: _pd, reducePositionId: _rp, matchedTids: _mt, priorCancelExchangeMs: _pc,
       entropyGrossFeeBps: _eg, entropyRebateRate: _er, entropyNetFeeBps: _en, lighterTakerFeeBps: _lt,
       ...record
     } = order;
@@ -702,7 +705,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
     }
   };
 
-  const finishCancel = (order: MakerPaperOrder, at: number, nowMs: number, emit = true) => {
+  const finishCancel = (order: MakerPaperOrder, at: number, nowMs: number) => {
     const slotKey = orderSlotKey(order.pairKey, order.side);
     if (activeOrders.get(slotKey)?.id === order.id) activeOrders.delete(slotKey);
     if (order.strictness === 'strict' && order.cancelEffectiveAt !== null && order.restingExchangeMs !== null && nowMs <= at + CANCEL_TRADE_GRACE_MS) {
@@ -726,7 +729,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       if (order.touched) runtime.funnel.touchWithoutFill++;
     }
     recomputeEscapeRate(runtime.funnel);
-    if (emit) emitOrder(order);
+    emitOrder(order);
     stateDirty = true;
   };
 
@@ -1251,6 +1254,16 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       order.restingExchangeMs = hasMedianLag
         ? Math.max(snapProjectedMs, fallbackExchangeMs)
         : snapProjectedMs;
+      // 盘口时间偏移可能缩小，使相邻报价的来源窗口重叠。重叠段仅归旧单，且不顺延本单的撤单上界。
+      if (order.strictness === 'strict') {
+        for (const prev of ordersById.values()) {
+          if (prev.entropySymbol !== order.entropySymbol || prev.side !== order.side || prev.strictness !== 'strict'
+            || prev.doneAt === null || prev.restingAt === null || prev.restingExchangeMs === null || prev.cancelEffectiveAt === null
+            || order.restingAt > prev.cancelEffectiveAt + CANCEL_TRADE_GRACE_MS) continue;
+          const end = prev.restingExchangeMs + Math.max(0, prev.cancelEffectiveAt - prev.restingAt);
+          order.priorCancelExchangeMs = Math.max(order.priorCancelExchangeMs ?? 0, end);
+        }
+      }
       order.seenSameSideAtPx = order.side === 'buy'
         ? snap.bid >= order.quotePrice - tick * 0.25
         : snap.ask <= order.quotePrice + tick * 0.25;
@@ -1395,6 +1408,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       let updated = false;
       if (!mo.done1s && elapsed >= 1_000) {
         mo.done1s = true;
+        stateDirty = true;
         if (order) {
           const m1 = calc(mo.entryMicroB, microNow);
           const ml1 = calc(mo.entryLighterMid, lighterNow);
@@ -1405,6 +1419,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       }
       if (!mo.done3s && elapsed >= 3_000) {
         mo.done3s = true;
+        stateDirty = true;
         if (order) {
           const m3 = calc(mo.entryMicroB, microNow);
           const ml3 = calc(mo.entryLighterMid, lighterNow);
@@ -1415,6 +1430,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       }
       if (!mo.done10s && elapsed >= 10_000) {
         mo.done10s = true;
+        stateDirty = true;
         if (order) {
           const m10 = calc(mo.entryMicroB, microNow);
           const ml10 = calc(mo.entryLighterMid, lighterNow);
@@ -1474,15 +1490,38 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
     for (const [id, note] of saved.cancelNotes) recentCancelNotes.set(id, note);
     for (const raw of saved.orders) {
       const order = copyOrder(raw);
+      // 订单回填可能先于运行快照落盘。保留其已采样值，避免重启收敛撤单时被旧快照覆盖。
+      const row = initial?.storedOrder?.(order);
+      if (row) {
+        for (const key of ['markout1sBps', 'markout3sBps', 'markout10sBps', 'markoutL1sBps', 'markoutL3sBps', 'markoutL10sBps'] as const) {
+          if (row[key] !== null) order[key] = row[key];
+        }
+        const pos = positions.get(order.pairKey);
+        if (pos?.entryOrderId === order.id) {
+          pos.markout1sBps = order.markout1sBps;
+          pos.markout3sBps = order.markout3sBps;
+          pos.markout10sBps = order.markout10sBps;
+        }
+      }
       ordersById.set(order.id, order);
       if (order.doneAt === null) {
         // 与启动时 SQLite 收敛遗留挂单一致。仍可接受撤单前的有效逐笔，回填对冲价不能恢复活动状态。
         if (order.cancelEffectiveAt !== null) order.cancelEffectiveAt = Math.min(bootAt, order.cancelEffectiveAt);
-        finishCancel(order, order.cancelEffectiveAt ?? bootAt, bootAt, false);
+        finishCancel(order, order.cancelEffectiveAt ?? bootAt, bootAt);
       }
     }
     pruneCancelEvidence(bootAt);
-    for (const [id, mo] of saved.markouts) pendingMarkouts.set(id, { ...mo, tradeIds: [...mo.tradeIds] });
+    for (const [id, mo] of saved.markouts) {
+      const order = ordersById.get(id);
+      if (!order) continue;
+      const age = bootAt - mo.filledAt;
+      // 已错过的采样点保留缺失；仅等待启动后尚未到期的采样。
+      const done1s = mo.done1s || age > 1_000 || order.markout1sBps !== null || order.markoutL1sBps !== null;
+      const done3s = mo.done3s || age > 3_000 || order.markout3sBps !== null || order.markoutL3sBps !== null;
+      const done10s = mo.done10s || age > 10_000 || order.markout10sBps !== null || order.markoutL10sBps !== null;
+      if (done1s !== mo.done1s || done3s !== mo.done3s || done10s !== mo.done10s) stateDirty = true;
+      if (!done10s) pendingMarkouts.set(id, { ...mo, done1s, done3s, done10s, tradeIds: [...mo.tradeIds] });
+    }
     for (const id of saved.slicedPositionIds) slicedPositionIds.add(id);
     // 旧版仅存持仓时使用上面的 #boot 差量。新版本用逐笔顺序、数量和重试时点替换它。
     pendingHedges.clear();
@@ -1661,7 +1700,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
         for (const candidate of candidates) {
           const { order, ctx, priorNote, eps, start, restingAt } = candidate;
           if (tr.takerSide === order.side || order.filledQty >= order.qty - QTY_EPS) continue;
-          if (tr.time <= start) continue;
+          if (tr.time <= Math.max(start, order.priorCancelExchangeMs ?? 0)) continue;
           if (tr.receivedAt < order.createdAt) continue;
           if (order.cancelEffectiveAt !== null && tr.time > start + Math.max(0, order.cancelEffectiveAt - restingAt)) continue;
           if (order.cancelEffectiveAt !== null && Math.max(nowMs, tr.receivedAt) > order.cancelEffectiveAt + CANCEL_TRADE_GRACE_MS) continue;

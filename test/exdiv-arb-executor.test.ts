@@ -393,10 +393,10 @@ test('HlXyzClient 核单按 cloid 匹配成交记录并正确签名', async () =
   const fakeFetch: typeof fetch = (async (_url, init) => {
     const body = JSON.parse(String(init?.body ?? '{}')) as { type?: string };
     if (body.type === 'orderStatus') {
-      return new Response(JSON.stringify({ status: 'order', order: { status: 'filled', order: { oid: 999, origSz: '10', cloid } } }), { status: 200 });
+      return new Response(JSON.stringify({ status: 'order', order: { status: 'filled', order: { coin: 'xyz:URNM', oid: 999, origSz: '10', cloid } } }), { status: 200 });
     }
     if (body.type === 'userFillsByTime') {
-      return new Response(JSON.stringify([{ cloid, oid: 999, sz: '10', px: '48.25' }]), { status: 200 });
+      return new Response(JSON.stringify([{ coin: 'xyz:URNM', cloid, oid: 999, sz: '10', px: '48.25' }]), { status: 200 });
     }
     return new Response('{}', { status: 404 });
   }) as typeof fetch;
@@ -419,20 +419,25 @@ test('Hyperliquid IOC 的 9.99/10 是部分成交，未终结、截断或数量�
   const cloid = '0x' + 'ef'.repeat(16);
   const key = { address: TEST_USER_ADDR, privateKey: TEST_AGENT_KEY, agent: TEST_AGENT_ADDR, validUntil: Date.now() + 60_000 };
   let st = 'canceled', truncated = false, last = '0.09', remaining = '0.01';
+  let receipt: Record<string, unknown> = {};
   const client = createHlXyzClient({ fetchImpl: async (_url, init) => {
     const body = JSON.parse(String(init?.body));
     if (body.type === 'orderStatus') {
-      return Response.json({ status: 'order', order: { status: st, order: { oid: 42, origSz: '10', sz: remaining, cloid } } });
+      return Response.json({ status: 'order', order: { status: st, order: { coin: 'xyz:URNM', oid: 42, origSz: '10', sz: remaining, cloid } } });
     }
     if (body.type === 'userFillsByTime') {
-      const fills = ['9.9', last].map(sz => ({ cloid, oid: 42, sz, px: '25' }));
+      const fills = ['9.9', last].map(sz => ({ coin: 'xyz:URNM', cloid, oid: 42, sz, px: '25' }));
       return Response.json(truncated ? [...fills, ...Array(1998).fill({ oid: 77 })] : fills);
     }
-    return Response.json({ status: 'ok', response: { data: { statuses: [{ filled: { totalSz: '9.99', avgPx: '25', oid: 42 } }] } } });
+    return Response.json({ status: 'ok', response: { data: { statuses: [{ filled: { totalSz: '9.99', avgPx: '25', oid: 42, ...receipt } }] } } });
   } });
   const args = { key, cloid, coin: 'xyz:URNM', signal: new AbortController().signal };
-  const placed = await client.placeIocOrder({ ...args, side: 'short', price: 25, size: 10, reduceOnly: false, assetId: 110001, szDecimals: 2 });
+  const place = () => client.placeIocOrder({ ...args, side: 'short', price: 25, size: 10, reduceOnly: false, assetId: 110001, szDecimals: 2 });
+  const placed = await place();
   assert.deepEqual([placed.outcome, placed.filledQty], ['partial', '9.99']);
+  for (receipt of [{ coin: 'xyz:SOXS' }, { cloid: '0x' + 'ab'.repeat(16) }]) {
+    assert.equal((await place()).outcome, 'uncertain');
+  }
   const query = () => client.reconcileOrder({ ...args, requestedQty: '10', sinceMs: Date.now() - 5_000 });
   const checked = await query();
   assert.deepEqual([checked.outcome, checked.filledQty], ['partial', '9.99']);
@@ -450,6 +455,46 @@ test('Hyperliquid IOC 的 9.99/10 是部分成交，未终结、截断或数量�
   remaining = '0';
   st = 'filled';
   assert.equal((await query()).outcome, 'filled');
+  remaining = '0.01';
+  assert.equal((await query()).outcome, 'uncertain');
+});
+
+test('路径 C 核单逐笔绑定原单和合约，矛盾明细不计入可对冲成交，撤单也须证明原单零成交', async () => {
+  const coin = 'xyz:URNM', cloid = '0x' + 'ef'.repeat(16), other = '0x' + 'ab'.repeat(16);
+  const key = { address: TEST_USER_ADDR, privateKey: TEST_AGENT_KEY, agent: TEST_AGENT_ADDR, validUntil: Date.now() + 60_000 };
+  const query = async (order: Record<string, unknown>, fills: Record<string, unknown>[]) => {
+    const client = createHlXyzClient({ fetchImpl: async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      if (body.type === 'orderStatus') {
+        assert.equal(body.oid, cloid);
+        return Response.json({ status: 'order', order: { status: 'canceled', order } });
+      }
+      assert.equal(body.type, 'userFillsByTime');
+      return Response.json(fills);
+    } });
+    return client.reconcileOrder({ key, coin, cloid, requestedQty: '10', sinceMs: Date.now() - 5_000, signal });
+  };
+  const original = { coin, oid: 42, cloid, origSz: '10', sz: '0.01' };
+  const f1 = { coin, cloid, oid: 42, sz: '9.9', px: '25' };
+  const f2 = { coin, oid: '42', sz: '0.09', px: '25' };
+  const unrelated = { ...f1, cloid: other, oid: 43 };
+  const valid = await query(original, [unrelated, f1, f2]);
+  assert.deepEqual([valid.outcome, valid.filledQty, valid.remoteOrderId], ['partial', '9.99', '42']);
+  for (const conflict of [{ oid: 43 }, { cloid: other }, { coin: 'xyz:SOXS' }, { coin: undefined }]) {
+    const result = await query(original, [f1, { ...f2, cloid, ...conflict }]);
+    assert.deepEqual([result.outcome, result.filledQty], ['uncertain', '0'], JSON.stringify(conflict));
+    const extra = await query(original, [f1, f2, { ...f1, ...conflict }]);
+    assert.equal(extra.outcome, 'uncertain', '累计数已对上时也不能忽略矛盾明细');
+  }
+  const canceled = { ...original, sz: '10.000' };
+  assert.equal((await query(canceled, [unrelated])).outcome, 'canceled');
+  for (const conflict of [{ cloid: other }, { cloid: null }, { coin: 'xyz:SOXS' }, { coin: undefined }, { origSz: '11' }]) {
+    assert.equal((await query({ ...original, ...conflict }, [f1, f2])).outcome, 'uncertain');
+    assert.equal((await query({ ...canceled, ...conflict }, [])).outcome, 'uncertain');
+  }
+  for (const wrong of [{ sz: '10.01' }, { origSz: '9', sz: '9' }, { sz: '9.9999999999999' }]) {
+    assert.equal((await query({ ...canceled, ...wrong }, [])).outcome, 'uncertain');
+  }
 });
 
 test('HlXyzClient 核单严格遵守 L093：unknownOid、2000 截断成交与 origSz>sz 零成交均保持 uncertain', async () => {
@@ -474,7 +519,7 @@ test('HlXyzClient 核单严格遵守 L093：unknownOid、2000 截断成交与 or
     fetchImpl: (async (_url, init) => {
       const body = JSON.parse(String(init?.body ?? '{}')) as { type?: string };
       if (body.type === 'orderStatus') {
-        return new Response(JSON.stringify({ status: 'order', order: { status: 'canceled', order: { oid: 101, origSz: '10', sz: '10', cloid } } }), { status: 200 });
+        return new Response(JSON.stringify({ status: 'order', order: { status: 'canceled', order: { coin: 'xyz:URNM', oid: 101, origSz: '10', sz: '10', cloid } } }), { status: 200 });
       }
       return new Response(JSON.stringify(Array.from({ length: 2000 }, (_, i) => ({ cloid: '0x0', oid: 5000 + i, sz: '1', px: '1' }))), { status: 200 });
     }) as typeof fetch,
@@ -489,7 +534,7 @@ test('HlXyzClient 核单严格遵守 L093：unknownOid、2000 截断成交与 or
     fetchImpl: (async (_url, init) => {
       const body = JSON.parse(String(init?.body ?? '{}')) as { type?: string };
       if (body.type === 'orderStatus') {
-        return new Response(JSON.stringify({ status: 'order', order: { status: 'canceled', order: { oid: 102, origSz: '10', sz: '4', cloid } } }), { status: 200 });
+        return new Response(JSON.stringify({ status: 'order', order: { status: 'canceled', order: { coin: 'xyz:URNM', oid: 102, origSz: '10', sz: '4', cloid } } }), { status: 200 });
       }
       return new Response(JSON.stringify([]), { status: 200 });
     }) as typeof fetch,
@@ -759,6 +804,20 @@ test('等待远端核仓期间其他模块占用同一合约，写入意图前�
   h.checks.conflicts = [];
   h.checks.onRead = () => {};
   assert.ok(await h.open(peerEvent.id));
+});
+
+test('等待远端核仓期间下调单笔上限，旧开仓确认返回 settings_changed 且不落任务、不发单', async t => {
+  const h = liveHarness(t);
+  const { previewId } = await h.engine.previewOpen({ eventId: liveEvent.id, notionalLeg1Usd: 250 }, signal);
+  h.checks.onRead = () => {
+    h.engine.saveSettings({ expectedRevision: h.store.getSettings().revision, settings: { maxSingleNotionalUsd: 100 } }, 'lower-cap', 's2');
+  };
+  const body = { requestId: 'old-cap', previewId, confirmUnverifiedExemption: true };
+  await assert.rejects(h.engine.executeOpen(body, body.requestId, 's1', signal), { code: 'settings_changed' });
+  assert.equal(h.store.getSettings().maxSingleNotionalUsd, 100);
+  assert.deepEqual(h.placed, []);
+  assert.deepEqual(h.store.listJobs(), []);
+  assert.equal(h.store.getTradeRequestAnySubject(body.requestId)?.state, 'rejected');
 });
 
 for (const change of ['规则停用', '手动单占满额度']) {

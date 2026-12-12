@@ -640,11 +640,14 @@ test('Var 梯度以实际补仓量的报价判定开仓，整笔与余量报价�
   const ladder = { levels: [level], minOrderUsdt: '10', maxOrderUsdt: '600', repeat: false };
   const quantities: (string | undefined)[] = [];
   let worseQuantity = '0.004';
+  let observedAt = 0;
   const quote = variational.quote.bind(variational);
   t.mock.method(variational as VenueConnector, 'quote', async (symbol: string, options: QuoteOptions) => {
     quantities.push(options.quantity);
-    variational.setBook(symbol, options.quantity === worseQuantity
-      ? { bid: '99700', ask: '99701' } : { bid: '99992', ask: '99993' });
+    if (options.quantity === '0.006') observedAt = h.clock.now;
+    if (options.quantity === '0.004') h.advance(200);
+    variational.setBook(symbol, options.quantity !== worseQuantity ? { bid: '99992', ask: '99993' }
+      : worseQuantity === '0.006' ? { bid: '99980', ask: '100001' } : { bid: '99700', ask: '99701' });
     return quote(symbol, options);
   });
   const preview = await h.ex.nativePreview({ ...manual, shortVenue: 'variational', quantity: '0',
@@ -662,6 +665,7 @@ test('Var 梯度以实际补仓量的报价判定开仓，整笔与余量报价�
   const current = h.ex.nativeState().rules[0]!.observation!;
   assert.equal(current.action, 'close');
   assert.equal(current.percent, spreadPercent('close', [{ bid: '99000', ask: '99001' }, { bid: '99992', ask: '99993' }]));
+  assert.equal(current.at, observedAt);
   worseQuantity = '0.006';
   h.advance(5000);
   await h.ex.tickNative();
@@ -670,6 +674,40 @@ test('Var 梯度以实际补仓量的报价判定开仓，整笔与余量报价�
   assert.equal((await settle(h, next!.id)).status, 'completed');
   await h.ex.tickNative();
   assert.equal(h.ex.nativeState().rules[0]!.held, '0.01');
+}));
+
+test('Var 询价跨数量步长时有界重询，数量循环时等待，稳定后只接受同量报价', t => variationalPairFixture(async (h, variational) => {
+  h.binance.setBook(manual.symbol, { bid: '97999', ask: '98000' });
+  variational.setBook(manual.symbol, { bid: '99992', ask: '99993' });
+  const ladder = { levels: [{ openPercent: '1', closePercent: '0.2', targetUsdt: '1000' }],
+    minOrderUsdt: '10', maxOrderUsdt: '600', repeat: false };
+  const { id } = await h.ex.nativePreview({ ...manual, shortVenue: 'variational', quantity: '0',
+    automation: { ...auto.automation, maxLegUsdt: '1000', ladder } }, SESSION);
+  h.ex.startNative(confirm(id), SESSION);
+  await h.ex.tickNative();
+  assert.equal((await settle(h, h.ex.nativeState().rules[0]!.jobId!)).status, 'completed');
+  await h.ex.tickNative();
+  const quote = variational.quote.bind(variational);
+  const quantities: (string | undefined)[] = [];
+  let oscillates = true;
+  t.mock.method(variational as VenueConnector, 'quote', async (symbol: string, options: QuoteOptions) => {
+    quantities.push(options.quantity);
+    variational.setBook(symbol, oscillates && options.quantity === '0.003'
+      ? { bid: '99992', ask: '99993' } : { bid: '100004', ask: '100005' });
+    return quote(symbol, options);
+  });
+  h.advance(5000);
+  await h.ex.tickNative();
+  assert.deepEqual(quantities, ['0.006', '0.004', '0.003']);
+  assert.equal(h.ex.nativeState().jobs.length, 1);
+  oscillates = false;
+  h.advance(5000);
+  await h.ex.tickNative();
+  const job = h.ex.nativeState().jobs.find(item => item.status === 'accepted')!;
+  assert.equal(job.legs[0]!.plannedQuantity, '0.003');
+  assert.equal((await settle(h, job.id)).status, 'completed');
+  await h.ex.tickNative();
+  assert.equal(h.ex.nativeState().rules[0]!.held, '0.009');
 }));
 
 test('Var 只平不开时大单价差未达标也检查实际降档小单的报价', t => variationalPairFixture(async (h, variational) => {

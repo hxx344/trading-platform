@@ -340,7 +340,7 @@ ASTER 配对已在 v0.244.0 整体下线（[pair-removal.md](pair-removal.md)）
 
 ## 原生跨所套利待实测
 
-v0.270.0 的金额梯度已完成模拟验证。实盘仍待核实不同委托量的 Variational 询价、两所部分成交后的剩余数量、只平不开与断线重启后的逐档减仓。
+v0.271.0 的金额梯度已完成模拟验证。实盘仍待核实不同委托量的 Variational 询价、两所部分成交后的剩余数量、只平不开与断线重启后的逐档减仓。
 
 待核实 Binance、Bybit、OKX 与 Variational 原生账户上的首次开平仓、部分成交后的实际对冲与断线恢复；针对 Variational 新增场所，另需实测 OLP 市价开平仓与实际成交滑点（含 `< 1 bp` `slipHeadroom` 拒绝发单路径）、运行中 `vr-token`/`vr-ll-token` 后台刷新与同钱包更新衔接、`cancelable: false` 场所超时转人工核对流程、以及 Variational（USDC）对三所（USDT）跨币结算保证金与实际收益口径。交易规则与操作入口见 [原生跨所套利](native-spread.md)。
 

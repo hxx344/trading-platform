@@ -323,25 +323,36 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
           break;
         }
       }
-      const closeBooks = incoming;
+      const closeBooks = incoming, closeObservedAt = hooks.now();
       // A full-sized RFQ can miss the threshold while the remaining clip qualifies.
       // Evaluate the largest eligible tier first, and never accept a different size's spread.
       for (let index = ladder.levels.length - 1; !move && !rule.closeOnly && index >= 0; index--) {
-        let candidate = openCandidate(ladder, rule.held, incoming, index);
-        if (!candidate) continue;
-        if (rfq && candidate.quantity !== quoted) {
-          quoted = candidate.quantity;
-          incoming = await hooks.books(rule.ticket, quoted);
-          if (!current()) return;
-          candidate = openCandidate(ladder, rule.held, incoming, index);
-          if (!candidate || candidate.quantity !== quoted) continue;
+        if (!rfq) {
+          if (meetsThreshold('open', incoming, ladder.levels[index]!.openPercent)) move = openCandidate(ladder, rule.held, incoming, index);
+          continue;
         }
-        if (meetsThreshold('open', incoming, ladder.levels[index]!.openPercent)) move = candidate;
+        // Start at the confirmed remainder, not a quantity derived from another size's price.
+        const tried = new Set<string>();
+        let size = openCandidate(ladder, rule.held, null, index)?.quantity;
+        while (size && tried.size < 3 && !tried.has(size)) {
+          tried.add(size);
+          if (quoted !== size) {
+            quoted = size;
+            incoming = await hooks.books(rule.ticket, quoted);
+            if (!current()) return;
+          }
+          const exact = openCandidate(ladder, rule.held, incoming, index);
+          if (!exact) break;
+          if (exact.quantity !== size) { size = exact.quantity; continue; }
+          if (meetsThreshold('open', incoming, ladder.levels[index]!.openPercent)) move = exact;
+          break;
+        }
       }
       if (!move) {
         openChecks.delete(rule.id);
         const action = rule.held === '0' ? 'open' : 'close';
-        observations.set(rule.id, { percent: spreadPercent(action, action === 'open' ? incoming : closeBooks), at: hooks.now(), action });
+        observations.set(rule.id, action === 'open' ? { percent: spreadPercent(action, incoming), at: hooks.now(), action }
+          : { percent: spreadPercent(action, closeBooks), at: closeObservedAt, action });
         return;
       }
     }

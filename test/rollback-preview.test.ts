@@ -173,8 +173,8 @@ test('回退预览：补充模块文档边界，配置可判定时出结论，�
   assert.equal(item(native, 'native-sustained-rules').verdict, 'unknown');
   const noNative = report('v0.166.0', 'v0.165.0');
   assert.equal(item(noNative, 'native-sustained-rules').verdict, 'compatible');
-  assert.equal(item(report('v0.270.0', 'v0.269.2', facts({ nativeConfigured: true })), 'native-amount-ladder').verdict, 'unknown');
-  assert.equal(item(report('v0.270.0', 'v0.269.2'), 'native-amount-ladder').verdict, 'compatible');
+  assert.equal(item(report('v0.271.0', 'v0.270.0', facts({ nativeConfigured: true })), 'native-amount-ladder').verdict, 'unknown');
+  assert.equal(item(report('v0.271.0', 'v0.269.2'), 'native-amount-ladder').verdict, 'compatible');
 
   const ant = report('v0.80.3', 'v0.80.2', facts({ config: { monitor: { anthropic: {} } } }));
   assert.equal(item(ant, 'monitor-ant-binance-symbol').verdict, 'manual');

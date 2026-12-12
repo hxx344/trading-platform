@@ -83,14 +83,15 @@ export function closeCandidates(ladder: NativeLadder, held: string): LadderMove[
   return candidates;
 }
 
-/** Recheck the whole tier's value at both current asks, then bind the remaining budget to this job. */
-export function openCandidate(ladder: NativeLadder, held: string, books: NativeBooks, index: number): LadderMove | null {
+/** Null books give a probe quantity only. An order requires re-sizing with the quote for that quantity. */
+export function openCandidate(ladder: NativeLadder, held: string, books: NativeBooks | null, index: number): LadderMove | null {
   const sizing = ladder.sizing!, step = units(sizing.step);
   const level = ladder.levels[index]!;
-  const price = max(sizing.price, max(books[0].ask, books[1].ask));
+  const price = books ? max(sizing.price, max(books[0].ask, books[1].ask)) : sizing.price;
   const target = lots(level.targetUsdt, price, step);
   const limit = smallest(lots(ladder.maxOrderUsdt, price, step), units(sizing.maxQuantity) / step);
-  const quantity = clip(target - units(held) / step, limit, minimumLots(ladder, books)) * step;
+  const minimum = books ? minimumLots(ladder, books) : units(sizing.minQuantity) / step;
+  const quantity = clip(target - units(held) / step, limit, minimum) * step;
   if (!quantity) return null;
   // The executor checks a single order at send time. Scale the whole tier cap to that order's share.
   const openCap = fromUnits(smallest(units(ladder.maxOrderUsdt), units(level.targetUsdt) * quantity / (units(held) + quantity)));

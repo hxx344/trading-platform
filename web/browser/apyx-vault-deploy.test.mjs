@@ -701,7 +701,7 @@ describe('Apyx 一键部署与自动生成热钱包浏览器验收', () => {
   });
 
   test('R3 二轮回归：监控页 loading→ready 无 Hooks 崩溃、绑定退避切页不卡死、外部绑完后清零内存会话', async t => {
-    let snapshotFirst = true;
+    const firstSnapshot = Promise.withResolvers();
     let cowBound = null;
     let cowStateStatus = 200;
     let loopBound = null;
@@ -714,10 +714,7 @@ describe('Apyx 一键部署与自动生成热钱包浏览器验收', () => {
       getCowBound: () => cowBound,
       getLoopBound: () => loopBound,
       onSnapshot: async now => {
-        if (snapshotFirst) {
-          snapshotFirst = false;
-          await new Promise(resolve => setTimeout(resolve, 120));
-        }
+        await firstSnapshot.promise;
         return { status: 200, body: makeSnapshot(now) };
       },
       onCowState: now => {
@@ -750,8 +747,12 @@ describe('Apyx 一键部署与自动生成热钱包浏览器验收', () => {
     // 1) P0-1 回归：默认进入 #/apyx 命中 loading 早返回再过渡到 ready 视图，不得触发 React Hooks 顺序崩溃
     const page = await openPage(t, browser, site, viewport);
     await injectMockColdWallet(page, { account: COLD_OWNER, nonce, txHash: `0x${'77'.repeat(32)}`, deployedAddress: predictedLoopVault, runtimeCode: RUNTIME });
-    await page.goto(`${site.origin}/#/apyx`);
-    await page.getByText('正在读取 Apyx 链上与 Morpho 状态…').waitFor({ timeout: 3_000 }).catch(() => {});
+    try {
+      await page.goto(`${site.origin}/#/apyx`);
+      await page.getByText('正在读取 Apyx 链上与 Morpho 状态…').waitFor({ timeout: 5_000 });
+    } finally {
+      firstSnapshot.resolve();
+    }
     await page.getByRole('heading', { name: 'Curve 池深与滑点' }).waitFor({ timeout: 8_000 });
     await checkApyxLayout(page, 'monitor-ready-1280');
 
@@ -812,9 +813,8 @@ describe('Apyx 一键部署与自动生成热钱包浏览器验收', () => {
       operator: cowAutoOp,
     };
     await page.goto(`${site.origin}/#/apyx/wallet`);
-    await page.getByText('金库状态与 Owner 操作台').first().waitFor({ timeout: 10_000 }).catch(async () => {
-      await page.getByText(/已配置|已绑定|金库地址/).first().waitFor({ timeout: 10_000 });
-    });
+    // 外部绑定成功且当前浏览器没有固定身份。等待该状态专有的核对入口，避免未绑定表单误命中。
+    await page.getByRole('heading', { name: '核对本机金库身份', exact: true }).waitFor({ timeout: 10_000 });
 
     // 紧接着触发 /api/apyx/exec/state 401，确认绝不误弹本页内存备份恢复卡
     cowStateStatus = 401;

@@ -1392,7 +1392,8 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       // 首次成功读取 Morpho GraphQL 时静默纳入既有市场建立基线，避免对已部署的测试池或历史池误报“新池上线”
       if (morphoGraphqlOk && !knownMorphoMeta.initialized) {
         for (const m of morphoMarkets) {
-          knownMorphoSet.add(m.marketId.toLowerCase());
+          const id = m.marketId.toLowerCase();
+          if (!batchMarkets.has(id) && !pendingNewMarketRetries.has(id)) knownMorphoSet.add(id);
         }
         knownMorphoMeta.initialized = true;
         persistKnownMorpho(at);

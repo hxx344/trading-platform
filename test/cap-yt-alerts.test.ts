@@ -375,7 +375,8 @@ test('createCapYtAlertEngine：链上 CreateMarket、PT 买入去重/5m 窗口�
       const snap = makeSnapshot({ now });
       const buyTx1 = txHashOf('aa11');
       const blockTime = now - 5_000;
-      engine.evaluateSnapshot(snap, [], true, now);
+      // 首轮 GraphQL 失败。下一轮有链上建池证据的市场不能被首次成功的静默基线吞掉。
+      engine.evaluateSnapshot(snap, [], false, now);
       engine.beginPollBatch();
       engine.recordPtScanResult({
         events: [

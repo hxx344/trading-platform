@@ -480,11 +480,12 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   const currentPoolCap = ytTotal !== null && ytTotal >= CAP_YT_CAMPAIGN.expansionYtThreshold
     ? Math.max(apiPool ?? CAP_YT_CAMPAIGN.baseCapPool, CAP_YT_CAMPAIGN.expandedCapPool)
     : (apiPool ?? CAP_YT_CAMPAIGN.baseCapPool);
-  const remainingFor = (pool: number) => cumulativeCapAllocated !== null
+  const matured = now >= maturityAt;
+  const remainingFor = (pool: number) => matured ? 0 : cumulativeCapAllocated !== null
     ? Math.max(0, pool - cumulativeCapAllocated)
     : pool * (daysLeft / totalDays);
   const remainingCapPool = remainingFor(currentPoolCap);
-  const dailyEmissionCap = currentPoolCap / totalDays;
+  const dailyEmissionCap = matured ? 0 : currentPoolCap / totalDays;
   const progressToExpansionPct = ytTotal !== null ? (ytTotal / CAP_YT_CAMPAIGN.expansionYtThreshold) * 100 : null;
   const ytEligibleRatioPct = ytTotal !== null && onchainTotalSupply !== null && onchainTotalSupply > 0
     ? Math.min(100, (ytTotal / onchainTotalSupply) * 100)
@@ -517,7 +518,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   const projectedTotal = balancesValid && adjustedTotal !== null && adjustedTotal > 0 && adjustedTotal <= onchainTotalSupply
     ? adjustedTotal : null;
   // 不以预测倒推官方整点累计，也不让已扩容的池子在规模回落时缩回。
-  const projectedPool = projectedTotal !== null && projectedTotal >= CAP_YT_CAMPAIGN.expansionYtThreshold
+  const projectedPool = !matured && projectedTotal !== null && projectedTotal >= CAP_YT_CAMPAIGN.expansionYtThreshold
     ? Math.max(currentPoolCap, CAP_YT_CAMPAIGN.expandedCapPool) : currentPoolCap;
   const projectedRemaining = remainingFor(projectedPool);
 
@@ -614,7 +615,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   const breakevenCapPriceUsd = netBurnUsd !== null && expectedTotalCap !== null && expectedTotalCap > 0
     ? Math.max(0, netBurnUsd) / expectedTotalCap
     : null;
-  const dailyAccrualCapNow = projectedTotal === null ? null : projectedPool / totalDays * (totalEffectiveYt / projectedTotal);
+  const dailyAccrualCapNow = projectedTotal === null ? null : matured ? 0 : projectedPool / totalDays * (totalEffectiveYt / projectedTotal);
   const dailyAccrualUsdNow = dailyAccrualCapNow !== null && capPriceUsd !== null ? dailyAccrualCapNow * capPriceUsd : null;
 
   // 合并自动与手动 CAP 永续空单对冲

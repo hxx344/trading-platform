@@ -282,6 +282,18 @@ test('Cap YT 已累计 $CAP 按整点快照时持有 YT 外推到当前，与官
   assert.ok(Math.abs(projected.position.expectedRemainingCap! - forecast) < 0.01);
   assert.equal(projected.position.expectedRemainingCap, projected.wallets[0]!.expectedRemainingCap);
   assert.equal(projected.position.expectedRemainingCap, projected.scenarios[0]!.expectedRemainingCap);
+  for (const at of [CAP_YT_CAMPAIGN.maturityMs, after]) {
+    const ended = buildCapYtSnapshot({ ...expanding, now: at, sources: {
+      ...input.sources, rpc: { ok: true, at, error: null }, cap: { ok: true, at, error: null },
+    } });
+    assert.equal(ended.campaign.cumulativeCapAllocated, 15_000_000);
+    assert.equal(ended.campaign.dailyEmissionCap, 0);
+    assert.equal(ended.scenarios[0]!.poolCap, 15_000_000);
+    assert.equal(ended.position.expectedRemainingCap, 0);
+    assert.equal(ended.position.dailyAccrualCapNow, 0);
+    assert.equal(ended.wallets[0]!.expectedRemainingCap, 0);
+    assert.ok(ended.scenarios.every(row => row.remainingPoolCap === 0 && row.expectedRemainingCap === 0));
+  }
   const alreadyExpanded = buildCapYtSnapshot({ ...expanding, campaign: { ...expanding.campaign, capTotal: 25_000_000 },
     wallets: [{ ...input.wallets[0]!, eligibleYt: 100_000, onchainYt: 50_000 }] });
   assert.ok(alreadyExpanded.scenarios.every(row => row.poolCap >= 25_000_000));

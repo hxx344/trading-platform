@@ -55,16 +55,17 @@ function save(dir: string, name: string, value: unknown) {
 }
 
 // 每次都在空目录从已验签的内容运行，断电不留下半套活跃代码。子进程不继承发布机环境。
-export function launch(sources: Sources, check: boolean): Result {
+export function launch(sources: Sources, check: boolean, timeoutMs = check ? 8000 : 60_000): Result {
   const dir = mkdtempSync(join(tmpdir(), 'xyz-lab-'));
   try {
     for (const name of files) writeFileSync(join(dir, name), sources[name], { flag: 'wx', mode: 0o600 });
     const { XYZ_REFERENCE, XYZ_ACCOUNT, IO_ACCOUNT, SystemRoot } = process.env;
     const child = spawnSync(process.execPath, ['reference-lab.ts', check ? '--self-test' : '--observe'], {
-      cwd: dir, windowsHide: true, timeout: check ? 8000 : 60_000, killSignal: 'SIGKILL', maxBuffer: LIMIT,
+      cwd: dir, windowsHide: true, timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: LIMIT,
       encoding: 'utf8', env: { XYZ_REFERENCE, XYZ_ACCOUNT, IO_ACCOUNT, SystemRoot },
     });
-    if (!check && child.status === 75) return 'unavailable';
+    // 多页查询的累计耗时可能超过整个观察窗口。离线自检不访问网络，仍按程序故障隔离。
+    if (!check && (child.status === 75 || (child.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT')) return 'unavailable';
     if (child.status !== 0) return 'broken';
     try {
       const output = JSON.parse(child.stdout);

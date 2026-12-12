@@ -100,6 +100,15 @@ test('首装期间 HTTP 200 数据异常保留相同版本的恢复资格', asyn
   assert.deepEqual(await f.tick(1), { version: 1, status: 'upgraded', ok: true });
 });
 
+test('累计观察超时后可首装同一版本，独立自检超时仍隔离', async t => {
+  const f = fixture(t);
+  const sources: Sources = Object.fromEntries(files.map(name => [name, '']));
+  sources['reference-lab.ts'] = 'setTimeout(() => {}, 30000);';
+  assert.equal(launch(sources, true, 250), 'broken');
+  await assert.rejects(f.tick(1, (_, check) => check ? f.data : launch(sources, false, 250)), /deferred/);
+  assert.deepEqual(await f.tick(1), { version: 1, status: 'upgraded', ok: true });
+});
+
 test('候选试跑失败隔离版本，行情中断只推迟切换，旧报告不得沿用', async t => {
   const f = fixture(t);
   await f.tick(1);

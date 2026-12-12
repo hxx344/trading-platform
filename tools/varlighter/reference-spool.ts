@@ -8,6 +8,8 @@ import { gzipSync } from 'node:zlib';
 export const SEGMENT = /^(\d{13})-([0-9a-f]{16})-([0-9a-f]{64})\.jsonl\.gz$/;
 const KINDS = new Set(['sample', 'gap', 'fill', 'order', 'connect', 'disconnect']);
 const MINUTE = 60_000, MIB = 1024 * 1024;
+export const MAX_SEGMENT_BYTES = 4 * MIB, MAX_RAW_BYTES = 3 * MIB, MAX_INDEX_FILES = 4096;
+export const eventKind = (kind: unknown) => typeof kind === 'string' && KINDS.has(kind);
 const digest = (data: Buffer) => createHash('sha256').update(data).digest('hex');
 
 function directory(dir: string) {
@@ -23,7 +25,7 @@ function segments(dir: string) {
     const match = SEGMENT.exec(name);
     if (!match) return [];
     const stat = lstatSync(join(dir, name), { throwIfNoEntry: false });
-    if (!stat?.isFile() || stat.nlink !== 1 || stat.size > 4 * MIB) return [];
+    if (!stat?.isFile() || stat.nlink !== 1 || stat.size > MAX_SEGMENT_BYTES) return [];
     return [{ name, at: Number(match[1]), size: stat.size }];
   });
 }
@@ -40,7 +42,7 @@ export function readSegment(dir: string, name: string) {
   const path = join(dir, name);
   // Windows 没有 O_NOFOLLOW。先拒绝链接，打开后核对仍是同一个、没有其他硬链接的普通文件。
   const before = lstatSync(path, { throwIfNoEntry: false });
-  if (!before?.isFile() || before.nlink !== 1 || before.size > 4 * MIB) throw new InvalidSegment('无效分片');
+  if (!before?.isFile() || before.nlink !== 1 || before.size > MAX_SEGMENT_BYTES) throw new InvalidSegment('无效分片');
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
     const stat = fstatSync(fd);
@@ -60,11 +62,36 @@ export function readSegment(dir: string, name: string) {
   } finally { closeSync(fd); }
 }
 
+/** 采集时复用单写者的清单，真正发出每片前仍逐一校验目录、文件身份与摘要。 */
+export function segmentReader(dir: string, current?: () => {
+  files: ReturnType<typeof segments>; compressedBytes: number; pendingBytes: number; lastSealMs: number | null;
+}) {
+  const root = directory(dir);
+  if (!root) throw Error('研究归档目录不存在');
+  const checkDirectory = () => {
+    const stat = directory(dir);
+    if (!stat || stat.dev !== root.dev || stat.ino !== root.ino) throw Error('研究归档目录已变更');
+  };
+  return {
+    checkDirectory,
+    index() {
+      checkDirectory();
+      const live = current?.(), files = live?.files ?? segments(dir), listed = files.slice(-MAX_INDEX_FILES);
+      const spool = { segments: files.length, compressedBytes: live?.compressedBytes ?? files.reduce((n, f) => n + f.size, 0),
+        pendingBytes: live?.pendingBytes ?? null, lastSealMs: live?.lastSealMs ?? null };
+      return { files: listed.map(f => f.name), sizes: listed.map(f => f.size), truncated: files.length > MAX_INDEX_FILES, spool };
+    },
+    read(name: string) {
+      checkDirectory();
+      return readSegment(dir, name);
+    },
+  };
+}
+
 /** 单写者。只在首次打开时扫描目录，之后按封口顺序滚动保留。 */
 export function openSpool(dir: string, version: number, onSampleSealed?: () => void) {
   if (!Number.isSafeInteger(version) || version < 1) throw Error('无效的采集版本');
   if (!directory(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const root = directory(dir)!;
   const files = segments(dir);
   let used = files.reduce((n, f) => n + f.size, 0);
   let last = files.at(-1);
@@ -72,11 +99,8 @@ export function openSpool(dir: string, version: number, onSampleSealed?: () => v
   let start = 0, bytes = 0, closed = false, hasSample = false;
   const lines: Buffer[] = [];
   let gap = last ? 'restart' : '';
-
-  function checkDirectory() {
-    const current = directory(dir);
-    if (!current || current.dev !== root.dev || current.ino !== root.ino) throw Error('研究归档目录已变更');
-  }
+  let lastSealMs: number | null = null;
+  const reader = segmentReader(dir, () => ({ files, compressedBytes: used, pendingBytes: bytes, lastSealMs }));
 
   function trim() {
     const cutoff = Date.now() - 48 * 60 * MINUTE;
@@ -95,10 +119,11 @@ export function openSpool(dir: string, version: number, onSampleSealed?: () => v
   }
 
   function seal() {
-    checkDirectory();
+    reader.checkDirectory();
     if (bytes) {
+      const started = performance.now();
       const data = gzipSync(Buffer.concat(lines, bytes), { level: 1 });
-      if (data.length > 4 * MIB) throw Error('研究分片压缩后超限');
+      if (data.length > MAX_SEGMENT_BYTES) throw Error('研究分片压缩后超限');
       // 同毫秒分包、换版或墙钟回拨时，在上一分片之后续排，不改记录自身的接收时间。
       const at = Math.max(start, last?.at ?? 0);
       const seq = last && at === last.at ? BigInt('0x' + SEGMENT.exec(last.name)![2]) + 1n : 0n;
@@ -117,6 +142,7 @@ export function openSpool(dir: string, version: number, onSampleSealed?: () => v
       last = { name, at, size: data.length };
       files.push(last);
       used += data.length;
+      lastSealMs = Math.round((performance.now() - started) * 100) / 100;
       lines.length = bytes = 0;
       if (hasSample) {
         hasSample = false;
@@ -127,7 +153,7 @@ export function openSpool(dir: string, version: number, onSampleSealed?: () => v
   }
 
   function push(line: Buffer, at: number) {
-    if (bytes && (at < start || at - start >= MINUTE || bytes + line.length > 3 * MIB)) seal();
+    if (bytes && (at < start || at - start >= MINUTE || bytes + line.length > MAX_RAW_BYTES)) seal();
     if (!bytes) start = at;
     lines.push(line);
     bytes += line.length;
@@ -144,21 +170,22 @@ export function openSpool(dir: string, version: number, onSampleSealed?: () => v
     }
   }, MINUTE).unref();
   return {
+    reader,
     write(row: Record<string, unknown>) {
       if (closed) throw Error('研究归档已关闭');
       const at = row.observedAt ?? Date.now();
       if (typeof at !== 'number' || !Number.isSafeInteger(at) || at < 0 || at >= 1e13
-        || typeof row.kind !== 'string' || !KINDS.has(row.kind)) throw Error('无效的研究记录');
+        || !eventKind(row.kind)) throw Error('无效的研究记录');
       if (gap === 'archive_failed') seal();
       const rollback = previous !== undefined && at < previous;
       if (rollback && bytes) seal();
-      if (gap || rollback) {
+      if (gap || (rollback && !(row.kind === 'gap' && row.reason === 'clock_rollback'))) {
         push(encode({ kind: 'gap', reason: gap || 'clock_rollback' }, at), at);
         gap = '';
       }
       previous = at;
       const line = encode(row, at);
-      if (line.length > 3 * MIB) {
+      if (line.length > MAX_RAW_BYTES) {
         push(encode({ kind: 'gap', reason: 'row_too_large' }, at), at);
         return;
       }

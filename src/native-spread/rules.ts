@@ -7,7 +7,7 @@ import { meetsThreshold, parseNativeTicket, sameNativePair, spreadPercent, sprea
 import { createQuoteClock, crossedClockStep, type QuoteClockBasis } from './clock.ts';
 import { acceptNativeIntent, type NativeRuleBooks, type NativeRuleHooks, type NativeRulePreview } from './execution.ts';
 import { decodeRule, encodeRule, type Phase, type Principal, type Rule, type RuleTicket } from './records.ts';
-import { closeCandidates, ladderOpen, ladderTargets, type LadderMove } from './ladder.ts';
+import { closeCandidates, openCandidate, ladderTargets, type LadderMove } from './ladder.ts';
 import { checkOpenSource, coversNextObservation, nativeOpenStrategy, type NativeOpenTime } from './strategy.ts';
 
 type Strategy = ReturnType<typeof nativeOpenStrategy>;
@@ -323,17 +323,25 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
           break;
         }
       }
-      if (!move && !rule.closeOnly) move = ladderOpen(ladder, rule.held, incoming);
-      if (rfq && move?.action === 'open' && move.quantity !== quoted) {
-        incoming = await hooks.books(rule.ticket, move.quantity);
-        if (!current()) return;
-        const exact = ladderOpen(ladder, rule.held, incoming);
-        move = exact?.quantity === move.quantity ? exact : null;
+      const closeBooks = incoming;
+      // A full-sized RFQ can miss the threshold while the remaining clip qualifies.
+      // Evaluate the largest eligible tier first, and never accept a different size's spread.
+      for (let index = ladder.levels.length - 1; !move && !rule.closeOnly && index >= 0; index--) {
+        let candidate = openCandidate(ladder, rule.held, incoming, index);
+        if (!candidate) continue;
+        if (rfq && candidate.quantity !== quoted) {
+          quoted = candidate.quantity;
+          incoming = await hooks.books(rule.ticket, quoted);
+          if (!current()) return;
+          candidate = openCandidate(ladder, rule.held, incoming, index);
+          if (!candidate || candidate.quantity !== quoted) continue;
+        }
+        if (meetsThreshold('open', incoming, ladder.levels[index]!.openPercent)) move = candidate;
       }
       if (!move) {
         openChecks.delete(rule.id);
         const action = rule.held === '0' ? 'open' : 'close';
-        observations.set(rule.id, { percent: spreadPercent(action, incoming), at: hooks.now(), action });
+        observations.set(rule.id, { percent: spreadPercent(action, action === 'open' ? incoming : closeBooks), at: hooks.now(), action });
         return;
       }
     }

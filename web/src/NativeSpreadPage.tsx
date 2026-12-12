@@ -553,9 +553,9 @@ function Ticket({
         if (controller.signal.aborted || !here(epoch)) return;
         if (result.state === 'accepted' && result.receipt.reference.kind === (auto ? 'native-rule' : 'job')) {
           const id = nativeAcceptedId(command, result.receipt.reference.id);
+          onAccepted(auto ? null : id);
           if (!clear(command)) return;
           setMessage({ tone: 'ok', text: tradeAcceptanceText(result) });
-          onAccepted(auto ? null : id);
         } else if (result.state === 'rejected') {
           if (!clear(command)) return;
           setPlan(null);
@@ -625,9 +625,9 @@ function Ticket({
         { previewId: command.previewId, requestId: command.requestId, confirmLive: true });
       const id = nativeAcceptedId(command, auto ? result.rule?.id : result.job?.id);
       if (!here(epoch)) return;
+      onAccepted(auto ? null : id);
       if (!clear(command)) return;
       setMessage({ tone: 'ok', text: `${auto ? '规则已启动' : '委托已受理'} · ${id.slice(0, 8)}` });
-      onAccepted(auto ? null : id);
     } catch (cause) {
       if (!here(epoch)) return;
       setPlan(null);

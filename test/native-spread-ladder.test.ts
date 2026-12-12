@@ -179,6 +179,16 @@ test('下限随任务落库，最新买一跌破单笔开仓下限时即使价�
   assert.deepEqual([rule(h).held, rule(h).phase], ['0', 'waiting']);
 }));
 
+test('行情走低仍满足用户开仓下限但跌破交易所最小名义额，不发送首腿', () => fixture(async h => {
+  h.binance.instruments.get('BTCUSDT')!.minNotional = '98.9';
+  await start(h, { maxOrderUsdt: '101' });
+  await h.ex.tickNative();
+  const id = rule(h).jobId!;
+  h.binance.setBook('BTCUSDT', { bid: '98000', ask: '98001' });
+  assert.equal((await settle(h, id)).endCode, 'native_budget');
+  assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [0, 0]);
+}));
+
 test('按各腿买一分别核对交易所最低金额，不把空腿门槛用到多腿', () => fixture(async h => {
   h.bybit.instruments.get('BTCUSDT')!.minNotional = '99.9';
   await start(h, { maxOrderUsdt: '101' });

@@ -1,7 +1,7 @@
 import { nearestBarrels } from '../barrels.ts';
 import { reject, type Instrument } from '../contracts.ts';
 import { bandEdge, cmp, fromUnits, min, sub, units } from '../decimal.ts';
-import { meetsThreshold, type LadderSizing, type NativeBooks, type NativeLadder } from '../native-contracts.ts';
+import type { LadderSizing, NativeBooks, NativeLadder } from '../native-contracts.ts';
 
 const scale = units('1');
 const max = (a: string, b: string) => cmp(a, b) > 0 ? a : b;
@@ -84,10 +84,8 @@ export function closeCandidates(ladder: NativeLadder, held: string): LadderMove[
 }
 
 /** Recheck the whole tier's value at both current asks, then bind the remaining budget to this job. */
-export function ladderOpen(ladder: NativeLadder, held: string, books: NativeBooks): LadderMove | null {
+export function openCandidate(ladder: NativeLadder, held: string, books: NativeBooks, index: number): LadderMove | null {
   const sizing = ladder.sizing!, step = units(sizing.step);
-  const index = ladder.levels.findLastIndex(level => meetsThreshold('open', books, level.openPercent));
-  if (index < 0) return null;
   const level = ladder.levels[index]!;
   const price = max(sizing.price, max(books[0].ask, books[1].ask));
   const target = lots(level.targetUsdt, price, step);

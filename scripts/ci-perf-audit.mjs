@@ -767,13 +767,17 @@ async function runAudit(opts) {
     existing = await readPerfIssue(api, repo, token);
     let prev = previousStreak(cached, existing);
     const pending = await unrecordedNotice(api, repo, token, existing, prev);
-    alreadyPosted = pending?.runId === audit.runId;
-    if (pending && !alreadyPosted) prev = nextStreakState(prev, pending).state;
+    const retry = pending?.runId === audit.runId;
+    if (pending && !retry) prev = nextStreakState(prev, pending).state;
     const regression = audit.baselineMedianSec === null ? null
       : audit.findings.find(f => f.code === 'baseline_regression')?.level ?? 'ok';
-    const next = nextStreakState(prev, { runId: audit.runId, status: audit.status, inconclusive: audit.partialRerun, regression });
+    // A retry of the same run can have a different duration. Count it once at the highest
+    // level already posted or observed, and only post again for a genuine upgrade.
+    alreadyPosted = retry && (pending.regression === 'alert' || regression !== 'alert');
+    const next = nextStreakState(prev, alreadyPosted ? pending
+      : { runId: audit.runId, status: audit.status, inconclusive: audit.partialRerun, regression });
     streak = next.state;
-    issueAction = next.issueAction;
+    issueAction = alreadyPosted && pending.regression !== regression ? 'refresh' : next.issueAction;
     streak.commentCount = (existing?.comments ?? 0) + Number(issueAction === 'escalate' && !alreadyPosted);
   }
 

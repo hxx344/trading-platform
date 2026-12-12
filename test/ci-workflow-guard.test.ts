@@ -464,4 +464,13 @@ test('实跑审计入口：接管已有 Issue，超预算只刷新，退化、�
   assert.deepEqual(await audit(21, 94), ['PATCH issues/155']);
   assert.deepEqual(await audit(22, 140), ['PATCH issues/155']);
   assert.equal(comments.length, 1, '一次稳定运行不能抹掉已经发出但尚未写回的退化提醒');
+  for (const id of [23, 24, 25]) await audit(id, 94);
+  failPatch = true;
+  await assert.rejects(audit(26, 125), /HTTP 503/);
+  await assert.rejects(audit(26, 140), /HTTP 503/);
+  assert.equal(comments.length, 3, '同一运行从预警升到告警时补发升级提醒');
+  failPatch = false;
+  assert.deepEqual(await audit(26, 125), ['PATCH issues/155']);
+  assert.deepEqual(await audit(27, 140), ['PATCH issues/155']);
+  assert.equal(comments.length, 3, '重试降档时仍保留已经发出的最高档位');
 });

@@ -251,7 +251,7 @@ Var 仅在备用规格的询价回显、数量、价格和数量限制均通过�
 ### 影响面
 
 - **凭据与鉴权**：新增服务端私有文件 `<data>/okx-account.json`（`0600`、原子改名写盘、基于 `createVenueAccountStore` 每次读写前执行 L207 文件身份核对，删文件即吊销）；`apiSecret` 与 `passphrase` 仅存磁盘与内存签名路径，不进入接口视图、日志、错误文案或前端包；`/api/native-spread/okx-account` 写与删接口严格要求登录会话与 `x-pa-executor` 头，只读令牌一律 `403`；新增只读接口 `GET /api/native-spread/cex-accounts` 仅返回 Binance/Bybit/OKX 的掩码 UID 与托管状态。
-- **执行器与唯一写者**：不修改 SQLite 表结构；仅在 `!okxManagedByOil` 时挂载动态 `okxConnector`（避免与 `oil.connectors` 触发 `duplicate_connector`），并为 `createOkxConnector` 增加可选 `available?: () => boolean` 钩子以在删文件后立即停用；若存在 `marketClient`，动态 `okxConnector` 同样复用 `useMarketBooks`；`syncNativeVenueAccount` 扩展透传 `accountMode`（OKX 使用 `'cross' | 'isolated'`，其余场所沿用 `'one-way'`）；`startWired` 默认开启 `enableNativeSpreads: true`，使空库首次在页面保存 OKX 等账户后免重启即用。
+- **执行器与唯一写者**：不修改 SQLite 表结构；仅在 `!okxManagedByOil` 时挂载动态 `okxConnector`（避免与 `oil.connectors` 触发 `duplicate_connector`），并为 `createOkxConnector` 增加可选 `available?: () => boolean` 钩子以在删文件后立即停用；若存在 `marketClient`，动态 `okxConnector` 同样复用 `useMarketBooks`；`syncNativeVenueAccount` 扩展透传 `accountMode`（OKX 使用 `'cross' | 'isolated'`，其余场所沿用 `'one-way'`）；`startWired` 将 `okxAccount` 纳入 `enableNativeSpreads` 判定，与既有页面录入场所口径一致（生产默认开启 `varScreener` 时首次保存 OKX 免重启即用）。
 - **不改变既有交易路径**：`oil`、`hynix`、`goldoil` 与已有 8 所下单、查单、撤单及原有 `/api/native-spread/*-account` 接口路径不变。
 
 ### 失败与回滚

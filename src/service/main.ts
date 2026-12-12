@@ -731,7 +731,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
       variationalConnector: varConnector,
       hyperliquidConnector: hlConnector,
       venueConnectors: [...(okxConnector ? [okxConnector] : []), asterConnector, bitgetConnector, gateConnector, lighterConnector, rhLighterConnector, hlXyzConnector],
-      enableNativeSpreads: true,
+      enableNativeSpreads: Boolean(varDirectory || okxAccount?.view().configured || configuredExternalVenues().length > 0),
       configuredExternalVenues,
       syncVariationalAccount: exec => {
         executorRef = exec;

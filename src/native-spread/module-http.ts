@@ -3,8 +3,8 @@ import { NATIVE_MANUAL_REFRESH_MIN_MS } from '../dual-leg/native-portfolio.ts';
 import { NATIVE_SYMBOLS } from '../live/native-symbols.ts';
 import type { ModuleHttp, ModuleRequest, ModuleRoute } from '../module-routes.ts';
 
-/** 在原生跨所页面录入下单账户的场所（Hyperliquid 主盘沿用原有的 hl-account 路由）。 */
-export const NATIVE_ACCOUNT_VENUES = ['aster', 'bitget', 'gate', 'lighter', 'rh-lighter', 'hl-xyz'] as const;
+/** 在「交易账户」页面录入下单账户的场所（Hyperliquid 主盘沿用原有的 hl-account 路由）。 */
+export const NATIVE_ACCOUNT_VENUES = ['okx', 'aster', 'bitget', 'gate', 'lighter', 'rh-lighter', 'hl-xyz'] as const;
 export type NativeAccountVenue = typeof NATIVE_ACCOUNT_VENUES[number];
 
 export interface NativeSpreadHttpViews {
@@ -20,12 +20,14 @@ export interface NativeSpreadHttpViews {
     update(body: unknown): Promise<unknown>;
     remove(body: unknown): Promise<unknown>;
   };
-  /** Aster / Bitget / Gate / Lighter / Lighter RH / Hyperliquid XYZ 下单账户：视图只含打码标识与状态，不含密钥。 */
+  /** OKX / Aster / Bitget / Gate / Lighter / Lighter RH / Hyperliquid XYZ 下单账户：视图只含打码标识与状态，不含密钥。 */
   venueAccounts?: Partial<Record<NativeAccountVenue, {
     view(): unknown;
     update(body: unknown): Promise<unknown>;
     remove(body: unknown): Promise<unknown>;
   }>>;
+  /** Binance / Bybit / OKX 静态执行账户托管状态只读视图（仅返回打码 UID、模式与启用状态，不含密钥）。 */
+  cexAccounts?(): unknown;
   symbols?(): unknown;
   details?(input: unknown, signal: AbortSignal): Promise<unknown>;
   funding?(input: unknown, signal: AbortSignal): Promise<unknown>;
@@ -89,6 +91,8 @@ export function nativeSpreadHttp(execution: NativeSpreadHttpExecution, views: Na
           } },
         ];
       }),
+      { method: 'GET', path: '/api/native-spread/cex-accounts', handle: () => views?.cexAccounts
+        ? ok(views.cexAccounts()) : { status: 404, body: { code: 'not_found', message: '本服务未提供主 CEX 执行账户托管视图' } } },
       { method: 'GET', path: '/api/native-spread/symbols', handle: () => {
         if (!execution.nativeConfigured()) return noNative;
         return ok(views?.symbols ? views.symbols() : { symbols: [...NATIVE_SYMBOLS], core: [...NATIVE_SYMBOLS], source: 'static' });

@@ -14,6 +14,8 @@ export interface OkxConnectorOptions {
   nativeSpreads?: boolean;
   /** Resolves the key for one binding; a throw refuses the call before anything is sent. */
   credentials: (binding: AccountBinding) => LiveCredentials;
+  /** Optional dynamic availability hook for page-configured OKX accounts (L207). */
+  available?: () => boolean;
   fetchImpl?: FetchLike;
   now?: () => number;
   /**
@@ -356,6 +358,7 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
   const connector: VenueConnector = {
     venue: 'okx',
     capabilities,
+    ...(options.available ? { available: options.available } : {}),
 
     preflight: (binding: AccountBinding, { signal }: CallOptions) => reading(async () => {
       const config = await readConfig(binding, signal, true);

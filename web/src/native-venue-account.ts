@@ -1,8 +1,8 @@
-import { VENUE_SETTLE_ASSET, type SettleAsset } from '../../src/contracts.ts';
+import { CEX_VENUES, VENUE_SETTLE_ASSET, type CexVenue, type SettleAsset } from '../../src/contracts.ts';
 
-// 原生跨所页面录入的下单账户（Aster / Bitget / Gate / Lighter / Lighter RH / Hyperliquid XYZ）：
+// 「交易账户」页面录入的下单账户（OKX / Aster / Bitget / Gate / Lighter / Lighter RH / Hyperliquid XYZ）：
 // 页面只读到打码标识与状态，私钥与 API 密钥只在保存时从密码框发给服务端一次，不进 React 状态、浏览器存储或网址。
-export const NATIVE_ACCOUNT_VENUES = ['aster', 'bitget', 'gate', 'lighter', 'rh-lighter', 'hl-xyz'] as const;
+export const NATIVE_ACCOUNT_VENUES = ['okx', 'aster', 'bitget', 'gate', 'lighter', 'rh-lighter', 'hl-xyz'] as const;
 export type NativeAccountVenue = typeof NATIVE_ACCOUNT_VENUES[number];
 
 export interface VenueAccountField {
@@ -14,6 +14,9 @@ export interface VenueAccountField {
   maxLength: number;
   placeholder: string;
   required?: boolean;
+  /** 可选下拉选项（如 OKX 的全仓 / 逐仓保证金模式）。 */
+  options?: readonly { value: string; label: string }[];
+  defaultValue?: string;
 }
 export type VenueAccountInput = { ok: true; body: Record<string, string | number> } | { ok: false; field: string; message: string };
 
@@ -40,6 +43,22 @@ const PRIVATE_KEY = /^(?:0x)?[0-9a-fA-F]{64}$/;
 const LIGHTER_PRIVATE_KEY = /^[0-9a-fA-F]{80}$/;
 const LIGHTER_MAX_ACCOUNT_INDEX = 2 ** 48 - 2;
 const TOKEN = /^[\x21-\x7e]+$/;
+const OKX_PASSPHRASE = /^[\x21-\x7e](?:[\x20-\x7e]{6,126})[\x21-\x7e]$/;
+
+export const OKX_ACCOUNT_MODE_LABELS: Readonly<Record<string, string>> = {
+  cross: '全仓（cross）',
+  isolated: '逐仓（isolated）',
+};
+
+function buildOkx(values: Readonly<Record<string, string>>): VenueAccountInput {
+  const apiKey = (values.apiKey ?? '').trim(), apiSecret = (values.apiSecret ?? '').trim(), passphrase = values.passphrase ?? '';
+  const accountMode = (values.accountMode ?? 'cross').trim();
+  if (!TOKEN.test(apiKey) || apiKey.length > 128) return { ok: false, field: 'apiKey', message: 'API Key 不能为空，且不能含空格或非 ASCII 字符。' };
+  if (!TOKEN.test(apiSecret) || apiSecret.length > 256) return { ok: false, field: 'apiSecret', message: 'API Secret 不能为空，且不能含空格或非 ASCII 字符。' };
+  if (!OKX_PASSPHRASE.test(passphrase)) return { ok: false, field: 'passphrase', message: 'Passphrase 须为 8–128 位可打印字符，且首尾不能有空格。' };
+  if (accountMode !== 'cross' && accountMode !== 'isolated') return { ok: false, field: 'accountMode', message: '保证金模式须为全仓或逐仓。' };
+  return { ok: true, body: { apiKey, apiSecret, passphrase, accountMode } };
+}
 
 function buildAster(values: Readonly<Record<string, string>>): VenueAccountInput {
   const user = (values.user ?? '').trim(), signer = (values.signer ?? '').trim(), key = (values.privateKey ?? '').trim();
@@ -105,6 +124,28 @@ function buildHlXyz(values: Readonly<Record<string, string>>): VenueAccountInput
 }
 
 export const VENUE_ACCOUNT_SPECS: Record<NativeAccountVenue, VenueAccountSpec> = {
+  okx: {
+    venue: 'okx', name: 'OKX', settle: VENUE_SETTLE_ASSET.okx,
+    endpoint: '/api/native-spread/okx-account', removeEndpoint: '/api/native-spread/okx-account/remove',
+    masked: [['userIdMasked', '账户 UID'], ['apiKeyMasked', 'API Key']],
+    fields: [
+      { key: 'apiKey', label: 'API Key', secret: false, maxLength: 128, placeholder: 'OKX API v5 Key' },
+      { key: 'apiSecret', label: 'API Secret', secret: true, maxLength: 256, placeholder: '创建 API Key 时显示一次的密钥' },
+      { key: 'passphrase', label: '口令（Passphrase）', secret: true, maxLength: 128, placeholder: '8–128 位创建 API 时设置的口令' },
+      {
+        key: 'accountMode', label: '保证金模式', secret: false, maxLength: 16, placeholder: '',
+        options: [
+          { value: 'cross', label: '全仓（cross）' },
+          { value: 'isolated', label: '逐仓（isolated）' },
+        ],
+        defaultValue: 'cross',
+      },
+    ],
+    help: '在 OKX「API 管理」创建主网 API v5 密钥，仅开启「读取」与「交易」权限（关闭提现），并绑定本机出口 IP。账户须为合约模式或跨币种保证金模式（acctLv 2/3）。若服务器已通过工作台导入原油 OKX 账户，将自动保持只读托管以防冲突。密钥只存在服务器数据目录的 0600 文件里，保存时会向 OKX 核实。',
+    saved: '已保存 OKX 账户，API 权限、IP 白名单与账户模式已核实。',
+    removeConfirm: '移除后立即删除服务器上的 OKX API 密钥并停用原生跨所 OKX 场所；账户有未结束任务时会被拒绝，须先完成核对。确认移除？',
+    build: buildOkx,
+  },
   aster: {
     venue: 'aster', name: 'Aster', settle: VENUE_SETTLE_ASSET.aster,
     endpoint: '/api/native-spread/aster-account', removeEndpoint: '/api/native-spread/aster-account/remove',
@@ -198,6 +239,10 @@ export interface VenueAccountView {
   available: boolean;
   configured: boolean;
   status: VenueAccountStatus;
+  /** 由 config.json 的 oil 静态托管（如工作台导入的 OKX 账户），页面只读展示。 */
+  managed: boolean;
+  oilDisabled: boolean;
+  accountMode: string | null;
   masked: { label: string; value: string }[];
   savedAt: string | null;
   /** 可选：API 钱包授权到期时间（如 Hyperliquid XYZ）。 */
@@ -234,8 +279,15 @@ export function parseVenueAccountView(venue: NativeAccountVenue): (raw: unknown)
     if ((venue === 'lighter' || venue === 'rh-lighter') && typeof row.apiKeyIndex === 'number' && Number.isSafeInteger(row.apiKeyIndex) && row.apiKeyIndex >= 4 && row.apiKeyIndex <= 254) {
       masked.push({ label: '密钥编号', value: `#${row.apiKeyIndex}` });
     }
+    const accountMode = typeof row.accountMode === 'string' && row.accountMode.trim() ? row.accountMode.trim().slice(0, 32) : null;
+    if (venue === 'okx' && accountMode) {
+      masked.push({ label: '保证金模式', value: OKX_ACCOUNT_MODE_LABELS[accountMode] ?? accountMode });
+    }
     return {
       available: row.available, configured: row.configured, status,
+      managed: row.managed === true,
+      oilDisabled: row.oilDisabled === true,
+      accountMode,
       masked,
       savedAt: savedTime(row.savedAt ?? row.updatedAt),
       validUntil: savedTime(row.validUntil),
@@ -250,5 +302,46 @@ export function parseVenueAccountView(venue: NativeAccountVenue): (raw: unknown)
 export function venueAccountSummary(venue: NativeAccountVenue, view: VenueAccountView | null, failed: boolean): string {
   if (!view) return failed ? '账户状态读取失败' : '读取账户状态中…';
   const first = view.masked[0];
-  return `${VENUE_ACCOUNT_STATUS_LABELS[view.status]}${first ? ` · ${first.label} ${first.value}` : ''}${view.accountSync ? ' · 执行账户待同步' : ''}`;
+  const mode = venue === 'okx' && view.accountMode ? (OKX_ACCOUNT_MODE_LABELS[view.accountMode] ?? view.accountMode) : null;
+  const details = [first ? `${first.label} ${first.value}` : null, mode ? `模式 ${mode}` : null].filter(Boolean).join(' · ');
+  if (view.managed) {
+    const stateLabel = view.oilDisabled ? '工作台导入托管（原油模块已关闭）' : '已由执行配置托管（工作台导入）';
+    return `${stateLabel}${details ? ` · ${details}` : ''}`;
+  }
+  return `${VENUE_ACCOUNT_STATUS_LABELS[view.status]}${details ? ` · ${details}` : ''}${view.accountSync ? ' · 执行账户待同步' : ''}`;
+}
+
+export interface CexManagedAccount {
+  venue: CexVenue;
+  managedByOil: boolean;
+  oilDisabled: boolean;
+  active: boolean;
+  accountIdMasked: string | null;
+  accountMode: string | null;
+}
+
+export type CexAccountsView = Record<CexVenue, CexManagedAccount>;
+
+export const CEX_ACCOUNT_MODE_LABELS: Readonly<Record<string, string>> = {
+  standard: '普通单币',
+  'portfolio-margin': '组合保证金',
+  unified: '统一账户',
+  cross: '全仓',
+  isolated: '逐仓',
+};
+
+export function parseCexAccountsView(raw: unknown): CexAccountsView {
+  const root = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : null;
+  if (!root) throw new Error('主 CEX 执行账户托管状态无法识别');
+  const out = {} as CexAccountsView;
+  for (const venue of CEX_VENUES) {
+    const row = root[venue] && typeof root[venue] === 'object' && !Array.isArray(root[venue]) ? root[venue] as Record<string, unknown> : null;
+    if (!row || typeof row.managedByOil !== 'boolean' || typeof row.oilDisabled !== 'boolean' || typeof row.active !== 'boolean') {
+      throw new Error(`主 CEX 账户 ${venue} 状态无法识别`);
+    }
+    const id = typeof row.accountIdMasked === 'string' && MASKED.test(row.accountIdMasked) ? row.accountIdMasked : null;
+    const mode = typeof row.accountMode === 'string' && row.accountMode.trim() ? row.accountMode.trim().slice(0, 32) : null;
+    out[venue] = { venue, managedByOil: row.managedByOil, oilDisabled: row.oilDisabled, active: row.active, accountIdMasked: id, accountMode: mode };
+  }
+  return out;
 }

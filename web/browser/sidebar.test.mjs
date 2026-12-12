@@ -66,13 +66,13 @@ async function openSidebarPage(t, size, { withTokenNotice = false } = {}) {
     job: null,
   }));
   await page.goto(site.origin + '/#/logs');
-  await page.locator('aside.sidebar nav .nav-item').nth(22).waitFor({ state: 'attached' });
+  await page.locator('aside.sidebar nav .nav-item').nth(23).waitFor({ state: 'attached' });
   if (withTokenNotice) await page.locator('aside.sidebar [data-read-token-nav]').waitFor({ state: 'attached' });
   return page;
 }
 
 describe('sidebar two-column layout', { concurrency: 2 }, () => {
-  test('桌面 1280×800：23 项全量模块分两列展示、无文字截断、右列激活条不越界，折叠切换回单列图标栏', async t => {
+  test('桌面 1280×800：24 项全量模块分两列展示、无文字截断、右列激活条不越界，折叠切换回单列图标栏', async t => {
     const page = await openSidebarPage(t, viewport, { withTokenNotice: true });
 
     const desktop = await page.evaluate(() => {
@@ -122,13 +122,13 @@ describe('sidebar two-column layout', { concurrency: 2 }, () => {
     assert.equal(desktop.workspaceLeft, 264, '工作区应紧接 264px 侧栏');
     assert.equal(desktop.pageOverflow, 0, '1280 视口下整页不应横向溢出');
     assert.equal(desktop.navOverflowX, 0, '侧栏导航内部不应横向溢出');
-    assert.equal(desktop.totalItems, 23, '应渲染全部 23 个菜单项');
+    assert.equal(desktop.totalItems, 24, '应渲染全部 24 个菜单项');
     assert.equal(desktop.inlineStyles, 0, '侧栏不应包含内联 style=');
-    assert.ok(desktop.navScrollHeight <= desktop.navClientHeight, `1280×800 下全量 23 项两列应无需滚动：scrollHeight=${desktop.navScrollHeight}, clientHeight=${desktop.navClientHeight}`);
+    assert.ok(desktop.navScrollHeight <= desktop.navClientHeight, `1280×800 下全量 24 项两列应无需滚动：scrollHeight=${desktop.navScrollHeight}, clientHeight=${desktop.navClientHeight}`);
 
-    // 验证多条目工作区呈两列排布（如交易中心 7 项、系统 4 项）
+    // 验证多条目工作区呈两列排布（如交易中心 8 项、系统 4 项）
     const trading = desktop.groups.find(g => g.label === '交易中心');
-    assert.ok(trading && trading.items.length === 7);
+    assert.ok(trading && trading.items.length === 8);
     assert.equal(trading.items[0].top, trading.items[1].top, '交易中心前两项应在同一行');
     assert.ok(trading.items[1].left > trading.items[0].right, '右列项应在左列项右侧且不重叠');
     assert.ok(trading.labelWidth > trading.items[0].width * 1.5, '分组标题应通栏跨越两列');

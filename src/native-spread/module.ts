@@ -23,6 +23,7 @@ export interface NativeSpreadModuleSources {
     update(body: unknown): Promise<unknown>;
     remove(body: unknown): Promise<unknown>;
   }>>;
+  cexAccounts?(): object;
   nativeBases?(): readonly string[] | null | undefined;
   details(input: unknown, signal: AbortSignal): Promise<unknown>;
   funding?(input: unknown, signal: AbortSignal): Promise<unknown>;
@@ -61,6 +62,7 @@ export function nativeSpreadModule(execution: NativeSpreadModuleExecution, sourc
         async remove(body: unknown) { await account.remove(body); return account.view(); },
       }]] : [];
     })),
+    ...(sources.cexAccounts ? { cexAccounts: sources.cexAccounts } : {}),
     symbols() {
       const live = sources.nativeBases?.();
       const bases = live ?? [...NATIVE_BASES];

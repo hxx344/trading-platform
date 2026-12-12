@@ -386,3 +386,76 @@ test('执行器：Gate(USDT) / Lighter RH(USDG) 与 Hyperliquid XYZ(USDC) 手动
     h.dispose();
   }
 });
+
+test('HTTP OKX 页面账户与主 CEX 托管视图：登录保护、托管态 409 拒绝覆盖', async () => {
+  const h = createHarness({ nativeSpread: true });
+  let configured = false;
+  let managed = false;
+  const okxView = () => ({
+    available: true, configured: managed ? true : configured, status: (managed || configured) ? 'ready' : 'missing',
+    managed, ...(managed ? { managedBy: 'oil' as const, oilDisabled: false } : {}),
+    apiKeyMasked: !managed && configured ? 'okx1…9999' : null,
+    userIdMasked: (managed || configured) ? '2026…8888' : null,
+    accountMode: (managed || configured) ? 'cross' : null,
+    savedAt: !managed && configured ? '2026-12-12T00:00:00.000Z' : null,
+    credentialVersion: !managed && configured ? 1 : 0, warnings: [], versionUnsaved: false, error: '',
+  });
+  const okxAccount = {
+    view: okxView,
+    update: async () => {
+      if (managed) throw new ContractError(409, 'okx_managed_by_oil', 'OKX 账户已由执行账户配置托管');
+      configured = true;
+      return okxView();
+    },
+    remove: async () => {
+      if (managed) throw new ContractError(409, 'okx_managed_by_oil', 'OKX 账户已由执行账户配置托管');
+      configured = false;
+      return okxView();
+    },
+  };
+  const cexAccounts = () => ({
+    binance: { venue: 'binance', managedByOil: true, oilDisabled: false, active: true, accountIdMasked: 'bn12…7890', accountMode: 'standard' },
+    bybit: { venue: 'bybit', managedByOil: false, oilDisabled: false, active: false, accountIdMasked: null, accountMode: null },
+    okx: { venue: 'okx', managedByOil: managed, oilDisabled: false, active: managed, accountIdMasked: managed ? '2026…8888' : null, accountMode: managed ? 'cross' : null },
+  });
+  const server = createExecutorServer({
+    executor: h.ex,
+    accessToken: 'ns-okx-token-1',
+    views: { nativeSpread: { venueAccounts: { okx: okxAccount }, cexAccounts } },
+  });
+  try {
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    assert.equal((await fetch(`${base}/api/native-spread/okx-account`)).status, 401);
+    assert.equal((await fetch(`${base}/api/native-spread/cex-accounts`)).status, 401);
+
+    const cookie = ((await fetch(`${base}/login?token=ns-okx-token-1`, { redirect: 'manual' })).headers.get('set-cookie') ?? '').split(';')[0]!;
+    const cexRes = await fetch(`${base}/api/native-spread/cex-accounts`, { headers: { cookie } });
+    assert.equal(cexRes.status, 200);
+    const cexBody = await cexRes.json() as { binance: { managedByOil: boolean }; bybit: { managedByOil: boolean } };
+    assert.equal(cexBody.binance.managedByOil, true);
+    assert.equal(cexBody.bybit.managedByOil, false);
+
+    const saveRes = await fetch(`${base}/api/native-spread/okx-account`, {
+      method: 'POST',
+      headers: { cookie, 'x-pa-executor': '1', 'content-type': 'application/json' },
+      body: JSON.stringify({ apiKey: 'okx123456789', apiSecret: 'secret123456', passphrase: 'My Pass 1234', accountMode: 'cross' }),
+    });
+    assert.equal(saveRes.status, 200);
+    assert.equal((await saveRes.json() as { configured: boolean }).configured, true);
+
+    managed = true;
+    const blocked = await fetch(`${base}/api/native-spread/okx-account`, {
+      method: 'POST',
+      headers: { cookie, 'x-pa-executor': '1', 'content-type': 'application/json' },
+      body: JSON.stringify({ apiKey: 'okx123456789', apiSecret: 'secret123456', passphrase: 'My Pass 1234', accountMode: 'isolated' }),
+    });
+    assert.equal(blocked.status, 409);
+    const blockedBody = await blocked.json() as { error?: { code?: string }; code?: string };
+    assert.equal(blockedBody.error?.code ?? blockedBody.code, 'okx_managed_by_oil');
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    h.ex.close();
+    h.dispose();
+  }
+});

@@ -1,4 +1,4 @@
-import { Activity, ArrowLeftRight, BellRing, CalendarClock, Coins, Compass, Cpu, ChevronRight, Crosshair, FileText, Landmark, Layers, Link2, Menu, Newspaper, PanelLeftClose, PanelLeftOpen, Percent, RefreshCw, Scale, ScrollText, Server, Settings2, Sigma, SlidersHorizontal, Wallet, Waves, Zap, type LucideIcon } from 'lucide-react';
+import { Activity, ArrowLeftRight, BellRing, CalendarClock, Coins, Compass, Cpu, ChevronRight, Crosshair, FileText, KeyRound, Landmark, Layers, Link2, Menu, Newspaper, PanelLeftClose, PanelLeftOpen, Percent, RefreshCw, Scale, ScrollText, Server, Settings2, Sigma, SlidersHorizontal, Wallet, Waves, Zap, type LucideIcon } from 'lucide-react';
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { shellMarkets, type MarketScope, type MonitorScopes, type ShellView } from '../../src/shell-view.ts';
 import { AppDialogHost } from './AppDialog.tsx';
@@ -44,6 +44,7 @@ const ExDivArbPage = lazy(() => import('./ExDivArbPage.tsx').then(m => ({ defaul
 const MevPage = lazy(() => import('./mev/MevPage.tsx').then(m => ({ default: memo(m.MevPage) })));
 const FundingBookPage = lazy(() => import('./fundingbook/FundingBookPage.tsx').then(m => ({ default: memo(m.FundingBookPage) })));
 const NativeSpreadPage = lazy(() => import('./NativeSpreadPage.tsx'));
+const NativeAccountsPage = lazy(() => import('./NativeAccountsPage.tsx'));
 const ChainArbPage = lazy(() => import('./ChainArbPage.tsx').then(m => ({ default: m.ChainArbPage })));
 const ApyxPage = lazy(() => import('./ApyxPage.tsx').then(m => ({ default: memo(m.ApyxPage) })));
 const CapYtPage = lazy(() => import('./CapYtPage.tsx').then(m => ({ default: memo(m.CapYtPage) })));
@@ -73,8 +74,8 @@ const RETAINED_MODULES = [
   { key: 'tokenRegime', disabledMessage: '本服务未启用币种阶段研判模块', invalidate: invalidateTokenRegimeDisplay },
 ] as const;
 
-const ALWAYS: readonly NavEntry[] = ['daily-report', 'chain-arb', 'status', 'logs', 'feishu-alerts', 'settings'];
-const ICONS: Record<NavEntry, LucideIcon> = { 'native-spread': ArrowLeftRight, asset: Wallet, positions: Layers, 'daily-report': FileText, monitor: Activity, news: Newspaper, 'var-screener': SlidersHorizontal, 'token-regime': Compass, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, varlighter: Waves, 'cex-wick': Crosshair, 'exdiv-arb': CalendarClock, fundingbook: Percent, options: Sigma, mev: Zap, 'chain-arb': Link2, apyx: Landmark, 'cap-yt': Coins, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, settings: Settings2 };
+const ALWAYS: readonly NavEntry[] = ['daily-report', 'native-accounts', 'chain-arb', 'status', 'logs', 'feishu-alerts', 'settings'];
+const ICONS: Record<NavEntry, LucideIcon> = { 'native-spread': ArrowLeftRight, 'native-accounts': KeyRound, asset: Wallet, positions: Layers, 'daily-report': FileText, monitor: Activity, news: Newspaper, 'var-screener': SlidersHorizontal, 'token-regime': Compass, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, varlighter: Waves, 'cex-wick': Crosshair, 'exdiv-arb': CalendarClock, fundingbook: Percent, options: Sigma, mev: Zap, 'chain-arb': Link2, apyx: Landmark, 'cap-yt': Coins, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, settings: Settings2 };
 /** Below this width the side navigation is a drawer (the workbench's 760px breakpoint, shell.css). */
 const DRAWER_QUERY = '(max-width: 760px)';
 
@@ -218,6 +219,7 @@ export function App() {
       case 'mev': return <MevPage tab={route.tab} onExpired={onExpired} />;
       case 'fundingbook': return <FundingBookPage tab={route.tab} onExpired={onExpired} />;
       case 'native-spread': return <NativeSpreadPage key={JSON.stringify(route.pair)} pair={route.pair} hasVarScreener={Boolean(state?.modules.varScreener)} onExpired={onExpired} />;
+      case 'native-accounts': return <NativeAccountsPage focusVenue={route.venue} onExpired={onExpired} />;
       case 'chain-arb': return <ChainArbPage shell={shell} onExpired={onExpired} />;
       case 'apyx': return <ApyxPage tab={route.tab} onExpired={onExpired} />;
       case 'cap-yt': return <CapYtPage onExpired={onExpired} />;

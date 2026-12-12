@@ -148,6 +148,7 @@ export interface RollbackSources {
   /** Whether the executor ledger still has a Hyperliquid account row; one indexed read, no rules database. */
   hyperliquidRegistered?: () => boolean;
   /** Same read for the page-configured native accounts. */
+  okxPageRegistered?: () => boolean;
   asterRegistered?: () => boolean;
   bitgetRegistered?: () => boolean;
   gateRegistered?: () => boolean;
@@ -160,6 +161,7 @@ export async function readRollbackFacts({
   configPath, dataDir, liveKeysFile, scalpView,
   nativeConfigured: readNativeConfigured,
   hyperliquidRegistered: readHyperliquidRegistered,
+  okxPageRegistered: readOkxPageRegistered,
   asterRegistered: readAsterRegistered,
   bitgetRegistered: readBitgetRegistered,
   gateRegistered: readGateRegistered,
@@ -188,6 +190,7 @@ export async function readRollbackFacts({
     try { return read(); } catch { return null; }
   };
   const hyperliquidRegistered = registered(readHyperliquidRegistered);
+  const okxPageRegistered = registered(readOkxPageRegistered);
   const asterRegistered = registered(readAsterRegistered);
   const bitgetRegistered = registered(readBitgetRegistered);
   const gateRegistered = registered(readGateRegistered);
@@ -200,6 +203,7 @@ export async function readRollbackFacts({
     secretAccounts: secrets && isRecord(secrets.accounts) ? Object.keys(secrets.accounts) : null, dataFiles,
     liveKeys: liveKeysFile === undefined ? null : readLiveKeysShape(liveKeysFile), scalp, nativeConfigured,
     ...(hyperliquidRegistered === undefined ? {} : { hyperliquidRegistered }),
+    ...(okxPageRegistered === undefined ? {} : { okxPageRegistered }),
     ...(asterRegistered === undefined ? {} : { asterRegistered }),
     ...(bitgetRegistered === undefined ? {} : { bitgetRegistered }),
     ...(gateRegistered === undefined ? {} : { gateRegistered }),

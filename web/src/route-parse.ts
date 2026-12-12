@@ -1,12 +1,13 @@
 // The page's views live in the address hash (#/status, #/logs, #/feishu-alerts, #/settings, #/daily-report, #/oil, #/hynix, #/goldoil, #/options[/positions|/orders|/performance|/rfq|/iv|/ai], #/monitor, #/asset, #/positions, #/news, #/varlighter[/ready|/settings|/arb|/maker|/order-bench|/accounts], #/mev[/opportunities|/transactions|/pools|/settings|/deploy], #/fundingbook[/plan|/paper|/settings]), so a reload or a shared
 // link opens the same view. The default page is 运行状态: `#/`, an empty hash and any unknown address (including the
 // retired ASTER pairs' `#/pair/<id>`, docs/pair-removal.md) open #/status. Kept free of the DOM so the server-side tests can import it.
+import { VENUES, type Venue } from '../../src/contracts.ts';
 import type { NativePair } from '../../src/native-contracts.ts';
 import type { CexWickTab } from './cex-wick-form.ts';
 import type { ApyxTab } from './apyx-exec-form.ts';
 import type { ExDivTab } from './exdiv-arb-form.ts';
 import { nativePair } from './native-spread-form.ts';
-export type Route = { page: 'native-spread'; pair: NativePair | null } | { page: 'status' } | { page: 'logs' } | { page: 'feishu-alerts' } | { page: 'settings' } | { page: 'daily-report' } | { page: 'oil' } | { page: 'hynix' } | { page: 'goldoil' } | { page: 'options'; tab: 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv' | 'ai' } | { page: 'monitor' } | { page: 'asset' } | { page: 'positions' } | { page: 'news' } | { page: 'var-screener' } | { page: 'token-regime'; tokenId: string | null } | { page: 'varlighter'; tab: VarLighterTab } | { page: 'mev'; tab: MevTab } | { page: 'chain-arb' } | { page: 'apyx'; tab: ApyxTab } | { page: 'cap-yt' } | { page: 'fundingbook'; tab: FundingBookTab } | { page: 'cex-wick'; tab: CexWickTab } | { page: 'exdiv-arb'; tab: ExDivTab };
+export type Route = { page: 'native-spread'; pair: NativePair | null } | { page: 'native-accounts'; venue: Venue | null } | { page: 'status' } | { page: 'logs' } | { page: 'feishu-alerts' } | { page: 'settings' } | { page: 'daily-report' } | { page: 'oil' } | { page: 'hynix' } | { page: 'goldoil' } | { page: 'options'; tab: 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv' | 'ai' } | { page: 'monitor' } | { page: 'asset' } | { page: 'positions' } | { page: 'news' } | { page: 'var-screener' } | { page: 'token-regime'; tokenId: string | null } | { page: 'varlighter'; tab: VarLighterTab } | { page: 'mev'; tab: MevTab } | { page: 'chain-arb' } | { page: 'apyx'; tab: ApyxTab } | { page: 'cap-yt' } | { page: 'fundingbook'; tab: FundingBookTab } | { page: 'cex-wick'; tab: CexWickTab } | { page: 'exdiv-arb'; tab: ExDivTab };
 const CEX_WICK_ROUTE_TABS: readonly CexWickTab[] = ['universe', 'settings', 'history'];
 const EXDIV_ROUTE_TABS: readonly ExDivTab[] = ['desk', 'positions', 'settings'];
 const APYX_ROUTE_TABS: readonly ApyxTab[] = ['trade', 'wallet', 'history', 'flash-loop'];
@@ -47,10 +48,15 @@ export function parseRoute(hash: string): Route {
   }
   if (hash === '#/mev') return { page: 'mev', tab: 'overview' };
   if (hash === '#/native-spread') return { page: 'native-spread', pair: null };
-  const native = /^#\/native-spread\/([A-Z0-9]+)\/([a-z]+)\/([a-z]+)$/.exec(hash);
+  const native = /^#\/native-spread\/([A-Z0-9]+)\/([a-z-]+)\/([a-z-]+)$/.exec(hash);
   if (native) {
     const pair = nativePair(native[1]!, native[2]!, native[3]!);
     if (pair) return { page: 'native-spread', pair };
+  }
+  if (hash === '#/native-accounts' || hash === '#/native-accounts/') return { page: 'native-accounts', venue: null };
+  const nativeAccount = /^#\/native-accounts\/([a-z-]+)$/.exec(hash);
+  if (nativeAccount && (VENUES as readonly string[]).includes(nativeAccount[1]!)) {
+    return { page: 'native-accounts', venue: nativeAccount[1] as Venue };
   }
   if (hash === '#/chain-arb') return { page: 'chain-arb' };
   if (hash === '#/cex-wick' || hash === '#/cex-wick/') return { page: 'cex-wick', tab: 'overview' };

@@ -152,6 +152,47 @@ function pagedVenue(venue: DevPagedVenue, masked: (body: Record<string, unknown>
   return { sim, account, market };
 }
 const text = (value: unknown) => typeof value === 'string' ? value.trim() : '';
+const okxSimVenue = new SimulatedVenue('okx', () => Date.now());
+const okxRules = { kind: 'linear-perpetual' as const, settleAsset: 'USDT' as const, contractSize: '1', tickSize: '0.1', quantityStep: '0.001', minQuantity: '0.001', maxQuantity: '10000', maxMarketQuantity: '1000', minNotional: '5', catalogVersion: 'sim-okx-1' };
+for (const [base, book] of Object.entries(pagedBooks)) {
+  okxSimVenue.listInstrument({ ...okxRules, ...(base === 'NVDA' ? { assetClass: 'equity' as const } : {}), symbol: `${base}USDT` }, book);
+}
+let okxSaved: { id: string; apiKeyMasked: string; userIdMasked: string; accountMode: 'cross' | 'isolated'; savedAt: string; version: number } | null = null, okxVersion = 0;
+(okxSimVenue as { available?: () => boolean }).available = () => okxSaved !== null;
+const okxSimAccount = {
+  view: () => ({
+    available: true, configured: okxSaved !== null, status: okxSaved ? 'ready' : 'missing', managed: false,
+    apiKeyMasked: okxSaved?.apiKeyMasked ?? null, userIdMasked: okxSaved?.userIdMasked ?? null, accountMode: okxSaved?.accountMode ?? null,
+    savedAt: okxSaved?.savedAt ?? null, credentialVersion: okxSaved?.version ?? 0, warnings: [], versionUnsaved: false, error: '',
+  }),
+  async update(body: unknown) {
+    const raw = (body ?? {}) as Record<string, unknown>;
+    const apiKey = text(raw.apiKey), apiSecret = text(raw.apiSecret), passphrase = typeof raw.passphrase === 'string' ? raw.passphrase : '';
+    const accountMode = raw.accountMode === 'isolated' ? 'isolated' : 'cross';
+    if (!apiKey || !apiSecret || passphrase.length < 8) throw new ContractError(400, 'okx_account', 'API Key、API Secret 与 8 位以上 Passphrase 都要填');
+    if (apiKey.endsWith('dead')) throw new ContractError(400, 'okx_denied', 'OKX 拒绝了这组凭据：API Key 无效或已失效');
+    const id = 'okx-sim-account';
+    if (!okxSimVenue.accounts.has(id)) okxSimVenue.openAccount(id, { BTCUSDT: 'one-way', ETHUSDT: 'one-way', NVDAUSDT: 'one-way' });
+    okxSaved = {
+      id,
+      apiKeyMasked: apiKey.length > 8 ? `${apiKey.slice(0, 4)}…${apiKey.slice(-4)}` : `${apiKey.slice(0, 1)}…`,
+      userIdMasked: '5511…8899',
+      accountMode,
+      savedAt: new Date().toISOString(),
+      version: ++okxVersion,
+    };
+    executor.registerAccount({ venue: 'okx', environment: 'simulated', accountId: id, accountMode, credentialVersion: okxSaved.version });
+  },
+  async remove() {
+    if (!executor.unregisterAccount('okx')) throw new ContractError(409, 'account_busy', 'OKX 账户有未结束的任务，暂不能移除');
+    okxSaved = null;
+  },
+};
+const devCexAccounts = () => ({
+  binance: { venue: 'binance', managedByOil: true, oilDisabled: false, active: true, accountIdMasked: 'sim-…-bn', accountMode: 'standard' },
+  bybit: { venue: 'bybit', managedByOil: true, oilDisabled: false, active: true, accountIdMasked: 'sim-…-bb', accountMode: 'unified' },
+  okx: { venue: 'okx', managedByOil: false, oilDisabled: false, active: false, accountIdMasked: null, accountMode: null },
+});
 const asterSim = pagedVenue('aster', body => {
   const user = text(body.user).toLowerCase(), signer = text(body.signer).toLowerCase();
   if (!/^0x[0-9a-f]{40}$/.test(user) || !/^0x[0-9a-f]{40}$/.test(signer) || user === signer) return '交易账户地址与 API 钱包地址须为不同的 0x 地址';
@@ -244,7 +285,7 @@ const fakeVarFetch = async (url: string, init: RequestInit = {}) => {
 };
 
 
-const executor = createExecutor({ store, nativeRules: createNativeRules, connectors: [binance, bybit, variational, hyperliquid, asterSim.sim, bitgetSim.sim, gateSim.sim, lighterSim.sim, rhLighterSim.sim, hlXyzSim.sim] });
+const executor = createExecutor({ store, nativeRules: createNativeRules, connectors: [binance, bybit, okxSimVenue, variational, hyperliquid, asterSim.sim, bitgetSim.sim, gateSim.sim, lighterSim.sim, rhLighterSim.sim, hlXyzSim.sim] });
 if (!executor.acquire()) throw new Error('写入租约被占用');
 for (const binding of SIM_BINDINGS) executor.registerAccount(binding);
 
@@ -269,8 +310,8 @@ const nativeDetails = createNativeSpreadDetails({
   variationalSession: varSession,
   hyperliquidMarket: hlMarket,
   venueMarkets: { aster: asterSim.market, bitget: bitgetSim.market, gate: gateSim.market, lighter: lighterSim.market, 'rh-lighter': rhLighterSim.market, 'hl-xyz': hlXyzSim.market },
-  connectors: [binance, bybit, variational, hyperliquid, asterSim.sim, bitgetSim.sim, gateSim.sim, lighterSim.sim, rhLighterSim.sim, hlXyzSim.sim],
-  accounts: () => (store.db.prepare('SELECT venue, environment, account_id, account_mode, credential_version FROM accounts WHERE environment = ?').all('simulated') as { venue: 'binance' | 'bybit' | 'variational' | 'hyperliquid' | 'aster' | 'bitget' | 'gate' | 'lighter' | 'rh-lighter' | 'hl-xyz'; environment: 'simulated'; account_id: string; account_mode: 'standard' | 'unified' | 'one-way'; credential_version: number }[])
+  connectors: [binance, bybit, okxSimVenue, variational, hyperliquid, asterSim.sim, bitgetSim.sim, gateSim.sim, lighterSim.sim, rhLighterSim.sim, hlXyzSim.sim],
+  accounts: () => (store.db.prepare('SELECT venue, environment, account_id, account_mode, credential_version FROM accounts WHERE environment = ?').all('simulated') as { venue: 'binance' | 'bybit' | 'okx' | 'variational' | 'hyperliquid' | 'aster' | 'bitget' | 'gate' | 'lighter' | 'rh-lighter' | 'hl-xyz'; environment: 'simulated'; account_id: string; account_mode: 'standard' | 'unified' | 'cross' | 'isolated' | 'one-way'; credential_version: number }[])
     .map(r => ({ venue: r.venue, environment: r.environment, accountId: r.account_id, accountMode: r.account_mode, credentialVersion: r.credential_version })),
   varScreenerDetail: base => screener.listingDetail(base),
 });
@@ -284,7 +325,7 @@ const run = runExecutor({
   passes: ['jobs'],
   ...demoHttp(executor, {
     modules: [varScreenerHttp(() => screener.views), nativeSpreadModule(nativeSpreadExecution(executor), {
-      variational: varSession, hyperliquid: hlAccount, venueAccounts: { aster: asterSim.account, bitget: bitgetSim.account, gate: gateSim.account, lighter: lighterSim.account, 'rh-lighter': rhLighterSim.account, 'hl-xyz': hlXyzSim.account }, nativeBases: () => screener.nativeBases(), details: nativeDetails,
+      variational: varSession, hyperliquid: hlAccount, venueAccounts: { okx: okxSimAccount, aster: asterSim.account, bitget: bitgetSim.account, gate: gateSim.account, lighter: lighterSim.account, 'rh-lighter': rhLighterSim.account, 'hl-xyz': hlXyzSim.account }, cexAccounts: devCexAccounts, nativeBases: () => screener.nativeBases(), details: nativeDetails,
     }).http!],
     flags: { varScreener: true },
   }),

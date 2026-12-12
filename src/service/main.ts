@@ -25,8 +25,10 @@ import { prepareObserverModules } from './observer-modules.ts';
 import { nativeSpreadExecution, verifyNativeSpreadExecution } from './executor-capabilities.ts';
 import { activeConfig, loadServiceConfig, loadServiceSecrets, retiredNotes, urlHost, type FeishuSecret, type ServiceConfig, type ServiceSecrets } from './config.ts';
 import { configFingerprint, fingerprintReader } from './config-fingerprint.ts';
-import { accountKey, ContractError, VENUE_NAMES, type AccountBinding, type Venue } from '../contracts.ts';
+import { accountKey, CEX_VENUES, ContractError, VENUE_NAMES, type AccountBinding, type CexVenue, type Venue } from '../contracts.ts';
 import type { VenueConnector } from '../connector.ts';
+import { createOkxConnector } from '../live/okx.ts';
+import { createManagedOkxAccountHandler, createOkxAccount, maskOkx, OKX_ACCOUNT_FILE, verifyOkxAccount, type OkxAccountMode } from '../live/okx-account.ts';
 import { createVariationalConnector } from '../live/variational.ts';
 import { createHyperliquidConnector, createHlXyzConnector } from '../live/hyperliquid.ts';
 import { createHyperliquidAccount, createHlXyzAccount, verifyHyperliquidAgent, type HyperliquidAccountTarget } from '../live/hyperliquid-account.ts';
@@ -63,6 +65,7 @@ import { createRollbackPreviewView } from './rollback-preview.ts';
 import type { UpdateFetch } from './update.ts';
 import { executorHynixPeers, goldoilViews, hynixBalanceCheck, hynixBusy, hynixViews, oilViews, openHynixBalance, openOilPnl, openOilRules, oilSwitchBlockers, prepareOil, registerOilAccounts, strandedOilJobs, type OilRulesRuntime, type OilRuntime } from './oil.ts';
 import { oilSummary } from './oil-config.ts';
+import { useMarketBooks } from './market-books.ts';
 import { closeMonitor, monitorStatus, openMonitor, settleMonitor, type MonitorRuntime } from './monitor.ts';
 import type { PerpetualMonitor } from '../monitor/perpetual.ts';
 import { pushedBooks } from '../dual-leg/pushed-books.ts';
@@ -158,13 +161,13 @@ export function syncHyperliquidAccount(executor: Pick<Executor, 'registerAccount
   }
 }
 
-type NativeVenueAccountTarget = { action: 'unregister' } | { action: 'register'; accountId: string; credentialVersion: number };
+type NativeVenueAccountTarget = { action: 'unregister' } | { action: 'register'; accountId: string; accountMode?: string; credentialVersion: number };
 
 export function syncNativeVenueAccount(executor: Pick<Executor, 'registerAccount' | 'unregisterAccount'>, venue: NativeAccountVenue, target: NativeVenueAccountTarget, onRemovalBlocked: () => void): void {
   if (target.action === 'unregister') {
     if (!executor.unregisterAccount(venue)) onRemovalBlocked();
   } else {
-    executor.registerAccount({ venue, environment: 'mainnet', accountId: target.accountId, accountMode: 'one-way', credentialVersion: target.credentialVersion });
+    executor.registerAccount({ venue, environment: 'mainnet', accountId: target.accountId, accountMode: target.accountMode ?? 'one-way', credentialVersion: target.credentialVersion });
   }
 }
 
@@ -305,11 +308,15 @@ export interface StartOptions {
   importDir?: string;
   /** Every switchable module's state in config.json, for the settings page; `config` itself is already without the ones switched off. */
   modules?: ModuleState[];
+  /** Original config.oil accounts before disabledModules filtering, so static OKX hosting is respected even while oil is switched off. */
+  configuredOilAccounts?: readonly AccountBinding[];
   password?: PasswordHash;
   /** The combined TCP service serves the built page. The private executor leaves it to the control service. */
   app?: WebApp;
   /** Tests stand in for Binance/Bybit/OKX (only with config.oil). */
   oilFetch?: (url: string, init: RequestInit) => Promise<Response>;
+  /** Tests stand in for page-configured OKX native-spread account verification and trading. */
+  okxFetch?: (url: string, init: RequestInit) => Promise<Response>;
   /** Tests stand in for the monitor's public venues (only with config.monitor). */
   monitorFetch?: (url: string, init: RequestInit) => Promise<Response>;
   /** Tests stand in for Bybit's options API and shorten the start check. */
@@ -381,7 +388,7 @@ export async function startService(options: StartOptions): Promise<ReturnType<ty
   catch (error) { closeLogs(); throw error; }
 }
 
-async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, password, app, oilFetch, monitorFetch, variationalFetch, hyperliquidFetch, bitgetFetch, gateFetch, lighterFetch, rhLighterFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsAiRunner, dailyReportAiRunner, optionsIv: optionsIvOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, apyx: apyxOptions, capYt: capYtOptions, tokenRegime: tokenRegimeOptions, exdivArb: exdivArbOptions, dexSocketPath, mevOptions, cexWickOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
+async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, configuredOilAccounts, password, app, oilFetch, okxFetch, monitorFetch, variationalFetch, hyperliquidFetch, bitgetFetch, gateFetch, lighterFetch, rhLighterFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsAiRunner, dailyReportAiRunner, optionsIv: optionsIvOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, apyx: apyxOptions, capYt: capYtOptions, tokenRegime: tokenRegimeOptions, exdivArb: exdivArbOptions, dexSocketPath, mevOptions, cexWickOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
   const aiGate = createAiExecutionGate();
   const gatedOptionsAiRunner = withAiExecutionGate(
     optionsAiRunner ?? createAgyCliRunner({ workDir: join(dir, 'options-ai-work') }),
@@ -548,6 +555,56 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
   const venueAccountChanged = (venue: NativeAccountVenue, target: NativeVenueAccountTarget): void => {
     if (executorRef) syncNativeVenueAccount(executorRef, venue, target, () => notifyJobFault(`【原生跨所】已移除 ${VENUE_NAMES[venue]} 账户，但该账户仍有未结束任务，相关任务将转为人工处理`));
   };
+  // OKX 页面账户：若 config.oil（含模块开关关闭态）已静态托管 OKX，则保持只读托管以防与原油/海力士/金油冲突；否则启用独立 okx-account.json。
+  const allOilAccounts = configuredOilAccounts ?? config.oil?.accounts ?? [];
+  const oilAccountsByVenue = new Map<CexVenue, AccountBinding>(
+    allOilAccounts.filter((item): item is AccountBinding & { venue: CexVenue } => (CEX_VENUES as readonly string[]).includes(item.venue))
+      .map(item => [item.venue, item]),
+  );
+  const oilOkxAccount = oilAccountsByVenue.get('okx');
+  const okxManagedByOil = Boolean(oilOkxAccount);
+  const oilDisabled = Boolean(allOilAccounts.length > 0 && !config.oil);
+  if (okxManagedByOil && existsSync(join(dir, OKX_ACCOUNT_FILE))) {
+    process.stderr.write(`原生跨所：检测到 config.oil 已托管 OKX 账户，忽略数据目录中的 ${OKX_ACCOUNT_FILE}\n`);
+  }
+  const okxAccount = okxManagedByOil ? null : createOkxAccount({
+    ...venueAccountHooks('okx'),
+    verify: (key, signal) => verifyOkxAccount(key, signal, okxFetch ? { fetchImpl: okxFetch } : {}),
+    onChange: target => venueAccountChanged('okx', target),
+  });
+  const okxConnector = okxAccount ? createOkxConnector({
+    nativeSpreads: true,
+    available: () => okxAccount.credentials() !== null,
+    credentials: binding => {
+      const current = okxAccount.credentials();
+      if (!current || current.userId !== binding.accountId || current.accountMode !== binding.accountMode || current.credentialVersion !== binding.credentialVersion) {
+        throw new Error('该 OKX 账户不是当前页面配置的账户或凭据版本');
+      }
+      return { apiKey: current.apiKey, apiSecret: current.apiSecret, passphrase: current.passphrase };
+    },
+    ...(okxFetch ? { fetchImpl: okxFetch } : {}),
+  }) : null;
+  if (okxConnector && marketClient) useMarketBooks(okxConnector, marketClient);
+  const okxAccountHandler = okxAccount
+    ? { view: okxAccount.view, update: okxAccount.update, remove: okxAccount.remove }
+    : createManagedOkxAccountHandler({
+      accountId: oilOkxAccount!.accountId,
+      accountMode: oilOkxAccount!.accountMode as OkxAccountMode,
+      active: Boolean(oil?.config.accounts.some(item => item.venue === 'okx')),
+      oilDisabled,
+    });
+  const cexAccountsView = () => Object.fromEntries(CEX_VENUES.map(venue => {
+    const oilEntry = oilAccountsByVenue.get(venue);
+    const active = Boolean(oil?.config.accounts.some(item => item.venue === venue));
+    return [venue, {
+      venue,
+      managedByOil: Boolean(oilEntry),
+      oilDisabled: Boolean(oilEntry && !config.oil),
+      active,
+      accountIdMasked: maskOkx(oilEntry?.accountId),
+      accountMode: oilEntry?.accountMode ?? null,
+    }];
+  }));
   // 原生跨所的 Aster 请求用自己的权重预算，不占主进程共享客户端的预算；账户与 API 钱包须与已下线配对保留的账户分开，nonce 互不相干。
   const asterMarket = createAsterMarket(fetchImpl ? { fetchImpl } : {});
   const asterAccount = createAsterAccount({
@@ -673,8 +730,8 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
       ...(oil ? { oil, getOilRules: () => oilRules } : {}),
       variationalConnector: varConnector,
       hyperliquidConnector: hlConnector,
-      venueConnectors: [asterConnector, bitgetConnector, gateConnector, lighterConnector, rhLighterConnector, hlXyzConnector],
-      enableNativeSpreads: Boolean(varDirectory || configuredExternalVenues().length > 0),
+      venueConnectors: [...(okxConnector ? [okxConnector] : []), asterConnector, bitgetConnector, gateConnector, lighterConnector, rhLighterConnector, hlXyzConnector],
+      enableNativeSpreads: true,
       configuredExternalVenues,
       syncVariationalAccount: exec => {
         executorRef = exec;
@@ -686,6 +743,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
       },
       syncVenueAccounts: exec => {
         executorRef = exec;
+        okxAccount?.syncTradingAccount();
         asterAccount.syncTradingAccount();
         bitgetAccount.syncTradingAccount();
         gateAccount.syncTradingAccount();
@@ -1091,7 +1149,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
     variationalSession,
     hyperliquidMarket,
     venueMarkets,
-    connectors: [...(oil?.connectors ?? []), varConnector, hlConnector, asterConnector, bitgetConnector, gateConnector, lighterConnector, rhLighterConnector, hlXyzConnector],
+    connectors: [...(oil?.connectors ?? []), ...(okxConnector ? [okxConnector] : []), varConnector, hlConnector, asterConnector, bitgetConnector, gateConnector, lighterConnector, rhLighterConnector, hlXyzConnector],
     accounts: () => (store.db.prepare('SELECT venue, environment, account_id, account_mode, credential_version FROM accounts WHERE environment = ?').all('mainnet') as unknown as {
       venue: Venue; environment: AccountBinding['environment']; account_id: string; account_mode: AccountBinding['accountMode']; credential_version: number;
     }[]).map(row => ({
@@ -1222,6 +1280,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
           },
           hyperliquid: { view: hyperliquidAccount.view, update: hyperliquidAccount.update, remove: hyperliquidAccount.remove },
           venueAccounts: {
+            okx: okxAccountHandler,
             aster: { view: asterAccount.view, update: asterAccount.update, remove: asterAccount.remove },
             bitget: { view: bitgetAccount.view, update: bitgetAccount.update, remove: bitgetAccount.remove },
             gate: { view: gateAccount.view, update: gateAccount.update, remove: gateAccount.remove },
@@ -1229,12 +1288,13 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
             'rh-lighter': { view: rhLighterAccount.view, update: rhLighterAccount.update, remove: rhLighterAccount.remove },
             'hl-xyz': { view: hlXyzAccount.view, update: hlXyzAccount.update, remove: hlXyzAccount.remove },
           },
+          cexAccounts: cexAccountsView,
           nativeBases: () => varDirectory?.nativeBases(), details: nativeDetails, funding: nativeFunding,
           markSessionDisconnected: async () => asset?.markSharedVariationalDisconnected?.(),
         }),
       ),
       variationalSession: declareExecutorModule('executor', { run: 'required', beginStop: 'required' },
-        variationalSessionModule({ loop: variationalSession.loop, stop: () => { variationalSession.stop(); hyperliquidAccount.stop(); asterAccount.stop(); bitgetAccount.stop(); gateAccount.stop(); lighterAccount.stop(); rhLighterAccount.stop(); hlXyzAccount.stop(); } }, moduleLog)),
+        variationalSessionModule({ loop: variationalSession.loop, stop: () => { variationalSession.stop(); hyperliquidAccount.stop(); okxAccount?.stop(); asterAccount.stop(); bitgetAccount.stop(); gateAccount.stop(); lighterAccount.stop(); rhLighterAccount.stop(); hlXyzAccount.stop(); } }, moduleLog)),
       monitor: declareExecutorModule('executor', {
         http: { key: 'monitor', fallbackOnly: true }, configKey: 'monitor', switchKey: 'monitor', shell: 'monitor',
         run: when(monitor), beginStop: when(monitor),
@@ -1325,6 +1385,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
       ...(logs ? { logs: (filter: 'all' | 'problems', before: number | null, limit: number) => logs.page({ filter, before, limit }) } : {}),
       dependencyHistory: query => dependencyHistory ? dependencyHistory.query(query) : unavailableHistory(dependencyHistoryError ?? '未打开', Date.now()),
       rollbackPreview: createRollbackPreviewView({ configPath, dataDir: dir, nativeConfigured: () => executor.nativeConfigured(), hyperliquidRegistered: () => hyperliquidRow() !== undefined,
+        okxPageRegistered: () => !okxManagedByOil && venueRow('okx') !== undefined,
         asterRegistered: () => venueRow('aster') !== undefined, bitgetRegistered: () => venueRow('bitget') !== undefined,
         gateRegistered: () => venueRow('gate') !== undefined, lighterRegistered: () => venueRow('lighter') !== undefined,
         rhLighterRegistered: () => venueRow('rh-lighter') !== undefined, hlXyzRegistered: () => venueRow('hl-xyz') !== undefined,
@@ -1467,7 +1528,7 @@ async function main(): Promise<void> {
   const dexSocketPath = values['dex-socket'];
   if (dexSocketPath !== undefined && !isAbsolute(dexSocketPath)) throw new Error('--dex-socket 必须是绝对路径');
   // The modules switched off stay in the file (and were checked above with their keys); the service starts without them.
-  await startService({ config: activeConfig(config), configPath: values.config, modules: moduleStates(config as unknown as Json), secrets, dir, socketPath: values.socket, marketSocketPath, configBuild, app, ...(importDir ? { importDir } : {}), ...(password ? { password } : {}), news: {}, varScreener: {}, optionsIv: {}, apyx: {}, capYt: {}, tokenRegime: {}, exdivArb: {}, ...(config.varLighter === false || dexSocketPath === undefined ? {} : { dexSocketPath }) });
+  await startService({ config: activeConfig(config), configPath: values.config, modules: moduleStates(config as unknown as Json), ...(config.oil ? { configuredOilAccounts: config.oil.accounts } : {}), secrets, dir, socketPath: values.socket, marketSocketPath, configBuild, app, ...(importDir ? { importDir } : {}), ...(password ? { password } : {}), news: {}, varScreener: {}, optionsIv: {}, apyx: {}, capYt: {}, tokenRegime: {}, exdivArb: {}, ...(config.varLighter === false || dexSocketPath === undefined ? {} : { dexSocketPath }) });
 }
 
 if (import.meta.main) main().catch(error => { process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`); process.exitCode = 1; });

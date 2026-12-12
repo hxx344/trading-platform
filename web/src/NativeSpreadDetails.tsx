@@ -84,7 +84,7 @@ function DepthTable({ leg, base }: { leg: NativeLegDetail; base: string }) {
         </div>
         <small className="muted">中间价 {formatPriceText(leg.indicative.mid)} · 买卖点差 {formatBpsAbs(leg.indicative.spreadBps)} · 标记价 {formatPriceText(leg.indicative.markPrice)}</small>
         {leg.indicative.qtyLimits ? <small className="muted">单笔可交易范围：{leg.indicative.qtyLimits.minQuantity} ~ {leg.indicative.qtyLimits.maxQuantity} {base}（步长 {leg.indicative.qtyLimits.quantityStep}）</small> : null}
-      </div> : leg.authRequired ? <p className="ns-note muted">未登录 Var 会话，当前仅显示公开三档报价；在上方“Variational 交易会话”保存 vr-token 后可按目标数量向 OLP 实时认证询价。</p> : null}
+      </div> : leg.authRequired ? <p className="ns-note muted">未登录 Var 会话，当前仅显示公开三档报价；<a href="#/native-accounts/variational">前往「交易账户」配置 Variational 会话</a>后可按目标数量向 OLP 实时认证询价。</p> : null}
       {leg.olpTiers && leg.olpTiers.length > 0 ? <div className="table-wrap"><table className="data ns-mini-table">
         <thead><tr><th>档位</th><th className="num">买一 (USDC)</th><th className="num">卖一 (USDC)</th><th className="num">中间价</th><th className="num">点差</th></tr></thead>
         <tbody>{leg.olpTiers.map(tier => <tr key={tier.tier}>

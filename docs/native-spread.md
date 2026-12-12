@@ -234,3 +234,33 @@ Var 仅在备用规格的询价回显、数量、价格和数量限制均通过�
 - **业务接线与回滚**：`src/native-spread/{details,funding,module-http,module}.ts`、`src/service/{main,rollback-rules,rollback-preview}.ts`。
 - **前端与替身**：`web/src/{native-venue-account,NativeVenueAccount,native-hyperliquid,NativeHyperliquidAccount,native-spread-form,NativeSpreadPage}.ts(x)`、`scripts/dev-var-screener.ts`。
 - **测试与文档**：`test/live-{gate,lighter,hyperliquid}.test.ts`、`test/native-spread-{venues,hyperliquid}.test.ts`、`test/rollback-preview.test.ts`、`web/test/native-*.test.mjs`、`scripts/test.ts`、`docs/{native-spread,update,live-results}.md`、`README.md`。
+
+## 独立「交易账户」模块与 OKX 页面账户配置（`v0.269.0`，R3）
+
+把原本堆在原生跨所页顶部的 8 张账户配置卡片独立收拢为侧栏「交易中心 → 交易账户」（`#/native-accounts`）模块，并新增 **OKX 下单账户**页面录入；原生跨所页顶部精简为已绑定账户概览条与「管理交易账户」快捷入口。
+
+### 用户可见行为
+
+- **独立「交易账户」模块（`#/native-accounts`、可选聚焦 `#/native-accounts/<venue>`）**：
+  - 归属左侧导航「交易中心」工作区，排在「原生跨所套利」之后，始终可见（首次未配置任何账户时也能直接进入配置）。
+  - 统一展示全部 11 个原生跨所场所，分为「CEX 执行账户」（Binance、Bybit、OKX）与「外部永续与链上场所」（Variational、Hyperliquid、Aster、Bitget、Gate、Lighter、Lighter RH、Hyperliquid XYZ）两组。
+  - **OKX 页面账户**：未由 `config.json` 的 `oil` 静态托管时，可在页面填写 API Key、Secret、Passphrase 与保证金模式（全仓 `cross` 默认 / 逐仓 `isolated`）；保存前向 OKX `/api/v5/account/config` 实时核验 UID、权限（仅允许读取与交易，拒绝提现权限）、账户模式（`acctLv` 为 2 或 3，`posMode` 为单向或双向）与 IP 白名单，通过后以 `0600` 权限原子写入 `<data>/okx-account.json` 并立即注册到执行器，无需重启服务。
+  - **静态 CEX 托管保护**：若 `config.json` 的 `oil` 已配置 OKX（含 `oil` 在 `disabledModules` 中暂时关闭的情况），OKX 卡片显示为只读托管状态（展示掩码 UID、保证金模式与所属模块），页面与 `POST /api/native-spread/okx-account` / `/remove` 返回 `409 okx_managed_by_oil`，避免与原油、海力士、金油共用账户冲突。Binance 与 Bybit 展示当前工作台导入/执行配置的只读托管状态，未绑定时提供直达 `#/settings` 的入口。
+  - **原生跨所页精简**：`#/native-spread` 顶部移除 8 张厚重配置卡片和 8 路常驻 10 秒轮询，改为简洁的已绑定场所状态条与「管理交易账户」跳转按钮；下单面板选中未绑定场所时提示并直达 `#/native-accounts/<venue>` 自动展开对应卡片。
+
+### 影响面
+
+- **凭据与鉴权**：新增服务端私有文件 `<data>/okx-account.json`（`0600`、原子改名写盘、基于 `createVenueAccountStore` 每次读写前执行 L207 文件身份核对，删文件即吊销）；`apiSecret` 与 `passphrase` 仅存磁盘与内存签名路径，不进入接口视图、日志、错误文案或前端包；`/api/native-spread/okx-account` 写与删接口严格要求登录会话与 `x-pa-executor` 头，只读令牌一律 `403`；新增只读接口 `GET /api/native-spread/cex-accounts` 仅返回 Binance/Bybit/OKX 的掩码 UID 与托管状态。
+- **执行器与唯一写者**：不修改 SQLite 表结构；仅在 `!okxManagedByOil` 时挂载动态 `okxConnector`（避免与 `oil.connectors` 触发 `duplicate_connector`），并为 `createOkxConnector` 增加可选 `available?: () => boolean` 钩子以在删文件后立即停用；若存在 `marketClient`，动态 `okxConnector` 同样复用 `useMarketBooks`；`syncNativeVenueAccount` 扩展透传 `accountMode`（OKX 使用 `'cross' | 'isolated'`，其余场所沿用 `'one-way'`）；`startWired` 默认开启 `enableNativeSpreads: true`，使空库首次在页面保存 OKX 等账户后免重启即用。
+- **不改变既有交易路径**：`oil`、`hynix`、`goldoil` 与已有 8 所下单、查单、撤单及原有 `/api/native-spread/*-account` 接口路径不变。
+
+### 失败与回滚
+
+- **失败行为**：OKX 明确拒绝（密钥/签名/口令无效、权限不符、未绑 IP、账户级别或持仓模式不符）返回 400/422 不落盘；网络超时、5xx 或 429 返回 503「暂时无法核实」不落盘；切换保证金模式、换 Key 或移除时若执行器 `locks` 存在未结束任务锁，返回 `409 account_busy`；已由 `config.oil` 托管时写/删返回 `409 okx_managed_by_oil`。
+- **回滚到 `v0.268.0`**：旧版不读取 `okx-account.json`，若未在 `config.oil` 中配置 OKX 则无 OKX 连接器。回退前先停止所有含 OKX 的原生自动规则，在任务进度与 OKX 上核实并结清在途单和两腿持仓，在「交易账户」页移除页面配置的 OKX 账户（通过工作台导入/原油配置托管的 OKX 账户不受影响，无需移除），再切回 `v0.268.0` 并保留数据目录。`src/service/rollback-rules.ts` 新增 `native-okx-account` 阻断规则：仅当 `okx-account.json` 存在或非 `oil` 托管下 `accounts` 表仍有 OKX 账户行时阻断，不误拦 `config.oil` 托管用户。
+
+### 待改与新增文件清单
+
+- **后端**：`src/live/okx-account.ts`（新增）、`src/live/okx.ts`、`src/native-spread/{module-http,module}.ts`、`src/service/{main,rollback-rules,rollback-preview}.ts`。
+- **前端与替身**：`web/src/NativeAccountsPage.tsx`（新增）、`web/src/{native-venue-account,NativeVenueAccount,NativeSpreadPage,route-parse,workspace-nav,App,styles}.ts(x|css)`、`scripts/dev-var-screener.ts`。
+- **测试与文档**：`test/live-okx-account.test.ts`（新增）、`test/{native-spread-venues,workspace-nav,rollback-preview}.test.ts`、`web/test/native-venue-account.test.mjs`、`scripts/test.ts`、`docs/{native-spread,frontend}.md`、`README.md`。

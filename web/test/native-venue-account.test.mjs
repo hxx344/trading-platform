@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { NATIVE_ACCOUNT_VENUES, VENUE_ACCOUNT_SPECS, parseVenueAccountView, venueAccountSummary } from '../src/native-venue-account.ts';
+import { NATIVE_ACCOUNT_VENUES, VENUE_ACCOUNT_SPECS, parseCexAccountsView, parseVenueAccountView, venueAccountSummary } from '../src/native-venue-account.ts';
 
 const USER = `0x${'Ab'.repeat(20)}`, SIGNER = `0x${'cd'.repeat(20)}`, KEY = '11'.repeat(32);
 const asterReady = { available: true, configured: true, status: 'ready', userMasked: '0xabab…abab', signerMasked: '0xcdcd…cdcd', savedAt: 1_796_700_000_000, credentialVersion: 2, error: '' };
 
 test('Aster / Bitget 账户视图：只认打码标识与已知状态，读不懂就报错而不是猜', () => {
   assert.deepEqual(parseVenueAccountView('aster')(asterReady), {
-    available: true, configured: true, status: 'ready',
+    available: true, configured: true, status: 'ready', managed: false, oilDisabled: false, accountMode: null,
     masked: [{ label: '交易账户', value: '0xabab…abab' }, { label: 'API 钱包', value: '0xcdcd…cdcd' }],
     savedAt: new Date(1_796_700_000_000).toISOString(), validUntil: null, signerProblem: null, warnings: [], error: '', accountSync: null,
   });
@@ -101,4 +101,46 @@ test('Gate / Lighter / Lighter RH / Hyperliquid XYZ 账户视图与表单校验'
   assert.deepEqual(VENUE_ACCOUNT_SPECS['hl-xyz'].build({ address: USER, master: SIGNER, privateKey: KEY }), { ok: true, body: { address: USER, master: SIGNER, privateKey: KEY } });
   assert.equal(VENUE_ACCOUNT_SPECS['hl-xyz'].build({ address: USER, master: USER.toLowerCase(), privateKey: KEY }).ok, false);
   assert.equal(VENUE_ACCOUNT_SPECS['hl-xyz'].build({ address: USER, master: '0x12', privateKey: KEY }).ok, false);
+});
+
+test('OKX 账户视图、托管只读态、表单校验与主 CEX 托管视图', () => {
+  const okxView = parseVenueAccountView('okx')({
+    available: true, configured: true, status: 'ready', managed: false,
+    userIdMasked: '2026…8888', apiKeyMasked: 'okx1…9999', accountMode: 'isolated',
+    apiSecret: 'super-secret', passphrase: 'My Pass 2026', savedAt: '2026-12-12T00:00:00.000Z',
+  });
+  assert.equal(okxView.managed, false);
+  assert.equal(okxView.accountMode, 'isolated');
+  assert.deepEqual(okxView.masked, [
+    { label: '账户 UID', value: '2026…8888' },
+    { label: 'API Key', value: 'okx1…9999' },
+    { label: '保证金模式', value: '逐仓（isolated）' },
+  ]);
+  assert.equal(JSON.stringify(okxView).includes('super-secret') || JSON.stringify(okxView).includes('My Pass 2026'), false);
+  assert.equal(venueAccountSummary('okx', okxView, false), '已配置 · 账户 UID 2026…8888 · 模式 逐仓（isolated）');
+
+  const managedView = parseVenueAccountView('okx')({
+    available: true, configured: true, status: 'ready', managed: true, oilDisabled: false,
+    userIdMasked: '2026…8888', accountMode: 'cross',
+  });
+  assert.equal(managedView.managed, true);
+  assert.match(venueAccountSummary('okx', managedView, false), /已由执行配置托管/);
+
+  const build = VENUE_ACCOUNT_SPECS.okx.build;
+  assert.deepEqual(build({ apiKey: ' okx_key ', apiSecret: ' okx_sec ', passphrase: 'My Pass 2026', accountMode: 'isolated' }), {
+    ok: true, body: { apiKey: 'okx_key', apiSecret: 'okx_sec', passphrase: 'My Pass 2026', accountMode: 'isolated' },
+  });
+  assert.equal(build({ apiKey: 'okx_key', apiSecret: 'okx_sec', passphrase: 'short', accountMode: 'cross' }).ok, false);
+  assert.equal(build({ apiKey: 'okx_key', apiSecret: 'okx_sec', passphrase: ' leadspace1', accountMode: 'cross' }).ok, false);
+  assert.equal(build({ apiKey: 'okx_key', apiSecret: 'okx_sec', passphrase: 'My Pass 2026', accountMode: 'hedge' }).ok, false);
+
+  const cex = parseCexAccountsView({
+    binance: { venue: 'binance', managedByOil: true, oilDisabled: false, active: true, accountIdMasked: 'bn12…7890', accountMode: 'standard' },
+    bybit: { venue: 'bybit', managedByOil: false, oilDisabled: false, active: false, accountIdMasked: null, accountMode: null },
+    okx: { venue: 'okx', managedByOil: false, oilDisabled: false, active: true, accountIdMasked: '2026…8888', accountMode: 'cross' },
+  });
+  assert.equal(cex.binance.managedByOil, true);
+  assert.equal(cex.binance.accountIdMasked, 'bn12…7890');
+  assert.equal(cex.bybit.managedByOil, false);
+  assert.throws(() => parseCexAccountsView({}), /状态无法识别/);
 });

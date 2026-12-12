@@ -49,6 +49,8 @@
 | 交易中心 | 原油 | `#/oil` | 服务已接入原油执行 | 《原油页样式》《原油自动规则区块》《原油盈亏与资金费》，页面内容见 [oil.md](oil.md) 第 3 节 |
 | 交易中心 | 海力士 | `#/hynix` | 同原油，两者共用执行账户 | 《海力士页》，页面内容见 [hynix.md](hynix.md) 第 3 节 |
 | 交易中心 | 金油 | `#/goldoil` | 同原油，三者共用执行账户 | 《金油页（G1，v0.74.0）》，页面内容见 [goldoil.md](goldoil.md) 第 3 节 |
+| 交易中心 | 原生跨所套利 | `#/native-spread` | 总是显示（或服务已接入原生跨所） | 《原生跨所套利：页面重排为交易工作区》《交易账户独立模块与原生跨所页精简》，做法见 [native-spread.md](native-spread.md) |
+| 交易中心 | 交易账户 | `#/native-accounts`（聚焦单所 `#/native-accounts/<venue>`） | 总是显示 | 《交易账户独立模块与原生跨所页精简（`#/native-accounts`，v0.269.0，R3，回滚版本 v0.268.0）》 |
 | 交易中心 | 除息套利 | `#/exdiv-arb`，子页 `#/exdiv-arb/desk`、`#/exdiv-arb/positions`、`#/exdiv-arb/settings` | 总是显示（常驻只读监控，实盘需显式切换并录入/复用账户） | 《除息套利页（`#/exdiv-arb`，R3，回滚版本 v0.255.0）》，内容见 [exdiv-arb.md](exdiv-arb.md) |
 | 交易中心 | DEX 价差（原 Var/Lighter 价差） | `#/varlighter`，子页 `#/varlighter/ready`（实盘）、`#/varlighter/settings`（设置）、`#/varlighter/arb`（自适应套利）、`#/varlighter/maker`（预测挂单）、`#/varlighter/order-bench`（下单测速）、`#/varlighter/accounts`（资产，v0.249.0）；v0.237.0 起其余旧子页地址回到总览 | 服务开启了该模块（默认开启，`"varLighter": false` 关闭） | 《DEX 价差页》（以最上面三条「v0.249.0 资产」「v0.238.0 恢复」「v0.237.0 精简」为准，下面各条是历史做法），内容见 [varlighter.md](varlighter.md) 第 10 节、[dexspread.md](dexspread.md) 第 10–49 节 |
 | 交易中心 | CEX 接针（`v0.259.0` 替换原 Aster 接针；`v0.261.0` 默认免 API 观察模式） | `#/cex-wick`，子页 `#/cex-wick/universe`（选币与挂单网）、`#/cex-wick/settings`（参数与风控）、`#/cex-wick/history`（历史与录制）；原 `#/aster-wick` 回落运行状态 | 总是显示（未配置账户时默认进入免 API 观察模式，可随时在页面接入实盘账户；仅凭据损坏或存在未结清实盘账本时展示接入/恢复向导） | 《CEX 接针页（`#/cex-wick`，v0.259.0，R3，回滚版本 v0.258.2）》 |
@@ -1392,3 +1394,12 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
   - **区域三（单币四维详情与三联同步叠图复盘）**：顶部 6 阶段结论与支持/冲突/中性人话证据列表 + 阶段切换时间线；三联同步 `SvgPlot`（共享 `HoverStore`：上层价格+阶段背景色带+大额充所/提币锚点、中层同集合或分所按币 OI、下层多所 8h 资金费率+0% 虚线）；2×2 四维明细卡片含地址手动打标签（写后即时重算 CEX 净流入并剔除内部归集）与真/假解锁日历区分；
   - **区域四（飞书监控告警折叠面板）**：4 类告警开关与门槛、关注目标阶段多选、`expectedRevision` 乐观锁（409 冲突载入最新）、测试卡片直发（60s 冷却）与近 100 条触发历史。
 - **本地预览、验证与回滚**：离线替身 `pnpm build:web; node scripts/dev-token-regime.ts [--port 4743]`；无 DOM 表单与叠图投影单测在 `web/test/token-regime-form.test.mjs`，真实无头 Chrome 双视口验收在 `web/browser/token-regime.test.mjs`（覆盖 `1280×800` 与 `390×844`）。**回滚**：`sudo bash install.sh --version v0.266.0`（独立库 `token-regime.sqlite` 留存磁盘无害）。
+
+## 交易账户独立模块与原生跨所页精简（`#/native-accounts`，v0.269.0，R3，回滚版本 v0.268.0）
+
+- **对照与定位**：工作台无同功能页面；在左侧栏「交易中心」工作区「原生跨所套利」之后新增独立入口「交易账户」（`#/native-accounts`，支持 `#/native-accounts/<venue>` 自动定位并展开对应场所卡片），始终显示。沿用 `.trading-page`、`.trading-panel`、`.ns-var-panel`、`NativeAccountCard`、`VariationalSessionForm`、`HyperliquidAccountForm` 与 `tokens.css` 设计令牌，补充样式收敛在 `web/src/styles.css` 末尾，零内联 `style=`、零 `<script>`。
+- **页面结构（`web/src/NativeAccountsPage.tsx` / `web/src/NativeVenueAccount.tsx` / `web/src/native-venue-account.ts`）**：
+  - 顶部概览与刷新按钮，按「CEX 执行账户（Binance、Bybit、OKX）」与「外部永续与链上场所（Variational、Hyperliquid、Aster、Bitget、Gate、Lighter、Lighter RH、Hyperliquid XYZ）」两组收纳全部 11 个场所；
+  - `NativeAccountCard` 扩展支持 `select` 下拉字段（用于 OKX 保证金模式 `cross` 全仓 / `isolated` 逐仓）以及静态托管只读态（OKX 已被 `config.oil` 托管时禁用录入与移除并展示掩码 UID 与模式）；Binance 与 Bybit 展示当前工作台导入托管状态与直达 `#/settings` 入口；
+  - `web/src/NativeSpreadPage.tsx` 顶部移除 8 张配置卡片与 8 路 10 秒轮询，改为精简的已绑定场所概览条 + 「管理交易账户」按钮；下单面板选中未绑定场所时直达 `#/native-accounts/<venue>`。
+- **本地预览与回滚**：离线替身 `pnpm build:web; node scripts/dev-var-screener.ts [--port 4735]`（覆盖 `#/native-accounts`、OKX 保存/移除/托管只读态与 `#/native-spread` 跳转）。**回滚**：`sudo bash install.sh --version v0.268.0`（若页面配置过 OKX 账户，先停止相关规则、结清持仓并在页面移除 OKX 账户）。

@@ -254,7 +254,7 @@ test('回退规则表：README 行与规则双向对应，id 唯一、版本已�
   assert.ok(ROLLBACK_RULES.every(rule => !newer(rule.before, ROLLBACK_KNOWN_RELEASES_THROUGH)));
   // Rules past the review mark are only the ones registered ahead with their own change (the ASTER pairs' removal); the
   // range between stays an unreviewed item until it is reviewed one by one.
-  assert.deepEqual(ROLLBACK_RULES.filter(rule => newer(rule.before, ROLLBACK_RULES_REVIEWED_THROUGH)).map(rule => rule.id), ['native-gate', 'native-lighter', 'native-rh-lighter', 'native-hl-xyz', 'cex-wick-config', 'cex-wick-page', 'retired-pairs-accounts', 'retired-pairs-empty-config']);
+  assert.deepEqual(ROLLBACK_RULES.filter(rule => newer(rule.before, ROLLBACK_RULES_REVIEWED_THROUGH)).map(rule => rule.id), ['native-okx-account', 'native-gate', 'native-lighter', 'native-rh-lighter', 'native-hl-xyz', 'cex-wick-config', 'cex-wick-page', 'retired-pairs-accounts', 'retired-pairs-empty-config']);
 });
 
 test('回退预览：v0.205.0 回到 v0.204.0 时仍有 Hyperliquid 账户文件即阻断', () => {
@@ -324,6 +324,26 @@ test('回退预览：v0.268.0 回到 v0.267.1 时仍有 Gate / Lighter / Lighter
   assert.equal(item(onlyGate, 'native-lighter').verdict, 'compatible');
   assert.equal(item(onlyGate, 'native-rh-lighter').verdict, 'compatible');
   assert.equal(item(onlyGate, 'native-hl-xyz').verdict, 'compatible');
+});
+
+test('回退预览：v0.269.0 回到 v0.268.0 时仅页面 OKX 账户阻断，oil 静态托管 OKX 放行兼容', () => {
+  const kept = item(report('v0.269.0', 'v0.268.0', facts({ dataFiles: { ...emptyFiles(), 'okx-account.json': true } })), 'native-okx-account');
+  assert.equal(kept.verdict, 'blocking');
+  assert.ok(kept.steps.some(step => step.includes('移除页面配置的 OKX 账户')));
+  assert.equal(item(report('v0.269.0', 'v0.268.0'), 'native-okx-account').verdict, 'compatible');
+  assert.equal(item(report('v0.269.0', 'v0.268.0', facts({ okxPageRegistered: true })), 'native-okx-account').verdict, 'blocking');
+  assert.equal(item(report('v0.269.0', 'v0.268.0', facts({ dataFiles: null, okxPageRegistered: true })), 'native-okx-account').verdict, 'blocking');
+  assert.equal(item(report('v0.269.0', 'v0.268.0', facts({ okxPageRegistered: null })), 'native-okx-account').verdict, 'unknown');
+  assert.equal(item(report('v0.269.0', 'v0.268.0', facts({ nativeConfigured: true, okxPageRegistered: false })), 'native-okx-account').verdict, 'compatible');
+  // oil 已静态托管 OKX 且无 okx-account.json 时不误拦；即使磁盘留有已忽略的 okx-account.json 也不误阻断。
+  assert.equal(item(report('v0.269.0', 'v0.268.0', facts({ nativeConfigured: true, config: { oil: { accounts: [{ venue: 'okx' }] } } })), 'native-okx-account').verdict, 'compatible');
+  assert.equal(item(report('v0.269.0', 'v0.268.0', facts({
+    nativeConfigured: true,
+    okxPageRegistered: false,
+    dataFiles: { ...emptyFiles(), 'okx-account.json': true },
+    config: { oil: { accounts: [{ venue: 'okx' }] } },
+  })), 'native-okx-account').verdict, 'compatible');
+  assert.equal(report('v0.268.0', 'v0.267.1').items.some(row => row.id === 'native-okx-account'), false);
 });
 
 test('回退预览：v0.209.0 回到 v0.208.0 时仍有 MEV 配置或页面热钱包即阻断', () => {

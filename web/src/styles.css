@@ -474,7 +474,13 @@ span.news-coin{cursor:default}
 .oil-page .variational-session-stack{display:grid;gap:10px}
 .oil-page .variational-session-field{display:grid;gap:5px}
 .oil-page .variational-session-field label{font-size:12px;color:var(--text-secondary)}
-.oil-page .variational-session-field input{width:100%;height:38px;padding:6px 10px;border:1px solid var(--surface-5);border-radius:var(--radius-sm);background:var(--surface-2);color:var(--text-primary);min-width:0}
+.oil-page .variational-session-field input,.oil-page .variational-session-field select{width:100%;height:38px;padding:6px 10px;border:1px solid var(--surface-5);border-radius:var(--radius-sm);background:var(--surface-2);color:var(--text-primary);min-width:0}
+.oil-page .ns-accounts-overview{padding:14px 16px}
+.oil-page .ns-accounts-badges{display:flex;flex-wrap:wrap;gap:6px;max-width:560px}
+.oil-page .ns-accounts-group{display:grid;gap:10px}
+.oil-page .ns-accounts-group-head{display:grid;gap:4px;padding:4px 2px 0}
+.oil-page .ns-accounts-group-head h2{font-size:15px;color:var(--text-primary)}
+.oil-page .ns-accounts-group-head p{font-size:12px;line-height:1.5}
 .oil-page .variational-session-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 .oil-page .variational-session-actions button[type="submit"]{min-height:34px;padding:6px 14px;border:1px solid var(--accent);border-radius:var(--radius-sm);background:var(--accent);color:var(--primary-foreground);font-weight:600;font-size:12px}
 .oil-page .variational-session-actions .variational-session-reload{min-height:34px;padding:6px 12px;border:1px solid var(--surface-5);border-radius:var(--radius-sm);background:var(--surface-3);color:var(--text-primary);font-size:12px}
@@ -556,7 +562,7 @@ span.news-coin{cursor:default}
 @media(prefers-reduced-motion:reduce){.oil-page .ns-symbol-toggle svg{transition:none}}
 @media(max-width:760px){
   .oil-page .ns-kpi-grid,.oil-page .ns-legs-grid,.oil-page .ns-depth-grid{padding-inline:14px}
-  .oil-page .variational-session-field input{font-size:16px}
+  .oil-page .variational-session-field input,.oil-page .variational-session-field select{font-size:16px}
   .oil-page .variational-session-actions button{flex:1 1 auto}
 }
 

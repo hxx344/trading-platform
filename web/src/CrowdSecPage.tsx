@@ -1,11 +1,11 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Activity, ArrowDownToLine, ListFilter, RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react';
 import type { CrowdSecFirewall, CrowdSecSnapshot, CrowdSecView, DropCounts } from '../../src/service/crowdsec.ts';
 import { Callout, StatePanel } from './StateViews.tsx';
 import { SvgPlot } from './svg-plot.tsx';
 import { useLiveResource } from './use-live-resource.ts';
 
-const ORIGINS = { CAPI: '社区黑名单', crowdsec: '本机检测', cscli: '手动封禁', lists: '订阅列表', other: '其他来源' };
+const ORIGINS = { CAPI: '社区黑名单', crowdsec: '安全引擎', cscli: '手动封禁', lists: '订阅列表', other: '其他来源' };
 const HOUR = 3_600_000;
 const date = (at: number) => new Date(at + 8 * HOUR).toISOString();
 const time = (at: number) => date(at).slice(11, 16);
@@ -45,7 +45,7 @@ function Trend({ firewall, sampledAt }: { firewall: CrowdSecFirewall; sampledAt:
           label={metric === 'packets' ? '每小时丢弃数据包' : '每小时丢弃流量'} yTick={metric === 'packets' ? number : bytes}
           underlay={({ x, y }, rect) => rows.map(row => {
             const value = row[metric], width = rect.width / 32;
-            const height = value === null ? rect.height : Math.max(2, y(0) - y(value));
+            const height = value === null ? rect.height : value === 0 ? 0 : Math.max(2, y(0) - y(value));
             return <rect key={row.time} x={x(row.time) - width / 2} y={y(0) - height} width={width} height={height} rx={2}
               fill={value === null ? 'var(--surface-3)' : 'var(--accent)'} />;
           })}
@@ -59,6 +59,10 @@ function Trend({ firewall, sampledAt }: { firewall: CrowdSecFirewall; sampledAt:
   </section>;
 }
 
+function SshAlerts({ data }: { data: CrowdSecSnapshot }) {
+  return <div><span><ShieldAlert size={16} aria-hidden />全库 SSH 告警</span><strong>{number(data.sshAlerts)}</strong><small>最近 {stamp(data.lastAlert)}</small></div>;
+}
+
 function Firewall({ data, firewall: f, now }: { data: CrowdSecSnapshot; firewall: CrowdSecFirewall; now: number }) {
   const packets = sum(f.hours.map(row => row.packets)), volume = sum(f.hours.map(row => row.bytes));
   const entries = sum(f.sources.map(row => row.active));
@@ -66,7 +70,7 @@ function Firewall({ data, firewall: f, now }: { data: CrowdSecSnapshot; firewall
   const pullLate = f.lastPull === null || now - f.lastPull > 180_000;
   return <>
     <div className="cs-meta cs-times">
-      <span>规则拉取　{stamp(f.lastPull)}</span><span>防火墙上报　{stamp(f.lastReport)}</span>
+      <span>防火墙 #{f.id}</span><span>规则拉取　{stamp(f.lastPull)}</span><span>防火墙上报　{stamp(f.lastReport)}</span>
       <span>统计快照　{stamp(data.sampledAt)}</span>
     </div>
     {pullLate && <Callout tone="warning">最近 3 分钟未确认防火墙拉取规则，请检查 crowdsec-firewall-bouncer 服务。</Callout>}
@@ -76,7 +80,7 @@ function Firewall({ data, firewall: f, now }: { data: CrowdSecSnapshot; firewall
       <div><span><ShieldCheck size={16} aria-hidden />拦截数据包</span><strong>{number(packets)}</strong><small>处理 {number(f.processed.packets)} 包</small></div>
       <div><span><ArrowDownToLine size={16} aria-hidden />拦截流量</span><strong>{bytes(volume)}</strong><small>处理 {bytes(f.processed.bytes)}</small></div>
       <div><span><ListFilter size={16} aria-hidden />封禁条目</span><strong>{number(entries)}</strong><small>各来源最后上报值之和</small></div>
-      <div><span><ShieldAlert size={16} aria-hidden />本机 SSH 告警</span><strong>{number(data.sshAlerts)}</strong><small>最近 {stamp(data.lastAlert)}</small></div>
+      <SshAlerts data={data} />
     </div>
     {f.reports > 0 && <Trend firewall={f} sampledAt={data.sampledAt} />}
     {f.sources.length > 0 && <section className="panel">
@@ -108,13 +112,16 @@ export function CrowdSecPage({ onExpired }: { onExpired: () => void }) {
   const { data, status, error, refresh } = useLiveResource<CrowdSecView>('/api/crowdsec', { intervalMs: 30_000, onExpired });
   const [choice, setChoice] = useState<number>();
   const snapshot = data?.snapshot;
-  const selected = snapshot?.firewalls.find(f => f.id === choice) ?? snapshot?.firewalls[0];
+  const first = snapshot?.firewalls[0]?.id;
+  useEffect(() => { if (first !== undefined) setChoice(previous => previous ?? first); }, [first]);
+  const selected = snapshot?.firewalls.find(f => f.id === (choice ?? first));
   const failed = status === 'offline' || status === 'error' || !!error;
   return <div className="feature-stack cs-page" data-crowdsec>
     <header className="wb-heading"><div>
       <h1>拦截统计</h1><p>CrowdSec · 近 24 小时 · 北京时间</p>
     </div><div className="cs-controls">
-      {snapshot && snapshot.firewalls.length > 1 && <select aria-label="防火墙组件" value={selected?.id} onChange={event => setChoice(Number(event.target.value))}>
+      {snapshot && first !== undefined && (snapshot.firewalls.length > 1 || !selected) && <select aria-label="防火墙组件" value={selected?.id ?? ''} onChange={event => setChoice(Number(event.target.value))}>
+        {!selected && <option value="" disabled>请选择防火墙</option>}
         {snapshot.firewalls.map(f => <option value={f.id} key={f.id}>防火墙 #{f.id}</option>)}
       </select>}
       <button type="button" className="button secondary" disabled={status === 'loading'} onClick={() => void refresh()}>
@@ -127,7 +134,11 @@ export function CrowdSecPage({ onExpired }: { onExpired: () => void }) {
     {data?.state === 'error' && <StatePanel kind="error" title="统计快照不可用" detail="请核对采集服务状态、文件权限与版本。" />}
     {data?.state === 'stale' && <Callout tone="warning">采集已超过 3 分钟未更新，保留上次快照。请检查 trading-platform-crowdsec.timer。</Callout>}
     {data && snapshot && (selected ? <Firewall data={snapshot} firewall={selected} now={data.now} />
-      : <StatePanel kind="empty" title="未发现已注册的防火墙组件" detail="请确认本机 CrowdSec Firewall Bouncer 已连接。" />)}
-    <p className="muted">页面每 30 秒刷新，平台每分钟采集一次。防火墙通常每 15 分钟上报，统计只覆盖已收到的记录。</p>
+      : <>
+        {first !== undefined ? <Callout tone="warning">防火墙 #{choice} 已不在列表中，请重新选择。</Callout>
+          : <StatePanel kind="empty" title="未发现已注册的防火墙组件" detail="请确认 CrowdSec Firewall Bouncer 已连接。" />}
+        <div className="cs-summary"><SshAlerts data={snapshot} /></div>
+      </>)}
+    <p className="muted">SSH 告警汇总此 CrowdSec 数据库中所有主机的记录，独立于防火墙选择。页面每 30 秒刷新，平台每分钟采集一次。防火墙通常每 15 分钟上报，统计只覆盖已收到的记录。</p>
   </div>;
 }

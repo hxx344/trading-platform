@@ -528,6 +528,12 @@ fetch() { # url target
 changes=()
 skipped=()
 
+observer_dir=/run/trading-platform-crowdsec
+observer_overlap=0
+owned_observer_unit() {
+  [[ -f "$1" && ! -L "$1" && $(stat -c '%u %a %h' -- "$1") == '0 644 1' ]] &&
+    grep -Fxq '# Managed by trading-platform: CrowdSec observer v1' "$1"
+}
 # systemd may adjust the state directory's ownership at startup. Reserve its path
 # before provisioning another component's directory or a root helper handoff.
 [[ ! -L "$MARKET_STATE" ]] || fail '行情状态目录不能是符号链接。'
@@ -536,6 +542,13 @@ skipped=()
 market_state_path=$(realpath -m -- "$MARKET_STATE") || fail '无法核对行情状态目录。'
 for component_dir in "$APP_DIR" "$CONF_DIR" "$DATA_DIR" "$IMPORT_DIR" "$UPDATE_DIR" "$DEX_STATE" "$DEX_CONF_DIR" "$UNIT_DIR"; do
   component_path=$(realpath -m -- "$component_dir") || fail '无法核对服务目录。'
+  if [[ "$component_path" == "$observer_dir" || "$component_path" == "$observer_dir/"* ||
+        "$observer_dir" == "${component_path%/}/"* ]]; then
+    # An older site's overrides take precedence. Conversely never reassign a live
+    # RuntimeDirectory to another service or handoff, even before the first sample.
+    if owned_observer_unit "$UNIT_DIR/$SERVICE-crowdsec.service"; then fail '服务目录与已启用的拦截统计目录重叠，已保留原目录。'; fi
+    observer_overlap=1
+  fi
   if [[ "$component_path" == "$market_state_path" || "$component_path" == "$market_state_path/"* ||
         "$market_state_path" == "${component_path%/}/"* ]]; then fail '行情状态目录须与其他服务目录隔离。'; fi
 done
@@ -1908,18 +1921,40 @@ fi
 # Point at current like the import helper, so even an old installer cannot run a stale collector.
 reconcile_crowdsec() {
   [[ "$TEST_MODE" != 1 ]] || return 0
-  local target=$1 observer="$SERVICE-crowdsec" unit modified=0
+  local target=$1 observer="$SERVICE-crowdsec" unit modified=0 fragment snapshot="$observer_dir/stats.json"
+  if ((observer_overlap)); then skipped+=('拦截统计（目录已由其他组件使用）'); return 0; fi
+  if [[ ! -e "$UNIT_DIR/$observer.timer" && ! -e "$UNIT_DIR/$observer.service" &&
+        ( ! -f /var/lib/crowdsec/data/crowdsec.db || ! -f "$target/src/service/crowdsec-collector.ts" ) ]]; then
+    skipped+=('拦截统计（未检测到默认库或版本不支持）')
+    return 0
+  fi
+  for unit in "$observer.service" "$observer.timer"; do
+    fragment=$(systemctl show -p FragmentPath --value "$unit" 2>/dev/null || true)
+    if [[ ( -n "$fragment" && "$fragment" != "$UNIT_DIR/$unit" ) ]] ||
+        { [[ -e "$UNIT_DIR/$unit" || -L "$UNIT_DIR/$unit" ]] && ! owned_observer_unit "$UNIT_DIR/$unit"; }; then
+      skipped+=("拦截统计（保留已有同名单元 $unit）")
+      return 0
+    fi
+  done
+  if [[ -e "$observer_dir" || -L "$observer_dir" ]]; then
+    if ! owned_observer_unit "$UNIT_DIR/$observer.service" ||
+        [[ ! -d "$observer_dir" || -L "$observer_dir" || $(stat -c '%u:%G %a' -- "$observer_dir") != "0:$SERVICE_USER 750" ]]; then
+      skipped+=('拦截统计（保留已有同名目录）')
+      return 0
+    fi
+  fi
   if [[ ! -f /var/lib/crowdsec/data/crowdsec.db || ! -f "$target/src/service/crowdsec-collector.ts" ]]; then
-    if [[ -e "$UNIT_DIR/$observer.timer" || -e "$UNIT_DIR/$observer.service" ]]; then
-      if [[ -e "$UNIT_DIR/$observer.timer" ]]; then steady systemctl disable --now --quiet "$observer.timer" || return 1; fi
-      if [[ -e "$UNIT_DIR/$observer.service" ]]; then
-        steady systemctl stop "$observer.service" || return 1
-        steady systemctl clean --what=runtime "$observer.service" || return 1
+    if [[ -e "$UNIT_DIR/$observer.timer" ]]; then steady systemctl disable --now --quiet "$observer.timer" || return 1; fi
+    if [[ -e "$UNIT_DIR/$observer.service" ]]; then
+      steady systemctl stop "$observer.service" || return 1
+      if [[ -f "$snapshot" && ! -L "$snapshot" && $(stat -c '%u:%G %a %h' -- "$snapshot") == "0:$SERVICE_USER 640 1" ]]; then
+        rm -f -- "$snapshot" || return 1
       fi
-      rm -f -- "$UNIT_DIR/$observer.timer" "$UNIT_DIR/$observer.service" || return 1
-      steady systemctl daemon-reload || return 1
-      changes+=('已撤下拦截统计采集')
-    else skipped+=('拦截统计（未检测到默认库或版本不支持）'); fi
+      if [[ -d "$observer_dir" ]]; then rmdir --ignore-fail-on-non-empty -- "$observer_dir" || return 1; fi
+    fi
+    rm -f -- "$UNIT_DIR/$observer.timer" "$UNIT_DIR/$observer.service" || return 1
+    steady systemctl daemon-reload || return 1
+    changes+=('已撤下拦截统计采集')
     return 0
   fi
   for unit in "$observer.service" "$observer.timer"; do

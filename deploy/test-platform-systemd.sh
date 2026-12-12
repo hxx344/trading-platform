@@ -967,25 +967,57 @@ assert_page v0.63.0
 mkdir -m 700 /var/lib/crowdsec
 touch "$fixture/created-crowdsec"
 mkdir /var/lib/crowdsec/data
-node --input-type=module <<'JS'
+observer_dir=/run/trading-platform-crowdsec
+db_path=/var/lib/crowdsec/data/crowdsec.db
+touch "$db_path"
+# Existing custom handoffs, other units and unowned files must survive a platform upgrade.
+TP_UPDATE_DIR="$observer_dir" install_release 8
+[[ $(stat -c '%U:%G %a' "$observer_dir") == "root:$control 770" && ! -e "$unitdir/$service-crowdsec.timer" ]]
+touch "$observer_dir/unrelated"
+install_release 8
+[[ -f "$observer_dir/unrelated" && $(stat -c '%U:%G %a' "$observer_dir") == "root:$control 770" && ! -e "$unitdir/$service-crowdsec.service" ]]
+rm "$observer_dir/unrelated"
+rmdir "$observer_dir"
+echo '# unrelated' >"$unitdir/$service-crowdsec.service"
+install_release 8
+[[ $(cat "$unitdir/$service-crowdsec.service") == '# unrelated' && ! -e "$unitdir/$service-crowdsec.timer" ]]
+rm "$unitdir/$service-crowdsec.service"
+systemctl daemon-reload
+# Keep an uncheckpointed write in the actual WAL until the timer reads it.
+node --input-type=module - "$fixture" <<'JS' &
+import { existsSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as delay } from 'node:timers/promises';
 const db = new DatabaseSync('/var/lib/crowdsec/data/crowdsec.db');
-db.exec(`CREATE TABLE bouncers(id INTEGER, name TEXT, type TEXT, revoked INTEGER, last_pull TEXT);
- INSERT INTO bouncers VALUES (1,'fixture-private','crowdsec-firewall-bouncer',0,datetime('now'));
+db.exec(`PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+ CREATE TABLE bouncers(id INTEGER, name TEXT, type TEXT, revoked INTEGER, last_pull TEXT, created_at TEXT);
+ INSERT INTO bouncers VALUES (1,'fixture-private','crowdsec-firewall-bouncer',0,datetime('now'),datetime('now','-1 hour'));
  CREATE TABLE metrics(generated_by TEXT, generated_type TEXT, received_at TEXT, payload TEXT);
  CREATE TABLE alerts(scenario TEXT, simulated INTEGER, created_at TEXT);`);
 db.prepare("INSERT INTO metrics VALUES ('fixture-private','RC',datetime('now'),?)").run(JSON.stringify({
+  type: 'crowdsec-firewall-bouncer',
   metrics: [{ meta: { utc_now_timestamp: Math.floor(Date.now()/1000) },
     items: [{ name:'dropped', unit:'packet', value:42, labels:{origin:'crowdsec',ip_type:'ipv4'} }] }]
 }));
+const dir = process.argv[2];
+writeFileSync(dir + '/wal-ready', '');
+const deadline = Date.now() + 90000;
+while (existsSync(dir) && !existsSync(dir + '/wal-done') && Date.now() < deadline) await delay(100);
 db.close();
 JS
+wal_pid=$!
+for ((i=0; i<50; i++)); do [[ ! -e "$fixture/wal-ready" ]] || break; sleep 0.1; done
+[[ -s "$db_path-wal" && -e "$fixture/wal-ready" ]]
 install_release 8
 login
 assert_page v99.1.8
 systemctl is-active --quiet "$service-crowdsec.timer"
-systemctl start "$service-crowdsec.service" || { journalctl -u "$service-crowdsec.service" --no-pager -n 20; exit 1; }
-snapshot=/run/trading-platform-crowdsec/stats.json
+snapshot="$observer_dir/stats.json"
+for ((i=0; i<150; i++)); do [[ ! -e "$snapshot" ]] || break; sleep 0.1; done
+grep -Fq '"packets":42' "$snapshot" || { journalctl -u "$service-crowdsec.service" --no-pager -n 20; exit 1; }
+[[ -s "$db_path-wal" ]]
+touch "$fixture/wal-done"
+wait "$wal_pid"
 [[ $(stat -c '%U:%G %a' "$snapshot") == "root:$service 640" ]]
 if runuser -u "$service" -- test -w "$snapshot" || runuser -u "$service" -- test -r /var/lib/crowdsec/data/crowdsec.db ||
    runuser -u "$control" -- test -r "$snapshot"; then echo 'CrowdSec isolation failure' >&2; exit 1; fi
@@ -993,7 +1025,9 @@ body=$(curl --noproxy '*' -fsS --max-time 3 -b "$fixture/cookie" "$(url /api/cro
 [[ "$body" == *'"packets":42'* && "$body" != *fixture-private* ]]
 # Reject a linked source, retain the good sample, and report a failed first read without leaking details.
 systemctl stop "$service-crowdsec.timer"
-db_path=/var/lib/crowdsec/data/crowdsec.db
+if TP_UPDATE_DIR="$observer_dir/subdir" install_release 8; then echo 'Observer directory reassigned' >&2; exit 1; fi
+grep -q '与已启用的拦截统计目录重叠' "$fixture/out"
+[[ ! -e "$observer_dir/subdir" ]]
 mv "$db_path" "$db_path.saved"
 ln -s "$db_path.saved" "$db_path"
 if systemctl start "$service-crowdsec.service"; then echo 'Accepted linked CrowdSec database' >&2; exit 1; fi
@@ -1006,9 +1040,13 @@ mv -Tf "$db_path.saved" "$db_path"
 systemctl reset-failed "$service-crowdsec.service"
 systemctl start "$service-crowdsec.service"
 grep -Fq '"packets":42' "$snapshot"
+touch "$observer_dir/unrelated"
 echo 'Roll back to the last two-process release and upgrade to the independent market again'
 bash "$root/deploy/install.sh" --package "$previous" >"$fixture/out" 2>&1
 [[ ! -e "$unitdir/$service-crowdsec.timer" && ! -e "$unitdir/$service-crowdsec.service" && ! -e "$snapshot" ]]
+[[ -f "$observer_dir/unrelated" ]]
+rm "$observer_dir/unrelated"
+rmdir "$observer_dir"
 login
 assert_page v0.66.0
 assert_market_absent

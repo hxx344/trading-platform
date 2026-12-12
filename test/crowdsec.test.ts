@@ -25,8 +25,8 @@ function database(t: TestContext) {
   const db = new DatabaseSync(file);
   t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
   db.exec(`PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
-    CREATE TABLE bouncers(id INTEGER, name TEXT, type TEXT, revoked INTEGER, last_pull DATETIME, api_key TEXT);
-    INSERT INTO bouncers VALUES (1,'private','crowdsec-firewall-bouncer',0,'2026-12-12 11:29:55.123+00:00','secret'),
+    CREATE TABLE bouncers(id INTEGER, name TEXT, type TEXT, revoked INTEGER, last_pull DATETIME, api_key TEXT, created_at DATETIME DEFAULT '2026-12-10 00:00:00+00:00');
+    INSERT INTO bouncers(id,name,type,revoked,last_pull,api_key) VALUES (1,'private','crowdsec-firewall-bouncer',0,'2026-12-12 11:29:55.123+00:00','secret'),
       (2,'revoked','crowdsec-firewall-bouncer',1,NULL,''), (3,'remote','nginx',0,NULL,'');
     CREATE TABLE metrics(generated_by TEXT, generated_type TEXT, received_at DATETIME, payload TEXT);
     CREATE TABLE alerts(scenario TEXT, simulated INTEGER, created_at DATETIME, source_ip TEXT);
@@ -74,10 +74,23 @@ test('拦截统计只读已提交 WAL，按上报时刻去重增量、各 IP 类
 
 test('拦截统计优先显示最近拉取规则的防火墙，不混合多台组件的上报', t => {
   const { read, db, report } = database(t);
-  db.exec("INSERT INTO bouncers VALUES (4,'newer','crowdsec-firewall-bouncer',0,'2026-12-12 11:29:59+00:00','')");
+  db.exec("INSERT INTO bouncers(id,name,type,revoked,last_pull) VALUES (4,'newer','crowdsec-firewall-bouncer',0,'2026-12-12 11:29:59+00:00')");
   report(second, [item('dropped', 'packet', 5)]);
   report(second, [item('dropped', 'packet', 4)], 'newer');
   assert.deepEqual(read().firewalls.map(f => [f.id, f.sources[0]?.packets]), [[4, 4], [1, 5]]);
+});
+
+test('重建同名组件后不继承旧采样、注册前同秒收到的记录或其他类型的上报', t => {
+  const { read, db, report } = database(t);
+  db.exec("UPDATE bouncers SET id=20, created_at='2026-12-12 11:29:30.123456+00:00' WHERE id=1");
+  report(second - 30, [item('dropped', 'packet', 42)]);
+  db.exec("UPDATE metrics SET received_at='2026-12-12 11:29:30.123123+00:00'");
+  report(second - 20, [item('dropped', 'packet', 12)]);
+  db.exec("UPDATE metrics SET payload=json_set(payload,'$.type','other-component') WHERE rowid=2");
+  report(second - 31, [item('dropped', 'packet', 3)]);
+  assert.equal(read().firewalls[0]?.reports, 0);
+  report(second, [item('dropped', 'packet', 25)]);
+  assert.equal(read().firewalls[0]?.sources[0]?.packets, 25);
 });
 
 test('拦截统计首报前无计数，忽略其他组件，拒绝异常或冲突上报', t => {

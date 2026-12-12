@@ -1,3 +1,4 @@
+# Managed by trading-platform: CrowdSec observer v1
 # Reads CrowdSec's root-owned SQLite database. No requests or environment from the platform.
 [Unit]
 Description=统一交易平台 CrowdSec 拦截统计快照

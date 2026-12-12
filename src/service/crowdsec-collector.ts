@@ -7,6 +7,7 @@ import { CROWDSEC_SNAPSHOT, snapshotView, type CrowdSecFirewall, type CrowdSecSn
 import { withDatabasePath } from './workbench-source.ts';
 
 const HOUR = 3600;
+const FIREWALL = 'crowdsec-firewall-bouncer';
 const empty = (): DropCounts => ({ packets: null, bytes: null });
 function add(current: number | null, increment: number) {
   const result = (current ?? 0) + increment;
@@ -17,8 +18,12 @@ function add(current: number | null, increment: number) {
 type Item = { name: string; unit: string; value: number; labels: { origin?: string; ip_type?: string } };
 type Sample = { meta: { utc_now_timestamp: number }; items: Item[] };
 
-function firewall(db: DatabaseSync, id: number, name: string, lastPull: number | null, now: number): CrowdSecFirewall {
+function firewall(db: DatabaseSync, id: number, name: string, registered: string, lastPull: number | null, now: number): CrowdSecFirewall {
   const start = now - 24 * HOUR;
+  // CrowdSec writes created_at and received_at in the same UTC SQLite format.
+  // Compare the original values (including fractional seconds) as names can be re-used.
+  const created = Math.floor(Date.parse(registered.slice(0, 19).replace(' ', 'T') + 'Z') / 1000);
+  if (!Number.isSafeInteger(created)) throw new Error('invalid registration');
   const hours = Array.from({ length: 24 }, empty);
   const processed = empty();
   const sources = new Map<CrowdSecSource['origin'], CrowdSecSource>();
@@ -30,17 +35,17 @@ function firewall(db: DatabaseSync, id: number, name: string, lastPull: number |
   // v1.8.3 stores RC reports, not Prometheus counters. Retries may resend a whole sample.
   // Delay filtering uses the sample clock below; received_at is only an indexed lower bound.
   const rows = db.prepare(`SELECT CASE WHEN length(payload) <= 262144 THEN payload END AS body FROM metrics
-    WHERE generated_type = 'RC' AND generated_by = ? AND received_at >= datetime(?, 'unixepoch') LIMIT 2049`);
+    WHERE generated_type = 'RC' AND generated_by = ? AND received_at >= ? AND received_at >= datetime(?, 'unixepoch') LIMIT 2049`);
   let count = 0;
-  for (const { body } of rows.iterate(name, start - HOUR)) {
+  for (const { body } of rows.iterate(name, registered, start - HOUR)) {
     if (++count > 2048 || typeof body !== 'string' || (size += body.length) > 8_000_000) throw new Error('report limit');
     const payload = JSON.parse(body);
-    if (payload.metrics == null) continue; // initial heartbeat
+    if (payload.type !== FIREWALL || payload.metrics == null) continue; // another RC or initial heartbeat
     if (!Array.isArray(payload.metrics)) throw new Error('invalid reports');
     for (const sample of payload.metrics as Sample[]) {
       const at = sample.meta.utc_now_timestamp;
       if (!Number.isSafeInteger(at) || at > now + 5 || !Array.isArray(sample.items)) throw new Error('invalid sample');
-      if (at <= start || at > now) continue;
+      if (at < created || at <= start || at > now) continue;
       const hour = hours[Math.ceil((at - start) / HOUR) - 1]!;
       for (const item of sample.items) {
         const { name: metric, unit, value } = item;
@@ -86,10 +91,10 @@ export function collectCrowdSec(path: string, sampledAt: number): CrowdSecSnapsh
   try {
     db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; BEGIN');
     const now = Math.floor(sampledAt / 1000);
-    const registered = db.prepare(`SELECT id, name, unixepoch(last_pull)*1000 AS lastPull FROM bouncers
-      WHERE type = 'crowdsec-firewall-bouncer' AND revoked = 0 ORDER BY lastPull DESC, id LIMIT 17`).all();
+    const registered = db.prepare(`SELECT id, name, created_at, unixepoch(last_pull)*1000 AS lastPull FROM bouncers
+      WHERE type = ? AND revoked = 0 ORDER BY lastPull DESC, id LIMIT 17`).all(FIREWALL);
     if (registered.length > 16) throw new Error('too many bouncers');
-    const firewalls = registered.map(row => firewall(db, Number(row.id), String(row.name), row.lastPull as number | null, now));
+    const firewalls = registered.map(row => firewall(db, Number(row.id), String(row.name), String(row.created_at), row.lastPull as number | null, now));
     // Never read source addresses, messages, event bodies or API keys.
     const ssh = db.prepare(`SELECT count(*) AS total, max(unixepoch(created_at))*1000 AS latest FROM alerts
       WHERE simulated = 0 AND scenario GLOB 'crowdsecurity/ssh-*' AND unixepoch(created_at) > ? AND unixepoch(created_at) <= ?`).get(now - 24 * HOUR, now)!;

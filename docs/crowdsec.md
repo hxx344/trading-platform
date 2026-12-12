@@ -15,7 +15,7 @@
 
 ## 接入与运行
 
-从 v0.273.0 起，`deploy/package.sh` 随包提供 `trading-platform-crowdsec.service` 和 `.timer`。`deploy/install.sh` 在服务正常激活后检测 `/var/lib/crowdsec/data/crowdsec.db`，有默认库就配置采集，重复安装会跳过正在运行且无变化的定时器。如已有其他组件占用相同目录或同名单元，保留现场并跳过采集。已有采集目录受保护，不能改作更新交接或业务数据目录。后装 CrowdSec 时重新执行平台安装命令即可。安装器不安装 CrowdSec，也不改动已有安全配置。停用采集或回退时请用本版或更新的安装器，它会在库或采集程序缺失时撤下单元并只清理本服务拥有的快照，保留其他文件。
+从 v0.273.0 起，`deploy/package.sh` 随包提供 `trading-platform-crowdsec.service` 和 `.timer`。`deploy/install.sh` 在服务正常激活后检测 `/var/lib/crowdsec/data/crowdsec.db`，有默认库就配置采集，重复安装会跳过正在运行且无变化的定时器。如已有其他组件占用相同目录或同名单元，保留现场并跳过采集。检测到原运行目录改作他用时，安装器会停止已确认归属的采集定时器。已有采集目录受保护，不能改作更新交接或业务数据目录。后装 CrowdSec 时重新执行平台安装命令即可。安装器不安装 CrowdSec，也不改动已有安全配置。停用采集或回退时请用本版或更新的安装器，它会在库或采集程序缺失时撤下单元并只清理本服务拥有的快照，保留其他文件。
 
 `src/service/crowdsec-collector.ts` 在独立的 systemd 单元里每分钟读一次本机库。要求库、父目录、WAL 等由 root 管理，不接受链接。只读事务同时读取未吊销的防火墙组件、上报和非模拟的 `crowdsecurity/ssh-*` 告警，最多支持 16 个组件，每个组件最多检查 2,048 条候选上报。无网络权限，单次采集超时 12 秒。文件 `/run/trading-platform-crowdsec/stats.json` 属于 `root:trading-platform`，模式 `0640`。首次读取失败写无敏感信息的错误标记，之后失败保留已有快照。可在服务器上用 `journalctl -u trading-platform-crowdsec.service -n 20` 检查。
 

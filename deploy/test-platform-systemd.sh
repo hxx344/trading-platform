@@ -995,9 +995,9 @@ db.exec(`PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
  CREATE TABLE metrics(generated_by TEXT, generated_type TEXT, received_at TEXT, payload TEXT);
  CREATE TABLE alerts(id INTEGER PRIMARY KEY, scenario TEXT, simulated INTEGER, created_at TEXT, source_scope TEXT,
    source_value TEXT, source_ip TEXT, source_range TEXT, events_count INTEGER, source_as_name TEXT, source_as_number TEXT,
-   source_country TEXT, started_at TEXT, stopped_at TEXT, message TEXT);
+   source_country TEXT, started_at TEXT, stopped_at TEXT, message TEXT, kind TEXT);
  INSERT INTO alerts VALUES(1,'crowdsecurity/ssh-bf',0,datetime('now','-5 minutes'),'Ip','192.0.2.47','192.0.2.47',NULL,
-   6,'Example Network','64500','US',datetime('now','-6 minutes'),datetime('now','-5 minutes'),'fixture-secret');
+   6,'Example Network','64500','US',datetime('now','-6 minutes'),datetime('now','-5 minutes'),'fixture-secret','crowdsec');
  CREATE TABLE decisions(id INTEGER PRIMARY KEY, simulated INTEGER, origin TEXT, type TEXT, scope TEXT, value TEXT,
    scenario TEXT, created_at TEXT, until TEXT, alert_decisions INTEGER);
  INSERT INTO decisions VALUES(2,0,'crowdsec','ban','Ip','192.0.2.47','crowdsecurity/ssh-bf',datetime('now','-5 minutes'),

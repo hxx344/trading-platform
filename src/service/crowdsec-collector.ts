@@ -95,29 +95,41 @@ const enrichment = `a.events_count AS events, substr(a.source_country,1,3) AS co
        THEN CAST(a.source_as_number AS INTEGER) END AS asn,
   substr(a.source_as_name,1,80) AS network, unixepoch(a.started_at)*1000 AS start, unixepoch(a.stopped_at)*1000 AS end`;
 const untilMs = "CAST(round(unixepoch(d.until,'subsec')*1000) AS INTEGER)";
+const decisionMs = "CAST(round(unixepoch(d.created_at,'subsec')*1000) AS INTEGER)";
+const alertMs = "CAST(round(unixepoch(a.created_at,'subsec')*1000) AS INTEGER)";
+const dayMs = 24 * HOUR * 1000;
+// cscli writes a synthetic alert whose scenario is the operator-supplied --reason.
+const engineKind = "a.kind IN ('crowdsec','waf','bot-detection')";
 
 function activity(db: DatabaseSync, sampledAt: number): CrowdSecActivity | null {
   // Decisions are an inventory as of the snapshot, independent of the 24-hour event window.
   // Do not attribute the alert's country/AS to a different target or an unrelated ban.
   try {
+    // Widen the indexed text bound for time zone offsets. Use UTC milliseconds for all cutoffs.
     const bans = db.prepare(`SELECT d.id AS decisionId, d.origin, substr(d.value,1,50) AS address,
-        CAST(round(unixepoch(d.created_at,'subsec')*1000) AS INTEGER) AS at, ${untilMs} AS until,
+        ${decisionMs} AS at, ${untilMs} AS until,
         CASE WHEN d.origin='crowdsec' THEN substr(d.scenario,1,80) END AS scenario,
         a.id AS alertId, ${enrichment}
-      FROM decisions d LEFT JOIN alerts a ON a.id=d.alert_decisions AND a.simulated=0 AND d.value=${address}
+      FROM decisions d LEFT JOIN alerts a ON a.id=d.alert_decisions AND a.simulated=0 AND ${alertMs} <= ?
+        AND lower(d.scope)=lower(a.source_scope) AND d.value=${address}
+        AND ((d.origin='crowdsec' AND ${engineKind}) OR (d.origin='cscli' AND a.kind='cscli'))
       WHERE d.simulated=0 AND d.origin IN ('crowdsec','cscli') AND d.type='ban' AND lower(d.scope) IN ('ip','range')
-        AND d.until >= datetime(?/1000,'unixepoch') AND ${untilMs} > ? AND at <= ?
-      ORDER BY at DESC, d.id DESC LIMIT ?`).all(sampledAt, sampledAt, sampledAt, ACTIVITY_LIMIT + 1);
-    const alerts = db.prepare(`SELECT a.id AS alertId, substr(${address},1,50) AS address,
-        CAST(round(unixepoch(a.created_at,'subsec')*1000) AS INTEGER) AS at,
+        AND d.until >= datetime(?/1000,'unixepoch','-1 day') AND ${untilMs} > ? AND ${decisionMs} <= ?
+      ORDER BY at DESC, d.id DESC LIMIT ?`).all(sampledAt, sampledAt, sampledAt, sampledAt, ACTIVITY_LIMIT + 1);
+    // Limit before correlating decisions, even if SQLite selects a low-selectivity IP index.
+    const alerts = db.prepare(`WITH recent AS MATERIALIZED (
+        SELECT a.id, ${alertMs} AS at FROM alerts a
+        WHERE a.simulated=0 AND ${engineKind} AND lower(a.source_scope) IN ('ip','range') AND a.scenario GLOB 'crowdsecurity/*'
+          AND ${alertMs} > ? AND ${alertMs} <= ?
+        ORDER BY at DESC, a.id DESC LIMIT ?
+      )
+      SELECT a.id AS alertId, substr(${address},1,50) AS address, recent.at,
         substr(a.scenario,1,80) AS scenario, ${enrichment},
         (SELECT max(${untilMs}) FROM decisions d WHERE d.alert_decisions=a.id AND d.simulated=0
           AND d.origin IN ('crowdsec','cscli') AND d.type='ban' AND lower(d.scope)=lower(a.source_scope)
-          AND d.value=${address}) AS banUntil
-      FROM alerts a
-      WHERE a.simulated=0 AND lower(a.source_scope) IN ('ip','range') AND a.scenario GLOB 'crowdsecurity/*'
-        AND at > ? AND at <= ?
-      ORDER BY at DESC, a.id DESC LIMIT ?`).all(sampledAt - 86_400_000, sampledAt, ACTIVITY_LIMIT + 1);
+          AND ${decisionMs} <= ? AND d.value=${address}) AS banUntil
+      FROM recent JOIN alerts a ON a.id=recent.id ORDER BY recent.at DESC, a.id DESC`)
+      .all(sampledAt - dayMs, sampledAt, ACTIVITY_LIMIT + 1, sampledAt);
     // These are still untrusted SQLite values. snapshotView projects them before leaving the collector.
     return { bans: bans.slice(0, ACTIVITY_LIMIT), moreBans: bans.length > ACTIVITY_LIMIT,
       alerts: alerts.slice(0, ACTIVITY_LIMIT), moreAlerts: alerts.length > ACTIVITY_LIMIT } as unknown as CrowdSecActivity;
@@ -134,10 +146,12 @@ export function collectCrowdSec(path: string, sampledAt: number): CrowdSecSnapsh
     if (registered.length > 16) throw new Error('too many bouncers');
     const firewalls = registered.map(row => firewall(db, Number(row.id), String(row.name), String(row.created_at), row.lastPull as number | null, now));
     // Aggregate SSH across the whole database, including alerts with no linked ban.
-    const ssh = db.prepare(`SELECT count(*) AS total, max(unixepoch(created_at))*1000 AS latest FROM alerts
-      WHERE simulated = 0 AND scenario GLOB 'crowdsecurity/ssh-*' AND unixepoch(created_at) > ? AND unixepoch(created_at) <= ?`).get(now - 24 * HOUR, now)!;
-    const data = { version: 1 as const, sampledAt, firewalls, sshAlerts: Number(ssh.total), lastAlert: ssh.latest as number | null,
-      activity: activity(db, sampledAt) };
+    const hasKind = db.prepare("SELECT 1 FROM pragma_table_info('alerts') WHERE name='kind'").get();
+    const ssh = hasKind && db.prepare(`SELECT count(*) AS total, max(${alertMs}) AS latest FROM alerts a
+      WHERE a.simulated = 0 AND ${engineKind} AND a.scenario GLOB 'crowdsecurity/ssh-*'
+        AND ${alertMs} > ? AND ${alertMs} <= ?`).get(sampledAt - dayMs, sampledAt);
+    const data = { version: 1 as const, sampledAt, firewalls, sshAlerts: ssh ? Number(ssh.total) : null,
+      lastAlert: (ssh?.latest ?? null) as number | null, activity: hasKind ? activity(db, sampledAt) : null };
     const snapshot = snapshotView(data, sampledAt).snapshot!;
     if (Buffer.byteLength(JSON.stringify(snapshot)) > SNAPSHOT_LIMIT) snapshot.activity = null;
     return snapshot;

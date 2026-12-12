@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { join } from 'node:path';
-import { launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
+import { freeze, launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
 
 let browser;
 before(async () => { browser = await launchBrowser(); });
@@ -134,4 +134,22 @@ for (const size of [viewport, mobile]) test('封禁与告警明细，搜索、�
   await refresh.click();
   await panel.getByText(/明细暂不可用/).waitFor();
   assert.equal(await panel.locator('.cs-summary strong').first().textContent(), String(packets));
+});
+
+test('封禁到期在下一次轮询前更新，读取失败保留快照并停止显示剩余时间', async t => {
+  const activityAtDeadline = { ...activity, bans: [{...ban, until: now + 3500}, activity.bans[1]] };
+  const view = {now, state:'ok', snapshot:{...snapshot,activity:activityAtDeadline}};
+  const site = await serve(t, () => ({views:{crowdsec:async () => view}}));
+  const page = await openPage(t, browser, site);
+  await freeze(page);
+  await page.goto(site.origin + '/#/crowdsec');
+  const panel = page.locator('[data-crowdsec]');
+  await panel.getByText('剩余不足 1 分钟').waitFor();
+  await page.clock.fastForward(4000);
+  await panel.getByText('已过到期时间').waitFor({timeout:2000});
+  await page.route('**/api/crowdsec', route => route.fulfill({status:503,body:'{}'}));
+  await panel.getByRole('button', {name:'刷新'}).click();
+  await panel.getByText(/读取失败，保留上次快照/).waitFor();
+  await panel.locator('.cs-until').last().getByText('历史快照').waitFor();
+  assert.equal(await panel.getByText(/剩余/).count(),0);
 });

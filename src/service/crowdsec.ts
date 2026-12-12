@@ -72,7 +72,10 @@ function projectActivity(value: CrowdSecActivity | undefined | null, sampledAt: 
       if (!count(row.decisionId) || (row.origin !== 'crowdsec' && row.origin !== 'cscli') ||
           !timestamp(row.until) || row.until <= sampledAt || row.at > sampledAt) throw new Error('invalid decision');
       const info = record(row);
-      if (row.origin === 'cscli') info.scenario = null;
+      if (row.origin === 'cscli') {
+        info.scenario = null;
+        info.start = info.end = info.events = null;
+      }
       return { ...info, decisionId: row.decisionId, origin: row.origin, until: row.until };
     });
     const alerts = value.alerts.map(row => {

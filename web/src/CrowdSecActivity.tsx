@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ChevronDown, Search, Shield } from 'lucide-react';
 import type { CrowdSecActivity, CrowdSecAlert, CrowdSecBan } from '../../src/service/crowdsec.ts';
 import { useCoarseNow } from './use-live-resource.ts';
@@ -71,8 +71,19 @@ export function ActivityPanel({ data, sampledAt, now, receivedAt, failed }: {
   const [query, setQuery] = useState('');
   const [page, setPage] = useState(0);
   const local = useCoarseNow(10_000, receivedAt);
-  const serverNow = now + Math.max(0, local - (receivedAt ?? local));
+  const [wake, setWake] = useState(0);
+  const serverNow = now + Math.max(0, Math.max(local, wake) - (receivedAt ?? local));
   const stale = failed || serverNow - sampledAt > 180_000;
+  // Wake exactly at a known deadline even when the next poll or coarse tick is later.
+  const next = !data || stale ? null : Math.min(sampledAt + 180_001,
+    ...data.bans.map(row => row.until).filter(at => at > serverNow),
+    ...data.alerts.map(row => row.banUntil ?? 0).filter(at => at > serverNow));
+  useEffect(() => {
+    if (next === null || receivedAt === null) return;
+    const deadline = receivedAt + (next - now);
+    const timer = window.setTimeout(() => setWake(Date.now()), Math.max(0, deadline - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [receivedAt, next, now]);
   if (!data) return <section className="panel cs-unavailable">
     <b>封禁与告警明细</b>
     <span>{data === undefined ? '等待新版采集器生成明细快照。' : '明细暂不可用，请检查 CrowdSec 数据库版本。汇总统计仍可查看。'}</span>

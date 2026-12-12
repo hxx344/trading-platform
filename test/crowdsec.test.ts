@@ -31,7 +31,7 @@ function database(t: TestContext) {
     CREATE TABLE metrics(generated_by TEXT, generated_type TEXT, received_at DATETIME, payload TEXT);
     CREATE TABLE alerts(id INTEGER PRIMARY KEY, scenario TEXT, simulated INTEGER, created_at DATETIME, source_ip TEXT,
       source_scope TEXT DEFAULT 'Ip', source_range TEXT, source_value TEXT, source_country TEXT, source_as_name TEXT, source_as_number TEXT,
-      events_count INTEGER, started_at DATETIME, stopped_at DATETIME, message TEXT);
+      events_count INTEGER, started_at DATETIME, stopped_at DATETIME, message TEXT, kind TEXT DEFAULT 'crowdsec');
     CREATE TABLE decisions(id INTEGER PRIMARY KEY, simulated INTEGER, origin TEXT, type TEXT, scope TEXT, value TEXT, scenario TEXT,
       created_at DATETIME, until DATETIME, alert_decisions INTEGER);
     INSERT INTO alerts(scenario,simulated,created_at,source_ip) VALUES ('crowdsecurity/ssh-bf',0,'2026-12-12 11:29:59+00:00','192.0.2.5'),
@@ -41,7 +41,7 @@ function database(t: TestContext) {
     const payload = JSON.stringify({ type: 'crowdsec-firewall-bouncer', metrics: [{ meta: { utc_now_timestamp: at, window_size_seconds: 900 }, items }] });
     db.prepare("INSERT INTO metrics VALUES (?,?,'2026-12-12 11:30:00+00:00',?)").run(who, type, payload);
   };
-  return { db, report, read: () => collectCrowdSec(file, now) };
+  return { db, report, read: (sampledAt = now) => collectCrowdSec(file, sampledAt) };
 }
 const item = (name: string, unit: string, value: number, origin = 'CAPI', ip_type = 'ipv4') =>
   ({ name, value, unit, labels: { origin, ip_type } });
@@ -104,6 +104,43 @@ test('封禁按采样时刻判断，按告警关联和目标匹配来源，保�
   assert.doesNotMatch(JSON.stringify(data), /private|captcha|simulation|community/);
   db.exec('DELETE FROM decisions');
   assert.equal(read().activity?.alerts[0]?.banUntil, null);
+});
+
+test('跨时区的有效决策和 24 小时内的毫秒边界按同一时刻判断，排除采样后的关联', t => {
+  const { read, db } = database(t);
+  db.exec(`DELETE FROM alerts;
+    INSERT INTO alerts(id,scenario,simulated,created_at,source_ip) VALUES
+      (1,'crowdsecurity/ssh-bf',0,'2026-12-11 11:30:00.600+00:00','192.0.2.1'),
+      (2,'crowdsecurity/ssh-bf',0,'2026-12-11 11:30:00.200+00:00','192.0.2.2'),
+      (3,'crowdsecurity/ssh-bf',0,'2026-12-12 11:30:00.201+00:00','192.0.2.3');
+    INSERT INTO decisions VALUES
+      (5,0,'crowdsec','ban','Ip','192.0.2.1','crowdsecurity/ssh-bf','2026-12-12 11:30:00.199+00:00','2026-12-12 08:00:00-04:00',1),
+      (6,0,'crowdsec','ban','Ip','192.0.2.1','crowdsecurity/ssh-bf','2026-12-12 11:30:00.201+00:00','2026-12-12 15:00:00+00:00',1);`);
+  const snap = read(now + 200);
+  assert.equal(snap.sshAlerts, 1);
+  assert.equal(snap.lastAlert, now - 86_400_000 + 600);
+  assert.deepEqual(snap.activity?.alerts.map(a => [a.alertId,a.banUntil]), [[1,now + 1_800_000]]);
+  assert.deepEqual(snap.activity?.bans.map(b => b.decisionId), [5]);
+});
+
+test('手工备注伪装成规则名也不能进入告警、SSH 计数或事件摘要，缺 kind 时保留流量', t => {
+  const { read, db, report } = database(t);
+  report(second, [item('dropped', 'packet', 8)]);
+  db.exec(`UPDATE alerts SET kind='cscli',events_count=1,scenario='crowdsecurity/ssh-private',started_at=created_at WHERE id=1;
+    INSERT INTO decisions VALUES(1,0,'cscli','ban','Ip','192.0.2.5','crowdsecurity/ssh-private',
+      '2026-12-12 11:29:59','2026-12-12 12:29:59',1);`);
+  const snap = read();
+  assert.equal(snap.sshAlerts, 0);
+  assert.deepEqual(snap.activity!.alerts.map(a => a.alertId), [3]);
+  assert.equal(snap.activity!.bans[0]?.alertId, 1);
+  assert.equal(snap.activity!.bans[0]?.events, null);
+  assert.equal(snap.activity!.bans[0]?.start, null);
+  assert.doesNotMatch(JSON.stringify(snap), /private/);
+  db.exec('ALTER TABLE alerts DROP COLUMN kind');
+  const old = read();
+  assert.equal(old.sshAlerts, null);
+  assert.equal(old.activity, null);
+  assert.equal(old.firewalls[0]!.sources[0]!.packets, 8);
 });
 
 test('明细字段白名单、版本兼容和缺表降级，明细上限不会截断快照', t => {

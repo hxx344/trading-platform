@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
 import http, { type IncomingMessage, type RequestOptions, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
@@ -23,6 +24,17 @@ function example(t = now) {
     iteration: { revision: 3, at: t - 1000, stage: 'done', published: 5, rounds: [replay, speed] },
   } satisfies LabSnapshot;
 }
+
+test('XYZ–IO schema 1 接受运行 v4 已发布 v5 的独立原型摘要，发布号不能回退', () => {
+  const input: unknown = JSON.parse(readFileSync(new URL('./fixtures/xyz-lab-v1.json', import.meta.url), 'utf8'));
+  const view = snapshotView(input, now);
+  assert.deepEqual(view, { now, state: 'ok', snapshot: input });
+  const s = view.snapshot!;
+  assert.equal(s.version, 4);
+  assert.equal(s.iteration!.published, 5);
+  assert.equal(snapshotView({ ...s, stream: null, iteration: null }, s.startedAt).state, 'waiting');
+  assert.throws(() => snapshotView({ ...s, iteration: { ...s.iteration, revision: 4, published: 4 } }, now, s));
+});
 
 test('XYZ–IO 采集与迭代各自按源时间判断，重启后可保留上轮研究', () => {
   const s = example();

@@ -71,8 +71,8 @@ test('CI 工作流静态防退化守卫：无注入、无默认重型触发、�
   const groups: string[] = JSON.parse(/inputs\.install_full && '\["all"\]' \|\| '(\[.*?\])'/.exec(installBlock)?.[1] ?? '[]');
   assert.deepEqual(groups.flatMap(g => g.split('+')).sort(), ['1', '2', '3', '4', '5', '6', '7', '8']);
   assert.ok(groups.every(g => g.split('+').length <= 2));
-  assert.ok(groups.includes('6') && groups.includes('8'), '吊销沙箱和独立原型各占一组');
-  assert.match(installBlock, /matrix\.part == '8' \|\| matrix\.part == 'all'\s+run: bash deploy\/test-xyz-lab\.sh/);
+  assert.ok(groups.includes('6') && groups.includes('8'), '吊销沙箱和 MEV 各占一组');
+  assert.doesNotMatch(ci, /(?:install|test)-xyz-lab\.sh/, '独立原型安装由自己的仓库验收');
   assert.match(installBlock, /matrix\.part == 'all'\s+run: bash deploy\/test-install\.sh\s/);
   const shardCount = (block: string) => {
     const shards: number[] = JSON.parse(/shard:\s*(\[[^\]]+\])/.exec(block)?.[1] ?? '[]');

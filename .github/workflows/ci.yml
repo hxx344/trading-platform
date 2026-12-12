@@ -115,9 +115,6 @@ jobs:
           exit "$rc"
       - if: matrix.part == 'all'
         run: bash deploy/test-install.sh
-      - name: 独立 XYZ–IO 原型安装、导入与脱离平台运行
-        if: matrix.part == '8' || matrix.part == 'all'
-        run: bash deploy/test-xyz-lab.sh
 
   platform-plan:
     runs-on: ubuntu-24.04

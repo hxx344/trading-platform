@@ -20,7 +20,8 @@ const amount = (n: number) => n !== 0 && Math.abs(n) < 0.0001 ? n.toPrecision(3)
   : n.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 4 });
 const memory = (n: number) => count(n / 1024 ** 2) + ' MiB';
 function period({ from, to }: { from: number; to: number }) {
-  const start = stamp(from), end = stamp(to);
+  const edge = (at: number) => stamp(at) + (at % 1000 ? '.' + String(at % 1000).padStart(3, '0') : '');
+  const start = edge(from), end = edge(to);
   return start + ' – ' + (start.slice(0, 10) === end.slice(0, 10) ? end.slice(11) : end);
 }
 

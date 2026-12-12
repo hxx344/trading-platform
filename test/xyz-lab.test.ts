@@ -55,7 +55,8 @@ test('XYZ–IO 按本任轮次核实研究进度，性能、回放和指挥交�
   const previous = snapshotView({ ...v1, research }, now).snapshot;
   assert.equal(snapshotView({ ...v1, research: { ...research, focus: null } }, now, previous).snapshot!.research, null);
   assert.equal(snapshotView({ ...v1, research: { ...none, at: now + 1 } }, now + 1, previous).snapshot!.research, null);
-  assert.deepEqual(snapshotView({ ...v1, research: { ...next, at: now + 1 } }, now + 1, previous).snapshot!.research,
+  const priorHandover = snapshotView({ ...v1, research: handover }, now).snapshot;
+  assert.deepEqual(snapshotView({ ...v1, research: { ...next, at: now + 1 } }, now + 1, priorHandover).snapshot!.research,
     { ...next, at: now + 1 });
   assert.throws(() => snapshotView({ ...v1, research, address: 'private' }, now));
   assert.throws(() => snapshotView({ ...v1, research, iteration: { ...v1.iteration, trial: null } }, now));
@@ -242,4 +243,29 @@ test('空窗口仍有心跳，只有重新收到合格双腿样本才恢复正�
   assert.equal(snapshotView(next(now, 0), now + 45_001).state, 'stale');
   assert.equal(snapshotView(next(now, 1), now, quiet.snapshot).state, 'unpaired');
   assert.equal(snapshotView(s, now, quiet.snapshot).state, 'ok');
+});
+
+test('XYZ–IO 已核实的历史轮次与单次测时状态各有独立的核对依据', () => {
+  const previous = snapshotView({ ...v1, research }, now).snapshot!;
+  const at = now + 5000;
+  const change = (delta: Partial<LabResearch>) => snapshotView({ ...v1, research: { ...research, at, ...delta } },
+    at, previous).snapshot?.research;
+  const [last, prior] = research.rows;
+  const trial = research.trial!;
+  assert.equal(change({trial:{state:'flat',at:trial.at-1}}),null);
+  assert.equal(change({trial:{state:'flat',at:trial.at}}),null);
+  assert.equal(change({trial:{state:'partial',at}})?.trial?.state,'partial');
+  for (const delta of [{version:4},{from:prior.from+1},{to:prior.to+1},{samples:prior.samples+1}]) {
+    assert.equal(change({rows:[last,{...prior,...delta}]}),null);
+  }
+  assert.equal(change({rows:[last,{...prior,next:'继续检查数据缺口'}]})?.rows[1]?.next,'继续检查数据缺口');
+  assert.equal(change({completed:3,rows:[{...last,round:3},last,prior]}),null);
+  assert.equal(change({completed:3,rows:[{...last,round:3,from:now,to:at},last,prior]})?.completed,3);
+  assert.equal(change({limit:research.limit+1}),null);
+  const reused = Array.from({length:6},(_,i)=>({...last,round:8-i,from:now-(i+1)*5000,to:now-i*5000}));
+  assert.equal(change({completed:8,rows:reused}),null);
+  const hidden = snapshotView({ ...v1, research: {...research,at,trial:null} }, at, previous).snapshot!;
+  assert.equal(hidden.research?.trial,null);
+  const after = { ...research, at:at+1, trial:{state:'flat',at:trial.at-1} };
+  assert.equal(snapshotView({ ...v1,research:after }, at+1,hidden,hidden.research,trial).snapshot?.research,null);
 });

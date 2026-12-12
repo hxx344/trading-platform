@@ -151,8 +151,21 @@ function readResearch(value: unknown, now: number, iteration: LabIteration | nul
   return { schema: 1, at, generation, completed, limit, phase, focus, rows, trial };
 }
 
+function verifyResearchChange(next: LabResearch, previous: LabResearch, trial: LabResearch['trial']) {
+  if (next.at < previous.at || next.generation < previous.generation || next.limit !== previous.limit ||
+      (next.generation === previous.generation && next.completed < previous.completed) ||
+      (next.at === previous.at && JSON.stringify(next) !== JSON.stringify(previous))) throw Error('研究进度倒退');
+  if (next.trial && trial && (next.trial.at < trial.at ||
+      (next.trial.at === trial.at && next.trial.state !== trial.state))) throw Error('测时证据倒退');
+  for (const row of next.rows) {
+    const prior = previous.rows.find(r => r.generation === row.generation && r.round === row.round);
+    if (prior ? row.version !== prior.version || row.from !== prior.from || row.to !== prior.to || row.samples !== prior.samples
+      : row.from < (previous.rows[0]?.to ?? 0)) throw Error('研究窗口与已核实的记录冲突');
+  }
+}
+
 export function snapshotView(input: unknown, now: number, previous: LabSnapshot | null = null,
-  verifiedResearch = previous?.research): XyzLabView {
+  verifiedResearch = previous?.research, lastTrial = verifiedResearch?.trial): XyzLabView {
   const row = exactSecretKeys(input, ['schema', 'version', 'startedAt', 'segments', 'bytes', 'lastSealMs', 'stream', 'iteration'], ['research']);
   const version = count(row.version, 1), startedAt = count(row.startedAt, 1);
   if (row.schema !== 1 || startedAt > now) throw Error('摘要无效');
@@ -181,10 +194,10 @@ export function snapshotView(input: unknown, now: number, previous: LabSnapshot 
   if (Object.hasOwn(row, 'research')) {
     try {
       const next = row.research === null ? null : readResearch(row.research, now, iteration);
-      if (next && verifiedResearch && previous && startedAt <= previous.startedAt &&
-          (next.at < verifiedResearch.at || next.generation < verifiedResearch.generation ||
-            (next.generation === verifiedResearch.generation && next.completed < verifiedResearch.completed) ||
-            (next.at === verifiedResearch.at && JSON.stringify(next) !== JSON.stringify(verifiedResearch)))) throw Error('研究进度倒退');
+      if (next?.rows.some(r => r.version > Math.max(version, iteration?.published ?? 0))) throw Error('未知的采集版本');
+      if (next && verifiedResearch && previous && startedAt <= previous.startedAt) {
+        verifyResearchChange(next, verifiedResearch, lastTrial ?? null);
+      }
       snapshot.research = next;
     } catch {
       snapshot.research = null;
@@ -221,12 +234,19 @@ export function createXyzLabReader(): () => Promise<XyzLabView> {
   let previous: LabSnapshot | null = null;
   // 无效或缺失的扩展不能降低同一次运行中已核实的研究水位，也不能继续当作有效内容展示。
   let verifiedResearch: LabResearch | null = null;
+  let lastTrial: LabResearch['trial'] = null;
   let pending: Promise<XyzLabView> | undefined;
   async function load(): Promise<XyzLabView> {
     try {
-      const view = snapshotView(await progress(), Date.now(), previous, verifiedResearch);
-      if (!previous || (view.snapshot && view.snapshot.startedAt > previous.startedAt)) verifiedResearch = null;
-      if (view.snapshot?.research) verifiedResearch = view.snapshot.research;
+      const view = snapshotView(await progress(), Date.now(), previous, verifiedResearch, lastTrial);
+      if (!previous || (view.snapshot && view.snapshot.startedAt > previous.startedAt)) {
+        verifiedResearch = null;
+        lastTrial = null;
+      }
+      if (view.snapshot?.research) {
+        verifiedResearch = view.snapshot.research;
+        if (verifiedResearch.trial) lastTrial = verifiedResearch.trial;
+      }
       previous = view.snapshot;
       return view;
     } catch (error) {

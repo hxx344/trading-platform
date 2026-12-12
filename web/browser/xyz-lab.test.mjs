@@ -140,9 +140,11 @@ for (const size of [viewport, mobile]) test('研究室课题、交接、证据�
   assert.equal(await research.getByRole('article').count(), 6);
   assert.equal(await research.getByText('暂无与本轮对应的模拟回放').count(), 5);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
-  const handover = { ...progress, completed: 12, phase: 'handover', focus: null,
-    rows: rows.map(row => ({ ...row, round: row.round + 6, from: row.from - 1 })), trial: { at, state: 'review' } };
-  view = snapshotView({ ...source, research: handover }, at + 46_000);
+  const nextAt = at + 360_000;
+  const handover = { ...progress, at: nextAt, completed: 12, phase: 'handover', focus: null,
+    rows: rows.map(row => ({ ...row, round: row.round + 6, from: row.from + 360_001, to: row.to + 360_000 })),
+    trial: { at: nextAt, state: 'review' } };
+  view = snapshotView({ ...source, research: handover }, nextAt + 46_000, view.snapshot);
   await page.waitForResponse(r => r.url().endsWith('/api/xyz-lab'), { timeout: 5_000 });
   await research.getByText('等待下一任指挥接手').waitFor();
   await panel.getByText(/采集已过期/).waitFor();
@@ -150,11 +152,12 @@ for (const size of [viewport, mobile]) test('研究室课题、交接、证据�
   await research.getByText('需要人工核账').waitFor();
   assert.equal(await bar.getAttribute('value'), '12');
   await latest.getByText('暂无与本轮对应的模拟回放').waitFor();
+  await latest.getByText(/09:05:45\.001/).waitFor();
   assert.equal(await latest.getByText(/配对信号|模拟入场|缺口行/).count(), 0);
   assert.ok(await research.getByText(rows[1].finding).isVisible(), '刷新后保留展开状态');
-  const later = at + 31 * 60_000;
-  const idle = { ...handover, generation: 2, completed: 0, phase: 'idle', trial: null };
-  view = snapshotView({ ...source, stream: { ...source.stream, from: later - 15_000, to: later }, research: idle }, later);
+  const later = nextAt + 31 * 60_000;
+  const idle = { ...handover, at: nextAt + 47_000, generation: 2, completed: 0, phase: 'idle', trial: null };
+  view = snapshotView({ ...source, stream: { ...source.stream, from: later - 15_000, to: later }, research: idle }, later, view.snapshot);
   await refresh.click();
   await panel.getByText(/研究进度超过 30 分钟未更新/).waitFor();
   await research.getByText('上次阶段 · 空闲').waitFor();
@@ -172,7 +175,7 @@ for (const size of [viewport, mobile]) test('研究室课题、交接、证据�
   await panel.getByText(/研究进度尚未回传或未通过校验/).waitFor();
   assert.equal(await research.count(), 0);
   assert.equal(await panel.getByRole('table', { name: '按标的统计模拟回放' }).locator('tbody tr').count(), 7);
-  view = snapshotView({ ...source, research: { ...idle, generation: 1, rows: [] } }, at);
+  view = snapshotView({ ...source, research: { ...idle, at, generation: 1, rows: [] } }, at);
   await refresh.click();
   await research.getByText('尚无已核实的研究轮次').waitFor();
   assert.equal(await research.locator('article').count(), 0);

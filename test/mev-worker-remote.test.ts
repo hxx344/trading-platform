@@ -174,6 +174,48 @@ test('心跳正常不能续期旧快照，持续失败告警且仅完整恢复�
   assert.deepEqual(notices, ['mev:state-failed:10000', 'mev:state-online:41000']);
 });
 
+test('重启后不能借前一实例的快照启动，准备中和跨实例应答也不得放行', async t => {
+  let instanceId = 'first', snapshot = 'first', setupOnly = false, starts = 0;
+  const remote = openRemoteMev({
+    config: { mode: 'remote', url: 'http://127.0.0.1:49991', workerId: 'w1' },
+    secrets: { controlToken: TOKEN }, log() {}, notify() {},
+    fetchImpl: async url => {
+      const headers = { [MEV_WORKER_HEADERS.protocol]: '1' };
+      if (String(url).endsWith('/status')) return Response.json({ instanceId, alerts: [] }, { headers });
+      if (String(url).endsWith('/live/start')) { starts++; return Response.json({}, { headers }); }
+      if (!snapshot) throw new Error('读取中断');
+      return Response.json(setupOnly ? { setup: { stage: 'wallet', error: null } }
+        : { mode: 'observe', settings: {}, worker: { instanceId: snapshot, status: 'online', stale: false } }, { headers });
+    },
+  });
+  t.after(() => remote.shutdown());
+  const poll = async () => {
+    let done = false;
+    await remote.loop({ stopped: () => done, pause: async () => { done = true; } });
+  };
+  const read = () => remote.views.state() as { mode?: string; setup: { error: string | null } };
+  await poll();
+  assert.equal(read().mode, 'observe');
+  instanceId = 'second';
+  await poll();
+  assert.equal(read().mode, undefined);
+  await assert.rejects(remote.views.start({ confirm: OPERATOR }), { code: 'mev_worker_offline' });
+  snapshot = instanceId;
+  setupOnly = true;
+  await poll();
+  assert.equal(read().setup.error, null);
+  await assert.rejects(remote.views.start({ confirm: OPERATOR }), { code: 'mev_worker_offline' });
+  snapshot = '';
+  await poll();
+  assert.match(read().setup.error ?? '', /完整状态/);
+  assert.equal(starts, 0);
+  snapshot = instanceId;
+  setupOnly = false;
+  await poll();
+  await remote.views.start({ confirm: OPERATOR });
+  assert.equal(starts, 1);
+});
+
 test('双平面端到端：独立 Worker 持私钥运行，主平台零私钥观察/调度/L204 原号查证/断连恢复/离线告警', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-mev-dual-'));
   let clock = Date.UTC(2026, 11, 1, 12);

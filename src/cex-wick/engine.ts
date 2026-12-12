@@ -3250,9 +3250,10 @@ export class WickEngine {
         ...[...this.venueRuntimes.values()].map(rt => rt.quoter.cancelAll(cancelMode, this.stopCtrl.signal)),
         this.unwinder.cancelAllMakerUnwinds(this.stopCtrl.signal, this.config),
       ]);
-      if (this.stopping) return { referenceId: this.sessionId, value: this.stateView() };
-      await this.recorder.endSession('emergency_cancel', this.now());
-      if (cancellations.some(r => r.status === 'rejected' || (r.value && r.value.failed > 0))
+      if (!this.stopping && !this.dbClosed) await this.recorder.endSession('emergency_cancel', this.now());
+      // 停服可能在任一路撤单或录制收尾期间关闭账本，不能据此确认撤清。
+      if (this.stopping || this.dbClosed
+        || cancellations.some(r => r.status === 'rejected' || (r.value && r.value.failed > 0))
         || this.store.listActiveOrders(cancelMode).length > 0) {
         const reason = '急停后仍有撤单结果待核对，请检查两所挂单和持仓';
         this.notifyAlert('cex-wick-fault', `【CEX 接针紧急撤单】${reason}`);

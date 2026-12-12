@@ -725,6 +725,62 @@ test('#181 运行中急停先暂停报价，撤单阻塞、拒绝或返回失败
   }
 });
 
+test('#181 急停一路撤单失败、另一路等待时开始停服，不得将失败写成成功回执', async () => {
+  const { dir, engine, signal, start } = liveRig();
+  const failed = testBarrier(), blocked = testBarrier();
+  try {
+    await engine.initialize(signal);
+    await start();
+    const gate = engine['venueRuntimes'].get('gate')!.quoter;
+    gate.cancelAll = async () => {
+      failed.release();
+      throw new Error('cancel unavailable');
+    };
+    engine.unwinder.cancelAllMakerUnwinds = () => blocked.wait;
+    const input = { requestId: 'panic-stop', expectedSessionId: engine.stateView().sessionId };
+    const panic = engine.emergencyCancel(input, 'sess');
+    await failed.wait;
+    engine.beginStop();
+    blocked.release();
+    const [result] = await Promise.allSettled([panic]);
+    const receipt = engine.getCommandReceipt(input.requestId, 'sess');
+    assert.equal(result.status, 'rejected');
+    assert.equal(result.reason.status, 409);
+    assert.equal(result.reason.code, 'cancel_pending');
+    assert.equal(receipt?.state, 'rejected');
+    assert.equal(JSON.parse(receipt!.responseJson).code, 'cancel_pending');
+    assert.match(engine.store.getRuntimeState()?.pauseReason ?? '', /待核对/);
+  } finally {
+    blocked.release();
+    await engine.drain();
+    cleanDir(dir);
+  }
+});
+
+test('#181 急停撤单回包成功但 Gate 账本仍有活单时保持暂停待核对', async () => {
+  const rig = liveRig();
+  const { dir, engine, signal, state, gate } = rig;
+  const quoter = engine['venueRuntimes'].get('gate')!.quoter;
+  const cancel = quoter.cancelAll;
+  try {
+    await engine.initialize(signal);
+    await startWithQuotes(rig);
+    const ids = [...gate.openOrders.keys()].sort();
+    quoter.cancelAll = async () => ({ attempted: ids.length, failed: 0 });
+    state.at++;
+    const input = { requestId: 'panic-active', expectedSessionId: engine.stateView().sessionId };
+    await assert.rejects(() => engine.emergencyCancel(input, 'sess'), { status: 409, code: 'cancel_pending' });
+    assert.deepEqual(engine.store.listActiveOrders('live', 'gate').map(o => o.clientOrderId).sort(), ids);
+    assert.equal(engine.stateView().status, 'paused');
+    assert.equal(engine.store.getRuntimeState()?.desiredStatus, 'paused');
+    assert.match(engine.store.getRuntimeState()?.pauseReason ?? '', /待核对/);
+  } finally {
+    quoter.cancelAll = cancel;
+    await engine.drain();
+    cleanDir(dir);
+  }
+});
+
 test('#181 急停不改变已停止的会话，也不覆盖撤单期间触发的异常停机', async () => {
   const { dir, engine, signal, start } = liveRig();
   const blocked = testBarrier();

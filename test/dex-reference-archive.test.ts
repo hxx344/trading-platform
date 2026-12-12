@@ -90,6 +90,35 @@ test('时间边界被改到窗口之外也必须报错，不能靠同名热片�
   assert.deepEqual(listSegments(dir), names);
 });
 
+test('旧库升级拒绝只损坏时间索引页的副本，完整旧库能保留窗口边界断点', t => {
+  const dir = makeTempDir('lab-upgrade-', t), path = join(dir, 'columns-v1.sqlite');
+  const end = 1_800_000_000_001;
+  const spool = openSpool(dir, 2);
+  spool.write(quote('MU', end - 1));
+  spool.write({ kind: 'gap', observedAt: end, reason: 'restart' });
+  spool.close();
+  archiveSegments(dir);
+  const db = new DatabaseSync(path);
+  let page: Buffer, start: number, size: number;
+  try {
+    db.exec('DROP TABLE spans; PRAGMA user_version=0');
+    size = Number(db.prepare('PRAGMA page_size').get()?.page_size);
+    start = (Number(db.prepare("SELECT rootpage FROM sqlite_schema WHERE name='intervals'").get()?.rootpage) - 1) * size;
+  } finally { db.close(); }
+  const good = readFileSync(path), damaged = Buffer.from(good), hi = Buffer.alloc(6);
+  page = damaged.subarray(start, start + size);
+  hi.writeUIntBE(end, 0, 6);
+  const offset = page.indexOf(hi);
+  assert.ok(offset > 0);
+  page[offset + 5] ^= 1;
+  writeFileSync(path, damaged);
+  assert.throws(() => archiveSegments(dir, { retained: new Set(), targetBytes: 0 }), /旧归档索引校验失败/);
+  assert.equal(listSegments(dir).length, 1);
+  writeFileSync(path, good);
+  assert.equal(archiveSegments(dir, { retained: new Set(), targetBytes: 0 }).released, 1);
+  assert.equal(windowReport(dir, 'MU', end, end + 1).gaps, 1);
+});
+
 test('归档中已满两秒或腿间相差超过一秒的盘口留缺口，合法边界可用', t => {
   const dir = makeTempDir('lab-age-', t), spool = openSpool(dir, 3);
   for (const [i, [a, b]] of [[2000, 1500], [1500, 499], [1500, 500]].entries()) {
@@ -111,6 +140,15 @@ test('强杀遗留的临时文件计入热缓存，不按文件名删除', t => 
   assert.equal(hotBytes(dir), 11);
   assert.equal(archiveSegments(dir, { targetBytes: 0, retained: new Set() }).hotBytes, 11);
   assert.equal(readFileSync(path, 'utf8'), 'saved');
+});
+
+test('建索引时容量不足明确提示归档已满，不影响释放额度后继续建库', t => {
+  const dir = makeTempDir('lab-init-limit-', t);
+  const memory = new DatabaseSync(':memory:');
+  const size = Number(memory.prepare('PRAGMA page_size').get()?.page_size);
+  memory.close();
+  assert.throws(() => archiveSegments(dir, { limitBytes: 3 * size }), /列式归档已满/);
+  assert.equal(archiveSegments(dir).added, 0);
 });
 
 test('坏归档或硬链接不覆盖原件，容量不足保留所有热分片，重试可以继续', t => {

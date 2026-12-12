@@ -589,6 +589,93 @@ test('#181 冷却预检期间急停或 WS 异常优先，迟到的成功和失�
   }
 });
 
+test('#181 冷却预检阻塞时，急停前已排队和撤单中收到的启动均不能覆盖急停', async () => {
+  for (const duringCancel of [false, true]) {
+    const { dir, signal, engine, state, start, open, binance } = liveRig();
+    let reboot: WickEngine | undefined;
+    let finishCancel!: () => void;
+    const cancelWait = new Promise<void>(resolve => { finishCancel = resolve; });
+    try {
+      await engine.initialize(signal);
+      await start();
+      engine.store.saveRuntimeState({ ...engine.store.getRuntimeState()!, desiredStatus: 'paused', lossCooldownUntil: state.at + 50 });
+      await engine.drain();
+      reboot = open();
+      await reboot.initialize(signal);
+      state.at += 100;
+      const expectedSessionId = reboot.stateView().sessionId;
+      const barrier = delayModeRead(binance);
+      const resuming = reboot.stepOnce(signal);
+      await barrier.reading;
+      const reads = state.reads;
+      const restart = (requestId: string) => reboot!.start({ requestId, expectedSessionId, mode: 'live', confirmLive: true }, 'sess');
+      if (duringCancel) reboot.unwinder.cancelAllMakerUnwinds = () => cancelWait;
+      const queued = duringCancel ? null : restart('before-panic');
+      const panic = reboot.emergencyCancel({ requestId: 'panic', expectedSessionId }, 'sess');
+      if (!duringCancel) await panic;
+      const result = Promise.allSettled([queued ?? restart('during-panic')]);
+      barrier.release();
+      const [attempt] = await result;
+      await resuming;
+      finishCancel();
+      await panic;
+      assert.equal(attempt.status, 'rejected');
+      assert.equal(attempt.reason.code, 'interrupted');
+      assert.ok(state.reads <= reads + 1, '已中断的启动不应发起新预检');
+      assert.equal(reboot.stateView().status, 'paused');
+      assert.equal(reboot.stateView().sessionId, expectedSessionId);
+      assert.equal(reboot.store.getRuntimeState()?.desiredStatus, 'paused');
+      assert.match(reboot.store.getRuntimeState()?.pauseReason ?? '', /急停/);
+      assert.equal((await restart('manual-after-panic')).status, 'running');
+    } finally {
+      finishCancel();
+      await engine.drain();
+      await reboot?.drain();
+      cleanDir(dir);
+    }
+  }
+});
+
+test('#169 热启用时 Gate 最新预检低余额必须生效，迟返的旧后台快照不能解除保护', async () => {
+  for (const oldRefresh of [false, true]) {
+    const { dir, signal, engine, gate, start, enable } = liveRig();
+    let release!: () => void;
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    try {
+      await engine.initialize(signal);
+      await enable(true, false);
+      gate.setBalance('4000', '5000');
+      await start();
+      let delayed: Promise<void> | undefined;
+      if (oldRefresh) {
+        const read = gate.adapter.accountBalance;
+        gate.adapter.accountBalance = async opts => {
+          const high = await read(opts);
+          await waiting;
+          return high;
+        };
+        delayed = engine['refreshBalances'](signal);
+        gate.adapter.accountBalance = read;
+      }
+      // 同一毫秒发起，须按请求顺序而非相同的本地时间戳判断。
+      gate.setBalance('1400', '5000');
+      await enable(true, true);
+      const rt = engine['venueRuntimes'].get('gate')!;
+      assert.equal(rt.marginGuarded, true);
+      release();
+      await delayed;
+      assert.equal(rt.availableUsd, '1400');
+      assert.equal(rt.marginGuarded, true);
+      assert.equal(rt.snapRetainCapUsd, 0);
+      assert.equal(engine.stateView().venues.gate.budgetSummary.enterBudgetUsd, 0);
+    } finally {
+      release();
+      await engine.drain();
+      cleanDir(dir);
+    }
+  }
+});
+
 test('#169 热启用 Bitget 的迟到预检不覆盖 Gate 已刷新的低余额保护', async () => {
   const { dir, signal, engine, gate, state, start, enable, binance } = liveRig();
   try {

@@ -328,6 +328,13 @@ export interface WickHistoryView {
   nextBefore: string | null;
 }
 
+interface VenueBalanceRead {
+  sequence: number;
+  receivedAt: number;
+  balance: VenueAccountBalance;
+}
+type VenueBalanceReads = Partial<Record<CatchVenueId, VenueBalanceRead>>;
+
 interface VenueRuntime {
   venue: CatchVenueId;
   adapter: CatchVenueAdapter;
@@ -344,6 +351,8 @@ interface VenueRuntime {
   marginUsd: string | null;
   freeRatio: number | null;
   balanceUpdatedAt: number | null;
+  balanceRequested: number;
+  balanceApplied: number;
   venuePositionIMUsd: number | null;
   venueOpenOrderIMUsd: number | null;
   quoteMarginFactor: 1 | 2;
@@ -690,6 +699,8 @@ export class WickEngine {
         marginUsd: null,
         freeRatio: null,
         balanceUpdatedAt: null,
+        balanceRequested: 0,
+        balanceApplied: 0,
         venuePositionIMUsd: null,
         venueOpenOrderIMUsd: null,
         quoteMarginFactor: 1,
@@ -1755,7 +1766,7 @@ export class WickEngine {
 
   private async runLivePreflight(
     signal: AbortSignal, afterAwait?: () => void, config = this.config,
-  ): Promise<Partial<Record<CatchVenueId, VenueAccountBalance>>> {
+  ): Promise<VenueBalanceReads> {
     if (this.observeOnly || !this.binanceBinding) {
       throw new ContractError(409, 'live_credentials_required', '当前为免 API 观察模式，请先配置 Gate / Bitget 与 Binance 实盘账户凭据后再启动实盘');
     }
@@ -1763,19 +1774,19 @@ export class WickEngine {
     if (enabled.length === 0) {
       throw new ContractError(400, 'no_venue_enabled', 'Gate 和 Bitget 接针开关均已关闭或未配置账户，请至少启用一个已配场馆后再启动实盘');
     }
-    const out: Partial<Record<CatchVenueId, VenueAccountBalance>> = {};
+    const out: VenueBalanceReads = {};
     for (const rt of enabled) {
       const posMode = await rt.adapter.getPositionMode({ signal });
       afterAwait?.();
       if (posMode !== 'one-way') {
         throw new ContractError(409, 'position_mode_mismatch', `${rt.venue.toUpperCase()} 账户当前为双向持仓模式，请先切换为单向持仓（One-Way）后再启动实盘`);
       }
-      const bal = await rt.adapter.accountBalance({ signal });
+      const read = await this.readVenueBalance(rt, signal);
       afterAwait?.();
-      if (!bal.canTrade) {
+      if (!read.balance.canTrade) {
         throw new ContractError(409, 'account_cannot_trade', `${rt.venue.toUpperCase()} 账户当前不可交易`);
       }
-      out[rt.venue] = bal;
+      out[rt.venue] = read;
     }
     if (this.binanceSource === 'dedicated' && this.binance.preflight) {
       await this.binance.preflight(this.binanceBinding, { signal });
@@ -1796,7 +1807,7 @@ export class WickEngine {
     }
   }
 
-  private async runLivePreflightWithRetry(signal: AbortSignal): Promise<Partial<Record<CatchVenueId, VenueAccountBalance>>> {
+  private async runLivePreflightWithRetry(signal: AbortSignal): Promise<VenueBalanceReads> {
     const totalAttempts = this.preflightRetryDelaysMs.length + 1;
     let lastError: unknown;
     for (let attempt = 0; attempt < totalAttempts; attempt++) {
@@ -1825,7 +1836,7 @@ export class WickEngine {
   private async checkLiveColdStartGate(
     signal: AbortSignal,
     venueOpenReadOkMap: ReadonlyMap<CatchVenueId, boolean>,
-  ): Promise<{ ok: true; balances: Partial<Record<CatchVenueId, VenueAccountBalance>> } | { ok: false; reason: string; credentialsRevoked?: boolean }> {
+  ): Promise<{ ok: true; balances: VenueBalanceReads } | { ok: false; reason: string; credentialsRevoked?: boolean }> {
     if (this.isCredentialsValid && !this.isCredentialsValid()) {
       return { ok: false, reason: '磁盘上的 CEX 接针凭据文件已被移除、改写或权限异常', credentialsRevoked: true };
     }
@@ -2872,7 +2883,7 @@ export class WickEngine {
       if (input.expectedRevision !== this.configRevision) {
         throw new ContractError(409, 'revision_conflict', `配置版本已变更（当前版本 ${this.configRevision}），请刷新后再保存`);
       }
-      let balances: Partial<Record<CatchVenueId, VenueAccountBalance>> | undefined;
+      let balances: VenueBalanceReads | undefined;
       const enabling = this.enabledConfiguredVenues(normalized).some(rt => !prevConfig.venues[rt.venue].enabled);
       if (enabling && !this.observeOnly && this.status !== 'shadow' && (this.mode === 'live' || this.status === 'stopped')) {
         const gen = this.lifecycleGeneration;
@@ -2881,10 +2892,6 @@ export class WickEngine {
           if (this.mode === 'live' && (this.status === 'running' || this.lossCooldownUntil !== null)) {
             const signal = anySignal([this.stopCtrl.signal], this.preflightTimeoutMs);
             balances = await this.runLivePreflight(signal, () => this.assertStartStillValid(gen), normalized);
-            // 已启用场馆在预检期间仍会独立刷新保证金，不得用更早读取的余额覆盖保护状态。
-            for (const venue of CATCH_VENUES) {
-              if (prevConfig.venues[venue].enabled) delete balances[venue];
-            }
           } else if (this.binanceBinding && this.sharesLiveBinance(normalized)) {
             await verifySharedBinanceMode(this.binance, this.binanceBinding, anySignal([this.stopCtrl.signal], this.preflightTimeoutMs));
           }
@@ -2953,13 +2960,16 @@ export class WickEngine {
     input: { requestId: string; mode: WickMode; confirmLive?: boolean; clearHalt?: boolean; expectedRevision?: number; expectedSessionId?: string },
     sessionId: string,
   ): Promise<WickStateView> {
+    // 冷却预检占用队列时，急停可越过排队中的启动，且不会轮转会话。请求必须绑定入队时的代数。
+    const myGen = this.lifecycleGeneration;
+    const duringEmergency = [...this.inFlightCommands.values()].some(c => c.operation === 'emergency-cancel');
     return this.runIdempotent('start', input.requestId, sessionId, input, 'cex-wick-session', async () => {
       this.assertOpen();
+      if (duringEmergency) throw new ContractError(409, 'interrupted', '急停撤单尚未完成，请等待撤单结束后再启动');
       if (this.observeOnly && input.mode === 'live') {
         throw new ContractError(409, 'live_credentials_required', '当前为免 API 观察模式，请先配置 Gate / Bitget 与 Binance 实盘账户凭据后再启动实盘');
       }
-      this.beforeStartCheck?.();
-      const myGen = this.lifecycleGeneration;
+      this.assertStartStillValid(myGen);
 
       if (input.expectedRevision !== undefined && input.expectedRevision !== this.configRevision) {
         throw new ContractError(409, 'revision_conflict', `风控配置已更新至修订 #${this.configRevision}，请刷新核对后再启动`);
@@ -3004,7 +3014,7 @@ export class WickEngine {
         if (today.netPnlUsd <= -this.config.dailyLossLimitUsd) {
           throw new ContractError(409, 'daily_loss_limit', `今日实盘已实现亏损 $${Math.abs(today.netPnlUsd).toFixed(2)} 已达上限 $${this.config.dailyLossLimitUsd}`);
         }
-        let bals: Partial<Record<CatchVenueId, VenueAccountBalance>>;
+        let bals: VenueBalanceReads;
         try {
           bals = await this.runLivePreflight(this.stopCtrl.signal, () => this.assertStartStillValid(myGen));
         } catch (error) {
@@ -3048,6 +3058,7 @@ export class WickEngine {
 
       if (input.mode === 'live') {
         await this.recorder.endSession('switch_to_live', this.now());
+        this.assertStartStillValid(myGen);
         this.effectiveLeverageByKey.clear();
         this.leverageBackoffUntil.clear();
         for (const rt of this.venueRuntimes.values()) rt.lastBudgetTrimAt = 0;
@@ -3057,6 +3068,7 @@ export class WickEngine {
         for (const rt of this.venueRuntimes.values()) rt.otherMarginDragUsd = 0;
       }
 
+      this.assertStartStillValid(myGen);
       this.haltReason = null;
       this.mode = input.mode;
       this.status = input.mode === 'live' ? 'running' : 'shadow';
@@ -3230,10 +3242,12 @@ export class WickEngine {
           lossCooldownUntil: null,
         });
       }
-      await Promise.all([
+      const cancellations = await Promise.allSettled([
         ...[...this.venueRuntimes.values()].map(rt => rt.quoter.cancelAll(this.mode, this.stopCtrl.signal)),
         this.unwinder.cancelAllMakerUnwinds(this.stopCtrl.signal, this.config),
       ]);
+      const failed = cancellations.find(result => result.status === 'rejected');
+      if (failed) throw failed.reason;
       if (this.stopping) return { referenceId: this.sessionId, value: this.stateView() };
       if (this.status !== 'halted') {
         if (this.store.listActivePositions('live').length > 0) {
@@ -3732,18 +3746,26 @@ export class WickEngine {
     return this.now() - rt.balanceUpdatedAt >= BALANCE_STALE_FAILCLOSED_MS;
   }
 
-  private applyVenueBalances(bals: Partial<Record<CatchVenueId, VenueAccountBalance>>): void {
-    const at = this.now();
-    for (const [venue, bal] of Object.entries(bals) as [CatchVenueId, VenueAccountBalance | undefined][]) {
-      if (!bal) continue;
-      const rt = this.venueRuntimes.get(venue);
-      if (!rt) continue;
-      this.applySingleVenueBalance(rt, bal, at);
-    }
-    this.balancesUpdatedAt = at;
+  private async readVenueBalance(rt: VenueRuntime, signal: AbortSignal): Promise<VenueBalanceRead> {
+    const sequence = ++rt.balanceRequested;
+    const balance = await rt.adapter.accountBalance({ signal });
+    return { sequence, receivedAt: this.now(), balance };
   }
 
-  private applySingleVenueBalance(rt: VenueRuntime, bal: VenueAccountBalance, at: number): void {
+  private applyVenueBalances(bals: VenueBalanceReads): void {
+    for (const venue of CATCH_VENUES) {
+      const read = bals[venue];
+      const rt = this.venueRuntimes.get(venue);
+      if (rt && read) this.applySingleVenueBalance(rt, read);
+    }
+  }
+
+  private applySingleVenueBalance(rt: VenueRuntime, read: VenueBalanceRead): boolean {
+    // 预检和独立刷新可能交错，甚至同毫秒返回。只有已应用的更新请求能使当前读数失效。
+    if (read.sequence <= rt.balanceApplied) return false;
+    rt.balanceApplied = read.sequence;
+    const { balance: bal, receivedAt: at } = read;
+    this.balancesUpdatedAt = Math.max(this.balancesUpdatedAt ?? 0, at);
     const avail = Number(bal.availableBalance);
     const margin = Number(bal.totalMarginBalance);
     const ratio = Number.isFinite(avail) && Number.isFinite(margin) && margin > 0 ? avail / margin : null;
@@ -3761,6 +3783,7 @@ export class WickEngine {
     }
     const skipRetainRatchet = (rt.lastBudgetTrimAt > 0 && at <= rt.lastBudgetTrimAt) || rt.quoter.hasUnsettledLiveSlots();
     this.reevaluateVenueMarginGuard(rt, avail, margin, ratio, skipRetainRatchet);
+    return true;
   }
 
   private reevaluateVenueMarginGuard(
@@ -3816,13 +3839,13 @@ export class WickEngine {
     await Promise.allSettled([
       ...enabled.map(async rt => {
         try {
-          const [bal, positions, openOrders] = await Promise.all([
-            rt.adapter.accountBalance({ signal }),
+          const [read, positions, openOrders] = await Promise.all([
+            this.readVenueBalance(rt, signal),
             rt.adapter.positions({ signal }),
             rt.adapter.allOpenOrdersDetailed({ signal }).catch(() => null),
           ]);
           if (signal.aborted || this.stopping) return;
-          this.applySingleVenueBalance(rt, bal, this.now());
+          if (!this.applySingleVenueBalance(rt, read)) return;
           const posIm = positions.reduce((sum, p) => {
             const qty = Math.abs(Number(p.amount));
             const px = Number(p.markPrice || p.entryPrice);

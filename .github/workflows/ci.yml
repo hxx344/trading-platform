@@ -275,7 +275,7 @@ jobs:
           retention-days: 1
           if-no-files-found: ignore
 
-  # Headless Chrome acceptance runs in 2 balanced shards at concurrency=2 using the same immutable duration snapshot.
+  # Both Chrome shards use the same frozen snapshot. Run three test files per runner, each in isolated contexts.
   web-browser:
     name: web-browser (${{ matrix.shard }})
     needs: platform-plan
@@ -299,6 +299,8 @@ jobs:
         name: 前端组件交错、注销恢复与生产首屏预算（替身 Chrome）
         env:
           BROWSER_SHARD: ${{ matrix.shard }}/2
+          TP_BROWSER_CONCURRENCY: '3'
+          NODE_COMPILE_CACHE: ${{ runner.temp }}/node-compile-cache
           TP_WEB_BASELINE_REPORT: ${{ runner.temp }}/web-loading-baseline.json
           TEST_DURATIONS_FILE: ${{ runner.temp }}/ci-cache/test-durations-snapshot.json
           TEST_TIMINGS_OUT: ${{ runner.temp }}/timings-browser-${{ matrix.shard }}.json

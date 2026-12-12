@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
+import { listSegments, openSpool, readSegment } from '../tools/varlighter/reference-spool.ts';
+import { windowReport } from '../tools/varlighter/lab-window.ts';
+import { makeTempDir } from './helpers/temp-dir.ts';
+import { gunzipSync } from 'node:zlib';
 import { startStream } from '../tools/varlighter/reference-stream.ts';
 
 const NOW = 1_800_000_000_000;
@@ -119,7 +123,60 @@ test('接收两腿间发生时钟回拨，先到的未来价不能进入样本',
   t.mock.timers.setTime(NOW - 100);
   first.book('io:MU');
   assert.equal(of('sample').length, 0);
-  assert.equal(of('gap')[0].aLagMs, -100);
+  assert.equal(of('gap').find(r => r.reason === 'future')?.aLagMs, -100);
+  const dir = makeTempDir('lab-rollback-', t), spool = openSpool(dir, 3);
+  for (const row of of('connect').concat(of('gap'))) spool.write(row);
+  spool.close();
+  const text = listSegments(dir).map(n => gunzipSync(readSegment(dir, n)).toString()).join('');
+  assert.equal(text.match(/clock_rollback/g)?.length, 1);
+});
+
+test('逆序限频期间切入回放仍有缺口，不能用后续合格样本推算净收益', t => {
+  const { first, rows } = capture(t);
+  first.book('xyz:MU');
+  t.mock.timers.tick(10);
+  first.book('xyz:MU', NOW - 1);
+  t.mock.timers.tick(100);
+  first.book('xyz:MU', NOW - 2);
+  t.mock.timers.tick(140);
+  for (const [i, coin] of ['xyz:MU', 'io:MU'].entries()) {
+    first.frame('orderUpdates', [{ order: { coin, oid: i, reduceOnly: false }, statusTimestamp: Date.now() }]);
+    first.frame('userFills', { user, isSnapshot: false, fills: [{ coin, time: Date.now(), oid: i, tid: i,
+      side: i ? 'A' : 'B', px: '100', sz: '1', fee: '0', startPosition: '0', closedPnl: '0' }] });
+  }
+  t.mock.timers.tick(50);
+  first.book('xyz:MU'); first.book('io:MU');
+  const dir = makeTempDir('lab-reversed-', t), spool = openSpool(dir, 3);
+  rows.forEach(row => spool.write(row));
+  spool.close();
+  const report = windowReport(dir, 'MU', NOW + 100, NOW + 1000);
+  assert.equal(report.gaps, 1);
+  assert.equal(report.variants[0].entries, 1);
+  assert.equal(report.edges, false);
+  assert.ok(report.variants.every(v => v.netUsd === null));
+});
+
+test('两次巡检之间收到已过期同源帧也不能续期或被新样本掩盖', t => {
+  const { first, rows } = capture(t);
+  first.book('xyz:MU', NOW - 600);
+  first.book('io:MU', NOW - 600);
+  t.mock.timers.tick(1500);
+  first.book('xyz:MU', NOW - 600);
+  t.mock.timers.tick(50);
+  for (const [i, coin] of ['xyz:MU', 'io:MU'].entries()) {
+    first.frame('orderUpdates', [{ order: { coin, oid: i, reduceOnly: false }, statusTimestamp: Date.now() }]);
+    first.frame('userFills', { user, isSnapshot: false, fills: [{ coin, time: Date.now(), oid: i, tid: i,
+      side: i ? 'A' : 'B', px: '100', sz: '1', fee: '0', startPosition: '0', closedPnl: '0' }] });
+  }
+  t.mock.timers.tick(50);
+  first.book('xyz:MU'); first.book('io:MU');
+  const dir = makeTempDir('lab-stale-', t), spool = openSpool(dir, 3);
+  rows.forEach(row => spool.write(row));
+  spool.close();
+  const report = windowReport(dir, 'MU', NOW + 1200, NOW + 1900);
+  assert.equal(report.gaps, 1);
+  assert.equal(report.variants[0].entries, 1);
+  assert.ok(report.variants.every(v => v.netUsd === null));
 });
 
 test('断开后旧回调和单腿均失效，退避重订，停止后不再连接或发事件', t => {

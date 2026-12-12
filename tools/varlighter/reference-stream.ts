@@ -143,15 +143,16 @@ export function startStream(reference: string, emit: (row: Row) => void, onStuck
       pending.delete('io:' + s);
     } else pending.clear();
     const run = lastGap.get(s);
-    if (run?.reason === reason) {
-      if (reason === 'stale' || reason === 'missingLeg') {
-        if (run.aAt === aAt && run.bAt === bAt) {
-          if (!run.count) run.first = now;
-          run.last = now;
-          run.count++;
-          return;
-        }
-      } else if (now - run.last < 1_000) return;
+    const repeated = reason === 'stale' || reason === 'missingLeg';
+    if (run?.reason === reason && (repeated ? run.aAt === aAt && run.bAt === bAt : now - run.last < 1_000)) {
+      // 同一毫秒且没有任何同标的事件穿插时，已写出的标记覆盖相同窗口。
+      if (!repeated && now === run.last) return;
+      if (!run.count) run.first = now;
+      run.last = now;
+      run.aAt = aAt;
+      run.bAt = bAt;
+      run.count++;
+      return;
     }
     if (s) flush(s, now);
     else flushAll(now);
@@ -165,11 +166,12 @@ export function startStream(reference: string, emit: (row: Row) => void, onStuck
     if (now < latest) {
       // 先按回拨前最后见到的时间结清，避免发出倒置的缺口区间。
       flushAll(latest);
+      const previous = new Map(pending);
+      gap('', 'clock_rollback', now);
       for (const s of SYMBOLS) {
-        const a = pending.get('xyz:' + s), b = pending.get('io:' + s);
+        const a = previous.get('xyz:' + s), b = previous.get('io:' + s);
         if ((a && a.received > now) || (b && b.received > now)) gap(s, 'future', now, a?.at ?? null, b?.at ?? null);
       }
-      gap('', 'clock_rollback', now);
       metrics?.resetIntervals();
     }
     latest = now;
@@ -179,7 +181,7 @@ export function startStream(reference: string, emit: (row: Row) => void, onStuck
   // 在标记和成交之前写出对应标的的缺口，同毫秒也按实际接收顺序失效。
   function beforeAccountEvent(key: string, now: number) {
     flush(key.slice(key.indexOf(':') + 1), now);
-    lastGap.delete('');
+    flush('', now);
   }
 
   function disconnect(reason: string) {
@@ -222,7 +224,10 @@ export function startStream(reference: string, emit: (row: Row) => void, onStuck
       }
       if (!at || at > now) return reject(at ? 'future' : 'timestamp');
       if (prev !== undefined && at < prev) return reject('reversed');
-      if (prev === at) return;
+      if (prev === at) {
+        if (now - at >= TTL_MS) reject('stale');
+        return;
+      }
       newest.set(key, at);
       times.set(key, at);
       if (now - at >= TTL_MS) return reject('stale');
@@ -248,7 +253,7 @@ export function startStream(reference: string, emit: (row: Row) => void, onStuck
         aAt: a.at, aDepthAt: a.at, aIndex: null, aBid0: a.bid, aAsk0: a.ask, aBid1k: a.bid1k, aAsk1k: a.ask1k,
         bAt: b.at, bDepthAt: b.at, bIndex: null, bBid0: b.bid, bAsk0: b.ask, bBid1k: b.bid1k, bAsk1k: b.ask1k,
       };
-      lastGap.delete('');
+      flush('', now);
       metrics?.sample(sample.symbol);
       emit({ kind: 'sample', observedAt: now, aReceivedAt: a.received, bReceivedAt: b.received, ...sample });
     }

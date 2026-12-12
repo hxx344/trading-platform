@@ -159,12 +159,31 @@ test('逐片同样拒绝未封口、无效事件、非法 UTF-8 和超限解压�
   const { root, storage } = fixture(t);
   const row = '{"kind":"sample","version":2,"observedAt":1}';
   for (const text of [row, row.replace('sample', 'account') + '\n', row + '\n\n',
+    '{"kind":"gap","version":3,"observedAt":1,"occurrences":2,"firstObservedAt":1,"lastObservedAt":2}\n',
     Buffer.concat([Buffer.from(row.slice(0, -1) + ',"field":"'), Buffer.of(255), Buffer.from('"}\n')]),
     row + ' '.repeat(MAX_RAW_BYTES) + '\n']) {
     const bytes = gzipSync(text), name = Date.now() + '-0000000000000000-' + hash(bytes) + '.jsonl.gz';
     await assert.rejects(sync(host, root, async (_, path) => path === '/v1/index' ? legacy([name]) : bytes));
   }
   assert.deepEqual(listSegments(storage), []);
+});
+
+test('缓存高于目标时，失败批次不回收原片，完整重试后才清掉已核对的热副本', async t => {
+  const { storage, root, read } = fixture(t, 1);
+  mkdirSync(storage);
+  const time = Date.now() - 74 * 3600_000;
+  const bytes = gzipSync(JSON.stringify({ kind: 'gap', version: 2, observedAt: time }) + '\n');
+  const name = time + '-0000000000000000-' + hash(bytes) + '.jsonl.gz';
+  writeFileSync(join(storage, name), bytes);
+  const partial = join(storage, '.' + 'e'.repeat(32) + '.part');
+  writeFileSync(partial, '');
+  truncateSync(partial, 256 * 1024 * 1024);
+  await assert.rejects(sync(host, root, (h, p) => p === '/v1/index' ? read(h, p) : Promise.resolve(Buffer.alloc(1))), /分片/);
+  assert.deepEqual(readSegment(storage, name), bytes);
+  const result = await sync(host, root, read);
+  assert.equal(result.archive.released, 1);
+  assert.equal(result.archive.hotBytes, 256 * 1024 * 1024 + result.receivedBytes);
+  assert.ok(!listSegments(storage).includes(name));
 });
 
 test('取回期间本地目录被替换或目标被占用时停止写入，保留用户文件', async t => {

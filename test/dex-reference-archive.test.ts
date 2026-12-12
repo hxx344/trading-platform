@@ -5,7 +5,7 @@ import { linkSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { makeTempDir } from './helpers/temp-dir.ts';
-import { archiveSegments, readWindow, syncLock, type LabRow } from '../tools/varlighter/lab-archive.ts';
+import { archiveSegments, hotBytes, readWindow, syncLock, type LabRow } from '../tools/varlighter/lab-archive.ts';
 import { windowReport, windowReports } from '../tools/varlighter/lab-window.ts';
 import { listSegments, openSpool } from '../tools/varlighter/reference-spool.ts';
 
@@ -70,6 +70,47 @@ test('按接收时间定位时钟回拨，合并的缺口跨窗口仍能阻止�
   assert.equal(windowReport(dir, 'MU', T + 4500, T + 9000).gaps, 1);
   assert.equal(windowReport(dir, 'MU', T + 16500, T + 17000).gaps, 0);
   assert.equal(windowReport(dir, 'MU', T + 1000, T + 2000).gaps, 0);
+});
+
+test('时间边界被改到窗口之外也必须报错，不能靠同名热片掩盖索引损坏', t => {
+  const dir = makeTempDir('lab-bounds-', t);
+  const spool = openSpool(dir, 3);
+  spool.write(quote('MU', T - 1));
+  spool.write({ kind: 'gap', observedAt: T, reason: 'missingLeg' });
+  spool.write(quote('MU', T + 60000));
+  spool.close();
+  archiveSegments(dir);
+  const names = listSegments(dir);
+  assert.equal(windowReport(dir, 'MU', T, T + 61000).gaps, 1);
+  const db = new DatabaseSync(join(dir, 'columns-v1.sqlite'));
+  try { db.prepare('UPDATE blocks SET hi=lo WHERE name=?').run(names[0]); }
+  finally { db.close(); }
+  assert.throws(() => windowReport(dir, 'MU', T, T + 61000), /时间索引/);
+  assert.throws(() => archiveSegments(dir, { targetBytes: 0, retained: new Set() }), /时间索引/);
+  assert.deepEqual(listSegments(dir), names);
+});
+
+test('归档中已满两秒或腿间相差超过一秒的盘口留缺口，合法边界可用', t => {
+  const dir = makeTempDir('lab-age-', t), spool = openSpool(dir, 3);
+  for (const [i, [a, b]] of [[2000, 1500], [1500, 499], [1500, 500]].entries()) {
+    const at = T + i;
+    spool.write({ ...quote('MU', at), aAt: at - a, bAt: at - b, aDepthAt: at - a, bDepthAt: at - b });
+  }
+  spool.close();
+  archiveSegments(dir);
+  const r = windowReport(dir, 'MU', T, T + 10);
+  assert.deepEqual([r.gaps, r.samples], [2, 1]);
+  assert.ok(r.variants.every(v => v.netUsd === null));
+});
+
+test('强杀遗留的临时文件计入热缓存，不按文件名删除', t => {
+  const dir = makeTempDir('lab-parts-', t);
+  const path = join(dir, '.' + '0'.repeat(32) + '.part');
+  writeFileSync(path, 'saved');
+  writeFileSync(join(dir, T + '-0000000000000000-' + 'f'.repeat(64) + '.jsonl.gz.455.part'), 'legacy');
+  assert.equal(hotBytes(dir), 11);
+  assert.equal(archiveSegments(dir, { targetBytes: 0, retained: new Set() }).hotBytes, 11);
+  assert.equal(readFileSync(path, 'utf8'), 'saved');
 });
 
 test('坏归档或硬链接不覆盖原件，容量不足保留所有热分片，重试可以继续', t => {

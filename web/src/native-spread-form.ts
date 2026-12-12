@@ -1,5 +1,5 @@
 import { CEX_VENUES, VENUES, VENUE_SETTLE_ASSET, type CexVenue, type SettleAsset, type Venue } from '../../src/contracts.ts';
-import { NATIVE_FUNDING_MAX_PAIRS, parseNativeTicket, type NativeOpenStrategyId, type NativePair } from '../../src/native-contracts.ts';
+import { NATIVE_FUNDING_MAX_PAIRS, parseNativeTicket, type NativeLadder, type NativeOpenStrategyId, type NativePair, type NativeTicket } from '../../src/native-contracts.ts';
 import type { NativePositionAssetClass } from '../../src/connector.ts';
 import type { BalanceCurrency, NativeReadSlot, NativeSpreadPositionPair } from '../../src/dual-leg/native-portfolio.ts';
 import { isDynamicNativeSymbol, isNativeBase, isNativeSymbol, knownEquityTickerOf, nativeBaseOf, nativeVenueSymbol, normalizeNativeSymbol, verifiedEquityBase } from '../../src/live/native-symbols.ts';
@@ -263,12 +263,38 @@ export function prepareVarNativeSpreadImport(
 export interface NativeForm extends NativePair {
   mode: 'open' | 'close' | 'auto'; quantity: string; slippage: string; open: string; close: string; budget: string; rounds: string;
   openStrategy?: NativeOpenStrategyId;
+  sizingMode?: 'fixed' | 'ladder';
+  ladder?: Omit<NativeLadder, 'sizing'>;
 }
+export const blankLevel = () => ({ openPercent: '', closePercent: '', targetUsdt: '' });
+export const emptyLadder = () => ({ levels: [blankLevel(), blankLevel()], minOrderUsdt: '', maxOrderUsdt: '', repeat: false });
 export function makeNativeTicket(form: NativeForm) {
+  const draft = form.mode === 'auto' && form.sizingMode === 'ladder' ? form.ladder ?? emptyLadder() : undefined;
+  const ladder = draft && {
+    levels: draft.levels.map(level => ({
+      openPercent: level.openPercent.trim(), closePercent: level.closePercent.trim(), targetUsdt: level.targetUsdt.trim(),
+    })),
+    minOrderUsdt: draft.minOrderUsdt.trim(), maxOrderUsdt: draft.maxOrderUsdt.trim(), repeat: draft.repeat,
+  };
   return parseNativeTicket({ symbol: form.symbol.trim().toUpperCase(), longVenue: form.longVenue, shortVenue: form.shortVenue, action: form.mode === 'close' ? 'close' : 'open',
-    quantity: form.quantity.trim(), slippageBps: Number(form.slippage), ...(form.mode === 'auto' ? { automation: {
-      openPercent: form.open.trim(), closePercent: form.close.trim(), maxLegUsdt: form.budget.trim(), rounds: Number(form.rounds), openStrategy: form.openStrategy,
+    quantity: ladder ? '0' : form.quantity.trim(), slippageBps: Number(form.slippage), ...(form.mode === 'auto' ? { automation: {
+      openPercent: ladder?.levels[0]?.openPercent ?? form.open.trim(), closePercent: ladder?.levels[0]?.closePercent ?? form.close.trim(),
+      maxLegUsdt: ladder?.levels.at(-1)?.targetUsdt ?? form.budget.trim(), rounds: ladder?.repeat ? 1 : Number(form.rounds),
+      openStrategy: form.openStrategy, ...(ladder ? { ladder } : {}),
     } } : {}) });
+}
+
+/** Compare normalized contracts. Only the amount conversion belongs to the execution service. */
+export function checkNativePreview(sent: NativeTicket, received: NativeTicket) {
+  const response = parseNativeTicket(received);
+  if (sent.automation?.ladder) {
+    if (!response.automation?.ladder?.sizing) throw new Error('服务未确认梯度数量，请重新预览。');
+    delete response.automation.ladder.sizing;
+    response.quantity = '0';
+  }
+  if (JSON.stringify(response) !== JSON.stringify(parseNativeTicket(sent))) {
+    throw new Error('服务返回的委托或自动规则与所选参数不一致，请重新预览。');
+  }
 }
 
 export type NativeSlotState = 'live' | 'stale' | 'loading' | 'error';

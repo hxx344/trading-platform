@@ -19,7 +19,7 @@ export interface LegRuleReads {
 
 interface PairOrderRules {
   checkInstrument(job: PairJob, leg: PlannedLeg, reads: LegRuleReads, hedgeQuantity?: string): Promise<void>;
-  checkLeadBudget(job: PairJob, leg: PlannedLeg, notional: () => string): void;
+  checkLeadBudget(job: PairJob, leg: PlannedLeg, notional: () => string, quote: Quote): void;
   leadEndCode(code: string): Job['endCode'];
   hedgeWaitReason(code: string): string | undefined;
 }

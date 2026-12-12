@@ -142,6 +142,43 @@ async function hold(h: Harness) {
   await sample(h, 1);
 }
 
+const sustainedLadder = { ...manual, quantity: '0', automation: { ...oldAutomation, openStrategy: 'sustained-30s', maxLegUsdt: '2000',
+  ladder: { minOrderUsdt: '10', maxOrderUsdt: '400', repeat: false, levels: [
+    { openPercent: '1', closePercent: '0.2', targetUsdt: '1000' }, { openPercent: '2', closePercent: '1', targetUsdt: '2000' },
+  ] } } };
+
+test('金额梯度切档重新累计 30 秒，持仓时再加仓也需持续达标，减仓不等开仓计时', () => fixture(async (h, controls) => {
+  const plan = await h.ex.nativePreview(sustainedLadder, SESSION);
+  h.ex.startNative(confirm(plan.id), SESSION);
+  await sample(h);
+  for (let i = 0; i < 5; i++) await sample(h, 5_000);
+  h.binance.setBook(manual.symbol, { bid: '97999', ask: '98000' });
+  await sample(h, 5_000);
+  await hold(h);
+  const opening = h.ex.nativeState().jobs[0]!;
+  assert.equal((await settle(h, opening.id)).status, 'completed');
+  await sample(h);
+  assert.equal(controls.nextPollDelayMs(300), 4_700);
+  await sample(h);
+  for (let i = 0; i < 5; i++) await sample(h, 5_000);
+  assert.equal(controls.submitted.length, 1);
+  h.bybit.setBook(manual.symbol, { bid: '97996', ask: '97998' });
+  await sample(h, 1);
+  assert.equal(h.ex.nativeState().jobs.find(job => job.status === 'accepted')?.action, 'close');
+}));
+
+test('二次预览期间切为只平不开，旧加仓预览不能获准', () => fixture(async (h, controls) => {
+  const plan = await h.ex.nativePreview({ ...sustainedLadder, automation: { ...sustainedLadder.automation, openStrategy: 'immediate' } }, SESSION);
+  h.ex.startNative(confirm(plan.id), SESSION);
+  await sample(h);
+  await settle(h, h.ex.nativeState().jobs[0]!.id);
+  await sample(h);
+  controls.afterPreview = () => { h.ex.stopNative(plan.id, { session: SESSION, requestId: randomUUID(), closeOnly: true }); };
+  await sample(h);
+  assert.equal(h.ex.nativeState().rules[0]!.closeOnly, true);
+  assert.equal(controls.submitted.length, 1);
+}));
+
 for (const strategy of [undefined, 'sustained-30s'] as const) {
   test(`${strategy ?? '旧即时'}规则使用同一原生受理入口、持仓归属与结果查询`, () => fixture(async (h, controls) => {
     const manualPreview = await h.ex.nativePreview(manual, SESSION);
@@ -474,6 +511,36 @@ test('两次同版接管都核对了同一在途任务时可继续管理该规�
   await sample(h);
   assert.deepEqual([h.ex.nativeState().rules[0]!.phase, h.ex.nativeState().rules[0]!.held], ['holding', '0.01']);
 }));
+
+const rollback269Source = process.env.TP_NATIVE_ROLLBACK_269_SOURCE;
+test('v0.269.1 接管梯度规则仅核对已受理任务，旧版停止后升级不重开', { skip: !rollback269Source && '未设置 TP_NATIVE_ROLLBACK_269_SOURCE' }, async t => {
+  assert.ok(rollback269Source);
+  assert.equal(JSON.parse(readFileSync(resolve(rollback269Source, 'package.json'), 'utf8')).version, '0.269.1');
+  const [executor, rules, store] = await Promise.all(['executor.ts', 'native-spread/rules.ts', 'store.ts']
+    .map(file => import(pathToFileURL(resolve(rollback269Source, 'src', file)).href)));
+  const legacy: LegacyNative = { createExecutor: executor.createExecutor, createNativeRules: rules.createNativeRules, openStore: store.openStore };
+  for (const phase of ['waiting', 'holding', 'working']) await t.test(phase, () => fixture(async (h, controls) => {
+    const { id } = await h.ex.nativePreview(sustainedLadder, SESSION);
+    h.ex.startNative(confirm(id), SESSION);
+    if (phase !== 'waiting') {
+      await sample(h); await hold(h);
+      const job = h.ex.nativeState().jobs[0]!;
+      assert.equal((await settle(h, job.id)).status, 'completed');
+      if (phase === 'holding') await sample(h);
+    }
+    assert.equal(h.ex.nativeState().rules[0]!.phase, phase);
+    controls.rollback(legacy);
+    await sample(h);
+    const rule = h.ex.nativeState().rules[0]!;
+    assert.equal(rule.phase, phase === 'working' ? 'ended' : 'review');
+    assert.equal(rule.positionVerified, false);
+    h.ex.stopNative(id);
+    controls.restart();
+    await sample(h);
+    assert.equal(h.ex.nativeState().rules[0]!.phase, 'ended');
+    assert.equal(h.ex.nativeState().jobs.length, phase === 'waiting' ? 0 : 1);
+  }));
+});
 
 const rollbackSource = process.env.TP_NATIVE_ROLLBACK_SOURCE;
 test('从 v0.165.0 归档加载原规则和执行器，接管同一 SQLite 后再次升级', { skip: !rollbackSource && '未设置 TP_NATIVE_ROLLBACK_SOURCE' }, async t => {

@@ -5,8 +5,54 @@ import { isNativeSymbol } from './live/native-symbols.ts';
 export interface NativePair { symbol: string; longVenue: Venue; shortVenue: Venue }
 const NATIVE_OPEN_STRATEGIES = ['immediate', 'sustained-30s'] as const;
 export type NativeOpenStrategyId = typeof NATIVE_OPEN_STRATEGIES[number];
-export interface NativeAutomation { openPercent: string; closePercent: string; maxLegUsdt: string; rounds: number; openStrategy?: NativeOpenStrategyId }
+export interface NativeLevel { openPercent: string; closePercent: string; targetUsdt: string }
+export interface LadderSizing { price: string; step: string; minQuantity: string; maxQuantity: string; minNotional: string }
+export interface NativeLadder {
+  levels: NativeLevel[]; minOrderUsdt: string; maxOrderUsdt: string; repeat: boolean;
+  /** Only the executor supplies the sizing in a confirmed plan. */
+  sizing?: LadderSizing;
+}
+export const MAX_NATIVE_LEVELS = 10;
+export interface NativeAutomation {
+  openPercent: string; closePercent: string; maxLegUsdt: string; rounds: number; openStrategy?: NativeOpenStrategyId; ladder?: NativeLadder;
+}
 export interface NativeTicket extends NativePair { action: Action; quantity: string; slippageBps: number; automation?: NativeAutomation }
+
+function parseLadder(value: unknown): NativeLadder {
+  const input = exactKeys(value, ['levels', 'minOrderUsdt', 'maxOrderUsdt', 'repeat'], ['sizing']);
+  if (!Array.isArray(input.levels) || !input.levels.length || input.levels.length > MAX_NATIVE_LEVELS || typeof input.repeat !== 'boolean') {
+    return reject('native_ladder', `金额梯度需要 1 至 ${MAX_NATIVE_LEVELS} 档和有效的循环方式`);
+  }
+  const minOrderUsdt = decimalField(input.minOrderUsdt, '单笔开仓下限');
+  const maxOrderUsdt = decimalField(input.maxOrderUsdt, '单笔上限');
+  if (cmp(minOrderUsdt, maxOrderUsdt) > 0) reject('native_ladder', '单笔开仓下限不能超过上限');
+  const levels: NativeLevel[] = [];
+  for (const item of input.levels) {
+    const row = exactKeys(item, ['openPercent', 'closePercent', 'targetUsdt']);
+    const label = `第 ${levels.length + 1} 档`;
+    const openPercent = decimalField(row.openPercent, label + '开仓价差', 'any');
+    const closePercent = decimalField(row.closePercent, label + '减仓价差', 'any');
+    const targetUsdt = decimalField(row.targetUsdt, label + '累计额度');
+    if (cmp(openPercent, closePercent) <= 0 || cmp(closePercent, '-100') <= 0) {
+      reject('native_ladder', label + '开仓价差须高于减仓价差，减仓价差须大于 -100%');
+    }
+    const prev = levels.at(-1);
+    if (prev && (cmp(openPercent, prev.openPercent) <= 0 || cmp(closePercent, prev.closePercent) <= 0 || cmp(targetUsdt, prev.targetUsdt) <= 0)) {
+      reject('native_ladder', label + '开仓价差、减仓价差和累计额度均须高于上一档');
+    }
+    levels.push({ openPercent, closePercent, targetUsdt });
+  }
+  const ladder: NativeLadder = { levels, minOrderUsdt, maxOrderUsdt, repeat: input.repeat };
+  if (input.sizing !== undefined) {
+    const raw = exactKeys(input.sizing, ['price', 'step', 'minQuantity', 'maxQuantity', 'minNotional']);
+    ladder.sizing = {
+      price: decimalField(raw.price, '换算价格'), step: decimalField(raw.step, '共同步长'),
+      minQuantity: decimalField(raw.minQuantity, '最小下单量'), maxQuantity: decimalField(raw.maxQuantity, '最大下单量'),
+      minNotional: decimalField(raw.minNotional, '交易所最小名义额', 'nonnegative'),
+    };
+  }
+  return ladder;
+}
 export function parseNativeTicket(input: unknown): NativeTicket {
   const row = exactKeys(input, ['symbol', 'longVenue', 'shortVenue', 'action', 'quantity', 'slippageBps'], ['automation']);
   if (typeof row.symbol !== 'string' || !isNativeSymbol(row.symbol)) return reject('invalid_value', '原生 USDT 永续合约无效');
@@ -14,14 +60,24 @@ export function parseNativeTicket(input: unknown): NativeTicket {
   const longVenue = oneOf(row.longVenue, VENUES, '做多交易所'), shortVenue = oneOf(row.shortVenue, VENUES, '做空交易所');
   if (longVenue === shortVenue) reject('same_venue', '多空两腿须选择不同交易所');
   const action = oneOf(row.action, ['open', 'close'] as const, '开平仓');
-  const ticket: NativeTicket = { symbol, longVenue, shortVenue, action, quantity: decimalField(row.quantity, '每腿基础币数量'), slippageBps: integer(row.slippageBps, 1, 1000, '价格保护基点') };
+  const ticket: NativeTicket = { symbol, longVenue, shortVenue, action, quantity: decimalField(row.quantity, '每腿基础币数量', row.automation === undefined ? 'positive' : 'nonnegative'), slippageBps: integer(row.slippageBps, 1, 1000, '价格保护基点') };
   if (row.automation === undefined) return ticket;
-  const rule = exactKeys(row.automation, ['openPercent', 'closePercent', 'maxLegUsdt', 'rounds'], ['openStrategy']);
+  const rule = exactKeys(row.automation, ['openPercent', 'closePercent', 'maxLegUsdt', 'rounds'], ['openStrategy', 'ladder']);
   const openStrategy = rule.openStrategy === undefined ? 'immediate' : oneOf(rule.openStrategy, NATIVE_OPEN_STRATEGIES, '开仓触发方式');
   const openPercent = decimalField(rule.openPercent, '开仓价差', 'any'), closePercent = decimalField(rule.closePercent, '平仓价差', 'any');
   if (action !== 'open' || cmp(openPercent, closePercent) <= 0 || cmp(closePercent, '-100') <= 0) reject('native_threshold', '自动规则须从开仓开始，开仓阈值须高于平仓阈值，平仓阈值须大于 -100%');
-  return { ...ticket, automation: { openPercent, closePercent, maxLegUsdt: decimalField(rule.maxLegUsdt, '每腿开仓名义额上限'),
-    rounds: integer(rule.rounds, 1, 100, '完整开平轮数'), ...(openStrategy === 'immediate' ? {} : { openStrategy }) } };
+  const maxLegUsdt = decimalField(rule.maxLegUsdt, '每腿开仓名义额上限');
+  const rounds = integer(rule.rounds, 1, 100, '完整开平轮数');
+  const ladder = rule.ladder === undefined ? undefined : parseLadder(rule.ladder);
+  if (ladder && (openPercent !== ladder.levels[0]!.openPercent || closePercent !== ladder.levels[0]!.closePercent
+    || maxLegUsdt !== ladder.levels.at(-1)!.targetUsdt || (ladder.repeat && rounds !== 1))) {
+    reject('native_ladder', '规则阈值、总额度或轮数与梯度配置不一致');
+  }
+  if (ladder && !ladder.sizing) {
+    if (ticket.quantity !== '0') reject('native_ladder', '金额梯度按实时报价换算数量');
+  } else if (ticket.quantity === '0') reject('invalid_decimal', '每腿基础币数量必须为正');
+  return { ...ticket, automation: { openPercent, closePercent, maxLegUsdt, rounds,
+    ...(openStrategy === 'immediate' ? {} : { openStrategy }), ...(ladder ? { ladder } : {}) } };
 }
 
 export type NativeBooks = readonly [{ bid: string; ask: string }, { bid: string; ask: string }];

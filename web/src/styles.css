@@ -1426,3 +1426,25 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
   .aster-desk .token-regime-head-actions{width:100%}
   .aster-desk .token-regime-field input,.aster-desk .token-regime-field select,.aster-desk .token-regime-search-input{font-size:16px}
 }
+/* 原生跨所 · 金额梯度 */
+.oil-page .ns-ladder{display:grid;gap:7px;min-width:0;color:var(--text-secondary);font-size:12px}
+.oil-page .ns-level-head,.oil-page .ns-repeat,.oil-page .ns-ladder .text-button{display:flex;align-items:center;gap:6px}
+.oil-page .ns-level-head{justify-content:space-between}
+.oil-page .ns-level-head strong{color:var(--text-primary);font-size:13px}
+.oil-page .ns-ladder .text-button{border:0;background:none;border-radius:var(--radius-sm);cursor:pointer}
+.oil-page .ns-ladder .text-button:disabled{opacity:.45;cursor:not-allowed}
+.oil-page .ns-ladder .text-button:enabled:hover{background:var(--surface-4);color:var(--accent)}
+.oil-page .ns-level-row{display:grid;grid-template-columns:14px repeat(2,minmax(0,1fr)) minmax(0,1.15fr) 23px;align-items:center;gap:6px}
+.oil-page .ns-level-row input{min-width:0;width:100%;padding-inline:6px;font-variant-numeric:tabular-nums}
+.oil-page .ns-level-row .text-button{padding:0;justify-content:center;min-height:32px;color:var(--text-secondary)}
+.oil-page .ns-ladder small,.oil-page .ns-repeat{font-size:12px;line-height:1.65;color:var(--text-secondary)}
+.oil-page label.ns-repeat{flex-direction:row;cursor:pointer}
+.oil-page .ns-repeat input[type=checkbox]{width:16px;height:16px;min-height:0;margin:0;flex:none}
+.oil-page .ns-order-text{white-space:pre-line;overflow-wrap:anywhere}
+.oil-page .ns-rule-body{display:grid;gap:6px;padding:0 14px 14px;font-size:13px;line-height:1.65;overflow-wrap:anywhere}
+.oil-page .ns-rule-body>.button{justify-self:start}
+.oil-page .ns-ladder-summary{color:var(--text-secondary);font-size:13px;line-height:1.8;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.oil-page .ns-ladder-summary table{width:100%;max-width:680px;table-layout:fixed;border-collapse:collapse;font-size:12px;margin-top:6px}
+.oil-page .ns-ladder-summary :is(th,td){padding:5px 3px;text-align:right;border-bottom:1px solid var(--surface-4)}
+.oil-page .ns-ladder-summary th{background:var(--surface-3);font-weight:500}
+.oil-page .ns-ladder-summary td{color:var(--text-primary)}

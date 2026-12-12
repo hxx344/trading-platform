@@ -173,6 +173,8 @@ test('回退预览：补充模块文档边界，配置可判定时出结论，�
   assert.equal(item(native, 'native-sustained-rules').verdict, 'unknown');
   const noNative = report('v0.166.0', 'v0.165.0');
   assert.equal(item(noNative, 'native-sustained-rules').verdict, 'compatible');
+  assert.equal(item(report('v0.270.0', 'v0.269.1', facts({ nativeConfigured: true })), 'native-amount-ladder').verdict, 'unknown');
+  assert.equal(item(report('v0.270.0', 'v0.269.1'), 'native-amount-ladder').verdict, 'compatible');
 
   const ant = report('v0.80.3', 'v0.80.2', facts({ config: { monitor: { anthropic: {} } } }));
   assert.equal(item(ant, 'monitor-ant-binance-symbol').verdict, 'manual');
@@ -254,7 +256,7 @@ test('回退规则表：README 行与规则双向对应，id 唯一、版本已�
   assert.ok(ROLLBACK_RULES.every(rule => !newer(rule.before, ROLLBACK_KNOWN_RELEASES_THROUGH)));
   // Rules past the review mark are only the ones registered ahead with their own change (the ASTER pairs' removal); the
   // range between stays an unreviewed item until it is reviewed one by one.
-  assert.deepEqual(ROLLBACK_RULES.filter(rule => newer(rule.before, ROLLBACK_RULES_REVIEWED_THROUGH)).map(rule => rule.id), ['native-okx-account', 'native-gate', 'native-lighter', 'native-rh-lighter', 'native-hl-xyz', 'cex-wick-config', 'cex-wick-page', 'retired-pairs-accounts', 'retired-pairs-empty-config']);
+  assert.deepEqual(ROLLBACK_RULES.filter(rule => newer(rule.before, ROLLBACK_RULES_REVIEWED_THROUGH)).map(rule => rule.id), ['native-amount-ladder', 'native-okx-account', 'native-gate', 'native-lighter', 'native-rh-lighter', 'native-hl-xyz', 'cex-wick-config', 'cex-wick-page', 'retired-pairs-accounts', 'retired-pairs-empty-config']);
 });
 
 test('回退预览：v0.205.0 回到 v0.204.0 时仍有 Hyperliquid 账户文件即阻断', () => {

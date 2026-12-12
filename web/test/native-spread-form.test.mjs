@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  balanceCurrencyLabel, formatFundingRate, formatNativeMoney, formatNativePercent, formatNativePrice, formatNativeQty, hasOkxMarginMismatch,
+  balanceCurrencyLabel, checkNativePreview, formatFundingRate, formatNativeMoney, formatNativePercent, formatNativePrice, formatNativeQty, hasOkxMarginMismatch,
   matchNativeSymbols, nativeFundingKey, nativeFundingPath,
   isPortfolioStale, makeNativeTicket, nativeAssetClassLabel, nativeMarginModeLabel, nativeOpportunity, nativePair, nativeReadState,
   prefillNativeClose, prepareNativeSpreadImport, prepareVarNativeSpreadImport, varScreenerNativeHref,
@@ -311,6 +311,26 @@ test('Var 筛选跳转链接：支持 1:1 加密与已核对 1:1 股票/ETF 永�
   assert.equal(nativePair('KAITOUSDT', 'binance', 'binance'), null);
   assert.equal(nativePair('LUNAUSDT', 'binance', 'bybit'), null);
   assert.equal(nativePair('USDTUSDT', 'binance', 'bybit'), null);
+});
+
+test('金额梯度只发送用户档位，忽略旧数量并逐档核对服务端回显，切换模式不携带循环', () => {
+  const form = { symbol: 'ETHUSDT', longVenue: 'binance', shortVenue: 'bybit', quantity: '0.025', mode: 'auto', sizingMode: 'ladder', slippage: '10',
+    open: '0.7', close: '-0.05', budget: '200', rounds: '3', openStrategy: 'sustained-30s',
+    ladder: { minOrderUsdt: '10', maxOrderUsdt: '95', repeat: true, levels: [
+      { openPercent: ' 1.00', closePercent: '0', targetUsdt: '100' }, { openPercent: '2', closePercent: '1', targetUsdt: '300' },
+    ] } };
+  const sent = makeNativeTicket(form);
+  assert.deepEqual([sent.quantity, sent.automation.maxLegUsdt, sent.automation.rounds, sent.automation.openPercent], ['0', '300', 1, '1']);
+  assert.throws(() => checkNativePreview(sent, sent), /换算|梯度数量/);
+  const received = structuredClone(sent);
+  received.quantity = '0.04';
+  received.automation.ladder.sizing = { price: '2000', step: '0.01', minQuantity: '0.01', maxQuantity: '10', minNotional: '5' };
+  checkNativePreview(sent, received);
+  received.automation.ladder.levels[1].openPercent = '3';
+  assert.throws(() => checkNativePreview(sent, received), /不一致/);
+  assert.equal(makeNativeTicket({ ...form, sizingMode: 'fixed' }).automation.ladder, undefined);
+  assert.equal(makeNativeTicket({ ...form, mode: 'close' }).automation, undefined);
+  assert.equal(makeNativeTicket({ ...form, mode: 'close' }).quantity, '0.025');
 });
 
 test('手动平仓与自动开平仓请求各自校验适用的参数', () => {

@@ -40,7 +40,7 @@ export interface NativeSpreadHttpExecution {
   refreshNativePortfolio(options: { minIntervalMs: number }): Promise<unknown>;
   nativePreview(input: unknown, session: string, signal?: AbortSignal): Promise<unknown>;
   startNative(input: unknown, session: string): unknown;
-  stopNative(id: string, request?: { requestId: string; session: string }): unknown;
+  stopNative(id: string, request?: { requestId: string; session: string; closeOnly?: true }): unknown;
 }
 
 const noSession = { status: 404, body: { code: 'not_found', message: '本服务未启用原生跨所 Variational 会话' } };
@@ -123,11 +123,12 @@ export function nativeSpreadHttp(execution: NativeSpreadHttpExecution, views: Na
       { method: 'POST', path: '/api/native-spread/start', handle: async request =>
         ok(execution.startNative(await request.readJson(), session(request))) },
       { method: 'POST', path: '/api/native-spread/stop', handle: async request => {
-        const body = exactKeys(await request.readJson(), ['id', 'requestId']);
-        if (typeof body.id !== 'string' || !UUID.test(body.id) || !isExecutionRequestId(body.requestId)) {
+        const body = exactKeys(await request.readJson(), ['id', 'requestId'], ['closeOnly']);
+        if (typeof body.id !== 'string' || !UUID.test(body.id) || !isExecutionRequestId(body.requestId) ||
+          (body.closeOnly !== undefined && body.closeOnly !== true)) {
           throw new ContractError(400, 'native_rule', '规则或请求编号无效');
         }
-        return ok(execution.stopNative(body.id, { requestId: body.requestId, session: session(request) }));
+        return ok(execution.stopNative(body.id, { requestId: body.requestId, session: session(request), ...(body.closeOnly ? { closeOnly: true } : {}) }));
       } },
     ],
   };

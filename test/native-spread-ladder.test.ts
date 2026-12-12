@@ -1,0 +1,153 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import test from 'node:test';
+import { bindAccounts, createHarness, SESSION, settle, type Harness } from './harness.ts';
+import { SIM_ACCOUNTS } from '../src/simulation.ts';
+import { parseNativeTicket, type NativeLadder } from '../src/native-contracts.ts';
+import { ladderTargets } from '../src/native-spread/ladder.ts';
+
+const levels = [
+  { openPercent: '1', closePercent: '0', targetUsdt: '1000' },
+  { openPercent: '2', closePercent: '1', targetUsdt: '2000' },
+  { openPercent: '3', closePercent: '2', targetUsdt: '3000' },
+];
+const ticket = (changes: Partial<NativeLadder> = {}) => ({
+  symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: 'bybit', action: 'open', quantity: '0', slippageBps: 10,
+  automation: { openPercent: '1', closePercent: '0', maxLegUsdt: '3000', rounds: 1,
+    ladder: { levels, minOrderUsdt: '20', maxOrderUsdt: '400', repeat: false, ...changes } },
+});
+async function fixture(run: (h: Harness) => Promise<void>) {
+  const h = createHarness({ nativeSpread: true });
+  try { bindAccounts(h.ex); await run(h); } finally { h.ex.close(); h.dispose(); }
+}
+const command = (previewId: string) => ({ previewId, requestId: randomUUID(), confirmLive: true as const });
+const rule = (h: Harness) => h.ex.nativeState().rules[0]!;
+const stored = (h: Harness) => JSON.parse(String(h.store.db.prepare('SELECT json FROM native_spread_rules').get()!.json));
+const start = async (h: Harness, changes?: Partial<NativeLadder>) => {
+  const preview = await h.ex.nativePreview(ticket(changes), SESSION);
+  h.ex.startNative(command(preview.id), SESSION);
+  return preview.id;
+};
+async function order(h: Harness, action: 'open' | 'close', quantity: string) {
+  await h.ex.tickNative();
+  const job = h.ex.nativeState().jobs.find(item => item.status === 'accepted');
+  assert.ok(job, JSON.stringify(rule(h)));
+  assert.equal(job.action, action);
+  assert.deepEqual(job.legs.map(leg => leg.plannedQuantity), [quantity, quantity]);
+  assert.equal((await settle(h, job.id)).status, 'completed');
+  await h.ex.tickNative();
+  const { held } = rule(h);
+  assert.equal(h.binance.position(SIM_ACCOUNTS.binance, 'BTCUSDT', 'long'), held);
+  assert.equal(h.bybit.position(SIM_ACCOUNTS.bybit, 'BTCUSDT', 'short'), held);
+  return held;
+}
+
+test('梯度输入严格校验阈值、额度、档序、循环和数量，不接纳客户端伪造的换算依据', () => fixture(async h => {
+  for (const change of [{ levels: [] }, { levels: [levels[0], levels[0], levels[2]] }, { minOrderUsdt: '401' },
+    { levels: [levels[0], { ...levels[1], closePercent: '2' }, levels[2]] }, { levels: [levels[0], levels[2], levels[1]] }]) {
+    assert.throws(() => parseNativeTicket(ticket(change)), { code: 'native_ladder' });
+  }
+  await assert.rejects(h.ex.nativePreview(ticket({ maxOrderUsdt: '50' }), SESSION), /单笔上限不足/);
+  const preview = await h.ex.nativePreview(ticket(), SESSION);
+  assert.ok('native' in preview.intent);
+  await assert.rejects(h.ex.nativePreview(preview.intent.native, SESSION), /执行服务/);
+  assert.throws(() => h.ex.confirm(command(preview.id), SESSION), { code: 'native_preview' });
+  assert.equal(h.binance.arrived.place, 0);
+}));
+
+test('存档中的梯度换算步长损坏时保留占用并转人工，不能按固定数量恢复交易', () => fixture(async h => {
+  const id = await start(h);
+  const record = stored(h);
+  record.amountLadder.ladder.sizing.step = '0';
+  h.store.db.prepare('UPDATE native_spread_rules SET json=? WHERE id=?').run(JSON.stringify(record), id);
+  await h.ex.tickNative();
+  assert.equal(rule(h).phase, 'review');
+  assert.match(rule(h).note, /金额梯度/);
+  assert.equal(h.ex.nativeState().jobs.length, 0);
+  await assert.rejects(h.ex.nativePreview(ticket(), SESSION), { code: 'native_owned' });
+}));
+
+test('梯度分批按实成交补仓，重启接管在途任务，跳档减仓，平至零才计轮', () => fixture(async h => {
+  const id = await start(h);
+  assert.equal(stored(h).phase, 'review');
+  assert.equal(stored(h).ticket.automation.ladder, undefined);
+  assert.equal(stored(h).sustainedOpen, undefined);
+  assert.deepEqual(ladderTargets(rule(h).ticket.automation.ladder!), ['0.01', '0.02', '0.03']);
+  h.binance.inject({ operation: 'place', mode: 'partial', filled: '0.003' });
+  assert.equal(await order(h, 'open', '0.004'), '0.003');
+  await h.ex.tickNative();
+  const pending = stored(h);
+  assert.equal(pending.stopping, true);
+  assert.equal(pending.amountLadder.continuing.jobId, pending.pending.jobId);
+  assert.equal((await settle(h, pending.pending.jobId)).status, 'completed');
+  h.ex.close(); h.restart(); assert.ok(h.ex.acquire());
+  await h.ex.tickNative();
+  assert.equal(rule(h).held, '0.007');
+  assert.equal(await order(h, 'open', '0.003'), '0.01');
+  await h.ex.tickNative();
+  assert.equal(h.ex.nativeState().jobs.length, 3);
+  // Move the long quote so the higher trigger is hit without increasing the largest ask.
+  h.binance.setBook('BTCUSDT', { bid: '97999', ask: '98000' });
+  for (const quantity of ['0.004', '0.004', '0.002']) await order(h, 'open', quantity);
+  assert.equal(rule(h).held, '0.02');
+  h.binance.setBook('BTCUSDT', { bid: '96999', ask: '97000' });
+  assert.equal(await order(h, 'open', '0.004'), '0.024');
+  h.binance.setBook('BTCUSDT', { bid: '98500', ask: '98501' });
+  assert.equal(await order(h, 'close', '0.004'), '0.02');
+  assert.equal(rule(h).completed, 0);
+  h.binance.setBook('BTCUSDT', { bid: '100000', ask: '100001' });
+  for (let index = 0; index < 5; index++) await order(h, 'close', '0.004');
+  assert.deepEqual([rule(h).id, rule(h).phase, rule(h).completed, rule(h).held], [id, 'ended', 1, '0']);
+}));
+
+test('整仓额度随任务保存，发送前仅整仓超限也拒绝加仓，外部改仓转人工', () => fixture(async h => {
+  await start(h);
+  await order(h, 'open', '0.004');
+  await order(h, 'open', '0.004');
+  await h.ex.tickNative();
+  const job = rule(h).jobId!;
+  h.bybit.setBook('BTCUSDT', { bid: '100100', ask: '100101' });
+  assert.equal((await settle(h, job)).endCode, 'native_budget');
+  assert.equal(h.binance.arrived.place, 2);
+  await h.ex.tickNative();
+  assert.equal(rule(h).held, '0.008');
+  assert.equal(await order(h, 'open', '0.001'), '0.009');
+  h.bybit.setBook('BTCUSDT', { bid: '99992', ask: '99993' });
+  h.binance.setPosition(SIM_ACCOUNTS.binance, 'BTCUSDT', 'long', '0.012');
+  await h.ex.tickNative();
+  assert.equal(rule(h).phase, 'review');
+  assert.equal(h.binance.arrived.place, 3);
+}));
+
+test('持续循环在清零后再开，只平不开保留在途成交和原号，重启不再加仓', () => fixture(async h => {
+  const id = await start(h, { repeat: true });
+  await order(h, 'open', '0.004');
+  h.bybit.setBook('BTCUSDT', { bid: '98998', ask: '98999' });
+  await order(h, 'close', '0.004');
+  assert.deepEqual([rule(h).completed, rule(h).phase], [1, 'waiting']);
+  h.bybit.setBook('BTCUSDT', { bid: '99992', ask: '99993' });
+  await h.ex.tickNative();
+  const request = { requestId: randomUUID(), session: SESSION, closeOnly: true as const };
+  h.ex.stopNative(id, request);
+  assert.throws(() => h.ex.stopNative(id, { ...request, closeOnly: undefined }), /请求/);
+  const job = rule(h).jobId!;
+  assert.equal((await settle(h, job)).status, 'completed');
+  await h.ex.tickNative();
+  h.ex.close(); h.restart(); assert.ok(h.ex.acquire());
+  assert.equal(h.ex.stopNative(id, request).closeOnly, true);
+  await h.ex.tickNative();
+  assert.equal(h.ex.nativeState().jobs.length, 3);
+  h.bybit.setBook('BTCUSDT', { bid: '98998', ask: '98999' });
+  assert.equal(await order(h, 'close', '0.004'), '0');
+  assert.equal(rule(h).phase, 'ended');
+}));
+
+test('不足最小金额的尾差不追单，仍能按原阈值清仓', () => fixture(async h => {
+  await start(h, { minOrderUsdt: '150', maxOrderUsdt: '1000' });
+  h.binance.inject({ operation: 'place', mode: 'partial', filled: '0.009' });
+  await order(h, 'open', '0.01');
+  await h.ex.tickNative();
+  assert.equal(h.ex.nativeState().jobs.length, 1);
+  h.bybit.setBook('BTCUSDT', { bid: '98998', ask: '98999' });
+  assert.equal(await order(h, 'close', '0.009'), '0');
+}));

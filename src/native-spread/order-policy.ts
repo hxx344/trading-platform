@@ -1,6 +1,6 @@
 import { nearestBarrels, quantityForBarrels } from '../barrels.ts';
 import { reject, VENUE_NAMES } from '../contracts.ts';
-import { cmp, isZero } from '../decimal.ts';
+import { cmp, isZero, min, units } from '../decimal.ts';
 import { splitExposureBatches, type PairExecutionPolicy } from '../legs/pair-policy.ts';
 
 export const nativePairPolicy: PairExecutionPolicy = {
@@ -22,7 +22,12 @@ export const nativePairPolicy: PairExecutionPolicy = {
     const automation = intent.native?.automation;
     if (!automation) return;
     if (legs.some(leg => !isZero(leg.baseline))) reject('native_position', '启动自动规则需要两腿的同方向持仓均为零', 409);
-    if (cmp(notional, automation.maxLegUsdt) > 0) reject('native_budget', '预览每腿名义额超过规则上限', 409);
+    const ladder = automation.ladder;
+    const cap = ladder ? min(ladder.maxOrderUsdt, ladder.levels[0]!.targetUsdt) : automation.maxLegUsdt;
+    if (cmp(notional, cap) > 0) reject('native_budget', '预览每腿名义额超过规则上限，请重新预览', 409);
+    if (ladder && legs.some(leg => units(leg.quote.bid) * units(intent.native!.quantity) < units(ladder.minOrderUsdt) * units('1'))) {
+      reject('native_budget', '最新盘口下每腿金额不足单笔开仓下限，请调整金额', 409);
+    }
   },
   split: (legs, count) => splitExposureBatches(legs, count, legs[0].symbol.slice(0, -4), '基础币'),
   orders: {
@@ -39,8 +44,11 @@ export const nativePairPolicy: PairExecutionPolicy = {
         reads.checkQuantity({ ...leg, quantity: hedgeQuantity }, current, quote, job.action);
       }
     },
-    checkLeadBudget(job, leg, notional) {
-      if (job.nativeOpenCap && cmp(notional(), job.nativeOpenCap) > 0) {
+    checkLeadBudget(job, leg, notional, quote) {
+      if (!job.nativeOpenCap) return;
+      const price = cmp(leg.priceBound ?? '0', quote.ask) > 0 ? leg.priceBound! : quote.ask;
+      if (cmp(notional(), job.nativeOpenCap) > 0 ||
+        units(leg.quantity) * units(leg.instrument.contractSize) * units(price) > units(job.nativeOpenCap) * units('1') ** 2n) {
         reject('native_budget', `发送前 ${VENUE_NAMES[leg.venue]} 名义额超过每腿开仓上限 ${job.nativeOpenCap} USDT，未发送`, 409);
       }
     },

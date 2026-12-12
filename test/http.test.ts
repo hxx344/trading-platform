@@ -550,6 +550,11 @@ test('HTTP v1：原生启停别名按原请求号和登录会话回查，重复�
     const versioned = tradeRequestWritePath(path);
     assert.equal((await post(base, versioned, body, {})).status, 401);
     assert.equal((await post(base, path, body, { cookie })).status, 400);
+    if (operation === 'native-stop') {
+      assert.equal((await post(base, versioned, { ...body, closeOnly: false }, { cookie })).status, 400);
+      assert.equal((await post(base, versioned, { ...body, requestId: executionRequestId(), closeOnly: true }, { cookie })).status, 409);
+      assert.equal(h.ex.nativeState().rules[0]!.phase, 'waiting');
+    }
     for (let attempt = 0; attempt < 2; attempt++) {
       const response = await post(base, versioned, body, { cookie });
       assert.equal(response.status, 200);

@@ -8,6 +8,7 @@ import type { createExecutorCore, FourLegPreview, PairPreview, Preview, Job } fr
 import { nativeIntent, NATIVE_PORTFOLIO_READ_MS, parseNativeTicket, type NativePair, type NativeTicket } from '../native-contracts.ts';
 import type { Store } from '../store.ts';
 import type { createNativeRules as CreateNativeRules } from './rules.ts';
+import { initialLadderQuantity, sizeLadder } from './ladder.ts';
 
 type Core = ReturnType<typeof createExecutorCore>;
 const VAR_PREVIEW_TIMEOUT_MS = 55_000;
@@ -42,8 +43,31 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     if (!pairExecution.venueAvailable(ticket.longVenue) || !pairExecution.venueAvailable(ticket.shortVenue)) {
       reject('account_missing', '请先配置并连接两家交易所的执行账户', 409);
     }
+    const ladder = ticket.automation?.ladder;
+    if (ladder) {
+      if (ladder.sizing || ticket.quantity !== '0') reject('native_ladder', '请由执行服务根据最新行情换算梯度数量');
+      const requests = [ticket.longVenue, ticket.shortVenue].map(venue => ({ venue, symbol: ticket.symbol }));
+      const [instruments, quotes] = await Promise.all([
+        Promise.all(requests.map(leg => pairExecution.readInstrument(leg.venue, leg.symbol, signal))),
+        readPairQuotes(requests, leg => pairExecution.readQuote(leg.venue, leg.symbol, undefined, signal)),
+      ]);
+      const books = [quotes[0]!, quotes[1]!] as const;
+      checkPairBooks(books);
+      const sized = { ...ladder, sizing: sizeLadder([instruments[0]!, instruments[1]!], books, ticket.slippageBps) };
+      ticket = { ...ticket, quantity: initialLadderQuantity(sized, books), automation: { ...ticket.automation!, ladder: sized } };
+    }
+    // Obtain a fresh quote for the exact first order, including size-dependent RFQs.
     const pair = await planPair(nativeIntent(ticket, bounds), onQuoteRead, signal);
     signal?.throwIfAborted();
+    if (ticket.automation?.ladder?.sizing) {
+      const [long, short] = pair.plan.legs;
+      const current = sizeLadder([long.instrument, short.instrument], pair.quoteEvidence, ticket.slippageBps);
+      const sizing = ticket.automation.ladder.sizing;
+      if (current.step !== sizing.step || current.minQuantity !== sizing.minQuantity ||
+        current.maxQuantity !== sizing.maxQuantity || current.minNotional !== sizing.minNotional) {
+        reject('native_instrument', '换算期间两所数量限制发生变化，请重新预览', 409);
+      }
+    }
     if (openCap && ticket.action === 'open') pair.plan.nativeOpenCap = openCap;
     checkExternalNativeConflict?.(ticket.symbol, [ticket.longVenue, ticket.shortVenue]);
     requireNative().guard(ticket, session);
@@ -164,7 +188,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       }
     },
     startNative,
-    stopNative: (id: string, request?: { requestId: string; session: string }) => requireNative().stop(id, request),
+    stopNative: (id: string, request?: { requestId: string; session: string; closeOnly?: true }) => requireNative().stop(id, request),
     tickNative: () => pairExecution.draining || !pairExecution.held || executor.retired ? Promise.resolve() : nativeRules?.tick() ?? Promise.resolve(),
     async nativeLoop(context: { stopped(): boolean; pause(ms: number): Promise<void> }) {
       const rulesLoop = (async () => {

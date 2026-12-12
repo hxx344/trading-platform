@@ -1455,7 +1455,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     for (const { leg, quote, snapshot } of checks) {
       if (hasVar) checkAccountFresh(snapshot, at, budgets.sendQuoteMaxAgeMs);
       const price = leg.orderSide === 'buy' ? quote.ask : quote.bid, bound = leg.priceBound ?? null;
-      orderRules?.checkLeadBudget(job, leg, () => legNotional({ ...leg, quote }));
+      orderRules?.checkLeadBudget(job, leg, () => legNotional({ ...leg, quote }), quote);
       const posting = leg.index === 0 && leg.orderType === 'local-chase';
       if (!posting && bound !== null && (leg.orderSide === 'buy' ? cmp(price, bound) > 0 : cmp(price, bound) < 0)) reject('price_moved', `${VENUE_NAMES[leg.venue]} ${leg.symbol} 盘口 ${price} 已越过价格保护界限 ${bound}，未发送`, 409);
       const { baseline, positionMode } = checkLegAccount({ ...leg, quantity: unfilledOf(job, leg.index) }, snapshot, job.action, own);
@@ -2599,7 +2599,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   };
   // The composition entry can lend these operations to a domain that journals intents on the same connection.
   const pairExecution = {
-    now, fence: write, currentPreview, confirmInTransaction, planPair, storePreview, readPairQuotes, checkPairBooks,
+    now, fence: write, currentPreview, confirmInTransaction, planPair, storePreview, readPairQuotes, checkPairBooks, readInstrument, readQuote,
     venueAvailable,
     recordedMarket: (id: string) => readJob(id).market,
     boundAccount(venue: Venue): AccountBinding | undefined {

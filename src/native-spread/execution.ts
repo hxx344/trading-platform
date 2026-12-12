@@ -1,4 +1,4 @@
-import { reject, type Confirm, type Quote, type Venue } from '../contracts.ts';
+import { reject, type Confirm, type Instrument, type Quote, type Venue } from '../contracts.ts';
 import type { NativePair, NativeTicket } from '../native-contracts.ts';
 
 interface NativeRulePlanLeg {
@@ -8,7 +8,7 @@ interface NativeRulePlanLeg {
   accountKey: string;
   credentialVersion: number;
   accountMode: string;
-  instrument: { contractSize: string };
+  instrument: Pick<Instrument, 'contractSize' | 'quantityStep' | 'assetClass'>;
 }
 
 export interface NativeRulePreview {

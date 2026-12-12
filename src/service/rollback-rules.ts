@@ -284,6 +284,14 @@ function retiredPairAccounts(facts: RollbackFacts): RollbackCheck {
 
 export const ROLLBACK_RULES: readonly RollbackRule[] = [
   {
+    id: 'native-amount-ladder', before: 'v0.270.0', verdict: 'blocking', title: '原生跨所金额梯度规则',
+    detail: '旧版无法继续按金额分档开平仓。在途任务核对后停止，剩余仓位需人工处理。',
+    steps: ['停止原生跨所金额梯度规则', '核实两所委托及仓位，结清在途和余仓后再回退'],
+    unknownHint: '在「原生跨所套利」页核对金额梯度规则与执行任务',
+    when: nativeState('金额梯度规则或在途任务'),
+    sources: [readme('v0.270.0'), src('docs/native-spread.md', '常规回退先停止梯度规则')],
+  },
+  {
     id: 'native-okx-account', before: NATIVE_OKX_ACCOUNT_IN, verdict: 'blocking', title: '原生跨所页面 OKX 账户',
     detail: 'v0.268.0 及更早版本不读 okx-account.json，未在 config.json oil 中配置 OKX 时不会挂载 OKX 连接器，库里残留的页面 OKX 账户和在途任务将无法核对',
     steps: ['停止所有含 OKX 的原生自动规则', '在任务进度与 OKX 上核实并结清在途单和两腿持仓', '在「交易账户」页移除页面配置的 OKX 账户（原油静态托管的 OKX 无需移除）'],

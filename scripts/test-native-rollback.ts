@@ -11,6 +11,13 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const testFile = join(root, 'test', 'native-spread-strategy.test.ts');
 const matrices = [
   {
+    version: '0.269.1',
+    commit: '97d068018efeb26a23711936fb39ce1bb1341cc8',
+    sourceEnv: 'TP_NATIVE_ROLLBACK_269_SOURCE',
+    testName: /^v0\.269\.1 /,
+    scenarios: 3,
+  },
+  {
     version: '0.165.0',
     commit: '9b61871cb9f9ca4a188e00f94bea009758f37eb6',
     sourceEnv: 'TP_NATIVE_ROLLBACK_SOURCE',

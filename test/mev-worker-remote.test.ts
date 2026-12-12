@@ -309,6 +309,7 @@ test('双平面端到端：独立 Worker 持私钥运行，主平台零私钥观
   const startAlerts: string[] = [];
   let rejectEnqueue = true, loseAck = true, ackedStart = false;
   let blockAllWorker = false;
+  let blockedHeartbeats = 0;
   const notices: { key: string; text: string }[] = [];
   const remote = openRemoteMev({
     config: { mode: 'remote', url: `http://127.0.0.1:${bound.port}`, workerId: 'node-eth-1' },
@@ -316,7 +317,10 @@ test('双平面端到端：独立 Worker 持私钥运行，主平台零私钥观
     now,
     pollMs: 30,
     fetchImpl: async (url, init) => {
-      if (blockAllWorker) throw new TypeError('connect ECONNREFUSED');
+      if (blockAllWorker) {
+        if (String(url).endsWith('/worker/v1/status')) blockedHeartbeats++;
+        throw new TypeError('connect ECONNREFUSED');
+      }
       const ack = String(url).endsWith('/worker/v1/alerts/ack') && startAlerts.length > 0
         && (JSON.parse(String(init?.body)) as { ids: string[] }).ids.includes(startAlerts[0]!);
       if (ack && loseAck) {
@@ -445,13 +449,19 @@ test('双平面端到端：独立 Worker 持私钥运行，主平台零私钥观
   assert.equal(statusQuery.state, 'accepted');
   assert.equal(startAlerts.length, 4, '已确认事件不再重放');
 
-  // 模拟 Worker 离线 > 35s：先等首次断连失败记录 offlineSince，再推进 35s 触发离线告警，拒绝 start 且恢复后发恢复告警
-  blockAllWorker = true;
+  // 旧心跳可能仍在回程。串行轮询实际发出下一次被拒的心跳后，才能推进两端共享的模拟时钟。
+  const disconnect = async () => {
+    const before = blockedHeartbeats;
+    blockAllWorker = true;
+    await until(() => blockedHeartbeats > before, '下一轮心跳已被拒绝');
+  };
+  await disconnect();
   clock += 16_000;
   await until(() => {
     const w = (remote.views.state() as { worker?: { status: string; error: string | null } }).worker;
     return w?.status === 'offline' && Boolean(w.error?.includes('不可达'));
   }, '首次轮询失败并判定离线');
+  assert.ok(!notices.some(n => n.text.includes('失联')), '失联尚未满 30 秒不能提前告警');
   clock += 35_000;
   await until(() => notices.some(n => n.text.includes('失联')), '推送远端失联告警');
   await assert.rejects(() => remote.views.start({ confirm: OPERATOR }), { code: 'mev_worker_offline' });
@@ -465,7 +475,7 @@ test('双平面端到端：独立 Worker 持私钥运行，主平台零私钥观
   const latestView = remote.views.state() as { fault: string | null; haltReason: string | null };
   await remote.views.start({ confirm: OPERATOR, fault: latestView.fault, haltReason: latestView.haltReason }, 'operator-a');
   assert.equal(worker.manager.engine()?.isLive(), true);
-  blockAllWorker = true;
+  await disconnect();
   clock += 65_000;
   chain.advance(1);
   await worker.manager.engine()!.tick();

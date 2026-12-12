@@ -227,7 +227,7 @@ function liveRig() {
   const signal = new AbortController().signal;
   const state = {
     at: 1_700_000_000_000, dual: true, reads: 0, reject: false, long: 0, short: 0,
-    sends: [] as string[], queries: [] as string[],
+    sends: [] as string[], queries: [] as string[], alerts: [] as string[],
   };
   const now = () => state.at;
   const gate = makeFakeVenueRig('gate', now), bitget = makeFakeVenueRig('bitget', now);
@@ -305,6 +305,7 @@ function liveRig() {
       dataDir: dir, gateAccountId: gate.adapter.accountId, bitgetAccountId: bitget.adapter.accountId,
       binanceSource: 'oil', binanceBinding: binding, adapters: { gate: gate.adapter, bitget: bitget.adapter },
       binance, feed, scanner, allowAutoResume: true, preflightRetryDelaysMs: [], now,
+      onAlert: (_category, message) => state.alerts.push(message),
     });
   }
   const engine = open();
@@ -631,6 +632,215 @@ test('#181 冷却预检阻塞时，急停前已排队和撤单中收到的启动
       finishCancel();
       await engine.drain();
       await reboot?.drain();
+      cleanDir(dir);
+    }
+  }
+});
+
+function testBarrier() {
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  return { wait, release };
+}
+
+async function startWithQuotes({ engine, signal, start, books, gate }: ReturnType<typeof liveRig>) {
+  await start();
+  books();
+  await engine.stepOnce(signal);
+  await new Promise(resolve => setImmediate(resolve));
+  await engine.stepOnce(signal);
+  assert.equal(gate.openOrders.size, 2, '正常运行时可在 Gate 挂单双边报价');
+}
+
+test('#181 运行中急停先暂停报价，撤单阻塞、拒绝或返回失败笔数均不重挂、不误报全撤', async () => {
+  for (const failure of ['reject', 'partial']) {
+    const rig = liveRig();
+    const { dir, engine, signal, gate, bitget, state } = rig;
+    const blocked = testBarrier(), canceled = testBarrier();
+    try {
+      await engine.initialize(signal);
+      await startWithQuotes(rig);
+      const initial = engine.stateView();
+      const expectedSessionId = initial.sessionId;
+      const stale = { requestId: 'stale', expectedSessionId: 'stale' };
+      await assert.rejects(() => engine.emergencyCancel(stale, 'sess'), { code: 'session_conflict' });
+      assert.equal(engine.stateView().status, 'running');
+      assert.equal(gate.openOrders.size, 2);
+      const first = engine['venueRuntimes'].get('gate')!.quoter;
+      const second = engine['venueRuntimes'].get('bitget')!.quoter;
+      const cancelGate = first.cancelAll.bind(first), cancelBitget = second.cancelAll.bind(second);
+      let calls = 0;
+      first.cancelAll = async (...args) => {
+        calls++;
+        const result = await cancelGate(...args);
+        canceled.release();
+        await blocked.wait;
+        return result;
+      };
+      second.cancelAll = async (...args) => {
+        await cancelBitget(...args);
+        if (failure === 'reject') throw new Error('cancel unavailable');
+        return { attempted: 2, failed: 1 };
+      };
+      state.at++;
+      const panic = { requestId: 'panic', expectedSessionId };
+      const result = engine.emergencyCancel(panic, 'sess');
+      assert.equal(engine.emergencyCancel(panic, 'sess'), result);
+      const settled = Promise.allSettled([result]);
+      await canceled.wait;
+      await new Promise(resolve => setImmediate(resolve));
+      const during = engine.stateView(), saved = engine.store.getRuntimeState();
+      assert.equal(gate.openOrders.size + bitget.openOrders.size, 0);
+      await engine.stepOnce(signal);
+      const whileWaiting = gate.openOrders.size + bitget.openOrders.size;
+      blocked.release();
+      const [attempt] = await settled;
+      assert.equal(during.status, 'paused');
+      assert.ok(during.readGeneration > initial.readGeneration);
+      assert.equal(during.sessionId, expectedSessionId);
+      assert.equal(saved?.desiredStatus, 'paused');
+      assert.match(saved?.pauseReason ?? '', /待核对/);
+      assert.equal(saved?.lossCooldownUntil, null);
+      assert.equal(whileWaiting, 0);
+      assert.equal(attempt.status, 'rejected');
+      assert.equal(attempt.reason.code, 'cancel_pending');
+      await engine.stepOnce(signal);
+      assert.equal(engine.stateView().status, 'paused');
+      assert.match(engine.store.getRuntimeState()?.pauseReason ?? '', /待核对/);
+      assert.equal(gate.openOrders.size + bitget.openOrders.size, 0);
+      assert.equal(calls, 1);
+      assert.ok(state.alerts.some(message => message.includes('撤单结果待核对')));
+      assert.deepEqual(engine.store.listActiveOrders('live'), []);
+      first.cancelAll = cancelGate;
+      second.cancelAll = cancelBitget;
+      const verified = await engine.emergencyCancel({ ...panic, requestId: 'retry' }, 'sess');
+      assert.equal(verified.status, 'paused');
+      assert.doesNotMatch(verified.pauseReason ?? '', /待核对/);
+      assert.equal((await engine.start({ requestId: 'resume', expectedSessionId, mode: 'live', confirmLive: true }, 'sess')).status, 'running');
+    } finally {
+      blocked.release();
+      await engine.drain();
+      cleanDir(dir);
+    }
+  }
+});
+
+test('#181 急停不改变已停止的会话，也不覆盖撤单期间触发的异常停机', async () => {
+  const { dir, engine, signal, start } = liveRig();
+  const blocked = testBarrier();
+  try {
+    await engine.initialize(signal);
+    const panic = (requestId: string) => engine.emergencyCancel({ requestId, expectedSessionId: engine.stateView().sessionId }, 'sess');
+    assert.equal((await panic('stopped')).status, 'stopped');
+    assert.equal(engine.store.getRuntimeState()?.desiredStatus, 'stopped');
+    await start();
+    engine.unwinder.cancelAllMakerUnwinds = () => blocked.wait;
+    const pending = panic('running');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(engine.stateView().status, 'paused');
+    engine['enterHalted']('对冲失败');
+    blocked.release();
+    assert.equal((await pending).status, 'halted');
+    assert.equal((await panic('halted')).status, 'halted');
+    assert.equal(engine.store.getRuntimeState()?.haltReason, '对冲失败');
+    assert.equal(engine.store.getRuntimeState()?.desiredStatus, 'halted');
+  } finally {
+    blocked.release();
+    await engine.drain();
+    cleanDir(dir);
+  }
+});
+
+test('#169 已启用场馆低余额立即生效，后续场馆阻塞、模式拒绝或本场馆不可交易均不回滚', async () => {
+  for (const scenario of ['bitget', 'binance', 'canTrade', 'success']) {
+    const rig = liveRig();
+    const { dir, engine, signal, gate, bitget, state, enable, binance } = rig;
+    const blocked = testBarrier(), entered = testBarrier();
+    try {
+      await engine.initialize(signal);
+      await enable(true, false);
+      gate.setBalance('4000', '5000');
+      await startWithQuotes(rig);
+      gate.setBalance('1400', '5000');
+      bitget.setBalance('1100', '5000');
+      if (scenario === 'bitget') {
+        bitget.adapter.getPositionMode = async () => {
+          entered.release();
+          await blocked.wait;
+          throw new Error('mode unavailable');
+        };
+      } else if (scenario === 'canTrade') {
+        const balance = gate.adapter.accountBalance;
+        gate.adapter.accountBalance = async opts => ({ ...await balance(opts), canTrade: false });
+      } else state.dual = scenario === 'success';
+      const barrier = scenario === 'binance' || scenario === 'success'
+        ? delayModeRead(binance) : { reading: entered.wait, release: blocked.release };
+      const result = Promise.allSettled([enable(true, true)]);
+      if (scenario !== 'canTrade') await barrier.reading;
+      else await result;
+      await new Promise(resolve => setImmediate(resolve));
+      const snapshot = engine.stateView();
+      const pendingBalance = engine['venueRuntimes'].get('bitget')?.availableUsd;
+      const open = gate.openOrders.size;
+      await engine.stepOnce(signal);
+      barrier.release();
+      const [attempt] = await result;
+      assert.equal(snapshot.venues.gate.marginGuarded, true, scenario);
+      assert.equal(pendingBalance, null);
+      assert.equal(snapshot.venues.gate.budgetSummary.enterBudgetUsd, 0);
+      assert.equal(open, 0);
+      assert.equal(gate.openOrders.size, 0);
+      const saved = scenario === 'success';
+      assert.equal(attempt.status, saved ? 'fulfilled' : 'rejected');
+      assert.equal(engine.stateView().venues.gate.marginGuarded, true);
+      assert.equal(engine['venueRuntimes'].get('gate')?.availableUsd, '1400');
+      assert.equal(engine['venueRuntimes'].get('bitget')?.availableUsd, saved ? '1100' : null);
+      assert.equal(engine.stateView().venues.bitget.marginGuarded, saved);
+      assert.equal(engine.store.getConfig().config.venues.bitget.enabled, saved);
+    } finally {
+      blocked.release();
+      await engine.drain();
+      cleanDir(dir);
+    }
+  }
+});
+
+test('#169 后台余额保护不等待仓位或挂单明细，迟到的明细不能改写更新的保证金', async () => {
+  for (const slow of ['positions', 'allOpenOrdersDetailed'] as const) {
+    const { dir, engine, signal, gate, start, enable } = liveRig();
+    const blocked = testBarrier();
+    try {
+      await engine.initialize(signal);
+      await enable(true, false);
+      await start();
+      const rt = engine['venueRuntimes'].get('gate')!;
+      gate.adapter[slow] = async () => { await blocked.wait; return []; };
+      gate.setBalance('1400', '5000');
+      const refreshing = engine['refreshBalances'](signal);
+      await new Promise(resolve => setImmediate(resolve));
+      const snapshot = engine.stateView();
+      const balance = gate.adapter.accountBalance;
+      gate.adapter.accountBalance = async opts => ({
+        ...await balance(opts), totalPositionInitialMargin: '213', totalOpenOrderInitialMargin: '102',
+      });
+      gate.setBalance('4000', '5000');
+      await enable(true, true);
+      blocked.release();
+      await refreshing;
+      assert.equal(snapshot.venues.gate.marginGuarded, true, slow);
+      assert.equal(snapshot.venues.gate.budgetSummary.enterBudgetUsd, 0);
+      assert.equal(rt.availableUsd, '4000');
+      assert.equal(rt.marginGuarded, false);
+      assert.equal(rt.venuePositionIMUsd, 213);
+      assert.equal(rt.venueOpenOrderIMUsd, 102);
+      gate.adapter.positions = async () => { throw new Error('positions unavailable'); };
+      gate.setBalance('1400', '5000');
+      await engine['refreshBalances'](signal);
+      assert.equal(rt.marginGuarded, true);
+      assert.equal(rt.venuePositionIMUsd, 213);
+    } finally {
+      blocked.release();
+      await engine.drain();
       cleanDir(dir);
     }
   }

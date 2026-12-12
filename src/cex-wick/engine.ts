@@ -1783,10 +1783,12 @@ export class WickEngine {
       }
       const read = await this.readVenueBalance(rt, signal);
       afterAwait?.();
+      // 现有场馆仍在报价，不能等整批预检通过才保护。候选场馆待配置提交后再用新阈值。
+      if (this.mode === 'live' && this.config.venues[rt.venue].enabled) this.applySingleVenueBalance(rt, read);
+      else out[rt.venue] = read;
       if (!read.balance.canTrade) {
         throw new ContractError(409, 'account_cannot_trade', `${rt.venue.toUpperCase()} 账户当前不可交易`);
       }
-      out[rt.venue] = read;
     }
     if (this.binanceSource === 'dedicated' && this.binance.preflight) {
       await this.binance.preflight(this.binanceBinding, { signal });
@@ -3228,42 +3230,40 @@ export class WickEngine {
       if (input.expectedSessionId !== undefined && input.expectedSessionId !== this.sessionId) {
         throw new ContractError(409, 'session_conflict', `会话已变更（当前 ${this.sessionId}），请刷新核对`);
       }
-      this.lifecycleGeneration++;
+      const generation = ++this.lifecycleGeneration;
       this.lossCooldownUntil = null;
-      this.cooldownResume?.abort();
+      this.readGeneration++;
+      const cancelMode = this.mode;
       const customNote = input.reason ? sanitizeErrorText(input.reason, 80) : '';
-      const reason = customNote ? `手动急停撤单（${customNote}）：已撤回挂单并暂停开新单` : '手动急停撤单：已紧急撤回接针挂单并暂停开新单';
-      if (this.status !== 'halted') {
-        const preLivePos = this.store.listActivePositions('live').length > 0;
-        const preTarget = preLivePos ? 'paused' : (this.status === 'stopped' ? 'stopped' : 'paused');
-        this.persistRuntimeState(preTarget, {
-          mode: preLivePos ? 'live' : this.mode,
-          pauseReason: preTarget === 'paused' ? reason : null,
-          lossCooldownUntil: null,
-        });
+      const label = customNote ? `手动急停撤单（${customNote}）` : '手动急停撤单';
+      // 先关闭报价入口，等待撤单期间仍走暂停态的对账和减险。撤单失败也不能恢复运行。
+      if (this.status !== 'halted' && this.status !== 'stopped') {
+        this.status = 'paused';
+        this.pauseReason = `${label}，已暂停开新单，撤单结果待核对`;
+        this.recoveryNotice = null;
+        if (this.store.listActivePositions('live').length > 0) this.mode = 'live';
       }
+      if (this.status !== 'halted') this.persistRuntimeState(this.status);
+      this.cooldownResume?.abort();
+      this.onStateChange();
       const cancellations = await Promise.allSettled([
-        ...[...this.venueRuntimes.values()].map(rt => rt.quoter.cancelAll(this.mode, this.stopCtrl.signal)),
+        ...[...this.venueRuntimes.values()].map(rt => rt.quoter.cancelAll(cancelMode, this.stopCtrl.signal)),
         this.unwinder.cancelAllMakerUnwinds(this.stopCtrl.signal, this.config),
       ]);
-      const failed = cancellations.find(result => result.status === 'rejected');
-      if (failed) throw failed.reason;
       if (this.stopping) return { referenceId: this.sessionId, value: this.stateView() };
-      if (this.status !== 'halted') {
-        if (this.store.listActivePositions('live').length > 0) {
-          this.status = 'paused';
-          this.mode = 'live';
-          this.pauseReason = reason;
-          this.persistRuntimeState('paused');
-        } else if (this.status !== 'stopped') {
-          this.status = 'paused';
-          this.pauseReason = reason;
-          this.persistRuntimeState('paused');
-        }
-      }
-      this.readGeneration++;
       await this.recorder.endSession('emergency_cancel', this.now());
-      this.notifyAlert('cex-wick-fault', `【CEX 接针紧急撤单】已撤回全部挂单并暂停开新单`);
+      if (cancellations.some(r => r.status === 'rejected' || (r.value && r.value.failed > 0))
+        || this.store.listActiveOrders(cancelMode).length > 0) {
+        const reason = '急停后仍有撤单结果待核对，请检查两所挂单和持仓';
+        this.notifyAlert('cex-wick-fault', `【CEX 接针紧急撤单】${reason}`);
+        throw new ContractError(409, 'cancel_pending', reason);
+      }
+      if (this.status === 'paused' && this.lifecycleGeneration === generation) {
+        this.pauseReason = `${label}，已撤回挂单并暂停开新单，核对持仓后可手动启动`;
+        this.readGeneration++;
+        this.persistRuntimeState('paused');
+      }
+      this.notifyAlert('cex-wick-fault', '【CEX 接针紧急撤单】已撤回挂单，请核对两所持仓后再启动');
       return { referenceId: this.sessionId, value: this.stateView() };
     }, this.cooldownResume === null); // 自动恢复在等外部预检时，急停须使用原会话立即撤单。
   }
@@ -3839,20 +3839,26 @@ export class WickEngine {
     await Promise.allSettled([
       ...enabled.map(async rt => {
         try {
-          const [read, positions, openOrders] = await Promise.all([
-            this.readVenueBalance(rt, signal),
-            rt.adapter.positions({ signal }),
+          const [sequence, positions, openOrders] = await Promise.all([
+            this.readVenueBalance(rt, signal).then(read => {
+              if (signal.aborted || this.stopping || this.dbClosed) return null;
+              return this.applySingleVenueBalance(rt, read) ? read.sequence : null;
+            }),
+            rt.adapter.positions({ signal }).catch(err => {
+              this.log(`刷新 ${rt.venue.toUpperCase()} 持仓保证金明细失败：${sanitizeErrorText(err)}`);
+              return null;
+            }),
             rt.adapter.allOpenOrdersDetailed({ signal }).catch(() => null),
           ]);
-          if (signal.aborted || this.stopping) return;
-          if (!this.applySingleVenueBalance(rt, read)) return;
-          const posIm = positions.reduce((sum, p) => {
+          // 明细可晚于新一轮预检或刷新，只补齐本次余额对应的保证金。
+          if (signal.aborted || this.stopping || this.dbClosed || sequence !== rt.balanceApplied) return;
+          const posIm = positions?.reduce((sum, p) => {
             const qty = Math.abs(Number(p.amount));
             const px = Number(p.markPrice || p.entryPrice);
             const lev = this.effectiveLeverageByKey.get(venueSymbolKey(rt.venue, p.symbol))?.effectiveLeverage ?? this.config.venues[rt.venue].leverage;
             return sum + (Number.isFinite(qty) && Number.isFinite(px) && qty > 0 && px > 0 ? (qty * px) / Math.max(1, lev) : 0);
           }, 0);
-          rt.venuePositionIMUsd = posIm;
+          if (posIm !== undefined) rt.venuePositionIMUsd = posIm;
           if (openOrders) {
             let ownOpenIm = 0;
             for (const o of openOrders) {
@@ -3863,7 +3869,7 @@ export class WickEngine {
             }
             rt.venueOpenOrderIMUsd = ownOpenIm;
           }
-          if (positions.length === 0 && rt.availableUsd !== null && Number(rt.availableUsd) > 0 && rt.freeRatio !== null && rt.freeRatio >= this.config.venues[rt.venue].minFreeMarginRatio + MARGIN_ENTER_BUFFER) {
+          if (positions?.length === 0 && rt.availableUsd !== null && Number(rt.availableUsd) > 0 && rt.freeRatio !== null && rt.freeRatio >= this.config.venues[rt.venue].minFreeMarginRatio + MARGIN_ENTER_BUFFER) {
             rt.quoteMarginFactor = 1;
           }
         } catch (err) {

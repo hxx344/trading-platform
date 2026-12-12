@@ -540,6 +540,76 @@ test('Kyber 旧游标从订单有效期回补，中断和无效响应后继续�
   assert.deepEqual(halts, []);
 });
 
+test('Kyber 只有待核原单也补扫有效期，中断与迟到成交不能提前释放原单或跨金库入账', async t => {
+  const { store, chain, logs, ranges, remainingCalls, addOrder, poll, binance, host } = makeKyberRecoveryFixture(t);
+  const height = chain.finalized - 42;
+  const order = addOrder(1, height, 600_001n);
+  const foreign = addOrder(2, height, 0n, { owner: OP_ADDR, vaultAddress: OP_ADDR });
+  for (const orderHash of [order, foreign]) {
+    store.markKyberConservationMismatch({ orderHash, reason: '余量失配', updatedAt: host.now() });
+  }
+  for (let i = 0; i < 60; i++) addOrder(i + 3, height + 30, 0n, { status: 'expired' });
+  assert.equal(store.listActiveKyberOrders().length, 0);
+  assert.equal(store.listProvisionalKyberFillEvents().length, 0);
+  store.setMeta(KYBER_FILL_SCAN_CURSOR_KEY, JSON.stringify({
+    version: 2, sinceSec: 0, finalized: chain.finalized, observed: chain.finalized, expiryAfter: '',
+  }));
+  const ac = new AbortController();
+  chain.onRange = () => ac.abort();
+  await poll(ac.signal);
+  assert.ok(ranges[0]!.from <= height, '旧全局游标没有待核原单的覆盖证据');
+  assert.deepEqual(remainingCalls, []);
+  assert.equal(store.getKyberOrder(order)?.status, 'attention');
+  chain.onRange = undefined;
+  await poll();
+  assert.deepEqual(remainingCalls, [order]);
+  assert.equal(store.getKyberOrder(order)?.status, 'attention', '空日志与规范余量冲突时不能归档');
+
+  // 有效期内成交在常规重叠窗口以前，须单独补读。每次轮询重新创建通道，重启也应继续核账。
+  const txHash = blockHashFor(90_001);
+  for (const [i, orderHash] of [order, foreign].entries()) {
+    logs.push(makeOrderFilledLog({ orderHash, remainingMakerAmount: 600_000n, makingAmount: 400_000n,
+      takingAmount: 400_000_000_000_000_000n, txHash, logIndex: i, blockNumber: height + 1, blockHash: blockHashFor(height + 1) }));
+  }
+  chain.onRange = from => from <= height ? null : undefined;
+  await poll();
+  assert.equal(store.getKyberOrder(order)?.status, 'attention');
+  assert.equal(store.getKyberFillEvent(txHash, 0), null);
+  chain.onRange = undefined;
+  chain.canonicalLogsAvailable = false;
+  await poll();
+  assert.equal(store.getKyberFillEvent(txHash, 0)?.state, 'dust_accumulated');
+  assert.equal(store.getKyberOrder(order)?.status, 'attention');
+  chain.canonicalLogsAvailable = true;
+  await poll();
+  await poll();
+  assert.equal(store.getKyberOrder(order)?.status, 'expired');
+  assert.equal(store.getKyberFillEvent(txHash, 0)?.state, 'finalized');
+  assert.equal(store.listKyberFillEventsByOrder(order).length, 1);
+  assert.equal(store.getKyberDust('apxUSD', VAULT_ADDR)?.accumulatedUsdcRaw, '400000');
+  assert.equal(store.getKyberOrder(foreign)?.status, 'attention');
+  assert.equal(store.getKyberFillEvent(txHash, 1), null);
+  assert.equal(store.getKyberDust('apxUSD', OP_ADDR), null);
+  assert.equal(binance.orders.length, 0);
+});
+
+test('Kyber 待核原单遇到迟到的全额成交仍等待规范终局，不能由 provisional 直接改为 filled', async t => {
+  const { store, chain, logs, addOrder, poll, host } = makeKyberRecoveryFixture(t);
+  const height = chain.finalized - 42;
+  const orderHash = addOrder(1, height, 1n);
+  store.markKyberConservationMismatch({ orderHash, reason: '待核全额成交', updatedAt: host.now() });
+  logs.push(makeOrderFilledLog({ orderHash, remainingMakerAmount: 0n, makingAmount: 1_000_000n,
+    takingAmount: 10n ** 18n, txHash: blockHashFor(90_002), logIndex: 1, blockNumber: height + 1, blockHash: blockHashFor(height + 1) }));
+  chain.canonicalLogsAvailable = false;
+  await poll();
+  assert.equal(store.getKyberOrder(orderHash)?.status, 'attention');
+  assert.equal(store.hasProvisionalKyberFillForOrder(orderHash), true);
+  chain.canonicalLogsAvailable = true;
+  await poll();
+  assert.equal(store.getKyberOrder(orderHash)?.status, 'filled');
+  assert.equal(store.hasProvisionalKyberFillForOrder(orderHash), false);
+});
+
 test('Kyber 短窗口发现旧订单的迟到成交后，补齐更早的一笔再核对总账', async t => {
   const { store, logs, ranges, remainingCalls, halts, addOrder, poll } = makeKyberRecoveryFixture(t);
   const oldOrder = addOrder(1, 4910, 400_001n, { status: 'expired' });

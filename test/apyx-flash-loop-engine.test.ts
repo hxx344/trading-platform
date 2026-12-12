@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { AbiCoder, Interface, Transaction, Wallet } from 'ethers';
 import { ABI_SELECTORS } from '../src/apyx/abi.ts';
 import {
@@ -13828,6 +13828,279 @@ test('审计 P2 & P3：Morpho Repay 解析器真实日志字节、WS 链 ID 拒�
   }
 });
 
+/** 真实 SQLite 仓账和重启入口，链、账户与 Builder 都由本地替身驱动。 */
+async function createLoopRecoveryFixture(t: TestContext) {
+  const dir = tempDir('apyx-fl-recovery-');
+  const usd = 10n ** 6n, apy = 10n ** 18n;
+  const start = 26_572_950;
+  let now = 1_800_000_000_000;
+  const debt = 9_904_950_000n; // 10,000 × 1.4355 × 69%
+  const collateral = 10_000n * apy;
+  const chain = defaultMockChain({
+    blockNumber: start, blockTimestampSec: now / 1000, finalizedBlockNumber: start - 10,
+    crUpdatedAtSec: BigInt(now / 1000 - 4 * 3600), operatorNonce: 5,
+    collateralApy: collateral, debtUsdc: debt, borrowShares: debt * usd, ltvBps: 6900n,
+    healthFactor1e4: 12_463n, usdcBalance: 5_000n * usd,
+  });
+  chain.morphoMarket!.totalBorrowShares = chain.morphoMarket!.totalBorrowAssets * usd;
+  const binance: FakeBinanceState = { bid: '99.90', ask: '100.10', now: () => now, shortQty: '10.00',
+    longQty: '0', openOrders: [], placed: [] };
+  const calls: Array<{ url: string; method: string; sig: string | null; body: Record<string, unknown> }> = [];
+  const alerts: string[] = [];
+  const create = () => new ApyxFlashLoopEngine({
+    dataDir: dir, binance: makeFakeBinance(binance), binanceBinding: BINANCE_BINDING,
+    getMonitorSnapshot: () => makeSnapshot({ now, blockNumber: chain.blockNumber, cappedCr: 0.99,
+      cappedCrOffHours: true, cappedCrState: 'off_hours', cappedCrSampleFresh: true,
+      cappedCrUpdatedAt: Number(chain.crUpdatedAtSec) * 1000, strcOracleUsd: 100, strcMark: 100,
+      vaultRate: 1.45, apyInApx: 1.43, apxBuy: 0.95, apxSell: 0.94 }),
+    createRpcClient: () => makeFakeRpc(chain),
+    fetchImpl: makeRouterAndBuilderFetch({ paraswapOpenOut: 1n, pendleOpenOut: 1n,
+      paraswapCloseOut: 12_000n * usd, pendleCloseOut: 12_500n * usd, builderCalls: calls }),
+    now: () => now, sleep: async () => {}, log() {}, onAlert: (_, text) => alerts.push(text),
+  });
+  let engine = create();
+  t.after(async () => { await engine.drain(); rmSync(dir, { recursive: true, force: true }); });
+  const id = 'recovery-pos';
+  await engine.setupWallet(BASE_WALLET);
+  engine.store.insertPosition({
+    id, mode: 'live', status: 'hedged', vaultAddress: VAULT_ADDR, binanceAccountKey: BINANCE_ACCOUNT_KEY,
+    marketKey: 'apyusd-usdc', marketId: MOCK_MARKET_ID, equityUsdc: 4450.05, debtUsdc: 9904.95, collateralApy: 10_000,
+    equityUsdcRaw: '4450050000', debtUsdcRaw: String(debt), collateralApyRaw: String(collateral),
+    borrowSharesRaw: String(chain.borrowShares), closedCollateralApyRaw: '0', repaidDebtUsdcRaw: '0',
+    entryPriceUsdc: 1.4355, entryAnchorCr: 0.99, entryVaultRate: 1.45, entryVaultRate18: String(chain.vaultRate),
+    routerUsed: 'pendle', openTxHash: '0x' + '8b'.repeat(32), closeTxHash: null, hedgeSymbol: 'STRCUSDT', hedgeRatio: 0.8,
+    targetHedgeQty: '10.00', hedgeQty: '10.00', unwoundHedgeQty: '0', hedgeAvgPrice: '100', unwindAvgPrice: null,
+    hedgeFeeUsdc: 0, realizedPnlUsdc: null, attentionReason: null, createdAt: now - 60_000, updatedAt: now, closedAt: null,
+  });
+  const harness = () => engine as unknown as {
+    stopBlockWatcher(): void;
+    evaluateBlock(height: number, signal: AbortSignal): Promise<void>;
+  };
+  const restart = async () => {
+    await engine.drain();
+    engine = create();
+    return engine;
+  };
+  const startLive = async () => {
+    const view = await engine.start({ requestId: 'start-recovery', mode: 'live', expectedRevision: engine.stateView().revision,
+      confirmWallet: VAULT_ADDR, confirmBinanceAccount: BINANCE_BINDING.accountId }, 'operator');
+    harness().stopBlockWatcher();
+    return view;
+  };
+  const advance = (blocks = 1) => {
+    now += blocks * 12_000;
+    chain.blockNumber += blocks;
+    chain.blockTimestampSec = now / 1000;
+    chain.morphoMarket!.lastUpdate = BigInt(now / 1000);
+  };
+  const receipt = (tx: FlashLoopTxRecord, height: number, logs: unknown[]) => {
+    const hash = '0x' + height.toString(16).padStart(64, '0');
+    chain.blockHashes.set(height, hash);
+    chain.receipts.set(tx.txHash, { transactionHash: tx.txHash, from: OP_ADDR, to: VAULT_ADDR, nonce: '0x' + tx.nonce.toString(16),
+      blockNumber: '0x' + height.toString(16), blockHash: hash, status: '0x1', logs });
+  };
+  const tick = async () => { await engine.maintenanceTick(); harness().stopBlockWatcher(); };
+  const evaluate = () => harness().evaluateBlock(chain.blockNumber, new AbortController().signal);
+  return { dir, usd, apy, id, start, debt, collateral, chain, binance, calls, alerts, restart, startLive,
+    advance, receipt, tick, evaluate, get engine() { return engine; }, now: () => now };
+}
+
+type LoopRecoveryFixture = Awaited<ReturnType<typeof createLoopRecoveryFixture>>;
+
+function insertPendingSale(f: LoopRecoveryFixture, original: boolean, nonce = 5) {
+  const units = original ? 1000 : 2000;
+  const id = original ? 'original' : 'replacement';
+  const createdAt = f.now() - (original ? 60_000 : 0);
+  f.engine.store.updatePosition({ ...f.engine.store.getPosition(f.id)!, status: 'unwinding' });
+  f.engine.store.insertTx({
+    id, nonce, txHash: '0x' + (original ? 'b1' : 'b2').repeat(32), mode: 'live', status: 'inflight',
+    targetBlock: f.chain.blockNumber + (original ? -4 : 1), deadlineBlock: f.chain.blockNumber + (original ? -3 : 5),
+    blockNumber: null, blockHash: null, submitMode: 'bundle', routerMode: 'pendle', builderSummaryJson: null,
+    gasUsed: null, effectiveGasPriceWei: null, feeEth: null, equityUsdc: 0, debtDeltaUsdc: 0, apyDelta: -units,
+    walletAddress: VAULT_ADDR, operatorAddress: OP_ADDR, error: null, createdAt, updatedAt: createdAt,
+    kind: 'deloop', positionId: f.id, contextJson: JSON.stringify({ closeAll: false, targetPositionIds: [f.id],
+      marketId: MOCK_MARKET_ID, routerAddress: FLASH_LOOP_CONTRACTS.pendleV4, withdrawApyRaw: String(BigInt(units) * f.apy) }),
+  });
+  return f.engine.store.getTx(id)!;
+}
+
+test('同 nonce 减险接手经维护、回执和两次重启只记胜出的一笔', async t => {
+  const cases = ['original', 'replacement', 'dropped', 'manualHold', 'pendingReceipt', 'advanced'] as const;
+  for (const scenario of cases) await t.test(scenario, async t => {
+    const f = await createLoopRecoveryFixture(t);
+    const { chain, id, debt, collateral, usd, apy, calls, binance } = f;
+    f.engine.store.saveConfig({ ...DEFAULT_FLASH_LOOP_CONFIG, builderEndpoints: ['https://relay.flashbots.net'] }, 1, f.now());
+    await f.restart();
+    const started = await f.startLive();
+    await f.engine.pause({ requestId: 'pause-recovery', expectedSessionId: started.sessionId! }, 'operator');
+    f.advance(30);
+    chain.usdcBalance = 0n;
+    chain.ltvBps = 8200n;
+    chain.healthFactor1e4 = 10_400n;
+    const old = insertPendingSale(f, true);
+    if (scenario === 'pendingReceipt') f.receipt(old, old.targetBlock!, []);
+    if (scenario === 'advanced') chain.operatorNonce++;
+    await f.tick();
+    const pending = f.engine.store.listPendingExecTxs('live');
+    assert.equal(f.engine.store.getTx(old.id)?.status, 'inflight');
+    if (scenario === 'pendingReceipt' || scenario === 'advanced') {
+      if (scenario === 'pendingReceipt') assert.ok(JSON.parse(f.engine.store.getTx(old.id)!.contextJson!).pendingReceipt);
+      assert.ok(f.alerts.some(text => text.includes('在途交易阻塞自动减险')), f.alerts.join('\n'));
+      assert.equal(calls.length, 0);
+      assert.deepEqual(pending.map(tx => tx.id), [old.id]);
+      return;
+    }
+    const next = pending.find(tx => tx.id !== old.id);
+    assert.ok(next, f.alerts.join('\n'));
+    assert.equal(next.kind, 'deloop');
+    assert.equal(next.nonce, old.nonce);
+    assert.ok(calls.length > 0);
+    const sent = calls.length;
+    chain.ltvBps = 6200n;
+    chain.healthFactor1e4 = 13_870n;
+    await f.restart();
+    f.advance();
+    if (scenario === 'dropped') {
+      await f.tick();
+      assert.equal(f.engine.store.getTx(old.id)?.status, 'dropped');
+      assert.equal(f.engine.store.getTx(next.id)?.status, 'inflight');
+      assert.equal(f.engine.store.getPosition(id)?.status, 'unwinding');
+      assert.equal(binance.placed.length, 0);
+      f.advance();
+    }
+    const [winner, loser] = scenario === 'original' || scenario === 'manualHold' ? [old, next] : [next, old];
+    const height = winner === old ? old.targetBlock! : chain.blockNumber;
+    chain.operatorNonce++;
+    chain.nonceAtBlock = h => h >= height ? winner.nonce + 1 : winner.nonce;
+    chain.finalizedBlockNumber = height - 1;
+    const withdrawn = winner === old ? 1000n * apy : collateral;
+    const assets = winner === old ? 1150n * usd : debt;
+    chain.debtUsdc -= assets;
+    chain.borrowShares -= assets * usd;
+    chain.collateralApy -= withdrawn;
+    const router = JSON.parse(winner.contextJson!).routerAddress;
+    f.receipt(winner, height, deloopLogs(withdrawn, assets, assets * usd, (winner === old ? 1250n : 12500n) * usd, router));
+    await f.tick();
+    assert.equal(f.engine.store.getTx(winner.id)?.finalityState, 'tip_confirmed');
+    if (winner === old) assert.equal(f.engine.store.getPosition(id)?.status, 'unwinding');
+    const holdKey = `manual_sale_unwind:${id}:${withdrawn}/${collateral}`;
+    if (scenario === 'manualHold') f.engine.store.setMeta(holdKey, JSON.stringify({ reason: '核对历史对冲' }));
+    await f.tick();
+    chain.finalizedBlockNumber = chain.blockNumber;
+    await f.tick();
+    const verify = () => {
+      const pos = f.engine.store.getPosition(id)!;
+      assert.equal(pos.status, scenario === 'manualHold' ? 'unwinding' : winner === old ? 'hedged' : 'closed');
+      if (scenario === 'manualHold') assert.ok(f.engine.store.getMeta(holdKey));
+      assert.equal(BigInt(pos.debtUsdcRaw) - BigInt(pos.repaidDebtUsdcRaw), chain.debtUsdc);
+      assert.equal(BigInt(pos.borrowSharesRaw), chain.borrowShares);
+      assert.equal(BigInt(pos.collateralApyRaw) - BigInt(pos.closedCollateralApyRaw), chain.collateralApy);
+      assert.equal(Number(pos.unwoundHedgeQty), winner === old ? 1 : 10);
+      assert.equal(binance.placed.length, 1);
+      assert.equal(calls.length, sent);
+      const other = f.engine.store.getTx(loser.id)!;
+      assert.equal(other.status, scenario === 'dropped' ? 'dropped' : 'replaced');
+      if (scenario !== 'dropped') assert.equal(other.replacementTxHash, winner.txHash);
+      assert.equal(f.engine.store.getTx(winner.id)?.status, 'confirmed');
+      assert.equal(f.engine.store.getTx(winner.id)?.finalityState, 'finalized');
+      assert.equal(f.engine.store.listPendingExecTxs('live').length, 0);
+    };
+    verify();
+    // 此后旧节点补回败方回执和重复胜方回执，不得改写已核实的终局。
+    f.receipt(loser, loser.targetBlock!, deloopLogs(1000n * apy, 1150n * usd, 1150n * usd * usd, 1250n * usd));
+    f.advance(4);
+    await f.tick();
+    verify();
+    await f.restart();
+    await f.tick();
+    await f.tick();
+    verify();
+  });
+});
+
+test('外部强平检测按同 nonce 最大撤押量扣除在途，跨 nonce 才相加', async t => {
+  for (const nonce of [5, 6]) await t.test(String(nonce), async t => {
+    const f = await createLoopRecoveryFixture(t);
+    insertPendingSale(f, true);
+    insertPendingSale(f, false, nonce);
+    // 丢失 2500，单笔最多解释 2000，两笔共可解释 3000。
+    f.chain.collateralApy = 7500n * f.apy;
+    await f.tick();
+    const pos = f.engine.store.getPosition(f.id)!;
+    assert.equal(f.engine.store.listPendingExecTxs('live').length, 2);
+    assert.equal(pos.status, nonce === 5 ? 'attention' : 'unwinding');
+    assert.equal(pos.closedCollateralApyRaw, String((nonce === 5 ? 500n : 0n) * f.apy));
+    assert.equal(pos.attentionReason?.includes('外部强平') ?? false, nonce === 5);
+    assert.equal(f.binance.placed.length, nonce === 5 ? 1 : 0);
+  });
+});
+
+test('升级旧阶梯和活动仓位，休市按新持仓线只降一次负债，回执和重启保持仓账', async t => {
+  const ladder = [...FLASH_LOOP_DISCOUNT_LADDER_PRESETS['apyusd-usdc']];
+  for (const [scenario, base, enabled, rungs, hold] of [
+    ['旧基础线高于各档', 72, true, ladder, 68],
+    ['旧基础线低于各档', 58, true, ladder, 68],
+    ['关闭阶梯保留旧基础线', 72, false, ladder, 72],
+    ['空阶梯保留旧基础线', 72, true, [], 72],
+  ] as const) await t.test(scenario, async t => {
+    const f = await createLoopRecoveryFixture(t);
+    const { chain, id, debt, collateral, usd, calls, binance } = f;
+    const legacy = { ...DEFAULT_FLASH_LOOP_CONFIG, targetSafeLtvPct: 75, offHoursMaxSafeLtvPct: base,
+      emergencyDeLoopLtvPct: 78, discountLadderEnabled: enabled, discountLadder: [...rungs],
+      builderEndpoints: ['https://relay.flashbots.net'] };
+    f.engine.store.saveConfig(legacy, 1, f.now());
+    await f.restart();
+    const view = await f.startLive();
+    assert.equal(view.anchor.offHours, true);
+    assert.equal(view.anchor.projectedLtvPct, 69);
+    assert.equal(view.anchor.offHoursHoldMaxSafeLtvPct, hold);
+    await f.tick();
+    assert.equal(f.alerts.some(text => text.includes('健康因子预警')), hold === 68);
+    await f.evaluate();
+    const expected = hold === 68 ? 574_200_000n : 0n; // 14,355 × (69% - 65%)，使用闲置 USDC。
+    const pending = f.engine.store.listPendingExecTxs('live');
+    assert.equal(pending.length, expected ? 1 : 0);
+    const sent = calls.length;
+    assert.equal(sent > 0, expected > 0n);
+    await f.tick();
+    await f.evaluate();
+    assert.equal(calls.length, sent);
+    if (expected) {
+      const repay = pending[0]!;
+      assert.equal(repay.kind, 'operator_repay');
+      assert.equal(JSON.parse(repay.contextJson!).repayAssetsRaw, String(expected));
+      f.advance();
+      chain.operatorNonce++;
+      chain.debtUsdc -= expected;
+      chain.borrowShares -= expected * usd;
+      chain.usdcBalance -= expected;
+      chain.ltvBps = 6500n;
+      f.receipt(repay, chain.blockNumber, operatorRepayLogs(expected, expected * usd));
+      await f.tick();
+      assert.equal(f.engine.store.getTx(repay.id)?.finalityState, 'tip_confirmed');
+      chain.finalizedBlockNumber = chain.blockNumber;
+    }
+    await f.restart();
+    await f.tick();
+    await f.tick();
+    const after = f.engine.store.getPosition(id)!;
+    assert.equal(after.status, 'hedged');
+    assert.equal(after.repaidDebtUsdcRaw, String(expected));
+    assert.equal(BigInt(after.debtUsdcRaw) - BigInt(after.repaidDebtUsdcRaw), debt - expected);
+    assert.equal(BigInt(after.borrowSharesRaw), chain.borrowShares);
+    assert.equal(BigInt(after.collateralApyRaw) - BigInt(after.closedCollateralApyRaw), collateral);
+    assert.equal(f.engine.store.listPendingExecTxs().length, 0);
+    if (expected) assert.equal(f.engine.store.getTx(pending[0]!.id)?.finalityState, 'finalized');
+    assert.equal(calls.length, sent);
+    assert.equal(binance.placed.length, 0);
+    const db = new DatabaseSync(join(f.dir, FLASH_LOOP_DB_FILE), { readOnly: true });
+    try {
+      const stored = db.prepare('SELECT config_json FROM fl_config WHERE id = 1').get()!;
+      assert.deepEqual(JSON.parse(String(stored.config_json)), legacy, '仅升级加载不得重写旧版回滚所需配置');
+    } finally { db.close(); }
+  });
+});
+
 test('Morpho 同库两仓分别保留残债，规范块增加售出量时保留已执行的对冲', async t => {
   for (const scenario of ['repay', 'reinclusion', 'reopened'] as const) await t.test(scenario, async () => {
     const dir = tempDir('apyx-loop-close-debt-');
@@ -14950,6 +15223,29 @@ test('共享 STRC 的循环贷累计平空、人工归属和旧委托恢复', as
   });
 });
 
+// 金库离线替身只消费真正签发给 Builder 的 calldata。以路由返回前后余额差模拟最少实收检查。
+function checkSignedOpenFloor(calls: Array<{ body: Record<string, unknown> }>, priceRaw: bigint, floorPriceRaw: bigint) {
+  const params = calls.at(-1)!.body.params as Array<{ txs: string[] }>;
+  const tx = Transaction.from(params[0]!.txs[0]!);
+  assert.equal(tx.to?.toLowerCase(), VAULT_ADDR);
+  const vault = new Interface(['function executeFlashLoop(uint256,uint256,uint256,address,bytes,uint256)']);
+  const [equity, flash, minOut] = vault.decodeFunctionData('executeFlashLoop', tx.data) as unknown as [bigint, bigint, bigint];
+  const spend = equity + flash;
+  const wad = 10n ** 18n;
+  const expected = spend * wad / priceRaw;
+  const routeMin = expected * 9920n / 10_000n;
+  const floor = (spend * wad + floorPriceRaw - 1n) / floorPriceRaw;
+  assert.ok(routeMin < floor - 1n && floor <= expected);
+  assert.equal(minOut, floor);
+  const settle = (before: bigint, after: bigint) => {
+    if (after - before < minOut) throw new Error('minColOut');
+    return after - before;
+  };
+  assert.throws(() => settle(wad, wad + floor - 1n), /minColOut/);
+  assert.equal(settle(wad, wad + floor), floor);
+  return { flash, minOut };
+}
+
 test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震荡、0ms本地与路由大单滑点降档、vaultMaxLtvBps硬钳制及MEV-Share/manual/quotePreview行为', async () => {
   const ladder = [...FLASH_LOOP_DISCOUNT_LADDER_PRESETS['apyusd-usdc']];
   // 辅助函数：构造按 USDC srcAmount / apyUSD closeAmount 动态计算输出的 Mock 路由 + Builder
@@ -15156,6 +15452,7 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
 
       assert.ok(paraswapCalls.length >= 1);
       const sentBefore = builderCalls.length;
+      currentOpenPrice = 1.285; // 报价仍在 10% 档，按 80 bps 滑点最坏会掉到仅余 50% 额度的 8% 档。
       await (engine as unknown as { evaluateBlock(b: number, sig: AbortSignal): Promise<void> }).evaluateBlock(
         blk + 1, new AbortController().signal,
       );
@@ -15166,6 +15463,9 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
       assert.ok(openedTx && (openedTx.debtDeltaUsdc ?? 0) > 0);
       const savedOpen = JSON.parse(engine.store.getTx(openedTx.id)!.contextJson!);
       assert.equal(savedOpen.preDebtUsdcRaw, debt50Pct.toString());
+      const signedOpen = checkSignedOpenFloor(builderCalls, 1_285_000n, 1_291_950n);
+      assert.equal(savedOpen.minApyOutRaw, signedOpen.minOut.toString());
+      assert.ok(budgetedDebt + signedOpen.flash > 25_000_000_000n && budgetedDebt + signedOpen.flash <= 40_000_000_000n);
 
       // 清理 inflight 并检查第 2 档受合约 maxLtvBps=6800 硬钳制
       for (const tx of engine.store.listPendingExecTxs('live')) {
@@ -15633,6 +15933,7 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
       assert.equal(paraswapAmounts.length, 2, '同档超滑点收敛应按实际路由报价重算总规模并重报一次');
       assert.ok(paraswapAmounts[1]! < paraswapAmounts[0]!, '同档缩量重报后的总借款规模必须严格缩小以匹配 maxEquityRaw');
       assert.ok(builderCalls.length > sameRungBuildersBefore, '同档大单滑点缩量重报后应成功提交');
+      checkSignedOpenFloor(builderCalls, 1_319_942n, 1_320_660n);
 
       // 测 manualTrigger（折价 7.0% 低于 0 档 8% 时按首档 targetSafeLtvPct 65% 与累计负债上限放行）
       for (const tx of engine.store.listPendingExecTxs('live')) {
@@ -15959,7 +16260,7 @@ test('Flash-Loop manualDeLoop 无视借款利息并在高 Gas (200 gwei > 80 gwe
   }
 });
 
-test('P2 #1 executeOpenLoop Net EV 求解器在主资费缺失或过期时只用有效费率，双所过期不按零估算', async () => {
+test('executeOpenLoop 在报价、对冲规则、保证金和预模拟等待后只用新鲜资金费，签名前按实际规模复核净 EV', async () => {
   const dir = tempDir('apyx-fl-ev-hl-funding-');
   let nowMs = 1_800_000_000_000;
   let quoteDelayMs = 0;
@@ -16000,10 +16301,11 @@ test('P2 #1 executeOpenLoop Net EV 求解器在主资费缺失或过期时只用
     return s;
   };
   let curSnap = makeEvSnap(0);
+  const binance = makeFakeBinance({ bid: '99.90', ask: '100.10', now: () => nowMs, shortQty: '0', longQty: '0', openOrders: [], placed: [] });
   const engine = new ApyxFlashLoopEngine({
     dataDir: dir,
     getMonitorSnapshot: () => curSnap,
-    binance: makeFakeBinance({ bid: '99.90', ask: '100.10', now: () => nowMs, shortQty: '0', longQty: '0', openOrders: [], placed: [] }),
+    binance,
     binanceBinding: BINANCE_BINDING,
     createRpcClient: () => makeFakeRpc(chain),
     fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
@@ -16089,6 +16391,149 @@ test('P2 #1 executeOpenLoop Net EV 求解器在主资费缺失或过期时只用
     quoteDelayMs = 2;
     await assert.rejects(open, /资金费率已陈旧/);
     assert.equal(builderCalls.length, before);
+
+    // 7) 报价后再推进时间。记录计划模拟结束后签名处对测试密钥的读取，区分未签名与已签但未广播。
+    quoteDelayMs = 0;
+    let simulated = false;
+    let signingKeyReads = 0;
+    const walletHost = engine as unknown as {
+      ensureWalletOnDisk(expected: { operatorPrivateKey: string }): { operatorPrivateKey: string } | null;
+      hedger: { cachedRules: unknown };
+    };
+    const readWallet = walletHost.ensureWalletOnDisk.bind(engine);
+    walletHost.ensureWalletOnDisk = expected => {
+      const wallet = readWallet(expected);
+      if (!wallet) return null;
+      return { ...wallet, get operatorPrivateKey() {
+        if (simulated) signingKeyReads++;
+        return wallet.operatorPrivateKey;
+      } };
+    };
+    type WaitStep = 'rules' | 'margin' | 'simulation';
+    let delayAt: WaitStep = 'rules';
+    let refreshPrimary = false;
+    const delay = (step: WaitStep) => {
+      if (step !== delayAt) return;
+      nowMs += 2;
+      if (refreshPrimary) {
+        curSnap = makeEvSnap(-1.95);
+        Object.assign(curSnap.strc.venues[0]!, { fundingAnnualized: 0, fundingIntervalHours: 8 });
+      }
+    };
+    const instrument = binance.instrument.bind(binance);
+    const balance = binance.accountBalance!.bind(binance);
+    binance.instrument = async (...args) => { delay('rules'); return instrument(...args); };
+    binance.accountBalance = async (...args) => { delay('margin'); return balance(...args); };
+    chain.onEstimateGas = () => { simulated = true; delay('simulation'); };
+    const prepare = (backup: number | null) => {
+      simulated = false;
+      walletHost.hedger.cachedRules = null;
+      curSnap = makeEvSnap(backup ?? 0);
+      Object.assign(curSnap.strc.venues[0]!, { fundingAnnualized: 0, fundingUpdatedAt: nowMs - 299_999, fundingIntervalHours: 8 });
+      if (backup === null) curSnap.strc.venues[1]!.fundingUpdatedAt = nowMs - 299_999;
+    };
+    for (delayAt of ['rules', 'margin', 'simulation'] as const) {
+      for (const backup of [null, -1.95, -2.01]) {
+        prepare(backup);
+        const start = nowMs;
+        await assert.rejects(open, (err: unknown) => err instanceof ContractError && err.code === (
+          backup === null ? 'strc_funding_missing' : backup === -1.95 ? 'sizing_rejected' : 'strc_funding_extreme'
+        ));
+        assert.equal(nowMs - start, 2, delayAt);
+        assert.equal(simulated, true, delayAt);
+        assert.equal(signingKeyReads, 0);
+        assert.equal(engine.store.listPendingExecTxs('live').length, 0);
+        assert.equal(builderCalls.length, before);
+      }
+    }
+    // 备用费率新鲜且收益合格，或预模拟期间监控替换了快照且主所同值续期，都可开仓。
+    for (refreshPrimary of [false, true]) {
+      prepare(refreshPrimary ? -1.95 : 0);
+      const reads = signingKeyReads;
+      const sent = builderCalls.length;
+      const result = await open();
+      assert.ok(signingKeyReads > reads);
+      assert.ok(builderCalls.length > sent);
+      assert.equal(engine.store.listPendingExecTxs('live').length, 1);
+      engine.store.updateTx({ ...engine.store.getTx(result.tx.id)!, status: 'dropped', updatedAt: nowMs });
+    }
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('循环贷观察态跨所 STRC 不误暂停，同所 5m 急跌生效，过期数据、超窗和重启不沿用旧价', async () => {
+  const dir = tempDir('apyx-fl-venue-drop-');
+  let now = 1_800_000_000_000, block = 26_860_000;
+  let mark = 80, stale = false, offline = false;
+  const alerts: string[] = [];
+  const state: FakeBinanceState = { bid: '99.90', ask: '100.10', now: () => now, shortQty: '0', longQty: '0', openOrders: [], placed: [] };
+  const binance = makeFakeBinance(state);
+  const quote = binance.quote.bind(binance);
+  binance.quote = async (...args) => {
+    if (offline) throw new Error('Binance disconnected');
+    return quote(...args);
+  };
+  const create = () => new ApyxFlashLoopEngine({
+    dataDir: dir, binance, binanceBinding: BINANCE_BINDING, now: () => now,
+    getMonitorSnapshot: () => {
+      const snap = makeSnapshot({ now, apxBuy: 0.99, apyInApx: 1.45, strcMark: mark });
+      snap.strc.primaryVenue = 'hyperliquid';
+      snap.blockNumber = null;
+      if (stale) snap.sources.strc.at = now - 120_000;
+      return snap;
+    },
+    fetchImpl: async () => { throw new Error('不应询价或发单'); },
+    onAlert: (_, text) => { if (text.includes('STRC 急跌熔断')) alerts.push(text); },
+    sleep: async () => {}, log() {},
+  });
+  let engine = create();
+  const harness = () => engine as unknown as {
+    evaluateBlock(height: number, signal: AbortSignal): Promise<void>;
+    stopBlockWatcher(): void;
+    cooldownUntil: number | null;
+  };
+  const sample = async (delta: number, expectedAlerts: number) => {
+    now += delta;
+    await harness().evaluateBlock(++block, new AbortController().signal);
+    assert.equal(alerts.length, expectedAlerts);
+    assert.equal(engine.stateView().status, 'running');
+    assert.equal(engine.stateView().recentTxs.length, 0);
+  };
+  try {
+    await engine.start({ requestId: 'fl-strc-venue-start', mode: 'observe', expectedRevision: 1 }, 'obs');
+    harness().stopBlockWatcher();
+    await sample(0, 0);
+    offline = true;
+    await sample(5_000, 0); // 100 → 80 跨场所
+    assert.equal(harness().cooldownUntil, null);
+    mark = 40;
+    stale = true;
+    await sample(5_000, 0);
+    offline = false;
+    state.bid = '84.9';
+    state.ask = '85.1';
+    await sample(65_000, 1); // 切回 Binance，5 分钟内同所跌幅 15%
+    assert.match(alerts[0]!, /15\.00%/);
+    assert.equal(harness().cooldownUntil, now + DEFAULT_FLASH_LOOP_CONFIG.cooldownSec * 1000);
+    offline = true;
+    const cooldown = harness().cooldownUntil;
+    await sample(5_000, 1); // 两处均断源，不得重放前次急跌、续期暂停。
+    assert.equal(harness().cooldownUntil, cooldown);
+    stale = false;
+    await sample(301_000, 1);
+    mark = 32;
+    await sample(5_000, 2);
+    assert.match(alerts[1]!, /20\.00%/);
+    await engine.drain();
+    engine = create();
+    await engine.start({ requestId: 'fl-strc-venue-restart', mode: 'observe', expectedRevision: 1 }, 'obs');
+    harness().stopBlockWatcher();
+    mark = 25;
+    await sample(5_000, 2);
+    assert.equal(harness().cooldownUntil, null);
+    assert.equal(state.placed.length, 0);
   } finally {
     await engine.drain();
     rmSync(dir, { recursive: true, force: true });
@@ -16305,6 +16750,7 @@ test('入场门禁放开：开仓冷却固定 12 秒、STRC 急跌暂停按 cool
     const snap = makeSnapshot({
       now: nowMs, blockNumber: blk, cappedCr: 0.99, vaultRate: 1.45, apyInApx: 1.35, strcMark: null, includeApyApxMarket: true,
     });
+    let openPriceCents = 135n;
     const engine = new ApyxFlashLoopEngine({
       dataDir: dir,
       getMonitorSnapshot: () => snap,
@@ -16315,7 +16761,7 @@ test('入场门禁放开：开仓冷却固定 12 秒、STRC 急跌暂停按 cool
           const parsed = new URL(url);
           const isOpen = parsed.searchParams.get('srcToken')?.toLowerCase() === APYX_CONTRACTS.apxUsd.toLowerCase();
           const amtIn = BigInt(parsed.searchParams.get('amount') ?? '0');
-          const destAmount = isOpen ? (amtIn * 100n) / 135n : (amtIn * 144n) / 100n;
+          const destAmount = isOpen ? (amtIn * 100n) / openPriceCents : (amtIn * 144n) / 100n;
           return new Response(JSON.stringify({
             priceRoute: {
               destAmount: destAmount.toString(),
@@ -16375,6 +16821,17 @@ test('入场门禁放开：开仓冷却固定 12 秒、STRC 急跌暂停按 cool
       chain.usdcBalance = 100n * E - 1n;
       await h.refreshWalletOnchainState(new AbortController().signal, true);
       await assert.rejects(openManual, (err: unknown) => (err as { code?: string }).code === 'insufficient_vault_usdc');
+
+      // 18 位借出币，路由约 4.14% 折价，滑点下限会跌穿 3.5% 首档。
+      chain.usdcBalance = 2_000n * E;
+      openPriceCents = 139n;
+      await h.refreshWalletOnchainState(new AbortController().signal, true);
+      await h.executeOpenLoop({
+        blockNumber: blk, snap, ctx: h.deriveMarketContext(snap, null),
+        routerPreference: 'auto', equityUsdc: 2_000, expectedEpoch: 1, expectedSessionId: st.sessionId,
+        signal: new AbortController().signal, manual: false,
+      });
+      checkSignedOpenFloor(builderCalls, 139n * E / 100n, 145n * E * 965n / 100_000n);
     } finally {
       await engine.drain();
       rmSync(dir, { recursive: true, force: true });

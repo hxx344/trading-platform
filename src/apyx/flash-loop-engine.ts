@@ -5278,7 +5278,7 @@ export class ApyxFlashLoopEngine {
     if (this.controlEpoch !== tickEpoch || this.status !== 'running' || signal.aborted) return;
 
     // 3) 检查 STRC 急跌熔断（仅 USDC/STRC 市场）
-    if (this.activeMarketMeta().requiresStrcHedge) {
+    if (this.activeMarketMeta().requiresStrcHedge && strc.fresh) {
       const drop5m = this.computeStrcDrop5mPct();
       if (drop5m !== null && drop5m >= cfg.maxStrcDropPct) {
         this.cooldownUntil = t + cfg.cooldownSec * 1000;
@@ -6499,14 +6499,14 @@ export class ApyxFlashLoopEngine {
       let attemptIdx = 0;
       let sameRungSlippageRetried = false;
       let forceExternalRateSizing = false;
-      const resolveStrcFundingAnnualizedPct = (): number => {
+      const resolveStrcFundingAnnualizedPct = (snapshot = params.snap): number => {
         if (!this.hedgeActiveForCurrentConfig()) return 0;
-        const { strc } = params.snap;
+        const { strc } = snapshot;
         const input = {
           venues: strc.venues,
           fundingAnnualized: strc.fundingAnnualized,
           primaryVenue: strc.primaryVenue,
-          fundingAtMs: params.snap.sources.strc.at,
+          fundingAtMs: snapshot.sources.strc.at,
           nowMs: this.now(),
         };
         const gate = evaluateStrcFundingGate(input);
@@ -6525,6 +6525,37 @@ export class ApyxFlashLoopEngine {
       };
       const estGasUsd = (Number(550_000n * (baseFeeWei + staticTipWei)) / 1e18) * ethPriceUsd;
       const maxBribeUsd = maxBribeWeiCap > 0n ? (Number(maxBribeWeiCap) / 1e18) * ethPriceUsd : 0;
+      const { vaultRate18, effectiveAnchorCr } = ctx;
+      // 报价缩量和签名前使用同一组实际借款、总支出和预计产出。预模拟可能跨越费率有效期。
+      const checkQuotedNetEv = (total: bigint, flash: bigint, expectedOut: bigint, minOut: bigint,
+        snapshot: ApyxSnapshotView, rates: typeof ctx) => {
+        if (rates.borrowApy === null) {
+          if (this.mode === 'live') throw new ContractError(409, 'morpho_apy_missing', '实盘缺少 Morpho 实时借款 APY 数据');
+          return;
+        }
+        const ev = estimateFlashLoopOpenNetEv({
+          marketKey: marketMeta.marketKey,
+          totalLoanRaw: total,
+          flashAmountLoanRaw: flash,
+          estimatedColOut18: mevShareHint && minOut > expectedOut ? minOut : expectedOut,
+          vaultRate18,
+          effectiveAnchorCr,
+          targetExitCrRatioPct: cfg.targetExitCrRatioPct,
+          currentBorrowApyPct: rates.borrowApy * 100,
+          morphoTotalSupplyLoanRaw: rates.totalSupplyRaw !== null && rates.totalSupplyRaw > 0n ? rates.totalSupplyRaw : null,
+          morphoTotalBorrowLoanRaw: rates.totalBorrowRaw,
+          gasCostUsd: estGasUsd,
+          loanTokenPriceUsd,
+          hedgeEnabled: this.hedgeActiveForCurrentConfig(),
+          hedgeRatio: cfg.hedgeRatio,
+          strcFundingAnnualizedPct: resolveStrcFundingAnnualizedPct(snapshot),
+          maxBribeUsd,
+        });
+        if (!(ev.netEvUsd >= ev.minNetEvUsd)) {
+          this.lastError = `实盘路由报价与缩量落地后复核净期望收益 $${ev.netEvUsd.toFixed(2)} 低于门槛 $${ev.minNetEvUsd.toFixed(2)}（交易后借款利率 ${ev.postBorrowApyPct.toFixed(2)}%）`;
+          throw new ContractError(409, 'sizing_rejected', this.lastError);
+        }
+      };
 
       while (attemptIdx < attemptPolicies.length) {
         if (!manual && (this.controlEpoch !== params.expectedEpoch || this.sessionId !== params.expectedSessionId || this.status !== 'running')) {
@@ -6765,10 +6796,9 @@ export class ApyxFlashLoopEngine {
         const candSelected = route.selected;
         const candRouterAddress = candSelected.routerAddress!;
 
-        // P1-3 + P1-13：先按纯 BigInt 计算 MEV-Share Backrun 抬高后的链上真实底线 effectiveMinColOut，
-        // 再以其做边际 LTV 二次校核（pending 目标交易尚未上链时 pre-hint selected.minOutRaw 略低，但链上实际强制执行 effectiveMinColOut）
+        // 自动单在金库最少实收量中锁定所选档位。路由自身的滑点限制保持不变。
         let candMinColOut = candSelected.minOutRaw;
-        if (!manual && mevShareHint) {
+        if (!manual) {
           const preNav = computeApyFullNavMetrics({
             marketKey: marketMeta.marketKey,
             loanAmountRaw: candTotalLoanRaw,
@@ -6777,7 +6807,7 @@ export class ApyxFlashLoopEngine {
             vaultRate18: ctx.vaultRate18,
           });
           if (!preNav.ok || preNav.navPrice1e8 <= 0n) {
-            this.lastError = 'MEV-Share Backrun 缺少有效净值锚定价格，拒绝放行';
+            this.lastError = '自动开仓缺少有效净值锚定价格，拒绝放行';
             throw new ContractError(409, 'post_quote_discount_rejected', this.lastError);
           }
           const minDiscBps = BigInt(Math.max(0, Math.min(9_999, Math.round(attemptPolicy.activeMinDiscountPct * 100))));
@@ -6878,33 +6908,7 @@ export class ApyxFlashLoopEngine {
             this.lastError = postCheck.reason ?? '报价后实际成交折价偏离安全区间';
             throw new ContractError(409, 'post_quote_discount_rejected', this.lastError);
           }
-          if (ctx.borrowApy !== null) {
-            const postQuoteEstColOut18 = mevShareHint && candMinColOut > candSelected.expectedOutRaw
-              ? candMinColOut
-              : candSelected.expectedOutRaw;
-            const postQuoteEv = estimateFlashLoopOpenNetEv({
-              marketKey: marketMeta.marketKey,
-              totalLoanRaw: candTotalLoanRaw,
-              flashAmountLoanRaw: candFlashRaw,
-              estimatedColOut18: postQuoteEstColOut18,
-              vaultRate18: ctx.vaultRate18,
-              effectiveAnchorCr: ctx.effectiveAnchorCr,
-              targetExitCrRatioPct: cfg.targetExitCrRatioPct,
-              currentBorrowApyPct: ctx.borrowApy * 100,
-              morphoTotalSupplyLoanRaw: ctx.totalSupplyRaw !== null && ctx.totalSupplyRaw > 0n ? ctx.totalSupplyRaw : null,
-              morphoTotalBorrowLoanRaw: ctx.totalBorrowRaw,
-              gasCostUsd: estGasUsd,
-              loanTokenPriceUsd,
-              hedgeEnabled: this.hedgeActiveForCurrentConfig(),
-              hedgeRatio: cfg.hedgeRatio,
-              strcFundingAnnualizedPct: resolveStrcFundingAnnualizedPct(),
-              maxBribeUsd,
-            });
-            if (postQuoteEv.netEvUsd < postQuoteEv.minNetEvUsd) {
-              this.lastError = `实盘路由报价与缩量落地后复核净期望收益 $${postQuoteEv.netEvUsd.toFixed(2)} 低于门槛 $${postQuoteEv.minNetEvUsd.toFixed(2)}（交易后借款利率 ${postQuoteEv.postBorrowApyPct.toFixed(2)}%）`;
-              throw new ContractError(409, 'sizing_rejected', this.lastError);
-            }
-          }
+          checkQuotedNetEv(candTotalLoanRaw, candFlashRaw, candSelected.expectedOutRaw, candMinColOut, this.getMonitorSnapshot(), ctx);
         }
 
         chosenPolicy = attemptPolicy;
@@ -7027,14 +7031,14 @@ export class ApyxFlashLoopEngine {
       }
 
       // 询价和预模拟都可能跨块。用当前时间重算剩余窗口，不把稍早规划时的余量带入签名。
-      const checkOpeningWindow = (remainingBlocks: number): void => {
+      const checkOpeningWindow = (remainingBlocks: number, snapshot: ApyxSnapshotView) => {
         const latest = this.onchainStatus;
         const position = latest?.positionState;
         if (!position || !latest.vaultState || !latest.marketMatches || this.activeMarketMeta().marketKey !== marketMeta.marketKey) {
           throw new ContractError(409, 'onchain_missing', '无法核对打包窗口内的金库状态');
         }
         requireOpeningBasis(latest);
-        const current = this.deriveMarketContext(params.snap);
+        const current = this.deriveMarketContext(snapshot);
         const debt = this.debtForOpening(position.debt, current.openingAccrual, remainingBlocks);
         const limit = chosenPolicy.rungMaxTotalDebtRaw ?? vaultMaxDebt6;
         const capacity = maxFlashForCollateral(
@@ -7045,8 +7049,9 @@ export class ApyxFlashLoopEngine {
           this.lastError = '打包窗口内预计债务超过档位或合仓额度，取消本次开仓并等待重新报价';
           throw new ContractError(409, 'sizing_rejected', this.lastError);
         }
+        return current;
       };
-      checkOpeningWindow(cfg.blockDeadlineOffset);
+      checkOpeningWindow(cfg.blockDeadlineOffset, params.snap);
 
       if (enableHedge) {
         if ((!this.l205Coordinator && this.peerBusySymbols?.().has(APYX_HEDGE_SYMBOL)) || this.l205BlockedReason) {
@@ -7201,7 +7206,9 @@ export class ApyxFlashLoopEngine {
         throw new ContractError(409, 'session_changed', '开仓规划期间会话状态已变更或已停机（L202），已取消本次签名');
       }
 
-      checkOpeningWindow(Number(deadlineBlock) - plan.blockNumber);
+      const beforeSign = manual ? params.snap : this.getMonitorSnapshot();
+      const latestContext = checkOpeningWindow(Number(deadlineBlock) - plan.blockNumber, beforeSign);
+      if (!manual) checkQuotedNetEv(totalLoanRaw, finalFlashRaw, selected.expectedOutRaw, effectiveMinColOut, beforeSign, latestContext);
       const signed = signFlashLoopOperatorTx(plan, liveWallet.operatorPrivateKey);
       const nowMs = this.now();
       const txId = randomUUID();
@@ -9235,6 +9242,18 @@ export class ApyxFlashLoopEngine {
             this.store.setMeta(`early_reorg_guard:${latest.id}`, null);
             this.store.setMeta(`stuck_rbf:${vaultAddr}:${opAddr}:${latest.nonce}`, null);
             this.convergeSiblingNonceInflight(latest, resolvedBlockHash, this.now());
+            // 链尖已平足的部分撤押可能因同 nonce 接手单仍在途而暂留 unwinding。
+            // 终局只补仓位状态，绝不在此重发对冲或覆盖人工处置。
+            if (latest.kind === 'deloop') {
+              for (const pos of this.store.listActivePositions('live')) {
+                if (pos.status !== 'unwinding' || pos.closeTxHash !== latest.txHash || !this.provedSale(pos)?.allocation
+                  || this.store.getMeta(`late_open_sale:${pos.id}`) || this.store.getMeta(`manual_short_close:${pos.id}`)
+                  || this.store.getMeta(`manual_sale_unwind:${saleUnwindTarget(pos)}`)) continue;
+                const closed = BigInt(pos.closedCollateralApyRaw);
+                if (closed >= BigInt(pos.collateralApyRaw) || cmp(cumulativeUnwindForCollateral(pos, closed), pos.unwoundHedgeQty) !== 0) continue;
+                this.finishSaleUnwind(pos);
+              }
+            }
           });
           continue;
         }

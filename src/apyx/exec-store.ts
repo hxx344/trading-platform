@@ -11,6 +11,7 @@ import { scaleBigInt } from './abi.ts';
 import { keccak256 } from '../aster/eip712.ts';
 import { bytesOf, hexOf, isAddress, lower, minimalBytes, rlpEncode } from '../mev/codec.ts';
 import type { ApyxReceiptSearch, CowFinalizedFill } from './wallet.ts';
+import { verifiedKyberCancelKey } from './kyber-finality.ts';
 import { APYX_CONTRACTS, APYX_DECIMALS, APYX_EXEC_DB_FILE } from './contracts.ts';
 import { computeCowOrderDigest, COW_INVALIDATED_FILLED_AMOUNT, COW_KNOWN_APP_DATA_HASHES, hashCowOrderStruct, packCowOrderUid, unpackCowOrderUid } from './cow-eip712.ts';
 import {
@@ -2930,6 +2931,13 @@ export class ApyxExecStore {
     return rows.map(r => this.mapKyberOrder(r));
   }
 
+  /** 仅供链上核账。待核单不能重新进入报价、接力和撤单的活动集合。 */
+  listLiveAttentionKyberOrders(): ApyxKyberOrderRecord[] {
+    const rows = this.db.prepare("SELECT * FROM apyx_kyber_orders WHERE mode = 'live' AND status = 'attention'")
+      .all() as Record<string, unknown>[];
+    return rows.map(row => this.mapKyberOrder(row));
+  }
+
   /** 旧版待核买单可能只有 owner，或尚未关联成交仓位；支持按模式与可选钱包地址检查。 */
   hasAttentionKyberOrder(modeOrVault: ApyxExecMode | string = 'live', makerAddress?: string | null): boolean {
     if (modeOrVault !== 'live' && modeOrVault !== 'observe') {
@@ -2944,8 +2952,8 @@ export class ApyxExecStore {
     return Boolean(this.db.prepare(`SELECT 1 FROM apyx_kyber_orders WHERE status = 'attention' AND mode = ? LIMIT 1`).get(modeOrVault));
   }
 
-  /** 仅当异常 Kyber 订单已过到期时间或已获链上撤单证明且无未终局成交时，随最后关联异常仓归档同步结清。 */
-  archiveAttentionKyberOrder(orderHash: string, nextStatus: 'canceled' | 'expired', updatedAt: number = Date.now()): boolean {
+  /** 本机超时只适用于观察单。实盘自然到期由扫描器核清，人工入口只能采用已核实的撤单。 */
+  archiveAttentionKyberOrder(orderHash: string, nextStatus: 'canceled' | 'expired' | 'filled', updatedAt: number = Date.now()): boolean {
     const r = this.db.prepare(
       `UPDATE apyx_kyber_orders SET status = ?, updated_at = ? WHERE order_hash = ? AND status = 'attention'`,
     ).run(nextStatus, updatedAt, orderHash.toLowerCase());
@@ -3093,7 +3101,7 @@ export class ApyxExecStore {
       const nextFilledTaking = BigInt(order.filledTakingRaw) + deltaTaking;
       const nextAccountedTaking = BigInt(order.accountedTakingRaw) + deltaTaking;
       const totalMaking = BigInt(order.makingAmountRaw);
-      const nextStatus: KyberOrderStatus = nextFilledMaking >= totalMaking
+      const nextStatus: KyberOrderStatus = order.status !== 'attention' && nextFilledMaking >= totalMaking
         ? 'filled'
         : order.status !== 'canceling' && isTrackingKyberStatus(order.status) ? 'partial' : order.status;
 
@@ -3404,7 +3412,7 @@ export class ApyxExecStore {
       const nextFilledTaking = BigInt(order.filledTakingRaw) + deltaTaking;
       const nextAccountedTaking = BigInt(order.accountedTakingRaw) + deltaTaking;
       const totalMaking = BigInt(order.makingAmountRaw);
-      const nextStatus: KyberOrderStatus = nextFilledMaking >= totalMaking
+      const nextStatus: KyberOrderStatus = order.status !== 'attention' && nextFilledMaking >= totalMaking
         ? 'filled'
         : order.status !== 'canceling' && isTrackingKyberStatus(order.status) ? 'partial' : order.status;
       this.db.prepare(`
@@ -3490,6 +3498,7 @@ export class ApyxExecStore {
         WHERE tx_hash = ? AND log_index = ?
       `).run(params.updatedAt, params.reason, fill.txHash, fill.logIndex);
       if (order) {
+        this.setMeta(verifiedKyberCancelKey(order.orderHash), null);
         const decMaking = BigInt(fill.makingAmountRaw);
         const decTaking = BigInt(fill.takingAmountRaw);
         const curMaking = BigInt(order.filledMakingRaw);
@@ -3546,6 +3555,7 @@ export class ApyxExecStore {
     this.tx(() => {
       const orderHashNorm = params.orderHash.toLowerCase();
       const order = this.getKyberOrder(orderHashNorm);
+      this.setMeta(verifiedKyberCancelKey(orderHashNorm), null);
       this.db.prepare(`
         UPDATE apyx_kyber_orders
         SET status = 'attention', updated_at = ?, error = ?

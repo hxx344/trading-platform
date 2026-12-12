@@ -2088,10 +2088,16 @@ export class ApyxExecEngine {
         const at = this.now();
         const nowSec = Math.floor(at / 1000);
         let archiveKyberOrder: { orderHash: string; nextStatus: 'canceled' | 'expired' } | null = null;
-        if (pos.kyberOrderHash && this.store.countOpenPositionsByKyberOrder(pos.kyberOrderHash, pos.id) === 0) {
+        if (pos.kyberOrderHash) {
           const kyberOrd = this.store.getKyberOrder(pos.kyberOrderHash);
+          if (pos.mode === 'live' && (!kyberOrd || !isLiveKyberOrderInVault(kyberOrd, pos.tradingAddress)
+            || (pos.vaultAddress !== null && !isLiveKyberOrderInVault(kyberOrd, pos.vaultAddress)))) {
+            throw new ContractError(409, 'open_orders', '无法核对 Kyber 挂单与持仓的金库归属，禁止归档');
+          }
           if (kyberOrd && kyberOrd.status === 'attention') {
-            const cancelConfirmed = this.isKyberCancelConfirmed(kyberOrd);
+            // 已推进协议 nonce 或撤单交易已上链只能阻止后续成交，不能证明撤前账目完整。
+            const cancelConfirmed = kyberOrd.mode === 'observe' ? kyberOrd.cancelRequestedAt !== null
+              : this.store.getMeta(verifiedKyberCancelKey(kyberOrd.orderHash)) !== null;
             if (!cancelConfirmed && nowSec <= kyberOrd.expiredAt) {
               throw new ContractError(
                 409,
@@ -2106,10 +2112,15 @@ export class ApyxExecEngine {
                 `关联异常 Kyber 挂单 ${kyberOrd.orderHash.slice(0, 12)}… 仍有未达最终区块确认的链上成交事件，请等待终局确认或重组收敛后再归档`,
               );
             }
-            archiveKyberOrder = {
-              orderHash: kyberOrd.orderHash,
-              nextStatus: cancelConfirmed ? 'canceled' : 'expired',
-            };
+            if (kyberOrd.mode === 'live' && !cancelConfirmed) {
+              throw new ContractError(409, 'open_orders', '异常 Kyber 挂单仍待连续扫描、最终区块及成交余量守恒核实，禁止归档');
+            }
+            if (this.store.countOpenPositionsByKyberOrder(pos.kyberOrderHash, pos.id) === 0) {
+              archiveKyberOrder = {
+                orderHash: kyberOrd.orderHash,
+                nextStatus: cancelConfirmed ? 'canceled' : 'expired',
+              };
+            }
           }
         }
 
@@ -4968,11 +4979,6 @@ export class ApyxExecEngine {
       || this.store.hasConfirmedKyberOrderCancel(maker, order.orderHash)
       || (maker.toLowerCase() !== order.owner.toLowerCase() && this.store.hasConfirmedKyberOrderCancel(order.owner, order.orderHash))
       || this.store.getMeta(verifiedKyberCancelKey(order.orderHash)) !== null;
-  }
-
-  private isKyberCancelConfirmed(order: ApyxKyberOrderRecord): boolean {
-    if (order.mode === 'observe') return order.cancelRequestedAt !== null;
-    return this.hasProvenKyberCancel(order);
   }
 
   private async recordVaultReceipt(receipt: ApyxVaultTxRecord, rpc: RpcClient, signal: AbortSignal, epoch: number): Promise<boolean> {

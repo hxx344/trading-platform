@@ -1337,7 +1337,14 @@ export function verifyQuotePostLtvAndDiscount(input: PostQuoteVerificationInput)
     ? input.flashAmountLoanRaw
     : maxFlashAtMinOutLoanRaw;
 
-  const minimum = compareApyDiscountPct(navMetrics, input.minDiscountPct);
+  // 报价和金库最少实收量都须保档。MEV 预瞄允许预期产出低于链上底线，由引擎单独处理。
+  const worst = input.minColOut18 < input.expectedColOut18
+    ? computeApyFullNavMetrics({
+      marketKey, loanAmountRaw: totalLoanRaw, apyAmountRaw18: input.minColOut18,
+      effectiveAnchorCr: input.effectiveAnchorCr, vaultRate18: input.vaultRate18,
+    })
+    : navMetrics;
+  const minimum = compareApyDiscountPct(worst, input.minDiscountPct);
   const maximum = compareApyDiscountPct(navMetrics, input.maxDiscountPct);
   const discountOk = minimum >= 0 && maximum <= 0;
 

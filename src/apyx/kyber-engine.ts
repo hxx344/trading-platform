@@ -80,7 +80,7 @@ const KYBER_DSLO_LOWER = lower(KYBER_DSLO_CONTRACTS.protocol);
 export const KYBER_FILL_SCAN_CURSOR_KEY = 'kyber_fill_scan_block';
 const KYBER_CANCEL_RESCANS_KEY = 'kyber_cancel_rescans';
 const cancelRescanProofKey = (orderHash: string) => `kyber_cancel_rescan_done:${orderHash}`;
-type KyberCancelRescan = { orderHash: string; blockHash: string; nextBlock: number; endBlock: number };
+type KyberCancelRescan = { orderHash: string; blockHash: string; nextBlock: number; endBlock: number; attention?: boolean };
 
 function restoreCancelRescans(store: ApyxExecStore): KyberCancelRescan[] {
   try {
@@ -957,8 +957,10 @@ export class ApyxKyberChannel {
     if (signal.aborted) return { filledCount: 0, dustCancelTriggered: false };
 
     const activeOrders = host.store.listActiveKyberOrders('live');
+    const attentionOrders = host.store.listLiveAttentionKyberOrders()
+      .filter(order => isLiveKyberOrderInVault(order, host.getVaultAddress()) && !host.store.getMeta(kyberOrderConflictKey(order.orderHash)));
     const provisionalFills = host.store.listProvisionalKyberFillEvents();
-    if (activeOrders.length === 0 && provisionalFills.length === 0) {
+    if (activeOrders.length === 0 && provisionalFills.length === 0 && attentionOrders.length === 0) {
       return { filledCount: 0, dustCancelTriggered: false };
     }
 
@@ -986,7 +988,7 @@ export class ApyxKyberChannel {
       host.log('Kyber latest 与 finalized 区块不一致，等待节点同步');
       return { filledCount, dustCancelTriggered };
     }
-    const trackedByHash = new Map(activeOrders.map(order => [order.orderHash.toLowerCase(), order]));
+    const trackedByHash = new Map([...activeOrders, ...attentionOrders].map(order => [order.orderHash.toLowerCase(), order]));
     for (const fill of provisionalFills) {
       if (trackedByHash.has(fill.orderHash)) continue;
       const order = host.store.getKyberOrder(fill.orderHash);
@@ -1004,17 +1006,22 @@ export class ApyxKyberChannel {
     let firstBlock = Math.max(0, latestBlock.number - lookback);
     for (const fill of provisionalFills) firstBlock = Math.min(firstBlock, fill.blockNumber);
     for (const order of host.store.listRecentKyberOrders(60, 'live')) {
+      if (order.status === 'attention') continue;
       trackedByHash.set(order.orderHash.toLowerCase(), order);
     }
 
-    let cursor = { version: 2, sinceSec, finalized: Math.min(firstBlock, finalizedBlock.number) - 1, observed: firstBlock - 1, expiryAfter: '' };
+    // 旧游标可能在原单已转 attention、未参与扫描期间前进，不能作为该单完整覆盖的依据。
+    const attention = attentionOrders.map(order => order.orderHash);
+    let cursor = { version: 2, sinceSec, finalized: Math.min(firstBlock, finalizedBlock.number) - 1,
+      observed: firstBlock - 1, expiryAfter: '', attention };
     try {
       const saved = JSON.parse(host.store.getMeta(KYBER_FILL_SCAN_CURSOR_KEY) ?? 'null') as typeof cursor | null;
       if (saved?.version === 2 && Number.isSafeInteger(saved.sinceSec) && saved.sinceSec >= 0 && saved.sinceSec <= sinceSec
         && Number.isSafeInteger(saved.finalized) && saved.finalized >= -1 && saved.finalized <= finalizedBlock.number
         && Number.isSafeInteger(saved.observed) && saved.observed >= saved.finalized && saved.observed <= latestBlock.number
-        && firstBlock <= saved.observed + 1 && typeof saved.expiryAfter === 'string') {
-        cursor = saved;
+        && firstBlock <= saved.observed + 1 && typeof saved.expiryAfter === 'string'
+        && attention.every(hash => Array.isArray(saved.attention) && saved.attention.includes(hash))) {
+        cursor = { ...saved, attention };
       }
     } catch { /* 不完整的游标按未结订单重新定位 */ }
     const saveCursor = () => host.store.setMeta(KYBER_FILL_SCAN_CURSOR_KEY, JSON.stringify(cursor));
@@ -1026,7 +1033,7 @@ export class ApyxKyberChannel {
       const remaining = rescans.filter(row => row !== task);
       if (nextBlock <= task.endBlock) remaining.push({ ...task, nextBlock });
       host.store.tx(() => {
-        if (nextBlock > task.endBlock) host.store.setMeta(cancelRescanProofKey(task.orderHash), task.blockHash);
+        if (nextBlock > task.endBlock && !task.attention) host.store.setMeta(cancelRescanProofKey(task.orderHash), task.blockHash);
         saveRescans(remaining);
       });
       rescans = remaining;
@@ -1079,7 +1086,7 @@ export class ApyxKyberChannel {
       try {
         const rawLogs = await rpc.request('eth_getLogs', [{
           address: KYBER_DSLO_LOWER,
-          topics: rescan ? [KYBER_ORDER_FILLED_TOPIC, null, rescan.orderHash] : [[KYBER_ORDER_FILLED_TOPIC, KYBER_ORDER_CANCELED_TOPIC]],
+          topics: rescan && !rescan.attention ? [KYBER_ORDER_FILLED_TOPIC, null, rescan.orderHash] : [[KYBER_ORDER_FILLED_TOPIC, KYBER_ORDER_CANCELED_TOPIC]],
           fromBlock: `0x${fromBlock.toString(16)}`,
           toBlock: `0x${toBlock.toString(16)}`,
         }]);
@@ -1089,17 +1096,17 @@ export class ApyxKyberChannel {
         const cancels = [];
         for (const raw of rawLogs as RawRpcLogLike[]) {
           if (raw?.topics?.[0]?.toLowerCase() === KYBER_ORDER_CANCELED_TOPIC) {
-            if (rescan) throw new Error('订单成交补扫返回了其他事件');
+            if (rescan && !rescan.attention) throw new Error('订单成交补扫返回了其他事件');
             const event = decodeKyberCancelLog(raw);
             if (!event || event.blockNumber < fromBlock || event.blockNumber > toBlock) throw new Error('撤单日志与查询区间不符');
-            cancels.push(event);
+            if (!rescan || event.orderHash === rescan.orderHash) cancels.push(event);
           } else {
             const event = decodeKyberOrderFilledLog(raw);
             if (!event || event.blockNumber < fromBlock || event.blockNumber > toBlock || event.makingAmount <= 0n || event.takingAmount <= 0n
-              || (rescan && event.orderHash !== rescan.orderHash)) {
+              || (rescan && !rescan.attention && event.orderHash !== rescan.orderHash)) {
               throw new Error('成交日志的区块或数量无效');
             }
-            fills.push(event);
+            if (!rescan || event.orderHash === rescan.orderHash) fills.push(event);
           }
         }
 
@@ -1254,15 +1261,15 @@ export class ApyxKyberChannel {
         }
 
         signal.throwIfAborted();
-        if (rescan) {
-          finishRescanChunk(rescan, toBlock + 1);
-          continue;
-        }
         for (const event of cancels) {
           const owner = trackedByHash.get(event.orderHash)?.owner.toLowerCase();
           if (event.blockNumber <= finalizedBlock.number && owner === event.owner) {
             host.store.setMeta(kyberCancelBlockKey(event.orderHash), String(event.blockNumber));
           }
+        }
+        if (rescan) {
+          finishRescanChunk(rescan, toBlock + 1);
+          continue;
         }
         const finalThrough = Math.max(cursor.finalized, Math.min(toBlock, finalizedBlock.number));
         const confirmedHeight = Math.max(finalizedBlock.number, latestBlock.number - host.provisionalConfirmations + 1);
@@ -1350,7 +1357,8 @@ export class ApyxKyberChannel {
 
     // 3) 到期只结束未来可成交的部分；先等成交扫描追平最终块，并核清已有预对冲及碎单。
     if (!scanCoversFinalized || signal.aborted) return { filledCount, dustCancelTriggered };
-    const expiredOrders = host.store.listActiveKyberOrders('live')
+    const expiredOrders = [...host.store.listActiveKyberOrders('live'), ...host.store.listLiveAttentionKyberOrders()
+      .filter(order => attention.includes(order.orderHash))]
       .filter(order => finalizedBlock.timestamp > order.expiredAt + 60)
       .sort((a, b) => a.orderHash.localeCompare(b.orderHash));
     const firstExpiry = Math.max(0, expiredOrders.findIndex(order => order.orderHash > cursor.expiryAfter));
@@ -1367,6 +1375,31 @@ export class ApyxKyberChannel {
         if (events.some(fill => fill.state !== 'finalized' && fill.state !== 'reorg_reverted')) continue;
         const finalMaking = events.reduce((sum, fill) => fill.state === 'finalized' ? sum + BigInt(fill.makingAmountRaw) : sum, 0n);
         if (finalMaking !== filledMaking) continue;
+        if (order.status === 'attention') {
+          // 异常单须把每笔本地成交与锁定规范块的日志重新对应，数量和撤前余量都核清才解除原单。
+          const { verified, localFills } = await this.proveOrderFills(host, rpc, order, finalizedBlock, latestBlock.number, readReceipt, signal);
+          if (signal.aborted || !isLiveKyberOrderInVault(order, host.getVaultAddress())
+            || host.store.getMeta(kyberOrderConflictKey(order.orderHash))) continue;
+          if (!verified.conservationOk || (verified.remainingRawAtFinalized > 1n && filledMaking === 0n)
+            || verified.totalMakingRaw !== filledMaking || verified.totalTakingRaw !== BigInt(order.filledTakingRaw)
+            || verified.totalTakingRaw !== BigInt(order.accountedTakingRaw) || verified.canonicalFills.length !== localFills.length
+            || !verified.canonicalFills.every(event => localFills.some(fill => fill.txHash === event.txHash
+              && fill.logIndex === event.logIndex && fill.blockHash === event.blockHash && fill.blockNumber === event.blockNumber
+              && BigInt(fill.makingAmountRaw) === event.makingAmount && BigInt(fill.takingAmountRaw) === event.takingAmount))) {
+            // 索引可能暂漏有效期内的旧块。按原单单独补扫，不能只重复查最近的几个块。
+            const span = Math.ceil((finalizedBlock.timestamp - orderSinceSec(order)) / 12);
+            rescans.push({ orderHash: order.orderHash, blockHash: finalizedBlock.hash, attention: true,
+              nextBlock: Math.max(0, finalizedBlock.number - span), endBlock: finalizedBlock.number });
+            saveRescans(rescans);
+            continue;
+          }
+          const current = host.store.getKyberOrder(order.orderHash);
+          if (current?.status !== 'attention' || current.updatedAt !== order.updatedAt || current.filledMakingRaw !== order.filledMakingRaw
+            || current.filledTakingRaw !== order.filledTakingRaw || host.store.hasProvisionalKyberFillForOrder(order.orderHash)) continue;
+          const status = verified.terminalOnchain ? (filledMaking === totalMaking ? 'filled' : 'canceled') : 'expired';
+          host.store.archiveAttentionKyberOrder(order.orderHash, status, host.now());
+          continue;
+        }
         const rem = await readKyberRemainingRawAtBlock(rpc, order.orderHash as Hex, finalizedBlock.hash.toLowerCase() as Hex);
 
         let nextStatus: 'expired' | 'filled' | 'canceled' | null = null;

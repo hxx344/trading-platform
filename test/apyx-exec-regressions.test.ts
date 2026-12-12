@@ -3262,6 +3262,66 @@ test('v0.206.0 复审修复 [P1 #6]：供应量基线过期刷新防停机死锁
   }
 });
 
+test('CoW 观察态 STRC 只统计同所新鲜样本的 1m/5m 跌幅，切回、窗口过期与重启均不混用', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'apyx-cow-venue-drop-'));
+  let now = 1_800_000_000_000;
+  let mark = 80, stale = false, offline = false;
+  const state = { now: () => now, bid: '99.90', ask: '100.10', shortQty: '0' };
+  const bn = makeFakeBinance(state);
+  const quote = bn.connector.quote.bind(bn.connector);
+  bn.connector.quote = async (...args) => {
+    if (offline) throw new Error('Binance disconnected');
+    return quote(...args);
+  };
+  const create = () => new ApyxExecEngine({
+    dataDir: dir, binance: bn.connector, binanceBinding: BINANCE_BINDING,
+    getMonitorSnapshot: () => {
+      const snap = makeSnapshot({ now, cappedCr: 0.99, strcMark: mark, strcOracleUsd: 100 });
+      snap.strc.primaryVenue = 'hyperliquid';
+      if (stale) snap.sources.strc.at = now - 120_000;
+      return snap;
+    },
+    cowClient: makeFakeCow().client, now: () => now, sleep: async () => {}, log() {},
+  });
+  let engine = create();
+  const sample = async (delta: number, one: number | null, five: number | null) => {
+    now += delta;
+    await engine.tick();
+    const view = engine.stateView();
+    assert.deepEqual([view.anchor.strcDrop1mPct, view.anchor.strcDrop5mPct], [one, five]);
+    assert.equal(view.status, 'running');
+    assert.equal(view.cooldownUntil, null, 'CoW 仅展示急跌指标，旧配置不再触发暂停');
+  };
+  try {
+    await engine.start({ requestId: 'strc-venue-start', mode: 'observe', expectedRevision: 1 }, 'obs');
+    await sample(0, null, null);
+    offline = true;
+    await sample(5_000, null, null);
+    mark = 40;
+    stale = true;
+    await sample(5_000, null, null);
+    mark = 72;
+    stale = false;
+    await sample(5_000, 10, 10);
+    offline = false;
+    state.bid = '94.9';
+    state.ask = '95.1';
+    await sample(55_000, null, 5);
+    offline = true;
+    mark = 50;
+    await sample(301_000, null, null);
+    await engine.drain();
+    engine = create();
+    await engine.start({ requestId: 'strc-venue-restart', mode: 'observe', expectedRevision: 1 }, 'obs');
+    mark = 30;
+    await sample(5_000, null, null);
+    assert.equal(bn.placed.length, 0);
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('apyUSD 两条基本面门禁仅在开启 apyUSD 时生效、增发停机始终生效，旧 STRC 急跌三键保存并重启后原样保留', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'apyx-apyusd-guards-'));
   let now = 1_800_000_000_000;
@@ -6827,7 +6887,7 @@ test('审计 P1/P2/P3：v3 金库 apyUSD 实盘 CoW 买卖与单档签名异常�
   }
 });
 
-test('F04 + F13 回归：无仓位 Kyber 单异常自动补建 attention 占位仓阻断实盘、未到期拒归档(含 force)、到期结清为 expired、未终局 provisional fill 拒归档', async () => {
+test('F04 + F13 回归：Kyber 异常占位仓只在规范终局核清后归档，拒绝本地到期、候选撤单和未终局成交', async () => {
   const OP_PK = '0x' + '93'.repeat(32);
   const OP_ADDR = new Wallet(OP_PK).address.toLowerCase();
   const OWNER_ADDR = new Wallet('0x' + '94'.repeat(32)).address.toLowerCase();
@@ -6921,10 +6981,38 @@ test('F04 + F13 回归：无仓位 Kyber 单异常自动补建 attention 占位�
       (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'open_orders',
     );
 
-    // 推进时间越过 expiredAt 后，dismissPosition 归档占位仓并同步将 attention Kyber 单结清为 expired（即使残留未核实 kyberCancelBlockKey），且 realizedPnlUsd 保持 null 不污染损益
+    // 本地时间、未核实撤单和手动强制都不能替代原单终局与规范余量核对。
     nowSec += 360;
     now = nowSec * 1000;
+    for (const force of [false, true]) {
+      await assert.rejects(() => eng.dismissPosition({
+        requestId: `f04-dismiss-unproven-${force}`, positionId: placeholder1.id, force, note: '本机时间已过',
+      }, 's1'), (err: unknown) => err instanceof ContractError && err.code === 'open_orders');
+    }
+    const rpc = world.rpc.request.bind(world.rpc);
+    let remainingReads = 0;
+    world.rpc.request = async (method, params) => {
+      if (method === 'eth_call') {
+        const call = params[0] as { to?: string; data?: string };
+        if (call.to?.toLowerCase() === KYBER_DSLO_CONTRACTS.protocol.toLowerCase()
+          && call.data?.startsWith(encodeKyberRemainingRawCall(ord1).slice(0, 10))) {
+          assert.equal((params[1] as { requireCanonical: boolean }).requireCanonical, true);
+          remainingReads++;
+          return AbiCoder.defaultAbiCoder().encode(['uint256'], [0n]);
+        }
+      }
+      return rpc(method, params);
+    };
+    await eng.tick();
+    assert.equal(remainingReads, 0, '节点滞后时不能把本机到期当作最终区块到期');
+    assert.equal(eng.store.getKyberOrder(ord1)?.status, 'attention');
+    nowSec += 12;
+    now = nowSec * 1000;
     world.setTimestamp(nowSec);
+    await eng.tick();
+    assert.equal(remainingReads, 1);
+    assert.equal(eng.store.getKyberOrder(ord1)?.status, 'expired');
+    assert.equal(eng.store.getPosition(placeholder1.id)?.status, 'attention');
     await eng.dismissPosition({
       requestId: 'f04-dismiss-expired-1',
       positionId: placeholder1.id,
@@ -7019,9 +7107,11 @@ test('F04 + F13 回归：无仓位 Kyber 单异常自动补建 attention 占位�
       (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'open_orders',
     );
 
-    nowSec += 360;
+    nowSec += 372;
     now = nowSec * 1000;
     world.setTimestamp(nowSec);
+    await eng.tick();
+    assert.equal(remainingReads, 2);
     await eng.dismissPosition({
       requestId: 'f04-dismiss-expired-2',
       positionId: placeholder2.id,

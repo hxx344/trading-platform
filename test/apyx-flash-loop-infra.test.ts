@@ -2126,6 +2126,25 @@ test('循环贷折价恰好命中 10% 时通过报价复核，相邻价格按上
   assert.equal(quote(799_999n).ok, false);
 });
 
+test('自动开仓以最少实收量保档，两种借出币在首档、高档和相邻 wei 均不能跨档', () => {
+  const wad = 10n ** 18n;
+  for (const [marketKey, unit] of [['apyusd-usdc', 10n ** 6n], ['apyusd-apxusd', wad]] as const) {
+    for (const minDiscountPct of [8, 10]) {
+      const quote = (minColOut18: bigint) => verifyQuotePostLtvAndDiscount({
+        marketKey, equityLoanRaw: BigInt(4000 - 100 * minDiscountPct) * unit, flashAmountLoanRaw: 6000n * unit,
+        expectedColOut18: 10_000n * wad, minColOut18, morphoOraclePrice: unit * wad,
+        targetOracleLtvCapBps: 7000, vaultMaxLtvBps: 7600, effectiveAnchorCr: 1,
+        vaultRate18: wad, minDiscountPct, maxDiscountPct: 20,
+        existing: { collateral18: 40_000n * wad, debtRaw: 26_000n * unit },
+      });
+      assert.equal(quote(9920n * wad).ltvOkAtMinOut, true);
+      assert.equal(quote(9920n * wad).ok, false);
+      assert.equal(quote(10_000n * wad - 1n).discountOk, false);
+      assert.equal(quote(10_000n * wad).ok, true);
+    }
+  }
+});
+
 test('千枚抵押品按原始金额核对折价，单价显示相同时仍能区分相邻最小单位', () => {
   const wad = 10n ** 18n;
   for (const [marketKey, unit, anchor, rate, nav] of [

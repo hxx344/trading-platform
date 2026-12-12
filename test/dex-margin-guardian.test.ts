@@ -201,6 +201,46 @@ test('Margin Guardian 状态机：L091 强制先刷新再减仓、过期/失败�
   assert.equal(ticks, 0);
 });
 
+test('Margin Guardian：同址账户模式矛盾时不解除保护也不盲减，等两盘一致后恢复评估', async () => {
+  const config = readArbConfig({ enabled: true, guardianEnabled: true, guardianTriggerPct: 75, guardianRecoverPct: 65 });
+  let clock = T0, split = false, entropyPct = 80, xyzPct = 80;
+  const calls: string[] = [];
+  const guardian = createMarginGuardian({
+    now: () => clock, maxAgeMs: 180_000,
+    activeVenues: () => ['entropy', 'xyz'], accounts: () => ({ entropy: { address: MAIN_ADDR } }),
+    readAccount: venue => {
+      const marginUsed = (venue === 'entropy' ? entropyPct : xyzPct) * 10;
+      return { at: clock, error: null, snapshot: {
+        accountMode: split && venue === 'entropy' ? 'disabled' : 'unifiedAccount', positions: [], marginUsed,
+        equity: 1000, collateral: 1000, available: 1000 - marginUsed,
+      } };
+    },
+    refreshAccounts: async () => {},
+    openPositions: () => [makePos('ent', 'lighter:NVDA|entropy:NVDA', 'lighter', 'entropy', 500)],
+    requestClosePosition: id => { calls.push(id); return true; },
+  });
+  const tick = () => { clock += 30_000; return guardian.runCycle(config, new AbortController().signal); };
+  await tick();
+  assert.equal(calls.length, 1);
+  split = true;
+  for (const [ent, xyz] of [[80, 60], [60, 80]]) {
+    entropyPct = ent;
+    xyzPct = xyz;
+    const view = await tick();
+    assert.deepEqual(view.blockedVenues, ['entropy', 'xyz']);
+    assert.ok(view.activeVenues.every(v => v.status === 'stale'));
+    assert.ok(guardian.blockReason(config, 'entropy'));
+    assert.ok(guardian.blockReason(config, 'xyz'));
+    assert.equal(calls.length, 1);
+  }
+  split = false;
+  entropyPct = xyzPct = 70;
+  assert.deepEqual((await tick()).blockedVenues, ['entropy', 'xyz']);
+  assert.equal(calls.length, 2);
+  entropyPct = xyzPct = 65;
+  assert.deepEqual((await tick()).blockedVenues, []);
+});
+
 test('Margin Guardian：触发后遇异常、过期或无效权益，70% 仍限开并按池减一笔，达到恢复线只解除一次', async () => {
   const config = readArbConfig({ enabled: true, guardianEnabled: true, guardianTriggerPct: 75, guardianRecoverPct: 65 });
   for (const shared of [true, false]) for (const failure of ['throw', 'expired', 'zero', 'missing']) {

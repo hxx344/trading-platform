@@ -434,12 +434,11 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
         const wasTriggered = triggered.has(pool.stateKey);
         const prevStatus: GuardianVenueStatus = prev?.status ?? 'normal';
         const candidateReads = pool.venues.map(v => ({ venue: v, read: deps.readAccount(v) }));
-        const validReads = candidateReads
+        const freshReads = candidateReads
           .filter(item =>
             !refreshFailed
             && item.read !== null
             && item.read.snapshot !== null
-            && (!pool.unified || item.read.snapshot.accountMode === 'unifiedAccount')
             && item.read.at !== null
             && item.read.error === null
             && item.read.at <= time
@@ -447,6 +446,13 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
             && item.read.at >= cycleStartedAt - 1)
           .sort((a, b) => (a.venue === pool.primaryVenue ? -1 : b.venue === pool.primaryVenue ? 1 : b.read!.at! - a.read!.at!));
 
+        // 同地址的两个读取可能刚好跨过账户模式切换。不能单取统一盘决定释放风险或减另一个独立盘。
+        const modeConflict = pool.unified && freshReads.some(item => {
+          const mode = item.read?.snapshot?.accountMode;
+          return mode != null && mode !== 'unifiedAccount';
+        });
+        const validReads = modeConflict ? [] : freshReads.filter(item =>
+          !pool.unified || item.read?.snapshot?.accountMode === 'unifiedAccount');
         const evaluated = validReads
           .map(item => ({ item, metrics: computeMarginUsagePct(item.read!.snapshot) }))
           .sort((a, b) => {
@@ -458,6 +464,7 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
         const best = evaluated[0];
         const chosen = best?.item;
         const fallbackErr = refreshErrMsg
+          ?? (modeConflict ? '同址账户模式不一致，等待重新核对' : null)
           ?? candidateReads.map(c => c.read?.error).find(Boolean)
           ?? '账户快照过期或未就绪';
 

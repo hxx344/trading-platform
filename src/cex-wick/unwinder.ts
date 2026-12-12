@@ -201,6 +201,7 @@ export class WickUnwinder {
   private readonly active = new Map<string, ActiveUnwindState>();
   private readonly inFlightPositions = new Set<string>();
   private readonly reportQueues = new Map<string, Promise<unknown>>();
+  private readonly heldLiveSymbols = new Set<string>();
   private readonly orderToPos = new Map<string, string>();
   private readonly shadowMakerByKey = new Map<VenueSymbolKey, Set<string>>();
   private readonly ruleCache = new Map<VenueSymbolKey, { tickSize: string; commonQtyStep: string }>();
@@ -222,6 +223,19 @@ export class WickUnwinder {
     this.sleep = deps.sleep ?? defaultSleep;
   }
 
+  holdLiveUnwinds(symbols: Iterable<string>): void {
+    for (const symbol of symbols) this.heldLiveSymbols.add(symbol);
+  }
+
+  async finishLiveVerification(symbol: string, matched: boolean, config: WickConfig, signal: AbortSignal): Promise<void> {
+    this.heldLiveSymbols.delete(symbol);
+    if (!matched) return; // 核对失败的旧仓已原子转入 attention。
+    for (const pos of this.store.listActivePositions('live')) {
+      if (pos.symbol !== symbol || signal.aborted) continue;
+      await this.enqueueReport(pos.id, () => this.settleLiveUnwind(pos.id, config, signal, this.now()));
+    }
+  }
+
   async tick(config: WickConfig, signal: AbortSignal): Promise<void> {
     const positions = this.store.listActivePositions();
     if (positions.length === 0) return;
@@ -236,6 +250,9 @@ export class WickUnwinder {
     if (!pos) throw new Error('仓位不存在');
     if (pos.status === 'closed') return pos;
     if (pos.status === 'attention') throw new Error('待人工核对仓位不能直接强平，请先确认或使用人工归档');
+    if (pos.mode === 'live' && this.heldLiveSymbols.has(pos.symbol)) {
+      throw new ContractError(409, 'unwind_busy', '正在核对 Binance 双向持仓，暂不能强平');
+    }
     if (pos.status === 'hedging') throw new Error('对冲腿仍在执行中，暂不能强平，请等待对冲完成后再试');
     if (this.inFlightPositions.has(positionId)) throw new ContractError(409, 'unwind_busy', '原仓位正在评估，本次强平尚未受理，可用同一请求编号重试');
     await this.evaluatePosition(pos, config, signal, true);
@@ -646,18 +663,22 @@ export class WickUnwinder {
     }
     if (!delta && !isTerminalOrderStatus(merged.status)) return '0';
 
+    await this.settleLiveUnwind(positionId, config, signal, report.tradeTime ?? at);
+    return delta?.qty ?? '0';
+  }
+
+  private async settleLiveUnwind(positionId: string, config: WickConfig, signal: AbortSignal, triggerAt: number): Promise<void> {
     const afterCatch = this.store.getPosition(positionId);
-    if (afterCatch && afterCatch.status !== 'closed' && afterCatch.status !== 'attention') {
+    if (afterCatch && afterCatch.status !== 'closed' && afterCatch.status !== 'attention' && !this.heldLiveSymbols.has(afterCatch.symbol)) {
       const targetBinTotal = cmp(afterCatch.catchClosedQty, afterCatch.binanceQty) <= 0
         ? afterCatch.catchClosedQty
         : afterCatch.binanceQty;
       const gap = sub(targetBinTotal, afterCatch.binanceClosedQty);
       if (cmp(gap, '0') > 0) {
-        await this.hedger.executeBinanceUnwind(positionId, gap, config, signal, report.tradeTime ?? at);
+        await this.hedger.executeBinanceUnwind(positionId, gap, config, signal, triggerAt);
       }
       this.checkAndFinalizeClosed(positionId);
     }
-    return delta?.qty ?? '0';
   }
 
   private async resolveUnwindRules(venue: CatchVenueId, symbol: string, signal: AbortSignal): Promise<{ tickSize: string; commonQtyStep: string }> {
@@ -681,6 +702,7 @@ export class WickUnwinder {
   }
 
   private async evaluatePosition(pos: WickPositionRecord, config: WickConfig, signal: AbortSignal, forced: boolean): Promise<void> {
+    if (pos.mode === 'live' && this.heldLiveSymbols.has(pos.symbol)) return;
     if (this.inFlightPositions.has(pos.id)) return;
     this.inFlightPositions.add(pos.id);
     try {

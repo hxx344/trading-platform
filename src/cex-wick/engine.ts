@@ -425,6 +425,7 @@ export class WickEngine {
   private initialization: Promise<void> | null = null;
   private coldStartPhase = false;
   private coldStartWsFills = 0;
+  private cooldownResume: AbortController | null = null;
   private stopping = false;
   private dbClosed = false;
   private drainPromise: Promise<void> | null = null;
@@ -1022,6 +1023,10 @@ export class WickEngine {
     if (outstanding) await this.hedger.verifyBinanceAccount(outstanding.symbol, signal);
     if (signal.aborted || this.stopping) return;
 
+    // 私有订阅可能同步送来停机期间的平仓成交。先冻结有反向旧仓的标的，仍照常记账和撤单。
+    const held = this.opposingLiveSymbols();
+    this.unwinder.holdLiveUnwinds(held);
+
     // P0-4: Real private order reports are ALWAYS hardcoded to mode='live'
     for (const [venue, rt] of this.venueRuntimes.entries()) {
       rt.unsubOrders = rt.adapter.subscribePrefixedOrders(rt.adapter.orderPrefix, report => {
@@ -1144,7 +1149,7 @@ export class WickEngine {
 
     if (signal.aborted || this.stopping) return;
 
-    const opposingRisk = await this.checkOpposingLiveHedges(signal);
+    const opposingRisk = await this.checkOpposingLiveHedges(held, signal);
     if (signal.aborted || this.stopping) return;
     const at = this.now();
     const activeLivePositions = this.store.listActivePositions('live');
@@ -1696,32 +1701,45 @@ export class WickEngine {
     });
   }
 
-  /** Paused engines still unwind positions. Old one-way ledgers may claim independent opposing legs that no longer exist. */
-  private async checkOpposingLiveHedges(signal: AbortSignal): Promise<string | null> {
-    if (!this.binanceBinding || (this.isCredentialsValid && !this.isCredentialsValid())) return null;
+  private opposingLiveSymbols(): Set<string> {
     const positions = this.store.listActivePositions('live');
-    const symbols = [...new Set(positions.filter(p => positions.some(other =>
+    const unsettled = new Set(this.store.listUnsettledHedges().filter(h => h.mode === 'live' && h.role === 'hedge').map(h => h.positionId));
+    const exposed = (p: WickPositionRecord) => cmp(p.binanceQty, p.binanceClosedQty) > 0 || unsettled.has(p.id);
+    return new Set(positions.filter(p => positions.some(other =>
       p.symbol === other.symbol && p.venue !== other.venue && p.direction !== other.direction
-      && cmp(p.binanceQty, p.binanceClosedQty) > 0 && cmp(other.binanceQty, other.binanceClosedQty) > 0,
-    )).map(p => p.symbol))];
+      && exposed(p) && exposed(other),
+    )).map(p => p.symbol));
+  }
+
+  /** Paused engines still unwind positions. Old one-way ledgers may claim independent opposing legs that no longer exist. */
+  private async checkOpposingLiveHedges(held: Set<string>, signal: AbortSignal): Promise<string | null> {
+    const symbols = [...new Set([...held, ...this.opposingLiveSymbols()])];
     if (!symbols.length) return null;
+    this.unwinder.holdLiveUnwinds(symbols);
+    const positions = this.store.listActivePositions('live');
     const readSignal = anySignal([signal], this.preflightTimeoutMs);
-    const snapshot = await this.binance.account(this.binanceBinding, symbols, { signal: readSignal }).catch(() => null);
-    if (this.stopping || signal.aborted) return null;
-    const current = this.store.listActivePositions('live');
+    const snapshot = this.binanceBinding && (!this.isCredentialsValid || this.isCredentialsValid())
+      ? await this.binance.account(this.binanceBinding, symbols, { signal: readSignal }).catch(() => null)
+      : null;
     let blocked: string | null = null;
     for (const symbol of symbols) {
-      const group = current.filter(p => p.symbol === symbol);
+      if (this.stopping || signal.aborted) return blocked;
+      const group = this.store.listActivePositions('live').filter(p => p.symbol === symbol);
       const expected = { long: '0', short: '0' };
       for (const p of group) {
         const side = p.direction === 'long_catch' ? 'short' : 'long';
         expected[side] = add(expected[side], sub(p.binanceQty, p.binanceClosedQty));
       }
-      if (snapshot?.venue === 'binance' && snapshot.accountId === this.binanceBinding.accountId
+      if (snapshot?.venue === 'binance' && snapshot.accountId === this.binanceBinding?.accountId
         && snapshot.positionModes?.[symbol] === 'hedge'
+        && (!this.isCredentialsValid || this.isCredentialsValid())
+        && !this.store.listUnsettledHedges().some(h => h.mode === 'live' && h.symbol === symbol)
         && livePositionFingerprint(group) === livePositionFingerprint(positions.filter(p => p.symbol === symbol))
         && (['long', 'short'] as const).every(side =>
-          cmp(snapshot.positions.find(p => p.symbol === symbol && p.side === side)?.quantity ?? '0', expected[side]) === 0)) continue;
+          cmp(snapshot.positions.find(p => p.symbol === symbol && p.side === side)?.quantity ?? '0', expected[side]) === 0)) {
+        await this.unwinder.finishLiveVerification(symbol, true, this.config, signal);
+        continue;
+      }
       const reason = `Binance ${symbol} 未核实双向持仓与双所反向对冲账本一致（应有多 ${expected.long}、空 ${expected.short}），请核对双腿后处理`;
       this.store.tx(() => {
         for (const pos of group) {
@@ -1729,6 +1747,7 @@ export class WickEngine {
           this.store.upsertPosition({ ...pos, status: 'attention', attentionReason: reason, updatedAt: this.now() });
         }
       });
+      await this.unwinder.finishLiveVerification(symbol, false, this.config, signal);
       blocked ??= reason;
     }
     return blocked;
@@ -1785,7 +1804,10 @@ export class WickEngine {
       this.assertColdStartCredentialsIntact();
       const attemptSignal = anySignal([signal], this.preflightTimeoutMs);
       try {
-        return await this.runLivePreflight(attemptSignal, () => this.assertColdStartCredentialsIntact());
+        return await this.runLivePreflight(attemptSignal, () => {
+          attemptSignal.throwIfAborted();
+          this.assertColdStartCredentialsIntact();
+        });
       } catch (error) {
         lastError = error;
         if (signal.aborted || this.stopping) throw error;
@@ -2084,6 +2106,7 @@ export class WickEngine {
     this.stopping = true;
     this.lifecycleGeneration++;
     this.status = 'draining';
+    this.cooldownResume?.abort();
     this.cancelLoopWake();
   }
 
@@ -2093,6 +2116,7 @@ export class WickEngine {
       this.stopping = true;
       this.lifecycleGeneration++;
       this.status = 'draining';
+      this.cooldownResume?.abort();
       this.cancelLoopWake();
       const drainCtrl = new AbortController();
       const timer = setTimeout(() => drainCtrl.abort(), DRAIN_MAX_WAIT_MS);
@@ -2857,6 +2881,10 @@ export class WickEngine {
           if (this.mode === 'live' && (this.status === 'running' || this.lossCooldownUntil !== null)) {
             const signal = anySignal([this.stopCtrl.signal], this.preflightTimeoutMs);
             balances = await this.runLivePreflight(signal, () => this.assertStartStillValid(gen), normalized);
+            // 已启用场馆在预检期间仍会独立刷新保证金，不得用更早读取的余额覆盖保护状态。
+            for (const venue of CATCH_VENUES) {
+              if (prevConfig.venues[venue].enabled) delete balances[venue];
+            }
           } else if (this.binanceBinding && this.sharesLiveBinance(normalized)) {
             await verifySharedBinanceMode(this.binance, this.binanceBinding, anySignal([this.stopCtrl.signal], this.preflightTimeoutMs));
           }
@@ -3190,6 +3218,7 @@ export class WickEngine {
       }
       this.lifecycleGeneration++;
       this.lossCooldownUntil = null;
+      this.cooldownResume?.abort();
       const customNote = input.reason ? sanitizeErrorText(input.reason, 80) : '';
       const reason = customNote ? `手动急停撤单（${customNote}）：已撤回挂单并暂停开新单` : '手动急停撤单：已紧急撤回接针挂单并暂停开新单';
       if (this.status !== 'halted') {
@@ -3222,7 +3251,7 @@ export class WickEngine {
       await this.recorder.endSession('emergency_cancel', this.now());
       this.notifyAlert('cex-wick-fault', `【CEX 接针紧急撤单】已撤回全部挂单并暂停开新单`);
       return { referenceId: this.sessionId, value: this.stateView() };
-    });
+    }, this.cooldownResume === null); // 自动恢复在等外部预检时，急停须使用原会话立即撤单。
   }
 
   forceUnwindPosition(input: { requestId: string; positionId: string; expectedSessionId?: string }, sessionId: string): Promise<WickPositionRecord> {
@@ -3263,11 +3292,16 @@ export class WickEngine {
     // 2. Check loss-cooldown expiry (auto-resume shadow/live if expired)
     if (this.status === 'paused' && this.lossCooldownUntil !== null && at >= this.lossCooldownUntil) {
       // Serialize automatic resume with venue changes so an old preflight cannot authorize a new configuration.
-      await this.runSerialized(async () => {
-        if (!this.stopping && !signal.aborted && this.status === 'paused' && this.lossCooldownUntil !== null && at >= this.lossCooldownUntil) {
-          await this.handleCooldownExpiry(signal, at);
-        }
-      });
+      if (this.cooldownResume) return;
+      const generation = this.lifecycleGeneration;
+      const deadline = this.lossCooldownUntil;
+      const resume = this.cooldownResume = new AbortController();
+      const resumeSignal = anySignal([signal, this.stopCtrl.signal, resume.signal]);
+      try {
+        await this.runSerialized(() => this.handleCooldownExpiry(resumeSignal, at, generation, deadline));
+      } finally {
+        this.cooldownResume = null;
+      }
       const afterCooldown = this.status as WickEngineStatus;
       if (afterCooldown !== 'running' && afterCooldown !== 'shadow') return;
     }
@@ -3507,28 +3541,29 @@ export class WickEngine {
     }
   }
 
-  private async handleCooldownExpiry(signal: AbortSignal, at: number): Promise<void> {
-    this.lossCooldownUntil = null;
-    const saved = this.store.getRuntimeState();
+  private async handleCooldownExpiry(signal: AbortSignal, at: number, generation: number, deadline: number): Promise<void> {
+    const current = () => !signal.aborted && !this.stopping && !this.dbClosed && this.lifecycleGeneration === generation
+      && this.status === 'paused' && this.lossCooldownUntil === deadline;
+    if (!current() || this.store.getRuntimeState()?.desiredStatus === 'halted') return;
     if (this.mode === 'live') {
       try {
         const bals = await this.runLivePreflightWithRetry(signal);
+        if (!current()) return;
         this.applyVenueBalances(bals);
         if (this.l205Claims) {
           const denied = await this.requestClaims(this.universe.active.map(u => u.venueKey), 'cooldownResume', signal);
+          if (!current()) return;
           this.applyClaimDenials(denied);
         }
       } catch (err) {
+        if (!current()) return;
+        this.lossCooldownUntil = null;
         this.pauseReason = `连亏冷却到期，但实盘预检未通过：${sanitizeErrorText(err)}`;
         this.persistRuntimeState('paused');
         this.notifyAlert('cex-wick-fault', `【CEX 接针自动恢复失败】${this.pauseReason}`);
         return;
       }
-      this.status = 'running';
-      this.startLivePrivateStreams();
     } else {
-      if (saved && saved.desiredStatus === 'halted') return;
-      this.status = 'shadow';
       await this.recorder.startSession({
         sessionId: this.sessionId,
         reason: 'cooldown_resume',
@@ -3537,6 +3572,10 @@ export class WickEngine {
         at,
       });
     }
+    if (!current()) return;
+    this.lossCooldownUntil = null;
+    this.status = this.mode === 'live' ? 'running' : 'shadow';
+    if (this.mode === 'live') this.startLivePrivateStreams();
     this.pauseReason = null;
     this.haltReason = null;
     this.syncFeedSubscriptions();
@@ -3933,6 +3972,7 @@ export class WickEngine {
     }
     this.lifecycleGeneration++;
     this.status = 'halted';
+    this.cooldownResume?.abort();
     this.lossCooldownUntil = null;
     this.pauseReason = null;
     this.haltReason = safeReason;

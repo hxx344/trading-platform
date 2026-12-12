@@ -344,7 +344,8 @@ test('#181 实盘双所拒绝单向，双向同向与异向、等量与不等量
     await start();
     books();
     for (const side of ['buy', 'sell'] as const) for (const qty of [40, 70]) for (const gateFirst of [true, false]) {
-      const k = String(state.sends.length), count = state.sends.length;
+      const count: number = state.sends.length;
+      const k = String(count);
       await Promise.all([
         fill('gate', 'buy', 20, 't-cwc' + k, 40),
         fill('bitget', side, qty, 'cwc' + k),
@@ -462,6 +463,157 @@ test('#181 旧账本双所反向仓重启时核对多空两侧，已净额抵消
       await reboot?.drain();
       cleanDir(dir);
     }
+  }
+});
+
+test('#181 冷启动先接收遗留平仓成交，核清反向 Binance 两侧后才补平差额', async () => {
+  for (const [source, scenario] of [['query', 'netted'], ['ws', 'mismatch'], ['stored', 'unavailable'], ['query', 'matched'], ['ws', 'matched']]) {
+    const { dir, signal, engine, state, start, books, fill, open, binance, bitget } = liveRig();
+    let reboot: WickEngine | undefined;
+    try {
+      await engine.initialize(signal);
+      await start();
+      books();
+      await fill('gate', 'buy', 40, 't-cwca');
+      const old = await fill('bitget', 'sell', 70, 'cwca');
+      const report: VenueOrderReport = {
+        venue: 'bitget', clientOrderId: 'cwu1', orderId: 'close-1', symbol: 'WIFUSDT', side: 'buy',
+        positionSide: 'BOTH', quantity: '70', price: '2', filledQuantity: '20', averagePrice: '2',
+        status: 'canceled', updateTime: state.at + 20, feeUsd: '0.02',
+      };
+      const stored = source === 'stored';
+      engine.store.upsertOrder({
+        clientOrderId: report.clientOrderId, exchangeOrderId: report.orderId, venue: 'bitget', mode: 'live',
+        symbol: report.symbol, role: 'unwind', tier: 0, side: 'buy', price: '2', qty: '70', accountedQty: '0',
+        filledQty: stored ? '20' : '0', avgPrice: stored ? '2' : null, anchorPrice: '2', targetBps: 0,
+        status: stored ? 'canceled' : 'new', positionId: old!.id,
+        createdAt: state.at, updatedAt: state.at, closedAt: stored ? state.at : null,
+      });
+      await engine.drain();
+      state.at += 50;
+      if (scenario === 'netted') Object.assign(state, { dual: false, long: 30, short: 0 });
+      if (scenario === 'mismatch') Object.assign(state, { long: 50, short: 20 });
+      if (scenario === 'unavailable') binance.account = async () => { throw new Error('timeout'); };
+      binance.instrument = async symbol => ({
+        venue: 'binance', symbol, kind: 'linear-perpetual', settleAsset: 'USDT', contractSize: '1', tickSize: '0.001',
+        quantityStep: '1', minQuantity: '1', maxQuantity: '100000', maxMarketQuantity: '100000', minNotional: '5', catalogVersion: 'offline',
+      });
+      bitget.adapter.queryOrder = async () => report;
+      if (source === 'ws') {
+        const subscribe = bitget.adapter.subscribePrefixedOrders;
+        bitget.adapter.subscribePrefixedOrders = (prefix, cb) => {
+          const unsubscribe = subscribe(prefix, cb);
+          cb(report);
+          return unsubscribe;
+        };
+      }
+      reboot = open();
+      await reboot.initialize(signal);
+      await new Promise(resolve => setImmediate(resolve));
+      const matched = scenario === 'matched';
+      const msg = source + ' ' + scenario;
+      assert.equal(state.sends.length, matched ? 3 : 2, msg);
+      assert.equal(reboot.store.getOrder(report.clientOrderId)?.accountedQty, '20', msg);
+      assert.equal(reboot.store.getPosition(old!.id)?.catchClosedQty, '20', msg);
+      assert.equal(reboot.store.getPosition(old!.id)?.binanceClosedQty, matched ? '20' : '0', msg);
+      assert.equal(reboot.store.listAttentionPositions().length, matched ? 0 : 2, msg);
+      assert.equal(reboot.stateView().status, matched ? 'paused' : 'halted', msg);
+      if (matched) assert.deepEqual([state.long, state.short], [50, 40]);
+    } finally {
+      await engine.drain();
+      await reboot?.drain();
+      cleanDir(dir);
+    }
+  }
+});
+
+function delayModeRead(binance: ReturnType<typeof liveRig>['binance']) {
+  let release!: () => void, entered!: () => void;
+  const pending = new Promise<void>(r => { release = r; });
+  const reading = new Promise<void>(r => { entered = r; });
+  const read = binance.account;
+  binance.account = async (...args) => {
+    if (args[1].includes('BTCUSDT')) {
+      entered();
+      await pending;
+    }
+    return read(...args);
+  };
+  return { reading, release };
+}
+
+test('#181 冷却预检期间急停或 WS 异常优先，迟到的成功和失败均不能恢复或覆盖停机', async () => {
+  for (const interrupt of ['emergency', 'ws', 'ws-fail']) {
+    const { dir, signal, engine, state, start, open, binance, bitget } = liveRig();
+    let reboot: WickEngine | undefined;
+    try {
+      await engine.initialize(signal);
+      await start();
+      engine.store.saveRuntimeState({ ...engine.store.getRuntimeState()!, desiredStatus: 'paused', lossCooldownUntil: state.at + 50 });
+      await engine.drain();
+      reboot = open();
+      await reboot.initialize(signal);
+      state.at += 100;
+      const expectedSessionId = reboot.stateView().sessionId;
+      const barrier = delayModeRead(binance);
+      const resuming = reboot.stepOnce(signal);
+      await barrier.reading;
+      let cancelCount = 0;
+      const cancel = reboot.unwinder.cancelAllMakerUnwinds.bind(reboot.unwinder);
+      reboot.unwinder.cancelAllMakerUnwinds = async (...args) => { cancelCount++; await cancel(...args); };
+      let emergency: Promise<unknown> | undefined;
+      if (interrupt === 'emergency') {
+        emergency = reboot.emergencyCancel({ requestId: 'panic', expectedSessionId }, 'sess');
+      } else {
+        bitget.emitOrder({
+          venue: 'bitget', clientOrderId: 'cwu-missing', orderId: 'missing', symbol: 'WIFUSDT', side: 'buy', positionSide: 'BOTH',
+          quantity: '20', price: '2', filledQuantity: '20', averagePrice: '2', status: 'filled', updateTime: state.at, feeUsd: null,
+        });
+        assert.equal(reboot.stateView().status, 'halted');
+        if (interrupt === 'ws-fail') state.dual = false;
+      }
+      const canceledBeforeRelease = cancelCount > 0;
+      barrier.release();
+      await Promise.all([resuming, emergency]);
+      assert.ok(canceledBeforeRelease, '急停不应等待预检返回');
+      const expected = interrupt === 'emergency' ? 'paused' : 'halted';
+      assert.equal(reboot.stateView().sessionId, expectedSessionId);
+      assert.equal(reboot.stateView().status, expected);
+      assert.equal(reboot.store.getRuntimeState()?.desiredStatus, expected);
+      if (interrupt !== 'emergency') assert.match(reboot.store.getRuntimeState()?.haltReason ?? '', /找不到关联仓位/);
+    } finally {
+      await engine.drain();
+      await reboot?.drain();
+      cleanDir(dir);
+    }
+  }
+});
+
+test('#169 热启用 Bitget 的迟到预检不覆盖 Gate 已刷新的低余额保护', async () => {
+  const { dir, signal, engine, gate, state, start, enable, binance } = liveRig();
+  try {
+    await engine.initialize(signal);
+    await enable(true, false);
+    gate.setBalance('4000', '5000');
+    await start();
+    const barrier = delayModeRead(binance);
+    const enabling = enable(true, true);
+    await barrier.reading;
+    gate.setBalance('1400', '5000');
+    state.at++;
+    await engine['refreshBalances'](signal);
+    const rt = engine['venueRuntimes'].get('gate')!;
+    assert.equal(rt.marginGuarded, true);
+    barrier.release();
+    await enabling;
+    assert.equal(rt.availableUsd, '1400');
+    assert.equal(rt.marginGuarded, true);
+    assert.equal(rt.snapRetainCapUsd, 0);
+    assert.equal(engine.stateView().venues.gate.budgetSummary.enterBudgetUsd, 0);
+    assert.equal(engine.stateView().config.venues.bitget.enabled, true);
+  } finally {
+    await engine.drain();
+    cleanDir(dir);
   }
 });
 

@@ -25,19 +25,19 @@ function records(dir: string) {
 test('只有有效双腿样本封口后才能确认回退副本', t => {
   t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: T });
   const dir = join(makeTempDir('dex-spool-', t), 'segments');
-  let promotions = 0;
+  const promotions: boolean[] = [];
   const spool = openSpool(dir, 3, () => {
-    assert.ok(records(dir).some(row => row.kind === 'sample'));
-    promotions++;
+    promotions.push(false);
+    promotions[promotions.length - 1] = records(dir).some(row => row.kind === 'sample');
   });
   t.after(() => spool.close());
   spool.write({ kind: 'connect' });
   spool.write({ kind: 'gap' });
   t.mock.timers.tick(60_000);
   spool.write({ kind: 'sample' });
-  assert.equal(promotions, 0);
+  assert.deepEqual(promotions, []);
   t.mock.timers.tick(60_000);
-  assert.equal(promotions, 1);
+  assert.deepEqual(promotions, [true]);
   spool.close();
 });
 

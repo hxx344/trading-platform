@@ -270,6 +270,23 @@ test('Cap YT 已累计 $CAP 按整点快照时持有 YT 外推到当前，与官
   assert.equal(afterMaturity.campaign.cumulativeCapAllocated, 15_000_000);
 
   // A group transfer changes the recipient, never the group's total future entitlement.
+  const expanding = {
+    ...input, onchainTotalSupply: 66_000_000, campaign: { ...input.campaign, ytTotal: 64_900_000 },
+    wallets: [{ ...input.wallets[1]!, eligibleYt: 0, onchainYt: 200_000 }],
+  };
+  const projected = buildCapYtSnapshot(expanding);
+  assert.equal(projected.campaign.currentPoolCap, 15_000_000);
+  assert.equal(projected.scenarios[0]!.targetYtTotal, 65_100_000);
+  assert.equal(projected.scenarios[0]!.poolCap, 25_000_000);
+  const forecast = (25_000_000 - projected.campaign.cumulativeCapAllocated!) * 200_000 / 65_100_000;
+  assert.ok(Math.abs(projected.position.expectedRemainingCap! - forecast) < 0.01);
+  assert.equal(projected.position.expectedRemainingCap, projected.wallets[0]!.expectedRemainingCap);
+  assert.equal(projected.position.expectedRemainingCap, projected.scenarios[0]!.expectedRemainingCap);
+  const alreadyExpanded = buildCapYtSnapshot({ ...expanding, campaign: { ...expanding.campaign, capTotal: 25_000_000 },
+    wallets: [{ ...input.wallets[0]!, eligibleYt: 100_000, onchainYt: 50_000 }] });
+  assert.ok(alreadyExpanded.scenarios.every(row => row.poolCap >= 25_000_000));
+  const below = buildCapYtSnapshot({ ...expanding, wallets: [{ ...expanding.wallets[0]!, onchainYt: 10_000 }] });
+  assert.ok(below.scenarios.some(row => row.targetYtTotal === 65_000_000 && row.poolCap === 25_000_000));
   const transfer = (toSecond: number, size = 100) => ({
     ...input, campaign: { ...input.campaign, ytTotal: size }, onchainTotalSupply: size,
     wallets: [
@@ -501,6 +518,7 @@ test('createCapYtFeed：L089 并发写不被在途轮询覆盖、10 秒刷新冷
         return {
           endpointLabel: 'mock-rpc',
           totalSupply: 18_000_000,
+          blockTimestamp: rpcCalls === 2 ? clock - 1_200_000 : clock,
           balances: new Map(addresses.map(a => [a, 500_000])),
         };
       },
@@ -562,6 +580,8 @@ test('createCapYtFeed：L089 并发写不被在途轮询覆盖、10 秒刷新冷
       const second = await feed.refreshNow();
       assert.equal(second.refreshed, true);
       assert.equal(rpcCalls, 2);
+      assert.equal(feed.view().position.expectedRemainingCap, null, '旧区块余额不得参与较新的资格预测');
+      assert.match(feed.view().sources.rpc.error ?? '', /区块/);
 
       // 两次采集之间读取：已累计 $CAP 与全网累计已发按当前时刻外推，不冻结在上次采集时刻
       clock = CAP_YT_CAMPAIGN.startMs + 86_400_000;

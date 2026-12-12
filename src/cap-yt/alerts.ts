@@ -797,13 +797,16 @@ interface PendingPtBuyRetry {
   firstSeenAt: number;
 }
 
-interface PendingNewMarketRetry {
+interface NewMarketEvidence {
   marketId: string;
   label: string;
   lltvPct: number | null;
   supplyUsd: number | null;
   oracleShort: string | null;
   sourceLabel: string;
+}
+
+interface PendingNewMarketRetry extends NewMarketEvidence {
   attempts: number;
   nextRetryAt: number;
   firstSeenAt: number;
@@ -827,6 +830,8 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
 
   let windowEntries: WindowPtBuyEntry[] = [];
   const windowTxSet = new Set<string>();
+  const unknownBlockTimes = new Map<string, number>();
+  let incompleteUntil = 0;
 
   let scanEpoch = 0;
   let ptScanOk = true;
@@ -844,7 +849,7 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
 
   let batchOpen = false;
   let batchItems: PendingCapYtAlert[] = [];
-  const batchMarkets = new Set<string>();
+  const batchMarkets = new Map<string, NewMarketEvidence>();
 
   const robotAvailable = (): boolean => Boolean(robotName && notify);
 
@@ -1114,20 +1119,23 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
   }
 
   function emitNewMorphoMarketAlert(
-    item: {
-      marketId: string;
-      label: string;
-      lltvPct: number | null;
-      supplyUsd: number | null;
-      oracleShort: string | null;
-      sourceLabel: string;
-    },
+    item: NewMarketEvidence,
     snapshot: CapYtSnapshotView,
     at: number,
+    flushing = false,
   ): void {
-    if (batchOpen) {
-      if (batchMarkets.has(item.marketId)) return;
-      batchMarkets.add(item.marketId);
+    if (batchOpen && !flushing) {
+      const prev = batchMarkets.get(item.marketId);
+      const sources = new Set([...(prev?.sourceLabel.split(' + ') ?? []), item.sourceLabel]);
+      batchMarkets.set(item.marketId, {
+        ...item,
+        label: item.sourceLabel === 'Morpho GraphQL' ? item.label : prev?.label ?? item.label,
+        lltvPct: item.lltvPct ?? prev?.lltvPct ?? null,
+        supplyUsd: item.supplyUsd ?? prev?.supplyUsd ?? null,
+        oracleShort: item.oracleShort ?? prev?.oracleShort ?? null,
+        sourceLabel: [...sources].sort().join(' + '),
+      });
+      return;
     }
     const idShort = shortHex(item.marketId, 6, 4);
     const metrics: CapYtAlertMetric[] = [
@@ -1139,11 +1147,11 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       },
       {
         label: '当前总存款',
-        value: item.supplyUsd !== null ? fmtUsd(item.supplyUsd) : '刚部署 ($0)',
+        value: item.supplyUsd !== null ? fmtUsd(item.supplyUsd) : '尚未读到',
         sub: `来源 ${item.sourceLabel}${item.oracleShort ? ` · Oracle ${item.oracleShort}` : ''}`,
       },
     ];
-    const summary = `发现新 PT-stcUSD Morpho 池 ${item.label}（${idShort}，LLTV ${item.lltvPct !== null ? `${item.lltvPct.toFixed(1)}%` : '--'}，存款 ${item.supplyUsd !== null ? fmtUsd(item.supplyUsd) : '$0'}）`;
+    const summary = `发现新 PT-stcUSD Morpho 池 ${item.label}（${idShort}，LLTV ${item.lltvPct !== null ? `${item.lltvPct.toFixed(1)}%` : '--'}，存款 ${item.supplyUsd !== null ? fmtUsd(item.supplyUsd) : '尚未读到'}）`;
     emitAlert({
       at,
       kind: 'morpho_new_market',
@@ -1153,7 +1161,7 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       metrics,
       detail: `发现途径：${item.sourceLabel} · 市场短 ID ${idShort}`,
       includeMarketFooter: true,
-      value: item.supplyUsd ?? 0,
+      value: item.supplyUsd,
       threshold: null,
       onSettled(delivered) {
         if (delivered === 'failed') {
@@ -1251,6 +1259,7 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       batchItems = [];
     },
     flushPollBatch(snapshot, at) {
+      for (const market of batchMarkets.values()) emitNewMorphoMarketAlert(market, snapshot, at, true);
       const items = batchItems;
       batchItems = [];
       batchOpen = false;
@@ -1275,13 +1284,19 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       if (!cfg.enabled) return;
 
       const buys = aggregatePtBuysByTx(result.events);
+      for (const [hash, until] of unknownBlockTimes) if (at > until) unknownBlockTimes.delete(hash);
       for (const tx of buys) {
-        if (tx.blockTimestamp === null || tx.blockTimestamp > at) {
-          ptScanOk = false;
-          ptScanError = '部分 PT 交易区块时间未知或异常，未计入近 5 分钟';
-        } else if (tx.blockTimestamp >= at - CAP_YT_PT_WINDOW_MS && !windowTxSet.has(tx.txHash)) {
-          windowTxSet.add(tx.txHash);
-          windowEntries.push({ txHash: tx.txHash, at: tx.blockTimestamp, boughtPt: tx.boughtPt });
+        if (tx.blockTimestamp === null || !Number.isFinite(tx.blockTimestamp) || tx.blockTimestamp > at) {
+          if (!windowTxSet.has(tx.txHash) && !unknownBlockTimes.has(tx.txHash)) {
+            if (unknownBlockTimes.size < MAX_PENDING_RETRIES) unknownBlockTimes.set(tx.txHash, at + CAP_YT_PT_WINDOW_MS);
+            else incompleteUntil = at + CAP_YT_PT_WINDOW_MS;
+          }
+        } else {
+          unknownBlockTimes.delete(tx.txHash);
+          if (tx.blockTimestamp >= at - CAP_YT_PT_WINDOW_MS && !windowTxSet.has(tx.txHash)) {
+            windowTxSet.add(tx.txHash);
+            windowEntries.push({ txHash: tx.txHash, at: tx.blockTimestamp, boughtPt: tx.boughtPt });
+          }
         }
         if (
           cfg.ptBuyTxMinPt !== null
@@ -1293,6 +1308,10 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
         }
       }
 
+      if (unknownBlockTimes.size || at <= incompleteUntil) {
+        ptScanOk = false;
+        ptScanError = '部分 PT 交易区块时间未知或异常，未计入近 5 分钟';
+      }
       const win = currentWindowStats(at);
       if (cfg.ptBuy5mMinPt !== null && (ptScanOk || win.boughtPt >= cfg.ptBuy5mMinPt)) {
         const threshold = cfg.ptBuy5mMinPt;
@@ -1357,7 +1376,7 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
           marketId: idLower,
           label: `PT-stcUSD / ${loanLabel}`,
           lltvPct: roundDigits(ev.lltv * 100, 2),
-          supplyUsd: 0,
+          supplyUsd: null,
           oracleShort: shortHex(ev.oracle, 6, 4),
           sourceLabel: `链上 CreateMarket (#${ev.blockNumber})`,
         }, snapshot, at);
@@ -1602,6 +1621,8 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
         scanEpoch += 1;
         ptCursor = { lastBlock: null, minScanBlock: null, reportedTxs: ptCursor.reportedTxs };
         windowEntries = [];
+        unknownBlockTimes.clear();
+        incompleteUntil = 0;
         windowTxSet.clear();
         ptScanOk = true;
         ptScanError = null;
@@ -1610,6 +1631,8 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       } else if (prevPtActive && !nextPtActive) {
         scanEpoch += 1;
         windowEntries = [];
+        unknownBlockTimes.clear();
+        incompleteUntil = 0;
         windowTxSet.clear();
       }
       if (!prevMorphoActive && nextMorphoActive) {

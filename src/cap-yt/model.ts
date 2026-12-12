@@ -480,9 +480,10 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   const currentPoolCap = ytTotal !== null && ytTotal >= CAP_YT_CAMPAIGN.expansionYtThreshold
     ? Math.max(apiPool ?? CAP_YT_CAMPAIGN.baseCapPool, CAP_YT_CAMPAIGN.expandedCapPool)
     : (apiPool ?? CAP_YT_CAMPAIGN.baseCapPool);
-  const remainingCapPool = cumulativeCapAllocated !== null
-    ? Math.max(0, currentPoolCap - cumulativeCapAllocated)
-    : currentPoolCap * (daysLeft / totalDays);
+  const remainingFor = (pool: number) => cumulativeCapAllocated !== null
+    ? Math.max(0, pool - cumulativeCapAllocated)
+    : pool * (daysLeft / totalDays);
+  const remainingCapPool = remainingFor(currentPoolCap);
   const dailyEmissionCap = currentPoolCap / totalDays;
   const progressToExpansionPct = ytTotal !== null ? (ytTotal / CAP_YT_CAMPAIGN.expansionYtThreshold) * 100 : null;
   const ytEligibleRatioPct = ytTotal !== null && onchainTotalSupply !== null && onchainTotalSupply > 0
@@ -515,6 +516,10 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   const adjustedTotal = ytTotal === null ? null : ytTotal - eligibleSum + balanceSum;
   const projectedTotal = balancesValid && adjustedTotal !== null && adjustedTotal > 0 && adjustedTotal <= onchainTotalSupply
     ? adjustedTotal : null;
+  // 不以预测倒推官方整点累计，也不让已扩容的池子在规模回落时缩回。
+  const projectedPool = projectedTotal !== null && projectedTotal >= CAP_YT_CAMPAIGN.expansionYtThreshold
+    ? Math.max(currentPoolCap, CAP_YT_CAMPAIGN.expandedCapPool) : currentPoolCap;
+  const projectedRemaining = remainingFor(projectedPool);
 
   const totalEffectiveYt = balanceSum;
   let totalAccruedCap = 0;
@@ -542,7 +547,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
 
     const currentValueUsd = ytPriceUsd !== null ? effectiveYt * ytPriceUsd : null;
     const expectedYieldUsd = computeYtExpectedCashYieldUsd(effectiveYt, underlyingApy, daysLeft);
-    const expectedRemainingCap = projectedTotal === null ? null : remainingCapPool * (effectiveYt / projectedTotal);
+    const expectedRemainingCap = projectedTotal === null ? null : projectedRemaining * (effectiveYt / projectedTotal);
     const expectedTotalCap = expectedRemainingCap !== null && accrued !== null ? accrued + expectedRemainingCap : null;
 
     return {
@@ -599,7 +604,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   const expectedYieldUsd = computeYtExpectedCashYieldUsd(totalEffectiveYt, underlyingApy, daysLeft);
   const netBurnUsd = basisUsd !== null && expectedYieldUsd !== null ? basisUsd - expectedYieldUsd : null;
 
-  const expectedRemainingCap = projectedTotal === null ? null : remainingCapPool * (totalEffectiveYt / projectedTotal);
+  const expectedRemainingCap = projectedTotal === null ? null : projectedRemaining * (totalEffectiveYt / projectedTotal);
   const expectedTotalCap = expectedRemainingCap !== null ? totalAccruedCap + expectedRemainingCap : null;
   const expectedCapValueUsd = expectedTotalCap !== null && capPriceUsd !== null ? expectedTotalCap * capPriceUsd : null;
   const netPnlUsd = expectedCapValueUsd !== null && expectedYieldUsd !== null && basisUsd !== null
@@ -609,7 +614,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   const breakevenCapPriceUsd = netBurnUsd !== null && expectedTotalCap !== null && expectedTotalCap > 0
     ? Math.max(0, netBurnUsd) / expectedTotalCap
     : null;
-  const dailyAccrualCapNow = projectedTotal === null ? null : dailyEmissionCap * (totalEffectiveYt / projectedTotal);
+  const dailyAccrualCapNow = projectedTotal === null ? null : projectedPool / totalDays * (totalEffectiveYt / projectedTotal);
   const dailyAccrualUsdNow = dailyAccrualCapNow !== null && capPriceUsd !== null ? dailyAccrualCapNow * capPriceUsd : null;
 
   // 合并自动与手动 CAP 永续空单对冲
@@ -679,18 +684,17 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
       id: 'current',
       label: `当前规模 · ${((projectedTotal ?? ytTotal) / 1_000_000).toFixed(2)}M YT`,
       yt: projectedTotal ?? ytTotal,
-      pool: currentPoolCap,
+      pool: projectedPool,
     });
   }
   for (const preset of SCENARIO_TARGETS) {
-    if (projectedTotal !== null && Math.abs(preset.yt - projectedTotal) < 500_000) continue;
-    scenarioSpecs.push({ id: preset.id, label: preset.label, yt: preset.yt, pool: preset.pool });
+    const pool = Math.max(preset.pool, currentPoolCap);
+    if (projectedTotal !== null && pool === projectedPool && Math.abs(preset.yt - projectedTotal) < 500_000) continue;
+    scenarioSpecs.push({ ...preset, pool });
   }
 
   const scenarios: CapYtScenarioRow[] = scenarioSpecs.map(spec => {
-    const remPool = cumulativeCapAllocated !== null
-      ? Math.max(0, spec.pool - cumulativeCapAllocated)
-      : spec.pool * (daysLeft / totalDays);
+    const remPool = remainingFor(spec.pool);
     if (!balancesValid || (spec.id === 'current' && projectedTotal === null) || spec.yt < totalEffectiveYt) {
       return {
         id: spec.id, label: spec.label + (spec.yt < totalEffectiveYt ? ' · 规模不足' : ' · 数据不一致'),

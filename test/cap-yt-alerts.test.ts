@@ -406,9 +406,10 @@ test('createCapYtAlertEngine：链上 CreateMarket、PT 买入去重/5m 窗口�
         droppedBlocks: 0,
         endpointLabel: 'mock-rpc',
       }, snap, now, morphoRange!.epoch);
-      engine.evaluateSnapshot(snap, [makeMorphoMarket({ marketId: NEW_MARKET_ID.toUpperCase(), supplyUsd: 0 })], true, now);
+      engine.evaluateSnapshot(snap, [makeMorphoMarket({ marketId: NEW_MARKET_ID.toUpperCase(), source: 'graphql', supplyUsd: 12500 })], true, now);
       engine.flushPollBatch(snap, now);
       assert.equal(engine.view().history.filter(item => item.kind === 'morpho_new_market').length, 1, '同轮链上与 GraphQL 发现的同一池只入队一次');
+      assert.equal(engine.view().history.find(item => item.kind === 'morpho_new_market')!.value, 12500);
 
       assert.equal(sent.length, 0);
       assert.equal(engine.view().history[0]!.delivered, 'failed');
@@ -455,6 +456,8 @@ test('createCapYtAlertEngine：链上 CreateMarket、PT 买入去重/5m 窗口�
       engine.flushPollBatch(snap, now);
       assert.equal(sent.length, 1);
       assert.equal(engine.view().history.length, histCountBeforeRetry + 2, '重叠重扫与重试队列合并，每种事件只记一次');
+      assert.match(JSON.stringify(sent[0]), /CreateMarket/);
+      assert.match(JSON.stringify(sent[0]), /Morpho GraphQL/);
       assert.equal(engine.view().history[0]!.delivered, 'sent');
 
       // 5 分钟内再买 260,000 PT -> 累计 560,000 PT >= 500,000 PT 触发单笔 + 5m 窗口告警
@@ -490,6 +493,15 @@ test('createCapYtAlertEngine：链上 CreateMarket、PT 买入去重/5m 窗口�
 
       // 超过 5 分钟窗口后自动滚出，触发 5m 窗口恢复通知
       now += CAP_YT_PT_WINDOW_MS + 10_000;
+      const unresolved = ev(txHashOf('cef1'), MARKET, BUYER_A, 101, 22_000_010);
+      const report = (events: typeof unresolved[], from: number, to: number) => engine.recordPtScanResult({
+        events, scannedFromBlock: from, scannedToBlock: to, truncated: false, droppedBlocks: 0, endpointLabel: 'mock-rpc',
+      }, snap, now, ptRange!.epoch);
+      report([unresolved], 22_000_004, 22_000_015);
+      report([], 22_000_014, 22_000_016);
+      assert.equal(sent.length, 2, '缺失区块时间超出重叠扫描区后仍不能误报恢复');
+      assert.match(engine.view().scan.ptError ?? '', /区块时间/);
+      report([{ ...unresolved, blockTimestamp: now - CAP_YT_PT_WINDOW_MS - 1 }], 22_000_010, 22_000_017);
       engine.beginPollBatch();
       engine.recordPtScanResult({
         events: [],
@@ -518,6 +530,22 @@ test('createCapYtAlertEngine：链上 CreateMarket、PT 买入去重/5m 窗口�
       assert.equal(engine.view().history.filter(item => item.kind === 'pt_buy_window').length, historyBefore);
       now++;
       assert.equal(engine.view().scan.window5mBoughtPt, 0, '按区块时间越过五分钟边界');
+
+      const secondId = '0x' + '57'.repeat(32);
+      engine.beginPollBatch();
+      engine.evaluateSnapshot(snap, [makeMorphoMarket({ marketId: secondId, source: 'graphql', supplyUsd: 7300 })], true, now);
+      engine.recordMorphoCreateResult({
+        events: [{
+          blockNumber: 22_000_025, logIndex: 1, txHash: txHashOf('cc44'), marketId: secondId,
+          loanToken: CAP_YT_CONTRACTS.usdc, collateralToken: CAP_YT_CONTRACTS.pt, oracle: NEW_ORACLE,
+          irm: '0x870ac11d48b15db9a138cf899d20f13f79ba00bc', lltv: 0.915,
+        }],
+        scannedFromBlock: 22_000_024, scannedToBlock: 22_000_025, truncated: false, droppedBlocks: 0, endpointLabel: 'mock',
+      }, snap, now);
+      engine.flushPollBatch(snap, now);
+      assert.equal(engine.view().history.filter(item => item.kind === 'morpho_new_market' && item.value === 7300).length, 1);
+      assert.match(JSON.stringify(sent.at(-1)), /CreateMarket/);
+      assert.match(JSON.stringify(sent.at(-1)), /Morpho GraphQL/);
     } finally {
       store.close();
     }

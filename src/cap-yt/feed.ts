@@ -351,8 +351,13 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       return cachedSnapshot;
     }
 
+    const blockAt = rpcRes.ok ? rpcRes.value.blockTimestamp : null;
+    const epoch = Date.parse((capRes.ok ? capRes.value.asOf : collected.campaign.asOf) ?? '');
+    const readAt = now();
+    const badBlock = blockAt != null && (!Number.isSafeInteger(blockAt) || blockAt > readAt
+      || readAt - blockAt > staleAfterMs || blockAt < epoch);
     const nextRpcHealth: CapYtSourceHealth = rpcRes.ok
-      ? { ok: true, at: startedAt, error: null, detail: rpcRes.value.endpointLabel }
+      ? { ok: !badBlock, at: blockAt ?? startedAt, error: badBlock ? '链上余额区块时间异常、过旧或早于资格快照' : null, detail: rpcRes.value.endpointLabel }
       : { ok: false, at: collected.sources.rpc.at, error: sanitizeCapYtError(rpcRes.error, '以太坊 RPC 失败') };
 
     const nextCapHealth: CapYtSourceHealth = capRes.ok

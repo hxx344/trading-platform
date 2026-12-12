@@ -251,6 +251,10 @@ test('XYZ–IO 已核实的历史轮次与单次测时状态各有独立的核�
   const change = (delta: Partial<LabResearch>) => snapshotView({ ...v1, research: { ...research, at, ...delta } },
     at, previous).snapshot?.research;
   const [last, prior] = research.rows;
+  const firstRead = (version: number) => snapshotView({ ...v1,
+    research: { ...research, rows: [last, { ...prior, version }] } }, now).snapshot!;
+  assert.equal(firstRead(5).research?.rows[1]?.version,5);
+  assert.deepEqual(firstRead(6),{ ...v1,research:null });
   const trial = research.trial!;
   assert.equal(change({trial:{state:'flat',at:trial.at-1}}),null);
   assert.equal(change({trial:{state:'flat',at:trial.at}}),null);

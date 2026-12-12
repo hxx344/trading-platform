@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { collectCrowdSec } from '../src/service/crowdsec-collector.ts';
-import { snapshotView } from '../src/service/crowdsec.ts';
+import { SNAPSHOT_LIMIT, SOURCES, snapshotView } from '../src/service/crowdsec.ts';
 import { createReadTokens, READ_SCOPES } from '../src/read-token.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
 import { createHarness } from './harness.ts';
@@ -29,8 +29,12 @@ function database(t: TestContext) {
     INSERT INTO bouncers(id,name,type,revoked,last_pull,api_key) VALUES (1,'private','crowdsec-firewall-bouncer',0,'2026-12-12 11:29:55.123+00:00','secret'),
       (2,'revoked','crowdsec-firewall-bouncer',1,NULL,''), (3,'remote','nginx',0,NULL,'');
     CREATE TABLE metrics(generated_by TEXT, generated_type TEXT, received_at DATETIME, payload TEXT);
-    CREATE TABLE alerts(scenario TEXT, simulated INTEGER, created_at DATETIME, source_ip TEXT);
-    INSERT INTO alerts VALUES ('crowdsecurity/ssh-bf',0,'2026-12-12 11:29:59+00:00','192.0.2.5'),
+    CREATE TABLE alerts(id INTEGER PRIMARY KEY, scenario TEXT, simulated INTEGER, created_at DATETIME, source_ip TEXT,
+      source_scope TEXT DEFAULT 'Ip', source_range TEXT, source_value TEXT, source_country TEXT, source_as_name TEXT, source_as_number TEXT,
+      events_count INTEGER, started_at DATETIME, stopped_at DATETIME, message TEXT);
+    CREATE TABLE decisions(id INTEGER PRIMARY KEY, simulated INTEGER, origin TEXT, type TEXT, scope TEXT, value TEXT, scenario TEXT,
+      created_at DATETIME, until DATETIME, alert_decisions INTEGER);
+    INSERT INTO alerts(scenario,simulated,created_at,source_ip) VALUES ('crowdsecurity/ssh-bf',0,'2026-12-12 11:29:59+00:00','192.0.2.5'),
       ('crowdsecurity/ssh-bf',0,'2026-12-11 11:30:00+00:00',''), ('crowdsecurity/http-bf',0,'2026-12-12 11:25:00',''),
       ('crowdsecurity/ssh-bf',1,'2026-12-12 11:26:00','');`);
   const report = (at: number, items: unknown[], who = 'private', type = 'RC') => {
@@ -68,8 +72,73 @@ test('拦截统计只读已提交 WAL，按上报时刻去重增量、各 IP 类
   assert.deepEqual(f.hours.slice(-3), [{ packets: null, bytes: null }, { packets: 30, bytes: null }, { packets: 38, bytes: 0 }]);
   const view = snapshotView(Object.assign(snapshot, { credentials: 'secret' }), now + 180_001);
   assert.equal(view.state, 'stale');
-  assert.doesNotMatch(JSON.stringify(view), /private|secret|192\.0\.2\.5/);
+  assert.doesNotMatch(JSON.stringify(view), /private|secret/);
   assert.throws(() => snapshotView(snapshot, now - 60_000));
+});
+
+test('封禁按采样时刻判断，按告警关联和目标匹配来源，保留未封禁及已过期的告警', t => {
+  const { read, db } = database(t);
+  db.exec(`UPDATE alerts SET source_as_number='64500',source_as_name='Example Network',source_country='US',
+      events_count=6,started_at='2026-12-12 11:29:43',stopped_at='2026-12-12 11:29:58',message='private-user' WHERE id=1;
+    UPDATE alerts SET source_ip='192.0.2.5' WHERE id=3;
+    INSERT INTO decisions VALUES
+      (8,0,'crowdsec','ban','Ip','192.0.2.5','crowdsecurity/ssh-bf','2026-12-12 11:29:59','2026-12-12 15:29:59',1),
+      (9,0,'cscli','ban','Range','2001:db8::/64','manual-private','2026-12-09 11:30:00','2026-12-13 11:30:00',NULL),
+      (10,0,'crowdsec','ban','Ip','192.0.2.5','crowdsecurity/http-bf','2026-12-12 11:29:00','2026-12-12 11:30:00',3),
+      (11,1,'crowdsec','ban','Ip','192.0.2.5','simulation','2026-12-12 11:29:59','2026-12-13 11:30:00',1),
+      (12,0,'CAPI','ban','Ip','192.0.2.5','community','2026-12-12 11:29:59','2026-12-13 11:30:00',1),
+      (13,0,'crowdsec','captcha','Ip','192.0.2.5','captcha','2026-12-12 11:29:59','2026-12-13 11:30:00',1),
+      (14,0,'crowdsec','ban','Ip','192.0.2.5','empty','2026-12-12 11:29:59',NULL,1),
+      (15,0,'crowdsec','ban','Ip','192.0.2.6','crowdsecurity/ssh-bf','2026-12-12 11:28:59','2026-12-12 11:30:00.100+00:00',1);`);
+  const data = read().activity!;
+  assert.deepEqual(data.bans.map(b => b.decisionId), [8,15,9]);
+  assert.deepEqual(data.alerts.map(a => a.alertId), [1,3]);
+  assert.deepEqual(data.bans[0], { decisionId: 8, alertId: 1, address: '192.0.2.5', origin: 'crowdsec',
+    country: 'US', asn: 64500, network: 'Example Network', scenario: 'crowdsecurity/ssh-bf', events: 6,
+    at: now-1000, until: now+14_399_000, start: now-17_000, end: now-2000 });
+  assert.equal(data.alerts[0]?.banUntil, now + 14_399_000);
+  assert.equal(data.alerts[1]?.banUntil, now);
+  assert.equal(data.bans[1]?.events, null);
+  assert.equal(data.bans[1]?.country, null);
+  assert.equal(data.bans[2]?.address, '2001:db8::/64');
+  assert.doesNotMatch(JSON.stringify(data), /private|captcha|simulation|community/);
+  db.exec('DELETE FROM decisions');
+  assert.equal(read().activity?.alerts[0]?.banUntil, null);
+});
+
+test('明细字段白名单、版本兼容和缺表降级，明细上限不会截断快照', t => {
+  const { read, db } = database(t);
+  db.exec(`DELETE FROM alerts;
+    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<21)
+      INSERT INTO alerts(id,scenario,simulated,created_at,source_scope,source_value,source_country,source_as_name)
+      SELECT i,'crowdsecurity/ssh-bf',0,'2026-12-12 11:29:59','Ip','2001:db8::1','CN',replace(hex(zeroblob(40)),'0','网') FROM n;
+    INSERT INTO decisions SELECT id,0,'crowdsec','ban','Ip',source_value,scenario,created_at,'2026-12-12 11:31:00',id FROM alerts;`);
+  const snap = read();
+  assert.equal(snap.activity!.moreAlerts && snap.activity!.moreBans, true);
+  assert.equal(snap.activity!.alerts.length, 20);
+  assert.equal(snap.activity!.bans.length, 20);
+  assert.equal(snap.activity!.alerts[0]?.alertId, 21);
+  const large = Number.MAX_SAFE_INTEGER;
+  const counts = { packets: large, bytes: large };
+  snap.firewalls = Array.from({length: 16}, (_,i) => ({ ...snap.firewalls[0]!, id: i+1,
+    hours: Array.from({length: 24}, () => counts), processed: counts,
+    sources: SOURCES.map(origin => ({ origin, active: large, ...counts })) }));
+  assert.ok(Buffer.byteLength(JSON.stringify(snap)) < SNAPSHOT_LIMIT);
+  Object.assign(snap.activity!.alerts[0]!, {address:'2001:db8::1%private', country:'private', asn: -1,
+    network:'<script>private</script>', scenario:'private', message:'private', api_key:'secret' });
+  Object.assign(snap.activity!.bans[0]!, {address:'192.0.2.1/99', origin:'cscli', scenario:'crowdsecurity/private'});
+  const view = snapshotView(snap, now).snapshot!;
+  assert.equal(view.activity!.bans[0]!.address, null);
+  assert.equal(view.activity!.alerts[0]!.network, null);
+  assert.doesNotMatch(JSON.stringify(view), /private|secret/);
+  snap.activity!.alerts[0]!.events = -1;
+  assert.equal(snapshotView(snap, now).snapshot?.activity, null);
+  delete snap.activity;
+  assert.equal(snapshotView(snap, now).snapshot?.activity, undefined);
+  db.exec('DROP TABLE decisions');
+  const degraded = read();
+  assert.equal(degraded.activity, null);
+  assert.equal(degraded.sshAlerts, 21);
 });
 
 test('拦截统计优先显示最近拉取规则的防火墙，不混合多台组件的上报', t => {

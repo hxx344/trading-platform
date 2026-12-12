@@ -1479,3 +1479,60 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
   .cs-times{font-size:.6875rem;gap:var(--space-xs) var(--space-md)}
   .cs-page .button{min-height:2.5rem}
 }
+/* 拦截统计 · 逐条封禁与告警 */
+.cs-unavailable,.cs-tabs,.cs-search,.cs-tabs button{display:flex;align-items:center;gap:var(--space-sm)}
+.cs-unavailable{flex-wrap:wrap;color:var(--text-secondary);font-size:.8125rem;padding:var(--space-lg)}
+.cs-events .panel-heading{justify-content:flex-start;gap:var(--space-lg)}
+.cs-tabs{gap:2px;background:var(--surface-1);padding:3px;border:1px solid var(--surface-4);border-radius:var(--radius-md)}
+.cs-tabs button{font:inherit;font-size:.75rem;font-weight:500;border:0;background:transparent;cursor:pointer;color:var(--text-secondary);border-radius:var(--radius-sm);padding:6px 10px}
+.cs-tabs button[aria-pressed=true]{color:var(--accent);background:var(--accent-subtle)}
+.cs-tabs button:hover{color:var(--text-primary)}
+.cs-search{height:36px;margin-left:auto;color:var(--text-tertiary);padding:0 10px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface-1)}
+.cs-search:focus-within{border-color:var(--accent)}
+.cs-search input{background:transparent;color:var(--text-primary);font-size:.75rem;border:0;outline:none;width:13rem;min-width:0;min-height:32px;padding:0}
+.cs-hint,.cs-empty{font-size:.75rem;color:var(--text-secondary);line-height:1.65;padding:var(--space-md) var(--space-lg)}
+.cs-hint b{color:var(--warning)}
+.cs-empty{padding-block:var(--space-xl);text-align:center}
+.cs-grid{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1.7fr) minmax(0,.55fr) minmax(0,1.15fr) minmax(0,1.5fr) 16px;gap:var(--space-md);align-items:center;padding:var(--space-md) var(--space-lg);overflow-wrap:anywhere}
+.cs-head{color:var(--text-secondary);background:var(--surface-3);font-size:.75rem;padding-block:var(--space-sm)}
+.cs-event{border-top:1px solid var(--surface-4);font-size:.8125rem}
+.cs-event summary{cursor:pointer;list-style:none;line-height:1.5}
+.cs-event summary::-webkit-details-marker{display:none}
+.cs-event summary:hover,.cs-event[open] summary{background:var(--surface-3)}
+.cs-event summary:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.cs-event summary>svg{color:var(--text-tertiary)}
+.cs-event[open] summary>svg{transform:rotate(180deg)}
+.cs-event small{display:block;color:var(--text-secondary);font-size:.75rem;margin-top:2px}
+.cs-event b{font-weight:600}
+.cs-address b{font-family:var(--mono,monospace);color:var(--accent)}
+.cs-event .cs-count small,.cs-event .cs-created small{display:none}
+.cs-active{color:var(--warning)}
+.cs-extra{padding:var(--space-md) var(--space-lg);line-height:1.6;background:var(--surface-1)}
+.cs-extra p{margin:0 0 var(--space-md);color:var(--text-primary)}
+.cs-extra dl{display:flex;gap:var(--space-md) var(--space-xl);flex-wrap:wrap;margin:0;font-size:.75rem}
+.cs-extra dt{color:var(--text-secondary)}
+.cs-extra dd{margin:0;overflow-wrap:anywhere}
+@media(max-width:960px){
+  .cs-events .panel-heading{gap:var(--space-sm)}
+  .cs-grid{grid-template-columns:minmax(0,1.1fr) minmax(0,1fr) 16px;gap:var(--space-sm);padding:var(--space-md)}
+  .cs-head{display:none}
+  .cs-address{grid-area:1/1}
+  .cs-until{grid-area:1/2;text-align:right}
+  .cs-reason{grid-area:2/1/3/3}
+  .cs-count{grid-area:3/2;text-align:right}
+  .cs-created{grid-area:3/1}
+  .cs-event summary>svg{grid-area:1/3}
+  .cs-event .cs-count small,.cs-event .cs-created small{display:inline}
+  .cs-event .cs-created,.cs-event .cs-count{font-size:.75rem}
+  .cs-extra dl{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  .cs-extra dl>div:first-child{grid-column:1/-1}
+}
+@media(max-width:640px){
+  .cs-events .panel-heading{padding:var(--space-md)}
+  .cs-events h2,.cs-tabs,.cs-search{width:100%}
+  .cs-search{height:40px}
+  .cs-tabs button{flex:1;justify-content:center;min-height:36px;padding:4px}
+  .cs-search input{flex:1;min-height:38px;font-size:.875rem}
+  .cs-hint,.cs-extra{padding:var(--space-md)}
+  .cs-event .cs-created small{display:block;margin:0}
+}

@@ -993,7 +993,15 @@ db.exec(`PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
  CREATE TABLE bouncers(id INTEGER, name TEXT, type TEXT, revoked INTEGER, last_pull TEXT, created_at TEXT);
  INSERT INTO bouncers VALUES (1,'fixture-private','crowdsec-firewall-bouncer',0,datetime('now'),datetime('now','-1 hour'));
  CREATE TABLE metrics(generated_by TEXT, generated_type TEXT, received_at TEXT, payload TEXT);
- CREATE TABLE alerts(scenario TEXT, simulated INTEGER, created_at TEXT);`);
+ CREATE TABLE alerts(id INTEGER PRIMARY KEY, scenario TEXT, simulated INTEGER, created_at TEXT, source_scope TEXT,
+   source_value TEXT, source_ip TEXT, source_range TEXT, events_count INTEGER, source_as_name TEXT, source_as_number TEXT,
+   source_country TEXT, started_at TEXT, stopped_at TEXT, message TEXT);
+ INSERT INTO alerts VALUES(1,'crowdsecurity/ssh-bf',0,datetime('now','-5 minutes'),'Ip','192.0.2.47','192.0.2.47',NULL,
+   6,'Example Network','64500','US',datetime('now','-6 minutes'),datetime('now','-5 minutes'),'fixture-secret');
+ CREATE TABLE decisions(id INTEGER PRIMARY KEY, simulated INTEGER, origin TEXT, type TEXT, scope TEXT, value TEXT,
+   scenario TEXT, created_at TEXT, until TEXT, alert_decisions INTEGER);
+ INSERT INTO decisions VALUES(2,0,'crowdsec','ban','Ip','192.0.2.47','crowdsecurity/ssh-bf',datetime('now','-5 minutes'),
+   datetime('now','+2 hours'),1);`);
 db.prepare("INSERT INTO metrics VALUES ('fixture-private','RC',datetime('now'),?)").run(JSON.stringify({
   type: 'crowdsec-firewall-bouncer',
   metrics: [{ meta: { utc_now_timestamp: Math.floor(Date.now()/1000) },
@@ -1025,6 +1033,8 @@ if runuser -u "$service" -- test -w "$snapshot" || runuser -u "$service" -- test
    runuser -u "$control" -- test -r "$snapshot"; then echo 'CrowdSec isolation failure' >&2; exit 1; fi
 body=$(curl --noproxy '*' -fsS --max-time 3 -b "$fixture/cookie" "$(url /api/crowdsec)")
 [[ "$body" == *'"packets":42'* && "$body" != *fixture-private* ]]
+[[ "$body" == *'"address":"192.0.2.47"'* && "$body" == *'"decisionId":2'* && "$body" == *'"events":6'* &&
+   "$body" == *'"alertId":1'* && "$body" != *fixture-secret* ]]
 # A live timer must not reclaim a directory that changed owner between installations.
 chgrp "$control" "$observer_dir"
 chmod 0770 "$observer_dir"

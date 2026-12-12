@@ -66,7 +66,7 @@ curl -fsSLO https://github.com/hxx344/trading-platform/releases/latest/download/
   - 页面固定有这几页，按配置另有模块页：
     - 「运行状态」（默认首页；后台循环、数据库、主进程共享 Aster 客户端的请求权重、飞书发件箱与定时摘要；开了副服务器巡检心跳时多一栏送达情况）
     - 「日志」（服务日志，与 `journalctl -u trading-platform` 相同，可只看告警与问题；数据目录 `logs.sqlite` 保留 14 天、最多 5 万行，删掉只丢页面上的日志）
-    - 「拦截统计」查看近 24 小时的防火墙丢包、流量、封禁来源与 SSH 告警。安装器检测到本机 `/var/lib/crowdsec/data/crowdsec.db` 时自动启用只读采集。后装 CrowdSec 时重新执行平台安装命令即可。详见 [CrowdSec 拦截统计](docs/crowdsec.md)。
+    - 「拦截统计」查看近 24 小时的防火墙丢包、流量和告警。可以按 IP、地区、AS 或规则筛选，展开查看封禁原因、关联事件和到期时间。安装器检测到本机 `/var/lib/crowdsec/data/crowdsec.db` 时自动启用只读采集。后装 CrowdSec 时重新执行平台安装命令即可。详见 [CrowdSec 拦截统计](docs/crowdsec.md)。
     - 「飞书告警」（按类别开关此前没有页面设置的飞书告警：服务故障、CEX 接针、执行任务、海力士调平、期权、DEX、MEV 等；关闭后只写日志，重新开启不补发，见 [docs/feishu-alerts.md](docs/feishu-alerts.md)）
     - 「设置」（从工作台导入、模块开关、飞书定时摘要、只读令牌、登录会话、请求权重说明）
     - 配置了原油执行账户时还多一个「海力士」页（SK 海力士 ADR 与正股的溢价与盘口、持仓、下单预览与实盘确认、任务；同所两腿名义平衡：净敞口读数、可在页面修改的调平线 / 硬上限 / 最小差额、飞书告警与一键单腿调平，阈值存在数据目录的 `hynix.sqlite`；与原油共用执行账户和执行器，见 [docs/hynix.md](docs/hynix.md)）

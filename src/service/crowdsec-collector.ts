@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { lstatSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { CROWDSEC_SNAPSHOT, snapshotView, type CrowdSecFirewall, type CrowdSecSnapshot, type CrowdSecSource, type DropCounts } from './crowdsec.ts';
+import { ACTIVITY_LIMIT, CROWDSEC_SNAPSHOT, SNAPSHOT_LIMIT, snapshotView, type CrowdSecActivity, type CrowdSecFirewall, type CrowdSecSnapshot, type CrowdSecSource, type DropCounts } from './crowdsec.ts';
 import { withDatabasePath } from './workbench-source.ts';
 
 const HOUR = 3600;
@@ -86,6 +86,44 @@ function firewall(db: DatabaseSync, id: number, name: string, registered: string
     hours, processed, sources: [...sources.values()].sort((a, b) => (b.packets ?? -1) - (a.packets ?? -1)) };
 }
 
+// SQL fragments are fixed. No request parameters, event messages, usernames or operator comments.
+const address = `CASE lower(a.source_scope)
+  WHEN 'ip' THEN coalesce(nullif(a.source_value,''), a.source_ip)
+  WHEN 'range' THEN coalesce(nullif(a.source_value,''), a.source_range) END`;
+const enrichment = `a.events_count AS events, substr(a.source_country,1,3) AS country,
+  CASE WHEN a.source_as_number NOT GLOB '*[^0-9]*' AND length(a.source_as_number) BETWEEN 1 AND 10
+       THEN CAST(a.source_as_number AS INTEGER) END AS asn,
+  substr(a.source_as_name,1,80) AS network, unixepoch(a.started_at)*1000 AS start, unixepoch(a.stopped_at)*1000 AS end`;
+const untilMs = "CAST(round(unixepoch(d.until,'subsec')*1000) AS INTEGER)";
+
+function activity(db: DatabaseSync, sampledAt: number): CrowdSecActivity | null {
+  // Decisions are an inventory as of the snapshot, independent of the 24-hour event window.
+  // Do not attribute the alert's country/AS to a different target or an unrelated ban.
+  try {
+    const bans = db.prepare(`SELECT d.id AS decisionId, d.origin, substr(d.value,1,50) AS address,
+        CAST(round(unixepoch(d.created_at,'subsec')*1000) AS INTEGER) AS at, ${untilMs} AS until,
+        CASE WHEN d.origin='crowdsec' THEN substr(d.scenario,1,80) END AS scenario,
+        a.id AS alertId, ${enrichment}
+      FROM decisions d LEFT JOIN alerts a ON a.id=d.alert_decisions AND a.simulated=0 AND d.value=${address}
+      WHERE d.simulated=0 AND d.origin IN ('crowdsec','cscli') AND d.type='ban' AND lower(d.scope) IN ('ip','range')
+        AND d.until >= datetime(?/1000,'unixepoch') AND ${untilMs} > ? AND at <= ?
+      ORDER BY at DESC, d.id DESC LIMIT ?`).all(sampledAt, sampledAt, sampledAt, ACTIVITY_LIMIT + 1);
+    const alerts = db.prepare(`SELECT a.id AS alertId, substr(${address},1,50) AS address,
+        CAST(round(unixepoch(a.created_at,'subsec')*1000) AS INTEGER) AS at,
+        substr(a.scenario,1,80) AS scenario, ${enrichment},
+        (SELECT max(${untilMs}) FROM decisions d WHERE d.alert_decisions=a.id AND d.simulated=0
+          AND d.origin IN ('crowdsec','cscli') AND d.type='ban' AND lower(d.scope)=lower(a.source_scope)
+          AND d.value=${address}) AS banUntil
+      FROM alerts a
+      WHERE a.simulated=0 AND lower(a.source_scope) IN ('ip','range') AND a.scenario GLOB 'crowdsecurity/*'
+        AND at > ? AND at <= ?
+      ORDER BY at DESC, a.id DESC LIMIT ?`).all(sampledAt - 86_400_000, sampledAt, ACTIVITY_LIMIT + 1);
+    // These are still untrusted SQLite values. snapshotView projects them before leaving the collector.
+    return { bans: bans.slice(0, ACTIVITY_LIMIT), moreBans: bans.length > ACTIVITY_LIMIT,
+      alerts: alerts.slice(0, ACTIVITY_LIMIT), moreAlerts: alerts.length > ACTIVITY_LIMIT } as unknown as CrowdSecActivity;
+  } catch { return null; }
+}
+
 export function collectCrowdSec(path: string, sampledAt: number): CrowdSecSnapshot {
   const db = new DatabaseSync(path, { readOnly: true, timeout: 250 });
   try {
@@ -95,10 +133,14 @@ export function collectCrowdSec(path: string, sampledAt: number): CrowdSecSnapsh
       WHERE type = ? AND revoked = 0 ORDER BY lastPull DESC, id LIMIT 17`).all(FIREWALL);
     if (registered.length > 16) throw new Error('too many bouncers');
     const firewalls = registered.map(row => firewall(db, Number(row.id), String(row.name), String(row.created_at), row.lastPull as number | null, now));
-    // Never read source addresses, messages, event bodies or API keys.
+    // Aggregate SSH across the whole database, including alerts with no linked ban.
     const ssh = db.prepare(`SELECT count(*) AS total, max(unixepoch(created_at))*1000 AS latest FROM alerts
       WHERE simulated = 0 AND scenario GLOB 'crowdsecurity/ssh-*' AND unixepoch(created_at) > ? AND unixepoch(created_at) <= ?`).get(now - 24 * HOUR, now)!;
-    return { version: 1, sampledAt, firewalls, sshAlerts: Number(ssh.total), lastAlert: ssh.latest as number | null };
+    const data = { version: 1 as const, sampledAt, firewalls, sshAlerts: Number(ssh.total), lastAlert: ssh.latest as number | null,
+      activity: activity(db, sampledAt) };
+    const snapshot = snapshotView(data, sampledAt).snapshot!;
+    if (Buffer.byteLength(JSON.stringify(snapshot)) > SNAPSHOT_LIMIT) snapshot.activity = null;
+    return snapshot;
   } finally { db.close(); }
 }
 
@@ -110,7 +152,8 @@ if (import.meta.main) {
     if (!dir.isDirectory() || dir.uid !== 0 || (dir.mode & 0o027)) throw new Error('invalid directory');
     try {
       const data = withDatabasePath('/var/lib/crowdsec', source, path => collectCrowdSec(path, Date.now()));
-      const body = JSON.stringify(snapshotView(data, Date.now()).snapshot);
+      const body = JSON.stringify(data);
+      if (Buffer.byteLength(body) > SNAPSHOT_LIMIT) throw new Error('snapshot limit');
       writeFileSync(tmp, body, { mode: 0o640, flag: 'wx' });
       renameSync(tmp, CROWDSEC_SNAPSHOT);
     } catch (err) {

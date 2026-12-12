@@ -150,7 +150,7 @@ function median(values) {
   if (!values.length) return null;
   const sorted = [...values].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 ? sorted[mid] : Math.round((sorted[mid - 1] + sorted[mid]) / 2);
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
 function stepDuration(job, predicate) {
@@ -229,12 +229,12 @@ export function evaluateRunPerformance({ run, jobs, recentNormalWallSecs = [], s
     }
     if (baselineMedianSec !== null && baselineMedianSec > 0) {
       const deltaSec = wallSec - baselineMedianSec;
-      const deltaPct = Math.round((deltaSec / baselineMedianSec) * 100);
-      if (deltaPct > budgets.baselineAlertPct && deltaSec > budgets.baselineAlertMinDeltaSec) {
+      const deltaPct = Number((deltaSec * 100 / baselineMedianSec).toFixed(2));
+      if (deltaSec * 100 > baselineMedianSec * budgets.baselineAlertPct && deltaSec > budgets.baselineAlertMinDeltaSec) {
         pushFinding('alert', 'baseline_regression', '较近 10 次中位数退化', `+${deltaSec}s (+${deltaPct}%)`, `<=${budgets.baselineAlertPct}%`,
           `当前 ${wallSec}s，近 ${recentNormalWallSecs.length} 次主线中位数 ${baselineMedianSec}s`,
           '对比本提交前后变更，定位新引入的串行步骤、慢测试或缓存失效');
-      } else if (deltaPct > budgets.baselineWarnPct && deltaSec > budgets.baselineWarnMinDeltaSec) {
+      } else if (deltaSec * 100 > baselineMedianSec * budgets.baselineWarnPct && deltaSec > budgets.baselineWarnMinDeltaSec) {
         pushFinding('warn', 'baseline_regression', '较近 10 次中位数偏慢', `+${deltaSec}s (+${deltaPct}%)`, `<=${budgets.baselineWarnPct}%`,
           `当前 ${wallSec}s，近 ${recentNormalWallSecs.length} 次主线中位数 ${baselineMedianSec}s`,
           '观察下一轮是否持续退化');
@@ -536,6 +536,28 @@ async function fetchAllJobs(api, repo, runId, token) {
   return jobs;
 }
 
+// Use the same classification and end time as the current run. A fast systemd run is still
+// a systemd run, and a long normal run belongs in the baseline. Cache only first attempts.
+async function normalHistory(api, repo, token, runId, cached = {}) {
+  const history = await ghJson(api, repo, 'actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=30', token);
+  const samples = [];
+  const byRun = {};
+  for (const run of history.workflow_runs ?? []) {
+    if (run.id >= runId || (run.run_attempt ?? 1) !== 1) continue;
+    let sec = cached[run.id];
+    if (!Number.isSafeInteger(sec) || sec < 0) {
+      const jobs = await fetchAllJobs(api, repo, run.id, token);
+      if (!jobs.length) continue;
+      const prior = evaluateRunPerformance({ run, jobs });
+      sec = prior.category === 'normal' ? prior.wallSec : 0;
+    }
+    byRun[run.id] = sec;
+    if (sec > 0) samples.push(sec);
+    if (samples.length === 10) break;
+  }
+  return { samples, byRun };
+}
+
 async function readPerfIssue(api, repo, token) {
   const openIssues = await ghJson(api, repo, `issues?state=open&labels=${encodeURIComponent(PERF_ISSUE_LABEL)}&per_page=20`, token);
   return openIssues.find(issue => !issue.pull_request && issue.title === PERF_ISSUE_TITLE);
@@ -553,7 +575,21 @@ function previousStreak(cached, existing) {
   return { ...cached, issueOpen: Boolean(existing) };
 }
 
-async function syncPerfIssue({ api, repo, token, action, existing, markdown, audit, runUrl, streak }) {
+// A comment can land even when the response is lost or the subsequent report PATCH fails.
+// Only consult comments on an escalation, newest page first, stopping at the last bot notice.
+async function alreadyCommented(api, repo, token, existing, previousRunId, level) {
+  for (let page = Math.ceil(existing.comments / 100); page >= 1; page--) {
+    const comments = await ghJson(api, repo, `issues/${existing.number}/comments?per_page=100&page=${page}`, token);
+    for (const comment of comments.reverse()) {
+      if (comment.user?.login !== 'github-actions[bot]') continue;
+      const marker = /<!-- ci-perf-notice (\d+) ([12]) -->/.exec(comment.body);
+      if (marker) return Number(marker[1]) > previousRunId && Number(marker[2]) >= level;
+    }
+  }
+  return false;
+}
+
+async function syncPerfIssue({ api, repo, token, action, existing, markdown, audit, runUrl, streak, previousRunId }) {
   if (action === 'none') return;
   const body = streak.issueOpen ? `${markdown}\n<!-- ci-perf-v1 ${JSON.stringify(streak)} -->` : markdown;
   if (action === 'create') {
@@ -570,11 +606,12 @@ async function syncPerfIssue({ api, repo, token, action, existing, markdown, aud
     return;
   }
   const path = `issues/${existing.number}`;
-  if (action === 'escalate') {
+  if (action === 'escalate' && !await alreadyCommented(api, repo, token, existing, previousRunId, streak.regressionLevel)) {
     const finding = audit.findings.find(f => f.code === 'baseline_regression');
+    const marker = `<!-- ci-perf-notice ${audit.runId} ${streak.regressionLevel} -->`;
     await ghJson(api, repo, `${path}/comments`, token, {
       method: 'POST',
-      body: JSON.stringify({ body: `主线 [#${audit.runId}](${runUrl}) 耗时 **${audit.wallSec}s**，近期中位数为 ${audit.baselineMedianSec}s，变化为 ${finding.actual}。` }),
+      body: JSON.stringify({ body: `主线 [#${audit.runId}](${runUrl}) 耗时 **${audit.wallSec}s**，近期中位数为 ${audit.baselineMedianSec}s，变化为 ${finding.actual}。\n\n${marker}` }),
     });
   }
   // Commit the notice state only after posting. Closing already triggers a GitHub notification.
@@ -696,15 +733,10 @@ async function runAudit(opts) {
   const run = await ghJson(api, repo, `actions/runs/${targetRunId}`, token);
   const jobs = await fetchAllJobs(api, repo, targetRunId, token);
 
-  // Rolling baseline: last 10 strictly earlier successful main pushes that were normal runs.
-  const historyBody = await ghJson(api, repo, 'actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=20', token);
-  const recentNormalWallSecs = [];
-  for (const r of historyBody.workflow_runs ?? []) {
-    // A re-run's run_started_at..updated_at spans only its last attempt and would drag the median down.
-    if (r.id >= run.id || recentNormalWallSecs.length >= 10 || (r.run_attempt ?? 1) > 1) continue;
-    const dur = durationSec(r.run_started_at || r.created_at, r.updated_at);
-    if (dur > 0 && dur <= 160) recentNormalWallSecs.push(dur);
-  }
+  const allowWrite = opts['sync-issue'] === true && run.event === 'push' && run.head_branch === 'main';
+  const stateFile = opts['state-file'] ?? '';
+  const cached = allowWrite && stateFile ? readJsonObject(stateFile) : {};
+  const history = await normalHistory(api, repo, token, run.id, cached.history);
 
   let staticDrift = null;
   if (opts['drift-file'] && existsSync(opts['drift-file'])) {
@@ -723,14 +755,13 @@ async function runAudit(opts) {
     });
   }
 
-  const audit = evaluateRunPerformance({ run, jobs, recentNormalWallSecs, staticDrift });
-  const allowWrite = opts['sync-issue'] === true && run.event === 'push' && run.head_branch === 'main';
-  const stateFile = opts['state-file'] ?? '';
-  let streak = null, existing;
+  const audit = evaluateRunPerformance({ run, jobs, recentNormalWallSecs: history.samples, staticDrift });
+  let streak = null, existing, previousRunId;
   let issueAction = 'none';
   if (allowWrite && stateFile) {
     existing = await readPerfIssue(api, repo, token);
-    const prev = previousStreak(readJsonObject(stateFile), existing);
+    const prev = previousStreak(cached, existing);
+    previousRunId = prev.lastRunId ?? 0;
     const regression = audit.baselineMedianSec === null ? null
       : audit.findings.find(f => f.code === 'baseline_regression')?.level ?? 'ok';
     const next = nextStreakState(prev, { runId: audit.runId, status: audit.status, inconclusive: audit.partialRerun, regression });
@@ -748,10 +779,12 @@ async function runAudit(opts) {
     }
   }
   if (streak) {
-    await syncPerfIssue({ api, repo, token, action: issueAction, existing, markdown, audit, runUrl, streak });
+    await syncPerfIssue({ api, repo, token, action: issueAction, existing, markdown, audit, runUrl, streak, previousRunId });
     console.log(`CI 性能追踪 #${audit.runId} ${issueAction}`);
     mkdirSync(dirname(stateFile), { recursive: true });
-    writeFileSync(stateFile, JSON.stringify(streak, null, 2) + '\n');
+    if (audit.runAttempt === 1) history.byRun[run.id] = audit.category === 'normal' ? audit.wallSec : 0;
+    const savedHistory = previousRunId >= run.id ? cached.history : history.byRun;
+    writeFileSync(stateFile, JSON.stringify({ ...streak, history: savedHistory }, null, 2) + '\n');
     await notifyFeishuIfConfigured({ audit, runUrl, action: issueAction });
   }
 }

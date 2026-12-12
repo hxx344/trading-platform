@@ -331,6 +331,20 @@ test('ci-perf-audit：预算判定、分片浏览器识别、连续恢复不刷�
   assert.equal(pickLatestLiveArtifact([]), null);
 });
 
+test('退化按未舍入的中位数和涨幅判档，达到边界不升级', () => {
+  const classify = (history: number[], seconds: number) => evaluateRunPerformance({
+    run: { id: 101, event: 'push', head_branch: 'main', head_sha: 'a'.repeat(40), run_started_at: new Date(0).toISOString() },
+    jobs: [{ name: 'test (1)', started_at: new Date(1000).toISOString(), completed_at: new Date(seconds * 1000).toISOString() }],
+    recentNormalWallSecs: history,
+  }).findings.find(f => f.code === 'baseline_regression')?.level;
+  assert.equal(classify([94, 95, 96], 119), 'warn');
+  assert.equal(classify([90, 92, 95], 129), 'alert');
+  assert.equal(classify([90, 94, 95, 97], 133), 'alert');
+  assert.equal(classify([90, 95, 95, 97], 133), 'warn');
+  assert.equal(classify([90, 96, 98], 120), undefined);
+  assert.equal(classify([30, 30, 30], 42), undefined);
+});
+
 test('相对退化只在升级时提醒，连续三次可比运行稳定后才重新提醒', () => {
   const created = nextStreakState({}, { runId: 1, status: 'alert', regression: 'warn' });
   assert.equal(created.issueAction, 'create');
@@ -360,20 +374,36 @@ test('实跑审计入口：接管已有 Issue，超预算只刷新，退化、�
   const cache = join(dir.path, 'state.json');
   const iso = (seconds: number) => new Date(Date.UTC(2026, 11, 12) + seconds * 1000).toISOString();
   const calls: string[] = [];
-  let report = '旧版告警正文', open = true, wall = 94, failComment = false;
+  const comments: Array<{ body: string; user: { login: string } }> = [];
+  const history = [94, 95, 96, 97, 180, 120, 150, 40];
+  let historyReads = 0;
+  let report = '旧版告警正文', open = true, wall = 94, failComment = false, failPatch = false;
   const server = createServer(async (req, res) => {
     const path = new URL(req.url!, 'http://localhost').pathname.replace('/repos/owner/repo/', '');
     const json = (payload: object) => res.end(JSON.stringify(payload));
     const run = /^actions\/runs\/(\d+)$/.exec(path);
     if (run) return json({ id: Number(run[1]), event: 'push', head_branch: 'main', head_sha: 'a'.repeat(40), run_started_at: iso(0) });
-    if (path.endsWith('/jobs')) return json({ jobs: [{ name: 'test (1)', started_at: iso(1), completed_at: iso(wall), conclusion: 'success' }] });
-    if (path.endsWith('/ci.yml/runs')) return json({ workflow_runs: [95, 96, 97].map((s, id) => ({ id, run_started_at: iso(0), updated_at: iso(s) })) });
-    if (path === 'issues' && req.method === 'GET') return json(open ? [{ number: 155, title: PERF_ISSUE_TITLE, body: report }] : []);
+    const jobs = /^actions\/runs\/(\d+)\/jobs$/.exec(path);
+    if (jobs) {
+      const id = Number(jobs[1]);
+      if (id <= history.length) historyReads++;
+      const name = id === 6 ? 'platform-systemd (port)' : id === 7 ? 'signal-runtime (24.22.1)' : 'test (1)';
+      return json({ jobs: [{ name, started_at: iso(1), completed_at: iso(history[id - 1] ?? wall), conclusion: 'success' }] });
+    }
+    if (path.endsWith('/ci.yml/runs')) return json({ workflow_runs: history.map((s, i) => ({
+      id: i + 1, run_attempt: i === 7 ? 2 : 1, run_started_at: iso(0), updated_at: iso(s + 2),
+    })) });
+    if (path === 'issues' && req.method === 'GET') return json(open ? [{ number: 155, title: PERF_ISSUE_TITLE, body: report, comments: comments.length }] : []);
+    if (path === 'issues/155/comments' && req.method === 'GET') return json(comments);
     let raw = '';
     for await (const chunk of req) raw += chunk;
     const data = JSON.parse(raw || '{}');
     calls.push(`${req.method} ${path}${data.state ? ' ' + data.state : ''}`);
-    if (path === 'issues/155/comments' && failComment) return res.writeHead(503).end();
+    if (path === 'issues/155/comments') {
+      if (failComment) return res.writeHead(503).end();
+      comments.push({ body: data.body, user: { login: 'github-actions[bot]' } });
+    }
+    if (path === 'issues/155' && failPatch) return res.writeHead(503).end();
     if (path === 'issues/155' || path === 'issues') {
       report = data.body;
       open = data.state !== 'closed';
@@ -399,7 +429,10 @@ test('实跑审计入口：接管已有 Issue，超预算只刷新，退化、�
   };
   assert.deepEqual(await audit(10, 94), ['PATCH issues/155']);
   assert.match(report, /\*\*94s\*\*/);
+  assert.match(report, /近主线常规中位数 96s/); // Include the 180s normal run, exclude special jobs and retries.
+  assert.equal(historyReads, 7);
   assert.deepEqual(await audit(11, 120), ['PATCH issues/155']); // Exactly +25% is below the notification threshold.
+  assert.equal(historyReads, 7, 'warm audit must reuse the completed runs');
   failComment = true;
   await assert.rejects(audit(12, 125), /HTTP 503/);
   failComment = false;
@@ -407,7 +440,12 @@ test('实跑审计入口：接管已有 Issue，超预算只刷新，退化、�
   rmSync(cache); // Simulate Actions cache eviction.
   assert.deepEqual(await audit(12, 125), []);
   assert.deepEqual(await audit(13, 126), ['PATCH issues/155']);
-  assert.deepEqual(await audit(14, 140), ['POST issues/155/comments', 'PATCH issues/155', 'POST /feishu']);
+  failPatch = true;
+  await assert.rejects(audit(14, 140), /HTTP 503/);
+  assert.deepEqual(calls, ['POST issues/155/comments', 'PATCH issues/155']);
+  failPatch = false;
+  assert.deepEqual(await audit(14, 140), ['PATCH issues/155', 'POST /feishu']);
+  assert.equal(comments.length, 2);
   for (const id of [15, 16]) assert.deepEqual(await audit(id, 55), ['PATCH issues/155']);
   assert.deepEqual(await audit(17, 55), ['PATCH issues/155 closed', 'POST /feishu']);
   assert.match(report, /连续达标 3 次/);

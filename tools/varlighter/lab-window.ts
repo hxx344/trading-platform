@@ -18,7 +18,8 @@ function accumulator(symbol: string, from: number, to: number, versions: Set<num
     const at = e.observedAt;
     if (at !== e.receivedAt || at !== e.t || !Number.isSafeInteger(e.aDepthAt) || !Number.isSafeInteger(e.bDepthAt)
       || !Number.isSafeInteger(e.aReceivedAt) || !Number.isSafeInteger(e.bReceivedAt)
-      || Math.max(e.aReceivedAt, e.bReceivedAt) !== at || e.aDepthAt! > e.aReceivedAt || e.bDepthAt! > e.bReceivedAt) { gap(); return; }
+      || Math.max(e.aReceivedAt, e.bReceivedAt) !== at || e.aDepthAt! > e.aReceivedAt || e.bDepthAt! > e.bReceivedAt
+      || at - Math.min(e.aDepthAt!, e.bDepthAt!) >= 2000 || Math.abs(e.aDepthAt! - e.bDepthAt!) > 1000) { gap(); return; }
     samples.push(e);
     xyzLatency.push(e.aReceivedAt - e.aDepthAt!);
     ioLatency.push(e.bReceivedAt - e.bDepthAt!);

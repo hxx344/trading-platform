@@ -99,9 +99,7 @@ async function transfer(host: string, storage: string, verifyDirectory: () => vo
   const index = parseIndex(await read(host, '/v1/index'));
   verifyDirectory();
   const retained = !index.truncated && index.files.length ? new Set(index.files) : undefined;
-  const before = hotBytes(storage);
-  const compact = retained && before > HOT_LIMIT / 2 ? archiveSegments(storage, { retained }) : undefined;
-  const initialBytes = compact?.hotBytes ?? before;
+  const initialBytes = hotBytes(storage);
   let received = 0, reused = 0, batchRequests = 0, singleRequests = 0, receivedBytes = 0;
   const end = performance.now() + 240_000;
   const missing: number[] = [];
@@ -169,8 +167,6 @@ async function transfer(host: string, storage: string, verifyDirectory: () => vo
   }
   verifyDirectory();
   const archive = archiveSegments(storage, { retained: index.files.length === received + reused ? retained : undefined });
-  archive.added += compact?.added ?? 0;
-  archive.released += compact?.released ?? 0;
   return { storage, serverAt: index.at, version: index.version, received, reused, truncated: index.truncated,
     telemetry: index.telemetry ?? null, batchRequests, singleRequests, receivedBytes, archive,
     remaining: index.files.length - received - reused, latest: index.files.at(-1) ?? null };

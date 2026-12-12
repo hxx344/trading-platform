@@ -87,6 +87,8 @@ export function exportServer(dir: string, version: number, host: string, peer: s
     } catch { res.writeHead(404).end(); }
   });
   server.maxConnections = 4;
+  // 客户端每次取回独用一条连接，限制同一连接流水线堆积多个未发完的大包。
+  server.maxRequestsPerSocket = 1;
   server.setTimeout(15_000);
   return server;
 }
@@ -128,8 +130,7 @@ export function startCapture(dir: string, version: number, onSampleSealed?: () =
   try {
     stop = startStream(reference, row => spool.write(row), () => process.kill(process.pid, 'SIGTERM'),
       peer ? metrics => { latest = metrics; } : undefined);
-  }
-  catch (err) { spool.close(); throw err; }
+  } catch (err) { spool.close(); throw err; }
   const timer = peer ? setInterval(serve, 30_000) : undefined;
   if (peer) serve();
   return () => {

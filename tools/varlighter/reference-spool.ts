@@ -14,7 +14,7 @@ const digest = (data: Buffer) => createHash('sha256').update(data).digest('hex')
 
 function directory(dir: string) {
   if (!isAbsolute(dir)) throw Error('研究归档须使用绝对路径');
-  const stat = lstatSync(resolve(dir), { throwIfNoEntry: false });
+  const stat = lstatSync(resolve(dir), { bigint: true, throwIfNoEntry: false });
   if (stat && !stat.isDirectory()) throw Error('研究归档须为普通目录');
   return stat;
 }
@@ -41,15 +41,15 @@ export function readSegment(dir: string, name: string) {
   if (!match || match[0] !== name || !directory(dir)) throw new InvalidSegment('分片名称或目录无效');
   const path = join(dir, name);
   // Windows 没有 O_NOFOLLOW。先拒绝链接，打开后核对仍是同一个、没有其他硬链接的普通文件。
-  const before = lstatSync(path, { throwIfNoEntry: false });
-  if (!before?.isFile() || before.nlink !== 1 || before.size > MAX_SEGMENT_BYTES) throw new InvalidSegment('无效分片');
+  const before = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (!before?.isFile() || before.nlink !== 1n || before.size > MAX_SEGMENT_BYTES) throw new InvalidSegment('无效分片');
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size !== before.size || stat.dev !== before.dev || stat.ino !== before.ino) {
+    const stat = fstatSync(fd, { bigint: true });
+    if (!stat.isFile() || stat.nlink !== 1n || stat.size !== before.size || stat.dev !== before.dev || stat.ino !== before.ino) {
       throw new InvalidSegment('分片已变更');
     }
-    const bytes = Buffer.alloc(stat.size);
+    const bytes = Buffer.alloc(Number(stat.size));
     for (let offset = 0; offset < bytes.length;) {
       const n = readSync(fd, bytes, offset, bytes.length - offset, offset);
       if (!n) throw new InvalidSegment('分片读取不完整');
@@ -92,7 +92,9 @@ export function segmentReader(dir: string, current?: () => {
 export function openSpool(dir: string, version: number, onSampleSealed?: () => void) {
   if (!Number.isSafeInteger(version) || version < 1) throw Error('无效的采集版本');
   if (!directory(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const reader = segmentReader(dir, () => ({ files, compressedBytes: used, pendingBytes: bytes, lastSealMs }));
   const files = segments(dir);
+  reader.checkDirectory();
   let used = files.reduce((n, f) => n + f.size, 0);
   let last = files.at(-1);
   let previous = last?.at;
@@ -100,7 +102,6 @@ export function openSpool(dir: string, version: number, onSampleSealed?: () => v
   const lines: Buffer[] = [];
   let gap = last ? 'restart' : '';
   let lastSealMs: number | null = null;
-  const reader = segmentReader(dir, () => ({ files, compressedBytes: used, pendingBytes: bytes, lastSealMs }));
 
   function trim() {
     const cutoff = Date.now() - 48 * 60 * MINUTE;

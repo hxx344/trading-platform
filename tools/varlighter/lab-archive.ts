@@ -16,8 +16,8 @@ type Block = { keys: string[]; columns: unknown[][] };
 type Stored = { name: string; lo: number; hi: number; digest: string; payload: Uint8Array };
 
 function safeFile(path: string) {
-  const stat = lstatSync(path, { throwIfNoEntry: false });
-  if (stat && (!stat.isFile() || stat.nlink !== 1)) throw Error('归档路径须为单链接普通文件');
+  const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (stat && (!stat.isFile() || stat.nlink !== 1n)) throw Error('归档路径须为单链接普通文件');
   return stat;
 }
 
@@ -62,6 +62,17 @@ function open(dir: string, readOnly: boolean, limit = ARCHIVE_LIMIT) {
       }
       db.exec('PRAGMA synchronous = FULL; PRAGMA max_page_count = ' + pages);
     }
+    // 时间范围在排除块之前也须有独立依据。两个窄索引分开查询，任一侧漏片即停止。
+    const schema = db.prepare('PRAGMA user_version').get()?.user_version;
+    if (schema === 0 && !readOnly) {
+      db.exec('BEGIN IMMEDIATE');
+      for (const block of db.prepare('SELECT * FROM blocks').iterate()) unpack(block as Stored);
+      db.exec(`CREATE TABLE spans(name TEXT PRIMARY KEY,lo INTEGER NOT NULL,hi INTEGER NOT NULL) WITHOUT ROWID;
+        CREATE INDEX span_intervals ON spans(hi,lo);
+        INSERT INTO spans SELECT name,lo,hi FROM blocks;
+        PRAGMA user_version=1;
+        COMMIT`);
+    } else if (schema !== 1) throw Error('本地归档版本不兼容，请先重建索引');
     return db;
   } catch (err) { db.close(); throw err; }
 }
@@ -130,21 +141,24 @@ function unpack({ name, lo, hi, payload, digest }: Stored) {
 }
 
 export function hotBytes(dir: string, files = listSegments(dir)) {
-  return files.reduce((n, name) => n + lstatSync(join(dir, name)).size, 0);
+  // 强杀可能遗留旧版和本版 .part。计入限额，不凭名称删除未验证的文件。
+  const parts = readdirSync(dir).filter(s => /^\.[0-9a-f]{32}\.part$/.test(s) || /^\d{13}-[0-9a-f]{16}-[0-9a-f]{64}\.jsonl\.gz\.\d+\.part$/.test(s));
+  return files.concat(parts).reduce((n, name) => n + lstatSync(join(dir, name)).size, 0);
 }
 
 export function archiveSegments(dir: string, options: {
   // 只有完成同步的来源才允许收回热副本。未传该参数时只建索引。
   retained?: ReadonlySet<string>; targetBytes?: number; limitBytes?: number;
 } = {}) {
-  const original = lstatSync(dir);
+  const original = lstatSync(dir, { bigint: true });
   const files = listSegments(dir);
   const db = open(dir, false, options.limitBytes);
   let added = 0, released = 0;
   try {
     const exists = db.prepare('SELECT 1 FROM blocks WHERE name=?');
     const put = db.prepare('INSERT INTO blocks(name,lo,hi,digest,payload) VALUES (?,?,?,?,?)');
-    const get = db.prepare('SELECT * FROM blocks WHERE name=?');
+    const putSpan = db.prepare('INSERT INTO spans(name,lo,hi) VALUES (?,?,?)');
+    const get = db.prepare('SELECT b.* FROM blocks b JOIN spans s USING(name,lo,hi) WHERE b.name=?');
     // 每组独立提交，异常中止只需从未入库的分片继续。
     for (let i = 0; i < files.length; i += 64) {
       db.exec('BEGIN IMMEDIATE');
@@ -152,6 +166,7 @@ export function archiveSegments(dir: string, options: {
         if (exists.get(name)) continue;
         const block = pack(name, raw(dir, name));
         put.run(name, block.lo, block.hi, block.digest, block.payload);
+        putSpan.run(name, block.lo, block.hi);
         added++;
       }
       db.exec('COMMIT');
@@ -162,16 +177,17 @@ export function archiveSegments(dir: string, options: {
     if (options.retained) for (const name of files) {
       if (options.retained.has(name)) continue;
       const block = get.get(name) as Stored;
+      if (!block) throw Error('归档时间索引不一致，已保留原片');
       if (hot <= target && block.hi >= cutoff) continue;
       const path = join(dir, name), before = safeFile(path);
       if (!before || JSON.stringify(unpack(block)) !== JSON.stringify(raw(dir, name))) throw Error('归档回读不一致，已保留原片');
-      const after = safeFile(path), current = lstatSync(dir);
+      const after = safeFile(path), current = lstatSync(dir, { bigint: true });
       if (!current.isDirectory() || original.dev !== current.dev || original.ino !== current.ino
-        || !after || before.dev !== after.dev || before.ino !== after.ino || before.ctimeMs !== after.ctimeMs) {
+        || !after || before.dev !== after.dev || before.ino !== after.ino || before.ctimeNs !== after.ctimeNs) {
         throw Error('热缓存已变动，停止清理');
       }
       unlinkSync(path);
-      hot -= before.size;
+      hot -= Number(before.size);
       released++;
     }
     return { added, released, hotBytes: hot, archiveBytes: lstatSync(join(dir, DB)).size,
@@ -188,8 +204,15 @@ export function readWindow(dir: string, from: number, to: number, consume: (row:
   let rows = 0;
   try {
     db?.exec('BEGIN');
-    const indexed = db?.prepare('SELECT name FROM blocks WHERE hi >= ? AND lo < ? ORDER BY name').all(from, to) ?? [];
+    const indexed = db?.prepare('SELECT name,lo,hi FROM blocks INDEXED BY intervals WHERE hi >= ? AND lo < ?').all(from, to) ?? [];
     const names = new Set(indexed.map(r => String(r.name)));
+    if (db) {
+      const check = db.prepare('SELECT name,lo,hi FROM spans INDEXED BY span_intervals WHERE hi >= ? AND lo < ?').all(from, to);
+      const bounds = new Map(check.map(r => [r.name, r]));
+      if (bounds.size !== indexed.length || indexed.some(r => bounds.get(r.name)?.lo !== r.lo || bounds.get(r.name)?.hi !== r.hi)) {
+        throw Error('归档时间索引不一致，已停止回放');
+      }
+    }
     // 首次同步、旧客户端或未完全提交的批次还可能只有原片。查询冷热重叠区，避免重复回放。
     const known = new Set(db && files.length ? db.prepare('SELECT name FROM blocks WHERE name >= ?').all(files[0]).map(r => String(r.name)) : []);
     for (const name of files) if (!known.has(name)) names.add(name);

@@ -364,7 +364,7 @@ async function injectMockColdWallet(page, { account, nonce, txHash, deployedAddr
   }, { account, nonce, txHash, deployedAddress, runtimeCode, preconnected });
 }
 
-describe('Apyx 一键部署与自动生成热钱包浏览器验收', () => {
+describe('Apyx 一键部署与自动生成热钱包浏览器验收', { concurrency: 2 }, () => {
   let browser;
   before(async () => { browser = await launchBrowser(); });
   after(async () => { await browser?.close(); });

@@ -346,7 +346,7 @@ async function checkApyxLayout(page, label) {
   assert.equal(metrics.overflow, 0, `${label}: 出现横向溢出 ${metrics.overflow}px`);
 }
 
-describe('apyx-vault-binding', () => {
+describe('apyx-vault-binding', { concurrency: 2 }, () => {
   test('同库 Operator 换钥核对角色与回执，丢回包或本机保存失败后可只读恢复绑定', async t => {
     const key = '0x' + '92'.repeat(32);
     const operator = computeAddress(key).toLowerCase();

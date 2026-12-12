@@ -891,7 +891,7 @@ test('多组并发失败路径与边界：pmBaseline 保护与失败回清、sta
   }
 });
 
-test('多组退役：旧组连续耗尽七天分窗的共享预算，下一轮仍会核实健康组并保留旧组保证金基线', async t => {
+for (const changing of [false, true]) test('多组退役：预算用尽后仍核实健康组并保留保证金基线，' + (changing ? '原后继恢复持仓' : '候选组不变'), async t => {
   const s = setup();
   try {
     s.fake.marginMode = 'PORTFOLIO_MARGIN';
@@ -905,9 +905,12 @@ test('多组退役：旧组连续耗尽七天分窗的共享预算，下一轮�
     };
     const slow = symbolOf(98_000, 'P', NEAR_DAY), fast = symbolOf(102_000, 'C', FAR_DAY);
     const first = await open(slow, 'retire-slow-01'), second = await open(fast, 'retire-fast-02');
+    const middle = symbolOf(96_000, 'P', NEAR_DAY);
+    const transient = changing ? await open(middle, 'retire-temp-03') : null;
     const state = s.engine.state();
     state.tasks[first]!.acceptedAt -= 150 * DAY_MS;
     const accepted = state.tasks[second]!.acceptedAt;
+    if (transient) state.tasks[transient]!.acceptedAt = accepted - 5000;
     const baseline = state.pmBaseline;
     assert.ok(baseline);
     s.hooks.skewMs += HOUR_MS;
@@ -943,6 +946,7 @@ test('多组退役：旧组连续耗尽七天分窗的共享预算，下一轮�
     await s.engine.reconcileOnce();
     assert.deepEqual(visited, Array(20).fill(slow));
     assert.equal(state.tasks[second]!.strategyStatus, 'open');
+    if (transient) s.fake.positions.set(middle, { symbol: middle, side: 'Buy', size: 0.1 });
     visited.length = 0;
     positionsRead = 0;
     await s.engine.reconcileOnce();

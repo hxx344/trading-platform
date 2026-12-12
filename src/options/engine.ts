@@ -780,7 +780,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   }
 
   // A timed-out pass gives the next group first use of the full budget. Never carry partial history across passes.
-  let nextRetirementGroup: string | undefined;
+  let retirementCursor: { acceptedAt: number; groupId: string } | undefined;
 
   /**
    * A tracked leg the account no longer holds is retired only on closing evidence: the venue's closed-position history
@@ -794,9 +794,14 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       const absent = Object.entries(state.trackedGroups[groupId] ?? {}).filter(([key]) => !present.has(key));
       if (absent.length) absentByGroup.push({ groupId, absent });
     }
-    const start = absentByGroup.findIndex(item => item.groupId === nextRetirementGroup);
-    nextRetirementGroup = undefined;
+    // The next group can have recovered its position since the timed-out scan. Seek by the same order as trackedGroupIds.
+    const cursor = retirementCursor;
+    retirementCursor = undefined;
     if (!absentByGroup.length) return;
+    const start = cursor ? absentByGroup.findIndex(({ groupId }) => {
+      const at = state.tasks[groupId]?.acceptedAt ?? 0;
+      return at > cursor.acceptedAt || (at === cursor.acceptedAt && groupId > cursor.groupId);
+    }) : 0;
     if (start > 0) absentByGroup.push(...absentByGroup.splice(0, start));
 
     const CLOCK_SKEW_SLACK_MS = 60_000;
@@ -890,7 +895,8 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         } catch (error) {
           groupErrors.push(`组合 ${groupId} 核对 ${symbol} 平仓历史失败：${describe(error)}`);
           if (signal.aborted) {
-            nextRetirementGroup = absentByGroup[1]?.groupId;
+            const first = absentByGroup[0]!.groupId;
+            retirementCursor = { groupId: first, acceptedAt: state.tasks[first]?.acceptedAt ?? 0 };
             aborted = true;
             break;
           }

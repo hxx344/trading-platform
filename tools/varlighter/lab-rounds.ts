@@ -4,12 +4,13 @@ import { lstatSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { syncLock } from './lab-archive.ts';
+import { LAB_SYMBOLS } from './reference-capture.ts';
 
 type Owner = { owner: string; automationId: string };
 type Pending = { ticket: string; successor?: string; automationId?: string };
 type Rotation = Owner & {
   generation: number; limit: number; completed: number; lastTo: number; ids: string[];
-  running: string | null; pending: Pending | null; previous: Owner;
+  running: string | null; pending: Pending | null; retired: Owner[];
 };
 
 const lockName = createHash('sha256').update('xyz-io-lab/rotation').digest('hex');
@@ -19,19 +20,37 @@ const positive = (n: number) => Number.isSafeInteger(n) && n > 0;
 
 function validate(s: Rotation) {
   const p = s.pending;
-  if (!uuid(s.owner) || !uuid(s.automationId) || !positive(s.generation) || !positive(s.lastTo)
+  if (!Array.isArray(s.retired)) throw Error('缺少交接历史');
+  const owners = new Set<string>(), tasks = new Set<string>();
+  for (const { owner, automationId } of [...s.retired, s]) {
+    if (!uuid(owner) || !uuid(automationId) || owners.has(owner) || tasks.has(automationId)) throw Error('会话或心跳已使用');
+    owners.add(owner);
+    tasks.add(automationId);
+  }
+  if (!positive(s.generation) || s.generation !== s.retired.length || !positive(s.lastTo) || s.lastTo >= 1e13
     || !positive(s.limit) || !Array.isArray(s.ids) || s.ids.length !== s.completed || s.completed > s.limit
     || s.ids.some(id => !id || typeof id !== 'string') || new Set(s.ids).size !== s.completed
     || (s.running !== null && !uuid(s.running)) || (p !== null) !== (s.completed === s.limit)
-    || (p !== null && (s.running || !uuid(p.ticket) || (p.successor !== undefined && (!uuid(p.successor) || p.successor === s.owner))
-      || (p.automationId !== undefined && (!p.successor || !uuid(p.automationId) || p.automationId === s.automationId))))) {
+    || (p !== null && (s.running || !uuid(p.ticket) || (p.successor !== undefined && (!uuid(p.successor) || owners.has(p.successor)))
+      || (p.automationId !== undefined && (!p.successor || !uuid(p.automationId) || tasks.has(p.automationId)))))) {
     throw Error('轮次记录异常，保留原文件');
   }
 }
 
+function ledger(dir: string) {
+  return readFileSync(join(dir, 'experiments.jsonl'), 'utf8').split('\n').flatMap((line, i) => {
+    if (!line.trim()) return [];
+    try {
+      const row = JSON.parse(line);
+      if (row && typeof row === 'object' && !Array.isArray(row)) return [row];
+    } catch { /* 保留原件，报告行号 */ }
+    throw Error('experiments.jsonl 第 ' + (i + 1) + ' 行损坏，请先备份并按对应明细修复');
+  });
+}
+
 function credit(dir: string, s: Rotation) {
   // 每轮只认领一条已有明细的完成记录。重试不能重新使用实验编号、明细文件或时间窗口。
-  const rows = readFileSync(join(dir, 'experiments.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
+  const rows = ledger(dir);
   const matching = rows.filter(row => row.run === s.running);
   const row = matching[0];
   if (matching.length !== 1 || row.owner !== s.owner || row.generation !== s.generation || row.source !== 'server'
@@ -46,8 +65,17 @@ function credit(dir: string, s: Rotation) {
   const stat = lstatSync(path);
   if (!stat.isFile() || stat.nlink !== 1 || stat.size > 8 * 1024 * 1024) throw Error('实验明细文件异常');
   const details = JSON.parse(readFileSync(path, 'utf8'));
-  if (['run', 'from', 'to', 'version', 'samples'].some(k => details[k] !== row[k])
-    || !details.result || typeof details.result !== 'object' || !Object.keys(details.result).length) {
+  const receipt = details?.progress?.readback;
+  const sealed = details?.scan?.latestSealedAt;
+  const pairs = details?.replay?.display?.pairs;
+  // 以服务器实际回读的完成态和封口时间为准。客户端时间只用于拒绝未来值。
+  const keys = ['id', 'file', 'owner', 'generation', 'source', 'status', 'run', 'from', 'to', 'version', 'samples', 'conclusion'];
+  if (!details || keys.some(k => details[k] !== row[k]) || receipt?.stage !== 'done' || receipt.pairsIdentical !== true
+    || receipt.version !== row.version || receipt.from !== row.from || receipt.to !== row.to
+    || !positive(receipt.at) || !positive(sealed) || row.to > sealed || sealed > receipt.at || receipt.at > Date.now()
+    || !Array.isArray(pairs) || pairs.length !== LAB_SYMBOLS.length
+    || LAB_SYMBOLS.some((symbol, i) => pairs[i]?.symbol !== symbol || !Number.isSafeInteger(pairs[i].samples) || pairs[i].samples < 0)
+    || pairs.reduce((total, p) => total + p.samples, 0) !== row.samples) {
     throw Error('实验明细与完成记录不符');
   }
   s.ids.push(row.id);
@@ -61,6 +89,7 @@ function change(dir: string, s: Rotation, actor: string, [op, token, id]: string
   const owner = actor === s.owner;
   if (op === 'begin') {
     if (!owner || token !== s.automationId || s.pending || s.running) throw Error('未接任、正在交接或已有在途实验');
+    ledger(dir); // 中断的尾行须先恢复，不能在残行后继续追加。
     s.running = randomUUID();
   } else if (op === 'finish' || op === 'abort') {
     if (!owner || !s.running || s.running !== token) throw Error('没有对应的在途实验');
@@ -75,7 +104,7 @@ function change(dir: string, s: Rotation, actor: string, [op, token, id]: string
       && (!p.automationId || p.automationId === id)) {
       p.automationId = id;
     } else if (op === 'accept' && actor === p.successor && p.automationId && id === p.automationId) {
-      s.previous = { owner: s.owner, automationId: s.automationId };
+      s.retired.push({ owner: s.owner, automationId: s.automationId });
       s.owner = actor;
       s.automationId = id;
       s.generation++;

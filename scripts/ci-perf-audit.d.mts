@@ -74,6 +74,7 @@ export interface StreakState {
   issueOpen?: boolean;
   regressionLevel?: number;
   stableRuns?: number;
+  commentCount?: number;
 }
 
 export const DEFAULT_BUDGETS: Readonly<CiPerfBudgets>;

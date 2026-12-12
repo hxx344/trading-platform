@@ -379,7 +379,8 @@ test('实跑审计入口：接管已有 Issue，超预算只刷新，退化、�
   let historyReads = 0;
   let report = '旧版告警正文', open = true, wall = 94, failComment = false, failPatch = false;
   const server = createServer(async (req, res) => {
-    const path = new URL(req.url!, 'http://localhost').pathname.replace('/repos/owner/repo/', '');
+    const url = new URL(req.url!, 'http://localhost');
+    const path = url.pathname.replace('/repos/owner/repo/', '');
     const json = (payload: object) => res.end(JSON.stringify(payload));
     const run = /^actions\/runs\/(\d+)$/.exec(path);
     if (run) return json({ id: Number(run[1]), event: 'push', head_branch: 'main', head_sha: 'a'.repeat(40), run_started_at: iso(0) });
@@ -390,9 +391,14 @@ test('实跑审计入口：接管已有 Issue，超预算只刷新，退化、�
       const name = id === 6 ? 'platform-systemd (port)' : id === 7 ? 'signal-runtime (24.22.1)' : 'test (1)';
       return json({ jobs: [{ name, started_at: iso(1), completed_at: iso(history[id - 1] ?? wall), conclusion: 'success' }] });
     }
-    if (path.endsWith('/ci.yml/runs')) return json({ workflow_runs: history.map((s, i) => ({
-      id: i + 1, run_attempt: i === 7 ? 2 : 1, run_started_at: iso(0), updated_at: iso(s + 2),
-    })) });
+    if (path.endsWith('/ci.yml/runs')) {
+      const runs = history.map((s, i) => ({
+        id: i + 1, run_attempt: i === 7 ? 2 : 1, run_started_at: iso(0), updated_at: iso(s + 2),
+      })).reverse();
+      // Qualification can be sparse. The current run may also be followed by many newer pushes.
+      const newer = Array.from({ length: 30 }, (_, i) => ({ id: 100 - i }));
+      return json({ workflow_runs: [...newer, ...runs].slice(0, Number(url.searchParams.get('per_page'))) });
+    }
     if (path === 'issues' && req.method === 'GET') return json(open ? [{ number: 155, title: PERF_ISSUE_TITLE, body: report, comments: comments.length }] : []);
     if (path === 'issues/155/comments' && req.method === 'GET') return json(comments);
     let raw = '';
@@ -451,4 +457,11 @@ test('实跑审计入口：接管已有 Issue，超预算只刷新，退化、�
   assert.match(report, /连续达标 3 次/);
   assert.deepEqual(await audit(18, 55), []);
   assert.deepEqual(await audit(19, 94), ['POST labels', 'POST issues', 'POST /feishu']);
+  comments.length = 0; // New incident, new comment history.
+  failPatch = true;
+  await assert.rejects(audit(20, 140), /HTTP 503/);
+  failPatch = false;
+  assert.deepEqual(await audit(21, 94), ['PATCH issues/155']);
+  assert.deepEqual(await audit(22, 140), ['PATCH issues/155']);
+  assert.equal(comments.length, 1, '一次稳定运行不能抹掉已经发出但尚未写回的退化提醒');
 });

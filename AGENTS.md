@@ -57,6 +57,7 @@
 | AI 每日汇报（复用无头 `agy`、独立飞书日报机器人、资产净值日变动与飞书卡片） | [docs/daily-report.md](docs/daily-report.md) |
 | 副服务器巡检（main-watch）、心跳推送、`install-watch.sh` | [docs/watch.md](docs/watch.md) |
 | 崩溃兜底、依赖巡检与运维告警、服务器状态 `/api/host`、读索引 | [docs/observability.md](docs/observability.md) |
+| CrowdSec 拦截统计、只读采集单元与 `GET /api/crowdsec` | [docs/crowdsec.md](docs/crowdsec.md) |
 | 真实账户上已核实与待实测的事项 | [docs/live-results.md](docs/live-results.md)、[docs/plan.md](docs/plan.md) 第 6 节 |
 | 新模块的启用与数据迁移（一律做进设置页「从工作台导入」面板及其命令行，不要求用户手改 `config.json`） | [docs/module-import.md](docs/module-import.md) |
 | 设置页「模块开关」（开启、关闭已配置的模块，`disabledModules`，正忙时拒绝关闭） | [docs/module-switch.md](docs/module-switch.md) |

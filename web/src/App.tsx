@@ -1,4 +1,4 @@
-import { Activity, ArrowLeftRight, BellRing, CalendarClock, Coins, Compass, Cpu, ChevronRight, Crosshair, FileText, KeyRound, Landmark, Layers, Link2, Menu, Newspaper, PanelLeftClose, PanelLeftOpen, Percent, RefreshCw, Scale, ScrollText, Server, Settings2, Sigma, SlidersHorizontal, Wallet, Waves, Zap, type LucideIcon } from 'lucide-react';
+import { Activity, ArrowLeftRight, BellRing, CalendarClock, Coins, Compass, Cpu, ChevronRight, Crosshair, FileText, KeyRound, Landmark, Layers, Link2, Menu, Newspaper, PanelLeftClose, PanelLeftOpen, Percent, RefreshCw, Scale, ScrollText, Server, Settings2, ShieldCheck, Sigma, SlidersHorizontal, Wallet, Waves, Zap, type LucideIcon } from 'lucide-react';
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { shellMarkets, type MarketScope, type MonitorScopes, type ShellView } from '../../src/shell-view.ts';
 import { AppDialogHost } from './AppDialog.tsx';
@@ -49,6 +49,7 @@ const ChainArbPage = lazy(() => import('./ChainArbPage.tsx').then(m => ({ defaul
 const ApyxPage = lazy(() => import('./ApyxPage.tsx').then(m => ({ default: memo(m.ApyxPage) })));
 const CapYtPage = lazy(() => import('./CapYtPage.tsx').then(m => ({ default: memo(m.CapYtPage) })));
 const OptionsPage = lazy(() => import('./OptionsPage.tsx').then(m => ({ default: m.OptionsPage })));
+const CrowdSecPage = lazy(() => import('./CrowdSecPage.tsx').then(m => ({ default: memo(m.CrowdSecPage) })));
 const LogsPage = lazy(() => import('./LogsPage.tsx').then(m => ({ default: memo(m.LogsPage) })));
 const FeishuAlertsPage = lazy(() => import('./FeishuAlertsPage.tsx').then(m => ({ default: memo(m.FeishuAlertsPage) })));
 const SettingsPage = lazy(() => import('./SettingsPage.tsx').then(m => ({ default: memo(m.SettingsPage) })));
@@ -74,8 +75,8 @@ const RETAINED_MODULES = [
   { key: 'tokenRegime', disabledMessage: '本服务未启用币种阶段研判模块', invalidate: invalidateTokenRegimeDisplay },
 ] as const;
 
-const ALWAYS: readonly NavEntry[] = ['daily-report', 'native-accounts', 'chain-arb', 'status', 'logs', 'feishu-alerts', 'settings'];
-const ICONS: Record<NavEntry, LucideIcon> = { 'native-spread': ArrowLeftRight, 'native-accounts': KeyRound, asset: Wallet, positions: Layers, 'daily-report': FileText, monitor: Activity, news: Newspaper, 'var-screener': SlidersHorizontal, 'token-regime': Compass, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, varlighter: Waves, 'cex-wick': Crosshair, 'exdiv-arb': CalendarClock, fundingbook: Percent, options: Sigma, mev: Zap, 'chain-arb': Link2, apyx: Landmark, 'cap-yt': Coins, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, settings: Settings2 };
+const ALWAYS: readonly NavEntry[] = ['daily-report', 'native-accounts', 'chain-arb', 'status', 'logs', 'crowdsec', 'feishu-alerts', 'settings'];
+const ICONS: Record<NavEntry, LucideIcon> = { 'native-spread': ArrowLeftRight, 'native-accounts': KeyRound, asset: Wallet, positions: Layers, 'daily-report': FileText, monitor: Activity, news: Newspaper, 'var-screener': SlidersHorizontal, 'token-regime': Compass, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, varlighter: Waves, 'cex-wick': Crosshair, 'exdiv-arb': CalendarClock, fundingbook: Percent, options: Sigma, mev: Zap, 'chain-arb': Link2, apyx: Landmark, 'cap-yt': Coins, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, crowdsec: ShieldCheck, settings: Settings2 };
 /** Below this width the side navigation is a drawer (the workbench's 760px breakpoint, shell.css). */
 const DRAWER_QUERY = '(max-width: 760px)';
 
@@ -196,7 +197,7 @@ export function App() {
   const changed = useCallback(() => { void refresh(); }, [refresh]);
   const stale = isStale(shell);
   const failed = status === 'error' || status === 'offline';
-  const aster = ['daily-report', 'status', 'logs', 'feishu-alerts', 'settings', 'news', 'var-screener', 'token-regime', 'apyx', 'cap-yt'].includes(route.page);
+  const aster = ['daily-report', 'status', 'logs', 'crowdsec', 'feishu-alerts', 'settings', 'news', 'var-screener', 'token-regime', 'apyx', 'cap-yt'].includes(route.page);
   const serviceTone = failed || state?.retired ? 'danger' : stale ? 'amber' : state ? 'mint' : '';
   const serviceLabel = status === 'offline' ? '网络离线' : status === 'error' ? '连接异常' : state?.retired ? '已失去写入权' : stale ? (status === 'paused' ? '已暂停' : '数据陈旧') : state ? '服务正常' : '连接中';
 
@@ -204,6 +205,7 @@ export function App() {
     switch (route.page) {
       case 'settings': return <SettingsPage onChanged={changed} onExpired={onExpired} />;
       case 'daily-report': return <DailyReportPage onExpired={onExpired} />;
+      case 'crowdsec': return <CrowdSecPage onExpired={onExpired} />;
       case 'logs': return <LogsPage onExpired={onExpired} />;
       case 'feishu-alerts': return <FeishuAlertsPage onExpired={onExpired} />;
       case 'news': return <NewsPage onExpired={onExpired} />;

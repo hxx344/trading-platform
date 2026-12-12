@@ -1,0 +1,10 @@
+[Unit]
+Description=每分钟更新本机拦截统计
+
+[Timer]
+OnActiveSec=2s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

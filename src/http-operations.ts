@@ -2,6 +2,7 @@ import { exactKeys } from './contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest } from './module-routes.ts';
 
 export interface OperationsViews {
+  crowdsec?(): Promise<import('./service/crowdsec.ts').CrowdSecView>;
   logs?(filter: 'all' | 'problems', before: number | null, limit: number): unknown;
   summary?: { setInterval(minutes: number): unknown; sendNow(): unknown };
   feishuAlerts?: { view(): unknown; save(body: unknown): unknown };
@@ -65,6 +66,10 @@ export function operationsHttp(views: OperationsViews | undefined): ModuleHttp {
     routes: [
       { method: 'GET', path: '/api/logs', handle: logs('all') },
       { method: 'GET', path: '/api/logs/problems', handle: logs('problems') },
+      { method: 'GET', path: '/api/crowdsec', async handle({ access }) {
+        if (access !== 'session') return { status: 403, body: { code: 'read_only', message: '拦截统计仅向登录页面开放' } };
+        return views?.crowdsec ? ok(await views.crowdsec()) : missing('本服务没有拦截统计');
+      } },
       { method: 'GET', path: '/api/dependencies/history', handle: dependencyHistory },
       { method: 'GET', path: '/api/update/rollback-preview', timeoutMs: 15_000, handle: rollbackPreview },
       { method: 'GET', path: '/api/feishu-alerts', handle: () =>

@@ -30,8 +30,8 @@ dex=trading-platform-dex
 dex_socket=/run/trading-platform-dex/dex.sock
 dex_state=/var/lib/trading-platform-dex
 dex_conf=/etc/trading-platform-dex
-units=("$service.service" "$control.service" "$market.service" "$dex.service" "$service-import.path" "$service-import.service" "$service-update.path" "$service-update.service")
-for path in "$app" "$conf" "$data" "$handoff" "$updates" /run/trading-platform /run/trading-platform-market /run/trading-platform-dex "$market_state" "$dex_state" "$dex_conf" "$unitdir/$service.service.d" "$unitdir/$service-update.service.d" "$unitdir/$market.service.d" "$unitdir/$dex.service.d" "${units[@]/#/$unitdir/}"; do
+units=("$service-crowdsec.service" "$service-crowdsec.timer" "$service.service" "$control.service" "$market.service" "$dex.service" "$service-import.path" "$service-import.service" "$service-update.path" "$service-update.service")
+for path in /var/lib/crowdsec /run/trading-platform-crowdsec "$app" "$conf" "$data" "$handoff" "$updates" /run/trading-platform /run/trading-platform-market /run/trading-platform-dex "$market_state" "$dex_state" "$dex_conf" "$unitdir/$service.service.d" "$unitdir/$service-update.service.d" "$unitdir/$market.service.d" "$unitdir/$dex.service.d" "${units[@]/#/$unitdir/}"; do
   [[ ! -e "$path" && ! -L "$path" ]] || { echo "Fixture target already exists: $path" >&2; exit 1; }
 done
 for account in "$service" "$control" "$service-ipc" "$market" "$market-ipc" "$dex" "$dex-ipc" "$extra_user"; do
@@ -78,6 +78,11 @@ for (const [dir, files] of [[process.argv[2], ['update-request.json', 'update-re
 JS
   fi
   systemctl disable --now "$service-update.path" "$service-import.path" "$control" "$market" "$dex" "$service" >/dev/null 2>&1 || true
+  if [[ -e "$unitdir/$service-crowdsec.timer" ]]; then
+    systemctl disable --now "$service-crowdsec.timer" >/dev/null 2>&1 || true
+    systemctl stop "$service-crowdsec.service" || true
+  fi
+  if [[ -f "$fixture/created-crowdsec" ]]; then rm -rf /var/lib/crowdsec /run/trading-platform-crowdsec; fi
   rm -f "${units[@]/#/$unitdir/}"
   systemctl daemon-reload || true
   for account in "$extra_user" "$dex" "$market" "$control" "$service"; do userdel "$account" >/dev/null 2>&1 || true; done
@@ -956,11 +961,54 @@ if install_release 12; then echo 'Broken config check accepted' >&2; exit 1; fi
 grep -q '模拟配置预检失败' "$fixture/out"
 [[ $(pid "$service") == "$legacy_pid" && $(readlink "$app/current") == "$legacy_dir" && $(cat "$app/.deployment/current") == "$legacy_dir" ]]
 assert_page v0.63.0
+# Default CrowdSec layout, no real firewall or external services. Existing servers without
+# a database must not have a timer. Re-running the installer should discover a later install.
+[[ ! -f "$unitdir/$service-crowdsec.timer" ]]
+mkdir -m 700 /var/lib/crowdsec
+touch "$fixture/created-crowdsec"
+mkdir /var/lib/crowdsec/data
+node --input-type=module <<'JS'
+import { DatabaseSync } from 'node:sqlite';
+const db = new DatabaseSync('/var/lib/crowdsec/data/crowdsec.db');
+db.exec(`CREATE TABLE bouncers(id INTEGER, name TEXT, type TEXT, revoked INTEGER, last_pull TEXT);
+ INSERT INTO bouncers VALUES (1,'fixture-private','crowdsec-firewall-bouncer',0,datetime('now'));
+ CREATE TABLE metrics(generated_by TEXT, generated_type TEXT, received_at TEXT, payload TEXT);
+ CREATE TABLE alerts(scenario TEXT, simulated INTEGER, created_at TEXT);`);
+db.prepare("INSERT INTO metrics VALUES ('fixture-private','RC',datetime('now'),?)").run(JSON.stringify({
+  metrics: [{ meta: { utc_now_timestamp: Math.floor(Date.now()/1000) },
+    items: [{ name:'dropped', unit:'packet', value:42, labels:{origin:'crowdsec',ip_type:'ipv4'} }] }]
+}));
+db.close();
+JS
 install_release 8
 login
 assert_page v99.1.8
+systemctl is-active --quiet "$service-crowdsec.timer"
+systemctl start "$service-crowdsec.service" || { journalctl -u "$service-crowdsec.service" --no-pager -n 20; exit 1; }
+snapshot=/run/trading-platform-crowdsec/stats.json
+[[ $(stat -c '%U:%G %a' "$snapshot") == "root:$service 640" ]]
+if runuser -u "$service" -- test -w "$snapshot" || runuser -u "$service" -- test -r /var/lib/crowdsec/data/crowdsec.db ||
+   runuser -u "$control" -- test -r "$snapshot"; then echo 'CrowdSec isolation failure' >&2; exit 1; fi
+body=$(curl --noproxy '*' -fsS --max-time 3 -b "$fixture/cookie" "$(url /api/crowdsec)")
+[[ "$body" == *'"packets":42'* && "$body" != *fixture-private* ]]
+# Reject a linked source, retain the good sample, and report a failed first read without leaking details.
+systemctl stop "$service-crowdsec.timer"
+db_path=/var/lib/crowdsec/data/crowdsec.db
+mv "$db_path" "$db_path.saved"
+ln -s "$db_path.saved" "$db_path"
+if systemctl start "$service-crowdsec.service"; then echo 'Accepted linked CrowdSec database' >&2; exit 1; fi
+grep -Fq '"packets":42' "$snapshot"
+mv "$snapshot" "$fixture/crowdsec-snapshot"
+if systemctl start "$service-crowdsec.service"; then exit 1; fi
+body=$(curl --noproxy '*' -fsS --max-time 3 -b "$fixture/cookie" "$(url /api/crowdsec)")
+[[ "$body" == *'"state":"error"'* && "$body" == *'"snapshot":null'* ]]
+mv -Tf "$db_path.saved" "$db_path"
+systemctl reset-failed "$service-crowdsec.service"
+systemctl start "$service-crowdsec.service"
+grep -Fq '"packets":42' "$snapshot"
 echo 'Roll back to the last two-process release and upgrade to the independent market again'
 bash "$root/deploy/install.sh" --package "$previous" >"$fixture/out" 2>&1
+[[ ! -e "$unitdir/$service-crowdsec.timer" && ! -e "$unitdir/$service-crowdsec.service" && ! -e "$snapshot" ]]
 login
 assert_page v0.66.0
 assert_market_absent

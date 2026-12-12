@@ -1904,6 +1904,38 @@ if ((keep_unconfigured)); then
   fi
   fail 'DEX 场所账户变更失败，已保留原部署并恢复原账户状态'
 fi
+# Optional observer, independent of activation and of the privileged request channels.
+# Point at current like the import helper, so even an old installer cannot run a stale collector.
+reconcile_crowdsec() {
+  [[ "$TEST_MODE" != 1 ]] || return 0
+  local target=$1 observer="$SERVICE-crowdsec" unit modified=0
+  if [[ ! -f /var/lib/crowdsec/data/crowdsec.db || ! -f "$target/src/service/crowdsec-collector.ts" ]]; then
+    if [[ -e "$UNIT_DIR/$observer.timer" || -e "$UNIT_DIR/$observer.service" ]]; then
+      if [[ -e "$UNIT_DIR/$observer.timer" ]]; then steady systemctl disable --now --quiet "$observer.timer" || return 1; fi
+      if [[ -e "$UNIT_DIR/$observer.service" ]]; then
+        steady systemctl stop "$observer.service" || return 1
+        steady systemctl clean --what=runtime "$observer.service" || return 1
+      fi
+      rm -f -- "$UNIT_DIR/$observer.timer" "$UNIT_DIR/$observer.service" || return 1
+      steady systemctl daemon-reload || return 1
+      changes+=('已撤下拦截统计采集')
+    else skipped+=('拦截统计（未检测到默认库或版本不支持）'); fi
+    return 0
+  fi
+  for unit in "$observer.service" "$observer.timer"; do
+    render_to "$target/deploy/$unit" "$work_dir/$unit" || return 1
+    if ! cmp -s "$work_dir/$unit" "$UNIT_DIR/$unit" || [[ -L "$UNIT_DIR/$unit" || $(stat -c '%u %a %h' "$UNIT_DIR/$unit") != '0 644 1' ]]; then
+      put_file "$work_dir/$unit" "$UNIT_DIR/$unit" 644 || return 1
+      modified=1
+    elif [[ $(systemctl show -p NeedDaemonReload --value "$unit") == yes ]]; then modified=1; fi
+  done
+  if ((modified)); then steady systemctl daemon-reload || return 1; fi
+  enable_service "$observer.timer" || return 1
+  if ((modified)) || ! systemctl is-active --quiet "$observer.timer"; then
+    steady systemctl restart "$observer.timer" || return 1
+    changes+=('CrowdSec 拦截统计定时采集')
+  else skipped+=('拦截统计采集（运行正常）'); fi
+}
 activate_candidate() {
   resume_password_writer=0 # activate and its fallback now own recovery
   apply_dex_keys && activate "$candidate" "$STATE" || return 1
@@ -1937,6 +1969,7 @@ else
     if prepare_record "$previous_dir" "$STATE" "$fallback" "$DEX_KEYS_FILE" && activate "$fallback" "$candidate"; then
       finish_password_revocation
       save_record "$fallback" || fail '已切回上一版，但无法保存部署状态。'
+      reconcile_crowdsec "$previous_dir" || log '拦截统计单元恢复失败，请重跑安装器'
       if [[ "$TEST_MODE" != 1 ]]; then ensure_import_path "$previous_dir"; fi
       fail "新版本 $new_version 启动失败，已回退到 $previous_version 并确认运行正常；请按上面的日志处理"
     fi
@@ -1952,6 +1985,7 @@ else
   fail '服务启动失败，尚无可运行的上一版；请按上面的日志检查配置后重新执行本脚本'
 fi
 if [[ "$TEST_MODE" != 1 || ${TP_TEST_ARM:-0} == 1 ]]; then ensure_import_path "$release_dir"; fi
+reconcile_crowdsec "$release_dir" || log '拦截统计单元更新失败，交易服务不受影响，请重跑安装器'
 trap 'exit 130' INT TERM HUP
 trap - PIPE
 if ((interrupted)); then log '已收到停止信号；服务已正常运行，安装已完成。'; fi

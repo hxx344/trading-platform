@@ -13,7 +13,7 @@ export const workspaceLabels: Record<WorkspaceId, string> = {
   options: '期权', onchain: '链上', research: '研究室', system: '系统',
 };
 
-export type NavEntry = 'native-spread' | 'native-accounts' | 'asset' | 'positions' | 'daily-report' | 'monitor' | 'news' | 'var-screener' | 'token-regime' | 'oil' | 'hynix' | 'goldoil' | 'varlighter' | 'cex-wick' | 'exdiv-arb' | 'fundingbook' | 'mev' | 'chain-arb' | 'apyx' | 'cap-yt' | 'options' | 'status' | 'logs' | 'feishu-alerts' | 'settings';
+export type NavEntry = 'native-spread' | 'native-accounts' | 'asset' | 'positions' | 'daily-report' | 'monitor' | 'news' | 'var-screener' | 'token-regime' | 'oil' | 'hynix' | 'goldoil' | 'varlighter' | 'cex-wick' | 'exdiv-arb' | 'fundingbook' | 'mev' | 'chain-arb' | 'apyx' | 'cap-yt' | 'options' | 'status' | 'logs' | 'crowdsec' | 'feishu-alerts' | 'settings';
 
 /** Every entry of the side navigation, in its order inside the workspace. A new page is registered here. */
 export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string; href: string }> = {
@@ -54,6 +54,7 @@ export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string
   'cap-yt': { workspace: 'onchain', text: 'Cap YT', href: '#/cap-yt' },
   status: { workspace: 'system', text: '运行状态', href: '#/status' },
   logs: { workspace: 'system', text: '日志', href: '#/logs' },
+  crowdsec: { workspace: 'system', text: '拦截统计', href: '#/crowdsec' },
   // 飞书告警（docs/feishu-alerts.md）：没有单独设置的飞书通知按类别开关；总是显示。
   'feishu-alerts': { workspace: 'system', text: '飞书告警', href: '#/feishu-alerts' },
   settings: { workspace: 'system', text: '设置', href: '#/settings' },

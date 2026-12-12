@@ -1,0 +1,39 @@
+# Reads CrowdSec's root-owned SQLite database. No requests or environment from the platform.
+[Unit]
+Description=统一交易平台 CrowdSec 拦截统计快照
+ConditionPathExists=@APP_DIR@/current/src/service/crowdsec-collector.ts
+ConditionPathExists=/var/lib/crowdsec/data/crowdsec.db
+
+[Service]
+Type=oneshot
+User=root
+Group=trading-platform
+UMask=0027
+RuntimeDirectory=trading-platform-crowdsec
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+ExecStart=@NODE@ @APP_DIR@/current/src/service/crowdsec-collector.ts
+TimeoutStartSec=12s
+TimeoutStopSec=3s
+MemoryMax=160M
+Nice=15
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectProc=invisible
+InaccessiblePaths=-@CONF_DIR@ -@DATA_DIR@ -@DEX_CONF_DIR@ -@IMPORT_DIR@ -@UPDATE_DIR@ -/run/trading-platform -/run/trading-platform-dex -/run/trading-platform-market -/etc/crowdsec
+InaccessiblePaths=-/var/lib/trading-platform-market -/var/lib/trading-platform-dex
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=

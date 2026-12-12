@@ -74,6 +74,8 @@
 
 现有运行单元与目录见下文。新增策略和模块的目标边界、实施顺序与回退条件见[平台架构重构方案](architecture-refactor.md)。
 
+[拦截统计](crowdsec.md)随系统组提供。独立定时器在存在 CrowdSec 本机默认库时采集防火墙汇总，交易执行服务仅按需读取快照。
+
 ```
 trading-platform/
   src/            执行器核心（来自 platform/executor）：存储、租约、两腿任务、HTTP；

@@ -27,7 +27,7 @@ cp -R "$root/src" "$root/package.json" "$root/README.md" "$pkg/"
 # downgrading from v0.206.0 to v0.205.0); the other scripts are development tools and stay out of the package.
 cp "$root/scripts/variational-balance.py" "$root/scripts/variational-request.py" "$root/scripts/import-workbook.py" "$root/scripts/apyx-rollback-config.ts" "$pkg/scripts/"
 cp -R "$root/web/dist" "$pkg/web/"
-cp "$root/deploy/trading-platform.service" "$root/deploy/trading-platform-control.service" "$root/deploy/trading-platform-market.service" "$root/deploy/trading-platform-dex.service" "$root/deploy/trading-platform-mev-worker.service" "$root/deploy/trading-platform-import.service" "$root/deploy/trading-platform-import.path" "$root/deploy/trading-platform-update.service" "$root/deploy/trading-platform-update.path" "$root/deploy/config.example.json" "$root/deploy/secrets.example.json" "$pkg/deploy/"
+cp "$root/deploy/trading-platform-crowdsec.service" "$root/deploy/trading-platform-crowdsec.timer" "$root/deploy/trading-platform.service" "$root/deploy/trading-platform-control.service" "$root/deploy/trading-platform-market.service" "$root/deploy/trading-platform-dex.service" "$root/deploy/trading-platform-mev-worker.service" "$root/deploy/trading-platform-import.service" "$root/deploy/trading-platform-import.path" "$root/deploy/trading-platform-update.service" "$root/deploy/trading-platform-update.path" "$root/deploy/config.example.json" "$root/deploy/secrets.example.json" "$pkg/deploy/"
 printf 'v%s %s\n' "$version" "$commit" >"$pkg/VERSION"
 node "$root/deploy/component-digests.mjs" "$pkg"
 tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner --mode='u+rwX,go+rX,go-w' -C "$stage" -cf - trading-platform \

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { TradeRequestRejectionCode } from '../trade-request.ts';
 import { applyExemption, BINANCE_VERIFIED_EXEMPT_ETFS, buildSeedEvents } from './calendar.ts';
 import type {
-  ExDivAutoRule, ExDivEvent, ExDivJob, ExDivJobLeg, ExDivPosition, ExDivSettings,
+  ExDivAutoRule, ExDivEvent, ExDivJob, ExDivJobLeg, ExDivPosition, ExDivSettings, ExDivVenue,
 } from './types.ts';
 
 export const EXDIV_DB_FILE = 'exdiv-arb.sqlite';
@@ -47,6 +47,8 @@ export interface ExDivStore {
   transaction<T>(fn: () => T): T;
   getSettings(): ExDivSettings;
   saveSettings(next: ExDivSettings): ExDivSettings;
+  getAccountKey(venue: ExDivVenue): string | null;
+  saveAccountKey(venue: ExDivVenue, key: string): void;
   listEvents(): ExDivEvent[];
   getEvent(id: string): ExDivEvent | null;
   upsertEvent(event: ExDivEvent): void;
@@ -69,6 +71,7 @@ export interface ExDivStore {
   getTradeRequest(requestId: string, subject: string): TradeRequestRecord | null;
   getTradeRequestAnySubject(requestId: string): TradeRequestRecord | null;
   saveTradeRequest(record: TradeRequestRecord): void;
+  finishJobRequest(job: ExDivJob, position: ExDivPosition | null): void;
   wasAlertSentRecently(key: string, cooldownMs: number, nowMs: number): boolean;
   markAlertSent(key: string, nowMs: number): void;
   close(): void;
@@ -305,6 +308,13 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
       );
       return next;
     },
+    getAccountKey(venue) {
+      const row = db.prepare('SELECT value FROM meta WHERE key = ?').get(`active-account:${venue}`);
+      return typeof row?.value === 'string' ? row.value : null;
+    },
+    saveAccountKey(venue, key) {
+      db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(`active-account:${venue}`, key);
+    },
     listEvents() {
       const rows = db.prepare('SELECT json FROM events ORDER BY enabled DESC, cutoff_utc_ms ASC, id ASC').all() as { json: string }[];
       const exempt = exemptSet();
@@ -404,7 +414,7 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
       });
     },
     findLatestJobForPosition(positionId) {
-      const row = db.prepare('SELECT id, json FROM jobs WHERE position_id = ? ORDER BY created_at DESC LIMIT 1').get(positionId) as { id: string; json: string } | undefined;
+      const row = db.prepare("SELECT id, json FROM jobs WHERE position_id = ? ORDER BY status IN ('attention', 'running', 'pending') DESC, created_at DESC, rowid DESC LIMIT 1").get(positionId) as { id: string; json: string } | undefined;
       if (!row) return null;
       const legs = loadLegsForJobs([row.id]).get(row.id) ?? [];
       return { ...(JSON.parse(row.json) as ExDivJob), legs };
@@ -494,6 +504,12 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
         record.rejectionCode, record.referenceKind, record.referenceId,
         record.payloadHash, record.responseJson, record.acceptedAt,
       );
+    },
+    finishJobRequest(job, position) {
+      db.prepare(`
+        UPDATE trade_requests SET response_json = ?
+        WHERE request_id = ? AND state = 'accepted' AND reference_kind = 'job' AND reference_id = ?
+      `).run(JSON.stringify({ job, position }), job.requestId, job.id);
     },
     wasAlertSentRecently(key, cooldownMs, nowMs) {
       const row = db.prepare('SELECT sent_at FROM alert_dedup WHERE key = ?').get(key) as { sent_at: number } | undefined;

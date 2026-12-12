@@ -252,6 +252,8 @@ export interface ExDivJob {
   status: ExDivJobStatus;
   notionalLeg1Usd: number;
   message: string | null;
+  /** 平仓任务受理时该仓的剩余量，核单按此基数扣累计成交，避免重复扣减。 */
+  closeStart?: { leg1Qty: string; leg2Qty: string };
   legs: ExDivJobLeg[];
   createdAt: number;
   updatedAt: number;
@@ -259,6 +261,8 @@ export interface ExDivJob {
 
 export interface ExDivPosition {
   id: string;
+  /** 每次受理平仓递增，旧库缺省为 0。同一毫秒内零成交退回 open 也会作废旧预览。 */
+  revision?: number;
   eventId: string;
   eventName: string;
   path: ExDivPath;

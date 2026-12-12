@@ -3,6 +3,7 @@
 // 严格遵循 L039/L084/L093/L095/L205/L212（写前落盘、按 Leg 1 实际成交比例对冲、不确定态不盲目重发、异常态保留 L205 锁）。
 import { createHash, randomUUID } from 'node:crypto';
 import { ContractError, exactKeys, type AccountBinding } from '../contracts.ts';
+import { cmp, floorToStep, fromUnits, sub, units } from '../decimal.ts';
 import { VenueError, type OrderRequest, type VenueConnector } from '../connector.ts';
 import { createBinanceConnector } from '../live/binance.ts';
 import type { FetchLike } from '../live/http.ts';
@@ -16,12 +17,44 @@ import { computeEventPricing } from './pricing.ts';
 import type { ExDivStore, TradeRequestRecord } from './store.ts';
 import {
   sanitizeErrorText, type ExDivAutoRule, type ExDivEvent, type ExDivEventRowView,
-  type ExDivJob, type ExDivJobLeg, type ExDivMode, type ExDivPosition,
+  type ExDivJob, type ExDivJobLeg, type ExDivLegQuote, type ExDivMode, type ExDivPosition,
   type ExDivPreview, type ExDivSettings, type ExDivSide, type ExDivStateView, type ExDivVenue,
 } from './types.ts';
 
 const PREVIEW_TTL_MS = 20_000;
 const LEG2_MAX_ATTEMPTS = 2;
+
+/** 校验依据只保存在执行进程，不接收客户端回传的账户、持仓或盘口参数。 */
+interface CheckedPreview {
+  preview: ExDivPreview;
+  event: ExDivEvent;
+  positionHash: string | null;
+  accounts: Partial<Record<ExDivVenue, string>>;
+  leg2Quote: Pick<ExDivLegQuote, 'stepSize' | 'tickSize' | 'bid' | 'ask'>;
+}
+
+function tradingTerms(event: ExDivEvent): string {
+  const { path, cutoffUtcMs, leg1, leg2 } = event;
+  const leg = (l: typeof leg1) => [l.venue, l.symbol, l.openSide, l.notionalRatio];
+  return JSON.stringify([path, cutoffUtcMs, leg(leg1), leg(leg2)]);
+}
+
+/** 旧版允许编辑已开仓的事件，退出和查盘口一律还原该仓自己的交易腿。 */
+function exitEvent(event: ExDivEvent, pos: ExDivPosition): ExDivEvent {
+  return {
+    ...event, path: pos.path, name: pos.eventName,
+    leg1: { ...event.leg1, venue: pos.leg1Venue, symbol: pos.leg1Symbol, openSide: pos.leg1Side },
+    leg2: { ...event.leg2, venue: pos.leg2Venue, symbol: pos.leg2Symbol, openSide: pos.leg2Side },
+  };
+}
+
+function remainingAfterClose(job: ExDivJob, l1?: ExDivJobLeg, l2?: ExDivJobLeg) {
+  if (!job.closeStart) return {};
+  return {
+    leg1Qty: sub(job.closeStart.leg1Qty, l1?.filledQty ?? '0'),
+    leg2Qty: sub(job.closeStart.leg2Qty, l2?.filledQty ?? '0'),
+  };
+}
 
 export interface LegFillOutcome {
   status: 'filled' | 'partial' | 'rejected' | 'uncertain' | 'canceled';
@@ -145,10 +178,10 @@ export function createDefaultBinanceAdapter(fetchImpl?: FetchLike, now: () => nu
     if (report.status === 'filled') {
       return { status: 'filled', filledQty: report.filledQuantity, avgPrice: report.averagePrice, remoteOrderId: report.remoteId, error: null };
     }
-    if (report.status === 'partially-filled' || (filledNum > 0 && (report.status === 'canceled' || report.status === 'expired'))) {
+    if (filledNum > 0 && (report.status === 'canceled' || report.status === 'expired')) {
       return { status: 'partial', filledQty: report.filledQuantity, avgPrice: report.averagePrice, remoteOrderId: report.remoteId, error: null };
     }
-    if (report.status === 'rejected') {
+    if (report.status === 'rejected' && filledNum === 0) {
       return { status: 'rejected', filledQty: '0', avgPrice: null, remoteOrderId: report.remoteId, error: 'Binance 拒单（rejected）' };
     }
     if (report.status === 'canceled' || report.status === 'expired') {
@@ -221,29 +254,47 @@ export function createExDivEngine(options: ExDivEngineOptions) {
   const notify = options.notify ?? (() => {});
   const binance = options.binanceAdapter ?? createDefaultBinanceAdapter(options.fetchImpl, now);
 
-  const previews = new Map<string, ExDivPreview>();
-  // 按 (venue:symbol) 锁定在途执行，防止共用合约的多个事件并发下单（如 TMF+TBT 与 TBT+TMF）
-  const busyExecSymbols = new Set<string>();
+  const previews = new Map<string, CheckedPreview>();
+  const interrupted = new Map<string, ExDivJob>();
+  const pendingConfirmations = new Map<string, { subject: string; action: string; hash: string; result: Promise<unknown> }>();
   const busyPositions = new Set<string>();
   let lastRefreshAt: number | null = null;
   let lastRefreshError: string | null = null;
+
+  function finishJob(job: ExDivJob, position: ExDivPosition | null): void {
+    store.transaction(() => {
+      if (position) store.upsertPosition(position);
+      store.upsertJob(job);
+      store.finishJobRequest(job, position);
+    });
+  }
 
   /**
    * 启动崩溃恢复（BP0-6 / L039 / L095）：扫描上次退出前残留的 pending/running 任务与 closing 持仓，
    * 坚持「只查不发」原则全部转为 attention 并保留 L205 锁，补齐可核单/可解除入口。
    */
-  function recoverInFlightOnStartup(): number {
+  function recoverInFlight(startup: boolean): number {
+    if (!startup && !interrupted.size) return 0;
     const t = now();
-    const inFlight = store.listInFlightJobs().filter(j => j.status === 'pending' || j.status === 'running');
+    const inFlight = startup ? store.listInFlightJobs() : [...interrupted.keys()].map(id => store.getJob(id));
     let recovered = 0;
-    for (const job of inFlight) {
-      const reason = '服务重启前该双腿任务尚未收敛，按只查不发原则已转人工核对，请先点击「核单」或核对交易所后「解除异常」';
+    for (const persisted of inFlight) {
+      if (!persisted) continue;
+      if (persisted.status !== 'running' && persisted.status !== 'pending') {
+        interrupted.delete(persisted.id);
+        continue;
+      }
+      // 任务是否已结算以库为准。回报写入失败时，尽量连同尚在内存的原号与成交证据一起补写。
+      const legs = (interrupted.get(persisted.id) ?? persisted).legs.map(leg =>
+        leg.status === 'submitted' ? { ...leg, status: 'uncertain' as const } : leg);
+      const job = { ...persisted, legs };
+      const reason = '双腿任务中断，已停止发单并转人工核对，请先点击「核单」或核对交易所后「解除异常」';
       const event = store.getEvent(job.eventId);
       const l1 = job.legs.find(l => l.legIndex === 1);
       const l2 = [...job.legs].reverse().find(l => l.legIndex === 2);
       const existingPos = job.positionId ? store.getPosition(job.positionId) : null;
       const updatedPos: ExDivPosition = existingPos
-        ? { ...existingPos, status: 'attention', attentionReason: reason, updatedAt: t }
+        ? { ...existingPos, ...remainingAfterClose(job, l1, l2), status: 'attention', attentionReason: reason, updatedAt: t }
         : {
             id: `exp-${randomUUID().slice(0, 12)}`,
             eventId: job.eventId,
@@ -278,14 +329,12 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         message: reason,
         updatedAt: t,
       };
-      store.transaction(() => {
-        store.upsertPosition(updatedPos);
-        store.upsertJob(updatedJob);
-      });
+      finishJob(updatedJob, updatedPos);
+      interrupted.delete(job.id);
       recovered++;
     }
     // 防御孤立的 closing 持仓（对应任务已被清理或状态异常）
-    for (const pos of store.listActivePositions()) {
+    for (const pos of startup ? store.listActivePositions() : []) {
       if (pos.status === 'closing') {
         store.upsertPosition({
           ...pos,
@@ -297,19 +346,27 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       }
     }
     if (recovered > 0) {
-      const msg = `【除息套利重启恢复】检测到 ${recovered} 笔未收敛在途任务/平仓持仓，已全部转为人工核对并保持 L205 锁定`;
+      const msg = `【除息套利${startup ? '重启恢复' : '执行中断'}】检测到 ${recovered} 笔未收敛在途任务/平仓持仓，已全部转为人工核对并保持 L205 锁定`;
       log(msg);
       notify('exdiv-arb-fault', msg);
     }
     return recovered;
   }
 
-  recoverInFlightOnStartup();
+  recoverInFlight(true);
+
+  // 每个场所同一时间只允许一个账户。旧库的账户来源和凭据写入已有活跃保护，
+  // 首次升级只为占用中的场所补记当前绑定；后续重启不得用新账户覆盖旧归属。
+  for (const venue of activeVenues()) {
+    if (store.getAccountKey(venue) !== null) continue;
+    const key = venue === 'binance' ? resolveBn()?.key : resolveXyz()?.key;
+    if (key) store.saveAccountKey(venue, key);
+  }
 
   function prunePreviews(): void {
     const t = now();
     for (const [id, p] of previews) {
-      if (p.expiresAt <= t) previews.delete(id);
+      if (p.preview.expiresAt <= t) previews.delete(id);
     }
   }
 
@@ -473,6 +530,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
   }
 
   function stateView(): ExDivStateView {
+    recoverInFlight(false);
     const settings = store.getSettings();
     const positions = store.listPositions(100);
     const attentionCount = positions.filter(p => p.status === 'attention').length;
@@ -561,22 +619,28 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     }
   }
 
+  function guardEventChange(eventId: string): void {
+    if (store.listActivePositions().some(p => p.eventId === eventId) || store.listInFlightJobs().some(j => j.eventId === eventId)) {
+      throw new ContractError(409, 'event_has_positions', '该事件仍有活跃持仓或未决任务，不能删除或更换交易腿、路径、配比和切价时刻');
+    }
+  }
+
   function upsertEvent(raw: unknown): ExDivEvent {
     const parsed = parseEventInput(raw, now(), new Set(store.getSettings().exemptSymbols));
     const existing = store.getEvent(parsed.id);
+    if (!existing || tradingTerms(parsed) !== tradingTerms(existing)) guardEventChange(parsed.id);
     const saved: ExDivEvent = {
       ...parsed,
       builtin: existing?.builtin ?? false,
       createdAt: existing?.createdAt ?? parsed.createdAt,
-      updatedAt: existing ? Math.max(now(), existing.createdAt + 1) : now(),
+      updatedAt: existing ? Math.max(now(), existing.updatedAt + 1) : now(),
     };
     store.upsertEvent(saved);
     return saved;
   }
 
   function deleteEvent(eventId: string): { deleted: boolean } {
-    const active = store.listActivePositions().some(p => p.eventId === eventId);
-    if (active) throw new ContractError(409, 'event_has_positions', '该事件仍有活跃持仓或待核对异常，请先平仓或解除后再删除');
+    guardEventChange(eventId);
     return { deleted: store.deleteEvent(eventId) };
   }
 
@@ -630,7 +694,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         lastEvaluatedAt: existing?.lastEvaluatedAt ?? null,
         lastAction: existing?.lastAction ?? null,
         lastError: null,
-        updatedAt: now(),
+        updatedAt: existing ? Math.max(now(), existing.updatedAt + 1) : now(),
       };
       store.upsertAutoRule(rule);
       recordAccepted(requestId, subject, 'auto-rule', 'auto-rule', rule.id, rule, pHash);
@@ -645,24 +709,77 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     return { deleted: store.deleteAutoRuleByEvent(eventId) };
   }
 
-  async function checkLivePrerequisites(event: ExDivEvent, mode: 'shadow' | 'live', action: 'open' | 'close', signal: AbortSignal): Promise<void> {
-    if (mode !== 'live') return;
+  function activeVenues(): Set<ExDivVenue> {
+    const venues = new Set<ExDivVenue>();
+    for (const pos of store.listActivePositions()) {
+      if (pos.mode === 'live') venues.add(pos.leg1Venue).add(pos.leg2Venue);
+    }
+    for (const job of store.listInFlightJobs()) {
+      if (job.mode === 'live') for (const leg of job.legs) venues.add(leg.venue);
+    }
+    return venues;
+  }
+
+  function resolveBn() {
+    const source = store.getSettings().binanceSource;
+    const bn = accounts.resolveBinance(source);
+    if (!bn) return null;
+    const { accountId, accountMode, environment } = bn.binding;
+    return { ...bn, key: hashPayload([source, accountId, accountMode, environment, bn.credentials.apiKey]) };
+  }
+
+  function resolveXyz() {
+    const hl = accounts.resolveHl();
+    return hl ? { credentials: hl, key: hashPayload([hl.address, hl.master ?? null]) } : null;
+  }
+
+  function accountMismatch(): ContractError {
+    return new ContractError(409, 'account_changed', '交易账户与预览或原持仓不符，请恢复原账户并重新预览或核单');
+  }
+
+  function liveAccountKeys(event: ExDivEvent, mode: 'shadow' | 'live'): CheckedPreview['accounts'] {
+    if (mode !== 'live') return {};
     const settings = store.getSettings();
     if (settings.mode !== 'live') {
       throw new ContractError(409, 'mode_not_live', '当前模块运行模式不是「实盘」，请先在账户与设置中切换到实盘模式');
     }
-    const bn = accounts.resolveBinance(settings.binanceSource);
+    const bn = resolveBn();
     if (!bn) {
       throw new ContractError(409, 'binance_not_ready', settings.binanceSource === 'oil'
         ? '未检测到可用的主服务 Binance 账户，请配置 oil Binance 或录入独立 Binance 子账号'
         : '未配置独立 Binance 子账号凭据');
     }
-    if (event.path === 'C') {
-      const hl = accounts.resolveHl();
+    const keys: CheckedPreview['accounts'] = { binance: bn.key };
+    if (event.leg1.venue === 'hyperliquid-xyz') {
+      const hl = resolveXyz();
       if (!hl) {
         throw new ContractError(409, 'hl_not_ready', '路径 C 需要先在账户设置中录入并验证 Hyperliquid xyz: API 钱包凭据（或授权已过期）');
       }
+      keys['hyperliquid-xyz'] = hl.key;
     }
+    for (const venue of activeVenues()) {
+      if (keys[venue] && keys[venue] !== store.getAccountKey(venue)) throw accountMismatch();
+    }
+    return keys;
+  }
+
+  /** 不依赖进程内锁。对同事件及交叉占用任一腿的未决任务，远端“自有”豁免不能作为准入证明。 */
+  function checkUnsettled(event: ExDivEvent, mode: 'shadow' | 'live'): void {
+    const overlaps = (venue: ExDivVenue, symbol: string) =>
+      [event.leg1, event.leg2].some(l => l.venue === venue && l.symbol === symbol);
+    if (store.listInFlightJobs().some(j => j.mode === mode
+      && (j.eventId === event.id || j.legs.some(l => overlaps(l.venue, l.symbol))))
+      || store.listActivePositions().some(p => p.mode === mode && p.status !== 'open'
+        && (p.eventId === event.id || overlaps(p.leg1Venue, p.leg1Symbol) || overlaps(p.leg2Venue, p.leg2Symbol)))) {
+      throw new ContractError(409, 'event_busy', '该事件或相关合约已有未结任务或异常仓位，请先核对原任务');
+    }
+  }
+
+  async function checkLivePrerequisites(event: ExDivEvent, mode: 'shadow' | 'live', action: 'open' | 'close', signal: AbortSignal) {
+    checkUnsettled(event, mode);
+    const keys = liveAccountKeys(event, mode);
+    if (mode !== 'live') return keys;
+    const settings = store.getSettings();
     if (settings.binanceSource === 'oil') {
       const bnSyms = [event.leg1, event.leg2].filter(l => l.venue === 'binance').map(l => l.symbol);
       if (options.externalOilConflicts) {
@@ -679,6 +796,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         }
       }
     }
+    return keys;
   }
 
   async function buildPreview(params: {
@@ -688,7 +806,8 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     notionalLeg1Usd?: number;
     mode?: 'shadow' | 'live';
     signal: AbortSignal;
-  }): Promise<ExDivPreview> {
+  }): Promise<CheckedPreview> {
+    recoverInFlight(false);
     prunePreviews();
     const settings = store.getSettings();
     let event: ExDivEvent | null = null;
@@ -703,6 +822,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       if (position.status !== 'open') throw new ContractError(409, 'position_not_open', `当前持仓状态为 ${position.status}，不能发起普通平仓`);
       event = store.getEvent(position.eventId);
       if (!event) throw new ContractError(404, 'event_not_found', '找不到持仓对应的除息事件');
+      event = exitEvent(event, position);
       mode = position.mode;
       notionalLeg1Usd = position.notionalLeg1Usd;
     } else {
@@ -715,7 +835,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       }
     }
 
-    await checkLivePrerequisites(event, mode, params.action, params.signal);
+    const accountKeys = await checkLivePrerequisites(event, mode, params.action, params.signal);
 
     const quote = await feed.fetchEventQuote(event, params.signal);
     const pricing = computeEventPricing(event, quote, {
@@ -728,6 +848,10 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     });
     if (!quote.leg1 || !quote.leg2) {
       throw new ContractError(503, 'quote_unavailable', quote.error ?? '双腿盘口行情暂不可用');
+    }
+    if (quote.leg1.symbol !== event.leg1.symbol || quote.leg1.venue !== event.leg1.venue
+      || quote.leg2.symbol !== event.leg2.symbol || quote.leg2.venue !== event.leg2.venue) {
+      throw new ContractError(409, 'quote_mismatch', '双腿盘口与本次委托的交易合约不符，请重新预览');
     }
 
     const leg1Side: ExDivSide = params.action === 'open' ? event.leg1.openSide : (event.leg1.openSide === 'long' ? 'short' : 'long');
@@ -804,8 +928,11 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       createdAt,
       expiresAt: createdAt + PREVIEW_TTL_MS,
     };
-    previews.set(preview.previewId, preview);
-    return preview;
+    const { stepSize, tickSize, bid, ask } = quote.leg2;
+    return {
+      preview, event, accounts: accountKeys, positionHash: position ? hashPayload(position) : null,
+      leg2Quote: { stepSize, tickSize, bid, ask },
+    };
   }
 
   async function submitOneLeg(params: {
@@ -818,12 +945,12 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     clientOrderId: string;
     signal: AbortSignal;
   }): Promise<LegFillOutcome> {
-    const settings = store.getSettings();
     if (params.venue === 'binance') {
-      const resolved = accounts.resolveBinance(settings.binanceSource);
+      const resolved = resolveBn();
       if (!resolved) {
         return { status: 'rejected', filledQty: '0', avgPrice: null, remoteOrderId: null, error: 'Binance 账户凭据不可用' };
       }
+      if (resolved.key !== store.getAccountKey('binance')) throw accountMismatch();
       return await binance.placeIoc({
         binding: resolved.binding,
         credentials: resolved.credentials,
@@ -836,13 +963,14 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         signal: params.signal,
       });
     }
-    const hlKey = accounts.resolveHl();
+    const asset = await feed.resolveHlXyzAsset(params.symbol, params.signal);
+    const hlKey = resolveXyz();
     if (!hlKey) {
       return { status: 'rejected', filledQty: '0', avgPrice: null, remoteOrderId: null, error: 'Hyperliquid xyz 凭据不可用或已过期' };
     }
-    const asset = await feed.resolveHlXyzAsset(params.symbol, params.signal);
+    if (hlKey.key !== store.getAccountKey('hyperliquid-xyz')) throw accountMismatch();
     const res = await hlClient.placeIocOrder({
-      key: hlKey,
+      key: hlKey.credentials,
       assetId: asset.assetId,
       szDecimals: asset.szDecimals,
       coin: params.symbol,
@@ -862,59 +990,58 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     };
   }
 
+  function applyReport(leg: ExDivJobLeg, report: LegFillOutcome): ExDivJobLeg['status'] {
+    // 查无、异常数量和换号均不能抹掉先前可归属的成交，也不能据此确认零成交。
+    const orderConflict = leg.remoteOrderId && report.remoteOrderId && leg.remoteOrderId !== report.remoteOrderId;
+    const filled = units(report.filledQty);
+    const requested = units(leg.requestedQty);
+    if (orderConflict || filled < units(leg.filledQty) || filled > requested) {
+      leg.status = 'uncertain';
+      leg.error = '委托编号或累计成交量与已知回报冲突，请核对原单';
+    } else {
+      const invalid = (report.status === 'filled' && filled !== requested)
+        || (report.status === 'partial' && filled <= 0n)
+        || ((report.status === 'rejected' || report.status === 'canceled') && filled !== 0n);
+      leg.status = invalid ? 'uncertain' : report.status;
+      leg.filledQty = report.filledQty;
+      leg.avgPrice = report.avgPrice ?? leg.avgPrice;
+      leg.remoteOrderId = report.remoteOrderId ?? leg.remoteOrderId;
+      leg.error = invalid ? '委托状态与累计成交量不符，请核对原单' : report.error;
+    }
+    leg.updatedAt = now();
+    store.upsertJobLeg(leg);
+    return leg.status;
+  }
+
+  async function sendLeg(leg: ExDivJobLeg, job: ExDivJob, signal: AbortSignal): Promise<void> {
+    leg.status = 'submitted';
+    leg.updatedAt = now();
+    store.upsertJobLeg(leg);
+    const result = await submitOneLeg({ ...leg, quantity: leg.requestedQty, signal });
+    if (applyReport(leg, result) === 'uncertain') {
+      applyReport(leg, await queryLegStatus(leg, job.createdAt, signal));
+    }
+  }
+
   async function executePreview(params: {
-    preview: ExDivPreview;
+    checked: CheckedPreview;
     requestId: string;
     subject: string;
-    source: 'manual' | 'auto';
+    autoRule?: ExDivAutoRule;
     confirmUnverifiedExemption: boolean;
     payloadHash?: string | null;
     signal: AbortSignal;
   }): Promise<{ job: ExDivJob; position: ExDivPosition | null }> {
-    const { preview, requestId, subject, source, confirmUnverifiedExemption, signal } = params;
+    const { checked, requestId, subject, autoRule, confirmUnverifiedExemption, signal } = params;
+    const { preview, event } = checked;
     const pHash = params.payloadHash ?? null;
     const operation = preview.action;
     const replayed = idempotentReplay(requestId, subject, operation, pHash ?? undefined);
     if (replayed) return replayed as { job: ExDivJob; position: ExDivPosition | null };
 
-    const event = store.getEvent(preview.eventId);
-    if (!event) {
-      recordRejected(requestId, subject, operation, 'precondition_failed', '除息事件不存在', pHash);
-      throw new ContractError(404, 'event_not_found', '除息事件不存在');
-    }
+    await checkLivePrerequisites(event, preview.mode, operation, signal);
 
-    // 按下单时重读的事件判定：预览后豁免名单被缩小时，旧预览不得绕过人工确认
-    const needsUnverifiedConfirm = preview.requiresUnverifiedConfirm
-      || (preview.action === 'open' && preview.mode === 'live' && event.exemptionStatus === 'unverified');
-    if (needsUnverifiedConfirm && !confirmUnverifiedExemption) {
-      recordRejected(requestId, subject, operation, 'invalid_request', '未确认豁免名单风险', pHash);
-      throw new ContractError(400, 'unverified_exemption_required', '该标的不在当前 Binance 豁免名单中，请勾选确认后再提交实盘委托');
-    }
 
-    try {
-      await checkLivePrerequisites(event, preview.mode, preview.action, signal);
-    } catch (err) {
-      recordIfDeterministicContractError(requestId, subject, operation, pHash, err);
-      throw err;
-    }
-
-    const symLocks = [
-      `${preview.leg1.venue}:${preview.leg1.symbol}`,
-      `${preview.leg2.venue}:${preview.leg2.symbol}`,
-    ];
-    if (symLocks.some(k => busyExecSymbols.has(k))) {
-      const msg = '相关合约已有进行中的除息套利委托任务，请稍候';
-      recordRejected(requestId, subject, operation, 'precondition_failed', msg, pHash);
-      throw new ContractError(409, 'event_busy', msg);
-    }
-
-    const existingPos = preview.positionId ? store.getPosition(preview.positionId) : null;
-    if (preview.action === 'close' && (!existingPos || existingPos.status !== 'open')) {
-      recordRejected(requestId, subject, operation, 'precondition_failed', '持仓已关闭或正在处理', pHash);
-      throw new ContractError(409, 'position_not_open', '该持仓已不在可平仓状态');
-    }
-
-    for (const k of symLocks) busyExecSymbols.add(k);
     const createdAt = now();
     const jobId = `exj-${randomUUID().slice(0, 12)}`;
     const leg1ClientId = preview.leg1.venue === 'hyperliquid-xyz'
@@ -961,28 +1088,69 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       updatedAt: createdAt,
     };
 
-    const job: ExDivJob = {
-      id: jobId,
-      requestId,
-      eventId: event.id,
-      positionId: existingPos?.id ?? null,
-      action: preview.action,
-      mode: preview.mode,
-      source,
-      status: 'running',
-      notionalLeg1Usd: preview.notionalLeg1Usd,
-      message: null,
-      legs: [leg1, leg2],
-      createdAt,
-      updatedAt: createdAt,
-    };
-
-    // L039/L093/L095: 写前落盘（含两腿 clientOrderId/cloid 与持仓锁定状态）
-    store.transaction(() => {
-      store.upsertJob(job);
-      if (existingPos && preview.action === 'close') {
-        store.upsertPosition({ ...existingPos, status: 'closing', updatedAt: createdAt });
+    // 远端检查后，在同一写事务内核对未决风险、账户、持仓版本及额度，并锁定原请求号。
+    const { job, existingPos } = store.transaction(() => {
+      if (store.getTradeRequestAnySubject(requestId)) {
+        throw new ContractError(409, 'request_reused', '该请求编号已被其他操作占用，请刷新后重试');
       }
+      const current = store.getEvent(event.id);
+      if (!current) throw new ContractError(404, 'event_not_found', '除息事件不存在');
+      if (now() >= preview.expiresAt) throw new ContractError(409, 'preview_expired', '预览已过期，请重新预览');
+      if (operation === 'open') {
+        if (tradingTerms(current) !== tradingTerms(event) || current.updatedAt !== event.updatedAt) {
+          throw new ContractError(409, 'event_changed', '除息事件已修改，请重新预览');
+        }
+        if (store.listActivePositions().some(p => p.mode === preview.mode && p.eventId === event.id
+          && tradingTerms(exitEvent(current, p)) !== tradingTerms(current))) {
+          throw new ContractError(409, 'event_changed', '该事件与历史持仓的交易腿不一致，请先核实原持仓');
+        }
+        if (preview.mode === 'live' && (preview.requiresUnverifiedConfirm || current.exemptionStatus === 'unverified')
+          && !confirmUnverifiedExemption) {
+          throw new ContractError(400, 'unverified_exemption_required', '该标的不在当前 Binance 豁免名单中，请勾选确认后再提交实盘委托');
+        }
+      }
+      checkUnsettled(event, preview.mode);
+      const keys = liveAccountKeys(event, preview.mode);
+      if (hashPayload(keys) !== hashPayload(checked.accounts)) throw accountMismatch();
+      for (const venue of Object.keys(keys) as ExDivVenue[]) {
+        if (store.getAccountKey(venue) !== keys[venue]) store.saveAccountKey(venue, keys[venue]!);
+      }
+
+      const existingPos = preview.positionId ? store.getPosition(preview.positionId) : null;
+      if (operation === 'close') {
+        if (!existingPos || existingPos.status !== 'open') {
+          throw new ContractError(409, 'position_not_open', '该持仓已不在可平仓状态');
+        }
+        if (hashPayload(existingPos) !== checked.positionHash) {
+          throw new ContractError(409, 'position_changed', '持仓版本、交易身份或剩余数量已变更，请重新预览');
+        }
+        existingPos.revision = (existingPos.revision ?? 0) + 1;
+      }
+      if (autoRule) {
+        const active = store.getAutoRuleByEvent(event.id);
+        if (!current.enabled || !active?.enabled || active.id !== autoRule.id || active.updatedAt !== autoRule.updatedAt
+          || active.mode !== preview.mode || store.getSettings().mode === 'monitor') {
+          throw new ContractError(409, 'rule_changed', '自动规则已变更或停用，本次不发单');
+        }
+        if (operation === 'open') {
+          const used = store.listActivePositions().filter(p => p.eventId === event.id && p.mode === preview.mode)
+            .reduce((sum, p) => sum + p.notionalLeg1Usd, 0);
+          if (Math.round((used + preview.notionalLeg1Usd) * 100) > Math.round(active.maxTotalNotionalUsd * 100)) {
+            throw new ContractError(409, 'target_exceeded', '自动规则剩余额度不足，本次不发单');
+          }
+        }
+      }
+      const job: ExDivJob = {
+        id: jobId, requestId, eventId: event.id, positionId: existingPos?.id ?? null,
+        action: operation, mode: preview.mode, source: autoRule ? 'auto' : 'manual', status: 'running',
+        notionalLeg1Usd: preview.notionalLeg1Usd, message: null, legs: [leg1, leg2], createdAt, updatedAt: createdAt,
+        ...(existingPos ? { closeStart: { leg1Qty: existingPos.leg1Qty, leg2Qty: existingPos.leg2Qty } } : {}),
+      };
+      store.upsertJob(job);
+      const closing = existingPos ? { ...existingPos, status: 'closing' as const, updatedAt: createdAt } : null;
+      if (closing) store.upsertPosition(closing);
+      recordAccepted(requestId, subject, operation, 'job', job.id, { job, position: closing }, pHash);
+      return { job, existingPos };
     });
 
     try {
@@ -1050,44 +1218,12 @@ export function createExDivEngine(options: ExDivEngineOptions) {
             updatedAt: t,
           };
         }
-        store.transaction(() => {
-          store.upsertPosition(position);
-          store.upsertJob(job);
-        });
-        const reply = { job, position };
-        recordAccepted(requestId, subject, operation, 'job', job.id, reply, pHash);
-        return reply;
+        finishJob(job, position);
+        return { job, position };
       }
 
       // === Live 模式：严格先 Leg 1 → 核实成交 → 按实际成交比例发 Leg 2 ===
-      leg1.status = 'submitted';
-      leg1.updatedAt = now();
-      store.upsertJobLeg(leg1);
-
-      let res1 = await submitOneLeg({
-        venue: leg1.venue,
-        symbol: leg1.symbol,
-        side: leg1.side,
-        quantity: leg1.requestedQty,
-        limitPrice: leg1.limitPrice,
-        reduceOnly: leg1.reduceOnly,
-        clientOrderId: leg1.clientOrderId,
-        signal,
-      });
-
-      // 若 Leg 1 处于 uncertain，立即尝试一次查单核实
-      if (res1.status === 'uncertain') {
-        res1 = await queryLegStatus(leg1, job.createdAt, signal);
-      }
-
-      leg1.status = res1.status;
-      leg1.filledQty = res1.filledQty;
-      leg1.avgPrice = res1.avgPrice;
-      leg1.remoteOrderId = res1.remoteOrderId;
-      leg1.error = res1.error;
-      leg1.updatedAt = now();
-      store.upsertJobLeg(leg1);
-
+      await sendLeg(leg1, job, signal);
       const filled1 = Number(leg1.filledQty);
 
       // Leg 1 确认零成交（rejected / canceled）：未形成敞口，安全失败退出
@@ -1096,76 +1232,56 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         job.status = 'failed';
         job.message = `首腿 ${leg1.symbol} 未成交（${leg1.error ?? leg1.status}），未发送对冲腿，无裸露敞口`;
         job.updatedAt = t;
-        store.transaction(() => {
-          if (existingPos && preview.action === 'close') {
-            store.upsertPosition({ ...existingPos, status: 'open', updatedAt: t });
-          }
-          store.upsertJob(job);
-        });
-        const reply = { job, position: existingPos ? store.getPosition(existingPos.id) : null };
-        recordAccepted(requestId, subject, operation, 'job', job.id, reply, pHash);
-        return reply;
+        const position = existingPos ? { ...existingPos, status: 'open' as const, updatedAt: t } : null;
+        finishJob(job, position);
+        return { job, position };
       }
 
       // Leg 1 状态仍不确定：绝不盲目重发或对冲，转人工核对并保留 L205 锁
       if (leg1.status === 'uncertain') {
         const t = now();
         const reason = `首腿 ${leg1.symbol} 委托状态不确定（${leg1.error ?? '网络超时'}），已停止发送对冲腿并锁定合约，请核对交易所成交后在页面执行「核单」或「解除异常」`;
-        const pos = upsertAttentionPosition(event, existingPos, preview, leg1, leg2, reason, t);
+        const pos = attentionPosition(job, event, existingPos, preview, leg1, leg2, reason, t);
         job.status = 'attention';
         job.positionId = pos.id;
         job.message = reason;
         job.updatedAt = t;
-        store.transaction(() => {
-          store.upsertPosition(pos);
-          store.upsertJob(job);
-        });
+        finishJob(job, pos);
         notify('exdiv-arb-fault', `【除息套利需人工核对】${event.name}（${preview.action === 'open' ? '开仓' : '平仓'}）：${reason}`);
-        const reply = { job, position: pos };
-        recordAccepted(requestId, subject, operation, 'job', job.id, reply, pHash);
-        return reply;
+        return { job, position: pos };
       }
 
       // Leg 1 已成交（全成或部分成交）：按实际成交比例计算 Leg 2 数量！
       const leg1FillPrice = Number(leg1.avgPrice ?? preview.leg1.referencePrice);
-      const fillRatio = Number(leg1.requestedQty) > 0 ? Math.min(1, filled1 / Number(leg1.requestedQty)) : 1;
-      const desiredLeg2QtyNum = preview.action === 'close' && existingPos
-        ? Number(existingPos.leg2Qty) * fillRatio
-        : (filled1 * leg1FillPrice * event.leg2.notionalRatio) / preview.leg2.referencePrice;
-      const latestQuote = feed.getCachedQuote(event.id);
-      const leg2Step = latestQuote?.leg2?.stepSize ?? null;
-      const leg2Tick = latestQuote?.leg2?.tickSize ?? null;
-      const adjustedLeg2Qty = floorStep(desiredLeg2QtyNum, leg2Step);
+      // 平仓使用这次预览的合约步长，按本仓精确剩余量向下取整。事件缓存可能已被刷新。
+      const { stepSize, tickSize, bid, ask } = checked.leg2Quote;
+      const adjustedLeg2Qty = existingPos
+        ? floorToStep(fromUnits(units(existingPos.leg2Qty) * units(leg1.filledQty) / units(existingPos.leg1Qty)), stepSize ?? '0.01')
+        : floorStep((filled1 * leg1FillPrice * event.leg2.notionalRatio) / preview.leg2.referencePrice, stepSize);
 
       if (!(Number(adjustedLeg2Qty) > 0)) {
         const t = now();
         const reason = `首腿 ${leg1.symbol} 已成交 ${leg1.filledQty}，但按比例换算对冲腿 ${leg2.symbol} 数量低于最小步长，已转人工处理`;
-        const pos = upsertAttentionPosition(event, existingPos, preview, leg1, leg2, reason, t);
+        const pos = attentionPosition(job, event, existingPos, preview, leg1, leg2, reason, t);
         job.status = 'attention';
         job.positionId = pos.id;
         job.message = reason;
         job.updatedAt = t;
-        store.transaction(() => {
-          store.upsertPosition(pos);
-          store.upsertJob(job);
-        });
+        finishJob(job, pos);
         notify('exdiv-arb-fault', `【除息套利对冲数量过小】${event.name}：${reason}`);
-        const reply = { job, position: pos };
-        recordAccepted(requestId, subject, operation, 'job', job.id, reply, pHash);
-        return reply;
+        return { job, position: pos };
       }
 
       leg2.requestedQty = adjustedLeg2Qty;
       let activeLeg2: ExDivJobLeg = leg2;
-      let res2: LegFillOutcome = { status: 'rejected', filledQty: '0', avgPrice: null, remoteOrderId: null, error: null };
       const settings = store.getSettings();
 
       for (let attempt = 1; attempt <= LEG2_MAX_ATTEMPTS; attempt++) {
         if (attempt > 1) {
           // 仅对明确 rejected 或带 remoteOrderId 的明确 IOC canceled（证明零成交）重试，且保留上一笔 attempt 的原始记录不覆盖（BP0-3/L084/L095）
           const widened = protectivePrice(
-            latestQuote?.leg2?.bid ?? preview.leg2.referencePrice,
-            latestQuote?.leg2?.ask ?? preview.leg2.referencePrice,
+            bid,
+            ask,
             leg2.side,
             Math.min(300, Math.max(settings.maxSlippageBp, settings.maxSlippageBp * 1.5)),
           );
@@ -1176,43 +1292,18 @@ export function createExDivEngine(options: ExDivEngineOptions) {
             remoteOrderId: null,
             filledQty: '0',
             avgPrice: null,
-            limitPrice: roundTick(widened, leg2Tick, leg2.side),
+            limitPrice: roundTick(widened, tickSize, leg2.side),
             status: 'submitted',
             error: null,
             updatedAt: now(),
           };
           job.legs.push(retryLeg);
           activeLeg2 = retryLeg;
-          store.upsertJobLeg(retryLeg);
-        } else {
-          activeLeg2.status = 'submitted';
-          activeLeg2.updatedAt = now();
-          store.upsertJobLeg(activeLeg2);
         }
 
-        res2 = await submitOneLeg({
-          venue: activeLeg2.venue,
-          symbol: activeLeg2.symbol,
-          side: activeLeg2.side,
-          quantity: activeLeg2.requestedQty,
-          limitPrice: activeLeg2.limitPrice,
-          reduceOnly: activeLeg2.reduceOnly,
-          clientOrderId: activeLeg2.clientOrderId,
-          signal,
-        });
-        if (res2.status === 'uncertain') {
-          res2 = await queryLegStatus(activeLeg2, job.createdAt, signal);
-        }
-        activeLeg2.status = res2.status;
-        activeLeg2.filledQty = res2.filledQty;
-        activeLeg2.avgPrice = res2.avgPrice;
-        activeLeg2.remoteOrderId = res2.remoteOrderId;
-        activeLeg2.error = res2.error;
-        activeLeg2.updatedAt = now();
-        store.upsertJobLeg(activeLeg2);
-
-        const canSafeRetry = res2.status === 'rejected'
-          || (res2.status === 'canceled' && res2.remoteOrderId !== null && Number(res2.filledQty) === 0);
+        await sendLeg(activeLeg2, job, signal);
+        const canSafeRetry = activeLeg2.status === 'rejected'
+          || (activeLeg2.status === 'canceled' && activeLeg2.remoteOrderId !== null && Number(activeLeg2.filledQty) === 0);
         if (!canSafeRetry) {
           break;
         }
@@ -1226,19 +1317,14 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         const partialOk = filled2 > 0 && activeLeg2.status === 'filled' && leg1.status === 'partial';
         if (!partialOk) {
           const reason = `首腿 ${leg1.symbol} 已成交 ${leg1.filledQty}（均价 ${leg1.avgPrice ?? preview.leg1.referencePrice}），但对冲腿 ${activeLeg2.symbol} 状态为 ${activeLeg2.status}（成交 ${activeLeg2.filledQty}/${activeLeg2.requestedQty}，${activeLeg2.error ?? '需核对'}），已转人工并保持合约锁定`;
-          const pos = upsertAttentionPosition(event, existingPos, preview, leg1, activeLeg2, reason, t);
+          const pos = attentionPosition(job, event, existingPos, preview, leg1, activeLeg2, reason, t);
           job.status = 'attention';
           job.positionId = pos.id;
           job.message = reason;
           job.updatedAt = t;
-          store.transaction(() => {
-            store.upsertPosition(pos);
-            store.upsertJob(job);
-          });
+          finishJob(job, pos);
           notify('exdiv-arb-fault', `【除息套利对冲异常需人工介入】${event.name}：${reason}`);
-          const reply = { job, position: pos };
-          recordAccepted(requestId, subject, operation, 'job', job.id, reply, pHash);
-          return reply;
+          return { job, position: pos };
         }
       }
 
@@ -1283,11 +1369,11 @@ export function createExDivEngine(options: ExDivEngineOptions) {
           leg1Sign * (leg1FillPrice - p.leg1EntryPrice) * filled1
           + leg2Sign * (leg2FillPrice - p.leg2EntryPrice) * filled2
         ) * 100) / 100;
-        const rem1 = Math.max(0, Number(p.leg1Qty) - filled1);
-        const rem2 = Math.max(0, Number(p.leg2Qty) - filled2);
-        const leg1Zero = rem1 <= 1e-9;
-        const leg2Zero = rem2 <= 1e-9;
-        const fullyClosed = leg1.status === 'filled' && activeLeg2.status === 'filled' && leg1Zero && leg2Zero;
+        const rem1Text = sub(p.leg1Qty, leg1.filledQty);
+        const rem2Text = sub(p.leg2Qty, activeLeg2.filledQty);
+        const leg1Zero = rem1Text === '0';
+        const leg2Zero = rem2Text === '0';
+        const fullyClosed = leg1Zero && leg2Zero;
         if (fullyClosed) {
           position = {
             ...p,
@@ -1300,15 +1386,13 @@ export function createExDivEngine(options: ExDivEngineOptions) {
           };
         } else if (leg1Zero !== leg2Zero) {
           // 单腿已清零而另一腿残留零头（避免回落 open 后因 previewClose 拒零而死锁），转人工核对并保留 L205 锁
-          const rem1Text = leg1Zero ? '0' : (rem1.toFixed(8).replace(/0+$/, '').replace(/\.$/, '') || '0');
-          const rem2Text = leg2Zero ? '0' : (rem2.toFixed(8).replace(/0+$/, '').replace(/\.$/, '') || '0');
           const reason = `部分平仓后单腿已清零而另一腿仍有残余敞口（剩余 ${leg1.symbol} ${rem1Text} / ${activeLeg2.symbol} ${rem2Text}），已转人工核对并保持 L205 锁定`;
           position = {
             ...p,
             status: 'attention',
             leg1Qty: rem1Text,
             leg2Qty: rem2Text,
-            notionalLeg1Usd: Math.round(rem1 * p.leg1EntryPrice * 100) / 100,
+            notionalLeg1Usd: Math.round(Number(rem1Text) * p.leg1EntryPrice * 100) / 100,
             realizedPnlUsd: Math.round(((p.realizedPnlUsd ?? 0) + partRealized) * 100) / 100,
             attentionReason: reason,
             updatedAt: t,
@@ -1316,25 +1400,18 @@ export function createExDivEngine(options: ExDivEngineOptions) {
           job.status = 'attention';
           job.message = reason;
           job.updatedAt = t;
-          store.transaction(() => {
-            store.upsertPosition(position);
-            store.upsertJob(job);
-          });
+          finishJob(job, position);
           notify('exdiv-arb-fault', `【除息套利平仓残余敞口需人工核对】${event.name}：${reason}`);
-          const reply = { job, position };
-          recordAccepted(requestId, subject, operation, 'job', job.id, reply, pHash);
-          return reply;
+          return { job, position };
         } else {
           // BP0-5: 双腿均有剩余时严禁标 closed 或释放 L205 锁；扣减剩余数量保持 open 等待继续平仓
-          const rem1Text = rem1.toFixed(8).replace(/0+$/, '').replace(/\.$/, '') || '0';
-          const rem2Text = rem2.toFixed(8).replace(/0+$/, '').replace(/\.$/, '') || '0';
           completionLabel = `双腿部分平仓（剩余 ${leg1.symbol} ${rem1Text} / ${activeLeg2.symbol} ${rem2Text}，保持持仓与 L205 锁）`;
           position = {
             ...p,
             status: 'open',
             leg1Qty: rem1Text,
             leg2Qty: rem2Text,
-            notionalLeg1Usd: Math.round(rem1 * p.leg1EntryPrice * 100) / 100,
+            notionalLeg1Usd: Math.round(Number(rem1Text) * p.leg1EntryPrice * 100) / 100,
             realizedPnlUsd: Math.round(((p.realizedPnlUsd ?? 0) + partRealized) * 100) / 100,
             updatedAt: t,
           };
@@ -1343,20 +1420,23 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       job.status = 'completed';
       job.message = `实盘${completionLabel}：${leg1.symbol} ${leg1.filledQty}@${leg1FillPrice}，${activeLeg2.symbol} ${activeLeg2.filledQty}@${leg2FillPrice}`;
       job.updatedAt = t;
-      store.transaction(() => {
-        store.upsertPosition(position);
-        store.upsertJob(job);
-      });
+      finishJob(job, position);
       notify('exdiv-arb-progress', `【除息套利${preview.action === 'open' ? '建仓' : '平仓'}完成】${event.name}：${job.message}`);
-      const reply = { job, position };
-      recordAccepted(requestId, subject, operation, 'job', job.id, reply, pHash);
-      return reply;
-    } finally {
-      for (const k of symLocks) busyExecSymbols.delete(k);
+      return { job, position };
+    } catch (err) {
+      interrupted.set(job.id, job);
+      try {
+        recoverInFlight(false);
+      } catch (recoveryError) {
+        // 持续故障时不重发。已提交的 running 意图保持占用，下一轮用原号和已知回报再收敛。
+        log(`除息套利任务 ${job.id} 暂未恢复：${sanitizeErrorText(recoveryError)}`);
+      }
+      throw err;
     }
   }
 
-  function upsertAttentionPosition(
+  function attentionPosition(
+    job: ExDivJob,
     event: ExDivEvent,
     existingPos: ExDivPosition | null,
     preview: ExDivPreview,
@@ -1366,7 +1446,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     t: number,
   ): ExDivPosition {
     if (existingPos) {
-      return { ...existingPos, status: 'attention', attentionReason: reason, updatedAt: t };
+      return { ...existingPos, ...remainingAfterClose(job, leg1, leg2), status: 'attention', attentionReason: reason, updatedAt: t };
     }
     return {
       id: `exp-${randomUUID().slice(0, 12)}`,
@@ -1398,10 +1478,10 @@ export function createExDivEngine(options: ExDivEngineOptions) {
   }
 
   async function queryLegStatus(leg: ExDivJobLeg, sinceMs: number, signal: AbortSignal): Promise<LegFillOutcome> {
-    const settings = store.getSettings();
     if (leg.venue === 'binance') {
-      const resolved = accounts.resolveBinance(settings.binanceSource);
+      const resolved = resolveBn();
       if (!resolved) return { status: 'uncertain', filledQty: leg.filledQty, avgPrice: leg.avgPrice, remoteOrderId: leg.remoteOrderId, error: 'Binance 凭据不可用' };
+      if (resolved.key !== store.getAccountKey('binance')) throw accountMismatch();
       return await binance.queryOrder({
         binding: resolved.binding,
         credentials: resolved.credentials,
@@ -1415,10 +1495,11 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         signal,
       });
     }
-    const hlKey = accounts.resolveHl();
+    const hlKey = resolveXyz();
     if (!hlKey) return { status: 'uncertain', filledQty: leg.filledQty, avgPrice: leg.avgPrice, remoteOrderId: leg.remoteOrderId, error: 'Hyperliquid 凭据不可用' };
+    if (hlKey.key !== store.getAccountKey('hyperliquid-xyz')) throw accountMismatch();
     const res = await hlClient.reconcileOrder({
-      key: hlKey,
+      key: hlKey.credentials,
       coin: leg.symbol,
       cloid: leg.clientOrderId,
       sinceMs,
@@ -1456,17 +1537,9 @@ export function createExDivEngine(options: ExDivEngineOptions) {
           return pos;
         }
 
-        const t = now();
         for (const leg of relatedJob.legs) {
           if (leg.status === 'uncertain' || leg.status === 'submitted') {
-            const res = await queryLegStatus(leg, relatedJob.createdAt, signal);
-            leg.status = res.status;
-            leg.filledQty = res.filledQty;
-            leg.avgPrice = res.avgPrice;
-            leg.remoteOrderId = res.remoteOrderId;
-            leg.error = res.error;
-            leg.updatedAt = t;
-            store.upsertJobLeg(leg);
+            applyReport(leg, await queryLegStatus(leg, relatedJob.createdAt, signal));
           }
         }
 
@@ -1478,16 +1551,31 @@ export function createExDivEngine(options: ExDivEngineOptions) {
           return out;
         }
 
+        const t = now();
         const l1 = relatedJob.legs.find(l => l.legIndex === 1);
         const l2 = [...relatedJob.legs].reverse().find(l => l.legIndex === 2);
-        let updatedPos: ExDivPosition = { ...latestPos, updatedAt: t };
-
+        const closing = relatedJob.action === 'close';
+        if (relatedJob.eventId !== latestPos.eventId || relatedJob.mode !== latestPos.mode
+          || relatedJob.legs.some(leg => {
+            const first = leg.legIndex === 1;
+            const openSide = first ? latestPos.leg1Side : latestPos.leg2Side;
+            return leg.venue !== (first ? latestPos.leg1Venue : latestPos.leg2Venue)
+              || leg.symbol !== (first ? latestPos.leg1Symbol : latestPos.leg2Symbol)
+              || leg.reduceOnly !== closing || (closing ? leg.side === openSide : leg.side !== openSide);
+          })) {
+          throw new ContractError(409, 'position_changed', '原任务与持仓归属不一致，请人工核对');
+        }
+        let updatedPos: ExDivPosition = { ...latestPos, ...remainingAfterClose(relatedJob, l1, l2), updatedAt: t };
         const l1FilledNum = l1 ? Number(l1.filledQty) : 0;
         const l2FilledNum = l2 ? Number(l2.filledQty) : 0;
         const l1PriceNum = l1?.avgPrice ? Number(l1.avgPrice) : null;
         const l2PriceNum = l2?.avgPrice ? Number(l2.avgPrice) : null;
-
-        if (l1 && l2 && l1.status === 'filled' && l2.status === 'filled') {
+        const start = relatedJob.closeStart ?? latestPos;
+        const fullExit = l1 && l2 && cmp(start.leg1Qty, l1.filledQty) === 0 && cmp(start.leg2Qty, l2.filledQty) === 0;
+        const partialExit = relatedJob.closeStart && l1?.status === 'partial'
+          && units(updatedPos.leg1Qty) > 0n && units(updatedPos.leg2Qty) > 0n;
+        if (l1 && l2 && (l1.status === 'filled' || l1.status === 'partial') && l2.status === 'filled'
+          && (!closing || fullExit || partialExit)) {
           relatedJob.status = 'completed';
           relatedJob.message = '经查单核实两腿均已成交';
           if (relatedJob.action === 'open') {
@@ -1515,16 +1603,19 @@ export function createExDivEngine(options: ExDivEngineOptions) {
             ) * 100) / 100;
             updatedPos = {
               ...updatedPos,
-              status: 'closed',
-              leg1ClosePrice: c1,
-              leg2ClosePrice: c2,
+              ...(fullExit ? {
+                status: 'closed' as const,
+                leg1ClosePrice: c1, leg2ClosePrice: c2, closedAt: t,
+              } : {
+                status: 'open' as const,
+                notionalLeg1Usd: Math.round(Number(updatedPos.leg1Qty) * updatedPos.leg1EntryPrice * 100) / 100,
+              }),
               realizedPnlUsd: realized,
               attentionReason: null,
-              closedAt: t,
             };
           }
         } else if (l1 && (l1.status === 'canceled' || l1.status === 'rejected') && l1FilledNum === 0
-          && (!l2 || l2.status === 'pending' || l2.status === 'canceled' || l2.status === 'rejected')) {
+          && l2FilledNum === 0 && (!l2 || l2.status === 'pending' || l2.status === 'canceled' || l2.status === 'rejected')) {
           relatedJob.status = 'failed';
           relatedJob.message = '经查单核实两腿均未成交，已解除异常锁定';
           updatedPos = {
@@ -1602,6 +1693,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
   }
 
   async function evaluateAutoRules(signal: AbortSignal): Promise<void> {
+    recoverInFlight(false);
     const settings = store.getSettings();
     const rules = store.listAutoRules().filter(r => r.enabled);
     if (!rules.length) return;
@@ -1637,12 +1729,12 @@ export function createExDivEngine(options: ExDivEngineOptions) {
           let completedCount = 0;
           let attentionCount = 0;
           for (const pos of openPositions) {
-            const preview = await buildPreview({ action: 'close', positionId: pos.id, signal });
+            const checked = await buildPreview({ action: 'close', positionId: pos.id, signal });
             const res = await executePreview({
-              preview,
+              checked,
               requestId: randomUUID(),
               subject: 'auto-scheduler',
-              source: 'auto',
+              autoRule: rule,
               confirmUnverifiedExemption: rule.confirmUnverifiedExemption,
               signal,
             });
@@ -1680,7 +1772,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
             lastAction = `暂缓开仓：做空腿负资金费 ${worstNegFundingBp.toFixed(1)} bp > 上限 ${rule.maxNegFundingBp} bp`;
           } else if (remaining >= 10) {
             const slice = Math.min(rule.sliceNotionalUsd, remaining);
-            const preview = await buildPreview({
+            const checked = await buildPreview({
               action: 'open',
               eventId: event.id,
               notionalLeg1Usd: slice,
@@ -1688,10 +1780,10 @@ export function createExDivEngine(options: ExDivEngineOptions) {
               signal,
             });
             const res = await executePreview({
-              preview,
+              checked,
               requestId: randomUUID(),
               subject: 'auto-scheduler',
-              source: 'auto',
+              autoRule: rule,
               confirmUnverifiedExemption: rule.confirmUnverifiedExemption,
               signal,
             });
@@ -1739,6 +1831,45 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     }
   }
 
+  function rememberPreview(checked: CheckedPreview): ExDivPreview {
+    previews.set(checked.preview.previewId, checked);
+    return structuredClone(checked.preview);
+  }
+
+  async function confirmPreview(action: 'open' | 'close', body: unknown, requestId: string, subject: string, signal: AbortSignal) {
+    const hash = hashPayload(body);
+    const pending = pendingConfirmations.get(requestId);
+    if (pending) {
+      if (pending.subject !== subject || pending.hash !== hash || pending.action !== action) {
+        throw new ContractError(409, 'request_reused', '该请求编号已被其他操作占用，请刷新后重试');
+      }
+      return pending.result;
+    }
+    const replayed = idempotentReplay(requestId, subject, action, hash);
+    if (replayed) return replayed;
+    try {
+      const parsed = exactKeys(body, ['requestId', 'previewId'], action === 'open' ? ['confirmUnverifiedExemption'] : []);
+      prunePreviews();
+      const previewId = typeof parsed.previewId === 'string' ? parsed.previewId : '';
+      const checked = previews.get(previewId);
+      if (!checked || checked.preview.action !== action) {
+        throw new ContractError(409, 'preview_expired', '预览已过期或不存在，请重新预览后再确认提交');
+      }
+      previews.delete(previewId);
+      const result = executePreview({
+        checked, requestId, subject, signal, payloadHash: hash,
+        confirmUnverifiedExemption: parsed.confirmUnverifiedExemption === true,
+      });
+      pendingConfirmations.set(requestId, { subject, hash, action, result });
+      return await result;
+    } catch (err) {
+      recordIfDeterministicContractError(requestId, subject, action, hash, err);
+      throw err;
+    } finally {
+      pendingConfirmations.delete(requestId);
+    }
+  }
+
   return {
     stateView,
     refreshQuotes,
@@ -1755,7 +1886,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         notionalLeg1Usd: parsed.notionalLeg1Usd !== undefined ? Number(parsed.notionalLeg1Usd) : undefined,
         mode: parsed.mode === 'live' || parsed.mode === 'shadow' ? parsed.mode : undefined,
         signal,
-      });
+      }).then(rememberPreview);
     },
     previewClose: (body: unknown, signal: AbortSignal) => {
       const parsed = exactKeys(body, ['positionId']);
@@ -1763,65 +1894,14 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         action: 'close',
         positionId: typeof parsed.positionId === 'string' ? parsed.positionId : undefined,
         signal,
-      });
+      }).then(rememberPreview);
     },
-    async executeOpen(body: unknown, requestId: string, subject: string, signal: AbortSignal) {
-      const pHash = hashPayload(body);
-      const replayed = idempotentReplay(requestId, subject, 'open', pHash);
-      if (replayed) return replayed;
-      try {
-        const parsed = exactKeys(body, ['requestId', 'previewId'], ['confirmUnverifiedExemption']);
-        prunePreviews();
-        const previewId = typeof parsed.previewId === 'string' ? parsed.previewId : '';
-        const preview = previews.get(previewId);
-        if (!preview || preview.action !== 'open') {
-          throw new ContractError(409, 'preview_expired', '委托预览已过期或不存在，请重新点击预览后再确认提交');
-        }
-        previews.delete(previewId);
-        return await executePreview({
-          preview,
-          requestId,
-          subject,
-          source: 'manual',
-          confirmUnverifiedExemption: Boolean(parsed.confirmUnverifiedExemption),
-          payloadHash: pHash,
-          signal,
-        });
-      } catch (err) {
-        recordIfDeterministicContractError(requestId, subject, 'open', pHash, err);
-        throw err;
-      }
-    },
-    async executeClose(body: unknown, requestId: string, subject: string, signal: AbortSignal) {
-      const pHash = hashPayload(body);
-      const replayed = idempotentReplay(requestId, subject, 'close', pHash);
-      if (replayed) return replayed;
-      try {
-        const parsed = exactKeys(body, ['requestId', 'previewId']);
-        prunePreviews();
-        const previewId = typeof parsed.previewId === 'string' ? parsed.previewId : '';
-        const preview = previews.get(previewId);
-        if (!preview || preview.action !== 'close') {
-          throw new ContractError(409, 'preview_expired', '平仓预览已过期或不存在，请重新预览后再确认提交');
-        }
-        previews.delete(previewId);
-        return await executePreview({
-          preview,
-          requestId,
-          subject,
-          source: 'manual',
-          confirmUnverifiedExemption: true,
-          payloadHash: pHash,
-          signal,
-        });
-      } catch (err) {
-        recordIfDeterministicContractError(requestId, subject, 'close', pHash, err);
-        throw err;
-      }
-    },
+    executeOpen: (body: unknown, requestId: string, subject: string, signal: AbortSignal) =>
+      confirmPreview('open', body, requestId, subject, signal),
+    executeClose: (body: unknown, requestId: string, subject: string, signal: AbortSignal) =>
+      confirmPreview('close', body, requestId, subject, signal),
     reconcilePosition,
     dismissPosition,
-    recoverInFlightOnStartup,
     evaluateAutoRules,
     evaluateOpportunityAlerts,
     busyBinanceSymbols,

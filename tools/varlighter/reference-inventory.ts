@@ -1,3 +1,4 @@
+import { ReferenceDataError } from './reference-types.ts';
 import { isDeepStrictEqual } from 'node:util';
 import type { ReferenceEvent, ReferenceFill, ReferenceFunding } from './reference-types.ts';
 
@@ -27,9 +28,9 @@ function valid(row: Row) {
 function unique<T extends Row>(rows: readonly T[], key: (row: T) => string): T[] {
   const seen = new Map<string, T>();
   for (const row of rows) {
-    if (!valid(row)) throw new Error(`无效的参考记录 ${row.coin} @ ${row.at}`);
+    if (!valid(row)) throw new ReferenceDataError(`无效的参考记录 ${row.coin} @ ${row.at}`);
     const id = key(row), prev = seen.get(id);
-    if (prev && !isDeepStrictEqual(prev, row)) throw new Error(`同一参考记录的数据冲突 ${id}`);
+    if (prev && !isDeepStrictEqual(prev, row)) throw new ReferenceDataError(`同一参考记录的数据冲突 ${id}`);
     seen.set(id, row);
   }
   return [...seen.values()].sort((a, b) => a.at - b.at);

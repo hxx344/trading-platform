@@ -13,9 +13,10 @@ const timestamp = (x: number) => Number.isSafeInteger(x) && x >= 0;
 // XYZ 和 IO 都是行情流腿。只用对齐时的四个 1k 档，不拿 Rx 一档填缺失的深度。
 function quote(s: Sample, maxAgeMs: number) {
   const at = s.decisionAt ?? s.receivedAt;
-  const oldest = Math.min(s.aAt, s.bAt);
-  if (s.ratio !== 1 || ![s.t, s.receivedAt, at, s.aAt, s.bAt].every(timestamp)
-    || at < s.receivedAt || s.receivedAt < s.t || Math.max(s.aAt, s.bAt) > s.t || at - oldest > maxAgeMs
+  const legs = [s.aAt, s.bAt, s.aDepthAt ?? s.aAt, s.bDepthAt ?? s.bAt];
+  const oldest = Math.min(...legs);
+  if (s.ratio !== 1 || ![s.t, s.receivedAt, at, ...legs].every(timestamp)
+    || at < s.receivedAt || s.receivedAt < s.t || Math.max(...legs) > s.t || at - oldest > maxAgeMs
     || ![s.aBid0, s.aAsk0, s.bBid0, s.bAsk0].every(positive)
     || !positive(s.aBid1k) || !positive(s.aAsk1k) || !positive(s.bBid1k) || !positive(s.bAsk1k)
     || !(s.aBid1k <= s.aBid0 && s.aBid0 <= s.aAsk0 && s.aAsk0 <= s.aAsk1k)
@@ -71,7 +72,7 @@ export function replayReference(input: ReplayInput) {
   let qty = 0, entrySpread = 0, gross = 0, turnover = 0, funding = 0, peak = 0, drawdown = 0;
   let entries = 0, closed = 0, rejectedOpens = 0, insufficientDepth = 0, heldGaps = 0;
   let nextHour = 0, missingFunding = 0, fundingHours = 0, midpointFundingHours = 0;
-  let previous: Quote | null = null, terminal: Quote | null = null;
+  let terminal: Quote | null = null;
   const cost = (volume: number) => volume * (feeBps + slipBps) / 10_000;
 
   // 整点先给旧仓结算，再按信号交易。绝不用整点后的第一帧倒填估值。
@@ -104,17 +105,24 @@ export function replayReference(input: ReplayInput) {
     return true;
   }
 
-  let cursor = 0, matchedSignals = 0, invalidSamples = 0, validSamples = 0;
+  let cursor = 0, matchedSignals = 0, invalidSamples = 0, validSamples = 0, unverifiedDepth = 0;
   let lastSampleAt = -1, lastAvailableAt = -1;
+  const high = { aAt: -1, bAt: -1, aDepthAt: -1, bDepthAt: -1 };
   for (const s of input.samples) {
     if (s.symbol !== key || s.t < from || s.t >= to || s.receivedAt >= to || (s.decisionAt ?? 0) >= to) continue;
     const at = s.decisionAt ?? s.receivedAt;
-    const reversed = s.t <= lastSampleAt || at <= lastAvailableAt;
+    let reversed = s.t <= lastSampleAt || at <= lastAvailableAt;
+    for (const field of ['aAt', 'bAt', 'aDepthAt', 'bDepthAt'] as const) {
+      const seen = s[field];
+      if (seen == null || !timestamp(seen) || !timestamp(s.t) || seen > s.t) continue;
+      if (seen < high[field]) reversed = true;
+      else high[field] = seen;
+    }
     // 不可成交的帧同样推进时间，防止后到的旧价补成一笔本已错过的交易。
     if (timestamp(s.t)) lastSampleAt = Math.max(lastSampleAt, s.t);
     if (timestamp(at)) lastAvailableAt = Math.max(lastAvailableAt, at);
     const q = quote(s, maxAgeMs);
-    if (reversed || !q || q.oldest < from || (previous && (s.aAt < previous.s.aAt || s.bAt < previous.s.bAt))) {
+    if (reversed || !q || q.oldest < from) {
       invalidSamples++;
       if (qty && terminal) {
         heldGaps++;
@@ -124,9 +132,10 @@ export function replayReference(input: ReplayInput) {
       continue;
     }
     validSamples++;
-    if (qty && terminal && q.at - terminal.at > maxAgeMs) heldGaps++;
+    if (s.aDepthAt == null || s.bDepthAt == null) unverifiedDepth++;
+    if (qty && terminal && q.at - terminal.oldest > maxAgeMs) heldGaps++;
     settle(q.at, q);
-    previous = terminal = q;
+    terminal = q;
     const batch: Signal[] = [];
     while (cursor < events.length && events[cursor].at + delayMs <= q.oldest) {
       const e = events[cursor++];
@@ -159,13 +168,13 @@ export function replayReference(input: ReplayInput) {
   const endQty = qty;
   const forcedExit = !!qty && !!terminal && to - terminal.oldest <= maxAgeMs && mark(terminal, true);
   const missedSignals = events.length - matchedSignals;
-  const complete = !missedSignals && !invalidEvents && !brokenChain && !heldGaps && !insufficientDepth;
+  const complete = !missedSignals && !invalidEvents && !brokenChain && !heldGaps && !insufficientDepth && !unverifiedDepth;
   const matchedNetUsd = qty || missingFunding || !validSamples || (events.length && !matchedSignals)
     ? null : gross + funding - cost(turnover);
   const netUsd = complete ? matchedNetUsd : null;
   return {
     mode, signals: events.length, matchedSignals, missedSignals, pendingSignals, invalidEvents, brokenChain, validSamples, invalidSamples,
-    entries, closed, rejectedOpens, insufficientDepth, heldGaps, endQty, forcedExit, terminalAt: forcedExit ? terminal!.at : null,
+    entries, closed, rejectedOpens, insufficientDepth, unverifiedDepth, heldGaps, endQty, forcedExit, terminalAt: forcedExit ? terminal!.at : null,
     grossUsd: qty ? null : gross, feesUsd: turnover * feeBps / 10_000, slippageUsd: turnover * slipBps / 10_000,
     fundingHours, midpointFundingHours, missingFunding, fundingUsd: missingFunding ? null : funding,
     matchedNetUsd, netUsd, maxDrawdownUsd: netUsd === null ? null : drawdown,

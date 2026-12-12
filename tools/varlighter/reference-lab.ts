@@ -3,11 +3,11 @@ import { createReadStream } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { readHistory, readRates, requestInfo } from './reference-history.ts';
+import { readHistory, readRates } from './reference-history.ts';
 import { analyzeInventory } from './reference-inventory.ts';
 import { observe } from './reference-observe.ts';
 import { replayReference } from './reference-replay.ts';
-import type { ReferenceSample } from './reference-types.ts';
+import { ReferenceDataError, type ReferenceSample } from './reference-types.ts';
 
 function address(value?: string) {
   if (!value || !/^0x[0-9a-fA-F]{40}$/.test(value)) throw Error('公开地址无效');
@@ -18,7 +18,7 @@ async function selfTest() {
   const fill = { at: 100, pos: 0, qty: 1, tid: 1, oid: 1, price: 100, realizedPnlUsd: 0, feeUsd: 0, reduceOnly: false };
   const { events } = analyzeInventory([{ ...fill, coin: 'xyz:TEST', side: 'buy' }, { ...fill, coin: 'io:TEST', side: 'sell' }], []);
   const sample = { symbol: 'xyz:TEST|entropy:TEST', t: 110, receivedAt: 110, decisionAt: 110, ratio: 1,
-    aAt: 110, bAt: 110, aIndex: 100, bIndex: 100, aBid0: 100, aAsk0: 100, aBid1k: 100, aAsk1k: 100,
+    aAt: 110, bAt: 110, aDepthAt: 110, bDepthAt: 110, aIndex: 100, bIndex: 100, aBid0: 100, aAsk0: 100, aBid1k: 100, aAsk1k: 100,
     bBid0: 100, bAsk0: 100, bBid1k: 100, bAsk1k: 100 };
   const r = replayReference({ symbol: 'TEST', samples: [sample], events, funding: [], mode: 'guarded',
     from: 90, to: 120, delayMs: 10, maxAgeMs: 50, clipUsd: 300, feeBps: 1, slipBps: 0 });
@@ -64,7 +64,6 @@ export async function replayWindow(reference: string, dir: string, from: number,
 
 if (import.meta.main) {
   const [mode, dir, from, to, symbols] = process.argv.slice(2);
-  let upstream = false;
   try {
     let data;
     if (mode === '--self-test') data = await selfTest();
@@ -72,14 +71,13 @@ if (import.meta.main) {
       const reference = address(process.env.XYZ_REFERENCE);
       const xyz = process.env.XYZ_ACCOUNT ? address(process.env.XYZ_ACCOUNT) : undefined;
       const io = process.env.IO_ACCOUNT ? address(process.env.IO_ACCOUNT) : undefined;
-      if (mode === '--observe') data = await observe({ reference, xyz, io }, async body => {
-        try { return await requestInfo(body); } catch (err) { upstream = true; throw err; }
-      });
+      if (mode === '--observe') data = await observe({ reference, xyz, io });
       else if (mode === '--replay') data = await replayWindow(reference, dir, Number(from), Number(to), symbols.split(','));
       else throw Error('未知命令');
     }
     console.log(JSON.stringify({ ok: true, at: Date.now(), data }));
-  } catch {
+  } catch (err) {
+    const upstream = err instanceof ReferenceDataError;
     console.error(upstream ? '交易所暂不可用' : '请核对参数、输入数据和原型版本');
     process.exitCode = upstream ? 75 : 1;
   }

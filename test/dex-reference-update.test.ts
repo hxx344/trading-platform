@@ -78,6 +78,28 @@ test('更新前试跑、同版只查一次、下载断网和降级保留现版�
   assert.equal((await f.tick(3)).version, 3);
 });
 
+test('现版本损坏与升级同轮发生，后续回退仍有通过校验的旧版', async t => {
+  const f = fixture(t);
+  await f.tick(1);
+  await f.tick(2);
+  const state = f.state();
+  state.active.sources[files[0]] = 'bad';
+  writeFileSync(join(f.dir, 'versions.json'), JSON.stringify(state));
+  assert.equal((await f.tick(3)).version, 3);
+  const result = await f.tick(3, s => s[files[0]].endsWith(':1') ? f.data : 'broken');
+  assert.deepEqual(result, { version: 1, status: 'rolled-back', ok: true });
+});
+
+test('首装期间 HTTP 200 数据异常保留相同版本的恢复资格', async t => {
+  const f = fixture(t);
+  const sources: Sources = Object.fromEntries(files.map(name => [name, readFileSync('tools/varlighter/' + name, 'utf8')]));
+  sources['reference-history.ts'] += "\nglobalThis.fetch = async () => Response.json({unexpected:true});";
+  sources['reference-lab.ts'] = "process.env.XYZ_REFERENCE = '0x' + '1'.repeat(40);\n" + sources['reference-lab.ts'];
+  assert.equal(launch(sources, false), 'unavailable');
+  await assert.rejects(f.tick(1, (_, check) => check ? f.data : 'unavailable'), /deferred/);
+  assert.deepEqual(await f.tick(1), { version: 1, status: 'upgraded', ok: true });
+});
+
 test('候选试跑失败隔离版本，行情中断只推迟切换，旧报告不得沿用', async t => {
   const f = fixture(t);
   await f.tick(1);

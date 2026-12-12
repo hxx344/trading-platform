@@ -85,6 +85,13 @@ export async function cycle(dir: string, { key = publicKey, get = download, run 
       throw Error('版本文件校验失败');
     return m;
   }
+  function intact(bundle?: Bundle): bundle is Bundle {
+    if (!bundle) return false;
+    try { checked(bundle); return true; } catch { return false; }
+  }
+  for (const saved of [state.active, state.previous]) {
+    if (intact(saved)) state.highest = Math.max(state.highest, manifest(saved.release, key).version);
+  }
   function report(bundle: Bundle, status: string, result: Result) {
     const { version, commit } = checked(bundle);
     const ok = typeof result !== 'string';
@@ -116,7 +123,8 @@ export async function cycle(dir: string, { key = publicKey, get = download, run 
     const result = attempt(candidate, true);
     const version = checked(candidate).version;
     if (typeof result !== 'string') {
-      save(dir, 'versions.json', { highest: version, active: candidate, previous: state.active });
+      const previous = [state.active, state.previous].find(intact);
+      save(dir, 'versions.json', { highest: version, active: candidate, previous });
       return report(candidate, 'upgraded', result);
     }
     if (result === 'broken') {

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Sample } from '../src/varlighter/model.ts';
-import type { ReferenceEvent } from '../tools/varlighter/reference-types.ts';
+import type { ReferenceEvent, ReferenceSample } from '../tools/varlighter/reference-types.ts';
 import { replayReference } from '../tools/varlighter/reference-replay.ts';
 
-const sample = (t: number, a = 100, b = 100, other: Partial<Sample> = {}): Sample => ({
+const sample = (t: number, a = 100, b = 100, other: Partial<Sample & ReferenceSample> = {}): Sample & ReferenceSample => ({
+  aDepthAt: t, bDepthAt: t,
   symbol: 'xyz:NVDA|entropy:NVDA', t, receivedAt: t, decisionAt: t, ratio: 1, regime: 'rth', captureKind: 'decision',
   aAt: t, aMark: a, aIndex: a, aFunding: 999, aBid0: a, aAsk0: a, aBid1k: a, aAsk1k: a, aBid100k: null, aAsk100k: null,
   aBidRx: a, aAskRx: a, aRxAt: t, aBidTk: null, aAskTk: null, aTkAt: null, aTkQty: null, aTkReceivedAt: null,
@@ -103,6 +104,25 @@ test('错标的、错乘数、深度缺失、倒挂、过期、逆序或断链�
   const gap = run({ samples: [sample(110), sample(400)] });
   assert.deepEqual([gap.heldGaps, gap.netUsd, gap.maxDrawdownUsd], [1, null, null]);
   assert.throws(() => run({ clipUsd: 1_001 }), RangeError);
+});
+
+test('坏帧的有效腿独立防回退，持有期间按最早确认时间计算空窗', () => {
+  for (const field of ['aAt', 'bAt', 'aDepthAt', 'bDepthAt']) {
+    const result = run({ to: 400, samples: [sample(170, 105, 100, { bAsk1k: null }),
+      sample(180, 100, 100, { [field]: 110 }), sample(380, 105)] });
+    assert.deepEqual([result.entries, result.invalidSamples, result.netUsd], [0, 2, null]);
+  }
+  const gap = run({ to: 400, samples: [sample(250, 100, 100, { aAt: 110 }), sample(380, 102)] });
+  assert.deepEqual([gap.heldGaps, gap.netUsd], [1, null]);
+});
+
+test('顶档刷新不能为历史深度背书，缺深度时间仅保留片段估计', () => {
+  const legacy = run({ samples: [sample(110, 100, 100, { aDepthAt: undefined }), sample(300)] });
+  assert.deepEqual([legacy.unverifiedDepth, legacy.matchedNetUsd, legacy.netUsd], [1, 0, null]);
+  for (const bDepthAt of [109, 311]) {
+    const result = run({ samples: [sample(310, 100, 100, { bDepthAt })] });
+    assert.deepEqual([result.entries, result.invalidSamples, result.netUsd], [0, 1, null]);
+  }
 });
 
 test('整点只为旧仓结算，按实际小时费率和不晚于整点的名义额计，缺行或冲突留空', () => {

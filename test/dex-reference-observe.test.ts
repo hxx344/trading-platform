@@ -77,7 +77,9 @@ test('缺账户不臆造零仓，快照过期不推断对冲完成，网络与�
   }));
   assert.deepEqual(one.accounts?.rows, [{ symbol: 'MU', xyz: 1, io: null, imbalance: null }]);
   assert.deepEqual(one.quotes, []);
-  const stale = await observe({ reference, xyz, io }, fixture([], async () => snapshot(NOW - 31_000, '1')));
+  await assert.rejects(observe({ reference, xyz, io }, fixture([], async () => snapshot(NOW, '1'))), /场所不符/);
+  const stale = await observe({ reference, xyz, io }, fixture([], async body => body.dex === 'xyz'
+    ? snapshot(NOW - 31_000, '1') : { time: NOW - 31_000, assetPositions: [] }));
   assert.deepEqual([stale.accounts?.gap, stale.accounts?.rows[0].imbalance], ['stale', null]);
   await assert.rejects(observe({ reference, xyz }, fixture([], async () => snapshot(NOW, ''))));
   await assert.rejects(observe({ reference }, fixture(pair('MU', 10, 0, 1), async () => { throw new Error('offline'); })), /offline/);

@@ -1,3 +1,4 @@
+import { ReferenceDataError } from './reference-types.ts';
 import { readHistory, requestInfo, type InfoRequest } from './reference-history.ts';
 import { analyzeInventory } from './reference-inventory.ts';
 import type { ReferenceEvent } from './reference-types.ts';
@@ -73,15 +74,16 @@ async function positions(dex: 'xyz' | 'io', user: string | undefined, request: I
   if (!user) return null;
   const state = record(await request({ type: 'clearinghouseState', dex, user }));
   const at = time(state?.time), values = new Map<string, bigint>();
-  if (!at || !Array.isArray(state?.assetPositions)) throw new Error('账户快照无效');
+  if (!at || !Array.isArray(state?.assetPositions)) throw new ReferenceDataError('账户快照无效');
   for (const item of state.assetPositions) {
     const pos = record(record(item)?.position);
-    if (typeof pos?.coin !== 'string') throw new Error('缺少持仓标的');
+    if (typeof pos?.coin !== 'string') throw new ReferenceDataError('缺少持仓标的');
     if (!pos.coin.startsWith(`${dex}:`)) continue;
     const symbol = pos.coin.slice(dex.length + 1), qty = units(pos.szi);
-    if (!symbolPattern.test(symbol) || qty === null || values.has(symbol)) throw new Error('无效或重复的持仓');
+    if (!symbolPattern.test(symbol) || qty === null || values.has(symbol)) throw new ReferenceDataError('无效或重复的持仓');
     values.set(symbol, qty);
   }
+  if (state.assetPositions.length && !values.size) throw new ReferenceDataError('持仓快照与请求场所不符');
   return { at, values };
 }
 
@@ -107,12 +109,12 @@ function kind({ before, after }: ReferenceEvent) {
 
 /** 单次只读观察。定时器只触发采样，历史成交不论新旧均不能转成下单信号。 */
 export async function observe(settings: Settings, request: InfoRequest = requestInfo) {
-  if ([settings.xyz, settings.io].some(v => v !== undefined && !/^0x[0-9a-fA-F]{40}$/.test(v))) throw new Error('公开地址格式无效');
+  if ([settings.xyz, settings.io].some(v => v !== undefined && !/^0x[0-9a-fA-F]{40}$/.test(v))) throw new ReferenceDataError('公开地址格式无效');
   const to = Date.now(), from = to - 86_400_000;
   const { fills, funding, coverage } = await readHistory(settings.reference, from, to, request);
   const { events, summary } = analyzeInventory(fills, funding);
   const bySymbol = Object.entries(summary.bySymbol).map(([symbol, s]) => {
-    if (!symbolPattern.test(symbol)) throw new Error('无效的参考标的');
+    if (!symbolPattern.test(symbol)) throw new ReferenceDataError('无效的参考标的');
     return { symbol, events: s.events, unmatchedFills: s.unmatchedFills, unmatched: s.unmatched,
       chainBreaks: s.chainBreaks, lastBreakAt: s.lastBreakAt, reduceOnlyTail: s.reduceOnlyTail };
   });

@@ -37,11 +37,17 @@ export function syncLock(root: string, source: string) {
   catch { lock.close(); throw Error('本机同步锁不可用或该来源正在同步'); }
 }
 
+function archiveError(err: unknown): never {
+  if ((err as { errcode?: number })?.errcode === 13) throw Error('列式归档已满，保留原片，请扩容或转存');
+  throw err;
+}
+
 function open(dir: string, readOnly: boolean, limit = ARCHIVE_LIMIT) {
   const path = checkedPath(dir, DB);
   const old = safeFile(path);
-  const db = new DatabaseSync(path, { readOnly, timeout: 2000 });
+  let db: DatabaseSync | undefined;
   try {
+    db = new DatabaseSync(path, { readOnly, timeout: 2000 });
     db.exec('PRAGMA trusted_schema = OFF');
     if (!old?.size && !readOnly) {
       db.exec(`BEGIN IMMEDIATE;
@@ -66,15 +72,19 @@ function open(dir: string, readOnly: boolean, limit = ARCHIVE_LIMIT) {
     const schema = db.prepare('PRAGMA user_version').get()?.user_version;
     if (schema === 0 && !readOnly) {
       db.exec('BEGIN IMMEDIATE');
-      for (const block of db.prepare('SELECT * FROM blocks').iterate()) unpack(block as Stored);
+      if (db.prepare('PRAGMA integrity_check(1)').get()?.integrity_check !== 'ok') throw Error('旧归档索引校验失败');
       db.exec(`CREATE TABLE spans(name TEXT PRIMARY KEY,lo INTEGER NOT NULL,hi INTEGER NOT NULL) WITHOUT ROWID;
-        CREATE INDEX span_intervals ON spans(hi,lo);
-        INSERT INTO spans SELECT name,lo,hi FROM blocks;
-        PRAGMA user_version=1;
-        COMMIT`);
+        CREATE INDEX span_intervals ON spans(hi,lo)`);
+      // 直接使用已经过摘要验证的主表值。仅再查三个元数据字段时 SQLite 会复用旧索引。
+      const put = db.prepare('INSERT INTO spans(name,lo,hi) VALUES (?,?,?)');
+      for (const block of db.prepare('SELECT * FROM blocks').iterate()) {
+        unpack(block as Stored);
+        put.run(block.name, block.lo, block.hi);
+      }
+      db.exec('PRAGMA user_version=1; COMMIT');
     } else if (schema !== 1) throw Error('本地归档版本不兼容，请先重建索引');
     return db;
-  } catch (err) { db.close(); throw err; }
+  } catch (err) { db?.close(); archiveError(err); }
 }
 
 export function validateRow(row: LabRow) {
@@ -192,10 +202,8 @@ export function archiveSegments(dir: string, options: {
     }
     return { added, released, hotBytes: hot, archiveBytes: lstatSync(join(dir, DB)).size,
       hotLimitBytes: HOT_LIMIT, archiveLimitBytes: options.limitBytes ?? ARCHIVE_LIMIT };
-  } catch (err) {
-    if ((err as { errcode?: number })?.errcode === 13) throw Error('列式归档已满，保留原片，请扩容或转存');
-    throw err;
-  } finally { db.close(); }
+  } catch (err) { archiveError(err); }
+  finally { db.close(); }
 }
 
 export function readWindow(dir: string, from: number, to: number, consume: (row: LabRow) => void) {

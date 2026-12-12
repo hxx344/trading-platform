@@ -14,7 +14,7 @@ import {
   type MevWorkerStatusPayload,
 } from '../mev-worker/protocol.ts';
 import { MevError } from '../mev/engine.ts';
-import { SettingsError } from '../mev/risk.ts';
+import { parseSettings, SettingsError } from '../mev/risk.ts';
 import type { MevSetupView, MevStateView } from '../mev/views.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
 import type { MevRemoteConfig, MevRemoteSecrets } from './mev-config.ts';
@@ -27,6 +27,21 @@ const READ_TIMEOUT_MS = 6_000;
 const WRITE_TIMEOUT_MS = 15_000;
 const DEPLOY_TIMEOUT_MS = 45_000;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+
+function validEngineSnapshot(state: Record<string, unknown> | null, instanceId: string): boolean {
+  const obj = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
+  const rows = (v: unknown, key: string) => Array.isArray(v) && v.every(row => obj(row) && typeof row[key] === 'string');
+  if (state?.mode !== 'live' && state?.mode !== 'observe') return false;
+  try { parseSettings(state.settings); } catch { return false; }
+  const w = state.worker, head = state.head;
+  return obj(w) && (w.status === 'online' || w.status === 'degraded') && w.stale === false && w.instanceId === instanceId
+    && obj(state.verification) && typeof state.verification.ok === 'boolean'
+    && (head === null || (obj(head) && [head.number, head.ageSec, head.baseFeeGwei].every(Number.isFinite)))
+    && obj(state.today) && rows(state.today.profits, 'symbol') && obj(state.today.observed)
+    && [state.directory, state.counters, state.totals, w.mevShare, w.mempool, w.discovery].every(obj)
+    && rows(state.transactions, 'hash') && rows(state.builders, 'endpoint') && rows(state.tokens, 'address')
+    && rows(state.pools, 'id') && rows(state.opportunities, 'path');
+}
 
 export interface RemoteMevOptions {
   config: MevRemoteConfig;
@@ -246,17 +261,8 @@ export function openRemoteMev(options: RemoteMevOptions): MevManager {
       });
       if (epoch !== pollEpoch || shut) return;
       const stage = (state?.setup as Partial<MevSetupView> | undefined)?.stage;
-      const worker = state?.worker as Partial<MevStateView['worker']> | undefined;
       const setupOnly = state?.mode === undefined && (stage === 'none' || stage === 'wallet' || stage === 'deploying');
-      const obj = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
-      if (!setupOnly && !((state?.mode === 'live' || state?.mode === 'observe')
-        && obj(state.settings) && Number.isFinite(state.settings.minNetUsd)
-        && obj(state.verification) && typeof state.verification.ok === 'boolean'
-        && obj(state.today) && Array.isArray(state.today.profits) && obj(state.today.observed)
-        && [state.directory, state.counters, state.totals, worker?.mevShare, worker?.mempool, worker?.discovery].every(obj)
-        && [state.transactions, state.builders, state.tokens, state.pools, state.opportunities].every(Array.isArray)
-        && (worker?.status === 'online' || worker?.status === 'degraded') && worker.stale === false
-        && worker.instanceId === status.instanceId)) {
+      if (!setupOnly && !validEngineSnapshot(state, status.instanceId)) {
         throw new Error('远端完整状态缺失或无效');
       }
       lastState = state;

@@ -128,7 +128,7 @@ test('Worker 配置与 LoadCredential 密钥加载：遵守 L211，拒绝私钥�
 
 function engineSnapshot(instanceId = 'i1', minNetUsd = 1) {
   return {
-    mode: 'observe', settings: { ...DEFAULT_SETTINGS, minNetUsd },
+    mode: 'observe', head: { number: 10, ageSec: 1, baseFeeGwei: 2 }, settings: { ...DEFAULT_SETTINGS, minNetUsd },
     worker: { mode: 'remote', instanceId, status: 'online', stale: false, lastHeartbeatAt: Date.now(), error: null,
       mevShare: {}, mempool: {}, discovery: {} },
     today: { profits: [], observed: { count: 0, netUsd: 0 }, gasSpentEth: 0, bribeEth: 0, reservedEth: 0, budgetEth: 1, success: 0, reverted: 0 },
@@ -156,6 +156,8 @@ test('心跳正常不能续期旧快照，持续失败告警且仅完整恢复�
       if (failure === '503') return Response.json({ message: '不可用' }, { status: 503, headers });
       if (failure === 'malformed') {
         const partial = engineSnapshot('i1', clock);
+        if (missing === 'null-list-item') return Response.json({ ...partial, transactions: [null] }, { headers });
+        if (missing === 'tx-hash') return Response.json({ ...partial, transactions: [{ status: 'sent' }] }, { headers });
         return new Response(JSON.stringify(partial, (k, v) => k === missing ? undefined : v), { headers });
       }
       if (failure === 'timeout') throw new Error('timeout');
@@ -180,7 +182,7 @@ test('心跳正常不能续期旧快照，持续失败告警且仅完整恢复�
   assert.equal(read().worker.status, 'degraded');
   assert.match(read().worker.error ?? '', /完整状态/);
   assert.equal(read().settings.minNetUsd, 10_000);
-  for (missing of ['verification', 'transactions', 'instanceId', 'settings']) {
+  for (missing of ['verification', 'transactions', 'instanceId', 'settings', 'builderEndpoints', 'baseFeeGwei', 'null-list-item', 'tx-hash']) {
     await poll();
     assert.equal(read().worker.stale, true, missing);
     assert.equal(read().settings.minNetUsd, 10_000);

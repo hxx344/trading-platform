@@ -793,12 +793,13 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
       const fast = await read('report-summary');
       // 真实的空列表是有效读数。空对象和错误封装不能被投影器转换成正常的零仓。
       const project = (state: unknown, live: unknown, scalp: unknown, arb: unknown) => {
+        const validRows = (value: unknown) => Array.isArray(value) && value.every(isObj);
         const result = {
-          state: isObj(state) && Array.isArray(state.rows) ? projectDexState(state) : null,
-          live: isObj(live) && Array.isArray(live.positions) ? projectDexLive(live) : null,
-          scalp: isObj(scalp) && Array.isArray(scalp.positions) ? projectDexScalp(scalp) : null,
-          arb: isObj(arb) && (Array.isArray(arb.candidates)
-            || (isObj(arb.summary) && Number.isFinite(arb.summary.openPositions) && Number.isFinite(arb.candidateCount)))
+          state: isObj(state) && validRows(state.rows) ? projectDexState(state) : null,
+          live: isObj(live) && validRows(live.positions) ? projectDexLive(live) : null,
+          scalp: isObj(scalp) && validRows(scalp.positions) ? projectDexScalp(scalp) : null,
+          arb: isObj(arb) && ('candidates' in arb ? validRows(arb.candidates)
+            : isObj(arb.summary) && Number.isFinite(arb.summary.openPositions) && Number.isFinite(arb.candidateCount))
             ? projectDexArb(arb) : null,
         };
         if (!Object.values(result).some(Boolean)) throw new Error('DEX 摘要缺少有效数据');

@@ -828,7 +828,9 @@ test('日报专项修复边界：永续停止与单所停滞不误报 all_live�
     assert.equal(report.facts.sources.find(s => s.id === 'dex')?.status, 'ok');
   }
   for (const [status, body] of [[503, null], [200, null], [200, { live: 'invalid' }], [200, { live: {} }],
-    [200, { state: { error: 'reader down' } }], [404, null], [404, {}]] as const) {
+    [200, { state: { error: 'reader down' } }], [200, { live: { positions: [null] } }], [200, { state: { rows: [1] } }],
+    [200, { arb: { candidates: [null], summary: { openPositions: 0 }, candidateCount: 0 } }],
+    [404, null], [404, {}], [404, { positions: [null] }]] as const) {
     const paths: string[] = [];
     const report = await collectDailyReportContext(makeBase({
       dexForward: async req => { paths.push(req.path); return { status: req.path === 'report-summary' ? status : 200, body }; },

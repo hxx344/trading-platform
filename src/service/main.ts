@@ -111,6 +111,7 @@ import { createWatch, watchLoop, watchSummary, type Watch } from './watch.ts';
 import { clearCrashRecord, crashReportKey, installCrashGuard, readCrashRecord } from '../crash-guard.ts';
 import { createHostStatus, processLoopHistogram } from '../host-status.ts';
 import { readCrowdSec } from './crowdsec.ts';
+import { createXyzLabReader } from './xyz-lab.ts';
 import { HEALTH_TICK_MS, createHealthWatch, type HealthWatch } from './health-watch.ts';
 import { DEPENDENCY_HISTORY_FILE, historyOpenError, openDependencyHistory, unavailableHistory, type DependencyHistory } from './dependency-history.ts';
 import { openMev, type MevOptions } from './mev.ts';
@@ -1382,6 +1383,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
       host: hostView,
       status: statusView,
       crowdsec: readCrowdSec,
+      xyzLab: createXyzLabReader(),
       summary: { setInterval: (minutes: number) => summary.setInterval(minutes), sendNow: () => summary.sendNow() },
       feishuAlerts: { view: () => alertSettings.view(), save: (body: unknown) => alertSettings.save(body) },
       ...(logs ? { logs: (filter: 'all' | 'problems', before: number | null, limit: number) => logs.page({ filter, before, limit }) } : {}),

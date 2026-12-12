@@ -23,6 +23,7 @@ test('every address keeps its entry and gets the workspace of the plan', () => {
     ['#/cap-yt', 'cap-yt', '链上'],
     ['#/fundingbook', 'fundingbook', '策略与风险'], ['#/fundingbook/plan', 'fundingbook', '策略与风险'], ['#/fundingbook/paper', 'fundingbook', '策略与风险'], ['#/fundingbook/settings', 'fundingbook', '策略与风险'], ['#/fundingbook/unknown', 'status', '系统'],
     ['#/options', 'options', '期权'], ['#/options/rfq', 'options', '期权'], ['#/options/performance', 'options', '期权'], ['#/options/iv', 'options', '期权'],
+    ['#/xyz-lab', 'xyz-lab', '研究室'],
     ['#/status', 'status', '系统'], ['#/logs', 'logs', '系统'], ['#/feishu-alerts', 'feishu-alerts', '系统'], ['#/settings', 'settings', '系统'], ['#/unknown', 'status', '系统'],
   ];
   for (const [hash, entry, workspace] of cases) {
@@ -38,13 +39,14 @@ test('entries keep the addresses the pages had before the regrouping', () => {
 
 test('groups follow the plan order and leave out workspaces without an entry', () => {
   const all = workspaceGroups(new Set(Object.keys(navEntries) as NavEntry[]));
-  assert.deepEqual(all.map(group => group.label), ['总览与资产', '市场与机会', '交易中心', '策略与风险', '期权', '链上', '系统']);
+  assert.deepEqual(all.map(group => group.label), ['总览与资产', '市场与机会', '交易中心', '策略与风险', '期权', '链上', '研究室', '系统']);
+  assert.deepEqual(all.find(group => group.id === 'research')!.entries, ['xyz-lab']);
   assert.deepEqual(all.find(group => group.id === 'onchain')!.entries, ['mev', 'chain-arb', 'apyx', 'cap-yt']);
   assert.deepEqual(all.find(group => group.id === 'strategy')!.entries, ['fundingbook'], '配对组已下线，策略与风险只剩资金费组合');
   assert.deepEqual(all[0]!.entries, ['asset', 'positions', 'daily-report'], '持仓在资产之后，AI 每日汇报在持仓之后');
   assert.deepEqual(all.at(-1)!.entries, ['status', 'logs', 'crowdsec', 'feishu-alerts', 'settings']);
   assert.deepEqual(all.find(group => group.id === 'trading')!.entries, ['oil', 'hynix', 'goldoil', 'native-spread', 'native-accounts', 'varlighter', 'cex-wick', 'exdiv-arb'], '海力士在原油之后，金油之后是原生跨所与交易账户，随后是 DEX 价差、CEX 接针与除息套利');
-  assert.deepEqual(all.map(group => group.id), ['overview', 'market', 'trading', 'strategy', 'options', 'onchain', 'system']);
+  assert.deepEqual(all.map(group => group.id), ['overview', 'market', 'trading', 'strategy', 'options', 'onchain', 'research', 'system']);
   // A service with no module configured (an empty config.json is valid since the pairs were retired).
   const bare = workspaceGroups(new Set<NavEntry>(['status', 'logs', 'settings']));
   assert.deepEqual(bare.map(group => [group.label, group.entries]), [['系统', ['status', 'logs', 'settings']]]);

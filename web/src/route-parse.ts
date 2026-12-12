@@ -1,4 +1,4 @@
-// The page's views live in the address hash (#/status, #/logs, #/crowdsec, #/feishu-alerts, #/settings, #/daily-report, #/oil, #/hynix, #/goldoil, #/options[/positions|/orders|/performance|/rfq|/iv|/ai], #/monitor, #/asset, #/positions, #/news, #/varlighter[/ready|/settings|/arb|/maker|/order-bench|/accounts], #/mev[/opportunities|/transactions|/pools|/settings|/deploy], #/fundingbook[/plan|/paper|/settings]), so a reload or a shared
+// The page's views live in the address hash (#/status, #/logs, #/crowdsec, #/xyz-lab, #/feishu-alerts, #/settings, #/daily-report, #/oil, #/hynix, #/goldoil, #/options[/positions|/orders|/performance|/rfq|/iv|/ai], #/monitor, #/asset, #/positions, #/news, #/varlighter[/ready|/settings|/arb|/maker|/order-bench|/accounts], #/mev[/opportunities|/transactions|/pools|/settings|/deploy], #/fundingbook[/plan|/paper|/settings]), so a reload or a shared
 // link opens the same view. The default page is 运行状态: `#/`, an empty hash and any unknown address (including the
 // retired ASTER pairs' `#/pair/<id>`, docs/pair-removal.md) open #/status. Kept free of the DOM so the server-side tests can import it.
 import { VENUES, type Venue } from '../../src/contracts.ts';
@@ -7,7 +7,7 @@ import type { CexWickTab } from './cex-wick-form.ts';
 import type { ApyxTab } from './apyx-exec-form.ts';
 import type { ExDivTab } from './exdiv-arb-form.ts';
 import { nativePair } from './native-spread-form.ts';
-export type Route = { page: 'native-spread'; pair: NativePair | null } | { page: 'native-accounts'; venue: Venue | null } | { page: 'status' } | { page: 'logs' } | { page: 'crowdsec' } | { page: 'feishu-alerts' } | { page: 'settings' } | { page: 'daily-report' } | { page: 'oil' } | { page: 'hynix' } | { page: 'goldoil' } | { page: 'options'; tab: 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv' | 'ai' } | { page: 'monitor' } | { page: 'asset' } | { page: 'positions' } | { page: 'news' } | { page: 'var-screener' } | { page: 'token-regime'; tokenId: string | null } | { page: 'varlighter'; tab: VarLighterTab } | { page: 'mev'; tab: MevTab } | { page: 'chain-arb' } | { page: 'apyx'; tab: ApyxTab } | { page: 'cap-yt' } | { page: 'fundingbook'; tab: FundingBookTab } | { page: 'cex-wick'; tab: CexWickTab } | { page: 'exdiv-arb'; tab: ExDivTab };
+export type Route = { page: 'native-spread'; pair: NativePair | null } | { page: 'native-accounts'; venue: Venue | null } | { page: 'status' } | { page: 'logs' } | { page: 'crowdsec' } | { page: 'xyz-lab' } | { page: 'feishu-alerts' } | { page: 'settings' } | { page: 'daily-report' } | { page: 'oil' } | { page: 'hynix' } | { page: 'goldoil' } | { page: 'options'; tab: 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv' | 'ai' } | { page: 'monitor' } | { page: 'asset' } | { page: 'positions' } | { page: 'news' } | { page: 'var-screener' } | { page: 'token-regime'; tokenId: string | null } | { page: 'varlighter'; tab: VarLighterTab } | { page: 'mev'; tab: MevTab } | { page: 'chain-arb' } | { page: 'apyx'; tab: ApyxTab } | { page: 'cap-yt' } | { page: 'fundingbook'; tab: FundingBookTab } | { page: 'cex-wick'; tab: CexWickTab } | { page: 'exdiv-arb'; tab: ExDivTab };
 const CEX_WICK_ROUTE_TABS: readonly CexWickTab[] = ['universe', 'settings', 'history'];
 const EXDIV_ROUTE_TABS: readonly ExDivTab[] = ['desk', 'positions', 'settings'];
 const APYX_ROUTE_TABS: readonly ApyxTab[] = ['trade', 'wallet', 'history', 'flash-loop'];
@@ -19,6 +19,7 @@ export type VarLighterTab = 'overview' | 'ready' | 'settings' | 'arb' | 'maker' 
 
 export function parseRoute(hash: string): Route {
   if (hash === '#/status') return { page: 'status' };
+  if (hash === '#/xyz-lab') return { page: 'xyz-lab' };
   if (hash === '#/crowdsec') return { page: 'crowdsec' };
   if (hash === '#/logs') return { page: 'logs' };
   if (hash === '#/feishu-alerts') return { page: 'feishu-alerts' };

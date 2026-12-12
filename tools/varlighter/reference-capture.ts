@@ -1,4 +1,7 @@
-import { createServer, type Server, type ServerResponse } from 'node:http';
+import { randomBytes } from 'node:crypto';
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { isIPv4 } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import { pipeline } from 'node:stream';
@@ -60,20 +63,209 @@ function sendBatch(res: ServerResponse, path: string, reader: Reader) {
   pipeline(frames(), res, () => {});
 }
 
-// 只接受指定设备直接发来的请求，不信任转发头。没有配置时不开端口。
-export function exportServer(dir: string, version: number, host: string, peer: string,
-  reader = segmentReader(dir), metrics?: () => Record<string, unknown> | undefined) {
-  if (!tailAddress(host) || !tailAddress(peer) || host === peer) throw Error('专网地址无效');
-  const server = createServer({ requestTimeout: 5000, headersTimeout: 5000, maxHeaderSize: 4096 }, (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    if (req.socket.localAddress !== host || req.socket.remoteAddress !== peer || req.method !== 'GET'
-      || req.headers.host !== host + ':' + PORT || req.headers.origin !== undefined || req.headers['x-xyz-lab'] !== '1') {
+// 九文件通道与平台各自可独立运行。回传只接受一轮结构化的展示数据，不接收任意文本、路径或指令。
+export const LAB_SYMBOLS = ['NVDA', 'DRAM', 'SNDK', 'EWY', 'MU', 'SOXL', 'NBIS'] as const;
+export const PROGRESS_PORT = 18744;
+const LOCAL = '127.0.0.1', POST_LIMIT = 4096, VIEW_LIMIT = 32 * 1024;
+const stages = ['sync', 'replay', 'review', 'done', 'blocked'] as const;
+export type Stage = typeof stages[number];
+type Score = { symbol: string; samples: number; gaps: number; signals: number; entries: number;
+  netUsd: number | null; drawdownUsd: number | null };
+export type Round = { from: number; to: number; version: number } & (
+  | { kind: 'replay'; pairs: Score[] }
+  | { kind: 'performance'; samples: number; beforeMs: number; afterMs: number }
+);
+export type Update = { revision: number; published: number; stage: Stage; round: Round | null };
+type Iteration = Omit<Update, 'round'> & { at: number; rounds: Round[] };
+const count = (n: number) => Number.isSafeInteger(n) && n >= 0 && n < 1e13;
+const positive = (n: number) => count(n) && n > 0;
+function fields(obj: unknown, keys: string) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj) || Object.keys(obj).sort().join(' ') !== keys
+    || !keys.split(' ').every(k => Object.hasOwn(obj, k))) throw Error('字段无效');
+}
+
+function validateRound(r: Round, at: number, published: number) {
+  if (!positive(r.version) || r.version > published || !positive(r.from) || !positive(r.to) || r.to > at
+    || r.to <= r.from || r.to - r.from > 86_400_000) throw Error('窗口无效');
+  if (r.kind === 'performance') {
+    fields(r, 'afterMs beforeMs from kind samples to version');
+    if (!positive(r.samples) || ![r.beforeMs, r.afterMs].every(n => Number.isFinite(n) && n > 0 && n < 86_400_000)) throw Error('耗时无效');
+    return;
+  }
+  fields(r, 'from kind pairs to version');
+  if (r.kind !== 'replay' || !Array.isArray(r.pairs) || r.pairs.length !== LAB_SYMBOLS.length) throw Error('回放标的无效');
+  for (const [i, p] of r.pairs.entries()) {
+    fields(p, 'drawdownUsd entries gaps netUsd samples signals symbol');
+    if (p.symbol !== LAB_SYMBOLS[i] || ![p.samples, p.gaps, p.signals, p.entries].every(count)
+      || p.entries > p.signals || p.entries > p.samples) throw Error('回放计数无效');
+    if (p.netUsd === null && p.drawdownUsd === null) continue;
+    if (!p.entries || p.gaps || p.netUsd === null || p.drawdownUsd === null || !Number.isFinite(p.netUsd)
+      || Math.abs(p.netUsd) >= 1e12 || !Number.isFinite(p.drawdownUsd) || p.drawdownUsd < 0 || p.drawdownUsd >= 1e12) throw Error('回放结果无效');
+  }
+}
+
+function readIteration(path: string): Iteration | null {
+  const before = lstatSync(path, { throwIfNoEntry: false });
+  if (!before) return null;
+  if (!before.isFile() || before.nlink !== 1 || before.size > VIEW_LIMIT) throw Error('摘要文件无效');
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size !== before.size || stat.dev !== before.dev || stat.ino !== before.ino) throw Error('摘要文件已变更');
+    const data = Buffer.alloc(stat.size);
+    if (readSync(fd, data) !== data.length) throw Error('读取摘要失败');
+    const it: Iteration = JSON.parse(data.toString());
+    fields(it, 'at published revision rounds stage');
+    if (!positive(it.revision) || !positive(it.at) || !positive(it.published) || !stages.includes(it.stage)
+      || !Array.isArray(it.rounds) || it.rounds.length > 8) throw Error('摘要无效');
+    for (const r of it.rounds) validateRound(r, it.at, it.published);
+    return it;
+  } finally { closeSync(fd); }
+}
+
+function storeProgress(dir: string, reader: Reader) {
+  const path = join(dir, 'progress-v1.json');
+  let current: Iteration | null = null, unreadable = false;
+  try { reader.checkDirectory(); current = readIteration(path); }
+  catch { unreadable = true; console.error('迭代摘要不可读，保留原文件并继续采集'); }
+  return {
+    read: () => current,
+    update(input: Update) {
+      if (unreadable) return 503;
+      const now = Date.now(), previous = current?.revision ?? 0;
+      fields(input, 'published revision round stage');
+      const { revision, published, stage, round } = input;
+      if (!count(revision) || !positive(published) || !stages.includes(stage)
+        || (stage === 'done') !== (round !== null)) return 400;
+      if (round) validateRound(round, now, published);
+      if (revision !== previous) {
+        // 应答丢失时，仅同一笔请求可重发。迟到的旧任务不能覆盖新进度。
+        return current && revision + 1 === previous && published === current.published && stage === current.stage
+          && (!round || JSON.stringify(round) === JSON.stringify(current.rounds[0])) ? 200 : 409;
+      }
+      if (current && (current.at > now || current.published > published)) return 409;
+      const rounds = current?.rounds ?? [];
+      if (round && rounds.some(r => r.kind === round.kind && r.to > round.to)) return 409;
+      const next: Iteration = { revision: previous + 1, at: now, stage, published,
+        rounds: round ? [round, ...rounds.filter(r => r.kind !== round.kind || r.from !== round.from || r.to !== round.to)].slice(0, 8) : rounds };
+      const bytes = JSON.stringify(next);
+      if (Buffer.byteLength(bytes) > VIEW_LIMIT / 2) return 413;
+      reader.checkDirectory();
+      const part = join(dir, '.progress-' + randomBytes(12).toString('hex'));
+      const fd = openSync(part, 'wx', 0o600);
+      try {
+        try { writeFileSync(fd, bytes); fsyncSync(fd); } finally { closeSync(fd); }
+        reader.checkDirectory();
+        renameSync(part, path);
+      } catch (err) {
+        reader.checkDirectory();
+        unlinkSync(part);
+        throw err;
+      }
+      current = next;
+      return 200;
+    },
+  };
+}
+
+type StreamStats = {
+  from: number; to: number; elapsedMs: number; cpuSystemUs: number; cpuUserUs: number; rssBytes: number;
+  legs: Record<string, { messages: number; advances: number }>;
+  pairs: Record<string, { samples: number; gaps: { stale?: number } }>;
+};
+function publicStream(stats: Record<string, unknown> | undefined) {
+  if (!stats) return null;
+  const m = stats as StreamStats;
+  return {
+    from: m.from, to: m.to, cpuPercent: (m.cpuUserUs + m.cpuSystemUs) / m.elapsedMs / 10, rssBytes: m.rssBytes,
+    pairs: LAB_SYMBOLS.map(symbol => {
+      const a = m.legs['xyz:' + symbol], b = m.legs['io:' + symbol], pair = m.pairs['xyz:' + symbol + '|entropy:' + symbol];
+      return { symbol, xyz: a.messages, io: b.messages, advances: a.advances + b.advances, samples: pair.samples, stale: pair.gaps.stale ?? 0 };
+    }),
+  };
+}
+
+// 与采集进程同寿命。重绑专网端口时仍使用同一个修订号和同一份内存快照。
+export function progressState(dir: string, version: number, reader: Reader, metrics?: () => Record<string, unknown> | undefined) {
+  const startedAt = Date.now(), store = storeProgress(dir, reader);
+  return {
+    update: store.update,
+    view() {
+      const { spool } = reader.index();
+      return { schema: 1 as const, version, startedAt, segments: spool.segments, bytes: spool.compressedBytes,
+        lastSealMs: spool.lastSealMs, stream: publicStream(metrics?.()), iteration: store.read() };
+    },
+  };
+}
+type Progress = ReturnType<typeof progressState>;
+
+function sendProgress(res: ServerResponse, progress: Progress) {
+  const body = JSON.stringify(progress.view());
+  if (Buffer.byteLength(body) > VIEW_LIMIT) throw Error('摘要超长');
+  res.setHeader('Content-Type', 'application/json');
+  res.end(body);
+}
+
+async function receiveProgress(req: IncomingMessage, res: ServerResponse, progress: Progress) {
+  try {
+    const length = Number(req.headers['content-length']);
+    if (req.headers['content-type'] !== 'application/json' || req.headers['transfer-encoding'] !== undefined
+      || !positive(length) || length > POST_LIMIT) { res.writeHead(413).end(); return; }
+    const blocks: Buffer[] = [];
+    let received = 0;
+    for await (const chunk of req) {
+      received += chunk.length;
+      if (received > length) throw Error('超长');
+      blocks.push(chunk);
+    }
+    if (received !== length || !req.complete || req.aborted) throw Error('未收齐');
+    const input = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(blocks)));
+    res.writeHead(progress.update(input)).end();
+  } catch { if (!res.headersSent) res.writeHead(400).end(); }
+}
+
+function limitedServer(handler: (req: IncomingMessage, res: ServerResponse) => void) {
+  const server = createServer({ requestTimeout: 5000, headersTimeout: 5000, maxHeaderSize: 4096 }, handler);
+  server.maxConnections = 4;
+  server.maxRequestsPerSocket = 1;
+  server.setTimeout(15_000);
+  return server;
+}
+
+function authorized(req: IncomingMessage, local: string, remote: string, port: number) {
+  return req.socket.localAddress === local && req.socket.remoteAddress === remote && req.headers.host === local + ':' + port
+    && req.headers.origin === undefined && req.headers['x-xyz-lab'] === '1';
+}
+
+// 平台取摘要的独立回环监听。绝不复用可读取原始分片或回传结果的处理器。
+export function progressServer(progress: Progress) {
+  return limitedServer((req, res) => {
+    if (!authorized(req, LOCAL, LOCAL, PROGRESS_PORT) || req.method !== 'GET' || req.url !== '/v1/progress') {
       res.writeHead(403).end(); return;
     }
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    try { sendProgress(res, progress); } catch { res.writeHead(503).end(); }
+  });
+}
+
+// 只接受指定设备直接发来的请求，不信任转发头。没有配置时不开端口。
+export function exportServer(dir: string, version: number, host: string, peer: string,
+  reader = segmentReader(dir), metrics?: () => Record<string, unknown> | undefined,
+  progress = progressState(dir, version, reader, metrics), localReady = () => false) {
+  if (!tailAddress(host) || !tailAddress(peer) || host === peer) throw Error('专网地址无效');
+  return limitedServer((req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (!authorized(req, host, peer, PORT)) { res.writeHead(403).end(); return; }
+    if (req.method === 'POST' && req.url === '/v1/result') { void receiveProgress(req, res, progress); return; }
+    if (req.method !== 'GET') { res.writeHead(403).end(); return; }
     try {
       if (!req.url || req.url.length > MAX_PATH) { res.writeHead(404).end(); return; }
-      if (req.url === '/v1/index') {
+      if (req.url === '/v1/progress') {
+        res.setHeader('X-XYZ-Local', localReady() ? '1' : '0');
+        sendProgress(res, progress);
+      } else if (req.url === '/v1/index') {
         const { spool, ...index } = reader.index();
         const telemetry = { spool, stream: metrics?.() ?? null };
         res.setHeader('Content-Type', 'application/json');
@@ -86,11 +278,6 @@ export function exportServer(dir: string, version: number, host: string, peer: s
       } else res.writeHead(404).end();
     } catch { res.writeHead(404).end(); }
   });
-  server.maxConnections = 4;
-  // 客户端每次取回独用一条连接，限制同一连接流水线堆积多个未发完的大包。
-  server.maxRequestsPerSocket = 1;
-  server.setTimeout(15_000);
-  return server;
 }
 
 export function startCapture(dir: string, version: number, onSampleSealed?: () => void) {
@@ -98,8 +285,15 @@ export function startCapture(dir: string, version: number, onSampleSealed?: () =
   const peer = process.env.XYZ_PEER;
   if (!reference || !/^0x[a-fA-F0-9]{40}$/.test(reference) || (peer && !tailAddress(peer))) throw Error('采集参数错误');
   const spool = openSpool(dir, version, onSampleSealed);
-  let server: Server | undefined;
+  let server: Server | undefined, local: Server | undefined;
   let latest: Record<string, unknown> | undefined;
+  const progress = peer ? progressState(dir, version, spool.reader, () => latest) : undefined;
+  function closeLocal() {
+    const previous = local;
+    local = undefined;
+    previous?.closeAllConnections();
+    previous?.close();
+  }
   function shutdown() {
     const previous = server;
     server = undefined;
@@ -111,7 +305,7 @@ export function startCapture(dir: string, version: number, onSampleSealed?: () =
     const bound = server?.address();
     if (server && (!host || (bound && typeof bound !== 'string' && bound.address !== host))) shutdown();
     if (!server && peer && host && host !== peer) {
-      const next = exportServer(dir, version, host, peer, spool.reader, () => latest);
+      const next = exportServer(dir, version, host, peer, spool.reader, () => latest, progress, () => !!local?.listening);
       server = next;
       next.on('error', () => {
         if (server === next) shutdown();
@@ -121,6 +315,17 @@ export function startCapture(dir: string, version: number, onSampleSealed?: () =
     }
   }
   function serve() {
+    if (progress && !local) {
+      try {
+        const next = progressServer(progress);
+        local = next;
+        next.on('error', () => {
+          if (local === next) closeLocal();
+          console.error('平台暂不可读迭代摘要，采集继续');
+        });
+        next.listen(PROGRESS_PORT, LOCAL);
+      } catch { closeLocal(); }
+    }
     try { refresh(); } catch {
       shutdown();
       console.error('暂时无法读取专网接口，采集继续');
@@ -135,6 +340,7 @@ export function startCapture(dir: string, version: number, onSampleSealed?: () =
   if (peer) serve();
   return () => {
     clearInterval(timer);
+    closeLocal();
     shutdown();
     try { stop(); } finally { spool.close(); }
   };

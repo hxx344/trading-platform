@@ -1408,3 +1408,7 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
   - `NativeAccountCard` 扩展支持 `select` 下拉字段（用于 OKX 保证金模式 `cross` 全仓 / `isolated` 逐仓）以及静态托管只读态（OKX 已被 `config.oil` 托管时禁用录入与移除并展示掩码 UID 与模式）；Binance 与 Bybit 展示当前工作台导入托管状态与直达 `#/settings` 入口；
   - `web/src/NativeSpreadPage.tsx` 顶部移除 8 张配置卡片与 8 路 10 秒轮询，改为精简的已绑定场所概览条 + 「管理交易账户」按钮；下单面板选中未绑定场所时直达 `#/native-accounts/<venue>`。
 - **本地预览与回滚**：离线替身 `pnpm build:web; node scripts/dev-var-screener.ts [--port 4735]`（覆盖 `#/native-accounts`、OKX 保存/移除/托管只读态与 `#/native-spread` 跳转）。**回滚**：`sudo bash install.sh --version v0.268.0`（若页面配置过 OKX 账户，先停止相关规则、结清持仓并在页面移除 OKX 账户）。
+
+## XYZ–IO 迭代（研究室，R3，回滚 v0.275.0）
+
+工作台 `7745181` 无对应页面。沿用平台拦截统计页、状态组件和表格，不复制工作台样式。研究室 `#/xyz-lab` 独立懒加载，用 `useLiveResource` 只订阅一份小型摘要。React 直接显示带单位的七标的统计表、一份最新进度和最多八次可展开的历史，无新增图表包和逐帧刷新。最新采集、研究进度与回放时段分开标时，延迟或重连时保留可核实的旧值，未知项不补零。手机优先显示状态和结论，详细表格在自身容器内滚动，提供键盘可操作的刷新与详情。不新增过滤器、浏览器持久化、导出或资金操作。用替身在 1280 和 390 宽验收导航、状态变化、CSP 和页宽。

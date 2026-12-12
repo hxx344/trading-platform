@@ -155,6 +155,17 @@ systemctl is-active --quiet xyz-io-lab-capture.service
 probe=(curl --noproxy '*' -sS --max-time 3 -H 'X-XYZ-Lab: 1' http://100.101.10.200:18743/v1/index)
 "${probe[@]}" --interface 100.101.10.201 --retry 5 --retry-connrefused --retry-delay 1 -f | grep -q '"version":1'
 [[ $("${probe[@]}" -o /dev/null -w '%{http_code}') == 403 ]]
+# 平台独立账户只需访问回环摘要，只有专网指定设备能提交数字和枚举。
+local_view=(curl --noproxy '*' -sS --max-time 3 -H 'X-XYZ-Lab: 1' http://127.0.0.1:18744/v1/progress)
+"${local_view[@]}" -f | grep -q '"iteration":null'
+post=(curl --noproxy '*' -sS --max-time 3 -H 'X-XYZ-Lab: 1' -H 'Content-Type: application/json'
+  --data-binary '{"revision":0,"published":1,"stage":"sync","round":null}' http://100.101.10.200:18743/v1/result)
+[[ $("${post[@]}" -o /dev/null -w '%{http_code}') == 403 ]]
+"${post[@]}" --interface 100.101.10.201 -f
+"${local_view[@]}" -f | grep -q '"stage":"sync"'
+[[ $("${local_view[@]}" -X POST -o /dev/null -w '%{http_code}') == 403 ]]
+sudo systemctl restart xyz-io-lab-capture.service
+"${local_view[@]}" --retry 5 --retry-connrefused --retry-delay 1 -f | grep -q '"revision":1'
 sudo systemctl stop xyz-io-lab-capture.service
 sudo find /var/lib/xyz-io-lab/segments -name '*.jsonl.gz' -exec gzip -cd {} \; | grep '"kind":"connect"'
 sudo systemctl disable xyz-io-lab-capture.service

@@ -17,6 +17,8 @@ export interface CapYtSourceHealth {
 }
 
 export interface CapYtWalletInput {
+  accountReadAt?: number | null;
+  accountYtTotal?: number | null;
   walletId: string;
   name: string;
   label: string;
@@ -492,30 +494,46 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   const capPriceUsd = finiteNonNeg(market.capPriceUsd);
   const underlyingApy = finiteNum(market.underlyingApy);
 
-  let totalOnchainYt = 0;
-  let totalEligibleYt = 0;
-  let totalEffectiveYt = 0;
+  const fresh = (source: CapYtSourceHealth) => source.ok && source.at !== null && source.at <= now && now - source.at <= staleAfterMs;
+  const stale = !fresh(input.sources.cap);
+  const epoch = Date.parse(campaign.asOf ?? '');
+  const walletErrors = input.wallets.map(w => {
+    if (w.error) return w.error;
+    if (w.unreadable || !input.sources.asset.ok) return '钱包读取失败';
+    if (stale || w.accountReadAt === null || (w.accountReadAt !== undefined && (w.accountReadAt > now || now - w.accountReadAt > staleAfterMs))) return '账户奖励快照已过期';
+    if (finiteNonNeg(w.eligibleYt) === null || finiteNonNeg(w.accruedCap) === null) return '账户奖励数据缺失';
+    if (!Number.isFinite(epoch) || epoch > now || Date.parse(w.asOf ?? '') !== epoch
+      || (w.accountYtTotal != null && w.accountYtTotal !== ytTotal)) return '账户与全网资格快照不一致';
+    return null;
+  });
+  // Replace the group's entire snapshot balance together. Mixing per-wallet fallbacks counts a transfer twice.
+  const eligibleSum = input.wallets.reduce((sum, w) => sum + (finiteNonNeg(w.eligibleYt) ?? 0), 0);
+  const balanceSum = input.wallets.reduce((sum, w) => sum + (finiteNonNeg(w.onchainYt) ?? 0), 0);
+  const balancesValid = !stale && fresh(input.sources.rpc) && input.sources.asset.ok
+    && !walletErrors.some(Boolean) && input.wallets.every(w => finiteNonNeg(w.onchainYt) !== null)
+    && onchainTotalSupply !== null && balanceSum <= onchainTotalSupply && ytTotal !== null && eligibleSum <= ytTotal;
+  const adjustedTotal = ytTotal === null ? null : ytTotal - eligibleSum + balanceSum;
+  const projectedTotal = balancesValid && adjustedTotal !== null && adjustedTotal > 0 && adjustedTotal <= onchainTotalSupply
+    ? adjustedTotal : null;
+
+  const totalEffectiveYt = balanceSum;
   let totalAccruedCap = 0;
   let liveAccrualPerMs = 0;
   let costSum = 0;
   let hasAnyCost = false;
 
-  const wallets: CapYtWalletView[] = input.wallets.map(w => {
+  const wallets: CapYtWalletView[] = input.wallets.map((w, index) => {
+    const error = walletErrors[index] ?? null;
     const onchain = finiteNonNeg(w.onchainYt);
     const eligible = finiteNonNeg(w.eligibleYt);
     const accruedSnapshot = finiteNonNeg(w.accruedCap);
-    const accrued = accruedSnapshot !== null && eligible !== null && eligible > 0 && ytTotal !== null && ytTotal > 0
-      ? accruedSnapshot + Math.min(1, eligible / ytTotal) * emissionPerMs * msSinceSnapshot(w.asOf)
-      : accruedSnapshot;
-    if (accruedSnapshot !== null && eligible !== null && eligible > 0 && ytTotal !== null && ytTotal > 0 && now < maturityAt) {
-      liveAccrualPerMs += Math.min(1, eligible / ytTotal) * emissionPerMs;
-    }
+    const rate = !error && eligible !== null && ytTotal !== null && ytTotal > 0
+      ? Math.min(1, eligible / ytTotal) * emissionPerMs : 0;
+    const accrued = accruedSnapshot === null ? null : accruedSnapshot + rate * msSinceSnapshot(w.asOf);
+    if (now < maturityAt) liveAccrualPerMs += rate;
     const pendingEligibility = onchain !== null && onchain > 1 && (eligible === null || onchain - eligible > 1);
-    const effectiveYt = eligible !== null && eligible > 0 ? eligible : (onchain ?? 0);
+    const effectiveYt = onchain ?? 0;
     const costUsd = finiteNonNeg(w.costUsd);
-    if (onchain !== null) totalOnchainYt += onchain;
-    if (eligible !== null) totalEligibleYt += eligible;
-    totalEffectiveYt += effectiveYt;
     if (accrued !== null) totalAccruedCap += accrued;
     if (costUsd !== null) {
       costSum += costUsd;
@@ -524,10 +542,8 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
 
     const currentValueUsd = ytPriceUsd !== null ? effectiveYt * ytPriceUsd : null;
     const expectedYieldUsd = computeYtExpectedCashYieldUsd(effectiveYt, underlyingApy, daysLeft);
-    const expectedRemainingCap = ytTotal !== null && ytTotal > 0 && effectiveYt > 0
-      ? remainingCapPool * (effectiveYt / ytTotal)
-      : (effectiveYt === 0 ? 0 : null);
-    const expectedTotalCap = expectedRemainingCap !== null ? (accrued ?? 0) + expectedRemainingCap : accrued;
+    const expectedRemainingCap = projectedTotal === null ? null : remainingCapPool * (effectiveYt / projectedTotal);
+    const expectedTotalCap = expectedRemainingCap !== null && accrued !== null ? accrued + expectedRemainingCap : null;
 
     return {
       walletId: w.walletId,
@@ -541,14 +557,14 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
       accruedCap: roundNum(accrued, 4),
       allocatedSharePct: w.allocatedShare !== null && Number.isFinite(w.allocatedShare)
         ? roundNum(w.allocatedShare * 100, 4)
-        : (ytTotal !== null && ytTotal > 0 && effectiveYt > 0 ? roundNum((effectiveYt / ytTotal) * 100, 4) : null),
+        : (ytTotal !== null && ytTotal > 0 && eligible !== null ? roundNum((eligible / ytTotal) * 100, 4) : null),
       asOf: w.asOf,
       costUsd: roundNum(costUsd, 2),
       currentValueUsd: roundNum(currentValueUsd, 2),
       expectedYieldUsd: roundNum(expectedYieldUsd, 2),
       expectedRemainingCap: roundNum(expectedRemainingCap, 2),
       expectedTotalCap: roundNum(expectedTotalCap, 2),
-      error: w.error,
+      error,
     };
   });
 
@@ -583,9 +599,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   const expectedYieldUsd = computeYtExpectedCashYieldUsd(totalEffectiveYt, underlyingApy, daysLeft);
   const netBurnUsd = basisUsd !== null && expectedYieldUsd !== null ? basisUsd - expectedYieldUsd : null;
 
-  const expectedRemainingCap = ytTotal !== null && ytTotal > 0
-    ? remainingCapPool * (totalEffectiveYt / ytTotal)
-    : (totalEffectiveYt === 0 ? 0 : null);
+  const expectedRemainingCap = projectedTotal === null ? null : remainingCapPool * (totalEffectiveYt / projectedTotal);
   const expectedTotalCap = expectedRemainingCap !== null ? totalAccruedCap + expectedRemainingCap : null;
   const expectedCapValueUsd = expectedTotalCap !== null && capPriceUsd !== null ? expectedTotalCap * capPriceUsd : null;
   const netPnlUsd = expectedCapValueUsd !== null && expectedYieldUsd !== null && basisUsd !== null
@@ -595,7 +609,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   const breakevenCapPriceUsd = netBurnUsd !== null && expectedTotalCap !== null && expectedTotalCap > 0
     ? Math.max(0, netBurnUsd) / expectedTotalCap
     : null;
-  const dailyAccrualCapNow = ytTotal !== null && ytTotal > 0 ? dailyEmissionCap * (totalEffectiveYt / ytTotal) : null;
+  const dailyAccrualCapNow = projectedTotal === null ? null : dailyEmissionCap * (totalEffectiveYt / projectedTotal);
   const dailyAccrualUsdNow = dailyAccrualCapNow !== null && capPriceUsd !== null ? dailyAccrualCapNow * capPriceUsd : null;
 
   // 合并自动与手动 CAP 永续空单对冲
@@ -663,13 +677,13 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   if (ytTotal !== null && ytTotal > 0) {
     scenarioSpecs.push({
       id: 'current',
-      label: `当前规模 · ${(ytTotal / 1_000_000).toFixed(2)}M YT`,
-      yt: ytTotal,
+      label: `当前规模 · ${((projectedTotal ?? ytTotal) / 1_000_000).toFixed(2)}M YT`,
+      yt: projectedTotal ?? ytTotal,
       pool: currentPoolCap,
     });
   }
   for (const preset of SCENARIO_TARGETS) {
-    if (ytTotal !== null && Math.abs(preset.yt - ytTotal) < 500_000) continue;
+    if (projectedTotal !== null && Math.abs(preset.yt - projectedTotal) < 500_000) continue;
     scenarioSpecs.push({ id: preset.id, label: preset.label, yt: preset.yt, pool: preset.pool });
   }
 
@@ -677,7 +691,15 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
     const remPool = cumulativeCapAllocated !== null
       ? Math.max(0, spec.pool - cumulativeCapAllocated)
       : spec.pool * (daysLeft / totalDays);
-    const share = spec.yt > 0 ? totalEffectiveYt / spec.yt : 0;
+    if (!balancesValid || (spec.id === 'current' && projectedTotal === null) || spec.yt < totalEffectiveYt) {
+      return {
+        id: spec.id, label: spec.label + (spec.yt < totalEffectiveYt ? ' · 规模不足' : ' · 数据不一致'),
+        targetYtTotal: spec.yt, poolCap: spec.pool, remainingPoolCap: roundNum(remPool, 2) ?? 0,
+        mySharePct: null, expectedRemainingCap: null, expectedTotalCap: null, expectedCapValueUsd: null,
+        expectedTotalReturnUsd: null, netPnlUsd: null, roiPct: null, breakevenCapPriceUsd: null, hedgedNetPnlUsd: null,
+      };
+    }
+    const share = totalEffectiveYt / spec.yt;
     const remCap = totalEffectiveYt > 0 ? remPool * share : 0;
     const totCap = totalAccruedCap + remCap;
     const capValUsd = capPriceUsd !== null ? totCap * capPriceUsd : null;
@@ -707,9 +729,6 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
       hedgedNetPnlUsd: roundNum(hedgedNetPnlUsd, 2),
     };
   });
-
-  const capAt = input.sources.cap.at;
-  const stale = !input.sources.cap.ok || capAt === null || now - capAt > staleAfterMs;
 
   const morphoList: CapYtMorphoMarketView[] = (input.morphoMarkets ?? []).map(m => {
     const supplyUsd = roundNum(finiteNonNeg(m.supplyUsd), 2);
@@ -816,8 +835,8 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
       capPriceSource: market.capPriceSource,
     },
     position: {
-      totalOnchainYt: roundNum(totalOnchainYt, 4) ?? 0,
-      totalEligibleYt: roundNum(totalEligibleYt, 4) ?? 0,
+      totalOnchainYt: roundNum(balanceSum, 4) ?? 0,
+      totalEligibleYt: roundNum(eligibleSum, 4) ?? 0,
       totalEffectiveYt: roundNum(totalEffectiveYt, 4) ?? 0,
       totalCostUsd: roundNum(totalCostUsd, 2),
       basisUsd: roundNum(basisUsd, 2),

@@ -132,6 +132,8 @@ export interface CapYtAlertPersistence {
 }
 
 export interface PtTransferLogEvent {
+  blockHash?: string;
+  blockTimestamp?: number;
   blockNumber: number;
   logIndex: number;
   txHash: string;
@@ -174,6 +176,7 @@ export interface MorphoCreateScanResult {
 export type PtBuyRouteKind = 'amm' | 'mint' | 'amm_mint' | 'morpho_loop' | 'router_limit';
 
 export interface AggregatedPtBuyTx {
+  blockTimestamp: number | null;
   txHash: string;
   txShort: string;
   blockNumber: number;
@@ -468,10 +471,13 @@ export function aggregatePtBuysByTx(events: readonly PtTransferLogEvent[]): Aggr
             ? 'mint'
             : 'router_limit';
 
+    const timestamp = group.items[0]?.blockTimestamp;
     out.push({
       txHash,
       txShort: shortHex(txHash, 8, 6),
       blockNumber: group.blockNumber,
+      blockTimestamp: timestamp && Number.isSafeInteger(timestamp) && timestamp > 0 && timestamp <= 8.64e15
+        && group.items.every(ev => ev.blockNumber === group.blockNumber && ev.blockTimestamp === timestamp) ? timestamp : null,
       boughtPt,
       buyerShort,
       buyerCount,
@@ -838,6 +844,7 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
 
   let batchOpen = false;
   let batchItems: PendingCapYtAlert[] = [];
+  const batchMarkets = new Set<string>();
 
   const robotAvailable = (): boolean => Boolean(robotName && notify);
 
@@ -1077,7 +1084,7 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       title: 'PT-stcUSD 大额买入',
       summary,
       metrics,
-      detail: `区块 #${tx.blockNumber} · 交易 ${tx.txShort} · 转账条数 ${tx.transferCount}`,
+      detail: `区块 #${tx.blockNumber} · ${tx.blockTimestamp === null ? '区块时间未知' : new Date(tx.blockTimestamp).toISOString()} · 交易 ${tx.txShort} · 转账条数 ${tx.transferCount}`,
       includeMarketFooter: true,
       value: tx.boughtPt,
       threshold,
@@ -1118,6 +1125,10 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
     snapshot: CapYtSnapshotView,
     at: number,
   ): void {
+    if (batchOpen) {
+      if (batchMarkets.has(item.marketId)) return;
+      batchMarkets.add(item.marketId);
+    }
     const idShort = shortHex(item.marketId, 6, 4);
     const metrics: CapYtAlertMetric[] = [
       {
@@ -1236,12 +1247,14 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
     },
     beginPollBatch() {
       batchOpen = true;
+      batchMarkets.clear();
       batchItems = [];
     },
     flushPollBatch(snapshot, at) {
       const items = batchItems;
       batchItems = [];
       batchOpen = false;
+      batchMarkets.clear();
       if (items.length === 0) return;
       const alerts = items.filter(i => i.severity !== 'recovery');
       const recoveries = items.filter(i => i.severity === 'recovery');
@@ -1263,9 +1276,12 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
 
       const buys = aggregatePtBuysByTx(result.events);
       for (const tx of buys) {
-        if (!windowTxSet.has(tx.txHash)) {
+        if (tx.blockTimestamp === null || tx.blockTimestamp > at) {
+          ptScanOk = false;
+          ptScanError = '部分 PT 交易区块时间未知或异常，未计入近 5 分钟';
+        } else if (tx.blockTimestamp >= at - CAP_YT_PT_WINDOW_MS && !windowTxSet.has(tx.txHash)) {
           windowTxSet.add(tx.txHash);
-          windowEntries.push({ txHash: tx.txHash, at, boughtPt: tx.boughtPt });
+          windowEntries.push({ txHash: tx.txHash, at: tx.blockTimestamp, boughtPt: tx.boughtPt });
         }
         if (
           cfg.ptBuyTxMinPt !== null
@@ -1278,7 +1294,7 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       }
 
       const win = currentWindowStats(at);
-      if (cfg.ptBuy5mMinPt !== null) {
+      if (cfg.ptBuy5mMinPt !== null && (ptScanOk || win.boughtPt >= cfg.ptBuy5mMinPt)) {
         const threshold = cfg.ptBuy5mMinPt;
         const rearm = cfg.hysteresisPct > 0
           ? threshold * (1 - Math.min(50, cfg.hysteresisPct) / 100)

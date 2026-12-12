@@ -40,7 +40,7 @@
 - **YT 到期现金息**：计价资产 `cUSD ≈ $1`，剩余年化时长 `yf = daysLeft / 365`，扣除 Pendle 5% 收益费后：
   - `expectedYieldUsd = ytQty * 0.95 * ((1 + underlyingApy)^yf - 1)`
 - **预期剩余与总 `$CAP`**：
-  - 优先使用官方 `eligibleYt` 作为参与份额，若刚买入尚未落入每小时快照（`eligibleYt == 0` 且 `onchainYt > 0`）则在「链上待计入」提示下标注差异，情景测算默认按当前有效参与 YT 计算；
+  - 已累计奖励沿用官方 `eligibleYt`。未来份额按本组同轮链上余额计算，当前规模同步替换本组的整点资格量。刚买入尚未落入每小时快照的 YT 标注为「链上待计入」。
   - 在目标全网合格 YT 规模 `S` 与奖励池 `poolCap`（`S >= 65M` 时为 `25M`，否则 `15M`）下，按已过去时间占比推算剩余奖励池 `remainingPool = max(0, poolCap - cumulativeCapAllocated)`（扩容情景以扩容后总池减已分配），单情景预计总奖励 `expectedTotalCap = accruedCap + remainingPool * (myYt / S)`。
 - **对冲与净盈亏**：
   - 自动匹配 `asset.positions({ wait: false })` 中基础标的精确为 `CAP` 的永续空单（`CAP`、`CAPUSDT`、`CAPUSDC`、`CAP-USD`、`CAP_USDT`、`CAP-PERP`，严格排除 `CAPTAIN`、`ICAP` 等误匹配），与 `cap-yt.sqlite` 手动对冲记录合并；
@@ -92,3 +92,10 @@
   - 前端：`web/src/{CapYtPage.tsx,CapYtAlertsPanel.tsx,cap-yt-form.ts,cap-yt-alerts-form.ts,styles.css,workspace-nav.ts,route-parse.ts,App.tsx,api.ts}`
   - 预览与测试：`scripts/dev-cap-yt.ts`、`test/cap-yt.test.ts`、`test/cap-yt-alerts.test.ts`、`web/test/cap-yt-form.test.mjs`、`web/test/cap-yt-alerts-form.test.mjs`、`web/browser/cap-yt.test.mjs`
 - **验收结果（2026-12-11）**：`pnpm check`、`pnpm build:web`、`test/cap-yt.test.ts`、`test/cap-yt-alerts.test.ts`、`web/test/cap-yt-form.test.mjs`、`web/test/cap-yt-alerts-form.test.mjs`、`test/read-view.test.ts`、`test/read-token.test.ts`、`test/executor-modules.test.ts` 与 `web/browser/cap-yt.test.mjs`（无头 Chrome `1280×800` & `390×844`，生产严格 CSP，含 Morpho 借贷池面板与飞书告警展开/保存/测试流程）全部通过。
+
+## 钱包归属与告警窗口（2026-12-12，R2，#174、#186–188）
+
+- 累计奖励只按读取成功、未过期且与全网资格同一整点的钱包快照外推。失败钱包保留官方快照原值并标注原因，不推送给资产账本。其他钱包照常更新。账户恢复后从新快照计算。
+- 未来奖励用同一轮链上余额计算各钱包份额。当前规模假定其余参与者资格不变，将整点全网量减去本组整点资格，再加本组实时持仓。新仓进入测算，组内转账不改变总份额。输入缺失、过期、资格不一致或规模小于参与量时，相关预测及派生指标不可用。预设目标独立按该目标计算。
+- 同一批次按市场 ID 合并链上和 GraphQL 发现，发送成功后才记为已知。五分钟 PT 窗口以区块时间为准，历史补扫仍可单笔提示。时间未知时不按接收时刻入窗。按区块复用时间，在扫描的时间预算内读取区块头。
+- 影响范围为 `src/cap-yt/{model,feed,clients,alerts}.ts`、`src/service/cap-yt.ts` 和两组对应测试。不改交易、账户配置或数据库结构。回退到 v0.269.2 无需迁移，已发送的告警和历史资产快照不改写。

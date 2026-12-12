@@ -420,6 +420,8 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
             accruedCap: acctVal ? acctVal.cumulativeCapAllocated : (prev?.accruedCap ?? null),
             allocatedShare: acctVal ? acctVal.allocatedShare : (prev?.allocatedShare ?? null),
             asOf: acctVal ? acctVal.asOf : (prev?.asOf ?? null),
+            accountReadAt: acctVal ? startedAt : (prev?.accountReadAt ?? null),
+            accountYtTotal: acctVal ? acctVal.ytTotal : (prev?.accountYtTotal ?? null),
             error: errText,
           };
         })

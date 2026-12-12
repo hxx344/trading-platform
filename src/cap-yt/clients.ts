@@ -890,7 +890,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
     filter: { address: string; fromBlock: number; toBlock: number; topics: readonly string[] },
     signal?: AbortSignal,
     budgetMs = rpcBudgetMs,
-  ): Promise<{ label: string; logs: unknown[] }> {
+  ): Promise<{ label: string; url: string; logs: unknown[] }> {
     const body = JSON.stringify({
       jsonrpc: '2.0',
       id: 1,
@@ -935,7 +935,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
           throw new Error('eth_getLogs 返回条数超过上限');
         }
         logCooldownUntil.delete(url);
-        return { label, logs: raw.result };
+        return { label, url, logs: raw.result };
       } catch (error) {
         if (signal?.aborted) throw error;
         logCooldownUntil.set(url, now() + LOG_ERROR_COOLDOWN_MS);
@@ -943,6 +943,43 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
       }
     }
     throw new Error(lastErr);
+  }
+
+  // Resolve each event block once on the provider which returned its logs. Unverified times never enter a live window.
+  async function resolvePtTimes(
+    blocks: Map<string, Map<number, PtTransferLogEvent[]>>, deadline: number, signal?: AbortSignal,
+  ): Promise<void> {
+    for (const [url, grouped] of blocks) {
+      const numbers = [...grouped.keys()].sort((a, b) => b - a);
+      for (let i = 0; i < numbers.length; i += 10) {
+        const remaining = deadline - now();
+        if (remaining < 200) return;
+        const requests = numbers.slice(i, i + 10).map(id => ({
+          jsonrpc: '2.0', id, method: 'eth_getBlockByNumber', params: [`0x${id.toString(16)}`, false],
+        }));
+        try {
+          const raw = await fetchJson(fetcher, url, {
+            method: 'POST', body: JSON.stringify(requests.length === 1 ? requests[0] : requests),
+            signal, timeoutMs: Math.min(remaining, rpcPerUrlTimeoutMs), maxBytes: MAX_MORPHO_BYTES, label: 'PT 区块时间',
+          });
+          for (const row of Array.isArray(raw) ? raw : [raw]) {
+            if (!isRecord(row) || !isRecord(row.result)) continue;
+            const block = parseHexUint(row.result.number);
+            const seconds = parseHexUint(row.result.timestamp);
+            if (block === null || block !== row.id || !requests.some(req => req.id === block)
+              || !seconds || seconds * 1000 > 8.64e15) continue;
+            for (const event of grouped.get(block) ?? []) {
+              if (event.blockHash && event.blockHash !== String(row.result.hash).toLowerCase()) continue;
+              event.blockTimestamp = seconds * 1000;
+            }
+          }
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          // Preserve the single-transaction evidence. The alert engine reports incomplete window coverage.
+          break;
+        }
+      }
+    }
   }
 
   async function fetchPtTransfers(
@@ -959,6 +996,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
     const droppedBlocks = truncated ? effectiveFrom - fromBlock : 0;
     const ptLower = CAP_YT_CONTRACTS.pt.toLowerCase();
     const events: PtTransferLogEvent[] = [];
+    const blocks = new Map<string, Map<number, PtTransferLogEvent[]>>();
     let lastLabel = 'rpc';
     const deadline = now() + rpcBudgetMs;
 
@@ -967,7 +1005,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
       const chunkEnd = Math.min(toBlock, cursor + CAP_YT_LOG_CHUNK_BLOCKS - 1);
       const remaining = deadline - now();
       if (remaining <= 200) throw new Error('PT 日志扫描超出单轮时限');
-      const { label, logs } = await requestRpcGetLogsChunk({
+      const { label, url, logs } = await requestRpcGetLogsChunk({
         address: CAP_YT_CONTRACTS.pt,
         fromBlock: cursor,
         toBlock: chunkEnd,
@@ -995,11 +1033,18 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
           const amountPtRaw = decodeUint256(item.data, 0);
           if (amountPtRaw <= 0n) continue;
           const amountPt = roundNum(scaleBigInt(amountPtRaw, CAP_YT_DECIMALS, 4), 2) ?? 0;
-          events.push({ blockNumber: blockNum, logIndex, txHash, from, to, amountPtRaw, amountPt });
+          const blockHash = typeof item.blockHash === 'string' ? item.blockHash.toLowerCase() : undefined;
+          const event = { blockNumber: blockNum, blockHash, logIndex, txHash, from, to, amountPtRaw, amountPt };
+          events.push(event);
+          if (!blocks.has(url)) blocks.set(url, new Map());
+          const byNumber = blocks.get(url)!;
+          if (!byNumber.has(blockNum)) byNumber.set(blockNum, []);
+          byNumber.get(blockNum)!.push(event);
         } catch { /* skip malformed log */ }
       }
     }
 
+    await resolvePtTimes(blocks, deadline, signal);
     events.sort((a, b) => a.blockNumber - b.blockNumber || a.logIndex - b.logIndex);
     return {
       events,

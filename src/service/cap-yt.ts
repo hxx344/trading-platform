@@ -47,9 +47,9 @@ export function openCapYt(dir: string, options: CapYtServiceOptions, hooks: CapY
     capRewards: () => {
       const snapshot = feed.view({ touch: false });
       // Only while the last Cap API read succeeded: a failed one freezes the holdings, and extrapolating them would drift.
-      if (snapshot.sources.cap.at === null || !snapshot.sources.cap.ok) return null;
+      if (snapshot.stale || !snapshot.sources.asset.ok) return null;
       return {
-        wallets: snapshot.wallets.map(w => ({ id: w.walletId, accruedCap: w.accruedCap })),
+        wallets: snapshot.wallets.filter(w => !w.error && !w.unreadable).map(w => ({ id: w.walletId, accruedCap: w.accruedCap })),
         priceUsd: snapshot.market.capPriceUsd,
         at: snapshot.generatedAt,
       };

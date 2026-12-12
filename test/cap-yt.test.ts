@@ -166,6 +166,8 @@ test('computeYtExpectedCashYieldUsd 与 buildCapYtSnapshot 计算现金收益、
   assert.equal(snap.position.totalCostUsd, 40_000);
   assert.equal(snap.position.basisUsd, 49_000);
   assert.equal(snap.campaign.remainingCapPool, 13_000_000);
+  assert.equal(snap.scenarios[0]!.targetYtTotal, 20_200_000, '整组替换资格，新仓同时进入分子和分母');
+  assert.equal(snap.scenarios[0]!.expectedRemainingCap, snap.position.expectedRemainingCap);
 
   // Total hedged = 400_000, weighted entry = (300k*0.06 + 100k*0.04) / 400k = 0.055
   assert.equal(snap.hedge.autoShortCap, 300_000);
@@ -261,10 +263,41 @@ test('Cap YT 已累计 $CAP 按整点快照时持有 YT 外推到当前，与官
   assert.equal(noAsOf.wallets[0]!.accruedCap, 200);
   assert.equal(noAsOf.campaign.cumulativeCapAllocated, 2_000_000);
   // 到期后停止外推，全网累计不超过奖励池
-  const afterMaturity = buildCapYtSnapshot({ ...input, now: CAP_YT_CAMPAIGN.maturityMs + 86_400_000 });
+  const after = CAP_YT_CAMPAIGN.maturityMs + 86_400_000;
+  const afterMaturity = buildCapYtSnapshot({ ...input, now: after, sources: { ...input.sources, cap: { ok: true, at: after, error: null } } });
   const toMaturity = CAP_YT_CAMPAIGN.maturityMs - asOfMs;
   assert.ok(Math.abs((afterMaturity.wallets[0]!.accruedCap ?? 0) - (200 + 0.05 * perMs * toMaturity)) < 1e-3);
   assert.equal(afterMaturity.campaign.cumulativeCapAllocated, 15_000_000);
+
+  // A group transfer changes the recipient, never the group's total future entitlement.
+  const transfer = (toSecond: number, size = 100) => ({
+    ...input, campaign: { ...input.campaign, ytTotal: size }, onchainTotalSupply: size,
+    wallets: [
+      { ...input.wallets[0]!, eligibleYt: size, onchainYt: size - toSecond },
+      { ...input.wallets[1]!, eligibleYt: 0, onchainYt: toSecond },
+    ],
+  });
+  for (const moved of [0, 25, 100]) {
+    const current = buildCapYtSnapshot(transfer(moved));
+    assert.equal(current.position.totalEffectiveYt, 100);
+    assert.equal(current.scenarios[0]!.mySharePct, 100);
+    assert.equal(current.position.expectedRemainingCap, current.campaign.remainingCapPool);
+    assert.equal(current.scenarios[0]!.expectedRemainingCap, current.position.expectedRemainingCap);
+    assert.ok(Math.abs(current.wallets.reduce((sum, w) => sum + w.expectedRemainingCap!, 0) - current.position.expectedRemainingCap!) < 0.011);
+    assert.ok(current.scenarios.every(s => s.mySharePct! <= 100 && s.expectedRemainingCap! <= s.remainingPoolCap));
+  }
+  const infeasible = buildCapYtSnapshot(transfer(0, 30_000_000)).scenarios.find(s => s.id === '25m')!;
+  assert.equal(infeasible.mySharePct, null);
+  assert.equal(infeasible.netPnlUsd, null);
+  assert.equal(infeasible.expectedRemainingCap, null);
+  for (const invalid of [{ onchainYt: null }, { eligibleYt: null }, { asOf: new Date(now).toISOString() }, { error: '上游超时' }]) {
+    const changed = transfer(100);
+    Object.assign(changed.wallets[0]!, invalid);
+    const partial = buildCapYtSnapshot(changed);
+    assert.equal(partial.position.expectedRemainingCap, null);
+    assert.equal(partial.hedge.coverageExpectedPct, null);
+    assert.ok(partial.scenarios.every(s => s.expectedTotalCap === null && s.roiPct === null));
+  }
 });
 
 test('extractCapShortHedgesFromAsset 正确处理币本位、OKX 线性张数与反向 USD 合约，跳过缺乘数/缺价/多单与离线账户', () => {
@@ -492,6 +525,7 @@ test('createCapYtFeed：L089 并发写不被在途轮询覆盖、10 秒刷新冷
       dir,
       clients,
       now: () => clock,
+      staleAfterMs: 660_000, // keep the ten-minute interpolation check inside this feed's freshness window
       readEvmWallets: async () => ({
         imported: true,
         wallets: [{ id: W1_ID, name: '主力钱包', label: '1a2b', address: W1_ADDR, unreadable: false }],
@@ -564,20 +598,27 @@ test('openCapYt.capRewards：给资产账本的累计 $CAP 仅在最近一次 Ca
   await withTempDir('tp-cap-yt-rewards-', async dir => {
     let clock = CAP_YT_CAMPAIGN.startMs + 86_400_000;
     let capDown = false;
+    let accountDown = false;
     const clients: CapYtClients = {
       async fetchOnchainYt(addresses) { return { endpointLabel: 'mock-rpc', totalSupply: 18_000_000, balances: new Map(addresses.map(a => [a, 500_000])) }; },
       async fetchCapCampaign() {
         if (capDown) throw new Error('Cap API 503');
         return { asOf: new Date(clock).toISOString(), startMs: CAP_YT_CAMPAIGN.startMs, maturityMs: CAP_YT_CAMPAIGN.maturityMs, capTotal: 15_000_000, ytTotal: 16_000_000, holders: 300, cumulativeCapAllocated: 1_500_000 };
       },
-      async fetchCapAccount() { return { asOf: new Date(clock).toISOString(), ytBalance: 500_000, ytTotal: 16_000_000, allocatedShare: 0.03125, cumulativeCapAllocated: 60_000 }; },
+      async fetchCapAccount(addr) {
+        if (accountDown && addr === W1_ADDR) throw new Error('账户暂不可用');
+        return { asOf: new Date(clock).toISOString(), ytBalance: 500_000, ytTotal: 16_000_000, allocatedShare: 0.03125, cumulativeCapAllocated: 60_000 };
+      },
       async fetchCapTimeseries() { return []; },
       async fetchPendleMarket() { return { ytPriceUsd: 0.044, ptPriceUsd: 0.956, syPriceUsd: 1, impliedApy: 0.125, underlyingApy: 0.07, liquidityUsd: 3_000_000, volume24hUsd: 400_000, totalTvlUsd: 16_000_000 }; },
       async fetchCapPriceAndFunding() { return { capPriceUsd: 0.04, capPriceSource: 'Gate', funding: [], errors: [] }; },
     };
     const manager = openCapYt(dir, {
       clients, now: () => clock, refreshCooldownMs: 0,
-      readEvmWallets: async () => ({ imported: true, wallets: [{ id: W1_ID, name: '主力钱包', label: '1a2b', address: W1_ADDR, unreadable: false }] }),
+      readEvmWallets: async () => ({ imported: true, wallets: [
+        { id: W1_ID, name: '主力钱包', label: '1a2b', address: W1_ADDR, unreadable: false },
+        { id: W2_ID, name: '另一钱包', label: '3c4d', address: W2_ADDR, unreadable: false },
+      ] }),
       readAssetPositions: async () => ({ schemaVersion: 1, generatedAt: new Date(clock).toISOString(), exchanges: [] }),
     }, { log: () => {} });
     try {
@@ -589,6 +630,24 @@ test('openCapYt.capRewards：给资产账本的累计 $CAP 仅在最近一次 Ca
       assert.equal(ok.at, clock);
       assert.equal(ok.wallets[0]!.id, W1_ID);
       assert.ok(ok.wallets[0]!.accruedCap! > 60_000, '按当前时刻外推');
+      accountDown = true;
+      await manager.views.refresh();
+      const partial = manager.views.view();
+      assert.ok(partial.wallets[0]!.error);
+      assert.equal(partial.wallets[0]!.accruedCap, 60_000);
+      clock += 60_000;
+      const later = manager.views.view();
+      assert.equal(later.wallets[0]!.accruedCap, partial.wallets[0]!.accruedCap);
+      assert.ok(later.wallets[1]!.accruedCap! > 60_000);
+      assert.deepEqual(manager.capRewards()!.wallets.map(w => w.id), [W2_ID]);
+      assert.equal(later.position.expectedTotalCap, null);
+      clock += 180_000;
+      assert.equal(manager.capRewards(), null);
+      assert.equal(manager.views.view().position.liveAccrualCapPerDay, 0);
+      accountDown = false;
+      await manager.views.refresh();
+      assert.deepEqual(manager.capRewards()!.wallets.map(w => w.id), [W1_ID, W2_ID]);
+      assert.equal(manager.views.view().wallets[0]!.accruedCap, 60_000);
       capDown = true;
       clock += 60_000;
       await manager.views.refresh();

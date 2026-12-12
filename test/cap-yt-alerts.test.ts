@@ -374,11 +374,13 @@ test('createCapYtAlertEngine：链上 CreateMarket、PT 买入去重/5m 窗口�
       // 模拟入队失败：txHash 与新 marketId 均不提交已报集合，保留在待重试队列
       const snap = makeSnapshot({ now });
       const buyTx1 = txHashOf('aa11');
+      const blockTime = now - 5_000;
+      engine.evaluateSnapshot(snap, [], true, now);
       engine.beginPollBatch();
       engine.recordPtScanResult({
         events: [
-          ev(buyTx1, MARKET, ROUTER, 300_000, 22_000_002, 1),
-          ev(buyTx1, ROUTER, BUYER_A, 300_000, 22_000_002, 2),
+          { ...ev(buyTx1, MARKET, ROUTER, 300_000, 22_000_002, 1), blockTimestamp: blockTime },
+          { ...ev(buyTx1, ROUTER, BUYER_A, 300_000, 22_000_002, 2), blockTimestamp: blockTime },
         ],
         scannedFromBlock: 22_000_001,
         scannedToBlock: 22_000_003,
@@ -404,7 +406,9 @@ test('createCapYtAlertEngine：链上 CreateMarket、PT 买入去重/5m 窗口�
         droppedBlocks: 0,
         endpointLabel: 'mock-rpc',
       }, snap, now, morphoRange!.epoch);
+      engine.evaluateSnapshot(snap, [makeMorphoMarket({ marketId: NEW_MARKET_ID.toUpperCase(), supplyUsd: 0 })], true, now);
       engine.flushPollBatch(snap, now);
+      assert.equal(engine.view().history.filter(item => item.kind === 'morpho_new_market').length, 1, '同轮链上与 GraphQL 发现的同一池只入队一次');
 
       assert.equal(sent.length, 0);
       assert.equal(engine.view().history[0]!.delivered, 'failed');
@@ -420,8 +424,8 @@ test('createCapYtAlertEngine：链上 CreateMarket、PT 买入去重/5m 窗口�
       engine.beginPollBatch();
       engine.recordPtScanResult({
         events: [
-          ev(buyTx1, MARKET, ROUTER, 300_000, 22_000_002, 1),
-          ev(buyTx1, ROUTER, BUYER_A, 300_000, 22_000_002, 2),
+          { ...ev(buyTx1, MARKET, ROUTER, 300_000, 22_000_002, 1), blockTimestamp: blockTime },
+          { ...ev(buyTx1, ROUTER, BUYER_A, 300_000, 22_000_002, 2), blockTimestamp: blockTime },
         ],
         scannedFromBlock: 22_000_002,
         scannedToBlock: 22_000_004,
@@ -459,8 +463,8 @@ test('createCapYtAlertEngine：链上 CreateMarket、PT 买入去重/5m 窗口�
       engine.beginPollBatch();
       engine.recordPtScanResult({
         events: [
-          ev(buyTx2, MARKET, HELPER, 260_000, 22_000_005, 1),
-          ev(buyTx2, HELPER, MORPHO, 260_000, 22_000_005, 2),
+          { ...ev(buyTx2, MARKET, HELPER, 260_000, 22_000_005, 1), blockTimestamp: now },
+          { ...ev(buyTx2, HELPER, MORPHO, 260_000, 22_000_005, 2), blockTimestamp: now },
         ],
         scannedFromBlock: 22_000_002,
         scannedToBlock: 22_000_005,
@@ -499,6 +503,21 @@ test('createCapYtAlertEngine：链上 CreateMarket、PT 买入去重/5m 窗口�
       assert.equal(sent.length, 3);
       assert.equal(engine.view().history[0]!.severity, 'recovery');
       assert.equal(engine.view().scan.window5mBoughtPt, 0);
+      const historyBefore = engine.view().history.filter(item => item.kind === 'pt_buy_window').length;
+      engine.recordPtScanResult({
+        events: [
+          { ...ev(txHashOf('ca01'), MARKET, BUYER_A, 600_000, 22_000_021), blockTimestamp: now - 600_000 },
+          ev(txHashOf('ca02'), MARKET, BUYER_A, 600_000, 22_000_022),
+          { ...ev(txHashOf('ca03'), MARKET, BUYER_A, 100, 22_000_023), blockTimestamp: now - CAP_YT_PT_WINDOW_MS },
+        ],
+        scannedFromBlock: 22_000_021, scannedToBlock: 22_000_023, truncated: false, droppedBlocks: 0, endpointLabel: 'mock',
+      }, snap, now);
+      assert.equal(engine.view().scan.window5mBoughtPt, 100);
+      assert.equal(engine.view().scan.window5mTxCount, 1);
+      assert.match(engine.view().scan.ptError ?? '', /区块时间/);
+      assert.equal(engine.view().history.filter(item => item.kind === 'pt_buy_window').length, historyBefore);
+      now++;
+      assert.equal(engine.view().scan.window5mBoughtPt, 0, '按区块时间越过五分钟边界');
     } finally {
       store.close();
     }
@@ -893,6 +912,10 @@ test('createCapYtClients：Multicall3 解码、Morpho GraphQL 正常/429 降级�
         });
       }
 
+      if (rpcBody.method === 'eth_getBlockByNumber') {
+        assert.equal(rpcBody.params[0], '0x' + (22_000_499).toString(16));
+        return Response.json({ id: 22_000_499, result: { number: rpcBody.params[0], timestamp: '0x' + (now / 1000 - 600).toString(16) } });
+      }
       if (rpcBody.method === 'eth_getLogs') {
         const filter = rpcBody.params[0] as { fromBlock: string; toBlock: string; topics: string[] };
         const topic0 = filter.topics[0]!;
@@ -1001,6 +1024,7 @@ test('createCapYtClients：Multicall3 解码、Morpho GraphQL 正常/429 降级�
   assert.equal(logChunks.filter(c => c.topic0 === ERC20_TRANSFER_TOPIC).length, 3);
   assert.equal(ptScan.events.length, 1);
   assert.equal(ptScan.events[0]!.amountPt, 320_000);
+  assert.equal(ptScan.events[0]!.blockTimestamp, now - 600_000);
   assert.equal(ptScan.events[0]!.from, MARKET.toLowerCase());
   assert.equal(ptScan.events[0]!.to, BUYER_A);
 

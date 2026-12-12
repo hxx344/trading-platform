@@ -100,12 +100,15 @@ function readIteration(value: unknown, now: number): LabIteration {
 export function snapshotView(input: unknown, now: number, previous: LabSnapshot | null = null): XyzLabView {
   const row = exactSecretKeys(input, ['schema', 'version', 'startedAt', 'segments', 'bytes', 'lastSealMs', 'stream', 'iteration']);
   const version = count(row.version, 1), startedAt = count(row.startedAt, 1);
-  if (row.schema !== 1 || startedAt > now || (previous && startedAt < previous.startedAt)) throw Error('摘要无效');
+  if (row.schema !== 1 || startedAt > now) throw Error('摘要无效');
   const stream = row.stream === null ? null : readStream(row.stream, startedAt, now);
   const iteration = row.iteration === null ? null : readIteration(row.iteration, now);
   // 同一进程中两路水位各自前进。重启后首个采集窗口尚未生成，历史研究可能早于此次启动。
-  if (previous?.startedAt === startedAt) {
-    if (version !== previous.version ||
+  if (previous && startedAt <= previous.startedAt) {
+    // 时钟回拨期间重启，等待完整的统计窗口追过上一份摘要，再按原有规则核对研究记录。
+    if (startedAt < previous.startedAt && (!stream || stream.from < Math.max(previous.startedAt, previous.stream?.to ?? 0,
+      previous.iteration?.at ?? 0))) throw Error('重启时间倒退');
+    if ((startedAt === previous.startedAt && version !== previous.version) ||
         (previous.stream && (!stream || stream.from < previous.stream.from || stream.to < previous.stream.to)) ||
         (previous.iteration && (!iteration || iteration.revision < previous.iteration.revision ||
           iteration.at < previous.iteration.at || iteration.published < previous.iteration.published ||

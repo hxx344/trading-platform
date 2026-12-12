@@ -34,6 +34,11 @@ test('XYZ–IO 采集与迭代各自按源时间判断，重启后可保留上�
   const restart = { ...s, startedAt: now, version: 5, stream: null };
   assert.deepEqual(snapshotView(restart, now + 14_999, view.snapshot), { state: 'waiting', now: now + 14_999, snapshot: restart });
   assert.equal(snapshotView(restart, now + 45_001).state, 'stale');
+  const rollback = { ...s, startedAt: s.startedAt - 5000, version: 5 };
+  assert.throws(() => snapshotView({ ...rollback, stream: null }, now, view.snapshot));
+  const recovered = { ...rollback, stream: { ...s.stream, from: now, to: now + 15_000 } };
+  assert.equal(snapshotView(recovered, now + 15_000, view.snapshot).state, 'ok');
+  assert.throws(() => snapshotView({ ...recovered, iteration: null }, now + 15_000, view.snapshot));
   for (const invalid of [
     { startedAt: now + 1 }, { startedAt: s.startedAt - 1 }, { stream: null }, { stream: { ...s.stream, to: now + 1 } },
     { stream: { ...s.stream, to: now - 1 } }, { stream: { ...s.stream, from: s.startedAt - 1 } },

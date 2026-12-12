@@ -16,6 +16,7 @@ import { ContractError, accountKey, type AccountBinding } from '../src/contracts
 import type { RunContext } from '../src/executor-module.ts';
 import { BITGET_ACCOUNT_FILE } from '../src/live/bitget-account.ts';
 import { openCexWick } from '../src/service/cex-wick.ts';
+import { createSimulatedVenues } from '../src/simulation.ts';
 import { WickEngineThread, wickWorkerOptions, type SpawnWickWorker, type WickWorkerLike } from '../src/service/cex-wick-thread.ts';
 import { fakeBuild, type FakeEngineHandle, type FakeEngineOptions } from './fixtures/cex-wick-fake-engine.ts';
 
@@ -327,6 +328,8 @@ test('openCexWick：页面录入双所+Bitget 平台复用校验、确认码更�
   };
   const rig = inThread(fakeBuild({ mode: 'shadow' }));
   const runner = runContext();
+  const { binance } = createSimulatedVenues(Date.now);
+  binance.openAccount(OIL_BINANCE.accountId, { BTCUSDT: 'one-way' });
 
   try {
     const mgr = openCexWick({
@@ -340,6 +343,7 @@ test('openCexWick：页面录入双所+Bitget 平台复用校验、确认码更�
       locks: async () => ({ release: () => undefined }),
       verifyGateAccount: async () => ({ userId: 'gate-uid-88' }),
       verifyBitgetAccount: async () => ({ userId: 'bg-ded-99' }),
+      createBinance: () => binance,
     }, {
       log: () => undefined,
       notify: () => undefined,
@@ -360,11 +364,16 @@ test('openCexWick：页面录入双所+Bitget 平台复用校验、确认码更�
       assert.equal(startedShadow.status, 'shadow');
       await mgr.views.stop({ requestId: 'obs-shadow-stop', expectedSessionId: startedShadow.sessionId }, 'sess-obs');
 
-      await mgr.views.setup({
+      const dual = {
         gate: { source: 'dedicated', accountName: 'gate-main', apiKey: 'gk-live', apiSecret: 'gs-live' },
         bitget: { source: 'platform', accountName: 'bg-plat' },
         binanceSource: 'oil',
-      });
+      };
+      await assert.rejects(() => mgr.views.setup(dual), /Binance.*双向持仓/);
+      assert.equal(existsSync(join(dir, 'cex-wick-credentials.json')), false);
+      assert.equal(mgr.views.state().setup.observeOnly, true);
+      binance.setPositionMode(OIL_BINANCE.accountId, 'BTCUSDT', 'hedge');
+      await mgr.views.setup(dual);
       await waitFor(() => mgr.views.state().setup.stage === 'ready' && mgr.views.state().setup.liveReady, 'page setup ready');
 
       const s1 = mgr.views.state().setup;

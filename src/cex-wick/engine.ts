@@ -5,14 +5,14 @@ import { createHash } from 'node:crypto';
 import { anySignal } from '../any-signal.mjs';
 import { VenueError, type VenueConnector } from '../connector.ts';
 import { ContractError, pageCursor, type AccountBinding, type PageCursor } from '../contracts.ts';
-import { cmp, isZero, mul, sub } from '../decimal.ts';
+import { add, cmp, isZero, mul, sub } from '../decimal.ts';
 import type { RunContext } from '../executor-module.ts';
 import type { FetchLike } from '../live/http.ts';
 import { PreflightError } from '../live/permissions.ts';
 import type { WickAccount } from './account.ts';
 import { BinanceBookFeed, type BinanceFeedHealth, type WebSocketFactory } from './binance-feed.ts';
 import { type WickClaimReason, type WickL205Claims } from './claims.ts';
-import { WickHedger } from './hedger.ts';
+import { verifySharedBinanceMode, WickHedger } from './hedger.ts';
 import { positionOrdersView, type WickOrderLeg, type WickPositionOrdersView } from './order-detail.ts';
 import {
   assertWickReport,
@@ -531,6 +531,7 @@ export class WickEngine {
       feed: this.feed,
       store: this.store,
       getRules: (venue, symbol) => this.resolveRules(venue, symbol),
+      sharedBinance: () => this.sharesLiveBinance(this.status === 'running' ? this.config : null),
       onFillOpened: (venue, symbol) => {
         if (this.mode === 'shadow') this.shadowPositionKeys.add(venueSymbolKey(venue, symbol));
         this.requestFastWake();
@@ -796,13 +797,29 @@ export class WickEngine {
     }
   }
 
-  private enabledConfiguredVenues(): VenueRuntime[] {
+  private enabledConfiguredVenues(config = this.config): VenueRuntime[] {
     const out: VenueRuntime[] = [];
     for (const venue of CATCH_VENUES) {
       const rt = this.venueRuntimes.get(venue);
-      if (rt && this.config.venues[venue].enabled) out.push(rt);
+      if (rt && config.venues[venue].enabled) out.push(rt);
     }
     return out;
+  }
+
+  private sharesLiveBinance(config: WickConfig | null): boolean {
+    // Turning a venue off does not retire its open positions, orders, fills awaiting accounting or hedge requests.
+    const venues = new Set(config ? this.enabledConfiguredVenues(config).map(rt => rt.venue) : []);
+    if (venues.size > 1) return true;
+    for (const row of this.store.listActivePositions('live')) venues.add(row.venue);
+    for (const row of this.store.listActiveOrders('live')) venues.add(row.venue);
+    for (const row of this.store.listUnaccountedOrders()) venues.add(row.venue);
+    for (const row of this.store.listUnsettledHedges()) if (row.mode === 'live') venues.add(row.venue);
+    if (this.mode === 'live') {
+      for (const rt of this.venueRuntimes.values()) {
+        if (rt.quoter.activeSlotSymbols().size) venues.add(rt.venue);
+      }
+    }
+    return venues.size > 1;
   }
 
   async initialize(signal: AbortSignal): Promise<void> {
@@ -1127,6 +1144,8 @@ export class WickEngine {
 
     if (signal.aborted || this.stopping) return;
 
+    const opposingRisk = await this.checkOpposingLiveHedges(signal);
+    if (signal.aborted || this.stopping) return;
     const at = this.now();
     const activeLivePositions = this.store.listActivePositions('live');
     const activeLiveOrders = [...this.store.listActiveOrders('live'), ...this.store.listUnaccountedOrders()];
@@ -1158,7 +1177,7 @@ export class WickEngine {
       ) ? 'live' : (effectiveSaved?.desiredMode ?? 'live');
       this.lossCooldownUntil = null;
       this.pauseReason = null;
-      this.haltReason = priorHaltReason
+      this.haltReason = priorHaltReason ?? opposingRisk
         ?? (attnCount > 0
           ? `冷启动恢复检测到 ${attnCount} 笔待人工核对仓位`
           : unsettledHedgesCount > 0 || inFlightHedgesCount > 0 || hedgingLiveCount > 0
@@ -1677,11 +1696,51 @@ export class WickEngine {
     });
   }
 
-  private async runLivePreflight(signal: AbortSignal, afterAwait?: () => void): Promise<Partial<Record<CatchVenueId, VenueAccountBalance>>> {
+  /** Paused engines still unwind positions. Old one-way ledgers may claim independent opposing legs that no longer exist. */
+  private async checkOpposingLiveHedges(signal: AbortSignal): Promise<string | null> {
+    if (!this.binanceBinding || (this.isCredentialsValid && !this.isCredentialsValid())) return null;
+    const positions = this.store.listActivePositions('live');
+    const symbols = [...new Set(positions.filter(p => positions.some(other =>
+      p.symbol === other.symbol && p.venue !== other.venue && p.direction !== other.direction
+      && cmp(p.binanceQty, p.binanceClosedQty) > 0 && cmp(other.binanceQty, other.binanceClosedQty) > 0,
+    )).map(p => p.symbol))];
+    if (!symbols.length) return null;
+    const readSignal = anySignal([signal], this.preflightTimeoutMs);
+    const snapshot = await this.binance.account(this.binanceBinding, symbols, { signal: readSignal }).catch(() => null);
+    if (this.stopping || signal.aborted) return null;
+    const current = this.store.listActivePositions('live');
+    let blocked: string | null = null;
+    for (const symbol of symbols) {
+      const group = current.filter(p => p.symbol === symbol);
+      const expected = { long: '0', short: '0' };
+      for (const p of group) {
+        const side = p.direction === 'long_catch' ? 'short' : 'long';
+        expected[side] = add(expected[side], sub(p.binanceQty, p.binanceClosedQty));
+      }
+      if (snapshot?.venue === 'binance' && snapshot.accountId === this.binanceBinding.accountId
+        && snapshot.positionModes?.[symbol] === 'hedge'
+        && livePositionFingerprint(group) === livePositionFingerprint(positions.filter(p => p.symbol === symbol))
+        && (['long', 'short'] as const).every(side =>
+          cmp(snapshot.positions.find(p => p.symbol === symbol && p.side === side)?.quantity ?? '0', expected[side]) === 0)) continue;
+      const reason = `Binance ${symbol} 未核实双向持仓与双所反向对冲账本一致（应有多 ${expected.long}、空 ${expected.short}），请核对双腿后处理`;
+      this.store.tx(() => {
+        for (const pos of group) {
+          if (pos.status === 'attention') continue;
+          this.store.upsertPosition({ ...pos, status: 'attention', attentionReason: reason, updatedAt: this.now() });
+        }
+      });
+      blocked ??= reason;
+    }
+    return blocked;
+  }
+
+  private async runLivePreflight(
+    signal: AbortSignal, afterAwait?: () => void, config = this.config,
+  ): Promise<Partial<Record<CatchVenueId, VenueAccountBalance>>> {
     if (this.observeOnly || !this.binanceBinding) {
       throw new ContractError(409, 'live_credentials_required', '当前为免 API 观察模式，请先配置 Gate / Bitget 与 Binance 实盘账户凭据后再启动实盘');
     }
-    const enabled = this.enabledConfiguredVenues();
+    const enabled = this.enabledConfiguredVenues(config);
     if (enabled.length === 0) {
       throw new ContractError(400, 'no_venue_enabled', 'Gate 和 Bitget 接针开关均已关闭或未配置账户，请至少启用一个已配场馆后再启动实盘');
     }
@@ -1705,6 +1764,10 @@ export class WickEngine {
     }
     await this.hedger.verifyBinanceAccount('BTCUSDT', signal);
     afterAwait?.();
+    if (this.sharesLiveBinance(config)) {
+      await verifySharedBinanceMode(this.binance, this.binanceBinding, signal);
+      afterAwait?.();
+    }
     return out;
   }
 
@@ -2782,12 +2845,34 @@ export class WickEngine {
     return this.runIdempotent('config', input.requestId, sessionId, { expectedRevision: input.expectedRevision, config: input.config }, 'cex-wick-config', async () => {
       const normalized = normalizeWickConfig(input.config, this.config);
       const prevConfig = this.config;
+      if (input.expectedRevision !== this.configRevision) {
+        throw new ContractError(409, 'revision_conflict', `配置版本已变更（当前版本 ${this.configRevision}），请刷新后再保存`);
+      }
+      let balances: Partial<Record<CatchVenueId, VenueAccountBalance>> | undefined;
+      const enabling = this.enabledConfiguredVenues(normalized).some(rt => !prevConfig.venues[rt.venue].enabled);
+      if (enabling && !this.observeOnly && this.status !== 'shadow' && (this.mode === 'live' || this.status === 'stopped')) {
+        const gen = this.lifecycleGeneration;
+        this.assertStartStillValid(gen);
+        try {
+          if (this.mode === 'live' && (this.status === 'running' || this.lossCooldownUntil !== null)) {
+            const signal = anySignal([this.stopCtrl.signal], this.preflightTimeoutMs);
+            balances = await this.runLivePreflight(signal, () => this.assertStartStillValid(gen), normalized);
+          } else if (this.binanceBinding && this.sharesLiveBinance(normalized)) {
+            await verifySharedBinanceMode(this.binance, this.binanceBinding, anySignal([this.stopCtrl.signal], this.preflightTimeoutMs));
+          }
+          this.assertStartStillValid(gen);
+        } catch (error) {
+          if (error instanceof ContractError) throw error;
+          throw new ContractError(409, 'preflight_failed', `启用接针场馆前检查失败：${sanitizeErrorText(error)}`);
+        }
+      }
       const saved = this.store.saveConfig(normalized, input.expectedRevision, this.now());
       if (!saved) {
         throw new ContractError(409, 'revision_conflict', `配置版本已变更（当前版本 ${this.configRevision}），请刷新后再保存`);
       }
       this.config = saved.config;
       this.configRevision = saved.revision;
+      if (balances) this.applyVenueBalances(balances);
 
       for (const venue of CATCH_VENUES) {
         const prevVenueCfg = prevConfig.venues[venue];
@@ -3177,7 +3262,12 @@ export class WickEngine {
 
     // 2. Check loss-cooldown expiry (auto-resume shadow/live if expired)
     if (this.status === 'paused' && this.lossCooldownUntil !== null && at >= this.lossCooldownUntil) {
-      await this.handleCooldownExpiry(signal, at);
+      // Serialize automatic resume with venue changes so an old preflight cannot authorize a new configuration.
+      await this.runSerialized(async () => {
+        if (!this.stopping && !signal.aborted && this.status === 'paused' && this.lossCooldownUntil !== null && at >= this.lossCooldownUntil) {
+          await this.handleCooldownExpiry(signal, at);
+        }
+      });
       const afterCooldown = this.status as WickEngineStatus;
       if (afterCooldown !== 'running' && afterCooldown !== 'shadow') return;
     }

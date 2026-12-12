@@ -405,7 +405,8 @@ export class WickQuoter {
 
   hasUnsettledLiveSlots(): boolean {
     for (const slot of this.slots.values()) {
-      if (slot.inFlight || slot.awaitingCancelTerminal || slot.pendingCancel) return true;
+      // A cancel requested after the WS terminal but before HTTP completion can outlive its order.
+      if (slot.inFlight || slot.awaitingCancelTerminal || (slot.pendingCancel && slot.order !== null)) return true;
     }
     return false;
   }
@@ -1306,6 +1307,7 @@ export class WickQuoter {
           }
           slot.order = null;
           slot.awaitingCancelTerminal = false;
+          slot.pendingCancel = false;
           slot.cancelChecks = 0;
           this.orderToSlot.delete(report.clientOrderId);
           if (mode === 'live') this.markLiveQuoteMutation();

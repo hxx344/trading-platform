@@ -25,6 +25,7 @@ import type { CatchVenueAdapter } from '../cex-wick/venues/types.ts';
 import type { WebSocketFactory } from '../cex-wick/binance-feed.ts';
 import type { WickL205Claims } from '../cex-wick/claims.ts';
 import { WickEngine, wickSessionHash, type WickStateView } from '../cex-wick/engine.ts';
+import { verifySharedBinanceMode } from '../cex-wick/hedger.ts';
 import type { CexWickThreadView, CexWickViews } from '../cex-wick/http.ts';
 import type { WickRecordingSinkFactory } from '../cex-wick/recorder.ts';
 import type { WickRecordingExportQuery } from '../cex-wick/recording-store.ts';
@@ -754,6 +755,17 @@ export function openCexWick(
     return out;
   }
 
+  function liveBinanceConnector(id: ResolvedIdentity): VenueConnector {
+    return options.createBinance
+      ? options.createBinance(id.binanceCredentials)
+      : createBinanceConnector({
+          nativeSpreads: true,
+          allowMultiplierCrypto: true,
+          credentials: () => id.binanceCredentials,
+          ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+        });
+  }
+
   function buildEngineFor(id: ResolvedIdentity | null, allowAutoResume: boolean): WickEngine {
     const adapters = createAdaptersForIdentity(id);
     if (id === null) {
@@ -785,14 +797,7 @@ export function openCexWick(
         log: line => hooks.log(`[cex-wick] ${line}`),
       });
     }
-    const binanceConnector: VenueConnector = options.createBinance
-      ? options.createBinance(id.binanceCredentials)
-      : createBinanceConnector({
-          nativeSpreads: true,
-          allowMultiplierCrypto: true,
-          credentials: () => id.binanceCredentials,
-          ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
-        });
+    const binanceConnector = liveBinanceConnector(id);
     const useArbiter = needsArbiter(id);
     const claims: WickL205Claims | undefined = useArbiter
       ? {
@@ -1003,11 +1008,25 @@ export function openCexWick(
       const storedCreds = finalizeCexWickSetup(draft, verifiedIds, currentConflicts());
       const nextIdentity = resolvePageIdentity(storedCreds);
       const nextAccount = credentialsToWickAccount(storedCreds, nextIdentity.binanceBinding.accountId);
-      inspectUnsettledWickDb(dir, nextAccount);
+      const ledger = inspectUnsettledWickDb(dir, nextAccount);
 
       pendingUsesOil = nextIdentity.binanceSource === 'oil';
       pendingUsesPlatformBitget = nextIdentity.bitget?.source === 'platform';
       pendingUsesPlatformGate = nextIdentity.gate?.source === 'platform';
+
+      // Restoring credentials to an unsettled ledger must still allow cancel/reconcile. Live start always rechecks.
+      if (nextIdentity.gate && nextIdentity.bitget && !ledger.unsettled) {
+        const config = engine?.stateView().config ?? threadHandle?.mirror?.state.config;
+        if (!config || (config.venues.gate.enabled && config.venues.bitget.enabled)) {
+          try {
+            await verifySharedBinanceMode(liveBinanceConnector(nextIdentity), nextIdentity.binanceBinding, AbortSignal.timeout(VERIFY_TIMEOUT_MS));
+          } catch (cause) {
+            if (cause instanceof ContractError) throw cause;
+            throw new ContractError(503, 'binance_unavailable', `暂时无法核实 Binance 双向持仓模式：${sanitizeErrorText(cause, 140)}`);
+          }
+          if (shut) throw new ContractError(503, 'stopping', '服务正在停止');
+        }
+      }
 
       if (engine) {
         if (!engine.tryBeginDeactivate()) {

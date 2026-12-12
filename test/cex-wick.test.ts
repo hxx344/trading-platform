@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { ContractError, type AccountBinding } from '../src/contracts.ts';
+import { createBinanceConnector } from '../src/live/binance.ts';
 import { SIM_ACCOUNTS, createSimulatedVenues } from '../src/simulation.ts';
 import { unsettledWickReasons } from '../src/cex-wick/account.ts';
 import { BinanceBookFeed } from '../src/cex-wick/binance-feed.ts';
@@ -166,6 +167,7 @@ function makeFakeVenueRig(venue: 'gate' | 'bitget', getClock: () => number) {
     feed,
     privateStream,
     openOrders,
+    emitOrder: (report: VenueOrderReport) => { for (const listener of listeners) listener(report); },
     setFeedConnected: (v: boolean) => { feedConnected = v; },
     setPrivConnected: (v: boolean) => { privConnected = v; },
     setBalance: (a: string, m: string) => { avail = a; margin = m; },
@@ -219,6 +221,521 @@ function makeDualUniverse(nowMs: number): UniverseSnapshot {
     error: null,
   };
 }
+
+function liveRig() {
+  const dir = tempDir();
+  const signal = new AbortController().signal;
+  const state = {
+    at: 1_700_000_000_000, dual: true, reads: 0, reject: false, long: 0, short: 0,
+    sends: [] as string[], queries: [] as string[],
+  };
+  const now = () => state.at;
+  const gate = makeFakeVenueRig('gate', now), bitget = makeFakeVenueRig('bitget', now);
+  for (const { adapter } of [gate, bitget]) {
+    delete adapter.placeBatchLimit;
+    delete adapter.cancelAllOpenOrders;
+    const original = adapter.placeLimit;
+    adapter.placeLimit = async (req, opts) => {
+      opts.beforeSend();
+      if (!req.reduceOnly) return original(req, opts);
+      return {
+        venue: adapter.venue, symbol: req.symbol, side: req.side, positionSide: 'BOTH',
+        orderId: 'close-' + req.clientOrderId, clientOrderId: req.clientOrderId,
+        price: req.price, quantity: req.quantity, filledQuantity: req.quantity, averagePrice: '2',
+        feeUsd: '0.01', status: 'filled', updateTime: now(),
+      };
+    };
+  }
+  const binding = { ...OIL_BINDING, accountId: '123456' };
+  const receipts = new Map<string, unknown>();
+  // Exercise the production Binance connector, including BOTH + reduceOnly vs. independent LONG/SHORT.
+  const binance = createBinanceConnector({
+    credentials: () => ({ apiKey: 'offline-key', apiSecret: 'offline-secret' }), now, nativeSpreads: true,
+    fetchImpl: async (url, init) => {
+      const { pathname, searchParams: p } = new URL(url);
+      if (pathname === '/api/v3/account') return Response.json({ uid: binding.accountId });
+      if (pathname === '/fapi/v3/account') return Response.json({ totalMarginBalance: '5000', availableBalance: '5000' });
+      if (pathname.endsWith('/accountConfig')) {
+        state.reads++;
+        return Response.json({ canTrade: true, dualSidePosition: state.dual });
+      }
+      if (pathname.endsWith('/positionRisk') && p.get('symbol') === 'WIFUSDT') {
+        const row = (positionSide: string, qty: number) => ({ symbol: 'WIFUSDT', marginAsset: 'USDT', positionSide, positionAmt: String(qty) });
+        return Response.json(state.dual ? [row('LONG', state.long), row('SHORT', -state.short)] : [row('BOTH', state.long - state.short)]);
+      }
+      if (/\/(positionRisk|openOrders|openAlgoOrders)$/.test(pathname)) return Response.json([]);
+      if (pathname !== '/fapi/v1/order') throw new Error('unexpected offline route ' + pathname);
+      if (init.method === 'GET') {
+        const id = p.get('origClientOrderId')!;
+        state.queries.push(id);
+        return Response.json(receipts.get(id));
+      }
+      const id = p.get('newClientOrderId')!, side = p.get('side'), positionSide = p.get('positionSide');
+      state.sends.push(id);
+      const qty = Number(p.get('quantity')), signed = side === 'BUY' ? qty : -qty;
+      if (state.reject || (positionSide === 'BOTH') === state.dual) return Response.json({ code: -4061 }, { status: 400 });
+      if (positionSide === 'BOTH') {
+        const old = state.long - state.short, next = old + signed;
+        if (p.get('reduceOnly') === 'true' && (next * old < 0 || Math.abs(next) > Math.abs(old))) {
+          return Response.json({ code: -2022 }, { status: 400 });
+        }
+        state.long = Math.max(0, next);
+        state.short = Math.max(0, -next);
+      } else if (positionSide === 'LONG') state.long += signed;
+      else state.short -= signed;
+      const report = {
+        symbol: p.get('symbol'), orderId: String(state.sends.length), clientOrderId: id, side, positionSide,
+        reduceOnly: p.get('reduceOnly') === 'true', origQty: String(qty), executedQty: String(qty), avgPrice: '2',
+        type: p.get('type'), price: p.get('price'), timeInForce: p.get('timeInForce'), status: 'FILLED', updateTime: now(),
+      };
+      receipts.set(id, report);
+      return Response.json(report);
+    },
+  });
+  binance.quote = async symbol => ({
+    symbol, venue: 'binance', bid: '1.999', ask: '2.001', sourceTime: now(), receivedAt: now(),
+    connectionGeneration: 1, sequence: 1, complete: true,
+  });
+  const scanner = new UniverseScanner({ venues: {}, l205Check: async () => ({ blockedFor: () => null, blockedSymbols: [] }) });
+  scanner.scan = async () => makeDualUniverse(now());
+  function open() {
+    const feed = new BinanceBookFeed({ now, monoNow: now, wsFactory: () => { throw new Error('offline'); } });
+    feed.start = () => undefined;
+    return new WickEngine({
+      dataDir: dir, gateAccountId: gate.adapter.accountId, bitgetAccountId: bitget.adapter.accountId,
+      binanceSource: 'oil', binanceBinding: binding, adapters: { gate: gate.adapter, bitget: bitget.adapter },
+      binance, feed, scanner, allowAutoResume: true, preflightRetryDelaysMs: [], now,
+    });
+  }
+  const engine = open();
+  let seq = 0;
+  const start = () => engine.start({ requestId: 'start-' + ++seq, mode: 'live', confirmLive: true }, 'sess');
+  const enable = (g: boolean, b: boolean) => engine.saveConfig({
+    requestId: 'config-' + ++seq, expectedRevision: engine.stateView().configRevision,
+    config: { venues: { gate: { enabled: g }, bitget: { enabled: b } } },
+  }, 'sess');
+  const books = () => {
+    engine.feed.ingestPayload({ data: { u: ++seq, s: 'BTCUSDT', b: '50000', B: '1', a: '50001', A: '1', T: now() } });
+    engine.feed.ingestPayload({ data: { u: ++seq, s: 'WIFUSDT', b: '2.000', B: '500', a: '2.002', A: '500', T: now() } });
+    gate.emitBook('WIFUSDT', '2.000', '2.001');
+    bitget.emitBook('WIFUSDT', '2.000', '2.001');
+  };
+  const fill = (venue: 'gate' | 'bitget', side: 'buy' | 'sell', qty: number, cid: string, total = qty) =>
+    engine.hedger.handleCatchFill({
+      venue, symbol: 'WIFUSDT', clientOrderId: cid, exchangeOrderId: 'ex-' + cid, mode: 'live', side,
+      quantity: String(total), filledQty: String(qty), avgPrice: '2', tradeTime: now(), receivedAt: now(),
+      status: qty === total ? 'filled' : 'partially-filled',
+    }, engine.stateView().config, signal);
+  return { dir, signal, engine, open, gate, bitget, state, start, enable, books, fill, binance, scanner };
+}
+
+test('#181 实盘双所拒绝单向，双向同向与异向、等量与不等量按任意顺序只平本仓', async () => {
+  const { dir, signal, engine, state, start, books, fill } = liveRig();
+  try {
+    await engine.initialize(signal);
+    state.dual = false;
+    await assert.rejects(start, /Binance.*双向持仓/);
+    await engine.stepOnce(signal);
+    assert.equal(engine.stateView().status, 'stopped');
+    assert.equal(engine.store.listActiveOrders().length, 0);
+    assert.deepEqual(state.sends, []);
+    state.dual = true;
+    await engine.saveConfig({ requestId: 'limits', expectedRevision: 1, config: { maxConsecutiveLosses: 20 } }, 'sess');
+    await start();
+    books();
+    for (const side of ['buy', 'sell'] as const) for (const qty of [40, 70]) for (const gateFirst of [true, false]) {
+      const k = String(state.sends.length), count = state.sends.length;
+      await Promise.all([
+        fill('gate', 'buy', 20, 't-cwc' + k, 40),
+        fill('bitget', side, qty, 'cwc' + k),
+        fill('gate', 'buy', 40, 't-cwc' + k),
+      ]);
+      const open = engine.store.listActivePositions('live');
+      assert.equal(open.length, 2);
+      assert.deepEqual(open.map(p => [p.status, p.catchQty, p.binanceQty, p.residualQty]).sort(),
+        [['hedged', '40', '40', '0'], ['hedged', String(qty), String(qty), '0']]);
+      const bitgetLong = side === 'sell' ? qty : 0, bitgetShort = side === 'buy' ? qty : 0;
+      assert.deepEqual([state.long, state.short], [bitgetLong, 40 + bitgetShort]);
+      for (const venue of gateFirst ? ['gate', 'bitget'] : ['bitget', 'gate']) {
+        const pos = open.find(p => p.venue === venue)!;
+        const closed = await engine.forceUnwindPosition({ positionId: pos.id, requestId: 'close-' + pos.id }, 'sess');
+        assert.equal(closed.status, 'closed', closed.attentionReason ?? '');
+        assert.equal(closed.catchClosedQty, pos.catchQty);
+        assert.equal(closed.binanceClosedQty, pos.binanceQty);
+        if (engine.store.listActivePositions('live').length) {
+          assert.deepEqual([state.long, state.short], gateFirst ? [bitgetLong, bitgetShort] : [0, 40]);
+        }
+      }
+      assert.deepEqual([state.long, state.short], [0, 0]);
+      assert.equal(state.sends.length - count, 5);
+      assert.equal(engine.stateView().status, 'running');
+    }
+  } finally {
+    await engine.drain();
+    cleanDir(dir);
+  }
+});
+
+test('#181 单向允许单所开平，禁止在有旧仓时切到另一所，配置失败不落盘', async () => {
+  const { dir, signal, engine, state, start, enable, books, fill } = liveRig();
+  try {
+    await engine.initialize(signal);
+    state.dual = false;
+    const single = await enable(true, false);
+    await assert.rejects(() => enable(true, true), /Binance.*双向/);
+    await start();
+    await assert.rejects(() => enable(true, true), /Binance.*双向/);
+    books();
+    const pos = await fill('gate', 'buy', 40, 't-cwc1');
+    assert.equal(pos?.status, 'hedged');
+    assert.equal(state.short, 40);
+    await assert.rejects(() => enable(false, true), /Binance.*双向/);
+    assert.equal(engine.store.getConfig().revision, single.configRevision);
+    await enable(false, false);
+    await assert.rejects(() => enable(false, true), /Binance.*双向/);
+    await engine.forceUnwindPosition({ positionId: pos!.id, requestId: 'close-gate' }, 'sess');
+    assert.equal(state.short, 0);
+    assert.equal((await enable(false, true)).venues.bitget.enabled, true);
+  } finally {
+    await engine.drain();
+    cleanDir(dir);
+  }
+});
+
+test('#181 关闭场馆仍有仓位时重启须核实 Binance 模式，单向不恢复挂单', async () => {
+  const { dir, signal, engine, state, start, enable, books, fill, open } = liveRig();
+  let reboot: WickEngine | undefined;
+  try {
+    await engine.initialize(signal);
+    await start();
+    books();
+    await fill('gate', 'buy', 40, 't-cwc2');
+    await enable(false, true);
+    await engine.drain();
+    state.dual = false;
+    reboot = open();
+    await reboot.initialize(signal);
+    const view = reboot.stateView();
+    assert.equal(view.status, 'paused');
+    assert.match(view.recoveryNotice?.message ?? '', /Binance.*双向/);
+    assert.equal(view.venues.gate.openPositions, 1);
+    assert.equal(reboot.store.listActiveOrders('live').length, 0);
+    await assert.rejects(() => reboot!.start({ requestId: 'retry', mode: 'live', confirmLive: true }, 'sess'), /Binance.*双向/);
+    assert.equal(state.sends.length, 1);
+  } finally {
+    await engine.drain();
+    await reboot?.drain();
+    cleanDir(dir);
+  }
+});
+
+test('#181 旧账本双所反向仓重启时核对多空两侧，已净额抵消或无法核实均不解除接针腿', async () => {
+  for (const scenario of ['netted', 'mismatch', 'unavailable', 'matched']) {
+    const { dir, signal, engine, state, start, books, fill, open, binance } = liveRig();
+    let reboot: WickEngine | undefined;
+    try {
+      await engine.initialize(signal);
+      await start();
+      books();
+      const first = await fill('gate', 'buy', 40, 't-cwc1');
+      await fill('bitget', 'sell', 70, 'cwc1');
+      await engine.drain();
+      if (scenario === 'netted') Object.assign(state, { dual: false, long: 30, short: 0 });
+      if (scenario === 'mismatch') Object.assign(state, { long: 50, short: 20 }); // same net, wrong sides
+      if (scenario === 'unavailable') binance.account = async () => { throw new Error('timeout'); };
+      reboot = open();
+      await reboot.initialize(signal);
+      if (scenario === 'matched') {
+        assert.equal(reboot.stateView().status, 'running');
+        assert.equal(reboot.store.listAttentionPositions().length, 0);
+      } else {
+        assert.equal(reboot.stateView().status, 'halted');
+        assert.match(reboot.stateView().haltReason ?? '', /双向持仓.*多 70、空 40/);
+        await reboot.stepOnce(signal);
+        await assert.rejects(() => reboot!.forceUnwindPosition({ positionId: first!.id, requestId: 'close' }, 'sess'), /待人工核对/);
+        assert.deepEqual(reboot.store.listAttentionPositions().map(p => [p.catchQty, p.catchClosedQty, p.binanceQty]).sort(),
+          [['40', '0', '40'], ['70', '0', '70']]);
+      }
+      assert.equal(state.sends.length, 2);
+    } finally {
+      await engine.drain();
+      await reboot?.drain();
+      cleanDir(dir);
+    }
+  }
+});
+
+test('#181 冷却到期重读模式，切到单向后禁止恢复，未知模式和账户不匹配均拒绝', async () => {
+  const { dir, signal, engine, state, start, open, binance } = liveRig();
+  let reboot: WickEngine | undefined;
+  try {
+    await engine.initialize(signal);
+    await start();
+    engine.store.saveRuntimeState({ ...engine.store.getRuntimeState()!, desiredStatus: 'paused', lossCooldownUntil: state.at + 50 });
+    await engine.drain();
+    reboot = open();
+    await reboot.initialize(signal);
+    assert.equal(reboot.stateView().lossCooldownUntil, state.at + 50);
+    state.dual = false;
+    state.at += 100;
+    await reboot.stepOnce(signal);
+    assert.equal(reboot.stateView().status, 'paused');
+    assert.match(reboot.stateView().pauseReason ?? '', /Binance.*双向/);
+    assert.equal(state.reads, 3);
+    const account = binance.account;
+    binance.account = async (...args) => ({ ...await account(...args), positionModes: {} });
+    await assert.rejects(() => reboot!.start({ requestId: 'unknown', mode: 'live', confirmLive: true }, 'sess'), /Binance.*双向/);
+    state.dual = true;
+    binance.account = async (...args) => ({ ...await account(...args), accountId: '222' });
+    await assert.rejects(() => reboot!.start({ requestId: 'wrong-account', mode: 'live', confirmLive: true }, 'sess'), /账户.*不一致/);
+    assert.equal(reboot.store.listActiveOrders('live').length, 0);
+  } finally {
+    await engine.drain();
+    await reboot?.drain();
+    cleanDir(dir);
+  }
+});
+
+test('#181 双所开仓发送前发现模式漂移时拒绝净额下单，保留原敞口', async () => {
+  const { dir, signal, engine, state, start, books, fill } = liveRig();
+  try {
+    await engine.initialize(signal);
+    await start();
+    state.at += 61_000;
+    state.dual = false;
+    books();
+    const pos = await fill('gate', 'buy', 40, 't-cwc3');
+    assert.equal(pos?.status, 'attention');
+    assert.equal(pos?.residualQty, '40');
+    assert.match(pos?.attentionReason ?? '', /持仓模式/);
+    assert.equal(engine.stateView().status, 'halted');
+    assert.equal(state.sends.length, 0);
+  } finally {
+    await engine.drain();
+    cleanDir(dir);
+  }
+});
+
+test('#181 平腿已成交但回执丢失后重启按原编号收敛，另一所持仓不变', async () => {
+  const { dir, signal, engine, state, start, books, fill, binance, open } = liveRig();
+  let reboot: WickEngine | undefined;
+  try {
+    await engine.initialize(signal);
+    await start();
+    books();
+    const pos = await fill('gate', 'buy', 40, 't-cwc4');
+    await fill('bitget', 'sell', 70, 'cwc4');
+    const ctrl = new AbortController();
+    const place = binance.place;
+    binance.place = async (...args) => {
+      await place(...args);
+      ctrl.abort();
+      throw new Error('lost response');
+    };
+    const pending = await engine.unwinder.forceUnwind(pos!.id, engine.stateView().config, ctrl.signal);
+    assert.equal(pending.status, 'attention');
+    assert.equal(pending.binanceClosedQty, '0');
+    const originalId = engine.store.listUnsettledHedges()[0].clientOrderId;
+    await engine.drain();
+    reboot = open();
+    await reboot.initialize(signal);
+    assert.equal(reboot.store.getPosition(pos!.id)?.binanceClosedQty, '40');
+    assert.deepEqual(state.queries, [originalId]);
+    assert.equal(state.sends.length, 3);
+    assert.deepEqual([state.long, state.short], [70, 0]);
+  } finally {
+    await engine.drain();
+    await reboot?.drain();
+    cleanDir(dir);
+  }
+});
+
+test('#181 平腿被明确拒绝后有界停机，另一所的对冲与待核对数量保留', async () => {
+  const { dir, signal, engine, state, start, books, fill } = liveRig();
+  try {
+    await engine.initialize(signal);
+    await start();
+    books();
+    const gate = await fill('gate', 'buy', 40, 't-cwc5');
+    await fill('bitget', 'sell', 70, 'cwc5');
+    state.reject = true;
+    const request = { positionId: gate!.id, requestId: 'close-rejected' };
+    const position = await engine.forceUnwindPosition(request, 'sess');
+    assert.equal(position.status, 'attention');
+    assert.equal(position.catchClosedQty, '40');
+    assert.equal(position.binanceClosedQty, '0');
+    assert.equal(engine.stateView().status, 'halted');
+    await engine.forceUnwindPosition(request, 'sess');
+    assert.equal(state.sends.length, 5);
+    assert.deepEqual([state.long, state.short], [70, 40]);
+  } finally {
+    await engine.drain();
+    cleanDir(dir);
+  }
+});
+
+test('#169 全撤终态后旧币退出候选池，保证金保护恢复和再次触发均按新快照计算预算', async () => {
+  const { dir, signal, engine, gate, state, start, books, scanner } = liveRig();
+  try {
+    await engine.initialize(signal);
+    await start();
+    books();
+    const rt = engine['venueRuntimes'].get('gate')!;
+    const quoter = rt.quoter;
+    await quoter.reconcileAll({
+      universe: makeDualUniverse(state.at).active, universeScannedAt: state.at, mode: 'live',
+      config: engine.stateView().config, canOpenNew: true, blockedSymbols: new Set(), signal,
+    });
+    assert.equal(gate.openOrders.size, 2);
+    let cancels = 0, reads = 0;
+    const cancel = gate.adapter.cancelOrder;
+    gate.adapter.cancelOrder = async (...args) => {
+      ++cancels;
+      args[2].beforeSend();
+      return cancel(...args);
+    };
+    const balance = gate.adapter.accountBalance;
+    gate.adapter.accountBalance = async opts => {
+      ++reads;
+      return { ...await balance(opts), totalOpenOrderInitialMargin: '400' };
+    };
+    const refresh = async (avail: number) => {
+      gate.setBalance(String(avail), '5000');
+      state.at++;
+      await engine['refreshBalances'](signal);
+      return engine.stateView().venues.gate.budgetSummary;
+    };
+    await refresh(1400);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(cancels, 2);
+    assert.equal(rt.marginGuarded, true);
+    assert.equal(quoter.hasUnsettledLiveSlots(), false);
+    assert.equal(engine.busySymbols().gate.size, 0);
+    scanner.scan = async () => ({ ...makeDualUniverse(state.at), active: [] });
+    await engine.refreshUniverse(signal);
+    rt.quoteMarginFactor = 2;
+    const clear = await refresh(4000);
+    assert.equal(rt.marginGuarded, false);
+    assert.equal(rt.snapRetainCapUsd, null);
+    assert.equal(clear.quoteMarginFactor, 1);
+    assert.equal(clear.enterBudgetUsd, 2300);
+    assert.equal(clear.retainBudgetUsd, 2400);
+    // The account balance includes order margin. If the detailed order read fails, keep the tighter protected cap.
+    gate.adapter.allOpenOrdersDetailed = async () => { throw new Error('unavailable'); };
+    const protectedAgain = await refresh(1450);
+    assert.equal(rt.marginGuarded, true);
+    assert.equal(rt.snapRetainCapUsd, 0);
+    assert.equal(protectedAgain.retainBudgetUsd, 0);
+    assert.equal(protectedAgain.enterBudgetUsd, 0);
+    assert.equal(reads, 3);
+    assert.equal(cancels, 2);
+  } finally {
+    await engine.drain();
+    cleanDir(dir);
+  }
+});
+
+test('#169 单撤、整币及全撤均等待真终态，WS 先到仍等待 HTTP，查无不放行', async () => {
+  const { dir, signal, engine, gate, state, start, books, enable } = liveRig();
+  try {
+    state.dual = false;
+    await engine.initialize(signal);
+    await enable(true, false);
+    await start();
+    books();
+    const q = engine['venueRuntimes'].get('gate')!.quoter;
+    const quote = () => q.reconcileAll({
+      universe: makeDualUniverse(state.at).active, universeScannedAt: state.at, mode: 'live',
+      config: engine.stateView().config, canOpenNew: true, blockedSymbols: new Set(), signal,
+    });
+    const terminal = (o: VenueOpenOrderSummary): VenueOrderReport => ({
+      ...o, status: 'canceled', averagePrice: null, feeUsd: null, updateTime: state.at,
+    });
+    await quote();
+    const both = [...gate.openOrders.values()];
+    assert.equal(both.length, 2);
+    state.at++;
+    await q.cancelSymbol('WIFUSDT', 'live', signal, 'buy');
+    gate.emitOrder(terminal(both.find(o => o.side === 'buy')!));
+    assert.equal(q.hasUnsettledLiveSlots(), false);
+    assert.equal(q.activeOrderCount(), 1);
+    const cancel = gate.adapter.cancelOrder;
+    let blockedAfterWs = false;
+    gate.adapter.cancelOrder = async (...args) => {
+      const res = await cancel(...args);
+      if (!('missing' in res)) gate.emitOrder(res);
+      blockedAfterWs = q.activeOrderCount() === 0 && q.hasUnsettledLiveSlots();
+      return res;
+    };
+    const cancelAll = q.cancelAll('live', signal);
+    assert.equal(q.hasUnsettledLiveSlots(), true);
+    assert.deepEqual(await cancelAll, { attempted: 1, failed: 0 });
+    assert.equal(blockedAfterWs, true);
+    assert.equal(q.hasUnsettledLiveSlots(), false);
+    await quote();
+    const pending = [...gate.openOrders.values()];
+    state.at++;
+    let bulkCalls = 0;
+    gate.adapter.cancelAllOpenOrders = async (_symbol, opts) => {
+      opts.beforeSend();
+      ++bulkCalls;
+      gate.openOrders.clear();
+    };
+    await q.cancelSymbol('WIFUSDT', 'live', signal);
+    assert.equal(bulkCalls, 1);
+    await q.reconcileStuckSlots(new Map(), signal);
+    assert.equal(q.hasUnsettledLiveSlots(), true);
+    assert.equal(engine.store.listActiveOrders('live').length, 2);
+    await assert.rejects(() => enable(false, true), /Binance.*双向/);
+    gate.emitOrder(terminal(pending[0]));
+    assert.equal(q.hasUnsettledLiveSlots(), true);
+    gate.emitOrder(terminal(pending[1]));
+    assert.equal(q.hasUnsettledLiveSlots(), false);
+    assert.equal(engine.store.listActiveOrders('live').length, 0);
+    assert.equal(engine.busySymbols().gate.size, 0);
+  } finally {
+    await engine.drain();
+    cleanDir(dir);
+  }
+});
+
+test('#169 在途挂单与改单阻断预算更新，原单明确终态后释放', async () => {
+  const { dir, signal, engine, gate, state, start, books } = liveRig();
+  try {
+    await engine.initialize(signal);
+    await start();
+    books();
+    const q = engine['venueRuntimes'].get('gate')!.quoter;
+    const config = structuredClone(engine.stateView().config);
+    const quote = () => q.reconcileAll({
+      universe: makeDualUniverse(state.at).active, universeScannedAt: state.at, mode: 'live',
+      config, canOpenNew: true, blockedSymbols: new Set(), signal,
+    });
+    const place = gate.adapter.placeLimit, modify = gate.adapter.modifyLimit!;
+    const observed: boolean[] = [];
+    gate.adapter.placeLimit = async (...args) => {
+      observed.push(q.hasUnsettledLiveSlots());
+      return place(...args);
+    };
+    gate.adapter.modifyLimit = async (...args) => {
+      args[1].beforeSend();
+      observed.push(q.hasUnsettledLiveSlots());
+      return modify(...args);
+    };
+    await quote();
+    state.at++;
+    config.venues.gate.tierA.bps += 40;
+    await quote();
+    assert.deepEqual(observed, [true, true, true, true]);
+    assert.equal(q.hasUnsettledLiveSlots(), false);
+    state.at++;
+    assert.equal((await q.cancelAll('live', signal)).failed, 0);
+    assert.equal(q.hasUnsettledLiveSlots(), false);
+  } finally {
+    await engine.drain();
+    cleanDir(dir);
+  }
+});
 
 test('WickEngine runs dual-venue shadow mode with Day-1 fidelity, concurrent hedge serialization, and idempotent commands', async () => {
   const dir = tempDir();
@@ -668,6 +1185,7 @@ test('Live engine.stop() keeps paused/live instead of stopped when an unknown li
   const gate = makeFakeVenueRig('gate', () => clock);
   const bitget = makeFakeVenueRig('bitget', () => clock);
   const sim = createSimulatedVenues(() => clock);
+  sim.binance.setPositionMode(SIM_ACCOUNTS.binance, 'BTCUSDT', 'hedge');
   const scanner = new UniverseScanner({ venues: {}, l205Check: async () => ({ blockedFor: () => null, blockedSymbols: [] }) });
   scanner.scan = async () => makeDualUniverse(clock);
 

@@ -33,12 +33,27 @@ import {
 const UNKNOWN_BACKOFF_MS = [1_500, 2_500, 3_500, 4_000, 4_500, 5_000, 5_000];
 const UNKNOWN_MAX_ELAPSED_MS = 30_000;
 
+/** Binance USDT-M position mode is account-wide. A balance alone and a cached identity cannot prove it. */
+export async function verifySharedBinanceMode(
+  binance: VenueConnector, binding: AccountBinding, signal: AbortSignal,
+): Promise<void> {
+  const snapshot = await binance.account(binding, ['BTCUSDT'], { signal });
+  if (snapshot.venue !== 'binance' || snapshot.accountId !== binding.accountId) {
+    throw new ContractError(409, 'binance_account_mismatch', 'Binance 签名读取的账户与接针账本绑定不一致');
+  }
+  if (snapshot.positionModes?.BTCUSDT !== 'hedge') {
+    throw new ContractError(409, 'position_mode_mismatch',
+      'Gate 和 Bitget 共用 Binance 实盘对冲须为双向持仓（Hedge Mode）。单向账户请先结清另一所的持仓和委托，只启用一所');
+  }
+}
+
 export interface HedgerDeps {
   binance: VenueConnector;
   binanceBinding: AccountBinding | null;
   feed: BinanceBookFeed;
   store: WickStore;
   getRules: (venue: CatchVenueId, symbol: string) => SymbolContractRules | undefined;
+  sharedBinance?: () => boolean;
   onPositionRepriced?: (pos: WickPositionRecord) => void;
   onFillOpened?: (venue: CatchVenueId, symbol: string, side: 'buy' | 'sell') => void;
   onRecordEvent?: (ev: WickRecordingEventInput) => void;
@@ -84,6 +99,7 @@ export class WickHedger {
   private readonly feed: BinanceBookFeed;
   private readonly store: WickStore;
   private readonly getRules: (venue: CatchVenueId, symbol: string) => SymbolContractRules | undefined;
+  private readonly sharedBinance?: () => boolean;
   private readonly onPositionRepriced?: (pos: WickPositionRecord) => void;
   private readonly onFillOpened?: (venue: CatchVenueId, symbol: string, side: 'buy' | 'sell') => void;
   private readonly onRecordEvent?: (ev: WickRecordingEventInput) => void;
@@ -103,6 +119,7 @@ export class WickHedger {
     this.feed = deps.feed;
     this.store = deps.store;
     this.getRules = deps.getRules;
+    this.sharedBinance = deps.sharedBinance;
     this.onPositionRepriced = deps.onPositionRepriced;
     this.onFillOpened = deps.onFillOpened;
     this.onRecordEvent = deps.onRecordEvent;
@@ -868,6 +885,8 @@ export class WickHedger {
       try {
         report = await this.binance.place(binding, orderReq, {
           signal,
+          // Pin new dual-venue hedges to LONG/SHORT even if account mode changes after preflight.
+          ...(!reduceOnly && this.sharedBinance?.() ? { positionMode: 'hedge' as const } : {}),
           beforeSend: () => {
             this.store.tx(() => {
               this.store.insertHedge(hedgeRec);

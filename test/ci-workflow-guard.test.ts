@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { mkdtempDisposableSync, readFileSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { mergeDurations, orderUnitFiles, shardFiles, UNIT_PATTERNS as TEST_UNIT_PATTERNS } from '../scripts/test.ts';
 import { orderBrowserFiles, shardBrowserFiles } from '../scripts/test-browser.mjs';
 import {
@@ -12,6 +17,7 @@ import {
   evaluateRunPerformance,
   mergeTimingsEwma,
   nextStreakState,
+  PERF_ISSUE_TITLE,
   pickLatestLiveArtifact,
   renderAuditMarkdown,
   UNIT_PATTERNS as AUDIT_UNIT_PATTERNS,
@@ -60,17 +66,33 @@ test('CI 工作流静态防退化守卫：无注入、无默认重型触发、�
   assert.doesNotMatch(ci, /path:\s*\.ci-cache\//, 'ci.yml 不得往工作区写入 .ci-cache 污染 git status');
   assert.doesNotMatch(perfGuard, /path:\s*\.ci-cache\//, 'ci-perf-guard.yml 不得往工作区写入 .ci-cache');
 
-  // 4. Peak concurrency across Wave 1 (root jobs) and Wave 2 (after platform-plan exits) must stay <= 20 slots.
-  const installParts = /\[1,2,3,4,5,6,7,8\]/.test(ci) ? 8 : 0;
-  const testShards = (/shard:\s*\[([^\]]+)\]/.exec(testBlock)?.[1] ?? '').split(',').filter(s => s.trim()).length;
-  const browserShards = (/shard:\s*\[([^\]]+)\]/.exec(browserBlock)?.[1] ?? '').split(',').filter(s => s.trim()).length || 1;
+  // 4. Every install part and shard runs once. Count the simultaneous tag workflow too.
+  const installBlock = /\n  install:[\s\S]*?(?=\n  platform-plan:)/.exec(ci)?.[0] ?? '';
+  const groups: string[] = JSON.parse(/inputs\.install_full && '\["all"\]' \|\| '(\[.*?\])'/.exec(installBlock)?.[1] ?? '[]');
+  assert.deepEqual(groups.flatMap(g => g.split('+')).sort(), ['1', '2', '3', '4', '5', '6', '7', '8']);
+  assert.ok(groups.every(g => g.split('+').length <= 2));
+  assert.ok(groups.includes('6') && groups.includes('8'), '吊销沙箱和独立原型各占一组');
+  assert.match(installBlock, /matrix\.part == '8' \|\| matrix\.part == 'all'\s+run: bash deploy\/test-xyz-lab\.sh/);
+  assert.match(installBlock, /matrix\.part == 'all'\s+run: bash deploy\/test-install\.sh\s/);
+  const shardCount = (block: string) => {
+    const shards: number[] = JSON.parse(/shard:\s*(\[[^\]]+\])/.exec(block)?.[1] ?? '[]');
+    const denominator = Number(/(?:TEST|BROWSER)_SHARD:\s*\$\{\{\s*matrix\.shard\s*\}\}\/(\d+)/.exec(block)?.[1]);
+    assert.equal(denominator, shards.length);
+    assert.deepEqual(shards, Array.from({ length: denominator }, (_, i) => i + 1));
+    return denominator;
+  };
+  const testShards = shardCount(testBlock);
+  const browserShards = shardCount(browserBlock);
   const watchBlock = /\n  watch:[\s\S]*?(?=\n  durations:)/.exec(ci)?.[0] ?? '';
   const watchSlots = (/scenario:\s*\[([^\]]+)\]/.exec(watchBlock)?.[1] ?? '').split(',').filter(s => s.trim()).length || 1;
-  assert.equal(installParts, 8);
   assert.equal(testShards, 6);
-  assert.equal(browserShards, 2);
+  assert.equal(browserShards, 3);
   assert.equal(watchSlots, 2);
-  const wave1 = 1 /* check */ + 1 /* lint */ + 1 /* platform-plan */ + watchSlots + installParts;
+  const release = rootFile('.github/workflows/release.yml').split('\njobs:')[1];
+  const releaseJobs = [...release.matchAll(/^  ([\w-]+):\s*$/gm)].map(m => m[1]);
+  assert.deepEqual(releaseJobs, ['ci', 'build', 'publish']);
+  assert.match(release, /publish:\s+needs: \[ci, build\]/);
+  const wave1 = 1 /* check */ + 1 /* lint */ + 1 /* platform-plan */ + watchSlots + groups.length + 2 /* release */;
   const wave2 = (wave1 - 1 /* platform-plan finished */) + testShards + browserShards;
   assert.ok(wave1 <= 20 && wave2 <= 20, `常规 push 峰值并发超 20 槽：wave1=${wave1}, wave2=${wave2}`);
 
@@ -130,7 +152,7 @@ test('CI 工作流静态防退化守卫：无注入、无默认重型触发、�
     `scripts/test-durations.json 缺失过多测试文件（${drift.missingUnitCount}/${unitFiles.length}），请运行 node scripts/ci-perf-audit.mjs --sync-durations`);
 });
 
-test('分片合并、浏览器 2 分片最长优先排序与动态 EWMA 耗时融合保持全覆盖无漏测', () => {
+test('分片合并、浏览器 3 分片最长优先排序与动态 EWMA 耗时融合保持全覆盖无漏测', () => {
   const merged = mergeDurations({ a: 100, b: 200 }, { b: 450, c: 300, bad: -1 as number, inf: Infinity });
   assert.deepEqual(merged, { a: 100, b: 450, c: 300 });
 
@@ -147,10 +169,12 @@ test('分片合并、浏览器 2 分片最长优先排序与动态 EWMA 耗时�
   ];
   const bWeights = { 'web/browser/monitor-loading.test.mjs': 31000, 'web/browser/loading.test.mjs': 23500, 'web/browser/asset.test.mjs': 17500 };
   assert.equal(orderBrowserFiles(browserAll, bWeights)[0], 'web/browser/monitor-loading.test.mjs');
-  const bShard1 = shardBrowserFiles(browserAll, bWeights, 1, 2);
-  const bShard2 = shardBrowserFiles(browserAll, bWeights, 2, 2);
-  assert.deepEqual([...bShard1, ...bShard2].sort(), browserAll);
-  assert.notEqual(bShard1.includes('web/browser/loading.test.mjs'), bShard2.includes('web/browser/loading.test.mjs'));
+  const browserShards = [1, 2, 3].map(i => shardBrowserFiles(browserAll, bWeights, i, 3));
+  assert.deepEqual(browserShards.flat().sort(), browserAll);
+  assert.deepEqual(browserShards.map(shard => shard[0]), orderBrowserFiles(browserAll, bWeights).slice(0, 3));
+  const browserFiles = discoverFiles(rootDir, BROWSER_PATTERNS);
+  const measured = JSON.parse(rootFile('scripts/test-durations.json'));
+  assert.deepEqual([1, 2, 3].flatMap(i => shardBrowserFiles(browserFiles, measured, i, 3)).sort(), browserFiles);
 
   const ewma = mergeTimingsEwma({
     staticMap: { 'test/a.test.ts': 1000, 'test/deleted.test.ts': 500 },
@@ -276,26 +300,26 @@ test('ci-perf-audit：预算判定、分片浏览器识别、连续恢复不刷�
   assert.equal(fullRerun.partialRerun, false);
   assert.ok(fullRerun.findings.some(f => f.code === 'normal_wall'));
   // A partial re-run within the other budgets proves no recovery: it must not count towards closing the issue.
-  const twoOk = { lastRunId: 4, warnStreak: 0, okStreak: 2, issueOpen: true };
+  const twoOk = { lastRunId: 4, warnStreak: 0, okStreak: 2, issueOpen: true, regressionLevel: 2, stableRuns: 2 };
   const skipped = nextStreakState(twoOk, { runId: 5, status: 'ok', inconclusive: true });
   assert.deepEqual(skipped, { state: { ...twoOk, lastRunId: 5 }, issueAction: 'none' });
   assert.equal(nextStreakState(skipped.state, { runId: 6, status: 'ok' }).issueAction, 'close');
-  assert.equal(nextStreakState({ lastRunId: 4, warnStreak: 1, okStreak: 0, issueOpen: false }, { runId: 5, status: 'warn', inconclusive: true }).issueAction, 'upsert');
+  assert.equal(nextStreakState({ lastRunId: 4, warnStreak: 1, okStreak: 0, issueOpen: false }, { runId: 5, status: 'warn', inconclusive: true }).issueAction, 'create');
 
   // Streak state machine: no recovery spam on runs 4..N when no issue is open.
   const w1 = nextStreakState({}, { runId: 1, status: 'warn' });
   assert.equal(w1.issueAction, 'none');
   assert.equal(nextStreakState(w1.state, { runId: 1, status: 'warn' }).issueAction, 'none');
   const w2 = nextStreakState(w1.state, { runId: 2, status: 'warn' });
-  assert.equal(w2.issueAction, 'upsert');
-  const openState = { ...w2.state, issueOpen: true };
-  assert.equal(nextStreakState(openState, { runId: 3, status: 'ok' }).issueAction, 'none');
-  const o2 = nextStreakState({ ...openState, lastRunId: 3, okStreak: 1, warnStreak: 0 }, { runId: 4, status: 'ok' });
-  assert.equal(o2.issueAction, 'none');
+  assert.equal(w2.issueAction, 'create');
+  const o1 = nextStreakState(w2.state, { runId: 3, status: 'ok' });
+  assert.equal(o1.issueAction, 'refresh');
+  const o2 = nextStreakState(o1.state, { runId: 4, status: 'ok' });
+  assert.equal(o2.issueAction, 'refresh');
   const o3 = nextStreakState(o2.state, { runId: 5, status: 'ok' });
   assert.equal(o3.issueAction, 'close');
   // Once closed (issueOpen=false), subsequent healthy runs #4, #5 do NOT keep firing close.
-  const o4 = nextStreakState({ ...o3.state, issueOpen: false }, { runId: 6, status: 'ok' });
+  const o4 = nextStreakState(o3.state, { runId: 6, status: 'ok' });
   assert.equal(o4.issueAction, 'none');
 
   // Artifact picker skips expired artifacts and prefers main branch runs.
@@ -305,4 +329,88 @@ test('ci-perf-audit：预算判定、分片浏览器识别、连续恢复不刷�
     { id: 3, name: 'ci-test-durations-live', expired: false, workflow_run: { id: 12, head_branch: 'main' } },
   ]), { artifactId: 3, runId: 12, createdAt: '' });
   assert.equal(pickLatestLiveArtifact([]), null);
+});
+
+test('相对退化只在升级时提醒，连续三次可比运行稳定后才重新提醒', () => {
+  const created = nextStreakState({}, { runId: 1, status: 'alert', regression: 'warn' });
+  assert.equal(created.issueAction, 'create');
+  let state = created.state;
+  const step = (runId: number, regression: 'warn' | 'alert' | 'ok' | null) => {
+    const next = nextStreakState(state, { runId, status: 'alert', regression });
+    state = next.state;
+    return next.issueAction;
+  };
+  assert.equal(step(2, 'warn'), 'refresh');
+  assert.equal(step(3, 'alert'), 'escalate');
+  assert.equal(step(4, 'warn'), 'refresh');
+  assert.equal(step(5, 'alert'), 'refresh');
+  assert.equal(step(6, 'ok'), 'refresh');
+  assert.equal(step(7, null), 'refresh'); // No comparable wall time (systemd, partial retry or no baseline).
+  assert.equal(step(8, 'ok'), 'refresh');
+  assert.equal(step(9, 'alert'), 'refresh');
+  for (const id of [10, 11, 12]) assert.equal(step(id, 'ok'), 'refresh');
+  assert.equal(step(13, 'warn'), 'escalate');
+  assert.equal(step(12, 'alert'), 'none');
+  assert.equal(state.lastRunId, 13);
+});
+
+test('实跑审计入口：接管已有 Issue，超预算只刷新，退化、恢复与重新开单才通知', async t => {
+  const dir = mkdtempDisposableSync(join(tmpdir(), 'tp-perf-'));
+  t.after(() => dir.remove());
+  const cache = join(dir.path, 'state.json');
+  const iso = (seconds: number) => new Date(Date.UTC(2026, 11, 12) + seconds * 1000).toISOString();
+  const calls: string[] = [];
+  let report = '旧版告警正文', open = true, wall = 94, failComment = false;
+  const server = createServer(async (req, res) => {
+    const path = new URL(req.url!, 'http://localhost').pathname.replace('/repos/owner/repo/', '');
+    const json = (payload: object) => res.end(JSON.stringify(payload));
+    const run = /^actions\/runs\/(\d+)$/.exec(path);
+    if (run) return json({ id: Number(run[1]), event: 'push', head_branch: 'main', head_sha: 'a'.repeat(40), run_started_at: iso(0) });
+    if (path.endsWith('/jobs')) return json({ jobs: [{ name: 'test (1)', started_at: iso(1), completed_at: iso(wall), conclusion: 'success' }] });
+    if (path.endsWith('/ci.yml/runs')) return json({ workflow_runs: [95, 96, 97].map((s, id) => ({ id, run_started_at: iso(0), updated_at: iso(s) })) });
+    if (path === 'issues' && req.method === 'GET') return json(open ? [{ number: 155, title: PERF_ISSUE_TITLE, body: report }] : []);
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const data = JSON.parse(raw || '{}');
+    calls.push(`${req.method} ${path}${data.state ? ' ' + data.state : ''}`);
+    if (path === 'issues/155/comments' && failComment) return res.writeHead(503).end();
+    if (path === 'issues/155' || path === 'issues') {
+      report = data.body;
+      open = data.state !== 'closed';
+    }
+    return json({ code: 0 });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const api = `http://127.0.0.1:${address.port}`;
+  const audit = async (id: number, seconds: number) => {
+    calls.length = 0;
+    wall = seconds;
+    await promisify(execFile)(process.execPath, [
+      join(rootDir, 'scripts/ci-perf-audit.mjs'), '--audit', '--run-id', String(id), '--sync-issue', '--state-file', cache,
+    ], {
+      cwd: dir.path,
+      env: { ...process.env, GITHUB_API_URL: api, GITHUB_REPOSITORY: 'owner/repo', GITHUB_TOKEN: 'fixture',
+        GITHUB_STEP_SUMMARY: '', CI_PERF_FEISHU_WEBHOOK: api + '/feishu', CI_PERF_FEISHU_SECRET: '' },
+    });
+    return [...calls];
+  };
+  assert.deepEqual(await audit(10, 94), ['PATCH issues/155']);
+  assert.match(report, /\*\*94s\*\*/);
+  assert.deepEqual(await audit(11, 120), ['PATCH issues/155']); // Exactly +25% is below the notification threshold.
+  failComment = true;
+  await assert.rejects(audit(12, 125), /HTTP 503/);
+  failComment = false;
+  assert.deepEqual(await audit(12, 125), ['POST issues/155/comments', 'PATCH issues/155', 'POST /feishu']);
+  rmSync(cache); // Simulate Actions cache eviction.
+  assert.deepEqual(await audit(12, 125), []);
+  assert.deepEqual(await audit(13, 126), ['PATCH issues/155']);
+  assert.deepEqual(await audit(14, 140), ['POST issues/155/comments', 'PATCH issues/155', 'POST /feishu']);
+  for (const id of [15, 16]) assert.deepEqual(await audit(id, 55), ['PATCH issues/155']);
+  assert.deepEqual(await audit(17, 55), ['PATCH issues/155 closed', 'POST /feishu']);
+  assert.match(report, /连续达标 3 次/);
+  assert.deepEqual(await audit(18, 55), []);
+  assert.deepEqual(await audit(19, 94), ['POST labels', 'POST issues', 'POST /feishu']);
 });

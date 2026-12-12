@@ -416,26 +416,49 @@ export function evaluateRunPerformance({ run, jobs, recentNormalWallSecs = [], s
 
 // `inconclusive` marks a run whose wall time could not be judged (a partial re-run): passing the remaining budgets is
 // no evidence of recovery, so it neither advances nor resets a streak. Findings it does have still count.
-export function nextStreakState(prev = {}, { runId, status, inconclusive = false }) {
+export function nextStreakState(prev = {}, { runId, status, inconclusive = false, regression = null }) {
   const prevState = {
     lastRunId: Number.isSafeInteger(prev.lastRunId) ? prev.lastRunId : 0,
     warnStreak: Number.isSafeInteger(prev.warnStreak) ? prev.warnStreak : 0,
     okStreak: Number.isSafeInteger(prev.okStreak) ? prev.okStreak : 0,
     issueOpen: prev.issueOpen === true,
+    regressionLevel: prev.issueOpen && [1, 2].includes(prev.regressionLevel) ? prev.regressionLevel : 0,
+    stableRuns: prev.issueOpen && [1, 2].includes(prev.stableRuns) ? prev.stableRuns : 0,
   };
-  if (runId && prevState.lastRunId === runId) {
+  if (runId <= prevState.lastRunId) {
     return { state: prevState, issueAction: 'none' };
   }
   if (inconclusive && status === 'ok') {
     return { state: { ...prevState, lastRunId: runId }, issueAction: 'none' };
   }
-  const state = status === 'ok'
-    ? { lastRunId: runId, warnStreak: 0, okStreak: prevState.okStreak + 1, issueOpen: prevState.issueOpen }
-    : { lastRunId: runId, warnStreak: prevState.warnStreak + 1, okStreak: 0, issueOpen: prevState.issueOpen };
-  const shouldUpsert = status === 'alert' || (status === 'warn' && state.warnStreak >= 2);
-  // Check for an open issue on the 3rd ok streak (handles cache-miss after manual/prior issue) or while issueOpen is true.
-  const shouldClose = status === 'ok' && state.okStreak >= 3 && (prevState.issueOpen || state.okStreak === 3);
-  const issueAction = shouldUpsert ? 'upsert' : shouldClose ? 'close' : 'none';
+  const state = {
+    ...prevState,
+    lastRunId: runId,
+    warnStreak: status === 'ok' ? 0 : prevState.warnStreak + 1,
+    okStreak: status === 'ok' ? prevState.okStreak + 1 : 0,
+  };
+  // A fixed budget breach and a slowdown relative to recent main runs are different events.
+  // Only comparable runs can re-arm the latter. A full systemd run or a partial retry cannot.
+  const level = regression === 'alert' ? 2 : regression === 'warn' ? 1 : 0;
+  if (level) {
+    state.regressionLevel = Math.max(prevState.regressionLevel, level);
+    state.stableRuns = 0;
+  } else if (regression === 'ok' && state.regressionLevel) {
+    state.stableRuns++;
+    if (state.stableRuns >= 3) {
+      state.regressionLevel = 0;
+      state.stableRuns = 0;
+    }
+  }
+  let issueAction = 'none';
+  if (prevState.issueOpen) {
+    if (state.okStreak >= 3) issueAction = 'close';
+    else issueAction = level > prevState.regressionLevel ? 'escalate' : 'refresh';
+  } else if (status === 'alert' || state.warnStreak >= 2) {
+    issueAction = 'create';
+  }
+  if (issueAction === 'create') state.issueOpen = true;
+  if (issueAction === 'close') state.issueOpen = false;
   return { state, issueAction };
 }
 
@@ -513,54 +536,59 @@ async function fetchAllJobs(api, repo, runId, token) {
   return jobs;
 }
 
-async function syncPerfIssue({ api, repo, token, action, markdown, audit, runUrl }) {
-  if (action === 'none') return 'none';
+async function readPerfIssue(api, repo, token) {
   const openIssues = await ghJson(api, repo, `issues?state=open&labels=${encodeURIComponent(PERF_ISSUE_LABEL)}&per_page=20`, token);
-  const existing = openIssues.find(issue => !issue.pull_request && issue.title === PERF_ISSUE_TITLE);
-  if (action === 'close') {
-    if (!existing) return 'none';
-    await ghJson(api, repo, `issues/${existing.number}/comments`, token, {
-      method: 'POST',
-      body: JSON.stringify({ body: `连续 3 次主线 CI 均已恢复到预算内（最新 [#${audit.runId}](${runUrl})，墙钟 ${audit.wallSec}s），自动关闭本追踪 Issue。\n\n${markdown}` }),
-    });
-    await ghJson(api, repo, `issues/${existing.number}`, token, {
-      method: 'PATCH',
-      body: JSON.stringify({ state: 'closed' }),
-    });
-    return 'closed';
+  return openIssues.find(issue => !issue.pull_request && issue.title === PERF_ISSUE_TITLE);
+}
+
+// The issue outlives Actions caches. Keep the last processed run and notification state with its report.
+function previousStreak(cached, existing) {
+  const marker = /<!-- ci-perf-v1 (\{[^\n]*\}) -->/.exec(existing?.body ?? '');
+  if (marker) {
+    try {
+      const saved = JSON.parse(marker[1]);
+      if (Number.isSafeInteger(saved.lastRunId) && saved.lastRunId >= (cached.lastRunId ?? 0)) cached = saved;
+    } catch { /* use the cache for an older or manually edited issue */ }
   }
-  if (action === 'upsert') {
+  return { ...cached, issueOpen: Boolean(existing) };
+}
+
+async function syncPerfIssue({ api, repo, token, action, existing, markdown, audit, runUrl, streak }) {
+  if (action === 'none') return;
+  const body = streak.issueOpen ? `${markdown}\n<!-- ci-perf-v1 ${JSON.stringify(streak)} -->` : markdown;
+  if (action === 'create') {
     try {
       await ghJson(api, repo, 'labels', token, {
         method: 'POST',
         body: JSON.stringify({ name: PERF_ISSUE_LABEL, color: 'd93f0b', description: 'CI 构建耗时预算退化自动追踪' }),
       });
     } catch { /* label already exists or no label permission; proceed */ }
-    if (existing) {
-      await ghJson(api, repo, `issues/${existing.number}`, token, {
-        method: 'PATCH',
-        body: JSON.stringify({ body: markdown }),
-      });
-      await ghJson(api, repo, `issues/${existing.number}/comments`, token, {
-        method: 'POST',
-        body: JSON.stringify({ body: `最新主线运行 [#${audit.runId}](${runUrl})（\`${String(audit.sha ?? '').slice(0, 8)}\`）仍超预算：**${audit.wallSec}s**（${audit.findings.map(f => `${f.metric}: ${f.actual}`).join('；')}）。` }),
-      });
-      return 'updated';
-    }
     await ghJson(api, repo, 'issues', token, {
       method: 'POST',
-      body: JSON.stringify({ title: PERF_ISSUE_TITLE, body: markdown, labels: [PERF_ISSUE_LABEL] }),
+      body: JSON.stringify({ title: PERF_ISSUE_TITLE, body, labels: [PERF_ISSUE_LABEL] }),
     });
-    return 'created';
+    return;
   }
-  return 'none';
+  const path = `issues/${existing.number}`;
+  if (action === 'escalate') {
+    const finding = audit.findings.find(f => f.code === 'baseline_regression');
+    await ghJson(api, repo, `${path}/comments`, token, {
+      method: 'POST',
+      body: JSON.stringify({ body: `主线 [#${audit.runId}](${runUrl}) 耗时 **${audit.wallSec}s**，近期中位数为 ${audit.baselineMedianSec}s，变化为 ${finding.actual}。` }),
+    });
+  }
+  // Commit the notice state only after posting. Closing already triggers a GitHub notification.
+  await ghJson(api, repo, path, token, {
+    method: 'PATCH',
+    body: JSON.stringify(action === 'close' ? { body, state: 'closed' } : { body }),
+  });
 }
 
-async function notifyFeishuIfConfigured({ audit, runUrl, outcome }) {
+async function notifyFeishuIfConfigured({ audit, runUrl, action }) {
   const webhook = (process.env.CI_PERF_FEISHU_WEBHOOK ?? '').trim();
-  if (!webhook || outcome === 'none') return;
+  if (!webhook || !['create', 'escalate', 'close'].includes(action)) return;
   try {
-    const title = outcome === 'closed' ? '【CI 性能已恢复】' : '【CI 构建耗时退化】';
+    const title = action === 'close' ? '【CI 性能已恢复】' : '【CI 构建耗时退化】';
     const summary = audit.findings.length
       ? audit.findings.map(f => `- ${f.metric}：${f.actual}（预算 ${f.budget}）`).join('\n')
       : `连续 3 次主线 CI 恢复正常（最新 ${audit.wallSec}s）。`;
@@ -698,11 +726,14 @@ async function runAudit(opts) {
   const audit = evaluateRunPerformance({ run, jobs, recentNormalWallSecs, staticDrift });
   const allowWrite = opts['sync-issue'] === true && run.event === 'push' && run.head_branch === 'main';
   const stateFile = opts['state-file'] ?? '';
-  let streak = null;
+  let streak = null, existing;
   let issueAction = 'none';
   if (allowWrite && stateFile) {
-    const prev = readJsonObject(stateFile);
-    const next = nextStreakState(prev, { runId: audit.runId, status: audit.status, inconclusive: audit.partialRerun });
+    existing = await readPerfIssue(api, repo, token);
+    const prev = previousStreak(readJsonObject(stateFile), existing);
+    const regression = audit.baselineMedianSec === null ? null
+      : audit.findings.find(f => f.code === 'baseline_regression')?.level ?? 'ok';
+    const next = nextStreakState(prev, { runId: audit.runId, status: audit.status, inconclusive: audit.partialRerun, regression });
     streak = next.state;
     issueAction = next.issueAction;
   }
@@ -716,15 +747,12 @@ async function runAudit(opts) {
       console.log(`::${f.level === 'alert' ? 'warning' : 'notice'}::[CI 性能] ${f.metric}: ${f.actual}（预算 ${f.budget}）— ${f.action}`);
     }
   }
-  if (allowWrite) {
-    const outcome = await syncPerfIssue({ api, repo, token, action: issueAction, markdown, audit, runUrl });
-    if (streak && stateFile) {
-      if (outcome === 'created' || outcome === 'updated') streak.issueOpen = true;
-      else if (outcome === 'closed' || (issueAction === 'close' && outcome === 'none')) streak.issueOpen = false;
-      mkdirSync(dirname(stateFile), { recursive: true });
-      writeFileSync(stateFile, JSON.stringify(streak, null, 2) + '\n');
-    }
-    await notifyFeishuIfConfigured({ audit, runUrl, outcome });
+  if (streak) {
+    await syncPerfIssue({ api, repo, token, action: issueAction, existing, markdown, audit, runUrl, streak });
+    console.log(`CI 性能追踪 #${audit.runId} ${issueAction}`);
+    mkdirSync(dirname(stateFile), { recursive: true });
+    writeFileSync(stateFile, JSON.stringify(streak, null, 2) + '\n');
+    await notifyFeishuIfConfigured({ audit, runUrl, action: issueAction });
   }
 }
 

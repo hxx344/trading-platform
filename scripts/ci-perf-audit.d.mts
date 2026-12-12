@@ -72,6 +72,8 @@ export interface StreakState {
   warnStreak: number;
   okStreak: number;
   issueOpen?: boolean;
+  regressionLevel?: number;
+  stableRuns?: number;
 }
 
 export const DEFAULT_BUDGETS: Readonly<CiPerfBudgets>;
@@ -120,8 +122,8 @@ export function evaluateRunPerformance(input: {
 }): AuditResult;
 export function nextStreakState(
   prev: Partial<StreakState>,
-  next: { runId: number; status: 'ok' | 'warn' | 'alert'; inconclusive?: boolean },
-): { state: StreakState; issueAction: 'none' | 'upsert' | 'close' };
+  next: { runId: number; status: 'ok' | 'warn' | 'alert'; inconclusive?: boolean; regression?: 'ok' | 'warn' | 'alert' | null },
+): { state: StreakState; issueAction: 'none' | 'create' | 'refresh' | 'escalate' | 'close' };
 export function renderAuditMarkdown(input: {
   audit: AuditResult;
   runUrl: string;

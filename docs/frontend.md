@@ -17,7 +17,7 @@
 
 ## 首次打开与切页（v0.73.0，R2）
 
-离线浏览器验收使用生产页面包和临时 HTTP 服务。先运行 `pnpm build:web`，再运行 `pnpm test:web-browser`。使用本机 Chrome，或用 `CHROME_PATH` 指定可执行文件。CI 独立的 `web-browser` 任务分 2 片、每片 2 并发按最长优先运行这些用例，输出每个交互场景和名为 `web-loading-baseline` 的首屏 JSON。单独在本地保存同样的报告可设置 `TP_WEB_BASELINE_REPORT` 为输出文件路径。
+离线浏览器验收使用生产页面包和临时 HTTP 服务。先运行 `pnpm build:web`，再运行 `pnpm test:web-browser`。使用本机 Chrome，或用 `CHROME_PATH` 指定可执行文件。CI 独立的 `web-browser` 任务分 3 片、每片 2 并发按最长优先运行这些用例，输出每个交互场景和名为 `web-loading-baseline` 的首屏 JSON。单独在本地保存同样的报告可设置 `TP_WEB_BASELINE_REPORT` 为输出文件路径。
 
 `pnpm measure:web-capacity` 另外测量 Var/Lighter 空库和 210 配对满 14 天、600 标的 Var 筛选与原生详情往返。SQLite 和会话放在临时目录，测试结束后删除。该命令计入离页后 120 秒的真实休眠等待。各轮的分块字节、前端提交次数、服务视图耗时和请求见命令输出。预算与测量口径见[前端核查记录](reviews/2026-12-06-frontend-issue-audit.md)。
 

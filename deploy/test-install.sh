@@ -23,6 +23,34 @@ install_sh="$root/deploy/install.sh"
 failures=0
 check() { if eval "$2"; then printf 'ok   %s\n' "$1"; else printf 'FAIL %s\n' "$1"; if [[ -f "$tmp/out" ]]; then tail -n 8 "$tmp/out"; fi; failures=$((failures + 1)); fi; }
 run() { bash "$install_sh" "$@" >"$tmp/out" 2>&1; }
+# Each background copy counts only its own assertions. Preserve errexit in the child and wait for every copy
+# even on a failed check or interrupted host, before the EXIT trap removes the shared package and logs.
+batch_pids=() batch_logs=()
+start_install_batch() {
+  local dir=$1 task=$2 failures=0; shift 2
+  mkdir -p "$dir"
+  batch_logs+=("$dir/batch.log")
+  ( "$task" "$dir" "$@"; exit "$failures" ) >"$dir/batch.log" 2>&1 &
+  batch_pids+=("$!")
+}
+wait_install_batches() {
+  local i rc
+  for i in "${!batch_pids[@]}"; do
+    rc=0; wait "${batch_pids[i]}" || rc=$?
+    cat "${batch_logs[i]}" || failures=$((failures + 1))
+    if ((rc)); then
+      printf '安装测试子任务失败（退出码 %d）：%s\n' "$rc" "${batch_logs[i]}" >&2
+      failures=$((failures + (rc >= 128 ? 1 : rc)))
+    fi
+    unset 'batch_pids[i]' 'batch_logs[i]'
+  done
+}
+if [[ $part == 6 || $part == 8 ]]; then
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'trap "" HUP INT TERM; wait_install_batches; rm -rf "$tmp"' EXIT
+fi
 # The packages built from modified copies are fixtures and their compression level is not under test: gzip -9 spends
 # over two seconds on each, mostly on the Lighter signer. The first package keeps the production packager as it is.
 fast_gzip() {
@@ -565,6 +593,28 @@ mev_executor=0x00000000000000000000000000000000004D4556
 mev_owner=0x000000000000000000000000000000000000B0B0
 mev_rpc=https://eth.example.invalid/v2/rpc-key-secret
 mev_field() { "$TP_NODE_BIN" -p "JSON.parse(require(\"fs\").readFileSync(process.argv[1], \"utf8\")).mev?.[process.argv[2]] ?? \"\"" "$1" "$2"; }
+# The standalone worker only reads package a. Its unit, install lock, cache and output stay outside the host fixture.
+run_mev_worker_checks() {
+  local package="$tmp/a" status mw_token2
+  local tmp=$1
+  local mw_app="$tmp/opt" mw_etc="$tmp/etc" mw_var="$tmp/var" mw_unit="$tmp/worker.service"
+  local -x MEV_WORKER_APP_DIR="$mw_app" MEV_WORKER_CONF_DIR="$mw_etc" MEV_WORKER_DATA_DIR="$mw_var" MEV_WORKER_UNIT_FILE="$mw_unit"
+  local -x TMPDIR="$tmp" NODE_COMPILE_CACHE="$tmp/node-compile-cache"
+  check 'install-mev-worker.sh 语法正确' 'bash -n "$root/deploy/install-mev-worker.sh"'
+  printf '%s\n\n' "$mev_key" | bash "$root/deploy/install-mev-worker.sh" --package "$package" --owner "$mev_owner" --rpc-url "$mev_rpc" --worker-id node-01 --reth-group reth --key-stdin >"$tmp/out" 2>&1 && status=0 || status=$?
+  check 'install-mev-worker.sh 首次安装生成 LoadCredential 单元与 0600 密钥（不回显私钥）' '[[ $status -eq 0 ]] && grep -q "LoadCredential=secrets:$mw_etc/secrets.json" "$mw_unit" && grep -q "SupplementaryGroups=reth" "$mw_unit" && [[ "$(stat -c %a "$mw_etc/secrets.json")" == 600 ]] && ! grep -q "${mev_key#0x}" "$tmp/out" "$mw_unit" "$mw_etc/config.json"'
+  bash "$root/deploy/install-mev-worker.sh" --package "$package" >"$tmp/out" 2>&1 && status=0 || status=$?
+  check 'install-mev-worker.sh 重复执行无变化时增量跳过' '[[ $status -eq 0 ]] && grep -q "无变化" "$tmp/out"'
+  printf 'bad-token\n' | bash "$root/deploy/install-mev-worker.sh" --package "$package" --control-token-stdin >"$tmp/out" 2>&1 && status=0 || status=$?
+  check 'install-mev-worker.sh 校验失败时保留原密钥文件' '[[ $status -ne 0 ]] && ! grep -q "bad-token" "$mw_etc/secrets.json"'
+  mw_token2=mev_ctrl_token_rotated_9876543210abcdefghijklmnopqrstuvwxyz
+  printf '%s\n' "$mw_token2" | bash "$root/deploy/install-mev-worker.sh" --package "$package" --control-token-stdin >"$tmp/out" 2>&1 && status=0 || status=$?
+  check 'install-mev-worker.sh --control-token-stdin 仅轮换令牌并保留私钥' '[[ $status -eq 0 ]] && grep -q "$mw_token2" "$mw_etc/secrets.json" && grep -q "$mev_key" "$mw_etc/secrets.json" && ! grep -q "$mw_token2" "$tmp/out"'
+  bash "$root/deploy/install-mev-worker.sh" --uninstall >"$tmp/out" 2>&1 && status=0 || status=$?
+  check 'install-mev-worker.sh --uninstall 移除服务与程序并保留配置与数据目录' '[[ $status -eq 0 && ! -e "$mw_unit" && ! -e "$mw_app" && -f "$mw_etc/secrets.json" && -d "$mw_var" ]]'
+}
+if [[ $part == 8 ]]; then start_install_batch "$tmp/mw" run_mev_worker_checks; fi
+# Keep local and remote MEV configuration in sequence on the same host.
 cp -p "$TP_CONF_DIR/config.json" "$tmp/config.before"; cp -p "$TP_CONF_DIR/secrets.json" "$tmp/secrets.before"
 run --package "$tmp/a" --mev-executor "$mev_executor" && status=0 || status=$?
 check '--mev-executor 须和 --set-mev 一起用' '[[ $status -ne 0 ]] && grep -q -- "须和 --set-mev 一起使用" "$tmp/out"'
@@ -599,7 +649,7 @@ TP_RELEASE_BASE=https://127.0.0.1:9/none run --unset-mev && status=0 || status=$
 check '--unset-mev 去掉地址、节点与私钥，配置回到开启前' '[[ $status -eq 0 ]] && grep -q "MEV 套利已关闭" "$tmp/out" && ! grep -q "，MEV 套利（" "$tmp/out" && ! grep -q "\"mev\"" "$TP_CONF_DIR/config.json" "$TP_CONF_DIR/secrets.json" && [[ "$("$TP_NODE_BIN" -e "const f = p => JSON.stringify(JSON.parse(require(\"fs\").readFileSync(p, \"utf8\"))); process.stdout.write(String(f(process.argv[1]) === f(process.argv[2]) && f(process.argv[3]) === f(process.argv[4])))" "$tmp/config.before" "$TP_CONF_DIR/config.json" "$tmp/secrets.before" "$TP_CONF_DIR/secrets.json")" == true ]]'
 run --package "$tmp/a" --unset-mev && status=0 || status=$?
 check '重复关闭 MEV 不改动配置' '[[ $status -eq 0 ]] && grep -q "MEV 套利本来就没有开启，配置未改动" "$tmp/out"'
-# Dual-plane remote MEV Worker (--set-mev-remote, zero privateKey on main host) and standalone install-mev-worker.sh.
+# Dual-plane remote MEV Worker (--set-mev-remote, zero privateKey on main host).
 cp -p "$TP_CONF_DIR/config.json" "$tmp/config.before"; cp -p "$TP_CONF_DIR/secrets.json" "$tmp/secrets.before"
 mev_token=mev_ctrl_token_abcdefghijklmnopqrstuvwxyz0123456789
 run --package "$tmp/a" --set-mev-remote --mev-token-stdin </dev/null && status=0 || status=$?
@@ -616,24 +666,12 @@ printf '\n' | TP_RELEASE_BASE=https://127.0.0.1:9/none run --set-mev-remote --me
 check '重复 --set-mev-remote 空行沿用令牌、不联网且无变化' '[[ $status -eq 0 ]] && grep -q "与现有配置相同，未改动" "$tmp/out" && grep -q "程序包（未变化）" "$tmp/out"'
 TP_RELEASE_BASE=https://127.0.0.1:9/none run --unset-mev && status=0 || status=$?
 check '--unset-mev 清除远端 MEV 配置并回到开启前' '[[ $status -eq 0 ]] && ! grep -q "\"mev\"" "$TP_CONF_DIR/config.json" "$TP_CONF_DIR/secrets.json"'
-check 'install-mev-worker.sh 语法正确' 'bash -n "$root/deploy/install-mev-worker.sh"'
-mw_app="$tmp/mw-opt" mw_etc="$tmp/mw-etc" mw_var="$tmp/mw-var" mw_unit="$tmp/mw.service"
-printf '%s\n\n' "$mev_key" | MEV_WORKER_APP_DIR="$mw_app" MEV_WORKER_CONF_DIR="$mw_etc" MEV_WORKER_DATA_DIR="$mw_var" MEV_WORKER_UNIT_FILE="$mw_unit" \
-  bash "$root/deploy/install-mev-worker.sh" --package "$tmp/a" --owner "$mev_owner" --rpc-url "$mev_rpc" --worker-id node-01 --reth-group reth --key-stdin >"$tmp/mw.out" 2>&1 && status=0 || status=$?
-check 'install-mev-worker.sh 首次安装生成 LoadCredential 单元与 0600 密钥（不回显私钥）' '[[ $status -eq 0 ]] && grep -q "LoadCredential=secrets:$mw_etc/secrets.json" "$mw_unit" && grep -q "SupplementaryGroups=reth" "$mw_unit" && [[ "$(stat -c %a "$mw_etc/secrets.json")" == 600 ]] && ! grep -q "${mev_key#0x}" "$tmp/mw.out" "$mw_unit" "$mw_etc/config.json"'
-MEV_WORKER_APP_DIR="$mw_app" MEV_WORKER_CONF_DIR="$mw_etc" MEV_WORKER_DATA_DIR="$mw_var" MEV_WORKER_UNIT_FILE="$mw_unit" \
-  bash "$root/deploy/install-mev-worker.sh" --package "$tmp/a" >"$tmp/mw2.out" 2>&1 && status=0 || status=$?
-check 'install-mev-worker.sh 重复执行无变化时增量跳过' '[[ $status -eq 0 ]] && grep -q "无变化" "$tmp/mw2.out"'
-printf 'bad-token\n' | MEV_WORKER_APP_DIR="$mw_app" MEV_WORKER_CONF_DIR="$mw_etc" MEV_WORKER_DATA_DIR="$mw_var" MEV_WORKER_UNIT_FILE="$mw_unit" \
-  bash "$root/deploy/install-mev-worker.sh" --package "$tmp/a" --control-token-stdin >"$tmp/mw-bad.out" 2>&1 && status=0 || status=$?
-check 'install-mev-worker.sh 校验失败时保留原密钥文件' '[[ $status -ne 0 ]] && ! grep -q "bad-token" "$mw_etc/secrets.json"'
-mw_token2=mev_ctrl_token_rotated_9876543210abcdefghijklmnopqrstuvwxyz
-printf '%s\n' "$mw_token2" | MEV_WORKER_APP_DIR="$mw_app" MEV_WORKER_CONF_DIR="$mw_etc" MEV_WORKER_DATA_DIR="$mw_var" MEV_WORKER_UNIT_FILE="$mw_unit" \
-  bash "$root/deploy/install-mev-worker.sh" --package "$tmp/a" --control-token-stdin >"$tmp/mw-rot.out" 2>&1 && status=0 || status=$?
-check 'install-mev-worker.sh --control-token-stdin 仅轮换令牌并保留私钥' '[[ $status -eq 0 ]] && grep -q "$mw_token2" "$mw_etc/secrets.json" && grep -q "$mev_key" "$mw_etc/secrets.json" && ! grep -q "$mw_token2" "$tmp/mw-rot.out"'
-MEV_WORKER_APP_DIR="$mw_app" MEV_WORKER_CONF_DIR="$mw_etc" MEV_WORKER_DATA_DIR="$mw_var" MEV_WORKER_UNIT_FILE="$mw_unit" \
-  bash "$root/deploy/install-mev-worker.sh" --uninstall >"$tmp/mw3.out" 2>&1 && status=0 || status=$?
-check 'install-mev-worker.sh --uninstall 移除服务与程序并保留配置与数据目录' '[[ $status -eq 0 && ! -e "$mw_unit" && ! -e "$mw_app" && -f "$mw_etc/secrets.json" && -d "$mw_var" ]]'
+if [[ $part == all ]]; then
+  mkdir -p "$tmp/mw"
+  run_mev_worker_checks "$tmp/mw"
+else
+  wait_install_batches
+fi
 fi
 
 if part_is 5; then
@@ -829,61 +867,53 @@ run_revocation_batch() {
 if [[ $part == all ]]; then
   run_revocation_batch "$revocation" ok fallback unconfirmed final-error missing-candidate missing-fallback receipt-sync
 else
-  # Part 6 runs alone in CI: split the 7 independent revocation outcomes across 2 isolated sandboxes to keep it ~25s.
+  # The four pending outcomes need a second install. Balance actual installs (4 / 4 / 3) across copies.
   rev_sandbox() {
-    local name=$1; shift
-    local sb="$tmp/rev-$name"
+    local sb=$1; shift
     local orig_app=$TP_APP_DIR orig_conf=$TP_CONF_DIR orig_data=$TP_DATA_DIR orig_import=$TP_IMPORT_DIR orig_update=$TP_UPDATE_DIR orig_dex=$TP_DEX_CONF_DIR orig_tmp=$tmp
-    mkdir -p "$sb"
-    {
-      cp -a "$orig_app" "$sb/opt"
-      cp -a "$orig_conf" "$sb/etc"
-      cp -a "$orig_data" "$sb/var"
-      cp -a "$orig_import" "$sb/import"
-      cp -a "$orig_update" "$sb/update"
-      if [[ -d "$orig_dex" ]]; then cp -a "$orig_dex" "$sb/etc-dex"; fi
-      cp -a "$TP_UNIT_FILE" "$sb/unit.service"
-      cp -a "$revocation" "$sb/rev"
-      local link link_target dep_file
-      for link in "$sb/opt"/* "$sb/opt"/.deployment; do
-        if [[ -L "$link" ]]; then
-          link_target=$(readlink "$link")
-          if [[ "$link_target" == "$orig_app"* ]]; then
-            ln -sfn "$sb/opt${link_target#"$orig_app"}" "$link"
-          fi
+    cp -a "$orig_app" "$sb/opt"
+    cp -a "$orig_conf" "$sb/etc"
+    cp -a "$orig_data" "$sb/var"
+    cp -a "$orig_import" "$sb/import"
+    cp -a "$orig_update" "$sb/update"
+    if [[ -d "$orig_dex" ]]; then cp -a "$orig_dex" "$sb/etc-dex"; fi
+    cp -a "$TP_UNIT_FILE" "$sb/unit.service"
+    cp -a "$revocation" "$sb/rev"
+    local link link_target dep_file
+    for link in "$sb/opt"/* "$sb/opt"/.deployment; do
+      if [[ -L "$link" ]]; then
+        link_target=$(readlink "$link")
+        if [[ "$link_target" == "$orig_app"* ]]; then
+          ln -sfn "$sb/opt${link_target#"$orig_app"}" "$link"
         fi
-      done
-      rewrite_sandbox_paths() {
-        sed -i \
-          -e "s|$orig_app|$sb/opt|g" \
-          -e "s|$orig_conf|$sb/etc|g" \
-          -e "s|$orig_data|$sb/var|g" \
-          -e "s|$orig_import|$sb/import|g" \
-          -e "s|$orig_update|$sb/update|g" \
-          -e "s|$orig_dex|$sb/etc-dex|g" "$1"
-      }
-      rewrite_sandbox_paths "$sb/etc/config.json"
-      rewrite_sandbox_paths "$sb/unit.service"
-      if [[ -d "$sb/opt/.deployment" ]]; then
-        for dep_file in "$sb/opt/.deployment"/*; do
-          if [[ -f "$dep_file" ]]; then rewrite_sandbox_paths "$dep_file"; fi
-        done
       fi
-      ln -s "$orig_tmp/a" "$sb/a"
-      local TP_APP_DIR="$sb/opt" TP_CONF_DIR="$sb/etc" TP_DATA_DIR="$sb/var" TP_UNIT_FILE="$sb/unit.service" TP_IMPORT_DIR="$sb/import" TP_UPDATE_DIR="$sb/update" TP_DEX_CONF_DIR="$sb/etc-dex"
-      local tmp="$sb" failures=0
-      run_revocation_batch "$sb/rev" "$@"
-      exit "$failures"
-    } >"$sb/batch.log" 2>&1
+    done
+    rewrite_sandbox_paths() {
+      sed -i \
+        -e "s|$orig_app|$sb/opt|g" \
+        -e "s|$orig_conf|$sb/etc|g" \
+        -e "s|$orig_data|$sb/var|g" \
+        -e "s|$orig_import|$sb/import|g" \
+        -e "s|$orig_update|$sb/update|g" \
+        -e "s|$orig_dex|$sb/etc-dex|g" "$1"
+    }
+    rewrite_sandbox_paths "$sb/etc/config.json"
+    rewrite_sandbox_paths "$sb/unit.service"
+    if [[ -d "$sb/opt/.deployment" ]]; then
+      for dep_file in "$sb/opt/.deployment"/*; do
+        if [[ -f "$dep_file" ]]; then rewrite_sandbox_paths "$dep_file"; fi
+      done
+    fi
+    ln -s "$orig_tmp/a" "$sb/a"
+    local TP_APP_DIR="$sb/opt" TP_CONF_DIR="$sb/etc" TP_DATA_DIR="$sb/var" TP_UNIT_FILE="$sb/unit.service" TP_IMPORT_DIR="$sb/import" TP_UPDATE_DIR="$sb/update" TP_DEX_CONF_DIR="$sb/etc-dex"
+    local tmp="$sb"
+    local -x TMPDIR="$sb" NODE_COMPILE_CACHE="$sb/node-compile-cache"
+    run_revocation_batch "$sb/rev" "$@"
   }
-  rev_sandbox a ok fallback unconfirmed & rev_pid_a=$!
-  rev_sandbox b final-error missing-candidate missing-fallback receipt-sync & rev_pid_b=$!
-  rev_rc_a=0; wait "$rev_pid_a" || rev_rc_a=$?
-  rev_rc_b=0; wait "$rev_pid_b" || rev_rc_b=$?
-  for sb_log in "$tmp/rev-a/batch.log" "$tmp/rev-b/batch.log"; do
-    if [[ -f "$sb_log" ]]; then cat "$sb_log"; fi
-  done
-  failures=$((failures + rev_rc_a + rev_rc_b))
+  start_install_batch "$tmp/rev-a" rev_sandbox ok fallback unconfirmed
+  start_install_batch "$tmp/rev-b" rev_sandbox final-error missing-fallback
+  start_install_batch "$tmp/rev-c" rev_sandbox missing-candidate receipt-sync
+  wait_install_batches
 fi
 "$TP_NODE_BIN" -e 'const fs = require("fs"), p = process.argv[1], c = JSON.parse(fs.readFileSync(p, "utf8")); c.host = "100.64.0.5"; fs.writeFileSync(p, JSON.stringify(c, null, 2));' "$TP_CONF_DIR/config.json"
 run --package "$tmp/b" && status=0 || status=$?

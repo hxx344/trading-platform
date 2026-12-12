@@ -40,6 +40,7 @@ import {
 import { accountHashOf, createLiveKeysStore, type LiveKeys } from '../src/varlighter/livekeys.ts';
 import { pairKey, type LiveVenue, type PairInfo, type Sample } from '../src/varlighter/model.ts';
 import { openVarLighterStore } from '../src/varlighter/store.ts';
+import { createEntropyTrader } from '../src/varlighter/orders.ts';
 import { DEFAULT_GLOBAL, DEFAULT_SYMBOL } from '../src/varlighter/strategy.ts';
 import { agentResponse } from './fixtures/dex-agent.ts';
 
@@ -1946,6 +1947,92 @@ test('第 77 节支柱 3：72h/12h 半衰期 valueForL2 抗短时脉冲与跨美
   await h.engine.live()!.idle();
   assert.equal(h.engine.live()!.active().length, 0, '处于未惩罚纯减仓轨与惩罚开仓轨之间时：应纯减仓清零旧仓且不反手新开仓');
 });
+
+for (const scenario of ['fresh', 'age', 'delivery', 'stream', 'skew', 'limit', 'split', 'split-filled', 'escalate', 'stop-service', 'account', 'manual', 'margin_guardian', 'stop', 'timeout']) {
+  test('单切片 L2 在 Agent 等待后复查实际发送，紧急减险单独放行 — ' + scenario, async t => {
+    const dir = makeTempDir('dex-l2-final-');
+    const store = openVarLighterStore(path.join(dir, 'v.sqlite'));
+    t.after(() => { store.close(); removeTempDir(dir); });
+    const keys = createLiveKeysStore(dir);
+    keys.set('entropy', { address: MAIN_ADDR, privateKey: AGENT_PK });
+    const split = scenario.startsWith('split');
+    if (split) keys.set('xyz', { address: '0x' + '33'.repeat(20), privateKey: '0x' + '44'.repeat(32) });
+    const pair = makePair(1, 2, 2);
+    let clock = T0, stopped = false;
+    store.setState(LIVE_SETTINGS_KEY, { ...DEFAULT_LIVE_SETTINGS, on: true, pairs: [pair.key] }, clock);
+    store.saveLive({
+      id: 'target', paperId: 'target', symbol: pair.key, direction: 'a_rich', ratio: 1,
+      state: 'open', step: 'settle', openMode: 'parallel_ioc',
+      openedAt: clock - 20_000, updatedAt: clock - 20_000, closedAt: null,
+      a: { venue: 'xyz', symbol: 'xyz:NVDA', accountHash: accountHashOf('xyz', keys.read().keys)!, side: 'sell', qty: 1, entryQuote: 180.2, exitQty: 0, exitQuote: 0, feesUsd: 0.16, estimated: false },
+      b: { venue: 'entropy', symbol: 'io:NVDA', accountHash: accountHashOf('entropy', keys.read().keys)!, side: 'buy', qty: 1, entryQuote: 180, exitQty: 0, exitQuote: 0, feesUsd: 0.04, estimated: false },
+      plan: { qty: 1, limit: 180.2 }, pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: 0, note: '',
+      strategy: { notionalUsd: 180, entrySpread: 5, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.9, bFeeBps: 0.2, estimated: false, arb: true, l2Band: true, l2IocSlippageBps: 10 },
+    });
+    const a = { bid: 179.75, ask: 179.80, at: clock, changedAt: clock, deliveryLagMs: 20, streamLagMs: 20 };
+    const b = { ...a, bid: 180, ask: 180.05 };
+    const sent: { p: string; r: boolean }[] = [];
+    let release!: () => void, prepared = 0, beforeSend = 0;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const live = createLiveTrader({
+      store, keys, now: () => clock, stopped: () => stopped, log: () => {}, pairOf: () => pair,
+      strategyProblem: () => null, venueProblem: () => null, quote: info => info.venue === 'xyz' ? a : b,
+      takerFeeBps: () => 0.2, account: () => null,
+      async readAccount() { throw new Error('unexpected account request'); },
+      signalFor: () => new AbortController().signal,
+      trader: (venue, source) => createEntropyTrader({
+        key: (venue === 'xyz' ? source.xyz : null) ?? source.entropy!, dex: venue === 'xyz' ? 'xyz' : 'io',
+        now: () => clock,
+        verifyAgent: async () => {
+          prepared++;
+          if (scenario !== 'split-filled' || venue !== 'xyz') await gate;
+          return () => { beforeSend++; };
+        },
+        async fetchImpl(url, init) {
+          if (url.endsWith('/info')) return Response.json([null, { name: 'io' }, { name: 'xyz' }]);
+          const { action } = JSON.parse(String(init.body));
+          sent.push(...action.orders);
+          const statuses = action.orders.map((o: { p: string; s: string }) => ({ filled: {
+            totalSz: scenario === 'fresh' ? '0.4' : o.s, avgPx: o.p,
+          } }));
+          return Response.json({ status: 'ok', response: { data: { statuses } } });
+        },
+      }),
+    });
+    const emergency = ['manual', 'margin_guardian', 'stop', 'timeout'].includes(scenario);
+    const reason = emergency ? scenario : 'rolling_unwind';
+    assert.equal(live.signalClosePosition('target', reason, clock,
+      emergency ? undefined : { aQty: 1, bQty: 1, aExpected: a.ask, bExpected: b.bid, iocSlippageBps: 10 }), true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(prepared, split ? 2 : 1);
+    assert.equal(sent.length, scenario === 'split-filled' ? 1 : 0);
+    if (scenario === 'escalate') assert.ok(live.signalClosePosition('target', 'margin_guardian', clock));
+    if (scenario === 'age') clock += 16_000;
+    if (scenario === 'delivery' || split || scenario === 'escalate' || emergency) a.deliveryLagMs = 1_900;
+    if (scenario === 'stream') b.streamLagMs = 1_900;
+    if (scenario === 'skew') a.deliveryLagMs = 1_000;
+    if (scenario === 'limit') a.ask = 181;
+    if (scenario === 'stop-service') stopped = true;
+    if (scenario === 'account') keys.set('entropy', { address: '0x' + '55'.repeat(20), privateKey: AGENT_PK });
+    release();
+    await live.idle();
+    assert.ok(beforeSend >= prepared, '真实连接器进入最终发包回调');
+    const expectClosed = emergency || scenario === 'escalate' || scenario === 'split-filled';
+    assert.equal(sent.length, scenario === 'fresh' || expectClosed ? 2 : 0);
+    assert.ok(sent.every(o => o.r));
+    if (expectClosed) {
+      if (scenario === 'split-filled') assert.equal(prepared, 3, '等待中的机会单未发出，按失衡仓位补平剩余一腿');
+      assert.equal(store.liveClosed(1)[0]?.closeReason, scenario === 'escalate' ? 'margin_guardian' : reason);
+    } else {
+      const pos = store.liveActive()[0]!;
+      if (scenario === 'fresh') assert.ok(Number(sent[0]!.p) <= 180 && Number(sent[1]!.p) >= 179.80);
+      const qty = scenario === 'fresh' ? 0.4 : 0;
+      assert.deepEqual([pos.a.exitQty, pos.b.exitQty], [qty, qty]);
+      if (scenario !== 'account' && scenario !== 'stop-service') assert.equal(pos.state, 'open');
+      assert.ok(!pos.pending && !pos.pendingB);
+    }
+  });
+}
 
 test('第 77 节 R3 首轮审查回归：单切片减仓跨排队限价与延迟门禁、等量部分成交即停、重连积压防误校准、慢 pong 断连、平滑减仓轨不变量与回测纯减仓对齐', async t => {
   // 1) [P0] + [P1-1 live] + [P3]：单切片 rolling_unwind 跨 siblingPending 排队后的发包前限价复核、一档/深度双源延迟拦截与单批等量部分成交即停

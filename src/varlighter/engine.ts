@@ -1241,7 +1241,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     wantsShortVolBrake: symbol => (arbConfig.l2ShortVolMult ?? 3) > 0 && ((isArbPair(symbol) && arbConfig.profile === 'l2_band') || hasL2BandHeld(symbol)),
   }) : null;
   const marginGuardian = createMarginGuardian({
-    now,
+    now, store,
     maxAgeMs: ACCOUNT_STALE_MS,
     refreshTimeoutMs: REQUEST_TIMEOUT_MS,
     activeVenues: () => {
@@ -1270,6 +1270,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     },
     log,
   });
+  marginGuardian.syncConfig(arbConfig);
   for (const position of liveTrader?.active() ?? []) { const sample = store.latest(position.symbol); if (sample) latest.set(position.symbol, sample); }
   orderBencher = createOrderBencher({
     store,

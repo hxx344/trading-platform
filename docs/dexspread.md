@@ -2812,6 +2812,12 @@ DEX 页面发送策略设置、配对策略切换、双腿实盘与单边剥头�
    - 前端活跃挂单表透出部分成交进度（`filledQty/qty`）与剩余队列前量（`queueRemainingSz/queueAheadSz`），并更新 `strict` 下拉说明。
 - **失败时的表现与回滚**：`trades` 静默或未到时 `strict` fail-closed（零误成交）；重连首包与历史成交由 `tid` + `restingExchangeMs` 双层过滤；零表结构变更与零新配置键，回退至 **`v0.251.0`**（`580d2b1b`）即可无损恢复。
 
+### 66.14 观察盘撤单后的迟到逐笔与双边在途反向成交（R2，回滚版本 `v0.269.2`）
+
+- **撤单窗口（#176）**　`strict` 到期即移出活跃挂单。最多保留 2 秒的订单队列、碎量和行情订阅，仅补记来源时间在 `(restingExchangeMs, cancelExchangeMs]` 的逐笔。每单记住最近 1,024 个有效 `tid`，回放时先去重再扣队列。补记成交按实际收到时刻启动对冲与 Markout，并按原订单更新撤单统计。超过容差释放证据和闲置订阅，挂单不会重新激活。
+- **反向记账（#177）**　同配对按成交入队顺序结清对冲，前笔缺深度重试时后笔等待。反向开仓成交先冲销当前持仓，超出量以该笔成交和对冲均价建反向剩余仓，费用按数量拆分。原订单仅回填一次全量对冲。减仓单仍只减已有仓位。
+- **范围与回滚**　仅改 `src/varlighter/maker-paper.ts`、`src/varlighter/maker-engine.ts` 和 `test/dex-maker-paper.test.ts`。观察盘运行状态保存短期撤单证据、在途对冲和回填所需记录，旧数据沿用持仓差量恢复。缺深度沿用原重试与兜底定价。停用并等撤单容差和在途对冲结束后可回退至 `v0.269.2`，旧版无法续接新增在途明细。不改实盘、表结构或外部配置，不追溯重算旧订单。
+
 ## 67. 薄边际连续净库存滚动套利、XYZ 独立子账户与跨所保证金守卫（R3，已验收，回滚版本 v0.221.0）
 
 基于对 Atoma RWA 实盘（5 个月 3,382 小时链上净值 + Hyperliquid 主/子账户全量成交与 Lighter 对照分析）的复盘，将「低成本跨所 RWA 薄边际均值回归（阶段 1）」与「连续净库存滚动、`xyz` 独立 Hyperliquid 子账户隔离、跨所保证金率自动减仓 Guardian（阶段 2）」整体纳入 `dexspread` 自适应套利体系。
@@ -3423,6 +3429,15 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 - 后端与前端定向测试（基于 `1a7ced7f`）：`node --test --test-reporter=dot test/dex-arb-adaptive.test.ts test/dex-l2-arb.test.ts`、`node --test --test-reporter=dot test/dex-l2-net-flip.test.ts`、`node --test --test-reporter=dot test/dex-live.test.ts test/dex-live-net-close.test.ts test/dex-margin-guardian.test.ts test/dex-spread-hotpath.test.ts test/varlighter.test.ts test/dex-hyperliquid.test.ts test/dex-maker-paper.test.ts`、`node --test --test-reporter=dot web/test/varlighter-arb-form.test.mjs web/test/varlighter-arb-viz.test.mjs` 全部通过。
 - 双视口无头浏览器验收（`pnpm build:web` 后基于 `1a7ced7f`）：`node --test --test-reporter=dot web/browser/varlighter-arb-loading.test.mjs`（`1280×800` 与 `390×844`）通过，验证 `4–10 bps` 预设与 `5 秒波幅熔断倍数 = 3` 控件、`基准 = max(...) + 遥测惩罚` 公式条、`含超额滑点 +6.4` 与 `惩罚期禁用（仅纯减仓）` 拆解正常渲染，0 控制台 error、0 CSP 违规、0 失败 `/api/varlighter/*` 请求、0 横向溢出、0 内联 `style=`。
 - 独立审查记录：[docs/reviews/2026-12-10-dexspread-l2-flight-vol-fix.md](reviews/2026-12-10-dexspread-l2-flight-vol-fix.md)（首轮 `inherit` 审查发现 1 条 P1 / 2 条 P2 / 1 条 P3；修复提交 `1a7ced7f` 经二轮 `flash` 增量复审全部归零通过）。
+
+## 保证金恢复、机会减仓与外部平仓核对（R3，#161、#171、#191、#192）
+
+- **行为**　守卫触发后，快照失败、过期或权益无效只将数据标为不可用，仍拦截新仓且不凭旧数据减仓。同一账户池重新取得有效数据后，使用率回落到恢复线才解除保护。单切片 L2 机会减仓在实际发送前复查两腿行情，强制减险、失衡修复维持原规则。外部平仓的现读与缓存两条路径须共同尊重较新的非零持仓证据，切换实盘或持仓周期后重建确认并重新安排探测。
+- **范围**　涉及 `src/varlighter/margin-guardian.ts`、`engine.ts` 的守卫接线、`live.ts` 的实盘执行与外部平仓探测，以及 `test/dex-margin-guardian.test.ts`、`test/dex-l2-arb.test.ts`、`test/dex-live.test.ts` 和本文档。
+- **保证金守卫**　SQLite 的 `state.guardianTriggeredPools` 记录已触发的账户池。Lighter 和 RH 按场所、账户指纹隔离，HL 统一账户按钱包指纹共享，独立模式分场所。重启或换回原账户时保留拦截，重新读到 70% 仍按原预算减险，降至默认 65% 才恢复。连续失败不重复触发，停用守卫或自适应套利会清除记录。写库失败时本进程继续保护并在下轮补写，补写前停机可能丢失最近一次变更。
+- **离线复现**　生产交易适配器接入替身，挂起 Agent 校验后让行情变旧、积压、偏斜或越价，修复前两条机会单仍发送。现在批量和分账户发送前均复查，等待中升级为强制减险或已有单腿成交需补平时继续处理。两路持仓读数分别注入时，修复前现读或缓存的较新非零证据都可能被另一条路径忽略。现在两路以请求发起时间比较同账户同持仓各腿证据，一所失败仍采纳另一所读到的非零反证，切换账户、持仓或实盘开关会作废在途结果并重置普通故障退避，明确的 API 限流冷却仍生效。
+- **失败与回滚**　行情复查失败时本次机会单不发，保留原有 IOC 价格边界和成交后失衡补救。账户证据冲突时先保留仓位，最新反证后须重新取得两份归零证据。停用守卫并核对持仓和未决订单后，可回退到 `v0.269.2`，旧版不读取新增状态键，无表结构迁移。
+- **暂缓**　不调整触发线、恢复线、减仓预算或限价策略，不新增交易所请求类型和页面。仅验证离线可达路径，未接入真实账户，无法据此判断生产影响。
 
 ## 80. 实盘关闭后交易所手动平仓自动结束记录、持仓表只列两腿合计（R3，回滚版本 `v0.257.0`）
 

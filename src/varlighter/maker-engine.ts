@@ -294,8 +294,10 @@ export function createMakerEngine(options: MakerEngineOptions) {
       onTradeClosed: trade => {
         dataEpoch++;
         try {
-          store.upsertMakerTrade(trade);
-          persistRuntimeAndPositions(trade.closedAt);
+          store.writeLiveTransaction(() => {
+            store.upsertMakerTrade(trade);
+            persistRuntimeAndPositions(trade.closedAt);
+          });
         } catch (error) {
           enqueueTradeRetry(trade);
           logDbError('预测挂单成交写库失败，已暂停新挂单等待恢复', error);
@@ -316,7 +318,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
   );
 
   function persistRuntimeAndPositions(at: number): void {
-    store.setState(MAKER_RUNTIME_KEY, sim.runtime(), at);
+    store.setState(MAKER_RUNTIME_KEY, sim.persistedRuntime(), at);
     store.setState(MAKER_ACTIVE_KEY, sim.activePositions(), at);
     sim.consumeDirty();
   }
@@ -371,7 +373,10 @@ export function createMakerEngine(options: MakerEngineOptions) {
 
     if (drainedOk && (force || sim.consumeDirty() || t - lastFlushMs >= STATE_FLUSH_INTERVAL_MS)) {
       try {
-        persistRuntimeAndPositions(t);
+        // 仅涉及持仓与在途对冲时需要同事务保存两份状态。空仓的盘口/排队变化沿用普通写入。
+        if (sim.pendingHedgeCount() > 0 || sim.activePositions().length > 0) {
+          store.writeLiveTransaction(() => persistRuntimeAndPositions(t));
+        } else persistRuntimeAndPositions(t);
         lastFlushMs = t;
         if (sim.dbStatus().paused && pendingOrderWrites.size === 0 && pendingTradeWrites.size === 0 && pendingMarkoutPatches.size === 0 && pendingOrderHedgePatches.size === 0) {
           sim.setDbProblem(null);
@@ -564,7 +569,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
     timerHandle = setInterval(() => {
       if (closed || !options.streamsRunning()) return;
       const cfg = sim.config();
-      const hasWork = cfg.on || sim.activeOrders().length > 0 || sim.activePositions().length > 0 || sim.pendingHedgeCount() > 0;
+      const hasWork = cfg.on || sim.pendingPairs().size > 0 || sim.activePositions().length > 0;
       if (!hasWork) return;
       tick(now());
     }, TIMER_STEP_MS);
@@ -590,10 +595,10 @@ export function createMakerEngine(options: MakerEngineOptions) {
       const parsed = parseMakerPairKey(pos.pairKey);
       if (parsed) wanted.set(pos.pairKey, { ...parsed, pairKey: pos.pairKey });
     }
-    for (const ord of sim.activeOrders()) {
-      if (wanted.has(ord.pairKey)) continue;
-      const parsed = parseMakerPairKey(ord.pairKey);
-      if (parsed) wanted.set(ord.pairKey, { ...parsed, pairKey: ord.pairKey });
+    for (const key of sim.pendingPairs()) {
+      if (wanted.has(key)) continue;
+      const parsed = parseMakerPairKey(key);
+      if (parsed) wanted.set(key, { ...parsed, pairKey: key });
     }
     if (cfg.on) {
       for (const [key, pairCfg] of Object.entries(cfg.pairs)) {
@@ -855,7 +860,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
         hedgeVenue: _hv, entropySymbol: _es, hedgeSide: _hs, placeEffectiveAt: _pe, cancelEffectiveAt: _ce,
         restingExchangeMs: _re, accumulatedFillableSz: _af, filledDuringCancelQty: _fc, fillSeq: _fs,
         hedgedQty: _hq, hedgedPxSum: _hp, hedgedSlipSum: _hsl, sharedSizeDecimals: _sd, minExecQty: _mq,
-        seenSameSideAtPx: _ss, priceDecimalsE: _pd,
+        seenSameSideAtPx: _ss, priceDecimalsE: _pd, reducePositionId: _rp, matchedTids: _mt,
         entropyGrossFeeBps: _eg, entropyRebateRate: _er, entropyNetFeeBps: _en, lighterTakerFeeBps: _lt,
         ...rec
       }) => rec),
@@ -1003,19 +1008,9 @@ export function createMakerEngine(options: MakerEngineOptions) {
     runtime: () => sim.runtime(),
     usedVenues(): Set<LiveVenue> {
       const used = new Set<LiveVenue>();
-      const cfg = sim.config();
-      for (const pos of sim.activePositions()) {
+      for (const t of activeDepthTargetsList()) {
         used.add('entropy');
-        used.add(pos.hedgeVenue);
-      }
-      if (cfg.on) {
-        for (const [key, pairCfg] of Object.entries(cfg.pairs)) {
-          if (!pairCfg.enabled) continue;
-          const parsed = parseMakerPairKey(key);
-          if (!parsed) continue;
-          used.add('entropy');
-          used.add(parsed.hedgeVenue);
-        }
+        used.add(t.hedgeVenue);
       }
       if (browsed) {
         used.add('entropy');
@@ -1027,18 +1022,12 @@ export function createMakerEngine(options: MakerEngineOptions) {
     activeDepthTargets: activeDepthTargetsList,
     activeBinanceSymbols(): string[] {
       if (!candidateList.length) rebuildCandidates();
-      const cfg = sim.config();
       const syms = new Set<string>();
       const addForPair = (pairKey: string) => {
         const entry = candidateByPair.get(pairKey);
         if (entry?.binanceMatch) syms.add(entry.binanceMatch.symbol);
       };
-      for (const pos of sim.activePositions()) addForPair(pos.pairKey);
-      if (cfg.on) {
-        for (const [key, pCfg] of Object.entries(cfg.pairs)) {
-          if (pCfg.enabled) addForPair(key);
-        }
-      }
+      for (const t of activeDepthTargetsList()) addForPair(t.pairKey);
       if (browsed) {
         for (const entry of candidateList) addForPair(entry.pairKey);
       }
@@ -1046,18 +1035,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
     },
     activeEntropySymbols(): string[] {
       if (!candidateList.length) rebuildCandidates();
-      const cfg = sim.config();
-      const syms = new Set<string>();
-      for (const pos of sim.activePositions()) {
-        syms.add(pos.entropySymbol);
-      }
-      if (cfg.on) {
-        for (const [key, pCfg] of Object.entries(cfg.pairs)) {
-          if (!pCfg.enabled) continue;
-          const parsed = parseMakerPairKey(key);
-          if (parsed) syms.add(parsed.entropySymbol);
-        }
-      }
+      const syms = new Set(activeDepthTargetsList().map(t => t.entropySymbol));
       if (browsed) {
         for (const entry of candidateList) syms.add(entry.entropySymbol);
       }
@@ -1066,7 +1044,7 @@ export function createMakerEngine(options: MakerEngineOptions) {
     feedWanted(): boolean {
       const cfg = sim.config();
       if (browsed) return true;
-      if (sim.activePositions().length > 0) return true;
+      if (sim.activePositions().length > 0 || sim.pendingPairs().size > 0) return true;
       return cfg.on && Object.values(cfg.pairs).some(p => p.enabled);
     },
     hasVenueMarket(venue: LiveVenue, marketId: number): boolean {

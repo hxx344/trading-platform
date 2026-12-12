@@ -201,6 +201,115 @@ test('Margin Guardian 状态机：L091 强制先刷新再减仓、过期/失败�
   assert.equal(ticks, 0);
 });
 
+test('Margin Guardian：触发后遇异常、过期或无效权益，70% 仍限开并按池减一笔，达到恢复线只解除一次', async () => {
+  const config = readArbConfig({ enabled: true, guardianEnabled: true, guardianTriggerPct: 75, guardianRecoverPct: 65 });
+  for (const shared of [true, false]) for (const failure of ['throw', 'expired', 'zero', 'missing']) {
+    let clock = T0, usage = 80, broken = false;
+    const calls: string[] = [];
+    const positions = [
+      makePos('ent', 'lighter:NVDA|entropy:NVDA', 'lighter', 'entropy', 500),
+      makePos('xyz', 'lighter:AAPL|xyz:AAPL', 'lighter', 'xyz', 900),
+    ];
+    const guardian = createMarginGuardian({
+      now: () => clock, maxAgeMs: 180_000,
+      activeVenues: () => ['entropy', 'xyz'],
+      accounts: () => ({ entropy: { address: MAIN_ADDR } }),
+      readAccount: venue => {
+        if (broken && failure === 'missing') return null;
+        const marginUsed = !shared && venue === 'xyz' ? 100 : usage * 10;
+        return {
+          at: broken && failure === 'expired' ? clock - 181_000 : clock, error: null,
+          snapshot: {
+            accountMode: shared ? 'unifiedAccount' : 'disabled', positions: [], marginUsed,
+            equity: broken && failure === 'zero' ? 0 : 1000, collateral: 1000, available: 1000 - marginUsed,
+          },
+        };
+      },
+      refreshAccounts: async () => { if (broken && failure === 'throw') throw new Error('unavailable'); },
+      openPositions: () => positions,
+      requestClosePosition: id => { calls.push(id); return true; },
+    });
+    const tick = () => { clock += 30_000; return guardian.runCycle(config, new AbortController().signal); };
+    const target = shared ? 'xyz' : 'ent';
+    await tick();
+    assert.deepEqual(calls, [target]);
+    broken = true;
+    usage = 10;
+    await tick();
+    await tick();
+    assert.match(guardian.blockReason(config, 'entropy') ?? '', /过期/);
+    assert.deepEqual(calls, [target]);
+    broken = false;
+    usage = 70;
+    const stillHigh = await tick();
+    assert.deepEqual(stillHigh.blockedVenues, shared ? ['entropy', 'xyz'] : ['entropy'], failure);
+    assert.match(guardian.blockReason(config, 'entropy') ?? '', /70\.0%/);
+    assert.deepEqual(calls, [target, target]);
+    usage = shared ? 65 : 64;
+    await tick();
+    const recovered = await tick();
+    assert.deepEqual(recovered.blockedVenues, []);
+    assert.equal(guardian.blockReason(config, 'entropy'), null);
+    assert.deepEqual(calls, [target, target]);
+    assert.deepEqual(recovered.recentEvents.filter(e => e.venue === 'entropy').map(e => e.kind).reverse(),
+      ['triggered', 'unwind', 'stale', 'unwind', 'recovered']);
+  }
+});
+
+test('Margin Guardian：重启后保护随账户恢复，不向其他 Lighter / HL 账户继承；明确停用清除', async t => {
+  const dir = makeTempDir('dex-guardian-restart-'), file = path.join(dir, 'vl.sqlite');
+  let store = openVarLighterStore(file), clock = T0, missing = false, account = 1, usage = 80;
+  t.after(() => { store.close(); removeTempDir(dir); });
+  const config = readArbConfig({ enabled: true, guardianEnabled: true, guardianTriggerPct: 75, guardianRecoverPct: 65 });
+  const events: string[] = [];
+  let failWrites = 2;
+  const boot = () => createMarginGuardian({
+    store: {
+      state: store.state,
+      saveLiveState(key, value, at) {
+        if (failWrites-- > 0) throw new Error('disk busy');
+        store.saveLiveState(key, value, at);
+      },
+    },
+    now: () => clock, maxAgeMs: 180_000,
+    activeVenues: () => ['lighter', 'entropy', 'xyz'],
+    accounts: () => ({ lighter: { accountIndex: account }, entropy: { address: account === 1 ? MAIN_ADDR : XYZ_ADDR } }),
+    readAccount: venue => missing ? null : {
+      at: clock, error: null,
+      snapshot: {
+        accountMode: venue === 'lighter' ? undefined : 'unifiedAccount', positions: [],
+        equity: 1000, collateral: 1000, marginUsed: usage * 10, available: 1000 - usage * 10,
+      },
+    },
+    refreshAccounts: async () => {}, openPositions: () => [],
+    requestClosePosition: () => assert.fail('没有待减仓位'), onAuditEvent: e => { events.push(e.kind); },
+  });
+  let guardian = boot();
+  const tick = () => { clock += 30_000; return guardian.runCycle(config, new AbortController().signal); };
+  await tick();
+  assert.deepEqual(events, ['triggered', 'triggered']);
+  assert.equal(store.state('guardianTriggeredPools'), null);
+  assert.ok(guardian.blockReason(config, 'lighter'), '落库异常期间保留本进程保护');
+  missing = true;
+  await tick();
+  assert.equal(store.state<string[]>('guardianTriggeredPools')?.length, 2, '后续轮次即使快照失效也补写触发记录');
+  store.close();
+  store = openVarLighterStore(file);
+  guardian = boot();
+  for (const venue of ['lighter', 'entropy', 'xyz'] as const) assert.ok(guardian.blockReason(config, venue));
+  assert.equal(guardian.alerts(config).length, 2, '未取得账户模式时也保留原共享池');
+  missing = false;
+  usage = 70;
+  account = 2;
+  assert.deepEqual((await tick()).blockedVenues, [], '新账户尚未达到触发线');
+  account = 1;
+  assert.deepEqual((await tick()).blockedVenues, ['lighter', 'entropy', 'xyz']);
+  assert.equal(events.filter(e => e === 'triggered').length, 2);
+  guardian.syncConfig({ ...config, guardianEnabled: false });
+  guardian = boot();
+  assert.deepEqual((await tick()).blockedVenues, []);
+});
+
 test('Engine 端到端 Margin Guardian：>=75% 拦截新开仓 + 选最大切片宽滑点减仓（跳过 revertMinNetBps）+ 只读视图兼容', async t => {
   const dir = makeTempDir('dex-guardian-e2e-');
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
@@ -346,11 +455,11 @@ test('Engine 端到端 Margin Guardian：>=75% 拦截新开仓 + 选最大切片
 
   // 新开仓检查应被 Guardian 拦截（fail-closed）
   const ms = mkSpec('lighter', 'MSFT', 9);
-  const block = engine.live()!.blocker(
+  const block = () => engine.live()!.blocker(
     { key: pairKey({ venue: 'lighter', symbol: 'MSFT' }, { venue: 'entropy', symbol: 'MSFT' }), a: { venue: 'lighter', symbol: 'MSFT', market: ms }, b: { venue: 'entropy', symbol: 'MSFT', market: mkSpec('entropy', 'MSFT', 9) }, ratio: 1, symbol: 'MSFT', name: 'MSFT', kind: 'equity', identity: 'verified', gapBps: 0, custom: false, note: '' },
     200,
   );
-  assert.match(block?.reason ?? '', /保证金守卫触发/);
+  assert.match(block()?.reason ?? '', /保证金守卫触发/);
 
   // 强制造假拉取失败：转入 stale，仍拦截新开仓但不再平 pos-small
   clock += 30_000;
@@ -358,6 +467,7 @@ test('Engine 端到端 Margin Guardian：>=75% 拦截新开仓 + 选最大切片
   const staleRes = await engine.guardianTick();
   await engine.live()!.idle();
   assert.equal(staleRes.activeVenues.find(v => v.venue === 'entropy')?.status, 'stale');
+  assert.equal(store.state<string[]>('guardianTriggeredPools')?.length, 1);
   assert.deepEqual(engine.live()!.active().map(p => p.id), ['pos-small'], '快照失败不得盲平 pos-small');
 
   // 验证 GET /api/varlighter/arb 只读载荷与 read-token 兼容，且绝不泄露明文地址（P1-3）
@@ -368,14 +478,30 @@ test('Engine 端到端 Margin Guardian：>=75% 拦截新开仓 + 选最大切片
   assert.equal(readTokenAllows(new URL('http://localhost/api/varlighter/arb')), true);
   assert.ok(Buffer.byteLength(JSON.stringify(arbPayload), 'utf8') < READ_TOKEN_MAX_BYTES * 0.5);
 
-  // 验证并发 refreshAccountsNow 与 guardianTick 协调单飞，不因 readSeq 互相丢弃误报 stale（P1-2）
+  // 恢复到 70% 仍经实盘 externalBlock 拦截，继续按原预算减剩下的一笔。
   forceEntFail = false;
-  entMarginUsed = 2000;
+  entMarginUsed = 7000;
+  clock += 30_000;
+  pushBook('lighter', 1, 'NVDA', 99.9, 100.1);
+  pushBook('entropy', 1, 'NVDA', 99.9, 100.1);
+  const stillHigh = await engine.guardianTick();
+  await engine.live()!.idle();
+  assert.match(block()?.reason ?? '', /保证金守卫触发/);
+  assert.equal(stillHigh.recentEvents.filter(e => e.kind === 'triggered').length, 1);
+  assert.deepEqual(engine.live()!.active(), []);
+  assert.equal(store.liveClosed(5).filter(p => p.closeReason === 'margin_guardian').length, 2);
+  assert.ok(placedOrders.every(order => order.reduceOnly));
+
+  // 验证并发 refreshAccountsNow 与 guardianTick 协调单飞，不因 readSeq 互相丢弃误报 stale（P1-2）
+  entMarginUsed = 6500;
   clock += 30_000;
   const manual = engine.views.accountsRefresh();
   assert.equal(manual.triggered, true);
   const afterConcurrent = await engine.guardianTick();
   assert.equal(afterConcurrent.activeVenues.find(v => v.venue === 'entropy')?.status, 'normal', '并发手动刷新与 Guardian 不得互相废除 readSeq 导致误判 stale');
+  assert.equal(afterConcurrent.recentEvents.filter(e => e.kind === 'recovered').length, 1);
+  assert.deepEqual(store.state('guardianTriggeredPools'), []);
+  assert.doesNotMatch(block()?.reason ?? '', /保证金守卫/);
 });
 
 test('Margin Guardian P0/P1 边界：separate 同址分池隔离、arbConfig.enabled=false 清态与在途改阈值失效', async () => {

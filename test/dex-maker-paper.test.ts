@@ -2147,51 +2147,162 @@ test('strict 双向开仓单反侧在途穿单按平仓对冲处理，不污染�
   assert.ok(Math.abs(posAfter.entryPriceL - 182.25) < 1e-6);
 });
 
-test('createMakerEngine 撤单落地后 tick 自动触发 onConfigOrStateChanged 释放订阅槽位', () => withTempDir('tp-maker-slot-release-', dir => {
+test('strict 双向先成 0.6、反侧 1.0 对称翻仓，分笔、重试和恢复后两腿数量、费用与历史对冲价守恒', () => {
+  const near = (a: number, b: number) => assert.ok(Math.abs(a - b) < 1e-9, `${a} ≠ ${b}`);
+  for (const first of ['buy', 'sell'] as const) {
+    for (const split of [false, true]) {
+      let t = 1_400_000;
+      const closed: MakerTradeRecord[] = [];
+      const history = new Map<string, MakerOrderRecord>();
+      const callbacks = {
+        now: () => t,
+        onOrderUpdate: (o: MakerOrderRecord) => history.set(o.id, o),
+        onTradeClosed: (tr: MakerTradeRecord) => closed.push(tr),
+      };
+      let sim = createMakerPaperSimulator(callbacks);
+      sim.updateConfig({
+        on: true,
+        paper: { strictness: 'strict', simPlaceLatencyMs: 0, simCancelLatencyMs: 800, simFillNotifyMs: 200, simHedgeLatencyMs: 200 },
+        pairs: {
+          [PAIR]: { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 0, exitEdgeBps: -5, minQuoteOffsetBps: 0, safetySkewBps: 0, toxicMoveBps: 100 },
+        },
+      });
+      const lFeeBps = split ? 0 : 0.1;
+      const ctx = (szL = 10) => ({
+        ...makeCtx(t, { bidE: 182.00, askE: 182.20, bidSzE: 0, askSzE: 0, bidL: 182.25, askL: 182.35, szL, microB: 182.10, srcE: t }),
+        lighterTakerFeeBps: lFeeBps,
+      });
+      sim.stepPair(ctx(), t);
+      const entry = sim.activeOrders().find(o => o.side === first)!;
+      const reverse = sim.activeOrders().find(o => o.side !== first)!;
+      const fill = (order: typeof entry, qty: number, tid: number): MarketTrade => ({
+        coin: 'io:NVDA', takerSide: order.hedgeSide, price: order.quotePrice,
+        size: qty, time: t - 10, receivedAt: t, tid,
+      });
+      const send = (tr: MarketTrade) => sim.onEntropyTrades('NVDA', [tr], () => ctx(), t);
+      t += 50;
+      const opening = fill(entry, 0.6, 1);
+      if (split) {
+        send(opening);
+        t += 420;
+        sim.tickTimers(t, () => ctx());
+        assert.equal(sim.activePositions()[0]?.hedgedQty, 0.6);
+      }
+      t += 50;
+      const hit = fill(reverse, split ? 0.4 : 1, 2);
+      if (split) send(hit);
+      else sim.onEntropyTrades('NVDA', [opening, hit], () => ctx(), t);
+      send(hit);
+      if (split) {
+        const snap = sim.snapshot();
+        t += 50;
+        const second = fill(reverse, 0.4, 3);
+        send(second);
+        sim.restore(snap);
+        send(second);
+        t += 50;
+        send(fill(reverse, 0.2, 4));
+      }
+      const batches = split ? 3 : 2;
+      assert.equal(sim.pendingHedgeCount(), batches);
+      t += 480;
+      sim.tickTimers(t, () => ctx(0.1));
+      assert.equal(sim.pendingHedgeCount(), batches, '第一笔等待深度时，小额尾笔也必须等待');
+      assert.equal(closed.length, 0);
+      assert.equal(history.get(reverse.id)?.hedgePrice, null);
+      const saved = structuredClone({ config: sim.config(), runtime: sim.persistedRuntime(), positions: sim.activePositions() });
+      sim = createMakerPaperSimulator(callbacks, saved);
+      send(hit);
+      assert.equal(sim.activeOrders().length, 0);
+      assert.equal(sim.activePositions()[0]?.closingPending, true);
+      assert.equal(sim.pendingHedgeCount(), batches);
+      t += 210;
+      sim.tickTimers(t, () => ctx(split ? 0.3 : 10));
+      assert.equal(sim.pendingHedgeCount(), 0);
+      const residue = sim.activePositions()[0]!;
+      assert.equal(residue.side, reverse.side);
+      assert.equal(residue.entryOrderId, reverse.id);
+      assert.equal(residue.qty, 0.4);
+      assert.equal(residue.hedgedQty, 0.4);
+      assert.equal(residue.hedgePending || residue.closingPending, false);
+      assert.equal(closed.length, split ? 2 : 1);
+      near(closed.reduce((n, tr) => n + tr.qty, 0), 0.6);
+      assert.ok(closed.every(tr => tr.reason === 'opposite_open_fill' && tr.side === first));
+
+      const sign = first === 'buy' ? 1 : -1;
+      const entryL = first === 'buy' ? 182.25 : 182.35;
+      const top = first === 'buy' ? 182.35 : 182.25;
+      const exitL = top + (split ? sign * 0.05 * 0.1 / 0.4 : 0);
+      const reverseL = split ? 0.8 * exitL + 0.2 * top : top;
+      near(residue.entryPriceL, (exitL + top) / 2);
+      near(history.get(reverse.id)!.hedgePrice!, reverseL);
+      assert.equal(history.get(reverse.id)?.status, 'filled_during_cancel');
+      const backfilled = sim.snapshot().ordersById.find(([id]) => id === reverse.id)![1];
+      assert.equal(backfilled.filledQty, 1);
+      assert.equal(backfilled.hedgedQty, 1);
+      const eValue = 0.6 * entry.quotePrice + reverse.quotePrice;
+      const lFee = (0.6 * entryL + reverseL) * lFeeBps / 10_000;
+      const rt = sim.runtime();
+      near(rt.totalGrossUsd, sign * (reverse.quotePrice - entry.quotePrice + entryL - exitL) * 0.6);
+      near(rt.totalGrossFeesUsd + residue.entryGrossFeeUsd, eValue * 0.3 / 10_000 + lFee);
+      near(rt.totalRebateUsd + residue.entryRebateUsd, eValue * 0.39 / 10_000);
+      near(rt.totalFeesUsd + residue.entryNetFeeUsd, eValue * -0.09 / 10_000 + lFee);
+      near(rt.totalNetUsd, closed.reduce((n, tr) => n + tr.grossUsd - tr.feesUsd, 0));
+    }
+  }
+});
+
+function createCancelFixture(store: ReturnType<typeof openVarLighterStore>) {
+  let clock = 1_300_000;
+  let notifyCount = 0;
+  const eBook = makeBook(clock, 181.95, 182.05, 5, 5, clock);
+  const lBook = makeBook(clock, 182.20, 182.30, 20, 20, clock);
+  const bQuote = { bid: 182.05, ask: 182.10, bidQty: 5, askQty: 5, at: clock };
+  const build = () => createMakerEngine({
+    store,
+    now: () => clock,
+    monoNow: () => clock,
+    log: () => {},
+    getVenueMarkets: v => (v === 'entropy' ? [ENT_SPEC] : v === 'lighter' ? [LIGHTER_SPEC] : []),
+    getVenueMarket: (v, s) => (v === 'entropy' && s === 'NVDA' ? ENT_SPEC : v === 'lighter' && s === 'NVDA' ? LIGHTER_SPEC : undefined),
+    getStream: v => ({
+      depth: () => (v === 'entropy' ? { ...eBook, at: clock, src: clock } : { ...lBook, at: clock, src: clock }),
+      topAt: () => null,
+      segmentAliveAt: () => clock,
+      medianLagMs: () => 0,
+    }) as unknown as ReturnType<Parameters<typeof createMakerEngine>[0]['getStream']>,
+    isDepthSubscribed: () => true,
+    isDepthSlotFull: () => false,
+    streamsRunning: () => true,
+    pairsSnapshot: () => [],
+    feeSnapshot: () => null,
+    fallbackEntropyFeeBps: () => 0.2,
+    hedgeVenueFeeBps: () => 0,
+    binanceFeed: {
+      top: () => ({ ...bQuote, at: clock }),
+      isSubscribed: () => true,
+      matchMakerSymbol: () => ({ symbol: 'NVDAUSDT', baseAsset: 'NVDA', quoteAsset: 'USDT' }),
+      streamAliveAt: () => clock,
+      status: () => ({ catalogAt: clock, catalogOkAt: clock, catalogError: null, connected: true, lastMessageAt: clock, reconnects: 0, lastError: null, targetCount: 1, subscribedCount: 1, lag: null }) as unknown as ReturnType<Parameters<typeof createMakerEngine>[0]['binanceFeed']['status']>,
+    },
+    onConfigOrStateChanged: () => { notifyCount++; },
+  });
+  const maker = build();
+  maker.rebuildCandidates();
+  maker.updateConfig({
+    on: true,
+    paper: { strictness: 'strict', simPlaceLatencyMs: 0, simCancelLatencyMs: 400, simFillNotifyMs: 100, simHedgeLatencyMs: 100 },
+    pairs: { [PAIR]: { ...DEFAULT_MAKER_PAIR, enabled: true, minEdgeBps: 0.5 } },
+  });
+  maker.onBinanceTick('NVDAUSDT', { ...bQuote, at: clock }, clock);
+  maker.onVenueDepth('entropy', ENT_SPEC.id, { ...eBook, at: clock, src: clock }, 0);
+  return { maker, build, now: () => clock, advance: (ms: number) => clock += ms, notifications: () => notifyCount };
+}
+
+test('createMakerEngine 撤单落地与短时补记窗口结束后 tick 自动通知释放订阅槽位', () => withTempDir('tp-maker-slot-release-', dir => {
   const store = openVarLighterStore(join(dir, VARLIGHTER_FILE));
   try {
-    let clock = 1_300_000;
-    let notifyCount = 0;
-    const eBook = makeBook(clock, 181.95, 182.05, 5, 5, clock);
-    const lBook = makeBook(clock, 182.20, 182.30, 20, 20, clock);
-    const bQuote = { bid: 182.05, ask: 182.10, bidQty: 5, askQty: 5, at: clock };
-    const maker = createMakerEngine({
-      store,
-      now: () => clock,
-      monoNow: () => clock,
-      log: () => {},
-      getVenueMarkets: v => (v === 'entropy' ? [ENT_SPEC] : v === 'lighter' ? [LIGHTER_SPEC] : []),
-      getVenueMarket: (v, s) => (v === 'entropy' && s === 'NVDA' ? ENT_SPEC : v === 'lighter' && s === 'NVDA' ? LIGHTER_SPEC : undefined),
-      getStream: v => ({
-        depth: () => (v === 'entropy' ? { ...eBook, at: clock, src: clock } : { ...lBook, at: clock, src: clock }),
-        topAt: () => null,
-        segmentAliveAt: () => clock,
-        medianLagMs: () => 0,
-      }) as unknown as ReturnType<Parameters<typeof createMakerEngine>[0]['getStream']>,
-      isDepthSubscribed: () => true,
-      isDepthSlotFull: () => false,
-      streamsRunning: () => true,
-      pairsSnapshot: () => [],
-      feeSnapshot: () => null,
-      fallbackEntropyFeeBps: () => 0.2,
-      hedgeVenueFeeBps: () => 0,
-      binanceFeed: {
-        top: () => ({ ...bQuote, at: clock }),
-        isSubscribed: () => true,
-        matchMakerSymbol: () => ({ symbol: 'NVDAUSDT', baseAsset: 'NVDA', quoteAsset: 'USDT' }),
-        streamAliveAt: () => clock,
-        status: () => ({ catalogAt: clock, catalogOkAt: clock, catalogError: null, connected: true, lastMessageAt: clock, reconnects: 0, lastError: null, targetCount: 1, subscribedCount: 1, lag: null }) as unknown as ReturnType<Parameters<typeof createMakerEngine>[0]['binanceFeed']['status']>,
-      },
-      onConfigOrStateChanged: () => { notifyCount++; },
-    });
-    maker.rebuildCandidates();
-    maker.updateConfig({
-      on: true,
-      paper: { strictness: 'strict', simPlaceLatencyMs: 0, simCancelLatencyMs: 400, simFillNotifyMs: 100, simHedgeLatencyMs: 100 },
-      pairs: { [PAIR]: { ...DEFAULT_MAKER_PAIR, enabled: true, minEdgeBps: 0.5 } },
-    });
-    maker.onBinanceTick('NVDAUSDT', { ...bQuote, at: clock }, clock);
-    maker.onVenueDepth('entropy', ENT_SPEC.id, { ...eBook, at: clock, src: clock }, 0);
+    const { maker, advance, notifications } = createCancelFixture(store);
     assert.ok(maker.view({ touch: false }).activeOrders.length > 0);
     assert.ok(maker.activeDepthTargets().some(t => t.pairKey === PAIR));
 
@@ -2200,15 +2311,84 @@ test('createMakerEngine 撤单落地后 tick 自动触发 onConfigOrStateChanged
     assert.ok(maker.view({ touch: false }).activeOrders.every(o => o.status === 'pending_cancel'));
     assert.ok(maker.activeDepthTargets().some(t => t.pairKey === PAIR), '撤单在途期间仍须保留订阅槽位');
 
-    // 推进时钟使撤单落地：tick 须自动感知槽位集合变化并通知外层 engine.updateDepth()
-    notifyCount = 0;
-    clock += 500;
-    maker.tick(clock);
+    // 活跃单准时撤掉，补记容差内继续接收逐笔，随后主动通知外层释放订阅。
+    maker.tick(advance(500));
     assert.equal(maker.view({ touch: false }).activeOrders.length, 0);
+    assert.equal(maker.activeDepthTargets().length, 1);
+    assert.equal(maker.feedWanted(), true);
+    const before = notifications();
+    maker.tick(advance(2_000));
     assert.equal(maker.activeDepthTargets().length, 0);
-    assert.ok(notifyCount >= 1, '撤单落地后 tick 应自动触发 onConfigOrStateChanged 释放订阅槽位');
+    assert.equal(maker.feedWanted(), false);
+    assert.ok(notifications() > before, '补记窗口结束应自动触发 onConfigOrStateChanged 释放订阅槽位');
     maker.close();
   } finally {
     store.close();
   }
 }));
+
+test('strict 生产 100ms 定时器先撤或逐笔先到的部分成交、对冲、Markout 与统计一致，重启重放不重计', t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const run = (timerFirst: boolean) => withTempDir('tp-maker-late-', dir => {
+    const store = openVarLighterStore(join(dir, VARLIGHTER_FILE));
+    const fixture = createCancelFixture(store);
+    let maker = fixture.maker;
+    try {
+      const ord = maker.view({ touch: false }).activeOrders[0]!;
+      const at = fixture.now();
+      const cross = ord.side === 'buy' ? ord.quotePrice - 0.1 : ord.quotePrice + 0.1;
+      const trade = (tid: number, ms: number, size: number, price = cross): MarketTrade => ({
+        coin: 'io:NVDA', takerSide: ord.side === 'buy' ? 'sell' : 'buy',
+        price, size, time: at + ms, tid, receivedAt: fixture.now(),
+      });
+      const history = () => store.makerOrdersRecent(at, fixture.now(), PAIR, 10).find(o => o.id === ord.id)!;
+      maker.updateConfig({ on: false });
+      maker.start();
+      fixture.advance(500);
+      if (timerFirst) {
+        t.mock.timers.tick(100);
+        assert.equal(history().status, 'canceled');
+        assert.equal(maker.view({ touch: false }).activeOrders.length, 0);
+      }
+      const late = trade(12, 350, 0.5);
+      maker.onEntropyTrades(ENT_SPEC.id, [
+        trade(10, 0, 10), trade(11, 300, Math.max(0.01, ord.queueAheadSz / 2), ord.quotePrice),
+        late, late, trade(13, 401, 1),
+      ]);
+      if (!timerFirst) t.mock.timers.tick(100);
+      assert.equal(maker.positions()[0]?.qty, 0.5);
+      assert.equal(history().status, 'filled_during_cancel');
+      assert.equal(maker.view({ touch: false }).activeOrders.length, 0);
+      assert.equal(maker.runtime().funnel.touchWithoutFill, 0);
+      if (timerFirst) {
+        maker.close();
+        maker = fixture.build();
+        maker.rebuildCandidates();
+        maker.start();
+      }
+      fixture.advance(50);
+      maker.onEntropyTrades(ENT_SPEC.id, [late, trade(14, 400, 0.2, ord.quotePrice)]);
+      assert.equal(maker.positions()[0]?.qty, 0.7);
+      assert.equal(maker.runtime().funnel.filledDuringCancel, 1);
+      fixture.advance(1_000);
+      t.mock.timers.tick(100);
+      const record = history();
+      const pos = maker.positions()[0]!;
+      assert.equal(pos.hedgedQty, 0.7);
+      assert.equal(pos.hedgePending, false);
+      assert.ok(record.hedgePrice && record.hedgeAt);
+      assert.ok(record.markoutL1sBps !== null);
+      fixture.advance(1_000);
+      maker.onEntropyTrades(ENT_SPEC.id, [trade(15, 390, 0.5)]);
+      assert.equal(maker.positions()[0]?.qty, 0.7, '补记容差结束后不再接受历史逐笔');
+      return {
+        status: record.status, note: record.note, hedge: record.hedgePrice, markout: record.markoutL1sBps,
+        qty: pos.qty, fees: pos.entryNetFeeUsd, entry: pos.entryPriceL, funnel: maker.runtime().funnel,
+      };
+    } finally {
+      maker.close();
+      store.close();
+    }
+  });
+  assert.deepEqual(run(true), run(false));
+});

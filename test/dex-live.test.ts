@@ -85,6 +85,7 @@ function harness(t: test.TestContext) {
     quotes: new Map<string, { bid: number; ask: number } | null>([['lighter:NVDA', { bid: 100.29, ask: 100.31 }], ['entropy:NVDA', { bid: 99.99, ask: 100.01 }], ['rh:XAU', { bid: 200.59, ask: 200.61 }], ['lighter:PAXG', { bid: 99.99, ask: 100.01 }],
       ['rh:NVDA', { bid: 100.29, ask: 100.31 }], ['rh:TSLA', { bid: 100.29, ask: 100.31 }], ['lighter:TSLA', { bid: 99.99, ask: 100.01 }]]),
     /** 交易所那边的真实持仓（场所:代码 → 带符号数量）。 */ book: new Map<string, number>(),
+    cachedBook: null as Map<string, number> | null, readError: 'HTTP 500', failedVenue: null as LiveVenue | null,
     available: { lighter: 1000, rh: 1000, entropy: 1000, xyz: 1000 } as Record<LiveVenue, number>,
     /** 定时读到账户的时刻：不设就是此刻，null 为还没读到。 */ accountAt: {} as Partial<Record<LiveVenue, number | null>>,
     readFails: false, /** 设了就让现读账户挂起到它 resolve（模拟读的期间状态变化）。 */ readGate: null as Promise<void> | null, fees: { lighter: 2, rh: 2, entropy: 5, xyz: 5 } as Record<LiveVenue, number>,
@@ -105,8 +106,8 @@ function harness(t: test.TestContext) {
     return value ? { ...value, at: s.quoteAt.get(key) ?? s.clock, changedAt: s.quoteChangedAt.get(key) ?? s.clock - 1_000 } : null;
   };
   const inFlight: Record<LiveVenue, number> = { lighter: 0, rh: 0, entropy: 0, xyz: 0 };
-  const snapshot = (venue: LiveVenue): AccountSnapshot => ({ collateral: 1000, available: s.available[venue],
-    positions: [...s.book].filter(([key, size]) => key.startsWith(`${venue}:`) && Math.abs(size) > 1e-9).map(([key, size]) => ({ symbol: key.slice(venue.length + 1), size, valueUsd: Math.abs(size) * 100 })) });
+  const snapshot = (venue: LiveVenue, book = s.book): AccountSnapshot => ({ collateral: 1000, available: s.available[venue],
+    positions: [...book].filter(([key, size]) => key.startsWith(`${venue}:`) && Math.abs(size) > 1e-9).map(([key, size]) => ({ symbol: key.slice(venue.length + 1), size, valueUsd: Math.abs(size) * 100 })) });
   const symbolOf = (venue: LiveVenue, order: VenueOrder) => isHyperliquidVenue(venue) ? order.market.coin! : order.market.symbol;
   const trader = (venue: LiveVenue) => ({
     async place(order: VenueOrder): Promise<OrderOutcome> {
@@ -151,7 +152,13 @@ function harness(t: test.TestContext) {
       pairOf: key => s.catalog ? s.pairs.get(key) : undefined,
       quote,
       takerFeeBps: info => s.fees[info.venue as LiveVenue],
-      account: venue => { const at = s.accountAt[venue]; return at === null ? null : { at: at ?? s.clock, snapshot: snapshot(venue) }; },
+      account: venue => { const at = s.accountAt[venue]; return at === null ? null : { at: at ?? s.clock, snapshot: snapshot(venue, s.cachedBook ?? s.book) }; },
+      readPositions: async venue => {
+        s.reads.push(venue);
+        if (s.readGate && (!s.failedVenue || venue === s.failedVenue)) await s.readGate;
+        if (s.readFails || venue === s.failedVenue) throw new Error(s.readError);
+        return snapshot(venue);
+      },
       readAccount: async venue => { s.reads.push(venue); if (s.readGate) await s.readGate; if (s.readFails) throw new Error('HTTP 500'); return snapshot(venue); },
       signalFor: () => new AbortController().signal,
     });
@@ -1182,6 +1189,127 @@ test('对账：记录与账户持仓连续两次对不上才停止，只一次�
   h.check();
 });
 
+test('外部平仓：现读非零使两轮旧缓存失效，须等两次更新的归零快照', async t => {
+  const h = harness(t), live = h.boot(), s = h.s;
+  h.enable(live, [NVDA]);
+  await h.open(live, NVDA);
+  live.update({ on: false }, () => true);
+  const sent = s.sent.length;
+  s.cachedBook = new Map();
+  s.readFails = true;
+  await h.step(live, RECONCILE_MS); // 第一轮缓存为零，现读失败
+  s.accountAt = { lighter: s.clock + 10_000, entropy: s.clock + 10_000 };
+  s.readFails = false;
+  await h.step(live, 20_000); // 第二份缓存已到达，但比本次两腿非零的直接读取早
+  assert.equal(s.reads.length, 4);
+  s.readFails = true;
+  await h.step(live, 40_000);
+  assert.equal(live.active().length, 1, '后读到的真实持仓否定了更早的两份归零缓存');
+  s.accountAt = {};
+  await h.step(live, RECONCILE_MS);
+  assert.equal(live.active().length, 1, '反证后首份归零仍不能结束');
+  await h.step(live, RECONCILE_MS);
+  assert.equal(h.trades(live)[0]?.closeReason, 'external');
+  assert.equal(s.sent.length, sent);
+  h.check();
+});
+
+test('外部平仓：单腿读回非零，另一所挂起再失败，期间不能抢用缓存结算', async t => {
+  const h = harness(t), live = h.boot(), s = h.s;
+  h.enable(live, [NVDA]);
+  await h.open(live, NVDA);
+  live.update({ on: false }, () => true);
+  const sent = s.sent.length;
+  s.cachedBook = new Map();
+  s.readFails = true;
+  await h.step(live, RECONCILE_MS);
+  let release!: () => void;
+  s.readFails = false;
+  s.failedVenue = 'entropy';
+  s.readGate = new Promise<void>(resolve => { release = resolve; });
+  await h.step(live, 55_000);
+  await h.step(live, 5_000);
+  assert.equal(s.reads.length, 4);
+  assert.equal(live.active().length, 1);
+  release();
+  await new Promise(resolve => setImmediate(resolve));
+  s.readFails = true;
+  await h.step(live, RECONCILE_MS);
+  assert.equal(live.active().length, 1, '单腿非零使首次缓存归零失效');
+  await h.step(live, RECONCILE_MS);
+  assert.equal(h.trades(live)[0]?.closeReason, 'external');
+  assert.equal(s.sent.length, sent);
+  h.check();
+});
+
+test('外部平仓：缓存非零阻止更早发起的直接确认，迟到的零仓应答不能跨过反证', async t => {
+  const h = harness(t), live = h.boot(), s = h.s;
+  h.enable(live, [NVDA]);
+  await h.open(live, NVDA);
+  live.update({ on: false }, () => true);
+  const sent = s.sent.length;
+  s.cachedBook = new Map(s.book);
+  s.book.clear();
+  s.accountAt = { lighter: T0, entropy: T0 };
+  await h.step(live, 56_000);
+  let release!: () => void;
+  s.readGate = new Promise<void>(resolve => { release = resolve; });
+  await h.step(live, 3_000);
+  assert.equal(s.reads.length, 4);
+  s.accountAt = { lighter: T0 + 60_000, entropy: T0 + 60_000 };
+  await h.step(live, 1_000);
+  s.readGate = null;
+  release();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(live.active().length, 1, '反证比本轮直接读取发起时间新');
+  await h.step(live, 10_000);
+  assert.equal(live.active().length, 1);
+  await h.step(live, 3_000);
+  assert.equal(h.trades(live)[0]?.closeReason, 'external');
+  assert.equal(s.sent.length, sent);
+  h.check();
+});
+
+test('外部平仓：新周期取消 5 分钟故障退避，明确 HTTP 429 冷却在开关切换后仍有效', async t => {
+  for (const scenario of ['toggle', 'new-position', 'limit']) {
+    const h = harness(t), live = h.boot(), s = h.s;
+    h.enable(live, [NVDA]);
+    await h.open(live, NVDA);
+    live.update({ on: false }, () => true);
+    s.readFails = true;
+    s.readError = scenario === 'limit' ? 'HTTP 429' : 'HTTP 500';
+    for (const delta of [10, 20, 40, 80, 160]) await h.step(live, delta * 1_000);
+    assert.equal(s.reads.length, 10);
+    await h.step(live, 1_000);
+    assert.equal(s.reads.length, 10, '故障期间不得持续请求');
+    if (scenario === 'new-position') {
+      live.close({ id: h.position(live).id });
+      await live.idle();
+      await h.step(live, 15_000);
+      assert.equal(live.active().length, 0);
+      assert.equal(s.reads.length, 10, '无仓不请求');
+    }
+    h.enable(live, [NVDA]);
+    if (scenario === 'new-position') assert.equal(await h.open(live, NVDA), null);
+    await h.step(live, 1_000);
+    assert.equal(s.reads.length, 10, '开启实盘期间不探测');
+    live.update({ on: false }, () => true);
+    s.readFails = false;
+    s.book.clear();
+    const sent = s.sent.length;
+    await h.step(live, 10_000);
+    if (scenario === 'limit') {
+      assert.equal(s.reads.length, 10);
+      await h.step(live, 288_000);
+    }
+    assert.equal(s.reads.length, 12, scenario);
+    await h.step(live, 3_000);
+    assert.equal(h.trades(live)[0]?.closeReason, 'external');
+    assert.equal(s.sent.length, sent);
+    h.check();
+  }
+});
+
 test('实盘关闭后在交易所手动平掉两腿：现读两次确认后十几秒内按外部平仓结束，不停止、不发单；只平一条腿或总开关开着照常停止', async t => {
   const h = harness(t), live = h.boot(), s = h.s;
   h.enable(live, [NVDA]);
@@ -1295,8 +1423,8 @@ test('外部平仓判定的失败场景：换了账户不结束；现读失败�
   assert.equal(n.trades(fifth)[0]!.closeReason, 'external');
   n.check();
 
-  // 确认那次现读挂起期间：手动平仓（持仓转平仓中、发单）或凭据换了账户，这次读数作废，不按外部平仓结束。
-  for (const change of ['close', 'keys'] as const) {
+  // 确认那次现读挂起期间有操作、换账户或停止服务，都作废该次读数。
+  for (const change of ['close', 'keys', 'stop', 'toggle'] as const) {
     const q = harness(t), sixth = q.boot();
     q.enable(sixth, [NVDA]);
     await q.open(sixth, NVDA);
@@ -1308,15 +1436,23 @@ test('外部平仓判定的失败场景：换了账户不结束；现读失败�
     let release!: () => void;
     q.s.readGate = new Promise(resolve => { release = resolve; });
     while (q.s.reads.length < before + 3) await q.step(sixth, 1_000);
-    const id = q.position(sixth).id;
+    const id = q.position(sixth).id, sent = q.s.sent.length;
     if (change === 'close') sixth.close({ id });
+    else if (change === 'stop') q.s.stopped = true;
+    else if (change === 'toggle') {
+      q.enable(sixth, [NVDA]);
+      sixth.update({ on: false }, () => true);
+    }
     else q.s.keys = { ...ALL_KEYS, lighter: { ...ALL_KEYS.lighter!, accountIndex: ACCOUNT + 1 } };
     q.s.readGate = null;
     release();
-    await q.run(sixth, 5_000);
+    await q.run(sixth, change === 'toggle' ? 1_000 : 5_000);
     assert.ok(!q.trades(sixth).some(row => row.closeReason === 'external'), `${change}：读的期间状态变了，不按外部平仓结束`);
     if (change === 'close') assert.ok(q.trades(sixth).some(row => row.id === id && row.closeReason === 'manual') || sixth.view().positions.some(row => row.id === id && row.state === 'closing'), '手动平仓照常进行');
-    else assert.ok(sixth.view().positions.some(row => row.id === id), '换了账户记录保留');
+    else {
+      assert.ok(sixth.view().positions.some(row => row.id === id));
+      assert.equal(q.s.sent.length, sent);
+    }
     q.check();
   }
 

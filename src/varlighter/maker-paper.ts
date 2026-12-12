@@ -61,6 +61,8 @@ const SYMBOL_MUTEX_MIN_DWELL_MS = 5_000;
 const SYMBOL_MUTEX_SWITCH_EDGE_BPS = 1.0;
 const SYMBOL_MUTEX_SCORE_TTL_MS = 2_000;
 const PARTIAL_OPEN_RESIDUAL_WAIT_MS = 3_000;
+const CANCEL_TRADE_GRACE_MS = 2_000;
+const MATCHED_TID_LIMIT = 1_024;
 const QTY_EPS = 1e-12;
 
 const dayStart = (time: number): number => Math.floor(time / 86_400_000) * 86_400_000;
@@ -134,6 +136,8 @@ export interface MakerBookSample {
 }
 
 export interface MakerPaperOrder extends MakerOrderRecord {
+  reducePositionId?: string;
+  matchedTids?: number[];
   hedgeVenue: 'lighter' | 'rh';
   entropySymbol: string;
   hedgeSide: MakerSide;
@@ -159,6 +163,8 @@ export interface MakerPaperOrder extends MakerOrderRecord {
 }
 
 export interface MakerPendingHedge {
+  /** 双边相继成交时，等前序对冲落账后再按实际净仓拆分开平数量。 */
+  netOnSettlement?: boolean;
   orderId: string;
   pairKey: string;
   hedgeVenue: 'lighter' | 'rh';
@@ -426,6 +432,8 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
 
   const pendingMarkouts = new Map<string, MakerPendingMarkout>();
   const ordersById = new Map<string, MakerPaperOrder>();
+  // 已撤订单只保留短时撮合证据。记录终结前的备注，修正终态时替换旧的部分成交摘要。
+  const recentCancelNotes = new Map<string, string>();
   const basisTrackers = new Map<string, BasisDecompositionTracker>();
   const adaptiveTrackers = new Map<string, MakerAdaptiveTracker>();
   const binanceTrackers = new Map<string, BinanceLeadTracker>();
@@ -467,7 +475,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       hedgeVenue: _hv, entropySymbol: _es, hedgeSide: _hs, placeEffectiveAt: _pe, cancelEffectiveAt: _ce,
       restingExchangeMs: _re, accumulatedFillableSz: _af, filledDuringCancelQty: _fc, fillSeq: _fs,
       hedgedQty: _hq, hedgedPxSum: _hp, hedgedSlipSum: _hsl, sharedSizeDecimals: _sd, minExecQty: _mq,
-      seenSameSideAtPx: _ss, priceDecimalsE: _pd,
+      seenSameSideAtPx: _ss, priceDecimalsE: _pd, reducePositionId: _rp, matchedTids: _mt,
       entropyGrossFeeBps: _eg, entropyRebateRate: _er, entropyNetFeeBps: _en, lighterTakerFeeBps: _lt,
       ...record
     } = order;
@@ -643,9 +651,9 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
     return { ready: true, snapshot: latest.snapshot };
   };
 
-  const hasOtherPendingHedge = (positionId: string, role: MakerOrderRole, excludeKey?: string): boolean => {
+  const hasPendingOffset = (pairKey: string, excludeKey?: string): boolean => {
     for (const [k, h] of pendingHedges) {
-      if (k !== excludeKey && h.positionId === positionId && h.role === role) return true;
+      if (k !== excludeKey && h.pairKey === pairKey && (h.role === 'close' || h.netOnSettlement)) return true;
     }
     return false;
   };
@@ -673,9 +681,33 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
     order.note = order.note ? `${order.note}｜${segment}` : segment;
   };
 
-  const finishCancel = (order: MakerPaperOrder, at: number) => {
+  const pruneCancelEvidence = (nowMs: number) => {
+    for (const id of recentCancelNotes.keys()) {
+      const end = ordersById.get(id)?.cancelEffectiveAt;
+      if (end == null || nowMs > end + CANCEL_TRADE_GRACE_MS) {
+        recentCancelNotes.delete(id);
+        stateDirty = true;
+      }
+    }
+  };
+
+  const reviseCancel = (order: MakerPaperOrder, originalNote: string) => {
+    recentCancelNotes.delete(order.id);
+    order.note = originalNote;
+    if (order.status === 'filled_during_cancel') runtime.funnel.filledDuringCancel--;
+    else if (order.status === 'filled') runtime.funnel.filledNormal--;
+    else {
+      runtime.funnel.canceled--;
+      if (order.touched) runtime.funnel.touchWithoutFill--;
+    }
+  };
+
+  const finishCancel = (order: MakerPaperOrder, at: number, nowMs: number, emit = true) => {
     const slotKey = orderSlotKey(order.pairKey, order.side);
     if (activeOrders.get(slotKey)?.id === order.id) activeOrders.delete(slotKey);
+    if (order.strictness === 'strict' && order.cancelEffectiveAt !== null && order.restingExchangeMs !== null && nowMs <= at + CANCEL_TRADE_GRACE_MS) {
+      recentCancelNotes.set(order.id, order.note);
+    }
     order.doneAt = at;
     order.cancelTotalMs = order.cancelReqAt !== null ? Math.max(0, at - order.cancelReqAt) : null;
     if (order.filledQty > QTY_EPS) {
@@ -694,7 +726,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       if (order.touched) runtime.funnel.touchWithoutFill++;
     }
     recomputeEscapeRate(runtime.funnel);
-    emitOrder(order);
+    if (emit) emitOrder(order);
     stateDirty = true;
   };
 
@@ -709,6 +741,57 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
     stateDirty = true;
   };
 
+  const bookOpenSlice = (order: MakerPaperOrder, hedge: MakerPendingHedge, qty: number): MakerPosition => {
+    const value = qty * hedge.fillPriceE;
+    const gross = value * hedge.entropyGrossFeeBps / 10_000;
+    const net = value * hedge.entropyNetFeeBps / 10_000;
+    const rebate = Math.max(0, gross - net);
+    const existing = positions.get(hedge.pairKey);
+    if (existing) {
+      existing.qty = roundTo(existing.qty + qty, order.sharedSizeDecimals);
+      existing.notionalUsd += value;
+      existing.entryPriceE = existing.notionalUsd / existing.qty;
+      existing.entryGrossFeeUsd += gross;
+      existing.entryRebateUsd += rebate;
+      existing.entryNetFeeUsd += net;
+      existing.hedgePending = true;
+      return existing;
+    }
+    const pos: MakerPosition = {
+      id: hedge.positionId,
+      sessionId: order.sessionId,
+      mode: order.mode,
+      pairKey: hedge.pairKey,
+      symbol: order.symbol,
+      hedgeVenue: hedge.hedgeVenue,
+      entropySymbol: hedge.entropySymbol,
+      side: hedge.entropySide,
+      qty,
+      hedgedQty: 0,
+      notionalUsd: value,
+      openedAt: hedge.filledAt,
+      entryOrderId: order.id,
+      entryPriceE: hedge.fillPriceE,
+      entryPriceL: hedge.expectedHedgePx,
+      entryHedgeExpectedPx: hedge.expectedHedgePx,
+      entryHedgeSlipBps: null,
+      entryGrossFeeUsd: gross,
+      entryRebateUsd: rebate,
+      entryNetFeeUsd: net,
+      entryLighterTakerFeeBps: hedge.lighterTakerFeeBps,
+      hedgePending: true,
+      closingPending: false,
+      closeRetries: 0,
+      entryMicroB: hedge.entryMicroB,
+      entryLighterMid: hedge.entryLighterMid,
+      markout1sBps: order.markout1sBps,
+      markout3sBps: order.markout3sBps,
+      markout10sBps: order.markout10sBps,
+    };
+    positions.set(hedge.pairKey, pos);
+    return pos;
+  };
+
   const applyOrderFill = (
     order: MakerPaperOrder,
     fillQtyRaw: number,
@@ -719,7 +802,17 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
   ) => {
     const prevFilled = order.filledQty;
     const remainingBefore = roundTo(Math.max(0, order.qty - prevFilled), order.sharedSizeDecimals);
-    const fillQty = Math.min(remainingBefore, fillQtyRaw);
+    const existingPos = positions.get(order.pairKey);
+    let fillQty = Math.min(remainingBefore, fillQtyRaw);
+    if (order.role === 'close') {
+      // 迟到的减仓成交只能扣原仓尚未被更早成交占用的数量。
+      if (!existingPos || existingPos.id !== order.reducePositionId || existingPos.side === order.side) return;
+      let available = existingPos.qty;
+      for (const h of pendingHedges.values()) {
+        if (h.pairKey === order.pairKey && h.entropySide === order.side) available -= h.qty;
+      }
+      fillQty = Math.min(fillQty, roundTo(available, order.sharedSizeDecimals));
+    }
     if (!(fillQty > QTY_EPS)) return;
 
     const nextFilled = roundTo(prevFilled + fillQty, order.sharedSizeDecimals);
@@ -767,100 +860,39 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       }
     }
 
-    const existingPos = positions.get(order.pairKey);
-    const sliceNotional = fillQty * order.quotePrice;
-    const sliceGrossFeeUsd = sliceNotional * (order.entropyGrossFeeBps / 10_000);
-    const sliceNetFeeUsd = sliceNotional * (order.entropyNetFeeBps / 10_000);
-    const sliceRebateUsd = Math.max(0, sliceGrossFeeUsd - sliceNetFeeUsd);
     const hedgeDelayMs = order.simNotifyMs + order.simHedgeMs;
-    const enqueueHedge = (role: MakerOrderRole, qty: number, positionId: string, reason?: string) => {
-      const hedgeKey = `${order.id}#${++order.fillSeq}`;
-      pendingHedges.set(hedgeKey, {
-        orderId: order.id,
-        pairKey: order.pairKey,
-        hedgeVenue: order.hedgeVenue,
-        entropySymbol: order.entropySymbol,
-        role,
-        entropySide: order.side,
-        hedgeSide,
-        qty,
-        notionalUsd: qty * order.quotePrice,
-        fillPriceE: order.quotePrice,
-        filledAt: fillAt,
-        hedgeExecuteAt: fillAt + hedgeDelayMs,
-        expectedHedgePx: fillHedgeExpectedPx,
-        entryMicroB: microB,
-        entryLighterMid: lighterMid,
-        entropyGrossFeeBps: order.entropyGrossFeeBps,
-        entropyRebateRate: order.entropyRebateRate,
-        entropyNetFeeBps: order.entropyNetFeeBps,
-        lighterTakerFeeBps: order.lighterTakerFeeBps,
-        retries: 0,
-        positionId,
-        ...(reason ? { closeReason: reason } : {}),
-      });
+    const netOnSettlement = order.role === 'open'
+      && (Boolean(existingPos && existingPos.side !== order.side) || hasPendingOffset(order.pairKey));
+    const hedge: MakerPendingHedge = {
+      orderId: order.id,
+      pairKey: order.pairKey,
+      hedgeVenue: order.hedgeVenue,
+      entropySymbol: order.entropySymbol,
+      role: order.role,
+      entropySide: order.side,
+      hedgeSide,
+      qty: fillQty,
+      notionalUsd: fillQty * order.quotePrice,
+      fillPriceE: order.quotePrice,
+      filledAt: fillAt,
+      hedgeExecuteAt: fillAt + hedgeDelayMs,
+      expectedHedgePx: fillHedgeExpectedPx,
+      entryMicroB: microB,
+      entryLighterMid: lighterMid,
+      entropyGrossFeeBps: order.entropyGrossFeeBps,
+      entropyRebateRate: order.entropyRebateRate,
+      entropyNetFeeBps: order.entropyNetFeeBps,
+      lighterTakerFeeBps: order.lighterTakerFeeBps,
+      retries: 0,
+      netOnSettlement,
+      positionId: existingPos && !netOnSettlement ? existingPos.id : `mp-${fillAt.toString(36)}-${(++tradeSeq).toString(36)}`,
+      ...(closeReason ? { closeReason } : {}),
     };
-
-    if (order.role === 'open') {
-      if (!existingPos) {
-        const positionId = `mp-${fillAt.toString(36)}-${(++tradeSeq).toString(36)}`;
-        positions.set(order.pairKey, {
-          id: positionId,
-          sessionId: order.sessionId,
-          mode: order.mode,
-          pairKey: order.pairKey,
-          symbol: order.symbol,
-          hedgeVenue: order.hedgeVenue,
-          entropySymbol: order.entropySymbol,
-          side: order.side,
-          qty: fillQty,
-          hedgedQty: 0,
-          notionalUsd: sliceNotional,
-          openedAt: fillAt,
-          entryOrderId: order.id,
-          entryPriceE: order.quotePrice,
-          entryPriceL: fillHedgeExpectedPx,
-          entryHedgeExpectedPx: fillHedgeExpectedPx,
-          entryHedgeSlipBps: null,
-          entryGrossFeeUsd: sliceGrossFeeUsd,
-          entryRebateUsd: sliceRebateUsd,
-          entryNetFeeUsd: sliceNetFeeUsd,
-          entryLighterTakerFeeBps: order.lighterTakerFeeBps,
-          hedgePending: true,
-          closingPending: false,
-          closeRetries: 0,
-          entryMicroB: microB,
-          entryLighterMid: lighterMid,
-          markout1sBps: null,
-          markout3sBps: null,
-          markout10sBps: null,
-        });
-        enqueueHedge('open', fillQty, positionId, closeReason);
-      } else if (existingPos.entryOrderId === order.id && existingPos.side === order.side) {
-        existingPos.qty = roundTo(existingPos.qty + fillQty, order.sharedSizeDecimals);
-        existingPos.notionalUsd += sliceNotional;
-        existingPos.entryGrossFeeUsd += sliceGrossFeeUsd;
-        existingPos.entryRebateUsd += sliceRebateUsd;
-        existingPos.entryNetFeeUsd += sliceNetFeeUsd;
-        existingPos.hedgePending = true;
-        enqueueHedge('open', fillQty, existingPos.id, closeReason);
-      } else if (existingPos.side !== order.side) {
-        // 同配对双边开仓单中另一侧在撤单在途被打穿：严禁以 open 挂接到已有反向持仓，改按冲销平仓结清，超额量独立对冲不污染旧仓账本。
-        const offsetQty = Math.min(existingPos.qty, fillQty);
-        if (offsetQty > QTY_EPS) {
-          existingPos.closingPending = true;
-          enqueueHedge('close', offsetQty, existingPos.id, 'opposite_open_fill');
-        }
-        const overflowQty = roundTo(Math.max(0, fillQty - offsetQty), order.sharedSizeDecimals);
-        if (overflowQty > QTY_EPS) {
-          enqueueHedge('close', overflowQty, '', 'opposite_open_overflow');
-        }
-      } else {
-        enqueueHedge('close', fillQty, '', 'duplicate_open_fill');
-      }
+    pendingHedges.set(`${order.id}#${++order.fillSeq}`, hedge);
+    if (order.role === 'open' && !netOnSettlement) {
+      bookOpenSlice(order, hedge, fillQty);
     } else if (existingPos) {
       existingPos.closingPending = true;
-      enqueueHedge('close', fillQty, existingPos.id, closeReason);
     }
 
     if (prevFilled <= QTY_EPS && ctx.binanceSymbol) {
@@ -901,7 +933,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       `${fillTag} ${order.role === 'open' ? '开仓' : '减仓'} ${order.side === 'buy' ? '买' : '卖'} ${qtyTag} @ ${order.quotePrice}（排 ${hedgeDelayMs}ms Lighter 对冲）`,
       fillAt,
     );
-    emitOrder(order);
+    if (isComplete || order.doneAt === null) emitOrder(order);
     stateDirty = true;
   };
 
@@ -957,6 +989,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       if (hedge.retries < 5) {
         hedge.retries++;
         hedge.hedgeExecuteAt = nowMs + 200;
+        stateDirty = true;
         return false;
       }
       // 兜底按当前一档/预期对冲价收敛并记事件，不无限悬挂。
@@ -969,6 +1002,46 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       ? (dirHedge * (fillPx - hedge.expectedHedgePx) / hedge.expectedHedgePx) * 10_000
       : 0;
     const order = ordersById.get(hedge.orderId);
+    let pos = positions.get(hedge.pairKey);
+    // 只有整笔能入账才允许更新订单对冲均价并出队。
+    if (hedge.netOnSettlement) {
+      if (!order) return false;
+    } else if (!pos || pos.id !== hedge.positionId || (hedge.role === 'open') !== (pos.side === hedge.entropySide)
+      || (hedge.role === 'close' && hedge.qty > pos.qty + QTY_EPS)) {
+      return false;
+    }
+    const lighterTakerFeeBps = hedge.lighterTakerFeeBps > 0 || !ctx ? hedge.lighterTakerFeeBps : ctx.lighterTakerFeeBps;
+    const sharedDec = order?.sharedSizeDecimals
+      ?? (ctx ? Math.min(ctx.entropySpec.sizeDecimals ?? 2, ctx.lighterSpec.sizeDecimals ?? 2) : 6);
+    let openQty = hedge.qty;
+    let closed: MakerTradeRecord | undefined;
+    if (pos && pos.side !== hedge.entropySide) {
+      const closeQty = Math.min(pos.qty, hedge.qty);
+      closed = closePositionSlice(
+        pos, closeQty, sharedDec, hedge.fillPriceE, fillPx,
+        hedge.entropyGrossFeeBps, hedge.entropyNetFeeBps, lighterTakerFeeBps, nowMs,
+        hedge.netOnSettlement ? 'opposite_open_fill' : hedge.closeReason ?? 'reduce_alo',
+        hedgeKey,
+      );
+      openQty = roundTo(hedge.qty - closeQty, sharedDec);
+    }
+    if (openQty > QTY_EPS) {
+      if (hedge.netOnSettlement) pos = bookOpenSlice(order!, hedge, openQty);
+      const entry = pos!;
+      const prevHedged = entry.hedgedQty ?? 0;
+      const nextHedged = roundTo(prevHedged + openQty, sharedDec);
+      entry.entryPriceL = (entry.entryPriceL * prevHedged + fillPx * openQty) / nextHedged;
+      entry.entryHedgeExpectedPx = (entry.entryHedgeExpectedPx * prevHedged + hedge.expectedHedgePx * openQty) / nextHedged;
+      entry.entryHedgeSlipBps = ((entry.entryHedgeSlipBps ?? 0) * prevHedged + slipBps * openQty) / nextHedged;
+      entry.hedgedQty = Math.min(entry.qty, nextHedged);
+      const fee = openQty * fillPx * lighterTakerFeeBps / 10_000;
+      entry.entryGrossFeeUsd += fee;
+      entry.entryNetFeeUsd += fee;
+      entry.entryLighterTakerFeeBps = lighterTakerFeeBps;
+      entry.hedgePending = [...pendingHedges].some(([k, h]) =>
+        k !== hedgeKey && h.positionId === entry.id && h.role === 'open' && !h.netOnSettlement);
+      entry.closingPending = hasPendingOffset(entry.pairKey, hedgeKey);
+    }
     if (order) {
       order.hedgedQty = roundTo(order.hedgedQty + hedge.qty, order.sharedSizeDecimals);
       order.hedgedPxSum += fillPx * hedge.qty;
@@ -980,52 +1053,10 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
     } else {
       callbacks.onOrderHedgeBackfill?.(hedge.orderId, { hedgePrice: fillPx, hedgeAt: nowMs, hedgeSlipBps: slipBps });
     }
-
-    const lighterTakerFeeBps = hedge.lighterTakerFeeBps > 0 || !ctx ? hedge.lighterTakerFeeBps : ctx.lighterTakerFeeBps;
-    const lighterNotional = hedge.qty * fillPx;
-    const lighterFeeUsd = lighterNotional * (lighterTakerFeeBps / 10_000);
-    const pos = positions.get(hedge.pairKey);
-    const sharedDec = order?.sharedSizeDecimals
-      ?? (ctx ? Math.min(ctx.entropySpec.sizeDecimals ?? 2, ctx.lighterSpec.sizeDecimals ?? 2) : 6);
-    if (hedge.role === 'open' && pos && pos.id === hedge.positionId && pos.side === hedge.entropySide) {
-      const prevHedged = typeof pos.hedgedQty === 'number' && Number.isFinite(pos.hedgedQty) ? Math.max(0, pos.hedgedQty) : 0;
-      const nextHedged = roundTo(prevHedged + hedge.qty, sharedDec);
-      if (prevHedged <= QTY_EPS) {
-        pos.entryPriceL = fillPx;
-        pos.entryHedgeExpectedPx = hedge.expectedHedgePx;
-        pos.entryHedgeSlipBps = slipBps;
-      } else {
-        pos.entryPriceL = (pos.entryPriceL * prevHedged + fillPx * hedge.qty) / nextHedged;
-        pos.entryHedgeExpectedPx = (pos.entryHedgeExpectedPx * prevHedged + hedge.expectedHedgePx * hedge.qty) / nextHedged;
-        pos.entryHedgeSlipBps = ((pos.entryHedgeSlipBps ?? 0) * prevHedged + slipBps * hedge.qty) / nextHedged;
-      }
-      pos.hedgedQty = Math.min(pos.qty, nextHedged);
-      pos.entryGrossFeeUsd += lighterFeeUsd;
-      pos.entryNetFeeUsd += lighterFeeUsd;
-      pos.entryLighterTakerFeeBps = lighterTakerFeeBps;
-      pos.hedgePending = hasOtherPendingHedge(pos.id, 'open', hedgeKey);
-      stateDirty = true;
-      return true;
-    }
-
-    if (hedge.role === 'close' && pos && pos.id === hedge.positionId) {
-      closePositionSlice(
-        pos,
-        hedge.qty,
-        sharedDec,
-        hedge.fillPriceE,
-        fillPx,
-        hedge.entropyGrossFeeBps,
-        hedge.entropyNetFeeBps,
-        lighterTakerFeeBps,
-        nowMs,
-        hedge.closeReason ?? 'reduce_alo',
-        hedge.orderId,
-        hedgeKey,
-      );
-      return true;
-    }
-
+    // 成交回调会立即持久化，必须已完成反向建仓且不能把本笔重新存进在途队列。
+    pendingHedges.delete(hedgeKey);
+    stateDirty = true;
+    if (closed) callbacks.onTradeClosed?.(closed);
     return true;
   };
 
@@ -1040,7 +1071,6 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
     exitLighterTakerBps: number,
     closedAt: number,
     reason: string,
-    closeOrderId?: string,
     settlingHedgeKey?: string,
   ) => {
     const closeQty = Math.min(pos.qty, closeQtyRaw);
@@ -1093,8 +1123,8 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       pos.notionalUsd = Math.max(0, pos.notionalUsd - sliceNotionalUsd);
       pos.entryGrossFeeUsd = Math.max(0, pos.entryGrossFeeUsd - sliceEntryGrossFee);
       pos.entryRebateUsd = Math.max(0, pos.entryRebateUsd - sliceEntryRebate);
-      pos.entryNetFeeUsd = Math.max(0, pos.entryNetFeeUsd - sliceEntryNetFee);
-      pos.closingPending = hasOtherPendingHedge(pos.id, 'close', settlingHedgeKey);
+      pos.entryNetFeeUsd -= sliceEntryNetFee;
+      pos.closingPending = hasPendingOffset(pos.pairKey, settlingHedgeKey);
     }
 
     rollDay(closedAt);
@@ -1143,12 +1173,6 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
 
     const pendingM = pendingMarkouts.get(pos.entryOrderId);
     if (pendingM && !pendingM.tradeIds.includes(trade.id)) pendingM.tradeIds.push(trade.id);
-    if (closeOrderId) {
-      const closeMo = pendingMarkouts.get(closeOrderId);
-      if (closeMo) closeMo.tradeIds = [];
-    }
-
-    callbacks.onTradeClosed?.(trade);
     pushEvent(
       pos.pairKey,
       `观察盘${isFullClose ? '平仓完成' : `部分平仓 ${closeQty}（余 ${remainQty}）`}（${reason}）：净盈亏 ${netUsd >= 0 ? '+' : ''}$${netUsd.toFixed(3)}（返前 ${netBeforeRebateUsd >= 0 ? '+' : ''}$${netBeforeRebateUsd.toFixed(3)}）`,
@@ -1162,6 +1186,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       pushEvent(null, runtime.halt, closedAt);
     }
     stateDirty = true;
+    return trade;
   };
 
   const closePositionWithLegs = (
@@ -1173,9 +1198,8 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
     exitLighterTakerBps: number,
     closedAt: number,
     reason: string,
-    closeOrderId?: string,
   ) => {
-    closePositionSlice(
+    const trade = closePositionSlice(
       pos,
       pos.qty,
       6,
@@ -1186,8 +1210,8 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       exitLighterTakerBps,
       closedAt,
       reason,
-      closeOrderId,
     );
+    if (trade) callbacks.onTradeClosed?.(trade);
   };
 
   const cancelAllActive = (at: number, reason: string) => {
@@ -1244,7 +1268,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
         return;
       }
       if (!opts?.deferCancelFinish && nowMs >= order.cancelEffectiveAt) {
-        finishCancel(order, order.cancelEffectiveAt);
+        finishCancel(order, order.cancelEffectiveAt, nowMs);
         return;
       }
       return;
@@ -1278,6 +1302,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       side: cand.side,
       hedgeSide: cand.side === 'buy' ? 'sell' : 'buy',
       role: cand.role,
+      ...(cand.role === 'close' ? { reducePositionId: positions.get(ctx.pairKey)?.id } : {}),
       strictness: paper.strictness,
       qty: cand.qty,
       filledQty: 0,
@@ -1335,7 +1360,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
     if (ordersById.size > 500) {
       for (const candidateId of ordersById.keys()) {
         if (ordersById.size <= 500) break;
-        if (!isOrderActive(candidateId) && !pendingMarkouts.has(candidateId) && !hasPendingHedgeForOrder(candidateId)) {
+        if (!recentCancelNotes.has(candidateId) && !isOrderActive(candidateId) && !pendingMarkouts.has(candidateId) && !hasPendingHedgeForOrder(candidateId)) {
           ordersById.delete(candidateId);
         }
       }
@@ -1420,6 +1445,51 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
     }
   };
 
+  const copyOrder = (o: MakerPaperOrder): MakerPaperOrder => ({ ...o, matchedTids: o.matchedTids?.slice() });
+  // 仅持久化在途与短时回填所需数据，不把活跃挂单作为可再次挂出的订单恢复。
+  const recoveryState = () => {
+    const ids = new Set([...recentCancelNotes.keys(), ...pendingMarkouts.keys()]);
+    for (const h of pendingHedges.values()) ids.add(h.orderId);
+    for (const o of activeOrders.values()) {
+      if (o.status === 'pending_cancel' && o.strictness === 'strict') ids.add(o.id);
+    }
+    return {
+      version: 1,
+      orderSeq,
+      tradeSeq,
+      orders: [...ids].map(id => ordersById.get(id)).filter((o): o is MakerPaperOrder => Boolean(o)),
+      hedges: [...pendingHedges],
+      markouts: [...pendingMarkouts],
+      cancelNotes: [...recentCancelNotes],
+      slicedPositionIds: [...slicedPositionIds],
+    };
+  };
+
+  const saved = (initial?.runtime as { pending?: ReturnType<typeof recoveryState> } | null)?.pending;
+  if (saved?.version === 1 && Array.isArray(saved.orders) && Array.isArray(saved.hedges)
+    && Array.isArray(saved.markouts) && Array.isArray(saved.cancelNotes) && Array.isArray(saved.slicedPositionIds)) {
+    const bootAt = now();
+    orderSeq = saved.orderSeq;
+    tradeSeq = saved.tradeSeq;
+    for (const [id, note] of saved.cancelNotes) recentCancelNotes.set(id, note);
+    for (const raw of saved.orders) {
+      const order = copyOrder(raw);
+      ordersById.set(order.id, order);
+      if (order.doneAt === null) {
+        // 与启动时 SQLite 收敛遗留挂单一致。仍可接受撤单前的有效逐笔，回填对冲价不能恢复活动状态。
+        if (order.cancelEffectiveAt !== null) order.cancelEffectiveAt = Math.min(bootAt, order.cancelEffectiveAt);
+        finishCancel(order, order.cancelEffectiveAt ?? bootAt, bootAt, false);
+      }
+    }
+    pruneCancelEvidence(bootAt);
+    for (const [id, mo] of saved.markouts) pendingMarkouts.set(id, { ...mo, tradeIds: [...mo.tradeIds] });
+    for (const id of saved.slicedPositionIds) slicedPositionIds.add(id);
+    // 旧版仅存持仓时使用上面的 #boot 差量。新版本用逐笔顺序、数量和重试时点替换它。
+    pendingHedges.clear();
+    for (const [key, h] of saved.hedges) pendingHedges.set(key, { ...h });
+    for (const pos of positions.values()) pos.closingPending = hasPendingOffset(pos.pairKey);
+  }
+
   const snapshot = () => ({
     config: {
       ...config,
@@ -1433,11 +1503,12 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       cooldownUntil: { ...runtime.cooldownUntil },
       events: runtime.events.map(e => ({ ...e })),
     },
-    activeOrders: [...activeOrders.entries()].map(([k, o]) => [k, { ...o }] as const),
+    activeOrders: [...activeOrders.entries()].map(([k, o]) => [k, copyOrder(o)] as const),
     positions: [...positions.entries()].map(([k, p]) => [k, { ...p }] as const),
     pendingHedges: [...pendingHedges.entries()].map(([k, h]) => [k, { ...h }] as const),
     pendingMarkouts: [...pendingMarkouts.entries()].map(([k, m]) => [k, { ...m, tradeIds: [...m.tradeIds] }] as const),
-    ordersById: [...ordersById.entries()].map(([k, o]) => [k, { ...o }] as const),
+    ordersById: [...ordersById.entries()].map(([k, o]) => [k, copyOrder(o)] as const),
+    recentCancelNotes: [...recentCancelNotes],
     emergencyLastRetryAt: [...emergencyLastRetryAt.entries()],
     slicedPositionIds: [...slicedPositionIds],
     orderSeq,
@@ -1486,6 +1557,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
   return {
     config: (): MakerConfig => config,
     runtime: (): MakerPaperRuntimeState => runtime,
+    persistedRuntime: () => ({ ...runtime, pending: recoveryState() }),
     sessionId: (): string => runtime.sessionId,
     dbStatus: (): { paused: boolean; error: string | null } => ({ paused: dbPaused, error: dbError }),
     setDbProblem(error: string | null): void {
@@ -1505,14 +1577,22 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
     activeOrders: (): MakerPaperOrder[] => [...activeOrders.values()],
     activePositions: (): MakerPosition[] => [...positions.values()],
     pendingHedgeCount: (): number => pendingHedges.size,
+    pendingPairs(): Set<string> {
+      const pairs = new Set([...activeOrders.values()].map(o => o.pairKey));
+      for (const h of pendingHedges.values()) pairs.add(h.pairKey);
+      for (const id of recentCancelNotes.keys()) pairs.add(ordersById.get(id)!.pairKey);
+      return pairs;
+    },
     snapshot,
     restore(snap: ReturnType<typeof snapshot>): void {
       config = snap.config;
       runtime = snap.runtime;
       ordersById.clear();
-      for (const [k, o] of snap.ordersById) ordersById.set(k, { ...o });
+      for (const [k, o] of snap.ordersById) ordersById.set(k, copyOrder(o));
+      recentCancelNotes.clear();
+      for (const [k, note] of snap.recentCancelNotes) recentCancelNotes.set(k, note);
       activeOrders.clear();
-      for (const [k, o] of snap.activeOrders) activeOrders.set(k, ordersById.get(o.id) ?? { ...o });
+      for (const [k, o] of snap.activeOrders) activeOrders.set(k, ordersById.get(o.id) ?? copyOrder(o));
       positions.clear();
       for (const [k, p] of snap.positions) positions.set(k, { ...p });
       pendingHedges.clear();
@@ -1554,29 +1634,37 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
     ): void {
       if (!trades.length) return;
       rollDay(nowMs);
-      for (const order of [...activeOrders.values()]) {
+      pruneCancelEvidence(nowMs);
+      const recent = [...recentCancelNotes.keys()].map(id => ordersById.get(id)!);
+      const candidates: {
+        order: MakerPaperOrder; ctx?: MakerPairMarketContext; priorNote?: string; eps: number;
+        start: number; restingAt: number; matched: boolean;
+      }[] = [];
+      for (const order of [...recent, ...activeOrders.values()]) {
         if (order.entropySymbol !== entropySymbol || order.strictness !== 'strict') continue;
+        const priorNote = recentCancelNotes.get(order.id);
         const ctx = lookupContext(order.pairKey);
         if (order.restingAt === null && nowMs >= order.placeEffectiveAt) {
           advanceOrder(order, ctx, nowMs, { deferCancelFinish: true });
         }
         const slotKey = orderSlotKey(order.pairKey, order.side);
-        if (activeOrders.get(slotKey)?.id !== order.id) continue;
+        if (priorNote === undefined && activeOrders.get(slotKey)?.id !== order.id) continue;
         if (order.restingAt === null || order.restingExchangeMs === null) continue;
 
-        const tick = hyperliquidTickAt(order.quotePrice, order.priceDecimalsE);
-        const eps = tick * 0.25;
-        const wantTakerSide: MakerSide = order.side === 'buy' ? 'sell' : 'buy';
-        const cancelExchangeMs = order.status === 'pending_cancel' && order.cancelEffectiveAt !== null
-          ? order.restingExchangeMs + Math.max(0, order.cancelEffectiveAt - order.restingAt)
-          : null;
-
-        let touchedOrQueueChanged = false;
-        for (const tr of trades) {
-          if (tr.time <= order.restingExchangeMs) continue;
+        candidates.push({
+          order, ctx, priorNote, eps: hyperliquidTickAt(order.quotePrice, order.priceDecimalsE) * 0.25,
+          start: order.restingExchangeMs, restingAt: order.restingAt, matched: false,
+        });
+      }
+      // 同批双向扫单也按行情源的逐笔顺序入账，不能按买卖挂单在 Map 中的先后决定旧仓方向。
+      for (const tr of trades) {
+        for (const candidate of candidates) {
+          const { order, ctx, priorNote, eps, start, restingAt } = candidate;
+          if (tr.takerSide === order.side || order.filledQty >= order.qty - QTY_EPS) continue;
+          if (tr.time <= start) continue;
           if (tr.receivedAt < order.createdAt) continue;
-          if (cancelExchangeMs !== null && tr.time > cancelExchangeMs) continue;
-          if (tr.takerSide !== wantTakerSide) continue;
+          if (order.cancelEffectiveAt !== null && tr.time > start + Math.max(0, order.cancelEffectiveAt - restingAt)) continue;
+          if (order.cancelEffectiveAt !== null && Math.max(nowMs, tr.receivedAt) > order.cancelEffectiveAt + CANCEL_TRADE_GRACE_MS) continue;
 
           const strictlyCrossed = order.side === 'buy'
             ? tr.price < order.quotePrice - eps
@@ -1584,24 +1672,23 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
           const atSamePrice = Math.abs(tr.price - order.quotePrice) <= eps;
           if (!strictlyCrossed && !atSamePrice) continue;
 
-          if (!order.touched) {
-            order.touched = true;
-            touchedOrQueueChanged = true;
+          if (tr.tid !== null) {
+            const tids = order.matchedTids ??= [];
+            if (tids.includes(tr.tid)) continue;
+            tids.push(tr.tid);
+            if (tids.length > MATCHED_TID_LIMIT) tids.shift();
           }
+          if (!candidate.matched && priorNote !== undefined) reviseCancel(order, priorNote);
+          candidate.matched = true;
+          order.touched = true;
 
           let availableSz = 0;
           if (strictlyCrossed) {
-            if (order.queueRemainingSz > 0) {
-              order.queueRemainingSz = 0;
-              touchedOrQueueChanged = true;
-            }
+            order.queueRemainingSz = 0;
             availableSz = tr.size;
           } else {
             const absorb = Math.min(order.queueRemainingSz, tr.size);
-            if (absorb > 0) {
-              order.queueRemainingSz = Math.max(0, order.queueRemainingSz - absorb);
-              touchedOrQueueChanged = true;
-            }
+            order.queueRemainingSz = Math.max(0, order.queueRemainingSz - absorb);
             availableSz = Math.max(0, tr.size - absorb);
           }
 
@@ -1616,17 +1703,17 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
             );
             if (fillQty > QTY_EPS && ctx) {
               order.accumulatedFillableSz = Math.max(0, order.accumulatedFillableSz - fillQty);
-              applyOrderFill(order, fillQty, nowMs, ctx, order.status === 'pending_cancel');
-              if (activeOrders.get(slotKey)?.id !== order.id) break;
+              applyOrderFill(order, fillQty, nowMs, ctx, order.cancelEffectiveAt !== null);
             }
           }
         }
 
-        if (activeOrders.get(slotKey)?.id === order.id) {
-          if (touchedOrQueueChanged) stateDirty = true;
-          if (order.status === 'pending_cancel' && order.cancelEffectiveAt !== null && nowMs >= order.cancelEffectiveAt) {
-            finishCancel(order, order.cancelEffectiveAt);
-          }
+      }
+      for (const { order, matched, priorNote } of candidates) {
+        if (matched) stateDirty = true;
+        if (order.cancelEffectiveAt !== null && nowMs >= order.cancelEffectiveAt && order.filledQty < order.qty - QTY_EPS
+          && (matched || priorNote === undefined)) {
+          finishCancel(order, order.cancelEffectiveAt, nowMs);
         }
       }
     },
@@ -1711,6 +1798,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       pendingHedges.clear();
       pendingMarkouts.clear();
       ordersById.clear();
+      recentCancelNotes.clear();
       emergencyLastRetryAt.clear();
       openQuoteScoreByPair.clear();
       slicedPositionIds.clear();
@@ -1882,7 +1970,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       // 毒流撤单（立即触发，不受 minQuoteLifeMs 节流，仅冷却受影响单侧）+ 改价防抖 + 同标的互斥择优 + 新挂单
       const growthBlocked = config.limits.requireGrowthMode && ctx.entropySpec.growthMode === 'disabled';
       const openNotional = [...positions.values()].reduce((s, p) => s + p.notionalUsd, 0);
-      const canOpenBase = config.on && !runtime.halt && !dbPaused && pairCfg.enabled && !growthBlocked
+      const canOpenBase = config.on && !runtime.halt && !dbPaused && pairCfg.enabled && !growthBlocked && !hasPendingOffset(ctx.pairKey)
         && positions.size < config.limits.maxOpen && openNotional + pairCfg.notionalUsd <= config.limits.maxNotionalUsd;
       const otherSymbolPos = otherPositionForSymbol(ctx.entropySymbol, ctx.pairKey);
       const bestOpenScoreBps = !pos && canOpenBase ? scoreOpenSignal(signal, ctx, adaptiveSnap, nowMs) : null;
@@ -2132,6 +2220,7 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
       onBackfillTrade?: (tradeId: string, patch: { markout1sBps: number | null; markout3sBps: number | null; markout10sBps: number | null }) => void,
     ): void {
       rollDay(nowMs);
+      pruneCancelEvidence(nowMs);
       for (const order of [...activeOrders.values()]) {
         const ctx = lookupContext(order.pairKey);
         if (ctx?.entropyDepth) {
@@ -2139,10 +2228,11 @@ export function createMakerPaperSimulator(callbacks: MakerPaperCallbacks, initia
         }
         advanceOrder(order, ctx, nowMs);
       }
-      for (const [id, hedge] of [...pendingHedges]) {
-        if (nowMs < hedge.hedgeExecuteAt) continue;
-        if (settlePendingHedge(id, hedge, nowMs, lookupContext(hedge.pairKey))) {
-          pendingHedges.delete(id);
+      const waiting = new Set<string>();
+      for (const [id, hedge] of pendingHedges) {
+        if (waiting.has(hedge.pairKey)) continue;
+        if (nowMs < hedge.hedgeExecuteAt || !settlePendingHedge(id, hedge, nowMs, lookupContext(hedge.pairKey))) {
+          waiting.add(hedge.pairKey);
         }
       }
       stepMarkouts(nowMs, lookupContext, onBackfillTrade);

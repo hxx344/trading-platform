@@ -6,7 +6,7 @@ import {
 } from '../src/exdiv-arb/calendar.ts';
 import {
   computeEventPricing, countBinanceFundingSettlements, countHyperliquidFundingSettlements,
-  estimateBookSlippageBp,
+  estimateBookSlippageBp, binanceDividendWindow, countDividendFundingSettlements, openBlockReason,
 } from '../src/exdiv-arb/pricing.ts';
 import type { ExDivEventQuote, ExDivLegQuote } from '../src/exdiv-arb/types.ts';
 
@@ -37,7 +37,7 @@ function makeLegQuote(overrides: Partial<ExDivLegQuote> & { symbol: string; mid:
   };
 }
 
-test('美东夜盘除息切价时刻精确区分 EST（冬令时）与 EDT（夏令时）并跳过周末与休市日', () => {
+test('美东夜盘除息切价时刻精确区分 EST（冬令时）与 EDT（夏令时）并区分旧交易日算法', () => {
   // 冬令时 EST (UTC-5)：2026-12-29 的前一交易日是 2026-12-28，20:00 EST = 2026-12-29T01:00:00Z (09:00 UTC+8)
   const dec29 = computeNyCutoffUtcMs('2026-12-29');
   assert.equal(new Date(dec29).toISOString(), '2026-12-29T01:00:00.000Z');
@@ -122,7 +122,7 @@ test('路径 B（站内双空）与路径 C（HL 空 + BN 多）净收益计算�
   assert.equal(pB.executable, true);
 
   // Path C: URNM (HL xyz:URNM short + BN URNMUSDT long)
-  const urnm = seeds.find(e => e.id === 'seed-c-urnm-2026-12-17')!;
+  const urnm = { ...seeds.find(e => e.id === 'seed-c-urnm-2026-12-17')!, binanceDividendUsd: 1.75 };
   const nowC = urnm.cutoffUtcMs - 2 * 3_600_000;
   const quoteC: ExDivEventQuote = {
     eventId: urnm.id,
@@ -140,8 +140,11 @@ test('路径 B（站内双空）与路径 C（HL 空 + BN 多）净收益计算�
     maxQuoteAgeMs: 25_000,
     exitHoldMinutes: 15,
   });
-  // 毛除息 1.75/48 ≈ 365 bp，基差 (48.12-48)/48 = +25 bp，扣除手续费/滑点后仍大幅为正
-  assert.ok(pC.grossDividendLeg1Bp > 360 && pC.grossDividendLeg1Bp < 370);
+  // 假设币安公告 $1.75，以币安买入名义金额估算，持有两次普通整点，另收一次特殊分红。
+  assert.equal(pC.grossDividendLeg1Bp, Number((1.75 / 48.12 * 10_000).toFixed(2)));
+  assert.equal(pC.binanceFundingSettlements, 2);
+  assert.equal(pC.fundingCostLeg1Bp, 1.8);
+  assert.ok(Math.abs(pC.breakEvenDividendUsd! - (25 + 17 + 8 + 1.8) * 48.12 / 10_000) < 1e-8);
   assert.ok(Math.abs(pC.entryBasisBp - 25) < 0.2);
   assert.ok(pC.warnings.includes('cross_settlement_usdc_usdt'));
   assert.ok(pC.netYieldLeg1Bp > 290);
@@ -263,4 +266,64 @@ test('远期事件按计划建仓窗口估算资金费（避免累加十几天�
   });
   assert.equal(nearPlanned.binanceFundingSettlements, 0);
   assert.equal(nearPlanned.fundingCostLeg1Bp, 0);
+});
+
+test('周一、节后及夏令时均按美东前一自然日 20:00，特殊窗口覆盖普通整点且不重复', () => {
+  const event = buildSeedEvents().find(e => e.leg2.symbol === 'XLEUSDT')!;
+  assert.equal(event.cutoffUtcMs, Date.UTC(2026, 11, 21, 1));
+  assert.equal(computeNyCutoffUtcMs('2026-12-28'), Date.UTC(2026, 11, 28, 1));
+  assert.equal(computeNyCutoffUtcMs('2026-03-09'), Date.UTC(2026, 2, 9, 0));
+  assert.equal(computeNyCutoffUtcMs('2026-11-02'), Date.UTC(2026, 10, 2, 1));
+  for (const exDate of ['2026-12-21', '2026-06-15']) {
+    const cutoffUtcMs = computeNyCutoffUtcMs(exDate);
+    const e = { ...event, exDate, cutoffUtcMs, binanceDividendUsd: 0.45 };
+    const w = binanceDividendWindow(e)!;
+    assert.equal(w.settlement, cutoffUtcMs);
+    assert.equal(w.reduceOnlyFrom, cutoffUtcMs - 1_800_000);
+    assert.equal(w.entryDeadline, w.reduceOnlyFrom - 20_000);
+    assert.equal(openBlockReason(e, w.entryDeadline - 1), null);
+    assert.match(openBlockReason(e, w.entryDeadline)!, /只减仓/);
+    assert.match(openBlockReason({ ...e, cutoffUtcMs: cutoffUtcMs + 86_400_000 }, w.reduceOnlyFrom)!, /只减仓/);
+    assert.equal(countDividendFundingSettlements(w.hourlyFrom - 1, cutoffUtcMs, 8, w), 5);
+    assert.equal(countDividendFundingSettlements(w.hourlyFrom, cutoffUtcMs, 8, w), 4);
+    assert.equal(countDividendFundingSettlements(w.hourlyFrom, cutoffUtcMs - 1, 8, w), 3);
+    assert.equal(countDividendFundingSettlements(cutoffUtcMs, cutoffUtcMs + 8 * 3_600_000, 1, w), 1);
+    assert.equal(countDividendFundingSettlements(w.hourlyFrom - 6 * 3_600_000, cutoffUtcMs + 8 * 3_600_000, 8, w), 7);
+  }
+});
+
+test('资本利得上下限仅作情景，币安金额、标的和豁免分别校验，观察事件不能开仓', () => {
+  const events = buildSeedEvents();
+  const e = events.find(e => e.leg2.symbol === 'EWYUSDT')!;
+  const t = e.cutoffUtcMs - 7_200_000;
+  const options = { nowMs: t, notionalLeg1Usd: 1000, binanceTakerFeeBp: 4, hlTakerFeeBp: 4.5, maxQuoteAgeMs: 1000, exitHoldMinutes: 10 };
+  const q = {
+    eventId: e.id, fetchedAt: t, stale: false, error: null,
+    leg1: makeLegQuote({ symbol: e.leg1.symbol, venue: 'hyperliquid-xyz', mid: 100, receivedAt: t }),
+    leg2: makeLegQuote({ symbol: e.leg2.symbol, mid: 100, receivedAt: t }),
+  };
+  const pending = computeEventPricing(e, q, options);
+  assert.equal(pending.executable, false);
+  assert.equal(pending.grossDividendLeg1Bp, 908);
+  assert.equal(pending.netYieldHighBp! - pending.netYieldLeg1Bp, 202);
+  const input = { name: 'EWY', path: 'C', leg1Symbol: 'EWY', leg2Symbol: 'EWY', hedgeRatio: 1.1, exDate: e.exDate, leg1DividendUsd: 9.08 };
+  for (const invalid of [null, '', true, '1', -1, NaN, Infinity, 1001]) {
+    assert.throws(() => parseEventInput({ ...input, binanceDividendUsd: invalid }), /币安公告/);
+  }
+  assert.throws(() => parseEventInput({ ...input, leg2Symbol: 'EWT' }), /同一标的/);
+  const confirmed = parseEventInput({ ...input, binanceDividendUsd: 0.5 });
+  const result = computeEventPricing(confirmed, q, options);
+  assert.equal(result.grossDividendLeg1Bp, 55);
+  assert.equal(result.netYieldHighBp, undefined);
+  assert.equal(result.executable, true);
+  assert.equal(computeEventPricing({ ...confirmed, binanceDividendUsd: 0 }, q, options).grossDividendLeg1Bp, 0);
+  assert.match(openBlockReason({ ...confirmed, binanceDividendUsd: 0 }, t)!, /为零/);
+  const exempt = parseEventInput({ ...input, binanceDividendUsd: 1 }, t, new Set(['EWYUSDT']));
+  assert.equal(binanceDividendWindow(exempt), undefined);
+  assert.match(openBlockReason(exempt, t)!, /豁免/);
+  for (const symbol of ['TSLLUSDT', 'BITOUSDT']) {
+    const watch = events.find(e => e.leg1.symbol === symbol)!;
+    assert.equal(binanceDividendWindow(watch), undefined);
+    assert.match(openBlockReason(watch, t)!, /仅观察/);
+  }
 });

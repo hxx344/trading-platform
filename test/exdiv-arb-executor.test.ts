@@ -242,7 +242,7 @@ test('豁免名单可在设置中增删，已有事件与实盘自动规则门�
 
 test('实盘双腿编排：豁免未核实门禁、L205 外部冲突、Leg1 部分成交按比例对冲、Leg2 失败转人工保锁与人工解除', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-exdiv-live-'));
-  const nowMs = Date.UTC(2026, 11, 28, 22, 0, 0);
+  const nowMs = Date.UTC(2026, 11, 22, 22, 0, 0);
   const store = openExDivStore(dir, () => nowMs);
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
   const feed = makeFakeFeed(() => nowMs);
@@ -780,7 +780,7 @@ function liveHarness(t: TestContext) {
     await engine.executeClose({ requestId, previewId }, requestId, subject, signal) as { position: ExDivPosition; job: ExDivJob };
   return {
     get engine() { return engine; }, get store() { return store; },
-    remote, placed, api, missing, open, close, credentials, checks, feed,
+    remote, placed, api, missing, open, close, credentials, checks, feed, accounts, hlClient,
     setClock(ms: number) { clock = ms; },
     restart() { store.close(); store = openExDivStore(dataDir, now); engine = start(); },
     arm() {
@@ -973,7 +973,7 @@ test('持仓和在途任务禁止换腿、换方向、换路径、删除和切�
   const open = h.open();
   await entered;
   const editing = () => {
-    for (const patch of [{ leg1Symbol: 'CCCUSDT' }, { path: 'A', leg2OpenSide: 'long' }, { path: 'C', leg1Symbol: 'xyz:CCC' }]) {
+    for (const patch of [{ leg1Symbol: 'CCCUSDT' }, { path: 'A', leg2OpenSide: 'long' }, { path: 'C', leg1Symbol: 'xyz:CCC', leg2Symbol: 'CCCUSDT' }]) {
       assert.throws(() => h.engine.upsertEvent({ ...liveEvent, ...patch }), { code: 'event_has_positions' });
     }
     assert.throws(() => h.engine.deleteEvent(liveEvent.id), { code: 'event_has_positions' });
@@ -1190,4 +1190,111 @@ test('seeded_v2 升级校准仅刷新未手动编辑过的内置种子，保留�
   } finally {
     s2.close();
   }
+});
+
+const crossEvent = {
+  id: 'seed-c-ewy-2026-12-15', name: 'EWY', path: 'C', exDate: '2026-12-15',
+  leg1Symbol: 'xyz:EWY', leg2Symbol: 'EWYUSDT', leg1DividendUsd: 9.08, hedgeRatio: 1,
+};
+
+test('路径 C 待核估算不发提醒、不接受新开，重录币安金额后旧规则暂停新开但按原公告为已有模拟仓结算退出', async t => {
+  const h = liveHarness(t);
+  const eventId = crossEvent.id;
+  const cutoff = h.store.getEvent(eventId)!.cutoffUtcMs;
+  h.setClock(cutoff - 3_600_000);
+  const rule = { eventId, enabled: true, mode: 'shadow', sliceNotionalUsd: 250, maxTotalNotionalUsd: 500, exitAfterCutoffMinutes: 5 };
+  const alertKey = 'opp:' + eventId + ':' + crossEvent.exDate;
+  await h.engine.refreshQuotes(signal);
+  h.engine.evaluateOpportunityAlerts();
+  assert.equal(h.store.wasAlertSentRecently(alertKey, 7_200_000, cutoff), false);
+  await assert.rejects(h.engine.previewOpen({ eventId, mode: 'shadow' }, signal), /币安公告金额待核/);
+  assert.throws(() => h.engine.saveAutoRule(rule, 'watch', 's1'), /币安公告金额待核/);
+  h.engine.upsertEvent({ ...crossEvent, binanceDividendUsd: 1.5 });
+  h.engine.evaluateOpportunityAlerts();
+  assert.equal(h.store.wasAlertSentRecently(alertKey, 7_200_000, cutoff), true);
+  assert.throws(() => h.engine.saveAutoRule({ ...rule, entryLeadMinutes: 30 }, 'short', 's1'), /只减仓/);
+  h.engine.saveAutoRule(rule, 'active', 's1');
+  await h.engine.evaluateAutoRules(signal);
+  const p = h.store.listActivePositions()[0]!;
+  assert.equal(p.shadowDividend?.usd, 1.5);
+  h.engine.upsertEvent({ ...crossEvent, binanceDividendUsd: 2 });
+  await h.engine.evaluateAutoRules(signal);
+  assert.equal(h.store.listActivePositions().length, 1);
+  assert.match(h.store.getAutoRuleByEvent(eventId)!.lastAction!, /重新保存/);
+  h.setClock(cutoff + 5 * 60_000);
+  await h.engine.evaluateAutoRules(signal);
+  const closed = h.store.getPosition(p.id)!;
+  assert.equal(closed.status, 'closed');
+  const trading = (p.leg1EntryPrice - closed.leg1ClosePrice!) * Number(p.leg1Qty)
+    + (closed.leg2ClosePrice! - p.leg2EntryPrice) * Number(p.leg2Qty);
+  assert.equal(closed.realizedPnlUsd, Math.round((trading + 1.5 * Number(p.leg2Qty)) * 100) / 100);
+});
+
+for (const phase of ['受理前', '首腿解析后', '首腿成交后']) {
+  test('路径 C ' + phase + '跨过只减仓缓冲边界，未成交阻断，已成交继续对冲', async t => {
+    const h = liveHarness(t);
+    const e = h.engine.upsertEvent({ ...crossEvent, binanceDividendUsd: 2 });
+    const deadline = e.cutoffUtcMs - 1_820_000;
+    h.setClock(deadline - 1_000);
+    await h.accounts.saveHyperliquidXyz({ address: TEST_USER_ADDR, privateKey: TEST_AGENT_KEY }, signal);
+    const preview = await h.engine.previewOpen({ eventId: e.id, mode: 'live', notionalLeg1Usd: 250 }, signal);
+    let first = 0;
+    const fill = h.hlClient.placeIocOrder;
+    h.hlClient.placeIocOrder = async p => {
+      first++;
+      const result = await fill(p);
+      if (phase === '首腿成交后') h.setClock(deadline + 1);
+      return result;
+    };
+    if (phase === '受理前') h.checks.onRead = () => h.setClock(deadline);
+    if (phase === '首腿解析后') h.feed.resolveHlXyzAsset = async () => {
+      h.setClock(deadline);
+      return { assetId: 110_001, szDecimals: 2 };
+    };
+    const result = h.engine.executeOpen({ requestId: 'open-c', previewId: preview.previewId }, 'open-c', 's1', signal);
+    if (phase === '受理前') {
+      await assert.rejects(result, /只减仓/);
+      assert.equal(h.store.listJobs().length, 0);
+    } else {
+      const { job } = await result as { job: ExDivJob };
+      assert.equal(job.status, phase === '首腿成交后' ? 'completed' : 'failed');
+      if (phase === '首腿解析后') assert.match(job.message ?? '', /只减仓/);
+    }
+    assert.equal(first, phase === '首腿成交后' ? 1 : 0);
+    assert.equal(h.placed.length, first);
+    assert.equal(h.store.listActivePositions().length, first);
+  });
+}
+
+test('seeded_v3 只补新观察项并保留编辑、删除、自定义时间、未平持仓与旧规则依据，重启不复活删除项', async t => {
+  const h = liveHarness(t);
+  const oldCutoff = Date.UTC(2026, 11, 19, 1);
+  const xle = h.store.getEvent('seed-c-xle-2026-12-21')!;
+  const ewy = h.store.getEvent(crossEvent.id)!;
+  h.store.upsertEvent({ ...xle, cutoffUtcMs: oldCutoff, notes: '编辑保留', updatedAt: xle.updatedAt + 1 });
+  h.store.upsertEvent({ ...ewy, leg1: { ...ewy.leg1, dividendUsd: 2.04 }, capitalGainHighUsd: undefined });
+  h.store.deleteEvent('seed-c-ewt-2026-12-15');
+  h.store.deleteEvent('seed-a-tsll-tsla-2026-12-29');
+  h.store.deleteEvent('seed-a-bito-btc-2026-12-23');
+  h.engine.upsertEvent({ ...liveEvent, id: 'custom', exDate: xle.exDate, cutoffUtcMs: oldCutoff + 5000 });
+  h.engine.upsertEvent({ ...liveEvent, id: 'watch', path: 'A', exDate: '2026-12-23', leg1Symbol: 'BITO', leg2Symbol: 'BTC' });
+  h.engine.saveAutoRule({ eventId: xle.id, enabled: false }, 'old-rule', 's1');
+  h.store.db.exec("UPDATE auto_rules SET enabled = 1, json = json_remove(json_set(json, '$.enabled', json('true')), '$.entryTerms')");
+  const open = await h.open();
+  h.store.upsertEvent({ ...h.store.getEvent(liveEvent.id)!, exDate: xle.exDate, cutoffUtcMs: oldCutoff });
+  h.store.db.exec("DELETE FROM meta WHERE key = 'seeded_v3'");
+  h.restart();
+  assert.equal(h.store.getEvent(xle.id)!.cutoffUtcMs, Date.UTC(2026, 11, 21, 1));
+  assert.equal(h.store.getEvent(xle.id)!.notes, '编辑保留');
+  assert.equal(h.store.getEvent(ewy.id)!.capitalGainHighUsd, 11.1);
+  assert.equal(h.store.getEvent('seed-c-ewt-2026-12-15'), null);
+  assert.equal(h.store.getEvent('custom')!.cutoffUtcMs, oldCutoff + 5000);
+  assert.equal(h.store.getEvent(liveEvent.id)!.cutoffUtcMs, oldCutoff);
+  assert.equal(h.store.getPosition(open.id)!.status, 'open');
+  assert.equal(h.engine.stateView().events.find(r => r.event.id === xle.id)!.autoEntryNeedsReview, true);
+  assert.equal(h.store.listEvents().filter(e => e.leg1.symbol === 'BITOUSDT').length, 1);
+  assert.equal(h.store.getEvent('seed-a-tsll-tsla-2026-12-29')!.leg1.dividendUsd, 0);
+  h.store.deleteEvent('seed-a-tsll-tsla-2026-12-29');
+  h.restart();
+  assert.equal(h.store.getEvent('seed-a-tsll-tsla-2026-12-29'), null);
 });

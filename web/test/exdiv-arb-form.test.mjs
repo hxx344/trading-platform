@@ -146,3 +146,26 @@ test('资金费按持仓方向标明收或付', () => {
   assert.equal(formatFundingNet(-6.6), '资金费收 6.6');
   assert.equal(formatFundingNet(0), '资金费 0');
 });
+
+test('路径 C 待核留空、公告为零及正数分别保存，不能错配标的或把金额带到其他路径', () => {
+  const draft = { ...defaultEventDraft('C'), name: 'EWY', exDate: '2026-12-15', leg1Symbol: 'xyz:EWY', leg2Symbol: 'EWY', leg1DividendUsd: '0' };
+  for (const value of ['', '0', '2.1234']) {
+    const result = validateEventDraft({ ...draft, binanceDividendUsd: value });
+    assert.equal(result.ok, true);
+    assert.equal(result.payload.binanceDividendUsd, value === '' ? undefined : Number(value));
+  }
+  assert.equal(validateEventDraft({ ...draft, leg2Symbol: 'EWT' }).ok, false);
+  assert.equal(validateEventDraft({ ...draft, binanceDividendUsd: '-1' }).ok, false);
+  const a = validateEventDraft({ ...draft, path: 'A', leg1Symbol: 'TSLL', leg2Symbol: 'TSLA', binanceDividendUsd: '1' });
+  assert.equal(a.ok, true);
+  assert.equal(a.payload.binanceDividendUsd, undefined);
+  assert.equal(validateEventDraft({ ...draft, path: 'B', leg1Symbol: 'TQQQ' }).ok, false);
+});
+
+test('按收益排序时可开机会优先，按时间排序仍展示最近的待核事件', () => {
+  const row = (executable, netYieldLeg1Bp, msToCutoff) => ({ event: { enabled: true }, pricing: { executable, netYieldLeg1Bp, msToCutoff } });
+  const watch = row(false, 400, 1);
+  const ready = row(true, 50, 2);
+  assert.equal(filterAndSortEvents([watch, ready], 'ALL', true, 'yield')[0], ready);
+  assert.equal(filterAndSortEvents([ready, watch], 'ALL', true, 'time')[0], watch);
+});

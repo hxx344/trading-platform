@@ -99,11 +99,12 @@ export function nyLocalToUtcMs(ymd: string, hour: number, minute = 0): number {
 
 /**
  * 计算除息事件对应的美股夜盘切价时刻（UTC 毫秒）：
- * 前一美股交易日 20:00 America/New_York（夏令时 EDT 为次日 00:00 UTC / 08:00 UTC+8；
+ * 前一自然日 20:00 America/New_York（夏令时 EDT 为次日 00:00 UTC / 08:00 UTC+8；
  * 冬令时 EST 为次日 01:00 UTC / 09:00 UTC+8）。
  */
 export function computeNyCutoffUtcMs(exDate: string): number {
-  const prevDay = previousNyseTradingDay(exDate);
+  const { year, month, day } = parseYmd(exDate);
+  const prevDay = formatUtcYmd(Date.UTC(year, month - 1, day - 1));
   return nyLocalToUtcMs(prevDay, 20, 0);
 }
 
@@ -122,7 +123,7 @@ export function inferExemptionStatus(
   leg2Symbol: string,
   exempt: ReadonlySet<string> = BINANCE_VERIFIED_EXEMPT_ETFS,
 ): ExemptionStatus {
-  if (path === 'C') return 'not_applicable';
+  if (path === 'C') return exempt.has(leg2Symbol) ? 'verified' : 'not_applicable';
   if (path === 'A') {
     return exempt.has(leg1Symbol) ? 'verified' : 'unverified';
   }
@@ -158,6 +159,13 @@ export function normalizeExemptSymbols(raw: unknown): string[] {
 export function applyExemption(event: ExDivEvent, exempt: ReadonlySet<string>): ExDivEvent {
   const exemptionStatus = inferExemptionStatus(event.path, event.leg1.symbol, event.leg2.symbol, exempt);
   return exemptionStatus === event.exemptionStatus ? event : { ...event, exemptionStatus };
+}
+
+/** 自动规则只绑定影响开仓的事件参数，备注和发行方文案不影响退出与开仓。 */
+export function autoEntryTerms(event: ExDivEvent): string {
+  const { path, exDate, cutoffUtcMs, leg1, leg2, binanceDividendUsd } = event;
+  const leg = (l: typeof leg1) => [l.venue, l.symbol, l.openSide, l.notionalRatio, l.dividendUsd];
+  return JSON.stringify([path, exDate, cutoffUtcMs, leg(leg1), leg(leg2), binanceDividendUsd]);
 }
 
 export function normalizeVenueSymbol(venue: ExDivVenue, raw: string, label: string): string {
@@ -204,15 +212,24 @@ export function parseEventInput(
     throw new ContractError(400, 'same_symbol', '同一交易所双腿合约不能相同');
   }
 
-  const leg1DividendUsd = Number(body.leg1DividendUsd);
+  if (path === 'C' && leg1Symbol.slice(4) + 'USDT' !== leg2Symbol) {
+    throw new ContractError(400, 'symbol_mismatch', '路径 C 的 xyz 与币安合约须为同一标的');
+  }
+  const binanceDividendUsd = body.binanceDividendUsd;
+  if (binanceDividendUsd !== undefined && (path !== 'C' || !Number.isFinite(binanceDividendUsd)
+    || binanceDividendUsd < 0 || binanceDividendUsd > 1000)) {
+    throw new ContractError(400, 'invalid_dividend', '币安公告每股金额须为 0–1000 USD 的数字，仅适用于路径 C');
+  }
+
+  const leg1DividendUsd = body.leg1DividendUsd;
   const leg2DividendUsd = body.leg2DividendUsd === undefined ? 0 : Number(body.leg2DividendUsd);
-  if (!Number.isFinite(leg1DividendUsd) || leg1DividendUsd < 0 || leg1DividendUsd > 1000) {
+  if (typeof leg1DividendUsd !== 'number' || !Number.isFinite(leg1DividendUsd) || leg1DividendUsd < 0 || leg1DividendUsd > 1000) {
     throw new ContractError(400, 'invalid_dividend', 'Leg 1 预计每股分红无效');
   }
   if (!Number.isFinite(leg2DividendUsd) || leg2DividendUsd < 0 || leg2DividendUsd > 1000) {
     throw new ContractError(400, 'invalid_dividend', 'Leg 2 预计每股分红无效');
   }
-  if (leg1DividendUsd === 0 && leg2DividendUsd === 0) {
+  if (path === 'B' && leg1DividendUsd === 0 && leg2DividendUsd === 0) {
     throw new ContractError(400, 'invalid_dividend', '至少一条腿的预计分红金额须大于 0');
   }
 
@@ -228,13 +245,12 @@ export function parseEventInput(
     ? body.cutoffUtcMs
     : computeNyCutoffUtcMs(exDate);
 
-  const inferred = inferExemptionStatus(path, leg1Symbol, leg2Symbol, exempt);
-  // 禁止将不在豁免名单的 A/B 合约伪造为 verified
-  const exemptionStatus: ExemptionStatus = path === 'C'
-    ? 'not_applicable'
-    : inferred === 'verified'
-      ? 'verified'
-      : 'unverified';
+  const exemptionStatus = inferExemptionStatus(path, leg1Symbol, leg2Symbol, exempt);
+  // 只将相应日期、标的和原始下限组合识别为发行方区间，避免编辑后沿用旧上限。
+  const capitalGainHighUsd = path === 'C' && exDate === '2026-12-15'
+    ? leg2Symbol === 'EWYUSDT' && leg1DividendUsd === 9.08 ? 11.10
+      : leg2Symbol === 'EWTUSDT' && leg1DividendUsd === 4.66 ? 5.70 : undefined
+    : undefined;
 
   const id = typeof body.id === 'string' && /^[a-z0-9][a-z0-9_-]{1,63}$/.test(body.id.trim())
     ? body.id.trim()
@@ -260,6 +276,8 @@ export function parseEventInput(
     issuer,
     exDate,
     cutoffUtcMs,
+    ...(binanceDividendUsd !== undefined ? { binanceDividendUsd } : {}),
+    ...(capitalGainHighUsd !== undefined ? { capitalGainHighUsd } : {}),
     leg1: {
       venue: leg1Venue,
       symbol: leg1Symbol,
@@ -364,14 +382,14 @@ export function buildSeedEvents(nowMs: number = Date.now()): ExDivEvent[] {
     make({
       id: 'seed-c-urnm-2026-12-17',
       path: 'C',
-      name: 'URNM 跨所除息（HL 空 + BN 多，年度高息）',
+      name: 'URNM 跨所除息（HL 空 + BN 多，铀矿 ETF）',
       issuer: 'Sprott 年度分红',
       exDate: '2026-12-17',
       leg1Symbol: 'xyz:URNM',
-      leg1DividendUsd: 1.75,
+      leg1DividendUsd: 0,
       leg2Symbol: 'URNMUSDT',
       hedgeRatio: 1,
-      notes: 'Sprott 铀矿 ETF 年度一次性派息（2025-12 实派 $1.7432，12/16 宣布）；HL xyz:URNM 深度很薄；Binance 1x ETF 触发特殊分红资金费由多头收取，HL xyz: 无一次性分红扣款。注意 HL USDC 与 BN USDT 跨保证金风险。',
+      notes: 'Sprott 2026-10-31 年末估算中，普通股息、短期和长期资本利得均为 $0。待正式公告及币安核对。HL 深度较薄。',
     }),
     make({
       id: 'seed-c-ewz-2026-12-15',
@@ -392,10 +410,10 @@ export function buildSeedEvents(nowMs: number = Date.now()): ExDivEvent[] {
       issuer: 'iShares 年度分红',
       exDate: '2026-12-15',
       leg1Symbol: 'xyz:EWY',
-      leg1DividendUsd: 2.04,
+      leg1DividendUsd: 9.08,
       leg2Symbol: 'EWYUSDT',
       hedgeRatio: 1,
-      notes: 'iShares 韩国 ETF 年度分红（2025-12 实派 $2.0371）；流动性最佳的跨所标的之一（HL OI 与 BN 成交额均较充裕）。',
+      notes: 'iShares 2026-11-10 预计每股资本利得 $9.08–11.10，不含普通股息。币安特殊资金费另按币安公告核对。',
     }),
     make({
       id: 'seed-c-ewj-2026-12-15',
@@ -416,10 +434,10 @@ export function buildSeedEvents(nowMs: number = Date.now()): ExDivEvent[] {
       issuer: 'iShares 年度分红',
       exDate: '2026-12-15',
       leg1Symbol: 'xyz:EWT',
-      leg1DividendUsd: 2.82,
+      leg1DividendUsd: 4.66,
       leg2Symbol: 'EWTUSDT',
       hedgeRatio: 1,
-      notes: 'iShares 台湾 ETF 年度分红（2025-12 实派 $2.8161），公告后请更新。',
+      notes: 'iShares 2026-11-10 预计每股资本利得 $4.66–5.70，不含普通股息。币安特殊资金费另按币安公告核对。',
     }),
     make({
       id: 'seed-c-xle-2026-12-21',
@@ -434,6 +452,30 @@ export function buildSeedEvents(nowMs: number = Date.now()): ExDivEvent[] {
       notes: 'SPDR 能源板块 ETF 季度分红（2026-09 约 $0.38），需核对双边手续费与基差后是否达门槛。',
     }),
     // Path A — 豁免杠杆 ETF 做空 + 正股永续 1:k 对冲
+    make({
+      id: 'seed-a-tsll-tsla-2026-12-29',
+      path: 'A',
+      name: 'TSLL 做空 + TSLA 做多（特斯拉 2x）',
+      issuer: 'Direxion 季度分红',
+      exDate: '2026-12-29',
+      leg1Symbol: 'TSLLUSDT',
+      leg1DividendUsd: 0,
+      leg2Symbol: 'TSLAUSDT',
+      hedgeRatio: 2,
+      notes: 'Direxion 2026 Q3 实派 $0.07077，仅作历史参考。待核对本期公告后填写每股分红。',
+    }),
+    make({
+      id: 'seed-a-bito-btc-2026-12-23',
+      path: 'A',
+      name: 'BITO 做空 + BTC 做多（比特币期货 ETF）',
+      issuer: 'ProShares 年末分配窗口',
+      exDate: '2026-12-23',
+      leg1Symbol: 'BITOUSDT',
+      leg1DividendUsd: 0,
+      leg2Symbol: 'BTCUSDT',
+      hedgeRatio: 1,
+      notes: '12/23 为 ProShares 年末第二个分配窗口，12/01 实派 $0.031943。需核对本期是否分配及期货跟踪偏差。',
+    }),
     make({
       id: 'seed-a-tza-iwm-2026-12-29',
       path: 'A',

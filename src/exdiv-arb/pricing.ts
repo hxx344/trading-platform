@@ -1,5 +1,5 @@
 // 除息套利净收益定价引擎（纯函数，覆盖路径 A / B / C；docs/exdiv-arb.md）。
-import { isNyStandardTime } from './calendar.ts';
+import { computeNyCutoffUtcMs, isNyStandardTime } from './calendar.ts';
 import type {
   DepthLevel, ExDivEvent, ExDivEventQuote, ExDivLegQuote, ExDivPricing,
   ExDivSide, ExDivWarningCode,
@@ -34,6 +34,43 @@ export function countBinanceFundingSettlements(fromMs: number, toMs: number, int
   const firstAfter = Math.floor(fromMs / stepMs) * stepMs + stepMs;
   if (firstAfter > toMs) return 0;
   return Math.floor((toMs - firstAfter) / stepMs) + 1;
+}
+
+type BinanceWindow = NonNullable<ExDivPricing['binanceWindow']>;
+
+/** 美股特殊分红另行结算。首腿截止提前 20 秒，为成交核对、币安对冲留出时间。 */
+export function binanceDividendWindow(event: ExDivEvent): BinanceWindow | undefined {
+  if (event.path !== 'C' || event.exemptionStatus === 'verified') return undefined;
+  const settlement = computeNyCutoffUtcMs(event.exDate);
+  const reduceOnlyFrom = settlement - 30 * 60_000;
+  return {
+    settlement, hourlyFrom: settlement - 4 * HOUR_MS, reduceOnlyFrom,
+    entryDeadline: Math.min(event.cutoffUtcMs, reduceOnlyFrom - 20_000),
+  };
+}
+
+export function openBlockReason(event: ExDivEvent, at: number, window = binanceDividendWindow(event)): string | null {
+  if (at >= event.cutoffUtcMs) return '已到美股夜盘除息切价时刻';
+  if (event.path === 'C') {
+    if (!window) return '币安合约在豁免名单内，无特殊分红资金费';
+    if (event.leg1.symbol.slice(4) + 'USDT' !== event.leg2.symbol) return '路径 C 双腿标的不一致';
+    if (at >= window.entryDeadline) return '已过开仓截止，币安只减仓前预留 20 秒对冲';
+    if (event.binanceDividendUsd === undefined) return '币安公告金额待核，仅观察';
+    if (!(event.binanceDividendUsd > 0)) return '币安公告金额为零，仅观察';
+  }
+  if (event.path === 'A' && !(event.leg1.dividendUsd > 0)) return '本期分红待核，仅观察';
+  return null;
+}
+
+/** 用 16–20 ET 的五个整点替换同一窗口的常规结算，左右均按 (from, to] 计数。 */
+export function countDividendFundingSettlements(from: number, to: number, interval: number, window: BinanceWindow): number {
+  const { hourlyFrom, settlement } = window;
+  const before = hourlyFrom - 1;
+  // 调频期间交易所返回 1h，20:01 ET 后按常规 8h 估算，不能把 1h 延续到次日。
+  const normal = interval === 1 && from >= hourlyFrom - 30 * 60_000 && from < settlement + 60_000 ? 8 : interval;
+  return countBinanceFundingSettlements(from, Math.min(to, before), normal)
+    + countBinanceFundingSettlements(Math.max(from, before), Math.min(to, settlement), 1)
+    + countBinanceFundingSettlements(Math.max(from, settlement), to, normal);
 }
 
 /** 统计 (fromMs, toMs] 区间内 Hyperliquid 每小时整点资金费结算次数。 */
@@ -117,9 +154,12 @@ export function computeEventPricing(
   if (event.path === 'C') {
     warnings.push('cross_settlement_usdc_usdt');
   }
-  if (msToCutoff < 0) {
-    warnings.push('past_cutoff');
-    blockReasons.push('已过美股夜盘除息切价时刻');
+  if (msToCutoff <= 0) warnings.push('past_cutoff');
+  const binanceWindow = binanceDividendWindow(event);
+  const reason = openBlockReason(event, nowMs, binanceWindow);
+  if (reason) blockReasons.push(reason);
+  if (binanceWindow && event.cutoffUtcMs + exitHoldMinutes * 60_000 < binanceWindow.settlement) {
+    blockReasons.push('计划平仓早于币安特殊分红结算，请核对自定义切价');
   }
 
   // 冬令时 EST（20:00 ET = 09:00 UTC+8）时，Binance 08:00 UTC+8 资金费结算在切价前 1 小时触发
@@ -127,11 +167,15 @@ export function computeEventPricing(
     warnings.push('winter_est_funding_trap');
   }
 
-  if (!quote || !quote.leg1 || !quote.leg2 || quote.error) {
+  if (!quote || !quote.leg1 || !quote.leg2 || quote.error
+    || quote.leg1.symbol !== event.leg1.symbol || quote.leg1.venue !== event.leg1.venue
+    || quote.leg2.symbol !== event.leg2.symbol || quote.leg2.venue !== event.leg2.venue) {
     warnings.push('quote_missing');
     blockReasons.push(quote?.error ? `行情不可用：${quote.error}` : '缺少双腿实时行情');
     return {
       eventId: event.id,
+      binanceWindow,
+      entryBlock: reason,
       notionalLeg1Usd,
       notionalLeg2Usd,
       totalNotionalUsd,
@@ -166,12 +210,15 @@ export function computeEventPricing(
   // 1. 毛除息收益（按 Leg 1 名义 bp）
   // Path A: 做空豁免杠杆 ETF，获得 D1/P1
   // Path B: 双空，获得 D1/P1 + ratio * (D2/P2)
-  // Path C: HL 做空不扣分红 + BN 做多收特殊分红，获得 D1/P_bn（或 D1/P_leg1）
+  // Path C: 特殊费率 -D/M 乘以多仓标记名义额，现金流为 D×币安持仓数量。未录入时仅供情景测算。
   const leg1Price = leg1Q.mid > 0 ? leg1Q.mid : leg1Q.markPrice;
   const leg2Price = leg2Q.mid > 0 ? leg2Q.mid : leg2Q.markPrice;
   const div1Rate = leg1Price > 0 ? event.leg1.dividendUsd / leg1Price : 0;
   const div2Rate = event.path === 'B' && leg2Price > 0 ? event.leg2.dividendUsd / leg2Price : 0;
-  const grossDividendLeg1Bp = (div1Rate + ratio * div2Rate) * 10_000;
+  const bnBpPerDollar = binanceWindow && leg2Price > 0 ? ratio * 10_000 / leg2Price : 0;
+  const grossDividendLeg1Bp = event.path === 'C'
+    ? (event.binanceDividendUsd ?? event.leg1.dividendUsd) * bnBpPerDollar
+    : (div1Rate + ratio * div2Rate) * 10_000;
   const grossDividendTotalBp = grossDividendLeg1Bp / (1 + ratio);
 
   // 2. 建仓基差成本（仅 Path C 显式存在跨所同标的价差：买 BN ask 相对卖 HL bid 的溢价）
@@ -207,9 +254,9 @@ export function computeEventPricing(
   const bnSettle1 = event.leg1.venue === 'binance'
     ? countBinanceFundingSettlements(fundingStartMs, holdEndMs, leg1Q.fundingIntervalHours || 8)
     : 0;
-  const bnSettle2 = event.leg2.venue === 'binance'
-    ? countBinanceFundingSettlements(fundingStartMs, holdEndMs, leg2Q.fundingIntervalHours || 8)
-    : 0;
+  const bnSettle2 = binanceWindow
+    ? countDividendFundingSettlements(fundingStartMs, holdEndMs, leg2Q.fundingIntervalHours || 8, binanceWindow)
+    : countBinanceFundingSettlements(fundingStartMs, holdEndMs, leg2Q.fundingIntervalHours || 8);
   const hlSettle1 = event.leg1.venue === 'hyperliquid-xyz'
     ? countHyperliquidFundingSettlements(fundingStartMs, holdEndMs)
     : 0;
@@ -222,7 +269,11 @@ export function computeEventPricing(
   const leg2FundingRateCost = legFundingCostRate(event.leg2.openSide, leg2Q.fundingRate, bnSettle2);
   const fundingCostLeg1Bp = (leg1FundingRateCost + ratio * leg2FundingRateCost) * 10_000;
 
-  const netYieldLeg1Bp = grossDividendLeg1Bp - entryBasisBp - feeCostLeg1Bp - slippageCostLeg1Bp - fundingCostLeg1Bp;
+  const totalCostBp = entryBasisBp + feeCostLeg1Bp + slippageCostLeg1Bp + fundingCostLeg1Bp;
+  const netYieldLeg1Bp = grossDividendLeg1Bp - totalCostBp;
+  const breakEvenDividendUsd = bnBpPerDollar > 0 ? Math.max(0, totalCostBp / bnBpPerDollar) : undefined;
+  const netYieldHighBp = bnBpPerDollar > 0 && event.binanceDividendUsd === undefined && event.capitalGainHighUsd !== undefined
+    ? round2(event.capitalGainHighUsd * bnBpPerDollar - totalCostBp) : undefined;
   const netYieldTotalBp = netYieldLeg1Bp / (1 + ratio);
   const expectedPnlUsd = (notionalLeg1Usd * netYieldLeg1Bp) / 10_000;
 
@@ -232,6 +283,10 @@ export function computeEventPricing(
 
   return {
     eventId: event.id,
+    binanceWindow,
+    entryBlock: reason,
+    breakEvenDividendUsd,
+    netYieldHighBp,
     notionalLeg1Usd: round2(notionalLeg1Usd),
     notionalLeg2Usd,
     totalNotionalUsd,

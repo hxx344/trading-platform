@@ -1260,6 +1260,14 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
 .exdiv-danger-check{color:var(--warning);font-weight:500}
 .exdiv-table-wrap{width:100%;max-width:100%;min-width:0;overflow-x:auto}
 .exdiv-table{width:100%;border-collapse:collapse}
+.exdiv-dividend-note{padding:8px 12px;line-height:1.6}
+table.exdiv-opportunities{table-layout:fixed;min-width:1120px}
+.exdiv-opportunities th:nth-child(1){width:22%}
+.exdiv-opportunities th:nth-child(2){width:15%}
+.exdiv-opportunities th:nth-child(3){width:19%}
+.exdiv-opportunities th:nth-child(4){width:16%}
+.exdiv-opportunities th:nth-child(5){width:16%}
+.exdiv-opportunities td{overflow-wrap:anywhere}
 .exdiv-row-muted{opacity:.65}
 .exdiv-cell-title{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:3px}
 .exdiv-path-tag{display:inline-flex;align-items:center;padding:1px 6px;border-radius:4px;font-size:.7rem;font-weight:600;white-space:nowrap}

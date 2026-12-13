@@ -2,7 +2,10 @@
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import type { TradeRequestRejectionCode } from '../trade-request.ts';
-import { applyExemption, BINANCE_VERIFIED_EXEMPT_ETFS, buildSeedEvents } from './calendar.ts';
+import {
+  applyExemption, autoEntryTerms, BINANCE_VERIFIED_EXEMPT_ETFS, buildSeedEvents,
+  computeNyCutoffUtcMs, nyLocalToUtcMs, previousNyseTradingDay,
+} from './calendar.ts';
 import type {
   ExDivAutoRule, ExDivEvent, ExDivJob, ExDivJobLeg, ExDivPosition, ExDivSettings, ExDivVenue,
 } from './types.ts';
@@ -75,6 +78,58 @@ export interface ExDivStore {
   wasAlertSentRecently(key: string, cooldownMs: number, nowMs: number): boolean;
   markAlertSent(key: string, nowMs: number): void;
   close(): void;
+}
+
+function seedEvents(db: DatabaseSync, now: () => number): void {
+  const has = db.prepare('SELECT 1 FROM meta WHERE key = ?');
+  const versions = ['seeded_v1', 'seeded_v2', 'seeded_v3'];
+  if (versions.every(v => has.get(v))) return;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const fresh = !has.get('seeded_v1');
+    const upgradeV3 = !has.get('seeded_v3');
+    const seedTs = now();
+    const seeds = buildSeedEvents(seedTs);
+    const rows = db.prepare('SELECT json FROM events').all() as { json: string }[];
+    const events = rows.map(row => JSON.parse(row.json) as ExDivEvent);
+    const protectedIds = new Set(db.prepare(`
+      SELECT event_id FROM positions WHERE status IN ('open', 'closing', 'attention')
+      UNION SELECT event_id FROM jobs WHERE status IN ('pending', 'running', 'attention')
+    `).all().map(row => row.event_id));
+    const insert = db.prepare(`
+      INSERT OR IGNORE INTO events (id, path, ex_date, cutoff_utc_ms, enabled, builtin, json, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const update = db.prepare(`
+      UPDATE events SET path = ?, ex_date = ?, cutoff_utc_ms = ?, enabled = ?, json = ?, updated_at = ? WHERE id = ?
+    `);
+    const added = new Set(['seed-a-tsll-tsla-2026-12-29', 'seed-a-bito-btc-2026-12-23']);
+    for (const seed of seeds) {
+      if (!fresh && (!upgradeV3 || !added.has(seed.id))) continue;
+      if (events.some(e => e.path === seed.path && e.exDate === seed.exDate
+        && e.leg1.symbol === seed.leg1.symbol && e.leg2.symbol === seed.leg2.symbol)) continue;
+      insert.run(seed.id, seed.path, seed.exDate, seed.cutoffUtcMs, seed.enabled ? 1 : 0, 1, JSON.stringify(seed), seed.updatedAt);
+    }
+    const bindRule = db.prepare("UPDATE auto_rules SET json = json_set(json, '$.entryTerms', ?) WHERE event_id = ? AND json_extract(json, '$.entryTerms') IS NULL");
+    for (const existing of events) {
+      // 先绑定旧条件，校准后条件变化的规则只保留退出能力，需重存方可新开。
+      if (upgradeV3) bindRule.run(autoEntryTerms(existing), existing.id);
+      if (protectedIds.has(existing.id)) continue;
+      const seed = existing.builtin && existing.updatedAt === existing.createdAt
+        ? seeds.find(s => s.id === existing.id) : undefined;
+      const wasDefault = existing.cutoffUtcMs === nyLocalToUtcMs(previousNyseTradingDay(existing.exDate), 20);
+      const cutoffUtcMs = upgradeV3 && wasDefault ? computeNyCutoffUtcMs(existing.exDate) : existing.cutoffUtcMs;
+      if (!seed && cutoffUtcMs === existing.cutoffUtcMs) continue;
+      const e = { ...(seed ?? existing), cutoffUtcMs, createdAt: existing.createdAt, updatedAt: existing.updatedAt };
+      update.run(e.path, e.exDate, e.cutoffUtcMs, e.enabled ? 1 : 0, JSON.stringify(e), e.updatedAt, e.id);
+    }
+    const mark = db.prepare('INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)');
+    for (const v of versions) mark.run(v, String(seedTs));
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
 }
 
 export function openExDivStore(dataDir: string, now: () => number = Date.now): ExDivStore {
@@ -181,69 +236,7 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
         def.updatedAt,
       );
     }
-    const seeded = db.prepare('SELECT value FROM meta WHERE key = ?').get('seeded_v1') as { value: string } | undefined;
-    if (!seeded) {
-      const insertEvent = db.prepare(`
-        INSERT OR IGNORE INTO events (id, path, ex_date, cutoff_utc_ms, enabled, builtin, json, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `);
-      db.exec('BEGIN IMMEDIATE');
-      try {
-        const seedTs = now();
-        for (const evt of buildSeedEvents(seedTs)) {
-          insertEvent.run(
-            evt.id, evt.path, evt.exDate, evt.cutoffUtcMs,
-            evt.enabled ? 1 : 0, evt.builtin ? 1 : 0, JSON.stringify(evt), evt.updatedAt,
-          );
-        }
-        db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run('seeded_v1', String(seedTs));
-        db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run('seeded_v2', String(seedTs));
-        db.exec('COMMIT');
-      } catch (err) {
-        db.exec('ROLLBACK');
-        throw err;
-      }
-    } else {
-      // 对已有旧库做一次性幂等种子校准：仅刷新用户未手动编辑过的内置种子（createdAt === updatedAt）
-      const seededV2 = db.prepare('SELECT value FROM meta WHERE key = ?').get('seeded_v2') as { value: string } | undefined;
-      if (!seededV2) {
-        const readRow = db.prepare('SELECT json FROM events WHERE id = ? AND builtin = 1');
-        const updateRow = db.prepare(`
-          UPDATE events
-          SET path = ?, ex_date = ?, cutoff_utc_ms = ?, enabled = ?, json = ?, updated_at = ?
-          WHERE id = ? AND builtin = 1
-        `);
-        db.exec('BEGIN IMMEDIATE');
-        try {
-          const seedTs = now();
-          for (const seed of buildSeedEvents(seedTs)) {
-            const row = readRow.get(seed.id) as { json: string } | undefined;
-            if (!row) continue;
-            const existing = JSON.parse(row.json) as ExDivEvent;
-            if (existing.updatedAt !== existing.createdAt) continue;
-            const refreshed: ExDivEvent = {
-              ...seed,
-              createdAt: existing.createdAt,
-              updatedAt: existing.createdAt,
-            };
-            updateRow.run(
-              refreshed.path,
-              refreshed.exDate,
-              refreshed.cutoffUtcMs,
-              refreshed.enabled ? 1 : 0,
-              JSON.stringify(refreshed),
-              refreshed.updatedAt,
-              refreshed.id,
-            );
-          }
-          db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run('seeded_v2', String(seedTs));
-          db.exec('COMMIT');
-        } catch (err) {
-          db.exec('ROLLBACK');
-          throw err;
-        }
-      }
-    }
+    seedEvents(db, now);
   } catch (err) {
     try { db.close(); } catch { /* ignore */ }
     throw err;

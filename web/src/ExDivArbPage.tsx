@@ -25,6 +25,40 @@ import { useLiveResource } from './use-live-resource.ts';
 
 const REFRESH_MS = 5_000;
 
+function dividendLabel(event: ExDivEvent): string {
+  if (event.path === 'A' && !event.leg1.dividendUsd) return '本期分红待核';
+  if (event.path !== 'C') {
+    return `每股 $${event.leg1.dividendUsd}` + (event.leg2.dividendUsd ? ` / $${event.leg2.dividendUsd}` : '');
+  }
+  const reference = event.capitalGainHighUsd !== undefined
+    ? `11/10 资本利得估算 $${event.leg1.dividendUsd}–${event.capitalGainHighUsd.toFixed(2)}，不含普通股息`
+    : event.leg2.symbol === 'URNMUSDT' && event.exDate === '2026-12-17' && event.leg1.dividendUsd === 0
+      ? '10/31 发行方估算 $0' : `每股参考 $${event.leg1.dividendUsd}`;
+  return event.binanceDividendUsd === undefined ? reference : `币安公告已录 $${event.binanceDividendUsd}/股 · ${reference}`;
+}
+
+function DividendWindow({ row }: { row: ExDivEventRowView }) {
+  const w = row.pricing.binanceWindow;
+  if (!w) return null;
+  const time = (ms: number) => formatCutoffUtc8(ms).slice(11, 16);
+  const deadline = time(w.entryDeadline) + ':' + String(new Date(w.entryDeadline).getUTCSeconds()).padStart(2, '0');
+  return (
+    <span className="muted">
+      {time(w.hourlyFrom)}–{time(w.settlement)} 每小时<br />
+      {deadline} 停止新开<br />
+      {time(w.reduceOnlyFrom)}–{time(w.settlement + 60_000)} 只减仓
+    </span>
+  );
+}
+
+function yieldLabel({ event, pricing }: ExDivEventRowView): string {
+  if (pricing.warnings.includes('quote_missing') || pricing.warnings.includes('quote_stale')) return '—';
+  if (event.path === 'A' && !event.leg1.dividendUsd) return '待公告';
+  const low = formatBp(pricing.netYieldLeg1Bp);
+  const high = pricing.netYieldHighBp === undefined ? '' : ` 至 ${formatBp(pricing.netYieldHighBp)}`;
+  return event.path === 'C' && event.binanceDividendUsd === undefined ? `情景 ${low}${high}` : low;
+}
+
 function modeLabel(mode: ExDivMode): string {
   return mode === 'live' ? '实盘' : mode === 'shadow' ? 'Shadow 模拟盘' : '仅监控';
 }
@@ -141,12 +175,15 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
     [state, selectedEventId],
   );
 
+  const openBlocked = !!selectedRow && (!!selectedRow.pricing.entryBlock
+    || nowMs >= (selectedRow.pricing.binanceWindow?.entryDeadline ?? selectedRow.event.cutoffUtcMs));
+
   // 开仓预览随事件/金额/模式变更立即失效，避免旧预览串单（FP1-2）
   useEffect(() => {
     openPreviewSeqRef.current += 1;
     setOpenPreview(null);
     setConfirmUnverified(false);
-  }, [selectedEventId, openNotional, openMode]);
+  }, [selectedEventId, selectedRow?.event.updatedAt, openNotional, openMode]);
 
   // 自动规则表单仅在切换事件或未编辑状态下随服务端同步，不覆盖用户正在编辑的输入（FP2-2）
   useEffect(() => {
@@ -220,6 +257,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
       exDate: evt.exDate,
       leg1Symbol: evt.leg1.symbol,
       leg1DividendUsd: String(evt.leg1.dividendUsd),
+      binanceDividendUsd: evt.binanceDividendUsd === undefined ? '' : String(evt.binanceDividendUsd),
       leg2Symbol: evt.leg2.symbol,
       leg2OpenSide: evt.leg2.openSide,
       leg2DividendUsd: String(evt.leg2.dividendUsd),
@@ -342,6 +380,8 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
       {
         maxSingleNotionalUsd: state.settings.maxSingleNotionalUsd,
         unverifiedExemption: selectedRow?.event.exemptionStatus === 'unverified',
+        minLeadMs: selectedRow?.pricing.binanceWindow && !selectedRow.openPositionCount
+          ? selectedRow.event.cutoffUtcMs - selectedRow.pricing.binanceWindow.entryDeadline : undefined,
       },
     );
     if (!checked.ok) {
@@ -769,7 +809,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
 
           {showEventForm ? (
             <div className="exdiv-form-box">
-              <h3>{eventDraft.id ? '编辑除息事件' : '录入新的除息事件（请以发行方官方公告为准）'}</h3>
+              <h3>{eventDraft.id ? '编辑除息事件' : '录入新的除息事件'}</h3>
               <div className="exdiv-grid">
                 <label className="exdiv-field">
                   <span>套利路径</span>
@@ -780,6 +820,9 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                       setEventDraft(d => ({
                         ...d,
                         path: nextPath,
+                        binanceDividendUsd: '',
+                        leg1DividendUsd: '',
+                        leg2DividendUsd: '0',
                         hedgeRatio: nextPath === 'A' ? '2' : '1',
                         leg2OpenSide: nextPath === 'B' ? 'short' : 'long',
                         leg1Symbol: nextPath === 'C' && !d.leg1Symbol.startsWith('xyz:') ? 'xyz:' : d.leg1Symbol,
@@ -797,7 +840,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                 </label>
                 <label className="exdiv-field">
                   <span>除息日（美东 YYYY-MM-DD）</span>
-                  <input value={eventDraft.exDate} onChange={e => setEventDraft(d => ({ ...d, exDate: e.target.value }))} placeholder="2026-12-29" />
+                  <input value={eventDraft.exDate} onChange={e => setEventDraft(d => ({ ...d, exDate: e.target.value, binanceDividendUsd: '' }))} placeholder="2026-12-29" />
                 </label>
                 <label className="exdiv-field">
                   <span>发行方 / 公告来源</span>
@@ -805,15 +848,22 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                 </label>
                 <label className="exdiv-field">
                   <span>Leg 1 做空合约（{eventDraft.path === 'C' ? 'HL xyz:SYM' : 'Binance SYMUSDT'}）</span>
-                  <input value={eventDraft.leg1Symbol} onChange={e => setEventDraft(d => ({ ...d, leg1Symbol: e.target.value }))} placeholder={eventDraft.path === 'C' ? 'xyz:URNM' : 'SOXSUSDT'} />
+                  <input value={eventDraft.leg1Symbol} onChange={e => setEventDraft(d => ({ ...d, leg1Symbol: e.target.value, binanceDividendUsd: '' }))} placeholder={eventDraft.path === 'C' ? 'xyz:URNM' : 'SOXSUSDT'} />
                 </label>
                 <label className="exdiv-field">
-                  <span>Leg 1 预计每股分红（USD）</span>
+                  <span>{eventDraft.path === 'C' ? '参考金额或估算下限（USD/股）' : 'Leg 1 预计每股分红（USD）'}</span>
                   <input value={eventDraft.leg1DividendUsd} onChange={e => setEventDraft(d => ({ ...d, leg1DividendUsd: e.target.value }))} placeholder="0.085" />
                 </label>
+                {eventDraft.path === 'C' ? (
+                  <label className="exdiv-field">
+                    <span>币安公告金额（USD/股）</span>
+                    <input value={eventDraft.binanceDividendUsd} inputMode="decimal" onChange={e => setEventDraft(d => ({ ...d, binanceDividendUsd: e.target.value }))} placeholder="待核留空，公告为零填 0" />
+                    <span className="muted">仅录入币安该期公告，留空或为零时只观察。</span>
+                  </label>
+                ) : null}
                 <label className="exdiv-field">
                   <span>Leg 2 {eventDraft.path === 'B' ? '做空' : eventDraft.path === 'C' ? '做多' : (eventDraft.leg2OpenSide === 'short' ? '做空' : '做多')}合约（Binance）</span>
-                  <input value={eventDraft.leg2Symbol} onChange={e => setEventDraft(d => ({ ...d, leg2Symbol: e.target.value }))} placeholder={eventDraft.path === 'C' ? 'URNMUSDT' : 'SOXLUSDT'} />
+                  <input value={eventDraft.leg2Symbol} onChange={e => setEventDraft(d => ({ ...d, leg2Symbol: e.target.value, binanceDividendUsd: '' }))} placeholder={eventDraft.path === 'C' ? 'URNMUSDT' : 'SOXLUSDT'} />
                 </label>
                 {eventDraft.path === 'A' ? (
                   <label className="exdiv-field">
@@ -857,11 +907,14 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
             </div>
           ) : null}
 
+          {filteredEvents.some(row => row.pricing.binanceWindow) ? (
+            <p className="exdiv-dividend-note muted">路径 C 待核时仅展示估算情景。币安通常提前 4–12 小时公告，核对后在「编辑」中录入。普通资金费按当前每期费率推算，切价时另结特殊分红。</p>
+          ) : null}
           <div className="exdiv-table-wrap">
             {filteredEvents.length === 0 ? (
               <TableEmpty>当前筛选条件下没有除息事件。</TableEmpty>
             ) : (
-              <table className="data exdiv-table">
+              <table className="data exdiv-table exdiv-opportunities">
                 <thead>
                   <tr>
                     <th>路径与标的</th>
@@ -876,6 +929,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                   {filteredEvents.map(row => {
                     const { event, quote, pricing, autoRule } = row;
                     const positive = pricing.netYieldLeg1Bp > 0;
+                    const fresh = !pricing.warnings.includes('quote_missing') && !pricing.warnings.includes('quote_stale');
                     const unverified = event.exemptionStatus === 'unverified';
                     const settleHint = event.path === 'C'
                       ? `HL ${pricing.hlFundingSettlements}期/BN ${pricing.binanceFundingSettlements}期`
@@ -885,13 +939,16 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                         <td>
                           <div className="exdiv-cell-title">
                             <span className={`exdiv-path-tag path-${event.path.toLowerCase()}`}>路径 {event.path}</span>
+                            {event.path === 'C' && event.binanceDividendUsd === undefined ? <span className="exdiv-tag warn">币安待核</span> : null}
                             <strong>{event.name}</strong>
                           </div>
                           <div className="exdiv-mono-sub">
-                            空 {event.leg1.symbol}（分红 ${event.leg1.dividendUsd}） / {event.leg2.openSide === 'short' ? '空' : '多'} {event.leg2.symbol}{event.path === 'B' && event.leg2.dividendUsd > 0 ? `（分红 $${event.leg2.dividendUsd}）` : ''}（1:{event.leg2.notionalRatio}）
+                            空 {event.leg1.symbol} / {event.leg2.openSide === 'short' ? '空' : '多'} {event.leg2.symbol}（1:{event.leg2.notionalRatio}）
                           </div>
+                          <div className="exdiv-mono-sub">{dividendLabel(event)}</div>
                           <div className="exdiv-tags">
-                            {event.exemptionStatus === 'verified' ? <span className="exdiv-tag ok">豁免已核实</span> : null}
+                            {event.path === 'C' && event.exemptionStatus === 'verified' ? <span className="exdiv-tag warn">币安不付特殊分红</span> : null}
+                            {event.path !== 'C' && event.exemptionStatus === 'verified' ? <span className="exdiv-tag ok">豁免已核实</span> : null}
                             {unverified ? <span className="exdiv-tag warn">豁免未核实</span> : null}
                             {pricing.warnings.filter(w => w !== 'exemption_unverified').map(w => (
                               <span key={w} className="exdiv-tag warn">{WARNING_LABELS[w]}</span>
@@ -901,31 +958,37 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                         <td>
                           <div className="exdiv-mono-strong">{event.exDate}</div>
                           <div className="muted">{formatCutoffUtc8(event.cutoffUtcMs)}</div>
+                          <DividendWindow row={row} />
                           <div className={pricing.msToCutoff < 0 ? 'muted' : 'exdiv-countdown'}>{formatCountdown(pricing.msToCutoff)}</div>
                         </td>
                         <td className="exdiv-mono-cell">
-                          {quote?.leg1 && quote?.leg2 ? (
+                          {fresh && quote?.leg1 && quote?.leg2 ? (
                             <>
                               <div>L1: {quote.leg1.mid.toFixed(4)} · {formatFundingFlow(event.leg1.openSide, quote.leg1.fundingRate, quote.leg1.fundingIntervalHours)}</div>
                               <div>L2: {quote.leg2.mid.toFixed(4)} · {formatFundingFlow(event.leg2.openSide, quote.leg2.fundingRate, quote.leg2.fundingIntervalHours)}</div>
                             </>
                           ) : (
-                            <span className="muted">{quote?.error ?? '等待刷新'}</span>
+                            <span className="muted">{quote?.error ?? (pricing.warnings.includes('quote_stale') ? '行情过期' : '等待刷新')}</span>
                           )}
                         </td>
                         <td className="exdiv-mono-cell">
-                          <div>毛除息：{formatBp(pricing.grossDividendLeg1Bp)}</div>
-                          <div className="muted">
-                            基差 {pricing.entryBasisBp.toFixed(1)} · 费 {pricing.feeCostLeg1Bp.toFixed(1)} · 滑 {pricing.slippageCostLeg1Bp.toFixed(1)} · {formatFundingNet(pricing.fundingCostLeg1Bp)} bp（计划窗口 {settleHint}）
-                          </div>
+                          {fresh ? <>
+                            <div>毛除息 {formatBp(pricing.grossDividendLeg1Bp)}</div>
+                            <div className="muted">
+                              基差 {pricing.entryBasisBp.toFixed(1)} · 费 {pricing.feeCostLeg1Bp.toFixed(1)} · 滑 {pricing.slippageCostLeg1Bp.toFixed(1)} · {formatFundingNet(pricing.fundingCostLeg1Bp)} bp（计划窗口 {settleHint}）
+                            </div>
+                            {pricing.breakEvenDividendUsd !== undefined ? <div>保本需 ${pricing.breakEvenDividendUsd.toFixed(4)}/股</div> : null}
+                          </> : '—'}
                         </td>
                         <td className="exdiv-mono-cell">
-                          <div className={positive ? (unverified ? 'exdiv-yield-warn' : 'exdiv-yield-pos') : 'exdiv-yield-neg'}>
-                            {formatBp(pricing.netYieldLeg1Bp)}
+                          <div className={!pricing.executable ? 'muted' : positive ? (unverified ? 'exdiv-yield-warn' : 'exdiv-yield-pos') : 'exdiv-yield-neg'}>
+                            {yieldLabel(row)}
                           </div>
-                          <div className="muted">
-                            合计名义 {formatBp(pricing.netYieldTotalBp)} · {formatUsd(pricing.expectedPnlUsd)}
-                          </div>
+                          {pricing.executable ? (
+                            <div className="muted">合计名义 {formatBp(pricing.netYieldTotalBp)} · {formatUsd(pricing.expectedPnlUsd)}</div>
+                          ) : (
+                            <div className="exdiv-unverified-note">{pricing.blockReasons.join(' · ')}</div>
+                          )}
                           {unverified ? (
                             <div className="exdiv-unverified-note">假设豁免理论值（未核实，若扣分红则无除息收益）</div>
                           ) : null}
@@ -951,7 +1014,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                             </button>
                           </div>
                           {autoRule ? (
-                            <div className="muted">自动规则：{autoRule.enabled ? `已启用（${autoRule.mode}）` : '已保存未启用'}</div>
+                            <div className="muted">自动规则：{row.autoEntryNeedsReview ? '待复核，仅退出' : autoRule.enabled ? `已启用（${autoRule.mode}）` : '已保存未启用'}</div>
                           ) : null}
                           {row.openPositionCount > 0 ? (
                             <div className="exdiv-open-note">在持 {row.openPositionCount} 笔（${row.openNotionalLeg1Usd}）</div>
@@ -990,7 +1053,15 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                 <div className="exdiv-summary-strip">
                   <span>{PATH_LABELS[selectedRow.event.path]}</span>
                   <span>切价：{formatCutoffUtc8(selectedRow.event.cutoffUtcMs)}</span>
-                  <span>净收益：{formatBp(selectedRow.pricing.netYieldLeg1Bp)}</span>
+                  <span>{dividendLabel(selectedRow.event)}</span>
+                  <span>净收益 {yieldLabel(selectedRow)}</span>
+                  {selectedRow.pricing.binanceWindow ? (
+                    <>
+                      <DividendWindow row={selectedRow} />
+                      <span>只减仓前预留 20 秒，普通资金费按当前每期费率估算</span>
+                    </>
+                  ) : null}
+                  {!selectedRow.pricing.executable ? <strong>{selectedRow.pricing.blockReasons.join(' · ')}</strong> : null}
                 </div>
               ) : null}
 
@@ -1009,7 +1080,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
               </div>
 
               <div className="exdiv-form-actions">
-                <button type="button" className="button primary" disabled={busyKey !== null || pollBlocked || !selectedEventId} onClick={() => void onPreviewOpen()}>
+                <button type="button" className="button primary" disabled={busyKey !== null || pollBlocked || !selectedEventId || openBlocked} onClick={() => void onPreviewOpen()}>
                   生成双腿预览
                 </button>
               </div>
@@ -1049,7 +1120,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                     <button
                       type="button"
                       className={openPreview.mode === 'live' ? 'button danger' : 'button primary'}
-                      disabled={busyKey !== null || pollBlocked || openExpired}
+                      disabled={busyKey !== null || pollBlocked || openExpired || openBlocked}
                       onClick={() => void onSubmitOpen()}
                     >
                       <CheckCircle2 size={14} aria-hidden="true" /> 确认提交{openPreview.mode === 'live' ? '实盘' : '模拟盘'}双腿委托
@@ -1070,6 +1141,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
               <p className="muted">
                 在美股夜盘切价前的建仓窗口内，若实时净收益达到门槛且负资金费不超限，自动按单批名义金额分批双腿建仓；除息切价后按延迟时间自动双腿平仓。
               </p>
+              {selectedRow?.autoEntryNeedsReview ? <Callout tone="warning">事件条件已变，原规则仅保留退出。核对金额和时间后重新保存可恢复新开。</Callout> : null}
               <div className="exdiv-grid">
                 <label className="exdiv-check-inline">
                   <input
@@ -1392,7 +1464,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                     placeholder="SOXSUSDT, SOXLUSDT, …"
                     onChange={e => { setSettingsDirty(true); setSettingsDraft(s => s ? { ...s, exemptSymbols: e.target.value } : s); }}
                   />
-                  <span className="muted">路径 A/B 按此名单判定「豁免已核实」；只加入已在 Binance 官方规则或上线公告中确认不收付特殊分红资金费的合约。</span>
+                  <span className="muted">路径 A/B 按此名单判定豁免，路径 C 的币安腿在名单内时禁止新开。只加入币安确认豁免的合约。</span>
                 </label>
               </div>
               <div className="exdiv-form-actions">

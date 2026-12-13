@@ -33,11 +33,15 @@ export interface ExDivEvent {
   exDate: string;
   /** 美股夜盘除息切价时刻（UTC 毫秒，精确按 America/New_York 20:00 计算）。 */
   cutoffUtcMs: number;
+  /** 路径 C 用户核对币安公告后录入的每股金额，缺省表示待核，0 表示公告为零。 */
+  binanceDividendUsd?: number;
+  /** iShares 资本利得预估上限，下限为 leg1.dividendUsd，不含普通股息。 */
+  capitalGainHighUsd?: number;
   /** Leg 1（主空腿，或 Path B 第一空腿）。 */
   leg1: ExDivLegSpec;
   /** Leg 2（对冲腿，或 Path B 第二空腿，或 Path C Binance 多腿）。 */
   leg2: ExDivLegSpec;
-  /** Binance 豁免状态：A/B 路径若未列入官方 11 合约名单则为 unverified；Path C 为 not_applicable。 */
+  /** Binance 豁免状态：A/B 路径若未列入官方 11 合约名单则为 unverified；Path C 仅豁免合约为 verified，其余为 not_applicable。 */
   exemptionStatus: ExemptionStatus;
   /** 发行方公告或验证备注。 */
   notes: string;
@@ -56,11 +60,12 @@ export interface ExDivEventInput {
   name: string;
   issuer?: string;
   exDate: string;
-  /** 可选自定义切价时刻（UTC ms），不传则按 exDate 自动算前一美股交易日 20:00 ET。 */
+  /** 可选自定义切价时刻（UTC ms），不传则按 exDate 自动算前一自然日 20:00 ET。 */
   cutoffUtcMs?: number;
   leg1Venue?: ExDivVenue;
   leg1Symbol: string;
   leg1DividendUsd: number;
+  binanceDividendUsd?: number;
   leg2Venue?: ExDivVenue;
   leg2Symbol: string;
   leg2OpenSide?: ExDivSide;
@@ -147,6 +152,12 @@ export interface ExDivPricing {
   netYieldTotalBp: number;
   /** 预计净收益（USD）。 */
   expectedPnlUsd: number;
+  /** 路径 C 的交易所时刻均由除息日推算，不受本地自定义切价影响。 */
+  /** 不依赖盘口的开仓限制。单纯的缓存缺失可由手动预览重新获取。 */
+  entryBlock?: string | null;
+  binanceWindow?: { hourlyFrom: number; reduceOnlyFrom: number; settlement: number; entryDeadline: number };
+  breakEvenDividendUsd?: number;
+  netYieldHighBp?: number;
   /** 距离美股夜盘除息切价剩余毫秒数（可为负）。 */
   msToCutoff: number;
   /** 告警标签。 */
@@ -162,6 +173,8 @@ export interface ExDivAutoRule {
   eventId: string;
   enabled: boolean;
   mode: 'shadow' | 'live';
+  /** 保存规则时绑定开仓依据，条件不符时仍允许原持仓退出。 */
+  entryTerms?: string;
   /** 距离除息切价前多少分钟进入监控建仓窗口（默认 180 分钟）。 */
   entryLeadMinutes: number;
   /** 距离除息切价前多少分钟停止新开仓（默认 5 分钟）。 */
@@ -284,6 +297,8 @@ export interface ExDivPosition {
   estimatedPnlUsd: number | null;
   realizedPnlUsd: number | null;
   attentionReason: string | null;
+  /** 开仓时已核对的币安公告，模拟结算不追溯采用后来修改的金额。 */
+  shadowDividend?: { settlement: number; usd: number };
   openedAt: number;
   closedAt: number | null;
   updatedAt: number;
@@ -342,6 +357,7 @@ export interface ExDivEventRowView {
   quote: ExDivEventQuote | null;
   pricing: ExDivPricing;
   autoRule: ExDivAutoRule | null;
+  autoEntryNeedsReview?: boolean;
   openPositionCount: number;
   openNotionalLeg1Usd: number;
 }

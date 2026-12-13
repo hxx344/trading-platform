@@ -10,10 +10,10 @@ import type { FetchLike } from '../live/http.ts';
 import type { LiveCredentials } from '../live/values.ts';
 import type { TradeRequestRejectionCode } from '../trade-request.ts';
 import type { ExDivAccountsManager } from './accounts.ts';
-import { normalizeExemptSymbols, parseEventInput } from './calendar.ts';
+import { autoEntryTerms, normalizeExemptSymbols, parseEventInput } from './calendar.ts';
 import { formatHlPrice, formatHlSize, generateHlCloid, type HlXyzClient } from './hl-xyz-client.ts';
 import type { ExDivMarketFeed } from './market-feed.ts';
-import { computeEventPricing } from './pricing.ts';
+import { binanceDividendWindow, computeEventPricing, openBlockReason } from './pricing.ts';
 import type { ExDivStore, TradeRequestRecord } from './store.ts';
 import {
   sanitizeErrorText, type ExDivAutoRule, type ExDivEvent, type ExDivEventQuote, type ExDivEventRowView,
@@ -38,7 +38,16 @@ interface CheckedPreview {
 function tradingTerms(event: ExDivEvent): string {
   const { path, cutoffUtcMs, leg1, leg2 } = event;
   const leg = (l: typeof leg1) => [l.venue, l.symbol, l.openSide, l.notionalRatio];
-  return JSON.stringify([path, cutoffUtcMs, leg(leg1), leg(leg2)]);
+  return JSON.stringify([path, event.exDate, cutoffUtcMs, leg(leg1), leg(leg2)]);
+}
+
+function needsEntryReview(event: ExDivEvent, rule: ExDivAutoRule): boolean {
+  return rule.entryTerms === undefined ? event.path === 'C' : rule.entryTerms !== autoEntryTerms(event);
+}
+
+function checkOpenWindow(event: ExDivEvent, at: number): void {
+  const reason = openBlockReason(event, at);
+  if (reason) throw new ContractError(409, 'entry_blocked', reason);
 }
 
 /** 旧版允许编辑已开仓的事件，退出和查盘口一律还原该仓自己的交易腿。 */
@@ -525,6 +534,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         quote,
         pricing,
         autoRule,
+        autoEntryNeedsReview: !!autoRule?.enabled && needsEntryReview(event, autoRule),
         openPositionCount: openPos.length,
         openNotionalLeg1Usd: Math.round(openPos.reduce((s, p) => s + p.notionalLeg1Usd, 0) * 100) / 100,
       };
@@ -630,6 +640,9 @@ export function createExDivEngine(options: ExDivEngineOptions) {
   function upsertEvent(raw: unknown): ExDivEvent {
     const parsed = parseEventInput(raw, now(), new Set(store.getSettings().exemptSymbols));
     const existing = store.getEvent(parsed.id);
+    if (existing && existing.exDate === parsed.exDate && (raw as { cutoffUtcMs?: number }).cutoffUtcMs === undefined) {
+      parsed.cutoffUtcMs = existing.cutoffUtcMs;
+    }
     if (!existing || tradingTerms(parsed) !== tradingTerms(existing)) guardEventChange(parsed.id);
     const saved: ExDivEvent = {
       ...parsed,
@@ -675,6 +688,16 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       const exitAfterCutoffMinutes = num(body.exitAfterCutoffMinutes, settings.defaultExitHoldMinutes, 1, 1440, '除息后平仓延迟');
       const confirmUnverifiedExemption = Boolean(body.confirmUnverifiedExemption);
 
+      if (enabled && (event.path === 'C' || event.path === 'A' && event.leg1.dividendUsd === 0)) {
+        // 已过窗口仍允许为已有仓位保存退出规则，但禁止用待核金额启用新开仓。
+        const window = binanceDividendWindow(event);
+        if (!store.listActivePositions().some(p => p.eventId === eventId && p.mode === mode)) {
+          checkOpenWindow(event, now());
+          if (window && event.cutoffUtcMs - entryLeadMinutes * 60_000 >= window.entryDeadline) {
+            throw new ContractError(400, 'invalid_rule_value', '建仓窗口须在币安只减仓前至少 20 秒开始');
+          }
+        }
+      }
       if (enabled && mode === 'live' && event.exemptionStatus === 'unverified' && !confirmUnverifiedExemption) {
         throw new ContractError(400, 'unverified_exemption_required', '该标的不在当前 Binance 豁免名单中，启用实盘自动规则前必须勾选“我已人工核实豁免规则”');
       }
@@ -685,6 +708,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         eventId,
         enabled,
         mode,
+        entryTerms: autoEntryTerms(event),
         entryLeadMinutes,
         entryStopBeforeMinutes,
         minNetYieldBp,
@@ -817,6 +841,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       && pricing.msToCutoff >= rule.entryStopBeforeMinutes * 60_000;
     const problem = !inWindow ? '已超出开仓窗口'
       : !pricing.executable ? pricing.blockReasons.join('；')
+      : needsEntryReview(event, rule) ? '事件条件已变化，请核对并重新保存自动规则'
       : !(funding <= rule.maxNegFundingBp) ? `做空腿负资金费 ${funding.toFixed(1)} bp 超出上限 ${rule.maxNegFundingBp} bp 或不可用`
       : !(pricing.netYieldLeg1Bp >= rule.minNetYieldBp) ? '净收益未达到开仓门槛'
       : null;
@@ -854,6 +879,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       if (!params.eventId) throw new ContractError(400, 'missing_event', '缺少除息事件编号');
       event = store.getEvent(params.eventId);
       if (!event) throw new ContractError(404, 'event_not_found', '找不到对应的除息事件');
+      checkOpenWindow(event, now());
       notionalLeg1Usd = Number(params.notionalLeg1Usd ?? settings.defaultNotionalUsd);
       if (!Number.isFinite(notionalLeg1Usd) || notionalLeg1Usd < 10 || notionalLeg1Usd > settings.maxSingleNotionalUsd) {
         throw new ContractError(400, 'invalid_notional', `Leg 1 名义金额须在 10–${settings.maxSingleNotionalUsd} USD 之间`);
@@ -877,6 +903,10 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     if (quote.leg1.symbol !== event.leg1.symbol || quote.leg1.venue !== event.leg1.venue
       || quote.leg2.symbol !== event.leg2.symbol || quote.leg2.venue !== event.leg2.venue) {
       throw new ContractError(409, 'quote_mismatch', '双腿盘口与本次委托的交易合约不符，请重新预览');
+    }
+
+    if (params.action === 'open' && !pricing.executable) {
+      throw new ContractError(409, 'entry_blocked', pricing.blockReasons.join('；'));
     }
 
     const leg1Side: ExDivSide = params.action === 'open' ? event.leg1.openSide : (event.leg1.openSide === 'long' ? 'short' : 'long');
@@ -970,13 +1000,21 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     reduceOnly: boolean;
     clientOrderId: string;
     signal: AbortSignal;
+    opening?: ExDivEvent;
   }): Promise<LegFillOutcome> {
+    // 只有新开仓首腿受截止限制。首腿已有成交时仍须继续核单并对冲。
+    const cutoffRejection = (): LegFillOutcome | null => {
+      const error = params.opening && openBlockReason(params.opening, now());
+      return error ? { status: 'rejected', filledQty: '0', avgPrice: null, remoteOrderId: null, error } : null;
+    };
     if (params.venue === 'binance') {
       const resolved = resolveBn();
       if (!resolved) {
         return { status: 'rejected', filledQty: '0', avgPrice: null, remoteOrderId: null, error: 'Binance 账户凭据不可用' };
       }
       if (resolved.key !== store.getAccountKey('binance')) throw accountMismatch();
+      const rejected = cutoffRejection();
+      if (rejected) return rejected;
       return await binance.placeIoc({
         binding: resolved.binding,
         credentials: resolved.credentials,
@@ -995,6 +1033,8 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       return { status: 'rejected', filledQty: '0', avgPrice: null, remoteOrderId: null, error: 'Hyperliquid xyz 凭据不可用或已过期' };
     }
     if (hlKey.key !== store.getAccountKey('hyperliquid-xyz')) throw accountMismatch();
+    const rejected = cutoffRejection();
+    if (rejected) return rejected;
     const res = await hlClient.placeIocOrder({
       key: hlKey.credentials,
       assetId: asset.assetId,
@@ -1039,11 +1079,11 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     return leg.status;
   }
 
-  async function sendLeg(leg: ExDivJobLeg, job: ExDivJob, signal: AbortSignal): Promise<void> {
+  async function sendLeg(leg: ExDivJobLeg, job: ExDivJob, signal: AbortSignal, opening?: ExDivEvent): Promise<void> {
     leg.status = 'submitted';
     leg.updatedAt = now();
     store.upsertJobLeg(leg);
-    const result = await submitOneLeg({ ...leg, quantity: leg.requestedQty, signal });
+    const result = await submitOneLeg({ ...leg, quantity: leg.requestedQty, signal, opening });
     if (applyReport(leg, result) === 'uncertain') {
       applyReport(leg, await queryLegStatus(leg, job.createdAt, signal));
     }
@@ -1127,6 +1167,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         if (tradingTerms(current) !== tradingTerms(event) || current.updatedAt !== event.updatedAt) {
           throw new ContractError(409, 'event_changed', '除息事件已修改，请重新预览');
         }
+        checkOpenWindow(current, now());
         if (store.listActivePositions().some(p => p.mode === preview.mode && p.eventId === event.id
           && tradingTerms(exitEvent(current, p)) !== tradingTerms(current))) {
           throw new ContractError(409, 'event_changed', '该事件与历史持仓的交易腿不一致，请先核实原持仓');
@@ -1212,6 +1253,8 @@ export function createExDivEngine(options: ExDivEngineOptions) {
             eventName: event.name,
             path: event.path,
             mode: 'shadow',
+            shadowDividend: preview.pricing.binanceWindow && event.binanceDividendUsd !== undefined
+              ? { settlement: preview.pricing.binanceWindow.settlement, usd: event.binanceDividendUsd } : undefined,
             status: 'open',
             leg1Venue: preview.leg1.venue,
             leg1Symbol: preview.leg1.symbol,
@@ -1240,8 +1283,9 @@ export function createExDivEngine(options: ExDivEngineOptions) {
           const leg2Sign = p.leg2Side === 'long' ? 1 : -1;
           const leg1Pnl = leg1Sign * (preview.leg1.referencePrice - p.leg1EntryPrice) * Number(p.leg1Qty);
           const leg2Pnl = leg2Sign * (preview.leg2.referencePrice - p.leg2EntryPrice) * Number(p.leg2Qty);
-          // Path C 模拟盘平仓若在除息后，加上 Binance 多头收取的每股分红现金流
-          const divCash = p.path === 'C' && t >= event.cutoffUtcMs ? event.leg1.dividendUsd * Number(p.leg2Qty) : 0;
+          const d = p.shadowDividend;
+          const divCash = p.path === 'C' && d && p.openedAt < d.settlement && t >= d.settlement
+            ? d.usd * Number(p.leg2Qty) : 0;
           const realized = Math.round((leg1Pnl + leg2Pnl + divCash) * 100) / 100;
           position = {
             ...p,
@@ -1258,7 +1302,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       }
 
       // === Live 模式：严格先 Leg 1 → 核实成交 → 按实际成交比例发 Leg 2 ===
-      await sendLeg(leg1, job, signal);
+      await sendLeg(leg1, job, signal, operation === 'open' ? event : undefined);
       const filled1 = Number(leg1.filledQty);
 
       // Leg 1 确认零成交（rejected / canceled）：未形成敞口，安全失败退出

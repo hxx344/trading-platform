@@ -105,6 +105,8 @@ export function filterAndSortEvents(
         if (aDist !== bDist) return aDist - bDist;
         return b.pricing.netYieldLeg1Bp - a.pricing.netYieldLeg1Bp;
       }
+      // 情景测算和过期报价不排在可执行机会前面。
+      if (a.pricing.executable !== b.pricing.executable) return a.pricing.executable ? -1 : 1;
       if (b.pricing.netYieldLeg1Bp !== a.pricing.netYieldLeg1Bp) {
         return b.pricing.netYieldLeg1Bp - a.pricing.netYieldLeg1Bp;
       }
@@ -120,6 +122,7 @@ export interface EventDraft {
   exDate: string;
   leg1Symbol: string;
   leg1DividendUsd: string;
+  binanceDividendUsd: string;
   leg2Symbol: string;
   leg2OpenSide: ExDivSide;
   leg2DividendUsd: string;
@@ -136,6 +139,7 @@ export function defaultEventDraft(path: ExDivPath = 'B'): EventDraft {
     exDate: '',
     leg1Symbol: path === 'C' ? 'xyz:' : '',
     leg1DividendUsd: '',
+    binanceDividendUsd: '',
     leg2Symbol: '',
     leg2OpenSide: path === 'B' ? 'short' : 'long',
     leg2DividendUsd: '0',
@@ -198,13 +202,20 @@ export function validateEventDraft(draft: EventDraft): { ok: true; payload: ExDi
   if (leg1Venue === 'binance' && leg1Norm === leg2Norm) {
     return { ok: false, error: '同一交易所双腿合约不能相同' };
   }
-  const d1 = parseStrictFinite(draft.leg1DividendUsd, 0, 1000, 'Leg 1 预计每股分红');
+  if (draft.path === 'C' && leg1Norm.slice(4) + 'USDT' !== leg2Norm) {
+    return { ok: false, error: '路径 C 的 xyz 与币安合约须为同一标的' };
+  }
+  const bn = draft.path === 'C' && draft.binanceDividendUsd?.trim()
+    ? parseStrictFinite(draft.binanceDividendUsd, 0, 1000, '币安公告每股金额')
+    : { ok: true as const, value: undefined };
+  if (!bn.ok) return bn;
+  const d1 = parseStrictFinite(draft.leg1DividendUsd, 0, 1000, draft.path === 'C' ? '每股参考金额' : 'Leg 1 预计每股分红');
   if (!d1.ok) return d1;
   const d2 = draft.path === 'B'
     ? parseStrictFinite(draft.leg2DividendUsd || '0', 0, 1000, 'Leg 2 预计每股分红')
     : { ok: true as const, value: 0 };
   if (!d2.ok) return d2;
-  if (d1.value === 0 && d2.value === 0) return { ok: false, error: '至少一条腿的预计分红金额须大于 0' };
+  if (draft.path === 'B' && d1.value === 0 && d2.value === 0) return { ok: false, error: '至少一条腿的预计分红金额须大于 0' };
   const ratio = parseStrictFinite(draft.hedgeRatio, 0.1, 5, '对冲名义比例');
   if (!ratio.ok) return ratio;
   if (draft.path === 'C' && Math.abs(ratio.value - 1) > 0.25) {
@@ -221,6 +232,7 @@ export function validateEventDraft(draft: EventDraft): { ok: true; payload: ExDi
       exDate,
       leg1Symbol: leg1Norm,
       leg1DividendUsd: d1.value,
+      ...(bn.value !== undefined ? { binanceDividendUsd: bn.value } : {}),
       leg2Symbol: leg2Norm,
       ...(draft.path === 'A' ? { leg2OpenSide } : {}),
       leg2DividendUsd: d2.value,
@@ -261,11 +273,14 @@ export interface ValidatedAutoRulePayload {
 
 export function validateAutoRuleDraft(
   draft: AutoRuleDraft,
-  opts: { maxSingleNotionalUsd: number; unverifiedExemption: boolean },
+  opts: { maxSingleNotionalUsd: number; unverifiedExemption: boolean; minLeadMs?: number },
 ): { ok: true; payload: ValidatedAutoRulePayload } | { ok: false; error: string } {
   if (!draft.eventId.trim()) return { ok: false, error: '请先选择除息事件' };
   const lead = parseStrictFinite(draft.entryLeadMinutes, 10, 4320, '提前建仓窗口（分钟）');
   if (!lead.ok) return lead;
+  if (draft.enabled && opts.minLeadMs !== undefined && lead.value * 60_000 <= opts.minLeadMs) {
+    return { ok: false, error: '建仓窗口须在币安只减仓前至少 20 秒开始' };
+  }
   const stop = parseStrictFinite(draft.entryStopBeforeMinutes, 1, Math.max(1, lead.value - 1), '停止新开仓缓冲（分钟）');
   if (!stop.ok) return stop;
   const minYield = parseStrictFinite(draft.minNetYieldBp, -500, 10_000, '最低净收益门槛（bp）');

@@ -245,6 +245,11 @@ export class WickUnwinder {
     }));
   }
 
+  /** 该仓位此刻是否正在评估或下平仓单（含人工强平）；停机巡检据此不碰它的在途平仓单。 */
+  isEvaluating(positionId: string): boolean {
+    return this.inFlightPositions.has(positionId);
+  }
+
   async forceUnwind(positionId: string, config: WickConfig, signal: AbortSignal): Promise<WickPositionRecord> {
     const pos = this.store.getPosition(positionId);
     if (!pos) throw new Error('仓位不存在');

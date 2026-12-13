@@ -827,7 +827,13 @@ export class WickHedger {
       if (isZero(sendQty) || cmp(sendQty, rules.minQty) < 0) break;
 
       const estNotional = mul(sendQty, refPrice);
-      if (!reduceOnly && cmp(estNotional, rules.minNotional) < 0) break;
+      if (!reduceOnly && cmp(estNotional, rules.minNotional) < 0) {
+        // 一笔都没发、只因名义额不够退出：与「数量不够最小下单量」同属可续对冲的来源，原因里带同一个标记。
+        if (role === 'hedge' && isZero(totalFilled) && lastError === null) {
+          lastError = `成交量 ${targetQty}（约 $${Number(estNotional).toFixed(1)}）${BELOW_MIN_HEDGE_REASON}（最小名义额 ${rules.minNotional}），无法自动对冲，请人工平清 ${venue.toUpperCase()} 零碎仓位`;
+        }
+        break;
+      }
 
       if (useMarket) {
         if (!config.hedgeMarketFallback) {

@@ -1127,6 +1127,30 @@ test('首笔成交低于 Binance 最小下单量转人工后，同一接针单�
   }
 });
 
+test('首笔成交数量够但名义额低于 Binance 最小名义额转人工后，同一接针单的后续成交同样续对冲', async () => {
+  const { dir, signal, engine, state, start, books, fill } = liveRig();
+  try {
+    await engine.initialize(signal);
+    await start();
+    books();
+    // 规则：最小数量 1、最小名义额 5，价格约 2。先成交 2 张（约 4 美元）：数量够、名义额不够。
+    const first = await fill('gate', 'buy', 2, 't-cwn1', 40);
+    assert.equal(first!.status, 'attention');
+    assert.match(first!.attentionReason ?? '', /低于 Binance 最小下单门槛/);
+    assert.equal(engine.stateView().status, 'halted');
+    assert.deepEqual(state.sends, []);
+    const second = await fill('gate', 'buy', 30, 't-cwn1', 40);
+    assert.equal(second!.id, first!.id);
+    assert.equal(second!.status, 'hedged');
+    assert.equal(second!.binanceQty, '30');
+    assert.equal(state.sends.length, 1);
+    assert.deepEqual([state.long, state.short], [0, 30]);
+  } finally {
+    await engine.drain();
+    cleanDir(dir);
+  }
+});
+
 test('实盘停机时全撤失败：停机后继续对账并重撤，直到远档挂单全部落地，不恢复报价', async () => {
   const { dir, signal, engine, gate, state, start, books } = liveRig();
   try {

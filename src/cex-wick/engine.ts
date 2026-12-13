@@ -4003,7 +4003,8 @@ export class WickEngine {
   /**
    * 实盘停机后的只减险巡检：停机时那一次全撤可能正好失败（停机原因常常就是场馆异常），
    * 所以按降级对账的节奏继续核对挂单与成交，并重发撤单直到全部落地：报价器槽位里的接针单、
-   * 账本上仍活动但没有槽位的接针单（停机后重启、冷启动那次撤单失败的遗留）、平仓 maker 挂单。
+   * 账本上仍活动但没有槽位的接针单（停机后重启、冷启动那次撤单失败的遗留）、平仓 maker 挂单
+   *（平仓器还在跟踪的由它撤；撤单失败后已被它放弃跟踪的，按账本里的原编号撤）。
    * 不恢复报价，不推进平仓。
    */
   private sweepWhileHalted(at: number, signal: AbortSignal): void {
@@ -4014,33 +4015,44 @@ export class WickEngine {
     this.reconcileInFlight = true;
     void (async () => {
       await this.reconcileLiveState(signal);
+      if (this.status !== 'halted' || this.stopping || signal.aborted) return;
+      await this.unwinder.cancelAllMakerUnwinds(signal, this.config).catch(() => undefined);
       for (const rt of this.venueRuntimes.values()) {
         if (this.status !== 'halted' || this.stopping || signal.aborted) return;
         let pending = 0;
+        let lastError: string | null = null;
         if (rt.quoter.activeOrderCount() > 0) {
           pending += (await rt.quoter.cancelAll('live', signal, { repeatCooldownMs: RECONCILE_DEGRADED_MS })).failed;
         }
         const slotted = new Set(rt.quoter.listSlotSummaries().map(slot => slot.clientOrderId));
         for (const order of this.store.listActiveOrders('live', rt.venue)) {
           if (this.status !== 'halted' || this.stopping || signal.aborted) return;
-          if (slotted.has(order.clientOrderId) || roleOfCatchClientOrderId(rt.venue, order.clientOrderId) !== 'catch') continue;
+          if (this.isCredentialsValid && !this.isCredentialsValid()) return;
+          const role = roleOfCatchClientOrderId(rt.venue, order.clientOrderId);
+          if (slotted.has(order.clientOrderId) || !role) continue;
+          // 平仓单只撤已被平仓器放弃跟踪的遗留挂单：仓位正在评估（含停机期间的人工强平）或刚更新过的不碰。
+          if (role === 'unwind' && ((order.positionId !== null && this.unwinder.isEvaluating(order.positionId)) || this.now() - order.updatedAt < 2 * RECONCILE_DEGRADED_MS)) {
+            pending++;
+            continue;
+          }
           try {
             const res = await rt.adapter.cancelOrder(order.symbol, order.clientOrderId, { signal, beforeSend: () => undefined, orderId: order.exchangeOrderId });
             const final = 'missing' in res
               ? await rt.adapter.queryOrder(order.symbol, order.clientOrderId, { signal, orderId: order.exchangeOrderId })
               : res;
             if (final) await this.ingestColdStartOrder(final, signal);
-          } catch { /* 下一轮重试 */ }
+          } catch (error) {
+            lastError = sanitizeErrorText(error);
+          }
           if (this.store.getOrder(order.clientOrderId)?.closedAt == null) pending++;
         }
         // 数量变化时或每分钟记一次，场馆长时间不确认时不刷屏。
         const last = this.haltSweepLogged.get(rt.venue);
         if (pending > 0 && (!last || last.pending !== pending || at - last.at >= 60_000)) {
           this.haltSweepLogged.set(rt.venue, { pending, at });
-          this.log(`${rt.venue.toUpperCase()} 停机后仍有 ${pending} 笔接针挂单未确认撤销，继续核对并重撤`);
+          this.log(`${rt.venue.toUpperCase()} 停机后仍有 ${pending} 笔接针或平仓挂单未确认撤销，继续核对并重撤${lastError ? `（最近一次错误：${lastError}）` : ''}`);
         } else if (pending === 0) this.haltSweepLogged.delete(rt.venue);
       }
-      if (this.status === 'halted' && !this.stopping && !signal.aborted) await this.unwinder.cancelAllMakerUnwinds(signal, this.config);
     })().catch(error => {
       if (!this.stopping) this.log(`停机后撤单巡检异常：${sanitizeErrorText(error)}`);
     }).finally(() => {
@@ -4059,6 +4071,7 @@ export class WickEngine {
     this.lifecycleGeneration++;
     this.status = 'halted';
     this.haltedAt = this.now();
+    this.haltSweepLogged.clear();
     this.cooldownResume?.abort();
     this.lossCooldownUntil = null;
     this.pauseReason = null;

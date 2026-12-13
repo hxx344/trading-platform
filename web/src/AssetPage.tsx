@@ -31,8 +31,6 @@ const ImportPanel = lazy(() => import('./AssetImport.tsx').then(m => ({ default:
 
 export const ASSET_STATE_PATH = '/api/asset/state';
 export const ASSET_READ_TIMEOUT_MS = 10_000;
-const HISTORY_PATH = '/api/asset/history';
-const readHistory = (signal: AbortSignal) => api<AssetHistoryView>(HISTORY_PATH, { signal, timeoutMs: ASSET_READ_TIMEOUT_MS });
 /** The data changes with a new import or a write here; the minute is how soon one from elsewhere shows. */
 const REFRESH_MS = 60_000;
 /** A write waits longer than a read: it runs under the ledger's sync lock (docs/asset.md A-2). */
@@ -66,14 +64,10 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
   const state = useLiveResource<AssetState>(ASSET_STATE_PATH, { intervalMs: REFRESH_MS, timeoutMs: ASSET_READ_TIMEOUT_MS, onExpired });
   const imported = state.data?.imported === true;
   const ledger = useLiveResource<AssetLedgerView>('/api/asset/ledger', { intervalMs: REFRESH_MS, timeoutMs: ASSET_READ_TIMEOUT_MS, enabled: imported, onExpired });
-  // Workbench imports change importedAt. Importing a workbook can change only the source kind.
-  // Bind the subscription to both, without adding either value to the HTTP request.
-  const source = ledger.data;
-  const historyKey = HISTORY_PATH + '#' + (source?.importedAt ?? '') + '/' + (source?.ledger?.dataKind ?? '');
-  const history = useLiveResource<AssetHistoryView>(historyKey, {
-    intervalMs: REFRESH_MS, read: readHistory, enabled: imported && !!source?.imported && view !== 'withdrawals', onExpired,
-  });
-  const matched = history.data?.imported && history.data.importedAt === source?.importedAt ? history.data : null;
+  const history = useLiveResource<AssetHistoryView>('/api/asset/history', { intervalMs: REFRESH_MS, timeoutMs: ASSET_READ_TIMEOUT_MS, enabled: imported && view !== 'withdrawals', onExpired });
+  // Either read can finish first after another tab replaces example data. Check both responses.
+  const matched = history.data?.imported && ledger.data?.ledger && history.data.importedAt === ledger.data.importedAt
+    && history.data.dataKind === ledger.data.ledger.dataKind ? history.data : null;
   const withdrawals = useLiveResource<AssetWithdrawalsView>('/api/asset/withdrawals', { intervalMs: REFRESH_MS, timeoutMs: ASSET_READ_TIMEOUT_MS, enabled: imported && view === 'withdrawals', onExpired });
   const [range, setRange] = useState<AssetRange>(90);
   const [showSource, setShowSource] = useState(false);

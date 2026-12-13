@@ -73,6 +73,8 @@ test('资产读取：导入后各接口按工作台口径给出账本、历史�
     assert.ok(!('walletAddress' in ledger.ledger!.asterAccounts[0]!));
 
     const history = await w.reader.history();
+    assert.equal(history.dataKind, ledger.ledger!.dataKind);
+    assert.equal(history.importedAt, ledger.importedAt);
     assert.deepEqual(history.periods.map(period => period.id).slice(0, 3), [`daily-${dayBefore(NOW, 1)}`, `daily-${dayBefore(NOW, 2)}`, `daily-${dayBefore(NOW, 3)}`]);
     assert.ok(history.periods.some(period => period.id === 'P1') && history.periods.some(period => period.archived && !period.included), '原表期次与导入前记录都在，导入前记录不进曲线');
     assert.ok(history.trend.length >= 10, '曲线含原表期次与每日快照');

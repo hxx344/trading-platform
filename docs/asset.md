@@ -84,7 +84,7 @@ sudo -u trading-platform node /opt/trading-platform/current/src/asset/import.ts 
 
 - `GET /api/asset/state`：是否已导入、导入时刻与来源（文件名、用户）、资产条数、日快照的条数与日期范围、导入前记录条数；没配置 `asset` 时 404（页面据此不显示入口）。
 - `GET /api/asset/ledger`：资产列表（按估值从高到低，已登记的新增出金并入出金行，同工作台）、汇率、合计、交易所 / 积分 / 出金小计与分交易所合计（对照工作台 `app/api/ledger/route.ts` 的只读部分与 `dashboard.tsx` 里的计算）。
-- `GET /api/asset/history`：原表期次与每日快照、走势、月度表现与年化指标（对照 `app/api/history/route.ts` 与 `asset-trend.tsx`）。
+- `GET /api/asset/history`：原表期次与每日快照、走势、月度表现与年化指标（对照 `app/api/history/route.ts` 与 `asset-trend.tsx`）。历史与本次快照的 `dataKind` 一起返回（示例 `example`、个人 `personal`、未导入 `null`）。导入原表不会改变工作台导入时间，前端同时核对两份响应的 `importedAt` 和 `dataKind`，一致后才并列展示金额与走势。此只读字段不改变账本存储，随前端一并回退到 v0.277.0。
 - `GET /api/asset/period?id=<期次编号>`：一份记录的资产明细（对照 `app/api/history/route.ts` 带 `id` 的读取）；编号格式不对 400，没有这份记录 404。
 - `GET /api/asset/daily-changes`：近 90 天的日变化归因（对照 `app/api/daily-changes/route.ts`）。
 - `GET /api/asset/withdrawals`、`GET /api/asset/cash-flows`：只读列表（资金流含有效记录、全部审计版本与作废记录）。

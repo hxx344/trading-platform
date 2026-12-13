@@ -48,6 +48,8 @@ export type TrendPoint = ReturnType<typeof assetTrend>[number];
 /** One row of the history table: the period and, for periods the curve counts, its measures. */
 export type HistoryRow = Period & { included: boolean; held: number; withdrawn: number; adjusted: number };
 export type AssetHistoryView = Imported & {
+  /** A workbook can replace example data without changing the workbench import time. */
+  dataKind: Ledger['dataKind'] | null;
   today: string; baselineDate: string | null; startedAt: string | null;
   periods: HistoryRow[]; trend: TrendPoint[]; monthly: MonthlyPerformance[]; annualized: AnnualizedMetrics | null;
 };
@@ -90,7 +92,7 @@ export function historyView(ledger: Ledger, today: string): Omit<AssetHistoryVie
   const trend = assetTrend(ledger, today);
   const monthly = calculateMonthlyPerformance(trend);
   return {
-    baselineDate: ledger.baselineDate, startedAt: ledger.startedAt,
+    dataKind: ledger.dataKind, baselineDate: ledger.baselineDate, startedAt: ledger.startedAt,
     periods: [...ledger.history].sort((a, b) => b.date.localeCompare(a.date)).map(period => ({ ...period, included: !period.future && !period.archived, ...periodMeasures(period, ledger) })),
     trend, monthly, annualized: calculateAnnualizedReturns(trend, monthly, today),
   };
@@ -117,7 +119,7 @@ export function cashFlowsView(audit: CashFlowRecord[]): Omit<AssetCashFlowsView,
 export const notImported = {
   state: (): AssetState => ({ imported: false, importedAt: null, source: null, dataKind: null, assets: 0, snapshots: { count: 0, first: null, last: null, archived: 0 } }),
   ledger: (today: string): AssetLedgerView => ({ imported: false, importedAt: null, today, ledger: null, rows: [], summary: null, evmWallets: null }),
-  history: (today: string): AssetHistoryView => ({ imported: false, importedAt: null, today, baselineDate: null, startedAt: null, periods: [], trend: [], monthly: [], annualized: null }),
+  history: (today: string): AssetHistoryView => ({ imported: false, importedAt: null, dataKind: null, today, baselineDate: null, startedAt: null, periods: [], trend: [], monthly: [], annualized: null }),
   withdrawals: (): AssetWithdrawalsView => ({ imported: false, importedAt: null, baselineDate: null, embedded: NONE, withdrawals: [] }),
   cashFlows: (): AssetCashFlowsView => ({ imported: false, importedAt: null, audit: [], evidence: [], voided: [] }),
 };

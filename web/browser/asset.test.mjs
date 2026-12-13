@@ -7,6 +7,7 @@ import { importLedger } from '../../src/asset/import.ts';
 import { createAssetStore } from '../../src/asset/store.ts';
 import { CREDENTIAL_KEY_FILE } from '../../src/asset/credentials.ts';
 import { ZerionError } from '../../src/asset/sources/zerion.ts';
+import { READ_CACHE } from '../../src/read-view.ts';
 import { OWNER, writeWorkbenchLedger } from '../../test/asset-fixture.ts';
 import { freeze, hidden, json, lateReply, launchBrowser, mobile, nextRequest, openPage, serve, viewport, visibleText } from './fixture.mjs';
 import { openStrictServer } from './strict-server.mjs';
@@ -32,7 +33,8 @@ async function ledgerPage(t, breakChunk = false) {
     const view = await store.ledger();
     const ledger = () => ({ ...view, ledger: { ...view.ledger, dataKind: personal ? 'personal' : 'example' } });
     return { views: { asset: {
-      state: store.state, history: store.history, dailyChanges: store.dailyChanges, withdrawals: store.withdrawals,
+      state: store.state, history: async () => ({ ...await store.history(), dataKind: personal ? 'personal' : 'example' }),
+      dailyChanges: store.dailyChanges, withdrawals: store.withdrawals,
       ledger: () => { calls.ledger++; return ledger(); }, sync: () => { calls.sync++; return ledger(); },
       importSource(body) {
         const fingerprint = body.source?.file ?? 'fixture';
@@ -140,6 +142,37 @@ test('导入个人账本后，即使导入时间不变、历史失败，也不�
   await page.clock.fastForward(65_000);
   await trend.waitFor();
   assert.match(await page.locator('.range-change .kpi-value').innerText(), /%/);
+});
+
+test('另一窗口导入后个人历史先到，示例账本不显示个人历史，待账本更新后恢复', async t => {
+  const { page, personal } = await ledgerPage(t);
+  const trend = page.getByRole('group', { name: '走势区间' });
+  await trend.waitFor();
+  const oldRate = await page.locator('.range-change .kpi-value').innerText();
+  const held = await nextRequest(page, '**/api/asset/ledger');
+  await page.route('**/api/asset/history', async route => {
+    const history = await (await route.fetch({ headers: { [READ_CACHE]: '' } })).json();
+    const last = history.trend.at(-1);
+    last.held += 4_000;
+    last.adjusted += 4_000;
+    await json(route, history);
+  });
+  personal(true);
+  const updated = page.waitForResponse(response => response.url().endsWith('/api/asset/history'));
+  await page.clock.fastForward(60_100);
+  const ledger = await held.taken;
+  const history = await (await updated).json();
+  const newLedger = await (await ledger.fetch({ headers: { [READ_CACHE]: '' } })).json();
+  assert.equal(history.importedAt, newLedger.importedAt);
+  assert.equal(history.dataKind, 'personal');
+  await page.getByText(/账本已变更，等待匹配的历史记录/).first().waitFor();
+  await visibleText(page.locator('.page-footer'), /示例账本/);
+  assert.equal(await trend.count(), 0);
+  assert.equal(await page.locator('.range-change').count(), 0);
+  await json(ledger, newLedger);
+  await visibleText(page.locator('.page-footer'), /源自《资产统计.xlsx》/);
+  await trend.waitFor();
+  assert.notEqual(await page.locator('.range-change .kpi-value').innerText(), oldRate);
 });
 
 test('#62 连选文件时忽略迟到的文件读取及服务端预览，只导入最后一份', async t => {

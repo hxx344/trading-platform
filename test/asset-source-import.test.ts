@@ -122,6 +122,8 @@ test('preview writes nothing; apply backs up first, replaces the ledger, archive
   assert.ok(archived.every(item => item.data.archived === true && item.data.id === item.date));
   assert.deepEqual(snapshots.filter(item => !item.date.startsWith('archive-')).map(item => item.date), [TODAY]);
   const history = await w.store.history();
+  assert.equal(history.dataKind, 'personal');
+  assert.equal(history.importedAt, applied.importedAt);
   assert.ok(history.periods!.filter(period => period.archived).every(period => !period.included), 'archived periods stay out of the trend');
 
   const again = await w.store.importSource({ source: workbook(), apply: false });

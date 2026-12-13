@@ -2,7 +2,8 @@
 // docs/unified-platform-plan.md 2f1fc93), in its order, the way the workbench's src/workspace-nav.ts (4f65366) does.
 // It only decides where an entry sits: the addresses and the data each page reads stay as they were.
 // Kept free of the DOM so the server-side tests can import it.
-import type { Route } from './route-parse.ts';
+import { parseRoute, type Route } from './route-parse.ts';
+import { nativeSpreadHref } from './native-spread-form.ts';
 
 export type WorkspaceId = 'overview' | 'market' | 'trading' | 'strategy' | 'options' | 'onchain' | 'research' | 'system';
 
@@ -81,4 +82,17 @@ export function workspaceGroups(available: ReadonlySet<NavEntry>): WorkspaceGrou
 export function breadcrumbOf(route: Route): { workspace: string; page: string } {
   const entry = navEntries[entryOf(route)];
   return { workspace: workspaceLabels[entry.workspace], page: entry.text };
+}
+
+/** Keep only a parsed route, never the full URL, search string, form state or a mounted page. */
+export function tabHref(route: Route): string {
+  const home = navEntries[route.page].href;
+  if (route.page === 'native-spread' && route.pair) return nativeSpreadHref(route.pair);
+  if (route.page === 'native-accounts' && route.venue) return home + '/' + route.venue;
+  if (route.page === 'token-regime' && route.tokenId) return home + '/' + route.tokenId;
+  if ('tab' in route) {
+    const root = parseRoute(home);
+    if ('tab' in root && root.tab !== route.tab) return home + '/' + route.tab;
+  }
+  return home;
 }

@@ -94,6 +94,32 @@ async function evmPage(t, size) {
 }
 
 describe('asset', { concurrency: 2 }, () => {
+test('总览按实际持有绘制构成，区间联动只改变走势和区间变化，手机可直达明细', async t => {
+  const { page, panel } = await ledgerPage(t);
+  await panel.getByRole('button', { name: '取消' }).click();
+  // The project total is 23,750. The source has 500 embedded and 300 newly recorded withdrawals,
+  // plus account details that describe the same balances already included by their project rows.
+  const composition = page.getByRole('region', { name: '持仓构成' });
+  await composition.getByRole('img', { name: /Bybit 57\.3%/ }).waitFor();
+  await visibleText(composition.locator('table'), /950\.00/);
+  await visibleText(page.getByRole('region', { name: '资产汇总' }), /23,750\.00/);
+  const trend = page.getByRole('group', { name: '走势区间' });
+  const change = page.locator('.range-change .kpi-value');
+  const annualized = page.getByRole('region', { name: '资产变化指标' });
+  await trend.getByRole('button', { name: '90天', pressed: true }).waitFor();
+  const original = await change.innerText(), full = await annualized.innerText();
+  await trend.getByRole('button', { name: '7天' }).click();
+  await trend.getByRole('button', { name: '7天', pressed: true }).waitFor();
+  assert.notEqual(await change.innerText(), original);
+  assert.equal(await annualized.innerText(), full);
+  await page.setViewportSize(mobile);
+  const ranges = await trend.boundingBox(), map = await composition.boundingBox();
+  assert.ok(map.y > ranges.y + ranges.height);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await composition.getByRole('button', { name: '全部明细' }).click();
+  assert.ok(await page.getByRole('region', { name: '资产明细' }).evaluate(element => document.activeElement === element));
+});
+
 test('#62 连选文件时忽略迟到的文件读取及服务端预览，只导入最后一份', async t => {
   const { page, panel, calls } = await ledgerPage(t);
   const input = panel.getByLabel(/原表导入文件/), apply = panel.getByRole('button', { name: /导入并保留已有修改|正在处理/ });

@@ -21,7 +21,7 @@ small{font-size:.75rem}
 .spin{animation:spin 1s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 .button{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:var(--control-height);padding:5px 12px;border:1px solid transparent;border-radius:var(--radius-sm);font-size:.8125rem;font-weight:500;line-height:1.4;white-space:nowrap;transition:background-color .15s ease,border-color .15s ease,color .15s ease,box-shadow .15s ease;cursor:pointer}
-.primary{background:var(--accent);color:#04131D;border-color:var(--accent);font-weight:600}.primary:hover:not(:disabled){background:#5ccaf9;border-color:#5ccaf9}
+.primary{background:var(--accent);color:var(--primary-foreground);border-color:var(--accent);font-weight:600}.primary:hover:not(:disabled){background:var(--accent-dim);border-color:var(--accent-dim)}
 .secondary{background:var(--surface-3);border-color:var(--surface-5);color:var(--text-primary)}.secondary:hover:not(:disabled){background:var(--surface-4);border-color:var(--surface-6)}
 .button.danger{background:var(--error-soft);border-color:var(--error-border);color:var(--error);font-weight:600}.button.danger:hover:not(:disabled){background:rgba(242,98,107,.22);border-color:var(--error)}
 .panel{border:1px solid var(--surface-4);border-radius:var(--radius-md);background:var(--surface-2);box-shadow:var(--panel-highlight);overflow:hidden}

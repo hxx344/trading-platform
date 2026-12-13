@@ -1,0 +1,88 @@
+/* 运行状态。时间线只呈现故障记录，右侧独立显示当前连线。 */
+.status-desk,.status-feed,.status-main{display:flex;flex-direction:column;gap:var(--space-md);min-width:0}
+.status-desk .wb-heading{align-items:center;flex-direction:row;flex-wrap:wrap}
+.status-desk .wb-heading h1{font-size:1.125rem}
+.status-desk .wb-heading button{font-size:.75rem;color:var(--text-secondary);background:var(--surface-2);border-color:var(--surface-4)}
+.status-grid{display:grid;gap:var(--space-md);grid-template-columns:minmax(0,2.2fr) minmax(310px,1fr);align-items:start}
+.status-desk .panel{min-width:0}
+.aster-desk .status-desk .panel>.section-head{padding:12px 16px;border-bottom:1px solid var(--surface-4);gap:8px;flex-direction:row;flex-wrap:wrap;align-items:center}
+.status-desk .section-head h2,.status-desk .section-head a,.status-incident,.status-incident a,.status-desk summary,.incident-key,.incident-key span{display:flex;align-items:center;gap:var(--space-sm)}
+.status-desk .section-head h2{font-weight:600}
+.status-desk .section-head h2 svg,.status-desk .section-head a{color:var(--accent)}
+.status-desk .section-head a{font-size:.75rem;gap:2px}
+.aster-desk .status-desk .account-controls{display:flex;gap:4px;flex-wrap:wrap}
+.aster-desk .status-desk .account-controls button{background:transparent;border-color:transparent;color:var(--text-secondary);padding:3px 9px;font-weight:500}
+.aster-desk .status-desk .account-controls button:hover{background:var(--surface-3)}
+.aster-desk .status-desk .account-controls [aria-pressed=true]{background:var(--accent-subtle);color:var(--accent);border-color:var(--accent-border)}
+.status-incident{flex-wrap:wrap;border:1px solid var(--warning-border);color:var(--warning);padding:11px 15px;border-radius:var(--radius-md);background:var(--warning-soft)}
+.status-incident span{color:var(--text-primary);overflow-wrap:anywhere}
+.status-incident a{margin-left:auto;flex:none}
+.status-desk .status-host .panel-body{padding:var(--space-lg);gap:var(--space-lg);display:flex;flex-direction:column}
+.aster-desk .status-feed .section-head+.panel-body{padding-top:var(--space-lg)}
+.host-bar{--meter:var(--accent);display:grid;grid-template-columns:3em minmax(0,1fr) 3em;gap:12px;align-items:center;font-size:.875rem}
+.host-bar strong{text-align:right;color:var(--text-primary);font-weight:600}
+.host-bar.warn{--meter:var(--warning)}
+.host-bar.alert{--meter:var(--error)}
+.host-bar:is(.warn,.alert) strong{color:var(--meter)}
+.host-bar progress,.host-missing{background:var(--surface-4);width:100%;appearance:none;accent-color:var(--meter);height:8px;border:none;border-radius:3px;overflow:hidden}
+.host-bar progress::-webkit-progress-bar{background:var(--surface-4)}
+.host-bar progress::-webkit-progress-value{background:var(--meter)}
+.host-bar progress::-moz-progress-bar{background:var(--meter)}
+.host-facts{display:grid;grid-template-columns:auto auto;gap:12px;padding-top:15px;margin:0;border-top:1px solid var(--surface-4)}
+.host-facts dt{color:var(--text-secondary)}
+.host-facts dd{margin:0;text-align:right}
+.status-desk .panel-note{padding:0 16px 12px}
+.status-desk .dep-history-filters{margin:0 16px 10px}
+.status-desk .dep-history-filters small{margin-left:auto;color:var(--text-tertiary);font-size:.75rem}
+.status-desk .panel[data-dep-history]>.table-empty{padding-block:8px 15px}
+.status-desk [data-dep-history]>.section-head{margin-bottom:12px}
+.status-desk .dep-history-filters select{max-width:100%;flex:0 1 180px;font-size:.8125rem}
+.status-desk [data-dep-history] .table-wrap,.status-loops .table-wrap{margin:0;max-height:340px}
+.status-desk .table-wrap td{white-space:normal;overflow-wrap:anywhere;min-width:75px}
+.status-desk .table-wrap td:first-child{min-width:104px}
+.status-desk .table-wrap td.num{white-space:nowrap;min-width:auto}
+.status-desk .status-feed .table-wrap{max-height:230px}
+.status-desk .status-feed .facts{grid-template-columns:5.2em minmax(0,1fr);margin:0;row-gap:7px}
+.status-desk .facts dd{overflow-wrap:anywhere}
+.status-loops .panel-body{padding:0}
+.status-loops .health-writes{order:1;border-top:1px solid var(--surface-4);padding:0 16px}
+.status-loops .health-writes summary{min-height:44px;cursor:pointer;list-style:none;color:var(--text-secondary)}
+.health-writes svg:last-child{margin-left:auto}
+.health-writes[open] svg:last-child{transform:rotate(90deg)}
+.status-loops .health-writes[open]{padding-bottom:14px}
+.incident-bands{padding:0 16px 12px;display:grid;gap:14px}
+.incident-key{color:var(--text-tertiary);font-size:.75rem;gap:14px;flex-wrap:wrap}
+.incident-key b{font-weight:500;margin-left:auto}
+.incident-line{display:grid;grid-template-columns:minmax(85px,14%) minmax(0,1fr) 5em;gap:var(--space-sm);align-items:center}
+.incident-line>span{font-weight:550;overflow-wrap:anywhere}
+.incident-line>span:last-child{text-align:right;font-size:.8125rem}
+.incident-line>.down{color:var(--error)}
+.incident-line>.warn{color:var(--warning)}
+.incident-line>.ok{color:var(--emerald)}
+.incident-line>.unknown{color:var(--text-tertiary)}
+.incident-series{display:flex;gap:clamp(1px,.14vw,3px);height:18px}
+.incident-bands i{border-radius:2px;background:var(--surface-5)}
+.incident-series i{flex:1}
+.incident-key i{width:10px;height:10px}
+.incident-bands i.clear{background:var(--accent);opacity:.72}
+.incident-bands i.incident,.incident-bands i.mixed{background:var(--warning)}
+.incident-bands i.unknown,.incident-bands i.mixed{background-image:repeating-linear-gradient(122deg,transparent 0 2px,var(--surface-2) 2px 4px)}
+.incident-axis{grid-column:2;display:flex;justify-content:space-between;color:var(--text-tertiary);font-size:.75rem}
+@media(max-width:1080px){
+  .status-grid{grid-template-columns:minmax(0,1fr)}
+  .status-grid .status-main,.status-grid .status-feed{display:contents}
+  .status-grid .status-loops{grid-row:3}
+  .status-desk .status-host .panel-body{padding:var(--space-lg);gap:var(--space-md)}
+}
+@media(max-width:560px){
+  .status-desk .dep-history-filters small{margin-left:0}
+  .status-desk .section-head .account-controls{width:100%;justify-content:space-between}
+  .status-desk .panel-note span,.incident-axis span:nth-child(2){display:none}
+  .status-desk .dep-history-filters select{flex:1}
+  .incident-bands{padding-inline:12px;gap:12px}
+  .incident-line{grid-template-columns:6.6em minmax(0,1fr) 3.4em;font-size:.75rem;gap:6px}
+  .incident-key{gap:8px;font-size:.6875rem}
+  .incident-key span{gap:4px}
+  .incident-series{height:15px}
+  .incident-axis{grid-column:1/-1}
+}

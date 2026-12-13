@@ -16,6 +16,7 @@ import { newRequestId } from './request-ids.ts';
 import type { Writer } from './AssetPage.tsx';
 import type { AssetCashFlowsView, AssetDailyChangesView, AssetHistoryView, TrendPoint } from '../../src/asset/views.ts';
 import { type DailyBar, CASH_FLOW_PAGE, amountTick, auditLine, dailyItems, dayTick, dailyProfitBars, evidenceStatus, monthlyHint, signed, trendPlotPoints, trendStepDays, trendSummary, zhMoney } from './asset-format.ts';
+import { StatePanel } from './StateViews.tsx';
 
 export const DAILY_CHANGES_PATH = '/api/asset/daily-changes';
 export const CASH_FLOWS_PATH = '/api/asset/cash-flows';
@@ -29,15 +30,41 @@ const lines = (single: boolean): PlotLayer[] => [
 ];
 
 function TrendTip({ point }: { point: TrendPoint }) {
-  return <div className="trend-tooltip"><strong>{point.date}</strong>{point.missingValues ? <p>部分估值：仅汇总已知金额</p> : null}
+  return <div className="trend-tooltip"><strong>{point.date}</strong>{point.missingValues ? <p>部分估值，仅汇总已知金额</p> : point.partial ? <p>含旧值</p> : null}
     <div>实际持有：$ {zhMoney(point.held)}</div><div>累计出金：$ {zhMoney(point.withdrawn)}</div><div>剔除出金影响：$ {zhMoney(point.adjusted)}</div>
     {point.difference ? <p>原表合计差异：$ {zhMoney(point.difference)}</p> : null}</div>;
 }
 
 const DAY_MS = 86_400_000;
 const NO_LAYERS: PlotLayer[] = [];
-const BAR_MARGIN = { top: 8, right: 48, bottom: 28 };
+const BAR_MARGIN = { top: 10, right: 66, bottom: 28 };
 const ZERO_LINE = [{ y: 0, color: 'var(--muted-foreground)' }];
+const RANGES = [7, 30, 90, 'all'] as const;
+export type AssetRange = typeof RANGES[number];
+
+/** Use the server's Beijing day. Include the opening day so seven daily changes have eight endpoints. */
+export function selectedTrend(history: AssetHistoryView | null, range: AssetRange): TrendPoint[] {
+  if (!history?.imported) return [];
+  if (range === 'all') return history.trend;
+  const start = Date.parse(history.today + 'T00:00:00+08:00') - range * DAY_MS;
+  return history.trend.filter(point => point.time >= start);
+}
+
+export function AssetChange({ trend, range }: { trend: TrendPoint[]; range: AssetRange }) {
+  const { first, last, change, incomplete } = trendSummary(trend);
+  const valid = first && last && first !== last && change !== null;
+  const rate = valid && first.adjusted > 0 ? change / first.adjusted : null;
+  return <div className="kpi range-change">
+    <div className="kpi-label">{range === 'all' ? '全期间' : '近 ' + range + ' 天'}表内变化</div>
+    <div className={'kpi-value ' + performanceTone(rate, 100)}>{formatReturnRate(rate)}</div>
+    <p className="kpi-sub">{valid ? '$ ' + signed(change) + (rate === null ? ' · 起始资产非正' : '') : incomplete || '需两日完整快照'}</p>
+  </div>;
+}
+
+// On a very short series several automatically spaced ticks can fall on the same calendar day.
+function dateTick(start: number, end: number) {
+  return end - start >= 5 * DAY_MS ? dayTick : (time: number) => (time - start) % DAY_MS === 0 ? dayTick(time) : '';
+}
 
 function BarTip({ bar }: { bar: DailyBar }) {
   return <div className="trend-tooltip"><strong>{bar.date}</strong>
@@ -62,43 +89,55 @@ const DailyBars = memo(function DailyBars({ trend, hover }: { trend: readonly Tr
     })}</g>;
   }, [bars, start]);
   return <>
-    <div className="trend-key daily-bars-key"><span>每日盈亏</span><span><i className="bar-gain" />盈利</span><span><i className="bar-loss" />亏损</span><span>较前一日，剔除出金影响，入金未剔除</span></div>
+    <div className="trend-key daily-bars-key"><span>每日变化 / USD</span><span><i className="bar-gain" />增加</span><span><i className="bar-loss" />减少</span><span>加回出金，入金未剔除</span></div>
     {drawn.length ? <div className="chart daily-bars">
-      <SvgPlot rows={bars} xDomain={xDomain} yDomain={axis.domain} yTicks={axis.ticks} yTick={amountTick} xTick={dayTick} layers={NO_LAYERS} references={ZERO_LINE}
+      <SvgPlot rows={bars} xDomain={xDomain} yDomain={axis.domain} yTicks={axis.ticks} yTick={amountTick} xTick={dateTick(start, end)} layers={NO_LAYERS} references={ZERO_LINE}
         margin={BAR_MARGIN} height={130} hover={hover} overlay={overlay} label="每日盈亏柱形图：每根柱为当日调整后资产较前一日的变化，绿色为盈利、红色为亏损；前一份快照隔了一天以上或估值不完整的日期不画柱。"
         tooltip={row => <BarTip bar={row as DailyBar} />} />
     </div> : <p className="help daily-bars-empty">还没有相邻两天且估值完整的快照，暂无每日盈亏。</p>}
   </>;
 });
 
-export const AssetTrend = memo(function AssetTrend({ history, version, writer, onHistory, onExpired }: { history: AssetHistoryView; version: string; writer: Writer; onHistory: () => void; onExpired: () => void }) {
-  const { trend, monthly, annualized, today } = history;
-  const { first, last, change, incomplete } = trendSummary(trend);
+export const AssetTrend = memo(function AssetTrend({ trend, range, onRange, onHistory }: { trend: TrendPoint[]; range: AssetRange; onRange: (range: AssetRange) => void; onHistory: () => void }) {
+  const { first, last } = trendSummary(trend);
   const plotted = useMemo(() => trendPlotPoints(trend), [trend]);
-  const step = first && last ? trendStepDays((last.time - first.time) / 86_400_000) : 1;
+  const step = first && last ? trendStepDays((last.time - first.time) / DAY_MS) : 1;
   const axis = useMemo(() => { const values = plotted.flatMap(point => [point.adjusted, point.held]); return niceAxis(Math.min(...values), Math.max(...values)); }, [plotted]);
   const fillId = useId().replace(/:/g, '');
   const layers = useMemo<PlotLayer[]>(() => [
     { kind: 'area', key: 'adjusted', lower: axis.domain[0], fill: `url(#${fillId})` },
     ...lines(trend.length === 1),
   ], [axis.domain, fillId, trend.length]);
-  const fillDef = <linearGradient id={fillId} x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="var(--chart-1)" stopOpacity={0.18} /><stop offset="100%" stopColor="var(--chart-1)" stopOpacity={0.01} /></linearGradient>;
-  const month = annualized?.monthlyPeriod ?? null;
+  const fillDef = <linearGradient id={fillId} x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="var(--chart-1)" stopOpacity={0.3} /><stop offset="100%" stopColor="var(--chart-1)" stopOpacity={0.02} /></linearGradient>;
   const [hover] = useState(createHoverStore);
   return <section className="panel trend-panel">
-    <div className="panel-h"><h2>资产变化</h2><span className="panel-h-right">北京时间 · USD{step > 1 ? ` · 每 ${step} 天一点` : null}</span></div>
-    <div className="trend-summary">
-      <span>剔除出金影响的区间变化</span>
-      <strong className={change === null ? undefined : performanceTone(change)}>{change === null ? '—' : '$ ' + signed(change)}</strong>
-      <p>{first && last ? first.date + ' — ' + last.date : '等待首条快照'}{change === null && incomplete ? '；' + incomplete : null}</p>
+    <div className="panel-h trend-heading"><h2>资产走势</h2>
+      <div className="trend-range" role="group" aria-label="走势区间">{RANGES.map(days => <button type="button" key={days} aria-pressed={range === days} onClick={() => onRange(days)}>{days === 'all' ? '全部' : days + '天'}</button>)}</div>
     </div>
-    <div className="trend-key"><span><i className="adjusted-line" />剔除出金影响</span><span><i className="held-line" />实际持有资产</span></div>
+    <div className="trend-key"><span><i className="adjusted-line" />表内总额</span><span><i className="held-line" />实际持有</span>
+      <span>北京时间 · USD{step > 1 ? ` · 每 ${step} 天取样` : null}</span>
+      {first && last ? <span>{first.date} 至 {last.date}</span> : null}
+    </div>
+    {trend.some(point => point.missingValues || point.partial) ? <p className="allocation-note warn-text">区间内含部分估值或旧值，缺失项未计入。</p> : null}
     {first && last ? <div className="chart">
-      <SvgPlot rows={plotted} hoverRows={trend} xDomain={[first.time, last.time]} yDomain={axis.domain} yTicks={axis.ticks} yTick={amountTick} xTick={dayTick} layers={layers} defs={fillDef}
-        margin={{ top: 10, right: 48, bottom: 28 }} height={220} hover={hover} label="资产变化折线图：实线为剔除出金影响后的资产，虚线为实际持有资产；跨度超过两个月时每 3 天、超过半年时每 7 天取一份快照。详细数值见历史记录。"
+      <SvgPlot rows={plotted} hoverRows={trend} xDomain={[first.time, last.time]} yDomain={axis.domain} yTicks={axis.ticks} yTick={amountTick} xTick={dateTick(first.time, last.time)} layers={layers} defs={fillDef}
+        margin={BAR_MARGIN} height={300} hover={hover} label="资产变化折线图：实线为剔除出金影响后的资产，虚线为实际持有资产；跨度超过两个月时每 3 天、超过半年时每 7 天取一份快照。详细数值见历史记录。"
+        overlay={({ x, y }) => plotted.at(-1) === last ? <circle cx={x(last.time)} cy={y(last.adjusted)} r={4} fill="var(--chart-1)" stroke="var(--card)" strokeWidth={1.5} /> : null}
         tooltip={row => <TrendTip point={row as TrendPoint} />} />
-    </div> : <div className="empty-state">导入的账本还没有可画的快照</div>}
+    </div> : <StatePanel kind="empty" title="该区间没有快照" detail={range === 'all' ? '账本暂无已保存的资产快照。' : '切换到更长的区间查看历史。'} />}
     {trend.length >= 2 ? <DailyBars trend={trend} hover={hover} /> : null}
+    <p className="panel-foot chart-note">表内总额 = 实际持有资产 + 累计出金。连线只连接已有记录，首末估值不完整时不计算变化。<button type="button" className="text-button" onClick={onHistory}>查看记录</button></p>
+  </section>;
+});
+
+/** Monthly metrics, annualization and the daily report always use their original full-history scopes. */
+export function AssetPerformance({ history, version, writer, onExpired }: { history: AssetHistoryView; version: string; writer: Writer; onExpired: () => void }) {
+  const { trend, monthly, annualized, today } = history;
+  const { first, last, incomplete } = trendSummary(trend);
+  const month = annualized?.monthlyPeriod ?? null;
+  if (trend.length < 2) return null;
+  return <section className="panel trend-panel">
+    <div className="panel-h"><h2>资产变化指标</h2><span className="panel-h-right">全历史</span></div>
     {trend.length >= 2 && annualized ? <section className="performance-metrics" aria-label="资产变化指标">
       <div className="performance-annualized">
         <div className="performance-card">
@@ -138,10 +177,9 @@ export const AssetTrend = memo(function AssetTrend({ history, version, writer, o
         </div>
       </details>
     </section> : null}
-    {trend.length >= 2 ? <DailyChanges version={version} writer={writer} onExpired={onExpired} /> : null}
-    <p className="panel-foot chart-note">调整后资产 = 实际持有资产 + 累计出金；仅计已登记出金，入金未剔除。缺失估值的快照仅含已知金额，首末快照估值不完整时不计算变化。连线仅连接已有记录，不代表缺失日期的估值。<button type="button" className="text-button" onClick={onHistory}>查看记录</button></p>
+    <DailyChanges version={version} writer={writer} onExpired={onExpired} />
   </section>;
-});
+}
 
 function Holdings({ positions }: { positions: PositionAnalysis | null }) {
   const note = !positions?.recorded ? '这份快照缺少持仓数据' : !positions.compared ? '上一份快照缺少持仓数据'

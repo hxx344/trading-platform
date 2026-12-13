@@ -1,0 +1,223 @@
+import {
+  Activity, ArrowLeftRight, BellRing, CalendarClock, ChevronRight, Coins, Compass, Cpu, Crosshair, FileText,
+  FlaskConical, KeyRound, Landmark, Layers, LayoutGrid, Link2, Menu, Newspaper, PanelLeftClose,
+  PanelLeftOpen, Percent, Plus, Scale, ScrollText, Server, Settings2, ShieldCheck, Sigma,
+  SlidersHorizontal, Wallet, Waves, X, Zap, type LucideIcon,
+} from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import type { Route } from './route.ts';
+import { UpdateStatus } from './UpdateStatus.tsx';
+import { navEntries, tabHref, workspaceGroups, workspaceLabels, type NavEntry, type WorkspaceId } from './workspace-nav.ts';
+
+const ICONS: Record<NavEntry, LucideIcon> = { 'native-spread': ArrowLeftRight, 'native-accounts': KeyRound, asset: Wallet, positions: Layers, 'daily-report': FileText, monitor: Activity, news: Newspaper, 'var-screener': SlidersHorizontal, 'token-regime': Compass, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, varlighter: Waves, 'cex-wick': Crosshair, 'exdiv-arb': CalendarClock, fundingbook: Percent, options: Sigma, mev: Zap, 'chain-arb': Link2, apyx: Landmark, 'cap-yt': Coins, 'xyz-lab': FlaskConical, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, crowdsec: ShieldCheck, settings: Settings2 };
+
+const RAIL: Record<WorkspaceId, [string, LucideIcon]> = {
+  overview: ['资产', Wallet], market: ['行情', Activity], trading: ['交易', ArrowLeftRight],
+  strategy: ['策略', SlidersHorizontal], options: ['期权', Sigma], onchain: ['链上', Link2],
+  research: ['研究室', FlaskConical], system: ['系统', Settings2],
+};
+const SIDEBAR_KEY = 'tp:sidebar-collapsed:v1';
+const MOBILE = '(max-width: 760px)';
+function compactByDefault() {
+  try { return localStorage.getItem(SIDEBAR_KEY) !== '0'; } catch { return true; }
+}
+
+type DockProps = { route: Route; available: ReadonlySet<NavEntry> };
+type PageTab = { page: NavEntry; href: string };
+
+/** One shortcut per module, including the last visited subroute. Never render inactive desks. */
+function OpenPages({ route, available }: DockProps) {
+  const { page } = route;
+  const href = tabHref(route);
+  const [tabs, setTabs] = useState<PageTab[]>(() => [{ page, href }]);
+  const active = useRef<HTMLAnchorElement>(null);
+  const refocus = useRef(false);
+  useLayoutEffect(() => {
+    setTabs(prev => {
+      const index = prev.findIndex(tab => tab.page === page);
+      if (index === -1) return [...prev, { page, href }];
+      if (prev[index]!.href === href) return prev;
+      return prev.map(tab => tab.page === page ? { page, href } : tab);
+    });
+  }, [page, href]);
+  const visible = tabs.filter(tab => tab.page === page || available.has(tab.page));
+  const order = visible.map(tab => tab.page).join(',');
+  useLayoutEffect(() => {
+    const link = active.current;
+    if (!link) return;
+    if (refocus.current) link.focus({ preventScroll: true });
+    refocus.current = false;
+    // Scroll only the tab strip. scrollIntoView would also move the page on a refresh.
+    const item = link.parentElement!, strip = item.parentElement!;
+    const bounds = item.getBoundingClientRect(), viewport = strip.getBoundingClientRect();
+    if (bounds.right > viewport.right) strip.scrollLeft += bounds.right - viewport.right;
+    else if (bounds.left < viewport.left) strip.scrollLeft -= viewport.left - bounds.left;
+  }, [page, order]);
+  function close(tab: PageTab, index: number) {
+    const next = visible[index + 1] ?? visible[index - 1];
+    if (!next) return;
+    refocus.current = true;
+    setTabs(prev => prev.filter(item => item.page !== tab.page));
+    if (tab.page === page) location.hash = next.href;
+  }
+  return <nav className="open-pages" aria-label="已打开的页面">
+    {visible.map((tab, index) => {
+      const Icon = ICONS[tab.page], selected = page === tab.page, title = navEntries[tab.page].text;
+      return <div className={selected ? 'page-tab selected' : 'page-tab'} key={tab.page}>
+        <a href={tab.href} ref={selected ? active : null} aria-current={selected ? 'page' : undefined}
+          title={workspaceLabels[navEntries[tab.page].workspace] + ' / ' + title}>
+          <Icon size={16} aria-hidden="true" />{title}
+        </a>
+        {visible.length > 1 && <button type="button" aria-label={'关闭标签 ' + title} onClick={() => close(tab, index)}><X size={14} aria-hidden="true" /></button>}
+      </div>;
+    })}
+  </nav>;
+}
+
+type Props = DockProps & {
+  onExpired: () => void; tokenNotice: string | null;
+  statusBar: ReactNode; children: ReactNode;
+};
+type MenuSection = WorkspaceId | 'all';
+
+export function TerminalShell({ route, available, tokenNotice, onExpired, statusBar, children }: Props) {
+  const groups = workspaceGroups(available);
+  const [compact, setCompact] = useState(compactByDefault);
+  const [menu, setMenu] = useState<MenuSection | null>(null);
+  const sidebar = useRef<HTMLElement>(null);
+  const opener = useRef<HTMLElement | null>(null);
+  const current = navEntries[route.page];
+  const closeMenu = useCallback(() => {
+    setMenu(null);
+    opener.current?.focus({ preventScroll: true });
+    opener.current = null;
+  }, []);
+  function toggleSidebar() {
+    setMenu(null);
+    setCompact(!compact);
+    try { localStorage.setItem(SIDEBAR_KEY, compact ? '0' : '1'); } catch { /* unavailable storage */ }
+  }
+  function show(section: MenuSection, trigger: HTMLElement) {
+    if (menu === section) { closeMenu(); return; }
+    opener.current = trigger;
+    setMenu(section);
+  }
+  const activeSection = menu && (menu === 'all' || groups.some(group => group.id === menu)) ? menu : null;
+  useEffect(() => {
+    if (menu && !activeSection) closeMenu();
+  }, [menu, activeSection, closeMenu]);
+  useEffect(() => {
+    if (!activeSection) return;
+    const drawer = matchMedia(MOBILE);
+    const panel = drawer.matches ? sidebar.current : sidebar.current?.querySelector('.module-drawer');
+    const controls = () => Array.from(panel?.querySelectorAll<HTMLElement>('a[href],button:not(:disabled)') ?? [])
+      .filter(item => item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden');
+    const items = controls();
+    (items.find(el => el.getAttribute('aria-current') === 'page') ?? items[0])?.focus({ preventScroll: false });
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') { event.preventDefault(); closeMenu(); }
+      if (event.key === 'Tab') {
+        const list = controls();
+        if (event.shiftKey && document.activeElement === list[0]) { event.preventDefault(); list.at(-1)?.focus(); }
+        else if (!event.shiftKey && document.activeElement === list.at(-1)) { event.preventDefault(); list[0]?.focus(); }
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    drawer.addEventListener('change', closeMenu);
+    window.addEventListener('hashchange', closeMenu);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      drawer.removeEventListener('change', closeMenu);
+      window.removeEventListener('hashchange', closeMenu);
+    };
+  }, [activeSection, closeMenu]);
+
+  const shortLink = (page: NavEntry, name: string) => {
+    if (!available.has(page)) return null;
+    const Icon = ICONS[page];
+    return <a href={navEntries[page].href} aria-current={route.page === page ? 'page' : undefined}><Icon size={20} aria-hidden="true" />{name}</a>;
+  };
+  return <div className={`app-shell${compact ? ' sidebar-collapsed' : ''}`}>
+    {activeSection && <button className="nav-backdrop" type="button" tabIndex={-1} aria-label="关闭导航" onClick={closeMenu} />}
+    <aside ref={sidebar} className={`sidebar${activeSection ? ' open' : ''}`}>
+      <div className="sidebar-head">
+        <button type="button" className="sidebar-toggle" aria-label={compact ? '展开侧栏' : '收起侧栏'} title={compact ? '展开侧栏' : '收起侧栏'} onClick={toggleSidebar}>
+          <BrandMark />{compact ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
+        </button>
+        <strong>统一交易平台</strong>
+        <button className="close-drawer" type="button" onClick={closeMenu} aria-label="收起导航"><X size={20} /></button>
+      </div>
+      <div className="workspace-rail" role="navigation" aria-label="工作区">
+        {groups.map(group => {
+          const [sectionName, SectionIcon] = RAIL[group.id];
+          const single = group.entries.length === 1 ? group.entries[0] : null;
+          const Icon = single ? ICONS[single] : SectionIcon;
+          const label = single === 'daily-report' ? '日报' : single === 'news' ? '快讯'
+            : single === 'var-screener' ? '筛选' : single === 'token-regime' ? '研判' : sectionName;
+          const contents = <><Icon size={21} aria-hidden="true" />{label}{group.id === 'system' && tokenNotice && <span className="nav-dot" />}</>;
+          const cls = current.workspace === group.id ? 'rail-item active' : 'rail-item';
+          return single ? <a key={group.id} className={cls} href={navEntries[single].href} title={navEntries[single].text}
+            aria-label={navEntries[single].text} aria-current={route.page === single ? 'page' : undefined} onClick={closeMenu}>{contents}</a>
+            : <button type="button" className={cls} key={group.id} title={group.label} aria-label={group.label} aria-expanded={activeSection === group.id}
+              aria-controls="module-list" onClick={e => show(group.id, e.currentTarget)}>{contents}</button>;
+        })}
+      </div>
+      <div className="module-drawer" id="module-list">
+        {activeSection && <div className="drawer-heading">
+          <strong>{activeSection === 'all' ? '全部模块' : workspaceLabels[activeSection]}</strong>
+          <button type="button" onClick={closeMenu} aria-label="收起模块列表"><X size={16} /></button>
+        </div>}
+        <nav aria-label="主导航">
+          {groups.filter(group => !activeSection || activeSection === 'all' || activeSection === group.id).map(group =>
+            <div className="nav-group" role="group" aria-label={group.label} key={group.id}>
+              <div className="nav-label" aria-hidden="true">{group.label}</div>
+              {group.entries.map(entry => {
+                const Icon = ICONS[entry], active = entry === route.page;
+                const notice = entry === 'settings' ? tokenNotice : null;
+                return <a key={entry} href={navEntries[entry].href} title={navEntries[entry].text} className={`nav-item${active ? ' active' : ''}`}
+                  aria-current={active ? 'page' : undefined} onClick={activeSection ? closeMenu : undefined}>
+                  <Icon size={16} aria-hidden="true" />
+                  <span className="nav-text">{navEntries[entry].text}{notice && <small className="nav-notice" data-read-token-nav>{notice}</small>}</span>
+                </a>;
+              })}
+            </div>)}
+        </nav>
+        {activeSection && activeSection !== 'all' && <button type="button" className="all-modules" onClick={() => setMenu('all')}>
+          <LayoutGrid size={16} />全部模块<ChevronRight size={15} />
+        </button>}
+      </div>
+      <div className="sidebar-update"><UpdateStatus onExpired={onExpired} onOpen={activeSection ? closeMenu : undefined} /></div>
+    </aside>
+    <div className="workspace">
+      <header className="topbar">
+        <div className="breadcrumb">
+          <button type="button" className="icon-button mobile-menu" aria-label="打开导航" aria-expanded={Boolean(activeSection)} onClick={e => show('all', e.currentTarget)}>
+            <Menu size={20} aria-hidden="true" />
+          </button>
+          <strong>{current.text}</strong>
+        </div>
+        <strong className="terminal-name">统一交易平台</strong>
+        <OpenPages route={route} available={available} />
+        {compact && <button type="button" aria-label="打开全部模块" title="打开全部模块" className="icon-button module-launcher"
+          aria-expanded={activeSection === 'all'} onClick={e => show('all', e.currentTarget)}><Plus size={18} /></button>}
+        <a className="icon-button alert-shortcut" href="#/feishu-alerts" title="飞书告警" aria-label="飞书告警"><BellRing size={17} /></a>
+        <div className="topbar-right">{statusBar}<span className="desk-context">{workspaceLabels[current.workspace]}<ChevronRight size={13} />{current.text}</span></div>
+      </header>
+      {children}
+    </div>
+    <nav className="mobile-quick" aria-label="快捷导航">
+      {shortLink('asset', '资产')}
+      {shortLink('monitor', '行情')}
+      <button type="button" aria-expanded={activeSection === 'trading'} className={current.workspace === 'trading' ? 'active' : ''} onClick={e => show('trading', e.currentTarget)}><ArrowLeftRight size={20} />交易</button>
+      {shortLink('positions', '持仓')}
+      {!available.has('asset') && shortLink('status', '状态')}
+      <button type="button" aria-expanded={activeSection === 'all'} onClick={e => show('all', e.currentTarget)}><LayoutGrid size={19} />更多{tokenNotice && <span className="nav-dot" />}</button>
+    </nav>
+  </div>;
+}
+
+function BrandMark() {
+  return <svg aria-hidden="true" className="brand-mark" viewBox="0 0 36 32" width="34" height="32" fill="currentColor">
+    <path d="M1 20 10 13 10 25 1 32Z" /><path d="M13 12 22 5 22 22 13 29Z" /><path d="M25 7 34 0 34 19 25 26Z" />
+  </svg>;
+}

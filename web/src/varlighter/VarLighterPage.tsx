@@ -11,6 +11,7 @@ import { useLiveResource } from '../use-live-resource.ts';
 import { readFailure } from '../live-resource.ts';
 import type { OrphanRow, PositionSummary, StateRow, StateView } from '../../../src/varlighter/views.ts';
 import { Badge, useWrite } from './parts.tsx';
+import { OverviewChart } from './OverviewChart.tsx';
 import { DexCommandRecovery } from './DexCommandRecovery.tsx';
 import { dexCommand } from './dex-trade-requests.ts';
 import {
@@ -77,7 +78,7 @@ export function VarLighterPage({ tab, onExpired }: { tab: VarLighterTab; onExpir
       : tab === 'accounts' ? lazyTab(<VarLighterAccounts onExpired={onExpired} />)
       : !data
       ? status === 'error' || status === 'offline' ? <StatePanel kind="error" title="读取价差模块失败" detail={error?.message ?? '网络离线'} /> : <StatePanel kind="loading" title="加载中…" />
-      : tab === 'overview' ? <Overview view={data} signalTime={status === 'ready' ? data.now : null} onChanged={live.refresh} />
+      : tab === 'overview' ? <Overview view={data} signalTime={status === 'ready' ? data.now : null} onChanged={live.refresh} onExpired={onExpired} />
         : tab === 'ready' ? lazyTab(<VarLighterLive part="live" stateView={data} onStateChanged={live.refresh} onExpired={onExpired} />)
           : lazyTab(<VarLighterReady view={data} fresh={status === 'ready'} onChanged={live.refresh} onExpired={onExpired} />)}
   </div>;
@@ -100,7 +101,7 @@ function Health({ view }: { view: StateView }) {
   return <div className="vl-sources" aria-label="数据来源"><span className={`vl-chip ${tone}`} title={issues.join('\n') || undefined}><i />{issues.length ? `${issues.length} 项异常` : '数据正常'}</span></div>;
 }
 
-function Overview({ view, signalTime, onChanged }: { view: StateView; signalTime: number | null; onChanged: () => Promise<void> }) {
+function Overview({ view, signalTime, onChanged, onExpired }: { view: StateView; signalTime: number | null; onChanged: () => Promise<void>; onExpired: () => void }) {
   const dialog = useDialogGuard();
   const dialogRef = useRef(dialog);
   dialogRef.current = dialog;
@@ -121,6 +122,15 @@ function Overview({ view, signalTime, onChanged }: { view: StateView; signalTime
     () => sortRows(view.rows.filter(row => matchesQuery(row, deferred) && (!onlyEnabled || overviewRowMatchesEnabled(row))), sort.key, sort.descending, signalTime),
     [view.rows, deferred, onlyEnabled, sort.key, sort.descending, signalTime],
   );
+  // 保留完整配对键，防止排行刷新时切走用户正在查看的同名配对。
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const selected = rows.find(item => item.key === selectedKey) ?? rows[0];
+  const currentKey = selected?.key;
+  useEffect(() => { if (currentKey) setSelectedKey(currentKey); }, [currentKey]);
+  const showPair = useCallback((key: string) => {
+    setSelectedKey(key);
+    if (matchMedia('(max-width:960px)').matches) document.querySelector('.vl-inspector')?.scrollIntoView({ block: 'start' });
+  }, []);
   // 样本过期的行不算机会：最后一个样本到过线不代表现在还在线上。
   const hits = useMemo(() => view.rows.filter(row => !sampleStale(row, signalTime) && (signal(row)?.gap ?? -1) >= 0).length, [view.rows, signalTime]);
   const trading = view.trading;
@@ -168,7 +178,7 @@ function Overview({ view, signalTime, onChanged }: { view: StateView; signalTime
   }, []);
   const busy = enableWrite.busy !== null;
   return <>
-    <div className="vl-sources" aria-label="概览">
+    <div className="vl-sources vl-summary" aria-label="概览">
       <span className={`vl-chip ${trading.on ? 'ok' : 'warn'}`}><i />实盘{trading.on ? '运行中' : '关闭'}</span>
       <span className="vl-chip">今日 {signedUsd(trading.todayNetUsd)}</span>
       <span className="vl-chip">持仓 {trading.open} 笔</span>
@@ -176,19 +186,23 @@ function Overview({ view, signalTime, onChanged }: { view: StateView; signalTime
     </div>
     {view.orphans?.length ? <Orphans view={view} rows={view.orphans} write={orphanWrite} onChanged={onChanged} />
       : orphanWrite.message ? <div className="vl-actions"><Callout tone={orphanWrite.message.tone}>{orphanWrite.message.text}</Callout><button type="button" className="button secondary" onClick={orphanWrite.clear}>知道了</button></div> : null}
-    <section className="panel" aria-label="价差总览">
+    <div className="vl-overview-layout">
+    <section className="panel vl-pair-list" aria-label="价差总览">
       <div className="vl-toolbar">
+        <h2>配对列表</h2>
+        <span className="muted">{rows.length} / {view.rows.length} · 单位基点</span>
+        <span className="grow" />
         <input type="search" value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索代码" aria-label="筛选标的" />
         <label><input type="checkbox" checked={onlyEnabled} onChange={event => setOnlyEnabled(event.target.checked)} />只看已启用</label>
-        <span className="grow" />
-        <span className="muted">{rows.length} / {view.rows.length} · 单位基点</span>
       </div>
       {enableWrite.message ? <div className="vl-actions vl-pause"><Callout tone={enableWrite.message.tone}>{enableWrite.message.text}</Callout></div> : null}
       {rows.length ? <div className="vl-table vl-overview"><table>
         <thead><tr>{header('symbol', '标的', false)}<th>策略</th>{header('mid', '价差')}{header('gap', '距开仓', false)}</tr></thead>
-        <tbody>{rows.map(row => <PairRow key={row.key} row={row} now={view.now} signalTime={signalTime} busy={busy} unlinked={isLegacyUnlinked(row, trading.pairs)} onChangeMode={onChangeMode} />)}</tbody>
+        <tbody>{rows.map(row => <PairRow key={row.key} row={row} now={view.now} signalTime={signalTime} selected={row.key === currentKey} onSelect={showPair} busy={busy} unlinked={isLegacyUnlinked(row, trading.pairs)} onChangeMode={onChangeMode} />)}</tbody>
       </table></div> : <TableEmpty>{view.rows.length ? '没有符合筛选的配对' : view.sources.venues.some(item => item.catalog.ok) ? '还没有配对的报价；可在「设置」开启自动配对或添加手动配对' : '正在读取各场所的目录…'}</TableEmpty>}
     </section>
+    {selected && <OverviewChart key={`${view.startedAt}:${view.settings.revision}`} row={selected} signalTime={signalTime} onExpired={onExpired} />}
+    </div>
   </>;
 }
 
@@ -260,7 +274,7 @@ function ModeCell({ row, busy, unlinked, onChangeMode }: RowProps) {
   </td>;
 }
 
-const PairRow = memo(function PairRow(props: RowProps) {
+const PairRow = memo(function PairRow(props: RowProps & { selected: boolean; onSelect: (key: string) => void }) {
   const { row, now, signalTime } = props;
   const progress = entryProgress(row);
   const stale = sampleStale(row, signalTime);
@@ -269,9 +283,13 @@ const PairRow = memo(function PairRow(props: RowProps) {
   const sides = !stale && progress && progress.deviation > 0 ? directionSides(progress.direction, row.a.venue, row.b.venue) : null;
   const gate = gateNote(row, signalTime);
   const flagged = row.identity === 'mismatch' || (row.identity === 'review' && !row.eligible);
-  return <tr className={reached ? gate?.tone === 'bad' ? 'vl-hit vl-blocked' : 'vl-hit' : undefined}>
-    <td><span className="vl-symbol">{row.symbol}</span>{flagged ? <Badge tone={row.identity === 'mismatch' ? 'bad' : 'warn'}>{IDENTITY_LABELS[row.identity]}</Badge> : null}
-      <small>{venueShort(row.a.venue)}↔{venueShort(row.b.venue)}{row.custom ? ' · 手动' : ''}</small></td>
+  return <tr data-selected={props.selected} className={reached ? gate?.tone === 'bad' ? 'vl-hit vl-blocked' : 'vl-hit' : undefined}>
+    <td><button type="button" className="vl-pair-pick" aria-pressed={props.selected}
+        aria-label={`查看 ${row.symbol} ${venueShort(row.a.venue)}↔${venueShort(row.b.venue)} 走势`} onClick={() => props.onSelect(row.key)}>
+        <span className="vl-symbol">{row.symbol}</span>
+        <small>{venueShort(row.a.venue)}↔{venueShort(row.b.venue)}{row.custom ? ' · 手动' : ''}</small>
+      </button>
+      {flagged ? <Badge tone={row.identity === 'mismatch' ? 'bad' : 'warn'}>{IDENTITY_LABELS[row.identity]}</Badge> : null}</td>
     <ModeCell {...props} />
     <td className="num"><span className={stale ? 'vl-dim' : undefined}>{bps(row.mid)}</span>
       {stale ? <small className="vl-warn">{row.sampleAt ? `${age(row.sampleAt, now)}的数据` : '暂无数据'}</small>

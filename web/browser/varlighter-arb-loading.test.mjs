@@ -112,6 +112,48 @@ async function createArbSite(t, onStore = null, withLiveKeys = false) {
   return { site, engine, growthBySym, pairKeys, tick };
 }
 
+test('DEX 总览只有选中配对读取历史，切换、筛选与查看过期样本均不触发策略写入', async t => {
+  const browser = await launchBrowser();
+  try {
+    const { site, pairKeys } = await createArbSite(t);
+    const page = await openPage(t, browser, site, viewport);
+    const reads = [], writes = [];
+    page.on('request', request => {
+      const url = new URL(request.url());
+      if (url.pathname === '/api/varlighter/symbol') reads.push(url.searchParams.get('symbol'));
+      if (url.pathname.startsWith('/api/varlighter/') && request.method() !== 'GET') writes.push(url.pathname);
+    });
+    await page.goto(`${site.origin}/#/varlighter`);
+    const plot = page.locator('.vl-history .svg-plot-surface');
+    await plot.waitFor();
+    assert.equal(reads.length, 1);
+    const second = pairKeys.find(key => key !== reads[0]);
+    const pick = page.locator('.vl-pair-pick[aria-pressed=false]').first();
+    const held = await nextRequest(page, '**/api/varlighter/symbol?*');
+    await pick.click();
+    const route = await held.taken;
+    assert.equal(reads.at(-1), second);
+    assert.equal(await plot.count(), 0, '切配对后不展示上一次曲线');
+    await route.continue();
+    await plot.waitFor();
+    // 冷启动时总览可能尚未采到第一条实时样本。库里的末个历史点固定在六分钟前。
+    await page.locator('.vl-history-caption').getByText(/样本已过期/).waitFor();
+    assert.equal(await page.locator('.vl-threshold').count(), 0);
+    await page.getByRole('button', { name: '15m', exact: true }).click();
+    assert.deepEqual(reads, [reads[0], second], '十五分钟共用一小时请求');
+    await page.getByRole('searchbox', { name: '筛选标的' }).fill('NO_SUCH_PAIR');
+    await page.getByText('没有符合筛选的配对').waitFor();
+    assert.equal(await plot.count(), 0);
+    await page.setViewportSize(mobile);
+    await page.getByRole('searchbox', { name: '筛选标的' }).fill('NVDA');
+    await plot.waitFor();
+    assert.equal(reads.at(-1), pairKeys[0]);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth
+      && document.querySelector('.vl-inspector').getBoundingClientRect().bottom <= document.querySelector('.vl-pair-list').getBoundingClientRect().top), true);
+    assert.deepEqual(writes, []);
+  } finally { await browser.close(); }
+});
+
 test('DEX 自适应套利页与 /state 并发加载、优先采用 ArbView.settingsRevision 切模式，且口径变更不残留旧示波器快照（1280×800 与 390×844）', async t => {
   const browser = await launchBrowser();
   try {

@@ -1,4 +1,4 @@
-import { Activity, Bell, Star, ChevronDown, ChevronLeft, ChevronRight, RefreshCw, Search, SlidersHorizontal, X } from 'lucide-react';
+import { Activity, Bell, ChartNoAxesCombined, Check, Star, ChevronDown, ChevronLeft, ChevronRight, RefreshCw, Search, SlidersHorizontal, X } from 'lucide-react';
 import { Fragment, lazy, Suspense, useDeferredValue, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
 // perpetual.css first: the detail components' own styles load after it, as in the workbench (they are lazy chunks there).
 import './perpetual.css';
@@ -11,7 +11,7 @@ import { usePerpetualMarketMetrics } from './use-perpetual-market-metrics.ts';
 import { usePerpetualFundingHistory } from './use-perpetual-funding-history.ts';
 import { usePerpetualScannerData } from './use-perpetual-scanner-data.ts';
 import { usePerpetualQuality } from './use-perpetual-quality.ts';
-import { evaluateOpportunityQuality, pairQualityHistory, qualityPairKey, type OpportunityQuality } from '../../src/vendor/perpetual-quality.ts';
+import { evaluateOpportunityQuality, pairQualityHistory, qualityPairKey, type OpportunityQuality, type PairQualityHistory } from '../../src/vendor/perpetual-quality.ts';
 import { compileScannerRanges, evaluateScannerRanges, parseScannerRangeInputs, type ScannerRangeId, type ScannerRangeInputs } from './perpetual-scanner-filters.ts';
 import { ScannerRangeFilters } from './PerpetualScannerFilters.tsx';
 import { createScannerDataPairSelector, scannerDataHistoryForPair } from '../../src/vendor/perpetual-scanner-data.ts';
@@ -92,6 +92,13 @@ const sortableScannerColumns = new Set<string>(["fundingSpread", "annualized", "
 const preferencesKey = "market-monitor:perpetual:v1";
 const qualityBudgetKey = "market-monitor:perpetual-quality-budget:v1";
 const pageSize = 30;
+// Keep the comparison fields in view before the wider set of optional metrics.
+const primaryColumns: readonly ScannerColumnId[] = ["pair", "spread", "fundingSpread", "quote"];
+const rankColumns = [
+  ...primaryColumns.map(id => SCANNER_COLUMNS.find(column => column.id === id)!),
+  { id: "tradeEntry" } as const,
+  ...SCANNER_COLUMNS.filter(column => !primaryColumns.includes(column.id)),
+];
 const emptyQuotes: PerpetualQuote[] = [];
 const emptyExchanges: PerpetualExchange[] = [];
 const emptySpreads: PerpetualSpread[] = [];
@@ -183,6 +190,90 @@ function QuoteDetails({ quotes, venues, mode, now, staleAfterMs, standalone = fa
 const PerpetualChart = lazy(() => import('./PerpetualChart.tsx'));
 const PerpetualHolding = lazy(() => import('./PerpetualHolding.tsx'));
 const PerpetualTrend = lazy(() => import('./PerpetualTrend.tsx'));
+
+function fundingDifference(row: PerpetualSpread, now: number) {
+  const long = normalizedFunding8h(row.long, now), short = normalizedFunding8h(row.short, now);
+  return long === null || short === null ? null : short - long;
+}
+
+function QuotePreview({ row, venues, now, stale, paused, mode, funding, slippage, history, historyError,
+  favorite, onFavorite, onInspect, onChart, onAlert }: {
+  row: PerpetualSpread;
+  venues: Map<string, PerpetualExchange>;
+  now: number;
+  stale: boolean;
+  paused: boolean;
+  mode: PerpetualPriceMode;
+  funding: boolean;
+  slippage: number;
+  history?: PairQualityHistory;
+  historyError: string | null | undefined;
+  favorite: boolean;
+  onFavorite: () => void;
+  onInspect: () => void;
+  onChart: () => void;
+  onAlert: () => void;
+}) {
+  const varPair = isVariationalRow(row);
+  const carry = fundingDifference(row, now);
+  const fundingPct = carry === null ? null : carry * 100;
+  const mark = mode === "mark";
+  const hasNet = !varPair && !mark && finite(row.netSpreadPercent);
+  const grossLabel = mark ? "标记价差" : "开仓毛价差";
+  const mainLabel = funding ? "资金费差 / 8h" : hasNet ? "净价差" : grossLabel;
+  const mainValue = funding ? fundingPct : hasNet ? row.netSpreadPercent! : row.spreadPercent;
+  const showTrend = paused && !varPair;
+  const quoteUnit = row.crossCurrency ? `${row.long.quoteCurrency} · ${row.short.quoteCurrency}` : row.long.quoteCurrency;
+  return <aside className="scanner-preview" id="perp-preview" aria-label="组合快速查看" tabIndex={-1}>
+    <header>
+      <h2>{row.base} <span>/ {quoteUnit}</span></h2>
+      <button type="button" className={`perp-star${favorite ? " is-favorite" : ""}`} aria-label={favorite ? "移除当前组合自选" : "收藏当前组合"} aria-pressed={favorite} onClick={onFavorite}><Star size={18} fill={favorite ? "currentColor" : "none"}/></button>
+    </header>
+    <div className="scanner-preview-value">
+      <span>{mainLabel}</span>
+      <strong className={stale ? "is-stale" : scannerPolarity(mainValue)}>{percent(mainValue, funding ? 4 : 3)}</strong>
+    </div>
+    <div className="scanner-preview-source">
+      <span className={stale || paused ? "is-warning" : ""}>{paused ? "列表已暂停" : "本页首行"}{stale ? " · 已过期，仅供核对" : ""}</span>
+      <span>{varPair ? "资金费" : "报价"} {stamp(row.updatedAt)}</span>
+    </div>
+    {showTrend ? <LazyBoundary key={perpetualSpreadKey(row)} what="价差走势" className="perp-notice">
+      <Suspense fallback={<p role="status">正在加载价差走势…</p>}>
+        <PerpetualTrend history={history} now={now} crossCurrency={row.crossCurrency} error={historyError}/>
+      </Suspense>
+    </LazyBoundary> : null}
+    <div className="scanner-preview-legs">
+      {(["long", "short"] as const).map(side => {
+        const quote = row[side];
+        const label = quote.exchange === VARIATIONAL_EXCHANGE_ID || mark ? "标记" : varPair ? "参考" : side === "long" ? "卖一" : "买一";
+        return <div key={side}>
+          <ScannerLeg quote={quote} name={venues.get(quote.exchange)?.name ?? quote.exchange} side={side} now={now}/>
+          <span>{label}</span>
+          <strong>{price(side === "long" ? row.buyPrice : row.sellPrice)} <small>{quote.quoteCurrency}</small></strong>
+        </div>;
+      })}
+    </div>
+    <dl>
+      {!varPair ? <><dt>{grossLabel}{row.fxAdjusted ? " · 已换汇" : ""}</dt><dd className={scannerPolarity(row.spreadPercent)}>{percent(row.spreadPercent)}</dd></> : null}
+      {hasNet ? <>
+        <dt>双腿往返手续费</dt><dd>{finite(row.roundTripFeePercent) ? `${row.roundTripFeePercent.toFixed(3)}%` : "—"}</dd>
+        <dt>滑点预算</dt><dd>{slippage.toFixed(3)}%</dd>
+        <dt>净价差</dt><dd className={scannerPolarity(row.netSpreadPercent!)}>{percent(row.netSpreadPercent!)}</dd>
+      </> : null}
+      <dt>资金费差 / 8h</dt><dd className={scannerPolarity(fundingPct)}>{scannerPercent(fundingPct)}</dd>
+      {funding ? <><dt>资金费预估年化</dt><dd>{percent(annualizedFundingPercent(carry), 1)}</dd></> : null}
+    </dl>
+    <p className="scanner-preview-note">{varPair ? "Variational 无实时盘口，仅对比资金费。" : mark ? "标记价仅供参考，不计算净价差。" : hasNet ? "净价差未计资金费和退出价差。" : "成本数据不全，暂不估算净价差。"}{row.fxAdjusted ? "换汇手续费另计。" : ""}</p>
+    <footer>
+      <button type="button" className="perp-refresh" onClick={onInspect}>{paused ? "恢复列表" : varPair || row.crossCurrency ? "暂停看详情" : "暂停看 1h 走势"}</button>
+      {!varPair ? <>
+        <button type="button" className="perp-refresh" onClick={onChart}><ChartNoAxesCombined size={15} aria-hidden="true"/>K 线</button>
+        <button type="button" className="perp-refresh" onClick={onAlert}><Bell size={14} aria-hidden="true"/>设置提醒</button>
+      </> : null}
+    </footer>
+  </aside>;
+}
+
 const PerpetualPaper = lazy(() => import('./PerpetualPaper.tsx'));
 const FundingRanking = lazy(() => import('./FundingRanking.tsx'));
 const PerpetualVarDetail = lazy(() => import('./PerpetualVarDetail.tsx'));
@@ -208,6 +299,7 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, varSc
   const marketActive = opportunitiesActive || workspace === "chart";
   const [inspection, setInspection] = useState<{
     key: string;
+    previewOnly: boolean;
     base: string;
     snapshot: PerpetualSnapshot;
     ranking: PerpetualSpread[];
@@ -248,7 +340,7 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, varSc
   const quoteRanges = useMemo(() => compileScannerRanges(parseScannerRangeInputs({ spread: rangeInputs.spread, fundingSpread: rangeInputs.fundingSpread, annualized: rangeInputs.annualized })), [rangeInputs.spread, rangeInputs.fundingSpread, rangeInputs.annualized]);
   const [toolsOpen, setToolsOpen] = useState(false);
   const [toolsVisited, setToolsVisited] = useState(false);
-  const visibleColumns = useMemo(() => SCANNER_COLUMNS.filter(column => scanner.columns.includes(column.id)), [scanner.columns]);
+  const visibleColumns = useMemo(() => rankColumns.filter(column => column.id === "tradeEntry" || scanner.columns.includes(column.id)), [scanner.columns]);
   const categorySet = useMemo(() => new Set(scanner.categories), [scanner.categories]);
   const hasColumn = (id: ScannerColumnId) => scanner.columns.includes(id);
   const [qualityBudget, setQualityBudget] = useState(defaultQualityBudget);
@@ -501,6 +593,12 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, varSc
     }
     return lookup;
   }, [pageGroups]);
+  // Preview follows the current page without opening an inspection or subscribing to extra feeds.
+  const preview = view !== "rank" ? null : expanded ? rows.find(row => perpetualSpreadKey(row) === expanded) : rows[0];
+  const previewKey = preview ? perpetualSpreadKey(preview) : null;
+  const previewStale = Boolean(preview && (isVariationalRow(preview)
+    ? !activeVarRestAt || now - activeVarRestAt > activeVarStaleAfterMs || fundingDifference(preview, now) === null
+    : expired || now - preview.updatedAt > (data?.staleAfterMs ?? 30_000)));
   const shownChildren = openPageGroup ? Math.min(openPageGroup.others.length, childLimit) : 0;
   const lastShownKey = openPageGroup ? perpetualSpreadKey(shownChildren ? openPageGroup.others[shownChildren - 1] : openPageGroup.lead) : null;
   const qualityPairs = useMemo(() => rows.flatMap(row => isVariationalRow(row) ? [] : [{ base: row.base, longKey: `${row.long.exchange}:${row.long.symbol}`, shortKey: `${row.short.exchange}:${row.short.symbol}`, ...(perpetualSpreadKey(row) === expanded ? { includeSeries: true } : {}) }]), [rows, expanded]);
@@ -657,12 +755,13 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, varSc
     const url = perpetualWorkspaceLink(window.location.href, next);
     if (url !== window.location.href) window.history.pushState(window.history.state, "", url);
   }
-  function inspect(row: PerpetualSpread, toggle = false, tab: DetailTab = "execution") {
+  function inspect(row: PerpetualSpread, toggle = false, tab: DetailTab = "execution", previewOnly = false) {
     const key = perpetualSpreadKey(row), base = row.base;
-    if (toggle && expanded === key) { setInspection(null); return; }
+    if (toggle && expanded === key && (previewOnly || !inspection?.previewOnly)) { setInspection(null); return; }
     setDetailTab(tab);
-    if (data) setInspection(previous => previous ? { ...previous, key, base } : {
+    if (data) setInspection(previous => previous ? { ...previous, key, base, previewOnly } : {
       key,
+      previewOnly,
       base,
       snapshot: data,
       ranking,
@@ -794,7 +893,7 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, varSc
       </ScannerMenu>
       <label className="perp-search"><Search size={14} aria-hidden="true"/><input aria-label="搜索币种" placeholder="筛选币种…" value={filters.search} maxLength={40} onChange={event => updateFilters({ search: event.target.value.toUpperCase() })}/>{filters.search ? <button type="button" aria-label="清空搜索" onClick={() => updateFilters({ search: "" })}><X size={13}/></button> : null}</label>
       <button id="perpetual-filter-toggle" type="button" className={`perp-tool-button ${filtersOpen || ranges.active.length ? "is-selected" : ""}`} aria-expanded={filtersOpen} aria-controls="perpetual-filters" onClick={() => setFiltersOpen(value => !value)}><SlidersHorizontal size={14}/>筛选{ranges.active.length ? <span>{ranges.active.length}</span> : null}<ChevronDown size={12}/></button>
-      {view === "rank" ? <ScannerMenu label={`显示列（${visibleColumns.length} / ${SCANNER_COLUMNS.length}）`}>
+      {view === "rank" ? <ScannerMenu label={`显示列（${scanner.columns.length} / ${SCANNER_COLUMNS.length}）`}>
         <div className="scanner-menu-actions"><button type="button" onClick={() => setScanner(previous => ({ ...previous, columns: defaultScannerPreferences.columns }))}>恢复默认列</button></div>
         {SCANNER_COLUMNS.map(column => <label key={column.id}><input type="checkbox" checked={hasColumn(column.id)} onChange={() => toggleColumn(column.id)}/>{column.label}</label>)}
       </ScannerMenu> : null}
@@ -855,7 +954,28 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, varSc
     {view === "rank" && marketMetricsError ? <p className="perp-quality-notice" role="status">{marketMetricsError}</p> : null}
     {filters.crossCurrency ? <p className="perp-currency-warning">{fxError || (fx ? `汇率快照 ${stamp(fx.generatedAt)} · 仅纳入有新鲜买卖汇率的组合；USD 等缺失汇率不假定等于 1。换汇手续费另计。` : "正在读取现货汇率，缺失汇率的跨币组合暂不参与排名。")}</p> : null}
     {filters.crossCurrency && fx ? <details className="perp-fx-details"><summary>查看每条汇率的来源时间与买卖价</summary><div>{["USDC", "USD1", "USDG", "USD"].map(currency => { const rate = fx.rates[currency]; return <p key={currency}><strong>{currency} / USDT</strong> · {rate ? <>买 {rate.bid.toFixed(6)} / 卖 {rate.ask.toFixed(6)} · 源时间 {stamp(rate.at)}{now - rate.at > fx.staleAfterMs ? " · 已过期" : ""}</> : "未纳入"}{fx.reasons?.[currency] ? <span> · {fx.reasons[currency]}</span> : null}</p>; })}</div></details> : null}
-    {view === "quotes" ? <><p className="perp-quotes-caption">平台组合与价差阈值仅影响排名。此处保留原始合约单位，独立合约不参与跨所比较。</p><div className="perp-table-wrap"><QuoteDetails quotes={quoteRows} venues={venues} mode={filters.priceMode} now={now} staleAfterMs={data?.staleAfterMs ?? 30_000} standalone/>{!quoteRows.length ? <div className="perp-empty"><strong>暂无符合条件的报价</strong><p>{!data || !quotes.length ? emptyMessage : "可以调整币种搜索或交易所筛选。"}</p></div> : null}</div></> : <div className="perp-table-wrap scanner-table-wrap" tabIndex={0} role="region" aria-label="套利组合表格，可横向滚动"><table className="perp-table perp-scanner-table"><thead><tr><th scope="col">币种</th><th scope="col" data-column="tradeEntry">交易入口<small>仅预填合约</small></th>{visibleColumns.map(column => {
+    <div className={preview ? "scanner-split" : undefined}>
+      {preview && previewKey ? <QuotePreview
+        row={preview} venues={allVenues} now={now} stale={previewStale} paused={paused}
+        mode={filters.priceMode} funding={fundingSort} slippage={qualityBudget.slippagePercent}
+        history={pairQualityHistory(preview, qualityReport)} historyError={qualityError || qualityReport?.error}
+        favorite={favoritePairs.has(previewKey)} onFavorite={() => toggleFavorite(preview)}
+        onInspect={() => inspect(preview, true, isVariationalRow(preview) ? "execution" : "quality", !isVariationalRow(preview) && !preview.crossCurrency)}
+        onChart={() => openChart(preview)} onAlert={() => configureAlert(preview)}/> : null}
+      <div className="scanner-rank-list">
+      {view === "rank" ? <header className="scanner-rank-head">
+        <h2>{fundingSort ? "资金费排行" : "价差排行"} <span>{totalItems}</span></h2>
+        <div>
+          {!fundingSort && filters.priceMode === "book" ? <select aria-label="排行价差口径" value={netSort ? "net" : "gross"} onChange={event => updateFilters({ sortBy: event.target.value === "net" ? "net" : "gross" })}>
+            <option value="gross">毛价差</option><option value="net">净价差</option>
+          </select> : null}
+          <select aria-label="排行报价口径" value={filters.priceMode} onChange={event => updateFilters({ priceMode: event.target.value as PerpetualPriceMode })}>
+            <option value="book">买卖盘口</option><option value="mark">标记价格</option>
+          </select>
+        </div>
+      </header> : null}
+    {view === "quotes" ? <><p className="perp-quotes-caption">平台组合与价差阈值仅影响排名。此处保留原始合约单位，独立合约不参与跨所比较。</p><div className="perp-table-wrap"><QuoteDetails quotes={quoteRows} venues={venues} mode={filters.priceMode} now={now} staleAfterMs={data?.staleAfterMs ?? 30_000} standalone/>{!quoteRows.length ? <div className="perp-empty"><strong>暂无符合条件的报价</strong><p>{!data || !quotes.length ? emptyMessage : "可以调整币种搜索或交易所筛选。"}</p></div> : null}</div></> : <div className="perp-table-wrap scanner-table-wrap" tabIndex={0} role="region" aria-label="套利组合表格，可横向滚动"><table className="perp-table perp-scanner-table"><thead><tr><th scope="col">币种</th>{visibleColumns.map(column => {
+      if (column.id === "tradeEntry") return <th key={column.id} scope="col" data-column={column.id}>交易入口<small>仅预填合约</small></th>;
       const sortable = (sortableScannerColumns.has(column.id) || (varModeActive && column.id === "fundingStability")) ? column.id as ScannerSortColumn : null;
       const sorted = activeSort.column === column.id;
       const dualLeg = column.id === "volume" || column.id === "openInterest" || column.id === "quote";
@@ -869,7 +989,7 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, varSc
       </th>;
     })}<th scope="col"><span className="perp-sr-only">展开组合详情</span></th></tr></thead>
       <tbody>{rows.map(row => {
-        const rowKey = perpetualSpreadKey(row), isExpanded = expanded === rowKey;
+        const rowKey = perpetualSpreadKey(row), isSelected = expanded === rowKey, isExpanded = isSelected && !inspection?.previewOnly;
         const detailId = `perp-detail-${encodeURIComponent(rowKey)}`;
         const varMeta = activeVarMetaByKey.get(rowKey);
         const isVar = Boolean(varMeta);
@@ -889,8 +1009,7 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, varSc
         const isFavorite = favoritePairs.has(rowKey);
         const history = isVar ? undefined : pairQualityHistory(row, qualityReport);
         const historicalDeviation = history && !row.crossCurrency && filters.priceMode === "book" && history.spread.samples >= 30 && history.spread.coverage >= .5 && history.spread.lastAt && now - history.spread.lastAt <= 180_000 && finite(history.spread.mean) ? (row.spreadPercent - history.spread.mean) * 100 : null;
-        const longFunding = normalizedFunding8h(row.long, now), shortFunding = normalizedFunding8h(row.short, now);
-        const fundingSpread = longFunding === null || shortFunding === null ? null : shortFunding - longFunding;
+        const fundingSpread = fundingDifference(row, now);
         const fundingScenario = isVar ? undefined : fundingScenarios?.get(rowKey);
         const category = scannerPairCategory(row);
         const categoryLabel = SCANNER_CATEGORIES.find(item => item.id === category)?.label ?? "未分类";
@@ -905,7 +1024,8 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, varSc
         const longMetric = effectivePageMetrics?.[historyPair.longKey];
         const shortMetric = effectivePageMetrics?.[historyPair.shortKey];
         const varStab = varMeta?.stability ?? null;
-        const cells: Record<ScannerColumnId, ReactNode> = {
+        const cells: Record<ScannerColumnId | "tradeEntry", ReactNode> = {
+          tradeEntry: <div className="scanner-trade-entries"><NativeSpreadImportButton row={row} pairLabel={pairLabel} options={nativeImportOptions} readNow={readNow} varMeta={varNativeMeta}/></div>,
           type: <span className="scanner-type-tag" title={categoryLabel} aria-label={categoryLabel}>{category === "crypto" ? "C" : category === "unknown" ? "?" : "R"}</span>,
           pair: <button type="button" className="scanner-pair scanner-chart-link" aria-label={isVar ? `展开 Variational 资金费历史与稳定度：${pairLabel}` : `创建价差图表：${pairLabel}`} onClick={() => isVar ? inspect(row, true, "execution") : openChart(row)}><ScannerLeg quote={row.long} name={allVenues.get(row.long.exchange)?.name ?? row.long.exchange} side="long" now={now}/><ScannerLeg quote={row.short} name={allVenues.get(row.short.exchange)?.name ?? row.short.exchange} side="short" now={now}/></button>,
           funding: <><ScannerFundingRate quote={row.long} now={now} inferredInterval={Boolean(varMeta && varMeta.varSide === "long" && varMeta.fundingIntervalInferred)}/><ScannerFundingRate quote={row.short} now={now} inferredInterval={Boolean(varMeta && varMeta.varSide === "short" && varMeta.fundingIntervalInferred)}/></>,
@@ -959,12 +1079,19 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, varSc
           time: <div className="scanner-time"><time dateTime={new Date(row.updatedAt).toISOString()}>{stamp(row.updatedAt)}</time><small><QuoteAge at={row.updatedAt} readNow={readNow}/>{paused ? (!isVar && now - row.updatedAt > (data?.staleAfterMs ?? 30_000) ? " · 已过期" : " · 已暂停") : ""}</small></div>,
           quality: isVar ? <span className="scanner-var-unsupported" title="Variational 无实时盘口 WS，不参与盘口质量评分">—</span> : <QualityCell quality={quality!} pairLabel={pairLabel} onInspect={() => inspect(row, false, "quality")}/>,
         };
-        return <Fragment key={rowKey}><tr className={`${isExpanded ? "perp-row-expanded " : ""}${rowGroup?.child ? "scanner-group-child " : ""}${isVar ? "scanner-var-row " : ""}scanner-chart-row`} data-var-row={isVar ? "1" : undefined} onClick={event => { const target = event.target as HTMLElement; if (event.currentTarget.contains(target) && !target.closest('button, a, input, select, summary, [data-native-spread-import]')) { if (isVar) inspect(row, true, "execution"); else openChart(row); } }}>
-          <th scope="row" className="perp-base-cell"><button type="button" className={`perp-star ${isFavorite ? "is-favorite" : ""}`} aria-label={`${isFavorite ? "移除" : "收藏"}组合：${pairLabel}`} aria-pressed={isFavorite} onClick={() => toggleFavorite(row)}><Star size={15} fill={isFavorite ? "currentColor" : "none"}/></button><div><strong>{row.base}{rowGroup && !rowGroup.child && rowGroup.group.others.length ? <button type="button" className="scanner-group-toggle" aria-expanded={openGroup === row.base} aria-label={`${openGroup === row.base ? "收起" : "展开"} ${row.base} 的其他 ${rowGroup.group.others.length} 个组合`} onClick={() => toggleGroup(row.base)}>+{rowGroup.group.others.length}<ChevronDown size={11} aria-hidden="true"/></button> : null}</strong><small>{row.crossCurrency ? `${row.long.quoteCurrency} / ${row.short.quoteCurrency}` : row.long.quoteCurrency}{row.fxAdjusted ? " · 已换汇" : isVar && row.crossCurrency ? " · 跨币结算" : ""}</small></div></th>
-          <td data-column="tradeEntry"><div className="scanner-trade-entries"><NativeSpreadImportButton row={row} pairLabel={pairLabel} options={nativeImportOptions} readNow={readNow} varMeta={varNativeMeta}/></div></td>
-          {visibleColumns.map(column => <td key={column.id} data-column={column.id} className="scanner-number">{cells[column.id]}</td>)}
+        return <Fragment key={rowKey}><tr data-preview={rowKey === previewKey ? "true" : undefined} className={`${isExpanded ? "perp-row-expanded " : ""}${rowGroup?.child ? "scanner-group-child " : ""}${isVar ? "scanner-var-row " : ""}scanner-chart-row`} data-var-row={isVar ? "1" : undefined} onClick={event => { const target = event.target as HTMLElement; if (event.currentTarget.contains(target) && !target.closest('button, a, input, select, summary, [data-native-spread-import]')) { if (isVar) inspect(row, true, "execution"); else openChart(row); } }}>
+          <th scope="row" className="perp-base-cell">
+            <button type="button" className="scanner-preview-toggle" aria-label={`${isSelected ? "恢复列表" : "暂停列表并查看"} ${pairLabel}`} aria-pressed={isSelected} aria-controls="perp-preview" onClick={() => {
+              inspect(row, true, isVar ? "execution" : "quality", !isVar && !row.crossCurrency);
+              if (!isSelected) requestAnimationFrame(() => {
+                const panel = document.getElementById("perp-preview");
+                if (panel && getComputedStyle(panel).position !== "sticky") panel.focus();
+              });
+            }}><span>{rowKey === previewKey ? <Check size={13} aria-hidden="true"/> : null}</span></button>
+            <button type="button" className={`perp-star ${isFavorite ? "is-favorite" : ""}`} aria-label={`${isFavorite ? "移除" : "收藏"}组合：${pairLabel}`} aria-pressed={isFavorite} onClick={() => toggleFavorite(row)}><Star size={15} fill={isFavorite ? "currentColor" : "none"}/></button><div><strong>{row.base}{rowGroup && !rowGroup.child && rowGroup.group.others.length ? <button type="button" className="scanner-group-toggle" aria-expanded={openGroup === row.base} aria-label={`${openGroup === row.base ? "收起" : "展开"} ${row.base} 的其他 ${rowGroup.group.others.length} 个组合`} onClick={() => toggleGroup(row.base)}>+{rowGroup.group.others.length}<ChevronDown size={11} aria-hidden="true"/></button> : null}</strong><small>{row.crossCurrency ? `${row.long.quoteCurrency} / ${row.short.quoteCurrency}` : row.long.quoteCurrency}{row.fxAdjusted ? " · 已换汇" : isVar && row.crossCurrency ? " · 跨币结算" : ""}</small></div></th>
+          {visibleColumns.map(column => <td key={column.id} data-column={column.id} className={column.id === "tradeEntry" ? undefined : "scanner-number"}>{cells[column.id]}</td>)}
           <td className="perp-expand-cell"><button type="button" aria-label={`${isExpanded ? "收起" : "展开"} ${pairLabel} ${isVar ? "Variational 历史资金费与报价" : "质量依据与各平台报价"}`} aria-expanded={isExpanded} aria-controls={detailId} onClick={() => inspect(row, true)}><ChevronDown size={16}/></button></td>
-        </tr>{isExpanded ? <tr className="perp-detail-row" id={detailId}><td colSpan={visibleColumns.length + 3}>
+        </tr>{isExpanded ? <tr className="perp-detail-row" id={detailId}><td colSpan={visibleColumns.length + 2}>
           <div className="perp-inspection-bar"><p role="status"><strong>行情已暂停</strong> · 保留 {stamp(data?.generatedAt)} 的排名与报价{!isVar && now - row.updatedAt > (data?.staleAfterMs ?? 30_000) ? " · 报价已过期，仅供核对" : ""}</p><button type="button" onClick={() => setInspection(null)}>收起并恢复</button></div>
           {isVar ? <>
             <div className="scanner-detail-evidence">
@@ -1006,10 +1133,10 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, varSc
             <div className="scanner-detail-evidence"><button type="button" className="perp-refresh" onClick={() => openChart(row)}>创建价差图表 · 资金费稳定度</button><DelistingNotice quote={row.long} now={now}/><DelistingNotice quote={row.short} now={now}/><FundingHistory long={fundingHistoryReport?.legs[`${row.long.exchange}:${row.long.symbol}`]} short={fundingHistoryReport?.legs[`${row.short.exchange}:${row.short.symbol}`]} now={now}/><p>所需资本 {rowCapital.capitalPercent === null ? "—" : `${rowCapital.capitalPercent.toFixed(1)}%`} 多腿名义 · ROC（{capitalAssumptions.holdingHours}h）{scannerPercent(rowRoc.rocPercent, 2)} · 资金费年化 ROC {scannerPercent(rowRoc.fundingRocAnnualizedPercent, 1)}{rowRoc.reason ? ` · ${rowRoc.reason}` : ""}</p>{fundingScenario ? <p>未来 24h 资金费 {percent(fundingScenario.fundingPercent, 4)} · 未来 24h 扣费后 {percent(fundingScenario.estimatedNetPercent, 4)}{fundingScenario.reasons.length ? ` · ${fundingScenario.reasons[0]}` : ""}</p> : null}</div>
             <div className="perp-detail-navigation"><div role="tablist" aria-label="组合详情" onKeyDown={event => { const tabs: DetailTab[] = ["execution", "quality", "exit", "quotes"]; const index = tabs.indexOf(detailTab); const next = event.key === "ArrowRight" ? tabs[(index + 1) % tabs.length] : event.key === "ArrowLeft" ? tabs[(index + tabs.length - 1) % tabs.length] : event.key === "Home" ? tabs[0] : event.key === "End" ? tabs[tabs.length - 1] : null; if (next) { event.preventDefault(); setDetailTab(next); document.getElementById(`${detailId}-tab-${next}`)?.focus(); } }}>{([{ id: "execution", label: "成交与持有" }, { id: "quality", label: "质量依据" }, { id: "exit", label: "平仓与跟踪" }, { id: "quotes", label: "各平台报价" }] as const).map(tab => <button type="button" role="tab" key={tab.id} id={`${detailId}-tab-${tab.id}`} aria-selected={detailTab === tab.id} tabIndex={detailTab === tab.id ? 0 : -1} aria-controls={`${detailId}-content`} onClick={() => setDetailTab(tab.id)}>{tab.label}</button>)}</div><div className="perp-detail-actions"><NativeSpreadImportButton row={row} pairLabel={pairLabel} options={nativeImportOptions} readNow={readNow}/><button type="button" onClick={() => configureAlert(row)}><Bell size={13}/>{fundingSort ? "设置价差提醒" : "设置提醒"}</button><button type="button" onClick={() => blockPair(row)}><X size={13}/>屏蔽组合</button></div></div>
             <div role="tabpanel" id={`${detailId}-content`} aria-labelledby={`${detailId}-tab-${detailTab}`} className="perp-detail-content"><LazyBoundary key={`${rowKey}:${detailTab}`} what="组合详情" className="perp-notice"><Suspense fallback={<p role="status">正在加载组合详情…</p>}>
-              {detailTab === "execution" ? <><PerpetualExecution onExpired={onExpired} long={row.long} short={row.short} active={opportunitiesActive} now={now}/><PerpetualHolding row={row} budget={qualityBudget} now={now} mode={filters.priceMode} fundingFocused={fundingSort}/><PerpetualTrend history={history} now={now} crossCurrency={row.crossCurrency}/></> : detailTab === "quality" ? <QualityEvidence row={row} report={qualityReport} quality={quality!} venues={venues} now={now} slippagePercent={qualityBudget.slippagePercent}/> : detailTab === "exit" ? <PerpetualExit onExpired={onExpired} long={row.long} short={row.short} budget={qualityBudget} active={opportunitiesActive} now={now} onRegistered={() => { leaveChart("positions"); document.getElementById("perp-positions-tab")?.focus(); }}/> : <QuoteDetails quotes={detailQuotes} venues={venues} mode={filters.priceMode} now={now} staleAfterMs={data?.staleAfterMs ?? 30_000}/>}
+              {detailTab === "execution" ? <><PerpetualExecution onExpired={onExpired} long={row.long} short={row.short} active={opportunitiesActive} now={now}/><PerpetualHolding row={row} budget={qualityBudget} now={now} mode={filters.priceMode} fundingFocused={fundingSort}/></> : detailTab === "quality" ? <QualityEvidence row={row} report={qualityReport} quality={quality!} venues={venues} now={now} slippagePercent={qualityBudget.slippagePercent}/> : detailTab === "exit" ? <PerpetualExit onExpired={onExpired} long={row.long} short={row.short} budget={qualityBudget} active={opportunitiesActive} now={now} onRegistered={() => { leaveChart("positions"); document.getElementById("perp-positions-tab")?.focus(); }}/> : <QuoteDetails quotes={detailQuotes} venues={venues} mode={filters.priceMode} now={now} staleAfterMs={data?.staleAfterMs ?? 30_000}/>}
             </Suspense></LazyBoundary></div>
           </>}
-        </td></tr> : null}{openPageGroup && rowKey === lastShownKey && openPageGroup.others.length > shownChildren ? <tr className="scanner-group-more"><td colSpan={visibleColumns.length + 3}>
+        </td></tr> : null}{openPageGroup && rowKey === lastShownKey && openPageGroup.others.length > shownChildren ? <tr className="scanner-group-more"><td colSpan={visibleColumns.length + 2}>
           <span>{openPageGroup.base} 还有 {openPageGroup.others.length - shownChildren} 个组合未显示：每页最多同时读取 {SCANNER_ROW_BUDGET} 个组合的历史与指标。</span>
           {filters.search !== openPageGroup.base ? <button type="button" onClick={() => { const base = openPageGroup.base; updateFilters({ search: base }); setOpenGroup(base); }}>只看 {openPageGroup.base}</button> : <button type="button" onClick={toggleGrouping}>关闭聚合后翻页查看</button>}
         </td></tr> : null}</Fragment>;
@@ -1017,7 +1144,9 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, varSc
       {!rows.length ? <div className="perp-empty"><span aria-hidden="true">—</span><strong>{!data || data.status === "connecting" ? "等待实时报价" : fundingSort ? "暂无符合条件的资金费机会" : "暂无符合条件的价差"}</strong><p>{rangeEmptyMessage || emptyMessage}</p>{quotes.length > 0 ? <button type="button" onClick={resetFilters}>重置筛选</button> : null}</div> : null}
     </div>}
     <div className="perp-pagination"><span>{totalItems ? `${(visiblePage - 1) * itemPageSize + 1}–${Math.min(visiblePage * itemPageSize, totalItems)} / ${totalItems} ${view === "rank" ? groups ? "币种" : "组合" : "报价"}` : `0 ${view === "rank" ? groups ? "币种" : "组合" : "报价"}`}<small>每页 {itemPageSize} {groups ? "个币种" : "条"}{groups ? ` · 共 ${ranking.length} 组合` : ""}</small></span><div><button type="button" aria-label="上一页" disabled={visiblePage <= 1} onClick={() => changePage(visiblePage - 1)}><ChevronLeft size={16}/></button><span>{visiblePage} / {totalPages}</span><button type="button" aria-label="下一页" disabled={visiblePage >= totalPages} onClick={() => changePage(visiblePage + 1)}><ChevronRight size={16}/></button></div></div>
-    {view === "rank" ? <p className="scanner-data-note">点击数值列表头切换升降序，成交额、持仓量和报价可分别按多腿 / 空腿排序；排序覆盖全部筛选结果。资金费差统一折算 / 8h；年化按当前费率简单外推。24h、7 天和 30 天实际为已结算资金费净累计，非账户盈亏。成交额与持仓金额保留来源计价币，点击数值查看来源时间；指标以 30 秒为更新目标，历史每 5 分钟更新，首次回补期间显示采集状态。展开组合可查看双腿累计与成本估算。</p> : null}
+      </div>
+    </div>
+    {view === "rank" ? <p className="scanner-data-note">点行看 K 线，勾选行首暂停列表并查看组合。点击数值列表头切换升降序，成交额、持仓量和报价可分别按多腿 / 空腿排序；排序覆盖全部筛选结果。资金费差统一折算 / 8h；年化按当前费率简单外推。24h、7 天和 30 天实际为已结算资金费净累计，非账户盈亏。成交额与持仓金额保留来源计价币，点击数值查看来源时间；指标以 30 秒为更新目标，历史每 5 分钟更新，首次回补期间显示采集状态。展开组合可查看双腿累计与成本估算。</p> : null}
     <details className="scanner-tools" open={toolsOpen} onToggle={event => { const open = event.currentTarget.open; setToolsOpen(open); if (open) setToolsVisited(true); }}><summary>监控工具与设置<ChevronDown size={14}/></summary><div className="scanner-tools-content">
       <details className="scanner-advanced-filters"><summary>更多筛选与排序设置</summary>
         <div className="perp-filter-fields">

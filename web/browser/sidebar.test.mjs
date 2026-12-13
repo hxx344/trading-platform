@@ -1,4 +1,5 @@
-// 左侧导航栏两列布局（桌面展开两列、折叠单列图标栏、移动端两列抽屉与零溢出）真实无头 Chrome 验收。
+// 左侧导航栏两列布局（桌面展开两列、折叠工作区栏、移动端两列抽屉与零溢出）真实无头 Chrome 验收。
+import { homeViews } from './loading-fixture.mjs';
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import { json, launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
@@ -54,7 +55,7 @@ const EXPIRING_READ_TOKEN = {
 };
 
 async function openSidebarPage(t, size, { withTokenNotice = false } = {}) {
-  const site = await serve(t);
+  const site = await serve(t, () => ({ views: homeViews('nonempty', Date.now()) }));
   const page = await openPage(t, browser, site, size);
   await page.route('**/api/shell', route => json(route, ALL_MODULES_SHELL));
   await page.route('**/api/read-token', route => json(route, withTokenNotice ? EXPIRING_READ_TOKEN : { tokens: [], max: 5, error: null }));
@@ -76,6 +77,10 @@ describe('sidebar two-column layout', { concurrency: 2 }, () => {
   test('桌面 1280×800：27 项全量模块分两列展示、无文字截断、右列激活条不越界，折叠切换回单列图标栏', async t => {
     const page = await openSidebarPage(t, viewport, { withTokenNotice: true });
 
+    assert.equal(await page.locator('.workspace-rail .rail-item:visible').count(), 8);
+    assert.equal((await page.locator('aside.sidebar').boundingBox()).width, 76);
+    await page.getByRole('button', { name: '展开侧栏' }).click();
+    await page.waitForFunction(() => document.querySelector('aside.sidebar').offsetWidth === 264);
     const desktop = await page.evaluate(() => {
       const sidebar = document.querySelector('aside.sidebar');
       const nav = sidebar.querySelector('nav');
@@ -150,17 +155,17 @@ describe('sidebar two-column layout', { concurrency: 2 }, () => {
       }
     }
 
-    // 切换折叠态：切回 56px 单列图标栏（等待 180ms 宽度过渡结束）
+    // 切换折叠态：切回 76px 单列图标栏
     await page.getByRole('button', { name: '收起侧栏' }).click();
-    await page.waitForFunction(() => Math.round(document.querySelector('aside.sidebar').getBoundingClientRect().width) === 56);
+    await page.waitForFunction(() => Math.round(document.querySelector('aside.sidebar').getBoundingClientRect().width) === 76);
     const collapsed = await page.evaluate(() => {
       const sidebar = document.querySelector('aside.sidebar');
       const workspace = document.querySelector('.app-shell > .workspace');
-      const items = [...sidebar.querySelectorAll('nav .nav-item')];
+      const items = [...sidebar.querySelectorAll('.rail-item')];
       const lefts = new Set(items.map(el => Math.round(el.getBoundingClientRect().left)));
       const tops = items.map(el => Math.round(el.getBoundingClientRect().top));
-      const active = sidebar.querySelector('nav .nav-item.active');
-      const dot = sidebar.querySelector('nav .nav-dot');
+      const active = sidebar.querySelector('.rail-item.active');
+      const dot = sidebar.querySelector('.rail-item .nav-dot');
       return {
         sidebarWidth: Math.round(sidebar.getBoundingClientRect().width),
         workspaceLeft: Math.round(workspace.getBoundingClientRect().left),
@@ -171,12 +176,12 @@ describe('sidebar two-column layout', { concurrency: 2 }, () => {
         dotVisible: Boolean(dot && dot.getBoundingClientRect().width > 0),
       };
     });
-    assert.equal(collapsed.sidebarWidth, 56, '折叠后侧栏宽度应为 56px');
-    assert.equal(collapsed.workspaceLeft, 56, '折叠后工作区应紧接 56px 侧栏');
+    assert.equal(collapsed.sidebarWidth, 76, '折叠后侧栏宽度应为 76px');
+    assert.equal(collapsed.workspaceLeft, 76, '折叠后工作区应紧接 76px 侧栏');
     assert.equal(collapsed.pageOverflow, 0, '折叠态不应横向溢出');
     assert.equal(collapsed.uniqueLeftCount, 1, '折叠态所有图标应在同一单列对齐');
     assert.ok(collapsed.strictlyDescending, '折叠态图标应纵向逐行排列');
-    assert.equal(collapsed.beforeLeft, '-8px', '折叠单列态激活条应贴合侧栏左缘');
+    assert.equal(collapsed.beforeLeft, '0px', '折叠单列态激活条应贴合侧栏左缘');
     assert.equal(collapsed.dotVisible, true, '折叠态存在令牌到期提示时应显示右上角圆点');
 
     // 展开恢复两列
@@ -184,6 +189,66 @@ describe('sidebar two-column layout', { concurrency: 2 }, () => {
     await page.waitForFunction(() => Math.round(document.querySelector('aside.sidebar').getBoundingClientRect().width) === 264);
     const restoredWidth = await page.evaluate(() => Math.round(document.querySelector('aside.sidebar').getBoundingClientRect().width));
     assert.equal(restoredWidth, 264, '重新展开后应恢复 264px 宽两列侧栏');
+  });
+
+  test('工作区分组、标签关闭与前进后退只挂载当前页，关闭抽屉恢复焦点', async t => {
+    const page = await openSidebarPage(t, viewport);
+    const trading = page.getByRole('button', { name: '交易中心' });
+    await trading.click();
+    assert.equal(await page.locator('.module-drawer .nav-item:visible').count(), 8);
+    await page.keyboard.press('Escape');
+    assert.ok(await trading.evaluate(el => document.activeElement === el));
+    await page.getByRole('button', { name: '打开全部模块' }).click();
+    const nav = page.locator('.module-drawer');
+    assert.equal(await nav.locator('.nav-item:visible').count(), 27);
+    await nav.locator('[href="#/status"]').click();
+    await page.locator('[data-status-health]').waitFor();
+    const tabs = page.locator('.open-pages');
+    assert.equal(await tabs.locator('a').count(), 2);
+    assert.equal(await tabs.locator('[aria-current]').getAttribute('href'), '#/status');
+    await tabs.locator('[href="#/logs"]').click();
+    await page.locator('[data-status-health]').waitFor({ state: 'detached' });
+    await page.goBack();
+    await page.locator('[data-status-health]').waitFor();
+    assert.equal(await tabs.locator('a').count(), 2);
+    await tabs.getByRole('button', { name: '关闭标签 运行状态' }).click();
+    await page.waitForURL('**/#/logs');
+    await tabs.locator('[aria-current][href="#/logs"]').waitFor();
+    assert.equal(await tabs.locator('a').count(), 1);
+    assert.equal(await tabs.locator('button').count(), 0);
+  });
+
+  test('依赖巡检分开显示当前断线与采样空档，状态面板复用全局主机数据', async t => {
+    const page = await openSidebarPage(t, viewport);
+    const now = Date.now();
+    const history = homeViews('nonempty', now).dependencyHistory();
+    const host = {
+      generatedAt: now, cpu: { usagePercent: 26, cores: 8, loadAverage: [] },
+      memory: { totalBytes: 16 * 2 ** 30, availableBytes: 9 * 2 ** 30, usedBytes: 7 * 2 ** 30, usedPercent: 43.75, swap: null },
+      disks: [{ id: 'data', label: '数据盘', usedPercent: 57 }], uptimeSeconds: 40_000,
+      process: { rssBytes: 1024, heapUsedBytes: 800, uptimeSeconds: 3600, loopDelayMs: null },
+      connections: [
+        { id: 'market', label: '行情服务', state: 'down', detail: '无法连接' },
+        { id: 'perpetual', label: '永续行情', state: 'ok', detail: '已连接' },
+        { id: 'heartbeat', label: '心跳', state: 'ok', detail: '已连接' },
+      ],
+    };
+    let hostReads = 0;
+    await page.route('**/api/host', route => { hostReads++; return json(route, host); });
+    await page.route('**/api/dependencies/history?*', route => json(route, history));
+    await page.goto(page.url().split('#')[0] + '?status-test=1#/status');
+    await page.locator('.incident-bands').waitFor();
+    assert.equal(hostReads, 1);
+    assert.equal(await page.locator('.incident-series').count(), 2);
+    assert.match(await page.locator('.status-incident').innerText(), /行情服务 无法连接/);
+    assert.equal(await page.locator('.incident-series').first().locator('.unknown').count(), 58);
+    assert.equal(await page.locator('.incident-line .down').innerText(), '断开');
+    assert.equal(await page.getByRole('progressbar', { name: 'CPU' }).getAttribute('value'), '26');
+    const resources = page.locator('.status-host'), historyPanel = page.locator('[data-dep-history]');
+    assert.ok((await resources.boundingBox()).x > (await historyPanel.boundingBox()).x);
+    await page.setViewportSize(mobile);
+    assert.ok((await resources.boundingBox()).y > (await historyPanel.boundingBox()).y);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
   });
 
   test('移动端 390×844 与窄桌面 800×600：抽屉两列展示无溢出且 Esc 可关闭', async t => {
@@ -224,8 +289,16 @@ describe('sidebar two-column layout', { concurrency: 2 }, () => {
     assert.equal(reopened.open, false, '按 Esc 应关闭移动抽屉');
     assert.equal(reopened.focusedLabel, '打开导航', '关闭后焦点应回到导航按钮');
 
+    await mPage.locator('.mobile-quick').getByRole('button', { name: '交易' }).click();
+    assert.equal(await mPage.locator('.sidebar.open nav .nav-item:visible').count(), 8);
+    assert.equal(await mPage.locator('.sidebar-toggle:visible').count(), 0);
+    await mPage.getByRole('button', { name: '全部模块', exact: true }).click();
+    assert.equal(await mPage.locator('.sidebar.open nav .nav-item:visible').count(), 27);
+
     // 窄桌面 800×600：常驻两列侧栏且出现纵向滚动条时，整页与导航项均不横向溢出或截断
     const narrowPage = await openSidebarPage(t, { width: 800, height: 600 });
+    await narrowPage.getByRole('button', { name: '展开侧栏' }).click();
+    await narrowPage.waitForFunction(() => document.querySelector('aside.sidebar').offsetWidth === 264);
     const narrow = await narrowPage.evaluate(() => {
       const nav = document.querySelector('aside.sidebar nav');
       const maxTextOverflow = Math.max(...[...nav.querySelectorAll('.nav-text')].map(el => el.scrollWidth - el.clientWidth));

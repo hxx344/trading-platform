@@ -1,11 +1,11 @@
-import { Activity, ArrowLeftRight, BellRing, CalendarClock, Coins, Compass, Cpu, ChevronRight, Crosshair, FileText, FlaskConical, KeyRound, Landmark, Layers, Link2, Menu, Newspaper, PanelLeftClose, PanelLeftOpen, Percent, RefreshCw, Scale, ScrollText, Server, Settings2, ShieldCheck, Sigma, SlidersHorizontal, Wallet, Waves, Zap, type LucideIcon } from 'lucide-react';
+import { RefreshCw } from 'lucide-react';
+import { TerminalShell } from './TerminalShell.tsx';
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { shellMarkets, type MarketScope, type MonitorScopes, type ShellView } from '../../src/shell-view.ts';
 import { AppDialogHost } from './AppDialog.tsx';
 import { LazyBoundary } from './LazyBoundary.tsx';
 import { StatusPage as StatusPageView } from './StatusPage.tsx';
 import { useRoute } from './route.ts';
-import { UpdateStatus } from './UpdateStatus.tsx';
 import { HostStatusBadge } from './HostStatusBadge.tsx';
 import { ConnectionStatus } from './ConnectionStatus.tsx';
 import { READ_TOKEN_PATH, READ_TOKEN_REFRESH_MS, navNotice, type ReadTokenView } from './read-token-form.ts';
@@ -18,11 +18,10 @@ import {
 import { readAccessDenied, type ResourceSnapshot } from './live-resource.ts';
 import { ApiError } from './api.ts';
 import { TradeRequestsPanel } from './TradeRequestsPanel.tsx';
-import { breadcrumbOf, entryOf, navEntries, workspaceGroups, type NavEntry } from './workspace-nav.ts';
+import { breadcrumbOf, entryOf, type NavEntry } from './workspace-nav.ts';
 
 const REFRESH_MS = 2_000;
 const READ_TIMEOUT_MS = 10_000;
-const SIDEBAR_KEY = 'tp:sidebar-collapsed:v1';
 
 // The default page (#/, an empty hash and unknown addresses) is 运行状态 (route-parse.ts); it is in the entry bundle so
 // its first status read is not held behind a chunk download, as the pair workspace was before the pairs were retired.
@@ -63,10 +62,6 @@ function isStale(read: ResourceSnapshot<unknown>) {
     || (read.status === 'loading' && (read.error !== null || old)));
 }
 
-function readCollapsed(): boolean {
-  try { return localStorage.getItem(SIDEBAR_KEY) === '1'; } catch { return false; }
-}
-
 const RETAINED_MODULES = [
   { key: 'varScreener', disabledMessage: '本服务没有开启 Var 标的筛选', invalidate: invalidateVarScreenerDisplay },
   { key: 'apyx', disabledMessage: '本服务未启用 Apyx 监控模块', invalidate: invalidateApyxDisplay },
@@ -77,27 +72,12 @@ const RETAINED_MODULES = [
 ] as const;
 
 const ALWAYS: readonly NavEntry[] = ['daily-report', 'native-accounts', 'chain-arb', 'xyz-lab', 'status', 'logs', 'crowdsec', 'feishu-alerts', 'settings'];
-const ICONS: Record<NavEntry, LucideIcon> = { 'native-spread': ArrowLeftRight, 'native-accounts': KeyRound, asset: Wallet, positions: Layers, 'daily-report': FileText, monitor: Activity, news: Newspaper, 'var-screener': SlidersHorizontal, 'token-regime': Compass, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, varlighter: Waves, 'cex-wick': Crosshair, 'exdiv-arb': CalendarClock, fundingbook: Percent, options: Sigma, mev: Zap, 'chain-arb': Link2, apyx: Landmark, 'cap-yt': Coins, 'xyz-lab': FlaskConical, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, crowdsec: ShieldCheck, settings: Settings2 };
-/** Below this width the side navigation is a drawer (the workbench's 760px breakpoint, shell.css). */
-const DRAWER_QUERY = '(max-width: 760px)';
-
-function Brand() { return <div className="brand"><span className="brand-mark" aria-hidden="true"><i /><i /><i /><i /></span><span>统一交易平台<small>交易服务</small></span></div>; }
-
 export function App() {
   const route = useRoute();
   const [expired, setExpired] = useState(false);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(readCollapsed);
   const onExpired = useCallback(() => setExpired(true), []);
   const shell = useLiveResource<ShellView>('/api/shell', { intervalMs: REFRESH_MS, timeoutMs: READ_TIMEOUT_MS, onExpired });
   const { data: state, status, error, receivedAt, refresh } = shell;
-
-  const toggleSidebar = () => {
-    setSidebarCollapsed(prev => {
-      const next = !prev;
-      try { localStorage.setItem(SIDEBAR_KEY, next ? '1' : '0'); } catch { /* ignore storage quota */ }
-      return next;
-    });
-  };
 
   // Retained public quotes are valid only for the observed collector generation, including while another page is open.
   const lastMonitor = useRef<MonitorScopes | null | undefined>(undefined);
@@ -170,30 +150,6 @@ export function App() {
   }
   const current = entryOf(route), crumb = breadcrumbOf(route);
 
-  const [menuOpen, setMenuOpen] = useState(false);
-  const menuButton = useRef<HTMLButtonElement>(null);
-  const sidebar = useRef<HTMLElement>(null);
-  const closeMenu = useCallback(() => { setMenuOpen(false); menuButton.current?.focus(); }, []);
-  useEffect(() => {
-    if (!menuOpen) return;
-    const focusable = () => Array.from(sidebar.current?.querySelectorAll<HTMLElement>('a[href], button:not(:disabled)') ?? [])
-      .filter(el => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden');
-    focusable()[0]?.focus();
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') closeMenu();
-      if (event.key === 'Tab') {
-        const items = focusable();
-        if (event.shiftKey && document.activeElement === items[0]) { event.preventDefault(); items.at(-1)?.focus(); }
-        else if (!event.shiftKey && document.activeElement === items.at(-1)) { event.preventDefault(); items[0]?.focus(); }
-      }
-    };
-    const drawer = matchMedia(DRAWER_QUERY);
-    const onWidth = () => { if (!drawer.matches) setMenuOpen(false); };
-    document.addEventListener('keydown', onKey);
-    drawer.addEventListener('change', onWidth);
-    return () => { document.removeEventListener('keydown', onKey); drawer.removeEventListener('change', onWidth); };
-  }, [menuOpen, closeMenu]);
-
   useEffect(() => { if (status === 'ready') setExpired(false); }, [status]);
   const changed = useCallback(() => { void refresh(); }, [refresh]);
   const stale = isStale(shell);
@@ -234,60 +190,26 @@ export function App() {
     }
   }
 
-  return <div className={`app-shell${sidebarCollapsed ? ' sidebar-collapsed' : ''}`}>
-    {menuOpen ? <button type="button" className="nav-backdrop" aria-label="关闭导航" onClick={closeMenu} /> : null}
-    <aside ref={sidebar} className={`sidebar ${menuOpen ? 'open' : ''}`}>
-      <div className="sidebar-head">
-        <Brand />
-        <button type="button" className="sidebar-toggle" aria-label={sidebarCollapsed ? '展开侧栏' : '收起侧栏'} aria-pressed={sidebarCollapsed} title={sidebarCollapsed ? '展开侧栏' : '收起侧栏'} onClick={toggleSidebar}>
-          {sidebarCollapsed ? <PanelLeftOpen size={16} aria-hidden="true" /> : <PanelLeftClose size={16} aria-hidden="true" />}
-        </button>
-      </div>
-      <div className="sidebar-update">
-        <UpdateStatus onExpired={onExpired} onOpen={menuOpen ? closeMenu : undefined} />
-      </div>
-      <nav aria-label="主导航">
-        {workspaceGroups(available).map(group => <div className="nav-group" role="group" aria-label={group.label} key={group.id}>
-          <div className="nav-label" aria-hidden="true">{group.label}</div>
-          {group.entries.map(entry => {
-            const Icon = ICONS[entry], active = entry === current;
-            const tip = entry === 'settings' && tokenNotice ? `${navEntries[entry].text}（${tokenNotice}）` : navEntries[entry].text;
-            return <a key={entry} href={navEntries[entry].href} title={tip} className={`nav-item ${active ? 'active' : ''}`} aria-current={active ? 'page' : undefined} onClick={menuOpen ? closeMenu : undefined}>
-              <Icon size={17} aria-hidden="true" />
-              <span className="nav-text">{navEntries[entry].text}{entry === 'settings' && tokenNotice ? <small className="nav-notice" data-read-token-nav>{tokenNotice}</small> : null}</span>
-              {sidebarCollapsed && entry === 'settings' && tokenNotice ? <span className="nav-dot" aria-hidden="true" /> : null}
-            </a>;
-          })}
-        </div>)}
-      </nav>
-    </aside>
-    <div className="workspace">
-      <header className="topbar">
-        <div className="breadcrumb">
-          <button ref={menuButton} type="button" className="icon-button mobile-menu" aria-label="打开导航" aria-expanded={menuOpen} onClick={() => setMenuOpen(true)}><Menu size={20} aria-hidden="true" /></button>
-          <span>{crumb.workspace}</span><ChevronRight size={13} aria-hidden="true" /><strong>{crumb.page}</strong>
+  return <TerminalShell route={route} available={available} tokenNotice={tokenNotice} onExpired={onExpired} statusBar={<>
+      <details className={`connection-status service-status ${serviceTone}`} id="status">
+        <summary aria-label={`交易服务状态：${serviceLabel}`}>
+          <i className="service-dot" aria-hidden="true" />
+          <span>{serviceLabel}</span>
+          {state && receivedAt !== null ? <span className="service-clock">{clock(receivedAt)}</span> : null}
+        </summary>
+        <div className="connection-details">
+          <strong>统一交易平台 · 交易服务</strong>
+          {state ? <>
+            <p>写者代次 {state.generation} · 传输 {state.transport}{state.retired ? '（已失去写入权，请重启服务）' : ''}</p>
+            <p>{stale ? (status === 'paused' ? `页面在后台，已暂停刷新（停留在 ${clock(receivedAt)}）` : status === 'offline' ? `网络离线（停留在 ${clock(receivedAt)}）` : error ? `刷新失败：${error.message}（停留在 ${clock(receivedAt)}）` : `正在刷新，停留在 ${clock(receivedAt)}`) : `最近同步 ${clock(receivedAt)}`}</p>
+          </> : <p>{failed ? `读取失败：${error?.message ?? '网络离线'}` : '正在连接服务…'}</p>}
+          <button type="button" className="host-open" onClick={changed}>立即刷新</button>
         </div>
-        <div className="topbar-right">
-          <details className={`connection-status service-status ${serviceTone}`} id="status">
-            <summary aria-label={`交易服务状态：${serviceLabel}`}>
-              <i className="service-dot" aria-hidden="true" />
-              <span>{serviceLabel}</span>
-              {state && receivedAt !== null ? <span className="service-clock">{clock(receivedAt)}</span> : null}
-            </summary>
-            <div className="connection-details">
-              <strong>统一交易平台 · 交易服务</strong>
-              {state ? <>
-                <p>写者代次 {state.generation} · 传输 {state.transport}{state.retired ? '（已失去写入权，请重启服务）' : ''}</p>
-                <p>{stale ? (status === 'paused' ? `页面在后台，已暂停刷新（停留在 ${clock(receivedAt)}）` : status === 'offline' ? `网络离线（停留在 ${clock(receivedAt)}）` : error ? `刷新失败：${error.message}（停留在 ${clock(receivedAt)}）` : `正在刷新，停留在 ${clock(receivedAt)}`) : `最近同步 ${clock(receivedAt)}`}</p>
-              </> : <p>{failed ? `读取失败：${error?.message ?? '网络离线'}` : '正在连接服务…'}</p>}
-              <button type="button" className="host-open" onClick={changed}>立即刷新</button>
-            </div>
-          </details>
-          <HostStatusBadge onExpired={onExpired} />
-          <ConnectionStatus onExpired={onExpired} />
-          <button type="button" className="icon-button topbar-refresh" aria-label="刷新服务状态" title="刷新服务状态" onClick={changed}><RefreshCw size={15} aria-hidden="true" /></button>
-        </div>
-      </header>
+      </details>
+      <HostStatusBadge onExpired={onExpired} />
+      <ConnectionStatus onExpired={onExpired} />
+      <button type="button" className="icon-button topbar-refresh" aria-label="刷新服务状态" title="刷新服务状态" onClick={changed}><RefreshCw size={15} aria-hidden="true" /></button>
+    </>}>
       <main className="app-content">
         <div className="app-content-inner">
           {expired ? <Callout tone="warning" action={{ label: '刷新页面', onClick: () => location.reload() }}>会话已失效，请刷新页面重新登录（或用数据目录 access-url 里的登录链接）。</Callout> : null}
@@ -303,7 +225,6 @@ export function App() {
           </LazyBoundary>
         </div>
       </main>
-    </div>
-    <AppDialogHost />
-  </div>;
+      <AppDialogHost />
+  </TerminalShell>;
 }

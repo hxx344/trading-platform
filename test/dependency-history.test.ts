@@ -15,7 +15,7 @@ import { createReadTokens, readTokenAllows, READ_SCOPES } from '../src/read-toke
 import { LoginThrottle } from '../src/login-password.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 import {
-  appendOlder, compareCursor, deliveryText, durationText, eventCursor, eventStateText, historyPath, refreshOlder, shownEvents, timelineRows, type DependencyEvent,
+  appendOlder, compareCursor, deliveryText, durationText, eventCursor, eventStateText, historyPath, incidentCells, refreshOlder, shownEvents, timelineRows, type DependencyEvent,
 } from '../web/src/dependency-history-view.ts';
 
 const START = Date.UTC(2026, 11, 8, 2);
@@ -498,4 +498,24 @@ test('依赖时间线页面：加载更早后又有新事件进来，第一页�
   assert.deepEqual([numbers(limited.items).length, limited.next], [20, eventCursor(make(55))], '超过页数上限时只保留已刷新的连续部分，可继续加载');
   const whole = { items: events.slice(0, 3), next: null };
   assert.deepEqual(numbers(shownEvents(whole, more).items), [2, 1, 0], '第一页已含全部事件时不再拼接更早部分');
+});
+
+test('依赖时间线色带区分本次采样、空档、前次运行、已知故障和分页未知', () => {
+  const env = setup();
+  const history = env.open();
+  try {
+    const page = {
+      ...history.query({}), from: START, to: START + 60_000,
+      run: { startedAt: START + 1000, lastSeenAt: START + 59_000 },
+      gaps: [{ from: START + 2500, to: START + 3500, stoppedCleanly: false }],
+    };
+    const events = [{ detectedAt: START + 3100, lastEvidenceAt: START + 4250, recoveredAt: null } as DependencyEvent];
+    const cells = incidentCells(page, events, false);
+    assert.equal(cells.length, 60);
+    assert.deepEqual(cells.slice(0, 6), ['unknown', 'clear', 'unknown', 'mixed', 'incident', 'clear']);
+    assert.equal(cells.at(-1), 'unknown');
+    assert.equal(incidentCells(page, events, true)[4], 'mixed');
+    assert.ok(incidentCells({ ...page, run: null }, [], false).every(v => v === 'unknown'));
+    assert.ok(incidentCells({ ...page, writes: { ...page.writes, dropped: 1 } }, [], false).every(v => v === 'unknown'));
+  } finally { history.close(); env.done(); }
 });

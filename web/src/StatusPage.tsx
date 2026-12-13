@@ -1,6 +1,9 @@
+import { Activity, BellRing, CalendarClock, ChevronRight, Database, RefreshCw, Server, TriangleAlert } from 'lucide-react';
+import { HOST_PATH, HOST_REFRESH_MS, HOST_TIMEOUT_MS, formatBytes, hostLevel, hostWorst, pct, readHost, type HostView } from './host-status.ts';
+import './status.css';
 import { DependencyHistory } from './DependencyHistory.tsx';
 import { StatePanel, TableEmpty } from './StateViews.tsx';
-import { ago, stamp } from './labels.ts';
+import { ago, clock, stamp } from './labels.ts';
 import { useLiveResource } from './use-live-resource.ts';
 import type { ServiceStatus } from './types.ts';
 
@@ -15,14 +18,17 @@ function Health({ health }: { health: ServiceStatus['health'] }) {
   const { writes } = health;
   const buckets = writes.waitBuckets.map((count, index) => `${index < writes.waitBucketsMs.length ? `<${writes.waitBucketsMs[index]}ms` : `≥${writes.waitBucketsMs.at(-1)}ms`} ${count}`).join(' · ');
   return <div className="panel-body">
-    <dl className="facts">
+    <details className="health-writes" open={health.retired || health.walBytes > health.walLimitBytes || writes.busy > 0}>
+      <summary><Database size={15} />数据库与写入详情<ChevronRight size={15} /></summary>
+      <dl className="facts">
       <dt>运行时长</dt><dd>{duration(health.now - health.startedAt)}（启动于 {stamp(health.startedAt)}）</dd>
       <dt>写者代次</dt><dd className={health.retired ? 'err' : undefined}>{health.generation}{health.retired ? '（已失去写入权，请重启）' : ''}</dd>
       <dt>数据库</dt><dd>结构版本 {health.schemaVersion} · WAL <span className={health.walBytes > health.walLimitBytes ? 'err' : undefined}>{mib(health.walBytes)}</span> / 上限 {mib(health.walLimitBytes)}</dd>
       <dt>写入事务</dt><dd>{writes.transactions} 次 · 锁忙 <span className={writes.busy ? 'err' : undefined}>{writes.busy}</span> 次 · 最长等待 {writes.maxWaitMs.toFixed(1)} ms · 最长持有 {writes.maxHoldMs.toFixed(1)} ms<br /><span className="muted">等待分布：{buckets}</span></dd>
-    </dl>
+      </dl>
+    </details>
     {health.loops.length ? <div className="table-wrap"><table className="data">
-      <thead><tr><th>后台循环</th><th>最近成功</th><th>连续失败</th><th>最近错误</th></tr></thead>
+      <thead><tr><th>任务</th><th>最近成功</th><th>连续失败</th><th>最近错误</th></tr></thead>
       <tbody>{health.loops.map(loop => <tr key={loop.name}>
         <td>{loop.name}</td><td>{loop.lastOkAt ? `${stamp(loop.lastOkAt)}（${ago(loop.lastOkAt, health.now)}）` : <span className="muted">尚未成功</span>}</td>
         <td className={loop.failures ? 'err num' : 'num'}>{loop.failures}</td>
@@ -81,38 +87,87 @@ function Watch({ watch, now }: { watch: NonNullable<ServiceStatus['watch']>; now
   </dl></div>;
 }
 
-/** The service's own health: background loops, the database, the shared Aster request budget and the alert outbox. */
+function Resources({ host, failed }: { host: HostView | null; failed: boolean }) {
+  const { cpu, memory, disk } = hostWorst(host);
+  const values = [['CPU', cpu], ['内存', memory], ['磁盘', disk]] as const;
+  return <section className="panel status-host">
+    <div className="section-head"><h2><Server size={16} />服务器状态</h2>
+      <span className={failed ? 'amber' : 'status-line'}>{failed ? '数据未更新' : host ? clock(host.generatedAt) : '读取中'}</span>
+    </div>
+    <div className="panel-body">
+      {failed && host && <p className="amber">显示 {stamp(host.generatedAt)} 的结果</p>}
+      {values.map(([name, value]) => <div className={'host-bar ' + hostLevel(value)} key={name}>
+        <span>{name}</span>
+        {value === null ? <span className="host-missing" /> : <progress max={100} value={value} aria-label={name} />}
+        <strong>{pct(value)}</strong>
+      </div>)}
+      {host?.disks.filter(item => item.error).map(item => <p className="amber" key={item.id}>{item.label}读取失败</p>)}
+      <dl className="host-facts">
+        <dt>可用内存</dt><dd>{formatBytes(host?.memory.availableBytes)}</dd>
+        <dt>进程常驻内存</dt><dd>{formatBytes(host?.process.rssBytes)}</dd>
+        <dt>服务运行时长</dt><dd>{host ? duration(host.process.uptimeSeconds * 1000) : '—'}</dd>
+        <dt>事件循环延迟 p99</dt><dd>{host?.process.loopDelayMs ? host.process.loopDelayMs.p99 + ' ms' : '—'}</dd>
+      </dl>
+    </div>
+  </section>;
+}
+
+/** The host resource is shared with both connection badges. */
 export function StatusPage({ onExpired }: { onExpired: () => void }) {
-  const { data, status, error } = useLiveResource<ServiceStatus>('/api/status', { intervalMs: REFRESH_MS, onExpired });
-  const heading = <header className="wb-heading"><div><h1>运行状态</h1><p>服务健康、后台循环、请求权重与推送通知状态</p></div></header>;
-  if (!data) return <>{heading}{status === 'error' || status === 'offline' ? <StatePanel kind="error" title="读取运行状态失败" detail={error?.message ?? '网络离线'} /> : <StatePanel kind="loading" title="加载中…" />}</>;
+  const { data, status, error, refresh } = useLiveResource<ServiceStatus>('/api/status', { intervalMs: REFRESH_MS, onExpired });
+  const host = useLiveResource<HostView>(HOST_PATH, { intervalMs: HOST_REFRESH_MS, timeoutMs: HOST_TIMEOUT_MS, read: readHost, onExpired });
+  const heading = <header className="wb-heading">
+    <h1>运行状态</h1>
+    <button type="button" className="button secondary" aria-label="刷新运行状态" onClick={() => void refresh()}>
+      <RefreshCw size={14} />服务每 5 秒刷新
+    </button>
+  </header>;
+  if (!data) return <>{heading}{status === 'error' || status === 'offline' ? <StatePanel kind="error" title="读取运行状态失败" detail={error?.message ?? '网络离线'} /> : <StatePanel kind="loading" title="读取运行状态…" />}</>;
   const now = data.health.now;
-  return <>
+  const hostFailed = ['error', 'offline', 'paused'].includes(host.status);
+  const connections = host.data?.connections ?? [];
+  const impaired = connections.filter(link => link.state === 'warn' || link.state === 'down');
+  const failedLoops = data.health.loops.filter(loop => loop.failures > 0).length;
+  return <div className="status-desk">
     {heading}
     {error ? <p className="status-line err">刷新失败：{error.message}（显示的是 {stamp(now)} 的结果）</p> : null}
-    <section className="panel" data-status-health>
-      <div className="section-head"><h2>服务健康</h2></div>
-      <Health health={data.health} />
-    </section>
-    {data.budget ? <section className="panel">
-      <div className="section-head"><h2>ASTER 请求权重</h2></div>
-      <p className="panel-note">主进程共享的 Aster 客户端（config.json 的 budget.limitPerMinute，默认每分钟 1200）；原 Aster 接针已在 v0.259.0 下线（改为基于 Gate / Bitget 的 CEX 接针工作线程），原生跨所使用每分钟 600 的独立额度，不计在这里。</p>
-      <Budget budget={data.budget} now={now} />
-    </section> : null}
-    {data.feishu ? <section className="panel">
-      <div className="section-head"><h2>飞书告警发件箱</h2></div>
-      <Feishu feishu={data.feishu} />
-    </section> : null}
-    {data.summary ? <section className="panel">
-      <div className="section-head"><h2>飞书定时运行摘要</h2></div>
-      <p className="panel-note">「运行摘要」卡片只有模块段：配置了原油、期权时各一段，写模块状态、最近一次读取与未结束、待核对的任务数，不写金额；一个模块段也没有时不发送。</p>
-      <Summary summary={data.summary} />
-    </section> : null}
-    {data.watch ? <section className="panel">
-      <div className="section-head"><h2>副服务器巡检心跳</h2></div>
-      <p className="panel-note">每 30 秒向副服务器的 main-watch 推送一次签名心跳，带上本服务是否就绪；副服务器 90 秒收不到或收到“未就绪”时按它的阈值发飞书告警。推送失败不影响交易。</p>
-      <Watch watch={data.watch} now={now} />
-    </section> : null}
-    <DependencyHistory onExpired={onExpired} />
-  </>;
+    {impaired.length > 0 && <div className="status-incident" role="status">
+      <TriangleAlert size={18} /><strong>{hostFailed ? '上次读取有 ' : ''}{impaired.length} 项连线异常</strong>
+      <span>{impaired.map(link => link.label + ' ' + link.detail).join(' / ')}</span><a href="#/logs">查看日志<ChevronRight size={14} /></a>
+    </div>}
+    <div className="status-grid">
+      <div className="status-main">
+        <DependencyHistory onExpired={onExpired} connections={connections} hostFailed={hostFailed} />
+        <section className="panel status-loops" data-status-health>
+          <div className="section-head">
+            <h2><Activity size={17} />后台循环</h2>
+            <span className={failedLoops ? 'err' : 'status-line'}>{failedLoops ? failedLoops + ' 项连续失败' : '服务健康检查'}　{clock(now)}</span>
+          </div>
+          <Health health={data.health} />
+        </section>
+      </div>
+      <div className="status-feed">
+        <Resources host={host.data} failed={hostFailed} />
+        {data.feishu && <section className="panel">
+          <div className="section-head"><h2><BellRing size={16} />飞书告警发件箱</h2><a href="#/feishu-alerts">告警设置<ChevronRight size={14} /></a></div>
+          <Feishu feishu={data.feishu} />
+        </section>}
+        {data.summary && <section className="panel">
+          <div className="section-head"><h2><CalendarClock size={16} />飞书定时运行摘要</h2></div>
+          <Summary summary={data.summary} />
+          <p className="panel-note">仅汇报已配置的原油或期权模块运行状态、读取时间及待处理任务数，不含金额。没有模块时不发送。</p>
+        </section>}
+        {data.watch && <section className="panel">
+          <div className="section-head"><h2><Activity size={16} />副服务器巡检心跳</h2></div>
+          <Watch watch={data.watch} now={now} />
+          <p className="panel-note">每 30 秒上报就绪状态。副服务器 90 秒未收到心跳或收到未就绪状态时按阈值告警。推送失败不影响交易。</p>
+        </section>}
+        {data.budget && <section className="panel">
+          <div className="section-head"><h2>ASTER 请求权重</h2></div>
+          <Budget budget={data.budget} now={now} />
+          <p className="panel-note">主进程共享客户端用量。原生跨所使用独立额度，不计在这里。</p>
+        </section>}
+      </div>
+    </div>
+  </div>;
 }

@@ -13,7 +13,8 @@ import { newRequestId } from './request-ids.ts';
 import { StatePanel } from './StateViews.tsx';
 import { useLiveResource } from './use-live-resource.ts';
 import { readFailure } from './live-resource.ts';
-import { AssetTrend } from './AssetTrend.tsx';
+import { AssetChange, AssetPerformance, AssetTrend, selectedTrend, type AssetRange } from './AssetTrend.tsx';
+import { AssetComposition } from './AssetComposition.tsx';
 import { CONNECTION_NAMES, CONNECTIONS_PATH, SIDE_EXCHANGES, pendingText, type CardExchange } from './asset-connection-form.ts';
 import { startRefreshLoop } from './asset-refresh-loop.ts';
 import { IMPORT_PATH, importGate } from './asset-import-gate.ts';
@@ -65,6 +66,9 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
   const ledger = useLiveResource<AssetLedgerView>('/api/asset/ledger', { intervalMs: REFRESH_MS, timeoutMs: ASSET_READ_TIMEOUT_MS, enabled: imported, onExpired });
   const history = useLiveResource<AssetHistoryView>('/api/asset/history', { intervalMs: REFRESH_MS, timeoutMs: ASSET_READ_TIMEOUT_MS, enabled: imported && view !== 'withdrawals', onExpired });
   const withdrawals = useLiveResource<AssetWithdrawalsView>('/api/asset/withdrawals', { intervalMs: REFRESH_MS, timeoutMs: ASSET_READ_TIMEOUT_MS, enabled: imported && view === 'withdrawals', onExpired });
+  const [range, setRange] = useState<AssetRange>(90);
+  const [showSource, setShowSource] = useState(false);
+  const trend = useMemo(() => selectedTrend(history.data, range), [history.data, range]);
   const version = state.data?.importedAt ?? '';
   // A new import shows up in the state first; the views follow at once instead of at their next minute.
   const seen = useRef(version);
@@ -133,23 +137,33 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
   const example = data?.ledger?.dataKind === 'example'
     ? <><div className="notice import-notice"><Info size={15} aria-hidden="true" /><div><strong>当前为示例数据，尚未导入你的原表</strong><p>这里的资产和金额是演示内容。导入原表后才会显示你的真实持仓和历史。</p></div><button type="button" className="button primary" disabled={writer.busy || importOpen} onClick={() => toggleImport(true)}>导入原表数据</button></div>
       {importOpen ? <LazyBoundary key="asset-import" what="原表导入面板" className="notice" onDismiss={() => toggleImport(false)}><Suspense fallback={<StatePanel kind="loading" title="加载原表导入面板…" />}><ImportPanel writer={writer} gate={gate} onClose={() => toggleImport(false)} /></Suspense></LazyBoundary> : null}</> : null;
+  const historyError = readFailure(history);
+  const summary = data?.summary;
   return <div className="asset-desk">
+    {view === 'overview' && summary && data?.ledger ? <section className="panel ledger-kpis" aria-label="资产汇总">
+      <div className="kpi hero"><div className="kpi-label">表内总额 <span>USD · 含累计出金{summary.valuation.partial ? ' · 部分估值' : ''}</span></div><div className="kpi-value"><span className="cur">$</span>{money(summary.measures.adjusted)}</div><p className="kpi-sub">折合人民币 ¥ {money(summary.measures.adjusted * data.ledger.fx)}</p></div>
+      <div className="kpi"><div className="kpi-label">实际持有资产 <span>USD{summary.valuation.partial ? ' · 部分估值' : ''}</span></div><div className="kpi-value"><span className="cur">$</span>{money(summary.measures.held)}</div><p className="kpi-sub">表内总额减去累计出金</p></div>
+      <div className="kpi"><div className="kpi-label">累计出金 <span>USD{summary.withdrawals.partial ? ' · 部分金额' : ''}</span></div><div className="kpi-value"><span className="cur">$</span>{money(summary.measures.withdrawn)}</div><p className="kpi-sub"><button type="button" className="text-button" onClick={goWithdrawals}>管理出金记录</button></p></div>
+      <AssetChange trend={trend} range={range} />
+    </section> : null}
     <div className="ledger-head">
       <h1 className="ledger-title">资产账本</h1>
       <nav className="ledger-tabs" aria-label="资产账本">{VIEWS.map(({ id, label }) => <button type="button" key={id} aria-current={view === id ? 'page' : undefined} onClick={() => navigate(id)}>{label}{counts[id] ? <span className="count-chip">{counts[id]}</span> : null}</button>)}</nav>
       <div className="ledger-head-meta">
         <span className="workspace-date">导入于 {fullStamp(info.importedAt)} · 北京时间</span>
-        <button type="button" className="button primary" disabled={writer.busy || importOpen} onClick={() => void writer.sync(true)}><RefreshCw size={15} className={writer.syncing ? 'loading-spin' : undefined} aria-hidden="true" />{writer.syncing ? '正在更新' : '刷新资产'}</button>
+        <button type="button" className="icon-button" aria-label="账本来源与同步说明" aria-expanded={showSource} onClick={() => setShowSource(!showSource)}><Info size={16} aria-hidden="true" /></button>
+        <button type="button" className="button refresh-assets" aria-label={writer.syncing ? '正在更新' : '刷新资产'} disabled={writer.busy || importOpen} onClick={() => void writer.sync(true)}><RefreshCw size={15} className={writer.syncing ? 'loading-spin' : undefined} aria-hidden="true" /><span>{writer.syncing ? '正在更新' : '刷新资产'}</span></button>
       </div>
     </div>
     {alerts.length ? <div className="ledger-strip"><span className="strip-title"><TriangleAlert size={14} aria-hidden="true" />{alerts.length} 项提醒</span>{alerts.map(item => <span key={item.key} className={'strip-item ' + item.tone} role={item.role}>{item.text}</span>)}</div> : null}
     <div className="page">
-      <div className="notice info" role="status"><Info size={15} aria-hidden="true" /><div>账本于 {fullStamp(info.importedAt)} 从工作台导入（工作台用户 {info.source?.owner ?? '—'}，资产 {info.assets} 行、日快照 {info.snapshots.count} 份）。页面打开时每 60 秒同步交易所余额、行情单价与人民币汇率；编辑、出金与资金流登记保存在本服务的账本。重新导入会整体替换本服务的账本，本页做过的修改一并被覆盖。</div></div>
+      {showSource ? <div className="notice info" role="status"><Info size={15} aria-hidden="true" /><div>账本于 {fullStamp(info.importedAt)} 从工作台导入（工作台用户 {info.source?.owner ?? '—'}，资产 {info.assets} 行、日快照 {info.snapshots.count} 份）。页面打开时每 60 秒同步交易所余额、行情单价与人民币汇率；编辑、出金与资金流登记保存在本服务的账本。重新导入会整体替换本服务的账本，本页做过的修改一并被覆盖。</div></div> : null}
       {writer.saved ? <p className="notice saved-notice" role="status"><Check size={15} aria-hidden="true" />{writer.saved}</p> : null}
       {!data?.ledger || !data.summary ? (ledgerError ? <StatePanel kind="error" title="读取资产明细失败" detail={ledgerError} /> : <StatePanel kind="loading" title="加载中…" />)
         : <>
           {view !== 'overview' ? example : null}
-          {view === 'overview' ? <Overview data={data as LoadedLedger} history={history.data?.imported ? history.data : null} historyError={readFailure(history)} version={version} example={example} writer={writer} onHistory={goHistory} onWithdrawals={goWithdrawals} onConnect={connect} onExpired={onExpired} />
+          {view === 'overview' ? <Overview data={data as LoadedLedger} history={history.data?.imported ? history.data : null} chart={history.data?.imported ? <AssetTrend trend={trend} range={range} onRange={setRange} onHistory={goHistory} />
+              : historyError ? <StatePanel kind="error" title="读取资产变化失败" detail={historyError} /> : <StatePanel kind="loading" title="读取资产变化…" />} version={version} example={example} writer={writer} onWithdrawals={goWithdrawals} onConnect={connect} onExpired={onExpired} />
             : view === 'history' ? <History history={history.data?.imported ? history.data : null} error={readFailure(history)} />
             : view === 'withdrawals' ? <Withdrawals view={withdrawals.data?.imported ? withdrawals.data : null} today={data.today} error={readFailure(withdrawals)} writer={writer} />
             : <LazyBoundary key="asset-connections" what="交易所连接管理" className="notice"><Suspense fallback={<StatePanel kind="loading" title="加载交易所连接…" />}><ConnectionsView connections={data.ledger.connections} accounts={data.ledger.asterAccounts} evmWallets={data.evmWallets} now={Date.now()} writer={writer} opened={connecting} onOpen={setConnecting} onExpired={onExpired} onVarSessionChanged={onVarSessionChanged} /></Suspense></LazyBoundary>}
@@ -284,7 +298,7 @@ function CultivationBar({ cny, partial }: { cny: number; partial: boolean }) {
   </section>;
 }
 
-function Overview({ data, history, historyError, version, example, writer, onHistory, onWithdrawals, onConnect, onExpired }: { data: LoadedLedger; history: AssetHistoryView | null; historyError: string | null; version: string; example: ReactNode; writer: Writer; onHistory: () => void; onWithdrawals: () => void; onConnect: (exchange: CardExchange | 'aster') => void; onExpired: () => void }) {
+function Overview({ data, history, chart, version, example, writer, onWithdrawals, onConnect, onExpired }: { data: LoadedLedger; history: AssetHistoryView | null; chart: ReactNode; version: string; example: ReactNode; writer: Writer; onWithdrawals: () => void; onConnect: (exchange: CardExchange | 'aster') => void; onExpired: () => void }) {
   const [filter, setFilter] = useState<Filter>('all');
   const [editing, setEditing] = useState<string | null>(null), [fxOpen, setFxOpen] = useState(false);
   // The original row: the table shows recorded withdrawals merged in, the edit changes what the ledger stores.
@@ -297,30 +311,36 @@ function Overview({ data, history, historyError, version, example, writer, onHis
   const now = Date.now(), fx = fxView(ledger.fxStatus, now);
   const pending = Object.entries(ledger.connections).filter(([name, item]) => name !== 'bitget' && !item.configured).length;
   const rows = data.rows.filter(asset => filter === 'all' || (filter === 'manual' ? asset.mode === 'manual' : asset.mode !== 'manual'));
+  const details = useRef<HTMLElement>(null);
+  const openDetails = () => {
+    setFilter('all');
+    details.current?.focus({ preventScroll: true });
+    details.current?.scrollIntoView({ block: 'start' });
+  };
   return <>
-    <section className="panel ledger-kpis" aria-label="资产汇总">
-      <div className="kpi hero"><div className="kpi-label">表内总额 <span>USD · 含累计出金{valuation.partial ? ' · 部分估值' : ''}</span></div><div className="kpi-value"><span className="cur">$</span>{money(measures.adjusted)}</div><p className="kpi-sub">= 剔除出金影响（实际持有资产 + 累计出金）· 折合人民币 ¥ {money(measures.adjusted * ledger.fx)}</p></div>
-      <div className="kpi"><div className="kpi-label">实际持有资产 <span>USD{valuation.partial ? ' · 部分估值' : ''}</span></div><div className="kpi-value"><span className="cur">$</span>{money(measures.held)}</div><p className="kpi-sub">表内总额减去累计出金</p></div>
-      <div className="kpi"><div className="kpi-label">累计出金 <span>USD{summary.withdrawals.partial ? ' · 部分金额' : ''}</span></div><div className="kpi-value"><span className="cur">$</span>{money(measures.withdrawn)}</div><p className="kpi-sub"><button type="button" className="text-button" onClick={onWithdrawals}>管理出金记录</button></p></div>
-      <div className="kpi"><div className="kpi-label">交易所资产{summary.exchanges.partial ? <span>部分估值</span> : null}</div><div className="kpi-value"><span className="cur">$</span>{money(summary.exchanges.total)}</div><p className="kpi-sub">折合人民币 ¥ {money(summary.exchanges.total * ledger.fx)} · <span className={pending ? 'warn-text' : 'good-text'}>{pending ? pending + ' 个账户待连接' : '账户已连接'}</span></p></div>
-      <div className="kpi"><div className="kpi-label">积分预估价值{summary.points.partial ? <span>部分估值</span> : null}</div><div className="kpi-value"><span className="cur">$</span>{money(summary.points.total)}</div><p className="kpi-sub">折合人民币 ¥ {money(summary.points.total * ledger.fx)} · 沿用表格估值，可手动编辑</p></div>
-      <div className="kpi"><div className="kpi-label">USD / CNY <button type="button" className="kpi-edit" aria-label="人民币汇率详情与备用设置" aria-expanded={fxOpen} disabled={writer.busy} onClick={() => { writer.clear(); setEditing(null); setFxOpen(true); }}><Pencil size={11} aria-hidden="true" /></button></div><div className="kpi-value">{money(ledger.fx, 4)}{fx.stale ? <span className="old" title="汇率未在 5 分钟内更新">旧</span> : null}</div><p className="kpi-sub"><span className={fx.stale ? 'warn-text' : 'good-text'}>1 USD = {money(ledger.fx, 4)} CNY · {fx.state}</span><br />{fx.source} · {fx.when}</p></div>
-    </section>
-    <CultivationBar cny={measures.adjusted * ledger.fx} partial={valuation.partial} />
-    {fxOpen ? <FxPanel ledger={ledger} writer={writer} source={fx.source} onClose={() => setFxOpen(false)} /> : null}
     {example}
+    <div className="overview-grid overview-charts">
+      {chart}
+      <AssetComposition assets={ledger.assets} now={now} onDetails={openDetails} />
+    </div>
+    <section className="panel holdings" ref={details} tabIndex={-1} aria-label="资产明细">
+      <div className="holdings-heading"><h2>资产明细 <span className="count-chip">{rows.length}</span></h2>
+        <div data-slot="tabs-list" role="group" aria-label="筛选资产">{FILTERS.map(item => <button type="button" key={item.id} data-slot="tabs-trigger" data-state={filter === item.id ? 'active' : 'inactive'} aria-pressed={filter === item.id} onClick={() => setFilter(item.id)}>{item.label}</button>)}</div>
+        <span className="panel-h-right">单价、估值单位 USD · 北京时间</span></div>
+      {edited ? <EditPanel key={edited.id} asset={edited} writer={writer} onClose={() => setEditing(null)} /> : null}
+      <AssetTable assets={rows} current now={now} data={data} busy={writer.busy} onEdit={edit} />
+      <p className="panel-foot">交易所行显示账户估值口径，不重复累加保证金或持仓名义价值；点查看可见分账户明细 · 缺失显示 —，不计 0</p>
+    </section>
     <div className="overview-grid">
       <div className="overview-main">
-        {history ? <AssetTrend history={history} version={version + '#' + writer.writes} writer={writer} onHistory={onHistory} onExpired={onExpired} />
-          : historyError ? <StatePanel kind="error" title="读取资产变化失败" detail={historyError} /> : <StatePanel kind="loading" title="读取资产变化…" />}
-        <section className="panel holdings">
-          <div className="holdings-heading"><h2>资产明细 <span className="count-chip">{rows.length}</span></h2>
-            <div data-slot="tabs-list" role="group" aria-label="筛选资产">{FILTERS.map(item => <button type="button" key={item.id} data-slot="tabs-trigger" data-state={filter === item.id ? 'active' : 'inactive'} aria-pressed={filter === item.id} onClick={() => setFilter(item.id)}>{item.label}</button>)}</div>
-            <span className="panel-h-right">单价、估值单位 USD · 北京时间</span></div>
-          {edited ? <EditPanel key={edited.id} asset={edited} writer={writer} onClose={() => setEditing(null)} /> : null}
-          <AssetTable assets={rows} current now={now} data={data} busy={writer.busy} onEdit={edit} />
-          <p className="panel-foot">交易所行显示账户估值口径，不重复累加保证金或持仓名义价值；点查看可见分账户明细 · 缺失显示 —，不计 0</p>
+        <section className="panel ledger-secondary" aria-label="分类汇总与汇率">
+          <div className="kpi"><div className="kpi-label">交易所资产{summary.exchanges.partial ? <span>部分估值</span> : null}</div><div className="kpi-value"><span className="cur">$</span>{money(summary.exchanges.total)}</div><p className="kpi-sub">折合人民币 ¥ {money(summary.exchanges.total * ledger.fx)} · <span className={pending ? 'warn-text' : 'good-text'}>{pending ? pending + ' 个账户待连接' : '账户已连接'}</span></p></div>
+          <div className="kpi"><div className="kpi-label">积分预估价值{summary.points.partial ? <span>部分估值</span> : null}</div><div className="kpi-value"><span className="cur">$</span>{money(summary.points.total)}</div><p className="kpi-sub">折合人民币 ¥ {money(summary.points.total * ledger.fx)} · 沿用表格估值，可手动编辑</p></div>
+          <div className="kpi"><div className="kpi-label">USD / CNY <button type="button" className="kpi-edit" aria-label="人民币汇率详情与备用设置" aria-expanded={fxOpen} disabled={writer.busy} onClick={() => { writer.clear(); setEditing(null); setFxOpen(true); }}><Pencil size={11} aria-hidden="true" /></button></div><div className="kpi-value">{money(ledger.fx, 4)}{fx.stale ? <span className="old" title="汇率未在 5 分钟内更新">旧</span> : null}</div><p className="kpi-sub"><span className={fx.stale ? 'warn-text' : 'good-text'}>1 USD = {money(ledger.fx, 4)} CNY · {fx.state}</span><br />{fx.source} · {fx.when}</p></div>
         </section>
+        {fxOpen ? <FxPanel ledger={ledger} writer={writer} source={fx.source} onClose={() => setFxOpen(false)} /> : null}
+        <CultivationBar cny={measures.adjusted * ledger.fx} partial={valuation.partial} />
+        {history ? <AssetPerformance history={history} version={version + '#' + writer.writes} writer={writer} onExpired={onExpired} /> : null}
       </div>
       <div className="overview-side">
         <section className="panel sync-panel"><div className="panel-h"><h2>数据连接</h2><ShieldCheck size={16} aria-hidden="true" /></div>

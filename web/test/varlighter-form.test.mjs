@@ -23,6 +23,36 @@ import {
   formatBenchMs, formatBenchStats, orderBenchConfirmText, orderBenchRunConfirmed, parseOrderBenchView, previewProbeOrder, validateOrderBenchForm,
 } from '../src/varlighter/varlighter-order-bench-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
+import { historyPath, overviewSeries, parsePairHistory } from '../src/varlighter/overview-series.ts';
+
+test('总览只接受所选配对和窗口的历史，十五分钟视图按服务时间截取并保留缺测', () => {
+  const pair = {
+    key: 'xyz:NVDA|entropy:NVDA@2', ratio: 2,
+    a: { venue: 'xyz', symbol: 'NVDA' }, b: { venue: 'entropy', symbol: 'NVDA' },
+  };
+  const to = Date.UTC(2026, 11, 13, 13), from = to - 3_600_000;
+  const points = [
+    { t: from, mid: 45, median: 50 },
+    { t: to - 900_000, mid: 0, median: null },
+    { t: to - 120_000, mid: -2, median: -3, gapBefore: true },
+    { t: to, mid: 3.5, median: 1 },
+  ];
+  const response = { ...pair, from, to, hours: 1, points, samples: 9 };
+  const query = new URL(historyPath(pair.key, 1), 'https://localhost').searchParams;
+  assert.equal(query.get('symbol'), pair.key);
+  const series = overviewSeries(parsePairHistory(response, pair, 1), 15);
+  assert.deepEqual(series.domain, [to - 900_000, to]);
+  assert.deepEqual(series.rows.map(p => p.mid), [0, null, -2, 3.5]);
+  assert.deepEqual(series.hoverRows.map(p => p.median), [null, -3, 1]);
+  assert.deepEqual([series.min, series.max, series.aggregated, series.hasGap], [-3, 3.5, true, true]);
+  assert.equal(overviewSeries({ ...response, points: points.slice(0, 1) }, 15).last, undefined);
+  for (const patch of [{ key: 'xyz:NVDA|entropy:NVDA' }, { b: pair.a }, { ratio: 1 }, { hours: 4 }, { from: from + 1 }]) {
+    assert.throws(() => parsePairHistory({ ...response, ...patch }, pair, 1), /不匹配/);
+  }
+  for (const patch of [{ t: to + 1 }, { t: from }, { mid: null }, { median: Infinity }]) {
+    assert.throws(() => parsePairHistory({ ...response, points: [...points.slice(0, -1), { ...points[3], ...patch }] }, pair, 1), /样本格式异常/);
+  }
+});
 
 test('参考腿连接仅取本次工作线程的报告，未知、掉线、待匹配和恢复可区分；库大小按 IEC 单位', () => {
   const ref = { pairs: 1, matched: 1, symbols: 1, connected: true, error: null, written: 19, dropped: 0, reportedAt: 130_000 };

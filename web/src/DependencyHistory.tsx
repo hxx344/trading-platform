@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import type { ServiceConnection } from './host-status.ts';
 import { api } from './api.ts';
 import { More } from './HistoryMore.tsx';
 import { StatePanel, TableEmpty } from './StateViews.tsx';
 import { stamp } from './labels.ts';
 import { useLiveResource } from './use-live-resource.ts';
 import {
-  HISTORY_LIMIT, HISTORY_RANGES, NOTICE_TEXT, appendOlder, deliveryText, durationText, eventCursor, eventStateClass, eventStateText, historyPath, refreshOlder, shownEvents, timelineRows,
+  HISTORY_LIMIT, HISTORY_RANGES, NOTICE_TEXT, appendOlder, deliveryText, durationText, eventCursor, eventStateClass, eventStateText, historyPath, incidentCells, refreshOlder, shownEvents, timelineRows,
   type DependencyEvent, type DependencyHistoryPage, type HistoryRange, type OlderEvents,
 } from './dependency-history-view.ts';
 import './dependency-history.css';
@@ -37,7 +38,39 @@ function EventRow({ event }: { event: DependencyEvent }) {
   </tr>;
 }
 
-export function DependencyHistory({ onExpired }: { onExpired: () => void }) {
+const STATE_LABEL = { ok: '正常', warn: '异常', down: '断开', unknown: '未知' } as const;
+type Links = { connections: ServiceConnection[]; hostFailed: boolean };
+function IncidentBands({ connections, hostFailed, page, items, partial, filter }: Links & {
+  page: DependencyHistoryPage; items: DependencyEvent[]; partial: boolean; filter: string;
+}) {
+  // Heartbeats have current status but no corresponding incident recorder. Never infer a history for them.
+  const rows = connections.filter(link => ['market', 'dex', 'control', 'perpetual'].includes(link.id)
+    && (!filter || link.id === filter || (link.id === 'perpetual' && filter.startsWith('feed:'))));
+  if (!rows.length) return null;
+  const label = (t: number) => new Date(t).toLocaleString('zh-CN', {
+    ...(page.to - page.from > 86_400_000 ? { month: '2-digit', day: '2-digit' } as const : {}),
+    hour: '2-digit', minute: '2-digit', hour12: false,
+  });
+  return <div className="incident-bands">
+    <div className="incident-key"><span><i className="clear" />无故障记录</span><span><i className="incident" />故障</span>
+      <span><i className="unknown" />未知</span><b>{hostFailed ? '上次连线' : '当前连线'}</b></div>
+    {rows.map(link => {
+      const events = items.filter(item => link.id === 'perpetual' ? item.key.startsWith('feed:') : item.key === link.id);
+      const cells = incidentCells(page, events, partial);
+      const name = filter.startsWith('feed:') ? filter.slice(5) : link.label;
+      return <div className="incident-line" key={link.id}>
+        <span>{name}</span>
+        <div className="incident-series" role="img" aria-label={name + '，已载入 ' + events.length + ' 条故障记录' + (cells.some(v => v === 'unknown' || v === 'mixed') ? '，包含未知时段' : '')}>
+          {cells.map((tone, i) => <i key={i} className={tone} />)}
+        </div>
+        {filter.startsWith('feed:') ? <span>—</span> : <span className={hostFailed ? 'unknown' : link.state} title={link.detail}>{hostFailed ? '上次' : ''}{STATE_LABEL[link.state]}</span>}
+      </div>;
+    })}
+    <div className="incident-line"><div className="incident-axis"><span>{label(page.from)}</span><span>{label((page.from + page.to) / 2)}</span><span>{label(page.to)}</span></div></div>
+  </div>;
+}
+
+export function DependencyHistory({ onExpired, connections, hostFailed }: Links & { onExpired: () => void }) {
   const [key, setKey] = useState('');
   const [range, setRange] = useState<HistoryRange>('24h');
   const path = historyPath({ key, range });
@@ -89,11 +122,12 @@ export function DependencyHistory({ onExpired }: { onExpired: () => void }) {
   const rows = timelineRows(items, (page?.gaps ?? []).filter(gap => !next || gap.to >= oldest));
   return <section className="panel" aria-label="依赖故障时间线" data-dep-history>
     <div className="section-head">
-      <h2>依赖故障时间线</h2>
+      <h2>依赖巡检</h2>
       <div className="account-controls" role="group" aria-label="时间范围">
         {HISTORY_RANGES.map(([value, text]) => <button key={value} type="button" className={`button ${value === range ? 'primary' : 'secondary'}`} data-slot="button" aria-pressed={value === range} data-dep-range={value} onClick={() => setRange(value)}>{text}</button>)}
       </div>
     </div>
+    {page?.available && <IncidentBands page={page} items={items} partial={!!next} filter={key} connections={connections} hostFailed={hostFailed} />}
     <div className="dep-history-filters">
       <label htmlFor="dep-history-key">依赖</label>
       <select id="dep-history-key" value={key} onChange={event => setKey(event.target.value)}>
@@ -101,8 +135,9 @@ export function DependencyHistory({ onExpired }: { onExpired: () => void }) {
         {(page?.keys ?? []).map(item => <option key={item.key} value={item.key}>{item.title} · {item.subject}</option>)}
         {key && !(page?.keys ?? []).some(item => item.key === key) ? <option value={key}>{key}</option> : null}
       </select>
+      {page?.run && <small>最近采样 {stamp(page.run.lastSeenAt)}</small>}
     </div>
-    <p className="panel-note">依赖巡检看到的每次故障，跨服务重启保留 7 天（最多 5000 条）。检测起点、恢复时刻是本服务实际采样到的时刻；通知的入队与送达另列，通知晚到不代表依赖一直故障。服务停机期间没有采样，标为「未知」，不当作正常。只展示，不会据此恢复、交易或消除告警。</p>
+    <p className="panel-note">按本机时间显示故障记录。斜纹表示缺少采样、前一次运行或记录未载全。无记录不代表持续健康。<span>通知时间与实际恢复时间分开列出。</span></p>
     {page && !page.available ? <p className="panel-note err">时间线不可用：{page.error ?? '未知原因'}（巡检与告警照常）</p> : null}
     {page?.writes.failing ? <p className="panel-note err">历史写入失败（自 {stamp(page.writes.since)}）：{page.writes.lastError ?? '未知原因'}；待写 {page.writes.unwritten} 条，巡检与告警照常</p> : null}
     {live.error && page ? <p className="panel-note err">刷新失败：{live.error.message}（显示的是上次结果）</p> : null}
@@ -115,7 +150,6 @@ export function DependencyHistory({ onExpired }: { onExpired: () => void }) {
             <td colSpan={6}><span className="dep-history-unknown">未知区段：{stamp(row.gap.from)} — {stamp(row.gap.to)}，服务{row.gap.stoppedCleanly ? '正常停止' : '未正常停止'}后到再次启动之间没有采样，依赖状态未知</span></td>
           </tr>)}</tbody>
       </table></div> : <TableEmpty>{key ? '该依赖在此时间范围内没有故障记录' : '此时间范围内没有依赖故障记录'}</TableEmpty>}
-    {page?.run ? <p className="status-line">本次启动于 {stamp(page.run.startedAt)}，最近一次采样 {stamp(page.run.lastSeenAt)}</p> : null}
     <More more={next !== null} loading={loading} error={error} onMore={() => void loadMore()} />
   </section>;
 }

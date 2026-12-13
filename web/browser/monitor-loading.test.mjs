@@ -9,7 +9,7 @@ import { fakeAnthropicVenues } from '../../test/monitor-fake.ts';
 import { fakePerpetualVenues } from '../../test/perpetual-fake.ts';
 import { chainArbFixture, testGateLedger } from '../../test/chain-arb-fake.ts';
 import { fakeNews } from '../../test/news-fake.ts';
-import { hash, launchBrowser, openPage, serve } from './fixture.mjs';
+import { hash, launchBrowser, mobile, openPage, serve } from './fixture.mjs';
 import { buildInfo, homeViews, instrument, network } from './loading-fixture.mjs';
 
 const labels = { anthropic: 'Anthropic', oil: '原油', goldoil: '金油比', hynix: '海力士', perpetual: '合约价差', moves: '异动行情' };
@@ -108,4 +108,62 @@ test('#68 六个行情页签分别测首次和再次进入；异动 200/204 都�
     return { ...info, dataset, switches, views };
   }));
   for (const row of results) t.diagnostic(JSON.stringify(row));
+});
+
+test('合约排行首行预览不暂停，选中组合才读取分钟走势，收起后仍可点行查看 K 线', async t => {
+  const site = await serve(t, async h => {
+    const mon = openMonitor(parseMonitorConfig({ perpetual: {} }), h.dir,
+      { env: {}, perpetualOptions: perpetualVenues(), log() {} });
+    t.after(async () => { stopMonitor(mon); await settleMonitor(mon); closeMonitor(mon); });
+    mon.perpetual.start();
+    // The first snapshot can precede both simulated WebSocket ticks. Wait for actual quotes.
+    const deadline = Date.now() + 4_000;
+    while (mon.perpetual.status().quotes < 2 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(mon.perpetual.status().quotes, 2);
+    return { views: { ...homeViews('nonempty'), monitor: monitorViews(mon) } };
+  });
+  const page = await openPage(t, browser, site);
+  let seriesReads = 0;
+  await page.route('**/api/monitor/perpetual/quality', async route => {
+    const selected = route.request().postDataJSON().pairs.filter(pair => pair.includeSeries);
+    if (!selected.length) return route.continue();
+    seriesReads++;
+    const response = await route.fetch();
+    const report = await response.json();
+    const at = Math.floor(report.generatedAt / 60_000) * 60_000;
+    const { base, longKey, shortKey } = selected[0];
+    const pair = report.pairs[JSON.stringify([base, longKey, shortKey])];
+    pair.priceSeries = [[at - 240_000, 0.21], [at - 180_000, 0.22], [at - 60_000, 0.25]];
+    pair.spread.lastAt = at - 60_000;
+    await route.fulfill({ json: report });
+  });
+  await page.goto(site.origin + '/#/monitor');
+  await waitForMarketContent(page, 'perpetual', 'nonempty');
+  const preview = page.getByRole('complementary', { name: '组合快速查看' });
+  const table = page.locator('.scanner-table-wrap');
+  const row = table.locator('tr[data-preview="true"]');
+  assert.match(await preview.innerText(), /本页首行/);
+  assert.match(await preview.innerText(), /双腿往返手续费/);
+  assert.equal(seriesReads, 0);
+  const bounds = await table.boundingBox();
+  assert.ok((await preview.boundingBox()).x >= bounds.x + bounds.width);
+  await row.getByRole('button', { name: /暂停列表并查看/ }).click();
+  await preview.getByText('列表已暂停').waitFor();
+  const trend = preview.getByRole('img', { name: /分钟采样毛价差/ });
+  await trend.waitFor();
+  assert.ok(seriesReads > 0);
+  assert.equal(await table.locator('.perp-detail-row').count(), 0, '快速查看不挤走后续排行');
+  assert.equal((await trend.locator('path').getAttribute('d')).match(/M/g).length, 2, '缺失分钟断线');
+  await page.setViewportSize(mobile);
+  assert.ok((await preview.boundingBox()).y < (await table.boundingBox()).y);
+  assert.ok((await trend.boundingBox()).y < (await page.locator('.scanner-toolbar').boundingBox()).y);
+  assert.ok(await preview.locator('.scanner-preview-legs > div').evaluateAll(legs => legs.length === 2 && legs.every(leg => {
+    const [venue, label, price] = [...leg.children].map(child => child.getBoundingClientRect());
+    return venue.right <= label.left && label.right <= price.left;
+  })), '手机端多空腿的场所、买卖方向和报价对齐');
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await preview.getByRole('button', { name: '恢复列表' }).click();
+  await preview.getByText('本页首行').waitFor();
+  await row.locator('[data-column="spread"] strong').click();
+  await page.waitForURL(url => url.searchParams.get('perpView') === 'chart' && url.searchParams.get('chartBase') === 'ETH');
 });

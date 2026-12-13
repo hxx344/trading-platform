@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseRoute } from '../web/src/route-parse.ts';
-import { breadcrumbOf, entryOf, navEntries, workspaceGroups, type NavEntry } from '../web/src/workspace-nav.ts';
+import { breadcrumbOf, entryOf, navEntries, tabHref, workspaceGroups, type NavEntry } from '../web/src/workspace-nav.ts';
 
 test('every address keeps its entry and gets the workspace of the plan', () => {
   const cases: [string, NavEntry, string][] = [
@@ -50,4 +50,15 @@ test('groups follow the plan order and leave out workspaces without an entry', (
   // A service with no module configured (an empty config.json is valid since the pairs were retired).
   const bare = workspaceGroups(new Set<NavEntry>(['status', 'logs', 'settings']));
   assert.deepEqual(bare.map(group => [group.label, group.entries]), [['系统', ['status', 'logs', 'settings']]]);
+});
+
+test('已打开页面保留已解析的子路由，不复制查询参数或未知路径', () => {
+  for (const hash of [
+    '#/native-spread/BTCUSDT/binance/rh-lighter', '#/native-accounts/okx', '#/token-regime/ondo',
+    '#/options/iv', '#/varlighter/arb', '#/varlighter?tab=maker&unused=omit', '#/settings', '#/unknown',
+  ]) {
+    const route = parseRoute(hash), href = tabHref(route);
+    assert.deepEqual(parseRoute(href), route);
+    assert.ok(!href.includes('?') && !href.includes('unknown'));
+  }
 });

@@ -122,3 +122,17 @@ export function timelineRows(events: readonly DependencyEvent[], gaps: readonly 
   ];
   return rows.sort((a, b) => b.at - a.at).map(({ at: _, ...row }) => row as TimelineRow);
 }
+
+/** Summarise only observed incidents. Missing samples and unqueried history are not uptime. */
+export function incidentCells(page: DependencyHistoryPage, events: readonly DependencyEvent[], partial: boolean) {
+  const step = (page.to - page.from) / 60;
+  const start = page.run?.startedAt ?? page.to;
+  const seen = page.run?.lastSeenAt ?? page.from;
+  return Array.from({ length: 60 }, (_, index) => {
+    const from = page.from + index * step, to = from + step;
+    const unknown = partial || page.writes.failing || page.writes.dropped > 0 || from < start || from >= seen
+      || page.gaps.some(gap => gap.from < to && gap.to > from);
+    const incident = events.some(item => item.detectedAt < to && (item.recoveredAt ?? item.lastEvidenceAt) >= from);
+    return incident ? unknown ? 'mixed' : 'incident' : unknown ? 'unknown' : 'clear';
+  });
+}

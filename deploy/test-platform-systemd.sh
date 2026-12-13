@@ -653,10 +653,10 @@ systemctl is-active --quiet xyz-io-ladder.service
 bash "$root/deploy/install.sh" --package "$fixture/release-1" >"$fixture/out" 2>&1
 [[ $(systemctl show -p LoadState --value "$dex") == loaded ]]
 [[ $(systemctl show -p ActiveState --value "$dex") == inactive && $(systemctl show -p MainPID --value "$dex") == 0 ]]
-! systemctl is-enabled --quiet "$dex"
+if systemctl is-enabled --quiet "$dex"; then echo 'DEX unit should not be enabled in external takeover' >&2; exit 1; fi
 [[ -f "$unitdir/$dex.service" && ! -L "$unitdir/$dex.service" ]]
 grep -Fxq 'Environment=TP_DEX_EXTERNAL=1' "$unitdir/$service.service"
-! grep -q -- '--dex-socket' "$unitdir/$service.service"
+if grep -q -- '--dex-socket' "$unitdir/$service.service"; then echo 'Executor unit still contains --dex-socket' >&2; exit 1; fi
 login
 [[ $(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' --max-time 3 "$(url /api/ready)") == 200 ]]
 status_body=$(curl --noproxy '*' -fsS --max-time 3 -b "$fixture/cookie" "$(url /api/status)")
@@ -669,7 +669,7 @@ node -e '
 ' "$status_body" "$host_body"
 
 echo 'Masking DEX unit preserves /dev/null symlink across upgrades and warns compatibly'
-systemctl mask "$dex"
+systemctl mask --force "$dex"
 bash "$root/deploy/install.sh" --package "$fixture/release-1" >"$fixture/out" 2>&1
 [[ -L "$unitdir/$dex.service" && "$(readlink -- "$unitdir/$dex.service")" == /dev/null ]]
 [[ $(systemctl show -p UnitFileState --value "$dex") == masked ]]
@@ -1100,7 +1100,7 @@ install_release 8
 systemctl is-active --quiet "$service-crowdsec.timer"
 
 echo 'Masked crowdsec timer and update path keep /dev/null symlinks across upgrades'
-systemctl mask "$service-crowdsec.timer" "$service-update.path"
+systemctl mask --force "$service-crowdsec.timer" "$service-update.path"
 install_release 8
 [[ -L "$unitdir/$service-crowdsec.timer" && "$(readlink -- "$unitdir/$service-crowdsec.timer")" == /dev/null ]]
 [[ -L "$unitdir/$service-update.path" && "$(readlink -- "$unitdir/$service-update.path")" == /dev/null ]]

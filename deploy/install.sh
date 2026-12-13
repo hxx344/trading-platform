@@ -1482,6 +1482,9 @@ helper_changed=0
 arm_path() { # unit, description
   local unit=$1 what=$2 service_unit=${1%.path}.service
   if is_unit_masked "$unit" || is_unit_masked "$service_unit"; then
+    if [[ "$TEST_MODE" != 1 ]] && systemctl is-active --quiet "$unit" 2>/dev/null; then
+      steady systemctl stop "$unit" || true
+    fi
     skipped+=("$what（单元已屏蔽，跳过启用）")
     return 1
   fi
@@ -1725,12 +1728,6 @@ activate() {
   ctl=$(read_value "$to/control")
   market=$(read_value "$to/market")
   dex=$(read_value "$to/dex")
-  dex_mode=$(read_value "$to/dex-mode")
-  if [[ -z "$dex_mode" ]]; then
-    if [[ -n "$dex" ]]; then dex_mode=on
-    elif is_unit_masked "$DEX.service"; then dex_mode=masked
-    else dex_mode=off; fi
-  fi
   live=$(readlink "$APP_DIR/current" 2>/dev/null || true)
   [[ "$live" == "$target" ]] || moving=1
   cmp -s "$to/executor-key" "$from/executor-key" || change_ex=1
@@ -1767,6 +1764,12 @@ activate() {
     if [[ "$TEST_MODE" != 1 && -f "$UNIT_DIR/$MARKET.service" ]]; then steady systemctl disable --now --quiet "$MARKET" || return 1; fi
     rm -f "$UNIT_DIR/$MARKET.service" "$APP_DIR/market" "$APP_DIR/market.env" "$APP_DIR/.restarting-market" || return 1
     changes_unit=1
+  fi
+  dex_mode=$(read_value "$to/dex-mode")
+  if [[ -z "$dex_mode" ]]; then
+    if [[ -n "$dex" ]]; then dex_mode=on
+    elif is_unit_masked "$DEX.service"; then dex_mode=masked
+    else dex_mode=off; fi
   fi
   if [[ "$dex_mode" == on ]]; then
     cmp -s "$to/dex-key" "$from/dex-key" || change_dex=1

@@ -316,11 +316,17 @@ export class WickHedger {
       let target: WickPositionRecord;
       if (existing) {
         const repriced = isZero(delta.qty);
-        const managed = existing.status === 'hedging' || existing.status === 'hedged';
+        // 已转人工、但 Binance 一侧从未发过单也没有任何平仓记账的仓位（典型：首笔成交低于 Binance 最小下单量）：
+        // 同一接针单在撤单落地前继续成交时，按累计未对冲量重新对冲，不能让后续成交裸露。
+        // 发过对冲单的仓位（含结果未知）仍只转人工，不重发。
+        const rehedge = !repriced && existing.status === 'attention'
+          && isZero(existing.binanceQty) && isZero(existing.binanceClosedQty) && isZero(existing.catchClosedQty)
+          && this.store.listHedgesForPosition(existing.id).length === 0;
+        const managed = existing.status === 'hedging' || existing.status === 'hedged' || rehedge;
         target = {
           ...existing,
           status: repriced ? existing.status : managed ? 'hedging' : 'attention',
-          attentionReason: repriced || managed ? existing.attentionReason : '原接针单在仓位平仓或待核对后收到成交变更，请核对双腿',
+          attentionReason: rehedge ? null : repriced || managed ? existing.attentionReason : '原接针单在仓位平仓或待核对后收到成交变更，请核对双腿',
           netPnlUsd: repriced ? existing.netPnlUsd : null,
           catchQty: amount.qty,
           catchNotional: amount.notional,

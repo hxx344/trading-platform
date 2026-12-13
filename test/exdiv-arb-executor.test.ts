@@ -1425,3 +1425,116 @@ test('换标的后旧页面可以停用，但旧豁免勾选不可授权新标�
   assert.equal(h.store.getAutoRuleByEvent(eventId)!.enabled, false);
   assert.equal(h.engine.saveAutoRule({ ...restart, confirmUnverifiedExemption: true }, 'rechecked', 's1').enabled, true);
 });
+
+test('实盘双腿：首腿发出后调用方取消（关页、停机）不影响核单与对冲腿，停机可等执行收敛', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-exdiv-detach-'));
+  const nowMs = Date.UTC(2026, 11, 22, 22, 0, 0);
+  const store = openExDivStore(dir, () => nowMs);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const hlClient = makeFakeHlClient();
+  const accounts = createExDivAccounts({
+    dataDir: dir,
+    oilBinanceBinding: OIL_BINDING,
+    oilBinanceCredentials: { apiKey: 'oil-key-12345678901234', apiSecret: 'oil-sec-12345678901234' },
+    hlClient,
+  });
+  let caller = new AbortController();
+  let leg1Outcome: 'filled' | 'uncertain' = 'filled';
+  const seen: { call: string; symbol: string; aborted: boolean }[] = [];
+  const leg2Gate: { release: (() => void) | null } = { release: null };
+  let holdLeg2 = false;
+  // 与真实连接器一致：信号已取消时不发送，回报为未成交。
+  const binanceAdapter: ExDivBinanceAdapter = {
+    async placeIoc(params) {
+      seen.push({ call: 'place', symbol: params.symbol, aborted: params.signal.aborted });
+      if (params.signal.aborted) return { status: 'rejected', filledQty: '0', avgPrice: null, remoteOrderId: null, error: '请求已取消，未发送' };
+      if (params.symbol === 'SOXSUSDT') {
+        caller.abort();
+        return leg1Outcome === 'filled'
+          ? { status: 'filled', filledQty: params.quantity, avgPrice: '6.85', remoteOrderId: 'bn-l1', error: null }
+          : { status: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: null, error: 'aborted in flight' };
+      }
+      if (holdLeg2) await new Promise<void>(resolve => { leg2Gate.release = resolve; });
+      return { status: 'filled', filledQty: params.quantity, avgPrice: '34.2', remoteOrderId: 'bn-l2', error: null };
+    },
+    async queryOrder(params) {
+      seen.push({ call: 'query', symbol: params.symbol, aborted: params.signal.aborted });
+      if (params.signal.aborted) return { status: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: null, error: 'aborted' };
+      return { status: 'filled', filledQty: params.quantity, avgPrice: '6.85', remoteOrderId: 'bn-l1', error: null };
+    },
+  };
+  const engine = createExDivEngine({ store, feed: makeFakeFeed(() => nowMs), accounts, hlClient, binanceAdapter, now: () => nowMs });
+  engine.saveSettings({ expectedRevision: 1, settings: { mode: 'live' } }, 'req-set-live', 'sess-1');
+  const open = async (requestId: string) => {
+    const preview = await engine.previewOpen({ eventId: 'seed-b-soxs-soxl-2026-12-29', notionalLeg1Usd: 500, mode: 'live' }, new AbortController().signal);
+    caller = new AbortController();
+    return engine.executeOpen({ requestId, previewId: preview.previewId }, requestId, 'sess-1', caller.signal) as Promise<{ job: ExDivJob; position: ExDivPosition | null }>;
+  };
+
+  // 1. 首腿成交的同时页面断开：对冲腿仍然发出并成交。
+  const first = await open('req-detach-1');
+  assert.equal(caller.signal.aborted, true);
+  assert.equal(first.job.status, 'completed');
+  assert.equal(first.position?.status, 'open');
+  assert.deepEqual(seen.filter(item => item.symbol === 'SOXLUSDT'), [{ call: 'place', symbol: 'SOXLUSDT', aborted: false }]);
+
+  // 2. 首腿在途时被取消、结果不确定：核单不跟随已取消的信号，查到成交后继续对冲。
+  seen.length = 0;
+  leg1Outcome = 'uncertain';
+  const store2Dir = mkdtempSync(join(tmpdir(), 'tp-exdiv-detach2-'));
+  const store2 = openExDivStore(store2Dir, () => nowMs);
+  t.after(() => { store2.close(); rmSync(store2Dir, { recursive: true, force: true }); });
+  const accounts2 = createExDivAccounts({
+    dataDir: store2Dir,
+    oilBinanceBinding: OIL_BINDING,
+    oilBinanceCredentials: { apiKey: 'oil-key-12345678901234', apiSecret: 'oil-sec-12345678901234' },
+    hlClient,
+  });
+  const engine2 = createExDivEngine({ store: store2, feed: makeFakeFeed(() => nowMs), accounts: accounts2, hlClient, binanceAdapter, now: () => nowMs });
+  engine2.saveSettings({ expectedRevision: 1, settings: { mode: 'live' } }, 'req-set-live', 'sess-1');
+  const preview2 = await engine2.previewOpen({ eventId: 'seed-b-soxs-soxl-2026-12-29', notionalLeg1Usd: 500, mode: 'live' }, new AbortController().signal);
+  caller = new AbortController();
+  const second = await engine2.executeOpen({ requestId: 'req-detach-2', previewId: preview2.previewId }, 'req-detach-2', 'sess-1', caller.signal) as { job: ExDivJob; position: ExDivPosition | null };
+  assert.equal(second.job.status, 'completed');
+  assert.deepEqual(seen.map(item => `${item.call}:${item.symbol}:${item.aborted}`), ['place:SOXSUSDT:false', 'query:SOXSUSDT:false', 'place:SOXLUSDT:false']);
+
+  // 3. 首腿发送前就已取消：干净的未发送，不发对冲腿。
+  seen.length = 0;
+  leg1Outcome = 'filled';
+  const store3Dir = mkdtempSync(join(tmpdir(), 'tp-exdiv-detach3-'));
+  const store3 = openExDivStore(store3Dir, () => nowMs);
+  t.after(() => { rmSync(store3Dir, { recursive: true, force: true }); });
+  const accounts3 = createExDivAccounts({
+    dataDir: store3Dir,
+    oilBinanceBinding: OIL_BINDING,
+    oilBinanceCredentials: { apiKey: 'oil-key-12345678901234', apiSecret: 'oil-sec-12345678901234' },
+    hlClient,
+  });
+  const engine3 = createExDivEngine({ store: store3, feed: makeFakeFeed(() => nowMs), accounts: accounts3, hlClient, binanceAdapter, now: () => nowMs });
+  engine3.saveSettings({ expectedRevision: 1, settings: { mode: 'live' } }, 'req-set-live', 'sess-1');
+  const preview3 = await engine3.previewOpen({ eventId: 'seed-b-soxs-soxl-2026-12-29', notionalLeg1Usd: 500, mode: 'live' }, new AbortController().signal);
+  const cancelled = new AbortController();
+  cancelled.abort();
+  const third = await engine3.executeOpen({ requestId: 'req-detach-3', previewId: preview3.previewId }, 'req-detach-3', 'sess-1', cancelled.signal).then(
+    value => value as { job: ExDivJob },
+    () => null,
+  );
+  assert.equal(seen.some(item => item.symbol === 'SOXLUSDT'), false, '首腿未发送时不得发对冲腿');
+  if (third) assert.equal(third.job.status, 'failed');
+
+  // 4. settled() 等到进行中的执行收敛后才返回（停机时先等它再关库）。
+  const preview4 = await engine3.previewOpen({ eventId: 'seed-b-soxs-soxl-2026-12-29', notionalLeg1Usd: 500, mode: 'live' }, new AbortController().signal);
+  holdLeg2 = true;
+  caller = new AbortController();
+  const running = engine3.executeOpen({ requestId: 'req-detach-4', previewId: preview4.previewId }, 'req-detach-4', 'sess-1', caller.signal) as Promise<{ job: ExDivJob }>;
+  let drained = false;
+  const waiting = engine3.settled().then(() => { drained = true; });
+  while (!leg2Gate.release) await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(drained, false, '对冲腿在途时 settled() 不得返回');
+  leg2Gate.release();
+  assert.equal((await running).job.status, 'completed');
+  await waiting;
+  assert.equal(drained, true);
+  store3.close();
+});

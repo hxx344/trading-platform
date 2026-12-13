@@ -1184,7 +1184,7 @@ v0.119.0 上线后的实盘数据（2026-11-28 20:25 至 11-29 02:00，周末时
 ### 26.3 失败路径、安全护栏与回滚
 
 - **并发与账户保护**：与实盘复用引擎同一 `VenueTrader` 实例（共享 Lighter `serial()` nonce 队列与私有 WS 流），杜绝 nonce 冲突；使用 `2^46` 起的独立 `clientId` 号段且不触发 `onOrderSent`，不污染实盘持仓与 `entropy_cost`；禁止与同场所同标的在途实盘持仓并发（409 `live_position_active`），同时实盘 `checkOpen` 通过 `externalBlock` 反向拦截正测速或存在未清空测速异常（`unexpectedFill` / `unknownOutcome`）的同场所标的开新仓，运行测速期间亦禁止更换/移除同场所凭据（409 `busy`）；全局同时只允许 1 个测速任务（409 `bench_running`）；停止请求必须绑定 `runId`（`L202`，不匹配返回 409 `run_mismatch`）；启动请求必须显式传 `confirmed: true`。
-- **异常处置（`L039`/`L212`/`L203`/`L206`）**：任一探针 `filledQty > 0` 或 `outcome.kind === 'unknown'` 时**立即中止**剩余探针、标记 `status: 'aborted'`、保留 `clientId` 明细供人工核对并通过 `liveAlerts()` 排在最前以保证在 20 条上限内优先送达飞书；连续 3 笔前置拒单提前结束且不混入成功延迟分布；所有等待与超时均通过 `anySignal`（`src/any-signal.mjs`）组合，停服时中止在途任务并收口落盘。
+- **异常处置（`L039`/`L212`/`L203`/`L206`）**：任一探针 `filledQty > 0` 或 `outcome.kind === 'unknown'` 时**立即中止**剩余探针、标记 `status: 'aborted'`、保留 `clientId` 明细供人工核对并通过 `liveAlerts()` 优先送达飞书（排序与转发上限见第 89 节）；连续 3 笔前置拒单提前结束且不混入成功延迟分布；所有等待与超时均通过 `anySignal`（`src/any-signal.mjs`）组合，停服时中止在途任务并收口落盘。
 - **回滚版本**：`v0.121.0`。回滚前先等待或手动停止正在进行的测速任务；因不改 SQLite 表结构，`'orderBenchRuntime'` 与 `'orderBenchHistory'` 旧版本自动忽略，直接回滚无需迁移步骤。
 
 ### 26.4 本次不做（登记）
@@ -3599,3 +3599,12 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 **失败与回滚**。接管停服未确认 `ActiveState=inactive && MainPID=0` 时安装脚本立即中止并回退上一部署记录，避免与原型机双写同一账户。写入 `"varLighter": "external"` 后回退早于 `v0.281.0` 的版本会被 `dex-external-config` 回退预览规则阻断：需先将 `varLighter` 改为 `false`（或停用原型机并删去该键），并用当前或更新的安装器执行回退（避免旧版安装器被 `mask` 阻断或误启 `trading-platform-dex.service`）。日志脱敏异常仅跳过本次日志记录，不影响 `#/xyz-lab` 摘要返回。
 
 **验证**。`pnpm check`、`pnpm build:web`、`pnpm test`、`pnpm test:web-browser`（1280×800 与 390×844），以及 Linux Ubuntu `deploy/test-install.sh` 与 `deploy/test-platform-systemd.sh`（GitHub Actions `ci.yml` 实机 systemd 验收）。
+
+## 89. 实盘告警的排序与转发上限（全量审查 P1，R3，回滚版本 v0.281.0）
+
+- **原问题**：`liveAlerts()` 按「保证金守卫、下单测速、实盘、剥头皮」顺序拼接，每个来源最多 20 条；执行面每轮只转发前 20 条。前两个来源一旦写满，实盘的单腿与停止告警就发不出去。
+- **行为**：`mergeLiveAlerts`（`src/varlighter/engine.ts`）把保证金守卫排最前，其余三个来源各取最新、按「测速、实盘、剥头皮」逐条轮转。执行面的转发上限提到 100 条（`DEX_ALERT_FORWARD_MAX`，`src/service/dex.ts`），四个来源都写满也全部转发。
+- **影响面**：只改告警的顺序与条数。去重键、文案和各来源自己的 20 条上限不变。执行面仍按 `dex-live:<键>` 去重，同一条告警不会因顺序变化重发。新版执行面配旧版 DEX 或反过来都能工作：旧 DEX 的拼接顺序下新执行面会转发全部条目，新 DEX 的轮转顺序下旧执行面的前 20 条里也有每个来源的最新几条。
+- **失败与回滚**：告警发送失败的处理不变。回滚到 v0.281.0 即恢复原行为，无库结构与配置变更。
+- **不做**：不改告警内容与节流，不为告警加持久化队列。
+- **测试**：`test/dex-service.test.ts`「实盘告警：别的来源写满 20 条…」，`test/dex-order-bench.test.ts` 原有「测速高危告警落在前 20 条内」继续成立。

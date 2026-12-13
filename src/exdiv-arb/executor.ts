@@ -23,6 +23,11 @@ import {
 
 const PREVIEW_TTL_MS = 20_000;
 const LEG2_MAX_ATTEMPTS = 2;
+/**
+ * 首腿发出后的核单与对冲腿的总时限。这段不跟随页面请求或调度循环的取消信号：
+ * 关页、反代超时或停机都不能让已成交的首腿丢掉对冲（L084/L095）。
+ */
+const SETTLE_TIMEOUT_MS = 20_000;
 
 /** 校验依据只保存在执行进程，不接收客户端回传的账户、持仓或盘口参数。 */
 interface CheckedPreview {
@@ -1113,17 +1118,28 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     return leg.status;
   }
 
-  async function sendLeg(leg: ExDivJobLeg, job: ExDivJob, signal: AbortSignal, opening?: OpeningCheck): Promise<void> {
+  /** `sendSignal` 只管这一笔发不发；发出后的核单一律用 `settleSignal`，调用方取消不会让结果停在「不确定」。 */
+  async function sendLeg(leg: ExDivJobLeg, job: ExDivJob, sendSignal: AbortSignal, settleSignal: AbortSignal, opening?: OpeningCheck): Promise<void> {
     leg.status = 'submitted';
     leg.updatedAt = now();
     store.upsertJobLeg(leg);
-    const result = await submitOneLeg({ ...leg, quantity: leg.requestedQty, signal, opening });
+    const result = await submitOneLeg({ ...leg, quantity: leg.requestedQty, signal: sendSignal, opening });
     if (applyReport(leg, result) === 'uncertain') {
-      applyReport(leg, await queryLegStatus(leg, job.createdAt, signal));
+      applyReport(leg, await queryLegStatus(leg, job.createdAt, settleSignal));
     }
   }
 
-  async function executePreview(params: {
+  // 进行中的双腿执行；停机时先等它们收敛再关库。
+  const executing = new Set<Promise<unknown>>();
+  function executePreview(params: Parameters<typeof runPreview>[0]): ReturnType<typeof runPreview> {
+    const run = runPreview(params);
+    const tracked = run.then(() => undefined, () => undefined);
+    executing.add(tracked);
+    void tracked.then(() => { executing.delete(tracked); });
+    return run;
+  }
+
+  async function runPreview(params: {
     checked: CheckedPreview;
     requestId: string;
     subject: string;
@@ -1336,7 +1352,9 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       }
 
       // === Live 模式：严格先 Leg 1 → 核实成交 → 按实际成交比例发 Leg 2 ===
-      await sendLeg(leg1, job, signal, operation === 'open' ? { event, rule: autoRule, settingsRevision: checked.settingsRevision } : undefined);
+      // 首腿发送前被取消是干净的「未发送」；一旦发出，核单与对冲腿改用独立时限，不再跟随调用方的信号。
+      const settleSignal = AbortSignal.timeout(SETTLE_TIMEOUT_MS);
+      await sendLeg(leg1, job, signal, settleSignal, operation === 'open' ? { event, rule: autoRule, settingsRevision: checked.settingsRevision } : undefined);
       const filled1 = Number(leg1.filledQty);
 
       // Leg 1 确认零成交（rejected / canceled）：未形成敞口，安全失败退出
@@ -1414,7 +1432,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
           activeLeg2 = retryLeg;
         }
 
-        await sendLeg(activeLeg2, job, signal);
+        await sendLeg(activeLeg2, job, settleSignal, settleSignal);
         const canSafeRetry = activeLeg2.status === 'rejected'
           || (activeLeg2.status === 'canceled' && activeLeg2.remoteOrderId !== null && Number(activeLeg2.filledQty) === 0);
         if (!canSafeRetry) {
@@ -1997,6 +2015,8 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       confirmPreview('close', body, requestId, subject, signal),
     reconcilePosition,
     dismissPosition,
+    /** 等进行中的双腿执行全部收敛（成功、失败或转人工都算）。 */
+    async settled(): Promise<void> { while (executing.size) await Promise.all([...executing]); },
     evaluateAutoRules,
     evaluateOpportunityAlerts,
     busyBinanceSymbols,

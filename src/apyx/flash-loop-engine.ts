@@ -6236,15 +6236,23 @@ export class ApyxFlashLoopEngine {
       ? await this.sampleStrcPrice(snap, signal)
       : { price: null, fresh: true, fromBinanceConnector: false };
     const ctx = this.deriveMarketContext(snap, strc.price, 'live', strc.fromBinanceConnector);
-    const ltvPct = ctx.currentLtvPct ?? (Number(ps0.ltvBps) / 100);
-    let hf = Number(ps0.healthFactor1e4) / 10_000;
-    const accruedDebt0 = ctx.accruedDebtRaw ?? ps0.debt;
-    if (accruedDebt0 > ps0.debt && ps0.collateral > 0n && ctx.oraclePrice24 !== null && ctx.oraclePrice24 > 0n) {
-      const maxAtLltv = maxBorrowForCollateral(ps0.collateral, ctx.oraclePrice24, ctx.marketMeta.lltvBps);
-      const accruedHf = Number((maxAtLltv * 10_000n) / accruedDebt0) / 10_000;
-      if (accruedHf < hf) hf = accruedHf;
-    }
-    const projectedLtvPct = ctx.projectedLtvPct;
+    // 同一套口径既用于首次判定，也用于签名前强制重读链上之后的复核。
+    const assess = (ps: NonNullable<typeof ps0>, mctx: typeof ctx) => {
+      const ltv = mctx.currentLtvPct ?? (Number(ps.ltvBps) / 100);
+      let health = Number(ps.healthFactor1e4) / 10_000;
+      const accruedDebt = mctx.accruedDebtRaw ?? ps.debt;
+      if (accruedDebt > ps.debt && ps.collateral > 0n && mctx.oraclePrice24 !== null && mctx.oraclePrice24 > 0n) {
+        const maxAtLltv = maxBorrowForCollateral(ps.collateral, mctx.oraclePrice24, mctx.marketMeta.lltvBps);
+        const accruedHf = Number((maxAtLltv * 10_000n) / accruedDebt) / 10_000;
+        if (accruedHf < health) health = accruedHf;
+      }
+      const projected = mctx.projectedLtvPct;
+      const act = ltv >= cfg.emergencyDeLoopLtvPct
+        || health < 1.08
+        || (projected !== null && projected >= cfg.emergencyDeLoopLtvPct);
+      return { ltvPct: ltv, hf: health, projectedLtvPct: projected, needsAction: act };
+    };
+    const { ltvPct, hf, projectedLtvPct, needsAction } = assess(ps0, ctx);
     const holdPolicy = resolveFlashLoopEntryPolicy(
       cfg,
       ctx.discountPct,
@@ -6252,9 +6260,6 @@ export class ApyxFlashLoopEngine {
     );
     const offHoursSafe = holdPolicy.offHoursHoldMaxSafeLtvPct;
 
-    const needsAction = ltvPct >= cfg.emergencyDeLoopLtvPct
-      || hf < 1.08
-      || (projectedLtvPct !== null && projectedLtvPct >= cfg.emergencyDeLoopLtvPct);
     const needsWarning = needsAction
       || hf < 1.15
       || ltvPct >= cfg.emergencyDeLoopLtvPct - 3
@@ -6339,7 +6344,14 @@ export class ApyxFlashLoopEngine {
     }
 
     const freshCtx = this.deriveMarketContext(snap, strc.price, 'live', strc.fromBinanceConnector);
-    const reason = `独立健康因子 Keeper 触发纯减险（${metricSummary}）`;
+    // 触发判断来自重读前的快照：其间冷钱包可能已手动还款或减仓，自己的上一笔减仓也可能刚确认。
+    // 按刚读到的链上仓位重算一次，不再越线就不签名，避免对已回到安全区的仓位再卖押。
+    const fresh = assess(freshPs, freshCtx);
+    if (!fresh.needsAction) {
+      this.log(`独立健康因子 Keeper 重读链上后不再越线，本轮不减险（重读前：${metricSummary}；重读后 LTV=${fresh.ltvPct.toFixed(2)}%，投影 LTV=${fresh.projectedLtvPct?.toFixed(2) ?? '-'}%，HF=${fresh.hf.toFixed(3)}）`);
+      return;
+    }
+    const reason = `独立健康因子 Keeper 触发纯减险（重读后 LTV=${fresh.ltvPct.toFixed(2)}%，投影 LTV=${fresh.projectedLtvPct?.toFixed(2) ?? '-'}%，HF=${fresh.hf.toFixed(3)}；重读前 ${metricSummary}）`;
     this.log(reason);
     await this.executeEmergencyDeLeverage({
       blockNumber: freshOc.blockNumber,

@@ -6,6 +6,8 @@ import { tokenDigest, type DexTokenPush } from '../dex/protocol.ts';
 import { VARIATIONAL_SESSION_FILE, readVariationalSessionFile } from '../monitor/variational-session.ts';
 
 export const DEX_TOKEN_TICK_MS = 15_000;
+/** 每轮最多代发的 DEX 告警条数；`notifyOnce` 按键幂等，重复的键不会重发。 */
+export const DEX_ALERT_FORWARD_MAX = 100;
 
 /** http.ts 用的转发：确定没发出返回 503；POST 发出后结果未知时抛 DexOutcomeUnknown。 */
 export interface DexForward { page(request: DexPageRequest, signal?: AbortSignal): Promise<DexPageAnswer> }
@@ -41,7 +43,8 @@ export function createDexLink({ socketPath, dir, notifyOnce, log, client = creat
         catch (error) { log(`DEX 价差服务崩溃告警未能入队：${error instanceof Error ? error.message.slice(0, 160) : String(error)}`); }
       }
       // 实盘告警（单腿暂停、停止、亏损上限）：DEX 服务没有飞书配置，由这里代发，每个 key 只发一次。
-      for (const alert of Array.isArray(status?.alerts) ? status.alerts.slice(0, 20) : []) {
+      // DEX 那边四个来源各留最多 20 条，上限要装得下全部：只取前 20 条时排在后面的来源会被长期挤掉。
+      for (const alert of Array.isArray(status?.alerts) ? status.alerts.slice(0, DEX_ALERT_FORWARD_MAX) : []) {
         if (typeof alert?.key !== 'string' || typeof alert.text !== 'string') continue;
         try { notifyOnce(`dex-live:${alert.key.slice(0, 80)}`, alert.text.slice(0, 400)); }
         catch (error) { log(`DEX 价差实盘告警未能入队：${error instanceof Error ? error.message.slice(0, 160) : String(error)}`); }

@@ -451,6 +451,8 @@ export class WickEngine {
   private lastScanAt = 0;
   private lastClaimTopUpAt = 0;
   private lastReconcileAt = 0;
+  /** 最近一次进入 halted 的时刻；停机后的撤单巡检要让开停机当下发出的那次全撤。 */
+  private haltedAt = 0;
   private lastBalanceAt = 0;
   private lastBasisPollAt = 0;
   private lastPruneAt = 0;
@@ -3294,7 +3296,11 @@ export class WickEngine {
     if (this.dbClosed || this.stopping || signal.aborted) return;
     const at = this.now();
 
-    if (this.status === 'halted' || this.status === 'stopped' || this.status === 'pausing' || this.status === 'draining') {
+    if (this.status === 'halted') {
+      this.sweepWhileHalted(at, signal);
+      return;
+    }
+    if (this.status === 'stopped' || this.status === 'pausing' || this.status === 'draining') {
       return;
     }
 
@@ -3993,6 +3999,33 @@ export class WickEngine {
     );
   }
 
+  /**
+   * 实盘停机后的只减险巡检：停机时那一次全撤可能正好失败（停机原因常常就是场馆异常），
+   * 所以按降级对账的节奏继续核对挂单与成交，并对仍留在场内的远档挂单重发撤单，直到全部落地。
+   * 不恢复报价，不推进平仓。
+   */
+  private sweepWhileHalted(at: number, signal: AbortSignal): void {
+    if (this.mode !== 'live' || this.reconcileInFlight) return;
+    // 凭据文件已被移除或改写时不再用它发任何请求（L207）。
+    if (this.isCredentialsValid && !this.isCredentialsValid()) return;
+    if (at - this.haltedAt < RECONCILE_DEGRADED_MS || at - this.lastReconcileAt < RECONCILE_DEGRADED_MS) return;
+    this.reconcileInFlight = true;
+    void (async () => {
+      await this.reconcileLiveState(signal);
+      for (const rt of this.venueRuntimes.values()) {
+        if (this.status !== 'halted' || this.stopping || signal.aborted) return;
+        if (rt.quoter.activeOrderCount() === 0) continue;
+        const result = await rt.quoter.cancelAll('live', signal, { repeatCooldownMs: RECONCILE_DEGRADED_MS });
+        if (result.failed > 0) this.log(`${rt.venue.toUpperCase()} 停机后仍有 ${result.failed} 笔接针挂单未确认撤销，下一轮继续核对并重撤`);
+      }
+    })().catch(error => {
+      if (!this.stopping) this.log(`停机后撤单巡检异常：${sanitizeErrorText(error)}`);
+    }).finally(() => {
+      this.reconcileInFlight = false;
+      if (!this.dbClosed) this.onStateChange();
+    });
+  }
+
   private enterHalted(reason: string): void {
     if (this.dbClosed) return;
     const safeReason = sanitizeErrorText(reason, 200);
@@ -4002,6 +4035,7 @@ export class WickEngine {
     }
     this.lifecycleGeneration++;
     this.status = 'halted';
+    this.haltedAt = this.now();
     this.cooldownResume?.abort();
     this.lossCooldownUntil = null;
     this.pauseReason = null;

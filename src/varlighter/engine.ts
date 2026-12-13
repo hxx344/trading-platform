@@ -271,6 +271,14 @@ interface VenueRuntime {
 }
 interface DepthEntry { leg: LegInfo; at: number | null; error: string | null }
 
+/** `first` 原样排最前；`sources` 各自按写入顺序给出（最旧在前），输出时各取最新、逐条轮转。 */
+export function mergeLiveAlerts<T>(first: readonly T[], sources: readonly (readonly T[])[]): T[] {
+  const queues = sources.map(list => [...list].reverse());
+  const out = [...first];
+  for (let i = 0; queues.some(queue => i < queue.length); i++) for (const queue of queues) if (i < queue.length) out.push(queue[i]!);
+  return out;
+}
+
 export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, tickBinance = false, tickArcus = false, tickSink, fetchImpl = fetch, connect, now: customNow, monoNow: customMonoNow, log = () => {}, quoter, accounts: envAccounts = () => ({ accounts: {}, problem: null }), liveKeys, traders, signerProblem = lighterSignerProblem, lighterSigner, lighterAuth, wsSendTx, entropyExecWs }: EngineOptions) {
   const now = customNow ?? Date.now;
   const monoNow = customMonoNow ?? (customNow ?? (() => performance.now()));
@@ -6319,13 +6327,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         flushScalpTelemetry(true);
       }
     },
-    /** 实盘与下单测速告警（最新及测速高危告警排前，确保执行服务 20 条上限内优先送达）。 */
-    liveAlerts: () => [
-      ...marginGuardian.alerts(arbConfig),
-      ...[...(orderBencher?.alerts() ?? [])].reverse(),
-      ...[...(scalpTrader?.alerts() ?? [])].reverse(),
-      ...[...(liveTrader?.alerts() ?? [])].reverse(),
-    ],
+    /**
+     * 实盘、剥头皮与下单测速告警。执行服务每轮只转发前若干条：保证金守卫排最前，其余三个来源各自最新在前、
+     * 按「测速 → 实盘 → 剥头皮」逐条轮转，任一来源写满 20 条也挤不掉另两个来源最新的告警。
+     */
+    liveAlerts: () => mergeLiveAlerts(marginGuardian.alerts(arbConfig), [orderBencher?.alerts() ?? [], liveTrader?.alerts() ?? [], scalpTrader?.alerts() ?? []]),
     accounts: () => accountSource(),
     live: () => liveTrader,
     scalp: () => scalpTrader,

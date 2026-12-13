@@ -5911,6 +5911,92 @@ test('R3 #44 [P0-3]: Health Factor Keeper strictly isolates observe mode and re-
   }
 });
 
+test('Health Factor Keeper：签名前强制重读链上后按新仓位重算，仓位已回到安全区就不再减险', async () => {
+  const dir = tempDir('apyx-fl-keeper-reread-');
+  let nowMs = 1_800_000_000_000;
+  const blk = 26_720_000;
+  const risky = { debtUsdc: 8_000n * 1_000_000n, borrowShares: 8_000n * 1_000_000n, ltvBps: 8_400n, healthFactor1e4: 10_200n };
+  const chain = defaultMockChain({
+    blockNumber: blk,
+    blockTimestampSec: Math.floor(nowMs / 1000),
+    finalizedBlockNumber: blk - 10,
+    operatorNonce: 40,
+    collateralApy: 10_000n * 10n ** 18n,
+    usdcBalance: 4_000n * 1_000_000n,
+    ...risky,
+  });
+  const alerts: Array<{ category: string; text: string }> = [];
+  const logs: string[] = [];
+  const builderCalls: Array<{ url: string; method: string; sig: string | null; body: Record<string, unknown> }> = [];
+  const binanceState: FakeBinanceState = { bid: '99.90', ask: '100.10', now: () => nowMs, shortQty: '0', longQty: '0', openOrders: [], placed: [] };
+  const engine = new ApyxFlashLoopEngine({
+    dataDir: dir,
+    getMonitorSnapshot: () => makeSnapshot({ now: nowMs, blockNumber: chain.blockNumber }),
+    binance: makeFakeBinance(binanceState),
+    binanceBinding: BINANCE_BINDING,
+    createRpcClient: () => makeFakeRpc(chain),
+    fetchImpl: makeRouterAndBuilderFetch({
+      paraswapOpenOut: 1n,
+      pendleOpenOut: 1n,
+      paraswapCloseOut: 13_000n * 1_000_000n,
+      pendleCloseOut: 13_100n * 1_000_000n,
+      builderCalls,
+    }),
+    onAlert: (category, text) => alerts.push({ category, text }),
+    now: () => nowMs,
+    sleep: async () => undefined,
+    log: line => { logs.push(String(line)); },
+  });
+
+  try {
+    await engine.setupWallet(BASE_WALLET);
+    const live = await engine.start({
+      requestId: 'keeper-reread-live',
+      mode: 'live',
+      expectedRevision: 1,
+      confirmWallet: VAULT_ADDR,
+      confirmBinanceAccount: BINANCE_BINDING.accountId,
+    }, 'sess-keeper-reread');
+    await engine.pause({ requestId: 'keeper-reread-pause', expectedSessionId: live.sessionId! }, 'sess-keeper-reread');
+    const cached = (engine as unknown as { onchainStatus: { positionState: { ltvBps: bigint } | null } | null }).onchainStatus;
+    assert.equal(cached?.positionState?.ltvBps, 8_400n, '重读前的缓存仍是越线仓位');
+
+    // 1) 守护用缓存判定越线；强制重读时链上已被冷钱包还到安全区 → 不估算、不签名、不广播。
+    let estimateCalls = 0;
+    let reads = 0;
+    chain.onEstimateGas = () => { estimateCalls++; };
+    chain.onReadState = () => {
+      reads++;
+      Object.assign(chain, { debtUsdc: 4_000n * 1_000_000n, borrowShares: 4_000n * 1_000_000n, ltvBps: 4_000n, healthFactor1e4: 21_000n });
+    };
+    alerts.length = 0;
+    await (engine as unknown as { runHealthFactorKeeper(signal: AbortSignal): Promise<void> }).runHealthFactorKeeper(new AbortController().signal);
+    assert.ok(reads > 0, '守护签名前必须重读链上');
+    assert.equal(estimateCalls, 0, '重读后不再越线，不得进入减险规划');
+    assert.equal(builderCalls.length, 0);
+    assert.equal(chain.sendRawTxCalls, 0);
+    assert.ok(logs.some(line => /重读链上后不再越线/.test(line)), '放弃减险要留日志');
+    assert.equal(alerts.some(a => /紧急告警/.test(a.text)), false);
+
+    // 2) 对照：重读后仍然越线时照常进入减险规划（在估算阶段人为停机，避免真的签名）。
+    chain.onReadState = undefined;
+    Object.assign(chain, risky);
+    chain.onEstimateGas = () => {
+      estimateCalls++;
+      (engine as unknown as { status: string }).status = 'stopped';
+    };
+    nowMs += 360_000;
+    chain.blockTimestampSec = Math.floor(nowMs / 1000);
+    await engine.maintenanceTick();
+    assert.ok(estimateCalls > 0, '重读后仍越线时必须继续减险');
+    assert.equal(builderCalls.length, 0);
+    assert.equal(chain.sendRawTxCalls, 0);
+  } finally {
+    await engine.drain();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('R3 #44 [P1-1 / P1-2 / P1-3 / P1-4]: ops attention keeps Keeper active, apyUSD/apxUSD default 8% opens at 10% discount, MEV-Share maxDiscount + minColOut floor, and cascading 2nd Morpho liquidation', async () => {
   // ---- 1) P1-1: Binance hedge operational failure -> haltKind='ops' -> Keeper STILL executes de-risking! ----
   const dir1 = tempDir('apyx-fl-r44-p11-');

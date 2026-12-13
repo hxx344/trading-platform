@@ -13,7 +13,8 @@ import { createExecutorServer } from './executor-http-fixture.ts';
 import { DexOutcomeUnknown, createDexClient, pageTimeoutMs, type DexClient, type DexPageRequest } from '../src/dex/ipc.ts';
 import { DEX_CRASH_REPORT_MS, startDex } from '../src/dex/main.ts';
 import { CRASH_FILE } from '../src/crash-guard.ts';
-import { createDexLink } from '../src/service/dex.ts';
+import { DEX_ALERT_FORWARD_MAX, createDexLink } from '../src/service/dex.ts';
+import { mergeLiveAlerts } from '../src/varlighter/engine.ts';
 import { DB_FILE, KEEP_BACKUPS, exportDb, importDb, tableCounts } from '../src/dex/move-db.ts';
 import { DEX_AGENT_CHECK_TIMEOUT_MS, DEX_BACKTEST_TIMEOUT_MS, DEX_PATH, DEX_PROTOCOL, DEX_READ_TIMEOUT_MS, DEX_TOKEN_LEASE_MS, DexError, tokenDigest, type DexStatus, type DexTokenPush } from '../src/dex/protocol.ts';
 import { createDexServer } from '../src/dex/server.ts';
@@ -83,6 +84,34 @@ test('执行面每轮推 token：status 读失败时照推，确知版本不兼�
   await link.tick();
   assert.equal(pushes.length, 2);
   assert.ok(pushes[1]!.seq > pushes[0]!.seq);
+});
+
+test('实盘告警：别的来源写满 20 条也挤不掉实盘告警，执行面转发全部来源', async t => {
+  const dir = makeTempDir('dex-alerts-', t);
+  const full = (prefix: string) => Array.from({ length: 20 }, (_, i) => ({ key: `${prefix}:${i}`, text: `${prefix} ${i}` }));
+  // DEX 侧：保证金守卫最前，其余来源各取最新逐条轮转。
+  const merged = mergeLiveAlerts([{ key: 'guardian:stale:a', text: 'g' }], [full('orderbench'), [{ key: 'hedgefail:1', text: '单腿' }, { key: 'halt:2', text: '停止' }], full('scalp')]);
+  assert.equal(merged.length, 43);
+  assert.deepEqual(merged.slice(0, 7).map(item => item.key), ['guardian:stale:a', 'orderbench:19', 'halt:2', 'scalp:19', 'orderbench:18', 'hedgefail:1', 'scalp:18']);
+  for (const key of ['hedgefail:1', 'halt:2']) assert.ok(merged.slice(0, 20).some(item => item.key === key), `${key} 须落在前 20 条内（旧版执行面只转发前 20 条）`);
+  // 执行面：四个来源都写满时也全部代发，超出上限的才截断。
+  assert.ok(DEX_ALERT_FORWARD_MAX >= 80);
+  const sent: string[] = [];
+  let alerts = mergeLiveAlerts(full('guardian'), [full('orderbench'), full('live'), full('scalp')]);
+  const fake = {
+    page: async () => ({ status: 200, body: {} }), close() {}, setCompatible() {},
+    status: async () => ({ build: 'x', instance: 'i', protocol: DEX_PROTOCOL, process: {} as DexStatus['process'], crash: null, token: null, alerts }),
+    accounts: async () => ({ accounts: {}, problem: null }),
+    pushToken: async (push: DexTokenPush) => ({ instance: 'i', token: tokenDigest(push) }),
+  } satisfies DexClient;
+  const link = createDexLink({ socketPath: '', dir, notifyOnce: key => { sent.push(key); }, log() {}, client: fake });
+  await link.tick();
+  assert.equal(sent.length, 80);
+  for (let i = 0; i < 20; i++) assert.ok(sent.includes(`dex-live:live:${i}`));
+  sent.length = 0;
+  alerts = Array.from({ length: DEX_ALERT_FORWARD_MAX + 30 }, (_, i) => ({ key: `k:${i}`, text: 't' }));
+  await link.tick();
+  assert.equal(sent.length, DEX_ALERT_FORWARD_MAX);
 });
 
 test('执行面转发：DEX 正常时原样返回，停了以后读与写都是 503', async t => {

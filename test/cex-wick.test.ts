@@ -1079,6 +1079,95 @@ test('#181 平腿被明确拒绝后有界停机，另一所的对冲与待核对
   }
 });
 
+test('首笔成交低于 Binance 最小下单量转人工后，同一接针单的后续成交仍按累计未对冲量对冲', async () => {
+  const { dir, signal, engine, state, start, books, fill, scanner } = liveRig();
+  try {
+    await engine.initialize(signal);
+    const raised = () => {
+      const universe = makeDualUniverse(state.at);
+      return { ...universe, active: universe.active.map(entry => ({ ...entry, rules: { ...entry.rules, binanceMinQty: '10' } })) };
+    };
+    scanner.scan = async () => raised();
+    await start();
+    await engine.refreshUniverse(signal);
+    books();
+    // 40 张的接针单先成交 4 张：不够 Binance 最小下单量，转人工并停机，不发对冲。
+    const first = await fill('gate', 'buy', 4, 't-cwm1', 40);
+    assert.equal(first!.status, 'attention');
+    assert.equal(engine.stateView().status, 'halted');
+    assert.deepEqual(state.sends, []);
+    // 撤单落地前同一单继续成交到 30 张：按累计 30 张对冲，不能因为仓位已转人工而裸露。
+    const second = await fill('gate', 'buy', 30, 't-cwm1', 40);
+    assert.equal(second!.id, first!.id);
+    assert.equal(second!.status, 'hedged');
+    assert.equal(second!.attentionReason, null);
+    assert.equal(second!.binanceQty, '30');
+    assert.equal(state.sends.length, 1);
+    assert.deepEqual([state.long, state.short], [0, 30]);
+    // 已发过对冲单的转人工仓位不走这条路：再有成交只转人工，不重发。
+    engine.store.upsertPosition({ ...engine.store.getPosition(second!.id)!, status: 'attention', attentionReason: '人工核对中' });
+    const third = await fill('gate', 'buy', 40, 't-cwm1', 40);
+    assert.equal(third!.status, 'attention');
+    assert.equal(state.sends.length, 1);
+    assert.deepEqual([state.long, state.short], [0, 30]);
+  } finally {
+    await engine.drain();
+    cleanDir(dir);
+  }
+});
+
+test('实盘停机时全撤失败：停机后继续对账并重撤，直到远档挂单全部落地，不恢复报价', async () => {
+  const { dir, signal, engine, gate, state, start, books } = liveRig();
+  try {
+    await engine.initialize(signal);
+    await start();
+    books();
+    const quoter = engine['venueRuntimes'].get('gate')!.quoter;
+    await quoter.reconcileAll({
+      universe: makeDualUniverse(state.at).active, universeScannedAt: state.at, mode: 'live',
+      config: engine.stateView().config, canOpenNew: true, blockedSymbols: new Set(), signal,
+    });
+    assert.equal(gate.openOrders.size, 2);
+    const cancel = gate.adapter.cancelOrder;
+    let failing = true, cancels = 0;
+    gate.adapter.cancelOrder = async (...args) => {
+      ++cancels;
+      if (failing) throw new Error('gate unavailable');
+      return cancel(...args);
+    };
+    const settle = async () => {
+      for (let i = 0; i < 200 && (i < 5 || engine['reconcileInFlight']); i++) await new Promise(resolve => setImmediate(resolve));
+    };
+    engine['enterHalted']('测试：场馆异常停机');
+    await settle();
+    assert.equal(engine.stateView().status, 'halted');
+    assert.equal(gate.openOrders.size, 2, '停机当下的全撤失败，挂单仍在场内');
+    const afterHalt = cancels;
+    assert.ok(afterHalt > 0);
+    // 停机后的节拍不再空转：到了巡检间隔就重撤。
+    failing = false;
+    for (let round = 0; round < 4 && gate.openOrders.size > 0; round++) {
+      state.at += 6_000;
+      await engine.stepOnce(signal);
+      await settle();
+    }
+    assert.ok(cancels > afterHalt, '停机后应重发撤单');
+    assert.equal(gate.openOrders.size, 0);
+    assert.equal(quoter.activeOrderCount(), 0);
+    assert.equal(engine.stateView().status, 'halted', '巡检只撤单，不恢复运行');
+    // 全部落地后不再发撤单。
+    const done = cancels;
+    state.at += 6_000;
+    await engine.stepOnce(signal);
+    await settle();
+    assert.equal(cancels, done);
+    assert.equal(gate.openOrders.size, 0);
+  } finally {
+    await engine.drain();
+    cleanDir(dir);
+  }
+});
+
 test('#169 全撤终态后旧币退出候选池，保证金保护恢复和再次触发均按新快照计算预算', async () => {
   const { dir, signal, engine, gate, state, start, books, scanner } = liveRig();
   try {

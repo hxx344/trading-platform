@@ -14,6 +14,9 @@ import { createExDivScheduler } from '../exdiv-arb/scheduler.ts';
 import { openExDivStore, type ExDivStore } from '../exdiv-arb/store.ts';
 import { sanitizeErrorText } from '../exdiv-arb/types.ts';
 
+/** 停机时等进行中的双腿执行收敛的上限。 */
+const EXECUTION_DRAIN_MS = 15_000;
+
 export interface ExDivArbServiceOptions {
   dataDir: string;
   oilBinanceBinding?: AccountBinding;
@@ -196,6 +199,12 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
           new Promise(resolve => setTimeout(resolve, 3_000).unref()),
         ]);
       }
+      // 首腿已发出的双腿执行不跟随停机信号（executor.ts 的 SETTLE_TIMEOUT_MS）：等它收敛再关库，
+      // 否则对冲腿的回报落不了盘。等不到就交给下次启动的恢复转人工，时限留在 systemd 的 30 秒之内。
+      await Promise.race([
+        engine.settled().catch(() => {}),
+        new Promise(resolve => setTimeout(resolve, EXECUTION_DRAIN_MS).unref()),
+      ]);
       if (!closed) {
         closed = true;
         try { store.close(); } catch { /* already closed */ }

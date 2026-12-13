@@ -67,8 +67,8 @@ export interface ServiceConfig {
   news?: boolean;
   /** Var 标的筛选（docs/var-screener.md）；不写为开启，`"varScreener": false` 关闭。 */
   varScreener?: boolean;
-  /** Var 与 Lighter（RH、主网）价差采集与模拟盘（docs/varlighter.md）；不写为开启，`"varLighter": false` 关闭。 */
-  varLighter?: boolean;
+  /** Var 与 Lighter（RH、主网）价差采集与模拟盘（docs/varlighter.md）；不写为开启，`"varLighter": false` 关闭，`"varLighter": "external"` 由外部实盘原型接管并保持平台 DEX 待机。 */
+  varLighter?: boolean | 'external';
   /**
    * Modules switched off from the settings page. Their blocks above are still parsed and their keys still checked, so
    * switching one on again cannot fail on a stale block; the service runs on `activeConfig`, which leaves them out.
@@ -150,13 +150,32 @@ export function parseServiceConfig(raw: unknown): ServiceConfig {
   const limitPerMinute = budgetRaw.limitPerMinute === undefined ? DEFAULT_ASTER_LIMIT_PER_MINUTE : integer(budgetRaw.limitPerMinute, 100, IP_CEILING, '每分钟请求权重上限');
   const summary = value.summary === undefined ? undefined : { intervalMinutes: integer(exactKeys(value.summary, ['intervalMinutes'], []).intervalMinutes, 0, 1_440, '定时摘要间隔（分钟，0 为关闭）') };
   const watch = value.watch === undefined ? undefined : parseWatchConfig(value.watch);
-  const flags: Partial<Record<typeof MODULE_FLAGS[number]['key'], false>> = {};
+  const flags: Partial<Pick<ServiceConfig, typeof MODULE_FLAGS[number]['key']>> = {};
   for (const { key, description } of MODULE_FLAGS) {
     const setting = value[key];
+    if (key === 'varLighter') {
+      if (setting !== undefined && typeof setting !== 'boolean' && setting !== 'external') {
+        throw new Error(`${key} 须为 true、false 或 "external"（${description}，不写为开启）`);
+      }
+      if (setting === false || setting === 'external') flags.varLighter = setting;
+      continue;
+    }
     if (setting !== undefined && typeof setting !== 'boolean') throw new Error(`${key} 须为 true 或 false（${description}，不写为开启）`);
     if (setting === false) flags[key] = false;
   }
   return { port, host, budget: { limitPerMinute }, secretsFile: value.secretsFile, ...(retiredPairs ? { retiredPairs } : {}), ...(budgetRaw.adlReserve !== undefined ? { retiredAdlReserve: true as const } : {}), ...(retiredAsterWick ? { retiredAsterWick: true as const } : {}), ...(oil ? { oil } : {}), ...(options ? { options } : {}), ...(monitor ? { monitor } : {}), ...(asset ? { asset } : {}), ...(summary ? { summary } : {}), ...(cexWick ? { cexWick } : {}), ...(mev ? { mev } : {}), ...(watch ? { watch } : {}), ...flags, ...(disabledModules.length ? { disabledModules } : {}) };
+}
+
+export type DexRuntimeMode = 'on' | 'off' | 'external';
+
+/** Resolves whether DEX runs locally (`on`), is disabled (`off`), or stands by for an external prototype (`external`). */
+export function resolveDexRuntimeMode(
+  config: Pick<ServiceConfig, 'varLighter'>,
+  externalEnv = process.env.TP_DEX_EXTERNAL === '1',
+): DexRuntimeMode {
+  if (config.varLighter === false) return 'off';
+  if (config.varLighter === 'external' || externalEnv) return 'external';
+  return 'on';
 }
 
 function parseDisabledModules(raw: unknown, configured: readonly string[]): ParkableModule[] {

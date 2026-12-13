@@ -28,6 +28,28 @@ const LADDER_ACTIONS = { open: '开仓', close: '平仓', reduce: '异常减仓'
 const LADDER_UNCERTAIN_REASONS = new Set<LabLadderReason>([
   'checking', 'authorization', 'network', 'external', 'settlement', 'unknown', 'blocked', 'partial', 'uncertain',
 ]);
+const LADDER_DIAGNOSTIC_GUIDES: Partial<Record<LabLadderReason, { tone: 'warning' | 'error'; text: string }>> = {
+  blocked: {
+    tone: 'error',
+    text: '排查指引（blocked）：检查独立原型机 xyz-io-ladder.service 账户预检、可用保证金与启动参数（journalctl -u xyz-io-ladder）。',
+  },
+  uncertain: {
+    tone: 'error',
+    text: '排查指引（uncertain）：上次下单回报曾中断，请先在 XYZ / IO 账户核对真实持仓与未结订单再决定是否恢复。',
+  },
+  partial: {
+    tone: 'error',
+    text: '排查指引（partial）：检测到单腿或部分成交，请立即核实 XYZ / IO 净头寸偏差与残留委托，切勿推定为空仓。',
+  },
+  authorization: {
+    tone: 'warning',
+    text: '排查指引（authorization）：钱包或代理授权尚未就绪，请核实 Hyperliquid Agent / API 授权是否已签名或过期。',
+  },
+  network: {
+    tone: 'warning',
+    text: '排查指引（network）：交易所 WS/REST 连接或代理链路中断，请排查本机出口网络与上游节点连通性。',
+  },
+};
 const HOUR = 3_600_000;
 const REFRESH_SECONDS = 2;
 const CHECK_MINUTES = 15;
@@ -139,7 +161,7 @@ function Research({ research, snapshot, old, now }: {
   const late = now - at > LATE_MINUTES * 60_000;
   const task = phase === 'running' ? focus ?? '本轮课题未回传' : phase === 'handover' ? '等待下一任指挥接手' : '等待下一轮研究';
   return <>
-    {late && <Callout tone="warning">研究进度超过 {LATE_MINUTES} 分钟未更新，当前阶段尚未确认。</Callout>}
+    {late && <Callout tone="warning">研究进度超过 {LATE_MINUTES} 分钟未更新，当前研究阶段尚未确认（不影响上方实盘执行器与实时行情采集）。</Callout>}
     <section className="panel xyz-research" aria-label="研究进度">
       <header className="xyz-lead">
         <div>
@@ -200,7 +222,7 @@ function Overview({ snapshot, now, old }: { snapshot: LabSnapshot; now: number; 
         {latest && <small>数据截至 {stamp(latest.to)}</small>}
       </div>
     </div>
-    {late && <Callout tone="warning">进度超过 {LATE_MINUTES} 分钟未更新，当前阶段尚未确认。</Callout>}
+    {late && <Callout tone="warning">研究验证进度超过 {LATE_MINUTES} 分钟未更新，当前研究阶段尚未确认（不影响上方实盘执行器与实时行情采集）。</Callout>}
   </>;
 }
 
@@ -324,28 +346,40 @@ function LadderPanel({ ladder, snapshot, now, globalProblem }: {
     : LADDER_STATES[snapshot.state] + (reasonText && reasonText !== LADDER_STATES[snapshot.state] && snapshot.reason !== 'ready'
       ? ' · ' + reasonText : '');
   const statusLabel = degraded ? '上次状态 · ' + baseStatus : baseStatus;
+  const diagnosticGuide = !degraded ? LADDER_DIAGNOSTIC_GUIDES[snapshot.reason] : undefined;
   const badgeClass = degraded ? 'xyz-badge xyz-badge-warn'
     : snapshot.state === 'attention' ? 'xyz-badge xyz-badge-danger'
     : snapshot.state === 'halted' ? 'xyz-badge xyz-badge-warn'
+    : diagnosticGuide ? (diagnosticGuide.tone === 'error' ? 'xyz-badge xyz-badge-danger' : 'xyz-badge xyz-badge-warn')
     : !watchingStaleQuote && (snapshot.state === 'holding' || (snapshot.state === 'watching' && snapshot.reason === 'ready'))
       ? 'xyz-badge xyz-badge-ok' : 'xyz-badge';
 
   const maxLayers = snapshot.bands?.open.length ?? (isV2 ? 5 : 3);
+  const uncertainReason = LADDER_UNCERTAIN_REASONS.has(snapshot.reason);
   const posKnown = snapshot.layers !== null && snapshot.xyzQty !== null && snapshot.ioQty !== null
-    && snapshot.state !== 'checking' && snapshot.state !== 'attention';
-  const flatVerified = !degraded && posKnown && !LADDER_UNCERTAIN_REASONS.has(snapshot.reason)
+    && snapshot.state !== 'checking' && snapshot.state !== 'attention' && !uncertainReason;
+  const flatVerified = !degraded && posKnown
     && snapshot.side === null && snapshot.layers === 0 && snapshot.xyzQty === 0 && snapshot.ioQty === 0;
   const sideLabel = snapshot.side === 'sellXyz' ? '空 XYZ / 多 IO' : snapshot.side === 'buyXyz' ? '多 XYZ / 空 IO' : null;
-  const positionHeadline = !posKnown ? '待核实'
+  const positionHeadline = !posKnown
+    ? (snapshot.layers !== null && snapshot.layers > 0
+      ? '待核实（回传 ' + (sideLabel ? sideLabel + ' · ' : '') + snapshot.layers + ' / ' + maxLayers + ' 档）'
+      : '待核实')
     : degraded ? '上次 ' + (sideLabel ? sideLabel + ' · ' : '') + snapshot.layers + ' / ' + maxLayers + ' 档'
     : flatVerified ? '空仓 · 0 / ' + maxLayers + ' 档'
     : (sideLabel ? sideLabel + ' · ' : '') + snapshot.layers + ' / ' + maxLayers + ' 档';
 
-  const bookSource = w?.book === 'l2' ? '增量' : w?.book === 'l2Book' ? '快照' : '待接入';
+  const subscriptionBlocked = snapshot.state === 'attention' || snapshot.reason === 'blocked'
+    || snapshot.reason === 'authorization' || snapshot.reason === 'network';
+  const subscriptionPaused = snapshot.state === 'halted' || snapshot.reason === 'paused';
+  const bookSource = w?.book === 'l2' ? '增量' : w?.book === 'l2Book' ? '快照' : (subscriptionBlocked || subscriptionPaused) ? '未启用' : '待接入';
   const quoteSummary = !w ? '旧版执行器不含滚动盘口统计'
     : degraded ? '连接或回报异常，已隐藏实时价差'
     : quoteFresh ? '卖 XYZ ' + spreadText(w.sellXyz) + ' / 买 XYZ ' + spreadText(w.buyXyz) + ' bp · ' + bookSource + ' · ' + count(w.samples) + ' 组'
-    : w.sourceAt === null ? '等待双腿报价 · ' + bookSource + ' · ' + count(w.samples) + ' 组'
+    : w.sourceAt === null
+      ? (subscriptionBlocked ? '受异常状态阻塞，未启用盘口订阅'
+        : subscriptionPaused ? '因停新暂未订阅双腿报价'
+        : '等待双腿报价 · ' + bookSource) + ' · ' + count(w.samples) + ' 组'
     : '报价过期 · ' + bookSource + ' · ' + count(w.samples) + ' 组';
 
   const v2Items: { key: string; text: string }[] = [];
@@ -379,8 +413,9 @@ function LadderPanel({ ladder, snapshot, now, globalProblem }: {
       </div>
     </div>
     {!globalProblem && ownIssue && <Callout tone="warning">{ownIssue}，保留上次快照（截止 {stamp(snapshot.at)}），当前仓位和盈亏未知。</Callout>}
-    {!degraded && snapshot.state === 'attention' && <Callout tone="error">实盘执行器需要人工核查（{reasonText}），请勿推定为空仓。</Callout>}
-    {!degraded && snapshot.state === 'halted' && <Callout tone="warning">实盘执行器已停新（{reasonText}），保留减仓与核账能力。</Callout>}
+    {!degraded && snapshot.state === 'attention' && <Callout tone="error">实盘执行器需要人工核查（{reasonText}），请勿推定为空仓。{diagnosticGuide ? ' ' + diagnosticGuide.text : ''}</Callout>}
+    {!degraded && snapshot.state === 'halted' && <Callout tone={diagnosticGuide?.tone === 'error' ? 'error' : 'warning'}>实盘执行器已停新（{reasonText}），保留减仓与核账能力。{diagnosticGuide ? ' ' + diagnosticGuide.text : ''}</Callout>}
+    {!degraded && snapshot.state !== 'attention' && snapshot.state !== 'halted' && diagnosticGuide && <Callout tone={diagnosticGuide.tone}>{diagnosticGuide.text}</Callout>}
     <div className="cs-summary xyz-ladder-grid">
       <div>
         <span>{degraded ? '上次持仓与档数' : '当前持仓与档数'}</span>

@@ -30,7 +30,7 @@ dex=trading-platform-dex
 dex_socket=/run/trading-platform-dex/dex.sock
 dex_state=/var/lib/trading-platform-dex
 dex_conf=/etc/trading-platform-dex
-units=("$service-crowdsec.service" "$service-crowdsec.timer" "$service.service" "$control.service" "$market.service" "$dex.service" "$service-import.path" "$service-import.service" "$service-update.path" "$service-update.service")
+units=("$service-crowdsec.service" "$service-crowdsec.timer" "$service.service" "$control.service" "$market.service" "$dex.service" "$service-import.path" "$service-import.service" "$service-update.path" "$service-update.service" "xyz-io-ladder.service")
 for path in /var/lib/crowdsec /run/trading-platform-crowdsec "$app" "$conf" "$data" "$handoff" "$updates" /run/trading-platform /run/trading-platform-market /run/trading-platform-dex "$market_state" "$dex_state" "$dex_conf" "$unitdir/$service.service.d" "$unitdir/$service-update.service.d" "$unitdir/$market.service.d" "$unitdir/$dex.service.d" "${units[@]/#/$unitdir/}"; do
   [[ ! -e "$path" && ! -L "$path" ]] || { echo "Fixture target already exists: $path" >&2; exit 1; }
 done
@@ -77,7 +77,10 @@ for (const [dir, files] of [[process.argv[2], ['update-request.json', 'update-re
 }
 JS
   fi
-  systemctl disable --now "$service-update.path" "$service-import.path" "$control" "$market" "$dex" "$service" >/dev/null 2>&1 || true
+  for masked_unit in "$dex.service" "$service-crowdsec.timer" "$service-update.path"; do
+    systemctl unmask "$masked_unit" >/dev/null 2>&1 || true
+  done
+  systemctl disable --now "$service-update.path" "$service-import.path" "$control" "$market" "$dex" "$service" "xyz-io-ladder.service" >/dev/null 2>&1 || true
   if [[ -e "$unitdir/$service-crowdsec.timer" ]]; then
     systemctl disable --now "$service-crowdsec.timer" >/dev/null 2>&1 || true
     systemctl stop "$service-crowdsec.service" || true
@@ -633,6 +636,52 @@ bash "$root/deploy/install.sh" --unset-dex-keys >"$fixture/out" 2>&1
 mv -- "$fixture/saved-main-config" "$conf/config.json"
 printf '\n\n\n' | bash "$root/deploy/install.sh" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
 dex_probe "$app/dex"
+
+echo 'External prototype xyz-io-ladder.service takeover keeps DEX unit loaded & stopped without executor alerts'
+cat >"$unitdir/xyz-io-ladder.service" <<'UNIT'
+[Unit]
+Description=CI Mock External Live Prototype
+[Service]
+Type=simple
+ExecStart=/bin/sleep 60
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl start xyz-io-ladder.service
+systemctl is-active --quiet xyz-io-ladder.service
+bash "$root/deploy/install.sh" --package "$fixture/release-1" >"$fixture/out" 2>&1
+[[ $(systemctl show -p LoadState --value "$dex") == loaded ]]
+[[ $(systemctl show -p ActiveState --value "$dex") == inactive && $(systemctl show -p MainPID --value "$dex") == 0 ]]
+! systemctl is-enabled --quiet "$dex"
+[[ -f "$unitdir/$dex.service" && ! -L "$unitdir/$dex.service" ]]
+grep -Fxq 'Environment=TP_DEX_EXTERNAL=1' "$unitdir/$service.service"
+! grep -q -- '--dex-socket' "$unitdir/$service.service"
+login
+[[ $(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' --max-time 3 "$(url /api/ready)") == 200 ]]
+status_body=$(curl --noproxy '*' -fsS --max-time 3 -b "$fixture/cookie" "$(url /api/status)")
+host_body=$(curl --noproxy '*' -fsS --max-time 3 -b "$fixture/cookie" "$(url /api/host)")
+node -e '
+  const status = JSON.parse(process.argv[1]), host = JSON.parse(process.argv[2]);
+  if (status.health.dependencies.dex !== undefined) process.exit(1);
+  if (host.connections.some(c => c.id === "dex")) process.exit(1);
+' "$status_body" "$host_body"
+
+echo 'Masking DEX unit preserves /dev/null symlink across upgrades and warns compatibly'
+systemctl mask "$dex"
+bash "$root/deploy/install.sh" --package "$fixture/release-1" >"$fixture/out" 2>&1
+[[ -L "$unitdir/$dex.service" && "$(readlink -- "$unitdir/$dex.service")" == /dev/null ]]
+[[ $(systemctl show -p UnitFileState --value "$dex") == masked ]]
+grep -q '如需兼容旧版原型可先 systemctl unmask' "$fixture/out"
+
+systemctl unmask "$dex"
+systemctl stop xyz-io-ladder.service
+rm -f "$unitdir/xyz-io-ladder.service"
+systemctl daemon-reload
+bash "$root/deploy/install.sh" --package "$fixture/release-1" >"$fixture/out" 2>&1
+systemctl is-active --quiet "$dex"
+systemctl is-enabled --quiet "$dex"
+dex_probe "$app/dex"
 fi
 
 if runs components; then
@@ -1048,6 +1097,18 @@ chgrp "$service" "$observer_dir"
 chmod 0750 "$observer_dir"
 install_release 8
 systemctl is-active --quiet "$service-crowdsec.timer"
+
+echo 'Masked crowdsec timer and update path keep /dev/null symlinks across upgrades'
+systemctl mask "$service-crowdsec.timer" "$service-update.path"
+install_release 8
+[[ -L "$unitdir/$service-crowdsec.timer" && "$(readlink -- "$unitdir/$service-crowdsec.timer")" == /dev/null ]]
+[[ -L "$unitdir/$service-update.path" && "$(readlink -- "$unitdir/$service-update.path")" == /dev/null ]]
+[[ ! -e "$app/.update-helper" ]]
+systemctl unmask "$service-crowdsec.timer" "$service-update.path"
+install_release 8
+systemctl is-active --quiet "$service-crowdsec.timer"
+systemctl is-active --quiet "$service-update.path"
+[[ -f "$app/.update-helper" ]]
 login
 # Reject a linked source, retain the good sample, and report a failed first read without leaking details.
 systemctl stop "$service-crowdsec.timer"

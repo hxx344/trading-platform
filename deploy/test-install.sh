@@ -187,13 +187,23 @@ run --package "$tmp/a"
 check '只改公开行情键时只有行情组件配置摘要变化' 'cmp -s "$TP_APP_DIR/.deployment/executor-key" "$tmp/exec.env.before" && cmp -s "$TP_APP_DIR/.deployment/control-key" "$tmp/control.env.before" && ! cmp -s "$TP_APP_DIR/.deployment/market-key" "$tmp/market.env.before"'
 rm "$TP_CONF_DIR/environment"
 run --package "$tmp/a"
-set_var_lighter() { node -e 'const fs = require("fs"), f = process.argv[1], c = JSON.parse(fs.readFileSync(f, "utf8")); if (process.argv[2] === "off") c.varLighter = false; else delete c.varLighter; fs.writeFileSync(f, JSON.stringify(c, null, 2) + "\n")' "$TP_CONF_DIR/config.json" "$1"; }
+set_var_lighter() { node -e 'const fs = require("fs"), f = process.argv[1], c = JSON.parse(fs.readFileSync(f, "utf8")); if (process.argv[2] === "off") c.varLighter = false; else if (process.argv[2] === "external") c.varLighter = "external"; else delete c.varLighter; fs.writeFileSync(f, JSON.stringify(c, null, 2) + "\n")' "$TP_CONF_DIR/config.json" "$1"; }
 set_var_lighter off
 run --package "$tmp/a" && status=0 || status=$?
-check '写 varLighter: false 后重新安装去掉 DEX 价差单元、链接与组件记录（docs/dexspread.md 11.9）' '[[ $status -eq 0 && ! -e "$tmp/trading-platform-dex.service" && ! -L "$TP_APP_DIR/dex" && ! -e "$TP_APP_DIR/dex.env" && ! -e "$TP_APP_DIR/.deployment/dex" ]]'
+check '写 varLighter: false 后重新安装去掉 DEX 价差单元、链接与组件记录（docs/dexspread.md 11.9）' '[[ $status -eq 0 && ! -e "$tmp/trading-platform-dex.service" && ! -L "$TP_APP_DIR/dex" && ! -e "$TP_APP_DIR/dex.env" && ! -e "$TP_APP_DIR/.deployment/dex" ]] && ! grep -q -- "--dex-socket" "$TP_UNIT_FILE"'
+set_var_lighter external
+run --package "$tmp/a" && status=0 || status=$?
+check '写 varLighter: "external" 后保留 DEX 单元（LoadState=loaded），剥离 --dex-socket 并注入 TP_DEX_EXTERNAL=1' '[[ $status -eq 0 && -f "$tmp/trading-platform-dex.service" && -L "$TP_APP_DIR/dex" && -f "$TP_APP_DIR/.deployment/dex" && "$(cat "$TP_APP_DIR/.deployment/dex-mode")" == "external" ]] && ! grep -q -- "--dex-socket" "$TP_UNIT_FILE" && grep -Fxq "Environment=TP_DEX_EXTERNAL=1" "$TP_UNIT_FILE"'
+set_var_lighter off
+TP_TEST_XYZ_LADDER=1 run --package "$tmp/a" && status=0 || status=$?
+check '检测到独立原型机 xyz-io-ladder.service 时自动进入 external 待机并保留 DEX 单元定义' '[[ $status -eq 0 && -f "$tmp/trading-platform-dex.service" && "$(cat "$TP_APP_DIR/.deployment/dex-mode")" == "external" ]] && ! grep -q -- "--dex-socket" "$TP_UNIT_FILE" && grep -Fxq "Environment=TP_DEX_EXTERNAL=1" "$TP_UNIT_FILE"'
+rm -f "$tmp/trading-platform-dex.service" && ln -s /dev/null "$tmp/trading-platform-dex.service"
 set_var_lighter on
 run --package "$tmp/a" && status=0 || status=$?
-check '去掉 varLighter: false 后重新安装恢复 DEX 价差单元' '[[ $status -eq 0 && -f "$tmp/trading-platform-dex.service" && -L "$TP_APP_DIR/dex" && -f "$TP_APP_DIR/.deployment/dex" ]]'
+check '手工 mask DEX 单元时保留 /dev/null 符号链接不覆盖不报错，主服务去掉 --dex-socket' '[[ $status -eq 0 && -L "$tmp/trading-platform-dex.service" && "$(readlink "$tmp/trading-platform-dex.service")" == /dev/null && "$(cat "$TP_APP_DIR/.deployment/dex-mode")" == "masked" && ! -L "$TP_APP_DIR/dex" ]] && ! grep -q -- "--dex-socket" "$TP_UNIT_FILE" && grep -Fxq "Environment=TP_DEX_EXTERNAL=1" "$TP_UNIT_FILE"'
+rm -f "$tmp/trading-platform-dex.service"
+run --package "$tmp/a" && status=0 || status=$?
+check '恢复正常配置后重新安装恢复 DEX 价差单元与 --dex-socket' '[[ $status -eq 0 && -f "$tmp/trading-platform-dex.service" && -L "$TP_APP_DIR/dex" && -f "$TP_APP_DIR/.deployment/dex" && "$(cat "$TP_APP_DIR/.deployment/dex-mode")" == "on" ]] && grep -Fq -- "--dex-socket /run/trading-platform-dex/dex.sock" "$TP_UNIT_FILE" && ! grep -Fxq "Environment=TP_DEX_EXTERNAL=1" "$TP_UNIT_FILE"'
 # Venue accounts for DEX live trading (docs/dexspread.md 12.13): three hidden lines, a root-only file outside the
 # service's directories, never echoed; a change moves only the DEX component key, removal needs nothing from the release.
 cp "$TP_APP_DIR/.deployment/dex-key" "$tmp/dex-key.none"; cp "$TP_APP_DIR/.deployment/executor-key" "$tmp/executor-key.none"
@@ -270,6 +280,10 @@ printf '\n没有在线更新助手\n' >>"$tmp/src-d/README.md"
 bash "$tmp/src-d/deploy/package.sh" "$tmp/d" >/dev/null
 arm --package "$tmp/d" && status=0 || status=$?
 check '装没有在线更新助手的版本时删掉就绪标记、保留单元' '[[ $status -eq 0 && ! -e "$TP_APP_DIR/.update-helper" && -f "$tmp/trading-platform-update.path" ]]'
+rm -f "$tmp/trading-platform-update.path" && ln -s /dev/null "$tmp/trading-platform-update.path"
+arm --package "$tmp/a" && status=0 || status=$?
+check '手工 mask 在线更新单元时保留 /dev/null 符号链接、清除就绪标记并继续完成安装' '[[ $status -eq 0 && -L "$tmp/trading-platform-update.path" && "$(readlink "$tmp/trading-platform-update.path")" == /dev/null && ! -e "$TP_APP_DIR/.update-helper" ]] && grep -q "单元已屏蔽，跳过启用" "$tmp/out"'
+rm -f "$tmp/trading-platform-update.path"
 run --package "$tmp/a" >/dev/null || true
 fi
 

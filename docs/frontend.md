@@ -1424,8 +1424,8 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 ## XYZ–IO 实盘执行器只读面板（研究室 `#/xyz-lab`，R2，回滚 v0.278.0）
 
 - **范围与协议**：仅修改平台侧，不改动独立原型仓库 `xyz-io-lab`。`src/service/xyz-lab.ts` 并发只读本机回环 `127.0.0.1:18744/v1/progress` 与 `127.0.0.1:18745/v1/ladder`（`agent: false`、`maxHeaderSize: 4096`、`1500ms` 超时、`16 KiB` 上限、携带 `X-XYZ-Lab: 1`，固定回环不跟重定向）。兼容三代执行器协议（`r11` 固定加点、`percentile-v1` 动态分位、`carry-v2` 11 标的 5 档自适应及全部可空遥测字段），严格白名单校验并保留单飞合并与双路独立故障隔离。`/api/xyz-lab` 鉴权不变，仅允许已登录网页会话无参数 GET，拒绝全部只读令牌。
-- **页面展示与降级**：`web/src/XyzLabPage.tsx` 顶部新增只读「实盘执行器」面板（零写入按钮、零内联 `style=`，样式位于 `web/src/styles.css` `.xyz-ladder*`），支持 2 秒刷新、5 秒回报过期、2 秒实时报价时效、单路离线/异常各自保留上次快照并隐藏过期价差、`checking`/`attention` 及不确定原因不推定为空仓、`expectedRebateUsdc` 单独展示且明确标注实收返还暂未回传、401 会话失效同步清空双路缓存。
-- **验收与回滚**：覆盖 `test/xyz-lab.test.ts` 与 `web/browser/xyz-lab.test.mjs`（无头 Chrome `1280×800` 与 `390×844` 双宽度，零横向溢出、零 CSP/内联样式违例）。**回滚**：`sudo bash install.sh --version v0.278.0`，无配置、数据库或部署单元变动。
+- **页面展示与降级**：`web/src/XyzLabPage.tsx` 顶部新增只读「实盘执行器」面板（零写入按钮、零内联 `style=`，样式位于 `web/src/styles.css` `.xyz-ladder*`），支持 2 秒刷新、5 秒回报过期、2 秒实时报价时效、单路离线/异常各自保留上次快照并隐藏过期价差、`checking`/`attention` 与 `LADDER_UNCERTAIN_REASONS`（含 `halted + uncertain/partial` 0 档）均标为待核实不推定为空仓、`halted`/`attention`/`blocked`/`authorization`/`network` 且 `sourceAt === null` 时明确提示停新/受阻未启用盘口订阅、为 `blocked`/`uncertain`/`partial`/`authorization`/`network` 提供排查指引 `Callout`、研究进度超过 30 分钟未更新明确标注不影响上方实盘与实时采集、`expectedRebateUsdc` 单独展示且明确标注实收返还暂未回传、401 会话失效同步清空双路缓存。`web/src/varlighter/VarLighterPage.tsx` 在内建 DEX 未开启或待机接管（`modules.varlighter === false`）时跳过 `/api/varlighter/*` 轮询并引导跳转 `#/xyz-lab`。
+- **验收与回滚**：覆盖 `test/xyz-lab.test.ts` 与 `web/browser/xyz-lab.test.mjs`（无头 Chrome `1280×800` 与 `390×844` 双宽度，零横向溢出、零 CSP/内联样式违例）。**回滚**：`sudo bash install.sh --version v0.280.0`（若 `config.json` 写了 `"varLighter": "external"`，先按第 88 节与 `README.md` 回退说明改为 `false` 或移除）。
 
 ## XYZ–IO 迭代进展与内容（研究室，R2，回滚 v0.276.2）
 

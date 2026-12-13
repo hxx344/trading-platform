@@ -173,7 +173,7 @@ export function App() {
       case 'options': return <OptionsPage tab={route.tab} hasDesk={state ? state.modules.options : null} hasIv={state ? Boolean(state.modules.optionsIv) : null} onExpired={onExpired} />;
       case 'asset': return <AssetPage onExpired={onExpired} />;
       case 'positions': return <AssetPositions onExpired={onExpired} />;
-      case 'varlighter': return <VarLighterPage tab={route.tab} onExpired={onExpired} />;
+      case 'varlighter': return <VarLighterPage tab={route.tab} enabled={state ? state.modules.varlighter : null} onExpired={onExpired} />;
       case 'cex-wick': return <CexWickPage tab={route.tab} onExpired={onExpired} />;
       case 'exdiv-arb': return <ExDivArbPage tab={route.tab} onExpired={onExpired} />;
       case 'mev': return <MevPage tab={route.tab} onExpired={onExpired} />;

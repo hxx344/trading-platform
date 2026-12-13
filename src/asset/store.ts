@@ -179,6 +179,8 @@ export interface AssetStoreOptions {
   fills?: FillsServiceOptions;
   /** Read-only DEX spread account identifiers from the DEX service; omitted when DEX spread is disabled. */
   dexAccounts?: () => Promise<DexAccountsState>;
+  /** Clears stale failed dex-spread rows and cached accounts when DEX is intentionally inactive/standby. */
+  dexSpreadInactive?: boolean;
   /** Shared Variational session (monitor-variational-session.json) reused instead of asset.sqlite connections. */
   variationalSession?: AssetVariationalSession;
   /** Shorter EVM wallet pacing (tests). */
@@ -186,14 +188,14 @@ export interface AssetStoreOptions {
   /** Each EVM wallet's accrued Cap Pendle YT `$CAP` (docs/cap-yt.md); read on every sync. */
   capRewards?: () => EvmCapRewardsRead | null;
 }
-export function createAssetStore(file: string, { now = Date.now, fetch: fetcher = fetch, sources: replaced = {}, positions: positionsOptions = {}, fills: fillsOptions = {}, dexAccounts, variationalSession, evm, capRewards }: AssetStoreOptions = {}): AssetStore {
+export function createAssetStore(file: string, { now = Date.now, fetch: fetcher = fetch, sources: replaced = {}, positions: positionsOptions = {}, fills: fillsOptions = {}, dexAccounts, dexSpreadInactive, variationalSession, evm, capRewards }: AssetStoreOptions = {}): AssetStore {
   const shared = sharePublicReads(fetcher, now);
   const sources: AssetSources = { ...liveSources(fetcher, shared), ...replaced };
   const vault = dataDirVault(dirname(file));
   const positionsService = createPositionsService({ now, fetcher: shared.fetcher, ...(variationalSession ? { variationalSession } : {}), ...positionsOptions });
   const fillsService = createFillsService({ now, fetcher, ...fillsOptions });
   // Other ledger writes only peek. An asset sync refreshes the same cache alongside balance reads.
-  const context = (database: AssetDb, lease: SyncLease): SyncContext => ({ database, lease, vault, sources, now, positions: positionsService.peek, ...(dexAccounts ? { dexAccounts } : {}), ...(variationalSession ? { variationalSession } : {}), ...(evm ? { evm } : {}), ...(capRewards ? { capRewards } : {}) });
+  const context = (database: AssetDb, lease: SyncLease): SyncContext => ({ database, lease, vault, sources, now, positions: positionsService.peek, ...(dexAccounts ? { dexAccounts } : {}), ...(dexSpreadInactive ? { dexSpreadInactive } : {}), ...(variationalSession ? { variationalSession } : {}), ...(evm ? { evm } : {}), ...(capRewards ? { capRewards } : {}) });
   const peek = positionsService.peek;
   // Why the open handle is read-only: the files are not the service's to write, or another writer held the file too long.
   let handle: AssetDb | null = null, opened = '', writable = false, busy = false;

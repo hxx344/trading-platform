@@ -8,7 +8,7 @@ import { createExecutorServer } from './executor-http-fixture.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { createRollbackPreviewView, evaluateRollback, readLiveKeysShape, readRollbackFacts, scalpTrailShape } from '../src/service/rollback-preview.ts';
-import { CONFIG_KEY_SINCE, PAIRS_RETIRED_IN, ROLLBACK_DATA_FILES, ROLLBACK_KNOWN_RELEASES, ROLLBACK_KNOWN_RELEASES_THROUGH, ROLLBACK_RULES, ROLLBACK_RULES_REVIEWED_THROUGH, type RollbackFacts } from '../src/service/rollback-rules.ts';
+import { CONFIG_KEY_SINCE, DEX_EXTERNAL_IN, PAIRS_RETIRED_IN, ROLLBACK_DATA_FILES, ROLLBACK_KNOWN_RELEASES, ROLLBACK_KNOWN_RELEASES_THROUGH, ROLLBACK_RULES, ROLLBACK_RULES_REVIEWED_THROUGH, type RollbackFacts } from '../src/service/rollback-rules.ts';
 import { operationsHttp } from '../src/http-operations.ts';
 import type { ModuleRequest } from '../src/module-routes.ts';
 import type { RollbackPreviewReport } from '../src/service/rollback-preview-types.ts';
@@ -256,7 +256,7 @@ test('回退规则表：README 行与规则双向对应，id 唯一、版本已�
   assert.ok(ROLLBACK_RULES.every(rule => !newer(rule.before, ROLLBACK_KNOWN_RELEASES_THROUGH)));
   // Rules past the review mark are only the ones registered ahead with their own change (the ASTER pairs' removal); the
   // range between stays an unreviewed item until it is reviewed one by one.
-  assert.deepEqual(ROLLBACK_RULES.filter(rule => newer(rule.before, ROLLBACK_RULES_REVIEWED_THROUGH)).map(rule => rule.id), ['native-amount-ladder', 'native-okx-account', 'native-gate', 'native-lighter', 'native-rh-lighter', 'native-hl-xyz', 'cex-wick-config', 'cex-wick-page', 'retired-pairs-accounts', 'retired-pairs-empty-config']);
+  assert.deepEqual(ROLLBACK_RULES.filter(rule => newer(rule.before, ROLLBACK_RULES_REVIEWED_THROUGH)).map(rule => rule.id), ['dex-external-config', 'native-amount-ladder', 'native-okx-account', 'native-gate', 'native-lighter', 'native-rh-lighter', 'native-hl-xyz', 'cex-wick-config', 'cex-wick-page', 'retired-pairs-accounts', 'retired-pairs-empty-config']);
 });
 
 test('回退预览：v0.205.0 回到 v0.204.0 时仍有 Hyperliquid 账户文件即阻断', () => {
@@ -570,4 +570,22 @@ test('回退预览 HTTP：路由超时中止读取并返回 504，不等不响�
   const reply = await pending as { status: number; body: { code: string } };
   assert.equal(reply.status, 504);
   assert.equal(reply.body.code, 'timeout');
+});
+
+test('回退预览：varLighter 设为 external 时阻断回退到 v0.280.0 及更早版本，并将 DEX 业务规则视作外部接管停用', () => {
+  assert.equal(DEX_EXTERNAL_IN, 'v0.281.0');
+  const blocked = report('v0.281.0', 'v0.280.0', facts({ config: { secretsFile: '/etc/tp/secrets.json', varLighter: 'external' } }));
+  const rule = item(blocked, 'dex-external-config');
+  assert.equal(rule.verdict, 'blocking');
+  assert.match(rule.steps[0]!, /varLighter 改为 false/);
+  assert.equal(blocked.overall, 'blocking');
+
+  const ok = report('v0.281.0', 'v0.280.0', facts({ config: { secretsFile: '/etc/tp/secrets.json', varLighter: false } }));
+  assert.equal(item(ok, 'dex-external-config').verdict, 'compatible');
+  assert.equal(report('v0.280.0', 'v0.279.0', facts({ config: { varLighter: 'external' } })).items.some(row => row.id === 'dex-external-config'), false);
+
+  const deep = report('v0.281.0', 'v0.87.0', facts({ config: { secretsFile: '/etc/tp/secrets.json', varLighter: 'external' } }));
+  assert.equal(item(deep, 'dex-two-leg-migration').verdict, 'compatible');
+  assert.match(item(deep, 'dex-two-leg-migration').evidence[0]!, /external/);
+  assert.equal(item(deep, 'dex-live').verdict, 'compatible');
 });

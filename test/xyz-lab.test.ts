@@ -451,3 +451,67 @@ test('XYZ–IO 已核实的历史轮次与单次测时状态各有独立的核�
   const after = { ...research, at:at+1, trial:{state:'flat',at:trial.at-1} };
   assert.equal(snapshotView({ ...v1,research:after }, at+1,hidden,hidden.research,trial).snapshot?.research,null);
 });
+
+test('XYZ–IO 校验失败输出节流脱敏路径日志，绝不泄漏原始值或凭据，且离线静默', async () => {
+  const s = example(now), ladderSnap = {
+    schema: 1, at: now - 500, symbol: 'DRAM', state: 'holding', reason: 'ready', checkedAt: now - 1000,
+    rolling: {
+      policy: 'carry-v2', samples: 120, sourceAt: now - 400, book: 'l2', sellXyz: 10, buyXyz: -2,
+      since: now - 60_000, peakSell: 15, peakBuy: 5, reached: 3, cost: 0, moved: 0, submitted: 0,
+      prepMs: { last: 8, p50: 7 },
+    },
+    side: 'sellXyz', layers: 1, bands: { open: [10, 15], close: [0, 5] },
+    cycles: 1, xyzQty: -1, ioQty: 1, cashUsdc: 5, feeUsdc: -1, fundingUsdc: 0,
+    expectedRebateUsdc: null, selfUsdc: null, referralUsdc: null, receivedUsdc: null,
+    lastAction: 'open', lastAt: now - 1000,
+  };
+  let clock = now;
+  const logs: string[] = [];
+  let progressNext: unknown = { ...s, research: { ...research, completed: 999 } };
+  let ladderNext: unknown = { ...ladderSnap, rolling: { ...ladderSnap.rolling, prepMs: { last: 8, p50: -9 } } };
+  const read = createXyzLabReader({
+    now: () => clock,
+    log: line => logs.push(line),
+    readJson: async port => {
+      const value = port === 18744 ? progressNext : ladderNext;
+      if (value instanceof Error) throw value;
+      return value;
+    },
+  });
+
+  const v = await read();
+  assert.equal(v.state, 'ok');
+  assert.equal(v.snapshot?.research, null);
+  assert.equal(v.ladder?.state, 'error');
+  assert.ok(logs.some(line => line.includes('/v1/ladder') && line.includes('rolling.prepMs.p50:')));
+  assert.ok(logs.some(line => line.includes('/v1/progress.research') && line.includes('research')));
+
+  // 同类错误 5 分钟内节流不刷屏；跨过 5 分钟后再次记录
+  await read();
+  assert.equal(logs.length, 2);
+  clock += 5 * 60_000;
+  await read();
+  assert.equal(logs.length, 4);
+
+  // 未知字段名/凭据特征与 JSON SyntaxError 绝不泄露原始内容，离线错误不记日志
+  logs.length = 0;
+  clock += 10_000;
+  progressNext = Object.assign(new Error('offline'), { code: 'ECONNREFUSED' });
+  ladderNext = { ...ladderSnap, privateApiKeyLeak: 'sk_live_0123456789abcdef' };
+  await read();
+  assert.equal(logs.length, 1);
+  assert.doesNotMatch(logs[0]!, /privateApiKeyLeak|sk_live_/);
+  assert.match(logs[0]!, /包含不支持的字段/);
+
+  clock += 10_000;
+  ladderNext = new SyntaxError("Unexpected token 'x', \"{\"secretToken\":\"abc\"}\" is not valid JSON");
+  const tolerated = await (createXyzLabReader({
+    now: () => clock,
+    log: line => { logs.push(line); throw new Error('stderr busy'); },
+    readJson: async port => port === 18744 ? example(clock) : Promise.reject(ladderNext),
+  }))();
+  assert.equal(tolerated.state, 'ok');
+  assert.equal(tolerated.ladder?.state, 'error');
+  assert.match(logs.at(-1)!, /JSON 解析失败/);
+  assert.doesNotMatch(logs.at(-1)!, /secretToken/);
+});

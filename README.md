@@ -98,6 +98,7 @@ curl -fsSLO https://github.com/hxx344/trading-platform/releases/latest/download/
 
 | 回退到早于 | 回退前要做的事 | 说明 | 详见 |
 | --- | --- | --- | --- |
+| v0.281.0 | `config.json` 写了 `"varLighter": "external"` 的：改为 `false`（如不再由外部原型机接管则删掉 `varLighter`）后再回退；曾屏蔽 `trading-platform-dex.service` 的机器用当前或更新的安装器执行回退 | `v0.280.0` 及更早版本只认 `boolean` 类型的 `varLighter`，不认 `"external"`，旧版安装脚本遇到 `mask` 单元会阻断或失败回滚 | [docs/dexspread.md](docs/dexspread.md) 第 88 节 |
 | v0.271.0 | 停止原生跨所金额梯度规则，核实并结清在途委托与两腿余仓 | 旧版无法继续梯度调仓，固定数量规则可沿用 | [docs/native-spread.md](docs/native-spread.md)《按金额分档开平仓》 |
 | v0.269.0 | 在「交易账户」页配置过 OKX 账户的（非工作台导入/原油托管）：先停止所有含 OKX 的原生自动规则，在任务进度与 OKX 上核实并结清在途单和两腿持仓，再在「交易账户」页移除页面配置的 OKX 账户，然后回退 | v0.268.0 及更早版本不读 `okx-account.json`，未在 `config.json` `oil` 中配置 OKX 时不会挂载 OKX 连接器；通过工作台导入/原油配置托管的 OKX 账户不受影响，无需移除 | [docs/native-spread.md](docs/native-spread.md)《独立「交易账户」模块与 OKX 页面账户配置》 |
 | v0.268.0 | 在「原生跨所套利」页配置过 Gate、Lighter、Lighter RH 或 Hyperliquid XYZ 账户的：先停止所有含这四个场所的自动规则，在任务进度与交易所上核实并结清在途单和两腿持仓，再在页面移除对应账户，然后回退 | v0.267.1 及更早版本不认 `gate`、`lighter`、`rh-lighter`、`hl-xyz` 场所，库里留着该场所的账户或任务时旧版读到会报错；`gate-account.json`、`lighter-account.json`、`rh-lighter-account.json`、`hl-xyz-account.json` 旧版本不读，可留可删 | [docs/native-spread.md](docs/native-spread.md)《Gate / Lighter / Lighter RH / Hyperliquid XYZ 场所与机会表扩展》 |

@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openStore } from '../src/store.ts';
 import { AsterClient, RequestBudget } from '../src/aster/client.ts';
-import { parseServiceConfig, parseServiceSecrets, type ServiceConfig, type ServiceSecrets } from '../src/service/config.ts';
+import { parseServiceConfig, parseServiceSecrets, resolveDexRuntimeMode, type ServiceConfig, type ServiceSecrets } from '../src/service/config.ts';
 import { createNotifier, describeEvent, feishuSign, type EventRow } from '../src/service/feishu.ts';
 import { buildFeishuCard, cardText } from '../src/service/feishu-card.ts';
 import { runUserStream, STREAM_BASE, type SocketLike } from '../src/service/stream.ts';
@@ -785,4 +785,82 @@ test('配置与密钥：CrossEx 已移除，旧 config.json 与 secrets.json 残
     () => parseServiceSecrets({ ...secretsRaw, gate: null }, ['main', 'a', 'b']),
     /CrossEx 模块已移除.*gate.*secrets\.json/,
   );
+});
+
+test('DEX 外部接管待机模式：配置解析、启动跳过 dexSocketPath、收敛故障历史且保持 ready 与其余巡检', async () => {
+  const extCfg = parseServiceConfig(configRaw({ varLighter: 'external' }));
+  assert.equal(extCfg.varLighter, 'external');
+  assert.equal(resolveDexRuntimeMode(extCfg, false), 'external');
+  assert.equal(resolveDexRuntimeMode(parseServiceConfig(configRaw({ varLighter: false })), true), 'off');
+  assert.equal(resolveDexRuntimeMode(parseServiceConfig(configRaw()), true), 'external');
+  assert.equal(resolveDexRuntimeMode(parseServiceConfig(configRaw()), false), 'on');
+  assert.throws(() => parseServiceConfig(configRaw({ varLighter: 'invalid' })), /须为 true、false 或 "external"/);
+
+  const dir = tempDir();
+  const dataDir = join(dir, 'data');
+  const { createServer } = await import('node:net');
+  const port = await new Promise<number>(resolve => { const probe = createServer().listen(0, '127.0.0.1', () => { const { port } = probe.address() as { port: number }; probe.close(() => resolve(port)); }); });
+  const { DEPENDENCY_HISTORY_FILE, openDependencyHistory } = await import('../src/service/dependency-history.ts');
+  const { startService } = await import('../src/service/main.ts');
+  const { mkdirSync, readFileSync, writeFileSync } = await import('node:fs');
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(dataDir, 'environment'), 'mainnet\n', { mode: 0o600 });
+  const preNow = Date.now() - 60_000;
+  const seed = openDependencyHistory({ file: join(dataDir, DEPENDENCY_HISTORY_FILE), now: () => preNow, log: () => {} });
+  seed.recorder.problem('dex', 'DEX 价差服务不可用', 'dex', '旧停机遗留故障', preNow, preNow);
+  seed.recorder.problem('market', '行情服务不可用', 'market', '连接断开', preNow, preNow);
+  seed.recorder.flush(preNow);
+  seed.close();
+
+  const fake = new FakeAster();
+  const missingDexSocket = join(dir, 'unused-dex.sock');
+  const run = await startService({
+    config: extCfg,
+    secrets: { accounts: new Map(), feishu: null },
+    dir: dataDir,
+    port,
+    fetchImpl: fake.fetch,
+    app: APP,
+    dexSocketPath: missingDexSocket,
+    modules: moduleStates(configRaw({ varLighter: 'external' })),
+  });
+  try {
+    let link = '';
+    for (let i = 0; i < 100 && !link; i++) {
+      try { link = readFileSync(join(dataDir, 'access-url'), 'utf8').trim(); } catch { await new Promise(resolve => setTimeout(resolve, 20)); }
+    }
+    const cookie = (await fetch(link, { redirect: 'manual' })).headers.get('set-cookie')!.split(';')[0]!;
+    const ready = await fetch(`http://127.0.0.1:${port}/api/ready`);
+    assert.equal(ready.status, 200);
+    const shell = await (await fetch(`http://127.0.0.1:${port}/api/shell`, { headers: { cookie } })).json() as { modules: { varlighter: boolean } };
+    assert.equal(shell.modules.varlighter, false);
+    const varRes = await fetch(`http://127.0.0.1:${port}/api/varlighter/state`, { headers: { cookie } });
+    assert.equal(varRes.status, 404);
+    const status = await (await fetch(`http://127.0.0.1:${port}/api/status`, { headers: { cookie } })).json() as { dependencies: { dex?: unknown } };
+    assert.equal(status.dependencies.dex, undefined);
+    const host = await (await fetch(`http://127.0.0.1:${port}/api/host`, { headers: { cookie } })).json() as { connections: { id: string }[] };
+    assert.equal(host.connections.some(c => c.id === 'dex'), false);
+    const hist = await (await fetch(`http://127.0.0.1:${port}/api/dependencies/history?range=24h`, { headers: { cookie } })).json() as { items: { key: string; state: string; endReason: string | null; recoveredAt: number | null }[] };
+    const dexItem = hist.items.find(i => i.key === 'dex')!;
+    const marketItem = hist.items.find(i => i.key === 'market')!;
+    assert.equal(dexItem.state, 'unwatched');
+    assert.equal(dexItem.endReason, 'forgotten');
+    assert.equal(dexItem.recoveredAt, null);
+    assert.equal(marketItem.state, 'unknown');
+    assert.equal(marketItem.endReason, 'restart');
+
+    // AI 日报装配：dexForward 为 null 时 collectors.dex 缺省，采集结果为 disabled 而非 unavailable/degraded
+    const { buildDailyReportCollectors } = await import('../src/service/daily-report-wiring.ts');
+    const { collectDailyReportContext } = await import('../src/daily-report/collector.ts');
+    const collectors = buildDailyReportCollectors({ dexForward: null, host: async () => host, status: async () => status });
+    assert.equal(collectors.dex, undefined);
+    const report = await collectDailyReportContext(collectors, { includeNews: false, includeOpportunities: false, signal: AbortSignal.timeout(5_000) });
+    assert.equal(report.facts.sources.find(s => s.id === 'dex')?.status, 'disabled');
+  } finally {
+    await run.shutdown();
+    await run.done;
+    process.removeAllListeners('SIGINT');
+    process.removeAllListeners('SIGTERM');
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

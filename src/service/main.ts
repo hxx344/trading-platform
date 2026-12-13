@@ -23,7 +23,7 @@ import { declareExecutorModule } from '../executor-module.ts';
 import { assembleExecutorModules, SERVICE_MODULE_KEYS, type ServiceModuleManifest } from './executor-modules.ts';
 import { prepareObserverModules } from './observer-modules.ts';
 import { nativeSpreadExecution, verifyNativeSpreadExecution } from './executor-capabilities.ts';
-import { activeConfig, loadServiceConfig, loadServiceSecrets, retiredNotes, urlHost, type FeishuSecret, type ServiceConfig, type ServiceSecrets } from './config.ts';
+import { activeConfig, loadServiceConfig, loadServiceSecrets, resolveDexRuntimeMode, retiredNotes, urlHost, type FeishuSecret, type ServiceConfig, type ServiceSecrets } from './config.ts';
 import { configFingerprint, fingerprintReader } from './config-fingerprint.ts';
 import { accountKey, CEX_VENUES, ContractError, VENUE_NAMES, type AccountBinding, type CexVenue, type Venue } from '../contracts.ts';
 import type { VenueConnector } from '../connector.ts';
@@ -854,8 +854,9 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
         events: () => [], latestSeq: () => 0 });
     } catch (error) { monitorOutboxError = error instanceof Error ? error.message.slice(0, 200) : String(error); process.stderr.write(`行情告警的出站队列（${MONITOR_OUTBOX_FILE}）无法打开，行情告警暂停入队：${monitorOutboxError}\n`); }
   }
-  // DEX 价差在自己的服务里（docs/dexspread.md 第 11 节）：这里只转发页面请求、推送 Var token 与只读场所账户标识。
-  const dex = dexSocketPath ? createDexLink({ socketPath: dexSocketPath, dir, notifyOnce: (key, text) => { notifier.notifyOnce(key, text, 'dex-live'); }, log: line => process.stderr.write(`${line}\n`) }) : null;
+  // DEX 价差在自己的服务里（docs/dexspread.md 第 11 节）：仅当运行模式为 on 且提供了 --dex-socket 时连接；关闭或外部原型接管时保持待机，收敛旧故障并跳过探活。
+  const effectiveDexSocketPath = resolveDexRuntimeMode(config) === 'on' ? dexSocketPath : undefined;
+  const dex = effectiveDexSocketPath ? createDexLink({ socketPath: effectiveDexSocketPath, dir, notifyOnce: (key, text) => { notifier.notifyOnce(key, text, 'dex-live'); }, log: line => process.stderr.write(`${line}\n`) }) : null;
   const assetVarSession: AssetVariationalSession = {
     view: () => variationalSession.tradingView(),
     current: () => variationalSession.current(),
@@ -866,7 +867,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
   };
   // The ledger opens its file on demand, including when it is first imported after startup.
   const asset = config.asset ? createAssetStore(join(dir, ASSET_DB_FILE), {
-    ...(dex ? { dexAccounts: () => dex.client.accounts() } : {}),
+    ...(dex ? { dexAccounts: () => dex.client.accounts() } : { dexSpreadInactive: true }),
     variationalSession: assetVarSession,
     capRewards: () => capYtRef?.capRewards() ?? null,
   }) : null;
@@ -941,10 +942,10 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
   // The incidents' timeline across restarts (docs/observability.md 2.1): a file that cannot be opened leaves the watch as it was.
   let dependencyHistory: DependencyHistory | null = null, dependencyHistoryError: string | null = null;
   const dependencyHistoryFile = join(dir, DEPENDENCY_HISTORY_FILE);
-  try { dependencyHistory = openDependencyHistory({ file: dependencyHistoryFile, delivery: ids => notifier.delivery(ids) }); }
+  try { dependencyHistory = openDependencyHistory({ file: dependencyHistoryFile, delivery: ids => notifier.delivery(ids), ...(!effectiveDexSocketPath ? { unwatchedKeys: ['dex'] } : {}) }); }
   catch (error) { dependencyHistoryError = historyOpenError(error, dependencyHistoryFile); process.stderr.write(`依赖故障历史库无法打开，时间线不可用（巡检与告警照常）：${dependencyHistoryError}\n`); }
   const health: HealthWatch = createHealthWatch({
-    ...(marketSocketPath ? { marketSocketPath } : {}), ...(dexSocketPath ? { dexSocketPath } : {}), ...(socketPath !== undefined ? { controlPort: port } : {}),
+    ...(marketSocketPath ? { marketSocketPath } : {}), ...(effectiveDexSocketPath ? { dexSocketPath: effectiveDexSocketPath } : {}), ...(socketPath !== undefined ? { controlPort: port } : {}),
     perpetual: () => monitor?.perpetual?.status() ?? null, notify: text => notifier.notify(text, healthCategory(text)),
     ...(dependencyHistory ? { history: dependencyHistory.recorder } : {}),
   });
@@ -1337,7 +1338,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
         http: 'varScreener', configKey: 'varScreener', switchKey: 'varScreener', shell: 'varScreener',
         run: varScreenerLifecycle, beginStop: varScreenerLifecycle,
       }, observers.varScreener),
-      dex: declareExecutorModule('executor', { http: 'varlighter', configKey: 'varLighter', shell: 'varlighter', run: when(dexSocketPath) },
+      dex: declareExecutorModule('executor', { http: 'varlighter', configKey: 'varLighter', shell: 'varlighter', run: when(effectiveDexSocketPath) },
         dexModule(dex && { forward: dex.forward, tick: dex.tick, close: dex.close })),
       mev: declareExecutorModule('executor', { http: 'mev', configKey: 'mev', shell: 'mev', run: 'required', beginStop: 'required' },
         mevModule({ views: mev.views, loop: mev.loop, shutdown: mev.shutdown })),
@@ -1516,7 +1517,8 @@ async function main(): Promise<void> {
     // Read and validated offline (keys must derive their signers); nothing is sent anywhere.
     // Only noted, not refused: at boot or with Tailscale logged out the address is missing, and 127.0.0.1 still serves.
     const local = config.host === null || Object.values(networkInterfaces()).flat().some(item => item?.address === config.host);
-    process.stdout.write(`配置有效：${secrets.accounts.size} 个账户，端口 ${config.port}，飞书${secrets.feishu ? '已配置' : '未配置'}，监听 127.0.0.1${config.host ? ` 与 ${urlHost(config.host)}` : ''}，登录密码${password ? '已设置' : '未设置'}，页面 ${app.assets.size} 个文件${oilSummary(config.oil)}${optionsSummary(config.options)}${monitorSummary(config.monitor)}${assetSummary(config.asset)}${cexWickSummary(config.cexWick)}${mevSummary(config.mev, secrets.mev)}${watchSummary(config.watch)}${config.disabledModules?.length ? `，已关闭的模块：${config.disabledModules.map(key => SWITCH_LABELS[key]).join('、')}（配置保留，不启动）` : ''}\n`);
+    const dexModeNote = config.varLighter === 'external' ? '，DEX 价差由外部原型接管（待机）' : config.varLighter === false ? '，DEX 价差已关闭' : '';
+    process.stdout.write(`配置有效：${secrets.accounts.size} 个账户，端口 ${config.port}，飞书${secrets.feishu ? '已配置' : '未配置'}，监听 127.0.0.1${config.host ? ` 与 ${urlHost(config.host)}` : ''}，登录密码${password ? '已设置' : '未设置'}，页面 ${app.assets.size} 个文件${oilSummary(config.oil)}${optionsSummary(config.options)}${monitorSummary(config.monitor)}${assetSummary(config.asset)}${cexWickSummary(config.cexWick)}${mevSummary(config.mev, secrets.mev)}${watchSummary(config.watch)}${dexModeNote}${config.disabledModules?.length ? `，已关闭的模块：${config.disabledModules.map(key => SWITCH_LABELS[key]).join('、')}（配置保留，不启动）` : ''}\n`);
     for (const note of retiredNotes(config)) process.stdout.write(`注意：${note}\n`);
     if (!local) process.stdout.write(`注意：${config.host} 现在不在本机网卡上（地址写错，或 Tailscale 尚未连接）；服务会持续重试，在此之前页面只能经 127.0.0.1 打开\n`);
     return;
@@ -1532,7 +1534,7 @@ async function main(): Promise<void> {
   const dexSocketPath = values['dex-socket'];
   if (dexSocketPath !== undefined && !isAbsolute(dexSocketPath)) throw new Error('--dex-socket 必须是绝对路径');
   // The modules switched off stay in the file (and were checked above with their keys); the service starts without them.
-  await startService({ config: activeConfig(config), configPath: values.config, modules: moduleStates(config as unknown as Json), ...(config.oil ? { configuredOilAccounts: config.oil.accounts } : {}), secrets, dir, socketPath: values.socket, marketSocketPath, configBuild, app, ...(importDir ? { importDir } : {}), ...(password ? { password } : {}), news: {}, varScreener: {}, optionsIv: {}, apyx: {}, capYt: {}, tokenRegime: {}, exdivArb: {}, ...(config.varLighter === false || dexSocketPath === undefined ? {} : { dexSocketPath }) });
+  await startService({ config: activeConfig(config), configPath: values.config, modules: moduleStates(config as unknown as Json), ...(config.oil ? { configuredOilAccounts: config.oil.accounts } : {}), secrets, dir, socketPath: values.socket, marketSocketPath, configBuild, app, ...(importDir ? { importDir } : {}), ...(password ? { password } : {}), news: {}, varScreener: {}, optionsIv: {}, apyx: {}, capYt: {}, tokenRegime: {}, exdivArb: {}, ...(dexSocketPath === undefined || resolveDexRuntimeMode(config) !== 'on' ? {} : { dexSocketPath }) });
 }
 
 if (import.meta.main) main().catch(error => { process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`); process.exitCode = 1; });

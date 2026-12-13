@@ -80,7 +80,7 @@ for (const size of [viewport, mobile]) test('研究室迭代状态、时效、�
     view = { now: at, state: 'ok', snapshot: { ...snapshot, stream: { ...snapshot.stream, from: at - 15_000, to: at } } };
     await refresh.click();
     await panel.getByText('平台查询 2026-12-12 20:' + (18 + minutes) + ':00').waitFor();
-    assert.equal(await panel.getByText(/进度超过 30 分钟未更新/).count(), minutes > 30 ? 1 : 0);
+    assert.equal(await panel.getByText(/研究验证进度超过 30 分钟未更新.*不影响上方实盘执行器与实时行情采集/).count(), minutes > 30 ? 1 : 0);
     assert.equal(await panel.getByText(/采集已过期/).count(), 0);
   }
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
@@ -159,7 +159,7 @@ for (const size of [viewport, mobile]) test('研究室课题、交接、证据�
   const idle = { ...handover, at: nextAt + 47_000, generation: 2, completed: 0, phase: 'idle', trial: null };
   view = snapshotView({ ...source, stream: { ...source.stream, from: later - 15_000, to: later }, research: idle }, later, view.snapshot);
   await refresh.click();
-  await panel.getByText(/研究进度超过 30 分钟未更新/).waitFor();
+  await panel.getByText(/研究进度超过 30 分钟未更新.*不影响上方实盘执行器与实时行情采集/).waitFor();
   await research.getByText('上次阶段 · 空闲').waitFor();
   await research.getByText(/第 2 任指挥/).waitFor();
   await latest.getByText(/最近完成 · 第 1 任 · 第 12 轮/).waitFor();
@@ -304,4 +304,96 @@ for (const size of [viewport, mobile]) test('研究室实盘执行器三代展�
   assert.equal(await ladder.getByText(/DRAM 实盘执行器/).count(), 0, '401 清空后不得残留旧实盘快照');
   assert.equal(await panel.getByText(/保留上次快照/).count(), 0);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+});
+
+for (const size of [viewport, mobile]) test('研究室异常诊断提示、未核实防误判与 DEX 待机引导 ' + size.width, async t => {
+  let varlighterRequests = 0;
+  let view = { now, state: 'ok', snapshot, ladder: ladderView(carryV2Ladder, now) };
+  const site = await serve(t, () => ({ views: { xyzLab: async () => view } }));
+  const page = await openPage(t, browser, site, size);
+  await page.route('**/api/varlighter/**', async route => {
+    varlighterRequests++;
+    await route.abort();
+  });
+  await page.goto(site.origin + '/#/xyz-lab');
+  const panel = page.locator('[data-xyz-lab]');
+  const ladder = panel.getByRole('region', { name: '实盘执行器' });
+  const refresh = panel.getByRole('button', { name: '刷新', exact: true });
+
+  // 1) halted + paused 且 sourceAt === null：不显示「等待双腿报价 · 待接入」
+  view = {
+    now, state: 'ok', snapshot,
+    ladder: ladderView({
+      ...carryV2Ladder,
+      state: 'halted', reason: 'paused', side: null, layers: 0, xyzQty: 0, ioQty: 0,
+      rolling: { ...carryV2Ladder.rolling, samples: 0, sourceAt: null, book: null, sellXyz: null, buyXyz: null },
+    }, now),
+  };
+  await refresh.click();
+  await ladder.getByText('已停新 · 手动停新', { exact: true }).waitFor();
+  await ladder.getByText('因停新暂未订阅双腿报价 · 0 组', { exact: true }).waitFor();
+  assert.equal(await ladder.getByText(/等待双腿报价|待接入/).count(), 0);
+
+  // 2) halted + uncertain 且 0 档：触发 LADDER_UNCERTAIN_REASONS 未核实保护，不显示 0 / 5 档
+  view = {
+    now, state: 'ok', snapshot,
+    ladder: ladderView({
+      ...carryV2Ladder,
+      state: 'halted', reason: 'uncertain', side: null, layers: 0, xyzQty: 0, ioQty: 0,
+      rolling: { ...carryV2Ladder.rolling, samples: 0, sourceAt: null, book: null, sellXyz: null, buyXyz: null },
+    }, now),
+  };
+  await refresh.click();
+  await ladder.getByText('待核实', { exact: true }).waitFor();
+  await ladder.getByText(/排查指引（uncertain）/).waitFor();
+  assert.equal(await ladder.getByText(/0 \/ 5 档/).count(), 0);
+
+  // 3) halted + partial 有非零档位时标注回传档数并附带排查指引
+  view = {
+    now, state: 'ok', snapshot,
+    ladder: ladderView({ ...carryV2Ladder, state: 'halted', reason: 'partial', side: 'sellXyz', layers: 2 }, now),
+  };
+  await refresh.click();
+  await ladder.getByText('待核实（回传 空 XYZ / 多 IO · 2 / 5 档）', { exact: true }).waitFor();
+  await ladder.getByText(/排查指引（partial）/).waitFor();
+
+  // 4) attention + blocked 且 sourceAt === null
+  view = {
+    now, state: 'ok', snapshot,
+    ladder: ladderView({
+      ...carryV2Ladder,
+      state: 'attention', reason: 'blocked', side: null, layers: 0, xyzQty: 0, ioQty: 0,
+      rolling: { ...carryV2Ladder.rolling, samples: 0, sourceAt: null, book: null, sellXyz: null, buyXyz: null },
+    }, now),
+  };
+  await refresh.click();
+  await ladder.getByText('受异常状态阻塞，未启用盘口订阅 · 0 组', { exact: true }).waitFor();
+  await ladder.getByText(/排查指引（blocked）/).waitFor();
+
+  // 5) state === 'waiting' 下的 authorization 与 network 异常 reason 均有排查指引 Callout
+  for (const [reason, needle] of [['authorization', /排查指引（authorization）/], ['network', /排查指引（network）/]]) {
+    view = {
+      now, state: 'ok', snapshot,
+      ladder: ladderView({
+        ...carryV2Ladder,
+        state: 'waiting', reason, side: null, layers: 0, xyzQty: 0, ioQty: 0,
+        rolling: { ...carryV2Ladder.rolling, samples: 0, sourceAt: null, book: null, sellXyz: null, buyXyz: null },
+      }, now),
+    };
+    await refresh.click();
+    await ladder.getByText(needle).waitFor();
+    await ladder.getByText('受异常状态阻塞，未启用盘口订阅 · 0 组', { exact: true }).waitFor();
+  }
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+  assert.equal(await panel.locator('[style]').count(), 0);
+
+  // 6) DEX 未启用时访问 #/varlighter 不发轮询请求，引导前往 #/xyz-lab
+  await page.evaluate(() => { location.hash = '#/varlighter'; });
+  const vlPage = page.locator('[data-varlighter]');
+  await vlPage.getByText('DEX 价差服务未开启或已由外部原型接管').waitFor();
+  assert.equal(varlighterRequests, 0, 'DEX 未启用时不得轮询 /api/varlighter/*');
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+  await vlPage.getByRole('link', { name: /前往 XYZ–IO 迭代/ }).click();
+  await panel.waitFor();
+  assert.equal(await page.evaluate(() => location.hash), '#/xyz-lab');
 });

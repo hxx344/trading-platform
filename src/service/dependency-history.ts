@@ -85,10 +85,12 @@ const shown = (text: string) => clip(redactDiagnostic(text));
 const reason = (error: unknown) => (error instanceof Error ? redactDiagnostic(error.message) : String(error)).slice(0, 200);
 export const CURSOR = /^(\d{1,15})-([0-9a-f]{16})$/;
 
-export function openDependencyHistory({ file, now = Date.now, log = line => process.stderr.write(`${line}\n`), delivery }: {
+export function openDependencyHistory({ file, now = Date.now, log = line => process.stderr.write(`${line}\n`), delivery, unwatchedKeys }: {
   file: string; now?: () => number; log?: (line: string) => void;
   /** The outbox's delivery of queued posts by id (feishu.ts Notifier.delivery); an id it does not return is unknown. */
   delivery?: (ids: readonly number[]) => Map<number, Delivery>;
+  /** Dependency keys intentionally not watched by this process; open/restart episodes for them converge to 'forgotten'. */
+  unwatchedKeys?: readonly string[];
 }) {
   const db = new DatabaseSync(file);
   const runId = randomBytes(8).toString('hex');
@@ -115,6 +117,20 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
       db.prepare(`UPDATE dependency_events SET end_reason = 'restart',
           unknown_from = COALESCE((SELECT COALESCE(r.last_seen_at, r.started_at) FROM dependency_runs r WHERE r.run_id = dependency_events.run_id), last_at)
         WHERE end_reason IS NULL AND run_id != ?`).run(runId);
+      const cleanUnwatched = [...new Set((unwatchedKeys ?? []).filter(key => typeof key === 'string' && key.length > 0))];
+      if (cleanUnwatched.length) {
+        // Converge episodes of disabled/external dependencies without fabricating a recovery timestamp.
+        const placeholders = cleanUnwatched.map(() => '?').join(',');
+        db.prepare(`UPDATE dependency_events
+          SET end_reason = 'forgotten',
+              closed_at = COALESCE(closed_at, ?),
+              last_at = MAX(last_at, ?)
+          WHERE dep_key IN (${placeholders})
+            AND recovered_at IS NULL
+            AND healthy_seen_at IS NULL
+            AND continued_by IS NULL
+            AND (end_reason IS NULL OR end_reason = 'restart')`).run(startedAt, startedAt, ...cleanUnwatched);
+      }
       db.prepare('INSERT INTO dependency_runs(run_id, started_at) VALUES (?, ?)').run(runId, startedAt);
       db.exec('COMMIT');
     } catch (error) { db.exec('ROLLBACK'); throw error; }

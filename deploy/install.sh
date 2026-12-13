@@ -75,6 +75,7 @@ DEX_IPC_GROUP=trading-platform-dex-ipc
 DEX_SOCKET=/run/trading-platform-dex/dex.sock
 # The unit's StateDirectory; the installer creates it before the first copy (docs/dexspread.md 11.5).
 DEX_STATE=/var/lib/trading-platform-dex
+XYZ_LADDER_SERVICE=xyz-io-ladder.service
 NODE_VERSION=24.15.0
 KEEP_RELEASES=3
 HEALTH_WAIT_S=90
@@ -1232,7 +1233,7 @@ if ((!keep_unconfigured)) && { [[ ! -d "$STATE" ]] || ((external_legacy)); }; th
     cp "$UNIT_DIR/$MARKET.service" "$initial/market.service"
     cp "$APP_DIR/market.env" "$initial/market.env"
   fi
-  if [[ -n "$previous_dir" && -f "$previous_dir/.dex-sha256" && -f "$UNIT_DIR/$DEX.service" && -L "$APP_DIR/dex" ]]; then
+  if [[ -n "$previous_dir" && -f "$previous_dir/.dex-sha256" && -f "$UNIT_DIR/$DEX.service" && -L "$APP_DIR/dex" ]] && ! is_unit_masked "$DEX.service"; then
     readlink -f "$APP_DIR/dex" >"$initial/dex"
     cp "$UNIT_DIR/$DEX.service" "$initial/dex.service"
     cp "$APP_DIR/dex.env" "$initial/dex.env"
@@ -1314,13 +1315,87 @@ render_to() {
 }
 # Build both forward and rollback records against the configuration that will actually remain on disk. The fixed
 # code pins survive page releases; public listen settings and the expected runtime config must match the same files.
-prepare_record() {
-  local target=$1 pins=$2 out=$3 keys=$4 name existing unit dex_enabled=0
-  if ((configured)) && [[ -f "$target/.dex-sha256" ]]; then
-    dex_enabled=$(as_service "$NODE_BIN" -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).varLighter === false ? 0 : 1)' "$CONF_DIR/config.json") || return 1
+unit_full_name() {
+  case "$1" in *.*) printf '%s' "$1" ;; *) printf '%s.service' "$1" ;; esac
+}
+# Check /dev/null mask symlinks explicitly and avoid --quiet on systemctl is-enabled (which exits 1 for masked).
+is_unit_masked() {
+  local unit state
+  unit=$(unit_full_name "$1")
+  if [[ -L "$UNIT_DIR/$unit" && "$(readlink -- "$UNIT_DIR/$unit" 2>/dev/null || true)" == /dev/null ]]; then return 0; fi
+  [[ "$TEST_MODE" != 1 ]] || return 1
+  if [[ -L "/run/systemd/system/$unit" && "$(readlink -- "/run/systemd/system/$unit" 2>/dev/null || true)" == /dev/null ]]; then return 0; fi
+  state=$(systemctl show -p UnitFileState --value "$unit" 2>/dev/null || true)
+  [[ "$state" == masked || "$state" == masked-runtime ]] && return 0
+  state=$(systemctl is-enabled "$unit" 2>/dev/null || true)
+  [[ "$state" == masked || "$state" == masked-runtime ]]
+}
+xyz_ladder_taking_over() {
+  local load active
+  if [[ "$TEST_MODE" == 1 ]]; then [[ "${TP_TEST_XYZ_LADDER:-0}" == 1 ]]; return $?; fi
+  load=$(systemctl show -p LoadState --value "$XYZ_LADDER_SERVICE" 2>/dev/null || true)
+  [[ "$load" == loaded ]] || return 1
+  active=$(systemctl show -p ActiveState --value "$XYZ_LADDER_SERVICE" 2>/dev/null || true)
+  [[ "$active" == active || "$active" == activating || "$active" == reloading ]] && return 0
+  systemctl is-enabled --quiet "$XYZ_LADDER_SERVICE" 2>/dev/null
+}
+read_dex_config_setting() {
+  local has_cfg=$1
+  if ((!has_cfg)); then printf 'off\n'; return 0; fi
+  as_service "$NODE_BIN" -e '
+    const v = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).varLighter;
+    process.stdout.write(v === false ? "off" : v === "external" ? "external" : "on");
+  ' "$CONF_DIR/config.json"
+}
+resolve_dex_mode() { # target, config_present, pre-read setting -> prints none|masked|external|off|on
+  local target=$1 setting=${3:-}
+  if [[ ! -f "$target/.dex-sha256" ]]; then printf 'none\n'; return 0; fi
+  if is_unit_masked "$DEX.service"; then printf 'masked\n'; return 0; fi
+  if [[ -z "$setting" ]]; then setting=$(read_dex_config_setting "$2") || return 1; fi
+  if [[ "$setting" == external ]] || xyz_ladder_taking_over; then printf 'external\n'
+  elif [[ "$setting" == off ]]; then printf 'off\n'
+  else printf 'on\n'; fi
+}
+patch_executor_dex_unit() { # unit_file, inject_external (0|1)
+  local file=$1 inject=$2
+  awk -v inject="$inject" '
+    BEGIN { added = 0 }
+    /^ExecStart=/ { sub(/[[:space:]]+--dex-socket[[:space:]]+[^[:space:]]+/, "") }
+    { print }
+    inject == 1 && !added && /^\[Service\]$/ { print "Environment=TP_DEX_EXTERNAL=1"; added = 1 }
+  ' "$file" >"$file.next" && mv -Tf -- "$file.next" "$file"
+}
+stop_dex_standby() { # ensures DEX is inactive with MainPID=0; echoes stopped|unchanged
+  local state pid stopped=0
+  state=$(systemctl show -p ActiveState --value "$DEX" 2>/dev/null || true)
+  pid=$(systemctl show -p MainPID --value "$DEX" 2>/dev/null || true)
+  if [[ "$state" == inactive && "$pid" == 0 ]]; then printf 'unchanged\n'; return 0; fi
+  steady systemctl stop "$DEX" || return 1
+  stopped=1
+  state=$(systemctl show -p ActiveState --value "$DEX" 2>/dev/null || true)
+  if [[ "$state" == failed ]]; then
+    steady systemctl reset-failed "$DEX" 2>/dev/null || true
+    state=$(systemctl show -p ActiveState --value "$DEX" 2>/dev/null || true)
   fi
+  pid=$(systemctl show -p MainPID --value "$DEX" 2>/dev/null || true)
+  if [[ "$state" == inactive && "$pid" == 0 ]]; then
+    if ((stopped)); then printf 'stopped\n'; else printf 'unchanged\n'; fi
+    return 0
+  fi
+  log "未能确认 $DEX 已停止（ActiveState=${state:-未知}，MainPID=${pid:-未知}），外部原型接管已中止。"
+  return 1
+}
+prepare_record() {
+  local target=$1 pins=$2 out=$3 keys=$4 name existing unit dex_setting='' dex_mode inject_external=0
+  dex_setting=$(read_dex_config_setting "$configured") || return 1
+  dex_mode=$(resolve_dex_mode "$target" "$configured" "$dex_setting") || return 1
+  printf '%s\n' "$dex_mode" >"$out/dex-mode" || return 1
   printf '%s\n' "$target" >"$out/current" || return 1
   render_to "$target/deploy/trading-platform.service" "$out/executor.service" || return 1
+  if [[ "$dex_mode" == external || "$dex_mode" == masked || "$dex_mode" == off ]]; then
+    if [[ "$dex_mode" == external || ( "$dex_mode" == masked && "$dex_setting" != off ) ]]; then inject_external=1; fi
+    patch_executor_dex_unit "$out/executor.service" "$inject_external" || return 1
+  fi
   if [[ -f $password_launcher ]]; then
     guard_password_unit "$out/executor.service" "$out/executor.service.next" &&
       mv -Tf -- "$out/executor.service.next" "$out/executor.service" || return 1
@@ -1328,7 +1403,7 @@ prepare_record() {
   if [[ -f "$target/.control-sha256" ]]; then
     for name in executor control market dex; do
       [[ -f "$target/.$name-sha256" ]] || continue
-      [[ "$name" != dex ]] || ((dex_enabled)) || continue
+      [[ "$name" != dex || "$dex_mode" == on || "$dex_mode" == external ]] || continue
       existing=$(read_value "$pins/$name")
       if [[ -n "$existing" && -d "$existing" ]] && cmp -s "$target/.$name-sha256" "$existing/.$name-sha256"; then
         printf '%s\n' "$existing" >"$out/$name" || return 1
@@ -1405,7 +1480,11 @@ apply_dex_keys() {
 }
 helper_changed=0
 arm_path() { # unit, description
-  local unit=$1 what=$2
+  local unit=$1 what=$2 service_unit=${1%.path}.service
+  if is_unit_masked "$unit" || is_unit_masked "$service_unit"; then
+    skipped+=("$what（单元已屏蔽，跳过启用）")
+    return 1
+  fi
   [[ -f "$UNIT_DIR/$unit" ]] || return 1
   if ! systemctl is-enabled --quiet "$unit"; then
     if systemctl enable --quiet "$unit"; then changes+=("$what"); else log "无法设置 $unit 开机自启，${what}暂不可用"; return 1; fi
@@ -1629,19 +1708,29 @@ handoff_var_cooldown() { # target executor, target market, previous market, whet
   var_cooldown_io "$SERVICE_USER" "$mode" "$DATA_DIR" "$retry_at"
 }
 enable_service() {
+  if is_unit_masked "$1"; then
+    log "服务单元 $1 已被屏蔽（mask），无法自启（如需恢复请先 systemctl unmask $1）"
+    return 1
+  fi
   systemctl is-enabled --quiet "$1" || { steady systemctl enable --quiet "$1" && changes+=("$1 开机自启"); }
 }
 # ---- 6. 激活（回退走同一条路径） ------------------------------------------------------
 # Compare component keys separately. An independent market or control update must keep a healthy executor running. Unit/filesystem drift
 # and a process running an unexpected release are also repaired, e.g. after a power cut between switching and starting.
 activate() {
-  local to=$1 from=$2 target exe ctl market dex live changes_unit=0 moving=0 change_ex=0 change_ctl=0 change_market=0 change_dex=0
-  local action_ex='' action_ctl='' action_market='' action_dex='' unit name probe_status dex_from
+  local to=$1 from=$2 target exe ctl market dex dex_mode live changes_unit=0 moving=0 change_ex=0 change_ctl=0 change_market=0 change_dex=0
+  local action_ex='' action_ctl='' action_market='' action_dex='' unit name probe_status dex_from dex_pre_stop='' dex_stop='' dex_disabled=0
   target=$(read_value "$to/current")
   exe=$(read_value "$to/executor")
   ctl=$(read_value "$to/control")
   market=$(read_value "$to/market")
   dex=$(read_value "$to/dex")
+  dex_mode=$(read_value "$to/dex-mode")
+  if [[ -z "$dex_mode" ]]; then
+    if [[ -n "$dex" ]]; then dex_mode=on
+    elif is_unit_masked "$DEX.service"; then dex_mode=masked
+    else dex_mode=off; fi
+  fi
   live=$(readlink "$APP_DIR/current" 2>/dev/null || true)
   [[ "$live" == "$target" ]] || moving=1
   cmp -s "$to/executor-key" "$from/executor-key" || change_ex=1
@@ -1679,15 +1768,32 @@ activate() {
     rm -f "$UNIT_DIR/$MARKET.service" "$APP_DIR/market" "$APP_DIR/market.env" "$APP_DIR/.restarting-market" || return 1
     changes_unit=1
   fi
-  if [[ -n "$dex" ]]; then
+  if [[ "$dex_mode" == on ]]; then
     cmp -s "$to/dex-key" "$from/dex-key" || change_dex=1
     [[ ! -e "$APP_DIR/.restarting-dex" ]] || change_dex=1
     if ! cmp -s "$to/dex.service" "$UNIT_DIR/$DEX.service"; then changes_unit=1; change_dex=1; fi
     cmp -s "$to/dex.env" "$APP_DIR/dex.env" || change_dex=1
+  elif [[ "$dex_mode" == external ]]; then
+    if ! cmp -s "$to/dex.service" "$UNIT_DIR/$DEX.service"; then changes_unit=1; fi
+    if [[ "$TEST_MODE" != 1 ]]; then
+      dex_pre_stop=$(stop_dex_standby) || return 1
+    fi
+  elif [[ "$dex_mode" == masked ]]; then
+    if [[ "$TEST_MODE" != 1 ]]; then
+      dex_pre_stop=$(stop_dex_standby) || return 1
+    fi
+    if [[ -L "$APP_DIR/dex" || -f "$APP_DIR/dex.env" || -e "$APP_DIR/.restarting-dex" || -e "$APP_DIR/.dex-loaded-generation" ]]; then
+      rm -f "$APP_DIR/dex" "$APP_DIR/dex.env" "$APP_DIR/.restarting-dex" "$APP_DIR/.dex-loaded-generation" || return 1
+      changes_unit=1
+    fi
   elif [[ -f "$UNIT_DIR/$DEX.service" || -L "$APP_DIR/dex" || "$(read_value "$DEX_DB_MARK")" == dex ]]; then
     # Module off or a release without the component: hand the database back before an older executor can open it.
     if [[ "$TEST_MODE" != 1 ]]; then
-      if [[ -f "$UNIT_DIR/$DEX.service" ]]; then steady systemctl disable --now --quiet "$DEX" || return 1; fi
+      if [[ -f "$UNIT_DIR/$DEX.service" ]] && ! is_unit_masked "$DEX.service"; then
+        steady systemctl disable --now --quiet "$DEX" || return 1
+      elif is_unit_masked "$DEX.service"; then
+        stop_dex_standby >/dev/null || return 1
+      fi
       if [[ "$(read_value "$DEX_DB_MARK")" == dex ]]; then
         # move-db.ts is not part of the DEX fingerprint, so a pinned DEX release may carry an older copy: prefer the target's.
         if [[ -f "$target/src/dex/move-db.ts" ]]; then dex_from=$target; else dex_from=$(readlink -f "$APP_DIR/dex" 2>/dev/null || true); fi
@@ -1696,7 +1802,8 @@ activate() {
         changes+=('DEX 价差库已交回执行服务')
       fi
     fi
-    rm -f "$UNIT_DIR/$DEX.service" "$APP_DIR/dex" "$APP_DIR/dex.env" "$APP_DIR/.restarting-dex" "$APP_DIR/.dex-loaded-generation" || return 1
+    if ! is_unit_masked "$DEX.service"; then rm -f "$UNIT_DIR/$DEX.service" || return 1; fi
+    rm -f "$APP_DIR/dex" "$APP_DIR/dex.env" "$APP_DIR/.restarting-dex" "$APP_DIR/.dex-loaded-generation" || return 1
     changes_unit=1
   fi
   # Persist a requested restart before changing its files. This covers interruption during rollback even when
@@ -1705,13 +1812,17 @@ activate() {
     if ((change_ex)); then : >"$APP_DIR/.restarting-executor" || return 1; fi
     if [[ -n "$ctl" ]] && ((change_ctl)); then : >"$APP_DIR/.restarting-control" || return 1; fi
     if [[ -n "$market" ]] && ((change_market)); then : >"$APP_DIR/.restarting-market" || return 1; fi
-    if [[ -n "$dex" ]] && ((change_dex)); then : >"$APP_DIR/.restarting-dex" || return 1; fi
+    if [[ "$dex_mode" == on ]] && ((change_dex)); then : >"$APP_DIR/.restarting-dex" || return 1; fi
   fi
   put_file "$to/executor.service" "$UNIT_FILE" 644 || return 1
   put_file "$to/control-proxy.env" "$APP_DIR/helper-proxy.env" 600 || return 1
   helper_changed=0
   for unit in "${HELPER_UNITS[@]}"; do
     [[ -f "$to/$unit" ]] || continue
+    if is_unit_masked "$unit"; then
+      skipped+=("屏蔽单元 $unit")
+      continue
+    fi
     if ! cmp -s "$to/$unit" "$UNIT_DIR/$unit"; then
       put_file "$to/$unit" "$UNIT_DIR/$unit" 644 || return 1
       helper_changed=1
@@ -1726,7 +1837,7 @@ activate() {
     put_file "$to/market.service" "$UNIT_DIR/$MARKET.service" 644 && put_file "$to/market.env" "$APP_DIR/market.env" 600 &&
       switch_link "$market" "$APP_DIR/market" || return 1
   fi
-  if [[ -n "$dex" ]]; then
+  if [[ "$dex_mode" == on || "$dex_mode" == external ]]; then
     put_file "$to/dex.service" "$UNIT_DIR/$DEX.service" 644 && put_file "$to/dex.env" "$APP_DIR/dex.env" 600 &&
       switch_link "$dex" "$APP_DIR/dex" || return 1
   fi
@@ -1740,6 +1851,7 @@ activate() {
   fi
   if ((!changes_unit && !helper_changed)); then
     for unit in "$SERVICE" "$CONTROL" "$MARKET" "$DEX" "${HELPER_UNITS[@]}"; do
+      ! is_unit_masked "$unit" || continue
       [[ $(systemctl show -p NeedDaemonReload --value "$unit" 2>/dev/null) != yes ]] || { changes_unit=1; break; }
     done
   fi
@@ -1802,7 +1914,7 @@ activate() {
   else skipped+=('执行服务（继续运行）'); fi
   # After the executor: a running pre-split executor writes varlighter.sqlite itself, the new one only forwards. Taking the
   # database over stops DEX first; a DEX failure rolls the whole deployment back like a market failure.
-  if [[ -n "$dex" ]]; then
+  if [[ "$dex_mode" == on ]]; then
     enable_service "$DEX" || return 1
     if [[ "$(read_value "$DEX_DB_MARK")" != dex ]]; then
       as_root_dir "$DEX_STATE" 700 "$DEX_USER" "$DEX_USER" || return 1
@@ -1818,6 +1930,26 @@ activate() {
       rm -f "$APP_DIR/.restarting-dex" || return 1
       changes+=("DEX 价差服务已$([[ $action_dex == start ]] && echo 启动 || echo 重启)")
     else skipped+=('DEX 价差服务（运行正常）'); fi
+  elif [[ "$dex_mode" == external ]]; then
+    if systemctl is-enabled --quiet "$DEX" 2>/dev/null; then
+      steady systemctl disable --quiet "$DEX" || return 1
+      dex_disabled=1
+    fi
+    dex_stop=$(stop_dex_standby) || return 1
+    rm -f "$APP_DIR/.restarting-dex" || return 1
+    if ((dex_disabled)) || [[ "$dex_pre_stop" == stopped || "$dex_stop" == stopped ]]; then
+      changes+=('DEX 价差服务已切入外部原型接管待机')
+    else
+      skipped+=('DEX 价差服务（外部原型接管，保持待机）')
+    fi
+  elif [[ "$dex_mode" == masked ]]; then
+    dex_stop=$(stop_dex_standby) || return 1
+    rm -f "$APP_DIR/.restarting-dex" || return 1
+    if xyz_ladder_taking_over; then
+      skipped+=("DEX 价差服务（已屏蔽，保留 mask；如需兼容旧版原型可先 systemctl unmask $DEX）")
+    else
+      skipped+=('DEX 价差服务（已屏蔽，保留 mask）')
+    fi
   fi
   if [[ -n "$ctl" ]]; then
     # Even an unchanged, apparently active unit can have stopped answering. Repair the browser process alone.
@@ -1928,6 +2060,13 @@ reconcile_crowdsec() {
   [[ "$TEST_MODE" != 1 ]] || return 0
   local target=$1 observer="$SERVICE-crowdsec" unit modified=0 fragment snapshot="$observer_dir/stats.json"
   if ((observer_overlap)); then skipped+=('拦截统计（目录已由其他组件使用）'); return 0; fi
+  for unit in "$observer.service" "$observer.timer"; do
+    if is_unit_masked "$unit"; then
+      if systemctl is-active --quiet "$unit" 2>/dev/null; then steady systemctl stop "$unit" || true; fi
+      skipped+=("拦截统计（$unit 已被屏蔽，保留 mask）")
+      return 0
+    fi
+  done
   if [[ ! -e "$UNIT_DIR/$observer.timer" && ! -e "$UNIT_DIR/$observer.service" &&
         ( ! -f /var/lib/crowdsec/data/crowdsec.db || ! -f "$target/src/service/crowdsec-collector.ts" ) ]]; then
     skipped+=('拦截统计（未检测到默认库或版本不支持）')
@@ -2023,10 +2162,10 @@ else
     fail "新版本 $new_version 启动失败，已尝试切回 $previous_version，但服务仍未正常运行；请按日志处理后重新执行本脚本"
   fi
   if [[ "$TEST_MODE" != 1 ]]; then
-    [[ ! -f "$UNIT_DIR/$CONTROL.service" ]] || steady systemctl disable --now --quiet "$CONTROL" || true
-    [[ ! -f "$UNIT_DIR/$MARKET.service" ]] || steady systemctl disable --now --quiet "$MARKET" || true
-    [[ ! -f "$UNIT_DIR/$DEX.service" ]] || steady systemctl disable --now --quiet "$DEX" || true
-    steady systemctl disable --now --quiet "$SERVICE" || true
+    [[ ! -f "$UNIT_DIR/$CONTROL.service" ]] || is_unit_masked "$CONTROL.service" || steady systemctl disable --now --quiet "$CONTROL" || true
+    [[ ! -f "$UNIT_DIR/$MARKET.service" ]] || is_unit_masked "$MARKET.service" || steady systemctl disable --now --quiet "$MARKET" || true
+    [[ ! -f "$UNIT_DIR/$DEX.service" ]] || is_unit_masked "$DEX.service" || steady systemctl disable --now --quiet "$DEX" || true
+    is_unit_masked "$SERVICE.service" || steady systemctl disable --now --quiet "$SERVICE" || true
   fi
   fail '服务启动失败，尚无可运行的上一版；请按上面的日志检查配置后重新执行本脚本'
 fi
@@ -2038,7 +2177,7 @@ if ((interrupted)); then log '已收到停止信号；服务已正常运行，�
 
 # The workbench's sender on this machine, when it pushes to the same receiver: the receiver takes the newest beat, so the
 # two would alternate with different answers. Only its timer is switched off; its files stay.
-if ((watch_change && !watch_off && configured)) && [[ "$TEST_MODE" != 1 && -f "$WATCH_SENDER" ]] && systemctl is-enabled --quiet main-watch-sender.timer 2>/dev/null; then
+if ((watch_change && !watch_off && configured)) && [[ "$TEST_MODE" != 1 && -f "$WATCH_SENDER" ]] && ! is_unit_masked main-watch-sender.timer && systemctl is-enabled --quiet main-watch-sender.timer 2>/dev/null; then
   pushed_to=$("$NODE_BIN" -e 'try { const w = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).watch; if (w && typeof w.url === "string") process.stdout.write(w.url); } catch {}' "$CONF_DIR/config.json")
   sender_to=$(sed -n 's/^[[:space:]]*HEARTBEAT_URL[[:space:]]*=[[:space:]]*//p' "$WATCH_SENDER" | tail -n 1 | tr -d "\"' ")
   if [[ -n "$pushed_to" && "$pushed_to" == "$sender_to" ]]; then

@@ -42,22 +42,36 @@ const READ_TIMEOUT_MS = 15_000;
 const TAB_LABELS = Object.fromEntries(VARLIGHTER_TABS.map(item => [item.id, item.label])) as Record<VarLighterTab, string>;
 
 /** 同一路径的订阅共用一次读取，各页签用同样的选项。 */
-export function useVarLighterState(onExpired: () => void, intervalMs = STATE_REFRESH_MS) {
-  return useLiveResource<StateView>(STATE_PATH, { intervalMs, timeoutMs: READ_TIMEOUT_MS, parse: parseState, onExpired });
+export function useVarLighterState(onExpired: () => void, intervalMs = STATE_REFRESH_MS, enabled = true) {
+  return useLiveResource<StateView>(STATE_PATH, { intervalMs, timeoutMs: READ_TIMEOUT_MS, parse: parseState, enabled, onExpired });
 }
 
-export function VarLighterPage({ tab, onExpired }: { tab: VarLighterTab; onExpired: () => void }) {
+export function VarLighterPage({ tab, enabled = null, onExpired }: { tab: VarLighterTab; enabled?: boolean | null; onExpired: () => void }) {
   const independent = INDEPENDENT_TABS.has(tab);
-  const live = useVarLighterState(onExpired, independent ? STATE_BACKGROUND_REFRESH_MS : STATE_REFRESH_MS);
+  const active = enabled !== false;
+  const live = useVarLighterState(onExpired, independent ? STATE_BACKGROUND_REFRESH_MS : STATE_REFRESH_MS, active);
   const { data, error, status, receivedAt } = live;
   const failure = readFailure(live);
 
   // 懒加载的页签在首屏 /state 返回前预取 JS 分块，避免串行瀑布。
   useEffect(() => {
-    if (data) return;
+    if (!active || data) return;
     if (tab === 'ready') void loadLive().catch(() => {});
     else if (tab === 'settings') void loadReady().catch(() => {});
-  }, [tab, data]);
+  }, [tab, data, active]);
+
+  if (enabled === false) {
+    return <div className="vl-page" data-varlighter>
+      <header className="wb-heading"><div><h1>DEX 价差</h1></div></header>
+      <StatePanel
+        kind="empty"
+        title="DEX 价差服务未开启或已由外部原型接管"
+        detail="当前已停用内建 DEX 价差服务（或已切换为外部原型机 xyz-io-ladder.service 待机接管）。如需查看独立原型机实时采集、研究与实盘状态，请前往「XYZ–IO 迭代」。"
+      >
+        <a className="button" href="#/xyz-lab">前往 XYZ–IO 迭代（#/xyz-lab）</a>
+      </StatePanel>
+    </div>;
+  }
 
   const lazyTab = (node: ReactNode) => (
     <LazyBoundary key={tab} what={TAB_LABELS[tab]} className="notice">

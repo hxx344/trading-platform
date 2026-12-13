@@ -1,5 +1,43 @@
 import http, { type IncomingMessage } from 'node:http';
 import { exactSecretKeys, integer, isObject, oneOf } from '../contracts.ts';
+import { redactDiagnostic } from '../redact-diagnostic.ts';
+
+class DiagnosticValidationError extends Error {
+  readonly path: string;
+  readonly reason: string;
+  constructor(path: string, reason: string) {
+    super(reason);
+    this.path = path;
+    this.reason = reason;
+  }
+}
+
+function checkField<T>(path: string, fn: () => T): T {
+  try {
+    return fn();
+  } catch (error) {
+    if (error instanceof DiagnosticValidationError) {
+      throw new DiagnosticValidationError(error.path ? `${path}.${error.path}` : path, error.reason);
+    }
+    const reason = sanitizeValidationError(error);
+    throw new DiagnosticValidationError(path, reason);
+  }
+}
+
+function sanitizeValidationError(error: unknown): string {
+  if (error instanceof DiagnosticValidationError) return error.reason;
+  if (error instanceof SyntaxError) return 'JSON 解析失败';
+  if (!(error instanceof Error)) return '格式或内容无效';
+  const msg = redactDiagnostic(error.message).replace(/\s+/g, ' ').trim();
+  return msg ? msg.slice(0, 120) : '格式或内容无效';
+}
+
+function formatValidationIssue(error: unknown): string {
+  if (error instanceof DiagnosticValidationError) {
+    return error.path ? `${error.path}: ${error.reason}` : error.reason;
+  }
+  return sanitizeValidationError(error);
+}
 
 // 展示协议 v1。平台和九文件原型各自校验，不交叉加载对方的运行代码。
 export type PairResult = {
@@ -214,41 +252,45 @@ function verifyResearchChange(next: LabResearch, previous: LabResearch, trial: L
 }
 
 export function snapshotView(input: unknown, now: number, previous: LabSnapshot | null = null,
-  verifiedResearch = previous?.research, lastTrial = verifiedResearch?.trial): XyzLabView {
+  verifiedResearch = previous?.research, lastTrial = verifiedResearch?.trial, onResearchError?: (detail: string) => void): XyzLabView {
   const row = exactSecretKeys(input, ['schema', 'version', 'startedAt', 'segments', 'bytes', 'lastSealMs', 'stream', 'iteration'], ['research']);
-  const version = count(row.version, 1), startedAt = count(row.startedAt, 1);
-  if (row.schema !== 1 || startedAt > now) throw Error('摘要无效');
-  const stream = row.stream === null ? null : readStream(row.stream, startedAt, now);
-  const iteration = row.iteration === null ? null : readIteration(row.iteration, now);
+  const version = checkField('version', () => count(row.version, 1));
+  const startedAt = checkField('startedAt', () => count(row.startedAt, 1));
+  if (row.schema !== 1 || startedAt > now) throw new DiagnosticValidationError('schema/startedAt', '摘要无效');
+  const stream = row.stream === null ? null : checkField('stream', () => readStream(row.stream, startedAt, now));
+  const iteration = row.iteration === null ? null : checkField('iteration', () => readIteration(row.iteration, now));
   // 同一进程中两路水位各自前进。重启后首个采集窗口尚未生成，历史研究可能早于此次启动。
   if (previous && startedAt <= previous.startedAt) {
     // 时钟回拨期间重启，等待完整的统计窗口追过上一份摘要，再按原有规则核对研究记录。
     if (startedAt < previous.startedAt && (!stream || stream.from < Math.max(previous.startedAt, previous.stream?.to ?? 0,
-      previous.iteration?.at ?? 0))) throw Error('重启时间倒退');
+      previous.iteration?.at ?? 0))) throw new DiagnosticValidationError('startedAt', '重启时间倒退');
     if ((startedAt === previous.startedAt && version !== previous.version) ||
         (previous.stream && (!stream || stream.from < previous.stream.from || stream.to < previous.stream.to)) ||
         (previous.iteration && (!iteration || iteration.revision < previous.iteration.revision ||
           iteration.at < previous.iteration.at || iteration.published < previous.iteration.published ||
           (iteration.revision === previous.iteration.revision && JSON.stringify(iteration) !== JSON.stringify(previous.iteration))))) {
-      throw Error('摘要倒退');
+      throw new DiagnosticValidationError('progress', '摘要倒退');
     }
   }
   const state = now - (stream?.to ?? startedAt) > 45_000 ? 'stale' : !stream ? 'waiting'
     : !stream.pairs.some(p => p.xyz || p.io) ? 'quiet' : !stream.pairs.some(p => p.samples) ? 'unpaired' : 'ok';
   const snapshot: LabSnapshot = {
-    schema: 1, version, startedAt, segments: count(row.segments), bytes: count(row.bytes),
-    lastSealMs: row.lastSealMs === null ? null : metric(row.lastSealMs), stream, iteration,
+    schema: 1, version, startedAt, segments: checkField('segments', () => count(row.segments)),
+    bytes: checkField('bytes', () => count(row.bytes)),
+    lastSealMs: row.lastSealMs === null ? null : checkField('lastSealMs', () => metric(row.lastSealMs)),
+    stream, iteration,
   };
   // 旧版省略扩展。新原型尚未回传或扩展无效时，仅撤下本次研究展示，独立采集与验证仍可读取。
   if (Object.hasOwn(row, 'research')) {
     try {
-      const next = row.research === null ? null : readResearch(row.research, now, iteration);
-      if (next?.rows.some(r => r.version > Math.max(version, iteration?.published ?? 0))) throw Error('未知的采集版本');
+      const next = row.research === null ? null : checkField('research', () => readResearch(row.research, now, iteration));
+      if (next?.rows.some(r => r.version > Math.max(version, iteration?.published ?? 0))) throw new DiagnosticValidationError('research.rows', '未知的采集版本');
       if (next && verifiedResearch && previous && startedAt <= previous.startedAt) {
-        verifyResearchChange(next, verifiedResearch, lastTrial ?? null);
+        checkField('research', () => verifyResearchChange(next, verifiedResearch, lastTrial ?? null));
       }
       snapshot.research = next;
-    } catch {
+    } catch (error) {
+      try { onResearchError?.(formatValidationIssue(error)); } catch { /* ignore log failure */ }
       snapshot.research = null;
     }
   }
@@ -318,12 +360,14 @@ function readLadderRolling(value: unknown, now: number): LabLadderRolling {
     if (Object.hasOwn(w, 'cbUntil')) rolling.cbUntil = ladderTime(w.cbUntil, now + DAY);
     if (Object.hasOwn(w, 'liqDistPct')) rolling.liqDistPct = bounded(w.liqDistPct, 0, 1000);
     if (Object.hasOwn(w, 'prepMs')) {
-      if (w.prepMs === null) {
-        rolling.prepMs = null;
-      } else {
-        const p = exactSecretKeys(w.prepMs, ['last', 'p50']);
-        rolling.prepMs = { last: bounded(p.last, 0, 600_000), p50: bounded(p.p50, 0, 600_000) };
-      }
+      checkField('prepMs', () => {
+        if (w.prepMs === null) {
+          rolling.prepMs = null;
+        } else {
+          const p = exactSecretKeys(w.prepMs, ['last', 'p50']);
+          rolling.prepMs = { last: checkField('last', () => bounded(p.last, 0, 600_000)), p50: checkField('p50', () => bounded(p.p50, 0, 600_000)) };
+        }
+      });
     }
   }
   return rolling;
@@ -333,35 +377,37 @@ function readLadderRolling(value: unknown, now: number): LabLadderRolling {
 export function ladderView(input: unknown, now: number): LabLadderView {
   const row = exactSecretKeys(input, LADDER_REQUIRED, ['rolling']);
   const hasRolling = Object.hasOwn(row, 'rolling');
-  const rolling = hasRolling ? readLadderRolling(row.rolling, now) : undefined;
+  const rolling = hasRolling ? checkField('rolling', () => readLadderRolling(row.rolling, now)) : undefined;
   const isCarryV2 = rolling?.policy === 'carry-v2';
-  if (row.schema !== 1 || row.receivedUsdc !== null) throw Error('执行器摘要无效');
-  const at = integer(row.at, 1, now, '执行器回报时间');
-  const symbol = isCarryV2 ? oneOf(row.symbol, LADDER_SYMBOLS, '执行器标的') : oneOf(row.symbol, ['NVDA'] as const, '执行器标的');
-  const state = oneOf(row.state, LADDER_STATES, '执行器状态');
-  const reason = oneOf(row.reason, isCarryV2 ? LADDER_V2_REASONS : LADDER_BASE_REASONS, '执行器原因');
-  const checkedAt = ladderTime(row.checkedAt, now);
-  const side = row.side === null ? null : oneOf(row.side, ['sellXyz', 'buyXyz'] as const, '持仓方向');
-  const layers = row.layers === null ? null : integer(row.layers, 0, isCarryV2 ? 5 : 3, '持仓档数');
+  if (row.schema !== 1 || row.receivedUsdc !== null) throw new DiagnosticValidationError('schema/receivedUsdc', '执行器摘要无效');
+  const at = checkField('at', () => integer(row.at, 1, now, '执行器回报时间'));
+  const symbol = checkField('symbol', () => isCarryV2 ? oneOf(row.symbol, LADDER_SYMBOLS, '执行器标的') : oneOf(row.symbol, ['NVDA'] as const, '执行器标的'));
+  const state = checkField('state', () => oneOf(row.state, LADDER_STATES, '执行器状态'));
+  const reason = checkField('reason', () => oneOf(row.reason, isCarryV2 ? LADDER_V2_REASONS : LADDER_BASE_REASONS, '执行器原因'));
+  const checkedAt = checkField('checkedAt', () => ladderTime(row.checkedAt, now));
+  const side = row.side === null ? null : checkField('side', () => oneOf(row.side, ['sellXyz', 'buyXyz'] as const, '持仓方向'));
+  const layers = row.layers === null ? null : checkField('layers', () => integer(row.layers, 0, isCarryV2 ? 5 : 3, '持仓档数'));
   let bands: LabLadderBands | null = null;
   if (row.bands !== null) {
-    const b = exactSecretKeys(row.bands, ['open', 'close']);
-    const open = isCarryV2 ? readV2Band(b.open) : readLegacyBand(b.open, hasRolling ? 1 : 3);
-    const close = isCarryV2 ? readV2Band(b.close) : readLegacyBand(b.close, hasRolling ? 1 : 3);
-    if (open.length !== close.length || (!isCarryV2 && close.at(-1)! >= open[0]!)) throw Error('执行器档位无效');
-    bands = { open, close };
+    bands = checkField('bands', () => {
+      const b = exactSecretKeys(row.bands, ['open', 'close']);
+      const open = isCarryV2 ? readV2Band(b.open) : readLegacyBand(b.open, hasRolling ? 1 : 3);
+      const close = isCarryV2 ? readV2Band(b.close) : readLegacyBand(b.close, hasRolling ? 1 : 3);
+      if (open.length !== close.length || (!isCarryV2 && close.at(-1)! >= open[0]!)) throw Error('执行器档位无效');
+      return { open, close };
+    });
   }
-  const amount = (value: unknown) => bounded(value, -1e7, 1e7);
+  const amount = (field: string, value: unknown) => checkField(field, () => bounded(value, -1e7, 1e7));
   const snapshot: LabLadderSnapshot = {
     schema: 1, at, symbol, state, reason, checkedAt,
     ...(rolling ? { rolling } : {}),
-    side, layers, bands, cycles: integer(row.cycles, 0, 1e7, '完成往返'),
-    xyzQty: amount(row.xyzQty), ioQty: amount(row.ioQty),
-    cashUsdc: amount(row.cashUsdc), feeUsdc: amount(row.feeUsdc), fundingUsdc: amount(row.fundingUsdc),
-    expectedRebateUsdc: amount(row.expectedRebateUsdc), selfUsdc: amount(row.selfUsdc), referralUsdc: amount(row.referralUsdc),
+    side, layers, bands, cycles: checkField('cycles', () => integer(row.cycles, 0, 1e7, '完成往返')),
+    xyzQty: amount('xyzQty', row.xyzQty), ioQty: amount('ioQty', row.ioQty),
+    cashUsdc: amount('cashUsdc', row.cashUsdc), feeUsdc: amount('feeUsdc', row.feeUsdc), fundingUsdc: amount('fundingUsdc', row.fundingUsdc),
+    expectedRebateUsdc: amount('expectedRebateUsdc', row.expectedRebateUsdc), selfUsdc: amount('selfUsdc', row.selfUsdc), referralUsdc: amount('referralUsdc', row.referralUsdc),
     receivedUsdc: null,
-    lastAction: row.lastAction === null ? null : oneOf(row.lastAction, ['open', 'close', 'reduce'] as const, '最近动作'),
-    lastAt: ladderTime(row.lastAt, now),
+    lastAction: row.lastAction === null ? null : checkField('lastAction', () => oneOf(row.lastAction, ['open', 'close', 'reduce'] as const, '最近动作')),
+    lastAt: checkField('lastAt', () => ladderTime(row.lastAt, now)),
   };
   return { state: now - at > LADDER_STALE_MS ? 'stale' : 'ok', snapshot };
 }
@@ -406,19 +452,47 @@ async function readLoopbackJson(port: number, path: string, headers: Record<stri
   }
 }
 
-export function createXyzLabReader(): () => Promise<XyzLabView> {
+const LOG_THROTTLE_MS = 5 * 60_000;
+
+export function createXyzLabReader(options?: {
+  log?: (line: string) => void;
+  now?: () => number;
+  readJson?: (port: number, path: string, headers: Record<string, string>, limit: number) => Promise<unknown>;
+}): () => Promise<XyzLabView> {
+  const log = options?.log ?? (line => process.stderr.write(`${line}\n`));
+  const clock = options?.now ?? Date.now;
+  const fetchJson = options?.readJson ?? readLoopbackJson;
   let previous: LabSnapshot | null = null;
   // 无效或缺失的扩展不能降低同一次运行中已核实的研究水位，也不能继续当作有效内容展示。
   let verifiedResearch: LabResearch | null = null;
   let lastTrial: LabResearch['trial'] = null;
   let previousLadder: LabLadderSnapshot | null = null;
   let pending: Promise<XyzLabView> | undefined;
+  const loggedAt = new Map<string, number>();
+
+  function logValidation(endpoint: string, error: unknown, now: number): void {
+    try {
+      const detail = formatValidationIssue(error);
+      const key = `${endpoint}:${detail}`;
+      const prevAt = loggedAt.get(key);
+      if (prevAt !== undefined && now - prevAt < LOG_THROTTLE_MS) return;
+      if (loggedAt.size >= 64) {
+        const oldest = loggedAt.keys().next().value;
+        if (oldest !== undefined) loggedAt.delete(oldest);
+      }
+      loggedAt.set(key, now);
+      log(`[xyz-lab] ${endpoint} 校验失败（已脱敏）：${detail}`);
+    } catch {
+      // 日志异常不得影响 /api/xyz-lab 返回
+    }
+  }
+
   async function load(): Promise<XyzLabView> {
     const [progressResult, ladderResult] = await Promise.allSettled([
-      readLoopbackJson(PROGRESS_PORT, '/v1/progress', { 'X-XYZ-Lab': '1', 'X-XYZ-Research': '1' }, LIMIT),
-      readLoopbackJson(LADDER_PORT, '/v1/ladder', { 'X-XYZ-Lab': '1' }, LADDER_LIMIT),
+      fetchJson(PROGRESS_PORT, '/v1/progress', { 'X-XYZ-Lab': '1', 'X-XYZ-Research': '1' }, LIMIT),
+      fetchJson(LADDER_PORT, '/v1/ladder', { 'X-XYZ-Lab': '1' }, LADDER_LIMIT),
     ]);
-    const now = Date.now();
+    const now = clock();
     let ladder: LabLadderView;
     if (ladderResult.status === 'fulfilled') {
       try {
@@ -427,15 +501,18 @@ export function createXyzLabReader(): () => Promise<XyzLabView> {
           previousLadder = next.snapshot;
         }
         ladder = next;
-      } catch {
+      } catch (error) {
+        logValidation('/v1/ladder', error, now);
         ladder = { state: 'error', snapshot: previousLadder };
       }
     } else {
-      ladder = { state: isOfflineError(ladderResult.reason) ? 'offline' : 'error', snapshot: previousLadder };
+      const offline = isOfflineError(ladderResult.reason);
+      if (!offline) logValidation('/v1/ladder', ladderResult.reason, now);
+      ladder = { state: offline ? 'offline' : 'error', snapshot: previousLadder };
     }
     if (progressResult.status === 'fulfilled') {
       try {
-        const view = snapshotView(progressResult.value, now, previous, verifiedResearch, lastTrial);
+        const view = snapshotView(progressResult.value, now, previous, verifiedResearch, lastTrial, detail => logValidation('/v1/progress.research', detail, now));
         if (!previous || (view.snapshot && view.snapshot.startedAt > previous.startedAt)) {
           verifiedResearch = null;
           lastTrial = null;
@@ -446,11 +523,14 @@ export function createXyzLabReader(): () => Promise<XyzLabView> {
         }
         previous = view.snapshot;
         return { ...view, ladder };
-      } catch {
+      } catch (error) {
+        logValidation('/v1/progress', error, now);
         return { now, state: 'error', snapshot: previous, ladder };
       }
     }
-    return { now, state: isOfflineError(progressResult.reason) ? 'offline' : 'error', snapshot: previous, ladder };
+    const progressOffline = isOfflineError(progressResult.reason);
+    if (!progressOffline) logValidation('/v1/progress', progressResult.reason, now);
+    return { now, state: progressOffline ? 'offline' : 'error', snapshot: previous, ladder };
   }
   return () => pending ??= load().finally(() => { pending = undefined; });
 }

@@ -107,7 +107,7 @@ function setup(t: TestContext, { emptyExample = false } = {}) {
     }
     rmSync(root, { recursive: true, force: true });
   });
-  return { root, dataDir, file, store, control, writable, peek };
+  return { root, dataDir, file, store, control, sources, writable, peek };
 }
 
 test('DEX 价差纯聚合：单向指纹区分场所，多账户取最早更新时间与局部错误语义', () => {
@@ -505,4 +505,39 @@ test('XYZ 独立账户接入资产账本：独立汇总、同地址与已连接 
   dexRow = view.ledger!.assets.find(a => a.mode === 'dex-spread')!;
   assert.equal(dexRow.value, 750, 'xyz 与 entropy_scalp 同地址去重后只计入一次');
   assert.equal(w.control.hlCalls.filter(a => a === ADDR_B).length, 1);
+});
+
+test('DEX 停用/外部原型接管时清理历史 failed dex-spread 资产行，保留日快照与其余账户同步', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: NOW + 28_800_000 });
+  const w = setup(t);
+  w.control.lighterValues.set(101, { l1Address: L1_X, total: 950 });
+  w.control.dexState = { accounts: { lighter: { accountIndex: 101 } }, problem: null };
+  await w.store.sync({});
+  w.control.dexThrows = new Error('DEX 价差服务未连接');
+  t.mock.timers.tick(31_000);
+  let view = await w.store.sync({});
+  let dexRow = view.ledger!.assets.find(a => a.mode === 'dex-spread');
+  assert.equal(dexRow?.status, '同步失败 · 保留旧值');
+  const snapsBefore = w.peek(db => db.prepare('SELECT COUNT(*) AS n FROM snapshots').get<{ n: number }>()!.n);
+  assert.ok(snapsBefore >= 1);
+
+  w.store.close();
+  const inactiveStore = createAssetStore(w.file, {
+    now: () => Date.now(),
+    fetch: async () => { throw new Error('no network in tests'); },
+    sources: w.sources,
+    dexSpreadInactive: true,
+  });
+  try {
+    t.mock.timers.tick(31_000);
+    view = await inactiveStore.sync({});
+    assert.equal(view.ledger!.assets.find(a => a.mode === 'dex-spread'), undefined);
+    assert.equal(view.ledger!.assets.find(a => a.mode === 'bybit')?.value, 13600);
+    const storedSetting = w.peek(db => db.prepare("SELECT value FROM settings WHERE key = 'dex-spread-accounts'").get<{ value: string }>()?.value);
+    assert.deepEqual(JSON.parse(storedSetting!), { accounts: [], deduped: [] });
+    const snapsAfter = w.peek(db => db.prepare('SELECT COUNT(*) AS n FROM snapshots').get<{ n: number }>()!.n);
+    assert.ok(snapsAfter >= snapsBefore);
+  } finally {
+    inactiveStore.close();
+  }
 });

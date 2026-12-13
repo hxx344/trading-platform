@@ -527,3 +527,50 @@ test('依赖时间线色带区分本次采样、空档、前次运行、已知�
     assert.ok(incidentCells({ ...page, writes: { ...page.writes, dropped: 1 } }, [], false).every(v => v === 'unknown'));
   } finally { history.close(); env.done(); }
 });
+
+test('依赖时间线：停止监视的依赖（unwatchedKeys）重启后幂等收敛为 unwatched 且不伪造恢复时间', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-dep-unwatch-'));
+  const file = join(dir, 'dependency-history.sqlite');
+  let now = START;
+  const openWith = (unwatchedKeys?: readonly string[]) =>
+    openDependencyHistory({ file, now: () => now, log: () => {}, ...(unwatchedKeys ? { unwatchedKeys } : {}) });
+  try {
+    const h1 = openWith();
+    h1.recorder.problem('dex', 'DEX 价差服务不可用', 'dex', '连接超时', now, now);
+    h1.recorder.problem('market', '行情服务不可用', 'market', '连接超时', now, now);
+    h1.recorder.problem('control', '控制面不可用', 'control', '端口无应答', now, now);
+    h1.recorder.healthy('control', now + 5_000);
+    h1.recorder.flush(now + 10_000);
+    h1.close();
+
+    // 开启 unwatchedKeys=['dex'] 后，dex 未恢复事件收敛为 unwatched（endReason='forgotten', recoveredAt=null），
+    // control 已看到恢复保留，market 照常转为 restart/unknown。
+    now += 60_000;
+    const h2 = openWith(['dex']);
+    const items = h2.query({ range: '24h' }).items;
+    const dex = items.find(i => i.key === 'dex')!;
+    const market = items.find(i => i.key === 'market')!;
+    const control = items.find(i => i.key === 'control')!;
+    assert.equal(dex.state, 'unwatched');
+    assert.equal(dex.endReason, 'forgotten');
+    assert.equal(dex.recoveredAt, null);
+    assert.equal(dex.closedAt, now);
+    assert.equal(dex.restart, null);
+    assert.equal(market.state, 'unknown');
+    assert.equal(market.endReason, 'restart');
+    assert.equal(control.recoveredAt, START + 5_000);
+    // 确认 healthy 不再为已收敛事件写入 healthySeenAt
+    h2.recorder.healthy('dex', now + 1000);
+    h2.recorder.flush(now + 1000);
+    h2.close();
+
+    // 幂等重开：再次启动不应改写已收敛的 closedAt
+    const firstClosedAt = dex.closedAt;
+    now += 120_000;
+    const h3 = openWith(['dex']);
+    const dexAgain = h3.query({ range: '24h', key: 'dex' }).items[0]!;
+    assert.equal(dexAgain.closedAt, firstClosedAt);
+    assert.equal(dexAgain.state, 'unwatched');
+    h3.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

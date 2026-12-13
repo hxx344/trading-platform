@@ -129,6 +129,8 @@ export interface SyncContext {
   positions?: PositionsPeek;
   /** Read-only DEX spread account identifiers from the DEX service; omitted when DEX spread is disabled. */
   dexAccounts?: () => Promise<DexAccountsState>;
+  /** Clears stale failed dex-spread rows and cached accounts when DEX is intentionally inactive/standby. */
+  dexSpreadInactive?: boolean;
   /** Shared Variational session (monitor-variational-session.json) reused instead of asset.sqlite connections. */
   variationalSession?: AssetVariationalSession;
   /** Overrides of the EVM wallet pacing (tests). */
@@ -986,7 +988,20 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
     }
   },
   async () => {
-    if (!ctx.dexAccounts) return;
+    if (!ctx.dexAccounts) {
+      if (ctx.dexSpreadInactive) {
+        lease.write(() => {
+          const prevState = readDexSpreadState(readStoredSetting(database, DEX_SPREAD_ACCOUNTS_KEY));
+          const rows = database.prepare('SELECT data FROM assets').rows<{ data: string }>();
+          const existing = rows.map(row => JSON.parse(row.data) as Asset).find(asset => asset.mode === 'dex-spread');
+          if (prevState.accounts.length || prevState.deduped.length) {
+            saveSetting(database, DEX_SPREAD_ACCOUNTS_KEY, { accounts: [], deduped: [] } satisfies DexSpreadStoredState);
+          }
+          if (existing) database.prepare('DELETE FROM assets WHERE id = ?').bind(existing.id).run();
+        });
+      }
+      return;
+    }
     const safeDexServiceError = (error: unknown): string => {
       if (error instanceof Error && error.message.startsWith('DEX 价差')) return error.message.slice(0, 200);
       return '无法连接 DEX 价差服务，已保留上次数据';

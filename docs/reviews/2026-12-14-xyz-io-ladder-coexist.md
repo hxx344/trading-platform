@@ -2,7 +2,7 @@
 
 ## 范围与回退
 
-- **提交范围**：`origin/main`（`82f0bd42`）→ 功能基线 `81f3cedd` → 审查修复 `b7245ba0` → 复审收口提交（含本记录与 `VarLighterPage` P3 默认值清理）。
+- **提交范围**：`origin/main`（`82f0bd42`）→ 功能基线 `81f3cedd` → 审查修复 `b7245ba0` → 复审收口 `dc169f59` → Linux CI 兼容性修复 `0ac21a64` → 本记录更新。
 - **主要文件**：
   - 安装与单元保护：`deploy/install.sh`、`deploy/test-install.sh`、`deploy/test-platform-systemd.sh`
   - 配置、回退与文档：`src/service/config.ts`、`src/service/rollback-rules.ts`、`README.md`、`docs/dexspread.md`、`docs/observability.md`、`docs/update.md`、`docs/frontend.md`
@@ -26,12 +26,16 @@
    - 结论：**0 P0 / 0 P1 / 0 P2，达到合并门槛**。
    - 附带 **[P3] `web/src/varlighter/VarLighterPage.tsx:49,53`**：去掉解构默认值 `enabled = null`，使省略 `enabled` 时默认启用（与 `OptionsPage.tsx` 对齐），已同步收口。
 
+3. **第二轮增量 R3 复审（`dc169f59..0ac21a64`，独立只读 `flash` 子代理）**：
+   - 修复 Linux Ubuntu CI 首轮运行暴露的 3 类兼容性问题：`deploy/install.sh` 中将 `dex_mode` 延迟到 `ctl`/`market` 之后读取（消除 `test/var-cooldown-handoff.test.ts` 切片 `DEX: unbound variable`），`arm_path()` 对已屏蔽但仍在运行的 `.path` 补停用；`deploy/test-platform-systemd.sh` 修复 L656/L659 ShellCheck `SC2251` 并将已有单元的 `systemctl mask` 补全 `--force`。
+   - 复审结论：**0 P0 / 0 P1 / 0 P2**（亦无 P3）。
+
 ## 验证记录
 
 - **已运行（Windows 原生）**：
-  - `pnpm check` 与 `pnpm build:web`：通过。
-  - 单元测试：`test/xyz-lab.test.ts`、`test/dependency-history.test.ts`、`test/asset-dex-spread.test.ts`、`test/rollback-preview.test.ts`、`test/ci-workflow-guard.test.ts`、`test/module-switch.test.ts`、`test/observability.test.ts`、`test/daily-report-*.test.ts`、`web/test/{rollback-preview-form,varlighter-form,live-resource,api}.test.mjs` 与 `test/service.test.ts`（「DEX 外部接管待机模式」）：全部通过。（注：本机 Windows 下未禁用目录 `fsyncSync` 与权限 `symlinkSync` 的旧有 POSIX 用例触发预期 `EPERM`，以 Linux CI 为准；本机禁止使用 WSL。）
+  - `pnpm check` 与 `pnpm build:web`：通过（`pnpm build:web` 复用于 `dc169f59`，本次仅改 `deploy/` Shell 脚本；`pnpm exec tsc --noEmit` 于 `0ac21a64` 后重跑通过）。
+  - 单元测试：`test/var-cooldown-handoff.test.ts`、`test/ci-workflow-guard.test.ts`、`test/xyz-lab.test.ts`、`test/dependency-history.test.ts`、`test/asset-dex-spread.test.ts`、`test/rollback-preview.test.ts`（76 条全部通过）与 `test/service.test.ts`（「DEX 外部接管待机模式」，1/1 通过）；其余 `test/{module-switch,observability,daily-report-*}.test.ts` 与 `web/test/*.test.mjs` 通过记录复用于 `dc169f59`。（注：本机 Windows 下未禁用目录 `fsyncSync` 与权限 `symlinkSync` 的旧有 POSIX 用例触发预期 `EPERM`，以 Linux CI 为准；本机禁止使用 WSL。）
   - 语法检查：`D:\Git\bin\bash.exe -n deploy/install.sh deploy/test-install.sh deploy/test-platform-systemd.sh`：通过。
-  - 无头 Chrome 1280×800 与 390×844 浏览器验收：`web/browser/xyz-lab.test.mjs`、`varlighter-arb-loading.test.mjs`、`varlighter-maker.test.mjs`、`varlighter-order-bench.test.mjs`、`dex-accounts.test.mjs`、`sidebar.test.mjs`、`loading.test.mjs`、`session.test.mjs`、`asset.test.mjs`：全部通过（零横向溢出、零内联样式与 CSP 违例）。
-- **待 Linux CI 验收**：`ci.yml` 全量单测、浏览器、ShellCheck 及 Ubuntu 24.04 `deploy/test-install.sh` / 9 组 `deploy/test-platform-systemd.sh` 实机 systemd 验收（须在分支推送后全部通过再行发布 `v0.281.0`）。
+  - 无头 Chrome 1280×800 与 390×844 浏览器验收（于 `dc169f59` 运行）：`web/browser/xyz-lab.test.mjs`、`varlighter-arb-loading.test.mjs`、`varlighter-maker.test.mjs`、`varlighter-order-bench.test.mjs`、`dex-accounts.test.mjs`、`sidebar.test.mjs`、`loading.test.mjs`、`session.test.mjs`、`asset.test.mjs`：41/41 全部通过（零横向溢出、零内联样式与 CSP 违例）。
+- **待 Linux CI 验收**：将于包含本记录的提交推送后运行全套 Ubuntu 24.04 CI（含 `install_full=true`、9 组 `platform-systemd`、ShellCheck、全量单测与浏览器验收），全部通过后再原子发布 `v0.281.0`。
 - **未执行**：未向生产服务器部署或通过 SSH 改动线上服务。

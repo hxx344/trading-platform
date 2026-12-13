@@ -357,6 +357,8 @@ export interface ExDivEventRowView {
   quote: ExDivEventQuote | null;
   pricing: ExDivPricing;
   autoRule: ExDivAutoRule | null;
+  entryTerms: string;
+  activeModes: ('shadow' | 'live')[];
   autoEntryNeedsReview?: boolean;
   openPositionCount: number;
   openNotionalLeg1Usd: number;

@@ -158,9 +158,14 @@ export function computeEventPricing(
   const binanceWindow = binanceDividendWindow(event);
   const reason = openBlockReason(event, nowMs, binanceWindow);
   if (reason) blockReasons.push(reason);
-  if (binanceWindow && event.cutoffUtcMs + exitHoldMinutes * 60_000 < binanceWindow.settlement) {
-    blockReasons.push('计划平仓早于币安特殊分红结算，请核对自定义切价');
-  }
+  const holdEndMs = Math.max(nowMs, event.cutoffUtcMs + Math.max(0, exitHoldMinutes) * 60_000);
+  const fundingStartMs = entryLeadMinutes !== undefined && Number.isFinite(entryLeadMinutes) && entryLeadMinutes > 0
+    ? Math.min(holdEndMs, Math.max(nowMs, event.cutoffUtcMs - entryLeadMinutes * 60_000))
+    : nowMs;
+  const missedEntry = binanceWindow && fundingStartMs >= binanceWindow.entryDeadline;
+  const earlyExit = binanceWindow && holdEndMs < binanceWindow.settlement;
+  if (missedEntry && fundingStartMs > nowMs) blockReasons.push('计划建仓晚于币安开仓截止，请调整提前量');
+  if (earlyExit) blockReasons.push('计划平仓早于币安特殊分红结算，请核对自定义切价');
 
   // 冬令时 EST（20:00 ET = 09:00 UTC+8）时，Binance 08:00 UTC+8 资金费结算在切价前 1 小时触发
   if (event.path !== 'C' && isNyStandardTime(event.cutoffUtcMs)) {
@@ -215,7 +220,7 @@ export function computeEventPricing(
   const leg2Price = leg2Q.mid > 0 ? leg2Q.mid : leg2Q.markPrice;
   const div1Rate = leg1Price > 0 ? event.leg1.dividendUsd / leg1Price : 0;
   const div2Rate = event.path === 'B' && leg2Price > 0 ? event.leg2.dividendUsd / leg2Price : 0;
-  const bnBpPerDollar = binanceWindow && leg2Price > 0 ? ratio * 10_000 / leg2Price : 0;
+  const bnBpPerDollar = binanceWindow && !missedEntry && !earlyExit && leg2Price > 0 ? ratio * 10_000 / leg2Price : 0;
   const grossDividendLeg1Bp = event.path === 'C'
     ? (event.binanceDividendUsd ?? event.leg1.dividendUsd) * bnBpPerDollar
     : (div1Rate + ratio * div2Rate) * 10_000;
@@ -246,11 +251,7 @@ export function computeEventPricing(
     warnings.push('low_liquidity');
   }
 
-  // 5. 资金费估算：若传入计划建仓提前量，则从计划建仓起点 max(nowMs, cutoff - lead) 算至除息后平仓；否则从 nowMs 起算
-  const holdEndMs = Math.max(nowMs, event.cutoffUtcMs + Math.max(0, exitHoldMinutes) * 60_000);
-  const fundingStartMs = entryLeadMinutes !== undefined && Number.isFinite(entryLeadMinutes) && entryLeadMinutes > 0
-    ? Math.min(holdEndMs, Math.max(nowMs, event.cutoffUtcMs - entryLeadMinutes * 60_000))
-    : nowMs;
+  // 5. 资金费按计划持仓区间计算。手动预览从当前时刻开始。
   const bnSettle1 = event.leg1.venue === 'binance'
     ? countBinanceFundingSettlements(fundingStartMs, holdEndMs, leg1Q.fundingIntervalHours || 8)
     : 0;

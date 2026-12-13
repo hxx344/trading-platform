@@ -245,6 +245,7 @@ export function validateEventDraft(draft: EventDraft): { ok: true; payload: ExDi
 
 export interface AutoRuleDraft {
   eventId: string;
+  expectedEntryTerms: string;
   enabled: boolean;
   mode: 'shadow' | 'live';
   entryLeadMinutes: string;
@@ -259,6 +260,7 @@ export interface AutoRuleDraft {
 
 export interface ValidatedAutoRulePayload {
   eventId: string;
+  expectedEntryTerms: string;
   enabled: boolean;
   mode: 'shadow' | 'live';
   entryLeadMinutes: number;
@@ -276,6 +278,7 @@ export function validateAutoRuleDraft(
   opts: { maxSingleNotionalUsd: number; unverifiedExemption: boolean; minLeadMs?: number },
 ): { ok: true; payload: ValidatedAutoRulePayload } | { ok: false; error: string } {
   if (!draft.eventId.trim()) return { ok: false, error: '请先选择除息事件' };
+  if (draft.enabled && !draft.expectedEntryTerms) return { ok: false, error: '请重新加载并核对事件条件' };
   const lead = parseStrictFinite(draft.entryLeadMinutes, 10, 4320, '提前建仓窗口（分钟）');
   if (!lead.ok) return lead;
   if (draft.enabled && opts.minLeadMs !== undefined && lead.value * 60_000 <= opts.minLeadMs) {
@@ -300,6 +303,7 @@ export function validateAutoRuleDraft(
     ok: true,
     payload: {
       eventId: draft.eventId,
+      expectedEntryTerms: draft.expectedEntryTerms,
       enabled: draft.enabled,
       mode: draft.mode,
       entryLeadMinutes: lead.value,
@@ -404,10 +408,11 @@ export function parseExemptSymbols(text: string): { ok: true; value: string[] } 
   return { ok: true, value: [...out].sort() };
 }
 
-export function autoRuleToDraft(rule: ExDivAutoRule | null, eventId: string, settings: ExDivSettings | undefined): AutoRuleDraft {
+export function autoRuleToDraft(rule: ExDivAutoRule | null, eventId: string, settings: ExDivSettings | undefined, expectedEntryTerms = ''): AutoRuleDraft {
   if (rule) {
     return {
       eventId,
+      expectedEntryTerms,
       enabled: rule.enabled,
       mode: rule.mode,
       entryLeadMinutes: String(rule.entryLeadMinutes),
@@ -423,6 +428,7 @@ export function autoRuleToDraft(rule: ExDivAutoRule | null, eventId: string, set
   const defUsd = settings?.defaultNotionalUsd ?? 500;
   return {
     eventId,
+    expectedEntryTerms,
     enabled: false,
     mode: settings?.mode === 'live' ? 'live' : 'shadow',
     entryLeadMinutes: '180',

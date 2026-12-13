@@ -65,6 +65,7 @@ test('除息事件表单校验覆盖路径 A/B/C 与非法输入拦截', () => {
 test('自动规则与风控设置纯校验严格拦截空串、带单位文本及越界数值', () => {
   const baseRule = {
     eventId: 'seed-b-soxs-soxl-2026-12-29',
+    expectedEntryTerms: 'terms',
     enabled: true,
     mode: 'shadow',
     entryLeadMinutes: '180',
@@ -80,6 +81,12 @@ test('自动规则与风控设置纯校验严格拦截空串、带单位文本�
   assert.equal(validateAutoRuleDraft({ ...baseRule, minNetYieldBp: '40bp' }, { maxSingleNotionalUsd: 2000, unverifiedExemption: false }).ok, false);
   assert.equal(validateAutoRuleDraft({ ...baseRule, sliceNotionalUsd: '' }, { maxSingleNotionalUsd: 2000, unverifiedExemption: false }).ok, false);
   assert.equal(validateAutoRuleDraft({ ...baseRule, mode: 'live' }, { maxSingleNotionalUsd: 2000, unverifiedExemption: true }).ok, false);
+
+  const opts = { maxSingleNotionalUsd: 2000, unverifiedExemption: false, minLeadMs: 1_820_000 };
+  assert.equal(validateAutoRuleDraft({ ...baseRule, entryLeadMinutes: '30' }, opts).ok, false);
+  assert.equal(validateAutoRuleDraft({ ...baseRule, entryLeadMinutes: '31' }, opts).payload.expectedEntryTerms, 'terms');
+  assert.equal(validateAutoRuleDraft({ ...baseRule, expectedEntryTerms: '' }, opts).ok, false);
+  assert.equal(validateAutoRuleDraft({ ...baseRule, expectedEntryTerms: '', enabled: false }, opts).ok, true);
 
   const settingsDraft = settingsToDraft({
     mode: 'shadow',

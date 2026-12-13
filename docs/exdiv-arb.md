@@ -10,8 +10,8 @@
 
 - **行为**　按美东除息前一自然日 20:00 计算默认切价。路径 C 分开记录发行方估算和用户按币安公告录入的每股金额，只有后者为正才允许新开仓和机会提醒。纳入币安 16:00 至 20:00 的整点普通资金费及 19:30 起的只减仓，明确标注估算范围。补入 TSLL、BITO 观察事件，不据上期分红开仓。
 - **影响范围**　独立库 JSON 和一次性种子校准、监控、手动和自动预览与受理、首腿发送、模拟盘记账。保护人工修改、已删除事件及在途任务，保留已有持仓的核单、对冲与退出路径。不变更其他模块、账户或场所配置。
-- **失败与回滚**　缺金额、错过窗口或旧规则未复核时拒绝新开。升级事务失败不写完成标记。升级前备份独立库，回退前停用自动规则，核清订单、持仓和未决任务并另存最新库，再执行 `sudo bash install.sh --version v0.278.0`。旧版忽略新字段且按旧口径计费，需逐条复核事件和规则，不能用旧备份覆盖后续成交。
-- **涉及文件**　`src/exdiv-arb/{calendar,types,store,pricing,executor}.ts`、`web/src/{ExDivArbPage.tsx,exdiv-arb-form.ts}`、对应样式、`scripts/dev-exdiv-arb.ts`、`test/exdiv-arb-*.test.ts`、`web/test/exdiv-arb-form.test.mjs` 及本文和审查记录。暂不自动抓取公告或推断实际到账。
+- **失败与回滚**　缺金额、错过窗口或交易条件变化后未复核时拒绝新开。升级事务失败不写完成标记。升级前备份独立库，回退前停用自动规则，核清订单、持仓和未决任务并另存最新库，再执行 `sudo bash install.sh --version v0.278.0`。旧版忽略新字段且按旧口径计费，需逐条复核事件和规则，不能用旧备份覆盖后续成交。
+- **涉及文件**　`src/exdiv-arb/{calendar,types,store,pricing,executor,hl-xyz-client}.ts`、`web/src/{ExDivArbPage.tsx,exdiv-arb-form.ts}`、对应样式、`scripts/dev-exdiv-arb.ts`、`test/exdiv-arb-*.test.ts`、`web/test/exdiv-arb-form.test.mjs` 及本文和审查记录。暂不自动抓取公告或推断实际到账。
 
 ### 本期事件与录入
 
@@ -22,9 +22,9 @@
 | URNM | 12 月 17 日 | [Sprott 10 月 31 日年末估算](https://sprottetfs.com/media/gd4eydrl/sprott-etfs-2026-estimated-year-end-distributions.pdf)三项均为 0 |
 | TSLL/TSLA、BITO/BTC | 12 月 29 日、23 日 | [Direxion](https://www.direxion.com/etf-distributions) 和 [ProShares](https://www.proshares.com/resources/distributions/dividends-in-proshares-crypto-funds-and-OILK) 计划窗口，先按零金额观察，核对本期公告后填写路径 A 分红 |
 
-[币安美股合约规则](https://www.binance.com/en/support/faq/detail/7ced719b5e9a4859a1864c2fe657309f)规定平台估算一般提前 4–12 小时公告，与发行方实派之间的差额不补。路径 C 使用「编辑」中的 `binanceDividendUsd` 单独录入，空白待核，零表示公告为零。均只观察，不触发开仓或机会告警。修改日期、路径或标的时页面清空该值。对已启用的旧规则或变更交易条件后的规则，仍按原有逻辑退出，重新核对并保存规则才恢复新开。
+[币安美股合约规则](https://www.binance.com/en/support/faq/detail/7ced719b5e9a4859a1864c2fe657309f)规定平台估算一般提前 4–12 小时公告，与发行方实派之间的差额不补。路径 C 使用「编辑」中的 `binanceDividendUsd` 单独录入，空白待核，零表示公告为零。均只观察，不触发开仓或机会告警。修改日期、路径或标的时页面清空该值。交易条件变化或缺少币安公告时，已启用规则只保留原有退出能力，补全金额并核对、重存后才能按新条件开仓。条件未变的 A/B 旧规则沿用。启用规则须携带榜单返回的 `entryTerms` 作为 `expectedEntryTerms`，与当前交易条件不同则拒绝保存。停用不受此限制。自动预览采用规则指定的退出延迟。
 
-路径 C 同标的、非豁免的币安腿在 15:30 ET 调频，16:00–20:00 ET 共 5 个普通整点。19:30 至 20:01 ET 只减仓，20:00 先普通后特殊，20:01 恢复。平台提前 20 秒停止新开，冬令时北京时间 08:29:40，夏令时 07:29:40。此缓冲不能保证第二腿一定成交。自定义切价不能推迟交易所截止。已成交的首腿仍继续核单对冲，失败时转人工处理。路径 A/B 假设分红腿豁免，沿用各自普通周期和原有未核实提醒。
+路径 C 同标的、非豁免的币安腿在 15:30 ET 调频，16:00–20:00 ET 共 5 个普通整点。19:30 至 20:01 ET 只减仓，20:00 先普通后特殊，20:01 恢复。平台提前 20 秒停止新开，冬令时北京时间 08:29:40，夏令时 07:29:40。开仓首腿解析合约后重读事件、豁免和规则状态，并将 HL 委托有效期限制在截止前。此缓冲不能保证第二腿一定成交。自定义切价不能推迟交易所截止。已成交的首腿仍继续核单对冲，失败时转人工处理。路径 A/B 假设分红腿豁免，沿用各自普通周期和原有未核实提醒。
 
 ## 交易执行修复（R3，#182、#183、#184）
 
@@ -152,7 +152,7 @@
 3. **Hyperliquid `xyz:` 独立适配器（`src/exdiv-arb/hl-xyz-client.ts`）**：
    - 仅依赖 `src/live/hyperliquid-signing.ts`（L1 签名 + msgpack）与 `src/live/hyperliquid-account.ts` 校验原语，**不导入 `src/varlighter/*`**；
    - 动态读取 `perpDexs` 定位 `dex: 'xyz'` 索引与 `metaAndAssetCtxs({ dex: 'xyz' })` 计算 `hip3AssetId = 100000 + dexIndex * 10000 + assetIndex`；
-   - 下单严格执行 5 位有效数字与 `6 - szDecimals` 小数位取整、IOC 限价保护与 `expiresAfter = now + 30s`、`cloid` 双向映射，查单核对 `orderStatus` + `userFillsByTime`（L039/L093/L212）；
+   - 下单严格执行 5 位有效数字与 `6 - szDecimals` 小数位取整、IOC 限价保护与 `expiresAfter` 最长 30 秒、`cloid` 双向映射，查单核对 `orderStatus` + `userFillsByTime`（L039/L093/L212）；
    - 保证金余额严格读 `clearinghouseState({ user, dex: 'xyz' })`（不与主盘或 `io:` 混算）。
 
 ### 3.3 L205 同账户并发与多腿锁隔离

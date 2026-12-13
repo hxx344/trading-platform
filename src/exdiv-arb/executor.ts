@@ -35,6 +35,12 @@ interface CheckedPreview {
   leg2Quote: Pick<ExDivLegQuote, 'stepSize' | 'tickSize' | 'bid' | 'ask'>;
 }
 
+interface OpeningCheck {
+  event: ExDivEvent;
+  rule?: ExDivAutoRule;
+  settingsRevision: number;
+}
+
 function tradingTerms(event: ExDivEvent): string {
   const { path, cutoffUtcMs, leg1, leg2 } = event;
   const leg = (l: typeof leg1) => [l.venue, l.symbol, l.openSide, l.notionalRatio];
@@ -42,7 +48,8 @@ function tradingTerms(event: ExDivEvent): string {
 }
 
 function needsEntryReview(event: ExDivEvent, rule: ExDivAutoRule): boolean {
-  return rule.entryTerms === undefined ? event.path === 'C' : rule.entryTerms !== autoEntryTerms(event);
+  if (event.path === 'C' && (!rule.entryTerms || event.binanceDividendUsd === undefined)) return true;
+  return rule.entryTerms !== undefined && rule.entryTerms !== autoEntryTerms(event);
 }
 
 function checkOpenWindow(event: ExDivEvent, at: number): void {
@@ -534,6 +541,8 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         quote,
         pricing,
         autoRule,
+        entryTerms: autoEntryTerms(event),
+        activeModes: [...new Set(openPos.map(p => p.mode))],
         autoEntryNeedsReview: !!autoRule?.enabled && needsEntryReview(event, autoRule),
         openPositionCount: openPos.length,
         openNotionalLeg1Usd: Math.round(openPos.reduce((s, p) => s + p.notionalLeg1Usd, 0) * 100) / 100,
@@ -668,13 +677,16 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
         throw new ContractError(400, 'invalid_rule', '自动规则参数须为对象');
       }
-      const body = raw as Partial<ExDivAutoRule>;
+      const body = raw as Partial<ExDivAutoRule> & { expectedEntryTerms?: string };
       const eventId = typeof body.eventId === 'string' ? body.eventId.trim() : '';
       const event = store.getEvent(eventId);
       if (!event) throw new ContractError(404, 'event_not_found', '找不到对应的除息事件');
 
       const mode = body.mode === 'live' ? 'live' : 'shadow';
       const enabled = Boolean(body.enabled);
+      if (enabled && body.expectedEntryTerms !== autoEntryTerms(event)) {
+        throw new ContractError(409, 'event_changed', '除息条件已变化，请重新核对交易腿、日期和公告金额后保存规则');
+      }
       const num = (v: unknown, def: number, min: number, max: number, label: string): number =>
         strictFiniteNumber(v, def, min, max, label, 'invalid_rule_value');
 
@@ -850,7 +862,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
 
   async function buildPreview(params: {
     action: 'open' | 'close';
-    autoOpen?: boolean;
+    autoOpen?: ExDivAutoRule;
     eventId?: string;
     positionId?: string;
     notionalLeg1Usd?: number;
@@ -895,7 +907,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       binanceTakerFeeBp: settings.binanceTakerFeeBp,
       hlTakerFeeBp: settings.hlTakerFeeBp,
       maxQuoteAgeMs: settings.maxQuoteAgeMs,
-      exitHoldMinutes: settings.defaultExitHoldMinutes,
+      exitHoldMinutes: params.autoOpen?.exitAfterCutoffMinutes ?? settings.defaultExitHoldMinutes,
     });
     if (!quote.leg1 || !quote.leg2) {
       throw new ContractError(503, 'quote_unavailable', quote.error ?? '双腿盘口行情暂不可用');
@@ -1000,12 +1012,31 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     reduceOnly: boolean;
     clientOrderId: string;
     signal: AbortSignal;
-    opening?: ExDivEvent;
+    opening?: OpeningCheck;
   }): Promise<LegFillOutcome> {
     // 只有新开仓首腿受截止限制。首腿已有成交时仍须继续核单并对冲。
     const cutoffRejection = (): LegFillOutcome | null => {
-      const error = params.opening && openBlockReason(params.opening, now());
-      return error ? { status: 'rejected', filledQty: '0', avgPrice: null, remoteOrderId: null, error } : null;
+      if (!params.opening) return null;
+      const { event, rule } = params.opening;
+      const current = store.getEvent(event.id);
+      const reject = (error: string): LegFillOutcome => ({
+        status: 'rejected', filledQty: '0', avgPrice: null, remoteOrderId: null, error,
+      });
+      if (store.getSettings().revision !== params.opening.settingsRevision) return reject('首腿发送前开仓设置已变化');
+      if (!current || autoEntryTerms(current) !== autoEntryTerms(event) || current.exemptionStatus !== event.exemptionStatus) {
+        return reject('首腿发送前除息条件或豁免已变化');
+      }
+      const at = now();
+      const reason = openBlockReason(current, at);
+      if (reason) return reject(reason);
+      if (rule) {
+        const active = store.getAutoRuleByEvent(event.id);
+        if (!current.enabled || !active?.enabled || active.id !== rule.id || active.updatedAt !== rule.updatedAt
+          || at > current.cutoffUtcMs - rule.entryStopBeforeMinutes * 60_000) {
+          return reject('首腿发送前自动规则或建仓窗口已变化');
+        }
+      }
+      return null;
     };
     if (params.venue === 'binance') {
       const resolved = resolveBn();
@@ -1045,6 +1076,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       size: Number(params.quantity),
       reduceOnly: params.reduceOnly,
       cloid: params.clientOrderId,
+      entryDeadline: params.opening ? binanceDividendWindow(params.opening.event)?.entryDeadline : undefined,
       signal: params.signal,
     });
     return {
@@ -1079,7 +1111,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     return leg.status;
   }
 
-  async function sendLeg(leg: ExDivJobLeg, job: ExDivJob, signal: AbortSignal, opening?: ExDivEvent): Promise<void> {
+  async function sendLeg(leg: ExDivJobLeg, job: ExDivJob, signal: AbortSignal, opening?: OpeningCheck): Promise<void> {
     leg.status = 'submitted';
     leg.updatedAt = now();
     store.upsertJobLeg(leg);
@@ -1302,7 +1334,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       }
 
       // === Live 模式：严格先 Leg 1 → 核实成交 → 按实际成交比例发 Leg 2 ===
-      await sendLeg(leg1, job, signal, operation === 'open' ? event : undefined);
+      await sendLeg(leg1, job, signal, operation === 'open' ? { event, rule: autoRule, settingsRevision: checked.settingsRevision } : undefined);
       const filled1 = Number(leg1.filledQty);
 
       // Leg 1 确认零成交（rejected / canceled）：未形成敞口，安全失败退出
@@ -1834,7 +1866,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
             const slice = Math.min(rule.sliceNotionalUsd, remaining);
             const checked = await buildPreview({
               action: 'open',
-              autoOpen: true,
+              autoOpen: rule,
               eventId: event.id,
               notionalLeg1Usd: slice,
               mode: rule.mode,

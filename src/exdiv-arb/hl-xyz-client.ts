@@ -34,6 +34,8 @@ export interface HlOrderSubmitParams {
   /** 委托数量。 */
   size: number;
   reduceOnly: boolean;
+  /** 仅开仓首腿使用。不能让在途委托的有效期跨过对冲缓冲起点。 */
+  entryDeadline?: number;
   cloid: string;
   signal: AbortSignal;
 }
@@ -190,7 +192,7 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
       cloid: params.cloid,
     });
     const nonce = nextNonce();
-    const expiresAfter = Math.max(now(), nonce) + EXPIRES_AFTER_MS;
+    const expiresAfter = Math.min(Math.max(now(), nonce) + EXPIRES_AFTER_MS, (params.entryDeadline ?? Infinity) - 1);
     const vaultAddress = params.key.master ? params.key.address : undefined;
     const signature = signL1Action(action, nonce, params.key.privateKey, true, vaultAddress, expiresAfter);
     const payload: Record<string, unknown> = {
@@ -202,6 +204,9 @@ export function createHlXyzClient(options: HlXyzClientOptions = {}): HlXyzClient
     };
 
     try {
+      if (now() >= expiresAfter) {
+        return { outcome: 'rejected', filledQty: '0', avgPrice: null, remoteOrderId: null, error: '已到开仓截止，未发送首腿' };
+      }
       const { status, data } = await postJson(HL_EXCHANGE_URL, payload, params.signal);
       if (status >= 500 || status === 429) {
         return { outcome: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: null, error: `Hyperliquid HTTP ${status}` };

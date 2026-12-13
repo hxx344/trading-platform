@@ -189,14 +189,14 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
   useEffect(() => {
     if (!selectedRow) return;
     const eventChanged = lastRuleEventIdRef.current !== selectedRow.event.id;
-    if (eventChanged) {
+    if (eventChanged || !ruleDirty) {
       lastRuleEventIdRef.current = selectedRow.event.id;
-      setRuleDraft(autoRuleToDraft(selectedRow.autoRule, selectedRow.event.id, state?.settings));
+      setRuleDraft(autoRuleToDraft(selectedRow.autoRule, selectedRow.event.id, state?.settings, selectedRow.entryTerms));
       setRuleDirty(false);
-    } else if (!ruleDirty) {
-      setRuleDraft(autoRuleToDraft(selectedRow.autoRule, selectedRow.event.id, state?.settings));
     }
-  }, [selectedRow?.event.id, selectedRow?.autoRule?.updatedAt, ruleDirty, state?.settings]);
+  }, [selectedRow?.event.id, selectedRow?.entryTerms, selectedRow?.autoRule?.updatedAt, ruleDirty, state?.settings]);
+
+  const ruleTermsChanged = !!selectedRow && ruleDraft.expectedEntryTerms !== selectedRow.entryTerms;
 
   // 平仓预览对应持仓不再为 open 时自动清空（FP1-2）
   useEffect(() => {
@@ -374,13 +374,13 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
   };
 
   const onSaveAutoRule = async () => {
-    if (!selectedEventId || !state) return;
+    if (!selectedRow || !state || ruleDraft.eventId !== selectedEventId) return;
     const checked = validateAutoRuleDraft(
-      { ...ruleDraft, eventId: selectedEventId },
+      ruleDraft,
       {
         maxSingleNotionalUsd: state.settings.maxSingleNotionalUsd,
         unverifiedExemption: selectedRow?.event.exemptionStatus === 'unverified',
-        minLeadMs: selectedRow?.pricing.binanceWindow && !selectedRow.openPositionCount
+        minLeadMs: selectedRow.pricing.binanceWindow && !selectedRow.activeModes.includes(ruleDraft.mode)
           ? selectedRow.event.cutoffUtcMs - selectedRow.pricing.binanceWindow.entryDeadline : undefined,
       },
     );
@@ -401,7 +401,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
         { accepts: r => Boolean(r?.id) },
       );
       if (res.state === 'submitted') {
-        setRuleDraft(autoRuleToDraft(res.value, selectedEventId, state.settings));
+        setRuleDraft(autoRuleToDraft(res.value, selectedEventId, state.settings, ruleDraft.expectedEntryTerms));
       }
       setRuleDirty(false);
       await refresh();
@@ -1141,6 +1141,21 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
               <p className="muted">
                 在美股夜盘切价前的建仓窗口内，若实时净收益达到门槛且负资金费不超限，自动按单批名义金额分批双腿建仓；除息切价后按延迟时间自动双腿平仓。
               </p>
+              {selectedRow ? (
+                <div className="exdiv-summary-strip">
+                  <span>{selectedRow.event.leg1.symbol} / {selectedRow.event.leg2.symbol} · {selectedRow.event.exDate}</span>
+                  <span>{dividendLabel(selectedRow.event)}</span>
+                </div>
+              ) : null}
+              {ruleDirty && ruleTermsChanged && selectedRow ? (
+                <Callout tone="warning">
+                  编辑期间事件已变化，请核对上方最新标的、时间与金额。
+                  <button type="button" className="button secondary exdiv-btn-sm"
+                    onClick={() => setRuleDraft(d => ({ ...d, expectedEntryTerms: selectedRow.entryTerms, confirmUnverifiedExemption: false }))}>
+                    已核对新条件
+                  </button>
+                </Callout>
+              ) : null}
               {selectedRow?.autoEntryNeedsReview ? <Callout tone="warning">事件条件已变，原规则仅保留退出。核对金额和时间后重新保存可恢复新开。</Callout> : null}
               <div className="exdiv-grid">
                 <label className="exdiv-check-inline">
@@ -1207,7 +1222,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                 <Callout tone="warning">最近异常：{selectedRow.autoRule.lastError}</Callout>
               ) : null}
               <div className="exdiv-form-actions">
-                <button type="button" className="button primary" disabled={busyKey !== null || pollBlocked || !selectedEventId} onClick={() => void onSaveAutoRule()}>
+                <button type="button" className="button primary" disabled={busyKey !== null || pollBlocked || !selectedEventId || (ruleDraft.enabled && ruleTermsChanged)} onClick={() => void onSaveAutoRule()}>
                   保存自动规则
                 </button>
                 {selectedRow?.autoRule ? (

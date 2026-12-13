@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { ContractError, type AccountBinding } from '../src/contracts.ts';
 import { addressOf } from '../src/core/secp256k1.ts';
+import { autoEntryTerms } from '../src/exdiv-arb/calendar.ts';
 import { createExDivAccounts, EXDIV_HL_ACCOUNT_FILE } from '../src/exdiv-arb/accounts.ts';
 import {
   createDefaultBinanceAdapter, createExDivEngine, type ExDivBinanceAdapter, type LegFillOutcome,
@@ -213,7 +214,7 @@ test('豁免名单可在设置中增删，已有事件与实盘自动规则门�
   const accounts = createExDivAccounts({ dataDir: dir, hlClient });
   const engine = createExDivEngine({ store, feed, accounts, hlClient, now: () => nowMs });
   const nvdId = 'seed-b-nvd-nvdl-2026-12-29';
-  const liveRule = { eventId: nvdId, enabled: true, mode: 'live', sliceNotionalUsd: 100, maxTotalNotionalUsd: 100 };
+  const liveRule = { eventId: nvdId, expectedEntryTerms: autoEntryTerms(store.getEvent(nvdId)!), enabled: true, mode: 'live', sliceNotionalUsd: 100, maxTotalNotionalUsd: 100 };
 
   assert.equal(store.getSettings().exemptSymbols.length, 11);
   assert.equal(store.getEvent(nvdId)?.exemptionStatus, 'unverified');
@@ -365,6 +366,7 @@ test('自动规则：切价前窗口内自动建仓，除息切价后延迟自�
   engine.saveSettings({ expectedRevision: 1, settings: { mode: 'shadow' } }, 'req-s1', 'sess-1');
   engine.saveAutoRule({
     eventId: 'seed-b-soxs-soxl-2026-12-29',
+    expectedEntryTerms: autoEntryTerms(store.getEvent('seed-b-soxs-soxl-2026-12-29')!),
     enabled: true,
     mode: 'shadow',
     entryLeadMinutes: 180,
@@ -786,6 +788,7 @@ function liveHarness(t: TestContext) {
     arm() {
       engine.saveAutoRule({
         eventId: liveEvent.id, enabled: true, mode: 'live', confirmUnverifiedExemption: true,
+        expectedEntryTerms: autoEntryTerms(store.getEvent(liveEvent.id)!),
         sliceNotionalUsd: 250, maxTotalNotionalUsd: 250, minNetYieldBp: 0,
       }, 'rule', 's1');
     },
@@ -1202,14 +1205,14 @@ test('路径 C 待核估算不发提醒、不接受新开，重录币安金额�
   const eventId = crossEvent.id;
   const cutoff = h.store.getEvent(eventId)!.cutoffUtcMs;
   h.setClock(cutoff - 3_600_000);
-  const rule = { eventId, enabled: true, mode: 'shadow', sliceNotionalUsd: 250, maxTotalNotionalUsd: 500, exitAfterCutoffMinutes: 5 };
+  const rule = { eventId, expectedEntryTerms: autoEntryTerms(h.store.getEvent(eventId)!), enabled: true, mode: 'shadow', sliceNotionalUsd: 250, maxTotalNotionalUsd: 500, exitAfterCutoffMinutes: 5 };
   const alertKey = 'opp:' + eventId + ':' + crossEvent.exDate;
   await h.engine.refreshQuotes(signal);
   h.engine.evaluateOpportunityAlerts();
   assert.equal(h.store.wasAlertSentRecently(alertKey, 7_200_000, cutoff), false);
   await assert.rejects(h.engine.previewOpen({ eventId, mode: 'shadow' }, signal), /币安公告金额待核/);
   assert.throws(() => h.engine.saveAutoRule(rule, 'watch', 's1'), /币安公告金额待核/);
-  h.engine.upsertEvent({ ...crossEvent, binanceDividendUsd: 1.5 });
+  rule.expectedEntryTerms = autoEntryTerms(h.engine.upsertEvent({ ...crossEvent, binanceDividendUsd: 1.5 }));
   h.engine.evaluateOpportunityAlerts();
   assert.equal(h.store.wasAlertSentRecently(alertKey, 7_200_000, cutoff), true);
   assert.throws(() => h.engine.saveAutoRule({ ...rule, entryLeadMinutes: 30 }, 'short', 's1'), /只减仓/);
@@ -1217,6 +1220,7 @@ test('路径 C 待核估算不发提醒、不接受新开，重录币安金额�
   await h.engine.evaluateAutoRules(signal);
   const p = h.store.listActivePositions()[0]!;
   assert.equal(p.shadowDividend?.usd, 1.5);
+  assert.throws(() => h.engine.saveAutoRule({ ...rule, mode: 'live', entryLeadMinutes: 30 }, 'other-mode', 's1'), /只减仓/);
   h.engine.upsertEvent({ ...crossEvent, binanceDividendUsd: 2 });
   await h.engine.evaluateAutoRules(signal);
   assert.equal(h.store.listActivePositions().length, 1);
@@ -1242,6 +1246,7 @@ for (const phase of ['受理前', '首腿解析后', '首腿成交后']) {
     const fill = h.hlClient.placeIocOrder;
     h.hlClient.placeIocOrder = async p => {
       first++;
+      assert.equal(p.entryDeadline, deadline);
       const result = await fill(p);
       if (phase === '首腿成交后') h.setClock(deadline + 1);
       return result;
@@ -1279,6 +1284,8 @@ test('seeded_v3 只补新观察项并保留编辑、删除、自定义时间、�
   h.engine.upsertEvent({ ...liveEvent, id: 'custom', exDate: xle.exDate, cutoffUtcMs: oldCutoff + 5000 });
   h.engine.upsertEvent({ ...liveEvent, id: 'watch', path: 'A', exDate: '2026-12-23', leg1Symbol: 'BITO', leg2Symbol: 'BTC' });
   h.engine.saveAutoRule({ eventId: xle.id, enabled: false }, 'old-rule', 's1');
+  const tzaId = 'seed-a-tza-iwm-2026-12-29';
+  h.engine.saveAutoRule({ eventId: tzaId, enabled: false }, 'unchanged', 's1');
   h.store.db.exec("UPDATE auto_rules SET enabled = 1, json = json_remove(json_set(json, '$.enabled', json('true')), '$.entryTerms')");
   const open = await h.open();
   h.store.upsertEvent({ ...h.store.getEvent(liveEvent.id)!, exDate: xle.exDate, cutoffUtcMs: oldCutoff });
@@ -1292,9 +1299,110 @@ test('seeded_v3 只补新观察项并保留编辑、删除、自定义时间、�
   assert.equal(h.store.getEvent(liveEvent.id)!.cutoffUtcMs, oldCutoff);
   assert.equal(h.store.getPosition(open.id)!.status, 'open');
   assert.equal(h.engine.stateView().events.find(r => r.event.id === xle.id)!.autoEntryNeedsReview, true);
+  assert.equal(h.engine.stateView().events.find(r => r.event.id === tzaId)!.autoEntryNeedsReview, false);
   assert.equal(h.store.listEvents().filter(e => e.leg1.symbol === 'BITOUSDT').length, 1);
   assert.equal(h.store.getEvent('seed-a-tsll-tsla-2026-12-29')!.leg1.dividendUsd, 0);
   h.store.deleteEvent('seed-a-tsll-tsla-2026-12-29');
   h.restart();
   assert.equal(h.store.getEvent('seed-a-tsll-tsla-2026-12-29'), null);
+});
+
+test('旧页面重存不能授权已换标的的新条件，停用仍可进行', t => {
+  const h = liveHarness(t);
+  const initial = h.engine.upsertEvent({ ...crossEvent, binanceDividendUsd: 1.5 });
+  h.setClock(initial.cutoffUtcMs - 3_600_000);
+  const row = () => h.engine.stateView().events.find(r => r.event.id === initial.id)!;
+  const rule = { eventId: initial.id, mode: 'live', enabled: true, expectedEntryTerms: row().entryTerms };
+  const saved = h.engine.saveAutoRule(rule, 'save', 's1');
+  h.engine.upsertEvent({ ...crossEvent, leg1Symbol: 'EWT', leg2Symbol: 'EWT', binanceDividendUsd: 2 });
+  assert.throws(() => h.engine.saveAutoRule(rule, 'stale', 's1'), { code: 'event_changed' });
+  assert.throws(() => h.engine.saveAutoRule({ ...rule, expectedEntryTerms: undefined }, 'missing', 's1'), { code: 'event_changed' });
+  assert.equal(row().autoEntryNeedsReview, true);
+  assert.equal(row().autoRule?.updatedAt, saved.updatedAt);
+  h.engine.saveAutoRule({ ...rule, enabled: false }, 'disable', 's1');
+  assert.equal(row().autoRule?.enabled, false);
+  h.engine.saveAutoRule({ ...rule, expectedEntryTerms: row().entryTerms }, 'verified', 's1');
+  assert.equal(row().autoEntryNeedsReview, false);
+});
+
+for (const change of ['清空公告', '降低金额', '新增豁免', '撤销规则']) {
+  test('解析首腿合约期间' + change + '，停止新开且不发送任何委托', async t => {
+    const h = liveHarness(t);
+    const e = h.engine.upsertEvent({ ...crossEvent, binanceDividendUsd: 1.5 });
+    h.setClock(e.cutoffUtcMs - 3_600_000);
+    await h.accounts.saveHyperliquidXyz({ address: TEST_USER_ADDR, privateKey: TEST_AGENT_KEY }, signal);
+    const rule = { eventId: e.id, mode: 'live', enabled: true, expectedEntryTerms: autoEntryTerms(e) };
+    h.engine.saveAutoRule(rule, 'original', 's1');
+    await h.engine.refreshQuotes(signal);
+    let calls = 0;
+    h.hlClient.placeIocOrder = async () => { calls++; throw new Error('不应下单'); };
+    h.feed.resolveHlXyzAsset = async () => {
+      if (change === '新增豁免') {
+        h.engine.saveSettings({ expectedRevision: 2, settings: { exemptSymbols: ['EWYUSDT'] } }, 'exempt', 's1');
+      } else if (change === '撤销规则') {
+        h.engine.saveAutoRule({ ...rule, enabled: false }, 'off', 's1');
+      } else {
+        h.engine.upsertEvent({ ...crossEvent, binanceDividendUsd: change === '清空公告' ? undefined : 0.01 });
+      }
+      return { assetId: 110_001, szDecimals: 2 };
+    };
+    await h.engine.evaluateAutoRules(signal);
+    const job = h.store.listJobs()[0]!;
+    assert.equal(job.status, 'failed');
+    assert.match(job.message ?? '', /首腿发送前/);
+    assert.equal(calls, 0);
+    assert.equal(h.placed.length, 0);
+    assert.equal(h.store.listActivePositions().length, 0);
+  });
+}
+
+test('跨所开仓首腿委托的有效期不越过截止，超时不提交，减仓仍按正常期限执行', async () => {
+  let clock = Date.UTC(2026, 11, 15);
+  const expires: number[] = [];
+  const hl = createHlXyzClient({ now: () => clock, fetchImpl: async (_url, init) => {
+    expires.push(JSON.parse(String(init?.body)).expiresAfter);
+    return Response.json({ status: 'err', response: 'fixture' });
+  } });
+  const args = {
+    key: { address: TEST_USER_ADDR, privateKey: TEST_AGENT_KEY, agent: TEST_AGENT_ADDR, validUntil: clock + 60_000 },
+    coin: 'xyz:EWY', side: 'short' as const, price: 25, size: 10, assetId: 110001, szDecimals: 2,
+    reduceOnly: false, cloid: '0x' + 'ab'.repeat(16), signal, entryDeadline: clock + 5_000,
+  };
+  await hl.placeIocOrder(args);
+  assert.deepEqual(expires, [args.entryDeadline - 1]);
+  clock = args.entryDeadline;
+  assert.match((await hl.placeIocOrder(args)).error ?? '', /开仓截止/);
+  assert.equal(expires.length, 1);
+  await hl.placeIocOrder({ ...args, entryDeadline: undefined, reduceOnly: true });
+  assert.equal(expires.length, 2);
+  assert.ok(expires[1]! >= clock + 30_000);
+});
+
+test('自定义切价按规则的退出延迟校验结算，手动预览独立，计划过晚不能报机会', async t => {
+  const h = liveHarness(t);
+  const settlement = h.store.getEvent(crossEvent.id)!.cutoffUtcMs;
+  const now = settlement - 2 * 3_600_000;
+  h.setClock(now);
+  const custom = { ...crossEvent, binanceDividendUsd: 1, cutoffUtcMs: settlement + 4 * 3_600_000 };
+  const early = h.engine.upsertEvent(custom);
+  const eventId = early.id;
+  await h.engine.refreshQuotes(signal);
+  const row = () => h.engine.stateView().events.find(r => r.event.id === eventId)!;
+  assert.equal(row().pricing.executable, false);
+  assert.equal(row().pricing.grossDividendLeg1Bp, 0);
+  assert.match(row().pricing.blockReasons.join(), /计划建仓/);
+  h.engine.evaluateOpportunityAlerts();
+  assert.equal(h.store.wasAlertSentRecently('opp:' + eventId + ':' + early.exDate, 10_000, now), false);
+  const manual = await h.engine.previewOpen({ eventId, mode: 'shadow' }, signal);
+  assert.ok(manual.pricing.grossDividendLeg1Bp > 0);
+  h.engine.upsertEvent({ ...custom, cutoffUtcMs: settlement - 3_600_000 });
+  await assert.rejects(h.engine.previewOpen({ eventId, mode: 'shadow' }, signal), /计划平仓早于/);
+  const rule = { eventId, enabled: true, mode: 'shadow', expectedEntryTerms: row().entryTerms };
+  h.engine.saveAutoRule({ ...rule, exitAfterCutoffMinutes: 45 }, 'too-early', 's1');
+  await h.engine.evaluateAutoRules(signal);
+  assert.equal(h.store.listJobs().length, 0);
+  h.engine.saveAutoRule({ ...rule, exitAfterCutoffMinutes: 65 }, 'ok', 's1');
+  await h.engine.evaluateAutoRules(signal);
+  assert.equal(h.store.listActivePositions().length, 1);
+  assert.deepEqual(row().activeModes, ['shadow']);
 });

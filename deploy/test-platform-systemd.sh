@@ -669,7 +669,9 @@ node -e '
 ' "$status_body" "$host_body"
 
 echo 'Masking DEX unit preserves /dev/null symlink across upgrades and warns compatibly'
-systemctl mask --force "$dex"
+rm -f "$unitdir/$dex.service"
+systemctl daemon-reload
+systemctl mask "$dex"
 bash "$root/deploy/install.sh" --package "$fixture/release-1" >"$fixture/out" 2>&1
 [[ -L "$unitdir/$dex.service" && "$(readlink -- "$unitdir/$dex.service")" == /dev/null ]]
 [[ $(systemctl show -p UnitFileState --value "$dex") == masked ]]
@@ -1100,7 +1102,9 @@ install_release 8
 systemctl is-active --quiet "$service-crowdsec.timer"
 
 echo 'Masked crowdsec timer and update path keep /dev/null symlinks across upgrades'
-systemctl mask --force "$service-crowdsec.timer" "$service-update.path"
+rm -f "$unitdir/$service-crowdsec.timer" "$unitdir/$service-update.path"
+systemctl daemon-reload
+systemctl mask "$service-crowdsec.timer" "$service-update.path"
 install_release 8
 [[ -L "$unitdir/$service-crowdsec.timer" && "$(readlink -- "$unitdir/$service-crowdsec.timer")" == /dev/null ]]
 [[ -L "$unitdir/$service-update.path" && "$(readlink -- "$unitdir/$service-update.path")" == /dev/null ]]

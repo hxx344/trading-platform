@@ -663,7 +663,8 @@ status_body=$(curl --noproxy '*' -fsS --max-time 3 -b "$fixture/cookie" "$(url /
 host_body=$(curl --noproxy '*' -fsS --max-time 3 -b "$fixture/cookie" "$(url /api/host)")
 node -e '
   const status = JSON.parse(process.argv[1]), host = JSON.parse(process.argv[2]);
-  if (status.health.dependencies.dex !== undefined) process.exit(1);
+  if (status.dependencies.dex !== undefined) process.exit(1);
+  if ((status.dependencies.incidents ?? []).some(i => i.key === "dex")) process.exit(1);
   if (host.connections.some(c => c.id === "dex")) process.exit(1);
 ' "$status_body" "$host_body"
 

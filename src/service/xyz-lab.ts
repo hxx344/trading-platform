@@ -476,7 +476,9 @@ export function createXyzLabReader(options?: {
       const key = `${endpoint}:${detail}`;
       const prevAt = loggedAt.get(key);
       if (prevAt !== undefined && now - prevAt < LOG_THROTTLE_MS) return;
-      if (loggedAt.size >= 64) {
+      if (prevAt !== undefined) {
+        loggedAt.delete(key);
+      } else if (loggedAt.size >= 64) {
         const oldest = loggedAt.keys().next().value;
         if (oldest !== undefined) loggedAt.delete(oldest);
       }

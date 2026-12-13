@@ -1332,7 +1332,7 @@ is_unit_masked() {
 }
 xyz_ladder_taking_over() {
   local load active
-  if [[ "$TEST_MODE" == 1 ]]; then [[ "${TP_TEST_XYZ_LADDER:-0}" == 1 ]]; return $?; fi
+  if [[ "$TEST_MODE" == 1 ]]; then [[ "${TP_TEST_XYZ_LADDER:-0}" == 1 ]] && return 0 || return 1; fi
   load=$(systemctl show -p LoadState --value "$XYZ_LADDER_SERVICE" 2>/dev/null || true)
   [[ "$load" == loaded ]] || return 1
   active=$(systemctl show -p ActiveState --value "$XYZ_LADDER_SERVICE" 2>/dev/null || true)
@@ -1382,7 +1382,7 @@ stop_dex_standby() { # ensures DEX is inactive with MainPID=0; echoes stopped|un
     if ((stopped)); then printf 'stopped\n'; else printf 'unchanged\n'; fi
     return 0
   fi
-  log "未能确认 $DEX 已停止（ActiveState=${state:-未知}，MainPID=${pid:-未知}），外部原型接管已中止。"
+  printf '未能确认 %s 已停止（ActiveState=%s，MainPID=%s），外部原型接管已中止。\n' "$DEX" "${state:-未知}" "${pid:-未知}" >&2
   return 1
 }
 prepare_record() {
@@ -1795,8 +1795,16 @@ activate() {
         stop_dex_standby >/dev/null || return 1
       fi
       if [[ "$(read_value "$DEX_DB_MARK")" == dex ]]; then
-        # move-db.ts is not part of the DEX fingerprint, so a pinned DEX release may carry an older copy: prefer the target's.
-        if [[ -f "$target/src/dex/move-db.ts" ]]; then dex_from=$target; else dex_from=$(readlink -f "$APP_DIR/dex" 2>/dev/null || true); fi
+        # move-db.ts is not part of the DEX fingerprint, and masked mode removes $APP_DIR/dex: fall back to current/previous/executor.
+        dex_from=''
+        for dex_candidate_dir in "$target" "$(readlink -f "$APP_DIR/dex" 2>/dev/null || true)" \
+            "$(readlink -f "$APP_DIR/current" 2>/dev/null || true)" "${previous_dir:-}" \
+            "$(read_value "$from/dex")" "$(read_value "$from/executor")"; do
+          if [[ -n "$dex_candidate_dir" && -f "$dex_candidate_dir/src/dex/move-db.ts" ]]; then
+            dex_from=$dex_candidate_dir
+            break
+          fi
+        done
         [[ -n "$dex_from" && -f "$dex_from/src/dex/move-db.ts" ]] || { log '找不到 DEX 价差组件目录，无法把库交回执行服务。'; return 1; }
         copy_dex_db "$dex_from" "$DEX_USER" "$DEX_STATE" "$SERVICE_USER" "$DATA_DIR" && set_dex_db executor || return 1
         changes+=('DEX 价差库已交回执行服务')

@@ -48,7 +48,9 @@ export function useVarLighterState(onExpired: () => void, intervalMs = STATE_REF
 
 export function VarLighterPage({ tab, enabled = null, onExpired }: { tab: VarLighterTab; enabled?: boolean | null; onExpired: () => void }) {
   const independent = INDEPENDENT_TABS.has(tab);
-  const active = enabled !== false;
+  // While /api/shell is still pending (enabled === null), wait before polling /api/varlighter/* so disabled/external modes emit zero 404s.
+  const shellPending = enabled === null;
+  const active = enabled === undefined ? true : enabled === true;
   const live = useVarLighterState(onExpired, independent ? STATE_BACKGROUND_REFRESH_MS : STATE_REFRESH_MS, active);
   const { data, error, status, receivedAt } = live;
   const failure = readFailure(live);
@@ -70,6 +72,13 @@ export function VarLighterPage({ tab, enabled = null, onExpired }: { tab: VarLig
       >
         <a className="button" href="#/xyz-lab">前往 XYZ–IO 迭代（#/xyz-lab）</a>
       </StatePanel>
+    </div>;
+  }
+
+  if (shellPending) {
+    return <div className="vl-page" data-varlighter>
+      <header className="wb-heading"><div><h1>DEX 价差</h1></div></header>
+      <StatePanel kind="loading" title="读取模块状态中…" />
     </div>;
   }
 

@@ -387,7 +387,7 @@ for (const size of [viewport, mobile]) test('研究室异常诊断提示、未�
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
   assert.equal(await panel.locator('[style]').count(), 0);
 
-  // 6) DEX 未启用时访问 #/varlighter 不发轮询请求，引导前往 #/xyz-lab
+  // 6) DEX 未启用时访问 #/varlighter 与子页签（含冷启动直达）均不发轮询请求，引导前往 #/xyz-lab
   await page.evaluate(() => { location.hash = '#/varlighter'; });
   const vlPage = page.locator('[data-varlighter]');
   await vlPage.getByText('DEX 价差服务未开启或已由外部原型接管').waitFor();
@@ -396,4 +396,15 @@ for (const size of [viewport, mobile]) test('研究室异常诊断提示、未�
   await vlPage.getByRole('link', { name: /前往 XYZ–IO 迭代/ }).click();
   await panel.waitFor();
   assert.equal(await page.evaluate(() => location.hash), '#/xyz-lab');
+
+  // 冷启动直接打开 #/varlighter/arb（在 /api/shell 返回前即拦截子页签轮询）
+  const coldPage = await openPage(t, browser, site, size);
+  let coldVarRequests = 0;
+  await coldPage.route('**/api/varlighter/**', async route => {
+    coldVarRequests++;
+    await route.abort();
+  });
+  await coldPage.goto(site.origin + '/#/varlighter/arb');
+  await coldPage.locator('[data-varlighter]').getByText('DEX 价差服务未开启或已由外部原型接管').waitFor();
+  assert.equal(coldVarRequests, 0, '冷启动直达 #/varlighter/arb 在 /api/shell 就绪前亦不得发 /api/varlighter/* 请求');
 });

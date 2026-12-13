@@ -4005,7 +4005,7 @@ export class WickEngine {
    * 所以按降级对账的节奏继续核对挂单与成交，并重发撤单直到全部落地：报价器槽位里的接针单、
    * 账本上仍活动但没有槽位的接针单（停机后重启、冷启动那次撤单失败的遗留）、平仓 maker 挂单
    *（平仓器还在跟踪的由它撤；撤单失败后已被它放弃跟踪的，按账本里的原编号撤）。
-   * 不恢复报价，不推进平仓。
+   * 不恢复报价，不主动推进平仓；撤销回报里带出的成交仍按原路径入账并配平 Binance 腿。
    */
   private sweepWhileHalted(at: number, signal: AbortSignal): void {
     if (this.mode !== 'live' || this.reconcileInFlight) return;

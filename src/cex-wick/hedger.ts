@@ -318,10 +318,10 @@ export class WickHedger {
       let target: WickPositionRecord;
       if (existing) {
         const repriced = isZero(delta.qty);
-        // 只因「累计成交量低于 Binance 最小下单量」转人工、Binance 一侧从未发过单也没有任何平仓记账的仓位：
+        // 只因「累计成交量低于 Binance 最小下单门槛（最小数量或最小名义额）」转人工、Binance 一侧从未发过单也没有任何平仓记账的仓位：
         // 同一接针单在撤单落地前继续成交时，按累计未对冲量重新对冲，不能让后续成交裸露。
         // 其他来源的转人工（规则核验失败、发单前中止、冷启动裸露等，数量可能很大且人工可能已处置）
-        // 和发过对冲单的仓位（含结果未知）仍只转人工，不重发。人工若已平掉此前的零头，多对冲的量小于 Binance 最小下单量。
+        // 和发过对冲单的仓位（含结果未知）仍只转人工，不重发。人工若已平掉此前的零头，多对冲的量小于 Binance 最小下单门槛。
         const rehedge = !repriced && existing.status === 'attention'
           && existing.attentionReason?.includes(BELOW_MIN_HEDGE_REASON) === true
           && isZero(existing.binanceQty) && isZero(existing.binanceClosedQty) && isZero(existing.catchClosedQty)
@@ -478,7 +478,7 @@ export class WickHedger {
     } else if (updated.status === 'hedged') {
       if (claimed.rehedged) {
         // 此前的转人工告警要求人工平清零碎仓位；现在已配平，必须明确撤回那条指令。
-        this.onAlert('fault', `【CEX 接针已自动补对冲】${updated.venue.toUpperCase()} ${updated.symbol}：此前因成交量低于 Binance 最小下单量转人工的仓位，同一接针单后续成交后已按累计量 ${updated.binanceQty} 对冲；请勿再手工平掉该零碎仓位。引擎仍处于停机状态，核对无误后再恢复`);
+        this.onAlert('fault', `【CEX 接针已自动补对冲】${updated.venue.toUpperCase()} ${updated.symbol}：此前因成交量低于 Binance 最小下单门槛转人工的仓位，同一接针单后续成交后已按累计量 ${updated.binanceQty} 对冲；请勿再手工平掉该零碎仓位。引擎仍处于停机状态，核对无误后再恢复`);
       }
       const advStr = updated.adverseSelectionBps !== null && updated.adverseSelectionBps !== undefined
         ? `，逆选滑点 ${updated.adverseSelectionBps} bps`
@@ -828,7 +828,8 @@ export class WickHedger {
 
       const estNotional = mul(sendQty, refPrice);
       if (!reduceOnly && cmp(estNotional, rules.minNotional) < 0) {
-        // 一笔都没发、只因名义额不够退出：与「数量不够最小下单量」同属可续对冲的来源，原因里带同一个标记。
+        // 零成交、此前没有报错、只因名义额不够退出：与「数量不够最小下单量」同属可续对冲的来源，原因里带同一个标记。
+        // 续对冲另要求该仓位没有任何对冲记录，所以前几轮已发过单的不会被放行。
         if (role === 'hedge' && isZero(totalFilled) && lastError === null) {
           lastError = `成交量 ${targetQty}（约 $${Number(estNotional).toFixed(1)}）${BELOW_MIN_HEDGE_REASON}（最小名义额 ${rules.minNotional}），无法自动对冲，请人工平清 ${venue.toUpperCase()} 零碎仓位`;
         }

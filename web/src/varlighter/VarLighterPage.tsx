@@ -46,7 +46,7 @@ export function useVarLighterState(onExpired: () => void, intervalMs = STATE_REF
   return useLiveResource<StateView>(STATE_PATH, { intervalMs, timeoutMs: READ_TIMEOUT_MS, parse: parseState, enabled, onExpired });
 }
 
-export function VarLighterPage({ tab, enabled = null, onExpired }: { tab: VarLighterTab; enabled?: boolean | null; onExpired: () => void }) {
+export function VarLighterPage({ tab, enabled, onExpired }: { tab: VarLighterTab; enabled?: boolean | null; onExpired: () => void }) {
   const independent = INDEPENDENT_TABS.has(tab);
   // While /api/shell is still pending (enabled === null), wait before polling /api/varlighter/* so disabled/external modes emit zero 404s.
   const shellPending = enabled === null;

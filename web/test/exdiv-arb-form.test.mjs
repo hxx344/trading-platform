@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  defaultEventDraft, filterAndSortEvents, formatBp, formatCountdown,
+  autoRuleToDraft, defaultEventDraft, filterAndSortEvents, formatBp, formatCountdown,
   formatCutoffUtc8, formatFundingFlow, formatFundingNet, settingsToDraft, validateAutoRuleDraft, validateEventDraft,
   validateSettingsDraft,
 } from '../src/exdiv-arb-form.ts';
@@ -175,4 +175,17 @@ test('按收益排序时可开机会优先，按时间排序仍展示最近的�
   const ready = row(true, 50, 2);
   assert.equal(filterAndSortEvents([watch, ready], 'ALL', true, 'yield')[0], ready);
   assert.equal(filterAndSortEvents([ready, watch], 'ALL', true, 'time')[0], watch);
+});
+
+test('未编辑的规则重新载入，只有相同交易条件且仍启用的实盘规则保留豁免确认', () => {
+  const saved = { eventId: 'same', enabled: true, mode: 'live', entryTerms: 'AAA', confirmUnverifiedExemption: true,
+    entryLeadMinutes: 180, entryStopBeforeMinutes: 5, minNetYieldBp: 30, maxNegFundingBp: 20, sliceNotionalUsd: 100,
+    maxTotalNotionalUsd: 200, exitAfterCutoffMinutes: 15 };
+  const draft = (terms, patch = {}) => autoRuleToDraft({ ...saved, ...patch }, saved.eventId, undefined, terms);
+  assert.equal(draft('AAA').confirmUnverifiedExemption, true);
+  assert.equal(draft('CCC').confirmUnverifiedExemption, false);
+  assert.equal(draft('AAA', { enabled: false }).confirmUnverifiedExemption, false);
+  const opts = { maxSingleNotionalUsd: 2000, unverifiedExemption: true };
+  assert.equal(validateAutoRuleDraft(draft('CCC'), opts).ok, false);
+  assert.equal(validateAutoRuleDraft({ ...draft('CCC'), confirmUnverifiedExemption: true }, opts).ok, true);
 });

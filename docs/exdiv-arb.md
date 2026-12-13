@@ -22,7 +22,7 @@
 | URNM | 12 月 17 日 | [Sprott 10 月 31 日年末估算](https://sprottetfs.com/media/gd4eydrl/sprott-etfs-2026-estimated-year-end-distributions.pdf)三项均为 0 |
 | TSLL/TSLA、BITO/BTC | 12 月 29 日、23 日 | [Direxion](https://www.direxion.com/etf-distributions) 和 [ProShares](https://www.proshares.com/resources/distributions/dividends-in-proshares-crypto-funds-and-OILK) 计划窗口，先按零金额观察，核对本期公告后填写路径 A 分红 |
 
-[币安美股合约规则](https://www.binance.com/en/support/faq/detail/7ced719b5e9a4859a1864c2fe657309f)规定平台估算一般提前 4–12 小时公告，与发行方实派之间的差额不补。路径 C 使用「编辑」中的 `binanceDividendUsd` 单独录入，空白待核，零表示公告为零。均只观察，不触发开仓或机会告警。修改日期、路径或标的时页面清空该值。交易条件变化或缺少币安公告时，已启用规则只保留原有退出能力，补全金额并核对、重存后才能按新条件开仓。条件未变的 A/B 旧规则沿用。启用规则须携带榜单返回的 `entryTerms` 作为 `expectedEntryTerms`，与当前交易条件不同则拒绝保存。停用不受此限制。自动预览采用规则指定的退出延迟。
+[币安美股合约规则](https://www.binance.com/en/support/faq/detail/7ced719b5e9a4859a1864c2fe657309f)规定平台估算一般提前 4–12 小时公告，与发行方实派之间的差额不补。路径 C 使用「编辑」中的 `binanceDividendUsd` 单独录入，空白待核，零表示公告为零。均只观察，不触发开仓或机会告警。修改日期、路径或标的时页面清空该值。交易条件变化或缺少币安公告时，已启用规则只保留原有退出能力，补全金额并核对、重存后才能按新条件开仓。条件未变的 A/B 旧规则沿用。启用规则须携带榜单返回的 `entryTerms` 作为 `expectedEntryTerms`，与当前交易条件不同则拒绝保存。停用不受此限制。更换交易条件或停用规则后，未核实标的的实盘豁免确认须重新勾选。自动预览采用规则指定的退出延迟。
 
 路径 C 同标的、非豁免的币安腿在 15:30 ET 调频，16:00–20:00 ET 共 5 个普通整点。19:30 至 20:01 ET 只减仓，20:00 先普通后特殊，20:01 恢复。平台提前 20 秒停止新开，冬令时北京时间 08:29:40，夏令时 07:29:40。开仓首腿解析合约后重读事件、豁免和规则状态，并将 HL 委托有效期限制在截止前。此缓冲不能保证第二腿一定成交。自定义切价不能推迟交易所截止。已成交的首腿仍继续核单对冲，失败时转人工处理。路径 A/B 假设分红腿豁免，沿用各自普通周期和原有未核实提醒。
 

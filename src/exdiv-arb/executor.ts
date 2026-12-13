@@ -698,7 +698,9 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       const minNetYieldBp = num(body.minNetYieldBp, 40, -500, 10_000, '最低净收益门槛');
       const maxNegFundingBp = num(body.maxNegFundingBp, 50, 0, 1_000, '最大负资金费容忍');
       const exitAfterCutoffMinutes = num(body.exitAfterCutoffMinutes, settings.defaultExitHoldMinutes, 1, 1440, '除息后平仓延迟');
-      const confirmUnverifiedExemption = Boolean(body.confirmUnverifiedExemption);
+      // 停用不要求旧页面先刷新，也不可把旧标的豁免确认写回当前条件。
+      const confirmUnverifiedExemption = enabled && mode === 'live' && event.exemptionStatus === 'unverified'
+        && body.confirmUnverifiedExemption === true;
 
       if (enabled && (event.path === 'C' || event.path === 'A' && event.leg1.dividendUsd === 0)) {
         // 已过窗口仍允许为已有仓位保存退出规则，但禁止用待核金额启用新开仓。

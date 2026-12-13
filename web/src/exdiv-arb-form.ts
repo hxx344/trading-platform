@@ -422,7 +422,8 @@ export function autoRuleToDraft(rule: ExDivAutoRule | null, eventId: string, set
       sliceNotionalUsd: String(rule.sliceNotionalUsd),
       maxTotalNotionalUsd: String(rule.maxTotalNotionalUsd),
       exitAfterCutoffMinutes: String(rule.exitAfterCutoffMinutes),
-      confirmUnverifiedExemption: rule.confirmUnverifiedExemption,
+      confirmUnverifiedExemption: rule.enabled && rule.mode === 'live'
+        && !!expectedEntryTerms && rule.entryTerms === expectedEntryTerms && rule.confirmUnverifiedExemption,
     };
   }
   const defUsd = settings?.defaultNotionalUsd ?? 500;

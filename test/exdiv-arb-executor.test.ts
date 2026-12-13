@@ -1405,4 +1405,23 @@ test('自定义切价按规则的退出延迟校验结算，手动预览独立�
   await h.engine.evaluateAutoRules(signal);
   assert.equal(h.store.listActivePositions().length, 1);
   assert.deepEqual(row().activeModes, ['shadow']);
+  h.setClock(settlement + 60_000);
+  const exitOnly = h.engine.saveAutoRule({ ...rule, entryLeadMinutes: 10, exitAfterCutoffMinutes: 65 }, 'exit-only', 's1');
+  assert.equal(exitOnly.enabled, true);
+});
+
+test('换标的后旧页面可以停用，但旧豁免勾选不可授权新标的重新启用', t => {
+  const h = liveHarness(t);
+  const eventId = liveEvent.id;
+  const old = { eventId, enabled: true, mode: 'live', confirmUnverifiedExemption: true,
+    expectedEntryTerms: autoEntryTerms(h.store.getEvent(eventId)!) };
+  assert.equal(h.engine.saveAutoRule(old, 'first', 's1').confirmUnverifiedExemption, true);
+  const changed = h.engine.upsertEvent({ ...liveEvent, leg1Symbol: 'CCCUSDT' });
+  const stopped = h.engine.saveAutoRule({ ...old, enabled: false }, 'stop', 's1');
+  assert.equal(stopped.confirmUnverifiedExemption, false);
+  const restart = { ...stopped, enabled: true, expectedEntryTerms: autoEntryTerms(changed) };
+  assert.throws(() => h.engine.saveAutoRule(restart, 'unchecked', 's1'), { code: 'unverified_exemption_required' });
+  assert.throws(() => h.engine.saveAutoRule({ ...restart, confirmUnverifiedExemption: 'false' }, 'string', 's1'), /人工核实/);
+  assert.equal(h.store.getAutoRuleByEvent(eventId)!.enabled, false);
+  assert.equal(h.engine.saveAutoRule({ ...restart, confirmUnverifiedExemption: true }, 'rechecked', 's1').enabled, true);
 });

@@ -167,7 +167,7 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
           {view !== 'overview' ? example : null}
           {view === 'overview' ? <Overview data={data as LoadedLedger} history={matched} chart={matched ? <AssetTrend trend={trend} range={range} onRange={setRange} onHistory={goHistory} />
               : historyError ? <StatePanel kind="error" title="读取资产变化失败" detail={historyError} /> : <StatePanel kind="loading" title="读取资产变化…" />} version={version} example={example} writer={writer} onWithdrawals={goWithdrawals} onConnect={connect} onExpired={onExpired} />
-            : view === 'history' ? <History history={matched} error={historyError} />
+            : view === 'history' ? <History key={data.importedAt + '/' + data.ledger.dataKind} history={matched} error={historyError} />
             : view === 'withdrawals' ? <Withdrawals view={withdrawals.data?.imported ? withdrawals.data : null} today={data.today} error={readFailure(withdrawals)} writer={writer} />
             : <LazyBoundary key="asset-connections" what="交易所连接管理" className="notice"><Suspense fallback={<StatePanel kind="loading" title="加载交易所连接…" />}><ConnectionsView connections={data.ledger.connections} accounts={data.ledger.asterAccounts} evmWallets={data.evmWallets} now={Date.now()} writer={writer} opened={connecting} onOpen={setConnecting} onExpired={onExpired} onVarSessionChanged={onVarSessionChanged} /></Suspense></LazyBoundary>}
           <footer className="page-footer">{VIEW_DESCRIPTIONS[view]} · {data.ledger.dataKind === 'example' ? '示例账本 · 尚未导入原表' : '源自《资产统计.xlsx》'} · 起始持仓 {data.ledger.baselineDate} · 自 {data.ledger.startedAt} 开始更新</footer>

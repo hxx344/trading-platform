@@ -34,7 +34,7 @@ async function ledgerPage(t, breakChunk = false) {
     const ledger = () => ({ ...view, ledger: { ...view.ledger, dataKind: personal ? 'personal' : 'example' } });
     return { views: { asset: {
       state: store.state, history: async () => ({ ...await store.history(), dataKind: personal ? 'personal' : 'example' }),
-      dailyChanges: store.dailyChanges, withdrawals: store.withdrawals,
+      period: store.period, dailyChanges: store.dailyChanges, withdrawals: store.withdrawals,
       ledger: () => { calls.ledger++; return ledger(); }, sync: () => { calls.sync++; return ledger(); },
       importSource(body) {
         const fingerprint = body.source?.file ?? 'fixture';
@@ -173,6 +173,23 @@ test('另一窗口导入后个人历史先到，示例账本不显示个人历�
   await visibleText(page.locator('.page-footer'), /源自《资产统计.xlsx》/);
   await trend.waitFor();
   assert.notEqual(await page.locator('.range-change .kpi-value').innerText(), oldRate);
+});
+
+test('账本来源切换后，即使期次编号相同也关闭原来的快照明细', async t => {
+  const { page, personal } = await ledgerPage(t);
+  await page.getByRole('button', { name: /历史记录/ }).first().click();
+  const select = page.getByRole('button', { name: '查看明细', exact: true }).first();
+  await select.click();
+  const detail = page.locator('.period-detail');
+  await detail.locator('table').first().waitFor();
+  assert.equal(await select.getAttribute('aria-pressed'), 'true');
+  personal(true);
+  await hidden(page, true);
+  await hidden(page, false);
+  await visibleText(page.locator('.page-footer'), /源自《资产统计.xlsx》/);
+  await select.waitFor();
+  assert.equal(await detail.count(), 0);
+  assert.equal(await select.getAttribute('aria-pressed'), 'false');
 });
 
 test('#62 连选文件时忽略迟到的文件读取及服务端预览，只导入最后一份', async t => {

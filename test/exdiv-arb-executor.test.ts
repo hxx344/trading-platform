@@ -1538,3 +1538,46 @@ test('实盘双腿：首腿发出后调用方取消（关页、停机）不影�
   assert.equal(drained, true);
   store3.close();
 });
+
+test('实盘双腿：首腿下单与核单耗时不占对冲腿的时限，首腿变慢时对冲腿照常发出', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-exdiv-slow-'));
+  const nowMs = Date.UTC(2026, 11, 22, 22, 0, 0);
+  const store = openExDivStore(dir, () => nowMs);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const hlClient = makeFakeHlClient();
+  const accounts = createExDivAccounts({
+    dataDir: dir,
+    oilBinanceBinding: OIL_BINDING,
+    oilBinanceCredentials: { apiKey: 'oil-key-12345678901234', apiSecret: 'oil-sec-12345678901234' },
+    hlClient,
+  });
+  const settleTimeoutMs = 200;
+  const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+  const seen: string[] = [];
+  const binanceAdapter: ExDivBinanceAdapter = {
+    async placeIoc(params) {
+      if (params.symbol === 'SOXSUSDT') {
+        // 首腿下单比整个阶段时限还慢，且结果不确定。
+        await wait(settleTimeoutMs + 100);
+        seen.push('place:leg1');
+        return { status: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: null, error: 'timeout' };
+      }
+      seen.push(`place:leg2:${params.signal.aborted}`);
+      if (params.signal.aborted) return { status: 'rejected', filledQty: '0', avgPrice: null, remoteOrderId: null, error: '请求已取消，未发送' };
+      return { status: 'filled', filledQty: params.quantity, avgPrice: '34.2', remoteOrderId: 'bn-l2', error: null };
+    },
+    async queryOrder(params) {
+      await wait(settleTimeoutMs / 2);
+      seen.push(`query:leg1:${params.signal.aborted}`);
+      if (params.signal.aborted) return { status: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: null, error: 'aborted' };
+      return { status: 'filled', filledQty: params.quantity, avgPrice: '6.85', remoteOrderId: 'bn-l1', error: null };
+    },
+  };
+  const engine = createExDivEngine({ store, feed: makeFakeFeed(() => nowMs), accounts, hlClient, binanceAdapter, now: () => nowMs, settleTimeoutMs });
+  engine.saveSettings({ expectedRevision: 1, settings: { mode: 'live' } }, 'req-set-live', 'sess-1');
+  const preview = await engine.previewOpen({ eventId: 'seed-b-soxs-soxl-2026-12-29', notionalLeg1Usd: 500, mode: 'live' }, new AbortController().signal);
+  const result = await engine.executeOpen({ requestId: 'req-slow-1', previewId: preview.previewId }, 'req-slow-1', 'sess-1', new AbortController().signal) as { job: ExDivJob; position: ExDivPosition | null };
+  assert.deepEqual(seen, ['place:leg1', 'query:leg1:false', 'place:leg2:false']);
+  assert.equal(result.job.status, 'completed');
+  assert.equal(result.position?.status, 'open');
+});

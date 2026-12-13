@@ -453,6 +453,7 @@ export class WickEngine {
   private lastReconcileAt = 0;
   /** 最近一次进入 halted 的时刻；停机后的撤单巡检要让开停机当下发出的那次全撤。 */
   private haltedAt = 0;
+  private readonly haltSweepLogged = new Map<string, { pending: number; at: number }>();
   private lastBalanceAt = 0;
   private lastBasisPollAt = 0;
   private lastPruneAt = 0;
@@ -4001,7 +4002,8 @@ export class WickEngine {
 
   /**
    * 实盘停机后的只减险巡检：停机时那一次全撤可能正好失败（停机原因常常就是场馆异常），
-   * 所以按降级对账的节奏继续核对挂单与成交，并对仍留在场内的远档挂单重发撤单，直到全部落地。
+   * 所以按降级对账的节奏继续核对挂单与成交，并重发撤单直到全部落地：报价器槽位里的接针单、
+   * 账本上仍活动但没有槽位的接针单（停机后重启、冷启动那次撤单失败的遗留）、平仓 maker 挂单。
    * 不恢复报价，不推进平仓。
    */
   private sweepWhileHalted(at: number, signal: AbortSignal): void {
@@ -4014,10 +4016,31 @@ export class WickEngine {
       await this.reconcileLiveState(signal);
       for (const rt of this.venueRuntimes.values()) {
         if (this.status !== 'halted' || this.stopping || signal.aborted) return;
-        if (rt.quoter.activeOrderCount() === 0) continue;
-        const result = await rt.quoter.cancelAll('live', signal, { repeatCooldownMs: RECONCILE_DEGRADED_MS });
-        if (result.failed > 0) this.log(`${rt.venue.toUpperCase()} 停机后仍有 ${result.failed} 笔接针挂单未确认撤销，下一轮继续核对并重撤`);
+        let pending = 0;
+        if (rt.quoter.activeOrderCount() > 0) {
+          pending += (await rt.quoter.cancelAll('live', signal, { repeatCooldownMs: RECONCILE_DEGRADED_MS })).failed;
+        }
+        const slotted = new Set(rt.quoter.listSlotSummaries().map(slot => slot.clientOrderId));
+        for (const order of this.store.listActiveOrders('live', rt.venue)) {
+          if (this.status !== 'halted' || this.stopping || signal.aborted) return;
+          if (slotted.has(order.clientOrderId) || roleOfCatchClientOrderId(rt.venue, order.clientOrderId) !== 'catch') continue;
+          try {
+            const res = await rt.adapter.cancelOrder(order.symbol, order.clientOrderId, { signal, beforeSend: () => undefined, orderId: order.exchangeOrderId });
+            const final = 'missing' in res
+              ? await rt.adapter.queryOrder(order.symbol, order.clientOrderId, { signal, orderId: order.exchangeOrderId })
+              : res;
+            if (final) await this.ingestColdStartOrder(final, signal);
+          } catch { /* 下一轮重试 */ }
+          if (this.store.getOrder(order.clientOrderId)?.closedAt == null) pending++;
+        }
+        // 数量变化时或每分钟记一次，场馆长时间不确认时不刷屏。
+        const last = this.haltSweepLogged.get(rt.venue);
+        if (pending > 0 && (!last || last.pending !== pending || at - last.at >= 60_000)) {
+          this.haltSweepLogged.set(rt.venue, { pending, at });
+          this.log(`${rt.venue.toUpperCase()} 停机后仍有 ${pending} 笔接针挂单未确认撤销，继续核对并重撤`);
+        } else if (pending === 0) this.haltSweepLogged.delete(rt.venue);
       }
+      if (this.status === 'halted' && !this.stopping && !signal.aborted) await this.unwinder.cancelAllMakerUnwinds(signal, this.config);
     })().catch(error => {
       if (!this.stopping) this.log(`停机后撤单巡检异常：${sanitizeErrorText(error)}`);
     }).finally(() => {

@@ -32,6 +32,8 @@ import {
 
 const UNKNOWN_BACKOFF_MS = [1_500, 2_500, 3_500, 4_000, 4_500, 5_000, 5_000];
 const UNKNOWN_MAX_ELAPSED_MS = 30_000;
+/** 「累计成交量不够 Binance 最小下单量」这一种转人工原因的标记；只有它允许同一接针单后续成交时自动补对冲。 */
+const BELOW_MIN_HEDGE_REASON = '低于 Binance 最小下单门槛';
 
 /** Binance USDT-M position mode is account-wide. A balance alone and a cached identity cannot prove it. */
 export async function verifySharedBinanceMode(
@@ -301,7 +303,7 @@ export class WickHedger {
           if (closedPos && closedPos.status === 'closed' && closedPos.netPnlUsd !== null) {
             const repriced: WickPositionRecord = { ...closedPos, ...pnlForPosition(this.store, closedPos), updatedAt: at };
             this.store.upsertPosition(repriced);
-            return { target: repriced, deltaQty: '0' };
+            return { target: repriced, deltaQty: '0', rehedged: false };
           }
         }
         return null;
@@ -316,10 +318,12 @@ export class WickHedger {
       let target: WickPositionRecord;
       if (existing) {
         const repriced = isZero(delta.qty);
-        // 已转人工、但 Binance 一侧从未发过单也没有任何平仓记账的仓位（典型：首笔成交低于 Binance 最小下单量）：
+        // 只因「累计成交量低于 Binance 最小下单量」转人工、Binance 一侧从未发过单也没有任何平仓记账的仓位：
         // 同一接针单在撤单落地前继续成交时，按累计未对冲量重新对冲，不能让后续成交裸露。
-        // 发过对冲单的仓位（含结果未知）仍只转人工，不重发。
+        // 其他来源的转人工（规则核验失败、发单前中止、冷启动裸露等，数量可能很大且人工可能已处置）
+        // 和发过对冲单的仓位（含结果未知）仍只转人工，不重发。人工若已平掉此前的零头，多对冲的量小于 Binance 最小下单量。
         const rehedge = !repriced && existing.status === 'attention'
+          && existing.attentionReason?.includes(BELOW_MIN_HEDGE_REASON) === true
           && isZero(existing.binanceQty) && isZero(existing.binanceClosedQty) && isZero(existing.catchClosedQty)
           && this.store.listHedgesForPosition(existing.id).length === 0;
         const managed = existing.status === 'hedging' || existing.status === 'hedged' || rehedge;
@@ -381,7 +385,7 @@ export class WickHedger {
       if (!observed.positionId) {
         this.store.bindOrderPosition(fill.clientOrderId, target.id, at);
       }
-      return { target, deltaQty: delta.qty };
+      return { target, deltaQty: delta.qty, rehedged: existing?.status === 'attention' && target.status === 'hedging' };
     });
 
     if (!claimed) return null;
@@ -446,7 +450,7 @@ export class WickHedger {
           ...cur,
           residualQty: positiveResidual,
           status: 'attention',
-          attentionReason: `成交量 ${cur.catchQty} 低于 Binance 最小下单门槛，无法自动对冲，请人工平清 ${venue.toUpperCase()} 零碎仓位`,
+          attentionReason: `成交量 ${cur.catchQty} ${BELOW_MIN_HEDGE_REASON}，无法自动对冲，请人工平清 ${venue.toUpperCase()} 零碎仓位`,
           updatedAt: nowAt,
         };
         this.store.upsertPosition(attn);
@@ -472,6 +476,10 @@ export class WickHedger {
       this.onHaltRequired(updated.attentionReason ?? '存在未对冲裸露仓位', updated.id);
       this.onAlert('fault', `【CEX 接针异常转人工】${updated.venue.toUpperCase()} ${updated.symbol}：${sanitizeErrorText(updated.attentionReason)}`);
     } else if (updated.status === 'hedged') {
+      if (claimed.rehedged) {
+        // 此前的转人工告警要求人工平清零碎仓位；现在已配平，必须明确撤回那条指令。
+        this.onAlert('fault', `【CEX 接针已自动补对冲】${updated.venue.toUpperCase()} ${updated.symbol}：此前因成交量低于 Binance 最小下单量转人工的仓位，同一接针单后续成交后已按累计量 ${updated.binanceQty} 对冲；请勿再手工平掉该零碎仓位。引擎仍处于停机状态，核对无误后再恢复`);
+      }
       const advStr = updated.adverseSelectionBps !== null && updated.adverseSelectionBps !== undefined
         ? `，逆选滑点 ${updated.adverseSelectionBps} bps`
         : '';

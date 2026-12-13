@@ -1104,11 +1104,22 @@ test('首笔成交低于 Binance 最小下单量转人工后，同一接针单�
     assert.equal(second!.binanceQty, '30');
     assert.equal(state.sends.length, 1);
     assert.deepEqual([state.long, state.short], [0, 30]);
+    assert.ok(state.alerts.some(text => /已自动补对冲/.test(text) && /请勿再手工平掉/.test(text)), '补对冲后要撤回此前「人工平清零碎仓位」的指令');
     // 已发过对冲单的转人工仓位不走这条路：再有成交只转人工，不重发。
     engine.store.upsertPosition({ ...engine.store.getPosition(second!.id)!, status: 'attention', attentionReason: '人工核对中' });
     const third = await fill('gate', 'buy', 40, 't-cwm1', 40);
     assert.equal(third!.status, 'attention');
     assert.equal(state.sends.length, 1);
+    assert.deepEqual([state.long, state.short], [0, 30]);
+    // 其他来源的转人工（这里是规则核验失败）即使从未发过对冲单也不续对冲：数量可能很大，人工可能已在场内处置。
+    const other = await fill('gate', 'buy', 4, 't-cwm2', 40);
+    assert.notEqual(other!.id, first!.id);
+    assert.equal(other!.status, 'attention');
+    engine.store.upsertPosition({ ...engine.store.getPosition(other!.id)!, attentionReason: '无法核实 Binance 账户或合约规则：timeout' });
+    const otherNext = await fill('gate', 'buy', 30, 't-cwm2', 40);
+    assert.equal(otherNext!.status, 'attention');
+    assert.equal(otherNext!.catchQty, '30');
+    assert.equal(state.sends.length, 1, '非最小量来源的转人工仓位不得自动下对冲单');
     assert.deepEqual([state.long, state.short], [0, 30]);
   } finally {
     await engine.drain();
@@ -1162,6 +1173,49 @@ test('实盘停机时全撤失败：停机后继续对账并重撤，直到远�
     await settle();
     assert.equal(cancels, done);
     assert.equal(gate.openOrders.size, 0);
+  } finally {
+    await engine.drain();
+    cleanDir(dir);
+  }
+});
+
+test('实盘停机后报价器已不记得的遗留接针单（停机后重启）也由巡检按原编号撤掉', async () => {
+  const { dir, signal, engine, gate, state, start, books } = liveRig();
+  try {
+    await engine.initialize(signal);
+    await start();
+    books();
+    const quoter = engine['venueRuntimes'].get('gate')!.quoter;
+    await quoter.reconcileAll({
+      universe: makeDualUniverse(state.at).active, universeScannedAt: state.at, mode: 'live',
+      config: engine.stateView().config, canOpenNew: true, blockedSymbols: new Set(), signal,
+    });
+    assert.equal(gate.openOrders.size, 2);
+    const cancel = gate.adapter.cancelOrder;
+    let failing = true;
+    gate.adapter.cancelOrder = async (...args) => {
+      if (failing) throw new Error('gate unavailable');
+      return cancel(...args);
+    };
+    const settle = async () => {
+      for (let i = 0; i < 200 && (i < 5 || engine['reconcileInFlight']); i++) await new Promise(resolve => setImmediate(resolve));
+    };
+    engine['enterHalted']('测试：场馆异常停机');
+    await settle();
+    // 模拟重启：内存槽位没了，账本和场内的挂单还在。
+    (quoter as unknown as { slots: Map<string, unknown>; orderToSlot: Map<string, unknown> }).slots.clear();
+    (quoter as unknown as { slots: Map<string, unknown>; orderToSlot: Map<string, unknown> }).orderToSlot.clear();
+    assert.equal(quoter.activeOrderCount(), 0);
+    assert.equal(engine.store.listActiveOrders('live', 'gate').length, 2);
+    failing = false;
+    for (let round = 0; round < 4 && gate.openOrders.size > 0; round++) {
+      state.at += 6_000;
+      await engine.stepOnce(signal);
+      await settle();
+    }
+    assert.equal(gate.openOrders.size, 0, '没有槽位的遗留挂单也要撤掉');
+    assert.equal(engine.store.listActiveOrders('live', 'gate').length, 0);
+    assert.equal(engine.stateView().status, 'halted');
   } finally {
     await engine.drain();
     cleanDir(dir);

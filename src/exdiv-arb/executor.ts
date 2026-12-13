@@ -27,7 +27,8 @@ const LEG2_MAX_ATTEMPTS = 2;
  * 首腿发出后的核单与对冲腿的总时限。这段不跟随页面请求或调度循环的取消信号：
  * 关页、反代超时或停机都不能让已成交的首腿丢掉对冲（L084/L095）。
  */
-const SETTLE_TIMEOUT_MS = 20_000;
+/** 首腿发出后每个阶段（首腿核单、对冲腿发单、对冲腿核单）各自的时限，前一阶段的耗时不占后一阶段的额度。 */
+const SETTLE_TIMEOUT_MS = 15_000;
 
 /** 校验依据只保存在执行进程，不接收客户端回传的账户、持仓或盘口参数。 */
 interface CheckedPreview {
@@ -122,6 +123,8 @@ export interface ExDivEngineOptions {
   binanceAdapter?: ExDivBinanceAdapter;
   fetchImpl?: FetchLike;
   now?: () => number;
+  /** 首腿发出后各阶段的时限（毫秒），测试可注入。 */
+  settleTimeoutMs?: number;
   /** 本地外部冲突检查（使用 oil 共享 Binance 账户时调用，返回冲突说明数组）。 */
   externalOilConflicts?: (symbols: readonly string[]) => string[];
   /** 远端 Binance L205 冲突检查（检查账户远端持仓与挂单，排除本模块自有在持合约；读取失败时返回阻塞原因 fail-closed）。 */
@@ -273,6 +276,7 @@ export function createDefaultBinanceAdapter(fetchImpl?: FetchLike, now: () => nu
 export function createExDivEngine(options: ExDivEngineOptions) {
   const { store, feed, accounts, hlClient } = options;
   const now = options.now ?? Date.now;
+  const settleTimeoutMs = options.settleTimeoutMs ?? SETTLE_TIMEOUT_MS;
   const log = options.log ?? (() => {});
   const notify = options.notify ?? (() => {});
   const binance = options.binanceAdapter ?? createDefaultBinanceAdapter(options.fetchImpl, now);
@@ -1118,14 +1122,14 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     return leg.status;
   }
 
-  /** `sendSignal` 只管这一笔发不发；发出后的核单一律用 `settleSignal`，调用方取消不会让结果停在「不确定」。 */
-  async function sendLeg(leg: ExDivJobLeg, job: ExDivJob, sendSignal: AbortSignal, settleSignal: AbortSignal, opening?: OpeningCheck): Promise<void> {
+  /** `sendSignal` 只管这一笔发不发；发出后的核单另起时限，调用方取消或前面阶段耗时都不会让结果停在「不确定」。 */
+  async function sendLeg(leg: ExDivJobLeg, job: ExDivJob, sendSignal: AbortSignal, opening?: OpeningCheck): Promise<void> {
     leg.status = 'submitted';
     leg.updatedAt = now();
     store.upsertJobLeg(leg);
     const result = await submitOneLeg({ ...leg, quantity: leg.requestedQty, signal: sendSignal, opening });
     if (applyReport(leg, result) === 'uncertain') {
-      applyReport(leg, await queryLegStatus(leg, job.createdAt, settleSignal));
+      applyReport(leg, await queryLegStatus(leg, job.createdAt, AbortSignal.timeout(settleTimeoutMs)));
     }
   }
 
@@ -1352,9 +1356,8 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       }
 
       // === Live 模式：严格先 Leg 1 → 核实成交 → 按实际成交比例发 Leg 2 ===
-      // 首腿发送前被取消是干净的「未发送」；一旦发出，核单与对冲腿改用独立时限，不再跟随调用方的信号。
-      const settleSignal = AbortSignal.timeout(SETTLE_TIMEOUT_MS);
-      await sendLeg(leg1, job, signal, settleSignal, operation === 'open' ? { event, rule: autoRule, settingsRevision: checked.settingsRevision } : undefined);
+      // 首腿发送前被取消是干净的「未发送」；一旦发出，核单与对冲腿改用各自的时限，不再跟随调用方的信号。
+      await sendLeg(leg1, job, signal, operation === 'open' ? { event, rule: autoRule, settingsRevision: checked.settingsRevision } : undefined);
       const filled1 = Number(leg1.filledQty);
 
       // Leg 1 确认零成交（rejected / canceled）：未形成敞口，安全失败退出
@@ -1406,6 +1409,8 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       leg2.requestedQty = adjustedLeg2Qty;
       let activeLeg2: ExDivJobLeg = leg2;
       const settings = store.getSettings();
+      // 对冲腿的时限从首腿确认成交后起算，首腿下单与核单再慢也不占用它。
+      const hedgeSignal = AbortSignal.timeout(settleTimeoutMs);
 
       for (let attempt = 1; attempt <= LEG2_MAX_ATTEMPTS; attempt++) {
         if (attempt > 1) {
@@ -1432,7 +1437,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
           activeLeg2 = retryLeg;
         }
 
-        await sendLeg(activeLeg2, job, settleSignal, settleSignal);
+        await sendLeg(activeLeg2, job, hedgeSignal);
         const canSafeRetry = activeLeg2.status === 'rejected'
           || (activeLeg2.status === 'canceled' && activeLeg2.remoteOrderId !== null && Number(activeLeg2.filledQty) === 0);
         if (!canSafeRetry) {

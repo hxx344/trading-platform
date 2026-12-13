@@ -11,15 +11,16 @@ const STATE_CLASS = { ok: 'connection-good', warn: 'connection-slow', down: 'con
 export function ConnectionStatus({ onExpired }: { onExpired: () => void }) {
   const details = useStatusDetails();
   const { data, status, receivedAt } = useLiveResource<HostView>(HOST_PATH, { intervalMs: HOST_REFRESH_MS, timeoutMs: HOST_TIMEOUT_MS, read: readHost, onExpired });
-  const quality = connectionQuality(status, data?.latencyMs ?? null);
+  const current = status === 'ready' ? data : null;
+  const quality = connectionQuality(status, current?.latencyMs ?? null);
   const links = data?.connections ?? [];
-  const tone = servicesTone(links);
+  const tone = current ? servicesTone(links) : '';
   const label = QUALITY_LABELS[quality];
   const linkSummary = tone === 'alert' ? '，有连线断开' : tone === 'warn' ? '，有连线异常' : '';
   return <details name="shell-status" ref={details} className={`connection-status connection-${quality}${tone ? ` links-${tone}` : ''}`}>
-    <summary aria-label={`本机到服务器：${label}${data && quality !== 'unreachable' ? `，${data.latencyMs} 毫秒` : ''}${linkSummary}`}>
+    <summary aria-label={`本机到服务器：${label}${current ? `，${current.latencyMs} 毫秒` : ''}${linkSummary}`}>
       <Activity size={15} aria-hidden="true" /><span className="connection-label">本机 → 服务器</span>
-      <span role="status">{label}</span>{data && quality !== 'unreachable' && quality !== 'offline' ? <span className="connection-latency">{data.latencyMs} ms</span> : null}
+      <span role="status">{label}</span>{current ? <span className="connection-latency">{current.latencyMs} ms</span> : null}
       {tone ? <span className={`connection-links ${tone}`} aria-hidden="true">!</span> : null}
     </summary>
     <div className="connection-details">
@@ -28,7 +29,7 @@ export function ConnectionStatus({ onExpired }: { onExpired: () => void }) {
       {quality === 'unreachable' ? <p className="connection-problem">本次读取失败或超过 5 秒未响应，将自动重试。</p> : quality === 'offline' ? <p className="connection-problem">浏览器报告本机离线，网络恢复后自动重测。</p> : null}
       <p>良好 ≤150 ms · 一般 ≤500 ms · 较慢 &gt;500 ms</p>
       {links.length ? <>
-        <strong className="connection-section">服务连线</strong>
+        <strong className="connection-section">{current ? '服务连线' : '上次服务连线'}</strong>
         <ul className="connection-links-list">
           {links.map(item => <li key={item.id}><span className={STATE_CLASS[item.state]}>{item.label}</span>：{item.detail}</li>)}
         </ul>

@@ -110,7 +110,7 @@ test('#68 六个行情页签分别测首次和再次进入；异动 200/204 都�
   for (const row of results) t.diagnostic(JSON.stringify(row));
 });
 
-test('合约排行首行预览不暂停，选中组合才读取分钟走势，收起后仍可点行查看 K 线', async t => {
+async function openRanking(t) {
   const site = await serve(t, async h => {
     const mon = openMonitor(parseMonitorConfig({ perpetual: {} }), h.dir,
       { env: {}, perpetualOptions: perpetualVenues(), log() {} });
@@ -142,16 +142,21 @@ test('合约排行首行预览不暂停，选中组合才读取分钟走势，�
   const preview = page.getByRole('complementary', { name: '组合快速查看' });
   const table = page.locator('.scanner-table-wrap');
   const row = table.locator('tr[data-preview="true"]');
+  return { page, preview, table, row, seriesReads: () => seriesReads };
+}
+
+test('合约排行首行预览不暂停，选中组合才读取分钟走势，收起后仍可点行查看 K 线', async t => {
+  const { page, preview, table, row, seriesReads } = await openRanking(t);
   assert.match(await preview.innerText(), /本页首行/);
   assert.match(await preview.innerText(), /双腿往返手续费/);
-  assert.equal(seriesReads, 0);
+  assert.equal(seriesReads(), 0);
   const bounds = await table.boundingBox();
   assert.ok((await preview.boundingBox()).x >= bounds.x + bounds.width);
   await row.getByRole('button', { name: /暂停列表并查看/ }).click();
   await preview.getByText('列表已暂停').waitFor();
   const trend = preview.getByRole('img', { name: /分钟采样毛价差/ });
   await trend.waitFor();
-  assert.ok(seriesReads > 0);
+  assert.ok(seriesReads() > 0);
   assert.equal(await table.locator('.perp-detail-row').count(), 0, '快速查看不挤走后续排行');
   assert.equal((await trend.locator('path').getAttribute('d')).match(/M/g).length, 2, '缺失分钟断线');
   await page.setViewportSize(mobile);
@@ -166,4 +171,36 @@ test('合约排行首行预览不暂停，选中组合才读取分钟走势，�
   await preview.getByText('本页首行').waitFor();
   await row.locator('[data-column="spread"] strong').click();
   await page.waitForURL(url => url.searchParams.get('perpView') === 'chart' && url.searchParams.get('chartBase') === 'ETH');
+});
+
+test('合约排行从净价差切到标记价格时，排行、排序和预览使用同一口径', async t => {
+  const { page, preview, table, row } = await openRanking(t);
+  const price = page.getByLabel('排行报价口径'), spread = page.getByLabel('排行价差口径');
+  await spread.selectOption('net');
+  const heading = table.locator('thead [data-column="spread"]');
+  assert.match(await heading.innerText(), /净价差/);
+  await price.selectOption('mark');
+  assert.match(await heading.innerText(), /标记价差/);
+  assert.match(await row.locator('[data-column="spread"] strong').innerText(), /1\.000%/);
+  assert.doesNotMatch(await row.locator('[data-column="spread"]').innerText(), /净/);
+  assert.match(await preview.innerText(), /标记价差/);
+  await price.selectOption('book');
+  assert.equal(await spread.inputValue(), 'gross');
+});
+
+test('合约排行暂停查看时其他窗口更新滑点，恢复列表并重新计算净价差', async t => {
+  const { page, preview, row } = await openRanking(t);
+  await row.getByRole('button', { name: /暂停列表并查看/ }).click();
+  await preview.getByText('列表已暂停').waitFor();
+  const net = preview.locator('.scanner-preview-value strong');
+  assert.equal(await net.innerText(), '+0.689%');
+  await page.evaluate(() => {
+    const key = 'market-monitor:perpetual-quality-budget:v1';
+    const newValue = JSON.stringify({ version: 2, slippagePercent: 0.4, takerOverrides: {} });
+    localStorage.setItem(key, newValue);
+    window.dispatchEvent(new StorageEvent('storage', { key, newValue, storageArea: localStorage }));
+  });
+  await preview.getByText('0.400%', { exact: true }).waitFor();
+  assert.equal(await net.innerText(), '+0.389%');
+  assert.match(await preview.innerText(), /本页首行/);
 });

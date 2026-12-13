@@ -11,6 +11,7 @@ import { usePerpetualMarketMetrics } from './use-perpetual-market-metrics.ts';
 import { usePerpetualFundingHistory } from './use-perpetual-funding-history.ts';
 import { usePerpetualScannerData } from './use-perpetual-scanner-data.ts';
 import { usePerpetualQuality } from './use-perpetual-quality.ts';
+import { fundingReferencePrice, rankingBasis, staleConversion } from './perpetual-preview.ts';
 import { evaluateOpportunityQuality, pairQualityHistory, qualityPairKey, type OpportunityQuality, type PairQualityHistory } from '../../src/vendor/perpetual-quality.ts';
 import { compileScannerRanges, evaluateScannerRanges, parseScannerRangeInputs, type ScannerRangeId, type ScannerRangeInputs } from './perpetual-scanner-filters.ts';
 import { ScannerRangeFilters } from './PerpetualScannerFilters.tsx';
@@ -196,7 +197,7 @@ function fundingDifference(row: PerpetualSpread, now: number) {
   return long === null || short === null ? null : short - long;
 }
 
-function QuotePreview({ row, venues, now, stale, paused, mode, funding, slippage, history, historyError,
+function QuotePreview({ row, venues, now, stale, paused, mode, funding, slippage, history, historyError, staleAfterMs, varStaleAfterMs,
   favorite, onFavorite, onInspect, onChart, onAlert }: {
   row: PerpetualSpread;
   venues: Map<string, PerpetualExchange>;
@@ -206,6 +207,8 @@ function QuotePreview({ row, venues, now, stale, paused, mode, funding, slippage
   mode: PerpetualPriceMode;
   funding: boolean;
   slippage: number;
+  staleAfterMs: number;
+  varStaleAfterMs: number;
   history?: PairQualityHistory;
   historyError: string | null | undefined;
   favorite: boolean;
@@ -245,11 +248,13 @@ function QuotePreview({ row, venues, now, stale, paused, mode, funding, slippage
     <div className="scanner-preview-legs">
       {(["long", "short"] as const).map(side => {
         const quote = row[side];
+        const reference = varPair ? fundingReferencePrice(quote, mode, side === "long" ? "buy" : "sell", now,
+          quote.exchange === VARIATIONAL_EXCHANGE_ID ? varStaleAfterMs : staleAfterMs) : side === "long" ? row.buyPrice : row.sellPrice;
         const label = quote.exchange === VARIATIONAL_EXCHANGE_ID || mark ? "标记" : varPair ? "参考" : side === "long" ? "卖一" : "买一";
         return <div key={side}>
           <ScannerLeg quote={quote} name={venues.get(quote.exchange)?.name ?? quote.exchange} side={side} now={now}/>
           <span>{label}</span>
-          <strong>{price(side === "long" ? row.buyPrice : row.sellPrice)} <small>{quote.quoteCurrency}</small></strong>
+          <strong>{price(reference)} <small>{reference === null ? '无有效价格' : quote.quoteCurrency}</small></strong>
         </div>;
       })}
     </div>
@@ -598,7 +603,7 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, varSc
   const previewKey = preview ? perpetualSpreadKey(preview) : null;
   const previewStale = Boolean(preview && (isVariationalRow(preview)
     ? !activeVarRestAt || now - activeVarRestAt > activeVarStaleAfterMs || fundingDifference(preview, now) === null
-    : expired || now - preview.updatedAt > (data?.staleAfterMs ?? 30_000)));
+    : expired || now - preview.updatedAt > (data?.staleAfterMs ?? 30_000) || staleConversion(preview, now, fx?.staleAfterMs)));
   const shownChildren = openPageGroup ? Math.min(openPageGroup.others.length, childLimit) : 0;
   const lastShownKey = openPageGroup ? perpetualSpreadKey(shownChildren ? openPageGroup.others[shownChildren - 1] : openPageGroup.lead) : null;
   const qualityPairs = useMemo(() => rows.flatMap(row => isVariationalRow(row) ? [] : [{ base: row.base, longKey: `${row.long.exchange}:${row.long.symbol}`, shortKey: `${row.short.exchange}:${row.short.symbol}`, ...(perpetualSpreadKey(row) === expanded ? { includeSeries: true } : {}) }]), [rows, expanded]);
@@ -707,7 +712,7 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, varSc
     function restorePreferences(event?: StorageEvent) {
       if (event && event.key !== preferencesKey) return;
       setInspection(null);
-      try { setFilters(parsePerpetualPreferences(localStorage.getItem(preferencesKey))); } catch { /* Browser storage is optional. */ }
+      try { setFilters(rankingBasis(parsePerpetualPreferences(localStorage.getItem(preferencesKey)))); } catch { /* Browser storage is optional. */ }
       setPreferencesReady(true);
     }
     restorePreferences();
@@ -721,6 +726,7 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, varSc
   useEffect(() => {
     function restoreBudget(event?: StorageEvent) {
       if (event && event.key !== qualityBudgetKey) return;
+      if (event) setInspection(null);
       try { setQualityBudget(parseQualityBudget(localStorage.getItem(qualityBudgetKey))); } catch { /* Budget editing remains available without storage. */ }
       setQualityBudgetReady(true);
     }
@@ -775,7 +781,7 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, varSc
     requestAnimationFrame(() => { const table = document.querySelector(".scanner-table-wrap"); if (table) table.scrollLeft = 0; });
   }
   function updateFilters(update: Partial<PerpetualFilters>) {
-    setInspection(null); setFilters(previous => ({ ...previous, ...update })); setPage(1);
+    setInspection(null); setFilters(previous => rankingBasis({ ...previous, ...update })); setPage(1);
     if (Object.hasOwn(update, "sortBy")) setScannerSort(null);
   }
   function changeScannerSort(column: ScannerSortColumn, leg?: "long" | "short") {
@@ -957,6 +963,7 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, varSc
     <div className={preview ? "scanner-split" : undefined}>
       {preview && previewKey ? <QuotePreview
         row={preview} venues={allVenues} now={now} stale={previewStale} paused={paused}
+        staleAfterMs={data?.staleAfterMs ?? 30_000} varStaleAfterMs={activeVarStaleAfterMs}
         mode={filters.priceMode} funding={fundingSort} slippage={qualityBudget.slippagePercent}
         history={pairQualityHistory(preview, qualityReport)} historyError={qualityError || qualityReport?.error}
         favorite={favoritePairs.has(previewKey)} onFavorite={() => toggleFavorite(preview)}
@@ -1045,7 +1052,7 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, varSc
             : <div className="scanner-stack"><div title={String(row.buyPrice)}>{price(row.buyPrice)} <small>{row.long.quoteCurrency}</small></div><div title={String(row.sellPrice)}>{price(row.sellPrice)} <small>{row.short.quoteCurrency}</small></div>{now - row.updatedAt > (data?.staleAfterMs ?? 30_000) ? <small className="scanner-stale">报价已过期</small> : null}</div>,
           spread: isVar
             ? <div title="Variational 公开统计为 30–60 秒缓存，不参与实时开仓价差计算"><strong>—</strong><small className="secondary">{varMeta!.varSpread1kBps !== null ? `Var 1k ${formatBps(varMeta!.varSpread1kBps)}` : "无实时盘口"}</small></div>
-            : <div className={scannerPolarity(primarySpread)} title={historicalDeviation === null ? undefined : `较 1h 均值 ${historicalDeviation.toFixed(1)} bp`}><strong>{percent(primarySpread)}</strong><small className="secondary">{netSort ? "毛" : "净"} {percent(netSort ? row.spreadPercent : row.netSpreadPercent ?? null)}</small></div>,
+            : <div className={scannerPolarity(primarySpread)} title={historicalDeviation === null ? undefined : `较 1h 均值 ${historicalDeviation.toFixed(1)} bp`}><strong>{percent(primarySpread)}</strong>{filters.priceMode === "book" && <small className="secondary">{netSort ? "毛" : "净"} {percent(netSort ? row.spreadPercent : row.netSpreadPercent ?? null)}</small>}</div>,
           capital: <span title={rowCapital.capitalPercent === null ? rowCapital.reason : `按多腿 ${capitalAssumptions.longLeverage}x、空腿 ${capitalAssumptions.shortLeverage}x、缓冲 ${capitalAssumptions.marginBufferPercent}% 估算；资本占做多腿名义 ${rowCapital.capitalPercent.toFixed(1)}%`}>{rowCapital.capitalPercent === null ? "—" : `${rowCapital.capitalPercent.toFixed(1)}%`}</span>,
           roc: rowRoc.rocPercent === null ? <span title={rowCapital.reason || rowRoc.reason}>—</span> : <div className={scannerPolarity(rowRoc.rocPercent)} title={`ROC =（净价差 + ${capitalAssumptions.holdingHours}h 资金费）÷ 所需资本；按同数量双腿名义金额加权，连续外推当前费率，假设退出价差归零。${rowRoc.reason}`}><strong>{scannerPercent(rowRoc.rocPercent, 2)}</strong><small className="secondary">{rowRoc.fundingAvailable ? `资金费年化 ${scannerPercent(rowRoc.fundingRocAnnualizedPercent, 1)}` : "资金费缺失或过期 · 仅价差"}</small></div>,
           fundingStability: isVar
@@ -1154,7 +1161,7 @@ export function PerpetualPanel({ onExpired, nativeSpreadAvailable = false, varSc
             const nextSort = event.target.value as PerpetualFilters["sortBy"];
             if (nextSort === "funding" && varScreenerAvailable && varPrefs.includeVariational) clearDefaultSpreadBoundIfNeeded();
             updateFilters({ sortBy: nextSort });
-          }}><option value="gross">毛价差从高到低</option><option value="net">净价差从高到低</option><option value="funding">资金费差从高到低 / 8h</option></select></label>
+          }}><option value="gross">{filters.priceMode === "mark" ? "标记价差" : "毛价差"}从高到低</option><option value="net" disabled={filters.priceMode === "mark"}>净价差从高到低</option><option value="funding">资金费差从高到低 / 8h</option></select></label>
           <label>报价口径<select value={filters.priceMode} onChange={event => updateFilters({ priceMode: event.target.value as PerpetualPriceMode })}><option value="book">买卖盘口</option><option value="mark">标记价格 · 仅供参考</option></select></label>
           <label>平台组合<select value={filters.pairMode} onChange={event => updateFilters({ pairMode: event.target.value as PerpetualPairMode })}><option value="all">全部组合</option><option value="cex-dex">CEX ↔ DEX</option><option value="cex-cex">CEX ↔ CEX</option><option value="dex-dex">DEX ↔ DEX</option></select></label>
           <label>计价币范围<select value={filters.crossCurrency ? "cross" : "same"} onChange={event => updateFilters({ crossCurrency: event.target.value === "cross" })}><option value="same">仅相同计价币</option><option value="cross">跨计价币 · 按现货汇率校正</option></select></label>

@@ -120,6 +120,28 @@ test('总览按实际持有绘制构成，区间联动只改变走势和区间�
   assert.ok(await page.getByRole('region', { name: '资产明细' }).evaluate(element => document.activeElement === element));
 });
 
+test('导入个人账本后，即使导入时间不变、历史失败，也不混显旧示例变化率与曲线', async t => {
+  const { page, panel } = await ledgerPage(t);
+  const trend = page.getByRole('group', { name: '走势区间' });
+  await trend.waitFor();
+  assert.match(await page.locator('.range-change .kpi-value').innerText(), /%/);
+  await panel.getByLabel(/原表导入文件/).setInputFiles({ name: 'ledger.json', mimeType: 'application/json', buffer: Buffer.from('{"fixture":true}') });
+  await visibleText(panel, /合成账本/);
+  const path = '**/api/asset/history';
+  await page.route(path, route => json(route, { error: '历史暂不可用' }, 503));
+  await panel.getByRole('button', { name: '导入并保留已有修改' }).click();
+  await page.getByText('原表已导入，旧数据已自动备份').waitFor();
+  await visibleText(page.locator('.page-footer'), /源自《资产统计.xlsx》/);
+  await page.getByText(/历史记录读取失败/).first().waitFor();
+  assert.equal(await trend.count(), 0);
+  assert.equal(await page.locator('.range-change').count(), 0);
+  assert.equal(await page.getByRole('region', { name: '资产变化指标' }).count(), 0);
+  await page.unroute(path);
+  await page.clock.fastForward(65_000);
+  await trend.waitFor();
+  assert.match(await page.locator('.range-change .kpi-value').innerText(), /%/);
+});
+
 test('#62 连选文件时忽略迟到的文件读取及服务端预览，只导入最后一份', async t => {
   const { page, panel, calls } = await ledgerPage(t);
   const input = panel.getByLabel(/原表导入文件/), apply = panel.getByRole('button', { name: /导入并保留已有修改|正在处理/ });

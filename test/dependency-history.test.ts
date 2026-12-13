@@ -494,9 +494,17 @@ test('依赖时间线页面：加载更早后又有新事件进来，第一页�
   const more = appendOlder(path, second, after, serve(shown.next, 50));
   assert.deepEqual(numbers(shownEvents(second, more).items), range(124, 0));
   assert.equal(shownEvents(second, more).next, null);
+  assert.equal(shownEvents(second, more).partial, false);
+  const advanced = serve(null, 50);
+  await assert.rejects(refreshOlder(async () => { throw new Error('旧页读取失败'); }, advanced.next!, eventCursor(more.items.at(-1)!)));
+  const retained = shownEvents(advanced, more);
+  assert.equal(retained.next, null);
+  assert.equal(retained.partial, true, '已经翻到末页，但尚未更新的旧记录不能作为正常采样依据');
+  assert.equal(shownEvents(advanced, { ...more, asOf: advanced.now }).partial, false);
   const limited = await refreshOlder(async (before, limit) => serve(before, Math.min(limit, 10)), second.next!, eventCursor(make(0)), 2);
   assert.deepEqual([numbers(limited.items).length, limited.next], [20, eventCursor(make(55))], '超过页数上限时只保留已刷新的连续部分，可继续加载');
-  const whole = { items: events.slice(0, 3), next: null };
+  const whole = { items: events.slice(0, 3), next: null, now: ++now };
+  assert.equal(shownEvents(whole, more).partial, false);
   assert.deepEqual(numbers(shownEvents(whole, more).items), [2, 1, 0], '第一页已含全部事件时不再拼接更早部分');
 });
 

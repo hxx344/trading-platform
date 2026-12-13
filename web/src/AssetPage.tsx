@@ -31,6 +31,8 @@ const ImportPanel = lazy(() => import('./AssetImport.tsx').then(m => ({ default:
 
 export const ASSET_STATE_PATH = '/api/asset/state';
 export const ASSET_READ_TIMEOUT_MS = 10_000;
+const HISTORY_PATH = '/api/asset/history';
+const readHistory = (signal: AbortSignal) => api<AssetHistoryView>(HISTORY_PATH, { signal, timeoutMs: ASSET_READ_TIMEOUT_MS });
 /** The data changes with a new import or a write here; the minute is how soon one from elsewhere shows. */
 const REFRESH_MS = 60_000;
 /** A write waits longer than a read: it runs under the ledger's sync lock (docs/asset.md A-2). */
@@ -64,11 +66,18 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
   const state = useLiveResource<AssetState>(ASSET_STATE_PATH, { intervalMs: REFRESH_MS, timeoutMs: ASSET_READ_TIMEOUT_MS, onExpired });
   const imported = state.data?.imported === true;
   const ledger = useLiveResource<AssetLedgerView>('/api/asset/ledger', { intervalMs: REFRESH_MS, timeoutMs: ASSET_READ_TIMEOUT_MS, enabled: imported, onExpired });
-  const history = useLiveResource<AssetHistoryView>('/api/asset/history', { intervalMs: REFRESH_MS, timeoutMs: ASSET_READ_TIMEOUT_MS, enabled: imported && view !== 'withdrawals', onExpired });
+  // Workbench imports change importedAt. Importing a workbook can change only the source kind.
+  // Bind the subscription to both, without adding either value to the HTTP request.
+  const source = ledger.data;
+  const historyKey = HISTORY_PATH + '#' + (source?.importedAt ?? '') + '/' + (source?.ledger?.dataKind ?? '');
+  const history = useLiveResource<AssetHistoryView>(historyKey, {
+    intervalMs: REFRESH_MS, read: readHistory, enabled: imported && !!source?.imported && view !== 'withdrawals', onExpired,
+  });
+  const matched = history.data?.imported && history.data.importedAt === source?.importedAt ? history.data : null;
   const withdrawals = useLiveResource<AssetWithdrawalsView>('/api/asset/withdrawals', { intervalMs: REFRESH_MS, timeoutMs: ASSET_READ_TIMEOUT_MS, enabled: imported && view === 'withdrawals', onExpired });
   const [range, setRange] = useState<AssetRange>(90);
   const [showSource, setShowSource] = useState(false);
-  const trend = useMemo(() => selectedTrend(history.data, range), [history.data, range]);
+  const trend = useMemo(() => selectedTrend(matched, range), [matched, range]);
   const version = state.data?.importedAt ?? '';
   // A new import shows up in the state first; the views follow at once instead of at their next minute.
   const seen = useRef(version);
@@ -118,10 +127,10 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
 
   const info = state.data, data = ledger.data?.imported ? ledger.data : null;
   const pending = data?.ledger ? Object.values(data.ledger.connections).filter(item => !item.configured).length : 0;
-  const counts: Partial<Record<View, string>> = { history: history.data?.imported ? String(history.data.periods.length) : undefined, withdrawals: data?.ledger ? String(data.ledger.withdrawals.length) : undefined, connections: pending ? pending + ' 待连接' : undefined };
+  const counts: Partial<Record<View, string>> = { history: matched ? String(matched.periods.length) : undefined, withdrawals: data?.ledger ? String(data.ledger.withdrawals.length) : undefined, connections: pending ? pending + ' 待连接' : undefined };
   const reads = [
     { label: '账本状态', resource: state }, { label: '资产明细', resource: ledger },
-    view === 'withdrawals' ? { label: '出金记录', resource: withdrawals } : { label: '历史记录', resource: history },
+    view === 'withdrawals' ? { label: '出金记录', resource: withdrawals } : { label: '历史记录', resource: { ...history, data: matched } },
   ];
   const alerts: { key: string; role: 'alert' | 'status'; text: string; tone: 'error' | 'warn' }[] = [
     ...(writer.syncError ? [{ key: 'sync', role: 'alert' as const, text: '同步失败：' + writer.syncError + (data?.ledger ? '。当前显示已读取的账本。' : ''), tone: 'error' as const }] : []),
@@ -137,14 +146,14 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
   const example = data?.ledger?.dataKind === 'example'
     ? <><div className="notice import-notice"><Info size={15} aria-hidden="true" /><div><strong>当前为示例数据，尚未导入你的原表</strong><p>这里的资产和金额是演示内容。导入原表后才会显示你的真实持仓和历史。</p></div><button type="button" className="button primary" disabled={writer.busy || importOpen} onClick={() => toggleImport(true)}>导入原表数据</button></div>
       {importOpen ? <LazyBoundary key="asset-import" what="原表导入面板" className="notice" onDismiss={() => toggleImport(false)}><Suspense fallback={<StatePanel kind="loading" title="加载原表导入面板…" />}><ImportPanel writer={writer} gate={gate} onClose={() => toggleImport(false)} /></Suspense></LazyBoundary> : null}</> : null;
-  const historyError = readFailure(history);
+  const historyError = readFailure(history) ?? (history.data && !matched ? '账本已变更，等待匹配的历史记录。' : null);
   const summary = data?.summary;
   return <div className="asset-desk">
     {view === 'overview' && summary && data?.ledger ? <section className="panel ledger-kpis" aria-label="资产汇总">
       <div className="kpi hero"><div className="kpi-label">表内总额 <span>USD · 含累计出金{summary.valuation.partial ? ' · 部分估值' : ''}</span></div><div className="kpi-value"><span className="cur">$</span>{money(summary.measures.adjusted)}</div><p className="kpi-sub">折合人民币 ¥ {money(summary.measures.adjusted * data.ledger.fx)}</p></div>
       <div className="kpi"><div className="kpi-label">实际持有资产 <span>USD{summary.valuation.partial ? ' · 部分估值' : ''}</span></div><div className="kpi-value"><span className="cur">$</span>{money(summary.measures.held)}</div><p className="kpi-sub">表内总额减去累计出金</p></div>
       <div className="kpi"><div className="kpi-label">累计出金 <span>USD{summary.withdrawals.partial ? ' · 部分金额' : ''}</span></div><div className="kpi-value"><span className="cur">$</span>{money(summary.measures.withdrawn)}</div><p className="kpi-sub"><button type="button" className="text-button" onClick={goWithdrawals}>管理出金记录</button></p></div>
-      <AssetChange trend={trend} range={range} />
+      {matched ? <AssetChange trend={trend} range={range} /> : null}
     </section> : null}
     <div className="ledger-head">
       <h1 className="ledger-title">资产账本</h1>
@@ -162,9 +171,9 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
       {!data?.ledger || !data.summary ? (ledgerError ? <StatePanel kind="error" title="读取资产明细失败" detail={ledgerError} /> : <StatePanel kind="loading" title="加载中…" />)
         : <>
           {view !== 'overview' ? example : null}
-          {view === 'overview' ? <Overview data={data as LoadedLedger} history={history.data?.imported ? history.data : null} chart={history.data?.imported ? <AssetTrend trend={trend} range={range} onRange={setRange} onHistory={goHistory} />
+          {view === 'overview' ? <Overview data={data as LoadedLedger} history={matched} chart={matched ? <AssetTrend trend={trend} range={range} onRange={setRange} onHistory={goHistory} />
               : historyError ? <StatePanel kind="error" title="读取资产变化失败" detail={historyError} /> : <StatePanel kind="loading" title="读取资产变化…" />} version={version} example={example} writer={writer} onWithdrawals={goWithdrawals} onConnect={connect} onExpired={onExpired} />
-            : view === 'history' ? <History history={history.data?.imported ? history.data : null} error={readFailure(history)} />
+            : view === 'history' ? <History history={matched} error={historyError} />
             : view === 'withdrawals' ? <Withdrawals view={withdrawals.data?.imported ? withdrawals.data : null} today={data.today} error={readFailure(withdrawals)} writer={writer} />
             : <LazyBoundary key="asset-connections" what="交易所连接管理" className="notice"><Suspense fallback={<StatePanel kind="loading" title="加载交易所连接…" />}><ConnectionsView connections={data.ledger.connections} accounts={data.ledger.asterAccounts} evmWallets={data.evmWallets} now={Date.now()} writer={writer} opened={connecting} onOpen={setConnecting} onExpired={onExpired} onVarSessionChanged={onVarSessionChanged} /></Suspense></LazyBoundary>}
           <footer className="page-footer">{VIEW_DESCRIPTIONS[view]} · {data.ledger.dataKind === 'example' ? '示例账本 · 尚未导入原表' : '源自《资产统计.xlsx》'} · 起始持仓 {data.ledger.baselineDate} · 自 {data.ledger.startedAt} 开始更新</footer>

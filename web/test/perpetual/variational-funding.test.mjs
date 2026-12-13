@@ -22,8 +22,32 @@ import { scannerHistoryValue } from '../../src/perpetual-scanner-filters.ts';
 import { parseScannerSort, sortScannerRows } from '../../src/perpetual-scanner-sort.ts';
 import { buildVarFundingPlotSeries } from '../../src/var-screener.ts';
 import { normalizedFunding8h, perpetualSpreadKey } from '../../../src/vendor/perpetual-spreads.ts';
+import { fundingReferencePrice, rankingBasis, staleConversion } from '../../src/perpetual-preview.ts';
 
 const NOW = 1_800_000_000_000;
+
+test('组合快看按实际报价来源独立校验价格，资金费更新不续期盘口或标记', () => {
+  const book = makeQuote('binance', 'ETH', { bidAskAt: NOW - 30_001 });
+  assert.notEqual(normalizedFunding8h(book, NOW), null);
+  assert.equal(fundingReferencePrice(book, 'book', 'buy', NOW, 30_000), null);
+  assert.equal(fundingReferencePrice(book, 'mark', 'buy', NOW, 30_000), book.mark);
+  const noBook = { ...book, ask: null, bid: null };
+  assert.equal(fundingReferencePrice(noBook, 'book', 'sell', NOW, 30_000), book.mark);
+  assert.equal(fundingReferencePrice({ ...noBook, markAt: NOW - 30_001 }, 'book', 'sell', NOW, 30_000), null);
+  assert.equal(fundingReferencePrice({ ...noBook, markAt: NOW + 5_001 }, 'mark', 'sell', NOW, 30_000), null);
+});
+
+test('暂停后换汇组合在原汇率到期时标旧，标记价模式支持资金费排序并纠正恢复的净差排序', () => {
+  const row = { fxAt: NOW - 178_000, fxAdjusted: true };
+  assert.equal(staleConversion(row, NOW, 240_000), false);
+  assert.equal(staleConversion(row, NOW + 5_000, 240_000), true);
+  assert.equal(staleConversion(row, NOW, 90_000), true);
+  assert.equal(staleConversion({ ...row, fxAdjusted: false }, NOW + 5_000), false);
+  assert.equal(staleConversion({ ...row, fxAt: null }, NOW, 180_000), true);
+  assert.equal(rankingBasis({ priceMode: 'mark', sortBy: 'net' }).sortBy, 'gross');
+  assert.equal(rankingBasis({ priceMode: 'mark', sortBy: 'funding' }).sortBy, 'funding');
+  assert.equal(rankingBasis({ priceMode: 'book', sortBy: 'net' }).sortBy, 'net');
+});
 
 const defaultFilters = {
   search: '',

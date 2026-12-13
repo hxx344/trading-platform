@@ -124,7 +124,8 @@ export function StatusPage({ onExpired }: { onExpired: () => void }) {
   </header>;
   if (!data) return <>{heading}{status === 'error' || status === 'offline' ? <StatePanel kind="error" title="读取运行状态失败" detail={error?.message ?? '网络离线'} /> : <StatePanel kind="loading" title="读取运行状态…" />}</>;
   const now = data.health.now;
-  const hostFailed = ['error', 'offline', 'paused'].includes(host.status);
+  // A retry can be loading with a retained snapshot. Only a ready read describes current links.
+  const hostFailed = host.status === 'error' || host.status === 'offline' || (host.data !== null && host.status !== 'ready');
   const connections = host.data?.connections ?? [];
   const impaired = connections.filter(link => link.state === 'warn' || link.state === 'down');
   const failedLoops = data.health.loops.filter(loop => loop.failures > 0).length;

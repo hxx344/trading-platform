@@ -100,7 +100,7 @@ export function DependencyHistory({ onExpired, connections, hostFailed }: Links 
       .catch(() => { /* shown as before; the next first page tries again */ })
       .finally(() => { if (refreshing.current === controller) refreshing.current = null; });
   }, [page, older, path]);
-  const { items, next } = useMemo(() => shownEvents(page ?? null, older), [page, older]);
+  const { items, next, partial } = useMemo(() => shownEvents(page ?? null, older), [page, older]);
   const loadMore = async () => {
     if (!page || !next || pending.current) return;
     refreshing.current?.abort(); refreshing.current = null;
@@ -127,7 +127,7 @@ export function DependencyHistory({ onExpired, connections, hostFailed }: Links 
         {HISTORY_RANGES.map(([value, text]) => <button key={value} type="button" className={`button ${value === range ? 'primary' : 'secondary'}`} data-slot="button" aria-pressed={value === range} data-dep-range={value} onClick={() => setRange(value)}>{text}</button>)}
       </div>
     </div>
-    {page?.available && <IncidentBands page={page} items={items} partial={!!next} filter={key} connections={connections} hostFailed={hostFailed} />}
+    {page?.available && <IncidentBands page={page} items={items} partial={partial} filter={key} connections={connections} hostFailed={hostFailed} />}
     <div className="dep-history-filters">
       <label htmlFor="dep-history-key">依赖</label>
       <select id="dep-history-key" value={key} onChange={event => setKey(event.target.value)}>

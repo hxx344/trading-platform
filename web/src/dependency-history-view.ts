@@ -81,11 +81,12 @@ export async function refreshOlder(load: (before: string, limit: number) => Prom
 }
 
 /** What the table shows: the first page and the older events, and where "load older" goes on from. */
-export function shownEvents(first: Pick<DependencyHistoryPage, 'items' | 'next'> | null, older: OlderEvents | null): { items: DependencyEvent[]; next: string | null } {
-  if (!first) return { items: [], next: null };
+export function shownEvents(first: Pick<DependencyHistoryPage, 'items' | 'next' | 'now'> | null, older: OlderEvents | null) {
+  if (!first) return { items: [], next: null, partial: true };
   // A first page without next holds every event in the range.
-  if (!older || first.next === null) return { items: mergeEvents(first.items), next: first.next };
-  return { items: mergeEvents(first.items, older.items, older.head), next: older.next };
+  if (!older || first.next === null) return { items: mergeEvents(first.items), next: first.next, partial: first.next !== null };
+  // A previous last page can still be on screen while refreshing it, or after a failed refresh.
+  return { items: mergeEvents(first.items, older.items, older.head), next: older.next, partial: older.next !== null || older.asOf !== first.now };
 }
 
 const STATE_TEXT: Record<EventState, string> = {

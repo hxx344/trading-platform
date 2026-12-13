@@ -2,7 +2,7 @@
 import { homeViews } from './loading-fixture.mjs';
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
-import { json, launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
+import { json, launchBrowser, mobile, nextRequest, openPage, serve, viewport } from './fixture.mjs';
 
 let browser;
 before(async () => { browser = await launchBrowser(); });
@@ -221,6 +221,8 @@ describe('sidebar two-column layout', { concurrency: 2 }, () => {
   test('依赖巡检分开显示当前断线与采样空档，状态面板复用全局主机数据', async t => {
     const page = await openSidebarPage(t, viewport);
     const now = Date.now();
+    await page.clock.install({ time: new Date(now) });
+    await page.clock.pauseAt(new Date(now + 5_000));
     const history = homeViews('nonempty', now).dependencyHistory();
     const host = {
       generatedAt: now, cpu: { usagePercent: 26, cores: 8, loadAverage: [] },
@@ -249,6 +251,23 @@ describe('sidebar two-column layout', { concurrency: 2 }, () => {
     await page.setViewportSize(mobile);
     assert.ok((await resources.boundingBox()).y > (await historyPanel.boundingBox()).y);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+
+    const failure = await nextRequest(page, '**/api/host');
+    await page.clock.fastForward(3_100);
+    await json(await failure.taken, { error: '暂不可用' }, 503);
+    await resources.getByText('数据未更新').waitFor();
+    const retry = await nextRequest(page, '**/api/host');
+    await page.clock.fastForward(3_100);
+    const held = await retry.taken;
+    assert.equal(await page.locator('.incident-key b').innerText(), '上次连线');
+    assert.match(await page.locator('.status-incident').innerText(), /上次读取/);
+    assert.match(await resources.innerText(), /数据未更新/);
+    assert.match(await page.locator('.topbar-right .host-status summary').getAttribute('aria-label'), /上次/);
+    assert.match(await page.locator('.topbar-right .connection-status:not(.host-status,.service-status) summary').innerText(), /检测中|无法连接/);
+    await json(held, { ...host, connections: [{ id: 'market', label: '行情服务', state: 'ok', detail: '已恢复' }] });
+    await page.locator('.incident-key').getByText('当前连线').waitFor();
+    assert.equal(await page.locator('.status-incident').count(), 0);
+    assert.equal(await resources.getByText('数据未更新').count(), 0);
   });
 
   test('移动端 390×844 与窄桌面 800×600：抽屉两列展示无溢出且 Esc 可关闭', async t => {

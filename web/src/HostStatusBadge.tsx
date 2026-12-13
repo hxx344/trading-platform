@@ -10,13 +10,15 @@ export function HostStatusBadge({ onExpired }: { onExpired: () => void }) {
   const details = useStatusDetails();
   const { data: status, status: readState } = useLiveResource<HostView>(HOST_PATH, { intervalMs: HOST_REFRESH_MS, timeoutMs: HOST_TIMEOUT_MS, read: readHost, onExpired });
   const failed = readState === 'error';
+  const retained = status !== null && readState !== 'ready';
   const { cpu, memory, disk, worst } = hostWorst(status);
   const tone = failed && !status ? 'alert' : hostLevel(worst);
-  const label = status ? `服务器负载：CPU ${pct(cpu)}，内存 ${pct(memory)}，磁盘 ${pct(disk)}${failed ? '，最近一次读取失败' : ''}` : failed ? '服务器负载：读取失败' : '服务器负载：读取中';
+  const label = status ? `${retained ? '上次' : ''}服务器负载：CPU ${pct(cpu)}，内存 ${pct(memory)}，磁盘 ${pct(disk)}${failed ? '，最近一次读取失败' : ''}` : failed ? '服务器负载：读取失败' : '服务器负载：读取中';
   const loop = status?.process.loopDelayMs;
   return <details name="shell-status" ref={details} className={`connection-status host-status ${tone}`}>
     <summary aria-label={label}>
       <Server size={15} aria-hidden="true" />
+      {retained ? <span>上次</span> : null}
       {status ? <>
         <span className={`host-metric ${hostLevel(cpu)}`}><span className="host-key">CPU</span>{pct(cpu)}</span>
         <span className={`host-metric ${hostLevel(memory)}`}><span className="host-key">内存</span>{pct(memory)}</span>
@@ -25,7 +27,7 @@ export function HostStatusBadge({ onExpired }: { onExpired: () => void }) {
       </> : <span>{failed ? '读取失败' : '读取中'}</span>}
     </summary>
     <div className="connection-details">
-      <strong>服务器状态</strong>
+      <strong>{retained ? '上次服务器状态' : '服务器状态'}</strong>
       {status ? <>
         <p>CPU {pct(cpu)} · {status.cpu.cores} 核 · 负载 {status.cpu.loadAverage.map(value => value.toFixed(2)).join(' / ')}</p>
         <p>内存 {formatBytes(status.memory.usedBytes)} / {formatBytes(status.memory.totalBytes)}，可用 {formatBytes(status.memory.availableBytes)}{status.memory.swap && status.memory.swap.totalBytes > 0 ? `；交换区已用 ${pct(status.memory.swap.usedPercent)}` : ''}</p>

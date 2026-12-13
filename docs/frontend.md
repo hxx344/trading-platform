@@ -1421,6 +1421,12 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
   - `web/src/NativeSpreadPage.tsx` 顶部移除 8 张配置卡片与 8 路 10 秒轮询，改为精简的已绑定场所概览条 + 「管理交易账户」按钮；下单面板选中未绑定场所时直达 `#/native-accounts/<venue>`。
 - **本地预览与回滚**：离线替身 `pnpm build:web; node scripts/dev-var-screener.ts [--port 4735]`（覆盖 `#/native-accounts`、OKX 保存/移除/托管只读态与 `#/native-spread` 跳转）。**回滚**：`sudo bash install.sh --version v0.268.0`（若页面配置过 OKX 账户，先停止相关规则、结清持仓并在页面移除 OKX 账户）。
 
+## XYZ–IO 实盘执行器只读面板（研究室 `#/xyz-lab`，R2，回滚 v0.278.0）
+
+- **范围与协议**：仅修改平台侧，不改动独立原型仓库 `xyz-io-lab`。`src/service/xyz-lab.ts` 并发只读本机回环 `127.0.0.1:18744/v1/progress` 与 `127.0.0.1:18745/v1/ladder`（`agent: false`、`maxHeaderSize: 4096`、`1500ms` 超时、`16 KiB` 上限、携带 `X-XYZ-Lab: 1`，固定回环不跟重定向）。兼容三代执行器协议（`r11` 固定加点、`percentile-v1` 动态分位、`carry-v2` 11 标的 5 档自适应及全部可空遥测字段），严格白名单校验并保留单飞合并与双路独立故障隔离。`/api/xyz-lab` 鉴权不变，仅允许已登录网页会话无参数 GET，拒绝全部只读令牌。
+- **页面展示与降级**：`web/src/XyzLabPage.tsx` 顶部新增只读「实盘执行器」面板（零写入按钮、零内联 `style=`，样式位于 `web/src/styles.css` `.xyz-ladder*`），支持 2 秒刷新、5 秒回报过期、2 秒实时报价时效、单路离线/异常各自保留上次快照并隐藏过期价差、`checking`/`attention` 及不确定原因不推定为空仓、`expectedRebateUsdc` 单独展示且明确标注实收返还暂未回传、401 会话失效同步清空双路缓存。
+- **验收与回滚**：覆盖 `test/xyz-lab.test.ts` 与 `web/browser/xyz-lab.test.mjs`（无头 Chrome `1280×800` 与 `390×844` 双宽度，零横向溢出、零 CSP/内联样式违例）。**回滚**：`sudo bash install.sh --version v0.278.0`，无配置、数据库或部署单元变动。
+
 ## XYZ–IO 迭代进展与内容（研究室，R2，回滚 v0.276.2）
 
 工作台 `7745181` 没有对应模块，入口仍是平台研究室 `#/xyz-lab`。沿用 React、状态组件和现有样式令牌，不引入图表包。页面只创建一份订阅，可见时每两秒读取一次，隐藏时暂停。后端向原来的本机回环摘要发出 `X-XYZ-Research: 1`。旧版原型仍返回原 v1，新版可附带单独校验的研究进度。旧版平台不请求扩展，原有接口、轮次计数和服务器采集不依赖此页面。

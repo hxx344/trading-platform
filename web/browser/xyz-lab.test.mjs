@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { after, before, test } from 'node:test';
 import { join } from 'node:path';
-import { snapshotView } from '../../src/service/xyz-lab.ts';
-import { hidden, launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
+import { ladderView, snapshotView } from '../../src/service/xyz-lab.ts';
+import { hidden, json, launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
 
 let browser;
 before(async () => { browser = await launchBrowser(); });
@@ -179,4 +179,129 @@ for (const size of [viewport, mobile]) test('研究室课题、交接、证据�
   await refresh.click();
   await research.getByText('尚无已核实的研究轮次').waitFor();
   assert.equal(await research.locator('article').count(), 0);
+});
+
+const carryV2Ladder = {
+  schema: 1, at: now - 500, symbol: 'DRAM', state: 'holding', reason: 'ready', checkedAt: now - 1000,
+  rolling: {
+    policy: 'carry-v2', samples: 3820, sourceAt: now - 400, book: 'l2', sellXyz: 14.25, buyXyz: -3.1,
+    since: now - 7_200_000, peakSell: 21.5, peakBuy: 11.4, reached: 12, cost: 3, moved: 4, submitted: 2,
+    fairBasisBp: 1.5, sigmaBp: 5.8, carryBph: 0.42, minsToSettle: 16.5, settleCushionBp: 0.9,
+    holdingForFunding: false, confirmCount: 3, cbUntil: now + 60_000, liqDistPct: 38.5, prepMs: { last: 13.4, p50: 10.2 },
+  },
+  side: 'sellXyz', layers: 2, bands: { open: [10, 15, 20, 25, 30], close: [-5, 0, 5, 10, 15] },
+  cycles: 9, xyzQty: -15.25, ioQty: 15.25, cashUsdc: 64.12, feeUsdc: -4.15, fundingUsdc: 2.34,
+  expectedRebateUsdc: 0.654321, selfUsdc: 0.54321, referralUsdc: 0.111111, receivedUsdc: null,
+  lastAction: 'open', lastAt: now - 20_000,
+};
+
+const percentileV1Ladder = {
+  schema: 1, at: now - 400, symbol: 'NVDA', state: 'watching', reason: 'ready', checkedAt: now - 900,
+  rolling: {
+    policy: 'percentile-v1', samples: 950, sourceAt: now - 300, book: 'l2Book', sellXyz: 6.2, buyXyz: 1.8,
+    since: now - 3_600_000, peakSell: 13.1, peakBuy: 8.4, reached: 6, cost: 1, moved: 2, submitted: 1,
+  },
+  side: null, layers: 0, bands: { open: [12, 18, 24], close: [2, 5, 8] },
+  cycles: 4, xyzQty: 0, ioQty: 0, cashUsdc: 18.4, feeUsdc: -1.6, fundingUsdc: 0.5,
+  expectedRebateUsdc: 0.25, selfUsdc: 0.2, referralUsdc: 0.05, receivedUsdc: null,
+  lastAction: 'close', lastAt: now - 45_000,
+};
+
+for (const size of [viewport, mobile]) test('研究室实盘执行器三代展示、双路隔离、降级与 401 清空 ' + size.width, async t => {
+  // 18744 采集离线时，18745 实盘执行器仍正常展示与刷新
+  let view = { now, state: 'offline', snapshot: null, ladder: ladderView(carryV2Ladder, now) };
+  const site = await serve(t, () => ({ views: { xyzLab: async () => view } }));
+  const page = await openPage(t, browser, site, size);
+  await page.goto(site.origin + '/#/xyz-lab');
+  const panel = page.locator('[data-xyz-lab]');
+  const ladder = panel.getByRole('region', { name: '实盘执行器' });
+  const refresh = panel.getByRole('button', { name: '刷新', exact: true });
+
+  await ladder.getByText('DRAM 实盘执行器').waitFor();
+  await ladder.getByText('carry-v2 自适应', { exact: true }).waitFor();
+  await ladder.getByText('空 XYZ / 多 IO · 2 / 5 档', { exact: true }).waitFor();
+  await ladder.getByText(/卖 XYZ 14\.25 \/ 买 XYZ -3\.1 bp/).waitFor();
+  await ladder.getByText(/实收返还：暂未回传/).waitFor();
+  await ladder.getByText(/公允基差 1\.5 bp/).waitFor();
+  await ladder.getByText(/逐仓强平距离 38\.5%/).waitFor();
+  await ladder.getByText(/准备耗时 13\.4 \/ P50 10\.2 ms/).waitFor();
+  await panel.getByText('采集离线', { exact: true }).waitFor();
+  assert.equal(await ladder.getByRole('button').count(), 0, '实盘面板纯只读，无任何操作按钮');
+  assert.equal(await panel.locator('[style]').count(), 0, '零内联样式');
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+
+  // 18744 继续离线，18745 实盘档数变化可正常刷新
+  const nextNow = now + 2_000;
+  view = {
+    now: nextNow, state: 'offline', snapshot: null,
+    ladder: ladderView({ ...carryV2Ladder, at: nextNow - 300, layers: 3, rolling: { ...carryV2Ladder.rolling, sourceAt: nextNow - 200 } }, nextNow),
+  };
+  await refresh.click();
+  await ladder.getByText('空 XYZ / 多 IO · 3 / 5 档', { exact: true }).waitFor();
+
+  // percentile-v1 正常空仓与报价超过 2 秒过期
+  view = { now, state: 'ok', snapshot, ladder: ladderView(percentileV1Ladder, now) };
+  await refresh.click();
+  await ladder.getByText('NVDA 实盘执行器').waitFor();
+  await ladder.getByText('动态分位', { exact: true }).waitFor();
+  await ladder.getByText('空仓 · 0 / 3 档', { exact: true }).waitFor();
+  await ladder.getByText(/卖 XYZ 6\.2 \/ 买 XYZ 1\.8 bp/).waitFor();
+
+  view = {
+    now, state: 'ok', snapshot,
+    ladder: ladderView({ ...percentileV1Ladder, rolling: { ...percentileV1Ladder.rolling, sourceAt: now - 3_000 } }, now),
+  };
+  await refresh.click();
+  await ladder.getByText('等待执行器有效报价', { exact: true }).waitFor();
+  await ladder.getByText(/报价过期/).waitFor();
+  assert.equal(await ladder.getByText(/卖 XYZ 6\.2/).count(), 0);
+
+  // r11 旧版无 rolling，且 checking / attention 不得推定为空仓
+  const { rolling: _r, ...legacyBase } = percentileV1Ladder;
+  view = {
+    now, state: 'ok', snapshot,
+    ladder: ladderView({ ...legacyBase, state: 'attention', reason: 'external', layers: 0, xyzQty: 0, ioQty: 0 }, now),
+  };
+  await refresh.click();
+  await ladder.getByText('旧版固定加点', { exact: true }).waitFor();
+  await ladder.getByText('待核实', { exact: true }).waitFor();
+  await ladder.getByText(/实盘执行器需要人工核查/).waitFor();
+  assert.equal(await ladder.getByText(/空仓 ·/).count(), 0);
+
+  view = {
+    now, state: 'ok', snapshot,
+    ladder: ladderView({ ...legacyBase, state: 'halted', reason: 'paused', layers: 0, xyzQty: 0, ioQty: 0 }, now),
+  };
+  await refresh.click();
+  await ladder.getByText(/实盘执行器已停新（手动停新）/).waitFor();
+
+  // 18745 过期与断开降级：保留上次快照并隐藏实时价差，不影响下方采集面板
+  view = { now: now + 6_000, state: 'ok', snapshot, ladder: ladderView(carryV2Ladder, now + 6_000) };
+  await refresh.click();
+  await ladder.getByText(/执行器回报已过期，保留上次快照/).waitFor();
+  await ladder.getByText(/上次状态 · 持仓中/).waitFor();
+  await ladder.getByText(/连接或回报异常，已隐藏实时价差/).waitFor();
+  assert.equal(await ladder.getByText(/卖 XYZ 14\.25/).count(), 0);
+
+  view = { now: now + 8_000, state: 'ok', snapshot, ladder: { state: 'offline', snapshot: null } };
+  await refresh.click();
+  await ladder.getByText(/执行器未连接，保留上次快照/).waitFor();
+  await ladder.getByText(/上次 空 XYZ \/ 多 IO · 2 \/ 5 档/).waitFor();
+  assert.equal(await panel.getByRole('table', { name: '按标的统计盘口采集' }).locator('tbody tr').count(), 7);
+
+  view = { now: now + 10_000, state: 'ok', snapshot, ladder: { state: 'error', snapshot: null } };
+  await refresh.click();
+  await ladder.getByText(/执行器回报异常，保留上次快照/).waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+
+  // 401 会话失效后，双路保留快照一并清空，恢复后不残留旧仓位
+  view = { now: now + 12_000, state: 'offline', snapshot: null, ladder: { state: 'offline', snapshot: null } };
+  await page.route('**/api/xyz-lab', route => json(route, { message: '替身会话已失效' }, 401), { times: 1 });
+  await refresh.click();
+  await page.getByText(/会话已失效，请刷新页面重新登录/).waitFor();
+  await page.getByRole('button', { name: '重试', exact: true }).click();
+  await ladder.getByText(/127\.0\.0\.1:18745\/v1\/ladder 无响应/).waitFor();
+  assert.equal(await ladder.getByText(/DRAM 实盘执行器/).count(), 0, '401 清空后不得残留旧实盘快照');
+  assert.equal(await panel.getByText(/保留上次快照/).count(), 0);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
 });

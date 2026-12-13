@@ -5,7 +5,10 @@ import http, { type IncomingMessage, type RequestOptions, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
 import { createReadTokens, READ_SCOPES } from '../src/read-token.ts';
-import { createXyzLabReader, snapshotView, type LabResearch, type LabSnapshot, type PairResult } from '../src/service/xyz-lab.ts';
+import {
+  createXyzLabReader, ladderView, snapshotView,
+  type LabLadderSnapshot, type LabResearch, type LabSnapshot, type PairResult,
+} from '../src/service/xyz-lab.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
 import { createHarness } from './harness.ts';
 
@@ -141,34 +144,169 @@ test('XYZ–IO 缺口、未成交、缺少证据时净收益和回撤同时留�
   ]);
 });
 
-test('XYZ–IO 只读回环请求合并并发、拒绝重定向及超长正文，断开保留上次合法摘要', async t => {
-  const s = example(Date.now()), json = JSON.stringify(s);
+function exampleLadder(t = now): LabLadderSnapshot {
+  return {
+    schema: 1, at: t - 500, symbol: 'DRAM', state: 'holding', reason: 'ready', checkedAt: t - 1000,
+    rolling: {
+      policy: 'carry-v2', samples: 4200, sourceAt: t - 300, book: 'l2', sellXyz: 12.34, buyXyz: -4.56,
+      since: t - 3_600_000, peakSell: 18.5, peakBuy: 9.2, reached: 10, cost: 2, moved: 3, submitted: 4,
+      fairBasisBp: 1.25, sigmaBp: 6.4, carryBph: 0.45, minsToSettle: 18.5, settleCushionBp: 0.8,
+      holdingForFunding: false, confirmCount: 2, cbUntil: null, liqDistPct: 42.5, prepMs: { last: 14.2, p50: 11.8 },
+    },
+    side: 'sellXyz', layers: 2, bands: { open: [10, 15, 20, 25, 30], close: [-5, 0, 5, 10, 15] },
+    cycles: 7, xyzQty: -12.5, ioQty: 12.5, cashUsdc: 45.67, feeUsdc: -3.21, fundingUsdc: 1.89,
+    expectedRebateUsdc: 0.54321, selfUsdc: 0.4321, referralUsdc: 0.11111, receivedUsdc: null,
+    lastAction: 'open', lastAt: t - 12_000,
+  };
+}
+
+function exampleV1Ladder(t = now): LabLadderSnapshot {
+  return {
+    schema: 1, at: t - 400, symbol: 'NVDA', state: 'watching', reason: 'ready', checkedAt: t - 800,
+    rolling: {
+      policy: 'percentile-v1', samples: 1200, sourceAt: t - 200, book: 'l2Book', sellXyz: 4.5, buyXyz: 2.1,
+      since: t - 1_800_000, peakSell: 11.2, peakBuy: 8.7, reached: 5, cost: 1, moved: 1, submitted: 1,
+    },
+    side: null, layers: 0, bands: { open: [12, 18, 24], close: [2, 5, 8] },
+    cycles: 3, xyzQty: 0, ioQty: 0, cashUsdc: 12.5, feeUsdc: -1.2, fundingUsdc: 0.3,
+    expectedRebateUsdc: 0.12, selfUsdc: 0.1, referralUsdc: 0.02, receivedUsdc: null,
+    lastAction: 'close', lastAt: t - 30_000,
+  };
+}
+
+function exampleLegacyLadder(t = now): LabLadderSnapshot {
+  const { rolling: _rolling, ...rest } = exampleV1Ladder(t);
+  return rest;
+}
+
+test('XYZ–IO 执行器三代协议白名单校验、5 秒过期与跨代隔离', () => {
+  const v2 = exampleLadder();
+  assert.deepEqual(ladderView(v2, now), { state: 'ok', snapshot: v2 });
+  assert.deepEqual(ladderView(exampleV1Ladder(), now), { state: 'ok', snapshot: exampleV1Ladder() });
+  assert.deepEqual(ladderView(exampleLegacyLadder(), now), { state: 'ok', snapshot: exampleLegacyLadder() });
+
+  // carry-v2 允许全部可空遥测字段为 null，以及非单调/负值平仓档位与 5 档
+  const v2Nullable = {
+    ...v2, symbol: 'AAPL', state: 'waiting', reason: 'holding_for_funding',
+    side: null, layers: 5, bands: { open: [8], close: [-100] },
+    xyzQty: null, ioQty: null, cashUsdc: null, feeUsdc: null, fundingUsdc: null,
+    expectedRebateUsdc: null, selfUsdc: null, referralUsdc: null, lastAction: null, lastAt: null, checkedAt: null,
+    rolling: {
+      ...v2.rolling!, sourceAt: null, book: null, sellXyz: null, buyXyz: null, since: null,
+      peakSell: null, peakBuy: null, fairBasisBp: null, sigmaBp: null, carryBph: null,
+      minsToSettle: null, settleCushionBp: null, holdingForFunding: true, confirmCount: 0,
+      cbUntil: now + 86_400_000, liqDistPct: null, prepMs: { last: null, p50: null },
+    },
+  };
+  assert.deepEqual(ladderView(v2Nullable, now), { state: 'ok', snapshot: v2Nullable });
+  assert.equal(ladderView({ ...v2, rolling: { ...v2.rolling!, prepMs: null } }, now).snapshot?.rolling?.prepMs, null);
+  assert.equal(ladderView({ ...v2, reason: 'circuit', bands: null }, now).state, 'ok');
+  assert.equal(ladderView({ ...v2, reason: 'liqguard' }, now).state, 'ok');
+  // 5000 ms 内正常，5001 ms 标 stale 且保留快照
+  assert.equal(ladderView({ ...v2, at: now - 5000 }, now).state, 'ok');
+  const stale = ladderView({ ...v2, at: now - 5001 }, now);
+  assert.equal(stale.state, 'stale');
+  assert.equal(stale.snapshot?.at, now - 5001);
+
+  const v1Sample = exampleV1Ladder();
+  const legacySample = exampleLegacyLadder();
+  for (const invalid of [
+    null, [], { ...v2, schema: 2 }, { ...v2, at: now + 1 }, { ...v2, checkedAt: now + 1 }, { ...v2, lastAt: now + 1 },
+    { ...v2, receivedUsdc: 0 }, { ...v2, address: '0x1234' }, { ...v2, symbol: 'BTC' }, { ...v2, state: 'running' },
+    { ...v2, reason: 'unknown_reason' }, { ...v2, side: 'long' }, { ...v2, lastAction: 'cancel' },
+    { ...v2, layers: 6 }, { ...v2, layers: -1 }, { ...v2, layers: 1.5 }, { ...v2, cycles: -1 },
+    { ...v2, cashUsdc: 1e7 + 1 }, { ...v2, xyzQty: Number.NaN }, { ...v2, ioQty: Number.POSITIVE_INFINITY },
+    { ...v2, bands: { open: [10], close: [5], extra: [] } },
+    { ...v2, bands: { open: [10, 20], close: [5] } },
+    { ...v2, bands: { open: [], close: [] } },
+    { ...v2, bands: { open: [1, 2, 3, 4, 5, 6], close: [1, 2, 3, 4, 5, 6] } },
+    { ...v2, bands: { open: [-101], close: [0] } },
+    { ...v2, bands: { open: [1101], close: [0] } },
+    { ...v2, rolling: null },
+    { ...v2, rolling: { ...v2.rolling!, policy: 'unknown' } },
+    { ...v2, rolling: { ...v2.rolling!, secret: 1 } },
+    { ...v2, rolling: { ...v2.rolling!, sourceAt: null } }, // sellXyz/buyXyz 仍非空
+    { ...v2, rolling: { ...v2.rolling!, sellXyz: null } }, // sourceAt 仍非空
+    { ...v2, rolling: { ...v2.rolling!, buyXyz: null } },
+    { ...v2, rolling: { ...v2.rolling!, sourceAt: now + 1 } },
+    { ...v2, rolling: { ...v2.rolling!, since: now + 1 } },
+    { ...v2, rolling: { ...v2.rolling!, reached: 5, cost: 2, moved: 2, submitted: 2 } },
+    { ...v2, rolling: { ...v2.rolling!, cbUntil: now + 86_400_001 } },
+    { ...v2, rolling: { ...v2.rolling!, minsToSettle: 60.1 } },
+    { ...v2, rolling: { ...v2.rolling!, settleCushionBp: 100.1 } },
+    { ...v2, rolling: { ...v2.rolling!, holdingForFunding: 'true' } },
+    { ...v2, rolling: { ...v2.rolling!, confirmCount: 1001 } },
+    { ...v2, rolling: { ...v2.rolling!, prepMs: { last: 1 } } },
+    { ...v2, rolling: { ...v2.rolling!, prepMs: { last: -1, p50: 1 } } },
+    // 跨代隔离：v1 与 legacy 拒绝 v2 专属标的、原因、档位与字段
+    { ...v1Sample, symbol: 'DRAM' },
+    { ...v1Sample, reason: 'circuit' },
+    { ...v1Sample, reason: 'liqguard' },
+    { ...v1Sample, reason: 'holding_for_funding' },
+    { ...v1Sample, layers: 4 },
+    { ...v1Sample, bands: { open: [5, 10, 15, 20], close: [1, 2, 3, 4] } },
+    { ...v1Sample, bands: { open: [10, 10], close: [1, 2] } },
+    { ...v1Sample, bands: { open: [10, 20], close: [2, 10] } },
+    { ...v1Sample, rolling: { ...v1Sample.rolling!, samples: 3601 } },
+    { ...v1Sample, rolling: { ...v1Sample.rolling!, fairBasisBp: 1 } },
+    { ...legacySample, symbol: 'DRAM' },
+    { ...legacySample, bands: { open: [10, 20], close: [2, 5] } },
+  ]) {
+    assert.throws(() => ladderView(invalid, now), JSON.stringify(invalid));
+  }
+});
+
+test('XYZ–IO 只读回环双路并发合并、拒绝重定向及超长正文，单路断开互不阻断且保留上次合法摘要', async t => {
+  const baseNow = Date.now();
+  const s = example(baseNow), json = JSON.stringify(s);
+  const ladderSnap = exampleLadder(baseNow), ladderJson = JSON.stringify(ladderSnap);
   let reply: (res: ServerResponse) => void = res => res.end(json.padEnd(32 * 1024));
+  let ladderReply: (res: ServerResponse) => void = res => res.end(ladderJson.padEnd(16 * 1024));
   const seen: string[] = [];
+  const ladderSeen: string[] = [];
   const server = http.createServer((req, res) => {
     seen.push([req.method, req.url, req.headers['x-xyz-lab'], req.headers['x-xyz-research']].join(' '));
     res.setHeader('Content-Type', 'application/json');
     reply(res);
   });
+  const ladderServer = http.createServer((req, res) => {
+    ladderSeen.push([req.method, req.url, req.headers['x-xyz-lab'], req.headers['x-xyz-research'] ?? '-'].join(' '));
+    res.setHeader('Content-Type', 'application/json');
+    ladderReply(res);
+  });
   server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  t.after(() => { server.closeAllConnections(); server.close(); });
+  ladderServer.listen(0, '127.0.0.1');
+  await Promise.all([once(server, 'listening'), once(ladderServer, 'listening')]);
+  t.after(() => {
+    server.closeAllConnections(); server.close();
+    ladderServer.closeAllConnections(); ladderServer.close();
+  });
   const port = (server.address() as AddressInfo).port;
+  const ladderPort = (ladderServer.address() as AddressInfo).port;
   // 只替换目的端口，测试不连接用户服务，也不占用正式端口。
   const get = http.get, options: RequestOptions[] = [];
   t.mock.method(http, 'get', (opts: RequestOptions, callback: (res: IncomingMessage) => void) => {
     options.push(opts);
-    return get({ ...opts, port }, callback);
+    const targetPort = opts.port === 18744 ? port : opts.port === 18745 ? ladderPort : -1;
+    assert.ok(targetPort > 0, 'unexpected loopback port: ' + String(opts.port));
+    return get({ ...opts, port: targetPort }, callback);
   });
   const read = createXyzLabReader();
   const results = await Promise.all(Array.from({ length: 10 }, read));
   assert.deepEqual(seen, ['GET /v1/progress 1 1']);
-  assert.equal(options[0].hostname, '127.0.0.1');
-  assert.equal(options[0].port, 18744);
-  assert.equal(options[0].agent, false);
+  assert.deepEqual(ladderSeen, ['GET /v1/ladder 1 -']);
+  const progressOpt = options.find(o => o.port === 18744);
+  const ladderOpt = options.find(o => o.port === 18745);
+  assert.ok(progressOpt && ladderOpt);
+  for (const opt of [progressOpt, ladderOpt]) {
+    assert.equal(opt.hostname, '127.0.0.1');
+    assert.equal(opt.agent, false);
+    assert.equal(opt.maxHeaderSize, 4096);
+  }
   for (const view of results) {
     assert.equal(view.state, 'ok');
     assert.deepEqual(view.snapshot, s);
+    assert.deepEqual(view.ladder, { state: 'ok', snapshot: ladderSnap });
   }
   for (const bad of [
     (res: ServerResponse) => res.writeHead(302, { location: '/v1/other' }).end(json),
@@ -181,17 +319,50 @@ test('XYZ–IO 只读回环请求合并并发、拒绝重定向及超长正文�
     const result = await read();
     assert.equal(result.state, 'error');
     assert.deepEqual(result.snapshot, s);
+    assert.deepEqual(result.ladder, { state: 'ok', snapshot: ladderSnap });
   }
   assert.equal(seen.length, 6);
+  assert.equal(ladderSeen.length, 6);
+
+  // 18745 故障与超限隔离：18744 正常，18745 保留上次合法快照
+  reply = res => res.end(json);
+  for (const badLadder of [
+    (res: ServerResponse) => res.writeHead(302, { location: '/v1/other' }).end(ladderJson),
+    (res: ServerResponse) => res.writeHead(403).end(ladderJson),
+    (res: ServerResponse) => res.end(ladderJson.padEnd(16 * 1024 + 1)),
+    (res: ServerResponse) => { res.write(ladderJson); res.end(' '.repeat(16 * 1024)); },
+    (res: ServerResponse) => res.end('{'),
+    (res: ServerResponse) => res.end(JSON.stringify({ ...ladderSnap, address: 'private' })),
+  ]) {
+    ladderReply = badLadder;
+    const result = await read();
+    assert.equal(result.state, 'ok');
+    assert.deepEqual(result.snapshot, s);
+    assert.deepEqual(result.ladder, { state: 'error', snapshot: ladderSnap });
+  }
+  // 18745 过期判断
+  const staleSnap = { ...ladderSnap, at: baseNow - 10_000 };
+  ladderReply = res => res.end(JSON.stringify(staleSnap));
+  assert.deepEqual((await read()).ladder, { state: 'stale', snapshot: staleSnap });
+
+  // 18744 中断超时时，18745 仍可独立刷新到新快照
+  const newerLadder = exampleLadder(Date.now());
+  newerLadder.layers = 3;
+  ladderReply = res => res.end(JSON.stringify(newerLadder));
   const controller = new AbortController();
-  let deadline = 0;
-  const clock = t.mock.method(AbortSignal, 'timeout', (ms: number) => { deadline = ms; return controller.signal; });
+  let deadlines: number[] = [];
+  const clock = t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    deadlines.push(ms);
+    return deadlines.length === 1 ? controller.signal : new AbortController().signal;
+  });
   reply = res => { res.write('{'); controller.abort(); };
   const interrupted = await read();
-  assert.equal(deadline, 1500);
+  assert.deepEqual(deadlines, [1500, 1500]);
   assert.equal(interrupted.state, 'offline');
   assert.deepEqual(interrupted.snapshot, s);
+  assert.deepEqual(interrupted.ladder, { state: 'ok', snapshot: newerLadder });
   clock.mock.restore();
+
   reply = res => res.end(json);
   assert.equal((await read()).state, 'ok');
   const fresh = { ...research, at: s.startedAt, completed: 0, rows: [], trial: null };
@@ -204,6 +375,13 @@ test('XYZ–IO 只读回环请求合并并发、拒绝重定向及超长正文�
   assert.deepEqual((await read()).snapshot?.research, fresh);
   reply = res => res.end(JSON.stringify({ ...s, startedAt: s.startedAt + 1, research: older }));
   assert.deepEqual((await read()).snapshot?.research, older);
+
+  // 关闭 18745 端口，18744 仍保持正常，18745 标记 offline 并保留上次合法快照
+  ladderServer.closeAllConnections();
+  await new Promise<void>(resolve => ladderServer.close(() => resolve()));
+  const afterClose = await read();
+  assert.equal(afterClose.state, 'ok');
+  assert.deepEqual(afterClose.ladder, { state: 'offline', snapshot: newerLadder });
 });
 
 test('XYZ–IO 仅允许已登录会话无参数 GET，拒绝全部范围的只读令牌', async t => {

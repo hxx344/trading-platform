@@ -29,14 +29,63 @@ export type LabSnapshot = {
   schema: 1; version: number; startedAt: number; segments: number; bytes: number; lastSealMs: number | null;
   stream: LabStream | null; iteration: LabIteration | null; research?: LabResearch | null;
 };
+const LADDER_SYMBOLS = ['NVDA', 'DRAM', 'SNDK', 'EWY', 'MU', 'SOXL', 'NBIS', 'SKHX', 'GOOGL', 'META', 'AAPL'] as const;
+const LADDER_STATES = ['waiting', 'watching', 'holding', 'checking', 'halted', 'attention'] as const;
+const LADDER_BASE_REASONS = [
+  'checking', 'stale', 'ready', 'authorization', 'network', 'external', 'settlement', 'limit',
+  'unknown', 'quota', 'paused', 'warming', 'blocked', 'loss', 'partial', 'uncertain', 'cost', 'noband',
+] as const;
+const LADDER_V2_REASONS = [...LADDER_BASE_REASONS, 'circuit', 'liqguard', 'holding_for_funding'] as const;
+const LADDER_REQUIRED = [
+  'schema', 'at', 'symbol', 'state', 'reason', 'checkedAt', 'side', 'layers', 'bands', 'cycles',
+  'xyzQty', 'ioQty', 'cashUsdc', 'feeUsdc', 'fundingUsdc', 'expectedRebateUsdc', 'selfUsdc', 'referralUsdc',
+  'receivedUsdc', 'lastAction', 'lastAt',
+] as const;
+const ROLLING_REQUIRED = [
+  'policy', 'samples', 'sourceAt', 'book', 'sellXyz', 'buyXyz', 'since', 'peakSell', 'peakBuy',
+  'reached', 'cost', 'moved', 'submitted',
+] as const;
+const ROLLING_V2_OPTIONAL = [
+  'fairBasisBp', 'sigmaBp', 'carryBph', 'minsToSettle', 'settleCushionBp', 'holdingForFunding',
+  'confirmCount', 'cbUntil', 'liqDistPct', 'prepMs',
+] as const;
+export type LabLadderState = typeof LADDER_STATES[number];
+export type LabLadderReason = typeof LADDER_V2_REASONS[number];
+export type LabLadderPolicy = 'percentile-v1' | 'carry-v2';
+export type LabLadderBands = { open: number[]; close: number[] };
+export type LabLadderPrepMs = { last: number | null; p50: number | null };
+export type LabLadderRolling = {
+  policy: LabLadderPolicy; samples: number; sourceAt: number | null; book: 'l2' | 'l2Book' | null;
+  sellXyz: number | null; buyXyz: number | null; since: number | null; peakSell: number | null; peakBuy: number | null;
+  reached: number; cost: number; moved: number; submitted: number;
+  fairBasisBp?: number | null; sigmaBp?: number | null; carryBph?: number | null; minsToSettle?: number | null;
+  settleCushionBp?: number | null; holdingForFunding?: boolean; confirmCount?: number; cbUntil?: number | null;
+  liqDistPct?: number | null; prepMs?: LabLadderPrepMs | null;
+};
+export type LabLadderSnapshot = {
+  schema: 1; at: number; symbol: string; state: LabLadderState; reason: LabLadderReason; checkedAt: number | null;
+  rolling?: LabLadderRolling; side: 'sellXyz' | 'buyXyz' | null; layers: number | null; bands: LabLadderBands | null;
+  cycles: number; xyzQty: number | null; ioQty: number | null; cashUsdc: number | null; feeUsdc: number | null;
+  fundingUsdc: number | null; expectedRebateUsdc: number | null; selfUsdc: number | null; referralUsdc: number | null;
+  receivedUsdc: null; lastAction: 'open' | 'close' | 'reduce' | null; lastAt: number | null;
+};
+export type LabLadderView = {
+  state: 'ok' | 'stale' | 'offline' | 'error'; snapshot: LabLadderSnapshot | null;
+};
 export type XyzLabView = {
   now: number; state: 'ok' | 'waiting' | 'quiet' | 'unpaired' | 'stale' | 'offline' | 'error'; snapshot: LabSnapshot | null;
+  ladder?: LabLadderView;
 };
 
 const SYMBOLS = ['NVDA', 'DRAM', 'SNDK', 'EWY', 'MU', 'SOXL', 'NBIS'];
 const DISPLAY_WORDS = new Set([...SYMBOLS, 'XYZ', 'IO', 'WS', 'HTTP', 'REST', 'IOC', 'API', 'P', 'bp', 'ms', 's',
   'USDC', 'USD', 'CPU', 'RSS', 'MiB', 'GB', 'r', 'k']);
+const PROGRESS_PORT = 18744;
+const LADDER_PORT = 18745;
 const LIMIT = 32 * 1024;
+const LADDER_LIMIT = 16 * 1024;
+const LADDER_STALE_MS = 5_000;
+const LOOPBACK_TIMEOUT_MS = 1500;
 const DAY = 86_400_000;
 const count = (value: unknown, minimum = 0) => integer(value, minimum, 1e13 - 1, '计数');
 
@@ -206,28 +255,155 @@ export function snapshotView(input: unknown, now: number, previous: LabSnapshot 
   return { now, state, snapshot };
 }
 
+function bounded(value: unknown, lo: number, hi: number): number | null {
+  if (value === null) return null;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < lo || value > hi) throw Error('执行器指标无效');
+  return value;
+}
+
+function ladderTime(value: unknown, max: number): number | null {
+  return value === null ? null : integer(value, 1, max, '执行器时间');
+}
+
+function readLegacyBand(value: unknown, minLen: number): number[] {
+  if (!Array.isArray(value) || value.length < minLen || value.length > 3) throw Error('执行器档位无效');
+  const out: number[] = [];
+  for (const [i, item] of value.entries()) {
+    if (typeof item !== 'number' || !Number.isFinite(item) || item <= 0 || item > 1100 || (i > 0 && item <= out[i - 1]!)) {
+      throw Error('执行器档位无效');
+    }
+    out.push(item);
+  }
+  return out;
+}
+
+function readV2Band(value: unknown): number[] {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 5) throw Error('执行器档位无效');
+  const out: number[] = [];
+  for (const item of value) {
+    if (typeof item !== 'number' || !Number.isFinite(item) || item < -100 || item > 1100) throw Error('执行器档位无效');
+    out.push(item);
+  }
+  return out;
+}
+
+function readLadderRolling(value: unknown, now: number): LabLadderRolling {
+  if (!isObject(value)) throw Error('执行器滚动状态无效');
+  const policy = oneOf(value.policy, ['percentile-v1', 'carry-v2'] as const, '策略版本');
+  const isCarryV2 = policy === 'carry-v2';
+  const w = exactSecretKeys(value, ROLLING_REQUIRED, isCarryV2 ? ROLLING_V2_OPTIONAL : []);
+  const samples = integer(w.samples, 0, isCarryV2 ? 1e9 : 3600, '样本数');
+  const sourceAt = ladderTime(w.sourceAt, now);
+  const book = w.book === null ? null : oneOf(w.book, ['l2', 'l2Book'] as const, '行情来源');
+  const sellXyz = bounded(w.sellXyz, -1000, 1000), buyXyz = bounded(w.buyXyz, -1000, 1000);
+  if ((sellXyz === null) !== (sourceAt === null) || (buyXyz === null) !== (sourceAt === null)) throw Error('执行器报价时间无效');
+  const since = ladderTime(w.since, now);
+  const peakSell = bounded(w.peakSell, -1000, 1000), peakBuy = bounded(w.peakBuy, -1000, 1000);
+  const reached = count(w.reached), cost = count(w.cost), moved = count(w.moved), submitted = count(w.submitted);
+  if (cost + moved + submitted > reached) throw Error('执行器触档计数无效');
+  const rolling: LabLadderRolling = {
+    policy, samples, sourceAt, book, sellXyz, buyXyz, since, peakSell, peakBuy, reached, cost, moved, submitted,
+  };
+  if (isCarryV2) {
+    if (Object.hasOwn(w, 'fairBasisBp')) rolling.fairBasisBp = bounded(w.fairBasisBp, -1000, 1000);
+    if (Object.hasOwn(w, 'sigmaBp')) rolling.sigmaBp = bounded(w.sigmaBp, 0, 1000);
+    if (Object.hasOwn(w, 'carryBph')) rolling.carryBph = bounded(w.carryBph, -1000, 1000);
+    if (Object.hasOwn(w, 'minsToSettle')) rolling.minsToSettle = bounded(w.minsToSettle, 0, 60);
+    if (Object.hasOwn(w, 'settleCushionBp')) rolling.settleCushionBp = bounded(w.settleCushionBp, -100, 100);
+    if (Object.hasOwn(w, 'holdingForFunding')) {
+      if (typeof w.holdingForFunding !== 'boolean') throw Error('收息状态无效');
+      rolling.holdingForFunding = w.holdingForFunding;
+    }
+    if (Object.hasOwn(w, 'confirmCount')) rolling.confirmCount = integer(w.confirmCount, 0, 1000, '确认计数');
+    if (Object.hasOwn(w, 'cbUntil')) rolling.cbUntil = ladderTime(w.cbUntil, now + DAY);
+    if (Object.hasOwn(w, 'liqDistPct')) rolling.liqDistPct = bounded(w.liqDistPct, 0, 1000);
+    if (Object.hasOwn(w, 'prepMs')) {
+      if (w.prepMs === null) {
+        rolling.prepMs = null;
+      } else {
+        const p = exactSecretKeys(w.prepMs, ['last', 'p50']);
+        rolling.prepMs = { last: bounded(p.last, 0, 600_000), p50: bounded(p.p50, 0, 600_000) };
+      }
+    }
+  }
+  return rolling;
+}
+
+// 兼容原型机实盘执行器三代协议（r11、percentile-v1、carry-v2），拒绝未知键或非法数值。
+export function ladderView(input: unknown, now: number): LabLadderView {
+  const row = exactSecretKeys(input, LADDER_REQUIRED, ['rolling']);
+  const hasRolling = Object.hasOwn(row, 'rolling');
+  const rolling = hasRolling ? readLadderRolling(row.rolling, now) : undefined;
+  const isCarryV2 = rolling?.policy === 'carry-v2';
+  if (row.schema !== 1 || row.receivedUsdc !== null) throw Error('执行器摘要无效');
+  const at = integer(row.at, 1, now, '执行器回报时间');
+  const symbol = isCarryV2 ? oneOf(row.symbol, LADDER_SYMBOLS, '执行器标的') : oneOf(row.symbol, ['NVDA'] as const, '执行器标的');
+  const state = oneOf(row.state, LADDER_STATES, '执行器状态');
+  const reason = oneOf(row.reason, isCarryV2 ? LADDER_V2_REASONS : LADDER_BASE_REASONS, '执行器原因');
+  const checkedAt = ladderTime(row.checkedAt, now);
+  const side = row.side === null ? null : oneOf(row.side, ['sellXyz', 'buyXyz'] as const, '持仓方向');
+  const layers = row.layers === null ? null : integer(row.layers, 0, isCarryV2 ? 5 : 3, '持仓档数');
+  let bands: LabLadderBands | null = null;
+  if (row.bands !== null) {
+    const b = exactSecretKeys(row.bands, ['open', 'close']);
+    const open = isCarryV2 ? readV2Band(b.open) : readLegacyBand(b.open, hasRolling ? 1 : 3);
+    const close = isCarryV2 ? readV2Band(b.close) : readLegacyBand(b.close, hasRolling ? 1 : 3);
+    if (open.length !== close.length || (!isCarryV2 && close.at(-1)! >= open[0]!)) throw Error('执行器档位无效');
+    bands = { open, close };
+  }
+  const amount = (value: unknown) => bounded(value, -1e7, 1e7);
+  const snapshot: LabLadderSnapshot = {
+    schema: 1, at, symbol, state, reason, checkedAt,
+    ...(rolling ? { rolling } : {}),
+    side, layers, bands, cycles: integer(row.cycles, 0, 1e7, '完成往返'),
+    xyzQty: amount(row.xyzQty), ioQty: amount(row.ioQty),
+    cashUsdc: amount(row.cashUsdc), feeUsdc: amount(row.feeUsdc), fundingUsdc: amount(row.fundingUsdc),
+    expectedRebateUsdc: amount(row.expectedRebateUsdc), selfUsdc: amount(row.selfUsdc), referralUsdc: amount(row.referralUsdc),
+    receivedUsdc: null,
+    lastAction: row.lastAction === null ? null : oneOf(row.lastAction, ['open', 'close', 'reduce'] as const, '最近动作'),
+    lastAt: ladderTime(row.lastAt, now),
+  };
+  return { state: now - at > LADDER_STALE_MS ? 'stale' : 'ok', snapshot };
+}
+
+function isOfflineError(error: unknown): boolean {
+  const err = error as { code?: unknown; name?: unknown; cause?: { name?: unknown } } | null;
+  return err?.code === 'ECONNREFUSED' || err?.code === 'ECONNRESET' || err?.code === 'ABORT_ERR' || err?.code === 'ETIMEDOUT'
+    || err?.name === 'TimeoutError' || err?.name === 'AbortError' || err?.cause?.name === 'TimeoutError';
+}
+
 // 固定回环地址、独立连接，不使用全局代理或跟随重定向。截止时间覆盖建连、响应头和整个响应体。
-async function progress(): Promise<unknown> {
+async function readLoopbackJson(port: number, path: string, headers: Record<string, string>, limit: number): Promise<unknown> {
   const res = await new Promise<IncomingMessage>((resolve, reject) => {
-    const req = http.get({ hostname: '127.0.0.1', port: 18744, path: '/v1/progress', agent: false,
-      headers: { 'X-XYZ-Lab': '1', 'X-XYZ-Research': '1' }, signal: AbortSignal.timeout(1500), maxHeaderSize: 4096 }, resolve);
+    const req = http.get({
+      hostname: '127.0.0.1', port, path, agent: false,
+      headers, signal: AbortSignal.timeout(LOOPBACK_TIMEOUT_MS), maxHeaderSize: 4096,
+    }, resolve);
     req.on('error', reject);
     req.on('upgrade', (_, socket) => { socket.destroy(); reject(Error('响应无效')); });
   });
-  if (res.statusCode !== 200 || !/^application\/json(?:;|$)/i.test(res.headers['content-type'] ?? '') ||
-      Number(res.headers['content-length']) > LIMIT) {
-    res.destroy();
-    throw Error('响应无效');
+  try {
+    if (res.statusCode !== 200 || !/^application\/json(?:;|$)/i.test(res.headers['content-type'] ?? '') ||
+        Number(res.headers['content-length']) > limit) {
+      res.destroy();
+      throw Error('响应无效');
+    }
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    for await (const chunk of res) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      bytes += buf.length;
+      if (bytes > limit) {
+        res.destroy();
+        throw Error('摘要超限');
+      }
+      chunks.push(buf);
+    }
+    if (!res.complete) throw Error('摘要不完整');
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, bytes)));
+  } finally {
+    if (!res.destroyed && !res.complete) res.destroy();
   }
-  const chunks: Buffer[] = [];
-  let bytes = 0;
-  for await (const chunk of res) {
-    bytes += chunk.length;
-    if (bytes > LIMIT) throw Error('摘要超限');
-    chunks.push(chunk);
-  }
-  if (!res.complete) throw Error('摘要不完整');
-  return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, bytes)));
 }
 
 export function createXyzLabReader(): () => Promise<XyzLabView> {
@@ -235,25 +411,46 @@ export function createXyzLabReader(): () => Promise<XyzLabView> {
   // 无效或缺失的扩展不能降低同一次运行中已核实的研究水位，也不能继续当作有效内容展示。
   let verifiedResearch: LabResearch | null = null;
   let lastTrial: LabResearch['trial'] = null;
+  let previousLadder: LabLadderSnapshot | null = null;
   let pending: Promise<XyzLabView> | undefined;
   async function load(): Promise<XyzLabView> {
-    try {
-      const view = snapshotView(await progress(), Date.now(), previous, verifiedResearch, lastTrial);
-      if (!previous || (view.snapshot && view.snapshot.startedAt > previous.startedAt)) {
-        verifiedResearch = null;
-        lastTrial = null;
+    const [progressResult, ladderResult] = await Promise.allSettled([
+      readLoopbackJson(PROGRESS_PORT, '/v1/progress', { 'X-XYZ-Lab': '1', 'X-XYZ-Research': '1' }, LIMIT),
+      readLoopbackJson(LADDER_PORT, '/v1/ladder', { 'X-XYZ-Lab': '1' }, LADDER_LIMIT),
+    ]);
+    const now = Date.now();
+    let ladder: LabLadderView;
+    if (ladderResult.status === 'fulfilled') {
+      try {
+        const next = ladderView(ladderResult.value, now);
+        if (next.snapshot && (next.state === 'ok' || !previousLadder || next.snapshot.at >= previousLadder.at)) {
+          previousLadder = next.snapshot;
+        }
+        ladder = next;
+      } catch {
+        ladder = { state: 'error', snapshot: previousLadder };
       }
-      if (view.snapshot?.research) {
-        verifiedResearch = view.snapshot.research;
-        if (verifiedResearch.trial) lastTrial = verifiedResearch.trial;
-      }
-      previous = view.snapshot;
-      return view;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      const offline = code === 'ECONNREFUSED' || code === 'ECONNRESET' || code === 'ABORT_ERR' || code === 'ETIMEDOUT';
-      return { now: Date.now(), state: offline ? 'offline' : 'error', snapshot: previous };
+    } else {
+      ladder = { state: isOfflineError(ladderResult.reason) ? 'offline' : 'error', snapshot: previousLadder };
     }
+    if (progressResult.status === 'fulfilled') {
+      try {
+        const view = snapshotView(progressResult.value, now, previous, verifiedResearch, lastTrial);
+        if (!previous || (view.snapshot && view.snapshot.startedAt > previous.startedAt)) {
+          verifiedResearch = null;
+          lastTrial = null;
+        }
+        if (view.snapshot?.research) {
+          verifiedResearch = view.snapshot.research;
+          if (verifiedResearch.trial) lastTrial = verifiedResearch.trial;
+        }
+        previous = view.snapshot;
+        return { ...view, ladder };
+      } catch {
+        return { now, state: 'error', snapshot: previous, ladder };
+      }
+    }
+    return { now, state: isOfflineError(progressResult.reason) ? 'offline' : 'error', snapshot: previous, ladder };
   }
   return () => pending ??= load().finally(() => { pending = undefined; });
 }

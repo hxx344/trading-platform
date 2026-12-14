@@ -683,3 +683,173 @@ for (const size of [viewport, mobile]) test('研究室 r23 指标、落盘健康
   assert.equal(await panel.locator('[style]').count(), 0);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
 });
+
+for (const size of [viewport, mobile]) test('研究室平仓待结清告警、持仓态徽章守卫与冻结遥测识别 ' + size.width, async t => {
+  // 2026-12-14 23:59:50 CST = 2026-12-14 15:59:50 UTC（距整点约 0.17 分钟）
+  const stuckNow = Date.UTC(2026, 11, 14, 15, 59, 50);
+  const stuckLadder = {
+    schema: 1, at: stuckNow - 100, symbol: 'NVDA', state: 'holding', reason: 'settlement', checkedAt: stuckNow - 100,
+    rolling: {
+      policy: 'carry-v2', samples: 17_905, sourceAt: stuckNow - 100, book: 'l2', sellXyz: -6.25, buyXyz: 3.18,
+      since: stuckNow - 6 * 3_600_000, peakSell: 13.61, peakBuy: 12.58, reached: 1, cost: 0, moved: 0, submitted: 1,
+      fairBasisBp: 1.77, sigmaBp: 1.44, carryBph: -0.13, minsToSettle: 56.4, settleCushionBp: 0,
+      holdingForFunding: false, confirmCount: 0, cbUntil: null, liqDistPct: null, prepMs: { last: 9.7, p50: 9.7 },
+    },
+    side: 'buyXyz', layers: 0, bands: { open: [3.18, 4.18, 5.18], close: [4.8, 4.6, 4.4] },
+    cycles: 2, xyzQty: 0, ioQty: 0, cashUsdc: null, feeUsdc: null, fundingUsdc: null,
+    expectedRebateUsdc: null, selfUsdc: null, referralUsdc: null, receivedUsdc: null,
+    lastAction: 'close', lastAt: Date.UTC(2026, 11, 14, 11, 3, 37),
+  };
+  const stuckMetrics = {
+    ...r23Metrics,
+    at: stuckNow - 100,
+    events: { ...r23Metrics.events, seq: 543, writtenBytes: 120_320, lastEventAt: stuckNow - 42 * 60_000, dropped: 0 },
+    unrealizedUsd: null,
+    periodCashUsdc: null,
+    topGateBlocks: [{ reason: 'below_threshold', count: 624 }, { reason: 'pre_hour_no_open', count: 82 }],
+    session: { ...r23Metrics.session, fills: 2, zeroMisses: 0, partials: 0, rescues: 0, rejectsByCode: {} },
+  };
+  let view = {
+    now: stuckNow, state: 'ok', snapshot: { ...snapshot, stream: { ...snapshot.stream, from: stuckNow - 15_000, to: stuckNow - 1_000 } },
+    ladder: ladderView(stuckLadder, stuckNow),
+    ladderMetrics: ladderMetricsView(stuckMetrics, stuckNow),
+  };
+  const site = await serve(t, () => ({ views: { xyzLab: async () => view } }));
+  const page = await openPage(t, browser, site, size);
+  await page.goto(site.origin + '/#/xyz-lab');
+  const panel = page.locator('[data-xyz-lab]');
+  const ladder = panel.getByRole('region', { name: '实盘执行器' });
+  const refresh = panel.getByRole('button', { name: '刷新', exact: true });
+  const statusBadge = ladder.getByRole('status');
+
+  // 1) 复现线上截图：holding + settlement + 0 档 + 0/0 净数量 -> 告警徽章 + 排查 Callout + 冻结遥测标注
+  await statusBadge.getByText('平仓待结清 · 损益待核', { exact: true }).waitFor();
+  assert.match(await statusBadge.getAttribute('class') ?? '', /\bxyz-badge-warn\b/, '损益待核不得显示绿色正常徽章');
+  assert.doesNotMatch(await statusBadge.getAttribute('class') ?? '', /\bxyz-badge-ok\b/);
+  await ladder.getByText(/平仓待结清（settlement）.*SETTLEMENT_PENDING/).waitFor();
+  await ladder.getByText('待核实（回传已归零 · 损益待结清）', { exact: true }).waitFor();
+  assert.equal(await ladder.getByText(/空仓 ·/).count(), 0, '损益待结清不得推定为空仓');
+  await ladder.getByText(/上轮 多 XYZ \/ 空 IO（待结清）/).waitFor();
+  await ladder.getByText(/已完成往返：2 次 · 核账 .*（损益未结清）/).waitFor();
+  await ladder.getByText(/上次活跃门控拦截（决策未更新）：未达开仓线 624 · 整点前静默 82/).waitFor();
+  assert.equal(await ladder.getByText(/近 5 分钟主要门控拦截/).count(), 0);
+  await ladder.getByText('上次决策距整点 56.4 分钟（决策未更新）', { exact: true }).waitFor();
+  assert.equal(await ladder.getByRole('button').count(), 0, '实盘面板保持纯只读');
+  assert.equal(await panel.locator('[style]').count(), 0, '零内联样式');
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+
+  // 2) 非归零 holding + settlement（仍有 1 档，实时时间对齐）：保持告警徽章与通用 settlement 指引，不误标已归零、不误标决策未更新
+  view = {
+    ...view,
+    ladder: ladderView({
+      ...stuckLadder,
+      layers: 1, xyzQty: 0.06, ioQty: -0.06,
+      rolling: { ...stuckLadder.rolling, minsToSettle: 0.2 },
+    }, stuckNow),
+    ladderMetrics: ladderMetricsView({
+      ...stuckMetrics,
+      events: { ...stuckMetrics.events, lastEventAt: stuckNow - 10_000 },
+    }, stuckNow),
+  };
+  await refresh.click();
+  await statusBadge.getByText('持仓中 · 损益待核', { exact: true }).waitFor();
+  assert.match(await statusBadge.getAttribute('class') ?? '', /\bxyz-badge-warn\b/);
+  await ladder.getByText(/排查指引（settlement）.*SETTLEMENT_PENDING/).waitFor();
+  await ladder.getByText('待核实（回传 多 XYZ / 空 IO · 1 / 3 档）', { exact: true }).waitFor();
+  await ladder.getByText(/近 5 分钟主要门控拦截：未达开仓线 624/).waitFor();
+  await ladder.getByText('距整点 0.2 分钟', { exact: true }).waitFor();
+
+  // 3) layers === 0 但有残留净数量（0.01 / -0.01）时，绝不标「回传已归零」
+  view = {
+    ...view,
+    ladder: ladderView({
+      ...stuckLadder,
+      layers: 0, xyzQty: 0.01, ioQty: -0.01,
+      rolling: { ...stuckLadder.rolling, minsToSettle: 0.2 },
+    }, stuckNow),
+  };
+  await refresh.click();
+  await statusBadge.getByText('持仓中 · 损益待核', { exact: true }).waitFor();
+  await ladder.getByText('待核实', { exact: true }).waitFor();
+  assert.equal(await ladder.getByText(/回传已归零/).count(), 0);
+
+  // 4) holding 徽章守卫：仅 ready / holding_for_funding 给绿标；checking 中性；unknown / external 给告警标与指引
+  for (const [reason, expectClass, guideRe] of [
+    ['ready', /\bxyz-badge-ok\b/, null],
+    ['holding_for_funding', /\bxyz-badge-ok\b/, null],
+    ['checking', /^xyz-badge$/, null],
+    ['unknown', /\bxyz-badge-warn\b/, /排查指引（unknown）/],
+    ['external', /\bxyz-badge-warn\b/, /排查指引（external）/],
+  ]) {
+    view = {
+      ...view,
+      ladder: ladderView({
+        ...stuckLadder,
+        state: 'holding', reason, layers: 1, xyzQty: 0.06, ioQty: -0.06,
+        rolling: { ...stuckLadder.rolling, minsToSettle: 0.2 },
+      }, stuckNow),
+      ladderMetrics: ladderMetricsView({
+        ...stuckMetrics,
+        events: { ...stuckMetrics.events, lastEventAt: stuckNow - 10_000 },
+      }, stuckNow),
+    };
+    await refresh.click();
+    const cls = await statusBadge.getAttribute('class') ?? '';
+    assert.match(cls, expectClass, 'holding + ' + reason + ' 徽章级别应匹配');
+    if (reason === 'checking') assert.doesNotMatch(cls, /\bxyz-badge-ok\b/);
+    if (guideRe) await ladder.getByText(guideRe).waitFor();
+  }
+
+  // 5) 非结算态冻结遥测：halted + paused 且事件超 6 分钟未更新 -> 标注决策未更新；waiting + warming 占位 60 分钟不误报
+  view = {
+    ...view,
+    ladder: ladderView({
+      ...stuckLadder,
+      state: 'halted', reason: 'paused', side: null, layers: 0, xyzQty: 0, ioQty: 0,
+      rolling: { ...stuckLadder.rolling, minsToSettle: 48.5 },
+    }, stuckNow),
+    ladderMetrics: ladderMetricsView({
+      ...stuckMetrics,
+      events: { ...stuckMetrics.events, lastEventAt: stuckNow - 7 * 60_000 },
+    }, stuckNow),
+  };
+  await refresh.click();
+  await ladder.getByText(/上次活跃门控拦截（决策未更新）/).waitFor();
+  await ladder.getByText('上次决策距整点 48.5 分钟（决策未更新）', { exact: true }).waitFor();
+
+  const halfHour = Date.UTC(2026, 11, 14, 15, 30, 0);
+  view = {
+    ...view,
+    now: halfHour,
+    ladder: ladderView({
+      ...stuckLadder,
+      at: halfHour - 100, checkedAt: halfHour - 100,
+      state: 'waiting', reason: 'warming', side: null, layers: 0, xyzQty: 0, ioQty: 0,
+      rolling: { ...stuckLadder.rolling, sourceAt: halfHour - 100, minsToSettle: 60 },
+    }, halfHour),
+    ladderMetrics: ladderMetricsView({
+      ...stuckMetrics,
+      at: halfHour - 100,
+      events: { ...stuckMetrics.events, lastEventAt: halfHour - 15_000 },
+    }, halfHour),
+  };
+  await refresh.click();
+  await ladder.getByText('距整点 60 分钟', { exact: true }).waitFor();
+  assert.equal(await ladder.getByText(/上次决策距整点/).count(), 0, 'hold() 占位 60 分钟不得误判为决策未更新');
+
+  // 6) 降级过期保留 flatPendingSettlement 快照时，保持上次状态文案且不重复叠加实时 settlement Callout
+  const degradedNow = stuckNow + 8_000;
+  view = {
+    ...view,
+    now: degradedNow,
+    ladder: ladderView(stuckLadder, degradedNow),
+    ladderMetrics: null,
+  };
+  await refresh.click();
+  await statusBadge.getByText('上次状态 · 平仓待结清 · 损益待核', { exact: true }).waitFor();
+  await ladder.getByText(/执行器回报已过期，保留上次快照/).waitFor();
+  assert.equal(await ladder.getByText(/平仓待结清（settlement）/).count(), 0);
+  await ladder.getByText('待核实（回传已归零 · 损益待结清）', { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+  assert.equal(await panel.locator('[style]').count(), 0);
+});

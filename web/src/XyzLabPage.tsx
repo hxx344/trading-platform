@@ -61,6 +61,18 @@ const LADDER_DIAGNOSTIC_GUIDES: Partial<Record<LabLadderReason, { tone: 'warning
     tone: 'warning',
     text: '排查指引（liqguard）：逐仓强平距离低于安全阈值，暂停开新仓并在触及紧急线时主动减仓。',
   },
+  settlement: {
+    tone: 'warning',
+    text: '排查指引（settlement）：平仓后的跨整点资金费或成交损益核账尚未闭环，周期未结清前暂停开新仓且累计现金与返还暂标未知；若持续数分钟未恢复，请核查 journalctl -u xyz-io-ladder（SETTLEMENT_PENDING）与账户资金费/成交明细。',
+  },
+  unknown: {
+    tone: 'warning',
+    text: '排查指引（unknown）：最近一笔委托成交状态仍在核对中，请核查交易所成交与持仓明细，确认前切勿推定为空仓。',
+  },
+  external: {
+    tone: 'warning',
+    text: '排查指引（external）：账户检测到其他仓位或外部委托占用，执行器已停止加仓；请核实同账户其他持仓与挂单。',
+  },
 };
 const GATE_BLOCK_LABELS: Record<string, string> = {
   invalid: '盘口无效', warming: '模型预热中', refresh_wait: '等待成交后新帧', action_interval: '动作最小间隔',
@@ -97,6 +109,12 @@ const CHECK_MINUTES = 15;
 const LATE_MINUTES = 2 * CHECK_MINUTES;
 const LADDER_STALE_MS = 5_000;
 const LADDER_QUOTE_FRESH_MS = 2_000;
+const LADDER_EVENT_STALE_MS = 6 * 60_000;
+const actualMinsToSettle = (at: number) => (HOUR - (((at % HOUR) + HOUR) % HOUR)) / 60_000;
+function circularMinuteDiff(a: number, b: number) {
+  const diff = Math.abs(a - b) % 60;
+  return Math.min(diff, 60 - diff);
+}
 const stamp = (at: number) => new Date(at + 8 * HOUR).toISOString().slice(0, 19).replace('T', ' ');
 const count = (n: number) => n.toLocaleString('zh-CN');
 const fixed = (n: number, digits: number) => n.toLocaleString('zh-CN', { maximumFractionDigits: digits });
@@ -394,32 +412,50 @@ function LadderPanel({ ladder, snapshot, metrics, now, globalProblem }: {
     && snapshot.state !== 'checking' && snapshot.state !== 'attention' && !uncertainReason;
   const flatVerified = !degraded && posKnown
     && snapshot.side === null && snapshot.layers === 0 && snapshot.xyzQty === 0 && snapshot.ioQty === 0;
+  const snapshotFlatPendingSettlement = snapshot.state === 'holding' && snapshot.reason === 'settlement'
+    && snapshot.layers === 0 && snapshot.xyzQty === 0 && snapshot.ioQty === 0;
   const sideLabel = snapshot.side === 'sellXyz' ? '空 XYZ / 多 IO' : snapshot.side === 'buyXyz' ? '多 XYZ / 空 IO' : null;
   const criticalStop = snapshot.state === 'attention' || snapshot.reason === 'partial'
     || snapshot.reason === 'uncertain' || snapshot.reason === 'loss';
   const upgradingMode = !degraded && !criticalStop && Boolean(effectiveMetrics?.modeFlags.upgrading);
   const flattenMode = !degraded && !upgradingMode && !criticalStop && Boolean(effectiveMetrics?.modeFlags.flatten)
     && snapshot.state === 'halted' && snapshot.reason === 'paused';
+  const eventsStale = !degraded && effectiveMetrics?.events.lastEventAt != null
+    && now - effectiveMetrics.events.lastEventAt > LADDER_EVENT_STALE_MS;
+  const minsToSettleDiverged = w?.minsToSettle != null && w.minsToSettle < 60
+    && circularMinuteDiff(w.minsToSettle, actualMinsToSettle(snapshot.at)) > 2;
+  const decisionFrozen = snapshotFlatPendingSettlement || upgradingMode || eventsStale || minsToSettleDiverged;
+  const gateBlocksStale = snapshotFlatPendingSettlement || upgradingMode || eventsStale;
   const baseStatus = upgradingMode ? '升级核账中（只读冻结）'
     : flattenMode ? (flatVerified ? '安全平仓已归零' : posKnown ? '安全平仓中' : '安全平仓（待核实）')
+    : snapshotFlatPendingSettlement ? '平仓待结清 · 损益待核'
     : watchingStaleQuote ? '等待执行器有效报价'
     : waitingReady ? (snapshot.bands ? '等待执行器有效报价' : '等待执行器定档')
     : LADDER_STATES[snapshot.state] + (reasonText && reasonText !== LADDER_STATES[snapshot.state] && snapshot.reason !== 'ready'
       ? ' · ' + reasonText : '');
   const statusLabel = degraded ? '上次状态 · ' + baseStatus : baseStatus;
-  const diagnosticGuide = !degraded ? LADDER_DIAGNOSTIC_GUIDES[snapshot.reason] : undefined;
+  const diagnosticGuide = !degraded
+    ? (snapshotFlatPendingSettlement
+      ? {
+        tone: 'warning' as const,
+        text: '平仓待结清（settlement）：回传双腿净数量已归零（0 / 0），但跨整点资金费或成交损益核账尚未闭环；结清前执行器暂停开新仓、累计现金与返还暂标未知。若持续数分钟未恢复，请核查 journalctl -u xyz-io-ladder（SETTLEMENT_PENDING）与账户资金费/成交明细。',
+      }
+      : LADDER_DIAGNOSTIC_GUIDES[snapshot.reason])
+    : undefined;
   const badgeClass = degraded ? 'xyz-badge xyz-badge-warn'
     : snapshot.state === 'attention' ? 'xyz-badge xyz-badge-danger'
     : upgradingMode || flattenMode ? 'xyz-badge xyz-badge-warn'
     : snapshot.state === 'halted' ? (diagnosticGuide?.tone === 'error' ? 'xyz-badge xyz-badge-danger' : 'xyz-badge xyz-badge-warn')
     : diagnosticGuide ? (diagnosticGuide.tone === 'error' ? 'xyz-badge xyz-badge-danger' : 'xyz-badge xyz-badge-warn')
-    : !watchingStaleQuote && (snapshot.state === 'holding' || (snapshot.state === 'watching' && snapshot.reason === 'ready'))
+    : !watchingStaleQuote && ((snapshot.state === 'holding' && (snapshot.reason === 'ready' || snapshot.reason === 'holding_for_funding'))
+      || (snapshot.state === 'watching' && snapshot.reason === 'ready'))
       ? 'xyz-badge xyz-badge-ok' : 'xyz-badge';
 
   const positionHeadline = !posKnown
-    ? (snapshot.layers !== null && snapshot.layers > 0
-      ? '待核实（回传 ' + (sideLabel ? sideLabel + ' · ' : '') + snapshot.layers + ' / ' + maxLayers + ' 档）'
-      : '待核实')
+    ? (snapshotFlatPendingSettlement ? '待核实（回传已归零 · 损益待结清）'
+      : snapshot.layers !== null && snapshot.layers > 0
+        ? '待核实（回传 ' + (sideLabel ? sideLabel + ' · ' : '') + snapshot.layers + ' / ' + maxLayers + ' 档）'
+        : '待核实')
     : degraded ? '上次 ' + (sideLabel ? sideLabel + ' · ' : '') + snapshot.layers + ' / ' + maxLayers + ' 档'
     : flatVerified ? '空仓 · 0 / ' + maxLayers + ' 档'
     : (sideLabel ? sideLabel + ' · ' : '') + snapshot.layers + ' / ' + maxLayers + ' 档';
@@ -437,13 +473,22 @@ function LadderPanel({ ladder, snapshot, metrics, now, globalProblem }: {
         : '等待双腿报价 · ' + bookSource) + ' · ' + count(w.samples) + ' 组'
     : '报价过期 · ' + bookSource + ' · ' + count(w.samples) + ' 组';
 
-  const v2Items: { key: string; text: string }[] = [];
+  const v2Items: { key: string; text: string; warn?: boolean }[] = [];
   if (isV2 && w) {
     if (w.fairBasisBp !== undefined) v2Items.push({ key: 'fairBasisBp', text: '公允基差 ' + (w.fairBasisBp === null ? '—' : fixed(w.fairBasisBp, 2) + ' bp') });
     if (w.sigmaBp !== undefined) v2Items.push({ key: 'sigmaBp', text: '波动 σ ' + (w.sigmaBp === null ? '—' : fixed(w.sigmaBp, 2) + ' bp') });
     if (w.carryBph !== undefined) v2Items.push({ key: 'carryBph', text: '套息 ' + (w.carryBph === null ? '—' : fixed(w.carryBph, 2) + ' bp/h') });
     if (!isV35 && w.settleCushionBp !== undefined) v2Items.push({ key: 'settleCushionBp', text: '资费垫 ' + (w.settleCushionBp === null ? '—' : fixed(w.settleCushionBp, 2) + ' bp') });
-    if (w.minsToSettle !== undefined) v2Items.push({ key: 'minsToSettle', text: '距整点 ' + (w.minsToSettle === null ? '—' : fixed(w.minsToSettle, 1) + ' 分钟') });
+    if (w.minsToSettle !== undefined) {
+      const staleMins = decisionFrozen && w.minsToSettle !== null;
+      v2Items.push({
+        key: 'minsToSettle',
+        warn: staleMins,
+        text: (staleMins ? '上次决策距整点 ' : '距整点 ')
+          + (w.minsToSettle === null ? '—' : fixed(w.minsToSettle, 1) + ' 分钟')
+          + (staleMins ? '（决策未更新）' : ''),
+      });
+    }
     if (!isV35 && w.holdingForFunding !== undefined) v2Items.push({ key: 'holdingForFunding', text: '收息暂留 ' + (w.holdingForFunding ? '是' : '否') });
     if (w.confirmCount !== undefined) v2Items.push({ key: 'confirmCount', text: '连续确认 ' + count(w.confirmCount) });
     if (w.liqDistPct !== undefined) v2Items.push({ key: 'liqDistPct', text: '逐仓强平距离 ' + (w.liqDistPct === null ? '—' : fixed(w.liqDistPct, 2) + '%') });
@@ -501,20 +546,22 @@ function LadderPanel({ ladder, snapshot, metrics, now, globalProblem }: {
       <div>
         <span>开平仓档位（bp）</span>
         <strong>开 {bandsText(snapshot.bands?.open)}</strong>
-        <small>平 {bandsText(snapshot.bands?.close)} · {sideLabel ? sideLabel + ' · ' + (isV35 ? '初始基准（随持仓衰减）' : '本轮锁定') : '执行器估计'}</small>
+        <small>平 {bandsText(snapshot.bands?.close)} · {sideLabel
+          ? (snapshotFlatPendingSettlement ? '上轮 ' + sideLabel + '（待结清）' : sideLabel + ' · ' + (isV35 ? '初始基准（随持仓衰减）' : '本轮锁定'))
+          : '执行器估计'}</small>
         <small>{quoteSummary}</small>
         {w && w.peakSell !== null && w.peakBuy !== null && <small>此前最高：卖 {spreadText(w.peakSell)} / 买 {spreadText(w.peakBuy)} bp</small>}
       </div>
       <div>
         <span>已实现现金（USDC）</span>
-        <strong className={signedClass(snapshot.cashUsdc)}>{snapshot.cashUsdc === null ? '未知' : amount(snapshot.cashUsdc)}</strong>
+        <strong className={snapshot.cashUsdc === null && snapshot.reason === 'settlement' ? 'xyz-warn' : signedClass(snapshot.cashUsdc)}>{snapshot.cashUsdc === null ? '未知' : amount(snapshot.cashUsdc)}</strong>
         {effectiveMetrics && <small>当期止损净现金：<b className={signedClass(effectiveMetrics.periodCashUsdc)}>{effectiveMetrics.periodCashUsdc === null ? '未知' : amount(effectiveMetrics.periodCashUsdc)}</b></small>}
         <small>手续费：{snapshot.feeUsdc === null ? '未知' : amount(snapshot.feeUsdc)} · 资金费：{snapshot.fundingUsdc === null ? '未知' : amount(snapshot.fundingUsdc)}</small>
-        <small>已完成往返：{count(snapshot.cycles)} 次 · 核账 {snapshot.checkedAt ? stamp(snapshot.checkedAt) : '未知'}</small>
+        <small>已完成往返：{count(snapshot.cycles)} 次 · 核账 {snapshot.checkedAt ? stamp(snapshot.checkedAt) : '未知'}{!degraded && snapshot.reason === 'settlement' ? '（损益未结清）' : ''}</small>
       </div>
       <div>
         <span>预计返还（USDC）</span>
-        <strong>{snapshot.expectedRebateUsdc === null ? '未知' : fixed(snapshot.expectedRebateUsdc, 6)}</strong>
+        <strong className={snapshot.expectedRebateUsdc === null && snapshot.reason === 'settlement' ? 'xyz-warn' : undefined}>{snapshot.expectedRebateUsdc === null ? '未知' : fixed(snapshot.expectedRebateUsdc, 6)}</strong>
         <small>自返 {snapshot.selfUsdc === null ? '未知' : fixed(snapshot.selfUsdc, 6)} · 推荐 {snapshot.referralUsdc === null ? '未知' : fixed(snapshot.referralUsdc, 6)}</small>
         <small>实收返还：暂未回传（不计入已实现现金）</small>
       </div>
@@ -531,11 +578,11 @@ function LadderPanel({ ladder, snapshot, metrics, now, globalProblem }: {
       <span>事件账本 {count(effectiveMetrics.events.seq)} 条 · {fixed(effectiveMetrics.events.writtenBytes / 1024, 1)} KiB（{effectiveMetrics.events.lastEventAt ? stamp(effectiveMetrics.events.lastEventAt) + ' · ' + ageText(now - effectiveMetrics.events.lastEventAt) : '暂无事件'}）{effectiveMetrics.events.rotated ? ' · 已轮转' : ''}</span>
     </div>}
     {effectiveMetrics && (effectiveMetrics.topGateBlocks.length > 0 || rejectEntries.length > 0) && <div className="cs-meta xyz-ladder-telemetry">
-      {effectiveMetrics.topGateBlocks.length > 0 && <span>近 5 分钟主要门控拦截：{effectiveMetrics.topGateBlocks.map(g => gateLabel(g.reason) + ' ' + count(g.count)).join(' · ')}</span>}
+      {effectiveMetrics.topGateBlocks.length > 0 && <span className={gateBlocksStale ? 'xyz-warn' : undefined}>{gateBlocksStale ? '上次活跃门控拦截（决策未更新）' : '近 5 分钟主要门控拦截'}：{effectiveMetrics.topGateBlocks.map(g => gateLabel(g.reason) + ' ' + count(g.count)).join(' · ')}</span>}
       {rejectEntries.length > 0 && <span>交易所拒单：{rejectEntries.map(([code, n]) => rejectLabel(code) + ' ' + count(n)).join(' · ')}</span>}
     </div>}
     {v2Items.length > 0 && <div className="cs-meta xyz-ladder-telemetry">
-      {v2Items.map(item => <span key={item.key}>{item.text}</span>)}
+      {v2Items.map(item => <span key={item.key} className={item.warn ? 'xyz-warn' : undefined}>{item.text}</span>)}
     </div>}
   </section>;
 }

@@ -3617,3 +3617,13 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 - **影响面**：仅改动 `src/service/xyz-lab.ts`、`web/src/XyzLabPage.tsx`、`web/src/styles.css`、`test/xyz-lab.test.ts`、`web/browser/xyz-lab.test.mjs`、`docs/frontend.md`、`docs/dexspread.md`。不修改 `xyz-io-lab`、不新增路由或写入接口、不开放只读令牌/MCP、不改动 systemd 单元、配置或 SQLite 库结构。
 - **失败与回滚**：四路并发完全故障隔离。面对 pre-r23 原型对未知路径返回的 `403`（或 `404`）以及端口离线/超时，`/v1/metrics` 与 `/v1/shadow` 静默返回 `null` 且不产生告警日志；仅对 5xx、超限、畸形 JSON 或白名单违例输出节流脱敏路径日志并仅降级对应可选字段，绝不影响 `progress` 或 `ladder`。401 会话失效同步清空全部缓存。回滚直接执行 `sudo bash install.sh --version v0.281.1`。
 - **验证**：`pnpm check`、`pnpm build:web`、`node --test --test-reporter=dot test/xyz-lab.test.ts`、`node --test --test-reporter=dot test/web-css.test.ts`、`node --test web/browser/xyz-lab.test.mjs`（`1280×800` 与 `390×844` 双视口）。
+
+## 91. 研究室实盘面板平仓待结清告警、持仓徽章守卫与冻结遥测识别（R2，回滚版本 v0.284.0）
+
+- **原问题**：独立原型机 `xyz-io-ladder`（r23）在平仓归零后若卡在跨整点资金费或成交核账（`state: 'holding', reason: 'settlement', layers: 0, xyzQty: 0, ioQty: 0`），平台 `#/xyz-lab` 仍将其渲染为绿色「持仓中 · 损益待核」且无排查 `Callout`，同时把执行器冻结的 `minsToSettle` 与 `topGateBlocks` 当作实时整点倒计时与近 5 分钟拦截展示。
+- **行为与范围**：仅改平台前端与文档（`web/src/XyzLabPage.tsx`、`web/browser/xyz-lab.test.mjs`、`docs/frontend.md`、`docs/dexspread.md`），不改动 `src/service/xyz-lab.ts` 协议边界与独立仓库 `xyz-io-lab`。
+  1. `holding` 状态仅在 `reason` 为 `ready`/`holding_for_funding` 时使用绿色 `xyz-badge-ok`；补充 `settlement`、`unknown`、`external` 告警级排查 `Callout`（`xyz-badge-warn`），`checking` 等回落中性徽章。
+  2. 严格区分「平仓待结清」（`holding + settlement + layers === 0 && xyzQty === 0 && ioQty === 0`）：状态标为「平仓待结清 · 损益待核」、持仓标为「待核实（回传已归零 · 损益待结清）」（严禁推定为空仓，且有残留净仓时不标已归零）、档位标为「上轮 <方向>（待结清）」、核账标注「（损益未结清）」并附带 `SETTLEMENT_PENDING` 排查 `Callout`。
+  3. 依据平仓待结清、升级冻结、事件账本超 6 分钟未更新及 `minsToSettle < 60` 与 `snapshot.at` 整点圆周偏差超 2 分钟识别决策冻结，将 `minsToSettle` 与 `topGateBlocks` 分别改标为「上次决策距整点 …（决策未更新）」与「上次活跃门控拦截（决策未更新）」（排除 `hold()` 占位 `60` 分钟避免误报）。
+- **失败与回滚**：纯前端只读展示改动，无后端接口、配置、数据库或 systemd 变更；回滚直接执行 `sudo bash install.sh --version v0.284.0`。
+- **验证**：`pnpm check`、`pnpm build:web`、`node --test --test-reporter=dot test/xyz-lab.test.ts`、`node --test web/browser/xyz-lab.test.mjs`（12/12 通过，`1280×800` 与 `390×844` 双视口）。

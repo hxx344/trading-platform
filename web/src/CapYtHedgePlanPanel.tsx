@@ -91,7 +91,7 @@ export function CapYtHedgePlanPanel({ snapshot }: { snapshot: CapYtSnapshotView 
     {!parsed.ok ? <p className="panel-note err">{parsed.error}</p> : null}
 
     {plan === null ? (
-      parsed.ok ? <TableEmpty>等待全网活动规模与 $CAP 价格以计算建议对冲</TableEmpty> : null
+      parsed.ok ? <TableEmpty>等待全网规模、本组持仓预测与 $CAP 价格可用后计算建议对冲</TableEmpty> : null
     ) : <>
       <dl className="capyt-kv-grid">
         <div>

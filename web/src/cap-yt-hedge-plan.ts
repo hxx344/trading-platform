@@ -82,12 +82,15 @@ export interface CapYtHedgePlan {
 export function capYtHedgePlanInputFromSnapshot(snap: CapYtSnapshotView): CapYtHedgePlanInput {
   // 分子用本组链上实时 YT，分母同口径：官方整点全网量减去本组整点资格、加上本组实时持仓（与快照的当前规模预测一致），
   // 否则刚买入尚未进快照的 YT 只进分子，会高估未来奖励。
+  // 快照自己判定当前规模预测不可用（余额过期、资格不一致等，expectedRemainingCap 为 null）时不出方案，不退回官方口径混算。
   const official = snap.campaign.ytTotal;
-  const adjusted = official === null ? null : official - snap.position.totalEligibleYt + snap.position.totalEffectiveYt;
+  const adjusted = official === null || snap.position.expectedRemainingCap === null
+    ? null
+    : official - snap.position.totalEligibleYt + snap.position.totalEffectiveYt;
   return {
     accruedCap: snap.position.accruedCap,
     myYt: snap.position.totalEffectiveYt,
-    ytTotal: adjusted !== null && Number.isFinite(adjusted) && adjusted > 0 ? adjusted : official,
+    ytTotal: adjusted !== null && Number.isFinite(adjusted) && adjusted > 0 ? adjusted : null,
     cumulativeCapAllocated: snap.campaign.cumulativeCapAllocated,
     currentPoolCap: snap.campaign.currentPoolCap,
     basePoolCap: snap.campaign.basePoolCap,

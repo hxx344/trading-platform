@@ -133,7 +133,7 @@ test('parseHedgePlanDrafts 校验倍数与预算，空倍数回落默认值', ()
 
 test('capYtHedgePlanInputFromSnapshot 只取测算所需字段，全网规模换成含本组实时持仓的口径', () => {
   const snap = {
-    position: { accruedCap: 5, totalEffectiveYt: 7, totalEligibleYt: 4 },
+    position: { accruedCap: 5, totalEffectiveYt: 7, totalEligibleYt: 4, expectedRemainingCap: 1 },
     campaign: {
       ytTotal: 11, cumulativeCapAllocated: 13, currentPoolCap: 15, basePoolCap: 15, expandedPoolCap: 25,
       expansionThresholdYt: 65, daysLeft: 3,
@@ -146,6 +146,9 @@ test('capYtHedgePlanInputFromSnapshot 只取测算所需字段，全网规模换
     expandedPoolCap: 25, expansionThresholdYt: 65, daysLeft: 3, capPriceUsd: 0.1, hedgedCap: 2,
   });
   assert.equal(capYtHedgePlanInputFromSnapshot({ ...snap, campaign: { ...snap.campaign, ytTotal: null } }).ytTotal, null);
+  assert.equal(capYtHedgePlanInputFromSnapshot({ ...snap, position: { ...snap.position, expectedRemainingCap: null } }).ytTotal, null, '快照判定预测不可用时不出方案');
+  assert.equal(capYtHedgePlanInputFromSnapshot({ ...snap, position: { ...snap.position, totalEligibleYt: 30 } }).ytTotal, null, '口径算出非正规模时不出方案');
+  assert.equal(capYtHedgePlanInputFromSnapshot({ ...snap, position: { ...snap.position, totalEligibleYt: undefined } }).ytTotal, null, '资格量缺失时不出方案');
 });
 
 test('边界：无持仓、规模小于本组、池已扩容但规模回落、非整数倍数叠加保证金限制', () => {

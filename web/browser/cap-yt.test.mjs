@@ -274,6 +274,19 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await page.locator('.capyt-inline-edit button', { hasText: '保存' }).first().click();
     await page.getByText('已录入 + 现值折算 $49,175.00').waitFor();
 
+    // 建议对冲：默认容错 10 倍出压力表，改倍数与预算即时重算，非法倍数给出提示
+    const planPanel = page.getByRole('region', { name: '建议对冲与暴涨容错' });
+    await planPanel.getByRole('heading', { name: /容错 CAP 暴涨 10×/ }).waitFor();
+    await planPanel.locator('tr.capyt-row-highlight', { hasText: '10×' }).waitFor();
+    await planPanel.getByLabel(/容错倍数/).fill('8');
+    await planPanel.getByRole('heading', { name: /容错 CAP 暴涨 8×/ }).waitFor();
+    await planPanel.getByLabel(/空单保证金预算/).fill('100');
+    await planPanel.getByText('（受保证金预算限制）').waitFor();
+    await planPanel.getByLabel(/容错倍数/).fill('1');
+    await planPanel.getByText(/容错倍数须在/).waitFor();
+    await planPanel.getByLabel(/容错倍数/).fill('10');
+    await planPanel.getByLabel(/空单保证金预算/).fill('');
+
     // 手动 CAP 对冲新增 -> 编辑 -> 删除
     const hedgeForm = page.locator('.capyt-hedge-form');
     await hedgeForm.getByLabel('交易所').fill('Variational');

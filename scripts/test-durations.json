@@ -380,6 +380,7 @@
   "web/test/asset-connection-form.test.mjs": 10,
   "web/test/cap-yt-alerts-form.test.mjs": 11,
   "web/test/cap-yt-form.test.mjs": 22,
+  "web/test/cap-yt-hedge-plan.test.mjs": 15,
   "web/test/cex-wick-form.test.mjs": 33,
   "web/test/chain-arb-form.test.mjs": 15,
   "web/test/chain-arb-scan-form.test.mjs": 23,

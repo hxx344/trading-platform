@@ -44,6 +44,7 @@ import {
 } from './cap-yt-form.ts';
 import { Callout, StatePanel, TableEmpty } from './StateViews.tsx';
 import { CapYtAlertsPanel } from './CapYtAlertsPanel.tsx';
+import { CapYtHedgePlanPanel } from './CapYtHedgePlanPanel.tsx';
 import { SvgPlot, type PlotLayer } from './svg-plot.tsx';
 import { useCoarseNow, useLiveResource } from './use-live-resource.ts';
 
@@ -672,6 +673,8 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
         )}
       </div>
     </section>
+
+    <CapYtHedgePlanPanel snapshot={data} />
 
     <div className="capyt-two-col">
       <section className="panel capyt-panel" aria-label="CAP 空单对冲明细">

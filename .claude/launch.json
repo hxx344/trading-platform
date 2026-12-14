@@ -72,6 +72,16 @@
         "--with-positions"
       ],
       "port": 4791
+    },
+    {
+      "name": "cap-yt-preview",
+      "runtimeExecutable": "node",
+      "runtimeArgs": [
+        "scripts/dev-cap-yt.ts",
+        "--port",
+        "4742"
+      ],
+      "port": 4742
     }
   ]
 }

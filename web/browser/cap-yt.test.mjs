@@ -289,7 +289,7 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     const anchorInput = planPanel.getByLabel(/锚定价 USD/);
     await anchorInput.waitFor();
     assert.ok(Number(await anchorInput.inputValue()) > 0, '首次切到绝对上限应以现价填入锚定价');
-    await planPanel.getByText(/价格上限 $/).first().waitFor();
+    await planPanel.getByText(/价格上限 [$][0-9]/).first().waitFor();
     await anchorInput.fill('0.000001');
     await planPanel.getByText(/现价已到或超过价格上限/).waitFor();
     await anchorInput.fill('');

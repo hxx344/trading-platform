@@ -329,7 +329,7 @@ export function buildCapYtHedgePlan(input: CapYtHedgePlanInput, params: CapYtHed
     if (edge > 1 && edge < k) probe(edge);
   }
 
-  const multiples = [...new Set<number>([...STRESS_MULTIPLES.filter(m => m <= Math.max(k, 1)), k])].sort((a, b) => a - b);
+  const multiples = [...new Set<number>([...STRESS_MULTIPLES.filter(m => m <= Math.max(k, 1) && Math.abs(m - k) > 0.005), k])].sort((a, b) => a - b);
   const stress: CapYtHedgeStressRow[] = multiples.map(m => {
     const rec = netAt(m, recommendedHedgeCap);
     return {

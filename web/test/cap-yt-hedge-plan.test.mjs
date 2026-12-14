@@ -210,7 +210,7 @@ test('时间 × 价格表：已累计线性外推，比例随时间上升，绝�
   near(cell(abs, 60, 2).marginPerCapUsd, 1.05 * 0.127 * k60 - 0.254, 1e-12, '每 CAP 保证金 = 1.05 × 上限 − 现价');
   assert.ok(cell(abs, 60, 2).hedgeRatioPct > cell(abs, 60, 1).hedgeRatioPct, '绝对锚：币价越高比例越高');
   const a2 = cell(abs, 30, 2);
-  near(a2.toleranceMultiple, 2, 0, '剩 30 天上限约 3.59 倍，2 倍价格处离上限不足 2 倍，取下限');
+  near(a2.toleranceMultiple, 2, 0, '剩 30 天上限约 3.78 倍，2 倍价格处离上限不足 2 倍，取下限');
   near(a2.marginPerCapUsd, 0.254 * (2 * 1.05 - 1), 1e-12, '下限倍数下的每 CAP 保证金');
   assert.ok(a2.hedgeRatioPct > cell(abs, 30, 1).hedgeRatioPct);
   assert.equal(cell(abs, 14, 3).ceilingExceeded, true, '剩 14 天上限约 2.48 倍，3 倍价格已超上限');

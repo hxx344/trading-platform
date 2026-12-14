@@ -143,6 +143,7 @@ test('期权 AI HTTP 端到端：鉴权、只读令牌拦截、禁止伪造腿�
     const { token: roToken } = await genRes.json() as { token: string };
     for (const [method, path] of [
       ['GET', '/api/options/ai'],
+      ['GET', '/api/options/ai/notice'],
       ['POST', '/api/options/ai/refresh'],
       ['POST', '/api/options/ai/cancel'],
       ['POST', '/api/options/ai/settings'],
@@ -177,6 +178,9 @@ test('期权 AI HTTP 端到端：鉴权、只读令牌拦截、禁止伪造腿�
       return false;
     });
     assert.match(proposalId, /^[0-9a-f]{16}$/);
+    const noticeRes = await get('/api/options/ai/notice');
+    assert.equal(noticeRes.status, 200);
+    assert.equal((await noticeRes.json() as { pending: { id: string } | null }).pending?.id, proposalId, '导航提示指向这条有效提案');
 
     // 6) Client CANNOT inject forged customLegs into POST /api/options/plans
     const forged = await post('/api/options/plans', {

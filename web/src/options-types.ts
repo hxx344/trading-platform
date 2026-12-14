@@ -224,10 +224,17 @@ export interface RfqAccepted { rfqId: string | null; linkId: string; status: Rfq
 export interface PerformancePoint { time: number; pnl: number; terminal?: true; gapBefore?: true }
 export interface PerformanceSeriesPoint extends PerformancePoint { groupId: string; cumulative: number }
 export interface PerformanceFill extends Execution { openingGroup: string | null }
+/** Held to expiry from here; null on a side means it has no bound (max: profit, min: loss). */
+export interface PerformanceExpiryPnl { max: number | null; min: number | null }
+/** The combinations still held in one currency; expiryBasis 'sum' adds each one's own extremes (they expire apart). */
+export interface PerformanceHolding {
+  currency: string; openCount: number; valuedCount: number; markToMarketPnl: number | null;
+  expiryPnl: PerformanceExpiryPnl | null; expiryBasis: 'combined' | 'sum' | null;
+}
 export interface PerformanceGroup {
   id: string; openedAt: number | null; strategyMode: TaskStrategyMode | null; closedAt: number | null; currency: string; status: 'open' | 'closed' | 'pending'; issues: string[];
   legCount: number; openPremium: number | null; openFee: number | null; closeFee: number | null; deliveryFee: number;
-  netPnl: number | null; floatingPnl: number | null; markToMarketPnl: number | null; expiry: number | null; maxExpiry?: number | null; eligible: boolean;
+  netPnl: number | null; floatingPnl: number | null; markToMarketPnl: number | null; expiryPnl?: PerformanceExpiryPnl | null; expiry: number | null; maxExpiry?: number | null; eligible: boolean;
   closureKind: 'early' | 'expiry' | 'unknown' | 'holding'; exclusionReason: string; remainingQty: number; source: 'executions' | 'exchange_closed_positions';
   fills: PerformanceFill[]; samples: PerformancePoint[]; sampleCount: number; archived?: boolean;
 }
@@ -236,6 +243,6 @@ export interface PerformanceSeries {
   sampleSeconds: number; sampledCount: number; unsampledCount: number;
 }
 export interface PerformanceView {
-  account: string; sampleSeconds: number; unassignedCloses: number; groups: PerformanceGroup[]; series: PerformanceSeries[];
+  account: string; sampleSeconds: number; unassignedCloses: number; groups: PerformanceGroup[]; series: PerformanceSeries[]; holdings?: PerformanceHolding[];
   ledger: { count: number; firstAt: number | null }; positionsAt: number | null; error: string | null;
 }

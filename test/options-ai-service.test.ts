@@ -500,3 +500,49 @@ test('多组上下文构建按合约+方向匹配交易所持仓，不串用反�
     await env.dispose();
   }
 });
+
+test('导航提示：只有与当前跟踪持仓不同的有效开仓、平仓提案才提示，持有、观望、已持有的结构与过期提案不提示', async () => {
+  const NEAR_PUT = symbolOf(96_000, 'P', '15NOV26');
+  const FAR_PUT = symbolOf(92_000, 'P', '22NOV26');
+  let nextOutput: Record<string, unknown> = validCrossExpiryOutput();
+  const env = makeEnv(async () => ({ ok: true, output: nextOutput, durationMs: 20 }), { manualCooldownMs: 0 });
+  const analyse = async (output: Record<string, unknown>) => {
+    nextOutput = output;
+    env.service.refresh();
+    await until(() => env.service.view().running === null);
+    return env.service.view().latest!.proposal;
+  };
+  try {
+    await env.market.refresh();
+    assert.deepEqual(env.service.notice(), { pending: null });
+
+    const opening = await analyse(validCrossExpiryOutput());
+    assert.equal(opening.status, 'active');
+    assert.deepEqual(env.service.notice(), { pending: { id: opening.id, action: 'open', title: opening.output.title, strategyLabel: opening.output.strategyLabel, createdAt: opening.createdAt } });
+
+    // The same legs on the same sides are now tracked: the proposal no longer differs from the holdings.
+    const sizes = { [`${NEAR_CALL}|Sell`]: '0.1', [`${FAR_CALL}|Buy`]: '0.1' };
+    env.engine.state().trackedGroups = { group11111111: sizes };
+    env.engine.state().tracked = { groupId: 'group11111111', sizes };
+    assert.deepEqual(env.service.notice(), { pending: null });
+
+    const closing = await analyse(validCrossExpiryOutput({ action: 'close', closeGroupId: 'group11111111', title: '止盈平仓', legs: [] }));
+    assert.equal(closing.status, 'active');
+    assert.equal(env.service.notice().pending?.action, 'close');
+    assert.equal(env.service.notice().pending?.id, closing.id);
+
+    await analyse(validCrossExpiryOutput({ action: 'hold', legs: [] }));
+    assert.deepEqual(env.service.notice(), { pending: null });
+
+    const added = await analyse(validCrossExpiryOutput({ title: '新增看跌对角组合', legs: [
+      { symbol: NEAR_PUT, side: 'Sell', qty: '0.1', rationale: '卖近月 Put' },
+      { symbol: FAR_PUT, side: 'Buy', qty: '0.1', rationale: '买远月 Put 保护' },
+    ] }));
+    assert.equal(added.status, 'active');
+    assert.equal(env.service.notice().pending?.id, added.id);
+    env.advance(added.expiresAt - env.now());
+    assert.deepEqual(env.service.notice(), { pending: null });
+  } finally {
+    await env.dispose();
+  }
+});

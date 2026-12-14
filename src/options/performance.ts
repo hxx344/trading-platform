@@ -12,6 +12,7 @@ const ONE = units('1');
 const EPS = units('0.00000001');
 const ROUND = 10n ** 10n;
 const MONTHS = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
+const CONTRACT_PATTERN = /^BTC-\d{1,2}[A-Z]{3}\d{2}-(\d+(?:\.\d+)?)-([CP])(?:-USDT|-USDC)?$/;
 const EXPIRY_PATTERN = /^BTC-(\d{1,2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(\d{2})-\d+(?:\.\d+)?-[CP](?:-USDT|-USDC)?$/;
 
 /** An exchange number as exact units: a decimal string as written, a float by its shortest form (exponent written out). */
@@ -71,12 +72,40 @@ export interface PerformanceInput {
 }
 export interface SamplePoint { time: number; pnl: number; terminal?: true; archiveGap?: boolean }
 export interface SeriesPoint extends SamplePoint { groupId: string; cumulative: number }
+/** P&L if the remaining legs are held to expiry: null for a side that has no bound (max: profit, min: loss). */
+export interface ExpiryPnl { max: number | null; min: number | null }
+/** One leg of an expiry payoff: signed quantity (bought +, sold -). */
+export interface PayoffLeg { strike: bigint; call: boolean; qty: bigint }
+
+/**
+ * The highest and lowest P&L at expiry of legs that all expire together, `base` being everything already fixed (what
+ * was realized, the premiums and the fees paid). The payoff is piecewise linear in the settlement price, so its extremes
+ * sit at 0 or at a strike; past the highest strike it follows the net call quantity, unbounded when that is not zero.
+ */
+export function expiryRange(legs: readonly PayoffLeg[], base: bigint): { max: bigint | null; min: bigint | null } {
+  let max: bigint | null = null, min: bigint | null = null;
+  for (const spot of new Set([0n, ...legs.map(leg => leg.strike)])) {
+    let pnl = base;
+    for (const leg of legs) {
+      const intrinsic = leg.call ? spot - leg.strike : leg.strike - spot;
+      if (intrinsic > 0n) pnl += mul(intrinsic, leg.qty);
+    }
+    if (max === null || pnl > max) max = pnl;
+    if (min === null || pnl < min) min = pnl;
+  }
+  const slope = sum(legs.filter(leg => leg.call).map(leg => leg.qty));
+  return { max: slope > EPS ? null : max, min: slope < -EPS ? null : min };
+}
+
 export type GroupStatus = 'open' | 'closed' | 'pending';
 export type ClosureKind = 'early' | 'expiry' | 'unknown' | 'holding';
 export interface GroupReport {
   id: string; openedAt: number | null; strategyMode: TaskStrategyMode | null; closedAt: number | null; currency: string; status: GroupStatus; issues: string[];
   legCount: number; openPremium: number | null; openFee: number | null; closeFee: number | null; deliveryFee: number;
-  netPnl: number | null; floatingPnl: number | null; markToMarketPnl: number | null; expiry: number | null; maxExpiry: number | null; eligible: boolean;
+  netPnl: number | null; floatingPnl: number | null; markToMarketPnl: number | null;
+  /** Held to expiry from here, fees paid so far included and the delivery fee not; null when closed, unreconciled, or the remaining legs do not share one expiry. */
+  expiryPnl: ExpiryPnl | null;
+  expiry: number | null; maxExpiry: number | null; eligible: boolean;
   closureKind: ClosureKind; exclusionReason: string; remainingQty: number; source: 'executions' | 'exchange_closed_positions';
   fills: ExecutionRecord[]; samples: SamplePoint[]; sampleCount: number;
 }
@@ -84,7 +113,16 @@ export interface SeriesReport {
   currency: string; points: SeriesPoint[]; totalPnl: number; closedCount: number; wins: number; maxDrawdown: number;
   sampleSeconds: number; sampledCount: number; unsampledCount: number;
 }
-export interface PerformanceReport { groups: GroupReport[]; series: SeriesReport[]; unassignedCloses: number }
+/**
+ * The combinations still held in one settlement currency. markToMarketPnl is null unless every one of them is valued.
+ * expiryPnl is exact ('combined') when they all expire together, the sum of each one's own extremes ('sum', an outer
+ * bound) when they do not, and null when any of them has none.
+ */
+export interface HoldingReport {
+  currency: string; openCount: number; valuedCount: number; markToMarketPnl: number | null;
+  expiryPnl: ExpiryPnl | null; expiryBasis: 'combined' | 'sum' | null;
+}
+export interface PerformanceReport { groups: GroupReport[]; series: SeriesReport[]; holdings: HoldingReport[]; unassignedCloses: number }
 
 interface Lot { execution: ExecutionRecord; remaining: bigint; qty: bigint; price: bigint; fee: bigint }
 interface Bucket {
@@ -209,6 +247,8 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
   }
 
   const rows: GroupReport[] = [];
+  const payoffs = new Map<string, { legs: PayoffLeg[]; base: bigint; expiry: number; range: { max: bigint | null; min: bigint | null } }>();
+  const marks = new Map<string, bigint>();
   for (const [id, item] of buckets) {
     const group = item.meta, lots = item.lots;
     const evidence = group?.closureEvidence ?? {};
@@ -366,13 +406,32 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
     const exclusionReason = eligible ? '' : earlyClose ? '有提前平仓（含部分减仓），整组不纳入综合统计' : closed && multiExpiry && verifiedExpiry && !issues.length ? '跨到期日组合不纳入单一到期日综合统计' : closed ? '到期结算证据待核实' : '持仓尚未到期结束';
     const remainingFees = sum(activeLots.map(lot => div(mul(lot.fee, lot.remaining), lot.qty)));
     const known = lots.length > 0 || source !== 'executions';
+    const markToMarket = floating !== null && !issues.length ? item.realized + floating - remainingFees : null;
+    if (markToMarket !== null) marks.set(id, markToMarket);
+    const heldLots = activeLots.filter(lot => lot.remaining > EPS);
+    if (!closed && !issues.length && heldLots.length) {
+      const heldExpiries = new Set(heldLots.map(lot => expiryFor(lot.execution.symbol)));
+      const heldExpiry = heldExpiries.size === 1 ? [...heldExpiries][0]! : null;
+      const legs: PayoffLeg[] = [];
+      let base = item.realized - remainingFees;
+      for (const lot of heldLots) {
+        const contract = CONTRACT_PATTERN.exec(lot.execution.symbol.toUpperCase());
+        if (!contract) { legs.length = 0; break; }
+        const sign = lot.execution.side === 'Buy' ? 1n : -1n;
+        legs.push({ strike: units(contract[1]!), call: contract[2] === 'C', qty: sign * lot.remaining });
+        base -= sign * mul(lot.price, lot.remaining);
+      }
+      if (heldExpiry !== null && legs.length) payoffs.set(id, { legs, base, expiry: heldExpiry, range: expiryRange(legs, base) });
+    }
+    const payoff = payoffs.get(id);
     rows.push({
       id, openedAt: item.opened ?? group?.acceptedAt ?? null, strategyMode: group?.mode ?? null,
       closedAt: closed && item.closed !== null ? item.closed : null, currency,
       status: issues.length ? 'pending' : closed ? 'closed' : 'open', issues, legCount: (actual.size ? actual : targets).size,
       openPremium: known ? amount(item.premium) : null, openFee: known ? amount(item.openFee) : null, closeFee: known ? amount(item.closeFee) : null,
       deliveryFee: amount(deliveryFee), netPnl: issues.length ? null : amount(item.realized), floatingPnl: floating === null ? null : amount(floating),
-      markToMarketPnl: floating !== null && !issues.length ? amount(item.realized + floating - remainingFees) : null,
+      markToMarketPnl: markToMarket === null ? null : amount(markToMarket),
+      expiryPnl: payoff ? { max: payoff.range.max === null ? null : amount(payoff.range.max), min: payoff.range.min === null ? null : amount(payoff.range.min) } : null,
       expiry, maxExpiry, eligible, closureKind, exclusionReason, remainingQty: closed ? 0 : amount(sum(activeLots.map(lot => lot.remaining))), source,
       fills: [...lots.map(lot => lot.execution), ...item.closes], samples: [], sampleCount: 0,
     });
@@ -422,7 +481,29 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
       sampleSeconds, sampledCount: completed.reduce((count, row) => count + row.sampleCount, 0), unsampledCount: completed.filter(row => row.sampleCount === 0).length,
     });
   }
-  return { groups: rows, series, unassignedCloses: unassigned };
+  const holdings: HoldingReport[] = [];
+  for (const currency of [...new Set(rows.filter(row => row.status === 'open').map(row => row.currency))].sort()) {
+    const open = rows.filter(row => row.status === 'open' && row.currency === currency);
+    const valued = open.filter(row => marks.has(row.id));
+    const held = open.flatMap(row => payoffs.get(row.id) ?? []);
+    let range: { max: bigint | null; min: bigint | null } | null = null, basis: HoldingReport['expiryBasis'] = null;
+    if (held.length === open.length) {
+      if (new Set(held.map(item => item.expiry)).size === 1) {
+        range = expiryRange(held.flatMap(item => item.legs), sum(held.map(item => item.base)));
+        basis = 'combined';
+      } else {
+        const total = (side: 'max' | 'min'): bigint | null => held.some(item => item.range[side] === null) ? null : sum(held.map(item => item.range[side]!));
+        range = { max: total('max'), min: total('min') };
+        basis = 'sum';
+      }
+    }
+    holdings.push({
+      currency, openCount: open.length, valuedCount: valued.length,
+      markToMarketPnl: valued.length === open.length ? amount(sum(valued.map(row => marks.get(row.id)!))) : null,
+      expiryPnl: range ? { max: range.max === null ? null : amount(range.max), min: range.min === null ? null : amount(range.min) } : null, expiryBasis: basis,
+    });
+  }
+  return { groups: rows, series, holdings, unassignedCloses: unassigned };
 }
 
 /**

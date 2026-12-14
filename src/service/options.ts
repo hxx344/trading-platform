@@ -341,6 +341,8 @@ export function optionsViews(engine: OptionsEngine, ai?: OptionsAiService) {
       if (!ai) throw new ContractError(404, 'not_found', '未启用期权 AI 提案');
       return ai.view();
     },
+    // Read by the navigation on every page, so a service without AI proposals answers "nothing pending", not 404.
+    aiNotice: () => ai ? ai.notice() : { pending: null },
     aiRefresh: () => {
       if (!ai) throw new ContractError(404, 'not_found', '未启用期权 AI 提案');
       return ai.refresh();
@@ -502,6 +504,7 @@ export function createOptionsSupervisor(config: OptionsConfig, credentials: Live
       rfqExecute: async (body, subject) => current().rfqExecute(body, subject),
       rfqCancel: async (body, subject) => current().rfqCancel(body, subject),
       ai: () => current().ai(),
+      aiNotice: () => current().aiNotice(),
       aiRefresh: () => current().aiRefresh(),
       aiCancel: body => current().aiCancel(body),
       aiSettings: body => current().aiSettings(body),

@@ -14,6 +14,8 @@ import { confirmedDomainTrade, hasPendingDomainTrade, scopedStopQuestion, submit
 import { DomainTradeRecovery } from './DomainTradeRecovery.tsx';
 import { useLiveResource } from './use-live-resource.ts';
 import type { PerformanceChoice } from './OptionsPerformance.tsx';
+import { OPTIONS_AI_NOTICE_MS, OPTIONS_AI_NOTICE_PATH } from './options-ai-form.ts';
+import type { OptionsAiNotice } from './options-ai-types.ts';
 
 const PerformancePane = lazy(() => import('./OptionsPerformance.tsx').then(m => ({ default: memo(m.PerformancePane) })));
 const RfqPane = lazy(() => import('./OptionsRfq.tsx').then(m => ({ default: m.RfqPane })));
@@ -509,6 +511,8 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
   const ivEnabled = hasIv === undefined ? true : hasIv === true;
   const activeTab: OptionsTab = shellPending ? (tab === 'iv' ? 'iv' : 'desk') : !deskEnabled && ivEnabled ? 'iv' : tab === 'iv' && !ivEnabled ? 'desk' : tab;
   const visibleTabs = shellPending ? (tab === 'iv' ? TABS.filter(item => item.tab === 'iv') : []) : TABS.filter(item => item.tab === 'iv' ? ivEnabled : deskEnabled);
+  // The same read as the navigation's dot (App.tsx), shared by path: the AI tab is marked while a proposal differs from the holdings.
+  const aiNotice = useLiveResource<OptionsAiNotice>(OPTIONS_AI_NOTICE_PATH, { intervalMs: OPTIONS_AI_NOTICE_MS, enabled: !shellPending && deskEnabled, onExpired });
   const [mode, setMode] = useState<DeskStrategyMode | null>(null);
   const [preset, setPreset] = useState<string>('');
   const [custom, setCustom] = useState('');
@@ -1022,7 +1026,7 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
       {deskEnabled ? <div className="ph-actions"><span className="update-state"><i data-stale={String(marketStale)} />{marketAt ? `行情 ${utcTime(marketAt).slice(6)} UTC${marketStale ? ' · 已过期' : ''}` : '行情同步中'}</span><button type="button" className="button ghost" onClick={refresh}>立即刷新</button></div> : null}
     </header>
     <nav className="subnav" aria-label="期权页面">
-      {visibleTabs.map(item => <a key={item.tab} className={`tab${item.tab === activeTab ? ' active' : ''}`} href={item.href} aria-current={item.tab === activeTab ? 'page' : undefined}>{item.text}{item.tab === 'positions' && positionsCount ? <span className="count">{positionsCount}</span> : null}{item.tab === 'orders' && activeTasks.length ? <span className="count">{activeTasks.length}</span> : null}{item.tab === 'rfq' && data?.rfqActive ? <span className="count">进行中</span> : null}</a>)}
+      {visibleTabs.map(item => <a key={item.tab} className={`tab${item.tab === activeTab ? ' active' : ''}`} href={item.href} aria-current={item.tab === activeTab ? 'page' : undefined}>{item.text}{item.tab === 'positions' && positionsCount ? <span className="count">{positionsCount}</span> : null}{item.tab === 'orders' && activeTasks.length ? <span className="count">{activeTasks.length}</span> : null}{item.tab === 'rfq' && data?.rfqActive ? <span className="count">进行中</span> : null}{item.tab === 'ai' && aiNotice.data?.pending ? <span className="count" title={aiNotice.data.pending.title}>新提案</span> : null}</a>)}
     </nav>
     {deskEnabled && activeTab !== 'iv' ? <div className="strip">
       {data?.reconciliation.pendingOrders ? <span className="item strip-count">{data.reconciliation.pendingOrders} 笔订单未结束</span> : null}

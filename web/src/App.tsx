@@ -9,6 +9,8 @@ import { useRoute } from './route.ts';
 import { HostStatusBadge } from './HostStatusBadge.tsx';
 import { ConnectionStatus } from './ConnectionStatus.tsx';
 import { READ_TOKEN_PATH, READ_TOKEN_REFRESH_MS, navNotice, type ReadTokenView } from './read-token-form.ts';
+import { OPTIONS_AI_NOTICE_MS, OPTIONS_AI_NOTICE_PATH, optionsAiNoticeText } from './options-ai-form.ts';
+import type { OptionsAiNotice } from './options-ai-types.ts';
 import { Callout, StatePanel } from './StateViews.tsx';
 import { clock } from './labels.ts';
 import {
@@ -131,6 +133,9 @@ export function App() {
 
   const readToken = useLiveResource<ReadTokenView>(READ_TOKEN_PATH, { intervalMs: READ_TOKEN_REFRESH_MS, onExpired });
   const tokenNotice = navNotice(readToken.data, Date.now());
+  // Only with the Bybit options desk mounted: an IV-only service has no proposals and would answer 404.
+  const optionsAi = useLiveResource<OptionsAiNotice>(OPTIONS_AI_NOTICE_PATH, { intervalMs: OPTIONS_AI_NOTICE_MS, enabled: Boolean(state?.modules.options), onExpired });
+  const optionsNotice = optionsAiNoticeText(optionsAi.data);
   const available = new Set<NavEntry>(ALWAYS);
   if (state) {
     for (const entry of ['oil', 'options', 'asset', 'news', 'varlighter', 'mev', 'fundingbook'] as const) {
@@ -190,7 +195,7 @@ export function App() {
     }
   }
 
-  return <TerminalShell route={route} available={available} tokenNotice={tokenNotice} onExpired={onExpired} statusBar={<>
+  return <TerminalShell route={route} available={available} tokenNotice={tokenNotice} optionsNotice={optionsNotice} onExpired={onExpired} statusBar={<>
       <details className={`connection-status service-status ${serviceTone}`} id="status">
         <summary aria-label={`交易服务状态：${serviceLabel}`}>
           <i className="service-dot" aria-hidden="true" />

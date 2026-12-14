@@ -2735,6 +2735,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       account: `***${uid.slice(-4)}`, sampleSeconds: PERFORMANCE_SAMPLE_MS / 1000, unassignedCloses: report.unassignedCloses,
       groups: report.groups.map(group => ({ ...group, archived: samples.get(group.id)?.[0]?.archiveGap !== undefined, samples: thinPoints(group.samples, GROUP_POINTS, SAMPLE_GAP_MS, point => point.pnl) })),
       series: report.series.map(series => ({ ...series, points: thinPoints(series.points, SERIES_POINTS, SAMPLE_GAP_MS, point => point.cumulative) })),
+      holdings: report.holdings,
       ledger: { count: ledger.size, firstAt },
       positionsAt: positions?.at ?? null, error: performanceError,
     };

@@ -76,11 +76,13 @@ function OpenPages({ route, available }: DockProps) {
 
 type Props = DockProps & {
   onExpired: () => void; tokenNotice: string | null;
+  /** A pending AI proposal that differs from the options holdings (GET /api/options/ai/notice), or null. */
+  optionsNotice?: string | null;
   statusBar: ReactNode; children: ReactNode;
 };
 type MenuSection = WorkspaceId | 'all';
 
-export function TerminalShell({ route, available, tokenNotice, onExpired, statusBar, children }: Props) {
+export function TerminalShell({ route, available, tokenNotice, optionsNotice = null, onExpired, statusBar, children }: Props) {
   const groups = workspaceGroups(available);
   const [compact, setCompact] = useState(compactByDefault);
   const [menu, setMenu] = useState<MenuSection | null>(null);
@@ -154,11 +156,12 @@ export function TerminalShell({ route, available, tokenNotice, onExpired, status
           const Icon = single ? ICONS[single] : SectionIcon;
           const label = single === 'daily-report' ? '日报' : single === 'news' ? '快讯'
             : single === 'var-screener' ? '筛选' : single === 'token-regime' ? '研判' : sectionName;
-          const contents = <><Icon size={21} aria-hidden="true" />{label}{group.id === 'system' && tokenNotice && <span className="nav-dot" />}</>;
+          const contents = <><Icon size={21} aria-hidden="true" />{label}{(group.id === 'system' && tokenNotice || group.id === 'options' && optionsNotice) && <span className="nav-dot" data-nav-dot={group.id} />}</>;
+          const hint = group.id === 'options' && optionsNotice ? ' · ' + optionsNotice : '';
           const cls = current.workspace === group.id ? 'rail-item active' : 'rail-item';
-          return single ? <a key={group.id} className={cls} href={navEntries[single].href} title={navEntries[single].text}
-            aria-label={navEntries[single].text} aria-current={route.page === single ? 'page' : undefined} onClick={closeMenu}>{contents}</a>
-            : <button type="button" className={cls} key={group.id} title={group.label} aria-label={group.label} aria-expanded={activeSection === group.id}
+          return single ? <a key={group.id} className={cls} href={navEntries[single].href} title={navEntries[single].text + hint}
+            aria-label={navEntries[single].text + hint} aria-current={route.page === single ? 'page' : undefined} onClick={closeMenu}>{contents}</a>
+            : <button type="button" className={cls} key={group.id} title={group.label + hint} aria-label={group.label + hint} aria-expanded={activeSection === group.id}
               aria-controls="module-list" onClick={e => show(group.id, e.currentTarget)}>{contents}</button>;
         })}
       </div>
@@ -173,11 +176,11 @@ export function TerminalShell({ route, available, tokenNotice, onExpired, status
               <div className="nav-label" aria-hidden="true">{group.label}</div>
               {group.entries.map(entry => {
                 const Icon = ICONS[entry], active = entry === route.page;
-                const notice = entry === 'settings' ? tokenNotice : null;
+                const notice = entry === 'settings' ? tokenNotice : entry === 'options' ? optionsNotice : null;
                 return <a key={entry} href={navEntries[entry].href} title={navEntries[entry].text} className={`nav-item${active ? ' active' : ''}`}
                   aria-current={active ? 'page' : undefined} onClick={activeSection ? closeMenu : undefined}>
                   <Icon size={16} aria-hidden="true" />
-                  <span className="nav-text">{navEntries[entry].text}{notice && <small className="nav-notice" data-read-token-nav>{notice}</small>}</span>
+                  <span className="nav-text">{navEntries[entry].text}{notice && <small className="nav-notice" {...(entry === 'settings' ? { 'data-read-token-nav': true } : { 'data-options-ai-nav': true })}>{notice}</small>}</span>
                 </a>;
               })}
             </div>)}
@@ -211,7 +214,7 @@ export function TerminalShell({ route, available, tokenNotice, onExpired, status
       <button type="button" aria-expanded={activeSection === 'trading'} className={current.workspace === 'trading' ? 'active' : ''} onClick={e => show('trading', e.currentTarget)}><ArrowLeftRight size={20} />交易</button>
       {shortLink('positions', '持仓')}
       {!available.has('asset') && shortLink('status', '状态')}
-      <button type="button" aria-expanded={activeSection === 'all'} onClick={e => show('all', e.currentTarget)}><LayoutGrid size={19} />更多{tokenNotice && <span className="nav-dot" />}</button>
+      <button type="button" aria-expanded={activeSection === 'all'} onClick={e => show('all', e.currentTarget)}><LayoutGrid size={19} />更多{(tokenNotice || optionsNotice) && <span className="nav-dot" />}</button>
     </nav>
   </div>;
 }

@@ -4,6 +4,8 @@
 // Differences: the curves are the service's SvgPlot, broken where the service marks a gap (thinned points can no
 // longer show one by their spacing); a group's curve is drawn only while it is open; the read runs every 30 s while
 // this tab is shown and keeps the last result when it fails; with no data yet the currency is USDC (docs/frontend.md, G2b).
+// Not in the workbench: the first row of figures is what is held now (mark-to-market P&L and the highest and lowest
+// P&L if held to expiry), and a held group shows the same on its row (docs/options.md section 2, 收益).
 import { useId, useMemo } from 'react';
 import { SvgPlot, type PlotLayer } from './svg-plot.tsx';
 import { niceAxis } from './svg-plot-geometry.ts';
@@ -11,13 +13,16 @@ import { useLiveResource } from './use-live-resource.ts';
 import {
   PERFORMANCE_PATH, coverageLine, groupLabel, markedRows, money, performanceCurrencies, performanceStatus, plotRows, plotTick, selectedSeries, utcMinute, type PlotRow,
 } from './options-form.ts';
-import type { PerformanceGroup, PerformancePoint, PerformanceSeriesPoint, PerformanceView } from './options-types.ts';
+import type { PerformanceExpiryPnl, PerformanceGroup, PerformancePoint, PerformanceSeriesPoint, PerformanceView } from './options-types.ts';
 
 const READ_MS = 30_000;
 const READ_TIMEOUT_MS = 10_000;
 const number = (value: number, digits: number): string => value.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
 const amount = (value: number | null | undefined): string => value === null || value === undefined ? '--' : money(value);
 const tone = (value: number | null | undefined): string => value === null || value === undefined ? '' : value >= 0 ? 'profit' : 'loss';
+/** One side of the P&L at expiry: '--' when it cannot be computed, 无上限 when that side has no bound. */
+const bound = (range: PerformanceExpiryPnl | null | undefined, side: 'max' | 'min'): { text: string; tone: string } =>
+  !range ? { text: '--', tone: '' } : range[side] === null ? { text: '无上限', tone: side === 'max' ? 'profit' : 'loss' } : { text: money(range[side]), tone: tone(range[side]) };
 
 /** sampled: the real samples behind the curve, counted by the service before it thinned the points it sends. */
 function PerformanceChart<T extends PerformancePoint>({ points, sampled, value, holding, currency, describe }: { points: readonly T[]; sampled: number; value: (point: T) => number; holding: boolean; currency: string; describe: (point: T) => string }) {
@@ -51,13 +56,17 @@ const sampleValue = (point: PerformancePoint) => point.pnl;
 
 function GroupRow({ group, sampleSeconds, open, onToggle }: { group: PerformanceGroup; sampleSeconds: number; open: boolean; onToggle: (id: string, open: boolean) => void }) {
   const metric = (label: string, value: number | null, className = '') => <div><span>{label}</span><strong className={className}>{amount(value)}</strong></div>;
+  const holding = group.status === 'open';
+  // A held group's headline is what it is worth now; without a valuation it falls back to the realized part.
+  const marked = holding && group.markToMarketPnl !== null;
+  const best = bound(group.expiryPnl, 'max'), worst = bound(group.expiryPnl, 'min');
   return <details className="performance-group" open={open} onToggle={event => { if (event.currentTarget.open !== open) onToggle(group.id, event.currentTarget.open); }}>
     <summary>
       <span className="performance-identity"><strong>{group.id}</strong><small>{utcMinute(group.openedAt)} UTC · {group.legCount} 腿</small></span>
-      <span className="performance-result"><span className="source-tag">{groupLabel(group)}</span><b className={tone(group.netPnl)}>{amount(group.netPnl)}</b><small>{group.status === 'closed' ? '组合净收益' : '已实现部分'}</small></span>
+      <span className="performance-result"><span className="source-tag">{groupLabel(group)}</span><b className={tone(marked ? group.markToMarketPnl : group.netPnl)}>{amount(marked ? group.markToMarketPnl : group.netPnl)}</b><small>{group.status === 'closed' ? '组合净收益' : marked ? '当前浮动盈亏' : '已实现部分'}</small></span>
     </summary>
     <div className="performance-detail">
-      <div className="performance-metrics">{metric('开仓权利金净额', group.openPremium)}{metric('开仓手续费', group.openFee)}{metric('平仓手续费', group.closeFee)}{metric('交割手续费', group.deliveryFee)}{metric('已实现净收益', group.netPnl, tone(group.netPnl))}{metric('剩余持仓浮盈亏（未扣费）', group.floatingPnl, tone(group.floatingPnl))}</div>
+      <div className="performance-metrics">{metric('开仓权利金净额', group.openPremium)}{metric('开仓手续费', group.openFee)}{metric('平仓手续费', group.closeFee)}{metric('交割手续费', group.deliveryFee)}{metric('已实现净收益', group.netPnl, tone(group.netPnl))}{metric('剩余持仓浮盈亏（未扣费）', group.floatingPnl, tone(group.floatingPnl))}{holding ? <>{metric('当前浮动盈亏（已扣已知费用）', group.markToMarketPnl, tone(group.markToMarketPnl))}<div><span>到期最高盈利</span><strong className={best.tone}>{best.text}</strong></div><div><span>到期最大亏损</span><strong className={worst.tone}>{worst.text}</strong></div></> : null}</div>
       <p className="performance-detail-note">{group.status === 'closed' ? `结束于 ${utcMinute(group.closedAt)} UTC · ` : ''}{group.source === 'exchange_closed_positions' ? '收益已按交易所平仓／交割记录核实，包含手续费。' : '根据实际成交逐笔匹配开平仓，手续费按匹配数量分摊。'}{group.eligible ? ' 本组已纳入综合统计。' : ` 本组不纳入综合统计：${group.exclusionReason || '尚未核实到期结束'}。`}</p>
       {group.issues.length ? <p className="pp-warning">{group.issues.join('；')}</p> : null}
       <h4 className="performance-sample-title">持仓盈亏过程<span>{group.archived ? '历史采样已归档抽稀' : `每 ${sampleSeconds} 秒采样`} · 已扣已知交易费用</span></h4>
@@ -80,6 +89,9 @@ export function PerformancePane({ onExpired, choice, onChoice }: { onExpired: ()
   const groups = view ? view.groups.filter(group => group.currency === currency) : [];
   const status = performanceStatus(view, read.error ? read.error.message : null);
   const closed = series?.closedCount ?? 0;
+  const held = view?.holdings?.find(item => item.currency === currency) ?? null;
+  const heldBest = bound(held?.expiryPnl, 'max'), heldWorst = bound(held?.expiryPnl, 'min');
+  const heldBasis = held?.expiryBasis === 'sum' ? '（各组合计）' : '';
   return <section className="panel performance-panel" aria-labelledby="performanceTitle">
     <div className="panel-h"><h2 id="performanceTitle">策略实盘收益<span className="heading-detail">按每次组合开仓累计</span></h2><span className="source-tag">{view ? 'MAINNET · 实盘业绩' : '等待同步'}</span></div>
     <div className="performance-toolbar">
@@ -87,7 +99,13 @@ export function PerformancePane({ onExpired, choice, onChoice }: { onExpired: ()
       <select aria-label="收益结算币种" value={currency} onChange={event => onChoice({ ...choice, currency: event.target.value })}>{(currencies.length ? currencies : [currency]).map(item => <option key={item} value={item}>{item}</option>)}</select>
       <button type="button" className="link-button" onClick={() => void read.refresh()}>刷新收益 ↗</button>
     </div>
-    <div className="performance-summary">
+    <div className="performance-summary" aria-label="当前持仓">
+      <div><span>当前持仓浮动盈亏（已扣已知费用）{held && held.valuedCount < held.openCount ? ` · ${held.openCount - held.valuedCount} 组待估值` : ''}</span><strong className={tone(held?.markToMarketPnl)}>{held ? amount(held.markToMarketPnl) : '--'}</strong></div>
+      <div><span>持仓中的组合</span><strong>{held?.openCount ?? 0}</strong></div>
+      <div><span>到期最高盈利{heldBasis}</span><strong className={heldBest.tone}>{heldBest.text}</strong></div>
+      <div><span>到期最大亏损{heldBasis}</span><strong className={heldWorst.tone}>{heldWorst.text}</strong></div>
+    </div>
+    <div className="performance-summary" aria-label="到期组合">
       <div><span>到期组合综合净收益</span><strong className={closed ? tone(series!.totalPnl) : ''}>{closed ? money(series!.totalPnl) : '--'}</strong></div>
       <div><span>纳入统计的到期组合</span><strong>{closed}</strong></div>
       <div><span>到期组合胜率</span><strong>{closed ? `${number(series!.wins / closed * 100, 1)}%` : '--'}</strong></div>
@@ -98,6 +116,6 @@ export function PerformancePane({ onExpired, choice, onChoice }: { onExpired: ()
       <div className="performance-list-head"><h3>每次开仓收益详情</h3><span>{view ? coverageLine(groups, view.unassignedCloses) : '等待同步'}</span></div>
       <div>{!view ? <div className="empty">等待组合记录</div> : groups.length ? groups.map(group => <GroupRow key={group.id} group={group} sampleSeconds={view.sampleSeconds} open={choice.expanded.has(group.id)} onToggle={(id, open) => { const expanded = new Set(choice.expanded); if (open) expanded.add(id); else expanded.delete(id); onChoice({ ...choice, expanded }); }} />) : <div className="empty">暂无该币种的实盘组合记录。</div>}</div>
     </div>
-    <p className="pp-note">综合统计仅纳入已核实持有至到期的组合，提前平仓或部分减仓的整组均不纳入。持仓期间定时保存真实盈亏采样；到期后将采样路径与最终净收益纳入综合曲线，包含已知交易费用和最终交割手续费。历史未采样时段不补造数据，断网缺口断开显示。按结算币种分别统计，不含账户充值、提现和无关交易。台账从本服务开始记录成交时起，不导入工作台的历史台账。<a href="https://bybit-exchange.github.io/docs/v5/position/close-position" target="_blank" rel="noopener noreferrer">交易所收益记录 ↗</a></p>
+    <p className="pp-note">当前持仓浮动盈亏按最近一次读到的标记价估值（已实现部分 + 剩余持仓浮盈亏 − 剩余仓位分摊的开仓手续费），读不到持仓或有腿对不上时显示 --。到期最高盈利与最大亏损按剩余持仓持有至到期推算，含已付费用、不含交割手续费；剩余各腿不在同一到期日的组合不推算，多组到期日不同时为各组相加的外沿。综合统计仅纳入已核实持有至到期的组合，提前平仓或部分减仓的整组均不纳入。持仓期间定时保存真实盈亏采样；到期后将采样路径与最终净收益纳入综合曲线，包含已知交易费用和最终交割手续费。历史未采样时段不补造数据，断网缺口断开显示。按结算币种分别统计，不含账户充值、提现和无关交易。台账从本服务开始记录成交时起，不导入工作台的历史台账。<a href="https://bybit-exchange.github.io/docs/v5/position/close-position" target="_blank" rel="noopener noreferrer">交易所收益记录 ↗</a></p>
   </section>;
 }

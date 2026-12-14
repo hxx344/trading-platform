@@ -819,6 +819,26 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
     };
   }
 
+  /**
+   * What the navigation flags (GET /api/options/ai/notice): the active, unexpired proposal that asks for something the
+   * tracked holdings are not. A close counts while there is something tracked to close; an opening counts unless every
+   * one of its legs is already tracked on the same side. Hold and wait agree with the holdings and never count.
+   */
+  function notice(): { pending: { id: string; action: 'open' | 'close'; title: string; strategyLabel: string; createdAt: number } | null } {
+    if (!store.available) return { pending: null };
+    const proposal = store.listProposals(20).find(item => item.status === 'active');
+    if (!proposal || now() >= proposal.expiresAt) return { pending: null };
+    const { action, title, strategyLabel, legs } = proposal.output;
+    if (action !== 'open' && action !== 'close') return { pending: null };
+    const groups = readTrackedGroups(engine.stateView());
+    if (action === 'close' && !groups.length) return { pending: null };
+    if (action === 'open') {
+      const held = new Set(groups.flatMap(group => group.legs.map(leg => `${leg.symbol}|${leg.side}`)));
+      if (legs.every(leg => held.has(`${leg.symbol}|${leg.side}`))) return { pending: null };
+    }
+    return { pending: { id: proposal.id, action, title, strategyLabel, createdAt: proposal.createdAt } };
+  }
+
   function abort(): void {
     shutdown = true;
     activeRun?.controller.abort();
@@ -835,6 +855,7 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
 
   return {
     view,
+    notice,
     refresh: () => startRun('manual'),
     cancel: cancelRun,
     saveSettings,

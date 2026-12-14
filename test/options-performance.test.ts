@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { units } from '../src/decimal.ts';
 import { parseExecution, type ExecutionRecord, type Position } from '../src/options/account.ts';
-import { buildPerformance, exact, optionExpiry, thinPoints, type GroupInput, type JournalInput, type Sample } from '../src/options/performance.ts';
+import { buildPerformance, exact, expiryRange, optionExpiry, thinPoints, type GroupInput, type JournalInput, type Sample } from '../src/options/performance.ts';
 
 const NOW = Date.UTC(2026, 8, 1);
 const DAY = 86_400_000, HOUR = 3_600_000;
@@ -244,4 +244,56 @@ test('收益：同毫秒分批平仓行带不同 orderId 或数量时不误去�
   assert.equal(value.groups[0]!.deliveryFee, 2);
   assert.deepEqual(value.groups[0]!.issues, []);
   assert.equal(value.series[0]!.totalPnl, 97);
+});
+
+const LOW_PUT = 'BTC-6SEP26-90000-P-USDT';
+const NEXT_PUT = 'BTC-13SEP26-95000-P-USDT';
+const mark = (symbol: string, side: 'Buy' | 'Sell', size: string, markPrice: number): Position => ({ symbol, side, size, avgPrice: 0, markPrice, unrealisedPnl: 0 });
+
+test('收益：持仓组合给出当前浮动盈亏与到期最高盈利、最大亏损', () => {
+  const spread = [fill('sp', 'Sell', 1, 500, 1, 0, 'a', null, PUT), fill('bp', 'Buy', 1, 200, 1, 0, 'a', null, LOW_PUT)];
+  const value = report({ a: group() }, spread, {}, { positions: [mark(PUT, 'Sell', '1', 400), mark(LOW_PUT, 'Buy', '1', 150)] });
+  const row = value.groups[0]!;
+  // 收到权利金 300、已付手续费 2：行权价之上全收，90000 之下亏掉 5000 的价差。
+  assert.deepEqual(row.expiryPnl, { max: 298, min: -4702 });
+  assert.equal(row.floatingPnl, 50);
+  assert.equal(row.markToMarketPnl, 48);
+  assert.deepEqual(value.holdings, [{ currency: 'USDT', openCount: 1, valuedCount: 1, markToMarketPnl: 48, expiryPnl: { max: 298, min: -4702 }, expiryBasis: 'combined' }]);
+});
+
+test('收益：同一到期日的多组合并推算到期盈亏，裸卖看涨亏损无上限、买入看涨盈利无上限', () => {
+  const fills = [
+    fill('sp', 'Sell', 1, 500, 1, 0, 'a', null, PUT), fill('bp', 'Buy', 1, 200, 1, 0, 'a', null, LOW_PUT),
+    fill('sc', 'Sell', 1, 300, 1, 0, 'b'),
+  ];
+  const value = report({ a: group(), b: group() }, fills);
+  assert.deepEqual(byId(value).b!.expiryPnl, { max: 299, min: null });
+  // 读不到持仓时不估值，到期盈亏仍可推算。
+  assert.deepEqual(value.holdings, [{ currency: 'USDT', openCount: 2, valuedCount: 0, markToMarketPnl: null, expiryPnl: { max: 597, min: null }, expiryBasis: 'combined' }]);
+  assert.deepEqual(byId(report({ a: group() }, [fill('lc', 'Buy', 1, 300, 1, 0)])).a!.expiryPnl, { max: null, min: -301 });
+  assert.deepEqual(expiryRange([{ strike: units('100'), call: true, qty: units('1') }, { strike: units('110'), call: true, qty: units('-1') }], units('-4')), { max: units('6'), min: units('-4') });
+});
+
+test('收益：到期日不同的多组按各组相加，部分减仓后按剩余数量推算，跨到期日的单组与已结束的组不推算', () => {
+  const fills = [
+    fill('sp', 'Sell', 1, 500, 1, 0, 'a', null, PUT), fill('bp', 'Buy', 1, 200, 1, 0, 'a', null, LOW_PUT),
+    fill('np', 'Sell', 1, 400, 1, 0, 'c', null, NEXT_PUT),
+  ];
+  const apart = report({ a: group(), c: group() }, fills);
+  assert.deepEqual(byId(apart).c!.expiryPnl, { max: 399, min: -94601 });
+  assert.deepEqual(apart.holdings[0]!.expiryPnl, { max: 697, min: -99303 });
+  assert.equal(apart.holdings[0]!.expiryBasis, 'sum');
+
+  // 卖 1 张收 500，提前买回 0.4 张：已实现 79.4，剩 0.6 张按原成本与分摊手续费推算。
+  const reduced = report({ a: group() }, [fill('sp', 'Sell', 1, 500, 1, 0, 'a', null, PUT), fill('part', 'Buy', 0.4, 300, 0.2, 1, 'x', 'a', PUT)]);
+  assert.equal(reduced.groups[0]!.netPnl, 79.4);
+  assert.deepEqual(reduced.groups[0]!.expiryPnl, { max: 378.8, min: -56621.2 });
+
+  const calendar = report({ a: group() }, [fill('sp', 'Sell', 1, 500, 1, 0, 'a', null, PUT), fill('np', 'Buy', 1, 700, 1, 0, 'a', null, NEXT_PUT)]);
+  assert.equal(calendar.groups[0]!.expiryPnl, null);
+  assert.deepEqual(calendar.holdings.map(item => [item.openCount, item.expiryPnl, item.expiryBasis]), [[1, null, null]]);
+
+  const ended = report({ a: expiryGroup() }, []);
+  assert.equal(ended.groups[0]!.expiryPnl, null);
+  assert.deepEqual(ended.holdings, []);
 });

@@ -70,6 +70,11 @@ export interface AiProposalRecord {
   executedAt: number | null;
 }
 
+/** GET /api/options/ai/notice: the active proposal that differs from the tracked holdings, flagged in the navigation. */
+export interface OptionsAiNotice {
+  pending: { id: string; action: 'open' | 'close'; title: string; strategyLabel: string; createdAt: number } | null;
+}
+
 export interface CustomLegEvaluation {
   symbol: string;
   side: Side;

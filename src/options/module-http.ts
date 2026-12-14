@@ -16,6 +16,7 @@ export interface OptionsHttpViews {
   rfqExecute(body: unknown, subject?: string): Promise<unknown>;
   rfqCancel(body: unknown, subject?: string): Promise<unknown>;
   ai?(): unknown;
+  aiNotice?(): unknown;
   aiRefresh?(): unknown;
   aiCancel?(body: unknown): unknown;
   aiSettings?(body: unknown): unknown;
@@ -62,6 +63,7 @@ const routes = [
   route('POST', `${prefix}rfq/execute`, async (view, request) => ok(await view.rfqExecute(await request.readJson(), subject(request)))),
   route('POST', `${prefix}rfq/cancel`, async (view, request) => ok(await view.rfqCancel(await request.readJson(), subject(request)))),
   route('GET', `${prefix}ai`, view => view.ai ? ok(view.ai()) : aiUnavailable),
+  route('GET', `${prefix}ai/notice`, view => ok(view.aiNotice ? view.aiNotice() : { pending: null })),
   route('POST', `${prefix}ai/refresh`, view => view.aiRefresh ? ok(view.aiRefresh()) : aiUnavailable),
   route('POST', `${prefix}ai/cancel`, async (view, request) => view.aiCancel ? ok(view.aiCancel(await request.readJson())) : aiUnavailable),
   route('POST', `${prefix}ai/settings`, async (view, request) => view.aiSettings ? ok(view.aiSettings(await request.readJson())) : aiUnavailable),

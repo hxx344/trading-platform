@@ -3624,6 +3624,6 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 - **行为与范围**：仅改平台前端与文档（`web/src/XyzLabPage.tsx`、`web/browser/xyz-lab.test.mjs`、`docs/frontend.md`、`docs/dexspread.md`），不改动 `src/service/xyz-lab.ts` 协议边界与独立仓库 `xyz-io-lab`。
   1. `holding` 状态仅在 `reason` 为 `ready`/`holding_for_funding` 时使用绿色 `xyz-badge-ok`；补充 `settlement`、`unknown`、`external` 告警级排查 `Callout`（`xyz-badge-warn`），`checking` 等回落中性徽章。
   2. 严格区分「平仓待结清」（`holding + settlement + layers === 0 && xyzQty === 0 && ioQty === 0`）：状态标为「平仓待结清 · 损益待核」、持仓标为「待核实（回传已归零 · 损益待结清）」（严禁推定为空仓，且有残留净仓时不标已归零）、档位标为「上轮 <方向>（待结清）」、核账标注「（损益未结清）」并附带 `SETTLEMENT_PENDING` 排查 `Callout`。
-  3. 依据平仓待结清、升级冻结、事件账本超 6 分钟未更新及 `minsToSettle < 60` 与 `snapshot.at` 整点圆周偏差超 2 分钟识别决策冻结，将 `minsToSettle` 与 `topGateBlocks` 分别改标为「上次决策距整点 …（决策未更新）」与「上次活跃门控拦截（决策未更新）」（排除 `hold()` 占位 `60` 分钟避免误报）。
+  3. 依据平仓待结清、升级冻结、事件账本超 6 分钟未更新及 `minsToSettle < 60` 与 `snapshot.at` 整点圆周偏差超 2 分钟识别决策冻结，将 `minsToSettle` 改标为「上次决策距整点 …（决策未更新）」（排除 `hold()` 占位 `60` 分钟避免误报）；`topGateBlocks` 依据前三项条件（平仓待结清、升级冻结或事件账本超 6 分钟未更新）改标为「上次活跃门控拦截（决策未更新）」。
 - **失败与回滚**：纯前端只读展示改动，无后端接口、配置、数据库或 systemd 变更；回滚直接执行 `sudo bash install.sh --version v0.284.0`。
 - **验证**：`pnpm check`、`pnpm build:web`、`node --test --test-reporter=dot test/xyz-lab.test.ts`、`node --test web/browser/xyz-lab.test.mjs`（12/12 通过，`1280×800` 与 `390×844` 双视口）。

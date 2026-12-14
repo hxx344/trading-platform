@@ -837,6 +837,37 @@ for (const size of [viewport, mobile]) test('研究室平仓待结清告警、�
   await ladder.getByText('距整点 60 分钟', { exact: true }).waitFor();
   assert.equal(await ladder.getByText(/上次决策距整点/).count(), 0, 'hold() 占位 60 分钟不得误判为决策未更新');
 
+  // 5b) 无 /v1/metrics 时：整点跨界（hh:00:05 对应 minsToSettle=0.1）不误报，仅 minsToSettleDiverged 可独立触发冻结标注
+  const pastHour = Date.UTC(2026, 11, 14, 16, 0, 5);
+  view = {
+    ...view,
+    now: pastHour,
+    ladder: ladderView({
+      ...stuckLadder,
+      at: pastHour - 100, checkedAt: pastHour - 100,
+      state: 'watching', reason: 'ready', side: null, layers: 0, xyzQty: 0, ioQty: 0,
+      rolling: { ...stuckLadder.rolling, sourceAt: pastHour - 100, minsToSettle: 0.1 },
+    }, pastHour),
+    ladderMetrics: null,
+  };
+  await refresh.click();
+  await ladder.getByText('距整点 0.1 分钟', { exact: true }).waitFor();
+  assert.equal(await ladder.getByText(/上次决策距整点/).count(), 0, '整点跨界圆周距离在 2 分钟内不得误报');
+
+  view = {
+    ...view,
+    now: halfHour,
+    ladder: ladderView({
+      ...stuckLadder,
+      at: halfHour - 100, checkedAt: halfHour - 100,
+      state: 'watching', reason: 'ready', side: null, layers: 0, xyzQty: 0, ioQty: 0,
+      rolling: { ...stuckLadder.rolling, sourceAt: halfHour - 100, minsToSettle: 10.5 },
+    }, halfHour),
+    ladderMetrics: null,
+  };
+  await refresh.click();
+  await ladder.getByText('上次决策距整点 10.5 分钟（决策未更新）', { exact: true }).waitFor();
+
   // 6) 降级过期保留 flatPendingSettlement 快照时，保持上次状态文案且不重复叠加实时 settlement Callout
   const degradedNow = stuckNow + 8_000;
   view = {

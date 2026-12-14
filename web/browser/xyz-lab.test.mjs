@@ -774,12 +774,12 @@ for (const size of [viewport, mobile]) test('研究室平仓待结清告警、�
   assert.equal(await ladder.getByText(/回传已归零/).count(), 0);
 
   // 4) holding 徽章守卫：仅 ready / holding_for_funding 给绿标；checking 中性；unknown / external 给告警标与指引
-  for (const [reason, expectClass, guideRe] of [
-    ['ready', /\bxyz-badge-ok\b/, null],
-    ['holding_for_funding', /\bxyz-badge-ok\b/, null],
-    ['checking', /^xyz-badge$/, null],
-    ['unknown', /\bxyz-badge-warn\b/, /排查指引（unknown）/],
-    ['external', /\bxyz-badge-warn\b/, /排查指引（external）/],
+  for (const [reason, expectText, expectClass, guideRe] of [
+    ['ready', '持仓中', /\bxyz-badge-ok\b/, null],
+    ['holding_for_funding', '持仓中 · 临近正资费整点暂留收息', /\bxyz-badge-ok\b/, null],
+    ['checking', '持仓中 · 核账中', /^xyz-badge$/, null],
+    ['unknown', '持仓中 · 成交待核', /\bxyz-badge-warn\b/, /排查指引（unknown）/],
+    ['external', '持仓中 · 其他仓单占用，停止加仓', /\bxyz-badge-warn\b/, /排查指引（external）/],
   ]) {
     view = {
       ...view,
@@ -794,6 +794,7 @@ for (const size of [viewport, mobile]) test('研究室平仓待结清告警、�
       }, stuckNow),
     };
     await refresh.click();
+    await statusBadge.getByText(expectText, { exact: true }).waitFor();
     const cls = await statusBadge.getAttribute('class') ?? '';
     assert.match(cls, expectClass, 'holding + ' + reason + ' 徽章级别应匹配');
     if (reason === 'checking') assert.doesNotMatch(cls, /\bxyz-badge-ok\b/);

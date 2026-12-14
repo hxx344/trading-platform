@@ -649,6 +649,14 @@ export function coverageLine(groups: readonly Pick<PerformanceGroup, 'eligible' 
   return `${groups.length} 次组合开仓 · ${groups.filter(group => group.eligible).length} 组到期纳入 · ${groups.filter(group => group.closureKind === 'early').length} 组提前平仓排除 · ${pending} 组待核对${unassignedCloses ? ` · ${unassignedCloses} 笔平仓尚未可靠归属` : ''}`;
 }
 
+/** One side of the P&L at expiry: '--' when it cannot be computed, 无上限 when that side has no bound. */
+export function expiryBound(range: { max: number | null; min: number | null } | null | undefined, side: 'max' | 'min'): { text: string; tone: '' | 'profit' | 'loss' } {
+  if (!range) return { text: '--', tone: '' };
+  const value = range[side];
+  if (value === null) return { text: '无上限', tone: side === 'max' ? 'profit' : 'loss' };
+  return { text: money(value), tone: value >= 0 ? 'profit' : 'loss' };
+}
+
 /** The toolbar line: the service's error, else the ledger's reach (the workbench shows its sync cursor instead). */
 export function performanceStatus(view: Pick<PerformanceView, 'error' | 'ledger'> | null, readError: string | null): { text: string; warning: boolean } {
   if (!view) return { text: readError ? `收益台账读取失败：${readError}` : '正在同步收益台账…', warning: readError !== null };

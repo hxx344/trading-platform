@@ -14,10 +14,13 @@ import {
   AI_RUN_STATUS_LABEL,
   AI_STATUS_LABEL,
   OPTIONS_AI_CANCEL_PATH,
+  OPTIONS_AI_NOTICE_MS,
+  OPTIONS_AI_NOTICE_PATH,
   OPTIONS_AI_PATH,
   OPTIONS_AI_REFRESH_PATH,
   OPTIONS_AI_SETTINGS_PATH,
   aiCanShowPayoff,
+  clearNoticeOnError,
   aiCloseTargetLabel,
   aiDraftDirty,
   aiPayoffPreview,
@@ -28,7 +31,7 @@ import {
   parseAiSettingsDraft,
   type AiSettingsDraft,
 } from './options-ai-form.ts';
-import type { AiSettings, AiTrackedGroupSummary, CustomComboEvaluation, OptionsAiView } from './options-ai-types.ts';
+import type { AiSettings, AiTrackedGroupSummary, CustomComboEvaluation, OptionsAiNotice, OptionsAiView } from './options-ai-types.ts';
 import { useLiveResource } from './use-live-resource.ts';
 
 const IDLE_POLL_MS = 10_000;
@@ -90,6 +93,17 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
     onExpired,
   });
   const data = resource.data;
+  // The navigation's reminder is read every 30 s on its own; when this tab sees its proposal change (a new analysis,
+  // executed, ignored, expired) it re-reads the reminder at once so the dot and the tab mark do not lag behind.
+  const navNotice = useLiveResource<OptionsAiNotice>(OPTIONS_AI_NOTICE_PATH, { intervalMs: OPTIONS_AI_NOTICE_MS, clearOnError: clearNoticeOnError, onExpired });
+  const refreshNotice = navNotice.refresh;
+  const latestKey = data?.latest ? `${data.latest.proposal.id}:${data.latest.proposal.status}:${data.now >= data.latest.proposal.expiresAt}` : '';
+  const seenLatest = useRef<string | null>(null);
+  useEffect(() => {
+    if (!data) return;
+    if (seenLatest.current !== null && seenLatest.current !== latestKey) void refreshNotice();
+    seenLatest.current = latestKey;
+  }, [data, latestKey, refreshNotice]);
   const serverRunning = data?.running !== null && data?.running !== undefined;
   useEffect(() => { setIsRunning(serverRunning); }, [serverRunning]);
 

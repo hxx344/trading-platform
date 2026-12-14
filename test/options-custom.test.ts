@@ -389,6 +389,9 @@ test('跨到期日收益账本：近腿先到期交割、远腿仍在仓时继�
   assert.equal(g1.expiry, null);
   assert.equal(g1.maxExpiry, FAR_EXPIRY);
   assert.equal(g1.remainingQty, 0.1);
+  // Near leg retired by evidence (+38), the far long call left: 38 − its fee 1 − its premium 60 at worst, no cap above.
+  assert.deepEqual(g1.expiryPnl, { max: null, min: -23 });
+  assert.deepEqual(r1.holdings, [{ currency: 'USDC', openCount: 1, valuedCount: 1, markToMarketPnl: 57, expiryPnl: { max: null, min: -23 }, expiryBasis: 'combined' }]);
   // Realized = +38 (near evidence), floating on far = (800 - 600) * 0.1 = +20, remaining open fee on far = 1 -> MTM = 57
   assert.equal(g1.netPnl, 38);
   assert.equal(g1.floatingPnl, 20);

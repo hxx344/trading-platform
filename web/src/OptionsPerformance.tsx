@@ -11,18 +11,15 @@ import { SvgPlot, type PlotLayer } from './svg-plot.tsx';
 import { niceAxis } from './svg-plot-geometry.ts';
 import { useLiveResource } from './use-live-resource.ts';
 import {
-  PERFORMANCE_PATH, coverageLine, groupLabel, markedRows, money, performanceCurrencies, performanceStatus, plotRows, plotTick, selectedSeries, utcMinute, type PlotRow,
+  PERFORMANCE_PATH, coverageLine, expiryBound as bound, groupLabel, markedRows, money, performanceCurrencies, performanceStatus, plotRows, plotTick, selectedSeries, utcMinute, utcTime, type PlotRow,
 } from './options-form.ts';
-import type { PerformanceExpiryPnl, PerformanceGroup, PerformancePoint, PerformanceSeriesPoint, PerformanceView } from './options-types.ts';
+import type { PerformanceGroup, PerformancePoint, PerformanceSeriesPoint, PerformanceView } from './options-types.ts';
 
 const READ_MS = 30_000;
 const READ_TIMEOUT_MS = 10_000;
 const number = (value: number, digits: number): string => value.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
 const amount = (value: number | null | undefined): string => value === null || value === undefined ? '--' : money(value);
 const tone = (value: number | null | undefined): string => value === null || value === undefined ? '' : value >= 0 ? 'profit' : 'loss';
-/** One side of the P&L at expiry: '--' when it cannot be computed, 无上限 when that side has no bound. */
-const bound = (range: PerformanceExpiryPnl | null | undefined, side: 'max' | 'min'): { text: string; tone: string } =>
-  !range ? { text: '--', tone: '' } : range[side] === null ? { text: '无上限', tone: side === 'max' ? 'profit' : 'loss' } : { text: money(range[side]), tone: tone(range[side]) };
 
 /** sampled: the real samples behind the curve, counted by the service before it thinned the points it sends. */
 function PerformanceChart<T extends PerformancePoint>({ points, sampled, value, holding, currency, describe }: { points: readonly T[]; sampled: number; value: (point: T) => number; holding: boolean; currency: string; describe: (point: T) => string }) {
@@ -100,7 +97,7 @@ export function PerformancePane({ onExpired, choice, onChoice }: { onExpired: ()
       <button type="button" className="link-button" onClick={() => void read.refresh()}>刷新收益 ↗</button>
     </div>
     <div className="performance-summary" aria-label="当前持仓">
-      <div><span>当前持仓浮动盈亏（已扣已知费用）{held && held.valuedCount < held.openCount ? ` · ${held.openCount - held.valuedCount} 组待估值` : ''}</span><strong className={tone(held?.markToMarketPnl)}>{held ? amount(held.markToMarketPnl) : '--'}</strong></div>
+      <div><span>当前持仓浮动盈亏（已扣已知费用）{held && held.valuedCount < held.openCount ? ` · ${held.openCount - held.valuedCount} 组待估值` : held?.openCount && view?.positionsAt ? ` · 估值 ${utcTime(view.positionsAt).slice(6)} UTC` : ''}</span><strong className={tone(held?.markToMarketPnl)}>{held ? amount(held.markToMarketPnl) : '--'}</strong></div>
       <div><span>持仓中的组合</span><strong>{held?.openCount ?? 0}</strong></div>
       <div><span>到期最高盈利{heldBasis}</span><strong className={heldBest.tone}>{heldBest.text}</strong></div>
       <div><span>到期最大亏损{heldBasis}</span><strong className={heldWorst.tone}>{heldWorst.text}</strong></div>
@@ -116,6 +113,6 @@ export function PerformancePane({ onExpired, choice, onChoice }: { onExpired: ()
       <div className="performance-list-head"><h3>每次开仓收益详情</h3><span>{view ? coverageLine(groups, view.unassignedCloses) : '等待同步'}</span></div>
       <div>{!view ? <div className="empty">等待组合记录</div> : groups.length ? groups.map(group => <GroupRow key={group.id} group={group} sampleSeconds={view.sampleSeconds} open={choice.expanded.has(group.id)} onToggle={(id, open) => { const expanded = new Set(choice.expanded); if (open) expanded.add(id); else expanded.delete(id); onChoice({ ...choice, expanded }); }} />) : <div className="empty">暂无该币种的实盘组合记录。</div>}</div>
     </div>
-    <p className="pp-note">当前持仓浮动盈亏按最近一次读到的标记价估值（已实现部分 + 剩余持仓浮盈亏 − 剩余仓位分摊的开仓手续费），读不到持仓或有腿对不上时显示 --。到期最高盈利与最大亏损按剩余持仓持有至到期推算，含已付费用、不含交割手续费；剩余各腿不在同一到期日的组合不推算，多组到期日不同时为各组相加的外沿。综合统计仅纳入已核实持有至到期的组合，提前平仓或部分减仓的整组均不纳入。持仓期间定时保存真实盈亏采样；到期后将采样路径与最终净收益纳入综合曲线，包含已知交易费用和最终交割手续费。历史未采样时段不补造数据，断网缺口断开显示。按结算币种分别统计，不含账户充值、提现和无关交易。台账从本服务开始记录成交时起，不导入工作台的历史台账。<a href="https://bybit-exchange.github.io/docs/v5/position/close-position" target="_blank" rel="noopener noreferrer">交易所收益记录 ↗</a></p>
+    <p className="pp-note">当前持仓浮动盈亏按最近一次读到的标记价估值（已实现部分 + 剩余持仓浮盈亏 − 剩余仓位分摊的开仓手续费），读不到持仓或有腿对不上时显示 --。到期最高盈利与最大亏损按剩余持仓持有至到期推算，含已付费用、不含交割手续费；剩余各腿不在同一到期日的组合不推算，多组到期日不同时先把同一到期日的组合合并、再把各到期日的最高与最低分别相加（外沿）。按成交台账推算，不核对交易所持仓：到期后交割记录到达前仍会显示。综合统计仅纳入已核实持有至到期的组合，提前平仓或部分减仓的整组均不纳入。持仓期间定时保存真实盈亏采样；到期后将采样路径与最终净收益纳入综合曲线，包含已知交易费用和最终交割手续费。历史未采样时段不补造数据，断网缺口断开显示。按结算币种分别统计，不含账户充值、提现和无关交易。台账从本服务开始记录成交时起，不导入工作台的历史台账。<a href="https://bybit-exchange.github.io/docs/v5/position/close-position" target="_blank" rel="noopener noreferrer">交易所收益记录 ↗</a></p>
   </section>;
 }

@@ -297,3 +297,17 @@ test('收益：到期日不同的多组按各组相加，部分减仓后按剩�
   assert.equal(ended.groups[0]!.expiryPnl, null);
   assert.deepEqual(ended.holdings, []);
 });
+
+test('收益：同一到期日的组合先合并再跨到期日相加，买入看涨对冲掉另一组的裸卖看涨', () => {
+  const fills = [
+    fill('sc', 'Sell', 1, 300, 1, 0, 'a'),
+    fill('lc', 'Buy', 1, 100, 1, 0, 'b', null, 'BTC-6SEP26-110000-C-USDT'),
+    fill('np', 'Sell', 1, 400, 1, 0, 'c', null, NEXT_PUT),
+  ];
+  const value = report({ a: group(), b: group(), c: group() }, fills);
+  assert.deepEqual(byId(value).a!.expiryPnl, { max: 299, min: null });
+  assert.deepEqual(byId(value).b!.expiryPnl, { max: null, min: -101 });
+  // 6SEP：卖 100000 看涨 + 买 110000 看涨，最高 198、最低 198 − 10000；13SEP：卖看跌 399 / −94601。
+  assert.deepEqual(value.holdings[0]!.expiryPnl, { max: 597, min: -104403 });
+  assert.equal(value.holdings[0]!.expiryBasis, 'sum');
+});

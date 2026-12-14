@@ -14,6 +14,7 @@ import {
   aiSettingsToDraft,
   formatDte,
   optionsAiIgnorePath,
+  optionsAiNoticeText,
   parseAiSettingsDraft,
 } from '../web/src/options-ai-form.ts';
 import type { Plan } from '../web/src/options-types.ts';
@@ -81,6 +82,10 @@ test('路由与策略名称：#/options/ai 解析为 options/ai，ai_custom 显�
   assert.deepEqual(parseRoute('#/options/ai'), { page: 'options', tab: 'ai' });
   assert.equal(strategyName('ai_custom'), 'AI 提案组合');
   assert.equal(optionsAiIgnorePath('0123456789abcdef'), '/api/options/ai/proposals/0123456789abcdef/ignore');
+  assert.equal(optionsAiNoticeText(null), null);
+  assert.equal(optionsAiNoticeText({ pending: null }), null);
+  assert.equal(optionsAiNoticeText({ pending: { action: 'open', strategyLabel: '牛市看涨价差' } }), '新 AI 提案：建议开仓 · 牛市看涨价差');
+  assert.equal(optionsAiNoticeText({ pending: { action: 'close', strategyLabel: '止盈' } }), '新 AI 提案：建议平仓 · 止盈');
 });
 
 test('aiPlanBody 与到期盈亏图判定：仅传 proposalId，跨期不画单一到期图', () => {

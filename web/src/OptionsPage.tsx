@@ -14,7 +14,7 @@ import { confirmedDomainTrade, hasPendingDomainTrade, scopedStopQuestion, submit
 import { DomainTradeRecovery } from './DomainTradeRecovery.tsx';
 import { useLiveResource } from './use-live-resource.ts';
 import type { PerformanceChoice } from './OptionsPerformance.tsx';
-import { OPTIONS_AI_NOTICE_MS, OPTIONS_AI_NOTICE_PATH } from './options-ai-form.ts';
+import { OPTIONS_AI_NOTICE_MS, OPTIONS_AI_NOTICE_PATH, clearNoticeOnError } from './options-ai-form.ts';
 import type { OptionsAiNotice } from './options-ai-types.ts';
 
 const PerformancePane = lazy(() => import('./OptionsPerformance.tsx').then(m => ({ default: memo(m.PerformancePane) })));
@@ -512,7 +512,7 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
   const activeTab: OptionsTab = shellPending ? (tab === 'iv' ? 'iv' : 'desk') : !deskEnabled && ivEnabled ? 'iv' : tab === 'iv' && !ivEnabled ? 'desk' : tab;
   const visibleTabs = shellPending ? (tab === 'iv' ? TABS.filter(item => item.tab === 'iv') : []) : TABS.filter(item => item.tab === 'iv' ? ivEnabled : deskEnabled);
   // The same read as the navigation's dot (App.tsx), shared by path: the AI tab is marked while a proposal differs from the holdings.
-  const aiNotice = useLiveResource<OptionsAiNotice>(OPTIONS_AI_NOTICE_PATH, { intervalMs: OPTIONS_AI_NOTICE_MS, enabled: !shellPending && deskEnabled, onExpired });
+  const aiNotice = useLiveResource<OptionsAiNotice>(OPTIONS_AI_NOTICE_PATH, { intervalMs: OPTIONS_AI_NOTICE_MS, enabled: !shellPending && deskEnabled, clearOnError: clearNoticeOnError, onExpired });
   const [mode, setMode] = useState<DeskStrategyMode | null>(null);
   const [preset, setPreset] = useState<string>('');
   const [custom, setCustom] = useState('');

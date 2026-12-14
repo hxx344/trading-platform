@@ -530,6 +530,12 @@ test('导航提示：只有与当前跟踪持仓不同的有效开仓、平仓�
     assert.equal(closing.status, 'active');
     assert.equal(env.service.notice().pending?.action, 'close');
     assert.equal(env.service.notice().pending?.id, closing.id);
+    // The group it names is no longer tracked (another one is): nothing to remind about, as the live check would refuse it.
+    env.engine.state().trackedGroups = { group22222222: sizes };
+    env.engine.state().tracked = { groupId: 'group22222222', sizes };
+    assert.deepEqual(env.service.notice(), { pending: null });
+    env.engine.state().trackedGroups = { group11111111: sizes };
+    env.engine.state().tracked = { groupId: 'group11111111', sizes };
 
     await analyse(validCrossExpiryOutput({ action: 'hold', legs: [] }));
     assert.deepEqual(env.service.notice(), { pending: null });

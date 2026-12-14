@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { ContractError } from '../src/contracts.ts';
 import type { OptionsEngine } from '../src/options/engine.ts';
 import { optionsViews } from '../src/service/options.ts';
-import { autoOpenConfirm, chainLegSummary, chainLines, chainStrikeRefs, defaultMarketExpiry, fallbackStrategyExpiry, formatDte, formatExpiryOption, hedgePlanLines, hedgeTaskLine, marketPath, normalizeTrackedGroups, parseHedgeRatio, legWord, m50Summary, rfqStrategyLabel, resolveChainRequestExpiry, resolveViewingExpiry, stickyStrategyExpiry, strategyLegsText, strategyName, quoteFingerprint, quoteSecondsLeft, rfqCreateBody, rfqCreateProblem, rfqExecuteBody, rfqOpen, coverageLine, groupLabel, markedRows, performanceStatus, plotRows, plotTick, utcMinute, selectedSeries, orderState, parseQuantity, payoffCurve, planBody, scheduleTime, startBody, startRefused, takerAvailable, planFigures, planLimit, taskSummary } from '../web/src/options-form.ts';
+import { autoOpenConfirm, chainLegSummary, chainLines, chainStrikeRefs, defaultMarketExpiry, fallbackStrategyExpiry, formatDte, formatExpiryOption, hedgePlanLines, hedgeTaskLine, marketPath, normalizeTrackedGroups, parseHedgeRatio, legWord, m50Summary, rfqStrategyLabel, resolveChainRequestExpiry, resolveViewingExpiry, stickyStrategyExpiry, strategyLegsText, strategyName, quoteFingerprint, quoteSecondsLeft, rfqCreateBody, rfqCreateProblem, rfqExecuteBody, rfqOpen, coverageLine, expiryBound, groupLabel, markedRows, performanceStatus, plotRows, plotTick, utcMinute, selectedSeries, orderState, parseQuantity, payoffCurve, planBody, scheduleTime, startBody, startRefused, takerAvailable, planFigures, planLimit, taskSummary } from '../web/src/options-form.ts';
 import type { ChainRow, Execution, OrderRow, PerformanceGroup, PerformanceView, Plan, PreviewLeg, RfqQuote, Task } from '../web/src/options-types.ts';
 
 const PLAN: Plan = {
@@ -241,6 +241,12 @@ test('期权收益页：综合曲线只取全部点属于纳入组合的币种�
   assert.equal(performanceStatus(null, null).text, '正在同步收益台账…');
   assert.deepEqual(performanceStatus(null, '超时'), { text: '收益台账读取失败：超时', warning: true });
   assert.deepEqual(performanceStatus(view, '超时').text, '收益台账同步失败，等待重试；下方为上次快照。');
+  assert.deepEqual(expiryBound(null, 'max'), { text: '--', tone: '' });
+  assert.deepEqual(expiryBound(undefined, 'min'), { text: '--', tone: '' });
+  assert.deepEqual(expiryBound({ max: null, min: -29 }, 'max'), { text: '无上限', tone: 'profit' });
+  assert.deepEqual(expiryBound({ max: 571, min: null }, 'min'), { text: '无上限', tone: 'loss' });
+  assert.deepEqual(expiryBound({ max: 571, min: -29 }, 'max'), { text: '$571', tone: 'profit' });
+  assert.deepEqual(expiryBound({ max: 571, min: -29 }, 'min'), { text: '$-29', tone: 'loss' });
   const more = [group('d', { status: 'open', closureKind: 'unknown' }), group('e', {}), group('f', { closureKind: 'unknown' })];
   assert.deepEqual(more.map(groupLabel), ['持仓中', '提前平仓', '结束待验证']);
 });

@@ -115,8 +115,8 @@ export interface SeriesReport {
 }
 /**
  * The combinations still held in one settlement currency. markToMarketPnl is null unless every one of them is valued.
- * expiryPnl is exact ('combined') when they all expire together, the sum of each one's own extremes ('sum', an outer
- * bound) when they do not, and null when any of them has none.
+ * expiryPnl is exact ('combined') when they all expire together; otherwise the combinations of each expiry are merged
+ * and the extremes of the expiries added ('sum', an outer bound). It is null when any combination has none.
  */
 export interface HoldingReport {
   currency: string; openCount: number; valuedCount: number; markToMarketPnl: number | null;
@@ -488,14 +488,14 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
     const held = open.flatMap(row => payoffs.get(row.id) ?? []);
     let range: { max: bigint | null; min: bigint | null } | null = null, basis: HoldingReport['expiryBasis'] = null;
     if (held.length === open.length) {
-      if (new Set(held.map(item => item.expiry)).size === 1) {
-        range = expiryRange(held.flatMap(item => item.legs), sum(held.map(item => item.base)));
-        basis = 'combined';
-      } else {
-        const total = (side: 'max' | 'min'): bigint | null => held.some(item => item.range[side] === null) ? null : sum(held.map(item => item.range[side]!));
-        range = { max: total('max'), min: total('min') };
-        basis = 'sum';
-      }
+      // Groups that expire together offset each other exactly; across expiries only each expiry's own extremes can be added.
+      const byExpiry = [...new Set(held.map(item => item.expiry))].map(expiry => {
+        const together = held.filter(item => item.expiry === expiry);
+        return expiryRange(together.flatMap(item => item.legs), sum(together.map(item => item.base)));
+      });
+      const total = (side: 'max' | 'min'): bigint | null => byExpiry.some(item => item[side] === null) ? null : sum(byExpiry.map(item => item[side]!));
+      range = { max: total('max'), min: total('min') };
+      basis = byExpiry.length === 1 ? 'combined' : 'sum';
     }
     holdings.push({
       currency, openCount: open.length, valuedCount: valued.length,

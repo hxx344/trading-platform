@@ -165,7 +165,7 @@ export function CapYtHedgePlanPanel({ snapshot }: { snapshot: CapYtSnapshotView 
         </table>
       </div>
       <p className="panel-note">
-        后三列为相对币价不变的净变动（奖励估值变动 + 空单盈亏），不含资金费。假设币价一步到位并维持到到期；上涨时全网 YT 随币价同比例流入、越过扩容门槛按扩容池，下跌时按 0.3 的弹性流出；奖励到期才到手，途中不能充作保证金。保证金按维持保证金率 {(CAP_YT_MAINTENANCE_MARGIN_RATE * 100).toFixed(0)}% 估算，实际以交易所为准。
+        后三列为相对币价不变的净变动（奖励估值变动 + 空单盈亏），不含资金费。假设币价一步到位并维持到到期；上涨时全网 YT 随币价同比例流入、越过扩容门槛按扩容池，下跌时按 0.3 的弹性流出；奖励到期才到手，途中不能充作保证金。保证金按维持保证金率 {(CAP_YT_MAINTENANCE_MARGIN_RATE * 100).toFixed(0)}% 从现价起算（不计现有空单的开仓均价与浮盈亏），实际以交易所为准。
       </p>
     </>}
   </section>;

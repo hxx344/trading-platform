@@ -131,18 +131,42 @@ test('parseHedgePlanDrafts 校验倍数与预算，空倍数回落默认值', ()
   assert.equal(parseHedgePlanDrafts('10', 'x').ok, false);
 });
 
-test('capYtHedgePlanInputFromSnapshot 只取测算所需字段', () => {
-  const input = capYtHedgePlanInputFromSnapshot({
-    position: { accruedCap: 5, totalEffectiveYt: 7 },
+test('capYtHedgePlanInputFromSnapshot 只取测算所需字段，全网规模换成含本组实时持仓的口径', () => {
+  const snap = {
+    position: { accruedCap: 5, totalEffectiveYt: 7, totalEligibleYt: 4 },
     campaign: {
       ytTotal: 11, cumulativeCapAllocated: 13, currentPoolCap: 15, basePoolCap: 15, expandedPoolCap: 25,
       expansionThresholdYt: 65, daysLeft: 3,
     },
     market: { capPriceUsd: 0.1 },
     hedge: { totalHedgedCap: 2 },
-  });
-  assert.deepEqual(input, {
-    accruedCap: 5, myYt: 7, ytTotal: 11, cumulativeCapAllocated: 13, currentPoolCap: 15, basePoolCap: 15,
+  };
+  assert.deepEqual(capYtHedgePlanInputFromSnapshot(snap), {
+    accruedCap: 5, myYt: 7, ytTotal: 14, cumulativeCapAllocated: 13, currentPoolCap: 15, basePoolCap: 15,
     expandedPoolCap: 25, expansionThresholdYt: 65, daysLeft: 3, capPriceUsd: 0.1, hedgedCap: 2,
   });
+  assert.equal(capYtHedgePlanInputFromSnapshot({ ...snap, campaign: { ...snap.campaign, ytTotal: null } }).ytTotal, null);
+});
+
+test('边界：无持仓、规模小于本组、池已扩容但规模回落、非整数倍数叠加保证金限制', () => {
+  const none = buildCapYtHedgePlan({ ...BASE, myYt: 0 }, K10);
+  near(none.futureCapNow, 0, 0, '无持仓未来奖励');
+  near(none.targetHedgeCap, 117_000, 0, '无持仓只剩已累计');
+  assert.ok(none.stress.every(r => Number.isFinite(r.recommendedNetUsd) && Number.isFinite(r.ytTotal)));
+
+  const small = buildCapYtHedgePlan({ ...BASE, ytTotal: 500_000 }, K10);
+  near(small.futureCapNow, 15_000_000 - 2_424_000, 1e-6, '规模按本组持仓托底');
+
+  const fellBack = buildCapYtHedgePlan({ ...BASE, currentPoolCap: 25_000_000 }, K10);
+  assert.ok(fellBack.stress.every(r => r.expanded), '已扩容的池不随规模回落缩回');
+  near(fellBack.futureCapNow, (25_000_000 - 2_424_000) * 1_000_000 / 20_630_000, 1e-6, '扩容池当前预期');
+  near(fellBack.pumpSafeFutureCap, 0, 1e-6, '已扩容无容错余量');
+
+  const free = buildCapYtHedgePlan(BASE, { pumpMultiple: 4.5, marginBudgetUsd: null });
+  const tight = buildCapYtHedgePlan(BASE, { pumpMultiple: 4.5, marginBudgetUsd: 30_000 });
+  assert.equal(tight.marginBinding, true);
+  assert.ok(tight.recommendedHedgeCap < 117_000, '预算连已累计层都盖不住');
+  assert.ok(free.worstPumpNetUsd < 0);
+  near(tight.worstPumpNetUsd, 0, 1e-9, '空单少于已累计时上涨途中不回撤');
+  assert.ok(tight.stress.find(r => r.multiple === 4.5).recommendedNetUsd > 0);
 });

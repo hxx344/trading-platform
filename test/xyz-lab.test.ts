@@ -6,8 +6,8 @@ import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
 import { createReadTokens, READ_SCOPES } from '../src/read-token.ts';
 import {
-  createXyzLabReader, ladderView, snapshotView,
-  type LabLadderSnapshot, type LabResearch, type LabSnapshot, type PairResult,
+  createXyzLabReader, ladderMetricsView, ladderView, shadowView, snapshotView,
+  type LabLadderMetrics, type LabLadderSnapshot, type LabResearch, type LabShadowSnapshot, type LabSnapshot, type PairResult,
 } from '../src/service/xyz-lab.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
 import { createHarness } from './harness.ts';
@@ -179,6 +179,119 @@ function exampleLegacyLadder(t = now): LabLadderSnapshot {
   return rest;
 }
 
+const ALL_LADDER_SYMBOLS = ['NVDA', 'DRAM', 'SNDK', 'EWY', 'MU', 'SOXL', 'NBIS', 'SKHX', 'GOOGL', 'META', 'AAPL'] as const;
+
+function exampleLadderMetrics(t = now): LabLadderMetrics {
+  return {
+    schema: 1,
+    at: t - 500,
+    version: 23,
+    algoVersion: 'carry-v3.5',
+    modeFlags: { paused: false, flatten: false, upgrading: false },
+    events: {
+      bootId: 'a1b2c3d4e5f6',
+      seq: 42,
+      writtenBytes: 24_576,
+      rotated: false,
+      lastEventAt: t - 1_000,
+      dropped: 0,
+    },
+    session: {
+      startedAt: t - 3_600_000,
+      fills: 6,
+      zeroMisses: 2,
+      partials: 1,
+      rescues: 1,
+      rejectsByCode: { ioc_cancel: 2, oracle: 1 },
+    },
+    lifetime: {
+      cycles: 14,
+      cashUsdc: 120.5,
+      feeUsdc: -12.3,
+      fundingUsdc: 4.2,
+      expectedRebateUsdc: 1.85,
+    },
+    adverseSlipBp: { last: 1.8, max: 4.5, recent3: [1.2, 2.4, 1.8] },
+    prepMs: { last: 12.5, p50: 10.1, p95: 19.8, lastDecision: 1.2, lastSign: 8.4, lastWal: 2.9 },
+    httpRttMs: { last: 85.2, p50: 78.4, p95: 142.6 },
+    unrealizedUsd: 3.45,
+    periodCashUsdc: -18.2,
+    topGateBlocks: [
+      { reason: 'baRt_guard', count: 19 },
+      { reason: 'depth_below_min', count: 7 },
+    ],
+    walBytes: 0,
+  };
+}
+
+function exampleShadow(t = now): LabShadowSnapshot {
+  const makeLedger = (name: 'conservative' | 'ideal', delayMs: number, mtmWithRebateUsd: number) => ({
+    name,
+    feeBps: 0.864,
+    delayMs,
+    equityUsd: 2000,
+    entries: 12,
+    naturalCloses: 10,
+    forcedCloses: 1,
+    legAborts: 1,
+    openLayers: 2,
+    inventoryUsd: 600,
+    turnoverUsd: 14_400,
+    grossUsd: 18.5,
+    feesUsd: 1.24,
+    fundingUsd: 0.42,
+    cashNetUsd: 17.68,
+    expectedRebateUsd: 0.72,
+    selfRebateUsd: 0.56,
+    referralRebateUsd: 0.16,
+    netWithRebateUsd: 18.4,
+    unrealizedUsd: 1.15,
+    mtmNoRebateUsd: mtmWithRebateUsd - 0.72,
+    mtmWithRebateUsd,
+    maxDrawdownWithRebateUsd: 4.2,
+  });
+  return {
+    schema: 1,
+    policy: 'carry-v2',
+    algoVersion: 'carry-v3.5',
+    at: t - 1_000,
+    startedAt: t - 86_400_000,
+    restarts: 1,
+    gapMs: 1200,
+    ticks: 84_210,
+    contextAt: t - 5_000,
+    minsToSettle: 18.5,
+    conservative: makeLedger('conservative', 150, 19.55),
+    ideal: makeLedger('ideal', 0, 24.8),
+    symbols: ALL_LADDER_SYMBOLS.map((symbol, i) => ({
+      symbol,
+      warmed: i < 9,
+      samples: 1200 + i * 10,
+      sourceAt: i === 10 ? null : t - 800,
+      book: i === 10 ? null : i % 2 === 0 ? 'l2' : 'l2Book',
+      basisBp: i === 10 ? null : 4.25 - i * 0.4,
+      fairBasisBp: i === 10 ? null : 1.1,
+      sigmaBp: 5.5 + i * 0.2,
+      carryBuyBph: 0.35 - i * 0.05,
+      settleCushionBp: 0.6,
+      holdingForFunding: false,
+      aIsolated: i === 10 ? null : true,
+      bIsolated: i === 10 ? null : false,
+      side: i === 0 ? 'sellXyz' : i === 1 ? 'buyXyz' : null,
+      layers: i < 2 ? 1 : 0,
+      inventoryUsd: i < 2 ? 300 : 0,
+      holdHours: i < 2 ? 1.25 : 0,
+      entries: i < 4 ? 3 : 0,
+      naturalCloses: i < 4 ? 2 : 0,
+      legAborts: i === 0 ? 1 : 0,
+      cashNetUsd: i === 0 ? 6.4 : i === 1 ? -1.2 : 0,
+      expectedRebateUsd: i < 4 ? 0.18 : 0,
+      netWithRebateUsd: i === 0 ? 6.58 : i === 1 ? -1.02 : 0,
+      mtmWithRebateUsd: i === 0 ? 7.15 : i === 1 ? -0.45 : 0,
+    })),
+  };
+}
+
 test('XYZ–IO 执行器三代协议白名单校验、5 秒过期与跨代隔离', () => {
   const v2 = exampleLadder();
   assert.deepEqual(ladderView(v2, now), { state: 'ok', snapshot: v2 });
@@ -256,22 +369,128 @@ test('XYZ–IO 执行器三代协议白名单校验、5 秒过期与跨代隔离
   }
 });
 
-test('XYZ–IO 只读回环双路并发合并、拒绝重定向及超长正文，单路断开互不阻断且保留上次合法摘要', async t => {
+test('XYZ–IO r23 /v1/metrics 与 /v1/shadow 严格白名单校验与零 0x 拦截', () => {
+  const m = exampleLadderMetrics();
+  assert.deepEqual(ladderMetricsView(m, now), m);
+  // 全可空分支与空列表均合法
+  const mNullable: LabLadderMetrics = {
+    ...m,
+    version: null,
+    modeFlags: { paused: true, flatten: true, upgrading: true },
+    events: { ...m.events, seq: 0, writtenBytes: 0, rotated: true, lastEventAt: null, dropped: 3 },
+    session: { ...m.session, fills: 0, zeroMisses: 0, partials: 0, rescues: 0, rejectsByCode: {} },
+    lifetime: { cycles: 0, cashUsdc: null, feeUsdc: null, fundingUsdc: null, expectedRebateUsdc: null },
+    adverseSlipBp: { last: null, max: null, recent3: [] },
+    prepMs: { last: null, p50: null, p95: null, lastDecision: null, lastSign: null, lastWal: null },
+    httpRttMs: { last: null, p50: null, p95: null },
+    unrealizedUsd: null,
+    periodCashUsdc: null,
+    topGateBlocks: [],
+    walBytes: 256,
+  };
+  assert.deepEqual(ladderMetricsView(mNullable, now), mNullable);
+
+  const tooManyRejects = Object.fromEntries(Array.from({ length: 17 }, (_, i) => ['code_' + String.fromCharCode(97 + i), 1]));
+  for (const invalid of [
+    null, [], { ...m, schema: 2 }, { ...m, at: now + 1 }, { ...m, version: 0 }, { ...m, version: 10_001 },
+    { ...m, algoVersion: 'carry-v2' }, { ...m, address: '0x1234' }, { ...m, walBytes: -1 }, { ...m, walBytes: 1.5 },
+    { ...m, modeFlags: { paused: false, flatten: false } },
+    { ...m, modeFlags: { paused: 'no', flatten: false, upgrading: false } },
+    { ...m, events: { ...m.events, bootId: '0x1234567890' } },
+    { ...m, events: { ...m.events, bootId: 'ABCDEF123456' } },
+    { ...m, events: { ...m.events, bootId: 'abc123' } },
+    { ...m, events: { ...m.events, lastEventAt: now + 1 } },
+    { ...m, events: { ...m.events, dropped: -1 } },
+    { ...m, session: { ...m.session, startedAt: now + 1 } },
+    { ...m, session: { ...m.session, rejectsByCode: { BadCode: 1 } } },
+    { ...m, session: { ...m.session, rejectsByCode: JSON.parse('{"__proto__":1}') } },
+    { ...m, session: { ...m.session, rejectsByCode: { constructor: 1 } } },
+    { ...m, session: { ...m.session, rejectsByCode: { prototype: 1 } } },
+    { ...m, session: { ...m.session, rejectsByCode: { ['a'.repeat(25)]: 1 } } },
+    { ...m, session: { ...m.session, rejectsByCode: tooManyRejects } },
+    { ...m, lifetime: { ...m.lifetime, cycles: -1 } },
+    { ...m, lifetime: { ...m.lifetime, cashUsdc: 1e7 + 1 } },
+    { ...m, adverseSlipBp: { ...m.adverseSlipBp, recent3: [1, 2, 3, 4] } },
+    { ...m, adverseSlipBp: { ...m.adverseSlipBp, recent3: [Number.NaN] } },
+    { ...m, adverseSlipBp: { ...m.adverseSlipBp, last: 1001 } },
+    { ...m, prepMs: { last: 1, p50: 1, p95: 1 } },
+    { ...m, prepMs: { ...m.prepMs, lastWal: -0.1 } },
+    { ...m, httpRttMs: { last: 1, p50: 1 } },
+    { ...m, httpRttMs: { ...m.httpRttMs, p95: 600_001 } },
+    { ...m, topGateBlocks: Array(9).fill({ reason: 'invalid', count: 1 }) },
+    { ...m, topGateBlocks: [{ reason: '0xdeadbeef', count: 1 }] },
+    { ...m, topGateBlocks: [{ reason: '__proto__', count: 1 }] },
+    { ...m, topGateBlocks: [{ reason: 'constructor', count: 1 }] },
+    { ...m, topGateBlocks: [{ reason: 'prototype', count: 1 }] },
+    { ...m, topGateBlocks: [{ reason: 'bad reason', count: 1 }] },
+    { ...m, topGateBlocks: [{ reason: 'invalid', count: -1 }] },
+    { ...m, topGateBlocks: [{ reason: 'invalid', count: 1, extra: 0 }] },
+  ]) {
+    assert.throws(() => ladderMetricsView(invalid, now), JSON.stringify(invalid));
+  }
+
+  const sh = exampleShadow();
+  assert.deepEqual(shadowView(sh, now), sh);
+  assert.deepEqual(shadowView({ ...sh, contextAt: null, minsToSettle: 0, symbols: [sh.symbols[0]!] }, now).symbols.length, 1);
+  for (const invalid of [
+    null, [], { ...sh, schema: 2 }, { ...sh, policy: 'percentile-v1' }, { ...sh, algoVersion: 'carry-v2' },
+    { ...sh, at: now + 1 }, { ...sh, startedAt: now + 1 }, { ...sh, contextAt: now + 1 },
+    { ...sh, minsToSettle: null }, { ...sh, minsToSettle: -0.1 }, { ...sh, minsToSettle: 60.1 },
+    { ...sh, wallet: '0x1234' },
+    { ...sh, conservative: { ...sh.conservative, name: 'ideal' } },
+    { ...sh, ideal: { ...sh.ideal, name: 'conservative' } },
+    { ...sh, conservative: { ...sh.conservative, feesUsd: -1 } },
+    { ...sh, conservative: { ...sh.conservative, maxDrawdownWithRebateUsd: -0.01 } },
+    { ...sh, conservative: { ...sh.conservative, extra: 1 } },
+    { ...sh, symbols: [] },
+    { ...sh, symbols: [...sh.symbols, sh.symbols[0]!] },
+    { ...sh, symbols: [sh.symbols[0]!, sh.symbols[0]!] },
+    { ...sh, symbols: [{ ...sh.symbols[0]!, symbol: 'BTC' }] },
+    { ...sh, symbols: [{ ...sh.symbols[0]!, side: 'long' }] },
+    { ...sh, symbols: [{ ...sh.symbols[0]!, side: null, layers: 1 }] },
+    { ...sh, symbols: [{ ...sh.symbols[0]!, side: 'sellXyz', layers: 0 }] },
+    { ...sh, symbols: [{ ...sh.symbols[0]!, book: 'trades' }] },
+    { ...sh, symbols: [{ ...sh.symbols[0]!, layers: 101 }] },
+    { ...sh, symbols: [{ ...sh.symbols[0]!, sourceAt: now + 1 }] },
+    { ...sh, symbols: [{ ...sh.symbols[0]!, extra: 1 }] },
+  ]) {
+    assert.throws(() => shadowView(invalid, now), JSON.stringify(invalid));
+  }
+});
+
+test('XYZ–IO 只读回环四路并发合并、pre-r23 静默降级、拒绝重定向及超长正文，单路故障互不阻断', async t => {
   const baseNow = Date.now();
   const s = example(baseNow), json = JSON.stringify(s);
   const ladderSnap = exampleLadder(baseNow), ladderJson = JSON.stringify(ladderSnap);
+  const metricsSnap = exampleLadderMetrics(baseNow), metricsJson = JSON.stringify(metricsSnap);
+  const shadowSnap = exampleShadow(baseNow), shadowJson = JSON.stringify(shadowSnap);
   let reply: (res: ServerResponse) => void = res => res.end(json.padEnd(32 * 1024));
   let ladderReply: (res: ServerResponse) => void = res => res.end(ladderJson.padEnd(16 * 1024));
+  let metricsReply: (res: ServerResponse) => void = res => res.writeHead(403).end(JSON.stringify({ error: 'forbidden' }));
+  let shadowReply: (res: ServerResponse) => void = res => res.writeHead(403).end(JSON.stringify({ error: 'forbidden' }));
   const seen: string[] = [];
+  const shadowSeen: string[] = [];
   const ladderSeen: string[] = [];
+  const metricsSeen: string[] = [];
+  const logs: string[] = [];
   const server = http.createServer((req, res) => {
-    seen.push([req.method, req.url, req.headers['x-xyz-lab'], req.headers['x-xyz-research']].join(' '));
     res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/v1/shadow') {
+      shadowSeen.push([req.method, req.url, req.headers['x-xyz-lab'], req.headers['x-xyz-research'] ?? '-'].join(' '));
+      shadowReply(res);
+      return;
+    }
+    seen.push([req.method, req.url, req.headers['x-xyz-lab'], req.headers['x-xyz-research']].join(' '));
     reply(res);
   });
   const ladderServer = http.createServer((req, res) => {
-    ladderSeen.push([req.method, req.url, req.headers['x-xyz-lab'], req.headers['x-xyz-research'] ?? '-'].join(' '));
     res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/v1/metrics') {
+      metricsSeen.push([req.method, req.url, req.headers['x-xyz-lab'], req.headers['x-xyz-research'] ?? '-'].join(' '));
+      metricsReply(res);
+      return;
+    }
+    ladderSeen.push([req.method, req.url, req.headers['x-xyz-lab'], req.headers['x-xyz-research'] ?? '-'].join(' '));
     ladderReply(res);
   });
   server.listen(0, '127.0.0.1');
@@ -291,14 +510,20 @@ test('XYZ–IO 只读回环双路并发合并、拒绝重定向及超长正文�
     assert.ok(targetPort > 0, 'unexpected loopback port: ' + String(opts.port));
     return get({ ...opts, port: targetPort }, callback);
   });
-  const read = createXyzLabReader();
+  const read = createXyzLabReader({ log: line => logs.push(line) });
+  // pre-r23 403 静默回退为 null（零日志），10 次并发单飞合并为 4 路各 1 次请求
   const results = await Promise.all(Array.from({ length: 10 }, read));
   assert.deepEqual(seen, ['GET /v1/progress 1 1']);
   assert.deepEqual(ladderSeen, ['GET /v1/ladder 1 -']);
-  const progressOpt = options.find(o => o.port === 18744);
-  const ladderOpt = options.find(o => o.port === 18745);
-  assert.ok(progressOpt && ladderOpt);
-  for (const opt of [progressOpt, ladderOpt]) {
+  assert.deepEqual(metricsSeen, ['GET /v1/metrics 1 -']);
+  assert.deepEqual(shadowSeen, ['GET /v1/shadow 1 -']);
+  assert.equal(logs.length, 0);
+  const progressOpt = options.find(o => o.port === 18744 && o.path === '/v1/progress');
+  const shadowOpt = options.find(o => o.port === 18744 && o.path === '/v1/shadow');
+  const ladderOpt = options.find(o => o.port === 18745 && o.path === '/v1/ladder');
+  const metricsOpt = options.find(o => o.port === 18745 && o.path === '/v1/metrics');
+  assert.ok(progressOpt && shadowOpt && ladderOpt && metricsOpt);
+  for (const opt of [progressOpt, shadowOpt, ladderOpt, metricsOpt]) {
     assert.equal(opt.hostname, '127.0.0.1');
     assert.equal(opt.agent, false);
     assert.equal(opt.maxHeaderSize, 4096);
@@ -307,7 +532,48 @@ test('XYZ–IO 只读回环双路并发合并、拒绝重定向及超长正文�
     assert.equal(view.state, 'ok');
     assert.deepEqual(view.snapshot, s);
     assert.deepEqual(view.ladder, { state: 'ok', snapshot: ladderSnap });
+    assert.equal(view.ladderMetrics, null);
+    assert.equal(view.shadow, null);
   }
+  // 404 同样静默回退为 null（零日志）
+  metricsReply = res => res.writeHead(404).end(JSON.stringify({ error: 'not found' }));
+  shadowReply = res => res.writeHead(404).end(JSON.stringify({ error: 'not found' }));
+  const r404 = await read();
+  assert.equal(r404.state, 'ok');
+  assert.equal(r404.ladder?.state, 'ok');
+  assert.equal(r404.ladderMetrics, null);
+  assert.equal(r404.shadow, null);
+  assert.equal(logs.length, 0);
+
+  // r23 启用 /v1/metrics（8 KiB 上限）与 /v1/shadow（32 KiB 上限）
+  metricsReply = res => res.end(metricsJson.padEnd(8 * 1024));
+  shadowReply = res => res.end(shadowJson.padEnd(32 * 1024));
+  const r23 = await read();
+  assert.equal(r23.state, 'ok');
+  assert.deepEqual(r23.ladderMetrics, metricsSnap);
+  assert.deepEqual(r23.shadow, shadowSnap);
+  assert.equal(logs.length, 0);
+
+  // /v1/metrics 与 /v1/shadow 超限、500、畸形或未知键仅自身回退 null，不降级主路径
+  for (const [badMetrics, badShadow] of [
+    [(res: ServerResponse) => res.end(metricsJson.padEnd(8 * 1024 + 1)), (res: ServerResponse) => res.end(shadowJson.padEnd(32 * 1024 + 1))],
+    [(res: ServerResponse) => res.writeHead(500).end(metricsJson), (res: ServerResponse) => res.writeHead(500).end(shadowJson)],
+    [(res: ServerResponse) => res.writeHead(302, { location: '/v1/other' }).end(metricsJson), (res: ServerResponse) => res.end('{')],
+    [(res: ServerResponse) => res.end(JSON.stringify({ ...metricsSnap, secret: 'x' })), (res: ServerResponse) => res.end(JSON.stringify({ ...shadowSnap, secret: 'x' }))],
+  ] as const) {
+    metricsReply = badMetrics;
+    shadowReply = badShadow;
+    const isolated = await read();
+    assert.equal(isolated.state, 'ok');
+    assert.deepEqual(isolated.snapshot, s);
+    assert.deepEqual(isolated.ladder, { state: 'ok', snapshot: ladderSnap });
+    assert.equal(isolated.ladderMetrics, null);
+    assert.equal(isolated.shadow, null);
+  }
+  metricsReply = res => res.end(metricsJson);
+  shadowReply = res => res.end(shadowJson);
+
+  const seenBeforeProgressBad = seen.length;
   for (const bad of [
     (res: ServerResponse) => res.writeHead(302, { location: '/v1/other' }).end(json),
     (res: ServerResponse) => res.end(json.padEnd(32 * 1024 + 1)),
@@ -320,9 +586,11 @@ test('XYZ–IO 只读回环双路并发合并、拒绝重定向及超长正文�
     assert.equal(result.state, 'error');
     assert.deepEqual(result.snapshot, s);
     assert.deepEqual(result.ladder, { state: 'ok', snapshot: ladderSnap });
+    assert.deepEqual(result.ladderMetrics, metricsSnap);
+    assert.deepEqual(result.shadow, shadowSnap);
   }
-  assert.equal(seen.length, 6);
-  assert.equal(ladderSeen.length, 6);
+  assert.equal(seen.length, seenBeforeProgressBad + 5);
+  assert.equal(ladderSeen.length, seenBeforeProgressBad + 5);
 
   // 18745 故障与超限隔离：18744 正常，18745 保留上次合法快照
   reply = res => res.end(json);
@@ -357,7 +625,7 @@ test('XYZ–IO 只读回环双路并发合并、拒绝重定向及超长正文�
   });
   reply = res => { res.write('{'); controller.abort(); };
   const interrupted = await read();
-  assert.deepEqual(deadlines, [1500, 1500]);
+  assert.deepEqual(deadlines, [1500, 1500, 1500, 1500]);
   assert.equal(interrupted.state, 'offline');
   assert.deepEqual(interrupted.snapshot, s);
   assert.deepEqual(interrupted.ladder, { state: 'ok', snapshot: newerLadder });
@@ -376,12 +644,14 @@ test('XYZ–IO 只读回环双路并发合并、拒绝重定向及超长正文�
   reply = res => res.end(JSON.stringify({ ...s, startedAt: s.startedAt + 1, research: older }));
   assert.deepEqual((await read()).snapshot?.research, older);
 
-  // 关闭 18745 端口，18744 仍保持正常，18745 标记 offline 并保留上次合法快照
+  // 关闭 18745 端口，18744 仍保持正常，18745 标记 offline 并保留上次合法快照，/v1/metrics 静默为 null
   ladderServer.closeAllConnections();
   await new Promise<void>(resolve => ladderServer.close(() => resolve()));
   const afterClose = await read();
   assert.equal(afterClose.state, 'ok');
   assert.deepEqual(afterClose.ladder, { state: 'offline', snapshot: newerLadder });
+  assert.equal(afterClose.ladderMetrics, null);
+  assert.deepEqual(afterClose.shadow, shadowSnap);
 });
 
 test('XYZ–IO 仅允许已登录会话无参数 GET，拒绝全部范围的只读令牌', async t => {
@@ -469,11 +739,16 @@ test('XYZ–IO 校验失败输出节流脱敏路径日志，绝不泄漏原始�
   const logs: string[] = [];
   let progressNext: unknown = { ...s, research: { ...research, completed: 999 } };
   let ladderNext: unknown = { ...ladderSnap, rolling: { ...ladderSnap.rolling, prepMs: { last: 8, p50: -9 } } };
+  let metricsNext: unknown = Object.assign(new Error('响应无效'), { statusCode: 403 });
+  let shadowNext: unknown = Object.assign(new Error('响应无效'), { statusCode: 404 });
   const read = createXyzLabReader({
     now: () => clock,
     log: line => logs.push(line),
-    readJson: async port => {
-      const value = port === 18744 ? progressNext : ladderNext;
+    readJson: async (_port, path) => {
+      const value = path === '/v1/progress' ? progressNext
+        : path === '/v1/ladder' ? ladderNext
+        : path === '/v1/metrics' ? metricsNext
+        : shadowNext;
       if (value instanceof Error) throw value;
       return value;
     },
@@ -483,6 +758,9 @@ test('XYZ–IO 校验失败输出节流脱敏路径日志，绝不泄漏原始�
   assert.equal(v.state, 'ok');
   assert.equal(v.snapshot?.research, null);
   assert.equal(v.ladder?.state, 'error');
+  assert.equal(v.ladderMetrics, null);
+  assert.equal(v.shadow, null);
+  assert.equal(logs.length, 2);
   assert.ok(logs.some(line => line.includes('/v1/ladder') && line.includes('rolling.prepMs.p50:')));
   assert.ok(logs.some(line => line.includes('/v1/progress.research') && line.includes('research')));
 
@@ -493,22 +771,48 @@ test('XYZ–IO 校验失败输出节流脱敏路径日志，绝不泄漏原始�
   await read();
   assert.equal(logs.length, 4);
 
-  // 未知字段名/凭据特征与 JSON SyntaxError 绝不泄露原始内容，离线错误不记日志
+  // 未知字段名/凭据特征与 JSON SyntaxError 绝不泄露原始内容，离线错误与 403/404 不记日志
   logs.length = 0;
   clock += 10_000;
   progressNext = Object.assign(new Error('offline'), { code: 'ECONNREFUSED' });
   ladderNext = { ...ladderSnap, privateApiKeyLeak: 'sk_live_0123456789abcdef' };
-  await read();
-  assert.equal(logs.length, 1);
-  assert.doesNotMatch(logs[0]!, /privateApiKeyLeak|sk_live_/);
-  assert.match(logs[0]!, /包含不支持的字段/);
+  metricsNext = { ...exampleLadderMetrics(clock), secretWalletKey: '0xdeadbeef0123456789' };
+  shadowNext = { ...exampleShadow(clock), minsToSettle: 99 };
+  const v3 = await read();
+  assert.equal(v3.ladderMetrics, null);
+  assert.equal(v3.shadow, null);
+  assert.equal(logs.length, 3);
+  assert.ok(logs.some(line => line.includes('/v1/ladder') && line.includes('包含不支持的字段')));
+  assert.ok(logs.some(line => line.includes('/v1/metrics') && line.includes('包含不支持的字段')));
+  assert.ok(logs.some(line => line.includes('/v1/shadow') && line.includes('minsToSettle:')));
+  for (const line of logs) {
+    assert.doesNotMatch(line, /privateApiKeyLeak|sk_live_|secretWalletKey|0xdeadbeef/);
+  }
+
+  // /v1/metrics 与 /v1/shadow 离线同样静默不记日志
+  logs.length = 0;
+  clock += 10_000;
+  progressNext = example(clock);
+  ladderNext = { ...ladderSnap, at: clock - 500 };
+  metricsNext = Object.assign(new Error('offline'), { code: 'ECONNREFUSED' });
+  shadowNext = Object.assign(new Error('offline'), { code: 'ECONNREFUSED' });
+  const v4 = await read();
+  assert.equal(v4.state, 'ok');
+  assert.equal(v4.ladder?.state, 'ok');
+  assert.equal(v4.ladderMetrics, null);
+  assert.equal(v4.shadow, null);
+  assert.equal(logs.length, 0);
 
   clock += 10_000;
   ladderNext = new SyntaxError("Unexpected token 'x', \"{\"secretToken\":\"abc\"}\" is not valid JSON");
   const tolerated = await (createXyzLabReader({
     now: () => clock,
     log: line => { logs.push(line); throw new Error('stderr busy'); },
-    readJson: async port => port === 18744 ? example(clock) : Promise.reject(ladderNext),
+    readJson: async (_port, path) => {
+      if (path === '/v1/progress') return example(clock);
+      if (path === '/v1/ladder') return Promise.reject(ladderNext);
+      return Promise.reject(Object.assign(new Error('响应无效'), { statusCode: 403 }));
+    },
   }))();
   assert.equal(tolerated.state, 'ok');
   assert.equal(tolerated.ladder?.state, 'error');

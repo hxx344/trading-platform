@@ -110,9 +110,121 @@ export type LabLadderSnapshot = {
 export type LabLadderView = {
   state: 'ok' | 'stale' | 'offline' | 'error'; snapshot: LabLadderSnapshot | null;
 };
+export type LabLadderMetrics = {
+  schema: 1;
+  at: number;
+  version: number | null;
+  algoVersion: 'carry-v3.5';
+  modeFlags: { paused: boolean; flatten: boolean; upgrading: boolean };
+  events: {
+    bootId: string;
+    seq: number;
+    writtenBytes: number;
+    rotated: boolean;
+    lastEventAt: number | null;
+    dropped: number;
+  };
+  session: {
+    startedAt: number;
+    fills: number;
+    zeroMisses: number;
+    partials: number;
+    rescues: number;
+    rejectsByCode: Record<string, number>;
+  };
+  lifetime: {
+    cycles: number;
+    cashUsdc: number | null;
+    feeUsdc: number | null;
+    fundingUsdc: number | null;
+    expectedRebateUsdc: number | null;
+  };
+  adverseSlipBp: { last: number | null; max: number | null; recent3: number[] };
+  prepMs: {
+    last: number | null;
+    p50: number | null;
+    p95: number | null;
+    lastDecision: number | null;
+    lastSign: number | null;
+    lastWal: number | null;
+  };
+  httpRttMs: { last: number | null; p50: number | null; p95: number | null };
+  unrealizedUsd: number | null;
+  periodCashUsdc: number | null;
+  topGateBlocks: { reason: string; count: number }[];
+  walBytes: number;
+};
+export type LabShadowLedger = {
+  name: 'conservative' | 'ideal';
+  feeBps: number;
+  delayMs: number;
+  equityUsd: number;
+  entries: number;
+  naturalCloses: number;
+  forcedCloses: number;
+  legAborts: number;
+  openLayers: number;
+  inventoryUsd: number;
+  turnoverUsd: number;
+  grossUsd: number;
+  feesUsd: number;
+  fundingUsd: number;
+  cashNetUsd: number;
+  expectedRebateUsd: number;
+  selfRebateUsd: number;
+  referralRebateUsd: number;
+  netWithRebateUsd: number;
+  unrealizedUsd: number;
+  mtmNoRebateUsd: number;
+  mtmWithRebateUsd: number;
+  maxDrawdownWithRebateUsd: number;
+};
+export type LabShadowSymbol = {
+  symbol: typeof LADDER_SYMBOLS[number];
+  warmed: boolean;
+  samples: number;
+  sourceAt: number | null;
+  book: 'l2' | 'l2Book' | null;
+  basisBp: number | null;
+  fairBasisBp: number | null;
+  sigmaBp: number;
+  carryBuyBph: number;
+  settleCushionBp: number;
+  holdingForFunding: boolean;
+  aIsolated: boolean | null;
+  bIsolated: boolean | null;
+  side: 'sellXyz' | 'buyXyz' | null;
+  layers: number;
+  inventoryUsd: number;
+  holdHours: number;
+  entries: number;
+  naturalCloses: number;
+  legAborts: number;
+  cashNetUsd: number;
+  expectedRebateUsd: number;
+  netWithRebateUsd: number;
+  mtmWithRebateUsd: number;
+};
+export type LabShadowSnapshot = {
+  schema: 1;
+  policy: 'carry-v2';
+  algoVersion: 'carry-v3.5';
+  at: number;
+  startedAt: number;
+  restarts: number;
+  gapMs: number;
+  ticks: number;
+  contextAt: number | null;
+  minsToSettle: number;
+  conservative: LabShadowLedger;
+  ideal: LabShadowLedger;
+  symbols: LabShadowSymbol[];
+};
 export type XyzLabView = {
   now: number; state: 'ok' | 'waiting' | 'quiet' | 'unpaired' | 'stale' | 'offline' | 'error'; snapshot: LabSnapshot | null;
   ladder?: LabLadderView;
+  ladderMetrics?: LabLadderMetrics | null;
+  shadow?: LabShadowSnapshot | null;
 };
 
 const SYMBOLS = ['NVDA', 'DRAM', 'SNDK', 'EWY', 'MU', 'SOXL', 'NBIS'];
@@ -121,10 +233,32 @@ const DISPLAY_WORDS = new Set([...SYMBOLS, 'XYZ', 'IO', 'WS', 'HTTP', 'REST', 'I
 const PROGRESS_PORT = 18744;
 const LADDER_PORT = 18745;
 const LIMIT = 32 * 1024;
+const SHADOW_LIMIT = 32 * 1024;
 const LADDER_LIMIT = 16 * 1024;
+const METRICS_LIMIT = 8 * 1024;
 const LADDER_STALE_MS = 5_000;
 const LOOPBACK_TIMEOUT_MS = 1500;
 const DAY = 86_400_000;
+const LADDER_METRICS_REQUIRED = [
+  'schema', 'at', 'version', 'algoVersion', 'modeFlags', 'events', 'session', 'lifetime',
+  'adverseSlipBp', 'prepMs', 'httpRttMs', 'unrealizedUsd', 'periodCashUsdc', 'topGateBlocks', 'walBytes',
+] as const;
+const SHADOW_REQUIRED = [
+  'schema', 'policy', 'algoVersion', 'at', 'startedAt', 'restarts', 'gapMs', 'ticks',
+  'contextAt', 'minsToSettle', 'conservative', 'ideal', 'symbols',
+] as const;
+const SHADOW_LEDGER_REQUIRED = [
+  'name', 'feeBps', 'delayMs', 'equityUsd', 'entries', 'naturalCloses', 'forcedCloses', 'legAborts',
+  'openLayers', 'inventoryUsd', 'turnoverUsd', 'grossUsd', 'feesUsd', 'fundingUsd', 'cashNetUsd',
+  'expectedRebateUsd', 'selfRebateUsd', 'referralRebateUsd', 'netWithRebateUsd', 'unrealizedUsd',
+  'mtmNoRebateUsd', 'mtmWithRebateUsd', 'maxDrawdownWithRebateUsd',
+] as const;
+const SHADOW_SYMBOL_REQUIRED = [
+  'symbol', 'warmed', 'samples', 'sourceAt', 'book', 'basisBp', 'fairBasisBp', 'sigmaBp',
+  'carryBuyBph', 'settleCushionBp', 'holdingForFunding', 'aIsolated', 'bIsolated',
+  'side', 'layers', 'inventoryUsd', 'holdHours', 'entries', 'naturalCloses', 'legAborts',
+  'cashNetUsd', 'expectedRebateUsd', 'netWithRebateUsd', 'mtmWithRebateUsd',
+] as const;
 const count = (value: unknown, minimum = 0) => integer(value, minimum, 1e13 - 1, '计数');
 
 function metric(value: unknown, bound = 1e13, signed = false): number {
@@ -412,6 +546,246 @@ export function ladderView(input: unknown, now: number): LabLadderView {
   return { state: now - at > LADDER_STALE_MS ? 'stale' : 'ok', snapshot };
 }
 
+function boolField(value: unknown, name: string): boolean {
+  if (typeof value !== 'boolean') throw Error(`${name}无效`);
+  return value;
+}
+
+function nullableBoolField(value: unknown, name: string): boolean | null {
+  if (value === null) return null;
+  return boolField(value, name);
+}
+
+const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+// 校验 r23+ 独立执行器只读扩展指标（127.0.0.1:18745/v1/metrics，精确 15 键、零 0x、零凭据）。
+export function ladderMetricsView(input: unknown, now: number): LabLadderMetrics {
+  const row = exactSecretKeys(input, LADDER_METRICS_REQUIRED);
+  if (row.schema !== 1) throw new DiagnosticValidationError('schema', '执行器指标版本无效');
+  const at = checkField('at', () => integer(row.at, 1, now, '执行器指标时间'));
+  const version = row.version === null ? null : checkField('version', () => integer(row.version, 1, 10_000, '执行器版本'));
+  const algoVersion = checkField('algoVersion', () => oneOf(row.algoVersion, ['carry-v3.5'] as const, '策略算法版本'));
+  const modeFlags = checkField('modeFlags', () => {
+    const m = exactSecretKeys(row.modeFlags, ['paused', 'flatten', 'upgrading']);
+    return {
+      paused: boolField(m.paused, '停新状态'),
+      flatten: boolField(m.flatten, '安全平仓状态'),
+      upgrading: boolField(m.upgrading, '升级冻结状态'),
+    };
+  });
+  const events = checkField('events', () => {
+    const e = exactSecretKeys(row.events, ['bootId', 'seq', 'writtenBytes', 'rotated', 'lastEventAt', 'dropped']);
+    if (typeof e.bootId !== 'string' || !/^[0-9a-f]{12}$/.test(e.bootId)) throw Error('启动标识无效');
+    return {
+      bootId: e.bootId,
+      seq: count(e.seq),
+      writtenBytes: count(e.writtenBytes),
+      rotated: boolField(e.rotated, '轮转状态'),
+      lastEventAt: ladderTime(e.lastEventAt, now),
+      dropped: count(e.dropped),
+    };
+  });
+  const session = checkField('session', () => {
+    const s = exactSecretKeys(row.session, ['startedAt', 'fills', 'zeroMisses', 'partials', 'rescues', 'rejectsByCode']);
+    if (!isObject(s.rejectsByCode)) throw Error('拒单统计无效');
+    const entries = Object.entries(s.rejectsByCode);
+    if (entries.length > 16) throw Error('拒单统计项超限');
+    const rejectsByCode: Record<string, number> = {};
+    for (const [k, v] of entries) {
+      if (!/^[a-z_]{1,24}$/.test(k) || FORBIDDEN_RECORD_KEYS.has(k)) throw Error('拒单编码无效');
+      Object.defineProperty(rejectsByCode, k, { value: count(v), enumerable: true, writable: true, configurable: true });
+    }
+    return {
+      startedAt: integer(s.startedAt, 1, now, '执行器启动时间'),
+      fills: count(s.fills),
+      zeroMisses: count(s.zeroMisses),
+      partials: count(s.partials),
+      rescues: count(s.rescues),
+      rejectsByCode,
+    };
+  });
+  const amount = (field: string, value: unknown) => checkField(field, () => bounded(value, -1e7, 1e7));
+  const lifetime = checkField('lifetime', () => {
+    const l = exactSecretKeys(row.lifetime, ['cycles', 'cashUsdc', 'feeUsdc', 'fundingUsdc', 'expectedRebateUsdc']);
+    return {
+      cycles: integer(l.cycles, 0, 1e7, '累计往返'),
+      cashUsdc: bounded(l.cashUsdc, -1e7, 1e7),
+      feeUsdc: bounded(l.feeUsdc, -1e7, 1e7),
+      fundingUsdc: bounded(l.fundingUsdc, -1e7, 1e7),
+      expectedRebateUsdc: bounded(l.expectedRebateUsdc, -1e7, 1e7),
+    };
+  });
+  const adverseSlipBp = checkField('adverseSlipBp', () => {
+    const a = exactSecretKeys(row.adverseSlipBp, ['last', 'max', 'recent3']);
+    if (!Array.isArray(a.recent3) || a.recent3.length > 3) throw Error('近期滑点数组无效');
+    const recent3 = a.recent3.map(item => {
+      if (typeof item !== 'number' || !Number.isFinite(item) || item < -1000 || item > 1000) throw Error('近期滑点无效');
+      return item;
+    });
+    return {
+      last: bounded(a.last, -1000, 1000),
+      max: bounded(a.max, -1000, 1000),
+      recent3,
+    };
+  });
+  const prepMs = checkField('prepMs', () => {
+    const p = exactSecretKeys(row.prepMs, ['last', 'p50', 'p95', 'lastDecision', 'lastSign', 'lastWal']);
+    return {
+      last: bounded(p.last, 0, 600_000),
+      p50: bounded(p.p50, 0, 600_000),
+      p95: bounded(p.p95, 0, 600_000),
+      lastDecision: bounded(p.lastDecision, 0, 600_000),
+      lastSign: bounded(p.lastSign, 0, 600_000),
+      lastWal: bounded(p.lastWal, 0, 600_000),
+    };
+  });
+  const httpRttMs = checkField('httpRttMs', () => {
+    const h = exactSecretKeys(row.httpRttMs, ['last', 'p50', 'p95']);
+    return {
+      last: bounded(h.last, 0, 600_000),
+      p50: bounded(h.p50, 0, 600_000),
+      p95: bounded(h.p95, 0, 600_000),
+    };
+  });
+  const topGateBlocks = checkField('topGateBlocks', () => {
+    if (!Array.isArray(row.topGateBlocks) || row.topGateBlocks.length > 8) throw Error('门控统计无效');
+    return row.topGateBlocks.map(item => {
+      const g = exactSecretKeys(item, ['reason', 'count']);
+      if (typeof g.reason !== 'string' || !/^[A-Za-z0-9_]{1,40}$/.test(g.reason)
+          || FORBIDDEN_RECORD_KEYS.has(g.reason) || /0x/i.test(g.reason)) throw Error('门控原因无效');
+      return { reason: g.reason, count: count(g.count) };
+    });
+  });
+  return {
+    schema: 1,
+    at,
+    version,
+    algoVersion,
+    modeFlags,
+    events,
+    session,
+    lifetime,
+    adverseSlipBp,
+    prepMs,
+    httpRttMs,
+    unrealizedUsd: amount('unrealizedUsd', row.unrealizedUsd),
+    periodCashUsdc: amount('periodCashUsdc', row.periodCashUsdc),
+    topGateBlocks,
+    walBytes: checkField('walBytes', () => count(row.walBytes)),
+  };
+}
+
+function readShadowLedger(value: unknown, expectedName: 'conservative' | 'ideal'): LabShadowLedger {
+  const l = exactSecretKeys(value, SHADOW_LEDGER_REQUIRED);
+  const name = oneOf(l.name, [expectedName] as const, '影子账本');
+  return {
+    name,
+    feeBps: metric(l.feeBps, 1000),
+    delayMs: metric(l.delayMs, 600_000),
+    equityUsd: metric(l.equityUsd, 1e9),
+    entries: count(l.entries),
+    naturalCloses: count(l.naturalCloses),
+    forcedCloses: count(l.forcedCloses),
+    legAborts: count(l.legAborts),
+    openLayers: integer(l.openLayers, 0, 1000, '影子在仓层数'),
+    inventoryUsd: metric(l.inventoryUsd, 1e9),
+    turnoverUsd: metric(l.turnoverUsd, 1e12),
+    grossUsd: metric(l.grossUsd, 1e9, true),
+    feesUsd: metric(l.feesUsd, 1e9),
+    fundingUsd: metric(l.fundingUsd, 1e9, true),
+    cashNetUsd: metric(l.cashNetUsd, 1e9, true),
+    expectedRebateUsd: metric(l.expectedRebateUsd, 1e9),
+    selfRebateUsd: metric(l.selfRebateUsd, 1e9),
+    referralRebateUsd: metric(l.referralRebateUsd, 1e9),
+    netWithRebateUsd: metric(l.netWithRebateUsd, 1e9, true),
+    unrealizedUsd: metric(l.unrealizedUsd, 1e9, true),
+    mtmNoRebateUsd: metric(l.mtmNoRebateUsd, 1e9, true),
+    mtmWithRebateUsd: metric(l.mtmWithRebateUsd, 1e9, true),
+    maxDrawdownWithRebateUsd: metric(l.maxDrawdownWithRebateUsd, 1e9),
+  };
+}
+
+// 校验 r23+ 采集端 24/7 影子模拟精简视图（127.0.0.1:18744/v1/shadow，compactView 精确契约、零 0x）。
+export function shadowView(input: unknown, now: number): LabShadowSnapshot {
+  const row = exactSecretKeys(input, SHADOW_REQUIRED);
+  if (row.schema !== 1) throw new DiagnosticValidationError('schema', '影子模拟版本无效');
+  const policy = checkField('policy', () => oneOf(row.policy, ['carry-v2'] as const, '影子策略'));
+  const algoVersion = checkField('algoVersion', () => oneOf(row.algoVersion, ['carry-v3.5'] as const, '影子算法版本'));
+  const at = checkField('at', () => integer(row.at, 1, now, '影子回报时间'));
+  const startedAt = checkField('startedAt', () => integer(row.startedAt, 1, now, '影子启动时间'));
+  const restarts = checkField('restarts', () => count(row.restarts));
+  const gapMs = checkField('gapMs', () => integer(row.gapMs, 0, 1e15, '影子断流时长'));
+  const ticks = checkField('ticks', () => integer(row.ticks, 0, 1e15, '影子帧数'));
+  const contextAt = checkField('contextAt', () => ladderTime(row.contextAt, now));
+  const minsToSettle = checkField('minsToSettle', () => {
+    const v = bounded(row.minsToSettle, 0, 60);
+    if (v === null) throw Error('距整点分钟无效');
+    return v;
+  });
+  const conservative = checkField('conservative', () => readShadowLedger(row.conservative, 'conservative'));
+  const ideal = checkField('ideal', () => readShadowLedger(row.ideal, 'ideal'));
+  const symbols = checkField('symbols', () => {
+    if (!Array.isArray(row.symbols) || row.symbols.length < 1 || row.symbols.length > LADDER_SYMBOLS.length) {
+      throw Error('影子标的数无效');
+    }
+    const seen = new Set<string>();
+    return row.symbols.map(item => {
+      const s = exactSecretKeys(item, SHADOW_SYMBOL_REQUIRED);
+      const symbol = oneOf(s.symbol, LADDER_SYMBOLS, '影子标的');
+      if (seen.has(symbol)) throw Error('影子标的重复');
+      seen.add(symbol);
+      const book = s.book === null ? null : oneOf(s.book, ['l2', 'l2Book'] as const, '影子行情来源');
+      const side = s.side === null ? null : oneOf(s.side, ['sellXyz', 'buyXyz'] as const, '影子持仓方向');
+      const layers = integer(s.layers, 0, 100, '影子层数');
+      if ((layers > 0) !== (side !== null)) throw Error('影子持仓方向与层数不一致');
+      return {
+        symbol,
+        warmed: boolField(s.warmed, '预热状态'),
+        samples: count(s.samples),
+        sourceAt: ladderTime(s.sourceAt, now),
+        book,
+        basisBp: bounded(s.basisBp, -1000, 1000),
+        fairBasisBp: bounded(s.fairBasisBp, -1000, 1000),
+        sigmaBp: metric(s.sigmaBp, 10_000),
+        carryBuyBph: metric(s.carryBuyBph, 100_000, true),
+        settleCushionBp: metric(s.settleCushionBp, 1000, true),
+        holdingForFunding: boolField(s.holdingForFunding, '收息状态'),
+        aIsolated: nullableBoolField(s.aIsolated, 'XYZ 逐仓标记'),
+        bIsolated: nullableBoolField(s.bIsolated, 'IO 逐仓标记'),
+        side,
+        layers,
+        inventoryUsd: metric(s.inventoryUsd, 1e9),
+        holdHours: metric(s.holdHours, 1e6),
+        entries: count(s.entries),
+        naturalCloses: count(s.naturalCloses),
+        legAborts: count(s.legAborts),
+        cashNetUsd: metric(s.cashNetUsd, 1e9, true),
+        expectedRebateUsd: metric(s.expectedRebateUsd, 1e9),
+        netWithRebateUsd: metric(s.netWithRebateUsd, 1e9, true),
+        mtmWithRebateUsd: metric(s.mtmWithRebateUsd, 1e9, true),
+      };
+    });
+  });
+  return {
+    schema: 1, policy, algoVersion, at, startedAt, restarts, gapMs, ticks,
+    contextAt, minsToSettle, conservative, ideal, symbols,
+  };
+}
+
+class LoopbackHttpStatusError extends Error {
+  readonly statusCode: number;
+  constructor(statusCode: number) {
+    super('响应无效');
+    this.statusCode = statusCode;
+  }
+}
+
+function isUnsupportedError(error: unknown): boolean {
+  const err = error as { statusCode?: unknown } | null;
+  return (error instanceof LoopbackHttpStatusError || typeof err?.statusCode === 'number')
+    && (err?.statusCode === 403 || err?.statusCode === 404);
+}
+
 function isOfflineError(error: unknown): boolean {
   const err = error as { code?: unknown; name?: unknown; cause?: { name?: unknown } } | null;
   return err?.code === 'ECONNREFUSED' || err?.code === 'ECONNRESET' || err?.code === 'ABORT_ERR' || err?.code === 'ETIMEDOUT'
@@ -429,7 +803,12 @@ async function readLoopbackJson(port: number, path: string, headers: Record<stri
     req.on('upgrade', (_, socket) => { socket.destroy(); reject(Error('响应无效')); });
   });
   try {
-    if (res.statusCode !== 200 || !/^application\/json(?:;|$)/i.test(res.headers['content-type'] ?? '') ||
+    if (res.statusCode !== 200) {
+      const code = res.statusCode ?? 0;
+      res.destroy();
+      throw new LoopbackHttpStatusError(code);
+    }
+    if (!/^application\/json(?:;|$)/i.test(res.headers['content-type'] ?? '') ||
         Number(res.headers['content-length']) > limit) {
       res.destroy();
       throw Error('响应无效');
@@ -490,9 +869,11 @@ export function createXyzLabReader(options?: {
   }
 
   async function load(): Promise<XyzLabView> {
-    const [progressResult, ladderResult] = await Promise.allSettled([
+    const [progressResult, ladderResult, metricsResult, shadowResult] = await Promise.allSettled([
       fetchJson(PROGRESS_PORT, '/v1/progress', { 'X-XYZ-Lab': '1', 'X-XYZ-Research': '1' }, LIMIT),
       fetchJson(LADDER_PORT, '/v1/ladder', { 'X-XYZ-Lab': '1' }, LADDER_LIMIT),
+      fetchJson(LADDER_PORT, '/v1/metrics', { 'X-XYZ-Lab': '1' }, METRICS_LIMIT),
+      fetchJson(PROGRESS_PORT, '/v1/shadow', { 'X-XYZ-Lab': '1' }, SHADOW_LIMIT),
     ]);
     const now = clock();
     let ladder: LabLadderView;
@@ -512,6 +893,26 @@ export function createXyzLabReader(options?: {
       if (!offline) logValidation('/v1/ladder', ladderResult.reason, now);
       ladder = { state: offline ? 'offline' : 'error', snapshot: previousLadder };
     }
+    let ladderMetrics: LabLadderMetrics | null = null;
+    if (metricsResult.status === 'fulfilled') {
+      try {
+        ladderMetrics = ladderMetricsView(metricsResult.value, now);
+      } catch (error) {
+        logValidation('/v1/metrics', error, now);
+      }
+    } else if (!isUnsupportedError(metricsResult.reason) && !isOfflineError(metricsResult.reason)) {
+      logValidation('/v1/metrics', metricsResult.reason, now);
+    }
+    let shadow: LabShadowSnapshot | null = null;
+    if (shadowResult.status === 'fulfilled') {
+      try {
+        shadow = shadowView(shadowResult.value, now);
+      } catch (error) {
+        logValidation('/v1/shadow', error, now);
+      }
+    } else if (!isUnsupportedError(shadowResult.reason) && !isOfflineError(shadowResult.reason)) {
+      logValidation('/v1/shadow', shadowResult.reason, now);
+    }
     if (progressResult.status === 'fulfilled') {
       try {
         const view = snapshotView(progressResult.value, now, previous, verifiedResearch, lastTrial, detail => logValidation('/v1/progress.research', detail, now));
@@ -524,15 +925,15 @@ export function createXyzLabReader(options?: {
           if (verifiedResearch.trial) lastTrial = verifiedResearch.trial;
         }
         previous = view.snapshot;
-        return { ...view, ladder };
+        return { ...view, ladder, ladderMetrics, shadow };
       } catch (error) {
         logValidation('/v1/progress', error, now);
-        return { now, state: 'error', snapshot: previous, ladder };
+        return { now, state: 'error', snapshot: previous, ladder, ladderMetrics, shadow };
       }
     }
     const progressOffline = isOfflineError(progressResult.reason);
     if (!progressOffline) logValidation('/v1/progress', progressResult.reason, now);
-    return { now, state: progressOffline ? 'offline' : 'error', snapshot: previous, ladder };
+    return { now, state: progressOffline ? 'offline' : 'error', snapshot: previous, ladder, ladderMetrics, shadow };
   }
   return () => pending ??= load().finally(() => { pending = undefined; });
 }

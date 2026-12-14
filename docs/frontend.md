@@ -1421,6 +1421,14 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
   - `web/src/NativeSpreadPage.tsx` 顶部移除 8 张配置卡片与 8 路 10 秒轮询，改为精简的已绑定场所概览条 + 「管理交易账户」按钮；下单面板选中未绑定场所时直达 `#/native-accounts/<venue>`。
 - **本地预览与回滚**：离线替身 `pnpm build:web; node scripts/dev-var-screener.ts [--port 4735]`（覆盖 `#/native-accounts`、OKX 保存/移除/托管只读态与 `#/native-spread` 跳转）。**回滚**：`sudo bash install.sh --version v0.268.0`（若页面配置过 OKX 账户，先停止相关规则、结清持仓并在页面移除 OKX 账户）。
 
+## XYZ–IO r23 执行质量指标与 24/7 影子模拟对照（研究室 `#/xyz-lab`，R2，回滚版本 v0.281.1）
+
+- **范围与协议**：仅修改平台侧，保持既有 `127.0.0.1:18744/v1/progress`、`127.0.0.1:18745/v1/ladder` 与 `/api/xyz-lab` 仅登录会话鉴权（拒绝全部只读令牌与查询参数）不变。`src/service/xyz-lab.ts` 四路并发只读新增两个可选回环接口：`127.0.0.1:18745/v1/metrics`（`8 KiB` 上限，精确 15 键、零 `0x`、零凭据）与 `127.0.0.1:18744/v1/shadow`（`32 KiB` 上限，与原型 `compactView` 1:1 精确白名单）。面对 pre-r23 原型返回的 `403`/`404` 或未监听静默返回 `null`（零告警日志）；仅在 5xx、畸形或白名单失败时输出节流脱敏路径日志且绝不降级 `progress` 或 `ladder`。
+- **页面与样式（`web/src/XyzLabPage.tsx` / `web/src/styles.css`）**：
+  - 顶部「实盘执行器」面板接入可选 `ladderMetrics`（仅在主快照无 `ownIssue` 且指标自身未超过 5 秒过期时挂载，防止新旧快照混显）：显示 `carry-v3.5 · rN` 徽标、事件账本落盘健康（正常 / 落盘丢弃 / `WAL 待提交` 徽标与告警 `Callout`）、未实现 MTM、当期止损净现金、执行质量（成交/零成交/部分/追平）、逆向滑点、准备耗时 P50/P95（含决策/签名/WAL 拆解）与交易所往返 RTT、近 5 分钟主要门控拦截与拒单原因中文标签（`Object.hasOwn` 隔离原型键）；识别 `modeFlags.upgrading`（「升级核账中（只读冻结）」，不掩盖危急态或 `authorization` 等排查指引）与 `modeFlags.flatten`（复用 `flatVerified`/`posKnown` 区分「安全平仓中」「安全平仓（待核实）」「安全平仓已归零」，未知或残留净数量绝不误标已归零）；修正 `carry-v3.5` 预热态 `maxLayers` 默认 3 档、隐藏失效的 `settleCushionBp`/`holdingForFunding` 并补充 `circuit`/`liqguard`/`loss` 排查指引与新 `circuit` 文案。
+  - 新增纯只读「影子策略对照」面板（`.panel.xyz-shadow`，`shadow !== null` 时挂载）：显著标注「`模拟 · 非实盘`」，按盘口源时间 `max(symbols[].sourceAt) ?? startedAt` 与回报时间 `shadow.at` 双重判定 45 秒过期 `Callout`，展示保守（`150ms`）与理想（`0ms`）四格汇总及 11 标的 `.table-wrap` 明细表；零操作按钮、零内联 `style=`、零图表依赖，401 会话失效同步清空全部缓存。
+- **验收与回滚**：覆盖 `test/xyz-lab.test.ts`、`test/web-css.test.ts` 与无头 Chrome `web/browser/xyz-lab.test.mjs`（`1280×800` 与 `390×844` 双视口零横向溢出、零 `[style]`、零 CSP/报错）。**回滚**：`sudo bash install.sh --version v0.281.1`（零配置、零库结构与零 systemd 变更）。
+
 ## XYZ–IO 实盘执行器只读面板（研究室 `#/xyz-lab`，R2，回滚 v0.278.0）
 
 - **范围与协议**：仅修改平台侧，不改动独立原型仓库 `xyz-io-lab`。`src/service/xyz-lab.ts` 并发只读本机回环 `127.0.0.1:18744/v1/progress` 与 `127.0.0.1:18745/v1/ladder`（`agent: false`、`maxHeaderSize: 4096`、`1500ms` 超时、`16 KiB` 上限、携带 `X-XYZ-Lab: 1`，固定回环不跟重定向）。兼容三代执行器协议（`r11` 固定加点、`percentile-v1` 动态分位、`carry-v2` 11 标的 5 档自适应及全部可空遥测字段），严格白名单校验并保留单飞合并与双路独立故障隔离。`/api/xyz-lab` 鉴权不变，仅允许已登录网页会话无参数 GET，拒绝全部只读令牌。

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { after, before, test } from 'node:test';
 import { join } from 'node:path';
-import { ladderView, snapshotView } from '../../src/service/xyz-lab.ts';
+import { ladderMetricsView, ladderView, shadowView, snapshotView } from '../../src/service/xyz-lab.ts';
 import { hidden, json, launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
 
 let browser;
@@ -407,4 +407,279 @@ for (const size of [viewport, mobile]) test('研究室异常诊断提示、未�
   await coldPage.goto(site.origin + '/#/varlighter/arb');
   await coldPage.locator('[data-varlighter]').getByText('DEX 价差服务未开启或已由外部原型接管').waitFor();
   assert.equal(coldVarRequests, 0, '冷启动直达 #/varlighter/arb 在 /api/shell 就绪前亦不得发 /api/varlighter/* 请求');
+});
+
+const allLadderSymbols = ['NVDA', 'DRAM', 'SNDK', 'EWY', 'MU', 'SOXL', 'NBIS', 'SKHX', 'GOOGL', 'META', 'AAPL'];
+
+const r23Metrics = {
+  schema: 1, at: now - 500, version: 23, algoVersion: 'carry-v3.5',
+  modeFlags: { paused: false, flatten: false, upgrading: false },
+  events: { bootId: 'a1b2c3d4e5f6', seq: 42, writtenBytes: 25_088, rotated: false, lastEventAt: now - 1_000, dropped: 0 },
+  session: { startedAt: now - 3_600_000, fills: 6, zeroMisses: 2, partials: 1, rescues: 1, rejectsByCode: { ioc_cancel: 2, oracle: 1 } },
+  lifetime: { cycles: 14, cashUsdc: 120.5, feeUsdc: -12.3, fundingUsdc: 4.2, expectedRebateUsdc: 1.85 },
+  adverseSlipBp: { last: 1.8, max: 4.5, recent3: [1.2, 2.4, 1.8] },
+  prepMs: { last: 12.5, p50: 10.1, p95: 19.8, lastDecision: 1.2, lastSign: 8.4, lastWal: 2.9 },
+  httpRttMs: { last: 85.2, p50: 78.4, p95: 142.6 },
+  unrealizedUsd: 3.45,
+  periodCashUsdc: -18.2,
+  topGateBlocks: [{ reason: 'baRt_guard', count: 19 }, { reason: 'depth_below_min', count: 7 }],
+  walBytes: 0,
+};
+
+const makeShadowLedger = (name, delayMs, mtmWithRebateUsd) => ({
+  name, feeBps: 0.864, delayMs, equityUsd: 2000,
+  entries: 12, naturalCloses: 10, forcedCloses: 1, legAborts: 1,
+  openLayers: 2, inventoryUsd: 600, turnoverUsd: 14_400,
+  grossUsd: 18.5, feesUsd: 1.24, fundingUsd: 0.42, cashNetUsd: 17.68,
+  expectedRebateUsd: 0.72, selfRebateUsd: 0.56, referralRebateUsd: 0.16,
+  netWithRebateUsd: 18.4, unrealizedUsd: 1.15,
+  mtmNoRebateUsd: mtmWithRebateUsd - 0.72, mtmWithRebateUsd, maxDrawdownWithRebateUsd: 4.2,
+});
+
+const r23Shadow = {
+  schema: 1, policy: 'carry-v2', algoVersion: 'carry-v3.5',
+  at: now - 1_000, startedAt: now - 86_400_000, restarts: 1, gapMs: 1200, ticks: 84_210,
+  contextAt: now - 5_000, minsToSettle: 18.5,
+  conservative: makeShadowLedger('conservative', 150, 19.55),
+  ideal: makeShadowLedger('ideal', 0, 24.8),
+  symbols: allLadderSymbols.map((symbol, i) => ({
+    symbol, warmed: i < 9, samples: 1200 + i * 10, sourceAt: i === 10 ? null : now - 800,
+    book: i === 10 ? null : i % 2 === 0 ? 'l2' : 'l2Book',
+    basisBp: i === 10 ? null : 4.25 - i * 0.4, fairBasisBp: i === 10 ? null : 1.1,
+    sigmaBp: 5.5 + i * 0.2, carryBuyBph: 0.35 - i * 0.05, settleCushionBp: 0.6,
+    holdingForFunding: false, aIsolated: i === 10 ? null : true, bIsolated: i === 10 ? null : false,
+    side: i === 0 ? 'sellXyz' : i === 1 ? 'buyXyz' : null,
+    layers: i < 2 ? 1 : 0, inventoryUsd: i < 2 ? 300 : 0, holdHours: i < 2 ? 1.25 : 0,
+    entries: i < 4 ? 3 : 0, naturalCloses: i < 4 ? 2 : 0, legAborts: i === 0 ? 1 : 0,
+    cashNetUsd: i === 0 ? 6.4 : i === 1 ? -1.2 : 0, expectedRebateUsd: i < 4 ? 0.18 : 0,
+    netWithRebateUsd: i === 0 ? 6.58 : i === 1 ? -1.02 : 0, mtmWithRebateUsd: i === 0 ? 7.15 : i === 1 ? -0.45 : 0,
+  })),
+};
+
+for (const size of [viewport, mobile]) test('研究室 r23 指标、落盘健康、安全平仓/升级冻结与影子模拟面板 ' + size.width, async t => {
+  let view = {
+    now, state: 'ok', snapshot,
+    ladder: ladderView(carryV2Ladder, now),
+    ladderMetrics: ladderMetricsView(r23Metrics, now),
+    shadow: shadowView(r23Shadow, now),
+  };
+  const site = await serve(t, () => ({ views: { xyzLab: async () => view } }));
+  const page = await openPage(t, browser, site, size);
+  await page.goto(site.origin + '/#/xyz-lab');
+  const panel = page.locator('[data-xyz-lab]');
+  const ladder = panel.getByRole('region', { name: '实盘执行器' });
+  const shadowRegion = panel.getByRole('region', { name: '影子策略对照' });
+  const refresh = panel.getByRole('button', { name: '刷新', exact: true });
+
+  // 1) r23 carry-v3.5 全量指标、去重死字段与影子模拟 11 标的表
+  await ladder.getByText('carry-v3.5 · r23', { exact: true }).waitFor();
+  await ladder.getByText('落盘正常 · 42 条', { exact: true }).waitFor();
+  await ladder.getByText(/未实现 MTM：.*3\.45 USDC/).waitFor();
+  await ladder.getByText(/初始基准（随持仓衰减）/).waitFor();
+  await ladder.getByText(/当期止损净现金：.*-18\.20/).waitFor();
+  await ladder.getByText(/本次执行：成交 6 · 零成交 2 · 部分 1 · 追平 1/).waitFor();
+  await ladder.getByText(/逆向滑点：1\.8 \/ 最大 4\.5 \/ 近 3 笔均 1\.8 bp/).waitFor();
+  await ladder.getByText(/准备耗时 P50 10\.1 \/ P95 19\.8 ms（决策 1\.2 · 签名 8\.4 · WAL 2\.9）/).waitFor();
+  await ladder.getByText(/交易所往返 P50 78\.4 \/ P95 142\.6 ms/).waitFor();
+  await ladder.getByText(/事件账本 42 条 · 24\.5 KiB/).waitFor();
+  await ladder.getByText(/近 5 分钟主要门控拦截：往返点差过宽 19 · 顶档深度不足 7/).waitFor();
+  await ladder.getByText(/交易所拒单：IOC 未成撤销 2 · 预言机偏离拒单 1/).waitFor();
+  assert.equal(await ladder.getByText(/资费垫|收息暂留/).count(), 0, 'carry-v3.5 隐藏失效的 carry-v2 资费垫/收息暂留字段');
+  assert.equal(await ladder.getByText(/准备耗时 13\.4/).count(), 0, '接入 /v1/metrics 后不重复展示 rolling.prepMs');
+
+  await shadowRegion.getByText('模拟 · 非实盘', { exact: true }).waitFor();
+  await shadowRegion.getByText(/保守 0\.864 bp \/ 150 ms 对照理想 0\.864 bp \/ 0 ms（不代表实盘成交与收益）/).waitFor();
+  const shadowTable = shadowRegion.getByRole('table', { name: '按标的统计影子模拟' });
+  assert.equal(await shadowTable.locator('tbody tr').count(), 11);
+  assert.equal(await ladder.getByRole('button').count(), 0, '实盘面板纯只读');
+  assert.equal(await shadowRegion.getByRole('button').count(), 0, '影子面板纯只读');
+  assert.equal(await panel.locator('[style]').count(), 0, '零内联样式');
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+
+  // 2) 落盘丢弃 + WAL 待提交告警
+  view = {
+    ...view,
+    ladderMetrics: ladderMetricsView({
+      ...r23Metrics,
+      events: { ...r23Metrics.events, dropped: 3 },
+      walBytes: 256,
+    }, now),
+  };
+  await refresh.click();
+  await ladder.getByText('落盘丢弃 3 条', { exact: true }).waitFor();
+  await ladder.getByText('WAL 待提交 256 B', { exact: true }).waitFor();
+  await ladder.getByText(/事件账本出现 3 条落盘丢弃.*当前 intent\.wal 有 256 B 待提交/).waitFor();
+
+  // 3) 预热态 bands === null 时 carry-v3.5 正确按 3 档展示而非 5 档
+  view = {
+    ...view,
+    ladder: ladderView({
+      ...carryV2Ladder,
+      state: 'waiting', reason: 'warming', side: null, layers: 0, bands: null, xyzQty: 0, ioQty: 0,
+    }, now),
+    ladderMetrics: ladderMetricsView(r23Metrics, now),
+  };
+  await refresh.click();
+  await ladder.getByText('空仓 · 0 / 3 档', { exact: true }).waitFor();
+  assert.equal(await ladder.getByText(/0 \/ 5 档/).count(), 0);
+
+  // 4) flatten 模式：持仓 / 未知 / 0 层残留净数量均不得误报已归零；仅 flatVerified 时标安全平仓已归零
+  view = {
+    ...view,
+    ladder: ladderView({ ...carryV2Ladder, state: 'halted', reason: 'paused', layers: 2 }, now),
+    ladderMetrics: ladderMetricsView({ ...r23Metrics, modeFlags: { paused: true, flatten: true, upgrading: false } }, now),
+  };
+  await refresh.click();
+  await ladder.getByText('安全平仓中', { exact: true }).waitFor();
+  await ladder.getByText(/管理员安全平仓开关已开启/).waitFor();
+  assert.equal(await ladder.getByText(/手动停新/).count(), 0);
+
+  // layers/qty 未知时标「安全平仓（待核实）」，绝不误报已归零
+  view = {
+    ...view,
+    ladder: ladderView({ ...carryV2Ladder, state: 'halted', reason: 'paused', side: null, layers: null, xyzQty: null, ioQty: null }, now),
+    ladderMetrics: ladderMetricsView({ ...r23Metrics, modeFlags: { paused: true, flatten: true, upgrading: false } }, now),
+  };
+  await refresh.click();
+  await ladder.getByText('安全平仓（待核实）', { exact: true }).waitFor();
+  assert.equal(await ladder.getByText('安全平仓已归零', { exact: true }).count(), 0);
+
+  // layers === 0 但仍存在净仓残留（xyzQty/ioQty 非零）时继续标「安全平仓中」，绝不误报已归零
+  view = {
+    ...view,
+    ladder: ladderView({ ...carryV2Ladder, state: 'halted', reason: 'paused', side: 'sellXyz', layers: 0, xyzQty: -0.5, ioQty: 0.5 }, now),
+    ladderMetrics: ladderMetricsView({ ...r23Metrics, modeFlags: { paused: true, flatten: true, upgrading: false } }, now),
+  };
+  await refresh.click();
+  await ladder.getByText('安全平仓中', { exact: true }).waitFor();
+  assert.equal(await ladder.getByText('安全平仓已归零', { exact: true }).count(), 0);
+
+  // 严格归零（flatVerified）后才标「安全平仓已归零」
+  view = {
+    ...view,
+    ladder: ladderView({ ...carryV2Ladder, state: 'halted', reason: 'paused', side: null, layers: 0, xyzQty: 0, ioQty: 0 }, now),
+    ladderMetrics: ladderMetricsView({ ...r23Metrics, modeFlags: { paused: true, flatten: true, upgrading: false } }, now),
+  };
+  await refresh.click();
+  await ladder.getByText('安全平仓已归零', { exact: true }).waitFor();
+
+  view = {
+    ...view,
+    ladder: ladderView({ ...carryV2Ladder, state: 'halted', reason: 'paused' }, now),
+    ladderMetrics: ladderMetricsView({ ...r23Metrics, modeFlags: { paused: true, flatten: false, upgrading: true } }, now),
+  };
+  await refresh.click();
+  await ladder.getByText('升级核账中（只读冻结）', { exact: true }).waitFor();
+  await ladder.getByText(/自动升级只读核账中/).waitFor();
+
+  // upgrading 模式不掩盖 authorization 排查指引
+  view = {
+    ...view,
+    ladder: ladderView({ ...carryV2Ladder, state: 'waiting', reason: 'authorization' }, now),
+    ladderMetrics: ladderMetricsView({ ...r23Metrics, modeFlags: { paused: true, flatten: false, upgrading: true } }, now),
+  };
+  await refresh.click();
+  await ladder.getByText('升级核账中（只读冻结）', { exact: true }).waitFor();
+  await ladder.getByText(/排查指引（authorization）/).waitFor();
+
+  // 危急态（attention + partial）不得被 upgrading/flatten 掩盖
+  view = {
+    ...view,
+    ladder: ladderView({ ...carryV2Ladder, state: 'attention', reason: 'partial' }, now),
+    ladderMetrics: ladderMetricsView({ ...r23Metrics, modeFlags: { paused: true, flatten: true, upgrading: true } }, now),
+  };
+  await refresh.click();
+  await ladder.getByText('需核查 · 部分成交或持仓异常', { exact: true }).waitFor();
+  assert.equal(await ladder.getByText('升级核账中（只读冻结）', { exact: true }).count(), 0);
+
+  // 4.5) 原型键名（如 toString）安全回退原字符串，不得命中 Object.prototype
+  view = {
+    ...view,
+    ladder: ladderView(carryV2Ladder, now),
+    ladderMetrics: ladderMetricsView({ ...r23Metrics, topGateBlocks: [{ reason: 'toString', count: 4 }] }, now),
+  };
+  await refresh.click();
+  await ladder.getByText(/近 5 分钟主要门控拦截：toString 4/).waitFor();
+  assert.equal(await ladder.getByText(/native code|function/).count(), 0);
+
+  // 4.6) /v1/ladder 故障保留旧快照或 /v1/metrics 自身过期（>5s）时，不得将新旧快照混显
+  view = {
+    ...view,
+    ladder: { state: 'error', snapshot: null },
+    ladderMetrics: ladderMetricsView(r23Metrics, now),
+  };
+  await refresh.click();
+  await ladder.getByText(/执行器回报异常，保留上次快照/).waitFor();
+  assert.equal(await ladder.getByText(/未实现 MTM：/).count(), 0);
+  assert.equal(await ladder.getByText(/本次执行：成交/).count(), 0);
+
+  const metricsStaleNow = now + 6_000;
+  view = {
+    now: metricsStaleNow, state: 'ok',
+    snapshot: { ...snapshot, stream: { ...snapshot.stream, from: metricsStaleNow - 15_000, to: metricsStaleNow } },
+    ladder: ladderView({ ...carryV2Ladder, at: metricsStaleNow - 300, rolling: { ...carryV2Ladder.rolling, sourceAt: metricsStaleNow - 200 } }, metricsStaleNow),
+    ladderMetrics: ladderMetricsView(r23Metrics, metricsStaleNow),
+    shadow: shadowView({ ...r23Shadow, at: metricsStaleNow - 200, symbols: r23Shadow.symbols.map(s => ({ ...s, sourceAt: s.sourceAt ? metricsStaleNow - 200 : null })) }, metricsStaleNow),
+  };
+  await refresh.click();
+  await ladder.getByText('carry-v2 自适应', { exact: true }).waitFor();
+  assert.equal(await ladder.getByText(/未实现 MTM：/).count(), 0);
+  assert.equal(await ladder.getByText(/本次执行：成交/).count(), 0);
+
+  // 5) circuit / liqguard / loss 排查指引与新 circuit 文案
+  for (const [state, reason, needle] of [
+    ['watching', 'circuit', /排查指引（circuit）/],
+    ['watching', 'liqguard', /排查指引（liqguard）/],
+    ['halted', 'loss', /排查指引（loss）/],
+  ]) {
+    view = {
+      now, state: 'ok', snapshot,
+      ladder: ladderView({ ...carryV2Ladder, state, reason }, now),
+      ladderMetrics: ladderMetricsView(r23Metrics, now),
+      shadow: shadowView(r23Shadow, now),
+    };
+    await refresh.click();
+    await ladder.getByText(needle).waitFor();
+    if (reason === 'circuit') {
+      await ladder.getByText('等待开仓 · 单腿/预言机/逆向滑点熔断冷却', { exact: true }).waitFor();
+    }
+  }
+
+  // 6) 影子模拟 45 秒过期三重核验：HTTP 回报新鲜但盘口 sourceAt 停更 / 无盘口帧超 45s / 回报本身超 45s
+  const later = now + 46_000;
+  const freshBase = {
+    now: later, state: 'ok', snapshot: { ...snapshot, stream: { ...snapshot.stream, from: later - 15_000, to: later } },
+    ladder: ladderView({ ...carryV2Ladder, at: later - 300, rolling: { ...carryV2Ladder.rolling, sourceAt: later - 200 } }, later),
+    ladderMetrics: ladderMetricsView({ ...r23Metrics, at: later - 300 }, later),
+  };
+  // 6a) shadow.at 仅 200ms 前（模拟 compactView(Date.now())），但 symbols[].sourceAt 已超过 45 秒未更新
+  view = { ...freshBase, shadow: shadowView({ ...r23Shadow, at: later - 200 }, later) };
+  await refresh.click();
+  await shadowRegion.getByText(/影子模拟盘口源超过 45 秒未更新/).waitFor();
+  // 6b) shadow.at 新鲜但全部 symbols[].sourceAt === null 且启动超 45 秒
+  view = {
+    ...freshBase,
+    shadow: shadowView({
+      ...r23Shadow, at: later - 200,
+      symbols: r23Shadow.symbols.map(s => ({ ...s, sourceAt: null, book: null, basisBp: null, fairBasisBp: null })),
+    }, later),
+  };
+  await refresh.click();
+  await shadowRegion.getByText(/影子模拟启动已超过 45 秒且尚未收到双腿盘口帧/).waitFor();
+  // 6c) shadow.at 本身超过 45 秒未更新
+  view = { ...freshBase, shadow: shadowView(r23Shadow, later) };
+  await refresh.click();
+  await shadowRegion.getByText(/影子模拟回报超过 45 秒未更新/).waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+
+  // 7) 401 会话失效清空实盘、指标与影子模拟面板
+  view = { now: later + 2_000, state: 'offline', snapshot: null, ladder: { state: 'offline', snapshot: null }, ladderMetrics: null, shadow: null };
+  await page.route('**/api/xyz-lab', route => json(route, { message: '替身会话已失效' }, 401), { times: 1 });
+  await refresh.click();
+  await page.getByText(/会话已失效，请刷新页面重新登录/).waitFor();
+  await page.getByRole('button', { name: '重试', exact: true }).click();
+  await ladder.getByText(/127\.0\.0\.1:18745\/v1\/ladder 无响应/).waitFor();
+  assert.equal(await shadowRegion.count(), 0, '401 清空后不得残留旧影子模拟面板');
+  assert.equal(await panel.locator('[style]').count(), 0);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
 });

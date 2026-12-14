@@ -3608,3 +3608,12 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 - **失败与回滚**：告警发送失败的处理不变。回滚到 v0.281.0 即恢复原行为，无库结构与配置变更。
 - **不做**：不改告警内容与节流，不为告警加持久化队列。
 - **测试**：`test/dex-service.test.ts`「实盘告警：别的来源写满 20 条…」，`test/dex-order-bench.test.ts` 原有「测速高危告警落在前 20 条内」继续成立。
+
+## 90. 研究室接入 r23 执行质量指标与 24/7 影子模拟对照（R2，回滚版本 v0.281.1）
+
+- **行为与范围**：保持平台与独立原型机 `xyz-io-lab` 的纯只读边界与 `/api/xyz-lab` 仅登录会话鉴权不变，新增对 r23 两个可选回环只读接口的并发读取、严格白名单校验与 `#/xyz-lab` 展示：
+  1. `127.0.0.1:18745/v1/metrics`（`8 KiB`、`1500ms`、`X-XYZ-Lab: 1`）：精确校验 15 个顶层字段（含 `algoVersion: 'carry-v3.5'`、`modeFlags`、`events`、`session`、`lifetime`、`adverseSlipBp`、`prepMs`、`httpRttMs`、`unrealizedUsd`、`periodCashUsdc`、`topGateBlocks`、`walBytes`），严禁任何未知字段、原型键（`__proto__`/`constructor`/`prototype`）、原始日志、`0x` 地址或凭据。前端在「实盘执行器」面板仅在主快照无 `ownIssue` 且指标未超过 5 秒过期时叠加展示 `carry-v3.5 · rN` 标识、落盘/WAL 健康徽标与告警、`upgrading`/`flatten` 模式识别（不掩盖危急态或排查指引，且 `flatten` 复用 `flatVerified`/`posKnown` 严防未知或残留持仓误报已归零）、未实现 MTM、当期止损净现金、执行质量、滑点、准备/往返耗时拆解、中文门控与拒单统计，并补齐 `circuit`/`liqguard`/`loss` 排查指引、修正 `carry-v3.5` 预热 3 档显示与隐藏失效的 `settleCushionBp`/`holdingForFunding`。
+  2. `127.0.0.1:18744/v1/shadow`（`32 KiB`、`1500ms`、`X-XYZ-Lab: 1`）：1:1 精确校验原型 `compactView` 精简契约（保守 `150ms` / 理想 `0ms` 双账本及 1–11 唯一白名单标的，并校验 `(layers > 0) === (side !== null)`）。前端仅在返回合法快照时渲染纯只读「影子策略对照」面板，显式标注「模拟 · 非实盘」，按盘口源时间 `max(symbols[].sourceAt) ?? startedAt` 与回报时间双重判定 45 秒过期，绝不与实盘账本混淆。
+- **影响面**：仅改动 `src/service/xyz-lab.ts`、`web/src/XyzLabPage.tsx`、`web/src/styles.css`、`test/xyz-lab.test.ts`、`web/browser/xyz-lab.test.mjs`、`docs/frontend.md`、`docs/dexspread.md`。不修改 `xyz-io-lab`、不新增路由或写入接口、不开放只读令牌/MCP、不改动 systemd 单元、配置或 SQLite 库结构。
+- **失败与回滚**：四路并发完全故障隔离。面对 pre-r23 原型对未知路径返回的 `403`（或 `404`）以及端口离线/超时，`/v1/metrics` 与 `/v1/shadow` 静默返回 `null` 且不产生告警日志；仅对 5xx、超限、畸形 JSON 或白名单违例输出节流脱敏路径日志并仅降级对应可选字段，绝不影响 `progress` 或 `ladder`。401 会话失效同步清空全部缓存。回滚直接执行 `sudo bash install.sh --version v0.281.1`。
+- **验证**：`pnpm check`、`pnpm build:web`、`node --test --test-reporter=dot test/xyz-lab.test.ts`、`node --test --test-reporter=dot test/web-css.test.ts`、`node --test web/browser/xyz-lab.test.mjs`（`1280×800` 与 `390×844` 双视口）。

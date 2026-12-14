@@ -1,8 +1,8 @@
 import { useState } from 'react';
 import { Activity, ChevronDown, ClipboardCheck, FlaskConical, RefreshCw, Server, Zap } from 'lucide-react';
 import type {
-  LabLadderReason, LabLadderSnapshot, LabLadderState, LabLadderView, LabResearch, LabRound, LabSnapshot, LabStage,
-  LabStream, LabStudy, PairResult, XyzLabView,
+  LabLadderMetrics, LabLadderReason, LabLadderSnapshot, LabLadderState, LabLadderView, LabResearch, LabRound,
+  LabShadowSnapshot, LabSnapshot, LabStage, LabStream, LabStudy, PairResult, XyzLabView,
 } from '../../src/service/xyz-lab.ts';
 import { Callout, StatePanel, TableEmpty } from './StateViews.tsx';
 import { useCoarseNow, useLiveResource } from './use-live-resource.ts';
@@ -21,7 +21,7 @@ const LADDER_REASONS: Record<LabLadderReason, string> = {
   settlement: '损益待核', limit: '额度或金额受限', unknown: '成交待核', quota: '请求额度不足', paused: '手动停新',
   blocked: '账户或服务检查未通过', loss: '达到现金停开线', partial: '部分成交或持仓异常', uncertain: '回报曾中断',
   external: '其他仓单占用，停止加仓', network: '交易所连接中断', cost: '已触档，预计不足以覆盖手续费',
-  noband: '正价差不足以定档', circuit: '单腿/预言机异常熔断冷却', liqguard: '逐仓强平距离保护',
+  noband: '正价差不足以定档', circuit: '单腿/预言机/逆向滑点熔断冷却', liqguard: '逐仓强平距离保护',
   holding_for_funding: '临近正资费整点暂留收息',
 };
 const LADDER_ACTIONS = { open: '开仓', close: '平仓', reduce: '异常减仓' } as const;
@@ -41,6 +41,10 @@ const LADDER_DIAGNOSTIC_GUIDES: Partial<Record<LabLadderReason, { tone: 'warning
     tone: 'error',
     text: '排查指引（partial）：检测到单腿或部分成交，请立即核实 XYZ / IO 净头寸偏差与残留委托，切勿推定为空仓。',
   },
+  loss: {
+    tone: 'error',
+    text: '排查指引（loss）：当期净现金已触及停开线，实盘已停止开新仓；请核实账本与盈亏后再决定是否开启新止损周期。',
+  },
   authorization: {
     tone: 'warning',
     text: '排查指引（authorization）：钱包或代理授权尚未就绪，请核实 Hyperliquid Agent / API 授权是否已签名或过期。',
@@ -49,7 +53,44 @@ const LADDER_DIAGNOSTIC_GUIDES: Partial<Record<LabLadderReason, { tone: 'warning
     tone: 'warning',
     text: '排查指引（network）：交易所 WS/REST 连接或代理链路中断，请排查本机出口网络与上游节点连通性。',
   },
+  circuit: {
+    tone: 'warning',
+    text: '排查指引（circuit）：单腿折损、预言机拒单或逆向滑点护栏触发熔断冷却，冷却到期前暂停开新仓，已有持仓仍可正常平仓。',
+  },
+  liqguard: {
+    tone: 'warning',
+    text: '排查指引（liqguard）：逐仓强平距离低于安全阈值，暂停开新仓并在触及紧急线时主动减仓。',
+  },
 };
+const GATE_BLOCK_LABELS: Record<string, string> = {
+  invalid: '盘口无效', warming: '模型预热中', refresh_wait: '等待成交后新帧', action_interval: '动作最小间隔',
+  skew_skip: '双腿异步帧跳过', cooldown: '冷却/软止损暂停', circuit: '熔断冷却中', liqguard: '强平距离保护',
+  max_layers: '已达最大层数', baB_guard: 'IO 点差过宽', baRt_guard: '往返点差过宽', spread_spike: '点差瞬时突刺',
+  margin_cap: '保证金达上限', stop_cooldown: '止损后同向冷却', pre_hour_no_open: '整点前静默',
+  neg_carry_no_stack: '负套息禁加层', depth_below_min: '顶档深度不足', slip1k_guard: '1k 滑点超限',
+  walk_guard: '吃单穿档超限', confirm_mid_move: '确认期跳价重置', below_threshold: '未达开仓线',
+  confirming_open: '开仓确认中', confirming_close: '平仓确认中', confirming_stop: '止损确认中',
+  confirming_time_stop: '老化强平确认中', prep_stale: '下单前盘口过期', prep_depth: '下单前深度不足',
+  prep_capacity: '可用额度不足', prep_notional: '名义不足 10 USDC', prep_loss_limit: '止损预检拦截',
+  prep_growth_off: 'Growth 费率未开', prep_ctx_missing: '缺少市场上下文', ensure_cache_expired: '补刷缓存超时',
+  still_fresh_expired: '签名前盘口过期', flat_cooldown: '归零后防串单', budget_quota: '请求配额不足',
+};
+const REJECT_CODE_LABELS: Record<string, string> = {
+  ioc_cancel: 'IOC 未成撤销', oracle: '预言机偏离拒单', min_ntl: '低于最小名义额', margin: '保证金不足',
+  reduce_only: '仅减仓校验失败', tick: '价格步长拒单', oi_cap: '持仓上限受限', max_pos: '仓位上限受限',
+  rate_limit: '交易所限频', other: '其他拒单',
+};
+const gateLabel = (reason: string) => Object.hasOwn(GATE_BLOCK_LABELS, reason) ? GATE_BLOCK_LABELS[reason]! : reason;
+const rejectLabel = (code: string) => Object.hasOwn(REJECT_CODE_LABELS, code) ? REJECT_CODE_LABELS[code]! : code;
+const msText = (v: number | null) => v === null ? '—' : fixed(v, 1);
+function ageText(ms: number) {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  if (sec < 60) return sec + ' 秒前';
+  const min = Math.floor(sec / 60);
+  if (min < 60) return min + ' 分钟前';
+  return Math.floor(min / 60) + ' 小时前';
+}
+const SHADOW_STALE_MS = 45_000;
 const HOUR = 3_600_000;
 const REFRESH_SECONDS = 2;
 const CHECK_MINUTES = 15;
@@ -308,8 +349,8 @@ function History({ snapshot, old, now }: { snapshot: LabSnapshot; old: boolean; 
   </section>;
 }
 
-function LadderPanel({ ladder, snapshot, now, globalProblem }: {
-  ladder: LabLadderView; snapshot: LabLadderSnapshot | null; now: number; globalProblem: string | null;
+function LadderPanel({ ladder, snapshot, metrics, now, globalProblem }: {
+  ladder: LabLadderView; snapshot: LabLadderSnapshot | null; metrics: LabLadderMetrics | null; now: number; globalProblem: string | null;
 }) {
   const stale = ladder.state === 'stale' || (!!snapshot && now - snapshot.at > LADDER_STALE_MS);
   const ownIssue = ladder.state === 'offline' || ladder.state === 'error' ? LADDER_ISSUES[ladder.state]
@@ -332,16 +373,36 @@ function LadderPanel({ ladder, snapshot, now, globalProblem }: {
     </section>;
   }
 
+  // 18745 主快照处于 ownIssue（滞后/断开/校验失败）或 metrics 自身超过 5 秒时，不将新旧快照混显在同一面板。
+  const effectiveMetrics = ownIssue || (metrics && !globalProblem && now - metrics.at > LADDER_STALE_MS)
+    ? null : metrics;
   const w = snapshot.rolling;
   const isV2 = w?.policy === 'carry-v2';
-  const mode = !w ? '旧版固定加点' : isV2 ? 'carry-v2 自适应' : '动态分位';
+  const isV35 = effectiveMetrics?.algoVersion === 'carry-v3.5';
+  const mode = !w ? '旧版固定加点'
+    : isV35 ? 'carry-v3.5' + (effectiveMetrics?.version != null ? ' · r' + effectiveMetrics.version : '')
+    : isV2 ? 'carry-v2 自适应' : '动态分位';
   const sourceAge = w?.sourceAt != null ? now - w.sourceAt : null;
   const quoteFresh = !degraded && sourceAge !== null && sourceAge >= 0 && sourceAge < LADDER_QUOTE_FRESH_MS
     && w?.sellXyz !== null && w?.buyXyz !== null;
   const waitingReady = snapshot.state === 'waiting' && snapshot.reason === 'ready';
   const watchingStaleQuote = !degraded && !!w && !quoteFresh && snapshot.state === 'watching' && snapshot.reason === 'ready';
   const reasonText = LADDER_REASONS[snapshot.reason];
-  const baseStatus = watchingStaleQuote ? '等待执行器有效报价'
+  const maxLayers = snapshot.bands?.open.length ?? (isV35 ? 3 : isV2 ? 5 : 3);
+  const uncertainReason = LADDER_UNCERTAIN_REASONS.has(snapshot.reason);
+  const posKnown = snapshot.layers !== null && snapshot.xyzQty !== null && snapshot.ioQty !== null
+    && snapshot.state !== 'checking' && snapshot.state !== 'attention' && !uncertainReason;
+  const flatVerified = !degraded && posKnown
+    && snapshot.side === null && snapshot.layers === 0 && snapshot.xyzQty === 0 && snapshot.ioQty === 0;
+  const sideLabel = snapshot.side === 'sellXyz' ? '空 XYZ / 多 IO' : snapshot.side === 'buyXyz' ? '多 XYZ / 空 IO' : null;
+  const criticalStop = snapshot.state === 'attention' || snapshot.reason === 'partial'
+    || snapshot.reason === 'uncertain' || snapshot.reason === 'loss';
+  const upgradingMode = !degraded && !criticalStop && Boolean(effectiveMetrics?.modeFlags.upgrading);
+  const flattenMode = !degraded && !upgradingMode && !criticalStop && Boolean(effectiveMetrics?.modeFlags.flatten)
+    && snapshot.state === 'halted' && snapshot.reason === 'paused';
+  const baseStatus = upgradingMode ? '升级核账中（只读冻结）'
+    : flattenMode ? (flatVerified ? '安全平仓已归零' : posKnown ? '安全平仓中' : '安全平仓（待核实）')
+    : watchingStaleQuote ? '等待执行器有效报价'
     : waitingReady ? (snapshot.bands ? '等待执行器有效报价' : '等待执行器定档')
     : LADDER_STATES[snapshot.state] + (reasonText && reasonText !== LADDER_STATES[snapshot.state] && snapshot.reason !== 'ready'
       ? ' · ' + reasonText : '');
@@ -349,18 +410,12 @@ function LadderPanel({ ladder, snapshot, now, globalProblem }: {
   const diagnosticGuide = !degraded ? LADDER_DIAGNOSTIC_GUIDES[snapshot.reason] : undefined;
   const badgeClass = degraded ? 'xyz-badge xyz-badge-warn'
     : snapshot.state === 'attention' ? 'xyz-badge xyz-badge-danger'
-    : snapshot.state === 'halted' ? 'xyz-badge xyz-badge-warn'
+    : upgradingMode || flattenMode ? 'xyz-badge xyz-badge-warn'
+    : snapshot.state === 'halted' ? (diagnosticGuide?.tone === 'error' ? 'xyz-badge xyz-badge-danger' : 'xyz-badge xyz-badge-warn')
     : diagnosticGuide ? (diagnosticGuide.tone === 'error' ? 'xyz-badge xyz-badge-danger' : 'xyz-badge xyz-badge-warn')
     : !watchingStaleQuote && (snapshot.state === 'holding' || (snapshot.state === 'watching' && snapshot.reason === 'ready'))
       ? 'xyz-badge xyz-badge-ok' : 'xyz-badge';
 
-  const maxLayers = snapshot.bands?.open.length ?? (isV2 ? 5 : 3);
-  const uncertainReason = LADDER_UNCERTAIN_REASONS.has(snapshot.reason);
-  const posKnown = snapshot.layers !== null && snapshot.xyzQty !== null && snapshot.ioQty !== null
-    && snapshot.state !== 'checking' && snapshot.state !== 'attention' && !uncertainReason;
-  const flatVerified = !degraded && posKnown
-    && snapshot.side === null && snapshot.layers === 0 && snapshot.xyzQty === 0 && snapshot.ioQty === 0;
-  const sideLabel = snapshot.side === 'sellXyz' ? '空 XYZ / 多 IO' : snapshot.side === 'buyXyz' ? '多 XYZ / 空 IO' : null;
   const positionHeadline = !posKnown
     ? (snapshot.layers !== null && snapshot.layers > 0
       ? '待核实（回传 ' + (sideLabel ? sideLabel + ' · ' : '') + snapshot.layers + ' / ' + maxLayers + ' 档）'
@@ -387,13 +442,13 @@ function LadderPanel({ ladder, snapshot, now, globalProblem }: {
     if (w.fairBasisBp !== undefined) v2Items.push({ key: 'fairBasisBp', text: '公允基差 ' + (w.fairBasisBp === null ? '—' : fixed(w.fairBasisBp, 2) + ' bp') });
     if (w.sigmaBp !== undefined) v2Items.push({ key: 'sigmaBp', text: '波动 σ ' + (w.sigmaBp === null ? '—' : fixed(w.sigmaBp, 2) + ' bp') });
     if (w.carryBph !== undefined) v2Items.push({ key: 'carryBph', text: '套息 ' + (w.carryBph === null ? '—' : fixed(w.carryBph, 2) + ' bp/h') });
-    if (w.settleCushionBp !== undefined) v2Items.push({ key: 'settleCushionBp', text: '资费垫 ' + (w.settleCushionBp === null ? '—' : fixed(w.settleCushionBp, 2) + ' bp') });
+    if (!isV35 && w.settleCushionBp !== undefined) v2Items.push({ key: 'settleCushionBp', text: '资费垫 ' + (w.settleCushionBp === null ? '—' : fixed(w.settleCushionBp, 2) + ' bp') });
     if (w.minsToSettle !== undefined) v2Items.push({ key: 'minsToSettle', text: '距整点 ' + (w.minsToSettle === null ? '—' : fixed(w.minsToSettle, 1) + ' 分钟') });
-    if (w.holdingForFunding !== undefined) v2Items.push({ key: 'holdingForFunding', text: '收息暂留 ' + (w.holdingForFunding ? '是' : '否') });
+    if (!isV35 && w.holdingForFunding !== undefined) v2Items.push({ key: 'holdingForFunding', text: '收息暂留 ' + (w.holdingForFunding ? '是' : '否') });
     if (w.confirmCount !== undefined) v2Items.push({ key: 'confirmCount', text: '连续确认 ' + count(w.confirmCount) });
     if (w.liqDistPct !== undefined) v2Items.push({ key: 'liqDistPct', text: '逐仓强平距离 ' + (w.liqDistPct === null ? '—' : fixed(w.liqDistPct, 2) + '%') });
     if (w.cbUntil !== undefined && w.cbUntil !== null) v2Items.push({ key: 'cbUntil', text: '熔断冷却至 ' + stamp(w.cbUntil) });
-    if (w.prepMs !== undefined) {
+    if (!effectiveMetrics && w.prepMs !== undefined) {
       v2Items.push({
         key: 'prepMs',
         text: '准备耗时 ' + (w.prepMs === null ? '—'
@@ -402,6 +457,14 @@ function LadderPanel({ ladder, snapshot, now, globalProblem }: {
     }
   }
 
+  const slipAvg3 = effectiveMetrics && effectiveMetrics.adverseSlipBp.recent3.length > 0
+    ? effectiveMetrics.adverseSlipBp.recent3.reduce((sum, x) => sum + x, 0) / effectiveMetrics.adverseSlipBp.recent3.length
+    : null;
+  const slipWarn = !!effectiveMetrics && ((effectiveMetrics.adverseSlipBp.last ?? 0) > 6 || (effectiveMetrics.adverseSlipBp.max ?? 0) > 10 || (slipAvg3 ?? 0) > 6);
+  const rejectEntries = effectiveMetrics ? Object.entries(effectiveMetrics.session.rejectsByCode).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]) : [];
+  const recordingWarn = !degraded && !!effectiveMetrics && (effectiveMetrics.events.dropped > 0 || effectiveMetrics.walBytes > 0);
+  const guideRenderedInline = snapshot.state === 'attention' || (!upgradingMode && !flattenMode && snapshot.state === 'halted');
+
   return <section className="panel xyz-ladder" aria-label="实盘执行器">
     <div className="panel-heading">
       <h2><Zap size={16} aria-hidden />{snapshot.symbol} 实盘执行器
@@ -409,31 +472,43 @@ function LadderPanel({ ladder, snapshot, now, globalProblem }: {
       </h2>
       <div className="xyz-ladder-head-meta">
         <span className={badgeClass} role="status">{statusLabel}</span>
+        {!degraded && effectiveMetrics && (effectiveMetrics.events.dropped > 0
+          ? <span className="xyz-badge xyz-badge-warn">落盘丢弃 {count(effectiveMetrics.events.dropped)} 条</span>
+          : <span className={effectiveMetrics.events.seq > 0 ? 'xyz-badge xyz-badge-ok' : 'xyz-badge'}>落盘正常 · {count(effectiveMetrics.events.seq)} 条</span>)}
+        {!degraded && effectiveMetrics && effectiveMetrics.walBytes > 0 && <span className="xyz-badge xyz-badge-warn">WAL 待提交 {count(effectiveMetrics.walBytes)} B</span>}
         <span className="status-line">回报 {stamp(snapshot.at)}</span>
       </div>
     </div>
     {!globalProblem && ownIssue && <Callout tone="warning">{ownIssue}，保留上次快照（截止 {stamp(snapshot.at)}），当前仓位和盈亏未知。</Callout>}
     {!degraded && snapshot.state === 'attention' && <Callout tone="error">实盘执行器需要人工核查（{reasonText}），请勿推定为空仓。{diagnosticGuide ? ' ' + diagnosticGuide.text : ''}</Callout>}
-    {!degraded && snapshot.state === 'halted' && <Callout tone={diagnosticGuide?.tone === 'error' ? 'error' : 'warning'}>实盘执行器已停新（{reasonText}），保留减仓与核账能力。{diagnosticGuide ? ' ' + diagnosticGuide.text : ''}</Callout>}
-    {!degraded && snapshot.state !== 'attention' && snapshot.state !== 'halted' && diagnosticGuide && <Callout tone={diagnosticGuide.tone}>{diagnosticGuide.text}</Callout>}
+    {!degraded && upgradingMode && <Callout tone="warning">自动升级只读核账中，暂停开平仓与账本写盘，基线校验通过后自动恢复。</Callout>}
+    {!degraded && flattenMode && <Callout tone="warning">管理员安全平仓开关已开启，禁止开新仓并按 LIFO 逐层安全平仓；归零后需手动移除开关恢复。</Callout>}
+    {!degraded && !upgradingMode && !flattenMode && snapshot.state === 'halted' && <Callout tone={diagnosticGuide?.tone === 'error' ? 'error' : 'warning'}>实盘执行器已停新（{reasonText}），保留减仓与核账能力。{diagnosticGuide ? ' ' + diagnosticGuide.text : ''}</Callout>}
+    {!degraded && !guideRenderedInline && diagnosticGuide && <Callout tone={diagnosticGuide.tone}>{diagnosticGuide.text}</Callout>}
+    {recordingWarn && effectiveMetrics && <Callout tone="warning">
+      {effectiveMetrics.events.dropped > 0 ? '事件账本出现 ' + count(effectiveMetrics.events.dropped) + ' 条落盘丢弃（不影响交易与状态账本）。' : ''}
+      {effectiveMetrics.walBytes > 0 ? '当前 intent.wal 有 ' + count(effectiveMetrics.walBytes) + ' B 待提交。' : ''}
+    </Callout>}
     <div className="cs-summary xyz-ladder-grid">
       <div>
         <span>{degraded ? '上次持仓与档数' : '当前持仓与档数'}</span>
         <strong className={!posKnown || degraded ? 'xyz-warn' : undefined}>{positionHeadline}</strong>
         <small>XYZ / IO 净数量：{snapshot.xyzQty === null || snapshot.ioQty === null ? '未知' : fixed(snapshot.xyzQty, 8) + ' / ' + fixed(snapshot.ioQty, 8)}</small>
+        {effectiveMetrics && <small>未实现 MTM：<b className={signedClass(effectiveMetrics.unrealizedUsd)}>{effectiveMetrics.unrealizedUsd === null ? '—' : amount(effectiveMetrics.unrealizedUsd) + ' USDC'}</b></small>}
         <small>最近委托：{snapshot.lastAction && snapshot.lastAt ? LADDER_ACTIONS[snapshot.lastAction] + ' ' + stamp(snapshot.lastAt)
           : snapshot.lastAction ? LADDER_ACTIONS[snapshot.lastAction] : '暂无'}</small>
       </div>
       <div>
         <span>开平仓档位（bp）</span>
         <strong>开 {bandsText(snapshot.bands?.open)}</strong>
-        <small>平 {bandsText(snapshot.bands?.close)} · {sideLabel ? sideLabel + ' · 本轮锁定' : '执行器估计'}</small>
+        <small>平 {bandsText(snapshot.bands?.close)} · {sideLabel ? sideLabel + ' · ' + (isV35 ? '初始基准（随持仓衰减）' : '本轮锁定') : '执行器估计'}</small>
         <small>{quoteSummary}</small>
         {w && w.peakSell !== null && w.peakBuy !== null && <small>此前最高：卖 {spreadText(w.peakSell)} / 买 {spreadText(w.peakBuy)} bp</small>}
       </div>
       <div>
         <span>已实现现金（USDC）</span>
         <strong className={signedClass(snapshot.cashUsdc)}>{snapshot.cashUsdc === null ? '未知' : amount(snapshot.cashUsdc)}</strong>
+        {effectiveMetrics && <small>当期止损净现金：<b className={signedClass(effectiveMetrics.periodCashUsdc)}>{effectiveMetrics.periodCashUsdc === null ? '未知' : amount(effectiveMetrics.periodCashUsdc)}</b></small>}
         <small>手续费：{snapshot.feeUsdc === null ? '未知' : amount(snapshot.feeUsdc)} · 资金费：{snapshot.fundingUsdc === null ? '未知' : amount(snapshot.fundingUsdc)}</small>
         <small>已完成往返：{count(snapshot.cycles)} 次 · 核账 {snapshot.checkedAt ? stamp(snapshot.checkedAt) : '未知'}</small>
       </div>
@@ -448,9 +523,101 @@ function LadderPanel({ ladder, snapshot, now, globalProblem }: {
       <span>本次启动计数{w.since ? '（自 ' + stamp(w.since) + '）' : ''}：触及开档 <b>{count(w.reached)}</b> · 费用不足 <b>{count(w.cost)}</b> · 报价复核未过 <b>{count(w.moved)}</b> · 开仓发单 <b>{count(w.submitted)}</b>（非成交）</span>
       <span>行情源时间 {w.sourceAt ? stamp(w.sourceAt) : '暂无'}</span>
     </div>}
+    {effectiveMetrics && <div className="cs-meta xyz-ladder-telemetry">
+      <span>本次执行：成交 <b>{count(effectiveMetrics.session.fills)}</b> · 零成交 <b>{count(effectiveMetrics.session.zeroMisses)}</b> · 部分 <b>{count(effectiveMetrics.session.partials)}</b> · 追平 <b>{count(effectiveMetrics.session.rescues)}</b></span>
+      <span>逆向滑点：<b className={slipWarn ? 'xyz-warn' : undefined}>{effectiveMetrics.adverseSlipBp.last === null ? '—' : fixed(effectiveMetrics.adverseSlipBp.last, 2)}</b> / 最大 {effectiveMetrics.adverseSlipBp.max === null ? '—' : fixed(effectiveMetrics.adverseSlipBp.max, 2)}{slipAvg3 !== null ? ' / 近 3 笔均 ' + fixed(slipAvg3, 2) : ''} bp</span>
+      <span>准备耗时 P50 {msText(effectiveMetrics.prepMs.p50)} / P95 {msText(effectiveMetrics.prepMs.p95)} ms（决策 {msText(effectiveMetrics.prepMs.lastDecision)} · 签名 {msText(effectiveMetrics.prepMs.lastSign)} · WAL {msText(effectiveMetrics.prepMs.lastWal)}）</span>
+      <span>交易所往返 P50 {msText(effectiveMetrics.httpRttMs.p50)} / P95 {msText(effectiveMetrics.httpRttMs.p95)} ms</span>
+      <span>事件账本 {count(effectiveMetrics.events.seq)} 条 · {fixed(effectiveMetrics.events.writtenBytes / 1024, 1)} KiB（{effectiveMetrics.events.lastEventAt ? stamp(effectiveMetrics.events.lastEventAt) + ' · ' + ageText(now - effectiveMetrics.events.lastEventAt) : '暂无事件'}）{effectiveMetrics.events.rotated ? ' · 已轮转' : ''}</span>
+    </div>}
+    {effectiveMetrics && (effectiveMetrics.topGateBlocks.length > 0 || rejectEntries.length > 0) && <div className="cs-meta xyz-ladder-telemetry">
+      {effectiveMetrics.topGateBlocks.length > 0 && <span>近 5 分钟主要门控拦截：{effectiveMetrics.topGateBlocks.map(g => gateLabel(g.reason) + ' ' + count(g.count)).join(' · ')}</span>}
+      {rejectEntries.length > 0 && <span>交易所拒单：{rejectEntries.map(([code, n]) => rejectLabel(code) + ' ' + count(n)).join(' · ')}</span>}
+    </div>}
     {v2Items.length > 0 && <div className="cs-meta xyz-ladder-telemetry">
       {v2Items.map(item => <span key={item.key}>{item.text}</span>)}
     </div>}
+  </section>;
+}
+
+function ShadowPanel({ shadow, now, globalProblem }: {
+  shadow: LabShadowSnapshot; now: number; globalProblem: string | null;
+}) {
+  const { conservative: c, ideal: id } = shadow;
+  let latestSourceAt: number | null = null;
+  for (const sym of shadow.symbols) {
+    if (sym.sourceAt !== null && (latestSourceAt === null || sym.sourceAt > latestSourceAt)) {
+      latestSourceAt = sym.sourceAt;
+    }
+  }
+  const responseStale = !globalProblem && now - shadow.at > SHADOW_STALE_MS;
+  const feedStale = !globalProblem && now - (latestSourceAt ?? shadow.startedAt) > SHADOW_STALE_MS;
+  const staleMessage = responseStale
+    ? '影子模拟回报超过 45 秒未更新，下方为上次快照（回报于 ' + stamp(shadow.at) + '）。'
+    : feedStale
+      ? (latestSourceAt !== null
+        ? '影子模拟盘口源超过 45 秒未更新，下方基差与未实现 MTM 来自上次盘口（最新盘口 ' + stamp(latestSourceAt) + '）。'
+        : '影子模拟启动已超过 45 秒且尚未收到双腿盘口帧（启动于 ' + stamp(shadow.startedAt) + '）。')
+      : null;
+  return <section className="panel xyz-shadow" aria-label="影子策略对照">
+    <div className="panel-heading">
+      <h2><Activity size={16} aria-hidden />影子策略 {shadow.algoVersion} · 24/7 实时模拟
+        <span className="xyz-mode">模拟 · 非实盘</span>
+      </h2>
+      <div className="xyz-ladder-head-meta">
+        <span className="status-line">{latestSourceAt !== null ? '盘口 ' + stamp(latestSourceAt) : '尚无盘口帧'}</span>
+      </div>
+    </div>
+    {staleMessage && <Callout tone="warning">{staleMessage}</Callout>}
+    <div className="cs-meta xyz-metrics">
+      <span>保守 {fixed(c.feeBps, 4)} bp / {count(c.delayMs)} ms 对照理想 {fixed(id.feeBps, 4)} bp / {count(id.delayMs)} ms（不代表实盘成交与收益）</span>
+      <span>累计 {count(shadow.ticks)} 帧 · 重启 {count(shadow.restarts)} 次 · 资金费 {shadow.contextAt ? stamp(shadow.contextAt) : '待同步'} · 距整点 {fixed(shadow.minsToSettle, 1)} 分钟</span>
+    </div>
+    <div className="cs-summary xyz-ladder-grid">
+      <div>
+        <span>保守含返佣 MTM（USDC）</span>
+        <strong className={signedClass(c.mtmWithRebateUsd)}>{amount(c.mtmWithRebateUsd)}</strong>
+        <small>纯现金：{amount(c.cashNetUsd)} · 未实现：{amount(c.unrealizedUsd)}</small>
+        <small>已实现含返佣：{amount(c.netWithRebateUsd)}</small>
+      </div>
+      <div>
+        <span>理想含返佣 MTM（USDC）</span>
+        <strong className={signedClass(id.mtmWithRebateUsd)}>{amount(id.mtmWithRebateUsd)}</strong>
+        <small>纯现金：{amount(id.cashNetUsd)} · 未实现：{amount(id.unrealizedUsd)}</small>
+        <small>开 {count(id.entries)} / 自然平 {count(id.naturalCloses)} / 单腿 {count(id.legAborts)}</small>
+      </div>
+      <div>
+        <span>保守预计返还（USDC）</span>
+        <strong>{fixed(c.expectedRebateUsd, 4)}</strong>
+        <small>自返 {fixed(c.selfRebateUsd, 4)} · 推荐 {fixed(c.referralRebateUsd, 4)}（130% IO）</small>
+        <small>开 {count(c.entries)} / 自然平 {count(c.naturalCloses)} / 单腿 {count(c.legAborts)}</small>
+      </div>
+      <div>
+        <span>保守在仓与回撤</span>
+        <strong>{count(c.openLayers)} 层 · {amount(c.inventoryUsd)} USDC</strong>
+        <small>最大回撤（含返佣）：{amount(c.maxDrawdownWithRebateUsd)} USDC</small>
+        <small>资金费：{amount(c.fundingUsd)} · 成交额：{amount(c.turnoverUsd)} USDC</small>
+      </div>
+    </div>
+    <div className="table-wrap" tabIndex={0} role="region" aria-label="影子策略标的明细">
+      <table className="data" aria-label="按标的统计影子模拟">
+        <thead><tr>
+          <th>标的</th><th>基差 / 公允 / σ（bp）</th><th>套息（bp/h）</th><th>持仓</th>
+          <th>开 / 平 / 单腿</th><th>纯现金（USDC）</th><th>含返佣 MTM（USDC）</th>
+        </tr></thead>
+        <tbody>{shadow.symbols.map(s => <tr key={s.symbol}>
+          <td><b>{s.symbol}</b></td>
+          <td className="num">{s.basisBp === null ? '—' : fixed(s.basisBp, 2)} / {s.fairBasisBp === null ? '—' : fixed(s.fairBasisBp, 2)} / {fixed(s.sigmaBp, 2)}</td>
+          <td className="num">{fixed(s.carryBuyBph, 2)}</td>
+          <td className="num">{s.layers > 0
+            ? (s.side === 'sellXyz' ? '空 XYZ ' : s.side === 'buyXyz' ? '多 XYZ ' : '方向未知 ') + s.layers + ' 层 · ' + fixed(s.inventoryUsd, 0)
+            : '空仓'}</td>
+          <td className="num">{count(s.entries)} / {count(s.naturalCloses)} / {count(s.legAborts)}</td>
+          <td className="num"><span className={signedClass(s.cashNetUsd)}>{amount(s.cashNetUsd)}</span></td>
+          <td className="num"><span className={signedClass(s.mtmWithRebateUsd)}>{amount(s.mtmWithRebateUsd)}</span></td>
+        </tr>)}</tbody>
+      </table>
+    </div>
   </section>;
 }
 
@@ -464,6 +631,8 @@ export function XyzLabPage({ onExpired }: { onExpired: () => void }) {
     : data.snapshot ?? (data.state === 'offline' || data.state === 'error' ? retained.snapshot : null);
   const ladderSnapshot = data === null || data.ladder === undefined ? null
     : data.ladder.snapshot ?? (data.ladder.state === 'offline' || data.ladder.state === 'error' || data.ladder.state === 'stale' ? retained.ladder : null);
+  const ladderMetrics = data === null ? null : data.ladderMetrics ?? null;
+  const shadow = data === null ? null : data.shadow ?? null;
   if (snapshot !== retained.snapshot || ladderSnapshot !== retained.ladder) {
     setRetained({ snapshot, ladder: ladderSnapshot });
   }
@@ -472,7 +641,7 @@ export function XyzLabPage({ onExpired }: { onExpired: () => void }) {
   const stale = data?.state === 'stale' || (!!snapshot && now - (stream?.to ?? snapshot.startedAt) > 45_000);
   const globalProblem = status === 'offline' ? '网络离线' : error ? '刷新失败' : null;
   const collectorProblem = globalProblem ?? (data && data.state !== 'stale' ? ISSUES[data.state] : null);
-  const hasAnySnapshot = !!snapshot || !!ladderSnapshot;
+  const hasAnySnapshot = !!snapshot || !!ladderSnapshot || !!shadow;
   return <div className="feature-stack cs-page xyz-page" data-xyz-lab>
     <header className="wb-heading">
       <div><h1>XYZ–IO 迭代</h1><p>只读实盘与研究 · 每 {REFRESH_SECONDS} 秒刷新 · 北京时间</p></div>
@@ -485,10 +654,12 @@ export function XyzLabPage({ onExpired }: { onExpired: () => void }) {
     {globalProblem && (hasAnySnapshot
       ? <Callout tone="warning">{globalProblem}，保留上次快照。{stream ? '采集窗口截止 ' + stamp(stream.to) + '。'
         : snapshot ? '自 ' + stamp(snapshot.startedAt) + ' 启动后尚无完整采集窗口。'
-        : ladderSnapshot ? '执行器回报截止 ' + stamp(ladderSnapshot.at) + '。' : ''}</Callout>
+        : ladderSnapshot ? '执行器回报截止 ' + stamp(ladderSnapshot.at) + '。'
+        : shadow ? '影子模拟更新于 ' + stamp(shadow.at) + '。' : ''}</Callout>
       : <StatePanel kind="error" title={globalProblem} detail="暂时没有可用快照，恢复连接后自动重试。" />)}
     {!data && !globalProblem && <StatePanel kind="loading" title="正在读取迭代进度" />}
-    {data?.ladder && (!globalProblem || hasAnySnapshot) && <LadderPanel ladder={data.ladder} snapshot={ladderSnapshot} now={now} globalProblem={globalProblem} />}
+    {data?.ladder && (!globalProblem || hasAnySnapshot) && <LadderPanel ladder={data.ladder} snapshot={ladderSnapshot} metrics={ladderMetrics} now={now} globalProblem={globalProblem} />}
+    {shadow && (!globalProblem || hasAnySnapshot) && <ShadowPanel shadow={shadow} now={now} globalProblem={globalProblem} />}
     {!globalProblem && collectorProblem && (snapshot
       ? <Callout tone="warning">{collectorProblem}，保留上次快照。{stream ? '采集窗口截止 ' + stamp(stream.to) + '。' : '自 ' + stamp(snapshot.startedAt) + ' 启动后尚无完整采集窗口。'}</Callout>
       : <StatePanel kind="error" title={collectorProblem} detail="暂时没有可用快照，恢复连接后自动重试。" />)}

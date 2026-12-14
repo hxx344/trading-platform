@@ -274,14 +274,28 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await page.locator('.capyt-inline-edit button', { hasText: '保存' }).first().click();
     await page.getByText('已录入 + 现值折算 $49,175.00').waitFor();
 
-    // 建议对冲：默认容错 10 倍出压力表，改倍数与预算即时重算，非法倍数给出提示
+    // 建议对冲：默认 90 天容错 10 倍出压力表与时间 × 价格表，改倍数、预算与容错锚即时重算，非法输入给出提示
     const planPanel = page.getByRole('region', { name: '建议对冲与暴涨容错' });
-    await planPanel.getByRole('heading', { name: /容错 CAP 暴涨 10×/ }).waitFor();
-    await planPanel.locator('tr.capyt-row-highlight', { hasText: '10×' }).waitFor();
+    await planPanel.getByRole('heading', { name: /90 天容错 10×/ }).waitFor();
+    await planPanel.getByRole('table', { name: '币价压力表' }).locator('tr.capyt-row-highlight').waitFor();
+    const planGrid = planPanel.getByRole('table', { name: '时间与价格双维度对冲表' });
+    await planGrid.locator('tr.capyt-row-highlight', { hasText: '现在' }).waitFor();
     await planPanel.getByLabel(/容错倍数/).fill('8');
-    await planPanel.getByRole('heading', { name: /容错 CAP 暴涨 8×/ }).waitFor();
+    await planPanel.getByRole('heading', { name: /90 天容错 8×/ }).waitFor();
     await planPanel.getByLabel(/空单保证金预算/).fill('100');
     await planPanel.getByText('（受保证金预算限制）').waitFor();
+    await planGrid.locator('td.num', { hasText: '%' }).first().waitFor();
+    await planPanel.getByRole('button', { name: '绝对价格上限' }).click();
+    const anchorInput = planPanel.getByLabel(/锚定价 USD/);
+    await anchorInput.waitFor();
+    assert.ok(Number(await anchorInput.inputValue()) > 0, '首次切到绝对上限应以现价填入锚定价');
+    await planPanel.getByText(/价格上限 $/).first().waitFor();
+    await anchorInput.fill('0.000001');
+    await planPanel.getByText(/现价已到或超过价格上限/).waitFor();
+    await anchorInput.fill('');
+    await planPanel.getByText(/绝对上限须填写/).waitFor();
+    await planPanel.getByRole('button', { name: '相对现价' }).click();
+    await planPanel.getByRole('heading', { name: /90 天容错 8×/ }).waitFor();
     await planPanel.getByLabel(/容错倍数/).fill('1');
     await planPanel.getByText(/容错倍数须在/).waitFor();
     await planPanel.getByLabel(/容错倍数/).fill('10');

@@ -11,6 +11,12 @@ export const CAP_YT_MAINTENANCE_MARGIN_RATE = 0.05;
 export const CAP_YT_PUMP_MULTIPLE_DEFAULT = 10;
 export const CAP_YT_PUMP_MULTIPLE_MIN = 1.5;
 export const CAP_YT_PUMP_MULTIPLE_MAX = 50;
+/** 容错倍数的口径窗口：填的倍数指「90 天内涨到几倍」，剩余时间更短时按波动率随时间开方收缩。 */
+export const CAP_YT_TOLERANCE_REF_DAYS = 90;
+/** 收缩后的倍数下限：CAP 有过单日 +33%、7 日 +77%，临近到期也至少按 2 倍扛（填的倍数更小时取填的值）。 */
+export const CAP_YT_TOLERANCE_FLOOR = 2;
+const GRID_DAYS = [60, 30, 14, 7] as const;
+const GRID_PRICE_MULTIPLES = [0.5, 1, 2, 3] as const;
 /** 已扩容或已越过门槛后没有「停在门槛下方」的下限情景，均衡参考量按当前规模预期的一半。 */
 const BALANCED_SHARE_AFTER_EXPANSION = 0.5;
 const STRESS_MULTIPLES = [0.25, 0.5, 1, 2, 3, 5, 8, 10] as const;
@@ -110,16 +116,33 @@ function finiteNonNeg(v: number | null | undefined): v is number {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0;
 }
 
+export type CapYtToleranceAnchor = 'relative' | 'absolute';
+
+export interface CapYtToleranceParams {
+  /** 90 天口径的容错倍数。 */
+  baseMultiple: number;
+  /** relative：永远按现价的若干倍扛；absolute：按「锚定价 × 时间收缩后的倍数」这个固定价格上限扛。 */
+  anchor: CapYtToleranceAnchor;
+  anchorPriceUsd: number | null;
+  marginBudgetUsd: number | null;
+}
+
+export interface CapYtHedgePlanDrafts {
+  multiple: string;
+  budget: string;
+  anchor: CapYtToleranceAnchor;
+  anchorPrice: string;
+}
+
 export function parseHedgePlanDrafts(
-  multipleRaw: string,
-  budgetRaw: string,
-): { ok: true; params: CapYtHedgePlanParams } | { ok: false; error: string } {
-  const mTrim = multipleRaw.trim();
+  drafts: CapYtHedgePlanDrafts,
+): { ok: true; params: CapYtToleranceParams } | { ok: false; error: string } {
+  const mTrim = drafts.multiple.trim();
   const multiple = mTrim ? Number(mTrim) : CAP_YT_PUMP_MULTIPLE_DEFAULT;
   if (!Number.isFinite(multiple) || multiple < CAP_YT_PUMP_MULTIPLE_MIN || multiple > CAP_YT_PUMP_MULTIPLE_MAX) {
     return { ok: false, error: `容错倍数须在 ${CAP_YT_PUMP_MULTIPLE_MIN} 至 ${CAP_YT_PUMP_MULTIPLE_MAX} 之间` };
   }
-  const bTrim = budgetRaw.trim();
+  const bTrim = drafts.budget.trim();
   let marginBudgetUsd: number | null = null;
   if (bTrim) {
     const b = Number(bTrim);
@@ -128,7 +151,104 @@ export function parseHedgePlanDrafts(
     }
     marginBudgetUsd = b;
   }
-  return { ok: true, params: { pumpMultiple: multiple, marginBudgetUsd } };
+  let anchorPriceUsd: number | null = null;
+  if (drafts.anchor === 'absolute') {
+    const p = Number(drafts.anchorPrice.trim());
+    if (!drafts.anchorPrice.trim() || !Number.isFinite(p) || p <= 0 || p > 1e6) {
+      return { ok: false, error: '绝对上限须填写大于 0 的锚定价（USD）' };
+    }
+    anchorPriceUsd = p;
+  }
+  return { ok: true, params: { baseMultiple: multiple, anchor: drafts.anchor === 'absolute' ? 'absolute' : 'relative', anchorPriceUsd, marginBudgetUsd } };
+}
+
+/** 时间维度：容错倍数按剩余天数开方收缩，k(τ) = k0^√(τ / 90)，不低于下限。 */
+export function capYtTimeScaledMultiple(baseMultiple: number, daysLeft: number): number {
+  const floor = Math.min(CAP_YT_TOLERANCE_FLOOR, baseMultiple);
+  if (!Number.isFinite(daysLeft) || daysLeft <= 0) return floor;
+  return Math.max(floor, Math.pow(baseMultiple, Math.sqrt(daysLeft / CAP_YT_TOLERANCE_REF_DAYS)));
+}
+
+export interface CapYtEffectiveTolerance {
+  /** 相对现价需要扛的倍数，建议空单、保证金与压力表都按它算。 */
+  multiple: number;
+  /** 只按时间收缩后的倍数（相对锚时与 multiple 相同）。 */
+  timeMultiple: number;
+  /** 绝对锚的价格上限 = 锚定价 × timeMultiple；相对锚为 null。 */
+  ceilingPriceUsd: number | null;
+  /** 绝对锚下现价已到或超过价格上限，倍数退回下限，需要上调锚定价。 */
+  ceilingExceeded: boolean;
+}
+
+/**
+ * 价格维度：相对锚的倍数与现价无关；绝对锚的倍数 = 价格上限 / 现价，
+ * 币价越接近上限，每枚空单要备的保证金（1.05 × 上限 − 现价）越少，同一预算能开的空单越多。
+ */
+export function capYtEffectiveTolerance(params: CapYtToleranceParams, daysLeft: number, priceUsd: number): CapYtEffectiveTolerance {
+  const timeMultiple = capYtTimeScaledMultiple(params.baseMultiple, daysLeft);
+  if (params.anchor !== 'absolute' || params.anchorPriceUsd === null || !(priceUsd > 0)) {
+    return { multiple: timeMultiple, timeMultiple, ceilingPriceUsd: null, ceilingExceeded: false };
+  }
+  const floor = Math.min(CAP_YT_TOLERANCE_FLOOR, params.baseMultiple);
+  const ceilingPriceUsd = params.anchorPriceUsd * timeMultiple;
+  return {
+    multiple: Math.max(floor, ceilingPriceUsd / priceUsd),
+    timeMultiple,
+    ceilingPriceUsd,
+    ceilingExceeded: ceilingPriceUsd <= priceUsd,
+  };
+}
+
+export interface CapYtHedgeGridCell {
+  priceMultiple: number;
+  toleranceMultiple: number;
+  ceilingExceeded: boolean;
+  marginPerCapUsd: number;
+  /** 把该时点的已累计奖励全额对冲并扛到容错倍数所需的保证金。 */
+  requiredMarginUsd: number;
+  /** 保证金预算能覆盖的已累计对冲比例（0–100）；未填预算时为 null。 */
+  hedgeRatioPct: number | null;
+}
+
+export interface CapYtHedgeGridRow {
+  daysLeft: number;
+  isNow: boolean;
+  accruedCap: number;
+  cells: CapYtHedgeGridCell[];
+}
+
+export interface CapYtHedgeGrid {
+  priceMultiples: number[];
+  rows: CapYtHedgeGridRow[];
+}
+
+/**
+ * 时间 × 价格表：各剩余天数、各价格倍数（相对现价）下，已累计奖励按容错规则能对冲的比例或所需保证金。
+ * 已累计按当前规模的日增速线性外推（不含价格变动带来的稀释），到期时 = 已累计 + 当前规模预期未来奖励。
+ */
+export function buildCapYtHedgeGrid(
+  state: { accruedCap: number; futureCapNow: number; daysLeft: number; capPriceUsd: number },
+  params: CapYtToleranceParams,
+): CapYtHedgeGrid | null {
+  const { accruedCap, futureCapNow, daysLeft, capPriceUsd } = state;
+  if (!(daysLeft > 0) || !(capPriceUsd > 0) || !Number.isFinite(accruedCap) || !Number.isFinite(futureCapNow)) return null;
+  const days = [daysLeft, ...GRID_DAYS.filter(d => d < daysLeft - 0.5)];
+  const rows = days.map((d, index): CapYtHedgeGridRow => {
+    const accrued = accruedCap + futureCapNow * (daysLeft - d) / daysLeft;
+    const cells = GRID_PRICE_MULTIPLES.map((m): CapYtHedgeGridCell => {
+      const price = capPriceUsd * m;
+      const tol = capYtEffectiveTolerance(params, d, price);
+      const marginPerCapUsd = price * (tol.multiple * (1 + CAP_YT_MAINTENANCE_MARGIN_RATE) - 1);
+      const requiredMarginUsd = accrued * marginPerCapUsd;
+      let hedgeRatioPct: number | null = null;
+      if (params.marginBudgetUsd !== null) {
+        hedgeRatioPct = requiredMarginUsd > 0 ? Math.min(100, params.marginBudgetUsd / requiredMarginUsd * 100) : 100;
+      }
+      return { priceMultiple: m, toleranceMultiple: tol.multiple, ceilingExceeded: tol.ceilingExceeded, marginPerCapUsd, requiredMarginUsd, hedgeRatioPct };
+    });
+    return { daysLeft: d, isNow: index === 0, accruedCap: accrued, cells };
+  });
+  return { priceMultiples: [...GRID_PRICE_MULTIPLES], rows };
 }
 
 interface StressPoint {

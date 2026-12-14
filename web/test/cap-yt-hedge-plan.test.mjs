@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  buildCapYtHedgeGrid,
   buildCapYtHedgePlan,
   CAP_YT_PUMP_MULTIPLE_DEFAULT,
+  capYtEffectiveTolerance,
   capYtHedgePlanInputFromSnapshot,
+  capYtTimeScaledMultiple,
   parseHedgePlanDrafts,
 } from '../src/cap-yt-hedge-plan.ts';
 
@@ -120,15 +123,110 @@ test('容错倍数决定压力表行与高亮，输入缺失时不出方案', ()
   assert.equal(buildCapYtHedgePlan(BASE, { pumpMultiple: 1, marginBudgetUsd: null }), null);
 });
 
-test('parseHedgePlanDrafts 校验倍数与预算，空倍数回落默认值', () => {
-  assert.deepEqual(parseHedgePlanDrafts('', ''), { ok: true, params: { pumpMultiple: CAP_YT_PUMP_MULTIPLE_DEFAULT, marginBudgetUsd: null } });
-  assert.deepEqual(parseHedgePlanDrafts(' 8 ', ' 50000 '), { ok: true, params: { pumpMultiple: 8, marginBudgetUsd: 50_000 } });
-  assert.equal(parseHedgePlanDrafts('1', '').ok, false);
-  assert.equal(parseHedgePlanDrafts('abc', '').ok, false);
-  assert.equal(parseHedgePlanDrafts('51', '').ok, false);
-  assert.equal(parseHedgePlanDrafts('10', '0').ok, false);
-  assert.equal(parseHedgePlanDrafts('10', '-5').ok, false);
-  assert.equal(parseHedgePlanDrafts('10', 'x').ok, false);
+const D = { multiple: '', budget: '', anchor: 'relative', anchorPrice: '' };
+
+test('parseHedgePlanDrafts 校验倍数、预算与锚定价，空倍数回落默认值', () => {
+  assert.deepEqual(parseHedgePlanDrafts(D), { ok: true, params: { baseMultiple: CAP_YT_PUMP_MULTIPLE_DEFAULT, anchor: 'relative', anchorPriceUsd: null, marginBudgetUsd: null } });
+  assert.deepEqual(parseHedgePlanDrafts({ ...D, multiple: ' 8 ', budget: ' 50000 ' }), { ok: true, params: { baseMultiple: 8, anchor: 'relative', anchorPriceUsd: null, marginBudgetUsd: 50_000 } });
+  assert.equal(parseHedgePlanDrafts({ ...D, multiple: '1' }).ok, false);
+  assert.equal(parseHedgePlanDrafts({ ...D, multiple: 'abc' }).ok, false);
+  assert.equal(parseHedgePlanDrafts({ ...D, multiple: '51' }).ok, false);
+  assert.equal(parseHedgePlanDrafts({ ...D, budget: '0' }).ok, false);
+  assert.equal(parseHedgePlanDrafts({ ...D, budget: '-5' }).ok, false);
+  assert.equal(parseHedgePlanDrafts({ ...D, budget: 'x' }).ok, false);
+  // 相对锚忽略残留的锚定价；绝对锚必须有合法锚定价
+  assert.equal(parseHedgePlanDrafts({ ...D, anchorPrice: 'junk' }).ok, true);
+  assert.deepEqual(parseHedgePlanDrafts({ ...D, anchor: 'absolute', anchorPrice: ' 0.127 ' }).params, { baseMultiple: 10, anchor: 'absolute', anchorPriceUsd: 0.127, marginBudgetUsd: null });
+  assert.equal(parseHedgePlanDrafts({ ...D, anchor: 'absolute' }).ok, false);
+  assert.equal(parseHedgePlanDrafts({ ...D, anchor: 'absolute', anchorPrice: '0' }).ok, false);
+  assert.equal(parseHedgePlanDrafts({ ...D, anchor: 'absolute', anchorPrice: 'x' }).ok, false);
+  assert.equal(parseHedgePlanDrafts({ ...D, anchor: 'bogus' }).params.anchor, 'relative');
+});
+
+test('时间维度：容错倍数按剩余天数开方收缩，90 天等于所填倍数，不低于下限', () => {
+  near(capYtTimeScaledMultiple(10, 90), 10, 1e-12, '90 天');
+  near(capYtTimeScaledMultiple(10, 22.5), Math.sqrt(10), 1e-12, '22.5 天');
+  near(capYtTimeScaledMultiple(10, 30), Math.pow(10, Math.sqrt(1 / 3)), 1e-12, '30 天');
+  assert.ok(capYtTimeScaledMultiple(10, 111) > 10);
+  near(capYtTimeScaledMultiple(10, 7), 2, 0, '7 天 10^0.279≈1.9 取下限 2');
+  near(capYtTimeScaledMultiple(10, 0), 2, 0, '到期取下限');
+  near(capYtTimeScaledMultiple(10, -3), 2, 0, '过期取下限');
+  near(capYtTimeScaledMultiple(10, Number.NaN), 2, 0, '天数无效取下限');
+  near(capYtTimeScaledMultiple(1.5, 1), 1.5, 0, '所填倍数小于 2 时下限取所填值');
+  assert.ok(capYtTimeScaledMultiple(10, 60) > capYtTimeScaledMultiple(10, 30));
+});
+
+test('价格维度：相对锚不随币价变，绝对锚的倍数 = 上限 / 现价，到顶后退回下限并标记', () => {
+  const rel = { baseMultiple: 10, anchor: 'relative', anchorPriceUsd: null, marginBudgetUsd: null };
+  const abs = { baseMultiple: 10, anchor: 'absolute', anchorPriceUsd: 0.1, marginBudgetUsd: null };
+  for (const price of [0.05, 0.1, 0.3]) {
+    const t = capYtEffectiveTolerance(rel, 90, price);
+    near(t.multiple, 10, 1e-12, '相对锚');
+    assert.equal(t.ceilingPriceUsd, null);
+    assert.equal(t.ceilingExceeded, false);
+  }
+  const at = capYtEffectiveTolerance(abs, 90, 0.1);
+  near(at.ceilingPriceUsd, 1, 1e-12, '上限');
+  near(at.multiple, 10, 1e-12, '现价等于锚定价');
+  near(capYtEffectiveTolerance(abs, 90, 0.25).multiple, 4, 1e-12, '涨 2.5 倍后只需再扛 4 倍');
+  near(capYtEffectiveTolerance(abs, 90, 0.05).multiple, 20, 1e-12, '跌一半后要扛 20 倍');
+  const near1 = capYtEffectiveTolerance(abs, 90, 0.8);
+  near(near1.multiple, 2, 0, '离上限不足 2 倍取下限');
+  assert.equal(near1.ceilingExceeded, false);
+  const over = capYtEffectiveTolerance(abs, 90, 1.2);
+  near(over.multiple, 2, 0, '超上限取下限');
+  assert.equal(over.ceilingExceeded, true);
+  // 时间与价格叠加：22.5 天时上限 = 0.1 × √10
+  near(capYtEffectiveTolerance(abs, 22.5, 0.1).ceilingPriceUsd, 0.1 * Math.sqrt(10), 1e-12, '时间收缩后的上限');
+  // 锚定价缺失或现价无效时按相对锚处理
+  near(capYtEffectiveTolerance({ ...abs, anchorPriceUsd: null }, 90, 0.1).multiple, 10, 1e-12, '缺锚定价');
+  assert.equal(capYtEffectiveTolerance(abs, 90, 0).ceilingPriceUsd, null);
+});
+
+test('时间 × 价格表：已累计线性外推，比例随时间上升，绝对锚下随币价上升、相对锚下随币价下降', () => {
+  const state = { accruedCap: 124_000, futureCapNow: 610_000, daysLeft: 93.6, capPriceUsd: 0.127 };
+  const relP = { baseMultiple: 10, anchor: 'relative', anchorPriceUsd: null, marginBudgetUsd: 30_000 };
+  const absP = { ...relP, anchor: 'absolute', anchorPriceUsd: 0.127 };
+  const rel = buildCapYtHedgeGrid(state, relP);
+  assert.deepEqual(rel.priceMultiples, [0.5, 1, 2, 3]);
+  assert.deepEqual(rel.rows.map(r => r.daysLeft), [93.6, 60, 30, 14, 7]);
+  assert.deepEqual(rel.rows.map(r => r.isNow), [true, false, false, false, false]);
+  near(rel.rows[0].accruedCap, 124_000, 1e-9, '现在的已累计');
+  near(rel.rows[2].accruedCap, 124_000 + 610_000 * (93.6 - 30) / 93.6, 1e-6, '剩 30 天的已累计');
+
+  const cell = (g, d, m) => g.rows.find(r => r.daysLeft === d).cells.find(c => c.priceMultiple === m);
+  const k30 = Math.pow(10, Math.sqrt(30 / 90));
+  const c = cell(rel, 30, 1);
+  near(c.toleranceMultiple, k30, 1e-12, '剩 30 天的倍数');
+  near(c.marginPerCapUsd, 0.127 * (k30 * 1.05 - 1), 1e-12, '每 CAP 保证金');
+  near(c.requiredMarginUsd, rel.rows[2].accruedCap * c.marginPerCapUsd, 1e-6, '全额所需保证金');
+  near(c.hedgeRatioPct, 30_000 / c.requiredMarginUsd * 100, 1e-9, '可对冲比例');
+  assert.ok(cell(rel, 30, 2).hedgeRatioPct < c.hedgeRatioPct, '相对锚：币价越高比例越低');
+  assert.ok(cell(rel, 7, 1).hedgeRatioPct > cell(rel, 30, 1).hedgeRatioPct, '越临近到期比例越高');
+
+  const abs = buildCapYtHedgeGrid(state, absP);
+  near(cell(abs, 30, 1).hedgeRatioPct, c.hedgeRatioPct, 1e-9, '绝对锚在锚定价处与相对锚一致');
+  const k60 = Math.pow(10, Math.sqrt(60 / 90));
+  near(cell(abs, 60, 2).marginPerCapUsd, 1.05 * 0.127 * k60 - 0.254, 1e-12, '每 CAP 保证金 = 1.05 × 上限 − 现价');
+  assert.ok(cell(abs, 60, 2).hedgeRatioPct > cell(abs, 60, 1).hedgeRatioPct, '绝对锚：币价越高比例越高');
+  const a2 = cell(abs, 30, 2);
+  near(a2.toleranceMultiple, 2, 0, '剩 30 天上限约 3.59 倍，2 倍价格处离上限不足 2 倍，取下限');
+  near(a2.marginPerCapUsd, 0.254 * (2 * 1.05 - 1), 1e-12, '下限倍数下的每 CAP 保证金');
+  assert.ok(a2.hedgeRatioPct > cell(abs, 30, 1).hedgeRatioPct);
+  assert.equal(cell(abs, 14, 3).ceilingExceeded, true, '剩 14 天上限约 2.48 倍，3 倍价格已超上限');
+  assert.equal(cell(abs, 30, 3).ceilingExceeded, false);
+
+  const rich = buildCapYtHedgeGrid(state, { ...relP, marginBudgetUsd: 1e9 });
+  assert.ok(rich.rows.every(r => r.cells.every(x => x.hedgeRatioPct === 100)), '比例封顶 100%');
+  const noBudget = buildCapYtHedgeGrid(state, { ...relP, marginBudgetUsd: null });
+  assert.ok(noBudget.rows.every(r => r.cells.every(x => x.hedgeRatioPct === null && x.requiredMarginUsd > 0)));
+  const zero = buildCapYtHedgeGrid({ ...state, accruedCap: 0, futureCapNow: 0 }, relP);
+  assert.equal(zero.rows[0].cells[0].hedgeRatioPct, 100, '无已累计时视为已全额');
+
+  assert.deepEqual(buildCapYtHedgeGrid({ ...state, daysLeft: 20 }, relP).rows.map(r => r.daysLeft), [20, 14, 7]);
+  assert.deepEqual(buildCapYtHedgeGrid({ ...state, daysLeft: 7.2 }, relP).rows.map(r => r.daysLeft), [7.2]);
+  assert.equal(buildCapYtHedgeGrid({ ...state, daysLeft: 0 }, relP), null);
+  assert.equal(buildCapYtHedgeGrid({ ...state, capPriceUsd: 0 }, relP), null);
 });
 
 test('capYtHedgePlanInputFromSnapshot 只取测算所需字段，全网规模换成含本组实时持仓的口径', () => {

@@ -43,6 +43,7 @@ export const TOKEN_REGIME_STATE_PATH = '/api/token-regime/state';
 export const TOKEN_REGIME_DETAIL_PATH = '/api/token-regime/detail';
 export const TOKEN_REGIME_SEARCH_PATH = '/api/token-regime/search';
 export const TOKEN_REGIME_REFRESH_PATH = '/api/token-regime/refresh';
+export const TOKEN_REGIME_SAMPLING_PATH = '/api/token-regime/sampling';
 export const TOKEN_REGIME_WATCHLIST_SAVE_PATH = '/api/token-regime/watchlist/save';
 export const TOKEN_REGIME_WATCHLIST_DELETE_PATH = '/api/token-regime/watchlist/delete';
 export const TOKEN_REGIME_TAGS_SAVE_PATH = '/api/token-regime/tags/save';
@@ -188,7 +189,6 @@ export function parseWatchlistDraft(
       llamaSlug,
       totalSupply,
       notes,
-      enabled: true,
       chains,
     },
   };
@@ -501,7 +501,7 @@ export function buildTokenRegimeOverlayData(
   const oiMax = oiSameValues.length ? Math.max(...oiSameValues) : 1;
 
   const oiVenueKeys = detail.oiVenues.slice(0, 4);
-  const fundingVenueKeys = detail.oiVenues.slice(0, 4);
+  const fundingVenueKeys = [...new Set(src.flatMap(p => Object.keys(p.fundingByVenue)))].slice(0, 4);
 
   const oiAllValues: number[] = [];
   const fundingAllValues: number[] = [0];
@@ -604,6 +604,7 @@ export function buildTokenRegimeOverlayData(
 export function parseTokenRegimeState(raw: unknown): TokenRegimeStateView {
   if (!raw || typeof raw !== 'object') throw new Error('币种阶段研判状态响应无效');
   const obj = raw as Record<string, unknown>;
+  if (typeof obj.samplingEnabled !== 'boolean') throw new Error('币种阶段研判响应缺少采样状态');
   if (!Array.isArray(obj.radar) || !Array.isArray(obj.watchlist)) {
     throw new Error('币种阶段研判响应缺少 radar 或 watchlist');
   }

@@ -27,6 +27,7 @@ import {
   type TokenRegimeStateView,
 } from '../../src/token-regime/types.ts';
 import { api, ApiError } from './api.ts';
+import { RequestIds } from './request-ids.ts';
 import { Callout, StatePanel, TableEmpty } from './StateViews.tsx';
 import { createHoverStore, SvgPlot, type PlotLayer } from './svg-plot.tsx';
 import { TokenRegimeAlertsPanel } from './TokenRegimeAlertsPanel.tsx';
@@ -57,6 +58,7 @@ import {
   TOKEN_REGIME_POLL_MS,
   TOKEN_REGIME_READ_TIMEOUT_MS,
   TOKEN_REGIME_REFRESH_PATH,
+  TOKEN_REGIME_SAMPLING_PATH,
   TOKEN_REGIME_SEARCH_PATH,
   TOKEN_REGIME_STATE_PATH,
   TOKEN_REGIME_TAGS_DELETE_PATH,
@@ -131,6 +133,9 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
 
   // 刷新控制
   const [refreshing, setRefreshing] = useState(false);
+  const [savingSampling, setSavingSampling] = useState(false);
+  const samplingIds = useMemo(() => new RequestIds(), []);
+  const samplingEpoch = useRef(0);
   const [refreshNote, setRefreshNote] = useState<string | null>(null);
   const refreshAbortRef = useRef<AbortController | null>(null);
   useEffect(() => () => refreshAbortRef.current?.abort(), []);
@@ -171,7 +176,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
   }, []);
 
   const handleRefresh = useCallback(async () => {
-    if (refreshing) return;
+    if (!data?.samplingEnabled || refreshing || savingSampling) return;
     refreshAbortRef.current?.abort();
     const ctrl = new AbortController();
     refreshAbortRef.current = ctrl;
@@ -185,11 +190,13 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
       });
       if (ctrl.signal.aborted) return;
       stateRes.commit(res.state);
-      if (!res.refreshed) {
+      if (!res.refreshed && res.cooldownRemainingMs === 0) {
+        setRefreshNote('采样已中断，本轮未完成。');
+      } else if (!res.refreshed) {
         const sec = Math.max(1, Math.ceil(res.cooldownRemainingMs / 1000));
         setRefreshNote(`冷却中，${sec} 秒后可再次手动刷新`);
       } else {
-        setRefreshNote('已刷新最新全市场雷达与四维观察数据');
+        setRefreshNote('已刷新全市场雷达与已启用的观察币');
         if (activeTokenId) void detailRes.refresh();
       }
     } catch (error) {
@@ -203,9 +210,47 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
       if (refreshAbortRef.current === ctrl) refreshAbortRef.current = null;
       setRefreshing(false);
     }
-  }, [refreshing, stateRes, detailRes, activeTokenId, onExpired]);
+  }, [data?.samplingEnabled, refreshing, savingSampling, stateRes, detailRes, activeTokenId, onExpired]);
+
+  const handleSampling = async (enabled: boolean, tokenId?: string) => {
+    if (savingSampling) return;
+    setSavingSampling(true);
+    setRefreshNote(null);
+    refreshAbortRef.current?.abort();
+    searchSeqRef.current++;
+    setSearching(false);
+    samplingEpoch.current++;
+    try {
+      const key = tokenId === undefined ? 'global' : `token:${tokenId}`;
+      const next = await samplingIds.run(key, String(enabled), requestId =>
+        api<TokenRegimeStateView>(TOKEN_REGIME_SAMPLING_PATH, {
+          body: { enabled, tokenId, requestId },
+          timeoutMs: TOKEN_REGIME_WRITE_TIMEOUT_MS,
+        }));
+      stateRes.commit(parseTokenRegimeState(next));
+      if (activeTokenId) void detailRes.refresh();
+      if (enabled) setRefreshNote('已恢复采样，将从下一轮续采。');
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) { onExpired(); return; }
+      setRefreshNote(error instanceof Error ? error.message : '采样设置保存失败');
+      void stateRes.refresh();
+    } finally {
+      samplingEpoch.current++;
+      setSavingSampling(false);
+    }
+  };
+
+  // 切换采样前或切换过程中发出的普通写入可能迟到，不能把旧的开关状态重新发布到页面。
+  const saveState = useCallback(async (path: string, body: unknown) => {
+    const epoch = samplingEpoch.current;
+    const next = await api<TokenRegimeStateView>(path, { body, timeoutMs: TOKEN_REGIME_WRITE_TIMEOUT_MS });
+    if (epoch === samplingEpoch.current && !savingSampling) stateRes.commit(next);
+    else void stateRes.refresh();
+    return next;
+  }, [stateRes, savingSampling]);
 
   const handleSearchCandidates = useCallback(async (qInput?: string) => {
+    if (!data?.samplingEnabled || savingSampling) return;
     const q = (qInput ?? watchDraft.symbol).trim();
     if (!q) {
       setWatchNotice({ tone: 'error', text: '请先输入币种符号再搜索候选合约' });
@@ -230,7 +275,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
     } finally {
       if (seq === searchSeqRef.current) setSearching(false);
     }
-  }, [watchDraft.symbol, onExpired]);
+  }, [data?.samplingEnabled, savingSampling, watchDraft.symbol, onExpired]);
 
   const openQuickAddFromRadar = useCallback((row: RadarRowView) => {
     setWatchDraft({
@@ -255,11 +300,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
     setWatchSaving(true);
     setWatchNotice(null);
     try {
-      const nextState = await api<TokenRegimeStateView>(TOKEN_REGIME_WATCHLIST_SAVE_PATH, {
-        body: parsed.body,
-        timeoutMs: TOKEN_REGIME_WRITE_TIMEOUT_MS,
-      });
-      stateRes.commit(nextState);
+      const nextState = await saveState(TOKEN_REGIME_WATCHLIST_SAVE_PATH, parsed.body);
       const addedSym = String(parsed.body.symbol);
       const found = nextState.watchlist.find(w => w.symbol === addedSym);
       if (found) selectToken(found.id);
@@ -274,16 +315,12 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
     } finally {
       setWatchSaving(false);
     }
-  }, [watchDraft, extraChains, stateRes, selectToken, onExpired]);
+  }, [watchDraft, extraChains, saveState, selectToken, onExpired]);
 
   const handleDeleteWatched = useCallback(async (id: string) => {
     setWatchNotice(null);
     try {
-      const nextState = await api<TokenRegimeStateView>(TOKEN_REGIME_WATCHLIST_DELETE_PATH, {
-        body: { id },
-        timeoutMs: TOKEN_REGIME_WRITE_TIMEOUT_MS,
-      });
-      stateRes.commit(nextState);
+      const nextState = await saveState(TOKEN_REGIME_WATCHLIST_DELETE_PATH, { id });
       if (activeTokenId === id) {
         const nextId = nextState.watchlist[0]?.id ?? null;
         setSelectedId(nextId);
@@ -292,7 +329,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
       if (error instanceof ApiError && error.status === 401) { onExpired(); return; }
       setWatchNotice({ tone: 'error', text: error instanceof Error ? error.message : '移除观察币失败' });
     }
-  }, [activeTokenId, stateRes, onExpired]);
+  }, [activeTokenId, saveState, onExpired]);
 
   const handleSaveTag = useCallback(async (event: React.FormEvent) => {
     event.preventDefault();
@@ -305,11 +342,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
     setTagSaving(true);
     setTagNotice(null);
     try {
-      const nextState = await api<TokenRegimeStateView>(TOKEN_REGIME_TAGS_SAVE_PATH, {
-        body: parsed.body,
-        timeoutMs: TOKEN_REGIME_WRITE_TIMEOUT_MS,
-      });
-      stateRes.commit(nextState);
+      await saveState(TOKEN_REGIME_TAGS_SAVE_PATH, parsed.body);
       void detailRes.refresh();
       setTagDraft(EMPTY_ADDRESS_TAG_DRAFT);
       setTagNotice({ tone: 'info', text: '地址标签已保存并即时重算 CEX 净流入与持仓标注。' });
@@ -319,22 +352,18 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
     } finally {
       setTagSaving(false);
     }
-  }, [activeTokenId, tagDraft, stateRes, detailRes, onExpired]);
+  }, [activeTokenId, tagDraft, saveState, detailRes, onExpired]);
 
   const handleDeleteTag = useCallback(async (chainId: TokenRegimeChainId, address: string, tokenId: string | null) => {
     setTagNotice(null);
     try {
-      const nextState = await api<TokenRegimeStateView>(TOKEN_REGIME_TAGS_DELETE_PATH, {
-        body: { chainId, address, tokenId },
-        timeoutMs: TOKEN_REGIME_WRITE_TIMEOUT_MS,
-      });
-      stateRes.commit(nextState);
+      await saveState(TOKEN_REGIME_TAGS_DELETE_PATH, { chainId, address, tokenId });
       void detailRes.refresh();
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) { onExpired(); return; }
       setTagNotice({ tone: 'error', text: error instanceof Error ? error.message : '删除地址标签失败' });
     }
-  }, [stateRes, detailRes, onExpired]);
+  }, [saveState, detailRes, onExpired]);
 
   const handleSaveUnlock = useCallback(async (event: React.FormEvent) => {
     event.preventDefault();
@@ -347,11 +376,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
     setUnlockSaving(true);
     setUnlockNotice(null);
     try {
-      const nextState = await api<TokenRegimeStateView>(TOKEN_REGIME_UNLOCKS_SAVE_PATH, {
-        body: parsed.body,
-        timeoutMs: TOKEN_REGIME_WRITE_TIMEOUT_MS,
-      });
-      stateRes.commit(nextState);
+      await saveState(TOKEN_REGIME_UNLOCKS_SAVE_PATH, parsed.body);
       void detailRes.refresh();
       setUnlockDraft(EMPTY_UNLOCK_DRAFT);
       setUnlockNotice({ tone: 'info', text: '解锁事件已保存并更新真/假抛压统计。' });
@@ -361,22 +386,18 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
     } finally {
       setUnlockSaving(false);
     }
-  }, [activeTokenId, unlockDraft, stateRes, detailRes, onExpired]);
+  }, [activeTokenId, unlockDraft, saveState, detailRes, onExpired]);
 
   const handleDeleteUnlock = useCallback(async (id: string) => {
     setUnlockNotice(null);
     try {
-      const nextState = await api<TokenRegimeStateView>(TOKEN_REGIME_UNLOCKS_DELETE_PATH, {
-        body: { id },
-        timeoutMs: TOKEN_REGIME_WRITE_TIMEOUT_MS,
-      });
-      stateRes.commit(nextState);
+      await saveState(TOKEN_REGIME_UNLOCKS_DELETE_PATH, { id });
       void detailRes.refresh();
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) { onExpired(); return; }
       setUnlockNotice({ tone: 'error', text: error instanceof Error ? error.message : '删除解锁事件失败' });
     }
-  }, [stateRes, detailRes, onExpired]);
+  }, [saveState, detailRes, onExpired]);
 
   const radarVenues = useMemo(() => {
     if (!data) return [];
@@ -460,6 +481,8 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
   }
 
   const degradedSources = data.sources.filter(s => s.degraded || !s.ok);
+  const awaitingPoll = !data.sources.some(s => s.key === 'bulk_perp');
+  const samplingStatus = !data.samplingEnabled ? '后台采样已暂停' : awaitingPoll ? '等待首轮采样' : null;
 
   return (
     <div className="token-regime-page">
@@ -473,10 +496,10 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
         </div>
         <div className="token-regime-head-actions">
           <details className="token-regime-health-menu">
-            <summary className={`token-regime-pill ${degradedSources.length === 0 ? 'ok' : 'warning'}`}>
-              {degradedSources.length === 0
+            <summary className={`token-regime-pill ${samplingStatus ? 'muted' : degradedSources.length === 0 ? 'ok' : 'warning'}`}>
+              {samplingStatus ?? (degradedSources.length === 0
                 ? '数据源正常'
-                : `部分降级：${degradedSources.map(s => s.label).slice(0, 2).join(' / ')}`}
+                : `部分降级：${degradedSources.map(s => s.label).slice(0, 2).join(' / ')}`)}
             </summary>
             <div className="token-regime-health-pop">
               {data.sources.map(src => (
@@ -485,12 +508,20 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
                   <span className={`token-regime-badge ${src.ok && !src.degraded ? 'ok' : src.ok ? 'warning' : 'danger'}`}>
                     {src.ok && !src.degraded ? '正常' : src.ok ? '降级' : '异常'}
                   </span>
-                  <small>{src.detail}{src.error ? ` · ${src.error}` : ''}</small>
+                  <small>{src.at ? `${fmtDateTime(src.at)} · ` : ''}{src.detail}{src.error ? ` · ${src.error}` : ''}</small>
                 </div>
               ))}
             </div>
           </details>
-          <button type="button" className="button ghost" disabled={refreshing} onClick={handleRefresh}>
+          <button
+            type="button"
+            className="button ghost"
+            disabled={savingSampling || !data.storageAvailable}
+            onClick={() => void handleSampling(!data.samplingEnabled)}
+          >
+            {data.samplingEnabled ? '暂停后台采样' : '恢复后台采样'}
+          </button>
+          <button type="button" className="button ghost" disabled={refreshing || savingSampling || !data.samplingEnabled} onClick={handleRefresh}>
             <RefreshCw size={14} aria-hidden="true" />
             <span>{refreshing ? '刷新中…' : '立即刷新'}</span>
           </button>
@@ -502,7 +533,11 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
           独立存储 <code>token-regime.sqlite</code> 当前处于降级只读态：{data.storageError ?? '打开失败'}；观察池、标签与解锁写操作暂不可用（返回 503）。
         </Callout>
       ) : null}
-      {data.perpSourceMode === 'public_rest_fallback' ? (
+      {!data.samplingEnabled ? (
+        <Callout tone="warning">
+          全市场雷达、观察币采样、外部检索与自动告警已暂停。页面保留历史数据和告警设置，恢复后只续采已启用的币种。
+        </Callout>
+      ) : !awaitingPoll && data.perpSourceMode === 'public_rest_fallback' ? (
         <Callout tone="info">
           平台 11 所实时永续快照暂未启用或已暂停，初筛雷达已自动切入公开批量 REST 兜底模式。
         </Callout>
@@ -519,7 +554,9 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
         <div className="panel token-regime-kpi">
           <span className="token-regime-kpi-label">深度观察池币种</span>
           <strong className="token-regime-kpi-val">{data.kpis.watchedCount} / {data.kpis.watchedLimit}</strong>
-          <span className="token-regime-kpi-sub">四维持续落盘（衍生品/链上/DEX/估值）</span>
+          <span className="token-regime-kpi-sub">
+            {data.samplingEnabled ? `${data.watchlist.filter(t => t.enabled).length} 个币种启用四维采样` : '已暂停四维采样'}
+          </span>
         </div>
         <div className="panel token-regime-kpi">
           <span className="token-regime-kpi-label">高危派发 / 轧空温床</span>
@@ -530,7 +567,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
           <span className="token-regime-kpi-label">近 24h 告警次数</span>
           <strong className="token-regime-kpi-val">{data.kpis.alerts24hCount}</strong>
           <span className="token-regime-kpi-sub">
-            {data.alerts.enabled ? `飞书已开启（${data.alerts.activeRuleCount} 类规则）` : '飞书告警未开启'}
+            {!data.samplingEnabled ? '自动告警已暂停' : data.alerts.enabled ? `飞书已开启（${data.alerts.activeRuleCount} 类规则）` : '飞书告警未开启'}
           </span>
         </div>
       </section>
@@ -703,7 +740,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
               <button
                 type="button"
                 className="button ghost"
-                disabled={searching || !watchDraft.symbol.trim()}
+                disabled={!data.samplingEnabled || savingSampling || searching || !watchDraft.symbol.trim()}
                 onClick={() => void handleSearchCandidates()}
               >
                 <Search size={14} aria-hidden="true" />
@@ -876,6 +913,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
                         <button type="button" className="token-regime-link-btn" onClick={() => selectToken(item.id)}>
                           <strong>{item.symbol}</strong>
                         </button>
+                        {!item.enabled ? <small className="token-regime-cell-sub">单币采样已暂停</small> : null}
                         <div className="token-regime-tag-list">
                           {item.chains.length === 0
                             ? <span className="token-regime-meta">仅衍生品</span>
@@ -909,8 +947,10 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
                           {item.oiSharedVenues.length > 0 ? item.oiSharedVenues.join('+') : '—'}
                         </small>
                       </td>
-                      <td className={`mono ${item.cexNetInflow24hUsd !== null && item.cexNetInflow24hUsd > 0 ? 'token-regime-neg' : 'token-regime-pos'}`}>
-                        {fmtCompactUsd(item.cexNetInflow24hUsd, true)}
+                      <td className={`mono ${item.cexNetInflow24hUsd === null ? '' : item.cexNetInflow24hUsd > 0 ? 'token-regime-neg' : 'token-regime-pos'}`}>
+                        {item.chains.length && !item.flowCoverage.complete24h
+                          ? <span title={item.flowCoverage.detail}>覆盖不足</span>
+                          : fmtCompactUsd(item.cexNetInflow24hUsd, true)}
                       </td>
                       <td className="mono">
                         {item.dexSellShareH1 !== null ? `${(item.dexSellShareH1 * 100).toFixed(1)}%` : '—'}
@@ -924,6 +964,16 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
                         <div className="token-regime-btn-group">
                           <button type="button" className="button ghost" onClick={() => selectToken(item.id)}>
                             复盘详情
+                          </button>
+                          <button
+                            type="button"
+                            className="button ghost"
+                            title="只影响该币四维采样与自动告警，全市场雷达继续运行"
+                            aria-label={`${item.enabled ? '暂停' : '恢复'} ${item.symbol} 采样`}
+                            disabled={!data.samplingEnabled || !data.storageAvailable || savingSampling}
+                            onClick={() => void handleSampling(!item.enabled, item.id)}
+                          >
+                            {item.enabled ? '暂停采样' : '恢复采样'}
                           </button>
                           <button
                             type="button"
@@ -1073,7 +1123,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
                       <div className="token-regime-plot-caption">
                         <span>上层主图 · 价格（USD）+ 阶段背景色带 + 链上大额充所/提币</span>
                         <span className="token-regime-meta">
-                          红▼ 充所 / 绿▲ 提币（已剔除 CEX 内部归集 {detail.onchain.internalRebalanceCount24h} 笔）
+                          红▼ 充所 / 绿▲ 提币（从最近 150 笔中剔除内部归集，图内最多 40 个锚点）
                         </span>
                       </div>
                       <div className="token-regime-chart-box token-regime-chart-lg">
@@ -1285,11 +1335,14 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
                           <th>现价</th>
                           <th>8h 费率</th>
                           <th>年化费率</th>
+                          <th>计费周期 / 来源</th>
+                          <th>费率时间</th>
+                          <th>按币 OI</th>
                         </tr>
                       </thead>
                       <tbody>
                         {detail.perpQuotes.length === 0 ? (
-                          <tr><td colSpan={4}><TableEmpty>暂无实时永续报价</TableEmpty></td></tr>
+                          <tr><td colSpan={7}><TableEmpty>暂无实时永续报价</TableEmpty></td></tr>
                         ) : (
                           detail.perpQuotes.map(q => (
                             <tr key={`${q.exchange}:${q.symbol}`}>
@@ -1297,6 +1350,13 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
                               <td className="mono">{fmtPrice(q.price)}</td>
                               <td className={`mono ${signTone(q.fundingRate8h)}`}>{fmtFunding8h(q.fundingRate8h)}</td>
                               <td className={`mono ${signTone(q.fundingAnnualizedPct)}`}>{fmtSignedPct(q.fundingAnnualizedPct, 1)}</td>
+                              <td>{q.fundingIntervalHours ? `${q.fundingIntervalHours}h` : '未知'} · {q.fundingSource === 'monitor' ? '实时监控' : q.fundingSource ? '公开 REST' : '—'}</td>
+                              <td className="mono">{fmtDateTime(q.fundingAt)}</td>
+                              <td className="mono">
+                                {q.exchange === 'gate' && q.oiContracts != null
+                                  ? q.contractSize == null ? '缺合约乘数' : `${fmtCompactCoins(q.oiCoin)}（${q.oiContracts} 张 × ${q.contractSize}）`
+                                  : fmtCompactCoins(q.oiCoin)}
+                              </td>
                             </tr>
                           ))
                         )}
@@ -1310,9 +1370,22 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
                   <div className="section-head">
                     <h3>b) 链上大户与 CEX 充提（ETH / BSC / Base）</h3>
                     <span className="token-regime-meta">
-                      24h 净充所 {fmtCompactUsd(detail.onchain.cexNetInflow24hUsd, true)} · 已剔除内部归集 {detail.onchain.internalRebalanceCount24h} 笔
+                      1h 净充所 {fmtCompactUsd(detail.onchain.cexNetInflow1hUsd, true)} · 24h 净充所 {fmtCompactUsd(detail.onchain.cexNetInflow24hUsd, true)}
+                      {detail.onchain.internalRebalanceCount24h !== null ? ` · 已剔除内部归集 ${detail.onchain.internalRebalanceCount24h} 笔` : ''}
                     </span>
                   </div>
+                  <p className="token-regime-sub">
+                    {detail.token.flowCoverage.detail}
+                    {detail.token.flowCoverage.through !== null ? ` · 共同区块时间截至 ${fmtDateTime(detail.token.flowCoverage.through)}` : ''}
+                    {detail.token.chains.length > 0 ? ' · 按采集时价格估算 USD，缺价或覆盖不足的窗口留空' : ''}
+                  </p>
+                  {detail.onchain.cursors.map(c => (
+                    <p className="token-regime-meta" key={`${c.chainId}:${c.tokenAddress}`}>
+                      {chainShortName(c.chainId)} · {shortHex(c.tokenAddress)} · {c.endpointLabel || 'RPC'}
+                      {c.lastBlock !== null ? ` · #${c.lastBlock} · ${fmtDateTime(c.coveredTo)}` : ' · 未采集'}
+                      {c.truncated ? ' · 补扫中' : ''}{c.lastError ? ` · ${c.lastError}` : ''}
+                    </p>
+                  ))}
 
                   {detail.onchain.holders.length === 0 ? (
                     <p className="token-regime-meta">未绑定链合约或尚未完成首轮持仓扫描。</p>
@@ -1375,7 +1448,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
                   )}
 
                   <div className="token-regime-subblock">
-                    <strong>近期链上大额转账流</strong>
+                    <strong>所选时段最近 12 笔大额或关键地址转账</strong>
                     <div className="table-wrap">
                       <table className="data">
                         <thead>
@@ -1498,7 +1571,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
                   <div className="section-head">
                     <h3>c) DEX 抛压与池深度（DexScreener）</h3>
                     <span className="token-regime-meta">
-                      {detail.dex ? `采样于 ${fmtDateTime(detail.dex.bucketAt)}` : '暂无 DEX 池快照'}
+                      {detail.dex ? `采样于 ${fmtDateTime(detail.dex.sampledAt)}` : '暂无 DEX 池快照'}
                     </span>
                   </div>
                   {detail.dex ? (
@@ -1538,7 +1611,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
                           <tbody>
                             {detail.dex.pools.map(p => (
                               <tr key={`${p.chainId}:${p.pairAddress}`}>
-                                <td><strong>{p.dexId}</strong> / {p.quoteSymbol}</td>
+                                <td><strong>{p.dexId}</strong> / {p.quoteSymbol} · {shortHex(p.pairAddress)}</td>
                                 <td>{chainShortName(p.chainId)}</td>
                                 <td className="mono">{fmtCompactUsd(p.liquidityUsd)}</td>
                                 <td className="mono">{p.buysH1} / {p.sellsH1}</td>

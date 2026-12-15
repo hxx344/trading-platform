@@ -24,6 +24,7 @@ after(async () => {
 async function startTokenRegimePage(t, size) {
   const clock = Date.UTC(2026, 11, 11, 10, 0, 0);
   const sentTests = [];
+  const samples = { radar: 0, history: 0 };
 
   const site = await serve(t, async h => {
     const store = createTokenRegimeStore({ dir: h.dir, log: () => {} });
@@ -95,11 +96,13 @@ async function startTokenRegimePage(t, size) {
       dir: h.dir,
       store,
       now: () => clock,
+      refreshCooldownMs: 0,
       alertRobotName: '测试飞书机器人',
       alertNotify: () => true,
       alertSendTest: async text => { sentTests.push(text); },
       clients: {
         async fetchBulkPerpMarkets() {
+          samples.radar++;
           return {
             rows: [
               { exchange: 'binance', symbol: 'ONDOUSDT', base: 'ONDO', price: 1.74, change24hPct: -1.4, fundingRate8h: -0.00005, fundingAnnualizedPct: -5.5, oiCoin: 108_000_000, oiUsd: 187_920_000, volume24hUsd: 240_000_000, updatedAt: clock },
@@ -119,6 +122,7 @@ async function startTokenRegimePage(t, size) {
           return new Map([['ONDO', 108_000_000]]);
         },
         async fetchTokenPerpHistory(tokenId) {
+          samples.history++;
           if (tokenId !== 'ondo') return [];
           return [
             { exchange: 'binance', ok: true, bars: bars.filter(b => b.exchange === 'binance'), latestOiCoin: 108_000_000, latestFunding8h: -0.00005, error: null },
@@ -134,6 +138,9 @@ async function startTokenRegimePage(t, size) {
               { chainId: 1, tokenAddress: ONDO_ADDR, txHash: `0x${'bb'.repeat(32)}`, logIndex: 2, blockNumber: 22_000_105, timestamp: clock - 900_000, fromAddress: BN_HOT, toAddress: BN_HOT2, amountTokens: 600_000 },
             ],
             lastBlock: 22_000_110,
+            firstBlock: 21_992_910,
+            firstBlockAt: clock - 86_400_000,
+            lastBlockAt: clock,
             lastBlockHash: `0x${'cc'.repeat(32)}`,
             reorgDetected: false,
             truncated: false,
@@ -157,23 +164,12 @@ async function startTokenRegimePage(t, size) {
         },
         async fetchDexScreenerBatch() {
           const byAddress = new Map();
-          byAddress.set(ONDO_ADDR, {
-            liquidityUsd: 6_200_000,
-            volumeM5: 185_000,
-            volumeH1: 2_450_000,
-            volumeH6: 11_800_000,
-            volumeH24: 38_400_000,
-            buysM5: 18,
-            sellsM5: 36,
-            buysH1: 112,
-            sellsH1: 198,
-            buysH24: 1820,
-            sellsH24: 2650,
-            fdvUsd: 17_400_000_000,
+          byAddress.set(`1:${ONDO_ADDR}`, {
             pools: [{
               dexId: 'uniswap',
               pairAddress: '0x9999999999999999999999999999999999991111',
               chainId: 1,
+              tokenAddress: ONDO_ADDR,
               quoteSymbol: 'WETH',
               priceUsd: 1.74,
               liquidityUsd: 6_200_000,
@@ -250,10 +246,37 @@ async function startTokenRegimePage(t, size) {
   await page.goto(site.origin + '/#/token-regime');
   await page.getByRole('heading', { name: '币种阶段与见顶见底研判' }).waitFor();
   await page.getByRole('heading', { name: '区域三 · ONDO 四维研判与叠图复盘' }).waitFor();
-  return { page, consoleErrors, failedUrls, sentTests };
+  return { page, consoleErrors, failedUrls, sentTests, samples };
 }
 
 describe('token-regime browser', { concurrency: 2 }, () => {
+  test('采样开关：全局暂停与刷新页面保留单币偏好，恢复后先采雷达再启单币', async t => {
+    const { page, samples } = await startTokenRegimePage(t, viewport);
+    const button = name => page.getByRole('button', { name, exact: true });
+    const before = { ...samples };
+    await button('暂停 ONDO 采样').click();
+    await button('恢复 ONDO 采样').waitFor();
+    await button('暂停后台采样').click();
+    await button('恢复后台采样').waitFor();
+    await page.reload();
+    await button('恢复后台采样').waitFor();
+    assert.ok(await button('立即刷新').isDisabled());
+    assert.ok(await button('恢复 ONDO 采样').isDisabled());
+    await page.getByRole('heading', { name: /区域三 · ONDO/ }).waitFor();
+    assert.deepEqual(samples, before);
+
+    await button('恢复后台采样').click();
+    await button('立即刷新').click();
+    await page.getByText('已刷新全市场雷达与已启用的观察币').waitFor();
+    assert.deepEqual(samples, { radar: before.radar + 1, history: before.history });
+    await button('恢复 ONDO 采样').click();
+    await button('暂停 ONDO 采样').waitFor();
+    await button('立即刷新').click();
+    await page.getByText('已刷新全市场雷达与已启用的观察币').waitFor();
+    assert.equal(samples.radar, before.radar + 2);
+    assert.ok(samples.history > before.history);
+  });
+
   test('桌面 1280×800：初筛雷达一键入池、三联同步叠图、打标签、真假解锁区分、飞书告警与零 CSP/溢出', async t => {
     const { page, consoleErrors, failedUrls, sentTests } = await startTokenRegimePage(t, viewport);
 
@@ -265,6 +288,8 @@ describe('token-regime browser', { concurrency: 2 }, () => {
     assert.ok(bodyText.includes('高位派发预警'));
     assert.ok(bodyText.includes('做市商充所'));
     assert.ok(bodyText.includes('CEX 内部归集(已剔除)'));
+    assert.ok(bodyText.includes('1h、24h 均完整'));
+    assert.ok(bodyText.includes('最近 150 笔'));
     assert.ok(bodyText.includes('真外部抛压'));
     assert.ok(bodyText.includes('假内部解锁'));
 

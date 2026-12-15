@@ -104,7 +104,6 @@ export interface TokenRegimeAlertPersistence {
 
 export const TOKEN_REGIME_ALERT_HISTORY_MAX = 200;
 export const TOKEN_REGIME_ALERT_TEST_COOLDOWN_MS = 60_000;
-const MAX_REPORTED_TX_KEYS = 400;
 const META_REPORTED_TX_KEYS = 'meta:reported_inflow_txs';
 
 export const WATCHABLE_ALERT_REGIMES: readonly TokenRegimePhase[] = [
@@ -274,6 +273,7 @@ export interface TokenRegimeAlertEvalInput {
   } | null;
   /** 近期（如 1h 内）链上流水，已通过 classifyTransferFlow 分类。 */
   recentTransfers: readonly OnchainTransferRecord[];
+  flowAsOf?: number | null;
   cexInflow1hNetUsd: number | null;
   /** 同集合按币 OI 快照（供 1h / 4h 骤降校验）。 */
   oiNowByVenue: Readonly<Record<string, number | null | undefined>>;
@@ -341,23 +341,26 @@ export function createTokenRegimeAlertEngine(options: TokenRegimeAlertEngineOpti
 
   let lastTestAt = 0;
 
-  function loadReportedTxKeys(states: Map<string, TokenRegimeAlertRuleState>): Set<string> {
-    const raw = states.get(META_REPORTED_TX_KEYS)?.meta;
-    if (!raw) return new Set();
+  function loadReportedTxKeys(states: Map<string, TokenRegimeAlertRuleState>, at: number): Map<string, number> {
+    const rec = states.get(META_REPORTED_TX_KEYS);
+    const recent = new Map<string, number>();
+    if (!rec?.meta) return recent;
     try {
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? new Set(parsed.filter((s): s is string => typeof s === 'string')) : new Set();
-    } catch {
-      return new Set();
-    }
+      const parsed = JSON.parse(rec.meta);
+      // 覆盖整个 1h 窗口和区块时间容差。兼容旧版仅存键的数组。
+      if (Array.isArray(parsed)) for (const entry of parsed) {
+        const [key, ts] = Array.isArray(entry) ? entry : [entry, rec.updatedAt];
+        if (typeof key === 'string' && typeof ts === 'number' && ts >= at - 65 * 60_000) recent.set(key, ts);
+      }
+    } catch { /* 忽略旧版损坏的去重记录 */ }
+    return recent;
   }
 
-  function saveReportedTxKeys(keys: Set<string>, at: number): void {
-    const trimmed = [...keys].slice(-MAX_REPORTED_TX_KEYS);
+  function saveReportedTxKeys(keys: Map<string, number>, at: number): void {
     store.upsertAlertState({
       ruleKey: META_REPORTED_TX_KEYS,
       lastTriggeredAt: at,
-      meta: JSON.stringify(trimmed),
+      meta: JSON.stringify([...keys]),
       updatedAt: at,
     });
   }
@@ -536,7 +539,7 @@ export function createTokenRegimeAlertEngine(options: TokenRegimeAlertEngineOpti
 
       // 2. 大额充所告警（仅 cex_inflow，已剔除 internal_cex_rebalance，按 chainId:txHash:logIndex 幂等去重）
       if (config.cexInflowSingleMinUsd !== null || config.cexInflow1hNetMinUsd !== null) {
-        const reportedTxs = loadReportedTxKeys(states);
+        const reportedTxs = loadReportedTxKeys(states, at);
         let reportedChanged = false;
 
         if (config.cexInflowSingleMinUsd !== null) {
@@ -545,7 +548,7 @@ export function createTokenRegimeAlertEngine(options: TokenRegimeAlertEngineOpti
             if (tx.usdValue === null || tx.usdValue < config.cexInflowSingleMinUsd) continue;
             const dedupKey = `${tx.chainId}:${tx.txHash.toLowerCase()}:${tx.logIndex}`;
             if (reportedTxs.has(dedupKey)) continue;
-            reportedTxs.add(dedupKey);
+            reportedTxs.set(dedupKey, at);
             reportedChanged = true;
 
             const rolePrefix =
@@ -561,7 +564,7 @@ export function createTokenRegimeAlertEngine(options: TokenRegimeAlertEngineOpti
             const card = buildFeishuCard({
               template: 'red',
               title,
-              subtitle: `${formatFeishuStamp(at)} · 链 ID ${tx.chainId}`,
+              subtitle: `${formatFeishuStamp(tx.timestamp)} · 链 ID ${tx.chainId} · 区块时间`,
               summary: plain,
               elements: [
                 cardColumns([
@@ -589,7 +592,7 @@ export function createTokenRegimeAlertEngine(options: TokenRegimeAlertEngineOpti
             const card = buildFeishuCard({
               template: 'red',
               title,
-              subtitle: `${formatFeishuStamp(at)} · 链上 1h 滚动净充所`,
+              subtitle: `截至 ${formatFeishuStamp(input.flowAsOf ?? at)} · 链上 1h 滚动净充所`,
               summary: plain,
               elements: [
                 cardColumns([

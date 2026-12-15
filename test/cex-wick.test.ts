@@ -1424,6 +1424,73 @@ test('#219 停机首轮撤 maker 尚未确认时不受理强平，确认后同�
   }
 });
 
+test('#219 强平等待深度时急停撤 maker，未受理的请求不影响暂停后的平仓策略，原号可重试', async () => {
+  for (const cancelFirst of [false, true]) {
+    const rig = liveRig();
+    const { engine, gate, dir, signal, state, books } = rig;
+    const depth = testBarrier(), cancel = testBarrier(), cancelStarted = testBarrier();
+    try {
+      const placeIoc = gate.adapter.placeLimit;
+      const { positionId, order } = await liveMaker(rig);
+      const getBook = gate.feed.getBook, readDepth = gate.adapter.depth;
+      const placeMaker = gate.adapter.placeLimit, cancelOrder = gate.adapter.cancelOrder;
+      const sends: string[] = [];
+      gate.adapter.placeLimit = (req, opts) => {
+        sends.push(req.timeInForce ?? 'unset');
+        return (req.timeInForce === 'GTX' ? placeMaker : placeIoc)(req, opts);
+      };
+      gate.feed.getBook = () => null;
+      let waiting = false;
+      gate.adapter.depth = async (...args) => {
+        waiting = true;
+        await depth.wait;
+        return readDepth(...args);
+      };
+      gate.adapter.cancelOrder = async (symbol, id, opts) => {
+        opts.beforeSend();
+        cancelStarted.release();
+        await cancel.wait;
+        return cancelOrder(symbol, id, opts);
+      };
+      const request = { requestId: 'force-awaiting-depth', positionId };
+      const force = engine.forceUnwindPosition(request, 'sess');
+      assert.ok(waiting);
+      const panic = engine.emergencyCancel({ requestId: 'panic-during-force' }, 'sess');
+      await cancelStarted.wait;
+      assert.equal(engine.stateView().status, 'paused');
+      state.at += 100;
+      if (cancelFirst) {
+        cancel.release();
+        await panic;
+      }
+      depth.release();
+      await assert.rejects(force, { code: 'unwind_busy' });
+      assert.equal(engine.store.getCommand(request.requestId), null);
+      cancel.release();
+      await panic;
+      assert.equal(engine.store.getOrder(order.clientOrderId)?.status, 'canceled');
+      gate.feed.getBook = getBook;
+      books();
+      await engine.stepOnce(signal);
+      assert.deepEqual(sends, ['GTX'], '暂停时仍按 maker_first 评估，不继承强平指令');
+      assert.equal(engine.store.getPosition(positionId)?.catchClosedQty, '0');
+      assert.equal(state.sends.length, 1);
+      state.at += 100;
+      const closed = await engine.forceUnwindPosition(request, 'sess');
+      assert.equal(engine.store.getCommand(request.requestId)?.state, 'accepted');
+      assert.deepEqual(sends, ['GTX', 'IOC']);
+      assert.equal(closed.catchClosedQty, '40');
+      assert.equal(closed.binanceClosedQty, '40');
+      assert.equal(state.sends.length, 2);
+    } finally {
+      depth.release();
+      cancel.release();
+      await engine.drain();
+      cleanDir(dir);
+    }
+  }
+});
+
 test('#219 平仓撤单失败转人工，持续部分和重复回报不延长重撤窗口，SQLite 重启后仍按原号收敛', async () => {
   const rig = liveRig();
   const { engine, gate, signal, state, dir, open } = rig;

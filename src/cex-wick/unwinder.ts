@@ -274,6 +274,11 @@ export class WickUnwinder {
     }
   }
 
+  private isCancelingPosition(positionId: string): boolean {
+    for (const id of this.canceling.values()) if (id === positionId) return true;
+    return false;
+  }
+
   async forceUnwind(positionId: string, config: WickConfig, signal: AbortSignal): Promise<WickPositionRecord> {
     const pos = this.store.getPosition(positionId);
     if (!pos) throw new Error('仓位不存在');
@@ -283,7 +288,7 @@ export class WickUnwinder {
       throw new ContractError(409, 'unwind_busy', '正在核对 Binance 双向持仓，暂不能强平');
     }
     if (pos.status === 'hedging') throw new Error('对冲腿仍在执行中，暂不能强平，请等待对冲完成后再试');
-    if (this.inFlightPositions.has(positionId) || [...this.canceling.values()].includes(positionId)) {
+    if (this.inFlightPositions.has(positionId) || this.isCancelingPosition(positionId)) {
       throw new ContractError(409, 'unwind_busy', '原仓位正在评估或撤单，本次强平尚未受理，可用同一请求编号重试');
     }
     await this.evaluatePosition(pos, config, signal, true);
@@ -761,8 +766,8 @@ export class WickUnwinder {
     this.inFlightPositions.add(pos.id);
     try {
       const adapter = this.adapters[pos.venue];
+      const tracked = this.active.get(pos.id)?.makerOrder?.clientOrderId;
       if (pos.mode === 'live') {
-        const tracked = this.active.get(pos.id)?.makerOrder?.clientOrderId;
         for (const original of this.store.listOrdersForPosition(pos.id)) {
           if (original.role !== 'unwind' || original.clientOrderId === tracked || this.hasAccountedTerminal(original.clientOrderId)) continue;
           if (!adapter) {
@@ -785,7 +790,6 @@ export class WickUnwinder {
           }
         }
       } else {
-        const tracked = this.active.get(pos.id)?.makerOrder?.clientOrderId;
         for (const original of this.store.listOrdersForPosition(pos.id)) {
           if (original.role !== 'unwind' || original.clientOrderId === tracked || this.hasAccountedTerminal(original.clientOrderId)) continue;
           const cancelAt = this.now();
@@ -899,6 +903,11 @@ export class WickUnwinder {
 
       const latestPos = this.store.tx(() => {
         const cur = this.store.getPosition(pos.id);
+        // 查单或等待深度期间，急停可能已开始甚至完成撤单。拒绝时不得留下强平标志供下一轮执行。
+        if (forced && (this.isCancelingPosition(pos.id) || tracked !== this.active.get(pos.id)?.makerOrder?.clientOrderId ||
+            cur?.status !== freshPos.status || (pos.mode === 'live' && this.heldLiveSymbols.has(pos.symbol)))) {
+          throw new ContractError(409, 'unwind_busy', '平仓原单或仓位状态已变化，本次强平尚未受理，可用同一请求编号重试');
+        }
         if (!cur || cur.status === 'closed' || cur.status === 'attention' || cur.status === 'hedging') return null;
         if (cur.status === 'hedged') {
           const next: WickPositionRecord = { ...cur, status: 'unwinding', unwindingAt: cur.unwindingAt ?? at, updatedAt: at };

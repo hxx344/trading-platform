@@ -61,6 +61,8 @@ function fixture() {
   const f = {
     now: start, sourceAt: start, gateAvailable: true, multiplier: '0.01',
     binanceHours: 4 as number | null, premiumRequests: 0, lastBar: bucket,
+    premiumRate: '0.0003', noKlines: false,
+    liveOi: {} as { symbol?: string; openInterest?: string; time?: number },
   };
   const clients = createTokenRegimeClients({
     now: () => f.now,
@@ -99,18 +101,182 @@ function fixture() {
       );
       if (path.endsWith('/premiumIndex')) {
         f.premiumRequests++;
-        const premium = { symbol: 'BNUSDT', lastFundingRate: '0.0003', time: f.sourceAt };
+        const premium = { symbol: 'BNUSDT', lastFundingRate: f.premiumRate, time: f.sourceAt };
         return Response.json(url.includes('symbol=') ? premium : [premium]);
       }
       if (path.endsWith('/klines') && url.includes('symbol=BNUSDT')) {
+        if (f.noKlines) return Response.json([]);
         return Response.json([[f.lastBar - 4 * hour, '', '', '', '4'], [f.lastBar, '', '', '', '5']]);
       }
-      if (path.endsWith('/openInterest')) return Response.json({});
+      if (path.endsWith('/openInterest')) return Response.json(f.liveOi);
       return Response.json([]);
     },
   });
   return { f, clients };
 }
+
+function binanceMonitor(at: number): PerpetualQuote {
+  return {
+    exchange: 'binance', symbol: 'BNUSDT', base: 'BN', quoteCurrency: 'USDT', receivedAt: at,
+    sourceTime: at, fundingAt: at, bid: null, ask: null, mark: 5, last: 5, transport: 'ws',
+    fundingRate: 0, fundingIntervalHours: 8, nextFundingAt: null,
+  };
+}
+
+test('Binance 费率来源择新，同刻优先 monitor，雷达、观察池、详情和历史末桶一致', async t => {
+  const { f, clients } = fixture();
+  const store = createTokenRegimeStore();
+  const quote = binanceMonitor(start - 1_000);
+  const feed = createTokenRegimeFeed({ clients, store, now: () => f.now, perpetualQuotes: () => [quote] });
+  t.after(() => feed.close());
+  feed.saveWatchedToken({ symbol: 'BN', chains: [] });
+  for (const [fundingAt, source, rate] of [
+    [start - 1_000, 'binance_funding_info', 0.0006],
+    [start, 'monitor', 0],
+  ] as const) {
+    quote.fundingAt = fundingAt;
+    const state = await feed.pollOnce();
+    const detail = feed.detailView('bn', '24h', '1h');
+    const live = detail.perpQuotes[0];
+    const saved = store.queryPerpBars('bn', '1h', bucket, f.now)[0];
+    assert.deepEqual([state.radar.find(r => r.symbol === 'BN')!.fundingRate8h, state.watchlist[0].fundingRate8h,
+      live.fundingRate8h, saved.fundingRate8h], [rate, rate, rate, rate]);
+    assert.deepEqual([live.fundingSource, live.fundingAt, saved.fundingAt], [source, start, start]);
+    assert.equal(live.fundingIntervalHours, source === 'monitor' ? 8 : 4);
+  }
+});
+
+for (const [origin, target] of [['monitor', null], ['premiumIndex', null], ['monitor', 'a']] as const) {
+  const scenario = target ? '单刷 A 只在雷达发布 BN' : '历史先失败再恢复';
+  test(`${scenario}，${origin} 乱序旧费率不能写入 1h/4h 空桶并在下一小时误报`, async t => {
+    const { f, clients } = fixture();
+    f.now = f.sourceAt = bucket + 58 * 60_000;
+    f.binanceHours = null;
+    f.noKlines = target === null;
+    const quote = binanceMonitor(f.now);
+    const store = createTokenRegimeStore();
+    const sent: string[] = [];
+    const feed = createTokenRegimeFeed({
+      clients, store, now: () => f.now, perpetualQuotes: () => [quote], alertRobotName: '离线替身',
+      alertNotify: text => { sent.push(text); return true; },
+    });
+    t.after(() => feed.close());
+    feed.saveWatchedToken({ symbol: 'BN', chains: [] });
+    const config = feed.alertsView();
+    feed.saveAlerts({ expectedRevision: config.revision, config: {
+      ...config.config, enabled: true, regimeSwitchEnabled: false, fundingCollapseEnabled: true,
+    } });
+    if (target) {
+      feed.saveWatchedToken({ symbol: 'A', chains: [] });
+      feed.saveWatchedToken({ id: 'bn-alt', symbol: 'BN', chains: [] });
+      const { refreshed, state } = await feed.refreshNow(target);
+      assert.equal(refreshed, true);
+      assert.equal(state.radar.find(r => r.symbol === 'BN')!.fundingRate8h, 0);
+    } else {
+      assert.equal((await feed.pollOnce()).watchlist[0].fundingRate8h, 0);
+    }
+    assert.equal(store.getMaxPerpBucketTs('bn', 'binance', '1h'), null);
+    f.noKlines = false;
+    f.now += 60_000;
+    f.sourceAt = quote.fundingAt = bucket + 57 * 60_000;
+    quote.receivedAt = f.now;
+    quote.fundingRate = origin === 'monitor' ? 0.0009 : null;
+    f.binanceHours = origin === 'premiumIndex' ? 4 : null;
+    f.premiumRate = '0.00045';
+    const restored = (await feed.pollOnce()).watchlist.filter(r => r.symbol === 'BN').map(r => r.fundingRate8h);
+    const recovered = (['1h', '4h'] as const).map(interval => {
+      const [saved] = store.queryPerpBars('bn', interval, bucket, f.now);
+      return [saved.closePrice, saved.fundingRate8h, saved.fundingAt];
+    });
+    f.now = f.sourceAt = f.lastBar = quote.receivedAt = quote.fundingAt = bucket + hour;
+    quote.fundingRate = 0;
+    f.binanceHours = null;
+    assert.equal((await feed.pollOnce()).watchlist.find(r => r.symbol === 'BN')!.fundingRate8h, 0);
+    assert.deepEqual({ restored, recovered, sent }, {
+      restored: target ? [null, null] : [null], recovered: [[5, null, null], [5, null, null]], sent: [],
+    });
+  });
+}
+
+test('读接口和中断的预筛不提交雷达来源、价格历史或费率水位', async t => {
+  const { f, clients } = fixture();
+  f.binanceHours = null;
+  const quote = binanceMonitor(f.now);
+  const feed = createTokenRegimeFeed({ clients, now: () => f.now, perpetualQuotes: () => [quote] });
+  t.after(() => feed.close());
+  feed.saveWatchedToken({ symbol: 'BN', chains: [] });
+  assert.equal(feed.stateView().watchlist[0].fundingRate8h, 0);
+  assert.equal(feed.detailView('bn', '24h', '1h').perpQuotes[0].fundingRate8h, 0);
+  const batch = clients.fetchBinanceOpenInterestBatch;
+  clients.fetchBinanceOpenInterestBatch = async () => {
+    // 初筛完成，最终发布前修改配置使本轮失效。
+    feed.saveWatchedToken({ symbol: 'A', chains: [] });
+    return new Map();
+  };
+  const interrupted = await feed.pollOnce();
+  assert.deepEqual(interrupted.radar, []);
+  clients.fetchBinanceOpenInterestBatch = batch;
+  f.now += 4 * 60_000;
+  quote.receivedAt = f.now;
+  quote.fundingAt = start - 1_000;
+  quote.fundingRate = 0.0009;
+  const published = await feed.pollOnce();
+  const bn = published.radar.find(r => r.symbol === 'BN')!;
+  assert.deepEqual([interrupted.perpSourceMode, published.perpSourceMode, bn.change5mPct, bn.fundingRate8h],
+    ['public_rest_fallback', 'monitor_perpetual', null, 0.0009]);
+});
+
+test('Binance 单币 OI 两个读取入口均校验合约与时效，雷达随来源到期', async t => {
+  const { f, clients } = fixture();
+  const store = createTokenRegimeStore();
+  const quote = binanceMonitor(f.now);
+  const feed = createTokenRegimeFeed({ clients, store, now: () => f.now, perpetualQuotes: () => [quote] });
+  t.after(() => feed.close());
+  feed.saveWatchedToken({ symbol: 'BN', chains: [] });
+  for (const [symbol, time] of [
+    ['BNUSDT', start - 300_001], ['BNUSDT', start + 5_001], ['BNUSDT', undefined],
+    ['BNUSDC', start], [undefined, start],
+  ] as const) {
+    f.liveOi = { symbol, openInterest: '20', time };
+    const radar = (await feed.pollOnce()).radar.find(r => r.symbol === 'BN')!;
+    const coverage = feed.detailView('bn', '24h', '1h').perpVenueCoverage.find(v => v.exchange === 'binance')!;
+    const [bar] = store.queryPerpBars('bn', '1h', bucket, f.now);
+    assert.deepEqual([radar.oiCoin, radar.oiUsd, radar.oiPrimaryVenue, coverage.oiCoin, bar.oiCoin],
+      [null, null, null, null, null]);
+  }
+  f.liveOi = { symbol: 'BNUSDT', openInterest: '20', time: start - 299_000 };
+  const fresh = (await feed.pollOnce()).radar.find(r => r.symbol === 'BN')!;
+  assert.deepEqual([fresh.oiCoin, fresh.oiUsd, fresh.updatedAt], [20, 100, start - 299_000]);
+  assert.equal(store.queryPerpBars('bn', '1h', bucket, f.now)[0].oiCoin, 20);
+  f.now += 2_000;
+  assert.equal(feed.stateView().radar.some(r => r.symbol === 'BN'), false);
+  f.now = f.lastBar = bucket + hour;
+  f.liveOi.time = f.now - 1_000;
+  const current = (await clients.fetchTokenPerpHistory('bn', 'BN', '1h', 24))[0].bars.at(-1)!;
+  assert.equal(current.oiCoin, null, '上一小时的实时 OI 不可填进新小时');
+});
+
+test('重启首轮先恢复 4h 同合约资金费率水位，避免空白 1h 桶倒灌', async () => {
+  await withTempDir('tp-regime-funding-restart-', async dir => {
+    const seed = createTokenRegimeStore({ dir });
+    try {
+      seed.saveWatchedToken({ symbol: 'BN', chains: [] }, start);
+      seed.upsertPerpBars([{ ...hourlyBar('binance', bucket, 100), interval: '4h', fundingAt: start, fundingRate8h: 0 }]);
+    } finally { seed.close(); }
+    const { f, clients } = fixture();
+    f.sourceAt = start - 1_000;
+    const store = createTokenRegimeStore({ dir });
+    const feed = createTokenRegimeFeed({ store, clients, now: () => f.now });
+    try {
+      const state = await feed.pollOnce();
+      assert.equal(state.radar.find(r => r.symbol === 'BN')!.fundingRate8h, null);
+      assert.equal(state.watchlist[0].fundingRate8h, null);
+      assert.equal(feed.detailView('bn', '24h', '1h').perpQuotes[0].fundingRate8h, null);
+      assert.equal(store.queryPerpBars('bn', '1h', bucket, start)[0].fundingRate8h, null);
+      assert.equal(store.queryPerpBars('bn', '4h', bucket, start)[0].fundingRate8h, 0);
+    } finally { feed.close(); }
+  });
+});
 
 test('合并 monitor 与 REST 后，独立价格和 OI 时间仍能令雷达过期', async t => {
   const { f, clients } = fixture();

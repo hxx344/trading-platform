@@ -1,5 +1,5 @@
 import type { TokenRegimeClients } from './clients.ts';
-import { normalizeEvmAddress, sanitizeTokenRegimeError } from './contracts.ts';
+import { normalizeEvmAddress, sanitizeTokenRegimeError, TOKEN_REGIME_LOG_CHUNK_BLOCKS, TOKEN_REGIME_LOG_OVERLAP_BLOCKS } from './contracts.ts';
 import type { OnchainScanCursor, TokenRegimeStore } from './store.ts';
 import {
   classifyTransferFlow,
@@ -12,6 +12,20 @@ import {
 
 const HOUR = 3_600_000;
 const HEAD_FRESH_MS = 5 * 60_000;
+
+// 失败时从 120 块逐级降至 40、10、3。恢复时先用 1–3 个小片试探吞吐，
+// 再恢复常规分片。不能等追上链头才放大预算，否则重叠后每轮只新增 1 块。
+const MIN_BATCH = TOKEN_REGIME_LOG_OVERLAP_BLOCKS + 1;
+const REDUCED_BATCH = Math.floor(TOKEN_REGIME_LOG_CHUNK_BLOCKS / 4);
+function nextRetryBlocks(current: number | null | undefined, ok: boolean): number | null {
+  if (!ok) {
+    if (!current) return TOKEN_REGIME_LOG_CHUNK_BLOCKS;
+    return current >= TOKEN_REGIME_LOG_CHUNK_BLOCKS ? REDUCED_BATCH : MIN_BATCH;
+  }
+  if (!current || current >= TOKEN_REGIME_LOG_CHUNK_BLOCKS) return null;
+  if (current < REDUCED_BATCH) return Math.min(REDUCED_BATCH, current + MIN_BATCH);
+  return TOKEN_REGIME_LOG_CHUNK_BLOCKS;
+}
 
 export function transferTags(tags: ReadonlyMap<string, AddressTagRecord>, tx: Pick<OnchainTransferRecord, 'chainId' | 'fromAddress' | 'toAddress'>) {
   const from = tags.get(`${tx.chainId}:${normalizeEvmAddress(tx.fromAddress)}`);
@@ -55,7 +69,7 @@ export function createOnchainTracker(store: TokenRegimeStore, clients: TokenRegi
         cursorBlock: cursor.lastBlock,
         cursorBlockHash: cursor.lastBlockHash,
         pendingStart: cursor.firstBlock,
-        retrySingleChunk: Boolean(cursor.lastError),
+        retryBlocks: cursor.retryBlocks,
         onColdStart(block) {
           if (interrupted()) throw new Error('轮询中止');
           cursor.firstBlock = block;
@@ -65,7 +79,9 @@ export function createOnchainTracker(store: TokenRegimeStore, clients: TokenRegi
       if (interrupted()) return;
       if (!output.ok || output.lastBlock === null) throw new Error(output.error || '链上扫描失败');
       const { firstBlock, firstBlockAt, lastBlock, lastBlockAt } = output;
-      if (cursor.lastBlock !== null && (lastBlock < cursor.lastBlock
+      // 缩片后一次可能只回放重组区间的开头。先退到已重扫终点，余段在重新覆盖前不可见。
+      const replay = output.reorgDetected && output.truncated;
+      if (cursor.lastBlock !== null && ((lastBlock < cursor.lastBlock && !replay)
         || (firstBlock !== undefined && firstBlock > cursor.lastBlock + 1))) {
         throw new Error('扫描区间与上次游标不连续');
       }
@@ -74,12 +90,14 @@ export function createOnchainTracker(store: TokenRegimeStore, clients: TokenRegi
       }
       const next: OnchainScanCursor = {
         ...cursor, lastBlock, lastBlockHash: output.lastBlockHash, lastScanAt: now(),
-        firstBlock: cursor.coveredFrom ? cursor.firstBlock : firstBlock ?? null,
+        firstBlock: cursor.coveredFrom && cursor.firstBlock && firstBlock
+          ? Math.min(cursor.firstBlock, firstBlock) : firstBlock ?? null,
         coveredFrom: firstBlockAt && lastBlockAt
           ? (firstBlock !== undefined && firstBlock <= (cursor.firstBlock ?? 0) ? firstBlockAt : cursor.coveredFrom ?? firstBlockAt)
           : null,
         coveredTo: lastBlockAt ?? null,
         truncated: output.truncated,
+        retryBlocks: output.truncated ? nextRetryBlocks(cursor.retryBlocks, true) : null,
         endpointLabel: output.endpointLabel,
         lastError: null,
       };
@@ -96,13 +114,15 @@ export function createOnchainTracker(store: TokenRegimeStore, clients: TokenRegi
           usdValue: price !== null && price > 0 ? ev.amountTokens * price : null,
         };
       });
-      store.commitOnchainScan(next, rows, replaceFrom);
+      // 同一交易可能被重排到更早区块，须先移除旧分叉余段，避免主键冲突吞掉它。
+      store.commitOnchainScan(next, rows, replaceFrom, Math.max(lastBlock, cursor.lastBlock ?? 0));
       writeFailures.delete(key);
     } catch (error) {
       if (interrupted()) return;
       const lastError = sanitizeTokenRegimeError(error, '链上扫描失败');
       try {
-        store.upsertOnchainCursor({ ...cursor, lastError });
+        const retryBlocks = nextRetryBlocks(cursor.retryBlocks, false);
+        store.upsertOnchainCursor({ ...cursor, lastError, retryBlocks });
       } catch {
         writeFailures.set(key, lastError);
       }

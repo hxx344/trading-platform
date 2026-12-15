@@ -47,11 +47,12 @@ function offline(scan: TokenRegimeClients['scanErc20Transfers'], now = () => T, 
 
 function chainFixture() {
   const state = {
-    tip: 1250, failAt: -1, fork: false, forkAfterRead: -1, invalidHeader: false, badLog: false,
+    tip: 1250, failAt: -1, maxSpan: Infinity, fork: false, forkAfterRead: -1, invalidHeader: false, badLog: false,
+    moveOnFork: false,
     spans: [] as Array<[number, number]>, marketReads: 0,
   };
   const when = (block: number) => T - (1250 - block) * 12_000;
-  const blockHash = (block: number) => hash(block + (state.fork && block >= 1249 ? 100_000 : 0));
+  const blockHash = (block: number) => hash(block + (state.fork && block >= (state.moveOnFork ? 1240 : 1249) ? 100_000 : 0));
   const newClient = () => {
     const rpc = createTokenRegimeClients({
       now: () => when(state.tip),
@@ -70,11 +71,12 @@ function chainFixture() {
         const lo = Number(params[0].fromBlock);
         const hi = Number(params[0].toBlock);
         state.spans.push([lo, hi]);
-        if (lo === state.failAt) return ok(null);
+        if (lo === state.failAt || hi - lo + 1 > state.maxSpan) return ok(null);
         if (state.badLog) return ok([{ address, topics: [] }]);
-        return ok([1001, 1118, 1236, 1249].filter(b => lo <= b && b <= hi).map(block => ({
+        const moved = state.fork && state.moveOnFork;
+        return ok([1001, 1118, 1236, moved ? 1240 : 1249].filter(b => lo <= b && b <= hi).map(block => ({
           address, topics: [ERC20_TRANSFER_TOPIC, topic(user), topic(hot)], data: hex(60_000),
-          transactionHash: blockHash(block), logIndex: '0x0', blockNumber: hex(block), blockHash: blockHash(block),
+          transactionHash: moved && block === 1240 ? hash(1249) : blockHash(block), logIndex: '0x0', blockNumber: hex(block), blockHash: blockHash(block),
         })));
       },
     });
@@ -150,6 +152,85 @@ test('1000 → 1250 只限制终点；部分失败、重启、重叠、轻重组
   });
 });
 
+test('持续拒绝大分片的节点，重启后从原游标缩至 10 块、3 块，保留重叠并分片追上', async () => {
+  await withTempDir('regime-retry-', async dir => {
+    const { state, newClient, when } = chainFixture();
+    state.maxSpan = 3;
+    let store = createTokenRegimeStore({ dir });
+    const open = () => createTokenRegimeFeed({ store, clients: newClient(), now: () => T });
+    let feed = open();
+    try {
+      feed.saveWatchedToken(token);
+      store.upsertOnchainCursor({
+        chainId: 1, tokenAddress: address, lastBlock: 1246, lastBlockHash: hash(1246), lastScanAt: when(1246), lastError: null,
+      });
+      state.tip = 1300;
+      for (let i = 0; i < 3; i++) {
+        await feed.pollOnce();
+        assert.equal(store.getOnchainCursor(1, address)?.lastBlock, 1246);
+      }
+      feed.close();
+      store = createTokenRegimeStore({ dir });
+      feed = open();
+      state.tip = 1250;
+      for (const last of [1247, 1250]) {
+        await feed.pollOnce();
+        assert.equal(store.getOnchainCursor(1, address)?.lastBlock, last);
+      }
+      assert.deepEqual(state.spans, [[1245, 1284], [1245, 1284], [1245, 1254], [1245, 1247], [1246, 1248], [1249, 1250]]);
+      assert.equal(store.getOnchainCursor(1, address)?.truncated, false);
+      assert.deepEqual(store.queryOnchainTransfers('cap', 0).map(t => t.txHash), [hash(1249)]);
+      state.moveOnFork = true;
+      state.fork = true;
+      for (let i = 0; i < 4; i++) await feed.pollOnce();
+      assert.equal(store.getOnchainCursor(1, address)?.lastBlock, 1241, '轻重组先重扫 1239–1241');
+      assert.deepEqual(feed.detailView('cap', '24h', '1h').onchain.transfers.map(t => t.blockNumber), [1240]);
+      for (let i = 0; i < 2; i++) await feed.pollOnce();
+      assert.equal(store.getOnchainCursor(1, address)?.lastBlock, 1250);
+      assert.deepEqual(store.queryOnchainTransfers('cap', 0).map(t => [t.txHash, t.blockNumber]), [[hash(1249), 1240]]);
+    } finally { feed.close(); }
+  });
+});
+
+test('节点恢复后在增长的链头下重新扩容，失败不越过日志且每轮最多三片', async t => {
+  const { state, newClient, when } = chainFixture();
+  const store = createTokenRegimeStore();
+  const feed = createTokenRegimeFeed({ store, clients: newClient(), now: () => when(state.tip) });
+  t.after(() => feed.close());
+  feed.saveWatchedToken(token);
+  store.upsertOnchainCursor({
+    chainId: 1, tokenAddress: address, lastBlock: 1000, lastBlockHash: hash(1000), lastScanAt: when(1000), lastError: null,
+  });
+  state.maxSpan = 3;
+  let last = 1000;
+  for (let i = 0; i < 16; i++) {
+    if (i === 4) state.maxSpan = Infinity;
+    state.tip += 5;
+    state.spans.length = 0;
+    await feed.pollOnce();
+    const cur = store.getOnchainCursor(1, address)!;
+    assert.ok(state.spans.length >= 1 && state.spans.length <= 3);
+    let next = last - 1;
+    for (const [from, through] of state.spans) {
+      assert.equal(from, next);
+      assert.ok(through >= from && through - from < 40);
+      next = through + 1;
+    }
+    if (i < 3) {
+      assert.equal(cur.lastBlock, last);
+      assert.ok(cur.lastError);
+    } else {
+      assert.equal(cur.lastError, null);
+      assert.equal(cur.lastBlock, next - 1);
+      assert.ok(cur.lastBlock > last);
+      last = cur.lastBlock;
+      if (!cur.truncated) break;
+    }
+  }
+  assert.equal(last, state.tip);
+  assert.deepEqual(store.queryOnchainTransfers('cap', 0).map(t => t.blockNumber), [1249, 1236, 1118, 1001]);
+});
+
 test('校验游标后、读取本轮终点前发生重组，不越过孤块并在下轮替换', async t => {
   const { state, newClient, when } = chainFixture();
   const store = createTokenRegimeStore();
@@ -177,8 +258,14 @@ test('更换 decimals 后，第二和第三轮补扫应重新按新精度记账'
   feed.saveWatchedToken(token);
   for (let i = 0; i < 3; i++) await feed.pollOnce();
   assert.deepEqual(store.queryOnchainTransfers('cap', 0).map(r => r.amountTokens), [60000, 60000, 60000, 60000]);
+  store.insertOnchainTransfers([{ ...transfer(900, 'cex_inflow', T - 4_200_000, 60000), blockNumber: 900 }]);
   feed.saveWatchedToken({ ...token, chains: [{ ...binding, decimals: 2 }] });
-  for (let i = 0; i < 3; i++) await feed.pollOnce();
+  const amounts = () => feed.detailView('cap', '24h', '1h').onchain.transfers.map(t => t.amountTokens);
+  assert.deepEqual(amounts(), []);
+  await feed.pollOnce();
+  assert.deepEqual(amounts(), [600]);
+  for (let i = 0; i < 2; i++) await feed.pollOnce();
+  assert.deepEqual(amounts(), [600, 600, 600, 600]);
   assert.deepEqual(store.queryOnchainTransfers('cap', 0).map(r => r.amountTokens), [600, 600, 600, 600]);
 });
 

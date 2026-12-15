@@ -267,16 +267,20 @@ describe('options AI multi-group UI', { concurrency: 2 }, () => {
     await page.getByRole('button', { name: '带入确认框新增开仓' }).click();
     const route = await delayedPlan.taken;
     const plan = await (await route.fetch()).json();
+    // Keep the poll handler installed until the page closes. Removing the last route
+    // would let Playwright forward the held plan before the test releases it.
     await page.route('**/api/options/ai', async poll => {
       const view = await (await poll.fetch()).json();
       view.account.busy = true;
       view.latest.live.executable = false;
       view.latest.live.blockers = busyOnly ? ['正在生成计划'] : ['正在生成计划', '行情已过期'];
       await json(poll, view);
-    }, { times: 1 });
+    });
     await page.clock.fastForward(10_100);
     await visibleText(page.locator('.ai-banner'), /正在生成计划/);
     if (!busyOnly) {
+      await until(() => route.request().failure());
+      assert.match(route.request().failure().errorText, /ABORTED/);
       await lateReply(route, plan);
       const bring = page.getByRole('button', { name: '带入确认框新增开仓' });
       await bring.waitFor();
@@ -284,6 +288,8 @@ describe('options AI multi-group UI', { concurrency: 2 }, () => {
       assert.equal(await page.getByRole('dialog').count(), 0);
       return;
     }
+    await page.getByRole('button', { name: '生成方案中…' }).waitFor();
+    assert.equal(await page.getByRole('dialog').count(), 0);
     await json(route, plan);
     await page.getByRole('dialog', { name: '核对开仓方案' }).waitFor();
   });

@@ -471,3 +471,16 @@
 - 多组外部平仓历史共享原 120 秒预算。超时后下轮从被阻塞的后续组开始。轮转只影响查询顺序，不改变平仓历史数量、二次持仓核实与保证金基线释放条件。重启从最早组开始，已存归属和证据不变。
 - 范围包括 `web/src/OptionsPage.tsx`、`src/options/engine.ts`、`web/browser/options-custom.test.mjs`、`test/options-custom.test.ts`。不改账户、合约规格、下单协议或存储结构。
 - 回退到正式版 `v0.269.2` 前停止新开仓，核清在途委托，刷新全部操作页面。旧版须人工核实跨期合约类型及多组平仓历史。
+
+## AI 提案内容与页面精简（2026-12-15，R2）
+
+2026-12-15 实施：收紧 AI 提案输出约束并重构 `#/options/ai` 决策卡片，消除长段套话与信息堆叠，保持 `options-ai.sqlite` 表结构、`AiModelOutput` 全部 12 个字段及开平仓风控/确认边界完全向后兼容。
+
+- **后端提示词、Schema 与通知**：
+  - `src/options/ai-context.ts`：`buildAiPrompt` 补充明确的简体中文精简规范与分字段目标字数（`title ≤24字`、`strategyLabel ≤12字`、`thesis ≤70字`、`marketAssessment ≤60字`、`takeProfitCondition` / `invalidationCondition` / `riskNotes ≤35字`、`legs[].rationale ≤16字`），禁止复述行情表、禁止字段互相重复与空泛套话。
+  - `src/options/ai-schema.ts`：`AI_PROPOSAL_JSON_SCHEMA` 为自然语言字段补充中文 `description`，并在保留 UTF-8 安全缓冲的前提下将 `maxLength` 收紧为 `600 / 300 / 160`，与 `parseAiModelOutput` 的软截断上限对齐，避免模型拒答或落盘大段长文。
+  - `src/options/ai-service.ts`：`maybeNotifyProposal` 对重复的策略名与标题去重、标题超 48 字截断并改用紧凑的 `买/卖` 腿摘要，严格保留 `^期权 AI 提案：建议开仓` / `建议平仓` 前缀供飞书告警路由。
+- **前端决策优先布局**：
+  - `web/src/options-ai-form.ts` 新增纯函数：`isPlaceholderNote`（过滤「无/不适用/无额外风险」等占位词）、`summarizeProposalText`（旧库历史长文按句界或上限截断）、`formatAiExpiryRemaining`、`formatAiLegLabel`（复用 `parseOptionSymbolMeta` 将合约名格式化为 `15NOV26 · 102,000 C` + DTE）、`matchCloseTargetGroups`、`formatAiSettingsSummary`。
+  - `web/src/OptionsAi.tsx` 与 `web/src/styles.css`：顶部收拢为单行控制栏（状态徽标 + BTC 指数/跟踪组数/定时模式 3 枚精简胶囊 + 立即/中止分析）；最新提案提升为首屏决策主卡，按 `open` / `close` / `hold` / `wait` 分态渲染（`open` 为 4 格 KPI + 5 列合约表 + 紧凑止盈/失效/风险条 + 单到期盈亏图；`close` 直列匹配目标组及腿胶囊并在 `closeGroupId="all"` 多组时内联逐组平仓按钮；`hold` / `wait` 仅保留有效观察或风控条件，隐藏空表与占位词）；市场研判与历史超长全文默认收纳于 `<details class="ai-subfold">` 按需展开；运行态、记忆与历史及设置保持底部折叠。
+- **范围与回滚**：涉及 `src/options/ai-context.ts`、`src/options/ai-schema.ts`、`src/options/ai-service.ts`、`web/src/options-ai-form.ts`、`web/src/OptionsAi.tsx`、`web/src/styles.css`、`scripts/dev-options-ai.ts` 及对应单测/浏览器用例；不改数据库结构、下单与风控校验及 `config.json`。回滚版本 `v0.285.0`（`sudo bash install.sh --version v0.285.0`，无需迁移数据或改配置）。

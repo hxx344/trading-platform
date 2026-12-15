@@ -1,4 +1,5 @@
 // Pure, DOM-free helpers and validation for the Options AI proposal tab (tested in test/options-ai-form.test.ts).
+import { parseOptionSymbolMeta } from './options-form.ts';
 import type {
   AiAction,
   AiConfidence,
@@ -8,6 +9,7 @@ import type {
   AiProposalStatus,
   AiRunStatus,
   AiSettings,
+  AiTrackedGroupSummary,
   CustomComboEvaluation,
 } from './options-ai-types.ts';
 import type { CustomRiskType, Preview } from './options-types.ts';
@@ -210,4 +212,112 @@ export function formatDte(expiry: number, now: number): string {
   if (!Number.isFinite(days)) return '--';
   if (days < 1) return `${Math.max(0, Math.round(days * 24))}h`;
   return `${days.toFixed(1)}d`;
+}
+
+const PLACEHOLDER_NOTES = new Set([
+  '',
+  '无',
+  '暂无',
+  '无额外风险',
+  '无特殊风险',
+  '无明显风险',
+  '不适用',
+  '无需补充',
+  '已满足',
+  '已达成',
+  '已触发',
+  '略',
+  '-',
+  '--',
+  '—',
+  'n/a',
+  'na',
+  'none',
+  'null',
+]);
+
+/** Identifies boilerplate/empty placeholder strings so non-actionable boxes stay hidden. */
+export function isPlaceholderNote(text: string | null | undefined): boolean {
+  if (!text) return true;
+  const normalized = text.trim().replace(/[。！!；;.\s]+$/g, '').toLowerCase();
+  return PLACEHOLDER_NOTES.has(normalized);
+}
+
+/** Condenses verbose or legacy long-form proposal prose into a clean scannable snippet. */
+export function summarizeProposalText(
+  text: string | null | undefined,
+  maxChars: number,
+): { preview: string; full: string; truncated: boolean } {
+  const full = (text ?? '').replace(/\r\n?/g, '\n').trim();
+  const compact = full.replace(/\s+/g, ' ').trim();
+  if (!compact) return { preview: '', full: '', truncated: false };
+  const limit = Math.max(8, Math.floor(maxChars));
+  if (compact.length <= limit) return { preview: compact, full, truncated: false };
+
+  const head = compact.slice(0, limit);
+  const minCut = Math.floor(limit * 0.45);
+  let cut = -1;
+  for (let i = head.length - 1; i >= minCut; i -= 1) {
+    const ch = head[i];
+    if (ch === '。' || ch === '；' || ch === '！' || ch === '？' || ch === ';') {
+      cut = i + 1;
+      break;
+    }
+    if (ch === '.' && (i + 1 === head.length || head[i + 1] === ' ')) {
+      cut = i + 1;
+      break;
+    }
+  }
+  const preview = cut > 0 ? head.slice(0, cut).trim() : `${compact.slice(0, limit - 1).trimEnd()}…`;
+  return { preview, full, truncated: true };
+}
+
+/** Formats proposal remaining validity without forcing UTC clock arithmetic. */
+export function formatAiExpiryRemaining(expiresAt: number, now: number): { text: string; expired: boolean } {
+  const leftMs = expiresAt - now;
+  if (!Number.isFinite(leftMs)) return { text: '--', expired: false };
+  if (leftMs <= 0) return { text: '已过期', expired: true };
+  if (leftMs < 60_000) return { text: '剩 <1m', expired: false };
+  if (leftMs < 3_600_000) return { text: `剩 ${Math.round(leftMs / 60_000)}m`, expired: false };
+  if (leftMs < 86_400_000) return { text: `剩 ${Math.round(leftMs / 3_600_000)}h`, expired: false };
+  return { text: `剩 ${(leftMs / 86_400_000).toFixed(1)}d`, expired: false };
+}
+
+/** Formats a Bybit BTC option symbol into a scannable title (e.g. "15NOV26 · 102,000 C") + raw symbol subtitle. */
+export function formatAiLegLabel(
+  symbol: string,
+  liveExpiry?: number | null,
+  liveStrike?: number | null,
+  now?: number,
+): { title: string; subtitle: string; dte: string | null } {
+  const meta = parseOptionSymbolMeta(symbol);
+  const expiry = liveExpiry ?? meta?.expiryMs ?? null;
+  const dte = expiry !== null && now !== undefined ? formatDte(expiry, now) : null;
+  if (!meta) return { title: symbol, subtitle: '', dte };
+  const strike = liveStrike ?? meta.strike;
+  const typeTag = meta.optionType === 'Call' ? 'C' : 'P';
+  return {
+    title: `${meta.expiryTag} · ${strike.toLocaleString('en-US')} ${typeTag}`,
+    subtitle: symbol,
+    dte,
+  };
+}
+
+/** Resolves which currently tracked groups a close proposal targets. */
+export function matchCloseTargetGroups<T extends Pick<AiTrackedGroupSummary, 'groupId'>>(
+  proposal: Pick<AiProposalRecord, 'output'>,
+  trackedGroups: readonly T[],
+): T[] {
+  if (proposal.output.action !== 'close') return [];
+  const target = proposal.output.closeGroupId;
+  if (target === 'all') return [...trackedGroups];
+  if (target) return trackedGroups.filter(group => group.groupId === target);
+  return trackedGroups.length === 1 ? [trackedGroups[0]!] : [];
+}
+
+/** Concise one-line summary for the collapsed AI settings panel header. */
+export function formatAiSettingsSummary(settings: AiSettings, revision: number): string {
+  const sched = settings.enabled ? `定时 ${settings.intervalMinutes}m` : '定时关';
+  const naked = settings.allowNakedShort ? '允许裸卖' : '禁裸卖';
+  return `${sched} · ${naked} · 修订 #${revision}`;
 }

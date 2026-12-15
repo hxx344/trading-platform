@@ -13,6 +13,7 @@ import {
   summarizeBybitChain,
 } from '../src/options/ai-context.ts';
 import {
+  AI_PROPOSAL_JSON_SCHEMA,
   DEFAULT_AI_SETTINGS,
   emptyAiMemory,
   parseAiModelOutput,
@@ -332,4 +333,69 @@ test('多组跟踪上下文、不可复用合约列表与 closeGroupId 校验/�
   assert.equal(parseAiModelOutput({ ...baseClose, action: 'hold', closeGroupId: 'group001' }).closeGroupId, null);
   assert.notEqual(proposalFingerprint('close', [], 'group001'), proposalFingerprint('close', [], 'group002'));
   assert.notEqual(proposalFingerprint('close', [], 'group001'), proposalFingerprint('close', [], 'all'));
+});
+
+test('精简提示词、JSON Schema 长度约束与 parseAiModelOutput 超长软截断', () => {
+  const expiry1 = NOW + 7 * DAY_MS;
+  const snapshot: ChainSnapshot = {
+    at: NOW,
+    index: 100_000,
+    rows: [makeOption('BTC-13DEC26-102000-C', 'Call', 102_000, expiry1, 0.35, 0.55, 420, 440)],
+    greeks: new Map(),
+  };
+  const { prompt } = buildAiPrompt({
+    snapshot,
+    klines: null,
+    positions: [],
+    greeks: summarizeGreeks([], snapshot.greeks, { marketAt: NOW, now: NOW, staleMs: 30_000 }),
+    health: null,
+    tracked: { groupId: null, mode: null, legs: [] },
+    news: null,
+    memory: emptyAiMemory(),
+    settings: DEFAULT_AI_SETTINGS,
+    hardLimits: { maxRiskUsd: 500, maxMarginUsd: 1_000 },
+    minExpiryMs: 24 * HOUR_MS,
+    now: NOW,
+  });
+  assert.match(prompt, /输出精简规范/);
+  assert.match(prompt, /title（≤24字）/);
+  assert.match(prompt, /thesis（≤70字/);
+  assert.match(prompt, /marketAssessment（≤60字/);
+  assert.match(prompt, /legs\[\]\.rationale（≤16字）/);
+
+  const props = AI_PROPOSAL_JSON_SCHEMA.properties as Record<string, Record<string, unknown>>;
+  assert.equal(props.marketAssessment!.maxLength, 600);
+  assert.equal(props.thesis!.maxLength, 600);
+  assert.equal(props.takeProfitCondition!.maxLength, 300);
+  assert.equal(props.invalidationCondition!.maxLength, 300);
+  assert.equal(props.riskNotes!.maxLength, 300);
+  assert.equal(typeof props.title!.description, 'string');
+  assert.equal(typeof props.thesis!.description, 'string');
+  const legProps = ((props.legs!.items as Record<string, unknown>).properties) as Record<string, Record<string, unknown>>;
+  assert.equal(legProps.rationale!.maxLength, 160);
+  assert.equal(typeof legProps.rationale!.description, 'string');
+
+  // Soft-truncates overly long text without rejecting the proposal
+  const parsed = parseAiModelOutput({
+    action: 'open',
+    title: '标'.repeat(150),
+    strategyLabel: '策'.repeat(150),
+    direction: 'neutral',
+    confidence: 'medium',
+    marketAssessment: '市'.repeat(700),
+    thesis: '逻'.repeat(700),
+    takeProfitCondition: '止'.repeat(350),
+    invalidationCondition: '失'.repeat(350),
+    riskNotes: '险'.repeat(350),
+    legs: [{ symbol: 'BTC-13DEC26-102000-C', side: 'Buy', qty: '0.1', rationale: '腿'.repeat(200) }],
+  });
+  assert.equal(parsed.title.length, 120);
+  assert.ok(parsed.title.endsWith('…'));
+  assert.equal(parsed.marketAssessment.length, 600);
+  assert.ok(parsed.marketAssessment.endsWith('…'));
+  assert.equal(parsed.thesis.length, 600);
+  assert.equal(parsed.takeProfitCondition.length, 300);
+  assert.equal(parsed.riskNotes.length, 300);
+  assert.equal(parsed.legs[0]!.rationale.length, 160);
+  assert.ok(parsed.legs[0]!.rationale.endsWith('…'));
 });

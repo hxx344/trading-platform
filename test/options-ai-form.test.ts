@@ -12,10 +12,16 @@ import {
   aiPayoffPreview,
   aiPlanBody,
   aiSettingsToDraft,
+  formatAiExpiryRemaining,
+  formatAiLegLabel,
+  formatAiSettingsSummary,
   formatDte,
+  isPlaceholderNote,
+  matchCloseTargetGroups,
   optionsAiIgnorePath,
   optionsAiNoticeText,
   parseAiSettingsDraft,
+  summarizeProposalText,
 } from '../web/src/options-ai-form.ts';
 import type { Plan } from '../web/src/options-types.ts';
 import type { AiSettings, CustomComboEvaluation } from '../web/src/options-ai-types.ts';
@@ -205,4 +211,56 @@ test('formatDte：不足 1 天按小时，1 天以上按 1 位小数天', () => 
   const base = 1_700_000_000_000;
   assert.equal(formatDte(base + 12 * 3_600_000, base), '12h');
   assert.equal(formatDte(base + 7.5 * 86_400_000, base), '7.5d');
+});
+
+test('提案精简展示辅助函数：占位过滤、长文截断、有效期、合约标签、平仓匹配与设置摘要', () => {
+  // isPlaceholderNote
+  for (const blank of [null, undefined, '', '  ', '无', '暂无。', '不适用！', '无额外风险；', '已满足', '已达成', 'N/A', '--', 'none']) {
+    assert.equal(isPlaceholderNote(blank), true, `应识别为占位词：${String(blank)}`);
+  }
+  for (const real of ['浮盈 40% 平仓', '跌破 95,000 止损', '关注临近到期 Gamma']) {
+    assert.equal(isPlaceholderNote(real), false, `不应误判真实条件：${real}`);
+  }
+
+  // summarizeProposalText
+  assert.deepEqual(summarizeProposalText('  短句\n换行  ', 40), { preview: '短句 换行', full: '短句\n换行', truncated: false });
+  const sentCut = summarizeProposalText('近月隐波明显高于远月且偏度走陡，具备卖出近月的时间价值优势。远月保护腿锁住尾部风险并降低保证金占用。', 40);
+  assert.equal(sentCut.truncated, true);
+  assert.equal(sentCut.preview, '近月隐波明显高于远月且偏度走陡，具备卖出近月的时间价值优势。');
+  const hardCut = summarizeProposalText('无标点超长连续文本测试'.repeat(6), 20);
+  assert.equal(hardCut.truncated, true);
+  assert.equal(hardCut.preview.length, 20);
+  assert.ok(hardCut.preview.endsWith('…'));
+
+  // formatAiExpiryRemaining
+  const now = 1_700_000_000_000;
+  assert.deepEqual(formatAiExpiryRemaining(now, now), { text: '已过期', expired: true });
+  assert.deepEqual(formatAiExpiryRemaining(now - 5_000, now), { text: '已过期', expired: true });
+  assert.deepEqual(formatAiExpiryRemaining(now + 20_000, now), { text: '剩 <1m', expired: false });
+  assert.deepEqual(formatAiExpiryRemaining(now + 18 * 60_000, now), { text: '剩 18m', expired: false });
+  assert.deepEqual(formatAiExpiryRemaining(now + 6 * 3_600_000, now), { text: '剩 6h', expired: false });
+  assert.deepEqual(formatAiExpiryRemaining(now + 1.5 * 86_400_000, now), { text: '剩 1.5d', expired: false });
+
+  // formatAiLegLabel
+  const leg = formatAiLegLabel('BTC-15NOV26-102000-C', now + 7 * 86_400_000, null, now);
+  assert.equal(leg.title, '15NOV26 · 102,000 C');
+  assert.equal(leg.subtitle, 'BTC-15NOV26-102000-C');
+  assert.equal(leg.dte, '7.0d');
+  const legPut = formatAiLegLabel('BTC-22NOV26-92000-P', null, 92_000, now);
+  assert.equal(legPut.title, '22NOV26 · 92,000 P');
+  const badLeg = formatAiLegLabel('INVALID-SYMBOL', null, null, now);
+  assert.deepEqual(badLeg, { title: 'INVALID-SYMBOL', subtitle: '', dte: null });
+
+  // matchCloseTargetGroups
+  const g1 = { groupId: 'group1111' };
+  const g2 = { groupId: 'group2222' };
+  assert.deepEqual(matchCloseTargetGroups({ output: { action: 'close', closeGroupId: 'all' } as never }, [g1, g2]), [g1, g2]);
+  assert.deepEqual(matchCloseTargetGroups({ output: { action: 'close', closeGroupId: 'group2222' } as never }, [g1, g2]), [g2]);
+  assert.deepEqual(matchCloseTargetGroups({ output: { action: 'close', closeGroupId: null } as never }, [g1]), [g1]);
+  assert.deepEqual(matchCloseTargetGroups({ output: { action: 'close', closeGroupId: null } as never }, [g1, g2]), []);
+  assert.deepEqual(matchCloseTargetGroups({ output: { action: 'open', closeGroupId: null } as never }, [g1]), []);
+
+  // formatAiSettingsSummary
+  assert.equal(formatAiSettingsSummary(baseSettings, 4), '定时关 · 允许裸卖 · 修订 #4');
+  assert.equal(formatAiSettingsSummary({ ...baseSettings, enabled: true, intervalMinutes: 120, allowNakedShort: false }, 9), '定时 120m · 禁裸卖 · 修订 #9');
 });

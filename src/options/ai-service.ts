@@ -420,13 +420,21 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
     try { state = store.loadNotifyState(); } catch (error) { log(`期权 AI 通知状态读取失败：${describe(error)}`); }
     if (state.lastFingerprint === proposal.fingerprint && state.lastAt !== null && at - state.lastAt < NOTIFY_DEDUP_MS) return;
     const legsText = proposal.output.action === 'open'
-      ? proposal.output.legs.map(leg => `${leg.side} ${leg.qty} ${leg.symbol}`).join('、')
+      ? proposal.output.legs.map(leg => `${leg.side === 'Buy' ? '买' : '卖'} ${leg.qty} ${leg.symbol}`).join('、')
       : proposal.output.closeGroupId === 'all'
         ? '平掉全部跟踪持仓（逐组确认）'
         : proposal.output.closeGroupId
-          ? `平掉跟踪组合 ${proposal.output.closeGroupId}`
+          ? `平掉组合 #${proposal.output.closeGroupId}`
           : '平掉当前跟踪持仓';
-    postNotice(`期权 AI 提案：${proposal.output.action === 'open' ? '建议开仓' : '建议平仓'}（${proposal.output.strategyLabel}，${legsText}）— ${proposal.output.title}，请到期权「AI 提案」页核对并手动确认`);
+    const rawTitle = proposal.output.title.trim();
+    const shortTitle = rawTitle.length > 48 ? `${rawTitle.slice(0, 47)}…` : rawTitle;
+    const strategy = proposal.output.strategyLabel.trim();
+    const headline = !shortTitle || shortTitle === strategy
+      ? strategy
+      : shortTitle.includes(strategy)
+        ? shortTitle
+        : `${strategy} · ${shortTitle}`;
+    postNotice(`期权 AI 提案：${proposal.output.action === 'open' ? '建议开仓' : '建议平仓'}（${headline}｜${legsText}），请到期权「AI 提案」页核对确认`);
     safeStoreWrite('通知状态写入', () => store.saveNotifyState({ ...state, lastFingerprint: proposal.fingerprint, lastAt: at }));
   }
 

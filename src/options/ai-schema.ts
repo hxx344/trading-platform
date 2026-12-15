@@ -162,17 +162,17 @@ export const AI_PROPOSAL_JSON_SCHEMA: Record<string, unknown> = {
     'legs',
   ],
   properties: {
-    action: { type: 'string', enum: ['open', 'close', 'hold', 'wait'] },
-    closeGroupId: { type: 'string', maxLength: 32 },
-    title: { type: 'string', minLength: 1, maxLength: 120 },
-    strategyLabel: { type: 'string', minLength: 1, maxLength: 120 },
-    direction: { type: 'string', enum: ['bullish', 'bearish', 'neutral', 'volatility'] },
-    confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
-    marketAssessment: { type: 'string', minLength: 1, maxLength: 1200 },
-    thesis: { type: 'string', minLength: 1, maxLength: 1200 },
-    takeProfitCondition: { type: 'string', minLength: 1, maxLength: 500 },
-    invalidationCondition: { type: 'string', minLength: 1, maxLength: 500 },
-    riskNotes: { type: 'string', minLength: 1, maxLength: 500 },
+    action: { type: 'string', enum: ['open', 'close', 'hold', 'wait'], description: '单一最佳动作：open/close/hold/wait' },
+    closeGroupId: { type: 'string', maxLength: 32, description: '仅 action=close 时填目标组合编号或 all，其余填 ""' },
+    title: { type: 'string', minLength: 1, maxLength: 120, description: '≤24字，一句点明动作与核心结构' },
+    strategyLabel: { type: 'string', minLength: 1, maxLength: 120, description: '≤12字，简短标准策略名' },
+    direction: { type: 'string', enum: ['bullish', 'bearish', 'neutral', 'volatility'], description: '市场方向观点' },
+    confidence: { type: 'string', enum: ['high', 'medium', 'low'], description: '置信度' },
+    marketAssessment: { type: 'string', minLength: 1, maxLength: 600, description: '≤60字，1-2句关键曲面或价格事实，不复述行情表' },
+    thesis: { type: 'string', minLength: 1, maxLength: 600, description: '≤70字，1-2句核心决策理由，不重复 marketAssessment' },
+    takeProfitCondition: { type: 'string', minLength: 1, maxLength: 300, description: '≤35字，可核对止盈线；wait/已触发 close 填「不适用」' },
+    invalidationCondition: { type: 'string', minLength: 1, maxLength: 300, description: '≤35字，可核对止损或观察条件；无需补充填「不适用」' },
+    riskNotes: { type: 'string', minLength: 1, maxLength: 300, description: '≤35字，1条最核心实操风险；无特殊风险填「无额外风险」' },
     legs: {
       type: 'array',
       minItems: 0,
@@ -185,7 +185,7 @@ export const AI_PROPOSAL_JSON_SCHEMA: Record<string, unknown> = {
           symbol: { type: 'string', minLength: 10, maxLength: 64 },
           side: { type: 'string', enum: ['Buy', 'Sell'] },
           qty: { type: 'string', minLength: 1, maxLength: 16 },
-          rationale: { type: 'string', maxLength: 240 },
+          rationale: { type: 'string', maxLength: 160, description: '≤16字，只写该腿角色，不重复合约名与方向' },
         },
       },
     },
@@ -234,7 +234,7 @@ export function parseAiModelOutput(raw: unknown): AiModelOutput {
       } catch {
         throw new Error(`AI 输出合约 ${symbol} 数量无效：${qtyRaw || '(空)'}`);
       }
-      const rationale = typeof entry.rationale === 'string' ? cleanText(entry.rationale, 'legs[].rationale', 240, true) : '';
+      const rationale = typeof entry.rationale === 'string' ? cleanText(entry.rationale, 'legs[].rationale', 160, true) : '';
       legs.push({ symbol, side, qty, rationale });
     }
   }
@@ -257,11 +257,11 @@ export function parseAiModelOutput(raw: unknown): AiModelOutput {
     strategyLabel: cleanText(item.strategyLabel, 'strategyLabel', 120),
     direction: direction as AiDirection,
     confidence: confidence as AiConfidence,
-    marketAssessment: cleanText(item.marketAssessment, 'marketAssessment', 1200),
-    thesis: cleanText(item.thesis, 'thesis', 1200),
-    takeProfitCondition: cleanText(item.takeProfitCondition, 'takeProfitCondition', 500),
-    invalidationCondition: cleanText(item.invalidationCondition, 'invalidationCondition', 500),
-    riskNotes: cleanText(item.riskNotes, 'riskNotes', 500),
+    marketAssessment: cleanText(item.marketAssessment, 'marketAssessment', 600),
+    thesis: cleanText(item.thesis, 'thesis', 600),
+    takeProfitCondition: cleanText(item.takeProfitCondition, 'takeProfitCondition', 300),
+    invalidationCondition: cleanText(item.invalidationCondition, 'invalidationCondition', 300),
+    riskNotes: cleanText(item.riskNotes, 'riskNotes', 300),
     legs,
   };
 }

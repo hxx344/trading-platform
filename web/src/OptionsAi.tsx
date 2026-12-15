@@ -1,6 +1,6 @@
 // Bybit Options AI Proposal tab (#/options/ai): triggers headless `agy` analysis, displays live server-validated
-// multi-leg / cross-expiry proposals, manages schedule & risk guardrails, and hands approved plans to OptionsPage's
-// shared PlanDialog for manual live confirmation (never auto-executes).
+// multi-leg / cross-expiry proposals in a concise decision-first layout, manages schedule & risk guardrails, and
+// hands approved plans to OptionsPage's shared PlanDialog for manual live confirmation (never auto-executes).
 import { useEffect, useId, useRef, useState } from 'react';
 import { api, ApiError } from './api.ts';
 import { money, normalizeTrackedGroups, payoffAt, payoffCurve, quantityText, signedMoney, strategyName, utcMinute, utcTime } from './options-form.ts';
@@ -20,15 +20,20 @@ import {
   OPTIONS_AI_REFRESH_PATH,
   OPTIONS_AI_SETTINGS_PATH,
   aiCanShowPayoff,
-  clearNoticeOnError,
   aiCloseTargetLabel,
   aiDraftDirty,
   aiPayoffPreview,
   aiPlanBody,
   aiSettingsToDraft,
-  formatDte,
+  clearNoticeOnError,
+  formatAiExpiryRemaining,
+  formatAiLegLabel,
+  formatAiSettingsSummary,
+  isPlaceholderNote,
+  matchCloseTargetGroups,
   optionsAiIgnorePath,
   parseAiSettingsDraft,
+  summarizeProposalText,
   type AiSettingsDraft,
 } from './options-ai-form.ts';
 import type { AiSettings, AiTrackedGroupSummary, CustomComboEvaluation, OptionsAiNotice, OptionsAiView } from './options-ai-types.ts';
@@ -148,7 +153,7 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
       const result = await api<{ started: true; runId: string }>(OPTIONS_AI_REFRESH_PATH, { body: {}, timeoutMs: WRITE_TIMEOUT_MS });
       if (!mountedRef.current) return;
       setIsRunning(true);
-      setNotice({ tone: 'info', text: `已启动 agy 分析（编号 ${result.runId}），完成后将自动刷新提案卡片。` });
+      setNotice({ tone: 'info', text: `已启动 agy 分析（${result.runId}），完成后自动刷新。` });
       void resource.refresh();
     } catch (error) {
       if (!mountedRef.current) return;
@@ -214,7 +219,7 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
     try {
       await api(optionsAiIgnorePath(latest.id), { body: {}, timeoutMs: WRITE_TIMEOUT_MS });
       if (!mountedRef.current) return;
-      setNotice({ tone: 'info', text: `已忽略提案 ${latest.id} 并写入下次分析记忆。` });
+      setNotice({ tone: 'info', text: `已忽略提案 #${latest.id}。` });
       void resource.refresh();
       onChanged();
     } catch (error) {
@@ -262,7 +267,7 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
       resource.commit(latest);
       setEditor({ baseRevision: latest.revision, baseSettings: latest.settings, draft: aiSettingsToDraft(latest.settings) });
       setSettingsConflict(false);
-      setNotice({ tone: 'info', text: '已载入服务端最新 AI 提案设置。' });
+      setNotice({ tone: 'info', text: '已载入服务端最新设置。' });
     } catch (error) {
       if (!mountedRef.current) return;
       if (error instanceof ApiError && error.status === 401) onExpired();
@@ -290,166 +295,304 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
   const live = latest?.live ?? null;
   const evaluation = live?.evaluation ?? null;
   const lastRun = data.runs[0] ?? null;
-  const actionTone = proposal ? (proposal.output.action === 'open' ? 'open' : proposal.output.action === 'close' ? 'close' : 'hold') : 'hold';
+  const action = proposal?.output.action ?? null;
+  const actionTone = action === 'open' ? 'open' : action === 'close' ? 'close' : action === 'hold' ? 'hold' : 'wait';
   const showPayoff = proposal ? aiCanShowPayoff(proposal, evaluation) : false;
+  const payoffCurveData = showPayoff && evaluation ? payoffCurve(aiPayoffPreview(evaluation)) : null;
   const trackedGroups: AiTrackedGroupSummary[] = data.account.trackedGroups
     ?? normalizeTrackedGroups({ tracked: data.account.tracked }).map(group => ({ ...group, originProposal: null }));
   const totalTrackedLegs = trackedGroups.reduce((sum, group) => sum + group.legs.length, 0);
 
+  const expiryInfo = proposal ? formatAiExpiryRemaining(proposal.expiresAt, data.now) : null;
+  const effectiveStatus = proposal && expiryInfo?.expired && proposal.status === 'active' ? 'expired' : proposal?.status ?? null;
+  const thesisSum = proposal ? summarizeProposalText(proposal.output.thesis, 110) : null;
+  const marketSum = proposal ? summarizeProposalText(proposal.output.marketAssessment, 110) : null;
+  const tpSum = proposal ? summarizeProposalText(proposal.output.takeProfitCondition, 64) : null;
+  const invSum = proposal ? summarizeProposalText(proposal.output.invalidationCondition, 64) : null;
+  const riskSum = proposal ? summarizeProposalText(proposal.output.riskNotes, 64) : null;
+  const hasTp = proposal ? !isPlaceholderNote(proposal.output.takeProfitCondition) : false;
+  const hasInv = proposal ? !isPlaceholderNote(proposal.output.invalidationCondition) : false;
+  const hasRisk = proposal ? !isPlaceholderNote(proposal.output.riskNotes) : false;
+  const hasMarket = proposal ? !isPlaceholderNote(proposal.output.marketAssessment) : false;
+  const closeTargets = proposal ? matchCloseTargetGroups(proposal, trackedGroups) : [];
+  const closeTargetIds = new Set(closeTargets.map(group => group.groupId));
+  const isMultiCloseAll = action === 'close' && proposal?.output.closeGroupId === 'all' && trackedGroups.length > 1;
+  const isNakedRisk = Boolean(evaluation?.hasNakedShort || proposal?.riskType === 'naked_short');
+
+  const legRows = proposal ? proposal.output.legs.map(leg => {
+    const liveLeg = evaluation?.legs.find(item => item.symbol === leg.symbol) ?? null;
+    return {
+      leg,
+      liveLeg,
+      label: formatAiLegLabel(leg.symbol, liveLeg?.expiry ?? null, liveLeg?.strike ?? null, data.now),
+      note: summarizeProposalText(leg.rationale, 48),
+    };
+  }) : [];
+
+  const waitTrigger = action === 'wait' ? (hasInv ? invSum : hasTp ? tpSum : null) : null;
+  const waitSecondaryTp = action === 'wait' && hasInv && hasTp;
+  const hasTruncatedLegacy = Boolean(
+    thesisSum?.truncated
+    || ((action === 'open' || action === 'hold') && ((hasTp && tpSum?.truncated) || (hasInv && invSum?.truncated)))
+    || ((action === 'open' || action === 'close') && hasRisk && riskSum?.truncated)
+    || (action === 'wait' && waitTrigger?.truncated)
+    || legRows.some(row => row.note.truncated),
+  );
+  const showDetailsFold = Boolean(
+    proposal && (
+      hasMarket
+      || hasTruncatedLegacy
+      || (action === 'close' && (hasTp || hasInv))
+      || ((action === 'hold' || action === 'wait') && hasRisk)
+      || waitSecondaryTp
+    ),
+  );
+  const takeawayText = thesisSum?.preview || marketSum?.preview || '';
+  const showPrimaryCta = action === 'open' || (action === 'close' && !isMultiCloseAll);
+  const canIgnore = proposal !== null && (proposal.status === 'active' || proposal.status === 'invalid');
+
   return <div className="tab-pane ai-stack">
-    <section className="panel ai-panel" aria-label="AI 提案控制栏">
-      <div className="panel-h">
-        <h2>AI 期权提案<span className="heading-detail">agy · 仅观察 Bybit 期权持仓 · 手动确认下单</span></h2>
-        <div className="right ai-actions-row">
+    <section className="panel ai-panel ai-toolbar-panel" aria-label="AI 提案控制栏">
+      <div className="ai-toolbar-head">
+        <div className="ai-toolbar-left">
+          <div className="ai-toolbar-title">
+            <h2>AI 期权提案</h2>
+            <span className={`ai-pill ${data.running ? 'info' : !data.auth.ok || !data.available ? 'err' : 'ok'}`}>
+              {data.running
+                ? `分析中 · ${data.running.trigger === 'scheduled' ? '定时' : '手动'} ${utcTime(data.running.startedAt).slice(6)} UTC`
+                : !data.available ? '存储异常' : !data.auth.ok ? '凭据过期' : '就绪'}
+            </span>
+          </div>
+          <div className="ai-status-bar">
+            <span className={`ai-meta-chip${data.market.stale ? ' warn' : ''}`}>
+              BTC {data.market.index ? formatNum(data.market.index, 0) : '--'}{data.market.stale ? ' · 行情旧' : ''}
+            </span>
+            <span className="ai-meta-chip">
+              {trackedGroups.length
+                ? `跟踪 ${trackedGroups.length} 组（${totalTrackedLegs} 腿）`
+                : data.account.positionCount ? `${data.account.positionCount} 笔未跟踪持仓` : '当前空仓'}
+            </span>
+            <span className="ai-meta-chip">
+              {data.settings.enabled
+                ? `定时每 ${data.settings.intervalMinutes}m${data.nextRunAt ? ` · 下次 ${utcMinute(data.nextRunAt)} UTC` : ''}`
+                : '仅手动触发'}
+            </span>
+          </div>
+        </div>
+        <div className="ai-actions-row">
           {data.running
             ? <button type="button" className="button stop-execution" disabled={busyAction !== null} onClick={() => void triggerCancel(data.running!.runId)}>{busyAction === 'cancel' ? '正在中止…' : '中止分析'}</button>
             : <button type="button" className="button primary" disabled={busyAction !== null || !data.available || data.market.stale} onClick={() => void triggerRefresh()}>{busyAction === 'refresh' ? '正在启动…' : '立即分析'}</button>}
         </div>
-      </div>
-      <div className="ai-status-bar">
-        <span className={`ai-pill ${data.running ? 'info' : !data.auth.ok || !data.available ? 'err' : 'ok'}`}>
-          {data.running ? `分析中（${data.running.trigger === 'scheduled' ? '定时' : '手动'} · ${utcTime(data.running.startedAt).slice(6)} UTC）` : !data.available ? '存储异常' : !data.auth.ok ? '凭据过期' : '就绪 · agy'}
-        </span>
-        <span className="ai-pill">{data.settings.enabled ? `定时每 ${data.settings.intervalMinutes} 分钟${data.nextRunAt ? ` · 下次 ${utcMinute(data.nextRunAt)} UTC` : ''}` : '定时关闭 · 仅手动触发'}</span>
-        <span className="ai-pill">{data.news.configured ? (data.news.available === false ? 'EQN 快讯暂不可用' : 'EQN 快讯已接入') : 'EQN 快讯未启用'}</span>
-        <span className="ai-pill">Bybit {data.account.account} · {data.account.positionCount} 笔持仓{trackedGroups.length ? ` · 跟踪 ${trackedGroups.length} 组（${totalTrackedLegs} 腿）` : ' · 无跟踪策略'}</span>
-        <span className="ai-pill">BTC 指数 {data.market.index ? formatNum(data.market.index, 0) : '--'}{data.market.stale ? ' · 行情旧' : ''}</span>
-        {lastRun ? <span className="ai-pill">上次 {utcTime(lastRun.startedAt)} UTC · {AI_RUN_STATUS_LABEL[lastRun.status]}{lastRun.durationMs !== null ? ` (${(lastRun.durationMs / 1000).toFixed(1)}s)` : ''}</span> : null}
       </div>
       {notice ? <p className={`ai-notice${notice.tone === 'error' ? ' error' : ''}`} role="status">{notice.text}</p> : null}
       {!data.available ? <div className="ai-banner error" role="alert"><strong>AI 提案存储不可用</strong><p>{data.storeError ?? 'options-ai.sqlite 无法打开'}；原有 Bybit 期权交易不受影响。</p></div> : null}
       {!data.auth.ok ? <div className="ai-banner error" role="alert">
         <strong>agy 登录凭据已过期或未登录（定时分析已自动暂停）</strong>
         <p>{data.auth.message ?? '需要重新登录 Antigravity CLI 订阅账号。'}</p>
-        <p className="ai-cmd-hint">请在服务器终端以服务用户重新登录：<code>sudo -u trading-platform HOME=/var/lib/trading-platform agy acp --login</code>，完成后点击右上角「立即分析」验证恢复。</p>
+        <p className="ai-cmd-hint">请在服务器终端以服务用户重新登录：<code>sudo -u trading-platform HOME=/var/lib/trading-platform agy acp --login</code>，完成后点击「立即分析」恢复。</p>
       </div> : null}
     </section>
 
-    {trackedGroups.length ? <section className="panel ai-panel" aria-label="当前跟踪持仓组">
-      <div className="panel-h">
-        <h2>当前跟踪持仓组<span className="heading-detail">{trackedGroups.length} 组 · {totalTrackedLegs} 腿 · AI 提案允许继续新增不重叠组合</span></h2>
-      </div>
-      <div className="ai-tracked-grid">
-        {trackedGroups.map(group => <div className="ai-tracked-item" key={group.groupId}>
-          <div className="tracked-group-head">
-            <div className="tracked-group-meta">
-              <strong>#{group.groupId}</strong>
-              <span>{strategyName(group.mode)}</span>
-              {group.originProposal ? <span>来源「{group.originProposal.title}」</span> : group.aiProposalId ? <span>提案 #{group.aiProposalId}</span> : null}
-              {group.acceptedAt ? <span>{utcMinute(group.acceptedAt)} UTC</span> : null}
+    <section className="panel ai-panel ai-hero-panel" data-action={actionTone} data-status={effectiveStatus ?? 'empty'} aria-label="当前 AI 提案">
+      {!proposal ? <div className="empty">暂无 AI 提案。点击右上角「立即分析」，系统将结合 Bybit 期权链与本账户持仓生成简洁提案（仅手动确认，绝不自动下单）。</div> : <div className="ai-card-body">
+        <div className="ai-hero-head">
+          <div className="ai-hero-main">
+            <div className="ai-verdict-row">
+              <span className={`ai-verdict-badge action-${actionTone}`}>{AI_ACTION_LABEL[proposal.output.action]}</span>
+              {effectiveStatus ? <span className={`ai-pill ${effectiveStatus === 'active' ? 'ok' : effectiveStatus === 'invalid' || effectiveStatus === 'expired' ? 'err' : ''}`}>{AI_STATUS_LABEL[effectiveStatus]}</span> : null}
+              {action === 'open' && proposal.riskType ? <span className={`ai-pill ${proposal.riskType === 'naked_short' ? 'warn' : proposal.riskType === 'calendar_covered' ? 'info' : ''}`}>{AI_RISK_TYPE_LABEL[proposal.riskType]}</span> : null}
             </div>
-            <button type="button" className="button close-button tracked-group-close" disabled={data.account.busy || busyAction !== null} onClick={() => void prepareCloseGroup(group.groupId)}>平仓此组</button>
-          </div>
-          <div className="tracked-group-legs">
-            {group.legs.map(leg => <span className="tracked-leg-chip" key={`${group.groupId}|${leg.symbol}|${leg.side}`}>
-              <span className={`order-side ${leg.side === 'Buy' ? 'buy' : 'sell'}`}>{leg.side === 'Buy' ? '买' : '卖'}</span>
-              <span>{quantityText(leg.size)} {leg.symbol}</span>
-            </span>)}
-          </div>
-        </div>)}
-      </div>
-    </section> : null}
-
-    <section className="panel ai-panel" aria-label="当前 AI 提案">
-      <div className="panel-h">
-        <h2>最新提案{proposal ? <span className="heading-detail">#{proposal.id}</span> : null}</h2>
-        <div className="right ai-pill-group">
-          {proposal ? <>
-            <span className={`ai-pill action-${actionTone}`}>{AI_ACTION_LABEL[proposal.output.action]}</span>
-            <span className="ai-pill">{AI_DIRECTION_LABEL[proposal.output.direction]} · {AI_CONFIDENCE_LABEL[proposal.output.confidence]}</span>
-            {proposal.crossExpiry ? <span className="ai-pill info">跨到期日组合</span> : null}
-            {proposal.riskType ? <span className={`ai-pill ${proposal.riskType === 'naked_short' ? 'warn' : 'ok'}`}>{AI_RISK_TYPE_LABEL[proposal.riskType]}</span> : null}
-            <span className={`ai-pill ${proposal.status === 'active' ? 'ok' : proposal.status === 'invalid' ? 'err' : ''}`}>{AI_STATUS_LABEL[proposal.status]}</span>
-          </> : null}
-        </div>
-      </div>
-
-      {!proposal ? <div className="empty">暂无 AI 提案。点击右上角「立即分析」，系统将把当前 Bybit 多到期日期权链、BTC 实际波动率、本账户期权持仓与 EQN 快讯送入 agy 生成提案（绝不自动下单）。</div> : <div className="ai-card-body">
-        <div className="ai-title-row">
-          <div>
-            <h3>{proposal.output.title}</h3>
+            <h3 className="ai-hero-title">{proposal.output.title}</h3>
             <p className="ai-submeta">
-              策略：<b>{proposal.output.strategyLabel}</b> · 生成于 {utcMinute(proposal.createdAt)} UTC · 有效期至 {utcMinute(proposal.expiresAt)} UTC · 生成时指数 {proposal.snapshotIndex ? formatNum(proposal.snapshotIndex, 0) : '--'} USD
-              {proposal.taskId ? <> · 已关联任务 <a href="#/options/orders">{proposal.taskId}</a></> : null}
+              <b>{proposal.output.strategyLabel}</b>
+              <span>{AI_DIRECTION_LABEL[proposal.output.direction]} · {AI_CONFIDENCE_LABEL[proposal.output.confidence]}</span>
+              {expiryInfo ? <span className={expiryInfo.expired ? 'loss' : ''}>{expiryInfo.text}</span> : null}
+              <span>{utcMinute(proposal.createdAt)} UTC</span>
+              {proposal.snapshotIndex ? <span>指数 {formatNum(proposal.snapshotIndex, 0)}</span> : null}
+              <span className="mono">#{proposal.id}</span>
+              {proposal.taskId ? <span>任务 <a href="#/options/orders">{proposal.taskId}</a></span> : null}
             </p>
           </div>
+          {showPrimaryCta || canIgnore ? <div className="ai-hero-cta">
+            {action === 'open' ? (
+              <button type="button" className="button primary" disabled={!live?.executable || busyAction !== null} onClick={() => void prepareProposalPlan()}>
+                {busyAction === 'plan' ? '生成方案中…' : trackedGroups.length > 0 ? '带入确认框新增开仓' : '带入确认框开仓'}
+              </button>
+            ) : action === 'close' && !isMultiCloseAll ? (
+              <button type="button" className="button primary" disabled={!live?.executable || busyAction !== null} onClick={() => void prepareProposalPlan(proposal.output.closeGroupId === 'all' ? trackedGroups[0]?.groupId ?? null : proposal.output.closeGroupId ?? trackedGroups[0]?.groupId ?? null)}>
+                {busyAction === 'plan' ? '生成方案中…' : proposal.output.closeGroupId && proposal.output.closeGroupId !== 'all' ? `带入确认框平仓 #${proposal.output.closeGroupId}` : '带入确认框平仓'}
+              </button>
+            ) : null}
+            {canIgnore ? (
+              <button type="button" className="button ghost" disabled={busyAction !== null} onClick={() => void ignoreLatest()}>
+                {busyAction === 'ignore' ? '处理中…' : '忽略此提案'}
+              </button>
+            ) : null}
+          </div> : null}
         </div>
 
-        <div className="ai-reasoning-grid">
-          <article className="ai-text-box"><h4>市场判断</h4><p>{proposal.output.marketAssessment}</p></article>
-          <article className="ai-text-box"><h4>核心逻辑</h4><p>{proposal.output.thesis}</p></article>
-          <article className="ai-text-box"><h4>止盈条件</h4><p>{proposal.output.takeProfitCondition}</p></article>
-          <article className="ai-text-box"><h4>认错 / 失效条件</h4><p>{proposal.output.invalidationCondition}</p></article>
-        </div>
-        <p className="ai-risk-note"><strong>风险提示：</strong>{proposal.output.riskNotes}</p>
+        {proposal.validationErrors.length ? <div className="ai-banner error" role="status"><strong>生成时被服务端风控拦截</strong><ul>{proposal.validationErrors.map(item => <li key={item}>{item}</li>)}</ul></div> : null}
+        {proposal.status !== 'invalid' && live && !live.executable && (action === 'open' || action === 'close') && live.blockers.length ? <div className="ai-banner warn" role="status"><strong>当前暂不可带入下单</strong><ul>{live.blockers.map(item => <li key={item}>{item}</li>)}</ul></div> : null}
 
-        {proposal.output.action === 'close' ? <p className="ai-close-target"><strong>平仓目标：</strong>{aiCloseTargetLabel(proposal.output.closeGroupId)}</p> : null}
+        {takeawayText ? <div className="ai-takeaway">
+          <span className="ai-takeaway-label">核心结论</span>
+          <p>{takeawayText}</p>
+        </div> : null}
 
-        {proposal.output.action === 'open' ? <>
+        {action === 'open' ? <>
           {evaluation ? <div className="ai-kpis">
-            <article className="ai-kpi"><span>实时预估净额（含费）</span><strong className={evaluation.estimatedNetUsd >= 0 ? 'profit' : 'loss'}>{signedMoney(evaluation.estimatedNetUsd)}</strong><small>{evaluation.estimatedNetUsd < 0 ? '净支出组合' : '净收入组合'} · 费用 {money(evaluation.estimatedFeeUsd)}</small></article>
-            <article className="ai-kpi"><span>保守最大亏损</span><strong className="loss">{evaluation.unboundedLoss ? '无上限' : money(evaluation.maxLossUsd)}</strong><small>{evaluation.hasNakedShort ? '含裸卖腿 · 按保证金上限拦截' : `上限 ${money(live?.effectiveLimits.maxRiskUsd)}`}</small></article>
-            <article className="ai-kpi"><span>预留保证金</span><strong>{money(evaluation.estimatedMarginUsd)}</strong><small>上限 {money(live?.effectiveLimits.maxMarginUsd)}（含 {(evaluation.marginBufferPct * 100).toFixed(0)}% 缓冲）</small></article>
-            <article className="ai-kpi"><span>组合结构</span><strong>{evaluation.legs.length} 腿 · {evaluation.crossExpiry ? '跨到期日' : '单到期日'}</strong><small>最近到期 {utcTime(evaluation.expiry).slice(0, 11)} UTC{evaluation.crossExpiry ? ` → 最远 ${utcTime(evaluation.maxExpiry).slice(0, 11)} UTC` : ''}</small></article>
+            <article className="ai-kpi">
+              <span>预估净额（含费）</span>
+              <strong className={evaluation.estimatedNetUsd >= 0 ? 'profit' : 'loss'}>{signedMoney(evaluation.estimatedNetUsd)}</strong>
+              <small>{evaluation.estimatedNetUsd < 0 ? '净支出' : '净收入'} · 费 {money(evaluation.estimatedFeeUsd)}</small>
+            </article>
+            <article className="ai-kpi">
+              <span>{evaluation.crossExpiry ? '结构与到期' : '最大收益'}</span>
+              {evaluation.crossExpiry ? (
+                <>
+                  <strong>{evaluation.legs.length} 腿 · 跨到期日</strong>
+                  <small>{utcTime(evaluation.expiry).slice(0, 11)} → {utcTime(evaluation.maxExpiry).slice(0, 11)} UTC</small>
+                </>
+              ) : (
+                <>
+                  <strong className="profit">{evaluation.maxProfitUsd === null ? '无上限' : money(evaluation.maxProfitUsd)}</strong>
+                  <small>{payoffCurveData && payoffCurveData.breakevens.length ? `盈亏平衡 ${payoffCurveData.breakevens.map(p => Math.round(p).toLocaleString('en-US')).join(' / ')}` : `${evaluation.legs.length} 腿 · ${utcTime(evaluation.expiry).slice(0, 11)} UTC`}</small>
+                </>
+              )}
+            </article>
+            <article className="ai-kpi">
+              <span>保守最大亏损</span>
+              <strong className="loss">{evaluation.unboundedLoss ? '无上限' : money(evaluation.maxLossUsd)}</strong>
+              <small>{evaluation.hasNakedShort ? '含裸卖 · 按保证金拦截' : `上限 ${money(live?.effectiveLimits.maxRiskUsd)}`}</small>
+            </article>
+            <article className="ai-kpi">
+              <span>预留保证金</span>
+              <strong>{money(evaluation.estimatedMarginUsd)}</strong>
+              <small>上限 {money(live?.effectiveLimits.maxMarginUsd)}（含 {(evaluation.marginBufferPct * 100).toFixed(0)}% 缓冲）</small>
+            </article>
           </div> : null}
 
           <div className="ai-table-wrap" tabIndex={0} role="region" aria-label="AI 提案合约腿明细，可横向滚动">
-            <table className="ai-table">
-              <thead><tr><th>方向</th><th>合约</th><th>到期 · DTE</th><th className="r">行权价</th><th className="r">数量</th><th className="r">Bid / Ask / Mark</th><th className="r">Δ / IV</th><th className="r">预估费</th><th>腿说明</th></tr></thead>
+            <table className="ai-table ai-legs-table">
+              <thead><tr><th>方向</th><th>合约与用途</th><th className="r">数量</th><th className="r">参考价 / 买一卖一</th><th className="r">Δ / IV</th></tr></thead>
               <tbody>
-                {proposal.output.legs.map(leg => {
-                  const liveLeg = evaluation?.legs.find(item => item.symbol === leg.symbol) ?? null;
-                  return <tr key={leg.symbol}>
-                    <td><span className={`order-side ${leg.side === 'Buy' ? 'buy' : 'sell'}`}>{leg.side === 'Buy' ? '买入' : '卖出'}</span></td>
-                    <td className="mono">{leg.symbol}</td>
-                    <td className="mono">{liveLeg ? `${utcTime(liveLeg.expiry).slice(0, 11)} · ${formatDte(liveLeg.expiry, data.now)}` : '--'}</td>
-                    <td className="r mono">{liveLeg ? liveLeg.strike.toLocaleString('en-US') : '--'}</td>
-                    <td className="r mono">{quantityText(leg.qty)}</td>
-                    <td className="r mono">{liveLeg ? `${formatNum(liveLeg.bid)} / ${formatNum(liveLeg.ask)} / ${formatNum(liveLeg.mark)}` : '--'}</td>
-                    <td className="r mono">{liveLeg ? `${liveLeg.delta.toFixed(3)} / ${(liveLeg.iv * 100).toFixed(1)}%` : '--'}</td>
-                    <td className="r mono">{liveLeg ? money(liveLeg.estimatedFeeUsd) : '--'}</td>
-                    <td className="ai-msg-cell">{leg.rationale || '--'}</td>
-                  </tr>;
-                })}
+                {legRows.map(({ leg, liveLeg, label, note }) => <tr key={leg.symbol}>
+                  <td><span className={`order-side ${leg.side === 'Buy' ? 'buy' : 'sell'}`}>{leg.side === 'Buy' ? '买入' : '卖出'}</span></td>
+                  <td className="ai-leg-cell">
+                    <div className="ai-leg-main">
+                      <strong>{label.title}</strong>
+                      {label.dte ? <span className="ai-leg-dte">{label.dte}</span> : null}
+                    </div>
+                    {label.subtitle ? <div className="ai-leg-sub mono">{label.subtitle}</div> : null}
+                    {note.preview ? <div className="ai-leg-note">{note.preview}</div> : null}
+                  </td>
+                  <td className="r mono">{quantityText(leg.qty)}</td>
+                  <td className="r mono">
+                    {liveLeg ? <>
+                      <div className="ai-price-main">{formatNum(liveLeg.mark)}</div>
+                      <div className="ai-price-sub">{formatNum(liveLeg.bid)} / {formatNum(liveLeg.ask)}</div>
+                    </> : '--'}
+                  </td>
+                  <td className="r mono">{liveLeg ? `${liveLeg.delta.toFixed(2)} / ${(liveLeg.iv * 100).toFixed(1)}%` : '--'}</td>
+                </tr>)}
               </tbody>
             </table>
           </div>
 
-          {showPayoff && evaluation ? <AiPayoffSvg evaluation={evaluation} /> : evaluation?.crossExpiry ? <p className="ai-cross-note">跨到期日组合不绘制单到期日内在价值曲线；保守最大亏损按近月到期同步结清远月口径估算，若近月交割后继续持有远月仍存在二次波动与隐波路径风险，且不纳入「收益」页单一到期日综合曲线。</p> : null}
+          {hasTp || hasInv || hasRisk ? <div className="ai-rules-strip">
+            {hasTp && tpSum ? <div className="ai-rule-row"><span className="ai-rule-tag tp">止盈</span><p>{tpSum.preview}</p></div> : null}
+            {hasInv && invSum ? <div className="ai-rule-row"><span className="ai-rule-tag inv">失效</span><p>{invSum.preview}</p></div> : null}
+            {hasRisk && riskSum ? <div className={`ai-rule-row${isNakedRisk ? ' warn' : ''}`}><span className={`ai-rule-tag ${isNakedRisk ? 'warn' : 'risk'}`}>风险</span><p>{riskSum.preview}</p></div> : null}
+          </div> : null}
+
+          {showPayoff && evaluation ? <AiPayoffSvg evaluation={evaluation} /> : evaluation?.crossExpiry ? <p className="ai-cross-note">跨到期日组合不画单到期盈亏图；保守最大亏损按近月到期同步结清估算，不纳入收益页单到期综合曲线。</p> : null}
         </> : null}
 
-        {proposal.validationErrors.length ? <div className="ai-banner error" role="status"><strong>生成时被服务端风控拦截</strong><ul>{proposal.validationErrors.map(item => <li key={item}>{item}</li>)}</ul></div> : null}
-        {proposal.status !== 'invalid' && live && !live.executable && proposal.output.action !== 'hold' && proposal.output.action !== 'wait' && live.blockers.length ? <div className="ai-banner warn" role="status"><strong>当前暂不可带入下单</strong><ul>{live.blockers.map(item => <li key={item}>{item}</li>)}</ul></div> : null}
+        {action === 'close' ? <>
+          <div className="ai-close-target">
+            <div className="ai-close-target-head"><strong>平仓目标：</strong><span>{aiCloseTargetLabel(proposal.output.closeGroupId)}</span></div>
+            {closeTargets.length ? <div className="ai-close-target-list">
+              {closeTargets.map(group => <div className="ai-close-target-row" key={group.groupId}>
+                <div className="ai-close-target-info">
+                  <div className="tracked-group-meta">
+                    <strong>#{group.groupId}</strong>
+                    <span>{strategyName(group.mode)}</span>
+                    {group.originProposal ? <span>「{group.originProposal.title}」</span> : null}
+                  </div>
+                  <div className="tracked-group-legs">
+                    {group.legs.map(leg => <span className="tracked-leg-chip" key={`${group.groupId}|${leg.symbol}|${leg.side}`}>
+                      <span className={`order-side ${leg.side === 'Buy' ? 'buy' : 'sell'}`}>{leg.side === 'Buy' ? '买' : '卖'}</span>
+                      <span>{quantityText(leg.size)} {leg.symbol}</span>
+                    </span>)}
+                  </div>
+                </div>
+                {isMultiCloseAll ? <button type="button" className="button primary ai-inline-cta" disabled={!live?.executable || busyAction !== null} onClick={() => void prepareProposalPlan(group.groupId)}>
+                  {busyAction === 'plan' ? '生成方案中…' : `带入确认框平仓 #${group.groupId}`}
+                </button> : null}
+              </div>)}
+            </div> : null}
+          </div>
+          {hasRisk && riskSum ? <div className="ai-rules-strip"><div className="ai-rule-row"><span className="ai-rule-tag risk">风险</span><p>{riskSum.preview}</p></div></div> : null}
+        </> : null}
 
-        <div className="ai-card-actions">
-          {proposal.output.action === 'open' ? (
-            <button type="button" className="button primary" disabled={!live?.executable || busyAction !== null} onClick={() => void prepareProposalPlan()}>
-              {busyAction === 'plan' ? '正在生成固定方案…' : trackedGroups.length > 0 ? '带入确认框新增开仓' : '带入确认框开仓'}
-            </button>
-          ) : proposal.output.action === 'close' ? (
-            proposal.output.closeGroupId === 'all' && trackedGroups.length > 1 ? (
-              trackedGroups.map(group => (
-                <button key={group.groupId} type="button" className="button primary" disabled={!live?.executable || busyAction !== null} onClick={() => void prepareProposalPlan(group.groupId)}>
-                  {busyAction === 'plan' ? '正在生成固定方案…' : `带入确认框平仓 #${group.groupId}`}
-                </button>
-              ))
-            ) : (
-              <button type="button" className="button primary" disabled={!live?.executable || busyAction !== null} onClick={() => void prepareProposalPlan(proposal.output.closeGroupId === 'all' ? trackedGroups[0]?.groupId ?? null : proposal.output.closeGroupId ?? trackedGroups[0]?.groupId ?? null)}>
-                {busyAction === 'plan' ? '正在生成固定方案…' : proposal.output.closeGroupId && proposal.output.closeGroupId !== 'all' ? `带入确认框平仓 #${proposal.output.closeGroupId}` : '带入确认框平仓'}
-              </button>
-            )
-          ) : null}
-          {proposal.status === 'active' || proposal.status === 'invalid' ? (
-            <button type="button" className="button ghost" disabled={busyAction !== null} onClick={() => void ignoreLatest()}>
-              {busyAction === 'ignore' ? '处理中…' : '忽略此提案'}
-            </button>
-          ) : null}
-        </div>
+        {action === 'hold' && (hasTp || hasInv) ? <div className="ai-rules-strip">
+          {hasTp && tpSum ? <div className="ai-rule-row"><span className="ai-rule-tag tp">止盈</span><p>{tpSum.preview}</p></div> : null}
+          {hasInv && invSum ? <div className="ai-rule-row"><span className="ai-rule-tag inv">失效</span><p>{invSum.preview}</p></div> : null}
+        </div> : null}
+
+        {action === 'wait' && waitTrigger ? <div className="ai-rules-strip">
+          <div className="ai-rule-row"><span className="ai-rule-tag watch">观察条件</span><p>{waitTrigger.preview}</p></div>
+        </div> : null}
+
+        {showDetailsFold ? <details className="ai-subfold">
+          <summary><span>{hasTruncatedLegacy ? '展开完整分析与市场研判' : '查看市场研判'}</span><span className="muted">按需展开</span></summary>
+          <div className="ai-subfold-body">
+            {hasMarket && marketSum ? <div className="ai-fold-item"><h4>市场判断</h4><p>{marketSum.full}</p></div> : null}
+            {thesisSum?.truncated ? <div className="ai-fold-item"><h4>完整核心逻辑</h4><p>{thesisSum.full}</p></div> : null}
+            {hasTp && tpSum && (tpSum.truncated || action === 'close' || waitSecondaryTp) ? <div className="ai-fold-item"><h4>止盈条件</h4><p>{tpSum.full}</p></div> : null}
+            {hasInv && invSum && (invSum.truncated || action === 'close') ? <div className="ai-fold-item"><h4>认错 / 失效条件</h4><p>{invSum.full}</p></div> : null}
+            {hasRisk && riskSum && (riskSum.truncated || action === 'hold' || action === 'wait') ? <div className="ai-fold-item"><h4>风险提示</h4><p>{riskSum.full}</p></div> : null}
+            {legRows.some(row => row.note.truncated) ? <div className="ai-fold-item">
+              <h4>合约腿完整说明</h4>
+              <ul>{legRows.filter(row => row.note.full).map(row => <li key={row.leg.symbol}><span className="mono">{row.leg.symbol}</span>：{row.note.full}</li>)}</ul>
+            </div> : null}
+          </div>
+        </details> : null}
       </div>}
     </section>
 
+    {trackedGroups.length ? <section className="panel ai-panel" aria-label="当前跟踪持仓组">
+      <div className="panel-h">
+        <h2>当前跟踪持仓组<span className="heading-detail">{trackedGroups.length} 组 · {totalTrackedLegs} 腿 · 支持新增不重叠组合</span></h2>
+      </div>
+      <div className="ai-tracked-grid">
+        {trackedGroups.map(group => {
+          const targeted = closeTargetIds.has(group.groupId);
+          return <div className={`ai-tracked-item${targeted ? ' is-target' : ''}`} key={group.groupId}>
+            <div className="tracked-group-head">
+              <div className="tracked-group-meta">
+                <strong>#{group.groupId}</strong>
+                <span>{strategyName(group.mode)}</span>
+                {targeted ? <span className="ai-pill warn">提案建议平仓</span> : null}
+                {group.originProposal ? <span>来源「{group.originProposal.title}」</span> : group.aiProposalId ? <span>提案 #{group.aiProposalId}</span> : null}
+                {group.acceptedAt ? <span>{utcMinute(group.acceptedAt)} UTC</span> : null}
+              </div>
+              <button type="button" className="button close-button tracked-group-close" disabled={data.account.busy || busyAction !== null} onClick={() => void prepareCloseGroup(group.groupId)}>平仓此组</button>
+            </div>
+            <div className="tracked-group-legs">
+              {group.legs.map(leg => <span className="tracked-leg-chip" key={`${group.groupId}|${leg.symbol}|${leg.side}`}>
+                <span className={`order-side ${leg.side === 'Buy' ? 'buy' : 'sell'}`}>{leg.side === 'Buy' ? '买' : '卖'}</span>
+                <span>{quantityText(leg.size)} {leg.symbol}</span>
+              </span>)}
+            </div>
+          </div>;
+        })}
+      </div>
+    </section> : null}
+
     {editor ? <details className="panel ai-panel ai-details">
-      <summary className="panel-h ai-summary"><h2>AI 提案设置与风控边界</h2><span className="muted">修订 #{editor.baseRevision}{dirty ? ' · 有未保存修改' : ''}{remoteChanged ? ` · 远端已更新至 #${data.revision}` : ''}</span></summary>
+      <summary className="panel-h ai-summary"><h2>AI 提案设置与风控边界</h2><span className="muted">{formatAiSettingsSummary(editor.baseSettings, editor.baseRevision)}{dirty ? ' · 有未保存修改' : ''}{remoteChanged ? ` · 远端已更新至 #${data.revision}` : ''}</span></summary>
       <div className="ai-details-body">
         {(settingsConflict || (remoteChanged && dirty)) ? <div className="ai-banner warn" role="status"><strong>服务端设置已被更新（当前编辑基于修订 #{editor.baseRevision}，远端为 #{data.revision}）</strong><p>为避免覆盖其他会话修改的风控边界，请先点「载入最新设置」后再重新确认保存。</p></div> : null}
         <div className="ai-form-grid">
@@ -475,10 +618,16 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
     </details> : null}
 
     <details className="panel ai-panel ai-details">
-      <summary className="panel-h ai-summary"><h2>提案记忆、历史记录与运行日志</h2><span className="muted">{data.proposals.length} 条提案 · {data.runs.length} 次运行</span></summary>
+      <summary className="panel-h ai-summary"><h2>运行状态、记忆与历史记录</h2><span className="muted">{data.proposals.length} 条提案 · {data.runs.length} 次运行</span></summary>
       <div className="ai-details-body">
+        <div className="ai-runtime-meta">
+          <span className="ai-pill">Bybit {data.account.account} · {data.account.positionCount} 笔持仓</span>
+          <span className="ai-pill">{data.news.configured ? (data.news.available === false ? 'EQN 快讯暂不可用' : 'EQN 快讯已接入') : 'EQN 快讯未启用'}</span>
+          <span className="ai-pill">{lastRun ? `上次 ${utcTime(lastRun.startedAt)} UTC · ${AI_RUN_STATUS_LABEL[lastRun.status]}${lastRun.durationMs !== null ? ` (${(lastRun.durationMs / 1000).toFixed(1)}s)` : ''}` : '尚无运行记录'}</span>
+          <span className="ai-pill">{data.provider}{data.settings.model ? ` · ${data.settings.model}` : ''}</span>
+        </div>
         <div className="ai-memory-box">
-          <h4>当前注入下次分析的记忆摘要</h4>
+          <h4>下次分析参考记忆</h4>
           <p><strong>上次判断：</strong>{data.memory.lastThesis ?? '暂无'}</p>
           <p><strong>上次止盈：</strong>{data.memory.lastTakeProfit ?? '暂无'}</p>
           <p><strong>上次失效：</strong>{data.memory.lastInvalidation ?? '暂无'}</p>

@@ -114,6 +114,37 @@ async function setupMultiGroupSite(t, proposalKind = 'open') {
         snapshotIndex: 100_000, snapshotAt: at, riskType: 'defined', crossExpiry: false,
         validationErrors: [], taskId: null, ignoredAt: null, executedAt: null,
       }, { supersedeOthers: true });
+    } else if (proposalKind === 'wait') {
+      aiStore.saveProposal({
+        id: '5555555555555555', runId: 'run5555555555555', createdAt: at, expiresAt: at + 86_400_000,
+        trigger: 'manual', status: 'active', fingerprint: 'fp-wait',
+        output: {
+          action: 'wait', closeGroupId: null, title: '波动率中性，暂且观望', strategyLabel: '空仓观望',
+          direction: 'neutral', confidence: 'medium', marketAssessment: 'IV 与 RV 差值收窄至 1%，曲面缺乏明显错价。',
+          thesis: '当前赔率不足，等待宏观事件后波差拉开再出手。',
+          takeProfitCondition: '不适用', invalidationCondition: 'IV-RV 扩至 +6% 或放量突破 105k 再评估', riskNotes: '无额外风险',
+          legs: [],
+        },
+        snapshotIndex: 100_000, snapshotAt: at, riskType: null, crossExpiry: false,
+        validationErrors: [], taskId: null, ignoredAt: null, executedAt: null,
+      }, { supersedeOthers: true });
+    } else if (proposalKind === 'hold_legacy') {
+      const longThesis = '现有两组合约均处于健康时间衰减区间且净 Greeks 保持中性。'
+        + '从跨期隐含波动率期限结构与近月 Gamma 暴露综合来看，当前提前调仓将产生不必要的双边点差损耗，'
+        + '因此继续持有原有组合等待止盈条件触发，并在每日美盘时段核对关键价位变化。';
+      aiStore.saveProposal({
+        id: '6666666666666666', runId: 'run6666666666666', createdAt: at, expiresAt: at + 86_400_000,
+        trigger: 'manual', status: 'active', fingerprint: 'fp-hold-legacy',
+        output: {
+          action: 'hold', closeGroupId: null, title: '两组合约健康，继续持有', strategyLabel: '继续持有',
+          direction: 'neutral', confidence: 'high', marketAssessment: '近月 IV 回落 2 个点，25D 偏度平稳。',
+          thesis: longThesis,
+          takeProfitCondition: '组合浮盈达 40% 平仓', invalidationCondition: '现货跌破 95k 止损', riskNotes: '无额外风险',
+          legs: [],
+        },
+        snapshotIndex: 100_000, snapshotAt: at, riskType: null, crossExpiry: false,
+        validationErrors: [], taskId: null, ignoredAt: null, executedAt: null,
+      }, { supersedeOthers: true });
     } else {
       aiStore.saveProposal({
         id: '4444444444444444', runId: 'run4444444444444', createdAt: at, expiresAt: at + 86_400_000,
@@ -140,11 +171,22 @@ describe('options AI multi-group UI', { concurrency: 2 }, () => {
     const page = await openPage(t, browser, site, viewport);
     await freeze(page, new Date(at).toISOString());
 
-    // 1) #/options/ai shows 2 tracked groups and allows opening a 3rd non-overlapping combo
+    // 1) #/options/ai shows decision-first open card (4 KPIs, 5-col legs, rules strip, collapsed details) + 2 tracked groups
     await page.goto(site.origin + '/#/options/ai');
     await visibleText(page.locator('.ai-status-bar'), /跟踪 2 组（4 腿）/);
+    await visibleText(page.locator('.ai-takeaway'), /独立看涨波段/);
+    assert.equal(await page.locator('.ai-kpi').count(), 4);
+    assert.equal(await page.locator('.ai-legs-table thead th').count(), 5);
+    await visibleText(page.locator('.ai-rules-strip'), /翻倍止盈/);
+    const subfold = page.locator('details.ai-subfold');
+    await subfold.waitFor();
+    assert.equal(await subfold.evaluate(el => el.hasAttribute('open')), false, '市场研判默认折叠');
+    await subfold.locator('summary').click();
+    await visibleText(subfold, /远月偏便宜/);
     await visibleText(page.getByRole('region', { name: '当前跟踪持仓组' }), new RegExp(`#${group1Id}`));
     await visibleText(page.getByRole('region', { name: '当前跟踪持仓组' }), /第一组看涨对角/);
+    const desktopOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    assert.ok(desktopOverflow <= 1, `open 页在 1280px 下不应横向溢出（overflow=${desktopOverflow}）`);
 
     const openBtn = page.getByRole('button', { name: '带入确认框新增开仓' });
     await openBtn.click();
@@ -206,5 +248,38 @@ describe('options AI multi-group UI', { concurrency: 2 }, () => {
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
       assert.ok(overflow <= 1, `${route} 在 390px 下不应整页横向溢出（overflow=${overflow}）`);
     }
+  });
+
+  test('精简视图分态展示：wait 隐藏占位与空表、hold 历史长文折叠展开且 1280/390 无溢出', async t => {
+    // 1) wait: hides KPIs, legs table, placeholder TP/risk, shows single watch condition
+    const waitEnv = await setupMultiGroupSite(t, 'wait');
+    const waitPage = await openPage(t, browser, waitEnv.site, mobile);
+    await freeze(waitPage, new Date(waitEnv.at).toISOString());
+    await waitPage.goto(waitEnv.site.origin + '/#/options/ai');
+    await visibleText(waitPage.locator('.ai-verdict-badge'), /暂且观望/);
+    await visibleText(waitPage.locator('.ai-rules-strip'), /观察条件/);
+    await visibleText(waitPage.locator('.ai-rules-strip'), /IV-RV 扩至 \+6%/);
+    assert.equal(await waitPage.locator('.ai-kpi').count(), 0);
+    assert.equal(await waitPage.locator('.ai-legs-table').count(), 0);
+    assert.equal(await waitPage.locator('.ai-rules-strip').filter({ hasText: '不适用' }).count(), 0);
+    const waitOverflow = await waitPage.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    assert.ok(waitOverflow <= 1, `wait 页在 390px 下不应横向溢出（overflow=${waitOverflow}）`);
+
+    // 2) hold with legacy long thesis: truncated preview by default, full text revealed in subfold
+    const holdEnv = await setupMultiGroupSite(t, 'hold_legacy');
+    const holdPage = await openPage(t, browser, holdEnv.site, viewport);
+    await freeze(holdPage, new Date(holdEnv.at).toISOString());
+    await holdPage.goto(holdEnv.site.origin + '/#/options/ai');
+    await visibleText(holdPage.locator('.ai-verdict-badge'), /继续持有/);
+    await visibleText(holdPage.locator('.ai-takeaway'), /现有两组合约均处于健康时间衰减区间/);
+    assert.equal(await holdPage.locator('.ai-takeaway').filter({ hasText: '核对关键价位变化' }).count(), 0, '旧长文默认仅展示精简摘要');
+    const fold = holdPage.locator('details.ai-subfold');
+    await visibleText(fold.locator('summary'), /展开完整分析与市场研判/);
+    assert.equal(await fold.evaluate(el => el.hasAttribute('open')), false);
+    await fold.locator('summary').click();
+    await visibleText(fold, /核对关键价位变化/);
+    await visibleText(fold, /近月 IV 回落 2 个点/);
+    const holdOverflow = await holdPage.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    assert.ok(holdOverflow <= 1, `hold 页在 1280px 下不应横向溢出（overflow=${holdOverflow}）`);
   });
 });

@@ -158,6 +158,7 @@ test('手动刷新单飞锁、冷却、L202 按 runId 精确中止，以及正�
     assert.equal(v.latest.live?.evaluation?.riskType, 'calendar_covered');
     assert.equal(env.notices.length, 1);
     assert.match(env.notices[0]!, /^期权 AI 提案：建议开仓/);
+    assert.match(env.notices[0]!, /卖 0\.1 .*、买 0\.1 /);
 
     // resolveOpenProposal returns server-side legs & limits
     const resolved = env.service.resolveOpenProposal(v.latest.proposal.id);
@@ -548,6 +549,35 @@ test('导航提示：只有与当前跟踪持仓不同的有效开仓、平仓�
     assert.equal(env.service.notice().pending?.id, added.id);
     env.advance(added.expiresAt - env.now());
     assert.deepEqual(env.service.notice(), { pending: null });
+  } finally {
+    await env.dispose();
+  }
+});
+
+test('飞书提案通知去重策略名并截断超长标题，同时保持路由前缀不变', async () => {
+  const NEAR_PUT = symbolOf(96_000, 'P', '15NOV26');
+  let nextOutput: Record<string, unknown> = validCrossExpiryOutput({
+    strategyLabel: '跨期看涨对角',
+    title: '跨期看涨对角：卖近买远收衰减',
+  });
+  const env = makeEnv(async () => ({ ok: true, output: nextOutput, durationMs: 15 }), { manualCooldownMs: 0 });
+  try {
+    await env.market.refresh();
+    env.service.refresh();
+    await until(() => env.service.view().running === null);
+    assert.equal(env.notices.length, 1);
+    assert.match(env.notices[0]!, /^期权 AI 提案：建议开仓（跨期看涨对角：卖近买远收衰减｜/);
+    assert.ok(!env.notices[0]!.includes('跨期看涨对角 · 跨期看涨对角'), '标题已包含策略名时不应重复拼接');
+
+    nextOutput = validCrossExpiryOutput({
+      strategyLabel: '单腿买看跌',
+      title: '这是一个故意超过四十八个汉字上限的超长提案标题用来验证飞书提醒不会输出长段落拖沓文案影响手机扫读体验',
+      legs: [{ symbol: NEAR_PUT, side: 'Buy', qty: '0.1', rationale: '买看跌' }],
+    });
+    env.service.refresh();
+    await until(() => env.service.view().running === null);
+    assert.equal(env.notices.length, 2);
+    assert.match(env.notices[1]!, /^期权 AI 提案：建议开仓（单腿买看跌 · .{47}…｜买 0\.1 /);
   } finally {
     await env.dispose();
   }

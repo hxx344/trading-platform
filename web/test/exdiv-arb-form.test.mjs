@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   autoRuleToDraft, defaultEventDraft, filterAndSortEvents, formatBp, formatCountdown,
-  formatCutoffUtc8, formatFundingFlow, formatFundingNet, settingsToDraft, validateAutoRuleDraft, validateEventDraft,
-  validateSettingsDraft,
+  formatCutoffUtc8, formatFundingFlow, formatFundingNet, formatPlanCountdown, formatPlanQty, formatSignedQty, PLAN_PHASES, planPriceLabel,
+  settingsToDraft, validateAutoRuleDraft, validateEventDraft, validatePlanPrices, validateSettingsDraft,
 } from '../src/exdiv-arb-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
 import { breadcrumbOf, navEntries } from '../src/workspace-nav.ts';
@@ -188,4 +188,116 @@ test('未编辑的规则重新载入，只有相同交易条件且仍启用的�
   const opts = { maxSingleNotionalUsd: 2000, unverifiedExemption: true };
   assert.equal(validateAutoRuleDraft(draft('CCC'), opts).ok, false);
   assert.equal(validateAutoRuleDraft({ ...draft('CCC'), confirmUnverifiedExemption: true }, opts).ok, true);
+});
+
+test('高情景金额只在路径 A/B 生效，须大于 0 且不低于保守值', () => {
+  const base = {
+    ...defaultEventDraft('A'), name: 'KORU 单次调仓', exDate: '2026-12-29', leg1Symbol: 'KORUUSDT', leg1DividendUsd: '0.15',
+    leg2Symbol: 'EWYUSDT', hedgeRatio: '3',
+  };
+  const plain = validateEventDraft(base);
+  assert.equal(plain.ok, true);
+  assert.equal('dividendHighUsd' in plain.payload, false);
+  const high = validateEventDraft({ ...base, dividendHighUsd: '0.41' });
+  assert.equal(high.ok, true);
+  assert.equal(high.payload.dividendHighUsd, 0.41);
+  assert.equal(validateEventDraft({ ...base, dividendHighUsd: '0.15' }).ok, true);
+  assert.equal(validateEventDraft({ ...base, dividendHighUsd: '0.1' }).ok, false);
+  assert.equal(validateEventDraft({ ...base, dividendHighUsd: '0.41 美元' }).ok, false);
+  assert.equal(validateEventDraft({ ...base, dividendHighUsd: '-1' }).ok, false);
+  assert.equal(validateEventDraft({ ...base, dividendHighUsd: '   ' }).ok, true);
+
+  const pathC = validateEventDraft({
+    path: 'C', name: 'URNM 跨所', issuer: 'Sprott', exDate: '2026-12-17', leg1Symbol: 'xyz:URNM', leg1DividendUsd: '2.3',
+    leg2Symbol: 'URNMUSDT', leg2OpenSide: 'long', leg2DividendUsd: '0', hedgeRatio: '1', notes: '年度分红', enabled: true,
+    dividendHighUsd: '5',
+  });
+  assert.equal(pathC.ok, true);
+  assert.equal('dividendHighUsd' in pathC.payload, false);
+});
+
+test('带调仓计划的规则提前量放宽到 7 天，金额为推算时实盘规则须另行确认', () => {
+  const rule = {
+    eventId: 'seed-a-koru-ewy-2026-12-29', expectedEntryTerms: 'terms', enabled: true, mode: 'live',
+    entryLeadMinutes: '7200', entryStopBeforeMinutes: '5', minNetYieldBp: '0', maxNegFundingBp: '50',
+    sliceNotionalUsd: '500', maxTotalNotionalUsd: '1500', exitAfterCutoffMinutes: '15',
+    confirmUnverifiedExemption: false, confirmEstimatedDividend: false,
+  };
+  const opts = { maxSingleNotionalUsd: 2000, unverifiedExemption: false };
+  // 普通事件仍以 3 天为上限。
+  assert.equal(validateAutoRuleDraft(rule, opts).ok, false);
+  const planOpts = { ...opts, maxLeadMinutes: 10_080, estimatedDividend: true };
+  const unconfirmed = validateAutoRuleDraft(rule, planOpts);
+  assert.equal(unconfirmed.ok, false);
+  assert.match(unconfirmed.error, /金额未经发行方公告/);
+  const confirmed = validateAutoRuleDraft({ ...rule, confirmEstimatedDividend: true }, planOpts);
+  assert.equal(confirmed.ok, true);
+  assert.deepEqual([confirmed.payload.entryLeadMinutes, confirmed.payload.confirmEstimatedDividend], [7200, true]);
+  assert.equal(validateAutoRuleDraft({ ...rule, entryLeadMinutes: '10081', confirmEstimatedDividend: true }, planOpts).ok, false);
+  // 模拟盘与停用的规则不要求确认；豁免确认不能替代金额确认。
+  assert.equal(validateAutoRuleDraft({ ...rule, mode: 'shadow' }, planOpts).ok, true);
+  assert.equal(validateAutoRuleDraft({ ...rule, enabled: false }, planOpts).ok, true);
+  assert.equal(validateAutoRuleDraft({ ...rule, confirmUnverifiedExemption: true }, planOpts).ok, false);
+
+  const saved = {
+    eventId: 'same', enabled: true, mode: 'live', entryTerms: 'AAA', confirmUnverifiedExemption: false, confirmEstimatedDividend: true,
+    entryLeadMinutes: 7200, entryStopBeforeMinutes: 5, minNetYieldBp: 0, maxNegFundingBp: 50, sliceNotionalUsd: 500,
+    maxTotalNotionalUsd: 1500, exitAfterCutoffMinutes: 15,
+  };
+  const draft = (terms, patch = {}) => autoRuleToDraft({ ...saved, ...patch }, saved.eventId, undefined, terms);
+  assert.equal(draft('AAA').confirmEstimatedDividend, true);
+  assert.equal(draft('BBB').confirmEstimatedDividend, false);
+  assert.equal(draft('AAA', { mode: 'shadow' }).confirmEstimatedDividend, false);
+  assert.equal(draft('AAA', { enabled: false }).confirmEstimatedDividend, false);
+  assert.equal(draft('AAA', { confirmEstimatedDividend: undefined }).confirmEstimatedDividend, false);
+});
+
+test('合约贴水提醒阈值：旧设置缺省为 50，范围 0–2000', () => {
+  const draft = settingsToDraft({
+    mode: 'shadow', binanceSource: 'oil', defaultNotionalUsd: 500, maxSingleNotionalUsd: 2000, maxSlippageBp: 40,
+    maxQuoteAgeMs: 25_000, binanceTakerFeeBp: 4, hlTakerFeeBp: 4.5, alertMinNetYieldBp: 80, alertOpportunityEnabled: true,
+    defaultExitHoldMinutes: 15, exemptSymbols: ['KORUUSDT'], revision: 3, updatedAt: 1000,
+  });
+  assert.equal(draft.planDiscountAlertBp, '50');
+  const saved = validateSettingsDraft({ ...draft, planDiscountAlertBp: '0' });
+  assert.equal(saved.ok, true);
+  assert.equal(saved.payload.planDiscountAlertBp, 0);
+  assert.equal(validateSettingsDraft({ ...draft, planDiscountAlertBp: '2000' }).ok, true);
+  assert.equal(validateSettingsDraft({ ...draft, planDiscountAlertBp: '2001' }).ok, false);
+  assert.equal(validateSettingsDraft({ ...draft, planDiscountAlertBp: '' }).ok, false);
+  assert.equal(validateSettingsDraft({ ...draft, planDiscountAlertBp: '50bp' }).ok, false);
+});
+
+test('调仓计划的阶段倒计时、带符号数量与人工收盘价校验', () => {
+  assert.deepEqual(PLAN_PHASES.map(p => p.id), ['pre_anchor', 'entry', 'frozen', 'rebalance', 'post']);
+  const t0 = Date.UTC(2026, 11, 24, 18, 0);
+  const min = 60_000;
+  const plan = (phase, nextPhaseAt, settling = false) => ({ phase, settling, nextPhaseAt, cutoffUtcMs: t0 + 6000 * min });
+  assert.equal(formatPlanCountdown(plan('pre_anchor', t0 + 2 * min, true), t0 + 30_000), '锚定收盘价落定中，2分后进入建仓期');
+  assert.equal(formatPlanCountdown(plan('pre_anchor', t0 + 2 * min), t0 - 58 * min), '距建仓期 1时 0分');
+  assert.equal(formatPlanCountdown(plan('entry', t0 + (4 * 1440 + 170) * min), t0), '距冻结 4天 2时');
+  assert.equal(formatPlanCountdown(plan('frozen', t0 + 125 * min), t0), '距调仓窗口 2时 5分');
+  assert.equal(formatPlanCountdown(plan('rebalance', t0 + 25 * min), t0), '距自动窗口结束 25分');
+  // 状态刷新滞后、阶段时刻已过时不显示负数。
+  assert.equal(formatPlanCountdown(plan('entry', t0 - min), t0), '距冻结 0分');
+  assert.equal(formatPlanCountdown(plan('post', null), t0), formatCountdown(6000 * min));
+
+  assert.equal(formatSignedQty(null), '—');
+  assert.equal(formatSignedQty('0'), '持平');
+  assert.equal(formatSignedQty('0.00'), '持平');
+  assert.equal(formatSignedQty('0.24'), '+0.24');
+  assert.equal(formatSignedQty('-0.25'), '-0.25');
+  assert.equal(formatPlanQty(null), '—');
+  assert.equal(formatPlanQty('10.522058823529411764'), '10.5221');
+  assert.equal(formatPlanQty('6.25'), '6.25');
+  assert.equal(formatPlanQty('10.120000'), '10.12');
+
+  assert.deepEqual(validatePlanPrices(' 150.00 ', '144'), { ok: true, payload: { leg1: '150.00', leg2: '144' } });
+  for (const [leg1, leg2] of [['0', '144'], ['150', '-1'], ['1.123456789', '1'], ['12345678', '1'], ['abc', '1'], ['150', ''], ['1e3', '1']]) {
+    assert.equal(validatePlanPrices(leg1, leg2).ok, false, `${leg1} / ${leg2}`);
+  }
+  assert.equal(planPriceLabel(null, 'KORUUSDT', 'EWYUSDT'), '未采集');
+  assert.equal(planPriceLabel({ leg1: '150', leg2: '144', source: 'index', capturedAt: 1 }, 'KORUUSDT', 'EWYUSDT'),
+    'KORUUSDT 150 / EWYUSDT 144（指数价自动采集）');
+  assert.match(planPriceLabel({ leg1: '150', leg2: '144', source: 'manual', capturedAt: 1 }, 'KORUUSDT', 'EWYUSDT'), /人工录入/);
 });

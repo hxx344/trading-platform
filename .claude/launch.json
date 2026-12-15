@@ -82,6 +82,16 @@
         "4742"
       ],
       "port": 4742
+    },
+    {
+      "name": "exdiv-arb-preview",
+      "runtimeExecutable": "node",
+      "runtimeArgs": [
+        "scripts/dev-exdiv-arb.ts",
+        "--port",
+        "4742"
+      ],
+      "port": 4742
     }
   ]
 }

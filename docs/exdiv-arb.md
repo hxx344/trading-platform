@@ -6,9 +6,9 @@
 
 ---
 
-## KORU 12/29 事件与单次调仓计划（R3，方案已定、待编码，回滚版本 v0.285.0）
+## KORU 12/29 事件与单次调仓计划（R3，回滚版本 v0.285.0）
 
-> 本节是编码前的对齐稿。实现完成后把实际做法回填到这里，并去掉「待编码」。
+> 已按本节实现，尚未发布；独立审查与发布另行进行。与方案有出入的地方记在《实际做法》小节。
 
 ### 背景与数字来源
 
@@ -58,13 +58,39 @@
 10. **收益预估**：高低两档金额各算一行，毛收益减去开仓成本（已开仓用持仓记录的成交均价，否则按盘口估）、预计调仓手续费、平仓成本、已发生与预计的资金费，以及开仓时合约相对理论价的贴水，给出按首腿名义的 bp 与美元。持仓目前不记录手续费和资金费，这两项都按设置里的费率和公开结算费率估算，页面标明是估算值。
 11. **告警**（飞书「除息套利」组）：进度类（`exdiv-arb-progress`）为锚定价或调仓价已采集、调仓完成或无需调仓、KORU 贴水超过阈值（默认 50bp）；高优先级（`exdiv-arb-fault`）为调仓失败或结果未知、调仓窗口内未完成、交叉校验超限、价格采集失败。现有故障与进度告警没有去重，本次新增的按状态触发的几类（贴水、窗口未完成、采集失败）用 `alert_dedup` 限频，避免每 15 秒一轮重复推送。
 
+### 实际做法（编码后回填）
+
+行为各条按上文实现，下面只记落点、文档里没写到的细节和与上文有出入的地方。
+
+- **代码落点**　`rebalance.ts` 放纯函数：`planPhase`、`planEntryBase`、`planOpenBlock`、`hedgeTargetQty`、`rebalancedTargetQty`、`planDelta`、`planCrossCheck`、`planBelowFloor`、`planTheoPrice`、`normalizePlanPrice`。目标数量、差额和归零保护用 `src/decimal.ts` 的定点整数运算，浮点只用于展示和阈值比较。执行器新增 `saveRebalancePlan`、`buildRebalancePreview`、`runRebalance`、`confirmRebalance`、`capturePlanPrice`、`settlePlanPositions`、`evaluateRebalancePlans`、`planViews`、`evaluatePlanAlerts`。调度器不改：计划评估挂在 `evaluateAutoRules` 开头（不要求配置了自动规则），状态类告警挂在 `evaluateOpportunityAlerts` 开头。
+- **阶段边界**　锚定收盘后的 2 分钟归入「锚定前」并标 `settling`，页面显示「落定中」。调仓窗口是调仓收盘后 2–30 分钟，30 分钟后为「调仓后」；手动调仓入口在两个阶段都可用，自动调仓只在窗口内。
+- **开仓**　带计划的事件在预览与首腿成交后两处都按 `floorToStep(|L| × 首腿数量 × 收盘价比)` 算对冲数量。预览把所用的倍数、两腿收盘价和阶段记进 `hedgeBase`，受理事务内与首腿发送前各复核一次，变了就拒绝（`plan_changed`）或不发首腿。新增护栏：按收盘价换算的对冲名义与「倍数 × 首腿名义」的比值不在 0.5–2 之间时拒绝开仓（`plan_ratio_implausible`），用来挡住录错的收盘价。调仓收盘后新开的仓以调仓收盘价为锚，`hedgePlan.status` 记 `not_needed`。自动规则对带计划的事件只在建仓期开仓，调仓收盘后的新开仓只留给手动。
+- **调仓目标**　旧目标不直接用开仓时存下的数值，而是按持仓当前的首腿数量和抄录的锚定价重算，部分平仓后两腿仍然对得上。差额按合约步长向零取整：加仓不多买，减仓不多卖。
+- **预览不写库**　「偏差低于下限视同完成」由调度轮标记（`hedgePlan.status = done`，备注写明差额与下限）；预览遇到低于下限只返回 409 `below_rebalance_floor`。人工改写调仓价后，尚未执行过调仓、只是被判为低于下限的持仓回到待调仓并按新价重新判定。
+- **受理与锁定**　调仓受理时在同一事务里落库任务与订单号、`revision` 加一、把所用的调仓收盘价写进 `hedgePlan.rebalance`（此后事件上再改价不影响这笔持仓）、`jobs` 加一，自动来源同时 `autoAttempts` 加一。交叉校验超限而未确认返回 400 `cross_check_confirm_required`。`rebalance-plan`（保存收盘价与自动开关）也登记进交易请求操作表与写路径表，和 `rebalance` 一样有幂等回执。
+- **核单与恢复**　`recoverInFlight` 把在途调仓任务连同持仓转待核对。`reconcilePosition` 的单腿分支按 `受理时的对冲腿数量 ± 累计成交` 重算 `leg2Qty`，重复核单结果相同。任务里落库为 `pending` 的腿（发单前中断，从未发出）核单时也按原订单号查一次，交易所没有可归属的成交才按零成交核清；不这样做的话这类任务只能靠「解除异常」，会把仍在场上的持仓一起丢掉。核清后不直接把计划标为完成，由下一轮调度或再次预览收口。
+- **带计划的事件不能改交易条件**　页面编辑这类事件时路径、日期、交易腿、配比和切价时刻被锁定（409 `plan_event_locked`），金额、备注和启停照常可改。
+- **新增设置项** `planDiscountAlertBp`（默认 50，0 为关闭，范围 0–2000）：合约价相对理论价的贴水超过它时发进度提醒。
+- **告警限频**　贴水、交叉校验超限、自动调仓已停止各 60 分钟一次，窗口内未完成、价格采集失败各 30 分钟一次，都走 `alert_dedup`。
+- **收益预估的口径**　有实盘持仓按实盘合计，否则按模拟盘合计，都没有时按默认名义额做未开仓测算。未开仓测算的预计资金费从最早可建仓的时刻（锚定收盘后 2 分钟）起算。「开仓贴水损益」是开仓成交价相对当时理论价的差乘以首腿数量。
+- **「已跨过下一个收盘」的提示**　按调仓收盘后 24 小时近似，不查交易日历。
+- **页面倒计时**　用状态接口返回的服务器时刻（每 5 秒刷新），不用浏览器时钟。
+- **替身后端**　`scripts/dev-exdiv-arb.ts` 加了模块内的虚拟时钟：启动参数 `--phase pre|entry|frozen|rebalance|post`，或登录后访问 `GET /api/exdiv-arb/dev/phase?to=<阶段>` 切换。这条路由只在替身脚本里注册，正式服务没有。替身里预览的「剩余秒数」是拿虚拟时钟的过期时刻减浏览器时钟，数值无意义，服务端仍按 20 秒过期。
+
+清单外改动的文件与理由：
+
+- `web/src/api.ts`、`web/test/api.test.mjs`：`POST /preview/rebalance` 是只读预览，须登记进查询类 POST 的名单，否则会被当成写请求要求回执。
+- `web/src/DomainTradeRecovery.tsx`：新增的两个操作名 `rebalance`、`rebalance-plan` 需要中文标签，页面刷新后恢复在途请求时才显示得出来。
+- `.claude/launch.json`：新增 `exdiv-arb-preview`，供浏览器验收启动替身后端。
+- `src/service/exdiv-arb.ts` 在清单内但没有改动：它已经支持注入时钟。
+
 ### 影响面
 
 - 只影响带 `rebalancePlan` 的事件。其余路径 A、B、C 事件的开仓配比、平仓、自动规则与测算不变；`dividendHighUsd` 为空时确认门禁不出现。
-- 独立库仍是 JSON 列，`user_version` 不变。新增 meta 键 `seeded_v4`，事件、持仓、任务的 JSON 增加可选字段，任务 `action` 增加 `rebalance`。
+- 独立库仍是 JSON 列，`user_version` 不变。新增 meta 键 `seeded_v4`，事件、持仓、任务、规则与设置的 JSON 增加可选字段（事件 `dividendHighUsd`、`rebalancePlan`，持仓 `hedgePlan`、`rebalanceRealizedUsd`，任务 `hedgeBase`、`rebalance`，规则 `confirmEstimatedDividend`，设置 `planDiscountAlertBp`），任务 `action` 增加 `rebalance`。
 - 行情采集新增三类公开读取：`premiumIndex` 里的指数价（现在只取标记价）、币安指数价 1 分钟线（取收盘前最后一根的收盘价）与资金费历史。不新增账户权限，不改账户与凭据。
 - 阶段判定用引擎注入的时钟。调度器自身用系统时钟计间隔，不影响阶段。
-- 涉及文件：`src/exdiv-arb/{types,calendar,pricing,market-feed,executor,store,http}.ts`、新增 `src/exdiv-arb/rebalance.ts`（纯函数：阶段、目标数量、交叉校验）、`src/service/exdiv-arb.ts`、`web/src/{ExDivArbPage.tsx,exdiv-arb-form.ts}` 与样式、`scripts/dev-exdiv-arb.ts`、`test/exdiv-arb-*.test.ts`、`web/test/exdiv-arb-form.test.mjs`、本文与审查记录。不改主库、其他模块、安装脚本与 systemd 单元。
+- 涉及文件：`src/exdiv-arb/{types,calendar,pricing,market-feed,executor,store,http}.ts`、新增 `src/exdiv-arb/rebalance.ts`（纯函数：阶段、目标数量、交叉校验）、`src/service/exdiv-arb.ts`、`web/src/{ExDivArbPage.tsx,exdiv-arb-form.ts}` 与样式、`scripts/dev-exdiv-arb.ts`、`test/exdiv-arb-*.test.ts`、`web/test/exdiv-arb-form.test.mjs`、本文与审查记录；另有四个清单外的文件，理由见《实际做法》末尾。不改主库、其他模块、安装脚本与 systemd 单元。
 
 ### 失败与回滚
 
@@ -74,7 +100,12 @@
 - 进程在调仓途中重启：`recoverInFlight` 把未终结的调仓任务转待核对，处理方式同开平仓。
 - 调仓窗口内没有完成（未开自动、行情过期、账户不可用）：高优先级告警，手动调仓入口一直可用到平仓。
 - 金额低于保守值或币安未免调：属于策略风险，不由程序兜底。页面在公告前一直显示「推算」和两项确认。
-- 回滚：先关闭自动规则与自动调仓，确认没有未终结的调仓任务，核清持仓，备份独立库，执行 `sudo bash install.sh --version v0.285.0`。旧版忽略新增字段：已有持仓按库里记录的两腿数量平仓，数量仍然正确；新开仓回到按现价固定 3 倍配比；调仓累计的已实现盈亏不计入旧版的平仓结算，需人工补记。旧版对历史里的 `rebalance` 任务的容忍度在编码阶段核对并写回本节。
+- 回滚：先关闭自动规则与自动调仓，确认没有未终结的调仓任务，核清持仓，备份独立库，执行 `sudo bash install.sh --version v0.285.0`。旧版忽略新增字段：已有持仓按库里记录的两腿数量平仓，数量仍然正确；新开仓回到按现价固定 3 倍配比；调仓累计的已实现盈亏不计入旧版的平仓结算，需人工补记。
+- 旧版（v0.285.0）读到新数据时的表现，已对照旧版源码核对：
+  - 新增字段一律被忽略。旧版保存设置时会丢掉 `planDiscountAlertBp`，再升级回来时取默认值 50；旧版保存自动规则会丢掉 `confirmEstimatedDividend`，再升级后实盘规则需重新勾选。
+  - 已终结的 `rebalance` 任务只出现在执行流水里，旧页面把它显示成「平仓」，不影响持仓与结算。
+  - 未终结的 `rebalance` 任务旧版处理不了：启动时 `recoverInFlight` 会把它和持仓转待核对，但旧版 `reconcilePosition` 按两条腿、`reduceOnly` 与平仓一致来核，加仓单会一直停在待核对，减仓单报 409 `position_changed`，只能靠「解除异常」，而解除会把仍在场上的持仓标为已关闭。所以回滚前必须先在新版里把调仓任务核清，这一步不能省。
+  - 旧版不认识 `rebalancePlan`：KORU 事件在旧版里是普通路径 A 事件，任何时刻都能按现价 3 倍配比开仓，也不会提示调仓。回滚后如仍持有本事件的仓位，调仓只能人工在交易所完成。
 
 ### 本次不做
 
@@ -86,6 +117,8 @@
 - 页面上新建或编辑调仓计划的日期与倍数，本期只随内置事件提供，页面只能改两次收盘价和自动开关。
 
 ### 验证
+
+编码阶段实际做了的：`pnpm check` 与 `pnpm build:web` 通过；浏览器用替身后端走了锚定前、建仓期（模拟盘开仓）、冻结、调仓窗口（人工录入调仓价、交叉校验超限确认、模拟盘调仓）、调仓后（开启自动调仓开关）与设置页，1280px 看了前四个阶段，390px 看了调仓窗口、调仓后和设置页，页面无横向溢出，控制台没有 CSP 报错（只有替身后端不提供的外壳接口 404）。测试按下列各条写在 `test/exdiv-arb-rebalance.test.ts` 与 `web/test/exdiv-arb-form.test.mjs`，只在 GitHub CI 上运行。真实账户上没有做任何验证。
 
 - 纯函数：阶段判定（含 12/24 提前收盘与冬令时）、目标数量与差额取整、反向倍数、交叉校验与归零保护。
 - 执行器：建仓期按锚定价配比、调仓加仓与减仓、低于下限不下单、部分成交后余量、结果未知不重发并转待核对、同请求重放、过期持仓版本、与平仓任务互斥、同账户外部占用拦截、调仓途中重启恢复、自动调仓只执行一次且超过 3 次停止、影子模式。

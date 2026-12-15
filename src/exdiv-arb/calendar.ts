@@ -163,9 +163,16 @@ export function applyExemption(event: ExDivEvent, exempt: ReadonlySet<string>): 
 
 /** 自动规则只绑定影响开仓的事件参数，备注和发行方文案不影响退出与开仓。 */
 export function autoEntryTerms(event: ExDivEvent): string {
-  const { path, exDate, cutoffUtcMs, leg1, leg2, binanceDividendUsd } = event;
+  const { path, exDate, cutoffUtcMs, leg1, leg2, binanceDividendUsd, dividendHighUsd, rebalancePlan } = event;
   const leg = (l: typeof leg1) => [l.venue, l.symbol, l.openSide, l.notionalRatio, l.dividendUsd];
-  return JSON.stringify([path, exDate, cutoffUtcMs, leg(leg1), leg(leg2), binanceDividendUsd]);
+  const terms: unknown[] = [path, exDate, cutoffUtcMs, leg(leg1), leg(leg2), binanceDividendUsd];
+  // 只在有值时追加，没有这两项的旧事件得到与升级前相同的字符串，已保存的规则不会被判为需要复核。
+  // 调仓计划只计入倍数和两个收盘时刻；采集到的价格不计入，自动采价后规则不必重存。
+  if (dividendHighUsd !== undefined || rebalancePlan) {
+    terms.push(dividendHighUsd ?? null);
+    if (rebalancePlan) terms.push([rebalancePlan.leverage, rebalancePlan.anchorCloseUtcMs, rebalancePlan.rebalanceCloseUtcMs]);
+  }
+  return JSON.stringify(terms);
 }
 
 export function normalizeVenueSymbol(venue: ExDivVenue, raw: string, label: string): string {
@@ -233,6 +240,12 @@ export function parseEventInput(
     throw new ContractError(400, 'invalid_dividend', '至少一条腿的预计分红金额须大于 0');
   }
 
+  const dividendHighUsd = body.dividendHighUsd;
+  if (dividendHighUsd !== undefined && (path === 'C' || typeof dividendHighUsd !== 'number' || !Number.isFinite(dividendHighUsd)
+    || dividendHighUsd < leg1DividendUsd || dividendHighUsd <= 0 || dividendHighUsd > 1000)) {
+    throw new ContractError(400, 'invalid_dividend', '高情景每股金额须为不低于保守金额的正数（至多 1000 USD），仅适用于路径 A、B');
+  }
+
   const hedgeRatio = Number(body.hedgeRatio);
   if (!Number.isFinite(hedgeRatio) || hedgeRatio < 0.1 || hedgeRatio > 5) {
     throw new ContractError(400, 'invalid_ratio', '对冲名义比例须在 0.1–5 之间');
@@ -278,6 +291,7 @@ export function parseEventInput(
     cutoffUtcMs,
     ...(binanceDividendUsd !== undefined ? { binanceDividendUsd } : {}),
     ...(capitalGainHighUsd !== undefined ? { capitalGainHighUsd } : {}),
+    ...(dividendHighUsd !== undefined ? { dividendHighUsd } : {}),
     leg1: {
       venue: leg1Venue,
       symbol: leg1Symbol,
@@ -305,12 +319,36 @@ export function parseEventInput(
  * 内置种子除息机会（2026 年 12 月经发行方公告与 Binance/HL 合约目录核实的数据）。
  * 注：所有预估每股分红均可由用户在页面中按发行方最新正式公告随时更新，严禁盲信第三方日历站。
  */
+export const KORU_PLAN_EVENT_ID = 'seed-a-koru-ewy-2026-12-29';
+
 export function buildSeedEvents(nowMs: number = Date.now()): ExDivEvent[] {
   const make = (input: ExDivEventInput & { id: string }): ExDivEvent => ({
     ...parseEventInput(input, nowMs),
     builtin: true,
   });
   return [
+    // 带单次调仓计划的路径 A 事件：12/24 13:00（纽交所提前收盘）到 12/28 16:00（美东）之间没有净值重置。
+    {
+      ...make({
+        id: KORU_PLAN_EVENT_ID,
+        path: 'A',
+        name: 'KORU 做空 + EWY 做多（韩国 3x，单次调仓）',
+        issuer: 'Direxion 年末收益分配（金额为推算）',
+        exDate: '2026-12-29',
+        leg1Symbol: 'KORUUSDT',
+        leg1DividendUsd: 0.15,
+        dividendHighUsd: 0.41,
+        leg2Symbol: 'EWYUSDT',
+        hedgeRatio: 3,
+        notes: '推算：KORU 12/14 持有 2,832,553 股 EWY，EWY 12/15 每股派 $16.081677，全额转派约 $0.41，只转派普通收益约 $0.15。Direxion 于美东 12/28 收盘后公布实际数，公告后请改写金额并清空高情景。',
+      }),
+      rebalancePlan: {
+        leverage: 3,
+        anchorCloseUtcMs: nyLocalToUtcMs('2026-12-24', 13, 0),
+        rebalanceCloseUtcMs: nyLocalToUtcMs('2026-12-28', 16, 0),
+        autoRebalance: false,
+      },
+    },
     // Path B — 站内双空零 Delta（优先展示：无跨所保证金割裂，零资金费摩擦）
     make({
       id: 'seed-b-soxs-soxl-2026-12-29',

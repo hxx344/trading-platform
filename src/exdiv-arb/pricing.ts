@@ -1,5 +1,6 @@
 // 除息套利净收益定价引擎（纯函数，覆盖路径 A / B / C；docs/exdiv-arb.md）。
 import { computeNyCutoffUtcMs, isNyStandardTime } from './calendar.ts';
+import { planOpenBlock } from './rebalance.ts';
 import type {
   DepthLevel, ExDivEvent, ExDivEventQuote, ExDivLegQuote, ExDivPricing,
   ExDivSide, ExDivWarningCode,
@@ -59,6 +60,8 @@ export function openBlockReason(event: ExDivEvent, at: number, window = binanceD
     if (!(event.binanceDividendUsd > 0)) return '币安公告金额为零，仅观察';
   }
   if (event.path === 'A' && !(event.leg1.dividendUsd > 0)) return '本期分红待核，仅观察';
+  // 带单次调仓计划的事件只在建仓期（按锚定收盘配比）与调仓收盘落定后（按调仓收盘配比）接受新开仓。
+  if (event.path === 'A' && event.rebalancePlan) return planOpenBlock(event.rebalancePlan, at);
   return null;
 }
 
@@ -273,8 +276,12 @@ export function computeEventPricing(
   const totalCostBp = entryBasisBp + feeCostLeg1Bp + slippageCostLeg1Bp + fundingCostLeg1Bp;
   const netYieldLeg1Bp = grossDividendLeg1Bp - totalCostBp;
   const breakEvenDividendUsd = bnBpPerDollar > 0 ? Math.max(0, totalCostBp / bnBpPerDollar) : undefined;
-  const netYieldHighBp = bnBpPerDollar > 0 && event.binanceDividendUsd === undefined && event.capitalGainHighUsd !== undefined
-    ? round2(event.capitalGainHighUsd * bnBpPerDollar - totalCostBp) : undefined;
+  // 路径 A/B 的高情景金额只用于展示，门槛、排序与告警仍按 leg1.dividendUsd（保守值）。
+  const netYieldHighBp = event.path !== 'C'
+    ? (event.dividendHighUsd !== undefined && leg1Price > 0
+      ? round2((event.dividendHighUsd / leg1Price + ratio * div2Rate) * 10_000 - totalCostBp) : undefined)
+    : bnBpPerDollar > 0 && event.binanceDividendUsd === undefined && event.capitalGainHighUsd !== undefined
+      ? round2(event.capitalGainHighUsd * bnBpPerDollar - totalCostBp) : undefined;
   const netYieldTotalBp = netYieldLeg1Bp / (1 + ratio);
   const expectedPnlUsd = (notionalLeg1Usd * netYieldLeg1Bp) / 10_000;
 

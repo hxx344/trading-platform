@@ -22,6 +22,57 @@ export interface ExDivLegSpec {
   notionalRatio: number;
 }
 
+/** 一次美股收盘的双腿价格（十进制字符串，定点运算用）。 */
+export interface ExDivPlanPrices {
+  /** 首腿（杠杆 ETF）收盘价。 */
+  leg1: string;
+  /** 对冲腿（标的）收盘价。 */
+  leg2: string;
+  /** index 为币安指数价 1 分钟线自动采集，manual 为页面人工录入。 */
+  source: 'index' | 'manual';
+  capturedAt: number;
+}
+
+/** 单次调仓计划（仅路径 A）：锚定收盘后建仓，调仓收盘后把对冲腿调到新目标一次。 */
+export interface ExDivRebalancePlan {
+  /** 带符号的日内倍数，反向基金为负数。 */
+  leverage: number;
+  anchorCloseUtcMs: number;
+  rebalanceCloseUtcMs: number;
+  anchor?: ExDivPlanPrices;
+  rebalance?: ExDivPlanPrices;
+  /** 调仓窗口内是否自动执行，默认关闭。 */
+  autoRebalance: boolean;
+}
+
+export type ExDivPlanPhase = 'pre_anchor' | 'entry' | 'frozen' | 'rebalance' | 'post';
+
+/** 开仓时抄到任务与持仓上的配比依据，之后改事件上的价格不影响它。 */
+export interface ExDivHedgeBase {
+  leverage: number;
+  leg1: string;
+  leg2: string;
+  source: 'index' | 'manual';
+  /** anchor：按锚定收盘配比，调仓收盘后需调一次；rebalance：已按调仓收盘配比，无需调仓。 */
+  anchoredOn: 'anchor' | 'rebalance';
+  /** 开仓预览时的首腿理论价（基准收盘价 ×（1 + L × 对冲标的涨跌）），仅用于估算开仓贴水。 */
+  entryTheoPrice: number | null;
+}
+
+export interface ExDivHedgePlan extends ExDivHedgeBase {
+  /** 开仓时的目标对冲数量 |L| × 首腿数量 × 锚定价比（未按步长取整）。 */
+  targetQty: string;
+  status: 'pending' | 'done' | 'not_needed';
+  /** 首次受理调仓时锁定的调仓收盘价，之后不随事件上的改动变化。 */
+  rebalance?: { leg1: string; leg2: string; source: 'index' | 'manual' };
+  /** 已受理的调仓任务数（含手动）。 */
+  jobs: number;
+  /** 自动调仓已尝试次数，上限 3。 */
+  autoAttempts: number;
+  doneAt?: number;
+  doneNote?: string;
+}
+
 export interface ExDivEvent {
   id: string;
   path: ExDivPath;
@@ -37,6 +88,10 @@ export interface ExDivEvent {
   binanceDividendUsd?: number;
   /** iShares 资本利得预估上限，下限为 leg1.dividendUsd，不含普通股息。 */
   capitalGainHighUsd?: number;
+  /** 路径 A/B 高情景每股金额。有值即表示金额为推算、未经发行方公告，门槛与告警仍按 leg1.dividendUsd。 */
+  dividendHighUsd?: number;
+  /** 单次调仓计划（仅路径 A，本期只随内置事件提供）。 */
+  rebalancePlan?: ExDivRebalancePlan;
   /** Leg 1（主空腿，或 Path B 第一空腿）。 */
   leg1: ExDivLegSpec;
   /** Leg 2（对冲腿，或 Path B 第二空腿，或 Path C Binance 多腿）。 */
@@ -66,6 +121,8 @@ export interface ExDivEventInput {
   leg1Symbol: string;
   leg1DividendUsd: number;
   binanceDividendUsd?: number;
+  /** 路径 A/B 高情景每股金额，留空表示金额已按公告核对。 */
+  dividendHighUsd?: number;
   leg2Venue?: ExDivVenue;
   leg2Symbol: string;
   leg2OpenSide?: ExDivSide;
@@ -88,6 +145,8 @@ export interface ExDivLegQuote {
   ask: number;
   mid: number;
   markPrice: number;
+  /** 币安 premiumIndex 的指数价，HL 与旧夹具缺省。 */
+  indexPrice?: number | null;
   /** Binance 为单期资金费率（通常 8h，偶见 4h）；HL 为 1h 资金费率。小数形式，如 -0.0005 表示 -5 bp。 */
   fundingRate: number;
   fundingIntervalHours: number;
@@ -191,6 +250,8 @@ export interface ExDivAutoRule {
   exitAfterCutoffMinutes: number;
   /** 是否已显式确认未验证豁免名单的标的（仅 A/B unverified 有效）。 */
   confirmUnverifiedExemption: boolean;
+  /** 是否已确认「金额未经发行方公告」（仅带 dividendHighUsd 的实盘规则需要），旧规则缺省为 false。 */
+  confirmEstimatedDividend?: boolean;
   lastEvaluatedAt: number | null;
   lastAction: string | null;
   lastError: string | null;
@@ -225,7 +286,49 @@ export interface ExDivPreview {
   pricing: ExDivPricing;
   exemptionWarning: string | null;
   requiresUnverifiedConfirm: boolean;
+  /** 金额为推算（事件带 dividendHighUsd）时的提示与实盘确认要求。 */
+  estimatedDividendWarning?: string | null;
+  requiresEstimatedConfirm?: boolean;
+  /** 带调仓计划的事件：本次开仓所用的配比依据。 */
+  hedgeBase?: ExDivHedgeBase | null;
   crossSettlementWarning: string | null;
+  createdAt: number;
+  expiresAt: number;
+}
+
+/** 单腿调仓预览：只动对冲腿一条 IOC 委托。 */
+export interface ExDivRebalancePreview {
+  previewId: string;
+  eventId: string;
+  positionId: string;
+  action: 'rebalance';
+  mode: 'shadow' | 'live';
+  leg: {
+    venue: ExDivVenue;
+    symbol: string;
+    side: ExDivSide;
+    quantity: string;
+    limitPrice: string;
+    referencePrice: number;
+    notionalUsd: number;
+    reduceOnly: boolean;
+  };
+  currentQty: string;
+  oldTargetQty: string;
+  newTargetQty: string;
+  /** 带符号差额（已按步长取整），正数加仓、负数减仓。 */
+  deltaQty: string;
+  /** 1 + L·r。 */
+  factor: number;
+  /** 对冲标的调仓收盘价相对锚定价的涨跌（bp）。 */
+  leg2ChangeBp: number;
+  /** 首腿指数价实际涨跌与 1 + L·r 的偏差（bp）。 */
+  crossCheckBp: number;
+  requiresCrossCheckConfirm: boolean;
+  /** 不下单的名义下限（USD）。 */
+  floorUsd: number;
+  anchor: { leg1: string; leg2: string };
+  rebalance: { leg1: string; leg2: string; source: 'index' | 'manual' };
   createdAt: number;
   expiresAt: number;
 }
@@ -259,7 +362,7 @@ export interface ExDivJob {
   requestId: string;
   eventId: string;
   positionId: string | null;
-  action: 'open' | 'close';
+  action: 'open' | 'close' | 'rebalance';
   mode: 'shadow' | 'live';
   source: 'manual' | 'auto';
   status: ExDivJobStatus;
@@ -267,6 +370,10 @@ export interface ExDivJob {
   message: string | null;
   /** 平仓任务受理时该仓的剩余量，核单按此基数扣累计成交，避免重复扣减。 */
   closeStart?: { leg1Qty: string; leg2Qty: string };
+  /** 带调仓计划的开仓任务所用的配比依据，重启恢复与核单据此补建持仓上的 hedgePlan。 */
+  hedgeBase?: ExDivHedgeBase;
+  /** 调仓任务受理时的对冲腿数量与方向，核单按此基数加减累计成交，避免重复记账。 */
+  rebalance?: { startLeg2Qty: string; direction: 'increase' | 'decrease'; newTargetQty: string };
   legs: ExDivJobLeg[];
   createdAt: number;
   updatedAt: number;
@@ -299,6 +406,10 @@ export interface ExDivPosition {
   attentionReason: string | null;
   /** 开仓时已核对的币安公告，模拟结算不追溯采用后来修改的金额。 */
   shadowDividend?: { settlement: number; usd: number };
+  /** 单次调仓计划在本仓上的记录（开仓时抄入）。 */
+  hedgePlan?: ExDivHedgePlan;
+  /** 调仓减仓累计的已实现盈亏，整仓平完时并入 realizedPnlUsd。 */
+  rebalanceRealizedUsd?: number;
   openedAt: number;
   closedAt: number | null;
   updatedAt: number;
@@ -327,6 +438,8 @@ export interface ExDivSettings {
   defaultExitHoldMinutes: number;
   /** Binance 分红资金费豁免合约名单（路径 A/B 判定「豁免已核实」的依据，可在页面维护）。 */
   exemptSymbols: string[];
+  /** 调仓计划事件的首腿合约贴水告警阈值（bp，0 为不提醒）。旧库缺省按 50。 */
+  planDiscountAlertBp: number;
   revision: number;
   updatedAt: number;
 }
@@ -364,6 +477,85 @@ export interface ExDivEventRowView {
   openNotionalLeg1Usd: number;
 }
 
+export interface ExDivPlanEstimateRow {
+  label: string;
+  dividendUsd: number;
+  grossUsd: number;
+  openCostUsd: number;
+  rebalanceFeeUsd: number;
+  closeCostUsd: number;
+  /** 已发生（按公开结算费率估算）与预计的资金费，正数为支出。 */
+  fundingAccruedUsd: number;
+  fundingProjectedUsd: number;
+  /** 开仓时合约相对理论价的贴水成本，正数为成本。 */
+  entryDiscountUsd: number;
+  netUsd: number;
+  netBp: number;
+}
+
+export interface ExDivPlanPositionView {
+  positionId: string;
+  mode: 'shadow' | 'live';
+  status: ExDivPositionStatus;
+  hedgeStatus: 'pending' | 'done' | 'not_needed' | 'untracked';
+  hedgeNote: string | null;
+  leg1Qty: string;
+  leg2Qty: string;
+  /** 当前应持有的对冲数量：调仓价落定前为开仓目标，之后为新目标。 */
+  targetQty: string | null;
+  /** 带符号差额（按步长取整），正数需加仓。 */
+  deltaQty: string | null;
+  deltaUsd: number | null;
+  deltaPct: number | null;
+  belowFloor: boolean;
+  /** 调仓价落定前，按对冲标的当前价估算「若现在收盘」的调仓量。 */
+  ifCloseNowQty: string | null;
+  leg1PnlUsd: number | null;
+  leg2PnlUsd: number | null;
+  /** 按公开结算费率估算的累计资金费，正数为支出；读取不完整时为 null。 */
+  fundingUsd: number | null;
+  rebalanceRealizedUsd: number;
+  autoAttempts: number;
+}
+
+export interface ExDivPlanView {
+  eventId: string;
+  eventName: string;
+  leg1Symbol: string;
+  leg2Symbol: string;
+  leverage: number;
+  phase: ExDivPlanPhase;
+  /** 收盘后等价格落定的 2 分钟。 */
+  settling: boolean;
+  /** 下一次阶段切换的时刻，调仓后为 null。 */
+  nextPhaseAt: number | null;
+  anchorCloseUtcMs: number;
+  rebalanceCloseUtcMs: number;
+  cutoffUtcMs: number;
+  anchor: ExDivPlanPrices | null;
+  rebalance: ExDivPlanPrices | null;
+  autoRebalance: boolean;
+  /** 当前不能开仓的原因，可开仓时为 null。 */
+  openBlock: string | null;
+  market: {
+    /** 对冲标的自基准收盘（调仓价落定前为锚定收盘，之后为调仓收盘）以来的涨跌（bp）。 */
+    leg2ChangeBp: number | null;
+    leg1TheoPrice: number | null;
+    leg1Mid: number | null;
+    /** 首腿合约价相对理论价的偏离（bp，负数为贴水）。 */
+    leg1DiscountBp: number | null;
+    /** 币安溢价指数：(标记价 − 指数价) ÷ 指数价（bp）。 */
+    leg1PremiumBp: number | null;
+  };
+  crossCheck: { factor: number; leg2ChangeBp: number; deviationBp: number; exceeded: boolean; nearZero: boolean } | null;
+  positions: ExDivPlanPositionView[];
+  /** 估算口径：live / shadow 为已有持仓合计，reference 为按默认名义额的未开仓测算。 */
+  estimateBasis: 'live' | 'shadow' | 'reference';
+  estimateNotionalUsd: number;
+  estimates: ExDivPlanEstimateRow[];
+  notes: string[];
+}
+
 export interface ExDivStateView {
   now: number;
   settings: ExDivSettings;
@@ -371,6 +563,8 @@ export interface ExDivStateView {
   events: ExDivEventRowView[];
   positions: ExDivPosition[];
   recentJobs: ExDivJob[];
+  /** 带单次调仓计划的事件的阶段、价格、持仓差额与收益预估。 */
+  plans: ExDivPlanView[];
   /** 正在占用共享 Binance 账户的合约（含本模块活跃持仓与未决异常任务）。 */
   busySymbols: string[];
   /** 是否存在待人工核对的异常持仓/任务。 */

@@ -3,7 +3,7 @@
 // 严格遵循 L039/L084/L093/L095/L205/L212（写前落盘、按 Leg 1 实际成交比例对冲、不确定态不盲目重发、异常态保留 L205 锁）。
 import { createHash, randomUUID } from 'node:crypto';
 import { ContractError, exactKeys, type AccountBinding } from '../contracts.ts';
-import { cmp, floorToStep, fromUnits, sub, units } from '../decimal.ts';
+import { add, cmp, floorToStep, fromUnits, sub, units } from '../decimal.ts';
 import { VenueError, type OrderRequest, type VenueConnector } from '../connector.ts';
 import { createBinanceConnector } from '../live/binance.ts';
 import type { FetchLike } from '../live/http.ts';
@@ -13,12 +13,18 @@ import type { ExDivAccountsManager } from './accounts.ts';
 import { autoEntryTerms, normalizeExemptSymbols, parseEventInput } from './calendar.ts';
 import { formatHlPrice, formatHlSize, generateHlCloid, type HlXyzClient } from './hl-xyz-client.ts';
 import type { ExDivMarketFeed } from './market-feed.ts';
-import { binanceDividendWindow, computeEventPricing, openBlockReason } from './pricing.ts';
+import { binanceDividendWindow, computeEventPricing, countBinanceFundingSettlements, openBlockReason } from './pricing.ts';
+import {
+  hedgeTargetQty, normalizePlanPrice, PLAN_AUTO_MAX_ATTEMPTS, PLAN_AUTO_WINDOW_MS, PLAN_SETTLE_MS,
+  planBelowFloor, planCrossCheck, planDelta, planEntryBase, planOpenBlock, planPhase, planTheoPrice, rebalancedTargetQty,
+} from './rebalance.ts';
 import type { ExDivStore, TradeRequestRecord } from './store.ts';
 import {
   sanitizeErrorText, type ExDivAutoRule, type ExDivEvent, type ExDivEventQuote, type ExDivEventRowView,
-  type ExDivJob, type ExDivJobLeg, type ExDivLegQuote, type ExDivMode, type ExDivPosition,
-  type ExDivPreview, type ExDivSettings, type ExDivSide, type ExDivStateView, type ExDivVenue,
+  type ExDivHedgeBase, type ExDivHedgePlan, type ExDivJob, type ExDivJobLeg, type ExDivLegQuote, type ExDivMode,
+  type ExDivPlanEstimateRow, type ExDivPlanPositionView, type ExDivPlanView, type ExDivPosition,
+  type ExDivPreview, type ExDivRebalancePlan, type ExDivRebalancePreview, type ExDivSettings, type ExDivSide,
+  type ExDivStateView, type ExDivVenue,
 } from './types.ts';
 
 const PREVIEW_TTL_MS = 20_000;
@@ -39,12 +45,76 @@ interface CheckedPreview {
   positionHash: string | null;
   accounts: Partial<Record<ExDivVenue, string>>;
   leg2Quote: Pick<ExDivLegQuote, 'stepSize' | 'tickSize' | 'bid' | 'ask'>;
+  /** 带调仓计划的开仓：本次按哪次收盘的价格配比。 */
+  hedgeBase?: ExDivHedgeBase;
 }
+
+/** 单腿调仓预览的校验依据，同样只保存在执行进程。 */
+interface CheckedRebalance {
+  preview: ExDivRebalancePreview;
+  /** 已还原成该仓自己交易腿的事件。 */
+  event: ExDivEvent;
+  positionHash: string;
+  accounts: Partial<Record<ExDivVenue, string>>;
+  /** 预览所用的调仓收盘价，受理时须与持仓锁定价或事件上的现值一致。 */
+  pricesKey: string;
+  stepSize: string;
+  minQty: string | null;
+  minNotional: number | null;
+}
+
+type RebalancePrices = NonNullable<ExDivHedgePlan['rebalance']>;
 
 interface OpeningCheck {
   event: ExDivEvent;
   rule?: ExDivAutoRule;
   settingsRevision: number;
+  hedgeBase?: ExDivHedgeBase;
+}
+
+const round2 = (value: number): number => Math.round(value * 100) / 100;
+
+function hedgeBaseKey(base: Pick<ExDivHedgeBase, 'leverage' | 'leg1' | 'leg2' | 'anchoredOn'> | null | undefined): string | null {
+  return base ? JSON.stringify([base.leverage, base.leg1, base.leg2, base.anchoredOn]) : null;
+}
+
+/** 事件此刻对新开仓给出的配比依据；不带计划的事件恒为 null。 */
+function currentHedgeBaseKey(event: ExDivEvent, at: number): string | null {
+  return event.path === 'A' && event.rebalancePlan ? hedgeBaseKey(planEntryBase(event.rebalancePlan, at)) : null;
+}
+
+function openHedgePlan(base: ExDivHedgeBase, leg1Qty: string): ExDivHedgePlan {
+  return {
+    ...base, targetQty: hedgeTargetQty(leg1Qty, base),
+    status: base.anchoredOn === 'rebalance' ? 'not_needed' : 'pending', jobs: 0, autoAttempts: 0,
+  };
+}
+
+/** 已受理过调仓的持仓用锁定价，其余用事件上的调仓收盘价。 */
+function rebalancePricesFor(pos: ExDivPosition, plan: ExDivRebalancePlan | undefined): RebalancePrices | null {
+  if (pos.hedgePlan?.rebalance) return pos.hedgePlan.rebalance;
+  const prices = plan?.rebalance;
+  return prices ? { leg1: prices.leg1, leg2: prices.leg2, source: prices.source } : null;
+}
+
+/**
+ * 把一笔已终结的调仓委托记到持仓上。数量以受理时的基数加减累计成交，重复调用结果相同。
+ * 加仓按数量加权更新均价；减仓保留均价，已实现盈亏累计到 rebalanceRealizedUsd。
+ */
+function applyRebalanceFill(pos: ExDivPosition, info: NonNullable<ExDivJob['rebalance']>, leg: ExDivJobLeg): ExDivPosition {
+  if (units(leg.filledQty) === 0n) return { ...pos, leg2Qty: info.startLeg2Qty };
+  const filled = Number(leg.filledQty);
+  const price = Number(leg.avgPrice ?? leg.limitPrice);
+  if (info.direction === 'increase') {
+    const leg2Qty = add(info.startLeg2Qty, leg.filledQty);
+    const leg2EntryPrice = (Number(info.startLeg2Qty) * pos.leg2EntryPrice + filled * price) / Number(leg2Qty);
+    return { ...pos, leg2Qty, leg2EntryPrice };
+  }
+  const sign = pos.leg2Side === 'long' ? 1 : -1;
+  return {
+    ...pos, leg2Qty: sub(info.startLeg2Qty, leg.filledQty),
+    rebalanceRealizedUsd: round2((pos.rebalanceRealizedUsd ?? 0) + sign * (price - pos.leg2EntryPrice) * filled),
+  };
 }
 
 function tradingTerms(event: ExDivEvent): string {
@@ -282,6 +352,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
   const binance = options.binanceAdapter ?? createDefaultBinanceAdapter(options.fetchImpl, now);
 
   const previews = new Map<string, CheckedPreview>();
+  const rebalancePreviews = new Map<string, CheckedRebalance>();
   const interrupted = new Map<string, ExDivJob>();
   const pendingConfirmations = new Map<string, { subject: string; action: string; hash: string; result: Promise<unknown> }>();
   const busyPositions = new Set<string>();
@@ -315,7 +386,9 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       const legs = (interrupted.get(persisted.id) ?? persisted).legs.map(leg =>
         leg.status === 'submitted' ? { ...leg, status: 'uncertain' as const } : leg);
       const job = { ...persisted, legs };
-      const reason = '双腿任务中断，已停止发单并转人工核对，请先点击「核单」或核对交易所后「解除异常」';
+      const reason = job.action === 'rebalance'
+        ? '调仓任务中断，已停止发单并转人工核对，核清前不能平仓，请先点击「核单」'
+        : '双腿任务中断，已停止发单并转人工核对，请先点击「核单」或核对交易所后「解除异常」';
       const event = store.getEvent(job.eventId);
       const l1 = job.legs.find(l => l.legIndex === 1);
       const l2 = [...job.legs].reverse().find(l => l.legIndex === 2);
@@ -345,6 +418,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
             estimatedPnlUsd: null,
             realizedPnlUsd: null,
             attentionReason: reason,
+            ...(job.hedgeBase ? { hedgePlan: openHedgePlan(job.hedgeBase, l1?.filledQty ?? '0') } : {}),
             openedAt: job.createdAt,
             closedAt: null,
             updatedAt: t,
@@ -394,6 +468,9 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     const t = now();
     for (const [id, p] of previews) {
       if (p.preview.expiresAt <= t) previews.delete(id);
+    }
+    for (const [id, p] of rebalancePreviews) {
+      if (p.preview.expiresAt <= t) rebalancePreviews.delete(id);
     }
   }
 
@@ -571,6 +648,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       events: computeRows(),
       positions,
       recentJobs: store.listJobs(40),
+      plans: planViews(),
       busySymbols: [...busyBinanceSymbols()].sort(),
       attentionCount,
       lastRefreshAt,
@@ -637,6 +715,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         alertOpportunityEnabled: typeof patch.alertOpportunityEnabled === 'boolean' ? patch.alertOpportunityEnabled : current.alertOpportunityEnabled,
         defaultExitHoldMinutes: num(patch.defaultExitHoldMinutes, current.defaultExitHoldMinutes, 0, 1440, '除息后默认持有分钟'),
         exemptSymbols: patch.exemptSymbols === undefined ? current.exemptSymbols : normalizeExemptSymbols(patch.exemptSymbols),
+        planDiscountAlertBp: num(patch.planDiscountAlertBp, current.planDiscountAlertBp, 0, 2_000, '调仓计划贴水告警阈值'),
         revision: current.revision + 1,
         updatedAt: now(),
       };
@@ -662,8 +741,14 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       parsed.cutoffUtcMs = existing.cutoffUtcMs;
     }
     if (!existing || tradingTerms(parsed) !== tradingTerms(existing)) guardEventChange(parsed.id);
+    // 调仓计划的倍数和两个收盘时刻与交易腿、日期绑定，本期不能在页面改；金额、备注和启停照常可改。
+    const rebalancePlan = existing?.rebalancePlan;
+    if (existing && rebalancePlan && tradingTerms(parsed) !== tradingTerms(existing)) {
+      throw new ContractError(409, 'plan_event_locked', '带单次调仓计划的事件不能更换路径、日期、交易腿、配比和切价时刻');
+    }
     const saved: ExDivEvent = {
       ...parsed,
+      ...(rebalancePlan ? { rebalancePlan } : {}),
       builtin: existing?.builtin ?? false,
       createdAt: existing?.createdAt ?? parsed.createdAt,
       updatedAt: existing ? Math.max(now(), existing.updatedAt + 1) : now(),
@@ -702,7 +787,8 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       const settings = store.getSettings();
       const sliceNotionalUsd = num(body.sliceNotionalUsd, settings.defaultNotionalUsd, 10, settings.maxSingleNotionalUsd, '单批名义金额');
       const maxTotalNotionalUsd = num(body.maxTotalNotionalUsd, sliceNotionalUsd, sliceNotionalUsd, settings.maxSingleNotionalUsd * 10, '总目标名义金额');
-      const entryLeadMinutes = num(body.entryLeadMinutes, 180, 10, 4320, '提前建仓窗口');
+      // 带调仓计划的事件须在调仓收盘前建仓，提前量上限放宽到 7 天；实际开仓仍只在建仓期内。
+      const entryLeadMinutes = num(body.entryLeadMinutes, 180, 10, event.rebalancePlan ? 10_080 : 4320, '提前建仓窗口');
       const entryStopBeforeMinutes = num(body.entryStopBeforeMinutes, 5, 1, Math.max(1, entryLeadMinutes - 1), '停止新开仓缓冲');
       const minNetYieldBp = num(body.minNetYieldBp, 40, -500, 10_000, '最低净收益门槛');
       const maxNegFundingBp = num(body.maxNegFundingBp, 50, 0, 1_000, '最大负资金费容忍');
@@ -710,6 +796,9 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       // 停用不要求旧页面先刷新，也不可把旧标的豁免确认写回当前条件。
       const confirmUnverifiedExemption = enabled && mode === 'live' && event.exemptionStatus === 'unverified'
         && body.confirmUnverifiedExemption === true;
+      // 与豁免确认并列、互不替代：金额为推算时启用实盘规则须另行确认。
+      const estimated = event.path !== 'C' && event.dividendHighUsd !== undefined;
+      const confirmEstimatedDividend = enabled && mode === 'live' && estimated && body.confirmEstimatedDividend === true;
 
       if (enabled && (event.path === 'C' || event.path === 'A' && event.leg1.dividendUsd === 0)) {
         // 已过窗口仍允许为已有仓位保存退出规则，但禁止用待核金额启用新开仓。
@@ -723,6 +812,9 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       }
       if (enabled && mode === 'live' && event.exemptionStatus === 'unverified' && !confirmUnverifiedExemption) {
         throw new ContractError(400, 'unverified_exemption_required', '该标的不在当前 Binance 豁免名单中，启用实盘自动规则前必须勾选“我已人工核实豁免规则”');
+      }
+      if (enabled && mode === 'live' && estimated && !confirmEstimatedDividend) {
+        throw new ContractError(400, 'estimated_dividend_confirm_required', '该事件的金额为推算、未经发行方公告，启用实盘自动规则前必须勾选“金额未经发行方公告”确认');
       }
 
       const existing = store.getAutoRuleByEvent(eventId);
@@ -740,6 +832,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         maxTotalNotionalUsd,
         exitAfterCutoffMinutes,
         confirmUnverifiedExemption,
+        confirmEstimatedDividend,
         lastEvaluatedAt: existing?.lastEvaluatedAt ?? null,
         lastAction: existing?.lastAction ?? null,
         lastError: null,
@@ -833,15 +926,19 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     return symbols;
   }
 
-  async function checkLivePrerequisites(event: ExDivEvent, mode: 'shadow' | 'live', action: 'open' | 'close', signal: AbortSignal) {
+  async function checkLivePrerequisites(
+    event: ExDivEvent, mode: 'shadow' | 'live',
+    action: 'open' | 'close' | 'rebalance-increase' | 'rebalance-decrease', signal: AbortSignal,
+  ) {
     checkUnsettled(event, mode);
     const keys = liveAccountKeys(event, mode);
     if (mode !== 'live') return keys;
     const settings = store.getSettings();
     if (settings.binanceSource === 'oil') {
       const bnSyms = checkSharedBinance(event);
-      // 仅实盘开仓做远端 Binance 持仓/挂单核查（平仓减险不因远端自有持仓被拦截，L084/L205）
-      if (action === 'open' && options.remoteOilConflicts && bnSyms.length > 0) {
+      // 仅实盘开仓与调仓加仓做远端 Binance 持仓/挂单核查（平仓与调仓减仓属于减险，不因远端自有持仓被拦截，L084/L205）。
+      // 调仓加仓的合约已属本模块占用，沿用开仓时对自有合约的豁免。
+      if ((action === 'open' || action === 'rebalance-increase') && options.remoteOilConflicts && bnSyms.length > 0) {
         const remoteConflicts = await options.remoteOilConflicts(bnSyms, ownLiveBinanceSymbols(), signal);
         if (remoteConflicts.length > 0) {
           throw new ContractError(409, 'l205_conflict', `共享 Binance 远端冲突（L205 隔离）：${remoteConflicts.join('；')}`);
@@ -860,8 +957,10 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     });
     const negative = (leg: ExDivLegQuote | null | undefined) => leg ? Math.max(0, -leg.fundingRate * 10_000) : NaN;
     const funding = Math.max(negative(quote?.leg1), event.leg2.openSide === 'short' ? negative(quote?.leg2) : 0);
+    // 带调仓计划的事件：自动开仓窗口与建仓期取交集，调仓收盘后的新开仓只留给手动。
     const inWindow = pricing.msToCutoff <= rule.entryLeadMinutes * 60_000
-      && pricing.msToCutoff >= rule.entryStopBeforeMinutes * 60_000;
+      && pricing.msToCutoff >= rule.entryStopBeforeMinutes * 60_000
+      && (!event.rebalancePlan || planPhase(event.rebalancePlan, at).phase === 'entry');
     const problem = !inWindow ? '已超出开仓窗口'
       : !pricing.executable ? pricing.blockReasons.join('；')
       : needsEntryReview(event, rule) ? '事件条件已变化，请核对并重新保存自动规则'
@@ -945,16 +1044,35 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         ? formatHlSize(notionalLeg1Usd / leg1Ref, quote.leg1.szDecimals ?? 2)
         : floorStep(notionalLeg1Usd / leg1Ref, quote.leg1.stepSize);
 
+    // 带调仓计划的事件：对冲数量 = |L| × 首腿数量 × 首腿收盘价 ÷ 对冲腿收盘价，与现价无关。
+    let hedgeBase: ExDivHedgeBase | undefined;
+    if (params.action === 'open' && event.path === 'A' && event.rebalancePlan) {
+      const base = planEntryBase(event.rebalancePlan, now());
+      if (!base) {
+        throw new ContractError(409, 'entry_blocked', planOpenBlock(event.rebalancePlan, now()) ?? '调仓计划当前不接受开仓');
+      }
+      hedgeBase = { ...base, entryTheoPrice: planTheoPrice(base, quote.leg2.indexPrice ?? quote.leg2.mid) };
+    }
+
     const targetLeg2Notional = notionalLeg1Usd * event.leg2.notionalRatio;
     const leg2Qty = params.action === 'close' && position
       ? position.leg2Qty
-      : floorStep(targetLeg2Notional / leg2Ref, quote.leg2.stepSize);
+      : hedgeBase
+        ? floorToStep(hedgeTargetQty(leg1Qty, hedgeBase), quote.leg2.stepSize ?? '0.01')
+        : floorStep(targetLeg2Notional / leg2Ref, quote.leg2.stepSize);
 
     if (Number(leg1Qty) <= 0 || Number(leg2Qty) <= 0) {
       throw new ContractError(400, 'qty_too_small', '按交易所数量步长取整后委托数量为 0，请增大名义金额');
     }
     const leg1ActualNotional = Number(leg1Qty) * leg1Ref;
     const leg2ActualNotional = Number(leg2Qty) * leg2Ref;
+    if (hedgeBase) {
+      // 收盘价录错或过期时，按收盘价换算的对冲名义会明显偏离「倍数 × 首腿名义」；偏离一倍以上不放行。
+      const ratio = leg2ActualNotional / (Math.abs(hedgeBase.leverage) * leg1ActualNotional);
+      if (!(ratio >= 0.5 && ratio <= 2)) {
+        throw new ContractError(409, 'plan_ratio_implausible', '按收盘价换算的对冲名义与现价下的倍数配比相差过大，请核对调仓计划的收盘价');
+      }
+    }
     if (params.action === 'open') {
       if (quote.leg1.minNotional && leg1ActualNotional < quote.leg1.minNotional) {
         throw new ContractError(400, 'below_min_notional', `${event.leg1.symbol} 低于最小名义金额 $${quote.leg1.minNotional}`);
@@ -1000,6 +1118,11 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         ? `注意：${event.leg1.symbol} / ${event.leg2.symbol} 不在当前 Binance 豁免名单中，实盘下单前请先人工确认是否会被扣收特殊分红资金费。`
         : null,
       requiresUnverifiedConfirm: params.action === 'open' && mode === 'live' && event.exemptionStatus === 'unverified',
+      estimatedDividendWarning: event.path !== 'C' && event.dividendHighUsd !== undefined
+        ? `注意：${event.leg1.symbol} 的每股金额为推算（保守 $${event.leg1.dividendUsd}，高情景 $${event.dividendHighUsd}），发行方尚未公告，实际金额可能更低。`
+        : null,
+      requiresEstimatedConfirm: params.action === 'open' && mode === 'live' && event.path !== 'C' && event.dividendHighUsd !== undefined,
+      hedgeBase: hedgeBase ?? null,
       crossSettlementWarning: event.path === 'C'
         ? '路径 C 为跨所套利：Hyperliquid xyz 保证金为 USDC（独立于主盘），Binance 为 USDT；大幅单边行情下存在跨所保证金割裂与基差扩大风险。'
         : null,
@@ -1011,6 +1134,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       preview, event, accounts: accountKeys, positionHash: position ? hashPayload(position) : null,
       settingsRevision: settings.revision, ...(params.autoOpen ? { autoQuote: quote } : {}),
       leg2Quote: { stepSize, tickSize, bid, ask },
+      ...(hedgeBase ? { hedgeBase } : {}),
     };
   }
 
@@ -1040,6 +1164,9 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       const at = now();
       const reason = openBlockReason(current, at);
       if (reason) return reject(reason);
+      if (hedgeBaseKey(params.opening.hedgeBase) !== currentHedgeBaseKey(current, at)) {
+        return reject('首腿发送前调仓计划的收盘价或阶段已变化');
+      }
       if (rule) {
         const active = store.getAutoRuleByEvent(event.id);
         if (!current.enabled || !active?.enabled || active.id !== rule.id || active.updatedAt !== rule.updatedAt
@@ -1135,12 +1262,14 @@ export function createExDivEngine(options: ExDivEngineOptions) {
 
   // 进行中的双腿执行；停机时先等它们收敛再关库。
   const executing = new Set<Promise<unknown>>();
-  function executePreview(params: Parameters<typeof runPreview>[0]): ReturnType<typeof runPreview> {
-    const run = runPreview(params);
+  function trackExecution<T>(run: Promise<T>): Promise<T> {
     const tracked = run.then(() => undefined, () => undefined);
     executing.add(tracked);
     void tracked.then(() => { executing.delete(tracked); });
     return run;
+  }
+  function executePreview(params: Parameters<typeof runPreview>[0]): ReturnType<typeof runPreview> {
+    return trackExecution(runPreview(params));
   }
 
   async function runPreview(params: {
@@ -1149,6 +1278,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     subject: string;
     autoRule?: ExDivAutoRule;
     confirmUnverifiedExemption: boolean;
+    confirmEstimatedDividend?: boolean;
     payloadHash?: string | null;
     signal: AbortSignal;
   }): Promise<{ job: ExDivJob; position: ExDivPosition | null }> {
@@ -1230,6 +1360,13 @@ export function createExDivEngine(options: ExDivEngineOptions) {
           && !confirmUnverifiedExemption) {
           throw new ContractError(400, 'unverified_exemption_required', '该标的不在当前 Binance 豁免名单中，请勾选确认后再提交实盘委托');
         }
+        if (preview.mode === 'live' && current.path !== 'C' && current.dividendHighUsd !== undefined
+          && params.confirmEstimatedDividend !== true) {
+          throw new ContractError(400, 'estimated_dividend_confirm_required', '该事件的金额为推算、未经发行方公告，请勾选「金额未经发行方公告」确认后再提交实盘委托');
+        }
+        if (hedgeBaseKey(checked.hedgeBase) !== currentHedgeBaseKey(current, now())) {
+          throw new ContractError(409, 'plan_changed', '调仓计划的收盘价或阶段已变化，请重新预览');
+        }
       }
       if (operation === 'open' && settings.revision !== checked.settingsRevision) {
         throw new ContractError(409, 'settings_changed', '开仓设置已变更，请重新预览');
@@ -1275,6 +1412,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         action: operation, mode: preview.mode, source: autoRule ? 'auto' : 'manual', status: 'running',
         notionalLeg1Usd: preview.notionalLeg1Usd, message: null, legs: [leg1, leg2], createdAt, updatedAt: createdAt,
         ...(existingPos ? { closeStart: { leg1Qty: existingPos.leg1Qty, leg2Qty: existingPos.leg2Qty } } : {}),
+        ...(operation === 'open' && checked.hedgeBase ? { hedgeBase: checked.hedgeBase } : {}),
       };
       store.upsertJob(job);
       const closing = existingPos ? { ...existingPos, status: 'closing' as const, updatedAt: createdAt } : null;
@@ -1326,6 +1464,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
             estimatedPnlUsd: preview.pricing.expectedPnlUsd,
             realizedPnlUsd: null,
             attentionReason: null,
+            ...(checked.hedgeBase ? { hedgePlan: openHedgePlan(checked.hedgeBase, leg1.filledQty) } : {}),
             openedAt: t,
             closedAt: null,
             updatedAt: t,
@@ -1340,7 +1479,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
           const d = p.shadowDividend;
           const divCash = p.path === 'C' && d && p.openedAt < d.settlement && t >= d.settlement
             ? d.usd * Number(p.leg2Qty) : 0;
-          const realized = Math.round((leg1Pnl + leg2Pnl + divCash) * 100) / 100;
+          const realized = Math.round((leg1Pnl + leg2Pnl + divCash + (p.rebalanceRealizedUsd ?? 0)) * 100) / 100;
           position = {
             ...p,
             status: 'closed',
@@ -1357,7 +1496,8 @@ export function createExDivEngine(options: ExDivEngineOptions) {
 
       // === Live 模式：严格先 Leg 1 → 核实成交 → 按实际成交比例发 Leg 2 ===
       // 首腿发送前被取消是干净的「未发送」；一旦发出，核单与对冲腿改用各自的时限，不再跟随调用方的信号。
-      await sendLeg(leg1, job, signal, operation === 'open' ? { event, rule: autoRule, settingsRevision: checked.settingsRevision } : undefined);
+      await sendLeg(leg1, job, signal, operation === 'open'
+        ? { event, rule: autoRule, settingsRevision: checked.settingsRevision, hedgeBase: checked.hedgeBase } : undefined);
       const filled1 = Number(leg1.filledQty);
 
       // Leg 1 确认零成交（rejected / canceled）：未形成敞口，安全失败退出
@@ -1391,7 +1531,10 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       const { stepSize, tickSize, bid, ask } = checked.leg2Quote;
       const adjustedLeg2Qty = existingPos
         ? floorToStep(fromUnits(units(existingPos.leg2Qty) * units(leg1.filledQty) / units(existingPos.leg1Qty)), stepSize ?? '0.01')
-        : floorStep((filled1 * leg1FillPrice * event.leg2.notionalRatio) / preview.leg2.referencePrice, stepSize);
+        : checked.hedgeBase
+          // 带调仓计划的开仓：按首腿实际成交量与收盘价配比，不随成交价和现价变化。
+          ? floorToStep(hedgeTargetQty(leg1.filledQty, checked.hedgeBase), stepSize ?? '0.01')
+          : floorStep((filled1 * leg1FillPrice * event.leg2.notionalRatio) / preview.leg2.referencePrice, stepSize);
 
       if (!(Number(adjustedLeg2Qty) > 0)) {
         const t = now();
@@ -1492,6 +1635,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
           estimatedPnlUsd: preview.pricing.expectedPnlUsd,
           realizedPnlUsd: null,
           attentionReason: null,
+          ...(checked.hedgeBase ? { hedgePlan: openHedgePlan(checked.hedgeBase, leg1.filledQty) } : {}),
           openedAt: t,
           closedAt: null,
           updatedAt: t,
@@ -1516,7 +1660,8 @@ export function createExDivEngine(options: ExDivEngineOptions) {
             status: 'closed',
             leg1ClosePrice: leg1FillPrice,
             leg2ClosePrice: leg2FillPrice,
-            realizedPnlUsd: Math.round(((p.realizedPnlUsd ?? 0) + partRealized) * 100) / 100,
+            // 整仓平完时把调仓减仓累计的已实现盈亏并入结算。
+            realizedPnlUsd: Math.round(((p.realizedPnlUsd ?? 0) + partRealized + (p.rebalanceRealizedUsd ?? 0)) * 100) / 100,
             closedAt: t,
             updatedAt: t,
           };
@@ -1607,6 +1752,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       estimatedPnlUsd: preview.pricing.expectedPnlUsd,
       realizedPnlUsd: null,
       attentionReason: reason,
+      ...(job.hedgeBase ? { hedgePlan: openHedgePlan(job.hedgeBase, leg1.filledQty) } : {}),
       openedAt: t,
       closedAt: null,
       updatedAt: t,
@@ -1673,8 +1819,12 @@ export function createExDivEngine(options: ExDivEngineOptions) {
           return pos;
         }
 
+        // 调仓委托落库为 pending 即从未发出（sendLeg 先落 submitted 再发单）。仍按原订单号查一次，
+        // 交易所没有给出可归属的成交时才按零成交核清，否则这类任务只能靠「解除异常」丢掉仍在场上的持仓。
+        const neverSent = new Set(relatedJob.action === 'rebalance'
+          ? relatedJob.legs.filter(leg => leg.status === 'pending' && units(leg.filledQty) === 0n).map(leg => leg.id) : []);
         for (const leg of relatedJob.legs) {
-          if (leg.status === 'uncertain' || leg.status === 'submitted') {
+          if (leg.status === 'uncertain' || leg.status === 'submitted' || neverSent.has(leg.id)) {
             applyReport(leg, await queryLegStatus(leg, relatedJob.createdAt, signal));
           }
         }
@@ -1690,6 +1840,38 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         const t = now();
         const l1 = relatedJob.legs.find(l => l.legIndex === 1);
         const l2 = [...relatedJob.legs].reverse().find(l => l.legIndex === 2);
+        if (relatedJob.action === 'rebalance') {
+          // 单腿调仓任务：只核对冲腿这一笔，核清后按实际成交改 leg2Qty，不动首腿。
+          const info = relatedJob.rebalance;
+          const decrease = info?.direction === 'decrease';
+          if (!l2 || !info || relatedJob.legs.length !== 1 || relatedJob.eventId !== latestPos.eventId
+            || relatedJob.mode !== latestPos.mode || l2.venue !== latestPos.leg2Venue || l2.symbol !== latestPos.leg2Symbol
+            || l2.reduceOnly !== decrease || (decrease ? l2.side === latestPos.leg2Side : l2.side !== latestPos.leg2Side)) {
+            throw new ContractError(409, 'position_changed', '原任务与持仓归属不一致，请人工核对');
+          }
+          let rebalanced: ExDivPosition = { ...latestPos, updatedAt: t };
+          const unsent = neverSent.has(l2.id) && units(l2.filledQty) === 0n && !l2.remoteOrderId
+            && (l2.status === 'uncertain' || l2.status === 'pending');
+          const terminal = unsent || l2.status === 'filled' || l2.status === 'partial' || l2.status === 'canceled' || l2.status === 'rejected';
+          if (terminal) {
+            const filled = units(l2.filledQty) > 0n;
+            rebalanced = { ...applyRebalanceFill(rebalanced, info, l2), status: 'open', attentionReason: null };
+            relatedJob.status = filled ? 'completed' : 'failed';
+            relatedJob.message = filled
+              ? `经查单核实调仓委托成交 ${l2.filledQty}，对冲腿数量已更新为 ${rebalanced.leg2Qty}`
+              : unsent ? '调仓委托在发出前中断且交易所查无成交，持仓数量不变，可重新预览调仓'
+                : '经查单核实调仓委托未成交，持仓数量不变，可重新预览调仓';
+          } else {
+            rebalanced.attentionReason = `最新查单结果：调仓委托 ${l2.symbol} 为 ${l2.status}（成交 ${l2.filledQty}/${l2.requestedQty}），核清前不能平仓；请核对交易所后再次「核单」`;
+          }
+          relatedJob.updatedAt = t;
+          store.transaction(() => {
+            store.upsertPosition(rebalanced);
+            store.upsertJob(relatedJob);
+          });
+          recordAccepted(requestId, subject, 'reconcile', 'position', rebalanced.id, rebalanced, pHash);
+          return rebalanced;
+        }
         const closing = relatedJob.action === 'close';
         if (relatedJob.eventId !== latestPos.eventId || relatedJob.mode !== latestPos.mode
           || relatedJob.legs.some(leg => {
@@ -1726,6 +1908,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
               leg2EntryPrice: p2,
               notionalLeg1Usd: Math.round(l1FilledNum * p1 * 100) / 100,
               attentionReason: null,
+              ...(relatedJob.hedgeBase ? { hedgePlan: openHedgePlan(relatedJob.hedgeBase, l1.filledQty) } : {}),
             };
           } else {
             const c1 = l1PriceNum ?? updatedPos.leg1EntryPrice;
@@ -1736,6 +1919,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
               (updatedPos.realizedPnlUsd ?? 0)
               + s1 * (c1 - updatedPos.leg1EntryPrice) * l1FilledNum
               + s2 * (c2 - updatedPos.leg2EntryPrice) * l2FilledNum
+              + (fullExit ? updatedPos.rebalanceRealizedUsd ?? 0 : 0)
             ) * 100) / 100;
             updatedPos = {
               ...updatedPos,
@@ -1830,6 +2014,8 @@ export function createExDivEngine(options: ExDivEngineOptions) {
 
   async function evaluateAutoRules(signal: AbortSignal): Promise<void> {
     recoverInFlight(false);
+    // 调仓计划的采价、到位判定与自动调仓不依赖是否配置了自动规则。
+    await evaluateRebalancePlans(signal);
     const settings = store.getSettings();
     const rules = store.listAutoRules().filter(r => r.enabled);
     if (!rules.length) return;
@@ -1864,6 +2050,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
               subject: 'auto-scheduler',
               autoRule: rule,
               confirmUnverifiedExemption: rule.confirmUnverifiedExemption,
+              confirmEstimatedDividend: rule.confirmEstimatedDividend === true,
               signal,
             });
             if (res.job.status === 'completed') completedCount++;
@@ -1903,6 +2090,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
               subject: 'auto-scheduler',
               autoRule: rule,
               confirmUnverifiedExemption: rule.confirmUnverifiedExemption,
+              confirmEstimatedDividend: rule.confirmEstimatedDividend === true,
               signal,
             });
             if (res.job.status === 'completed') {
@@ -1931,6 +2119,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
   }
 
   function evaluateOpportunityAlerts(): void {
+    evaluatePlanAlerts();
     const settings = store.getSettings();
     if (!settings.alertOpportunityEnabled) return;
     const t = now();
@@ -1946,6 +2135,702 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         'exdiv-arb-progress',
         `【除息套利机会 · 路径 ${row.event.path}】${row.event.name}（除息日 ${row.event.exDate}，距切价 ${hrs}h）：预估净收益 +${row.pricing.netYieldLeg1Bp.toFixed(1)} bp（参考 $${row.pricing.notionalLeg1Usd} 约 +$${row.pricing.expectedPnlUsd.toFixed(2)}）${row.event.exemptionStatus === 'unverified' ? ' [注意：豁免未核实]' : ''}`,
       );
+    }
+  }
+
+  // === 单次调仓计划（docs/exdiv-arb.md《KORU 12/29 事件与单次调仓计划》） ===
+
+  /** 人工录入两次收盘价、开关自动调仓。价格只写在事件上；已受理过调仓的持仓继续用自己锁定的价格。 */
+  function saveRebalancePlan(eventId: string, raw: unknown, requestId: string, subject: string): ExDivEvent {
+    const pHash = hashPayload({ eventId, raw });
+    const replayed = idempotentReplay(requestId, subject, 'rebalance-plan', pHash);
+    if (replayed) return replayed as ExDivEvent;
+    try {
+      const body = exactKeys(raw, [], ['anchor', 'rebalance', 'autoRebalance']);
+      const parsePrices = (value: unknown, label: string): { leg1: string; leg2: string } | null | undefined => {
+        if (value === undefined || value === null) return value;
+        const pair = exactKeys(value, ['leg1', 'leg2']);
+        return {
+          leg1: normalizePlanPrice(pair.leg1, `${label}首腿价格`),
+          leg2: normalizePlanPrice(pair.leg2, `${label}对冲腿价格`),
+        };
+      };
+      const anchor = parsePrices(body.anchor, '锚定收盘');
+      const rebalance = parsePrices(body.rebalance, '调仓收盘');
+      const auto = body.autoRebalance;
+      if (auto !== undefined && typeof auto !== 'boolean') {
+        throw new ContractError(400, 'invalid_plan', '自动调仓开关须为布尔值');
+      }
+      if (anchor === undefined && rebalance === undefined && auto === undefined) {
+        throw new ContractError(400, 'invalid_plan', '没有要修改的内容');
+      }
+      return store.transaction(() => {
+        const event = store.getEvent(eventId);
+        if (!event) throw new ContractError(404, 'event_not_found', '找不到对应的除息事件');
+        const plan = event.rebalancePlan;
+        if (!plan || event.path !== 'A') throw new ContractError(409, 'no_rebalance_plan', '该事件没有单次调仓计划');
+        const t = now();
+        if (anchor && t < plan.anchorCloseUtcMs) throw new ContractError(409, 'plan_price_early', '锚定收盘前不能录入锚定价');
+        if (rebalance && t < plan.rebalanceCloseUtcMs) throw new ContractError(409, 'plan_price_early', '调仓收盘前不能录入调仓价');
+        if ((anchor !== undefined || rebalance !== undefined)
+          && store.listInFlightJobs().some(j => j.eventId === eventId && j.status !== 'attention')) {
+          throw new ContractError(409, 'event_busy', '该事件有在途任务，请等它结束后再改收盘价');
+        }
+        const next: ExDivRebalancePlan = { ...plan };
+        const stamp = (pair: { leg1: string; leg2: string }) => ({ ...pair, source: 'manual' as const, capturedAt: t });
+        // 传 null 为清空，由下一轮自动采集重新读取。
+        if (anchor !== undefined) { if (anchor) next.anchor = stamp(anchor); else delete next.anchor; }
+        if (rebalance !== undefined) { if (rebalance) next.rebalance = stamp(rebalance); else delete next.rebalance; }
+        if (auto !== undefined) next.autoRebalance = auto;
+        const saved: ExDivEvent = { ...event, rebalancePlan: next, updatedAt: Math.max(t, event.updatedAt + 1) };
+        store.upsertEvent(saved);
+        if (rebalance !== undefined) {
+          // 尚未执行过调仓、只是被判为「偏差低于下限」的持仓按新价重新判定；执行过的保持锁定价不变。
+          for (const pos of store.listActivePositions()) {
+            const hp = pos.hedgePlan;
+            if (pos.eventId !== eventId || !hp || hp.anchoredOn !== 'anchor' || hp.status !== 'done' || hp.jobs > 0) continue;
+            const { doneAt: _doneAt, doneNote: _doneNote, ...rest } = hp;
+            store.upsertPosition({ ...pos, hedgePlan: { ...rest, status: 'pending' }, updatedAt: t });
+          }
+        }
+        recordAccepted(requestId, subject, 'rebalance-plan', 'event', eventId, saved, pHash);
+        return saved;
+      });
+    } catch (err) {
+      recordIfDeterministicContractError(requestId, subject, 'rebalance-plan', pHash, err);
+      throw err;
+    }
+  }
+
+  /** 调仓收盘价落定后，该仓对冲腿的新目标与交叉校验；条件不具备时抛出明确原因。 */
+  function rebalanceTarget(position: ExDivPosition, plan: ExDivRebalancePlan | undefined, at: number) {
+    const hp = position.hedgePlan;
+    if (!hp) throw new ContractError(409, 'no_hedge_plan', '该持仓没有单次调仓计划');
+    if (hp.status === 'not_needed' || hp.anchoredOn !== 'anchor') {
+      throw new ContractError(409, 'rebalance_not_needed', '该持仓按调仓收盘价建仓，无需调仓');
+    }
+    if (hp.status === 'done') throw new ContractError(409, 'rebalance_done', '该持仓已完成调仓');
+    const phase = plan ? planPhase(plan, at).phase : 'post';
+    if (phase !== 'rebalance' && phase !== 'post') {
+      throw new ContractError(409, 'rebalance_not_ready', '调仓收盘价落定后（收盘后 2 分钟起）才能调仓');
+    }
+    const prices = rebalancePricesFor(position, plan);
+    if (!prices) throw new ContractError(409, 'rebalance_price_missing', '缺少调仓收盘价，等待采集或人工录入');
+    const check = planCrossCheck(hp.leverage, hp, prices);
+    if (check.nearZero) {
+      throw new ContractError(409, 'plan_near_zero', '1 + L·r 不高于 0.05，基金已接近归零，调仓公式失效，请人工处理');
+    }
+    // 旧目标按该仓当前首腿数量与开仓时抄录的收盘价重算，部分平仓后仍与两腿剩余量一致。
+    const oldTargetQty = hedgeTargetQty(position.leg1Qty, hp);
+    const newTargetQty = rebalancedTargetQty(oldTargetQty, hp.leverage, hp.leg2, prices.leg2);
+    return { hp, prices, check, oldTargetQty, newTargetQty };
+  }
+
+  async function buildRebalancePreview(params: { positionId?: string; signal: AbortSignal }): Promise<CheckedRebalance> {
+    recoverInFlight(false);
+    prunePreviews();
+    const settings = store.getSettings();
+    if (!params.positionId) throw new ContractError(400, 'missing_position', '缺少待调仓持仓编号');
+    const position = store.getPosition(params.positionId);
+    if (!position) throw new ContractError(404, 'position_not_found', '找不到对应持仓');
+    if (position.status !== 'open') {
+      throw new ContractError(409, 'position_not_open', `当前持仓状态为 ${position.status}，不能调仓`);
+    }
+    const stored = store.getEvent(position.eventId);
+    if (!stored) throw new ContractError(404, 'event_not_found', '找不到持仓对应的除息事件');
+    const event = exitEvent(stored, position);
+    const { hp, prices, check, oldTargetQty, newTargetQty } = rebalanceTarget(position, stored.rebalancePlan, now());
+    const increase = cmp(newTargetQty, position.leg2Qty) >= 0;
+
+    const accountKeys = await checkLivePrerequisites(
+      event, position.mode, increase ? 'rebalance-increase' : 'rebalance-decrease', params.signal);
+
+    const quote = await feed.fetchEventQuote(event, params.signal);
+    const leg = quote.leg2;
+    if (!leg) throw new ContractError(503, 'quote_unavailable', quote.error ?? '对冲腿盘口行情暂不可用');
+    if (leg.symbol !== position.leg2Symbol || leg.venue !== position.leg2Venue) {
+      throw new ContractError(409, 'quote_mismatch', '盘口与本次委托的交易合约不符，请重新预览');
+    }
+    if (quote.stale || now() - leg.receivedAt > settings.maxQuoteAgeMs) {
+      throw new ContractError(409, 'quote_stale', '对冲腿盘口行情已过期，请重新预览');
+    }
+    const stepSize = leg.stepSize ?? '0.01';
+    const delta = planDelta(position.leg2Qty, newTargetQty, stepSize);
+    const side: ExDivSide = delta.direction === 'increase'
+      ? position.leg2Side : position.leg2Side === 'long' ? 'short' : 'long';
+    const referencePrice = side === 'long' ? leg.ask : leg.bid;
+    const floor = planBelowFloor({
+      quantity: delta.quantity, price: referencePrice, currentQty: position.leg2Qty,
+      minNotional: leg.minNotional, minQty: leg.minQty,
+    });
+    if (floor.below) {
+      throw new ContractError(409, 'below_rebalance_floor',
+        `偏差低于下限（差额约 $${floor.notionalUsd.toFixed(2)}，下限 $${floor.floorUsd.toFixed(2)}），无需下单`);
+    }
+    const createdAt = now();
+    const preview: ExDivRebalancePreview = {
+      previewId: `prv-${randomUUID().slice(0, 12)}`,
+      eventId: event.id,
+      positionId: position.id,
+      action: 'rebalance',
+      mode: position.mode,
+      leg: {
+        venue: position.leg2Venue,
+        symbol: position.leg2Symbol,
+        side,
+        quantity: delta.quantity,
+        limitPrice: roundTick(protectivePrice(leg.bid, leg.ask, side, settings.maxSlippageBp), leg.tickSize, side),
+        referencePrice,
+        notionalUsd: round2(floor.notionalUsd),
+        reduceOnly: delta.direction === 'decrease',
+      },
+      currentQty: position.leg2Qty,
+      oldTargetQty,
+      newTargetQty,
+      deltaQty: delta.signed,
+      factor: check.factor,
+      leg2ChangeBp: round2(check.leg2ChangeBp),
+      crossCheckBp: Number.isFinite(check.deviationBp) ? round2(check.deviationBp) : 99_999,
+      requiresCrossCheckConfirm: check.exceeded,
+      floorUsd: round2(floor.floorUsd),
+      anchor: { leg1: hp.leg1, leg2: hp.leg2 },
+      rebalance: prices,
+      createdAt,
+      expiresAt: createdAt + PREVIEW_TTL_MS,
+    };
+    return {
+      preview, event, positionHash: hashPayload(position), accounts: accountKeys,
+      pricesKey: JSON.stringify(prices), stepSize, minQty: leg.minQty, minNotional: leg.minNotional,
+    };
+  }
+
+  /**
+   * 调仓任务：只发对冲腿一条 IOC 委托。受理与开平仓同一条路：幂等回执、事务内复核预览与持仓版本、
+   * 未结任务与账户归属、共享账户占用，落库任务和订单号之后才发单；结果未知不重发，转人工核对。
+   */
+  async function runRebalance(params: {
+    checked: CheckedRebalance;
+    requestId: string;
+    subject: string;
+    source: 'manual' | 'auto';
+    confirmCrossCheck: boolean;
+    payloadHash?: string | null;
+    signal: AbortSignal;
+  }): Promise<{ job: ExDivJob; position: ExDivPosition }> {
+    const { checked, requestId, subject, source, signal } = params;
+    const { preview, event } = checked;
+    const pHash = params.payloadHash ?? null;
+    const replayed = idempotentReplay(requestId, subject, 'rebalance', pHash ?? undefined);
+    if (replayed) return replayed as { job: ExDivJob; position: ExDivPosition };
+
+    const direction = preview.leg.reduceOnly ? 'decrease' as const : 'increase' as const;
+    await checkLivePrerequisites(event, preview.mode, `rebalance-${direction}`, signal);
+
+    const createdAt = now();
+    const jobId = `exj-${randomUUID().slice(0, 12)}`;
+    const leg: ExDivJobLeg = {
+      id: `${jobId}-2`,
+      jobId,
+      legIndex: 2,
+      venue: preview.leg.venue,
+      symbol: preview.leg.symbol,
+      side: preview.leg.side,
+      reduceOnly: preview.leg.reduceOnly,
+      clientOrderId: makeBinanceClientOrderId(jobId, 2, 1),
+      remoteOrderId: null,
+      requestedQty: preview.leg.quantity,
+      filledQty: '0',
+      limitPrice: preview.leg.limitPrice,
+      avgPrice: null,
+      feeUsd: null,
+      status: 'pending',
+      error: null,
+      updatedAt: createdAt,
+    };
+
+    const { job, accepted } = store.transaction(() => {
+      if (store.getTradeRequestAnySubject(requestId)) {
+        throw new ContractError(409, 'request_reused', '该请求编号已被其他操作占用，请刷新后重试');
+      }
+      const stored = store.getEvent(event.id);
+      if (!stored) throw new ContractError(404, 'event_not_found', '除息事件不存在');
+      const settings = store.getSettings();
+      if (now() >= preview.expiresAt) throw new ContractError(409, 'preview_expired', '预览已过期，请重新预览');
+      const pos = store.getPosition(preview.positionId);
+      if (!pos || pos.status !== 'open') throw new ContractError(409, 'position_not_open', '该持仓已不在可调仓状态');
+      if (hashPayload(pos) !== checked.positionHash) {
+        throw new ContractError(409, 'position_changed', '持仓版本、交易身份或数量已变更，请重新预览');
+      }
+      const hp = pos.hedgePlan;
+      const prices = rebalancePricesFor(pos, stored.rebalancePlan);
+      if (!hp || hp.status !== 'pending' || !prices || JSON.stringify(prices) !== checked.pricesKey) {
+        throw new ContractError(409, 'plan_changed', '调仓收盘价或计划状态已变更，请重新预览');
+      }
+      if (preview.requiresCrossCheckConfirm && !params.confirmCrossCheck) {
+        throw new ContractError(400, 'cross_check_confirm_required', '首腿实际涨跌与理论值偏差超过 150 bp，请核对两次收盘价并勾选确认后再提交');
+      }
+      if (source === 'auto') {
+        const plan = stored.rebalancePlan;
+        if (!stored.enabled || !plan?.autoRebalance || preview.requiresCrossCheckConfirm
+          || hp.autoAttempts >= PLAN_AUTO_MAX_ATTEMPTS || now() >= plan.rebalanceCloseUtcMs + PLAN_AUTO_WINDOW_MS
+          || (preview.mode === 'live' ? settings.mode !== 'live' : settings.mode === 'monitor')) {
+          throw new ContractError(409, 'rule_changed', '自动调仓条件已变化，本次不发单');
+        }
+      }
+      checkUnsettled(event, preview.mode);
+      const keys = liveAccountKeys(event, preview.mode);
+      if (hashPayload(keys) !== hashPayload(checked.accounts)) throw accountMismatch();
+      for (const venue of Object.keys(keys) as ExDivVenue[]) {
+        if (store.getAccountKey(venue) !== keys[venue]) store.saveAccountKey(venue, keys[venue]!);
+      }
+      // 远端查询让出过执行权，本地互斥检查与写入意图之间不得再异步等待。
+      if (preview.mode === 'live' && settings.binanceSource === 'oil') checkSharedBinance(event);
+      const job: ExDivJob = {
+        id: jobId, requestId, eventId: event.id, positionId: pos.id,
+        action: 'rebalance', mode: preview.mode, source, status: 'running',
+        notionalLeg1Usd: pos.notionalLeg1Usd, message: null, legs: [leg], createdAt, updatedAt: createdAt,
+        rebalance: { startLeg2Qty: pos.leg2Qty, direction, newTargetQty: preview.newTargetQty },
+      };
+      store.upsertJob(job);
+      // 受理即锁定这次所用的调仓收盘价并作废旧预览；自动尝试次数与任务同事务落库。
+      const accepted: ExDivPosition = {
+        ...pos,
+        revision: (pos.revision ?? 0) + 1,
+        hedgePlan: { ...hp, rebalance: prices, jobs: hp.jobs + 1, autoAttempts: hp.autoAttempts + (source === 'auto' ? 1 : 0) },
+        updatedAt: createdAt,
+      };
+      store.upsertPosition(accepted);
+      recordAccepted(requestId, subject, 'rebalance', 'job', job.id, { job, position: accepted }, pHash);
+      return { job, accepted };
+    });
+
+    try {
+      const info = job.rebalance!;
+      if (preview.mode === 'shadow') {
+        leg.status = 'filled';
+        leg.filledQty = leg.requestedQty;
+        leg.avgPrice = String(preview.leg.referencePrice);
+        leg.updatedAt = now();
+      } else {
+        await sendLeg(leg, job, signal);
+      }
+      const t = now();
+      const label = `${event.name}（${direction === 'increase' ? '加仓' : '减仓'} ${leg.symbol} ${leg.requestedQty}）`;
+      const terminal = leg.status === 'filled' || leg.status === 'partial' || leg.status === 'canceled' || leg.status === 'rejected';
+      if (!terminal) {
+        // 结果未知：不重发、不改数量，持仓转待核对并保留合约占用，核清前不能平仓。
+        const reason = `调仓委托 ${leg.symbol} 状态不确定（${leg.error ?? '网络超时'}），已停止发单并锁定合约，核清前不能平仓，请核对交易所成交后执行「核单」`;
+        job.status = 'attention';
+        job.message = reason;
+        job.updatedAt = t;
+        const position: ExDivPosition = { ...accepted, status: 'attention', attentionReason: reason, updatedAt: t };
+        finishJob(job, position);
+        notify('exdiv-arb-fault', `【除息套利调仓结果未知需人工核对】${label}：${reason}`);
+        return { job, position };
+      }
+      let position = applyRebalanceFill({ ...accepted, updatedAt: t }, info, leg);
+      if (units(leg.filledQty) === 0n) {
+        job.status = 'failed';
+        job.message = `调仓委托 ${leg.symbol} 未成交（${leg.error ?? leg.status}），持仓数量不变，可重新预览`;
+        job.updatedAt = t;
+        finishJob(job, position);
+        notify('exdiv-arb-fault', `【除息套利调仓失败】${label}：${job.message}`);
+        return { job, position };
+      }
+      const rest = planDelta(position.leg2Qty, info.newTargetQty, checked.stepSize);
+      const restFloor = planBelowFloor({
+        quantity: rest.quantity, price: preview.leg.referencePrice, currentQty: position.leg2Qty,
+        minNotional: checked.minNotional, minQty: checked.minQty,
+      });
+      const done = leg.status === 'filled' || restFloor.below;
+      if (done) {
+        position = {
+          ...position,
+          hedgePlan: { ...position.hedgePlan!, status: 'done', doneAt: t, doneNote: `已调至 ${position.leg2Qty}` },
+        };
+      }
+      const prefix = preview.mode === 'shadow' ? '模拟盘' : '实盘';
+      job.status = 'completed';
+      job.message = done
+        ? `${prefix}调仓完成：${leg.symbol} ${direction === 'increase' ? '加仓' : '减仓'} ${leg.filledQty}@${leg.avgPrice ?? leg.limitPrice}，对冲腿现为 ${position.leg2Qty}`
+        : `${prefix}调仓部分成交：${leg.symbol} 成交 ${leg.filledQty}/${leg.requestedQty}，余量 ${rest.quantity} 待调，可再次预览执行`;
+      job.updatedAt = t;
+      finishJob(job, position);
+      notify('exdiv-arb-progress', `【除息套利${done ? '调仓完成' : '调仓部分成交'}】${event.name}：${job.message}`);
+      return { job, position };
+    } catch (err) {
+      interrupted.set(job.id, job);
+      try {
+        recoverInFlight(false);
+      } catch (recoveryError) {
+        // 持续故障时不重发。已提交的 running 意图保持占用，下一轮用原号和已知回报再收敛。
+        log(`除息套利调仓任务 ${job.id} 暂未恢复：${sanitizeErrorText(recoveryError)}`);
+      }
+      throw err;
+    }
+  }
+
+  async function confirmRebalance(body: unknown, requestId: string, subject: string, signal: AbortSignal) {
+    const hash = hashPayload(body);
+    const pending = pendingConfirmations.get(requestId);
+    if (pending) {
+      if (pending.subject !== subject || pending.hash !== hash || pending.action !== 'rebalance') {
+        throw new ContractError(409, 'request_reused', '该请求编号已被其他操作占用，请刷新后重试');
+      }
+      return pending.result;
+    }
+    const replayed = idempotentReplay(requestId, subject, 'rebalance', hash);
+    if (replayed) return replayed;
+    try {
+      const parsed = exactKeys(body, ['requestId', 'previewId'], ['confirmCrossCheck']);
+      prunePreviews();
+      const previewId = typeof parsed.previewId === 'string' ? parsed.previewId : '';
+      const checked = rebalancePreviews.get(previewId);
+      if (!checked) {
+        throw new ContractError(409, 'preview_expired', '预览已过期或不存在，请重新预览后再确认提交');
+      }
+      rebalancePreviews.delete(previewId);
+      const result = trackExecution(runRebalance({
+        checked, requestId, subject, signal, payloadHash: hash, source: 'manual',
+        confirmCrossCheck: parsed.confirmCrossCheck === true,
+      }));
+      pendingConfirmations.set(requestId, { subject, hash, action: 'rebalance', result });
+      return await result;
+    } catch (err) {
+      recordIfDeterministicContractError(requestId, subject, 'rebalance', hash, err);
+      throw err;
+    } finally {
+      pendingConfirmations.delete(requestId);
+    }
+  }
+
+  /** 按状态触发的告警用 alert_dedup 限频，避免每轮调度重复推送。 */
+  function notifyLimited(key: string, cooldownMs: number, category: 'exdiv-arb-fault' | 'exdiv-arb-progress', text: string): void {
+    const t = now();
+    if (store.wasAlertSentRecently(key, cooldownMs, t)) return;
+    store.markAlertSent(key, t);
+    notify(category, text);
+  }
+
+  /** 收盘后 2 分钟起采集币安指数价 1 分钟线的收盘值；失败不写任何估算值，告警后等人工录入。 */
+  async function capturePlanPrice(eventId: string, which: 'anchor' | 'rebalance', signal: AbortSignal): Promise<void> {
+    const event = store.getEvent(eventId);
+    const plan = event?.rebalancePlan;
+    if (!event || !plan || plan[which]) return;
+    const closeMs = which === 'anchor' ? plan.anchorCloseUtcMs : plan.rebalanceCloseUtcMs;
+    if (now() < closeMs + PLAN_SETTLE_MS) return;
+    const label = which === 'anchor' ? '锚定收盘价' : '调仓收盘价';
+    try {
+      const [leg1, leg2] = await Promise.all([
+        feed.fetchIndexClose(event.leg1.symbol, closeMs, signal),
+        feed.fetchIndexClose(event.leg2.symbol, closeMs, signal),
+      ]);
+      const prices = { leg1: normalizePlanPrice(leg1, '首腿收盘价'), leg2: normalizePlanPrice(leg2, '对冲腿收盘价') };
+      const saved = store.transaction(() => {
+        // 读取期间可能已有人工录入或事件被改，以库里的现值为准。
+        const current = store.getEvent(eventId);
+        const currentPlan = current?.rebalancePlan;
+        if (!current || !currentPlan || currentPlan[which]
+          || current.leg1.symbol !== event.leg1.symbol || current.leg2.symbol !== event.leg2.symbol) return false;
+        const t = now();
+        store.upsertEvent({
+          ...current,
+          rebalancePlan: { ...currentPlan, [which]: { ...prices, source: 'index' as const, capturedAt: t } },
+          updatedAt: Math.max(t, current.updatedAt + 1),
+        });
+        return true;
+      });
+      if (saved) {
+        notify('exdiv-arb-progress', `【除息套利${label}已采集】${event.name}：${event.leg1.symbol} ${prices.leg1} / ${event.leg2.symbol} ${prices.leg2}（币安指数价 1 分钟线）`);
+      }
+    } catch (err) {
+      if (signal.aborted) return;
+      const reason = sanitizeErrorText(err);
+      log(`除息套利${label}采集失败（${event.name}）：${reason}`);
+      notifyLimited(`plan-capture:${eventId}:${which}`, 30 * 60_000, 'exdiv-arb-fault',
+        `【除息套利价格采集失败】${event.name} 的${label}未能读取（${reason}），相关开仓或调仓已暂停，请在页面人工录入`);
+    }
+  }
+
+  /** 调仓价落定后逐仓判定：偏差低于下限的记为完成；开启自动时在窗口内执行，最多 3 次。 */
+  async function settlePlanPositions(eventId: string, signal: AbortSignal): Promise<void> {
+    const event = store.getEvent(eventId);
+    const plan = event?.rebalancePlan;
+    if (!event || !plan) return;
+    const { phase } = planPhase(plan, now());
+    if (phase !== 'rebalance' && phase !== 'post') return;
+    const candidates = store.listActivePositions().filter(p => p.eventId === eventId && p.status === 'open'
+      && p.hedgePlan?.status === 'pending' && p.hedgePlan.anchoredOn === 'anchor');
+    for (const listed of candidates) {
+      if (signal.aborted) return;
+      const pos = store.getPosition(listed.id);
+      if (!pos || pos.status !== 'open' || pos.hedgePlan?.status !== 'pending') continue;
+      const settings = store.getSettings();
+      const quote = feed.getCachedQuote(eventId);
+      const leg = quote?.leg2;
+      const t = now();
+      try {
+        const { check, newTargetQty } = rebalanceTarget(pos, plan, t);
+        if (!quote || !leg || quote.stale || leg.symbol !== pos.leg2Symbol || leg.venue !== pos.leg2Venue
+          || t - leg.receivedAt > settings.maxQuoteAgeMs) continue;
+        const delta = planDelta(pos.leg2Qty, newTargetQty, leg.stepSize ?? '0.01');
+        const side: ExDivSide = delta.direction === 'increase' ? pos.leg2Side : pos.leg2Side === 'long' ? 'short' : 'long';
+        const floor = planBelowFloor({
+          quantity: delta.quantity, price: side === 'long' ? leg.ask : leg.bid, currentQty: pos.leg2Qty,
+          minNotional: leg.minNotional, minQty: leg.minQty,
+        });
+        if (floor.below) {
+          const note = `偏差低于下限（差额约 $${floor.notionalUsd.toFixed(2)}，下限 $${floor.floorUsd.toFixed(2)}），不下单`;
+          const marked = store.transaction(() => {
+            const current = store.getPosition(pos.id);
+            if (!current || !current.hedgePlan || hashPayload(current) !== hashPayload(pos)) return false;
+            store.upsertPosition({ ...current, hedgePlan: { ...current.hedgePlan, status: 'done', doneAt: t, doneNote: note }, updatedAt: t });
+            return true;
+          });
+          if (marked) notify('exdiv-arb-progress', `【除息套利无需调仓】${event.name}（${pos.mode === 'live' ? '实盘' : '模拟盘'}）：${note}`);
+          continue;
+        }
+        if (!plan.autoRebalance || !event.enabled || phase !== 'rebalance' || check.exceeded) continue;
+        if (pos.mode === 'live' ? settings.mode !== 'live' : settings.mode === 'monitor') continue;
+        if (pos.hedgePlan.autoAttempts >= PLAN_AUTO_MAX_ATTEMPTS) {
+          notifyLimited(`plan-auto-exhausted:${pos.id}`, 60 * 60_000, 'exdiv-arb-fault',
+            `【除息套利自动调仓已停止】${event.name}：已尝试 ${PLAN_AUTO_MAX_ATTEMPTS} 次仍未到位，请在页面手动预览调仓`);
+          continue;
+        }
+        const checked = await buildRebalancePreview({ positionId: pos.id, signal });
+        if (checked.preview.requiresCrossCheckConfirm) continue;
+        await trackExecution(runRebalance({
+          checked, requestId: randomUUID(), subject: 'auto-scheduler', source: 'auto', confirmCrossCheck: false, signal,
+        }));
+      } catch (err) {
+        log(`除息套利自动调仓（${event.name}）未执行：${sanitizeErrorText(err)}`);
+      }
+    }
+  }
+
+  async function evaluateRebalancePlans(signal: AbortSignal): Promise<void> {
+    for (const listed of store.listEvents()) {
+      if (signal.aborted) return;
+      if (listed.path !== 'A' || !listed.rebalancePlan) continue;
+      const active = store.listActivePositions().filter(p => p.eventId === listed.id);
+      // 停用且无持仓、或切价一天后已无持仓的事件不再采价。
+      if (!active.length && (!listed.enabled || now() > listed.cutoffUtcMs + 86_400_000)) continue;
+      try {
+        await capturePlanPrice(listed.id, 'anchor', signal);
+        await capturePlanPrice(listed.id, 'rebalance', signal);
+        await settlePlanPositions(listed.id, signal);
+        if (active.length) {
+          const since = Math.min(...active.map(p => p.openedAt));
+          await Promise.all([listed.leg1.symbol, listed.leg2.symbol].map(symbol =>
+            feed.refreshFundingHistory(symbol, since, signal).catch(err => {
+              if (!signal.aborted) log(`除息套利资金费历史读取失败（${symbol}）：${sanitizeErrorText(err)}`);
+            })));
+        }
+      } catch (err) {
+        if (!signal.aborted) log(`除息套利调仓计划（${listed.name}）评估异常：${sanitizeErrorText(err)}`);
+      }
+    }
+  }
+
+  /** 按公开结算费率估算某条腿自开仓以来的累计资金费（正数为支出）；读取不完整或未覆盖持仓期时返回 null。 */
+  function accruedFundingUsd(symbol: string, side: ExDivSide, qty: string, fallbackPrice: number, openedAt: number, at: number): number | null {
+    const history = feed.getCachedFundingHistory(symbol);
+    if (!history || !history.complete || history.since > openedAt) return null;
+    let total = 0;
+    for (const point of history.points) {
+      if (point.fundingTime <= openedAt || point.fundingTime > at) continue;
+      total += (side === 'long' ? 1 : -1) * point.fundingRate * Number(qty) * (point.markPrice ?? fallbackPrice);
+    }
+    return total;
+  }
+
+  function planPositionView(
+    pos: ExDivPosition, plan: ExDivRebalancePlan, phaseReached: boolean,
+    q1: ExDivLegQuote | null, q2: ExDivLegQuote | null, leg2Now: number | null, at: number,
+  ): ExDivPlanPositionView {
+    const hp = pos.hedgePlan;
+    const view: ExDivPlanPositionView = {
+      positionId: pos.id, mode: pos.mode, status: pos.status,
+      hedgeStatus: hp ? hp.status : 'untracked',
+      hedgeNote: hp?.doneNote ?? (hp ? null : '该持仓开仓时没有调仓计划，不跟踪目标数量'),
+      leg1Qty: pos.leg1Qty, leg2Qty: pos.leg2Qty,
+      targetQty: null, deltaQty: null, deltaUsd: null, deltaPct: null, belowFloor: false, ifCloseNowQty: null,
+      leg1PnlUsd: q1 ? round2((pos.leg1Side === 'long' ? 1 : -1) * (q1.mid - pos.leg1EntryPrice) * Number(pos.leg1Qty)) : null,
+      leg2PnlUsd: q2 ? round2((pos.leg2Side === 'long' ? 1 : -1) * (q2.mid - pos.leg2EntryPrice) * Number(pos.leg2Qty)) : null,
+      fundingUsd: null,
+      rebalanceRealizedUsd: pos.rebalanceRealizedUsd ?? 0,
+      autoAttempts: hp?.autoAttempts ?? 0,
+    };
+    const f1 = accruedFundingUsd(pos.leg1Symbol, pos.leg1Side, pos.leg1Qty, pos.leg1EntryPrice, pos.openedAt, at);
+    const f2 = accruedFundingUsd(pos.leg2Symbol, pos.leg2Side, pos.leg2Qty, pos.leg2EntryPrice, pos.openedAt, at);
+    if (f1 !== null && f2 !== null) view.fundingUsd = round2(f1 + f2);
+    if (!hp) return view;
+    try {
+      const stepSize = q2?.stepSize ?? '0.01';
+      const oldTarget = hedgeTargetQty(pos.leg1Qty, hp);
+      const prices = hp.anchoredOn === 'anchor' && (phaseReached || hp.rebalance) ? rebalancePricesFor(pos, plan) : null;
+      const target = prices ? rebalancedTargetQty(oldTarget, hp.leverage, hp.leg2, prices.leg2) : oldTarget;
+      const delta = planDelta(pos.leg2Qty, target, stepSize);
+      view.targetQty = target;
+      view.deltaQty = delta.signed;
+      const current = Number(pos.leg2Qty);
+      view.deltaPct = current > 0 ? round2(Number(delta.signed) / current * 100) : null;
+      if (q2) {
+        view.deltaUsd = round2(Number(delta.signed) * q2.mid);
+        view.belowFloor = planBelowFloor({
+          quantity: delta.quantity, price: q2.mid, currentQty: pos.leg2Qty, minNotional: q2.minNotional, minQty: q2.minQty,
+        }).below;
+      }
+      if (hp.anchoredOn === 'anchor' && hp.status === 'pending' && !prices && leg2Now !== null) {
+        const ifNow = rebalancedTargetQty(oldTarget, hp.leverage, hp.leg2, leg2Now.toFixed(8));
+        view.ifCloseNowQty = planDelta(pos.leg2Qty, ifNow, stepSize).signed;
+      }
+    } catch {
+      // 展示用途：算不出时留空，不影响状态接口其余内容。
+    }
+    return view;
+  }
+
+  function planViews(): ExDivPlanView[] {
+    const settings = store.getSettings();
+    const t = now();
+    const active = store.listActivePositions();
+    const fee = settings.binanceTakerFeeBp / 10_000;
+    const out: ExDivPlanView[] = [];
+    for (const event of store.listEvents()) {
+      const plan = event.rebalancePlan;
+      if (event.path !== 'A' || !plan) continue;
+      const info = planPhase(plan, t);
+      const quote = feed.getCachedQuote(event.id);
+      const q1 = quote?.leg1 && quote.leg1.symbol === event.leg1.symbol ? quote.leg1 : null;
+      const q2 = quote?.leg2 && quote.leg2.symbol === event.leg2.symbol ? quote.leg2 : null;
+      const phaseReached = info.phase === 'rebalance' || info.phase === 'post';
+      // 理论价的基准：调仓收盘后只认调仓收盘价（旧锚已过一次重置），之前用锚定收盘价。
+      const basePrices = t >= plan.rebalanceCloseUtcMs ? plan.rebalance : t >= plan.anchorCloseUtcMs ? plan.anchor : undefined;
+      const base = basePrices ? { leverage: plan.leverage, leg1: basePrices.leg1, leg2: basePrices.leg2 } : null;
+      const leg2Now = q2 ? (q2.indexPrice ?? q2.mid) : null;
+      const theo = base && leg2Now !== null ? planTheoPrice(base, leg2Now) : null;
+      const owned = active.filter(p => p.eventId === event.id);
+      const positions = owned.map(p => planPositionView(p, plan, phaseReached, q1, q2, leg2Now, t));
+      let crossCheck: ExDivPlanView['crossCheck'] = null;
+      if (plan.anchor && plan.rebalance) {
+        try {
+          const check = planCrossCheck(plan.leverage, plan.anchor, plan.rebalance);
+          crossCheck = {
+            factor: check.factor, leg2ChangeBp: round2(check.leg2ChangeBp),
+            deviationBp: Number.isFinite(check.deviationBp) ? round2(check.deviationBp) : 99_999,
+            exceeded: check.exceeded, nearZero: check.nearZero,
+          };
+        } catch { crossCheck = null; }
+      }
+
+      // 收益预估：有实盘持仓按实盘合计，否则按模拟盘合计，都没有时按默认名义额做未开仓测算。
+      const basis: ExDivPlanView['estimateBasis'] = owned.some(p => p.mode === 'live') ? 'live'
+        : owned.length ? 'shadow' : 'reference';
+      const basisPositions = owned.filter(p => p.mode === basis);
+      const estimates: ExDivPlanEstimateRow[] = [];
+      let estimateNotionalUsd = 0;
+      if (q1 && q2) {
+        const half1 = q1.mid > 0 ? (q1.ask - q1.bid) / 2 / q1.mid : 0;
+        const half2 = q2.mid > 0 ? (q2.ask - q2.bid) / 2 / q2.mid : 0;
+        let qty1 = 0, qty2 = 0, entry1Usd = 0, openCostUsd = 0, discountUsd = 0;
+        let fundingAccruedUsd = 0, rebalanceQty = 0;
+        if (basis === 'reference') {
+          qty1 = settings.defaultNotionalUsd / q1.bid;
+          qty2 = base ? Math.abs(plan.leverage) * qty1 * Number(base.leg1) / Number(base.leg2)
+            : event.leg2.notionalRatio * settings.defaultNotionalUsd / q2.ask;
+          entry1Usd = qty1 * q1.bid;
+          openCostUsd = (fee + half1) * entry1Usd + (fee + half2) * qty2 * q2.ask;
+          discountUsd = theo !== null ? (theo - q1.bid) * qty1 : 0;
+        } else {
+          for (const pos of basisPositions) {
+            const n1 = Number(pos.leg1Qty) * pos.leg1EntryPrice, n2 = Number(pos.leg2Qty) * pos.leg2EntryPrice;
+            qty1 += Number(pos.leg1Qty);
+            qty2 += Number(pos.leg2Qty);
+            entry1Usd += n1;
+            // 已开仓：滑点已体现在成交均价里，这里只估手续费。
+            openCostUsd += fee * (n1 + n2);
+            const entryTheo = pos.hedgePlan?.entryTheoPrice ?? null;
+            if (entryTheo !== null) discountUsd += (entryTheo - pos.leg1EntryPrice) * Number(pos.leg1Qty);
+            const row = positions.find(p => p.positionId === pos.id);
+            fundingAccruedUsd += row?.fundingUsd ?? 0;
+            if (row?.hedgeStatus === 'pending') rebalanceQty += Math.abs(Number(row.ifCloseNowQty ?? row.deltaQty ?? 0));
+          }
+        }
+        estimateNotionalUsd = round2(entry1Usd);
+        const holdEnd = Math.max(t, event.cutoffUtcMs + settings.defaultExitHoldMinutes * 60_000);
+        // 未开仓测算：锚定收盘落定前开不了仓，预计资金费从最早可建仓的时刻起算。
+        const fundingFrom = basis === 'reference' ? Math.max(t, plan.anchorCloseUtcMs + PLAN_SETTLE_MS) : t;
+        const projected = (q: ExDivLegQuote, side: ExDivSide, qty: number) => (side === 'long' ? 1 : -1) * q.fundingRate
+          * countBinanceFundingSettlements(Math.min(fundingFrom, holdEnd), holdEnd, q.fundingIntervalHours || 8) * qty * q.mid;
+        const fundingProjectedUsd = projected(q1, event.leg1.openSide, qty1) + projected(q2, event.leg2.openSide, qty2);
+        const closeCostUsd = (fee + half1) * qty1 * q1.mid + (fee + half2) * qty2 * q2.mid;
+        const rebalanceFeeUsd = fee * rebalanceQty * q2.mid;
+        const row = (label: string, dividendUsd: number): ExDivPlanEstimateRow => {
+          const grossUsd = dividendUsd * qty1;
+          const netUsd = grossUsd - openCostUsd - rebalanceFeeUsd - closeCostUsd - fundingAccruedUsd - fundingProjectedUsd - discountUsd;
+          return {
+            label, dividendUsd, grossUsd: round2(grossUsd), openCostUsd: round2(openCostUsd),
+            rebalanceFeeUsd: round2(rebalanceFeeUsd), closeCostUsd: round2(closeCostUsd),
+            fundingAccruedUsd: round2(fundingAccruedUsd), fundingProjectedUsd: round2(fundingProjectedUsd),
+            entryDiscountUsd: round2(discountUsd), netUsd: round2(netUsd),
+            netBp: entry1Usd > 0 ? round2(netUsd / entry1Usd * 10_000) : 0,
+          };
+        };
+        if (qty1 > 0) {
+          estimates.push(row('保守', event.leg1.dividendUsd));
+          if (event.dividendHighUsd !== undefined) estimates.push(row('高情景', event.dividendHighUsd));
+        }
+      }
+
+      const notes: string[] = ['手续费按设置里的费率、资金费按公开结算费率与当前费率估算，均为估算值，以交易所实际结算为准。'];
+      if (positions.some(p => p.fundingUsd === null)) notes.push('部分持仓的累计资金费暂未读到完整的公开结算记录，未计入。');
+      if (crossCheck?.nearZero) notes.push('1 + L·r 不高于 0.05：基金已接近归零，调仓公式失效，已拒绝调仓。');
+      else if (crossCheck?.exceeded) notes.push('首腿实际涨跌与 1 + L·r 的偏差超过 150 bp：自动调仓不执行，手动调仓须额外确认。');
+      if (t >= plan.rebalanceCloseUtcMs + 86_400_000) notes.push('已跨过调仓收盘之后的下一个收盘，对冲比例再次漂移，本期不处理，请留意。');
+      out.push({
+        eventId: event.id, eventName: event.name, leg1Symbol: event.leg1.symbol, leg2Symbol: event.leg2.symbol,
+        leverage: plan.leverage, phase: info.phase, settling: info.settling, nextPhaseAt: info.nextPhaseAt,
+        anchorCloseUtcMs: plan.anchorCloseUtcMs, rebalanceCloseUtcMs: plan.rebalanceCloseUtcMs, cutoffUtcMs: event.cutoffUtcMs,
+        anchor: plan.anchor ?? null, rebalance: plan.rebalance ?? null, autoRebalance: plan.autoRebalance,
+        openBlock: openBlockReason(event, t),
+        market: {
+          leg2ChangeBp: base && leg2Now !== null ? round2((leg2Now / Number(base.leg2) - 1) * 10_000) : null,
+          leg1TheoPrice: theo,
+          leg1Mid: q1?.mid ?? null,
+          leg1DiscountBp: theo !== null && q1 ? round2((q1.mid / theo - 1) * 10_000) : null,
+          leg1PremiumBp: q1?.indexPrice ? round2((q1.markPrice / q1.indexPrice - 1) * 10_000) : null,
+        },
+        crossCheck, positions, estimateBasis: basis, estimateNotionalUsd, estimates, notes,
+      });
+    }
+    return out;
+  }
+
+  /** 调仓计划的状态类告警：贴水超阈值、窗口内未完成、交叉校验超限。逐类限频。 */
+  function evaluatePlanAlerts(): void {
+    const settings = store.getSettings();
+    for (const view of planViews()) {
+      const event = store.getEvent(view.eventId);
+      if (!event) continue;
+      const pending = view.positions.filter(p => p.hedgeStatus === 'pending' && p.status !== 'closed');
+      const discount = view.market.leg1DiscountBp;
+      if (event.enabled && view.cutoffUtcMs > now() && settings.planDiscountAlertBp > 0 && discount !== null
+        && discount <= -settings.planDiscountAlertBp) {
+        notifyLimited(`plan-discount:${view.eventId}`, 60 * 60_000, 'exdiv-arb-progress',
+          `【除息套利合约贴水】${view.eventName}：${view.leg1Symbol} 合约价相对理论价 ${discount.toFixed(1)} bp（阈值 -${settings.planDiscountAlertBp} bp）`);
+      }
+      if (!pending.length) continue;
+      if (view.phase === 'post') {
+        notifyLimited(`plan-unfinished:${view.eventId}`, 30 * 60_000, 'exdiv-arb-fault',
+          `【除息套利调仓窗口内未完成】${view.eventName}：仍有 ${pending.length} 笔持仓待调仓，请在页面手动预览调仓`);
+      }
+      if ((view.phase === 'rebalance' || view.phase === 'post') && view.crossCheck && (view.crossCheck.exceeded || view.crossCheck.nearZero)) {
+        notifyLimited(`plan-cross:${view.eventId}:${view.rebalance?.leg1}:${view.rebalance?.leg2}`, 60 * 60_000, 'exdiv-arb-fault',
+          view.crossCheck.nearZero
+            ? `【除息套利调仓已拒绝】${view.eventName}：1 + L·r 不高于 0.05，基金接近归零，请人工处理`
+            : `【除息套利交叉校验超限】${view.eventName}：${view.leg1Symbol} 实际涨跌与 1 + L·r 偏差 ${view.crossCheck.deviationBp.toFixed(0)} bp（上限 150 bp），自动调仓不执行，请核对两次收盘价`);
+      }
     }
   }
 
@@ -1966,7 +2851,8 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     const replayed = idempotentReplay(requestId, subject, action, hash);
     if (replayed) return replayed;
     try {
-      const parsed = exactKeys(body, ['requestId', 'previewId'], action === 'open' ? ['confirmUnverifiedExemption'] : []);
+      const parsed = exactKeys(body, ['requestId', 'previewId'],
+        action === 'open' ? ['confirmUnverifiedExemption', 'confirmEstimatedDividend'] : []);
       prunePreviews();
       const previewId = typeof parsed.previewId === 'string' ? parsed.previewId : '';
       const checked = previews.get(previewId);
@@ -1977,6 +2863,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       const result = executePreview({
         checked, requestId, subject, signal, payloadHash: hash,
         confirmUnverifiedExemption: parsed.confirmUnverifiedExemption === true,
+        confirmEstimatedDividend: parsed.confirmEstimatedDividend === true,
       });
       pendingConfirmations.set(requestId, { subject, hash, action, result });
       return await result;
@@ -2018,6 +2905,19 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       confirmPreview('open', body, requestId, subject, signal),
     executeClose: (body: unknown, requestId: string, subject: string, signal: AbortSignal) =>
       confirmPreview('close', body, requestId, subject, signal),
+    previewRebalance: (body: unknown, signal: AbortSignal) => {
+      const parsed = exactKeys(body, ['positionId']);
+      return buildRebalancePreview({
+        positionId: typeof parsed.positionId === 'string' ? parsed.positionId : undefined,
+        signal,
+      }).then(checked => {
+        rebalancePreviews.set(checked.preview.previewId, checked);
+        return structuredClone(checked.preview);
+      });
+    },
+    executeRebalance: confirmRebalance,
+    saveRebalancePlan,
+    evaluateRebalancePlans,
     reconcilePosition,
     dismissPosition,
     /** 等进行中的双腿执行全部收敛（成功、失败或转人工都算）。 */

@@ -1,7 +1,7 @@
 // 除息套利页纯函数表单校验、格式化与排序逻辑（无 DOM 依赖，便于 web/test 离线单测）。
 import type {
   ExDivAutoRule, ExDivBinanceSource, ExDivEventInput, ExDivEventRowView, ExDivMode, ExDivPath,
-  ExDivSettings, ExDivSide, ExDivWarningCode,
+  ExDivPlanPhase, ExDivPlanPositionView, ExDivPlanPrices, ExDivSettings, ExDivSide, ExDivWarningCode,
 } from '../../src/exdiv-arb/types.ts';
 
 export type ExDivTab = 'opportunities' | 'desk' | 'positions' | 'settings';
@@ -82,6 +82,83 @@ export function formatFundingNet(costBp: number): string {
   return `资金费${costBp > 0 ? '付' : '收'} ${Math.abs(costBp).toFixed(1)}`;
 }
 
+// === 单次调仓计划（docs/exdiv-arb.md《KORU 12/29 事件与单次调仓计划》） ===
+
+export const PLAN_PHASES: readonly { id: ExDivPlanPhase; label: string; hint: string }[] = [
+  { id: 'pre_anchor', label: '锚定前', hint: '不开仓' },
+  { id: 'entry', label: '建仓期', hint: '按锚定价配比' },
+  { id: 'frozen', label: '冻结', hint: '等调仓价' },
+  { id: 'rebalance', label: '调仓窗口', hint: '收盘后 2–30 分钟' },
+  { id: 'post', label: '调仓后', hint: '比例锁定' },
+];
+
+const PLAN_NEXT_LABEL: Record<ExDivPlanPhase, string> = {
+  pre_anchor: '距建仓期',
+  entry: '距冻结',
+  frozen: '距调仓窗口',
+  rebalance: '距自动窗口结束',
+  post: '',
+};
+
+function formatDuration(ms: number): string {
+  const totalMin = Math.max(0, Math.ceil(ms / 60_000));
+  const days = Math.floor(totalMin / 1440);
+  const hours = Math.floor((totalMin % 1440) / 60);
+  const mins = totalMin % 60;
+  return days > 0 ? `${days}天 ${hours}时` : hours > 0 ? `${hours}时 ${mins}分` : `${mins}分`;
+}
+
+/** 阶段倒计时：锚定前的落定 2 分钟单独说明；调仓后改报距切价。 */
+export function formatPlanCountdown(
+  plan: { phase: ExDivPlanPhase; settling: boolean; nextPhaseAt: number | null; cutoffUtcMs: number },
+  nowMs: number,
+): string {
+  if (plan.phase === 'post' || plan.nextPhaseAt === null) return formatCountdown(plan.cutoffUtcMs - nowMs);
+  const rest = formatDuration(plan.nextPhaseAt - nowMs);
+  if (plan.phase === 'pre_anchor' && plan.settling) return `锚定收盘价落定中，${rest}后进入建仓期`;
+  return `${PLAN_NEXT_LABEL[plan.phase]} ${rest}`;
+}
+
+export function planPriceLabel(prices: ExDivPlanPrices | null, leg1Symbol: string, leg2Symbol: string): string {
+  if (!prices) return '未采集';
+  return `${leg1Symbol} ${prices.leg1} / ${leg2Symbol} ${prices.leg2}（${prices.source === 'index' ? '指数价自动采集' : '人工录入'}）`;
+}
+
+export const PLAN_HEDGE_STATUS_LABELS: Record<ExDivPlanPositionView['hedgeStatus'], string> = {
+  pending: '待调仓',
+  done: '已完成',
+  not_needed: '无需调仓',
+  untracked: '未跟踪',
+};
+
+/** 带符号数量：正数加仓、负数减仓，零显示「持平」。 */
+export function formatSignedQty(qty: string | null): string {
+  if (qty === null) return '—';
+  const n = Number(qty);
+  if (!Number.isFinite(n) || n === 0) return '持平';
+  return n > 0 ? `+${qty}` : qty;
+}
+
+/** 目标数量是未按步长取整的 18 位小数，页面只显示 4 位并去掉尾零。 */
+export function formatPlanQty(qty: string | null): string {
+  if (qty === null) return '—';
+  const n = Number(qty);
+  return Number.isFinite(n) ? String(Number(n.toFixed(4))) : qty;
+}
+
+const PLAN_PRICE_RE = /^\d{1,7}(?:\.\d{1,8})?$/;
+
+/** 与后端 normalizePlanPrice 同口径：正数、整数部分最多 7 位、小数最多 8 位。 */
+export function validatePlanPrices(
+  leg1: string, leg2: string,
+): { ok: true; payload: { leg1: string; leg2: string } } | { ok: false; error: string } {
+  const a = leg1.trim();
+  const b = leg2.trim();
+  if (!PLAN_PRICE_RE.test(a) || !(Number(a) > 0)) return { ok: false, error: '首腿收盘价须为正数（最多 8 位小数）' };
+  if (!PLAN_PRICE_RE.test(b) || !(Number(b) > 0)) return { ok: false, error: '对冲腿收盘价须为正数（最多 8 位小数）' };
+  return { ok: true, payload: { leg1: a, leg2: b } };
+}
+
 export type ExDivSortMode = 'yield' | 'time';
 
 export function filterAndSortEvents(
@@ -122,6 +199,8 @@ export interface EventDraft {
   exDate: string;
   leg1Symbol: string;
   leg1DividendUsd: string;
+  /** 路径 A/B：金额为推算时的高情景每股金额；公告后清空即去掉「推算」标记。 */
+  dividendHighUsd: string;
   binanceDividendUsd: string;
   leg2Symbol: string;
   leg2OpenSide: ExDivSide;
@@ -139,6 +218,7 @@ export function defaultEventDraft(path: ExDivPath = 'B'): EventDraft {
     exDate: '',
     leg1Symbol: path === 'C' ? 'xyz:' : '',
     leg1DividendUsd: '',
+    dividendHighUsd: '',
     binanceDividendUsd: '',
     leg2Symbol: '',
     leg2OpenSide: path === 'B' ? 'short' : 'long',
@@ -216,6 +296,13 @@ export function validateEventDraft(draft: EventDraft): { ok: true; payload: ExDi
     : { ok: true as const, value: 0 };
   if (!d2.ok) return d2;
   if (draft.path === 'B' && d1.value === 0 && d2.value === 0) return { ok: false, error: '至少一条腿的预计分红金额须大于 0' };
+  const high = draft.path !== 'C' && draft.dividendHighUsd?.trim()
+    ? parseStrictFinite(draft.dividendHighUsd, 0, 1000, '高情景每股金额')
+    : { ok: true as const, value: undefined };
+  if (!high.ok) return high;
+  if (high.value !== undefined && (high.value <= 0 || high.value < d1.value)) {
+    return { ok: false, error: '高情景每股金额须大于 0 且不低于 Leg 1 预计每股分红（保守值）' };
+  }
   const ratio = parseStrictFinite(draft.hedgeRatio, 0.1, 5, '对冲名义比例');
   if (!ratio.ok) return ratio;
   if (draft.path === 'C' && Math.abs(ratio.value - 1) > 0.25) {
@@ -232,6 +319,7 @@ export function validateEventDraft(draft: EventDraft): { ok: true; payload: ExDi
       exDate,
       leg1Symbol: leg1Norm,
       leg1DividendUsd: d1.value,
+      ...(high.value !== undefined ? { dividendHighUsd: high.value } : {}),
       ...(bn.value !== undefined ? { binanceDividendUsd: bn.value } : {}),
       leg2Symbol: leg2Norm,
       ...(draft.path === 'A' ? { leg2OpenSide } : {}),
@@ -256,6 +344,7 @@ export interface AutoRuleDraft {
   maxTotalNotionalUsd: string;
   exitAfterCutoffMinutes: string;
   confirmUnverifiedExemption: boolean;
+  confirmEstimatedDividend: boolean;
 }
 
 export interface ValidatedAutoRulePayload {
@@ -271,15 +360,22 @@ export interface ValidatedAutoRulePayload {
   maxTotalNotionalUsd: number;
   exitAfterCutoffMinutes: number;
   confirmUnverifiedExemption: boolean;
+  confirmEstimatedDividend: boolean;
 }
 
 export function validateAutoRuleDraft(
   draft: AutoRuleDraft,
-  opts: { maxSingleNotionalUsd: number; unverifiedExemption: boolean; minLeadMs?: number },
+  opts: {
+    maxSingleNotionalUsd: number; unverifiedExemption: boolean; minLeadMs?: number;
+    /** 事件金额为推算（带高情景金额）。 */
+    estimatedDividend?: boolean;
+    /** 带单次调仓计划的事件放宽到 7 天（10080 分钟），其余事件 3 天。 */
+    maxLeadMinutes?: number;
+  },
 ): { ok: true; payload: ValidatedAutoRulePayload } | { ok: false; error: string } {
   if (!draft.eventId.trim()) return { ok: false, error: '请先选择除息事件' };
   if (draft.enabled && !draft.expectedEntryTerms) return { ok: false, error: '请重新加载并核对事件条件' };
-  const lead = parseStrictFinite(draft.entryLeadMinutes, 10, 4320, '提前建仓窗口（分钟）');
+  const lead = parseStrictFinite(draft.entryLeadMinutes, 10, opts.maxLeadMinutes ?? 4320, '提前建仓窗口（分钟）');
   if (!lead.ok) return lead;
   if (draft.enabled && opts.minLeadMs !== undefined && lead.value * 60_000 <= opts.minLeadMs) {
     return { ok: false, error: '建仓窗口须在币安只减仓前至少 20 秒开始' };
@@ -299,6 +395,9 @@ export function validateAutoRuleDraft(
   if (draft.enabled && draft.mode === 'live' && opts.unverifiedExemption && !draft.confirmUnverifiedExemption) {
     return { ok: false, error: '该标的不在当前 Binance 豁免名单中，启用实盘自动规则前必须勾选人工核实风险确认' };
   }
+  if (draft.enabled && draft.mode === 'live' && opts.estimatedDividend && !draft.confirmEstimatedDividend) {
+    return { ok: false, error: '该事件的金额为推算、未经发行方公告，启用实盘自动规则前必须勾选“金额未经发行方公告”确认' };
+  }
   return {
     ok: true,
     payload: {
@@ -314,6 +413,7 @@ export function validateAutoRuleDraft(
       maxTotalNotionalUsd: maxTotal.value,
       exitAfterCutoffMinutes: exitMin.value,
       confirmUnverifiedExemption: draft.confirmUnverifiedExemption,
+      confirmEstimatedDividend: draft.confirmEstimatedDividend,
     },
   };
 }
@@ -331,6 +431,8 @@ export interface SettingsDraft {
   alertMinNetYieldBp: string;
   alertOpportunityEnabled: boolean;
   defaultExitHoldMinutes: string;
+  /** 调仓计划事件的合约贴水提醒阈值（bp，0 为关闭）。 */
+  planDiscountAlertBp: string;
   /** 豁免名单文本（逗号/空白分隔）。 */
   exemptSymbols: string;
 }
@@ -349,6 +451,7 @@ export function settingsToDraft(settings: ExDivSettings): SettingsDraft {
     alertMinNetYieldBp: String(settings.alertMinNetYieldBp),
     alertOpportunityEnabled: settings.alertOpportunityEnabled,
     defaultExitHoldMinutes: String(settings.defaultExitHoldMinutes),
+    planDiscountAlertBp: String(settings.planDiscountAlertBp ?? 50),
     exemptSymbols: (settings.exemptSymbols ?? []).join(', '),
   };
 }
@@ -373,6 +476,8 @@ export function validateSettingsDraft(draft: SettingsDraft): {
   if (!alertMinNetYieldBp.ok) return alertMinNetYieldBp;
   const defaultExitHoldMinutes = parseStrictFinite(draft.defaultExitHoldMinutes, 0, 1440, '除息后默认持有分钟');
   if (!defaultExitHoldMinutes.ok) return defaultExitHoldMinutes;
+  const planDiscountAlertBp = parseStrictFinite(draft.planDiscountAlertBp, 0, 2_000, '合约贴水提醒阈值');
+  if (!planDiscountAlertBp.ok) return planDiscountAlertBp;
   const exemptSymbols = parseExemptSymbols(draft.exemptSymbols);
   if (!exemptSymbols.ok) return exemptSymbols;
   return {
@@ -389,6 +494,7 @@ export function validateSettingsDraft(draft: SettingsDraft): {
       alertMinNetYieldBp: alertMinNetYieldBp.value,
       alertOpportunityEnabled: draft.alertOpportunityEnabled,
       defaultExitHoldMinutes: defaultExitHoldMinutes.value,
+      planDiscountAlertBp: planDiscountAlertBp.value,
       exemptSymbols: exemptSymbols.value,
     },
   };
@@ -424,6 +530,8 @@ export function autoRuleToDraft(rule: ExDivAutoRule | null, eventId: string, set
       exitAfterCutoffMinutes: String(rule.exitAfterCutoffMinutes),
       confirmUnverifiedExemption: rule.enabled && rule.mode === 'live'
         && !!expectedEntryTerms && rule.entryTerms === expectedEntryTerms && rule.confirmUnverifiedExemption,
+      confirmEstimatedDividend: rule.enabled && rule.mode === 'live'
+        && !!expectedEntryTerms && rule.entryTerms === expectedEntryTerms && rule.confirmEstimatedDividend === true,
     };
   }
   const defUsd = settings?.defaultNotionalUsd ?? 500;
@@ -440,5 +548,6 @@ export function autoRuleToDraft(rule: ExDivAutoRule | null, eventId: string, set
     maxTotalNotionalUsd: String(defUsd * 3),
     exitAfterCutoffMinutes: String(settings?.defaultExitHoldMinutes ?? 15),
     confirmUnverifiedExemption: false,
+    confirmEstimatedDividend: false,
   };
 }

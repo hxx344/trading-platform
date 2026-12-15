@@ -9,6 +9,7 @@ import { sanitizeErrorText } from './types.ts';
 const basePath = '/api/exdiv-arb';
 const eventDeletePath = /^\/api\/exdiv-arb\/events\/([a-z0-9][a-z0-9_-]{1,63})\/delete$/;
 const autoRuleDeletePath = /^\/api\/exdiv-arb\/auto-rules\/([a-z0-9][a-z0-9_-]{1,63})\/delete$/;
+const eventRebalancePlanPath = /^\/api\/exdiv-arb\/events\/([a-z0-9][a-z0-9_-]{1,63})\/rebalance-plan$/;
 const positionReconcilePath = /^\/api\/exdiv-arb\/positions\/(exp-[0-9a-f-]{6,36})\/reconcile$/;
 const positionDismissPath = /^\/api\/exdiv-arb\/positions\/(exp-[0-9a-f-]{6,36})\/dismiss$/;
 const MAX_JSON_BYTES = 32 * 1024;
@@ -32,12 +33,14 @@ function requireRequestId(raw: unknown): string {
 
 export function exdivArbTradeRequests(engine: ExDivEngine | undefined): TradeRequestStatusReader {
   return {
-    operations: ['settings', 'auto-rule', 'open', 'close', 'reconcile', 'dismiss'],
+    operations: ['settings', 'auto-rule', 'open', 'close', 'rebalance', 'rebalance-plan', 'reconcile', 'dismiss'],
     writePaths: [
       `${basePath}/settings`,
       `${basePath}/auto-rules`,
       `${basePath}/open`,
       `${basePath}/close`,
+      `${basePath}/rebalance`,
+      eventRebalancePlanPath,
       positionReconcilePath,
       positionDismissPath,
     ],
@@ -122,6 +125,24 @@ export function exdivArbHttp(engine: ExDivEngine | undefined, degradedReason: st
         const body = await request.readJson({ maxBytes: MAX_JSON_BYTES });
         const requestId = requireRequestId((body as { requestId?: unknown })?.requestId);
         return ok(await active.executeClose(body, requestId, sessionId, request.signal));
+      }),
+      route('POST', `${basePath}/preview/rebalance`, async (active, request) => {
+        const body = await request.readJson({ maxBytes: MAX_JSON_BYTES });
+        return ok(await active.previewRebalance(body, request.signal));
+      }),
+      route('POST', `${basePath}/rebalance`, async (active, request) => {
+        const sessionId = requireSession(request);
+        const body = await request.readJson({ maxBytes: MAX_JSON_BYTES });
+        const requestId = requireRequestId((body as { requestId?: unknown })?.requestId);
+        return ok(await active.executeRebalance(body, requestId, sessionId, request.signal));
+      }),
+      route('POST', eventRebalancePlanPath, async (active, request) => {
+        const sessionId = requireSession(request);
+        const body = exactKeys(
+          await request.readJson({ maxBytes: MAX_JSON_BYTES }), ['requestId'], ['anchor', 'rebalance', 'autoRebalance']);
+        const requestId = requireRequestId(body.requestId);
+        const { requestId: _requestId, ...plan } = body;
+        return ok(active.saveRebalancePlan(request.params[0]!, plan, requestId, sessionId));
       }),
       route('POST', positionReconcilePath, async (active, request) => {
         const sessionId = requireSession(request);

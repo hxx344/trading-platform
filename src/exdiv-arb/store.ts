@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { TradeRequestRejectionCode } from '../trade-request.ts';
 import {
   applyExemption, autoEntryTerms, BINANCE_VERIFIED_EXEMPT_ETFS, buildSeedEvents,
-  computeNyCutoffUtcMs, nyLocalToUtcMs, previousNyseTradingDay,
+  computeNyCutoffUtcMs, KORU_PLAN_EVENT_ID, nyLocalToUtcMs, previousNyseTradingDay,
 } from './calendar.ts';
 import type {
   ExDivAutoRule, ExDivEvent, ExDivJob, ExDivJobLeg, ExDivPosition, ExDivSettings, ExDivVenue,
@@ -40,6 +40,7 @@ export function defaultExDivSettings(nowMs: number = Date.now()): ExDivSettings 
     alertOpportunityEnabled: true,
     defaultExitHoldMinutes: 15,
     exemptSymbols: [...BINANCE_VERIFIED_EXEMPT_ETFS].sort(),
+    planDiscountAlertBp: 50,
     revision: 1,
     updatedAt: nowMs,
   };
@@ -82,12 +83,15 @@ export interface ExDivStore {
 
 function seedEvents(db: DatabaseSync, now: () => number): void {
   const has = db.prepare('SELECT 1 FROM meta WHERE key = ?');
-  const versions = ['seeded_v1', 'seeded_v2', 'seeded_v3'];
+  const versions = ['seeded_v1', 'seeded_v2', 'seeded_v3', 'seeded_v4'];
   if (versions.every(v => has.get(v))) return;
   db.exec('BEGIN IMMEDIATE');
   try {
     const fresh = !has.get('seeded_v1');
     const upgradeV3 = !has.get('seeded_v3');
+    // seeded_v4 只补入带单次调仓计划的 KORU 事件；库已升到 v3 时不刷新任何已有事件、规则或持仓。
+    const upgradeV4 = !has.get('seeded_v4');
+    const refreshExisting = !['seeded_v1', 'seeded_v2', 'seeded_v3'].every(v => has.get(v));
     const seedTs = now();
     const seeds = buildSeedEvents(seedTs);
     const rows = db.prepare('SELECT json FROM events').all() as { json: string }[];
@@ -103,15 +107,16 @@ function seedEvents(db: DatabaseSync, now: () => number): void {
     const update = db.prepare(`
       UPDATE events SET path = ?, ex_date = ?, cutoff_utc_ms = ?, enabled = ?, json = ?, updated_at = ? WHERE id = ?
     `);
-    const added = new Set(['seed-a-tsll-tsla-2026-12-29', 'seed-a-bito-btc-2026-12-23']);
+    const addedV3 = new Set(['seed-a-tsll-tsla-2026-12-29', 'seed-a-bito-btc-2026-12-23']);
     for (const seed of seeds) {
-      if (!fresh && (!upgradeV3 || !added.has(seed.id))) continue;
+      const wanted = fresh || (upgradeV3 && addedV3.has(seed.id)) || (upgradeV4 && seed.id === KORU_PLAN_EVENT_ID);
+      if (!wanted) continue;
       if (events.some(e => e.path === seed.path && e.exDate === seed.exDate
         && e.leg1.symbol === seed.leg1.symbol && e.leg2.symbol === seed.leg2.symbol)) continue;
       insert.run(seed.id, seed.path, seed.exDate, seed.cutoffUtcMs, seed.enabled ? 1 : 0, 1, JSON.stringify(seed), seed.updatedAt);
     }
     const bindRule = db.prepare("UPDATE auto_rules SET json = json_set(json, '$.entryTerms', ?) WHERE event_id = ? AND json_extract(json, '$.entryTerms') IS NULL");
-    for (const existing of events) {
+    for (const existing of refreshExisting ? events : []) {
       // 先绑定旧条件，校准后条件变化的规则只保留退出能力，需重存方可新开。
       if (upgradeV3) bindRule.run(autoEntryTerms(existing), existing.id);
       if (protectedIds.has(existing.id)) continue;

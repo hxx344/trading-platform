@@ -3,12 +3,13 @@
 // 严格零内联样式与脚本（满足 CSP），编号写请求经 submitDomainTrade / writeTradeRequest 发送。
 import {
   AlertTriangle, ArrowLeftRight, CalendarClock, CheckCircle2, Plus, RefreshCw,
-  ShieldAlert, SlidersHorizontal, Trash2, Wallet,
+  Scale, ShieldAlert, SlidersHorizontal, Trash2, Wallet,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
-  ExDivAutoRule, ExDivBinanceSource, ExDivEvent, ExDivEventRowView, ExDivMode,
-  ExDivPath, ExDivPosition, ExDivPreview, ExDivSettings, ExDivSide, ExDivStateView,
+  ExDivAutoRule, ExDivBinanceSource, ExDivEvent, ExDivEventRowView, ExDivJob, ExDivMode,
+  ExDivPath, ExDivPlanPrices, ExDivPlanView, ExDivPosition, ExDivPreview, ExDivRebalancePreview,
+  ExDivSettings, ExDivSide, ExDivStateView,
 } from '../../src/exdiv-arb/types.ts';
 import { api, ApiError, writeTradeRequest } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
@@ -16,8 +17,9 @@ import { submitDomainTrade } from './domain-trade-requests.ts';
 import { DomainTradeRecovery } from './DomainTradeRecovery.tsx';
 import {
   autoRuleToDraft, defaultEventDraft, EXDIV_TABS, filterAndSortEvents, formatBp, formatCountdown,
-  formatCutoffUtc8, formatFundingFlow, formatFundingNet, formatUsd, type ExDivSortMode, PATH_LABELS, PATH_SHORT_LABELS, settingsToDraft,
-  validateAutoRuleDraft, validateEventDraft, validateSettingsDraft, WARNING_LABELS,
+  formatCutoffUtc8, formatFundingFlow, formatFundingNet, formatPlanCountdown, formatPlanQty, formatSignedQty, formatUsd,
+  type ExDivSortMode, PATH_LABELS, PATH_SHORT_LABELS, PLAN_HEDGE_STATUS_LABELS, PLAN_PHASES, planPriceLabel, settingsToDraft,
+  validateAutoRuleDraft, validateEventDraft, validatePlanPrices, validateSettingsDraft, WARNING_LABELS,
   type AutoRuleDraft, type EventDraft, type ExDivTab, type SettingsDraft,
 } from './exdiv-arb-form.ts';
 import { Callout, StatePanel, TableEmpty } from './StateViews.tsx';
@@ -27,6 +29,9 @@ const REFRESH_MS = 5_000;
 
 function dividendLabel(event: ExDivEvent): string {
   if (event.path === 'A' && !event.leg1.dividendUsd) return '本期分红待核';
+  if (event.path !== 'C' && event.dividendHighUsd !== undefined) {
+    return `推算每股 $${event.leg1.dividendUsd}（保守）至 $${event.dividendHighUsd}（高情景），发行方未公告`;
+  }
   if (event.path !== 'C') {
     return `每股 $${event.leg1.dividendUsd}` + (event.leg2.dividendUsd ? ` / $${event.leg2.dividendUsd}` : '');
   }
@@ -56,7 +61,287 @@ function yieldLabel({ event, pricing }: ExDivEventRowView): string {
   if (event.path === 'A' && !event.leg1.dividendUsd) return '待公告';
   const low = formatBp(pricing.netYieldLeg1Bp);
   const high = pricing.netYieldHighBp === undefined ? '' : ` 至 ${formatBp(pricing.netYieldHighBp)}`;
+  if (event.path !== 'C' && event.dividendHighUsd !== undefined) return `推算 ${low}${high}`;
   return event.path === 'C' && event.binanceDividendUsd === undefined ? `情景 ${low}${high}` : low;
+}
+
+function jobActionLabel(action: ExDivJob['action']): string {
+  return action === 'open' ? '开仓' : action === 'rebalance' ? '调仓' : '平仓';
+}
+
+/** 成本类金额：不带正负号。 */
+function costUsd(v: number): string {
+  return `$${Math.abs(v).toFixed(2)}`;
+}
+
+/** 资金费金额：正数为支出（付），负数为净收入（收）。 */
+function fundingUsdLabel(v: number | null): string {
+  if (v === null) return '—';
+  if (Math.abs(v) < 0.005) return '$0.00';
+  return `${v > 0 ? '付' : '收'} $${Math.abs(v).toFixed(2)}`;
+}
+
+function bpOrDash(v: number | null): string {
+  return v === null ? '—' : formatBp(v);
+}
+
+type PlanPriceKind = 'anchor' | 'rebalance';
+
+function PlanPriceCard({ label, closeUtcMs, current, leg1Symbol, leg2Symbol, nowMs, disabled, onSave, onClear }: {
+  label: string;
+  closeUtcMs: number;
+  current: ExDivPlanPrices | null;
+  leg1Symbol: string;
+  leg2Symbol: string;
+  nowMs: number;
+  disabled: boolean;
+  onSave: (leg1: string, leg2: string, done: () => void) => void;
+  onClear: () => void;
+}) {
+  const [leg1, setLeg1] = useState('');
+  const [leg2, setLeg2] = useState('');
+  const closed = nowMs >= closeUtcMs;
+  return (
+    <div className="exdiv-leg-card">
+      <div className="muted">{label} · {formatCutoffUtc8(closeUtcMs)}</div>
+      <strong className="exdiv-plan-price">{planPriceLabel(current, leg1Symbol, leg2Symbol)}</strong>
+      {closed ? (
+        <>
+          <div className="exdiv-grid">
+            <label className="exdiv-field">
+              <span>{leg1Symbol} 收盘价</span>
+              <input value={leg1} inputMode="decimal" onChange={e => setLeg1(e.target.value)} placeholder={current?.leg1 ?? ''} />
+            </label>
+            <label className="exdiv-field">
+              <span>{leg2Symbol} 收盘价</span>
+              <input value={leg2} inputMode="decimal" onChange={e => setLeg2(e.target.value)} placeholder={current?.leg2 ?? ''} />
+            </label>
+          </div>
+          <div className="exdiv-form-actions">
+            <button
+              type="button"
+              className="button secondary exdiv-btn-sm"
+              disabled={disabled}
+              onClick={() => onSave(leg1, leg2, () => { setLeg1(''); setLeg2(''); })}
+            >
+              人工录入{label}价
+            </button>
+            {current?.source === 'manual' ? (
+              <button type="button" className="button secondary exdiv-btn-sm" disabled={disabled} onClick={onClear}>
+                清空并重新采集
+              </button>
+            ) : null}
+          </div>
+        </>
+      ) : (
+        <div className="muted">收盘后 2 分钟自动采集币安指数价，采集失败时可在此人工录入。</div>
+      )}
+    </div>
+  );
+}
+
+function PlanPanel({ plan, nowMs, disabled, onSavePrices, onClearPrices, onToggleAuto, onPreviewRebalance }: {
+  plan: ExDivPlanView;
+  nowMs: number;
+  disabled: boolean;
+  onSavePrices: (plan: ExDivPlanView, kind: PlanPriceKind, leg1: string, leg2: string, done: () => void) => void;
+  onClearPrices: (plan: ExDivPlanView, kind: PlanPriceKind) => void;
+  onToggleAuto: (plan: ExDivPlanView, next: boolean) => void;
+  onPreviewRebalance: (positionId: string) => void;
+}) {
+  const { market, crossCheck } = plan;
+  const canRebalance = plan.phase === 'rebalance' || plan.phase === 'post';
+  const basisLabel = plan.estimateBasis === 'live' ? '按实盘持仓合计'
+    : plan.estimateBasis === 'shadow' ? '按模拟盘持仓合计' : '尚未开仓，按默认名义额测算';
+  return (
+    <section className="panel">
+      <div className="panel-heading">
+        <h2><Scale size={15} aria-hidden="true" /> 单次调仓 · {plan.eventName}</h2>
+        <div className="exdiv-toolbar">
+          <span className="exdiv-countdown">{formatPlanCountdown(plan, nowMs)}</span>
+          <span className={`exdiv-pill ${plan.autoRebalance ? 'warn' : 'muted-pill'}`}>自动调仓：{plan.autoRebalance ? '已开启' : '关闭'}</span>
+        </div>
+      </div>
+      <div className="exdiv-card-body">
+        <ol className="exdiv-plan-phases" aria-label="调仓计划阶段">
+          {PLAN_PHASES.map(item => (
+            <li
+              key={item.id}
+              className={`exdiv-plan-phase${item.id === plan.phase ? ' active' : ''}`}
+              aria-current={item.id === plan.phase ? 'step' : undefined}
+            >
+              <strong>{item.label}</strong>
+              <span>{item.hint}</span>
+            </li>
+          ))}
+        </ol>
+        {plan.openBlock ? <Callout tone="info">当前不能按本事件新开仓：{plan.openBlock}</Callout> : null}
+        <dl className="exdiv-plan-facts">
+          <div><dt>日内倍数</dt><dd>{plan.leverage}x</dd></div>
+          <div><dt>{plan.leg2Symbol} 自基准收盘涨跌</dt><dd>{bpOrDash(market.leg2ChangeBp)}</dd></div>
+          <div><dt>{plan.leg1Symbol} 理论价</dt><dd>{market.leg1TheoPrice === null ? '—' : market.leg1TheoPrice.toFixed(4)}</dd></div>
+          <div><dt>{plan.leg1Symbol} 合约中间价</dt><dd>{market.leg1Mid === null ? '—' : market.leg1Mid.toFixed(4)}</dd></div>
+          <div><dt>合约相对理论价（负为贴水）</dt><dd>{bpOrDash(market.leg1DiscountBp)}</dd></div>
+          <div><dt>币安溢价指数</dt><dd>{bpOrDash(market.leg1PremiumBp)}</dd></div>
+          <div>
+            <dt>交叉校验（上限 150 bp）</dt>
+            <dd>
+              {crossCheck === null ? '待两次收盘价'
+                : crossCheck.nearZero ? '1 + L·r 过低，已拒绝'
+                  : `偏差 ${crossCheck.deviationBp.toFixed(0)} bp${crossCheck.exceeded ? '，超限' : ''}`}
+            </dd>
+          </div>
+        </dl>
+        <div className="exdiv-leg-pair">
+          <PlanPriceCard
+            label="锚定收盘"
+            closeUtcMs={plan.anchorCloseUtcMs}
+            current={plan.anchor}
+            leg1Symbol={plan.leg1Symbol}
+            leg2Symbol={plan.leg2Symbol}
+            nowMs={nowMs}
+            disabled={disabled}
+            onSave={(leg1, leg2, done) => onSavePrices(plan, 'anchor', leg1, leg2, done)}
+            onClear={() => onClearPrices(plan, 'anchor')}
+          />
+          <PlanPriceCard
+            label="调仓收盘"
+            closeUtcMs={plan.rebalanceCloseUtcMs}
+            current={plan.rebalance}
+            leg1Symbol={plan.leg1Symbol}
+            leg2Symbol={plan.leg2Symbol}
+            nowMs={nowMs}
+            disabled={disabled}
+            onSave={(leg1, leg2, done) => onSavePrices(plan, 'rebalance', leg1, leg2, done)}
+            onClear={() => onClearPrices(plan, 'rebalance')}
+          />
+        </div>
+        <label className="exdiv-check-inline">
+          <input type="checkbox" checked={plan.autoRebalance} disabled={disabled} onChange={e => onToggleAuto(plan, e.target.checked)} />
+          调仓窗口内自动执行（调仓收盘后 2–30 分钟，最多尝试 3 次；交叉校验超限或结果未知时不执行）
+        </label>
+
+        <h3 className="exdiv-plan-subtitle">持仓与对冲目标（{plan.positions.length}）</h3>
+        <div className="exdiv-table-wrap">
+          {plan.positions.length === 0 ? (
+            <TableEmpty>该事件暂无持仓。建仓期内在「双腿预览与自动规则」开仓后，这里显示每笔持仓的目标数量与差额。</TableEmpty>
+          ) : (
+            <table className="data exdiv-table">
+              <thead>
+                <tr>
+                  <th>持仓</th>
+                  <th>两腿数量</th>
+                  <th>目标与差额</th>
+                  <th>若现在收盘</th>
+                  <th>浮动盈亏 / 资金费（估算）</th>
+                  <th>调仓</th>
+                </tr>
+              </thead>
+              <tbody>
+                {plan.positions.map(pos => (
+                  <tr key={pos.positionId}>
+                    <td className="exdiv-mono-cell">
+                      <div><strong>{pos.positionId}</strong></div>
+                      <div className="exdiv-cell-title">
+                        <span className={`exdiv-tag ${pos.mode === 'live' ? 'warn' : 'ok'}`}>{pos.mode === 'live' ? '实盘' : 'Shadow'}</span>
+                        <span className={`exdiv-status-pill st-${pos.status}`}>{positionStatusLabel(pos.status)}</span>
+                      </div>
+                    </td>
+                    <td className="exdiv-mono-cell">
+                      <div>{plan.leg1Symbol} {pos.leg1Qty}</div>
+                      <div>{plan.leg2Symbol} {pos.leg2Qty}</div>
+                    </td>
+                    <td className="exdiv-mono-cell">
+                      <div>目标 {formatPlanQty(pos.targetQty)}</div>
+                      <div>
+                        差额 {formatSignedQty(pos.deltaQty)}
+                        {pos.deltaUsd !== null ? `（${formatUsd(pos.deltaUsd)}` : ''}
+                        {pos.deltaUsd !== null && pos.deltaPct !== null ? ` · ${pos.deltaPct > 0 ? '+' : ''}${pos.deltaPct.toFixed(2)}%` : ''}
+                        {pos.deltaUsd !== null ? '）' : ''}
+                      </div>
+                      {pos.belowFloor && pos.hedgeStatus === 'pending' ? <div className="muted">偏差低于下限，不下单</div> : null}
+                    </td>
+                    <td className="exdiv-mono-cell">{pos.ifCloseNowQty === null ? '—' : `预计${formatSignedQty(pos.ifCloseNowQty)}`}</td>
+                    <td className="exdiv-mono-cell">
+                      <div>L1 {formatUsd(pos.leg1PnlUsd)} · L2 {formatUsd(pos.leg2PnlUsd)}</div>
+                      <div className="muted">
+                        资金费 {fundingUsdLabel(pos.fundingUsd)}
+                        {pos.rebalanceRealizedUsd ? ` · 调仓已实现 ${formatUsd(pos.rebalanceRealizedUsd)}` : ''}
+                      </div>
+                    </td>
+                    <td>
+                      <span className={`exdiv-tag ${pos.hedgeStatus === 'pending' ? 'warn' : pos.hedgeStatus === 'untracked' ? '' : 'ok'}`}>
+                        {PLAN_HEDGE_STATUS_LABELS[pos.hedgeStatus]}
+                      </span>
+                      {pos.hedgeNote ? <div className="muted">{pos.hedgeNote}</div> : null}
+                      {pos.autoAttempts > 0 ? <div className="muted">自动已尝试 {pos.autoAttempts}/3 次</div> : null}
+                      {pos.hedgeStatus === 'pending' && pos.status === 'open' && canRebalance ? (
+                        <div className="exdiv-row-actions">
+                          <button
+                            type="button"
+                            className="button primary exdiv-btn-sm"
+                            disabled={disabled}
+                            onClick={() => onPreviewRebalance(pos.positionId)}
+                          >
+                            预览调仓
+                          </button>
+                        </div>
+                      ) : null}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+
+        <h3 className="exdiv-plan-subtitle">
+          收益预估（{basisLabel}，Leg 1 名义 ${plan.estimateNotionalUsd.toFixed(2)}）
+        </h3>
+        <div className="exdiv-table-wrap">
+          {plan.estimates.length === 0 ? (
+            <TableEmpty>等待双腿实时行情后给出预估。</TableEmpty>
+          ) : (
+            <table className="data exdiv-table">
+              <thead>
+                <tr>
+                  <th>情景</th>
+                  <th>毛收益</th>
+                  <th>开仓 / 调仓 / 平仓成本</th>
+                  <th>资金费（已发生 / 预计）</th>
+                  <th>开仓贴水损益</th>
+                  <th>预估净收益</th>
+                </tr>
+              </thead>
+              <tbody>
+                {plan.estimates.map(row => (
+                  <tr key={row.label}>
+                    <td className="exdiv-mono-cell">
+                      <div><strong>{row.label}</strong></div>
+                      <div className="muted">每股 ${row.dividendUsd}</div>
+                    </td>
+                    <td className="exdiv-mono-cell">{formatUsd(row.grossUsd)}</td>
+                    <td className="exdiv-mono-cell">
+                      {costUsd(row.openCostUsd)} / {costUsd(row.rebalanceFeeUsd)} / {costUsd(row.closeCostUsd)}
+                    </td>
+                    <td className="exdiv-mono-cell">
+                      {fundingUsdLabel(row.fundingAccruedUsd)} / {fundingUsdLabel(row.fundingProjectedUsd)}
+                    </td>
+                    <td className="exdiv-mono-cell">{formatUsd(-row.entryDiscountUsd)}</td>
+                    <td className="exdiv-mono-cell">
+                      <div className={row.netUsd > 0 ? 'exdiv-yield-warn' : 'exdiv-yield-neg'}>{formatUsd(row.netUsd)}</div>
+                      <div className="muted">{formatBp(row.netBp)}</div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+        {plan.notes.map(note => <p key={note} className="muted exdiv-plan-note">{note}</p>)}
+      </div>
+    </section>
+  );
 }
 
 function modeLabel(mode: ExDivMode): string {
@@ -105,6 +390,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
   const [openMode, setOpenMode] = useState<'shadow' | 'live'>('shadow');
   const [openPreview, setOpenPreview] = useState<ExDivPreview | null>(null);
   const [confirmUnverified, setConfirmUnverified] = useState(false);
+  const [confirmEstimated, setConfirmEstimated] = useState(false);
   const openPreviewSeqRef = useRef(0);
 
   const [ruleDraft, setRuleDraft] = useState<AutoRuleDraft>(() => autoRuleToDraft(null, '', undefined));
@@ -114,6 +400,9 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
   // Tab 3: Close Preview state
   const [closePreview, setClosePreview] = useState<ExDivPreview | null>(null);
   const closePreviewSeqRef = useRef(0);
+  const [rebalancePreview, setRebalancePreview] = useState<ExDivRebalancePreview | null>(null);
+  const [confirmCrossCheck, setConfirmCrossCheck] = useState(false);
+  const rebalancePreviewSeqRef = useRef(0);
 
   // Tab 4: Settings & Accounts forms
   const [settingsDraft, setSettingsDraft] = useState<SettingsDraft | null>(null);
@@ -140,11 +429,11 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
 
   // 预览存在时每秒更新倒计时，用于过期按钮禁点（FP1-2）
   useEffect(() => {
-    if (!openPreview && !closePreview) return;
+    if (!openPreview && !closePreview && !rebalancePreview) return;
     setNowMs(Date.now());
     const id = window.setInterval(() => setNowMs(Date.now()), 1_000);
     return () => window.clearInterval(id);
-  }, [openPreview, closePreview]);
+  }, [openPreview, closePreview, rebalancePreview]);
 
   // Sync selected event (including reset when deleted) & settings draft (FP1-1 / FP2-2)
   useEffect(() => {
@@ -183,7 +472,14 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
     openPreviewSeqRef.current += 1;
     setOpenPreview(null);
     setConfirmUnverified(false);
+    setConfirmEstimated(false);
   }, [selectedEventId, selectedRow?.event.updatedAt, openNotional, openMode]);
+
+  const selectedPlan = useMemo(
+    () => state?.plans.find(p => p.eventId === selectedEventId) ?? null,
+    [state, selectedEventId],
+  );
+  const selectedEstimated = !!selectedRow && selectedRow.event.path !== 'C' && selectedRow.event.dividendHighUsd !== undefined;
 
   // 自动规则表单仅在切换事件或未编辑状态下随服务端同步，不覆盖用户正在编辑的输入（FP2-2）
   useEffect(() => {
@@ -207,6 +503,17 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
       setClosePreview(null);
     }
   }, [closePreview, state]);
+
+  // 调仓预览对应持仓不再为 open 或数量已变时自动清空。
+  useEffect(() => {
+    if (!rebalancePreview || !state) return;
+    const target = state.positions.find(p => p.id === rebalancePreview.positionId);
+    if (!target || target.status !== 'open' || target.leg2Qty !== rebalancePreview.currentQty) {
+      rebalancePreviewSeqRef.current += 1;
+      setRebalancePreview(null);
+      setConfirmCrossCheck(false);
+    }
+  }, [rebalancePreview, state]);
 
   const handleError = useCallback((err: unknown, fallback: string) => {
     const msg = err instanceof ApiError || err instanceof Error ? err.message : fallback;
@@ -257,6 +564,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
       exDate: evt.exDate,
       leg1Symbol: evt.leg1.symbol,
       leg1DividendUsd: String(evt.leg1.dividendUsd),
+      dividendHighUsd: evt.dividendHighUsd === undefined ? '' : String(evt.dividendHighUsd),
       binanceDividendUsd: evt.binanceDividendUsd === undefined ? '' : String(evt.binanceDividendUsd),
       leg2Symbol: evt.leg2.symbol,
       leg2OpenSide: evt.leg2.openSide,
@@ -300,6 +608,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
     setBanner(null);
     setOpenPreview(null);
     setConfirmUnverified(false);
+    setConfirmEstimated(false);
     try {
       const preview = await api<ExDivPreview>('/api/exdiv-arb/preview/open', {
         body: { eventId: selectedEventId, notionalLeg1Usd: notional, mode: openMode },
@@ -324,6 +633,10 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
     }
     if (activePreview.requiresUnverifiedConfirm && !confirmUnverified) {
       setBanner({ tone: 'warning', text: '该标的不在当前 Binance 豁免名单中，请先勾选下方风险确认框' });
+      return;
+    }
+    if (activePreview.requiresEstimatedConfirm && !confirmEstimated) {
+      setBanner({ tone: 'warning', text: '该事件的金额为推算，请先勾选下方「金额未经发行方公告」确认框' });
       return;
     }
     const seqAtStart = openPreviewSeqRef.current;
@@ -352,6 +665,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
           requestId,
           previewId: activePreview.previewId,
           confirmUnverifiedExemption: confirmUnverified,
+          ...(activePreview.requiresEstimatedConfirm ? { confirmEstimatedDividend: confirmEstimated } : {}),
         }),
         { accepts: r => Boolean(r?.job?.id) },
       );
@@ -382,6 +696,8 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
         unverifiedExemption: selectedRow?.event.exemptionStatus === 'unverified',
         minLeadMs: selectedRow.pricing.binanceWindow && !selectedRow.activeModes.includes(ruleDraft.mode)
           ? selectedRow.event.cutoffUtcMs - selectedRow.pricing.binanceWindow.entryDeadline : undefined,
+        estimatedDividend: selectedEstimated,
+        maxLeadMinutes: selectedPlan ? 10_080 : undefined,
       },
     );
     if (!checked.ok) {
@@ -497,6 +813,145 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
       }
     } catch (err) {
       handleError(err, '提交双腿平仓失败');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const savePlan = async (
+    plan: ExDivPlanView,
+    patch: { anchor?: { leg1: string; leg2: string } | null; rebalance?: { leg1: string; leg2: string } | null; autoRebalance?: boolean },
+    okText: string,
+    done?: () => void,
+  ) => {
+    setBusyKey(`plan-${plan.eventId}`);
+    setBanner(null);
+    try {
+      const res = await submitDomainTrade<ExDivEvent>(
+        'exdiv-arb',
+        'rebalance-plan',
+        requestId => writeTradeRequest(`/api/exdiv-arb/events/${plan.eventId}/rebalance-plan`, { requestId, ...patch }),
+        { accepts: r => Boolean(r?.id) },
+      );
+      done?.();
+      await refresh();
+      setBanner({
+        tone: res.state === 'recovered' ? 'info' : 'success',
+        text: res.state === 'recovered' ? `已按原请求号 ${res.requestId} 核实调仓计划保存` : okText,
+      });
+    } catch (err) {
+      handleError(err, '保存调仓计划失败');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const onSavePlanPrices = async (plan: ExDivPlanView, kind: 'anchor' | 'rebalance', leg1: string, leg2: string, done: () => void) => {
+    const checked = validatePlanPrices(leg1, leg2);
+    if (!checked.ok) {
+      setBanner({ tone: 'warning', text: checked.error });
+      return;
+    }
+    const label = kind === 'anchor' ? '锚定收盘' : '调仓收盘';
+    const ok = await confirm(
+      `确认把${label}价录入为 ${plan.leg1Symbol} ${checked.payload.leg1} / ${plan.leg2Symbol} ${checked.payload.leg2}？`
+      + (kind === 'anchor' ? '之后的新开仓按此价计算对冲数量，已有持仓不受影响。' : '待调仓持仓的新目标数量按此价计算，已执行过调仓的持仓不受影响。'),
+      { title: `人工录入${label}价`, confirmLabel: '确认录入', tone: 'danger' },
+    );
+    if (!ok || !isAlive()) return;
+    await savePlan(plan, { [kind]: checked.payload }, `已录入${label}价（人工）`, done);
+  };
+
+  const onClearPlanPrices = async (plan: ExDivPlanView, kind: 'anchor' | 'rebalance') => {
+    const label = kind === 'anchor' ? '锚定收盘' : '调仓收盘';
+    const ok = await confirm(`确认清空人工录入的${label}价？清空后由下一轮调度重新读取币安指数价。`, {
+      title: `清空${label}价`, confirmLabel: '确认清空', tone: 'danger',
+    });
+    if (!ok || !isAlive()) return;
+    await savePlan(plan, { [kind]: null }, `已清空${label}价，等待重新采集`);
+  };
+
+  const onToggleAutoRebalance = async (plan: ExDivPlanView, next: boolean) => {
+    if (next) {
+      const ok = await confirm(
+        '开启后，调仓收盘价落定且交叉校验通过时，系统会在调仓收盘后 2–30 分钟内自动对实盘与模拟盘持仓的对冲腿发出 IOC 调仓委托，最多尝试 3 次。确认开启？',
+        { title: '开启自动调仓', confirmLabel: '确认开启', tone: 'danger' },
+      );
+      if (!ok || !isAlive()) return;
+    }
+    await savePlan(plan, { autoRebalance: next }, next ? '已开启自动调仓' : '已关闭自动调仓');
+  };
+
+  const onPreviewRebalance = async (positionId: string) => {
+    const seq = ++rebalancePreviewSeqRef.current;
+    const key = `prv-reb-${positionId}`;
+    setBusyKey(key);
+    setBanner(null);
+    setConfirmCrossCheck(false);
+    try {
+      const prv = await api<ExDivRebalancePreview>('/api/exdiv-arb/preview/rebalance', { body: { positionId } });
+      if (seq !== rebalancePreviewSeqRef.current || !isAlive()) return;
+      setRebalancePreview(prv);
+      setNowMs(Date.now());
+    } catch (err) {
+      if (seq !== rebalancePreviewSeqRef.current || !isAlive()) return;
+      handleError(err, '生成调仓预览失败');
+    } finally {
+      if (isAlive()) setBusyKey(curr => (curr === key ? null : curr));
+    }
+  };
+
+  const onSubmitRebalance = async () => {
+    const activePreview = rebalancePreview;
+    if (!activePreview) return;
+    if (activePreview.expiresAt <= Date.now()) {
+      setBanner({ tone: 'warning', text: '该调仓预览已过期，请重新生成预览' });
+      return;
+    }
+    if (activePreview.requiresCrossCheckConfirm && !confirmCrossCheck) {
+      setBanner({ tone: 'warning', text: '交叉校验偏差超过 150 bp，请核对两次收盘价并勾选确认框' });
+      return;
+    }
+    const seqAtStart = rebalancePreviewSeqRef.current;
+    const verb = activePreview.leg.reduceOnly ? '减仓' : '加仓';
+    if (activePreview.mode === 'live') {
+      const ok = await confirm(
+        `即将发送真实资金 IOC 调仓委托：${activePreview.leg.symbol} ${verb} ${activePreview.leg.quantity}（${activePreview.leg.side === 'long' ? '买入' : '卖出'}，保护限价 ${activePreview.leg.limitPrice}），对冲腿由 ${activePreview.currentQty} 调至 ${activePreview.newTargetQty}。`,
+        { title: '确认提交实盘调仓', confirmLabel: '确认实盘调仓', tone: 'danger' },
+      );
+      if (!ok || !isAlive() || seqAtStart !== rebalancePreviewSeqRef.current) return;
+      if (activePreview.expiresAt <= Date.now()) {
+        setBanner({ tone: 'warning', text: '确认期间调仓预览已过期，请重新生成预览' });
+        return;
+      }
+    }
+    setBusyKey('submit-rebalance');
+    setBanner(null);
+    try {
+      const res = await submitDomainTrade<{ job: { id: string; status: string; message: string | null } }>(
+        'exdiv-arb',
+        'rebalance',
+        requestId => writeTradeRequest('/api/exdiv-arb/rebalance', {
+          requestId,
+          previewId: activePreview.previewId,
+          ...(activePreview.requiresCrossCheckConfirm ? { confirmCrossCheck } : {}),
+        }),
+        { accepts: r => Boolean(r?.job?.id) },
+      );
+      setRebalancePreview(null);
+      setConfirmCrossCheck(false);
+      await refresh();
+      if (res.state === 'submitted') {
+        const j = res.value.job;
+        setBanner({
+          tone: j.status === 'completed' ? 'success' : j.status === 'attention' ? 'warning' : 'error',
+          text: j.message ?? `调仓任务 ${j.id} 状态：${jobStatusLabel(j.status)}`,
+        });
+      } else if (res.state === 'recovered') {
+        setBanner({ tone: 'info', text: `已按原请求号 ${res.requestId} 核实调仓受理，请查看最新持仓与任务状态` });
+      }
+    } catch (err) {
+      handleError(err, '提交调仓失败');
     } finally {
       setBusyKey(null);
     }
@@ -695,6 +1150,10 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
     </StatePanel>;
   }
 
+  // 带单次调仓计划的事件不能在页面改路径、日期、交易腿和配比（后端同样拒绝）。
+  const eventDraftLocked = !!eventDraft.id && state.plans.some(p => p.eventId === eventDraft.id);
+  const planBusy = busyKey !== null || pollBlocked;
+
   return (
     <div className="exdiv-page">
       <header className="exdiv-header panel">
@@ -810,11 +1269,15 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
           {showEventForm ? (
             <div className="exdiv-form-box">
               <h3>{eventDraft.id ? '编辑除息事件' : '录入新的除息事件'}</h3>
+              {eventDraftLocked ? (
+                <Callout tone="info">该事件带单次调仓计划，路径、除息日、交易腿和配比已锁定，只能改名称、金额、备注与启用状态。</Callout>
+              ) : null}
               <div className="exdiv-grid">
                 <label className="exdiv-field">
                   <span>套利路径</span>
                   <select
                     value={eventDraft.path}
+                    disabled={eventDraftLocked}
                     onChange={e => {
                       const nextPath = e.target.value as ExDivPath;
                       setEventDraft(d => ({
@@ -822,6 +1285,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                         path: nextPath,
                         binanceDividendUsd: '',
                         leg1DividendUsd: '',
+                        dividendHighUsd: '',
                         leg2DividendUsd: '0',
                         hedgeRatio: nextPath === 'A' ? '2' : '1',
                         leg2OpenSide: nextPath === 'B' ? 'short' : 'long',
@@ -840,7 +1304,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                 </label>
                 <label className="exdiv-field">
                   <span>除息日（美东 YYYY-MM-DD）</span>
-                  <input value={eventDraft.exDate} onChange={e => setEventDraft(d => ({ ...d, exDate: e.target.value, binanceDividendUsd: '' }))} placeholder="2026-12-29" />
+                  <input value={eventDraft.exDate} disabled={eventDraftLocked} onChange={e => setEventDraft(d => ({ ...d, exDate: e.target.value, binanceDividendUsd: '' }))} placeholder="2026-12-29" />
                 </label>
                 <label className="exdiv-field">
                   <span>发行方 / 公告来源</span>
@@ -848,12 +1312,19 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                 </label>
                 <label className="exdiv-field">
                   <span>Leg 1 做空合约（{eventDraft.path === 'C' ? 'HL xyz:SYM' : 'Binance SYMUSDT'}）</span>
-                  <input value={eventDraft.leg1Symbol} onChange={e => setEventDraft(d => ({ ...d, leg1Symbol: e.target.value, binanceDividendUsd: '' }))} placeholder={eventDraft.path === 'C' ? 'xyz:URNM' : 'SOXSUSDT'} />
+                  <input value={eventDraft.leg1Symbol} disabled={eventDraftLocked} onChange={e => setEventDraft(d => ({ ...d, leg1Symbol: e.target.value, binanceDividendUsd: '' }))} placeholder={eventDraft.path === 'C' ? 'xyz:URNM' : 'SOXSUSDT'} />
                 </label>
                 <label className="exdiv-field">
                   <span>{eventDraft.path === 'C' ? '参考金额或估算下限（USD/股）' : 'Leg 1 预计每股分红（USD）'}</span>
                   <input value={eventDraft.leg1DividendUsd} onChange={e => setEventDraft(d => ({ ...d, leg1DividendUsd: e.target.value }))} placeholder="0.085" />
                 </label>
+                {eventDraft.path !== 'C' ? (
+                  <label className="exdiv-field">
+                    <span>高情景每股金额（USD，金额为推算时填）</span>
+                    <input value={eventDraft.dividendHighUsd} inputMode="decimal" onChange={e => setEventDraft(d => ({ ...d, dividendHighUsd: e.target.value }))} placeholder="发行方已公告则留空" />
+                    <span className="muted">填写后事件标为「推算」，实盘开仓与实盘自动规则须额外确认；按公告改写金额后清空即可。</span>
+                  </label>
+                ) : null}
                 {eventDraft.path === 'C' ? (
                   <label className="exdiv-field">
                     <span>币安公告金额（USD/股）</span>
@@ -863,13 +1334,14 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                 ) : null}
                 <label className="exdiv-field">
                   <span>Leg 2 {eventDraft.path === 'B' ? '做空' : eventDraft.path === 'C' ? '做多' : (eventDraft.leg2OpenSide === 'short' ? '做空' : '做多')}合约（Binance）</span>
-                  <input value={eventDraft.leg2Symbol} onChange={e => setEventDraft(d => ({ ...d, leg2Symbol: e.target.value, binanceDividendUsd: '' }))} placeholder={eventDraft.path === 'C' ? 'URNMUSDT' : 'SOXLUSDT'} />
+                  <input value={eventDraft.leg2Symbol} disabled={eventDraftLocked} onChange={e => setEventDraft(d => ({ ...d, leg2Symbol: e.target.value, binanceDividendUsd: '' }))} placeholder={eventDraft.path === 'C' ? 'URNMUSDT' : 'SOXLUSDT'} />
                 </label>
                 {eventDraft.path === 'A' ? (
                   <label className="exdiv-field">
                     <span>路径 A 底层对冲方向</span>
                     <select
                       value={eventDraft.leg2OpenSide}
+                      disabled={eventDraftLocked}
                       onChange={e => setEventDraft(d => ({ ...d, leg2OpenSide: e.target.value as ExDivSide }))}
                     >
                       <option value="long">做多底层（正向杠杆 ETF 对冲）</option>
@@ -879,7 +1351,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                 ) : null}
                 <label className="exdiv-field">
                   <span>Leg 2 名义比例（k / r）</span>
-                  <input value={eventDraft.hedgeRatio} onChange={e => setEventDraft(d => ({ ...d, hedgeRatio: e.target.value }))} placeholder="1" />
+                  <input value={eventDraft.hedgeRatio} disabled={eventDraftLocked} onChange={e => setEventDraft(d => ({ ...d, hedgeRatio: e.target.value }))} placeholder="1" />
                 </label>
                 {eventDraft.path === 'B' ? (
                   <label className="exdiv-field">
@@ -940,6 +1412,8 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                           <div className="exdiv-cell-title">
                             <span className={`exdiv-path-tag path-${event.path.toLowerCase()}`}>路径 {event.path}</span>
                             {event.path === 'C' && event.binanceDividendUsd === undefined ? <span className="exdiv-tag warn">币安待核</span> : null}
+                            {event.path !== 'C' && event.dividendHighUsd !== undefined ? <span className="exdiv-tag warn">推算</span> : null}
+                            {event.rebalancePlan ? <span className="exdiv-tag">单次调仓</span> : null}
                             <strong>{event.name}</strong>
                           </div>
                           <div className="exdiv-mono-sub">
@@ -1064,6 +1538,14 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                   {!selectedRow.pricing.executable ? <strong>{selectedRow.pricing.blockReasons.join(' · ')}</strong> : null}
                 </div>
               ) : null}
+              {selectedPlan ? (
+                <div className="exdiv-summary-strip">
+                  <span>单次调仓计划：{PLAN_PHASES.find(p => p.id === selectedPlan.phase)?.label}</span>
+                  <span>{formatPlanCountdown(selectedPlan, state.now)}</span>
+                  <span>锚定收盘价：{planPriceLabel(selectedPlan.anchor, selectedPlan.leg1Symbol, selectedPlan.leg2Symbol)}</span>
+                  <a href="#/exdiv-arb/positions">查看单次调仓</a>
+                </div>
+              ) : null}
 
               <div className="exdiv-grid">
                 <label className="exdiv-field">
@@ -1108,12 +1590,25 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                   <div className="exdiv-mono-sub">
                     预计净收益：{formatBp(openPreview.pricing.netYieldLeg1Bp)}（约 {formatUsd(openPreview.pricing.expectedPnlUsd)} · 立刻开仓{formatFundingNet(openPreview.pricing.fundingCostLeg1Bp)} bp / {openPreview.leg1.venue === 'hyperliquid-xyz' ? `HL ${openPreview.pricing.hlFundingSettlements}期/BN ${openPreview.pricing.binanceFundingSettlements}期` : `${openPreview.pricing.binanceFundingSettlements}期`}）
                   </div>
+                  {openPreview.hedgeBase ? (
+                    <div className="exdiv-mono-sub">
+                      对冲腿按{openPreview.hedgeBase.anchoredOn === 'anchor' ? '锚定' : '调仓'}收盘价配比（{openPreview.hedgeBase.leverage}x）：{openPreview.leg1.symbol} {openPreview.hedgeBase.leg1} / {openPreview.leg2.symbol} {openPreview.hedgeBase.leg2}
+                      {openPreview.hedgeBase.anchoredOn === 'anchor' ? '，调仓收盘后需调一次' : '，已过调仓收盘，无需调仓'}
+                    </div>
+                  ) : null}
                   {openPreview.exemptionWarning ? <Callout tone="warning">{openPreview.exemptionWarning}</Callout> : null}
+                  {openPreview.estimatedDividendWarning ? <Callout tone="warning">{openPreview.estimatedDividendWarning}</Callout> : null}
                   {openPreview.crossSettlementWarning ? <Callout tone="info">{openPreview.crossSettlementWarning}</Callout> : null}
                   {openPreview.requiresUnverifiedConfirm ? (
                     <label className="exdiv-check-inline exdiv-danger-check">
                       <input type="checkbox" checked={confirmUnverified} onChange={e => setConfirmUnverified(e.target.checked)} />
                       我已人工核实 Binance 对该合约的分红豁免规则，自愿承担非豁免扣款风险
+                    </label>
+                  ) : null}
+                  {openPreview.requiresEstimatedConfirm ? (
+                    <label className="exdiv-check-inline exdiv-danger-check">
+                      <input type="checkbox" checked={confirmEstimated} onChange={e => setConfirmEstimated(e.target.checked)} />
+                      金额未经发行方公告：我已知晓每股金额为推算，实际金额可能更低
                     </label>
                   ) : null}
                   <div className="exdiv-form-actions">
@@ -1151,7 +1646,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                 <Callout tone="warning">
                   编辑期间事件已变化，请核对上方最新标的、时间与金额。
                   <button type="button" className="button secondary exdiv-btn-sm"
-                    onClick={() => setRuleDraft(d => ({ ...d, expectedEntryTerms: selectedRow.entryTerms, confirmUnverifiedExemption: false }))}>
+                    onClick={() => setRuleDraft(d => ({ ...d, expectedEntryTerms: selectedRow.entryTerms, confirmUnverifiedExemption: false, confirmEstimatedDividend: false }))}>
                     已核对新条件
                   </button>
                 </Callout>
@@ -1177,7 +1672,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                   </select>
                 </label>
                 <label className="exdiv-field">
-                  <span>切价前多少分钟开启建仓</span>
+                  <span>切价前多少分钟开启建仓{selectedPlan ? '（最长 7 天，且只在建仓期内执行）' : ''}</span>
                   <input value={ruleDraft.entryLeadMinutes} onChange={e => { setRuleDirty(true); setRuleDraft(d => ({ ...d, entryLeadMinutes: e.target.value })); }} />
                 </label>
                 <label className="exdiv-field">
@@ -1213,6 +1708,16 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                     onChange={e => { setRuleDirty(true); setRuleDraft(d => ({ ...d, confirmUnverifiedExemption: e.target.checked })); }}
                   />
                   我已人工核实该标的豁免规则，允许实盘自动规则触发
+                </label>
+              ) : null}
+              {selectedEstimated ? (
+                <label className="exdiv-check-inline exdiv-danger-check">
+                  <input
+                    type="checkbox"
+                    checked={ruleDraft.confirmEstimatedDividend}
+                    onChange={e => { setRuleDirty(true); setRuleDraft(d => ({ ...d, confirmEstimatedDividend: e.target.checked })); }}
+                  />
+                  金额未经发行方公告：我已知晓每股金额为推算，允许实盘自动规则按保守值触发
                 </label>
               ) : null}
               {selectedRow?.autoRule?.lastAction ? (
@@ -1273,6 +1778,67 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
             </section>
             );
           })() : null}
+
+          {rebalancePreview ? (() => {
+            const prv = rebalancePreview;
+            const remainSec = Math.max(0, Math.ceil((prv.expiresAt - nowMs) / 1000));
+            const expired = remainSec <= 0;
+            const targetPos = state.positions.find(p => p.id === prv.positionId);
+            return (
+            <section className="panel exdiv-preview-panel">
+              <div className="panel-heading">
+                <h2>
+                  调仓预览 · {targetPos?.eventName ?? prv.eventId}（{prv.positionId} · {prv.mode === 'live' ? '实盘' : 'Shadow'} · {expired ? '已过期，请重新生成' : `剩余 ${remainSec} 秒`}）
+                </h2>
+              </div>
+              <div className="exdiv-card-body">
+                <div className="exdiv-leg-pair">
+                  <div className="exdiv-leg-card">
+                    <div className="muted">对冲腿单笔 IOC 限价委托 · {prv.leg.venue}</div>
+                    <strong>{prv.leg.reduceOnly ? '减仓' : '加仓'} {prv.leg.symbol} {prv.leg.quantity}（{prv.leg.side === 'long' ? '买入' : '卖出'}）</strong>
+                    <div className="exdiv-mono-sub">保护限价 {prv.leg.limitPrice} · 名义 ${prv.leg.notionalUsd}{prv.leg.reduceOnly ? '（reduceOnly）' : ''}</div>
+                  </div>
+                  <div className="exdiv-leg-card">
+                    <div className="muted">对冲腿数量</div>
+                    <strong>{prv.currentQty} → 目标 {formatPlanQty(prv.newTargetQty)}</strong>
+                    <div className="exdiv-mono-sub">旧目标 {formatPlanQty(prv.oldTargetQty)} · 1 + L·r = {prv.factor.toFixed(4)} · 对冲标的 {formatBp(prv.leg2ChangeBp)} · 不下单下限 ${prv.floorUsd}</div>
+                  </div>
+                </div>
+                <div className="exdiv-mono-sub">
+                  锚定收盘 {prv.anchor.leg1} / {prv.anchor.leg2} · 调仓收盘 {prv.rebalance.leg1} / {prv.rebalance.leg2}（{prv.rebalance.source === 'index' ? '指数价自动采集' : '人工录入'}）· 交叉校验偏差 {prv.crossCheckBp.toFixed(0)} bp
+                </div>
+                {prv.requiresCrossCheckConfirm ? (
+                  <>
+                    <Callout tone="warning">首腿实际涨跌与 1 + L·r 的偏差超过 150 bp，两次收盘价可能有误。请先核对价格来源，再决定是否执行。</Callout>
+                    <label className="exdiv-check-inline exdiv-danger-check">
+                      <input type="checkbox" checked={confirmCrossCheck} onChange={e => setConfirmCrossCheck(e.target.checked)} />
+                      我已核对两次收盘价，确认按上述数量调仓
+                    </label>
+                  </>
+                ) : null}
+                <div className="exdiv-form-actions">
+                  <button type="button" className={prv.mode === 'live' ? 'button danger' : 'button primary'} disabled={busyKey !== null || pollBlocked || expired} onClick={() => void onSubmitRebalance()}>
+                    确认提交{prv.mode === 'live' ? '实盘' : '模拟盘'}调仓
+                  </button>
+                  <button type="button" className="button secondary" onClick={() => { setRebalancePreview(null); setConfirmCrossCheck(false); }}>取消</button>
+                </div>
+              </div>
+            </section>
+            );
+          })() : null}
+
+          {state.plans.map(plan => (
+            <PlanPanel
+              key={plan.eventId}
+              plan={plan}
+              nowMs={state.now}
+              disabled={planBusy}
+              onSavePrices={(p, kind, leg1, leg2, done) => void onSavePlanPrices(p, kind, leg1, leg2, done)}
+              onClearPrices={(p, kind) => void onClearPlanPrices(p, kind)}
+              onToggleAuto={(p, next) => void onToggleAutoRebalance(p, next)}
+              onPreviewRebalance={positionId => void onPreviewRebalance(positionId)}
+            />
+          ))}
 
           <section className="panel">
             <div className="panel-heading">
@@ -1362,7 +1928,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                       <tr key={job.id}>
                         <td className="exdiv-mono-cell">
                           <div><strong>{job.id}</strong></div>
-                          <div className="muted">{job.action === 'open' ? '开仓' : '平仓'} · {job.mode} · {job.source === 'auto' ? '自动' : '手动'}</div>
+                          <div className="muted">{jobActionLabel(job.action)} · {job.mode} · {job.source === 'auto' ? '自动' : '手动'}</div>
                         </td>
                         <td>
                           <span className={`exdiv-status-pill st-${job.status === 'completed' ? 'open' : job.status === 'attention' ? 'attention' : 'closed'}`}>
@@ -1463,6 +2029,10 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                 <label className="exdiv-field">
                   <span>除息后默认持有（分钟）</span>
                   <input value={settingsDraft.defaultExitHoldMinutes} onChange={e => { setSettingsDirty(true); setSettingsDraft(s => s ? { ...s, defaultExitHoldMinutes: e.target.value } : s); }} />
+                </label>
+                <label className="exdiv-field">
+                  <span>调仓计划合约贴水提醒阈值（bp，0 为关闭）</span>
+                  <input value={settingsDraft.planDiscountAlertBp} onChange={e => { setSettingsDirty(true); setSettingsDraft(s => s ? { ...s, planDiscountAlertBp: e.target.value } : s); }} />
                 </label>
                 <label className="exdiv-check-inline">
                   <input

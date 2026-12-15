@@ -84,6 +84,9 @@ function makeFakeFeed(nowFn: () => number): ExDivMarketFeed {
     getCachedQuote: id => quotes.get(id) ?? null,
     async resolveHlXyzAsset() { return { assetId: 110_001, szDecimals: 2 }; },
     async resolveBinanceRule() { return { stepSize: '0.01', tickSize: '0.01', minQty: '0.01', minNotional: 5 }; },
+    async fetchIndexClose() { throw new Error('测试替身未提供指数价'); },
+    async refreshFundingHistory(symbol, since) { return { symbol, since, points: [], complete: true, fetchedAt: nowFn() }; },
+    getCachedFundingHistory: () => null,
   };
 }
 

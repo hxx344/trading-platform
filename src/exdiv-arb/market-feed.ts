@@ -11,6 +11,26 @@ const BN_FAPI = 'https://fapi.binance.com';
 const HL_INFO = 'https://api.hyperliquid.xyz/info';
 const REQUEST_TIMEOUT_MS = 8_000;
 const CATALOG_TTL_MS = 10 * 60_000;
+const FUNDING_HISTORY_TTL_MS = 5 * 60_000;
+const FUNDING_HISTORY_LIMIT = 1000;
+const MINUTE_MS = 60_000;
+
+/** 一次公开结算的资金费。 */
+export interface ExDivFundingPoint {
+  fundingTime: number;
+  fundingRate: number;
+  markPrice: number | null;
+}
+
+export interface ExDivFundingHistory {
+  symbol: string;
+  /** 读取起点；覆盖范围为 [since, fetchedAt]。 */
+  since: number;
+  points: ExDivFundingPoint[];
+  /** 满页或含无法解析的行：累计值不可信，调用方按读取不完整处理（L093）。 */
+  complete: boolean;
+  fetchedAt: number;
+}
 
 interface BnRule {
   stepSize: string;
@@ -39,6 +59,14 @@ export interface ExDivMarketFeed {
   getCachedQuote(eventId: string): ExDivEventQuote | null;
   resolveHlXyzAsset(coin: string, signal: AbortSignal): Promise<{ assetId: number; szDecimals: number }>;
   resolveBinanceRule(symbol: string, signal: AbortSignal): Promise<BnRule>;
+  /**
+   * 币安指数价 1 分钟线在某次收盘前最后一根的收盘价（十进制字符串）。
+   * 那一根尚未出现、已缺失或价格无效时抛错，不用相邻分钟或估算值代替。
+   */
+  fetchIndexClose(symbol: string, closeUtcMs: number, signal: AbortSignal): Promise<string>;
+  /** 读取并缓存某合约自 since 起的公开资金费结算记录。 */
+  refreshFundingHistory(symbol: string, since: number, signal: AbortSignal): Promise<ExDivFundingHistory>;
+  getCachedFundingHistory(symbol: string): ExDivFundingHistory | null;
 }
 
 export interface ExDivMarketFeedOptions {
@@ -73,6 +101,7 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
   const quoteCache = new Map<string, ExDivEventQuote>();
   let bnCatalog: { rules: Map<string, BnRule>; fundingIntervals: Map<string, number>; fetchedAt: number } | null = null;
   let hlDexIndexCache: { dexIndex: number; fetchedAt: number } | null = null;
+  const fundingCache = new Map<string, ExDivFundingHistory>();
 
   async function loadBinanceCatalog(signal: AbortSignal): Promise<{ rules: Map<string, BnRule>; fundingIntervals: Map<string, number> }> {
     if (bnCatalog && now() - bnCatalog.fetchedAt < CATALOG_TTL_MS) {
@@ -186,6 +215,7 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
     const asks = parseLevels(depth?.asks);
     const prem = premRaw as Record<string, unknown>;
     const markPrice = asNumber(prem?.markPrice) ?? 0;
+    const indexPrice = asNumber(prem?.indexPrice);
     const bid = bids[0]?.price ?? 0;
     const ask = asks[0]?.price ?? 0;
     if (!(bid > 0) || !(ask > 0)) throw new Error(`Binance ${symbol} L2 盘口缺失`);
@@ -202,6 +232,7 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
       ask,
       mid,
       markPrice: markPrice > 0 ? markPrice : mid,
+      indexPrice: indexPrice !== null && indexPrice > 0 ? indexPrice : null,
       fundingRate,
       fundingIntervalHours: catalog.fundingIntervals.get(symbol) ?? 8,
       nextFundingTimeMs,
@@ -329,8 +360,51 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
     return out;
   }
 
+  async function fetchIndexClose(symbol: string, closeUtcMs: number, signal: AbortSignal): Promise<string> {
+    if (!Number.isSafeInteger(closeUtcMs) || closeUtcMs % MINUTE_MS !== 0) throw new Error('收盘时刻须为整分钟');
+    const openTime = closeUtcMs - MINUTE_MS;
+    const url = `${BN_FAPI}/fapi/v1/indexPriceKlines?pair=${encodeURIComponent(symbol)}&interval=1m`
+      + `&startTime=${openTime}&endTime=${closeUtcMs - 1}&limit=2`;
+    const raw = await fetchJson(fetchImpl, url, { method: 'GET' }, signal, timeoutMs);
+    if (!Array.isArray(raw)) throw new Error(`Binance ${symbol} 指数价 K 线格式无效`);
+    // 只认开盘时间恰为收盘前一分钟的那一根，并要求它已经走完。
+    const row = raw.find(item => Array.isArray(item) && Number(item[0]) === openTime) as unknown[] | undefined;
+    if (!row) throw new Error(`Binance ${symbol} 指数价缺少收盘前最后一根 1 分钟线`);
+    if (now() < closeUtcMs) throw new Error(`Binance ${symbol} 收盘前最后一根 1 分钟线尚未走完`);
+    const close = typeof row[4] === 'string' ? row[4].trim() : '';
+    if (!/^\d{1,7}(?:\.\d{1,8})?$/.test(close) || !(Number(close) > 0)) {
+      throw new Error(`Binance ${symbol} 指数价收盘值无效`);
+    }
+    return close;
+  }
+
+  async function refreshFundingHistory(symbol: string, since: number, signal: AbortSignal): Promise<ExDivFundingHistory> {
+    const cached = fundingCache.get(symbol);
+    if (cached && cached.since <= since && now() - cached.fetchedAt < FUNDING_HISTORY_TTL_MS) return cached;
+    const from = Math.max(0, Math.floor(since));
+    const url = `${BN_FAPI}/fapi/v1/fundingRate?symbol=${encodeURIComponent(symbol)}&startTime=${from}&limit=${FUNDING_HISTORY_LIMIT}`;
+    const raw = await fetchJson(fetchImpl, url, { method: 'GET' }, signal, timeoutMs);
+    if (!Array.isArray(raw)) throw new Error(`Binance ${symbol} 资金费历史格式无效`);
+    const points: ExDivFundingPoint[] = [];
+    let complete = raw.length < FUNDING_HISTORY_LIMIT;
+    for (const item of raw as Record<string, unknown>[]) {
+      const fundingTime = asNumber(item?.fundingTime);
+      const fundingRate = asNumber(item?.fundingRate);
+      if (item?.symbol !== symbol || fundingTime === null || fundingRate === null) { complete = false; continue; }
+      const markPrice = asNumber(item.markPrice);
+      points.push({ fundingTime, fundingRate, markPrice: markPrice !== null && markPrice > 0 ? markPrice : null });
+    }
+    points.sort((a, b) => a.fundingTime - b.fundingTime);
+    const history: ExDivFundingHistory = { symbol, since: from, points, complete, fetchedAt: now() };
+    fundingCache.set(symbol, history);
+    return history;
+  }
+
   return {
     refreshEvents,
+    fetchIndexClose,
+    refreshFundingHistory,
+    getCachedFundingHistory: symbol => fundingCache.get(symbol) ?? null,
     async fetchEventQuote(event, signal) {
       const map = await refreshEvents([{ ...event, enabled: true }], signal);
       return map.get(event.id) ?? { eventId: event.id, leg1: null, leg2: null, fetchedAt: now(), stale: true, error: '行情抓取失败' };

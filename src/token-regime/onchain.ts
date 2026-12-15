@@ -1,5 +1,8 @@
 import type { TokenRegimeClients } from './clients.ts';
-import { normalizeEvmAddress, sanitizeTokenRegimeError, TOKEN_REGIME_LOG_CHUNK_BLOCKS, TOKEN_REGIME_LOG_OVERLAP_BLOCKS } from './contracts.ts';
+import {
+  normalizeEvmAddress, sanitizeTokenRegimeError, TOKEN_REGIME_LOG_CHUNK_BLOCKS,
+  TOKEN_REGIME_LOG_MAX_CHUNKS_PER_POLL, TOKEN_REGIME_LOG_OVERLAP_BLOCKS,
+} from './contracts.ts';
 import type { OnchainScanCursor, TokenRegimeStore } from './store.ts';
 import {
   classifyTransferFlow,
@@ -13,17 +16,26 @@ import {
 const HOUR = 3_600_000;
 const HEAD_FRESH_MS = 5 * 60_000;
 
-// 失败时从 120 块逐级降至 40、10、3。恢复时先用 1–3 个小片试探吞吐，
-// 再恢复常规分片。不能等追上链头才放大预算，否则重叠后每轮只新增 1 块。
+// 失败时从 120 块逐级降至 40、10、3。恢复时对 3 块和 10 块两档都先增加
+// 同跨度分片数量，再尝试更大的单片。避免单片限幅的节点每次成功后紧接着失败。
 const MIN_BATCH = TOKEN_REGIME_LOG_OVERLAP_BLOCKS + 1;
 const REDUCED_BATCH = Math.floor(TOKEN_REGIME_LOG_CHUNK_BLOCKS / 4);
+export function logScanPlan(retryBlocks?: number | null) {
+  const maxBlocks = TOKEN_REGIME_LOG_CHUNK_BLOCKS * TOKEN_REGIME_LOG_MAX_CHUNKS_PER_POLL;
+  const budget = Math.max(MIN_BATCH, Math.min(retryBlocks ?? maxBlocks, maxBlocks));
+  const chunkBlocks = [MIN_BATCH, REDUCED_BATCH, TOKEN_REGIME_LOG_CHUNK_BLOCKS]
+    .find(size => budget <= size * TOKEN_REGIME_LOG_MAX_CHUNKS_PER_POLL) ?? TOKEN_REGIME_LOG_CHUNK_BLOCKS;
+  return { budget, chunkBlocks };
+}
+
 function nextRetryBlocks(current: number | null | undefined, ok: boolean): number | null {
   if (!ok) {
     if (!current) return TOKEN_REGIME_LOG_CHUNK_BLOCKS;
-    return current >= TOKEN_REGIME_LOG_CHUNK_BLOCKS ? REDUCED_BATCH : MIN_BATCH;
+    return current > REDUCED_BATCH ? REDUCED_BATCH : MIN_BATCH;
   }
   if (!current || current >= TOKEN_REGIME_LOG_CHUNK_BLOCKS) return null;
   if (current < REDUCED_BATCH) return Math.min(REDUCED_BATCH, current + MIN_BATCH);
+  if (current < REDUCED_BATCH * TOKEN_REGIME_LOG_MAX_CHUNKS_PER_POLL) return current + REDUCED_BATCH;
   return TOKEN_REGIME_LOG_CHUNK_BLOCKS;
 }
 

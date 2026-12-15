@@ -1,5 +1,6 @@
 // 源自 project-aggregation 工作台 modules/monitor/lib/perpetual-funding-history.ts（提交 c84ba27）。
 import type { SettledFundingRecord, FundingHistoryRange } from './exchange-funding-history.mjs';
+import { settlementSlot, type SettlementSchedule } from './funding-schedule.ts';
 
 export const PERPETUAL_FUNDING_REFRESH_MS = 300_000;
 export const PERPETUAL_FUNDING_STALE_MS = 615_000;
@@ -21,6 +22,8 @@ export interface PerpetualFundingLeg {
   fetchedAt: number | null;
   coverage: FundingHistoryRange | null;
   records: SettledFundingRecord[];
+  /** Only the latest segment can be corroborated by today's published terms. */
+  schedule?: SettlementSchedule | null;
   error: string;
   /** A successful recent window can be read while older chunks are still backfilling. */
   backfillComplete?: boolean;
@@ -56,10 +59,12 @@ export interface SettlementGap extends FundingHistoryRange { interval: number }
  * jitter, retaining exact millisecond timestamps and real zeros in the ledger.
  * A run of four evenly spaced records establishes a historical cadence. At a
  * transition either adjacent cadence can explain the distance between records. */
-export function settlementGaps(records: readonly SettledFundingRecord[]): SettlementGap[] {
-  if (records.length < 3) return [];
-  const times = records.map(row => Math.floor(row.time / 60_000) * 60_000);
-  if (times.some((time, i) => i > 0 && time < times[i - 1]!)) times.sort((a, b) => a - b);
+export function settlementGaps(records: readonly SettledFundingRecord[], schedule?: SettlementSchedule | null): SettlementGap[] {
+  if (records.length < 2) return [];
+  const raw = records.map(row => row.time);
+  if (raw.some((time, i) => i > 0 && time < raw[i - 1]!)) raw.sort((a, b) => a - b);
+  const times = raw.map(time => Math.floor(time / 60_000) * 60_000);
+  const offsetAt = (i: number) => raw[i]! - times[i]!;
   const runs: { start: number; end: number; step: number }[] = [];
   for (let i = 1; i < times.length; i++) {
     const step = times[i]! - times[i - 1]!, previous = runs.at(-1);
@@ -67,6 +72,20 @@ export function settlementGaps(records: readonly SettledFundingRecord[]): Settle
     else runs.push({ start: i - 1, end: i, step });
   }
   const regular = runs.filter(run => run.step > 0 && run.step <= 86_400_000 && run.end - run.start >= 3);
+  // A recent interval switch need not have four observations yet. A matching
+  // pair on the published grid establishes the new segment after the old one.
+  if (schedule && schedule.interval >= 60_000 && schedule.interval <= 86_400_000) {
+    const current = { interval: schedule.interval, anchor: Math.floor(schedule.anchor / 60_000) * 60_000 };
+    const aligned = (i: number) => settlementSlot(times[i]!, current) === times[i];
+    const last = regular.at(-1);
+    if (!last || last.step !== current.interval || !aligned(last.end)) {
+      const match = runs.find(run => run.start >= (last?.end ?? 0) && run.step === current.interval && aligned(run.start));
+      if (match) regular.push(match);
+      else if (aligned(times.length - 1) && last?.end !== times.length - 1) {
+        regular.push({ start: times.length - 1, end: times.length - 1, step: current.interval });
+      }
+    }
+  }
   const gaps: SettlementGap[] = [];
   let next = 0;
   for (const [index, run] of runs.entries()) {
@@ -74,13 +93,20 @@ export function settlementGaps(records: readonly SettledFundingRecord[]): Settle
     if (run === regular[next]) continue;
     const before = regular[next - 1], after = regular[next];
     const left = before ? run.start - before.end : Infinity, right = after ? after.start - run.end : Infinity;
-    // Very short histories may not yet contain four consecutive settlements.
-    const interval = !before && !after ? Math.max(runs[index - 1]?.step ?? 0, runs[index + 1]?.step ?? 0)
-      : Math.max(before && left <= right ? before.step : 0, after && right <= left ? after.step : 0);
-    if (!interval || interval > 86_400_000 || run.step < 2 * interval) continue;
+    const nearest = left < right || (left === right && (before?.step ?? 0) >= (after?.step ?? 0)) ? before : after;
+    const interval = nearest?.step ?? Math.max(runs[index - 1]?.step ?? 0, runs[index + 1]?.step ?? 0);
+    if (!interval || interval > 86_400_000 || (!nearest && run.step < 2 * interval)) continue;
     for (let i = run.start; i < run.end; i++) {
-      const start = times[i]!;
-      gaps.push({ from: start + interval, to: start + (Math.floor(run.step / interval) - 1) * interval, interval });
+      // An extra settlement between slots counts towards carry but cannot
+      // move the established grid and hide a missing regular settlement.
+      const start = times[i]!, end = times[i + 1]!;
+      const grid = { interval, anchor: nearest ? times[nearest.start]! : start };
+      const from = settlementSlot(start, grid) + interval;
+      if (from >= end) continue;
+      // Preserve a consistent sub-minute phase for exact (from, to] cutoffs.
+      const first = nearest?.start ?? i, last = nearest?.end ?? i + 1;
+      const offset = offsetAt(first) === offsetAt(last) ? offsetAt(first) : 0;
+      gaps.push({ from: from + offset, to: settlementSlot(end - 1, grid) + offset, interval });
     }
   }
   return gaps;
@@ -121,7 +147,7 @@ export function fundingWindowTotal(long: PerpetualFundingLeg | undefined, short:
   const totals = [long, short].map(leg => {
     const rows = leg.records.filter(row => row.time > from && row.time <= asOf);
     const covered = leg.coverage!.from <= from && leg.coverage!.to >= asOf && leg.records.some(row => row.time <= from) && rows.length > 0;
-    const gap = hasSettlementGap(settlementGaps(leg.records), from, asOf);
+    const gap = hasSettlementGap(settlementGaps(leg.records, leg.schedule), from, asOf);
     return { gap, count: rows.length, percent: covered && !gap ? rows.reduce((sum, row) => sum + row.rate, 0) * 100 : null };
   });
   [result.longCount, result.shortCount] = totals.map(total => total.count);

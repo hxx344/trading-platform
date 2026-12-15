@@ -377,7 +377,7 @@ export function mergePerpetualQuote(previous, update, now = Date.now(), catalogH
   return out;
 }
 
-export function withMarketMetadata(quote, market) {
+export function withMarketMetadata(quote, market, observedAt = quote.receivedAt) {
   // Directory classification is display metadata, not a new price confirmation or
   // permission to compare contracts. Old subscription contexts cannot override it.
   let classified = quote;
@@ -410,7 +410,7 @@ export function withMarketMetadata(quote, market) {
   }
   // Keep the optional listing generation separate from the durable eight-field
   // identity shared by depth, positions and historical readers.
-  const listedAt = historyIdentity && market.listedAt != null ? confirmedListing(market.listedAt, quote.receivedAt) ?? undefined : undefined;
+  const listedAt = historyIdentity && market.listedAt != null ? confirmedListing(market.listedAt, observedAt) ?? undefined : undefined;
   if (listedAt !== quote.listedAt) {
     if (classified === quote) classified = { ...quote };
     classified.listedAt = listedAt;

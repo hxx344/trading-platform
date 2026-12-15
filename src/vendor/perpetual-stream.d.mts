@@ -66,4 +66,4 @@ export function applyIpcPerpetualQuote(prev: PerpetualQuote | undefined, set: Pa
 export function mergePerpetualQuote(previous: PerpetualQuote | undefined, update: PerpetualUpdate, now?: number, catalogHours?: number | null): PerpetualQuote | undefined;
 export function fundingRateSourceAt(quote: PerpetualQuote | undefined): number | null;
 export function carryBybitFunding(published: PerpetualQuote | undefined, pending: PerpetualQuote): PerpetualQuote | undefined;
-export function withMarketMetadata(quote: PerpetualQuote, market: PerpetualMarket | undefined): PerpetualQuote;
+export function withMarketMetadata(quote: PerpetualQuote, market: PerpetualMarket | undefined, observedAt?: number): PerpetualQuote;

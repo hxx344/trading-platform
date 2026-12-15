@@ -35,6 +35,17 @@ test('同名重上即使价格未变也把上市日传给页面，八项合约�
   assert.equal(delta.patches[0][1].listedAt, NOW - HOUR);
 });
 
+test('首次补齐上市日按目录观察时间校验，未收到新报价也发布补丁且不续期报价', () => {
+  const original = { ...quote('binance'), receivedAt: NOW, bid: 100 };
+  const before = withMarketMetadata(original, original);
+  const market = { ...original, listedAt: NOW + 60_000 };
+  assert.equal(withMarketMetadata(before, market, NOW).listedAt, undefined);
+  const after = withMarketMetadata(before, market, NOW + 120_000);
+  assert.equal(after.receivedAt, NOW);
+  const delta = createPerpetualChangedPatch({}, new Map([[pair.longKey, after]]), new Map([[pair.longKey, before]]), [pair.longKey]);
+  assert.equal(delta.patches[0][1].listedAt, market.listedAt);
+});
+
 test('selected pair caches full 30d; window/direction changes reuse it and refresh only new closed hours', async t => {
   const f = setup(t);
   assert.equal(f.read().legs[pair.longKey].status, 'pending'); assert.equal(f.calls.length, 0);

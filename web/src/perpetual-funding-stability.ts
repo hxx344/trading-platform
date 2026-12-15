@@ -88,7 +88,7 @@ function amount(leg: PerpetualFundingLeg, gaps: SettlementGap[], from: number, t
 
 /** Actual settled carry for (from, asOf], short receipts minus long charges.
  * Coverage and a real preceding anchor establish an observable window, not proof
- * that an exchange omitted no settlements. Never infer past frequency from a current interval.
+ * that an exchange omitted no settlements. Current terms only inform the latest segment.
  */
 export function analyzeFundingStability(longInput: PerpetualFundingLeg | undefined, shortInput: PerpetualFundingLeg | undefined,
   days: FundingStabilityDays, now: number): FundingStabilityReport {
@@ -117,7 +117,7 @@ export function analyzeFundingStability(longInput: PerpetualFundingLeg | undefin
   total.freshUntil = fundingFreshUntil(long, short);
   const stale = now > total.freshUntil;
   const pending = long.backfillComplete === false || short.backfillComplete === false || long.status === 'pending' || short.status === 'pending';
-  const longGaps = settlementGaps(long.records), shortGaps = settlementGaps(short.records);
+  const longGaps = settlementGaps(long.records, long.schedule), shortGaps = settlementGaps(short.records, short.schedule);
   const state = (complete: boolean, gap = false): { status: FundingStabilityStatus; reason: string } => {
     if (gap) return { status: 'partial', reason: SETTLEMENT_GAP_REASON };
     if (stale) return { status: 'stale', reason: '历史已过期，保留已取得的结算数据' };

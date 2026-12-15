@@ -13,6 +13,7 @@ export function isFundingHistoryReport(value: unknown): value is PerpetualFundin
   return Object.entries(report.legs).every(([key, leg]) => {
     if (!leg || leg.key !== key || typeof leg.exchange !== "string" || typeof leg.symbol !== "string" || typeof leg.identity !== "string" || !leg.identity
       || (leg.listedAt != null && !confirmedListing(leg.listedAt, report.generatedAt))
+      || (leg.schedule != null && (!timestamp(leg.schedule.anchor) || !timestamp(leg.schedule.interval) || leg.schedule.interval === 0 || leg.schedule.interval > 86_400_000))
       || key !== `${leg.exchange}:${leg.symbol}` || !["pending", "ready", "error", "unsupported"].includes(leg.status)
       || (leg.fetchedAt !== null && !timestamp(leg.fetchedAt)) || typeof leg.error !== "string"
       || (leg.backfillComplete !== undefined && typeof leg.backfillComplete !== "boolean")

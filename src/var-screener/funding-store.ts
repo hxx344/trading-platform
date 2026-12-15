@@ -438,7 +438,7 @@ export function openVarFundingStore({
   let hydrateLastVen = '';
   let hydrateLastCompact: CompactSeries | null = null;
   let hydration: Promise<void> | undefined;
-  const hydrateAbort = new AbortController();
+  const maintenanceAbort = new AbortController();
   let prewarmTimer: ReturnType<typeof setTimeout> | undefined;
 
   // 恢复期间 compactByPair 只接收启动前历史，fullByPair 暂存已落盘的新桶，防止它们挡住尚未扫描的旧桶。
@@ -452,6 +452,8 @@ export function openVarFundingStore({
   let oldestBucketAt: number | null = null;
   let latestBucketAt: number | null = null;
   let lastPruneAt = 0;
+  let pruning = false;
+  let pruneBefore = 0;
   let cacheVersion = 0;
 
   const statsCache = new Map<FundingHistoryWindow, { version: number; refBucketAt: number; view: VarScreenerFundingStatsView }>();
@@ -519,12 +521,16 @@ export function openVarFundingStore({
     return changed;
   }
 
-  function stopHydrate(): void {
-    hydrateAbort.abort();
+  function stopMaintenance(): void {
+    maintenanceAbort.abort();
     if (prewarmTimer !== undefined) {
       clearTimeout(prewarmTimer);
       prewarmTimer = undefined;
     }
+    resetHydration();
+  }
+
+  function resetHydration(): void {
     hydrating = false;
     hydrateCursor = null;
     hydrateLastSym = '';
@@ -541,7 +547,7 @@ export function openVarFundingStore({
 
   function dropDb(reason: string, error?: unknown): void {
     const droppedMidHydrate = hydrating;
-    stopHydrate();
+    stopMaintenance();
     if (droppedMidHydrate) {
       // 丢弃半截旧历史，但保留启动后已接受的完整样本。
       compactByPair.clear();
@@ -649,9 +655,9 @@ export function openVarFundingStore({
         if (latestBucketAt === null || row.bucket_at > latestBucketAt) latestBucketAt = row.bucket_at;
       }
       if (count < chunkRows) {
-        if (asyncHydrate) db.exec('PRAGMA wal_autocheckpoint=1000');
+        if (asyncHydrate && !pruning) db.exec('PRAGMA wal_autocheckpoint=1000');
         mergeNewBuckets();
-        stopHydrate();
+        resetHydration();
         fullByPair.clear();
         recomputeBounds();
         cacheVersion++;
@@ -678,14 +684,42 @@ export function openVarFundingStore({
   async function hydrateInBatches(): Promise<void> {
     while (hydrating) {
       try {
-        await delay(0, undefined, { signal: hydrateAbort.signal });
+        await delay(0, undefined, { signal: maintenanceAbort.signal });
       } catch (error) {
-        if (!hydrateAbort.signal.aborted) dropDb('Var 历史资金费恢复失败，已降级为内存记录', error);
+        if (!maintenanceAbort.signal.aborted) dropDb('Var 历史资金费恢复失败，已降级为内存记录', error);
         return;
       }
       if (!hydrateOneChunk()) break;
     }
     if (!closed && persisted) schedulePrewarm();
+  }
+
+  async function pruneInBatches(checkpoint: boolean): Promise<void> {
+    pruning = true;
+    const limit = Math.min(chunkRows, DEFAULT_HYDRATE_CHUNK_ROWS);
+    try {
+      // 先让等待统计的请求拿到完整索引。积压数据的删除不占用预热的 IPC 时间预算。
+      if (hydrating) await hydration;
+      for (;;) {
+        await delay(0, undefined, { signal: maintenanceAbort.signal });
+        if (closed || !db || !pruneStmt) return;
+        // 每批按最新截止时间取最早的过期桶，允许同一桶跨批次，无 OFFSET 跳行。
+        if (Number(pruneStmt.run(pruneBefore, limit).changes) < limit) break;
+        checkpoint = false;
+      }
+      // 启动或多批积压清理后的主动检查点顺延至下一次常规小时清理。
+      if (checkpoint) db.exec('PRAGMA wal_checkpoint(PASSIVE)');
+    } catch (error) {
+      if (!maintenanceAbort.signal.aborted) {
+        log(`Var 历史资金费过期清理失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+    } finally {
+      pruning = false;
+      if (!hydrating && db && !closed) {
+        try { db.exec('PRAGMA wal_autocheckpoint=1000'); }
+        catch (error) { dropDb('Var 历史资金费检查点恢复失败，已降级为内存记录', error); }
+      }
+    }
   }
 
   function ensureDb(loadExisting: boolean): boolean {
@@ -716,7 +750,13 @@ export function openVarFundingStore({
         WHERE symbol = ? AND venue = ? AND bucket_at >= ? AND bucket_at <= ?
         ORDER BY bucket_at ASC
       `);
-      pruneStmt = opened.prepare('DELETE FROM pair_funding_samples WHERE bucket_at < ?');
+      // WITHOUT ROWID 表按联合主键删除，子查询由时间覆盖索引限量取键，避免反复全表扫描。
+      pruneStmt = opened.prepare(asyncHydrate ? `
+        DELETE FROM pair_funding_samples WHERE (symbol, venue, bucket_at) IN (
+          SELECT symbol, venue, bucket_at FROM pair_funding_samples INDEXED BY idx_pair_funding_bucket
+          WHERE bucket_at < ? ORDER BY bucket_at LIMIT ?
+        )
+      ` : 'DELETE FROM pair_funding_samples WHERE bucket_at < ?');
       hydrateFirstStmt = opened.prepare(`
         SELECT symbol, venue, bucket_at, var_ann, ext_ann, diff_ann
         FROM pair_funding_samples
@@ -823,9 +863,11 @@ export function openVarFundingStore({
         if (bootMaxBucketAt !== null && bucketAt <= bootMaxBucketAt) return 0;
       }
 
+      const pruneDue = lastPruneAt === 0 || bucketAt - lastPruneAt >= FUNDING_PRUNE_INTERVAL_MS;
       let wroteToDb = false;
       if (db && insertStmt) {
         try {
+          if (asyncHydrate && pruneDue && !hydrating && !pruning) db.exec('PRAGMA wal_autocheckpoint=0');
           db.exec('BEGIN IMMEDIATE');
           try {
             for (const row of pending) {
@@ -870,14 +912,16 @@ export function openVarFundingStore({
       }
 
       // 每小时清理一次 8 天前过期桶，并对 WAL 做轻度 checkpoint。
-      if (lastPruneAt === 0 || bucketAt - lastPruneAt >= FUNDING_PRUNE_INTERVAL_MS) {
+      if (pruneDue) {
         const cutoff = bucketAt - FUNDING_HISTORY_RETENTION_MS;
         if (!hydrating && pruneMemory(cutoff)) cacheVersion++;
-        if (db && pruneStmt) {
+        if (db && pruneStmt && asyncHydrate) {
+          pruneBefore = cutoff;
+          if (!pruning) void pruneInBatches(lastPruneAt !== 0 && !hydrating);
+        } else if (db && pruneStmt) {
           try {
             pruneStmt.run(cutoff);
-            // 预热期间保持正常落盘和过期清理，主动检查点顺延至下次小时清理。
-            if (!hydrating) db.exec('PRAGMA wal_checkpoint(PASSIVE)');
+            db.exec('PRAGMA wal_checkpoint(PASSIVE)');
           } catch (error) {
             log(`Var 历史资金费过期清理失败：${error instanceof Error ? error.message : String(error)}`);
           }
@@ -1006,7 +1050,7 @@ export function openVarFundingStore({
 
     close(): void {
       closed = true;
-      stopHydrate();
+      stopMaintenance();
       if (db) {
         try { db.close(); } catch { /* ignore */ }
         db = null;

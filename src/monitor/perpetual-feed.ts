@@ -128,7 +128,7 @@ export function createPerpetualFeed({
       const st = states.get(quote.exchange);
       const committed = st && pendingCatalogRevs.get(key) === st.catalogRev
         ? quote
-        : withMarketMetadata(quote, st?.markets?.get(quote.symbol));
+        : withMarketMetadata(quote, st?.markets?.get(quote.symbol), clock());
       changedQuote(key, committed);
     }
     pendingQuotes.clear(); pendingCatalogRevs.clear();
@@ -202,7 +202,7 @@ export function createPerpetualFeed({
             else owner.ask = { connection, at: stamped, source };
           }
           if (!owner.bid && !owner.ask) sides.delete(key);
-          pendingQuotes.set(key, withMarketMetadata(next, market));
+          pendingQuotes.set(key, withMarketMetadata(next, market, now));
           pendingCatalogRevs.set(key, state.catalogRev);
           if (transport === 'ws') connection.lastQuoteAt = now;
           state.lastMessageAt = now; state.error = null; attempt = 0;
@@ -354,7 +354,7 @@ export function createPerpetualFeed({
             continue;
           }
           if (market) {
-            const current = withMarketMetadata(quote, market);
+            const current = withMarketMetadata(quote, market, clock());
             if (current !== quote) changedQuote(key, current);
           }
         }
@@ -370,7 +370,7 @@ export function createPerpetualFeed({
             && (market.comparable !== false || quote.comparable === false)) {
             const published = quotes.get(key);
             const carried = carryBybitFunding(published, quote);
-            if (carried && carried !== published) changedQuote(key, withMarketMetadata(carried, market));
+            if (carried && carried !== published) changedQuote(key, withMarketMetadata(carried, market, clock()));
           }
         }
         // Retire the previous generation's reconnect timers as well as its live connections.

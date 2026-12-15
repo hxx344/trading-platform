@@ -49,7 +49,7 @@ export function startPerpetualPriceHistoryFeed(options: PriceFeedOptions) {
   function restoreSelection() {
     const cache = options.cache;
     if (!cache || !pair) return;
-    const token = {}, loads: Promise<void>[] = [];
+    const token = {}, loads: Promise<void>[] = [], selected = pair;
     restoring = token;
     for (const key of [pair.longKey, pair.shortKey]) {
       const identity = identities[key];
@@ -57,7 +57,7 @@ export function startPerpetualPriceHistoryFeed(options: PriceFeedOptions) {
       const restore = (entry: ReturnType<typeof cache.peek>) => {
         if (stopped || restoring !== token || !entry) return;
         try {
-          const leg = readSavedPriceLeg(key, identity, entry, now(), listing(pair, key));
+          const leg = readSavedPriceLeg(key, identity, entry, now(), listing(selected, key));
           saved.set(key, leg);
           if (leg.listedAt !== entry.listedAt) cache.put(identity, leg);
         }
@@ -96,10 +96,11 @@ export function startPerpetualPriceHistoryFeed(options: PriceFeedOptions) {
       const legs = { ...incoming.legs }, unscanned: ChartPriceHistory['unscanned'] = {};
       for (const [key, leg] of Object.entries(legs)) {
         const previous = report?.legs[key], oldBlocks = saved.get(key), update = updates.get(key);
-        const listedAt = leg.listedAt ?? listing(requestedPair, key) ?? (previous?.identity === leg.identity ? previous.listedAt : null);
-        if (listingChanged(listing(requestedPair, key), listedAt) || (leg.points[0]?.time ?? Infinity) <= (listedAt ?? 0)) {
+        const expected = listing(pair, key);
+        const listedAt = leg.listedAt ?? expected ?? (previous?.identity === leg.identity ? previous.listedAt : null);
+        if (listingChanged(expected, listedAt) || (leg.points[0]?.time ?? Infinity) <= (listedAt ?? 0)) {
           saved.delete(key); options.cache?.remove(leg.identity);
-          legs[key] = { ...leg, listedAt: listing(requestedPair, key), points: [], fetchedAt: null, from: null, to: null,
+          legs[key] = { ...leg, listedAt: expected, points: [], fetchedAt: null, from: null, to: null,
             status: 'pending', error: '', backfillComplete: false };
           continue;
         }
@@ -112,7 +113,7 @@ export function startPerpetualPriceHistoryFeed(options: PriceFeedOptions) {
           retained = true;
         }
         if (update) {
-          const cached = retainUnscannedPriceBlocks(oldBlocks, update, leg.status, incoming.generatedAt);
+          const cached = retainUnscannedPriceBlocks(oldBlocks, { ...update, listedAt }, leg.status, incoming.generatedAt);
           if (cached.archived) { unscanned[key] = unscannedPrices(cached); retained = true; }
           if (priceBlocksChanged(oldBlocks, cached)) options.cache?.put(cached.identity, cached);
           saved.set(key, cached);
@@ -145,11 +146,16 @@ export function startPerpetualPriceHistoryFeed(options: PriceFeedOptions) {
   return {
     setSelection(value: FundingHistoryPairRequest | null, windowDays: PriceHistoryDays, currentIdentities: Record<string, string> = {}) {
       days = windowDays;
-      const previousListing = (key: string) => currentIdentities[key] === identities[key] ? listing(pair, key) : null;
-      pair = value && { ...value, longListedAt: value.longListedAt ?? previousListing(value.longKey),
-        shortListedAt: value.shortListedAt ?? previousListing(value.shortKey) };
-      const key = pair ? JSON.stringify([pair.base, ...[pair.longKey, pair.shortKey].sort().map(key => [key, currentIdentities[key], listing(pair, key)])]) : '';
-      if (key === selection || stopped) return;
+      const keys = value ? [value.longKey, value.shortKey].sort() : [];
+      const key = value ? JSON.stringify([value.base, ...keys.map(key => [key, currentIdentities[key]])]) : '';
+      // Keep a missing quote field out of the request constraint. The saved leg
+      // can retain its listing until a confirmed response replaces it.
+      const changed = keys.some(key => {
+        const at = listing(value, key);
+        return at != null && at !== (report?.legs[key]?.listedAt ?? listing(pair, key));
+      });
+      pair = value;
+      if ((key === selection && !changed) || stopped) return;
       selection = key; identities = currentIdentities; restoring = null;
       clearTimer(); abort(); saved.clear(); report = null; nextAt = 0; failed = false;
       options.onLoading(false); options.onError(''); options.onData(null, false);

@@ -324,6 +324,61 @@ test('when the history service detects a relisting first it also drops cached wi
   f.feed.stop();
 });
 
+for (const inactive of [false, true]) test(`a relisted leg drops every shared scanner window, including a missing listing on re-entry (inactive=${inactive})`, async () => {
+  const old = NOW - 2000 * HOUR, next = NOW - 1000 * HOUR;
+  const ab = { ...pair(0), longListedAt: old };
+  const ca = { base: ab.base, longKey: '0:C0', shortKey: ab.longKey };
+  const abKey = scannerDataPairKey(ab), caKey = scannerDataPairKey(ca);
+  const stable = pair(1), stableKey = scannerDataPairKey(stable);
+  const cache = createPerpetualScannerDataCache(), time = runtime(), calls = [];
+  const load = async request => {
+    calls.push(request);
+    if (calls.length > 2) return new Promise(() => {});
+    const report = response(request);
+    if (calls.length === 2) {
+      assert.deepEqual(request.historyHours, [168]); assert.equal(request.pairs.length, 1);
+      report.history[abKey][168].longListedAt = next;
+    }
+    return report;
+  };
+  const overview = fixture(load, { cache, time }), detail = fixture(load, { cache, time });
+  const hours = { metrics: false, historyHours: [24] };
+  overview.feed.setSelection([ab, ca, stable], hours); overview.feed.setActive(true); await settle();
+  assert.equal(overview.reports.at(-1).history[caKey][24].shortListedAt, old);
+  overview.feed.setSelection(inactive ? [stable] : [ca, stable], hours);
+  detail.feed.setSelection([ab], { metrics: false, historyHours: [168] }); detail.feed.setActive(true); await settle();
+  overview.feed.setSelection([ca, stable], hours); await settle();
+  const current = overview.reports.at(-1);
+  assert.equal(current.history[abKey][168].longListedAt, next);
+  assert.equal(current.history[abKey][24], undefined);
+  assert.equal(current.history[caKey], undefined, 'the shared leg is canonical short on the other pair');
+  assert.equal(current.history[stableKey][24].status, 'ready');
+  assert.equal(current.progress.pending, 1);
+  assert.ok(calls.slice(2).some(request => request.pairs.some(row => row.shortListedAt === next)));
+  detail.feed.stop(); overview.feed.stop();
+});
+
+test('first quote confirmation retires an unbound scanner read before it can reassert an older listing', async () => {
+  const old = NOW - 2000 * HOUR, next = NOW - 1000 * HOUR;
+  const ab = pair(0), ac = { ...ab, shortKey: 'c:C0' }, requirements = { metrics: false, historyHours: [24] };
+  const key = scannerDataPairKey(ab);
+  let release;
+  const f = fixture(async request => {
+    if (f.requests.length > 1) return response(request, 'pending');
+    const report = response(request);
+    report.history[key][24].longListedAt = old;
+    return new Promise(resolve => { release = () => resolve(report); });
+  });
+  f.feed.setSelection([ab], requirements); f.feed.setActive(true);
+  f.feed.setSelection([ab, { ...ac, longListedAt: next }], requirements);
+  release(); await settle();
+  assert.equal(f.requests.length, 2);
+  assert.ok(f.reports.every(report => report.history[key]?.[24]?.netPercent == null));
+  assert.equal(f.reports.at(-1).history[key][24].longListedAt, next);
+  assert.equal(f.reports.at(-1).progress.completed, 0);
+  f.feed.stop();
+});
+
 test('multiple hooks share a single in-flight request and only the last subscriber aborts it', async () => {
   const cache = createPerpetualScannerDataCache(), time = runtime(); let release;
   const first = fixture(request => new Promise(resolve => { release = () => resolve(response(request)); }), { cache, time });

@@ -1,7 +1,7 @@
 // 复制自 project-aggregation 工作台 modules/monitor/lib/perpetual-scanner-data-feed.ts（提交 c84ba27）。改动：资金费历史、市场指标与
 // 汇总数据的类型和函数指向 src/vendor 的副本。
 import type { FundingWindowHours, FundingWindowTotal } from '../../src/vendor/perpetual-funding-history.ts';
-import { confirmedListing, listingChanged } from '../../src/vendor/perpetual-price-history.ts';
+import { confirmedListing } from '../../src/vendor/perpetual-price-history.ts';
 import { backgroundReadDelay } from './read-activity.ts';
 import { isPerpetualMarketMetricsReport } from './perpetual-market-metrics-feed.ts';
 import { PERPETUAL_MARKET_METRICS_REFRESH_MS, type PerpetualMarketMetricsLeg } from '../../src/vendor/perpetual-market-metrics.ts';
@@ -94,9 +94,7 @@ function mergeWindow(previous: FundingWindowTotal | undefined, incoming: Funding
   return incoming;
 }
 type Listings = Pick<ScannerDataPair, 'longListedAt' | 'shortListedAt'>;
-function relisted(previous: Listings, next: Listings) {
-  return listingChanged(previous.longListedAt, next.longListedAt) || listingChanged(previous.shortListedAt, next.shortListedAt);
-}
+interface LegListing { at?: number; quoteAt?: number; pairs: Set<string> }
 function rememberListings<T extends Listings>(next: T, previous: Listings): T {
   return { ...next,
     ...(next.longListedAt == null && previous.longListedAt != null ? { longListedAt: previous.longListedAt } : {}),
@@ -115,6 +113,7 @@ function failedWindow(hours: FundingWindowHours, reason: string, previous?: Fund
  * batch while completed positions immediately admit the next candidates. */
 export class PerpetualScannerDataCache {
   private entries = new Map<string, Entry>();
+  private listings = new Map<string, LegListing>();
   private subscribers = new Set<Subscriber>();
   private batch: Batch | null = null;
   private request: { controller: AbortController; timeout: unknown } | null = null;
@@ -148,7 +147,55 @@ export class PerpetualScannerDataCache {
     // Hidden/offline subscribers retain their full candidate set for re-entry.
     const protectedKeys = this.demands(false), inactive = [...this.entries].filter(([key]) => !protectedKeys.has(key)).sort(([, a], [, b]) => a.lastUsed - b.lastUsed);
     const limit = this.environment?.inactiveLimit ?? 500;
-    for (const [key] of inactive.slice(0, Math.max(0, inactive.length - limit))) this.entries.delete(key);
+    for (const [key, { pair }] of inactive.slice(0, Math.max(0, inactive.length - limit))) {
+      this.entries.delete(key);
+      for (const leg of [pair.longKey, pair.shortKey]) {
+        const listing = this.listings.get(leg)!;
+        listing.pairs.delete(key);
+        if (!listing.pairs.size) this.listings.delete(leg);
+      }
+    }
+  }
+  private link(leg: string, key: string) {
+    let listing = this.listings.get(leg);
+    if (!listing) this.listings.set(leg, listing = { pairs: new Set() });
+    listing.pairs.add(key);
+    return listing.at;
+  }
+  /** The same contract may occur on either side of active and inactive pairs.
+   * Replace their entry objects to retire old batches, even on first discovery
+   * if an unbound request is still in flight. */
+  private observeListing(leg: string, at?: number | null, report?: PerpetualScannerDataReport) {
+    if (at == null) return;
+    const listing = this.listings.get(leg)!;
+    if (!report) {
+      // A changed filter can resubmit an unchanged quote after the history
+      // service has already observed the next generation.
+      if (listing.quoteAt === at) return;
+      listing.quoteAt = at;
+    }
+    if (listing.at === at) return;
+    const relisted = listing.at != null;
+    listing.at = at;
+    for (const key of listing.pairs) {
+      const previous = this.entries.get(key)!;
+      const field = previous.pair.longKey === leg ? 'longListedAt' : 'shortListedAt';
+      const pair = { ...previous.pair, [field]: at };
+      const reset = relisted || [...previous.history.values()].some(({ value }) =>
+        value && !scannerWindowMatches(value, true, pair.longListedAt, pair.shortListedAt));
+      const entry: Entry = reset
+        ? { pair, identity: previous.identity, lastUsed: previous.lastUsed, history: new Map(), deferred: false }
+        : { ...previous, pair };
+      if (!reset) for (const slot of entry.history.values()) {
+        if (slot.value) slot.value = rememberListings(slot.value, pair);
+      }
+      this.entries.set(key, entry);
+      const item = this.batch?.items.get(key);
+      if (!item || item.entry !== previous || !report) continue;
+      // Only this response's explicitly bound windows may finish the new entry.
+      const windows = Object.values(report.history[key] ?? {});
+      if (windows.length && windows.every(window => window[field] === at)) item.entry = entry;
+    }
   }
   private slots(entry: Entry, requirements: ScannerDataRequirements): (Timed<unknown> | undefined)[] {
     return [...(requirements.metrics ? [entry.metrics] : []), ...requirements.historyHours.map(hours => entry.history.get(hours))];
@@ -258,6 +305,14 @@ export class PerpetualScannerDataCache {
         new Promise<never>((_resolve, reject) => controller.signal.addEventListener('abort', () => reject(Error('Scanner read aborted')), { once: true }))]);
       if (this.request !== request || controller.signal.aborted) return;
       if (!isPerpetualScannerDataReport(report)) throw Error('Invalid scanner cache report');
+      // Resolve all shared legs before any totals are merged or published.
+      for (const [key, { entry }] of batch.items) {
+        if (this.entries.get(key) !== entry) continue;
+        for (const value of Object.values(report.history[key] ?? {})) {
+          this.observeListing(entry.pair.longKey, value.longListedAt, report);
+          this.observeListing(entry.pair.shortKey, value.shortListedAt, report);
+        }
+      }
       const now = this.now(), currentDemands = this.demands(true);
       this.generatedAt = Math.max(this.generatedAt, report.generatedAt); this.storageError = report.storageError ?? ''; this.failure = '';
       for (const [key, item] of batch.items) {
@@ -276,11 +331,6 @@ export class PerpetualScannerDataCache {
         }
         for (const hours of needed.historyHours) {
           const incoming = report.history[key]?.[hours] ?? failedWindow(hours, '接口未返回该组合窗口', entry.history.get(hours)?.value);
-          // A response can observe a new listing before the next quote. Invalidate
-          // even the windows not requested by this batch.
-          if (relisted(entry.pair, incoming)) entry.history.clear();
-          if (incoming.longListedAt != null) entry.pair.longListedAt = incoming.longListedAt;
-          if (incoming.shortListedAt != null) entry.pair.shortListedAt = incoming.shortListedAt;
           const terminal = incoming.status !== 'pending';
           entry.history.set(hours, { value: rememberListings(mergeWindow(entry.history.get(hours)?.value, incoming), entry.pair), terminal, nextReadAt: now + (terminal ? HISTORY_REFRESH_MS : POLL_MS), receivedAt: now });
         }
@@ -358,13 +408,12 @@ export class PerpetualScannerDataCache {
         subscriber.pairs = new Map((JSON.parse(nextSelection) as ScannerDataPair[]).map(pair => [scannerDataPairKey(pair), pair]));
         for (const [key, pair] of subscriber.pairs) {
           const entry = this.entries.get(key), identity = pair.identity ?? '';
-          const current = entry && entry.identity === identity ? rememberListings(pair, entry.pair) : pair;
-          const firstListing = entry && ((entry.pair.longListedAt == null && current.longListedAt != null) || (entry.pair.shortListedAt == null && current.shortListedAt != null));
-          if (!entry || entry.identity !== identity || relisted(entry.pair, current)
-            || (firstListing && [...entry.history.values()].some(({ value }) => value && !scannerWindowMatches(value, true, current.longListedAt, current.shortListedAt)))) {
+          if (!entry || entry.identity !== identity) {
+            const current = { ...pair, longListedAt: this.link(pair.longKey, key), shortListedAt: this.link(pair.shortKey, key) };
             this.entries.set(key, { pair: current, identity, lastUsed: ++this.order, history: new Map(), deferred: false });
-          }
-          else { entry.pair = current; entry.lastUsed = ++this.order; }
+          } else entry.lastUsed = ++this.order;
+          this.observeListing(pair.longKey, pair.longListedAt);
+          this.observeListing(pair.shortKey, pair.shortListedAt);
         }
         this.prune(); this.rebuild(); this.pump();
       },

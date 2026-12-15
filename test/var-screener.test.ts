@@ -64,6 +64,7 @@ import {
 } from '../src/var-screener/external-funding.ts';
 import { fakeExternalRestFetch, fakeVarScreener } from './var-screener-fake.ts';
 import { createVarScreenerModule, varScreenerHttp, type VarScreenerViews } from '../src/service/var-screener.ts';
+import type { VarScreenerScreenView } from '../src/var-screener/view.ts';
 import { registerModuleHttp } from '../src/service/module-routes.ts';
 import { assertMasked, moduleReader } from './module-read-fixture.ts';
 import { parseServiceConfig } from '../src/service/config.ts';
@@ -1677,6 +1678,53 @@ test('Var 筛选服务端精准过滤：单标详查附三档原始买卖报价�
   assert.equal((await degraded.json() as { fundingStatsAvailable: boolean }).fundingStatsAvailable, false);
 });
 
+test('/screen 等待历史恢复后再取主视图，成功返回完整桶数，失败显示实际降级状态', async () => {
+  const dir = makeTempDir('tp-var-screen-warmup-');
+  const now = bucketFloor(T0);
+  try {
+    const writer = openVarFundingStore({ dir, now: () => now });
+    try {
+      writer.record([{
+        symbol: 'BTC', venue: 'binance', varAnn: 0.1, extAnn: 0.2,
+        varSpreadBaseBps: 1, varSpread1kBps: 2, varSpread100kBps: 3, extSpreadBps: 1, extTakerFeeBps: 5,
+      }], now);
+    } finally { writer.close(); }
+    for (const fail of [false, true]) {
+      const feed = createVarScreenerFeed({
+        dir, now: () => now, log: () => {},
+        fetchImpl: async () => new Response(JSON.stringify({ listings: [makeListing('BTC-PERP')] })),
+        connect: url => new FakeSocket(url), externalFundingFallback: false,
+      });
+      try {
+        const route = varScreenerHttp(() => ({
+          view: opts => feed.view(opts),
+          setWatch: symbols => feed.setWatch(symbols),
+          fundingStats: query => feed.fundingStats(query.window),
+        })).routes.find(r => r.path === '/api/var-screener/screen')!;
+        const pending = route.handle({
+          url: new URL('http://local/api/var-screener/screen'), method: 'GET', params: [],
+          access: 'read-token', signal: new AbortController().signal, readJson: async () => null, guardReply() {},
+        });
+        const before = feed.view({ touch: false }).fundingHistory!;
+        assert.equal(before.bucketCount, 0);
+        assert.equal(before.persisted, true);
+        if (fail) {
+          const ext = new DatabaseSync(join(dir, FUNDING_HISTORY_FILE));
+          try { ext.exec('DROP TABLE pair_funding_samples'); } finally { ext.close(); }
+        }
+        const reply = await pending;
+        assert.ok('body' in reply && reply.status === 200);
+        const screen = reply.body as VarScreenerScreenView;
+        assert.equal(screen.fundingStatsAvailable, true);
+        assert.deepEqual(screen.fundingHistory, feed.view({ touch: false }).fundingHistory);
+        assert.equal(screen.fundingHistory?.persisted, !fail);
+        if (fail) assert.match(screen.fundingHistory?.error ?? '', /恢复失败.*降级/);
+        else assert.equal(screen.fundingHistory?.bucketCount, 1);
+      } finally { feed.close(); }
+    }
+  } finally { removeTempDir(dir); }
+});
+
 test('VarScreenerHistory 缓存边界与 Quickselect：精确窗口滑出、时钟回拨、record 失效及多分布中位数等价', () => {
   const hist = new VarScreenerHistory();
   const base = T0;
@@ -1772,6 +1820,70 @@ test('VarScreenerHistory 缓存边界与 Quickselect：精确窗口滑出、时�
   const sAfterRecord = hist.statsOf('EDGE-PERP', base + HISTORY_WINDOW_MS);
   assert.equal(sAfterRecord.samples, 7);
   assert.equal(sAfterRecord.oiMedian24h, 400);
+});
+
+test('SQLite 异步过期清理让出事件循环，关闭中止，重启续清不丢同桶或时间边界', async () => {
+  const dir = makeTempDir('tp-var-prune-');
+  const first = bucketFloor(T0);
+  const second = first + FUNDING_HISTORY_STEP_MS;
+  const last = second + 4 * FUNDING_HISTORY_STEP_MS;
+  const keepFrom = last - FUNDING_HISTORY_RETENTION_MS;
+  const weekStart = last - 7 * 24 * 3_600_000;
+  const sample = {
+    symbol: 'BTC', venue: 'binance', varAnn: 0.1, extAnn: 0.2,
+    varSpreadBaseBps: 1, varSpread1kBps: 2, varSpread100kBps: 3, extSpreadBps: 1, extTakerFeeBps: 5,
+  };
+  const writer = openVarFundingStore({ dir });
+  try {
+    writer.record([sample], first - 6 * 24 * 3_600_000);
+  } finally { writer.close(); }
+  const db = new DatabaseSync(join(dir, FUNDING_HISTORY_FILE));
+  let active: ReturnType<typeof openVarFundingStore> | undefined;
+  try {
+    const add = db.prepare(`
+      INSERT INTO pair_funding_samples(symbol, venue, bucket_at, var_ann, ext_ann, diff_ann)
+      VALUES (?, 'binance', ?, 0.1, 0.2, 0.1)
+    `);
+    const old = first - FUNDING_HISTORY_RETENTION_MS - FUNDING_HISTORY_STEP_MS;
+    // 25 对同一过期桶，另外保留 8 天边界、7 天边界和一个将在下次清理过期的点。
+    db.exec('BEGIN');
+    for (let i = 0; i < 25; i++) add.run('OLD' + i, old);
+    for (const at of [second - FUNDING_HISTORY_RETENTION_MS, keepFrom, weekStart]) add.run('BTC', at);
+    db.exec('COMMIT');
+    const count = db.prepare('SELECT COUNT(*) AS n FROM pair_funding_samples WHERE bucket_at < ?');
+    const expired = () => Number(count.get(keepFrom)!.n);
+    const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+    const open = (now: number) => openVarFundingStore({ dir, now: () => now, asyncHydrate: true, hydrateChunkRows: 4 });
+    active = open(first);
+    assert.equal(active.record([sample], first), 1);
+    assert.equal(expired(), 26, '首写不在原调用栈清理积压数据');
+    await active.stats('7d', first);
+    assert.equal(expired(), 26, '等待中的统计先于积压清理返回');
+    await tick();
+    const left = expired();
+    assert.ok(left > 0 && left < 26, '后台分批清理，允许定时任务在批次间执行');
+    active.close();
+    await tick();
+    assert.equal(expired(), left, '关闭后停止删除');
+
+    active = open(second);
+    assert.equal(active.record([sample], first), 0, '重启不覆写清理期间已提交的桶');
+    assert.equal(active.record([sample], second), 1);
+    assert.equal(active.record([sample], last), 1, '清理尚在排队时推进一小时，采用最新截止时间');
+    assert.equal(active.record([sample], last), 0);
+    const stats = await active.stats('7d', last);
+    for (let i = 0; i < 30 && expired() > 0; i++) await tick();
+    assert.equal(expired(), 0);
+    assert.equal(db.prepare('SELECT MIN(bucket_at) AS earliest FROM pair_funding_samples').get()!.earliest, keepFrom);
+    const detail = active.history('BTC', 'binance', 168, last);
+    assert.deepEqual(detail.points.map(p => p.at), [weekStart, first - 6 * 24 * 3_600_000, first, second, last]);
+    assert.deepEqual(stats.pairs.map(p => [p.symbol, p.samples]), [['BTC', detail.points.length]]);
+    assert.equal(active.meta().bucketCount, detail.points.length);
+  } finally {
+    active?.close();
+    db.close();
+    removeTempDir(dir);
+  }
 });
 
 test('SQLite 历史资金费库异步分批恢复：统计与跨桶写入让出事件循环、L214 去重、预热、故障降级与关闭', async t => {

@@ -41,6 +41,18 @@ test('the exact shared cutoff excludes the left boundary and newer settlements o
   assert.equal(result.cumulative[0].netPercent, 0);
 });
 
+test('每日边界两侧的缺口依实际结算秒数归属，右界当笔算入当天', () => {
+  const hour = settlements(5);
+  for (const ms of [0, 20_000]) {
+    const lost = NOW - DAY + ms;
+    const long = leg({ records: hour.map(row => ({ ...row, time: row.time + ms })).filter(row => row.time <= NOW && row.time !== lost) });
+    const report = analyzeFundingStability(long, leg(), 3, NOW);
+    assert.equal(report.status, 'partial');
+    assert.equal(report.validDays, 2);
+    assert.deepEqual(report.daily.map(day => day.status), ms ? ['ready', 'ready', 'partial'] : ['ready', 'partial', 'ready']);
+  }
+});
+
 test('direction reversal negates daily and cumulative carry while recomputing downside risk', () => {
   const long = dailyLeg([0, 0, 0]), short = dailyLeg([0.02, -0.03, 0.015]);
   const forward = analyzeFundingStability(long, short, 3, NOW), reverse = analyzeFundingStability(short, long, 3, NOW);

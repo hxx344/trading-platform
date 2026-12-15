@@ -195,6 +195,32 @@ test('a new listing reported during a rebuild never retains old unscanned blocks
   assert.equal(disk.get(ids[key]).listedAt, NOW - 800 * HOUR);
 });
 
+test('a missing quote listing lets the service replace a prior selection and resume full price polling', async t => {
+  const key = pair.longKey, first = NOW - 1000 * HOUR, next = NOW - 800 * HOUR;
+  const source = report(), ids = identitiesOf(source), disk = new Map();
+  source.legs[key].listedAt = first;
+  const f = fixture(t, async (_pair, _days, _signal, known) => compact(source, known), browserCache(disk));
+  f.feed.setSelection({ ...pair, longListedAt: first }, 30, ids); f.feed.setActive(true); await turn();
+  f.feed.setSelection(pair, 30, ids);
+  assert.equal(f.last().legs[key].listedAt, first, 'omission alone retains the prior closes');
+  assert.equal(f.calls.length, 1);
+  // The server restores the new listing before the quote stream. The old
+  // manifest has an identical day, so a second read must fetch its full rows.
+  source.legs[key].listedAt = next;
+  await f.tick(60_000);
+  assert.deepEqual(chartRows(f.last(), key), []);
+  assert.equal(disk.has(ids[key]), false);
+  await f.tick(3000);
+  assert.equal(f.calls[2][3][ids[key]], undefined);
+  assert.equal(f.last().legs[key].status, 'ready');
+  assert.deepEqual(chartRows(f.last(), key), source.legs[key].points);
+  assert.equal(disk.get(ids[key]).listedAt, next);
+  await f.tick(3000);
+  assert.equal(f.calls.length, 3, 'no pending loop');
+  f.feed.setSelection({ ...pair, longListedAt: next }, 7, ids);
+  assert.equal(f.calls.length, 3, 'quote confirmation reuses the new baseline');
+});
+
 test('a rebuilding server reuses older unscanned days; scanned empty periods, revisions and rolled-out closes stay authoritative', async t => {
   const day = 24 * HOUR, first = NOW - 30 * day + HOUR, old = NOW - 20 * day, later = NOW - 10 * day;
   const rows = (...times) => times.map(time => ({ time, close: 100 }));

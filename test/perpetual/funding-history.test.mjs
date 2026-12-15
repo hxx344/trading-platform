@@ -295,6 +295,58 @@ test('旧八小时结算改按小时结算后不补空闲小时，较短窗口�
   assert.equal(broken.shortCount, 23);
 });
 
+test('额外结算不抵消漏掉的常规结算，修复按八小时锚点取回且保留额外记录', async t => {
+  const hole = NOW - 16 * HOUR, extra = hole - 4 * HOUR, calls = [];
+  const quotes = ['binance', 'bybit'].map(id => quote(id, 'BTCUSDT', { fundingIntervalHours: 8, nextFundingAt: NOW + 8 * HOUR }));
+  let absent = true;
+  const f = fixture(t, { quotes, reader: (market, range) => {
+    calls.push({ exchange: market.exchange, ...range });
+    return within(range).filter(({ time }) => market.exchange === 'binance' && time === extra
+      || ((time - NOW) % (8 * HOUR) === 0 && !(absent && market.exchange === 'binance' && time === hole)));
+  } });
+  f.read(); for (let i = 0; i < 8; i++) await f.service.collect();
+  const day = () => fundingWindowTotal(...Object.values(f.read().legs), 24, NOW + HOUR);
+  assert.equal(day().longCount, 3);
+  assert.equal(day().status, 'partial'); assert.equal(day().netPercent, null);
+  calls.length = 0; absent = false; f.advance(HOUR); await f.service.collect();
+  assert.deepEqual(calls, [{ exchange: 'binance', from: hole, to: hole + 8 * HOUR - 1 }]);
+  assert.equal(day().status, 'ready'); assert.equal(day().longCount, 4);
+  near(day().netPercent, -0.01);
+});
+
+test('周期切换初期按最新公布时刻确认新段，保留旧周期且只回补新段真正缺失的一笔', async t => {
+  const quotes = [quote('binance', 'BTCUSDT', { fundingIntervalHours: 8, nextFundingAt: NOW + 8 * HOUR }),
+    quote('bybit', 'BTCUSDT', { fundingIntervalHours: 1, nextFundingAt: NOW + HOUR })];
+  const calls = [], hole = NOW - 2 * HOUR;
+  let absent = true;
+  const f = fixture(t, { quotes, reader: (market, range) => {
+    calls.push({ exchange: market.exchange, ...range });
+    return within(range).filter(({ time }) => market.exchange === 'binance'
+      ? time <= NOW - 16 * HOUR || (time - NOW) % (8 * HOUR) === 0
+      : (time - NOW) % (8 * HOUR) === 0 || (time >= NOW - 4 * HOUR && !(absent && time === hole)));
+  } });
+  f.read(); for (let i = 0; i < 8; i++) await f.service.collect();
+  const [long, short] = Object.values(f.read().legs);
+  assert.equal(fundingWindowTotal(long, long, 24, NOW).status, 'ready');
+  assert.equal(fundingWindowTotal(long, short, 24, NOW).status, 'partial');
+  calls.length = 0; absent = false; f.advance(HOUR); await f.service.collect();
+  assert.deepEqual(calls, [{ exchange: 'bybit', from: hole, to: hole + HOUR - 1 }]);
+  assert.equal(fundingWindowTotal(...Object.values(f.read().legs), 24, NOW + HOUR).status, 'ready');
+});
+
+test('24 小时边界沿用每小时第 30 秒的结算偏移，不把缺口提前归入前一天', () => {
+  const hole = NOW - 24 * HOUR + 30_000;
+  const missing = leg({ records: settlements(95).map(row => ({ ...row, time: row.time - HOUR + 30_000 })).filter(row => row.time !== hole) });
+  for (const delta of [10_000, 30_000]) {
+    missing.coverage.to = NOW + delta;
+    if (delta === 30_000) missing.records.unshift({ time: NOW + delta, rate: 0 });
+    const other = leg({ coverage: missing.coverage });
+    const total = fundingWindowTotal(missing, other, 24, NOW + delta);
+    assert.equal(total.longCount, delta === 10_000 ? 23 : 24);
+    assert.equal(total.status, delta === 10_000 ? 'partial' : 'ready');
+  }
+});
+
 test('超过四天的连续缺口即便首批空读也继续轮转，且不误伤空段外的短窗口', async t => {
   const start = NOW - 12 * 24 * HOUR, end = NOW - 6 * 24 * HOUR, ranges = [];
   const f = fixture(t, { reader: (market, range) => {
@@ -335,6 +387,10 @@ test('同名资金费换代隔离热缓存和重启恢复，缺字段与无效�
   assert.equal(disk.get(key).value.coverage, null);
   await restored.service.collect(); await turn();
   assert.deepEqual(restored.read().legs[key].records, within({ from: next, to: NOW }));
+  restored.markets.set(key, quote('binance'));
+  restored.quotes[0].listedAt = first;
+  assert.equal(restored.read().legs[key].listedAt, next, '旧报价不能在目录缺字段时恢复上一代');
+  assert.equal(restored.read().legs[key].records.length, 4);
   await restored.service.stop();
   const again = fixture(t, { service: { store } });
   again.markets.set(key, { ...again.quotes[0], listedAt: NOW - 2 * HOUR });

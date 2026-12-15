@@ -99,17 +99,19 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
   function planSettlements(entry, tailChecked) {
     const value = entry.value, { from, to } = value.coverage;
     const schedule = settlementSchedule(value.records, entry.market.fundingIntervalHours, entry.market.nextFundingAt);
+    value.schedule = schedule;
     entry.gap = entry.late = null;
     value.backfillComplete = from <= Math.max(value.listedAt ?? 0, to - PERPETUAL_FUNDING_LOOKBACK_MS);
     if (value.backfillComplete) {
-      const gaps = settlementGaps(value.records);
+      const gaps = settlementGaps(value.records, schedule);
       const cursor = timestamp(entry.gapCursor) ? entry.gapCursor : 0;
       const gap = gaps.find(item => item.to > cursor) ?? gaps[0];
       if (gap) {
         // Rotate through long holes too, even when a repair returns an empty page.
-        const start = cursor < gap.from || cursor >= gap.to ? gap.from
+        const first = cursor < gap.from || cursor >= gap.to ? gap.from
           : gap.from + (Math.floor((cursor - gap.from) / gap.interval) + 1) * gap.interval;
-        entry.gap = { from: start, to: Math.min(gap.to + gap.interval - 1, start + CHUNK_MS - 1, to) };
+        const start = Math.floor(first / 60_000) * 60_000;
+        entry.gap = { from: start, to: Math.min(Math.floor(gap.to / 60_000) * 60_000 + gap.interval - 1, start + CHUNK_MS - 1, to) };
       }
     }
     const last = value.records.at(-1);
@@ -233,7 +235,9 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
         for (const quote of [long, short]) {
           const catalog = getMarket(quote.exchange, quote.symbol);
           if (catalog && (catalog.exchange !== quote.exchange || catalog.symbol !== quote.symbol || catalog.base !== quote.base || catalog.quoteCurrency !== quote.quoteCurrency || catalog.comparable === false)) throw invalid();
-          requested.set(keyOf(quote), { ...quote, ...catalog });
+          // A delayed quote must not resurrect its old listing when a newer
+          // discovery round momentarily omits this optional field.
+          requested.set(keyOf(quote), catalog ? { ...quote, ...catalog, listedAt: catalog.listedAt } : quote);
         }
       }
       const now = clock(), legs = Object.create(null);

@@ -294,7 +294,7 @@ test('周一、节后及夏令时均按美东前一自然日 20:00，特殊窗�
 
 test('资本利得上下限仅作情景，币安金额、标的和豁免分别校验，观察事件不能开仓', () => {
   const events = buildSeedEvents();
-  const e = events.find(e => e.leg2.symbol === 'EWYUSDT')!;
+  const e = events.find(e => e.path === 'C' && e.leg2.symbol === 'EWYUSDT')!;
   const t = e.cutoffUtcMs - 7_200_000;
   const options = { nowMs: t, notionalLeg1Usd: 1000, binanceTakerFeeBp: 4, hlTakerFeeBp: 4.5, maxQuoteAgeMs: 1000, exitHoldMinutes: 10 };
   const q = {

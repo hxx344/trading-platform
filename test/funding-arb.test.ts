@@ -1206,3 +1206,97 @@ test('onWake 唤醒 feed.loop() 迅速响应翻页，同步读取仍不发起网
   assert.ok(batches.length >= 2, '唤醒后应立即执行次轮 poll');
   assert.equal(batches[1][0], 'W0', '唤醒后的 poll 应优先调度当前屏标的');
 });
+
+test('跨周期已结算稳定度在左移对齐区间命中未修复缺口时返回空并回退，补齐后恢复高稳定', async t => {
+  const from4d = START - 4 * 24 * HOUR;
+  const bybitRecs: { time: number; rate: number }[] = [];
+  for (let t0 = START - 6 * HOUR; t0 >= from4d; t0 -= 8 * HOUR) bybitRecs.unshift({ time: t0, rate: 0.00005 });
+  const makeBinance = (withGap: boolean): PerpetualFundingLeg => {
+    const recs: { time: number; rate: number }[] = [];
+    for (let t0 = from4d; t0 <= START; t0 += HOUR) {
+      if (withGap && (t0 === START - 27 * HOUR || t0 === START - 26 * HOUR || t0 === START - 25 * HOUR)) continue;
+      recs.push({ time: t0, rate: 0.00005 });
+    }
+    return {
+      key: 'binance:CAPUSDT', exchange: 'binance', symbol: 'CAPUSDT', identity: 'binance:CAPUSDT',
+      status: 'ready', fetchedAt: START, coverage: { from: from4d, to: START },
+      records: recs, schedule: { anchor: START, interval: HOUR }, error: '', freshUntil: START + HOUR,
+    };
+  };
+  const bybitLeg: PerpetualFundingLeg = {
+    key: 'bybit:CAPUSDT', exchange: 'bybit', symbol: 'CAPUSDT', identity: 'bybit:CAPUSDT',
+    status: 'ready', fetchedAt: START, coverage: { from: from4d, to: START },
+    records: bybitRecs, schedule: { anchor: START - 6 * HOUR, interval: 8 * HOUR }, error: '', freshUntil: START + HOUR,
+  };
+  const gapped = pairFeed(() => [bybitLeg, makeBinance(true)]);
+  t.after(() => gapped.feed.close());
+  await gapped.feed.sampleOnce();
+  const gappedRow = gapped.feed.stateView({ window: '24h' }).rows[0];
+  assert.equal(gappedRow.historySource, 'settled', '(START-24h, START] 内无缺口，已结算均值仍有效');
+  assert.notEqual(gappedRow.stability?.source, 'settled', '左移对齐区间 [START-30h, START-6h] 命中缺口时不得返回稀释的已结算稳定度');
+  assert.equal(gappedRow.stability?.grade, 'insufficient');
+
+  const complete = pairFeed(() => [bybitLeg, makeBinance(false)]);
+  t.after(() => complete.feed.close());
+  await complete.feed.sampleOnce();
+  const completeRow = complete.feed.stateView({ window: '24h' }).rows[0];
+  assert.equal(completeRow.stability?.source, 'settled');
+  assert.equal(completeRow.stability?.grade, 'high');
+});
+
+test('多对批量 400 触发隔离时保留同批健康组合的新鲜已结算缓存，不闪回回补中', async t => {
+  let ts = START;
+  let includeBad = false;
+  const batches: string[][] = [];
+  const capBybit = (): PerpetualFundingLeg => ({
+    ...fundingLeg('bybit', START, 8, 0.0001, 'CAPUSDT'),
+    nextRefreshAt: START + 5_000,
+    freshUntil: START + 10 * 60_000,
+  });
+  const capBinance = (): PerpetualFundingLeg => ({
+    ...fundingLeg('binance', START, 8, 0.0004, 'CAPUSDT'),
+    nextRefreshAt: START + 5_000,
+    freshUntil: START + 10 * 60_000,
+  });
+  const feed = createFundingArbFeed({
+    now: () => ts, asyncHydrate: false, enableExternalFallback: false,
+    perpetual: () => ({
+      running: () => true,
+      liveQuotes: () => (includeBad ? ['CAP', 'BAD'] : ['CAP']).flatMap(base => [
+        makeQuote({ exchange: 'bybit', base, symbol: base + 'USDT', fundingRate: 0.0001, fundingAt: ts - 1_000 }),
+        makeQuote({ exchange: 'binance', base, symbol: base + 'USDT', fundingRate: 0.0004, fundingAt: ts - 1_000 }),
+      ]),
+      async fundingHistory(input) {
+        const { pairs } = input as { pairs: { base: string }[] };
+        batches.push(pairs.map(p => p.base));
+        if (pairs.some(p => p.base === 'BAD')) throw Object.assign(Error('invalid pair'), { status: 400 });
+        const a = capBybit(), b = capBinance();
+        return { schemaVersion: 1, generatedAt: ts, legs: { [a.key]: a, [b.key]: b } };
+      },
+    }),
+  });
+  t.after(() => feed.close());
+
+  await feed.sampleOnce();
+  assert.equal(feed.stateView({ search: 'CAP' }).rows[0].settledStatus, 'ready');
+  assert.equal(feed.stateView({ search: 'CAP' }).rows[0].stability?.source, 'settled');
+
+  // CAP 到达常规刷新时刻但仍在 freshUntil 内，与新出现的 BAD 同批触发 400
+  includeBad = true;
+  ts += 5_000;
+  await feed.sampleOnce();
+  assert.equal(batches.length, 2);
+  assert.equal(batches[1].length, 2);
+  const capDuringIsolation = feed.stateView({ search: 'CAP' }).rows[0];
+  assert.equal(capDuringIsolation.settledStatus, 'ready', '同批 400 进入隔离时不得清空健康组合的新鲜缓存');
+  assert.equal(capDuringIsolation.historySource, 'settled');
+  assert.equal(capDuringIsolation.stability?.source, 'settled');
+
+  // 后续逐对隔离完成：BAD 标为 error，CAP 持续可用
+  for (let i = 0; i < 2; i++) {
+    ts += 5_000;
+    await feed.sampleOnce();
+  }
+  assert.equal(feed.stateView({ search: 'BAD' }).rows[0].settledStatus, 'error');
+  assert.equal(feed.stateView({ search: 'CAP' }).rows[0].settledStatus, 'ready');
+});

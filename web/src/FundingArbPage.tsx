@@ -105,7 +105,8 @@ function historySourceLabel(row: FundingArbOpportunityRow): string {
 }
 
 function stabilitySourceText(row: FundingArbOpportunityRow): string {
-  if (row.stability?.source === 'settled') {
+  if (!row.stability?.sufficient) return '';
+  if (row.stability.source === 'settled') {
     const step = row.stability.stepHours;
     return step != null ? `已结算 ${step}h` : '已结算';
   }
@@ -388,7 +389,7 @@ function WatchlistCard({
         <div className="funding-arb-watch-metric">
           <span>净年化历史均值（{historyWindow}）</span>
           <strong>{opp ? `${fmtAnnPct(opp.historyMeanAnn)} · ${historySourceLabel(opp)}` : '—'}</strong>
-          {opp ? <span>{stabilitySourceText(opp)} · {stabilityLabel(opp)}</span> : null}
+          {opp ? <span>{opp.stability?.sufficient ? `${stabilitySourceText(opp)} · ` : ''}{stabilityLabel(opp)}</span> : null}
         </div>
         <div className="funding-arb-watch-metric">
           <span>实时开 / 平盘口价差</span>
@@ -727,7 +728,7 @@ function FundingArbDetailViewPanel({
                   <span className="funding-arb-kpi-sub">截至 {fmtDateTime(pair.historyAsOf)}</span>
                 ) : null}
                 <span className="funding-arb-kpi-sub">
-                  {stabilitySourceText(pair)}{' '}
+                  {pair.stability?.sufficient ? `${stabilitySourceText(pair)} ` : null}
                   <span className={`funding-arb-badge ${stabilityGradeTone(pair.stability?.grade)}`}>
                     {stabilityLabel(pair)}
                   </span>

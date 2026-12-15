@@ -2,7 +2,8 @@
 import { anySignal } from '../any-signal.mjs';
 import { untilAborted } from '../until-aborted.ts';
 import {
-  fundingFreshUntil, fundingTotalIsFresh, fundingWindowTotal, PERPETUAL_FUNDING_REFRESH_MS,
+  fundingFreshUntil, fundingTotalIsFresh, fundingWindowTotal, hasSettlementGap,
+  PERPETUAL_FUNDING_REFRESH_MS, settlementGaps,
   type FundingWindowTotal, type PerpetualFundingLeg,
 } from '../vendor/perpetual-funding-history.ts';
 import { listingChanged } from '../vendor/perpetual-price-history.ts';
@@ -161,6 +162,15 @@ function integrateLegBuckets(
   return out;
 }
 
+function lastTimeAtOrBefore(records: readonly { time: number }[], t: number): number {
+  let best = records[0]!.time;
+  for (const r of records) {
+    if (r.time <= t) best = r.time;
+    else break;
+  }
+  return best;
+}
+
 /**
  * 跨结算周期已结算稳定度：严格截止于共同 end（零未来泄露），按分段常速应计积分到统一公共桶
  * deltaMs = max(1h, maxSnappedDt)，再复用 computePairStabilityFromArrays 计算分档与翻转。
@@ -189,6 +199,14 @@ function computeSettledPairStability(
   const count = Math.floor((tEnd - tAvail) / deltaMs);
   if (count <= 0) return null;
   const tStart = tEnd - count * deltaMs;
+
+  // 若 tEnd 早于 end 导致对齐区间向左平移，需复核实际被积分覆盖的整段区间是否存在未修复缺口。
+  const longLeft = lastTimeAtOrBefore(longRecs, tStart);
+  const shortLeft = lastTimeAtOrBefore(shortRecs, tStart);
+  if (hasSettlementGap(settlementGaps(a.records, a.schedule), longLeft, tEnd)
+    || hasSettlementGap(settlementGaps(b.records, b.schedule), shortLeft, tEnd)) {
+    return null;
+  }
 
   const longAnns = integrateLegBuckets(longRecs, tStart, deltaMs, count);
   if (!longAnns) return null;
@@ -551,7 +569,11 @@ export function createSettledHistory(
     const life = anySignal([stop, signal], 2_000);
     const report = await untilAborted(perp.fundingHistory!({ pairs }), life).catch(error => {
       if (!signal?.aborted) {
-        for (const entry of requested) if (entry.serial === id) entry.data = undefined;
+        // 多对整批 400 进入逐对隔离时保留未过期的既有健康缓存，避免同批正常组合闪回 pending。
+        const isBatch400 = (error as { status?: number })?.status === 400 && batch.length > 1;
+        if (!isBatch400) {
+          for (const entry of requested) if (entry.serial === id) entry.data = undefined;
+        }
       }
       throw error;
     });

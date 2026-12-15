@@ -112,6 +112,15 @@ export class ReadTokenError extends Error {
 }
 
 export type ReadTokenCheck = { ok: true; id: string; name: string; scopes: ReadScope[] } | { ok: false; reason: 'none' | 'invalid' | 'expired' };
+export type ReplyRedactor = (body: unknown) => { value: unknown; commit: () => void };
+
+function rememberAlias(table: Map<string, string>, alias: string, original: string): boolean {
+  if (table.get(alias) === original) return false;
+  table.delete(alias);
+  table.set(alias, original);
+  while (table.size > MAX_ALIASES) table.delete(table.keys().next().value!);
+  return true;
+}
 
 export interface ReadTokens {
   view(): ReadTokenView;
@@ -132,6 +141,8 @@ export interface ReadTokens {
   record(id: string): void;
   /** The masking of token answers (one key for all tokens); null without a token. */
   redactor(): Redactor | null;
+  /** Stage one reply's aliases until its masked JSON passes the HTTP size limit. */
+  replyRedactor(id: string, path: string): ReplyRedactor | null;
   /** The original behind an alias handed out to any token. */
   lookup(alias: string): string | null;
   /**
@@ -193,12 +204,9 @@ export function createReadTokens({ dir, now = Date.now, log = line => process.st
   const touch = () => { dirty = true; if (now() - flushedAt >= FLUSH_MS) flush(); };
   const makeRedactor = () => {
     if (!stored) return null;
-    return createRedactor(Buffer.from(stored.redactKey, 'base64url'), (alias, original) => {
-      if (aliases.get(alias) === original) return;
-      aliases.delete(alias);
-      aliases.set(alias, original);
-      while (aliases.size > MAX_ALIASES) aliases.delete(aliases.keys().next().value!);
-      touch();
+    const key = stored.redactKey;
+    return createRedactor(Buffer.from(key, 'base64url'), (alias, original) => {
+      if (stored?.redactKey === key && rememberAlias(aliases, alias, original)) touch();
     });
   };
   redact = makeRedactor();
@@ -306,6 +314,24 @@ export function createReadTokens({ dir, now = Date.now, log = line => process.st
       touch();
     },
     redactor: () => redact,
+    replyRedactor(id, path) {
+      if (!stored || !find(id)) return null;
+      const key = stored.redactKey;
+      return body => {
+        // A rejected history can contain more references than the entire shared lookup table.
+        const pending = new Map<string, string>();
+        const mask = createRedactor(Buffer.from(key, 'base64url'), (alias, original) => rememberAlias(pending, alias, original));
+        return {
+          value: mask(body, path),
+          commit() {
+            if (stored?.redactKey !== key || !find(id)) return;
+            let changed = false;
+            for (const [alias, original] of pending) if (rememberAlias(aliases, alias, original)) changed = true;
+            if (changed) touch();
+          },
+        };
+      };
+    },
     lookup: alias => { vanished(); return aliases.get(alias.trim()) ?? null; },
     dueReminders(send) {
       vanished();

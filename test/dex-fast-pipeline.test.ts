@@ -352,6 +352,15 @@ test('history-worker.ts：并发历史各守时间窗口，样本、统计与独
     ...samples,
     makeSample(key, T0 + 50, 102, 100),
   ]);
+  const closedAt = T0 + 25 - 86_400_000;
+  store.saveLive({
+    id: 'arb-24h', symbol: key, state: 'closed', step: 'settle', direction: 'a_rich', ratio: 1,
+    openedAt: closedAt - 60_000, updatedAt: closedAt, closedAt, closeReason: 'revert', singleLeg: false,
+    a: { venue: 'rh', symbol: 'BTC', side: 'sell', qty: 1, entryQuote: 101, exitQty: 1, exitQuote: 100, feesUsd: 0, estimated: false },
+    b: { venue: 'lighter', symbol: 'BTC', side: 'buy', qty: 1, entryQuote: 100, exitQty: 1, exitQuote: 100, feesUsd: 0, estimated: false },
+    plan: { qty: 1, limit: 101 }, pending: null, tries: 1, retryAt: 0, netUsd: 1, note: '',
+    strategy: { notionalUsd: 100, entrySpread: 100, entryBaseline: 0, entryRegime: 'all', aFeeBps: 0, bFeeBps: 0, estimated: false, arb: true },
+  });
 
   const market = { symbol: 'BTC', market_id: 1, market_type: 'perp', status: 'active', size_decimals: 4, price_decimals: 2, min_base_amount: '0.001', min_quote_amount: '10', taker_fee: '0', mark_price: '100' };
   const fakeSock = (): SocketLike => ({ readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} });
@@ -415,6 +424,13 @@ test('history-worker.ts：并发历史各守时间窗口，样本、统计与独
     const expected = await reference.views.arbHistory(key, 1);
     assert.deepEqual(after.points, expected.points);
     assert.deepEqual(after.summary, expected.summary);
+    assert.equal(after.telemetryTrades24h, 1);
+    clock++;
+    for (const [reader, previous] of [[engine, after], [reference, expected]] as const) {
+      const next = await reader.views.arbHistory(key, 1);
+      assert.strictEqual(next.points, previous.points, '未跨行情边界，继续复用回放');
+      assert.equal(next.telemetryTrades24h, 0, '刚离开 24 小时窗口的平仓不再计入');
+    }
 
     await assert.rejects(() => engine.views.symbolAsync('unknown:NOPE|rh:NOPE', '12'), (err: unknown) => err instanceof VarLighterError && err.code === 'unknown_symbol');
   } finally {

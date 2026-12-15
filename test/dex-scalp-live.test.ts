@@ -693,12 +693,15 @@ test('剥头皮对账：异常快照重复、无效和断源均不确认，新�
     pairs: { [SNDK_BIN.pairKey]: { enabled: true, presetId: preset.id, ...preset.params } },
   }, k => state.candidates.get(k));
   state.book.set('io:SNDK', 1);
-  for (const at of [T0 + 20_000, T0 + 20_000, NaN, T0 + 250_000, null, T0 + 20_000]) {
+  for (const [at, usable] of [
+    [T0 + 20_000, true], [T0 + 20_000, true], [NaN, false], [T0 + 250_000, false], [null, false], [T0 + 20_000, false],
+  ] as const) {
     state.accountAt = at;
     state.clock += 60_000;
     trader.tick();
     await trader.idle();
     assert.equal(trader.view().halt, null);
+    assert.equal(trader.pairBlocker(SNDK_BIN)?.reason, usable ? undefined : 'Entropy 剥头皮账户读数不够新');
   }
   state.clock += 60_000;
   state.accountAt = state.clock;

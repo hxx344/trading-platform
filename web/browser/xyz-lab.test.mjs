@@ -694,6 +694,18 @@ for (const size of [viewport, mobile]) test('研究室 r23 指标、落盘健康
   assert.equal(await historyFlags.count(), 0);
   assert.doesNotMatch(await shadowRegion.innerText(), /上次未实现|历史|过期/);
 
+  // 盘口仍新鲜时刷新失败，保留原值并标记为历史，重新读到完整摘要后恢复。
+  const unavailable = route => json(route, { message: '替身摘要暂不可用' }, 503);
+  await page.route('**/api/xyz-lab', unavailable);
+  await refresh.click();
+  await nvdaRow.getByText(/上次快照/).waitFor();
+  assert.equal(await historyFlags.count(), 2);
+  assert.match(await nvdaRow.innerText(), /7\.15（历史）/);
+  await page.unroute('**/api/xyz-lab', unavailable);
+  await refresh.click();
+  await nvdaRow.getByText(/正常/).waitFor();
+  assert.equal(await historyFlags.count(), 0);
+
   // 6d) shadow.at 新鲜但全部 symbols[].sourceAt === null 且启动超 45 秒
   view = {
     ...freshBase,

@@ -754,14 +754,19 @@ test('XYZ–IO 研究校验按安全字段与原因分别节流，日志写入�
   await invalid({ at: clock + 10_000 });
   clock++;
   await invalid({ at: clock + 10_000 });
-  assert.equal(logs.length, 4);
+  const trial = { ...research.trial!, at: clock + 10_000 };
+  await invalid({ at: clock, trial });
+  clock++;
+  await invalid({ at: clock, trial });
+  assert.equal(logs.length, 5);
   assert.match(logs[0], /research\.completed: 有效轮次/);
   assert.match(logs[1], /research\.rows: 未知的采集版本/);
   assert.match(logs[2], /research\.rows: 研究窗口与已核实的记录冲突/);
   assert.match(logs[3], /research\.at: 回传时间/);
+  assert.match(logs[4], /research\.trial\.at: 测时记录时间/);
   clock = now + 300_000;
   await invalid({ completed: 999 });
-  assert.equal(logs[4], logs[0]);
+  assert.equal(logs[5], logs[0]);
 });
 
 test('XYZ–IO 日志最多保留 64 个原因，重新记录的键移到末尾（#209）', async () => {

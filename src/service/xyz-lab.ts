@@ -340,11 +340,15 @@ function displayText(value: unknown, max: number): string | null {
   return value;
 }
 
+// 原因用于节流，不把随轮询变化的时间上限带入键中。
+function researchTime(value: unknown, max: number, field: 'at' | 'trial.at'): number {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= max) return value;
+  throw new DiagnosticValidationError(field, field === 'at' ? '回传时间无效或晚于当前时间' : '测时记录时间无效或晚于回传时间');
+}
+
 function readResearch(value: unknown, now: number, iteration: LabIteration | null): LabResearch {
   const row = exactSecretKeys(value, ['schema', 'at', 'generation', 'completed', 'limit', 'phase', 'focus', 'rows', 'trial']);
-  // 原因用于节流，不能把每次轮询都变化的当前时刻带入键中。
-  const at = row.at;
-  if (typeof at !== 'number' || !Number.isSafeInteger(at) || at < 1 || at > now) throw new DiagnosticValidationError('at', '回传时间无效或晚于当前时间');
+  const at = researchTime(row.at, now, 'at');
   const generation = integer(row.generation, 1, 999_999, '任次'), limit = integer(row.limit, 1, 1000, '任期');
   const completed = checkField('completed', () => integer(row.completed, 0, limit, '有效轮次')), total = (generation - 1) * limit + completed;
   const phase = oneOf(row.phase, ['idle', 'running', 'handover'], '指挥阶段'), focus = displayText(row.focus, 48);
@@ -369,7 +373,7 @@ function readResearch(value: unknown, now: number, iteration: LabIteration | nul
   let trial: LabResearch['trial'] = null;
   if (row.trial !== null) {
     const t = exactSecretKeys(row.trial, ['at', 'state']);
-    trial = { at: integer(t.at, 1, at, '测时记录时间'), state: oneOf(t.state, TRIAL_STATES, '测时状态') };
+    trial = { at: researchTime(t.at, at, 'trial.at'), state: oneOf(t.state, TRIAL_STATES, '测时状态') };
   }
   return { schema: 1, at, generation, completed, limit, phase, focus, rows, trial };
 }

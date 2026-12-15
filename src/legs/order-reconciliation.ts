@@ -33,6 +33,7 @@ export function createOrderEvidenceReader({ callVenue, connectorFor, chaseConnec
     try {
       const value = await callVenue('read', signal => connectorFor(op.venue).query(binding, request, {
         signal, remoteId: op.remoteId, positionMode: leg.positionMode,
+        ...(op.venue === 'gate' ? { expectedGateSpec: leg.instrument } : {}),
         ...(op.varOrderIdentity ? { varOrderIdentity: op.varOrderIdentity, varPersistedFill: { filledQuantity: op.filledQuantity, averagePrice: op.averagePrice } } : {}),
         ...(op.varDisputedFill !== undefined ? { varDisputedFill: op.varDisputedFill } : {}),
         ...(varCreateWindow ? { varCreateWindow } : {}),

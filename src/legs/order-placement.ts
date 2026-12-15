@@ -86,6 +86,7 @@ export function placePrepared(
   }
   return call(signal => connectorFor(leg.venue).place(binding, request, {
     signal, beforeSend, ackOnly: true, positionMode: leg.positionMode,
+    ...(leg.venue === 'gate' ? { expectedGateSpec: leg.instrument } : {}),
     ...(leg.instrument.assetClass ? { expectedAssetClass: leg.instrument.assetClass } : {}),
   }));
 }

@@ -196,6 +196,8 @@ export interface SendOptions extends CallOptions {
   beforeSend: () => void;
 }
 export interface PlaceOptions extends SendOptions {
+  /** One Gate contract is one base-quantity step, including in historical orders. */
+  expectedGateSpec?: Pick<Instrument, 'quantityStep' | 'tickSize'>;
   positionMode?: 'one-way' | 'hedge';
   /** Return an asynchronous create's receipt before its first status query, so the executor can save the venue ID. */
   ackOnly?: boolean;
@@ -203,6 +205,8 @@ export interface PlaceOptions extends SendOptions {
   expectedAssetClass?: 'crypto' | 'equity' | 'commodity';
 }
 export interface OrderLookupOptions extends CallOptions {
+  /** Use the original Gate conversion even if the catalog has changed or delisted the symbol. */
+  expectedGateSpec?: Pick<Instrument, 'quantityStep' | 'tickSize'>;
   /** Use the mode that the original order was prepared for, including after a takeover. */
   positionMode?: 'one-way' | 'hedge';
   /** A known venue ID is the lookup/cancel target. The returned order must still match the original client ID. */
@@ -232,7 +236,7 @@ export interface VenueConnector {
   available?(): boolean;
   /** Called inside a fenced job acceptance. Must not write to the executor. */
   matchesBinding?(binding: AccountBinding): boolean;
-  instrument(symbol: string, options: CallOptions): Promise<Instrument>;
+  instrument(symbol: string, options: CallOptions & { refresh?: boolean }): Promise<Instrument>;
   quote(symbol: string, options: QuoteOptions): Promise<Quote>;
   /** Rechecked before a price-dependent send, including after signing or a venue clock retry. */
   quoteCurrent?(quote: Quote): boolean;

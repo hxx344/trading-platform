@@ -390,19 +390,23 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
     signal: AbortSignal,
     kind: 'read-failed' | 'uncertain',
     remoteId?: string | null,
+    original?: OrderLookupOptions['expectedGateSpec'],
   ): Promise<OrderReport | null> {
     let encodedText: string;
     try { encodedText = encodeGateClientOrderId(request.clientOrderId); }
     catch { throw new VenueError('read-failed', 'Gate 查单：客户订单号无效'); }
-    if (!gateSymbolOf(request.symbol)) throw new VenueError('read-failed', 'Gate 查单：合约无效');
+    const resolved = gateSymbolOf(request.symbol);
+    if (!resolved) throw new VenueError('read-failed', 'Gate 查单：合约无效');
     const byId = remoteId != null && /^\d{1,30}$/.test(remoteId);
     const lookupKey = byId ? remoteId! : encodedText;
     try {
-      const spec = await market.spec(request.symbol, signal);
+      // Both generations stored request.quantity in base units and quantityStep
+      // as the original multiplier. A replacement catalog must not reprice fills.
+      const spec = original ?? await market.spec(request.symbol, signal);
       const data = await read(key, `${GATE_FUTURES_PREFIX}/orders/${encodeURIComponent(lookupKey)}`, '', signal, true);
       if (data === NOT_FOUND) return null;
       const row = record(data, '委托详情');
-      if (row.contract !== spec.venueSymbol) throw new ShapeError('委托合约与请求不一致');
+      if (row.contract !== resolved.venueSymbol) throw new ShapeError('委托合约与请求不一致');
       const id = checkedOrderId(row.id, byId ? remoteId : null);
       checkOrderOwner(id, row.text, byId ? remoteId : null, encodedText, kind, GATE_TEXT_PATTERN);
       if (row.text !== encodedText) throw new ShapeError('委托的客户订单号与请求不一致');
@@ -412,7 +416,7 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
       const orderSide: 'buy' | 'sell' = sizeContracts > 0n ? 'buy' : 'sell';
       if (orderSide !== request.side) throw new ShapeError('委托方向与请求不一致');
       const absSizeContracts = sizeContracts > 0n ? sizeContracts : -sizeContracts;
-      const quantity = mul(String(absSizeContracts), spec.contractSize);
+      const quantity = mul(String(absSizeContracts), spec.quantityStep);
       if (cmp(quantity, request.quantity) !== 0) throw new ShapeError('委托数量与请求不一致');
 
       const leftContracts = parseSignedInteger(row.left, '剩余张数');
@@ -422,7 +426,7 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
       const absLeftContracts = leftContracts > 0n ? leftContracts : -leftContracts;
       if (absLeftContracts > absSizeContracts) throw new ShapeError('剩余张数超过委托张数');
       const filledContracts = absSizeContracts - absLeftContracts;
-      const filledQuantity = filledContracts === 0n ? '0' : mul(String(filledContracts), spec.contractSize);
+      const filledQuantity = filledContracts === 0n ? '0' : mul(String(filledContracts), spec.quantityStep);
 
       if (row.is_reduce_only !== undefined && row.is_reduce_only !== request.reduceOnly) {
         throw new ShapeError('委托的只减仓标记与请求不一致');
@@ -458,7 +462,7 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
         throw new ShapeError(`委托状态 ${rawStatus.slice(0, 32) || '缺失'} 无法识别`);
       }
 
-      const fills = await fillsOf(key, spec.venueSymbol, id, request.side, signal);
+      const fills = await fillsOf(key, resolved.venueSymbol, id, request.side, signal);
       if (fills.contracts !== filledContracts) {
         throw new ShapeError('委托的成交张数与成交明细合计不一致，稍后重读');
       }
@@ -539,8 +543,9 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
       if (denial && deniedFor(key) && startedAt > denial.at) denial = null;
     },
 
-    instrument: (symbol: string, { signal }: CallOptions) =>
-      reading(async (): Promise<Instrument> => gateInstrument(await market.spec(symbol, signal))),
+    instrument: (symbol, { signal, refresh }) =>
+      // Only the pre-send checks force a refresh inside the ordinary catalog TTL.
+      reading(async (): Promise<Instrument> => gateInstrument(await market.spec(symbol, signal, refresh ? 0 : undefined))),
 
     quote: (symbol: string, { signal }: CallOptions) =>
       reading(async (): Promise<Quote> => {
@@ -646,7 +651,7 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
     async place(
       binding: AccountBinding,
       request: OrderRequest,
-      { signal, beforeSend, positionMode, expectedAssetClass, ackOnly }: PlaceOptions,
+      { signal, beforeSend, positionMode, expectedAssetClass, expectedGateSpec, ackOnly }: PlaceOptions,
     ): Promise<OrderReport> {
       const refuse = (message: string): never => { throw new VenueError('not-sent', `Gate 委托未发送：${message}`); };
       const encodedText = encodeGateClientOrderId(request.clientOrderId);
@@ -674,6 +679,9 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
       let signedSize: number;
       try {
         spec = await market.spec(request.symbol, signal);
+        if (expectedGateSpec && cmp(expectedGateSpec.quantityStep, spec.contractSize) !== 0) {
+          throw new ShapeError('合约乘数与预览时不一致');
+        }
         if (expectedAssetClass !== undefined && spec.assetClass !== expectedAssetClass) {
           throw new ShapeError('合约类别与预览时不一致');
         }
@@ -739,7 +747,7 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
       // 成交量与均价一律由查单及分页成交明细两头核对确认，不直接采信下单回执（同 Bitget）。
       let report: OrderReport | null;
       try {
-        report = await findOrder(key, request, signal, 'read-failed', orderId);
+        report = await findOrder(key, request, signal, 'read-failed', orderId, spec);
       } catch (error) {
         if (error instanceof OrderOwnerConflict) throw new OrderOwnerConflict('uncertain', error.message);
         if (error instanceof VenueError && error.kind === 'read-failed') return ack;
@@ -748,11 +756,11 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
       return report ?? ack;
     },
 
-    async query(binding: AccountBinding, request: OrderRequest, { signal, remoteId }: OrderLookupOptions): Promise<OrderReport | null> {
-      return findOrder(credentialsOf(binding, false), request, signal, 'read-failed', remoteId);
+    async query(binding: AccountBinding, request: OrderRequest, { signal, remoteId, expectedGateSpec }: OrderLookupOptions): Promise<OrderReport | null> {
+      return findOrder(credentialsOf(binding, false), request, signal, 'read-failed', remoteId, expectedGateSpec);
     },
 
-    async cancel(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, remoteId }: SendOptions & OrderLookupOptions): Promise<OrderReport> {
+    async cancel(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, remoteId, expectedGateSpec }: SendOptions & OrderLookupOptions): Promise<OrderReport> {
       const encodedText = encodeGateClientOrderId(request.clientOrderId);
       if (!gateSymbolOf(request.symbol)) throw new VenueError('not-sent', 'Gate 撤单未发送：合约无效');
       const key = credentialsOf(binding, true);
@@ -786,7 +794,7 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
 
       let report: OrderReport | null;
       try {
-        report = await findOrder(key, request, signal, 'uncertain', remoteId);
+        report = await findOrder(key, request, signal, 'uncertain', remoteId, expectedGateSpec);
       } catch (error) {
         if (error instanceof OrderOwnerConflict) throw error;
         throw new VenueError('uncertain', `Gate 撤单${refused === null ? '已受理' : '被拒'}，委托回报读取失败：${describe(error)}`);

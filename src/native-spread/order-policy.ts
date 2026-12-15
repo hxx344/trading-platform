@@ -34,7 +34,8 @@ export const nativePairPolicy: PairExecutionPolicy = {
     async checkInstrument(job, leg, reads, hedgeQuantity) {
       const current = await reads.instrument(leg.venue, leg.symbol);
       const sameCatalog = current.catalogVersion === leg.instrument.catalogVersion;
-      if (cmp(current.contractSize, leg.instrument.contractSize) !== 0 || (!hedgeQuantity && !sameCatalog)) {
+      const gateMultiplierChanged = leg.venue === 'gate' && cmp(current.quantityStep, leg.instrument.quantityStep) !== 0;
+      if (gateMultiplierChanged || cmp(current.contractSize, leg.instrument.contractSize) !== 0 || (!hedgeQuantity && !sameCatalog)) {
         reject('native_instrument', '原生合约目录规则已变化，请重新核对', 409);
       }
       // After a lead fill, a harmless catalog revision still allows a market hedge.

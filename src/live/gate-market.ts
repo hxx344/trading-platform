@@ -175,8 +175,10 @@ export function gateSpecOf(symbol: string, row: Record<string, unknown>, receive
 }
 
 export function gateInstrument(spec: GateSpec): Instrument {
+  // Gate's adapter exposes base units for requests, fills, positions and depth.
+  // Only the wire format uses integer contracts. One contract is one quantityStep.
   const fields = {
-    contractSize: spec.contractSize,
+    contractSize: '1',
     tickSize: spec.tickSize,
     quantityStep: spec.quantityStep,
     minQuantity: spec.minQuantity,
@@ -190,7 +192,7 @@ export function gateInstrument(spec: GateSpec): Instrument {
     kind: 'linear-perpetual',
     settleAsset: 'USDT',
     ...fields,
-    catalogVersion: `gt-${createHash('sha256').update(JSON.stringify([spec.venueSymbol, spec.assetClass, fields])).digest('hex').slice(0, 16)}`,
+    catalogVersion: `gt-base-${createHash('sha256').update(JSON.stringify([spec.venueSymbol, spec.assetClass, fields])).digest('hex').slice(0, 16)}`,
     assetClass: spec.assetClass,
   };
 }
@@ -275,12 +277,14 @@ export function createGateMarket(options: GateMarketOptions = {}) {
   }
 
   async function readCatalog(signal: AbortSignal, maxAgeMs = catalogTtlMs): Promise<Catalog> {
+    // A concurrent account snapshot must not reuse the old multiplier during
+    // an execution-time refresh. A failed refresh cannot renew the cache.
+    if (loading) {
+      try { return await loading; } catch { signal.throwIfAborted(); }
+    }
     const time = now();
     if (catalog && time >= catalog.receivedAt && time - catalog.receivedAt < Math.min(maxAgeMs, catalogTtlMs)) {
       return catalog;
-    }
-    if (loading) {
-      try { return await loading; } catch { signal.throwIfAborted(); }
     }
     const pending = loadCatalog(signal);
     loading = pending;

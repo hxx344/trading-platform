@@ -1,10 +1,17 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { OrderOwnerConflict, VenueError, parseOrderReport, type OrderRequest } from '../src/connector.ts';
 import { ContractError, parseInstrument, type AccountBinding } from '../src/contracts.ts';
+import { createExecutor } from '../src/executor.ts';
+import { openStore } from '../src/store.ts';
+import { createNativeRules } from '../src/native-spread/rules.ts';
+import { createDynamicOkxConnector } from '../src/live/okx.ts';
+import { OKX_ACCOUNT_FILE, createOkxAccount } from '../src/live/okx-account.ts';
+import * as okx from './live-fake-okx.ts';
 import {
   GATE_ACCOUNT_FILE,
   GateAccountDenied,
@@ -30,7 +37,7 @@ import {
 } from '../src/live/gate.ts';
 import { PreflightError } from '../src/live/permissions.ts';
 import type { FetchLike } from '../src/live/http.ts';
-import type { NativeVenueMarket } from '../src/native-spread/details.ts';
+import { createNativeSpreadDetails, type NativeVenueMarket } from '../src/native-spread/details.ts';
 import { gateAuthHeaders } from '../src/vendor/gate.mjs';
 
 const KEY = 'gate-test-key-0123456789abcdef';
@@ -126,6 +133,263 @@ function withTempDir<T>(fn: (dir: string) => Promise<T> | T): Promise<T> {
   return Promise.resolve().then(() => fn(dir)).finally(() => rmSync(dir, { recursive: true, force: true }));
 }
 
+const pair = { symbol: 'BTCUSDT', longVenue: 'gate', shortVenue: 'okx', action: 'open', quantity: '0.001', slippageBps: 10 } as const;
+const reversed = { ...pair, longVenue: 'okx', shortVenue: 'gate' } as const;
+const automation = { openPercent: '1', closePercent: '0.1', maxLegUsdt: '67', rounds: 1 };
+const confirm = (previewId: string) => ({ previewId, requestId: randomUUID(), confirmLive: true as const });
+const session = 'gate-okx-pair';
+
+/** Real adapters and SQLite. Only the HTTP boundary is simulated. Both venues trade 0.0001 BTC per contract. */
+async function gatePair(dir: string) {
+  const other = new okx.FakeOkx();
+  other.instruments = [okx.instrumentRow('BTC-USDT-SWAP', { ctVal: '0.0001', instCategory: '1', ruleType: 'normal', expTime: '' })];
+  other.book = { bid: '66000', ask: '66001' };
+  const now = () => other.clock;
+  const gate = {
+    row: btcRow(), net: 0, maxFill: Infinity, loseAck: false, offline: false,
+    orders: [] as Array<{ size: number; price: string; text: string; id: string; left: number; reduce_only: boolean }>,
+    queries: [] as string[],
+  };
+  const fetchImpl: FetchLike = async (url, init) => {
+    const { pathname, searchParams } = new URL(url);
+    const path = pathname.slice(GATE_FUTURES_PREFIX.length);
+    if (path === '/contracts') return jsonReply(200, [gate.row]);
+    if (path === '/order_book') return jsonReply(200, { update: now() / 1_000, bids: [{ p: '64999', s: 100 }], asks: [{ p: '65000', s: 100 }] });
+    if (path === '/accounts') return jsonReply(200, { in_dual_mode: false, user: UID });
+    if (path === '/positions') return jsonReply(200, [{ contract: 'BTC_USDT', size: gate.net }]);
+    if (path === '/orders' && init.method === 'GET') return jsonReply(200, []);
+    if (path === '/orders' && init.method === 'POST') {
+      const order = JSON.parse(String(init.body)) as typeof gate.orders[number];
+      const filled = Math.sign(order.size) * Math.min(Math.abs(order.size), gate.maxFill);
+      order.id = String(70001 + gate.orders.length);
+      order.left = order.size - filled;
+      gate.orders.push(order);
+      gate.net += filled;
+      if (gate.loseAck) throw new Error('lost Gate response');
+      return jsonReply(201, order);
+    }
+    if (path.startsWith('/orders/')) {
+      const id = path.slice('/orders/'.length);
+      gate.queries.push(id);
+      if (gate.offline) return jsonReply(503, {});
+      const order = gate.orders.find(o => o.text === id || o.id === id)!;
+      return jsonReply(200, { ...order, is_reduce_only: order.reduce_only, status: 'finished', finish_as: order.left ? 'ioc' : 'filled', finish_time_ms: now() });
+    }
+    if (path === '/my_trades') {
+      const order = gate.orders.find(o => o.id === searchParams.get('order_id'))!;
+      return jsonReply(200, [{ contract: 'BTC_USDT', order_id: order.id, id: '123', size: order.size - order.left, price: '65000' }]);
+    }
+    throw new Error('Unexpected Gate request ' + path);
+  };
+  const account = createOkxAccount({ dir, now, log: () => {}, verify: async () => ({ userId: okx.UID, warnings: [] }) });
+  await account.update({ ...okx.CREDENTIALS, accountMode: 'cross' });
+  const file = join(dir, 'pair.sqlite');
+  const create = (store: ReturnType<typeof openStore>) => {
+    const connectors = [
+      createGateConnector({ credentials: creds, fetchImpl, now }),
+      createDynamicOkxConnector(account.credentials, { fetchImpl: other.fetch, now }),
+    ];
+    const ex = createExecutor({ store, connectors, environment: 'mainnet', now, nativeRules: createNativeRules });
+    assert.ok(ex.acquire());
+    return ex;
+  };
+  let store = openStore(file), ex = create(store);
+  ex.registerAccount(binding());
+  ex.registerAccount(okx.binding());
+  return {
+    gate, other, get ex() { return ex; }, get db() { return store.db; },
+    restart() {
+      ex.close(); store.close();
+      store = openStore(file); ex = create(store);
+    },
+    async settle(id: string) {
+      for (let i = 0; i < 70 && ['accepted', 'running'].includes(ex.jobView(id).status); i++) {
+        other.clock += 1_000; ex.acquire();
+        await ex.tickJobs();
+      }
+      return ex.jobView(id);
+    },
+    close() { ex.close(); store.close(); account.stop(); },
+  };
+}
+
+for (const ticket of [pair, reversed]) {
+  test(`Gate 真实连接器与执行器：${ticket.longVenue} 首腿，0.001 BTC 开平各 10 张，额度按实际数量核算`, () => withTempDir(async dir => {
+    const { ex, gate, other, settle, close } = await gatePair(dir);
+    try {
+      const normal = other.book;
+      other.book = { bid: '60000', ask: '60001' };
+      await assert.rejects(ex.nativePreview({ ...ticket, automation: { ...automation, maxLegUsdt: '64.99' } }, session), { code: 'native_budget' });
+      assert.equal(gate.orders.length, 0);
+      other.book = normal;
+      for (const action of ['open', 'close']) {
+        const plan = await ex.nativePreview({ ...ticket, action }, session);
+        assert.equal(plan.legs.find(leg => leg.venue === 'gate')!.quantity, '0.001');
+        assert.ok(Number(plan.notional) >= 66 && Number(plan.notional) < 67);
+        const result = await settle(ex.confirm(confirm(plan.id), session).job.id);
+        assert.equal(result.status, 'completed', result.reason ?? '');
+        assert.deepEqual(result.legs.map(leg => leg.filledBarrels), ['0.001', '0.001']);
+        const signed = ticket.longVenue === 'gate' ? 10 : -10;
+        assert.deepEqual([gate.orders.at(-1)!.size, gate.orders.at(-1)!.reduce_only], [action === 'open' ? signed : -signed, action === 'close']);
+        assert.deepEqual([gate.net, other.net.get('BTC-USDT-SWAP')], action === 'open' ? [signed, -signed] : [0, 0]);
+      }
+    } finally { close(); }
+  }));
+}
+
+test('Gate 规则：首腿部分成交且回执丢失，重启后按原号核对 6 张，仅对冲并平掉 0.0006 BTC', () => withTempDir(async dir => {
+  const h = await gatePair(dir);
+  try {
+    const plan = await h.ex.nativePreview({ ...pair, automation }, session);
+    h.ex.startNative(confirm(plan.id), session);
+    await h.ex.tickNative();
+    const rule = () => h.ex.nativeState().rules[0]!;
+    const id = rule().jobId!;
+    h.gate.loseAck = h.gate.offline = true;
+    h.gate.maxFill = 6;
+    await h.ex.tickJobs();
+    assert.deepEqual(h.gate.orders.map(o => o.size), [10]);
+    assert.equal(h.other.orders.size, 0);
+    h.restart();
+    h.gate.loseAck = h.gate.offline = false;
+    assert.equal((await h.settle(id)).status, 'completed');
+    assert.ok(h.gate.queries.includes(h.gate.orders[0]!.text));
+    await h.ex.tickNative();
+    assert.deepEqual([rule().held, rule().positionVerified, h.gate.net, h.other.net.get('BTC-USDT-SWAP')], ['0.0006', true, 6, -6]);
+    h.other.book = { bid: '64980', ask: '64990' };
+    h.other.clock += 5_000;
+    await h.ex.tickNative();
+    assert.notEqual(rule().jobId, id);
+    assert.equal((await h.settle(rule().jobId!)).status, 'completed');
+    await h.ex.tickNative();
+    assert.deepEqual(h.gate.orders.map(o => o.size), [10, -6]);
+    assert.deepEqual([rule().phase, rule().held, h.gate.net, h.other.net.get('BTC-USDT-SWAP')], ['ended', '0', 0, 0]);
+  } finally { h.close(); }
+}));
+
+test('Gate 目录：严格按整张和最小、最大量预览，乘数变化后首腿与对冲腿都不得沿用旧委托', () => withTempDir(async dir => {
+  const h = await gatePair(dir);
+  try {
+    h.gate.row = btcRow({ order_size_min: 2, order_size_max: 10 });
+    for (const quantity of ['0.0002', '0.001']) await h.ex.nativePreview({ ...pair, quantity }, session);
+    for (const quantity of ['0.0001', '0.0011']) {
+      await assert.rejects(h.ex.nativePreview({ ...pair, quantity }, session), { code: 'quantity_range' });
+    }
+    await assert.rejects(h.ex.nativePreview({ ...pair, quantity: '0.00025' }, session), { code: 'native_step' });
+    const plan = await h.ex.nativePreview(reversed, session);
+    const id = h.ex.confirm(confirm(plan.id), session).job.id;
+    h.gate.row = btcRow({ quanto_multiplier: '0.0002' });
+    const result = await h.settle(id);
+    assert.notEqual(result.status, 'completed');
+    assert.equal(h.other.orders.size, 0);
+    assert.equal(h.gate.orders.length, 0);
+  } finally { h.close(); }
+}));
+
+test('动态 OKX 为对冲腿：账户读取结束前删文件，Gate 首腿最终复核阻断两所下单', () => withTempDir(async dir => {
+  const h = await gatePair(dir);
+  try {
+    const plan = await h.ex.nativePreview(pair, session);
+    const id = h.ex.confirm(confirm(plan.id), session).job.id;
+    h.other.script('GET /api/v5/account/positions', () => {
+      unlinkSync(join(dir, OKX_ACCOUNT_FILE));
+      return okx.ok([]);
+    });
+    const result = await h.settle(id);
+    assert.equal(result.status, 'failed');
+    assert.match(result.reason ?? '', /OKX.*账户/);
+    assert.equal(h.gate.orders.length, 0);
+    assert.equal(h.other.count('POST /api/v5/trade/order'), 0);
+  } finally { h.close(); }
+}));
+
+for (const retry of [false, true]) {
+  test(`动态 OKX 首腿：${retry ? '时间戳拒绝后再' : '首次'}校时期间删除文件，不发送下一笔写入`, () => withTempDir(async dir => {
+    const h = await gatePair(dir);
+    try {
+      const plan = await h.ex.nativePreview(reversed, session);
+      const id = h.ex.confirm(confirm(plan.id), session).job.id;
+      const synced = () => okx.ok([{ ts: String(h.other.clock) }]);
+      if (retry) {
+        h.other.script('GET /api/v5/public/time', synced);
+        h.other.script('POST /api/v5/trade/order', () => okx.fail('50102'));
+      }
+      h.other.script('GET /api/v5/public/time', () => {
+        unlinkSync(join(dir, OKX_ACCOUNT_FILE));
+        return synced();
+      });
+      const result = await h.settle(id);
+      assert.equal(result.status, 'failed');
+      assert.equal(result.legs[0]!.operation!.state, retry ? 'rejected' : 'not-sent');
+      assert.equal(h.other.count('GET /api/v5/public/time'), retry ? 2 : 1);
+      assert.equal(h.other.count('POST /api/v5/trade/order'), retry ? 1 : 0);
+      assert.equal(h.gate.orders.length, 0);
+    } finally { h.close(); }
+  }));
+}
+
+test('Gate 对冲腿在 OKX 成交后更换乘数，停止发单并保留未配平敞口', () => withTempDir(async dir => {
+  const h = await gatePair(dir);
+  try {
+    const plan = await h.ex.nativePreview(reversed, session);
+    const id = h.ex.confirm(confirm(plan.id), session).job.id;
+    await h.ex.tickJobs();
+    assert.equal(h.other.net.get('BTC-USDT-SWAP'), 10);
+    h.gate.row = btcRow({ quanto_multiplier: '0.0002' });
+    const result = await h.settle(id);
+    assert.equal(result.status, 'attention');
+    assert.match(result.reason ?? '', /合约目录/);
+    assert.equal(h.gate.orders.length, 0);
+  } finally { h.close(); }
+}));
+
+test('Gate 旧任务按原乘数和原号核对既有 100000 张，禁止补单或把 10 BTC 误当作 0.001 BTC 交给规则', () => withTempDir(async dir => {
+  const h = await gatePair(dir);
+  try {
+    const plan = await h.ex.nativePreview({ ...pair, automation }, session);
+    h.ex.startNative(confirm(plan.id), session);
+    await h.ex.tickNative();
+    const id = h.ex.nativeState().rules[0]!.jobId!;
+    h.gate.loseAck = h.gate.offline = true;
+    await h.ex.tickJobs();
+    // Reproduce the persisted pre-fix quantity, not a newly approved 10 BTC trade.
+    h.db.prepare(`UPDATE jobs SET json=json_set(json,'$.legs[0].quantity','10',
+        '$.legs[0].instrument.contractSize','0.0001','$.legs[0].instrument.catalogVersion','gt-0123456789abcdef') WHERE id=?`).run(id);
+    h.db.prepare("UPDATE operations SET json=json_set(json,'$.request.quantity','10') WHERE job_id=?").run(id);
+    h.db.exec(`UPDATE native_spread_rules SET json=json_remove(json_set(json,'$.principals[0].contractSize','0.0001'),'$.principals[0].gateQuantityUnit')`);
+    h.gate.net = h.gate.orders[0]!.size = 100_000;
+    h.gate.row = btcRow({ quanto_multiplier: '0.0002' });
+    h.gate.offline = false;
+    h.restart();
+    const result = await h.settle(id);
+    assert.equal(result.status, 'attention', result.reason ?? '');
+    assert.match(result.reason ?? '', /Gate/);
+    assert.deepEqual([result.legs[0]!.filledQuantity, result.legs[0]!.filledBarrels], ['10', '10']);
+    assert.ok(h.gate.queries.includes(h.gate.orders[0]!.text));
+    await h.ex.tickNative();
+    const rule = h.ex.nativeState().rules[0]!;
+    assert.deepEqual([rule.phase, rule.positionVerified, rule.held], ['review', false, '0']);
+    assert.match(rule.note, /Gate/);
+    assert.equal(h.gate.orders.length, 1);
+    assert.equal(h.other.orders.size, 0);
+  } finally { h.close(); }
+}));
+
+test('Gate 旧规则即使面值恰好为 1 也先暂停核对，保留原有持仓记录', () => withTempDir(async dir => {
+  const h = await gatePair(dir);
+  try {
+    const plan = await h.ex.nativePreview({ ...pair, automation }, session);
+    h.ex.startNative(confirm(plan.id), session);
+    h.db.exec(`UPDATE native_spread_rules SET json=json_remove(json_set(json,'$.phase','holding','$.held','0.001'),'$.principals[0].gateQuantityUnit')`);
+    h.restart();
+    await h.ex.tickNative();
+    const rule = h.ex.nativeState().rules[0]!;
+    assert.deepEqual([rule.phase, rule.positionVerified, rule.held], ['review', false, '0.001']);
+    assert.equal(h.ex.nativeState().jobs.length, 0);
+    assert.equal(h.ex.stopNative(rule.id).phase, 'ended');
+  } finally { h.close(); }
+}));
+
 test('Gate clientOrderId：执行器订单号无损可逆压缩至 ≤25 字节，短 t- 透传，超限或非法拒绝', () => {
   const cases = [
     'pa1-0123456789abcdef01234567-0',
@@ -209,7 +473,9 @@ test('Gate 合约核验与规格换算：加密与已核对股票通过；EDGE�
   assert.equal(btcSpec.catalogFundingHours, 8);
 
   const inst = parseInstrument(market.toInstrument(btcSpec), 'gate', 'BTCUSDT');
-  assert.equal(inst.contractSize, '0.0001');
+  assert.equal(inst.contractSize, '1');
+  assert.equal(inst.quantityStep, '0.0001');
+  assert.match(inst.catalogVersion, /^gt-base-[a-f0-9]{16}$/);
   assert.equal(inst.settleAsset, 'USDT');
   assert.equal(inst.assetClass, 'crypto');
 
@@ -281,6 +547,15 @@ test('Gate L2 盘口：张数乘以 quanto_multiplier 换算为基础币数量�
   assert.equal(book.id, 12345);
   assert.deepEqual(book.bids, [{ price: '65000.1', quantity: '0.0025' }, { price: '65000', quantity: '0.01' }]);
   assert.deepEqual(book.asks, [{ price: '65000.2', quantity: '0.0015' }, { price: '65000.5', quantity: '0.005' }]);
+
+  const details = createNativeSpreadDetails({
+    fetchImpl, now: () => NOW, accounts: () => [], venueMarkets: { gate: market },
+    connectors: [createGateConnector({ credentials: () => null, market, fetchImpl, now: () => NOW })],
+    variationalFetch: async () => { throw new Error('unused'); }, variationalSession: { tradingCredentials: () => null },
+  });
+  const { long } = await details({ symbol: 'BTCUSDT', longVenue: 'gate', shortVenue: 'aster' }, signal());
+  assert.equal(long.spec.contractSize, '0.0001');
+  assert.deepEqual(long.topBids[0], { price: '65000.1', quantity: '0.0025', notionalUsd: '162.50025' });
 
   mode = 'crossed';
   await assert.rejects(market.book('BTCUSDT', signal()), /交叉/);
@@ -692,6 +967,15 @@ test('Gate 撤单：已结束或 404 时再查单确认终态，仍在挂按 rej
   assert.equal(r1.terminal, true);
   assert.equal(r1.filledQuantity, '0.001');
   assert.equal(r1.averagePrice, '65000.4');
+
+  const changed = createGateConnector({
+    credentials: creds, now: () => NOW,
+    fetchImpl: (url, init) => url.endsWith('/contracts') ? Promise.resolve(jsonReply(200, [btcRow({ quanto_multiplier: '0.0005' })])) : fetchImpl(url, init),
+  });
+  const expectedGateSpec = { quantityStep: '0.0001', tickSize: '0.1' };
+  await assert.rejects(changed.place(binding(), orderReq(), { signal: signal(), beforeSend: () => {}, expectedGateSpec }), kind('not-sent', /合约乘数/));
+  const canceled = await changed.cancel(binding(), orderReq(), { signal: signal(), beforeSend: () => {}, remoteId: '9001', expectedGateSpec });
+  assert.deepEqual([canceled.filledQuantity, canceled.remoteId], ['0.001', '9001']);
 
   // 撤单答 ORDER_FINISHED，但查单确认已终态 -> 返回终态
   delStatus = 400;

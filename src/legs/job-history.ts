@@ -23,6 +23,9 @@ export interface JobFillHistory {
 export function createJobHistory(db: DatabaseSync, fills: JobFillHistory['fills'], marketCondition: PairJobRecords['marketCondition']): JobFillHistory & {
   recent(count: number, market?: Market): { id: string }[];
 } {
+  // Jobs are retained. Their market and created_at never change, while fills, status
+  // and locks do. Cache only the ordered ids, never a view or an uncommitted insert.
+  const recentByMarket = new Map<Market, { through: number; count: number; rows: HistoryRow[] }>();
   return {
     newer(market, after) {
       // Bound the scan to the visible high-water mark. Inserts after it are read next time.
@@ -39,9 +42,27 @@ export function createJobHistory(db: DatabaseSync, fills: JobFillHistory['fills'
     },
     fills,
     recent(count, market) {
-      const filter = market === undefined ? null : marketCondition(market);
-      const sql = `SELECT id FROM jobs ${filter ? `WHERE ${filter.where}` : ''} ORDER BY created_at DESC, rowid DESC LIMIT ?`;
-      return db.prepare(sql).all(...(filter?.params ?? []), count) as { id: string }[];
+      if (market === undefined) return db.prepare('SELECT id FROM jobs ORDER BY created_at DESC, rowid DESC LIMIT ?').all(count) as { id: string }[];
+      const { where, params } = marketCondition(market);
+      const through = (db.prepare('SELECT COALESCE(MAX(rowid), 0) AS row FROM jobs').get() as { row: number }).row;
+      const cached = db.isTransaction ? undefined : recentByMarket.get(market);
+      const select = 'SELECT rowid AS row, id, created_at AS createdAt FROM jobs';
+      const order = 'ORDER BY created_at DESC, rowid DESC LIMIT ?';
+      let next;
+      if (cached && cached.count >= count && cached.through <= through) {
+        next = cached;
+        if (through !== cached.through) {
+          const delta = db.prepare(`${select} WHERE rowid > ? AND rowid <= ? AND (${where}) ${order}`)
+            .all(cached.through, through, ...params, cached.count) as unknown as HistoryRow[];
+          const rows = [...delta, ...cached.rows].sort((a, b) => b.createdAt - a.createdAt || b.row - a.row).slice(0, cached.count);
+          next = { through, count: cached.count, rows };
+        }
+      } else {
+        const rows = db.prepare(`${select} WHERE ${where} ${order}`).all(...params, count) as unknown as HistoryRow[];
+        next = { through, count, rows };
+      }
+      if (!db.isTransaction) recentByMarket.set(market, next);
+      return next.rows.slice(0, count).map(({ id }) => ({ id }));
     },
   };
 }

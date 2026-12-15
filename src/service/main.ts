@@ -27,7 +27,7 @@ import { activeConfig, loadServiceConfig, loadServiceSecrets, resolveDexRuntimeM
 import { configFingerprint, fingerprintReader } from './config-fingerprint.ts';
 import { accountKey, CEX_VENUES, ContractError, VENUE_NAMES, type AccountBinding, type CexVenue, type Venue } from '../contracts.ts';
 import type { VenueConnector } from '../connector.ts';
-import { createOkxConnector } from '../live/okx.ts';
+import { createDynamicOkxConnector } from '../live/okx.ts';
 import { createManagedOkxAccountHandler, createOkxAccount, maskOkx, OKX_ACCOUNT_FILE, verifyOkxAccount, type OkxAccountMode } from '../live/okx-account.ts';
 import { createVariationalConnector } from '../live/variational.ts';
 import { createHyperliquidConnector, createHlXyzConnector } from '../live/hyperliquid.ts';
@@ -574,18 +574,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
     verify: (key, signal) => verifyOkxAccount(key, signal, okxFetch ? { fetchImpl: okxFetch } : {}),
     onChange: target => venueAccountChanged('okx', target),
   });
-  const okxConnector = okxAccount ? createOkxConnector({
-    nativeSpreads: true,
-    available: () => okxAccount.credentials() !== null,
-    credentials: binding => {
-      const current = okxAccount.credentials();
-      if (!current || current.userId !== binding.accountId || current.accountMode !== binding.accountMode || current.credentialVersion !== binding.credentialVersion) {
-        throw new Error('该 OKX 账户不是当前页面配置的账户或凭据版本');
-      }
-      return { apiKey: current.apiKey, apiSecret: current.apiSecret, passphrase: current.passphrase };
-    },
-    ...(okxFetch ? { fetchImpl: okxFetch } : {}),
-  }) : null;
+  const okxConnector = okxAccount ? createDynamicOkxConnector(okxAccount.credentials, okxFetch ? { fetchImpl: okxFetch } : {}) : null;
   if (okxConnector && marketClient) useMarketBooks(okxConnector, marketClient);
   const okxAccountHandler = okxAccount
     ? { view: okxAccount.view, update: okxAccount.update, remove: okxAccount.remove }

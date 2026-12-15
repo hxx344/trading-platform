@@ -702,7 +702,9 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
     const settleAsset = VENUE_SETTLE_ASSET[venue];
     let spec: LegSpecDetail = {
       settleAsset,
-      contractSize: instrument?.contractSize ?? (venue === 'okx' ? null : '1'),
+      // Gate depth is already in base units. Show its wire contract face value
+      // separately without applying it to book levels a second time.
+      contractSize: venue === 'gate' ? instrument?.quantityStep ?? null : contractSize,
       quantityStep: instrument?.quantityStep ?? null,
       minQuantity: instrument?.minQuantity ?? null,
       maxQuantity: instrument?.maxQuantity ?? null,

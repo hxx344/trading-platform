@@ -3,7 +3,10 @@ import { isMultiple } from '../decimal.ts';
 import { parseNativeTicket, type NativeAutomation, type NativeLadder, type NativeOpenStrategyId, type NativeTicket } from '../native-contracts.ts';
 
 export type Phase = 'waiting' | 'holding' | 'working' | 'review' | 'ended';
-export interface Principal { accountKey: string; credentialVersion: number; accountMode: string; contractSize: string; quantityStep?: string; assetClass?: string }
+export interface Principal {
+  accountKey: string; credentialVersion: number; accountMode: string; contractSize: string;
+  quantityStep?: string; assetClass?: string; gateQuantityUnit?: 'base';
+}
 export type RuleTicket = NativeTicket & { automation: NativeAutomation };
 export interface Rule {
   id: string; ticket: RuleTicket; principals: Principal[]; phase: Phase; held: string; positionVerified: boolean; completed: number;
@@ -23,6 +26,14 @@ type StoredRule = Omit<Rule, 'renewContinuation'> & {
 
 const legacyReviewNote = '持续开仓规则已暂停，请核对任务和两所持仓，再停止规则并接管。';
 const ladderReviewNote = '金额梯度规则已暂停，请核对任务和两所持仓，再停止规则并接管。';
+export const gateReviewNote = 'Gate 旧规则的持仓数量单位未核实，请按原单及两所实际持仓人工核对，停止后重新预览。';
+export function unverifiedGateUnits(rule: Rule): boolean {
+  return [rule.ticket.longVenue, rule.ticket.shortVenue].some((venue, i) => {
+    if (venue !== 'gate') return false;
+    const leg = rule.principals?.[i];
+    return leg?.gateQuantityUnit !== 'base' || leg.contractSize !== '1' || !leg.quantityStep;
+  });
+}
 
 export function encodeRule({ renewContinuation: _renewContinuation, ...rule }: Rule, writerGeneration?: number): string {
   const { openStrategy, ladder, ...automation } = rule.ticket.automation;
@@ -50,6 +61,18 @@ export function encodeRule({ renewContinuation: _renewContinuation, ...rule }: R
 }
 
 export function decodeRule(json: string, ended: number, writerGeneration: number | null): Rule {
+  const rule = restoreRule(json, ended, writerGeneration);
+  // Preserve the original receipt and unverified amount. Even a legacy job already
+  // marked completed might have recorded only a fraction of the actual exposure.
+  if (unverifiedGateUnits(rule)) {
+    if (rule.phase !== 'ended' && rule.phase !== 'working') { rule.phase = 'review'; rule.stopping = false; }
+    rule.positionVerified = false;
+    rule.note = gateReviewNote;
+  }
+  return rule;
+}
+
+function restoreRule(json: string, ended: number, writerGeneration: number | null): Rule {
   const { sustainedOpen, amountLadder, ...stored } = JSON.parse(json) as StoredRule;
   const rule: Rule = stored;
   if (ended) rule.phase = 'ended';

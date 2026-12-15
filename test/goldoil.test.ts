@@ -83,7 +83,11 @@ test('同所开平：等名义金额按中间价折算，首腿 CL 的金油任�
   assert.equal(h.binance.position(SIM_ACCOUNTS.binance, 'CLUSDT', 'short'), '14.28');
 
   const closeIntent = { market: 'goldoil', preset: 'same-exchange', action: 'close', timeoutMs: 60_000, legs: [leg('binance', 'XAUUSDT', 'long', { quantity: '0.377' }), leg('binance', 'CLUSDT', 'short', { quantity: '14.28' })] };
-  const closed = await settle(h, (await previewAndConfirm(h, closeIntent)).jobId);
+  assert.deepEqual(h.ex.recentJobs(20, 'goldoil').map(job => job.id), [opened.id]);
+  const closing = await previewAndConfirm(h, closeIntent);
+  assert.equal(h.ex.recentJobs(1, 'goldoil')[0]?.status, 'accepted');
+  const closed = await settle(h, closing.jobId);
+  assert.equal(h.ex.recentJobs(1, 'goldoil')[0]?.status, 'completed', '缓存任务编号不能缓存成交状态');
   assert.equal(closed.status, 'completed', closed.reason ?? '');
   assert.equal(cmp(h.binance.position(SIM_ACCOUNTS.binance, 'XAUUSDT', 'long'), '0'), 0);
   assert.equal(cmp(h.binance.position(SIM_ACCOUNTS.binance, 'CLUSDT', 'short'), '0'), 0);

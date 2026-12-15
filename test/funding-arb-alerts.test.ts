@@ -14,14 +14,20 @@ import { createFundingArbFeed, type FundingArbPerpetualReader } from '../src/fun
 import type { FundingArbRawPerpetualQuote } from '../src/funding-arb/snapshot.ts';
 import { openFundingArbStore, type StoredAlertRuleState } from '../src/funding-arb/store.ts';
 import {
+  DEFAULT_FUNDING_ARB_QUERY,
   FUNDING_ARB_STEP_MS,
+  buildAllCandidatePairs,
   buildOpportunityRow,
+  evaluateBetterLegRecommendation,
+  filterAndPaginateOpportunities,
   fundingArbBucketFloor,
   type FundingArbMarketSnapshot,
   type FundingArbOpportunityRow,
   type FundingArbPairStability,
   type FundingArbVenueId,
   type FundingArbVenueLeg,
+  type PairSettledLookup,
+  type PairStabilityLookup,
   type WatchlistPairEvalView,
 } from '../src/funding-arb/types.ts';
 import { MAX_ALERT_CARD_BYTES, utf8ByteLength, type FeishuCard } from '../src/service/feishu-card.ts';
@@ -104,6 +110,133 @@ function assertPurePlainTextCard(card: FeishuCard) {
   assert.equal(jsonStr.includes('"lark_md"'), false, '卡片不得使用 lark_md');
   assert.equal(jsonStr.includes('apiSecret'), false, '卡片不得含私有凭据');
 }
+
+const historyOptions = { window: '24h', execMode: 'taker', varTier: '1k', paybackBasis: 'hist' } as const;
+
+test('历史净年化与回本优先取结算，保留零和负值，稳定度与翻号仍来自本地采样', () => {
+  const long = makeLeg('CAP', 'bybit', 0.10);
+  const short = makeLeg('CAP', 'binance', 0.50);
+  const sample = makeHighStability(-0.20);
+  const asOf = sample.latestAt - 60_000;
+  const rowFor = (ann: number | null, stability: FundingArbPairStability | null, paybackBasis: 'current' | 'hist' = 'hist') =>
+    buildOpportunityRow(long, short, 2, {
+      ...historyOptions, paybackBasis, lookupStability: () => stability,
+      lookupSettled: () => ann === null ? null : { ann, asOf },
+    });
+  const settled = rowFor(0.60, sample);
+  assert.equal(settled.historySource, 'settled');
+  assert.equal(settled.historyAsOf, asOf);
+  assert.equal(settled.historyMeanAnn, 0.60);
+  assert.equal(settled.stability?.meanDiff, -0.20);
+  assert.equal(settled.stability?.directionFlipped, true);
+  assert.equal(settled.cost.paybackBasisUsed, 'settled');
+  assert.equal(settled.cost.paybackDays, 1.46); // 24bp / (60% / 365)
+  for (const ann of [0, -0.20]) {
+    const loss = rowFor(ann, makeHighStability(0.30));
+    assert.equal(loss.historyMeanAnn, ann);
+    assert.equal(loss.cost.paybackBasisUsed, 'settled');
+    assert.equal(loss.cost.paybackDays, null);
+  }
+  const live = rowFor(-0.20, sample, 'current');
+  assert.equal(live.historyMeanAnn, -0.20);
+  assert.equal(live.cost.paybackBasisUsed, 'current');
+  assert.equal(live.cost.paybackDays, 2.19);
+  const sampled = rowFor(null, makeHighStability(0.30));
+  assert.equal(sampled.historySource, 'sampled');
+  assert.equal(sampled.historyAsOf, sample.latestAt);
+  assert.equal(sampled.cost.paybackBasisUsed, 'hist');
+  assert.equal(sampled.cost.paybackDays, 2.92);
+  const cold = rowFor(null, { ...sample, sufficient: false, grade: 'insufficient' });
+  assert.equal(cold.historySource, null);
+  assert.equal(cold.historyMeanAnn, null);
+  assert.equal(cold.historyAsOf, null);
+  assert.equal(cold.cost.paybackBasisUsed, 'current');
+  assert.equal(cold.cost.paybackDays, 2.19);
+});
+
+test('历史排序、每币最优与回本筛选能用冷启动结算，缺历史排在真实负值后', () => {
+  const now = 1_760_000_000_000;
+  const legs = [makeLeg('CAP', 'bybit', 0.10), makeLeg('CAP', 'okx', 0.20), makeLeg('CAP', 'binance', 0.60)];
+  const { allPairs } = buildAllCandidatePairs(makeSnapshot(now, new Map([['crypto:CAP', legs]])), {
+    ...historyOptions,
+    window: '3d',
+    lookupSettled: (long, short, window) => window === '3d' && long.venue === 'bybit'
+      ? { ann: short.venue === 'okx' ? 0.60 : -0.10, asOf: now } : null,
+    watchlistMap: new Map([['crypto:CAP\0bybit\0okx', 'w-cap']]),
+  });
+  const query = { ...DEFAULT_FUNDING_ARB_QUERY, sort: 'histGapDesc', window: '3d' } as const;
+  const sorted = filterAndPaginateOpportunities(allPairs, { ...query, viewMode: 'allPairs' }).rows;
+  assert.deepEqual(sorted.map(r => r.historyMeanAnn), [0.60, -0.10, null]);
+  assert.equal(sorted[0]!.stability, null);
+  assert.equal(filterAndPaginateOpportunities(allPairs, query).rows[0]!.watchedId, 'w-cap');
+  assert.equal(filterAndPaginateOpportunities(allPairs, { ...query, stability: 'sufficient' }).totalFiltered, 0);
+  const fast = filterAndPaginateOpportunities(allPairs, { ...query, viewMode: 'allPairs', sort: 'paybackAsc', maxPaybackDays: 2 });
+  assert.deepEqual(fast.rows.map(r => r.watchedId), ['w-cap']);
+});
+
+test('换腿提升使用共同口径，只有一组有结算时同用充分样本，否则同用实时', () => {
+  const long = makeLeg('CAP', 'bybit', 0.20);
+  const short = makeLeg('CAP', 'binance', 0.60);
+  const alt = makeLeg('CAP', 'lighter', 0.10);
+  const settled: PairSettledLookup = (l, s) => ({
+    ann: s === short ? (l === long ? 0.40 : 0.70) : 0.30, asOf: long.fundingAt,
+  });
+  const sampled: PairStabilityLookup = (_, l, s) =>
+    makeHighStability(s === 'binance' ? (l === 'bybit' ? 0.45 : 0.52) : 0.07);
+  const compare = (lookupSettled: PairSettledLookup, lookupStability: PairStabilityLookup, paybackBasis: 'hist' | 'current' = 'hist') =>
+    evaluateBetterLegRecommendation(long, short, [long, short, alt], {
+      ...historyOptions, paybackBasis, lookupSettled, lookupStability,
+    });
+  const best = compare(settled, sampled);
+  assert.equal(best?.liftBasis, 'settled');
+  assert.equal(best?.targetMeanDiff, 0.70);
+  assert.equal(best?.liftAnn, 0.30);
+  assert.equal(best?.switchPaybackDays, 1.46);
+  for (const missingLong of [long, alt]) {
+    const partial: PairSettledLookup = (l, s, w) => l === missingLong ? null : settled(l, s, w);
+    const local = compare(partial, sampled);
+    assert.equal(local?.liftBasis, 'hist');
+    assert.equal(local?.liftAnn, 0.07);
+    const live = compare(partial, () => null);
+    assert.equal(live?.liftBasis, 'current');
+    assert.equal(live?.liftAnn, 0.10);
+  }
+  const current = compare(settled, sampled, 'current');
+  assert.equal(current?.liftBasis, 'current');
+  assert.equal(current?.liftAnn, 0.10);
+  assert.equal(current?.switchPaybackDays, 4.38);
+  assert.equal(current?.note, null);
+  assert.equal(compare(() => ({ ann: 0, asOf: long.fundingAt }), sampled), null);
+});
+
+test('机会触发、排序、汇总和重武装同用有效历史，缺历史不视作回落', () => {
+  const now = 1_760_000_000_000;
+  const states = new Map<string, StoredAlertRuleState>();
+  const row = (symbol: string, ann: number | null, local: number | null, net = 0.50) =>
+    buildOpportunityRow(makeLeg(symbol, 'bybit', 0), makeLeg(symbol, 'binance', net), 2, {
+      ...historyOptions,
+      lookupStability: () => local === null ? null : makeHighStability(local),
+      lookupSettled: () => ann === null ? null : { ann, asOf: now },
+    });
+  const evaluate = (...allPairs: FundingArbOpportunityRow[]) => evaluateFundingArbAlerts({
+    now, config: { ...DEFAULT_FUNDING_ARB_ALERT_CONFIG, enabled: true, oppMaxPaybackDays: null },
+    allPairs, snapshot: makeSnapshot(now, new Map()), watchlistEvals: [], states, lookupStability: () => null,
+  });
+  assert.equal(evaluate(row('LOW', 0.20, 0.60), row('FLIP', 0.60, -0.40), row('COLD', 0.60, null)).actions.length, 0);
+  const result = evaluate(row('A', 0.50, 0.70), row('B', 0.60, 0.50), row('C', null, 0.40), row('CAP', 0.80, 0.10));
+  const [first, second, batch] = result.actions;
+  assert.equal(first!.symbol, 'CAP');
+  assert.equal(second!.symbol, 'B');
+  assert.match(first!.message, /24h 已结算均值 \+80\.0%/);
+  assert.match(first!.text, /已结算均值 \+80\.0%/);
+  assert.match(JSON.stringify(first!.card), /已结算均值/);
+  assert.match(batch!.text, /已结算均值 \+50\.0%/);
+  assert.match(batch!.text, /本地采样均值 \+40\.0%/);
+  applyUpdates(states, result.stateUpdates);
+  assert.equal(evaluate(row('CAP', 0.50, 0.10, 0.10)).stateUpdates.length, 0);
+  assert.equal(evaluate(row('CAP', null, null, 0.10)).stateUpdates.length, 0);
+  assert.equal(evaluate(row('CAP', 0, 0.50, 0.10)).stateUpdates[0]?.armed, true);
+});
 
 test('全市场新稳定机会：80% 迟滞重武装、L228 休市/过期不触发不重武装、单轮超 3 张自动合并', () => {
   const t0 = 1_760_000_000_000;
@@ -364,6 +497,27 @@ test('自选 4 类规则：费差收窄 +5pp 重武装、方向反转连续 2 �
   assert.equal(states.get('watch:flip:w-cap')?.armed, true);
   assert.equal(states.get('watch:open:w-cap')?.armed, true);
   assert.equal(states.get('watch:close:w-cap')?.armed, true);
+
+  // 4) 仅结算提升达标，原组合与目标组合丢失共同历史后不得按实时回落重武装。
+  const watch = makeWatchEval({ longAnn: 0.20, shortAnn: 0.30, longAsk: 1, shortBid: 1, extraLegAnn: 0.15 });
+  const betterStates = new Map<string, StoredAlertRuleState>();
+  const evaluateWatch = (ann: number | null) => {
+    const [long, short] = watch.assetLegs;
+    const lookupSettled: PairSettledLookup = (l, s) => ann === null ? null
+      : { ann: s === short ? (l === long ? 0.40 : ann) : ann - 0.40, asOf: t0 };
+    const lookupStability: PairStabilityLookup = (_, l) => l === 'lighter' ? makeHighStability(0.15) : null;
+    const opportunity = buildOpportunityRow(long!, short!, 3, { ...historyOptions, lookupSettled, lookupStability });
+    return evaluateFundingArbAlerts({
+      now: t0, config, snapshot: makeSnapshot(t0, new Map([['crypto:CAP', watch.assetLegs]])),
+      allPairs: [], watchlistEvals: [{ ...watch.evalView, opportunity }], states: betterStates, lookupSettled, lookupStability,
+    });
+  };
+  const triggered = evaluateWatch(0.70);
+  assert.match(triggered.actions.find(a => a.kind === 'watch_gap_narrow')!.text, /已结算均值 \+40\.0%/);
+  assert.match(triggered.actions.find(a => a.kind === 'watch_better_leg')!.text, /已结算均值，净年化提升 \+30\.0%/);
+  applyUpdates(betterStates, triggered.stateUpdates);
+  assert.equal(evaluateWatch(null).stateUpdates.find(u => u.ruleKey === 'watch:better:w-cap'), undefined);
+  assert.equal(evaluateWatch(0.45).stateUpdates.find(u => u.ruleKey === 'watch:better:w-cap')?.armed, true);
 });
 
 test('告警持久化、乐观锁 409、重启不重发与测试卡片 60s 冷却', async t => {

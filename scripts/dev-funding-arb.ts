@@ -14,6 +14,7 @@ import { runExecutor } from '../src/runtime.ts';
 import { createSimulatedVenues, SIM_BINDINGS } from '../src/simulation.ts';
 import { openStore } from '../src/store.ts';
 import type { VarListingDetail } from '../src/var-screener/feed.ts';
+import type { FundingHistoryPairRequest, PerpetualFundingLeg } from '../src/vendor/perpetual-funding-history.ts';
 import { loadWebApp } from '../src/web-assets.ts';
 import { demoHttp } from './demo-http.ts';
 
@@ -158,17 +159,40 @@ function makeVarDirectory(ts: number): { fetchedAt: number; rows: VarListingDeta
   };
 }
 
+function settledRecords(exchange: string, symbol: string, range: { from: number; to: number }) {
+  const hours = exchange === 'lighter' || exchange === 'rh-lighter' ? 1 : 8;
+  const step = hours * 3_600_000;
+  // CAP 的结算均值与实时费差分开，FLIP 最近一轮结算才出现反转。
+  const ann = symbol.startsWith('BTC') ? (exchange === 'binance' ? 0.10 : 0.08)
+    : exchange === 'binance' ? 0.60 : exchange === 'bybit' ? 0.20 : exchange === 'lighter' ? -0.10 : 0.30;
+  const records: { time: number; rate: number }[] = [];
+  for (let time = Math.ceil(range.from / step) * step; time <= range.to; time += step) {
+    const flipped = symbol.startsWith('FLIP') && time > now - step;
+    const value = flipped ? (exchange === 'binance' ? -0.18 : 0.25) : ann;
+    records.push({ time, rate: value * hours / 8760 });
+  }
+  return records;
+}
+
 const perpReader: FundingArbPerpetualReader = {
   running: () => true,
   liveQuotes: () => makeLiveQuotes(Date.now()),
-  async legFunding(exchange, _symbol, range) {
-    const step = exchange === 'lighter' || exchange === 'rh-lighter' ? 3_600_000 : 8 * 3_600_000;
-    const rate = exchange === 'binance' ? 0.00075 : exchange === 'bybit' ? 0.00014 : exchange === 'lighter' ? -0.000006 : 0.00025;
-    const out: { time: number; rate: number }[] = [];
-    for (let t = Math.ceil(range.from / step) * step; t <= range.to; t += step) {
-      out.push({ time: t, rate });
+  async fundingHistory(input) {
+    const { pairs } = input as { pairs: FundingHistoryPairRequest[] };
+    const fetchedAt = Date.now();
+    const coverage = { from: fetchedAt - 8 * 86_400_000, to: fetchedAt };
+    const legs: Record<string, PerpetualFundingLeg> = {};
+    for (const key of new Set(pairs.flatMap(pair => [pair.longKey, pair.shortKey]))) {
+      const [exchange, symbol] = key.split(':');
+      legs[key] = {
+        key, exchange, symbol, identity: key, status: 'ready', fetchedAt, coverage,
+        records: settledRecords(exchange, symbol, coverage), error: '',
+      };
     }
-    return out;
+    return { schemaVersion: 1, generatedAt: fetchedAt, legs };
+  },
+  async legFunding(exchange, symbol, range) {
+    return settledRecords(exchange, symbol, range);
   },
 };
 

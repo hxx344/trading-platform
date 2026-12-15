@@ -21,6 +21,9 @@ import {
   fundingArbBucketFloor,
   type FundingArbVenueLeg,
 } from '../src/funding-arb/types.ts';
+import { createPerpetualFundingHistoryService } from '../src/vendor/perpetual-funding-history-service.mjs';
+import { perpetualPriceIdentity } from '../src/vendor/perpetual-price-history.ts';
+import type { PerpetualFundingLeg } from '../src/vendor/perpetual-funding-history.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import type { VarListingDetail } from '../src/var-screener/feed.ts';
@@ -592,4 +595,220 @@ test('已结算核验边界：空记录缓存命中保持 partial，且覆盖不
   assert.ok(p.settled.long.ann24h !== null, '48h 覆盖包含完整 24h 窗口');
   assert.equal(p.settled.long.ann3d, null, '48h 覆盖不足 72h 时不得摊薄 3d 年化');
   assert.equal(p.settled.long.ann7d, null, '48h 覆盖不足 168h 时不得摊薄 7d 年化');
+});
+
+const HOUR = 3_600_000;
+const START = Date.UTC(2026, 11, 15, 16);
+
+function fundingLeg(exchange: string, end: number, hours: number, rate: number, symbol = 'CAPUSDT'): PerpetualFundingLeg {
+  const key = exchange + ':' + symbol;
+  const records = [];
+  for (let time = end - 192 * HOUR; time <= end; time += hours * HOUR) records.push({ time, rate });
+  return {
+    exchange, symbol, key, identity: key, status: 'ready', error: '', records, fetchedAt: end,
+    coverage: { from: end - 192 * HOUR, to: end }, freshUntil: end + hours * HOUR,
+    schedule: { interval: hours * HOUR, anchor: end },
+  };
+}
+
+function pairFeed(getLegs: () => PerpetualFundingLeg[]) {
+  let ts = START;
+  let running = true;
+  let identity = 'bybit:CAPUSDT';
+  const feed = createFundingArbFeed({
+    now: () => ts, asyncHydrate: false, enableExternalFallback: false,
+    perpetual: () => ({
+      running: () => running,
+      liveQuotes: () => ['binance', 'bybit'].map(exchange => makeQuote({
+        exchange, symbol: 'CAPUSDT', base: 'CAP', historyIdentity: exchange === 'bybit' ? identity : 'binance:CAPUSDT',
+        fundingRate: exchange === 'binance' ? 0.0008 : 0.00001, fundingIntervalHours: exchange === 'binance' ? 8 : 1,
+        nextFundingAt: ts + HOUR, fundingAt: ts - 1_000, bidAskAt: ts - 1_000,
+        takerFeeRate: 0.00055, takerFeeAt: ts - 1_000, takerFeeSource: 'bybit-standard',
+      })),
+      async fundingHistory() {
+        return { schemaVersion: 1, generatedAt: ts, legs: Object.fromEntries(getLegs().map(leg => [leg.key, leg])) };
+      },
+    }),
+  });
+  return { feed, advance: (ms: number) => { ts += ms; }, stop: () => { running = false; }, relist: () => { identity = 'new'; } };
+}
+
+test('已结算历史：共同截止、不同周期、方向互换与零净收益均独立于本地样本', async t => {
+  const a = fundingLeg('bybit', START, 1, 0.00001);
+  const b = fundingLeg('binance', START - 2 * HOUR, 8, 0.0002);
+  // 较晚两个小时的费率不应落入共同窗口
+  a.records.at(-1)!.rate = 0.5;
+  const { feed, advance, stop } = pairFeed(() => [a, b]);
+  t.after(() => feed.close());
+  await feed.sampleOnce();
+  const current = feed.stateView().rows[0];
+  assert.equal(current.historySource, 'settled');
+  assert.equal(current.historyAsOf, START - 2 * HOUR);
+  assert.equal(current.historyMeanAnn, 0.1314); // (3 * 0.0002 - 24 * 0.00001) * 365
+  assert.equal(current.stability?.grade, 'insufficient');
+  assert.equal(current.stability?.samples, 1);
+  assert.equal(current.cost.paybackBasisUsed, 'settled');
+  assert.ok(current.cost.paybackDays! > 0);
+  assert.equal(feed.stateView({ paybackBasis: 'current' }).rows[0].cost.paybackBasisUsed, 'current');
+  const inverse = await feed.detailView('crypto:CAP', { hours: 168, longVenue: 'binance', shortVenue: 'bybit' });
+  assert.equal(inverse.selectedPair?.historyMeanAnn, -0.1314);
+  assert.equal(inverse.settled?.netAnn7d, -0.1314);
+  assert.equal(inverse.selectedPair?.cost.paybackDays, null);
+  assert.equal(inverse.selectedPair?.cost.paybackBasisUsed, 'settled');
+  assert.equal(inverse.history.points.length, 1);
+  const watch = feed.saveWatchlist({ assetKey: 'crypto:CAP', longVenue: 'binance', shortVenue: 'bybit' });
+  assert.equal(watch.watchlist[0].opportunity?.historyMeanAnn, -0.1314);
+  for (const row of b.records) row.rate = 0.00008;
+  const zero = await feed.detailView('crypto:CAP', { hours: 24 });
+  assert.equal(zero.selectedPair?.historyMeanAnn, 0);
+  assert.equal(zero.selectedPair?.cost.paybackDays, null);
+  assert.equal(feed.stateView().rows[0].historyMeanAnn, 0);
+  advance(HOUR + 1);
+  assert.equal(feed.stateView().rows[0].historySource, null, '命中窗口缓存也必须检查新鲜度');
+  assert.equal(feed.stateView().rows[0].cost.paybackBasisUsed, 'current');
+  a.freshUntil = START + 2 * HOUR;
+  await feed.detailView('crypto:CAP');
+  assert.equal(feed.stateView().rows[0].historySource, 'settled');
+  stop();
+  assert.equal(feed.stateView().rows[0].historySource, null);
+});
+
+test('已结算历史：断档按窗口独立回退，末笔缺失、查询失败和合约换代不得复用', async t => {
+  const a = fundingLeg('bybit', START, 1, 0.00001);
+  const b = fundingLeg('binance', START, 8, 0.0002);
+  a.records = a.records.filter(r => r.time !== START - 48 * HOUR);
+  const { feed, relist } = pairFeed(() => [a, b]);
+  t.after(() => feed.close());
+  await feed.sampleOnce();
+  assert.equal(feed.stateView({ window: '24h' }).rows[0].historySource, 'settled');
+  for (const window of ['3d', '7d'] as const) {
+    const row = feed.stateView({ window }).rows[0];
+    assert.equal(row.historySource, null);
+    assert.equal(row.historyMeanAnn, null);
+    assert.equal(row.cost.paybackBasisUsed, 'current');
+  }
+  const read = () => feed.detailView('crypto:CAP', { hours: 24 });
+  const last = a.records.pop()!;
+  const missing = await read();
+  assert.equal(missing.selectedPair?.historyMeanAnn, null);
+  assert.equal(missing.settled?.netAnn24h, null);
+  a.records.push(last);
+  a.status = 'error';
+  assert.equal((await read()).selectedPair?.historyMeanAnn, null);
+  a.status = 'ready';
+  assert.equal((await read()).selectedPair?.historySource, 'settled');
+  relist();
+  await feed.sampleOnce();
+  assert.equal(feed.stateView().rows[0].historySource, null, '同名重挂不得采纳上一代的历史');
+  assert.equal((await read()).selectedPair?.historyMeanAnn, null);
+});
+
+test('全市场历史：按腿复用，限批、可见页优先、轮转并从首次失败中恢复', async t => {
+  let ts = START;
+  const batches: string[][] = [];
+  const feed = createFundingArbFeed({
+    now: () => ts, asyncHydrate: false, enableExternalFallback: false,
+    perpetual: () => ({
+      running: () => true,
+      liveQuotes: () => Array.from({ length: 35 }, (_, i) => ['binance', 'bybit', 'gate', 'aster'].map(exchange => makeQuote({
+        exchange, base: 'COIN' + i, symbol: 'COIN' + i + 'USDT', fundingAt: ts - 1_000, bidAskAt: ts - 1_000,
+      }))).flat(),
+      async fundingHistory(input) {
+        const { pairs } = input as { pairs: { longKey: string; shortKey: string; base: string }[] };
+        batches.push(pairs.map(p => p.base));
+        if (batches.length === 1) throw Error('cache busy');
+        const legs: Record<string, PerpetualFundingLeg> = {};
+        for (const pair of pairs) {
+          for (const key of [pair.longKey, pair.shortKey]) {
+            const [exchange, symbol] = key.split(':');
+            legs[key] = fundingLeg(exchange, START, 8, 0, symbol);
+          }
+        }
+        return { schemaVersion: 1, generatedAt: ts, legs };
+      },
+    }),
+  });
+  t.after(() => feed.close());
+  feed.stateView({ search: 'COIN34' }, { touch: true });
+  assert.equal(batches.length, 0, '列表读取不阻塞也不发起网络请求');
+  await feed.sampleOnce();
+  assert.ok(batches[0].includes('COIN34'));
+  assert.equal(feed.stateView().rows[0].historyMeanAnn, null);
+  for (const step of [5_000, 5_000, 50_000]) {
+    ts += step;
+    await feed.sampleOnce();
+  }
+  assert.deepEqual(batches.map(batch => batch.length), [30, 30, 10, 30]);
+  const rows = [1, 2].flatMap(page => feed.stateView({ viewMode: 'allPairs', pageSize: 200, page }).rows);
+  assert.equal(rows.length, 35 * 6);
+  assert.ok(rows.every(row => row.historySource === 'settled'));
+});
+
+test('合约历史服务分段回补后，首段可用 24h 和 3d、次段补齐 7d，列表不等待交易所', async t => {
+  let ts = START;
+  const quotes = ['bybit', 'binance'].map(exchange => {
+    const market = { id: exchange + ':CAPUSDT', exchange, symbol: 'CAPUSDT', base: 'CAP', quoteCurrency: 'USDT' };
+    return {
+      ...market, historyIdentity: perpetualPriceIdentity(market), fundingIntervalHours: 8, nextFundingAt: START + 8 * HOUR,
+      fundingRate: exchange === 'binance' ? 0.0005 : 0, fundingAt: START - 1_000, sourceTime: START, receivedAt: START,
+      bid: 1, ask: 1.01, mark: 1, last: 1, transport: 'rest' as const,
+    };
+  });
+  const service = createPerpetualFundingHistoryService({
+    clock: () => ts, getSnapshot: () => ({ quotes }), getMarket: exchange => quotes.find(q => q.exchange === exchange),
+    reader: async (market, range) => fundingLeg(market.exchange, START, 8, market.exchange === 'binance' ? 0.0002 : 0.0001)
+      .records.filter(r => range.from <= r.time && r.time <= range.to),
+  });
+  const feed = createFundingArbFeed({
+    now: () => ts, asyncHydrate: false, enableExternalFallback: false,
+    perpetual: () => ({ running: () => true, liveQuotes: () => quotes, fundingHistory: async input => service.read(input) }),
+  });
+  t.after(async () => { feed.close(); await service.stop(); });
+  await feed.sampleOnce();
+  assert.equal(service.metrics().cached, 2);
+  assert.equal(feed.stateView().rows[0].historySource, null);
+  service.start();
+  await service.collect();
+  ts += 5_000;
+  await feed.sampleOnce();
+  assert.equal(feed.stateView().rows[0].historyMeanAnn, 0.1095);
+  assert.equal(feed.stateView({ window: '3d' }).rows[0].historyMeanAnn, 0.1095);
+  assert.equal(feed.stateView({ window: '7d' }).rows[0].historyMeanAnn, null);
+  await service.collect();
+  ts += 5_000;
+  await feed.sampleOnce();
+  assert.equal(feed.stateView({ window: '7d' }).rows[0].historyMeanAnn, 0.1095);
+});
+
+test('无效合约整批拒绝后隔离重查，关停解除未完成的缓存读取', async t => {
+  let ts = START;
+  let mode: 'reject' | 'hold' = 'reject';
+  const feed = createFundingArbFeed({
+    now: () => ts, enableExternalFallback: false,
+    perpetual: () => ({
+      running: () => true,
+      liveQuotes: () => ['BAD', 'CAP'].flatMap(base => ['bybit', 'binance'].map(exchange =>
+        makeQuote({ exchange, base, symbol: base + 'USDT', fundingAt: ts - 1_000 }))),
+      async fundingHistory(input) {
+        if (mode === 'hold') return new Promise<never>(() => {});
+        const { pairs } = input as { pairs: { base: string }[] };
+        if (pairs.some(p => p.base === 'BAD')) throw Object.assign(Error('invalid pair'), { status: 400 });
+        const legs = [fundingLeg('bybit', START, 8, 0.0001), fundingLeg('binance', START, 8, 0.0002)];
+        return { schemaVersion: 1, generatedAt: ts, legs: Object.fromEntries(legs.map(leg => [leg.key, leg])) };
+      },
+    }),
+  });
+  t.after(() => feed.close());
+  for (let i = 0; i < 3; i++) {
+    await feed.sampleOnce();
+    ts += 5_000;
+  }
+  assert.equal(feed.stateView({ search: 'CAP' }).rows[0].historySource, 'settled');
+  assert.equal(feed.stateView({ search: 'BAD' }).rows[0].historySource, null);
+  mode = 'hold';
+  ts += HOUR;
+  const running = feed.sampleOnce();
+  feed.shutdown();
+  await running;
+  assert.equal(feed.stateView({ search: 'CAP' }).rows[0].historySource, null);
 });

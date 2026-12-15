@@ -17,7 +17,7 @@
 - **显式非目标**：
   - 不接自动下单或自动调仓；实盘操作沿用既有 `#/native-spread` 执行页（支持 11 所可交易标的的一键带参跳转）；
   - 不读取账户私有持仓或余额，不把私有数据写入 `funding-arb.sqlite` 或告警卡片；
-  - 不在后台对全市场批量抓取交易所已结算资金费历史（避免触发公共 REST 限频），仅在打开单标的详情页时按需查询；
+  - 不为每一个候选组合直连交易所。后台复用合约行情监控已有的按合约限速、持久化和增量回补，详情可按需核验；
   - 不把 `/api/funding-arb/*` 加入 `src/read-token.ts`；全部接口仅限已登录网页会话（`request.access === 'session'`），只读令牌一律返回 `403 read_only`。
 
 ## 3. 数据源与 12 所标准化
@@ -66,7 +66,7 @@
      - Variational 腿：按页面选择档位（`base` / `1k` / `100k`，默认 `1k`）取 `spreadBps`，平台手续费按 `0 bp` 计；
      - 合计往返成本：`roundTripBps = cost_long + cost_short`（缺任一腿新鲜盘口点差或缺失公开 Taker 费率时，`costComplete = false` 并附 `missingCostNote`，不把缺失项静默当 `0`）；
    - `maker` 模式：双腿按挂单零滑点零手续费估算（`roundTripBps = 0`，前端显著标注“零摩擦参考”）；
-   - **回本天数**：按所选口径 `paybackBasis`（`hist` 优先用所选窗口均值 `meanNetAnn`，样本不足时回落当前 `netAnn`；或 `current` 强制用当前 `netAnn`）：
+   - **回本天数**按所选口径 `paybackBasis` 计算。`hist` 依次取双腿已结算净年化、充分的本地样本均值、当前 `netAnn`。`current` 始终用实时费差。有效历史为零或负值时不改用实时值。
      `paybackDays = (roundTripBps / 10_000) / (basisAnn / 365)`（仅当 `costComplete && basisAnn > 0` 计算，否则为 `null`）；在 `paybackAsc` 排序中，`costComplete === false` 永远排在完整估算之后。
 3. **实时开/平仓基差（盘口级）**：
    - 仅当两腿均有新鲜正买卖价、未倒挂，且中间价比值 `mid_short / mid_long` 处于 `[0.5, 2.0]` 防护区间（防止 1000x / 拆股未对齐造成虚假基差）时计算：
@@ -86,7 +86,15 @@
 5. **同币更优腿推荐（用于自选对与详情页）**：
    - 针对某条自选对 `(assetKey, longVenue, shortVenue)`，遍历同 `assetKey` 下所有在线且未休市的替代单腿（换多腿或换空腿，或同时换双腿）：
      - 计算替换后的净年化提升 `liftAnn = altNetAnn - curNetAnn`（按历史均值或当前费差），以及单腿/双腿切换所需的往返成本回本天数 `switchPaybackDays`；
-     - 仅推荐满足正向提升、目标对历史稳定度不低于 `medium`（或冷启动时显式标注仅实时）且切换回本天数合理的最佳方案。
+     - 页面显示正向提升和比较依据，目标对方向反转时剔除。飞书更优腿告警另要求本地稳定度和切换回本天数达标。
+
+### 4.1 历史均值与回本优先采用已结算费率（R2，回滚 v0.288.2）
+
+- 改动范围为 `src/funding-arb/{feed,settled,snapshot,types,alerts}.ts`、现有监控页面、替身和测试。保留现有会话、接口和交易边界。回退到 v0.288.2 即恢复原有采样均值，无配置或数据库迁移。
+- 历史均值取所选 24h、3d 或 7d 中空腿累计费率减多腿累计费率，再乘以 `8760 / 窗口小时数`。分别按各腿实际结算时刻累计，采用共同截止时间。仅接纳两腿身份一致、覆盖完整、无结算缺口且新鲜的对应窗口。未回补、过期、失败、行情监控停用或未支持的组合回落本地，采样不足时均值留空。回本另标实际来源。
+- 后台每 5 秒最多登记 30 个配对，每组相同标的和 `monitorBase` 的合约用最少配对注册，按合约复用。优先自选和当前页，并留出全市场轮转配额。等待回补时最多保持 3 批活跃，单批校验返回 400 后每轮额外隔离核查一对。数据仍由行情监控的历史服务限速、增量回补并写入原缓存，榜单不直接访问交易所。仅在详情缺少同基础标的的辅助合约或批量接口时才直接查单腿。
+- `historyMeanAnn` 为年化小数，`historySource` 表示已结算（`settled`）、本地采样（`sampled`）或缺失（`null`），`historyAsOf` 为对应截止毫秒。回本用 `cost.paybackBasisUsed` 区分 `settled`、`hist`（本地）与 `current`（实时）。手选实时回本不影响历史栏。
+- 榜单排序和每币最优、回本筛选、自选、详情与机会告警使用同一历史值。换腿提升只在同一数据来源间比较。稳定等级、同向占比、翻号、方向反转与图表仍来自本地 15 分钟样本，结算记录不写入采样桶。
 
 ## 5. 持久化与重启单调性（`funding-arb.sqlite`，L214）
 
@@ -107,12 +115,12 @@
 仅经执行器既有监控机器人 `monitorRobot` 发送纯 `plain_text` Card JSON 2.0（严格 `<= 16 KiB`，零私有账户信息）。数据过期、缺腿、市场休市或盘口异常时**既不触发也不重武装（L228）**。
 
 1. **全市场新稳定机会发现（`new_stable_opportunity`）**：
-   - 条件：窗口（`24h`/`3d`/`7d`）内样本充分、稳定度达标（`high` 或 `medium_plus`）、`|meanDiff|` 与当前 `netAnn` 均 `>= oppMinGapAnnPct`（默认 `30%`）、未翻号、且（若设置了上限）回本天数 `<= oppMaxPaybackDays`（默认 `3` 天）；支持按场所与资产类别（加密/股票）过滤；
+   - 条件：窗口（`24h`/`3d`/`7d`）内样本充分、稳定度达标（`high` 或 `medium_plus`）、带符号的 `historyMeanAnn` 与当前 `netAnn` 均 `>= oppMinGapAnnPct`（默认 `30%`）、未翻号、且（若设置了上限）回本天数 `<= oppMaxPaybackDays`（默认 `3` 天）；支持按场所与资产类别（加密/股票）过滤；
    - 迟滞重武装：历史与当前均回落至阈值的 `80%` 以下才重新武装，并遵守冷却（默认 `180` 分钟）；单轮最多直发 3 张卡片，超出自动合并为汇总卡。
 2. **自选对四类持续跟踪告警**：
    - **费差收窄（`watch_gap_narrow`）**：当前净年化低于阈值（全局或单对覆盖，默认 `10%`）触发，回升至 `阈值 + 5pp` 重武装；
    - **方向反转（`watch_direction_flip`）**：净年化 `<= -2%` **连续 2 轮确认**（过滤单点毛刺）触发，回升至 `>= +2%` 重武装；
-   - **同币更优腿（`watch_better_leg`）**：存在可替换腿使净年化提升 `>= +20%`、目标对稳定度 `>= medium` 且切换回本天数 `<= 2` 天，冷却默认 `240` 分钟，提升幅度回落至阈值 60% 以下重武装；
+   - **同币更优腿（`watch_better_leg`）**：存在可替换腿使净年化提升 `>= +20%`、目标对稳定度 `>= medium` 且切换回本天数 `<= 2` 天，冷却默认 `240` 分钟，提升幅度回落至阈值 60% 以下重武装。新触发会记录替换目标及比较依据，目标缺失、休市或无法继续按历史比较时不据此判断已回落；
    - **开/平仓基差达标（`watch_open_spread` / `watch_close_spread`）**：仅当自选对设置了对应 bp 阈值且两腿新鲜盘口通过 `[0.5, 2.0]` 比值保护时评估，回落 5bp 重武装。
 
 ## 7. HTTP 接口契约
@@ -120,7 +128,7 @@
 全部路由均要求已登录网页会话（`request.access === 'session'`，否则 `403 read_only`）；所有 `POST` 写路由校验 `x-pa-executor: 1` 及 `exactKeys`：
 
 - `GET /api/funding-arb/state`：查询全市场筛选结果（`viewMode=bestPerAsset|allPairs`、`window=24h|3d|7d`、`execMode=taker|maker`、`varTier=base|1k|100k`、`paybackBasis=hist|current`、`category=all|crypto|equity`、`venue`、`stability=all|high|medium_plus|sufficient`、`minGap`、`maxPaybackDays`、`search`、`sort=gapDesc|histGapDesc|paybackAsc|stabilityDesc|openSpreadDesc`、`page`、`pageSize`）、12 所健康度、KPI 汇总与全部自选对实时评估（参与 `displayGets` 增量缓存）；
-- `GET /api/funding-arb/detail`：查询单标的 12 所横向费率/盘口矩阵、指定或默认最优对的 15m 历史三线序列（`hours=24|72|168`）、同币更优腿建议，以及按需拉取的已结算资金费校验（对 10 所复用 `monitor.perpetual.fundingHistory`/`legFunding`，缓存 `coverageFrom` 并按窗口覆盖率防止不足 3d/7d 时按整窗摊薄年化——不足窗口仅保留累计值并将对应年化置 `null`、空记录命中维持 `partial`；对 Variational 与 Kraken 明确标注无公开已结算历史接口）；
+- `GET /api/funding-arb/detail`：查询单标的 12 所横向费率/盘口矩阵、指定或默认最优对的 15m 历史三线序列（`hours=24|72|168`）、同币更优腿建议，以及按需拉取的已结算资金费校验（对 10 所复用 `monitor.perpetual.fundingHistory`/`legFunding`，各窗口单独核对覆盖时间、前置结算、记录缺口和时效。窗口不完整时保留可用单腿累计值，组合年化置 `null`。Variational 和 Kraken 暂不参与结算统计）；
 - `POST /api/funding-arb/refresh`：触发一次手动即时采样刷新（single-flight + 10 秒冷却）；
 - `POST /api/funding-arb/watchlist/save`：新增或更新自选套利对（上限 50 条）；
 - `POST /api/funding-arb/watchlist/delete`：删除自选套利对；

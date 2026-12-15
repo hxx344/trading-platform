@@ -16,7 +16,9 @@ import {
 } from '../service/feishu-card.ts';
 import type { StoredAlertHistoryRow, StoredAlertRuleState } from './store.ts';
 import {
+  FUNDING_ARB_BASIS_LABEL,
   FUNDING_ARB_VENUES,
+  compareOpportunityRows,
   evaluateBetterLegRecommendation,
   isFundingArbCategory,
   isFundingArbVenueId,
@@ -29,6 +31,7 @@ import {
   type FundingArbOpportunityRow,
   type FundingArbVenueId,
   type FundingArbWindow,
+  type PairSettledLookup,
   type PairStabilityLookup,
   type WatchlistPairEvalView,
 } from './types.ts';
@@ -276,6 +279,16 @@ const fmtDays = (days: number | null): string => (days === null ? '—' : `${day
 const gradeText = (grade: string | null | undefined): string =>
   grade === 'high' ? '高稳' : grade === 'medium' ? '中稳' : grade === 'low' ? '低稳' : '样本不足';
 
+function historyLabel(row: FundingArbOpportunityRow, window: FundingArbWindow): string {
+  const source = row.historySource === 'settled' ? FUNDING_ARB_BASIS_LABEL.settled
+    : row.historySource === 'sampled' ? FUNDING_ARB_BASIS_LABEL.hist : '历史均值';
+  return `${window} ${source}`;
+}
+
+function historyText(row: FundingArbOpportunityRow, window: FundingArbWindow): string {
+  return `${historyLabel(row, window)} ${row.historyMeanAnn === null ? '—' : fmtSignedPct(row.historyMeanAnn)}`;
+}
+
 function ensureCardWithinBudget(card: FeishuCard, fallbackTitle: string, fallbackText: string, template: FeishuCardTemplate, now: number): FeishuCard {
   if (utf8ByteLength(JSON.stringify(card)) <= MAX_ALERT_CARD_BYTES) return card;
   return buildFeishuCard({
@@ -292,27 +305,27 @@ export function buildOpportunityCard(row: FundingArbOpportunityRow, window: Fund
   const shortName = venueDisplayName(row.shortVenue);
   const title = `资金费套利机会 · ${row.symbol}（多 ${longName} / 空 ${shortName}）`;
   const stab = row.stability;
-  const meanStr = stab ? fmtSignedPct(stab.meanDiff) : '—';
+  const meanStr = row.historyMeanAnn === null ? '—' : fmtSignedPct(row.historyMeanAnn);
   const sameDirStr = stab?.sameDirPct !== null && stab?.sameDirPct !== undefined ? `${stab.sameDirPct.toFixed(0)}%` : '—';
-  const text = `【跨所资金费套利机会】${row.symbol} 多 ${longName}(${fmtSignedPct(row.longAnn)}) / 空 ${shortName}(${fmtSignedPct(row.shortAnn)})，实时净年化 ${fmtSignedPct(row.netAnn)}，${window} 均值 ${meanStr}（${gradeText(stab?.grade)}，同向 ${sameDirStr}），Taker 回本 ${fmtDays(row.cost.paybackDays)}，开仓基差 ${fmtBps(row.book.openSpreadBps)}`;
+  const text = `【跨所资金费套利机会】${row.symbol} 多 ${longName}(${fmtSignedPct(row.longAnn)}) / 空 ${shortName}(${fmtSignedPct(row.shortAnn)})，实时净年化 ${fmtSignedPct(row.netAnn)}，${historyText(row, window)}（本地采样${gradeText(stab?.grade)}，同向 ${sameDirStr}），Taker 回本 ${fmtDays(row.cost.paybackDays)}，开仓基差 ${fmtBps(row.book.openSpreadBps)}`;
 
   const card = ensureCardWithinBudget(
     buildFeishuCard({
       template: 'turquoise',
       title,
-      subtitle: `${formatFeishuStamp(now)} · ${window} 稳定度 ${gradeText(stab?.grade)}`,
+      subtitle: `${formatFeishuStamp(now)} · ${window} 本地采样稳定度 ${gradeText(stab?.grade)}`,
       summary: text,
       elements: [
         cardColumns([
           cardMetric('实时净年化', fmtSignedPct(row.netAnn), { color: 'green', sub: `约 ${row.dailyBps.toFixed(1)} bp/天` }),
-          cardMetric(`${window} 均值`, meanStr, { color: 'blue', sub: `同向 ${sameDirStr} · 翻号 ${stab?.flips ?? 0}` }),
+          cardMetric(historyLabel(row, window), meanStr, { color: 'blue', sub: `本地同向 ${sameDirStr} · 翻号 ${stab?.flips ?? 0}` }),
           cardMetric('Taker 回本', fmtDays(row.cost.paybackDays), { sub: row.cost.roundTripBps !== null ? `成本 ${row.cost.roundTripBps.toFixed(1)} bp` : '成本待核' }),
         ], { background: 'grey', padding: '10px' }),
         cardDivider(),
         cardText(`做多腿：${longName}（${row.longSymbol}）年化 ${fmtSignedPct(row.longAnn)}`, 'normal', 'default'),
         cardText(`做空腿：${shortName}（${row.shortSymbol}）年化 ${fmtSignedPct(row.shortAnn)}`, 'normal', 'default'),
         cardText(`实时基差：开仓 ${fmtBps(row.book.openSpreadBps)} ｜ 平仓 ${fmtBps(row.book.closeSpreadBps)}`, 'notation', 'grey'),
-        cardText('仅公开行情与 15m 录制统计，实盘请先核对盘口深度与账户费率。', 'notation', 'grey'),
+        cardText('稳定度按本地 15 分钟采样计算，实盘请先核对盘口深度与账户费率。', 'notation', 'grey'),
       ],
     }),
     title,
@@ -327,7 +340,7 @@ export function buildOpportunityBatchSummaryCard(rows: readonly FundingArbOpport
   const title = `资金费套利机会汇总（本轮另发现 ${rows.length} 组）`;
   const shown = rows.slice(0, 10);
   const lines = shown.map(r =>
-    `• ${r.symbol} 多 ${venueDisplayName(r.longVenue)} / 空 ${venueDisplayName(r.shortVenue)}：实时 ${fmtSignedPct(r.netAnn)}，${window}均值 ${r.stability ? fmtSignedPct(r.stability.meanDiff) : '—'}（${gradeText(r.stability?.grade)}），回本 ${fmtDays(r.cost.paybackDays)}`,
+    `• ${r.symbol} 多 ${venueDisplayName(r.longVenue)} / 空 ${venueDisplayName(r.shortVenue)}：实时 ${fmtSignedPct(r.netAnn)}，${historyText(r, window)}（本地采样${gradeText(r.stability?.grade)}），回本 ${fmtDays(r.cost.paybackDays)}`,
   );
   if (rows.length > shown.length) {
     lines.push(`…另有 ${rows.length - shown.length} 组稳定机会，请在平台「资金费套利」页面查看。`);
@@ -338,7 +351,7 @@ export function buildOpportunityBatchSummaryCard(rows: readonly FundingArbOpport
       template: 'turquoise',
       title,
       subtitle: formatFeishuStamp(now),
-      summary: `${title} · 最高 ${shown[0] ? `${shown[0].symbol} ${fmtSignedPct(shown[0].netAnn)}` : ''}`,
+      summary: shown[0] ? `${title} · ${shown[0].symbol} ${historyText(shown[0], window)}` : title,
       elements: [
         ...lines.map(l => cardText(l, 'normal', 'default')),
         cardDivider(),
@@ -439,6 +452,7 @@ export interface EvaluateAlertsInput {
   watchlistEvals: readonly WatchlistPairEvalView[];
   states: ReadonlyMap<string, StoredAlertRuleState>;
   lookupStability: PairStabilityLookup;
+  lookupSettled?: PairSettledLookup;
 }
 
 export interface EvaluateAlertsOutput {
@@ -468,11 +482,30 @@ function cooldownOk(lastTriggeredAt: number | null, cooldownMs: number, now: num
   return lastTriggeredAt === null || now - lastTriggeredAt >= cooldownMs;
 }
 
+// L228：先核对上次触发的目标，缺腿或丢失共同历史导致推荐消失，不能视作提升回落。
+function canRearmBetterLeg(input: EvaluateAlertsInput, row: FundingArbOpportunityRow, meta: string | null): boolean {
+  if (!meta) return true; // 兼容旧版未记录目标的告警状态
+  let previous: Pick<FundingArbBetterLegRecommendation, 'targetLongVenue' | 'targetShortVenue' | 'liftBasis'>;
+  try {
+    previous = JSON.parse(meta);
+  } catch {
+    return false;
+  }
+  const legs = input.snapshot.byAsset.get(row.assetKey);
+  const long = legs?.find(l => l.venue === previous?.targetLongVenue);
+  const short = legs?.find(l => l.venue === previous?.targetShortVenue);
+  if (!long || !short || long.marketStatus === 'closed' || short.marketStatus === 'closed') return false;
+  if (previous.liftBasis === 'current') return true;
+  const window = input.config.oppWindow;
+  if (row.historySource === 'settled' && input.lookupSettled?.(long, short, window)) return true;
+  return Boolean(row.stability?.sufficient && input.lookupStability(row.assetKey, long.venue, short.venue, window)?.sufficient);
+}
+
 /**
  * 纯函数评估一轮全市场与自选对告警规则（严格遵循 L228：过期/缺腿/休市既不触发也不重武装）。
  */
 export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAlertsOutput {
-  const { now, config, snapshot, allPairs, watchlistEvals, states, lookupStability } = input;
+  const { now, config, snapshot, allPairs, watchlistEvals, states, lookupStability, lookupSettled } = input;
   if (!config.enabled) return { actions: [], stateUpdates: [] };
 
   const actions: EvaluatedAlertAction[] = [];
@@ -490,7 +523,7 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
 
     for (const row of allPairs) {
       // L228：休市或缺少充分历史时，跳过且不改变 armed 状态
-      if (row.anyClosed) continue;
+      if (row.anyClosed || row.historyMeanAnn === null) continue;
       if (!catSet.has(row.category)) continue;
       if (venueSet && (!venueSet.has(row.longVenue) || !venueSet.has(row.shortVenue))) continue;
 
@@ -508,7 +541,7 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
         gradeOk
         && stab
         && !stab.directionFlipped
-        && stab.meanDiff >= minGapDec
+        && row.historyMeanAnn >= minGapDec
         && row.netAnn >= minGapDec
         && paybackOk,
       );
@@ -519,14 +552,13 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
         }
       } else if (!st.armed) {
         // 迟滞重武装：仅当本对双腿在线未休市且当前与历史均回落至阈值的 80% 以下
-        const histBelow = !stab?.sufficient || stab.meanDiff < rearmDec;
-        if (row.netAnn < rearmDec && histBelow) {
+        if (row.netAnn < rearmDec && row.historyMeanAnn < rearmDec) {
           setUpdate({ ...st, armed: true, lastValue: row.netAnn, updatedAt: now });
         }
       }
     }
 
-    qualified.sort((a, b) => (b.row.stability?.meanDiff ?? b.row.netAnn) - (a.row.stability?.meanDiff ?? a.row.netAnn));
+    qualified.sort((a, b) => compareOpportunityRows(a.row, b.row, 'histGapDesc'));
 
     if (qualified.length > 0) {
       const individualCount = qualified.length <= MAX_OPP_CARDS_PER_CYCLE
@@ -543,7 +575,7 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
           symbol: row.symbol,
           longVenue: row.longVenue,
           shortVenue: row.shortVenue,
-          message: `发现稳定套利机会：${row.symbol} 多 ${venueDisplayName(row.longVenue)} / 空 ${venueDisplayName(row.shortVenue)}（实时 ${fmtSignedPct(row.netAnn)}，${config.oppWindow}均值 ${row.stability ? fmtSignedPct(row.stability.meanDiff) : '—'}）`,
+          message: `发现稳定套利机会：${row.symbol} 多 ${venueDisplayName(row.longVenue)} / 空 ${venueDisplayName(row.shortVenue)}（实时 ${fmtSignedPct(row.netAnn)}，${historyText(row, config.oppWindow)}）`,
           text,
           card,
         });
@@ -562,7 +594,7 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
           symbol: `${first.symbol} 等 ${overflowRows.length} 组`,
           longVenue: first.longVenue,
           shortVenue: first.shortVenue,
-          message: `本轮合并汇总 ${overflowRows.length} 组稳定套利机会（最高 ${first.symbol} ${fmtSignedPct(first.netAnn)}）`,
+          message: `本轮合并汇总 ${overflowRows.length} 组稳定套利机会（最高 ${first.symbol} ${historyText(first, config.oppWindow)}）`,
           text,
           card,
         });
@@ -597,7 +629,7 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
           const headline = `净资金费差已收窄至 ${fmtSignedPct(row.netAnn)}（低于阈值 ${thPct.toFixed(1)}%）`;
           const detailLines = [
             `做多 ${venueDisplayName(row.longVenue)} ${fmtSignedPct(row.longAnn)} ｜ 做空 ${venueDisplayName(row.shortVenue)} ${fmtSignedPct(row.shortAnn)}`,
-            `${config.oppWindow} 均值 ${row.stability ? fmtSignedPct(row.stability.meanDiff) : '样本不足'}`,
+            historyText(row, config.oppWindow),
             ...(rec.note ? [`备注：${rec.note}`] : []),
           ];
           const { text, card } = buildWatchlistAlertCard({ kind: 'watch_gap_narrow', severity: 'warning', row, headline, detailLines, now });
@@ -689,6 +721,7 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
           execMode: 'taker',
           varTier: '1k',
           lookupStability,
+          lookupSettled,
           minLiftAnn: 0,
         });
         const qualifies = Boolean(
@@ -702,9 +735,11 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
         if (qualifies && bestAlt) {
           if (st.armed && cooldownOk(st.lastTriggeredAt, betterCooldownMs, now)) {
             const targetDesc = `多 ${venueDisplayName(bestAlt.targetLongVenue)} / 空 ${venueDisplayName(bestAlt.targetShortVenue)}`;
-            const headline = `发现更优组合：${targetDesc}（净年化提升 ${fmtSignedPct(bestAlt.liftAnn)}）`;
+            const basis = bestAlt.liftBasis === 'current' ? FUNDING_ARB_BASIS_LABEL.current
+              : `${config.oppWindow} ${FUNDING_ARB_BASIS_LABEL[bestAlt.liftBasis]}`;
+            const headline = `发现更优组合：${targetDesc}（按${basis}，净年化提升 ${fmtSignedPct(bestAlt.liftAnn)}）`;
             const detailLines = [
-              `目标实时净年化 ${fmtSignedPct(bestAlt.targetNetAnn)} ｜ ${config.oppWindow}稳定度 ${gradeText(bestAlt.targetGrade)}`,
+              `目标实时净年化 ${fmtSignedPct(bestAlt.targetNetAnn)} ｜ ${config.oppWindow} 本地采样稳定度 ${gradeText(bestAlt.targetGrade)}`,
               `换腿成本估算 ${bestAlt.switchCostBps !== null ? `${bestAlt.switchCostBps.toFixed(1)} bp` : '—'} ｜ 切换回本 ${fmtDays(bestAlt.switchPaybackDays)}`,
               ...(rec.note ? [`备注：${rec.note}`] : []),
             ];
@@ -728,9 +763,15 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
               text,
               card,
             });
-            setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: bestAlt.liftAnn, updatedAt: now });
+            const { targetLongVenue, targetShortVenue, liftBasis } = bestAlt;
+            const meta = JSON.stringify({ targetLongVenue, targetShortVenue, liftBasis });
+            setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: bestAlt.liftAnn, meta, updatedAt: now });
           }
-        } else if (!st.armed && (!bestAlt || bestAlt.liftAnn < deltaDec * BETTER_LEG_REARM_RATIO)) {
+        } else if (
+          !st.armed
+          && (!bestAlt || bestAlt.liftAnn < deltaDec * BETTER_LEG_REARM_RATIO)
+          && canRearmBetterLeg(input, row, st.meta)
+        ) {
           setUpdate({ ...st, armed: true, lastValue: bestAlt?.liftAnn ?? 0, updatedAt: now });
         }
       }

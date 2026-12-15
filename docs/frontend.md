@@ -1463,6 +1463,8 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 
 ## 跨所资金费套利监控页（`#/funding-arb`，R2，回滚版本 v0.287.1）
 
+- **已结算优先（R2，回滚 v0.288.2）**。榜单、自选与详情标明历史净年化的来源、回本实际依据及本地采样稳定度。进入详情沿用所选窗口和成本设置。结算历史按合约在后台分批回补，前端复用原轮询。曲线和同向、翻转统计只用本地样本。详见 [统计口径](funding-arb.md#41-历史均值与回本优先采用已结算费率r2回滚-v02882)。
+
 - **对照与定位**：工作台无同功能页面；挂载在侧栏「策略与风险」工作区 `资金费组合` 之后（`#/funding-arb` 与 `#/funding-arb/<crypto|equity>/<SYMBOL>`，两列同排零增高，`shell.modules.fundingArb` 为真时显示）。组件（`web/src/FundingArbPage.tsx`、`web/src/FundingArbAlertsPanel.tsx`、`web/src/funding-arb-form.ts`）与专属样式（`web/src/funding-arb.css`）全量懒加载，不改动首屏 `styles.css`，零内联 `style=`、零 `<script>`、复用已有 `Scale` 图标，满足 600 KB 首屏预算与严格 CSP。
 - **页面区块**：页头（12 所在线健康胶囊与展开状态面板、折叠式飞书 Card 2.0 告警配置面板、单飞 10s 冷却「立即刷新」）、4 格核心 KPI、自选套利对（上限 50 组，含实时净年化、历史稳定度、实盘开/平盘口价差、同币种更优腿推荐横幅、内联新增/编辑与二次确认移除）、全市场机会榜（`每币最优`/`全部组合`、`24h`/`3d`/`7d`、`Taker`/`Maker`、Var `base`/`1k`/`100k`、历史/实时回本口径、分类/场所/稳定度/排序/搜索筛选、分页与合资格原生跨所套利一键跳转）；单币详情页提供双腿选择器与方向互换、3 线同步 `SvgPlot` 历史走势（>30 分钟断线 + 0% 基线）、按需真实已结算资金费率核验卡（Variational/Kraken 显式标注不支持）与 12 所横向对比矩阵。
 - **本地预览、验证与回滚**：离线零外网替身 `pnpm build:web; node scripts/dev-funding-arb.ts [--port 4745]`；无 DOM 纯函数单测 `web/test/funding-arb-form.test.mjs`，真实无头 Chrome `1280×800`（全量 28 项侧栏零纵向滚动）与 `390×844` 验收 `web/browser/funding-arb.test.mjs`。**回滚**：`sudo bash install.sh --version v0.287.1`（独立库 `funding-arb.sqlite` 留存磁盘无害，无配置/主库/systemd 变更）。

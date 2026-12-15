@@ -1,12 +1,12 @@
 // 跨所资金费套利监控（fundingArb）后台采集、查询视图、按需已结算核验与告警调度（docs/funding-arb.md）。
 // - 每 60s 采样（扣除执行耗时，L049），每 15m 桶将跨所标的（>=2 有效场所）单腿费率写入 funding-arb.sqlite；
 // - 零开销复用 monitor.perpetual.liveQuotes() 与 varDirectory.allDetails()；无监控时按需启用 4 所公开 REST 回退；
-// - 后台绝不批量拉取交易所已结算历史，仅在 detailView() 中按需核验（带 5m 短期缓存与 anySignal 超时保护，L206）。
+// - 后台分批登记已结算历史，列表同步读缓存，稳定度仍仅基于本地样本。
 import { anySignal } from '../any-signal.mjs';
 import { ContractError } from '../contracts.ts';
 import type { FeishuCard } from '../service/feishu-card.ts';
-import type { PerpetualFundingHistoryReport, PerpetualFundingLeg } from '../vendor/perpetual-funding-history.ts';
-import type { PerpetualQuote } from '../vendor/perpetual-types.ts';
+import type { PerpetualFundingHistoryReport } from '../vendor/perpetual-funding-history.ts';
+import { createSettledHistory, SETTLED_POLL_MS } from './settled.ts';
 import { createExternalFundingCollector } from '../var-screener/external-funding.ts';
 import type { VarListingDetail } from '../var-screener/feed.ts';
 import type { VarScreenerView } from '../var-screener/model.ts';
@@ -47,8 +47,6 @@ import {
   type FundingArbOpportunityRow,
   type FundingArbPaybackBasis,
   type FundingArbRefreshResult,
-  type FundingArbSettledLegView,
-  type FundingArbSettledSummaryView,
   type FundingArbStateQuery,
   type FundingArbStateView,
   type FundingArbVarTier,
@@ -61,10 +59,6 @@ import {
 
 export const FUNDING_ARB_SAMPLE_MS = 60_000;
 export const FUNDING_ARB_REFRESH_COOLDOWN_MS = 10_000;
-const SETTLED_SINGLE_LEG_CACHE_MS = 5 * 60_000;
-const SETTLED_FETCH_TIMEOUT_MS = 8_000;
-const SETTLED_CHUNK_MS = 3.5 * 86_400_000;
-const HOUR_MS = 3_600_000;
 
 export interface FundingArbPerpetualReader {
   running(): boolean;
@@ -75,6 +69,8 @@ export interface FundingArbPerpetualReader {
     symbol: string,
     range: { from: number; to: number },
     signal: AbortSignal,
+    expected?: string,
+    listedAt?: number | null,
   ) => Promise<{ time: number; rate: number }[]>;
 }
 
@@ -143,158 +139,6 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-function summarizeSettledRecords(
-  venue: FundingArbVenueId,
-  symbol: string,
-  records: readonly { time: number; rate: number }[],
-  now: number,
-  status: FundingArbSettledLegView['status'],
-  reason: string,
-  fetchedAt: number | null,
-  coverageFrom?: number | null,
-): FundingArbSettledLegView {
-  const calc = (hours: number): { count: number; sumPct: number | null; ann: number | null } => {
-    const from = now - hours * HOUR_MS;
-    let sum = 0;
-    let count = 0;
-    for (const r of records) {
-      if (r.time > from && r.time <= now) {
-        sum += r.rate;
-        count++;
-      }
-    }
-    if (count === 0) return { count: 0, sumPct: null, ann: null };
-    const sumPct = round6(sum * 100);
-    // 若已知覆盖起点晚于该统计窗口起点，仅返回已发生累计值，不按满窗口分母摊薄年化
-    const windowCovered = coverageFrom === undefined || coverageFrom === null || coverageFrom <= from;
-    const ann = windowCovered ? round6(sum * (8760 / hours)) : null;
-    return { count, sumPct, ann };
-  };
-
-  const w24 = calc(24);
-  const w72 = calc(72);
-  const w168 = calc(168);
-  const coverageIncomplete = coverageFrom !== undefined && coverageFrom !== null && coverageFrom > now - 168 * HOUR_MS;
-  const effectiveStatus = status === 'ready' && coverageIncomplete
-    ? 'partial'
-    : status;
-  const effectiveReason = reason || (effectiveStatus === 'partial' && coverageIncomplete
-    ? '已结算历史覆盖不足 7 天，较长窗口年化暂不摊薄计算'
-    : '');
-
-  return {
-    venue,
-    symbol,
-    status: effectiveStatus,
-    reason: effectiveReason,
-    count24h: w24.count,
-    count3d: w72.count,
-    count7d: w168.count,
-    sum24hPct: w24.sumPct,
-    sum3dPct: w72.sumPct,
-    sum7dPct: w168.sumPct,
-    ann24h: w24.ann,
-    ann3d: w72.ann,
-    ann7d: w168.ann,
-    fetchedAt,
-  };
-}
-
-function legFromPerpetualReport(
-  venue: FundingArbVenueId,
-  symbol: string,
-  leg: PerpetualFundingLeg | undefined,
-  now: number,
-): FundingArbSettledLegView {
-  if (!leg) {
-    return {
-      venue,
-      symbol,
-      status: 'pending',
-      reason: '正在排队拉取已结算资金费历史',
-      count24h: 0,
-      count3d: 0,
-      count7d: 0,
-      sum24hPct: null,
-      sum3dPct: null,
-      sum7dPct: null,
-      ann24h: null,
-      ann3d: null,
-      ann7d: null,
-      fetchedAt: null,
-    };
-  }
-  if (leg.status === 'unsupported') {
-    return {
-      venue,
-      symbol,
-      status: 'unsupported',
-      reason: leg.error || '该合约暂不支持已结算资金费查询',
-      count24h: 0,
-      count3d: 0,
-      count7d: 0,
-      sum24hPct: null,
-      sum3dPct: null,
-      sum7dPct: null,
-      ann24h: null,
-      ann3d: null,
-      ann7d: null,
-      fetchedAt: leg.fetchedAt,
-    };
-  }
-  if (leg.status === 'error' && leg.records.length === 0) {
-    return {
-      venue,
-      symbol,
-      status: 'error',
-      reason: leg.error || '已结算历史拉取失败',
-      count24h: 0,
-      count3d: 0,
-      count7d: 0,
-      sum24hPct: null,
-      sum3dPct: null,
-      sum7dPct: null,
-      ann24h: null,
-      ann3d: null,
-      ann7d: null,
-      fetchedAt: leg.fetchedAt,
-    };
-  }
-  if (leg.records.length === 0) {
-    return {
-      venue,
-      symbol,
-      status: leg.backfillComplete === false ? 'pending' : 'partial',
-      reason: leg.backfillComplete === false ? '正在回补已结算资金费，请几秒后刷新' : '近 7 天暂无已结算记录',
-      count24h: 0,
-      count3d: 0,
-      count7d: 0,
-      sum24hPct: null,
-      sum3dPct: null,
-      sum7dPct: null,
-      ann24h: null,
-      ann3d: null,
-      ann7d: null,
-      fetchedAt: leg.fetchedAt,
-    };
-  }
-  const st: FundingArbSettledLegView['status'] = leg.status === 'ready'
-    ? (leg.backfillComplete === false ? 'partial' : 'ready')
-    : leg.status === 'error'
-      ? 'stale'
-      : 'pending';
-  return summarizeSettledRecords(
-    venue,
-    symbol,
-    leg.records,
-    now,
-    st,
-    leg.error || (leg.backfillComplete === false ? '已返回近期结算，较早历史回补中' : ''),
-    leg.fetchedAt,
-    leg.coverage?.from ?? null,
-  );
-}
-
 export function createFundingArbFeed(options: FundingArbFeedOptions = {}): FundingArbFeed {
   const now = options.now ?? Date.now;
   const log = options.log ?? (line => process.stderr.write(`${line}\n`));
@@ -336,8 +180,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
   let inflightRefresh: Promise<FundingArbRefreshResult> | null = null;
   let lastTestAlertAt = 0;
 
-  // 单腿 legFunding 短期内存缓存（仅在无法经 fundingHistory 缓存配对时使用，5 分钟过期，上限 60 条）
-  const singleLegSettledCache = new Map<string, { fetchedAt: number; coverageFrom: number; records: { time: number; rate: number }[] }>();
+  const history = createSettledHistory(() => options.perpetual?.(), now, stopController.signal);
 
   function currentAlertConfig(): FundingArbAlertConfig {
     return decodeStoredAlertConfig(store.getAlertConfigRow().configJson);
@@ -358,6 +201,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       varDirectory: varDir,
       varScreenerView: varDir ? null : varScreenerFallback,
     });
+    history.sync(snapshot, store.listWatchlist());
     latestSnapshot = snapshot;
     return snapshot;
   }
@@ -394,6 +238,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     const lookupStability = (assetKey: string, longVenue: FundingArbVenueId, shortVenue: FundingArbVenueId, window: FundingArbWindow) =>
       store.pairStability(assetKey, longVenue, shortVenue, window, ts);
 
+    const lookupSettled = history.lookup(ts);
     return records.map(record => {
       const legs = snapshot.byAsset.get(record.assetKey) ?? [];
       const longLeg = legs.find(l => l.venue === record.longVenue);
@@ -414,6 +259,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       const opportunity = buildOpportunityRow(longLeg, shortLeg, legs.length, {
         ...optionsEval,
         lookupStability,
+        lookupSettled,
         watchedId: record.id,
       });
 
@@ -424,7 +270,9 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
             window: optionsEval.window,
             execMode: optionsEval.execMode,
             varTier: optionsEval.varTier,
+            paybackBasis: optionsEval.paybackBasis,
             lookupStability,
+            lookupSettled,
             minLiftAnn: 0.05,
           })
         : null;
@@ -440,6 +288,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     const lookupStability = (assetKey: string, longVenue: FundingArbVenueId, shortVenue: FundingArbVenueId, window: FundingArbWindow) =>
       store.pairStability(assetKey, longVenue, shortVenue, window, ts);
 
+    const lookupSettled = history.lookup(ts);
     const watchlistRecords = store.listWatchlist();
     const watchlistMap = new Map<string, string>();
     for (const r of watchlistRecords) {
@@ -452,6 +301,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       varTier: '1k',
       paybackBasis: 'hist',
       lookupStability,
+      lookupSettled,
       watchlistMap,
     });
     const watchlistEvals = evaluateWatchlist(
@@ -468,6 +318,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       watchlistEvals,
       states,
       lookupStability,
+      lookupSettled,
     });
 
     for (const update of stateUpdates) {
@@ -517,279 +368,9 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     }
     const snapshot = captureSyncSnapshot(varScreenerFallback);
     persistSnapshotBuckets(snapshot);
-    runAlertEvaluation(snapshot);
+    await history.poll();
+    if (latestSnapshot === snapshot && !stopController.signal.aborted && !signal?.aborted) runAlertEvaluation(snapshot);
     return snapshot;
-  }
-
-  async function fetchSingleLegSettled(
-    perp: FundingArbPerpetualReader,
-    leg: FundingArbVenueLeg,
-    ts: number,
-    signal?: AbortSignal,
-  ): Promise<FundingArbSettledLegView> {
-    if (!perp.legFunding) {
-      return {
-        venue: leg.venue,
-        symbol: leg.contractSymbol,
-        status: 'error',
-        reason: '当前行情源未提供单腿已结算历史接口',
-        count24h: 0,
-        count3d: 0,
-        count7d: 0,
-        sum24hPct: null,
-        sum3dPct: null,
-        sum7dPct: null,
-        ann24h: null,
-        ann3d: null,
-        ann7d: null,
-        fetchedAt: null,
-      };
-    }
-
-    const cacheKey = `${leg.venue}:${leg.contractSymbol}`;
-    const cached = singleLegSettledCache.get(cacheKey);
-    if (cached && ts - cached.fetchedAt <= SETTLED_SINGLE_LEG_CACHE_MS) {
-      const hasRecords = cached.records.length > 0;
-      return summarizeSettledRecords(
-        leg.venue,
-        leg.contractSymbol,
-        cached.records,
-        ts,
-        hasRecords ? 'ready' : 'partial',
-        hasRecords ? '' : '近 7 天暂无已结算记录',
-        cached.fetchedAt,
-        cached.coverageFrom,
-      );
-    }
-
-    try {
-      const combined = anySignal([signal, stopController.signal], SETTLED_FETCH_TIMEOUT_MS);
-      const mid = Math.floor(ts - SETTLED_CHUNK_MS);
-      const from = Math.floor(ts - 7 * 86_400_000);
-      const [older, newer] = await Promise.all([
-        perp.legFunding(leg.venue, leg.contractSymbol, { from, to: mid }, combined),
-        perp.legFunding(leg.venue, leg.contractSymbol, { from: mid + 1, to: ts }, combined),
-      ]);
-      const dedup = new Map<number, number>();
-      for (const r of [...older, ...newer]) dedup.set(r.time, r.rate);
-      const merged = [...dedup.entries()].sort(([a], [b]) => a - b).map(([time, rate]) => ({ time, rate }));
-      singleLegSettledCache.set(cacheKey, { fetchedAt: ts, coverageFrom: from, records: merged });
-      if (singleLegSettledCache.size > 60) {
-        const oldestKey = singleLegSettledCache.keys().next().value;
-        if (oldestKey) singleLegSettledCache.delete(oldestKey);
-      }
-      return summarizeSettledRecords(
-        leg.venue,
-        leg.contractSymbol,
-        merged,
-        ts,
-        merged.length > 0 ? 'ready' : 'partial',
-        merged.length > 0 ? '' : '近 7 天暂无已结算记录',
-        ts,
-        from,
-      );
-    } catch (error) {
-      const code = (error as { code?: unknown })?.code;
-      const msg = error instanceof Error ? error.message.slice(0, 120) : '查询已结算历史失败';
-      return {
-        venue: leg.venue,
-        symbol: leg.contractSymbol,
-        status: code === 'UNSUPPORTED' ? 'unsupported' : 'error',
-        reason: msg,
-        count24h: 0,
-        count3d: 0,
-        count7d: 0,
-        sum24hPct: null,
-        sum3dPct: null,
-        sum7dPct: null,
-        ann24h: null,
-        ann3d: null,
-        ann7d: null,
-        fetchedAt: null,
-      };
-    }
-  }
-
-  async function resolveSettledForPair(
-    longLeg: FundingArbVenueLeg,
-    shortLeg: FundingArbVenueLeg,
-    assetLegs: readonly FundingArbVenueLeg[],
-    ts: number,
-    signal?: AbortSignal,
-  ): Promise<FundingArbSettledSummaryView> {
-    const unsupportedView = (leg: FundingArbVenueLeg, reason: string): FundingArbSettledLegView => ({
-      venue: leg.venue,
-      symbol: leg.contractSymbol,
-      status: 'unsupported',
-      reason,
-      count24h: 0,
-      count3d: 0,
-      count7d: 0,
-      sum24hPct: null,
-      sum3dPct: null,
-      sum7dPct: null,
-      ann24h: null,
-      ann3d: null,
-      ann7d: null,
-      fetchedAt: null,
-    });
-
-    const isSupported = (leg: FundingArbVenueLeg) => Boolean(VENUE_META_MAP.get(leg.venue)?.settledSupported);
-    const longSup = isSupported(longLeg);
-    const shortSup = isSupported(shortLeg);
-
-    const perp = options.perpetual?.() ?? null;
-    if (!perp || !perp.running()) {
-      const unavail = (leg: FundingArbVenueLeg): FundingArbSettledLegView =>
-        !isSupported(leg)
-          ? unsupportedView(
-              leg,
-              leg.venue === 'variational'
-                ? 'Variational 未公开已结算资金费历史接口，请参考本平台 15m 录制曲线'
-                : 'Kraken 公开历史含当前计提周期，暂不作已结算累计',
-            )
-          : {
-              venue: leg.venue,
-              symbol: leg.contractSymbol,
-              status: 'error',
-              reason: '合约行情监控未运行，开启后可按需核验已结算资金费',
-              count24h: 0,
-              count3d: 0,
-              count7d: 0,
-              sum24hPct: null,
-              sum3dPct: null,
-              sum7dPct: null,
-              ann24h: null,
-              ann3d: null,
-              ann7d: null,
-              fetchedAt: null,
-            };
-      return {
-        status: 'unavailable',
-        note: '行情监控永续采集未运行，暂无法按需核验交易所已结算资金费。',
-        long: unavail(longLeg),
-        short: unavail(shortLeg),
-        net24hPct: null,
-        net3dPct: null,
-        net7dPct: null,
-        netAnn24h: null,
-        netAnn3d: null,
-        netAnn7d: null,
-      };
-    }
-
-    let longView: FundingArbSettledLegView | null = !longSup
-      ? unsupportedView(
-          longLeg,
-          longLeg.venue === 'variational'
-            ? 'Variational 未公开已结算资金费历史接口，请参考本平台 15m 录制曲线'
-            : 'Kraken 公开历史含当前计提周期，暂不作已结算累计',
-        )
-      : null;
-    let shortView: FundingArbSettledLegView | null = !shortSup
-      ? unsupportedView(
-          shortLeg,
-          shortLeg.venue === 'variational'
-            ? 'Variational 未公开已结算资金费历史接口，请参考本平台 15m 录制曲线'
-            : 'Kraken 公开历史含当前计提周期，暂不作已结算累计',
-        )
-      : null;
-
-    // 优先使用 monitor.perpetual.fundingHistory（自带 perpetual-cache.sqlite 持久化与后台回补）
-    if (perp.fundingHistory && longSup && shortSup && longLeg.monitorBase && longLeg.monitorBase === shortLeg.monitorBase) {
-      try {
-        const longKey = `${longLeg.venue}:${longLeg.contractSymbol}`;
-        const shortKey = `${shortLeg.venue}:${shortLeg.contractSymbol}`;
-        const report = await perp.fundingHistory({
-          pairs: [{ base: longLeg.monitorBase, longKey, shortKey }],
-        });
-        longView = legFromPerpetualReport(longLeg.venue, longLeg.contractSymbol, report.legs[longKey], ts);
-        shortView = legFromPerpetualReport(shortLeg.venue, shortLeg.contractSymbol, report.legs[shortKey], ts);
-      } catch {
-        // 回落单腿按需查询
-      }
-    }
-
-    // 单侧支持时，若有同 monitorBase 辅助腿则借助 fundingHistory 缓存，否则回落带 5m 缓存的 legFunding
-    const resolveOne = async (target: FundingArbVenueLeg): Promise<FundingArbSettledLegView> => {
-      if (perp.fundingHistory && target.monitorBase) {
-        const helper = assetLegs.find(
-          l => l.venue !== target.venue && isSupported(l) && l.monitorBase === target.monitorBase,
-        );
-        if (helper) {
-          try {
-            const targetKey = `${target.venue}:${target.contractSymbol}`;
-            const helperKey = `${helper.venue}:${helper.contractSymbol}`;
-            const report = await perp.fundingHistory({
-              pairs: [{ base: target.monitorBase, longKey: targetKey, shortKey: helperKey }],
-            });
-            return legFromPerpetualReport(target.venue, target.contractSymbol, report.legs[targetKey], ts);
-          } catch {
-            // 回落 legFunding
-          }
-        }
-      }
-      return fetchSingleLegSettled(perp, target, ts, signal);
-    };
-
-    const [resolvedLong, resolvedShort] = await Promise.all([
-      longView ? Promise.resolve(longView) : resolveOne(longLeg),
-      shortView ? Promise.resolve(shortView) : resolveOne(shortLeg),
-    ]);
-
-    const bothReady = (resolvedLong.status === 'ready' || resolvedLong.status === 'partial')
-      && (resolvedShort.status === 'ready' || resolvedShort.status === 'partial');
-    const net24hPct = bothReady && resolvedLong.sum24hPct !== null && resolvedShort.sum24hPct !== null
-      ? round6(resolvedShort.sum24hPct - resolvedLong.sum24hPct)
-      : null;
-    const net3dPct = bothReady && resolvedLong.sum3dPct !== null && resolvedShort.sum3dPct !== null
-      ? round6(resolvedShort.sum3dPct - resolvedLong.sum3dPct)
-      : null;
-    const net7dPct = bothReady && resolvedLong.sum7dPct !== null && resolvedShort.sum7dPct !== null
-      ? round6(resolvedShort.sum7dPct - resolvedLong.sum7dPct)
-      : null;
-    const netAnn24h = bothReady && resolvedLong.ann24h !== null && resolvedShort.ann24h !== null
-      ? round6(resolvedShort.ann24h - resolvedLong.ann24h)
-      : null;
-    const netAnn3d = bothReady && resolvedLong.ann3d !== null && resolvedShort.ann3d !== null
-      ? round6(resolvedShort.ann3d - resolvedLong.ann3d)
-      : null;
-    const netAnn7d = bothReady && resolvedLong.ann7d !== null && resolvedShort.ann7d !== null
-      ? round6(resolvedShort.ann7d - resolvedLong.ann7d)
-      : null;
-
-    let status: FundingArbSettledSummaryView['status'] = 'ready';
-    let note = '已按需获取双腿交易所历史已结算资金费累计，用于交叉核验预测年化。';
-    if (resolvedLong.status === 'unsupported' && resolvedShort.status === 'unsupported') {
-      status = 'unsupported';
-      note = '双腿均无公开已结算资金费历史接口，请以本平台 15m 录制曲线为准。';
-    } else if (resolvedLong.status === 'unsupported' || resolvedShort.status === 'unsupported') {
-      status = 'partial';
-      const unsupVenue = resolvedLong.status === 'unsupported' ? resolvedLong.venue : resolvedShort.venue;
-      note = `${VENUE_META_MAP.get(unsupVenue)?.name ?? unsupVenue} 暂无公开已结算接口，仅展示对端场所已结算历史作交叉参考。`;
-    } else if (resolvedLong.status === 'pending' || resolvedShort.status === 'pending') {
-      status = 'pending';
-      note = '交易所已结算历史正在后台回补，约 5–10 秒后自动刷新即可看到完整累计。';
-    } else if (resolvedLong.status === 'error' || resolvedShort.status === 'error') {
-      status = 'partial';
-      note = '部分场所已结算历史拉取异常，已保留可用侧数据。';
-    } else if (resolvedLong.status === 'partial' || resolvedShort.status === 'partial') {
-      status = 'partial';
-      note = '已返回近期已结算资金费，较早窗口仍在回补或该合约上市不足 7 天。';
-    }
-
-    return {
-      status,
-      note,
-      long: resolvedLong,
-      short: resolvedShort,
-      net24hPct,
-      net3dPct,
-      net7dPct,
-      netAnn24h,
-      netAnn3d,
-      netAnn7d,
-    };
   }
 
   function buildStateView(partialQuery?: Partial<FundingArbStateQuery>, viewOpts?: { touch?: boolean }): FundingArbStateView {
@@ -812,16 +393,19 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     const lookupStability = (assetKey: string, longVenue: FundingArbVenueId, shortVenue: FundingArbVenueId, window: FundingArbWindow) =>
       store.pairStability(assetKey, longVenue, shortVenue, window, ts);
 
+    const lookupSettled = history.lookup(ts);
     const { allPairs, multiVenueAssets } = buildAllCandidatePairs(snapshot, {
       window: query.window,
       execMode: query.execMode,
       varTier: query.varTier,
       paybackBasis: query.paybackBasis,
       lookupStability,
+      lookupSettled,
       watchlistMap,
     });
 
     const { totalFiltered, totalPages, rows } = filterAndPaginateOpportunities(allPairs, query);
+    if (viewOpts?.touch) history.prioritize(rows);
     const watchlist = evaluateWatchlist(
       snapshot,
       { window: query.window, execMode: query.execMode, varTier: query.varTier, paybackBasis: query.paybackBasis },
@@ -965,6 +549,10 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
         }
       }
 
+      const settled = longLeg && shortLeg
+        ? await history.detail(longLeg, shortLeg, detailOpts.signal)
+        : null;
+      const lookupSettled = history.lookup(now());
       const selectedPair = longLeg && shortLeg
         ? buildOpportunityRow(longLeg, shortLeg, assetLegs.length, {
             window,
@@ -972,6 +560,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
             varTier,
             paybackBasis,
             lookupStability,
+            lookupSettled,
             watchedId: watchlistMap.get(`${parsed.assetKey}\0${longLeg.venue}\0${shortLeg.venue}`) ?? null,
           })
         : null;
@@ -981,7 +570,9 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
             window,
             execMode,
             varTier,
+            paybackBasis,
             lookupStability,
+            lookupSettled,
             minLiftAnn: 0.05,
           })
         : null;
@@ -989,10 +580,6 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       const histData = chosenLongVenue && chosenShortVenue && chosenLongVenue !== chosenShortVenue
         ? store.pairHistory(parsed.assetKey, chosenLongVenue, chosenShortVenue, hours, ts)
         : { points: [], stability: null };
-
-      const settled = longLeg && shortLeg
-        ? await resolveSettledForPair(longLeg, shortLeg, assetLegs, ts, detailOpts.signal)
-        : null;
 
       const meta = store.meta();
       return {
@@ -1145,7 +732,16 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
         // L049：扣除本轮执行耗时，避免采样漂移
         const elapsed = Math.max(0, now() - startedAt);
         const delay = Math.max(1_000, sampleIntervalMs - elapsed);
-        await wait(delay);
+        // 两轮采样之间只查看合约历史服务的本地缓存，不重复采样、不重复评估告警。
+        const deadline = now() + delay;
+        let remaining = delay;
+        while (!isStopped() && remaining > 0) {
+          const step = Math.min(remaining, SETTLED_POLL_MS);
+          await wait(step);
+          if (isStopped() || step === remaining || now() >= deadline) break;
+          await history.poll();
+          remaining = Math.min(remaining - step, deadline - now());
+        }
       }
     },
 

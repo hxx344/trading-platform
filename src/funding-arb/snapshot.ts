@@ -86,6 +86,8 @@ export interface FundingArbRawPerpetualQuote {
   symbol: string;
   base: string;
   rawBase?: string | null;
+  historyIdentity?: string | null;
+  listedAt?: number | null;
   quoteCurrency?: string | null;
   assetClass?: string | null;
   comparable?: boolean | null;
@@ -181,6 +183,8 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
         contractSymbol: quote.symbol,
         quoteCurrency: quote.quoteCurrency || 'USDT',
         monitorBase: quote.base,
+        historyIdentity: quote.historyIdentity,
+        listedAt: quote.listedAt,
         annualized,
         rate: quote.fundingRate,
         intervalHours: roundInterval(quote.fundingIntervalHours),

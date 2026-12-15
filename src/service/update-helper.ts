@@ -5,7 +5,8 @@
 // rollback as the one-line install. Its progress and the installer's last lines go to update-result.json for the page.
 //
 //   node update-helper.ts --dir /var/lib/trading-platform-update --app-dir /opt/trading-platform
-//                         --data-dir /var/lib/trading-platform --request-uid <control UID> --request-gid <control GID> [--recover]
+//                         --data-dir /var/lib/trading-platform --request-uid <control UID> --request-gid <control GID>
+//                         --conf-dir /etc/trading-platform --import-dir /var/lib/trading-platform-import --dex-conf-dir /etc/trading-platform-dex
 //
 // --recover (the unit's ExecStopPost) marks a result the helper left running as interrupted.
 import { spawn, spawnSync } from 'node:child_process';
@@ -32,6 +33,8 @@ export const RELEASE_BASE = `https://github.com/${RELEASE_REPO}/releases`;
 
 export interface Owner { uid: number; gid: number }
 
+type InstallerPaths = Record<'TP_APP_DIR' | 'TP_CONF_DIR' | 'TP_DATA_DIR' | 'TP_IMPORT_DIR' | 'TP_UPDATE_DIR' | 'TP_DEX_CONF_DIR', string>;
+
 export interface UpdateHelperOptions {
   /** The root-owned update hand-off directory, writable by the requesting account's private group. */
   dir: string;
@@ -39,6 +42,10 @@ export interface UpdateHelperOptions {
   appDir: string;
   /** The service's data directory: its owner is the service account. */
   dataDir: string;
+  /** Rendered by the installer into the root unit. A stale unit can still recover or report a missing path. */
+  confDir?: string;
+  importDir?: string;
+  dexConfDir?: string;
   /** UID/GID rendered into the root-owned update unit. Older single-process units use the owner of dataDir. */
   requestOwner?: Owner;
   checkHandoffDir?: (dir: string) => void;
@@ -48,7 +55,7 @@ export interface UpdateHelperOptions {
   /** Fetches `url` to `target`; throws with the reason. curl by default. */
   download?: (url: string, target: string) => void;
   /** Runs the checked install.sh with the upgrade precondition, handing over each line it prints. */
-  runInstaller?: (script: string, args: string[], onLine: (line: string) => void, appDir: string) => Promise<number>;
+  runInstaller?: (script: string, args: string[], onLine: (line: string) => void, paths: InstallerPaths) => Promise<number>;
   now?: () => number;
   log?: (line: string) => void;
 }
@@ -100,9 +107,9 @@ function curl(url: string, target: string): void {
   if (run.status !== 0) throw new Error(`下载失败：${url}（${(run.stderr || `curl 退出代码 ${run.status}`).trim().slice(0, 200)}）`);
 }
 
-function bash(script: string, args: string[], onLine: (line: string) => void, appDir: string): Promise<number> {
+function bash(script: string, args: string[], onLine: (line: string) => void, paths: InstallerPaths): Promise<number> {
   return new Promise((resolve, reject) => {
-    const child = spawn('bash', [script, ...args], { cwd: '/', env: { ...process.env, TP_APP_DIR: appDir }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn('bash', [script, ...args], { cwd: '/', env: { ...process.env, ...paths }, stdio: ['ignore', 'pipe', 'pipe'] });
     for (const stream of [child.stdout, child.stderr]) createInterface({ input: stream, crlfDelay: Infinity }).on('line', onLine);
     child.on('error', reject);
     child.on('close', code => { resolve(code ?? 1); });
@@ -171,6 +178,16 @@ export async function runUpdateHelper(options: UpdateHelperOptions): Promise<boo
   if (!from) { answer({ phase: 'failed', from, message: `${appDir}/current 不是 install.sh 安装的版本，无法在线更新` }); return true; }
   if (compareVersions(request.version, from) <= 0) { answer({ phase: 'failed', from, installed: from, message: `目标版本 ${request.version} 不比已装版本 ${from} 新，未更新` }); return true; }
 
+  const { confDir, importDir, dexConfDir } = options;
+  if (!confDir || !importDir || !dexConfDir || ![confDir, importDir, dexConfDir].every(isAbsolute)) {
+    answer({ phase: 'failed', from, installed: from, message: '更新单元缺少有效安装目录，请沿用原安装路径重新执行一键部署命令' });
+    return true;
+  }
+  const paths: InstallerPaths = {
+    TP_APP_DIR: appDir, TP_CONF_DIR: confDir, TP_DATA_DIR: dataDir,
+    TP_IMPORT_DIR: importDir, TP_UPDATE_DIR: dir, TP_DEX_CONF_DIR: dexConfDir,
+  };
+
   log(`在线更新：${from} → ${request.version}`);
   const output: string[] = [];
   let step: UpdateResult['step'] = 'download', status = `下载 ${request.version} 的安装脚本`;
@@ -216,7 +233,7 @@ export async function runUpdateHelper(options: UpdateHelperOptions): Promise<boo
         if (output.length > OUTPUT_LINES) output.splice(0, output.length - OUTPUT_LINES);
         status = line; dirty = true;
         log(`install.sh: ${line}`);
-      }, appDir);
+      }, paths);
     } catch (error) { code = -1; output.push(`无法运行 install.sh：${message(error)}`); }
     finally { clearInterval(timer); }
     const installed = installedVersion(appDir);
@@ -237,6 +254,7 @@ async function main(): Promise<void> {
   // Not strict: a helper rolled back by install.sh keeps working under a newer unit that passes options it does not know
   // (docs/update.md: the unit's options are only ever added).
   const { values } = parseArgs({ strict: false, options: { dir: { type: 'string' }, 'app-dir': { type: 'string' }, 'data-dir': { type: 'string' },
+    'conf-dir': { type: 'string' }, 'import-dir': { type: 'string' }, 'dex-conf-dir': { type: 'string' },
     'request-uid': { type: 'string' }, 'request-gid': { type: 'string' }, recover: { type: 'boolean' } } });
   const text = (value: string | boolean | undefined): string | undefined => typeof value === 'string' ? value : undefined;
   const dir = text(values.dir), appDir = text(values['app-dir']), dataDir = text(values['data-dir']);
@@ -252,7 +270,8 @@ async function main(): Promise<void> {
     if (recoverUpdateHelper({ dir, appDir, dataDir, requestOwner })) log('更新助手被中断，已把未结束的更新标为中断');
     return;
   }
-  await runUpdateHelper({ dir, appDir, dataDir, requestOwner, log });
+  await runUpdateHelper({ dir, appDir, dataDir, requestOwner, log,
+    confDir: text(values['conf-dir']), importDir: text(values['import-dir']), dexConfDir: text(values['dex-conf-dir']) });
 }
 
 if (import.meta.main) main().catch(error => { process.stderr.write(`更新助手失败：${message(error)}\n`); process.exitCode = 1; });

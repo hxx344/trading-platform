@@ -358,19 +358,20 @@ function helperLayout() {
     if (!(name in files)) throw new Error(`下载失败：${url}`);
     writeFileSync(target, files[name]!);
   };
-  return { root, app, dir, data, request, switchTo, script, sums, download, result: () => readUpdateResult(dir) };
+  const unit = { dir, appDir: app, dataDir: data, confDir: join(root, 'etc'), importDir: join(root, 'workbench'), dexConfDir: join(root, 'etc-dex') };
+  return { root, app, dir, data, unit, request, switchTo, script, sums, download, result: () => readUpdateResult(dir) };
 }
 
 test('在线更新助手：核对 install.sh 后传入持锁升级条件，成功写“已更新”并带输出', async () => {
   const l = helperLayout();
   try {
     const id = l.request('v0.50.0');
-    const runs: { args: string[]; appDir: string; text: string }[] = [];
+    const runs: { args: string[]; paths: Record<string, string>; text: string }[] = [];
     const handled = await runUpdateHelper({
-      dir: l.dir, appDir: l.app, dataDir: l.data, log: () => undefined,
+      ...l.unit, log: () => undefined,
       download: l.download({ SHA256SUMS: l.sums(), 'install.sh': l.script }),
-      runInstaller: async (script, args, onLine, appDir) => {
-        runs.push({ args, appDir, text: readFileSync(script, 'utf8') });
+      runInstaller: async (script, args, onLine, paths) => {
+        runs.push({ args, paths, text: readFileSync(script, 'utf8') });
         const running = l.result();
         assert.equal(running?.phase, 'running');
         assert.equal(running?.step, 'install');
@@ -383,7 +384,10 @@ test('在线更新助手：核对 install.sh 后传入持锁升级条件，成�
     assert.equal(handled, true);
     assert.equal(runs.length, 1);
     assert.deepEqual(runs[0]!.args, ['--version', 'v0.50.0', '--upgrade-from', 'v0.49.1']);
-    assert.equal(runs[0]!.appDir, l.app);
+    assert.deepEqual(runs[0]!.paths, {
+      TP_APP_DIR: l.app, TP_CONF_DIR: l.unit.confDir, TP_DATA_DIR: l.data,
+      TP_IMPORT_DIR: l.unit.importDir, TP_UPDATE_DIR: l.dir, TP_DEX_CONF_DIR: l.unit.dexConfDir,
+    });
     assert.equal(runs[0]!.text, l.script);
     const done = l.result();
     assert.equal(done?.id, id);
@@ -397,6 +401,28 @@ test('在线更新助手：核对 install.sh 后传入持锁升级条件，成�
   } finally { rmSync(l.root, { recursive: true, force: true }); }
 });
 
+test('在线更新助手：旧单元缺少路径或路径无效时在原目录回执，拒绝请求指定目录', async () => {
+  const l = helperLayout();
+  try {
+    let downloads = 0;
+    const options = { ...l.unit, log: () => undefined, download() { downloads++; } };
+    for (const key of ['confDir', 'importDir', 'dexConfDir']) {
+      for (const value of [undefined, 'relative']) {
+        const id = l.request('v0.50.0');
+        await runUpdateHelper({ ...options, [key]: value });
+        assert.equal(l.result()?.id, id);
+        assert.equal(l.result()?.phase, 'failed');
+        assert.match(l.result()?.message ?? '', /缺少有效安装目录/);
+      }
+    }
+    writeFileSync(join(l.dir, UPDATE_REQUEST_FILE), JSON.stringify({ id: randomUUID(), version: 'v0.50.0', at: Date.now(), dataDir: l.app }));
+    await runUpdateHelper(options);
+    assert.match(l.result()?.message ?? '', /不支持的字段：dataDir/);
+    assert.equal(downloads, 0);
+    assert.equal(readInstalledVersion(join(l.app, 'current')).version, 'v0.49.1');
+  } finally { rmSync(l.root, { recursive: true, force: true }); }
+});
+
 test('在线更新助手：下载期间命令行升到更高版本后保留当前部署并要求重新确认', async () => {
   const l = helperLayout();
   try {
@@ -404,7 +430,7 @@ test('在线更新助手：下载期间命令行升到更高版本后保留当�
     const download = l.download({ SHA256SUMS: l.sums(), 'install.sh': l.script });
     let installs = 0;
     await runUpdateHelper({
-      dir: l.dir, appDir: l.app, dataDir: l.data, log: () => undefined,
+      ...l.unit, log: () => undefined,
       download(url, dest) {
         download(url, dest);
         if (url.endsWith('/install.sh')) {
@@ -430,7 +456,7 @@ test('在线更新助手：通过 SHA 校验的旧安装器缺少锁内校验时
     const legacy = '#!/usr/bin/env bash\nexit 0\n';
     let installs = 0;
     await runUpdateHelper({
-      dir: l.dir, appDir: l.app, dataDir: l.data, log: () => undefined,
+      ...l.unit, log: () => undefined,
       download: l.download({ SHA256SUMS: l.sums(legacy), 'install.sh': legacy }),
       async runInstaller() { installs++; return 0; },
     });
@@ -447,18 +473,18 @@ test('在线更新助手：install.sh 与校验清单不一致、安装失败、
   const quiet = () => undefined;
   try {
     l.request('v0.50.0');
-    await runUpdateHelper({ dir: l.dir, appDir: l.app, dataDir: l.data, log: quiet, runInstaller: never, download: l.download({ SHA256SUMS: l.sums('别的内容'), 'install.sh': l.script }) });
+    await runUpdateHelper({ ...l.unit, log: quiet, runInstaller: never, download: l.download({ SHA256SUMS: l.sums('别的内容'), 'install.sh': l.script }) });
     assert.equal(l.result()?.phase, 'failed');
     assert.match(l.result()?.message ?? '', /与 SHA256SUMS 不一致/);
     assert.equal(l.result()?.installed, 'v0.49.1');
 
     l.request('v0.50.0');
-    await runUpdateHelper({ dir: l.dir, appDir: l.app, dataDir: l.data, log: quiet, runInstaller: never, download: l.download({ 'install.sh': l.script }) });
+    await runUpdateHelper({ ...l.unit, log: quiet, runInstaller: never, download: l.download({ 'install.sh': l.script }) });
     assert.match(l.result()?.message ?? '', /下载失败：.*\/download\/v0\.50\.0\/SHA256SUMS/);
 
     l.request('v0.50.0');
     await runUpdateHelper({
-      dir: l.dir, appDir: l.app, dataDir: l.data, log: quiet, download: l.download({ SHA256SUMS: l.sums(), 'install.sh': l.script }),
+      ...l.unit, log: quiet, download: l.download({ SHA256SUMS: l.sums(), 'install.sh': l.script }),
       runInstaller: async (_script, _version, onLine) => { onLine('安装失败：新版本 v0.50.0 启动失败，已回退到 v0.49.1 并确认运行正常；请按上面的日志处理'); onLine('最后一行'); return 1; },
     });
     assert.equal(l.result()?.phase, 'failed');

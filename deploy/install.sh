@@ -85,7 +85,6 @@ CONF_DIR=${TP_CONF_DIR:-/etc/trading-platform}
 # hands the content to the DEX service as an EnvironmentFile, the service account cannot open the file. The content stays
 # readable in /proc/<pid>/environ to processes of that account, so it holds account identifiers only (LESSONS L211).
 DEX_CONF_DIR=${TP_DEX_CONF_DIR:-/etc/trading-platform-dex}
-DEX_KEYS_FILE=$DEX_CONF_DIR/keys.env
 DATA_DIR=${TP_DATA_DIR:-/var/lib/trading-platform}
 UNIT_FILE=${TP_UNIT_FILE:-/etc/systemd/system/$SERVICE.service}
 RELEASE_BASE=${TP_RELEASE_BASE:-https://github.com/$REPO/releases}
@@ -132,7 +131,6 @@ interrupted=0
 token_revocation_pending=0
 revocation_marker="$APP_DIR/.revoking-read-tokens"
 revocation_receipt="$APP_DIR/.read-tokens-revoked"
-revocation_witness="$DATA_DIR/.read-token-start-pending"
 password_launcher="$APP_DIR/password-start"
 password_stage=''
 resume_password_writer=0
@@ -529,6 +527,91 @@ fetch() { # url target
 changes=()
 skipped=()
 
+# A page upgrade must use the directories of the installed units, even on the first upgrade from a helper
+# which passed only TP_APP_DIR. Never source an environment file or read paths from a request or config.json.
+trusted_page_directory() {
+  local dir=$1
+  [[ "$dir" == /* && "$(realpath -e -- "$dir")" == "$dir" ]] || return 1
+  while [[ -n "$dir" ]]; do
+    [[ -d "$dir" && "$(stat -c %u -- "$dir")" == "$EUID" ]] && mode_denies_other_writers "$dir" || return 1
+    [[ "$TEST_MODE" != 1 ]] || break # The sandbox is under /tmp.
+    dir=${dir%/*}
+  done
+}
+installed_unit_dir() { # installer-rendered unit, single ExecStart option, optional file suffix
+  local file=$1 option=$2 suffix=${3:-} path
+  [[ -f "$file" && ! -L "$file" && "$(stat -c '%u:%h' -- "$file")" == "$EUID:1" ]] && mode_denies_other_writers "$file" || return 1
+  path=$(awk -v opt="$option" '/^ExecStart=/ {
+    starts++; for (i=1; i<=NF; i++) if ($i == opt) { value=$(i+1); count++ }
+  } END { if (starts != 1 || count != 1) exit 1; print value }' "$file") || return 1
+  [[ "$path" == /*"$suffix" ]] || return 1
+  path=${path%"$suffix"}
+  # Only literal, canonical paths. No systemd expansion, quoting, sed metacharacters or symlink traversal.
+  [[ "$path" =~ ^/[[:alnum:]_./+-]+$ && "$(realpath -m -- "$path")" == "$path" ]] || return 1
+  printf '%s\n' "$path"
+}
+confirm_page_directories() {
+  local unit="$UNIT_DIR/$SERVICE-update.service" app data update conf queue dex_conf path
+  trusted_page_directory "$UNIT_DIR" || return 1
+  app=$(installed_unit_dir "$unit" --app-dir) && [[ "$app" == "$APP_DIR" ]] || return 1
+  data=$(installed_unit_dir "$unit" --data-dir) && update=$(installed_unit_dir "$unit" --dir) || return 1
+  conf=$(installed_unit_dir "$UNIT_FILE" --config /config.json) && queue=$(installed_unit_dir "$UNIT_FILE" --import-dir) || return 1
+  [[ "$(installed_unit_dir "$UNIT_FILE" --data-dir)" == "$data" &&
+     "$(installed_unit_dir "$UNIT_DIR/$CONTROL.service" --import-dir)" == "$update" ]] || return 1
+  if grep -q '^ExecStart=.* --conf-dir ' "$unit"; then
+    # A stale helper (even at the same version) must not undo a concurrent CLI directory change.
+    dex_conf=$(installed_unit_dir "$unit" --dex-conf-dir) || return 1
+    if [[ -f "$UNIT_DIR/$DEX.service" ]]; then
+      [[ "$(installed_unit_dir "$UNIT_DIR/$DEX.service" --keys-file /keys.env)" == "$dex_conf" ]] || return 1
+    fi
+    [[ "$(installed_unit_dir "$unit" --conf-dir)" == "$conf" && "$(installed_unit_dir "$unit" --import-dir)" == "$queue" &&
+       "${TP_APP_DIR:-}" == "$app" && "${TP_DATA_DIR:-}" == "$data" && "${TP_CONF_DIR:-}" == "$conf" &&
+       "${TP_IMPORT_DIR:-}" == "$queue" && "${TP_UPDATE_DIR:-}" == "$update" && "${TP_DEX_CONF_DIR:-}" == "$dex_conf" ]] || return 1
+  else
+    # Old helpers had no directory arguments for these three paths. Without a DEX unit its path is unknowable.
+    [[ -z "${TP_CONF_DIR:-}${TP_DATA_DIR:-}${TP_IMPORT_DIR:-}${TP_UPDATE_DIR:-}${TP_DEX_CONF_DIR:-}" ]] || return 1
+    dex_conf=$(installed_unit_dir "$UNIT_DIR/$DEX.service" --keys-file /keys.env) || return 1
+  fi
+  for path in "$data" "$queue" "$update" "$dex_conf"; do
+    trusted_page_directory "$(dirname -- "$path")" || return 1
+  done
+  if [[ -e "$dex_conf" || -L "$dex_conf" ]]; then trusted_page_directory "$dex_conf" || return 1; fi
+  trusted_page_directory "$conf" && [[ -f "$conf/config.json" && ! -L "$conf/config.json" &&
+    -d "$data" && -d "$queue" && -d "$update" ]] || return 1
+  CONF_DIR=$conf DATA_DIR=$data IMPORT_DIR=$queue UPDATE_DIR=$update DEX_CONF_DIR=$dex_conf
+}
+lock_install() {
+  exec 9>"$APP_DIR/.install.lock"
+  flock -n 9 || fail '另一个安装进程正在运行。'
+}
+in_legacy_update_unit() {
+  # Old root helpers pass only --version. Kernel membership and PID 1 identify the unit, including an overridden Slice.
+  local unit="$SERVICE-update.service" controllers group expected
+  [[ -r /proc/self/cgroup ]] || fail '无法读取当前进程的 systemd 归属'
+  while IFS=: read -r _ controllers group; do
+    [[ -z "$controllers" || ",$controllers," == *,name=systemd,* ]] || continue
+    [[ "$group/" == *"/$unit/"* ]] || continue
+    expected=$(systemctl show -p ControlGroup --value "$unit") || fail '无法读取页面更新单元的 systemd 归属'
+    [[ -n "$expected" && "$group/" == "$expected/"* ]] || fail '无法确认页面更新单元的 systemd 归属'
+    return 0
+  done </proc/self/cgroup
+  return 1
+}
+page_upgrade=0
+if [[ -n "$upgrade_from" ]] || { [[ -n "$version" ]] && in_legacy_update_unit; }; then
+  page_upgrade=1
+  [[ "$APP_DIR" != / ]] && trusted_page_directory "$APP_DIR" || fail '无法确认页面更新的程序目录，已停止更新'
+  lock_install
+  locked_version=''
+  if [[ -f "$APP_DIR/current/VERSION" ]]; then read -r locked_version _ <"$APP_DIR/current/VERSION" || true; fi
+  [[ "$locked_version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail '安装锁内无法确认当前版本，页面更新已停止'
+  [[ -z "$upgrade_from" || "$locked_version" == "$upgrade_from" ]] || fail "确认更新时为 $upgrade_from，当前版本为 $locked_version，请重新确认"
+  printf '%s\n' "$locked_version" "$version" | LC_ALL=C sort -V -C -u || fail "页面更新的目标 $version 须高于已装版本 $locked_version"
+  confirm_page_directories || fail '无法确认原安装目录或目录已变化，页面更新已停止。请使用原安装路径重新执行一键部署命令'
+fi
+DEX_KEYS_FILE=$DEX_CONF_DIR/keys.env
+revocation_witness="$DATA_DIR/.read-token-start-pending"
+
 observer_dir=/run/trading-platform-crowdsec
 observer_overlap=0
 owned_observer_unit() {
@@ -559,33 +642,12 @@ for component_dir in "$APP_DIR" "$CONF_DIR" "$DATA_DIR" "$IMPORT_DIR" "$UPDATE_D
         "$market_state_path" == "${component_path%/}/"* ]]; then fail '行情状态目录须与其他服务目录隔离。'; fi
 done
 
-as_root_dir "$APP_DIR" 755
-exec 9>"$APP_DIR/.install.lock"
-flock -n 9 || fail '另一个安装进程正在运行。'
+if ((!page_upgrade)); then
+  as_root_dir "$APP_DIR" 755
+  lock_install
+fi
 [[ ! -e $revocation_marker ]] || token_revocation_pending=1
 if [[ -e $revocation_receipt ]]; then sync "$APP_DIR" || fail '未能确认上次只读令牌吊销的目录同步'; fi
-in_legacy_update_unit() {
-  # Old root helpers pass only --version. Kernel membership and PID 1 identify the unit, including an overridden Slice.
-  local unit="$SERVICE-update.service" controllers group expected
-  [[ -r /proc/self/cgroup ]] || fail '无法读取当前进程的 systemd 归属'
-  while IFS=: read -r _ controllers group; do
-    [[ -z "$controllers" || ",$controllers," == *,name=systemd,* ]] || continue
-    [[ "$group/" == *"/$unit/"* ]] || continue
-    expected=$(systemctl show -p ControlGroup --value "$unit") || fail '无法读取页面更新单元的 systemd 归属'
-    [[ -n "$expected" && "$group/" == "$expected/"* ]] || fail '无法确认页面更新单元的 systemd 归属'
-    return 0
-  done </proc/self/cgroup
-  return 1
-}
-page_upgrade=0
-if [[ -n "$upgrade_from" ]] || { [[ -n "$version" ]] && in_legacy_update_unit; }; then
-  page_upgrade=1
-  locked_version=''
-  if [[ -f "$APP_DIR/current/VERSION" ]]; then read -r locked_version _ <"$APP_DIR/current/VERSION" || true; fi
-  [[ "$locked_version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail '安装锁内无法确认当前版本，页面更新已停止'
-  [[ -z "$upgrade_from" || "$locked_version" == "$upgrade_from" ]] || fail "确认更新时为 $upgrade_from，当前版本为 $locked_version，请重新确认"
-  printf '%s\n' "$locked_version" "$version" | LC_ALL=C sort -V -C -u || fail "页面更新的目标 $version 须高于已装版本 $locked_version"
-fi
 work_dir=$(mktemp -d)
 # An exit that bypasses fail (set -e, a signal) still puts imported files back before the backup goes with work_dir;
 # the backup is cleared only once the service runs on them. A signal becomes an exit, so the EXIT trap runs.
@@ -1330,14 +1392,38 @@ is_unit_masked() {
   state=$(systemctl is-enabled "$unit" 2>/dev/null || true)
   [[ "$state" == masked || "$state" == masked-runtime ]]
 }
-xyz_ladder_taking_over() {
-  local load active
+xyz_ladder_taking_over() { # 0: external, 1: confirmed stopped and not enabled, 2: unknown
+  local snapshot key value load='' active='' pid='' enabled='' status=0
   if [[ "$TEST_MODE" == 1 ]]; then [[ "${TP_TEST_XYZ_LADDER:-0}" == 1 ]] && return 0 || return 1; fi
-  load=$(systemctl show -p LoadState --value "$XYZ_LADDER_SERVICE" 2>/dev/null || true)
-  [[ "$load" == loaded ]] || return 1
-  active=$(systemctl show -p ActiveState --value "$XYZ_LADDER_SERVICE" 2>/dev/null || true)
-  [[ "$active" == active || "$active" == activating || "$active" == reloading ]] && return 0
-  systemctl is-enabled --quiet "$XYZ_LADDER_SERVICE" 2>/dev/null
+  # A mask prevents a future start but does not stop an existing process. Read the properties together.
+  snapshot=$(systemctl show -p ActiveState -p MainPID -p LoadState -p UnitFileState "$XYZ_LADDER_SERVICE") || status=$?
+  if [[ "$status" == 0 || "$status" == 4 ]]; then
+    while IFS='=' read -r key value; do
+      case "$key" in
+        ActiveState) active=$value ;;
+        MainPID) pid=$value ;;
+        LoadState) load=$value ;;
+        UnitFileState) enabled=$value ;;
+      esac
+    done <<<"$snapshot"
+    if [[ "$pid" =~ ^[1-9][0-9]*$ || "$active" =~ ^(active|activating|reloading|refreshing|deactivating)$ ]]; then return 0; fi
+    if [[ "$load" == not-found && "$active" == inactive && "$pid" == 0 && ( -z "$enabled" || "$enabled" == not-found ) ]]; then return 1; fi
+    if [[ "$status" == 0 && "$pid" == 0 && ( "$active" == inactive || "$active" == failed ) ]]; then
+      case "$load:$enabled" in
+        loaded:enabled|loaded:enabled-runtime|loaded:static|loaded:alias|loaded:indirect|loaded:generated) return 0 ;;
+        loaded:disabled|loaded:linked|loaded:linked-runtime|masked:masked|masked:masked-runtime) return 1 ;;
+      esac
+    fi
+  fi
+  printf '无法确认 %s 接管状态（ActiveState=%s，MainPID=%s，LoadState=%s，UnitFileState=%s）。\n' \
+    "$XYZ_LADDER_SERVICE" "${active:-未知}" "${pid:-未知}" "${load:-未知}" "${enabled:-未知}" >&2
+  return 2
+}
+confirm_dex_start() {
+  local takeover=0
+  xyz_ladder_taking_over || takeover=$?
+  if ((takeover == 0)); then log '外部原型已接管，取消启动平台 DEX。'; fi
+  ((takeover == 1))
 }
 read_dex_config_setting() {
   local has_cfg=$1
@@ -1353,6 +1439,7 @@ resolve_dex_mode() { # target, config_present, pre-read setting -> prints none|m
   if is_unit_masked "$DEX.service"; then printf 'masked\n'; return 0; fi
   if [[ -z "$setting" ]]; then setting=$(read_dex_config_setting "$2") || return 1; fi
   if [[ "$setting" == external ]] || xyz_ladder_taking_over; then printf 'external\n'
+  elif [[ $? != 1 ]]; then return 1
   elif [[ "$setting" == off ]]; then printf 'off\n'
   else printf 'on\n'; fi
 }
@@ -1926,6 +2013,8 @@ activate() {
   # After the executor: a running pre-split executor writes varlighter.sqlite itself, the new one only forwards. Taking the
   # database over stops DEX first; a DEX failure rolls the whole deployment back like a market failure.
   if [[ "$dex_mode" == on ]]; then
+    # The other components may have taken time to start. Recheck before enabling DEX or moving its database.
+    confirm_dex_start || return 1
     enable_service "$DEX" || return 1
     if [[ "$(read_value "$DEX_DB_MARK")" != dex ]]; then
       as_root_dir "$DEX_STATE" 700 "$DEX_USER" "$DEX_USER" || return 1
@@ -2017,6 +2106,7 @@ restart_checked_dex() {
   local before=''
   [[ -f "$3" && -r "$3" ]] || return 1
   if dex_unit_takes_keys "$3"; then before=$(dex_file_generation) || return 1; else [[ $? == 1 ]] || return 1; fi
+  confirm_dex_start || return 1
   steady systemctl restart "$DEX" && healthy_dex "$1" "$2" || return 1
   if [[ -z "$before" ]]; then
     # An earlier release can run while an account file is retained for a subsequent upgrade.

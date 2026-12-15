@@ -111,10 +111,12 @@ ci_interrupt() {
 }
 set_dex_db() {
   if [[ $1 == dex ]]; then ci_interrupt copied; fi
+  if [[ $1 == executor ]]; then ci_interrupt copied-back; fi
   ci_set_owner "$@" || return 1
   ci_interrupt "marked-$1"
 }
 copy_dex_db() {
+  printf 'CI selected DEX handoff tool %s\n' "$1" >&2
   if ci_copy_database "$@"; then return 0; fi
   if grep -Fxq 'CI interrupted before installing the verified database' "$work_dir/move-db.log"; then ci_interrupt replace; fi
   return 1
@@ -184,8 +186,70 @@ apply_package "$before_split"
 [[ $(pid "$service") == "$executor_writer" ]]
 only_writer "$service" "$data" "$dex_state"
 position "$service" "$data" read 4
-curl --noproxy '*' -fsS --max-time 5 -b "$fixture/cookie" "$(url /api/varlighter/paper)" |
-  node -e 'const rows = JSON.parse(require("node:fs").readFileSync(0, "utf8")).positions;
-    const matches = rows.filter(p => p.id === "ci-handoff-open" && p.symbol === "var:CI-HANDOFF|rh:CI-HANDOFF");
-    if (matches.length !== 1 || matches[0].qty !== 4) throw new Error("Restored paper position is missing or stale in the running executor");'
+assert_paper_position() {
+  curl --noproxy '*' -fsS --max-time 5 -b "$fixture/cookie" "$(url /api/varlighter/paper)" |
+    node -e 'const rows = JSON.parse(require("node:fs").readFileSync(0, "utf8")).positions;
+      const matches = rows.filter(p => p.id === "ci-handoff-open" && p.symbol === "var:CI-HANDOFF|rh:CI-HANDOFF");
+      if (matches.length !== 1 || matches[0].qty !== Number(process.argv[1])) throw new Error("Restored paper position is missing or stale in the running executor");' "$1"
+}
+assert_paper_position 4
 echo 'DEX handoff recovered all four interruptions and kept one writer on upgrade and downgrade'
+
+echo 'Checking masked DEX rollback without a component link or a handoff tool in v0.89.0'
+assert_masked_owner() {
+  [[ $(cat "$app/.dex-db") == "$1" && ! -e "$app/dex" && ! -L "$app/dex" && ! -e "$app/.deployment/dex" ]]
+  [[ $(readlink "$unitdir/$dex.service") == /dev/null && $(systemctl show -p LoadState --value "$dex") == masked ]]
+  [[ $(systemctl show -p ActiveState --value "$dex") == inactive && $(systemctl show -p MainPID --value "$dex") == 0 ]]
+}
+[[ ! -e "$app/current/.dex-sha256" && ! -e "$app/current/src/dex/move-db.ts" ]]
+bash "$root/deploy/install.sh" --package "$current_package" >"$fixture/out" 2>&1
+only_writer "$dex" "$dex_state" "$data"
+systemctl disable --now "$dex"
+position "$dex" "$dex_state" wal 5
+rm "$unitdir/$dex.service"
+systemctl mask "$dex"
+bash "$root/deploy/install.sh" --package "$current_package" >"$fixture/out" 2>&1
+assert_masked_owner dex
+[[ $(cat "$app/.deployment/dex-mode") == masked ]]
+tool_release=$(readlink -f "$app/current")
+[[ -f "$tool_release/src/dex/move-db.ts" ]]
+
+# Negative control: restrict only the fixture installer to the pre-b7245ba0 tool sources.
+# shellcheck disable=SC2016
+sed '/^ *for dex_candidate_dir in /,/; do$/c\        for dex_candidate_dir in "$target" "$(readlink -f "$APP_DIR/dex" 2>/dev/null || true)"; do' \
+  "$root/deploy/install.sh" >"$fixture/install-no-fallback.sh"
+if bash "$fixture/install-no-fallback.sh" --package "$before_split" >"$fixture/out" 2>&1; then
+  echo 'Rollback unexpectedly succeeded without the fallback tool sources' >&2; exit 1
+fi
+grep -Fq '找不到 DEX 价差组件目录，无法把库交回执行服务' "$fixture/out"
+assert_masked_owner dex
+position "$service" "$data" read 4
+position "$dex" "$dex_state" main 4
+position "$dex" "$dex_state" read 5
+echo 'Removing the fallback prevented masked rollback before the database copy, as expected'
+
+# Interrupt immediately before changing .dex-db. A newer WAL on the still-authoritative side must win on retry.
+interrupt_at copied-back "$before_split"
+grep -Fxq "CI selected DEX handoff tool $tool_release" "$fixture/out"
+assert_masked_owner dex
+position "$service" "$data" read 5
+position "$dex" "$dex_state" wal 6
+position "$dex" "$dex_state" main 5
+bash "$root/deploy/install.sh" --package "$before_split" >"$fixture/out" 2>&1
+assert_masked_owner executor
+[[ $(stat -c '%U %a' "$data/varlighter.sqlite") == "$service 600" ]]
+only_writer "$service" "$data" "$dex_state"
+position "$service" "$data" read 6
+login
+assert_page v0.89.0
+assert_paper_position 6
+executor_writer=$(pid "$service")
+position "$dex" "$dex_state" write 7
+bash "$root/deploy/install.sh" --package "$before_split" >"$fixture/out" 2>&1
+[[ $(pid "$service") == "$executor_writer" ]]
+assert_masked_owner executor
+only_writer "$service" "$data" "$dex_state"
+position "$service" "$data" read 6
+assert_paper_position 6
+echo 'Masked DEX rollback retained the latest WAL and one paper position across interruption and retry'
+if [[ $scenario == all ]]; then systemctl unmask "$dex"; fi

@@ -131,7 +131,7 @@ check '首次安装生成不含 pairs 的空配置并通过检查' '! grep -q "\
 check '首次安装提示在页面导入' 'grep -q "下一步：在页面「设置」的「从工作台导入」" "$tmp/out"'
 check '导入目录权限 770' '[[ "$(stat -c %a "$TP_IMPORT_DIR")" == 770 ]]'
 check '导入助手单元已填入路径' '! grep -q "@" "$tmp/trading-platform-import.service" "$tmp/trading-platform-import.path" && grep -q "PathExists=$TP_IMPORT_DIR/request.json" "$tmp/trading-platform-import.path" && grep -q "ExecStart=$(command -v flock) -w 100 $TP_APP_DIR/.install.lock $TP_NODE_BIN $TP_APP_DIR/current/src/service/import-helper.ts --dir $TP_IMPORT_DIR --config $TP_CONF_DIR/config.json --data-dir $TP_DATA_DIR" "$tmp/trading-platform-import.service" && grep -q "ExecStopPost=$(command -v flock) -w 60 $TP_APP_DIR/.install.lock $TP_NODE_BIN $TP_APP_DIR/current/src/service/import-helper.ts --recover --dir $TP_IMPORT_DIR" "$tmp/trading-platform-import.service"'
-check '在线更新助手单元已填入路径（docs/update.md）' '! grep -q "@" "$tmp/trading-platform-update.service" "$tmp/trading-platform-update.path" && grep -q "PathExists=$TP_UPDATE_DIR/update-request.json" "$tmp/trading-platform-update.path" && grep -q "ExecStart=$TP_NODE_BIN $TP_APP_DIR/current/src/service/update-helper.ts --dir $TP_UPDATE_DIR --app-dir $TP_APP_DIR --data-dir $TP_DATA_DIR --request-uid $(id -u) --request-gid $(id -g)$" "$tmp/trading-platform-update.service" && grep -q "ExecStopPost=$TP_NODE_BIN $TP_APP_DIR/current/src/service/update-helper.ts --recover --dir $TP_UPDATE_DIR --app-dir $TP_APP_DIR --data-dir $TP_DATA_DIR --request-uid $(id -u) --request-gid $(id -g)$" "$tmp/trading-platform-update.service"'
+check '在线更新助手单元已填入路径（docs/update.md）' '! grep -q "@" "$tmp/trading-platform-update.service" "$tmp/trading-platform-update.path" && grep -q "PathExists=$TP_UPDATE_DIR/update-request.json" "$tmp/trading-platform-update.path" && grep -Fxq "ExecStart=$TP_NODE_BIN $TP_APP_DIR/current/src/service/update-helper.ts --dir $TP_UPDATE_DIR --app-dir $TP_APP_DIR --data-dir $TP_DATA_DIR --request-uid $(id -u) --request-gid $(id -g) --conf-dir $TP_CONF_DIR --import-dir $TP_IMPORT_DIR --dex-conf-dir $TP_DEX_CONF_DIR" "$tmp/trading-platform-update.service" && grep -q "ExecStopPost=$TP_NODE_BIN $TP_APP_DIR/current/src/service/update-helper.ts --recover --dir $TP_UPDATE_DIR --app-dir $TP_APP_DIR --data-dir $TP_DATA_DIR --request-uid $(id -u) --request-gid $(id -g)$" "$tmp/trading-platform-update.service"'
 check '测试模式不写在线更新就绪标记（只在 systemd 启用 .path 后写）' '[[ ! -e "$TP_APP_DIR/.update-helper" && ! -e "$TP_IMPORT_DIR/.update-helper" ]]'
 check '当前版本指向新包' '[[ -f "$TP_APP_DIR/current/src/service/main.ts" ]]'
 check '示例配置已放入' '[[ -f "$TP_CONF_DIR/config.example.json" && -f "$TP_CONF_DIR/secrets.example.json" ]]'
@@ -317,17 +317,56 @@ cat >"$tmp/release-bin/curl" <<'SH'
 #!/usr/bin/env bash
 set -eu
 for arg in "$@"; do
-  case "$arg" in */download/*/SHA256SUMS|*/download/*/trading-platform.tar.gz) cp -- "$TP_FIXTURE_ASSETS/${arg##*/}" "${!#}"; exit; esac
+  case "$arg" in */download/*/SHA256SUMS|*/download/*/install.sh|*/download/*/trading-platform.tar.gz) cp -- "$TP_FIXTURE_ASSETS/${arg##*/}" "${!#}"; exit; esac
 done
 exit 1
 SH
-chmod +x "$tmp/release-bin/curl"
+cat >"$tmp/release-bin/bash" <<'SH'
+#!/bin/bash
+if [[ ${1:-} == */tp-update-*/install.sh && -n ${TP_DROP:-} ]]; then
+  [[ -n ${!TP_DROP} ]] || exit 86
+  unset "$TP_DROP"
+fi
+exec /bin/bash "$@"
+SH
+chmod +x "$tmp/release-bin/"{curl,bash}
 run_release() { local assets=$1; shift; TP_FIXTURE_ASSETS="$assets" PATH="$tmp/release-bin:$PATH" run "$@"; }
+# Execute the actual rendered command in a clean environment. Only curl is offline, and the negative controls
+# each drop one directory at the bash boundary. No installation paths can leak in from the parent test process.
+page_release() {
+  local unit_dir=${TP_UNIT_FILE%/*} request_id
+  local -a command
+  read -r -a command < <(sed -n 's/^ExecStart=//p' "$unit_dir/trading-platform-update.service")
+  request_id=$(node -e 'const id=require("crypto").randomUUID(); require("fs").writeFileSync(process.argv[1],
+    JSON.stringify({id, version:"v9999.0.2", at:Date.now()}), {flag:"wx",mode:0o600}); console.log(id)' "$TP_UPDATE_DIR/update-request.json")
+  env -i PATH="$tmp/release-bin:$PATH" NODE_COMPILE_CACHE="$NODE_COMPILE_CACHE" TP_FIXTURE_ASSETS="$tmp/b" \
+    TP_TEST_MODE=1 TP_NODE_BIN="$TP_NODE_BIN" TP_UNIT_FILE="$TP_UNIT_FILE" TP_DROP="${2:-}" "${command[@]}" >"$tmp/out" 2>&1
+  node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1]));
+    if(r.id!==process.argv[2] || r.phase!==process.argv[3] || (r.phase==="failed" && !r.message.includes("无法确认原安装目录")))
+      throw Error("Unexpected update receipt: " + r.phase + " " + r.message)' "$TP_UPDATE_DIR/update-result.json" "$request_id" "$1"
+}
+assert_page_dirs() {
+  local unit_dir=${TP_UNIT_FILE%/*}
+  grep -Fq -- "--config $TP_CONF_DIR/config.json --data-dir $TP_DATA_DIR --import-dir $TP_IMPORT_DIR " "$TP_UNIT_FILE"
+  grep -Fq -- "--import-dir $TP_UPDATE_DIR" "$unit_dir/trading-platform-control.service"
+  grep -Fxq "PathExists=$TP_IMPORT_DIR/request.json" "$unit_dir/trading-platform-import.path"
+  grep -Fxq "PathExists=$TP_UPDATE_DIR/update-request.json" "$unit_dir/trading-platform-update.path"
+  grep -Fq -- "--keys-file $TP_DEX_CONF_DIR/keys.env" "$unit_dir/trading-platform-dex.service"
+}
 read -r original_tag _ <"$first/VERSION"
 run_release "$tmp/b" --version v9999.0.3 --upgrade-from "$original_tag" && status=0 || status=$?
 check '页面核对实际程序包版本，包与目标不符时保留原版' '[[ $status -ne 0 && "$(readlink -f "$TP_APP_DIR/current")" == "$first" ]] && grep -q "与页面确认的.*不一致" "$tmp/out"'
-run_release "$tmp/b" --version v9999.0.2 --upgrade-from "$original_tag" && status=0 || status=$?
-check '升级成功' '[[ $status -eq 0 ]] && grep -q "已更新：程序 v" "$tmp/out"'
+for dropped in TP_CONF_DIR TP_DATA_DIR TP_IMPORT_DIR TP_UPDATE_DIR TP_DEX_CONF_DIR; do
+  page_release failed "$dropped"
+  check "子进程缺失 $dropped 时拒绝更新并保留原版本" '[[ $(readlink -f "$TP_APP_DIR/current") == "$first" ]]'
+done
+chmod g+w "$TP_UNIT_FILE"
+page_release failed
+chmod g-w "$TP_UNIT_FILE"
+check '不从组可写的执行单元恢复安装路径' '[[ $(readlink -f "$TP_APP_DIR/current") == "$first" ]]'
+page_release done
+assert_page_dirs
+check '自定义目录通过真实更新助手和安装器升级成功' 'grep -q "已更新：程序 v" "$tmp/out"'
 check '升级后指向新包且保留旧包' '[[ "$(readlink -f "$TP_APP_DIR/current")" != "$first" && -d "$first" ]] && grep -q "升级测试" "$TP_APP_DIR/current/README.md"'
 check '升级保留配置（含已下线配对的 pairs）' 'grep -q "\"short\": \"short-1\"" "$TP_CONF_DIR/config.json" && grep -q "\"limitPerMinute\": 1200," "$TP_CONF_DIR/config.json"'
 
@@ -341,6 +380,36 @@ run_release "$tmp/a" --version "$original_tag" --upgrade-from v9999.0.2 && statu
 check '页面即使提供当前起始版本也不能降级' '[[ $status -ne 0 && "$(readlink -f "$TP_APP_DIR/current")" == "$second" ]] && grep -q "须高于已装版本" "$tmp/out"'
 run_release "$tmp/a" --version "$original_tag" && status=0 || status=$?
 check '命令行显式指定 --version 可装回上一版本' '[[ $status -eq 0 && "$(readlink -f "$TP_APP_DIR/current")" == "$first" ]]'
+
+# Emulate the first page update from v0.287.0. The old code supplied only TP_APP_DIR.
+sed -i 's/ --conf-dir .*//' "$tmp/trading-platform-update.service"
+legacy_page_release() (
+  unset TP_CONF_DIR TP_DATA_DIR TP_IMPORT_DIR TP_UPDATE_DIR TP_DEX_CONF_DIR
+  run_release "$tmp/b" --version v9999.0.2 --upgrade-from "$original_tag"
+)
+mv "$tmp/trading-platform-dex.service" "$tmp/dex.saved"
+legacy_page_release && status=0 || status=$?
+check '旧助手缺少可信 DEX 配置目录时停止，不猜默认路径' '[[ $status -ne 0 && $(readlink -f "$TP_APP_DIR/current") == "$first" ]] && grep -q "无法确认原安装目录" "$tmp/out"'
+mv "$tmp/dex.saved" "$tmp/trading-platform-dex.service"
+legacy_page_release
+assert_page_dirs
+check '旧助手首次更新从已安装单元恢复全部自定义目录' '[[ $(readlink -f "$TP_APP_DIR/current") == "$second" ]]'
+prepare --package "$tmp/a"
+
+# Keep each installation independent. The other four directories use the standard layout below the sandbox.
+for custom in TP_CONF_DIR TP_DATA_DIR TP_IMPORT_DIR TP_UPDATE_DIR TP_DEX_CONF_DIR; do
+  (
+    site="$tmp/site-$custom"
+    mkdir -p "$site/etc" "$site/var/lib"
+    export TP_APP_DIR="$site/opt" TP_UNIT_FILE="$site/unit.service" TP_CONF_DIR="$site/etc/trading-platform" TP_DEX_CONF_DIR="$site/etc/trading-platform-dex"
+    export TP_DATA_DIR="$site/var/lib/trading-platform" TP_IMPORT_DIR="$site/var/lib/trading-platform-import" TP_UPDATE_DIR="$site/var/lib/trading-platform-update"
+    printf -v "$custom" '%s' "$site/custom"
+    prepare --package "$tmp/a"
+    page_release done
+    assert_page_dirs
+    printf 'ok   单独指定 %s 时保留原安装目录和更新回执\n' "$custom"
+  )
+done
 
 run --version 0.1.0 && status=0 || status=$?
 check '版本号格式校验' '[[ $status -ne 0 ]] && grep -q "须形如 v0.1.0" "$tmp/out"'

@@ -301,6 +301,17 @@ jobs:
       matrix:
         shard: [1, 2, 3]
     steps:
+      # Cold reads of the runner's browser binary take several seconds. Overlap the mandatory
+      # version check with checkout/setup, keeping every descriptor outside the checkout.
+      - name: 预读浏览器版本
+        run: |
+          chrome=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)
+          echo "CHROME_PATH=$chrome" >>"$GITHUB_ENV"
+          (
+            rc=0
+            timeout 45s "$chrome" --version || rc=$?
+            echo "$rc" >"$RUNNER_TEMP/chrome-version.status"
+          ) </dev/null >"$RUNNER_TEMP/chrome-version.log" 2>&1 &
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -314,12 +325,18 @@ jobs:
         name: 前端组件交错、注销恢复与生产首屏预算（替身 Chrome）
         env:
           BROWSER_SHARD: ${{ matrix.shard }}/3
+          TP_BROWSER_CONCURRENCY: '2'
+          NODE_COMPILE_CACHE: ${{ runner.temp }}/node-compile-cache
           TP_WEB_BASELINE_REPORT: ${{ runner.temp }}/web-loading-baseline.json
           TEST_DURATIONS_FILE: ${{ runner.temp }}/ci-cache/test-durations-snapshot.json
           TEST_TIMINGS_OUT: ${{ runner.temp }}/timings-browser-${{ matrix.shard }}.json
         run: |
-          export CHROME_PATH="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)"
-          "$CHROME_PATH" --version
+          for i in {1..225}; do
+            if [[ -s "$RUNNER_TEMP/chrome-version.status" ]]; then break; fi
+            sleep 0.2
+          done
+          cat "$RUNNER_TEMP/chrome-version.log"
+          test "$(cat "$RUNNER_TEMP/chrome-version.status")" = 0
           rc=0
           npm run test:web-browser || rc=$?
           if [[ -f "$RUNNER_TEMP/web-loading-baseline.json" ]]; then echo 'has_baseline=true' >>"$GITHUB_OUTPUT"; fi

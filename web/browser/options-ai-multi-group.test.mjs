@@ -303,7 +303,14 @@ describe('options AI multi-group UI', { concurrency: 2 }, () => {
     await bring.waitFor();
     await expectNotice(page, true);
     // Let React commit the lazy AI pane before pausing timers, without advancing a full polling interval.
-    await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 250)));
+    const pause = async () => page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 250)));
+    try {
+      await pause();
+    } catch (error) {
+      // A busy runner can miss the target between reading the browser clock and sending pauseAt.
+      if (!String(error).includes('Cannot fast-forward to the past')) throw error;
+      await pause();
+    }
     const ai = await nextRequest(page, '**/api/options/ai');
     const reminder = await nextRequest(page, '**/api/options/ai/notice');
     await page.locator('.options-desk .ph-actions').getByRole('button', { name: '立即刷新' }).click();

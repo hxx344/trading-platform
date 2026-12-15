@@ -79,6 +79,7 @@ export { MAX_HEAD_LAG_SEC } from './risk.ts';
 export const RPC_DOWN_HALT_MS = 60_000;
 /** 主网 12s 出块窗口内，读到块后 8 秒内仍视为有效报价窗口。 */
 export const SEND_WINDOW_MS = 8_000;
+const MAX_HASHES_PER_HEIGHT = 16;
 export const DEADLINE_BLOCKS = 2;
 export const SEND_REJECT_LIMIT = 3;
 export const UNPROFITABLE_COOLDOWN_MS = 30_000;
@@ -125,11 +126,16 @@ export function createMevEngine({
   let liveCommand = 0;
   let sessionStartRow = 0;
   let directoryGeneration = 0;
-  let head: (TradingHead & { requestedAt: number; receivedAt: number }) | null = null;
+  type ObservedHead = TradingHead & { requestedAt: number; receivedAt: number };
+  let head: ObservedHead | null = null;
+  // 同高度切叉后可能重见原哈希。超限时整个高度只做结算，不淘汰旧哈希后重新计时。
+  let observations: Map<string, ObservedHead> | null = null;
+  let latestTimestamp = 0;
   // RPC 成功仅说明节点可达。回退或尚未核对账户时，不向任何交易路径提供区块。
   let headReady = false;
   // 首次应答就来自未来的块不能在本机时钟追上后自动变成新块。
-  const tradingHead = () => headReady && head && head.timestamp * 1000 <= head.receivedAt ? head : null;
+  const tradingHead = () => headReady && observations && head && head.timestamp === latestTimestamp
+    && head.timestamp * 1000 <= head.receivedAt ? head : null;
   let account: ChainAccount | null = null;
   let lastError: string | null = null, lastOkAt = 0;
   let lastControlAt = now();
@@ -753,10 +759,11 @@ export function createMevEngine({
     };
     lastOkAt = at; lastError = null;
 
-    if (head && (block.number < head.number || (block.hash === head.hash && block.timestamp < head.timestamp))) {
+    if (head && block.number < head.number) {
       headReady = false;
       return false;
     }
+    latestTimestamp = block.timestamp;
     // 同哈希保留首次读取的时间。节点追平或上轮结算失败后，先重核账户再恢复交易。
     if (head && block.number === head.number && block.hash === head.hash) {
       if (!headReady) await settle(at);
@@ -774,7 +781,13 @@ export function createMevEngine({
     }
 
     const reorg = head?.number === block.number;
-    head = block;
+    if (!reorg) observations = new Map();
+    const first = observations?.get(block.hash);
+    if (observations && !first) {
+      if (observations.size >= MAX_HASHES_PER_HEIGHT) observations = null;
+      else observations.set(block.hash, block);
+    }
+    head = first ?? block;
     headReady = false;
     pendingLogPools.clear();
     states.clear(); prices.clear(); usable.clear();

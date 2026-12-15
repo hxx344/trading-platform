@@ -1817,6 +1817,60 @@ for (const kind of ['未来 120 秒', '误用毫秒'] as const) test(`区块时�
   assert.deepEqual(s.attempts, { signs: 1, broadcasts: 1 });
 });
 
+for (const future of [true, false]) test(`区块时效：同高度切叉并回退后重见 A，${future ? '时钟已追上' : '时间戳被改写'}也不续期`, async t => {
+  const s = setup(t);
+  await s.ready();
+  s.chain.advance();
+  const { block, timestamp, blockHashes, blockTimestamps } = s.chain.state;
+  const a = '0x' + 'aa'.repeat(32);
+  blockHashes.set(block, a);
+  blockTimestamps.set(block, timestamp + (future ? 120 : 0));
+  await s.engine.tick();
+  assert.equal(s.engine.views.state().lagging, future);
+  s.advanceClock(60_000);
+  blockHashes.set(block, '0x' + 'bb'.repeat(32));
+  blockTimestamps.set(block, timestamp + 60);
+  await s.engine.tick();
+  assert.equal(s.engine.views.state().lagging, false, '新分叉独立核对');
+  s.chain.advance(-1);
+  await s.engine.tick();
+  assert.equal(s.engine.views.state().lagging, true);
+  s.advanceClock(60_000);
+  s.chain.advance();
+  blockHashes.set(block, a);
+  await s.engine.tick();
+  assert.equal(s.engine.views.state().lagging, true);
+  await assert.rejects(s.engine.views.start({ confirm: OPERATOR }), rejectsWith('lagging', 409));
+  assert.deepEqual(s.attempts, { signs: 0, broadcasts: 0 });
+  await s.step();
+  await s.goLive();
+});
+
+test('区块时效：同高度哈希过多时仍结清旧单，不以淘汰或重见旧哈希解锁交易', async t => {
+  const s = setup(t);
+  await s.ready();
+  await s.goLive();
+  await s.step();
+  const [sent] = s.store.openTxs();
+  assert.ok(sent);
+  s.engine.views.stop();
+  const { block, blockHashes } = s.chain.state;
+  const first = '0x' + block.toString(16).padStart(64, '0');
+  for (let i = 1; i <= 16; i++) {
+    blockHashes.set(block, '0x' + i.toString(16).padStart(64, '0'));
+    if (i === 16) s.chain.mine(sent.hash, 'success');
+    await s.engine.tick();
+    assert.equal(s.engine.views.state().lagging, i === 16);
+  }
+  assert.deepEqual(s.store.txTotals(), { success: 1 });
+  blockHashes.set(block, first);
+  await s.engine.tick();
+  assert.equal(s.engine.views.state().lagging, true);
+  await assert.rejects(s.engine.views.start({ confirm: OPERATOR }), rejectsWith('lagging', 409));
+  await s.step();
+  await s.goLive();
+});
+
 test('区块时效：迟到的新块仍结清旧单，不补发新单', async t => {
   const s = setup(t);
   await s.ready();

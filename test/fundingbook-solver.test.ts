@@ -1,6 +1,8 @@
 // 资金费组合的求解器（src/fundingbook/solver.ts）：息差仓位、相关性对冲、预算与起点。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { applyPlan, newBook } from '../src/fundingbook/paper.ts';
+import { buildPlan } from '../src/fundingbook/plan.ts';
 import { accountRisk, allocate, solve, type SolveAccount, type SolveInput } from '../src/fundingbook/solver.ts';
 
 const account = (id: string, mmr = 0.01): SolveAccount => ({ id, mmr, maxLeverage: 10, costRate: 0.0007 });
@@ -109,6 +111,45 @@ test('不交易带：仓位只偏离目标一点时保持原样；偏离大了�
   assert.ok(moved.required <= 9_500 + 1e-6);
 });
 
+test('三账户更换空腿：预算变化不足 10 美元的多腿同步调整，旧账本残差不再被不交易带抄回', async () => {
+  const ids = ['a', 'b', 'c'], book = newBook(ids, 1000, 0);
+  const input: SolveInput = {
+    ...base, accounts: ids.map(id => account(id)), cov: [[0.04 ** 2]], apr: [[-0.1], [0.1], [0]], current: [[0], [0], [0]],
+    capital: 1000, band: 0.03, execution: { minOrder: 10, priceRatios: [[1], [1], [1]] },
+  };
+  const run = async (params: SolveInput) => {
+    const result = await solve(params);
+    const steps = buildPlan({
+      accounts: ids, bases: ['BTC'], legs: ids.map(() => [{ symbol: 'BTC', price: 1 }]),
+      current: params.current, target: result.w, equity: ids.map((id, a) => book.accounts[id]!.cash - result.fees[a]!),
+      targetEquity: allocate(result.risk, params.capital - result.fees.reduce((sum, fee) => sum + fee, 0)),
+      required: result.risk.map(row => row.required), minOrder: 10, minTransfer: 50,
+    });
+    applyPlan(book, steps, () => 0.0007, 1);
+    const actual = ids.map(id => [book.accounts[id]!.positions.BTC?.qty ?? 0]);
+    assert.ok(Math.abs(net(actual, 0)) < 1e-9);
+    for (const [a, id] of ids.entries()) {
+      assert.ok(Math.abs(actual[a]![0]! - result.w[a]![0]!) < 1e-9);
+      assert.ok(book.accounts[id]!.cash >= result.risk[a]!.required - 1e-6);
+    }
+    return actual;
+  };
+  const first = await run(input);
+  assert.deepEqual(first, [[2250], [-2250], [0]]);
+  const capital = ids.reduce((sum, id) => sum + book.accounts[id]!.cash, 0);
+  assert.ok(Math.abs(capital - 996.85) < 1e-9);
+  const second = { ...input, capital, current: first, apr: [[-0.1], [0], [0.1]] };
+  const rotated = await run(second);
+  assert.equal(rotated[1]![0], 0);
+  assert.ok(rotated[0]![0]! > 2240 && rotated[0]![0]! < 2250);
+  const legacy = [[2250], [0], [-2242.9]];
+  const repaired = await solve({ ...second, current: legacy });
+  assert.ok(Math.abs(net(repaired.w, 0)) < 1e-9);
+  assert.ok(repaired.w[0]![0]! > 2200);
+  const drift = [[2240], [0], [-2240 + 1e-12]];
+  assert.deepEqual((await solve({ ...second, current: drift })).w, drift);
+});
+
 test('保持不动：有持仓的腿拿不到数据时，这个标的原样留着，其余照常求解', async () => {
   const current = [[-20_000, 3_000], [20_000, -3_000], [0, 0]];
   const blocked: SolveInput = { ...base, current, apr: [[0.10, null], [0.0283, 0.0411], [0.0144, 0.0328]] };
@@ -149,6 +190,54 @@ test('保持不动的标的在超预算缩仓与合计不为零时也不动', as
   uneven[0][1] *= 1.05;
   const still = await solve({ ...base, current: uneven, hold: [false, true] });
   assert.deepEqual(still.w.map(row => row[1]), uneven.map(row => row[1]), '合计偏了也不清掉');
+});
+
+test('冻结仓占满大部分额度时仅缩可交易标的，扣费后仍能配平且不越过新上限', async () => {
+  const result = await solve({
+    ...base, capital: 1000, maxGross: 9.2, accounts: [account('a'), account('b')],
+    current: [[4500, 200], [-4500, -200]], cov: [[0.0001, 0], [0, 0.0001]],
+    apr: [[null, -0.1], [null, 0.1]], hold: [true, false],
+    execution: { minOrder: 10, priceRatios: [[1, 1], [1, 1]] },
+  });
+  const available = 1000 - result.fees[0] - result.fees[1];
+  assert.deepEqual(result.w.map(row => row[0]), [4500, -4500]);
+  assert.ok(result.w[0][1] > 98 && result.w[0][1] < 100);
+  assert.ok(Math.abs(net(result.w, 1)) < 1e-9);
+  assert.ok(result.risk[0].gross + result.risk[1].gross <= 9.2 * available + 1e-6);
+  assert.ok(result.required <= 0.95 * available + 1e-6);
+});
+
+test('冻结仓必须保留部分对冲，全部平掉或原量不动都超限时仍找到可行比例', async () => {
+  const input: SolveInput = {
+    ...base, capital: 1000, maxGross: 9.2,
+    accounts: ['a', 'b'].map(id => ({ ...account(id, 0.001), maxLeverage: 100 })),
+    current: [[3000, -3000], [-3000, 3000]], cov: [[0.0025, 0.0025], [0.0025, 0.0025]],
+    apr: [[null, 0.1], [null, -0.1]], hold: [true, false],
+    execution: { minOrder: 10, priceRatios: [[1, 1], [1, 1]] },
+  };
+  assert.ok(2 * accountRisk([3000, 0], input.accounts[0], input.cov, input.sigmas).required > input.capital);
+  assert.ok(12_000 > input.capital * input.maxGross);
+  const result = await solve(input);
+  const available = input.capital - result.fees[0] - result.fees[1];
+  assert.deepEqual(result.w.map(row => row[0]), [3000, -3000]);
+  assert.ok(result.w[0][1] < -1500 && result.w[0][1] > -1600);
+  assert.ok(Math.abs(net(result.w, 1)) < 1e-9);
+  assert.ok(result.risk[0].gross + result.risk[1].gross <= input.maxGross * available + 1e-6);
+  assert.ok(result.required <= (1 - input.reserve) * available + 1e-6);
+});
+
+test('反手全量费用超过本金时缩小新仓，仍保留可行的减仓路径', async () => {
+  const result = await solve({
+    ...base, capital: 1000, maxGross: 50, horizonDays: 365, sigmas: 1,
+    accounts: ['a', 'b'].map(id => ({ id, mmr: 0.001, maxLeverage: 100, costRate: 0.015 })),
+    current: [[20_000], [-20_000]], cov: [[0.0001]], apr: [[1], [-1]],
+    execution: { minOrder: 10, priceRatios: [[1], [1]] },
+  });
+  const available = 1000 - result.fees[0] - result.fees[1];
+  assert.ok(available > 0 && available < 400);
+  assert.ok(result.w[0][0] < 0 && Math.abs(net(result.w, 0)) < 1e-9);
+  assert.ok(result.risk[0].gross + result.risk[1].gross <= 50 * available + 1e-6);
+  assert.ok(result.required <= 0.95 * available + 1e-6);
 });
 
 test('多标的稀疏可交易与非对称协方差输入：增量风险计算与全量 accountRisk 精确一致', async () => {

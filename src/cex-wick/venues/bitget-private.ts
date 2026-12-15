@@ -254,7 +254,12 @@ export class BitgetPrivateStream implements CatchVenuePrivateStream {
       this.scheduleRetry(gen, signal);
       return;
     }
-    const verifiedCreds = creds;
+    const { apiKey, apiSecret, passphrase } = creds;
+    const currentCredentials = (): BitgetCredentials | null => {
+      const current = this.credentials();
+      return current && current.apiKey === apiKey && current.apiSecret === apiSecret && current.passphrase === passphrase
+        ? current : null;
+    };
 
     let ws: WsLike;
     try {
@@ -300,6 +305,7 @@ export class BitgetPrivateStream implements CatchVenuePrivateStream {
 
     ws.addEventListener('open', () => {
       if (closed || gen !== this.generation) { cleanup(); return; }
+      if (opened || this.socket !== ws) return;
       opened = true;
       this.connected = true;
       const mNow = this.monoNow();
@@ -308,9 +314,15 @@ export class BitgetPrivateStream implements CatchVenuePrivateStream {
       this.lastKeepaliveSentMono = mNow;
       this.lastError = null;
       try {
+        const timestampSec = this.now() / 1000;
+        const current = currentCredentials();
+        if (!current) {
+          failAndRetry('Bitget 私有 WS 登录前凭据已失效或变更');
+          return;
+        }
         ws.send?.(JSON.stringify({
           op: 'login',
-          args: bitgetWsLoginArgs(verifiedCreds, this.now() / 1000),
+          args: bitgetWsLoginArgs(current, timestampSec),
         }));
       } catch {
         failAndRetry('Bitget 私有 WS 登录请求发送失败');
@@ -330,13 +342,18 @@ export class BitgetPrivateStream implements CatchVenuePrivateStream {
       try { parsed = JSON.parse(text); } catch { return; }
       if (isRecord(parsed)) {
         if (parsed.event === 'login') {
+          if (!opened || this.socket !== ws || this.loggedIn) return;
           if (parsed.code === 0 || parsed.code === '0') {
-            this.loggedIn = true;
             try {
+              if (!currentCredentials()) {
+                failAndRetry('Bitget 私有 WS 订阅前凭据已失效或变更');
+                return;
+              }
               ws.send?.(JSON.stringify({
                 op: 'subscribe',
                 args: [{ instType: BITGET_PRODUCT_TYPE, channel: 'orders', instId: 'default' }],
               }));
+              this.loggedIn = true;
               this.onState?.(true, null);
             } catch {
               failAndRetry('Bitget 私有 WS 订阅 orders 失败');

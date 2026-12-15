@@ -23,6 +23,7 @@ import {
   type WickConfig,
 } from '../src/cex-wick/types.ts';
 import { WickUnwinder } from '../src/cex-wick/unwinder.ts';
+import { createBitgetVenueAdapter } from '../src/cex-wick/venues/bitget-adapter.ts';
 import type {
   CatchVenueAdapter,
   VenueBookTick,
@@ -521,6 +522,85 @@ test('Shadow maker unwind fills strictly on VenueTrade, settles 4-leg VIP0 fees,
   } finally {
     store.close();
     cleanDir(dir);
+  }
+});
+
+test('#218 Bitget 多标的批挂首笔 HTTP 等待期间急停、撤权或盘口失效，下一标的不发送、不预记', async () => {
+  for (const scenario of ['halt', 'revoked', 'stale', 'normal']) {
+    const dir = tempDir();
+    let clock = 1_700_000_000_000;
+    const now = () => clock;
+    const store = openWickStore(dir, now);
+    const feed = new BinanceBookFeed({ now, monoNow: now });
+    const symbols = ['WIFUSDT', 'SOLUSDT'];
+    const posts: string[] = [];
+    const signal = new AbortController().signal;
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    let valid = true;
+    const adapter = createBitgetVenueAdapter({
+      accountId: 'offline', credentials: () => valid ? { apiKey: 'key', apiSecret: 'secret', passphrase: 'pass' } : null,
+      now, monotonic: now,
+      fetchImpl: async (url, init) => {
+        if (url.includes('/public/time')) return Response.json({ code: '00000', data: { serverTime: String(clock) } });
+        if (url.includes('/market/contracts')) return Response.json({
+          code: '00000', data: symbols.map(symbol => ({
+            symbol, baseCoin: symbol.slice(0, -4), quoteCoin: 'USDT', supportMarginCoins: ['USDT'],
+            symbolType: 'perpetual', symbolStatus: 'normal', offTime: '-1', limitOpenTime: '-1', deliveryTime: '0',
+            isRwa: 'NO', pricePlace: '3', priceEndStep: '1', volumePlace: '0', sizeMultiplier: '1',
+            minTradeNum: '1', maxOrderQty: '100000', maxMarketOrderQty: '100000', minTradeUSDT: '5',
+          })),
+        });
+        const body = JSON.parse(String(init.body));
+        posts.push(body.symbol);
+        await blocked;
+        return Response.json({
+          code: '00000', data: {
+            successList: body.orderDataList.map(({ clientOid }: { clientOid: string }) => ({ clientOid, orderId: 'ex-' + clientOid })),
+          },
+        });
+      },
+    });
+    adapter.cancelOrder = async (symbol, clientOrderId, { beforeSend }) => {
+      beforeSend();
+      const original = store.getOrder(clientOrderId)!;
+      return {
+        venue: 'bitget', symbol, clientOrderId, orderId: original.exchangeOrderId!, positionSide: 'BOTH', side: original.side,
+        quantity: original.qty, price: original.price, filledQuantity: '0', averagePrice: null, status: 'canceled', updateTime: clock + 1,
+      };
+    };
+    const quoter = new WickQuoter({
+      venue: 'bitget', adapter, feed, now, store, onFill: () => {},
+      getVenueBook: symbol => ({
+        venue: 'bitget', symbol, bid: '2.000', bidQty: '500', ask: '2.002', askQty: '500',
+        mid: '2.001', eventTime: clock, updateId: 1, receivedAt: clock, monoAt: clock,
+      }),
+    });
+    try {
+      for (const symbol of ['BTCUSDT', ...symbols]) {
+        feed.ingestPayload({ data: { u: 1, s: symbol, b: '2.000', B: '500', a: '2.002', A: '500', T: clock } });
+      }
+      const placing = quoter.reconcileAll({
+        universe: symbols.map(symbol => makeUniverseEntry('bitget', symbol)), universeScannedAt: clock,
+        config: DEFAULT_WICK_CONFIG, mode: 'live', canOpenNew: true, blockedSymbols: new Set(), signal,
+      });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(posts, ['WIFUSDT']);
+      assert.deepEqual(store.listActiveOrders('live').map(o => o.symbol), ['WIFUSDT', 'WIFUSDT']);
+      const cancel = scenario === 'halt' ? quoter.cancelAll('live', signal) : null;
+      if (scenario === 'revoked') valid = false;
+      if (scenario === 'stale') clock += 61_000;
+      release();
+      await Promise.all([placing, cancel]);
+      assert.deepEqual(posts, scenario === 'normal' ? symbols : ['WIFUSDT'], scenario);
+      const rows = store.db.prepare('SELECT symbol, status FROM wick_orders ORDER BY symbol').all();
+      assert.equal(rows.length, scenario === 'normal' ? 4 : 2, scenario);
+      assert.ok(rows.every(row => row.status === (scenario === 'halt' ? 'canceled' : 'new')), scenario);
+    } finally {
+      release();
+      store.close();
+      cleanDir(dir);
+    }
   }
 });
 

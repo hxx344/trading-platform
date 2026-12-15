@@ -99,6 +99,42 @@ test('期权页面：到期盈亏曲线照工作台取样，铁鹰平衡点在�
   assert.equal(payoffCurve({ netCreditUsd: 0, legs: [] }), null);
 });
 
+test('到期盈亏曲线：双卖宽跨两侧平衡价超出原绘图区时，按两端斜率求根并扩展图幅', () => {
+  const legs = [leg('c', 'Sell', 'Call', 101_000), leg('p', 'Sell', 'Put', 99_000)];
+  const curve = payoffCurve({ netCreditUsd: 1_500, legs })!;
+  assert.deepEqual(curve.breakevens, [97_500, 102_500]);
+  assert.ok(curve.low < 97_500 && curve.high > 102_500);
+  assert.equal(curve.samples.length, 121);
+  for (const price of curve.breakevens) assert.ok(curve.samples.some(point => point.price === price && point.pnl === 0));
+  assert.ok(curve.samples.every((point, i) => i === 0 || curve.samples[i - 1]!.price < point.price));
+});
+
+test('到期盈亏曲线：结算价零、共享行权价相切及零收益平台边界各计一次', () => {
+  const put = leg('p', 'Buy', 'Put', 100_000), call = leg('c', 'Buy', 'Call', 100_000);
+  assert.deepEqual(payoffCurve({ netCreditUsd: -100_000, legs: [put] })!.breakevens, [0]);
+  assert.deepEqual(payoffCurve({ netCreditUsd: -100_001, legs: [put] })!.breakevens, []);
+  const touch = payoffCurve({ netCreditUsd: 0, legs: [put, call], index: 91_234 })!;
+  assert.deepEqual(touch.breakevens, [100_000]);
+  assert.ok(touch.samples.some(point => point.price === 100_000 && point.pnl === 0));
+  assert.deepEqual(payoffCurve({ netCreditUsd: 0, legs: [put, { ...call, strike: 102_000 }] })!.breakevens, [100_000, 102_000]);
+  assert.deepEqual(payoffCurve({ netCreditUsd: 0, legs: [call] })!.breakevens, [100_000]);
+});
+
+test('到期盈亏曲线：窄翼内两次穿零保留折点，抵消的看涨数量不会产生极远的伪根', () => {
+  const butterfly = payoffCurve({ netCreditUsd: -0.25, legs: [
+    leg('a', 'Buy', 'Call', 99_999), { ...leg('b', 'Sell', 'Call', 100_000), qty: '2' }, leg('c', 'Buy', 'Call', 100_001),
+  ] })!;
+  assert.deepEqual(butterfly.breakevens, [99_999.25, 100_000.75]);
+  assert.equal(butterfly.max, 0.75);
+  const flat = payoffCurve({ netCreditUsd: -5_000, legs: [
+    { ...leg('a', 'Buy', 'Call', 99_000), qty: '0.1' },
+    { ...leg('b', 'Buy', 'Call', 100_000), qty: '0.2' },
+    { ...leg('c', 'Sell', 'Call', 101_000), qty: '0.3' },
+  ] })!;
+  assert.deepEqual(flat.breakevens, []);
+  assert.ok(flat.high < 110_000);
+});
+
 const row = (strike: number, optionType: 'Call' | 'Put'): ChainRow => ({ symbol: `BTC-${strike}-${optionType[0]}`, expiry: 1, strike, optionType, delta: 0, mark: 1, bid: 1, ask: 1, iv: 0, volume: 0, openInterest: 0, bidSize: 0, askSize: 0 });
 
 test('期权页面：期权链显示离指数最近的 12 个行权价，加上策略腿的行权价，并标出平值与策略行', () => {
@@ -194,6 +230,9 @@ test('期权页面：组合进度按委托成交数量，金额只在各腿成�
   assert.equal(taskSummary(TASK, orders, [fill('A', 'Sell', 1, 100), fill('B', 'Buy', 0.5, 20, 'USDC')]).amountsComplete, false);
   const ended = { ...TASK, status: 'failed' } as Task;
   assert.equal(taskSummary(ended, orders, []).legs[1]!.unknown, true);
+  const truncated = taskSummary({ ...TASK, status: 'completed' }, [], []);
+  assert.equal(truncated.ratio, null, '回滚后的旧服务缺全部委托时不能显示已完成任务的进度为 0%');
+  assert.equal(truncated.amountsComplete, false);
   assert.equal(orderState(orders[1]!, ended).label, '状态未知 · 待核对');
   assert.equal(orderState(order('A', '0.3', true, 'timeout_cancelled'), ended).label, '部分成交 · 已结束');
   assert.equal(orderState(order('A', '0', true, 'timeout_cancelled'), ended).label, '已撤单');

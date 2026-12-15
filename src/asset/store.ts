@@ -21,7 +21,7 @@ import { knownAssetValue } from './asset-values.ts';
 import { chinaDay } from './withdrawals.ts';
 import { CASH_FLOW_KEY, parseCashFlow, readCashFlowAudit, type CashFlowRecord } from './cash-flows.ts';
 import { EVM_WALLETS_KEY, evmWalletConnection, readEvmWallets, type EvmCapRewardsRead } from './evm-wallets.ts';
-import { acquireSyncLock, AssetConflict, LOCK_BUSY, NOT_IMPORTED, type SyncLease } from './sync-lock.ts';
+import { acquireSyncLock, AssetConflict, ledgerGeneration, LOCK_BUSY, NOT_IMPORTED, type SyncLease } from './sync-lock.ts';
 import {
   parseAsterAccount, parseAsterAccountDelete, parseConnection, parseDisconnect, parseEdit, parseEvmKey, parseEvmKeyDelete,
   parseEvmWalletAdd, parseEvmWalletEdit, parseEvmWalletId, parseEvmWalletRefresh, parseFx, parseWithdrawal, parseWithdrawalId,
@@ -59,6 +59,7 @@ import {
 } from './views.ts';
 
 const DAILY_KEY = "date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'";
+type LedgerIdentity = ImportInfo & { generation: string };
 const IMPORT_INFO = "SELECT value FROM settings WHERE key = 'import-info'";
 /** Adapted from loadCashFlows in project_aggregation modules/asset/lib/cash-flow-store.ts (0014655): no owner. */
 export async function loadCashFlows(database: QueryDatabase): Promise<CashFlowRecord[]> {
@@ -111,39 +112,40 @@ export interface AssetStore extends OkxDirectorySource, GateDepositSource, Binan
   withdrawals(): Promise<AssetWithdrawalsView>;
   cashFlows(): Promise<AssetCashFlowsView>;
   /** null: imported, but no such period. */
-  period(id: string): Promise<AssetPeriodView | null>;
+  period(id: string, generation?: string): Promise<AssetPeriodView | null>;
   /**
    * The writes (A-2) take the request body as it came: invalid input throws AssetInputError, a refusal because of the
    * ledger's state (not imported, read-only file, lock busy or lost, imported again) AssetConflict, a refused edit a
-   * plain Error with the workbench's message. Each answers with the view the page shows next.
+   * plain Error with the workbench's message. HTTP passes the generation from the page (never undefined).
+   * Internal calls without a page such as a background sync acquire the current generation. Each answers with the view the page shows next.
    */
-  editAsset(body: unknown): Promise<AssetLedgerView>;
-  editFx(body: unknown): Promise<AssetLedgerView>;
-  saveWithdrawal(body: unknown, editing: boolean): Promise<AssetLedgerView>;
-  deleteWithdrawal(body: unknown): Promise<AssetLedgerView>;
-  saveCashFlow(body: unknown): Promise<AssetCashFlowsView>;
+  editAsset(body: unknown, generation?: string): Promise<AssetLedgerView>;
+  editFx(body: unknown, generation?: string): Promise<AssetLedgerView>;
+  saveWithdrawal(body: unknown, editing: boolean, generation?: string): Promise<AssetLedgerView>;
+  deleteWithdrawal(body: unknown, generation?: string): Promise<AssetLedgerView>;
+  saveCashFlow(body: unknown, generation?: string): Promise<AssetCashFlowsView>;
   /**
    * The workbook import (A-6, the workbench's POST /api/import): a preview answers the summary and the fingerprint to
    * apply with; an applied import (or the same file again) answers the new ledger view, with the summary and the backup.
    */
-  importSource(body: unknown): Promise<ImportReply>;
+  importSource(body: unknown, generation?: string): Promise<ImportReply>;
   /**
    * The connection writes and the sync (A-3/A-4), same contract. A failed exchange verification is a plain Error with the
    * exchange's message (nothing saved); a credential that cannot be opened, the network and the database are errors the
    * HTTP layer answers with 503. The sync answers the ledger as it is when the last attempt was less than 30 s ago.
    */
   sync(body: unknown): Promise<AssetLedgerView>;
-  connect(body: unknown): Promise<AssetLedgerView>;
-  disconnect(body: unknown): Promise<AssetLedgerView>;
-  saveAsterAccount(body: unknown, editing: boolean): Promise<AssetLedgerView>;
-  deleteAsterAccount(body: unknown): Promise<AssetLedgerView>;
+  connect(body: unknown, generation?: string): Promise<AssetLedgerView>;
+  disconnect(body: unknown, generation?: string): Promise<AssetLedgerView>;
+  saveAsterAccount(body: unknown, editing: boolean, generation?: string): Promise<AssetLedgerView>;
+  deleteAsterAccount(body: unknown, generation?: string): Promise<AssetLedgerView>;
   /** The EVM wallets (docs/asset.md《EVM 钱包地址资产扫描》): the Zerion key, then the addresses; same contract. */
-  saveEvmKey(body: unknown): Promise<AssetLedgerView>;
-  deleteEvmKey(body: unknown): Promise<AssetLedgerView>;
-  addEvmWallet(body: unknown): Promise<AssetLedgerView>;
-  editEvmWallet(body: unknown): Promise<AssetLedgerView>;
-  deleteEvmWallet(body: unknown): Promise<AssetLedgerView>;
-  refreshEvmWallets(body: unknown): Promise<AssetLedgerView>;
+  saveEvmKey(body: unknown, generation?: string): Promise<AssetLedgerView>;
+  deleteEvmKey(body: unknown, generation?: string): Promise<AssetLedgerView>;
+  addEvmWallet(body: unknown, generation?: string): Promise<AssetLedgerView>;
+  editEvmWallet(body: unknown, generation?: string): Promise<AssetLedgerView>;
+  deleteEvmWallet(body: unknown, generation?: string): Promise<AssetLedgerView>;
+  refreshEvmWallets(body: unknown, generation?: string): Promise<AssetLedgerView>;
   /**
    * The positions and fills of the saved connections (A-5), read-only and cached (the workbench's hub positions and
    * fills). Before the import every account is unconfigured. A failure throws (the HTTP layer answers 503).
@@ -229,10 +231,10 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
   async function cachedSnapshot<T extends object>(
     slot: string,
     extraKey: string,
-    read: (database: SnapshotDb, info: ImportInfo) => Promise<T>,
+    read: (database: SnapshotDb, info: LedgerIdentity) => Promise<T>,
   ): Promise<T | null> {
     return await snapshot(async (database, info) => {
-      const cacheKey = `${opened}|${dataVersionOf(database)}|${localWriteSeq}|${info.importedAt}|${extraKey}`;
+      const cacheKey = `${opened}|${dataVersionOf(database)}|${localWriteSeq}|${info.generation}|${extraKey}`;
       const hit = readCache.get(slot);
       if (hit && hit.key === cacheKey) return hit.value as T;
       const value = markImmutableView(await read(database, info));
@@ -271,14 +273,14 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     return true;
   }
   /** The import record; null until an import has committed (an import creating the file has the tables only then). */
-  function importInfo(database: Pick<AssetDb, 'prepare'> | SnapshotDb): ImportInfo | null {
+  function importInfo(database: Pick<AssetDb, 'prepare'> | SnapshotDb): LedgerIdentity | null {
     let row: { value: string } | null;
     try { row = database.prepare(IMPORT_INFO).get<{ value: string }>(); }
     catch (error) { if (error instanceof Error && /no such table/.test(error.message)) return null; throw error; }
-    return row ? parseImportInfo(row.value) : null;
+    return row ? { ...parseImportInfo(row.value), generation: ledgerGeneration(row.value) } : null;
   }
   /** The open file and its import record, for the writes and the positions and fills services. */
-  async function current(): Promise<{ database: AssetDb; info: ImportInfo } | null> {
+  async function current(): Promise<{ database: AssetDb; info: LedgerIdentity } | null> {
     if (!attach()) return null;
     const info = importInfo(handle!);
     return info ? { database: handle!, info } : null;
@@ -288,7 +290,7 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
    * returning run in one read transaction of the read-only connection; null until an import has committed. A failure
    * closes that connection (closing ends any transaction left open); the next read opens it again.
    */
-  function snapshot<T>(read: (database: SnapshotDb, info: ImportInfo) => Promise<T>): Promise<T> | null {
+  function snapshot<T>(read: (database: SnapshotDb, info: LedgerIdentity) => Promise<T>): Promise<T> | null {
     if (!attach()) return null;
     try {
       reader ??= openAssetDb(file, { mode: 'snapshot' });
@@ -304,9 +306,9 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     return found.database;
   }
   /** Serialize ledger changes (store.ts withLock): the lease is released however the change ends. */
-  async function locked<T>(change: (database: AssetDb, lease: SyncLease) => Promise<T>): Promise<T> {
+  async function locked<T>(expectedGeneration: string | undefined, change: (database: AssetDb, lease: SyncLease) => Promise<T>): Promise<T> {
     const database = await forWrite();
-    const lease = await acquireSyncLock(database, { now });
+    const lease = await acquireSyncLock(database, { now, expectedGeneration });
     try { return await change(database, lease); }
     // A failed release must not turn a saved change into an error; the lock then runs out after its TTL.
     finally {
@@ -321,7 +323,7 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     return found ? () => handle : () => null;
   }
   const sharedVarView = () => variationalSession?.view();
-  const stamp = (info: ImportInfo) => ({ imported: true, importedAt: info.importedAt });
+  const stamp = (info: LedgerIdentity) => ({ imported: true, importedAt: info.importedAt, generation: info.generation });
   async function ledger(): Promise<AssetLedgerView> {
     const day = today();
     const sv = sharedVarView();
@@ -366,7 +368,7 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
         ...stamp(info), ...await readDailyChanges(database, at),
       }));
       if (found) return found;
-      return { imported: false, importedAt: null, today: day, windowStart: shiftDay(day, -(DAILY_CHANGE_DAYS - 1)), days: [] };
+      return { imported: false, importedAt: null, generation: null, today: day, windowStart: shiftDay(day, -(DAILY_CHANGE_DAYS - 1)), days: [] };
     },
     async withdrawals() {
       const sv = sharedVarView();
@@ -389,35 +391,38 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     binanceDepositProof: binanceDeposits.binanceDepositProof,
     binanceDepositRecipient: binanceDeposits.binanceDepositRecipient,
     binanceDepositCurrent: binanceDeposits.binanceDepositCurrent,
-    async period(id) {
+    async period(id, generation) {
       const found = snapshot(async (database, info) => {
+        if (generation !== undefined && generation !== info.generation) {
+          throw new AssetConflict('reimported', '账本已变更，请刷新历史记录');
+        }
         const rows = await readPeriodRows(database, id);
-        return rows === null ? null : { ...stamp(info), rows };
+        return rows === null ? null : { ...stamp(info), id, rows };
       });
-      return found ? await found : { imported: false, importedAt: null, rows: [] };
+      return found ? await found : { imported: false, importedAt: null, generation: null, id, rows: [] };
     },
-    async editAsset(body) {
+    async editAsset(body, generation) {
       const input = parseEdit(body);
-      await locked(async (database, lease) => writes.editAsset(database, lease, await readLedger(database, false, now(), sharedVarView()), input, now(), peek));
+      await locked(generation, async (database, lease) => writes.editAsset(database, lease, await readLedger(database, false, now(), sharedVarView()), input, now(), peek));
       return ledger();
     },
-    async editFx(body) {
+    async editFx(body, generation) {
       const fx = parseFx(body);
-      await locked(async (database, lease) => writes.editFx(database, lease, await readLedger(database, false, now(), sharedVarView()), fx, now(), peek));
+      await locked(generation, async (database, lease) => writes.editFx(database, lease, await readLedger(database, false, now(), sharedVarView()), fx, now(), peek));
       return ledger();
     },
     async sync() {
-      await locked(async (database, lease) => {
+      await locked(undefined, async (database, lease) => {
         await sync.refresh(context(database, lease), () => positionsService.refreshForSnapshot(() => handle, vault.unseal));
       });
       return ledger();
     },
-    async connect(body) {
+    async connect(body, generation) {
       const input = parseConnection(body);
       if (variationalSession && input.exchange === 'variational') {
         throw new Error('Variational 已改用全局共享会话，请在 Variational 卡片中管理共享 Var 会话');
       }
-      await locked(async (database, lease) => {
+      await locked(generation, async (database, lease) => {
         if (input.exchange === 'bitget') {
           const at = await bitgetDeposits.verifyConnection(input);
           if (sync.saveBitgetConnection(context(database, lease), input, at)) bitgetDeposits.reset();
@@ -434,78 +439,78 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
       if (input.exchange === 'binance') binanceDeposits.reset();
       return ledger();
     },
-    async disconnect(body) {
+    async disconnect(body, generation) {
       const exchange = parseDisconnect(body);
       if (variationalSession && exchange === 'variational') {
         throw new Error('Variational 已改用全局共享会话，请在 Variational 卡片中管理共享 Var 会话');
       }
-      await locked((database, lease) => sync.disconnect(context(database, lease), exchange));
+      await locked(generation, (database, lease) => sync.disconnect(context(database, lease), exchange));
       if (exchange === 'okx') okxDirectory.reset();
       if (exchange === 'gate') gateDeposits.reset();
       if (exchange === 'bitget') bitgetDeposits.reset();
       if (exchange === 'binance') binanceDeposits.reset();
       return ledger();
     },
-    async saveAsterAccount(body, editing) {
+    async saveAsterAccount(body, editing, generation) {
       const input = parseAsterAccount(body);
-      await locked((database, lease) => sync.connectAsterAccount(context(database, lease), input, editing));
+      await locked(generation, (database, lease) => sync.connectAsterAccount(context(database, lease), input, editing));
       return ledger();
     },
-    async deleteAsterAccount(body) {
+    async deleteAsterAccount(body, generation) {
       const { id, action } = parseAsterAccountDelete(body);
-      await locked((database, lease) => sync.deleteAsterAccount(context(database, lease), id, action));
+      await locked(generation, (database, lease) => sync.deleteAsterAccount(context(database, lease), id, action));
       return ledger();
     },
-    async saveEvmKey(body) {
+    async saveEvmKey(body, generation) {
       const apiKey = parseEvmKey(body);
-      await locked((database, lease) => sync.saveEvmKey(context(database, lease), apiKey));
+      await locked(generation, (database, lease) => sync.saveEvmKey(context(database, lease), apiKey));
       return ledger();
     },
-    async deleteEvmKey(body) {
+    async deleteEvmKey(body, generation) {
       parseEvmKeyDelete(body);
-      await locked((database, lease) => sync.deleteEvmKey(context(database, lease)));
+      await locked(generation, (database, lease) => sync.deleteEvmKey(context(database, lease)));
       return ledger();
     },
-    async addEvmWallet(body) {
+    async addEvmWallet(body, generation) {
       const input = parseEvmWalletAdd(body);
-      await locked((database, lease) => sync.addEvmWallet(context(database, lease), input));
+      await locked(generation, (database, lease) => sync.addEvmWallet(context(database, lease), input));
       return ledger();
     },
-    async editEvmWallet(body) {
+    async editEvmWallet(body, generation) {
       const input = parseEvmWalletEdit(body);
-      await locked((database, lease) => sync.editEvmWallet(context(database, lease), input));
+      await locked(generation, (database, lease) => sync.editEvmWallet(context(database, lease), input));
       return ledger();
     },
-    async deleteEvmWallet(body) {
+    async deleteEvmWallet(body, generation) {
       const id = parseEvmWalletId(body);
-      await locked((database, lease) => sync.deleteEvmWallet(context(database, lease), id));
+      await locked(generation, (database, lease) => sync.deleteEvmWallet(context(database, lease), id));
       return ledger();
     },
-    async refreshEvmWallets(body) {
+    async refreshEvmWallets(body, generation) {
       const { id } = parseEvmWalletRefresh(body);
-      await locked((database, lease) => sync.refreshEvmWallets(context(database, lease), id));
+      await locked(generation, (database, lease) => sync.refreshEvmWallets(context(database, lease), id));
       return ledger();
     },
-    async saveWithdrawal(body, editing) {
+    async saveWithdrawal(body, editing, generation) {
       const input = parseWithdrawal(body);
-      await locked(async (database, lease) => writes.saveWithdrawal(database, lease, await readLedger(database, false, now(), sharedVarView()), input, editing, now(), peek));
+      await locked(generation, async (database, lease) => writes.saveWithdrawal(database, lease, await readLedger(database, false, now(), sharedVarView()), input, editing, now(), peek));
       return ledger();
     },
-    async deleteWithdrawal(body) {
+    async deleteWithdrawal(body, generation) {
       const id = parseWithdrawalId(body);
-      await locked(async (database, lease) => writes.deleteWithdrawal(database, lease, await readLedger(database, false, now(), sharedVarView()), id, now(), peek));
+      await locked(generation, async (database, lease) => writes.deleteWithdrawal(database, lease, await readLedger(database, false, now(), sharedVarView()), id, now(), peek));
       return ledger();
     },
-    async importSource(body) {
+    async importSource(body, generation) {
       const input = parseImportBody(body);
-      const result = await locked(async (database, lease) => importSource(database, lease, await readLedger(database, false, now(), sharedVarView()), input, { dbFile: file, now, peek }));
+      const result = await locked(generation, async (database, lease) => importSource(database, lease, await readLedger(database, false, now(), sharedVarView()), input, { dbFile: file, now, peek }));
       if (result.kind === 'preview') return { preview: true, summary: result.summary, fingerprint: result.fingerprint };
       return { ...await ledger(), preview: false, alreadyImported: result.kind === 'already', import: result.kind === 'applied' ? { summary: result.summary, backupName: result.backupName } : null };
     },
-    async saveCashFlow(body) {
+    async saveCashFlow(body, generation) {
       // The workbench parses before taking the lock (cash-flow-store.ts); its messages are business errors (400).
       const input = parseCashFlow(body, now());
-      await locked(async (database, lease) => writes.saveCashFlow(database, lease, await loadCashFlows(database), input, now()));
+      await locked(generation, async (database, lease) => writes.saveCashFlow(database, lease, await loadCashFlows(database), input, now()));
       return cashFlows();
     },
     async positions(options?: PositionsReadOptions) { return positionsService.read(await source(), vault.unseal, options); },
@@ -551,26 +556,26 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
         update: async (body: unknown) => {
           if (!variationalSession.update) throw new Error('当前环境不支持更新 Variational 会话');
           const reply = await variationalSession.update(body);
-          await locked((database, lease) => sync.syncSharedVariational(context(database, lease))).catch(() => undefined);
+          await locked(undefined, (database, lease) => sync.syncSharedVariational(context(database, lease))).catch(() => undefined);
           return reply;
         },
         refreshNow: async (body: unknown) => {
           if (!variationalSession.refreshNow) throw new Error('当前环境不支持续期 Variational 会话');
           const reply = await variationalSession.refreshNow(body);
           if (reply.rotated) {
-            await locked((database, lease) => sync.syncSharedVariational(context(database, lease))).catch(() => undefined);
+            await locked(undefined, (database, lease) => sync.syncSharedVariational(context(database, lease))).catch(() => undefined);
           }
           return reply;
         },
         remove: async (body: unknown) => {
           if (!variationalSession.remove) throw new Error('当前环境不支持移除 Variational 会话');
           const reply = await variationalSession.remove(body);
-          await locked((database, lease) => sync.markSharedVariationalDisconnected(context(database, lease))).catch(() => undefined);
+          await locked(undefined, (database, lease) => sync.markSharedVariationalDisconnected(context(database, lease))).catch(() => undefined);
           return reply;
         },
       },
       markSharedVariationalDisconnected: () =>
-        locked((database, lease) => sync.markSharedVariationalDisconnected(context(database, lease))).catch(() => undefined),
+        locked(undefined, (database, lease) => sync.markSharedVariationalDisconnected(context(database, lease))).catch(() => undefined),
     } : {}),
     close() { okxDirectory.close(); gateDeposits.close(); binanceDeposits.close(); bitgetDeposits.close(); positionsService.close(); fillsService.close(); shared.reset(); drop(); },
   };

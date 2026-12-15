@@ -2,7 +2,7 @@
 // the trend headline, the monthly hint, the order of the daily change lines and the wallet detail lines.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { badge, dailyItems, detailLine, detailNote, detailSubtitle, detailTitle, fxView, dailyProfitBars, monthlyHint, periodSource, priceText, quantityText, statusTone, trendPlotPoints, trendSummary } from '../web/src/asset-format.ts';
+import { amountTick, badge, dailyItems, detailLine, detailNote, detailSubtitle, detailTitle, fxView, dailyProfitBars, money, monthlyHint, periodDetail, periodSource, priceText, quantityText, statusTone, trendPlotPoints, trendSummary, zhMoney } from '../web/src/asset-format.ts';
 import type { Asset, Period } from '../src/asset/types.ts';
 import type { DailyChange } from '../src/asset/daily-changes.ts';
 import type { MonthlyPerformance } from '../src/asset/performance-metrics.ts';
@@ -10,6 +10,21 @@ import type { TrendPoint } from '../src/asset/views.ts';
 
 const NOW = Date.parse('2026-11-10T04:00:00Z');
 const asset = (extra: Partial<Asset>): Asset => ({ id: 'row-1', project: 'bybit', kind: '交易所', quantity: null, price: null, value: 100, cell: 'D2', mode: 'bybit', updatedAt: new Date(NOW).toISOString(), status: '已同步', ...extra });
+
+test('#210 相同期次与导入时间也不能显示另一代的行；未导入与已知空明细不同', () => {
+  const reply = { imported: true, importedAt: new Date(NOW).toISOString(), generation: 'B', id: 'P1', rows: [asset({ project: '乙账本钱包' })] };
+  assert.equal(periodDetail('A', 'P1', reply), 'changed');
+  assert.equal(periodDetail('B', 'P2', reply), 'changed');
+  assert.equal(periodDetail('B', 'P1', reply), reply.rows);
+  assert.deepEqual(periodDetail('B', 'P1', { ...reply, rows: [] }), []);
+  assert.equal(periodDetail('B', 'P1', { imported: false, importedAt: null, generation: null, id: 'P1', rows: [] }), 'unimported');
+});
+
+test('金额交替显示不同精度、负数、缺值与千位缩写时保持各自口径', () => {
+  assert.deepEqual([money(1234.56789), money(0.000001, 6), money(1200, 0), money(7.1, 4), money(-1234.5)],
+    ['1,234.57', '0.000001', '1,200', '7.1000', '-1,234.50']);
+  assert.deepEqual([zhMoney(null), zhMoney(-1256), amountTick(-1234), amountTick(99)], ['—', '-1,256.00', '-1.2k', '99']);
+});
 
 test('资产页文案：同步值超过 5 分钟、行情超过 15 分钟显示过期，手动估值与读取失败不改标签', () => {
   assert.equal(badge(asset({ updatedAt: new Date(NOW - 299_000).toISOString() }), NOW), '已同步');

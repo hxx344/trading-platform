@@ -40,6 +40,7 @@ export const ERC20_TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f16
 export const MORPHO_CREATE_MARKET_TOPIC = '0xac4b2400f169220b0c0afdde7a0b32e775ba727ea1cb30b35f935cdaab8683ac';
 
 export const CAP_YT_LOG_CHUNK_BLOCKS = 40;
+export const CAP_YT_LOG_MAX_ROWS = 4_000;
 export const CAP_YT_LOG_MAX_CHUNKS_PER_POLL = 3;
 export const CAP_YT_LOG_OVERLAP_BLOCKS = 2;
 

@@ -415,10 +415,17 @@ test('多组持仓下的 AI 服务校验：允许不重叠新开仓、拦截同�
     const singleClose = env.service.view().latest!;
     assert.equal(singleClose.proposal.status, 'active');
     assert.equal(singleClose.proposal.output.closeGroupId, 'group11111111');
+    for (let i = 1; i <= 5; i++) {
+      env.aiStore.saveProposal({ ...singleClose.proposal, id: String(i).padStart(16, 'f'), status: 'invalid', createdAt: singleClose.proposal.createdAt + i });
+    }
+    assert.equal(env.service.view().proposals[5]!.id, singleClose.proposal.id);
+    assert.equal(env.service.notice().pending?.id, singleClose.proposal.id);
     // Closing a DIFFERENT group does not mark it executed; closing target group does
     env.service.markCloseExecuted('close-wrong', 'group22222222');
     assert.equal(env.service.view().proposals.find(p => p.id === singleClose.proposal.id)!.status, 'active');
     env.service.markCloseExecuted('close-right', 'group11111111');
+    assert.equal(env.service.notice().pending, null, '第六条有效提案受理后立即撤下提示');
+    env.advance(6);
     assert.equal(env.service.view().proposals.find(p => p.id === singleClose.proposal.id)!.status, 'executed');
 
     // 4) Two tracked groups: close omitting closeGroupId -> invalid; unknown groupId -> invalid
@@ -450,6 +457,7 @@ test('多组持仓下的 AI 服务校验：允许不重叠新开仓、拦截同�
     assert.equal(closeAll.live!.executable, true);
 
     env.service.markCloseExecuted('close-task-1', 'group11111111');
+    assert.equal(env.service.notice().pending?.id, closeAll.proposal.id);
     assert.equal(env.service.view().proposals.find(p => p.id === closeAll.proposal.id)!.status, 'active', '仍有剩余组待平，保持 active');
 
     // Remove group1 after fill, then close group2 -> now executed
@@ -461,6 +469,18 @@ test('多组持仓下的 AI 服务校验：允许不重叠新开仓、拦截同�
     // 6) If final close task of closeGroupId='all' ends unfilled, reopenUnfilled restores proposal to active
     env.service.reopenUnfilled('close-task-2');
     assert.equal(env.service.view().proposals.find(p => p.id === closeAll.proposal.id)!.status, 'active');
+
+    // An unrelated manual exit on the same group must not consume an expired proposal.
+    for (let i = 1; i <= 5; i++) {
+      env.aiStore.saveProposal({ ...closeAll.proposal, id: String(i).padStart(16, 'e'), status: 'invalid', createdAt: closeAll.proposal.createdAt + i });
+    }
+    env.advance(closeAll.proposal.expiresAt - env.now());
+    assert.equal(env.service.view().proposals[5]!.id, closeAll.proposal.id);
+    assert.equal(env.service.notice().pending, null);
+    const memory = env.aiStore.loadMemory();
+    env.service.markCloseExecuted('manual-after-expiry', 'group22222222');
+    assert.equal(env.aiStore.getProposal(closeAll.proposal.id)!.taskId, null, '到期后手动平仓不再归给旧提案');
+    assert.deepEqual(env.aiStore.loadMemory(), memory);
   } finally {
     await env.dispose();
   }
@@ -502,6 +522,29 @@ test('多组上下文构建按合约+方向匹配交易所持仓，不串用反�
   }
 });
 
+test('AI 实时判定和账户共用一次快照，导航只读跟踪组且保持与提案页相同的历史窗口', async () => {
+  const env = makeEnv(async () => ({ ok: true, output: validCrossExpiryOutput(), durationMs: 20 }));
+  try {
+    await env.market.refresh();
+    env.service.refresh();
+    await until(() => env.service.view().running === null);
+    const original = env.engine.aiStateView;
+    let reads = 0;
+    env.engine.stateView = () => assert.fail('AI 不应构建委托与任务历史');
+    env.engine.aiStateView = snapshot => { reads++; return original(snapshot); };
+    const view = env.service.view();
+    const proposal = view.latest!.proposal;
+    assert.equal(view.latest!.live?.executable, true);
+    assert.equal(reads, 1);
+    for (let i = 1; i <= 20; i++) {
+      env.aiStore.saveProposal({ ...proposal, id: String(i).padStart(16, 'a'), status: 'invalid', createdAt: proposal.createdAt + i });
+      assert.equal(env.service.notice().pending?.id ?? null, i < 20 ? proposal.id : null);
+    }
+    assert.equal(reads, 1, '提醒不读账户和执行历史');
+    assert.equal(env.service.view().latest?.proposal.status, 'invalid');
+  } finally { await env.dispose(); }
+});
+
 test('导航提示：只有与当前跟踪持仓不同的有效开仓、平仓提案才提示，持有、观望、已持有的结构与过期提案不提示', async () => {
   const NEAR_PUT = symbolOf(96_000, 'P', '15NOV26');
   const FAR_PUT = symbolOf(92_000, 'P', '22NOV26');
@@ -519,7 +562,7 @@ test('导航提示：只有与当前跟踪持仓不同的有效开仓、平仓�
 
     const opening = await analyse(validCrossExpiryOutput());
     assert.equal(opening.status, 'active');
-    assert.deepEqual(env.service.notice(), { pending: { id: opening.id, action: 'open', title: opening.output.title, strategyLabel: opening.output.strategyLabel, createdAt: opening.createdAt } });
+    assert.deepEqual(env.service.notice(), { pending: { id: opening.id, action: 'open', title: opening.output.title, strategyLabel: opening.output.strategyLabel, createdAt: opening.createdAt, expiresAt: opening.expiresAt, now: env.now() } });
 
     // The same legs on the same sides are now tracked: the proposal no longer differs from the holdings.
     const sizes = { [`${NEAR_CALL}|Sell`]: '0.1', [`${FAR_CALL}|Buy`]: '0.1' };

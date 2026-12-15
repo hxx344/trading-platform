@@ -9,6 +9,14 @@ import { loadWebApp } from '../../src/web-assets.ts';
 export const viewport = { width: 1280, height: 800 };
 export const mobile = { width: 390, height: 844 };
 
+// Each test file runs in its own process against an immutable production build. Share only
+// its read-only assets, avoiding a synchronous full-bundle gzip for every new HTTP fixture.
+const builds = new Map();
+function packagedApp(dir) {
+  if (!builds.has(dir)) builds.set(dir, loadWebApp(dir));
+  return builds.get(dir);
+}
+
 export const launchBrowser = () => process.env.TP_BROWSER_WS_ENDPOINT
   ? chromium.connect(process.env.TP_BROWSER_WS_ENDPOINT)
   : chromium.launch(process.env.CHROME_PATH
@@ -20,7 +28,7 @@ export async function serve(t, options = () => ({}), harnessOptions) {
   const harness = createHarness(harnessOptions);
   const token = randomUUID();
   const server = createExecutorServer({
-    executor: harness.ex, accessToken: token, app: loadWebApp(process.env.TP_WEB_TEST_DIST), log() {}, ...await options(harness),
+    executor: harness.ex, accessToken: token, app: packagedApp(process.env.TP_WEB_TEST_DIST), log() {}, ...await options(harness),
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');

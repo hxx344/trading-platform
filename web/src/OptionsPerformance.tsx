@@ -6,7 +6,8 @@
 // this tab is shown and keeps the last result when it fails; with no data yet the currency is USDC (docs/frontend.md, G2b).
 // Not in the workbench: the first row of figures is what is held now (mark-to-market P&L and the highest and lowest
 // P&L if held to expiry), and a held group shows the same on its row (docs/options.md section 2, 收益).
-import { useId, useMemo } from 'react';
+import { useId, useImperativeHandle, useMemo } from 'react';
+import type { PaneRefreshRef } from './options-types.ts';
 import { SvgPlot, type PlotLayer } from './svg-plot.tsx';
 import { niceAxis } from './svg-plot-geometry.ts';
 import { useLiveResource } from './use-live-resource.ts';
@@ -76,8 +77,9 @@ function GroupRow({ group, sampleSeconds, open, onToggle }: { group: Performance
 /** What the viewer picked on this tab; the options page keeps it, so leaving the tab and coming back restores it. */
 export interface PerformanceChoice { currency: string | null; expanded: ReadonlySet<string> }
 
-export function PerformancePane({ onExpired, choice, onChoice }: { onExpired: () => void; choice: PerformanceChoice; onChoice: (next: PerformanceChoice) => void }) {
+export function PerformancePane({ onExpired, choice, onChoice, refreshRef }: { onExpired: () => void; choice: PerformanceChoice; onChoice: (next: PerformanceChoice) => void; refreshRef: PaneRefreshRef }) {
   const read = useLiveResource<PerformanceView>(PERFORMANCE_PATH, { intervalMs: READ_MS, timeoutMs: READ_TIMEOUT_MS, onExpired });
+  useImperativeHandle(refreshRef, () => read.refresh, [read.refresh]);
   const view = read.data;
   const chosen = choice.currency;
   const currencies = view ? performanceCurrencies(view) : [];
@@ -87,6 +89,7 @@ export function PerformancePane({ onExpired, choice, onChoice }: { onExpired: ()
   const status = performanceStatus(view, read.error ? read.error.message : null);
   const closed = series?.closedCount ?? 0;
   const held = view?.holdings?.find(item => item.currency === currency) ?? null;
+  const pendingHeld = groups.filter(group => group.status === 'pending' && group.remainingQty > 0).length;
   const heldBest = bound(held?.expiryPnl, 'max'), heldWorst = bound(held?.expiryPnl, 'min');
   const heldBasis = held?.expiryBasis === 'sum' ? '（各组合计）' : '';
   return <section className="panel performance-panel" aria-labelledby="performanceTitle">
@@ -98,10 +101,11 @@ export function PerformancePane({ onExpired, choice, onChoice }: { onExpired: ()
     </div>
     <div className="performance-summary" aria-label="当前持仓">
       <div><span>当前持仓浮动盈亏（已扣已知费用）{held && held.valuedCount < held.openCount ? ` · ${held.openCount - held.valuedCount} 组待估值` : held?.openCount && view?.positionsAt ? ` · 估值 ${utcTime(view.positionsAt).slice(6)} UTC` : ''}</span><strong className={tone(held?.markToMarketPnl)}>{held ? amount(held.markToMarketPnl) : '--'}</strong></div>
-      <div><span>持仓中的组合</span><strong>{held?.openCount ?? 0}</strong></div>
+      <div><span>持仓中的组合{pendingHeld ? ` · ${pendingHeld} 组待核对` : ''}</span><strong>{held?.openCount ?? 0}</strong></div>
       <div><span>到期最高盈利{heldBasis}</span><strong className={heldBest.tone}>{heldBest.text}</strong></div>
       <div><span>到期最大亏损{heldBasis}</span><strong className={heldWorst.tone}>{heldWorst.text}</strong></div>
     </div>
+    {pendingHeld ? <p className="pp-warning">持仓包含待核对组合，暂不汇总浮动盈亏和到期盈亏。请展开下方组合查看原因。</p> : null}
     <div className="performance-summary" aria-label="到期组合">
       <div><span>到期组合综合净收益</span><strong className={closed ? tone(series!.totalPnl) : ''}>{closed ? money(series!.totalPnl) : '--'}</strong></div>
       <div><span>纳入统计的到期组合</span><strong>{closed}</strong></div>

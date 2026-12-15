@@ -414,8 +414,10 @@ test('连接与同步接口：POST 成功返回 GET 账本同形；403、400、4
   const texts: string[] = [];
   try {
     const cookie = ((await fetch(`${base}/login?token=${TOKEN}`, { redirect: 'manual' })).headers.get('set-cookie') ?? '').split(';')[0]!;
+    const { generation } = await w.store.ledger();
     const post = async (path: string, body: unknown, headers: Record<string, string> = { 'x-pa-executor': '1', 'content-type': 'application/json' }) => {
-      const response = await fetch(base + path, { method: 'POST', headers: { cookie, ...headers }, body: JSON.stringify(body) });
+      const input = body && typeof body === 'object' && !Array.isArray(body) ? { ...body, generation } : body;
+      const response = await fetch(base + path, { method: 'POST', headers: { cookie, ...headers }, body: JSON.stringify(input) });
       const text = await response.text(); texts.push(text);
       return { status: response.status, body: JSON.parse(text) as Record<string, unknown> };
     };

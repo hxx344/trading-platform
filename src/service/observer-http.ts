@@ -228,20 +228,19 @@ export function varScreenerHttp(views: () => VarScreenerViews | undefined): Modu
           const offset = parseIntParam(params, 'offset', 0, 5_000) ?? 0;
           const includeVenues = parseBoolParam(params, 'includeVenues', false);
           const touch = request.access === 'session';
-          const statsPromise = view.fundingStats
-            ? Promise.resolve().then(() => view.fundingStats!({
+          let stats: VarScreenerFundingStatsView | null = null;
+          if (view.fundingStats) {
+            try {
+              stats = await view.fundingStats({
                 window: rawWindow,
                 ...(externalVenue !== 'all' && externalVenue !== 'any' ? { venue: externalVenue } : {}),
-              }, request)).catch(error => {
-                if (error instanceof ObserverUnsupportedError) return null;
-                throw error;
-              })
-            : Promise.resolve(null);
-          const [rawView, stats] = await Promise.all([
-            Promise.resolve(view.view({ touch, onlyOpen: false, compact: false }, request)),
-            statsPromise,
-          ]);
-          const full = ready(rawView);
+              }, request);
+            } catch (error) {
+              if (!(error instanceof ObserverUnsupportedError)) throw error;
+            }
+          }
+          // 统计可能等待启动恢复或降级。此后再读取主视图，避免沿用等待前的桶数和持久化状态。
+          const full = ready(await view.view({ touch, onlyOpen: false, compact: false }, request));
           return {
             status: 200,
             body: buildVarScreenerScreenView(full, stats, filters, { limit, offset, includeVenues }),

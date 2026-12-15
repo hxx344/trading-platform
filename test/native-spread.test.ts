@@ -1891,17 +1891,20 @@ test('Variational 原生连接器：首腿与对冲开平、动态币种、未�
       const jobId = await acceptedLead(id, { ...original, filled_qty: -1 }, false);
       const settledRow = { ...original, filled_qty: '3', execution_price: '70.12' };
       const badRow = { order_id: Number.MAX_SAFE_INTEGER + 1, status: 'cancelled' };
-      let fallbackReads = 0, fallback: Record<string, unknown>[] = [], exact: Record<string, unknown>[] = [settledRow, badRow];
+      let fallback: Record<string, unknown>[] = [], exact: Record<string, unknown>[] = [settledRow, badRow];
+      const fillsAtSymbolRead: string[] = [];
       history = q => {
         if (q.has('order_id')) return { orders: exact, total: exact.length };
-        fallbackReads++;
+        // Delayed hedges read active orders via the same endpoint, after persisting the proven fill.
+        fillsAtSymbolRead.push(ex.jobView(jobId).legs[0].filledQuantity);
         return { orders: fallback, total: fallback.length };
       };
       positions.push({ underlying: 'KAITO', qty: '3' });
       await ex.tickJobs();
       const open = ex.jobView(jobId);
       assert.deepEqual([open.locked, open.legs[0].operation?.remoteId, open.legs[0].operation?.venueStatus,
-        open.legs[0].operation?.verifiedWorking, open.legs[0].filledQuantity, fallbackReads], [true, id, 'fill-observed', false, '3', 0]);
+        open.legs[0].operation?.verifiedWorking, open.legs[0].filledQuantity], [true, id, 'fill-observed', false, '3']);
+      assert.deepEqual(fillsAtSymbolRead, ['3'], '坏页已证实的成交须先落库，再复核首腿活动委托');
       assert.equal(fakeBn.orders.size, hedgeBefore + 1);
       reopenExecutor(1_000);
       // A stale zero after a restart cannot undo or finalize the confirmed three.
@@ -1909,7 +1912,7 @@ test('Variational 原生连接器：首腿与对冲开平、动态币种、未�
       await ex.tickJobs();
       assert.equal(ex.jobView(jobId).legs[0].filledQuantity, '3');
       assert.equal(ex.jobView(jobId).locked, true);
-      assert.ok(fallbackReads > 0);
+      assert.deepEqual(fillsAtSymbolRead, ['3', '3'], '重启后仍按已记成交核对标的历史');
       exact = [{ ...settledRow, execution_price: '69.00' }];
       fallback = [settledRow];
       const job = await settle({ ex, advance } as Harness, jobId);
@@ -1933,7 +1936,7 @@ test('Variational 原生连接器：首腿与对冲开平、动态币种、未�
         positions[0].qty = '6';
         const calls: string[] = [];
         history = q => {
-          const source = q.has('order_id') ? 'order' : q.has('rfq_id') ? 'rfq' : 'symbol';
+          const source = q.has('order_id') ? 'order' : q.has('rfq_id') ? 'rfq' : q.get('order') === 'desc' ? 'symbol' : 'account';
           const offset = Number(q.get('offset'));
           calls.push(`${source}:${offset}`);
           if (path === '精确查询第二页' && source === 'order') return { orders: [offset === 0 ? three : six], offset, total: 2 };
@@ -1963,7 +1966,7 @@ test('Variational 原生连接器：首腿与对冲开平、动态币种、未�
         const hedges = [...fakeBn.orders.values()].slice(hedgeBefore).map(order => order.origQty);
         assert.deepEqual([job.status, job.locked, job.legs[0].filledQuantity, job.legs[1].filledQuantity, marketCalls, hedges],
           ['completed', false, '6', '6', before + 1, ['3.000', '3.000']]);
-        if (path === '一致终态') assert.deepEqual(calls, ['order:0', 'rfq:0', 'symbol:0']);
+        if (path === '一致终态') assert.deepEqual(calls, ['order:0', 'rfq:0', 'symbol:0', 'account:0']);
       });
     }
 

@@ -173,6 +173,7 @@ test('发布基线：Worker 和 Python 的独立入口与实际路径', () => {
   checkBaseline(entries, [
     'src/asset/sources/variational-python.ts -> scripts/variational-balance.py', // Executor's balance reader.
     'src/cex-wick/recorder.ts -> src/cex-wick/recording-worker.ts', // Shadow-only recording SQLite writer thread.
+    'src/cex-wick/recording-reader.ts -> src/cex-wick/recording-reader-worker.ts', // Read-only summaries and exports.
     'src/monitor/variational-transport.ts -> scripts/variational-request.py', // Var transport, shared by installed readers.
     'src/service/cex-wick-thread.ts -> src/cex-wick/worker-main.ts', // CEX wick engine thread (docs/cex-wick.md 3.2).
     'src/varlighter/checkpoint-worker.ts -> src/varlighter/checkpoint-worker.ts', // PASSIVE checkpoint on a separate SQLite connection.
@@ -221,6 +222,16 @@ function runtimeEdges(from: string, to: string): string[] {
   }
   return edges;
 }
+
+test('币种阶段读取合约规格时不加载专属行情组件，保持执行器可独立升级', () => {
+  const entry = 'src/token-regime/clients.ts';
+  assert.ok(runtime.has(entry));
+  const files = new Set([entry]);
+  for (const file of files) for (const dependency of runtime.get(file) ?? []) files.add(dependency);
+  for (const reader of ['src/monitor/perpetual-feed.ts', 'src/vendor/perpetual-exchanges.mjs', 'src/vendor/perpetual-price-reader.mjs']) {
+    assert.ok(!files.has(reader), entry + ' -> ' + reader);
+  }
+});
 
 test('跨模块引用：资产账本查询、链上套利的资产端接口、期权行情回退和 ASTER 不依赖服务层', () => {
   const reachable = (entry: string) => {

@@ -10,6 +10,7 @@ export interface PerpetualPricePoint { time: number; close: number }
 export interface PerpetualPriceLeg {
   key: string;
   identity: string;
+  listedAt?: number | null;
   exchange: string;
   symbol: string;
   currency: string;
@@ -57,12 +58,13 @@ export function validatePerpetualPriceHistory(value: unknown, now = Date.now()):
       const identity = JSON.parse(leg.identity);
       if (!Array.isArray(identity) || identity.length !== 8 || identity[0] !== leg.exchange || identity[1] !== leg.symbol || typeof identity[2] !== 'string' || identity[3] !== leg.currency || !Number.isFinite(identity[5]) || identity[5] <= 0) return false;
     } catch { return false; }
+    if (leg.listedAt != null && confirmedListing(leg.listedAt, report.generatedAt) === null) return false;
     if (leg.fetchedAt !== null && (!time(leg.fetchedAt) || leg.fetchedAt > report.generatedAt)) return false;
     if (leg.from === null || leg.to === null) return leg.from === null && leg.to === null && leg.fetchedAt === null && leg.points.length === 0 && leg.status !== 'ready' && !leg.backfillComplete;
     if (!hour(leg.from) || !hour(leg.to) || leg.from >= leg.to || leg.to > report.generatedAt || leg.to - leg.from > PRICE_HISTORY_LOOKBACK_MS || leg.fetchedAt === null || leg.to > leg.fetchedAt || (leg.backfillComplete && leg.to - leg.from !== PRICE_HISTORY_LOOKBACK_MS)) return false;
     let previous = leg.from;
     return leg.points.every(point => {
-      if (!point || !hour(point.time) || point.time <= previous || point.time > leg.to! || typeof point.close !== 'number' || !Number.isFinite(point.close) || point.close <= 0 || point.close > 1e20) return false;
+      if (!point || !hour(point.time) || point.time <= previous || point.time <= (leg.listedAt ?? 0) || point.time > leg.to! || typeof point.close !== 'number' || !Number.isFinite(point.close) || point.close <= 0 || point.close > 1e20) return false;
       previous = point.time; return true;
     });
   });

@@ -168,11 +168,15 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
    */
   async function signed(binding: AccountBinding, endpoint: Endpoint, params: Record<string, string>, { signal, beforeSend }: { signal: AbortSignal; beforeSend?: () => void }): Promise<unknown> {
     const mutation = endpoint.method !== 'GET';
-    const credentials = credentialsOf(binding, mutation);
+    const { apiKey, apiSecret } = credentialsOf(binding, mutation);
     for (let attempt = 0; ; attempt++) {
       let request;
       try {
-        const signedQuery = binanceSignedQuery(credentials, params, { timestamp: String(now() + offset), recvWindow: RECV_WINDOW });
+        if (attempt > 0) {
+          const current = credentialsOf(binding, mutation);
+          if (current.apiKey !== apiKey || current.apiSecret !== apiSecret) throw new Error('Binance 校时期间凭据已变更');
+        }
+        const signedQuery = binanceSignedQuery({ apiKey, apiSecret }, params, { timestamp: String(now() + offset), recvWindow: RECV_WINDOW });
         request = { url: `${endpoint.host}${endpoint.path}?${signedQuery.query}`, method: endpoint.method, headers: { ...signedQuery.headers } };
       } catch (error) { // A resend follows a refusal of the first transmission, so that refusal is the answer.
         throw new VenueError(!mutation ? 'read-failed' : attempt > 0 ? 'rejected' : 'not-sent', `Binance 请求签名失败：${describe(error)}`); }

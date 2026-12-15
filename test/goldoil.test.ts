@@ -9,6 +9,7 @@ import { ContractError, marketOfSymbols, parseFourLegIntent, parseIntent, parseP
 import { add, cmp } from '../src/decimal.ts';
 import { SIM_ACCOUNTS, SIM_BINDINGS } from '../src/simulation.ts';
 import { createGoldOilMarket } from '../src/goldoil/market.ts';
+import { createJobHistory } from '../src/legs/job-history.ts';
 import { createOilMarket } from '../src/oil/market.ts';
 import { createHynixMarket } from '../src/hynix/market.ts';
 import { goldOilRatio } from '../src/goldoil/ratio.ts';
@@ -83,7 +84,11 @@ test('同所开平：等名义金额按中间价折算，首腿 CL 的金油任�
   assert.equal(h.binance.position(SIM_ACCOUNTS.binance, 'CLUSDT', 'short'), '14.28');
 
   const closeIntent = { market: 'goldoil', preset: 'same-exchange', action: 'close', timeoutMs: 60_000, legs: [leg('binance', 'XAUUSDT', 'long', { quantity: '0.377' }), leg('binance', 'CLUSDT', 'short', { quantity: '14.28' })] };
-  const closed = await settle(h, (await previewAndConfirm(h, closeIntent)).jobId);
+  assert.deepEqual(h.ex.recentJobs(20, 'goldoil').map(job => job.id), [opened.id]);
+  const closing = await previewAndConfirm(h, closeIntent);
+  assert.equal(h.ex.recentJobs(1, 'goldoil')[0]?.status, 'accepted');
+  const closed = await settle(h, closing.jobId);
+  assert.equal(h.ex.recentJobs(1, 'goldoil')[0]?.status, 'completed', '缓存任务编号不能缓存成交状态');
   assert.equal(closed.status, 'completed', closed.reason ?? '');
   assert.equal(cmp(h.binance.position(SIM_ACCOUNTS.binance, 'XAUUSDT', 'long'), '0'), 0);
   assert.equal(cmp(h.binance.position(SIM_ACCOUNTS.binance, 'CLUSDT', 'short'), '0'), 0);
@@ -302,6 +307,32 @@ test('金油累计净持有逐任务计算：新成交后更新、部分成交�
   assert.equal(view.legs[0]!.operation?.state, 'unknown');
   assert.deepEqual(h.ex.goldoilHeld()[bn]!.uncertain, { long: [], short: ['CLUSDT'] });
 }));
+
+test('近期列表按读取上界去重，同毫秒按行号倒序，回滚后不保留临时任务', t => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec("CREATE TABLE jobs (id TEXT, created_at INTEGER); INSERT INTO jobs VALUES ('a', 1)");
+    const history = createJobHistory(db, () => assert.fail(), () => ({ where: '1', params: [] }));
+    const prepare = db.prepare.bind(db);
+    t.mock.method(db, 'prepare', (sql: string) => {
+      const statement = prepare(sql);
+      const get = statement.get.bind(statement);
+      t.mock.method(statement, 'get', () => {
+        const cutoff = get();
+        db.exec("INSERT INTO jobs VALUES ('b', 1)");
+        return cutoff;
+      });
+      return statement;
+    }, { times: 1 });
+    const ids = () => history.recent(2, 'goldoil').map(row => row.id);
+    assert.deepEqual(ids(), ['a']);
+    assert.deepEqual(ids(), ['b', 'a']);
+    db.exec("BEGIN; INSERT INTO jobs VALUES ('temp', 2)");
+    assert.deepEqual(ids(), ['temp', 'b']);
+    db.exec("ROLLBACK; INSERT INTO jobs VALUES ('c', 1)");
+    assert.deepEqual(ids(), ['c', 'b']);
+  } finally { db.close(); }
+});
 
 test('金油历史增量窗口：读到行号上界后追加油腿在前的金油任务，下次读取计入', t => withHarness(async h => {
   bindAccounts(h.ex);

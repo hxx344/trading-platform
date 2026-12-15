@@ -34,8 +34,8 @@ test('资产读取：未导入时每个接口都给空数据并标明 imported:f
     assert.deepEqual(await w.reader.history(), notImported.history(TODAY));
     assert.deepEqual(await w.reader.withdrawals(), notImported.withdrawals());
     assert.deepEqual(await w.reader.cashFlows(), notImported.cashFlows());
-    assert.deepEqual(await w.reader.dailyChanges(), { imported: false, importedAt: null, today: TODAY, windowStart: '2026-08-13', days: [] });
-    assert.deepEqual(await w.reader.period('P1'), { imported: false, importedAt: null, rows: [] });
+    assert.deepEqual(await w.reader.dailyChanges(), { imported: false, importedAt: null, generation: null, today: TODAY, windowStart: '2026-08-13', days: [] });
+    assert.deepEqual(await w.reader.period('P1'), { imported: false, importedAt: null, generation: null, id: 'P1', rows: [] });
     // An empty file of a crashed first import (no tables yet) reads as not imported too.
     const empty = mkdtempSync(join(tmpdir(), 'tp-asset-empty-'));
     new DatabaseSync(join(empty, ASSET_DB_FILE)).close();
@@ -50,7 +50,8 @@ test('资产读取：导入后各接口按工作台口径给出账本、历史�
     w.load();
     const importedAt = new Date(NOW).toISOString();
     const state = await w.reader.state();
-    assert.deepEqual(state, { imported: true, importedAt, source: { file: 'ledger.sqlite', owner: OWNER }, dataKind: 'personal', assets: 6,
+    assert.ok(state.generation);
+    assert.deepEqual(state, { imported: true, importedAt, generation: state.generation, source: { file: 'ledger.sqlite', owner: OWNER }, dataKind: 'personal', assets: 6,
       snapshots: { count: 9, first: dayBefore(NOW, 9), last: dayBefore(NOW, 1), archived: 1 } });
 
     const ledger = await w.reader.ledger();
@@ -95,7 +96,9 @@ test('资产读取：导入后各接口按工作台口径给出账本、历史�
     assert.deepEqual(flows.evidence.map(row => [row.amount, row.status]), [['1000', 'external']], '作废的不计入');
     assert.deepEqual(flows.voided.map(row => row.amount), ['-200']);
 
-    assert.equal((await w.reader.period('P1'))!.rows.length, 6);
+    const period = await w.reader.period('P1', state.generation);
+    assert.equal(period!.rows.length, 6);
+    for (const view of [ledger, history, daily, withdrawals, flows, period]) assert.equal(view?.generation, state.generation);
     assert.equal((await w.reader.period(`daily-${dayBefore(NOW, 2)}`))!.rows.length, 6);
     assert.deepEqual((await w.reader.period('archive-0f1e2d3c-4b5a-4968-8776-655443322110-1'))!.rows, []);
     assert.equal(await w.reader.period('P9'), null);

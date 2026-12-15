@@ -9,7 +9,8 @@ import { join } from 'node:path';
 import { VenueError } from '../src/connector.ts';
 import { createExecutor } from '../src/executor.ts';
 import { PreflightError } from '../src/live/permissions.ts';
-import { createOkxConnector, fromClOrdId, toClOrdId } from '../src/live/okx.ts';
+import { createDynamicOkxConnector, createOkxConnector, fromClOrdId, toClOrdId } from '../src/live/okx.ts';
+import type { OkxKey } from '../src/live/okx-account.ts';
 import { createLiveConnectors, preflightLive } from '../src/live/setup.ts';
 import { openStore } from '../src/store.ts';
 import { createOilMarket } from '../src/oil/market.ts';
@@ -27,6 +28,49 @@ function setup(configure: (venue: FakeOkx) => void = () => undefined) {
   return { venue, connector: createOkxConnector({ credentials: () => CREDENTIALS, fetchImpl: venue.fetch, now: () => venue.clock, billSpacingMs: 0 }) };
 }
 const NATIVE = 'pa10123456789abcdef012345670';
+
+test('动态 OKX：校时期间更换账户、保证金模式、版本或签名材料，写入与撤单均不得沿用此前凭据', async () => {
+  for (const change of [
+    { credentialVersion: 2 }, { accountMode: 'isolated' }, { userId: '1234567' },
+    { apiKey: 'new-test-key' }, { apiSecret: 'new-test-secret' }, { passphrase: 'new-passphrase' },
+  ] as const) {
+    const venue = new FakeOkx();
+    const key: OkxKey = { ...CREDENTIALS, userId: binding().accountId, accountMode: 'cross', credentialVersion: 1 };
+    const connector = createDynamicOkxConnector(() => key, { fetchImpl: venue.fetch, now: () => venue.clock });
+    assert.equal(connector.matchesBinding?.(binding()), true);
+    venue.script('GET /api/v5/public/time', () => {
+      Object.assign(key, change);
+      return json({ code: '0', data: [{ ts: String(venue.clock) }] });
+    });
+    const cancel = 'apiSecret' in change || 'accountMode' in change;
+    await assert.rejects(cancel ? connector.cancel(binding(), order(), send()) : connector.place(binding(), order(), send()), kind('not-sent', /凭据/));
+    assert.equal(venue.count('GET /api/v5/public/time'), 1);
+    assert.equal(venue.calls.filter(call => call.method === 'POST').length, 0);
+    if ('credentialVersion' in change || 'userId' in change || 'accountMode' in change) {
+      assert.equal(connector.matchesBinding?.(binding()), false);
+    }
+  }
+});
+
+test('动态 OKX：发送后丢回执仍为未知，拒绝用替换账户查单，原绑定恢复只按原号核对', async () => {
+  const venue = new FakeOkx();
+  const original: OkxKey = { ...CREDENTIALS, userId: binding().accountId, accountMode: 'cross', credentialVersion: 1 };
+  let key = original;
+  const connector = createDynamicOkxConnector(() => key, { fetchImpl: venue.fetch, now: () => venue.clock });
+  venue.script('POST /api/v5/trade/order', call => {
+    venue.create(call.body!);
+    key = { ...original, userId: '77777777', credentialVersion: 2 };
+    throw new TypeError('connection closed');
+  });
+  await assert.rejects(connector.place(binding(), order(), send()), kind('uncertain'));
+  await assert.rejects(connector.query(binding(), order(), { signal: signal() }), kind('read-failed'));
+  assert.equal(venue.count('GET /api/v5/trade/order'), 0);
+  key = original;
+  const report = await connector.query(binding(), order(), { signal: signal() });
+  assert.equal(report?.status, 'filled');
+  assert.equal(venue.last('GET /api/v5/trade/order').params.get('clOrdId'), NATIVE);
+  assert.equal(venue.count('POST /api/v5/trade/order'), 1);
+});
 
 test('OKX 动态未成交合约按原编号查询和撤销，张数与面值分开，发送门控拒绝时零写入', async () => {
   const venue = new FakeOkx();

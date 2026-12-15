@@ -28,6 +28,7 @@ import {
   type TokenChainBinding,
   type TokenRegimeDetailView,
   type TokenRegimeRefreshResult,
+  type TokenRegimeSamplingChange,
   type TokenRegimeStateView,
 } from './types.ts';
 
@@ -35,7 +36,7 @@ export interface TokenRegimeViews {
   state(options?: { touch?: boolean }): TokenRegimeStateView;
   detail(id: string, range: DetailTimeRange, interval: PerpHistoryInterval, options?: { touch?: boolean }): TokenRegimeDetailView;
   search(query: string, signal?: AbortSignal): Promise<SearchCandidateResult>;
-  refresh(tokenId?: string | null, signal?: AbortSignal): Promise<TokenRegimeRefreshResult>;
+  refresh(target?: string | null | TokenRegimeSamplingChange, signal?: AbortSignal): Promise<TokenRegimeRefreshResult>;
   saveWatchedToken(input: SaveWatchedTokenInput): TokenRegimeStateView;
   deleteWatchedToken(id: string): TokenRegimeStateView;
   saveAddressTag(input: SaveAddressTagInput): TokenRegimeStateView;
@@ -103,7 +104,7 @@ function parseSaveWatchlistBody(raw: unknown): SaveWatchedTokenInput {
     }
     notes = body.notes.trim();
   }
-  let enabled = true;
+  let enabled: boolean | undefined;
   if (body.enabled !== undefined) {
     if (typeof body.enabled !== 'boolean') {
       throw new ContractError(400, 'invalid_input', 'enabled 须为布尔值');
@@ -325,6 +326,27 @@ export function tokenRegimeHttp(views: TokenRegimeViews | undefined): ModuleHttp
             return { status: 400, body: { code: 'invalid_input', message: '搜索关键字长度须为 1–64 字符' } };
           }
           return { status: 200, body: await views.search(q, request.signal) };
+        },
+      },
+      {
+        method: 'POST',
+        path: '/api/token-regime/sampling',
+        async handle(request) {
+          requireSession(request);
+          if (!views) return missing();
+          const body = exactKeys(await request.readJson(), ['enabled'], ['tokenId', 'requestId']);
+          if (typeof body.enabled !== 'boolean'
+            || (body.requestId !== undefined && (typeof body.requestId !== 'string' || !ID_RE.test(body.requestId)))
+            || (body.tokenId !== undefined && (typeof body.tokenId !== 'string' || !ID_RE.test(body.tokenId)))) {
+            throw new ContractError(400, 'invalid_input', '采样开关或记录 ID 无效');
+          }
+          try {
+            const result = await views.refresh({ samplingEnabled: body.enabled, tokenId: body.tokenId }, request.signal);
+            return { status: 200, body: result.state };
+          } catch (error) {
+            if (error instanceof ContractError) throw error;
+            return { status: 503, body: { code: 'storage_unavailable', message: sanitizeTokenRegimeError(error, '采样设置保存失败') } };
+          }
         },
       },
       {

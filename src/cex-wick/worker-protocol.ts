@@ -54,9 +54,6 @@ export const WICK_WORKER_READS = [
   'universe',
   'history',
   'telemetry',
-  'recordingSummary',
-  'recordingSessions',
-  'recordingExport',
   'positionOrders',
 ] as const;
 

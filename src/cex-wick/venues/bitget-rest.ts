@@ -386,10 +386,15 @@ export function createBitgetWickRest(options: BitgetWickRestOptions = {}) {
       throw new CatchVenueOrderError('bitget', mutation ? 'not-sent' : 'read-failed', '请求已取消，未发送');
     }
     if (clockStale()) {
+      const { apiKey, apiSecret, passphrase } = creds;
       try {
         await syncClock(signal);
       } catch (err) {
         throw new CatchVenueOrderError('bitget', mutation ? 'not-sent' : 'read-failed', `Bitget 时钟校对失败：${describe(err)}`);
+      }
+      const current = requireCreds(mutation);
+      if (current.apiKey !== apiKey || current.apiSecret !== apiSecret || current.passphrase !== passphrase) {
+        throw new CatchVenueOrderError('bitget', mutation ? 'not-sent' : 'read-failed', 'Bitget 校时期间凭据已变更');
       }
     }
     const query = mutation ? '' : bitgetQuery(params as Record<string, string | undefined>);
@@ -812,25 +817,18 @@ export function createBitgetWickRest(options: BitgetWickRestOptions = {}) {
         grp.push({ idx: i, req });
       }
 
-      let guardExecuted = false;
-      const runBeforeSendOnce = () => {
-        if (guardExecuted) return;
-        guardExecuted = true;
-        beforeSend();
-      };
-
       for (const [symbol, grp] of groups) {
         if (grp.length === 1) {
           const { idx, req } = grp[0]!;
           try {
-            const report = await this.placeLimit(req, { signal, beforeSend: runBeforeSendOnce });
+            const report = await this.placeLimit(req, { signal, beforeSend });
             results[idx] = { ok: true, report };
           } catch (err) {
             results[idx] = {
               ok: false,
               error: err instanceof CatchVenueOrderError
                 ? err
-                : new CatchVenueOrderError('bitget', 'uncertain', describe(err)),
+                : new CatchVenueOrderError('bitget', err instanceof VenueError && err.kind === 'not-sent' ? 'not-sent' : 'uncertain', describe(err)),
             };
           }
           continue;
@@ -855,7 +853,7 @@ export function createBitgetWickRest(options: BitgetWickRestOptions = {}) {
             marginMode: 'crossed',
             marginCoin: 'USDT',
             orderDataList,
-          }, signal, runBeforeSendOnce);
+          }, signal, beforeSend);
           if (outcome !== 'ok') {
             const err = buildBitgetFailure(reply, outcome, '批量下单');
             for (const { idx } of grp) results[idx] = { ok: false, error: err };
@@ -915,7 +913,7 @@ export function createBitgetWickRest(options: BitgetWickRestOptions = {}) {
         } catch (err) {
           const orderErr = err instanceof CatchVenueOrderError
             ? err
-            : new CatchVenueOrderError('bitget', 'uncertain', describe(err));
+            : new CatchVenueOrderError('bitget', err instanceof VenueError && err.kind === 'not-sent' ? 'not-sent' : 'uncertain', describe(err));
           for (const { idx } of grp) results[idx] = { ok: false, error: orderErr };
         }
       }
@@ -1011,22 +1009,21 @@ export function createBitgetWickRest(options: BitgetWickRestOptions = {}) {
         return;
       }
       const MAX_BATCH_CANCEL = 50;
-      let guardExecuted = false;
-      const runBeforeSendOnce = () => {
-        if (guardExecuted) return;
-        guardExecuted = true;
-        beforeSend();
-      };
       for (let i = 0; i < matching.length; i += MAX_BATCH_CANCEL) {
         const orderIdList = matching.slice(i, i + MAX_BATCH_CANCEL).map(o => ({ orderId: o.orderId }));
-        const { reply, outcome } = await signedCall('POST', '/api/v2/mix/order/batch-cancel-orders', {
-          symbol: resolved.venueSymbol,
-          productType: BITGET_PRODUCT_TYPE,
-          marginCoin: 'USDT',
-          orderIdList,
-        }, signal, runBeforeSendOnce);
-        if (outcome !== 'ok' && outcome !== 'nothing-to-cancel' && outcome !== 'not-found') {
-          throw buildBitgetFailure(reply, outcome, '整币撤单');
+        try {
+          const { reply, outcome } = await signedCall('POST', '/api/v2/mix/order/batch-cancel-orders', {
+            symbol: resolved.venueSymbol,
+            productType: BITGET_PRODUCT_TYPE,
+            marginCoin: 'USDT',
+            orderIdList,
+          }, signal, beforeSend);
+          if (outcome !== 'ok' && outcome !== 'nothing-to-cancel' && outcome !== 'not-found') {
+            throw buildBitgetFailure(reply, outcome, '整币撤单');
+          }
+        } catch (error) {
+          if (i === 0) throw error;
+          throw new CatchVenueOrderError('bitget', 'uncertain', `Bitget 部分批次已发送，须核对原单：${describe(error)}`);
         }
       }
     },

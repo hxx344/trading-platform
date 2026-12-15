@@ -199,6 +199,122 @@ test('C05 首腿查询短暂查无（可见性滞后）：观察窗内不判定�
   assert.equal(h.binance.calls.place, 1);
 }));
 
+for (const remaining of ['0', '0.5', '1']) test(`恢复补单先核对首腿，实际剩余 ${remaining}`, () => withHarness(async h => {
+  bindAccounts(h.ex);
+  const { jobId } = await previewAndConfirm(h);
+  await h.ex.tick();
+  assert.equal(opState(h, jobId, 0), 'filled');
+  assert.equal(h.bybit.arrived.place, 0);
+  h.binance.setPosition('BN1001', 'CLUSDT', 'long', remaining);
+  h.clock.now += 600_000;
+  assert.equal(h.restart().acquire(), true);
+  const view = await settle(h, jobId, { ticks: 9, stepMs: 10_000 });
+  const unchanged = remaining === '1';
+  assert.equal(view.status, unchanged ? 'completed' : 'attention');
+  assert.equal(view.locked, !unchanged);
+  assert.equal(h.bybit.position('BY2002', 'CLUSDT', 'short'), unchanged ? '1' : '0');
+  assert.equal(h.bybit.arrived.place, unchanged ? 1 : 0);
+}));
+
+for (const stage of ['account', 'place'] as const) test(`即时对冲在 ${stage} 期间跨过时限，首腿已平则不再下单`, () => withHarness(async h => {
+  bindAccounts(h.ex);
+  const { jobId } = await previewAndConfirm(h);
+  await h.ex.tick();
+  assert.equal(opState(h, jobId, 0), 'filled');
+  h.advance(9_900);
+  const closeLead = () => {
+    h.clock.now += 200;
+    h.binance.setPosition('BN1001', 'CLUSDT', 'long', '0');
+  };
+  const read = h.bybit.account.bind(h.bybit), place = h.bybit.place.bind(h.bybit);
+  if (stage === 'account') h.bybit.account = async (...args) => { h.bybit.account = read; closeLead(); return read(...args); };
+  else h.bybit.place = async (...args) => { h.bybit.place = place; closeLead(); return place(...args); };
+  await h.ex.tick();
+  assert.equal(h.bybit.arrived.place, 0);
+  const end = await settle(h, jobId, { ticks: 9, stepMs: 10_000 });
+  assert.equal(end.status, 'attention');
+  assert.equal(end.locked, true);
+  assert.equal(h.bybit.arrived.place, 0);
+}));
+
+test('恢复对冲不采用过期的首腿快照，新的现场确认后才补单', () => withHarness(async h => {
+  bindAccounts(h.ex);
+  const { jobId } = await previewAndConfirm(h);
+  await h.ex.tick();
+  h.clock.now += 61_000;
+  assert.equal(h.restart().acquire(), true);
+  const account = h.binance.account.bind(h.binance);
+  h.binance.account = async (...args) => ({ ...await account(...args), receivedAt: h.clock.now - 30_000 });
+  await h.ex.tick();
+  assert.equal(h.bybit.calls.place, 0);
+  h.binance.account = account;
+  assert.equal((await settle(h, jobId)).status, 'completed');
+  assert.equal(h.bybit.arrived.place, 1);
+}));
+
+test('对冲委托查无后，首腿在等待中被手动平掉，不能再反向开仓', () => withHarness(async h => {
+  bindAccounts(h.ex);
+  h.bybit.inject({ operation: 'place', mode: 'lost-request' });
+  const { jobId } = await previewAndConfirm(h);
+  await h.ex.tick();
+  await h.ex.tick();
+  assert.equal(opState(h, jobId, 1), 'unknown');
+  h.advance(90_000);
+  h.binance.setPosition('BN1001', 'CLUSDT', 'long', '0');
+  const view = await settle(h, jobId, { ticks: 14, stepMs: 10_000 });
+  assert.equal(opState(h, jobId, 1), 'not-created');
+  assert.equal(view.status, 'attention');
+  assert.equal(view.locked, true);
+  assert.equal(h.bybit.arrived.place, 0);
+}));
+
+test('查无期间已经看到矛盾仓位，重启、仓位归零也不能推翻先前证据', () => withHarness(async h => {
+  bindAccounts(h.ex);
+  h.binance.inject({ operation: 'place', mode: 'lost-request' });
+  const { jobId } = await previewAndConfirm(h);
+  await h.ex.tick();
+  h.binance.setPosition('BN1001', 'CLUSDT', 'long', '1');
+  h.advance(121_000); await h.ex.tick();
+  h.advance(6_000); await h.ex.tick();
+  assert.match(h.ex.jobView(jobId).legs[0].operation?.note ?? '', /不一致/);
+  h.binance.setPosition('BN1001', 'CLUSDT', 'long', '0');
+  h.clock.now += 61_000;
+  assert.equal(h.restart().acquire(), true);
+  const view = await settle(h, jobId, { ticks: 9, stepMs: 10_000 });
+  assert.equal(view.status, 'attention');
+  assert.equal(view.locked, true);
+  assert.equal(opState(h, jobId, 0), 'unknown');
+}));
+
+test('旧版 Gate 任务按原始基础币展示，接管时不自动补发或放锁', () => withHarness(async h => {
+  bindAccounts(h.ex);
+  const { jobId } = await previewAndConfirm(h);
+  await h.ex.tick();
+  h.store.db.prepare(`UPDATE jobs SET json = json_set(json, '$.market', 'native', '$.legs[0].venue', 'gate',
+    '$.legs[0].instrument.contractSize', '0.0001', '$.legs[0].instrument.catalogVersion', 'gt-1234567890abcdef') WHERE id = ?`).run(jobId);
+  h.clock.now += 61_000;
+  assert.equal(h.restart().acquire(), true);
+  const view = await settle(h, jobId);
+  assert.equal(view.legs[0].filledBarrels, '1');
+  assert.match(view.reason ?? '', /旧版 Gate/);
+  assert.equal(view.status, 'attention');
+  assert.equal(view.locked, true);
+  assert.equal(h.bybit.calls.place, 0);
+}));
+
+test('原生跨所两腿同量超额也不得标记为完成', () => withHarness(async h => {
+  bindAccounts(h.ex);
+  const { jobId } = await previewAndConfirm(h);
+  await h.ex.tick();
+  await h.ex.tick();
+  h.store.db.prepare(`UPDATE jobs SET json = json_set(json, '$.market', 'native',
+    '$.legs[0].quantity', '0.5', '$.legs[1].quantity', '0.5') WHERE id = ?`).run(jobId);
+  const view = await settle(h, jobId);
+  assert.equal(view.status, 'attention');
+  assert.match(view.reason ?? '', /超过计划/);
+  assert.equal(view.locked, true);
+}));
+
 test('C05 请求未到达交易所：过有效窗口、间隔多次查无且账户无痕迹才判定未创建，期间不重发', () => withHarness(async h => {
   bindAccounts(h.ex);
   h.binance.inject({ operation: 'place', mode: 'lost-request' });

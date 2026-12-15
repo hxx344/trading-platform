@@ -50,6 +50,7 @@ export async function verifySharedBinanceMode(
 }
 
 export interface HedgerDeps {
+  assertCredentialsIntact?: () => void;
   binance: VenueConnector;
   binanceBinding: AccountBinding | null;
   feed: BinanceBookFeed;
@@ -102,6 +103,7 @@ export class WickHedger {
   private readonly store: WickStore;
   private readonly getRules: (venue: CatchVenueId, symbol: string) => SymbolContractRules | undefined;
   private readonly sharedBinance?: () => boolean;
+  private readonly assertCredentialsIntact?: () => void;
   private readonly onPositionRepriced?: (pos: WickPositionRecord) => void;
   private readonly onFillOpened?: (venue: CatchVenueId, symbol: string, side: 'buy' | 'sell') => void;
   private readonly onRecordEvent?: (ev: WickRecordingEventInput) => void;
@@ -122,6 +124,7 @@ export class WickHedger {
     this.store = deps.store;
     this.getRules = deps.getRules;
     this.sharedBinance = deps.sharedBinance;
+    this.assertCredentialsIntact = deps.assertCredentialsIntact;
     this.onPositionRepriced = deps.onPositionRepriced;
     this.onFillOpened = deps.onFillOpened;
     this.onRecordEvent = deps.onRecordEvent;
@@ -891,6 +894,7 @@ export class WickHedger {
       };
 
       let persisted = false;
+      let retryBlocked = false;
       let report: OrderReport | null = null;
       let receipt = hedgeRec;
       const binding = this.binanceBinding;
@@ -909,10 +913,17 @@ export class WickHedger {
           // Pin new dual-venue hedges to LONG/SHORT even if account mode changes after preflight.
           ...(!reduceOnly && this.sharedBinance?.() ? { positionMode: 'hedge' as const } : {}),
           beforeSend: () => {
-            this.store.tx(() => {
-              this.store.insertHedge(hedgeRec);
-            });
-            persisted = true;
+            this.assertCredentialsIntact?.();
+            if (!persisted) {
+              hedgeRec.sentAt = this.now();
+              this.store.tx(() => this.store.insertHedge(hedgeRec));
+              persisted = true;
+            } else {
+              // Binance 明确拒绝时间戳后按原号校时重发。仅续记这次发送时间，以它判断查无窗口。
+              retryBlocked = true;
+              this.store.markLiveHedgeRetry(hedgeRec, this.now());
+              retryBlocked = false;
+            }
           },
         });
       } catch (error) {
@@ -930,7 +941,13 @@ export class WickHedger {
           };
         }
 
-        const current = this.store.getHedge(clientOrderId)!;
+        const current = this.store.getHedge(clientOrderId);
+        if (retryBlocked || !current) {
+          return {
+            ok: false, filledQty: totalFilled, avgPrice: totalAvg, remainingQty: remaining,
+            attentionReason: `Binance 对冲原单 ${clientOrderId} 待核对，已停止重试：${msg}`,
+          };
+        }
         if (current.status !== 'inflight') {
           receipt = current;
         } else if (error instanceof VenueError && (error.kind === 'rejected' || error.kind === 'not-sent')) {

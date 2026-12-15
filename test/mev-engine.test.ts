@@ -10,7 +10,7 @@ import { Transaction } from 'ethers';
 import { DEFAULT_MIDDLE_TOKENS, ETH_CHAIN_ID, FACTORIES, KIND_CURVE_STABLE, KIND_V2, KIND_V3, USDC, WETH, type FactoryInfo, type PoolKind, type TokenInfo } from '../src/mev/chain.ts';
 import { AbiReader, abiEncode, addressOf, signTransaction } from '../src/mev/codec.ts';
 import { tokenPricesUsd } from '../src/mev/cycles.ts';
-import { DEADLINE_BLOCKS, FEE_FLOOR_WINDOW_MS, MevError, REVERIFY_MS, RPC_DOWN_HALT_MS, createMevEngine } from '../src/mev/engine.ts';
+import { DEADLINE_BLOCKS, FEE_FLOOR_WINDOW_MS, MAX_HEAD_LAG_SEC, MevError, REVERIFY_MS, RPC_DOWN_HALT_MS, createMevEngine } from '../src/mev/engine.ts';
 import { createFakeChain, type FakeExecute, type FakePool } from '../src/mev/fake-chain.ts';
 import { DEFAULT_SETTINGS, SettingsError, type Settings } from '../src/mev/risk.ts';
 import { createRpc, RpcError } from '../src/mev/rpc.ts';
@@ -718,6 +718,8 @@ test('MEV 恢复矩阵：过期熔断后重新确认，时钟回拨也只数新�
   assert.deepEqual(s.attempts, { signs: 3, broadcasts: 3 });
 
   s.advanceClock(-120_000);
+  await assert.rejects(s.engine.views.start({ confirm: OPERATOR, haltReason: s.engine.views.state().haltReason }), rejectsWith('lagging', 409));
+  await s.step(); // 时钟回拨后等节点给出时间匹配的区块，仍用原台账核对过期尝试。
   await s.goLive();
   s.chain.state.send = 'accept';
   await s.step();
@@ -1081,7 +1083,10 @@ test('启动与后台同时重查合约时使用同一份核对结果', async t 
   await s.engine.verify();
   assert.equal(s.engine.views.state().verification.ok, false);
   for (const matches of [false, true]) {
-    s.advanceClock(60_001);
+    // 等到 60 秒重查时，节点仍正常出块。停块跨过时限另测。
+    s.advanceClock(50_000);
+    await s.step();
+    s.advanceClock(8_001);
     if (matches) s.chain.state.operator = OPERATOR;
     const reads = () => s.chain.state.calls.filter(method => method === 'eth_chainId').length;
     const before = reads();
@@ -1698,6 +1703,191 @@ test('每日 gas 预算放不下这一笔时跳过并记录原因，不停实盘
   assert.match(s.engine.views.state().haltReason ?? '', /没有成功应答/);
   // 节点地址不出现在报错里。
   assert.ok(!JSON.stringify(s.engine.views.state()).includes('fake.invalid'));
+});
+
+test('区块时效：停在同块 60 秒，即使 RPC 一直应答也不能开始，追上新块后恢复', async t => {
+  const s = setup(t);
+  await s.ready();
+  const first = s.engine.views.state();
+  s.advanceClock(MAX_HEAD_LAG_SEC * 1000);
+  assert.equal(s.engine.views.state().lagging, false);
+  s.advanceClock(1);
+  assert.equal(s.engine.views.state().lagging, true, '两次轮询之间也按当前时间判定');
+  s.advanceClock(60_000 - MAX_HEAD_LAG_SEC * 1000 - 1);
+  await s.engine.tick();
+  const stalled = s.engine.views.state();
+  assert.equal(stalled.head?.ageSec, 60);
+  assert.equal(stalled.lagging, true);
+  assert.ok(stalled.lastOkAt! > first.lastOkAt!, '节点可达与区块时效独立');
+  await assert.rejects(s.engine.views.start({ confirm: OPERATOR }), rejectsWith('lagging', 409));
+  assert.equal(s.engine.isLive(), false);
+  await s.step();
+  assert.equal(s.engine.views.state().lagging, false);
+  await s.goLive();
+});
+
+test('区块时效：启动核对期间过期，不创建实盘会话', async t => {
+  const s = setup(t);
+  await s.ready();
+  const release = holdNextVerification(s);
+  const start = s.engine.views.start({ confirm: OPERATOR });
+  s.advanceClock(MAX_HEAD_LAG_SEC * 1000 + 1);
+  release();
+  await assert.rejects(start, rejectsWith('lagging', 409));
+  assert.equal(s.engine.currentLiveSession(), null);
+});
+
+test('区块时效：高度回退立即阻断，回到同一哈希不续期，同高度重组按新块时间判断', async t => {
+  const s = setup(t);
+  await s.ready();
+  const height = s.chain.state.block;
+  s.chain.advance(-1);
+  await s.engine.tick();
+  assert.equal(s.engine.views.state().head?.number, height);
+  assert.equal(s.engine.views.state().lagging, true);
+  await assert.rejects(s.engine.views.start({ confirm: OPERATOR }), rejectsWith('lagging', 409));
+  s.advanceClock(30_000);
+  s.chain.advance(1); // 同哈希却返回更新的时间戳。
+  await s.engine.tick();
+  assert.equal(s.engine.views.state().head?.ageSec, 30);
+  assert.equal(s.engine.views.state().lagging, true);
+  s.chain.state.blockHashes.set(height, '0x' + 'bc'.repeat(32));
+  await s.engine.tick();
+  assert.equal(s.engine.views.state().lagging, false);
+  s.chain.state.blockHashes.set(height, '0x' + 'cd'.repeat(32));
+  s.chain.state.blockTimestamps.set(height, s.chain.state.timestamp - 60);
+  await s.engine.tick();
+  assert.equal(s.engine.views.state().lagging, true);
+  await assert.rejects(s.engine.views.start({ confirm: OPERATOR }), rejectsWith('lagging', 409));
+});
+
+test('区块时效：估费期间刚超过 24 秒，仍在本地报价窗口内也不得签发', async t => {
+  const s = setup(t);
+  await s.ready();
+  await s.goLive();
+  s.chain.advance();
+  s.advanceClock(MAX_HEAD_LAG_SEC * 1000);
+  let estimates = 0;
+  s.chain.state.hook = method => {
+    if (method === 'eth_estimateGas') { estimates++; s.advanceClock(1); }
+  };
+  await s.engine.tick();
+  assert.ok(estimates > 0);
+  assert.equal(s.engine.views.state().lagging, true);
+  assert.deepEqual(s.attempts, { signs: 0, broadcasts: 0 });
+  assert.deepEqual(s.store.txTotals(), {});
+});
+
+for (const offset of [-1, 1]) test(`区块时效：账户高度比块头${offset < 0 ? '落后' : '超前'}，追平后同块重核才能恢复`, async t => {
+  const s = setup(t);
+  await s.ready();
+  s.chain.state.hook = method => {
+    if (method === 'eth_blockNumber') { s.chain.advance(offset); s.chain.state.nonce = 1; }
+  };
+  await s.step();
+  s.chain.state.hook = null;
+  assert.equal(s.engine.views.state().lagging, true);
+  await assert.rejects(s.engine.views.start({ confirm: OPERATOR }), rejectsWith('lagging', 409));
+  s.chain.advance(-offset);
+  s.chain.state.nonce = 0;
+  await s.engine.tick();
+  assert.equal(s.engine.views.state().lagging, false);
+  assert.equal(s.engine.views.state().wallet?.nonce, 0);
+  await s.goLive();
+});
+
+for (const kind of ['未来 120 秒', '误用毫秒'] as const) test(`区块时效：时间戳${kind}不能启动或交易`, async t => {
+  const s = setup(t);
+  await s.ready();
+  s.chain.advance();
+  const { block, timestamp } = s.chain.state;
+  s.chain.state.blockTimestamps.set(block, kind === '误用毫秒' ? timestamp * 1000 : timestamp + 120);
+  await s.engine.tick();
+  assert.equal(s.engine.views.state().lagging, true);
+  s.advanceClock(60_000);
+  await s.engine.tick();
+  await assert.rejects(s.engine.views.start({ confirm: OPERATOR }), rejectsWith('lagging', 409));
+  s.advanceClock(60_000);
+  await s.engine.tick();
+  assert.equal(s.engine.views.state().lagging, true, '本机时钟追上首次读到的异常时间戳时仍不得启用旧块');
+  await assert.rejects(s.engine.views.start({ confirm: OPERATOR }), rejectsWith('lagging', 409));
+  await s.step();
+  await s.goLive();
+  await s.step();
+  assert.deepEqual(s.attempts, { signs: 1, broadcasts: 1 });
+});
+
+for (const future of [true, false]) test(`区块时效：同高度切叉并回退后重见 A，${future ? '时钟已追上' : '时间戳被改写'}也不续期`, async t => {
+  const s = setup(t);
+  await s.ready();
+  s.chain.advance();
+  const { block, timestamp, blockHashes, blockTimestamps } = s.chain.state;
+  const a = '0x' + 'aa'.repeat(32);
+  // 改写场景两份时间戳都在 24 秒内，只能由同哈希时间矛盾拦截。
+  const intervalSec = future ? 60 : 5;
+  blockHashes.set(block, a);
+  blockTimestamps.set(block, timestamp + (future ? 120 : 0));
+  await s.engine.tick();
+  assert.equal(s.engine.views.state().lagging, future);
+  s.advanceClock(intervalSec * 1000);
+  blockHashes.set(block, '0x' + 'bb'.repeat(32));
+  blockTimestamps.set(block, timestamp + intervalSec);
+  await s.engine.tick();
+  assert.equal(s.engine.views.state().lagging, false, '新分叉独立核对');
+  s.chain.advance(-1);
+  await s.engine.tick();
+  assert.equal(s.engine.views.state().lagging, true);
+  s.advanceClock(intervalSec * 1000);
+  s.chain.advance();
+  blockHashes.set(block, a);
+  await s.engine.tick();
+  assert.equal(s.engine.views.state().lagging, true);
+  await assert.rejects(s.engine.views.start({ confirm: OPERATOR }), rejectsWith('lagging', 409));
+  assert.deepEqual(s.attempts, { signs: 0, broadcasts: 0 });
+  await s.step();
+  await s.goLive();
+});
+
+test('区块时效：同高度哈希过多时仍结清旧单，不以淘汰或重见旧哈希解锁交易', async t => {
+  const s = setup(t);
+  await s.ready();
+  await s.goLive();
+  await s.step();
+  const [sent] = s.store.openTxs();
+  assert.ok(sent);
+  s.engine.views.stop();
+  const { block, blockHashes } = s.chain.state;
+  const first = '0x' + block.toString(16).padStart(64, '0');
+  for (let i = 1; i <= 16; i++) {
+    blockHashes.set(block, '0x' + i.toString(16).padStart(64, '0'));
+    if (i === 16) s.chain.mine(sent.hash, 'success');
+    await s.engine.tick();
+    assert.equal(s.engine.views.state().lagging, i === 16);
+  }
+  assert.deepEqual(s.store.txTotals(), { success: 1 });
+  blockHashes.set(block, first);
+  await s.engine.tick();
+  assert.equal(s.engine.views.state().lagging, true);
+  await assert.rejects(s.engine.views.start({ confirm: OPERATOR }), rejectsWith('lagging', 409));
+  await s.step();
+  await s.goLive();
+});
+
+test('区块时效：迟到的新块仍结清旧单，不补发新单', async t => {
+  const s = setup(t);
+  await s.ready();
+  await s.goLive();
+  await s.step();
+  const [sent] = s.store.openTxs();
+  assert.ok(sent);
+  s.chain.advance();
+  s.chain.mine(sent.hash, 'success');
+  s.advanceClock(30_000);
+  await s.engine.tick();
+  assert.equal(s.engine.views.state().lagging, true);
+  assert.equal(s.engine.isLive(), true);
+  assert.deepEqual(s.store.txTotals(), { success: 1 });
+  assert.deepEqual(s.attempts, { signs: 1, broadcasts: 1 });
 });
 
 test('节点的最新区块落后时不发现也不能开始', async t => {

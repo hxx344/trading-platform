@@ -20,7 +20,7 @@ import { cloidOf, scrub, type OrderConfirmSource, type OrderOutcome, type OrderS
 import { floorTo, hedgeBound, limitPrice, orderPlan, type OrderPlan } from './plan.ts';
 import { inspectL2SourceLag, quantizeBoundedPairQty, quantizePairQty } from './l2-arb.ts';
 import { FIRST_LEG_MISSED_NOTE, createLiveSummary, summaryRowOf } from './live-summary.ts';
-import { pendingVenueOrder, recoverFromAccount, stepOf, validateOrderOutcome } from './live-recovery.ts';
+import { freshAccountAt, pendingVenueOrder, PositionMismatchTracker, recoverFromAccount, stepOf, validateOrderOutcome, type PositionMismatch } from './live-recovery.ts';
 import { startCommittedOrders } from './live-send.ts';
 import { COOLDOWN_KEY, type LiveSummaryRow } from './store.ts';
 import { COST_BLOCK, openEconomics, openEconomicsBlock, THIN_BLOCK, type Direction } from './strategy.ts';
@@ -697,7 +697,8 @@ export function createLiveTrader(deps: LiveDeps) {
   })();
   let closedCache: { version: string | undefined; trades: LivePosition[]; tradedMore: LivePosition[] | undefined } | null = null;
   let todayNetCache: { version: string; day: number; value: number } | null = null;
-  let lastOperationAt = now(), nextReconcile = now() + RECONCILE_MS, mismatchStreak = 0, blindSince: number | null = null;
+  let lastOperationAt = now(), nextReconcile = now() + RECONCILE_MS, blindSince: number | null = null;
+  const mismatches = new PositionMismatchTracker();
   /**
    * 实盘关闭期间账户上已无本执行器持仓的那组记录（按持仓编号）与当时所用各场所账户读数的时刻。下一轮对账须是同一组、
    * 且每个场所都换了一份更新的读数才按外部平仓结束；任何一轮没走到判定（早退）都清掉，重新计。
@@ -2767,7 +2768,7 @@ export function createLiveTrader(deps: LiveDeps) {
    * 两腿都已归零（selfFlat 里按「场所:代码」记）的持仓才算外部平仓；同一条腿上只要有一笔不能结束（只平了一条腿、
    * 原账户指纹与当前凭据不符、不在可结束的状态），这条腿上的都不结束，返回的 uncovered 照常按对不上处理。
    */
-  function flatGroups(positions: readonly LivePosition[], selfFlat: ReadonlyMap<string, string>, currentKeys: LiveKeys): { gone: LivePosition[]; uncovered: string[] } {
+  function flatGroups<T>(positions: readonly LivePosition[], selfFlat: ReadonlyMap<string, T>, currentKeys: LiveKeys): { gone: LivePosition[]; uncovered: T[] } {
     const gone: LivePosition[] = [], covered = new Set<string>();
     if (!selfFlat.size) return { gone, uncovered: [] };
     const legKey = (leg: LiveLeg) => `${leg.venue}:${leg.symbol}`;
@@ -2784,7 +2785,7 @@ export function createLiveTrader(deps: LiveDeps) {
       gone.push(position);
       covered.add(legKey(position.a)); covered.add(legKey(position.b));
     }
-    return { gone, uncovered: [...selfFlat].filter(([key]) => !covered.has(key)).map(([, text]) => text) };
+    return { gone, uncovered: [...selfFlat].filter(([key]) => !covered.has(key)).map(([, value]) => value) };
   }
 
   // 探测只针对同一轮持仓与账户。开关切换也递增代次，避免在途读取跨过一次开→关。
@@ -2916,7 +2917,7 @@ export function createLiveTrader(deps: LiveDeps) {
     const previousFlat = externalFlat;
     externalFlat = null;
     const positions = [...active.values()];
-    if (positions.some(position => position.state === 'opening' || position.state === 'closing' || position.pending || position.pendingB)) { mismatchStreak = 0; return; }
+    if (positions.some(position => position.state === 'opening' || position.state === 'closing' || position.pending || position.pendingB)) { mismatches.reset(); return; }
     // 要核对的合约：实盘持仓的两腿；总开关开着时还有勾选配对的两腿（没有持仓时应当是零仓，账户是专用的）。
     const checks = new Map<string, { venue: LiveVenue; symbol: string; step: number }>();
     for (const position of positions) for (const name of ['a', 'b'] as const) {
@@ -2927,28 +2928,31 @@ export function createLiveTrader(deps: LiveDeps) {
       const pair = deps.pairOf(key);
       if (pair) for (const info of [pair.a, pair.b]) if (isLiveVenue(info.venue)) { const symbol = positionSymbol(info); if (!checks.has(`${info.venue}:${symbol}`)) checks.set(`${info.venue}:${symbol}`, { venue: info.venue, symbol, step: stepOf(info) }); }
     }
-    if (!checks.size) { mismatchStreak = 0; blindSince = null; return; }
-    const problems: string[] = [];
+    if (!checks.size) { mismatches.reset(); blindSince = null; return; }
+    const problems: PositionMismatch[] = [];
     // 实盘关闭期间：本执行器在这条腿上应有持仓、账户上扣掉其他引擎后已为零，视为在交易所手动平掉了（docs/dexspread.md 第 80 节）。
-    const selfFlat = new Map<string, string>(), readAt = new Map<LiveVenue, number>();
+    const selfFlat = new Map<string, PositionMismatch>(), readAt = new Map<LiveVenue, number>();
     const currentKeys = deps.keys.read().keys;
-    for (const check of checks.values()) {
+    for (const [key, check] of checks) {
       const read = deps.account(check.venue);
       // 没录凭据的场所不核对。
       if (!read && !currentKeys[keyVenueOf(check.venue, currentKeys)]) continue;
       // 只用动作结束之后、三分钟以内读到的账户；读数一直不够新而手里有持仓，本身要告警。
-      if (!read || !Number.isFinite(read.at) || read.at > time || time - read.at > ACCOUNT_FRESH_MS) {
+      if (!read || !freshAccountAt(read.at, time, ACCOUNT_FRESH_MS)) {
         blindSince ??= time;
         if (positions.length && time - blindSince >= ACCOUNT_BLIND_ALERT_MS) alert(`blind:${Math.floor(blindSince / 60_000)}`, `【DEX 价差实盘】${VENUE_NAMES[check.venue]} 的账户已超过 ${Math.round((time - blindSince) / 60_000)} 分钟读不到，有实盘持仓无法对账；请核对交易所账户`);
         return;
       }
       if (read.at < lastOperationAt + RECONCILE_SETTLE_MS) return;
       const want = expected(check.venue, check.symbol), have = actual(read.snapshot, check.symbol), mine = selfExpected(check.venue, check.symbol);
-      const text = `${VENUE_NAMES[check.venue]} ${check.symbol} 记录 ${fmt(want, 6)}、账户 ${fmt(have, 6)}`;
+      const problem = {
+        key: `${accountHashOf(check.venue, currentKeys)}:${key}`, at: read.at,
+        text: `${VENUE_NAMES[check.venue]} ${check.symbol} 记录 ${fmt(want, 6)}、账户 ${fmt(have, 6)}`,
+      };
       readAt.set(check.venue, read.at);
-      if (!settings.on && Math.abs(mine) > check.step / 2 && Math.abs(have - (want - mine)) <= check.step / 2) { selfFlat.set(`${check.venue}:${check.symbol}`, text); continue; }
-      if (!settings.on) noteNonzero(`${check.venue}:${check.symbol}`, read.at);
-      if (Math.abs(want - have) > check.step / 2) problems.push(text);
+      if (!settings.on && Math.abs(mine) > check.step / 2 && Math.abs(have - (want - mine)) <= check.step / 2) { selfFlat.set(key, problem); continue; }
+      if (!settings.on) noteNonzero(key, read.at);
+      if (Math.abs(want - have) > check.step / 2) problems.push(problem);
     }
     blindSince = null;
     // 两腿都已归零的持仓才算外部平仓；只平了一条腿、或有持仓不在可结束的状态，照常按对不上处理。
@@ -2969,8 +2973,8 @@ export function createLiveTrader(deps: LiveDeps) {
         externalFlat = priorValid ? previousFlat : { key, reads };
       }
     }
-    if (!problems.length) { mismatchStreak = 0; return; }
-    if (++mismatchStreak >= 2) halt(`账户持仓与实盘记录对不上：${[...new Set(problems)].join('；')}`);
+    const confirmed = mismatches.confirm(problems);
+    if (confirmed.length) halt(`账户持仓与实盘记录对不上：${confirmed.join('；')}`);
   }
 
   /** 本执行器在定时账户读数尚未反映到的已占用保证金。 */
@@ -3048,7 +3052,7 @@ export function createLiveTrader(deps: LiveDeps) {
       if (missing === undefined) { missing = deps.venueProblem(venue); memo?.venues.set(venue, missing); }
       if (missing) return act(missing);
       const read = deps.account(venue);
-      if (!read || now() - read.at > ACCOUNT_FRESH_MS) return act(`${VENUE_NAMES[venue]} 账户读数不够新`);
+      if (!read || !freshAccountAt(read.at, now(), ACCOUNT_FRESH_MS)) return act(`${VENUE_NAMES[venue]} 账户读数不够新`);
       reads[venue] = read;
     }
     const poolShared = sameHlPool(keys);
@@ -4205,7 +4209,7 @@ export function createLiveTrader(deps: LiveDeps) {
       const next = { ...runtime, halt: null, paused: {}, singles: {} };
       command?.(() => (store.saveLiveState ?? store.setState)(LIVE_RUNTIME_KEY, next, now()), 'live/runtime');
       runtime = next;
-      autoBrakes.clear(); missHistory.clear(); mismatchStreak = 0; nextReconcile = now() + RECONCILE_MS; lastOperationAt = now();
+      autoBrakes.clear(); missHistory.clear(); mismatches.reset(); nextReconcile = now() + RECONCILE_MS; lastOperationAt = now();
       if (!command) saveRuntime();
       event(null, '实盘已恢复');
       return { ok: true };

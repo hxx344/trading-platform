@@ -6,7 +6,7 @@ import { applyStopCommand, commandDigest, decidePreviewCommand, replayedCommand,
 import { meetsThreshold, parseNativeTicket, sameNativePair, spreadPercent, spreadPrices, type NativePair } from '../native-contracts.ts';
 import { createQuoteClock, crossedClockStep, type QuoteClockBasis } from './clock.ts';
 import { acceptNativeIntent, type NativeRuleBooks, type NativeRuleHooks, type NativeRulePreview } from './execution.ts';
-import { decodeRule, encodeRule, type Phase, type Principal, type Rule, type RuleTicket } from './records.ts';
+import { decodeRule, encodeRule, gateReviewNote, unverifiedGateUnits, type Phase, type Principal, type Rule, type RuleTicket } from './records.ts';
 import { closeCandidates, openCandidate, ladderTargets, type LadderMove } from './ladder.ts';
 import { checkOpenSource, coversNextObservation, nativeOpenStrategy, type NativeOpenTime } from './strategy.ts';
 
@@ -36,13 +36,15 @@ const freshSource = (next: Source, previous: Source | undefined) => previous !==
 const principal = (leg: NativeRulePreview['legs'][number]): Principal => ({
   accountKey: leg.accountKey, credentialVersion: leg.credentialVersion, accountMode: leg.accountMode, contractSize: leg.instrument.contractSize,
   quantityStep: leg.instrument.quantityStep, assetClass: leg.instrument.assetClass ?? 'crypto',
+  ...(leg.venue === 'gate' ? { gateQuantityUnit: 'base' } : {}),
 });
 function validatePlan(rule: Pick<Rule, 'principals' | 'held' | 'ticket'>, plan: NativeRulePreview, action: Action): void {
   for (const [i, leg] of plan.legs.entries()) {
     const binding = rule.principals[i];
     if (!binding || binding.accountKey !== leg.accountKey || binding.credentialVersion !== leg.credentialVersion || binding.accountMode !== leg.accountMode
       || binding.contractSize !== leg.instrument.contractSize || leg.venue !== (i === 0 ? rule.ticket.longVenue : rule.ticket.shortVenue) || leg.symbol !== rule.ticket.symbol
-      || (rule.ticket.automation.ladder && (binding.quantityStep !== leg.instrument.quantityStep || binding.assetClass !== (leg.instrument.assetClass ?? 'crypto')))) {
+      || (leg.venue === 'gate' && (binding.gateQuantityUnit !== 'base' || leg.instrument.contractSize !== '1'))
+      || ((rule.ticket.automation.ladder || leg.venue === 'gate') && (binding.quantityStep !== leg.instrument.quantityStep || binding.assetClass !== (leg.instrument.assetClass ?? 'crypto')))) {
       reject('native_binding', '原生规则的账户、合约或面值已变化，请核对', 409);
     }
     if (cmp(mul(leg.baseline, leg.instrument.contractSize), rule.held) !== 0) reject('native_position', '交易所同方向持仓与规则持有数量不符，请核对', 409);
@@ -158,6 +160,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     }
     const [long, short] = job.legs;
     rule.lastJob = jobId; rule.pending = null;
+    if (unverifiedGateUnits(rule)) { review(rule, gateReviewNote); return; }
     if (!long || !short || long.venue !== rule.ticket.longVenue || short.venue !== rule.ticket.shortVenue || long.side !== 'long' || short.side !== 'short'
       || long.symbol !== rule.ticket.symbol || short.symbol !== rule.ticket.symbol || job.status === 'attention' || cmp(long.filledBarrels, short.filledBarrels) !== 0) {
       review(rule, job.reason ?? '成交或合约身份需要人工核对'); return;

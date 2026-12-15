@@ -48,7 +48,7 @@ export const REGIME_PHASE_META: Readonly<Record<TokenRegimePhase, RegimePhaseMet
     shortLabel: '高位洗盘',
     tone: 'warning',
     bandFill: 'rgba(240, 176, 63, 0.13)',
-    description: '阶段高位回撤去杠杆，但链上未见显著净充所、DEX 深度与结构仍稳。',
+    description: '价格从阶段高位回撤，关注持仓变化和后续充所动向。',
   },
   controlled_markup: {
     phase: 'controlled_markup',
@@ -56,7 +56,7 @@ export const REGIME_PHASE_META: Readonly<Record<TokenRegimePhase, RegimePhaseMet
     shortLabel: '控盘主升',
     tone: 'ok',
     bandFill: 'rgba(45, 190, 135, 0.13)',
-    description: '价格站稳上行，同集合按币 OI 同步抬升，筹码未向交易所散出且费率未极度拥挤。',
+    description: '价格上行或高位整理，结合按币 OI、资金费率与充所变化判断延续性。',
   },
   accumulation_squeeze: {
     phase: 'accumulation_squeeze',
@@ -186,6 +186,7 @@ export interface PerpBarSample {
   oiCoin: number | null;
   oiUsd: number | null;
   fundingRate8h: number | null;
+  fundingAt?: number | null;
   volumeUsd: number | null;
 }
 
@@ -239,6 +240,7 @@ export interface DexPoolEntry {
   dexId: string;
   pairAddress: string;
   chainId: TokenRegimeChainId;
+  tokenAddress: string;
   quoteSymbol: string;
   priceUsd: number | null;
   liquidityUsd: number;
@@ -258,6 +260,7 @@ export interface DexPoolEntry {
 export interface DexSampleRecord {
   tokenId: string;
   bucketAt: number;
+  sampledAt: number;
   liquidityUsd: number;
   volumeM5: number;
   volumeH1: number;
@@ -278,11 +281,13 @@ export interface DexSampleRecord {
 export interface ValuationSampleRecord {
   tokenId: string;
   bucketAt: number;
+  sampledAt: number;
   tvlUsd: number | null;
   fdvUsd: number | null;
   mcapUsd: number | null;
   tvlFdvRatio: number | null;
   source: string;
+  fdvPool?: Pick<DexPoolEntry, 'chainId' | 'tokenAddress' | 'pairAddress'> & { sampledAt: number };
 }
 
 export interface RegimeHistoryRecord {
@@ -305,6 +310,11 @@ export interface LiveVenueFundingQuote {
   fundingIntervalHours: number | null;
   fundingRate8h: number | null;
   fundingAnnualizedPct: number | null;
+  fundingAt: number | null;
+  fundingSource: string | null;
+  /** Gate 合约持仓张数及每张基础币数量。 */
+  oiContracts?: number | null;
+  contractSize?: number | null;
   oiCoin: number | null;
   oiUsd: number | null;
   volume24hUsd: number | null;
@@ -350,6 +360,14 @@ export interface SourceHealthItem {
   error: string | null;
 }
 
+export interface FlowCoverage {
+  from: number | null;
+  through: number | null;
+  complete1h: boolean;
+  complete24h: boolean;
+  detail: string;
+}
+
 export interface WatchedTokenSummaryView {
   id: string;
   symbol: string;
@@ -372,6 +390,11 @@ export interface WatchedTokenSummaryView {
   oiCoinTotal: number | null;
   oiSharedVenues: string[];
   oiChange24hPct: number | null;
+  flowCoverage: FlowCoverage;
+  cexNetInflow1hUsd: number | null;
+  cexInflow1hUsd: number | null;
+  cexOutflow1hUsd: number | null;
+  internalRebalanceCount24h: number | null;
   cexNetInflow24hUsd: number | null;
   cexInflow24hUsd: number | null;
   cexOutflow24hUsd: number | null;
@@ -395,6 +418,7 @@ export interface TokenRegimeAlertsSummary {
 
 export interface TokenRegimeStateView {
   generatedAt: number;
+  samplingEnabled: boolean;
   storageAvailable: boolean;
   storageError: string | null;
   perpSourceMode: 'monitor_perpetual' | 'public_rest_fallback';
@@ -444,14 +468,20 @@ export interface TokenRegimeDetailView {
   onchain: {
     holders: HolderSnapshotRecord[];
     transfers: OnchainTransferRecord[];
-    internalRebalanceCount24h: number;
-    cexInflow1hUsd: number;
-    cexNetInflow24hUsd: number;
+    internalRebalanceCount24h: number | null;
+    cexInflow1hUsd: number | null;
+    cexOutflow1hUsd: number | null;
+    cexNetInflow1hUsd: number | null;
+    cexNetInflow24hUsd: number | null;
     tags: AddressTagRecord[];
     cursors: Array<{
       chainId: TokenRegimeChainId;
       tokenAddress: string;
       lastBlock: number | null;
+      coveredFrom: number | null;
+      coveredTo: number | null;
+      truncated: boolean;
+      endpointLabel: string | null;
       lastScanAt: number | null;
       lastError: string | null;
     }>;
@@ -491,6 +521,12 @@ export interface SearchCandidateResult {
     category: string | null;
   }>;
   errors: string[];
+}
+
+/** 未指定币种时操作全市场雷达和整个观察池，指定币种时只改该币的深度采样。 */
+export interface TokenRegimeSamplingChange {
+  samplingEnabled: boolean;
+  tokenId?: string;
 }
 
 export interface TokenRegimeRefreshResult {
@@ -648,15 +684,18 @@ export interface RegimeEvaluationInput {
   /** 资金费率特征（8h 折算小数，如 -0.0005 = -0.05% / 8h）。 */
   fundingRate8h: number | null;
   fundingPrev4hAvg8h: number | null;
+  /** 当前及前 4h 均有规范值的同一合约集合。 */
+  comparableFunding8h?: number | null;
   fundingSpreadAnnPct: number | null;
   fundingVenueCount: number;
   /** 链上特征（已剔除 CEX 内部归集）。 */
   hasOnchainBinding: boolean;
+  flowCoverage: FlowCoverage;
   cexInflow24hUsd: number | null;
   cexNetInflow24hUsd: number | null;
   cexInflow1hUsd: number | null;
-  mmOrTreasuryInflow24hUsd: number;
-  internalCexRebalanceCount24h: number;
+  mmOrTreasuryInflow24hUsd: number | null;
+  internalCexRebalanceCount24h: number | null;
   top10HolderPct: number | null;
   /** DEX 特征。 */
   dexSellShareH1: number | null;
@@ -666,7 +705,7 @@ export interface RegimeEvaluationInput {
   realUnlock7dTokens: number;
   realUnlock7dPct: number | null;
   nominalUnlock7dTokens: number;
-  realUnlockRecipientOutflowUsd: number;
+  realUnlockRecipientOutflowUsd: number | null;
 }
 
 export interface RegimeEvaluationResult {
@@ -695,9 +734,17 @@ function fmtRate8hPct(rate: number): string {
 }
 
 export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluationResult {
+  if (!input.hasOnchainBinding || !input.flowCoverage?.complete24h) {
+    input = {
+      ...input, cexNetInflow24hUsd: null, cexInflow24hUsd: null, mmOrTreasuryInflow24hUsd: null,
+      internalCexRebalanceCount24h: null, realUnlockRecipientOutflowUsd: null,
+    };
+  }
+  if (!input.hasOnchainBinding || !input.flowCoverage?.complete1h) input = { ...input, cexInflow1hUsd: null };
   const evidences: RegimeEvidence[] = [];
   const push = (dimension: EvidenceDimension, stance: EvidenceStance, summary: string, key: string) => {
-    evidences.push({ id: `${dimension}-${key}`, dimension, stance, summary, measuredAt: input.now });
+    const measuredAt = dimension === 'onchain' ? input.flowCoverage?.through ?? input.now : input.now;
+    evidences.push({ id: `${dimension}-${key}`, dimension, stance, summary, measuredAt });
   };
 
   // 0. 样本充足性检查
@@ -740,13 +787,18 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
   const spanLabel = spanDays >= 13 ? '14d' : `近 ${Math.max(1, Math.round(spanDays))}d`;
 
   // 关键原子信号
+  const inflowText = input.cexInflow1hUsd !== null && input.cexInflow1hUsd >= 50_000
+    ? `1h CEX 充所 ${fmtUsdBrief(input.cexInflow1hUsd)}`
+    : input.cexNetInflow24hUsd !== null
+      ? `24h CEX 净流入 ${fmtUsdBrief(input.cexNetInflow24hUsd)}`
+      : 'CEX 充所';
   const heavyCexInflow =
     (input.cexNetInflow24hUsd !== null && input.cexNetInflow24hUsd >= 150_000)
     || (input.cexInflow1hUsd !== null && input.cexInflow1hUsd >= 50_000)
-    || input.mmOrTreasuryInflow24hUsd >= 50_000;
+    || (input.mmOrTreasuryInflow24hUsd !== null && input.mmOrTreasuryInflow24hUsd >= 50_000);
   const extremeCexInflow =
     (input.cexNetInflow24hUsd !== null && input.cexNetInflow24hUsd >= 500_000)
-    || input.mmOrTreasuryInflow24hUsd >= 200_000;
+    || (input.mmOrTreasuryInflow24hUsd !== null && input.mmOrTreasuryInflow24hUsd >= 200_000);
   const strongCexOutflow = input.cexNetInflow24hUsd !== null && input.cexNetInflow24hUsd <= -80_000;
   const oiSharpDrop =
     (input.oiChange4hPct !== null && input.oiChange4hPct <= -12)
@@ -763,24 +815,28 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
     !oiRising
     && !oiContracting
     && ((input.oiChange24hPct !== null && input.oiChange24hPct >= 0) || (input.oiChange4hPct !== null && input.oiChange4hPct >= 0));
+  const comparableFunding = input.comparableFunding8h === undefined ? input.fundingRate8h : input.comparableFunding8h;
   const fundingCollapse =
     input.fundingPrev4hAvg8h !== null
-    && input.fundingRate8h !== null
+    && comparableFunding !== null
     && input.fundingPrev4hAvg8h >= 0.0004
-    && input.fundingPrev4hAvg8h - input.fundingRate8h >= 0.0004
-    && input.fundingRate8h <= 0.00005;
+    && input.fundingPrev4hAvg8h - comparableFunding >= 0.0004
+    && comparableFunding <= 0.00005;
   const dexSellHeavy =
     input.dexSellShareH1 !== null
     && input.dexSellShareH1 >= 0.6
     && (input.dexLiquidityChange24hPct === null || input.dexLiquidityChange24hPct <= -5);
   const realUnlockHeavy =
     (input.realUnlock7dPct !== null && input.realUnlock7dPct >= 1.0)
-    || input.realUnlockRecipientOutflowUsd >= 50_000;
+    || (input.realUnlockRecipientOutflowUsd !== null && input.realUnlockRecipientOutflowUsd >= 50_000);
   const deepNegFunding = input.fundingRate8h !== null && input.fundingRate8h <= -0.0004;
   const extremePosFunding = input.fundingRate8h !== null && input.fundingRate8h >= 0.0005;
 
   // 始终记录假内部解锁中性说明（不参与供给冲击判定）
-  const appendNominalUnlockNote = () => {
+  const appendContext = () => {
+    if (input.hasOnchainBinding && input.cexNetInflow24hUsd === null) {
+      push('onchain', 'neutral', '[链上·中性] 24h 充提窗口不完整，净流向未知。', 'flow-incomplete');
+    }
     if (input.nominalUnlock7dTokens > 0) {
       push(
         'valuation',
@@ -799,16 +855,16 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
 
     if (heavyCexInflow) {
       distHits++;
-      const mmText = input.mmOrTreasuryInflow24hUsd >= 50_000
-        ? `含做市商/金库充所 ${fmtUsdBrief(input.mmOrTreasuryInflow24hUsd)}，`
+      const mmText = input.mmOrTreasuryInflow24hUsd !== null && input.mmOrTreasuryInflow24hUsd >= 50_000
+        ? `24h 做市商/金库充所 ${fmtUsdBrief(input.mmOrTreasuryInflow24hUsd)}，`
         : '';
-      const rebText = input.internalCexRebalanceCount24h > 0
+      const rebText = input.internalCexRebalanceCount24h !== null && input.internalCexRebalanceCount24h > 0
         ? `已剔除 ${input.internalCexRebalanceCount24h} 笔 CEX 内部归集`
         : '已过滤 CEX 内部归集';
       distReasons.push({
         dim: 'onchain',
         key: 'dist-cex-inflow',
-        text: `[链上·支持] 24h CEX 净流入 ${fmtUsdBrief(input.cexNetInflow24hUsd ?? input.cexInflow24hUsd ?? 0)}（${mmText}${rebText}），存在高位派发备抛迹象。`,
+        text: `[链上·支持] ${inflowText}（${mmText}${rebText}），存在高位派发备抛迹象。`,
       });
     }
     const stalledOrBroken = input.aboveShortMa === false || (input.change24hPct !== null && input.change24hPct <= 1);
@@ -829,18 +885,18 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
     }
     if (fundingCollapse || dexSellHeavy) {
       distHits++;
-      if (fundingCollapse && input.fundingRate8h !== null && input.fundingPrev4hAvg8h !== null) {
+      if (fundingCollapse && comparableFunding !== null && input.fundingPrev4hAvg8h !== null) {
         distReasons.push({
           dim: 'perp',
           key: 'dist-funding-collapse',
-          text: `[衍生品·支持] 8h 资金费率从前 4h 均值 ${fmtRate8hPct(input.fundingPrev4hAvg8h)} 坍塌至 ${fmtRate8hPct(input.fundingRate8h)}，高位多头承接衰退。`,
+          text: `[衍生品·支持] 同组交易所 8h 资金费率从前 4h 均值 ${fmtRate8hPct(input.fundingPrev4hAvg8h)} 坍塌至 ${fmtRate8hPct(comparableFunding)}，高位多头承接衰退。`,
         });
       }
       if (dexSellHeavy && input.dexSellShareH1 !== null) {
         distReasons.push({
           dim: 'dex',
           key: 'dist-dex-sell',
-          text: `[DEX·支持] 近 1h 卖出笔数占比 ${(input.dexSellShareH1 * 100).toFixed(1)}% 且池子深度回落，链上现货抛压偏重。`,
+          text: `[DEX·支持] 近 1h 卖出笔数占比 ${(input.dexSellShareH1 * 100).toFixed(1)}%${input.dexLiquidityChange24hPct === null ? '（缺少 24h 深度基线）' : ' 且池子深度回落'}，链上现货抛压偏重。`,
         });
       }
     }
@@ -849,7 +905,7 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
       distReasons.push({
         dim: 'valuation',
         key: 'dist-real-unlock',
-        text: `[解锁·支持] 未来 7 日存在真外部抛压解锁${input.realUnlock7dPct !== null ? `（占流通 ${input.realUnlock7dPct.toFixed(2)}%）` : ''}${input.realUnlockRecipientOutflowUsd >= 50_000 ? `且关联地址已转出 ${fmtUsdBrief(input.realUnlockRecipientOutflowUsd)}` : ''}。`,
+        text: `[解锁·支持] 未来 7 日存在真外部抛压解锁${input.realUnlock7dPct !== null ? `（占流通 ${input.realUnlock7dPct.toFixed(2)}%）` : ''}${input.realUnlockRecipientOutflowUsd !== null && input.realUnlockRecipientOutflowUsd >= 50_000 ? `且关联地址已转出 ${fmtUsdBrief(input.realUnlockRecipientOutflowUsd)}` : ''}。`,
       });
     }
 
@@ -875,7 +931,7 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
           'dist-conflict-outflow',
         );
       }
-      appendNominalUnlockNote();
+      appendContext();
       return {
         candidate: 'distribution_warning',
         urgentDistribution,
@@ -902,14 +958,14 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
       push(
         'onchain',
         'conflicting',
-        `[链上·冲突保留] 回撤期间出现 24h CEX 净流入 ${fmtUsdBrief(input.cexNetInflow24hUsd ?? input.cexInflow24hUsd ?? 0)}（已过滤内部归集），降置信度并需警惕洗盘转为高位派发。`,
+        `[链上·冲突保留] 回撤期间出现 ${inflowText}（已过滤内部归集），降置信度并需警惕洗盘转为高位派发。`,
         'washout-conflict-inflow',
       );
-    } else if (input.hasOnchainBinding) {
+    } else if (input.cexNetInflow24hUsd !== null) {
       push(
         'onchain',
         'supporting',
-        `[链上·支持] 回撤期间未见显著 CEX 净充所或做市商大额转入（24h 净流 ${fmtUsdBrief(input.cexNetInflow24hUsd ?? 0)}）。`,
+        `[链上·支持] 回撤期间未见显著 CEX 净充所或做市商大额转入（24h 净流 ${fmtUsdBrief(input.cexNetInflow24hUsd)}）。`,
         'washout-onchain',
       );
     }
@@ -921,7 +977,7 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
         'washout-funding',
       );
     }
-    appendNominalUnlockNote();
+    appendContext();
     return {
       candidate: 'high_washout',
       urgentDistribution: false,
@@ -987,16 +1043,16 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
       );
     }
     if (heavyCexInflow) {
-      const mmText = input.mmOrTreasuryInflow24hUsd >= 50_000
-        ? `含做市商/金库充所 ${fmtUsdBrief(input.mmOrTreasuryInflow24hUsd)}，`
+      const mmText = input.mmOrTreasuryInflow24hUsd !== null && input.mmOrTreasuryInflow24hUsd >= 50_000
+        ? `24h 做市商/金库充所 ${fmtUsdBrief(input.mmOrTreasuryInflow24hUsd)}，`
         : '';
       push(
         'onchain',
         'conflicting',
-        `[链上·冲突保留] 拉升期出现 24h CEX 净流入 ${fmtUsdBrief(input.cexNetInflow24hUsd ?? input.cexInflow24hUsd ?? 0)}（${mmText}已过滤内部归集），谨防高位边拉边派发；若叠加 OI 骤降或费率坍塌将转入高位派发预警。`,
+        `[链上·冲突保留] 拉升期出现 ${inflowText}（${mmText}已过滤内部归集），谨防高位边拉边派发；若叠加 OI 骤降或费率坍塌将转入高位派发预警。`,
         'markup-conflict-inflow',
       );
-    } else if (input.hasOnchainBinding) {
+    } else if (input.cexNetInflow24hUsd !== null) {
       push(
         'onchain',
         'supporting',
@@ -1026,7 +1082,7 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
         'markup-funding',
       );
     }
-    appendNominalUnlockNote();
+    appendContext();
     return {
       candidate: 'controlled_markup',
       urgentDistribution: false,
@@ -1076,7 +1132,7 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
           'squeeze-real-unlock',
         );
       }
-      appendNominalUnlockNote();
+      appendContext();
       return {
         candidate: 'accumulation_squeeze',
         urgentDistribution: false,
@@ -1108,7 +1164,7 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
       push(
         'onchain',
         'supporting',
-        `[链上·支持] 反弹期间伴随 CEX 净流入 ${fmtUsdBrief(input.cexNetInflow24hUsd ?? input.cexInflow24hUsd ?? 0)}，谨防借反抽派发。`,
+        `[链上·支持] 反弹期间伴随 ${inflowText}，谨防借反抽派发。`,
         'bounce-inflow',
       );
     } else if (input.dexSellShareH1 !== null && input.dexSellShareH1 >= 0.55) {
@@ -1119,7 +1175,7 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
         'bounce-dex-sell',
       );
     }
-    appendNominalUnlockNote();
+    appendContext();
     return {
       candidate: 'dead_cat_bounce',
       urgentDistribution: false,
@@ -1143,11 +1199,11 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
       push(
         'onchain',
         'conflicting',
-        `[链上·冲突保留] 高位震荡期存在 24h CEX 净流入 ${fmtUsdBrief(input.cexNetInflow24hUsd ?? input.cexInflow24hUsd ?? 0)}，密切观察是否进一步转入高位派发。`,
+        `[链上·冲突保留] 高位震荡期存在 ${inflowText}，密切观察是否进一步转入高位派发。`,
         'washout-high-inflow',
       );
     }
-    appendNominalUnlockNote();
+    appendContext();
     return {
       candidate: 'high_washout',
       urgentDistribution: false,
@@ -1175,7 +1231,7 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
     push(
       'onchain',
       'supporting',
-      `[链上·支持] 24h CEX 净流入 ${fmtUsdBrief(input.cexNetInflow24hUsd ?? 0)}，筹码仍有零星回流交易所迹象。`,
+      `[链上·支持] ${inflowText}，筹码仍有零星回流交易所迹象。`,
       'downtrend-inflow',
     );
   }
@@ -1187,7 +1243,7 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
       'valuation-tvl-fdv',
     );
   }
-  appendNominalUnlockNote();
+  appendContext();
   return {
     candidate: 'downtrend_bottoming',
     urgentDistribution: false,
@@ -1195,7 +1251,6 @@ export function evaluateTokenRegime(input: RegimeEvaluationInput): RegimeEvaluat
     primaryEvidence: evidences[0]!.summary,
   };
 }
-
 export interface RegimeDebounceState {
   confirmed: TokenRegimePhase;
   confirmedSince: number | null;

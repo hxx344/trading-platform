@@ -7,6 +7,7 @@ import { VENUE_EXECUTION_SYMBOLS, accountKey, isOrderSymbol, type AccountBinding
 import { VenueError, checkOrderOwner, nativePositionAssetClass, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type LedgerEntry, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type OrderRequest, type OrderStatus, type PlaceOptions, type PnlPosition, type PnlSnapshot, type SendOptions, type VenueConnector } from '../connector.ts';
 import { cmp, isZero, mul, sub } from '../decimal.ts';
 import { exchange, isRecord, type FetchLike, type HttpReply } from './http.ts';
+import type { OkxKey } from './okx-account.ts';
 import { PreflightError, okxAccountProblem, okxIpProblem, okxPermissionProblem } from './permissions.ts';
 import { ShapeError, amount, cacheBounded, cashAmount, checkedOrderId, describe, hedgeClose, identifier, list, millis, optionalCash, optionalMillis, optionalPositiveCash, optionalPrice, record, validCredentials, validPassphrase, type LiveCredentials } from './values.ts';
 
@@ -119,6 +120,22 @@ const sleep = (ms: number, signal: AbortSignal): Promise<void> => new Promise((r
 
 interface AccountConfig { uid: string; mode: Mode; perm: unknown; ip: unknown; acctLv: unknown; posMode: unknown }
 
+/** Page credentials are revocable independently of the executor's account registration. */
+export function createDynamicOkxConnector(credentials: () => OkxKey | null, options: Pick<OkxConnectorOptions, 'fetchImpl' | 'now'> = {}): VenueConnector {
+  return createOkxConnector({
+    ...options,
+    nativeSpreads: true,
+    available: () => credentials() !== null,
+    credentials(binding) {
+      const current = credentials();
+      if (!current || current.userId !== binding.accountId || current.accountMode !== binding.accountMode || current.credentialVersion !== binding.credentialVersion) {
+        throw new Error('该 OKX 账户不是当前页面配置的账户或凭据版本');
+      }
+      return { apiKey: current.apiKey, apiSecret: current.apiSecret, passphrase: current.passphrase };
+    },
+  });
+}
+
 export function createOkxConnector(options: OkxConnectorOptions): VenueConnector {
   const nativeSpreads = options.nativeSpreads === true;
   const canOrder = (symbol: string): boolean => isOrderSymbol('okx', symbol, nativeSpreads);
@@ -179,7 +196,18 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
    */
   async function signed(binding: AccountBinding, method: 'GET' | 'POST', path: string, params: Record<string, unknown>, { signal, beforeSend }: { signal: AbortSignal; beforeSend?: () => void }): Promise<unknown[] | null> {
     const mutation = method === 'POST';
-    const credentials = credentialsOf(binding, mutation);
+    const credentials = { ...credentialsOf(binding, mutation) };
+    const checkSigner = () => {
+      const current = credentialsOf(binding, mutation);
+      if (current.apiKey !== credentials.apiKey || current.apiSecret !== credentials.apiSecret || current.passphrase !== credentials.passphrase) {
+        throw new VenueError(mutation ? 'not-sent' : 'read-failed', 'OKX 签名凭据已变化');
+      }
+    };
+    const guard = () => {
+      beforeSend?.();
+      // Clock sync (including a 50102 retry) can outlive the page credential.
+      checkSigner();
+    };
     const query = mutation ? '' : new URLSearchParams(params as Record<string, string>).toString(), body = mutation ? JSON.stringify(params) : '';
     const requestPath = `${path}${query ? `?${query}` : ''}`;
     // The validity a write declares rests on a recent offset (the start offset 0 is a guess): read it first when stale, or
@@ -197,7 +225,8 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
       catch (error) { // A resend follows a refusal of the first transmission, so that refusal is the answer.
         throw new VenueError(!mutation ? 'read-failed' : attempt > 0 ? 'rejected' : 'not-sent', `OKX 请求签名失败：${describe(error)}`); }
       let reply: HttpReply;
-      try { reply = await exchange(fetchImpl, timeoutMs, { url: `${HOST}${requestPath}`, method, headers, ...(mutation ? { body } : {}) }, { signal, ...(mutation ? { beforeSend: beforeSend ?? (() => undefined) } : {}) }); }
+      if (!mutation && attempt > 0) checkSigner();
+      try { reply = await exchange(fetchImpl, timeoutMs, { url: `${HOST}${requestPath}`, method, headers, ...(mutation ? { body } : {}) }, { signal, ...(mutation ? { beforeSend: guard } : {}) }); }
       catch (error) {
         if (attempt > 0 && error instanceof VenueError && error.kind === 'not-sent') throw new VenueError('rejected', `OKX 时间戳被拒后未重发：${error.message}`);
         throw error;
@@ -235,7 +264,7 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
     return id;
   }
 
-  /** The account's key, identity and position mode (one row); `fresh` skips the cache (start check). */
+  /** Start checks and execution guards bypass the mode cached for ordinary reads. */
   async function readConfig(binding: AccountBinding, signal: AbortSignal, fresh = false): Promise<AccountConfig> {
     const key = bindingKey(binding), apiKey = credentialsOf(binding, false).apiKey, cached = configs.get(key), time = now();
     if (!fresh && cached && cached.apiKey === apiKey && time >= cached.at && time - cached.at < CONFIG_TTL_MS) return cached.config;
@@ -359,6 +388,10 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
     venue: 'okx',
     capabilities,
     ...(options.available ? { available: options.available } : {}),
+    matchesBinding(binding) {
+      try { credentialsOf(binding, false); return true; }
+      catch { return false; }
+    },
 
     preflight: (binding: AccountBinding, { signal }: CallOptions) => reading(async () => {
       const config = await readConfig(binding, signal, true);
@@ -407,9 +440,9 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
     quote: (symbol: string, { signal }: CallOptions) => reading(async () =>
       (await import('./public-books.ts')).readPublicBook('okx', symbol, signal, fetchImpl, now, timeoutMs)),
 
-    account: (binding: AccountBinding, symbols: readonly string[], { signal }: CallOptions) => reading(async (): Promise<AccountSnapshot> => {
+    account: (binding: AccountBinding, symbols: readonly string[], { signal, refreshMode }: CallOptions & { refreshMode?: boolean }) => reading(async (): Promise<AccountSnapshot> => {
       if (symbols.length === 0 || symbols.some(symbol => !canOrder(symbol))) throw new VenueError('read-failed', '账户快照的合约无效');
-      const config = await readConfig(binding, signal);
+      const config = await readConfig(binding, signal, refreshMode);
       const positions: Position[] = [], openOrders: OpenOrder[] = [], positionModes: Record<string, Mode> = {}, seenOrders = new Set<string>();
       for (const symbol of symbols) {
         const instId = instrumentId(symbol);

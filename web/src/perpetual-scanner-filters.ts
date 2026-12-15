@@ -1,6 +1,7 @@
 // 复制自 project-aggregation 工作台 modules/monitor/lib/perpetual-scanner-filters.ts（提交 c84ba27）。改动：资金费历史与市场指标指向 src/vendor 的副本。
 import { quoteCurrencyFx, type PerpetualFxSnapshot } from "../../src/vendor/perpetual-fx.ts";
 import { fundingTotalIsFresh, type FundingWindowHours, type FundingWindowTotal } from "../../src/vendor/perpetual-funding-history.ts";
+import { scannerWindowMatches } from "../../src/vendor/perpetual-scanner-data.ts";
 import { PERPETUAL_MARKET_METRICS_STALE_MS, type PerpetualMarketMetricsLeg } from "../../src/vendor/perpetual-market-metrics.ts";
 import { annualizedFundingPercent } from "./perpetual-scanner.ts";
 import { normalizedFunding8h, type PerpetualSpread } from "../../src/vendor/perpetual-spreads.ts";
@@ -131,7 +132,9 @@ export function scannerHistoryValue(row: PerpetualSpread, hours: FundingWindowHo
   if (!total || total.status === "pending") return "pending";
   if (total.status !== "ready" || total.hours !== hours || total.netPercent === null || !Number.isFinite(total.netPercent)
     || !fundingTotalIsFresh(total, data.now)) return "missing";
-  return legKey(row.long) < legKey(row.short) ? total.netPercent : -total.netPercent;
+  const forward = legKey(row.long) < legKey(row.short);
+  if (!scannerWindowMatches(total, forward, row.long.listedAt, row.short.listedAt)) return "pending";
+  return forward ? total.netPercent : -total.netPercent;
 }
 
 function rangeValue(row: PerpetualSpread, id: ScannerRangeId, data: ScannerRangeData): ScannerRangeValue {

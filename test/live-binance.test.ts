@@ -313,6 +313,25 @@ test('Binance 连接器：时间戳被拒时同步一次时钟后用同一客户
   assert.equal(guarded.venue.count('POST /fapi/v1/order'), 1);
 });
 
+test('#218 Binance 校时期间凭据被移除或同 Key 的密钥变更，查单与撤单不跨身份重发', async () => {
+  for (const read of [true, false]) {
+    for (const removed of [true, false]) {
+      const { connector, credentials, venue } = setup();
+      const route = read ? 'GET /fapi/v1/order' : 'DELETE /fapi/v1/order';
+      venue.script(route, () => json({ code: -1021, msg: 'Timestamp outside recvWindow' }, 400));
+      venue.script('GET /fapi/v1/time', () => {
+        if (removed) credentials.value = null;
+        else credentials.value!.apiSecret = 'rotated-secret';
+        return json({ serverTime: venue.clock });
+      });
+      const attempt = read ? connector.query(binding(), order(), { signal: signal() }) : connector.cancel(binding(), order(), send());
+      await assert.rejects(attempt, kind(read ? 'read-failed' : 'rejected'));
+      assert.equal(venue.count('GET /fapi/v1/time'), 1);
+      assert.equal(venue.count(route), 1);
+    }
+  }
+});
+
 test('Binance 连接器：按客户订单号查单与撤单；查无返回 null；回报与请求身份不符时读取失败', async () => {
   const { venue, connector } = setup();
   assert.equal(await connector.query(binding(), order(), { signal: signal() }), null);

@@ -491,6 +491,12 @@ for (const size of [viewport, mobile]) test('研究室 r23 指标、落盘健康
   await shadowRegion.getByText(/保守 0\.864 bp \/ 150 ms 对照理想 0\.864 bp \/ 0 ms（不代表实盘成交与收益）/).waitFor();
   const shadowTable = shadowRegion.getByRole('table', { name: '按标的统计影子模拟' });
   assert.equal(await shadowTable.locator('tbody tr').count(), 11);
+  const totals = shadowRegion.locator('.xyz-ladder-grid');
+  const historyFlags = totals.getByText('（历史估值）', { exact: true });
+  const nvdaRow = shadowTable.getByRole('row', { name: /NVDA/ });
+  const dramRow = shadowTable.getByRole('row', { name: /DRAM/ });
+  await shadowTable.getByRole('row', { name: /AAPL/ }).getByText('时间未知').waitFor();
+  assert.equal(await historyFlags.count(), 0, '仅空仓标的缺少盘口不影响已有持仓估值');
   assert.equal(await ladder.getByRole('button').count(), 0, '实盘面板纯只读');
   assert.equal(await shadowRegion.getByRole('button').count(), 0, '影子面板纯只读');
   assert.equal(await panel.locator('[style]').count(), 0, '零内联样式');
@@ -645,18 +651,62 @@ for (const size of [viewport, mobile]) test('研究室 r23 指标、落盘健康
     }
   }
 
-  // 6) 影子模拟 45 秒过期三重核验：HTTP 回报新鲜但盘口 sourceAt 停更 / 无盘口帧超 45s / 回报本身超 45s
+  // 6) 影子模拟的回报和各标的盘口分别按 45 秒判过期
   const later = now + 46_000;
   const freshBase = {
     now: later, state: 'ok', snapshot: { ...snapshot, stream: { ...snapshot.stream, from: later - 15_000, to: later } },
     ladder: ladderView({ ...carryV2Ladder, at: later - 300, rolling: { ...carryV2Ladder.rolling, sourceAt: later - 200 } }, later),
     ladderMetrics: ladderMetricsView({ ...r23Metrics, at: later - 300 }, later),
   };
-  // 6a) shadow.at 仅 200ms 前（模拟 compactView(Date.now())），但 symbols[].sourceAt 已超过 45 秒未更新
-  view = { ...freshBase, shadow: shadowView({ ...r23Shadow, at: later - 200 }, later) };
-  await refresh.click();
+  const [nvda, dram] = r23Shadow.symbols;
+  const freshDram = { ...dram, sourceAt: later - 200 };
+  const updateQuotes = async (symbols) => {
+    view = { ...freshBase, shadow: shadowView({ ...r23Shadow, at: later - 200, symbols }, later) };
+    await refresh.click();
+  };
+  // 6a) 只有回报推进，两份盘口都已过期
+  await updateQuotes([nvda, dram]);
   await shadowRegion.getByText(/影子模拟盘口源超过 45 秒未更新/).waitFor();
-  // 6b) shadow.at 新鲜但全部 symbols[].sourceAt === null 且启动超 45 秒
+  assert.equal(await shadowTable.getByText(/已过期/).count(), 2);
+  assert.equal(await historyFlags.count(), 2);
+
+  // 6b) 只有 DRAM 更新。过期的 NVDA 仍在仓，两个账本均保留原合计并标明历史估值
+  await updateQuotes([nvda, freshDram]);
+  await dramRow.getByText(/正常/).waitFor();
+  await nvdaRow.getByText(/已过期/).waitFor();
+  await shadowRegion.getByText(/NVDA 的盘口.*合计 MTM/).waitFor();
+  assert.match(await nvdaRow.innerText(), /4\.25 .*7\.15（历史）/s);
+  assert.match(await dramRow.innerText(), /-0\.45/);
+  assert.doesNotMatch(await dramRow.innerText(), /历史/);
+  assert.equal(await historyFlags.count(), 2);
+  assert.equal(await totals.getByText(/上次未实现/).count(), 2);
+  assert.match(await totals.innerText(), /19\.55（历史估值）.*24\.80（历史估值）/s);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+
+  // 6c) 同一持仓缺少源时间也不恢复，直到 NVDA 自身有新盘口
+  await updateQuotes([{ ...nvda, sourceAt: null }, freshDram]);
+  await nvdaRow.getByText('时间未知').waitFor();
+  assert.equal(await historyFlags.count(), 2);
+  assert.match(await nvdaRow.innerText(), /7\.15（历史）/);
+  await updateQuotes([{ ...nvda, sourceAt: later - 500 }, freshDram]);
+  await nvdaRow.getByText(/正常/).waitFor();
+  assert.equal(await shadowTable.getByText(/正常/).count(), 2);
+  assert.equal(await historyFlags.count(), 0);
+  assert.doesNotMatch(await shadowRegion.innerText(), /上次未实现|历史|过期/);
+
+  // 盘口仍新鲜时刷新失败，保留原值并标记为历史，重新读到完整摘要后恢复。
+  const unavailable = route => json(route, { message: '替身摘要暂不可用' }, 503);
+  await page.route('**/api/xyz-lab', unavailable);
+  await refresh.click();
+  await nvdaRow.getByText(/上次快照/).waitFor();
+  assert.equal(await historyFlags.count(), 2);
+  assert.match(await nvdaRow.innerText(), /7\.15（历史）/);
+  await page.unroute('**/api/xyz-lab', unavailable);
+  await refresh.click();
+  await nvdaRow.getByText(/正常/).waitFor();
+  assert.equal(await historyFlags.count(), 0);
+
+  // 6d) shadow.at 新鲜但全部 symbols[].sourceAt === null 且启动超 45 秒
   view = {
     ...freshBase,
     shadow: shadowView({
@@ -666,10 +716,13 @@ for (const size of [viewport, mobile]) test('研究室 r23 指标、落盘健康
   };
   await refresh.click();
   await shadowRegion.getByText(/影子模拟启动已超过 45 秒且尚未收到双腿盘口帧/).waitFor();
-  // 6c) shadow.at 本身超过 45 秒未更新
+  assert.equal(await shadowTable.getByText('时间未知').count(), 11);
+  assert.equal(await historyFlags.count(), 2);
+  // 6e) shadow.at 本身超过 45 秒未更新
   view = { ...freshBase, shadow: shadowView(r23Shadow, later) };
   await refresh.click();
   await shadowRegion.getByText(/影子模拟回报超过 45 秒未更新/).waitFor();
+  assert.equal(await historyFlags.count(), 2);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
 
   // 7) 401 会话失效清空实盘、指标与影子模拟面板

@@ -599,6 +599,7 @@ export type WickRecordingExportTable = 'events' | 'scans' | 'books' | 'trades';
 
 export interface WickRecordingExportResult {
   table: WickRecordingExportTable;
+  latest?: true;
   items: unknown[];
   nextAfter: string | null;
   hasMore: boolean;

@@ -9,8 +9,8 @@ import { useRoute } from './route.ts';
 import { HostStatusBadge } from './HostStatusBadge.tsx';
 import { ConnectionStatus } from './ConnectionStatus.tsx';
 import { READ_TOKEN_PATH, READ_TOKEN_REFRESH_MS, navNotice, type ReadTokenView } from './read-token-form.ts';
-import { OPTIONS_AI_NOTICE_MS, OPTIONS_AI_NOTICE_PATH, clearNoticeOnError, optionsAiNoticeText } from './options-ai-notice.ts';
-import type { OptionsAiNotice } from './options-ai-types.ts';
+import { optionsAiNoticeText } from './options-ai-notice.ts';
+import { useOptionsAiNotice } from './options-ai-resource.ts';
 import { Callout, StatePanel } from './StateViews.tsx';
 import { clock } from './labels.ts';
 import {
@@ -136,7 +136,7 @@ export function App() {
   const readToken = useLiveResource<ReadTokenView>(READ_TOKEN_PATH, { intervalMs: READ_TOKEN_REFRESH_MS, onExpired });
   const tokenNotice = navNotice(readToken.data, Date.now());
   // Only with the Bybit options desk mounted: an IV-only service has no proposals and would answer 404.
-  const optionsAi = useLiveResource<OptionsAiNotice>(OPTIONS_AI_NOTICE_PATH, { intervalMs: OPTIONS_AI_NOTICE_MS, enabled: Boolean(state?.modules.options), clearOnError: clearNoticeOnError, onExpired });
+  const optionsAi = useOptionsAiNotice(Boolean(state?.modules.options), onExpired);
   const optionsNotice = optionsAiNoticeText(optionsAi.data);
   const available = new Set<NavEntry>(ALWAYS);
   if (state) {

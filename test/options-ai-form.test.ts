@@ -10,6 +10,7 @@ import {
   aiCloseTargetLabel,
   aiDraftDirty,
   aiPayoffPreview,
+  aiPlanAccess,
   aiPlanBody,
   aiSettingsToDraft,
   formatAiExpiryRemaining,
@@ -24,7 +25,9 @@ import {
   summarizeProposalText,
 } from '../web/src/options-ai-form.ts';
 import type { Plan } from '../web/src/options-types.ts';
-import type { AiSettings, CustomComboEvaluation } from '../web/src/options-ai-types.ts';
+import type { AiSettings, CustomComboEvaluation, OptionsAiNotice } from '../web/src/options-ai-types.ts';
+import { createResourceStore, type ResourceSnapshot } from '../web/src/live-resource.ts';
+import { OPTIONS_AI_NOTICE_MS, OPTIONS_AI_NOTICE_PATH, clearNoticeOnError, currentOptionsAiNotice } from '../web/src/options-ai-notice.ts';
 
 const baseSettings: AiSettings = {
   enabled: false,
@@ -92,6 +95,98 @@ test('路由与策略名称：#/options/ai 解析为 options/ai，ai_custom 显�
   assert.equal(optionsAiNoticeText({ pending: null }), null);
   assert.equal(optionsAiNoticeText({ pending: { action: 'open', strategyLabel: '牛市看涨价差' } }), '新 AI 提案：建议开仓 · 牛市看涨价差');
   assert.equal(optionsAiNoticeText({ pending: { action: 'close', strategyLabel: '止盈' } }), '新 AI 提案：建议平仓 · 止盈');
+});
+
+test('导航与期权页共享提示：受理、离线和后台恢复均丢弃旧读取，到期自动撤下，恢复以新答复为准', async () => {
+  let now = 1_000, online = true, hidden = false;
+  let wake!: () => void;
+  const store = createResourceStore({
+    now: () => now, online: () => online, hidden: () => hidden, listen: fn => { wake = fn; return () => {}; },
+    setTimer: () => undefined, clearTimer: () => {},
+  });
+  type LocalNotice = OptionsAiNotice & { requestedAt: number };
+  const replies: ((data: OptionsAiNotice) => void)[] = [];
+  const source = {
+    intervalMs: OPTIONS_AI_NOTICE_MS, clearOnError: clearNoticeOnError,
+    read: () => new Promise<LocalNotice>(resolve => {
+      const requestedAt = now;
+      replies.push(data => resolve({ ...data, requestedAt }));
+    }),
+  };
+  const path = OPTIONS_AI_NOTICE_PATH;
+  const views: ResourceSnapshot<LocalNotice>[] = [];
+  const subscriptions = [0, 1].map(index => store.subscribe(path, source, view => { views[index] = view; }));
+  const visible = (id: string | null) => assert.deepEqual(views.map(view => currentOptionsAiNotice(view, now)?.pending?.id ?? null), [id, id]);
+  const pending = { id: 'initial', action: 'open' as const, strategyLabel: '买 Call', title: '开仓', createdAt: 12, now: 100, expiresAt: 600 };
+  assert.equal(replies.length, 1);
+  replies.shift()!({ pending });
+  await Promise.resolve();
+  visible('initial');
+  const old = store.refresh(path);
+  const accepted = store.refresh(path);
+  replies.pop()!({ pending: { ...pending, id: 'next' } });
+  await accepted;
+  replies.shift()!({ pending });
+  await old;
+  visible('next');
+  now += 500;
+  visible(null);
+  const late = store.refresh(path);
+  now += 2_000;
+  replies.shift()!({ pending });
+  await late;
+  assert.equal(views[0]!.status, 'ready');
+  visible(null);
+  store.commit(path, { pending, requestedAt: now });
+  visible('initial');
+  const inFlight = store.refresh(path);
+  online = false;
+  wake();
+  assert.equal(views[0]!.status, 'offline');
+  visible(null);
+  replies.shift()!({ pending });
+  await inFlight;
+  now += 600;
+  visible(null);
+  online = true;
+  wake();
+  visible(null);
+  replies.shift()!({ pending: { ...pending, id: 'online' } });
+  await Promise.resolve();
+  visible('online');
+  hidden = true;
+  wake();
+  assert.equal(views[1]!.status, 'paused');
+  now += 600;
+  hidden = false;
+  wake();
+  assert.equal(views[1]!.status, 'loading');
+  visible(null);
+  replies.shift()!({ pending: null });
+  await Promise.resolve();
+  visible(null);
+  for (const leave of subscriptions) leave();
+});
+
+test('AI 预览占用账户期间保留发起提案，拒绝并发带入，到期、陈旧或已受理均作废', () => {
+  const proposal = { id: 'p1', status: 'active' as const, expiresAt: 600 };
+  const data = { available: true, account: { busy: false }, requestedAt: 10_000, now: 100, latest: { proposal, live: { executable: true, blockers: [] as string[] } } };
+  assert.equal(aiPlanAccess(data, false, 10_010).canStart, true);
+  data.latest.live.executable = false;
+  data.account.busy = true;
+  data.latest.live.blockers = ['正在生成预览'];
+  assert.deepEqual(aiPlanAccess(data, false, 10_499), { activeId: 'p1', canStart: false, serverNow: 599 });
+  assert.equal(aiPlanAccess(data, true, 10_499).activeId, null);
+  assert.equal(aiPlanAccess(data, false, 10_500).activeId, null);
+  data.latest.live.blockers.push('行情已过期');
+  assert.equal(aiPlanAccess(data, false, 10_499).activeId, null, '同时有其他拦截时取消预览');
+  data.account.busy = false;
+  data.latest.live.blockers = ['目标组已消失'];
+  assert.equal(aiPlanAccess(data, false, 10_499).activeId, null, '不能带入轮询已经拒绝的提案');
+  data.latest.live.blockers = [];
+  data.latest.live.executable = true;
+  assert.equal(aiPlanAccess(data, false, 12_000).canStart, false, '请求返回时已经过期');
+  assert.equal(aiPlanAccess({ ...data, latest: { ...data.latest, proposal: { ...proposal, status: 'executed' } } }, false, 10_200).activeId, null);
 });
 
 test('aiPlanBody 与到期盈亏图判定：仅传 proposalId，跨期不画单一到期图', () => {

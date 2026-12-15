@@ -366,21 +366,56 @@ export function payoffAt(price: number, preview: { netCreditUsd: number; legs: r
   return value;
 }
 export interface PayoffCurve { low: number; high: number; samples: { price: number; pnl: number }[]; breakevens: number[]; min: number; max: number }
-/** 121 samples over the strikes widened by 32 % of their span (at least 1 000), and where the curve crosses zero. */
+
+/** Solve on the non-negative price axis independently of the chart. A zero plateau contributes its boundaries
+ * adjoining non-flat segments. A touch at a shared strike is a single root. */
+function payoffRoots(preview: { netCreditUsd: number; legs: readonly PayoffInputLeg[] }, strikes: readonly number[]): number[] {
+  const roots = new Set<number>();
+  const valueAt = (price: number) => {
+    const pnl = payoffAt(price, preview);
+    return Math.abs(pnl) < 1e-9 ? 0 : pnl;
+  };
+  let left = 0, start = valueAt(0);
+  for (const right of strikes) {
+    const end = valueAt(right);
+    if (start !== end) {
+      if (start === 0) roots.add(left);
+      else if (end === 0) roots.add(right);
+      else if ((start < 0) !== (end < 0)) roots.add(left + start * (right - left) / (start - end));
+    }
+    left = right;
+    start = end;
+  }
+  // Above the last strike only calls contribute to the slope. Sum decimal quantities before converting to
+  // avoid e.g. 0.1 + 0.2 - 0.3 producing a fictitious root far beyond the strikes.
+  const slope = Number(add(...preview.legs.filter(leg => leg.optionType === 'Call').map(leg => leg.side === 'Buy' ? leg.qty : `-${leg.qty}`)));
+  if (slope !== 0) {
+    const root = left - start / slope;
+    if (Number.isFinite(root) && root >= left) roots.add(root);
+  }
+  return [...roots];
+}
+
+/** Keep 121 chart points, with all kinks and breakevens represented even for a very narrow spread. */
 export function payoffCurve(preview: { netCreditUsd: number; legs: readonly PayoffInputLeg[]; index?: number | null }): PayoffCurve | null {
   if (!preview.legs.length) return null;
+  const strikes = [...new Set(preview.legs.map(leg => leg.strike))].sort((a, b) => a - b);
+  const breakevens = payoffRoots(preview, strikes);
   // A single strike (M50 single leg, or a same-strike straddle/synthetic) has no spread width: span 25% of strike
   // (~±8% after 0.32 margins) and include spot so the spot line stays visible.
-  const uniqueStrikes = new Set(preview.legs.map(leg => leg.strike));
-  const single = uniqueStrikes.size === 1, index = preview.index;
-  const strikes = [...preview.legs.map(leg => leg.strike), ...(single && typeof index === 'number' && index > 0 ? [index] : [])];
-  const lowStrike = Math.min(...strikes), highStrike = Math.max(...strikes), span = Math.max(1_000, highStrike - lowStrike, single ? preview.legs[0]!.strike * 0.25 : 0);
-  const low = Math.max(0, lowStrike - span * 0.32), high = highStrike + span * 0.32;
-  const samples = Array.from({ length: 121 }, (_, index) => { const price = low + (high - low) * index / 120; return { price, pnl: payoffAt(price, preview) }; });
-  const breakevens: number[] = [];
-  for (let index = 1; index < samples.length; index++) {
-    const a = samples[index - 1]!, b = samples[index]!;
-    if ((a.pnl < 0) !== (b.pnl < 0)) breakevens.push(a.price + (0 - a.pnl) * (b.price - a.price) / (b.pnl - a.pnl));
+  const single = strikes.length === 1, index = preview.index;
+  const bounds = [...strikes, ...breakevens, ...(single && typeof index === 'number' && index > 0 ? [index] : [])];
+  const first = Math.min(...bounds), last = Math.max(...bounds), span = Math.max(1_000, last - first, single ? strikes[0]! * 0.25 : 0);
+  const low = Math.max(0, first - span * 0.32), high = last + span * 0.32;
+  const knots = [...new Set([low, ...strikes, ...breakevens, high])].sort((a, b) => a - b);
+  const samples = [{ price: low, pnl: payoffAt(low, preview) }];
+  for (let i = 1; i < knots.length; i++) {
+    const a = knots[i - 1]!, b = knots[i]!;
+    const count = Math.ceil((121 - samples.length) / (knots.length - i));
+    for (let j = 1; j <= count; j++) {
+      const price = j === count ? b : a + (b - a) * j / count;
+      samples.push({ price, pnl: payoffAt(price, preview) });
+    }
   }
   const values = samples.map(point => point.pnl);
   return { low, high, samples, breakevens, min: Math.min(...values, 0), max: Math.max(...values, 0) };
@@ -554,27 +589,31 @@ export interface TaskLeg { symbol: string; side: 'Buy' | 'Sell'; target: number;
 export interface TaskSummary { legs: TaskLeg[]; completedLegs: number; totalLegs: number; ratio: number | null; amountsComplete: boolean; gross: number; fee: number; net: number; currency: string | null }
 const EPSILON = 1e-9;
 /**
- * Progress from the task's orders and amounts from its fills. The amounts count only when every leg's fills add up to
- * its filled quantity in one currency (the fill list keeps the latest records only); otherwise they read "待核对".
+ * Progress comes from the task's complete journal. Only older servers need the recent-fill fallback.
  */
 export function taskSummary(task: Task, orders: readonly OrderRow[], executions: readonly Execution[]): TaskSummary {
   const mine = orders.filter(order => order.taskId === task.id);
-  const fills = executions.filter(item => item.taskId === task.id);
   const legs: TaskLeg[] = Object.values(task.legs).map(leg => {
     const legOrders = mine.filter(order => order.symbol === leg.symbol).sort((a, b) => a.createdAt - b.createdAt);
     const target = Number(leg.qty), filled = legOrders.reduce((sum, order) => sum + Number(order.filledQty), 0);
     // Open orders of a running task are working; once the task has ended or needs checking they are unconfirmed.
-    const unknown = legOrders.some(order => !order.terminal) && (task.status === 'recovery_needed' || !isActive(task));
+    const unknown = (task.status === 'completed' && Math.abs(filled - target) > EPSILON)
+      || (legOrders.some(order => !order.terminal) && (task.status === 'recovery_needed' || !isActive(task)));
     return { symbol: leg.symbol, side: leg.side, target, filled, remaining: Math.max(0, target - filled), complete: filled + EPSILON >= target, unknown, orders: legOrders };
   });
   const completedLegs = legs.filter(leg => leg.complete).length;
   const targetTotal = legs.reduce((sum, leg) => sum + leg.target, 0);
   const ratio = targetTotal > 0 ? Math.min(1, legs.reduce((sum, leg) => sum + Math.min(leg.filled, leg.target), 0) / targetTotal) : null;
+  const progress = { legs, completedLegs, totalLegs: legs.length, ratio: legs.some(leg => leg.unknown) ? null : ratio };
+  const incomplete = { ...progress, amountsComplete: false, gross: 0, fee: 0, net: 0, currency: null };
+  if (progress.ratio === null || (task.status === 'partial' && ratio === 0)) return incomplete;
+  if (task.amounts !== undefined) return task.amounts ? { ...progress, amountsComplete: true, ...task.amounts } : incomplete;
+  const fills = executions.filter(item => item.taskId === task.id);
   const currencies = new Set(fills.map(item => item.feeCurrency));
   const covered = legs.every(leg => Math.abs(fills.filter(item => item.symbol === leg.symbol).reduce((sum, item) => sum + item.execQty, 0) - leg.filled) <= EPSILON);
   const gross = fills.reduce((sum, item) => sum + (item.side === 'Sell' ? 1 : -1) * item.execPrice * item.execQty, 0);
   const fee = fills.reduce((sum, item) => sum + item.execFee, 0);
-  return { legs, completedLegs, totalLegs: legs.length, ratio, amountsComplete: covered && currencies.size <= 1, gross, fee, net: gross - fee, currency: [...currencies][0] ?? null };
+  return { ...progress, amountsComplete: covered && currencies.size <= 1, gross, fee, net: gross - fee, currency: [...currencies][0] ?? null };
 }
 
 const ORDER_STATE: Record<string, { label: string; tone: string }> = {

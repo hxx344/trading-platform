@@ -31,6 +31,14 @@
 
 离线浏览器验收使用生产页面包和临时 HTTP 服务。先运行 `pnpm build:web`，再运行 `pnpm test:web-browser`。使用本机 Chrome，或用 `CHROME_PATH` 指定可执行文件。CI 独立的 `web-browser` 任务分 3 片、每片 2 并发按最长优先运行这些用例，输出每个交互场景和名为 `web-loading-baseline` 的首屏 JSON。单独在本地保存同样的报告可设置 `TP_WEB_BASELINE_REPORT` 为输出文件路径。
 
+**浏览器验收调度（2026-12-16，R2，回滚版本 v0.287.0）**
+
+[CI 耗时追踪 #155](https://github.com/hxx344/trading-platform/issues/155) 的[基线运行](https://github.com/hxx344/trading-platform/actions/runs/49508937752)耗时 98 秒，三片各用 68、81、85 秒，其中 Node 测试分别为 34.11、36.19、42.56 秒。Node、依赖、签名器缓存均命中，Vite 约 0.6 秒。单独读取浏览器版本花了 3.28 至 5.91 秒。第三片的 Apyx 金库部署和 XYZ 分别耗时 16.42、18.34 秒。
+
+- 版本检查与检出、依赖准备并行，测试前核对退出码。每片共用一个 Chrome 服务和临时 Node 编译缓存。单个测试文件进程内按构建目录复用已核验和压缩的只读页面资源，各用例仍独立创建服务、账户替身、登录会话和浏览器上下文。
+- `platform-plan` 继续冻结所有分片共用的耗时快照。浏览器静态回退表来自上述运行的快照。按六个可用进程预计空闲时间依次分配文件，每片取两个进程的任务。[Node 24.15 的命令行入口会将文件重新排序](https://github.com/nodejs/node/blob/v24.15.0/lib/internal/test_runner/runner.js#L131-L148)，默认改用 `node:test` 的 `run({ files })` 保留顺序。仍隔离文件进程、输出场景结果和成功文件耗时，传入额外本地参数时保留命令行入口。
+- 回放该快照时 Apyx 部署与 XYZ 分开，分配随以后实测变化。Apyx 部署替身场景在首次退避提示及外部绑定后用页面时钟推进重试和轮询。保留全部验收、原超时和预算。75 秒目标须在后续常规主线上验证，专项 systemd 运行另计。回退无需修改应用或数据。
+
 `pnpm measure:web-capacity` 另外测量 Var/Lighter 空库和 210 配对满 14 天、600 标的 Var 筛选与原生详情往返。SQLite 和会话放在临时目录，测试结束后删除。该命令计入离页后 120 秒的真实休眠等待。各轮的分块字节、前端提交次数、服务视图耗时和请求见命令输出。预算与测量口径见[前端核查记录](reviews/2026-12-06-frontend-issue-audit.md)。
 
 外壳和默认页「运行状态」随首页载入（v0.244.0 起；之前是配对组），其他页面及其专用样式在首次进入时载入。页面分块读取失败时，导航仍可使用，当前区域提供刷新按钮。静态文件保留原有登录检查与一年私有缓存。控制面和单进程服务在装载版本时为 JS、CSS 生成 gzip，按浏览器接受的编码回复原文或压缩内容，控制面切换页面版本后仍可提供上一版哈希文件。
@@ -1430,7 +1438,8 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 - **页面与样式（`web/src/XyzLabPage.tsx` / `web/src/styles.css`）**：
   - 顶部「实盘执行器」面板接入可选 `ladderMetrics`（仅在主快照无 `ownIssue` 且指标自身未超过 5 秒过期时挂载，防止新旧快照混显）：显示 `carry-v3.5 · rN` 徽标、事件账本落盘健康（正常 / 落盘丢弃 / `WAL 待提交` 徽标与告警 `Callout`）、未实现 MTM、当期止损净现金、执行质量（成交/零成交/部分/追平）、逆向滑点、准备耗时 P50/P95（含决策/签名/WAL 拆解）与交易所往返 RTT、近 5 分钟主要门控拦截与拒单原因中文标签（`Object.hasOwn` 隔离原型键）；识别 `modeFlags.upgrading`（「升级核账中（只读冻结）」，不掩盖危急态或 `authorization` 等排查指引）与 `modeFlags.flatten`（复用 `flatVerified`/`posKnown` 区分「安全平仓中」「安全平仓（待核实）」「安全平仓已归零」，未知或残留净数量绝不误标已归零）；修正 `carry-v3.5` 预热态 `maxLayers` 默认 3 档、隐藏失效的 `settleCushionBp`/`holdingForFunding` 并补充 `circuit`/`liqguard`/`loss` 排查指引与新 `circuit` 文案。
   - **平仓待结清、持仓徽章守卫与冻结遥测标注（v0.284.2，R2，回滚 v0.284.0）**：`holding` 仅在 `reason` 为 `ready`/`holding_for_funding` 时使用绿色 `xyz-badge-ok`，`settlement`/`unknown`/`external` 等补齐告警排查 `Callout` 与 `xyz-badge-warn`（`checking` 回落中性徽章）。当 `state === 'holding' && reason === 'settlement'` 且 `layers === 0 && xyzQty === 0 && ioQty === 0` 时，显式区分「平仓待结清 · 损益待核」、「待核实（回传已归零 · 损益待结清）」（绝不推定为空仓）、「上轮 <方向>（待结清）」及 `SETTLEMENT_PENDING` 排查 `Callout`；核账行在 `settlement` 下追加「（损益未结清）」并以告警色突出未知现金/返还。当决策循环因平仓待结清、升级冻结、事件账本超过 6 分钟未更新，或 `minsToSettle < 60` 与 `snapshot.at` 实际整点距离偏差超过 2 分钟而冻结时，将 `minsToSettle` 改标「上次决策距整点 …（决策未更新）」（排除 `hold()` 占位 `60` 分钟避免误报）；`topGateBlocks` 则在前三项条件（平仓待结清、升级冻结或事件账本超 6 分钟未更新）下改标「上次活跃门控拦截（决策未更新）」。
-  - 新增纯只读「影子策略对照」面板（`.panel.xyz-shadow`，`shadow !== null` 时挂载）：显著标注「`模拟 · 非实盘`」，按盘口源时间 `max(symbols[].sourceAt) ?? startedAt` 与回报时间 `shadow.at` 双重判定 45 秒过期 `Callout`，展示保守（`150ms`）与理想（`0ms`）四格汇总及 11 标的 `.table-wrap` 明细表；零操作按钮、零内联 `style=`、零图表依赖，401 会话失效同步清空全部缓存。
+  - 纯只读「影子策略对照」面板（`.panel.xyz-shadow`，`shadow !== null` 时挂载）标注「模拟 · 非实盘」，展示保守（`150ms`）与理想（`0ms`）四格汇总及最多 11 个标的的明细表。无操作按钮、内联样式和图表依赖，401 会话失效同步清空全部缓存。
+  - #223（回滚 `v0.287.0`）在首列按各行 `sourceAt` 标明盘口年龄、超过 45 秒或时间未知。任一持仓缺少新鲜盘口时，该行和双账本合计 MTM 保留原值并提示历史估值。仅更新 `shadow.at` 或其他标的盘口不能恢复该行。回报过期或页面刷新失败时整份快照降级。最新盘口只用于提示全体断流，全部无源时间时仍按启动时间提示等待超时。
 - **验收与回滚**：覆盖 `test/xyz-lab.test.ts`、`test/web-css.test.ts` 与无头 Chrome `web/browser/xyz-lab.test.mjs`（`1280×800` 与 `390×844` 双视口零横向溢出、零 `[style]`、零 CSP/报错）。**回滚**：`sudo bash install.sh --version v0.281.1`（零配置、零库结构与零 systemd 变更）。
 
 ## XYZ–IO 实盘执行器只读面板（研究室 `#/xyz-lab`，R2，回滚 v0.278.0）

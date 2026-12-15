@@ -84,6 +84,7 @@ export interface WickStore {
   listClosedPositions(options: { before?: PageCursor | null; limit: number; mode?: WickMode | 'all'; venue?: CatchVenueId | 'all' }): { items: WickPositionRecord[]; hasMore: boolean };
   dailyClosedStats(sinceMs: number, mode: WickMode, venue?: CatchVenueId): { netPnlUsd: number; wins: number; losses: number; total: number; consecutiveLosses: number };
   insertHedge(hedge: WickHedgeRecord): void;
+  markLiveHedgeRetry(hedge: WickHedgeRecord, sentAt: number): void;
   updateHedge(hedge: WickHedgeRecord): void;
   getHedge(clientOrderId: string): WickHedgeRecord | null;
   listUnsettledHedges(): WickHedgeRecord[];
@@ -573,6 +574,13 @@ export function openWickStore(
       trigger_bin_mid, post_delay_bin_mid, adverse_selection_bps, hedge_delay_ms, error
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
+  const stmtMarkLiveHedgeRetry = db.prepare(`
+    UPDATE wick_hedges SET sent_at = ?
+    WHERE client_order_id = ? AND position_id = ? AND venue = ? AND mode = 'live' AND role = ? AND attempt = ?
+      AND symbol = ? AND side = ? AND order_type = ? AND limit_price IS ? AND qty = ? AND sent_at = ?
+      AND status = 'inflight' AND remote_id IS NULL AND filled_qty = '0' AND ack_at IS NULL
+      AND EXISTS (SELECT 1 FROM wick_positions WHERE id = wick_hedges.position_id AND status NOT IN ('attention', 'closed'))
+  `);
   const stmtUpdateHedge = db.prepare(`
     UPDATE wick_hedges SET
       filled_qty = ?, avg_price = ?, fee_usd = ?, status = ?, remote_id = ?, ack_at = ?, accounted_notional = ?,
@@ -974,6 +982,13 @@ export function openWickStore(
         hedge.triggerBinMid ?? null, hedge.postDelayBinMid ?? null, hedge.adverseSelectionBps ?? null, hedge.hedgeDelayMs ?? null,
         hedge.error,
       );
+    },
+
+    markLiveHedgeRetry(hedge, sentAt): void {
+      if (shadowOnly || hedge.mode !== 'live' || !stmtMarkLiveHedgeRetry.run(
+        sentAt, hedge.clientOrderId, hedge.positionId, hedge.venue, hedge.role, hedge.attempt,
+        hedge.symbol, hedge.side, hedge.orderType, hedge.limitPrice, hedge.qty, hedge.sentAt,
+      ).changes) throw new Error('Binance 校时后对冲原单或仓位已变化，禁止重发');
     },
 
     updateHedge(hedge: WickHedgeRecord): void {

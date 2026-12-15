@@ -3,7 +3,7 @@
 // 结算、退避重试），与 use-perpetual-market-metrics.ts 同一做法；read-activity 为独立页版。
 import { useEffect, useRef, useState } from 'react';
 import { api, ApiError } from './api.ts';
-import { fundingHistoryRequestKey, startPerpetualFundingHistoryFeed } from './perpetual-funding-history-feed.ts';
+import { fundingHistoryRequestKey, selectedFundingReport, startPerpetualFundingHistoryFeed } from './perpetual-funding-history-feed.ts';
 import { observeReadActivity, readsAllowed } from './read-activity.ts';
 import type { FundingHistoryPairRequest, PerpetualFundingHistoryReport } from '../../src/vendor/perpetual-funding-history.ts';
 
@@ -44,5 +44,5 @@ export function usePerpetualFundingHistory(pairs: FundingHistoryPairRequest[], a
     const stop = observeReadActivity(synchronize, () => { synchronize(); if (readsAllowed(active)) controls.current?.refresh(); });
     return () => { stop(); controls.current?.setActive(false); };
   }, [active]);
-  return { report, loading, error: [error && reason ? `${reason.replace(/[。.]$/, '')}。${error}` : error, report?.storageError].filter(Boolean).join(' ') };
+  return { report: selectedFundingReport(report, pairs), loading, error: [error && reason ? `${reason.replace(/[。.]$/, '')}。${error}` : error, report?.storageError].filter(Boolean).join(' ') };
 }

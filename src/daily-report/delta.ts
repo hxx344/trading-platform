@@ -3,6 +3,7 @@
 // All inputs are already sanitized/redacted by collectDailyReportContext; this module performs zero I/O.
 import type { CollectedDailyContext } from './collector.ts';
 import {
+  chinaDueAt,
   dateDiffDays,
   isValidCalendarDate,
   shiftChinaDate,
@@ -61,7 +62,8 @@ export interface DailyDeltaReport {
   opportunitySignals: string[];
   newIssues: CurrentDetectedIssue[];
   worsenedIssues: { issue: CurrentDetectedIssue; prevDaysOpen: number; reason: string }[];
-  resolvedIssues: { key: string; title: string; daysOpen: number }[];
+  resolvedIssues: { key: string; title: string; daysOpen: number; confirmedDays: number }[];
+  unconfirmedIssues: { key: string; title: string; lastSeenDate: string }[];
   ongoingStableIssues: { issue: CurrentDetectedIssue; daysOpen: number; remindCount: number; firstSeenDate: string }[];
   recentActionReminders: { key: string; title: string; daysOpen: number; remindCount: number; lastSeenDate: string; inCooldown: boolean }[];
   isQuietDayHint: boolean;
@@ -306,7 +308,19 @@ export function extractMetricsSnapshot(collected: CollectedDailyContext): DailyR
 
 /** Deterministically detects active operational or trading faults from collected snapshots (ignoring benign/disabled configs). */
 export function extractCurrentIssues(collected: CollectedDailyContext): CurrentDetectedIssue[] {
+  return scanIssues(collected).issues;
+}
+
+// A missing positive observation is not a negative observation. Record explicit all-clear evidence
+// next to each detector, so a new or unrecognized key defaults to unknown on an incomplete read.
+function scanIssues(collected: CollectedDailyContext) {
   const issues: CurrentDetectedIssue[] = [];
+  const cleared = new Set<string>();
+  const successTimes = new Map<string, number | null>();
+  const healthySources = new Set(collected.facts.sources.filter(s => s.status === 'ok').map(s => s.id));
+  const clear = (source: string, key: string, confirmed: boolean) => {
+    if (confirmed && healthySources.has(source)) cleared.add(key);
+  };
   const push = (issue: CurrentDetectedIssue) => {
     if (issues.some(item => item.key === issue.key)) return;
     issues.push({
@@ -315,8 +329,25 @@ export function extractCurrentIssues(collected: CollectedDailyContext): CurrentD
       ...(issue.metric ? { metric: clip(issue.metric, 48) } : {}),
     });
   };
+  const textFault = (source: string, key: string, title: string, severity: DailyReportPriority, value: unknown, available = true) => {
+    const metric = str(value);
+    if (metric) push({ key, title, severity, metric, magnitude: 1 });
+    else clear(source, key, available && value === null);
+  };
+  const timedFault = (source: string, key: string, title: string, severity: DailyReportPriority, error: unknown, at: number | null) => {
+    const valid = at !== null && at > 0 && at <= collected.facts.collectedAt;
+    successTimes.set(key, valid ? at : null);
+    textFault(source, key, title, severity, error, valid);
+  };
+  const canResolve = (prev: DailyReportTrackedItem) => {
+    if (!cleared.has(prev.key)) return false;
+    const successAt = successTimes.get(prev.key);
+    // Older memories only have the day. Require a success after the last possible fault that day.
+    return successAt === undefined || (successAt !== null && successAt > (prev.lastSeenAt ?? chinaDueAt(prev.lastSeenDate, 24, 0) - 1));
+  };
 
   for (const src of collected.facts.sources) {
+    if (src.status === 'ok') cleared.add(`src:${src.id}`);
     if (src.id === 'system' && src.status !== 'unavailable') continue;
     if (src.status === 'unavailable' || src.status === 'degraded') {
       push({
@@ -331,23 +362,29 @@ export function extractCurrentIssues(collected: CollectedDailyContext): CurrentD
 
   const sys = collected.payload.system;
   if (isObj(sys)) {
+    clear('system', 'sys:retired', sys.retired === false);
     if (sys.retired === true) {
       push({ key: 'sys:retired', title: '执行器已失去写入权', severity: 'high', metric: 'retired=true', magnitude: 1 });
     }
     const depEvents = isObj(sys.dependencyEvents24h) ? sys.dependencyEvents24h : null;
+    clear('system', 'sys:dep_incidents', num(sys.openDependencyIncidents) === 0
+      && num(depEvents?.ongoing) === 0 && depEvents?.incomplete !== true);
     const ongoingDep = Math.max(num(sys.openDependencyIncidents) ?? 0, num(depEvents?.ongoing) ?? 0);
     if (ongoingDep > 0) {
       push({ key: 'sys:dep_incidents', title: '存在未恢复依赖告警', severity: 'high', metric: `${ongoingDep} 项`, magnitude: ongoingDep });
     }
     const failingLoops = Array.isArray(sys.failingLoops) ? sys.failingLoops.filter(isObj) : [];
+    clear('system', 'sys:failing_loops', Array.isArray(sys.failingLoops) && sys.failingLoops.length === 0);
     if (failingLoops.length > 0) {
       push({ key: 'sys:failing_loops', title: '后台任务循环连续失败', severity: 'high', metric: `${failingLoops.length} 个`, magnitude: failingLoops.length });
     }
     const badConns = Array.isArray(sys.badConnections) ? sys.badConnections.filter(isObj) : [];
+    clear('system', 'sys:bad_connections', Array.isArray(sys.badConnections) && sys.badConnections.length === 0);
     if (badConns.length > 0) {
       push({ key: 'sys:bad_connections', title: '服务间连线异常', severity: 'medium', metric: `${badConns.length} 项`, magnitude: badConns.length });
     }
     const feishu = isObj(sys.feishuOutbox) ? sys.feishuOutbox : null;
+    clear('system', 'sys:feishu_retrying', num(feishu?.retrying) === 0);
     const retrying = num(feishu?.retrying) ?? 0;
     if (retrying > 0) {
       push({ key: 'sys:feishu_retrying', title: '飞书告警发件箱存在重试积压', severity: 'medium', metric: `${retrying} 条`, magnitude: retrying });
@@ -356,6 +393,7 @@ export function extractCurrentIssues(collected: CollectedDailyContext): CurrentD
 
   const pos = collected.payload.assetPositions;
   if (isObj(pos)) {
+    clear('asset', 'pos:stale_scopes', num(pos.staleOrErrorScopes) === 0 && (pos.loadingScopes === undefined || pos.loadingScopes === 0));
     const staleScopes = num(pos.staleOrErrorScopes) ?? 0;
     if (staleScopes > 0) {
       push({ key: 'pos:stale_scopes', title: '跨所持仓存在异常或陈旧作用域', severity: 'medium', metric: `${staleScopes} 个`, magnitude: staleScopes });
@@ -367,6 +405,10 @@ export function extractCurrentIssues(collected: CollectedDailyContext): CurrentD
   const dualLeg = isObj(strategies.dualLeg) ? strategies.dualLeg : null;
   if (dualLeg) {
     const rules = isObj(dualLeg.rules) ? dualLeg.rules : null;
+    if (rules && rules.available !== false && rules.liveAvailable !== false) {
+      clear('dualLeg', 'oil:review_rules', num(rules.reviewCount) === 0);
+      clear('dualLeg', 'oil:blocked_rules', num(rules.blockedCount) === 0);
+    }
     const reviewOil = num(rules?.reviewCount) ?? 0;
     if (reviewOil > 0) {
       push({ key: 'oil:review_rules', title: '原油自动规则待人工核对', severity: 'high', metric: `${reviewOil} 条`, magnitude: reviewOil });
@@ -379,6 +421,9 @@ export function extractCurrentIssues(collected: CollectedDailyContext): CurrentD
     const hynixBal = hynix && isObj(hynix.balance) ? hynix.balance : null;
     const hynixVenues = hynixBal && Array.isArray(hynixBal.venues) ? hynixBal.venues.filter(isObj) : [];
     for (const v of hynixVenues) {
+      if (str(v.venue) && (v.status === 'paired' || v.status === 'none')) {
+        clear('dualLeg', `hynix:unpaired:${str(v.venue)!.toLowerCase()}`, true);
+      }
       if (str(v.status) === 'unpaired') {
         const venue = str(v.venue) ?? 'unknown';
         push({
@@ -392,11 +437,17 @@ export function extractCurrentIssues(collected: CollectedDailyContext): CurrentD
     }
     const native = isObj(dualLeg.native) ? dualLeg.native : null;
     if (native) {
+      clear('dualLeg', 'native:review_rules', !str(native.error) && num(native.reviewRuleCount) === 0);
       const reviewNative = num(native.reviewRuleCount) ?? 0;
       if (reviewNative > 0) {
         push({ key: 'native:review_rules', title: '原生跨所规则待人工核对', severity: 'high', metric: `${reviewNative} 条`, magnitude: reviewNative });
       }
       const nativePf = isObj(native.portfolio) ? native.portfolio : null;
+      if (nativePf && !str(native.error) && nativePf.complete === true && nativePf.balanceComplete === true
+        && Array.isArray(nativePf.accountErrors) && nativePf.accountErrors.length === 0) {
+        clear('dualLeg', 'native:account_errors', true);
+        clear('dualLeg', 'native:unmatched', num(nativePf.unmatchedCount) === 0);
+      }
       const unmatched = num(nativePf?.unmatchedCount) ?? 0;
       if (unmatched > 0) {
         push({ key: 'native:unmatched', title: '原生跨所存在未匹配单腿持仓', severity: 'high', metric: `${unmatched} 条`, magnitude: unmatched });
@@ -416,19 +467,18 @@ export function extractCurrentIssues(collected: CollectedDailyContext): CurrentD
         push({ key: 'options:not_running', title: 'Bybit 期权模块未启动', severity: 'high', metric: 'stopped', magnitude: 1 });
       }
       const state = isObj(bybit.state) ? bybit.state : null;
+      clear('options', 'options:not_running', bybit.running === true);
       const rec = state && isObj(state.reconciliation) ? state.reconciliation : null;
-      if (str(rec?.error)) {
-        push({ key: 'options:reconcile_err', title: '期权对账异常', severity: 'high', metric: str(rec?.error)!, magnitude: 1 });
-      }
-      if (str(state?.positionsError)) {
-        push({ key: 'options:positions_err', title: '期权持仓读取失败', severity: 'high', metric: str(state?.positionsError)!, magnitude: 1 });
-      }
+      timedFault('options', 'options:reconcile_err', '期权对账异常', 'high', rec?.error, num(rec?.lastSuccessAt));
+      timedFault('options', 'options:positions_err', '期权持仓读取失败', 'high', state?.positionsError, num(state?.positionsAt));
       const mkt = state && isObj(state.market) ? state.market : null;
+      clear('options', 'options:market_stale', mkt?.stale === false && !str(mkt.error));
       if (mkt?.stale === true) {
         push({ key: 'options:market_stale', title: '期权行情快照陈旧', severity: 'medium', metric: str(mkt.error) ?? 'stale', magnitude: 1 });
       }
       const health = state && isObj(state.health) ? state.health : null;
       const mmr = num(health?.maintenanceMarginRate);
+      clear('options', 'options:high_mmr', health?.available !== false && mmr !== null && mmr >= 0 && mmr < 0.7);
       if (mmr !== null && mmr >= 0.7) {
         push({ key: 'options:high_mmr', title: '期权账户维持保证金率偏高', severity: 'high', metric: `${(mmr * 100).toFixed(1)}%`, magnitude: round(mmr * 100, 1) ?? 70 });
       }
@@ -437,8 +487,11 @@ export function extractCurrentIssues(collected: CollectedDailyContext): CurrentD
 
   const cexWick = isObj(strategies.cexWick) ? strategies.cexWick : null;
   if (cexWick) {
-    if (str(cexWick.haltReason)) push({ key: 'cexWick:halt', title: 'CEX 接针已停机', severity: 'high', metric: str(cexWick.haltReason)!, magnitude: 1 });
-    if (str(cexWick.pauseReason)) push({ key: 'cexWick:pause', title: 'CEX 接针已暂停', severity: 'medium', metric: str(cexWick.pauseReason)!, magnitude: 1 });
+    textFault('cexWick', 'cexWick:halt', 'CEX 接针已停机', 'high', cexWick.haltReason);
+    textFault('cexWick', 'cexWick:pause', 'CEX 接针已暂停', 'medium', cexWick.pauseReason);
+    clear('cexWick', 'cexWick:margin_guard', cexWick.marginGuarded === false);
+    clear('cexWick', 'cexWick:ws_guard', cexWick.wsOutageGuarded === false);
+    clear('cexWick', 'cexWick:setup_err', cexWick.setupError === null && !str(cexWick.error));
     if (cexWick.marginGuarded === true) push({ key: 'cexWick:margin_guard', title: 'CEX 接针触发保证金守卫', severity: 'high', metric: 'marginGuarded', magnitude: 1 });
     if (cexWick.wsOutageGuarded === true) push({ key: 'cexWick:ws_guard', title: 'CEX 接针触发 WS 断流守卫', severity: 'high', metric: 'wsOutageGuarded', magnitude: 1 });
     if (str(cexWick.setupError) || str(cexWick.error)) {
@@ -452,16 +505,21 @@ export function extractCurrentIssues(collected: CollectedDailyContext): CurrentD
     const live = isObj(dex.live) ? dex.live : null;
     const scalp = isObj(dex.scalp) ? dex.scalp : null;
     const arb = isObj(dex.arb) ? dex.arb : null;
-    if (str(live?.halt)) push({ key: 'dex:live_halt', title: 'DEX 实盘已急停', severity: 'high', metric: str(live?.halt)!, magnitude: 1 });
-    if (str(live?.keysProblem)) push({ key: 'dex:keys_problem', title: 'DEX 密钥异常', severity: 'high', metric: str(live?.keysProblem)!, magnitude: 1 });
-    if (str(live?.signerProblem)) push({ key: 'dex:signer_problem', title: 'DEX 签名器异常', severity: 'high', metric: str(live?.signerProblem)!, magnitude: 1 });
+    textFault('dex', 'dex:live_halt', 'DEX 实盘已急停', 'high', live?.halt);
+    textFault('dex', 'dex:keys_problem', 'DEX 密钥异常', 'high', live?.keysProblem);
+    textFault('dex', 'dex:signer_problem', 'DEX 签名器异常', 'high', live?.signerProblem);
     const livePositions = live && Array.isArray(live.positions) ? live.positions.filter(isObj) : [];
+    // report-summary caps the position preview at ten. A full preview may hide more rows.
+    clear('dex', 'dex:single_leg', Array.isArray(live?.positions) && live.positions.length < 10
+      && (live.positionCount === undefined || num(live.positionCount) === live.positions.length)
+      && live.positions.every(p => isObj(p) && p.singleLeg === false));
     const singleLegCount = livePositions.filter(p => p.singleLeg === true).length;
     if (singleLegCount > 0) {
       push({ key: 'dex:single_leg', title: 'DEX 价差存在单腿仓位', severity: 'high', metric: `${singleLegCount} 笔`, magnitude: singleLegCount });
     }
-    if (str(scalp?.halt)) push({ key: 'dex:scalp_halt', title: 'DEX 剥头皮已停机', severity: 'high', metric: str(scalp?.halt)!, magnitude: 1 });
-    if (str(arb?.liveHalt)) push({ key: 'dex:arb_halt', title: 'DEX 自适应套利已停机', severity: 'high', metric: str(arb?.liveHalt)!, magnitude: 1 });
+    textFault('dex', 'dex:scalp_halt', 'DEX 剥头皮已停机', 'high', scalp?.halt);
+    textFault('dex', 'dex:arb_halt', 'DEX 自适应套利已停机', 'high', arb?.liveHalt);
+    clear('dex', 'dex:orphans', num(state?.orphanCount) === 0);
     const orphans = num(state?.orphanCount) ?? 0;
     if (orphans > 0) {
       push({ key: 'dex:orphans', title: 'DEX 存在孤儿仓位', severity: 'high', metric: `${orphans} 笔`, magnitude: orphans });
@@ -470,13 +528,15 @@ export function extractCurrentIssues(collected: CollectedDailyContext): CurrentD
 
   const mev = isObj(strategies.mev) ? strategies.mev : null;
   if (mev) {
-    if (str(mev.haltReason)) push({ key: 'mev:halt', title: 'MEV 套利已停机', severity: 'high', metric: str(mev.haltReason)!, magnitude: 1 });
-    if (str(mev.fault)) push({ key: 'mev:fault', title: 'MEV 套利故障', severity: 'high', metric: str(mev.fault)!, magnitude: 1 });
+    textFault('mev', 'mev:halt', 'MEV 套利已停机', 'high', mev.haltReason);
+    textFault('mev', 'mev:fault', 'MEV 套利故障', 'high', mev.fault);
+    clear('mev', 'mev:lagging', mev.lagging === false);
     if (mev.lagging === true) push({ key: 'mev:lagging', title: 'MEV 链上同步落后', severity: 'medium', metric: 'lagging', magnitude: 1 });
-    if (str(mev.rpcError)) push({ key: 'mev:rpc_err', title: 'MEV RPC 异常', severity: 'medium', metric: str(mev.rpcError)!, magnitude: 1 });
-    const reverts = num(mev.consecutiveReverts) ?? 0;
-    if (reverts >= 3) {
-      push({ key: 'mev:reverts', title: 'MEV 连续回滚偏高', severity: 'medium', metric: `${reverts} 次`, magnitude: reverts });
+    textFault('mev', 'mev:rpc_err', 'MEV RPC 异常', 'medium', mev.rpcError);
+    const revertCount = num(mev.consecutiveReverts);
+    clear('mev', 'mev:reverts', revertCount !== null && revertCount >= 0 && revertCount < 3);
+    if (revertCount !== null && revertCount >= 3) {
+      push({ key: 'mev:reverts', title: 'MEV 连续回滚偏高', severity: 'medium', metric: `${revertCount} 次`, magnitude: revertCount });
     }
   }
 
@@ -487,19 +547,20 @@ export function extractCurrentIssues(collected: CollectedDailyContext): CurrentD
     const flash = isObj(apyx.flashLoop) ? apyx.flashLoop : null;
     const anchor = flash && isObj(flash.anchor) ? flash.anchor : null;
     if (monitor?.stale === true) push({ key: 'apyx:stale', title: 'Apyx 监控数据陈旧', severity: 'medium', metric: 'stale', magnitude: 1 });
-    if (str(exec?.haltReason)) push({ key: 'apyx:exec_halt', title: 'Apyx 执行器已停机', severity: 'high', metric: str(exec?.haltReason)!, magnitude: 1 });
-    if (str(exec?.blockReason)) push({ key: 'apyx:exec_block', title: 'Apyx 执行受阻', severity: 'medium', metric: str(exec?.blockReason)!, magnitude: 1 });
-    if (str(flash?.haltReason)) push({ key: 'apyx:flash_halt', title: 'Apyx 闪电循环贷已停机', severity: 'high', metric: str(flash?.haltReason)!, magnitude: 1 });
-    if (str(flash?.lastError)) push({ key: 'apyx:flash_err', title: 'Apyx 闪电循环贷报错', severity: 'medium', metric: str(flash?.lastError)!, magnitude: 1 });
+    clear('apyx', 'apyx:stale', monitor?.stale === false);
+    textFault('apyx', 'apyx:exec_halt', 'Apyx 执行器已停机', 'high', exec?.haltReason, exec?.available !== false);
+    textFault('apyx', 'apyx:exec_block', 'Apyx 执行受阻', 'medium', exec?.blockReason, exec?.available !== false);
+    textFault('apyx', 'apyx:flash_halt', 'Apyx 闪电循环贷已停机', 'high', flash?.haltReason);
+    textFault('apyx', 'apyx:flash_err', 'Apyx 闪电循环贷报错', 'medium', flash?.lastError);
+    clear('apyx', 'apyx:oracle_skew', anchor?.oracleSkewDetected === false);
     if (anchor?.oracleSkewDetected === true) push({ key: 'apyx:oracle_skew', title: 'Apyx 预言机偏差告警', severity: 'high', metric: 'oracleSkew', magnitude: 1 });
   }
 
   const fb = isObj(strategies.fundingbook) ? strategies.fundingbook : null;
-  if (fb && str(fb.roundError)) {
-    push({ key: 'fundingbook:round_err', title: '资金费组合求解异常', severity: 'medium', metric: str(fb.roundError)!, magnitude: 1 });
-  }
+  timedFault('fundingbook', 'fundingbook:round_err', '资金费组合求解异常', 'medium', fb?.roundError,
+    fb?.running === true ? num(fb.lastRoundAt) : null);
 
-  return issues;
+  return { issues, canResolve, successTimes };
 }
 
 /** Selects the latest snapshot strictly earlier than reportDate so same-day reruns keep cross-day comparison. */
@@ -715,7 +776,7 @@ export function computeDailyDelta(collected: CollectedDailyContext, memory: Dail
   }
 
   // Anti-nagging issue transitions
-  const currentIssues = extractCurrentIssues(collected);
+  const { issues: currentIssues, canResolve } = scanIssues(collected);
   const prevTracked = Array.isArray(memory.trackedItems) ? memory.trackedItems : [];
   const prevSystemMap = new Map<string, DailyReportTrackedItem>();
   for (const item of prevTracked) {
@@ -757,13 +818,18 @@ export function computeDailyDelta(collected: CollectedDailyContext, memory: Dail
   }
 
   const resolvedIssues: DailyDeltaReport['resolvedIssues'] = [];
+  const unconfirmedIssues: DailyDeltaReport['unconfirmedIssues'] = [];
   for (const prev of prevSystemMap.values()) {
-    if (!currentSystemKeys.has(prev.key)) {
+    if (currentSystemKeys.has(prev.key)) continue;
+    if (canResolve(prev)) {
       resolvedIssues.push({
         key: prev.key,
         title: prev.title,
         daysOpen: prev.daysOpen,
+        confirmedDays: prev.remindCount,
       });
+    } else {
+      unconfirmedIssues.push({ key: prev.key, title: prev.title, lastSeenDate: prev.lastSeenDate });
     }
   }
 
@@ -791,6 +857,7 @@ export function computeDailyDelta(collected: CollectedDailyContext, memory: Dail
   const isQuietDayHint = (
     newIssues.length === 0
     && worsenedIssues.length === 0
+    && unconfirmedIssues.length === 0
     && collected.facts.dependencyIncidentsOpen === 0
     && collected.facts.moduleCounts.unavailable === 0
     && !bigNetWorthMove
@@ -807,6 +874,7 @@ export function computeDailyDelta(collected: CollectedDailyContext, memory: Dail
     newIssues,
     worsenedIssues,
     resolvedIssues,
+    unconfirmedIssues,
     ongoingStableIssues,
     recentActionReminders,
     isQuietDayHint,
@@ -831,16 +899,25 @@ export function formatDailyDeltaForPrompt(delta: DailyDeltaReport): string[] {
   if (delta.worsenedIssues.length > 0) {
     lines.push('【明显恶化异常（须重新列入 actionItems）】:');
     for (const entry of delta.worsenedIssues) {
-      lines.push(`- [${entry.issue.severity} | key=${entry.issue.key} | 持续第${entry.prevDaysOpen}天] ${entry.issue.title}（${entry.reason}${entry.issue.metric ? `，当前 ${entry.issue.metric}` : ''}）`);
+      lines.push(`- [${entry.issue.severity} | key=${entry.issue.key} | 首次发现后第${entry.prevDaysOpen}天] ${entry.issue.title}（${entry.reason}${entry.issue.metric ? `，当前 ${entry.issue.metric}` : ''}）`);
     }
   }
   if (delta.resolvedIssues.length > 0) {
-    lines.push(`【较上次已消除】: ${delta.resolvedIssues.map(r => `${r.title}（曾持续${r.daysOpen}天）`).join('；')}`);
+    lines.push(`【较上次已消除】: ${delta.resolvedIssues.map(r => `${r.title}（曾确认 ${r.confirmedDays} 天）`).join('；')}`);
+  }
+  if (delta.unconfirmedIssues.length > 0) {
+    lines.push('【状态未知（采集失败、降级或缺项，禁止推断已恢复或仍在持续）】');
+    for (const item of delta.unconfirmedIssues) {
+      lines.push(`- [key=${item.key} | 上次确认 ${item.lastSeenDate}] ${item.title}`);
+    }
   }
   if (delta.ongoingStableIssues.length > 0) {
-    lines.push('【持续存在但无恶化的旧项（自动降噪：严禁重复列入 high/medium actionItems，最多在 yesterdayComparison 一笔带过）】:');
+    const continuous = delta.ongoingStableIssues.every(entry => entry.daysOpen === entry.remindCount);
+    const heading = continuous ? '持续存在但无恶化的旧项' : '今日确认且无恶化的旧项';
+    lines.push(`【${heading}（自动降噪：严禁重复列入 high/medium actionItems，最多在 yesterdayComparison 一笔带过）】:`);
     for (const entry of delta.ongoingStableIssues) {
-      lines.push(`- [key=${entry.issue.key} | 首次 ${entry.firstSeenDate} | 持续第 ${entry.daysOpen} 天 | 已追踪 ${entry.remindCount} 日] ${entry.issue.title}${entry.issue.metric ? `（${entry.issue.metric}）` : ''}`);
+      const duration = entry.daysOpen === entry.remindCount ? `持续第 ${entry.daysOpen} 天` : '今日再次确认';
+      lines.push(`- [key=${entry.issue.key} | 首次 ${entry.firstSeenDate} | ${duration} | 已追踪 ${entry.remindCount} 日] ${entry.issue.title}${entry.issue.metric ? `（${entry.issue.metric}）` : ''}`);
     }
   }
   if (delta.recentActionReminders.length > 0) {
@@ -855,7 +932,7 @@ export function formatDailyDeltaForPrompt(delta: DailyDeltaReport): string[] {
       lines.push(`- ${item.label}: ${item.detail}`);
     }
   } else if (delta.baselineDate) {
-    lines.push('【显著指标与盈亏变动】: 各策略持仓数、盈亏与关键参数较基线日均无显著变化。');
+    lines.push('【显著指标与盈亏变动】: 仅在有可比读数的范围内未发现显著变化。');
   }
   if (delta.opportunitySignals.length > 0) {
     lines.push('【临近交易窗口/极值信号】:');
@@ -875,7 +952,7 @@ export function updateMemoryWithReport(
 ): DailyReportMemory {
   const reportDate = record.reportDate;
   const currentSnapshot = extractMetricsSnapshot(collected);
-  const currentIssues = extractCurrentIssues(collected);
+  const { issues: currentIssues, canResolve, successTimes } = scanIssues(collected);
 
   // Advance previous-day baseline only when calendar date moves forward so same-day manual reruns keep cross-day diff.
   const prevDayMetricsSnapshot = prev.metricsSnapshot && prev.metricsSnapshot.reportDate < reportDate
@@ -898,6 +975,7 @@ export function updateMemoryWithReport(
   // 1) System-detected issues are always driven by live collected facts (prevents every-other-day oscillation).
   for (const issue of currentIssues) {
     systemKeySet.add(issue.key);
+    const observed = successTimes.has(issue.key) ? { lastSeenAt: collected.facts.collectedAt } : {};
     const existing = prevTracked.find(item => item.source === 'system' && item.key === issue.key);
     if (existing) {
       const daysOpen = Math.max(1, dateDiffDays(existing.firstSeenDate, reportDate) + 1);
@@ -909,6 +987,7 @@ export function updateMemoryWithReport(
         severity: issue.severity,
         firstSeenDate: existing.firstSeenDate,
         lastSeenDate: reportDate,
+        ...observed,
         daysOpen,
         remindCount,
         ...(issue.metric ? { lastMetric: issue.metric } : {}),
@@ -922,12 +1001,20 @@ export function updateMemoryWithReport(
         severity: issue.severity,
         firstSeenDate: reportDate,
         lastSeenDate: reportDate,
+        ...observed,
         daysOpen: 1,
         remindCount: 1,
         ...(issue.metric ? { lastMetric: issue.metric } : {}),
         ...(issue.magnitude !== undefined ? { lastMagnitude: issue.magnitude } : {}),
       });
     }
+  }
+
+  // No new observation: keep the last confirmed reading without incrementing reminders or dating it today.
+  for (const item of prevTracked) {
+    if (item.source !== 'system' || systemKeySet.has(item.key) || canResolve(item)) continue;
+    systemKeySet.add(item.key);
+    nextTracked.push(item);
   }
 
   // 2) AI-authored action items: deduplicate against system keys and previous action items via key or bigram similarity.

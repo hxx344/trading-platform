@@ -6,7 +6,7 @@
 // are a status line under the alerts.
 import './asset.css';
 import { Check, ChevronRight, Eye, Info, Pencil, Plus, RefreshCw, ShieldCheck, Trash2, TriangleAlert, X } from 'lucide-react';
-import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api, ApiError } from './api.ts';
 import { LazyBoundary } from './LazyBoundary.tsx';
 import { newRequestId } from './request-ids.ts';
@@ -22,7 +22,7 @@ import { cnyShort, cultivation } from './asset-cultivation.ts';
 import { isExchangeMode, EXCHANGE_NAMES, type AssetHistoryView, type AssetLedgerView, type AssetPeriodView, type AssetState, type AssetWithdrawalsView, type HistoryRow } from '../../src/asset/views.ts';
 import type { Asset, Withdrawal } from '../../src/asset/types.ts';
 import {
-  IMPORT_COMMAND, badge, detailHeads, detailLine, detailNote, detailSubtitle, detailTitle, fullStamp, fxView, money, periodFxTitle, periodKind, periodSource,
+  IMPORT_COMMAND, badge, detailHeads, detailLine, detailNote, detailSubtitle, detailTitle, fullStamp, fxView, money, periodDetail, periodFxTitle, periodKind, periodSource,
   priceText, quantityText, stamp, staleRow, statusTone, zhMoney,
 } from './asset-format.ts';
 
@@ -39,7 +39,8 @@ export const ASSET_WRITE_TIMEOUT_MS = 20_000;
 const SYNC_PATH = '/api/asset/sync';
 const SYNC_TIMEOUT_MS = 80_000, CONNECT_TIMEOUT_MS = 60_000;
 // The workbook import sends up to 5 MB and backs the database up before it writes: it gets the connection's limit.
-const writeTimeout = (path: string): number => path.startsWith(CONNECTIONS_PATH) || path.startsWith('/api/asset/aster-accounts/') || path.startsWith('/api/asset/evm-wallets/') || path === IMPORT_PATH ? CONNECT_TIMEOUT_MS : ASSET_WRITE_TIMEOUT_MS;
+const connectionOrImport = (path: string) => path.startsWith(CONNECTIONS_PATH) || path.startsWith('/api/asset/aster-accounts/') || path.startsWith('/api/asset/evm-wallets/') || path === IMPORT_PATH;
+const writeTimeout = (path: string): number => connectionOrImport(path) ? CONNECT_TIMEOUT_MS : ASSET_WRITE_TIMEOUT_MS;
 
 /**
  * One write at a time for the whole page, like the workbench's mutate(): busy blocks the other forms, the error stays in
@@ -50,7 +51,7 @@ const writeTimeout = (path: string): number => path.startsWith(CONNECTIONS_PATH)
  * counting as a write or showing the saved line; saved: the status line for this answer instead of 已保存 (null: none).
  */
 export type WriteOptions<T> = { preview?: boolean; saved?: (result: T) => string | null };
-export type Writer = { busy: boolean; writes: number; errorOf: (...paths: string[]) => string; clear: () => void; run: <T>(path: string, body: unknown, done: (result: T) => void, options?: WriteOptions<T>) => Promise<void> };
+export type Writer = { generation: string; busy: boolean; writes: number; errorOf: (...paths: string[]) => string; clear: () => void; run: <T>(path: string, body: object, done: (result: T) => void, options?: WriteOptions<T>) => Promise<void> };
 
 type View = 'overview' | 'history' | 'withdrawals' | 'connections';
 const VIEWS: { id: View; label: string }[] = [{ id: 'overview', label: '资产总览' }, { id: 'history', label: '历史记录' }, { id: 'withdrawals', label: '出金记录' }, { id: 'connections', label: '交易所连接' }];
@@ -66,22 +67,33 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
   const ledger = useLiveResource<AssetLedgerView>('/api/asset/ledger', { intervalMs: REFRESH_MS, timeoutMs: ASSET_READ_TIMEOUT_MS, enabled: imported, onExpired });
   const history = useLiveResource<AssetHistoryView>('/api/asset/history', { intervalMs: REFRESH_MS, timeoutMs: ASSET_READ_TIMEOUT_MS, enabled: imported && view !== 'withdrawals', onExpired });
   // Either read can finish first after another tab replaces example data. Check both responses.
-  const matched = history.data?.imported && ledger.data?.ledger && history.data.importedAt === ledger.data.importedAt
+  const generation = ledger.data?.generation ?? '';
+  const matched = generation && history.data?.generation === generation && history.data.imported && ledger.data?.ledger && history.data.importedAt === ledger.data.importedAt
     && history.data.dataKind === ledger.data.ledger.dataKind ? history.data : null;
   const withdrawals = useLiveResource<AssetWithdrawalsView>('/api/asset/withdrawals', { intervalMs: REFRESH_MS, timeoutMs: ASSET_READ_TIMEOUT_MS, enabled: imported && view === 'withdrawals', onExpired });
   const [range, setRange] = useState<AssetRange>(90);
   const [showSource, setShowSource] = useState(false);
   const trend = useMemo(() => selectedTrend(matched, range), [matched, range]);
-  const version = state.data?.importedAt ?? '';
+  const version = state.data?.generation ?? '';
+  const withdrawalView = generation && withdrawals.data?.generation === generation && withdrawals.data.imported ? withdrawals.data : null;
   // A new import shows up in the state first; the views follow at once instead of at their next minute.
   const seen = useRef(version);
   const { refresh: refreshLedger } = ledger, { refresh: refreshHistory } = history, { refresh: refreshWithdrawals } = withdrawals;
   useEffect(() => {
     if (seen.current === version) return;
     seen.current = version;
-    void refreshLedger(); void refreshHistory(); void refreshWithdrawals();
-  }, [version, refreshLedger, refreshHistory, refreshWithdrawals]);
-  const writer = useWriter({ onExpired, onLedger: ledger.commit, onWritten: useCallback((committed: boolean) => { void state.refresh(); if (!committed) void refreshLedger(); void refreshHistory(); void refreshWithdrawals(); }, [state.refresh, refreshLedger, refreshHistory, refreshWithdrawals]) });
+    if (version !== generation) { void refreshLedger(); void refreshHistory(); void refreshWithdrawals(); }
+  }, [version, generation, refreshLedger, refreshHistory, refreshWithdrawals]);
+  const onWritten = useCallback((committed = false) => {
+    void state.refresh();
+    if (!committed) void refreshLedger();
+    void refreshHistory(); void refreshWithdrawals();
+  }, [state.refresh, refreshLedger, refreshHistory, refreshWithdrawals]);
+  // State may observe a replacement before the ledger read finishes. Invalidate a delayed
+  // success immediately so its commit cannot cancel the replacement read. The initial
+  // automatic sync can start with only the state available.
+  const activeGeneration = generation && version !== generation ? '' : version;
+  const writer = useWriter({ generation: activeGeneration, onExpired, onLedger: ledger.commit, onWritten });
   // The workbench's toggleImport: no sync starts while the import panel is shown (dashboard.tsx importOpenRef, checked in
   // its refresh(), as here: the loop's enabled() is only asked on page events, its minute timer calls refresh). The panel
   // holds the gate while mounted, so leaving it any way resumes the syncs; the flag only says whether to show it.
@@ -119,14 +131,15 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
     </StatePanel>
   </div></div>;
 
-  const info = state.data, data = ledger.data?.imported ? ledger.data : null;
+  const info = state.data, data = ledger.data?.imported && generation && generation === version ? ledger.data : null;
   const pending = data?.ledger ? Object.values(data.ledger.connections).filter(item => !item.configured).length : 0;
   const counts: Partial<Record<View, string>> = { history: matched ? String(matched.periods.length) : undefined, withdrawals: data?.ledger ? String(data.ledger.withdrawals.length) : undefined, connections: pending ? pending + ' 待连接' : undefined };
   const reads = [
     { label: '账本状态', resource: state }, { label: '资产明细', resource: ledger },
-    view === 'withdrawals' ? { label: '出金记录', resource: withdrawals } : { label: '历史记录', resource: { ...history, data: matched } },
+    view === 'withdrawals' ? { label: '出金记录', resource: { ...withdrawals, data: withdrawalView } } : { label: '历史记录', resource: { ...history, data: matched } },
   ];
   const alerts: { key: string; role: 'alert' | 'status'; text: string; tone: 'error' | 'warn' }[] = [
+    ...(writer.conflict ? [{ key: 'generation', role: 'alert' as const, text: writer.conflict, tone: 'error' as const }] : []),
     ...(writer.syncError ? [{ key: 'sync', role: 'alert' as const, text: '同步失败：' + writer.syncError + (data?.ledger ? '。当前显示已读取的账本。' : ''), tone: 'error' as const }] : []),
     ...reads.flatMap(({ label, resource }) => {
       const error = readFailure(resource);
@@ -163,15 +176,15 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
       {showSource ? <div className="notice info" role="status"><Info size={15} aria-hidden="true" /><div>账本于 {fullStamp(info.importedAt)} 从工作台导入（工作台用户 {info.source?.owner ?? '—'}，资产 {info.assets} 行、日快照 {info.snapshots.count} 份）。页面打开时每 60 秒同步交易所余额、行情单价与人民币汇率；编辑、出金与资金流登记保存在本服务的账本。重新导入会整体替换本服务的账本，本页做过的修改一并被覆盖。</div></div> : null}
       {writer.saved ? <p className="notice saved-notice" role="status"><Check size={15} aria-hidden="true" />{writer.saved}</p> : null}
       {!data?.ledger || !data.summary ? (ledgerError ? <StatePanel kind="error" title="读取资产明细失败" detail={ledgerError} /> : <StatePanel kind="loading" title="加载中…" />)
-        : <>
+        : <Fragment key={generation + '/' + data.ledger.dataKind}>
           {view !== 'overview' ? example : null}
           {view === 'overview' ? <Overview data={data as LoadedLedger} history={matched} chart={matched ? <AssetTrend trend={trend} range={range} onRange={setRange} onHistory={goHistory} />
               : historyError ? <StatePanel kind="error" title="读取资产变化失败" detail={historyError} /> : <StatePanel kind="loading" title="读取资产变化…" />} version={version} example={example} writer={writer} onWithdrawals={goWithdrawals} onConnect={connect} onExpired={onExpired} />
-            : view === 'history' ? <History key={data.importedAt + '/' + data.ledger.dataKind} history={matched} error={historyError} />
-            : view === 'withdrawals' ? <Withdrawals view={withdrawals.data?.imported ? withdrawals.data : null} today={data.today} error={readFailure(withdrawals)} writer={writer} />
+            : view === 'history' ? <History key={matched?.generation ?? 'waiting'} history={matched} error={historyError} onMismatch={onWritten} />
+            : view === 'withdrawals' ? <Withdrawals key={withdrawalView?.generation ?? 'waiting'} view={withdrawalView} today={data.today} error={readFailure(withdrawals) ?? (withdrawals.data && !withdrawalView ? '账本已变更，等待匹配的出金记录。' : null)} writer={writer} />
             : <LazyBoundary key="asset-connections" what="交易所连接管理" className="notice"><Suspense fallback={<StatePanel kind="loading" title="加载交易所连接…" />}><ConnectionsView connections={data.ledger.connections} accounts={data.ledger.asterAccounts} evmWallets={data.evmWallets} now={Date.now()} writer={writer} opened={connecting} onOpen={setConnecting} onExpired={onExpired} onVarSessionChanged={onVarSessionChanged} /></Suspense></LazyBoundary>}
           <footer className="page-footer">{VIEW_DESCRIPTIONS[view]} · {data.ledger.dataKind === 'example' ? '示例账本 · 尚未导入原表' : '源自《资产统计.xlsx》'} · 起始持仓 {data.ledger.baselineDate} · 自 {data.ledger.startedAt} 开始更新</footer>
-        </>}
+        </Fragment>}
     </div>
   </div>;
 }
@@ -181,26 +194,35 @@ type LoadedLedger = AssetLedgerView & { ledger: NonNullable<AssetLedgerView['led
 const SAVED_MS = 4_000;
 const isLedgerView = (value: unknown): value is AssetLedgerView => !!value && typeof value === 'object' && 'imported' in value && 'ledger' in value;
 
-type PageWriter = Writer & { saved: string; syncing: boolean; syncError: string; sync: (manual: boolean) => Promise<void>; stopSync: () => void };
+type PageWriter = Writer & { conflict: string; saved: string; syncing: boolean; syncError: string; sync: (manual: boolean) => Promise<void>; stopSync: () => void };
 
-function useWriter({ onExpired, onLedger, onWritten }: { onExpired: () => void; onLedger: (view: AssetLedgerView) => void; onWritten: (committed: boolean) => void }): PageWriter {
+function useWriter({ generation, onExpired, onLedger, onWritten }: { generation: string; onExpired: () => void; onLedger: (view: AssetLedgerView) => void; onWritten: (committed: boolean) => void }): PageWriter {
   // The error belongs to the form whose path failed, so another open form does not show it too.
   const [busy, setBusy] = useState(false), [error, setError] = useState<{ path: string; text: string } | null>(null), [saved, setSaved] = useState(''), [writes, setWrites] = useState(0);
   const [syncing, setSyncing] = useState(false), [syncError, setSyncError] = useState('');
+  const active = useRef(generation);
+  useLayoutEffect(() => { active.current = generation; }, [generation]);
   const running = useRef(false), mounted = useRef(true), timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined), syncRequest = useRef<AbortController | null>(null);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; clearTimeout(timer.current); syncRequest.current?.abort(); }; }, []);
   const flash = useCallback((text: string) => { setSaved(text); clearTimeout(timer.current); timer.current = setTimeout(() => { if (mounted.current) setSaved(''); }, SAVED_MS); }, []);
   const clear = useCallback(() => setError(null), []);
   const errorOf = useCallback((...paths: string[]) => error && paths.includes(error.path) ? error.text : '', [error]);
-  const run = useCallback(async <T,>(path: string, body: unknown, done: (result: T) => void, options: WriteOptions<T> = {}) => {
+  const run = useCallback(async <T,>(path: string, body: object, done: (result: T) => void, options: WriteOptions<T> = {}) => {
     if (running.current) {
       if (options.preview) setError({ path, text: '账本正在保存其他修改，请在保存完成后重新选择文件。' });
       return;
     }
     running.current = true; setBusy(true); setError(null); setSaved('');
+    const replaced = () => {
+      if (generation && generation === active.current) return false;
+      // Only scope-changing writes drop pending reads in invalidateMutationReads.
+      // Ordinary edits let the replacement ledger's existing read finish.
+      if (!options.preview && connectionOrImport(path)) onWritten(false);
+      return true;
+    };
     try {
-      const result = await api<T>(path, { body, timeoutMs: writeTimeout(path) });
-      if (!mounted.current) return;
+      const result = await api<T>(path, { body: { ...body, generation }, timeoutMs: writeTimeout(path) });
+      if (!mounted.current || replaced()) return;
       // A success without a readable body (api.ts answers {}) went through; the ledger is read again instead.
       const committed = isLedgerView(result);
       if (!committed && options.preview) { done(result); return; }
@@ -211,6 +233,13 @@ function useWriter({ onExpired, onLedger, onWritten }: { onExpired: () => void; 
     } catch (reason) {
       if (!mounted.current) return;
       if (reason instanceof ApiError && reason.status === 401) { onExpired(); return; }
+      if (replaced()) return;
+      if (reason instanceof ApiError && reason.code === 'reimported') {
+        // The form will unmount. Keep the refusal visible above the replacement ledger.
+        setError({ path: '', text: reason.message });
+        onWritten(false);
+        return;
+      }
       setError({ path, text: reason instanceof Error ? reason.message : '保存失败，输入已保留' });
       // A conflict (another write, a new import) or an unknown outcome: show what the ledger holds now.
       if (!options?.preview && (!(reason instanceof ApiError) || reason.status === 409 || reason.status >= 500)) { onWritten(false); setWrites(count => count + 1); }
@@ -218,7 +247,7 @@ function useWriter({ onExpired, onLedger, onWritten }: { onExpired: () => void; 
       running.current = false;
       if (mounted.current) setBusy(false);
     }
-  }, [onExpired, onLedger, onWritten, flash]);
+  }, [generation, onExpired, onLedger, onWritten, flash]);
   /**
    * The workbench's refresh(): one sync of every connection, prices and the rate, taking the writer's turn so no form
    * writes meanwhile. An automatic one skips while a write runs and is dropped when the page is hidden; its 409 (the
@@ -232,6 +261,8 @@ function useWriter({ onExpired, onLedger, onWritten }: { onExpired: () => void; 
     try {
       const result = await api<unknown>(SYNC_PATH, { body: {}, timeoutMs: SYNC_TIMEOUT_MS, signal: request.signal });
       if (!mounted.current || request.signal.aborted) return;
+      if (generation !== active.current) return;
+      if (!generation) { onWritten(false); return; }
       const committed = isLedgerView(result);
       if (committed) onLedger(result);
       setSyncError(''); onWritten(committed); setWrites(count => count + 1);
@@ -239,6 +270,8 @@ function useWriter({ onExpired, onLedger, onWritten }: { onExpired: () => void; 
     } catch (reason) {
       if (!mounted.current || request.signal.aborted) return;
       if (reason instanceof ApiError && reason.status === 401) { onExpired(); return; }
+      if (generation !== active.current) return;
+      if (!generation) { onWritten(false); return; }
       if (manual || !(reason instanceof ApiError && reason.status === 409)) setSyncError(reason instanceof Error ? reason.message : '更新失败');
       onWritten(false);
     } finally {
@@ -246,9 +279,10 @@ function useWriter({ onExpired, onLedger, onWritten }: { onExpired: () => void; 
       running.current = false;
       if (mounted.current) { setBusy(false); setSyncing(false); }
     }
-  }, [onExpired, onLedger, onWritten, flash]);
+  }, [generation, onExpired, onLedger, onWritten, flash]);
   const stopSync = useCallback(() => syncRequest.current?.abort(), []);
-  return useMemo(() => ({ busy, errorOf, writes, saved, clear, run, syncing, syncError, sync, stopSync }), [busy, errorOf, writes, saved, clear, run, syncing, syncError, sync, stopSync]);
+  const conflict = errorOf('');
+  return useMemo(() => ({ generation, conflict, busy, errorOf, writes, saved, clear, run, syncing, syncError, sync, stopSync }), [generation, conflict, busy, errorOf, writes, saved, clear, run, syncing, syncError, sync, stopSync]);
 }
 
 /** The workbench's 编辑 dialog as a panel: quantity, price (fixed for market rows) and the value it gives. */
@@ -369,7 +403,7 @@ function AssetTable({ assets, current, now, data, busy = false, onEdit }: { asse
   return <div data-slot="table-container"><table data-slot="table">
     <thead data-slot="table-header"><tr data-slot="table-row"><th data-slot="table-head">项目 / 资产</th><th data-slot="table-head">类型</th><th data-slot="table-head" className="numeric">数量</th><th data-slot="table-head" className="numeric">单价 / USD</th><th data-slot="table-head" className="numeric">估值 / USD</th>{current ? <><th data-slot="table-head">数据来源 / 更新时间</th><th data-slot="table-head" className="numeric">操作</th></> : null}</tr></thead>
     <tbody data-slot="table-body">{assets.map(a => {
-      const label = badge(a, now), stale = current && staleRow(a, label), open = detail === a.id && !!a.details;
+      const label = current ? badge(a, now) : '', stale = current && staleRow(a, label), open = detail === a.id && !!a.details;
       const original = data?.ledger.assets.find(row => row.id === a.id);
       return <Fragment key={a.id}>
         <tr data-slot="table-row" className={stale ? 'stale-row' : undefined}>
@@ -408,24 +442,38 @@ function AccountDetail({ asset }: { asset: Asset }) {
   </section>;
 }
 
-function History({ history, error }: { history: AssetHistoryView | null; error: string | null }) {
+const History = memo(function History({ history, error, onMismatch }: { history: AssetHistoryView | null; error: string | null; onMismatch: () => void }) {
   const [period, setPeriod] = useState<HistoryRow | null>(null);
-  const [rows, setRows] = useState<{ id: string; rows: Asset[] } | { id: string; error: string } | null>(null);
+  const [loaded, setLoaded] = useState<{ rows: Asset[] } | { error: string } | null>(null);
+  const [changed, setChanged] = useState(false);
   const request = useRef<AbortController | null>(null);
-  useEffect(() => () => request.current?.abort(), []);
+  useLayoutEffect(() => () => request.current?.abort(), []);
+  const close = () => { request.current?.abort(); setPeriod(null); setLoaded(null); };
   const open = (p: HistoryRow) => {
+    const generation = history?.generation;
+    if (!generation) return;
     request.current?.abort();
     const controller = new AbortController(); request.current = controller;
-    setPeriod(p); setRows(null);
-    api<AssetPeriodView>('/api/asset/period?id=' + encodeURIComponent(p.id), { signal: controller.signal, timeoutMs: ASSET_READ_TIMEOUT_MS })
-      .then(data => { if (!controller.signal.aborted) setRows({ id: p.id, rows: data.rows }); })
-      .catch((reason: unknown) => { if (!controller.signal.aborted) setRows({ id: p.id, error: reason instanceof Error ? reason.message : '无法读取历史明细' }); });
+    setPeriod(p); setLoaded(null); setChanged(false);
+    const mismatch = () => { close(); setChanged(true); onMismatch(); };
+    const query = new URLSearchParams({ id: p.id, generation });
+    api<AssetPeriodView>('/api/asset/period?' + query, { signal: controller.signal, timeoutMs: ASSET_READ_TIMEOUT_MS })
+      .then(data => {
+        if (controller.signal.aborted) return;
+        const detail = periodDetail(generation, p.id, data);
+        if (detail === 'changed') { mismatch(); return; }
+        setLoaded(detail === 'unimported' ? { error: '尚未导入资产账本' } : { rows: detail });
+      })
+      .catch((reason: unknown) => {
+        if (controller.signal.aborted) return;
+        if (reason instanceof ApiError && reason.status === 409) { mismatch(); return; }
+        setLoaded({ error: reason instanceof Error ? reason.message : '无法读取历史明细' });
+      });
   };
-  const close = () => { request.current?.abort(); setPeriod(null); setRows(null); };
   if (!history) return error ? <StatePanel kind="error" title="读取历史记录失败" detail={error} /> : <StatePanel kind="loading" title="加载中…" />;
-  const loaded = rows && period && rows.id === period.id ? rows : null;
   return <>
     <div className="notice info">原表未来预填和导入前示例不计入曲线。同日多份记录在此保留；曲线优先采用日快照，其次采用最后一份原表记录。此处“原始表内总额”保留历史原值；总览表内总额与当前明细已加入新增出金。</div>
+    {changed ? <p className="notice" role="alert">账本已变更，正在重新读取历史记录。</p> : null}
     {period ? <section className="panel holdings period-detail" aria-label={period.date + ' 资产快照'}>
       <div className="holdings-heading"><h2>{period.date} 资产快照</h2><span className="help">{periodKind(period)} · 总额 $ {money(period.total)}{period.missingValues ? ' · 部分估值，仅含已知金额' : ''}</span>
         <button type="button" className="button" onClick={close}><X size={15} aria-hidden="true" />关闭</button></div>
@@ -451,7 +499,7 @@ function History({ history, error }: { history: AssetHistoryView | null; error: 
       <p className="panel-foot">日快照在编辑资产、汇率或出金时保存（导入前由工作台在刷新或编辑时保存）；页面关闭期间不补造记录。部分估值快照仅汇总已知金额。入金未剔除，资产变化不等于投资收益。交易所同步接入前，交易所行沿用导入时的估值。</p>
     </section>
   </>;
-}
+});
 
 type WithdrawalDraft = { id: string; editing: boolean; date: string; amount: string; note: string };
 

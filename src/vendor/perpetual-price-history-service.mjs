@@ -1,7 +1,7 @@
 // 来自 project-aggregation 工作台 modules/monitor/server/perpetual-price-history.mjs（提交 c84ba27）。
 import { encodeCandleBlocks } from '../candle-blocks-server.ts';
 import { createPerpetualPriceReader } from './perpetual-price-reader.mjs';
-import { perpetualPriceIdentity, validatePerpetualPriceHistory, PRICE_BLOCK_MS, PRICE_HOUR_MS as HOUR, PRICE_HISTORY_LOOKBACK_MS as LOOKBACK } from './perpetual-price-history.ts';
+import { confirmedListing, listingChanged, perpetualPriceIdentity, validatePerpetualPriceHistory, PRICE_BLOCK_MS, PRICE_HOUR_MS as HOUR, PRICE_HISTORY_LOOKBACK_MS as LOOKBACK } from './perpetual-price-history.ts';
 
 const keyOf = market => `${market.exchange}:${market.symbol}`;
 const hostOf = exchange => exchange === 'entropy' ? 'hyperliquid' : exchange;
@@ -20,10 +20,11 @@ function responseLeg(leg, known) {
 /** A successful page may have genuine no-trade hours. Rotate through missing intervals, one day per request. */
 function gapTask(entry, now) {
   const { points, from, to } = entry.value;
-  if (now < entry.gapAfter || points.length === (to - from) / HOUR) return null;
+  const listingHour = Math.floor((entry.value.listedAt ?? 0) / HOUR) * HOUR;
+  if (now < entry.gapAfter || points.length === (to - Math.max(from, listingHour)) / HOUR) return null;
   const present = new Set(points.map(point => point.time));
   function nextMissing(after) {
-    for (let time = Math.max(from, after) + HOUR; time <= to; time += HOUR) if (!present.has(time)) return time;
+    for (let time = Math.max(from, after, listingHour) + HOUR; time <= to; time += HOUR) if (!present.has(time)) return time;
     return null;
   }
   const first = nextMissing(entry.gapThrough) ?? nextMissing(from);
@@ -74,9 +75,24 @@ export function createPerpetualPriceHistoryService({ getSnapshot, getMarket, sto
     const removable = [...cache.values()].filter(entry => !entry.controller && !entry.dirty && !protectedKeys.has(entry.key)).sort((a, b) => a.lastAccessAt - b.lastAccessAt);
     while (cache.size >= cacheLimit && removable.length) cache.delete(removable.shift().key);
   }
+  // Keep the confirmed generation on the value, independent of the mutable
+  // directory. A reset must reach disk even if the new network read fails.
+  function bindListing(entry, market) {
+    const now = clock(), listedAt = confirmedListing(market.listedAt, now);
+    if (listedAt === null || listedAt === entry.value.listedAt) return true;
+    const changed = listingChanged(entry.value.listedAt, listedAt);
+    if (changed) {
+      entry.controller?.abort();
+      Object.assign(entry, freshEntry(market, now), { activeUntil: 0 });
+    }
+    entry.value = { ...entry.value, listedAt, points: entry.value.points.filter(point => point.time > listedAt) };
+    entry.dirty = true;
+    persist(entry);
+    return !changed;
+  }
   function currentMarket(entry) {
     const market = getMarket?.(entry.market.exchange, entry.market.symbol);
-    return market && keyOf(market) === entry.key && market.comparable !== false && perpetualPriceIdentity(market) === entry.identity ? market : null;
+    return market && keyOf(market) === entry.key && market.comparable !== false && perpetualPriceIdentity(market) === entry.identity && bindListing(entry, market);
   }
   function taskFor(entry, now) {
     const to = Math.floor(now / HOUR) * HOUR, from = to - LOOKBACK, value = entry.value;
@@ -103,7 +119,8 @@ export function createPerpetualPriceHistoryService({ getSnapshot, getMarket, sto
     // duplicates within one response still reject the entire batch atomically.
     for (const [time, close] of verified) combined.set(time, close);
     const complete = to - keptFrom === LOOKBACK;
-    const points = task.gapDelay && !verified.size ? entry.value.points : [...combined].filter(([time]) => time > keptFrom && time <= to).sort(([a], [b]) => a - b).map(([time, close]) => ({ time, close }));
+    const lowerBound = Math.max(keptFrom, entry.value.listedAt ?? 0);
+    const points = task.gapDelay && !verified.size ? entry.value.points : [...combined].filter(([time]) => time > lowerBound && time <= to).sort(([a], [b]) => a - b).map(([time, close]) => ({ time, close }));
     const value = { ...entry.value, status: complete ? 'ready' : 'pending', fetchedAt: task.gapDelay ? entry.value.fetchedAt : now, from: keptFrom, to, points, error: '', backfillComplete: complete };
     if (!validatePerpetualPriceHistory(reportOf({ [entry.key]: value }, now), now)) throw Error('成交价历史验证失败');
     if (task.gapDelay) { entry.gapAfter = now + task.gapDelay; entry.gapThrough = task.to; }
@@ -114,12 +131,7 @@ export function createPerpetualPriceHistoryService({ getSnapshot, getMarket, sto
     const launched = [], candidates = [], now = clock();
     for (const entry of cache.values()) {
       persist(entry);
-      if (entry.controller || now < entry.nextAt || now > entry.activeUntil) continue;
-      if (!currentMarket(entry)) {
-        // Identity changes invalidate both old values and outstanding work;
-        // only a new authorized read may register the new identity.
-        cache.delete(entry.key); continue;
-      }
+      if (!currentMarket(entry) || entry.controller || now < entry.nextAt || now > entry.activeUntil) continue;
       const task = taskFor(entry, now);
       if (task) candidates.push({ entry, task });
     }
@@ -177,7 +189,9 @@ export function createPerpetualPriceHistoryService({ getSnapshot, getMarket, sto
           catch { storageError = '成交价缓存读取失败，重新读取公开历史。'; }
           entry ??= freshEntry(market, now); cache.set(key, entry);
         }
-        entry.lastAccessAt = now; entry.activeUntil = now + activeLeaseMs; entry.market = market;
+        bindListing(entry, market);
+        entry.lastAccessAt = now; entry.activeUntil = now + activeLeaseMs;
+        entry.market = { ...market, listedAt: entry.value.listedAt };
         legs[key] = responseLeg(entry.value, known);
       }
       if (running) queueMicrotask(() => { void collect(); });

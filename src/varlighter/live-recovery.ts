@@ -4,6 +4,29 @@ import { ORDER_EXPIRY_MS, type OrderOutcome, type ResolveOutcome, type VenueOrde
 
 export const stepOf = (leg: LegInfo): number => 10 ** -(leg.market.sizeDecimals ?? 0);
 
+export const freshAccountAt = (at: number, time: number, maxAgeMs: number): boolean =>
+  Number.isFinite(at) && at <= time && time - at <= maxAgeMs;
+
+export type PositionMismatch = { key: string; at: number; text: string };
+
+/** 每轮完整对账替换异常集合。只有同账户同合约再次读到更新的异常快照才确认。 */
+export class PositionMismatchTracker {
+  private previous = new Map<string, number>();
+
+  reset(): void { this.previous.clear(); }
+
+  confirm(problems: readonly PositionMismatch[]): string[] {
+    const next = new Map<string, number>(), confirmed: string[] = [];
+    for (const { key, at, text } of problems) {
+      const prior = this.previous.get(key);
+      if (prior !== undefined && at > prior) confirmed.push(text);
+      next.set(key, Math.max(at, prior ?? -Infinity));
+    }
+    this.previous = next;
+    return confirmed;
+  }
+}
+
 export function pendingVenueOrder(pending: PendingOrder, info: LegInfo): VenueOrder {
   return {
     market: info.market, side: pending.side, qty: pending.qty, limit: pending.limit,

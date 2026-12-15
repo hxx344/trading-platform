@@ -2,12 +2,13 @@
 // Changes:
 // - the database type is QueryDatabase (query.ts) instead of the workbench openDatabase wrapper;
 // - no owner: this service has one user, so the owner parameter and the `owner = ?` conditions are gone.
+// - compute cash flow evidence once per report.
 import type { QueryDatabase } from './query.ts';
 import type { Asset, QuoteEvidence, Withdrawal } from './types.ts';
 import { assetMeasures, compareEmbeddedWithdrawals, embeddedWithdrawals } from './withdrawals.ts';
 import { analyzePositions, positionsOf, quoteOf, type PositionAnalysis, type PositionsCapture } from './daily-positions.ts';
 import { knownAssetValue, knownWorkbookValue, sumKnownValues } from './asset-values.ts';
-import { CASH_FLOW_KEY, intervalCashFlows, readCashFlowAudit, type CashFlowRecord } from './cash-flows.ts';
+import { CASH_FLOW_KEY, cashFlowsByInterval, readCashFlowAudit, type CashFlowRecord } from './cash-flows.ts';
 
 /** Day-over-day changes of the adjusted asset measure, attributed to ledger rows. */
 export const DAILY_CHANGE_DAYS = 90;
@@ -27,7 +28,7 @@ export type DailyChange = {
   sources: SourceChange[]; partial: boolean;
   /** Null before holdings were recorded with snapshots. */
   positions: PositionAnalysis | null;
-  attribution: { cashFlows: ReturnType<typeof intervalCashFlows>; knownPositionChange: number | null; unexplained: number; note: string };
+  attribution: { cashFlows: ReturnType<typeof cashFlowsByInterval>[number]; knownPositionChange: number | null; unexplained: number; note: string };
 };
 export type DailyChangeReport = { today: string; windowStart: string; days: DailyChange[] };
 
@@ -41,14 +42,17 @@ const cents = (value: number) => Math.abs(value) < CENT ? 0 : value;
 export const shiftDay = (date: string, days: number) => new Date(Date.parse(date + 'T00:00:00Z') + days * DAY_MS).toISOString().slice(0, 10);
 
 /** Same day selection as assetTrend(): last original column, overridden by a saved daily snapshot. */
-function observedDays(snapshots: readonly ChangeSnapshot[], today: string) {
+function observedDays(snapshots: readonly ChangeSnapshot[], today: string, windowStart: string) {
   const days = new Map<string, ChangeSnapshot>();
   for (const snapshot of snapshots) {
     if (snapshot.future || snapshot.archived || !validDate(snapshot.date) || snapshot.date > today || !Number.isFinite(snapshot.total)) continue;
     const existing = days.get(snapshot.date);
     if (!existing?.id.startsWith('daily-') || snapshot.id.startsWith('daily-')) days.set(snapshot.date, snapshot);
   }
-  return [...days.values()].sort((a, b) => a.date.localeCompare(b.date));
+  const sorted = [...days.values()].sort((a, b) => a.date.localeCompare(b.date));
+  const first = sorted.findIndex(day => day.date >= windowStart);
+  // Retain the preceding observation as the base of the first interval.
+  return first < 0 ? [] : sorted.slice(Math.max(0, first - 1));
 }
 
 function measures(snapshot: ChangeSnapshot, withdrawals: Pick<Withdrawal, 'date' | 'amount'>[], baselineDate: string) {
@@ -93,18 +97,18 @@ function sourceChanges(previous: ChangeRow[], current: ChangeRow[]): SourceChang
 /** Latest day first. Each change compares two observed days and never interpolates missing dates. */
 export function calculateDailyChanges(input: { snapshots: readonly ChangeSnapshot[]; withdrawals: Pick<Withdrawal, 'date' | 'amount'>[]; cashFlows?: readonly CashFlowRecord[]; baselineDate: string; today: string; days?: number }): DailyChangeReport {
   const windowStart = shiftDay(input.today, -((input.days ?? DAILY_CHANGE_DAYS) - 1));
-  const days = observedDays(input.snapshots, input.today);
+  const days = observedDays(input.snapshots, input.today, windowStart);
+  const intervals = cashFlowsByInterval(input.cashFlows ?? [], days.map(day => day.date));
   const result: DailyChange[] = [];
   for (let index = 1; index < days.length; index++) {
     const previous = days[index - 1], current = days[index];
-    if (current.date < windowStart) continue;
     const before = measures(previous, input.withdrawals, input.baselineDate), after = measures(current, input.withdrawals, input.baselineDate);
     const sources = sourceChanges(previous.rows, current.rows);
     const heldChange = after.held - before.held;
     const embedded = compareEmbeddedWithdrawals(previous.rows, current.rows);
     const withdrawnChange = cents(embedded.change + after.recorded - before.recorded);
     const positions = analyzePositions({ previous: previous.positions, current: current.positions, rows: current.rows });
-    const cashFlows = intervalCashFlows(input.cashFlows ?? [], previous.date, current.date);
+    const cashFlows = intervals[index - 1];
     const knownGroups = positions?.groups.filter(group => group.change !== null) ?? [];
     const knownPositionChange = knownGroups.length ? knownGroups.reduce((sum, group) => sum + group.change!, 0) : null;
     result.push({

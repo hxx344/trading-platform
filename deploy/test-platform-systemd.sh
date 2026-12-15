@@ -30,6 +30,8 @@ dex=trading-platform-dex
 dex_socket=/run/trading-platform-dex/dex.sock
 dex_state=/var/lib/trading-platform-dex
 dex_conf=/etc/trading-platform-dex
+prototype=/run/systemd/system/xyz-io-ladder.service
+[[ ! -e "$prototype" && ! -L "$prototype" ]] || { echo "Fixture target already exists: $prototype" >&2; exit 1; }
 units=("$service-crowdsec.service" "$service-crowdsec.timer" "$service.service" "$control.service" "$market.service" "$dex.service" "$service-import.path" "$service-import.service" "$service-update.path" "$service-update.service" "xyz-io-ladder.service")
 for path in /var/lib/crowdsec /run/trading-platform-crowdsec "$app" "$conf" "$data" "$handoff" "$updates" /run/trading-platform /run/trading-platform-market /run/trading-platform-dex "$market_state" "$dex_state" "$dex_conf" "$unitdir/$service.service.d" "$unitdir/$service-update.service.d" "$unitdir/$market.service.d" "$unitdir/$dex.service.d" "${units[@]/#/$unitdir/}"; do
   [[ ! -e "$path" && ! -L "$path" ]] || { echo "Fixture target already exists: $path" >&2; exit 1; }
@@ -38,9 +40,26 @@ for account in "$service" "$control" "$service-ipc" "$market" "$market-ipc" "$de
   if getent passwd "$account" >/dev/null || getent group "$account" >/dev/null; then echo 'Fixture account already exists' >&2; exit 1; fi
 done
 fixture=$(mktemp -d /var/lib/trading-platform-ci-XXXXXXXX)
+if [[ $scenario == execution ]]; then
+  # A completely non-default deployment. The root update service does not inherit this shell's TP_* overrides.
+  site=$(mktemp -d /var/lib/tp-custom-XXXXXXXX)
+  chmod 755 "$site"
+  app=$site/app conf=$site/conf data=$site/data dex_conf=$site/dex-config handoff=$site/import updates=$site/update
+  export TP_APP_DIR="$app" TP_CONF_DIR="$conf" TP_DATA_DIR="$data" TP_DEX_CONF_DIR="$dex_conf" TP_IMPORT_DIR="$handoff" TP_UPDATE_DIR="$updates"
+fi
+restore_opt() {
+  if [[ -f "$fixture/opt-mode" ]]; then
+    local uid mode
+    read -r uid mode <"$fixture/opt-mode"
+    chown "$uid" /opt
+    chmod "$mode" /opt
+    rm "$fixture/opt-mode"
+  fi
+}
 cleanup() {
   result=$?
   trap - EXIT
+  restore_opt
   if ((result)); then
     [[ ! -f "$fixture/out" ]] || tail -n 20 "$fixture/out"
     systemctl show "$service-update.path" "$service-update.service" "$service-import.path" "$service-import.service" \
@@ -77,7 +96,7 @@ for (const [dir, files] of [[process.argv[2], ['update-request.json', 'update-re
 }
 JS
   fi
-  for masked_unit in "$dex.service" "$service-crowdsec.timer" "$service-update.path"; do
+  for masked_unit in "$dex.service" "$service-crowdsec.timer" "$service-update.path" xyz-io-ladder.service; do
     systemctl unmask "$masked_unit" >/dev/null 2>&1 || true
   done
   systemctl disable --now "$service-update.path" "$service-import.path" "$control" "$market" "$dex" "$service" "xyz-io-ladder.service" >/dev/null 2>&1 || true
@@ -86,11 +105,12 @@ JS
     systemctl stop "$service-crowdsec.service" || true
   fi
   if [[ -f "$fixture/created-crowdsec" ]]; then rm -rf /var/lib/crowdsec /run/trading-platform-crowdsec; fi
-  rm -f "${units[@]/#/$unitdir/}"
+  rm -f "${units[@]/#/$unitdir/}" "$prototype"
   systemctl daemon-reload || true
   for account in "$extra_user" "$dex" "$market" "$control" "$service"; do userdel "$account" >/dev/null 2>&1 || true; done
   for group in "$service" "$control" "$service-ipc" "$market" "$market-ipc" "$dex" "$dex-ipc"; do groupdel "$group" >/dev/null 2>&1 || true; done
   rm -rf "$app" "$conf" "$data" "$handoff" "$updates" "$unitdir/$service.service.d" "$unitdir/$service-update.service.d" "$unitdir/$market.service.d" "$unitdir/$dex.service.d" "$market_state" "$dex_state" "$dex_conf" "$fixture"
+  if [[ $scenario == execution ]]; then rmdir "$site" || true; fi
   exit "$result"
 }
 trap cleanup EXIT
@@ -195,6 +215,62 @@ build() {
   bash "$source/deploy/package.sh" "$fixture/release-$1" >/dev/null
 }
 install_release() { bash "$root/deploy/install.sh" --package "$fixture/release-$1" >"$fixture/out" 2>&1; }
+# Leave the update path, helper, checksum verification, child environment and activation intact. Substitute only
+# the transport, using a root-private offline release and, for the failing candidate, the usual CI probe wrapper.
+page_install() {
+  local version=$1 script=$2 phase=$3 request_id assets="$fixture/page-assets" result="$updates/update-result.json"
+  mkdir -p "$assets" "$unitdir/$service-update.service.d"
+  cp "$fixture/release-$version/trading-platform.tar.gz" "$assets/"
+  cp "$script" "$assets/install.sh"
+  (cd "$assets" && sha256sum trading-platform.tar.gz install.sh >SHA256SUMS)
+  cat >"$assets/curl" <<'SH'
+#!/bin/bash
+set -eu
+for arg in "$@"; do
+  case "$arg" in */download/*/SHA256SUMS|*/download/*/install.sh|*/download/*/trading-platform.tar.gz)
+    cp -- "${0%/*}/${arg##*/}" "${!#}"; exit ;;
+  esac
+done
+exit 1
+SH
+  chmod 700 "$assets/curl"
+  printf '[Service]\nEnvironment="PATH=%s:%s"\n' "$assets" "$PATH" >"$unitdir/$service-update.service.d/ci-offline.conf"
+  systemctl daemon-reload
+  request_id=$(runuser -u "$control" -- node -e '
+    const fs=require("fs"), p=process.argv[1], id=require("crypto").randomUUID();
+    fs.writeFileSync(p+".next",JSON.stringify({id,version:process.argv[2],at:Date.now()}),{flag:"wx",mode:0o600});
+    fs.renameSync(p+".next",p); console.log(id)' "$updates/update-request.json" "v99.1.$version")
+  for _ in {1..1200}; do
+    if [[ -f "$result" ]] && grep -Fq "$request_id" "$result" && grep -Eq '"phase":"(done|failed)"' "$result" &&
+       [[ $(systemctl show -p ActiveState --value "$service-update.service") == inactive ]]; then break; fi
+    sleep 0.1
+  done
+  [[ $(systemctl show -p ActiveState --value "$service-update.service") == inactive ]]
+  [[ $(stat -c %U "$result") == "$control" && ! -e "$updates/update-request.json" ]]
+  node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1]));
+    if (r.id!==process.argv[2] || r.phase!==process.argv[3] || r.installed!=="v99.1.8") throw Error("Unexpected page update result");
+    console.log(r.message)' "$result" "$request_id" "$phase" >"$fixture/out"
+  rm "$unitdir/$service-update.service.d/ci-offline.conf"
+  systemctl daemon-reload
+  grep -Fq -- "--config $conf/config.json --data-dir $data --import-dir $handoff " "$unitdir/$service.service"
+  grep -Fq -- "--import-dir $updates" "$unitdir/$control.service"
+  grep -Fq -- "--keys-file $dex_conf/keys.env" "$unitdir/$dex.service"
+  grep -Fxq "PathExists=$handoff/request.json" "$unitdir/$service-import.path"
+  grep -Fq -- "--workbench-env $TP_WORKBENCH_ENV --unit" "$unitdir/$service-import.service"
+  grep -Fxq "PathExists=$updates/update-request.json" "$unitdir/$service-update.path"
+  [[ ! -e /var/lib/trading-platform && ! -e /var/lib/trading-platform-update && ! -e /etc/trading-platform ]]
+  # Inspect the live executor's open inode as well as its data, rather than trusting command-line strings alone.
+  local fd opened=0
+  for fd in /proc/"$(pid "$service")"/fd/*; do
+    if [[ "$fd" -ef "$data/executor-live.sqlite" ]]; then opened=1; break; fi
+  done
+  [[ $opened == 1 && $(stat -c '%d:%i' "$data/executor-live.sqlite") == "$original_database" ]]
+  runuser -u "$service" -- node -e '
+    const db = new (require("node:sqlite").DatabaseSync)(process.argv[1], {readOnly:true});
+    const tasks=db.prepare("SELECT id,status FROM ci_pending").all();
+    if(tasks.length!==1 || tasks[0].id!=="custom-site" || tasks[0].status!=="pending") throw Error("Lost pending task");
+    db.close();' "$data/executor-live.sqlite"
+}
 # Only intentionally crashing candidates get a short negative probe. The real services, probe bodies,
 # stable-PID checks and rollback all run unchanged. Match the package actually passed to the selected probe.
 expect_unhealthy_release() {
@@ -224,7 +300,9 @@ PROBE
     sed "s/^$check() {$/ci_original_health() {/" "$root/deploy/install.sh"
   } >"$installer"
   since=$(date +%s)
-  if bash "$installer" --package "$fixture/release-$version" "$@" >"$fixture/out" 2>&1; then echo "Broken $component accepted" >&2; return 1; fi
+  if [[ $scenario == execution && $component == executor ]]; then
+    page_install "$version" "$installer" failed
+  elif bash "$installer" --package "$fixture/release-$version" "$@" >"$fixture/out" 2>&1; then echo "Broken $component accepted" >&2; return 1; fi
   # A short timeout alone is not proof of the intended fault. Require the candidate's own exception and both
   # results from the original probe: the bad generation timed out, and the previous one passed with the full budget.
   journalctl -q -u "$unit" --since "@$since" --grep "Error: $exception" -n 1 --no-pager -o cat | grep -Fq "Error: $exception"
@@ -638,25 +716,50 @@ printf '\n\n\n' | bash "$root/deploy/install.sh" --set-dex-keys --dex-keys-stdin
 dex_probe "$app/dex"
 
 echo 'External prototype xyz-io-ladder.service takeover keeps DEX unit loaded & stopped without executor alerts'
-cat >"$unitdir/xyz-io-ladder.service" <<'UNIT'
+# A unit in /run can be masked in /etc without unlinking its source. Hold start in ExecStartPre to exercise
+# ActiveState=activating before there is a MainPID. No private keys or external connections are involved.
+cat >"$prototype" <<'UNIT'
 [Unit]
 Description=CI Mock External Live Prototype
 [Service]
 Type=simple
-ExecStart=/bin/sleep 60
+ExecStartPre=/bin/sh -c 'until test -f /opt/trading-platform/.ci-xyz-ready; do sleep 0.1; done'
+ExecStart=/bin/sleep infinity
 [Install]
 WantedBy=multi-user.target
 UNIT
+dex_mark=$(stat -c '%d:%i' "$app/.dex-db")
+assert_standby() {
+  [[ $(cat "$app/.deployment/dex-mode") == external && $(cat "$app/.dex-db") == dex &&
+     $(stat -c '%d:%i' "$app/.dex-db") == "$dex_mark" ]]
+  [[ $(systemctl show -p LoadState --value "$dex") == loaded && $(systemctl show -p UnitFileState --value "$dex") == disabled ]]
+  [[ $(systemctl show -p ActiveState --value "$dex") == inactive && $(systemctl show -p MainPID --value "$dex") == 0 ]]
+  [[ -f "$unitdir/$dex.service" && ! -L "$unitdir/$dex.service" ]]
+  grep -Fxq 'Environment=TP_DEX_EXTERNAL=1' "$unitdir/$service.service"
+  grep -zFxq 'TP_DEX_EXTERNAL=1' "/proc/$(pid "$service")/environ"
+  if grep -q -- '--dex-socket' "$unitdir/$service.service"; then echo 'Executor unit still contains --dex-socket' >&2; exit 1; fi
+}
 systemctl daemon-reload
+systemctl enable xyz-io-ladder.service
+[[ $(systemctl show -p ActiveState --value xyz-io-ladder.service) == inactive ]]
+systemctl is-enabled --quiet xyz-io-ladder.service
+install_release 1
+assert_standby
+systemctl disable xyz-io-ladder.service
+systemctl start --no-block xyz-io-ladder.service
+for _ in {1..50}; do
+  [[ $(systemctl show -p ActiveState --value xyz-io-ladder.service) == activating ]] && break
+  sleep 0.1
+done
+[[ $(systemctl show -p ActiveState --value xyz-io-ladder.service) == activating && $(systemctl show -p MainPID --value xyz-io-ladder.service) == 0 ]]
+install_release 1
+assert_standby
+touch "$app/.ci-xyz-ready"
 systemctl start xyz-io-ladder.service
+prototype_pid=$(pid xyz-io-ladder.service)
 systemctl is-active --quiet xyz-io-ladder.service
-bash "$root/deploy/install.sh" --package "$fixture/release-1" >"$fixture/out" 2>&1
-[[ $(systemctl show -p LoadState --value "$dex") == loaded ]]
-[[ $(systemctl show -p ActiveState --value "$dex") == inactive && $(systemctl show -p MainPID --value "$dex") == 0 ]]
-if systemctl is-enabled --quiet "$dex"; then echo 'DEX unit should not be enabled in external takeover' >&2; exit 1; fi
-[[ -f "$unitdir/$dex.service" && ! -L "$unitdir/$dex.service" ]]
-grep -Fxq 'Environment=TP_DEX_EXTERNAL=1' "$unitdir/$service.service"
-if grep -q -- '--dex-socket' "$unitdir/$service.service"; then echo 'Executor unit still contains --dex-socket' >&2; exit 1; fi
+install_release 1
+assert_standby
 login
 [[ $(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' --max-time 3 "$(url /api/ready)") == 200 ]]
 status_body=$(curl --noproxy '*' -fsS --max-time 3 -b "$fixture/cookie" "$(url /api/status)")
@@ -667,6 +770,53 @@ node -e '
   if ((status.dependencies.incidents ?? []).some(i => i.key === "dex")) process.exit(1);
   if (host.connections.some(c => c.id === "dex")) process.exit(1);
 ' "$status_body" "$host_body"
+
+echo 'Masking the running prototype without --now must not start a second DEX writer'
+systemctl mask xyz-io-ladder.service
+[[ $(systemctl show -p LoadState --value xyz-io-ladder.service) == masked &&
+   $(systemctl show -p ActiveState --value xyz-io-ladder.service) == active && -d /proc/$prototype_pid ]]
+# Observe even a transient enable, restart, health probe or database transfer, without logging installer arguments.
+cat >"$fixture/observe-standby" <<'SH'
+set -T
+trap 'case ${FUNCNAME[0]:-} in probe_dex|healthy_dex|copy_dex_db|restart_checked_dex) echo "${FUNCNAME[0]}" >>"$CI_DEX_TRACE" ;; esac' DEBUG
+SH
+mkdir "$fixture/observe-bin"
+cat >"$fixture/observe-bin/systemctl" <<'SH'
+#!/bin/bash
+case "$1" in
+  start|restart|enable) if [[ ${!#} == trading-platform-dex || ${!#} == trading-platform-dex.service ]]; then echo "$1" >>"$CI_DEX_TRACE"; fi ;;
+  show)
+    if [[ " $* " == *" xyz-io-ladder.service "* ]]; then
+      case ${CI_UNKNOWN_XYZ:-0} in
+        1) exit 1 ;;
+        late)
+          if [[ -f "$CI_DEX_TRACE.first" ]]; then echo failed >>"$CI_DEX_TRACE.first"; exit 1; fi
+          echo queried >"$CI_DEX_TRACE.first" ;;
+      esac
+    fi ;;
+esac
+exec /usr/bin/systemctl "$@"
+SH
+chmod 700 "$fixture/observe-bin/systemctl"
+standby_install() {
+  PATH="$fixture/observe-bin:$PATH" BASH_ENV="$fixture/observe-standby" CI_DEX_TRACE="$fixture/dex-activations" install_release "${1:-1}"
+}
+standby_install
+assert_standby
+if CI_UNKNOWN_XYZ=1 standby_install; then echo 'Accepted unknown prototype state' >&2; exit 1; fi
+grep -Fq '无法确认 xyz-io-ladder.service' "$fixture/out"
+assert_standby
+[[ ! -e "$fixture/dex-activations" && -d /proc/$prototype_pid && $(systemctl show -p ActiveState --value xyz-io-ladder.service) == active ]]
+
+# Reintroduce the old LoadState guard in a test copy. Stop before activation and require the exact wrong decision.
+# shellcheck disable=SC2016
+sed -e '/^xyz_ladder_taking_over() {/a\  [[ $(systemctl show -p LoadState --value "$XYZ_LADDER_SERVICE") == loaded ]] || return 1' \
+    -e '/^  dex_mode=$(resolve_dex_mode /a\  echo "CI masked prototype selected $dex_mode" >&2; return 1' \
+    "$root/deploy/install.sh" >"$fixture/old-load-guard.sh"
+[[ $(grep -Fc 'CI masked prototype selected' "$fixture/old-load-guard.sh") == 1 ]]
+if bash "$fixture/old-load-guard.sh" --package "$fixture/release-1" >"$fixture/out" 2>&1; then exit 1; fi
+grep -Fx 'CI masked prototype selected on' "$fixture/out"
+assert_standby
 
 echo 'Masking DEX unit preserves /dev/null symlink across upgrades and warns compatibly'
 rm -f "$unitdir/$dex.service"
@@ -679,12 +829,51 @@ grep -q '如需兼容旧版原型可先 systemctl unmask' "$fixture/out"
 
 systemctl unmask "$dex"
 systemctl stop xyz-io-ladder.service
-rm -f "$unitdir/xyz-io-ladder.service"
+[[ $(systemctl show -p LoadState --value xyz-io-ladder.service) == masked &&
+   $(systemctl show -p ActiveState --value xyz-io-ladder.service) == inactive && $(systemctl show -p MainPID --value xyz-io-ladder.service) == 0 ]]
+install_release 1
+[[ $(cat "$app/.deployment/dex-mode") == on ]]
+systemctl is-active --quiet "$dex"
+systemctl is-enabled --quiet "$dex"
+systemctl unmask xyz-io-ladder.service
+rm -f "$prototype" "$app/.ci-xyz-ready"
 systemctl daemon-reload
-bash "$root/deploy/install.sh" --package "$fixture/release-1" >"$fixture/out" 2>&1
+
+echo 'A persistent prototype query failure after executor activation must allow a standby rollback'
+original_release=$(readlink "$app/current")
+original_executor=$(readlink "$app/executor")
+cp "$source/src/service/main.ts" "$fixture/before-late-failure"
+printf '\n// changed executor for the late failure test\n' >>"$source/src/service/main.ts"
+build 95
+mv "$fixture/before-late-failure" "$source/src/service/main.ts"
+if CI_UNKNOWN_XYZ=late standby_install 95; then echo 'Accepted late loss of prototype state' >&2; exit 1; fi
+[[ $(grep -Fxc failed "$fixture/dex-activations.first") == 2 && ! -e "$fixture/dex-activations" ]]
+grep -Fq '已回退到 v99.1.1，平台 DEX 保持待机' "$fixture/out"
+[[ $(readlink "$app/current") == "$original_release" && $(cat "$app/.deployment/current") == "$original_release" &&
+   $(readlink "/proc/$(pid "$service")/cwd") == "$original_executor" ]]
+assert_standby
+login
+assert_page v99.1.1
+
+echo 'Explicit external and disabled configurations still take effect without the prototype'
+runuser -u "$service" -- cat "$conf/config.json" >"$fixture/initial-dex-config"
+for setting in '"external"' false; do
+  runuser -u "$service" -- node -e '
+    const fs = require("fs"), file = process.argv[1], config = JSON.parse(fs.readFileSync(file, "utf8"));
+    config.varLighter = JSON.parse(process.argv[2]); fs.writeFileSync(file, JSON.stringify(config));
+  ' "$conf/config.json" "$setting"
+  install_release 1
+  if [[ $setting == false ]]; then
+    [[ $(cat "$app/.deployment/dex-mode") == off && ! -e "$unitdir/$dex.service" && $(cat "$app/.dex-db") == executor ]]
+    if grep -Eq 'TP_DEX_EXTERNAL|--dex-socket' "$unitdir/$service.service"; then exit 1; fi
+  else assert_standby; fi
+done
+runuser -u "$service" -- tee "$conf/config.json" <"$fixture/initial-dex-config" >/dev/null
+install_release 1
 systemctl is-active --quiet "$dex"
 systemctl is-enabled --quiet "$dex"
 dex_probe "$app/dex"
+executor_pid=$(pid "$service")
 fi
 
 if runs components; then
@@ -803,7 +992,15 @@ cp "$fixture/good-control" "$source/src/control/main.ts"
 echo 'An executor-only upgrade restarts one writer, keeps the control PID and preserves stored sessions'
 printf '\nif (import.meta.main && !process.argv.includes("--check-config")) console.info("模拟执行面升级");\n' >>"$source/src/service/main.ts"
 build 8
-install_release 8
+if [[ $scenario == execution ]]; then
+  original_database=$(stat -c '%d:%i' "$data/executor-live.sqlite")
+  # An inert task in the real state database must survive both the restart and the forced rollback.
+  runuser -u "$service" -- node -e '
+    const db = new (require("node:sqlite").DatabaseSync)(process.argv[1]);
+    db.exec("PRAGMA busy_timeout=5000; CREATE TABLE ci_pending(id TEXT PRIMARY KEY, status TEXT)");
+    db.prepare("INSERT INTO ci_pending VALUES (?, ?)").run("custom-site", "pending"); db.close();' "$data/executor-live.sqlite"
+  page_install 8 "$fixture/release-8/install.sh" 'done'
+else install_release 8; fi
 [[ $(pid "$service") != "$executor_pid" && $(pid "$control") == "$control_pid" ]]
 executor_pid=$(pid "$service")
 assert_page v99.1.8
@@ -886,6 +1083,16 @@ fi
 
 if runs topology; then
 echo 'The genuine v0.131.0 page helper cannot undo a CLI upgrade completed during its download'
+# The old helper supplies no TP_APP_DIR. Keep the actual default path and the installer's
+# parent checks. Some disposable runners grant the runner write access to /opt itself.
+[[ -d /opt && ! -L /opt ]]
+read -r opt_uid opt_mode < <(stat -c '%u %a' /opt)
+printf 'Legacy update parent /opt uid=%s mode=%s\n' "$opt_uid" "$opt_mode"
+if [[ $opt_uid != 0 ]] || (( (8#$opt_mode & 0022) != 0 )); then
+  printf '%s %s\n' "$opt_uid" "$opt_mode" >"$fixture/opt-mode"
+  chown 0 /opt
+  chmod go-w /opt
+fi
 legacy_update="$fixture/v0.131.0"
 download_release "$legacy_update"
 mkdir -p "$fixture/legacy-update-code" "$fixture/legacy-update-bin" "$unitdir/$service-update.service.d"
@@ -927,6 +1134,7 @@ for ((attempt=0; attempt<300; attempt++)); do
 done
 node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1])); if(r.phase!=="failed" || r.from!=="v99.1.8" || r.installed!=="v99.1.91" || !r.message.includes("须高于已装版本")) process.exit(1);' "$updates/update-result.json"
 assert_page v99.1.91
+restore_opt
 rm -- "$unitdir/$service-update.service.d/ci-legacy.conf"; rmdir "$unitdir/$service-update.service.d"; systemctl daemon-reload
 TP_CI_FIXTURE="$fixture" PATH="$fixture/legacy-update-bin:$PATH" bash "$root/deploy/install.sh" --version v99.1.8 >"$fixture/out" 2>&1
 assert_page v99.1.8

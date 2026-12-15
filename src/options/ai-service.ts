@@ -7,10 +7,9 @@ import { ContractError } from '../contracts.ts';
 import { cmp, decimal, isMultiple, sub } from '../decimal.ts';
 import { describe } from '../live/values.ts';
 import type { FlashView } from '../news/feed.ts';
-import type { AccountHealth, Position, summarizeGreeks } from './account.ts';
-type GreeksSummary = ReturnType<typeof summarizeGreeks>;
+import type { Position } from './account.ts';
 import type { OptionsClient } from './client.ts';
-import type { TrackedGroupView } from './engine.ts';
+import type { OptionsEngine, TrackedGroupView } from './engine.ts';
 import { QUOTE_STALE_MS, type ChainSnapshot, type OptionMarket, type OptionRow } from './market.ts';
 import {
   CUSTOM_MAX_EXPIRY_MS,
@@ -21,7 +20,6 @@ import {
   type CustomLegInput,
   type CustomRiskType,
   type Estimates,
-  type Side,
 } from './strategy.ts';
 import { buildAiPrompt, type BuildContextInput, type TrackedGroupContext } from './ai-context.ts';
 import { createAgyCliRunner, type AiRunner } from './ai-runner.ts';
@@ -60,20 +58,9 @@ const STATUS_LABELS: Record<AiProposalRecord['status'], string> = {
   expired: '已过期',
 };
 
-export interface OptionsAiStateReader {
-  stateView(): {
-    account: string;
-    busy: boolean;
-    rfqActive: boolean;
-    tracked: { groupId: string | null; mode: string | null; legs: { symbol: string; side: string; size: string }[] };
-    trackedGroups?: TrackedGroupView[];
-    positions: { rows: Position[]; at: number } | null;
-    greeks: GreeksSummary;
-    health: AccountHealth | null;
-    reconciliation: { pendingOrders: number };
-    settings: { maxRiskUsd: number; maxMarginUsd: number; legQty: string; orderTimeoutSeconds: number; feeRate: number; marginBufferPct: number; marginMode: Estimates['marginMode'] };
-  };
-}
+export type OptionsAiStateReader = Pick<OptionsEngine, 'aiStateView' | 'trackedGroupsView'>;
+type AiState = ReturnType<OptionsAiStateReader['aiStateView']>;
+const PROPOSAL_WINDOW = 20;
 
 export interface OptionsAiServiceOptions {
   store: OptionsAiStore;
@@ -134,36 +121,14 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
     return null;
   }
 
-  function readTrackedGroups(state: ReturnType<OptionsAiStateReader['stateView']>): TrackedGroupView[] {
-    if (Array.isArray(state.trackedGroups)) return state.trackedGroups;
-    if (state.tracked.groupId && state.tracked.legs.length) {
-      return [{
-        groupId: state.tracked.groupId,
-        mode: state.tracked.mode as TrackedGroupView['mode'],
-        acceptedAt: null,
-        aiProposalId: null,
-        riskType: null,
-        reservedMarginUsd: null,
-        reservedLossUsd: null,
-        legs: state.tracked.legs.map(leg => ({
-          symbol: leg.symbol,
-          side: leg.side as Side,
-          size: leg.size,
-          expiry: null,
-        })),
-      }];
-    }
-    return [];
-  }
-
   function lookupOriginProposal(proposalId: string | null): AiProposalRecord | null {
     if (!proposalId || !store.available) return null;
     try { return store.getProposal(proposalId); }
     catch { return null; }
   }
 
-  function buildTrackedGroupContexts(state: ReturnType<OptionsAiStateReader['stateView']>): TrackedGroupContext[] {
-    const groups = readTrackedGroups(state);
+  function buildTrackedGroupContexts(state: AiState): TrackedGroupContext[] {
+    const groups = state.trackedGroups;
     const posByLeg = new Map((state.positions?.rows ?? []).map(pos => [`${pos.symbol}|${pos.side}`, pos]));
     return groups.map(group => {
       const origin = lookupOriginProposal(group.aiProposalId);
@@ -224,12 +189,10 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
   }
 
   /** Evaluates a proposal against the latest Bybit chain, lot rules, expiries, account busy state and risk budgets. */
-  function evaluateProposalLive(proposal: AiProposalRecord, settings: AiSettings, at = now()): LiveProposalEvaluation {
+  function evaluateProposalLive(proposal: AiProposalRecord, settings: AiSettings, at: number, state: AiState, snapshot: ChainSnapshot | null): LiveProposalEvaluation {
     const limits = effectiveLimits(settings);
     const blockers: string[] = [];
-    const state = engine.stateView();
-    const groups = readTrackedGroups(state);
-    const snapshot = market.snapshot();
+    const groups = state.trackedGroups;
     const stale = !snapshot || at < snapshot.at || at - snapshot.at > QUOTE_STALE_MS;
 
     if (proposal.status !== 'active') blockers.push(`提案状态为「${STATUS_LABELS[proposal.status]}」`);
@@ -496,7 +459,7 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
         safeStoreWrite('运行记录写入', () => store.saveRun(runRecord));
         return;
       }
-      const state = engine.stateView();
+      const state = engine.aiStateView();
       const buildInput: BuildContextInput = {
         snapshot,
         klines,
@@ -560,8 +523,8 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
       }
       const latestSettings = store.loadSettings().settings;
       const fresh = market.snapshot() ?? snapshot;
-      const latestState = engine.stateView();
-      const latestGroups = readTrackedGroups(latestState);
+      const latestState = engine.aiStateView();
+      const latestGroups = latestState.trackedGroups;
       let validationErrors: string[] = [];
       let riskType: CustomRiskType | null = null;
       let crossExpiry = false;
@@ -740,9 +703,9 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
   /** Marks an active close proposal as executed when the user confirms a manual close task for its target group(s). */
   function markCloseExecuted(taskId: string, openingGroup?: string | null): void {
     if (!store.available) return;
-    const active = store.listProposals(5).find(item => item.status === 'active' && item.output.action === 'close');
-    if (!active) return;
-    const groups = readTrackedGroups(engine.stateView());
+    const active = store.latestActiveProposal(PROPOSAL_WINDOW);
+    if (active?.output.action !== 'close' || now() >= active.expiresAt) return;
+    const groups = engine.trackedGroupsView();
     const target = active.output.closeGroupId ?? (groups.length === 1 ? groups[0]!.groupId : null);
     if (target === 'all') {
       const remaining = openingGroup ? groups.filter(group => group.groupId !== openingGroup) : [];
@@ -776,13 +739,13 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
     const at = now();
     const { revision, settings } = store.loadSettings();
     const auth = store.loadAuthStatus();
-    const proposals = store.listProposals(20);
+    const proposals = store.listProposals(PROPOSAL_WINDOW);
     const runs = store.listRuns(15);
     const memory = store.loadMemory();
     const latest = proposals.find(item => item.status === 'active') ?? proposals[0] ?? null;
-    const live = latest ? evaluateProposalLive(latest, settings, at) : null;
-    const state = engine.stateView();
     const snapshot = market.snapshot();
+    const state = engine.aiStateView(snapshot);
+    const live = latest ? evaluateProposalLive(latest, settings, at, state, snapshot) : null;
     const lastRun = runs[0] ?? null;
     const nextRunAt = settings.enabled && auth.ok
       ? (lastRun ? lastRun.startedAt + settings.intervalMinutes * 60_000 : at)
@@ -803,8 +766,8 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
       account: {
         account: state.account,
         tracked: state.tracked,
-        trackedGroups: readTrackedGroups(state).map(group => {
-          const origin = lookupOriginProposal(group.aiProposalId);
+        trackedGroups: state.trackedGroups.map(group => {
+          const origin = proposals.find(item => item.id === group.aiProposalId) ?? lookupOriginProposal(group.aiProposalId);
           return {
             ...group,
             originProposal: origin ? { id: origin.id, title: origin.output.title, strategyLabel: origin.output.strategyLabel } : null,
@@ -835,13 +798,14 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
    * tracked on the same side. Hold and wait agree with the holdings and never count. It says a proposal is waiting,
    * not that it can be executed: the AI tab shows the live blockers.
    */
-  function notice(): { pending: { id: string; action: 'open' | 'close'; title: string; strategyLabel: string; createdAt: number } | null } {
+  function notice(): { pending: { id: string; action: 'open' | 'close'; title: string; strategyLabel: string; createdAt: number; expiresAt: number; now: number } | null } {
     if (!store.available) return { pending: null };
-    const proposal = store.listProposals(20).find(item => item.status === 'active');
-    if (!proposal || now() >= proposal.expiresAt) return { pending: null };
+    const proposal = store.latestActiveProposal(PROPOSAL_WINDOW);
+    const at = now();
+    if (!proposal || at >= proposal.expiresAt) return { pending: null };
     const { action, title, strategyLabel, legs, closeGroupId } = proposal.output;
     if (action !== 'open' && action !== 'close') return { pending: null };
-    const groups = readTrackedGroups(engine.stateView());
+    const groups = engine.trackedGroupsView();
     if (action === 'close') {
       const target = closeGroupId ?? (groups.length === 1 ? groups[0]!.groupId : null);
       if (!groups.length || !target || (target !== 'all' && !groups.some(group => group.groupId === target))) return { pending: null };
@@ -850,7 +814,7 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
       const held = new Set(groups.flatMap(group => group.legs.map(leg => `${leg.symbol}|${leg.side}`)));
       if (legs.every(leg => held.has(`${leg.symbol}|${leg.side}`))) return { pending: null };
     }
-    return { pending: { id: proposal.id, action, title, strategyLabel, createdAt: proposal.createdAt } };
+    return { pending: { id: proposal.id, action, title, strategyLabel, createdAt: proposal.createdAt, expiresAt: proposal.expiresAt, now: at } };
   }
 
   function abort(): void {

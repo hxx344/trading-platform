@@ -2,7 +2,6 @@
 // Supports optional config.json `cexWick` block (precedence) and page-saved `cex-wick-credentials.json`
 // with hot-enable/reconfigure/remove, Bitget platform reuse + L205 bidir arbiter + beforeChange guard,
 // host account locks for dedicated credentials, worker-thread isolation, and post-crash multi-venue cleanup.
-import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { VenueConnector } from '../connector.ts';
@@ -28,7 +27,8 @@ import { WickEngine, wickSessionHash, type WickStateView } from '../cex-wick/eng
 import { verifySharedBinanceMode } from '../cex-wick/hedger.ts';
 import type { CexWickThreadView, CexWickViews } from '../cex-wick/http.ts';
 import type { WickRecordingSinkFactory } from '../cex-wick/recorder.ts';
-import type { WickRecordingExportQuery } from '../cex-wick/recording-store.ts';
+import { WickRecordingReader } from '../cex-wick/recording-reader.ts';
+import { recordingDbPath } from '../cex-wick/recording-store.ts';
 import {
   checkStoredCredentialsConflicts,
   cleanCredentialsTemps,
@@ -211,6 +211,7 @@ export function openCexWick(
   hooks: CexWickHooks,
 ): CexWickManager {
   const now = options.now ?? Date.now;
+  const recordingReader = new WickRecordingReader(recordingDbPath(dir), now);
   const acquireLocks = options.locks ?? holdAccountLocks;
   const managed = source.config !== undefined;
 
@@ -241,6 +242,7 @@ export function openCexWick(
   let shut = false;
   let stopAt: number | null = null;
   const markStopping = (): void => {
+    recordingReader.close();
     shut = true;
     if (stopAt === null) stopAt = Date.now();
   };
@@ -326,45 +328,27 @@ export function openCexWick(
     }
   };
 
-  const INVALID_FINGERPRINT: CredentialsFileFingerprint = { ino: -1, size: -1, mtimeMs: -1, ctimeMs: -1 };
-  const resolvePlatformBitgetFingerprint = (id: ResolvedIdentity | null): CredentialsFileFingerprint | null => {
-    if (id?.bitget?.source !== 'platform') return null;
-    const bgFile = join(dir, BITGET_ACCOUNT_FILE);
-    const fp = readFileFingerprint(bgFile);
-    if (fp) return fp;
-    try {
-      lstatSync(bgFile);
-      return INVALID_FINGERPRINT;
-    } catch (err) {
-      return (err as NodeJS.ErrnoException).code === 'ENOENT' ? null : INVALID_FINGERPRINT;
-    }
-  };
+  const resolvePlatformBitgetFingerprint = (id: ResolvedIdentity | null): CredentialsFileFingerprint | null =>
+    id?.bitget?.source === 'platform' ? readFileFingerprint(join(dir, BITGET_ACCOUNT_FILE)) : null;
 
-  const isCredentialsIntact = (): boolean => {
-    if (!activeIdentity) return false;
-    if (!activeIdentity.managed) {
-      if (activeFingerprint === null || !credentialsFingerprintMatches(dir, activeFingerprint)) return false;
-    }
-    if (activeIdentity.bitget?.source === 'platform') {
-      if (
-        activePlatformBitgetFingerprint !== null
-        && !fileFingerprintMatches(join(dir, BITGET_ACCOUNT_FILE), activePlatformBitgetFingerprint)
-      ) {
-        return false;
-      }
-      const cur = source.platformBitgetCredentials?.();
-      if (
-        !cur
-        || cur.userId !== activeIdentity.bitget.accountId
-        || cur.apiKey !== activeIdentity.bitget.credentials.apiKey
-        || cur.apiSecret !== activeIdentity.bitget.credentials.apiSecret
-        || cur.passphrase !== activeIdentity.bitget.credentials.passphrase
-      ) {
-        return false;
-      }
-    }
-    return true;
+  const platformBitgetIntact = (id: ResolvedIdentity, fp: CredentialsFileFingerprint | null): boolean => {
+    if (id.bitget?.source !== 'platform') return true;
+    if (!fp || !fileFingerprintMatches(join(dir, BITGET_ACCOUNT_FILE), fp)) return false;
+    const cur = source.platformBitgetCredentials?.();
+    return !!cur && cur.userId === id.bitget.accountId
+      && cur.apiKey === id.bitget.credentials.apiKey
+      && cur.apiSecret === id.bitget.credentials.apiSecret
+      && cur.passphrase === id.bitget.credentials.passphrase;
   };
+  const isCredentialsIntact = (): boolean => !!activeIdentity
+    && (activeIdentity.managed || (activeFingerprint !== null && credentialsFingerprintMatches(dir, activeFingerprint)))
+    && platformBitgetIntact(activeIdentity, activePlatformBitgetFingerprint);
+
+  function assertActiveCredentials(id: ResolvedIdentity): void {
+    if (activeIdentity !== id || !isCredentialsIntact()) {
+      throw new ContractError(409, 'credentials_missing', 'CEX 接针凭据已失效或变更，请核对挂单和持仓，重新保存配置后再启动');
+    }
+  }
 
   const notifyWake = () => {
     const fn = wakeLoop;
@@ -735,7 +719,7 @@ export function openCexWick(
       const gateCreds = id.gate.credentials;
       out.gate = createGateVenueAdapter({
         accountId: id.gate.accountId,
-        credentials: () => gateCreds,
+        credentials: () => activeIdentity === id && isCredentialsIntact() ? gateCreds : null,
         ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
         ...(options.wsFactory ? { wsFactory: options.wsFactory } : {}),
         now,
@@ -745,7 +729,7 @@ export function openCexWick(
       const bgCreds = id.bitget.credentials;
       out.bitget = createBitgetVenueAdapter({
         accountId: id.bitget.accountId,
-        credentials: () => bgCreds,
+        credentials: () => activeIdentity === id && isCredentialsIntact() ? bgCreds : null,
         ...(source.bitgetMarket ? { market: source.bitgetMarket } : {}),
         ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
         ...(options.wsFactory ? { wsFactory: options.wsFactory } : {}),
@@ -755,13 +739,16 @@ export function openCexWick(
     return out;
   }
 
-  function liveBinanceConnector(id: ResolvedIdentity): VenueConnector {
+  function liveBinanceConnector(id: ResolvedIdentity, usage: 'active' | 'verify-draft'): VenueConnector {
     return options.createBinance
       ? options.createBinance(id.binanceCredentials)
       : createBinanceConnector({
           nativeSpreads: true,
           allowMultiplierCrypto: true,
-          credentials: () => id.binanceCredentials,
+          credentials: () => {
+            if (usage === 'active') assertActiveCredentials(id);
+            return id.binanceCredentials;
+          },
           ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
         });
   }
@@ -797,7 +784,7 @@ export function openCexWick(
         log: line => hooks.log(`[cex-wick] ${line}`),
       });
     }
-    const binanceConnector = liveBinanceConnector(id);
+    const binanceConnector = liveBinanceConnector(id, 'active');
     const useArbiter = needsArbiter(id);
     const claims: WickL205Claims | undefined = useArbiter
       ? {
@@ -824,12 +811,8 @@ export function openCexWick(
       ...(options.wsFactory ? { wsFactory: options.wsFactory } : {}),
       ...(options.recordingSinkFactory ? { recordingSinkFactory: options.recordingSinkFactory } : {}),
       now,
-      beforeStartCheck: () => {
-        if (!isCredentialsIntact()) {
-          throw new ContractError(409, 'credentials_missing', '磁盘上的 CEX 接针凭据文件已被移除、改写，或复用平台 Bitget 账户已变更，请重新保存配置后再启动');
-        }
-      },
-      isCredentialsValid: isCredentialsIntact,
+      beforeStartCheck: () => assertActiveCredentials(id),
+      isCredentialsValid: () => activeIdentity === id && isCredentialsIntact(),
       allowAutoResume,
       onAlert: (category, text) => {
         try { hooks.notify(category, text); } catch { /* ignore */ }
@@ -946,6 +929,7 @@ export function openCexWick(
 
     const prevIdentity = activeIdentity;
     const prevFingerprint = activeFingerprint;
+    const prevPlatformFingerprint = activePlatformBitgetFingerprint;
     const draft = parseCexWickSetupDraft(body, currentConflicts(), {
       ...(prevIdentity?.confirmTokens.length ? { existingConfirmTokens: prevIdentity.confirmTokens } : {}),
       now,
@@ -961,11 +945,12 @@ export function openCexWick(
 
     const restorePreviousIfIntact = () => {
       if (shut) return;
-      if (prevIdentity && (prevIdentity.managed || (prevFingerprint !== null && credentialsFingerprintMatches(dir, prevFingerprint)))) {
+      if (prevIdentity && (prevIdentity.managed || (prevFingerprint !== null && credentialsFingerprintMatches(dir, prevFingerprint)))
+        && platformBitgetIntact(prevIdentity, prevPlatformFingerprint)) {
         observeMode = false;
         activeIdentity = prevIdentity;
         activeFingerprint = prevFingerprint;
-        activePlatformBitgetFingerprint = resolvePlatformBitgetFingerprint(prevIdentity);
+        activePlatformBitgetFingerprint = prevPlatformFingerprint;
         stage = 'starting';
         generation += 1;
       } else {
@@ -1007,6 +992,7 @@ export function openCexWick(
 
       const storedCreds = finalizeCexWickSetup(draft, verifiedIds, currentConflicts());
       const nextIdentity = resolvePageIdentity(storedCreds);
+      const nextPlatformFingerprint = resolvePlatformBitgetFingerprint(nextIdentity);
       const nextAccount = credentialsToWickAccount(storedCreds, nextIdentity.binanceBinding.accountId);
       const ledger = inspectUnsettledWickDb(dir, nextAccount);
 
@@ -1019,7 +1005,7 @@ export function openCexWick(
         const config = engine?.stateView().config ?? threadHandle?.mirror?.state.config;
         if (!config || (config.venues.gate.enabled && config.venues.bitget.enabled)) {
           try {
-            await verifySharedBinanceMode(liveBinanceConnector(nextIdentity), nextIdentity.binanceBinding, AbortSignal.timeout(VERIFY_TIMEOUT_MS));
+            await verifySharedBinanceMode(liveBinanceConnector(nextIdentity, 'verify-draft'), nextIdentity.binanceBinding, AbortSignal.timeout(VERIFY_TIMEOUT_MS));
           } catch (cause) {
             if (cause instanceof ContractError) throw cause;
             throw new ContractError(503, 'binance_unavailable', `暂时无法核实 Binance 双向持仓模式：${sanitizeErrorText(cause, 140)}`);
@@ -1056,6 +1042,9 @@ export function openCexWick(
       }
 
       try {
+        if (!platformBitgetIntact(nextIdentity, nextPlatformFingerprint)) {
+          throw new ContractError(409, 'credentials_missing', '复用平台 Bitget 账户已失效或变更，请重新核对后再保存');
+        }
         checkStoredCredentialsConflicts(storedCreds, currentConflicts());
         const resolvedAgain = resolvePageIdentity(storedCreds);
         const ledger = inspectUnsettledWickDb(dir, nextAccount);
@@ -1093,7 +1082,7 @@ export function openCexWick(
       observeMode = false;
       activeIdentity = nextIdentity;
       activeFingerprint = nextFingerprint;
-      activePlatformBitgetFingerprint = resolvePlatformBitgetFingerprint(nextIdentity);
+      activePlatformBitgetFingerprint = nextPlatformFingerprint;
       claimsVerified = false;
       storedFileOnDisk = true;
       error = null;
@@ -1260,6 +1249,11 @@ export function openCexWick(
     },
   });
 
+  // Keep SQLite, decompression and export replies off the order worker's port.
+  const recording = () => {
+    const active = requireActive();
+    return active.kind === 'main' ? active.engine.recordingReader : recordingReader;
+  };
   const views: CexWickViews = {
     state: () => {
       if (engine) return { ...engine.stateView(), ...threadView(null), setup: setupView() };
@@ -1273,9 +1267,9 @@ export function openCexWick(
     universe: () => read(e => e.universeView(), 'universe', []),
     history: opts => read(e => e.historyView(opts), 'history', [opts]),
     telemetry: (hours, mode) => read(e => e.telemetryView(hours, mode), 'telemetry', [hours, mode]),
-    recordingSummary: hours => read(e => e.recordingSummaryView(hours), 'recordingSummary', [hours]),
-    recordingSessions: limit => read(e => e.recordingSessionsView(limit), 'recordingSessions', [limit]),
-    recordingExport: query => read(e => e.recordingExportView(query), 'recordingExport', [query]),
+    recordingSummary: (hours, signal) => recording().recordingSummary(hours, signal),
+    recordingSessions: (limit, signal) => recording().recordingSessions(limit, signal),
+    recordingExport: (query, signal) => recording().recordingExport(query, signal),
     positionOrders: (positionId, query) => read(e => e.positionOrdersView(positionId, query), 'positionOrders', [positionId, query]),
     saveConfig: (input, sessionId) => write(e => e.saveConfig(input, sessionId), 'saveConfig', [input, sessionId]),
     start: (input, sessionId) => {
@@ -1331,6 +1325,7 @@ export function openCexWick(
         lock = await acquireLocks(specs);
       }
       if (genStopped()) return;
+      if (id) assertActiveCredentials(id);
 
       const allowAutoResume = nextGenAllowAutoResume;
       nextGenAllowAutoResume = true;
@@ -1407,6 +1402,7 @@ export function openCexWick(
         lock = await acquireLocks(specs);
       }
       if (genStopped()) return;
+      if (id) assertActiveCredentials(id);
 
       const allowAutoResume = nextGenAllowAutoResume;
       nextGenAllowAutoResume = true;
@@ -1612,6 +1608,7 @@ export function openCexWick(
       }
 
       const failed: string[] = [];
+      const beforeSend = () => assertActiveCredentials(id);
       const cancelSymbolOnce = async (symbol: string, stageLabel: string): Promise<boolean> => {
         try {
           // For shared platform Gate/Bitget, only cancel prefixed orders individually if Gate lacks prefix filtering.
@@ -1621,7 +1618,7 @@ export function openCexWick(
               await adapter.cancelOrder(symbol, ord.clientOrderId, {
                 orderId: ord.orderId,
                 signal: AbortSignal.timeout(callTimeout()),
-                beforeSend: () => undefined,
+                beforeSend,
               });
             }
             return true;
@@ -1629,7 +1626,7 @@ export function openCexWick(
             if (adapter.cancelAllOpenOrders) {
               await adapter.cancelAllOpenOrders(symbol, {
                 signal: AbortSignal.timeout(callTimeout()),
-                beforeSend: () => undefined,
+                beforeSend,
               });
               return true;
             }
@@ -1638,7 +1635,7 @@ export function openCexWick(
               await adapter.cancelOrder(symbol, ord.clientOrderId, {
                 orderId: ord.orderId,
                 signal: AbortSignal.timeout(callTimeout()),
-                beforeSend: () => undefined,
+                beforeSend,
               });
             }
             return true;

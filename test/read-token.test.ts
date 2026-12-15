@@ -286,6 +286,62 @@ test('只读令牌：应答按值与按字段打码，原值不出现；同一�
   } finally { await s.close(); }
 });
 
+test('只读令牌：期权收益超限返回 413 时保留已有账户别名，缩小后才记录成交编号', async () => {
+  const fills = Array.from({ length: 3500 }, (_, i) => ({
+    symbol: 'BTC-15NOV26-84000-P', side: 'Buy', orderId: `order-${i}`, orderLinkId: `link-${i}`, execId: `fill-${i}`,
+    execPrice: 240, execQty: 1, execFee: 0.5, feeCurrency: 'USDC', execTime: 1794564000000 + i,
+  }));
+  let limit = fills.length;
+  const unused = (): never => { throw new Error('unexpected options call'); };
+  const s = await start({ extra: { options: {
+    performance: () => ({ groups: [{ fills: fills.slice(0, limit) }] }),
+    state: unused, market: unused, preview: unused, customPreview: unused, plan: unused, start: unused, stop: unused,
+    autoOpen: unused, rfq: unused, rfqCreate: unused, rfqExecute: unused, rfqCancel: unused,
+  } } });
+  try {
+    const token = await s.generate(['portfolio']);
+    const account = (await (await s.read(token, '/api/oil/state')).json() as { accounts: { accountId: string }[] }).accounts[0]!.accountId;
+    const lookup = async (alias: string) => (await (await s.sessionPost('/api/read-token/lookup', { alias })).json() as { original: string | null }).original;
+    assert.equal(await lookup(account), 'gate-998877');
+    const large = await s.read(token, '/api/options/performance', { headers: { 'accept-encoding': 'gzip' } });
+    assert.equal(large.status, 413);
+    assert.equal((await large.json() as { code: string }).code, 'too_large');
+    assert.equal(await lookup(account), 'gate-998877');
+    s.tokens!.flush();
+    const { aliases } = JSON.parse(readFileSync(join(s.dir, READ_TOKEN_FILE), 'utf8')) as { aliases: [string, string][] };
+    assert.ok(!aliases.some(([, original]) => /^(order|link|fill)-/.test(original)));
+    limit = 1;
+    const small = await s.read(token, '/api/options/performance');
+    assert.equal(small.status, 200);
+    const fill = (await small.json() as { groups: { fills: typeof fills }[] }).groups[0]!.fills[0]!;
+    assert.equal(await lookup(fill.execId), 'fill-0');
+    assert.equal(await lookup(fill.orderLinkId), 'link-0');
+    assert.equal(await lookup(fill.orderId), 'order-0');
+  } finally { await s.close(); }
+});
+
+test('只读令牌：直接打码仍可立即反查，吊销和换密钥后未提交的旧应答不写入别名表', t => {
+  const tokens = createReadTokens({ dir: makeTempDir('tp-read-token-', t), log() {} });
+  const first = tokens.generate(ALL), second = tokens.generate(ALL);
+  const direct = tokens.redactor()!;
+  const { account } = direct({ account: 'fixture-account' }) as { account: string };
+  assert.equal(tokens.lookup(account), 'fixture-account');
+  const pending = tokens.replyRedactor(first.id, '/api/options/state')!({ orderId: 'fixture-order' });
+  const { orderId } = pending.value as { orderId: string };
+  assert.equal(tokens.lookup(orderId), null);
+  tokens.revoke(first.id);
+  pending.commit();
+  assert.equal(tokens.lookup(orderId), null);
+  assert.equal(tokens.lookup(account), 'fixture-account');
+  const old = tokens.replyRedactor(second.id, '/api/options/state')!;
+  tokens.revoke();
+  tokens.generate(ALL);
+  old({ orderId: 'fixture-order' }).commit();
+  direct({ account: 'fixture-account' });
+  assert.equal(tokens.lookup(orderId), null);
+  assert.equal(tokens.lookup(account), null);
+});
+
 test('只读令牌：每分钟 120 次之后 429，下一分钟恢复；应答超过 512 KiB 返回 413 不截断', async () => {
   clock.now = Date.UTC(2026, 10, 19);
   const big = 'x'.repeat(600 * 1024);

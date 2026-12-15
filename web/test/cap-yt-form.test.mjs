@@ -3,6 +3,8 @@ import { test } from 'node:test';
 import {
   buildCapYtPlotData,
   capYtDecayRow,
+  capYtDisplayAt,
+  createCapYtSnapshotReceiver,
   EMPTY_MANUAL_HEDGE_DRAFT,
   fmtCompactNum,
   fmtCompactUsd,
@@ -44,6 +46,64 @@ test('parseCapYtSnapshot 与 parseCapYtHistory 拒绝畸形输入并接受合法
     storage: { degraded: false, error: null },
   });
   assert.equal(okHist.range, '7d');
+});
+
+test('保存与刷新乱序返回不能覆盖较新的来源失败或持仓，同毫秒重新读取', () => {
+  const receiver = createCapYtSnapshotReceiver();
+  const accepted = [];
+  const target = { commit: item => accepted.push(item), refresh: async () => { accepted.push('refresh'); } };
+  const live = { generatedAt: 1000, price: 0.1 };
+  const failed = { generatedAt: 3000, price: null };
+  receiver.observe(live);
+  receiver.publish(failed, target);
+  receiver.publish({ ...live, generatedAt: 2000 }, target);
+  assert.deepEqual(accepted, [failed]);
+  receiver.observe({ generatedAt: 5000, manualShortCap: 1000 });
+  receiver.publish({ ...live, generatedAt: 4000 }, target);
+  receiver.publish({ ...live, generatedAt: 5000 }, target);
+  assert.deepEqual(accepted, [failed, 'refresh']);
+  // GET 已解析但 React 尚未渲染，不能依赖渲染后的 observe 才知道 t7 已经到达。
+  const poll = { generatedAt: 7000, campaign: {}, market: { capPriceUsd: null }, position: {}, hedge: {}, sources: {} };
+  const parse = receiver.parse;
+  assert.equal(parse(poll), poll);
+  receiver.publish({ ...live, generatedAt: 6000 }, target);
+  assert.deepEqual(accepted, [failed, 'refresh']);
+});
+
+test('迟到的较新写应答不让服务器时间回退，持仓过期后仍不可用', () => {
+  let local = 5_000;
+  const receiver = createCapYtSnapshotReceiver(() => local);
+  const first = {
+    generatedAt: 89_000, staleAfterMs: 180_000, sources: { positions: { ok: true, at: 1000 } },
+    funding: [], scenarios: [], hedge: { positions: [] },
+  };
+  receiver.observe(first);
+  const current = snap => capYtDisplayAt(snap, receiver.serverNow(snap.generatedAt, local)).sources.positions.ok;
+  assert.equal(current(first), true);
+  local += 6000;
+  assert.equal(current(first), false);
+  let saved;
+  receiver.publish({ ...first, generatedAt: 90_000 }, { commit: snap => { saved = snap; } });
+  assert.equal(current(saved), false);
+  assert.equal(receiver.serverNow(saved.generatedAt, local), 95_000);
+});
+
+test('下一轮读取前 CAP 价格到期时，依赖旧价的估值和手动浮盈亏同步撤下', () => {
+  const snap = {
+    staleAfterMs: 180_000, sources: { price: { ok: true, at: 1000 } }, funding: [],
+    market: { capPriceUsd: 0.1 },
+    position: { dailyAccrualUsdNow: 23, netPnlUsd: 17, roiPct: 3, breakevenCapPriceUsd: 0.06 },
+    scenarios: [{ expectedCapValueUsd: 12, netPnlUsd: 1, roiPct: 3, hedgedNetPnlUsd: 7 }],
+    hedge: { positions: [{ source: 'manual', unrealizedPnlUsd: 20 }, { source: 'asset', unrealizedPnlUsd: 10 }] },
+  };
+  assert.equal(capYtDisplayAt(snap, 181_000).position.netPnlUsd, 17);
+  const expired = capYtDisplayAt(snap, 181_001);
+  assert.equal(expired.market.capPriceUsd, null);
+  for (const key of ['dailyAccrualUsdNow', 'netPnlUsd', 'roiPct']) assert.equal(expired.position[key], null);
+  for (const key of ['expectedCapValueUsd', 'netPnlUsd', 'roiPct', 'hedgedNetPnlUsd']) assert.equal(expired.scenarios[0][key], null);
+  assert.equal(expired.position.breakevenCapPriceUsd, 0.06);
+  assert.deepEqual(expired.hedge.positions.map(row => row.unrealizedPnlUsd), [null, 10]);
+  assert.equal(snap.hedge.positions[0].unrealizedPnlUsd, 20);
 });
 
 test('buildCapYtPlotData 处理空序列与双页签百万缩放', () => {

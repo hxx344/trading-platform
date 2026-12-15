@@ -34,6 +34,7 @@ export interface OptionsAiStore {
   saveProposal(record: AiProposalRecord, options?: { supersedeOthers?: boolean }): void;
   getProposal(id: string): AiProposalRecord | null;
   listProposals(limit?: number): AiProposalRecord[];
+  latestActiveProposal(limit: number): AiProposalRecord | null;
   supersedeActive(exceptId: string | null): void;
   loadMemory(): AiMemory;
   saveMemory(memory: AiMemory, at: number): void;
@@ -97,6 +98,10 @@ export function openOptionsAiStore(file: string, { defaultQty = DEFAULT_AI_SETTI
   const saveProposalStmt = db?.prepare('INSERT INTO ai_proposals (id, created_at, status, action, fingerprint, json) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET status = excluded.status, action = excluded.action, fingerprint = excluded.fingerprint, json = excluded.json');
   const getProposalStmt = db?.prepare('SELECT json FROM ai_proposals WHERE id = ?');
   const listProposalsStmt = db?.prepare('SELECT json FROM ai_proposals ORDER BY created_at DESC, id DESC LIMIT ?');
+  // Same bounded window as the AI tab, without deserializing its entire history for the navigation.
+  const latestActiveStmt = db?.prepare(`SELECT json FROM (
+    SELECT status, json FROM ai_proposals ORDER BY created_at DESC, id DESC LIMIT ?
+  ) WHERE status = 'active' LIMIT 1`);
   const pruneProposalsStmt = db?.prepare('DELETE FROM ai_proposals WHERE id NOT IN (SELECT id FROM ai_proposals ORDER BY created_at DESC, id DESC LIMIT ?)');
   const readActiveStmt = db?.prepare("SELECT id, json FROM ai_proposals WHERE status = 'active'");
   const readMemoryStmt = db?.prepare('SELECT json FROM ai_memory WHERE id = 1');
@@ -179,6 +184,11 @@ export function openOptionsAiStore(file: string, { defaultQty = DEFAULT_AI_SETTI
       if (!db || !getProposalStmt) return null;
       const row = getProposalStmt.get(id) as { json: string } | undefined;
       return row ? safeParse<AiProposalRecord | null>(row.json, null) : null;
+    },
+    latestActiveProposal(limit) {
+      const row = latestActiveStmt?.get(limit) as { json: string } | undefined;
+      const proposal = row ? safeParse<AiProposalRecord | null>(row.json, null) : null;
+      return proposal?.status === 'active' ? proposal : null;
     },
     listProposals(limit = 20) {
       if (!db || !listProposalsStmt) return [];

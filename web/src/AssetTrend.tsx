@@ -198,12 +198,13 @@ function Holdings({ positions }: { positions: PositionAnalysis | null }) {
 /** Read only while expanded; read again when the ledger changes (a new import or a write here), at once while open or on the next opening. */
 function DailyChanges({ version, writer, onExpired }: { version: string; writer: Writer; onExpired: () => void }) {
   const [open, setOpen] = useState(false), [expanded, setExpanded] = useState<string | null>(null);
-  const { data: report, error, status, refresh } = useLiveResource<AssetDailyChangesView>(DAILY_CHANGES_PATH, { intervalMs: null, timeoutMs: DAILY_TIMEOUT_MS, enabled: open, onExpired });
+  const { data, error, status, refresh } = useLiveResource<AssetDailyChangesView>(DAILY_CHANGES_PATH, { intervalMs: null, timeoutMs: DAILY_TIMEOUT_MS, enabled: open, onExpired });
   const seen = useRef(version);
   // A change while closed is read when the report opens again.
   useEffect(() => { if (!open || seen.current === version) return; seen.current = version; void refresh(); }, [version, open, refresh]);
   const loading = open && status === 'loading';
-  const failure = readFailure({ error, status });
+  const report = data?.generation === writer.generation ? data : null;
+  const failure = readFailure({ error, status }) ?? (data && !report ? '账本已变更，请刷新资产。' : null);
   const days = report?.days ?? [];
   return <details className="performance-monthly daily-changes" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>每日波动 <span>（近 {DAILY_CHANGE_DAYS} 天{report ? ' · ' + days.length + ' 日' : ''}）</span>与来源</summary>
@@ -251,8 +252,9 @@ function AuditTrail({ id, audit }: { id: string; audit: readonly CashFlowRecord[
 
 /** The workbench's 净资金流标注 (cash-flows-panel.tsx at 0014655): the audit, newest business day first, 20 a page. */
 function CashFlows({ version, writer, onExpired }: { version: string; writer: Writer; onExpired: () => void }) {
-  const { data, error, status, refresh, commit } = useLiveResource<AssetCashFlowsView>(CASH_FLOWS_PATH, { intervalMs: null, timeoutMs: READ_TIMEOUT_MS, onExpired });
-  const failure = readFailure({ error, status });
+  const { data: result, error, status, refresh, commit } = useLiveResource<AssetCashFlowsView>(CASH_FLOWS_PATH, { intervalMs: null, timeoutMs: READ_TIMEOUT_MS, onExpired });
+  const data = result?.generation === writer.generation ? result : null;
+  const failure = readFailure({ error, status }) ?? (result && !data ? '账本已变更，请刷新资产。' : null);
   const [page, setPage] = useState(0), [draft, setDraft] = useState<CashFlowInput | null>(null);
   const seen = useRef(version);
   useEffect(() => { if (seen.current === version) return; seen.current = version; void refresh(); }, [version, refresh]);
@@ -260,12 +262,12 @@ function CashFlows({ version, writer, onExpired }: { version: string; writer: Wr
   const lastPage = Math.max(0, Math.ceil(rows.length / CASH_FLOW_PAGE) - 1), current = Math.min(page, lastPage);
   const edit = (value: Partial<CashFlowInput>) => setDraft(previous => previous ? { ...previous, ...value } : previous);
   const open = (next: CashFlowInput) => { writer.clear(); setDraft(next); };
-  const save = () => { if (draft) void writer.run<AssetCashFlowsView>(CASH_FLOWS_PATH, draft, result => { if (result && 'audit' in result) commit(result); setDraft(null); }); };
+  const save = () => { if (draft && data) void writer.run<AssetCashFlowsView>(CASH_FLOWS_PATH, draft, result => { if (result && 'audit' in result) commit(result); setDraft(null); }); };
   return <section className="cash-flows" aria-label="净资金流标注">
     <h4>净资金流标注</h4><p className="performance-note">账户用稳定、可辨认的标识；日期按北京时间。正数为流入、负数为流出。仅标注已有凭证，不会转账或修改余额。内部转账使用相同配对编号，单侧、重复候选或跨日保持待配对。旧出金登记独立保留。</p>
     {failure ? <p role="alert" className="error-text">{failure}{data ? '，当前显示上次读取结果' : null} <button type="button" className="text-button" disabled={status === 'loading' || status === 'offline'} onClick={() => void refresh()}>{status === 'loading' ? '正在重试' : '重新读取'}</button></p> : null}
     {!draft ? <p><button type="button" className="button" disabled={writer.busy || !data} onClick={() => open({ id: newRequestId(), revision: 0, date: businessDay(Date.now()), account: '', currency: 'USD', amount: '', kind: 'external', transferId: null, usdRate: null, rateAt: null, reference: '', reason: '', void: false })}>登记资金流</button></p> : null}
-    {draft ? <div className="panel edit-panel" role="group" aria-label={draft.revision > 0 ? '修改资金流标注' : '登记资金流'}>
+    {draft && data ? <div className="panel edit-panel" role="group" aria-label={draft.revision > 0 ? '修改资金流标注' : '登记资金流'}>
       <form className="form-grid" onSubmit={event => { event.preventDefault(); save(); }}>
         <label>业务日期<input type="date" required max={businessDay(Date.now())} value={draft.date} onChange={event => edit({ date: event.target.value })} /></label>
         <label>账户标识<input maxLength={80} required value={draft.account} onChange={event => edit({ account: event.target.value })} /></label>

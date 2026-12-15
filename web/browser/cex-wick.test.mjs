@@ -4,7 +4,7 @@ import { after, before, describe, test } from 'node:test';
 import { cexWickHttp, cexWickTradeRequests } from '../../src/cex-wick/http.ts';
 import { DEFAULT_WICK_CONFIG, normalizeWickConfig } from '../../src/cex-wick/types.ts';
 import { registerModuleHttp } from '../../src/module-routes.ts';
-import { launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
+import { hidden, json, lateReply, launchBrowser, mobile, nextRequest, openPage, serve, viewport } from './fixture.mjs';
 import { homeViews } from './loading-fixture.mjs';
 
 let browser;
@@ -360,8 +360,8 @@ function createMockCexWickViews({ configured = true, observeOnly = false, setupE
         fromAt: now - hours * 3_600_000,
         toAt: now,
         bytes: 65536,
-        counts: { sessions: 1, books: 120, trades: 45, scans: 4, events: 8 },
-        eventKinds: { wick_spike: 3, shadow_close: 2 },
+        counts: { sessions: 1, books: 120, trades: 45, scans: 4, events: 60 },
+        eventKinds: { wick_spike: 60 },
         symbolsCount: 2,
         earliestAt: now - 3_600_000,
         latestAt: now,
@@ -369,10 +369,19 @@ function createMockCexWickViews({ configured = true, observeOnly = false, setupE
       };
     },
     recordingSessions() {
-      return { items: [{ id: 1, sessionId, startedAt: now - 3_600_000, endedAt: null, startReason: 'start', endReason: null, configRevision: 1, config }] };
+      return [{ id: 1, sessionId, startedAt: now - 3_600_000, endedAt: null, startReason: 'start', endReason: null, configRevision: 1, config }];
     },
     recordingExport(query) {
-      return { table: query.table, items: [{ at: now, venue: 'gate', symbol: 'WIFUSDT', kind: 'wick_spike', adverseSelectionBps: 2.16 }], nextAfter: null, hasMore: false };
+      const { table, venue, symbol } = query;
+      const items = table === 'events' ? Array.from({ length: Math.min(query.limit, 60) }, (_, i) => {
+        const id = query.latest ? 60 - i : i + 1;
+        return { id, at: now - (60 - id) * 1000, venue: 'gate', symbol: 'WIFUSDT', kind: 'wick_spike', refId: `event-${id}` };
+      }) : table === 'scans'
+        ? [{ id: 4, sessionId, scannedAt: now, activeCount: 1, excludedCount: 0, l205Count: 0, error: null }]
+        : table === 'trades'
+          ? [{ venue, symbol, recvMs: now, tradeMs: now, price: '1.852', qty: '15', isBuyerMaker: false }]
+          : [{ venue, symbol, recvMs: now, srcMs: now, bid: '1.851', ask: '1.852' }];
+      return { table, latest: query.latest, items, nextAfter: null, hasMore: table === 'events' };
     },
     positionOrders(positionId, query) {
       const pos = [closedGatePos, closedBgPos, attentionPos, openPos].find(x => x.id === positionId) ?? closedGatePos;
@@ -464,8 +473,10 @@ describe('cex-wick browser', { concurrency: 2 }, () => {
     for (const [label, size] of [['desktop-1280', viewport], ['mobile-390', mobile]]) {
       const page = await openPage(t, browser, site, size);
       const postedPaths = [];
+      const recordingReads = [];
       page.on('request', req => {
         if (req.method() === 'POST') postedPaths.push(new URL(req.url()).pathname);
+        if (req.url().includes('/api/cex-wick/recording/')) recordingReads.push(new URL(req.url()));
       });
 
       await page.goto(`${site.origin}/#/cex-wick`);
@@ -530,16 +541,91 @@ describe('cex-wick browser', { concurrency: 2 }, () => {
       await page.locator('[data-cex-wick-order-detail]').waitFor();
       await page.getByRole('button', { name: 'Binance 对冲腿' }).click();
       await page.getByText('cwh-wif-hedge-1').first().waitFor();
-      if (label === 'desktop-1280') {
-        await page.locator('[data-cex-wick-recording] summary').click();
-        await page.locator('[data-recording-table]').selectOption('trades');
-        assert.equal(await page.locator('[data-recording-venue] option[value="binance"]').isDisabled(), true);
-        await page.locator('[data-recording-pick-symbol="WIFUSDT"]').click();
-        await page.locator('[data-recording-table]').selectOption('books');
-        await page.locator('[data-recording-query]').click();
-        await page.locator('[data-cex-wick-recording]').getByText('插针触发').first().waitFor();
-      }
+      const panel = page.locator('[data-cex-wick-recording]');
+      const toggle = panel.locator('summary');
+      const session = panel.getByText('cw-s-1-1700000000000', { exact: true });
+      const table = panel.locator('[data-recording-table]');
+      const venue = panel.locator('[data-recording-venue]');
+      const symbol = panel.locator('[data-recording-symbol]');
+      const query = panel.locator('[data-recording-query]');
+      const rows = panel.locator('[data-recording-samples] tbody tr');
+      const hotspot = panel.locator('[data-recording-pick-symbol="WIFUSDT"]');
+      assert.deepEqual(recordingReads, [], '录制面板折叠时不读取统计和会话');
+      await toggle.click();
+      await session.waitFor();
+      await hotspot.waitFor();
+      assert.deepEqual(recordingReads.map(url => url.pathname.split('/').at(-1)).sort(), ['sessions', 'summary']);
+      await query.click();
+      await rows.first().waitFor();
+      assert.deepEqual(Object.fromEntries(recordingReads.at(-1).searchParams), { table: 'events', latest: '1', limit: '50' });
+      assert.equal(await rows.count(), 50);
+      assert.match(await rows.first().textContent(), /插针触发.*event-60/);
+      assert.match(await rows.last().textContent(), /event-11/);
       await checkLayout(page, `${label}:history`);
+      if (label === 'desktop-1280') {
+        const exportPath = '**/api/cex-wick/recording/export?*';
+        await page.route(exportPath, route => json(route, { message: '录制读取繁忙' }, 503), { times: 1 });
+        await query.click();
+        await panel.getByRole('alert').filter({ hasText: /录制读取繁忙.*已过期/ }).waitFor();
+        assert.equal(await rows.count(), 50, '同一条件下刷新失败时保留已标明过期的结果');
+        await page.route(exportPath, route => route.fulfill({ status: 200, body: 'null' }), { times: 1 });
+        await query.click();
+        await panel.getByRole('alert').filter({ hasText: /响应无法解析，请重新查询/ }).waitFor();
+        await page.route(exportPath, route => json(route, mock.views.recordingExport({ table: 'events', limit: 50 })), { times: 1 });
+        await query.click();
+        await panel.getByRole('alert').filter({ hasText: /未返回倒序样本.*已过期/ }).waitFor();
+        assert.match(await rows.first().textContent(), /event-60/, '回滚后旧接口的正序响应不能冒充最近样本');
+        await table.selectOption('trades');
+        assert.equal(await rows.count(), 0);
+        assert.equal(await panel.getByRole('alert').count(), 0);
+        assert.equal(await venue.locator('option[value="binance"]').isDisabled(), true);
+        assert.equal(await query.isDisabled(), true);
+        await symbol.fill('wifusdt');
+        assert.equal(await query.isDisabled(), true, '逐笔缺场所');
+        await venue.selectOption('gate');
+        await symbol.fill(' ');
+        assert.equal(await query.isDisabled(), true, '逐笔缺合约');
+        assert.equal(recordingReads.filter(url => url.pathname.endsWith('/export')).length, 4);
+        await symbol.fill(' wifusdt ');
+        await query.click();
+        await rows.first().waitFor();
+        assert.deepEqual(Object.fromEntries(recordingReads.at(-1).searchParams),
+          { table: 'trades', latest: '1', limit: '50', venue: 'gate', symbol: 'WIFUSDT' });
+        await table.selectOption('books');
+        await venue.selectOption('binance');
+        const held = await nextRequest(page, exportPath);
+        await query.click();
+        const stale = await held.taken;
+        await hotspot.click();
+        assert.equal(await venue.inputValue(), 'gate');
+        assert.equal(await query.isEnabled(), true);
+        await query.click();
+        await rows.filter({ hasText: 'gate' }).waitFor();
+        await lateReply(stale, { table: 'books', latest: true, nextAfter: null, items: [{ venue: 'binance', symbol: 'WIFUSDT', bid: '123' }] });
+        assert.match(await rows.first().textContent(), /gate.*1\.851/, '迟到的 Binance 响应不能覆盖热点所选的 Gate 盘口');
+        await venue.selectOption('binance');
+        await table.selectOption('scans');
+        assert.equal(await venue.inputValue(), 'all');
+        assert.equal(await venue.locator('option[value="binance"]').isDisabled(), true);
+        await hotspot.click();
+        await query.click();
+        await rows.filter({ hasText: '入选 1 · 排除 0 · L205 隔离 0' }).waitFor();
+        assert.deepEqual(Object.fromEntries(recordingReads.at(-1).searchParams),
+          { table: 'scans', latest: '1', limit: '50', venue: 'gate', symbol: 'WIFUSDT' });
+        const refreshing = await nextRequest(page, exportPath);
+        await query.click();
+        const inFlight = await refreshing.taken;
+        await toggle.click();
+        await toggle.getByText('展开详情').waitFor();
+        await lateReply(inFlight, mock.views.recordingExport({ table: 'scans', latest: true }));
+        const foldedCount = recordingReads.length;
+        await hidden(page, true);
+        await hidden(page, false);
+        assert.equal(recordingReads.length, foldedCount, '收起后恢复前台也不应刷新录制');
+        await toggle.click();
+        await session.waitFor();
+        assert.equal(await rows.count(), 0, '重新展开不恢复上次样本');
+      }
 
       // 旧 #/aster-wick 路由必须无报错回落到默认运行状态页
       await page.goto(`${site.origin}/#/aster-wick`);

@@ -16,6 +16,36 @@ export interface CapYtSourceHealth {
   detail?: string;
 }
 
+export const CAP_YT_PRICE_MAX_AGE_MS = 180_000;
+export const CAP_YT_FUNDING_MAX_AGE_MS = 300_000;
+// 与 asset/positions-service.ts 的 STALE_AFTER 同口径，满 90 秒即过期。
+const POSITIONS_STALE_MS = 90_000;
+
+export function capYtFreshAt(at: number | null | undefined, now: number, maxAgeMs: number): at is number {
+  return typeof at === 'number' && Number.isFinite(at) && at > 0 && at <= now && now - at <= maxAgeMs;
+}
+
+type CollectedSources = Omit<CapYtSnapshotView['sources'], 'morpho' | 'positions' | 'funding'>
+  & Partial<Pick<CapYtSnapshotView['sources'], 'morpho' | 'positions' | 'funding'>>;
+
+/** 快照重建和浏览器等待下一轮时共用。仅允许有效数据过期，恢复须由采集端确认。 */
+export function capYtSourcesAt(sources: CollectedSources, now: number, staleAfterMs: number) {
+  function check(source: CapYtSourceHealth | undefined, label: string, maxAgeMs = staleAfterMs): CapYtSourceHealth {
+    if (!source) return { ok: false, at: null, error: null };
+    if (!source.ok || capYtFreshAt(source.at, now, maxAgeMs)) return source;
+    return { ...source, ok: false, error: label + '时间异常或已过期' };
+  }
+  return {
+    ...sources,
+    cap: check(sources.cap, '活动快照'),
+    rpc: check(sources.rpc, '区块'),
+    asset: check(sources.asset, '钱包'),
+    price: check(sources.price, 'CAP 价格', Math.min(staleAfterMs, CAP_YT_PRICE_MAX_AGE_MS)),
+    funding: check(sources.funding, '资金费率', CAP_YT_FUNDING_MAX_AGE_MS),
+    positions: check(sources.positions, '自动持仓', Math.min(staleAfterMs, POSITIONS_STALE_MS - 1)),
+  };
+}
+
 export interface CapYtWalletInput {
   accountReadAt?: number | null;
   accountYtTotal?: number | null;
@@ -85,7 +115,21 @@ export interface CapYtFundingVenueView {
   fundingAnnualizedPct: number | null;
   openInterestUsd: number | null;
   source: 'platform' | 'public';
+  /** 有报价时为实际报价时间，只有费率时为费率时间。 */
   updatedAt: number | null;
+  fundingAt?: number | null;
+}
+
+export function capYtVenueAt(row: CapYtFundingVenueView, now: number, staleAfterMs: number): CapYtFundingVenueView {
+  const markOk = capYtFreshAt(row.updatedAt, now, Math.min(staleAfterMs, CAP_YT_PRICE_MAX_AGE_MS));
+  const rateAt = row.fundingAt === undefined ? row.updatedAt : row.fundingAt;
+  const rateOk = capYtFreshAt(rateAt, now, CAP_YT_FUNDING_MAX_AGE_MS);
+  return {
+    ...row,
+    markPriceUsd: markOk ? row.markPriceUsd : null,
+    fundingRatePeriod: rateOk ? row.fundingRatePeriod : null,
+    fundingAnnualizedPct: rateOk ? row.fundingAnnualizedPct : null,
+  };
 }
 
 export interface CapYtScenarioRow {
@@ -278,6 +322,8 @@ export interface CapYtSnapshotView {
     cap: CapYtSourceHealth;
     pendle: CapYtSourceHealth;
     price: CapYtSourceHealth;
+    funding: CapYtSourceHealth;
+    positions: CapYtSourceHealth;
     asset: CapYtSourceHealth;
     morpho: CapYtSourceHealth;
   };
@@ -361,16 +407,38 @@ export function computeYtExpectedCashYieldUsd(
 /** 从 Asset HubPositions 提取基础标的精确为 CAP 的永续空单。 */
 export function extractCapShortHedgesFromAsset(positions: HubPositions | null | undefined): CapYtHedgePositionView[] {
   if (!positions || !Array.isArray(positions.exchanges)) return [];
+  return readCapHedges(positions, Date.now()).hedges;
+}
+
+export function readCapHedges(positions: HubPositions, now: number) {
   const out: CapYtHedgePositionView[] = [];
+  let configured = false;
+  let at = now;
+  let error: string | null = null;
   for (const exchange of positions.exchanges) {
     for (const account of exchange.accounts) {
+      if (!account.configured) continue;
+      configured = true;
+      let hasPerpetual = false;
       for (const scope of account.scopes) {
+        if (/^options?$/i.test(scope.id) || (exchange.id === 'okx' && /^(futures|margin)$/i.test(scope.id))) continue;
+        hasPerpetual = true;
+        // generatedAt 随读取刷新，sourceUpdatedAt 是仓位变更时间。空仓和有仓都以该范围的 fetchedAt 为准。
+        const fetchedAt = Date.parse(scope.fetchedAt ?? '');
+        if (scope.status !== 'live' || scope.error || !capYtFreshAt(fetchedAt, now, POSITIONS_STALE_MS - 1)) {
+          error = '部分永续持仓读取失败、尚未就绪或已过期';
+        } else {
+          at = Math.min(at, fetchedAt);
+        }
         if (scope.status !== 'live' && scope.status !== 'stale') continue;
         for (const pos of scope.positions) {
           if (pos.side !== 'short') continue;
           if (!isCapPerpSymbol(pos.symbol, pos.instrumentId)) continue;
           const rawQty = parsePosDec(pos.quantity);
-          if (rawQty === null) continue;
+          if (rawQty === null) {
+            error = '部分 CAP 空单数量不可用';
+            continue;
+          }
           const unitRaw = (pos.quantityUnit || '').trim();
           const unitUpper = unitRaw.toUpperCase();
           const contractSize = parsePosDec(pos.contractSize);
@@ -400,7 +468,10 @@ export function extractCapShortHedgesFromAsset(positions: HubPositions | null | 
             // 无法识别的非 CAP 计量单位：保守跳过，避免静默误算
             qty = null;
           }
-          if (qty === null || !Number.isFinite(qty) || qty <= 0) continue;
+          if (qty === null || !Number.isFinite(qty) || qty <= 0) {
+            error = '部分 CAP 空单数量无法换算';
+            continue;
+          }
           const notional = parsePosDec(pos.notional) ?? (mark !== null ? qty * mark : entry !== null ? qty * entry : null);
           const upnl = parseAnyDec(pos.unrealizedPnl);
           const parsedUpdated = pos.sourceUpdatedAt ? Date.parse(pos.sourceUpdatedAt) : (scope.fetchedAt ? Date.parse(scope.fetchedAt) : NaN);
@@ -420,9 +491,10 @@ export function extractCapShortHedgesFromAsset(positions: HubPositions | null | 
           });
         }
       }
+      if (!hasPerpetual) error = '缺少永续持仓数据';
     }
   }
-  return out;
+  return { hedges: out, configured, at, error };
 }
 
 const SCENARIO_TARGETS = [
@@ -449,7 +521,7 @@ export interface BuildCapYtSnapshotInput {
   funding: readonly CapYtFundingVenueView[];
   morphoMarkets?: readonly CapYtMorphoMarketInput[];
   alertsSummary?: CapYtAlertsSummary;
-  sources: Omit<CapYtSnapshotView['sources'], 'morpho'> & { morpho?: CapYtSourceHealth };
+  sources: CollectedSources;
   storage: { degraded: boolean; error: string | null };
 }
 
@@ -493,11 +565,11 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   const capPerMillionYtPerDay = ytTotal !== null && ytTotal > 0 ? dailyEmissionCap * (1_000_000 / ytTotal) : null;
 
   const ytPriceUsd = finiteNonNeg(market.ytPriceUsd);
-  const capPriceUsd = finiteNonNeg(market.capPriceUsd);
+  const sources = capYtSourcesAt(input.sources, now, staleAfterMs);
+  const capPriceUsd = sources.price.ok ? finiteNonNeg(market.capPriceUsd) : null;
   const underlyingApy = finiteNum(market.underlyingApy);
 
-  const fresh = (source: CapYtSourceHealth) => source.ok && source.at !== null && source.at <= now && now - source.at <= staleAfterMs;
-  const stale = !fresh(input.sources.cap);
+  const stale = !sources.cap.ok;
   const epoch = Date.parse(campaign.asOf ?? '');
   const walletErrors = input.wallets.map(w => {
     if (w.error) return w.error;
@@ -511,7 +583,8 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
   // Replace the group's entire snapshot balance together. Mixing per-wallet fallbacks counts a transfer twice.
   const eligibleSum = input.wallets.reduce((sum, w) => sum + (finiteNonNeg(w.eligibleYt) ?? 0), 0);
   const balanceSum = input.wallets.reduce((sum, w) => sum + (finiteNonNeg(w.onchainYt) ?? 0), 0);
-  const balancesValid = !stale && fresh(input.sources.rpc) && input.sources.asset.ok
+  const hasWallets = input.assetEnabled && input.assetImported && input.wallets.length > 0;
+  const balancesValid = hasWallets && !stale && sources.rpc.ok && sources.asset.ok
     && !walletErrors.some(Boolean) && input.wallets.every(w => finiteNonNeg(w.onchainYt) !== null)
     && onchainTotalSupply !== null && balanceSum <= onchainTotalSupply && ytTotal !== null && eligibleSum <= ytTotal;
   const adjustedTotal = ytTotal === null ? null : ytTotal - eligibleSum + balanceSum;
@@ -698,7 +771,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
     const remPool = remainingFor(spec.pool);
     if (!balancesValid || (spec.id === 'current' && projectedTotal === null) || spec.yt < totalEffectiveYt) {
       return {
-        id: spec.id, label: spec.label + (spec.yt < totalEffectiveYt ? ' · 规模不足' : ' · 数据不一致'),
+        id: spec.id, label: spec.label + (!hasWallets ? ' · 等待配置钱包' : spec.yt < totalEffectiveYt ? ' · 规模不足' : ' · 数据不一致'),
         targetYtTotal: spec.yt, poolCap: spec.pool, remainingPoolCap: roundNum(remPool, 2) ?? 0,
         mySharePct: null, expectedRemainingCap: null, expectedTotalCap: null, expectedCapValueUsd: null,
         expectedTotalReturnUsd: null, netPnlUsd: null, roiPct: null, breakevenCapPriceUsd: null, hedgedNetPnlUsd: null,
@@ -803,8 +876,8 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
       enabled: input.assetEnabled,
       imported: input.assetImported,
       evmWalletCount: wallets.length,
-      positionsStatus: input.positionsStatus,
-      positionsError: input.positionsError,
+      positionsStatus: sources.positions.ok ? input.positionsStatus : 'unavailable',
+      positionsError: sources.positions.error ?? input.positionsError,
     },
     campaign: {
       asOf: campaign.asOf,
@@ -837,7 +910,7 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
       volume24hUsd: roundNum(finiteNonNeg(market.volume24hUsd), 2),
       totalTvlUsd: roundNum(finiteNonNeg(market.totalTvlUsd), 2),
       capPriceUsd: roundNum(capPriceUsd, 5),
-      capPriceSource: market.capPriceSource,
+      capPriceSource: capPriceUsd !== null ? market.capPriceSource : null,
     },
     position: {
       totalOnchainYt: roundNum(balanceSum, 4) ?? 0,
@@ -875,11 +948,11 @@ export function buildCapYtSnapshot(input: BuildCapYtSnapshotInput): CapYtSnapsho
     },
     wallets,
     scenarios,
-    funding: [...input.funding],
+    funding: input.funding.map(row => capYtVenueAt(row, now, staleAfterMs)),
     morpho: morphoSummary,
     alertsSummary,
     sources: {
-      ...input.sources,
+      ...sources,
       morpho: morphoHealth,
     },
     storage: input.storage,

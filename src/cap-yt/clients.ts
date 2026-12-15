@@ -34,6 +34,7 @@ import {
   CAP_YT_DECIMALS,
   CAP_YT_LOG_CHUNK_BLOCKS,
   CAP_YT_LOG_MAX_CHUNKS_PER_POLL,
+  CAP_YT_LOG_MAX_ROWS,
   CAP_YT_MORPHO_CORE_MARKET,
   CAP_YT_URLS,
   ERC20_TRANSFER_TOPIC,
@@ -42,6 +43,10 @@ import {
   sanitizeCapYtError,
 } from './contracts.ts';
 import {
+  CAP_YT_FUNDING_MAX_AGE_MS,
+  CAP_YT_PRICE_MAX_AGE_MS,
+  capYtFreshAt,
+  capYtVenueAt,
   roundNum,
   type CapYtCampaignInput,
   type CapYtFundingVenueView,
@@ -62,8 +67,6 @@ const MORPHO_ERROR_COOLDOWN_MS = 30_000;
 const MORPHO_RATE_LIMIT_COOLDOWN_MS = 45_000;
 const LOG_ERROR_COOLDOWN_MS = 30_000;
 const LOG_RATE_LIMIT_COOLDOWN_MS = 45_000;
-const PLATFORM_PRICE_STALE_MS = 180_000;
-const PLATFORM_FUNDING_STALE_MS = 300_000;
 const MAX_FUTURE_MS = 60_000;
 const OI_HTTP_TIMEOUT_MS = 6_000;
 const OI_ERROR_COOLDOWN_MS = 30_000;
@@ -109,6 +112,7 @@ export interface CapPerpetualQuoteInput {
   last: number | null;
   markAt?: number | null;
   bidAskAt?: number | null;
+  lastAt?: number | null;
   fundingAt?: number | null;
   fundingRate: number | null;
   fundingIntervalHours: number | null;
@@ -144,6 +148,7 @@ export interface CapAccountApiResult {
 export interface CapPriceFundingResult {
   capPriceUsd: number | null;
   capPriceSource: string | null;
+  capPriceAt?: number | null;
   funding: CapYtFundingVenueView[];
   errors: string[];
 }
@@ -253,21 +258,26 @@ function findLighterCapBook(booksRaw: unknown): Record<string, unknown> | null {
   return fallback;
 }
 
-/**
- * Bybit V5 linear tickers 同时返回双边汇总（openInterest / openInterestValue）与单边口径
- * （singleOpenInterest / singleOpenInterestValue）。统一换算为单边 USD。
- */
-function parseBybitSingleOiUsd(item: Record<string, unknown>, markFallback: number | null): number | null {
+// Defer quantity conversion until the row's final quote is known. A ticker
+// returned by the OI endpoint can back its own amount, never the platform price.
+type SingleOi = { usd: number | null } | { qty: number | null; ticker?: number | null; fallbackUsd?: number | null };
+
+function singleOiUsd(oi: SingleOi, selectedMark: number | null, tickerFresh: boolean): number | null {
+  if ('usd' in oi) return roundNum(oi.usd, 2);
+  const price = selectedMark ?? (tickerFresh ? oi.ticker : null);
+  return roundNum(oi.qty !== null && price != null && price > 0 ? oi.qty * price : oi.fallbackUsd ?? null, 2);
+}
+
+function parseBybitSingleOi(item: Record<string, unknown>): SingleOi {
   const singleUsd = toNonNeg(item.singleOpenInterestValue);
-  if (singleUsd !== null) return singleUsd;
-  const mark = markFallback ?? toPos(item.markPrice) ?? toPos(item.lastPrice);
+  if (singleUsd !== null) return { usd: singleUsd };
+  const ticker = toPos(item.markPrice) ?? toPos(item.lastPrice);
   const singleQty = toNonNeg(item.singleOpenInterest);
-  if (singleQty !== null && mark !== null) return singleQty * mark;
   const bothUsd = toNonNeg(item.openInterestValue);
-  if (bothUsd !== null) return bothUsd / 2;
+  if (singleQty !== null) return { qty: singleQty, ticker, fallbackUsd: bothUsd === null ? null : bothUsd / 2 };
+  if (bothUsd !== null) return { usd: bothUsd / 2 };
   const bothQty = toNonNeg(item.openInterest);
-  if (bothQty !== null && mark !== null) return (bothQty / 2) * mark;
-  return null;
+  return { qty: bothQty === null ? null : bothQty / 2, ticker };
 }
 
 function parseVariationalOiUsd(capRow: Record<string, unknown>): number | null {
@@ -386,16 +396,16 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
     oiCooldownUntil.set(venueKey, t + OI_ERROR_COOLDOWN_MS);
   }
 
-  async function fetchVenueOpenInterestUsd(
+  async function fetchVenueOpenInterest(
     key: string,
     existing: CapYtFundingVenueView,
     tNow: number,
     signal?: AbortSignal,
-  ): Promise<number | null> {
+  ): Promise<SingleOi | null> {
     if ((oiCooldownUntil.get(key) ?? 0) > tNow) return null;
     const oiTimeoutMs = Math.min(httpTimeoutMs, OI_HTTP_TIMEOUT_MS);
     try {
-      let oiUsd: number | null = null;
+      let oi: SingleOi | null = null;
       switch (key) {
         case 'binance':
         case 'aster': {
@@ -411,8 +421,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
           });
           if (!isRecord(raw)) throw new Error('OI 返回格式无效');
           if (typeof raw.symbol === 'string' && raw.symbol.trim().toUpperCase() !== sym) return null;
-          const qty = toNonNeg(raw.openInterest);
-          oiUsd = qty !== null ? qty * existing.markPriceUsd : null;
+          oi = { qty: toNonNeg(raw.openInterest) };
           break;
         }
         case 'bybit': {
@@ -431,7 +440,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
           const list = isRecord(raw.result) && Array.isArray(raw.result.list) ? raw.result.list : [];
           const item = list.find(d => isRecord(d) && String(d.symbol ?? '').toUpperCase() === sym)
             ?? (list.length === 1 && isRecord(list[0]) && !list[0].symbol ? list[0] : null);
-          oiUsd = isRecord(item) ? parseBybitSingleOiUsd(item, existing.markPriceUsd) : null;
+          oi = isRecord(item) ? parseBybitSingleOi(item) : null;
           break;
         }
         case 'okx': {
@@ -452,8 +461,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
             ?? (data.length === 1 && isRecord(data[0]) && !data[0].instId ? data[0] : null);
           if (isRecord(item)) {
             const directUsd = toNonNeg(item.oiUsd);
-            const oiCcy = toNonNeg(item.oiCcy);
-            oiUsd = directUsd ?? (oiCcy !== null && existing.markPriceUsd !== null && existing.markPriceUsd > 0 ? oiCcy * existing.markPriceUsd : null);
+            oi = directUsd !== null ? { usd: directUsd } : { qty: toNonNeg(item.oiCcy) };
           }
           break;
         }
@@ -475,8 +483,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
           const list = isRecord(raw.data) && Array.isArray(raw.data.openInterestList) ? raw.data.openInterestList : [];
           const item = list.find(d => isRecord(d) && String(d.symbol ?? '').toUpperCase() === sym)
             ?? (list.length === 1 && isRecord(list[0]) && !list[0].symbol ? list[0] : null);
-          const size = isRecord(item) ? toNonNeg(item.size) : null;
-          oiUsd = size !== null ? size * existing.markPriceUsd : null;
+          oi = isRecord(item) ? { qty: toNonNeg(item.size) } : null;
           break;
         }
         case 'gate': {
@@ -496,8 +503,9 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
           if (isRecord(ticker)) {
             const totalSize = toNonNeg(ticker.total_size);
             const mult = spec?.quantoMultiplier ?? toPos(ticker.quanto_multiplier);
-            const mark = existing.markPriceUsd ?? toPos(ticker.mark_price) ?? toPos(ticker.last);
-            oiUsd = totalSize !== null && mult !== null && mark !== null ? totalSize * mult * mark : null;
+            if (totalSize !== null && mult !== null) {
+              oi = { qty: totalSize * mult, ticker: toPos(ticker.mark_price) ?? toPos(ticker.last) };
+            }
           }
           break;
         }
@@ -508,9 +516,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
             label: 'Lighter CAP 未平仓量',
           });
           const capBook = findLighterCapBook(booksRaw);
-          const oiTokens = capBook ? toNonNeg(capBook.open_interest) : null;
-          const mark = existing.markPriceUsd ?? (capBook ? (toPos(capBook.mark_price) ?? toPos(capBook.last_trade_price)) : null);
-          oiUsd = oiTokens !== null && mark !== null ? oiTokens * mark : null;
+          if (capBook) oi = { qty: toNonNeg(capBook.open_interest), ticker: toPos(capBook.mark_price) ?? toPos(capBook.last_trade_price) };
           break;
         }
         case 'variational': {
@@ -521,14 +527,14 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
           });
           const listings = isRecord(raw) && Array.isArray(raw.listings) ? raw.listings : [];
           const capRow = listings.find(item => isRecord(item) && String(item.ticker ?? '').toUpperCase() === 'CAP');
-          oiUsd = isRecord(capRow) ? parseVariationalOiUsd(capRow) : null;
+          if (isRecord(capRow)) oi = { usd: parseVariationalOiUsd(capRow) };
           break;
         }
         default:
           return null;
       }
       oiCooldownUntil.delete(key);
-      return roundNum(oiUsd, 2);
+      return oi;
     } catch (err) {
       recordOiFailure(key, err, signal);
       return null;
@@ -779,31 +785,26 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
     const venuesByKey = new Map<string, CapYtFundingVenueView>();
     const tNow = now();
 
-    const isFreshTs = (ts: number | null | undefined, maxAgeMs: number): ts is number =>
-      typeof ts === 'number' && Number.isFinite(ts) && tNow - ts <= maxAgeMs && ts <= tNow + MAX_FUTURE_MS;
-
-    for (const q of platformQuotes) {
-      if (!isPlatformCapQuote(q)) continue;
-      const key = q.exchange.trim().toLowerCase();
-      if (!key) continue;
-      const markVal = toPos(q.mark);
+    function platformVenue(key: string, q: CapPerpetualQuoteInput, at: number): CapYtFundingVenueView {
+      const fresh = (ts: number | null | undefined, limit: number) =>
+        capYtFreshAt(ts, tNow, limit) && capYtFreshAt(ts, at, limit);
+      // receivedAt 也会随费率更新，不能作为价格或费率的替代时间。
+      const markVal = fresh(q.markAt, CAP_YT_PRICE_MAX_AGE_MS) ? toPos(q.mark) : null;
       const bidVal = toPos(q.bid);
       const askVal = toPos(q.ask);
-      const lastVal = toPos(q.last);
-      const rawMark = markVal ?? (bidVal !== null && askVal !== null ? (bidVal + askVal) / 2 : lastVal);
-      const priceAt = markVal !== null
-        ? (q.markAt ?? q.receivedAt)
-        : (bidVal !== null && askVal !== null ? (q.bidAskAt ?? q.receivedAt) : q.receivedAt);
-      const freshMark = rawMark !== null && isFreshTs(priceAt, PLATFORM_PRICE_STALE_MS) ? rawMark : null;
+      const mid = bidVal !== null && askVal !== null && fresh(q.bidAskAt, CAP_YT_PRICE_MAX_AGE_MS)
+        ? (bidVal + askVal) / 2 : null;
+      const last = fresh(q.lastAt, CAP_YT_PRICE_MAX_AGE_MS) ? toPos(q.last) : null;
+      const freshMark = markVal ?? mid ?? last;
+      const priceAt = markVal !== null ? q.markAt : mid !== null ? q.bidAskAt : q.lastAt;
 
-      const fundingAt = q.fundingAt ?? q.receivedAt;
-      const fundingFresh = isFreshTs(fundingAt, PLATFORM_FUNDING_STALE_MS);
+      const fundingAt = q.fundingAt;
+      const fundingFresh = fresh(fundingAt, CAP_YT_FUNDING_MAX_AGE_MS);
       const rate = fundingFresh ? toFinite(q.fundingRate) : null;
       const intervalHours = fundingFresh ? toPos(q.fundingIntervalHours) : null;
       const annPct = rate !== null && intervalHours !== null ? rate * ((365 * 24) / intervalHours) * 100 : null;
-      if (freshMark === null && rate === null) continue;
 
-      venuesByKey.set(key, {
+      return {
         venue: VENUE_LABELS[key] ?? q.exchange,
         symbol: q.symbol,
         markPriceUsd: roundNum(freshMark, 5),
@@ -812,8 +813,20 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         fundingAnnualizedPct: roundNum(annPct, 2),
         openInterestUsd: null,
         source: 'platform',
-        updatedAt: freshMark !== null ? priceAt : fundingAt,
-      });
+        updatedAt: (freshMark !== null ? priceAt : fundingAt) ?? null,
+        fundingAt: rate !== null ? fundingAt : null,
+      };
+    }
+
+    const platformByKey = new Map<string, CapPerpetualQuoteInput>();
+    for (const q of platformQuotes) {
+      if (!isPlatformCapQuote(q)) continue;
+      const key = q.exchange.trim().toLowerCase();
+      if (!key) continue;
+      const venue = platformVenue(key, q, tNow);
+      if (venue.markPriceUsd === null && venue.fundingRatePeriod === null) continue;
+      platformByKey.set(key, q);
+      venuesByKey.set(key, venue);
     }
 
     const errors: string[] = [];
@@ -821,11 +834,13 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
       const existing = venuesByKey.get(key);
       return !!existing && existing.markPriceUsd !== null && existing.fundingRatePeriod !== null && existing.intervalHours !== null;
     };
-    const needGate = !hasCompletePlatformVenue('gate');
+    const needGate = !hasCompletePlatformVenue('gate') && resolveCapQuoteAsset(venuesByKey.get('gate')?.symbol) === 'USDT';
     const needLighter = !hasCompletePlatformVenue('lighter');
     const needVar = !hasCompletePlatformVenue('variational');
 
     const mergePublicVenue = (key: string, pub: CapYtFundingVenueView): void => {
+      if (pub.markPriceUsd === null && pub.fundingRatePeriod === null) return;
+      pub.fundingAt = pub.fundingRatePeriod !== null ? pub.updatedAt : null;
       const existing = venuesByKey.get(key);
       if (!existing) {
         venuesByKey.set(key, pub);
@@ -842,7 +857,9 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         intervalHours: mergedInterval,
         fundingAnnualizedPct: mergedAnn,
         openInterestUsd: existing.openInterestUsd ?? pub.openInterestUsd,
-        updatedAt: existing.updatedAt ?? pub.updatedAt,
+        updatedAt: existing.markPriceUsd === null && pub.markPriceUsd !== null ? pub.updatedAt : existing.updatedAt,
+        source: existing.markPriceUsd === null && pub.markPriceUsd !== null ? pub.source : existing.source,
+        fundingAt: existing.fundingRatePeriod === null ? pub.fundingAt : existing.fundingAt,
       });
     };
 
@@ -869,7 +886,8 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         : Promise.resolve(null),
       needLighter
         ? Promise.all([
-            fetchJson(fetcher, CAP_YT_URLS.lighterFundingUrl, { signal, timeoutMs: httpTimeoutMs, label: 'Lighter 资金费' }),
+            fetchJson(fetcher, CAP_YT_URLS.lighterFundingUrl, { signal, timeoutMs: httpTimeoutMs, label: 'Lighter 资金费' })
+              .catch(error => { errors.push(sanitizeCapYtError(error, 'Lighter 资金费失败')); return null; }),
             fetchJson(fetcher, CAP_YT_URLS.lighterBooksUrl, { signal, timeoutMs: httpTimeoutMs, label: 'Lighter 合约目录' }).catch(() => null),
           ])
         : Promise.resolve(null),
@@ -878,16 +896,29 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         : Promise.resolve(null),
       oiTargets.length > 0
         ? Promise.all(
-            oiTargets.map(async ([key, existing]) => [key, await fetchVenueOpenInterestUsd(key, existing, tNow, signal)] as const),
+            oiTargets.map(async ([key, existing]) => [key, await fetchVenueOpenInterest(key, existing, tNow, signal)] as const),
           )
-        : Promise.resolve([] as Array<readonly [string, number | null]>),
+        : Promise.resolve([] as Array<readonly [string, SingleOi | null]>),
     ]);
 
+    // Re-evaluate the original candidates before merging public data. OI requests
+    // may outlive the preferred mark even though the book or last trade is fresh.
+    const selectedAt = now();
+    const openInterest = new Map(oiRes.status === 'fulfilled' ? oiRes.value : []);
+    if (selectedAt !== tNow) {
+      for (const [key, q] of platformByKey) venuesByKey.set(key, platformVenue(key, q, selectedAt));
+    }
+
     let llamaPrice: number | null = null;
+    let llamaAt: number | null = null;
     if (llamaRes.status === 'fulfilled' && isRecord(llamaRes.value) && isRecord(llamaRes.value.coins)) {
       const key = `ethereum:${CAP_YT_CONTRACTS.capToken}`;
       const coin = llamaRes.value.coins[key] ?? llamaRes.value.coins[key.toLowerCase()];
-      if (isRecord(coin)) llamaPrice = toPos(coin.price);
+      if (isRecord(coin)) {
+        const seconds = toPos(coin.timestamp);
+        llamaAt = seconds === null ? null : seconds * 1000;
+        if (capYtFreshAt(llamaAt, tNow, CAP_YT_PRICE_MAX_AGE_MS)) llamaPrice = toPos(coin.price);
+      }
     } else if (llamaRes.status === 'rejected') {
       errors.push(sanitizeCapYtError(llamaRes.reason, 'DefiLlama 失败'));
     }
@@ -904,7 +935,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         const annPct = rate !== null ? rate * ((365 * 24) / intervalHours) * 100 : null;
         const totalSize = toNonNeg(ticker.total_size);
         const mult = gateSpec?.quantoMultiplier ?? toPos(ticker.quanto_multiplier);
-        const oiUsd = totalSize !== null && mult !== null && mark !== null ? totalSize * mult * mark : null;
+        if (totalSize !== null && mult !== null) openInterest.set('gate', { qty: totalSize * mult });
         mergePublicVenue('gate', {
           venue: 'Gate',
           symbol: 'CAP_USDT',
@@ -912,7 +943,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
           fundingRatePeriod: roundNum(rate, 6),
           intervalHours,
           fundingAnnualizedPct: roundNum(annPct, 2),
-          openInterestUsd: roundNum(oiUsd, 2),
+          openInterestUsd: null,
           source: 'public',
           updatedAt: tNow,
         });
@@ -929,6 +960,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
       const rate = isRecord(capRate) ? toFinite(capRate.rate) : null;
       const mark = capBook ? (toPos(capBook.last_trade_price) ?? toPos(capBook.mark_price)) : null;
       const oiTokens = capBook ? toNonNeg(capBook.open_interest) : null;
+      if (oiTokens !== null) openInterest.set('lighter', { qty: oiTokens });
       if (rate !== null || mark !== null) {
         // Lighter /api/v1/funding-rates 返回 8 小时等价费率
         const intervalHours = 8;
@@ -940,7 +972,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
           fundingRatePeriod: roundNum(rate, 6),
           intervalHours,
           fundingAnnualizedPct: roundNum(annPct, 2),
-          openInterestUsd: oiTokens !== null && mark !== null ? roundNum(oiTokens * mark, 2) : null,
+          openInterestUsd: null,
           source: 'public',
           updatedAt: tNow,
         });
@@ -973,35 +1005,34 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
       errors.push(sanitizeCapYtError(varRes.reason, 'Variational 失败'));
     }
 
-    if (oiRes.status === 'fulfilled') {
-      for (const [key, oiUsd] of oiRes.value) {
-        if (oiUsd === null) continue;
-        const current = venuesByKey.get(key);
-        if (current && current.openInterestUsd === null) {
-          venuesByKey.set(key, { ...current, openInterestUsd: oiUsd });
-        }
-      }
-    }
-
+    const tickerFresh = capYtFreshAt(tNow, selectedAt, CAP_YT_PRICE_MAX_AGE_MS);
     const funding = [...venuesByKey.entries()]
       .sort(([a], [b]) => venueSortKey(a) - venueSortKey(b))
-      .map(([, v]) => v);
+      .map(([key, v]) => {
+        const row = capYtVenueAt(v, selectedAt, CAP_YT_PRICE_MAX_AGE_MS);
+        const oi = openInterest.get(key);
+        if (oi && row.openInterestUsd === null) row.openInterestUsd = singleOiUsd(oi, row.markPriceUsd, tickerFresh);
+        return row;
+      });
 
     let capPriceUsd: number | null = null;
     let capPriceSource: string | null = null;
+    let capPriceAt: number | null = null;
     for (const v of funding) {
       if (v.markPriceUsd !== null && v.markPriceUsd > 0) {
         capPriceUsd = v.markPriceUsd;
+        capPriceAt = v.updatedAt;
         capPriceSource = `${v.venue}${v.source === 'platform' ? ' (平台行情)' : ' 公开'}`;
         break;
       }
     }
-    if (capPriceUsd === null && llamaPrice !== null) {
+    if (capPriceUsd === null && llamaPrice !== null && capYtFreshAt(llamaAt, selectedAt, CAP_YT_PRICE_MAX_AGE_MS)) {
       capPriceUsd = roundNum(llamaPrice, 5);
       capPriceSource = 'DefiLlama';
+      capPriceAt = llamaAt;
     }
 
-    return { capPriceUsd, capPriceSource, funding, errors };
+    return { capPriceUsd, capPriceSource, capPriceAt, funding, errors };
   }
 
   function parseLltvValue(raw: unknown): number | null {
@@ -1238,7 +1269,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
             : 'eth_getLogs 返回格式无效';
           throw new Error(msg);
         }
-        if (raw.result.length > 4_000) {
+        if (raw.result.length > CAP_YT_LOG_MAX_ROWS) {
           throw new Error('eth_getLogs 返回条数超过上限');
         }
         logCooldownUntil.delete(url);

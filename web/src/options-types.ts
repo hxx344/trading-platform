@@ -1,6 +1,7 @@
 // The shapes of the options reads (GET /api/options/market, /preview, /state, /rfq) and writes (POST /api/options/plans,
 // /tasks, /rfq), as the options page reads them; the server side is src/options/engine.ts and src/options/rfq.ts.
 
+export type PaneRefreshRef = import('react').Ref<() => Promise<void>>;
 export type Side = 'Buy' | 'Sell';
 export type OptionType = 'Call' | 'Put';
 export type StrategyMode = 'iron_condor' | 'short_strangle' | 'trend_m50';
@@ -135,6 +136,8 @@ export interface TaskAccepted { taskId: string; status: TaskStatus; operation: '
 
 export interface Task {
   id: string; type: 'open' | 'close'; status: TaskStatus; planId: string; requestId: string;
+  /** Complete ledger, checked per order. Null means incomplete, absent only on older servers. */
+  amounts?: { gross: number; fee: number; net: number; currency: string | null } | null;
   acceptedAt: number; startedAt: number | null; finishedAt: number | null; stopRequested: boolean; stopRequestedAt: number | null;
   mode: TaskStrategyMode; legs: Record<string, PlanLeg & { chainPrice: number }>; links: string[];
   minNetIncomeUsd: number | null; maxNetCostUsd: number | null; netBlocked: boolean; riskBlocked: boolean;

@@ -1,12 +1,12 @@
 // 复制自 project-aggregation 工作台 modules/monitor/server/perpetual-funding-history.mjs（提交 c84ba27；改名免得与同目录的
-// perpetual-funding-history.ts 混淆），只改导入路径。
+// perpetual-funding-history.ts 混淆）。按历史结算周期补缺，并独立核对上市时间。
 import { createPerpetualFundingReader } from './perpetual-funding-reader.mjs';
-import { PERPETUAL_FUNDING_REFRESH_MS, PERPETUAL_FUNDING_STALE_MS, PERPETUAL_FUNDING_LOOKBACK_MS } from './perpetual-funding-history.ts';
-import { FUNDING_PUBLICATION_GRACE_MS, fundingGap, settlementSchedule, settlementSlot } from './funding-schedule.ts';
+import { PERPETUAL_FUNDING_REFRESH_MS, PERPETUAL_FUNDING_STALE_MS, PERPETUAL_FUNDING_LOOKBACK_MS, settlementGaps } from './perpetual-funding-history.ts';
+import { FUNDING_PUBLICATION_GRACE_MS, settlementSchedule, settlementSlot } from './funding-schedule.ts';
+import { confirmedListing, listingChanged, perpetualPriceIdentity as identityOf } from './perpetual-price-history.ts';
 
 const DAY = 86_400_000, CHUNK_MS = 4 * DAY, GAP_RETRY_MS = 3_600_000;
 const keyOf = quote => `${quote.exchange}:${quote.symbol}`;
-const identityOf = quote => JSON.stringify([quote.exchange, quote.symbol, quote.base, quote.quoteCurrency, quote.marketId ?? null, quote.multiplier ?? 1, quote.contractUnit ?? null, quote.collateralCurrency ?? null]);
 const hostOf = exchange => exchange === 'entropy' ? 'hyperliquid' : exchange;
 const invalid = () => Object.assign(new Error('历史资金费请求必须包含至多 30 个有效的当前合约组合'), { status: 400 });
 const timestamp = value => Number.isSafeInteger(value) && value >= 0;
@@ -25,8 +25,19 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
   reader ??= createPerpetualFundingReader({ clock, requestSpacingMs: hostSpacingMs });
   const cache = new Map(), hostUntil = new Map(), busyHosts = new Set(), jobs = new Set();
   let running = false, timer, order = 0, storageError = '', storageRetryAt = 0;
+  const snapshotQuotes = () => new Map(getSnapshot().quotes.map(quote => [keyOf(quote), quote]));
+  // The catalog owns identity and listing. A live ticker can publish new
+  // settlement terms before the next catalog refresh. Use one precedence rule
+  // for registration, dispatch, progress and completion.
+  function withFundingTerms(market, quote, listedAt) {
+    if (!quote || listingChanged(listedAt, confirmedListing(quote.listedAt, clock()))) return market;
+    const hours = quote.fundingIntervalHours, next = quote.nextFundingAt;
+    return { ...market,
+      fundingIntervalHours: Number.isFinite(hours) && hours > 0 && hours <= 24 ? hours : market.fundingIntervalHours,
+      nextFundingAt: Number.isSafeInteger(next) && next > 0 ? next : market.nextFundingAt };
+  }
   function empty(quote) {
-    return { key: keyOf(quote), exchange: quote.exchange, symbol: quote.symbol, identity: identityOf(quote), status: 'pending', fetchedAt: null, coverage: null, records: [], error: '', backfillComplete: false, nextRefreshAt: 0, cacheUpdatedAt: 0 };
+    return { key: keyOf(quote), exchange: quote.exchange, symbol: quote.symbol, identity: identityOf(quote), listedAt: confirmedListing(quote.listedAt, clock()), status: 'pending', fetchedAt: null, coverage: null, records: [], error: '', backfillComplete: false, nextRefreshAt: 0, cacheUpdatedAt: 0 };
   }
   function normalize(records, range) {
     if (!range || !timestamp(range.from) || !timestamp(range.to) || range.from > range.to || !Array.isArray(records) || records.length > 2000) throw Error('历史结算记录格式异常');
@@ -43,9 +54,11 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
       if (!saved || !saved.market || saved.key !== keyOf(saved.market) || saved.identity !== identityOf(saved.market) || saved.value?.key !== saved.key || saved.value.identity !== saved.identity || !timestamp(saved.lastAccessAt)) return null;
       const value = saved.value;
       if (!['pending', 'ready', 'error', 'unsupported'].includes(value.status) || typeof value.error !== 'string' || (value.fetchedAt !== null && !timestamp(value.fetchedAt)) || value.coverage?.to > clock() + 5000) return null;
-      const records = value.coverage ? normalize(value.records, value.coverage) : [];
+      const listedAt = confirmedListing(saved.market.listedAt, clock()) ?? confirmedListing(value.listedAt, clock());
+      if (listingChanged(listedAt, confirmedListing(value.listedAt, clock()))) return null;
+      const records = value.coverage ? normalize(value.records, value.coverage).filter(row => row.time >= (listedAt ?? 0)) : [];
       if (!value.coverage && (value.status === 'ready' || value.records?.length)) return null;
-      const entry = { ...saved, value: { ...value, records }, retryAt: timestamp(saved.retryAt) ? saved.retryAt : 0, backfillDueAt: timestamp(saved.backfillDueAt) ? saved.backfillDueAt : clock(), failures: Number.isInteger(saved.failures) ? Math.max(0, Math.min(saved.failures, 10)) : 0, lastScheduled: 0, controller: null, dirty: false };
+      const entry = { ...saved, value: { ...value, listedAt, records }, retryAt: timestamp(saved.retryAt) ? saved.retryAt : 0, backfillDueAt: timestamp(saved.backfillDueAt) ? saved.backfillDueAt : clock(), failures: Number.isInteger(saved.failures) ? Math.max(0, Math.min(saved.failures, 10)) : 0, lastScheduled: 0, controller: null, dirty: false };
       entry.gapRetryAt = timestamp(saved.gapRetryAt) ? saved.gapRetryAt : clock();
       if (timestamp(saved.hostRetryAt) && saved.hostRetryAt <= clock() + 900_000) hostUntil.set(hostOf(saved.market.exchange), Math.max(hostUntil.get(hostOf(saved.market.exchange)) ?? 0, saved.hostRetryAt));
       if (value.coverage) planSettlements(entry, false);
@@ -74,11 +87,45 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
   function reset(entry, market) {
     entry.controller?.abort();
     Object.assign(entry, { market, identity: identityOf(market), value: empty(market), retryAt: 0, backfillDueAt: clock(), gapRetryAt: 0, gapCursor: 0, gap: null, late: null, failures: 0, dirty: true });
+    persist(entry);
+  }
+  function bindMarket(entry, catalog, quote) {
+    const listedAt = confirmedListing(catalog.listedAt, clock());
+    const market = withFundingTerms(catalog, quote, listedAt ?? entry.value.listedAt);
+    if (entry.identity !== identityOf(market) || listingChanged(entry.value.listedAt, listedAt)) {
+      reset(entry, market);
+      return false;
+    }
+    const learned = listedAt !== null && entry.value.listedAt == null;
+    if (learned) {
+      entry.value.listedAt = listedAt;
+      entry.value.records = entry.value.records.filter(row => row.time >= listedAt);
+      entry.dirty = true;
+    }
+    const changed = market.fundingIntervalHours !== entry.market.fundingIntervalHours || market.nextFundingAt !== entry.market.nextFundingAt;
+    entry.market = { ...market, listedAt: entry.value.listedAt };
+    if (entry.value.coverage && (changed || learned)) { planSettlements(entry, false); entry.dirty = true; }
+    if (learned) persist(entry);
+    return true;
   }
   function planSettlements(entry, tailChecked) {
     const value = entry.value, { from, to } = value.coverage;
     const schedule = settlementSchedule(value.records, entry.market.fundingIntervalHours, entry.market.nextFundingAt);
+    value.schedule = schedule;
     entry.gap = entry.late = null;
+    value.backfillComplete = from <= Math.max(value.listedAt ?? 0, to - PERPETUAL_FUNDING_LOOKBACK_MS);
+    if (value.backfillComplete) {
+      const gaps = settlementGaps(value.records, schedule);
+      const cursor = timestamp(entry.gapCursor) ? entry.gapCursor : 0;
+      const gap = gaps.find(item => item.to > cursor) ?? gaps[0];
+      if (gap) {
+        // Rotate through long holes too, even when a repair returns an empty page.
+        const first = cursor < gap.from || cursor >= gap.to ? gap.from
+          : gap.from + (Math.floor((cursor - gap.from) / gap.interval) + 1) * gap.interval;
+        const start = Math.floor(first / 60_000) * 60_000;
+        entry.gap = { from: start, to: Math.min(Math.floor(gap.to / 60_000) * 60_000 + gap.interval - 1, start + CHUNK_MS - 1, to) };
+      }
+    }
     const last = value.records.at(-1);
     if (!schedule) {
       value.freshUntil = to + PERPETUAL_FUNDING_STALE_MS;
@@ -86,24 +133,21 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
       return;
     }
     const slot = settlementSlot(to, schedule);
-    if (slot >= from && (!last || last.time < slot)) entry.late = slot;
+    if (slot >= Math.max(from, value.listedAt ?? 0) && (!last || last.time < slot)) entry.late = slot;
     const due = entry.late ?? slot + schedule.interval;
     value.freshUntil = (last && entry.late !== null ? settlementSlot(last.time, schedule) + schedule.interval : due) + PERPETUAL_FUNDING_STALE_MS;
     value.nextRefreshAt = entry.late !== null && to >= due + FUNDING_PUBLICATION_GRACE_MS
       ? Math.max(to + PERPETUAL_FUNDING_REFRESH_MS, tailChecked ? clock() + PERPETUAL_FUNDING_REFRESH_MS : 0)
       : due + FUNDING_PUBLICATION_GRACE_MS;
-    if (value.backfillComplete) {
-      const gap = fundingGap(value.records, schedule, from, slot - schedule.interval, entry.gapCursor);
-      if (gap !== null) entry.gap = { from: gap, to: Math.min(to, gap + schedule.interval - 1) };
-    }
   }
   function taskFor(entry, now) {
     const previous = entry.value.coverage;
     // Bitget has page numbers only. Read its initial window once and publish
     // safe page progress; other venues use bounded time chunks.
     const chunk = entry.market.exchange === 'bitget' ? PERPETUAL_FUNDING_LOOKBACK_MS : CHUNK_MS;
-    if (!previous || previous.to < now - PERPETUAL_FUNDING_LOOKBACK_MS) return { priority: 1, dueAt: entry.backfillDueAt, reset: true, range: { from: Math.max(0, now - chunk), to: now } };
-    const target = Math.max(0, previous.to - PERPETUAL_FUNDING_LOOKBACK_MS);
+    const listedAt = entry.value.listedAt ?? 0;
+    if (!previous || previous.to < Math.max(listedAt, now - PERPETUAL_FUNDING_LOOKBACK_MS)) return { priority: 1, dueAt: entry.backfillDueAt, reset: true, range: { from: Math.max(listedAt, now - chunk), to: now } };
+    const target = Math.max(listedAt, previous.to - PERPETUAL_FUNDING_LOOKBACK_MS);
     const start = entry.late ?? previous.to;
     const refresh = now >= (entry.value.nextRefreshAt ?? 0) && now > previous.to
       ? { priority: 0, dueAt: entry.value.nextRefreshAt ?? 0, range: { from: start, to: Math.min(now, start + CHUNK_MS) } } : null;
@@ -125,12 +169,11 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
       combined.set(row.time, row.rate);
     }
     // Retain real anchors before the longest 30-day window, not an unbounded log.
-    coverage.from = Math.max(coverage.from, coverage.to - PERPETUAL_FUNDING_LOOKBACK_MS);
+    coverage.from = Math.max(coverage.from, entry.value.listedAt ?? 0, coverage.to - PERPETUAL_FUNDING_LOOKBACK_MS);
     const kept = normalize([...combined].filter(([time]) => time >= coverage.from && time <= coverage.to).map(([time, rate]) => ({ time, rate })), coverage);
-    entry.value = { ...entry.value, status: 'ready', fetchedAt: clock(), coverage, records: kept, error: '', cacheUpdatedAt: clock(), backfillComplete: coverage.from <= coverage.to - PERPETUAL_FUNDING_LOOKBACK_MS,
-    };
+    entry.value = { ...entry.value, status: 'ready', fetchedAt: clock(), coverage, records: kept, error: '', cacheUpdatedAt: clock() };
     if (repaired || !entry.gapRetryAt) entry.gapRetryAt = clock() + GAP_RETRY_MS;
-    if (repaired) entry.gapCursor = range.from;
+    if (repaired) entry.gapCursor = range.to;
     planSettlements(entry, range.to === coverage.to);
     entry.failures = 0; entry.retryAt = 0; entry.dirty = true;
     persist(entry);
@@ -138,21 +181,15 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
   async function collect() {
     if (!running) return;
     const now = clock(), candidates = [];
+    const quotes = !getQuote && cache.size ? snapshotQuotes() : null;
     for (const entry of cache.values()) {
       persist(entry);
-      if (entry.controller || now < entry.retryAt) continue;
       const market = getMarket(entry.market.exchange, entry.market.symbol);
       // Stored metadata is not an authority: wait for current discovery.
       if (!market || keyOf(market) !== entry.key || market.comparable === false) continue;
-      if (identityOf(market) !== entry.identity) reset(entry, market);
-      else {
-        const live = getQuote?.(market.exchange, market.symbol);
-        const terms = live ? { fundingIntervalHours: live.fundingIntervalHours, nextFundingAt: live.nextFundingAt } : {};
-        const current = { ...entry.market, ...market, ...terms };
-        const changed = current.fundingIntervalHours !== entry.market.fundingIntervalHours || current.nextFundingAt !== entry.market.nextFundingAt;
-        entry.market = current;
-        if (changed && entry.value.coverage) { planSettlements(entry, false); entry.dirty = true; }
-      }
+      const live = getQuote ? getQuote(market.exchange, market.symbol) : quotes?.get(entry.key);
+      bindMarket(entry, market, live);
+      if (entry.controller || now < entry.retryAt) continue;
       const task = taskFor(entry, now);
       if (task) candidates.push({ entry, task, dueAt: Math.max(task.dueAt, entry.retryAt) });
     }
@@ -167,7 +204,12 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
       if (task.priority !== 0) entry.backfillDueAt = clock();
       busyHosts.add(host); hostUntil.set(host, clock() + hostSpacingMs);
       let progressed = false;
-      const current = () => running && !controller.signal.aborted && cache.get(entry.key) === entry && entry.identity === identity;
+      const current = () => {
+        if (!running || controller.signal.aborted || cache.get(entry.key) !== entry || entry.identity !== identity) return false;
+        const market = getMarket(entry.market.exchange, entry.market.symbol);
+        if (!market || keyOf(market) !== entry.key || market.comparable === false) return false;
+        return bindMarket(entry, market, getQuote ? getQuote(market.exchange, market.symbol) : entry.market);
+      };
       const job = Promise.resolve().then(() => abortable(reader(entry.market, task.range, { signal: controller.signal, onProgress(progress) {
         if (!current()) return;
         if (!progress?.coverage || progress.coverage.from < task.range.from || progress.coverage.to > task.range.to) throw Error('历史回补进度无效');
@@ -196,7 +238,7 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
     collect,
     read(input) {
       if (!input || !Array.isArray(input.pairs) || input.pairs.length > 30) throw invalid();
-      const quotes = new Map(getSnapshot().quotes.map(quote => [keyOf(quote), quote])), requested = new Map();
+      const quotes = snapshotQuotes(), requested = new Map();
       // Validate the complete batch before creating any cache registration.
       for (const pair of input.pairs) {
         if (!pair || typeof pair.base !== 'string' || pair.base.length > 100 || typeof pair.longKey !== 'string' || pair.longKey.length > 160 || typeof pair.shortKey !== 'string' || pair.shortKey.length > 160) throw invalid();
@@ -205,7 +247,7 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
         for (const quote of [long, short]) {
           const catalog = getMarket(quote.exchange, quote.symbol);
           if (catalog && (catalog.exchange !== quote.exchange || catalog.symbol !== quote.symbol || catalog.base !== quote.base || catalog.quoteCurrency !== quote.quoteCurrency || catalog.comparable === false)) throw invalid();
-          requested.set(keyOf(quote), { ...quote, ...catalog });
+          requested.set(keyOf(quote), catalog ?? quote);
         }
       }
       const now = clock(), legs = Object.create(null);
@@ -221,11 +263,8 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
           cache.set(key, entry);
           registered = true;
         }
-        if (entry.identity !== identityOf(market)) { reset(entry, market); registered = true; }
-        if (entry.value.coverage && (entry.market.fundingIntervalHours !== market.fundingIntervalHours || entry.market.nextFundingAt !== market.nextFundingAt)) {
-          entry.market = market; planSettlements(entry, false); entry.dirty = true;
-        }
-        entry.lastAccessAt = now; entry.market = market;
+        if (!bindMarket(entry, market, quotes.get(key))) registered = true;
+        entry.lastAccessAt = now;
         legs[key] = structuredClone(entry.value);
       }
       if (running && registered) queueMicrotask(() => { void collect(); });

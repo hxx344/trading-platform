@@ -48,6 +48,7 @@ test('观察币表单、地址标签与解锁日历校验与前后端边界对�
   assert.equal(perpOnly.ok, true);
   if (perpOnly.ok) {
     assert.equal(perpOnly.body.symbol, 'ONDO');
+    assert.ok(!Object.hasOwn(perpOnly.body, 'enabled'), '同名观察币可能已暂停，普通保存不应替用户切换采样');
     assert.deepEqual(perpOnly.body.chains, []);
   }
 
@@ -146,4 +147,8 @@ test('三联叠图投影：生成阶段背景色带、OI 归一化曲线，且�
   assert.equal(proj.transferMarkers.length, 1, 'internal_cex_rebalance 不得作为充所锚点绘制');
   assert.equal(proj.transferMarkers[0].isMmOrTreasury, true);
   assert.ok(proj.rows[0].oiNormOnPrice !== null);
+  detail.series[0].fundingByVenue.bybit = 0.0006;
+  const fundingOnly = buildTokenRegimeOverlayData(detail, 'same_set');
+  assert.ok(fundingOnly.fundingVenueKeys.includes('bybit'), '费率图保留缺 OI 的来源');
+  assert.equal(fundingOnly.rows[1].fr_bybit, null, '费率缺失处断线');
 });

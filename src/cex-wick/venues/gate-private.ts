@@ -293,6 +293,7 @@ export class GatePrivateStream implements CatchVenuePrivateStream {
       this.scheduleRetry(gen, signal);
       return;
     }
+    const { apiKey, apiSecret } = creds;
 
     let ws: WsLike;
     try {
@@ -338,8 +339,8 @@ export class GatePrivateStream implements CatchVenuePrivateStream {
 
     ws.addEventListener('open', () => {
       if (closed || gen !== this.generation) { cleanup(); return; }
+      if (opened || this.socket !== ws) return;
       opened = true;
-      this.connected = true;
       const mNow = this.monoNow();
       this.openedAtMono = mNow;
       this.lastInboundMono = mNow;
@@ -347,20 +348,23 @@ export class GatePrivateStream implements CatchVenuePrivateStream {
       this.lastError = null;
       try {
         const tsSec = Math.floor(this.now() / 1000);
-        ws.send?.(JSON.stringify({
-          time: tsSec,
-          channel: 'futures.orders',
-          event: 'subscribe',
-          payload: ['!all'],
-          auth: gateWsAuth(creds, 'futures.orders', 'subscribe', tsSec),
-        }));
-        ws.send?.(JSON.stringify({
-          time: tsSec,
-          channel: 'futures.usertrades',
-          event: 'subscribe',
-          payload: ['!all'],
-          auth: gateWsAuth(creds, 'futures.usertrades', 'subscribe', tsSec),
-        }));
+        // Each channel is a separate signed request, including the second one on the same socket.
+        for (const channel of ['futures.orders', 'futures.usertrades']) {
+          if (closed || this.socket !== ws) return;
+          const current = this.credentials();
+          if (!current || current.apiKey !== apiKey || current.apiSecret !== apiSecret) {
+            failAndRetry('Gate 私有 WS 订阅前凭据已失效或变更');
+            return;
+          }
+          ws.send?.(JSON.stringify({
+            time: tsSec,
+            channel,
+            event: 'subscribe',
+            payload: ['!all'],
+            auth: gateWsAuth(current, channel, 'subscribe', tsSec),
+          }));
+        }
+        this.connected = true;
         this.onState?.(true, null);
       } catch {
         failAndRetry('Gate 私有 WS 订阅鉴权发送失败');

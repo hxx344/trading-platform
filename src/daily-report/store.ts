@@ -91,6 +91,8 @@ function sanitizeTrackedItems(raw: unknown): DailyReportTrackedItem[] {
       severity: obj.severity,
       firstSeenDate: obj.firstSeenDate,
       lastSeenDate: obj.lastSeenDate,
+      ...(typeof obj.lastSeenAt === 'number' && Number.isSafeInteger(obj.lastSeenAt) && obj.lastSeenAt > 0
+        ? { lastSeenAt: obj.lastSeenAt } : {}),
       daysOpen: typeof obj.daysOpen === 'number' && Number.isFinite(obj.daysOpen) && obj.daysOpen >= 1 ? Math.floor(obj.daysOpen) : 1,
       remindCount: typeof obj.remindCount === 'number' && Number.isFinite(obj.remindCount) && obj.remindCount >= 1 ? Math.floor(obj.remindCount) : 1,
       ...(typeof obj.lastMetric === 'string' && obj.lastMetric ? { lastMetric: obj.lastMetric.slice(0, 48) } : {}),

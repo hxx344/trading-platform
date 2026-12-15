@@ -22,7 +22,7 @@ import {
 } from '../src/cap-yt/model.ts';
 import { CAP_YT_MAX_MANUAL_HEDGES, createCapYtStore } from '../src/cap-yt/store.ts';
 import { createCapYtFeed } from '../src/cap-yt/feed.ts';
-import { createCapYtClients, type CapYtClients } from '../src/cap-yt/clients.ts';
+import { createCapYtClients, type CapPerpetualQuoteInput, type CapYtClients } from '../src/cap-yt/clients.ts';
 import { capYtHttp } from '../src/cap-yt/http.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
 import { createReadTokens, READ_SCOPES, readTokenAllows } from '../src/read-token.ts';
@@ -284,7 +284,7 @@ test('Cap YT 已累计 $CAP 按整点快照时持有 YT 外推到当前，与官
   assert.equal(projected.position.expectedRemainingCap, projected.scenarios[0]!.expectedRemainingCap);
   for (const at of [CAP_YT_CAMPAIGN.maturityMs, after]) {
     const ended = buildCapYtSnapshot({ ...expanding, now: at, sources: {
-      ...input.sources, rpc: { ok: true, at, error: null }, cap: { ok: true, at, error: null },
+      ...input.sources, rpc: { ok: true, at, error: null }, cap: { ok: true, at, error: null }, asset: { ok: true, at, error: null },
     } });
     assert.equal(ended.campaign.cumulativeCapAllocated, 15_000_000);
     assert.equal(ended.campaign.dailyEmissionCap, 0);
@@ -488,7 +488,7 @@ test('createCapYtStore 持久化、30 条上限、5 分钟分桶与损坏路径�
       const updated = store.saveManualHedge({ id: ids[0], venue: 'Lighter', qty: 250, entryPriceUsd: 0.05, note: 'edited' }, 60_000);
       assert.equal(updated.qty, 250);
       assert.equal(store.deleteManualHedge(ids[0]!), true);
-      assert.equal(store.listManualHedges().length, CAP_YT_MAX_MANUAL_HEDGES - 1);
+      assert.equal(store.listManualHedges()?.length, CAP_YT_MAX_MANUAL_HEDGES - 1);
 
       // 同一 5 分钟桶覆盖写入
       const base = Math.floor(Date.now() / 300_000) * 300_000;
@@ -503,6 +503,7 @@ test('createCapYtStore 持久化、30 条上限、5 分钟分桶与损坏路径�
 
     // 传入不存在的嵌套目录模拟 SQLite 打开失败 -> 降级只读但不崩溃
     const degraded = createCapYtStore({ dir: join(dir, 'nonexistent', 'nested', 'missing') });
+    assert.equal(degraded.listManualHedges(), null);
     try {
       assert.equal(degraded.status().degraded, true);
       assert.throws(() => degraded.saveCostBasis(W1_ID, 100, 1_000));
@@ -547,7 +548,7 @@ test('createCapYtFeed：L089 并发写不被在途轮询覆盖、10 秒刷新冷
         return { ytPriceUsd: 0.044, ptPriceUsd: 0.956, syPriceUsd: 1, impliedApy: 0.125, underlyingApy: 0.07, liquidityUsd: 3_000_000, volume24hUsd: 400_000, totalTvlUsd: 16_000_000 };
       },
       async fetchCapPriceAndFunding() {
-        return { capPriceUsd: 0.04, capPriceSource: 'Gate', funding: [], errors: [] };
+        return { capPriceUsd: 0.04, capPriceSource: 'Gate', capPriceAt: clock, funding: [], errors: [] };
       },
     };
 
@@ -643,7 +644,7 @@ test('openCapYt.capRewards：给资产账本的累计 $CAP 仅在最近一次 Ca
       },
       async fetchCapTimeseries() { return []; },
       async fetchPendleMarket() { return { ytPriceUsd: 0.044, ptPriceUsd: 0.956, syPriceUsd: 1, impliedApy: 0.125, underlyingApy: 0.07, liquidityUsd: 3_000_000, volume24hUsd: 400_000, totalTvlUsd: 16_000_000 }; },
-      async fetchCapPriceAndFunding() { return { capPriceUsd: 0.04, capPriceSource: 'Gate', funding: [], errors: [] }; },
+      async fetchCapPriceAndFunding() { return { capPriceUsd: 0.04, capPriceSource: 'Gate', capPriceAt: clock, funding: [], errors: [] }; },
     };
     const manager = openCapYt(dir, {
       clients, now: () => clock, refreshCooldownMs: 0,
@@ -707,7 +708,7 @@ test('capYtHttp 安全边界：只读令牌全路由拒绝 403，会话读写校
         async fetchCapAccount() { return { asOf: new Date(now).toISOString(), ytBalance: 100_000, ytTotal: 15_000_000, allocatedShare: 100_000 / 15_000_000, cumulativeCapAllocated: 12_000 }; },
         async fetchCapTimeseries() { return []; },
         async fetchPendleMarket() { return { ytPriceUsd: 0.044, ptPriceUsd: 0.956, syPriceUsd: 1, impliedApy: 0.12, underlyingApy: 0.07, liquidityUsd: 2_000_000, volume24hUsd: 200_000, totalTvlUsd: 15_000_000 }; },
-        async fetchCapPriceAndFunding() { return { capPriceUsd: 0.04, capPriceSource: 'Gate', funding: [], errors: [] }; },
+        async fetchCapPriceAndFunding() { return { capPriceUsd: 0.04, capPriceSource: 'Gate', capPriceAt: now, funding: [], errors: [] }; },
       },
       readEvmWallets: async () => ({
         imported: true,
@@ -876,7 +877,7 @@ test('P1-3 / P2-5：单客户端中止不毒化共享轮询、并发 history 失
           return { ytPriceUsd: 0.044, ptPriceUsd: 0.956, syPriceUsd: 1, impliedApy: 0.125, underlyingApy: 0.07, liquidityUsd: 3_000_000, volume24hUsd: 400_000, totalTvlUsd: 16_000_000 };
         },
         async fetchCapPriceAndFunding() {
-          return { capPriceUsd: 0.04, capPriceSource: 'Gate', funding: [], errors: [] };
+          return { capPriceUsd: 0.04, capPriceSource: 'Gate', capPriceAt: clock, funding: [], errors: [] };
         },
       },
       readEvmWallets: async () => {
@@ -1241,4 +1242,304 @@ test('OI 单所故障隔离、按状态码冷却（451/429/50011/500）且父信
   const r4 = await clients.fetchCapPriceAndFunding(makeQuotes(clock));
   assert.equal(r4.funding.find(v => v.venue === 'Binance')?.openInterestUsd, 100_000);
   assert.equal(calls.binance, 2);
+});
+
+test('慢 OI 应答后按原时间选取有效的 CAP 价格，保留同轮新鲜费率', async () => {
+  const at = CAP_YT_CAMPAIGN.startMs;
+  let clock = at;
+  const clients = createCapYtClients({
+    now: () => clock,
+    fetchImpl: (async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('binance.com/fapi/v1/openInterest')) {
+        clock += 5000;
+        return Response.json({ symbol: 'CAPUSDT', openInterest: '1000' });
+      }
+      if (url.includes('llama.fi')) return Response.json({ coins: {
+        'ethereum:0x99991c6aabba5a096f24f250b73580f5179b9999': { price: 0.25, timestamp: at / 1000 - 178 },
+      } });
+      return Response.json({});
+    }) as typeof fetch,
+  });
+  const first = {
+    exchange: 'binance', base: 'CAP', symbol: 'CAPUSDT', mark: 0.1, markAt: at - 178_000,
+    bid: null, ask: null, last: null, fundingAt: at, fundingRate: 0.0003, fundingIntervalHours: 4, receivedAt: at,
+  };
+  const result = await clients.fetchCapPriceAndFunding([first, { ...first, exchange: 'bybit', mark: 0.11, markAt: at }]);
+  assert.equal(clock, at + 5000);
+  assert.equal(result.capPriceUsd, 0.11);
+  assert.equal(result.capPriceAt, at);
+  assert.match(result.capPriceSource ?? '', /Bybit/);
+  const binance = result.funding.find(row => row.venue === 'Binance');
+  assert.equal(binance?.markPriceUsd, null);
+  assert.equal(binance?.fundingRatePeriod, 0.0003);
+  assert.equal(binance?.openInterestUsd, null, '缺少本所报价不能使用 Bybit 的价格');
+  clock = at;
+  const expired = await clients.fetchCapPriceAndFunding([first]);
+  assert.equal(expired.capPriceUsd, null);
+  assert.equal(expired.capPriceAt, null);
+});
+
+test('慢 OI 返回后同所可回退到新鲜盘口、最新成交或已读到的公开字段', async () => {
+  const at = CAP_YT_CAMPAIGN.startMs;
+  const platform = {
+    exchange: 'binance', base: 'CAP', symbol: 'CAPUSDT', mark: 0.10, markAt: at - 178_000,
+    bid: null, ask: null, last: null, fundingAt: at, fundingRate: 0.0003, fundingIntervalHours: 4, receivedAt: at,
+  };
+  const load = async (quote: CapPerpetualQuoteInput) => {
+    let clock = at;
+    return createCapYtClients({
+      now: () => clock,
+      fetchImpl: (async (input: string | URL) => {
+        const url = String(input);
+        if (url.includes('openInterest') || url.includes('tickers')) clock = at + 5000;
+        if (url.includes('binance.com/fapi/v1/openInterest')) return Response.json({ symbol: 'CAPUSDT', openInterest: '1000' });
+        if (quote.exchange === 'gate' && url.includes('tickers')) return Response.json([{ mark_price: '0.12', funding_rate: '0.0004' }]);
+        return Response.json({});
+      }) as typeof fetch,
+    }).fetchCapPriceAndFunding([quote]);
+  };
+  const book = await load({ ...platform, bid: 0.108, ask: 0.112, bidAskAt: at });
+  assert.equal(book.capPriceUsd, 0.11);
+  assert.equal(book.capPriceAt, at);
+  assert.equal(book.funding[0]?.openInterestUsd, 110);
+  const last = await load({ ...platform, last: 0.115, lastAt: at });
+  assert.equal(last.capPriceUsd, 0.115);
+  assert.equal(last.funding[0]?.openInterestUsd, 115);
+  const gate = { ...platform, exchange: 'gate', symbol: 'CAP_USDT' };
+  const price = await load({ ...gate, fundingRate: null });
+  assert.equal(price.capPriceUsd, 0.12);
+  assert.equal(price.funding[0]?.source, 'public');
+  const rate = await load({ ...gate, mark: null, fundingAt: at - 298_000 });
+  assert.equal(rate.funding[0]?.fundingRatePeriod, 0.0004);
+  assert.equal(rate.funding[0]?.fundingAt, at);
+});
+
+test('CAP 单边 OI 使用同合约最后选定的报价，保留直接美元值、零值和公开回退口径', async () => {
+  const at = CAP_YT_CAMPAIGN.startMs;
+  let clock = at, single: string | undefined;
+  const clients = createCapYtClients({
+    now: () => clock,
+    fetchImpl: (async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('binance.com/fapi/v1/openInterest')) {
+        clock = at + 5000;
+        return Response.json({ symbol: 'CAPUSDT', openInterest: '1000' });
+      }
+      if (url.includes('okx.com/')) return Response.json({ code: '0', data: [{ instId: 'CAP-USDT-SWAP', oiCcy: '30', oiUsd: '600000' }] });
+      if (url.includes('bybit.com/')) return Response.json({ retCode: 0, result: { list: [{
+        symbol: 'CAPUSDT', openInterest: '2000', singleOpenInterestValue: single,
+      }] } });
+      if (url.includes('gateio.ws') && url.includes('tickers')) return Response.json([{ mark_price: '0.2', total_size: '100', funding_rate: '0.0004' }]);
+      if (url.includes('contracts')) return Response.json({ quanto_multiplier: '10' });
+      if (url.includes('orderBookDetails')) return Response.json({ order_book_details: [{ symbol: 'CAP', market_type: 'perp', mark_price: '0.2', open_interest: '1000' }] });
+      return Response.json({});
+    }) as typeof fetch,
+  });
+  const quote = {
+    base: 'CAP', symbol: 'CAPUSDT', mark: 0.10, markAt: at - 178_000,
+    bid: 0.108, ask: 0.112, bidAskAt: at, last: null, fundingAt: at, fundingRate: 0.0003, fundingIntervalHours: 4, receivedAt: at,
+  };
+  const response = await clients.fetchCapPriceAndFunding([
+    { ...quote, exchange: 'binance' }, { ...quote, exchange: 'bybit' },
+    { ...quote, exchange: 'okx', symbol: 'CAP-USDT-SWAP', bid: null, ask: null },
+    { ...quote, exchange: 'gate', symbol: 'CAP_USDT', fundingRate: null },
+    { ...quote, exchange: 'lighter', symbol: 'CAP', fundingRate: null },
+  ]);
+  const rows = new Map(response.funding.map(v => [v.venue, v]));
+  for (const name of ['Binance', 'Gate', 'Lighter', 'Bybit']) {
+    assert.equal(rows.get(name)?.markPriceUsd, 0.11, name);
+    assert.equal(rows.get(name)?.openInterestUsd, 110, name);
+  }
+  assert.equal(rows.get('OKX')?.markPriceUsd, null);
+  assert.equal(rows.get('OKX')?.openInterestUsd, 600_000);
+  single = '0';
+  const other = await clients.fetchCapPriceAndFunding([
+    { ...quote, exchange: 'gate', symbol: 'CAP_USDC', fundingRate: null },
+    { ...quote, exchange: 'bybit' },
+  ]);
+  assert.equal(other.funding.find(v => v.venue === 'Gate')?.openInterestUsd, null);
+  assert.equal(other.funding.find(v => v.venue === 'Bybit')?.openInterestUsd, 0);
+});
+
+test('CAP 价格和资金费按各自字段时间回退，行情接收与另一字段更新不能续期', async () => {
+  const now = CAP_YT_CAMPAIGN.startMs;
+  let gate: Record<string, string> = {};
+  let llamaAt = now / 1000 - 600;
+  const clients = createCapYtClients({
+    now: () => now,
+    fetchImpl: (async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('tickers')) return Response.json([gate]);
+      if (url.includes('llama.fi')) return Response.json({ coins: {
+        'ethereum:0x99991c6aabba5a096f24f250b73580f5179b9999': { price: 0.25, timestamp: llamaAt },
+      } });
+      return Response.json({});
+    }) as typeof fetch,
+  });
+  const quote = {
+    exchange: 'gate', base: 'CAP', symbol: 'CAP_USDT', mark: 0.11, bid: null, ask: null, last: null,
+    fundingAt: now - 2000, fundingRate: 0, fundingIntervalHours: 4, receivedAt: now,
+  };
+  for (const markAt of [undefined, null, now - 180_001, now + 1]) {
+    const partial = await clients.fetchCapPriceAndFunding([{ ...quote, markAt }]);
+    assert.equal(partial.capPriceUsd, null);
+    assert.equal(partial.capPriceAt, null);
+    assert.equal(partial.funding[0]?.fundingAt, now - 2000);
+  }
+  gate = { mark_price: '0.12' };
+  const publicPrice = await clients.fetchCapPriceAndFunding([quote]);
+  assert.equal(publicPrice.capPriceUsd, 0.12);
+  assert.equal(publicPrice.capPriceAt, now);
+  assert.equal(publicPrice.funding[0]?.fundingAt, now - 2000);
+  gate = { funding_rate: '0.0001' };
+  const publicRate = await clients.fetchCapPriceAndFunding([{ ...quote, markAt: now - 30_000, fundingAt: now + 1 }]);
+  assert.equal(publicRate.capPriceUsd, 0.11);
+  assert.equal(publicRate.capPriceAt, now - 30_000);
+  assert.equal(publicRate.funding[0]?.fundingAt, now);
+  llamaAt = now / 1000 - 20;
+  const llama = await clients.fetchCapPriceAndFunding([]);
+  assert.equal(llama.capPriceUsd, 0.25);
+  assert.equal(llama.capPriceAt, now - 20_000);
+});
+
+test('Lighter 资金费失败不丢弃同轮独立返回的 CAP 报价', async () => {
+  const now = CAP_YT_CAMPAIGN.startMs;
+  const clients = createCapYtClients({
+    now: () => now,
+    fetchImpl: (async (input: string | URL) => {
+      if (String(input).includes('orderBookDetails')) {
+        return Response.json({ order_book_details: [{ symbol: 'CAP', mark_price: '0.115' }] });
+      }
+      return new Response('', { status: 503 });
+    }) as typeof fetch,
+  });
+  const priceOnly = await clients.fetchCapPriceAndFunding([]);
+  assert.equal(priceOnly.capPriceUsd, 0.115);
+  assert.equal(priceOnly.capPriceAt, now);
+  assert.equal(priceOnly.funding[0]?.fundingRatePeriod, null);
+  assert.equal(priceOnly.funding[0]?.fundingAt, null);
+});
+
+test('PT 链头滞后或不可用时跨实例保留触发状态，补扫新买入并按区块时间恢复', async () => {
+  await withTempDir('tp-cap-yt-pt-head-', async dir => {
+    const t = CAP_YT_CAMPAIGN.startMs;
+    let clock = t - 12_000;
+    let height = 100;
+    let headAt: number | null = clock;
+    let scanDelay = 0;
+    let failRpc = false;
+    const scans: number[][] = [];
+    const buys = [101, 126].map((blockNumber, i) => ({
+      blockNumber, blockTimestamp: t + i * 300_000, logIndex: 0, txHash: '0x' + String(i + 1).repeat(64),
+      from: '0x' + '0'.repeat(40), to: W1_ADDR, amountPt: 600_000, amountPtRaw: 600_000n * 10n ** 18n,
+    }));
+    const clients: CapYtClients = {
+      async fetchOnchainYt() {
+        if (failRpc) throw new Error('RPC unavailable');
+        return { endpointLabel: 'mock', totalSupply: 1, balances: new Map(), blockNumber: height, blockTimestamp: headAt };
+      },
+      async fetchPtTransfers(from, to) {
+        scans.push([from, to]);
+        clock += scanDelay;
+        return {
+          events: buys.filter(buy => buy.blockNumber >= from && buy.blockNumber <= to),
+          scannedFromBlock: from, scannedToBlock: to, truncated: false, droppedBlocks: 0, endpointLabel: 'mock',
+        };
+      },
+      async fetchCapCampaign() {
+        return {
+          asOf: new Date(clock).toISOString(), startMs: t, maturityMs: CAP_YT_CAMPAIGN.maturityMs,
+          capTotal: 15_000_000, ytTotal: 1, holders: 1, cumulativeCapAllocated: 0,
+        };
+      },
+      async fetchCapAccount() { throw new Error('no wallet'); },
+      async fetchCapTimeseries() { return []; },
+      async fetchPendleMarket() { throw new Error('offline'); },
+      async fetchCapPriceAndFunding() { return { capPriceUsd: null, capPriceSource: null, funding: [], errors: [] }; },
+    };
+    let store = createCapYtStore({ dir });
+    const open = () => createCapYtFeed({ store, clients, now: () => clock, alertRobotName: 'mock', alertNotify: () => true });
+    let feed = open();
+    const enable = (enabled: boolean) => {
+      const { config, revision } = feed.alertsView();
+      feed.saveAlerts({ expectedRevision: revision, config: {
+        ...config, enabled, morphoNewMarketEnabled: false, ptBuyTxMinPt: null, cooldownMinutes: 1,
+      } });
+    };
+    const armed = () => store.getAlertStates()?.get('pt_buy_window')?.armed;
+    const history = () => feed.alertsView().history.filter(row => row.kind === 'pt_buy_window').map(row => row.severity);
+    try {
+      enable(true);
+      await feed.pollOnce();
+      clock = headAt = t;
+      height = 101;
+      await feed.pollOnce();
+      assert.equal(armed(), false);
+      feed.close();
+      clock = t + 310_000;
+      store = createCapYtStore({ dir });
+      feed = open();
+      height = 102;
+      headAt = t + 12_000;
+      await feed.pollOnce();
+      assert.equal(feed.alertsView().scan.ptOk, false);
+      assert.equal(feed.alertsView().scan.ptLastScannedBlock, 101);
+      assert.deepEqual(scans, [[101, 101]]);
+      assert.equal(armed(), false);
+      assert.deepEqual(history(), ['warning']);
+
+      // 新鲜区块略早于 Cap 整点资格，仍能用于 PT 补扫。
+      height = 126;
+      headAt = t + 300_000;
+      assert.equal((await feed.pollOnce()).sources.rpc.ok, false);
+      assert.equal(feed.alertsView().scan.ptOk, true);
+      assert.equal(feed.alertsView().scan.window5mBoughtPt, 600_000);
+      assert.deepEqual(scans.at(-1), [101, 126]);
+      assert.deepEqual(history(), ['warning']);
+
+      height = 125;
+      headAt = clock;
+      await feed.pollOnce();
+      assert.equal(feed.alertsView().scan.ptOk, false);
+      assert.equal(feed.alertsView().scan.ptLastScannedBlock, 126);
+      assert.equal(armed(), false);
+
+      clock = t + 601_000;
+      height = 151;
+      failRpc = true;
+      await feed.pollOnce();
+      assert.equal(feed.alertsView().scan.ptOk, false);
+      assert.equal(feed.alertsView().scan.window5mBoughtPt, 0);
+      failRpc = false;
+      for (headAt of [null, clock + 1, Number.NaN]) {
+        await feed.pollOnce();
+        assert.equal(feed.alertsView().scan.ptOk, false);
+      }
+      assert.equal(scans.length, 2);
+      headAt = clock - 179_999;
+      scanDelay = 2;
+      await feed.pollOnce();
+      assert.equal(feed.alertsView().scan.ptOk, false);
+      assert.equal(feed.alertsView().scan.ptLastScannedBlock, 126);
+      assert.equal(armed(), false);
+      assert.deepEqual(history(), ['warning']);
+      headAt = clock;
+      await feed.pollOnce();
+      assert.deepEqual(scans.slice(-2), [[125, 151], [125, 151]]);
+      assert.equal(feed.alertsView().scan.ptOk, true);
+      assert.equal(armed(), true);
+      assert.deepEqual(history(), ['recovery', 'warning']);
+
+      clients.fetchOnchainYt = async () => {
+        enable(false);
+        enable(true);
+        throw new Error('old RPC failure');
+      };
+      await feed.pollOnce();
+      assert.equal(feed.alertsView().scan.ptError, null, '开关重设后丢弃旧一轮链头失败');
+    } finally {
+      feed.close();
+    }
+  });
 });

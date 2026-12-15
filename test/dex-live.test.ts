@@ -1189,6 +1189,71 @@ test('对账：记录与账户持仓连续两次对不上才停止，只一次�
   h.check();
 });
 
+test('对账：40 秒和 100 秒前的同一份异常快照只算一次，正常腿刷新不确认异常腿', async t => {
+  for (const on of [true, false]) {
+    const h = harness(t), live = h.boot(), s = h.s;
+    h.enable(live, [NVDA]);
+    await h.open(live, NVDA);
+    if (!on) live.update({ on: false }, () => true);
+    s.book.set('entropy:io:NVDA', 0); // 关实盘时只平一条腿，走外部平仓未覆盖分支
+    s.accountAt.entropy = T0 + 20_000;
+    await h.step(live, RECONCILE_MS);
+    await h.step(live, RECONCILE_MS);
+    assert.deepEqual([live.view().halt, h.alerts(), s.sent.length], [null, [], 2]);
+    s.accountAt.entropy = s.clock + 1;
+    s.accountAt.lighter = s.clock; // 正常腿这次不更新
+    await h.step(live, RECONCILE_MS);
+    assert.match(live.view().halt!, /对不上：Entropy io:NVDA/);
+    assert.deepEqual([h.position(live).state, s.sent.length, h.alerts().length], ['open', 2, 1]);
+    h.check();
+  }
+});
+
+test('对账：更换账户或合约从首份异常重新确认，读数倒退不降低确认门槛', async t => {
+  const h = harness(t), live = h.boot(), s = h.s;
+  h.enable(live, [NVDA, GOLD]);
+  s.book.set('lighter:NVDA', 1);
+  await h.step(live, RECONCILE_MS);
+  s.keys.lighter = { ...ALL_KEYS.lighter!, accountIndex: ACCOUNT + 1 };
+  await h.step(live, RECONCILE_MS);
+  assert.equal(live.view().halt, null);
+  s.book.clear();
+  s.book.set('lighter:PAXG', 1);
+  await h.step(live, RECONCILE_MS);
+  assert.equal(live.view().halt, null);
+  const first = s.clock;
+  for (const at of [first - 1, first, first + 1]) {
+    s.accountAt.lighter = at;
+    await h.step(live, RECONCILE_MS);
+    assert.equal(Boolean(live.view().halt), at > first);
+  }
+  assert.match(live.view().halt!, /Lighter PAXG/);
+  h.check();
+});
+
+test('对账：异常快照断源后仍拒绝开仓并告警，恢复时正常快照清除异常', async t => {
+  const h = harness(t), live = h.boot(), s = h.s;
+  h.enable(live, [NVDA, GOLD]);
+  await h.open(live, NVDA);
+  s.book.set('lighter:NVDA', -2);
+  s.accountAt.lighter = T0 + 20_000;
+  await h.run(live, 14 * RECONCILE_MS, RECONCILE_MS);
+  assert.equal(live.view().halt, null);
+  assert.deepEqual(h.alerts().map(a => a.key.split(':')[0]), ['blind']);
+  for (const at of [T0 + 20_000, s.clock + 1, NaN]) {
+    s.accountAt.lighter = at;
+    assert.match((await h.open(live, GOLD))!, /账户读数不够新/);
+  }
+  s.accountAt = {};
+  s.book.set('lighter:NVDA', -1);
+  await h.step(live, RECONCILE_MS);
+  s.book.set('lighter:NVDA', -2);
+  await h.step(live, RECONCILE_MS);
+  assert.equal(live.view().halt, null);
+  assert.equal(s.sent.length, 2);
+  h.check();
+});
+
 test('外部平仓：现读非零使两轮旧缓存失效，须等两次更新的归零快照', async t => {
   const h = harness(t), live = h.boot(), s = h.s;
   h.enable(live, [NVDA]);
@@ -2332,7 +2397,8 @@ test('v0.113.0 执行优化：余额 95% 自动缩量与回滚键隔离、实时
   const confirmAt = nvdaPos.orders!.find(o => o.venue === 'lighter')!.confirmAt;
   assert.match(await h.open(reborn, GOLD, { notionalUsd: 1500 }) ?? '', /按 5× 预留 5% 缓冲上限 1425\.00/);
   // 当后续账户读数晚于 confirmAt（confirmAt + 1ms）后不再重复扣减，1500 <= 500*5*0.95=2375 顺利开出：
-  s.accountAt.lighter = confirmAt + 1;
+  s.clock = confirmAt + 1;
+  s.accountAt.lighter = s.clock;
   assert.equal(await h.open(reborn, GOLD, { notionalUsd: 1500, sample: { aBid100k: 200.55, aAsk100k: 200.65, bBid100k: 99.95, bAsk100k: 100.05 } }), null);
   h.check();
 });

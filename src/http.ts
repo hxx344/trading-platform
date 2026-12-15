@@ -13,8 +13,7 @@ import { APP_HEADERS, CLIENT_ADDRESS_HEADER, CONFIG_CHECK_HEADER, CONFIG_MATCH_H
 import { isSettingsPath, serveSettingsRoute } from './http-settings.ts';
 import { GLOBAL_LOGIN_LIMITS, LoginThrottle, MAX_PASSWORD_LENGTH, throttleAddress, verifyPassword, type PasswordHash, type ThrottleLimits } from './login-password.ts';
 import { openSessionStore, type SessionInfo, type SessionStore } from './sessions.ts';
-import { READ_SCOPE_NAMES, READ_TOKEN_BULK_PER_MINUTE, READ_TOKEN_BULK_ROUTES, READ_TOKEN_CONCURRENT, READ_TOKEN_MAX_BYTES, READ_TOKEN_PER_MINUTE, READ_TOKEN_TOTAL_CONCURRENT, ReadTokenError, readTokenHostView, readTokenScope, readTokenSystemStatus, type ReadScope, type ReadTokens } from './read-token.ts';
-import type { Redactor } from './read-redact.ts';
+import { READ_SCOPE_NAMES, READ_TOKEN_BULK_PER_MINUTE, READ_TOKEN_BULK_ROUTES, READ_TOKEN_CONCURRENT, READ_TOKEN_MAX_BYTES, READ_TOKEN_PER_MINUTE, READ_TOKEN_TOTAL_CONCURRENT, ReadTokenError, readTokenHostView, readTokenScope, readTokenSystemStatus, type ReadScope, type ReadTokens, type ReplyRedactor } from './read-token.ts';
 import type { WebApp } from './web-assets.ts';
 import type { UpdateView } from './service/update-types.ts';
 import { isDisplayRead, READ_CACHE, ReadViewCache, versionLength } from './read-view.ts';
@@ -266,7 +265,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
   }
   // A read-only token's answers are masked and size-capped on their way out; a session's pass unchanged (docs/mcp.md 3).
   // gzip: the client takes a gzip body; zipped: the bytes sent when the answer went out compressed (docs/dexspread.md 33).
-  const tokenAnswers = new WeakMap<ServerResponse, { redact: Redactor; bytes: number; scopes: readonly ReadScope[]; gzip: boolean; ifNoneMatch?: string; zipped?: number }>();
+  const tokenAnswers = new WeakMap<ServerResponse, { redact: ReplyRedactor; bytes: number; scopes: readonly ReadScope[]; gzip: boolean; ifNoneMatch?: string; zipped?: number }>();
   const sessionGzip = new WeakSet<ServerResponse>();
   let activeSessionGzips = 0;
   const readViews = new ReadViewCache();
@@ -332,13 +331,15 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       }
       return sendJsonText(response, outStatus, payload, canGzip ? { ...outHeaders, vary: 'Accept-Encoding' } : outHeaders);
     }
-    const payload = JSON.stringify(answer.redact(body));
+    const masked = answer.redact(body);
+    const payload = JSON.stringify(masked.value);
     const bytes = Buffer.byteLength(payload);
     if (bytes > READ_TOKEN_MAX_BYTES) {
       const refusal = JSON.stringify({ code: 'too_large', message: `应答超过 ${READ_TOKEN_MAX_BYTES / 1024} KiB，请缩小查询范围（如减小 limit）` });
       answer.bytes = Buffer.byteLength(refusal);
       return sendJsonText(response, 413, refusal);
     }
+    masked.commit();
     // Control-plane handoff (e.g. split-mode legacy /api/update) is parsed directly by control/main.ts: never 304 or gzip it.
     if (headers[CONTROL_HEADER] === '1') {
       answer.bytes = bytes;
@@ -415,11 +416,11 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       const answer = readTokens!.self(checked.id);
       return answer ? sendJson(response, 200, answer) : sendJson(response, 401, { code: 'token', message: '令牌无效或已吊销' });
     }
-    const redact = readTokens!.redactor();
+    const redact = readTokens!.replyRedactor(checked.id, url.pathname);
     if (!redact) { release(); return sendJson(response, 401, { code: 'token', message: '令牌无效或已吊销' }); }
     const rawIfNoneMatch = request.headers['if-none-match'];
     tokenAnswers.set(response, {
-      redact: body => redact(body, url.pathname),
+      redact,
       bytes: 0,
       scopes: checked.scopes,
       gzip: acceptsGzip(request.headers['accept-encoding']),

@@ -1,6 +1,6 @@
 // Cap Pendle YT-stcUSD 监控页的纯解析、格式化、校验与 SvgPlot 序列构造（无 DOM 依赖，供单元测试直引）。
 import { CAP_YT_CAMPAIGN } from '../../src/cap-yt/contracts.ts';
-import type { CapYtHistoryPoint, CapYtHistoryRange, CapYtHistoryView, CapYtSnapshotView } from '../../src/cap-yt/model.ts';
+import { capYtSourcesAt, capYtVenueAt, type CapYtHistoryPoint, type CapYtHistoryRange, type CapYtHistoryView, type CapYtSnapshotView } from '../../src/cap-yt/model.ts';
 import { niceAxis } from './svg-plot-geometry.ts';
 
 export const CAP_YT_SNAPSHOT_PATH = '/api/cap-yt';
@@ -55,6 +55,59 @@ export function parseCapYtSnapshot(raw: unknown): CapYtSnapshotView {
     throw new Error('Cap YT 快照缺少必要字段');
   }
   return raw as CapYtSnapshotView;
+}
+
+/** 并行写入、刷新和轮询可能乱序返回。同毫秒无法判断先后时重新读取。 */
+export function createCapYtSnapshotReceiver(clock: () => number = Date.now) {
+  let latestAt = -Infinity;
+  let serverOffset = -Infinity;
+  const observe = (snapshot: CapYtSnapshotView | null) => {
+    if (!snapshot) return;
+    latestAt = Math.max(latestAt, snapshot.generatedAt);
+    // 延迟收到的应答不能令服务器时间倒退，从而使同一份已过期持仓再次生效。
+    serverOffset = Math.max(serverOffset, snapshot.generatedAt - clock());
+  };
+  return {
+    observe,
+    serverNow(generatedAt: number, localNow: number) {
+      return Math.max(generatedAt, localNow + serverOffset);
+    },
+    parse(raw: unknown) {
+      // 轮询结果进入 React 的更新队列前就记录时间，避免同批到达的旧 POST 抢先提交。
+      const snapshot = parseCapYtSnapshot(raw);
+      observe(snapshot);
+      return snapshot;
+    },
+    publish(next: CapYtSnapshotView, target: { commit(value: CapYtSnapshotView): void; refresh(): Promise<void> }) {
+      if (next.generatedAt < latestAt) return;
+      if (next.generatedAt === latestAt) {
+        void target.refresh();
+        return;
+      }
+      observe(next);
+      target.commit(next);
+    },
+  };
+}
+
+/** 两次读取间价格也会过期。保留不依赖 CAP 现价的保本价、YT 估值与交易所自身的浮盈亏。 */
+export function capYtDisplayAt(data: CapYtSnapshotView, at: number) {
+  const sources = capYtSourcesAt(data.sources, at, data.staleAfterMs);
+  const funding = data.funding.map(row => capYtVenueAt(row, at, data.staleAfterMs));
+  if (sources.price.ok) return { ...data, sources, funding };
+  return {
+    ...data, sources, funding,
+    market: { ...data.market, capPriceUsd: null, capPriceSource: null },
+    position: { ...data.position, dailyAccrualUsdNow: null, expectedCapValueUsd: null, netPnlUsd: null, roiPct: null },
+    scenarios: data.scenarios.map(row => ({
+      ...row, expectedCapValueUsd: null, expectedTotalReturnUsd: null, netPnlUsd: null, roiPct: null, hedgedNetPnlUsd: null,
+    })),
+    hedge: {
+      ...data.hedge,
+      positions: data.hedge.positions.map(row => row.source === 'manual'
+        ? { ...row, markPriceUsd: null, unrealizedPnlUsd: null } : row),
+    },
+  };
 }
 
 export function parseCapYtHistory(raw: unknown): CapYtHistoryView {

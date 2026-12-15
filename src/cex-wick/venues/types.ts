@@ -318,7 +318,7 @@ export interface CatchVenueAdapter {
   getPositionMode(options: { signal: AbortSignal }): Promise<'one-way' | 'hedge'>;
   accountBalance(options: { signal: AbortSignal }): Promise<VenueAccountBalance>;
   positions(options: { signal: AbortSignal }): Promise<VenuePositionRow[]>;
-  setLeverage(symbol: string, leverage: number, options: { signal: AbortSignal }): Promise<{ symbol: string; leverage: number }>;
+  setLeverage(symbol: string, leverage: number, options: { signal: AbortSignal; beforeSend?: () => void }): Promise<{ symbol: string; leverage: number }>;
   placeLimit(
     request: VenueLimitOrderRequest,
     options: { signal: AbortSignal; beforeSend: () => void },

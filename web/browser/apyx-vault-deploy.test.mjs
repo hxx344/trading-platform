@@ -404,6 +404,7 @@ describe('Apyx 一键部署与自动生成热钱包浏览器验收', { concurren
 
     // 1) 桌面端 1280×800
     const page = await openPage(t, browser, site, viewport);
+    await page.clock.install();
     await injectMockColdWallet(page, { account: COLD_OWNER, nonce, txHash, deployedAddress: predictedVault, runtimeCode: RUNTIME });
     await page.goto(`${site.origin}/#/apyx/wallet`);
     await page.getByRole('tab', { name: '一键部署新金库' }).waitFor();
@@ -454,7 +455,14 @@ describe('Apyx 一键部署与自动生成热钱包浏览器验收', { concurren
     await page.getByRole('button', { name: '用冷钱包部署并自动绑定' }).click();
     await page.getByRole('button', { name: '部署并自动绑定', exact: true }).click();
 
-    await page.getByText(/新部署的 CoW 金库.*已自动绑定/).waitFor({ timeout: 10_000 });
+    await Promise.all([
+      page.getByText(/新部署的 CoW 金库.*已自动绑定/).waitFor({ timeout: 10_000 }),
+      (async () => {
+        await page.getByText(/服务端节点尚未同步到新部署的区块/).waitFor();
+        assert.equal(cowCalls.length, 1);
+        await page.clock.fastForward(2_500);
+      })(),
+    ]);
     await page.getByRole('button', { name: '下载 profile.json' }).waitFor();
     assert.equal(cowCalls.length, 2, '应在第一次 vault_code_missing 后自动重试一次并成功');
     assert.equal(cowCalls[1].vaultAddress.toLowerCase(), predictedVault);
@@ -746,6 +754,7 @@ describe('Apyx 一键部署与自动生成热钱包浏览器验收', { concurren
 
     // 1) P0-1 回归：默认进入 #/apyx 命中 loading 早返回再过渡到 ready 视图，不得触发 React Hooks 顺序崩溃
     const page = await openPage(t, browser, site, viewport);
+    await page.clock.install();
     await injectMockColdWallet(page, { account: COLD_OWNER, nonce, txHash: `0x${'77'.repeat(32)}`, deployedAddress: predictedLoopVault, runtimeCode: RUNTIME });
     try {
       await page.goto(`${site.origin}/#/apyx`);
@@ -814,10 +823,12 @@ describe('Apyx 一键部署与自动生成热钱包浏览器验收', { concurren
     };
     await page.goto(`${site.origin}/#/apyx/wallet`);
     // 外部绑定成功且当前浏览器没有固定身份。等待该状态专有的核对入口，避免未绑定表单误命中。
+    await page.clock.fastForward(4_000);
     await page.getByRole('heading', { name: '核对本机金库身份', exact: true }).waitFor({ timeout: 10_000 });
 
     // 紧接着触发 /api/apyx/exec/state 401，确认绝不误弹本页内存备份恢复卡
     cowStateStatus = 401;
+    await page.clock.fastForward(4_000);
     await page.getByText('无法读取 Apyx 热钱包状态').waitFor({ timeout: 10_000 });
     assert.equal(await page.getByText(/本页内存备份与续期恢复/).count(), 0, '外部完成绑定后发生 401 不得误弹未绑定恢复卡');
   });

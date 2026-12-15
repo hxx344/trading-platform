@@ -28,7 +28,7 @@ function sanitizeValidationError(error: unknown): string {
   if (error instanceof DiagnosticValidationError) return error.reason;
   if (error instanceof SyntaxError) return 'JSON 解析失败';
   if (!(error instanceof Error)) return '格式或内容无效';
-  const msg = redactDiagnostic(error.message).replace(/\s+/g, ' ').trim();
+  const msg = redactDiagnostic(error.message).replace(/[\s\p{Cc}\p{Cf}]+/gu, ' ').trim();
   return msg ? msg.slice(0, 120) : '格式或内容无效';
 }
 
@@ -340,11 +340,17 @@ function displayText(value: unknown, max: number): string | null {
   return value;
 }
 
+// 原因用于节流，不把随轮询变化的时间上限带入键中。
+function researchTime(value: unknown, max: number, field: 'at' | 'trial.at'): number {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= max) return value;
+  throw new DiagnosticValidationError(field, field === 'at' ? '回传时间无效或晚于当前时间' : '测时记录时间无效或晚于回传时间');
+}
+
 function readResearch(value: unknown, now: number, iteration: LabIteration | null): LabResearch {
   const row = exactSecretKeys(value, ['schema', 'at', 'generation', 'completed', 'limit', 'phase', 'focus', 'rows', 'trial']);
-  const at = integer(row.at, 1, now, '回传时间');
+  const at = researchTime(row.at, now, 'at');
   const generation = integer(row.generation, 1, 999_999, '任次'), limit = integer(row.limit, 1, 1000, '任期');
-  const completed = integer(row.completed, 0, limit, '有效轮次'), total = (generation - 1) * limit + completed;
+  const completed = checkField('completed', () => integer(row.completed, 0, limit, '有效轮次')), total = (generation - 1) * limit + completed;
   const phase = oneOf(row.phase, ['idle', 'running', 'handover'], '指挥阶段'), focus = displayText(row.focus, 48);
   if (row.schema !== 1 || (phase === 'handover') !== (completed === limit) || (phase !== 'running' && focus !== null) ||
       !Array.isArray(row.rows) || row.rows.length !== Math.min(6, total)) throw Error('研究进度无效');
@@ -367,7 +373,7 @@ function readResearch(value: unknown, now: number, iteration: LabIteration | nul
   let trial: LabResearch['trial'] = null;
   if (row.trial !== null) {
     const t = exactSecretKeys(row.trial, ['at', 'state']);
-    trial = { at: integer(t.at, 1, at, '测时记录时间'), state: oneOf(t.state, TRIAL_STATES, '测时状态') };
+    trial = { at: researchTime(t.at, at, 'trial.at'), state: oneOf(t.state, TRIAL_STATES, '测时状态') };
   }
   return { schema: 1, at, generation, completed, limit, phase, focus, rows, trial };
 }
@@ -381,12 +387,12 @@ function verifyResearchChange(next: LabResearch, previous: LabResearch, trial: L
   for (const row of next.rows) {
     const prior = previous.rows.find(r => r.generation === row.generation && r.round === row.round);
     if (prior ? row.version !== prior.version || row.from !== prior.from || row.to !== prior.to || row.samples !== prior.samples
-      : row.from < (previous.rows[0]?.to ?? 0)) throw Error('研究窗口与已核实的记录冲突');
+      : row.from < (previous.rows[0]?.to ?? 0)) throw new DiagnosticValidationError('rows', '研究窗口与已核实的记录冲突');
   }
 }
 
 export function snapshotView(input: unknown, now: number, previous: LabSnapshot | null = null,
-  verifiedResearch = previous?.research, lastTrial = verifiedResearch?.trial, onResearchError?: (detail: string) => void): XyzLabView {
+  verifiedResearch = previous?.research, lastTrial = verifiedResearch?.trial, onResearchError?: (error: DiagnosticValidationError) => void): XyzLabView {
   const row = exactSecretKeys(input, ['schema', 'version', 'startedAt', 'segments', 'bytes', 'lastSealMs', 'stream', 'iteration'], ['research']);
   const version = checkField('version', () => count(row.version, 1));
   const startedAt = checkField('startedAt', () => count(row.startedAt, 1));
@@ -424,7 +430,9 @@ export function snapshotView(input: unknown, now: number, previous: LabSnapshot 
       }
       snapshot.research = next;
     } catch (error) {
-      try { onResearchError?.(formatValidationIssue(error)); } catch { /* ignore log failure */ }
+      try {
+        onResearchError?.(error instanceof DiagnosticValidationError ? error : new DiagnosticValidationError('research', '格式或内容无效'));
+      } catch { /* ignore log failure */ }
       snapshot.research = null;
     }
   }
@@ -868,6 +876,12 @@ export function createXyzLabReader(options?: {
     }
   }
 
+  function logReadFailure(endpoint: string, error: unknown, now: number): void {
+    // 传输层可能带回原始响应或凭据，只保留读取器定义的固定原因。
+    const known = error instanceof SyntaxError || (error instanceof Error && ['响应无效', '摘要超限', '摘要不完整'].includes(error.message));
+    logValidation(endpoint, known ? error : new Error('读取失败'), now);
+  }
+
   async function load(): Promise<XyzLabView> {
     const [progressResult, ladderResult, metricsResult, shadowResult] = await Promise.allSettled([
       fetchJson(PROGRESS_PORT, '/v1/progress', { 'X-XYZ-Lab': '1', 'X-XYZ-Research': '1' }, LIMIT),
@@ -890,7 +904,7 @@ export function createXyzLabReader(options?: {
       }
     } else {
       const offline = isOfflineError(ladderResult.reason);
-      if (!offline) logValidation('/v1/ladder', ladderResult.reason, now);
+      if (!offline) logReadFailure('/v1/ladder', ladderResult.reason, now);
       ladder = { state: offline ? 'offline' : 'error', snapshot: previousLadder };
     }
     let ladderMetrics: LabLadderMetrics | null = null;
@@ -901,7 +915,7 @@ export function createXyzLabReader(options?: {
         logValidation('/v1/metrics', error, now);
       }
     } else if (!isUnsupportedError(metricsResult.reason) && !isOfflineError(metricsResult.reason)) {
-      logValidation('/v1/metrics', metricsResult.reason, now);
+      logReadFailure('/v1/metrics', metricsResult.reason, now);
     }
     let shadow: LabShadowSnapshot | null = null;
     if (shadowResult.status === 'fulfilled') {
@@ -911,11 +925,11 @@ export function createXyzLabReader(options?: {
         logValidation('/v1/shadow', error, now);
       }
     } else if (!isUnsupportedError(shadowResult.reason) && !isOfflineError(shadowResult.reason)) {
-      logValidation('/v1/shadow', shadowResult.reason, now);
+      logReadFailure('/v1/shadow', shadowResult.reason, now);
     }
     if (progressResult.status === 'fulfilled') {
       try {
-        const view = snapshotView(progressResult.value, now, previous, verifiedResearch, lastTrial, detail => logValidation('/v1/progress.research', detail, now));
+        const view = snapshotView(progressResult.value, now, previous, verifiedResearch, lastTrial, error => logValidation('/v1/progress.research', error, now));
         if (!previous || (view.snapshot && view.snapshot.startedAt > previous.startedAt)) {
           verifiedResearch = null;
           lastTrial = null;
@@ -932,7 +946,7 @@ export function createXyzLabReader(options?: {
       }
     }
     const progressOffline = isOfflineError(progressResult.reason);
-    if (!progressOffline) logValidation('/v1/progress', progressResult.reason, now);
+    if (!progressOffline) logReadFailure('/v1/progress', progressResult.reason, now);
     return { now, state: progressOffline ? 'offline' : 'error', snapshot: previous, ladder, ladderMetrics, shadow };
   }
   return () => pending ??= load().finally(() => { pending = undefined; });

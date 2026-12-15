@@ -33,6 +33,8 @@ export const identifierField = (name: string): boolean => IDENTIFIER_FIELDS.has(
 const HEX_RUN = /0x[0-9a-f]{40,}/gi;
 const CLOID_TEXT = /0x[0-9a-f]{32}(?![0-9a-f])/gi;
 const DEX_CLIENT_NUMBERS = new Set(['clientid', 'firstclientid', 'lastclientid', 'knownhighwater', 'clientorderindex', 'clientorderindexes']);
+// Bybit uses the same client reference in task.links, order.link and fill.orderLinkId. News links stay public.
+const OPTION_ORDER_FIELDS = new Set(['link', 'links', 'orderlinkid', 'orderid', 'execid', 'conflictingorderid', 'conflictingexecutionid']);
 // Order-bench and scalp diagnostics also reach service logs and queued notifications outside the DEX routes.
 const CLIENT_NUMBER_TEXT = /(自编号[\s:：=#]*|待核对起号\s+|未决单\s*#|clientId\s*[:=]\s*|orderbench:(?:pending|save):)(\d+)\b/gi;
 const MASKED_ID = /\*{3}[0-9A-Za-z]{1,8}\b/g;
@@ -97,6 +99,7 @@ export function createRedactor(key: Buffer, seen: (alias: string, original: stri
   };
   const walk = (value: unknown, path = '', container = ''): unknown => {
     const dex = path.startsWith('/api/varlighter/');
+    const optionsHistory = path === '/api/options/state' || path === '/api/options/performance';
     if (typeof value === 'string') return text(value, dex || DIAGNOSTIC_FIELD.test(container) || DIAGNOSTIC_LIST_FIELD.test(container));
     if (Array.isArray(value)) return value.map(item => walk(item, path, container));
     if (value === null || typeof value !== 'object') return value;
@@ -115,6 +118,7 @@ export function createRedactor(key: Buffer, seen: (alias: string, original: stri
           ? field.map(item => typeof item === 'string' ? cleanDiagnostic(item) : item)
           : field;
       if ((dex && DEX_CLIENT_NUMBERS.has(fieldKey(name)))
+        || (optionsHistory && OPTION_ORDER_FIELDS.has(fieldKey(name)))
         || (path === '/api/varlighter/entropy-cost' && container === 'fills' && (name === 'tid' || name === 'oid'))
         || (path === '/api/varlighter/order-bench' && container === 'probes' && name === 'oid')) {
         out[key] = whole(field, name, path, true);

@@ -263,6 +263,7 @@ export interface QuoterFillEvent {
 }
 
 export interface QuoterDeps {
+  assertCredentialsIntact?: () => void;
   venue: CatchVenueId;
   adapter: QuoterVenueApi;
   feed: BinanceBookFeed;
@@ -361,6 +362,7 @@ export class WickQuoter {
   private readonly onRecordEvent?: (ev: WickRecordingEventInput) => void;
   private readonly onHaltRequired?: (reason: string) => void;
   private readonly canCancelAllOnSymbol: (symbol: string) => boolean;
+  private readonly assertCredentialsIntact?: () => void;
   private readonly onSlotReleased?: (symbol: string) => void;
   private readonly onInsufficientMargin?: (symbol: string) => void;
   private readonly onBudgetTrimSettled?: () => void;
@@ -397,6 +399,7 @@ export class WickQuoter {
     this.onRecordEvent = deps.onRecordEvent;
     this.onHaltRequired = deps.onHaltRequired;
     this.canCancelAllOnSymbol = deps.canCancelAllOnSymbol ?? (() => false);
+    this.assertCredentialsIntact = deps.assertCredentialsIntact;
     this.onSlotReleased = deps.onSlotReleased;
     this.onInsufficientMargin = deps.onInsufficientMargin;
     this.onBudgetTrimSettled = deps.onBudgetTrimSettled;
@@ -1677,6 +1680,7 @@ export class WickQuoter {
         await this.adapter.cancelAllOpenOrders!(symbol, {
           signal,
           beforeSend: () => {
+            this.assertCredentialsIntact?.();
             if (!this.canCancelAllOnSymbol(symbol)) throw new Error(`标的 ${symbol} 存在在途实盘持仓或平仓单，拒绝整币全撤`);
             this.store.tx(() => {
               const at = this.now();
@@ -1851,8 +1855,22 @@ export class WickQuoter {
       });
       return;
     }
-    const batches = chunkArray(tasks, this.adapter.maxBatchOrders);
-    await runBounded(batches, QUOTER_CONCURRENCY, async batch => {
+    const cap = Math.max(1, this.adapter.maxBatchOrders);
+    let batches: PendingPlaceTask[][];
+    if (this.venue === 'bitget') {
+      // Bitget 每个 HTTP 请求只能包含一个标的。每批独立核验和落库，不预记后续未发的订单。
+      const bySymbol = new Map<string, PendingPlaceTask[]>();
+      for (const task of tasks) {
+        const group = bySymbol.get(task.slot.symbol);
+        if (group) group.push(task);
+        else bySymbol.set(task.slot.symbol, [task]);
+      }
+      batches = [...bySymbol.values()].flatMap(group => chunkArray(group, cap));
+    } else {
+      batches = chunkArray(tasks, cap);
+    }
+    // 分组前每 cap 笔占一个并发名额，拆开后保持该上限。
+    await runBounded(batches, Math.min(QUOTER_CONCURRENCY, Math.ceil(tasks.length / cap)), async batch => {
       if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) return;
       if (batch.length === 1) await this.placeSlot(batch[0]!, 'live', signal);
       else await this.placeBatchSlots(batch, signal, startCancelEpoch);
@@ -1950,6 +1968,7 @@ export class WickQuoter {
           {
             signal,
             beforeSend: () => {
+              this.assertCredentialsIntact?.();
               if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) {
                 throw new Error('批量接针挂单发送前已停止或触发全撤');
               }
@@ -2117,6 +2136,7 @@ export class WickQuoter {
           signal,
           urgent: task.urgent,
           beforeSend: () => {
+            this.assertCredentialsIntact?.();
             if (
               signal.aborted
               || this.cancelAllEpoch !== startCancelEpoch
@@ -2230,6 +2250,7 @@ export class WickQuoter {
             signal,
             urgent,
             beforeSend: () => {
+              this.assertCredentialsIntact?.();
               if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) {
                 throw new CatchVenueOrderError(this.venue, 'not-sent', '批量改单发送前已停止或触发全撤');
               }
@@ -2615,6 +2636,7 @@ export class WickQuoter {
         {
           signal,
           beforeSend: () => {
+            this.assertCredentialsIntact?.();
             if (signal.aborted || slot.order || slot.awaitingCancelTerminal || slot.pendingCancel || this.cancelAllEpoch !== startCancelEpoch) {
               throw new CatchVenueOrderError(this.venue, 'not-sent', '接针挂单在发送前已停止或原单待核对');
             }
@@ -2729,6 +2751,7 @@ export class WickQuoter {
           orderId: order.exchangeOrderId,
           urgent,
           beforeSend: () => {
+            this.assertCredentialsIntact?.();
             const cur = this.store.getOrder(order.clientOrderId) ?? order;
             if (cur.statusAt == null && !isTerminalOrderStatus(cur.status) && cur.status !== 'unknown') {
               this.store.upsertOrder({ ...cur, status: 'canceling', statusAt: null, updatedAt: this.now() });

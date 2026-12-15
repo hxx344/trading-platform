@@ -2,7 +2,10 @@
 import { relative, sep } from 'node:path';
 
 export default async function* timingReporter(source) {
-  const root = process.cwd();
+  yield* timingReporterForRoot(source, process.cwd());
+}
+
+export async function* timingReporterForRoot(source, root) {
   const timings = {};
   for await (const event of source) {
     if (event.type !== 'test:summary') continue;

@@ -2,6 +2,7 @@
 // 注意：调用方必须把字面量 `new Worker(new URL('./...-worker.ts', import.meta.url), isolatedWorkerOptions(job))` 留在业务文件内，
 // 以满足 test/architecture.test.ts 与 component-digests.mjs 对静态 Worker 入口的扫描守卫。
 import type { Worker, WorkerOptions } from 'node:worker_threads';
+import { VarLighterError } from './errors.ts';
 
 /** 隔离主线程环境变量与执行参数的 Worker 构造选项。 */
 export const isolatedWorkerOptions = (workerData: unknown): WorkerOptions => ({
@@ -72,10 +73,11 @@ export function runManagedWorker<T>(worker: Worker, options: ManagedWorkerOption
 
 export interface HistoryWindowBounds { firstSampleAt: number | null; firstInRangeAt: number | null; nextAt: number | null }
 
-/** 历史重放窗口缓存 + 同键在途去重（按样本上下界自动计算失效时刻，FIFO 上限淘汰）。 */
+/** 历史重放只在窗口完全相同时共用在途查询，完成后才有样本边界可供滑动窗口复用。 */
 export class HistoryWindowCache<T> {
   private readonly entries = new Map<string, { key: string; from: number; expires: number; value: T }>();
-  private readonly inflight = new Map<string, Promise<T>>();
+  private readonly inflight = new Map<string, { key: string; promise: Promise<T> }>();
+  private pending = 0;
   private readonly maxEntries: number;
   private readonly maxTtlMs: number;
 
@@ -87,6 +89,8 @@ export class HistoryWindowCache<T> {
   }
 
   set(id: string, key: string, from: number, span: number, windowMs: number, time: number, bounds: HistoryWindowBounds, value: T): T {
+    // 同一配对不同窗口可能并行完成，较早的结果只返回给原读者。
+    if ((this.entries.get(id)?.from ?? -Infinity) > from) return value;
     const expires = Math.min(
       (bounds.firstSampleAt ?? Infinity) + span + windowMs,
       (bounds.firstInRangeAt ?? Infinity) + span,
@@ -99,21 +103,28 @@ export class HistoryWindowCache<T> {
   }
 
   deleteByKey(key: string): void {
-    for (const [id, entry] of this.entries) if (entry.key === key) this.entries.delete(id);
+    this.deleteByKeys(new Set([key]));
   }
 
   deleteByKeys(keys: ReadonlySet<string>): void {
-    if (!this.entries.size) return;
     for (const [id, entry] of this.entries) if (keys.has(entry.key)) this.entries.delete(id);
+    for (const [id, active] of this.inflight) if (keys.has(active.key)) this.inflight.delete(id);
   }
 
-  clear(): void { this.entries.clear(); }
+  clear(): void { this.entries.clear(); this.inflight.clear(); }
 
-  runInflight(id: string, factory: () => Promise<T>): Promise<T> {
-    const active = this.inflight.get(id);
-    if (active) return active;
-    const promise = factory().finally(() => { if (this.inflight.get(id) === promise) this.inflight.delete(id); });
-    this.inflight.set(id, promise);
+  runInflight(id: string, key: string, from: number, time: number, factory: () => Promise<T>): Promise<T> {
+    const windowId = JSON.stringify([id, from, time]);
+    const active = this.inflight.get(windowId);
+    if (active) return active.promise;
+    // 精确到毫秒后，密集刷新不能无限排队。失效只解除复用，旧任务退出前仍占名额。
+    if (this.pending >= this.maxEntries) return Promise.reject(new VarLighterError(503, 'history_busy', '历史查询繁忙，请稍后重试'));
+    const promise = factory().finally(() => {
+      this.pending--;
+      if (this.inflight.get(windowId)?.promise === promise) this.inflight.delete(windowId);
+    });
+    this.pending++;
+    this.inflight.set(windowId, { key, promise });
     return promise;
   }
 }

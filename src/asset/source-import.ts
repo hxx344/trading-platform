@@ -208,6 +208,8 @@ export async function importSource(database: AssetDb, lease: SyncLease, current:
     for (const asset of plan.ledger.assets) database.prepare('INSERT INTO assets(id,data) VALUES(?,?)').bind(asset.id, JSON.stringify(asset)).run();
     const settings: Record<string, string> = { 'source-ledger': JSON.stringify(source), [IMPORT_FINGERPRINT_KEY]: fingerprint, fx: String(plan.ledger.fx), 'fx-status': JSON.stringify(plan.ledger.fxStatus), 'last-attempt': '0' };
     for (const [key, value] of Object.entries(settings)) saveSetting(database, key, value);
+    // A workbook replaces the example ledger without changing its workbench timestamp.
+    database.prepare("UPDATE settings SET value = json_set(value, '$.importId', ?) WHERE key = 'import-info'").bind(batchId).run();
     database.prepare('DELETE FROM snapshots').run();
     for (const period of archived) database.prepare('INSERT INTO snapshots(date,data) VALUES(?,?)').bind(period.id, JSON.stringify(period)).run();
     saveSnapshot(database, { ...plan.ledger, connections: current.connections }, at, options.peek);

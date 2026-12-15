@@ -29,7 +29,7 @@ function imported() {
   writeWorkbenchLedger(from, { now: NOW });
   importLedger({ from, owner: OWNER, dataDir, now: () => NOW });
   const reader = createAssetStore(join(dataDir, ASSET_DB_FILE), { now: () => NOW });
-  return { reader, done: () => { reader.close(); removeTempDir(root); } };
+  return { reader, reload: () => importLedger({ from, owner: OWNER, dataDir, now: () => NOW }), done: () => { reader.close(); removeTempDir(root); } };
 }
 
 test('资产接口：须登录；服务没有 asset 时 404', () => withServer(undefined, async get => {
@@ -59,12 +59,26 @@ test('资产接口：未导入时 200 与空数据，导入后给出账本；期
     await withServer({ asset: w.reader }, async get => {
       const state = await (await get('/api/asset/state')).json() as { imported: boolean; assets: number; source: { owner: string } };
       assert.deepEqual([state.imported, state.assets, state.source.owner], [true, 6, OWNER]);
-      const ledger = await (await get('/api/asset/ledger')).json() as { rows: unknown[]; summary: { valuation: { total: number } } };
+      const ledger = await (await get('/api/asset/ledger')).json() as { generation: string; rows: unknown[]; summary: { valuation: { total: number } } };
       assert.equal(ledger.rows.length, 7);
       assert.equal(ledger.summary.valuation.total, 24_250);
-      assert.equal(((await (await get('/api/asset/period?id=P1')).json()) as { rows: unknown[] }).rows.length, 6);
+      const period = (id: string, generation = ledger.generation) => get(`/api/asset/period?id=${id}&generation=${generation}`);
+      assert.equal(((await (await period('P1')).json()) as { rows: unknown[] }).rows.length, 6);
+      const emptyPeriod = await period('archive-0f1e2d3c-4b5a-4968-8776-655443322110-1');
+      assert.equal(emptyPeriod.status, 200);
+      assert.deepEqual((await emptyPeriod.json() as { rows: unknown[] }).rows, []);
       for (const id of ['', '../x', 'a b', 'x'.repeat(81)]) assert.equal((await get(`/api/asset/period?id=${encodeURIComponent(id)}`)).status, 400, id);
-      for (const id of ['P9', 'daily-2030-01-01']) assert.equal((await get(`/api/asset/period?id=${id}`)).status, 404, id);
+      for (const id of ['P9', 'daily-2030-01-01']) assert.equal((await period(id)).status, 404, id);
+      assert.equal((await get('/api/asset/period?id=P1')).status, 409);
+      w.reload();
+      for (const id of ['P1', 'P9']) {
+        const stale = await period(id);
+        assert.equal(stale.status, 409, 'wrong generation takes precedence over a reused or missing id');
+        assert.equal((await stale.json() as { code: string }).code, 'reimported');
+      }
+      const next = (await w.reader.history()).generation!;
+      assert.notEqual(next, ledger.generation);
+      assert.equal((await period('P1', next)).status, 200);
       assert.equal((await get('/api/asset/other')).status, 404);
     });
   } finally { w.done(); }

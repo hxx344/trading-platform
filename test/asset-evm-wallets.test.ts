@@ -631,8 +631,10 @@ test('原表导入保留 EVM 钱包汇总行；HTTP 接口要登录与页面标�
     assert.equal(readOnlyRefresh.status, 403);
     assert.equal((await readOnlyRefresh.json() as { code?: string }).code, 'read_only');
     const cookie = ((await fetch(`${base}/login?token=evm-http-token-0001`, { redirect: 'manual' })).headers.get('set-cookie') ?? '').split(';')[0]!;
+    const { generation } = await w.store.ledger();
     const post = async (path: string, body: unknown, headers: Record<string, string> = { 'x-pa-executor': '1', 'content-type': 'application/json' }) => {
-      const response = await fetch(base + path, { method: 'POST', headers: { cookie, ...headers }, body: JSON.stringify(body) });
+      const input = body && typeof body === 'object' && !Array.isArray(body) ? { ...body, generation } : body;
+      const response = await fetch(base + path, { method: 'POST', headers: { cookie, ...headers }, body: JSON.stringify(input) });
       const text = await response.text(); texts.push(text);
       return { status: response.status, body: JSON.parse(text) as Record<string, unknown> };
     };

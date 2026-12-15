@@ -6,7 +6,7 @@ import { calculateDailyChanges, readDailyChanges, type ChangeSnapshot } from '..
 import { comboOf, comparePositions, type GroupId, type PositionAnalysis, type PositionsCapture } from '../src/asset/daily-positions.ts';
 import { openAssetDb, type AssetDb } from '../src/asset/db.ts';
 import { readSnapshotHistory } from '../src/asset/snapshot-history.ts';
-import { CASH_FLOW_KEY } from '../src/asset/cash-flows.ts';
+import { CASH_FLOW_KEY, type CashFlowRecord } from '../src/asset/cash-flows.ts';
 import { snapshotValues } from '../src/asset/asset-values.ts';
 import type { Asset, QuoteEvidence } from '../src/asset/types.ts';
 import { randomUUID } from 'node:crypto';
@@ -40,6 +40,32 @@ test('a pure annotated deposit remains asset growth while its full known contrib
       usdRate: null, rateAt: null, reference: 'deposit-1', reason: '入金凭证', void: false, recordedAt: '2026-10-22T01:00:00Z' }] }).days;
   assert.equal(day.change, 100); assert.equal(day.attribution.cashFlows.knownNetUsd, 100); assert.equal(day.attribution.knownPositionChange, null);
   assert.equal(day.attribution.unexplained, 0); assert.equal(day.attribution.cashFlows.complete, false, 'annotation coverage is never inferred from balances');
+});
+
+test('cash flows use ledger-wide revisions and transfer uniqueness before splitting snapshot gaps', () => {
+  const flow = (day: number, amount: string, extra: Partial<CashFlowRecord> = {}): CashFlowRecord => ({
+    id: randomUUID(), revision: 1, date: `2026-10-${day}`, account: 'bank', currency: 'USD', amount, kind: 'external',
+    transferId: null, usdRate: null, rateAt: null, reference: 'statement', reason: '核对', void: false, recordedAt: '2026-10-24T01:00:00Z', ...extra,
+  });
+  const moved = flow(17, '90'), voided = flow(21, '80');
+  const transfer = { kind: 'internal', transferId: 'duplicate' } as const;
+  const { days } = calculateDailyChanges({ ...base, days: 3,
+    snapshots: [10, 16, 21, 22, 23].map(day => snap(`2026-10-${day}`, [])),
+    cashFlows: [
+      moved, voided, flow(21, '12'), flow(17, '-5'), flow(18, '6', { currency: 'EUR' }),
+      flow(21, '-8', transfer), flow(21, '8', { ...transfer, account: 'broker' }),
+      flow(16, '-8', transfer), // Excluded base date, but prevents a false same-day pair.
+      flow(23, '3'), flow(24, '70'),
+      { ...moved, revision: 2, date: '2026-10-23', amount: '-3' },
+      { ...voided, revision: 2, date: '2026-10-24', void: true },
+    ],
+  });
+  assert.deepEqual(days.map(({ date, attribution: { cashFlows: f } }) =>
+    [date, f.rows.map(row => row.amount), f.knownNetUsd, f.pending, f.missingRate]), [
+    ['2026-10-23', ['-3', '3'], 0, 0, 0],
+    ['2026-10-22', [], null, 0, 0],
+    ['2026-10-21', ['12', '-5', '6', '-8', '8'], 7, 2, 1],
+  ]);
 });
 
 test('compares observed days without interpolation and keeps the base before the window', () => {

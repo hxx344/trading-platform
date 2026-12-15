@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { writeFileSync } from 'node:fs';
 import { after, before, describe, test } from 'node:test';
 import { ASSET_DB_FILE } from '../../src/asset/db.ts';
-import { importLedger } from '../../src/asset/import.ts';
+import { importLedger, prepareLedger, readLedgerRows, writeLedger } from '../../src/asset/import.ts';
 import { createAssetStore } from '../../src/asset/store.ts';
 import { CREDENTIAL_KEY_FILE } from '../../src/asset/credentials.ts';
 import { ZerionError } from '../../src/asset/sources/zerion.ts';
@@ -22,7 +22,7 @@ before(async () => {
 after(async () => { await Promise.allSettled([browser?.close(), strict?.close()]); });
 
 async function ledgerPage(t, breakChunk = false) {
-  let personal = false;
+  let personal = false, generation;
   const calls = { sync: 0, ledger: 0, apply: 0 };
   const site = await serve(t, async h => {
     const from = join(h.dir, 'workbench.sqlite'), dataDir = join(h.dir, 'asset');
@@ -31,12 +31,15 @@ async function ledgerPage(t, breakChunk = false) {
     const store = createAssetStore(join(dataDir, ASSET_DB_FILE));
     t.after(() => store.close());
     const view = await store.ledger();
+    generation = view.generation;
     const ledger = () => ({ ...view, ledger: { ...view.ledger, dataKind: personal ? 'personal' : 'example' } });
     return { views: { asset: {
       state: store.state, history: async () => ({ ...await store.history(), dataKind: personal ? 'personal' : 'example' }),
       period: store.period, dailyChanges: store.dailyChanges, withdrawals: store.withdrawals,
       ledger: () => { calls.ledger++; return ledger(); }, sync: () => { calls.sync++; return ledger(); },
-      importSource(body) {
+      importSource(body, expectedGeneration) {
+        assert.ok(!Object.hasOwn(body, 'generation'));
+        assert.equal(expectedGeneration, generation);
         const fingerprint = body.source?.file ?? 'fixture';
         if (!body.apply) return { preview: true, fingerprint, summary: {
           source: body.source?.file ?? '合成账本', rows: 6, periods: 1, baselineDate: '2026-11-01', baselineTotal: 500, resultingRows: 6, retained: [],
@@ -56,7 +59,41 @@ async function ledgerPage(t, breakChunk = false) {
   if (breakChunk) await page.route(/\/AssetImport\.tsx(?:\?.*)?$/, route => route.abort(), { times: 1 });
   await open.click();
   if (!breakChunk) await panel.waitFor();
-  return { page, calls, panel, open, personal: value => { personal = value; } };
+  return { page, calls, panel, open, generation, personal: value => { personal = value; } };
+}
+
+// Two real imports share the same owner, file, millisecond, data kind, P1 and row-6.
+async function reimportPage(t) {
+  let store, replace;
+  const site = await serve(t, h => {
+    const from = join(h.dir, 'workbench.sqlite'), dataDir = join(h.dir, 'asset');
+    const now = () => Date.parse('2026-11-13T08:14:59Z');
+    writeWorkbenchLedger(from, { now: now() });
+    replace = (second = true) => {
+      const rows = readLedgerRows(from, OWNER), setting = rows.settings.find(s => s.key === 'source-ledger');
+      const source = JSON.parse(setting.value), p1 = source.periods.find(p => p.id === 'P1');
+      const value = second ? 8_765 : 1_234;
+      source.startedAt = source.baselineDate = p1.date = second ? '2026-10-01' : '2026-09-01';
+      p1.rows = [{ ...p1.rows[2], project: second ? '乙账本钱包' : '甲账本钱包', value }];
+      p1.total = p1.rowSum = value;
+      p1.cny = value * p1.fx;
+      setting.value = JSON.stringify(source);
+      const asset = rows.assets.find(row => row.id === 'row-6');
+      asset.data = JSON.stringify({ ...JSON.parse(asset.data), quantity: value, price: 1, value });
+      writeLedger(dataDir, prepareLedger(rows, { file: 'workbench.sqlite', owner: OWNER, now }));
+    };
+    replace(false);
+    store = createAssetStore(join(dataDir, ASSET_DB_FILE), { now });
+    t.after(() => store.close());
+    return { views: { asset: { ...store, sync: store.ledger } } };
+  });
+  const { url, extraHTTPHeaders } = strict.bind(t, site.origin);
+  const page = await openPage(t, browser, site, undefined, { extraHTTPHeaders });
+  await page.goto(url + '?page=asset');
+  await page.getByRole('group', { name: '走势区间' }).waitFor();
+  await page.getByRole('button', { name: '刷新资产' }).waitFor();
+  const select = name => page.getByRole('row').filter({ hasText: name }).getByRole('button', { name: '查看明细' });
+  return { page, store, replace, select, detail: page.locator('.period-detail') };
 }
 
 async function evmPage(t, size) {
@@ -192,8 +229,126 @@ test('账本来源切换后，即使期次编号相同也关闭原来的快照�
   assert.equal(await select.getAttribute('aria-pressed'), 'false');
 });
 
+const periodPath = /\/api\/asset\/period\?/;
+for (const status of [200, 409]) {
+  test(`#210 同毫秒重导入，P1 明细先到（${status}）时拒绝混显并重新读取账本`, async t => {
+    const { page, store, replace, select, detail } = await reimportPage(t);
+    const a = await store.state();
+    await page.getByRole('button', { name: /历史记录/ }).first().click();
+    const held = await nextRequest(page, periodPath);
+    await select('原表 P1').click();
+    const request = await held.taken, url = new URL(request.request().url());
+    assert.equal(url.searchParams.get('id'), 'P1');
+    assert.equal(url.searchParams.get('generation'), a.generation);
+    await visibleText(detail, /2026-09-01[\s\S]*1,234\.00/);
+    replace();
+    const b = await store.state();
+    assert.equal(b.importedAt, a.importedAt);
+    assert.equal(b.dataKind, a.dataKind);
+    assert.notEqual(b.generation, a.generation);
+    // Force the wrong generation's successful response to exercise the client independently of the HTTP guard.
+    if (status === 200) url.searchParams.set('generation', b.generation);
+    const response = await request.fetch({ url: url.href, headers: { [READ_CACHE]: '' } });
+    assert.equal(response.status(), status);
+    const body = await response.json();
+    if (status === 200) {
+      assert.equal(body.generation, b.generation);
+      assert.equal(body.rows[0].project, '乙账本钱包');
+    }
+    const release = Promise.withResolvers();
+    await page.route(/\/api\/asset\/(state|ledger|history)$/, async route => { await release.promise; await route.continue(); });
+    try {
+      await json(request, body, status);
+      await visibleText(page.locator('.asset-desk'), /账本已变更|乙账本钱包|这份记录没有保存资产明细/);
+      assert.equal(await detail.count(), 0);
+      await page.getByText(/账本已变更/).first().waitFor();
+    } finally { release.resolve(); }
+    await visibleText(page.getByRole('row').filter({ hasText: '原表 P1' }), /2026-10-01[\s\S]*8,765\.00/);
+    await select('原表 P1').click();
+    await visibleText(detail, /乙账本钱包/);
+    assert.match(await detail.innerText(), /2026-10-01[\s\S]*8,765\.00/);
+  });
+}
+
+test('#210 新账本先到，旧 P1 迟到、快速切换和关闭都不能恢复旧明细', async t => {
+  const { page, replace, select, detail } = await reimportPage(t);
+  await page.getByRole('button', { name: /历史记录/ }).first().click();
+  const holdP1 = async () => {
+    const held = await nextRequest(page, periodPath);
+    await select('原表 P1').click();
+    const request = await held.taken;
+    const response = await request.fetch({ headers: { [READ_CACHE]: '' } });
+    assert.equal(response.status(), 200);
+    const snapshot = await response.json();
+    return async () => {
+      await lateReply(request, snapshot);
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    };
+  };
+  const replyA = await holdP1();
+  replace();
+  await page.getByRole('button', { name: '刷新资产' }).click();
+  await visibleText(page.getByRole('row').filter({ hasText: '原表 P1' }), /2026-10-01/);
+  assert.equal(await detail.count(), 0);
+  await replyA();
+  assert.equal(await select('原表 P1').getAttribute('aria-pressed'), 'false');
+  const replyB = await holdP1();
+  await select('原表 P2').click();
+  await detail.locator('table').waitFor();
+  await replyB();
+  assert.match(await detail.innerText(), /原表 P2[\s\S]*冷钱包/);
+  const replyClosed = await holdP1();
+  await detail.getByRole('button', { name: '关闭' }).click();
+  await replyClosed();
+  assert.equal(await detail.count(), 0);
+});
+
+test('#210 已知空明细、找不到记录和未导入分别提示', async t => {
+  const { page, select, detail } = await reimportPage(t);
+  await page.getByRole('button', { name: /历史记录/ }).first().click();
+  const state = detail.locator('.period-state');
+  await select('导入前示例记录').click();
+  await visibleText(state, /这份记录没有保存资产明细/);
+  await page.route(periodPath, route => json(route, { code: 'not_found', message: '未找到记录' }, 404), { times: 1 });
+  await select('原表 P2').click();
+  await visibleText(state, /未找到记录/);
+  await page.route(periodPath, route => json(route, { imported: false, importedAt: null, generation: null, id: 'P1', rows: [] }), { times: 1 });
+  await select('原表 P1').click();
+  await visibleText(state, /尚未导入资产账本/);
+});
+
+test('旧标签页的 row-6 草稿保存返回 409，重读或主动刷新切代都关闭编辑', async t => {
+  const { page, store, replace } = await reimportPage(t);
+  const edit = page.getByRole('button', { name: '编辑 出金 出金' });
+  const form = page.getByRole('region', { name: '编辑 出金' });
+  const quantity = form.getByLabel('数量');
+  const a = await store.state();
+  await edit.click();
+  await quantity.fill('999');
+  replace();
+  const saved = page.waitForResponse(res => res.url().endsWith('/api/asset/assets/edit'));
+  await form.getByRole('button', { name: '保存修改' }).click();
+  const response = await saved;
+  assert.equal(response.status(), 409);
+  assert.equal((await response.json()).code, 'reimported');
+  assert.deepEqual(response.request().postDataJSON(), { generation: a.generation, id: 'row-6', quantity: 999, price: 1 });
+  await visibleText(page.getByRole('alert'), /资产账本刚被重新导入/);
+  await visibleText(page.locator('.page-footer'), /起始持仓 2026-10-01/);
+  await form.waitFor({ state: 'detached' });
+  assert.equal((await store.ledger()).ledger.assets.find(row => row.id === 'row-6').value, 8_765);
+  await edit.click();
+  assert.equal(await quantity.inputValue(), '8765');
+  await quantity.fill('888');
+  replace(false);
+  await page.getByRole('button', { name: '刷新资产' }).click();
+  await visibleText(page.locator('.page-footer'), /起始持仓 2026-09-01/);
+  await form.waitFor({ state: 'detached' });
+  await edit.click();
+  assert.equal(await quantity.inputValue(), '1234');
+});
+
 test('#62 连选文件时忽略迟到的文件读取及服务端预览，只导入最后一份', async t => {
-  const { page, panel, calls } = await ledgerPage(t);
+  const { page, panel, calls, generation } = await ledgerPage(t);
   const input = panel.getByLabel(/原表导入文件/), apply = panel.getByRole('button', { name: /导入并保留已有修改|正在处理/ });
   const file = name => ({ name, mimeType: 'application/json', buffer: Buffer.from(JSON.stringify({ file: name })) });
   const bodies = [];
@@ -218,9 +373,9 @@ test('#62 连选文件时忽略迟到的文件读取及服务端预览，只导�
   await apply.click();
   await page.getByText('原表已导入，旧数据已自动备份').waitFor();
   assert.deepEqual(bodies, [
-    { source: { file: 'second.json' }, apply: false },
-    { source: { file: 'last.json' }, apply: false },
-    { source: { file: 'last.json' }, apply: true, fingerprint: 'last.json' },
+    { generation, source: { file: 'second.json' }, apply: false },
+    { generation, source: { file: 'last.json' }, apply: false },
+    { generation, source: { file: 'last.json' }, apply: true, fingerprint: 'last.json' },
   ]);
   assert.equal(calls.apply, 1);
 });

@@ -6,20 +6,30 @@ import type { Asset, Balance, FxStatus, Period } from '../../src/asset/types.ts'
 import type { DailyChange } from '../../src/asset/daily-changes.ts';
 import type { CashFlowEvidence, CashFlowRecord } from '../../src/asset/cash-flows.ts';
 import { MIN_MONTHLY_SPAN_DAYS, formatReturnRate, type MonthlyPerformance } from '../../src/asset/performance-metrics.ts';
-import { isExchangeMode, type TrendPoint } from '../../src/asset/views.ts';
+import { isExchangeMode, type AssetPeriodView, type TrendPoint } from '../../src/asset/views.ts';
 
 /** The command that fills asset.sqlite outside the page's import; README describes the arguments. */
 export const IMPORT_COMMAND = 'node src/asset/import.ts --from <工作台数据目录>/modules/asset/ledger.sqlite --owner <工作台用户名> --data-dir <本服务数据目录>';
 
-export const money = (n: number, d = 2): string => n.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+const moneyFormats = new Map<number, Intl.NumberFormat>();
+const zhMoneyFormat = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const tickFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
+export function money(n: number, d = 2): string {
+  let format = moneyFormats.get(d);
+  if (!format) {
+    format = new Intl.NumberFormat('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+    moneyFormats.set(d, format);
+  }
+  return format.format(n);
+}
 /** asset-trend.tsx, daily-changes.tsx and withdrawals-panel.tsx format with zh-CN; null is an unknown value. */
-export const zhMoney = (n: number | null): string => n === null ? '—' : n.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+export const zhMoney = (n: number | null): string => n === null ? '—' : zhMoneyFormat.format(n);
 export const signed = (n: number): string => (n > 0 ? '+' : '') + zhMoney(n);
 export const stamp = (s: string | null | undefined): string => s ? new Date(s).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '尚未同步';
 /** The import time with its year: an imported ledger may be read long after. */
 export const fullStamp = (s: string | null | undefined): string => s ? new Date(s).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—';
 export const dayTick = (time: number): string => new Date(time).toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit', timeZone: 'Asia/Shanghai' });
-export const amountTick = (value: number): string => Math.abs(value) >= 1000 ? (value / 1000).toLocaleString('zh-CN', { maximumFractionDigits: 1 }) + 'k' : String(value);
+export const amountTick = (value: number): string => Math.abs(value) >= 1000 ? tickFormat.format(value / 1000) + 'k' : String(value);
 
 /** EVM wallets are read every 30 minutes, one due wallet at a time, so their row is older than the others' between reads. */
 const EVM_STALE_MS = 45 * 60_000;
@@ -44,6 +54,13 @@ export function fxView(status: FxStatus, now: number): FxView {
   const source = status.source === 'manual' ? '手动备用' : status.source === 'saved' ? '原表 / 已保存值' : status.source === 'Frankfurter' ? 'Frankfurter / ECB（日度参考）' : 'Coinbase';
   const state = status.error ? '更新失败 · 保留旧值' : stale ? '待更新' : status.source === 'manual' ? '临时手动' : '自动更新';
   return { stale, source, state, when: status.rateDate ? '报价日期 ' + status.rateDate : '获取时间 ' + stamp(status.fetchedAt) };
+}
+
+/** An empty list is meaningful only for the exact selected period of this ledger. */
+export function periodDetail(generation: string, id: string, reply: AssetPeriodView): Asset[] | 'changed' | 'unimported' {
+  if (!reply.imported) return 'unimported';
+  if (!generation || reply.generation !== generation || reply.id !== id) return 'changed';
+  return reply.rows;
 }
 
 export function periodSource(p: Period): string {

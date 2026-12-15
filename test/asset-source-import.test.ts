@@ -191,32 +191,52 @@ async function withServer(views: ServiceViews, run: (post: (path: string, body: 
   } finally { await new Promise(resolve => server.close(resolve)); h.dispose(); }
 }
 
+test('原表预览后工作台同毫秒重导入，旧确认不备份也不写入', async t => {
+  const w = exampleLedger(t);
+  const { generation } = await w.store.ledger();
+  const shown = await preview(w.store, workbook());
+  importLedger({ from: join(w.root, 'ledger.sqlite'), owner: OWNER, dataDir: w.dataDir, now: () => NOW });
+  const before = w.state();
+  await withServer({ asset: w.store }, async post => {
+    const reply = await post('/api/asset/import', JSON.stringify({ generation, source: workbook(), apply: true, fingerprint: shown.fingerprint }));
+    assert.equal(reply.status, 409);
+    assert.equal((await reply.json() as { code: string }).code, 'reimported');
+  });
+  assert.deepEqual(w.state(), before);
+  assert.deepEqual(w.backups(), []);
+});
+
 test('POST /api/asset/import: login and page marker first, 5 MB body limit, preview and apply, errors as the workbench answers', async t => {
   const w = exampleLedger(t);
+  const { generation } = await w.store.ledger();
   await withServer({ asset: w.store }, async (post, cookie) => {
-    assert.equal((await post('/api/asset/import', JSON.stringify({ source: workbook(), apply: false }), { 'x-pa-executor': '1', 'content-type': 'application/json' })).status, 401, 'login comes first');
-    assert.equal((await post('/api/asset/import', JSON.stringify({ source: workbook(), apply: false }), { cookie, 'content-type': 'application/json' })).status, 403, 'then the page marker');
-    const large = JSON.stringify({ source: workbook({ padding: 'x'.repeat(5 * 1024 * 1024) }), apply: false });
+    assert.equal((await post('/api/asset/import', JSON.stringify({ generation, source: workbook(), apply: false }), { 'x-pa-executor': '1', 'content-type': 'application/json' })).status, 401, 'login comes first');
+    assert.equal((await post('/api/asset/import', JSON.stringify({ generation, source: workbook(), apply: false }), { cookie, 'content-type': 'application/json' })).status, 403, 'then the page marker');
+    const large = JSON.stringify({ generation, source: workbook({ padding: 'x'.repeat(5 * 1024 * 1024) }), apply: false });
     const tooLarge = await post('/api/asset/import', large);
     assert.deepEqual([tooLarge.status, await tooLarge.json()], [413, { code: 'body_too_large', message: '导入文件不能超过 5 MB' }]);
     // Below the limit but above the other writes' 16 KB: only the import gets the larger body.
-    const padded = JSON.stringify({ source: workbook({ padding: 'x'.repeat(100_000) }), apply: false });
+    const padded = JSON.stringify({ generation, source: workbook({ padding: 'x'.repeat(100_000) }), apply: false });
     const shown = await post('/api/asset/import', padded);
     assert.equal(shown.status, 200);
     const { fingerprint } = await shown.json() as { fingerprint: string };
     assert.equal((await post('/api/asset/fx', JSON.stringify({ fx: 7, padding: 'x'.repeat(20_000) }))).status, 413);
-    const invalid = await post('/api/asset/import', JSON.stringify({ source: { ...workbook(), fx: -1 }, apply: false }));
+    const invalid = await post('/api/asset/import', JSON.stringify({ generation, source: { ...workbook(), fx: -1 }, apply: false }));
     assert.deepEqual([invalid.status, await invalid.json()], [400, { code: 'invalid_input', message: '输入格式不正确，请检查数值和连接信息' }]);
-    const changed = await post('/api/asset/import', JSON.stringify({ source: workbook({ sheet: 'other' }), apply: true, fingerprint }));
+    const changed = await post('/api/asset/import', JSON.stringify({ generation, source: workbook({ sheet: 'other' }), apply: true, fingerprint }));
     assert.deepEqual([changed.status, await changed.json()], [409, { code: 'import_changed', message: IMPORT_CHANGED }]);
     mkdirBlocked(w.dataDir);
-    const failed = await post('/api/asset/import', JSON.stringify({ source: workbook(), apply: true, fingerprint }));
+    const failed = await post('/api/asset/import', JSON.stringify({ generation, source: workbook(), apply: true, fingerprint }));
     assert.deepEqual([failed.status, await failed.json()], [503, { code: 'backup_failed', message: BACKUP_FAILED }]);
     rmSync(join(w.dataDir, BACKUP_DIR));
-    const applied = await post('/api/asset/import', JSON.stringify({ source: workbook(), apply: true, fingerprint }));
+    const applied = await post('/api/asset/import', JSON.stringify({ generation, source: workbook(), apply: true, fingerprint }));
     assert.equal(applied.status, 200);
     assert.equal(((await applied.json()) as { ledger: { dataKind: string } }).ledger.dataKind, 'personal');
-    const refused = await post('/api/asset/import', JSON.stringify({ source: workbook({ sheet: 'next' }), apply: false }));
+    const next = (await w.store.ledger()).generation;
+    assert.notEqual(next, generation);
+    const stale = await post('/api/asset/import', JSON.stringify({ generation, source: workbook(), apply: true, fingerprint }));
+    assert.equal(stale.status, 409);
+    const refused = await post('/api/asset/import', JSON.stringify({ generation: next, source: workbook({ sheet: 'next' }), apply: false }));
     assert.deepEqual([refused.status, await refused.json()], [400, { code: 'asset_rejected', message: '此账本已含原表数据，已停止导入以保留现有记录' }]);
   });
 });

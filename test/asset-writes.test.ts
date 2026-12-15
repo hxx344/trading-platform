@@ -213,9 +213,54 @@ async function withServer(views: ServiceViews, run: (post: Post, get: (path: str
   } finally { await new Promise(resolve => server.close(resolve)); h.dispose(); }
 }
 
-test('资产写接口：POST 成功返回 GET 账本同形；缺页面标记 403；校验 400；业务拒绝 400；冲突 409', async t => {
+test('资产写接口：同毫秒重导入复用 row-6 和流水编号，缺失或过期版本均 409，拒绝时新账本不变', async t => {
   const w = imported(t);
   await withServer({ asset: w.store }, async (post, get) => {
+    const first = await w.store.ledger();
+    const generation = first.generation;
+    assert.ok(generation);
+    const edit = { id: 'row-6', quantity: 9_876, price: 1 };
+    assert.equal((await post('/api/asset/assets/edit', edit)).status, 409);
+    // Change only the content of row-6, preserving the file, owner, counts and timestamp.
+    const from = new DatabaseSync(join(w.root, 'ledger.sqlite'));
+    try { from.prepare("UPDATE assets SET data = json_set(data, '$.project', '新账本项目', '$.value', 88) WHERE owner = ? AND id = 'row-6'").run(OWNER); }
+    finally { from.close(); }
+    w.load();
+    const current = await w.store.ledger();
+    const before = await (await get('/api/asset/ledger')).json();
+    assert.equal(first.importedAt, current.importedAt);
+    assert.notEqual(generation, current.generation);
+    assert.equal(row(current.rows, edit.id).project, '新账本项目');
+    const flows = await w.store.cashFlows();
+    const withdrawals = await w.store.withdrawals();
+    for (const [path, input] of [
+      ['assets/edit', edit], ['fx', { fx: 9 }], ['withdrawals/delete', { id: WITHDRAWAL }],
+      ['withdrawals/add', { id: NEW_ID, date: TODAY, amount: 7 }],
+      ['withdrawals/edit', { id: WITHDRAWAL, date: TODAY, amount: 7 }],
+      ['cash-flows', { id: NEW_ID, revision: 0, date: TODAY, account: 'bank', currency: 'USD', amount: '5', kind: 'external', transferId: null, usdRate: null, rateAt: null, reference: 'r', reason: 'x', void: false }],
+      ['connections/delete', { exchange: 'binance' }], ['aster-accounts/delete', { id: NEW_ID, action: 'remove' }],
+      ['evm-wallets/key/delete', {}], ['evm-wallets/delete', { id: NEW_ID }], ['evm-wallets/refresh', {}],
+    ] as const) {
+      const response = await post('/api/asset/' + path, { ...input, generation });
+      assert.equal(response.status, 409, path);
+      assert.equal((await response.json() as { code: string }).code, 'reimported', path);
+    }
+    assert.deepEqual(await (await get('/api/asset/ledger')).json(), before);
+    assert.deepEqual(await w.store.ledger(), current);
+    assert.deepEqual(await w.store.cashFlows(), flows);
+    assert.deepEqual(await w.store.withdrawals(), withdrawals);
+    assert.equal(w.snapshot(), null);
+    assert.equal(w.locks(), 0);
+    assert.equal((await post('/api/asset/assets/edit', { ...edit, generation: current.generation })).status, 200);
+    assert.equal(row((await w.store.ledger()).rows, edit.id).quantity, edit.quantity);
+  });
+});
+
+test('资产写接口：POST 成功返回 GET 账本同形；缺页面标记 403；校验 400；业务拒绝 400；冲突 409', async t => {
+  const w = imported(t);
+  await withServer({ asset: w.store }, async (send, get) => {
+    const { generation } = await w.store.ledger();
+    const post: Post = (path, body, headers) => send(path, body && typeof body === 'object' ? { ...body, generation } : body, headers);
     const csrf = await post('/api/asset/fx', { fx: 7.2 }, { 'content-type': 'application/json' });
     assert.equal(csrf.status, 403);
     assert.equal(((await csrf.json()) as { code: string }).code, 'csrf');

@@ -1,5 +1,19 @@
 # Asset 模块：实施方案 v1.0
 
+## 跨窗口重导入与每日变化（2026-12-16，R3，回滚 v0.287.0）
+
+- 行为与范围：编辑、出金、资金流、连接管理和原表导入操作绑定所见账本。另一窗口或独立进程替换账本后，即使毫秒时间、项目编号与期次编号相同，也拒绝旧草稿；切代卸载表单与历史明细。历史列表与明细核对同一代（#210），冲突时主动重读，不循环重试。每日变化按全账本一次去重和配对后分配到快照区间；历史列表复用数字格式并跳过无关外壳刷新。
+- 影响面与文件：`src/asset/` 的 import、source-import、sync-lock、store、views、http、daily-changes 与 cash-flows，`web/src/` 的 AssetPage、AssetTrend 与 asset-format，资产定向测试和 `web/browser/asset.test.mjs`。沿用 SQLite 读事务和持锁写事务，不改表结构。
+- 失败与回滚：过期版本返回 409，不写资产、快照或审计流水，不自动重放；明细不匹配不展示。前后端一起回退 v0.287.0，原库可读，无需迁移。回退后失去跨窗口保护，重新导入后应刷新所有标签页再编辑。
+- 不在本批处理同一代内多人同时编辑的逐行冲突、交易执行或服务器部署。统一构建与浏览器验收由集成会话完成。
+
+**实现与兼容性**
+
+- `state`、`ledger`、`history`、`period`、`withdrawals`、`daily-changes` 和 `cash-flows` 随同一读事务返回 `generation`。它是 `import-info` 原文的 SHA-256，包含每次工作台替换时新生成的 UUID。原表实际应用时也在同一事务更新该 UUID，保留工作台导入时间。旧库没有 UUID 时沿用原文摘要，下一次导入自然换代。日常编辑与同步不换代。
+- 资产页表单 POST 在原有 JSON 顶层增加 `generation`，HTTP 层分离后其余字段仍由原校验器严格检查。取锁事务比较所见版本，每次写事务再核对同一份导入记录与租约。已导入账本收到缺失、无效或过期版本时返回 409 `reimported`。旧页面需重新加载。无草稿的 `sync`、全局 Variational 会话沿用原契约。
+- 页面按账本版本及来源切换重建表单，出金、每日波动和流水也只接受匹配版本。期次查询同时传编号和版本，服务端在查行前核对版本，页面接收时再次核对编号与版本。冲突关闭面板并触发重读，切换、关闭或卸载时取消在途读取。未导入、404 和已知空明细分别提示。历史行不计算当前同步徽标，历史列表以稳定参数使用 React.memo，金额格式按地区和精度复用。
+- 每日报告按全账本取最高修订、排除作废，再判定内部转账。沿用同日唯一双边配对、跨日或重复候选待配对的口径。按日期二分分配到（上一观测日，当前观测日]，保留窗口前最后一份快照与原有求和顺序。
+
 2026-11-13 用户决定：工作台原有的各模块都要在本仓库里具备（不在工作台上替换）。Asset（资产账本）按下面的批次接入，只在 `config.json` 配置了 `asset` 时启用；未配置时服务行为不变。
 
 对照的工作台代码：`modules/asset`（最后修改提交 `0014655`）。工作台 Asset 的功能编号 A01–A15 沿用。
@@ -84,8 +98,8 @@ sudo -u trading-platform node /opt/trading-platform/current/src/asset/import.ts 
 
 - `GET /api/asset/state`：是否已导入、导入时刻与来源（文件名、用户）、资产条数、日快照的条数与日期范围、导入前记录条数；没配置 `asset` 时 404（页面据此不显示入口）。
 - `GET /api/asset/ledger`：资产列表（按估值从高到低，已登记的新增出金并入出金行，同工作台）、汇率、合计、交易所 / 积分 / 出金小计与分交易所合计（对照工作台 `app/api/ledger/route.ts` 的只读部分与 `dashboard.tsx` 里的计算）。
-- `GET /api/asset/history`：原表期次与每日快照、走势、月度表现与年化指标（对照 `app/api/history/route.ts` 与 `asset-trend.tsx`）。历史与本次快照的 `dataKind` 一起返回（示例 `example`、个人 `personal`、未导入 `null`）。导入原表不会改变工作台导入时间，前端同时核对两份响应的 `importedAt` 和 `dataKind`，一致后才并列展示金额与走势。此只读字段不改变账本存储，随前端一并回退到 v0.277.0。
-- `GET /api/asset/period?id=<期次编号>`：一份记录的资产明细（对照 `app/api/history/route.ts` 带 `id` 的读取）。编号格式不对 400，没有这份记录 404。切换账本来源或导入时间时清空已打开的期次明细，避免相同编号的历史记录沿用上一本账的内容。
+- `GET /api/asset/history`：原表期次与每日快照、走势、月度表现与年化指标（对照 `app/api/history/route.ts` 与 `asset-trend.tsx`）。历史与本次快照的 `dataKind` 一起返回（示例 `example`、个人 `personal`、未导入 `null`）。导入原表不会改变工作台导入时间，前端同时核对两份响应的 `generation`、`importedAt` 和 `dataKind`，一致后才并列展示金额与走势。
+- `GET /api/asset/period?id=<期次编号>&generation=<账本版本>`：一份记录的资产明细（对照 `app/api/history/route.ts` 带 `id` 的读取）。编号格式不对 400，账本版本冲突 409，同版本没有这份记录 404。切换账本版本时清空已打开的期次明细，避免相同编号的历史记录沿用上一本账的内容。
 - `GET /api/asset/daily-changes`：近 90 天的日变化归因（对照 `app/api/daily-changes/route.ts`）。
 - `GET /api/asset/withdrawals`、`GET /api/asset/cash-flows`：只读列表（资金流含有效记录、全部审计版本与作废记录）。
 - 还没导入时这些接口返回 200 与空数据并标明 `imported: false`，不报错。库读取出错时返回 500 `asset_unreadable` 并带原因（库内数据格式无效时只说明需要重新导入，不带内容）；这时“资产”标签照常显示。审查记录见 [reviews/2026-11-13-asset-a1.md](reviews/2026-11-13-asset-a1.md)。
@@ -132,7 +146,7 @@ sudo -u trading-platform node /opt/trading-platform/current/src/asset/import.ts 
 - **与导入的竞争**（工作台没有这一情形）：取锁时记下 `settings.import-info` 的原值，每次写入事务里同时核对它没变；导入在锁持有期间整体替换了账本时，本次写入作废并报“资产账本刚被重新导入，本次修改未保存，请刷新后重试”。导入本身不取锁（导入写入是单个事务，替换后旧锁令牌照常过期）。
 - 每次写入后照工作台 `snapshot()` 写当天（北京时间）的日快照 `snapshots(date='YYYY-MM-DD')`，口径用已复制的 `snapshotValues`、`configuredExchanges`、`embeddedWithdrawals`；A-2 时本服务没有持仓缓存，快照不带 `positions`；自 A-5 起经持仓缓存的 `peek` 带 `positions`（不发起读取，见 A-5 节）。
 
-**写接口**（都要登录；沿用现有 POST 的页面请求标记与 JSON 检查；本服务只有 POST，删除与修改也用 POST；输入严格校验、拒绝未知字段，规则与工作台 zod 规则逐条相同，不引入 zod；成功都返回新的 `/api/asset/ledger` 应答）：
+**写接口**（下表列业务字段，另须附本页读取的 `generation`；都要登录；沿用现有 POST 的页面请求标记与 JSON 检查；本服务只有 POST，删除与修改也用 POST；输入严格校验、拒绝未知字段，规则与工作台 zod 规则逐条相同，不引入 zod；成功都返回新的 `/api/asset/ledger` 应答）：
 
 | 接口 | 工作台对照 | 输入 |
 | --- | --- | --- |

@@ -32,7 +32,7 @@ function writeError(error: unknown): ContractError {
 async function read<T>(run: () => Promise<T>): Promise<T> {
   try { return await run(); }
   catch (error) {
-    if (isUnavailable(error)) throw writeError(error);
+    if (error instanceof AssetConflict || isUnavailable(error)) throw writeError(error);
     throw new ContractError(500, 'asset_unreadable', error instanceof SyntaxError ? '资产账本读取失败：库里有一项数据格式无效，请重新导入' : '资产账本读取失败，请查看服务状态');
   }
 }
@@ -50,26 +50,26 @@ export function assetHttp(asset: AssetHttpViews | undefined): ModuleHttp {
   const reads = {
     state: 'state', ledger: 'ledger', history: 'history', 'daily-changes': 'dailyChanges', withdrawals: 'withdrawals', 'cash-flows': 'cashFlows',
   } as const;
-  const writes: Record<string, (asset: AssetHttpViews, body: unknown) => unknown> = {
-    'assets/edit': (ledger, body) => ledger.editAsset(body),
-    fx: (ledger, body) => ledger.editFx(body),
-    'withdrawals/add': (ledger, body) => ledger.saveWithdrawal(body, false),
-    'withdrawals/edit': (ledger, body) => ledger.saveWithdrawal(body, true),
-    'withdrawals/delete': (ledger, body) => ledger.deleteWithdrawal(body),
-    'cash-flows': (ledger, body) => ledger.saveCashFlow(body),
+  const writes: Record<string, (asset: AssetHttpViews, body: unknown, generation: string) => unknown> = {
+    'assets/edit': (ledger, body, generation) => ledger.editAsset(body, generation),
+    fx: (ledger, body, generation) => ledger.editFx(body, generation),
+    'withdrawals/add': (ledger, body, generation) => ledger.saveWithdrawal(body, false, generation),
+    'withdrawals/edit': (ledger, body, generation) => ledger.saveWithdrawal(body, true, generation),
+    'withdrawals/delete': (ledger, body, generation) => ledger.deleteWithdrawal(body, generation),
+    'cash-flows': (ledger, body, generation) => ledger.saveCashFlow(body, generation),
     sync: (ledger, body) => ledger.sync(body),
-    connections: (ledger, body) => ledger.connect(body),
-    'connections/delete': (ledger, body) => ledger.disconnect(body),
-    'aster-accounts/add': (ledger, body) => ledger.saveAsterAccount(body, false),
-    'aster-accounts/edit': (ledger, body) => ledger.saveAsterAccount(body, true),
-    'aster-accounts/delete': (ledger, body) => ledger.deleteAsterAccount(body),
-    'evm-wallets/key': (ledger, body) => ledger.saveEvmKey(body),
-    'evm-wallets/key/delete': (ledger, body) => ledger.deleteEvmKey(body),
-    'evm-wallets/add': (ledger, body) => ledger.addEvmWallet(body),
-    'evm-wallets/edit': (ledger, body) => ledger.editEvmWallet(body),
-    'evm-wallets/delete': (ledger, body) => ledger.deleteEvmWallet(body),
-    'evm-wallets/refresh': (ledger, body) => ledger.refreshEvmWallets(body),
-    import: (ledger, body) => ledger.importSource(body),
+    connections: (ledger, body, generation) => ledger.connect(body, generation),
+    'connections/delete': (ledger, body, generation) => ledger.disconnect(body, generation),
+    'aster-accounts/add': (ledger, body, generation) => ledger.saveAsterAccount(body, false, generation),
+    'aster-accounts/edit': (ledger, body, generation) => ledger.saveAsterAccount(body, true, generation),
+    'aster-accounts/delete': (ledger, body, generation) => ledger.deleteAsterAccount(body, generation),
+    'evm-wallets/key': (ledger, body, generation) => ledger.saveEvmKey(body, generation),
+    'evm-wallets/key/delete': (ledger, body, generation) => ledger.deleteEvmKey(body, generation),
+    'evm-wallets/add': (ledger, body, generation) => ledger.addEvmWallet(body, generation),
+    'evm-wallets/edit': (ledger, body, generation) => ledger.editEvmWallet(body, generation),
+    'evm-wallets/delete': (ledger, body, generation) => ledger.deleteEvmWallet(body, generation),
+    'evm-wallets/refresh': (ledger, body, generation) => ledger.refreshEvmWallets(body, generation),
+    import: (ledger, body, generation) => ledger.importSource(body, generation),
   };
   const routes: ModuleRoute[] = [
     ...Object.entries(reads).map(([path, view]): ModuleRoute => ({
@@ -81,7 +81,12 @@ export function assetHttp(asset: AssetHttpViews | undefined): ModuleHttp {
       async handle(request) {
         if (!asset) return notConfigured();
         const body = await request.readJson(path === 'import' ? { maxBytes: IMPORT_MAX_BYTES, tooLarge: '导入文件不能超过 5 MB' } : undefined);
-        try { return { status: 200, body: await run(asset, body) }; }
+        // Background sync has no draft. All form paths require the version from the page, even
+        // for old clients: an absent/malformed generation can never match the stored digest.
+        const form = body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : null;
+        const { generation, ...input } = form ?? {};
+        const payload = form ? input : body;
+        try { return { status: 200, body: await run(asset, payload, typeof generation === 'string' ? generation : '') }; }
         catch (error) { throw writeError(error); }
       },
     })),
@@ -133,7 +138,8 @@ export function assetHttp(asset: AssetHttpViews | undefined): ModuleHttp {
         if (!asset) return notConfigured();
         const id = url.searchParams.get('id') ?? '';
         if (!PERIOD_ID.test(id)) return { status: 400, body: { code: 'invalid_id', message: '记录编号无效' } };
-        const period = await read(() => asset.period(id));
+        const versions = url.searchParams.getAll('generation');
+        const period = await read(() => asset.period(id, versions.length === 1 ? versions[0] : ''));
         return period ? { status: 200, body: period } : { status: 404, body: { code: 'not_found', message: '未找到记录' } };
       },
     },

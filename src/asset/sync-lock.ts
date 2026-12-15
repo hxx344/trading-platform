@@ -7,7 +7,7 @@
 // - acquiring needs an imported ledger (import-info present), otherwise nothing is locked;
 // - the refusals are AssetConflict errors (409) carrying the workbench's messages;
 // - the database is asset.sqlite (db.ts): synchronous statements, transactions with BEGIN IMMEDIATE.
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { AssetDb } from './db.ts';
 
 type Database = Pick<AssetDb, 'prepare' | 'transaction'>;
@@ -35,9 +35,12 @@ export type SyncLease = {
 };
 /** Writes run inside a transaction, so an async callback (writing after an await, outside it) is a type error. */
 export type Synchronous<T> = T extends PromiseLike<unknown> ? never : T;
-type Options = { now?: () => number; ttlMs?: number; renewMs?: number; maxHoldMs?: number };
+type Options = { now?: () => number; ttlMs?: number; renewMs?: number; maxHoldMs?: number; expectedGeneration?: string };
 
 const IMPORT_INFO = "SELECT value FROM settings WHERE key = 'import-info'";
+
+/** Use the exact lease identity, including importId. Older files without that field need no migration. */
+export const ledgerGeneration = (rawInfo: string): string => createHash('sha256').update(rawInfo).digest('hex');
 
 /**
  * Ledger lock with a per-acquisition token. Expiry lets a new task in but does not stop the old one, so every write
@@ -50,6 +53,10 @@ export async function acquireSyncLock(database: Database, options: Options = {})
   const imported = database.transaction(() => {
     const info = database.prepare(IMPORT_INFO).get<{ value: string }>()?.value;
     if (info === undefined) throw new AssetConflict('not_imported', NOT_IMPORTED);
+    // Bind the page's read to this lease. write() rechecks the same raw value inside every write transaction.
+    if (options.expectedGeneration !== undefined && ledgerGeneration(info) !== options.expectedGeneration) {
+      throw new AssetConflict('reimported', LEDGER_REIMPORTED);
+    }
     const changes = database.prepare('INSERT INTO sync_locks(id,expires,token) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET expires=excluded.expires,token=excluded.token WHERE sync_locks.expires < ?')
       .bind(acquiredAt + ttl, token, acquiredAt).run();
     if (!changes) throw new AssetConflict('busy', LOCK_BUSY);

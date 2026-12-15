@@ -724,10 +724,15 @@ function compactSystemView(hostRaw: unknown, statusRaw: unknown, depHistRaw: unk
   const failingLoops = loops
     .filter(loop => (num(loop.failures) ?? 0) > 0)
     .map(loop => ({ name: loop.name, failures: loop.failures, lastOkAt: loop.lastOkAt }));
+  // Initial zero counters and a probe still connecting do not prove recovery.
+  const loopsOk = Array.isArray(health?.loops) && health.loops.length > 0
+    && health.loops.every(loop => isObj(loop) && num(loop.failures) === 0 && num(loop.lastOkAt) !== null);
   const connections = Array.isArray(host?.connections) ? host.connections.filter(isObj) : [];
   const badConnections = connections
     .filter(conn => conn.state === 'down' || conn.state === 'warn')
     .map(conn => ({ id: conn.id, state: conn.state, detail: conn.detail ? cleanLine(String(conn.detail), 100) : null }));
+  const connectionsOk = Array.isArray(host?.connections) && host.connections.length > 0
+    && host.connections.every(conn => isObj(conn) && conn.state === 'ok');
   const cpu = isObj(host?.cpu) ? host.cpu : null;
   const mem = isObj(host?.memory) ? host.memory : null;
   const disks = Array.isArray(host?.disks) ? host.disks.filter(isObj).map(d => ({ id: d.id, usedPercent: round(num(d.usedPercent), 1) })) : [];
@@ -765,8 +770,8 @@ function compactSystemView(hostRaw: unknown, statusRaw: unknown, depHistRaw: unk
       loopDelayP99Ms: isObj(proc?.loopDelayMs) ? round(num(proc.loopDelayMs.p99), 1) : null,
       retired: typeof health?.retired === 'boolean' ? health.retired : null,
       walMb: health && num(health.walBytes) !== null ? round(num(health.walBytes)! / (1024 * 1024), 2) : null,
-      failingLoops: Array.isArray(health?.loops) ? failingLoops : null,
-      badConnections: Array.isArray(host?.connections) ? badConnections : null,
+      failingLoops: failingLoops.length || loopsOk ? failingLoops : null,
+      badConnections: badConnections.length || connectionsOk ? badConnections : null,
       openDependencyIncidents: Array.isArray(deps?.incidents) ? openIncidents : null,
       dependencyEvents24h: summarizeDependencyHistory(depHistRaw),
       feishuOutbox: feishu ? { pending: num(feishu.pending), retrying: num(feishu.retrying ?? feishu.failed), lastError: feishuLastError } : null,

@@ -3,6 +3,7 @@
 // All inputs are already sanitized/redacted by collectDailyReportContext; this module performs zero I/O.
 import type { CollectedDailyContext } from './collector.ts';
 import {
+  chinaDueAt,
   dateDiffDays,
   isValidCalendarDate,
   shiftChinaDate,
@@ -315,6 +316,7 @@ export function extractCurrentIssues(collected: CollectedDailyContext): CurrentD
 function scanIssues(collected: CollectedDailyContext) {
   const issues: CurrentDetectedIssue[] = [];
   const cleared = new Set<string>();
+  const successTimes = new Map<string, number | null>();
   const healthySources = new Set(collected.facts.sources.filter(s => s.status === 'ok').map(s => s.id));
   const clear = (source: string, key: string, confirmed: boolean) => {
     if (confirmed && healthySources.has(source)) cleared.add(key);
@@ -331,6 +333,17 @@ function scanIssues(collected: CollectedDailyContext) {
     const metric = str(value);
     if (metric) push({ key, title, severity, metric, magnitude: 1 });
     else clear(source, key, available && value === null);
+  };
+  const timedFault = (source: string, key: string, title: string, severity: DailyReportPriority, error: unknown, at: number | null) => {
+    const valid = at !== null && at > 0 && at <= collected.facts.collectedAt;
+    successTimes.set(key, valid ? at : null);
+    textFault(source, key, title, severity, error, valid);
+  };
+  const canResolve = (prev: DailyReportTrackedItem) => {
+    if (!cleared.has(prev.key)) return false;
+    const successAt = successTimes.get(prev.key);
+    // Older memories only have the day. Require a success after the last possible fault that day.
+    return successAt === undefined || (successAt !== null && successAt > (prev.lastSeenAt ?? chinaDueAt(prev.lastSeenDate, 24, 0) - 1));
   };
 
   for (const src of collected.facts.sources) {
@@ -456,8 +469,8 @@ function scanIssues(collected: CollectedDailyContext) {
       const state = isObj(bybit.state) ? bybit.state : null;
       clear('options', 'options:not_running', bybit.running === true);
       const rec = state && isObj(state.reconciliation) ? state.reconciliation : null;
-      textFault('options', 'options:reconcile_err', '期权对账异常', 'high', rec?.error);
-      textFault('options', 'options:positions_err', '期权持仓读取失败', 'high', state?.positionsError);
+      timedFault('options', 'options:reconcile_err', '期权对账异常', 'high', rec?.error, num(rec?.lastSuccessAt));
+      timedFault('options', 'options:positions_err', '期权持仓读取失败', 'high', state?.positionsError, num(state?.positionsAt));
       const mkt = state && isObj(state.market) ? state.market : null;
       clear('options', 'options:market_stale', mkt?.stale === false && !str(mkt.error));
       if (mkt?.stale === true) {
@@ -544,9 +557,10 @@ function scanIssues(collected: CollectedDailyContext) {
   }
 
   const fb = isObj(strategies.fundingbook) ? strategies.fundingbook : null;
-  textFault('fundingbook', 'fundingbook:round_err', '资金费组合求解异常', 'medium', fb?.roundError);
+  timedFault('fundingbook', 'fundingbook:round_err', '资金费组合求解异常', 'medium', fb?.roundError,
+    fb?.running === true ? num(fb.lastRoundAt) : null);
 
-  return { issues, cleared };
+  return { issues, canResolve, successTimes };
 }
 
 /** Selects the latest snapshot strictly earlier than reportDate so same-day reruns keep cross-day comparison. */
@@ -762,7 +776,7 @@ export function computeDailyDelta(collected: CollectedDailyContext, memory: Dail
   }
 
   // Anti-nagging issue transitions
-  const { issues: currentIssues, cleared } = scanIssues(collected);
+  const { issues: currentIssues, canResolve } = scanIssues(collected);
   const prevTracked = Array.isArray(memory.trackedItems) ? memory.trackedItems : [];
   const prevSystemMap = new Map<string, DailyReportTrackedItem>();
   for (const item of prevTracked) {
@@ -807,7 +821,7 @@ export function computeDailyDelta(collected: CollectedDailyContext, memory: Dail
   const unconfirmedIssues: DailyDeltaReport['unconfirmedIssues'] = [];
   for (const prev of prevSystemMap.values()) {
     if (currentSystemKeys.has(prev.key)) continue;
-    if (cleared.has(prev.key)) {
+    if (canResolve(prev)) {
       resolvedIssues.push({
         key: prev.key,
         title: prev.title,
@@ -898,7 +912,9 @@ export function formatDailyDeltaForPrompt(delta: DailyDeltaReport): string[] {
     }
   }
   if (delta.ongoingStableIssues.length > 0) {
-    lines.push('【持续存在但无恶化的旧项（自动降噪：严禁重复列入 high/medium actionItems，最多在 yesterdayComparison 一笔带过）】:');
+    const continuous = delta.ongoingStableIssues.every(entry => entry.daysOpen === entry.remindCount);
+    const heading = continuous ? '持续存在但无恶化的旧项' : '今日确认且无恶化的旧项';
+    lines.push(`【${heading}（自动降噪：严禁重复列入 high/medium actionItems，最多在 yesterdayComparison 一笔带过）】:`);
     for (const entry of delta.ongoingStableIssues) {
       const duration = entry.daysOpen === entry.remindCount ? `持续第 ${entry.daysOpen} 天` : '今日再次确认';
       lines.push(`- [key=${entry.issue.key} | 首次 ${entry.firstSeenDate} | ${duration} | 已追踪 ${entry.remindCount} 日] ${entry.issue.title}${entry.issue.metric ? `（${entry.issue.metric}）` : ''}`);
@@ -936,7 +952,7 @@ export function updateMemoryWithReport(
 ): DailyReportMemory {
   const reportDate = record.reportDate;
   const currentSnapshot = extractMetricsSnapshot(collected);
-  const { issues: currentIssues, cleared } = scanIssues(collected);
+  const { issues: currentIssues, canResolve, successTimes } = scanIssues(collected);
 
   // Advance previous-day baseline only when calendar date moves forward so same-day manual reruns keep cross-day diff.
   const prevDayMetricsSnapshot = prev.metricsSnapshot && prev.metricsSnapshot.reportDate < reportDate
@@ -959,6 +975,7 @@ export function updateMemoryWithReport(
   // 1) System-detected issues are always driven by live collected facts (prevents every-other-day oscillation).
   for (const issue of currentIssues) {
     systemKeySet.add(issue.key);
+    const observed = successTimes.has(issue.key) ? { lastSeenAt: collected.facts.collectedAt } : {};
     const existing = prevTracked.find(item => item.source === 'system' && item.key === issue.key);
     if (existing) {
       const daysOpen = Math.max(1, dateDiffDays(existing.firstSeenDate, reportDate) + 1);
@@ -970,6 +987,7 @@ export function updateMemoryWithReport(
         severity: issue.severity,
         firstSeenDate: existing.firstSeenDate,
         lastSeenDate: reportDate,
+        ...observed,
         daysOpen,
         remindCount,
         ...(issue.metric ? { lastMetric: issue.metric } : {}),
@@ -983,6 +1001,7 @@ export function updateMemoryWithReport(
         severity: issue.severity,
         firstSeenDate: reportDate,
         lastSeenDate: reportDate,
+        ...observed,
         daysOpen: 1,
         remindCount: 1,
         ...(issue.metric ? { lastMetric: issue.metric } : {}),
@@ -993,7 +1012,7 @@ export function updateMemoryWithReport(
 
   // No new observation: keep the last confirmed reading without incrementing reminders or dating it today.
   for (const item of prevTracked) {
-    if (item.source !== 'system' || systemKeySet.has(item.key) || cleared.has(item.key)) continue;
+    if (item.source !== 'system' || systemKeySet.has(item.key) || canResolve(item)) continue;
     systemKeySet.add(item.key);
     nextTracked.push(item);
   }

@@ -164,6 +164,16 @@ test('日报跨日：DEX 急停后断源、降级、缺项均保留最后证据�
   assert.equal(degraded.facts.sources.find(i => i.id === 'dex')?.status, 'degraded');
   assert.deepEqual(computeDailyDelta(degraded, afterFailure).resolvedIssues, []);
   assert.deepEqual(save(degraded).trackedItems.find(i => i.key === item.key), item);
+  const cached = await read(10, {
+    live: { available: false, positions: [], halt: '缓存旧原因', todayNetUsd: -500 },
+    scalp: { positions: [], halt: '新故障' },
+  });
+  const cachedDelta = computeDailyDelta(cached, store.loadMemory());
+  assert.deepEqual(cachedDelta.newIssues.map(i => i.key), ['dex:scalp_halt']);
+  assert.deepEqual(cachedDelta.unconfirmedIssues.map(i => i.key), [item.key]);
+  assert.equal(cachedDelta.currentSnapshot.dex?.liveTodayNetUsd, null);
+  const saved = updateMemoryWithReport(store.loadMemory(), makeRecord(cached.facts.reportDate, cached), cached, cached.facts.collectedAt);
+  assert.deepEqual(saved.trackedItems.find(i => i.key === item.key), item);
   for (const status of ['degraded', 'unavailable', 'disabled', undefined] as const) {
     const col = makeCollected('2026-12-10', {
       sources: status ? [{ id: 'dex', label: 'DEX', status, note: null }] : [],
@@ -186,6 +196,7 @@ test('日报跨日：DEX 急停后断源、降级、缺项均保留最后证据�
   assert.deepEqual(resumed.newIssues, []);
   assert.equal(resumed.ongoingStableIssues[0]?.firstSeenDate, '2026-12-08');
   assert.match(formatDailyDeltaForPrompt(resumed).join('\n'), /今日再次确认/);
+  assert.doesNotMatch(formatDailyDeltaForPrompt(resumed).join('\n'), /持续存在/);
   assert.equal(save(back).trackedItems[0]?.remindCount, 2);
   const recovered = await read(12, { live: { positions: [], halt: null } });
   assert.deepEqual(computeDailyDelta(recovered, store.loadMemory()).resolvedIssues.map(i => i.key), [item.key]);
@@ -244,8 +255,63 @@ test('日报投影保留第 11 条规则的异常，健康子项缺失或依赖�
   assert.deepEqual(mem.trackedItems.map(i => i.key).sort(), ['oil:review_rules', 'sys:dep_incidents', 'sys:failing_loops']);
   const partial = await read(9, {}, { dependencies: { incidents: [] } }, { items: [], next: 'more' });
   assert.equal(computeDailyDelta(partial, mem).unconfirmedIssues.length, 3);
-  const clear = await read(10, { rules: [] }, { health: { loops: [] }, dependencies: { incidents: [] } }, { items: [] });
+  const clear = await read(10, { rules: [] }, {
+    health: { loops: [{ failures: 0, lastOkAt: Date.UTC(2026, 11, 10, 3) }] }, dependencies: { incidents: [] },
+  }, { items: [] });
   assert.equal(computeDailyDelta(clear, mem).resolvedIssues.length, 3);
+});
+
+test('日报连线从 down 到 unknown，后台任务只有启动零值，均等到实际正常才消除', async () => {
+  const read = (day: number, state: string, loop: unknown) => collectDailyReportContext(buildDailyReportCollectors({
+    host: async () => ({ connections: [{ id: 'market', state }, { id: 'control', state: 'ok' }] }),
+    status: () => ({ health: { loops: [loop] } }),
+  }), { signal: new AbortController().signal, now: Date.UTC(2026, 11, day, 4), includeNews: false, includeOpportunities: false });
+  const before = await read(8, 'down', { failures: 3 });
+  const mem = updateMemoryWithReport(emptyDailyReportMemory(), makeRecord(before.facts.reportDate, before), before, 1);
+  assert.deepEqual(mem.trackedItems.map(i => i.key).sort(), ['sys:bad_connections', 'sys:failing_loops']);
+  for (const loop of [{ failures: 0, lastOkAt: null }, {}]) {
+    const partial = await read(9, 'unknown', loop);
+    assert.equal(computeDailyDelta(partial, mem).unconfirmedIssues.length, 2);
+    assert.deepEqual(updateMemoryWithReport(mem, makeRecord(partial.facts.reportDate, partial), partial, 2).trackedItems, mem.trackedItems);
+  }
+  const clear = await read(10, 'ok', { failures: 0, lastOkAt: Date.UTC(2026, 11, 10, 3) });
+  assert.equal(computeDailyDelta(clear, mem).resolvedIssues.length, 2);
+});
+
+test('日报对账、持仓和资金费求解：初始化、停止和旧成功时间不得抹去更新的错误', async t => {
+  const store = openDailyReportStore(':memory:');
+  t.after(() => store.close());
+  const at = Date.UTC(2026, 11, 8, 4);
+  const read = (now: number, success: number | null, error: string | null, running = true) =>
+    collectDailyReportContext(buildDailyReportCollectors({
+      host: async () => ({}), status: () => ({}),
+      options: {
+        running: () => true, performance: () => null, ai: () => null,
+        state: () => ({
+          reconciliation: { error, lastSuccessAt: success },
+          positions: success ? { rows: [], at: success } : null, positionsError: error,
+        }),
+      },
+      fundingbook: { state: () => ({ settings: { enabled: true }, running, roundError: error, lastRoundAt: success }) },
+    }), { now, signal: new AbortController().signal, includeNews: false, includeOpportunities: false });
+  const before = await read(at, at - 1, '失败');
+  store.saveMemory(updateMemoryWithReport(emptyDailyReportMemory(), makeRecord(before.facts.reportDate, before), before, at), at);
+  const mem = store.loadMemory();
+  assert.equal(mem.trackedItems.length, 3);
+  assert.ok(mem.trackedItems.every(item => item.lastSeenAt === at));
+  const tomorrow = at + 86_400_000;
+  for (const success of [null, at - 1, at, tomorrow + 1]) {
+    const unknown = await read(tomorrow, success, null);
+    assert.equal(computeDailyDelta(unknown, mem).unconfirmedIssues.length, 3);
+    assert.deepEqual(updateMemoryWithReport(mem, makeRecord(unknown.facts.reportDate, unknown), unknown, tomorrow).trackedItems, mem.trackedItems);
+  }
+  const stopped = await read(tomorrow, at + 1, null, false);
+  assert.deepEqual(computeDailyDelta(stopped, mem).unconfirmedIssues.map(i => i.key), ['fundingbook:round_err']);
+  const clear = await read(at + 2, at + 1, null);
+  assert.equal(computeDailyDelta(clear, mem).resolvedIssues.length, 3);
+  const legacy = { ...mem, trackedItems: mem.trackedItems.map(i => ({ ...i, lastSeenAt: undefined })) };
+  assert.equal(computeDailyDelta(clear, legacy).unconfirmedIssues.length, 3);
+  assert.equal(computeDailyDelta(await read(tomorrow, tomorrow - 1, null), legacy).resolvedIssues.length, 3);
 });
 
 test('指标快照提取：兼容真实与桩结构的期权 Greeks 与原油盈亏，并覆盖全部策略与市场模块', () => {

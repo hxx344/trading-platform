@@ -310,6 +310,8 @@ export interface DailyReportTrackedItem {
   severity: DailyReportPriority;
   firstSeenDate: string;
   lastSeenDate: string;
+  /** Last confirmed fault observation for sources that timestamp successful reads. */
+  lastSeenAt?: number;
   daysOpen: number;
   remindCount: number;
   lastMetric?: string;

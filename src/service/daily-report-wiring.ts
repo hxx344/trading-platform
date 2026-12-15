@@ -660,6 +660,7 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
           const health = isObj(state) && isObj(state.health) ? state.health : null;
           const reconciliation = isObj(state) && isObj(state.reconciliation) ? state.reconciliation : null;
           const market = isObj(state) && isObj(state.market) ? state.market : null;
+          const positions = isObj(state) && isObj(state.positions) && Array.isArray(state.positions.rows) ? state.positions : null;
           out.bybit = {
             running: true,
             state: isObj(state) ? {
@@ -678,8 +679,9 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
                   })),
                 } : {}),
               } : null,
-              positionCount: isObj(state.positions) && Array.isArray(state.positions.rows) ? state.positions.rows.length : null,
-              positionsError: state.positionsError === null && !isObj(state.positions) ? undefined : faultText(state.positionsError),
+              positionCount: positions && Array.isArray(positions.rows) ? positions.rows.length : null,
+              positionsAt: numOrNull(positions?.at),
+              positionsError: faultText(state.positionsError),
               greeks: isObj(state.greeks) ? state.greeks : null,
               health: health ? {
                 available: boolOrNull(health.available),
@@ -811,9 +813,17 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
             ? projectDexArb(arb) : null,
         };
         if (!Object.values(result).some(Boolean)) throw new Error('DEX 摘要缺少有效数据');
-        const degraded = [summary, state, live, scalp, arb].some(v => isObj(v)
-          && (v._degraded === true || v.available === false || strOrNull(v.error)));
-        return degraded ? { _degraded: true, ...result } : result;
+        // Even non-empty arrays and old fault text can be stale when a reader has failed.
+        // Keep valid sibling views while withholding the explicitly degraded view in full.
+        const failed = (v: unknown) => isObj(v) && (v._degraded === true || v.available === false || !!strOrNull(v.error));
+        if (![summary, state, live, scalp, arb].some(failed)) return result;
+        return {
+          _degraded: true,
+          state: failed(summary) || failed(state) ? null : result.state,
+          live: failed(summary) || failed(live) ? null : result.live,
+          scalp: failed(summary) || failed(scalp) ? null : result.scalp,
+          arb: failed(summary) || failed(arb) ? null : result.arb,
+        };
       };
       if (fast && fast.status === 200 && isObj(fast.body)) {
         const body = fast.body;

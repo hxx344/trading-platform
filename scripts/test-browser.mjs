@@ -5,7 +5,7 @@ import { dirname, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { run } from 'node:test';
 import { spec } from 'node:test/reporters';
-import timingReporter from './test-timing-reporter.mjs';
+import { timingReporterForRoot } from './test-timing-reporter.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const staticDurationsFile = fileURLToPath(new URL('test-durations.json', import.meta.url));
@@ -80,7 +80,7 @@ async function runOrdered(files, concurrency, env, signal) {
   for await (const line of results.compose(spec)) process.stdout.write(line);
   if (timingsOut) {
     mkdirSync(dirname(timingsOut), { recursive: true });
-    for await (const json of timingReporter(summaries)) writeFileSync(timingsOut, json);
+    for await (const json of timingReporterForRoot(summaries, root)) writeFileSync(timingsOut, json);
   }
   return success && !signal.aborted ? 0 : 1;
 }

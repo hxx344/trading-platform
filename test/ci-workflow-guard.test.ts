@@ -5,7 +5,7 @@ import { copyFileSync, mkdirSync, mkdtempDisposableSync, readFileSync, rmSync, w
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { mergeDurations, orderUnitFiles, shardFiles, UNIT_PATTERNS as TEST_UNIT_PATTERNS } from '../scripts/test.ts';
 import { orderBrowserFiles, shardBrowserFiles } from '../scripts/test-browser.mjs';
@@ -193,8 +193,8 @@ test('浏览器运行器实际按耗时顺序启动独立进程，保留计时�
     `);
   }
   const timings = join(dir.path, 'out/times.json');
-  const execute = (fail: string) => promisify(execFile)(process.execPath, ['scripts/test-browser.mjs'], {
-    cwd: dir.path,
+  const execute = (fail: string) => promisify(execFile)(process.execPath, ['test-browser.mjs'], {
+    cwd: join(dir.path, 'scripts'),
     env: {
       ...process.env, NODE_TEST_CONTEXT: undefined, TP_BROWSER_CONCURRENCY: '1', BROWSER_SHARD: '1/1',
       TP_BROWSER_WS_ENDPOINT: 'unused', TEST_DURATIONS_FILE: '', TEST_TIMINGS_OUT: timings, TEST_EXPECT_FAILURE: fail,
@@ -209,6 +209,12 @@ test('浏览器运行器实际按耗时顺序启动独立进程，保留计时�
   assert.ok(times[first] > 0 && times[second] > 0);
   await assert.rejects(execute(first), { code: 1, stdout: /fixture failure/ });
   assert.deepEqual(Object.keys(JSON.parse(readFileSync(timings, 'utf8'))), [second]);
+  // scripts/test.ts still loads the default export through Node's CLI.
+  const reporter = pathToFileURL(join(dir.path, 'scripts/test-timing-reporter.mjs')).href;
+  const cli = await promisify(execFile)(process.execPath, ['--test', `--test-reporter=${reporter}`, first], {
+    cwd: dir.path, env: { ...process.env, NODE_TEST_CONTEXT: undefined },
+  });
+  assert.ok(JSON.parse(cli.stdout)[first] > 0);
 });
 
 test('分片合并、浏览器 3 分片最长优先排序与动态 EWMA 耗时融合保持全覆盖无漏测', () => {

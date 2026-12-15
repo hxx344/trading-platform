@@ -455,10 +455,14 @@ describe('Apyx 一键部署与自动生成热钱包浏览器验收', { concurren
     await page.getByRole('button', { name: '用冷钱包部署并自动绑定' }).click();
     await page.getByRole('button', { name: '部署并自动绑定', exact: true }).click();
 
-    await page.getByText(/服务端节点尚未同步到新部署的区块/).waitFor();
-    assert.equal(cowCalls.length, 1);
-    await page.clock.fastForward(2_500);
-    await page.getByText(/新部署的 CoW 金库.*已自动绑定/).waitFor({ timeout: 10_000 });
+    await Promise.all([
+      page.getByText(/新部署的 CoW 金库.*已自动绑定/).waitFor({ timeout: 10_000 }),
+      (async () => {
+        await page.getByText(/服务端节点尚未同步到新部署的区块/).waitFor();
+        assert.equal(cowCalls.length, 1);
+        await page.clock.fastForward(2_500);
+      })(),
+    ]);
     await page.getByRole('button', { name: '下载 profile.json' }).waitFor();
     assert.equal(cowCalls.length, 2, '应在第一次 vault_code_missing 后自动重试一次并成功');
     assert.equal(cowCalls[1].vaultAddress.toLowerCase(), predictedVault);

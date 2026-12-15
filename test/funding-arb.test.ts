@@ -812,3 +812,111 @@ test('无效合约整批拒绝后隔离重查，关停解除未完成的缓存�
   await running;
   assert.equal(feed.stateView({ search: 'CAP' }).rows[0].historySource, null);
 });
+
+test('换腿前后按共同截止比较，共用空腿多出的两笔结算不会虚增提升', async t => {
+  const old = fundingLeg('binance', START - 2 * HOUR, 8, 0);
+  const alt = fundingLeg('gate', START, 1, 0);
+  const shared = fundingLeg('bybit', START, 1, 0);
+  for (const r of shared.records.slice(-2)) r.rate = 0.0005;
+  const feed = createFundingArbFeed({
+    now: () => START, enableExternalFallback: false,
+    perpetual: () => ({
+      running: () => true,
+      liveQuotes: () => [old, alt, shared].map(leg => makeQuote({
+        exchange: leg.exchange, symbol: leg.symbol, fundingAt: START - 1_000,
+        fundingRate: leg === shared ? 0.0005 : 0, fundingIntervalHours: leg === old ? 8 : 1,
+      })),
+      async fundingHistory() {
+        return { schemaVersion: 1, generatedAt: START, legs: { [old.key]: old, [alt.key]: alt, [shared.key]: shared } };
+      },
+    }),
+  });
+  t.after(() => feed.close());
+  await feed.sampleOnce();
+  for (const longVenue of ['binance', 'gate'] as const) {
+    const detail = await feed.detailView('crypto:CAP', { longVenue, shortVenue: 'bybit', hours: 24 });
+    assert.equal(detail.selectedPair?.historyMeanAnn, longVenue === 'binance' ? 0 : 0.365);
+    assert.equal(detail.betterLeg, null, '换腿不改变共用空腿在同一窗口的累计');
+  }
+  // 对齐后确有收益时仍应推荐，覆盖原组合截止较晚的路径。
+  for (const r of alt.records) r.rate = 0.00001;
+  const result = await feed.detailView('crypto:CAP', { longVenue: 'gate', shortVenue: 'bybit', hours: 24 });
+  assert.equal(result.betterLeg?.liftBasis, 'settled');
+  assert.equal(result.betterLeg?.liftAnn, 0.0876);
+});
+
+test('详情单腿失效时按各自截止显示，不用旧覆盖截断另一侧的近 24 小时', async t => {
+  const stale = fundingLeg('binance', START - 48 * HOUR, 8, 0);
+  const live = fundingLeg('bybit', START, 1, 0);
+  for (const r of live.records.slice(-24)) r.rate = 0.0005;
+  const { feed } = pairFeed(() => [stale, live]);
+  t.after(() => feed.close());
+  await feed.sampleOnce();
+  for (const status of ['ready', 'error'] as const) {
+    stale.status = status;
+    const detail = await feed.detailView('crypto:CAP', { longVenue: 'binance', shortVenue: 'bybit', hours: 24 });
+    assert.equal(detail.settled?.long.status, status === 'ready' ? 'stale' : 'error');
+    assert.equal(detail.settled?.long.asOf, START - 48 * HOUR);
+    assert.equal(detail.settled?.short.status, 'ready');
+    assert.equal(detail.settled?.short.asOf, START);
+    assert.equal(detail.settled?.short.sum24hPct, 1.2);
+    assert.equal(detail.settled?.netAnn24h, null);
+    assert.equal(detail.selectedPair?.historySource, null);
+  }
+});
+
+test('只有一侧可查且单腿接口拒绝时，明确表示失败或不支持，不伪装成正在回补', async t => {
+  for (const code of ['UNSUPPORTED', 'NETWORK']) {
+    const feed = createFundingArbFeed({
+      now: () => START, enableExternalFallback: false,
+      perpetual: () => ({
+        running: () => true,
+        liveQuotes: () => ['bybit', 'kraken'].map(exchange => makeQuote({ exchange, fundingAt: START - 1000 })),
+        async legFunding() { throw Object.assign(Error('sensitive internal details'), { code }); },
+      }),
+    });
+    t.after(() => feed.close());
+    const { settled } = await feed.detailView('crypto:CAP', { longVenue: 'bybit', shortVenue: 'kraken' });
+    assert.equal(settled?.long.status, code === 'UNSUPPORTED' ? 'unsupported' : 'error');
+    assert.equal(settled?.short.status, 'unsupported');
+    assert.match(settled!.long.reason, code === 'UNSUPPORTED' ? /不支持/ : /读取失败/);
+    assert.doesNotMatch(JSON.stringify(settled), /sensitive|pending/);
+    assert.equal(settled?.netAnn24h, null);
+  }
+});
+
+test('周期仍为 8h，结算时刻提前时重查历史，正常滚动不会重建批次', async t => {
+  let now = START + 60_000;
+  let next = START + 8 * HOUR;
+  let reads = 0;
+  const feed = createFundingArbFeed({
+    now: () => now, enableExternalFallback: false,
+    perpetual: () => ({
+      running: () => true,
+      liveQuotes: () => ['bybit', 'binance'].map(exchange => makeQuote({
+        exchange, fundingAt: now - 1_000, nextFundingAt: next, fundingIntervalHours: 8,
+        fundingRate: exchange === 'binance' ? 0.0005 : 0,
+      })),
+      async fundingHistory() {
+        reads++;
+        const end = reads === 1 ? START : START + 4 * HOUR;
+        const bybit = fundingLeg('bybit', end, 8, 0.0002);
+        const binance = fundingLeg('binance', end, 8, reads === 1 ? 0 : 0.0007);
+        for (const leg of [bybit, binance]) leg.nextRefreshAt = end + 8 * HOUR;
+        return { schemaVersion: 1, generatedAt: now, legs: { [bybit.key]: bybit, [binance.key]: binance } };
+      },
+    }),
+  });
+  t.after(() => feed.close());
+  await feed.sampleOnce();
+  assert.equal(feed.stateView().rows[0].historyMeanAnn, -0.219);
+  now += 4 * HOUR;
+  next = START + 12 * HOUR;
+  await feed.sampleOnce();
+  assert.equal(reads, 2);
+  assert.equal(feed.stateView().rows[0].historyMeanAnn, 0.5475);
+  now += 60_000;
+  next += 8 * HOUR;
+  await feed.sampleOnce();
+  assert.equal(reads, 2);
+});

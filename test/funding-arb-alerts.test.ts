@@ -501,14 +501,14 @@ test('自选 4 类规则：费差收窄 +5pp 重武装、方向反转连续 2 �
   // 4) 仅结算提升达标，原组合与目标组合丢失共同历史后不得按实时回落重武装。
   const watch = makeWatchEval({ longAnn: 0.20, shortAnn: 0.30, longAsk: 1, shortBid: 1, extraLegAnn: 0.15 });
   const betterStates = new Map<string, StoredAlertRuleState>();
-  const evaluateWatch = (ann: number | null) => {
+  const evaluateWatch = (ann: number | null, now = t0) => {
     const [long, short] = watch.assetLegs;
     const lookupSettled: PairSettledLookup = (l, s) => ann === null ? null
       : { ann: s === short ? (l === long ? 0.40 : ann) : ann - 0.40, asOf: t0 };
     const lookupStability: PairStabilityLookup = (_, l) => l === 'lighter' ? makeHighStability(0.15) : null;
     const opportunity = buildOpportunityRow(long!, short!, 3, { ...historyOptions, lookupSettled, lookupStability });
     return evaluateFundingArbAlerts({
-      now: t0, config, snapshot: makeSnapshot(t0, new Map([['crypto:CAP', watch.assetLegs]])),
+      now, config, snapshot: makeSnapshot(now, new Map([['crypto:CAP', watch.assetLegs]])),
       allPairs: [], watchlistEvals: [{ ...watch.evalView, opportunity }], states: betterStates, lookupSettled, lookupStability,
     });
   };
@@ -517,6 +517,12 @@ test('自选 4 类规则：费差收窄 +5pp 重武装、方向反转连续 2 �
   assert.match(triggered.actions.find(a => a.kind === 'watch_better_leg')!.text, /已结算均值，净年化提升 \+30\.0%/);
   applyUpdates(betterStates, triggered.stateUpdates);
   assert.equal(evaluateWatch(null).stateUpdates.find(u => u.ruleKey === 'watch:better:w-cap'), undefined);
+  // 实时方向变化使上次目标退出候选，但同一窗口的结算提升仍为 30%，不能按零提升重武装。
+  watch.assetLegs[2]!.annualized = 0.31;
+  assert.equal(evaluateWatch(0.70).stateUpdates.find(u => u.ruleKey === 'watch:better:w-cap'), undefined);
+  watch.assetLegs[2]!.annualized = 0.15;
+  const afterCooldown = t0 + (config.watchBetterLegCooldownMinutes + 1) * 60_000;
+  assert.ok(!evaluateWatch(0.70, afterCooldown).actions.some(a => a.kind === 'watch_better_leg'));
   assert.equal(evaluateWatch(0.45).stateUpdates.find(u => u.ruleKey === 'watch:better:w-cap')?.armed, true);
 });
 

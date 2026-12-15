@@ -18,12 +18,14 @@ import type { StoredAlertHistoryRow, StoredAlertRuleState } from './store.ts';
 import {
   FUNDING_ARB_BASIS_LABEL,
   FUNDING_ARB_VENUES,
+  comparableSettlements,
   compareOpportunityRows,
   evaluateBetterLegRecommendation,
   isFundingArbCategory,
   isFundingArbVenueId,
   isFundingArbWindow,
   round2,
+  round6,
   venueDisplayName,
   type FundingArbBetterLegRecommendation,
   type FundingArbCategory,
@@ -483,22 +485,30 @@ function cooldownOk(lastTriggeredAt: number | null, cooldownMs: number, now: num
 }
 
 // L228：先核对上次触发的目标，缺腿或丢失共同历史导致推荐消失，不能视作提升回落。
-function canRearmBetterLeg(input: EvaluateAlertsInput, row: FundingArbOpportunityRow, meta: string | null): boolean {
-  if (!meta) return true; // 兼容旧版未记录目标的告警状态
-  let previous: Pick<FundingArbBetterLegRecommendation, 'targetLongVenue' | 'targetShortVenue' | 'liftBasis'>;
+function previousLift(input: EvaluateAlertsInput, row: FundingArbOpportunityRow, meta: string): number | null {
+  let previous: Pick<FundingArbBetterLegRecommendation, 'targetLongVenue' | 'targetShortVenue' | 'liftBasis'> & { window: FundingArbWindow };
   try {
     previous = JSON.parse(meta);
   } catch {
-    return false;
+    return null;
   }
   const legs = input.snapshot.byAsset.get(row.assetKey);
   const long = legs?.find(l => l.venue === previous?.targetLongVenue);
   const short = legs?.find(l => l.venue === previous?.targetShortVenue);
-  if (!long || !short || long.marketStatus === 'closed' || short.marketStatus === 'closed') return false;
-  if (previous.liftBasis === 'current') return true;
-  const window = input.config.oppWindow;
-  if (row.historySource === 'settled' && input.lookupSettled?.(long, short, window)) return true;
-  return Boolean(row.stability?.sufficient && input.lookupStability(row.assetKey, long.venue, short.venue, window)?.sufficient);
+  if (!long || !short || long.marketStatus === 'closed' || short.marketStatus === 'closed') return null;
+  if (previous.liftBasis === 'current') return round6(short.annualized - long.annualized - row.netAnn);
+  const window = previous.window;
+  if (!isFundingArbWindow(window)) return null;
+  const curLong = legs?.find(l => l.venue === row.longVenue);
+  const curShort = legs?.find(l => l.venue === row.shortVenue);
+  if (!curLong || !curShort) return null;
+  if (previous.liftBasis === 'settled') {
+    const pair = comparableSettlements(input.lookupSettled, window, curLong, curShort, long, short);
+    return pair ? round6(pair.target - pair.current) : null;
+  }
+  const current = input.lookupStability(row.assetKey, curLong.venue, curShort.venue, window);
+  const target = input.lookupStability(row.assetKey, long.venue, short.venue, window);
+  return current?.sufficient && target?.sufficient ? round6(target.meanDiff - current.meanDiff) : null;
 }
 
 /**
@@ -764,15 +774,15 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
               card,
             });
             const { targetLongVenue, targetShortVenue, liftBasis } = bestAlt;
-            const meta = JSON.stringify({ targetLongVenue, targetShortVenue, liftBasis });
+            const meta = JSON.stringify({ targetLongVenue, targetShortVenue, liftBasis, window: config.oppWindow });
             setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: bestAlt.liftAnn, meta, updatedAt: now });
           }
-        } else if (
-          !st.armed
-          && (!bestAlt || bestAlt.liftAnn < deltaDec * BETTER_LEG_REARM_RATIO)
-          && canRearmBetterLeg(input, row, st.meta)
-        ) {
-          setUpdate({ ...st, armed: true, lastValue: bestAlt?.liftAnn ?? 0, updatedAt: now });
+        } else if (!st.armed && (!bestAlt || bestAlt.liftAnn < deltaDec * BETTER_LEG_REARM_RATIO)) {
+          // 旧版未保存目标时沿用原判断。新触发须用原目标、窗口和数据来源证实回落。
+          const lift = st.meta ? previousLift(input, row, st.meta) : bestAlt?.liftAnn ?? 0;
+          if (lift !== null && lift < deltaDec * BETTER_LEG_REARM_RATIO) {
+            setUpdate({ ...st, armed: true, lastValue: lift, updatedAt: now });
+          }
         }
       }
     }

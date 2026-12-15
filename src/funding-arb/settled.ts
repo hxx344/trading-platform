@@ -2,7 +2,7 @@
 import { anySignal } from '../any-signal.mjs';
 import { untilAborted } from '../until-aborted.ts';
 import {
-  fundingTotalIsFresh, fundingWindowTotal, PERPETUAL_FUNDING_REFRESH_MS,
+  fundingFreshUntil, fundingTotalIsFresh, fundingWindowTotal, PERPETUAL_FUNDING_REFRESH_MS,
   type FundingWindowTotal, type PerpetualFundingLeg,
 } from '../vendor/perpetual-funding-history.ts';
 import { listingChanged } from '../vendor/perpetual-price-history.ts';
@@ -43,6 +43,14 @@ function matches(leg: FundingArbVenueLeg, data: PerpetualFundingLeg): boolean {
     && !listingChanged(leg.listedAt, data.listedAt);
 }
 
+function sameSchedule(a: FundingArbVenueLeg, b: FundingArbVenueLeg): boolean {
+  if (a.intervalHours !== b.intervalHours) return false;
+  if (a.nextFundingAt === b.nextFundingAt) return true;
+  if (a.nextFundingAt === null || b.nextFundingAt === null || !a.intervalHours) return false;
+  // 正常滚动一个或多个完整周期无需重新登记，结算时刻平移则废弃此前的刷新期限。
+  return (a.nextFundingAt - b.nextFundingAt) % Math.round(a.intervalHours * 3_600_000) === 0;
+}
+
 function annualized(total?: FundingWindowTotal): number | null {
   return total?.status === 'ready' && total.netPercent !== null
     ? round6((total.netPercent / 100) * (8760 / total.hours)) : null;
@@ -59,6 +67,10 @@ function missingTail(data: PerpetualFundingLeg, end: number): boolean {
   return true;
 }
 
+function isFresh(data: PerpetualFundingLeg, ts: number): boolean {
+  return fundingTotalIsFresh({ asOf: data.coverage?.to ?? null, freshUntil: data.freshUntil }, ts);
+}
+
 function legView(leg: FundingArbVenueLeg, data: PerpetualFundingLeg | undefined, end: number, running: boolean, ts: number): FundingArbSettledLegView {
   let status: FundingArbSettledLegView['status'] = data?.status ?? 'pending';
   let reason = data?.error ?? '';
@@ -72,7 +84,7 @@ function legView(leg: FundingArbVenueLeg, data: PerpetualFundingLeg | undefined,
   } else if (status === 'ready' && !data?.records.length) {
     status = data?.backfillComplete === false ? 'pending' : 'partial';
     reason = '近 7 天暂无已结算记录';
-  } else if (status === 'ready' && data?.coverage && !fundingTotalIsFresh({ asOf: data.coverage.to, freshUntil: data.freshUntil }, ts)) {
+  } else if (status === 'ready' && data?.coverage && !isFresh(data, ts)) {
     status = 'stale';
     reason = '已结算历史已过期';
   } else if (status === 'ready' && (!data?.coverage || data.coverage.from > end - 7 * DAY)) {
@@ -97,7 +109,7 @@ function legView(leg: FundingArbVenueLeg, data: PerpetualFundingLeg | undefined,
     reason = '部分窗口结算记录不完整';
   }
   return {
-    venue: leg.venue, symbol: leg.contractSymbol, status, reason,
+    venue: leg.venue, symbol: leg.contractSymbol, status, reason, asOf: data?.coverage ? end : null,
     count24h: d.count, count3d: d3.count, count7d: d7.count,
     sum24hPct: d.sumPct, sum3dPct: d3.sumPct, sum7dPct: d7.sumPct,
     ann24h: d.ann, ann3d: d3.ann, ann7d: d7.ann, fetchedAt: data?.fetchedAt ?? null,
@@ -131,7 +143,7 @@ export function createSettledHistory(
         const old = entries.get(key);
         const entry = old && old.leg.assetKey === leg.assetKey && old.leg.monitorBase === leg.monitorBase
           && old.leg.quoteCurrency === leg.quoteCurrency && old.leg.historyIdentity === leg.historyIdentity
-          && old.leg.listedAt === leg.listedAt && old.leg.intervalHours === leg.intervalHours
+          && old.leg.listedAt === leg.listedAt && sameSchedule(old.leg, leg)
           ? old : { key, leg, serial: 0 };
         entry.leg = leg;
         current.set(key, entry);
@@ -156,11 +168,17 @@ export function createSettledHistory(
 
   // 计算一次后按两腿数据对象复用，换新任一腿即失效。读取时仍要检查两侧中较早的时效截止点。
   const totals = new WeakMap<PerpetualFundingLeg, WeakMap<PerpetualFundingLeg, Map<number, FundingWindowTotal>>>();
-  function total(a: PerpetualFundingLeg | undefined, b: PerpetualFundingLeg | undefined, hours: FundingArbHours, ts: number) {
+  function total(a: PerpetualFundingLeg | undefined, b: PerpetualFundingLeg | undefined, hours: FundingArbHours, ts: number, through?: number) {
     if (!a || !b || a.status !== 'ready' || b.status !== 'ready' || !a.coverage || !b.coverage
       || a.coverage.to > ts + 5_000 || b.coverage.to > ts + 5_000) return;
     // 通用窗口检查识别两次结算之间的缺口。共同截止点已到而末笔仍未发布时也要等待。
     const end = Math.min(a.coverage.to, b.coverage.to);
+    if (through !== undefined && through < end) {
+      if (missingTail(a, through) || missingTail(b, through)) return;
+      // 只收窄统计范围，保留原始回补的有效期限。非标准截止的比较不写入常规窗口缓存。
+      const clipped = { ...a, coverage: { from: a.coverage.from, to: through }, freshUntil: fundingFreshUntil(a, b) };
+      return fundingWindowTotal(clipped, b, hours, ts);
+    }
     let shorts = totals.get(a);
     if (!shorts) totals.set(a, shorts = new WeakMap());
     let windows = shorts.get(b);
@@ -176,10 +194,10 @@ export function createSettledHistory(
 
   function lookup(ts: number): PairSettledLookup {
     if (stop.aborted || !source()?.running()) return () => null;
-    return (long, short, window) => {
+    return (long, short, window, through) => {
       const a = entries.get(keyOf(long)), b = entries.get(keyOf(short));
       if (a?.leg !== long || b?.leg !== short) return null;
-      const t = total(a.data, b.data, FUNDING_ARB_WINDOW_RULES[window].hours, ts);
+      const t = total(a.data, b.data, FUNDING_ARB_WINDOW_RULES[window].hours, ts, through);
       const ann = annualized(t);
       return ann === null || t?.asOf == null ? null : { ann, asOf: t.asOf };
     };
@@ -297,14 +315,29 @@ export function createSettledHistory(
   // 仅详情页在没有同 base 辅助腿或没有批量读取器时才直接查询单腿。
   async function direct(perp: FundingArbPerpetualReader, entry: Entry, signal?: AbortSignal) {
     const ts = now();
-    if (!perp.legFunding || (entry.directUntil ?? 0) > ts) return;
+    if ((entry.directUntil ?? 0) > ts) return;
     const id = entry.serial = ++serial;
     const leg = entry.leg;
     const combined = anySignal([stop, signal], 8_000);
     const from = ts - 8 * DAY, mid = ts - 4 * DAY;
     const read = (start: number, end: number) => perp.legFunding!(leg.venue, leg.contractSymbol,
       { from: start, to: end }, combined, leg.historyIdentity ?? undefined, leg.listedAt);
-    const [older, newer] = await untilAborted(Promise.all([read(from, mid), read(mid + 1, ts)]), combined);
+    let result;
+    try {
+      if (!perp.legFunding) throw Object.assign(Error(), { code: 'UNSUPPORTED' });
+      result = await untilAborted(Promise.all([read(from, mid), read(mid + 1, ts)]), combined);
+    } catch (error) {
+      if (stop.aborted || signal?.aborted || entry.serial !== id || entries.get(entry.key) !== entry) return;
+      const unsupported = (error as { code?: string })?.code === 'UNSUPPORTED';
+      entry.directUntil = ts + (unsupported ? PERPETUAL_FUNDING_REFRESH_MS : 60_000);
+      entry.data = {
+        key: entry.key, exchange: leg.venue, symbol: leg.contractSymbol, identity: leg.historyIdentity ?? entry.key,
+        status: unsupported ? 'unsupported' : 'error', coverage: null, records: [], fetchedAt: null,
+        error: unsupported ? '该合约暂不支持单腿已结算查询' : '单腿已结算历史读取失败，稍后重试',
+      };
+      return;
+    }
+    const [older, newer] = result;
     if (combined.aborted || !perp.running() || entry.serial !== id || entries.get(entry.key) !== entry) return;
     const records = [...older, ...newer].filter(r => r.time >= (leg.listedAt ?? 0)).sort((a, b) => a.time - b.time);
     entry.directUntil = ts + PERPETUAL_FUNDING_REFRESH_MS;
@@ -339,8 +372,11 @@ export function createSettledHistory(
     const running = !!perp?.running() && !stop.aborted;
     const left = running && a?.leg === long ? a.data : undefined;
     const right = running && b?.leg === short ? b.data : undefined;
-    const end = Math.min(left?.coverage?.to ?? ts, right?.coverage?.to ?? ts);
-    const longView = legView(long, left, end, running, ts), shortView = legView(short, right, end, running, ts);
+    // 异常腿可能保留很早的 coverage，不能据此截掉另一腿最近的有效结算。
+    const end = left?.status === 'ready' && right?.status === 'ready' && left.coverage && right.coverage
+      && isFresh(left, ts) && isFresh(right, ts) ? Math.min(left.coverage.to, right.coverage.to) : null;
+    const longView = legView(long, left, end ?? left?.coverage?.to ?? ts, running, ts);
+    const shortView = legView(short, right, end ?? right?.coverage?.to ?? ts, running, ts);
     const d = total(left, right, 24, ts), d3 = total(left, right, 72, ts), d7 = total(left, right, 168, ts);
     const views = [longView, shortView];
     let status: FundingArbSettledSummaryView['status'] = 'ready';
@@ -348,12 +384,12 @@ export function createSettledHistory(
     if (!running) {
       status = 'unavailable';
       note = '行情监控永续采集未运行，暂无法核验交易所已结算资金费。';
-    } else if (views.some(v => v.status === 'unsupported')) {
-      status = views.every(v => v.status === 'unsupported') ? 'unsupported' : 'partial';
-      note = '部分场所暂不支持已结算历史，组合均值参考本地采样。';
     } else if (failed || views.some(v => v.status === 'error')) {
       status = 'partial';
       note = '已结算历史读取失败，仅保留可用数据。';
+    } else if (views.some(v => v.status === 'unsupported')) {
+      status = views.every(v => v.status === 'unsupported') ? 'unsupported' : 'partial';
+      note = '部分场所暂不支持已结算历史，组合均值参考本地采样。';
     } else if (views.some(v => v.status === 'pending')) {
       status = 'pending';
       note = '交易所已结算历史正在后台回补。';

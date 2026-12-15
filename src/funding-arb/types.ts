@@ -407,6 +407,7 @@ export interface FundingArbHistoryPoint {
 export interface FundingArbSettledLegView {
   venue: FundingArbVenueId;
   symbol: string;
+  asOf: number | null;
   status: 'ready' | 'pending' | 'partial' | 'stale' | 'error' | 'unsupported';
   reason: string;
   count24h: number;
@@ -860,7 +861,23 @@ export type PairSettledLookup = (
   long: FundingArbVenueLeg,
   short: FundingArbVenueLeg,
   window: FundingArbWindow,
+  through?: number,
 ) => { ann: number; asOf: number } | null;
+
+/** 换腿比较必须在原组合和替代组合的共同窗口内进行，否则共用腿的新增结算也会被计为提升。 */
+export function comparableSettlements(
+  lookup: PairSettledLookup | undefined, window: FundingArbWindow,
+  currentLong: FundingArbVenueLeg, currentShort: FundingArbVenueLeg,
+  targetLong: FundingArbVenueLeg, targetShort: FundingArbVenueLeg,
+) {
+  if (!lookup) return null;
+  let current = lookup(currentLong, currentShort, window);
+  if (!current) return null;
+  const target = lookup(targetLong, targetShort, window, current.asOf);
+  if (!target) return null;
+  if (target.asOf < current.asOf) current = lookup(currentLong, currentShort, window, target.asOf);
+  return current?.asOf === target.asOf ? { current: current.ann, target: target.ann } : null;
+}
 
 export function buildOpportunityRow(
   longLeg: FundingArbVenueLeg,
@@ -956,7 +973,6 @@ export function evaluateBetterLegRecommendation(
   const curStab = useHistory
     ? options.lookupStability?.(currentLong.assetKey, currentLong.venue, currentShort.venue, options.window)
     : null;
-  const curSettled = useHistory ? options.lookupSettled?.(currentLong, currentShort, options.window) : null;
   const minLift = options.minLiftAnn ?? 0.05; // 默认展示至少 +5%/年 提升
 
   let best: FundingArbBetterLegRecommendation | null = null;
@@ -975,14 +991,16 @@ export function evaluateBetterLegRecommendation(
       if (targetStab?.directionFlipped) continue;
 
       // 换腿前后必须用同一口径，不能把一组已结算年化与另一组的采样或实时年化相减。
-      const targetSettled = curSettled ? options.lookupSettled?.(candLong, candShort, options.window) : null;
+      const settled = useHistory ? comparableSettlements(
+        options.lookupSettled, options.window, currentLong, currentShort, candLong, candShort,
+      ) : null;
       let liftBasis: FundingArbMetricBasis = 'current';
       let curMetric = curNetAnn;
       let targetMetric = targetNetAnn;
-      if (curSettled && targetSettled) {
+      if (settled) {
         liftBasis = 'settled';
-        curMetric = curSettled.ann;
-        targetMetric = targetSettled.ann;
+        curMetric = settled.current;
+        targetMetric = settled.target;
       } else if (curStab?.sufficient && targetStab?.sufficient) {
         liftBasis = 'hist';
         curMetric = curStab.meanDiff;

@@ -845,6 +845,7 @@ function FundingArbDetailViewPanel({
                   <div>7d：{fmtPctDirect(detail.settled.long.sum7dPct, true, 4)}（{detail.settled.long.count7d} 次）</div>
                 </div>
                 {detail.settled.long.reason ? <small className="muted">{detail.settled.long.reason}</small> : null}
+                {detail.settled.long.asOf != null ? <small className="muted">截至 {fmtDateTime(detail.settled.long.asOf)}</small> : null}
               </div>
               <div className="funding-arb-settled-card">
                 <h3>
@@ -859,6 +860,7 @@ function FundingArbDetailViewPanel({
                   <div>7d：{fmtPctDirect(detail.settled.short.sum7dPct, true, 4)}（{detail.settled.short.count7d} 次）</div>
                 </div>
                 {detail.settled.short.reason ? <small className="muted">{detail.settled.short.reason}</small> : null}
+                {detail.settled.short.asOf != null ? <small className="muted">截至 {fmtDateTime(detail.settled.short.asOf)}</small> : null}
               </div>
             </div>
           </>

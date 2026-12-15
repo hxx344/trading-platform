@@ -573,6 +573,7 @@ function ptScanFixture(dir: string, notifyRecovery = true) {
     start,
     get engine() { return engine; },
     get store() { return store; },
+    reload() { engine = createEngine(); },
     restart(at: number) {
       store.close();
       now = at;
@@ -593,7 +594,7 @@ function ptScanFixture(dir: string, notifyRecovery = true) {
       engine.flushPollBatch(snapshot, now);
       return engine.view().scan;
     },
-    armed: () => store.getAlertStates().get('pt_buy_window')?.armed,
+    armed: () => store.getAlertStates()?.get('pt_buy_window')?.armed,
     alerts: () => engine.view().history.filter(row => row.kind === 'pt_buy_window').map(row => row.severity),
     txCount: () => engine.view().history.filter(row => row.kind === 'pt_buy_tx').length,
   };
@@ -638,6 +639,76 @@ for (const notifyRecovery of [true, false]) {
     });
   });
 }
+
+test('PT 启动读库失败不覆盖旧游标，重试恢复未武装状态和时间缺口', async () => {
+  await withTempDir('tp-cap-yt-pt-read-', async dir => {
+    const f = ptScanFixture(dir);
+    const db = new DatabaseSync(join(dir, CAP_YT_DB_FILE));
+    const t = f.start;
+    try {
+      f.scan(t + 30_000, 104, [
+        { ...ev(txHashOf('d1'), MARKET, BUYER_A, 600_000, 101), blockTimestamp: t },
+        ev(txHashOf('d2'), MARKET, BUYER_A, 100, 102),
+      ]);
+      db.exec('ALTER TABLE cap_yt_alert_state RENAME TO offline');
+      f.reload();
+      assert.equal(f.engine.view().scan.ptOk, false);
+      assert.equal(f.engine.nextPtScanRange(105, t + 40_000), null);
+      db.exec('ALTER TABLE offline RENAME TO cap_yt_alert_state');
+      assert.equal(f.engine.nextPtScanRange(106, t + 60_000)?.fromBlock, 103);
+      assert.equal(f.scan(t + 60_000, 106).window5mBoughtPt, 600_000);
+      assert.equal(f.scan(t + 310_000, 125).ptOk, false);
+      assert.equal(f.armed(), false);
+      assert.equal(f.scan(t + 330_001, 128).ptOk, true);
+      assert.deepEqual(f.alerts(), ['recovery', 'warning']);
+    } finally {
+      db.close();
+      f.store.close();
+    }
+  });
+});
+
+test('PT 关闭再启用不以空基线解除旧告警', async () => {
+  await withTempDir('tp-cap-yt-pt-enable-', async dir => {
+    const f = ptScanFixture(dir);
+    const t = f.start;
+    try {
+      f.scan(t + 30_000, 104, [{ ...ev(txHashOf('d3'), MARKET, BUYER_A, 600_000, 101), blockTimestamp: t }]);
+      for (const enabled of [false, true]) {
+        const { revision, config } = f.engine.view();
+        f.engine.save({ expectedRevision: revision, config: { ...config, enabled } });
+      }
+      f.restart(t + 50_000);
+      assert.equal(f.engine.nextPtScanRange(105, t + 50_000), null);
+      assert.equal(f.scan(t + 65_000, 106).ptOk, false);
+      assert.equal(f.armed(), false);
+      assert.deepEqual(f.alerts(), ['warning']);
+      assert.equal(f.scan(t + 350_001, 130).ptOk, true);
+      assert.deepEqual(f.alerts(), ['recovery', 'warning']);
+    } finally {
+      f.store.close();
+    }
+  });
+});
+
+test('PT 末块 201 笔达标买入跨实例重扫不重复单笔', async () => {
+  await withTempDir('tp-cap-yt-pt-many-', async dir => {
+    const f = ptScanFixture(dir);
+    const t = f.start;
+    try {
+      const buys = Array.from({ length: 201 }, (_, i) => ({
+        ...ev(txHashOf(i.toString(16).padStart(4, '0')), MARKET, BUYER_A, 260_000, 101, i), blockTimestamp: t,
+      }));
+      assert.equal(f.scan(t + 10_000, 101, buys).window5mTxCount, 201);
+      const lastId = f.engine.view().history[0]!.id;
+      f.restart(t + 20_000);
+      assert.equal(f.scan(t + 30_000, 102, buys).window5mTxCount, 201);
+      assert.equal(f.engine.view().history[0]!.id, lastId);
+    } finally {
+      f.store.close();
+    }
+  });
+});
 
 test('PT 缺时间仍可按已知下限触发，跨重启空扫不恢复，补齐后沿用区块时间且不重复单笔', async () => {
   await withTempDir('tp-cap-yt-pt-unknown-', async dir => {
@@ -697,7 +768,7 @@ test('PT 旧版游标和损坏窗口不能用空扫恢复，写入失败后从�
     const db = new DatabaseSync(join(dir, CAP_YT_DB_FILE));
     try {
       f.scan(t + 10_000, 104, [{ ...ev(txHashOf('c2'), MARKET, BUYER_A, 600_000, 101), blockTimestamp: t }]);
-      const row = f.store.getAlertStates().get('meta:pt_scan_cursor')!;
+      const row = f.store.getAlertStates()?.get('meta:pt_scan_cursor')!;
       const legacy = { lastBlock: 104, minScanBlock: 101, reportedTxs: [txHashOf('c2')] };
       for (const meta of [JSON.stringify(legacy), JSON.stringify({ ...JSON.parse(row.meta!), windowEntries: [{ boughtPt: 1 }] }), '{']) {
         assert.equal(f.store.upsertAlertState({ ...row, meta }), true);
@@ -877,7 +948,7 @@ test('createCapYtStore 告警表重启持久化、409 乐观锁与降级 503', a
       assert.equal(reloaded.revision, 1);
       assert.equal(reloaded.config.enabled, true);
       assert.equal(reloaded.config.impliedApyHighPct, 18);
-      assert.equal(store2.getAlertStates().get('implied_apy_high')?.armed, false);
+      assert.equal(store2.getAlertStates()?.get('implied_apy_high')?.armed, false);
       assert.equal(store2.listAlertHistory(10).length, 1);
     } finally {
       store2.close();

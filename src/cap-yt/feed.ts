@@ -263,6 +263,9 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
 
   async function runPoll(forceMorpho = false): Promise<CapYtSnapshotView> {
     const startedAt = now();
+    // 链头失效时没有扫描范围可提供 epoch，轮询期间重设过告警就丢弃旧轮的 PT 结果。
+    const ptPoll = alerts.needsPtScan() ? alerts.view() : null;
+    const ptPollCurrent = () => ptPoll !== null && ptPoll.revision === alerts.view().revision;
     // 上游拉取仅绑定停机信号与轮询超时，绝不绑定单个 HTTP 请求 signal，避免单客户端断连毒化共享状态与 RPC 冷却。
     const pollSignal = anySignal([stopController.signal], 25_000);
 
@@ -325,7 +328,7 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     // 2. 并发拉取：以太坊 Multicall3、Cap 活动、各钱包 Cap 奖励、Pendle V2 市场、$CAP 价格与资金费率
     const [rpcRes, capRes, pendleRes, priceRes, accountResults] = await Promise.all([
       clients.fetchOnchainYt(validAddresses, pollSignal).then(
-        value => ({ ok: true as const, value }),
+        value => ({ ok: true as const, value, receivedAt: now() }),
         error => ({ ok: false as const, error }),
       ),
       clients.fetchCapCampaign(pollSignal).then(
@@ -455,8 +458,13 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     const onchainMorphoCore = rpcRes.ok ? (rpcRes.value.morphoCore ?? null) : null;
     const shouldFetchMorphoGraphql = Boolean(clients.fetchMorphoMarkets)
       && (forceMorpho || lastMorphoGraphqlAt === 0 || startedAt - lastMorphoGraphqlAt >= morphoGraphqlMinIntervalMs);
-    const ptRange = currentBlock !== null && clients.fetchPtTransfers
-      ? alerts.nextPtScanRange(currentBlock, startedAt)
+    // PT 日志只要求链头有效且新鲜，与钱包余额所需的 Cap 资格快照时间无关。
+    const ptHeadMaxAgeMs = Math.min(staleAfterMs, CAP_YT_STALE_AFTER_MS);
+    const ptHeadOk = rpcRes.ok && currentBlock !== null && Number.isSafeInteger(currentBlock)
+      && currentBlock >= (ptPoll?.scan.ptLastScannedBlock ?? 0) && Number.isSafeInteger(blockAt)
+      && capYtFreshAt(blockAt, rpcRes.receivedAt, ptHeadMaxAgeMs) && capYtFreshAt(blockAt, readAt, ptHeadMaxAgeMs);
+    const ptRange = ptHeadOk && clients.fetchPtTransfers && ptPollCurrent()
+      ? alerts.nextPtScanRange(currentBlock, readAt)
       : null;
     const mcRange = currentBlock !== null && clients.fetchMorphoCreateMarkets
       ? alerts.nextMorphoCreateScanRange(currentBlock, startedAt)
@@ -547,11 +555,17 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     // 4. 同轮聚合评估飞书告警（Morpho 新池/放量、PT 大额买入、Pendle APY 阈值）
     alerts.beginPollBatch();
     try {
-      if (ptRange && ptScanRes) {
-        if (ptScanRes.ok) {
-          alerts.recordPtScanResult(ptScanRes.value, cachedSnapshot, finishedAt, ptRange.epoch);
-        } else {
-          alerts.recordPtScanFailure(sanitizeCapYtError(ptScanRes.error, 'PT 大额买入扫描失败'), finishedAt, ptRange.epoch);
+      if (ptPollCurrent()) {
+        if (!ptHeadOk || !capYtFreshAt(blockAt, finishedAt, ptHeadMaxAgeMs)) {
+          alerts.recordPtScanFailure('PT 扫描链头不可用或区块时间异常、过旧，等待补扫', finishedAt, ptRange?.epoch);
+        } else if (!clients.fetchPtTransfers) {
+          alerts.recordPtScanFailure('PT 日志扫描不可用', finishedAt);
+        } else if (ptRange && ptScanRes) {
+          if (ptScanRes.ok) {
+            alerts.recordPtScanResult(ptScanRes.value, cachedSnapshot, finishedAt, ptRange.epoch);
+          } else {
+            alerts.recordPtScanFailure(sanitizeCapYtError(ptScanRes.error, 'PT 大额买入扫描失败'), finishedAt, ptRange.epoch);
+          }
         }
       }
       if (mcRange && mcScanRes) {

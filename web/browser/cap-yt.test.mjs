@@ -174,15 +174,15 @@ async function startCapYtPage(t, size, { empty = false } = {}) {
         schemaVersion: 1,
         generatedAt: new Date(clock).toISOString(),
         exchanges: [{
-          id: 'gate',
-          name: 'Gate',
+          id: 'binance',
+          name: 'Binance',
           accounts: [{
-            id: 'gate-1',
-            name: 'Gate 主户',
+            id: 'binance-1',
+            name: 'Binance 主户',
             configured: true,
             revision: '1',
             scopes: [{
-              id: 'futures',
+              id: 'um',
               label: '合约',
               status: sourceMode === 'stale' ? 'stale' : 'live',
               refreshing: false,
@@ -190,8 +190,8 @@ async function startCapYtPage(t, size, { empty = false } = {}) {
               error: null,
               positions: [{
                 id: 'pos-cap-1',
-                symbol: 'CAP_USDT',
-                instrumentId: 'CAP_USDT',
+                symbol: 'CAPUSDT',
+                instrumentId: 'CAPUSDT',
                 side: 'short',
                 quantity: '380000',
                 quantityUnit: 'CAP',
@@ -344,7 +344,25 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await alertsPanel.getByText(/已发送测试卡片到「测试飞书机器人」/).waitFor();
     assert.equal(sentTests.length, 1);
 
-    await refreshWith('rateOnly');
+    // 成本已成功保存，但旧响应晚于本轮价格失败到达。放行后不得恢复旧方案。
+    const held = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    await page.route('**/api/cap-yt/cost-basis', async route => {
+      const response = await route.fetch();
+      held.resolve();
+      await release.promise;
+      await route.fulfill({ response });
+    }, { times: 1 });
+    await costInput.fill('42501');
+    await page.locator('.capyt-inline-edit button', { hasText: '保存' }).first().click();
+    try {
+      await held.promise;
+      await refreshWith('rateOnly');
+      await planPanel.getByText('等待有效的 CAP 价格').waitFor();
+    } finally {
+      release.resolve();
+    }
+    await page.locator('.capyt-inline-edit button', { hasText: '保存中' }).waitFor({ state: 'hidden' });
     await planPanel.getByText('等待有效的 CAP 价格').waitFor();
     assert.doesNotMatch(await planPanel.innerText(), /当前空单 → 调整|加空|减空|建议空单/);
     await page.getByRole('region', { name: '多所 CAP 永续资金费率' }).getByText('-0.0065%').waitFor();
@@ -357,6 +375,7 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await alertsPanel.getByRole('button', { name: '发送测试通知' }).waitFor({ state: 'hidden' });
     await page.locator('.capyt-alerts-summary').click();
     await alertsPanel.getByText('近 5 分钟净买暂不可用').waitFor();
+    await alertsPanel.getByText(/PT 买入扫描.*测试扫描中断/).waitFor();
 
     // 展开态下再次确认无水平溢出与零内联 style
     const expandedLayout = await page.evaluate(() => {

@@ -3,8 +3,8 @@
 // - 展示我的 YT 仓位、官方已累计 $CAP、到期稀释测算、自动+手动 CAP 空单对冲与多所资金费率、全网合格 YT 曲线；
 // - 零内联 style=、零 <script>，遵循页面严格 CSP。
 import { RefreshCw } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { capYtSourcesAt, capYtVenueAt, type CapYtHistoryRange, type CapYtHistoryView, type CapYtRefreshResult, type CapYtSnapshotView, type CapYtSourceHealth } from '../../src/cap-yt/model.ts';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { CapYtHistoryRange, CapYtHistoryView, CapYtRefreshResult, CapYtSnapshotView, CapYtSourceHealth } from '../../src/cap-yt/model.ts';
 import { api, ApiError } from './api.ts';
 import {
   buildCapYtPlotData,
@@ -19,7 +19,9 @@ import {
   CAP_YT_READ_TIMEOUT_MS,
   CAP_YT_REFRESH_PATH,
   CAP_YT_SNAPSHOT_PATH,
+  capYtDisplayAt,
   chartXTick,
+  createCapYtSnapshotReceiver,
   EMPTY_MANUAL_HEDGE_DRAFT,
   fmtAge,
   fmtCapQty,
@@ -128,11 +130,21 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
     onExpired,
   });
 
-  useEffect(() => () => {
-    refreshAbortRef.current?.abort();
+  const [receiver] = useState(createCapYtSnapshotReceiver);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      refreshAbortRef.current?.abort();
+    };
   }, []);
 
   const data = snapRes.data;
+  useLayoutEffect(() => receiver.observe(data), [receiver, data]);
+  const publish = useCallback((next: CapYtSnapshotView) => {
+    if (mounted.current) receiver.publish(next, snapRes);
+  }, [receiver, snapRes]);
   const history = histRes.data;
   // 每次拿到新快照重置本地外推基准
   const receivedAt = useMemo(() => Date.now(), [data]);
@@ -158,7 +170,7 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
         signal: ctrl.signal,
       });
       if (ctrl.signal.aborted) return;
-      snapRes.commit(res.snapshot);
+      publish(res.snapshot);
       if (!res.refreshed) {
         const sec = Math.max(1, Math.ceil(res.cooldownRemainingMs / 1000));
         setRefreshNote(`冷却中，${sec} 秒后可再次手动刷新`);
@@ -177,7 +189,7 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
       if (refreshAbortRef.current === ctrl) refreshAbortRef.current = null;
       setRefreshing(false);
     }
-  }, [refreshing, snapRes, histRes, onExpired]);
+  }, [refreshing, publish, histRes, onExpired]);
 
   const handleSaveCost = useCallback(async (walletId: string, fallbackCost: number | null) => {
     const raw = costDrafts[walletId] ?? (fallbackCost !== null ? String(fallbackCost) : '');
@@ -192,7 +204,7 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
       const updated = await api<CapYtSnapshotView>(CAP_YT_COST_BASIS_PATH, {
         body: { walletId, costUsd: parsed.value },
       });
-      snapRes.commit(updated);
+      publish(updated);
       setCostDrafts(prev => {
         const next = { ...prev };
         delete next[walletId];
@@ -207,7 +219,7 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
     } finally {
       setSavingWalletId(null);
     }
-  }, [costDrafts, snapRes, onExpired]);
+  }, [costDrafts, publish, onExpired]);
 
   const handleSaveHedge = useCallback(async (event: React.FormEvent) => {
     event.preventDefault();
@@ -222,7 +234,7 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
       const updated = await api<CapYtSnapshotView>(CAP_YT_HEDGE_SAVE_PATH, {
         body: parsed.body,
       });
-      snapRes.commit(updated);
+      publish(updated);
       setHedgeDraft(EMPTY_MANUAL_HEDGE_DRAFT);
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) {
@@ -233,7 +245,7 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
     } finally {
       setSavingHedge(false);
     }
-  }, [hedgeDraft, snapRes, onExpired]);
+  }, [hedgeDraft, publish, onExpired]);
 
   const handleDeleteHedge = useCallback(async (id: string) => {
     setDeletingHedgeId(id);
@@ -242,7 +254,7 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
       const updated = await api<CapYtSnapshotView>(CAP_YT_HEDGE_DELETE_PATH, {
         body: { id },
       });
-      snapRes.commit(updated);
+      publish(updated);
       setHedgeDraft(prev => (prev.id === id ? EMPTY_MANUAL_HEDGE_DRAFT : prev));
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) {
@@ -253,7 +265,7 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
     } finally {
       setDeletingHedgeId(null);
     }
-  }, [snapRes, onExpired]);
+  }, [publish, onExpired]);
 
   if (!data) {
     if (snapRes.status === 'error' || snapRes.status === 'offline') {
@@ -271,12 +283,9 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
     </section>;
   }
 
-  const { campaign, position, hedge, wallets, scenarios, assetStatus, storage } = data;
   // 用服务器时钟加浏览器经过时间复核有效期，避免本机时钟偏差。
   const sourceNow = data.generatedAt + Math.max(0, now - receivedAt);
-  const sources = capYtSourcesAt(data.sources, sourceNow, data.staleAfterMs);
-  const market = sources.price.ok ? data.market : { ...data.market, capPriceUsd: null, capPriceSource: null };
-  const funding = data.funding.map(row => capYtVenueAt(row, sourceNow, data.staleAfterMs));
+  const { campaign, position, hedge, wallets, scenarios, assetStatus, storage, sources, market, funding } = capYtDisplayAt(data, sourceNow);
   const autoOk = sources.positions.ok && assetStatus.positionsStatus !== 'unavailable';
   const positionsOk = autoOk && !storage.degraded;
   const manualLabel = storage.degraded ? '手动记录不可用' : `手动登记 ${fmtCapQty(hedge.manualShortCap, 0)} CAP`;
@@ -697,11 +706,12 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
             {autoOk ? `自动 ${fmtCapQty(hedge.autoShortCap, 0)}` : '自动持仓待核实'} · {manualLabel}
           </span>
         </div>
+        <p className="panel-note">仅同步资产实时持仓支持的场所。Gate、Bitget 等场所的空单需手动登记。</p>
         {!autoOk ? <p className="panel-note err">{sources.positions.error ?? '等待自动持仓'}，自动明细仅供参考</p> : null}
         {hedgeError ? <p className="panel-note err">{hedgeError}</p> : null}
         <div className="capyt-table-wrap">
           {hedge.positions.length === 0 ? (
-            <TableEmpty>{positionsOk ? '暂未检测到 CAP 永续空单，可在下方手动登记外部空单。' : '等待完整的对冲记录'}</TableEmpty>
+            <TableEmpty>{positionsOk ? '暂未检测到 CAP 永续空单' : '等待完整的对冲记录'}</TableEmpty>
           ) : (
             <table className="data">
               <thead>

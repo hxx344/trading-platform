@@ -168,7 +168,7 @@ export function CapYtHedgePlanPanel({ snapshot, now, ready }: { snapshot: CapYtS
     {plan === null || tolerance === null ? (
       parsed.ok || waiting ? <TableEmpty>{waiting ?? '等待完整的奖励和价格数据'}</TableEmpty> : null
     ) : <>
-      {snapshot.assetStatus.positionsStatus === 'unconfigured' ? <p className="panel-note">未配置交易所，当前空单仅计手动登记。</p> : null}
+      {snapshot.assetStatus.positionsStatus === 'unconfigured' ? <p className="panel-note">尚未配置自动持仓来源，当前空单仅计手动登记。</p> : null}
       <dl className="capyt-kv-grid">
         <div>
           <dt>建议空单</dt>

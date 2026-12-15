@@ -1024,3 +1024,137 @@ test('CAP 价格和资金费按各自字段时间回退，行情接收与另一�
   assert.equal(llama.capPriceUsd, 0.25);
   assert.equal(llama.capPriceAt, now - 20_000);
 });
+
+test('Lighter 资金费失败不丢弃同轮独立返回的 CAP 报价', async () => {
+  const now = CAP_YT_CAMPAIGN.startMs;
+  const clients = createCapYtClients({
+    now: () => now,
+    fetchImpl: (async (input: string | URL) => {
+      if (String(input).includes('orderBookDetails')) {
+        return Response.json({ order_book_details: [{ symbol: 'CAP', mark_price: '0.115' }] });
+      }
+      return new Response('', { status: 503 });
+    }) as typeof fetch,
+  });
+  const priceOnly = await clients.fetchCapPriceAndFunding([]);
+  assert.equal(priceOnly.capPriceUsd, 0.115);
+  assert.equal(priceOnly.capPriceAt, now);
+  assert.equal(priceOnly.funding[0]?.fundingRatePeriod, null);
+  assert.equal(priceOnly.funding[0]?.fundingAt, null);
+});
+
+test('PT 链头滞后或不可用时跨实例保留触发状态，补扫新买入并按区块时间恢复', async () => {
+  await withTempDir('tp-cap-yt-pt-head-', async dir => {
+    const t = CAP_YT_CAMPAIGN.startMs;
+    let clock = t - 12_000;
+    let height = 100;
+    let headAt: number | null = clock;
+    let scanDelay = 0;
+    let failRpc = false;
+    const scans: number[][] = [];
+    const buys = [101, 126].map((blockNumber, i) => ({
+      blockNumber, blockTimestamp: t + i * 300_000, logIndex: 0, txHash: '0x' + String(i + 1).repeat(64),
+      from: '0x' + '0'.repeat(40), to: W1_ADDR, amountPt: 600_000, amountPtRaw: 600_000n * 10n ** 18n,
+    }));
+    const clients: CapYtClients = {
+      async fetchOnchainYt() {
+        if (failRpc) throw new Error('RPC unavailable');
+        return { endpointLabel: 'mock', totalSupply: 1, balances: new Map(), blockNumber: height, blockTimestamp: headAt };
+      },
+      async fetchPtTransfers(from, to) {
+        scans.push([from, to]);
+        clock += scanDelay;
+        return {
+          events: buys.filter(buy => buy.blockNumber >= from && buy.blockNumber <= to),
+          scannedFromBlock: from, scannedToBlock: to, truncated: false, droppedBlocks: 0, endpointLabel: 'mock',
+        };
+      },
+      async fetchCapCampaign() {
+        return {
+          asOf: new Date(clock).toISOString(), startMs: t, maturityMs: CAP_YT_CAMPAIGN.maturityMs,
+          capTotal: 15_000_000, ytTotal: 1, holders: 1, cumulativeCapAllocated: 0,
+        };
+      },
+      async fetchCapAccount() { throw new Error('no wallet'); },
+      async fetchCapTimeseries() { return []; },
+      async fetchPendleMarket() { throw new Error('offline'); },
+      async fetchCapPriceAndFunding() { return { capPriceUsd: null, capPriceSource: null, funding: [], errors: [] }; },
+    };
+    let store = createCapYtStore({ dir });
+    const open = () => createCapYtFeed({ store, clients, now: () => clock, alertRobotName: 'mock', alertNotify: () => true });
+    let feed = open();
+    const enable = (enabled: boolean) => {
+      const { config, revision } = feed.alertsView();
+      feed.saveAlerts({ expectedRevision: revision, config: {
+        ...config, enabled, morphoNewMarketEnabled: false, ptBuyTxMinPt: null, cooldownMinutes: 1,
+      } });
+    };
+    const armed = () => store.getAlertStates()?.get('pt_buy_window')?.armed;
+    const history = () => feed.alertsView().history.filter(row => row.kind === 'pt_buy_window').map(row => row.severity);
+    try {
+      enable(true);
+      await feed.pollOnce();
+      clock = headAt = t;
+      height = 101;
+      await feed.pollOnce();
+      assert.equal(armed(), false);
+      feed.close();
+      clock = t + 310_000;
+      store = createCapYtStore({ dir });
+      feed = open();
+      height = 102;
+      headAt = t + 12_000;
+      await feed.pollOnce();
+      assert.equal(feed.alertsView().scan.ptOk, false);
+      assert.equal(feed.alertsView().scan.ptLastScannedBlock, 101);
+      assert.deepEqual(scans, [[101, 101]]);
+      assert.equal(armed(), false);
+      assert.deepEqual(history(), ['warning']);
+
+      // 新鲜区块略早于 Cap 整点资格，仍能用于 PT 补扫。
+      height = 126;
+      headAt = t + 300_000;
+      assert.equal((await feed.pollOnce()).sources.rpc.ok, false);
+      assert.equal(feed.alertsView().scan.ptOk, true);
+      assert.equal(feed.alertsView().scan.window5mBoughtPt, 600_000);
+      assert.deepEqual(scans.at(-1), [101, 126]);
+      assert.deepEqual(history(), ['warning']);
+
+      clock = t + 601_000;
+      height = 151;
+      failRpc = true;
+      await feed.pollOnce();
+      assert.equal(feed.alertsView().scan.ptOk, false);
+      assert.equal(feed.alertsView().scan.window5mBoughtPt, 0);
+      failRpc = false;
+      for (headAt of [null, clock + 1, Number.NaN]) {
+        await feed.pollOnce();
+        assert.equal(feed.alertsView().scan.ptOk, false);
+      }
+      assert.equal(scans.length, 2);
+      headAt = clock - 179_999;
+      scanDelay = 2;
+      await feed.pollOnce();
+      assert.equal(feed.alertsView().scan.ptOk, false);
+      assert.equal(feed.alertsView().scan.ptLastScannedBlock, 126);
+      assert.equal(armed(), false);
+      assert.deepEqual(history(), ['warning']);
+      headAt = clock;
+      await feed.pollOnce();
+      assert.deepEqual(scans.slice(-2), [[125, 151], [125, 151]]);
+      assert.equal(feed.alertsView().scan.ptOk, true);
+      assert.equal(armed(), true);
+      assert.deepEqual(history(), ['recovery', 'warning']);
+
+      clients.fetchOnchainYt = async () => {
+        enable(false);
+        enable(true);
+        throw new Error('old RPC failure');
+      };
+      await feed.pollOnce();
+      assert.equal(feed.alertsView().scan.ptError, null, '开关重设后丢弃旧一轮链头失败');
+    } finally {
+      feed.close();
+    }
+  });
+});

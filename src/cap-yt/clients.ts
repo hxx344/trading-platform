@@ -34,6 +34,7 @@ import {
   CAP_YT_DECIMALS,
   CAP_YT_LOG_CHUNK_BLOCKS,
   CAP_YT_LOG_MAX_CHUNKS_PER_POLL,
+  CAP_YT_LOG_MAX_ROWS,
   CAP_YT_MORPHO_CORE_MARKET,
   CAP_YT_URLS,
   ERC20_TRANSFER_TOPIC,
@@ -577,7 +578,8 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         : Promise.resolve(null),
       needLighter
         ? Promise.all([
-            fetchJson(fetcher, CAP_YT_URLS.lighterFundingUrl, { signal, timeoutMs: httpTimeoutMs, label: 'Lighter 资金费' }),
+            fetchJson(fetcher, CAP_YT_URLS.lighterFundingUrl, { signal, timeoutMs: httpTimeoutMs, label: 'Lighter 资金费' })
+              .catch(error => { errors.push(sanitizeCapYtError(error, 'Lighter 资金费失败')); return null; }),
             fetchJson(fetcher, CAP_YT_URLS.lighterBooksUrl, { signal, timeoutMs: httpTimeoutMs, label: 'Lighter 合约目录' }).catch(() => null),
           ])
         : Promise.resolve(null),
@@ -943,7 +945,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
             : 'eth_getLogs 返回格式无效';
           throw new Error(msg);
         }
-        if (raw.result.length > 4_000) {
+        if (raw.result.length > CAP_YT_LOG_MAX_ROWS) {
           throw new Error('eth_getLogs 返回条数超过上限');
         }
         logCooldownUntil.delete(url);

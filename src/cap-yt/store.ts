@@ -346,9 +346,9 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
         throw new ContractError(503, 'storage_unavailable', lastError);
       }
     },
-    getAlertStates(): Map<string, CapYtAlertRuleState> {
+    getAlertStates(): Map<string, CapYtAlertRuleState> | null {
       const out = new Map<string, CapYtAlertRuleState>();
-      if (!db || degraded || closed) return out;
+      if (!db || degraded || closed) return null;
       try {
         const rows = db.prepare(
           'SELECT rule_key, armed, last_triggered_at, last_value, meta, updated_at FROM cap_yt_alert_state',
@@ -373,6 +373,7 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
         }
       } catch (error) {
         lastError = sanitizeCapYtError(error, '读取告警状态失败');
+        return null;
       }
       return out;
     },

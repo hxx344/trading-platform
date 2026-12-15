@@ -234,9 +234,15 @@ export function CapYtAlertsPanel({ summary, onExpired, onSaved }: Props) {
               <span className="capyt-pill muted">
                 已扫区块 {data.scan.ptLastScannedBlock ? `#${data.scan.ptLastScannedBlock}` : '等待基线'}
               </span>
-              <span className="capyt-pill muted">
-                近 5 分钟净买 {fmtCompactNum(data.scan.window5mBoughtPt, 1)} PT（{data.scan.window5mTxCount} 笔）
-              </span>
+              {data.scan.ptOk && data.scan.ptLastScannedBlock !== null && !alerts.error
+                ? <span className="capyt-pill muted">
+                    近 5 分钟净买 {fmtCompactNum(data.scan.window5mBoughtPt, 1)} PT（{data.scan.window5mTxCount} 笔）
+                  </span>
+                : <span className="capyt-pill err">
+                    {!alerts.error && data.scan.window5mBoughtPt > 0
+                      ? `近 5 分钟净买至少 ${fmtCompactNum(data.scan.window5mBoughtPt, 1)} PT · 数据不完整`
+                      : '近 5 分钟净买暂不可用'}
+                  </span>}
               {data.scan.ptTruncated ? <span className="capyt-pill err">中断过久，仅补扫最近 120 块</span> : null}
             </> : null}
             {data.scan.morphoCreateActive ? (

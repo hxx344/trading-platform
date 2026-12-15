@@ -17,6 +17,8 @@ import {
 } from '../service/feishu-card.ts';
 import {
   CAP_YT_CONTRACTS,
+  CAP_YT_LOG_MAX_CHUNKS_PER_POLL,
+  CAP_YT_LOG_MAX_ROWS,
   CAP_YT_LOG_OVERLAP_BLOCKS,
   CAP_YT_MORPHO_CORE_MARKET,
   sanitizeCapYtError,
@@ -100,6 +102,7 @@ export interface CapYtScanStatusView {
   ptLastScanAt: number | null;
   ptError: string | null;
   ptTruncated: boolean;
+  /** ptOk 为 false 时仅表示已知下限，不能将空集解释为无成交。 */
   window5mBoughtPt: number;
   window5mTxCount: number;
   morphoCreateActive: boolean;
@@ -125,8 +128,8 @@ export interface CapYtAlertPersistence {
   storageError(): string | null;
   getAlertConfig(): CapYtAlertConfigRecord;
   saveAlertConfig(config: CapYtAlertConfig, expectedRevision: number, now: number): CapYtAlertConfigRecord;
-  getAlertStates(): Map<string, CapYtAlertRuleState>;
-  upsertAlertState(state: CapYtAlertRuleState): void;
+  getAlertStates(): Map<string, CapYtAlertRuleState> | null;
+  upsertAlertState(state: CapYtAlertRuleState): boolean;
   appendAlertHistory(entry: Omit<CapYtAlertHistoryRow, 'id'>, keepLimit: number): CapYtAlertHistoryRow | null;
   listAlertHistory(limit: number): CapYtAlertHistoryRow[];
 }
@@ -196,8 +199,10 @@ export interface CapYtScanRange {
 export const CAP_YT_ALERT_HISTORY_MAX = 100;
 export const CAP_YT_ALERT_TEST_COOLDOWN_MS = 60_000;
 export const CAP_YT_PT_WINDOW_MS = 5 * 60_000;
-const MAX_REPORTED_TXS = 200;
+const MAX_WINDOW_TXS = 4_000;
 const MAX_PENDING_RETRIES = 50;
+// 交易按块升序结算，至少保留一轮最大扫描和同轮重试，覆盖下一轮重叠区。
+const MAX_REPORTED_TXS = CAP_YT_LOG_MAX_CHUNKS_PER_POLL * CAP_YT_LOG_MAX_ROWS + MAX_PENDING_RETRIES;
 const PENDING_RETRY_TTL_MS = 24 * 3_600_000;
 const MAX_MESSAGE_CHARS = 900;
 const ENQUEUE_RETRY_BACKOFFS_MS = [0, 15_000, 60_000, 300_000] as const;
@@ -524,10 +529,11 @@ function errorSummary(error: unknown): string {
   return sanitizeCapYtError(error, '未知错误');
 }
 
-interface PtScanCursorMeta {
-  lastBlock: number | null;
-  minScanBlock: number | null;
+interface PtScanCursor extends BlockCursorMeta {
   reportedTxs: string[];
+  windowEntries: Map<string, WindowPtBuyEntry>;
+  unknownBlockTimes: Map<string, number>;
+  incompleteUntil: number;
 }
 
 interface BlockCursorMeta {
@@ -540,22 +546,58 @@ interface KnownMorphoMarketsMeta {
   marketIds: string[];
 }
 
-function parsePtScanCursorMeta(raw: string | null): PtScanCursorMeta {
-  if (!raw) return { lastBlock: null, minScanBlock: null, reportedTxs: [] };
+function isPtTxHash(value: unknown): value is string {
+  return typeof value === 'string' && /^0x[0-9a-f]{64}$/.test(value);
+}
+
+function restorePtCursor(state: CapYtAlertRuleState | undefined, at: number, triggered: boolean): PtScanCursor {
+  const cursor: PtScanCursor = {
+    lastBlock: null, minScanBlock: null, reportedTxs: [],
+    windowEntries: new Map(), unknownBlockTimes: new Map(), incompleteUntil: 0,
+  };
+  if (!state && !triggered) return cursor;
+  // 旧版本只有游标。有可靠游标可继续增量扫描时，用上次保存时间限定旧窗口缺口。
+  const savedAt = state && state.updatedAt > 0 && state.updatedAt <= at ? state.updatedAt : at;
+  cursor.incompleteUntil = at + CAP_YT_PT_WINDOW_MS;
+  if (state?.lastValue && Number.isSafeInteger(state.lastValue) && state.lastValue > 0) {
+    cursor.lastBlock = state.lastValue;
+    cursor.minScanBlock = state.lastValue + 1;
+    cursor.incompleteUntil = savedAt + CAP_YT_PT_WINDOW_MS;
+  }
+  if (!state?.meta) return cursor;
   try {
-    const parsed = JSON.parse(raw) as { lastBlock?: unknown; minScanBlock?: unknown; reportedTxs?: unknown };
-    const lastBlock = typeof parsed.lastBlock === 'number' && Number.isSafeInteger(parsed.lastBlock) && parsed.lastBlock > 0
-      ? parsed.lastBlock
-      : null;
-    const minScanBlock = typeof parsed.minScanBlock === 'number' && Number.isSafeInteger(parsed.minScanBlock) && parsed.minScanBlock > 0
-      ? parsed.minScanBlock
-      : (lastBlock !== null ? lastBlock + 1 : null);
-    const reportedTxs = Array.isArray(parsed.reportedTxs)
-      ? parsed.reportedTxs.filter((x): x is string => typeof x === 'string' && /^0x[0-9a-f]{64}$/.test(x)).slice(-MAX_REPORTED_TXS)
-      : [];
-    return { lastBlock, minScanBlock, reportedTxs };
+    const parsed = JSON.parse(state.meta) as Record<string, unknown>;
+    const { lastBlock, minScanBlock, reportedTxs, windowEntries, unknownBlockTimes, incompleteUntil } = parsed;
+    if (Array.isArray(reportedTxs)) cursor.reportedTxs = reportedTxs.filter(isPtTxHash).slice(-MAX_REPORTED_TXS);
+    if (typeof lastBlock === 'number' && Number.isSafeInteger(lastBlock) && lastBlock > 0) {
+      if (cursor.lastBlock !== null && lastBlock > cursor.lastBlock) return cursor;
+      cursor.lastBlock = lastBlock;
+      cursor.minScanBlock = typeof minScanBlock === 'number' && Number.isSafeInteger(minScanBlock)
+        && minScanBlock > 0 && minScanBlock <= lastBlock + 1 ? minScanBlock : lastBlock + 1;
+    }
+    if (lastBlock !== cursor.lastBlock || minScanBlock !== cursor.minScanBlock || state.lastValue !== cursor.lastBlock
+      || !Array.isArray(windowEntries) || windowEntries.length > MAX_WINDOW_TXS
+      || !Array.isArray(unknownBlockTimes) || unknownBlockTimes.length > MAX_PENDING_RETRIES
+      || typeof incompleteUntil !== 'number' || !Number.isSafeInteger(incompleteUntil)
+      || incompleteUntil < 0 || incompleteUntil > savedAt + CAP_YT_PT_WINDOW_MS) return cursor;
+    const entries = new Map<string, WindowPtBuyEntry>();
+    const unknown = new Map<string, number>();
+    for (const entry of windowEntries) {
+      if (!entry || !isPtTxHash(entry.txHash) || entries.has(entry.txHash)
+        || !Number.isSafeInteger(entry.at) || entry.at <= 0 || entry.at > savedAt
+        || !Number.isFinite(entry.boughtPt) || entry.boughtPt <= 0) return cursor;
+      if (entry.at >= at - CAP_YT_PT_WINDOW_MS) entries.set(entry.txHash, entry);
+    }
+    for (const pair of unknownBlockTimes) {
+      if (!Array.isArray(pair) || pair.length !== 2) return cursor;
+      const [hash, until] = pair;
+      if (!isPtTxHash(hash) || entries.has(hash) || unknown.has(hash)
+        || !Number.isSafeInteger(until) || until <= 0 || until > savedAt + CAP_YT_PT_WINDOW_MS) return cursor;
+      if (at <= until) unknown.set(hash, until);
+    }
+    return { ...cursor, windowEntries: entries, unknownBlockTimes: unknown, incompleteUntil };
   } catch {
-    return { lastBlock: null, minScanBlock: null, reportedTxs: [] };
+    return cursor;
   }
 }
 
@@ -819,28 +861,54 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
   const log = options.log ?? (line => process.stderr.write(`${line}\n`));
 
   let configRecord: CapYtAlertConfigRecord = store.getAlertConfig();
-  const ruleStates = store.getAlertStates();
+  let ruleStates = new Map<string, CapYtAlertRuleState>();
+  let statesLoaded = false;
+  let nextRestoreAt = 0;
   let memoryHistory: CapYtAlertHistoryRow[] = store.listAlertHistory(CAP_YT_ALERT_HISTORY_MAX);
 
-  let ptCursor: PtScanCursorMeta = parsePtScanCursorMeta(ruleStates.get(META_PT_SCAN_CURSOR)?.meta ?? null);
-  const reportedTxSet = new Set<string>(ptCursor.reportedTxs);
-  let morphoCreateCursor: BlockCursorMeta = parseBlockCursorMeta(ruleStates.get(META_MORPHO_CREATE_CURSOR)?.meta ?? null);
-  const knownMorphoMeta: KnownMorphoMarketsMeta = parseKnownMorphoMeta(ruleStates.get(META_KNOWN_MORPHO_MARKETS)?.meta ?? null);
-  const knownMorphoSet = new Set<string>(knownMorphoMeta.marketIds);
-
-  let windowEntries: WindowPtBuyEntry[] = [];
-  const windowTxSet = new Set<string>();
-  const unknownBlockTimes = new Map<string, number>();
-  let incompleteUntil = 0;
+  let ptCursor = restorePtCursor(undefined, now(), false);
+  let { windowEntries, unknownBlockTimes } = ptCursor;
+  let reportedTxSet = new Set<string>();
+  let morphoCreateCursor = parseBlockCursorMeta(null);
+  let knownMorphoMeta = parseKnownMorphoMeta(null);
+  let knownMorphoSet = new Set<string>();
 
   let scanEpoch = 0;
-  let ptScanOk = true;
   let ptScanError: string | null = null;
+  let pendingPtBaseline: number | null = null;
+  let pendingPtWarning: CapYtAlertRuleState | null = null;
   let ptScanAt: number | null = null;
   let ptScanTruncated = false;
 
   let morphoCreateOk = true;
   let morphoCreateError: string | null = null;
+
+  // 读取失败与新库空表分开。状态恢复完成前不建立新基线，也不覆盖原有武装状态。
+  function ensureStatesLoaded(at: number): boolean {
+    if (statesLoaded) return true;
+    if (at < nextRestoreAt) return false;
+    const saved = store.getAlertStates();
+    if (!saved) {
+      nextRestoreAt = at + 1_000;
+      morphoCreateOk = false;
+      morphoCreateError = ptScanError = '告警状态读取失败，等待重新载入';
+      return false;
+    }
+    ruleStates = saved;
+    ptCursor = restorePtCursor(saved.get(META_PT_SCAN_CURSOR), at, saved.get('pt_buy_window')?.armed === false);
+    ({ windowEntries, unknownBlockTimes } = ptCursor);
+    reportedTxSet = new Set(ptCursor.reportedTxs);
+    // 没有有效链头时可能已登记本轮扫描失败，稍后恢复读库不能消除该错误。
+    if (ptScanAt === null) ptScanError = ptWindowError(at) ?? (ptCursor.lastBlock === null ? null : '等待重启后首次增量扫描');
+    morphoCreateCursor = parseBlockCursorMeta(saved.get(META_MORPHO_CREATE_CURSOR)?.meta ?? null);
+    knownMorphoMeta = parseKnownMorphoMeta(saved.get(META_KNOWN_MORPHO_MARKETS)?.meta ?? null);
+    knownMorphoSet = new Set(knownMorphoMeta.marketIds);
+    morphoCreateOk = true;
+    morphoCreateError = null;
+    statesLoaded = true;
+    return true;
+  }
+  ensureStatesLoaded(now());
 
   let lastTestAt = 0;
   const enqueueRetryState = new Map<string, { attempts: number; nextRetryAt: number }>();
@@ -853,24 +921,51 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
 
   const robotAvailable = (): boolean => Boolean(robotName && notify);
 
-  function persistRuleState(state: CapYtAlertRuleState): void {
-    ruleStates.set(state.ruleKey, state);
-    store.upsertAlertState(state);
+  function ptWindowError(at: number): string | null {
+    if (unknownBlockTimes.size) return '部分 PT 交易区块时间未知或异常，未计入近 5 分钟';
+    if (ptCursor.incompleteUntil > 0 && at <= ptCursor.incompleteUntil) return '近 5 分钟 PT 扫描记录不完整，暂停恢复判断';
+    return null;
   }
 
-  function persistPtCursor(at: number): void {
+  function persistRuleState(state: CapYtAlertRuleState): boolean {
+    const saved = store.upsertAlertState(state);
+    if (!saved && (state.ruleKey === META_PT_SCAN_CURSOR || state.ruleKey === 'pt_buy_window')) {
+      ptScanError = 'PT 扫描或告警状态保存失败，暂停恢复判断';
+      // 已经发出的告警仍在本实例内去重，恢复则必须先写入成功。
+      if (!state.armed) {
+        ruleStates.set(state.ruleKey, state);
+        pendingPtWarning = state;
+      }
+      return false;
+    }
+    ruleStates.set(state.ruleKey, state);
+    return true;
+  }
+
+  function persistPtCursor(at: number, blocks: BlockCursorMeta = ptCursor): boolean {
     if (ptCursor.reportedTxs.length > MAX_REPORTED_TXS) {
       const removed = ptCursor.reportedTxs.splice(0, ptCursor.reportedTxs.length - MAX_REPORTED_TXS);
       for (const h of removed) reportedTxSet.delete(h);
     }
-    persistRuleState({
+    const { lastBlock, minScanBlock } = blocks;
+    const saved = persistRuleState({
       ruleKey: META_PT_SCAN_CURSOR,
       armed: true,
       lastTriggeredAt: null,
-      lastValue: ptCursor.lastBlock,
-      meta: JSON.stringify(ptCursor),
+      lastValue: lastBlock,
+      meta: JSON.stringify({
+        lastBlock, minScanBlock, reportedTxs: ptCursor.reportedTxs,
+        windowEntries: [...windowEntries.values()], unknownBlockTimes: [...unknownBlockTimes],
+        incompleteUntil: ptCursor.incompleteUntil,
+      }),
       updatedAt: at,
     });
+    // 游标和窗口同一行原子落盘。写失败保留已见证据，但下一轮仍从旧游标重扫。
+    if (saved) {
+      ptCursor.lastBlock = lastBlock;
+      ptCursor.minScanBlock = minScanBlock;
+    }
+    return saved;
   }
 
   function persistMorphoCreateCursor(at: number): void {
@@ -942,6 +1037,8 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       });
       item.onSettled?.(delivered);
     }
+    // 同一张卡片可能包含多笔单笔提醒，成功的去重记录只需连同窗口写入一次。
+    if (delivered !== 'failed' && items.some(item => item.kind === 'pt_buy_tx')) persistPtCursor(at);
   }
 
   function emitAlert(item: PendingCapYtAlert, snapshot: CapYtSnapshotView | null): void {
@@ -954,20 +1051,15 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
 
   function pruneWindow(at: number): void {
     const cutoff = at - CAP_YT_PT_WINDOW_MS;
-    if (windowEntries.length === 0) return;
-    const kept: WindowPtBuyEntry[] = [];
-    for (const entry of windowEntries) {
-      if (entry.at >= cutoff) kept.push(entry);
-      else windowTxSet.delete(entry.txHash);
-    }
-    windowEntries = kept;
+    for (const [hash, entry] of windowEntries) if (entry.at < cutoff) windowEntries.delete(hash);
+    for (const [hash, until] of unknownBlockTimes) if (at > until) unknownBlockTimes.delete(hash);
   }
 
   function currentWindowStats(at: number): { boughtPt: number; txCount: number } {
     pruneWindow(at);
     let total = 0;
-    for (const e of windowEntries) total += e.boughtPt;
-    return { boughtPt: roundDigits(total, 2), txCount: windowEntries.length };
+    for (const e of windowEntries.values()) total += e.boughtPt;
+    return { boughtPt: roundDigits(total, 2), txCount: windowEntries.size };
   }
 
   function canTriggerStateRule(ruleKey: string, state: CapYtAlertRuleState, cooldownMs: number, at: number): boolean {
@@ -1040,14 +1132,14 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
     }
 
     if (!state.armed && recovered) {
-      persistRuleState({
+      if (!persistRuleState({
         ruleKey,
         armed: true,
         lastTriggeredAt: state.lastTriggeredAt,
         lastValue: roundDigits(value, 4),
         meta: state.meta,
         updatedAt: at,
-      });
+      })) return;
       enqueueRetryState.delete(ruleKey);
       if (configRecord.config.notifyRecovery) {
         emitAlert({
@@ -1112,7 +1204,6 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
         if (!reportedTxSet.has(tx.txHash)) {
           reportedTxSet.add(tx.txHash);
           ptCursor.reportedTxs.push(tx.txHash);
-          persistPtCursor(at);
         }
       },
     }, snapshot);
@@ -1227,12 +1318,17 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
     },
     nextPtScanRange(currentBlock, at) {
       if (!this.needsPtScan() || !Number.isSafeInteger(currentBlock) || currentBlock <= 0) return null;
+      if (!ensureStatesLoaded(at)) return null;
       if (ptCursor.lastBlock === null) {
-        ptCursor = { lastBlock: currentBlock, minScanBlock: currentBlock + 1, reportedTxs: ptCursor.reportedTxs };
-        persistPtCursor(at);
-        return null;
+        pendingPtBaseline ??= currentBlock;
+        if (ptCursor.incompleteUntil > 0 || ruleStates.get('pt_buy_window')?.armed === false) {
+          ptCursor.incompleteUntil = at + CAP_YT_PT_WINDOW_MS;
+        }
+        if (!persistPtCursor(at, { lastBlock: pendingPtBaseline, minScanBlock: pendingPtBaseline + 1 })) return null;
+        pendingPtBaseline = null;
+        ptScanError = ptWindowError(at);
       }
-      if (currentBlock <= ptCursor.lastBlock) return null;
+      if (ptCursor.lastBlock === null || currentBlock <= ptCursor.lastBlock) return null;
       const minBlock = ptCursor.minScanBlock ?? (ptCursor.lastBlock + 1);
       const overlapStart = Math.max(1, ptCursor.lastBlock - CAP_YT_LOG_OVERLAP_BLOCKS + 1);
       const fromBlock = Math.max(minBlock, overlapStart);
@@ -1241,6 +1337,7 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
     },
     nextMorphoCreateScanRange(currentBlock, at) {
       if (!this.needsMorphoCreateScan() || !Number.isSafeInteger(currentBlock) || currentBlock <= 0) return null;
+      if (!ensureStatesLoaded(at)) return null;
       if (morphoCreateCursor.lastBlock === null) {
         morphoCreateCursor = { lastBlock: currentBlock, minScanBlock: currentBlock + 1 };
         persistMorphoCreateCursor(at);
@@ -1273,31 +1370,41 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
     recordPtScanResult(result, snapshot, at, epoch) {
       if (epoch !== undefined && epoch !== scanEpoch) return;
       const cfg = configRecord.config;
-      ptScanOk = true;
-      ptScanError = null;
+      if (!this.needsPtScan() || !ensureStatesLoaded(at)) return;
       ptScanAt = at;
       ptScanTruncated = result.truncated;
-      if (ptCursor.lastBlock === null || result.scannedToBlock > ptCursor.lastBlock) {
-        ptCursor.lastBlock = result.scannedToBlock;
-        persistPtCursor(at);
+      pruneWindow(at);
+      if (result.truncated || result.droppedBlocks > 0) {
+        ptCursor.incompleteUntil = Math.max(ptCursor.incompleteUntil, at + CAP_YT_PT_WINDOW_MS);
       }
-      if (!cfg.enabled) return;
 
       const buys = aggregatePtBuysByTx(result.events);
-      for (const [hash, until] of unknownBlockTimes) if (at > until) unknownBlockTimes.delete(hash);
       for (const tx of buys) {
         if (tx.blockTimestamp === null || !Number.isFinite(tx.blockTimestamp) || tx.blockTimestamp > at) {
-          if (!windowTxSet.has(tx.txHash) && !unknownBlockTimes.has(tx.txHash)) {
+          if (!windowEntries.has(tx.txHash) && !unknownBlockTimes.has(tx.txHash)) {
             if (unknownBlockTimes.size < MAX_PENDING_RETRIES) unknownBlockTimes.set(tx.txHash, at + CAP_YT_PT_WINDOW_MS);
-            else incompleteUntil = at + CAP_YT_PT_WINDOW_MS;
+            else ptCursor.incompleteUntil = Math.max(ptCursor.incompleteUntil, at + CAP_YT_PT_WINDOW_MS);
           }
         } else {
           unknownBlockTimes.delete(tx.txHash);
-          if (tx.blockTimestamp >= at - CAP_YT_PT_WINDOW_MS && !windowTxSet.has(tx.txHash)) {
-            windowTxSet.add(tx.txHash);
-            windowEntries.push({ txHash: tx.txHash, at: tx.blockTimestamp, boughtPt: tx.boughtPt });
+          if (tx.blockTimestamp >= at - CAP_YT_PT_WINDOW_MS && !windowEntries.has(tx.txHash)) {
+            if (windowEntries.size < MAX_WINDOW_TXS) {
+              windowEntries.set(tx.txHash, { txHash: tx.txHash, at: tx.blockTimestamp, boughtPt: tx.boughtPt });
+            } else {
+              ptCursor.incompleteUntil = Math.max(ptCursor.incompleteUntil, tx.blockTimestamp + CAP_YT_PT_WINDOW_MS);
+            }
           }
         }
+      }
+      ptScanError = ptWindowError(at);
+      if (pendingPtWarning && !persistRuleState(pendingPtWarning)) return;
+      pendingPtWarning = null;
+      if (!persistPtCursor(at, {
+        lastBlock: Math.max(result.scannedToBlock, ptCursor.lastBlock ?? 0),
+        minScanBlock: ptCursor.minScanBlock ?? result.scannedFromBlock,
+      })) return;
+
+      for (const tx of buys) {
         if (
           cfg.ptBuyTxMinPt !== null
           && tx.boughtPt >= cfg.ptBuyTxMinPt
@@ -1308,13 +1415,10 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
         }
       }
 
-      if (unknownBlockTimes.size || at <= incompleteUntil) {
-        ptScanOk = false;
-        ptScanError = '部分 PT 交易区块时间未知或异常，未计入近 5 分钟';
-      }
       const win = currentWindowStats(at);
-      if (cfg.ptBuy5mMinPt !== null && (ptScanOk || win.boughtPt >= cfg.ptBuy5mMinPt)) {
+      if (cfg.ptBuy5mMinPt !== null && (!ptScanError || win.boughtPt >= cfg.ptBuy5mMinPt)) {
         const threshold = cfg.ptBuy5mMinPt;
+        const lowerBound = ptScanError ? '至少 ' : '';
         const rearm = cfg.hysteresisPct > 0
           ? threshold * (1 - Math.min(50, cfg.hysteresisPct) / 100)
           : threshold - 0.01;
@@ -1327,13 +1431,13 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
           threshold,
           rearmValue: rearm,
           title: '5 分钟累计大额买 PT',
-          summary: `近 5 分钟累计净买入 ${fmtAmount(win.boughtPt)} PT（${win.txCount} 笔${estUsd !== null ? `，约 ${fmtUsd(estUsd)}` : ''}），触发阈值 ${fmtAmount(threshold)} PT`,
+          summary: `近 5 分钟累计净买入 ${lowerBound}${fmtAmount(win.boughtPt)} PT（${win.txCount} 笔${estUsd !== null ? `，约 ${fmtUsd(estUsd)}` : ''}），触发阈值 ${fmtAmount(threshold)} PT`,
           recoveryTitle: '5 分钟累计买 PT 已回落',
           recoverySummary: `近 5 分钟累计买入回落至 ${fmtAmount(win.boughtPt)} PT（低于阈值 ${fmtAmount(threshold)} PT）`,
           metrics: [
             {
               label: '5 分钟累计买入',
-              value: `${fmtAmount(win.boughtPt)} PT`,
+              value: `${lowerBound}${fmtAmount(win.boughtPt)} PT`,
               color: 'orange',
               sub: estUsd !== null ? `约 ${fmtUsd(estUsd)} · ${win.txCount} 笔交易` : `${win.txCount} 笔交易`,
             },
@@ -1351,12 +1455,12 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
     },
     recordPtScanFailure(error, at, epoch) {
       if (epoch !== undefined && epoch !== scanEpoch) return;
-      ptScanOk = false;
-      ptScanError = error.slice(0, 180);
+      ptScanError = error.slice(0, 180) || 'PT 扫描失败';
       ptScanAt = at;
     },
     recordMorphoCreateResult(result, snapshot, at, epoch) {
       if (epoch !== undefined && epoch !== scanEpoch) return;
+      if (!ensureStatesLoaded(at)) return;
       const cfg = configRecord.config;
       morphoCreateOk = true;
       morphoCreateError = null;
@@ -1388,6 +1492,7 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       morphoCreateError = error.slice(0, 180);
     },
     evaluateSnapshot(snapshot, morphoMarkets, morphoGraphqlOk, at) {
+      if (!ensureStatesLoaded(at)) return;
       const cfg = configRecord.config;
       // 首次成功读取 Morpho GraphQL 时静默纳入既有市场建立基线，避免对已部署的测试池或历史池误报“新池上线”
       if (morphoGraphqlOk && !knownMorphoMeta.initialized) {
@@ -1563,7 +1668,7 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
     },
     summary() {
       const cfg = configRecord.config;
-      const scanOk = (!this.needsPtScan() || ptScanOk) && (!this.needsMorphoCreateScan() || morphoCreateOk);
+      const scanOk = (!this.needsPtScan() || ptScanError === null) && (!this.needsMorphoCreateScan() || morphoCreateOk);
       return {
         enabled: cfg.enabled,
         robotAvailable: robotAvailable(),
@@ -1585,7 +1690,7 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
         config: { ...configRecord.config },
         scan: {
           ptActive: this.needsPtScan(),
-          ptOk: ptScanOk,
+          ptOk: ptScanError === null,
           ptLastScannedBlock: ptCursor.lastBlock,
           ptLastScanAt: ptScanAt,
           ptError: ptScanError,
@@ -1613,28 +1718,26 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
       const prevPtActive = this.needsPtScan();
       const prevMorphoActive = this.needsMorphoCreateScan();
       const at = now();
+      if (!ensureStatesLoaded(at)) throw new ContractError(503, 'storage_unavailable', '告警状态读取失败，稍后再试');
       configRecord = store.saveAlertConfig(nextConfig, req.expectedRevision, at);
 
       // 开关变化或重新开启日志扫描时递增 epoch 并重置扫描基线，避免淘汰在途响应遗漏或补报历史旧块
       const nextPtActive = this.needsPtScan();
       const nextMorphoActive = this.needsMorphoCreateScan();
-      if (!prevPtActive && nextPtActive) {
+      if (prevPtActive !== nextPtActive) {
         scanEpoch += 1;
-        ptCursor = { lastBlock: null, minScanBlock: null, reportedTxs: ptCursor.reportedTxs };
-        windowEntries = [];
+        pendingPtBaseline = null;
+        const incomplete = windowEntries.size > 0 || unknownBlockTimes.size > 0
+          || ptCursor.incompleteUntil >= at || ruleStates.get('pt_buy_window')?.armed === false;
+        ptCursor.lastBlock = null;
+        ptCursor.minScanBlock = null;
+        windowEntries.clear();
         unknownBlockTimes.clear();
-        incompleteUntil = 0;
-        windowTxSet.clear();
-        ptScanOk = true;
-        ptScanError = null;
+        ptCursor.incompleteUntil = incomplete ? at + CAP_YT_PT_WINDOW_MS : 0;
+        ptScanAt = null;
+        ptScanError = ptWindowError(at);
         ptScanTruncated = false;
         persistPtCursor(at);
-      } else if (prevPtActive && !nextPtActive) {
-        scanEpoch += 1;
-        windowEntries = [];
-        unknownBlockTimes.clear();
-        incompleteUntil = 0;
-        windowTxSet.clear();
       }
       if (!prevMorphoActive && nextMorphoActive) {
         scanEpoch += 1;

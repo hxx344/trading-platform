@@ -51,7 +51,7 @@ function fmtMultiple(m: number): string {
   return `${Number(m.toFixed(2))}×`;
 }
 
-export function CapYtHedgePlanPanel({ snapshot }: { snapshot: CapYtSnapshotView }) {
+export function CapYtHedgePlanPanel({ snapshot, now, ready }: { snapshot: CapYtSnapshotView; now: number; ready: boolean }) {
   const [drafts, setDrafts] = useState(loadDrafts);
 
   useEffect(() => {
@@ -62,7 +62,15 @@ export function CapYtHedgePlanPanel({ snapshot }: { snapshot: CapYtSnapshotView 
     }
   }, [drafts]);
 
-  const capPrice = snapshot.market.capPriceUsd;
+  const input = useMemo(() => capYtHedgePlanInputFromSnapshot(snapshot, now), [snapshot, now]);
+  const capPrice = ready ? input.capPriceUsd : null;
+  const waiting = !ready ? '等待重新获取监控数据'
+    : !snapshot.assetStatus.imported || !snapshot.wallets.length ? '等待导入资产并配置 EVM 钱包'
+    : input.ytTotal === null ? '等待全网规模与本组持仓预测'
+    : capPrice === null ? '等待有效的 CAP 价格'
+    : snapshot.storage.degraded ? '等待本地手动对冲记录恢复'
+    : input.hedgedCap === null ? '等待自动持仓更新，手动记录保留'
+    : null;
   const daysLeft = snapshot.campaign.daysLeft;
   const parsed = useMemo(() => parseHedgePlanDrafts(drafts), [drafts]);
   const tolerance = useMemo(
@@ -70,10 +78,10 @@ export function CapYtHedgePlanPanel({ snapshot }: { snapshot: CapYtSnapshotView 
     [parsed, daysLeft, capPrice],
   );
   const plan = useMemo(
-    () => (parsed.ok && tolerance
-      ? buildCapYtHedgePlan(capYtHedgePlanInputFromSnapshot(snapshot), { pumpMultiple: tolerance.multiple, marginBudgetUsd: parsed.params.marginBudgetUsd })
+    () => (parsed.ok && tolerance && !waiting
+      ? buildCapYtHedgePlan(input, { pumpMultiple: tolerance.multiple, marginBudgetUsd: parsed.params.marginBudgetUsd })
       : null),
-    [parsed, tolerance, snapshot],
+    [parsed, tolerance, waiting, input],
   );
   const grid = useMemo(
     () => (parsed.ok && plan && capPrice !== null
@@ -153,13 +161,14 @@ export function CapYtHedgePlanPanel({ snapshot }: { snapshot: CapYtSnapshotView 
       ) : null}
     </div>
     {!parsed.ok ? <p className="panel-note err">{parsed.error}</p> : null}
-    {tolerance?.ceilingExceeded ? (
+    {plan && tolerance?.ceilingExceeded ? (
       <p className="panel-note err">现价已到或超过价格上限 {fmtPriceUsd(tolerance.ceilingPriceUsd, 4)}，容错倍数退回下限；请上调锚定价或改用相对现价。</p>
     ) : null}
 
     {plan === null || tolerance === null ? (
-      parsed.ok ? <TableEmpty>等待全网规模、本组持仓预测与 $CAP 价格可用后计算建议对冲</TableEmpty> : null
+      parsed.ok || waiting ? <TableEmpty>{waiting ?? '等待完整的奖励和价格数据'}</TableEmpty> : null
     ) : <>
+      {snapshot.assetStatus.positionsStatus === 'unconfigured' ? <p className="panel-note">尚未配置自动持仓来源，当前空单仅计手动登记。</p> : null}
       <dl className="capyt-kv-grid">
         <div>
           <dt>建议空单</dt>

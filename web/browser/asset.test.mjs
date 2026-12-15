@@ -63,7 +63,7 @@ async function ledgerPage(t, breakChunk = false) {
 }
 
 // Two real imports share the same owner, file, millisecond, data kind, P1 and row-6.
-async function reimportPage(t) {
+async function reimportPage(t, clock = false) {
   let store, replace;
   const site = await serve(t, h => {
     const from = join(h.dir, 'workbench.sqlite'), dataDir = join(h.dir, 'asset');
@@ -89,6 +89,7 @@ async function reimportPage(t) {
   });
   const { url, extraHTTPHeaders } = strict.bind(t, site.origin);
   const page = await openPage(t, browser, site, undefined, { extraHTTPHeaders });
+  if (clock) await freeze(page);
   await page.goto(url + '?page=asset');
   await page.getByRole('group', { name: '走势区间' }).waitFor();
   await page.getByRole('button', { name: '刷新资产' }).waitFor();
@@ -330,6 +331,7 @@ test('新状态先到且新账本仍在读取，迟到的旧保存成功不能�
   replace();
   const next = await store.ledger();
   const release = Promise.withResolvers();
+  let extraStateReads = 0;
   await page.route('**/api/asset/ledger', async route => {
     await release.promise;
     await lateReply(route, next);
@@ -338,13 +340,28 @@ test('新状态先到且新账本仍在读取，迟到的旧保存成功不能�
     await hidden(page, true);
     await hidden(page, false);
     await form.waitFor({ state: 'detached' });
+    page.on('request', req => { if (req.url().endsWith('/api/asset/state')) extraStateReads++; });
     await json(save, await old.json());
     await page.getByRole('button', { name: '刷新资产', disabled: false }).waitFor();
     assert.equal(await page.locator('.saved-notice').count(), 0);
   } finally { release.resolve(); }
   await visibleText(page.locator('.page-footer'), /起始持仓 2026-10-01/);
+  assert.equal(extraStateReads, 0, '迟到应答不触发新一轮页面读取');
   await page.getByRole('button', { name: '编辑 出金 出金' }).click();
   assert.equal(await form.getByLabel('数量').inputValue(), '8765');
+});
+
+test('旧同步失败迟于新账本返回，不把旧错误显示在新账本上', async t => {
+  const { page, replace } = await reimportPage(t, true);
+  const held = await nextRequest(page, '**/api/asset/sync');
+  await page.getByRole('button', { name: '刷新资产' }).click();
+  const sync = await held.taken;
+  replace();
+  await page.clock.fastForward(61_000);
+  await visibleText(page.locator('.page-footer'), /起始持仓 2026-10-01/);
+  await json(sync, { message: '甲账本同步错误' }, 503);
+  await page.getByRole('button', { name: '刷新资产', disabled: false }).waitFor();
+  assert.equal(await page.getByText(/甲账本同步错误/).count(), 0);
 });
 
 test('旧标签页的 row-6 草稿保存返回 409，重读或主动刷新切代都关闭编辑', async t => {

@@ -39,7 +39,8 @@ export const ASSET_WRITE_TIMEOUT_MS = 20_000;
 const SYNC_PATH = '/api/asset/sync';
 const SYNC_TIMEOUT_MS = 80_000, CONNECT_TIMEOUT_MS = 60_000;
 // The workbook import sends up to 5 MB and backs the database up before it writes: it gets the connection's limit.
-const writeTimeout = (path: string): number => path.startsWith(CONNECTIONS_PATH) || path.startsWith('/api/asset/aster-accounts/') || path.startsWith('/api/asset/evm-wallets/') || path === IMPORT_PATH ? CONNECT_TIMEOUT_MS : ASSET_WRITE_TIMEOUT_MS;
+const connectionOrImport = (path: string) => path.startsWith(CONNECTIONS_PATH) || path.startsWith('/api/asset/aster-accounts/') || path.startsWith('/api/asset/evm-wallets/') || path === IMPORT_PATH;
+const writeTimeout = (path: string): number => connectionOrImport(path) ? CONNECT_TIMEOUT_MS : ASSET_WRITE_TIMEOUT_MS;
 
 /**
  * One write at a time for the whole page, like the workbench's mutate(): busy blocks the other forms, the error stays in
@@ -212,10 +213,16 @@ function useWriter({ generation, onExpired, onLedger, onWritten }: { generation:
       return;
     }
     running.current = true; setBusy(true); setError(null); setSaved('');
+    const replaced = () => {
+      if (generation && generation === active.current) return false;
+      // Only scope-changing writes drop pending reads in invalidateMutationReads.
+      // Ordinary edits let the replacement ledger's existing read finish.
+      if (!options.preview && connectionOrImport(path)) onWritten(false);
+      return true;
+    };
     try {
       const result = await api<T>(path, { body: { ...body, generation }, timeoutMs: writeTimeout(path) });
-      if (!mounted.current) return;
-      if (!generation || generation !== active.current) { onWritten(false); return; }
+      if (!mounted.current || replaced()) return;
       // A success without a readable body (api.ts answers {}) went through; the ledger is read again instead.
       const committed = isLedgerView(result);
       if (!committed && options.preview) { done(result); return; }
@@ -226,13 +233,13 @@ function useWriter({ generation, onExpired, onLedger, onWritten }: { generation:
     } catch (reason) {
       if (!mounted.current) return;
       if (reason instanceof ApiError && reason.status === 401) { onExpired(); return; }
+      if (replaced()) return;
       if (reason instanceof ApiError && reason.code === 'reimported') {
         // The form will unmount. Keep the refusal visible above the replacement ledger.
         setError({ path: '', text: reason.message });
         onWritten(false);
         return;
       }
-      if (generation !== active.current) return;
       setError({ path, text: reason instanceof Error ? reason.message : '保存失败，输入已保留' });
       // A conflict (another write, a new import) or an unknown outcome: show what the ledger holds now.
       if (!options?.preview && (!(reason instanceof ApiError) || reason.status === 409 || reason.status >= 500)) { onWritten(false); setWrites(count => count + 1); }
@@ -254,7 +261,8 @@ function useWriter({ generation, onExpired, onLedger, onWritten }: { generation:
     try {
       const result = await api<unknown>(SYNC_PATH, { body: {}, timeoutMs: SYNC_TIMEOUT_MS, signal: request.signal });
       if (!mounted.current || request.signal.aborted) return;
-      if (!generation || generation !== active.current) { onWritten(false); return; }
+      if (generation !== active.current) return;
+      if (!generation) { onWritten(false); return; }
       const committed = isLedgerView(result);
       if (committed) onLedger(result);
       setSyncError(''); onWritten(committed); setWrites(count => count + 1);
@@ -262,6 +270,8 @@ function useWriter({ generation, onExpired, onLedger, onWritten }: { generation:
     } catch (reason) {
       if (!mounted.current || request.signal.aborted) return;
       if (reason instanceof ApiError && reason.status === 401) { onExpired(); return; }
+      if (generation !== active.current) return;
+      if (!generation) { onWritten(false); return; }
       if (manual || !(reason instanceof ApiError && reason.status === 409)) setSyncError(reason instanceof Error ? reason.message : '更新失败');
       onWritten(false);
     } finally {

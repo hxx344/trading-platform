@@ -1273,6 +1273,7 @@ test('慢 OI 应答后按原时间选取有效的 CAP 价格，保留同轮新�
   const binance = result.funding.find(row => row.venue === 'Binance');
   assert.equal(binance?.markPriceUsd, null);
   assert.equal(binance?.fundingRatePeriod, 0.0003);
+  assert.equal(binance?.openInterestUsd, null, '缺少本所报价不能使用 Bybit 的价格');
   clock = at;
   const expired = await clients.fetchCapPriceAndFunding([first]);
   assert.equal(expired.capPriceUsd, null);
@@ -1292,6 +1293,7 @@ test('慢 OI 返回后同所可回退到新鲜盘口、最新成交或已读到�
       fetchImpl: (async (input: string | URL) => {
         const url = String(input);
         if (url.includes('openInterest') || url.includes('tickers')) clock = at + 5000;
+        if (url.includes('binance.com/fapi/v1/openInterest')) return Response.json({ symbol: 'CAPUSDT', openInterest: '1000' });
         if (quote.exchange === 'gate' && url.includes('tickers')) return Response.json([{ mark_price: '0.12', funding_rate: '0.0004' }]);
         return Response.json({});
       }) as typeof fetch,
@@ -1300,8 +1302,10 @@ test('慢 OI 返回后同所可回退到新鲜盘口、最新成交或已读到�
   const book = await load({ ...platform, bid: 0.108, ask: 0.112, bidAskAt: at });
   assert.equal(book.capPriceUsd, 0.11);
   assert.equal(book.capPriceAt, at);
+  assert.equal(book.funding[0]?.openInterestUsd, 110);
   const last = await load({ ...platform, last: 0.115, lastAt: at });
   assert.equal(last.capPriceUsd, 0.115);
+  assert.equal(last.funding[0]?.openInterestUsd, 115);
   const gate = { ...platform, exchange: 'gate', symbol: 'CAP_USDT' };
   const price = await load({ ...gate, fundingRate: null });
   assert.equal(price.capPriceUsd, 0.12);
@@ -1309,6 +1313,53 @@ test('慢 OI 返回后同所可回退到新鲜盘口、最新成交或已读到�
   const rate = await load({ ...gate, mark: null, fundingAt: at - 298_000 });
   assert.equal(rate.funding[0]?.fundingRatePeriod, 0.0004);
   assert.equal(rate.funding[0]?.fundingAt, at);
+});
+
+test('CAP 单边 OI 使用同合约最后选定的报价，保留直接美元值、零值和公开回退口径', async () => {
+  const at = CAP_YT_CAMPAIGN.startMs;
+  let clock = at, single: string | undefined;
+  const clients = createCapYtClients({
+    now: () => clock,
+    fetchImpl: (async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('binance.com/fapi/v1/openInterest')) {
+        clock = at + 5000;
+        return Response.json({ symbol: 'CAPUSDT', openInterest: '1000' });
+      }
+      if (url.includes('okx.com/')) return Response.json({ code: '0', data: [{ instId: 'CAP-USDT-SWAP', oiCcy: '30', oiUsd: '600000' }] });
+      if (url.includes('bybit.com/')) return Response.json({ retCode: 0, result: { list: [{
+        symbol: 'CAPUSDT', openInterest: '2000', singleOpenInterestValue: single,
+      }] } });
+      if (url.includes('gateio.ws') && url.includes('tickers')) return Response.json([{ mark_price: '0.2', total_size: '100', funding_rate: '0.0004' }]);
+      if (url.includes('contracts')) return Response.json({ quanto_multiplier: '10' });
+      if (url.includes('orderBookDetails')) return Response.json({ order_book_details: [{ symbol: 'CAP', market_type: 'perp', mark_price: '0.2', open_interest: '1000' }] });
+      return Response.json({});
+    }) as typeof fetch,
+  });
+  const quote = {
+    base: 'CAP', symbol: 'CAPUSDT', mark: 0.10, markAt: at - 178_000,
+    bid: 0.108, ask: 0.112, bidAskAt: at, last: null, fundingAt: at, fundingRate: 0.0003, fundingIntervalHours: 4, receivedAt: at,
+  };
+  const response = await clients.fetchCapPriceAndFunding([
+    { ...quote, exchange: 'binance' }, { ...quote, exchange: 'bybit' },
+    { ...quote, exchange: 'okx', symbol: 'CAP-USDT-SWAP', bid: null, ask: null },
+    { ...quote, exchange: 'gate', symbol: 'CAP_USDT', fundingRate: null },
+    { ...quote, exchange: 'lighter', symbol: 'CAP', fundingRate: null },
+  ]);
+  const rows = new Map(response.funding.map(v => [v.venue, v]));
+  for (const name of ['Binance', 'Gate', 'Lighter', 'Bybit']) {
+    assert.equal(rows.get(name)?.markPriceUsd, 0.11, name);
+    assert.equal(rows.get(name)?.openInterestUsd, 110, name);
+  }
+  assert.equal(rows.get('OKX')?.markPriceUsd, null);
+  assert.equal(rows.get('OKX')?.openInterestUsd, 600_000);
+  single = '0';
+  const other = await clients.fetchCapPriceAndFunding([
+    { ...quote, exchange: 'gate', symbol: 'CAP_USDC', fundingRate: null },
+    { ...quote, exchange: 'bybit' },
+  ]);
+  assert.equal(other.funding.find(v => v.venue === 'Gate')?.openInterestUsd, null);
+  assert.equal(other.funding.find(v => v.venue === 'Bybit')?.openInterestUsd, 0);
 });
 
 test('CAP 价格和资金费按各自字段时间回退，行情接收与另一字段更新不能续期', async () => {

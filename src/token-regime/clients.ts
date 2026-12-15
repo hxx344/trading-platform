@@ -15,7 +15,7 @@ import {
   type Multicall3Call,
 } from '../apyx/abi.ts';
 import { createKeepAlivePool, type EthFetchImpl, type KeepAliveHttpPool } from '../eth/http-pool.ts';
-import { discoverMarkets } from '../vendor/perpetual-exchanges.mjs';
+import { discoverLinearContracts } from '../vendor/perpetual-contracts.mjs';
 import { readJsonResponse } from '../vendor/response.mjs';
 import { isFreshPerpTime, normalizeFunding } from './perp.ts';
 import { logScanPlan } from './onchain.ts';
@@ -379,7 +379,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
 
   // 每轮现查，绝不在规格失败时沿用上一轮乘数或周期。目录适配器已检查合约类型、状态及分页。
   async function contractSpecs(venue: 'gate' | 'bybit', signal?: AbortSignal) {
-    const markets = await discoverMarkets(venue, {
+    const markets = await discoverLinearContracts(venue, {
       fetchImpl: (url, init) => {
         init.signal?.throwIfAborted();
         return rawFetch(url, init);

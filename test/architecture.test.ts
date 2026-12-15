@@ -223,6 +223,16 @@ function runtimeEdges(from: string, to: string): string[] {
   return edges;
 }
 
+test('币种阶段读取合约规格时不加载专属行情组件，保持执行器可独立升级', () => {
+  const entry = 'src/token-regime/clients.ts';
+  assert.ok(runtime.has(entry));
+  const files = new Set([entry]);
+  for (const file of files) for (const dependency of runtime.get(file) ?? []) files.add(dependency);
+  for (const reader of ['src/monitor/perpetual-feed.ts', 'src/vendor/perpetual-exchanges.mjs', 'src/vendor/perpetual-price-reader.mjs']) {
+    assert.ok(!files.has(reader), entry + ' -> ' + reader);
+  }
+});
+
 test('跨模块引用：资产账本查询、链上套利的资产端接口、期权行情回退和 ASTER 不依赖服务层', () => {
   const reachable = (entry: string) => {
     const seen = new Set([entry]);

@@ -1,9 +1,9 @@
 // Types for perpetual-exchanges.mjs, gathered from its signatures and the subscription specs it returns.
 import type { PerpetualMarket, PerpetualUpdate } from './perpetual-stream.mjs';
+import type { PerpetualRequestOptions } from './perpetual-contracts.mjs';
 
 export { EXCHANGES, type PerpetualVenue } from './perpetual-venues.mjs';
-type Fetcher = (url: string, init: RequestInit) => Promise<Response>;
-export interface PerpetualRequestOptions { fetchImpl?: Fetcher; signal?: AbortSignal; now?: number }
+export type { PerpetualRequestOptions };
 /** One WebSocket connection's plan (exchanges.mjs createSubscriptions). */
 export interface PerpetualSpec {
   url: string; markets: PerpetualMarket[]; subscribe?: unknown[]; context?: Record<string, unknown>; headers?: Record<string, string>;

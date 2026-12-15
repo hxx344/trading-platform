@@ -77,7 +77,6 @@ const LIVE_ACCRUAL_MAX_MS = 120_000;
 /** 按当前日增速率逐秒外推的 $CAP 数量（以浏览器收到快照的本地时刻为基准，避开服务器与浏览器时钟偏差）。 */
 function LiveCapQty({ value, perDay, receivedAt, digits }: { value: number | null; perDay: number | null | undefined; receivedAt: number; digits: number }) {
   const now = useCoarseNow(1_000);
-  const [receiver] = useState(() => createCapYtSnapshotReceiver());
   if (value === null) return <>{fmtCapQty(null, digits)}</>;
   const elapsed = Math.min(LIVE_ACCRUAL_MAX_MS, Math.max(0, now - receivedAt));
   const extra = typeof perDay === 'number' && perDay > 0 ? (perDay * elapsed) / 86_400_000 : 0;
@@ -115,6 +114,8 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
 
   const now = useCoarseNow(1_000);
 
+  // 每个页面实例的轮询、手动刷新和保存应答共用同一个快照接收器。
+  const [receiver] = useState(() => createCapYtSnapshotReceiver());
   const snapRes = useLiveResource<CapYtSnapshotView>(CAP_YT_SNAPSHOT_PATH, {
     intervalMs: CAP_YT_POLL_MS,
     timeoutMs: CAP_YT_READ_TIMEOUT_MS,

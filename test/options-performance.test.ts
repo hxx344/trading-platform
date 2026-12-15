@@ -252,6 +252,31 @@ test('收益：同毫秒分批平仓行带不同 orderId 或数量时不误去�
 
 const LOW_PUT = 'BTC-6SEP26-90000-P-USDT';
 const NEXT_PUT = 'BTC-13SEP26-95000-P-USDT';
+
+test('收益：跨期前腿金额缺失仍按核实数量退役，后腿平完不再占用持仓', () => {
+  const row = { symbol: SYMBOL, side: 'Sell', qty: '1', openTime: String(NOW), closeTime: String(NOW + 5 * DAY + 8 * HOUR) };
+  const groups = { a: group({ strategyStatus: 'open', closureEvidence: { [`${SYMBOL}|Sell`]: [row] } }) };
+  const fills = [fill('near', 'Sell', 1, 100, 1, 0), fill('far', 'Buy', 1, 200, 1, 0, 'a', null, NEXT_PUT)];
+  const open = report(groups, fills);
+  assert.equal(open.groups[0]!.status, 'pending');
+  assert.equal(open.groups[0]!.remainingQty, 1);
+  assert.equal(open.holdings[0]!.expiryPnl, null);
+  const flat = report(groups, [...fills, fill('end', 'Sell', 1, 250, 1, 6, 'close', 'a', NEXT_PUT)]);
+  assert.equal(flat.groups[0]!.remainingQty, 0);
+  assert.deepEqual(flat.holdings, []);
+  row.qty = '0.5';
+  assert.equal(report(groups, fills).groups[0]!.remainingQty, 2);
+});
+
+test('收益：已结清组合缺逐笔时不再占用同向新组估值，仍持有的两组继续拒绝分摊', () => {
+  const fills = [fill('old', 'Buy', 1, 100, 1, 0), fill('new', 'Buy', 1, 110, 1, 1, 'b')];
+  const positions = [position('1', 130)];
+  const retired = report({ a: group({ strategyStatus: 'closed' }), b: group() }, fills, {}, { positions });
+  assert.equal(byId(retired).b!.markToMarketPnl, 19);
+  const shared = report({ a: group(), b: group() }, fills, {}, { positions });
+  assert.deepEqual(shared.groups.map(row => row.markToMarketPnl), [null, null]);
+});
+
 const mark = (symbol: string, side: 'Buy' | 'Sell', size: string, markPrice: number): Position => ({ symbol, side, size, avgPrice: 0, markPrice, unrealisedPnl: 0 });
 
 test('收益：持仓组合给出当前浮动盈亏与到期最高盈利、最大亏损', () => {

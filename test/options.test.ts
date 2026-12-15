@@ -130,6 +130,31 @@ test('组合执行按最近 30 个任务带齐所有委托，跨 60 委托和 10
   assert.ok(!('amounts' in engine.state().tasks['history-1']!), '汇总不写入任务');
 });
 
+test('组合执行的单笔或累计手续费超出十进制范围时，仅对应任务金额待核对', async t => {
+  const s = setup();
+  t.after(() => s.dispose());
+  const { started } = await open(s);
+  await finished(s, started.taskId);
+  const plan = await s.engine.createPlan({ operation: 'close' });
+  const closing = await s.engine.startTask({ planId: plan.planId, requestId: 'req-close-overflow', confirmLive: true });
+  await finished(s, closing.taskId);
+  const state = structuredClone(s.engine.state());
+  const link = state.tasks[started.taskId]!.links[0]!;
+  state.journal[link]!.terminal = false;
+  s.store.save(state);
+  const opening = s.store.executions().filter(fill => fill.taskId === started.taskId);
+  assert.equal(opening.length, 4);
+  // 1e61 fails conversion for one fill. Four individually valid fees of 5e59 overflow only on output.
+  for (const execFee of [1e61, 5e59]) {
+    s.store.saveExecutions(opening.map(fill => ({ ...fill, execFee })));
+    const view = s.make(s.store).stateView();
+    assert.equal(view.tasks.find(task => task.id === started.taskId)?.amounts, null);
+    assert.equal(view.tasks.find(task => task.id === closing.taskId)?.amounts?.fee, 2);
+    assert.ok(view.orders.some(order => order.link === link && !order.terminal));
+    assert.equal(view.reconciliation.pendingOrders, 1);
+  }
+});
+
 test('期权账户、定时开仓诊断和行情快照经令牌读取，Bybit 客户端计数保持不变', async t => {
   const s = setup(), host = 'fixture.bybit.example.invalid';
   t.after(() => s.dispose());

@@ -10,6 +10,7 @@ import {
   aiCloseTargetLabel,
   aiDraftDirty,
   aiPayoffPreview,
+  aiPlanAccess,
   aiPlanBody,
   aiSettingsToDraft,
   formatAiExpiryRemaining,
@@ -103,13 +104,17 @@ test('导航与期权页共享提示：受理、离线和后台恢复均丢弃�
     now: () => now, online: () => online, hidden: () => hidden, listen: fn => { wake = fn; return () => {}; },
     setTimer: () => undefined, clearTimer: () => {},
   });
+  type LocalNotice = OptionsAiNotice & { requestedAt: number };
   const replies: ((data: OptionsAiNotice) => void)[] = [];
   const source = {
     intervalMs: OPTIONS_AI_NOTICE_MS, clearOnError: clearNoticeOnError,
-    read: () => new Promise<OptionsAiNotice>(resolve => replies.push(resolve)),
+    read: () => new Promise<LocalNotice>(resolve => {
+      const requestedAt = now;
+      replies.push(data => resolve({ ...data, requestedAt }));
+    }),
   };
   const path = OPTIONS_AI_NOTICE_PATH;
-  const views: ResourceSnapshot<OptionsAiNotice>[] = [];
+  const views: ResourceSnapshot<LocalNotice>[] = [];
   const subscriptions = [0, 1].map(index => store.subscribe(path, source, view => { views[index] = view; }));
   const visible = (id: string | null) => assert.deepEqual(views.map(view => currentOptionsAiNotice(view, now)?.pending?.id ?? null), [id, id]);
   const pending = { id: 'initial', action: 'open' as const, strategyLabel: '买 Call', title: '开仓', createdAt: 12, now: 100, expiresAt: 600 };
@@ -126,7 +131,13 @@ test('导航与期权页共享提示：受理、离线和后台恢复均丢弃�
   visible('next');
   now += 500;
   visible(null);
-  store.commit(path, { pending });
+  const late = store.refresh(path);
+  now += 2_000;
+  replies.shift()!({ pending });
+  await late;
+  assert.equal(views[0]!.status, 'ready');
+  visible(null);
+  store.commit(path, { pending, requestedAt: now });
   visible('initial');
   const inFlight = store.refresh(path);
   online = false;
@@ -155,6 +166,19 @@ test('导航与期权页共享提示：受理、离线和后台恢复均丢弃�
   await Promise.resolve();
   visible(null);
   for (const leave of subscriptions) leave();
+});
+
+test('AI 预览占用账户期间保留发起提案，拒绝并发带入，到期、陈旧或已受理均作废', () => {
+  const proposal = { id: 'p1', status: 'active' as const, expiresAt: 600 };
+  const data = { available: true, requestedAt: 10_000, now: 100, latest: { proposal, live: { executable: true } } };
+  assert.equal(aiPlanAccess(data, false, 10_010).canStart, true);
+  data.latest.live.executable = false;
+  assert.deepEqual(aiPlanAccess(data, false, 10_499), { activeId: 'p1', canStart: false, serverNow: 599 });
+  assert.equal(aiPlanAccess(data, true, 10_499).activeId, null);
+  assert.equal(aiPlanAccess(data, false, 10_500).activeId, null);
+  data.latest.live.executable = true;
+  assert.equal(aiPlanAccess(data, false, 12_000).canStart, false, '请求返回时已经过期');
+  assert.equal(aiPlanAccess({ ...data, latest: { ...data.latest, proposal: { ...proposal, status: 'executed' } } }, false, 10_200).activeId, null);
 });
 
 test('aiPlanBody 与到期盈亏图判定：仅传 proposalId，跨期不画单一到期图', () => {

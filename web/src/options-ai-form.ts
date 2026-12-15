@@ -21,6 +21,18 @@ export const OPTIONS_AI_CANCEL_PATH = '/api/options/ai/cancel';
 export const OPTIONS_AI_SETTINGS_PATH = '/api/options/ai/settings';
 export const optionsAiIgnorePath = (proposalId: string): string => `/api/options/ai/proposals/${encodeURIComponent(proposalId)}/ignore`;
 
+/** A preview itself can make the engine busy. Only a new preview requires live admission. */
+export function aiPlanAccess(data: {
+  available: boolean; requestedAt: number; now: number;
+  latest: { proposal: Pick<AiProposalRecord, 'id' | 'status' | 'expiresAt'>; live: { executable: boolean } } | null;
+} | null, stale: boolean, now: number) {
+  const serverNow = data ? data.now + Math.max(0, now - data.requestedAt) : 0;
+  const proposal = data?.latest?.proposal;
+  const activeId = !stale && data?.available && now >= data.requestedAt && proposal?.status === 'active' && serverNow < proposal.expiresAt
+    ? proposal.id : null;
+  return { serverNow, activeId, canStart: activeId !== null && !!data?.latest?.live.executable };
+}
+
 export const AI_EFFORT_OPTIONS: readonly { value: '' | AiEffort; label: string }[] = [
   { value: '', label: '默认' },
   { value: 'low', label: 'low' },

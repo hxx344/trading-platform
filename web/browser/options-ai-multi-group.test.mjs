@@ -236,13 +236,14 @@ describe('options AI multi-group UI', { concurrency: 2 }, () => {
     const path = '/api/options/ai/notice';
     await page.goto(site.origin + '/#/options/ai');
     await expectNotice(page, true);
+    const opening = kind === 'open';
+    const bring = page.getByRole('button', { name: opening ? '带入确认框新增开仓' : `带入确认框平仓 #${group1Id}` });
+    await bring.waitFor();
     const held = await nextRequest(page, '**' + path);
     await page.clock.fastForward(30_100);
     const route = await held.taken;
     const old = await (await route.fetch()).json();
     assert.ok(old.pending);
-    const opening = kind === 'open';
-    const bring = page.getByRole('button', { name: opening ? '带入确认框新增开仓' : `带入确认框平仓 #${group1Id}` });
     await bring.click();
     const dialog = page.getByRole('dialog', { name: opening ? '核对开仓方案' : '核对平仓方案' });
     await dialog.getByRole('checkbox', { name: /我确认/ }).check();
@@ -255,6 +256,54 @@ describe('options AI multi-group UI', { concurrency: 2 }, () => {
     await lateReply(route, old);
     await page.clock.fastForward(100);
     await expectNotice(page, stillPending);
+  });
+
+  test('生成方案期间轮询读到同一提案账户正忙，不取消正在生成的预览', async t => {
+    const { site, at } = await setupMultiGroupSite(t, 'open');
+    const page = await openPage(t, browser, site, viewport);
+    await freeze(page, new Date(at).toISOString());
+    await page.goto(site.origin + '/#/options/ai');
+    const delayedPlan = await nextRequest(page, '**/api/options/plans');
+    await page.getByRole('button', { name: '带入确认框新增开仓' }).click();
+    const route = await delayedPlan.taken;
+    const plan = await (await route.fetch()).json();
+    await page.route('**/api/options/ai', async poll => {
+      const view = await (await poll.fetch()).json();
+      view.account.busy = true;
+      view.latest.live.executable = false;
+      view.latest.live.blockers = ['正在生成计划'];
+      await json(poll, view);
+    }, { times: 1 });
+    await page.clock.fastForward(10_100);
+    await visibleText(page.locator('.ai-banner'), /正在生成计划/);
+    await json(route, plan);
+    await page.getByRole('dialog', { name: '核对开仓方案' }).waitFor();
+  });
+
+  test('#226 提案和提醒在请求途中到期，晚到的有效快照不能恢复带入', async t => {
+    const { site, at, advance } = await setupMultiGroupSite(t, 'open');
+    const page = await openPage(t, browser, site, viewport);
+    await freeze(page, new Date(at).toISOString());
+    await page.clock.pauseAt(new Date(at + 60_000));
+    await page.goto(site.origin + '/#/options/ai');
+    const bring = page.getByRole('button', { name: '带入确认框新增开仓' });
+    await bring.waitFor();
+    await expectNotice(page, true);
+    const ai = await nextRequest(page, '**/api/options/ai');
+    const reminder = await nextRequest(page, '**/api/options/ai/notice');
+    await page.locator('.options-desk .ph-actions').getByRole('button', { name: '立即刷新' }).click();
+    const [planRoute, noticeRoute] = await Promise.all([ai.taken, reminder.taken]);
+    const view = await (await planRoute.fetch()).json();
+    const notice = await (await noticeRoute.fetch()).json();
+    view.latest.proposal.expiresAt = view.now + 500;
+    notice.pending.expiresAt = notice.pending.now + 500;
+    advance(86_401_000);
+    await page.clock.fastForward(2_000);
+    await json(noticeRoute, notice);
+    await json(planRoute, view);
+    await visibleText(page.locator('.ai-verdict-row'), /已过期/);
+    assert.ok(await bring.isDisabled());
+    await expectNotice(page, false);
   });
 
   test('#226 离线和后台暂停不沿用提醒，旧 AI 读取遇 503 不可带入，页头刷新当前页签', async t => {
@@ -291,6 +340,7 @@ describe('options AI multi-group UI', { concurrency: 2 }, () => {
     await visibleText(page.locator('.ai-toolbar-panel'), /网络离线/);
     advance(86_401_000);
     await page.clock.fastForward(86_401_000);
+    await visibleText(page.locator('.ai-verdict-row'), /已过期/);
     await expectNotice(page, false);
     assert.ok(await bring.isDisabled());
     const resumed = await nextRequest(page, '**/api/options/ai/notice');

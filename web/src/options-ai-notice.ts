@@ -8,11 +8,11 @@ export const OPTIONS_AI_NOTICE_MS = 30_000;
 /** A reminder that cannot be re-read is not shown: the last answer may be about a proposal that has since expired. */
 export const clearNoticeOnError = (): boolean => true;
 /** A paused or interrupted read needs a new server answer, including while the retry is loading. */
-export function currentOptionsAiNotice(resource: ResourceSnapshot<OptionsAiNotice>, now: number): OptionsAiNotice | null {
-  const pending = resource.data?.pending;
-  if (resource.status !== 'ready' || resource.receivedAt === null || !pending) return null;
-  const elapsed = now - resource.receivedAt;
-  return elapsed >= 0 && elapsed < pending.expiresAt - pending.now ? resource.data : null;
+export function currentOptionsAiNotice(resource: ResourceSnapshot<OptionsAiNotice & { requestedAt: number }>, now: number): OptionsAiNotice | null {
+  const { data } = resource;
+  if (resource.status !== 'ready' || resource.receivedAt === null || !data?.pending) return null;
+  const elapsed = now - data.requestedAt;
+  return elapsed >= 0 && elapsed < data.pending.expiresAt - data.pending.now ? data : null;
 }
 /** The reminder beside the 期权 entry, or null when no proposal differs from the holdings. */
 export const optionsAiNoticeText = (notice: { pending: { action: 'open' | 'close'; strategyLabel: string } | null } | null | undefined): string | null =>

@@ -22,6 +22,7 @@ import {
   aiCloseTargetLabel,
   aiDraftDirty,
   aiPayoffPreview,
+  aiPlanAccess,
   aiPlanBody,
   aiSettingsToDraft,
   formatAiExpiryRemaining,
@@ -36,12 +37,12 @@ import {
 } from './options-ai-form.ts';
 import type { AiSettings, AiTrackedGroupSummary, CustomComboEvaluation, OptionsAiView } from './options-ai-types.ts';
 import { useLiveResource } from './use-live-resource.ts';
-import { useAiDeadline } from './options-ai-resource.ts';
+import { optionsAiRead, useAiDeadline } from './options-ai-resource.ts';
 import { readFailure } from './live-resource.ts';
 
 const IDLE_POLL_MS = 10_000;
 const RUNNING_POLL_MS = 2_000;
-const READ_TIMEOUT_MS = 10_000;
+const readAi = optionsAiRead<OptionsAiView>(OPTIONS_AI_PATH);
 const WRITE_TIMEOUT_MS = 30_000;
 
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
@@ -94,20 +95,18 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged, refreshRef, re
   refreshNotice: () => Promise<void>;
 }) {
   const [isRunning, setIsRunning] = useState(false);
-  const resource = useLiveResource<OptionsAiView>(OPTIONS_AI_PATH, {
+  const resource = useLiveResource(OPTIONS_AI_PATH, {
     intervalMs: isRunning ? RUNNING_POLL_MS : IDLE_POLL_MS,
-    timeoutMs: READ_TIMEOUT_MS,
+    read: readAi,
     onExpired,
   });
   useImperativeHandle(refreshRef, () => resource.refresh, [resource.refresh]);
   const data = resource.data;
-  useAiDeadline(resource.receivedAt, data?.now, data?.latest?.proposal.expiresAt);
-  const serverNow = (data?.now ?? 0) + (resource.receivedAt === null ? 0 : Math.max(0, Date.now() - resource.receivedAt));
+  useAiDeadline(data?.requestedAt, data?.now, data?.latest?.proposal.expiresAt);
   const stale = resource.status !== 'ready' || !!resource.error;
   const staleReason = readFailure(resource) ?? (resource.status === 'paused' ? '页面已暂停同步' : '正在重新核对');
   const current = data?.latest;
-  const canUseProposal = !stale && !!data?.available && !!current?.live.executable
-    && current.proposal.status === 'active' && serverNow < current.proposal.expiresAt;
+  const { serverNow, activeId, canStart: canUseProposal } = aiPlanAccess(data, stale, Date.now());
   // The navigation's reminder is read every 30 s on its own; when this tab sees its proposal change (a new analysis,
   // executed, ignored, expired) it re-reads the reminder at once so the dot and the tab mark do not lag behind.
   const latestKey = current ? `${current.proposal.id}:${current.proposal.status}:${serverNow >= current.proposal.expiresAt}` : '';
@@ -128,15 +127,18 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged, refreshRef, re
   const [settingsConflict, setSettingsConflict] = useState(false);
 
   const mountedRef = useRef(true);
-  const planAbortRef = useRef<AbortController | null>(null);
-  // A delayed preview cannot be brought into the confirmation dialog after its source becomes stale.
-  useLayoutEffect(() => () => { planAbortRef.current?.abort(); }, [stale, latestKey, canUseProposal]);
+  const planRef = useRef<{ controller: AbortController; proposalId: string | null } | null>(null);
+  // An independent group close has no proposal to invalidate.
+  useLayoutEffect(() => {
+    const plan = planRef.current;
+    if (plan && (stale || (plan.proposalId !== null && plan.proposalId !== activeId))) plan.controller.abort();
+  }, [stale, activeId]);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      planAbortRef.current?.abort();
-      planAbortRef.current = null;
+      planRef.current?.controller.abort();
+      planRef.current = null;
     };
   }, []);
 
@@ -188,16 +190,17 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged, refreshRef, re
     } finally { if (mountedRef.current) setBusyAction(null); }
   }
 
-  async function preparePlanWithBody(body: Record<string, unknown>) {
-    if (stale) return;
-    planAbortRef.current?.abort();
+  async function preparePlanWithBody(body: Record<string, unknown>, proposalId: string | null = null) {
+    const expired = () => proposalId !== null && aiPlanAccess(data, stale, Date.now()).activeId !== proposalId;
+    if (stale || expired()) return;
+    planRef.current?.controller.abort();
     const controller = new AbortController();
-    planAbortRef.current = controller;
+    planRef.current = { controller, proposalId };
     setBusyAction('plan');
     setNotice(null);
     try {
       const created = await api<Plan>('/api/options/plans', { body, timeoutMs: WRITE_TIMEOUT_MS, signal: controller.signal });
-      if (!mountedRef.current || controller.signal.aborted) return;
+      if (!mountedRef.current || controller.signal.aborted || expired()) return;
       onOpenPlan(created);
     } catch (error) {
       if (!mountedRef.current || controller.signal.aborted) return;
@@ -205,7 +208,7 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged, refreshRef, re
       if (error instanceof ApiError && error.status === 401) onExpired();
       void resource.refresh();
     } finally {
-      if (planAbortRef.current === controller) planAbortRef.current = null;
+      if (planRef.current?.controller === controller) planRef.current = null;
       if (mountedRef.current) setBusyAction(null);
     }
   }
@@ -215,7 +218,7 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged, refreshRef, re
     if (!latest || !canUseProposal) return;
     const body = aiPlanBody(latest, targetGroupId);
     if (!body) return;
-    await preparePlanWithBody(body);
+    await preparePlanWithBody(body, latest.id);
   }
 
   async function prepareCloseGroup(groupId: string) {

@@ -241,11 +241,8 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
     const expiry = expiryFor(item.symbol);
     if (opening && buckets.has(opening) && expiry !== null && item.execTime < expiry) earlyGroups.add(opening);
   }
-  const remainingOwners = new Map<string, Set<string>>(), positionsByLeg = new Map<string, Position[]>(), evidenceOwners = new Map<string, Set<string>>();
-  for (const [id, item] of buckets) for (const lot of item.lots) if (lot.remaining > EPS) {
-    const key = legKey(lot.execution.symbol, lot.execution.side);
-    remainingOwners.set(key, (remainingOwners.get(key) ?? new Set()).add(id));
-  }
+  const remainingOwners = new Map<string, string>(), sharedPositions = new Set<string>();
+  const positionsByLeg = new Map<string, Position[]>(), evidenceOwners = new Map<string, Set<string>>();
   for (const position of positions ?? []) {
     const key = legKey(position.symbol, position.side);
     positionsByLeg.set(key, [...positionsByLeg.get(key) ?? [], position]);
@@ -305,7 +302,7 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
         let net = 0n, openingFee = 0n, closingFee = 0n, delivery = 0n, premium = 0n;
         const opened: number[] = [], closedTimes: number[] = [], currencies = new Set<string>(), seen = new Set<string>();
         let expiryVerified = true, evidenceEarly = false;
-        const validatedKeys: string[] = [];
+        const amounts: { row: Row; qty: bigint; sell: boolean }[] = [];
         for (const [key, qty] of activeTargets) {
           const legRows = evidence[key] ?? [];
           if (!legRows.length) {
@@ -325,24 +322,30 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
             const openedAt = Number(row.openTime), closedAt = Number(row.closeTime);
             if (!Number.isSafeInteger(openedAt) || !Number.isSafeInteger(closedAt) || closedAt < openedAt || (group && openedAt < minOpenedAt) || (priorCloseExec > 0 && openedAt <= priorCloseExec)) throw new Error('Invalid closure times');
             const expiry = expiryFor(symbol);
-            evidenceEarly ||= (expiry !== null && closedAt < expiry) || exact(row.totalCloseFee) !== 0n;
+            evidenceEarly ||= expiry !== null && closedAt < expiry;
             expiryVerified &&= expiry !== null && closedAt >= expiry;
             const rowQty = exact(row.qty);
+            if (rowQty <= 0n) throw new Error('Invalid closure quantity');
             total += rowQty;
-            net += exact(row.totalPnl);
-            openingFee += exact(row.totalOpenFee);
-            closingFee += exact(row.totalCloseFee);
-            delivery += exact(row.deliveryFee);
-            premium += (side === 'Sell' ? 1n : -1n) * mul(exact(row.avgEntryPrice), rowQty);
+            amounts.push({ row, qty: rowQty, sell: side === 'Sell' });
             opened.push(openedAt);
             closedTimes.push(closedAt);
             currencies.add(settlementCurrency(symbol));
           }
           if (abs(total - qty) > EPS) throw new Error('Closure quantity mismatch');
-          validatedKeys.push(key);
+          evidencedKeys.add(key);
         }
-        if (!closedTimes.length) throw new Error('No closure amounts');
-        for (const key of validatedKeys) evidencedKeys.add(key);
+        // A leg's verified retirement survives incomplete monetary fields in older exchange records.
+        if (!amounts.length) throw new Error('No closure amounts');
+        for (const { row, qty, sell } of amounts) {
+          net += exact(row.totalPnl);
+          openingFee += exact(row.totalOpenFee);
+          const fee = exact(row.totalCloseFee);
+          closingFee += fee;
+          evidenceEarly ||= fee !== 0n;
+          delivery += exact(row.deliveryFee);
+          premium += (sell ? 1n : -1n) * mul(exact(row.avgEntryPrice), qty);
+        }
         if (allTargetsEvidenced) {
           Object.assign(item, { realized: net, openFee: openingFee, closeFee: closingFee, premium, opened: Math.min(...opened), closed: Math.max(...closedTimes), currencies, issues: [] });
           closed = true; source = 'exchange_closed_positions'; deliveryFee = delivery;
@@ -414,6 +417,13 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
     if (item.currencies.size !== 1) item.issues.push('结算币种待核对');
     if (pendingCloses.has(id)) item.issues.push('平仓成交仍待确认');
     const issues = [...new Set(item.issues)];
+    // Determine ownership only after confirmed reductions and retirements, including pending groups.
+    if (!closed) for (const [key, qty] of remaining) {
+      if (qty <= EPS) continue;
+      const owner = remainingOwners.get(key);
+      if (owner === undefined) remainingOwners.set(key, id);
+      else { sharedPositions.add(owner); sharedPositions.add(id); }
+    }
     const activeLots = evidencedKeys.size ? lots.filter(lot => !evidencedKeys.has(legKey(lot.execution.symbol, lot.execution.side))) : lots;
     let floating: bigint | null = null;
     if (positions && !closed && activeLots.length && !issues.length) {
@@ -422,7 +432,7 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
         if (qty <= EPS) continue;
         const [symbol, side] = splitLeg(key);
         const matches = (positionsByLeg.get(key) ?? []).filter(position => { try { return abs(exact(position.size) - qty) <= EPS; } catch { return false; } });
-        if (matches.length !== 1 || remainingOwners.get(key)?.size !== 1) { complete = false; break; }
+        if (matches.length !== 1) { complete = false; break; }
         // This combination's own cost, not the account-wide average.
         const mark = exact(matches[0]!.markPrice);
         total += sum(activeLots.filter(lot => lot.execution.symbol === symbol && lot.execution.side === side).map(lot => (side === 'Buy' ? 1n : -1n) * mul(mark - lot.price, lot.remaining)));
@@ -475,6 +485,10 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
   }
   rows.sort((a, b) => (b.openedAt ?? 0) - (a.openedAt ?? 0) || (b.id < a.id ? -1 : b.id > a.id ? 1 : 0));
   for (const row of rows) {
+    if (sharedPositions.has(row.id)) {
+      row.floatingPnl = row.markToMarketPnl = null;
+      marks.delete(row.id);
+    }
     let history: SamplePoint[] = [...samples.get(row.id) ?? []].map(sample => ({ ...sample, pnl: Number(sample.pnl) })) /* stored by amountText, already rounded */.sort((a, b) => a.time - b.time);
     if (row.status === 'closed' && row.closedAt !== null) {
       history = history.filter(sample => sample.time < row.closedAt!);

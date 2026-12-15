@@ -415,10 +415,17 @@ test('多组持仓下的 AI 服务校验：允许不重叠新开仓、拦截同�
     const singleClose = env.service.view().latest!;
     assert.equal(singleClose.proposal.status, 'active');
     assert.equal(singleClose.proposal.output.closeGroupId, 'group11111111');
+    for (let i = 1; i <= 5; i++) {
+      env.aiStore.saveProposal({ ...singleClose.proposal, id: String(i).padStart(16, 'f'), status: 'invalid', createdAt: singleClose.proposal.createdAt + i });
+    }
+    assert.equal(env.service.view().proposals[5]!.id, singleClose.proposal.id);
+    assert.equal(env.service.notice().pending?.id, singleClose.proposal.id);
     // Closing a DIFFERENT group does not mark it executed; closing target group does
     env.service.markCloseExecuted('close-wrong', 'group22222222');
     assert.equal(env.service.view().proposals.find(p => p.id === singleClose.proposal.id)!.status, 'active');
     env.service.markCloseExecuted('close-right', 'group11111111');
+    assert.equal(env.service.notice().pending, null, '第六条有效提案受理后立即撤下提示');
+    env.advance(6);
     assert.equal(env.service.view().proposals.find(p => p.id === singleClose.proposal.id)!.status, 'executed');
 
     // 4) Two tracked groups: close omitting closeGroupId -> invalid; unknown groupId -> invalid
@@ -450,6 +457,7 @@ test('多组持仓下的 AI 服务校验：允许不重叠新开仓、拦截同�
     assert.equal(closeAll.live!.executable, true);
 
     env.service.markCloseExecuted('close-task-1', 'group11111111');
+    assert.equal(env.service.notice().pending?.id, closeAll.proposal.id);
     assert.equal(env.service.view().proposals.find(p => p.id === closeAll.proposal.id)!.status, 'active', '仍有剩余组待平，保持 active');
 
     // Remove group1 after fill, then close group2 -> now executed

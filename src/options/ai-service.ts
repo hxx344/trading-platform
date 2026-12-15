@@ -703,8 +703,8 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
   /** Marks an active close proposal as executed when the user confirms a manual close task for its target group(s). */
   function markCloseExecuted(taskId: string, openingGroup?: string | null): void {
     if (!store.available) return;
-    const active = store.listProposals(5).find(item => item.status === 'active' && item.output.action === 'close');
-    if (!active) return;
+    const active = store.latestActiveProposal(PROPOSAL_WINDOW);
+    if (active?.output.action !== 'close') return;
     const groups = engine.trackedGroupsView();
     const target = active.output.closeGroupId ?? (groups.length === 1 ? groups[0]!.groupId : null);
     if (target === 'all') {

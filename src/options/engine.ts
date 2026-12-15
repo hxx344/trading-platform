@@ -7,7 +7,7 @@ import { VenueError } from '../connector.ts';
 import { ContractError } from '../contracts.ts';
 import { M50_SIGNAL_HOUR_UTC, M50_SIGNAL_MINUTE_UTC, m50SignalDay } from './m50-day.ts';
 export { M50_SIGNAL_HOUR_UTC, M50_SIGNAL_MINUTE_UTC, m50SignalDay } from './m50-day.ts';
-import { add, cmp, decimal, isMultiple, isZero, min as minDecimal, sub } from '../decimal.ts';
+import { add, cmp, decimal, DecimalError, isMultiple, isZero, min as minDecimal, sub } from '../decimal.ts';
 import { describe } from '../live/values.ts';
 import { parseExecution, parsePositions, pmMetrics, readAccountHealth, summarizeGreeks, type AccountHealth, type ExecutionRecord, type PmBaseline, type Position } from './account.ts';
 import type { OptionsClient, Row } from './client.ts';
@@ -2749,7 +2749,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         if (fill.execType !== 'Trade' && fill.execType !== 'BlockTrade') continue;
         const unit = settlementCurrency(fill.symbol);
         if (!matchesJournal(fill, order) || (orderId && fill.orderId && fill.orderId !== orderId)
-          || !(fill.execQty > 0) || !(fill.execPrice >= 0) || !Number.isFinite(fill.execFee)
+          || !Number.isFinite(fill.execQty) || fill.execQty <= 0 || !Number.isFinite(fill.execPrice) || fill.execPrice < 0 || !Number.isFinite(fill.execFee)
           || (fill.feeCurrency !== unit && (fill.feeCurrency || fill.execFee !== 0))) return null;
         orderId ||= fill.orderId;
         currency.add(unit);
@@ -2786,7 +2786,11 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       byTask.get(entry.taskId)?.push({ link, ...entry });
     }
     const tasks = recent.map(task => {
-      const amounts = taskAmounts(task, byTask.get(task.id)!);
+      // A finite exchange value or the sum of valid fills can exceed the decimal range. Keep the journal
+      // and pending-order evidence available even when this task's amounts cannot be represented.
+      let amounts: ReturnType<typeof taskAmounts> = null;
+      try { amounts = taskAmounts(task, byTask.get(task.id)!); }
+      catch (error) { if (!(error instanceof DecimalError)) throw error; }
       if (!task.hedge?.reconciliation) return { ...task, amounts };
       const { reconciliation, ...hedge } = task.hedge;
       return { ...task, hedge, amounts };

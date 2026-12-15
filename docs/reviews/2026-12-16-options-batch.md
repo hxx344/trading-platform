@@ -4,7 +4,7 @@
 
 范围包括 `src/options/{performance,engine,ai-service,ai-store}.ts`，`web/src/App.tsx` 中的期权接线，`Options{Page,Ai,Iv,Performance,Rfq}.tsx`、`options-{form,types,ai-form,ai-notice,ai-resource,ai-types}.ts`，对应的 `test/options*.test.ts`、`web/browser/options-ai-multi-group.test.mjs` 和 [模块说明](../options.md)。
 
-最终增量复审通过。未发现 P0，6 项 P1 均已修复并复核。3 项 P2 中两项已补修，一项共享只读令牌验证缺口登记给主会话。集成验收尚未完成。
+最终增量复审通过。未发现 P0，6 项 P1 均已修复并复核。3 项 P2 中两项在本批次补修，剩余只读令牌问题由主会话在 `19da742b` 和 `29095dbb` 修复，见[集成验收](2026-12-16-platform-integration.md)。
 
 ## 已核实的行为
 

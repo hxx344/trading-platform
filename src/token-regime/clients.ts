@@ -18,6 +18,7 @@ import { createKeepAlivePool, type EthFetchImpl, type KeepAliveHttpPool } from '
 import { discoverMarkets } from '../vendor/perpetual-exchanges.mjs';
 import { readJsonResponse } from '../vendor/response.mjs';
 import { isFreshPerpTime, normalizeFunding } from './perp.ts';
+import { logScanPlan } from './onchain.ts';
 import {
   CHAIN_RPC_URLS,
   chainIdFromDexScreener,
@@ -29,9 +30,7 @@ import {
   sanitizeTokenRegimeError,
   shortHex,
   TOKEN_REGIME_CHAIN_META,
-  TOKEN_REGIME_LOG_CHUNK_BLOCKS,
   TOKEN_REGIME_LOG_COLD_START_LOOKBACK_BLOCKS,
-  TOKEN_REGIME_LOG_MAX_CHUNKS_PER_POLL,
   TOKEN_REGIME_LOG_OVERLAP_BLOCKS,
   type TokenRegimeChainId,
 } from './contracts.ts';
@@ -974,11 +973,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
         if (firstBlock > latestBlock) throw new Error('RPC 链头落后于待扫描起点');
       }
       // 日志密集时读取块头可能耗尽预算，缩小终点，至少能越过普通重叠区间。
-      const maxBlocks = TOKEN_REGIME_LOG_CHUNK_BLOCKS * TOKEN_REGIME_LOG_MAX_CHUNKS_PER_POLL;
-      const minimum = TOKEN_REGIME_LOG_OVERLAP_BLOCKS + 1;
-      const budget = Math.max(minimum, Math.min(params.retryBlocks ?? maxBlocks, maxBlocks));
-      // 最小片成功后先增加片数，再扩大单次请求，以便限制单次跨度的节点也能持续推进。
-      const chunkBlocks = budget <= minimum * TOKEN_REGIME_LOG_MAX_CHUNKS_PER_POLL ? minimum : TOKEN_REGIME_LOG_CHUNK_BLOCKS;
+      const { budget, chunkBlocks } = logScanPlan(params.retryBlocks);
       const lastBlock = Math.min(latestBlock, firstBlock + budget - 1);
       const tip = await readBlock(lastBlock);
       const first = firstBlock === lastBlock ? tip : await readBlock(firstBlock);

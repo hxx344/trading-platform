@@ -5,7 +5,7 @@ import { PERPETUAL_FUNDING_REFRESH_MS, PERPETUAL_FUNDING_STALE_MS, PERPETUAL_FUN
 import { FUNDING_PUBLICATION_GRACE_MS, settlementSchedule, settlementSlot } from './funding-schedule.ts';
 import { confirmedListing, listingChanged, perpetualPriceIdentity as identityOf } from './perpetual-price-history.ts';
 
-const DAY = 86_400_000, CHUNK_MS = 4 * DAY, GAP_RETRY_MS = 3_600_000;
+const DAY = 86_400_000, CHUNK_MS = 4 * DAY, EIGHT_DAY = 8 * DAY, GAP_RETRY_MS = 3_600_000, HOST_STREAK_YIELD = 8;
 const keyOf = quote => `${quote.exchange}:${quote.symbol}`;
 const hostOf = exchange => exchange === 'entropy' ? 'hyperliquid' : exchange;
 const invalid = () => Object.assign(new Error('历史资金费请求必须包含至多 30 个有效的当前合约组合'), { status: 400 });
@@ -23,7 +23,7 @@ function abortable(promise, signal) {
  * incremental refresh and resumable, contiguous backfill independently of tabs. */
 export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = () => null, getQuote, store, clock = Date.now, reader, cacheLimit = 500, maxConcurrent = 3, hostSpacingMs = 350 } = {}) {
   reader ??= createPerpetualFundingReader({ clock, requestSpacingMs: hostSpacingMs });
-  const cache = new Map(), hostUntil = new Map(), busyHosts = new Set(), jobs = new Set();
+  const cache = new Map(), hostUntil = new Map(), busyHosts = new Set(), jobs = new Set(), hostStreaks = new Map();
   let running = false, timer, order = 0, storageError = '', storageRetryAt = 0;
   const snapshotQuotes = () => new Map(getSnapshot().quotes.map(quote => [keyOf(quote), quote]));
   // The catalog owns identity and listing. A live ticker can publish new
@@ -178,9 +178,42 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
     entry.failures = 0; entry.retryAt = 0; entry.dirty = true;
     persist(entry);
   }
+  function bandOf(entry, task) {
+    if (entry.failures > 0) return 5;
+    if (task.priority === 1) return 0; // healthy initial 4d chunk
+    if (task.priority === 0) return 1; // healthy incremental refresh
+    if (task.priority === 2) {
+      const cov = entry.value.coverage;
+      return cov && cov.to - cov.from < EIGHT_DAY ? 2 : 3; // 4d->8d before 8..32d
+    }
+    return 4; // healthy gap repair
+  }
+  function pickHostWinner(host, list) {
+    list.sort((a, b) => a.band - b.band || a.dueAt - b.dueAt || a.entry.lastScheduled - b.entry.lastScheduled);
+    const top = list[0];
+    const streak = hostStreaks.get(host);
+    if (!streak || top.band >= 3) return top;
+    if (streak.b0 >= HOST_STREAK_YIELD && top.band === 0) return list.find(item => item.band >= 1) ?? top;
+    if (streak.fg >= HOST_STREAK_YIELD && top.band <= 1) return list.find(item => item.band >= 2) ?? top;
+    if (streak.mid >= HOST_STREAK_YIELD && top.band <= 2) return list.find(item => item.band >= 3) ?? top;
+    return top;
+  }
+  function noteHostLaunch(host, band) {
+    const streak = hostStreaks.get(host) ?? { b0: 0, fg: 0, mid: 0 };
+    if (band === 0) {
+      streak.b0 += 1; streak.fg += 1; streak.mid += 1;
+    } else if (band === 1) {
+      streak.b0 = 0; streak.fg += 1; streak.mid += 1;
+    } else if (band === 2) {
+      streak.b0 = 0; streak.fg = 0; streak.mid += 1;
+    } else {
+      streak.b0 = 0; streak.fg = 0; streak.mid = 0;
+    }
+    hostStreaks.set(host, streak);
+  }
   async function collect() {
     if (!running) return;
-    const now = clock(), candidates = [];
+    const now = clock(), byHost = new Map();
     const quotes = !getQuote && cache.size ? snapshotQuotes() : null;
     for (const entry of cache.values()) {
       persist(entry);
@@ -190,18 +223,26 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
       const live = getQuote ? getQuote(market.exchange, market.symbol) : quotes?.get(entry.key);
       bindMarket(entry, market, live);
       if (entry.controller || now < entry.retryAt) continue;
-      const task = taskFor(entry, now);
-      if (task) candidates.push({ entry, task, dueAt: Math.max(task.dueAt, entry.retryAt) });
-    }
-    candidates.sort((a, b) => a.dueAt - b.dueAt || a.entry.lastScheduled - b.entry.lastScheduled);
-    const launched = [];
-    for (const { entry, task } of candidates) {
       const host = hostOf(entry.market.exchange);
+      if (busyHosts.has(host) || now < (hostUntil.get(host) ?? 0)) continue;
+      const task = taskFor(entry, now);
+      if (!task) continue;
+      const list = byHost.get(host);
+      const item = { entry, task, host, band: bandOf(entry, task), dueAt: Math.max(task.dueAt, entry.retryAt) };
+      if (list) list.push(item);
+      else byHost.set(host, [item]);
+    }
+    const winners = [];
+    for (const [host, list] of byHost) winners.push(pickHostWinner(host, list));
+    winners.sort((a, b) => a.band - b.band || a.dueAt - b.dueAt || a.entry.lastScheduled - b.entry.lastScheduled);
+    const launched = [];
+    for (const { entry, task, host, band } of winners) {
       if (jobs.size >= maxConcurrent) break;
       if (busyHosts.has(host) || clock() < (hostUntil.get(host) ?? 0)) continue;
       const controller = new AbortController(), identity = entry.identity;
       entry.controller = controller; entry.lastScheduled = ++order;
       if (task.priority !== 0) entry.backfillDueAt = clock();
+      noteHostLaunch(host, band);
       busyHosts.add(host); hostUntil.set(host, clock() + hostSpacingMs);
       let progressed = false;
       const current = () => {
@@ -234,7 +275,7 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
   }
   return {
     start() { if (running) return; running = true; timer = setInterval(() => { void collect(); }, 1000); timer.unref?.(); queueMicrotask(() => { void collect(); }); },
-    async stop() { running = false; clearInterval(timer); for (const entry of cache.values()) entry.controller?.abort(); await Promise.allSettled([...jobs]); storageRetryAt = 0; for (const entry of cache.values()) persist(entry); },
+    async stop() { running = false; clearInterval(timer); hostStreaks.clear(); for (const entry of cache.values()) entry.controller?.abort(); await Promise.allSettled([...jobs]); storageRetryAt = 0; for (const entry of cache.values()) persist(entry); },
     collect,
     read(input) {
       if (!input || !Array.isArray(input.pairs) || input.pairs.length > 30) throw invalid();

@@ -60,13 +60,31 @@ async function startFundingArbSite(t, size) {
           { exchange: 'lighter', symbol: 'CAP', base: 'CAP', quoteCurrency: 'USDC', assetClass: 'crypto', fundingRate: -0.08 / 8760, fundingIntervalHours: 1, nextFundingAt: clock + 1_800_000, fundingAt: clock - 2_000, bid: 0.4118, ask: 0.4120, mark: 0.4119, bidAskAt: clock - 1_000, markAt: clock - 1_000, takerFeeRate: 0.0002, takerFeeAt: clock - 2_000, takerFeeSource: 'lighter-standard' },
           { exchange: 'kraken', symbol: 'PF_BTCUSD', base: 'BTC', quoteCurrency: 'USD', assetClass: 'crypto', fundingRate: 0.00001, fundingIntervalHours: 1, nextFundingAt: clock + 1_800_000, fundingAt: clock - 2_000, bid: 95_000, ask: 95_010, mark: 95_005, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
           { exchange: 'binance', symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.00025, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 2_000, bid: 95_005, ask: 95_008, mark: 95_006, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
+          { exchange: 'bybit', symbol: 'PENDUSDT', base: 'PEND', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.00001, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 2_000, bid: 1.0, ask: 1.0004, mark: 1.0002, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
+          { exchange: 'binance', symbol: 'PENDUSDT', base: 'PEND', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.0004, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 2_000, bid: 1.0, ask: 1.0004, mark: 1.0002, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
+          { exchange: 'bybit', symbol: 'SHORTUSDT', base: 'SHORT', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.00001, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 2_000, bid: 2.0, ask: 2.0008, mark: 2.0004, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
+          { exchange: 'binance', symbol: 'SHORTUSDT', base: 'SHORT', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.0003, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 2_000, bid: 2.0, ask: 2.0008, mark: 2.0004, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
         ],
         async fundingHistory({ pairs }) {
-          // 已结算净年化为 70%（Lighter / Binance）、40%（Bybit / Binance），与本地及实时费差明显不同。
+          // 已结算净年化为 70%（Lighter / Binance）、40%（Bybit / Binance），与本地及实时费差明显不同；
+          // PEND 处于后台回补中，SHORT 为新上线且已完成回补但不足 24h。
           const legs = {};
           const coverage = { from: clock - 8 * 86_400_000, to: clock };
           for (const key of new Set(pairs.flatMap(pair => [pair.longKey, pair.shortKey]))) {
             const [exchange, symbol] = key.split(':');
+            if (symbol === 'PENDUSDT') {
+              legs[key] = { key, exchange, symbol, identity: key, status: 'pending', fetchedAt: null, coverage: null, records: [], error: '', backfillComplete: false };
+              continue;
+            }
+            if (symbol === 'SHORTUSDT') {
+              const shortCov = { from: clock - 8 * 3_600_000, to: clock };
+              legs[key] = {
+                key, exchange, symbol, identity: key, status: 'ready', fetchedAt: clock, coverage: shortCov,
+                records: [{ time: shortCov.from, rate: 0.0001 }, { time: clock, rate: 0.0001 }],
+                error: '', backfillComplete: true,
+              };
+              continue;
+            }
             const hours = exchange === 'lighter' ? 1 : 8;
             const ann = exchange === 'binance' ? 0.60 : exchange === 'lighter' ? -0.10 : 0.20;
             const records = [];
@@ -182,11 +200,20 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     const historicalPayback = await capRow.getByText(/^回本 /).innerText();
     assert.match(historicalPayback, /[\d.]+ 天/);
 
-    // 3) Kraken BTC 组合不得出现原生跨所跳转链接
+    // 3) Kraken BTC 显示“暂不支持结算”且不得生成原生跳转；PEND 显示“回补中”；SHORT 显示“历史不足”
     const btcRow = page.locator('section[aria-label="全市场跨所资金费机会榜"] tbody tr', { hasText: 'BTC' }).first();
     await btcRow.waitFor();
     assert.equal(await btcRow.locator('a[href^="#/native-spread/"]').count(), 0, '含 Kraken 组合不得生成原生套利跳转');
-    assert.match(await btcRow.innerText(), /历史不足[\s\S]*回退实时费差/);
+    assert.match(await btcRow.innerText(), /暂不支持结算[\s\S]*回退实时费差/);
+
+    const pendRow = page.locator('section[aria-label="全市场跨所资金费机会榜"] tbody tr', { hasText: 'PEND' }).first();
+    await pendRow.waitFor();
+    assert.ok(await pendRow.locator('.funding-arb-badge.info', { hasText: '回补中' }).isVisible());
+
+    const shortRow = page.locator('section[aria-label="全市场跨所资金费机会榜"] tbody tr', { hasText: 'SHORT' }).first();
+    await shortRow.waitFor();
+    assert.match(await shortRow.innerText(), /历史不足/);
+    assert.equal(await shortRow.locator('.funding-arb-badge.info', { hasText: '回补中' }).count(), 0);
 
     // 4) 机会榜筛选：搜索 CAP 与重置
     await page.getByLabel('搜索标的代码').fill('CAP');
@@ -241,9 +268,10 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
 
     await assertCleanLayout(page, '桌面总览');
 
-    // 7) 7 天结算齐全，只有不到 24 小时的本地样本。切换回本依据不应改变历史均值。
+    // 7) 7 天结算齐全，只有不到 24 小时的本地样本：7d 稳定度由已结算历史直接给出高稳定，且切换回本依据不改变历史均值。
     await page.getByRole('group', { name: '历史均值与稳定度统计窗口' }).getByRole('button', { name: '7d' }).click();
-    await capRow.getByText('样本不足').waitFor();
+    await capRow.getByText('高稳定').waitFor();
+    await capRow.getByText(/已结算 8h · 21 期/).waitFor();
     await capRow.getByText('按已结算均值').waitFor();
     await page.getByRole('button', { name: '实时费差回本' }).click();
     await capRow.getByText('按实时费差').waitFor();
@@ -260,7 +288,7 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     const kpis = page.locator('.funding-arb-kpi-grid');
     const detailText = await kpis.innerText();
     assert.ok(detailText.includes(livePayback));
-    assert.match(detailText, /历史均值（7d）· 已结算\s*\+70\.0%[\s\S]*本地 15 分钟采样\s*样本不足[\s\S]*按实时费差/);
+    assert.match(detailText, /历史均值（7d）· 已结算\s*\+70\.0%[\s\S]*已结算 8h\s*高稳定[\s\S]*按实时费差/);
     await page.getByRole('button', { name: '历史均值回本' }).click();
     await page.getByRole('button', { name: '历史均值回本', pressed: true }).waitFor();
     await kpis.getByText(/按已结算均值/).waitFor();

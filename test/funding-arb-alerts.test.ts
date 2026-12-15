@@ -29,6 +29,7 @@ import {
   type PairSettledLookup,
   type PairStabilityLookup,
   type WatchlistPairEvalView,
+  type WatchlistPairRecord,
 } from '../src/funding-arb/types.ts';
 import { MAX_ALERT_CARD_BYTES, utf8ByteLength, type FeishuCard } from '../src/service/feishu-card.ts';
 
@@ -618,4 +619,104 @@ test('告警持久化、乐观锁 409、重启不重发与测试卡片 60s 冷�
   feed2Ref = feed2;
   await feed2.sampleOnce();
   assert.equal(notified.length, 1, '重启恢复 alert_state 后不应重复推送同一机会');
+});
+
+test('冷启动已结算稳定度可触发新机会与更优腿告警，且换腿提升严禁混用已结算与本地均值（L230）', () => {
+  const t0 = Date.UTC(2026, 11, 15, 12, 0, 0);
+  const config: FundingArbAlertConfig = {
+    ...DEFAULT_FUNDING_ARB_ALERT_CONFIG,
+    enabled: true,
+    oppEnabled: true,
+    oppMinGrade: 'high',
+    oppMinGapAnnPct: 30,
+    oppMaxPaybackDays: 3,
+    watchBetterLegEnabled: true,
+    watchBetterLegDeltaPct: 20,
+    watchBetterLegMaxPaybackDays: 3,
+  };
+  const settledHigh = (meanDiff: number): FundingArbPairStability => ({
+    ...makeHighStability(meanDiff),
+    source: 'settled',
+    stepHours: 8,
+    samples: 3,
+    spanHours: 24,
+  });
+
+  // 1) 无任何本地 15m 桶，仅靠已结算稳定度触发全市场新机会告警，卡片文案显示“已结算”而非“本地采样”
+  const long = makeLeg('CAP', 'bybit', 0.10);
+  const short = makeLeg('CAP', 'binance', 0.70);
+  const altLong = makeLeg('CAP', 'lighter', -0.20);
+  const lookupSettled: PairSettledLookup = (l, s) => {
+    if (l.venue === 'bybit' && s.venue === 'binance') return { ann: 0.60, asOf: t0, stability: settledHigh(0.60) };
+    if (l.venue === 'lighter' && s.venue === 'binance') return { ann: 0.90, asOf: t0, stability: settledHigh(0.90) };
+    return null;
+  };
+  const oppRow = buildOpportunityRow(long, short, 3, {
+    ...historyOptions,
+    lookupStability: () => null,
+    lookupSettled,
+  });
+  assert.equal(oppRow.stability?.source, 'settled');
+  assert.equal(oppRow.stability?.grade, 'high');
+
+  const watchRecord: WatchlistPairRecord = {
+    id: 'w-cold',
+    assetKey: 'crypto:CAP',
+    symbol: 'CAP',
+    category: 'crypto',
+    longVenue: 'bybit',
+    shortVenue: 'binance',
+    note: '',
+    alertEnabled: true,
+    minGapAnnPct: 20,
+    openSpreadTargetBps: null,
+    closeSpreadTargetBps: null,
+    createdAt: t0 - 3_600_000,
+    updatedAt: t0 - 3_600_000,
+  };
+  const out = evaluateFundingArbAlerts({
+    now: t0,
+    config,
+    snapshot: makeSnapshot(t0, new Map([['crypto:CAP', [long, short, altLong]]])),
+    allPairs: [oppRow],
+    watchlistEvals: [{ record: watchRecord, status: 'ok', statusNote: null, opportunity: oppRow, betterLeg: null }],
+    states: new Map(),
+    lookupStability: () => null,
+    lookupSettled,
+  });
+
+  const oppAction = out.actions.find(a => a.kind === 'new_stable_opportunity');
+  assert.ok(oppAction, '冷启动已结算高稳定机会应触发告警');
+  assert.match(oppAction.text, /已结算高稳/);
+  assert.doesNotMatch(oppAction.text, /本地采样/);
+  assert.match(JSON.stringify(oppAction.card), /已结算稳定度/);
+  assertPurePlainTextCard(oppAction.card);
+
+  const betterAction = out.actions.find(a => a.kind === 'watch_better_leg');
+  assert.ok(betterAction, '冷启动目标腿已结算高稳定应触发更优腿告警');
+  assert.match(betterAction.text, /已结算稳定度 高稳/);
+  assert.doesNotMatch(betterAction.text, /本地采样稳定度/);
+  assertPurePlainTextCard(betterAction.card);
+
+  // 2) L230 严格同源守卫：原组合仅有本地采样均值（无结算），替代组合仅有已结算稳定度（无本地采样）
+  //    严禁拼凑成 hist 提升，必须退回实时口径比较，且保留目标腿已结算稳定度等级。
+  const curLocalOnly = makeLeg('SOL', 'variational', 0.10);
+  const curShort = makeLeg('SOL', 'binance', 0.40); // 实时净年化 +30%
+  const targetLong = makeLeg('SOL', 'bybit', -0.05); // 替代实时净年化 +45%（实时提升 +15%）
+  const rec = evaluateBetterLegRecommendation(curLocalOnly, curShort, [curLocalOnly, curShort, targetLong], {
+    window: '24h',
+    execMode: 'taker',
+    varTier: '1k',
+    paybackBasis: 'hist',
+    lookupStability: (_ak, lv, sv) => (lv === 'variational' && sv === 'binance' ? makeHighStability(0.20) : null),
+    lookupSettled: (l, s) => (l.venue === 'bybit' && s.venue === 'binance'
+      ? { ann: 0.80, asOf: t0, stability: settledHigh(0.80) }
+      : null),
+    minLiftAnn: 0.05,
+  });
+  assert.ok(rec);
+  assert.equal(rec.liftBasis, 'current', '不得用目标腿已结算均值减原组合本地采样均值');
+  assert.equal(rec.liftAnn, 0.15);
+  assert.equal(rec.targetGrade, 'high');
+  assert.equal(rec.targetStabilitySource, 'settled');
 });

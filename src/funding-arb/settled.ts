@@ -9,16 +9,25 @@ import { listingChanged } from '../vendor/perpetual-price-history.ts';
 import { settlementSchedule, settlementSlot } from '../vendor/funding-schedule.ts';
 import type { FundingArbPerpetualReader } from './feed.ts';
 import {
-  FUNDING_ARB_WINDOW_RULES, VENUE_META_MAP, round6,
-  type FundingArbHours, type FundingArbMarketSnapshot, type FundingArbSettledLegView,
-  type FundingArbSettledSummaryView, type FundingArbVenueLeg, type PairSettledLookup,
+  FUNDING_ARB_WINDOW_RULES, VENUE_META_MAP, VENUE_ORDER_MAP, computePairStabilityFromArrays,
+  round2, round6, windowForHours,
+  type FundingArbHours, type FundingArbMarketSnapshot, type FundingArbPairStability,
+  type FundingArbSettledLegView, type FundingArbSettledStatus, type FundingArbSettledSummaryView,
+  type FundingArbVenueLeg, type FundingArbWindow, type PairSettledLookup, type PairSettledStatusLookup,
 } from './types.ts';
 
+const HOUR = 3_600_000;
 const DAY = 86_400_000;
 export const SETTLED_POLL_MS = 5_000;
 const BATCH_SIZE = 30;
-const ACTIVE_BATCHES = 3;
+const MAX_TRACKED_LEGS = 300;
+const MAX_BG_ACTIVE = 30;
+const VISIBLE_TTL_MS = 5 * 60_000;
+const MIN_WAKE_GAP_MS = 1_000;
+const SETTLED_STABILITY_MIN_SAMPLES = 3;
+const SNAP_TOLERANCE_MS = 5 * 60_000;
 const keyOf = (leg: FundingArbVenueLeg) => `${leg.venue}:${leg.contractSymbol}`;
+const legTag = (assetKey: string, venue: string) => `${assetKey}\0${venue}`;
 const supported = (leg: FundingArbVenueLeg) => Boolean(VENUE_META_MAP.get(leg.venue)?.settledSupported);
 
 interface Entry {
@@ -27,6 +36,7 @@ interface Entry {
   data?: PerpetualFundingLeg;
   serial: number;
   directUntil?: number;
+  batchError?: boolean;
 }
 interface Job {
   a: Entry;
@@ -34,7 +44,9 @@ interface Job {
   checked: number;
   due: number;
   pendingSince?: number;
+  lastSpan?: number;
   isolate?: boolean;
+  score: number;
 }
 
 function matches(leg: FundingArbVenueLeg, data: PerpetualFundingLeg): boolean {
@@ -69,6 +81,136 @@ function missingTail(data: PerpetualFundingLeg, end: number): boolean {
 
 function isFresh(data: PerpetualFundingLeg, ts: number): boolean {
   return fundingTotalIsFresh({ asOf: data.coverage?.to ?? null, freshUntil: data.freshUntil }, ts);
+}
+
+function snapIntervalMs(dt: number): number {
+  if (dt <= 0 || dt > DAY) return 0;
+  const nearestHour = Math.round(dt / HOUR) * HOUR;
+  if (nearestHour >= HOUR && Math.abs(dt - nearestHour) <= SNAP_TOLERANCE_MS) return nearestHour;
+  return dt;
+}
+
+function settledRecordsUpTo(data: PerpetualFundingLeg, end: number): { time: number; rate: number }[] {
+  const out: { time: number; rate: number }[] = [];
+  let sorted = true;
+  let prev = -Infinity;
+  for (const r of data.records) {
+    if (r.time > end) continue;
+    if (r.time < prev) sorted = false;
+    prev = r.time;
+    out.push(r);
+  }
+  if (!sorted) out.sort((x, y) => x.time - y.time);
+  return out;
+}
+
+function maxIntervalInWindow(records: readonly { time: number; rate: number }[], from: number, end: number): number {
+  let maxDt = 0;
+  for (let i = 1; i < records.length; i++) {
+    const prev = records[i - 1]!.time;
+    const curr = records[i]!.time;
+    if (curr <= from) continue;
+    if (prev >= end) break;
+    const dt = curr - prev;
+    if (dt > 0 && dt <= DAY) {
+      const snapped = snapIntervalMs(dt);
+      if (snapped > maxDt) maxDt = snapped;
+    }
+  }
+  return maxDt;
+}
+
+function integrateLegBuckets(
+  records: readonly { time: number; rate: number }[],
+  tStart: number,
+  deltaMs: number,
+  count: number,
+): Float64Array | null {
+  const out = new Float64Array(count);
+  const scale = (8760 * HOUR) / deltaMs;
+  let k = 1;
+  const len = records.length;
+  for (let i = 0; i < count; i++) {
+    const b0 = tStart + i * deltaMs;
+    const b1 = b0 + deltaMs;
+    while (k < len && records[k]!.time <= b0) k++;
+    let acc = 0;
+    let covered = 0;
+    let j = k;
+    while (j < len) {
+      const s0 = records[j - 1]!.time;
+      const s1 = records[j]!.time;
+      if (s0 >= b1) break;
+      const segLen = s1 - s0;
+      if (segLen > 0) {
+        const ov0 = s0 > b0 ? s0 : b0;
+        const ov1 = s1 < b1 ? s1 : b1;
+        if (ov1 > ov0) {
+          const ov = ov1 - ov0;
+          acc += records[j]!.rate * (ov / segLen);
+          covered += ov;
+        }
+      }
+      if (s1 >= b1) break;
+      j++;
+    }
+    while (k < len && records[k]!.time <= b1) k++;
+    if (covered < deltaMs - 1) return null;
+    out[i] = round6(acc * scale);
+  }
+  return out;
+}
+
+/**
+ * 跨结算周期已结算稳定度：严格截止于共同 end（零未来泄露），按分段常速应计积分到统一公共桶
+ * deltaMs = max(1h, maxSnappedDt)，再复用 computePairStabilityFromArrays 计算分档与翻转。
+ */
+function computeSettledPairStability(
+  a: PerpetualFundingLeg,
+  b: PerpetualFundingLeg,
+  hours: FundingArbHours,
+  end: number,
+): FundingArbPairStability | null {
+  if (!a.coverage || !b.coverage) return null;
+  const longRecs = settledRecordsUpTo(a, end);
+  const shortRecs = settledRecordsUpTo(b, end);
+  if (longRecs.length < 2 || shortRecs.length < 2) return null;
+  const tEnd = Math.min(longRecs.at(-1)!.time, shortRecs.at(-1)!.time);
+  const windowMs = hours * HOUR;
+  const rawFrom = tEnd - windowMs;
+  const deltaMs = Math.max(
+    HOUR,
+    maxIntervalInWindow(longRecs, rawFrom, tEnd),
+    maxIntervalInWindow(shortRecs, rawFrom, tEnd),
+  );
+  if (!Number.isFinite(deltaMs) || deltaMs <= 0) return null;
+
+  const tAvail = Math.max(rawFrom, longRecs[0]!.time, shortRecs[0]!.time, a.coverage.from, b.coverage.from);
+  const count = Math.floor((tEnd - tAvail) / deltaMs);
+  if (count <= 0) return null;
+  const tStart = tEnd - count * deltaMs;
+
+  const longAnns = integrateLegBuckets(longRecs, tStart, deltaMs, count);
+  if (!longAnns) return null;
+  const shortAnns = integrateLegBuckets(shortRecs, tStart, deltaMs, count);
+  if (!shortAnns) return null;
+
+  const ats = new Float64Array(count);
+  for (let i = 0; i < count; i++) ats[i] = tStart + (i + 1) * deltaMs;
+  return computePairStabilityFromArrays(
+    ats,
+    longAnns,
+    shortAnns,
+    count,
+    windowForHours(hours),
+    null,
+    {
+      source: 'settled',
+      stepHours: round2(deltaMs / HOUR),
+      minSamples: SETTLED_STABILITY_MIN_SAMPLES,
+      spanHoursOverride: (count * deltaMs) / HOUR,
+    },
+  );
 }
 
 function legView(leg: FundingArbVenueLeg, data: PerpetualFundingLeg | undefined, end: number, running: boolean, ts: number): FundingArbSettledLegView {
@@ -120,25 +262,156 @@ export function createSettledHistory(
   source: () => FundingArbPerpetualReader | null | undefined,
   now: () => number,
   stop: AbortSignal,
+  options?: { onWake?: () => void },
 ) {
   let entries = new Map<string, Entry>();
   let jobs = new Map<string, Job>();
-  let visible = new Set<string>();
-  let watched = new Set<string>();
+  let scheduledEntries = new Set<Entry>();
+  let bgJobSet = new Set<Job>();
+  let visibleAssetOrder = new Map<string, number>();
+  let visibleLegOrder = new Map<string, number>();
+  let visibleAt = 0;
+  let preferredWindow: FundingArbWindow = '24h';
+  let watchedAssets = new Set<string>();
+  let watchedLegs = new Set<string>();
   let serial = 0;
   let polling = false;
   let nextPoll = 0;
+  let lastPollAt = 0;
+
+  function entryPhase(entry: Entry): 0 | 1 | 2 {
+    const data = entry.data;
+    if (!data) return 0;
+    if (data.status === 'unsupported') return 2;
+    if (data.status === 'error' || data.error) {
+      if (!data.coverage) return 0;
+      const span = data.coverage.to - data.coverage.from;
+      return span < 4 * DAY ? 0 : span < 8 * DAY ? 1 : 2;
+    }
+    if (!data.coverage || data.status === 'pending') return 0;
+    if (data.backfillComplete !== false) return 2;
+    const span = data.coverage.to - data.coverage.from;
+    if (span < 4 * DAY) return 0;
+    if (span < 8 * DAY) return 1;
+    return 2;
+  }
+
+  function jobPhase(job: Job): 0 | 1 | 2 {
+    return Math.min(entryPhase(job.a), entryPhase(job.b)) as 0 | 1 | 2;
+  }
+
+  function entryHasError(entry: Entry): boolean {
+    return Boolean(entry.batchError || entry.data?.status === 'error' || entry.data?.error || entry.data?.status === 'unsupported');
+  }
+
+  function jobSpan(job: Job): number {
+    const span = (entry: Entry) => entry.data?.coverage ? entry.data.coverage.to - entry.data.coverage.from : -1;
+    return Math.min(span(job.a), span(job.b));
+  }
+
+  function priorityOf(job: Job, ts: number): { tier: number; order: number } {
+    const a = job.a.leg, b = job.b.leg;
+    if (watchedLegs.has(legTag(a.assetKey, a.venue)) || watchedLegs.has(legTag(b.assetKey, b.venue))) {
+      return { tier: 4, order: 0 };
+    }
+    if (watchedAssets.has(a.assetKey)) return { tier: 3, order: 0 };
+    if (visibleAt > 0 && ts - visibleAt <= VISIBLE_TTL_MS) {
+      const ordA = visibleLegOrder.get(legTag(a.assetKey, a.venue));
+      const ordB = visibleLegOrder.get(legTag(b.assetKey, b.venue));
+      if (ordA !== undefined || ordB !== undefined) {
+        return { tier: 2, order: Math.min(ordA ?? Infinity, ordB ?? Infinity) };
+      }
+      const assetOrd = visibleAssetOrder.get(a.assetKey);
+      if (assetOrd !== undefined) return { tier: 1, order: assetOrd };
+    }
+    return { tier: 0, order: Infinity };
+  }
+
+  function updateWatchlist(watchlist: readonly { assetKey: string; longVenue?: string; shortVenue?: string }[]) {
+    watchedAssets = new Set(watchlist.map(row => row.assetKey));
+    watchedLegs = new Set<string>();
+    for (const row of watchlist) {
+      if (row.longVenue) watchedLegs.add(legTag(row.assetKey, row.longVenue));
+      if (row.shortVenue) watchedLegs.add(legTag(row.assetKey, row.shortVenue));
+    }
+  }
+
+  // 限制后台轮转的总追踪腿数，为 monitor.perpetual 与用户翻页保留共享 500 腿缓存余量。
+  function rebuildBgJobs(ts: number) {
+    const tracked = new Set<string>();
+    for (const job of jobs.values()) {
+      if (priorityOf(job, ts).tier >= 1) {
+        tracked.add(job.a.key);
+        tracked.add(job.b.key);
+      }
+    }
+    const nextBg = new Set<Job>();
+    const ranked = [...jobs.values()].sort((x, y) => y.score - x.score);
+    for (const job of ranked) {
+      if (priorityOf(job, ts).tier >= 1) continue;
+      let added = 0;
+      if (!tracked.has(job.a.key)) added++;
+      if (!tracked.has(job.b.key)) added++;
+      if (tracked.size + added > MAX_TRACKED_LEGS) continue;
+      tracked.add(job.a.key);
+      tracked.add(job.b.key);
+      nextBg.add(job);
+    }
+    bgJobSet = nextBg;
+  }
+
+  function promoteAndWake(ts: number) {
+    let wakeNeeded = false;
+    for (const job of jobs.values()) {
+      const { tier } = priorityOf(job, ts);
+      if (tier < 1) continue;
+      if (job.isolate || entryHasError(job.a) || entryHasError(job.b)) continue;
+      const phase = jobPhase(job);
+      const urgent = preferredWindow === '7d' ? phase <= 1 : phase === 0;
+      if (!urgent) continue;
+      // 曾因后台超时推后的组合一旦进入自选或当前屏，立即解除冷却参与优先调度。
+      if (job.pendingSince === undefined && job.due > ts) {
+        job.due = 0;
+      }
+      if (job.due <= ts) wakeNeeded = true;
+    }
+    if (wakeNeeded) {
+      const target = lastPollAt > 0 ? lastPollAt + MIN_WAKE_GAP_MS : 0;
+      if (nextPoll > target) {
+        nextPoll = target;
+        options?.onWake?.();
+      }
+    }
+  }
 
   // 每轮仅保留仍在线的代表合约。合约换代或结算周期改变后，旧的在途读取不得写入新条目。
-  function sync(snapshot: FundingArbMarketSnapshot, watchlist: readonly { assetKey: string }[]) {
-    watched = new Set(watchlist.map(row => row.assetKey));
+  function sync(snapshot: FundingArbMarketSnapshot, watchlist: readonly { assetKey: string; longVenue?: string; shortVenue?: string }[]) {
+    updateWatchlist(watchlist);
     const current = new Map<string, Entry>();
     const work = new Map<string, Job>();
+    const nextScheduled = new Set<Entry>();
     for (const legs of snapshot.byAsset.values()) {
       if (legs.length < 2) continue;
+      const supportedLegs = legs.filter(leg => supported(leg) && leg.monitorBase && leg.historyIdentity !== null);
+      let minOpenAnn = Infinity, maxOpenAnn = -Infinity;
+      let minAnyAnn = Infinity, maxAnyAnn = -Infinity;
+      for (const leg of supportedLegs) {
+        if (leg.annualized < minAnyAnn) minAnyAnn = leg.annualized;
+        if (leg.annualized > maxAnyAnn) maxAnyAnn = leg.annualized;
+        if (leg.marketStatus !== 'closed') {
+          if (leg.annualized < minOpenAnn) minOpenAnn = leg.annualized;
+          if (leg.annualized > maxOpenAnn) maxOpenAnn = leg.annualized;
+        }
+      }
+      const legScore = (leg: FundingArbVenueLeg) => {
+        const open = leg.marketStatus !== 'closed';
+        const hi = open && Number.isFinite(maxOpenAnn) ? maxOpenAnn : maxAnyAnn;
+        const lo = open && Number.isFinite(minOpenAnn) ? minOpenAnn : minAnyAnn;
+        const gap = Math.max(Math.abs(hi - leg.annualized), Math.abs(leg.annualized - lo));
+        return (open ? 1e6 : 0) + (Number.isFinite(gap) ? gap : 0);
+      };
       const groups = new Map<string, Entry[]>();
-      for (const leg of legs) {
-        if (!supported(leg) || !leg.monitorBase || leg.historyIdentity === null) continue;
+      for (const leg of supportedLegs) {
         const key = keyOf(leg);
         const old = entries.get(key);
         const entry = old && old.leg.assetKey === leg.assetKey && old.leg.monitorBase === leg.monitorBase
@@ -147,27 +420,37 @@ export function createSettledHistory(
           ? old : { key, leg, serial: 0 };
         entry.leg = leg;
         current.set(key, entry);
-        const group = groups.get(leg.monitorBase) ?? [];
+        const group = groups.get(leg.monitorBase!) ?? [];
         group.push(entry);
-        groups.set(leg.monitorBase, group);
+        groups.set(leg.monitorBase!, group);
       }
-      // 只注册覆盖全部合约所需的最少配对，C(n, 2) 个方向组合在本地复用这些腿。
+      // 固定场所序后再做最少配对，保证同一批合约配对键稳定，C(n, 2) 方向组合在本地复用这些腿。
       for (const group of groups.values()) {
         if (group.length < 2) continue;
+        group.sort((x, y) => (VENUE_ORDER_MAP.get(x.leg.venue) ?? 99) - (VENUE_ORDER_MAP.get(y.leg.venue) ?? 99) || x.key.localeCompare(y.key));
         for (let i = 0; i < group.length; i += 2) {
-          const a = group[i], b = group[i + 1] ?? group[0];
+          const a = group[i]!, b = group[i + 1] ?? group[0]!;
           const key = a.key + '\0' + b.key;
+          const score = Math.max(legScore(a.leg), legScore(b.leg));
           const old = jobs.get(key);
-          work.set(key, old?.a === a && old.b === b ? old : { a, b, checked: 0, due: 0 });
+          const job = old?.a === a && old.b === b ? old : { a, b, checked: 0, due: 0, score };
+          job.score = score;
+          work.set(key, job);
+          nextScheduled.add(a);
+          nextScheduled.add(b);
         }
       }
     }
     entries = current;
     jobs = work;
+    scheduledEntries = nextScheduled;
+    rebuildBgJobs(now());
   }
 
   // 计算一次后按两腿数据对象复用，换新任一腿即失效。读取时仍要检查两侧中较早的时效截止点。
   const totals = new WeakMap<PerpetualFundingLeg, WeakMap<PerpetualFundingLeg, Map<number, FundingWindowTotal>>>();
+  const stabilities = new WeakMap<PerpetualFundingLeg, WeakMap<PerpetualFundingLeg, Map<number, FundingArbPairStability | null>>>();
+
   function total(a: PerpetualFundingLeg | undefined, b: PerpetualFundingLeg | undefined, hours: FundingArbHours, ts: number, through?: number) {
     if (!a || !b || a.status !== 'ready' || b.status !== 'ready' || !a.coverage || !b.coverage
       || a.coverage.to > ts + 5_000 || b.coverage.to > ts + 5_000) return;
@@ -192,14 +475,70 @@ export function createSettledHistory(
     return fundingTotalIsFresh(result, ts) ? result : undefined;
   }
 
+  function settledStability(
+    a: PerpetualFundingLeg,
+    b: PerpetualFundingLeg,
+    hours: FundingArbHours,
+    end: number,
+  ): FundingArbPairStability | null {
+    let shorts = stabilities.get(a);
+    if (!shorts) stabilities.set(a, shorts = new WeakMap());
+    let windows = shorts.get(b);
+    if (!windows) shorts.set(b, windows = new Map());
+    if (windows.has(hours)) return windows.get(hours)!;
+    const computed = computeSettledPairStability(a, b, hours, end);
+    windows.set(hours, computed);
+    return computed;
+  }
+
   function lookup(ts: number): PairSettledLookup {
     if (stop.aborted || !source()?.running()) return () => null;
     return (long, short, window, through) => {
       const a = entries.get(keyOf(long)), b = entries.get(keyOf(short));
       if (a?.leg !== long || b?.leg !== short) return null;
-      const t = total(a.data, b.data, FUNDING_ARB_WINDOW_RULES[window].hours, ts, through);
+      const hours = FUNDING_ARB_WINDOW_RULES[window].hours;
+      const t = total(a.data, b.data, hours, ts, through);
       const ann = annualized(t);
-      return ann === null || t?.asOf == null ? null : { ann, asOf: t.asOf };
+      if (ann === null || t?.asOf == null) return null;
+      if (through !== undefined) return { ann, asOf: t.asOf };
+      return {
+        ann,
+        asOf: t.asOf,
+        stability: settledStability(a.data!, b.data!, hours, t.asOf),
+      };
+    };
+  }
+
+  function status(ts: number): PairSettledStatusLookup {
+    const perp = source();
+    const running = !stop.aborted && Boolean(perp?.running());
+    return (long, short, window) => {
+      if (!supported(long) || !supported(short) || long.historyIdentity === null || short.historyIdentity === null) {
+        return 'unsupported';
+      }
+      if (!running) return 'unavailable';
+      const a = entries.get(keyOf(long)), b = entries.get(keyOf(short));
+      if (a?.leg !== long || b?.leg !== short) return 'unavailable';
+      const da = a.data, db = b.data;
+      if (!perp?.fundingHistory && (!da || !db)) return 'unavailable';
+      if (da?.status === 'unsupported' || db?.status === 'unsupported') return 'unsupported';
+      if (a.batchError || b.batchError || da?.status === 'error' || db?.status === 'error' || da?.error || db?.error) {
+        return 'error';
+      }
+      if ((!da && !scheduledEntries.has(a)) || (!db && !scheduledEntries.has(b))) {
+        return 'unavailable';
+      }
+      if (!da || !db || !da.coverage || !db.coverage || da.status === 'pending' || db.status === 'pending') {
+        return 'pending';
+      }
+      if (da.coverage.to > ts + 5_000 || db.coverage.to > ts + 5_000) return 'stale';
+      if (!isFresh(da, ts) || !isFresh(db, ts)) return 'stale';
+      const end = Math.min(da.coverage.to, db.coverage.to);
+      if (missingTail(da, end) || missingTail(db, end)) return 'partial';
+      const hours = FUNDING_ARB_WINDOW_RULES[window].hours;
+      const t = total(da, db, hours, ts);
+      if (t) return t.status;
+      return fundingWindowTotal(da, db, hours, ts).status;
     };
   }
 
@@ -219,6 +558,7 @@ export function createSettledHistory(
     if (stop.aborted || !perp.running()) return;
     for (const entry of requested) {
       if (entry.serial !== id || entries.get(entry.key) !== entry) continue;
+      entry.batchError = false;
       const data = report.legs[entry.key];
       entry.directUntil = undefined;
       if (!data || !matches(entry.leg, data)) {
@@ -247,43 +587,113 @@ export function createSettledHistory(
       return due <= ts ? 0 : due;
     };
     const due = Math.min(next(job.a), next(job.b));
-    if (!due && ts - (job.pendingSince ?? ts) < 180_000) {
-      job.pendingSince ??= ts;
-      job.due = ts + SETTLED_POLL_MS;
+    const span = jobSpan(job);
+    if (!due) {
+      // 只要覆盖跨度在推进，就重置等待起点，避免正常分段回补误触发 180s 超时。
+      if (job.pendingSince === undefined || (job.lastSpan !== undefined && span > job.lastSpan)) {
+        job.pendingSince = ts;
+      }
+      job.lastSpan = span;
+      if (ts - job.pendingSince < 180_000) {
+        job.due = ts + SETTLED_POLL_MS;
+      } else {
+        job.pendingSince = undefined;
+        job.due = ts + 60_000;
+      }
     } else {
       job.pendingSince = undefined;
-      job.due = due || ts + 60_000;
+      job.lastSpan = span;
+      job.due = due;
     }
   }
 
-  // 限制等待回补的活跃配对，避免逐对登记挤出共享服务的 500 腿缓存。
-  // 优先刷新已登记的批次，新增配额的一半留给全市场轮转。
+  // 自选与当前可见页无条件优先插队，不被后台配额阻塞；后台轮转严格控制在 MAX_TRACKED_LEGS 与 MAX_BG_ACTIVE 以内。
   async function poll() {
     const ts = now();
     if (polling || stop.aborted || ts < nextPoll) return;
     const perp = source();
     if (!perp?.running() || !perp.fundingHistory) return;
-    const pending: Job[] = [], fresh: Job[] = [], isolated: Job[] = [];
-    let active = 0;
+    if (visibleAt > 0 && ts - visibleAt > VISIBLE_TTL_MS) {
+      visibleAssetOrder.clear();
+      visibleLegOrder.clear();
+      visibleAt = 0;
+      rebuildBgJobs(ts);
+    }
+
+    const prioDue: { job: Job; tier: number; order: number; phase: 0 | 1 | 2 }[] = [];
+    const bgPending: Job[] = [];
+    const bgFresh: Job[] = [];
+    const isolated: Job[] = [];
+    let bgActive = 0;
+
     for (const job of jobs.values()) {
-      if (job.pendingSince !== undefined) active++;
-      if (job.due <= ts) {
-        if (job.isolate) isolated.push(job);
-        else (job.pendingSince !== undefined ? pending : fresh).push(job);
+      const { tier, order } = priorityOf(job, ts);
+      const phase = jobPhase(job);
+      if (tier === 0) {
+        if (job.pendingSince !== undefined && phase === 0) bgActive++;
+        if (!bgJobSet.has(job) && !job.isolate) continue;
+      }
+      if (job.due > ts) continue;
+      if (job.isolate) {
+        isolated.push(job);
+      } else if (tier >= 1) {
+        prioDue.push({ job, tier, order, phase });
+      } else if (job.pendingSince !== undefined) {
+        bgPending.push(job);
+      } else {
+        bgFresh.push(job);
       }
     }
-    const oldest = (a: Job, b: Job) => a.checked - b.checked;
-    const priority = (job: Job) => watched.has(job.a.leg.assetKey) ? 2 : visible.has(job.a.leg.assetKey) ? 1 : 0;
-    const batch = pending.sort(oldest).slice(0, fresh.length && active < BATCH_SIZE * ACTIVE_BATCHES ? 20 : BATCH_SIZE);
-    const room = Math.min(BATCH_SIZE - batch.length, BATCH_SIZE * ACTIVE_BATCHES - active);
-    if (room > 0) {
-      fresh.sort(oldest);
-      const top = fresh.filter(priority).sort((a, b) => priority(b) - priority(a)).slice(0, Math.ceil(room / 2));
-      const chosen = new Set(top);
-      batch.push(...top, ...fresh.filter(job => !chosen.has(job)).slice(0, room - top.length));
+
+    prioDue.sort((x, y) => {
+      const xUrgent = preferredWindow === '7d' ? (x.phase <= 1 ? 0 : 1) : (x.phase === 0 ? 0 : 1);
+      const yUrgent = preferredWindow === '7d' ? (y.phase <= 1 ? 0 : 1) : (y.phase === 0 ? 0 : 1);
+      if (xUrgent !== yUrgent) return xUrgent - yUrgent;
+      if (x.tier !== y.tier) return y.tier - x.tier;
+      if (x.order !== y.order) return x.order - y.order;
+      if (x.phase !== y.phase) return x.phase - y.phase;
+      return x.job.checked - y.job.checked;
+    });
+
+    const batch: Job[] = prioDue.slice(0, BATCH_SIZE).map(item => item.job);
+    const chosen = new Set(batch);
+    const remBatch = BATCH_SIZE - batch.length;
+
+    if (remBatch > 0) {
+      bgPending.sort((a, b) => jobPhase(a) - jobPhase(b) || a.checked - b.checked);
+      const pendingCap = bgFresh.length && bgActive < MAX_BG_ACTIVE ? Math.min(remBatch, 20) : remBatch;
+      let addedPending = 0;
+      for (const job of bgPending) {
+        if (batch.length >= BATCH_SIZE || addedPending >= pendingCap) break;
+        if (chosen.has(job)) continue;
+        chosen.add(job);
+        batch.push(job);
+        addedPending++;
+      }
+      if (batch.length < BATCH_SIZE && bgFresh.length > 0) {
+        bgFresh.sort((a, b) => {
+          const ap = jobPhase(a), bp = jobPhase(b);
+          if (ap !== bp) return ap - bp;
+          if (a.checked !== b.checked) return a.checked - b.checked;
+          return b.score - a.score;
+        });
+        let newBgBudget = Math.max(0, MAX_BG_ACTIVE - bgActive);
+        for (const job of bgFresh) {
+          if (batch.length >= BATCH_SIZE) break;
+          if (chosen.has(job)) continue;
+          if (jobPhase(job) === 0) {
+            if (newBgBudget <= 0) continue;
+            newBgBudget--;
+          }
+          chosen.add(job);
+          batch.push(job);
+        }
+      }
     }
+
     if (!batch.length && !isolated.length) return;
     polling = true;
+    lastPollAt = ts;
     nextPoll = ts + SETTLED_POLL_MS;
     async function refresh(group: Job[], reader: FundingArbPerpetualReader) {
       if (!group.length || stop.aborted) return;
@@ -295,18 +705,25 @@ export function createSettledHistory(
           planNext(job, ts);
         }
       } catch (error) {
-        // 任一合约过期会使整批校验返回 400。后续每轮额外单查一对，避免长期拖累同批合约。
+        // 任一合约过期会使整批校验返回 400。后续每轮额外单查一对，避免长期拖累同批合约；
+        // 单对仍失败或非 400 错误时标记 batchError，避免列表永久显示“回补中”。
+        const is400 = (error as { status?: number })?.status === 400;
+        const markError = !is400 || group.length === 1;
         for (const job of group) {
           job.checked = ts;
           job.pendingSince = undefined;
-          job.isolate = (error as { status?: number })?.status === 400;
+          job.isolate = is400;
+          if (markError) {
+            job.a.batchError = true;
+            job.b.batchError = true;
+          }
           job.due = ts + (job.isolate && group.length > 1 ? SETTLED_POLL_MS : 60_000);
         }
       }
     }
     try {
       await refresh(batch, perp);
-      await refresh(isolated.sort(oldest).slice(0, 1), perp);
+      await refresh(isolated.sort((a, b) => a.checked - b.checked).slice(0, 1), perp);
     } finally {
       polling = false;
     }
@@ -340,6 +757,7 @@ export function createSettledHistory(
     const [older, newer] = result;
     if (combined.aborted || !perp.running() || entry.serial !== id || entries.get(entry.key) !== entry) return;
     const records = [...older, ...newer].filter(r => r.time >= (leg.listedAt ?? 0)).sort((a, b) => a.time - b.time);
+    entry.batchError = false;
     entry.directUntil = ts + PERPETUAL_FUNDING_REFRESH_MS;
     entry.data = {
       key: entry.key, exchange: leg.venue, symbol: leg.contractSymbol, identity: leg.historyIdentity ?? entry.key,
@@ -405,9 +823,36 @@ export function createSettledHistory(
   }
 
   return {
-    sync, poll, lookup, detail,
-    prioritize(rows: readonly { assetKey: string }[]) {
-      visible = new Set(rows.map(row => row.assetKey));
+    sync, poll, lookup, status, detail,
+    setWatchlist(watchlist: readonly { assetKey: string; longVenue?: string; shortVenue?: string }[]) {
+      const ts = now();
+      updateWatchlist(watchlist);
+      rebuildBgJobs(ts);
+      promoteAndWake(ts);
+    },
+    prioritize(rows: readonly { assetKey: string; longVenue?: string; shortVenue?: string }[], window: FundingArbWindow = '24h') {
+      const ts = now();
+      visibleAssetOrder = new Map<string, number>();
+      visibleLegOrder = new Map<string, number>();
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i]!;
+        if (!visibleAssetOrder.has(row.assetKey)) visibleAssetOrder.set(row.assetKey, i);
+        if (row.longVenue) {
+          const tag = legTag(row.assetKey, row.longVenue);
+          if (!visibleLegOrder.has(tag)) visibleLegOrder.set(tag, i);
+        }
+        if (row.shortVenue) {
+          const tag = legTag(row.assetKey, row.shortVenue);
+          if (!visibleLegOrder.has(tag)) visibleLegOrder.set(tag, i);
+        }
+      }
+      visibleAt = rows.length > 0 ? ts : 0;
+      preferredWindow = window;
+      rebuildBgJobs(ts);
+      promoteAndWake(ts);
+    },
+    nextPollDelay(ts: number) {
+      return nextPoll <= ts ? SETTLED_POLL_MS : Math.min(SETTLED_POLL_MS, nextPoll - ts);
     },
   };
 }

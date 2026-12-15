@@ -1,7 +1,7 @@
 // 跨所资金费套利监控（fundingArb）后台采集、查询视图、按需已结算核验与告警调度（docs/funding-arb.md）。
 // - 每 60s 采样（扣除执行耗时，L049），每 15m 桶将跨所标的（>=2 有效场所）单腿费率写入 funding-arb.sqlite；
 // - 零开销复用 monitor.perpetual.liveQuotes() 与 varDirectory.allDetails()；无监控时按需启用 4 所公开 REST 回退；
-// - 后台分批登记已结算历史，列表同步读缓存，稳定度仍仅基于本地样本。
+// - 后台按优先级分批登记已结算历史，列表同步读缓存，历史均值与稳定度均优先使用已结算历史。
 import { anySignal } from '../any-signal.mjs';
 import { ContractError } from '../contracts.ts';
 import type { FeishuCard } from '../service/feishu-card.ts';
@@ -179,8 +179,19 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
   let lastRefreshAt = 0;
   let inflightRefresh: Promise<FundingArbRefreshResult> | null = null;
   let lastTestAlertAt = 0;
+  let wakeWaiter: (() => void) | null = null;
+  let wakePending = false;
+  const wakeLoop = () => {
+    if (wakeWaiter) {
+      const fn = wakeWaiter;
+      wakeWaiter = null;
+      fn();
+    } else {
+      wakePending = true;
+    }
+  };
 
-  const history = createSettledHistory(() => options.perpetual?.(), now, stopController.signal);
+  const history = createSettledHistory(() => options.perpetual?.(), now, stopController.signal, { onWake: wakeLoop });
 
   function currentAlertConfig(): FundingArbAlertConfig {
     return decodeStoredAlertConfig(store.getAlertConfigRow().configJson);
@@ -239,6 +250,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       store.pairStability(assetKey, longVenue, shortVenue, window, ts);
 
     const lookupSettled = history.lookup(ts);
+    const lookupSettledStatus = history.status(ts);
     return records.map(record => {
       const legs = snapshot.byAsset.get(record.assetKey) ?? [];
       const longLeg = legs.find(l => l.venue === record.longVenue);
@@ -260,6 +272,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
         ...optionsEval,
         lookupStability,
         lookupSettled,
+        lookupSettledStatus,
         watchedId: record.id,
       });
 
@@ -289,6 +302,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       store.pairStability(assetKey, longVenue, shortVenue, window, ts);
 
     const lookupSettled = history.lookup(ts);
+    const lookupSettledStatus = history.status(ts);
     const watchlistRecords = store.listWatchlist();
     const watchlistMap = new Map<string, string>();
     for (const r of watchlistRecords) {
@@ -302,6 +316,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       paybackBasis: 'hist',
       lookupStability,
       lookupSettled,
+      lookupSettledStatus,
       watchlistMap,
     });
     const watchlistEvals = evaluateWatchlist(
@@ -394,6 +409,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       store.pairStability(assetKey, longVenue, shortVenue, window, ts);
 
     const lookupSettled = history.lookup(ts);
+    const lookupSettledStatus = history.status(ts);
     const { allPairs, multiVenueAssets } = buildAllCandidatePairs(snapshot, {
       window: query.window,
       execMode: query.execMode,
@@ -401,11 +417,12 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       paybackBasis: query.paybackBasis,
       lookupStability,
       lookupSettled,
+      lookupSettledStatus,
       watchlistMap,
     });
 
     const { totalFiltered, totalPages, rows } = filterAndPaginateOpportunities(allPairs, query);
-    if (viewOpts?.touch) history.prioritize(rows);
+    if (viewOpts?.touch) history.prioritize(rows, query.window);
     const watchlist = evaluateWatchlist(
       snapshot,
       { window: query.window, execMode: query.execMode, varTier: query.varTier, paybackBasis: query.paybackBasis },
@@ -552,7 +569,9 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       const settled = longLeg && shortLeg
         ? await history.detail(longLeg, shortLeg, detailOpts.signal)
         : null;
-      const lookupSettled = history.lookup(now());
+      const settledTs = now();
+      const lookupSettled = history.lookup(settledTs);
+      const lookupSettledStatus = history.status(settledTs);
       const selectedPair = longLeg && shortLeg
         ? buildOpportunityRow(longLeg, shortLeg, assetLegs.length, {
             window,
@@ -561,6 +580,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
             paybackBasis,
             lookupStability,
             lookupSettled,
+            lookupSettledStatus,
             watchedId: watchlistMap.get(`${parsed.assetKey}\0${longLeg.venue}\0${shortLeg.venue}`) ?? null,
           })
         : null;
@@ -648,6 +668,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     saveWatchlist(input: SaveWatchlistPairInput): FundingArbStateView {
       store.saveWatchlist(input, now());
       writeEpoch++;
+      history.setWatchlist(store.listWatchlist());
       return buildStateView();
     },
 
@@ -655,6 +676,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       const removed = store.deleteWatchlist(id);
       if (!removed) throw new ContractError(404, 'not_found', '待删除的自选对不存在');
       writeEpoch++;
+      history.setWatchlist(store.listWatchlist());
       return buildStateView();
     },
 
@@ -718,6 +740,34 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
           await sleepAbortable(ms, combined);
         }
       };
+      const waitWakeable = async (ms: number): Promise<boolean> => {
+        if (isStopped() || ms <= 0) return false;
+        if (wakePending) {
+          wakePending = false;
+          return true;
+        }
+        let woken = false;
+        let resolveWake: (() => void) | null = null;
+        const wakePromise = new Promise<void>(resolve => {
+          resolveWake = () => {
+            woken = true;
+            resolve();
+          };
+          wakeWaiter = resolveWake;
+        });
+        const timerCtrl = new AbortController();
+        const sleepSig = anySignal([combined, timerCtrl.signal]);
+        try {
+          const baseWait = context.pause
+            ? Promise.race([context.pause(ms), sleepAbortable(ms, sleepSig)])
+            : sleepAbortable(ms, sleepSig);
+          await Promise.race([baseWait, wakePromise]);
+        } finally {
+          timerCtrl.abort();
+          if (wakeWaiter === resolveWake) wakeWaiter = null;
+        }
+        return woken;
+      };
       // 启动 3 秒后做首次采样，留给 monitor / varDirectory 初始目录帧就绪
       await wait(Math.min(3_000, sampleIntervalMs));
       while (!isStopped()) {
@@ -736,11 +786,19 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
         const deadline = now() + delay;
         let remaining = delay;
         while (!isStopped() && remaining > 0) {
-          const step = Math.min(remaining, SETTLED_POLL_MS);
-          await wait(step);
-          if (isStopped() || step === remaining || now() >= deadline) break;
+          const before = now();
+          const pollGap = history.nextPollDelay(before);
+          const step = Math.min(remaining, Math.max(1, pollGap));
+          const woken = await waitWakeable(step);
+          if (isStopped()) break;
+          const after = now();
+          if (after >= deadline) break;
+          if (!woken && step === remaining) break;
           await history.poll();
-          remaining = Math.min(remaining - step, deadline - now());
+          const elapsedWait = Math.max(0, after - before);
+          remaining = woken
+            ? Math.max(0, deadline - after)
+            : Math.min(Math.max(0, remaining - Math.max(step, elapsedWait)), Math.max(0, deadline - after));
         }
       }
     },

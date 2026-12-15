@@ -31,6 +31,7 @@ import {
   type FundingArbCategory,
   type FundingArbMarketSnapshot,
   type FundingArbOpportunityRow,
+  type FundingArbStabilitySource,
   type FundingArbVenueId,
   type FundingArbWindow,
   type PairSettledLookup,
@@ -280,6 +281,8 @@ const fmtBps = (bps: number | null): string => (bps === null ? '—' : `${bps >=
 const fmtDays = (days: number | null): string => (days === null ? '—' : `${days.toFixed(2)} 天`);
 const gradeText = (grade: string | null | undefined): string =>
   grade === 'high' ? '高稳' : grade === 'medium' ? '中稳' : grade === 'low' ? '低稳' : '样本不足';
+const stabilitySourceLabel = (source: FundingArbStabilitySource | null | undefined): string =>
+  source === 'settled' ? '已结算' : '本地采样';
 
 function historyLabel(row: FundingArbOpportunityRow, window: FundingArbWindow): string {
   const source = row.historySource === 'settled' ? FUNDING_ARB_BASIS_LABEL.settled
@@ -307,27 +310,34 @@ export function buildOpportunityCard(row: FundingArbOpportunityRow, window: Fund
   const shortName = venueDisplayName(row.shortVenue);
   const title = `资金费套利机会 · ${row.symbol}（多 ${longName} / 空 ${shortName}）`;
   const stab = row.stability;
+  const stabSource = stabilitySourceLabel(stab?.source);
   const meanStr = row.historyMeanAnn === null ? '—' : fmtSignedPct(row.historyMeanAnn);
   const sameDirStr = stab?.sameDirPct !== null && stab?.sameDirPct !== undefined ? `${stab.sameDirPct.toFixed(0)}%` : '—';
-  const text = `【跨所资金费套利机会】${row.symbol} 多 ${longName}(${fmtSignedPct(row.longAnn)}) / 空 ${shortName}(${fmtSignedPct(row.shortAnn)})，实时净年化 ${fmtSignedPct(row.netAnn)}，${historyText(row, window)}（本地采样${gradeText(stab?.grade)}，同向 ${sameDirStr}），Taker 回本 ${fmtDays(row.cost.paybackDays)}，开仓基差 ${fmtBps(row.book.openSpreadBps)}`;
+  const text = `【跨所资金费套利机会】${row.symbol} 多 ${longName}(${fmtSignedPct(row.longAnn)}) / 空 ${shortName}(${fmtSignedPct(row.shortAnn)})，实时净年化 ${fmtSignedPct(row.netAnn)}，${historyText(row, window)}（${stabSource}${gradeText(stab?.grade)}，同向 ${sameDirStr}），Taker 回本 ${fmtDays(row.cost.paybackDays)}，开仓基差 ${fmtBps(row.book.openSpreadBps)}`;
 
   const card = ensureCardWithinBudget(
     buildFeishuCard({
       template: 'turquoise',
       title,
-      subtitle: `${formatFeishuStamp(now)} · ${window} 本地采样稳定度 ${gradeText(stab?.grade)}`,
+      subtitle: `${formatFeishuStamp(now)} · ${window} ${stabSource}稳定度 ${gradeText(stab?.grade)}`,
       summary: text,
       elements: [
         cardColumns([
           cardMetric('实时净年化', fmtSignedPct(row.netAnn), { color: 'green', sub: `约 ${row.dailyBps.toFixed(1)} bp/天` }),
-          cardMetric(historyLabel(row, window), meanStr, { color: 'blue', sub: `本地同向 ${sameDirStr} · 翻号 ${stab?.flips ?? 0}` }),
+          cardMetric(historyLabel(row, window), meanStr, { color: 'blue', sub: `${stabSource}同向 ${sameDirStr} · 翻号 ${stab?.flips ?? 0}` }),
           cardMetric('Taker 回本', fmtDays(row.cost.paybackDays), { sub: row.cost.roundTripBps !== null ? `成本 ${row.cost.roundTripBps.toFixed(1)} bp` : '成本待核' }),
         ], { background: 'grey', padding: '10px' }),
         cardDivider(),
         cardText(`做多腿：${longName}（${row.longSymbol}）年化 ${fmtSignedPct(row.longAnn)}`, 'normal', 'default'),
         cardText(`做空腿：${shortName}（${row.shortSymbol}）年化 ${fmtSignedPct(row.shortAnn)}`, 'normal', 'default'),
         cardText(`实时基差：开仓 ${fmtBps(row.book.openSpreadBps)} ｜ 平仓 ${fmtBps(row.book.closeSpreadBps)}`, 'notation', 'grey'),
-        cardText('稳定度按本地 15 分钟采样计算，实盘请先核对盘口深度与账户费率。', 'notation', 'grey'),
+        cardText(
+          stab?.source === 'settled'
+            ? '稳定度按交易所已结算费率跨周期对齐计算，实盘请先核对盘口深度与账户费率。'
+            : '稳定度按本地 15 分钟采样计算，实盘请先核对盘口深度与账户费率。',
+          'notation',
+          'grey',
+        ),
       ],
     }),
     title,
@@ -342,7 +352,7 @@ export function buildOpportunityBatchSummaryCard(rows: readonly FundingArbOpport
   const title = `资金费套利机会汇总（本轮另发现 ${rows.length} 组）`;
   const shown = rows.slice(0, 10);
   const lines = shown.map(r =>
-    `• ${r.symbol} 多 ${venueDisplayName(r.longVenue)} / 空 ${venueDisplayName(r.shortVenue)}：实时 ${fmtSignedPct(r.netAnn)}，${historyText(r, window)}（本地采样${gradeText(r.stability?.grade)}），回本 ${fmtDays(r.cost.paybackDays)}`,
+    `• ${r.symbol} 多 ${venueDisplayName(r.longVenue)} / 空 ${venueDisplayName(r.shortVenue)}：实时 ${fmtSignedPct(r.netAnn)}，${historyText(r, window)}（${stabilitySourceLabel(r.stability?.source)}${gradeText(r.stability?.grade)}），回本 ${fmtDays(r.cost.paybackDays)}`,
   );
   if (rows.length > shown.length) {
     lines.push(`…另有 ${rows.length - shown.length} 组稳定机会，请在平台「资金费套利」页面查看。`);
@@ -749,7 +759,7 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
               : `${config.oppWindow} ${FUNDING_ARB_BASIS_LABEL[bestAlt.liftBasis]}`;
             const headline = `发现更优组合：${targetDesc}（按${basis}，净年化提升 ${fmtSignedPct(bestAlt.liftAnn)}）`;
             const detailLines = [
-              `目标实时净年化 ${fmtSignedPct(bestAlt.targetNetAnn)} ｜ ${config.oppWindow} 本地采样稳定度 ${gradeText(bestAlt.targetGrade)}`,
+              `目标实时净年化 ${fmtSignedPct(bestAlt.targetNetAnn)} ｜ ${config.oppWindow} ${stabilitySourceLabel(bestAlt.targetStabilitySource)}稳定度 ${gradeText(bestAlt.targetGrade)}`,
               `换腿成本估算 ${bestAlt.switchCostBps !== null ? `${bestAlt.switchCostBps.toFixed(1)} bp` : '—'} ｜ 切换回本 ${fmtDays(bestAlt.switchPaybackDays)}`,
               ...(rec.note ? [`备注：${rec.note}`] : []),
             ];

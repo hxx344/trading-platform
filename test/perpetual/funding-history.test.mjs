@@ -483,3 +483,97 @@ test('retrying failed refreshes cannot monopolize the host ahead of new contract
   for (let second = 0; second < 1800; second++) { await service.collect(); now += 1000; }
   assert.equal(calls.size, entries.length);
 });
+
+test('首段 4 天优先于 32 天深回补与过期缓存刷新，且 4 天到 8 天先于 8 到 32 天', async t => {
+  let now = NOW;
+  const order = [];
+  const makeSaved = (symbol, fromOffsetDays, toOffsetHours, complete = false) => {
+    const market = quote('binance', symbol, { base: symbol.replace('USDT', '') });
+    const key = `binance:${symbol}`;
+    const identity = JSON.stringify([market.exchange, market.symbol, market.base, market.quoteCurrency, null, 1, null, null]);
+    const coverage = { from: NOW - fromOffsetDays * 24 * HOUR, to: NOW - toOffsetHours * HOUR };
+    return {
+      key, identity, market, lastAccessAt: NOW, retryAt: 0, backfillDueAt: NOW - 60_000,
+      value: {
+        key, identity, exchange: 'binance', symbol, status: 'ready', fetchedAt: coverage.to, coverage,
+        records: within(coverage), error: '', backfillComplete: complete,
+        nextRefreshAt: coverage.to + HOUR,
+      },
+    };
+  };
+  const saved = [
+    makeSaved('DEEP1USDT', 10, 0, false),     // band 3: 8..32d deep backfill
+    makeSaved('DEEP2USDT', 10, 0, false),     // band 3
+    makeSaved('REF1USDT', 32, 2, true),       // band 1: overdue refresh
+    makeSaved('MID1USDT', 4, 0, false),       // band 2: 4d->8d backfill
+  ];
+  const freshMarket = quote('binance', 'NEW1USDT', { base: 'NEW1' });
+  const freshHelper = quote('bybit', 'NEW1USDT', { base: 'NEW1' });
+  const allQuotes = [...saved.map(s => s.market), freshMarket, freshHelper];
+  const catalog = new Map(allQuotes.map(q => [`${q.exchange}:${q.symbol}`, q]));
+  const service = createPerpetualFundingHistoryService({
+    clock: () => now,
+    getSnapshot: () => ({ quotes: allQuotes }),
+    getMarket: (exchange, symbol) => catalog.get(`${exchange}:${symbol}`),
+    store: { loadFundingHistory: key => (key ? saved.filter(e => e.key === key) : saved) },
+    reader: async (market, range) => {
+      if (market.exchange === 'binance') order.push(market.symbol);
+      return within(range);
+    },
+  });
+  t.after(() => service.stop());
+  service.start();
+  service.read({ pairs: [{ base: 'NEW1', longKey: 'binance:NEW1USDT', shortKey: 'bybit:NEW1USDT' }] });
+  for (let i = 0; i < 6; i++) {
+    await service.collect();
+    now += 1000;
+  }
+  assert.equal(order[0], 'NEW1USDT', '全新合约首段 4 天应排在刷新与深回补之前');
+  assert.equal(order[1], 'REF1USDT', '到期刷新应排在 4d->8d 之前');
+  assert.ok(order.indexOf('MID1USDT') < order.indexOf('DEEP1USDT'), '4d->8d 回补应先于 8..32d 深回补');
+  assert.ok(order.indexOf('NEW1USDT', 1) < order.indexOf('DEEP1USDT'), '新合约次段 4d->8d 同样先于旧合约 32d 深回补');
+});
+
+test('持续新合约涌入下按 8:1 让位给旧合约深回补，防止饥饿', async t => {
+  let now = NOW;
+  const order = [];
+  const deepMarket = quote('binance', 'OLD0USDT', { base: 'OLD0' });
+  const deepKey = 'binance:OLD0USDT';
+  const deepIdentity = JSON.stringify([deepMarket.exchange, deepMarket.symbol, deepMarket.base, deepMarket.quoteCurrency, null, 1, null, null]);
+  const deepCov = { from: NOW - 10 * 24 * HOUR, to: NOW };
+  const entries = [
+    {
+      key: deepKey, identity: deepIdentity, market: deepMarket, lastAccessAt: NOW, retryAt: 0, backfillDueAt: NOW - 60_000,
+      value: {
+        key: deepKey, identity: deepIdentity, exchange: 'binance', symbol: 'OLD0USDT', status: 'ready',
+        fetchedAt: NOW, coverage: deepCov, records: within(deepCov), error: '', backfillComplete: false, nextRefreshAt: NOW + 2 * HOUR,
+      },
+    },
+    ...Array.from({ length: 12 }, (_, i) => {
+      const m = quote('binance', `NEW${i}USDT`, { base: `NEW${i}`, listedAt: NOW - 3 * 24 * HOUR });
+      const key = `binance:${m.symbol}`;
+      const identity = JSON.stringify([m.exchange, m.symbol, m.base, m.quoteCurrency, null, 1, null, null]);
+      return {
+        key, identity, market: m, lastAccessAt: NOW, retryAt: 0, backfillDueAt: NOW,
+        value: { key, identity, exchange: 'binance', symbol: m.symbol, status: 'pending', fetchedAt: null, coverage: null, records: [], error: '', backfillComplete: false, nextRefreshAt: 0 },
+      };
+    }),
+  ];
+  const catalog = new Map(entries.map(e => [e.market.symbol, e.market]));
+  const service = createPerpetualFundingHistoryService({
+    clock: () => now,
+    getSnapshot: () => ({ quotes: entries.map(e => e.market) }),
+    getMarket: (_exchange, symbol) => catalog.get(symbol),
+    store: { loadFundingHistory: key => (key ? entries.filter(e => e.key === key) : entries) },
+    reader: async (market, range) => { order.push(market.symbol); return within(range); },
+  });
+  t.after(() => service.stop());
+  service.start();
+  for (let i = 0; i < 10; i++) {
+    await service.collect();
+    now += 1000;
+  }
+  assert.ok(order.slice(0, 8).every(sym => sym.startsWith('NEW')), '前 8 拍优先服务新合约首段 4 天');
+  assert.equal(order[8], 'OLD0USDT', '第 9 拍按 8:1 让位给旧合约深回补');
+  assert.ok(order[9].startsWith('NEW'), '让位 1 拍后恢复服务剩余新合约首段 4 天');
+});

@@ -643,16 +643,25 @@ test('已结算历史：共同截止、不同周期、方向互换与零净收�
   await feed.sampleOnce();
   const current = feed.stateView().rows[0];
   assert.equal(current.historySource, 'settled');
+  assert.equal(current.settledStatus, 'ready');
   assert.equal(current.historyAsOf, START - 2 * HOUR);
   assert.equal(current.historyMeanAnn, 0.1314); // (3 * 0.0002 - 24 * 0.00001) * 365
-  assert.equal(current.stability?.grade, 'insufficient');
-  assert.equal(current.stability?.samples, 1);
+  assert.equal(current.stability?.source, 'settled');
+  assert.equal(current.stability?.stepHours, 8);
+  assert.equal(current.stability?.grade, 'high');
+  assert.equal(current.stability?.samples, 3);
+  assert.equal(current.stability?.spanHours, 24);
+  assert.equal(current.stability?.meanDiff, 0.1314); // 晚于共同截止的 0.5 费率绝不泄露进稳定度
+  assert.equal(current.stability?.sameDirPct, 100);
+  assert.equal(current.stability?.flips, 0);
   assert.equal(current.cost.paybackBasisUsed, 'settled');
   assert.ok(current.cost.paybackDays! > 0);
   assert.equal(feed.stateView({ paybackBasis: 'current' }).rows[0].cost.paybackBasisUsed, 'current');
   const inverse = await feed.detailView('crypto:CAP', { hours: 168, longVenue: 'binance', shortVenue: 'bybit' });
   assert.equal(inverse.selectedPair?.historyMeanAnn, -0.1314);
   assert.equal(inverse.settled?.netAnn7d, -0.1314);
+  assert.equal(inverse.selectedPair?.stability?.source, 'settled');
+  assert.equal(inverse.selectedPair?.stability?.meanDiff, -0.1314);
   assert.equal(inverse.selectedPair?.cost.paybackDays, null);
   assert.equal(inverse.selectedPair?.cost.paybackBasisUsed, 'settled');
   assert.equal(inverse.history.points.length, 1);
@@ -661,16 +670,26 @@ test('已结算历史：共同截止、不同周期、方向互换与零净收�
   for (const row of b.records) row.rate = 0.00008;
   const zero = await feed.detailView('crypto:CAP', { hours: 24 });
   assert.equal(zero.selectedPair?.historyMeanAnn, 0);
+  assert.equal(zero.selectedPair?.stability?.meanDiff, 0);
+  assert.equal(zero.selectedPair?.stability?.dominantDir, 'flat');
+  assert.equal(zero.selectedPair?.stability?.grade, 'low');
   assert.equal(zero.selectedPair?.cost.paybackDays, null);
   assert.equal(feed.stateView().rows[0].historyMeanAnn, 0);
   advance(HOUR + 1);
-  assert.equal(feed.stateView().rows[0].historySource, null, '命中窗口缓存也必须检查新鲜度');
-  assert.equal(feed.stateView().rows[0].cost.paybackBasisUsed, 'current');
+  const staleRow = feed.stateView().rows[0];
+  assert.equal(staleRow.historySource, null, '命中窗口缓存也必须检查新鲜度');
+  assert.equal(staleRow.settledStatus, 'stale');
+  assert.equal(staleRow.stability?.source, 'sampled');
+  assert.equal(staleRow.stability?.grade, 'insufficient');
+  assert.equal(staleRow.cost.paybackBasisUsed, 'current');
   a.freshUntil = START + 2 * HOUR;
   await feed.detailView('crypto:CAP');
   assert.equal(feed.stateView().rows[0].historySource, 'settled');
   stop();
-  assert.equal(feed.stateView().rows[0].historySource, null);
+  const stoppedRow = feed.stateView().rows[0];
+  assert.equal(stoppedRow.historySource, null);
+  assert.equal(stoppedRow.settledStatus, 'unavailable');
+  assert.equal(stoppedRow.stability?.source, 'sampled');
 });
 
 test('已结算历史：断档按窗口独立回退，末笔缺失、查询失败和合约换代不得复用', async t => {
@@ -805,6 +824,7 @@ test('无效合约整批拒绝后隔离重查，关停解除未完成的缓存�
   }
   assert.equal(feed.stateView({ search: 'CAP' }).rows[0].historySource, 'settled');
   assert.equal(feed.stateView({ search: 'BAD' }).rows[0].historySource, null);
+  assert.equal(feed.stateView({ search: 'BAD' }).rows[0].settledStatus, 'error');
   mode = 'hold';
   ts += HOUR;
   const running = feed.sampleOnce();
@@ -919,4 +939,270 @@ test('周期仍为 8h，结算时刻提前时重查历史，正常滚动不会�
   next += 8 * HOUR;
   await feed.sampleOnce();
   assert.equal(reads, 2);
+});
+
+test('自选与当前屏无条件插队、不因后台槽满被阻断，且后台追踪腿数受 300 腿上限约束', async t => {
+  let ts = START;
+  const batches: string[][] = [];
+  const requestedLegs = new Set<string>();
+  const pendingLeg = (key: string): PerpetualFundingLeg => {
+    const [exchange, symbol] = key.split(':');
+    return { key, exchange, symbol, identity: key, status: 'pending', fetchedAt: null, coverage: null, records: [], error: '', backfillComplete: false };
+  };
+  let mode: 'pending' | 'ready' = 'pending';
+  const feed = createFundingArbFeed({
+    now: () => ts, asyncHydrate: false, enableExternalFallback: false,
+    perpetual: () => ({
+      running: () => true,
+      liveQuotes: () => Array.from({ length: 220 }, (_, i) => [
+        makeQuote({ exchange: 'bybit', base: 'C' + i, symbol: 'C' + i + 'USDT', fundingRate: 0, fundingAt: ts - 1_000 }),
+        makeQuote({ exchange: 'binance', base: 'C' + i, symbol: 'C' + i + 'USDT', fundingRate: (i + 1) * 0.00001, fundingAt: ts - 1_000 }),
+      ]).flat(),
+      async fundingHistory(input) {
+        const { pairs } = input as { pairs: { longKey: string; shortKey: string; base: string }[] };
+        batches.push(pairs.map(p => p.base));
+        const legs: Record<string, PerpetualFundingLeg> = {};
+        for (const pair of pairs) {
+          for (const key of [pair.longKey, pair.shortKey]) {
+            requestedLegs.add(key);
+            const [exchange, symbol] = key.split(':');
+            legs[key] = mode === 'pending' ? pendingLeg(key) : fundingLeg(exchange, START, 8, 0.0001, symbol);
+          }
+        }
+        return { schemaVersion: 1, generatedAt: ts, legs };
+      },
+    }),
+  });
+  t.after(() => feed.close());
+
+  // 首轮后台填满 30 个 pending 活跃配对（最高净年化优先）
+  await feed.sampleOnce();
+  assert.equal(batches.length, 1);
+  assert.equal(batches[0].length, 30);
+  assert.ok(batches[0].includes('C219'), '后台优先选高实时净年化标的');
+  assert.ok(!batches[0].includes('C0'), '低净年化标的未进入首批');
+
+  // 后台活跃槽已满（30/30），此时加入自选 C0 并搜索 C5（匹配 C59..C50, C5）为当前可见屏：下一轮必须立刻按屏幕顺序插队
+  feed.saveWatchlist({ assetKey: 'crypto:C0', longVenue: 'bybit', shortVenue: 'binance' });
+  feed.stateView({ search: 'C5' }, { touch: true });
+  ts += 5_000;
+  await feed.sampleOnce();
+  assert.equal(batches.length, 2);
+  assert.equal(batches[1][0], 'C0', '自选对排在第一位无条件插队');
+  assert.equal(batches[1][1], 'C59', '当前可见屏第 1 行紧随自选插队，不被满额后台队列阻塞');
+  assert.equal(batches[1][2], 'C58', '当前可见行按屏幕展示顺序依次插队');
+
+  // 全部返回 ready 后连续轮转，总追踪腿数受 MAX_TRACKED_LEGS=300 上限约束（不刷爆 500 腿缓存）
+  mode = 'ready';
+  requestedLegs.clear();
+  for (let round = 0; round < 12; round++) {
+    ts += 5_000;
+    await feed.sampleOnce();
+  }
+  assert.ok(requestedLegs.size <= 300, `后台总追踪腿数应 <= 300，实际 ${requestedLegs.size}`);
+  assert.ok(requestedLegs.size >= 290, `应充分利用至多 300 腿预算，实际 ${requestedLegs.size}`);
+});
+
+test('settledStatus 精确区分回补中、历史不足、暂不支持、读取失败、已过期与暂不可用', async t => {
+  let ts = START;
+  let running = true;
+  const partialShort: PerpetualFundingLeg = {
+    ...fundingLeg('bybit', START, 8, 0.0001, 'SHORTUSDT'),
+    coverage: { from: START - 12 * HOUR, to: START },
+    backfillComplete: true,
+  };
+  const partialShortB: PerpetualFundingLeg = {
+    ...fundingLeg('binance', START, 8, 0.0003, 'SHORTUSDT'),
+    coverage: { from: START - 12 * HOUR, to: START },
+    backfillComplete: true,
+  };
+  const errLeg: PerpetualFundingLeg = {
+    key: 'bybit:ERRUSDT', exchange: 'bybit', symbol: 'ERRUSDT', identity: 'bybit:ERRUSDT',
+    status: 'error', fetchedAt: null, coverage: null, records: [], error: 'upstream 500',
+  };
+  const feed = createFundingArbFeed({
+    now: () => ts, asyncHydrate: false, enableExternalFallback: false,
+    perpetual: () => ({
+      running: () => running,
+      liveQuotes: () => [
+        makeQuote({ exchange: 'bybit', base: 'PEND', symbol: 'PENDUSDT', fundingAt: ts - 1_000 }),
+        makeQuote({ exchange: 'binance', base: 'PEND', symbol: 'PENDUSDT', fundingRate: 0.0004, fundingAt: ts - 1_000 }),
+        makeQuote({ exchange: 'bybit', base: 'SHORT', symbol: 'SHORTUSDT', fundingAt: ts - 1_000 }),
+        makeQuote({ exchange: 'binance', base: 'SHORT', symbol: 'SHORTUSDT', fundingRate: 0.0004, fundingAt: ts - 1_000 }),
+        makeQuote({ exchange: 'bybit', base: 'ERR', symbol: 'ERRUSDT', fundingAt: ts - 1_000 }),
+        makeQuote({ exchange: 'binance', base: 'ERR', symbol: 'ERRUSDT', fundingRate: 0.0004, fundingAt: ts - 1_000 }),
+        makeQuote({ exchange: 'kraken', base: 'KRK', symbol: 'PF_KRKUSD', quoteCurrency: 'USD', fundingAt: ts - 1_000 }),
+        makeQuote({ exchange: 'binance', base: 'KRK', symbol: 'KRKUSDT', fundingRate: 0.0004, fundingAt: ts - 1_000 }),
+      ],
+      async fundingHistory({ pairs }: any) {
+        const legs: Record<string, PerpetualFundingLeg> = {};
+        for (const key of new Set(pairs.flatMap((p: any) => [p.longKey, p.shortKey]))) {
+          const [exchange, symbol] = (key as string).split(':');
+          if (symbol === 'PENDUSDT') {
+            legs[key as string] = { key: key as string, exchange, symbol, identity: key as string, status: 'pending', fetchedAt: null, coverage: null, records: [], error: '', backfillComplete: false };
+          } else if (symbol === 'SHORTUSDT') {
+            legs[key as string] = exchange === 'bybit' ? partialShort : partialShortB;
+          } else if (symbol === 'ERRUSDT') {
+            legs[key as string] = exchange === 'bybit' ? errLeg : fundingLeg(exchange, START, 8, 0.0002, symbol);
+          }
+        }
+        return { schemaVersion: 1, generatedAt: ts, legs };
+      },
+    }),
+  });
+  t.after(() => feed.close());
+  await feed.sampleOnce();
+
+  assert.equal(feed.stateView({ search: 'PEND' }).rows[0].settledStatus, 'pending');
+  assert.equal(feed.stateView({ search: 'SHORT' }).rows[0].settledStatus, 'partial');
+  assert.equal(feed.stateView({ search: 'ERR' }).rows[0].settledStatus, 'error');
+  assert.equal(feed.stateView({ search: 'KRK' }).rows[0].settledStatus, 'unsupported');
+  running = false;
+  assert.equal(feed.stateView({ search: 'PEND' }).rows[0].settledStatus, 'unavailable');
+});
+
+test('跨周期已结算稳定度：4h/8h 错位、周期切换、抖动、翻转降档与不足时回退本地采样', async t => {
+  // 1) 4h vs 8h 错位 2 小时 + 恒定费率 -> 精确应计积分后无伪波动、高稳定
+  const makeCustomLeg = (exchange: string, records: { time: number; rate: number }[], from: number, to: number): PerpetualFundingLeg => ({
+    key: `${exchange}:CAPUSDT`, exchange, symbol: 'CAPUSDT', identity: `${exchange}:CAPUSDT`,
+    status: 'ready', fetchedAt: to, coverage: { from, to }, records, error: '', freshUntil: to + HOUR,
+  });
+  const from8d = START - 8 * 24 * HOUR;
+  const recs4hOffset: { time: number; rate: number }[] = [];
+  for (let t0 = from8d + 2 * HOUR; t0 <= START; t0 += 4 * HOUR) recs4hOffset.push({ time: t0, rate: 0.00005 }); // 4h 0.005% -> 10.95%/年
+  const recs8hJitter: { time: number; rate: number }[] = [];
+  for (let idx = 0, t0 = from8d; t0 <= START; idx++, t0 += 8 * HOUR) {
+    const jitter = idx === 0 || t0 === START ? 0 : (idx % 2 === 0 ? 25_000 : -25_000);
+    recs8hJitter.push({ time: t0 + jitter, rate: 0.0003 }); // 8h 0.03% -> 32.85%/年
+  }
+  const f1 = pairFeed(() => [
+    makeCustomLeg('bybit', recs4hOffset, from8d, START),
+    makeCustomLeg('binance', recs8hJitter, from8d, START),
+  ]);
+  t.after(() => f1.feed.close());
+  await f1.feed.sampleOnce();
+  const row1 = f1.feed.stateView({ window: '24h' }).rows[0];
+  assert.equal(row1.stability?.source, 'settled');
+  assert.equal(row1.stability?.stepHours, 8);
+  assert.equal(row1.stability?.grade, 'high');
+  assert.equal(row1.stability?.sameDirPct, 100);
+  assert.ok((row1.stability?.stdDiff ?? 1) < 0.01, `抖动与跨周期错位不应引入显著伪波动，stdDiff=${row1.stability?.stdDiff}`);
+
+  // 2) 窗口内周期切换（8h -> 1h）仍能正确对齐到 8h 公共桶
+  const recsSwitched: { time: number; rate: number }[] = [];
+  for (let t0 = from8d; t0 <= START - 16 * HOUR; t0 += 8 * HOUR) recsSwitched.push({ time: t0, rate: 0.00008 });
+  for (let t0 = START - 15 * HOUR; t0 <= START; t0 += HOUR) recsSwitched.push({ time: t0, rate: 0.00001 });
+  const f2 = pairFeed(() => [
+    makeCustomLeg('bybit', recsSwitched, from8d, START),
+    fundingLeg('binance', START, 8, 0.0003),
+  ]);
+  t.after(() => f2.feed.close());
+  await f2.feed.sampleOnce();
+  const row2 = f2.feed.stateView({ window: '24h' }).rows[0];
+  assert.equal(row2.stability?.source, 'settled');
+  assert.equal(row2.stability?.stepHours, 8);
+  assert.equal(row2.stability?.grade, 'high');
+  assert.equal(row2.stability?.stdDiff, 0);
+
+  // 3) 24h 内频繁正负交替翻号 -> 降出高稳；且 12h 周期（24h 仅 2 桶 < 3）不足时回退充分本地采样
+  const recsFlip = fundingLeg('binance', START, 8, 0.0003);
+  recsFlip.records[recsFlip.records.length - 1]!.rate = -0.0003;
+  recsFlip.records[recsFlip.records.length - 2]!.rate = 0.0004;
+  recsFlip.records[recsFlip.records.length - 3]!.rate = -0.0003;
+  const f3 = pairFeed(() => [fundingLeg('bybit', START, 8, 0), recsFlip]);
+  t.after(() => f3.feed.close());
+  await f3.feed.sampleOnce();
+  const row3 = f3.feed.stateView({ window: '24h' }).rows[0];
+  assert.equal(row3.stability?.source, 'settled');
+  assert.ok((row3.stability?.flips ?? 0) >= 2);
+  assert.notEqual(row3.stability?.grade, 'high');
+
+  const dir = mkdtempSync(join(tmpdir(), 'fa-settled-fallback-'));
+  let f4: ReturnType<typeof createFundingArbFeed> | null = null;
+  t.after(() => {
+    f4?.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const b0 = fundingArbBucketFloor(START);
+  const seed = openFundingArbStore({ dir, now: () => START, asyncHydrate: false, log: () => {} });
+  for (let i = 19; i >= 0; i--) {
+    seed.recordBuckets([
+      { assetKey: 'crypto:CAP', venue: 'bybit', annRate: 0.05, rate: 0.05 / 1095, intervalH: 12, spreadBps: 2, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
+      { assetKey: 'crypto:CAP', venue: 'binance', annRate: 0.45, rate: 0.45 / 1095, intervalH: 12, spreadBps: 2, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
+    ], b0 - i * FUNDING_ARB_STEP_MS);
+  }
+  seed.close();
+  f4 = createFundingArbFeed({
+    dir, now: () => START, asyncHydrate: false, enableExternalFallback: false,
+    perpetual: () => ({
+      running: () => true,
+      liveQuotes: () => [
+        makeQuote({ exchange: 'bybit', fundingIntervalHours: 12, fundingRate: 0.0001, fundingAt: START - 1_000 }),
+        makeQuote({ exchange: 'binance', fundingIntervalHours: 12, fundingRate: 0.0006, fundingAt: START - 1_000 }),
+      ],
+      async fundingHistory() {
+        const a12 = fundingLeg('bybit', START, 12, 0.0001);
+        const b12 = fundingLeg('binance', START, 12, 0.0006);
+        return { schemaVersion: 1, generatedAt: START, legs: { [a12.key]: a12, [b12.key]: b12 } };
+      },
+    }),
+  });
+  await f4.sampleOnce();
+  const row4 = f4.stateView({ window: '24h' }).rows[0];
+  assert.equal(row4.historySource, 'settled');
+  assert.equal(row4.stability?.source, 'sampled', '24h 下 12h 结算仅 2 桶不足 3 期时应回退充分本地 15m 稳定度');
+  assert.equal(row4.stability?.grade, 'high');
+  assert.equal(f4.stateView({ window: '3d' }).rows[0].stability?.source, 'settled', '3d 下 12h 结算达 6 期，恢复已结算稳定度');
+});
+
+test('onWake 唤醒 feed.loop() 迅速响应翻页，同步读取仍不发起网络请求', async t => {
+  let ts = START;
+  const batches: string[][] = [];
+  let stopped = false;
+  let wakes = 0;
+  const feed = createFundingArbFeed({
+    now: () => ts, asyncHydrate: false, enableExternalFallback: false, sampleIntervalMs: 60_000,
+    perpetual: () => ({
+      running: () => true,
+      liveQuotes: () => Array.from({ length: 40 }, (_, i) => [
+        makeQuote({ exchange: 'bybit', base: 'W' + i, symbol: 'W' + i + 'USDT', fundingRate: 0, fundingAt: ts - 1_000 }),
+        makeQuote({ exchange: 'binance', base: 'W' + i, symbol: 'W' + i + 'USDT', fundingRate: (i + 1) * 0.00002, fundingAt: ts - 1_000 }),
+      ]).flat(),
+      async fundingHistory(input) {
+        const { pairs } = input as { pairs: { base: string; longKey: string; shortKey: string }[] };
+        batches.push(pairs.map(p => p.base));
+        const legs: Record<string, PerpetualFundingLeg> = {};
+        for (const p of pairs) {
+          for (const key of [p.longKey, p.shortKey]) {
+            const [exchange, symbol] = key.split(':');
+            legs[key] = fundingLeg(exchange, START, 8, 0.0001, symbol);
+          }
+        }
+        return { schemaVersion: 1, generatedAt: ts, legs };
+      },
+    }),
+  });
+  t.after(() => { stopped = true; feed.close(); });
+
+  const loopDone = feed.loop({
+    stopped: () => stopped,
+    async pause(ms) {
+      wakes++;
+      // 首轮采样完成并进入轮询等待后，推进 1.5s 并模拟翻页搜索低排位币种 W0
+      if (wakes === 2) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+        ts += 1_500;
+        const before = batches.length;
+        feed.stateView({ search: 'W0' }, { touch: true });
+        assert.equal(batches.length, before, 'stateView 同步调用不直接发起网络请求');
+      } else if (wakes >= 3) {
+        stopped = true;
+      } else {
+        await new Promise(resolve => setTimeout(resolve, Math.min(ms, 5)));
+      }
+    },
+  });
+  await loopDone;
+  assert.ok(batches.length >= 2, '唤醒后应立即执行次轮 poll');
+  assert.equal(batches[1][0], 'W0', '唤醒后的 poll 应优先调度当前屏标的');
 });

@@ -25,6 +25,8 @@ export type FundingArbExecMode = 'taker' | 'maker';
 export type FundingArbVarTier = 'base' | '1k' | '100k';
 export type FundingArbPaybackBasis = 'hist' | 'current';
 export type FundingArbMetricBasis = 'settled' | 'hist' | 'current';
+export type FundingArbSettledStatus = 'ready' | 'pending' | 'partial' | 'stale' | 'error' | 'unsupported' | 'unavailable';
+export type FundingArbStabilitySource = 'settled' | 'sampled';
 export type FundingArbViewMode = 'bestPerAsset' | 'allPairs';
 export type FundingArbSortKey = 'gapDesc' | 'histGapDesc' | 'paybackAsc' | 'stabilityDesc' | 'openSpreadDesc';
 export type FundingArbStabilityFilter = 'all' | 'high' | 'medium_plus' | 'sufficient';
@@ -206,6 +208,8 @@ export interface FundingArbMarketSnapshot {
 
 export interface FundingArbPairStability {
   window: FundingArbWindow;
+  source?: FundingArbStabilitySource;
+  stepHours?: number;
   samples: number;
   spanHours: number;
   meanLongAnn: number;
@@ -275,6 +279,7 @@ export interface FundingArbOpportunityRow {
   historyMeanAnn: number | null;
   historySource: 'settled' | 'sampled' | null;
   historyAsOf: number | null;
+  settledStatus: FundingArbSettledStatus;
   stability: FundingArbPairStability | null;
   cost: FundingArbCostEstimate;
   book: FundingArbBookSpread;
@@ -291,6 +296,7 @@ export interface FundingArbBetterLegRecommendation {
   targetNetAnn: number;
   targetMeanDiff: number | null;
   targetGrade: FundingArbStabilityGrade | null;
+  targetStabilitySource?: FundingArbStabilitySource | null;
   liftAnn: number;
   liftBasis: FundingArbMetricBasis;
   switchCostBps: number | null;
@@ -518,6 +524,13 @@ export interface StabilitySampleInput {
   shortAnn: number;
 }
 
+export interface PairStabilityComputeOptions {
+  source?: FundingArbStabilitySource;
+  stepHours?: number;
+  minSamples?: number;
+  spanHoursOverride?: number;
+}
+
 /**
  * 计算任意有序对 (longVenue, shortVenue) 的带符号历史资金费差稳定性统计。
  * 所有均值/中位数/标准差/翻号基于 d_i = shortAnn - longAnn。
@@ -529,9 +542,13 @@ export function computePairStabilityFromArrays(
   n: number,
   window: FundingArbWindow,
   currentNetAnn: number | null = null,
+  opts?: PairStabilityComputeOptions,
 ): FundingArbPairStability | null {
   if (n <= 0) return null;
   const rule = FUNDING_ARB_WINDOW_RULES[window];
+  const source: FundingArbStabilitySource = opts?.source ?? 'sampled';
+  const stepHours = opts?.stepHours ?? FUNDING_ARB_STEP_MINUTES / 60;
+  const minSamples = opts?.minSamples ?? rule.minSamples;
 
   let sumLong = 0;
   let sumShort = 0;
@@ -545,7 +562,8 @@ export function computePairStabilityFromArrays(
   for (let i = 0; i < n; i++) {
     const la = longAnns[i]!;
     const sa = shortAnns[i]!;
-    const d = sa - la;
+    const rawD = sa - la;
+    const d = Math.abs(rawD) <= 1e-12 ? 0 : rawD;
     sumLong += la;
     sumShort += sa;
     sumDiff += d;
@@ -582,7 +600,9 @@ export function computePairStabilityFromArrays(
 
   const firstAt = ats[0]!;
   const lastAt = ats[n - 1]!;
-  const spanHours = round1(Math.max(0, lastAt - firstAt) / 3_600_000);
+  const spanHours = opts?.spanHoursOverride !== undefined
+    ? round1(Math.max(0, opts.spanHoursOverride))
+    : round1(Math.max(0, lastAt - firstAt) / 3_600_000);
 
   let dominantDir: FundingArbDominantDir = 'flat';
   if (meanDiff >= FUNDING_ARB_DOMINANT_DIR_MIN_ABS) dominantDir = 'positive';
@@ -599,7 +619,7 @@ export function computePairStabilityFromArrays(
     sameDirPct = round1((same / n) * 100);
   }
 
-  const sufficient = n >= rule.minSamples && spanHours >= rule.minSpanHours;
+  const sufficient = n >= minSamples && spanHours >= rule.minSpanHours;
   let grade: FundingArbStabilityGrade = 'insufficient';
   if (sufficient) {
     const absMean = Math.abs(meanDiff);
@@ -630,6 +650,8 @@ export function computePairStabilityFromArrays(
 
   return {
     window,
+    source,
+    stepHours,
     samples: n,
     spanHours,
     meanLongAnn,
@@ -856,13 +878,26 @@ export type PairStabilityLookup = (
   window: FundingArbWindow,
 ) => FundingArbPairStability | null;
 
-/** 仅返回双腿均覆盖指定窗口的已结算净年化。 */
+export interface PairSettledLookupResult {
+  ann: number;
+  asOf: number;
+  stability?: FundingArbPairStability | null;
+}
+
+/** 仅返回双腿均覆盖指定窗口的已结算净年化（及可选已结算稳定度）。 */
 export type PairSettledLookup = (
   long: FundingArbVenueLeg,
   short: FundingArbVenueLeg,
   window: FundingArbWindow,
   through?: number,
-) => { ann: number; asOf: number } | null;
+) => PairSettledLookupResult | null;
+
+/** 返回指定组合在指定窗口的已结算历史状态（列表透出“回补中 / 历史不足 / 暂不支持”等区分）。 */
+export type PairSettledStatusLookup = (
+  long: FundingArbVenueLeg,
+  short: FundingArbVenueLeg,
+  window: FundingArbWindow,
+) => FundingArbSettledStatus;
 
 /** 换腿比较必须在原组合和替代组合的共同窗口内进行，否则共用腿的新增结算也会被计为提升。 */
 export function comparableSettlements(
@@ -890,18 +925,27 @@ export function buildOpportunityRow(
     paybackBasis: FundingArbPaybackBasis;
     lookupStability?: PairStabilityLookup;
     lookupSettled?: PairSettledLookup;
+    lookupSettledStatus?: PairSettledStatusLookup;
     watchedId?: string | null;
   },
 ): FundingArbOpportunityRow {
   const netAnn = round6(shortLeg.annualized - longLeg.annualized);
   const rate8hPct = round4((netAnn / 1095) * 100);
   const dailyBps = round2((netAnn * 10_000) / 365);
-  const rawStability = options.lookupStability
+  const localStability = options.lookupStability
     ? options.lookupStability(longLeg.assetKey, longLeg.venue, shortLeg.venue, options.window)
     : null;
+  const settled = options.lookupSettled?.(longLeg, shortLeg, options.window) ?? null;
+  const rawStability = settled?.stability?.sufficient
+    ? settled.stability
+    : localStability?.sufficient
+      ? localStability
+      : (settled?.stability ?? localStability);
   const stability = attachCurrentDirectionFlip(rawStability, netAnn);
-  const sampled = stability?.sufficient ? stability : null;
-  const settled = options.lookupSettled?.(longLeg, shortLeg, options.window);
+  const sampled = localStability?.sufficient ? localStability : null;
+  const settledStatus: FundingArbSettledStatus = settled
+    ? 'ready'
+    : (options.lookupSettledStatus?.(longLeg, shortLeg, options.window) ?? 'unavailable');
   const cost = computePairCostEstimate(
     longLeg,
     shortLeg,
@@ -940,6 +984,7 @@ export function buildOpportunityRow(
     historyMeanAnn: settled?.ann ?? sampled?.meanDiff ?? null,
     historySource: settled ? 'settled' : sampled ? 'sampled' : null,
     historyAsOf: settled?.asOf ?? sampled?.latestAt ?? null,
+    settledStatus,
     stability,
     cost,
     book,
@@ -985,12 +1030,19 @@ export function evaluateBetterLegRecommendation(
       const targetNetAnn = round6(candShort.annualized - candLong.annualized);
       if (targetNetAnn <= 0) continue;
 
-      const targetStab = options.lookupStability
-        ? attachCurrentDirectionFlip(options.lookupStability(candLong.assetKey, candLong.venue, candShort.venue, options.window), targetNetAnn)
+      const localTargetStab = options.lookupStability
+        ? options.lookupStability(candLong.assetKey, candLong.venue, candShort.venue, options.window)
         : null;
+      const settledTarget = options.lookupSettled?.(candLong, candShort, options.window) ?? null;
+      const rawTargetStab = settledTarget?.stability?.sufficient
+        ? settledTarget.stability
+        : localTargetStab?.sufficient
+          ? localTargetStab
+          : (settledTarget?.stability ?? localTargetStab);
+      const targetStab = attachCurrentDirectionFlip(rawTargetStab, targetNetAnn);
       if (targetStab?.directionFlipped) continue;
 
-      // 换腿前后必须用同一口径，不能把一组已结算年化与另一组的采样或实时年化相减。
+      // 换腿前后必须用同一口径（L230），不能把一组已结算年化与另一组的采样或实时年化相减。
       const settled = useHistory ? comparableSettlements(
         options.lookupSettled, options.window, currentLong, currentShort, candLong, candShort,
       ) : null;
@@ -1001,10 +1053,10 @@ export function evaluateBetterLegRecommendation(
         liftBasis = 'settled';
         curMetric = settled.current;
         targetMetric = settled.target;
-      } else if (curStab?.sufficient && targetStab?.sufficient) {
+      } else if (curStab?.sufficient && localTargetStab?.sufficient) {
         liftBasis = 'hist';
         curMetric = curStab.meanDiff;
-        targetMetric = targetStab.meanDiff;
+        targetMetric = localTargetStab.meanDiff;
       }
       const liftAnn = round6(targetMetric - curMetric);
       if (liftAnn < minLift) continue;
@@ -1046,6 +1098,7 @@ export function evaluateBetterLegRecommendation(
         targetNetAnn,
         targetMeanDiff: liftBasis === 'current' ? null : targetMetric,
         targetGrade: targetStab?.grade ?? null,
+        targetStabilitySource: targetStab ? (targetStab.source ?? 'sampled') : null,
         liftAnn,
         liftBasis,
         switchCostBps,
@@ -1138,6 +1191,7 @@ export function buildAllCandidatePairs(
     paybackBasis: FundingArbPaybackBasis;
     lookupStability?: PairStabilityLookup;
     lookupSettled?: PairSettledLookup;
+    lookupSettledStatus?: PairSettledStatusLookup;
     watchlistMap?: ReadonlyMap<string, string>;
   },
 ): { allPairs: FundingArbOpportunityRow[]; multiVenueAssets: number } {

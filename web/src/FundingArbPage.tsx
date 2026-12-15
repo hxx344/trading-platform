@@ -91,8 +91,34 @@ interface PendingLegs {
 
 function historySourceLabel(row: FundingArbOpportunityRow): string {
   if (row.historySource === 'settled') return '已结算';
-  if (row.historySource === 'sampled') return '改用本地采样';
-  return '历史不足';
+  if (row.historySource === 'sampled') {
+    return row.settledStatus === 'pending' ? '改用本地采样（结算回补中）' : '改用本地采样';
+  }
+  switch (row.settledStatus) {
+    case 'pending': return '回补中';
+    case 'unsupported': return '暂不支持结算';
+    case 'error': return '读取失败';
+    case 'stale': return '历史已过期';
+    case 'unavailable': return '暂不可用';
+    default: return '历史不足';
+  }
+}
+
+function stabilitySourceText(row: FundingArbOpportunityRow): string {
+  if (row.stability?.source === 'settled') {
+    const step = row.stability.stepHours;
+    return step != null ? `已结算 ${step}h` : '已结算';
+  }
+  return '本地 15 分钟采样';
+}
+
+function stabilityCountText(row: FundingArbOpportunityRow): string {
+  if (!row.stability) return '';
+  if (row.stability.source === 'settled') {
+    const step = row.stability.stepHours;
+    return step != null ? `已结算 ${step}h · ${row.stability.samples} 期` : `已结算 · ${row.stability.samples} 期`;
+  }
+  return `本地 ${row.stability.samples} 桶`;
 }
 
 const SETTLED_STATUS_LABEL = {
@@ -362,7 +388,7 @@ function WatchlistCard({
         <div className="funding-arb-watch-metric">
           <span>净年化历史均值（{historyWindow}）</span>
           <strong>{opp ? `${fmtAnnPct(opp.historyMeanAnn)} · ${historySourceLabel(opp)}` : '—'}</strong>
-          {opp ? <span>本地 15 分钟采样 · {stabilityLabel(opp)}</span> : null}
+          {opp ? <span>{stabilitySourceText(opp)} · {stabilityLabel(opp)}</span> : null}
         </div>
         <div className="funding-arb-watch-metric">
           <span>实时开 / 平盘口价差</span>
@@ -701,7 +727,7 @@ function FundingArbDetailViewPanel({
                   <span className="funding-arb-kpi-sub">截至 {fmtDateTime(pair.historyAsOf)}</span>
                 ) : null}
                 <span className="funding-arb-kpi-sub">
-                  本地 15 分钟采样{' '}
+                  {stabilitySourceText(pair)}{' '}
                   <span className={`funding-arb-badge ${stabilityGradeTone(pair.stability?.grade)}`}>
                     {stabilityLabel(pair)}
                   </span>
@@ -804,7 +830,7 @@ function FundingArbDetailViewPanel({
           </>
         ) : (
           <TableEmpty>
-            暂无该组合的本地采样曲线。{detail.window} 稳定度至少需要 {FUNDING_ARB_WINDOW_RULES[detail.window].minSamples} 个双腿样本，跨度至少 {FUNDING_ARB_WINDOW_RULES[detail.window].minSpanHours} 小时。
+            暂无该组合的本地采样曲线。本地 15 分钟采样在 {detail.window} 窗口至少需要 {FUNDING_ARB_WINDOW_RULES[detail.window].minSamples} 个双腿样本、跨度至少 {FUNDING_ARB_WINDOW_RULES[detail.window].minSpanHours} 小时。
           </TableEmpty>
         )}
       </section>
@@ -1173,7 +1199,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
             </button>
           </div>
           <p className="funding-arb-subtitle">
-            历史均值优先用交易所已结算费率，缺失时用本地采样。稳定度仅用本地 15 分钟采样。最近采集 {fmtAge(data.capturedAt, now)}
+            历史均值与稳定度优先用交易所已结算费率，缺失时回退本地 15 分钟采样。最近采集 {fmtAge(data.capturedAt, now)}
           </p>
         </div>
 
@@ -1209,7 +1235,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
         </Callout>
       ) : null}
       {data.historyMeta.hydrating ? (
-        <Callout tone="info">正在后台分页加载近 7 天资金费历史，加载完成前部分稳定性指标将显示为样本不足。</Callout>
+        <Callout tone="info">正在后台分页加载近 7 天本地资金费采样，加载完成前未覆盖已结算历史的组合将暂示样本不足。</Callout>
       ) : null}
 
       {showHealth ? (
@@ -1520,7 +1546,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
                   <th>标的</th>
                   <th>做多 / 做空组合</th>
                   <th>实时净年化</th>
-                  <th>净年化历史均值 / 本地稳定度（{data.query.window}）</th>
+                  <th>净年化历史均值 / 稳定度（{data.query.window}）</th>
                   <th>实时开 / 平盘口</th>
                   <th>往返成本 & 回本</th>
                   <th>操作</th>
@@ -1578,7 +1604,11 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
                         <div className="funding-arb-cell-stack">
                           <div className="funding-arb-pair-label">
                             <span className="mono">{fmtAnnPct(row.historyMeanAnn)}</span>
-                            <span className="funding-arb-cell-sub">{historySourceLabel(row)}</span>
+                            {row.historySource === null && row.settledStatus === 'pending' ? (
+                              <span className="funding-arb-badge info">{historySourceLabel(row)}</span>
+                            ) : (
+                              <span className="funding-arb-cell-sub">{historySourceLabel(row)}</span>
+                            )}
                             {row.historyAsOf != null ? (
                               <span className="funding-arb-cell-sub">截至 {fmtDateTime(row.historyAsOf)}</span>
                             ) : null}
@@ -1590,7 +1620,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
                             {row.stability ? (
                               <span className="funding-arb-cell-sub">
                                 同向 {row.stability.sameDirPct !== null ? `${row.stability.sameDirPct.toFixed(0)}%` : '—'}
-                                {' · '}翻转 {row.stability.flips} · {row.stability.samples} 桶
+                                {' · '}翻转 {row.stability.flips} · {stabilityCountText(row)}
                               </span>
                             ) : null}
                             {row.stability?.directionFlipped ? (

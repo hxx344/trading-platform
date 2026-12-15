@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtempDisposableSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempDisposableSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { mergeDurations, orderUnitFiles, shardFiles, UNIT_PATTERNS as TEST_UNIT_PATTERNS } from '../scripts/test.ts';
 import { orderBrowserFiles, shardBrowserFiles } from '../scripts/test-browser.mjs';
@@ -58,6 +58,9 @@ test('CI 工作流静态防退化守卫：无注入、无默认重型触发、�
   assert.doesNotMatch(testBlock, /test:web-browser/, 'test 分片内不得串行运行浏览器测试');
   assert.match(testBlock, /needs:\s*platform-plan/, 'test 须依赖 platform-plan 不可变耗时快照');
   assert.match(browserBlock, /needs:\s*platform-plan/, 'web-browser 须依赖 platform-plan 不可变耗时快照');
+  assert.match(browserBlock, /--version \|\| rc=\$\?[\s\S]*?chrome-version\.status[\s\S]*?actions\/checkout[\s\S]*?test "\$\(cat "\$RUNNER_TEMP\/chrome-version\.status"\)" = 0[\s\S]*?npm run test:web-browser/,
+    '预读异常必须在运行浏览器测试前阻断分片');
+  assert.match(browserBlock, /NODE_COMPILE_CACHE: \$\{\{ runner\.temp \}\}\/node-compile-cache/);
   assert.doesNotMatch(testBlock, /actions\/cache\/restore/, 'test 分片不得各自独立模糊恢复缓存');
   assert.doesNotMatch(browserBlock, /actions\/cache\/restore/, 'web-browser 分片不得各自独立模糊恢复缓存');
   assert.match(testBlock, /ci-timings-test-\$\{\{\s*matrix\.shard\s*\}\}-attempt-\$\{\{\s*github\.run_attempt\s*\}\}/, 'test timings 产物名须带 run_attempt 防重跑 409');
@@ -150,6 +153,68 @@ test('CI 工作流静态防退化守卫：无注入、无默认重型触发、�
   assert.equal(drift.staleCount, 0, `scripts/test-durations.json 不应包含已删除文件（${drift.staleCount} 个）`);
   assert.ok(drift.missingUnitCount / unitFiles.length <= 0.15,
     `scripts/test-durations.json 缺失过多测试文件（${drift.missingUnitCount}/${unitFiles.length}），请运行 node scripts/ci-perf-audit.mjs --sync-durations`);
+});
+
+test('浏览器调度按每片可用进程分配长任务，单并发与双并发均无遗漏或重复', () => {
+  // #155 snapshot. With one aggregate queue per shard, XYZ and Apyx both landed in shard 3.
+  const times = {
+    'monitor-loading': 24514, asset: 18758, 'xyz-lab': 17447, 'apyx-vault-deploy': 16103,
+    loading: 12729, 'apyx-vault-binding': 10969, m50: 6799, daily: 2397,
+  };
+  const names = Object.keys(times).reverse();
+  const shards = [1, 2, 3].map(i => shardBrowserFiles(names, times, i, 3));
+  assert.deepEqual(shards.map(files => files.slice(0, 2)), [
+    ['monitor-loading', 'apyx-vault-deploy'], ['asset', 'loading'], ['xyz-lab', 'apyx-vault-binding'],
+  ]);
+  assert.deepEqual(shards[2].slice(2), ['m50']);
+  assert.deepEqual(shards.flat().sort(), names.toSorted());
+  const serial = [1, 2, 3].map(i => shardBrowserFiles(names, times, i, 3, 1));
+  assert.deepEqual(serial[2].slice(0, 2), ['xyz-lab', 'apyx-vault-deploy']);
+  assert.deepEqual(serial.flat().sort(), names.toSorted());
+});
+
+test('浏览器运行器实际按耗时顺序启动独立进程，保留计时和失败退出码', async () => {
+  using dir = mkdtempDisposableSync(join(tmpdir(), 'tp-browser-order-'));
+  mkdirSync(join(dir.path, 'scripts'));
+  mkdirSync(join(dir.path, 'web/browser'), { recursive: true });
+  for (const name of ['test-browser.mjs', 'test-timing-reporter.mjs']) {
+    copyFileSync(join(rootDir, 'scripts', name), join(dir.path, 'scripts', name));
+  }
+  const first = 'web/browser/z.test.mjs', second = 'web/browser/a.test.mjs';
+  writeFileSync(join(dir.path, 'scripts/test-durations.json'), JSON.stringify({ [first]: 100, [second]: 10 }));
+  for (const file of [first, second]) {
+    writeFileSync(join(dir.path, file), `
+      import test from 'node:test';
+      import { appendFileSync } from 'node:fs';
+      appendFileSync('order', '${file} ' + process.pid + '\\n');
+      test('${file}', () => {
+        if (process.env.TEST_EXPECT_FAILURE === '${file}') throw new Error('fixture failure');
+      });
+    `);
+  }
+  const timings = join(dir.path, 'out/times.json');
+  const execute = (fail: string) => promisify(execFile)(process.execPath, ['test-browser.mjs'], {
+    cwd: join(dir.path, 'scripts'),
+    env: {
+      ...process.env, NODE_TEST_CONTEXT: undefined, TP_BROWSER_CONCURRENCY: '1', BROWSER_SHARD: '1/1',
+      TP_BROWSER_WS_ENDPOINT: 'unused', TEST_DURATIONS_FILE: '', TEST_TIMINGS_OUT: timings, TEST_EXPECT_FAILURE: fail,
+    },
+  });
+  const { stdout } = await execute('');
+  assert.match(stdout, /z\.test\.mjs/);
+  const rows = readFileSync(join(dir.path, 'order'), 'utf8').trim().split('\n').map(s => s.split(' '));
+  assert.deepEqual(rows.map(r => r[0]), [first, second]);
+  assert.notEqual(rows[0][1], rows[1][1]);
+  const times = JSON.parse(readFileSync(timings, 'utf8'));
+  assert.ok(times[first] > 0 && times[second] > 0);
+  await assert.rejects(execute(first), { code: 1, stdout: /fixture failure/ });
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(timings, 'utf8'))), [second]);
+  // scripts/test.ts still loads the default export through Node's CLI.
+  const reporter = pathToFileURL(join(dir.path, 'scripts/test-timing-reporter.mjs')).href;
+  const cli = await promisify(execFile)(process.execPath, ['--test', `--test-reporter=${reporter}`, first], {
+    cwd: dir.path, env: { ...process.env, NODE_TEST_CONTEXT: undefined },
+  });
+  assert.ok(JSON.parse(cli.stdout)[first] > 0);
 });
 
 test('分片合并、浏览器 3 分片最长优先排序与动态 EWMA 耗时融合保持全覆盖无漏测', () => {

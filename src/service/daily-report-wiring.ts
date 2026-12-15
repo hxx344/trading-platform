@@ -27,6 +27,10 @@ const cleanText = (value: unknown, maxLen = 160): string | null => {
   return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
 };
 
+// A nullable fault is cleared only by an explicit null. Preserve missing or malformed fields as
+// unknown through projection so an incomplete payload cannot clear yesterday's warning.
+const faultText = (value: unknown) => value === null ? null : cleanText(value) ?? undefined;
+
 export interface DailyReportWiringInput {
   asset?: {
     state(): Promise<unknown>;
@@ -265,12 +269,14 @@ function projectOilRules(raw: unknown): Record<string, unknown> | null {
   if (raw.available === false) {
     return { available: false, error: cleanText(raw.error) };
   }
-  const rules = Array.isArray(raw.rules) ? raw.rules.filter(isObj) : [];
+  if (!Array.isArray(raw.rules) || !raw.rules.every(isObj)) return { available: false };
+  const rules = raw.rules;
   let liveCount = 0;
   let observingCount = 0;
   let reviewCount = 0;
   let blockedCount = 0;
-  const items = rules.slice(0, 10).map(r => {
+  const items: Json[] = [];
+  for (const r of rules) {
     const mode = strOrNull(r.mode);
     const observing = boolOrNull(r.observing) === true;
     const live = isObj(r.live) ? r.live : null;
@@ -280,8 +286,9 @@ function projectOilRules(raw: unknown): Record<string, unknown> | null {
     if (observing) observingCount += 1;
     if (phase === 'review') reviewCount += 1;
     if (blocked) blockedCount += 1;
+    if (items.length === 10) continue;
     const cfg = isObj(r.config) ? r.config : null;
-    return {
+    items.push({
       title: cleanText(r.title, 80),
       market: cfg ? strOrNull(cfg.market) : null,
       mode,
@@ -292,8 +299,8 @@ function projectOilRules(raw: unknown): Record<string, unknown> | null {
       blocked,
       problem: cleanText(r.problem),
       reason: live ? cleanText(live.reason) : null,
-    };
-  });
+    });
+  }
   return {
     available: raw.available ?? true,
     liveAvailable: boolOrNull(raw.liveAvailable),
@@ -334,7 +341,7 @@ function projectNativeState(raw: unknown): Record<string, unknown> | null {
     venues,
     ruleCount: rules.length,
     activeRuleCount: rules.filter(r => typeof r.phase === 'string' && r.phase !== 'ended').length,
-    reviewRuleCount: rules.filter(r => r.phase === 'review').length,
+    reviewRuleCount: Array.isArray(raw.rules) ? rules.filter(r => r.phase === 'review').length : null,
     portfolio: summary ? {
       readAt: numOrNull(portfolio?.readAt),
       configuredAccounts: numOrNull(summary.configuredAccounts),
@@ -342,8 +349,8 @@ function projectNativeState(raw: unknown): Record<string, unknown> | null {
       balanceComplete: boolOrNull(summary.balanceComplete),
       pairCount: numOrNull(summary.pairCount) ?? pairs.length,
       legCount: numOrNull(summary.legCount),
-      unmatchedCount: numOrNull(summary.unmatchedCount) ?? unmatched.length,
-      accountErrors: accountErrors.slice(0, 6),
+      unmatchedCount: numOrNull(summary.unmatchedCount) ?? (Array.isArray(portfolio?.unmatched) ? unmatched.length : null),
+      accountErrors: Array.isArray(portfolio?.accounts) ? accountErrors.slice(0, 6) : null,
       pairs: pairs.slice(0, 10).map(p => ({
         symbol: strOrNull(p.symbol) ?? strOrNull(p.base),
         longVenue: strOrNull(p.longVenue),
@@ -368,7 +375,7 @@ function projectDexState(raw: unknown): Record<string, unknown> | null {
   return {
     pairTotal: numOrNull(raw.pairTotal) ?? rows.length,
     activeCount: numOrNull(raw.activeCount) ?? active.length,
-    orphanCount: numOrNull(raw.orphanCount) ?? (Array.isArray(raw.orphans) ? raw.orphans.length : 0),
+    orphanCount: numOrNull(raw.orphanCount) ?? (Array.isArray(raw.orphans) ? raw.orphans.length : null),
     trading: trading ? {
       on: boolOrNull(trading.on),
       pairCount: Array.isArray(trading.pairs) ? trading.pairs.length : 0,
@@ -406,10 +413,10 @@ function projectDexLive(raw: unknown): Record<string, unknown> | null {
   const breakdown = isObj(raw.breakdown) ? raw.breakdown : null;
   return {
     enabled: settings ? boolOrNull(settings.on) : null,
-    halt: cleanText(raw.halt),
+    halt: faultText(raw.halt),
     pausedCount: isObj(raw.paused) ? Object.keys(raw.paused).length : 0,
-    keysProblem: cleanText(raw.keysProblem),
-    signerProblem: cleanText(raw.signerProblem),
+    keysProblem: faultText(raw.keysProblem),
+    signerProblem: faultText(raw.signerProblem),
     positionCount: positions.length,
     positions: positions.slice(0, 10).map(p => {
       const mark = typeof p.id === 'string' && marks && isObj(marks[p.id]) ? marks[p.id] as Json : null;
@@ -447,7 +454,7 @@ function projectDexScalp(raw: unknown): Record<string, unknown> | null {
   const slippage = all && isObj(all.slippageBps) ? all.slippageBps : null;
   return {
     enabled: config ? boolOrNull(config.on) : null,
-    halt: cleanText(raw.halt),
+    halt: faultText(raw.halt),
     pausedCount: isObj(raw.paused) ? Object.keys(raw.paused).length : 0,
     positionCount: positions.length,
     todayNetUsd: numOrNull(raw.todayNetUsd),
@@ -480,7 +487,7 @@ function projectDexArb(raw: unknown): Record<string, unknown> | null {
   return {
     enabled: config ? boolOrNull(config.enabled) ?? boolOrNull(config.on) : null,
     liveOn: boolOrNull(raw.liveOn),
-    liveHalt: cleanText(raw.liveHalt),
+    liveHalt: faultText(raw.liveHalt),
     summary: isObj(raw.summary) ? raw.summary : null,
     candidateCount: numOrNull(raw.candidateCount) ?? candidates.length,
     activeCount: numOrNull(raw.activeCount) ?? active.length,
@@ -653,7 +660,9 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
           const health = isObj(state) && isObj(state.health) ? state.health : null;
           const reconciliation = isObj(state) && isObj(state.reconciliation) ? state.reconciliation : null;
           const market = isObj(state) && isObj(state.market) ? state.market : null;
+          const positions = isObj(state) && isObj(state.positions) && Array.isArray(state.positions.rows) ? state.positions : null;
           out.bybit = {
+            running: true,
             state: isObj(state) ? {
               busy: boolOrNull(state.busy),
               rfqActive: boolOrNull(state.rfqActive),
@@ -670,8 +679,9 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
                   })),
                 } : {}),
               } : null,
-              positionCount: isObj(state.positions) && Array.isArray(state.positions.rows) ? state.positions.rows.length : 0,
-              positionsError: cleanText(state.positionsError),
+              positionCount: positions && Array.isArray(positions.rows) ? positions.rows.length : null,
+              positionsAt: numOrNull(positions?.at),
+              positionsError: faultText(state.positionsError),
               greeks: isObj(state.greeks) ? state.greeks : null,
               health: health ? {
                 available: boolOrNull(health.available),
@@ -684,7 +694,7 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
                 portfolioMarginMessage: cleanText(health.portfolioMarginMessage),
               } : null,
               reconciliation: reconciliation ? {
-                error: cleanText(reconciliation.error),
+                error: faultText(reconciliation.error),
                 lastSuccessAt: numOrNull(reconciliation.lastSuccessAt),
                 pendingOrders: numOrNull(reconciliation.pendingOrders),
               } : null,
@@ -767,8 +777,8 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
       return {
         status: state.status,
         mode: strOrNull(state.mode),
-        haltReason: cleanText(state.haltReason),
-        pauseReason: cleanText(state.pauseReason),
+        haltReason: faultText(state.haltReason),
+        pauseReason: faultText(state.pauseReason),
         marginGuarded: boolOrNull(state.marginGuarded),
         wsOutageGuarded: boolOrNull(state.wsOutageGuarded),
         venues: isObj(state.venues) ? state.venues : null,
@@ -792,7 +802,7 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
       };
       const fast = await read('report-summary');
       // 真实的空列表是有效读数。空对象和错误封装不能被投影器转换成正常的零仓。
-      const project = (state: unknown, live: unknown, scalp: unknown, arb: unknown) => {
+      const project = (state: unknown, live: unknown, scalp: unknown, arb: unknown, summary?: Json) => {
         const validRows = (value: unknown) => Array.isArray(value) && value.every(isObj);
         const result = {
           state: isObj(state) && validRows(state.rows) ? projectDexState(state) : null,
@@ -803,11 +813,21 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
             ? projectDexArb(arb) : null,
         };
         if (!Object.values(result).some(Boolean)) throw new Error('DEX 摘要缺少有效数据');
-        return result;
+        // Even non-empty arrays and old fault text can be stale when a reader has failed.
+        // Keep valid sibling views while withholding the explicitly degraded view in full.
+        const failed = (v: unknown) => isObj(v) && (v._degraded === true || v.available === false || !!strOrNull(v.error));
+        if (![summary, state, live, scalp, arb].some(failed)) return result;
+        return {
+          _degraded: true,
+          state: failed(summary) || failed(state) ? null : result.state,
+          live: failed(summary) || failed(live) ? null : result.live,
+          scalp: failed(summary) || failed(scalp) ? null : result.scalp,
+          arb: failed(summary) || failed(arb) ? null : result.arb,
+        };
       };
       if (fast && fast.status === 200 && isObj(fast.body)) {
         const body = fast.body;
-        return project(body.state, body.live, body.scalp, body.arb);
+        return project(body.state, body.live, body.scalp, body.arb, body);
       }
       // Backward compatibility when executor talks to an older DEX process without GET report-summary (404).
       // If fast failed (null / timeout / 5xx), do not fall through to 4 heavier IPC calls.
@@ -836,10 +856,10 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
       return {
         mode: state.mode,
         live: state.mode === 'live',
-        haltReason: cleanText(state.haltReason),
-        fault: cleanText(state.fault),
+        haltReason: faultText(state.haltReason),
+        fault: faultText(state.fault),
         lagging: boolOrNull(state.lagging),
-        rpcError: cleanText(state.rpcError),
+        rpcError: faultText(state.rpcError),
         consecutiveReverts: numOrNull(state.consecutiveReverts),
         today: today ? {
           gasSpentEth: numOrNull(today.gasSpentEth),
@@ -893,8 +913,8 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
           available: boolOrNull(exec.available),
           mode: strOrNull(exec.mode),
           status: strOrNull(exec.status),
-          haltReason: cleanText(exec.haltReason),
-          blockReason: cleanText(exec.blockReason),
+          haltReason: faultText(exec.haltReason),
+          blockReason: faultText(exec.blockReason),
           liveReady: boolOrNull(exec.liveReady),
           liveBlockersCount: Array.isArray(exec.liveBlockers) ? exec.liveBlockers.length : 0,
           summary: isObj(exec.summary) ? exec.summary : null,
@@ -902,8 +922,8 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
         flashLoop: isObj(flash) ? {
           status: strOrNull(flash.status),
           mode: strOrNull(flash.mode),
-          haltReason: cleanText(flash.haltReason),
-          lastError: cleanText(flash.lastError),
+          haltReason: faultText(flash.haltReason),
+          lastError: faultText(flash.lastError),
           activePositionCount: Array.isArray(flash.activePositions) ? flash.activePositions.length : 0,
           anchor: flashAnchor ? {
             effectiveAnchorCr: numOrNull(flashAnchor.effectiveAnchorCr),
@@ -932,7 +952,7 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
         running: boolOrNull(state.running),
         enabled: settings ? boolOrNull(settings.enabled) : null,
         solving: boolOrNull(state.solving),
-        roundError: cleanText(state.roundError),
+        roundError: faultText(state.roundError),
         lastRoundAt: numOrNull(state.lastRoundAt),
         round: round ? {
           at: numOrNull(round.at),

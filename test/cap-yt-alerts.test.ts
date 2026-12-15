@@ -668,6 +668,27 @@ test('PT 启动读库失败不覆盖旧游标，重试恢复未武装状态和�
   });
 });
 
+test('PT 读库恢复与链头失败同轮发生时保留扫描错误', () => {
+  const store = createCapYtStore();
+  try {
+    store.saveAlertConfig({ ...DEFAULT_CAP_YT_ALERT_CONFIG, enabled: true }, 0, 1000);
+    let unavailable = true;
+    const engine = createCapYtAlertEngine({
+      store: { ...store, getAlertStates: () => unavailable ? null : store.getAlertStates() },
+      now: () => 1000,
+    });
+    unavailable = false;
+    engine.recordPtScanFailure('链头不可用', 3000);
+    engine.evaluateSnapshot(makeSnapshot({ now: 3000 }), [], false, 3000);
+    assert.equal(engine.view().scan.ptOk, false);
+    assert.equal(engine.view().scan.ptError, '链头不可用');
+    assert.equal(engine.nextPtScanRange(100, 4000), null);
+    assert.equal(engine.view().scan.ptOk, true);
+  } finally {
+    store.close();
+  }
+});
+
 test('PT 关闭再启用不以空基线解除旧告警', async () => {
   await withTempDir('tp-cap-yt-pt-enable-', async dir => {
     const f = ptScanFixture(dir);

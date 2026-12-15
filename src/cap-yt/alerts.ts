@@ -898,7 +898,8 @@ export function createCapYtAlertEngine(options: CapYtAlertEngineOptions): CapYtA
     ptCursor = restorePtCursor(saved.get(META_PT_SCAN_CURSOR), at, saved.get('pt_buy_window')?.armed === false);
     ({ windowEntries, unknownBlockTimes } = ptCursor);
     reportedTxSet = new Set(ptCursor.reportedTxs);
-    ptScanError = ptWindowError(at) ?? (ptCursor.lastBlock === null ? null : '等待重启后首次增量扫描');
+    // 没有有效链头时可能已登记本轮扫描失败，稍后恢复读库不能消除该错误。
+    if (ptScanAt === null) ptScanError = ptWindowError(at) ?? (ptCursor.lastBlock === null ? null : '等待重启后首次增量扫描');
     morphoCreateCursor = parseBlockCursorMeta(saved.get(META_MORPHO_CREATE_CURSOR)?.meta ?? null);
     knownMorphoMeta = parseKnownMorphoMeta(saved.get(META_KNOWN_MORPHO_MARKETS)?.meta ?? null);
     knownMorphoSet = new Set(knownMorphoMeta.marketIds);

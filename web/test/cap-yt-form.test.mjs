@@ -62,6 +62,30 @@ test('保存与刷新乱序返回不能覆盖较新的来源失败或持仓，�
   receiver.publish({ ...live, generatedAt: 4000 }, target);
   receiver.publish({ ...live, generatedAt: 5000 }, target);
   assert.deepEqual(accepted, [failed, 'refresh']);
+  // GET 已解析但 React 尚未渲染，不能依赖渲染后的 observe 才知道 t7 已经到达。
+  const poll = { generatedAt: 7000, campaign: {}, market: { capPriceUsd: null }, position: {}, hedge: {}, sources: {} };
+  const parse = receiver.parse;
+  assert.equal(parse(poll), poll);
+  receiver.publish({ ...live, generatedAt: 6000 }, target);
+  assert.deepEqual(accepted, [failed, 'refresh']);
+});
+
+test('迟到的较新写应答不让服务器时间回退，持仓过期后仍不可用', () => {
+  let local = 5_000;
+  const receiver = createCapYtSnapshotReceiver(() => local);
+  const first = {
+    generatedAt: 89_000, staleAfterMs: 180_000, sources: { positions: { ok: true, at: 1000 } },
+    funding: [], scenarios: [], hedge: { positions: [] },
+  };
+  receiver.observe(first);
+  const current = snap => capYtDisplayAt(snap, receiver.serverNow(snap.generatedAt, local)).sources.positions.ok;
+  assert.equal(current(first), true);
+  local += 6000;
+  assert.equal(current(first), false);
+  let saved;
+  receiver.publish({ ...first, generatedAt: 90_000 }, { commit: snap => { saved = snap; } });
+  assert.equal(current(saved), false);
+  assert.equal(receiver.serverNow(saved.generatedAt, local), 95_000);
 });
 
 test('下一轮读取前 CAP 价格到期时，依赖旧价的估值和手动浮盈亏同步撤下', () => {

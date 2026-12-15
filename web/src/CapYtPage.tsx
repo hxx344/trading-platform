@@ -37,7 +37,6 @@ import {
   fmtUsd,
   fmtWalletTag,
   parseCapYtHistory,
-  parseCapYtSnapshot,
   parseCostBasisDraft,
   parseManualHedgeDraft,
   type CapYtChartTab,
@@ -78,6 +77,7 @@ const LIVE_ACCRUAL_MAX_MS = 120_000;
 /** 按当前日增速率逐秒外推的 $CAP 数量（以浏览器收到快照的本地时刻为基准，避开服务器与浏览器时钟偏差）。 */
 function LiveCapQty({ value, perDay, receivedAt, digits }: { value: number | null; perDay: number | null | undefined; receivedAt: number; digits: number }) {
   const now = useCoarseNow(1_000);
+  const [receiver] = useState(() => createCapYtSnapshotReceiver());
   if (value === null) return <>{fmtCapQty(null, digits)}</>;
   const elapsed = Math.min(LIVE_ACCRUAL_MAX_MS, Math.max(0, now - receivedAt));
   const extra = typeof perDay === 'number' && perDay > 0 ? (perDay * elapsed) / 86_400_000 : 0;
@@ -118,7 +118,7 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
   const snapRes = useLiveResource<CapYtSnapshotView>(CAP_YT_SNAPSHOT_PATH, {
     intervalMs: CAP_YT_POLL_MS,
     timeoutMs: CAP_YT_READ_TIMEOUT_MS,
-    parse: parseCapYtSnapshot,
+    parse: receiver.parse,
     onExpired,
   });
 
@@ -130,7 +130,6 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
     onExpired,
   });
 
-  const [receiver] = useState(createCapYtSnapshotReceiver);
   const mounted = useRef(false);
   useEffect(() => {
     mounted.current = true;
@@ -284,7 +283,7 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
   }
 
   // 用服务器时钟加浏览器经过时间复核有效期，避免本机时钟偏差。
-  const sourceNow = data.generatedAt + Math.max(0, now - receivedAt);
+  const sourceNow = receiver.serverNow(data.generatedAt, Math.max(now, receivedAt));
   const { campaign, position, hedge, wallets, scenarios, assetStatus, storage, sources, market, funding } = capYtDisplayAt(data, sourceNow);
   const autoOk = sources.positions.ok && assetStatus.positionsStatus !== 'unavailable';
   const positionsOk = autoOk && !storage.degraded;

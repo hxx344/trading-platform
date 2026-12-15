@@ -58,11 +58,25 @@ export function parseCapYtSnapshot(raw: unknown): CapYtSnapshotView {
 }
 
 /** 并行写入、刷新和轮询可能乱序返回。同毫秒无法判断先后时重新读取。 */
-export function createCapYtSnapshotReceiver() {
+export function createCapYtSnapshotReceiver(clock: () => number = Date.now) {
   let latestAt = -Infinity;
+  let serverOffset = -Infinity;
+  const observe = (snapshot: CapYtSnapshotView | null) => {
+    if (!snapshot) return;
+    latestAt = Math.max(latestAt, snapshot.generatedAt);
+    // 延迟收到的应答不能令服务器时间倒退，从而使同一份已过期持仓再次生效。
+    serverOffset = Math.max(serverOffset, snapshot.generatedAt - clock());
+  };
   return {
-    observe(snapshot: CapYtSnapshotView | null) {
-      if (snapshot) latestAt = Math.max(latestAt, snapshot.generatedAt);
+    observe,
+    serverNow(generatedAt: number, localNow: number) {
+      return Math.max(generatedAt, localNow + serverOffset);
+    },
+    parse(raw: unknown) {
+      // 轮询结果进入 React 的更新队列前就记录时间，避免同批到达的旧 POST 抢先提交。
+      const snapshot = parseCapYtSnapshot(raw);
+      observe(snapshot);
+      return snapshot;
     },
     publish(next: CapYtSnapshotView, target: { commit(value: CapYtSnapshotView): void; refresh(): Promise<void> }) {
       if (next.generatedAt < latestAt) return;
@@ -70,7 +84,7 @@ export function createCapYtSnapshotReceiver() {
         void target.refresh();
         return;
       }
-      latestAt = next.generatedAt;
+      observe(next);
       target.commit(next);
     },
   };

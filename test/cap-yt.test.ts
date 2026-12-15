@@ -1120,6 +1120,13 @@ test('PT 链头滞后或不可用时跨实例保留触发状态，补扫新买�
       assert.deepEqual(scans.at(-1), [101, 126]);
       assert.deepEqual(history(), ['warning']);
 
+      height = 125;
+      headAt = clock;
+      await feed.pollOnce();
+      assert.equal(feed.alertsView().scan.ptOk, false);
+      assert.equal(feed.alertsView().scan.ptLastScannedBlock, 126);
+      assert.equal(armed(), false);
+
       clock = t + 601_000;
       height = 151;
       failRpc = true;

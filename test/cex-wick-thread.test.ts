@@ -2,15 +2,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
-import { wickSessionHash } from '../src/cex-wick/engine.ts';
+import { wickSessionHash, type WickEngine } from '../src/cex-wick/engine.ts';
+import { CREDENTIALS_FILE, readFileFingerprint } from '../src/cex-wick/setup.ts';
 import { openWickLedgerReader, openWickStore } from '../src/cex-wick/store.ts';
 import { buildWickWorkerEngine, runWickWorker, type WickWorkerBuild } from '../src/cex-wick/worker-main.ts';
-import { isWickWorkerData, WICK_WORKER_EXIT_INVALID, WICK_WORKER_KIND, type WickWorkerData } from '../src/cex-wick/worker-protocol.ts';
+import { isWickWorkerData, WICK_WORKER_EXIT_INVALID, WICK_WORKER_KIND, type WickWorkerData, type WickWorkerLiveData } from '../src/cex-wick/worker-protocol.ts';
 import type { CatchVenueAdapter } from '../src/cex-wick/venues/types.ts';
 import { ContractError, accountKey, type AccountBinding } from '../src/contracts.ts';
 import type { RunContext } from '../src/executor-module.ts';
@@ -41,7 +42,7 @@ async function waitFor(check: () => boolean, label = '条件', timeoutMs = 5_000
   }
 }
 
-function workerData(dir: string): WickWorkerData {
+function workerData(dir: string): WickWorkerLiveData {
   return {
     kind: WICK_WORKER_KIND,
     dataDir: dir,
@@ -65,6 +66,100 @@ function workerData(dir: string): WickWorkerData {
     binanceCredentials: { apiKey: 'bnk1', apiSecret: 'bns1' },
   };
 }
+
+test('#218 默认 Worker 在两所挂单列表、Gate 规则加载或 Bitget 校时期间撤权，不再发私有请求', async t => {
+  const signal = new AbortController().signal;
+  const variants = ['remove', 'replace', 'prepare', 'valid'];
+  if (process.platform !== 'win32') variants.push('permissions');
+  for (const variant of variants) {
+    const dir = tempDir();
+    const platform = join(dir, BITGET_ACCOUNT_FILE);
+    const file = join(dir, CREDENTIALS_FILE);
+    writeFileSync(file, 'offline-test', { mode: 0o600 });
+    writeFileSync(platform, 'offline-test', { mode: 0o600 });
+    const { engine: workerEngine } = buildWickWorkerEngine({
+      ...workerData(dir), managed: false,
+      credentialsFingerprint: readFileFingerprint(file), platformBitgetFingerprint: readFileFingerprint(platform),
+    }, {
+      log: () => undefined, notify: () => undefined, onStateChange: () => undefined,
+      stopped: () => false, pause: async () => undefined,
+      claims: {
+        claim: async () => ({ granted: [], denied: [] }), release: () => undefined,
+        localBlocked: () => ({ byVenue: { gate: new Map(), bitget: new Map(), binance: new Map() }, reasonFor: () => null }),
+      },
+    });
+    const engine = workerEngine as WickEngine;
+    let release!: () => void;
+    const barrier = new Promise<void>(resolve => { release = resolve; });
+    const reads: string[] = [], writes: string[] = [], prepared: string[] = [];
+    const mock = t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+      const path = new URL(url).pathname;
+      if (init.method !== 'GET') {
+        writes.push(path);
+        throw new Error('已发出但回执丢失');
+      }
+      if (path.endsWith('/contracts') || path.endsWith('/public/time')) {
+        prepared.push(path);
+        if (variant === 'prepare') await barrier;
+        return path.endsWith('/contracts')
+          ? Response.json([{ name: 'WIF_USDT', type: 'direct', status: 'trading', order_price_round: '0.001', quanto_multiplier: '1' }])
+          : Response.json({ code: '00000', data: { serverTime: String(Date.now()) } });
+      }
+      reads.push(path);
+      await barrier;
+      return path.endsWith('/orders')
+        ? Response.json([{ contract: 'WIF_USDT', id: '123', text: 't-cwc1', size: '10', left: '10', price: '2', status: 'open' }])
+        : Response.json({ code: '00000', data: { entrustedList: [{
+          symbol: 'WIFUSDT', orderId: '123', clientOid: 'cwc1', side: 'buy', size: '10', baseVolume: '0', price: '2', state: 'live', cTime: String(Date.now()),
+        }] } });
+    });
+    try {
+      // 使用真实 Worker 装配与生产适配器，仅替换 HTTP，不启动 WS。
+      const orders = (['gate', 'bitget'] as const).map(venue => {
+        const clientOrderId = venue === 'gate' ? 't-cwc1' : 'cwc1';
+        engine.store.upsertOrder({
+          venue, mode: 'live', symbol: 'WIFUSDT', clientOrderId, exchangeOrderId: '123', role: 'catch', side: 'buy',
+          tier: 1, price: '2', qty: '10', filledQty: '0', accountedQty: '0', avgPrice: null, anchorPrice: '2',
+          targetBps: 0, positionId: null, status: 'unknown', createdAt: 1, updatedAt: 1, closedAt: null,
+        });
+        return { clientOrderId, adapter: engine['adapters'][venue]! };
+      });
+      engine['mode'] = 'live';
+      engine['status'] = 'halted';
+      if (variant === 'prepare') {
+        let sends = 0;
+        const attempts = orders.map(({ adapter, clientOrderId }) => adapter.cancelOrder('WIFUSDT', clientOrderId, {
+          signal, beforeSend: () => { sends++; },
+        }));
+        await waitFor(() => prepared.length === 2);
+        unlinkSync(file);
+        release();
+        for (const attempt of attempts) await assert.rejects(attempt, { kind: 'not-sent' });
+        assert.equal(sends, 0);
+        assert.deepEqual(reads, []);
+      } else {
+        await engine.stepOnce(signal);
+        await waitFor(() => reads.length === 2);
+        if (variant === 'remove') unlinkSync(file);
+        if (variant === 'replace') writeFileSync(platform, 'replaced-offline-test');
+        if (variant === 'permissions') chmodSync(file, 0o644);
+        release();
+        await waitFor(() => !engine['reconcileInFlight']);
+        assert.equal(reads.length, 2);
+      }
+      assert.equal(writes.length, variant === 'valid' ? 2 : 0, variant);
+      for (const { clientOrderId } of orders) {
+        assert.equal(engine.store.getOrder(clientOrderId)?.status, 'unknown');
+        assert.equal(engine.store.getOrder(clientOrderId)?.closedAt, null);
+      }
+    } finally {
+      release();
+      await engine.drain();
+      mock.mock.restore();
+      cleanDir(dir);
+    }
+  }
+});
 
 function inThread(build: WickWorkerBuild) {
   const spawned: { data: WickWorkerData; crash(message?: string): void; worker: WickWorkerLike }[] = [];

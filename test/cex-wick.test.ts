@@ -222,7 +222,7 @@ function makeDualUniverse(nowMs: number): UniverseSnapshot {
   };
 }
 
-function liveRig() {
+function liveRig(isCredentialsValid?: () => boolean) {
   const dir = tempDir();
   const signal = new AbortController().signal;
   const state = {
@@ -305,6 +305,7 @@ function liveRig() {
       dataDir: dir, gateAccountId: gate.adapter.accountId, bitgetAccountId: bitget.adapter.accountId,
       binanceSource: 'oil', binanceBinding: binding, adapters: { gate: gate.adapter, bitget: bitget.adapter },
       binance, feed, scanner, allowAutoResume: true, preflightRetryDelaysMs: [], now,
+      isCredentialsValid,
       onAlert: (_category, message) => state.alerts.push(message),
     });
   }
@@ -1241,6 +1242,195 @@ test('实盘停机后报价器已不记得的遗留接针单（停机后重启�
     assert.equal(engine.store.listActiveOrders('live', 'gate').length, 0);
     assert.equal(engine.stateView().status, 'halted');
   } finally {
+    await engine.drain();
+    cleanDir(dir);
+  }
+});
+
+async function settleHalt(engine: WickEngine) {
+  for (let i = 0; i < 200 && (i < 3 || engine['reconcileInFlight']); i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(engine['reconcileInFlight'], false, '巡检应结束');
+}
+
+async function liveMaker({ engine, signal, start, books, fill, gate, state }: ReturnType<typeof liveRig>) {
+  await engine.initialize(signal);
+  await start();
+  books();
+  const position = await fill('gate', 'buy', 40, 't-cwcmaker');
+  assert.equal(position?.status, 'hedged');
+  gate.adapter.placeLimit = async (request, { beforeSend }) => {
+    assert.ok(request.reduceOnly);
+    assert.equal(request.timeInForce, 'GTX');
+    beforeSend();
+    const maker: VenueOrderReport = {
+      venue: 'gate', orderId: '123', clientOrderId: request.clientOrderId, symbol: request.symbol, side: request.side,
+      positionSide: 'BOTH', quantity: request.quantity, price: request.price, averagePrice: null,
+      filledQuantity: '0', status: 'new', updateTime: state.at,
+    };
+    gate.openOrders.set(maker.clientOrderId, maker);
+    return maker;
+  };
+  await engine.unwinder.tick({ ...engine.stateView().config, unwindMode: 'maker_first' }, signal);
+  assert.equal(gate.openOrders.size, 1);
+  return { positionId: position!.id, order: [...gate.openOrders.values()][0]! };
+}
+
+test('#218 槽位重撤、平仓全撤和无槽位撤单在异步准备后复验，撤权保留原单并只告警一次', async () => {
+  for (const path of ['slot', 'maker', 'orphan']) {
+    let valid = true;
+    const rig = liveRig(() => valid);
+    const { engine, signal, dir, gate, state } = rig;
+    const blocked = testBarrier();
+    let prepared = 0, writes = 0;
+    try {
+      if (path === 'maker') {
+        await liveMaker(rig);
+      } else {
+        await engine.initialize(signal);
+        await startWithQuotes(rig);
+      }
+      const quoter = engine['venueRuntimes'].get('gate')!.quoter;
+      gate.adapter.cancelOrder = async () => { throw new Error('首次撤单超时'); };
+      if (path !== 'maker') {
+        engine['enterHalted']('场馆故障');
+        await settleHalt(engine);
+        if (path === 'orphan') {
+          quoter['slots'].clear();
+          quoter['orderToSlot'].clear();
+        }
+      }
+      gate.adapter.cancelOrder = async (_symbol, _id, opts) => {
+        prepared++;
+        await blocked.wait;
+        opts.beforeSend();
+        writes++;
+        return { missing: true };
+      };
+      state.at += 15_000;
+      if (path === 'maker') engine['enterHalted']('场馆故障');
+      else await engine.stepOnce(signal);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.ok(prepared > 0, path);
+      valid = false;
+      blocked.release();
+      await settleHalt(engine);
+      for (let i = 0; i < 2; i++) {
+        state.at += 5_000;
+        await engine.stepOnce(signal);
+      }
+      assert.equal(writes, 0, path);
+      assert.equal(state.alerts.filter(msg => msg.includes('停机巡检暂停')).length, 1, path);
+      assert.equal(engine.stateView().status, 'halted', path);
+      assert.equal(engine.store.listActiveOrders('live', 'gate').length, path === 'maker' ? 1 : 2, path);
+    } finally {
+      blocked.release();
+      await engine.drain();
+      cleanDir(dir);
+    }
+  }
+});
+
+test('#219 平仓撤单失败转人工，持续部分和重复回报不延长重撤窗口，SQLite 重启后仍按原号收敛', async () => {
+  const rig = liveRig();
+  const { engine, gate, signal, state, dir, open } = rig;
+  let reboot: WickEngine | undefined;
+  try {
+    const { positionId, order } = await liveMaker(rig);
+    const { clientOrderId } = order;
+    const attempts: number[] = [];
+    let recovered = false;
+    let report: VenueOrderReport = { ...order, status: 'partially-filled', filledQuantity: '4', averagePrice: '2', updateTime: state.at };
+    gate.adapter.cancelOrder = async (_symbol, id, opts) => {
+      assert.equal(id, clientOrderId);
+      assert.equal(opts.orderId, order.orderId);
+      opts.beforeSend();
+      attempts.push(state.at);
+      if (!recovered) throw new Error('撤单超时');
+      gate.openOrders.delete(id);
+      return { ...report, status: 'canceled', updateTime: state.at };
+    };
+    const haltAt = state.at += 12_000;
+    engine['enterHalted']('场馆故障');
+    await settleHalt(engine);
+    assert.equal(engine.store.getPosition(positionId)?.status, 'attention');
+    assert.deepEqual(attempts, [haltAt]);
+    for (const qty of ['4', '4', '8', '8']) {
+      state.at += 5_000;
+      report = { ...report, filledQuantity: qty, updateTime: state.at };
+      gate.openOrders.set(clientOrderId, report);
+      gate.emitOrder(report);
+      await settleHalt(engine);
+      assert.equal(engine.store.getOrder(clientOrderId)?.updatedAt, state.at);
+      await engine.stepOnce(signal);
+      await settleHalt(engine);
+      assert.equal(engine.store.getPosition(positionId)?.catchClosedQty, qty);
+      assert.equal(engine.store.getOrder(clientOrderId)?.closedAt, null);
+    }
+    assert.deepEqual(attempts, [haltAt, haltAt + 10_000, haltAt + 20_000]);
+    await engine.drain();
+    state.at += 100;
+    reboot = open();
+    await reboot.initialize(signal);
+    assert.equal(reboot.stateView().status, 'halted');
+    assert.equal(reboot.store.getOrder(clientOrderId)?.closedAt, null);
+    assert.equal(attempts.length, 4, '冷启动按原号重撤一次');
+    recovered = true;
+    const lastUpdate = reboot.store.getOrder(clientOrderId)?.updatedAt;
+    state.at += 5_000;
+    await reboot.stepOnce(signal);
+    await settleHalt(reboot);
+    assert.equal(attempts.length, 4, '刚发送的撤单仍在保护期内');
+    assert.equal(reboot.store.getOrder(clientOrderId)?.updatedAt, lastUpdate, '正常活动委托列表不伪造回报');
+    gate.emitOrder(report);
+    state.at += 5_000;
+    await reboot.stepOnce(signal);
+    await settleHalt(reboot);
+    assert.equal(attempts.length, 5);
+    assert.equal(reboot.store.getOrder(clientOrderId)?.status, 'canceled');
+    assert.equal(reboot.store.getOrder(clientOrderId)?.accountedQty, '8');
+    assert.equal(reboot.store.getPosition(positionId)?.catchClosedQty, '8');
+    assert.equal(reboot.store.getPosition(positionId)?.status, 'attention');
+    assert.equal(reboot.stateView().status, 'halted');
+    assert.equal(state.sends.length, 1, '转人工后不自动配平 Binance');
+  } finally {
+    await engine.drain();
+    await reboot?.drain();
+    cleanDir(dir);
+  }
+});
+
+test('#219 停机期间人工强平已发送且正在等待结果，超过保护期也不会被巡检撤掉', async () => {
+  const { engine, start, books, fill, dir, gate, signal, state } = liveRig();
+  const blocked = testBarrier();
+  try {
+    await engine.initialize(signal);
+    await start();
+    books();
+    const pos = await fill('gate', 'buy', 40, 't-cwcmanual');
+    engine['enterHalted']('场馆故障');
+    await settleHalt(engine);
+    let cancels = 0;
+    gate.adapter.cancelOrder = async () => { cancels++; throw new Error('不应撤单'); };
+    const place = gate.adapter.placeLimit;
+    gate.adapter.placeLimit = async (req, opts) => {
+      state.at += 12_000; // 模拟下单前的规则准备，不能吃掉本地发送后的保护期。
+      const receipt = await place(req, opts);
+      await blocked.wait;
+      return receipt;
+    };
+    const forced = engine.unwinder.forceUnwind(pos!.id, engine.stateView().config, signal);
+    await settleHalt(engine);
+    assert.equal(engine.store.listActiveOrders('live', 'gate')[0]?.createdAt, state.at);
+    state.at += 15_000;
+    await engine.stepOnce(signal);
+    await settleHalt(engine);
+    assert.equal(cancels, 0);
+    blocked.release();
+    books();
+    await forced;
+    assert.equal(engine.store.getPosition(pos!.id)?.catchClosedQty, '40');
+  } finally {
+    blocked.release();
     await engine.drain();
     cleanDir(dir);
   }

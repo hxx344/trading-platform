@@ -454,6 +454,7 @@ export class WickEngine {
   /** 最近一次进入 halted 的时刻；停机后的撤单巡检要让开停机当下发出的那次全撤。 */
   private haltedAt = 0;
   private readonly haltSweepLogged = new Map<string, { pending: number; at: number }>();
+  private haltCredentialsAlerted = false;
   private lastBalanceAt = 0;
   private lastBasisPollAt = 0;
   private lastPruneAt = 0;
@@ -539,6 +540,7 @@ export class WickEngine {
     });
 
     this.hedger = new WickHedger({
+      assertCredentialsIntact: () => this.assertCredentialsIntact(),
       binance: this.binance,
       binanceBinding: this.binanceBinding,
       feed: this.feed,
@@ -560,6 +562,7 @@ export class WickEngine {
     });
 
     this.unwinder = new WickUnwinder({
+      assertCredentialsIntact: () => this.assertCredentialsIntact(),
       adapters: this.adapters,
       binance: this.binance,
       hedger: this.hedger,
@@ -591,6 +594,7 @@ export class WickEngine {
       if (!adapter) continue;
 
       const quoter = new WickQuoter({
+        assertCredentialsIntact: () => this.assertCredentialsIntact(),
         venue,
         adapter,
         feed: this.feed,
@@ -1135,7 +1139,7 @@ export class WickEngine {
           if (!isTerminalOrderStatus(queried.status) && this.store.getOrder(ord.clientOrderId)?.closedAt === null) {
             try {
               const cancelRes = await rt.adapter.cancelOrder(ord.symbol, ord.clientOrderId, {
-                signal, beforeSend: () => undefined, orderId: queried.orderId || ord.exchangeOrderId,
+                signal, beforeSend: () => this.beforeCancel(ord.clientOrderId, ord.role), orderId: queried.orderId || ord.exchangeOrderId,
               });
               if ('missing' in cancelRes) {
                 queried = await rt.adapter.queryOrder(ord.symbol, ord.clientOrderId, { signal, orderId: queried.orderId || ord.exchangeOrderId });
@@ -1633,7 +1637,7 @@ export class WickEngine {
             createdAt: this.now(), updatedAt: this.now(), closedAt: null,
           }));
           const cancelRes = await rt.adapter.cancelOrder(orphan.symbol, orphan.clientOrderId, {
-            signal, beforeSend: () => undefined, orderId: orphan.orderId,
+            signal, beforeSend: () => this.beforeCancel(orphan.clientOrderId, role), orderId: orphan.orderId,
           });
           let finalRep: VenueOrderReport | null = null;
           if ('missing' in cancelRes) {
@@ -1806,10 +1810,15 @@ export class WickEngine {
     return out;
   }
 
-  private assertColdStartCredentialsIntact(): void {
+  private assertCredentialsIntact(): void {
     if (this.isCredentialsValid && !this.isCredentialsValid()) {
       throw new ContractError(409, 'credentials_revoked', '磁盘上的 CEX 接针凭据文件已被移除、改写或权限异常');
     }
+  }
+
+  private beforeCancel(clientOrderId: string, role: WickOrderRecord['role']): void {
+    this.assertCredentialsIntact();
+    if (role === 'unwind') this.unwinder.recordLiveAttempt(clientOrderId);
   }
 
   private async runLivePreflightWithRetry(signal: AbortSignal): Promise<VenueBalanceReads> {
@@ -1817,12 +1826,12 @@ export class WickEngine {
     let lastError: unknown;
     for (let attempt = 0; attempt < totalAttempts; attempt++) {
       if (signal.aborted || this.stopping) throw new Error('aborted');
-      this.assertColdStartCredentialsIntact();
+      this.assertCredentialsIntact();
       const attemptSignal = anySignal([signal], this.preflightTimeoutMs);
       try {
         return await this.runLivePreflight(attemptSignal, () => {
           attemptSignal.throwIfAborted();
-          this.assertColdStartCredentialsIntact();
+          this.assertCredentialsIntact();
         });
       } catch (error) {
         lastError = error;
@@ -3931,7 +3940,7 @@ export class WickEngine {
     for (const candidate of candidates) {
       if (signal.aborted || this.stopping) return;
       try {
-        const res = await rt.adapter.setLeverage(symbol, candidate, { signal });
+        const res = await rt.adapter.setLeverage(symbol, candidate, { signal, beforeSend: () => this.assertCredentialsIntact() });
         const confirmed = res.leverage;
         this.effectiveLeverageByKey.set(vKey, {
           targetLeverage,
@@ -3975,6 +3984,8 @@ export class WickEngine {
       [...this.venueRuntimes.values()].map(async rt => {
         try {
           const openList = await rt.adapter.allOpenOrdersDetailed({ signal });
+          if (this.stopping || signal.aborted) return;
+          this.assertCredentialsIntact();
           const openMap = new Map(openList.filter(o => o.clientOrderId.startsWith(rt.adapter.orderPrefix)).map(o => [o.clientOrderId, o]));
           await rt.quoter.reconcileStuckSlots(openMap, signal);
 
@@ -3983,6 +3994,7 @@ export class WickEngine {
             if (signal.aborted || this.stopping) break;
             if (openMap.has(ord.clientOrderId)) continue;
             if (this.now() - ord.updatedAt < 5_000) continue;
+            this.assertCredentialsIntact();
             try {
               const queried = await rt.adapter.queryOrder(ord.symbol, ord.clientOrderId, { signal, orderId: ord.exchangeOrderId });
               if (queried) {
@@ -4000,6 +4012,18 @@ export class WickEngine {
     );
   }
 
+  private canSweepHalted(signal: AbortSignal): boolean {
+    if (this.status !== 'halted' || this.mode !== 'live' || this.stopping || signal.aborted) return false;
+    if (!this.isCredentialsValid || this.isCredentialsValid()) return true;
+    if (!this.haltCredentialsAlerted) {
+      this.haltCredentialsAlerted = true;
+      const reason = 'CEX 接针凭据已失效或变更，停机巡检暂停，请立即人工核对挂单、成交与两腿持仓';
+      this.log(reason);
+      this.notifyAlert('cex-wick-fault', reason);
+    }
+    return false;
+  }
+
   /**
    * 实盘停机后的只减险巡检：停机时那一次全撤可能正好失败（停机原因常常就是场馆异常），
    * 所以按降级对账的节奏继续核对挂单与成交，并重发撤单直到全部落地：报价器槽位里的接针单、
@@ -4008,17 +4032,13 @@ export class WickEngine {
    * 不恢复报价，不主动推进平仓；撤销回报里带出的成交仍按原路径入账并配平 Binance 腿。
    */
   private sweepWhileHalted(at: number, signal: AbortSignal): void {
-    if (this.mode !== 'live' || this.reconcileInFlight) return;
-    // 凭据文件已被移除或改写时不再用它发任何请求（L207）。
-    if (this.isCredentialsValid && !this.isCredentialsValid()) return;
+    if (this.reconcileInFlight || !this.canSweepHalted(signal)) return;
     if (at - this.haltedAt < RECONCILE_DEGRADED_MS || at - this.lastReconcileAt < RECONCILE_DEGRADED_MS) return;
     this.reconcileInFlight = true;
     void (async () => {
       await this.reconcileLiveState(signal);
-      if (this.status !== 'halted' || this.stopping || signal.aborted) return;
-      await this.unwinder.cancelAllMakerUnwinds(signal, this.config).catch(() => undefined);
       for (const rt of this.venueRuntimes.values()) {
-        if (this.status !== 'halted' || this.stopping || signal.aborted) return;
+        if (!this.canSweepHalted(signal)) return;
         let pending = 0;
         let lastError: string | null = null;
         if (rt.quoter.activeOrderCount() > 0) {
@@ -4026,26 +4046,27 @@ export class WickEngine {
         }
         const slotted = new Set(rt.quoter.listSlotSummaries().map(slot => slot.clientOrderId));
         for (const order of this.store.listActiveOrders('live', rt.venue)) {
-          if (this.status !== 'halted' || this.stopping || signal.aborted) return;
-          if (this.isCredentialsValid && !this.isCredentialsValid()) return;
+          if (!this.canSweepHalted(signal)) return;
           const role = roleOfCatchClientOrderId(rt.venue, order.clientOrderId);
           if (slotted.has(order.clientOrderId) || !role) continue;
-          // 平仓单只撤已被平仓器放弃跟踪的遗留挂单：仓位正在评估（含停机期间的人工强平）或刚更新过的不碰。
-          if (role === 'unwind' && ((order.positionId !== null && this.unwinder.isEvaluating(order.positionId)) || this.now() - order.updatedAt < 2 * RECONCILE_DEGRADED_MS)) {
-            pending++;
-            continue;
-          }
           try {
-            const res = await rt.adapter.cancelOrder(order.symbol, order.clientOrderId, { signal, beforeSend: () => undefined, orderId: order.exchangeOrderId });
-            const final = 'missing' in res
-              ? await rt.adapter.queryOrder(order.symbol, order.clientOrderId, { signal, orderId: order.exchangeOrderId })
-              : res;
-            if (final) await this.ingestColdStartOrder(final, signal);
+            if (role === 'unwind') {
+              await this.unwinder.sweepHaltedOrder(order.clientOrderId, this.config, signal, 2 * RECONCILE_DEGRADED_MS);
+            } else {
+              const res = await rt.adapter.cancelOrder(order.symbol, order.clientOrderId, {
+                signal, beforeSend: () => this.beforeCancel(order.clientOrderId, role), orderId: order.exchangeOrderId,
+              });
+              const final = 'missing' in res
+                ? await rt.adapter.queryOrder(order.symbol, order.clientOrderId, { signal, orderId: order.exchangeOrderId })
+                : res;
+              if (final) await this.ingestColdStartOrder(final, signal);
+            }
           } catch (error) {
             lastError = sanitizeErrorText(error);
           }
           if (this.store.getOrder(order.clientOrderId)?.closedAt == null) pending++;
         }
+        if (!this.canSweepHalted(signal)) return;
         // 数量变化时或每分钟记一次，场馆长时间不确认时不刷屏。
         const last = this.haltSweepLogged.get(rt.venue);
         if (pending > 0 && (!last || last.pending !== pending || at - last.at >= 60_000)) {
@@ -4072,6 +4093,7 @@ export class WickEngine {
     this.status = 'halted';
     this.haltedAt = this.now();
     this.haltSweepLogged.clear();
+    this.haltCredentialsAlerted = false;
     this.cooldownResume?.abort();
     this.lossCooldownUntil = null;
     this.pauseReason = null;

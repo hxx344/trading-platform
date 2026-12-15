@@ -730,7 +730,7 @@ const peerEvent = { ...liveEvent, id: 'test-yy', name: '组合 2', leg1Symbol: '
 const signal = new AbortController().signal;
 type Ioc = Parameters<ExDivBinanceAdapter['placeIoc']>[0];
 
-function liveHarness(t: TestContext) {
+function liveHarness(t: TestContext, fetchImpl?: Parameters<typeof createDefaultBinanceAdapter>[0]) {
   const dataDir = mkdtempSync(join(tmpdir(), 'tp-exdiv-owned-'));
   let clock = Date.UTC(2026, 11, 28, 23);
   const now = () => clock;
@@ -763,7 +763,7 @@ function liveHarness(t: TestContext) {
   };
   const checks = { conflicts: [] as string[], onRead: () => {} };
   const start = () => createExDivEngine({
-    store, feed, accounts, hlClient, now, binanceAdapter,
+    store, feed, accounts, hlClient, now, ...(fetchImpl ? { fetchImpl } : { binanceAdapter }),
     externalOilConflicts: () => checks.conflicts,
     async remoteOilConflicts() { checks.onRead(); return []; },
   });
@@ -794,6 +794,88 @@ function liveHarness(t: TestContext) {
     },
     exitWindow() { clock = Date.UTC(2026, 11, 29, 1, 20); },
   };
+}
+
+for (const step of ['读取持仓模式', '校时'] as const) {
+  for (const change of ['规则停用', '设置修订', '降低分红', '越过建仓截止', '账户更换', '密钥更换', '取消', '首腿回报丢失', '首腿成交后过期'] as const) {
+    test(`Binance 默认连接器${step}后复核首腿授权，${change}`, async t => {
+      const retry = step === '校时';
+      const event = { ...liveEvent, path: retry ? 'B' : 'A' };
+      const posts: string[] = [];
+      const queries: string[] = [];
+      let pause!: () => void;
+      let resume!: () => void;
+      const paused = new Promise<void>(resolve => { pause = resolve; });
+      const released = new Promise<void>(resolve => { resume = resolve; });
+      let clock = 0;
+      const h = liveHarness(t, async (raw, init) => {
+        const { pathname, searchParams: p } = new URL(raw);
+        if (pathname.endsWith(retry ? '/time' : '/accountConfig')) {
+          pause();
+          await released;
+        }
+        if (pathname.endsWith('/accountConfig')) return Response.json({ dualSidePosition: false });
+        if (pathname.endsWith('/time')) return Response.json({ serverTime: clock });
+        if (pathname !== '/fapi/v1/order') throw new Error('意外请求');
+        if (init.method === 'GET') {
+          queries.push(p.get('origClientOrderId')!);
+          return Response.json({ code: -2013, msg: 'Order does not exist.' }, { status: 400 });
+        }
+        posts.push(p.get('newClientOrderId')!);
+        if (retry && posts.length === 1) return Response.json({ code: -1021, msg: 'timestamp' }, { status: 400 });
+        if (p.get('symbol') === event.leg1Symbol) {
+          h.exitWindow();
+          if (change === '首腿回报丢失') throw new Error('断线');
+        }
+        return Response.json({
+          symbol: p.get('symbol'), side: p.get('side'), type: p.get('type'), timeInForce: p.get('timeInForce'),
+          price: p.get('price'), positionSide: p.get('positionSide'), reduceOnly: false,
+          clientOrderId: p.get('newClientOrderId'), orderId: posts.length, status: 'FILLED',
+          origQty: p.get('quantity'), executedQty: p.get('quantity'), avgPrice: '25', updateTime: clock,
+        });
+      });
+      const saved = h.engine.upsertEvent(event);
+      // 仅推进 2ms，校时本身仍能通过 5s 时限。
+      clock = saved.cutoffUtcMs - 5 * 60_000 - 1;
+      h.setClock(clock);
+      h.arm();
+      await h.engine.refreshQuotes(signal);
+      const controller = new AbortController();
+      const run = h.engine.evaluateAutoRules(controller.signal);
+      assert.ok(await Promise.race([paused.then(() => true), run.then(() => false)]), '没有到达等待点');
+      if (change === '规则停用') h.engine.saveAutoRule({ eventId: event.id, enabled: false }, 'stop', 's2');
+      if (change === '设置修订') h.engine.saveSettings({ expectedRevision: 2, settings: { maxSingleNotionalUsd: 100 } }, 'cap', 's2');
+      if (change === '降低分红') h.engine.upsertEvent({ ...event, leg1DividendUsd: 0.01 });
+      if (change === '越过建仓截止') {
+        clock += 2;
+        h.setClock(clock);
+      }
+      if (change === '账户更换') h.credentials.apiKey = 'changed-fixture-key';
+      if (change === '密钥更换') h.credentials.apiSecret = 'changed-fixture-secret';
+      if (change === '取消') controller.abort();
+      resume();
+      await run;
+      const job = h.store.listJobs()[0]!;
+      const id = job.legs[0]!.clientOrderId;
+      const refused = retry ? [id] : [];
+      if (change === '首腿回报丢失') {
+        assert.deepEqual(posts, [...refused, id]);
+        assert.deepEqual(queries, [id]);
+        assert.equal(job.status, 'attention');
+        assert.equal(job.legs[0]!.status, 'uncertain');
+        assert.equal(h.store.listActivePositions()[0]!.status, 'attention');
+      } else if (change === '首腿成交后过期') {
+        assert.deepEqual(posts, [...refused, id, job.legs[1]!.clientOrderId]);
+        assert.equal(job.status, 'completed', job.message ?? '');
+      } else {
+        assert.deepEqual(posts, refused);
+        assert.deepEqual(queries, []);
+        assert.equal(job.status, 'failed');
+        assert.match(job.message ?? '', change === '取消' ? /持仓模式读取失败|时钟同步失败/ : /发送前守卫拒绝/);
+        assert.equal(h.store.listActivePositions().length, 0);
+      }
+    });
+  }
 }
 
 test('等待远端核仓期间其他模块占用同一合约，写入意图前须再次拦截', async t => {

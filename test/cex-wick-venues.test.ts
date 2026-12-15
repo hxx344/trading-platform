@@ -844,6 +844,13 @@ test('Bitget adapter disables in-place modify and REST enforces market limits, >
   await rest.cancelAllOpenOrders('WIFUSDT', { signal: ac.signal, beforeSend: () => undefined });
   assert.deepEqual(batchCancelChunks.map(c => c.length), [50, 5]);
 
+  // #218 第一批已发，此时撤权只能拦截下一批，不能把整笔归为未发送。
+  let guards = 0;
+  await assert.rejects(rest.cancelAllOpenOrders('WIFUSDT', {
+    signal: ac.signal, beforeSend: () => { if (++guards === 2) throw new Error('凭据已吊销'); },
+  }), { kind: 'uncertain' });
+  assert.deepEqual(batchCancelChunks.map(c => c.length), [50, 5, 50]);
+
   // cancelOrder identity mismatch retries once then classifies uncertain
   cancelMode = 'mismatch';
   await assert.rejects(

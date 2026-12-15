@@ -366,6 +366,12 @@ export function openCexWick(
     return true;
   };
 
+  function assertActiveCredentials(id: ResolvedIdentity): void {
+    if (activeIdentity !== id || !isCredentialsIntact()) {
+      throw new ContractError(409, 'credentials_missing', 'CEX 接针凭据已失效或变更，请核对挂单和持仓，重新保存配置后再启动');
+    }
+  }
+
   const notifyWake = () => {
     const fn = wakeLoop;
     wakeLoop = null;
@@ -735,7 +741,7 @@ export function openCexWick(
       const gateCreds = id.gate.credentials;
       out.gate = createGateVenueAdapter({
         accountId: id.gate.accountId,
-        credentials: () => gateCreds,
+        credentials: () => activeIdentity === id && isCredentialsIntact() ? gateCreds : null,
         ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
         ...(options.wsFactory ? { wsFactory: options.wsFactory } : {}),
         now,
@@ -745,7 +751,7 @@ export function openCexWick(
       const bgCreds = id.bitget.credentials;
       out.bitget = createBitgetVenueAdapter({
         accountId: id.bitget.accountId,
-        credentials: () => bgCreds,
+        credentials: () => activeIdentity === id && isCredentialsIntact() ? bgCreds : null,
         ...(source.bitgetMarket ? { market: source.bitgetMarket } : {}),
         ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
         ...(options.wsFactory ? { wsFactory: options.wsFactory } : {}),
@@ -755,13 +761,16 @@ export function openCexWick(
     return out;
   }
 
-  function liveBinanceConnector(id: ResolvedIdentity): VenueConnector {
+  function liveBinanceConnector(id: ResolvedIdentity, usage: 'active' | 'verify-draft'): VenueConnector {
     return options.createBinance
       ? options.createBinance(id.binanceCredentials)
       : createBinanceConnector({
           nativeSpreads: true,
           allowMultiplierCrypto: true,
-          credentials: () => id.binanceCredentials,
+          credentials: () => {
+            if (usage === 'active') assertActiveCredentials(id);
+            return id.binanceCredentials;
+          },
           ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
         });
   }
@@ -797,7 +806,7 @@ export function openCexWick(
         log: line => hooks.log(`[cex-wick] ${line}`),
       });
     }
-    const binanceConnector = liveBinanceConnector(id);
+    const binanceConnector = liveBinanceConnector(id, 'active');
     const useArbiter = needsArbiter(id);
     const claims: WickL205Claims | undefined = useArbiter
       ? {
@@ -824,12 +833,8 @@ export function openCexWick(
       ...(options.wsFactory ? { wsFactory: options.wsFactory } : {}),
       ...(options.recordingSinkFactory ? { recordingSinkFactory: options.recordingSinkFactory } : {}),
       now,
-      beforeStartCheck: () => {
-        if (!isCredentialsIntact()) {
-          throw new ContractError(409, 'credentials_missing', '磁盘上的 CEX 接针凭据文件已被移除、改写，或复用平台 Bitget 账户已变更，请重新保存配置后再启动');
-        }
-      },
-      isCredentialsValid: isCredentialsIntact,
+      beforeStartCheck: () => assertActiveCredentials(id),
+      isCredentialsValid: () => activeIdentity === id && isCredentialsIntact(),
       allowAutoResume,
       onAlert: (category, text) => {
         try { hooks.notify(category, text); } catch { /* ignore */ }
@@ -1019,7 +1024,7 @@ export function openCexWick(
         const config = engine?.stateView().config ?? threadHandle?.mirror?.state.config;
         if (!config || (config.venues.gate.enabled && config.venues.bitget.enabled)) {
           try {
-            await verifySharedBinanceMode(liveBinanceConnector(nextIdentity), nextIdentity.binanceBinding, AbortSignal.timeout(VERIFY_TIMEOUT_MS));
+            await verifySharedBinanceMode(liveBinanceConnector(nextIdentity, 'verify-draft'), nextIdentity.binanceBinding, AbortSignal.timeout(VERIFY_TIMEOUT_MS));
           } catch (cause) {
             if (cause instanceof ContractError) throw cause;
             throw new ContractError(503, 'binance_unavailable', `暂时无法核实 Binance 双向持仓模式：${sanitizeErrorText(cause, 140)}`);
@@ -1612,6 +1617,7 @@ export function openCexWick(
       }
 
       const failed: string[] = [];
+      const beforeSend = () => assertActiveCredentials(id);
       const cancelSymbolOnce = async (symbol: string, stageLabel: string): Promise<boolean> => {
         try {
           // For shared platform Gate/Bitget, only cancel prefixed orders individually if Gate lacks prefix filtering.
@@ -1621,7 +1627,7 @@ export function openCexWick(
               await adapter.cancelOrder(symbol, ord.clientOrderId, {
                 orderId: ord.orderId,
                 signal: AbortSignal.timeout(callTimeout()),
-                beforeSend: () => undefined,
+                beforeSend,
               });
             }
             return true;
@@ -1629,7 +1635,7 @@ export function openCexWick(
             if (adapter.cancelAllOpenOrders) {
               await adapter.cancelAllOpenOrders(symbol, {
                 signal: AbortSignal.timeout(callTimeout()),
-                beforeSend: () => undefined,
+                beforeSend,
               });
               return true;
             }
@@ -1638,7 +1644,7 @@ export function openCexWick(
               await adapter.cancelOrder(symbol, ord.clientOrderId, {
                 orderId: ord.orderId,
                 signal: AbortSignal.timeout(callTimeout()),
-                beforeSend: () => undefined,
+                beforeSend,
               });
             }
             return true;

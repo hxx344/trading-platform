@@ -15587,7 +15587,7 @@ test('R3 动态折价阶梯入场：渐进负债解锁、休市双口径防震�
         nowMs += 30_000;
         chain.blockTimestampSec = Math.floor(nowMs / 1000);
         chain.morphoMarket!.lastUpdate = BigInt(chain.blockTimestampSec);
-        snap = makeSnapshot({ now: nowMs, blockNumber: blk, cappedCr: 0.99, vaultRate: 1.45, apyInApx: 1.43, apxBuy: 0.9135, apxSell: 0.91 });
+        snap = makeSnapshot({ now: nowMs, blockNumber: blk, cappedCrUpdatedAt: crAtMs, cappedCr: 0.99, vaultRate: 1.45, apyInApx: 1.43, apxBuy: 0.9135, apxSell: 0.91 });
         snap.morpho.markets[0]!.lastUpdate = nowMs;
         snap.morpho.markets[0]!.borrowRatePerSecondRaw = '3000000000';
         await exec.refreshWalletOnchainState(new AbortController().signal, true);
@@ -16406,6 +16406,110 @@ test('Flash-Loop manualDeLoop 无视借款利息并在高 Gas (200 gwei > 80 gwe
   }
 });
 
+for (const entry of ['自动', '手动', '未配置 Binance 的自动'] as const) {
+  test(`循环贷${entry}开仓签名前必须仍有新鲜 STRC 与实时理论 CR，日盘同值 capped CR 不能替代`, async () => {
+    const dir = tempDir();
+    const withBook = entry !== '未配置 Binance 的自动';
+    let now = 1_800_000_000_000;
+    const chain = defaultMockChain({ usdcBalance: 60_000_000_000n, morphoAvailableUsdc: 120_000_000_000n });
+    const snap = makeSnapshot({ now, apxBuy: 0.88, morphoLiquidityUsdc: 120_000, morphoUtilization: 0.15, morphoBorrowApy: 0.16 });
+    snap.strc.primaryVenue = 'binance';
+    const binance = makeFakeBinance({ bid: '99.90', ask: '100.10', now: () => now, shortQty: '0', longQty: '0', openOrders: [], placed: [] });
+    const builderCalls: Array<{ url: string; method: string; sig: string | null; body: Record<string, unknown> }> = [];
+    const engine = new ApyxFlashLoopEngine({
+      dataDir: dir, getMonitorSnapshot: () => snap, now: () => now,
+      ...(withBook ? { binance, binanceBinding: BINANCE_BINDING } : {}),
+      createRpcClient: () => makeFakeRpc(chain),
+      fetchImpl: makeRouterAndBuilderFetch({
+        paraswapOpenOut: 118_000n * 10n ** 18n, pendleOpenOut: 117_000n * 10n ** 18n,
+        paraswapCloseOut: 1n, pendleCloseOut: 1n, builderCalls,
+      }),
+      sleep: async () => undefined, log: () => undefined,
+    });
+    try {
+      await engine.setupWallet(BASE_WALLET);
+      await engine.saveConfig({
+        requestId: 'strc-cfg', expectedRevision: 1,
+        config: { ...DEFAULT_FLASH_LOOP_CONFIG, enableBinanceHedge: withBook, equityPerTradeUsdc: 45_000, maxTotalDebtUsdc: 300_000 },
+      }, 'strc');
+      const host = engine as unknown as {
+        startBlockWatcher(): void;
+        evaluateBlock(block: number, signal: AbortSignal): Promise<void>;
+        ensureWalletOnDisk(expected: { operatorPrivateKey: string }): { operatorPrivateKey: string } | null;
+        hedger: { readBook(signal: AbortSignal): Promise<unknown>; lastQuote: unknown };
+      };
+      // 由用例逐次驱动真实开仓入口，避免后台首次轮询同时评估同一块。
+      host.startBlockWatcher = () => {};
+      const started = await engine.start({
+        requestId: 'strc-start', mode: 'live', expectedRevision: 2, confirmWallet: VAULT_ADDR,
+        ...(withBook ? { confirmBinanceAccount: BINANCE_BINDING.accountId } : {}),
+      }, 'strc');
+      const signal = new AbortController().signal;
+      let simulated = false, signingKeyReads = 0;
+      const readWallet = host.ensureWalletOnDisk.bind(engine);
+      host.ensureWalletOnDisk = expected => {
+        const wallet = readWallet(expected);
+        if (!wallet) return null;
+        return { ...wallet, get operatorPrivateKey() {
+          if (simulated) signingKeyReads++;
+          return wallet.operatorPrivateKey;
+        } };
+      };
+      let age = 19_999;
+      const quote = binance.quote.bind(binance);
+      binance.quote = async (...args) => ({ ...await quote(...args), receivedAt: now - age });
+      const balance = binance.accountBalance!.bind(binance);
+      for (const change of ['margin', 'simulation', 'lost', 'source', 'refresh'] as const) {
+        if (!withBook && change === 'margin') continue;
+        simulated = false;
+        age = change === 'source' || change === 'lost' ? 0 : 19_999;
+        snap.sources.strc.ok = true;
+        snap.sources.strc.at = withBook ? now : now - age;
+        snap.protocol.strcRefSource = 'binance_kline';
+        const start = now;
+        binance.accountBalance = async (...args) => {
+          if (change === 'margin' || change === 'refresh') now += 2;
+          if (change === 'refresh') {
+            age = 0;
+            await host.hedger.readBook(signal);
+          }
+          return balance(...args);
+        };
+        chain.onEstimateGas = () => {
+          simulated = true;
+          if (change === 'simulation' || change === 'source' || change === 'lost' || !withBook) now += 2;
+          if (change === 'lost') {
+            if (withBook) host.hedger.lastQuote = null;
+            else snap.sources.strc.ok = false;
+          }
+          if (change === 'source') snap.protocol.strcRefSource = 'hyperliquid_kline';
+          if (!withBook && change === 'refresh') snap.sources.strc.at = now;
+        };
+        const open = () => entry === '手动'
+          ? engine.manualTrigger({ requestId: 'strc-' + change, confirmWallet: VAULT_ADDR, expectedSessionId: started.sessionId! }, 'strc')
+          : host.evaluateBlock(chain.blockNumber, signal);
+        if (change !== 'refresh') {
+          await assert.rejects(open, { code: change === 'source' ? 'live_anchor_missing' : 'strc_stale' });
+          assert.equal(signingKeyReads, 0);
+          assert.equal(builderCalls.length, 0);
+          assert.equal(chain.sendRawTxCalls, 0);
+          assert.equal(engine.store.listPendingExecTxs('live').length, 0);
+        } else {
+          await open();
+          assert.ok(signingKeyReads > 0);
+          assert.ok(builderCalls.length > 0);
+          assert.equal(engine.store.listPendingExecTxs('live').length, 1);
+        }
+        assert.equal(now - start, 2, change);
+        assert.equal(simulated, true, change);
+      }
+    } finally {
+      await engine.drain();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 test('executeOpenLoop 在报价、对冲规则、保证金和预模拟等待后只用新鲜资金费，签名前按实际规模复核净 EV', async () => {
   const dir = tempDir('apyx-fl-ev-hl-funding-');
   let nowMs = 1_800_000_000_000;
@@ -16427,7 +16531,9 @@ test('executeOpenLoop 在报价、对冲规则、保证金和预模拟等待后�
     },
   });
   const makeEvSnap = (hlFunding: number) => {
-    const s = makeSnapshot({ now: nowMs, blockNumber: blk, cappedCr: 0.99, apxBuy: 0.905, apyInApx: 1.44, fundingAnnualized: null });
+    // 只推进资金费时钟，盘口基准与链上钱包始终属于同一 CR 轮次。
+    const s = makeSnapshot({ now: nowMs, blockNumber: blk, cappedCr: 0.99, cappedCrUpdatedAt: 1_799_999_900_000,
+      apxBuy: 0.905, apyInApx: 1.44, fundingAnnualized: null });
     s.curves.apxUsdc.math = {
       amp: '5', feeRaw: '4000000', offpegFeeMultiplierRaw: '20000000000',
       baseBalanceRaw: (3_550_000n * 10n ** 18n).toString(), quoteBalanceRaw: (2_000_000n * 1_000_000n).toString(),

@@ -293,40 +293,48 @@ export const buildWickWorkerEngine: WickWorkerBuild = (data, hooks) => {
     };
   }
 
+  const fingerprint = data.credentialsFingerprint;
+  const platformBitgetFp = data.platformBitgetFingerprint ?? null;
+  const hasPlatformBitgetDiskWatch = data.bitget?.source === 'platform' && platformBitgetFp !== null;
+  const hasDiskWatch = !data.managed || hasPlatformBitgetDiskWatch;
+  // The adapters call this again for each signed request and WS login, after any async preparation.
+  const intact = (): boolean => {
+    if (!data.managed && (fingerprint === null || !credentialsFingerprintMatches(data.dataDir, fingerprint))) return false;
+    if (hasPlatformBitgetDiskWatch && !fileFingerprintMatches(join(data.dataDir, BITGET_ACCOUNT_FILE), platformBitgetFp!)) return false;
+    return true;
+  };
+  const requireIntact = (): void => {
+    if (!intact()) {
+      throw new ContractError(409, 'credentials_missing', '磁盘上的 CEX 接针凭据或平台 Bitget 账户文件已被移除、改写或权限异常，请重新录入或核对后再启动');
+    }
+  };
   const adapters: Partial<Record<CatchVenueId, CatchVenueAdapter>> = {};
   if (data.gate) {
     const gateCreds = data.gate.credentials;
     adapters.gate = createGateVenueAdapter({
       accountId: data.gate.accountId,
-      credentials: () => gateCreds,
+      credentials: () => intact() ? gateCreds : null,
     });
   }
   if (data.bitget) {
     const bitgetCreds = data.bitget.credentials;
     adapters.bitget = createBitgetVenueAdapter({
       accountId: data.bitget.accountId,
-      credentials: () => bitgetCreds,
+      credentials: () => intact() ? bitgetCreds : null,
     });
   }
   const binance = createBinanceConnector({
     nativeSpreads: true,
     allowMultiplierCrypto: true,
-    credentials: () => data.binanceCredentials,
+    credentials: () => {
+      requireIntact();
+      return data.binanceCredentials;
+    },
   });
 
   const needsClaimsArbiter = data.binanceSource === 'oil'
     || data.gate?.source === 'platform'
     || data.bitget?.source === 'platform';
-
-  const fingerprint = data.credentialsFingerprint;
-  const platformBitgetFp = data.platformBitgetFingerprint ?? null;
-  const hasPlatformBitgetDiskWatch = data.bitget?.source === 'platform' && platformBitgetFp !== null;
-  const hasDiskWatch = !data.managed || hasPlatformBitgetDiskWatch;
-  const intact = (): boolean => {
-    if (!data.managed && (fingerprint === null || !credentialsFingerprintMatches(data.dataDir, fingerprint))) return false;
-    if (hasPlatformBitgetDiskWatch && !fileFingerprintMatches(join(data.dataDir, BITGET_ACCOUNT_FILE), platformBitgetFp!)) return false;
-    return true;
-  };
 
   let engineRef: WickEngine | null = null;
   const engine = new WickEngine({
@@ -342,13 +350,7 @@ export const buildWickWorkerEngine: WickWorkerBuild = (data, hooks) => {
     ...(needsClaimsArbiter ? { l205Claims: hooks.claims } : {}),
     adapters,
     binance,
-    beforeStartCheck: !hasDiskWatch
-      ? undefined
-      : () => {
-          if (!intact()) {
-            throw new ContractError(409, 'credentials_missing', '磁盘上的 CEX 接针凭据或平台 Bitget 账户文件已被移除、改写或权限异常，请重新录入或核对后再启动');
-          }
-        },
+    beforeStartCheck: hasDiskWatch ? requireIntact : undefined,
     isCredentialsValid: !hasDiskWatch ? undefined : intact,
     allowAutoResume: data.allowAutoResume,
     onAlert: hooks.notify,

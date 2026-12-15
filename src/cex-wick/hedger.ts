@@ -50,6 +50,7 @@ export async function verifySharedBinanceMode(
 }
 
 export interface HedgerDeps {
+  assertCredentialsIntact?: () => void;
   binance: VenueConnector;
   binanceBinding: AccountBinding | null;
   feed: BinanceBookFeed;
@@ -102,6 +103,7 @@ export class WickHedger {
   private readonly store: WickStore;
   private readonly getRules: (venue: CatchVenueId, symbol: string) => SymbolContractRules | undefined;
   private readonly sharedBinance?: () => boolean;
+  private readonly assertCredentialsIntact?: () => void;
   private readonly onPositionRepriced?: (pos: WickPositionRecord) => void;
   private readonly onFillOpened?: (venue: CatchVenueId, symbol: string, side: 'buy' | 'sell') => void;
   private readonly onRecordEvent?: (ev: WickRecordingEventInput) => void;
@@ -122,6 +124,7 @@ export class WickHedger {
     this.store = deps.store;
     this.getRules = deps.getRules;
     this.sharedBinance = deps.sharedBinance;
+    this.assertCredentialsIntact = deps.assertCredentialsIntact;
     this.onPositionRepriced = deps.onPositionRepriced;
     this.onFillOpened = deps.onFillOpened;
     this.onRecordEvent = deps.onRecordEvent;
@@ -909,6 +912,7 @@ export class WickHedger {
           // Pin new dual-venue hedges to LONG/SHORT even if account mode changes after preflight.
           ...(!reduceOnly && this.sharedBinance?.() ? { positionMode: 'hedge' as const } : {}),
           beforeSend: () => {
+            this.assertCredentialsIntact?.();
             this.store.tx(() => {
               this.store.insertHedge(hedgeRec);
             });

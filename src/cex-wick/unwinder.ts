@@ -51,6 +51,7 @@ export type UnwinderVenueApi = Pick<
 >;
 
 export interface UnwinderDeps {
+  assertCredentialsIntact?: () => void;
   adapters: Partial<Record<CatchVenueId, UnwinderVenueApi>>;
   binance: Pick<VenueConnector, 'instrument'>;
   hedger: WickHedger;
@@ -184,6 +185,7 @@ function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 export class WickUnwinder {
+  private readonly assertCredentialsIntact?: () => void;
   private readonly adapters: Partial<Record<CatchVenueId, UnwinderVenueApi>>;
   private readonly binance: Pick<VenueConnector, 'instrument'>;
   private readonly hedger: WickHedger;
@@ -200,6 +202,8 @@ export class WickUnwinder {
 
   private readonly active = new Map<string, ActiveUnwindState>();
   private readonly inFlightPositions = new Set<string>();
+  private readonly canceling = new Set<string>();
+  private readonly lastLiveAttempt = new Map<string, number>();
   private readonly reportQueues = new Map<string, Promise<unknown>>();
   private readonly heldLiveSymbols = new Set<string>();
   private readonly orderToPos = new Map<string, string>();
@@ -208,6 +212,7 @@ export class WickUnwinder {
   private readonly restDepthCache = new Map<VenueSymbolKey, { bid: string; ask: string; bids: [string, string][]; asks: [string, string][]; at: number }>();
 
   constructor(deps: UnwinderDeps) {
+    this.assertCredentialsIntact = deps.assertCredentialsIntact;
     this.adapters = deps.adapters;
     this.binance = deps.binance;
     this.hedger = deps.hedger;
@@ -245,9 +250,28 @@ export class WickUnwinder {
     }));
   }
 
-  /** 该仓位此刻是否正在评估或下平仓单（含人工强平）；停机巡检据此不碰它的在途平仓单。 */
-  isEvaluating(positionId: string): boolean {
-    return this.inFlightPositions.has(positionId);
+  /** 只在本地发送点调用。外部成交、重复回报、查单均不能续期。 */
+  recordLiveAttempt(clientOrderId: string): void {
+    this.lastLiveAttempt.set(clientOrderId, this.now());
+  }
+
+  /** 停机时按账本逐单处理，包含撤单失败后已不在 active 里的 maker。 */
+  async sweepHaltedOrder(clientOrderId: string, config: WickConfig, signal: AbortSignal, cooldownMs: number): Promise<void> {
+    if (this.canceling.has(clientOrderId)) return;
+    const latest = this.store.getOrder(clientOrderId);
+    if (!latest || latest.closedAt !== null || latest.mode !== 'live' || latest.role !== 'unwind') return;
+    const { positionId } = latest;
+    if (positionId && this.inFlightPositions.has(positionId)) return;
+    const elapsed = this.now() - (this.lastLiveAttempt.get(clientOrderId) ?? latest.createdAt);
+    if (elapsed >= 0 && elapsed < cooldownMs) return;
+    // 同步占用仓位，防止异步准备撤单时又受理人工强平或归档。
+    if (positionId) this.inFlightPositions.add(positionId);
+    try {
+      const tracked = !!positionId && this.active.get(positionId)?.makerOrder?.clientOrderId === clientOrderId;
+      await this.cancelMakerOrder(latest, config, signal, tracked);
+    } finally {
+      if (positionId) this.inFlightPositions.delete(positionId);
+    }
   }
 
   async forceUnwind(positionId: string, config: WickConfig, signal: AbortSignal): Promise<WickPositionRecord> {
@@ -291,6 +315,7 @@ export class WickUnwinder {
       }
 
       for (const o of this.store.listOrdersForPosition(pos.id)) {
+        this.lastLiveAttempt.delete(o.clientOrderId);
         this.orderToPos.delete(o.clientOrderId);
         this.untrackShadowMaker(venueSymbolKey(pos.venue, pos.symbol), o.clientOrderId);
         if (!isTerminalOrderStatus(o.status) || o.closedAt === null) {
@@ -450,7 +475,7 @@ export class WickUnwinder {
       return Promise.resolve('0');
     }
     if (!positionId) {
-      this.store.upsertOrder(mergeOrderMonotonic(prior, {
+      const merged = mergeOrderMonotonic(prior, {
         clientOrderId: report.clientOrderId,
         exchangeOrderId: report.orderId,
         venue,
@@ -472,7 +497,9 @@ export class WickUnwinder {
         createdAt: prior?.createdAt ?? this.now(),
         updatedAt: this.now(),
         closedAt: isZero(report.filledQuantity) && isTerminalOrderStatus(report.status) ? this.now() : null,
-      }));
+      });
+      this.store.upsertOrder(merged);
+      if (merged.closedAt !== null) this.lastLiveAttempt.delete(report.clientOrderId);
       if (!isZero(report.filledQuantity)) this.onHaltRequired(`${venue.toUpperCase()} 平仓成交 ${report.clientOrderId} 找不到关联仓位`, report.clientOrderId);
       return Promise.resolve('0');
     }
@@ -494,17 +521,20 @@ export class WickUnwinder {
   }
 
   private persistBeforeSend(order: WickOrderRecord, positionId: string): void {
+    this.assertCredentialsIntact?.();
     const position = this.store.getPosition(positionId);
     if (this.reportQueues.has(positionId) || !position || (position.status !== 'unwinding' && position.status !== 'hedged') ||
         cmp(sub(position.catchQty, position.catchClosedQty), order.qty) < 0 ||
         this.store.listOrdersForPosition(positionId).some(original => original.role === 'unwind' && !this.hasAccountedTerminal(original.clientOrderId))) {
       throw new Error('平仓原单状态或剩余数量已变化，须先核对原单');
     }
+    // 规则加载和校时可能耗时，落库时以实际发送点计时，重启后仍能识别新单。
+    order.createdAt = order.updatedAt = this.now();
     this.store.upsertOrder(order);
     this.orderToPos.set(order.clientOrderId, positionId);
   }
 
-  private async cancelMakerOrder(order: WickOrderRecord, config: WickConfig, signal: AbortSignal): Promise<boolean> {
+  private async cancelMakerOrder(order: WickOrderRecord, config: WickConfig, signal: AbortSignal, escalate = true): Promise<boolean> {
     if (order.mode === 'shadow') {
       if (!order.positionId) return true;
       return this.enqueueReport(order.positionId, async () => {
@@ -529,16 +559,21 @@ export class WickUnwinder {
     }
     const adapter = this.adapters[order.venue];
     if (!adapter) {
-      if (!signal.aborted && order.positionId) this.escalateAttention(order.positionId, `缺少 ${order.venue.toUpperCase()} 执行适配器，无法撤除平仓挂单 ${order.clientOrderId}`);
+      if (escalate && !signal.aborted && order.positionId) this.escalateAttention(order.positionId, `缺少 ${order.venue.toUpperCase()} 执行适配器，无法撤除平仓挂单 ${order.clientOrderId}`);
       return false;
     }
+    if (this.canceling.has(order.clientOrderId)) return false;
+    this.canceling.add(order.clientOrderId);
     try {
       const result = await adapter.cancelOrder(order.symbol, order.clientOrderId, {
         signal,
         orderId: order.exchangeOrderId,
         urgent: true,
         beforeSend: () => {
+          this.assertCredentialsIntact?.();
           const current = this.store.getOrder(order.clientOrderId)!;
+          if (current.closedAt !== null) throw new Error('平仓原单已结束');
+          this.recordLiveAttempt(order.clientOrderId);
           if (current.statusAt == null && !isTerminalOrderStatus(current.status) && current.status !== 'unknown') {
             this.store.upsertOrder({ ...current, status: 'canceling', statusAt: null, updatedAt: this.now() });
           }
@@ -548,9 +583,13 @@ export class WickUnwinder {
         ? await adapter.queryOrder(order.symbol, order.clientOrderId, { signal, orderId: order.exchangeOrderId })
         : result;
       if (report?.clientOrderId === order.clientOrderId) await this.handleVenueUnwindUpdate(order.venue, report, config, signal);
-    } catch { /* WS terminal may still settle */ }
+    } catch (error) {
+      if (!escalate) throw error; // 遗留单由巡检汇总记录失败，不重复转人工。
+    } finally {
+      this.canceling.delete(order.clientOrderId);
+    }
     if (this.hasAccountedTerminal(order.clientOrderId)) return true;
-    if (!signal.aborted && order.positionId) {
+    if (escalate && !signal.aborted && order.positionId) {
       this.escalateAttention(order.positionId, `${order.venue.toUpperCase()} 平仓撤单 ${order.clientOrderId} 未获终态及成交确认，请核对原单`);
     }
     return false;
@@ -657,7 +696,10 @@ export class WickUnwinder {
     }
 
     const state = this.active.get(positionId);
-    if (isTerminalOrderStatus(merged.status)) this.orderToPos.delete(report.clientOrderId);
+    if (isTerminalOrderStatus(merged.status)) {
+      this.lastLiveAttempt.delete(report.clientOrderId);
+      this.orderToPos.delete(report.clientOrderId);
+    }
     if (state?.makerOrder?.clientOrderId === report.clientOrderId) {
       state.makerOrder = isTerminalOrderStatus(merged.status) ? null : merged;
     }
@@ -1456,7 +1498,10 @@ export class WickUnwinder {
             const canceled = await adapter.cancelOrder(symbol, clientOrderId, {
               signal,
               orderId: rep.orderId,
-              beforeSend: () => undefined,
+              beforeSend: () => {
+                this.assertCredentialsIntact?.();
+                this.recordLiveAttempt(clientOrderId);
+              },
             }).catch(() => null);
             if (canceled && !('missing' in canceled) && canceled.clientOrderId === clientOrderId && canceled.symbol === symbol) {
               await this.handleVenueUnwindUpdate(venue, canceled, config, signal);
@@ -1565,10 +1610,12 @@ export class WickUnwinder {
             {
               signal,
               beforeSend: () => {
+                this.assertCredentialsIntact?.();
                 const latest = this.store.getOrder(maker.clientOrderId);
                 if (!latest || isTerminalOrderStatus(latest.status) || !isZero(latest.filledQty) || latest.status === 'unknown') {
                   throw new CatchVenueOrderError(curPos.venue, 'not-sent', '平仓挂单在改单发送前状态已变化');
                 }
+                this.recordLiveAttempt(maker.clientOrderId);
               },
             },
           );

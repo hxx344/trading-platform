@@ -817,25 +817,18 @@ export function createBitgetWickRest(options: BitgetWickRestOptions = {}) {
         grp.push({ idx: i, req });
       }
 
-      let guardExecuted = false;
-      const runBeforeSendOnce = () => {
-        if (guardExecuted) return;
-        beforeSend();
-        guardExecuted = true;
-      };
-
       for (const [symbol, grp] of groups) {
         if (grp.length === 1) {
           const { idx, req } = grp[0]!;
           try {
-            const report = await this.placeLimit(req, { signal, beforeSend: runBeforeSendOnce });
+            const report = await this.placeLimit(req, { signal, beforeSend });
             results[idx] = { ok: true, report };
           } catch (err) {
             results[idx] = {
               ok: false,
               error: err instanceof CatchVenueOrderError
                 ? err
-                : new CatchVenueOrderError('bitget', 'uncertain', describe(err)),
+                : new CatchVenueOrderError('bitget', err instanceof VenueError && err.kind === 'not-sent' ? 'not-sent' : 'uncertain', describe(err)),
             };
           }
           continue;
@@ -860,7 +853,7 @@ export function createBitgetWickRest(options: BitgetWickRestOptions = {}) {
             marginMode: 'crossed',
             marginCoin: 'USDT',
             orderDataList,
-          }, signal, runBeforeSendOnce);
+          }, signal, beforeSend);
           if (outcome !== 'ok') {
             const err = buildBitgetFailure(reply, outcome, '批量下单');
             for (const { idx } of grp) results[idx] = { ok: false, error: err };
@@ -920,7 +913,7 @@ export function createBitgetWickRest(options: BitgetWickRestOptions = {}) {
         } catch (err) {
           const orderErr = err instanceof CatchVenueOrderError
             ? err
-            : new CatchVenueOrderError('bitget', 'uncertain', describe(err));
+            : new CatchVenueOrderError('bitget', err instanceof VenueError && err.kind === 'not-sent' ? 'not-sent' : 'uncertain', describe(err));
           for (const { idx } of grp) results[idx] = { ok: false, error: orderErr };
         }
       }

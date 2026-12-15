@@ -202,7 +202,7 @@ export class WickUnwinder {
 
   private readonly active = new Map<string, ActiveUnwindState>();
   private readonly inFlightPositions = new Set<string>();
-  private readonly canceling = new Set<string>();
+  private readonly canceling = new Map<string, string | null>(); // 原单号 → 仓位，含停机首轮全撤
   private readonly lastLiveAttempt = new Map<string, number>();
   private readonly reportQueues = new Map<string, Promise<unknown>>();
   private readonly heldLiveSymbols = new Set<string>();
@@ -283,7 +283,9 @@ export class WickUnwinder {
       throw new ContractError(409, 'unwind_busy', '正在核对 Binance 双向持仓，暂不能强平');
     }
     if (pos.status === 'hedging') throw new Error('对冲腿仍在执行中，暂不能强平，请等待对冲完成后再试');
-    if (this.inFlightPositions.has(positionId)) throw new ContractError(409, 'unwind_busy', '原仓位正在评估，本次强平尚未受理，可用同一请求编号重试');
+    if (this.inFlightPositions.has(positionId) || [...this.canceling.values()].includes(positionId)) {
+      throw new ContractError(409, 'unwind_busy', '原仓位正在评估或撤单，本次强平尚未受理，可用同一请求编号重试');
+    }
     await this.evaluatePosition(pos, config, signal, true);
     const updated = this.store.getPosition(positionId);
     if (!updated || updated.status === 'hedged' || updated.status === 'hedging') {
@@ -508,7 +510,9 @@ export class WickUnwinder {
 
   async cancelAllMakerUnwinds(signal: AbortSignal, config: WickConfig): Promise<void> {
     for (const state of this.active.values()) {
-      if (state.makerOrder) await this.cancelMakerOrder(state.makerOrder, config, signal);
+      if (state.makerOrder && !this.canceling.has(state.makerOrder.clientOrderId)) {
+        await this.cancelMakerOrder(state.makerOrder, config, signal);
+      }
     }
   }
 
@@ -562,8 +566,11 @@ export class WickUnwinder {
       if (escalate && !signal.aborted && order.positionId) this.escalateAttention(order.positionId, `缺少 ${order.venue.toUpperCase()} 执行适配器，无法撤除平仓挂单 ${order.clientOrderId}`);
       return false;
     }
-    if (this.canceling.has(order.clientOrderId)) return false;
-    this.canceling.add(order.clientOrderId);
+    // 评估等待规则或盘口期间也可能开始全撤，不能将这种竞争当成已受理强平。
+    if (this.canceling.has(order.clientOrderId)) {
+      throw new ContractError(409, 'unwind_busy', '平仓原单正在撤销，本次强平尚未受理，可用同一请求编号重试');
+    }
+    this.canceling.set(order.clientOrderId, order.positionId);
     try {
       const result = await adapter.cancelOrder(order.symbol, order.clientOrderId, {
         signal,

@@ -1855,8 +1855,22 @@ export class WickQuoter {
       });
       return;
     }
-    const batches = chunkArray(tasks, this.adapter.maxBatchOrders);
-    await runBounded(batches, QUOTER_CONCURRENCY, async batch => {
+    const cap = Math.max(1, this.adapter.maxBatchOrders);
+    let batches: PendingPlaceTask[][];
+    if (this.venue === 'bitget') {
+      // Bitget 每个 HTTP 请求只能包含一个标的。每批独立核验和落库，不预记后续未发的订单。
+      const bySymbol = new Map<string, PendingPlaceTask[]>();
+      for (const task of tasks) {
+        const group = bySymbol.get(task.slot.symbol);
+        if (group) group.push(task);
+        else bySymbol.set(task.slot.symbol, [task]);
+      }
+      batches = [...bySymbol.values()].flatMap(group => chunkArray(group, cap));
+    } else {
+      batches = chunkArray(tasks, cap);
+    }
+    // 分组前每 cap 笔占一个并发名额，拆开后保持该上限。
+    await runBounded(batches, Math.min(QUOTER_CONCURRENCY, Math.ceil(tasks.length / cap)), async batch => {
       if (signal.aborted || this.cancelAllEpoch !== startCancelEpoch) return;
       if (batch.length === 1) await this.placeSlot(batch[0]!, 'live', signal);
       else await this.placeBatchSlots(batch, signal, startCancelEpoch);

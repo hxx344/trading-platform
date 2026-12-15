@@ -440,6 +440,59 @@ test('GatePublicFeed maps book_ticker & trades (isBuyerMaker), enforces monotoni
   feed.stop();
 });
 
+test('#218 私有 WS 握手期间撤权或更换同 Key 凭据，Gate 逐频道和 Bitget 登录、订阅分别拦截', () => {
+  for (const venue of ['gate', 'bitget'] as const) {
+    for (const phase of ['open', 'subscribe']) {
+      for (const change of ['removed', 'rotated', 'unreadable']) {
+        const socket = new FakeWs('offline');
+        const ready: boolean[] = [];
+        const key = { apiKey: 'offline-key', apiSecret: 'offline-secret', passphrase: 'offline-pass' };
+        let changed = false;
+        const revoke = () => {
+          changed = true;
+          if (change === 'rotated') {
+            if (venue === 'gate') key.apiSecret = 'new-secret';
+            else key.passphrase = 'new-pass';
+          }
+        };
+        const opts = {
+          credentials: () => {
+            if (changed && change === 'unreadable') throw new Error('offline-secret');
+            return changed && change === 'removed' ? null : key;
+          },
+          wsFactory: () => socket,
+          onState: (connected: boolean) => ready.push(connected),
+          onOrderReport: () => undefined,
+        };
+        const stream = venue === 'gate'
+          ? new GatePrivateStream({ ...opts, getMultiplier: () => '1' })
+          : new BitgetPrivateStream(opts);
+        try {
+          stream.start();
+          if (phase === 'open') revoke();
+          else if (venue === 'gate') {
+            const send = socket.send.bind(socket);
+            socket.send = data => { send(data); revoke(); };
+          }
+          socket.emitOpen();
+          if (venue === 'bitget') {
+            if (phase === 'subscribe') revoke();
+            socket.emitMessage({ event: 'login', code: '0' });
+          }
+          const label = [venue, phase, change].join(' ');
+          assert.equal(socket.sent.length, phase === 'open' ? 0 : 1, label);
+          assert.equal(socket.closed, true, label);
+          assert.equal(stream.isConnected(), false, label);
+          assert.deepEqual(ready, [false], label);
+          assert.doesNotMatch(stream.health().lastError ?? '', /offline-secret/);
+        } finally {
+          stream.stop();
+        }
+      }
+    }
+  }
+});
+
 test('GatePrivateStream filters t-cw prefix and reconciles usertrades fees in both arrival orders', () => {
   const reports: VenueOrderReport[] = [];
   const sockets: FakeWs[] = [];
@@ -449,8 +502,9 @@ test('GatePrivateStream filters t-cw prefix and reconciles usertrades fees in bo
   assert.equal(auth.KEY, 'gk');
   assert.match(auth.SIGN, /^[0-9a-f]{128}$/);
 
+  let valid = true;
   const stream = new GatePrivateStream({
-    credentials: () => creds,
+    credentials: () => valid ? creds : null,
     getMultiplier: () => '0.1',
     onOrderReport: r => reports.push(r),
     wsFactory: url => { const ws = new FakeWs(url); sockets.push(ws); return ws; },
@@ -461,6 +515,7 @@ test('GatePrivateStream filters t-cw prefix and reconciles usertrades fees in bo
   stream.start();
   sockets[0]!.emitOpen();
   assert.equal(sockets[0]!.sent.length, 2);
+  valid = false; // 已订阅的订单和成交回报仍须记账。
 
   // Non-t-cw manual order is ignored
   stream.ingestPayload({
@@ -474,7 +529,7 @@ test('GatePrivateStream filters t-cw prefix and reconciles usertrades fees in bo
   assert.equal(reports.length, 0);
 
   // Order arrives first, usertrade second (and duplicate usertrade is ignored)
-  stream.ingestPayload({
+  sockets[0]!.emitMessage({
     channel: 'futures.orders',
     event: 'update',
     result: [{
@@ -621,11 +676,13 @@ test('Bitget REST supports 1000* multipliers, post_only reject, batch-place-orde
   assert.deepEqual(rules.map(r => r.symbol).sort(), ['1000PEPEUSDT', 'WIFUSDT']);
 
   // Batch place mixes WIFUSDT (2 -> batch-place-order) + 1000PEPEUSDT (1 -> single place-order)
+  let checked = 0;
   const batch = await rest.placeBatchLimit([
     { clientOrderId: 'cwc1w1', symbol: 'WIFUSDT', side: 'buy', price: '2.1000', quantity: '10' },
     { clientOrderId: 'cwc1p1', symbol: '1000PEPEUSDT', side: 'buy', price: '0.01000', quantity: '100' },
     { clientOrderId: 'cwc1w2', symbol: 'WIFUSDT', side: 'sell', price: '2.5000', quantity: '10' },
-  ], { signal: ac.signal, beforeSend: () => undefined });
+  ], { signal: ac.signal, beforeSend: () => { checked++; } });
+  assert.equal(checked, 2, '每个实际 HTTP 请求独立运行发送守卫');
   assert.equal(batch[0]!.ok, true);
   assert.equal(batch[1]!.ok, true);
   assert.equal(batch[2]!.ok, false);
@@ -720,9 +777,10 @@ test('BitgetPrivateStream & Adapter isolate cw* orders from pa1* native-spread o
   const expectedSign = createHmac('sha256', 'as').update('1700000000GET/user/verify').digest('base64');
   assert.equal(loginArgs[0].sign, expectedSign);
 
+  let valid = true;
   const adapter = createBitgetVenueAdapter({
     accountId: 'bg-uid-1',
-    credentials: () => creds,
+    credentials: () => valid ? creds : null,
     wsFactory: url => { const ws = new FakeWs(url); sockets.push(ws); return ws; },
     now: () => 1_700_000_000_000,
     monotonic: () => 1_000,
@@ -736,6 +794,9 @@ test('BitgetPrivateStream & Adapter isolate cw* orders from pa1* native-spread o
   sockets[0]!.emitMessage({ event: 'login', code: '0' });
   assert.equal(JSON.parse(sockets[0]!.sent[1]!).op, 'subscribe');
   assert.equal(stream.isConnected(), true);
+  valid = false;
+  sockets[0]!.emitMessage({ event: 'login', code: '0' });
+  assert.equal(sockets[0]!.sent.length, 2, '迟到的重复登录回包不重新订阅');
 
   // Native spread pa1* order MUST be ignored; cw* order MUST be delivered with negated USDT fee cost
   sockets[0]!.emitMessage({

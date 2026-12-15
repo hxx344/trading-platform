@@ -1244,6 +1244,41 @@ test('OI 单所故障隔离、按状态码冷却（451/429/50011/500）且父信
   assert.equal(calls.binance, 2);
 });
 
+test('慢 OI 应答后按原时间选取有效的 CAP 价格，保留同轮新鲜费率', async () => {
+  const at = CAP_YT_CAMPAIGN.startMs;
+  let clock = at;
+  const clients = createCapYtClients({
+    now: () => clock,
+    fetchImpl: (async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('binance.com/fapi/v1/openInterest')) {
+        clock += 5000;
+        return Response.json({ symbol: 'CAPUSDT', openInterest: '1000' });
+      }
+      if (url.includes('llama.fi')) return Response.json({ coins: {
+        'ethereum:0x99991c6aabba5a096f24f250b73580f5179b9999': { price: 0.25, timestamp: at / 1000 - 178 },
+      } });
+      return Response.json({});
+    }) as typeof fetch,
+  });
+  const first = {
+    exchange: 'binance', base: 'CAP', symbol: 'CAPUSDT', mark: 0.1, markAt: at - 178_000,
+    bid: null, ask: null, last: null, fundingAt: at, fundingRate: 0.0003, fundingIntervalHours: 4, receivedAt: at,
+  };
+  const result = await clients.fetchCapPriceAndFunding([first, { ...first, exchange: 'bybit', mark: 0.11, markAt: at }]);
+  assert.equal(clock, at + 5000);
+  assert.equal(result.capPriceUsd, 0.11);
+  assert.equal(result.capPriceAt, at);
+  assert.match(result.capPriceSource ?? '', /Bybit/);
+  const binance = result.funding.find(row => row.venue === 'Binance');
+  assert.equal(binance?.markPriceUsd, null);
+  assert.equal(binance?.fundingRatePeriod, 0.0003);
+  clock = at;
+  const expired = await clients.fetchCapPriceAndFunding([first]);
+  assert.equal(expired.capPriceUsd, null);
+  assert.equal(expired.capPriceAt, null);
+});
+
 test('CAP 价格和资金费按各自字段时间回退，行情接收与另一字段更新不能续期', async () => {
   const now = CAP_YT_CAMPAIGN.startMs;
   let gate: Record<string, string> = {};

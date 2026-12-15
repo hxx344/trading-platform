@@ -46,6 +46,7 @@ import {
   CAP_YT_FUNDING_MAX_AGE_MS,
   CAP_YT_PRICE_MAX_AGE_MS,
   capYtFreshAt,
+  capYtVenueAt,
   roundNum,
   type CapYtCampaignInput,
   type CapYtFundingVenueView,
@@ -995,9 +996,11 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
       }
     }
 
+    // A price may have expired while the other venues or their OI were loading.
+    const selectedAt = now();
     const funding = [...venuesByKey.entries()]
       .sort(([a], [b]) => venueSortKey(a) - venueSortKey(b))
-      .map(([, v]) => v);
+      .map(([, v]) => capYtVenueAt(v, selectedAt, CAP_YT_PRICE_MAX_AGE_MS));
 
     let capPriceUsd: number | null = null;
     let capPriceSource: string | null = null;
@@ -1010,7 +1013,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         break;
       }
     }
-    if (capPriceUsd === null && llamaPrice !== null) {
+    if (capPriceUsd === null && llamaPrice !== null && capYtFreshAt(llamaAt, selectedAt, CAP_YT_PRICE_MAX_AGE_MS)) {
       capPriceUsd = roundNum(llamaPrice, 5);
       capPriceSource = 'DefiLlama';
       capPriceAt = llamaAt;

@@ -155,6 +155,53 @@ test('组合执行的单笔或累计手续费超出十进制范围时，仅对�
   }
 });
 
+test('期权令牌在任务、委托、成交和收益之间保留同号关联，会话仍能核对原号', async t => {
+  const s = setup();
+  t.after(() => s.dispose());
+  const { started } = await open(s);
+  await finished(s, started.taskId);
+  await until(() => s.engine.state().executions.length === 4);
+  const saved = s.store.load() as OptionsState;
+  const [first, second] = saved.executions;
+  assert.ok(first && second);
+  const conflict = saved.journal[second.orderLinkId]!;
+  conflict.conflictingOrderId = first.orderId;
+  conflict.conflictingExecutionId = first.execId;
+  s.store.save(saved);
+  const engine = s.make(s.store);
+  const r = await moduleReader(t, { options: optionsViews(engine) }, ['portfolio']);
+  const before = s.fake.calls.length;
+  const page = await (await r.page('/api/options/state')).json();
+  const report = await (await r.page('/api/options/performance')).json();
+  const state = await (await r.read('/api/options/state')).json() as ReturnType<typeof engine.stateView>;
+  const performance = await r.tool<ReturnType<typeof engine.performanceView>>('module_state', { module: 'options', view: 'performance' });
+  const originals = saved.executions.flatMap(row => [row.orderId, row.orderLinkId, row.execId].map(value => JSON.stringify(value)));
+  assertMasked(page, state, originals);
+  assertMasked(report, performance, originals);
+  const task = state.tasks[0]!;
+  assert.equal(task.id, started.taskId);
+  const aliases = new Set<string>();
+  for (const raw of saved.executions) {
+    const fill = state.executions.find(row => row.symbol === raw.symbol)!;
+    for (const id of [fill.orderId, fill.orderLinkId, fill.execId]) {
+      assert.match(id, /^acct-[0-9a-f]{8}$/);
+      aliases.add(id);
+    }
+    assert.deepEqual(fill, { ...raw, orderId: fill.orderId, orderLinkId: fill.orderLinkId, execId: fill.execId });
+    assert.equal(task.links[saved.tasks[task.id]!.links.indexOf(raw.orderLinkId)], fill.orderLinkId);
+    const order = state.orders.find(row => row.link === fill.orderLinkId)!;
+    assert.equal(order.orderId, fill.orderId);
+    assert.deepEqual(performance.groups[0]!.fills.find(row => row.symbol === raw.symbol), fill);
+  }
+  assert.equal(aliases.size, originals.length);
+  const order = state.orders.find(row => row.symbol === second.symbol)!;
+  const original = state.executions.find(row => row.symbol === first.symbol)!;
+  assert.equal(order.conflictingOrderId, original.orderId);
+  assert.equal(order.conflictingExecutionId, original.execId);
+  assert.equal(s.fake.calls.length, before);
+  assert.deepEqual(s.store.load(), saved);
+});
+
 test('期权账户、定时开仓诊断和行情快照经令牌读取，Bybit 客户端计数保持不变', async t => {
   const s = setup(), host = 'fixture.bybit.example.invalid';
   t.after(() => s.dispose());

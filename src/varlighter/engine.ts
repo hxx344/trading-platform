@@ -4480,7 +4480,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const hit = historyCache.get(id, from, time);
     if (hit) return Promise.resolve(hit);
     if (!looping || store.file === ':memory:') return Promise.resolve(historyOf(pair, hours, time, bucket, entryBps));
-    return historyCache.runInflight(id, () => {
+    return historyCache.runInflight(id, pair.key, from, time, () => {
       const startAllEpoch = historyEpochAll;
       const startPairEpoch = historyEpochByPair.get(pair.key) ?? 0;
       const startRevision = settings.revision;
@@ -4490,9 +4490,12 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         minSamples: settings.global.minSamples, gapMs, livePair, bucket, entryBps, gapBeforeMs,
         ...(l2Baseline && { l2Baseline: true }),
       };
-      return historyGate(() => {
-        if (!running || !looping) return Promise.reject(new Error('历史走势加载未完成'));
-        return runManagedWorker<HistoryWorkerResult>(
+      return historyGate(async () => {
+        if (!running || !looping) throw new Error('历史走势加载未完成');
+        // 等待工作线程名额期间，其他窗口可能已算出覆盖本次请求的有效边界。
+        const cached = historyCache.get(id, from, time);
+        if (cached) return cached;
+        const result = await runManagedWorker<HistoryWorkerResult>(
           new Worker(new URL('./history-worker.ts', import.meta.url), isolatedWorkerOptions(job)),
           {
             timeoutMs: HISTORY_WORKER_TIMEOUT_MS,
@@ -4502,7 +4505,6 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
             onIncomplete: () => new Error('历史走势加载未完成'),
           },
         );
-      }).then(result => {
         const value: History = { points: result.points, samples: result.samples, stats: result.stats };
         const fresh = startAllEpoch === historyEpochAll
           && startPairEpoch === (historyEpochByPair.get(pair.key) ?? 0)
@@ -4673,7 +4675,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (!looping || store.file === ':memory:') {
       return arbHistorySync(pair, hours, pointsLimit, time, closedPositions, fees, liveLimitsSlippageBps, livePerTradeUsd, refEntryBps);
     }
-    return arbHistoryCache.runInflight(id, () => {
+    return arbHistoryCache.runInflight(id, pair.key, from, time, () => {
       const startAllEpoch = historyEpochAll;
       const startPairEpoch = historyEpochByPair.get(pair.key) ?? 0;
       const startConfigRev = arbConfigRev;
@@ -4702,9 +4704,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         closedPositions: closed,
       };
       const telemetryTrades24h = summarizeArbTelemetry(closed, pair.key, time - 86_400_000, time).trades;
-      return historyGate(() => {
-        if (!running || !looping) return Promise.reject(new Error('自适应参数演化加载未完成'));
-        return runManagedWorker<ArbHistoryWorkerResult>(
+      return historyGate(async () => {
+        if (!running || !looping) throw new Error('自适应参数演化加载未完成');
+        const cached = arbHistoryCache.get(id, from, time);
+        if (cached) return cached;
+        const result = await runManagedWorker<ArbHistoryWorkerResult>(
           new Worker(new URL('./arb-history-worker.ts', import.meta.url), isolatedWorkerOptions(job)),
           {
             timeoutMs: HISTORY_WORKER_TIMEOUT_MS,
@@ -4714,7 +4718,6 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
             onIncomplete: () => new Error('自适应参数演化加载未完成'),
           },
         );
-      }).then(result => {
         const value: ArbHistoryCached = {
           points: result.points,
           summary: result.summary,

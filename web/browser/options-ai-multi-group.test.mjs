@@ -298,11 +298,12 @@ describe('options AI multi-group UI', { concurrency: 2 }, () => {
     const { site, at, advance } = await setupMultiGroupSite(t, 'open');
     const page = await openPage(t, browser, site, viewport);
     await freeze(page, new Date(at).toISOString());
-    await page.clock.pauseAt(new Date(at + 60_000));
     await page.goto(site.origin + '/#/options/ai');
     const bring = page.getByRole('button', { name: '带入确认框新增开仓' });
     await bring.waitFor();
     await expectNotice(page, true);
+    // Let React commit the lazy AI pane before pausing timers, without advancing a full polling interval.
+    await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 250)));
     const ai = await nextRequest(page, '**/api/options/ai');
     const reminder = await nextRequest(page, '**/api/options/ai/notice');
     await page.locator('.options-desk .ph-actions').getByRole('button', { name: '立即刷新' }).click();

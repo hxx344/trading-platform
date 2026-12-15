@@ -25,6 +25,7 @@ import { tradeRequestStatusHttp } from '../src/trade-request-http.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 import { assertMasked, moduleReader } from './module-read-fixture.ts';
 import { EXPIRY, FRIDAY, FakeOptions, UID, fail, ok, symbolOf, type FillMode, type Row } from './options-fake.ts';
+import { taskSummary } from '../web/src/options-form.ts';
 
 const CREDENTIALS = { apiKey: 'options-test-key', apiSecret: 'options-test-secret' };
 const TERMINAL: TaskStatus[] = ['completed', 'partial', 'stopped', 'failed'];
@@ -70,6 +71,90 @@ async function open(s: Setup, extra: { minNetIncomeUsd?: number } = {}) {
 const refused = (code: string) => (error: unknown) => error instanceof ContractError && error.code === code;
 
 describe('options', { concurrency: 4 }, () => {
+test('组合执行按最近 30 个任务带齐所有委托，跨 60 委托和 100 成交窗口仍用逐单核对的金额', async t => {
+  const s = setup();
+  t.after(() => s.dispose());
+  const { started } = await open(s);
+  await finished(s, started.taskId);
+  const state = structuredClone(s.engine.state());
+  const task = state.tasks[started.taskId]!;
+  const original = s.store.executions();
+  assert.equal(original.length, 4);
+  const fills = [];
+  for (let i = 1; i <= 30; i++) {
+    const id = `history-${i}`;
+    const links = task.links.map(link => `${link}-${i}`);
+    state.tasks[id] = { ...task, id, links, acceptedAt: task.acceptedAt + i };
+    for (const fill of original) {
+      const link = `${fill.orderLinkId}-${i}`;
+      const order = state.journal[fill.orderLinkId]!;
+      state.journal[link] = { ...order, taskId: id, createdAt: order.createdAt + i * 1000 };
+      fills.push({ ...fill, execId: `${fill.execId}-${i}`, taskId: id, orderLinkId: link, execTime: fill.execTime + i * 1000 });
+    }
+  }
+  // One historical leg split between a limit order and its IOC fallback. Same overall size, wrong
+  // quantities on each order. Another task has no ledger at all, and a third has incompatible fees.
+  const first = fills[0]!;
+  const split = fills[4]!;
+  const base = state.journal[split.orderLinkId]!;
+  base.filledQty = '0.25';
+  const ioc = `ioc-${split.orderLinkId}`;
+  state.journal[ioc] = { ...base, kind: 'ioc', qty: '0.75', filledQty: '0.75' };
+  split.execQty = 0.5;
+  fills.push({ ...split, execId: 'split', orderLinkId: ioc });
+  fills[12]!.feeCurrency = 'USDT';
+  const archived = fills.filter(row => row.taskId !== 'history-3').sort((a, b) => b.execTime - a.execTime);
+  state.executions = archived.slice(0, 100);
+  state.journal[task.links[0]!]!.terminal = false;
+  s.store.saveExecutions(archived);
+  s.store.save(state);
+  const engine = s.make(s.store);
+  const view = engine.stateView();
+  assert.equal(view.tasks.length, 30);
+  assert.equal(view.orders.length, 121);
+  assert.equal(view.executions.length, 50);
+  assert.equal(view.reconciliation.pendingOrders, 1, '展示窗口之外的未确认订单仍参与核对');
+  assert.equal(engine.aiStateView().reconciliation.pendingOrders, 1);
+  assert.ok(!view.executions.some(row => row.taskId === first.taskId));
+  const summary = (id: string) => taskSummary(view.tasks.find(row => row.id === id)!, view.orders, view.executions);
+  const oldest = summary('history-1');
+  const gross = original.reduce((sum, item) => sum + (item.side === 'Sell' ? 1 : -1) * item.execPrice * item.execQty, 0);
+  assert.deepEqual([oldest.completedLegs, oldest.totalLegs, oldest.ratio, oldest.amountsComplete], [4, 4, 1, true]);
+  assert.deepEqual([oldest.gross, oldest.fee, oldest.net, oldest.currency], [gross, 2, gross - 2, 'USDC']);
+  for (const id of ['history-2', 'history-3', 'history-4']) {
+    assert.equal(summary(id).completedLegs, 4);
+    assert.equal(summary(id).amountsComplete, false, id);
+  }
+  assert.equal(summary('history-2').legs.find(leg => leg.symbol === split.symbol)?.orders.length, 2);
+  assert.equal(engine.stateView().orders, view.orders, '无写入时复用历史');
+  assert.ok(!('amounts' in engine.state().tasks['history-1']!), '汇总不写入任务');
+});
+
+test('组合执行的单笔或累计手续费超出十进制范围时，仅对应任务金额待核对', async t => {
+  const s = setup();
+  t.after(() => s.dispose());
+  const { started } = await open(s);
+  await finished(s, started.taskId);
+  const plan = await s.engine.createPlan({ operation: 'close' });
+  const closing = await s.engine.startTask({ planId: plan.planId, requestId: 'req-close-overflow', confirmLive: true });
+  await finished(s, closing.taskId);
+  const state = structuredClone(s.engine.state());
+  const link = state.tasks[started.taskId]!.links[0]!;
+  state.journal[link]!.terminal = false;
+  s.store.save(state);
+  const opening = s.store.executions().filter(fill => fill.taskId === started.taskId);
+  assert.equal(opening.length, 4);
+  // 1e61 fails conversion for one fill. Four individually valid fees of 5e59 overflow only on output.
+  for (const execFee of [1e61, 5e59]) {
+    s.store.saveExecutions(opening.map(fill => ({ ...fill, execFee })));
+    const view = s.make(s.store).stateView();
+    assert.equal(view.tasks.find(task => task.id === started.taskId)?.amounts, null);
+    assert.equal(view.tasks.find(task => task.id === closing.taskId)?.amounts?.fee, 2);
+    assert.ok(view.orders.some(order => order.link === link && !order.terminal));
+    assert.equal(view.reconciliation.pendingOrders, 1);
+  }
+});
+
 test('期权账户、定时开仓诊断和行情快照经令牌读取，Bybit 客户端计数保持不变', async t => {
   const s = setup(), host = 'fixture.bybit.example.invalid';
   t.after(() => s.dispose());

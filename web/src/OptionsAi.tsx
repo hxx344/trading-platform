@@ -2,10 +2,10 @@
 // multi-leg / cross-expiry proposals in a concise decision-first layout, manages schedule & risk guardrails, and
 // hands approved plans to OptionsPage's shared PlanDialog for manual live confirmation (never auto-executes).
 import './options-ai.css';
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
 import { api, ApiError } from './api.ts';
 import { money, normalizeTrackedGroups, payoffAt, payoffCurve, quantityText, signedMoney, strategyName, utcMinute, utcTime } from './options-form.ts';
-import type { Plan } from './options-types.ts';
+import type { PaneRefreshRef, Plan } from './options-types.ts';
 import {
   AI_ACTION_LABEL,
   AI_CONFIDENCE_LABEL,
@@ -15,8 +15,6 @@ import {
   AI_RUN_STATUS_LABEL,
   AI_STATUS_LABEL,
   OPTIONS_AI_CANCEL_PATH,
-  OPTIONS_AI_NOTICE_MS,
-  OPTIONS_AI_NOTICE_PATH,
   OPTIONS_AI_PATH,
   OPTIONS_AI_REFRESH_PATH,
   OPTIONS_AI_SETTINGS_PATH,
@@ -24,9 +22,9 @@ import {
   aiCloseTargetLabel,
   aiDraftDirty,
   aiPayoffPreview,
+  aiPlanAccess,
   aiPlanBody,
   aiSettingsToDraft,
-  clearNoticeOnError,
   formatAiExpiryRemaining,
   formatAiLegLabel,
   formatAiSettingsSummary,
@@ -37,12 +35,14 @@ import {
   summarizeProposalText,
   type AiSettingsDraft,
 } from './options-ai-form.ts';
-import type { AiSettings, AiTrackedGroupSummary, CustomComboEvaluation, OptionsAiNotice, OptionsAiView } from './options-ai-types.ts';
+import type { AiSettings, AiTrackedGroupSummary, CustomComboEvaluation, OptionsAiView } from './options-ai-types.ts';
 import { useLiveResource } from './use-live-resource.ts';
+import { optionsAiRead, useAiDeadline } from './options-ai-resource.ts';
+import { readFailure } from './live-resource.ts';
 
 const IDLE_POLL_MS = 10_000;
 const RUNNING_POLL_MS = 2_000;
-const READ_TIMEOUT_MS = 10_000;
+const readAi = optionsAiRead<OptionsAiView>(OPTIONS_AI_PATH);
 const WRITE_TIMEOUT_MS = 30_000;
 
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
@@ -87,23 +87,29 @@ function AiPayoffSvg({ evaluation }: { evaluation: CustomComboEvaluation }) {
   </div>;
 }
 
-export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
+export function OptionsAiPane({ onExpired, onOpenPlan, onChanged, refreshRef, refreshNotice }: {
   onExpired: () => void;
   onOpenPlan: (plan: Plan) => void;
   onChanged: () => void;
+  refreshRef: PaneRefreshRef;
+  refreshNotice: () => Promise<void>;
 }) {
   const [isRunning, setIsRunning] = useState(false);
-  const resource = useLiveResource<OptionsAiView>(OPTIONS_AI_PATH, {
+  const resource = useLiveResource(OPTIONS_AI_PATH, {
     intervalMs: isRunning ? RUNNING_POLL_MS : IDLE_POLL_MS,
-    timeoutMs: READ_TIMEOUT_MS,
+    read: readAi,
     onExpired,
   });
+  useImperativeHandle(refreshRef, () => resource.refresh, [resource.refresh]);
   const data = resource.data;
+  useAiDeadline(data?.requestedAt, data?.now, data?.latest?.proposal.expiresAt);
+  const stale = resource.status !== 'ready' || !!resource.error;
+  const staleReason = readFailure(resource) ?? (resource.status === 'paused' ? '页面已暂停同步' : '正在重新核对');
+  const current = data?.latest;
+  const { serverNow, activeId, canStart: canUseProposal } = aiPlanAccess(data, stale, Date.now());
   // The navigation's reminder is read every 30 s on its own; when this tab sees its proposal change (a new analysis,
   // executed, ignored, expired) it re-reads the reminder at once so the dot and the tab mark do not lag behind.
-  const navNotice = useLiveResource<OptionsAiNotice>(OPTIONS_AI_NOTICE_PATH, { intervalMs: OPTIONS_AI_NOTICE_MS, clearOnError: clearNoticeOnError, onExpired });
-  const refreshNotice = navNotice.refresh;
-  const latestKey = data?.latest ? `${data.latest.proposal.id}:${data.latest.proposal.status}:${data.now >= data.latest.proposal.expiresAt}` : '';
+  const latestKey = current ? `${current.proposal.id}:${current.proposal.status}:${serverNow >= current.proposal.expiresAt}` : '';
   const seenLatest = useRef<string | null>(null);
   useEffect(() => {
     if (!data) return;
@@ -121,13 +127,18 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
   const [settingsConflict, setSettingsConflict] = useState(false);
 
   const mountedRef = useRef(true);
-  const planAbortRef = useRef<AbortController | null>(null);
-  useEffect(() => {
+  const planRef = useRef<{ controller: AbortController; proposalId: string | null } | null>(null);
+  // An independent group close has no proposal to invalidate.
+  useLayoutEffect(() => {
+    const plan = planRef.current;
+    if (plan && (stale || (plan.proposalId !== null && plan.proposalId !== activeId))) plan.controller.abort();
+  }, [stale, activeId]);
+  useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      planAbortRef.current?.abort();
-      planAbortRef.current = null;
+      planRef.current?.controller.abort();
+      planRef.current = null;
     };
   }, []);
 
@@ -179,15 +190,17 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
     } finally { if (mountedRef.current) setBusyAction(null); }
   }
 
-  async function preparePlanWithBody(body: Record<string, unknown>) {
-    planAbortRef.current?.abort();
+  async function preparePlanWithBody(body: Record<string, unknown>, proposalId: string | null = null) {
+    const expired = () => proposalId !== null && aiPlanAccess(data, stale, Date.now()).activeId !== proposalId;
+    if (stale || expired()) return;
+    planRef.current?.controller.abort();
     const controller = new AbortController();
-    planAbortRef.current = controller;
+    planRef.current = { controller, proposalId };
     setBusyAction('plan');
     setNotice(null);
     try {
       const created = await api<Plan>('/api/options/plans', { body, timeoutMs: WRITE_TIMEOUT_MS, signal: controller.signal });
-      if (!mountedRef.current || controller.signal.aborted) return;
+      if (!mountedRef.current || controller.signal.aborted || expired()) return;
       onOpenPlan(created);
     } catch (error) {
       if (!mountedRef.current || controller.signal.aborted) return;
@@ -195,17 +208,17 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
       if (error instanceof ApiError && error.status === 401) onExpired();
       void resource.refresh();
     } finally {
-      if (planAbortRef.current === controller) planAbortRef.current = null;
+      if (planRef.current?.controller === controller) planRef.current = null;
       if (mountedRef.current) setBusyAction(null);
     }
   }
 
   async function prepareProposalPlan(targetGroupId?: string | null) {
     const latest = data?.latest?.proposal;
-    if (!latest) return;
+    if (!latest || !canUseProposal) return;
     const body = aiPlanBody(latest, targetGroupId);
     if (!body) return;
-    await preparePlanWithBody(body);
+    await preparePlanWithBody(body, latest.id);
   }
 
   async function prepareCloseGroup(groupId: string) {
@@ -219,7 +232,9 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
     setNotice(null);
     try {
       await api(optionsAiIgnorePath(latest.id), { body: {}, timeoutMs: WRITE_TIMEOUT_MS });
+      void refreshNotice();
       if (!mountedRef.current) return;
+      seenLatest.current = null;
       setNotice({ tone: 'info', text: `已忽略提案 #${latest.id}。` });
       void resource.refresh();
       onChanged();
@@ -242,7 +257,6 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
     try {
       const saved = await api<{ revision: number; settings: AiSettings }>(OPTIONS_AI_SETTINGS_PATH, { body: parsed.body, timeoutMs: WRITE_TIMEOUT_MS });
       if (!mountedRef.current) return;
-      resource.commit({ ...data, revision: saved.revision, settings: saved.settings });
       setEditor({ baseRevision: saved.revision, baseSettings: saved.settings, draft: aiSettingsToDraft(saved.settings) });
       setNotice({ tone: 'info', text: 'AI 提案设置已保存。' });
       void resource.refresh();
@@ -257,35 +271,35 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
     }
   }
 
-  async function reloadLatestSettings() {
+  function reloadLatestSettings() {
     if (savingOrReloadingRef.current) return;
     savingOrReloadingRef.current = true;
     setBusyAction('reload');
     setSettingsError(null);
-    try {
-      const latest = await api<OptionsAiView>(OPTIONS_AI_PATH, { timeoutMs: READ_TIMEOUT_MS });
-      if (!mountedRef.current) return;
-      resource.commit(latest);
-      setEditor({ baseRevision: latest.revision, baseSettings: latest.settings, draft: aiSettingsToDraft(latest.settings) });
+    void resource.refresh();
+  }
+
+  // Adopt the result of the shared GET, so a settings reload cannot overwrite a newer poll or revive
+  // an offline proposal. A failed reload leaves the user's draft intact.
+  useEffect(() => {
+    if (busyAction !== 'reload' || resource.status === 'loading') return;
+    if (resource.status === 'ready' && data) {
+      setEditor({ baseRevision: data.revision, baseSettings: data.settings, draft: aiSettingsToDraft(data.settings) });
       setSettingsConflict(false);
       setNotice({ tone: 'info', text: '已载入服务端最新设置。' });
-    } catch (error) {
-      if (!mountedRef.current) return;
-      if (error instanceof ApiError && error.status === 401) onExpired();
-      setSettingsError(`载入最新设置失败：${errorText(error)}`);
-    } finally {
-      savingOrReloadingRef.current = false;
-      if (mountedRef.current) setBusyAction(null);
+    } else {
+      setSettingsError(`载入最新设置失败：${staleReason}`);
     }
-  }
+    setBusyAction(null);
+  }, [busyAction, data, resource.status, staleReason]);
 
   const updateDraft = <K extends keyof AiSettingsDraft>(key: K, value: AiSettingsDraft[K]) => {
     setEditor(prev => prev ? { ...prev, draft: { ...prev.draft, [key]: value } } : prev);
     setSettingsError(null);
   };
 
-  if (!data && resource.error) {
-    return <div className="tab-pane"><section className="panel ai-panel"><div className="empty">AI 提案读取失败：{resource.error.message}</div></section></div>;
+  if (!data && (resource.error || resource.status === 'offline' || resource.status === 'paused')) {
+    return <div className="tab-pane"><section className="panel ai-panel"><div className="empty">AI 提案读取失败：{staleReason}</div></section></div>;
   }
   if (!data) {
     return <div className="tab-pane"><section className="panel ai-panel"><div className="empty" role="status">正在读取 AI 提案状态…</div></section></div>;
@@ -304,7 +318,7 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
     ?? normalizeTrackedGroups({ tracked: data.account.tracked }).map(group => ({ ...group, originProposal: null }));
   const totalTrackedLegs = trackedGroups.reduce((sum, group) => sum + group.legs.length, 0);
 
-  const expiryInfo = proposal ? formatAiExpiryRemaining(proposal.expiresAt, data.now) : null;
+  const expiryInfo = proposal ? formatAiExpiryRemaining(proposal.expiresAt, serverNow) : null;
   const effectiveStatus = proposal && expiryInfo?.expired && proposal.status === 'active' ? 'expired' : proposal?.status ?? null;
   const thesisSum = proposal ? summarizeProposalText(proposal.output.thesis, 110) : null;
   const marketSum = proposal ? summarizeProposalText(proposal.output.marketAssessment, 110) : null;
@@ -358,8 +372,8 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
         <div className="ai-toolbar-left">
           <div className="ai-toolbar-title">
             <h2>AI 期权提案</h2>
-            <span className={`ai-pill ${data.running ? 'info' : !data.auth.ok || !data.available ? 'err' : 'ok'}`}>
-              {data.running
+            <span className={`ai-pill ${stale ? 'warn' : data.running ? 'info' : !data.auth.ok || !data.available ? 'err' : 'ok'}`}>
+              {stale ? '数据陈旧' : data.running
                 ? `分析中 · ${data.running.trigger === 'scheduled' ? '定时' : '手动'} ${utcTime(data.running.startedAt).slice(6)} UTC`
                 : !data.available ? '存储异常' : !data.auth.ok ? '凭据过期' : '就绪'}
             </span>
@@ -382,10 +396,11 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
         </div>
         <div className="ai-actions-row">
           {data.running
-            ? <button type="button" className="button stop-execution" disabled={busyAction !== null} onClick={() => void triggerCancel(data.running!.runId)}>{busyAction === 'cancel' ? '正在中止…' : '中止分析'}</button>
-            : <button type="button" className="button primary" disabled={busyAction !== null || !data.available || data.market.stale} onClick={() => void triggerRefresh()}>{busyAction === 'refresh' ? '正在启动…' : '立即分析'}</button>}
+            ? <button type="button" className="button stop-execution" disabled={stale || busyAction !== null} onClick={() => void triggerCancel(data.running!.runId)}>{busyAction === 'cancel' ? '正在中止…' : '中止分析'}</button>
+            : <button type="button" className="button primary" disabled={stale || busyAction !== null || !data.available || data.market.stale} onClick={() => void triggerRefresh()}>{busyAction === 'refresh' ? '正在启动…' : '立即分析'}</button>}
         </div>
       </div>
+      {stale ? <div className="ai-banner warn" role="status">{staleReason}。以下为上次同步的 AI 提案和持仓，刷新成功后才能带入确认框。</div> : null}
       {notice ? <p className={`ai-notice${notice.tone === 'error' ? ' error' : ''}`} role="status">{notice.text}</p> : null}
       {!data.available ? <div className="ai-banner error" role="alert"><strong>AI 提案存储不可用</strong><p>{data.storeError ?? 'options-ai.sqlite 无法打开'}；原有 Bybit 期权交易不受影响。</p></div> : null}
       {!data.auth.ok ? <div className="ai-banner error" role="alert">
@@ -417,16 +432,16 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
           </div>
           {showPrimaryCta || canIgnore ? <div className="ai-hero-cta">
             {action === 'open' ? (
-              <button type="button" className="button primary" disabled={!live?.executable || busyAction !== null} onClick={() => void prepareProposalPlan()}>
+              <button type="button" className="button primary" disabled={!canUseProposal || busyAction !== null} onClick={() => void prepareProposalPlan()}>
                 {busyAction === 'plan' ? '生成方案中…' : trackedGroups.length > 0 ? '带入确认框新增开仓' : '带入确认框开仓'}
               </button>
             ) : action === 'close' && !isMultiCloseAll ? (
-              <button type="button" className="button primary" disabled={!live?.executable || busyAction !== null} onClick={() => void prepareProposalPlan(proposal.output.closeGroupId === 'all' ? trackedGroups[0]?.groupId ?? null : proposal.output.closeGroupId ?? trackedGroups[0]?.groupId ?? null)}>
+              <button type="button" className="button primary" disabled={!canUseProposal || busyAction !== null} onClick={() => void prepareProposalPlan(proposal.output.closeGroupId === 'all' ? trackedGroups[0]?.groupId ?? null : proposal.output.closeGroupId ?? trackedGroups[0]?.groupId ?? null)}>
                 {busyAction === 'plan' ? '生成方案中…' : proposal.output.closeGroupId && proposal.output.closeGroupId !== 'all' ? `带入确认框平仓 #${proposal.output.closeGroupId}` : '带入确认框平仓'}
               </button>
             ) : null}
             {canIgnore ? (
-              <button type="button" className="button ghost" disabled={busyAction !== null} onClick={() => void ignoreLatest()}>
+              <button type="button" className="button ghost" disabled={stale || busyAction !== null} onClick={() => void ignoreLatest()}>
                 {busyAction === 'ignore' ? '处理中…' : '忽略此提案'}
               </button>
             ) : null}
@@ -528,7 +543,7 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
                     </span>)}
                   </div>
                 </div>
-                {isMultiCloseAll ? <button type="button" className="button primary ai-inline-cta" disabled={!live?.executable || busyAction !== null} onClick={() => void prepareProposalPlan(group.groupId)}>
+                {isMultiCloseAll ? <button type="button" className="button primary ai-inline-cta" disabled={!canUseProposal || busyAction !== null} onClick={() => void prepareProposalPlan(group.groupId)}>
                   {busyAction === 'plan' ? '生成方案中…' : `带入确认框平仓 #${group.groupId}`}
                 </button> : null}
               </div>)}
@@ -579,7 +594,7 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
                 {group.originProposal ? <span>来源「{group.originProposal.title}」</span> : group.aiProposalId ? <span>提案 #{group.aiProposalId}</span> : null}
                 {group.acceptedAt ? <span>{utcMinute(group.acceptedAt)} UTC</span> : null}
               </div>
-              <button type="button" className="button close-button tracked-group-close" disabled={data.account.busy || busyAction !== null} onClick={() => void prepareCloseGroup(group.groupId)}>平仓此组</button>
+              <button type="button" className="button close-button tracked-group-close" disabled={stale || data.account.busy || busyAction !== null} onClick={() => void prepareCloseGroup(group.groupId)}>平仓此组</button>
             </div>
             <div className="tracked-group-legs">
               {group.legs.map(leg => <span className="tracked-leg-chip" key={`${group.groupId}|${leg.symbol}|${leg.side}`}>
@@ -610,7 +625,7 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged }: {
         </div>
         {settingsError ? <p className="loss" role="status">{settingsError}</p> : null}
         <div className="ai-card-actions">
-          <button type="button" className="button primary" disabled={!dirty || busyAction !== null || !data.available} onClick={() => void saveSettings()}>{busyAction === 'save' ? '保存中…' : '保存设置'}</button>
+          <button type="button" className="button primary" disabled={stale || !dirty || busyAction !== null || !data.available} onClick={() => void saveSettings()}>{busyAction === 'save' ? '保存中…' : '保存设置'}</button>
           {(settingsConflict || remoteChanged)
             ? <button type="button" className="button ghost" disabled={busyAction !== null} onClick={() => void reloadLatestSettings()}>{busyAction === 'reload' ? '载入中…' : '载入最新设置'}</button>
             : <button type="button" className="button ghost" disabled={!dirty || busyAction !== null} onClick={() => { setEditor({ baseRevision: editor.baseRevision, baseSettings: editor.baseSettings, draft: aiSettingsToDraft(editor.baseSettings) }); setSettingsError(null); setSettingsConflict(false); }}>撤销修改</button>}

@@ -91,6 +91,7 @@ export interface TokenRegimeAlertsView {
 }
 
 export interface TokenRegimeAlertPersistence {
+  samplingEnabled(): boolean;
   isAvailable(): boolean;
   storageError(): string | null;
   getAlertConfig(): TokenRegimeAlertConfigRecord;
@@ -471,7 +472,8 @@ export function createTokenRegimeAlertEngine(options: TokenRegimeAlertEngineOpti
       }
       const rec = store.getAlertConfig();
       const title = '币种阶段研判 · 飞书连接测试';
-      const text = `测试卡片已由币种阶段研判模块发出，当前告警${rec.config.enabled ? '已开启' : '未开启'}（${formatFeishuStamp(at)}）。`;
+      const sampling = store.samplingEnabled() ? '已开启' : '已暂停';
+      const text = `币种阶段研判连接测试，告警配置${rec.config.enabled ? '已开启' : '未开启'}，后台采样${sampling}（${formatFeishuStamp(at)}）。`;
       const card = buildFeishuCard({
         template: 'blue',
         title,
@@ -479,7 +481,8 @@ export function createTokenRegimeAlertEngine(options: TokenRegimeAlertEngineOpti
         summary: text,
         elements: [
           cardColumns([
-            cardMetric('模块状态', rec.config.enabled ? '告警已开启' : '告警未开启'),
+            cardMetric('告警配置', rec.config.enabled ? '已开启' : '未开启'),
+            cardMetric('后台采样', sampling),
             cardMetric('激活规则', `${countActiveTokenRegimeAlertRules(rec.config)} / 4 类`),
           ]),
           cardDivider(),

@@ -188,6 +188,109 @@ test('雷达在途时暂停，写入失败保持原状态，写入成功后不�
   assert.equal(resumed.state.sources.some(s => s.key === 'bulk_perp'), false, '恢复时等待下一轮重采');
 });
 
+test('单币暂停保留无关检索，全局暂停中止检索，测试卡区分采样和告警配置', async t => {
+  const clients = mockClients([]);
+  let request!: AbortSignal;
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  clients.searchCandidates = async (query, signal) => {
+    request = signal!;
+    await blocked;
+    return { query, contracts: [], protocols: [], errors: [] };
+  };
+  let sent = '';
+  const feed = createTokenRegimeFeed({
+    clients, now: () => clock, alertRobotName: 'fixture',
+    alertSendTest: async (text, card) => { sent = text + JSON.stringify(card); },
+  });
+  t.after(() => feed.close());
+  feed.saveWatchedToken(token);
+  const { config, revision } = feed.alertsView();
+  feed.saveAlerts({ config: { ...config, enabled: true }, expectedRevision: revision });
+  const searching = feed.searchCandidates('ABC');
+  await feed.refreshNow({ tokenId: token.id, samplingEnabled: false });
+  assert.equal(request.aborted, false);
+  await feed.refreshNow({ samplingEnabled: false });
+  assert.equal(request.aborted, true);
+  release();
+  await searching;
+  await feed.testAlert();
+  assert.match(sent, /告警配置已开启，后台采样已暂停/);
+});
+
+test('手动刷新期间编辑观察池后，不得把中断返回成成功', async t => {
+  const calls: string[] = [];
+  const clients = mockClients(calls);
+  const feed = createTokenRegimeFeed({ clients, now: () => clock });
+  t.after(() => feed.close());
+  feed.saveWatchedToken(token);
+  const job = feed.refreshNow();
+  feed.saveWatchedToken({ ...token, notes: '更新' });
+  const result = await job;
+  assert.equal(result.refreshed, false);
+  assert.equal(result.state.watchlist[0].notes, '更新');
+  assert.deepEqual(calls, ['radar']);
+});
+
+test('轮次超时仍清理过期数据并从未完成的币继续，手动刷新不报成功', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const store = createTokenRegimeStore();
+  let pruned = 0;
+  store.pruneAndCheckpoint = () => { pruned++; };
+  const clients = mockClients([]);
+  const order: string[] = [];
+  clients.fetchTokenPerpHistory = async (id, _s, interval) => {
+    if (interval === '1h') {
+      order.push(id);
+      if (order.length === 2) t.mock.timers.tick(45_001);
+    }
+    return [];
+  };
+  const feed = createTokenRegimeFeed({ store, clients, now: () => clock });
+  t.after(() => feed.close());
+  for (const id of ['aaa', 'bbb', 'ccc']) feed.saveWatchedToken({ ...token, id, symbol: id.toUpperCase() });
+  const timedOut = await feed.refreshNow();
+  assert.equal(pruned, 1);
+  assert.equal(timedOut.refreshed, false);
+  assert.ok(timedOut.state.sources.some(s => s.key === 'poll' && s.degraded));
+  assert.deepEqual(order, ['aaa', 'bbb']);
+  const next = await feed.pollOnce();
+  assert.deepEqual(order, ['aaa', 'bbb', 'bbb', 'ccc', 'aaa']);
+  assert.equal(next.sources.some(s => s.key === 'poll' && s.degraded), false);
+  assert.equal(pruned, 1);
+});
+
+test('DefiLlama 在节流期间保留失败和真实尝试时间，恢复后按 20 分钟时效判定', async t => {
+  let now = clock;
+  let attempts = 0;
+  const clients = mockClients([]);
+  clients.getCooldownSnapshot = (): Record<string, number> => now < clock + 300_000 && attempts ? { defillama: clock + 300_000 } : {};
+  clients.fetchLlamaValuation = async () => {
+    attempts++;
+    return { ok: attempts > 1, tvlUsd: 50, fdvUsd: 100, mcapUsd: null, source: 'fixture', error: attempts === 1 ? '限流' : null };
+  };
+  const feed = createTokenRegimeFeed({ clients, now: () => now });
+  t.after(() => feed.close());
+  feed.saveWatchedToken({ ...token, llamaSlug: 'cap' });
+  const health = () => feed.stateView().sources.find(s => s.key === 'defillama')!;
+  await feed.pollOnce();
+  assert.equal(health().ok, false);
+  now += 60_000;
+  await feed.pollOnce();
+  assert.equal(attempts, 1);
+  assert.equal(health().at, clock);
+  assert.equal(health().ok, false);
+  assert.match(health().error ?? '', /限流/);
+  now += 14 * 60_000;
+  await feed.pollOnce();
+  assert.equal(attempts, 2);
+  assert.equal(health().at, now);
+  now += 6 * 60_000;
+  assert.equal(health().ok, true);
+  now += 15 * 60_000;
+  assert.equal(health().ok, false);
+});
+
 test('采样配置不可读时保持暂停，无法写入时拒绝恢复', async () => {
   await withTempDir('tp-regime-sampling-bad-', async dir => {
     writeFileSync(join(dir, TOKEN_REGIME_DB_FILE), 'bad-token-regime-storage');

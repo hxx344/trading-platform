@@ -47,7 +47,7 @@ function offline(scan: TokenRegimeClients['scanErc20Transfers'], now = () => T, 
 
 function chainFixture() {
   const state = {
-    tip: 1250, failAt: -1, fork: false, invalidHeader: false, badLog: false,
+    tip: 1250, failAt: -1, fork: false, forkAfterRead: -1, invalidHeader: false, badLog: false,
     spans: [] as Array<[number, number]>, marketReads: 0,
   };
   const when = (block: number) => T - (1250 - block) * 12_000;
@@ -62,7 +62,9 @@ function chainFixture() {
         if (method === 'eth_blockNumber') return ok(hex(state.tip));
         if (method === 'eth_getBlockByNumber') {
           const block = Number(params[0]);
-          return ok({ number: params[0], hash: blockHash(block), timestamp: state.invalidHeader ? '0x0' : hex(when(block) / 1000) });
+          const response = ok({ number: params[0], hash: blockHash(block), timestamp: state.invalidHeader ? '0x0' : hex(when(block) / 1000) });
+          if (block === state.forkAfterRead) state.fork = true;
+          return response;
         }
         assert.equal(method, 'eth_getLogs');
         const lo = Number(params[0].fromBlock);
@@ -107,19 +109,19 @@ test('1000 → 1250 只限制终点；部分失败、重启、重叠、轻重组
       const first = await feed.pollOnce();
       assert.equal(first.sources.find(s => s.key === 'onchain')?.ok, false);
       assert.equal(first.watchlist[0]!.cexNetInflow24hUsd, null);
-      assert.equal(cursor().lastBlock, 1118);
+      assert.equal(cursor().lastBlock, 1038, '失败后缩为单个 40 块分片');
       assert.equal(cursor().coveredFrom, when(999), '旧库不能凭上次轮询时刻补齐覆盖');
       assert.equal(cursor().truncated, true);
       feed.close();
       store = createTokenRegimeStore({ dir });
       feed = open();
       await feed.pollOnce();
-      assert.equal(cursor().lastBlock, 1236);
+      assert.equal(cursor().lastBlock, 1156);
       await feed.pollOnce();
       assert.equal(cursor().truncated, false);
       assert.equal(cursor().lastBlock, 1250);
       assert.equal(cursor().coveredTo, T);
-      assert.deepEqual(state.spans, [[999, 1038], [1039, 1078], [1079, 1118], [1117, 1156], [1157, 1196], [1197, 1236], [1235, 1250]]);
+      assert.deepEqual(state.spans, [[999, 1038], [1037, 1076], [1077, 1116], [1117, 1156], [1155, 1194], [1195, 1234], [1235, 1250]]);
       assert.deepEqual(store.queryOnchainTransfers('cap', 0).map(t => t.timestamp), [1249, 1236, 1118, 1001].map(when));
       state.fork = true;
       state.tip = 1251;
@@ -148,6 +150,38 @@ test('1000 → 1250 只限制终点；部分失败、重启、重叠、轻重组
   });
 });
 
+test('校验游标后、读取本轮终点前发生重组，不越过孤块并在下轮替换', async t => {
+  const { state, newClient, when } = chainFixture();
+  const store = createTokenRegimeStore();
+  const feed = createTokenRegimeFeed({ store, clients: newClient(), now: () => when(state.tip) });
+  t.after(() => feed.close());
+  feed.saveWatchedToken(token);
+  completeCursor(store);
+  store.upsertOnchainCursor({ ...store.getOnchainCursor(1, address)!, lastBlock: 1250, lastBlockHash: hash(1250) });
+  store.insertOnchainTransfers([{ ...transfer(1249, 'cex_inflow', when(1249), 1), blockNumber: 1249 }]);
+  state.tip = 1251;
+  state.forkAfterRead = 1250;
+  const first = await feed.pollOnce();
+  assert.equal(store.getOnchainCursor(1, address)!.lastBlock, 1250);
+  assert.equal(first.watchlist[0]!.cexNetInflow24hUsd, null);
+  await feed.pollOnce();
+  assert.equal(store.getOnchainCursor(1, address)!.lastBlock, 1251);
+  assert.deepEqual(store.queryOnchainTransfers('cap', 0).map(r => r.txHash), [hash(101249)]);
+});
+
+test('更换 decimals 后，第二和第三轮补扫应重新按新精度记账', async t => {
+  const { newClient } = chainFixture();
+  const store = createTokenRegimeStore();
+  const feed = createTokenRegimeFeed({ store, clients: newClient(), now: () => T });
+  t.after(() => feed.close());
+  feed.saveWatchedToken(token);
+  for (let i = 0; i < 3; i++) await feed.pollOnce();
+  assert.deepEqual(store.queryOnchainTransfers('cap', 0).map(r => r.amountTokens), [60000, 60000, 60000, 60000]);
+  feed.saveWatchedToken({ ...token, chains: [{ ...binding, decimals: 2 }] });
+  for (let i = 0; i < 3; i++) await feed.pollOnce();
+  assert.deepEqual(store.queryOnchainTransfers('cap', 0).map(r => r.amountTokens), [600, 600, 600, 600]);
+});
+
 test('冷启动固定 300 块起点，失败后重启、暂停、恢复仍从原起点补扫，空闲追块不重抓雷达', async () => {
   await withTempDir('regime-cold-', async dir => {
     const { state, newClient, when } = chainFixture();
@@ -168,7 +202,7 @@ test('冷启动固定 300 块起点，失败后重启、暂停、恢复仍从原
       assert.equal(state.spans.length, 0);
       await feed.refreshNow({ samplingEnabled: true });
       let count = 0;
-      await feed.loop({ stopped: () => count >= 3, pause: async () => { count++; } });
+      await feed.loop({ stopped: () => count >= 4, pause: async () => { count++; } });
       assert.equal(state.marketReads, 2);
       assert.equal(state.spans[0]![0], 951);
       assert.equal(state.spans.at(-1)![1], 1300);
@@ -202,6 +236,34 @@ function completeCursor(store: TokenRegimeStore) {
     firstBlock: 100, coveredFrom: T - 25 * HOUR, coveredTo: T, lastScanAt: T, lastError: null,
   });
 }
+
+test('标签与流水重算一起回滚，读取标签失败时不推进游标', async () => {
+  await withTempDir('regime-tag-', async dir => {
+    const store = createTokenRegimeStore({ dir });
+    const feed = createTokenRegimeFeed({ store, clients: offline(async () => scanResult(T - 50_000, T, 10001)), now: () => T });
+    feed.saveWatchedToken(token);
+    completeCursor(store);
+    store.insertOnchainTransfers([transfer(9, 'cex_inflow', T, 8)]);
+    const db = new DatabaseSync(join(dir, TOKEN_REGIME_DB_FILE));
+    const rejectUpdates = "CREATE TRIGGER fail_update BEFORE UPDATE ON onchain_transfers BEGIN SELECT RAISE(ABORT,'disk full'); END";
+    const save = () => feed.saveAddressTag({ chainId: 1, address: user, tokenId: null, tagType: 'cex_hot', label: 'CEX', exchangeName: '交易所' });
+    try {
+      db.exec(rejectUpdates);
+      assert.throws(save, /disk full/);
+      assert.equal(store.listAddressTags().some(tag => tag.address === user), false);
+      assert.equal(feed.stateView().watchlist[0]!.cexNetInflow1hUsd, 8);
+      db.exec('DROP TRIGGER fail_update');
+      save();
+      db.exec(rejectUpdates);
+      assert.throws(() => feed.deleteAddressTag(1, user, null), /disk full/);
+      assert.ok(store.listAddressTags().some(tag => tag.address === user));
+      assert.equal(feed.stateView().watchlist[0]!.cexNetInflow1hUsd, 0);
+      db.exec('ALTER TABLE address_tags RENAME TO unavailable');
+      await assert.rejects(feed.pollOnce(), { status: 503 });
+      assert.equal(store.getOnchainCursor(1, address)?.lastBlock, 10000);
+    } finally { db.close(); feed.close(); }
+  });
+});
 
 test('499 / 500 / 501 / 1502 行，与详情限制分离；同毫秒、内部归集、最早大额、标签重算、重启和查询失败', async () => {
   await withTempDir('regime-flow-', async dir => {

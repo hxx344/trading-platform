@@ -130,10 +130,14 @@ interface RingPoint {
 
 interface TokenRuntimeState {
   debounce: RegimeDebounceState;
+  /** 同合约已见资金费率水位，历史接口短时失败时也不能拿乱序旧值判断坍塌。 */
+  fundingWatermarks: Map<string, number>;
   evaluation: RegimeEvaluationResult;
   lastVenueErrors: Record<string, string | null>;
   lastHolderAt: number;
   lastValuationAt: number;
+  valuationSlug: string | null;
+  valuationError: string | null;
   lastPerpSyncAt: number;
   lastPerp4hSyncAt: number;
   /** 记录已尝试首轮 100 根回补的交易所，防止未上线该币的交易所长期为 null 导致绕过节流反复拉 100 根。 */
@@ -172,7 +176,7 @@ function buildDexSample(token: WatchedTokenRecord, batch: DexTokenBatchResult, s
     sampledAt,
     ...totals,
     sellShareH1: buysH1 + sellsH1 > 0 ? sellsH1 / (buysH1 + sellsH1) : null,
-    buySellRatioH1: sellsH1 > 0 ? buysH1 / sellsH1 : buysH1 > 0 ? buysH1 : null,
+    buySellRatioH1: sellsH1 > 0 ? buysH1 / sellsH1 : null,
     turnoverToLiqH1: liquidityUsd > 0 ? volumeH1 / liquidityUsd : null,
     pools,
   };
@@ -196,6 +200,22 @@ function historyContract(exchange: string, symbol: string): string {
   return exchange === 'okx' ? `${symbol}-USDT-SWAP` : `${symbol}USDT`;
 }
 
+function findPriorBucket<T extends { bucketTs: number }>(
+  list: readonly T[], targetMs: number, toleranceMs: number, activeBucketTs: number,
+): T | null {
+  let best: T | null = null;
+  let diff = Infinity;
+  for (const b of list) {
+    if (b.bucketTs >= activeBucketTs) continue;
+    const d = Math.abs(b.bucketTs - targetMs);
+    if (d <= toleranceMs && d < diff) {
+      diff = d;
+      best = b;
+    }
+  }
+  return best;
+}
+
 function applyCurrentFunding(
   bars: PerpBarSample[],
   quotes: readonly LiveVenueFundingQuote[],
@@ -208,6 +228,7 @@ function applyCurrentFunding(
   const quote = quotes.find(q => q.exchange === last.exchange && q.symbol === historyContract(q.exchange, symbol));
   if (!quote || quote.fundingRate8h === null || !isFreshPerpTime(quote.fundingAt, now)) return;
   if (last.bucketTs !== Math.floor(quote.fundingAt / step) * step) return;
+  if (last.fundingAt != null && last.fundingAt > quote.fundingAt) return;
   // 与当前详情使用同一份规范值，即使 Binance 客户端已写入非空末桶。
   bars[bars.length - 1] = { ...last, fundingRate8h: quote.fundingRate8h, fundingAt: quote.fundingAt };
 }
@@ -248,6 +269,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
 
   const stopController = new AbortController();
   let samplingController = new AbortController();
+  let searchController = new AbortController();
   let catchUpController: AbortController | null = null;
   let stopped = false;
   let closed = false;
@@ -255,7 +277,8 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
   let lastViewerAt = 0;
   let lastManualRefreshAt = 0;
   let lastPruneAt = 0;
-  let inflightPoll: Promise<TokenRegimeStateView> | null = null;
+  let inflightPoll: Promise<boolean> | null = null;
+  let resumeTokenId: string | null = null;
 
   // 24h 1 分钟内存环形缓冲（按 symbol 存储）
   const ringBySymbol = new Map<string, RingPoint[]>();
@@ -272,6 +295,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       const history = store.listRegimeHistory(tokenId, 1);
       const latest = history[0];
       rt = {
+        fundingWatermarks: new Map(),
         debounce: {
           confirmed: latest?.toRegime ?? 'insufficient_data',
           confirmedSince: latest?.switchedAt ?? null,
@@ -287,6 +311,8 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
         lastVenueErrors: {},
         lastHolderAt: 0,
         lastValuationAt: 0,
+        valuationSlug: null,
+        valuationError: null,
         lastPerpSyncAt: 0,
         lastPerp4hSyncAt: 0,
         backfill1hAttemptedVenues: new Set(),
@@ -330,19 +356,29 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       const funding = normalizeFunding(q.fundingRate, q.fundingIntervalHours, 'monitor', q.fundingAt, at);
       const existing = byVenue.get(q.exchange);
       if (existing && (existing.fundingRate8h !== null || funding.fundingRate8h === null)) continue;
-      const price = q.mark ?? (q.bid !== null && q.ask !== null ? (q.bid + q.ask) / 2 : q.last);
+      // 增量推送中价格和费率分别更新。新费率不会延长旧标记价或盘口的寿命。
+      const sourceAt = q.sourceTime ?? q.receivedAt;
+      const markAt = q.markAt ?? sourceAt, lastAt = q.lastAt ?? sourceAt;
+      const bidAt = q.bidAt ?? q.bidAskAt ?? sourceAt, askAt = q.askAt ?? q.bidAskAt ?? sourceAt;
+      const mark = isFreshPerpTime(markAt, at) ? q.mark : null;
+      const bid = isFreshPerpTime(bidAt, at) ? q.bid : null;
+      const ask = isFreshPerpTime(askAt, at) ? q.ask : null;
+      const last = isFreshPerpTime(lastAt, at) ? q.last : null;
+      const mid = bid !== null && ask !== null ? (bid + ask) / 2 : null;
+      const price = mark ?? mid ?? last;
+      const priceAt = mark !== null ? markAt : mid !== null ? Math.min(bidAt, askAt) : last !== null ? lastAt : q.receivedAt;
       byVenue.set(q.exchange, {
         exchange: q.exchange,
         symbol: q.symbol,
         price,
-        bid: q.bid,
-        ask: q.ask,
-        mark: q.mark,
+        bid,
+        ask,
+        mark,
         ...funding,
         oiCoin: null,
         oiUsd: null,
         volume24hUsd: null,
-        updatedAt: q.receivedAt,
+        updatedAt: priceAt,
       });
     }
 
@@ -378,7 +414,10 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
         quote.fundingRate8h = fundingRate8h;
         quote.fundingAnnualizedPct = annualizedFundingPct(fundingRate8h);
       }
-      quote.price ??= row.price;
+      if (quote.price === null && row.price !== null) {
+        quote.price = row.price;
+        quote.updatedAt = row.updatedAt;
+      }
       quote.oiCoin = row.oiCoin;
       quote.oiUsd = row.oiUsd;
       quote.oiContracts = row.oiContracts;
@@ -434,9 +473,8 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       const price = median(validPrices);
       const rates = quotes.map(q => q.fundingRate8h).filter((r): r is number => r !== null);
       const annuals = quotes.map(q => q.fundingAnnualizedPct).filter((r): r is number => r !== null);
-      const changes = (bulkRowsByBase.get(symbol) ?? [])
-        .filter(r => isFreshPerpTime(r.updatedAt, at))
-        .map(r => r.change24hPct).filter((r): r is number => r !== null);
+      const rest = (bulkRowsByBase.get(symbol) ?? []).filter(r => isFreshPerpTime(r.updatedAt, at));
+      const changes = rest.map(r => r.change24hPct).filter((r): r is number => r !== null);
       const oiByVenue: Record<string, number> = {};
       let oiPrimaryVenue: string | null = null, primaryUsd = -1;
       let oiUsd: number | null = null, volume24hUsd: number | null = null;
@@ -519,7 +557,9 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
         tags,
         intensity,
         watchedTokenId: watchedBySym.get(symbol) ?? null,
-        updatedAt: Math.min(at, ...quotes.map(q => q.fundingRate8h !== null ? q.fundingAt ?? q.updatedAt : q.updatedAt)),
+        // 雷达缓存为整行，参与合计的 REST OI/成交额、价格和费率任一过期即撤下。
+        updatedAt: Math.min(at, ...rest.map(r => r.updatedAt), ...quotes.map(q => q.updatedAt),
+          ...quotes.map(q => q.fundingRate8h !== null ? q.fundingAt ?? at : at)),
       });
     }
 
@@ -598,15 +638,14 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     const rt = getOrInitRuntime(token.id);
     const liveQuotes = store.samplingEnabled() && token.enabled ? liveQuotesForSymbol(token.symbol, at) : [];
     const livePrices = liveQuotes.map(q => q.price).filter((p): p is number => p !== null && p > 0);
-    const liveFundings = liveQuotes.map(q => q.fundingRate8h).filter((f): f is number => f !== null);
-    const liveAnns = liveQuotes.map(q => q.fundingAnnualizedPct).filter((f): f is number => f !== null);
-
+    const activeHour = Math.floor(at / 3_600_000) * 3_600_000;
+    const active4h = Math.floor(at / 14_400_000) * 14_400_000;
     const bars1h = store.queryPerpBars(token.id, '1h', at - 30 * 86_400_000, at);
     const buckets1h = aggregateBarsByBucket(bars1h);
     const bars4h = store.queryPerpBars(token.id, '4h', at - 30 * 86_400_000, at);
     const buckets4h = aggregateBarsByBucket(bars4h);
     const latestBucket = buckets1h.at(-1);
-    const currentBucket = latestBucket && at - latestBucket.bucketTs < 3_600_000 ? latestBucket : null;
+    const currentBucket = latestBucket && latestBucket.bucketTs >= activeHour ? latestBucket : null;
     const price = median(livePrices) ?? currentBucket?.price ?? null;
 
     // 14d 区间位置（合并 4h 长窗与 1h 近窗，避免新加币 1h 仅 100 根 ≈ 4.1 天失真）与短均线
@@ -641,23 +680,13 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       priceSpanDays = Math.min(14, Math.max(0, (maxTs - minTs) / 86_400_000));
     }
 
-    const findBucketAt = (list: readonly (typeof buckets1h)[number][], targetMs: number, tolMs: number) => {
-      let best: (typeof buckets1h)[number] | null = null;
-      let diff = Infinity;
-      for (const b of list) {
-        const d = Math.abs(b.bucketTs - targetMs);
-        if (d <= tolMs && d < diff) {
-          diff = d;
-          best = b;
-        }
-      }
-      return best;
-    };
-
-    const b1h = findBucketAt(buckets1h, at - 3_600_000, 90 * 60_000);
-    const b4h = findBucketAt(buckets1h, at - 4 * 3_600_000, 2 * 3_600_000) ?? findBucketAt(buckets4h, at - 4 * 3_600_000, 3 * 3_600_000);
-    const b24h = findBucketAt(buckets1h, at - 24 * 3_600_000, 4 * 3_600_000) ?? findBucketAt(buckets4h, at - 24 * 3_600_000, 6 * 3_600_000);
-    const b7d = findBucketAt(buckets1h, at - 7 * 86_400_000, 12 * 3_600_000) ?? findBucketAt(buckets4h, at - 7 * 86_400_000, 12 * 3_600_000);
+    const b1h = findPriorBucket(buckets1h, at - 3_600_000, 90 * 60_000, activeHour);
+    const b4h = findPriorBucket(buckets1h, at - 4 * 3_600_000, 2 * 3_600_000, activeHour)
+      ?? findPriorBucket(buckets4h, at - 4 * 3_600_000, 3 * 3_600_000, active4h);
+    const b24h = findPriorBucket(buckets1h, at - 24 * 3_600_000, 4 * 3_600_000, activeHour)
+      ?? findPriorBucket(buckets4h, at - 24 * 3_600_000, 6 * 3_600_000, active4h);
+    const b7d = findPriorBucket(buckets1h, at - 7 * 86_400_000, 12 * 3_600_000, activeHour)
+      ?? findPriorBucket(buckets4h, at - 7 * 86_400_000, 12 * 3_600_000, active4h);
 
     const pctDiff = (prev: number | null | undefined) =>
       price !== null && prev !== null && prev !== undefined && prev > 0 ? ((price - prev) / prev) * 100 : null;
@@ -687,23 +716,42 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       ? oiSharedVenues.reduce((sum, v) => sum + (oiNowByVenue[v] ?? 0), 0)
       : null;
 
+    // 跨小时仍可能收到 5 分钟以内的旧费率。仅用活动小时内且不早于同合约已见值的快照比较。
+    // 水位从持久化的 1h/4h 桶恢复；读接口使用副本，不推进运行态。
+    const watermarks = emitAlerts ? rt.fundingWatermarks : new Map(rt.fundingWatermarks);
+    for (const bars of [bars1h, bars4h]) {
+      for (const b of bars) {
+        if (b.fundingRate8h === null || !isFreshPerpTime(b.fundingAt, at)
+          || b.fundingAt < activeHour || b.fundingAt >= activeHour + 3_600_000) continue;
+        const key = `${b.exchange}:${historyContract(b.exchange, token.symbol)}`;
+        watermarks.set(key, Math.max(b.fundingAt, watermarks.get(key) ?? 0));
+      }
+    }
+    const fundingQuotes = liveQuotes.filter(q => {
+      const key = `${q.exchange}:${q.symbol}`;
+      if (q.fundingRate8h === null || q.fundingAt === null || q.fundingAt < activeHour
+        || q.fundingAt >= activeHour + 3_600_000 || q.fundingAt < (watermarks.get(key) ?? 0)) return false;
+      watermarks.set(key, q.fundingAt);
+      return true;
+    });
+    const liveFundings = fundingQuotes.map(q => q.fundingRate8h!);
+    const liveAnns = fundingQuotes.map(q => q.fundingAnnualizedPct!);
     const fundingRate8h = median(liveFundings);
     const fundingAnnualizedPct = annualizedFundingPct(fundingRate8h);
     const fundingSpreadAnnPct = liveAnns.length >= 2 ? Math.max(...liveAnns) - Math.min(...liveAnns) : null;
 
     // 前 4h 资金费率均值（供费率坍塌判断）
-    const activeHour = Math.floor(at / 3_600_000) * 3_600_000;
-    const prev4hBuckets = buckets1h.filter(b => b.bucketTs >= activeHour - 4 * 3_600_000 && b.bucketTs < activeHour);
     const prev4hByVenue = new Map<string, number[]>();
-    for (const b of prev4hBuckets) {
-      for (const [ex, rate] of Object.entries(b.fundingByVenue)) {
-        const arr = prev4hByVenue.get(ex) ?? [];
-        arr.push(rate);
-        prev4hByVenue.set(ex, arr);
-      }
+    for (const b of bars1h) {
+      if (b.bucketTs < activeHour - 4 * 3_600_000 || b.bucketTs >= activeHour
+        || b.fundingRate8h === null || !Number.isFinite(b.fundingRate8h)) continue;
+      if (b.fundingAt != null && (b.fundingAt < b.bucketTs || b.fundingAt >= b.bucketTs + 3_600_000)) continue;
+      const arr = prev4hByVenue.get(b.exchange) ?? [];
+      arr.push(b.fundingRate8h);
+      prev4hByVenue.set(b.exchange, arr);
     }
     // 阶段和告警均按同一合约比较，不能让新增的低费率场所拉低“当前”而虚构坍塌。
-    const venueFunding = liveQuotes.map(q => {
+    const venueFunding = fundingQuotes.map(q => {
       const hist = q.symbol === historyContract(q.exchange, token.symbol) ? prev4hByVenue.get(q.exchange) : null;
       const avg = hist?.length ? hist.reduce((s, v) => s + v, 0) / hist.length : null;
       return { exchange: q.exchange, current8h: q.fundingRate8h, prev4hAvg8h: avg };
@@ -877,6 +925,31 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     };
   }
 
+  function valuationHealth(watched: WatchedTokenRecord[], at: number): SourceHealthItem {
+    const targets = watched.filter(t => t.enabled && t.llamaSlug);
+    const attempts: number[] = [];
+    const errors: string[] = [];
+    const cooldownUntil = clients.getCooldownSnapshot().defillama ?? null;
+    for (const token of targets) {
+      const rt = runtimeByTokenId.get(token.id);
+      if (!rt?.lastValuationAt || rt.valuationSlug !== token.llamaSlug) {
+        errors.push(`${token.symbol} 尚未采样`);
+        continue;
+      }
+      attempts.push(rt.lastValuationAt);
+      if (rt.valuationError) errors.push(`${token.symbol} · ${rt.valuationError}`);
+      else if (rt.lastValuationAt > at || at - rt.lastValuationAt > VALUATION_FRESH_MS) errors.push(`${token.symbol} 估值已过期`);
+    }
+    if (targets.length && cooldownUntil && cooldownUntil > at) errors.push('DefiLlama 冷却中');
+    return {
+      key: 'defillama', label: 'DefiLlama 估值',
+      at: attempts.length ? Math.min(...attempts) : null,
+      ok: !errors.length, degraded: errors.length > 0, cooldownUntil,
+      detail: !targets.length ? '暂无启用的估值协议' : errors.length ? '部分估值不可用' : '协议估值采样正常',
+      error: errors.slice(0, 3).join('，') || null,
+    };
+  }
+
   function buildStateView(at: number): TokenRegimeStateView {
     const watched = store.listWatchedTokens();
     const currentRadar = radarRows.filter(r => isFreshPerpTime(r.updatedAt, at));
@@ -893,6 +966,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     const sources: SourceHealthItem[] = [
       ...sourceHealth.map(s => s.at !== null && at - s.at > 5 * 60_000
         ? { ...s, ok: false, degraded: true, detail: '上次采样已过期' } : s),
+      valuationHealth(watched, at),
       {
         key: 'onchain',
         label: '链上转账 RPC',
@@ -935,16 +1009,30 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     };
   }
 
-  async function runPoll(opts: { targetTokenId?: string | null; forceSlow?: boolean } = {}): Promise<TokenRegimeStateView> {
+  async function runPoll(opts: { targetTokenId?: string | null; forceSlow?: boolean } = {}): Promise<boolean> {
     const startEpoch = writeEpoch;
     const at = now();
     const pollSignal = anySignal([stopController.signal, samplingController.signal], 45_000);
     const interrupted = () => pollSignal.aborted || writeEpoch !== startEpoch;
     const health: SourceHealthItem[] = [];
+    const incomplete = () => {
+      if (writeEpoch === startEpoch && pollSignal.aborted && !stopped) {
+        sourceHealth = [...sourceHealth.filter(s => s.key !== 'poll'), {
+          key: 'poll', label: '采样进度', ok: false, degraded: true, at: now(), cooldownUntil: null,
+          detail: '本轮超时，部分数据未更新', error: '已保留完成的样本，下轮继续采集',
+        }];
+      }
+      return false;
+    };
+    // 网络持续超时时仍需定期清理已落库样本。
+    if (at - lastPruneAt >= PRUNE_INTERVAL_MS) {
+      store.pruneAndCheckpoint(at);
+      lastPruneAt = at;
+    }
 
     // 1. 全市场批量衍生品 + 雷达更新
     const bulkRes = await clients.fetchBulkPerpMarkets(pollSignal);
-    if (interrupted()) return buildStateView(now());
+    if (interrupted()) return incomplete();
     const nextBulk = new Map<string, BulkMarketVenueRow[]>();
     for (const r of bulkRes.rows) {
       const arr = nextBulk.get(r.base) ?? [];
@@ -988,6 +1076,8 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     const targetTokens = opts.targetTokenId
       ? watchedList.filter(t => t.id === opts.targetTokenId)
       : watchedList;
+    const resume = !opts.targetTokenId && resumeTokenId ? targetTokens.findIndex(t => t.id === resumeTokenId) : -1;
+    if (resume > 0) targetTokens.push(...targetTokens.splice(0, resume));
 
     const binanceOiTargets = [
       ...new Set([
@@ -996,7 +1086,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       ]),
     ].slice(0, 20);
     const bnOiMap = await clients.fetchBinanceOpenInterestBatch(binanceOiTargets, pollSignal).catch(() => new Map<string, number>());
-    if (interrupted()) return buildStateView(now());
+    if (interrupted()) return incomplete();
     radarRows = buildRadarRows(now(), bnOiMap);
 
     // 2. DexScreener 批量合包（所有观察币链合约一次合并请求）
@@ -1005,7 +1095,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     let dexBatchErr: string | null = null;
     if (allChainAddrs.length > 0) {
       const dexBatch = await clients.fetchDexScreenerBatch(allChainAddrs, pollSignal);
-      if (interrupted()) return buildStateView(now());
+      if (interrupted()) return incomplete();
       dexBatchErr = dexBatch.error;
       // 任一分包失败都不能用半批池覆盖完整记录。成功且池为空时写空记录，使先前的快照失效。
       if (dexBatchErr === null && writeEpoch === startEpoch) {
@@ -1026,8 +1116,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     });
 
     // 3. 观察池各币四维采集（衍生品历史、链上大额转所 & 持仓快照、DefiLlama 估值）
-    let llamaOk = true;
-    let llamaErr: string | null = null;
+    let completed = 0;
 
     for (const token of targetTokens) {
       if (interrupted()) break;
@@ -1163,7 +1252,8 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       }
 
       // c) DefiLlama 估值（15 分钟或手动强制）
-      if (opts.forceSlow || at - rt.lastValuationAt >= VALUATION_REFRESH_MS) {
+      const cooling = token.llamaSlug && (clients.getCooldownSnapshot().defillama ?? 0) > now();
+      if (!cooling && (opts.forceSlow || token.llamaSlug !== rt.valuationSlug || at - rt.lastValuationAt >= VALUATION_REFRESH_MS)) {
         const firstChain = token.chains[0] ?? null;
         const valuationRequestedAt = now();
         const valRes = await clients.fetchLlamaValuation(
@@ -1172,10 +1262,9 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
           pollSignal,
         );
         if (interrupted()) break;
-        if (!valRes.ok) {
-          llamaOk = false;
-          llamaErr = valRes.error;
-        } else {
+        rt.valuationSlug = token.llamaSlug;
+        rt.valuationError = valRes.ok ? null : valRes.error || '估值请求失败';
+        if (valRes.ok) {
           const fdvPrice = median(liveQ.map(q => q.price).filter((p): p is number => p !== null && p > 0)) ?? valRes.priceUsd ?? null;
           const fdvUsd = valRes.fdvUsd
             ?? (token.totalSupply !== null && fdvPrice !== null ? token.totalSupply * fdvPrice : null);
@@ -1197,38 +1286,28 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       // d) 阶段状态机评估 + 告警触发（L089：若期间用户删改观察池配置，立即放弃过时轮次的写入与告警）
       if (interrupted()) break;
       evaluateAndSyncToken(token, now(), true);
+      completed++;
     }
 
-    if (interrupted()) return buildStateView(now());
-    health.push({
-      key: 'defillama',
-      label: 'DefiLlama 估值',
-      ok: llamaOk,
-      degraded: !llamaOk,
-      at,
-      cooldownUntil: clients.getCooldownSnapshot().defillama ?? null,
-      detail: llamaOk ? 'TVL / FDV 正常' : '已降级保留旧快照',
-      error: llamaErr,
-    });
-
+    if (interrupted()) {
+      if (!opts.targetTokenId && writeEpoch === startEpoch && pollSignal.aborted && !stopped) {
+        // 下轮先做未完成的币。若第一个币耗尽整轮预算，先让下一币获得机会。
+        resumeTokenId = targetTokens[Math.max(1, completed)]?.id ?? null;
+      }
+      return incomplete();
+    }
+    if (!opts.targetTokenId) resumeTokenId = null;
     sourceHealth = health;
-
-    // 4. 每小时清理过期样本并执行 WAL PASSIVE checkpoint
-    if (at - lastPruneAt >= PRUNE_INTERVAL_MS) {
-      store.pruneAndCheckpoint(at);
-      lastPruneAt = at;
-    }
-
-    return buildStateView(now());
+    return true;
   }
 
-  async function pollOnce(signal?: AbortSignal, pollOpts?: { targetTokenId?: string | null; forceSlow?: boolean }): Promise<TokenRegimeStateView> {
-    if (!store.samplingEnabled() || stopped) return buildStateView(now());
+  async function pollCompleted(signal?: AbortSignal, pollOpts?: { targetTokenId?: string | null; forceSlow?: boolean }): Promise<boolean> {
+    if (!store.samplingEnabled() || stopped) return false;
     if (!inflightPoll) {
       catchUpController?.abort();
       const generation = samplingController.signal;
       const job = untilAborted(runPoll(pollOpts), generation).catch(error => {
-        if (generation.aborted) return buildStateView(now());
+        if (generation.aborted) return false;
         throw error;
       }).finally(() => {
         if (inflightPoll === job) inflightPoll = null;
@@ -1236,6 +1315,11 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       inflightPoll = job;
     }
     return signal ? untilAborted(inflightPoll, signal) : inflightPoll;
+  }
+
+  async function pollOnce(signal?: AbortSignal, pollOpts?: { targetTokenId?: string | null; forceSlow?: boolean }): Promise<TokenRegimeStateView> {
+    await pollCompleted(signal, pollOpts);
+    return buildStateView(now());
   }
 
   // 大跨度中断和快速出块的链可能在两次市场轮询之间新增超过 120 块。
@@ -1274,7 +1358,11 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     samplingController.abort();
     samplingController = new AbortController();
     inflightPoll = null;
-    if (tokenId === undefined) sourceHealth = [];
+    if (tokenId === undefined) {
+      sourceHealth = [];
+      searchController.abort();
+      searchController = new AbortController();
+    }
     for (const [id, rt] of runtimeByTokenId) {
       if (tokenId === undefined || tokenId === id) {
         rt.debounce = { ...rt.debounce, pendingCandidate: null, pendingCount: 0 };
@@ -1282,14 +1370,9 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     }
   }
 
-  function reclassifyAllTokensAfterTagChange(tokenId: string | null): void {
-    const targets = tokenId
-      ? store.listWatchedTokens().filter(t => t.id === tokenId)
-      : store.listWatchedTokens();
-    for (const token of targets) {
-      const tagMap = buildTagLookup(token.id);
-      store.reclassifyTransfersForToken(token.id, row => ({ ...row, ...transferTags(tagMap, row) }));
-    }
+  function reclassifyAfterTagChange(tokenId: string): void {
+    const tagMap = buildTagLookup(tokenId);
+    store.reclassifyTransfersForToken(tokenId, row => ({ ...row, ...transferTags(tagMap, row) }));
   }
 
   return {
@@ -1369,19 +1452,13 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       const dex = dexAt(token, at);
       const valuation = valuationAt(token, at, dex, perpQuotes);
       const bars1h = store.queryPerpBars(token.id, '1h', at - 26 * 3_600_000, at);
+      const activeHour = Math.floor(at / 3_600_000) * 3_600_000;
       const perpVenueCoverage = ['binance', 'okx', 'bybit'].map(ex => {
-        const exBars = bars1h.filter(b => b.exchange === ex && b.oiCoin !== null).sort((a, b) => a.bucketTs - b.bucketTs);
+        const exBars = bars1h.filter(b => b.exchange === ex && b.oiCoin !== null && b.oiCoin >= 0 && Number.isFinite(b.oiCoin));
         const latest = exBars.at(-1);
-        const liveOi = perpQuotes.find(q => q.exchange === ex)?.oiCoin ?? latest?.oiCoin ?? null;
-        const findNear = (target: number, tol: number) => {
-          let best: PerpBarSample | null = null;
-          let diff = Infinity;
-          for (const b of exBars) {
-            const d = Math.abs(b.bucketTs - target);
-            if (d <= tol && d < diff) { diff = d; best = b; }
-          }
-          return best?.oiCoin ?? null;
-        };
+        const currentOi = latest && latest.bucketTs >= activeHour ? latest.oiCoin : null;
+        const liveOi = perpQuotes.find(q => q.exchange === ex)?.oiCoin ?? currentOi;
+        const findNear = (target: number, tol: number) => findPriorBucket(exBars, target, tol, activeHour)?.oiCoin ?? null;
         const pct = (prev: number | null) => (liveOi !== null && prev !== null && prev > 0 ? ((liveOi - prev) / prev) * 100 : null);
         return {
           exchange: ex,
@@ -1482,7 +1559,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
 
     async searchCandidates(query, signal) {
       if (!store.samplingEnabled() || stopped) throw new ContractError(409, 'sampling_paused', '后台采样已暂停，恢复后可检索外部候选');
-      return await clients.searchCandidates(query, anySignal([signal, stopController.signal, samplingController.signal]));
+      return await clients.searchCandidates(query, anySignal([signal, stopController.signal, searchController.signal]));
     },
 
     async refreshNow(target: string | null | TokenRegimeSamplingChange = null, signal?: AbortSignal): Promise<TokenRegimeRefreshResult> {
@@ -1509,8 +1586,8 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       }
       lastManualRefreshAt = at;
       const generation = samplingController.signal;
-      const state = await pollOnce(signal, { targetTokenId: target, forceSlow: true });
-      return { refreshed: !generation.aborted, cooldownRemainingMs: 0, state };
+      const completed = await pollCompleted(signal, { targetTokenId: target, forceSlow: true });
+      return { refreshed: completed && !generation.aborted, cooldownRemainingMs: 0, state: buildStateView(now()) };
     },
 
     pollOnce,
@@ -1537,16 +1614,14 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
       }
       const at = now();
       writeEpoch++;
-      store.saveAddressTag(input, at);
-      reclassifyAllTokensAfterTagChange(input.tokenId);
+      store.editAddressTags(() => store.saveAddressTag(input, at), input.tokenId, reclassifyAfterTagChange);
       return buildStateView(at);
     },
 
     deleteAddressTag(chainId, address, tokenId) {
       const at = now();
       writeEpoch++;
-      store.deleteAddressTag(chainId, address, tokenId);
-      reclassifyAllTokensAfterTagChange(tokenId);
+      store.editAddressTags(() => store.deleteAddressTag(chainId, address, tokenId), tokenId, reclassifyAfterTagChange);
       return buildStateView(at);
     },
 

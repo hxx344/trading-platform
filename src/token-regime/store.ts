@@ -128,7 +128,6 @@ export interface SaveUnlockEventInput {
 
 export interface TokenRegimeStore extends TokenRegimeAlertPersistence {
   status(): { degraded: boolean; error: string | null };
-  samplingEnabled(): boolean;
   saveSampling(change: TokenRegimeSamplingChange, now: number): boolean;
   listWatchedTokens(): WatchedTokenRecord[];
   getWatchedToken(id: string): WatchedTokenRecord | null;
@@ -136,6 +135,7 @@ export interface TokenRegimeStore extends TokenRegimeAlertPersistence {
   deleteWatchedToken(id: string): boolean;
 
   listAddressTags(tokenId?: string | null): AddressTagRecord[];
+  editAddressTags(edit: () => void, tokenId: string | null, reclassify: (id: string) => void): void;
   saveAddressTag(input: SaveAddressTagInput, now: number): AddressTagRecord;
   deleteAddressTag(chainId: TokenRegimeChainId, address: string, tokenId: string | null): boolean;
 
@@ -355,6 +355,7 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
       CREATE INDEX IF NOT EXISTS idx_onchain_flow_window ON onchain_transfers (token_id, timestamp)
         WHERE flow_type != 'peer_transfer';
       CREATE INDEX IF NOT EXISTS idx_onchain_transfer_owner ON onchain_transfers (token_id);
+      CREATE INDEX IF NOT EXISTS idx_onchain_transfer_range ON onchain_transfers (chain_id, token_address, block_number);
 
       CREATE TABLE IF NOT EXISTS onchain_holder_snapshots (
         token_id TEXT NOT NULL,
@@ -633,9 +634,13 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
       try {
         handle.exec('BEGIN IMMEDIATE');
         inTx = true;
-        const existing = handle.prepare('SELECT created_at, enabled FROM watched_tokens WHERE id = ?').get(id) as
-          | { created_at: number; enabled: number }
+        const existing = handle.prepare('SELECT symbol, created_at, enabled FROM watched_tokens WHERE id = ?').get(id) as
+          | { symbol: string; created_at: number; enabled: number }
           | undefined;
+        // 各维历史与告警均按 id 归属，修改符号会把原币历史错误地交给新币。
+        if (existing && existing.symbol !== symbol) {
+          throw new ContractError(400, 'invalid_input', '已有观察币不能更换符号，请单独添加新币种');
+        }
         const enabled = input.enabled ?? (existing?.enabled !== 0);
         if (!existing) {
           const countRow = handle.prepare('SELECT COUNT(*) AS cnt FROM watched_tokens').get() as { cnt: number } | undefined;
@@ -648,7 +653,6 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
           `INSERT INTO watched_tokens (id, symbol, display_name, llama_slug, total_supply, notes, enabled, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
-             symbol = excluded.symbol,
              display_name = excluded.display_name,
              llama_slug = excluded.llama_slug,
              total_supply = excluded.total_supply,
@@ -778,9 +782,26 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
           }
         } catch (error) {
           lastError = sanitizeTokenRegimeError(error, '读取地址标签失败');
+          throw new ContractError(503, 'storage_unavailable', lastError);
         }
       }
       return [...merged.values()];
+    },
+
+    editAddressTags(edit, tokenId, reclassify) {
+      const handle = requireDb();
+      handle.exec('BEGIN IMMEDIATE');
+      try {
+        edit();
+        const targets = tokenId ? [{ id: tokenId }] : handle.prepare('SELECT id FROM watched_tokens').all() as Array<{ id: string }>;
+        for (const { id } of targets) reclassify(id);
+        handle.exec('COMMIT');
+      } catch (error) {
+        if (handle.isTransaction) handle.exec('ROLLBACK');
+        if (error instanceof ContractError) throw error;
+        lastError = sanitizeTokenRegimeError(error, '更新地址标签或重算流水失败');
+        throw new ContractError(503, 'storage_unavailable', lastError);
+      }
     },
 
     saveAddressTag(input, now) {
@@ -1158,17 +1179,16 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
       }
     },
     reclassifyTransfersForToken(tokenId, classify) {
-      if (!db || degraded || closed) return;
-      let inTx = false;
+      const handle = requireDb();
+      const ownTransaction = !handle.isTransaction;
       try {
-        db.exec('BEGIN IMMEDIATE');
-        inTx = true;
-        const stmt = db.prepare(
+        if (ownTransaction) handle.exec('BEGIN IMMEDIATE');
+        const stmt = handle.prepare(
           `UPDATE onchain_transfers
            SET flow_type = ?, from_tag_type = ?, from_label = ?, to_tag_type = ?, to_label = ?, exchange_name = ?
            WHERE chain_id = ? AND tx_hash = ? AND log_index = ?`,
         );
-        const read = db.prepare(`SELECT t.rowid AS id, ${TRANSFER_FIELDS} FROM onchain_transfers t
+        const read = handle.prepare(`SELECT t.rowid AS id, ${TRANSFER_FIELDS} FROM onchain_transfers t
           WHERE token_id = ? AND t.rowid > ? ORDER BY t.rowid LIMIT 512`);
         let after = 0;
         for (;;) {
@@ -1185,12 +1205,9 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
             );
           }
         }
-        db.exec('COMMIT');
-        inTx = false;
+        if (ownTransaction) handle.exec('COMMIT');
       } catch (error) {
-        if (inTx) {
-          try { db.exec('ROLLBACK'); } catch { /* ignore */ }
-        }
+        if (ownTransaction && handle.isTransaction) handle.exec('ROLLBACK');
         lastError = sanitizeTokenRegimeError(error, '重算链上流向标签失败');
         throw new ContractError(503, 'storage_unavailable', lastError);
       }

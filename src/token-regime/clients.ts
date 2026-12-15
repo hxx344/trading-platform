@@ -118,6 +118,15 @@ export function dexBindingKey(binding: DexBinding): string {
   return `${binding.chainId}:${normalizeEvmAddress(binding.tokenAddress)}`;
 }
 
+// 这些字段共同决定同一组池的合计。缺数时沿用批量失败路径，不能用零补齐或剔除缺数池。
+function requireDexMetric(value: unknown, field: string): number {
+  const n = typeof value === 'string' && !/^\d+(?:\.\d+)?$/.test(value.trim()) ? null : toNum(value);
+  if (n === null || n < 0 || (field.startsWith('txns.') && !Number.isSafeInteger(n))) {
+    throw new Error(`DexScreener 的 ${field} 缺失或无效`);
+  }
+  return n;
+}
+
 export interface DexTokenBatchResult {
   /** key = chainId:tokenAddress，小写合约地址。先保留各链池，跨绑定的 Top 5 在观察币范围内统一取。 */
   byAddress: Map<string, { pools: DexPoolEntry[] }>;
@@ -151,6 +160,7 @@ export interface TokenRegimeClients {
     cursorBlock: number | null;
     cursorBlockHash: string | null;
     pendingStart?: number | null;
+    retrySingleChunk?: boolean;
     onColdStart?: (block: number) => void;
     signal?: AbortSignal;
   }): Promise<OnchainTransferScanOutput>;
@@ -935,24 +945,27 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
       }
 
       let reorgDetected = false;
+      let observedCursorHash: string | null = null;
       let firstBlock: number;
       if (params.cursorBlock !== null && params.cursorBlock > 0) {
         if (params.cursorBlockHash) {
           const prev = await readBlock(params.cursorBlock);
+          observedCursorHash = prev.hash;
           reorgDetected = prev.hash !== params.cursorBlockHash.toLowerCase();
         }
         firstBlock = Math.max(1, params.cursorBlock + 1 - (reorgDetected ? 12 : TOKEN_REGIME_LOG_OVERLAP_BLOCKS));
       } else {
         firstBlock = params.pendingStart ?? Math.max(1, latestBlock - TOKEN_REGIME_LOG_COLD_START_LOOKBACK_BLOCKS + 1);
         if (firstBlock > latestBlock) throw new Error('RPC 链头落后于待扫描起点');
-        // 第一次取日志前先固定起点，中断或冷启动中途重启也不能把起点向后移。
-        if (params.pendingStart == null) params.onColdStart?.(firstBlock);
       }
-      const budget = TOKEN_REGIME_LOG_CHUNK_BLOCKS * TOKEN_REGIME_LOG_MAX_CHUNKS_PER_POLL;
+      // 密集转账还要读取事件所在块的时间。失败后先用一片恢复推进，不能跳过慢区间。
+      const budget = TOKEN_REGIME_LOG_CHUNK_BLOCKS * (params.retrySingleChunk ? 1 : TOKEN_REGIME_LOG_MAX_CHUNKS_PER_POLL);
       const lastBlock = Math.min(latestBlock, firstBlock + budget - 1);
       const tip = await readBlock(lastBlock);
       const first = firstBlock === lastBlock ? tip : await readBlock(firstBlock);
       if (first.timestamp > tip.timestamp) throw new Error('扫描区间的区块时间倒退');
+      // 首尾区块有效且尚未取日志时固定冷启动起点，失败或重启不能随链头向后漂移。
+      if (params.cursorBlock === null && params.pendingStart == null) params.onColdStart?.(firstBlock);
       const headers = new Map([[firstBlock, first], [lastBlock, tip]]);
       const events: RawTransferLog[] = [];
       let endpointLabel = latestHex.endpointLabel;
@@ -1021,8 +1034,13 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
           });
         }
       }
-      const confirmed = await readBlock(lastBlock);
-      if (confirmed.hash !== tip.hash || confirmed.timestamp !== tip.timestamp) {
+      const [confirmed, previous] = await Promise.all([
+        readBlock(lastBlock),
+        observedCursorHash && params.cursorBlock !== null && params.cursorBlock !== lastBlock
+          ? readBlock(params.cursorBlock) : null,
+      ]);
+      if (confirmed.hash !== tip.hash || confirmed.timestamp !== tip.timestamp
+        || (observedCursorHash && (previous ?? confirmed).hash !== observedCursorHash)) {
         throw new Error('日志扫描期间发生重组，保留原游标');
       }
       return {
@@ -1226,7 +1244,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
           if (!wanted.has(key)) continue;
           const pairAddress = normalizeEvmAddress(p.pairAddress);
           if (!pairAddress) continue;
-          const liq = toNum(p.liquidity?.usd) ?? 0;
+          const liq = requireDexMetric(p.liquidity?.usd, 'liquidity.usd');
           if (liq < 1_000) continue;
           const identity = `${key}:${pairAddress}`;
           if (seen.has(identity)) continue;
@@ -1239,16 +1257,16 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
             quoteSymbol: p.quoteToken?.symbol || 'USD',
             priceUsd: toNum(p.priceUsd),
             liquidityUsd: liq,
-            volumeM5: toNum(p.volume?.m5) ?? 0,
-            volumeH1: toNum(p.volume?.h1) ?? 0,
-            volumeH6: toNum(p.volume?.h6) ?? 0,
-            volumeH24: toNum(p.volume?.h24) ?? 0,
-            buysM5: Math.max(0, Math.round(toNum(p.txns?.m5?.buys) ?? 0)),
-            sellsM5: Math.max(0, Math.round(toNum(p.txns?.m5?.sells) ?? 0)),
-            buysH1: Math.max(0, Math.round(toNum(p.txns?.h1?.buys) ?? 0)),
-            sellsH1: Math.max(0, Math.round(toNum(p.txns?.h1?.sells) ?? 0)),
-            buysH24: Math.max(0, Math.round(toNum(p.txns?.h24?.buys) ?? 0)),
-            sellsH24: Math.max(0, Math.round(toNum(p.txns?.h24?.sells) ?? 0)),
+            volumeM5: requireDexMetric(p.volume?.m5, 'volume.m5'),
+            volumeH1: requireDexMetric(p.volume?.h1, 'volume.h1'),
+            volumeH6: requireDexMetric(p.volume?.h6, 'volume.h6'),
+            volumeH24: requireDexMetric(p.volume?.h24, 'volume.h24'),
+            buysM5: requireDexMetric(p.txns?.m5?.buys, 'txns.m5.buys'),
+            sellsM5: requireDexMetric(p.txns?.m5?.sells, 'txns.m5.sells'),
+            buysH1: requireDexMetric(p.txns?.h1?.buys, 'txns.h1.buys'),
+            sellsH1: requireDexMetric(p.txns?.h1?.sells, 'txns.h1.sells'),
+            buysH24: requireDexMetric(p.txns?.h24?.buys, 'txns.h24.buys'),
+            sellsH24: requireDexMetric(p.txns?.h24?.sells, 'txns.h24.sells'),
             fdvUsd: toNum(p.fdv),
           };
           const group = byAddress.get(key);
@@ -1261,7 +1279,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
       if (error instanceof HttpStatusError && error.status === 429) {
         setCooldown('dexscreener', error.retryAfterMs ?? DEX_COOLDOWN_MS);
       }
-      return { byAddress, error: sanitizeTokenRegimeError(error, 'DexScreener 批量读取失败') };
+      return { byAddress: new Map(), error: sanitizeTokenRegimeError(error, 'DexScreener 批量读取失败') };
     }
   }
 

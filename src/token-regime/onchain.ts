@@ -55,6 +55,7 @@ export function createOnchainTracker(store: TokenRegimeStore, clients: TokenRegi
         cursorBlock: cursor.lastBlock,
         cursorBlockHash: cursor.lastBlockHash,
         pendingStart: cursor.firstBlock,
+        retrySingleChunk: Boolean(cursor.lastError),
         onColdStart(block) {
           if (interrupted()) throw new Error('轮询中止');
           cursor.firstBlock = block;
@@ -82,8 +83,9 @@ export function createOnchainTracker(store: TokenRegimeStore, clients: TokenRegi
         endpointLabel: output.endpointLabel,
         lastError: null,
       };
-      // 保留首个完整区间前的已知起点。旧库没有覆盖证明，不能用 lastScanAt 补齐。
-      const replaceFrom = output.reorgDetected || !cursor.coveredFrom ? firstBlock : undefined;
+      // 换绑或换精度后的旧流水可能跨越多轮。每轮覆盖新扫描区间，普通重叠块保留首次估值。
+      const replaceFrom = output.reorgDetected || !cursor.coveredFrom || cursor.lastBlock === null
+        ? firstBlock : cursor.lastBlock + 1;
       const rows = output.events.map(ev => {
         if (ev.chainId !== chainId || normalizeEvmAddress(ev.tokenAddress) !== tokenAddress
           || ev.blockNumber > lastBlock || (firstBlock !== undefined && ev.blockNumber < firstBlock)) {

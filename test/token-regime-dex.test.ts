@@ -5,6 +5,7 @@ import test from 'node:test';
 import { createTokenRegimeClients, type TokenRegimeClients } from '../src/token-regime/clients.ts';
 import { TOKEN_REGIME_DB_FILE, type TokenRegimeChainId } from '../src/token-regime/contracts.ts';
 import { createTokenRegimeFeed } from '../src/token-regime/feed.ts';
+import { createTokenRegimeStore } from '../src/token-regime/store.ts';
 import { withTempDir } from './helpers/temp-dir.ts';
 
 const addr = '0x' + 'ab'.repeat(20);
@@ -25,7 +26,7 @@ const pair = (chainId: string, n: number, pairAddress = pool) => ({
 function fixture(dir: string) {
   let now = start;
   const urls: string[] = [];
-  let response: ReturnType<typeof pair>[] = [];
+  let response: unknown[] = [];
   let interrupted = false;
   const client = createTokenRegimeClients({
     now: () => now,
@@ -53,9 +54,10 @@ function fixture(dir: string) {
       return interrupted ? { ...batch, error: '第二分包失败' } : batch;
     },
   };
-  const feed = createTokenRegimeFeed({ dir, clients, now: () => now });
+  const store = createTokenRegimeStore({ dir });
+  const feed = createTokenRegimeFeed({ store, clients, now: () => now });
   return {
-    client, feed, urls,
+    client, feed, store, urls,
     setPairs: (pairs: typeof response, error = false) => { response = pairs; interrupted = error; },
     advance: (ms: number) => { now += ms; },
     bind: (...ids: TokenRegimeChainId[]) => feed.saveWatchedToken({ symbol: 'ABC', chains: ids.map(id => binding(id)) }),
@@ -103,6 +105,77 @@ test('DexScreener 同址三链按链匹配，重复绑定和同池大小写应�
       await f.feed.pollOnce();
       assert.equal(f.view().dex?.liquidityUsd, 100_000);
       assert.equal(f.view().token.fdvUsd, 10_000_000);
+    } finally { f.feed.close(); }
+  });
+});
+
+test('DEX 不能把缺买笔数当作全卖出证据，实测零可用，双边零时占比未知', async () => {
+  await withTempDir('tp-dex-regime-', async dir => {
+    const f = fixture(dir);
+    try {
+      f.bind(1);
+      // 高位已有解锁压力，再加一条 DEX 支持证据就会进入派发预警。
+      f.store.upsertPerpBars([1, 2, 3, 4].map(n => ({
+        tokenId: 'abc', exchange: 'binance', interval: '1h' as const,
+        bucketTs: start - 120_000 - (4 - n) * 3_600_000,
+        closePrice: n, oiCoin: 100, oiUsd: n * 100, volumeUsd: 100, fundingRate8h: null,
+      })));
+      f.feed.saveUnlockEvent({
+        tokenId: 'abc', unlockAt: start + 86_400_000, amountTokens: 123, pctCirculating: 2,
+        category: 'airdrop', recipientAddress: null, note: '',
+      });
+      const p = pair('ethereum', 4);
+      const withH1 = (h1: unknown) => ({ ...p, txns: { ...p.txns, h1 } });
+      f.setPairs([withH1({ sells: 10 })]);
+      const missing = await f.feed.pollOnce();
+      assert.match(missing.sources.find(s => s.key === 'dexscreener')?.error ?? '', /txns\.h1\.buys/);
+      assert.equal(missing.watchlist[0].dexSellShareH1, null);
+      assert.notEqual(missing.watchlist[0].candidateRegime, 'distribution_warning');
+      assert.ok(!missing.watchlist[0].evidences.some(e => e.id === 'dex-dist-dex-sell'));
+      assert.equal(f.view().dex, null);
+
+      f.setPairs([withH1({ buys: 0, sells: 10 })]);
+      const selling = await f.feed.pollOnce();
+      assert.equal(selling.watchlist[0].dexSellShareH1, 1);
+      assert.equal(selling.watchlist[0].candidateRegime, 'distribution_warning');
+      assert.ok(selling.watchlist[0].evidences.some(e => e.id === 'dex-dist-dex-sell'));
+      f.setPairs([withH1({ buys: 8, sells: 0 })]);
+      await f.feed.pollOnce();
+      assert.equal(f.view().dex?.sellShareH1, 0);
+      assert.equal(f.view().dex?.buySellRatioH1, null);
+      f.setPairs([withH1({ buys: 0, sells: 0 })]);
+      await f.feed.pollOnce();
+      assert.equal(f.view().dex?.sellShareH1, null);
+      assert.equal(f.view().dex?.buysH1, 0);
+    } finally { f.feed.close(); }
+  });
+});
+
+test('DEX 多池中任何一池缺数或计数非法时不写半批合计，不延长旧快照时效', async () => {
+  await withTempDir('tp-dex-regime-', async dir => {
+    const f = fixture(dir);
+    try {
+      f.bind(1, 8453);
+      const base = pair('base', 6);
+      f.setPairs([pair('ethereum', 4), base]);
+      await f.feed.pollOnce();
+      f.advance(60_000);
+      for (const bad of [
+        { ...base, txns: { ...base.txns, h1: { buys: 2 } } },
+        { ...base, txns: { ...base.txns, m5: { buys: -1, sells: 10 } } },
+        { ...base, txns: { ...base.txns, h24: { buys: 10, sells: 2.5 } } },
+        { ...base, txns: { ...base.txns, h1: { buys: 'bad', sells: 10 } } },
+        { ...base, volume: { ...base.volume, h1: null } },
+      ]) {
+        f.setPairs([pair('ethereum', 20), bad]);
+        const state = await f.feed.pollOnce();
+        assert.equal(state.sources.find(s => s.key === 'dexscreener')?.degraded, true);
+        assert.equal(f.view().dex?.liquidityUsd, 10_000);
+        assert.equal(f.view().dex?.sampledAt, start);
+      }
+      f.advance(4 * 60_000 + 1);
+      assert.equal(f.view().dex, null);
+      assert.equal(f.view().token.dexSellShareH1, null);
     } finally { f.feed.close(); }
   });
 });

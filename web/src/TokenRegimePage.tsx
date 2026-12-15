@@ -27,6 +27,7 @@ import {
   type TokenRegimeStateView,
 } from '../../src/token-regime/types.ts';
 import { api, ApiError } from './api.ts';
+import { readFailure } from './live-resource.ts';
 import { RequestIds } from './request-ids.ts';
 import { Callout, StatePanel, TableEmpty } from './StateViews.tsx';
 import { createHoverStore, SvgPlot, type PlotLayer } from './svg-plot.tsx';
@@ -108,6 +109,8 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
   });
 
   const data = stateRes.data;
+  const stateFailure = readFailure(stateRes);
+  const stateStale = stateRes.status !== 'ready' || stateFailure !== null || !!stateRes.cached;
   const activeTokenId = useMemo(() => {
     if (!data) return selectedId;
     if (selectedId && data.watchlist.some(w => w.id === selectedId)) return selectedId;
@@ -130,10 +133,14 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
     parse: parseTokenRegimeDetail,
     onExpired,
   });
+  const detailFailure = readFailure(detailRes);
+  const detailStale = detailRes.status !== 'ready' || detailFailure !== null || !!detailRes.cached;
 
   // 刷新控制
   const [refreshing, setRefreshing] = useState(false);
-  const [savingSampling, setSavingSampling] = useState(false);
+  const [samplingWrite, setSamplingWrite] = useState<'global' | 'single' | null>(null);
+  const savingSampling = samplingWrite !== null;
+  const searchDisabled = stateStale || !data?.samplingEnabled || samplingWrite === 'global';
   const samplingIds = useMemo(() => new RequestIds(), []);
   const samplingEpoch = useRef(0);
   const [refreshNote, setRefreshNote] = useState<string | null>(null);
@@ -176,7 +183,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
   }, []);
 
   const handleRefresh = useCallback(async () => {
-    if (!data?.samplingEnabled || refreshing || savingSampling) return;
+    if (stateStale || !data?.samplingEnabled || refreshing || savingSampling) return;
     refreshAbortRef.current?.abort();
     const ctrl = new AbortController();
     refreshAbortRef.current = ctrl;
@@ -191,7 +198,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
       if (ctrl.signal.aborted) return;
       stateRes.commit(res.state);
       if (!res.refreshed && res.cooldownRemainingMs === 0) {
-        setRefreshNote('采样已中断，本轮未完成。');
+        setRefreshNote('本轮刷新未完成，请核对采样状态后重试。');
       } else if (!res.refreshed) {
         const sec = Math.max(1, Math.ceil(res.cooldownRemainingMs / 1000));
         setRefreshNote(`冷却中，${sec} 秒后可再次手动刷新`);
@@ -210,15 +217,17 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
       if (refreshAbortRef.current === ctrl) refreshAbortRef.current = null;
       setRefreshing(false);
     }
-  }, [data?.samplingEnabled, refreshing, savingSampling, stateRes, detailRes, activeTokenId, onExpired]);
+  }, [stateStale, data?.samplingEnabled, refreshing, savingSampling, stateRes, detailRes, activeTokenId, onExpired]);
 
   const handleSampling = async (enabled: boolean, tokenId?: string) => {
-    if (savingSampling) return;
-    setSavingSampling(true);
+    if (stateStale || savingSampling) return;
+    setSamplingWrite(tokenId === undefined ? 'global' : 'single');
     setRefreshNote(null);
     refreshAbortRef.current?.abort();
-    searchSeqRef.current++;
-    setSearching(false);
+    if (tokenId === undefined) {
+      searchSeqRef.current++;
+      setSearching(false);
+    }
     samplingEpoch.current++;
     try {
       const key = tokenId === undefined ? 'global' : `token:${tokenId}`;
@@ -229,14 +238,16 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
         }));
       stateRes.commit(parseTokenRegimeState(next));
       if (activeTokenId) void detailRes.refresh();
-      if (enabled) setRefreshNote('已恢复采样，将从下一轮续采。');
+      if (tokenId !== undefined) {
+        setRefreshNote('已更新单币采样设置。若有采样正在进行，本轮会中断，未完成的任务将在下一轮按新设置重试。');
+      } else if (enabled) setRefreshNote('已恢复采样，将从下一轮续采。');
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) { onExpired(); return; }
       setRefreshNote(error instanceof Error ? error.message : '采样设置保存失败');
       void stateRes.refresh();
     } finally {
       samplingEpoch.current++;
-      setSavingSampling(false);
+      setSamplingWrite(null);
     }
   };
 
@@ -250,7 +261,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
   }, [stateRes, savingSampling]);
 
   const handleSearchCandidates = useCallback(async (qInput?: string) => {
-    if (!data?.samplingEnabled || savingSampling) return;
+    if (searchDisabled) return;
     const q = (qInput ?? watchDraft.symbol).trim();
     if (!q) {
       setWatchNotice({ tone: 'error', text: '请先输入币种符号再搜索候选合约' });
@@ -275,7 +286,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
     } finally {
       if (seq === searchSeqRef.current) setSearching(false);
     }
-  }, [data?.samplingEnabled, savingSampling, watchDraft.symbol, onExpired]);
+  }, [searchDisabled, watchDraft.symbol, onExpired]);
 
   const openQuickAddFromRadar = useCallback((row: RadarRowView) => {
     setWatchDraft({
@@ -483,6 +494,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
   const degradedSources = data.sources.filter(s => s.degraded || !s.ok);
   const awaitingPoll = !data.sources.some(s => s.key === 'bulk_perp');
   const samplingStatus = !data.samplingEnabled ? '后台采样已暂停' : awaitingPoll ? '等待首轮采样' : null;
+  const pendingStatus = stateStale ? '总览待核实' : detailFailure !== null ? '详情待核实' : samplingStatus;
 
   return (
     <div className="token-regime-page">
@@ -496,13 +508,13 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
         </div>
         <div className="token-regime-head-actions">
           <details className="token-regime-health-menu">
-            <summary className={`token-regime-pill ${samplingStatus ? 'muted' : degradedSources.length === 0 ? 'ok' : 'warning'}`}>
-              {samplingStatus ?? (degradedSources.length === 0
+            <summary className={`token-regime-pill ${pendingStatus ? 'muted' : degradedSources.length === 0 ? 'ok' : 'warning'}`}>
+              {pendingStatus ?? (degradedSources.length === 0
                 ? '数据源正常'
                 : `部分降级：${degradedSources.map(s => s.label).slice(0, 2).join(' / ')}`)}
             </summary>
             <div className="token-regime-health-pop">
-              {data.sources.map(src => (
+              {stateStale ? <span>上次总览快照 {fmtDateTime(data.generatedAt)}，当前数据源状态未知。</span> : data.sources.map(src => (
                 <div key={src.key} className="token-regime-health-row">
                   <strong>{src.label}</strong>
                   <span className={`token-regime-badge ${src.ok && !src.degraded ? 'ok' : src.ok ? 'warning' : 'danger'}`}>
@@ -516,24 +528,28 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
           <button
             type="button"
             className="button ghost"
-            disabled={savingSampling || !data.storageAvailable}
+            disabled={stateStale || savingSampling || !data.storageAvailable}
             onClick={() => void handleSampling(!data.samplingEnabled)}
           >
-            {data.samplingEnabled ? '暂停后台采样' : '恢复后台采样'}
+            {stateStale ? '后台采样状态未知' : data.samplingEnabled ? '暂停后台采样' : '恢复后台采样'}
           </button>
-          <button type="button" className="button ghost" disabled={refreshing || savingSampling || !data.samplingEnabled} onClick={handleRefresh}>
+          <button type="button" className="button ghost" disabled={stateStale || refreshing || savingSampling || !data.samplingEnabled} onClick={handleRefresh}>
             <RefreshCw size={14} aria-hidden="true" />
             <span>{refreshing ? '刷新中…' : '立即刷新'}</span>
           </button>
         </div>
       </header>
 
-      {!data.storageAvailable ? (
+      {stateStale ? (
+        <Callout tone="warning" action={{ label: '重读总览', onClick: () => void stateRes.refresh() }}>
+          {stateFailure !== null ? `总览失联（${stateFailure}）` : '正在核对总览'}。上次总览快照 {fmtDateTime(data.generatedAt)}，当前采样开关、告警和数据源状态均未核实。
+        </Callout>
+      ) : !data.storageAvailable ? (
         <Callout tone="warning">
           独立存储 <code>token-regime.sqlite</code> 当前处于降级只读态：{data.storageError ?? '打开失败'}；观察池、标签与解锁写操作暂不可用（返回 503）。
         </Callout>
       ) : null}
-      {!data.samplingEnabled ? (
+      {stateStale ? null : !data.samplingEnabled ? (
         <Callout tone="warning">
           全市场雷达、观察币采样、外部检索与自动告警已暂停。页面保留历史数据和告警设置，恢复后只续采已启用的币种。
         </Callout>
@@ -542,7 +558,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
           平台 11 所实时永续快照暂未启用或已暂停，初筛雷达已自动切入公开批量 REST 兜底模式。
         </Callout>
       ) : null}
-      {refreshNote ? <p className="token-regime-meta" role="status">{refreshNote}</p> : null}
+      {refreshNote && !stateStale ? <p className="token-regime-meta" role="status">{refreshNote}</p> : null}
 
       {/* 4 格 KPI 卡 */}
       <section className="token-regime-kpis" aria-label="研判总览指标">
@@ -555,7 +571,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
           <span className="token-regime-kpi-label">深度观察池币种</span>
           <strong className="token-regime-kpi-val">{data.kpis.watchedCount} / {data.kpis.watchedLimit}</strong>
           <span className="token-regime-kpi-sub">
-            {data.samplingEnabled ? `${data.watchlist.filter(t => t.enabled).length} 个币种启用四维采样` : '已暂停四维采样'}
+            {stateStale ? '采样状态未知' : data.samplingEnabled ? `${data.watchlist.filter(t => t.enabled).length} 个币种启用四维采样` : '已暂停四维采样'}
           </span>
         </div>
         <div className="panel token-regime-kpi">
@@ -567,7 +583,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
           <span className="token-regime-kpi-label">近 24h 告警次数</span>
           <strong className="token-regime-kpi-val">{data.kpis.alerts24hCount}</strong>
           <span className="token-regime-kpi-sub">
-            {!data.samplingEnabled ? '自动告警已暂停' : data.alerts.enabled ? `飞书已开启（${data.alerts.activeRuleCount} 类规则）` : '飞书告警未开启'}
+            {stateStale ? '告警状态未知' : !data.samplingEnabled ? '自动告警已暂停' : data.alerts.enabled ? `飞书已开启（${data.alerts.activeRuleCount} 类规则）` : '飞书告警未开启'}
           </span>
         </div>
       </section>
@@ -641,7 +657,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
               <thead>
                 <tr>
                   <th>币种</th>
-                  <th>现价</th>
+                  <th>{stateStale ? '快照价格' : '现价'}</th>
                   <th>15m / 1h / 24h</th>
                   <th>8h 费率 / 跨所年化差</th>
                   <th>按币 OI (主源) & 1h 异动</th>
@@ -716,7 +732,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
         <div className="section-head">
           <div>
             <h2>区域二 · 深度观察池总览</h2>
-            <p className="token-regime-meta">上限 20 个币种 · 点击任意行进入下方四维详情与三联同步叠图复盘</p>
+            <p className="token-regime-meta">上限 20 个币种 · 切换单币采样会中断正在进行的整轮采样，未完成的任务将在下一轮按新设置重试。</p>
           </div>
           <button
             type="button"
@@ -740,7 +756,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
               <button
                 type="button"
                 className="button ghost"
-                disabled={!data.samplingEnabled || savingSampling || searching || !watchDraft.symbol.trim()}
+                disabled={searchDisabled || searching || !watchDraft.symbol.trim()}
                 onClick={() => void handleSearchCandidates()}
               >
                 <Search size={14} aria-hidden="true" />
@@ -754,6 +770,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
                 <input
                   type="text"
                   required
+                  disabled={Boolean(watchDraft.id)}
                   value={watchDraft.symbol}
                   placeholder="ONDO"
                   onChange={e => setWatchDraft({ ...watchDraft, symbol: e.target.value })}
@@ -889,7 +906,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
             <thead>
               <tr>
                 <th>币种</th>
-                <th>当前阶段</th>
+                <th>{stateStale ? '快照阶段' : '当前阶段'}</th>
                 <th>核心人话证据</th>
                 <th>24h 涨跌</th>
                 <th>8h 费率</th>
@@ -913,7 +930,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
                         <button type="button" className="token-regime-link-btn" onClick={() => selectToken(item.id)}>
                           <strong>{item.symbol}</strong>
                         </button>
-                        {!item.enabled ? <small className="token-regime-cell-sub">单币采样已暂停</small> : null}
+                        {!stateStale && !item.enabled ? <small className="token-regime-cell-sub">单币采样已暂停</small> : null}
                         <div className="token-regime-tag-list">
                           {item.chains.length === 0
                             ? <span className="token-regime-meta">仅衍生品</span>
@@ -948,7 +965,9 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
                         </small>
                       </td>
                       <td className={`mono ${item.cexNetInflow24hUsd === null ? '' : item.cexNetInflow24hUsd > 0 ? 'token-regime-neg' : 'token-regime-pos'}`}>
-                        {item.chains.length && !item.flowCoverage.complete24h
+                        {stateStale && item.chains.length > 0
+                          ? '覆盖待核实'
+                          : item.chains.length && !item.flowCoverage.complete24h
                           ? <span title={item.flowCoverage.detail}>覆盖不足</span>
                           : fmtCompactUsd(item.cexNetInflow24hUsd, true)}
                       </td>
@@ -968,12 +987,12 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
                           <button
                             type="button"
                             className="button ghost"
-                            title="只影响该币四维采样与自动告警，全市场雷达继续运行"
-                            aria-label={`${item.enabled ? '暂停' : '恢复'} ${item.symbol} 采样`}
-                            disabled={!data.samplingEnabled || !data.storageAvailable || savingSampling}
+                            title="调整该币四维采样与自动告警。切换会中断本轮采样，下一轮雷达和其他已启用币种照常采集。"
+                            aria-label={stateStale ? `${item.symbol} 采样状态未知` : `${item.enabled ? '暂停' : '恢复'} ${item.symbol} 采样`}
+                            disabled={stateStale || !data.samplingEnabled || !data.storageAvailable || savingSampling}
                             onClick={() => void handleSampling(!item.enabled, item.id)}
                           >
-                            {item.enabled ? '暂停采样' : '恢复采样'}
+                            {stateStale ? '采样状态未知' : item.enabled ? '暂停采样' : '恢复采样'}
                           </button>
                           <button
                             type="button"
@@ -999,11 +1018,11 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
       {activeTokenId ? (
         <section className="token-regime-detail-section" aria-label="单币四维详情与叠图复盘">
           {!detail ? (
-            detailRes.status === 'error' ? (
+            detailFailure !== null ? (
               <StatePanel
                 kind="error"
                 title="读取单币详情失败"
-                detail={detailRes.error?.message ?? '未知错误'}
+                detail={detailFailure}
               >
                 <button type="button" className="button primary" onClick={() => void detailRes.refresh()}>重试</button>
               </StatePanel>
@@ -1012,6 +1031,11 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
             )
           ) : (
             <>
+              {detailStale ? (
+                <Callout tone="warning" action={{ label: '重读详情', onClick: () => void detailRes.refresh() }}>
+                  {detailFailure !== null ? `详情失联（${detailFailure}）` : '正在核对详情'}。上次详情快照 {fmtDateTime(detail.generatedAt)}，以下研判仅供历史复盘。
+                </Callout>
+              ) : null}
               {/* 顶部研判结论卡 */}
               <div className="panel token-regime-panel">
                 <div className="token-regime-verdict-head">
@@ -1021,11 +1045,11 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
                       {REGIME_PHASE_META[detail.token.regime].label}
                     </span>
                     <span className="token-regime-pill muted">
-                      {fmtDurationSince(detail.token.regimeSince, now)}
+                      {fmtDurationSince(detail.token.regimeSince, detailStale ? detail.generatedAt : now)}
                     </span>
                   </div>
                   <div className="token-regime-verdict-price mono">
-                    <span>现价 {fmtPrice(detail.token.price)}</span>
+                    <span>{detailStale ? '快照价格' : '现价'} {fmtPrice(detail.token.price)}</span>
                     <span className={signTone(detail.token.change24hPct)}>24h {fmtSignedPct(detail.token.change24hPct, 2)}</span>
                   </div>
                 </div>
@@ -1301,6 +1325,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
                         <tr>
                           <th>交易所</th>
                           <th>状态</th>
+                          <th>最新 1h OI 桶起点</th>
                           <th>按币 OI</th>
                           <th>1h / 4h / 24h OI</th>
                         </tr>
@@ -1310,10 +1335,11 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
                           <tr key={vc.exchange}>
                             <td><strong>{vc.exchange}</strong></td>
                             <td>
-                              <span className={`token-regime-badge ${vc.available ? 'ok' : 'muted'}`}>
-                                {vc.available ? '可用' : (vc.error ? '降级' : '无数据')}
+                              <span className={`token-regime-badge ${!detailStale && vc.available ? 'ok' : 'muted'}`} title={vc.error ?? undefined}>
+                                {detailStale ? '待核实' : vc.available ? '可用' : (vc.error ? '降级' : '无数据')}
                               </span>
                             </td>
+                            <td className="mono">{fmtDateTime(vc.lastBarAt)}</td>
                             <td className="mono">{fmtCompactCoins(vc.oiCoin)}</td>
                             <td className="mono">
                               <span className={signTone(vc.oiChange1hPct)}>{fmtSignedPct(vc.oiChange1hPct, 1)}</span>
@@ -1331,8 +1357,8 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
                     <table className="data">
                       <thead>
                         <tr>
-                          <th>实时所</th>
-                          <th>现价</th>
+                          <th>交易所</th>
+                          <th>{detailStale ? '快照价格' : '现价'}</th>
                           <th>8h 费率</th>
                           <th>年化费率</th>
                           <th>计费周期 / 来源</th>
@@ -1370,12 +1396,12 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
                   <div className="section-head">
                     <h3>b) 链上大户与 CEX 充提（ETH / BSC / Base）</h3>
                     <span className="token-regime-meta">
-                      1h 净充所 {fmtCompactUsd(detail.onchain.cexNetInflow1hUsd, true)} · 24h 净充所 {fmtCompactUsd(detail.onchain.cexNetInflow24hUsd, true)}
+                      {detailStale ? '上次快照 · ' : ''}1h 净充所 {fmtCompactUsd(detail.onchain.cexNetInflow1hUsd, true)} · 24h 净充所 {fmtCompactUsd(detail.onchain.cexNetInflow24hUsd, true)}
                       {detail.onchain.internalRebalanceCount24h !== null ? ` · 已剔除内部归集 ${detail.onchain.internalRebalanceCount24h} 笔` : ''}
                     </span>
                   </div>
                   <p className="token-regime-sub">
-                    {detail.token.flowCoverage.detail}
+                    {detailStale ? '当前资金流窗口覆盖待核实' : detail.token.flowCoverage.detail}
                     {detail.token.flowCoverage.through !== null ? ` · 共同区块时间截至 ${fmtDateTime(detail.token.flowCoverage.through)}` : ''}
                     {detail.token.chains.length > 0 ? ' · 按采集时价格估算 USD，缺价或覆盖不足的窗口留空' : ''}
                   </p>
@@ -1394,6 +1420,7 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
                       <div key={snap.chainId} className="token-regime-subblock">
                         <div className="token-regime-subblock-head">
                           <strong>{chainShortName(snap.chainId)} Top 持仓</strong>
+                          <span className="token-regime-meta">持仓快照 {fmtDateTime(snap.capturedAt)}</span>
                           <span className={`token-regime-badge ${snap.sourceMode === 'blockscout_v2' ? 'ok' : 'warning'}`}>
                             {snap.sourceMode === 'blockscout_v2'
                               ? '全网 Top 持仓（Blockscout v2）'
@@ -1630,7 +1657,11 @@ export function TokenRegimePage({ tokenId: routeTokenId, onExpired }: Props) {
                 <div className="panel token-regime-panel">
                   <div className="section-head">
                     <h3>d) 估值（DefiLlama）与真/假解锁台账</h3>
-                    <span className="token-regime-meta">{detail.valuation.latest?.source ?? (detail.token.llamaSlug ? '等待采样' : '不适用 TVL')}</span>
+                    <span className="token-regime-meta">
+                      {detail.valuation.latest
+                        ? `${detail.valuation.latest.source} · 估值采样于 ${fmtDateTime(detail.valuation.latest.sampledAt)}`
+                        : detail.token.llamaSlug ? '等待采样' : '不适用 TVL'}
+                    </span>
                   </div>
                   <dl className="token-regime-kv-grid">
                     <div>

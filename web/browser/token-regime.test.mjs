@@ -6,7 +6,7 @@ import { BUILTIN_CEX_SEEDS } from '../../src/token-regime/contracts.ts';
 import { createTokenRegimeFeed } from '../../src/token-regime/feed.ts';
 import { tokenRegimeHttp } from '../../src/token-regime/http.ts';
 import { createTokenRegimeStore } from '../../src/token-regime/store.ts';
-import { launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
+import { hidden, json, launchBrowser, mobile, nextRequest, openPage, serve, viewport } from './fixture.mjs';
 
 const ONDO_ADDR = '0xfaba6f8e4a5e8ab82f62fe7c39859fa577269be3';
 const MM_ADDR = '0x111111111111111111111111111111111111abcd';
@@ -250,12 +250,52 @@ async function startTokenRegimePage(t, size) {
 }
 
 describe('token-regime browser', { concurrency: 2 }, () => {
+  test('总览与详情分别标记 503、断网时的缓存快照，重读成功才恢复开关与覆盖结论', async t => {
+    const { page } = await startTokenRegimePage(t, viewport);
+    const button = name => page.getByRole('button', { name, exact: true });
+    const lostState = page.getByRole('alert').filter({ hasText: /总览失联.*上次总览快照 \d\d-\d\d \d\d:\d\d/ });
+    const lostDetail = page.getByRole('alert').filter({ hasText: /详情失联.*上次详情快照 \d\d-\d\d \d\d:\d\d/ });
+    const complete = page.getByText(/1h、24h 均完整/);
+    await complete.waitFor();
+    await page.route('**/api/token-regime/state', route => json(route, { message: '总览请求失败' }, 503), { times: 1 });
+    await page.route('**/api/token-regime/detail?*', route => json(route, { message: '详情请求失败' }, 503), { times: 1 });
+    await hidden(page, true);
+    await hidden(page, false);
+    await lostState.waitFor();
+    await lostDetail.waitFor();
+    assert.ok(await button('后台采样状态未知').isDisabled());
+    assert.ok(await button('ONDO 采样状态未知').isDisabled());
+    assert.ok(await button('立即刷新').isDisabled());
+    assert.equal(await page.getByText('数据源正常').count(), 0);
+    assert.equal(await complete.count(), 0);
+    await page.getByText(/当前资金流窗口覆盖待核实/).waitFor();
+    await button('重读总览').click();
+    await button('暂停后台采样').waitFor();
+    assert.ok(await lostDetail.isVisible());
+    await button('重读详情').click();
+    await complete.waitFor();
+
+    await page.context().setOffline(true);
+    await lostState.filter({ hasText: '网络离线' }).waitFor();
+    await lostDetail.filter({ hasText: '网络离线' }).waitFor();
+    assert.equal(await complete.count(), 0);
+    await page.context().setOffline(false);
+    await button('暂停后台采样').waitFor();
+    await complete.waitFor();
+  });
+
   test('采样开关：全局暂停与刷新页面保留单币偏好，恢复后先采雷达再启单币', async t => {
     const { page, samples } = await startTokenRegimePage(t, viewport);
     const button = name => page.getByRole('button', { name, exact: true });
     const before = { ...samples };
+    const candidate = await nextRequest(page, '**/api/token-regime/search?*');
+    await page.locator('tr', { hasText: 'STRN' }).first().getByRole('button', { name: '+ 加入观察池' }).click();
+    await button('检索中…').waitFor();
     await button('暂停 ONDO 采样').click();
     await button('恢复 ONDO 采样').waitFor();
+    await page.getByText(/若有采样正在进行，本轮会中断/).waitFor();
+    await (await candidate.taken).continue();
+    await page.getByRole('button', { name: /Base · STRN/ }).waitFor();
     await button('暂停后台采样').click();
     await button('恢复后台采样').waitFor();
     await page.reload();
@@ -290,6 +330,10 @@ describe('token-regime browser', { concurrency: 2 }, () => {
     assert.ok(bodyText.includes('CEX 内部归集(已剔除)'));
     assert.ok(bodyText.includes('1h、24h 均完整'));
     assert.ok(bodyText.includes('最近 150 笔'));
+    assert.match(bodyText, /持仓快照 \d\d-\d\d \d\d:\d\d/);
+    assert.match(bodyText, /估值采样于 \d\d-\d\d \d\d:\d\d/);
+    const oiTable = page.locator('table', { hasText: '最新 1h OI 桶起点' });
+    assert.match(await oiTable.locator('tr', { hasText: 'binance' }).locator('td').nth(2).innerText(), /\d\d-\d\d \d\d:\d\d/);
     assert.ok(bodyText.includes('真外部抛压'));
     assert.ok(bodyText.includes('假内部解锁'));
 

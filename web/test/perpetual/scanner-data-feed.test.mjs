@@ -3,7 +3,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate as settle } from 'node:timers/promises';
 import { createPerpetualScannerDataCache, isPerpetualScannerDataReport, startPerpetualScannerDataFeed } from '../../src/perpetual-scanner-data-feed.ts';
-import { scannerDataPairKey, scannerDataHistoryForPair } from '../../../src/vendor/perpetual-scanner-data.ts';
+import { createScannerDataPairSelector, scannerDataPairKey, scannerDataHistoryForPair } from '../../../src/vendor/perpetual-scanner-data.ts';
+import { scannerHistoryValue } from '../../src/perpetual-scanner-filters.ts';
 import { createPerpetualScannerDataService } from '../../../src/vendor/perpetual-scanner-data-service.mjs';
 import { createPerpetualFundingHistoryService } from '../../../src/vendor/perpetual-funding-history-service.mjs';
 import { createPerpetualMarketMetricsService } from '../../../src/vendor/perpetual-market-metrics-service.mjs';
@@ -249,6 +250,132 @@ test('adding a window reads only the new requirement, removing a pending window 
   assert.equal(f.requests[1].request.metrics, false); assert.deepEqual(f.requests[1].request.historyHours, [720]);
   f.feed.setSelection([pair(0)], { metrics: true, historyHours: [24] }); await f.time.advance(5000); assert.equal(f.requests.length, 2);
   f.feed.setSelection([{ ...pair(0), identity: 'relisted' }], { metrics: true, historyHours: [24] }); await settle(); assert.equal(f.requests.length, 3);
+  f.feed.stop();
+});
+
+test('a partial settlement window cannot inherit a prior ready total', async () => {
+  const f = fixture(async request => response(request, f.requests.length === 2 ? 'partial' : 'ready'));
+  f.feed.setSelection([pair(0)], { metrics: false, historyHours: [24] }); f.feed.setActive(true); await settle();
+  const read = () => scannerDataHistoryForPair(f.reports.at(-1), pair(0), 24);
+  assert.equal(read().netPercent, 1);
+  await f.time.advance(300000);
+  assert.equal(read().status, 'partial');
+  assert.equal(read().netPercent, null);
+  await f.time.advance(300000);
+  assert.equal(read().netPercent, 1);
+  f.feed.stop();
+});
+
+test('first confirmed listing preserves valid legacy totals and invalidates those reaching before listing', async () => {
+  const requirements = { metrics: false, historyHours: [24] };
+  const f = fixture(async request => response(request, f.requests.length === 1 ? 'ready' : 'pending'));
+  f.feed.setSelection([pair(0), pair(1)], requirements); f.feed.setActive(true); await settle();
+  const recent = { ...pair(0), longListedAt: NOW - HOUR }, earlier = { ...pair(1), shortListedAt: NOW - 24 * HOUR };
+  assert.equal(scannerDataHistoryForPair(f.reports.at(-1), recent, 24), undefined);
+  f.feed.setSelection([recent, earlier], requirements); await settle();
+  assert.deepEqual(f.requests[1].request.pairs.map(row => row.base), [recent.base]);
+  assert.equal(scannerDataHistoryForPair(f.reports.at(-1), recent, 24).netPercent, null);
+  assert.equal(scannerDataHistoryForPair(f.reports.at(-1), earlier, 24).netPercent, 1);
+  f.feed.stop();
+});
+
+test('same-symbol relisting invalidates directional scanner values and ignores an in-flight older batch', async () => {
+  const first = NOW - 2000 * HOUR, next = NOW - 1000 * HOUR;
+  const row = at => ({ base: 'C0', long: { exchange: 'b', symbol: 'C0', quoteCurrency: 'USDT', listedAt: at },
+    short: { exchange: 'a', symbol: 'C0', quoteCurrency: 'USDT' } });
+  const select = createScannerDataPairSelector(), selected = select([row(first)]);
+  assert.equal(select([row(undefined)]), selected);
+  let release;
+  const f = fixture(async request => {
+    if (f.requests.length === 2) return new Promise(resolve => { release = () => resolve(response(request)); });
+    return response(request, f.requests.length > 2 ? 'pending' : 'ready');
+  });
+  const requirements = { metrics: false, historyHours: [24] }, key = scannerDataPairKey(selected[0]);
+  f.feed.setSelection(selected, requirements); f.feed.setActive(true); await settle();
+  const original = f.reports.at(-1);
+  const reverse = { base: 'C0', longKey: 'b:C0', shortKey: 'a:C0', longListedAt: first };
+  assert.equal(scannerDataHistoryForPair(original, reverse, 24).longListedAt, first);
+  assert.equal(scannerDataHistoryForPair(original, { ...reverse, longListedAt: next }, 24), undefined);
+  assert.equal(scannerHistoryValue(row(first), 24, { history: original.history, now: NOW }), -1);
+  assert.equal(scannerHistoryValue(row(next), 24, { history: original.history, now: NOW }), 'pending');
+  await f.time.advance(300000);
+  f.feed.setSelection(select([row(next)]), requirements);
+  assert.equal(f.reports.at(-1).history[key], undefined);
+  release(); await settle();
+  const value = f.reports.at(-1).history[key][24];
+  assert.equal(value.status, 'pending');
+  assert.equal(value.shortListedAt, next);
+  assert.equal(value.netPercent, null);
+  f.feed.stop();
+});
+
+test('when the history service detects a relisting first it also drops cached windows outside the current batch', async () => {
+  const key = scannerDataPairKey(pair(0));
+  const f = fixture(async request => {
+    const firstRead = f.requests.length === 1;
+    const result = response(request, firstRead ? 'ready' : 'pending');
+    for (const value of Object.values(result.history[key])) value.longListedAt = NOW - (firstRead ? 1000 : 900) * HOUR;
+    return result;
+  });
+  f.feed.setSelection([pair(0)], { metrics: false, historyHours: [24, 168] }); f.feed.setActive(true); await settle();
+  f.feed.setSelection([pair(0)], { metrics: false, historyHours: [24] }); await f.time.advance(300000);
+  assert.equal(f.reports.at(-1).history[key][24].netPercent, null);
+  assert.equal(f.reports.at(-1).history[key][168], undefined);
+  f.feed.stop();
+});
+
+for (const inactive of [false, true]) test(`a relisted leg drops every shared scanner window, including a missing listing on re-entry (inactive=${inactive})`, async () => {
+  const old = NOW - 2000 * HOUR, next = NOW - 1000 * HOUR;
+  const ab = { ...pair(0), longListedAt: old };
+  const ca = { base: ab.base, longKey: '0:C0', shortKey: ab.longKey };
+  const abKey = scannerDataPairKey(ab), caKey = scannerDataPairKey(ca);
+  const stable = pair(1), stableKey = scannerDataPairKey(stable);
+  const cache = createPerpetualScannerDataCache(), time = runtime(), calls = [];
+  const load = async request => {
+    calls.push(request);
+    if (calls.length > 2) return new Promise(() => {});
+    const report = response(request);
+    if (calls.length === 2) {
+      assert.deepEqual(request.historyHours, [168]); assert.equal(request.pairs.length, 1);
+      report.history[abKey][168].longListedAt = next;
+    }
+    return report;
+  };
+  const overview = fixture(load, { cache, time }), detail = fixture(load, { cache, time });
+  const hours = { metrics: false, historyHours: [24] };
+  overview.feed.setSelection([ab, ca, stable], hours); overview.feed.setActive(true); await settle();
+  assert.equal(overview.reports.at(-1).history[caKey][24].shortListedAt, old);
+  overview.feed.setSelection(inactive ? [stable] : [ca, stable], hours);
+  detail.feed.setSelection([ab], { metrics: false, historyHours: [168] }); detail.feed.setActive(true); await settle();
+  overview.feed.setSelection([ca, stable], hours); await settle();
+  const current = overview.reports.at(-1);
+  assert.equal(current.history[abKey][168].longListedAt, next);
+  assert.equal(current.history[abKey][24], undefined);
+  assert.equal(current.history[caKey], undefined, 'the shared leg is canonical short on the other pair');
+  assert.equal(current.history[stableKey][24].status, 'ready');
+  assert.equal(current.progress.pending, 1);
+  assert.ok(calls.slice(2).some(request => request.pairs.some(row => row.shortListedAt === next)));
+  detail.feed.stop(); overview.feed.stop();
+});
+
+test('first quote confirmation retires an unbound scanner read before it can reassert an older listing', async () => {
+  const old = NOW - 2000 * HOUR, next = NOW - 1000 * HOUR;
+  const ab = pair(0), ac = { ...ab, shortKey: 'c:C0' }, requirements = { metrics: false, historyHours: [24] };
+  const key = scannerDataPairKey(ab);
+  let release;
+  const f = fixture(async request => {
+    if (f.requests.length > 1) return response(request, 'pending');
+    const report = response(request);
+    report.history[key][24].longListedAt = old;
+    return new Promise(resolve => { release = () => resolve(report); });
+  });
+  f.feed.setSelection([ab], requirements); f.feed.setActive(true);
+  f.feed.setSelection([ab, { ...ac, longListedAt: next }], requirements);
+  release(); await settle();
+  assert.equal(f.requests.length, 2);
+  assert.ok(f.reports.every(report => report.history[key]?.[24]?.netPercent == null));
+  assert.equal(f.reports.at(-1).history[key][24].longListedAt, next);
+  assert.equal(f.reports.at(-1).progress.completed, 0);
   f.feed.stop();
 });
 

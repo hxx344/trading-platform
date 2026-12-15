@@ -14,7 +14,7 @@ import {
   type ExternalFundingSource,
 } from './external-funding.ts';
 import { MAX_STATS_RETRY_MS } from './cooldown.ts';
-import { bucketFloor, openVarFundingStore, type FundingBucketSample, type VarFundingStatsFilter } from './funding-store.ts';
+import { bucketFloor, openVarFundingStore, type FundingBucketSample, type VarFundingStatsFilter, type VarFundingStatsResult } from './funding-store.ts';
 import { VarScreenerHistory } from './history.ts';
 
 export { MAX_STATS_RETRY_MS } from './cooldown.ts';
@@ -37,7 +37,6 @@ import {
   type MarketStatus,
   type VarInstrumentSpec,
   type VarPriceStateView,
-  type VarScreenerFundingStatsView,
   type VarScreenerHistoryView,
   type VarScreenerItem,
   type VarScreenerView,
@@ -77,7 +76,7 @@ export interface VarListingDetail {
 export interface VarScreenerFeed {
   view(options?: { touch?: boolean }): VarScreenerView;
   setWatch(symbols: readonly string[]): { watching: string[]; limit: number };
-  fundingStats(window: FundingHistoryWindow, filter?: VarFundingStatsFilter): VarScreenerFundingStatsView;
+  fundingStats(window: FundingHistoryWindow, filter?: VarFundingStatsFilter): VarFundingStatsResult;
   fundingHistory(symbol: string, venue: string, hours: FundingHistoryHours): VarScreenerHistoryView;
   listingDetail(base: string): VarListingDetail | null;
   cryptoBases(): string[];
@@ -988,8 +987,8 @@ export function createVarScreenerFeed({
       return { watching: [...watchingSymbols], limit: MAX_WATCH_SYMBOLS };
     },
 
-    fundingStats(window: FundingHistoryWindow, filter?: VarFundingStatsFilter): VarScreenerFundingStatsView {
-      return fundingStore.stats(window, now(), filter);
+    fundingStats(window: FundingHistoryWindow, filter?: VarFundingStatsFilter): VarFundingStatsResult {
+      return fundingStore.stats(window, undefined, filter);
     },
 
     fundingHistory(symbol: string, venue: string, hours: FundingHistoryHours): VarScreenerHistoryView {

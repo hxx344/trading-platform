@@ -19,6 +19,7 @@ export interface PerpetualQuote {
   fundingIntervalHoursUpdatedAt?: number; nextFundingAtUpdatedAt?: number;
   displayBase?: string; contractUnit?: string; collateralCurrency?: string; marketId?: number;
   historyIdentity?: string | null; comparable?: boolean; assetClass?: string | null; identitySource?: string | null; identityVerified?: boolean | null;
+  listedAt?: number | null;
   delisting?: boolean; delistingAt?: number | null; takerFeeRate?: number | null; takerFeeAt?: number | null; takerFeeSource?: string | null;
 }
 
@@ -65,4 +66,4 @@ export function applyIpcPerpetualQuote(prev: PerpetualQuote | undefined, set: Pa
 export function mergePerpetualQuote(previous: PerpetualQuote | undefined, update: PerpetualUpdate, now?: number, catalogHours?: number | null): PerpetualQuote | undefined;
 export function fundingRateSourceAt(quote: PerpetualQuote | undefined): number | null;
 export function carryBybitFunding(published: PerpetualQuote | undefined, pending: PerpetualQuote): PerpetualQuote | undefined;
-export function withMarketMetadata(quote: PerpetualQuote, market: PerpetualMarket | undefined): PerpetualQuote;
+export function withMarketMetadata(quote: PerpetualQuote, market: PerpetualMarket | undefined, observedAt?: number): PerpetualQuote;

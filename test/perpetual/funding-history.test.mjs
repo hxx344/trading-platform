@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { setImmediate as turn } from 'node:timers/promises';
 import { fundingWindowTotal, PERPETUAL_FUNDING_STALE_MS } from '../../src/vendor/perpetual-funding-history.ts';
 import { createPerpetualFundingHistoryService } from '../../src/vendor/perpetual-funding-history-service.mjs';
+import { createPerpetualScannerDataService } from '../../src/vendor/perpetual-scanner-data-service.mjs';
 
 const HOUR = 3_600_000, NOW = Date.UTC(2026, 9, 6, 12);
 const quote = (exchange, symbol = 'BTCUSDT', extra = {}) => ({ exchange, symbol, base: 'BTC', quoteCurrency: 'USDT', comparable: true, ...extra });
@@ -240,10 +241,185 @@ test('a missing settlement in an otherwise paged contract gets a bounded repair 
     return within(range).filter(row => !(absent && market.exchange === 'bybit' && row.time === hole));
   } });
   f.read(); for (let chunk = 0; chunk < 8; chunk++) await f.service.collect();
+  const total = hours => fundingWindowTotal(...Object.values(f.read().legs), hours, NOW);
+  assert.equal(total(24).status, 'ready');
+  assert.equal(total(168).status, 'partial');
+  assert.equal(total(168).shortPercent, null);
+  assert.equal(total(720).netPercent, null);
   calls.length = 0; f.advance(HOUR); absent = false; await f.service.collect();
   assert.deepEqual(calls, [{ exchange: 'bybit', from: hole, to: hole + HOUR - 1 }]);
   assert.ok(f.read().legs['bybit:BTCUSDT'].records.some(row => row.time === hole));
   assert.equal(f.read().legs['bybit:BTCUSDT'].coverage.to, NOW);
+  assert.equal(total(168).status, 'ready');
+});
+
+test('按旧周期回补跨日缺口，空读不放行，真实零费率补齐后才恢复排行', async t => {
+  const quotes = ['binance', 'bybit'].map(id => quote(id, 'BTCUSDT', { fundingIntervalHours: 8, nextFundingAt: NOW + 8 * HOUR }));
+  const changed = NOW - 48 * HOUR, hole = NOW - 72 * HOUR;
+  const ranges = [];
+  let recovered = false;
+  const f = fixture(t, { quotes, reader: async (market, range) => {
+    ranges.push({ exchange: market.exchange, ...range });
+    return within(range).filter(({ time }) => time <= changed || (time - NOW) % (8 * HOUR) === 0)
+      .flatMap(row => market.exchange === 'binance' && row.time === hole
+        ? recovered ? [{ time: hole + 3, rate: 0 }] : [] : [row]);
+  } });
+  const scanner = createPerpetualScannerDataService({ clock: () => NOW, fundingHistory: f.service,
+    getSnapshot: () => ({ quotes }), getMarket: (exchange, symbol) => f.markets.get(`${exchange}:${symbol}`) });
+  const totals = () => Object.values(scanner.read({ pairs: [pair(...quotes)], metrics: false, historyHours: [24, 72, 168, 720] }).history)[0];
+  f.read(); await f.service.collect();
+  assert.equal(totals()[24].status, 'ready');
+  assert.equal(totals()[72].status, 'ready', '缺口刚好落在开区间左界');
+  for (let chunk = 1; chunk < 8; chunk++) await f.service.collect();
+  const partial = totals();
+  assert.equal(partial[168].status, 'partial'); assert.match(partial[720].reason, /结算缺口/);
+  assert.equal(partial[168].netPercent, null); assert.ok(partial[168].shortPercent > 0);
+  ranges.length = 0;
+  f.advance(HOUR); await f.service.collect();
+  assert.deepEqual(ranges, [{ exchange: 'binance', from: hole, to: hole + HOUR - 1 }]);
+  assert.equal(totals()[168].netPercent, null);
+  recovered = true; f.advance(HOUR); await f.service.collect();
+  assert.equal(totals()[168].status, 'ready'); near(totals()[168].netPercent, 0.01);
+  assert.equal(totals()[720].status, 'ready');
+});
+
+test('旧八小时结算改按小时结算后不补空闲小时，较短窗口缺口在首次读取即不可排行', async t => {
+  const f = fixture(t, { reader: async (market, range) => within(range)
+    .filter(row => row.time >= NOW - 36 * HOUR || (row.time - NOW) % (8 * HOUR) === 0)
+    .filter(row => market.exchange !== 'bybit' || row.time !== NOW - 3 * HOUR) });
+  f.read(); await f.service.collect();
+  const values = Object.values(f.read().legs);
+  assert.equal(fundingWindowTotal(values[0], values[0], 72, NOW).status, 'ready');
+  const broken = fundingWindowTotal(...values, 24, NOW);
+  assert.equal(broken.status, 'partial'); assert.equal(broken.netPercent, null);
+  assert.equal(broken.shortCount, 23);
+});
+
+test('额外结算不抵消漏掉的常规结算，修复按八小时锚点取回且保留额外记录', async t => {
+  const hole = NOW - 16 * HOUR, extra = hole - 4 * HOUR, calls = [];
+  const quotes = ['binance', 'bybit'].map(id => quote(id, 'BTCUSDT', { fundingIntervalHours: 8, nextFundingAt: NOW + 8 * HOUR }));
+  let absent = true;
+  const f = fixture(t, { quotes, reader: (market, range) => {
+    calls.push({ exchange: market.exchange, ...range });
+    return within(range).filter(({ time }) => market.exchange === 'binance' && time === extra
+      || ((time - NOW) % (8 * HOUR) === 0 && !(absent && market.exchange === 'binance' && time === hole)));
+  } });
+  f.read(); for (let i = 0; i < 8; i++) await f.service.collect();
+  const day = () => fundingWindowTotal(...Object.values(f.read().legs), 24, NOW + HOUR);
+  assert.equal(day().longCount, 3);
+  assert.equal(day().status, 'partial'); assert.equal(day().netPercent, null);
+  calls.length = 0; absent = false; f.advance(HOUR); await f.service.collect();
+  assert.deepEqual(calls, [{ exchange: 'binance', from: hole, to: hole + 8 * HOUR - 1 }]);
+  assert.equal(day().status, 'ready'); assert.equal(day().longCount, 4);
+  near(day().netPercent, -0.01);
+});
+
+test('周期切换初期按最新公布时刻确认新段，保留旧周期且只回补新段真正缺失的一笔', async t => {
+  const quotes = [quote('binance', 'BTCUSDT', { fundingIntervalHours: 8, nextFundingAt: NOW + 8 * HOUR }),
+    quote('bybit', 'BTCUSDT', { fundingIntervalHours: 1, nextFundingAt: NOW + HOUR })];
+  const calls = [], hole = NOW - 2 * HOUR;
+  let absent = true;
+  const f = fixture(t, { quotes, service: { getQuote: exchange => quotes.find(q => q.exchange === exchange) }, reader: (market, range) => {
+    calls.push({ exchange: market.exchange, ...range });
+    return within(range).filter(({ time }) => market.exchange === 'binance'
+      ? time <= NOW - 16 * HOUR || (time - NOW) % (8 * HOUR) === 0
+      : (time - NOW) % (8 * HOUR) === 0 || (time >= NOW - 4 * HOUR && !(absent && time === hole)));
+  } });
+  // Both catalogs still publish the previous interval while quotes show the switch.
+  f.markets.set('binance:BTCUSDT', quote('binance', 'BTCUSDT', { fundingIntervalHours: 1 }));
+  f.markets.set('bybit:BTCUSDT', quote('bybit', 'BTCUSDT', { fundingIntervalHours: 8 }));
+  f.read(); for (let i = 0; i < 8; i++) await f.service.collect();
+  const [long, short] = Object.values(f.read().legs);
+  assert.equal(long.schedule.interval, 8 * HOUR);
+  assert.equal(short.schedule.interval, HOUR);
+  assert.equal(fundingWindowTotal(long, long, 24, NOW).status, 'ready');
+  assert.equal(fundingWindowTotal(long, short, 24, NOW).status, 'partial');
+  calls.length = 0; absent = false; f.advance(HOUR); await f.service.collect();
+  assert.deepEqual(calls, [{ exchange: 'bybit', from: hole, to: hole + HOUR - 1 }]);
+  assert.equal(fundingWindowTotal(...Object.values(f.read().legs), 24, NOW + HOUR).status, 'ready');
+});
+
+test('24 小时边界沿用每小时第 30 秒的结算偏移，不把缺口提前归入前一天', () => {
+  const hole = NOW - 24 * HOUR + 30_000;
+  const missing = leg({ records: settlements(95).map(row => ({ ...row, time: row.time - HOUR + 30_000 })).filter(row => row.time !== hole) });
+  missing.records.at(-1).time -= 1000; // A remote outlier cannot shift this gap across the cutoff.
+  for (const delta of [10_000, 30_000]) {
+    missing.coverage.to = NOW + delta;
+    if (delta === 30_000) missing.records.unshift({ time: NOW + delta, rate: 0 });
+    const other = leg({ coverage: missing.coverage });
+    const total = fundingWindowTotal(missing, other, 24, NOW + delta);
+    assert.equal(total.longCount, delta === 10_000 ? 23 : 24);
+    assert.equal(total.status, delta === 10_000 ? 'partial' : 'ready');
+  }
+});
+
+test('超过四天的连续缺口即便首批空读也继续轮转，且不误伤空段外的短窗口', async t => {
+  const start = NOW - 12 * 24 * HOUR, end = NOW - 6 * 24 * HOUR, ranges = [];
+  const f = fixture(t, { reader: (market, range) => {
+    if (market.exchange === 'binance' && range.from >= start && range.from < end) ranges.push(range);
+    return within(range).filter(row => market.exchange !== 'binance' || row.time < start || row.time >= end);
+  } });
+  f.read(); for (let chunk = 0; chunk < 8; chunk++) await f.service.collect();
+  ranges.length = 0;
+  f.advance(HOUR); await f.service.collect();
+  f.advance(HOUR); await f.service.collect(); // 新结算优先于旧缺口。
+  await f.service.collect();
+  assert.deepEqual(ranges, [{ from: start, to: start + 96 * HOUR - 1 }, { from: start + 96 * HOUR, to: end - 1 }]);
+  const values = Object.values(f.read().legs);
+  assert.equal(fundingWindowTotal(...values, 168, NOW + 2 * HOUR).netPercent, null);
+  assert.equal(fundingWindowTotal(...values, 72, NOW + 2 * HOUR).status, 'ready');
+});
+
+test('同名资金费换代隔离热缓存和重启恢复，缺字段与无效上市日保留确认值', async t => {
+  const key = 'binance:BTCUSDT', first = NOW - 1000 * HOUR, next = NOW - 3 * HOUR;
+  const disk = new Map();
+  const store = { loadFundingHistory: key => [...disk.values()].filter(entry => !key || entry.key === key).map(entry => structuredClone(entry)),
+    saveFundingHistory: entry => disk.set(entry.key, structuredClone(entry)) };
+  const f = fixture(t, { service: { store } });
+  f.markets.set(key, { ...f.quotes[0], listedAt: first });
+  f.read(); for (let i = 0; i < 8; i++) await f.service.collect();
+  for (const listedAt of [undefined, null, 0, NOW + HOUR]) {
+    f.markets.set(key, { ...f.quotes[0], listedAt });
+    assert.equal(f.read().legs[key].listedAt, first);
+    assert.equal(f.read().legs[key].records.length, 769);
+  }
+  await f.service.stop();
+  const restored = fixture(t, { service: { store } });
+  assert.equal(restored.read().legs[key].listedAt, first);
+  restored.markets.set(key, { ...restored.quotes[0], listedAt: next });
+  const pending = restored.read().legs;
+  assert.equal(pending[key].status, 'pending'); assert.deepEqual(pending[key].records, []);
+  assert.equal(pending['bybit:BTCUSDT'].records.length, 769);
+  assert.equal(disk.get(key).value.coverage, null);
+  await restored.service.collect(); await turn();
+  assert.deepEqual(restored.read().legs[key].records, within({ from: next, to: NOW }));
+  restored.markets.set(key, quote('binance', 'BTCUSDT', { fundingIntervalHours: 1 }));
+  restored.quotes[0].listedAt = first;
+  restored.quotes[0].fundingIntervalHours = 8;
+  assert.equal(restored.read().legs[key].listedAt, next, '旧报价不能在目录缺字段时恢复上一代');
+  assert.equal(restored.read().legs[key].schedule.interval, HOUR, '已知上一代的报价不能改本代结算周期');
+  assert.equal(restored.read().legs[key].records.length, 4);
+  await restored.service.stop();
+  const again = fixture(t, { service: { store } });
+  again.markets.set(key, { ...again.quotes[0], listedAt: NOW - 2 * HOUR });
+  assert.deepEqual(again.read().legs[key].records, []);
+});
+
+test('资金费旧请求在分页回调和最终完成时都复核目录，无需先触发页面读取', async t => {
+  const key = 'binance:BTCUSDT', first = NOW - 1000 * HOUR, next = NOW - 2 * HOUR;
+  const saved = [];
+  let finish;
+  const f = fixture(t, { service: { store: { saveFundingHistory: entry => saved.push(structuredClone(entry)) } },
+    reader: (market, range, { onProgress }) => market.exchange === 'bybit' ? within(range) : new Promise(resolve => {
+      finish = () => { onProgress({ coverage: range, records: within(range, 0.9) }); resolve(within(range, 0.9)); };
+    }) });
+  f.markets.set(key, { ...f.quotes[0], listedAt: first });
+  f.read(); const pending = f.service.collect(); await turn();
+  f.markets.set(key, { ...f.quotes[0], listedAt: next });
+  finish(); await pending;
+  assert.ok(saved.filter(entry => entry.key === key).every(entry => !entry.value.records.length));
+  assert.equal(f.read().legs[key].listedAt, next);
+  assert.equal(f.read().legs[key].coverage, null);
 });
 
 test('persist retries do not fetch again and untrusted/corrupt persisted data is never exposed', async t => {

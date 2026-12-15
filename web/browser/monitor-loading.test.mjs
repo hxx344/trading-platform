@@ -17,11 +17,12 @@ let browser;
 before(async () => { browser = await launchBrowser(); });
 after(() => browser?.close());
 
-function perpetualVenues() {
+function perpetualVenues(listedAt) {
   const fake = fakePerpetualVenues();
   return { ...fake,
     exchanges: fake.exchanges.filter(venue => ['binance', 'bybit'].includes(venue.id)),
-    discover: async (...args) => (await fake.discover(...args)).filter(market => market.base === 'ETH'),
+    discover: async (...args) => (await fake.discover(...args)).filter(market => market.base === 'ETH')
+      .map(market => listedAt ? { ...market, listedAt } : market),
     parse(exchange, ...args) {
       const mid = exchange === 'binance' ? 3400 : 3434;
       return fake.parse(exchange, ...args).filter(quote => quote.base === 'ETH').map(quote => ({
@@ -110,10 +111,10 @@ test('#68 六个行情页签分别测首次和再次进入；异动 200/204 都�
   for (const row of results) t.diagnostic(JSON.stringify(row));
 });
 
-async function openRanking(t) {
+async function openRanking(t, { settlementGap = false, listedAt } = {}) {
   const site = await serve(t, async h => {
     const mon = openMonitor(parseMonitorConfig({ perpetual: {} }), h.dir,
-      { env: {}, perpetualOptions: perpetualVenues(), log() {} });
+      { env: {}, perpetualOptions: perpetualVenues(listedAt), log() {} });
     t.after(async () => { stopMonitor(mon); await settleMonitor(mon); closeMonitor(mon); });
     mon.perpetual.start();
     // The first snapshot can precede both simulated WebSocket ticks. Wait for actual quotes.
@@ -123,6 +124,18 @@ async function openRanking(t) {
     return { views: { ...homeViews('nonempty'), monitor: monitorViews(mon) } };
   });
   const page = await openPage(t, browser, site);
+  if (settlementGap) await page.route('**/api/monitor/perpetual/funding-history', async route => {
+    const report = await (await route.fetch()).json();
+    const hour = 3_600_000, to = report.generatedAt;
+    for (const leg of Object.values(report.legs)) {
+      // Full query coverage and plenty of records on every day, except one hourly settlement.
+      const records = Array.from({ length: 769 }, (_, i) => ({ time: to - (768 - i) * hour, rate: 0.0001 }))
+        .filter(row => leg.exchange !== 'binance' || row.time !== to - 5 * hour);
+      Object.assign(leg, { status: 'ready', fetchedAt: to, coverage: { from: to - 768 * hour, to }, records,
+        backfillComplete: true, freshUntil: to + hour, error: '' });
+    }
+    await route.fulfill({ json: report });
+  });
   let seriesReads = 0;
   await page.route('**/api/monitor/perpetual/quality', async route => {
     const selected = route.request().postDataJSON().pairs.filter(pair => pair.includeSeries);
@@ -144,6 +157,74 @@ async function openRanking(t) {
   const row = table.locator('tr[data-preview="true"]');
   return { page, preview, table, row, seriesReads: () => seriesReads };
 }
+
+test('合约排行和稳定度图共同排除缺一笔结算的窗口，完整日仍可核对', async t => {
+  const { page, row } = await openRanking(t, { settlementGap: true });
+  const cell = row.locator('[data-history-hours="24"]');
+  await cell.getByText('历史不足', { exact: true }).waitFor();
+  assert.equal(await cell.locator('strong').innerText(), '—');
+  assert.match(await cell.getAttribute('title'), /结算缺口/);
+  await row.getByRole('button', { name: /创建价差图表/ }).click();
+  const window = page.getByRole('button', { name: '查看 3 天资金费稳定度' });
+  await window.getByText('有效 2 / 3 天', { exact: true }).waitFor();
+  assert.match(await window.innerText(), /历史不足/);
+  assert.match(await window.locator('.perp-chart-window-total').innerText(), /累计\s*—/);
+  await page.locator('.perp-chart-data-status').filter({ hasText: /结算缺口/ }).waitFor();
+});
+
+test('合约同名重上时隐藏旧结算累计和 K 线，只复用未换代腿的 IndexedDB 日块', async t => {
+  const day = 86_400_000, first = Date.now() - 90 * day, second = first + 45 * day;
+  const { page, row } = await openRanking(t, { listedAt: first });
+  await row.getByRole('button', { name: /创建价差图表/ }).click();
+  const threeDays = page.getByRole('button', { name: '查看 3 天资金费稳定度' });
+  await threeDays.click();
+  const total = threeDays.locator('.perp-chart-window-total b');
+  const prices = page.getByRole('img', { name: '双腿小时成交价格图' }).locator('path');
+  const carry = page.getByRole('img', { name: '累计净资金费阶梯图' }).locator('path');
+  await Promise.all([prices.first(), prices.last(), total.filter({ hasText: /%/ })].map(item => item.waitFor({ timeout: 10_000 })));
+
+  // Reload clears React and memory. Hold the price read so both visible lines must come from IndexedDB.
+  await page.addInitScript(() => {
+    window.EventSource = class {
+      constructor(url) { if (url.endsWith('/perpetual/stream')) window.quoteStream = this; }
+      close() {}
+    };
+  });
+  const pricePath = '**/api/monitor/perpetual/price-history';
+  await page.route(pricePath, () => {});
+  const [quote, restored] = await Promise.all([
+    page.waitForResponse('**/api/monitor/perpetual/quote'), page.waitForRequest(pricePath), page.reload(),
+  ]);
+  const { quotes, ...snapshot } = await quote.json();
+  const { pair, knownBlocks } = restored.postDataJSON();
+  const identity = key => quotes.find(q => q.exchange + ':' + q.symbol === key).historyIdentity;
+  const longId = identity(pair.longKey), shortId = identity(pair.shortKey);
+  assert.equal(pair.longListedAt, first);
+  assert.ok(knownBlocks[longId] && knownBlocks[shortId]);
+  await total.filter({ hasText: /%/ }).waitFor();
+  assert.match(await carry.getAttribute('d'), /H/);
+  for (const line of [prices.first(), prices.last()]) assert.match(await line.getAttribute('d'), /L/);
+
+  // Both listing dates predate all displayed rows. Only the catalog generation changes.
+  const fundingPath = '**/api/monitor/perpetual/funding-history';
+  await page.route(fundingPath, () => {});
+  const [price, funding] = await Promise.all([
+    page.waitForRequest(pricePath), page.waitForRequest(fundingPath),
+    page.evaluate(frame => {
+      window.quoteStream.onmessage({ data: JSON.stringify(frame) });
+      window.dispatchEvent(new Event('focus'));
+    }, { ...snapshot, type: 'patch', generatedAt: Date.now(), baseSequence: snapshot.sequence, sequence: snapshot.sequence + 1,
+      patches: [[pair.longKey, { listedAt: second }]], removed: [] }),
+  ]);
+  const next = { ...pair, longListedAt: second };
+  assert.deepEqual(price.postDataJSON().pair, next);
+  assert.deepEqual(funding.postDataJSON().pairs, [next]);
+  assert.deepEqual(price.postDataJSON().knownBlocks, { [shortId]: knownBlocks[shortId] });
+  await total.filter({ hasText: /^—$/ }).waitFor();
+  assert.equal(await carry.getAttribute('d'), '');
+  assert.equal((await prices.first().getAttribute('d')).trim(), '');
+  assert.match(await prices.last().getAttribute('d'), /L/);
+});
 
 test('合约排行首行预览不暂停，选中组合才读取分钟走势，收起后仍可点行查看 K 线', async t => {
   const { page, preview, table, row, seriesReads } = await openRanking(t);

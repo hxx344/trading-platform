@@ -1,9 +1,19 @@
 // 改写自 project-aggregation 的 modules/monitor/lib/perpetual-price-history.ts（提交 c84ba27）。
 import type { FundingHistoryPairRequest } from '../../src/vendor/perpetual-funding-history.ts';
-import type { PriceHistoryDays } from '../../src/vendor/perpetual-price-history.ts';
+import { listingChanged, type PriceHistoryDays } from '../../src/vendor/perpetual-price-history.ts';
 import { ApiError } from './api.ts';
 import { decodePriceHistory, knownPriceBlocks, priceBlocksChanged, readSavedPriceLeg, restoredPriceReport, retainUnscannedPriceBlocks, unscannedPrices, type ChartPriceHistory, type perpetualPriceCache, type SavedPriceLegs } from './perpetual-price-candles.ts';
 import { backgroundReadDelay } from './read-activity.ts';
+
+function listing(pair: FundingHistoryPairRequest | null, key: string) {
+  return pair?.longKey === key ? pair.longListedAt : pair?.shortKey === key ? pair.shortListedAt : null;
+}
+
+export function priceMatchesListing(report: ChartPriceHistory, key: string, listedAt?: number | null) {
+  const leg = report.legs[key];
+  return !leg || listedAt == null || (!listingChanged(leg.listedAt, listedAt)
+    && (leg.points[0]?.time ?? Infinity) > listedAt && (report.unscanned[key]?.[0]?.time ?? Infinity) > listedAt);
+}
 
 interface PriceFeedOptions {
   load: (pair: FundingHistoryPairRequest, days: PriceHistoryDays, signal: AbortSignal, known: Record<string, string>) => Promise<unknown>;
@@ -39,14 +49,18 @@ export function startPerpetualPriceHistoryFeed(options: PriceFeedOptions) {
   function restoreSelection() {
     const cache = options.cache;
     if (!cache || !pair) return;
-    const token = {}, loads: Promise<void>[] = [];
+    const token = {}, loads: Promise<void>[] = [], selected = pair;
     restoring = token;
     for (const key of [pair.longKey, pair.shortKey]) {
       const identity = identities[key];
       if (!identity) continue;
       const restore = (entry: ReturnType<typeof cache.peek>) => {
         if (stopped || restoring !== token || !entry) return;
-        try { saved.set(key, readSavedPriceLeg(key, identity, entry, now())); }
+        try {
+          const leg = readSavedPriceLeg(key, identity, entry, now(), listing(selected, key));
+          saved.set(key, leg);
+          if (leg.listedAt !== entry.listedAt) cache.put(identity, leg);
+        }
         catch { cache.remove(identity); }
       };
       const memory = cache.peek(identity);
@@ -82,19 +96,33 @@ export function startPerpetualPriceHistoryFeed(options: PriceFeedOptions) {
       const legs = { ...incoming.legs }, unscanned: ChartPriceHistory['unscanned'] = {};
       for (const [key, leg] of Object.entries(legs)) {
         const previous = report?.legs[key], oldBlocks = saved.get(key), update = updates.get(key);
-        if (previous?.identity === leg.identity && (previous.points.length || report?.unscanned[key]?.length) && leg.from === null && (leg.status === 'pending' || leg.status === 'error')) {
-          legs[key] = { ...previous, status: leg.status, error: leg.error };
+        const expected = listing(pair, key);
+        const listedAt = leg.listedAt ?? expected ?? (previous?.identity === leg.identity ? previous.listedAt : null);
+        if (listingChanged(expected, listedAt) || (leg.points[0]?.time ?? Infinity) <= (listedAt ?? 0)) {
+          saved.delete(key); options.cache?.remove(leg.identity);
+          legs[key] = { ...leg, listedAt: expected, points: [], fetchedAt: null, from: null, to: null,
+            status: 'pending', error: '', backfillComplete: false };
+          continue;
+        }
+        if (listedAt != null && leg.listedAt == null) legs[key] = { ...leg, listedAt };
+        const sameListing = report && previous?.identity === leg.identity && priceMatchesListing(report, key, listedAt);
+        if (sameListing && previous && (previous.points.length || report?.unscanned[key]?.length)
+          && leg.from === null && (leg.status === 'pending' || leg.status === 'error')) {
+          legs[key] = { ...previous, listedAt, status: leg.status, error: leg.error };
           if (report?.unscanned[key]) unscanned[key] = report.unscanned[key];
           retained = true;
         }
         if (update) {
-          const cached = retainUnscannedPriceBlocks(oldBlocks, update, leg.status, incoming.generatedAt);
+          const cached = retainUnscannedPriceBlocks(oldBlocks, { ...update, listedAt }, leg.status, incoming.generatedAt);
           if (cached.archived) { unscanned[key] = unscannedPrices(cached); retained = true; }
           if (priceBlocksChanged(oldBlocks, cached)) options.cache?.put(cached.identity, cached);
           saved.set(key, cached);
-        } else if (oldBlocks && (oldBlocks.identity !== leg.identity || leg.status === 'unsupported')) {
+        } else if (oldBlocks && (!sameListing || leg.status === 'unsupported')) {
           saved.delete(key);
           if (oldBlocks.identity === leg.identity) options.cache?.remove(leg.identity);
+        } else if (oldBlocks && oldBlocks.listedAt == null && listedAt != null) {
+          const current = { ...oldBlocks, listedAt };
+          saved.set(key, current); options.cache?.put(current.identity, current);
         }
       }
       report = { ...incoming, legs, unscanned };
@@ -117,9 +145,17 @@ export function startPerpetualPriceHistoryFeed(options: PriceFeedOptions) {
   }
   return {
     setSelection(value: FundingHistoryPairRequest | null, windowDays: PriceHistoryDays, currentIdentities: Record<string, string> = {}) {
-      days = windowDays; pair = value;
-      const key = value ? JSON.stringify([value.base, ...[value.longKey, value.shortKey].sort().map(key => [key, currentIdentities[key]])]) : '';
-      if (key === selection || stopped) return;
+      days = windowDays;
+      const keys = value ? [value.longKey, value.shortKey].sort() : [];
+      const key = value ? JSON.stringify([value.base, ...keys.map(key => [key, currentIdentities[key]])]) : '';
+      // Keep a missing quote field out of the request constraint. The saved leg
+      // can retain its listing until a confirmed response replaces it.
+      const changed = keys.some(key => {
+        const at = listing(value, key);
+        return at != null && at !== (report?.legs[key]?.listedAt ?? listing(pair, key));
+      });
+      pair = value;
+      if ((key === selection && !changed) || stopped) return;
       selection = key; identities = currentIdentities; restoring = null;
       clearTimer(); abort(); saved.clear(); report = null; nextAt = 0; failed = false;
       options.onLoading(false); options.onError(''); options.onData(null, false);

@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate as turn } from 'node:timers/promises';
-import { startPerpetualPriceHistoryFeed } from '../../src/perpetual-price-history-feed.ts';
+import { priceMatchesListing, startPerpetualPriceHistoryFeed } from '../../src/perpetual-price-history-feed.ts';
 import { validatePerpetualPriceHistory, perpetualPriceIdentity, PRICE_BLOCK_MS } from '../../../src/vendor/perpetual-price-history.ts';
 import { encodeCandleBlocks } from '../../../src/candle-blocks-server.ts';
 import { ApiError } from '../../src/api.ts';
@@ -141,6 +141,84 @@ test('same-symbol identity switch cancels an old disk restore and never advertis
   deferred.slice(2).forEach(row => row.finish()); await turn();
   assert.deepEqual(Object.keys(seen[0]), [newIds[pair.shortKey]]); assert.deepEqual(g.last().legs[pair.longKey].points, []);
   assert.ok(g.data.every(value => !value?.legs[pair.longKey] || value.legs[pair.longKey].identity === newIds[pair.longKey]));
+});
+
+test('same-symbol relisting drops all 720 cached closes before polling and ignores a late old reply', async t => {
+  const first = NOW - 1000 * HOUR, next = NOW - 800 * HOUR, key = pair.longKey;
+  const old = report(pair, { points: Array.from({ length: 720 }, (_, i) => ({ time: NOW - (719 - i) * HOUR, close: 999 })) });
+  old.legs[key].listedAt = first;
+  const disk = new Map(), store = browserCache(disk), ids = identitiesOf(old);
+  const changed = report();
+  changed.legs[key] = { ...changed.legs[key], listedAt: next, points: [], status: 'pending', from: null, to: null, fetchedAt: null, backfillComplete: false };
+  let release;
+  const f = fixture(t, async (_pair, _days, _signal, known) => {
+    if (f.calls.length === 2) return new Promise(resolve => { release = () => resolve(compact(old, known)); });
+    return compact(f.calls.length > 2 ? changed : old, known);
+  }, store);
+  f.feed.setSelection({ ...pair, longListedAt: first }, 30, ids); f.feed.setActive(true); await turn();
+  f.feed.setSelection(pair, 7, ids); await f.tick(60_000);
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.last().legs[key].points.length, 720);
+  assert.equal(priceMatchesListing(f.last(), key, next), false);
+  f.feed.setSelection({ ...pair, longListedAt: next }, 7, ids);
+  assert.equal(f.calls[1][2].aborted, true);
+  assert.equal(f.last()?.legs[key], undefined);
+  release(); await turn();
+  assert.deepEqual(Object.keys(f.calls[2][3]), [ids[pair.shortKey]]);
+  assert.deepEqual(chartRows(f.last(), key), []);
+  assert.equal(disk.has(ids[key]), false);
+  f.feed.stop();
+  const restart = fixture(t, async () => { throw new ApiError('暂不可用', 503); }, browserCache(disk));
+  restart.feed.setSelection(pair, 30, ids); restart.feed.setActive(true); await turn();
+  assert.equal(restart.last().legs[key], undefined);
+  assert.ok(restart.last().legs[pair.shortKey].points.length);
+});
+
+test('a new listing reported during a rebuild never retains old unscanned blocks even after a missing listing', async t => {
+  const key = pair.longKey, old = NOW - 240 * HOUR, disk = new Map();
+  let source = report(pair, { points: [{ time: old, close: 123 }, { time: NOW, close: 321 }] });
+  source.legs[key].listedAt = NOW - 900 * HOUR;
+  const ids = identitiesOf(source), f = fixture(t, async (_pair, _days, _signal, known) => compact(source, known), browserCache(disk));
+  f.feed.setSelection(pair, 30, ids); f.feed.setActive(true); await turn();
+  source = report(pair, { status: 'pending', from: NOW - 72 * HOUR, backfillComplete: false });
+  await f.tick(60_000);
+  assert.equal(f.last().unscanned[key][0].time, old);
+  assert.equal(disk.get(ids[key]).listedAt, NOW - 900 * HOUR);
+  source.legs[key].listedAt = NOW - 800 * HOUR;
+  await f.tick(3000);
+  assert.deepEqual(chartRows(f.last(), key), [], 'even equal blocks from the old listing require a new baseline');
+  assert.equal(disk.has(ids[key]), false);
+  await f.tick(3000);
+  assert.equal(f.calls.at(-1)[3][ids[key]], undefined);
+  assert.deepEqual(chartRows(f.last(), key), source.legs[key].points);
+  assert.equal(disk.get(ids[key]).archived, undefined);
+  assert.equal(disk.get(ids[key]).listedAt, NOW - 800 * HOUR);
+});
+
+test('a missing quote listing lets the service replace a prior selection and resume full price polling', async t => {
+  const key = pair.longKey, first = NOW - 1000 * HOUR, next = NOW - 800 * HOUR;
+  const source = report(), ids = identitiesOf(source), disk = new Map();
+  source.legs[key].listedAt = first;
+  const f = fixture(t, async (_pair, _days, _signal, known) => compact(source, known), browserCache(disk));
+  f.feed.setSelection({ ...pair, longListedAt: first }, 30, ids); f.feed.setActive(true); await turn();
+  f.feed.setSelection(pair, 30, ids);
+  assert.equal(f.last().legs[key].listedAt, first, 'omission alone retains the prior closes');
+  assert.equal(f.calls.length, 1);
+  // The server restores the new listing before the quote stream. The old
+  // manifest has an identical day, so a second read must fetch its full rows.
+  source.legs[key].listedAt = next;
+  await f.tick(60_000);
+  assert.deepEqual(chartRows(f.last(), key), []);
+  assert.equal(disk.has(ids[key]), false);
+  await f.tick(3000);
+  assert.equal(f.calls[2][3][ids[key]], undefined);
+  assert.equal(f.last().legs[key].status, 'ready');
+  assert.deepEqual(chartRows(f.last(), key), source.legs[key].points);
+  assert.equal(disk.get(ids[key]).listedAt, next);
+  await f.tick(3000);
+  assert.equal(f.calls.length, 3, 'no pending loop');
+  f.feed.setSelection({ ...pair, longListedAt: next }, 7, ids);
+  assert.equal(f.calls.length, 3, 'quote confirmation reuses the new baseline');
 });
 
 test('a rebuilding server reuses older unscanned days; scanned empty periods, revisions and rolled-out closes stay authoritative', async t => {

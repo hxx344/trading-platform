@@ -60,6 +60,7 @@ export interface PerpetualQuote {
   marketId?: number;
   /** Current directory fingerprint for funding/price history; null means unverified. */
   historyIdentity?: string | null;
+  listedAt?: number | null;
   comparable?: boolean;
   /** Official directory classification; missing fields remain unverified. */
   assetClass?: string;

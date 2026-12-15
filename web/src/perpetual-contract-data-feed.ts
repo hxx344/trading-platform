@@ -1,11 +1,12 @@
 // 复制自 project-aggregation 工作台 modules/monitor/lib/perpetual-contract-data-feed.ts（提交 c84ba27）。改动：资金费历史指向 src/vendor 的副本，read-activity 为本服务的独立页版。
 import type { FundingHistoryPairRequest } from "../../src/vendor/perpetual-funding-history.ts";
+import { listingChanged } from "../../src/vendor/perpetual-price-history.ts";
 import { backgroundReadDelay } from './read-activity.ts';
 
 interface ContractLeg { key: string; identity: string; status: string; error: string }
 interface ContractReport<Leg> { schemaVersion: 1; generatedAt: number; legs: Record<string, Leg>; storageError?: string }
 interface CacheEntry<Leg> { leg?: Leg; nextReadAt: number }
-interface SharedRequest { controller: AbortController; keys: Set<string>; clearTimeout: () => void }
+interface SharedRequest { controller: AbortController; keys: Set<string>; listings: Map<string, number>; clearTimeout: () => void }
 
 export interface PerpetualContractDataCache<Leg> {
   entries: Map<string, CacheEntry<Leg>>;
@@ -25,10 +26,20 @@ export function createPerpetualContractDataCache<Leg>(): PerpetualContractDataCa
 /** Prices, quote times and ranking order do not change the requested contracts. */
 export function perpetualContractRequestKey(pairs: FundingHistoryPairRequest[]) {
   const entries = new Map<string, FundingHistoryPairRequest>();
-  for (const { base, longKey, shortKey } of pairs.slice(0, 30)) {
-    entries.set(JSON.stringify([base, longKey, shortKey]), { base, longKey, shortKey });
+  for (const { base, longKey, shortKey, longListedAt, shortListedAt } of pairs.slice(0, 30)) {
+    entries.set(JSON.stringify([base, longKey, shortKey]), { base, longKey, shortKey,
+      ...(longListedAt == null ? {} : { longListedAt }), ...(shortListedAt == null ? {} : { shortListedAt }) });
   }
   return JSON.stringify([...entries].sort(([a], [b]) => a.localeCompare(b)).map(([, pair]) => pair));
+}
+
+export function contractListings(pairs: FundingHistoryPairRequest[]) {
+  const listings = new Map<string, number>();
+  for (const pair of pairs) {
+    if (pair.longListedAt != null) listings.set(pair.longKey, pair.longListedAt);
+    if (pair.shortListedAt != null) listings.set(pair.shortKey, pair.shortListedAt);
+  }
+  return listings;
 }
 
 export interface PerpetualContractFeedOptions<Leg> {
@@ -44,6 +55,7 @@ export interface PerpetualContractFeedOptions<Leg> {
 
 interface ContractFeedPolicy<Leg> {
   validate: (value: unknown) => value is ContractReport<Leg>;
+  forListing?: (leg: Leg, listedAt?: number) => Leg | undefined;
   merge: (previous: Leg | undefined, incoming: Leg) => Leg;
   refreshAfter: (leg: Leg) => number;
   missingMessage: string;
@@ -102,7 +114,7 @@ export function startPerpetualContractDataFeed<Leg extends ContractLeg>(options:
     const controller = new AbortController();
     let timedOut = false;
     const timeout = schedule(() => { timedOut = true; controller.abort(); }, 12_000);
-    const request = { controller, keys, clearTimeout: () => cancel(timeout) };
+    const request = { controller, keys, listings: contractListings(requested), clearTimeout: () => cancel(timeout) };
     cache.request = request;
     notify();
     try {
@@ -114,7 +126,9 @@ export function startPerpetualContractDataFeed<Leg extends ContractLeg>(options:
       if (controller.signal.aborted || cache.request !== request) return;
       if (!policy.validate(report)) throw new Error("Invalid contract report");
       for (const key of keys) {
-        const previous = cache.entries.get(key)?.leg, incoming = report.legs[key];
+        const previous = cache.entries.get(key)?.leg, raw = report.legs[key];
+        const incoming = raw && policy.forListing ? policy.forListing(raw, request.listings.get(key)) : raw;
+        if (raw && !incoming) { cache.entries.set(key, { nextReadAt: now() + 3_000 }); continue; }
         const leg = incoming ? policy.merge(previous, incoming) : previous ? { ...previous, status: "error", error: policy.missingMessage } : undefined;
         cache.entries.delete(key);
         cache.entries.set(key, { leg, nextReadAt: now() + (incoming ? policy.refreshAfter(incoming) : 60_000) });
@@ -143,6 +157,26 @@ export function startPerpetualContractDataFeed<Leg extends ContractLeg>(options:
       if (nextKey === key || stopped) return;
       const wasEmpty = !pairs.length;
       key = nextKey; pairs = JSON.parse(nextKey) as FundingHistoryPairRequest[];
+      if (policy.forListing) {
+        let changed = false;
+        for (const [key, at] of contractListings(pairs)) {
+          // Do not let a late response or its failure backoff replace this
+          // listing. Unchanged legs still complete the shared batch.
+          const request = cache.request;
+          if (request?.keys.has(key)) {
+            if (listingChanged(request.listings.get(key), at)) request.keys.delete(key);
+            else request.listings.set(key, at);
+          }
+          const entry = cache.entries.get(key);
+          if (!entry?.leg) continue;
+          const current = policy.forListing(entry.leg, at);
+          if (current === entry.leg) continue;
+          if (current) entry.leg = current;
+          else { cache.entries.delete(key); request?.keys.delete(key); }
+          changed = true;
+        }
+        if (changed && cache.report) snapshot(cache.report);
+      }
       clear(refreshTimer); refreshTimer = undefined;
       if (!pairs.length) { cache.active.delete(subscriber); clearSelectionTimers(); abortIfUnused(); options.onLoading(false); return; }
       if (!active) return;

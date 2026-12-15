@@ -1,7 +1,7 @@
 // Ported from project-aggregation 工作台 modules/monitor/tests/perpetual-funding-history-feed.test.mjs (commit c84ba27). Changes: import paths only.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createPerpetualFundingHistoryCache, fundingHistoryRequestKey, isFundingHistoryReport, startPerpetualFundingHistoryFeed } from '../../src/perpetual-funding-history-feed.ts';
+import { createPerpetualFundingHistoryCache, fundingHistoryRequestKey, isFundingHistoryReport, selectedFundingReport, startPerpetualFundingHistoryFeed } from '../../src/perpetual-funding-history-feed.ts';
 import { fundingWindowTotal } from '../../../src/vendor/perpetual-funding-history.ts';
 
 const pair = (base = 'BTC') => ({ base, longKey: `a:${base}`, shortKey: `b:${base}` });
@@ -164,6 +164,45 @@ test('changed catalog identity clears prior settlements even when the same contr
   assert.equal(legs['a:BTC'].coverage, null); assert.deepEqual(legs['a:BTC'].records, []);
   assert.equal(fundingWindowTotal(legs['a:BTC'], legs['b:BTC'], 24, 1_700_000_000_000).netPercent, null);
   assert.ok(legs['b:BTC'].records.length, 'Unchanged identity retains its own source history');
+  f.feed.stop();
+});
+
+test('listing change invalidates the shared funding leg immediately and rejects an old in-flight read', async () => {
+  const old = { ...pair(), longListedAt: Date.UTC(2022, 0, 1) }, next = { ...pair(), longListedAt: Date.UTC(2023, 0, 1) };
+  const cache = createPerpetualFundingHistoryCache();
+  let release;
+  const f = fixture(async pairs => {
+    if (f.requests.length === 2) return new Promise(resolve => { release = () => resolve(report(pairs)); });
+    return report(pairs, 1_700_000_000_000, f.requests.length > 2 ? 'pending' : 'ready');
+  }, cache);
+  f.feed.setPairs([old]); f.feed.setActive(true); await settle();
+  const original = f.results.at(-1);
+  f.feed.setPairs([pair()]); await f.advance(300000);
+  assert.equal(f.results.at(-1).legs[old.longKey].listedAt, old.longListedAt);
+  assert.equal(selectedFundingReport(original, [next]).legs[old.longKey], undefined, 'render before effect');
+  f.feed.setPairs([next]);
+  assert.equal(f.results.at(-1).legs[old.longKey], undefined);
+  release(); await f.advance(1200);
+  const legs = f.results.at(-1).legs;
+  assert.equal(legs[old.longKey].listedAt, next.longListedAt);
+  assert.deepEqual(legs[old.longKey].records, []);
+  assert.ok(legs[old.shortKey].records.length);
+  f.feed.stop();
+});
+
+test('a missing listing in one funding reply never erases a confirmed generation', async () => {
+  const first = Date.UTC(2022, 0, 1), next = Date.UTC(2023, 0, 1);
+  const f = fixture(async pairs => {
+    const result = report(pairs, 1_700_000_000_000, f.requests.length > 2 ? 'pending' : 'ready');
+    if (f.requests.length !== 2) result.legs[pair().longKey].listedAt = f.requests.length > 2 ? next : first;
+    return result;
+  });
+  f.feed.setPairs([pair()]); f.feed.setActive(true); await settle();
+  await f.advance(300000);
+  assert.equal(f.results.at(-1).legs[pair().longKey].listedAt, first);
+  await f.advance(300000);
+  assert.equal(f.results.at(-1).legs[pair().longKey].listedAt, next);
+  assert.deepEqual(f.results.at(-1).legs[pair().longKey].records, []);
   f.feed.stop();
 });
 

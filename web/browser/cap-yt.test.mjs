@@ -20,6 +20,8 @@ after(async () => { await browser?.close().catch(() => {}); });
 
 async function startCapYtPage(t, size, { empty = false } = {}) {
   let clock = Date.UTC(2026, 10, 21, 8, 0, 0);
+  let sourceMode = 'live';
+  let block = 22_000_100;
   const sentTests = [];
   const site = await serve(t, async h => {
     const feed = createCapYtFeed({
@@ -38,7 +40,7 @@ async function startCapYtPage(t, size, { empty = false } = {}) {
             endpointLabel: 'mock-rpc',
             totalSupply: 18_420_000,
             balances,
-            blockNumber: 22_000_100,
+            blockNumber: ++block,
             blockTimestamp: clock,
             morphoCore: {
               marketId: CAP_YT_MORPHO_CORE_MARKET.marketId,
@@ -117,16 +119,19 @@ async function startCapYtPage(t, size, { empty = false } = {}) {
           };
         },
         async fetchCapPriceAndFunding() {
+          const price = sourceMode === 'rateOnly' ? null : 0.0392;
           return {
-            capPriceUsd: 0.0392,
+            capPriceUsd: price,
             capPriceSource: 'Gate',
+            capPriceAt: price === null ? null : clock,
             funding: [
-              { venue: 'Gate', symbol: 'CAP_USDT', markPriceUsd: 0.0392, fundingRatePeriod: -0.000065, intervalHours: 4, fundingAnnualizedPct: -14.235, openInterestUsd: 1_940_000, source: 'public', updatedAt: clock },
-              { venue: 'Lighter', symbol: 'CAP-PERP', markPriceUsd: 0.03915, fundingRatePeriod: -0.000022, intervalHours: 8, fundingAnnualizedPct: -2.409, openInterestUsd: 880_000, source: 'public', updatedAt: clock },
+              { venue: 'Gate', symbol: 'CAP_USDT', markPriceUsd: price, fundingRatePeriod: -0.000065, intervalHours: 4, fundingAnnualizedPct: -14.235, openInterestUsd: 1_940_000, source: 'public', updatedAt: clock },
+              { venue: 'Lighter', symbol: 'CAP-PERP', markPriceUsd: price === null ? null : 0.03915, fundingRatePeriod: -0.000022, intervalHours: 8, fundingAnnualizedPct: -2.409, openInterestUsd: 880_000, source: 'public', updatedAt: clock },
             ],
             errors: [],
           };
         },
+        async fetchPtTransfers() { throw new Error('测试扫描中断'); },
         async fetchMorphoMarkets() {
           return {
             ok: true,
@@ -168,7 +173,7 @@ async function startCapYtPage(t, size, { empty = false } = {}) {
       readAssetPositions: async () => ({
         schemaVersion: 1,
         generatedAt: new Date(clock).toISOString(),
-        exchanges: empty ? [] : [{
+        exchanges: [{
           id: 'gate',
           name: 'Gate',
           accounts: [{
@@ -179,7 +184,7 @@ async function startCapYtPage(t, size, { empty = false } = {}) {
             scopes: [{
               id: 'futures',
               label: '合约',
-              status: 'live',
+              status: sourceMode === 'stale' ? 'stale' : 'live',
               refreshing: false,
               fetchedAt: new Date(clock).toISOString(),
               error: null,
@@ -232,12 +237,19 @@ async function startCapYtPage(t, size, { empty = false } = {}) {
   page.on('response', res => { if (res.status() >= 400) failedUrls.push(`${res.status()} ${new URL(res.url()).pathname}`); });
   await page.goto(site.origin + '/#/cap-yt');
   await page.getByRole('heading', { name: 'Cap Pendle YT-stcUSD' }).waitFor();
-  return { page, consoleErrors, failedUrls, sentTests, advanceClock: ms => { clock += ms; } };
+  return {
+    page, consoleErrors, failedUrls, sentTests,
+    async refreshWith(mode) {
+      sourceMode = mode;
+      clock += 30_000;
+      await page.getByRole('button', { name: '立即刷新' }).click();
+    },
+  };
 }
 
 describe('cap-yt browser', { concurrency: 2 }, () => {
   test('桌面 1280×800：核心面板、图表切换、成本编辑、手动对冲增删改与零地址泄露', async t => {
-    const { page, consoleErrors, failedUrls, sentTests } = await startCapYtPage(t, viewport);
+    const { page, consoleErrors, failedUrls, sentTests, refreshWith } = await startCapYtPage(t, viewport);
 
     // 校验核心文本、Morpho 借贷池面板与零 42 位用户地址泄露（合约折叠区未展开）
     const bodyText = await page.evaluate(() => document.body.innerText);
@@ -332,6 +344,20 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await alertsPanel.getByText(/已发送测试卡片到「测试飞书机器人」/).waitFor();
     assert.equal(sentTests.length, 1);
 
+    await refreshWith('rateOnly');
+    await planPanel.getByText('等待有效的 CAP 价格').waitFor();
+    assert.doesNotMatch(await planPanel.innerText(), /当前空单 → 调整|加空|减空|建议空单/);
+    await page.getByRole('region', { name: '多所 CAP 永续资金费率' }).getByText('-0.0065%').waitFor();
+    await refreshWith('stale');
+    await planPanel.getByText(/等待自动持仓更新/).waitFor();
+    assert.doesNotMatch(await planPanel.innerText(), /当前空单 → 调整|加空|减空|建议空单/);
+    await refreshWith('live');
+    await planPanel.getByText('当前空单 → 调整').waitFor();
+    await page.locator('.capyt-alerts-summary').click();
+    await alertsPanel.getByRole('button', { name: '发送测试通知' }).waitFor({ state: 'hidden' });
+    await page.locator('.capyt-alerts-summary').click();
+    await alertsPanel.getByText('近 5 分钟净买暂不可用').waitFor();
+
     // 展开态下再次确认无水平溢出与零内联 style
     const expandedLayout = await page.evaluate(() => {
       const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
@@ -348,6 +374,10 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
   test('移动端 390×844 与空地址引导态：无水平溢出且正常引导至资产页', async t => {
     const { page, consoleErrors, failedUrls } = await startCapYtPage(t, mobile, { empty: true });
     await page.getByText('资产模块尚未添加 EVM 钱包地址').waitFor();
+    const planPanel = page.getByRole('region', { name: '建议对冲与暴涨容错' });
+    await planPanel.getByText('等待导入资产并配置 EVM 钱包').waitFor();
+    assert.doesNotMatch(await planPanel.innerText(), /当前空单 → 调整|加空|减空|建议空单/);
+    await page.getByRole('region', { name: 'CAP 空单对冲明细' }).getByText('资产自动', { exact: true }).waitFor();
     await page.locator('.capyt-alerts-summary').click();
     await page.locator('.capyt-alerts-panel').getByRole('button', { name: '发送测试通知' }).waitFor();
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);

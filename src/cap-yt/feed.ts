@@ -13,7 +13,10 @@ import { CAP_YT_CAMPAIGN, sanitizeCapYtError } from './contracts.ts';
 import { createCapYtClients, type CapAccountApiResult, type CapPerpetualQuoteInput, type CapYtClients } from './clients.ts';
 import {
   buildCapYtSnapshot,
-  extractCapShortHedgesFromAsset,
+  CAP_YT_FUNDING_MAX_AGE_MS,
+  CAP_YT_PRICE_MAX_AGE_MS,
+  capYtFreshAt,
+  readCapHedges,
   type CapYtCampaignInput,
   type CapYtFundingVenueView,
   type CapYtHedgePositionView,
@@ -35,7 +38,7 @@ export const CAP_YT_ACTIVE_POLL_MS = 30_000;
 export const CAP_YT_IDLE_POLL_MS = 300_000;
 export const CAP_YT_ACTIVE_VIEWER_TTL_MS = 120_000;
 export const CAP_YT_REFRESH_COOLDOWN_MS = 10_000;
-export const CAP_YT_STALE_AFTER_MS = 180_000;
+export const CAP_YT_STALE_AFTER_MS = CAP_YT_PRICE_MAX_AGE_MS;
 // 读取时按当前时刻重算按时间外推的字段（已累计 $CAP、全网累计已发、剩余池、剩余天数），避免两次采集之间数值冻结。
 const CAP_YT_VIEW_REBUILD_MS = 1_000;
 const CAP_YT_TIMESERIES_TTL_MS = 5 * 60_000;
@@ -86,7 +89,6 @@ interface LastCollectedState {
   collectedAt: number;
   assetImported: boolean;
   positionsStatus: 'ok' | 'unconfigured' | 'unavailable';
-  positionsError: string | null;
   campaign: CapYtCampaignInput;
   onchainTotalSupply: number | null;
   market: CapYtMarketInput;
@@ -99,6 +101,11 @@ interface LastCollectedState {
 
 function emptyHealth(): CapYtSourceHealth {
   return { ok: false, at: null, error: null };
+}
+
+// 失败后只恢复到更新的采样，防止同一份缓存被下一次成功的读取重新标为有效。
+function canResume(source: CapYtSourceHealth, at: number): boolean {
+  return source.ok || source.at === null || at > source.at;
 }
 
 function defaultCampaign(): CapYtCampaignInput {
@@ -171,7 +178,6 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     collectedAt: now(),
     assetImported: false,
     positionsStatus: assetEnabled ? 'unconfigured' : 'unavailable',
-    positionsError: null,
     campaign: defaultCampaign(),
     onchainTotalSupply: null,
     market: defaultMarket(),
@@ -184,6 +190,8 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       cap: emptyHealth(),
       pendle: emptyHealth(),
       price: emptyHealth(),
+      funding: emptyHealth(),
+      positions: emptyHealth(),
       asset: emptyHealth(),
       morpho: emptyHealth(),
     },
@@ -205,18 +213,18 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       assetEnabled,
       assetImported: collected.assetImported,
       positionsStatus: collected.positionsStatus,
-      positionsError: collected.positionsError,
+      positionsError: collected.sources.positions.error,
       campaign: collected.campaign,
       onchainTotalSupply: collected.onchainTotalSupply,
       market: collected.market,
       wallets,
       autoHedges: collected.autoHedges,
-      manualHedges,
+      manualHedges: manualHedges ?? [],
       funding: collected.funding,
       morphoMarkets: collected.morphoMarkets,
       alertsSummary: alerts.summary(),
       sources: collected.sources,
-      storage: store.status(),
+      storage: manualHedges === null ? { degraded: true, error: '读取手动对冲失败，等待本地库恢复' } : store.status(),
     });
   }
 
@@ -263,8 +271,8 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
     let walletsLoaded = false;
     let evmWallets: AssetEvmWalletsResult['wallets'] = [];
     let assetHealth: CapYtSourceHealth;
-    let positionsStatus: 'ok' | 'unconfigured' | 'unavailable' = collected.positionsStatus;
-    let positionsError: string | null = collected.positionsError;
+    let positionsStatus: LastCollectedState['positionsStatus'] = 'unavailable';
+    let positionsHealth: CapYtSourceHealth = { ok: false, at: collected.sources.positions.at, error: '自动持仓不可用' };
     let autoHedges: CapYtHedgePositionView[] = collected.autoHedges;
 
     if (options.readEvmWallets) {
@@ -289,19 +297,19 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
           error: sanitizeCapYtError(walletsRes.reason, '读取资产 EVM 地址失败'),
         };
       }
-      if (posRes.status === 'fulfilled') {
-        if (posRes.value) {
-          const hasAnyConfigured = posRes.value.exchanges.some(ex => ex.accounts.some(acc => acc.configured));
-          positionsStatus = hasAnyConfigured ? 'ok' : 'unconfigured';
-          positionsError = null;
-          autoHedges = extractCapShortHedgesFromAsset(posRes.value);
+      if (posRes.status === 'fulfilled' && posRes.value) {
+        const read = readCapHedges(posRes.value, now());
+        autoHedges = read.hedges;
+        if (read.error) {
+          positionsHealth.error = read.error;
+        } else if (read.configured && !canResume(collected.sources.positions, read.at)) {
+          positionsHealth.error = '等待新的自动持仓快照';
         } else {
-          positionsStatus = 'unavailable';
-          autoHedges = [];
+          positionsStatus = read.configured ? 'ok' : 'unconfigured';
+          positionsHealth = { ok: true, at: read.configured ? read.at : startedAt, error: null };
         }
-      } else {
-        positionsStatus = 'unavailable';
-        positionsError = sanitizeCapYtError(posRes.reason, '读取资产持仓失败');
+      } else if (posRes.status === 'rejected') {
+        positionsHealth.error = sanitizeCapYtError(posRes.reason, '读取资产持仓失败');
       }
     } else {
       assetHealth = { ok: true, at: startedAt, error: null, detail: '未启用资产模块' };
@@ -368,20 +376,29 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       ? { ok: true, at: startedAt, error: null }
       : { ok: false, at: collected.sources.pendle.at, error: sanitizeCapYtError(pendleRes.error, 'Pendle API 失败') };
 
-    const nextPriceHealth: CapYtSourceHealth = priceRes.ok && (priceRes.value.capPriceUsd !== null || priceRes.value.funding.length > 0)
-      ? {
-          ok: true,
-          at: startedAt,
-          error: priceRes.value.errors.length > 0 && priceRes.value.capPriceUsd === null ? priceRes.value.errors[0]! : null,
-          detail: priceRes.value.capPriceSource ?? undefined,
-        }
-      : {
-          ok: false,
-          at: collected.sources.price.at,
-          error: priceRes.ok
-            ? (priceRes.value.errors[0] ?? '未获取到 CAP 价格与资金费')
-            : sanitizeCapYtError(priceRes.error, 'CAP 行情读取失败'),
-        };
+    const quote = priceRes.ok ? priceRes.value : null;
+    const price = quote?.capPriceUsd ?? null;
+    const priceAt = quote?.capPriceAt === undefined
+      ? quote?.funding.find(row => row.venue === quote.capPriceSource && row.markPriceUsd === price)?.updatedAt
+      : quote.capPriceAt;
+    const readError = priceRes.ok ? null : sanitizeCapYtError(priceRes.error, 'CAP 行情读取失败');
+    const validPrice = price !== null && Number.isFinite(price) && price > 0
+      && capYtFreshAt(priceAt, readAt, Math.min(staleAfterMs, CAP_YT_PRICE_MAX_AGE_MS))
+      && canResume(collected.sources.price, priceAt);
+    const nextPriceHealth: CapYtSourceHealth = validPrice
+      ? { ok: true, at: priceAt, error: null, detail: quote?.capPriceSource ?? undefined }
+      : { ok: false, at: collected.sources.price.at, error: readError ?? (price === null ? '未获取到 CAP 价格' : '等待新的有效 CAP 价格') };
+    const nextFunding = quote?.funding ?? [];
+    let fundingAt: number | null = null;
+    for (const row of nextFunding) {
+      const at = row.fundingAt === undefined ? row.updatedAt : row.fundingAt;
+      if (Number.isFinite(row.fundingRatePeriod) && capYtFreshAt(at, readAt, CAP_YT_FUNDING_MAX_AGE_MS)) {
+        fundingAt = Math.max(fundingAt ?? 0, at);
+      }
+    }
+    const nextFundingHealth: CapYtSourceHealth = fundingAt !== null
+      ? { ok: true, at: fundingAt, error: null }
+      : { ok: false, at: collected.sources.funding.at, error: readError ?? '未获取到有效资金费率' };
 
     const nextCampaign = capRes.ok ? capRes.value : collected.campaign;
     const nextOnchainSupply = rpcRes.ok ? rpcRes.value.totalSupply : collected.onchainTotalSupply;
@@ -396,10 +413,9 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
         volume24hUsd: collected.market.volume24hUsd,
         totalTvlUsd: collected.market.totalTvlUsd,
       }),
-      capPriceUsd: priceRes.ok && priceRes.value.capPriceUsd !== null ? priceRes.value.capPriceUsd : collected.market.capPriceUsd,
-      capPriceSource: priceRes.ok && priceRes.value.capPriceUsd !== null ? priceRes.value.capPriceSource : collected.market.capPriceSource,
+      capPriceUsd: validPrice ? price : null,
+      capPriceSource: validPrice ? quote?.capPriceSource ?? null : null,
     };
-    const nextFunding = priceRes.ok && priceRes.value.funding.length > 0 ? priceRes.value.funding : collected.funding;
 
     const prevWalletMap = new Map(collected.wallets.map(w => [w.walletId, w]));
     const nextWallets: Omit<CapYtWalletInput, 'costUsd'>[] = walletsLoaded
@@ -508,7 +524,6 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       collectedAt: finishedAt,
       assetImported,
       positionsStatus,
-      positionsError,
       campaign: nextCampaign,
       onchainTotalSupply: nextOnchainSupply,
       market: nextMarket,
@@ -521,6 +536,8 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
         cap: nextCapHealth,
         pendle: nextPendleHealth,
         price: nextPriceHealth,
+        funding: nextFundingHealth,
+        positions: positionsHealth,
         asset: assetHealth,
         morpho: nextMorphoHealth,
       },

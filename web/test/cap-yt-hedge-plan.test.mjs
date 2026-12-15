@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { createCapYtFeed } from '../../src/cap-yt/feed.ts';
+import { CAP_YT_CAMPAIGN } from '../../src/cap-yt/contracts.ts';
 import {
   buildCapYtHedgeGrid,
   buildCapYtHedgePlan,
@@ -230,7 +232,13 @@ test('时间 × 价格表：已累计线性外推，比例随时间上升，绝�
 });
 
 test('capYtHedgePlanInputFromSnapshot 只取测算所需字段，全网规模换成含本组实时持仓的口径', () => {
+  const live = { ok: true, at: 1000, error: null };
   const snap = {
+    generatedAt: 1000, staleAfterMs: 180_000,
+    storage: { degraded: false },
+    assetStatus: { enabled: true, imported: true, evmWalletCount: 1, positionsStatus: 'ok' },
+    wallets: [{}],
+    sources: { cap: live, asset: live, rpc: live, price: live, positions: live },
     position: { accruedCap: 5, totalEffectiveYt: 7, totalEligibleYt: 4, expectedRemainingCap: 1 },
     campaign: {
       ytTotal: 11, cumulativeCapAllocated: 13, currentPoolCap: 15, basePoolCap: 15, expandedPoolCap: 25,
@@ -247,6 +255,153 @@ test('capYtHedgePlanInputFromSnapshot 只取测算所需字段，全网规模换
   assert.equal(capYtHedgePlanInputFromSnapshot({ ...snap, position: { ...snap.position, expectedRemainingCap: null } }).ytTotal, null, '快照判定预测不可用时不出方案');
   assert.equal(capYtHedgePlanInputFromSnapshot({ ...snap, position: { ...snap.position, totalEligibleYt: 30 } }).ytTotal, null, '口径算出非正规模时不出方案');
   assert.equal(capYtHedgePlanInputFromSnapshot({ ...snap, position: { ...snap.position, totalEligibleYt: undefined } }).ytTotal, null, '资格量缺失时不出方案');
+});
+
+function planFixture(t) {
+  const state = {
+    now: CAP_YT_CAMPAIGN.startMs + 86_400_000,
+    wallet: 'ready', positions: 'live', price: 'live', priceAge: 0, positionsAge: 0, qty: 50_000,
+  };
+  const iso = () => new Date(state.now).toISOString();
+  const address = '0x' + 'ab'.repeat(20);
+  const feed = createCapYtFeed({
+    now: () => state.now,
+    readEvmWallets: async () => {
+      if (state.wallet === 'error') throw new Error('wallet unavailable');
+      return {
+        imported: state.wallet !== 'missing',
+        wallets: state.wallet === 'ready' ? [{ id: 'wallet', name: '测试', label: 'abab', address, unreadable: false }] : [],
+      };
+    },
+    readAssetPositions: async () => {
+      if (state.positions === 'failed') throw new Error('positions unavailable');
+      return {
+        schemaVersion: 1, generatedAt: iso(),
+        exchanges: state.positions === 'unconfigured' ? [] : [{
+          id: 'okx', accounts: [{ configured: true, id: 'account', name: '测试', scopes: [
+            { id: 'OPTION', status: 'unsupported', positions: [] },
+            {
+              id: 'SWAP', label: '永续', status: state.positions, error: null,
+              fetchedAt: new Date(state.now - state.positionsAge).toISOString(),
+              positions: [{
+                id: 'pos', symbol: 'CAP-USDT-SWAP', side: 'short', quantity: '20000', quantityUnit: 'CAP',
+                sourceUpdatedAt: new Date(state.now - 86_400_000).toISOString(),
+              }],
+            },
+          ] }],
+        }],
+      };
+    },
+    clients: {
+      async fetchOnchainYt(addresses) {
+        return { endpointLabel: 'mock', totalSupply: 20_000_000, blockTimestamp: state.now, balances: new Map(addresses.map(a => [a, state.qty])) };
+      },
+      async fetchCapCampaign() {
+        return { ...CAP_YT_CAMPAIGN, asOf: iso(), capTotal: 15_000_000, ytTotal: 16_000_000, cumulativeCapAllocated: 100_000 };
+      },
+      async fetchCapAccount() {
+        return { asOf: iso(), ytBalance: state.qty, ytTotal: 16_000_000, cumulativeCapAllocated: state.qty / 10 };
+      },
+      async fetchPendleMarket() { return { ytPriceUsd: 0.04, ptPriceUsd: 0.96 }; },
+      async fetchCapPriceAndFunding() {
+        if (state.price === 'failed') throw new Error('price unavailable');
+        const value = state.price === 'rateOnly' ? null : 0.1;
+        return {
+          capPriceUsd: value, capPriceSource: 'Gate', capPriceAt: value === null ? null : state.now - state.priceAge,
+          funding: [{
+            venue: 'Gate', updatedAt: state.now - state.priceAge, markPriceUsd: value,
+            fundingRatePeriod: state.price === 'priceOnly' ? null : 0, fundingAt: state.now - 100,
+          }],
+          errors: [],
+        };
+      },
+    },
+  });
+  t.after(() => feed.close());
+  const plan = (snap, at = snap.generatedAt) => buildCapYtHedgePlan(capYtHedgePlanInputFromSnapshot(snap, at), K10);
+  const poll = async changes => {
+    state.now += 1_000;
+    Object.assign(state, changes);
+    return feed.pollOnce();
+  };
+  return { state, feed, poll, plan };
+}
+
+test('价格与资金费分别计时，价格失效时无建议，只有有效新价能恢复', async t => {
+  const { state, poll, plan } = planFixture(t);
+  const first = await poll({ priceAge: 40_000 });
+  assert.ok(plan(first));
+  assert.equal(first.sources.price.at, state.now - 40_000);
+  assert.equal(first.sources.funding.at, state.now - 100);
+  const down = await poll({ price: 'failed' });
+  assert.equal(down.sources.price.ok, false);
+  assert.equal(down.sources.funding.ok, false);
+  assert.equal(plan(down), null);
+  const rates = await poll({ price: 'rateOnly' });
+  assert.equal(rates.sources.funding.ok, true, '零费率有效');
+  assert.equal(rates.sources.price.at, first.sources.price.at);
+  assert.equal(rates.sources.price.ok, false);
+  assert.equal(plan(rates), null);
+  for (const priceAge of [-1, 180_001]) {
+    const bad = await poll({ price: 'live', priceAge });
+    assert.equal(bad.sources.price.ok, false);
+    assert.equal(plan(bad), null);
+  }
+  const replay = await poll({ price: 'priceOnly', priceAge: state.now + 1000 - first.sources.price.at });
+  assert.equal(plan(replay), null, '读回失败前的同一报价不能恢复');
+  const back = await poll({ price: 'priceOnly', priceAge: 0 });
+  assert.equal(back.sources.funding.ok, false);
+  assert.equal(back.sources.funding.at, rates.sources.funding.at + 2_000);
+  assert.ok(plan(back));
+  state.now += 180_000;
+  const nearExpiry = await poll({ priceAge: 179_999 });
+  assert.ok(plan(nearExpiry));
+  assert.equal(plan(nearExpiry, state.now + 2), null, '页面等待轮询时价格也会到期');
+  assert.equal(plan({ ...back, sources: { ...back.sources, price: { ...back.sources.price, ok: false } } }), null, '非空旧价不可重用');
+});
+
+test('自动持仓按各永续范围的实际读取时间过期，失败、旧缓存与手工写入不续期', async t => {
+  const { state, feed, poll, plan } = planFixture(t);
+  feed.saveManualHedge({ venue: '外部', qty: 1000, entryPriceUsd: null, note: '' });
+  const live = await poll({ positionsAge: 89_000 });
+  assert.equal(plan(live).currentHedgeCap, 21_000);
+  assert.equal(plan({ ...live, storage: { degraded: true } }), null, '本地手动对冲不可读时不能假定为零');
+  assert.equal(plan(live, state.now + 1000), null);
+  state.now += 1000;
+  assert.equal(plan(feed.view()), null);
+  const failed = await poll({ positions: 'failed' });
+  assert.equal(failed.hedge.autoShortCap, 20_000);
+  assert.equal(plan(failed), null);
+  assert.equal(plan(feed.saveManualHedge({ venue: '手动', qty: 500, entryPriceUsd: null, note: '' })), null);
+  for (const positions of ['stale', 'error', 'loading']) assert.equal(plan(await poll({ positions, positionsAge: 0 })), null);
+  for (const positionsAge of [-1, 90_000]) assert.equal(plan(await poll({ positions: 'live', positionsAge })), null);
+  assert.equal(plan(await poll({ positionsAge: 0 })).currentHedgeCap, 21_500);
+  await poll({ positions: 'failed' });
+  assert.equal(plan(await poll({ positions: 'live', positionsAge: 2000 })), null, '旧持仓缓存需要新采样才能恢复');
+  assert.equal(plan(await poll({ positions: 'unconfigured' })).currentHedgeCap, 1500, '确认未配置交易所时仅计手动');
+});
+
+test('未导入和未配置钱包无调整建议，新增、读取失败、恢复、删除与确认零余额分别处理', async t => {
+  const { feed, poll, plan } = planFixture(t);
+  feed.saveManualHedge({ venue: '外部', qty: 1000, entryPriceUsd: null, note: '' });
+  for (const positions of ['live', 'unconfigured']) {
+    for (const wallet of ['missing', 'empty']) {
+      const snap = await poll({ wallet, positions });
+      assert.equal(snap.position.expectedRemainingCap, null);
+      assert.equal(snap.hedge.totalHedgedCap, positions === 'live' ? 21_000 : 1000);
+      assert.equal(plan(snap), null);
+    }
+    const ready = await poll({ wallet: 'ready', qty: 50_000 });
+    assert.ok(plan(ready));
+    assert.equal(plan({ ...ready, wallets: [], assetStatus: { ...ready.assetStatus, evmWalletCount: 0 } }), null);
+    const failed = await poll({ wallet: 'error' });
+    assert.equal(failed.wallets.length, 1);
+    assert.equal(plan(failed), null);
+    const zero = await poll({ wallet: 'ready', qty: 0 });
+    assert.equal(zero.position.expectedRemainingCap, 0);
+    assert.equal(plan(zero).adjustCap, -zero.hedge.totalHedgedCap);
+    assert.equal(plan(await poll({ wallet: 'empty' })), null);
+  }
 });
 
 test('边界：无持仓、规模小于本组、池已扩容但规模回落、非整数倍数叠加保证金限制', () => {

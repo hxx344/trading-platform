@@ -4,7 +4,7 @@
 // - 零内联 style=、零 <script>，遵循页面严格 CSP。
 import { RefreshCw } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { CapYtHistoryRange, CapYtHistoryView, CapYtRefreshResult, CapYtSnapshotView, CapYtSourceHealth } from '../../src/cap-yt/model.ts';
+import { capYtSourcesAt, capYtVenueAt, type CapYtHistoryRange, type CapYtHistoryView, type CapYtRefreshResult, type CapYtSnapshotView, type CapYtSourceHealth } from '../../src/cap-yt/model.ts';
 import { api, ApiError } from './api.ts';
 import {
   buildCapYtPlotData,
@@ -111,7 +111,7 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
   const [deletingHedgeId, setDeletingHedgeId] = useState<string | null>(null);
   const [hedgeError, setHedgeError] = useState<string | null>(null);
 
-  const now = useCoarseNow(10_000);
+  const now = useCoarseNow(1_000);
 
   const snapRes = useLiveResource<CapYtSnapshotView>(CAP_YT_SNAPSHOT_PATH, {
     intervalMs: CAP_YT_POLL_MS,
@@ -271,7 +271,15 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
     </section>;
   }
 
-  const { campaign, market, position, hedge, wallets, scenarios, funding, sources, assetStatus, storage } = data;
+  const { campaign, position, hedge, wallets, scenarios, assetStatus, storage } = data;
+  // 用服务器时钟加浏览器经过时间复核有效期，避免本机时钟偏差。
+  const sourceNow = data.generatedAt + Math.max(0, now - receivedAt);
+  const sources = capYtSourcesAt(data.sources, sourceNow, data.staleAfterMs);
+  const market = sources.price.ok ? data.market : { ...data.market, capPriceUsd: null, capPriceSource: null };
+  const funding = data.funding.map(row => capYtVenueAt(row, sourceNow, data.staleAfterMs));
+  const autoOk = sources.positions.ok && assetStatus.positionsStatus !== 'unavailable';
+  const positionsOk = autoOk && !storage.degraded;
+  const manualLabel = storage.degraded ? '手动记录不可用' : `手动登记 ${fmtCapQty(hedge.manualShortCap, 0)} CAP`;
   const morpho = data.morpho ?? { marketCount: 0, activeMarketCount: 0, totalSupplyUsd: null, totalBorrowUsd: null, markets: [] };
   const alertsSummary = data.alertsSummary;
   const morphoHealth: CapYtSourceHealth = sources.morpho ?? { ok: false, at: null, error: null };
@@ -318,16 +326,19 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
         资产 EVM：{assetStatus.imported ? `${assetStatus.evmWalletCount} 个地址` : assetStatus.enabled ? '未导入' : '未启用'}
       </span>
       <span className={`capyt-pill ${pillTone(sources.rpc)}`} title={sources.rpc.error ?? undefined}>
-        ETH RPC：{sources.rpc.ok ? `${sources.rpc.detail ?? '正常'} · ${fmtAge(sources.rpc.at, now)}` : sources.rpc.error ?? '等待采样'}
+        ETH RPC：{sources.rpc.ok ? `${sources.rpc.detail ?? '正常'} · ${fmtAge(sources.rpc.at, sourceNow)}` : sources.rpc.error ?? '等待采样'}
       </span>
       <span className={`capyt-pill ${pillTone(sources.cap)}`} title={sources.cap.error ?? undefined}>
-        Cap API：{sources.cap.ok ? `正常 · ${fmtAge(sources.cap.at, now)}` : sources.cap.error ?? '等待采样'}
+        Cap API：{sources.cap.ok ? `正常 · ${fmtAge(sources.cap.at, sourceNow)}` : sources.cap.error ?? '等待采样'}
       </span>
       <span className={`capyt-pill ${pillTone(sources.pendle)}`} title={sources.pendle.error ?? undefined}>
-        Pendle：{sources.pendle.ok ? `正常 · ${fmtAge(sources.pendle.at, now)}` : sources.pendle.error ?? '等待采样'}
+        Pendle：{sources.pendle.ok ? `正常 · ${fmtAge(sources.pendle.at, sourceNow)}` : sources.pendle.error ?? '等待采样'}
       </span>
       <span className={`capyt-pill ${pillTone(sources.price)}`} title={sources.price.error ?? undefined}>
-        CAP 行情：{sources.price.ok ? `${market.capPriceSource ?? '正常'} ${fmtPriceUsd(market.capPriceUsd)}` : sources.price.error ?? '等待采样'}
+        CAP 价格：{sources.price.ok ? `${market.capPriceSource ?? ''} ${fmtPriceUsd(market.capPriceUsd)}` : sources.price.error ?? '等待采样'}
+      </span>
+      <span className={`capyt-pill ${pillTone(sources.funding)}`}>
+        资金费率：{sources.funding.ok ? fmtAge(sources.funding.at, sourceNow) : sources.funding.error ?? '等待采样'}
       </span>
       <span className={`capyt-pill ${pillTone(morphoHealth)}`} title={morphoHealth.error ?? undefined}>
         Morpho：{morphoHealth.ok ? (morphoHealth.detail ?? `${morpho.marketCount} 池`) : morphoHealth.error ?? '等待采样'}
@@ -392,10 +403,12 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
 
       <article className="panel capyt-kpi">
         <span className="capyt-kpi-label">已对冲 CAP 永续空单</span>
-        <strong className="capyt-kpi-val num">{fmtCapQty(hedge.totalHedgedCap, 0)} CAP</strong>
+        <strong className="capyt-kpi-val num">{positionsOk ? `${fmtCapQty(hedge.totalHedgedCap, 0)} CAP` : '等待持仓'}</strong>
         <div className="capyt-kpi-sub">
-          <span>覆盖已累计 {fmtPct(hedge.coverageAccruedPct, 1)} · 覆盖预期总奖 {fmtPct(hedge.coverageExpectedPct, 1)}</span>
-          <span>净未对冲 {fmtCapQty(hedge.netUnhedgedCap, 0)} CAP · 均价 {fmtPriceUsd(hedge.weightedEntryPriceUsd)}</span>
+          {positionsOk ? <>
+            <span>覆盖已累计 {fmtPct(hedge.coverageAccruedPct, 1)} · 覆盖预期总奖 {fmtPct(hedge.coverageExpectedPct, 1)}</span>
+            <span>净未对冲 {fmtCapQty(hedge.netUnhedgedCap, 0)} CAP · 均价 {fmtPriceUsd(hedge.weightedEntryPriceUsd)}</span>
+          </> : <span>{manualLabel}{!autoOk ? '，自动持仓待核实' : ''}</span>}
         </div>
       </article>
     </div>
@@ -662,8 +675,8 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
                   <td className={`num ${signClass(s.netPnlUsd)}`}>
                     {fmtSignedUsd(s.netPnlUsd)} ({fmtSignedPct(s.roiPct, 1)})
                   </td>
-                  <td className={`num ${signClass(s.hedgedNetPnlUsd)}`}>
-                    {fmtSignedUsd(s.hedgedNetPnlUsd)}
+                  <td className={`num ${signClass(positionsOk ? s.hedgedNetPnlUsd : null)}`}>
+                    {fmtSignedUsd(positionsOk ? s.hedgedNetPnlUsd : null)}
                   </td>
                   <td className="num">{fmtPriceUsd(s.breakevenCapPriceUsd, 5)}</td>
                 </tr>
@@ -674,21 +687,21 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
       </div>
     </section>
 
-    <CapYtHedgePlanPanel snapshot={data} />
+    <CapYtHedgePlanPanel snapshot={data} now={sourceNow} ready={snapRes.status === 'ready'} />
 
     <div className="capyt-two-col">
       <section className="panel capyt-panel" aria-label="CAP 空单对冲明细">
         <div className="section-head">
           <h2>已对冲部分（资产自动 + 手动登记）</h2>
           <span className="capyt-meta">
-            自动 {fmtCapQty(hedge.autoShortCap, 0)} · 手动 {fmtCapQty(hedge.manualShortCap, 0)} CAP
+            {autoOk ? `自动 ${fmtCapQty(hedge.autoShortCap, 0)}` : '自动持仓待核实'} · {manualLabel}
           </span>
         </div>
-        {assetStatus.positionsError ? <p className="panel-note err">资产持仓读取提示：{assetStatus.positionsError}</p> : null}
+        {!autoOk ? <p className="panel-note err">{sources.positions.error ?? '等待自动持仓'}，自动明细仅供参考</p> : null}
         {hedgeError ? <p className="panel-note err">{hedgeError}</p> : null}
         <div className="capyt-table-wrap">
           {hedge.positions.length === 0 ? (
-            <TableEmpty>暂未检测到 CAP 永续空单；已连接交易所的 CAP 空单会自动同步，也可在下方手动登记外部空单。</TableEmpty>
+            <TableEmpty>{positionsOk ? '暂未检测到 CAP 永续空单，可在下方手动登记外部空单。' : '等待完整的对冲记录'}</TableEmpty>
           ) : (
             <table className="data">
               <thead>

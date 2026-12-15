@@ -284,7 +284,7 @@ test('Cap YT 已累计 $CAP 按整点快照时持有 YT 外推到当前，与官
   assert.equal(projected.position.expectedRemainingCap, projected.scenarios[0]!.expectedRemainingCap);
   for (const at of [CAP_YT_CAMPAIGN.maturityMs, after]) {
     const ended = buildCapYtSnapshot({ ...expanding, now: at, sources: {
-      ...input.sources, rpc: { ok: true, at, error: null }, cap: { ok: true, at, error: null },
+      ...input.sources, rpc: { ok: true, at, error: null }, cap: { ok: true, at, error: null }, asset: { ok: true, at, error: null },
     } });
     assert.equal(ended.campaign.cumulativeCapAllocated, 15_000_000);
     assert.equal(ended.campaign.dailyEmissionCap, 0);
@@ -488,7 +488,7 @@ test('createCapYtStore 持久化、30 条上限、5 分钟分桶与损坏路径�
       const updated = store.saveManualHedge({ id: ids[0], venue: 'Lighter', qty: 250, entryPriceUsd: 0.05, note: 'edited' }, 60_000);
       assert.equal(updated.qty, 250);
       assert.equal(store.deleteManualHedge(ids[0]!), true);
-      assert.equal(store.listManualHedges().length, CAP_YT_MAX_MANUAL_HEDGES - 1);
+      assert.equal(store.listManualHedges()?.length, CAP_YT_MAX_MANUAL_HEDGES - 1);
 
       // 同一 5 分钟桶覆盖写入
       const base = Math.floor(Date.now() / 300_000) * 300_000;
@@ -503,6 +503,7 @@ test('createCapYtStore 持久化、30 条上限、5 分钟分桶与损坏路径�
 
     // 传入不存在的嵌套目录模拟 SQLite 打开失败 -> 降级只读但不崩溃
     const degraded = createCapYtStore({ dir: join(dir, 'nonexistent', 'nested', 'missing') });
+    assert.equal(degraded.listManualHedges(), null);
     try {
       assert.equal(degraded.status().degraded, true);
       assert.throws(() => degraded.saveCostBasis(W1_ID, 100, 1_000));
@@ -547,7 +548,7 @@ test('createCapYtFeed：L089 并发写不被在途轮询覆盖、10 秒刷新冷
         return { ytPriceUsd: 0.044, ptPriceUsd: 0.956, syPriceUsd: 1, impliedApy: 0.125, underlyingApy: 0.07, liquidityUsd: 3_000_000, volume24hUsd: 400_000, totalTvlUsd: 16_000_000 };
       },
       async fetchCapPriceAndFunding() {
-        return { capPriceUsd: 0.04, capPriceSource: 'Gate', funding: [], errors: [] };
+        return { capPriceUsd: 0.04, capPriceSource: 'Gate', capPriceAt: clock, funding: [], errors: [] };
       },
     };
 
@@ -643,7 +644,7 @@ test('openCapYt.capRewards：给资产账本的累计 $CAP 仅在最近一次 Ca
       },
       async fetchCapTimeseries() { return []; },
       async fetchPendleMarket() { return { ytPriceUsd: 0.044, ptPriceUsd: 0.956, syPriceUsd: 1, impliedApy: 0.125, underlyingApy: 0.07, liquidityUsd: 3_000_000, volume24hUsd: 400_000, totalTvlUsd: 16_000_000 }; },
-      async fetchCapPriceAndFunding() { return { capPriceUsd: 0.04, capPriceSource: 'Gate', funding: [], errors: [] }; },
+      async fetchCapPriceAndFunding() { return { capPriceUsd: 0.04, capPriceSource: 'Gate', capPriceAt: clock, funding: [], errors: [] }; },
     };
     const manager = openCapYt(dir, {
       clients, now: () => clock, refreshCooldownMs: 0,
@@ -707,7 +708,7 @@ test('capYtHttp 安全边界：只读令牌全路由拒绝 403，会话读写校
         async fetchCapAccount() { return { asOf: new Date(now).toISOString(), ytBalance: 100_000, ytTotal: 15_000_000, allocatedShare: 100_000 / 15_000_000, cumulativeCapAllocated: 12_000 }; },
         async fetchCapTimeseries() { return []; },
         async fetchPendleMarket() { return { ytPriceUsd: 0.044, ptPriceUsd: 0.956, syPriceUsd: 1, impliedApy: 0.12, underlyingApy: 0.07, liquidityUsd: 2_000_000, volume24hUsd: 200_000, totalTvlUsd: 15_000_000 }; },
-        async fetchCapPriceAndFunding() { return { capPriceUsd: 0.04, capPriceSource: 'Gate', funding: [], errors: [] }; },
+        async fetchCapPriceAndFunding() { return { capPriceUsd: 0.04, capPriceSource: 'Gate', capPriceAt: now, funding: [], errors: [] }; },
       },
       readEvmWallets: async () => ({
         imported: true,
@@ -876,7 +877,7 @@ test('P1-3 / P2-5：单客户端中止不毒化共享轮询、并发 history 失
           return { ytPriceUsd: 0.044, ptPriceUsd: 0.956, syPriceUsd: 1, impliedApy: 0.125, underlyingApy: 0.07, liquidityUsd: 3_000_000, volume24hUsd: 400_000, totalTvlUsd: 16_000_000 };
         },
         async fetchCapPriceAndFunding() {
-          return { capPriceUsd: 0.04, capPriceSource: 'Gate', funding: [], errors: [] };
+          return { capPriceUsd: 0.04, capPriceSource: 'Gate', capPriceAt: clock, funding: [], errors: [] };
         },
       },
       readEvmWallets: async () => {
@@ -981,4 +982,45 @@ test('P1-4：平台永续行情陈旧/缺费率周期/股票类时回退公开�
   assert.equal(hl.intervalHours, null);
   assert.equal(hl.fundingAnnualizedPct, null);
   assert.ok(fetchedUrls.some(u => u.includes('gateio.ws')));
+});
+
+test('CAP 价格和资金费按各自字段时间回退，行情接收与另一字段更新不能续期', async () => {
+  const now = CAP_YT_CAMPAIGN.startMs;
+  let gate: Record<string, string> = {};
+  let llamaAt = now / 1000 - 600;
+  const clients = createCapYtClients({
+    now: () => now,
+    fetchImpl: (async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('tickers')) return Response.json([gate]);
+      if (url.includes('llama.fi')) return Response.json({ coins: {
+        'ethereum:0x99991c6aabba5a096f24f250b73580f5179b9999': { price: 0.25, timestamp: llamaAt },
+      } });
+      return Response.json({});
+    }) as typeof fetch,
+  });
+  const quote = {
+    exchange: 'gate', base: 'CAP', symbol: 'CAP_USDT', mark: 0.11, bid: null, ask: null, last: null,
+    fundingAt: now - 2000, fundingRate: 0, fundingIntervalHours: 4, receivedAt: now,
+  };
+  for (const markAt of [undefined, null, now - 180_001, now + 1]) {
+    const partial = await clients.fetchCapPriceAndFunding([{ ...quote, markAt }]);
+    assert.equal(partial.capPriceUsd, null);
+    assert.equal(partial.capPriceAt, null);
+    assert.equal(partial.funding[0]?.fundingAt, now - 2000);
+  }
+  gate = { mark_price: '0.12' };
+  const publicPrice = await clients.fetchCapPriceAndFunding([quote]);
+  assert.equal(publicPrice.capPriceUsd, 0.12);
+  assert.equal(publicPrice.capPriceAt, now);
+  assert.equal(publicPrice.funding[0]?.fundingAt, now - 2000);
+  gate = { funding_rate: '0.0001' };
+  const publicRate = await clients.fetchCapPriceAndFunding([{ ...quote, markAt: now - 30_000, fundingAt: now + 1 }]);
+  assert.equal(publicRate.capPriceUsd, 0.11);
+  assert.equal(publicRate.capPriceAt, now - 30_000);
+  assert.equal(publicRate.funding[0]?.fundingAt, now);
+  llamaAt = now / 1000 - 20;
+  const llama = await clients.fetchCapPriceAndFunding([]);
+  assert.equal(llama.capPriceUsd, 0.25);
+  assert.equal(llama.capPriceAt, now - 20_000);
 });

@@ -1,6 +1,6 @@
 // Cap YT「建议对冲」的纯计算：容错倍数约束下的 CAP 空单量、扛住暴涨所需保证金与压力表（无 DOM 依赖，供单元测试直引）。
 // 口径与假设见 docs/cap-yt.md《建议对冲》。只做测算展示，不下单。
-import type { CapYtSnapshotView } from '../../src/cap-yt/model.ts';
+import { capYtSourcesAt, type CapYtSnapshotView } from '../../src/cap-yt/model.ts';
 
 /** CAP 上涨时全网合格 YT 对币价的弹性：2026-12-08 至 12-11 CAP +53%、全网 YT 三天 +74%，按 1 取整。 */
 export const CAP_YT_TVL_ELASTICITY_UP = 1;
@@ -33,7 +33,7 @@ export interface CapYtHedgePlanInput {
   expansionThresholdYt: number;
   daysLeft: number;
   capPriceUsd: number | null;
-  hedgedCap: number;
+  hedgedCap: number | null;
 }
 
 export interface CapYtHedgePlanParams {
@@ -85,12 +85,15 @@ export interface CapYtHedgePlan {
   stress: CapYtHedgeStressRow[];
 }
 
-export function capYtHedgePlanInputFromSnapshot(snap: CapYtSnapshotView): CapYtHedgePlanInput {
+export function capYtHedgePlanInputFromSnapshot(snap: CapYtSnapshotView, now = snap.generatedAt): CapYtHedgePlanInput {
   // 分子用本组链上实时 YT，分母同口径：官方整点全网量减去本组整点资格、加上本组实时持仓（与快照的当前规模预测一致），
   // 否则刚买入尚未进快照的 YT 只进分子，会高估未来奖励。
   // 快照自己判定当前规模预测不可用（余额过期、资格不一致等，expectedRemainingCap 为 null）时不出方案，不退回官方口径混算。
   const official = snap.campaign.ytTotal;
-  const adjusted = official === null || snap.position.expectedRemainingCap === null
+  const sources = capYtSourcesAt(snap.sources, now, snap.staleAfterMs);
+  const walletsReady = snap.assetStatus.enabled && snap.assetStatus.imported && snap.wallets.length > 0
+    && snap.assetStatus.evmWalletCount === snap.wallets.length && sources.asset.ok && sources.cap.ok && sources.rpc.ok;
+  const adjusted = !walletsReady || official === null || !finiteNonNeg(snap.position.expectedRemainingCap)
     ? null
     : official - snap.position.totalEligibleYt + snap.position.totalEffectiveYt;
   return {
@@ -103,8 +106,10 @@ export function capYtHedgePlanInputFromSnapshot(snap: CapYtSnapshotView): CapYtH
     expandedPoolCap: snap.campaign.expandedPoolCap,
     expansionThresholdYt: snap.campaign.expansionThresholdYt,
     daysLeft: snap.campaign.daysLeft,
-    capPriceUsd: snap.market.capPriceUsd,
-    hedgedCap: snap.hedge.totalHedgedCap,
+    capPriceUsd: sources.price.ok ? snap.market.capPriceUsd : null,
+    hedgedCap: !snap.storage.degraded && sources.positions.ok && !snap.assetStatus.positionsError
+      && (snap.assetStatus.positionsStatus === 'ok' || snap.assetStatus.positionsStatus === 'unconfigured')
+      ? snap.hedge.totalHedgedCap : null,
   };
 }
 

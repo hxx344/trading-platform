@@ -29,7 +29,7 @@ export interface CapYtStore extends CapYtAlertPersistence {
   status(): { degraded: boolean; error: string | null };
   listCostBasis(): ReadonlyMap<string, number>;
   saveCostBasis(walletId: string, costUsd: number | null, now: number): void;
-  listManualHedges(): CapYtManualHedgeRecord[];
+  listManualHedges(): CapYtManualHedgeRecord[] | null;
   saveManualHedge(input: { id?: string; venue: string; qty: number; entryPriceUsd: number | null; note: string }, now: number): CapYtManualHedgeRecord;
   deleteManualHedge(id: string): boolean;
   recordSample(point: CapYtHistoryPoint): void;
@@ -145,7 +145,7 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
       lastError = null;
     },
     listManualHedges() {
-      if (!db || degraded || closed) return [];
+      if (!db || degraded || closed) return null;
       try {
         const rows = db.prepare(
           'SELECT id, venue, qty, entry_price_usd, note, updated_at FROM cap_yt_manual_hedges ORDER BY updated_at DESC, id ASC',
@@ -162,7 +162,7 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
           }));
       } catch (error) {
         lastError = sanitizeCapYtError(error, '读取手动对冲失败');
-        return [];
+        return null;
       }
     },
     saveManualHedge(input, now) {
@@ -376,10 +376,10 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
       }
       return out;
     },
-    upsertAlertState(state: CapYtAlertRuleState): void {
-      if (!db || degraded || closed) return;
+    upsertAlertState(state: CapYtAlertRuleState): boolean {
+      if (!db || degraded || closed) return false;
       try {
-        db.prepare(
+        const res = db.prepare(
           `INSERT INTO cap_yt_alert_state (rule_key, armed, last_triggered_at, last_value, meta, updated_at)
            VALUES (?, ?, ?, ?, ?, ?)
            ON CONFLICT(rule_key) DO UPDATE SET
@@ -396,8 +396,10 @@ export function createCapYtStore(options: { dir?: string; log?: (line: string) =
           state.meta,
           state.updatedAt,
         );
+        return Number(res.changes) === 1;
       } catch (error) {
         lastError = sanitizeCapYtError(error, '更新告警状态失败');
+        return false;
       }
     },
     appendAlertHistory(entry: Omit<CapYtAlertHistoryRow, 'id'>, keepLimit: number): CapYtAlertHistoryRow | null {

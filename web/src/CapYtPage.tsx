@@ -813,42 +813,65 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
       <section className="panel capyt-panel" aria-label="多所 CAP 永续资金费率">
         <div className="section-head">
           <h2>多所 CAP 永续资金费率</h2>
-          <span className="capyt-meta">正费率 = 空头收取资金费 · 负费率 = 空头支付</span>
+          <span className="capyt-meta">正费率 = 空头收取资金费 · 负费率 = 空头支付 · 未平仓量按单边 USD</span>
         </div>
         <div className="capyt-table-wrap">
           {funding.length === 0 ? (
             <TableEmpty>暂未获取到 CAP 永续资金费率</TableEmpty>
-          ) : (
-            <table className="data">
-              <thead>
-                <tr>
-                  <th>交易所</th>
-                  <th className="num">标记价</th>
-                  <th className="num">当期费率</th>
-                  <th className="num">年化费率</th>
-                  <th className="num">未平仓量</th>
-                </tr>
-              </thead>
-              <tbody>
-                {funding.map(item => (
-                  <tr key={`${item.venue}-${item.symbol}`}>
-                    <td>
-                      <strong>{item.venue}</strong>
-                      <span className="capyt-tag muted">{item.intervalHours !== null ? `${item.intervalHours}h` : '—'}</span>
-                    </td>
-                    <td className="num">{fmtPriceUsd(item.markPriceUsd, 5)}</td>
-                    <td className="num">
-                      {item.fundingRatePeriod !== null ? `${(item.fundingRatePeriod * 100).toFixed(4)}%` : '—'}
-                    </td>
-                    <td className={`num ${signClass(item.fundingAnnualizedPct)}`}>
-                      {fmtSignedPct(item.fundingAnnualizedPct, 2)}
-                    </td>
-                    <td className="num">{fmtCompactUsd(item.openInterestUsd)}</td>
+          ) : (() => {
+            const oiRows = funding.filter(
+              (item): item is typeof item & { openInterestUsd: number } =>
+                typeof item.openInterestUsd === 'number' && Number.isFinite(item.openInterestUsd) && item.openInterestUsd >= 0,
+            );
+            const totalOpenInterestUsd = oiRows.length > 0
+              ? oiRows.reduce((sum, item) => sum + item.openInterestUsd, 0)
+              : null;
+            return (
+              <table className="data">
+                <thead>
+                  <tr>
+                    <th>交易所</th>
+                    <th className="num">标记价</th>
+                    <th className="num">当期费率</th>
+                    <th className="num">年化费率</th>
+                    <th className="num">未平仓量</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
+                </thead>
+                <tbody>
+                  {funding.map(item => (
+                    <tr key={`${item.venue}-${item.symbol}`}>
+                      <td>
+                        <strong>{item.venue}</strong>
+                        <span className="capyt-tag muted">{item.intervalHours !== null ? `${item.intervalHours}h` : '—'}</span>
+                      </td>
+                      <td className="num">{fmtPriceUsd(item.markPriceUsd, 5)}</td>
+                      <td className="num">
+                        {item.fundingRatePeriod !== null ? `${(item.fundingRatePeriod * 100).toFixed(4)}%` : '—'}
+                      </td>
+                      <td className={`num ${signClass(item.fundingAnnualizedPct)}`}>
+                        {fmtSignedPct(item.fundingAnnualizedPct, 2)}
+                      </td>
+                      <td className="num">{fmtCompactUsd(item.openInterestUsd)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+                {totalOpenInterestUsd !== null ? (
+                  <tfoot>
+                    <tr>
+                      <td>
+                        <strong>合计</strong>
+                        <span className="capyt-tag muted">{oiRows.length}/{funding.length} 所</span>
+                      </td>
+                      <td className="num">—</td>
+                      <td className="num">—</td>
+                      <td className="num">—</td>
+                      <td className="num">{fmtCompactUsd(totalOpenInterestUsd)}</td>
+                    </tr>
+                  </tfoot>
+                ) : null}
+              </table>
+            );
+          })()}
         </div>
       </section>
     </div>

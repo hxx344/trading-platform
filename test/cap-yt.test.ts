@@ -982,3 +982,263 @@ test('P1-4：平台永续行情陈旧/缺费率周期/股票类时回退公开�
   assert.equal(hl.fundingAnnualizedPct, null);
   assert.ok(fetchedUrls.some(u => u.includes('gateio.ws')));
 });
+
+test('多所平台行情齐全时并发补拉 8 家单边未平仓量、缓存 Gate 合约规格且不覆盖平台价格费率', async () => {
+  let clock = Date.UTC(2026, 11, 16, 2, 0, 0);
+  const fetchedUrls: string[] = [];
+  const clients = createCapYtClients({
+    now: () => clock,
+    fetchImpl: (async (input: string | URL) => {
+      const url = String(input);
+      fetchedUrls.push(url);
+      if (url.includes('llama.fi')) return new Response(JSON.stringify({ coins: {} }), { status: 200 });
+      if (url.includes('fapi.binance.com/fapi/v1/openInterest')) {
+        return new Response(JSON.stringify({ symbol: 'CAPUSDT', openInterest: '280000000' }), { status: 200 });
+      }
+      if (url.includes('api.bybit.com/v5/market/tickers')) {
+        return new Response(JSON.stringify({
+          retCode: 0,
+          result: {
+            list: [{
+              symbol: 'CAPUSDT',
+              markPrice: '0.12691',
+              openInterest: '87068020',
+              openInterestValue: '11249188.18',
+              singleOpenInterest: '43534010',
+              singleOpenInterestValue: '5624594.09',
+            }],
+          },
+        }), { status: 200 });
+      }
+      if (url.includes('okx.com/api/v5/public/open-interest')) {
+        return new Response(JSON.stringify({
+          code: '0',
+          data: [{ instId: 'CAP-USDT-SWAP', oiCcy: '47736200', oiUsd: '6176586.92' }],
+        }), { status: 200 });
+      }
+      if (url.includes('api.bitget.com/api/v2/mix/market/open-interest')) {
+        return new Response(JSON.stringify({
+          code: '00000',
+          data: { openInterestList: [{ symbol: 'CAPUSDT', size: '22000000' }] },
+        }), { status: 200 });
+      }
+      if (url.includes('fapi.asterdex.com/fapi/v1/openInterest')) {
+        return new Response(JSON.stringify({ symbol: 'CAPUSDT', openInterest: '870000' }), { status: 200 });
+      }
+      if (url.includes('gateio.ws') && url.includes('tickers')) {
+        return new Response(JSON.stringify([{ contract: 'CAP_USDT', mark_price: '0.12000', total_size: '200000' }]), { status: 200 });
+      }
+      if (url.includes('gateio.ws') && url.includes('contracts')) {
+        return new Response(JSON.stringify({ funding_interval: 14400, quanto_multiplier: '10' }), { status: 200 });
+      }
+      if (url.includes('zklighter') && url.includes('orderBookDetails')) {
+        return new Response(JSON.stringify({
+          order_book_details: [
+            { symbol: 'CAP', market_type: 'spot', last_trade_price: '0.12659', open_interest: '999999999' },
+            { symbol: 'CAP', market_type: 'perp', last_trade_price: '0.12659', open_interest: '5000000' },
+          ],
+        }), { status: 200 });
+      }
+      if (url.includes('variational.io')) {
+        return new Response(JSON.stringify({
+          listings: [{
+            ticker: 'CAP',
+            mark_price: '0.12748',
+            funding_rate: '0.1095',
+            funding_interval_s: 14400,
+            open_interest: { long_open_interest: '45000', short_open_interest: '49100' },
+          }],
+        }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch,
+  });
+
+  const makeQuotes = (at: number) => [
+    { exchange: 'binance', symbol: 'CAPUSDT', base: 'CAP', bid: 0.12689, ask: 0.12691, mark: 0.1269, last: 0.1269, markAt: at, fundingAt: at, fundingRate: 0.000359, fundingIntervalHours: 4, receivedAt: at },
+    { exchange: 'bybit', symbol: 'CAPUSDT', base: 'CAP', bid: 0.1269, ask: 0.12692, mark: 0.12691, last: 0.12691, markAt: at, fundingAt: at, fundingRate: 0.00005, fundingIntervalHours: 4, receivedAt: at },
+    { exchange: 'okx', symbol: 'CAP-USDT-SWAP', base: 'CAP', bid: 0.12688, ask: 0.1269, mark: 0.12689, last: 0.12689, markAt: at, fundingAt: at, fundingRate: 0.000314, fundingIntervalHours: 4, receivedAt: at },
+    { exchange: 'gate', symbol: 'CAP_USDT', base: 'CAP', bid: 0.12686, ask: 0.12688, mark: 0.12687, last: 0.12687, markAt: at, fundingAt: at, fundingRate: 0.000116, fundingIntervalHours: 4, receivedAt: at },
+    { exchange: 'lighter', symbol: 'CAP', base: 'CAP', bid: 0.12658, ask: 0.1266, mark: 0.12659, last: 0.12659, markAt: at, fundingAt: at, fundingRate: 0.000012, fundingIntervalHours: 1, receivedAt: at },
+    { exchange: 'variational', symbol: 'CAP', base: 'CAP', bid: 0.12747, ask: 0.12749, mark: 0.12748, last: 0.12748, markAt: at, fundingAt: at, fundingRate: 0.00005, fundingIntervalHours: 4, receivedAt: at },
+    { exchange: 'bitget', symbol: 'CAPUSDT', base: 'CAP', bid: 0.12679, ask: 0.12681, mark: 0.1268, last: 0.1268, markAt: at, fundingAt: at, fundingRate: 0.000076, fundingIntervalHours: 4, receivedAt: at },
+    { exchange: 'aster', symbol: 'CAPUSDT', base: 'CAP', bid: 0.12704, ask: 0.12706, mark: 0.12705, last: 0.12705, markAt: at, fundingAt: at, fundingRate: 0.000361, fundingIntervalHours: 4, receivedAt: at },
+  ];
+
+  const res = await clients.fetchCapPriceAndFunding(makeQuotes(clock - 1_000));
+  assert.deepEqual(res.errors, []);
+  const byVenue = new Map(res.funding.map(v => [v.venue, v]));
+  assert.equal(byVenue.size, 8);
+  assert.equal(byVenue.get('Binance')?.openInterestUsd, 35_532_000);
+  assert.equal(byVenue.get('Bybit')?.openInterestUsd, 5_624_594.09);
+  assert.equal(byVenue.get('OKX')?.openInterestUsd, 6_176_586.92);
+  assert.equal(byVenue.get('Gate')?.openInterestUsd, 253_740);
+  assert.equal(byVenue.get('Gate')?.markPriceUsd, 0.12687);
+  assert.equal(byVenue.get('Lighter')?.openInterestUsd, 632_950);
+  assert.equal(byVenue.get('Lighter')?.intervalHours, 1);
+  assert.equal(byVenue.get('Variational')?.openInterestUsd, 94_100);
+  assert.equal(byVenue.get('Bitget')?.openInterestUsd, 2_789_600);
+  assert.equal(byVenue.get('Aster')?.openInterestUsd, 110_533.5);
+  for (const row of byVenue.values()) {
+    assert.equal(row.source, 'platform');
+  }
+  // 平台 Lighter 完整时只补拉 orderBookDetails，不额外请求 funding-rates
+  assert.equal(fetchedUrls.some(u => u.includes('zklighter') && u.includes('funding-rates')), false);
+  assert.equal(fetchedUrls.filter(u => u.includes('gateio.ws') && u.includes('contracts')).length, 1);
+
+  // 30 秒后再轮询：复用 Gate 合约规格缓存，不再请求 contracts/CAP_USDT
+  clock += 30_000;
+  const res2 = await clients.fetchCapPriceAndFunding(makeQuotes(clock - 1_000));
+  assert.equal(res2.funding.find(v => v.venue === 'Gate')?.openInterestUsd, 253_740);
+  assert.equal(fetchedUrls.filter(u => u.includes('gateio.ws') && u.includes('contracts')).length, 1);
+});
+
+test('OI 口径回退与边界：Bybit 双边折半、OKX oiCcy 回退、Gate 缺乘数不猜 1、非目标合约跳过', async () => {
+  const clock = Date.UTC(2026, 11, 16, 3, 0, 0);
+  const fetchedUrls: string[] = [];
+  const clients = createCapYtClients({
+    now: () => clock,
+    fetchImpl: (async (input: string | URL) => {
+      const url = String(input);
+      fetchedUrls.push(url);
+      if (url.includes('llama.fi')) return new Response(JSON.stringify({ coins: {} }), { status: 200 });
+      if (url.includes('api.bybit.com/v5/market/tickers')) {
+        return new Response(JSON.stringify({
+          retCode: 0,
+          result: { list: [{ symbol: 'CAPUSDT', openInterestValue: '10000000' }] },
+        }), { status: 200 });
+      }
+      if (url.includes('okx.com/api/v5/public/open-interest')) {
+        return new Response(JSON.stringify({
+          code: '0',
+          data: [{ instId: 'CAP-USDT-SWAP', oiCcy: '10000000' }],
+        }), { status: 200 });
+      }
+      if (url.includes('gateio.ws') && url.includes('tickers')) {
+        return new Response(JSON.stringify([{ contract: 'CAP_USDT', mark_price: '0.125', total_size: '200000' }]), { status: 200 });
+      }
+      if (url.includes('gateio.ws') && url.includes('contracts')) {
+        return new Response('err', { status: 500 });
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch,
+  });
+
+  const res = await clients.fetchCapPriceAndFunding([
+    { exchange: 'binance', symbol: 'CAP', base: 'CAP', assetClass: 'equity', bid: 99, ask: 99, mark: 99, last: 99, markAt: clock, fundingAt: clock, fundingRate: 0, fundingIntervalHours: 8, receivedAt: clock },
+    { exchange: 'bybit', symbol: 'CAPUSDT', base: 'CAP', bid: 0.125, ask: 0.125, mark: 0.125, last: 0.125, markAt: clock, fundingAt: clock, fundingRate: 0.0001, fundingIntervalHours: 4, receivedAt: clock },
+    { exchange: 'okx', symbol: 'CAP-USDT-SWAP', base: 'CAP', bid: 0.125, ask: 0.125, mark: 0.125, last: 0.125, markAt: clock, fundingAt: clock, fundingRate: 0.0001, fundingIntervalHours: 4, receivedAt: clock },
+    { exchange: 'gate', symbol: 'CAP_USDT', base: 'CAP', bid: 0.125, ask: 0.125, mark: 0.125, last: 0.125, markAt: clock, fundingAt: clock, fundingRate: 0.0001, fundingIntervalHours: 4, receivedAt: clock },
+    // 非 USDT/USDC 计价（CAP-USD）与标记价陈旧（仅费率新鲜）均应跳过 OI 请求
+    { exchange: 'bitget', symbol: 'CAP-USD', base: 'CAP', bid: 0.125, ask: 0.125, mark: 0.125, last: 0.125, markAt: clock, fundingAt: clock, fundingRate: 0.0001, fundingIntervalHours: 4, receivedAt: clock },
+    { exchange: 'aster', symbol: 'CAPUSDT', base: 'CAP', bid: 0.125, ask: 0.125, mark: 0.125, last: 0.125, markAt: clock - 300_000, fundingAt: clock, fundingRate: 0.0001, fundingIntervalHours: 4, receivedAt: clock },
+  ]);
+
+  const byVenue = new Map(res.funding.map(v => [v.venue, v]));
+  assert.equal(byVenue.has('Binance'), false);
+  assert.equal(byVenue.get('Bybit')?.openInterestUsd, 5_000_000);
+  assert.equal(byVenue.get('OKX')?.openInterestUsd, 1_250_000);
+  assert.equal(byVenue.get('Gate')?.openInterestUsd, null);
+  assert.equal(byVenue.get('Bitget')?.openInterestUsd, null);
+  assert.equal(byVenue.get('Aster')?.openInterestUsd, null);
+  assert.equal(fetchedUrls.some(u => u.includes('fapi.binance.com')), false);
+  assert.equal(fetchedUrls.some(u => u.includes('api.bitget.com')), false);
+  assert.equal(fetchedUrls.some(u => u.includes('fapi.asterdex.com')), false);
+});
+
+test('OI 单所故障隔离、按状态码冷却（451/429/50011/500）且父信号取消不误冷却', async () => {
+  let clock = Date.UTC(2026, 11, 16, 4, 0, 0);
+  const calls = { binance: 0, bybit: 0, okx: 0, bitget: 0, aster: 0 };
+  let recover = false;
+  const clients = createCapYtClients({
+    now: () => clock,
+    fetchImpl: (async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('llama.fi')) return new Response(JSON.stringify({ coins: {} }), { status: 200 });
+      if (url.includes('fapi.binance.com')) {
+        calls.binance += 1;
+        return recover
+          ? new Response(JSON.stringify({ symbol: 'CAPUSDT', openInterest: '1000000' }), { status: 200 })
+          : new Response('geo blocked', { status: 451 });
+      }
+      if (url.includes('api.bybit.com')) {
+        calls.bybit += 1;
+        return recover
+          ? new Response(JSON.stringify({ retCode: 0, result: { list: [{ symbol: 'CAPUSDT', singleOpenInterestValue: '500000' }] } }), { status: 200 })
+          : new Response('rate limit', { status: 429, headers: { 'retry-after': '90' } });
+      }
+      if (url.includes('okx.com')) {
+        calls.okx += 1;
+        return recover
+          ? new Response(JSON.stringify({ code: '0', data: [{ instId: 'CAP-USDT-SWAP', oiUsd: '600000' }] }), { status: 200 })
+          : new Response(JSON.stringify({ code: '50011', data: [] }), { status: 200 });
+      }
+      if (url.includes('api.bitget.com')) {
+        calls.bitget += 1;
+        return recover
+          ? new Response(JSON.stringify({ code: '00000', data: { openInterestList: [{ symbol: 'CAPUSDT', size: '2000000' }] } }), { status: 200 })
+          : new Response('upstream error', { status: 500 });
+      }
+      if (url.includes('fapi.asterdex.com')) {
+        calls.aster += 1;
+        if (init?.signal?.aborted) throw new DOMException('aborted', 'AbortError');
+        return new Response(JSON.stringify({ symbol: 'CAPUSDT', openInterest: '100000' }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch,
+  });
+
+  const makeQuotes = (at: number) => [
+    { exchange: 'binance', symbol: 'CAPUSDT', base: 'CAP', bid: 0.1, ask: 0.1, mark: 0.1, last: 0.1, markAt: at, fundingAt: at, fundingRate: 0.0001, fundingIntervalHours: 4, receivedAt: at },
+    { exchange: 'bybit', symbol: 'CAPUSDT', base: 'CAP', bid: 0.1, ask: 0.1, mark: 0.1, last: 0.1, markAt: at, fundingAt: at, fundingRate: 0.0001, fundingIntervalHours: 4, receivedAt: at },
+    { exchange: 'okx', symbol: 'CAP-USDT-SWAP', base: 'CAP', bid: 0.1, ask: 0.1, mark: 0.1, last: 0.1, markAt: at, fundingAt: at, fundingRate: 0.0001, fundingIntervalHours: 4, receivedAt: at },
+    { exchange: 'bitget', symbol: 'CAPUSDT', base: 'CAP', bid: 0.1, ask: 0.1, mark: 0.1, last: 0.1, markAt: at, fundingAt: at, fundingRate: 0.0001, fundingIntervalHours: 4, receivedAt: at },
+    { exchange: 'aster', symbol: 'CAPUSDT', base: 'CAP', bid: 0.1, ask: 0.1, mark: 0.1, last: 0.1, markAt: at, fundingAt: at, fundingRate: 0.0001, fundingIntervalHours: 4, receivedAt: at },
+    { exchange: 'gate', symbol: 'CAP_USDT', base: 'CAP', bid: 0.1, ask: 0.1, mark: 0.1, last: 0.1, markAt: at, fundingAt: at, fundingRate: 0.0001, fundingIntervalHours: 4, receivedAt: at },
+    { exchange: 'lighter', symbol: 'CAP', base: 'CAP', bid: 0.1, ask: 0.1, mark: 0.1, last: 0.1, markAt: at, fundingAt: at, fundingRate: 0.0001, fundingIntervalHours: 1, receivedAt: at },
+    { exchange: 'variational', symbol: 'CAP', base: 'CAP', bid: 0.1, ask: 0.1, mark: 0.1, last: 0.1, markAt: at, fundingAt: at, fundingRate: 0.0001, fundingIntervalHours: 4, receivedAt: at },
+  ];
+
+  // 第 1 轮：4 家失败 + Aster 正常；价格仍健康且不污染 errors
+  const r1 = await clients.fetchCapPriceAndFunding(makeQuotes(clock));
+  assert.equal(r1.capPriceUsd, 0.1);
+  assert.deepEqual(r1.errors, []);
+  assert.equal(r1.funding.find(v => v.venue === 'Binance')?.openInterestUsd, null);
+  assert.equal(r1.funding.find(v => v.venue === 'Bybit')?.openInterestUsd, null);
+  assert.equal(r1.funding.find(v => v.venue === 'OKX')?.openInterestUsd, null);
+  assert.equal(r1.funding.find(v => v.venue === 'Bitget')?.openInterestUsd, null);
+  assert.equal(r1.funding.find(v => v.venue === 'Aster')?.openInterestUsd, 10_000);
+  assert.deepEqual(calls, { binance: 1, bybit: 1, okx: 1, bitget: 1, aster: 1 });
+
+  // 父信号提前取消时触发的 AbortError 不得把 Aster 拉进冷却
+  const aborted = new AbortController();
+  aborted.abort();
+  await clients.fetchCapPriceAndFunding(makeQuotes(clock), aborted.signal);
+
+  // +31s：Bitget (30s 冷却) 与未被误冷却的 Aster 都应重新请求；OKX(60s)/Bybit(90s)/Binance(15m) 仍在冷却
+  recover = true;
+  clock += 31_000;
+  const r2 = await clients.fetchCapPriceAndFunding(makeQuotes(clock));
+  assert.equal(r2.funding.find(v => v.venue === 'Bitget')?.openInterestUsd, 200_000);
+  assert.equal(r2.funding.find(v => v.venue === 'Aster')?.openInterestUsd, 10_000);
+  assert.equal(r2.funding.find(v => v.venue === 'OKX')?.openInterestUsd, null);
+  assert.equal(r2.funding.find(v => v.venue === 'Bybit')?.openInterestUsd, null);
+  assert.equal(r2.funding.find(v => v.venue === 'Binance')?.openInterestUsd, null);
+  assert.equal(calls.okx, 1);
+  assert.equal(calls.bybit, 1);
+  assert.equal(calls.binance, 1);
+
+  // +61s（累计 +92s）：OKX 与 Bybit 过冷却恢复，Binance 仍在 15 分钟冷却
+  clock += 61_000;
+  const r3 = await clients.fetchCapPriceAndFunding(makeQuotes(clock));
+  assert.equal(r3.funding.find(v => v.venue === 'OKX')?.openInterestUsd, 600_000);
+  assert.equal(r3.funding.find(v => v.venue === 'Bybit')?.openInterestUsd, 500_000);
+  assert.equal(r3.funding.find(v => v.venue === 'Binance')?.openInterestUsd, null);
+  assert.equal(calls.binance, 1);
+
+  // 累计超过 15 分钟：Binance 过冷却恢复
+  clock += 14 * 60_000;
+  const r4 = await clients.fetchCapPriceAndFunding(makeQuotes(clock));
+  assert.equal(r4.funding.find(v => v.venue === 'Binance')?.openInterestUsd, 100_000);
+  assert.equal(calls.binance, 2);
+});

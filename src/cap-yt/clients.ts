@@ -65,6 +65,11 @@ const LOG_RATE_LIMIT_COOLDOWN_MS = 45_000;
 const PLATFORM_PRICE_STALE_MS = 180_000;
 const PLATFORM_FUNDING_STALE_MS = 300_000;
 const MAX_FUTURE_MS = 60_000;
+const OI_HTTP_TIMEOUT_MS = 6_000;
+const OI_ERROR_COOLDOWN_MS = 30_000;
+const OI_RATE_LIMIT_COOLDOWN_MS = 60_000;
+const OI_GEO_BLOCK_COOLDOWN_MS = 15 * 60_000;
+const GATE_CONTRACT_CACHE_TTL_MS = 3_600_000;
 
 const MORPHO_PT_QUERY = `
 query CapYtMorphoMarkets($addrs: [String!]!) {
@@ -182,6 +187,100 @@ const toNonNeg = (v: unknown): number | null => {
   return n !== null && n >= 0 ? n : null;
 };
 
+class HttpStatusError extends Error {
+  readonly status: number;
+  readonly retryAfterMs: number | null;
+  constructor(status: number, message: string, retryAfterMs: number | null = null) {
+    super(message);
+    this.name = 'HttpStatusError';
+    this.status = status;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+function parseRetryAfterMs(res: Response): number | null {
+  const raw = res.headers?.get('retry-after');
+  if (!raw) return null;
+  const sec = Number(raw.trim());
+  if (Number.isFinite(sec) && sec > 0) {
+    return Math.max(5_000, Math.min(600_000, Math.round(sec * 1_000)));
+  }
+  return null;
+}
+
+async function fetchOiJson(
+  fetcher: EthFetchImpl,
+  url: string,
+  opts: { signal?: AbortSignal; timeoutMs: number; label: string },
+): Promise<unknown> {
+  const sig = anySignal(opts.signal ? [opts.signal] : [], opts.timeoutMs);
+  const res = await fetcher(url, {
+    method: 'GET',
+    headers: { accept: 'application/json' },
+    redirect: 'error',
+    signal: sig,
+  });
+  if (!res.ok) {
+    try { await res.body?.cancel(); } catch { /* ignore */ }
+    throw new HttpStatusError(res.status, `${opts.label} HTTP ${res.status}`, parseRetryAfterMs(res));
+  }
+  return readJsonResponse(res, { maxBytes: MAX_JSON_BYTES, signal: sig });
+}
+
+type CapQuoteAsset = 'USDT' | 'USDC';
+
+/** 仅识别 USDT/USDC 线性永续合约计价币，避免向错误合约类型查询 OI。 */
+function resolveCapQuoteAsset(rawSymbol: string | null | undefined): CapQuoteAsset | null {
+  if (typeof rawSymbol !== 'string') return 'USDT';
+  const norm = rawSymbol.trim().toUpperCase().replace(/:USDT$|:USDC$|:USD$/, '');
+  if (!norm || norm === 'CAP' || norm === 'CAP-PERP' || norm === 'CAP_PERP' || norm === 'CAPPERP') return 'USDT';
+  if (/^CAP[-_/]?USDT(?:[-_/]?(?:SWAP|PERP))?$/.test(norm)) return 'USDT';
+  if (/^CAP[-_/]?USDC(?:[-_/]?(?:SWAP|PERP))?$/.test(norm)) return 'USDC';
+  return null;
+}
+
+function findLighterCapBook(booksRaw: unknown): Record<string, unknown> | null {
+  const books = isRecord(booksRaw) && Array.isArray(booksRaw.order_book_details)
+    ? booksRaw.order_book_details
+    : [];
+  let fallback: Record<string, unknown> | null = null;
+  for (const b of books) {
+    if (!isRecord(b) || String(b.symbol ?? '').toUpperCase() !== 'CAP') continue;
+    const marketType = typeof b.market_type === 'string' ? b.market_type.trim().toLowerCase() : '';
+    if (marketType === 'perp') return b;
+    if (marketType !== 'spot' && !fallback) fallback = b;
+  }
+  return fallback;
+}
+
+/**
+ * Bybit V5 linear tickers 同时返回双边汇总（openInterest / openInterestValue）与单边口径
+ * （singleOpenInterest / singleOpenInterestValue）。统一换算为单边 USD。
+ */
+function parseBybitSingleOiUsd(item: Record<string, unknown>, markFallback: number | null): number | null {
+  const singleUsd = toNonNeg(item.singleOpenInterestValue);
+  if (singleUsd !== null) return singleUsd;
+  const mark = markFallback ?? toPos(item.markPrice) ?? toPos(item.lastPrice);
+  const singleQty = toNonNeg(item.singleOpenInterest);
+  if (singleQty !== null && mark !== null) return singleQty * mark;
+  const bothUsd = toNonNeg(item.openInterestValue);
+  if (bothUsd !== null) return bothUsd / 2;
+  const bothQty = toNonNeg(item.openInterest);
+  if (bothQty !== null && mark !== null) return (bothQty / 2) * mark;
+  return null;
+}
+
+function parseVariationalOiUsd(capRow: Record<string, unknown>): number | null {
+  const oiRec = isRecord(capRow.open_interest) ? capRow.open_interest : null;
+  if (!oiRec) return null;
+  const longOi = toNonNeg(oiRec.long_open_interest);
+  const shortOi = toNonNeg(oiRec.short_open_interest);
+  if (longOi === null && shortOi === null) return null;
+  return roundNum((longOi ?? 0) + (shortOi ?? 0), 2);
+}
+
+const OI_ENRICH_VENUES = new Set(['binance', 'bybit', 'okx', 'bitget', 'gate', 'lighter', 'variational', 'aster']);
+
 async function fetchJson(
   fetcher: EthFetchImpl,
   url: string,
@@ -250,7 +349,188 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
     : resolveEthRpcUrls(process.env.CAP_YT_ETH_RPC_URL ?? process.env.APYX_ETH_RPC_URL);
   const rpcCooldownUntil = new Map<string, number>();
   const logCooldownUntil = new Map<string, number>();
+  const oiCooldownUntil = new Map<string, number>();
+  let gateContractCache: { quantoMultiplier: number; fundingIntervalSec: number | null; fetchedAt: number } | null = null;
   let morphoCooldownUntil = 0;
+
+  function getCachedGateContract(tNow: number): { quantoMultiplier: number; fundingIntervalSec: number | null } | null {
+    if (!gateContractCache) return null;
+    if (tNow - gateContractCache.fetchedAt > GATE_CONTRACT_CACHE_TTL_MS || gateContractCache.fetchedAt > tNow + MAX_FUTURE_MS) {
+      return null;
+    }
+    return gateContractCache;
+  }
+
+  function updateGateContractCache(contractRaw: unknown, tNow: number): { quantoMultiplier: number; fundingIntervalSec: number | null } | null {
+    if (!isRecord(contractRaw)) return null;
+    const quantoMultiplier = toPos(contractRaw.quanto_multiplier);
+    if (quantoMultiplier === null) return null;
+    const fundingIntervalSec = toPos(contractRaw.funding_interval);
+    gateContractCache = { quantoMultiplier, fundingIntervalSec, fetchedAt: tNow };
+    return gateContractCache;
+  }
+
+  function recordOiFailure(venueKey: string, err: unknown, parentSignal?: AbortSignal): void {
+    if (parentSignal?.aborted) return;
+    const t = now();
+    if (err instanceof HttpStatusError) {
+      if (err.status === 451) {
+        oiCooldownUntil.set(venueKey, t + OI_GEO_BLOCK_COOLDOWN_MS);
+        return;
+      }
+      if (err.status === 429 || err.status === 418) {
+        oiCooldownUntil.set(venueKey, t + (err.retryAfterMs ?? OI_RATE_LIMIT_COOLDOWN_MS));
+        return;
+      }
+    }
+    oiCooldownUntil.set(venueKey, t + OI_ERROR_COOLDOWN_MS);
+  }
+
+  async function fetchVenueOpenInterestUsd(
+    key: string,
+    existing: CapYtFundingVenueView,
+    tNow: number,
+    signal?: AbortSignal,
+  ): Promise<number | null> {
+    if ((oiCooldownUntil.get(key) ?? 0) > tNow) return null;
+    const oiTimeoutMs = Math.min(httpTimeoutMs, OI_HTTP_TIMEOUT_MS);
+    try {
+      let oiUsd: number | null = null;
+      switch (key) {
+        case 'binance':
+        case 'aster': {
+          if (existing.markPriceUsd === null || existing.markPriceUsd <= 0) return null;
+          const quote = resolveCapQuoteAsset(existing.symbol);
+          if (!quote) return null;
+          const sym = `CAP${quote}`;
+          const baseUrl = key === 'binance' ? CAP_YT_URLS.binanceOpenInterestUrl : CAP_YT_URLS.asterOpenInterestUrl;
+          const raw = await fetchOiJson(fetcher, `${baseUrl}?symbol=${encodeURIComponent(sym)}`, {
+            signal,
+            timeoutMs: oiTimeoutMs,
+            label: `${VENUE_LABELS[key] ?? key} CAP 未平仓量`,
+          });
+          if (!isRecord(raw)) throw new Error('OI 返回格式无效');
+          if (typeof raw.symbol === 'string' && raw.symbol.trim().toUpperCase() !== sym) return null;
+          const qty = toNonNeg(raw.openInterest);
+          oiUsd = qty !== null ? qty * existing.markPriceUsd : null;
+          break;
+        }
+        case 'bybit': {
+          const quote = resolveCapQuoteAsset(existing.symbol);
+          if (!quote) return null;
+          const sym = `CAP${quote}`;
+          const raw = await fetchOiJson(
+            fetcher,
+            `${CAP_YT_URLS.bybitTickersUrl}?category=linear&symbol=${encodeURIComponent(sym)}`,
+            { signal, timeoutMs: oiTimeoutMs, label: 'Bybit CAP 未平仓量' },
+          );
+          if (!isRecord(raw)) throw new Error('Bybit OI 返回格式无效');
+          const retCode = toFinite(raw.retCode);
+          if (retCode === 10006) throw new HttpStatusError(429, 'Bybit 限流');
+          if (retCode !== null && retCode !== 0) throw new Error(`Bybit OI 错误码 ${retCode}`);
+          const list = isRecord(raw.result) && Array.isArray(raw.result.list) ? raw.result.list : [];
+          const item = list.find(d => isRecord(d) && String(d.symbol ?? '').toUpperCase() === sym)
+            ?? (list.length === 1 && isRecord(list[0]) && !list[0].symbol ? list[0] : null);
+          oiUsd = isRecord(item) ? parseBybitSingleOiUsd(item, existing.markPriceUsd) : null;
+          break;
+        }
+        case 'okx': {
+          const quote = resolveCapQuoteAsset(existing.symbol);
+          if (!quote) return null;
+          const instId = `CAP-${quote}-SWAP`;
+          const raw = await fetchOiJson(
+            fetcher,
+            `${CAP_YT_URLS.okxOpenInterestUrl}?instType=SWAP&instId=${encodeURIComponent(instId)}`,
+            { signal, timeoutMs: oiTimeoutMs, label: 'OKX CAP 未平仓量' },
+          );
+          if (!isRecord(raw)) throw new Error('OKX OI 返回格式无效');
+          const code = typeof raw.code === 'string' ? raw.code.trim() : '';
+          if (code === '50011') throw new HttpStatusError(429, 'OKX 限流');
+          if (code && code !== '0') throw new Error(`OKX OI 错误码 ${code}`);
+          const data = Array.isArray(raw.data) ? raw.data : [];
+          const item = data.find(d => isRecord(d) && String(d.instId ?? '').toUpperCase() === instId)
+            ?? (data.length === 1 && isRecord(data[0]) && !data[0].instId ? data[0] : null);
+          if (isRecord(item)) {
+            const directUsd = toNonNeg(item.oiUsd);
+            const oiCcy = toNonNeg(item.oiCcy);
+            oiUsd = directUsd ?? (oiCcy !== null && existing.markPriceUsd !== null ? oiCcy * existing.markPriceUsd : null);
+          }
+          break;
+        }
+        case 'bitget': {
+          if (existing.markPriceUsd === null || existing.markPriceUsd <= 0) return null;
+          const quote = resolveCapQuoteAsset(existing.symbol);
+          if (!quote) return null;
+          const sym = `CAP${quote}`;
+          const productType = quote === 'USDC' ? 'USDC-FUTURES' : 'USDT-FUTURES';
+          const raw = await fetchOiJson(
+            fetcher,
+            `${CAP_YT_URLS.bitgetOpenInterestUrl}?productType=${encodeURIComponent(productType)}&symbol=${encodeURIComponent(sym)}`,
+            { signal, timeoutMs: oiTimeoutMs, label: 'Bitget CAP 未平仓量' },
+          );
+          if (!isRecord(raw)) throw new Error('Bitget OI 返回格式无效');
+          const code = typeof raw.code === 'string' ? raw.code.trim() : '';
+          if (code === '42999') throw new HttpStatusError(429, 'Bitget 限流');
+          if (code && code !== '00000') throw new Error(`Bitget OI 错误码 ${code}`);
+          const list = isRecord(raw.data) && Array.isArray(raw.data.openInterestList) ? raw.data.openInterestList : [];
+          const item = list.find(d => isRecord(d) && String(d.symbol ?? '').toUpperCase() === sym)
+            ?? (list.length === 1 && isRecord(list[0]) && !list[0].symbol ? list[0] : null);
+          const size = isRecord(item) ? toNonNeg(item.size) : null;
+          oiUsd = size !== null ? size * existing.markPriceUsd : null;
+          break;
+        }
+        case 'gate': {
+          if (resolveCapQuoteAsset(existing.symbol) !== 'USDT') return null;
+          const cached = getCachedGateContract(tNow);
+          const [tickersRaw, contractRaw] = await Promise.all([
+            fetchOiJson(fetcher, CAP_YT_URLS.gateTickerUrl, { signal, timeoutMs: oiTimeoutMs, label: 'Gate CAP 未平仓量' }),
+            cached
+              ? Promise.resolve(null)
+              : fetchOiJson(fetcher, CAP_YT_URLS.gateContractUrl, { signal, timeoutMs: oiTimeoutMs, label: 'Gate CAP 合约' }).catch(() => null),
+          ]);
+          const spec = updateGateContractCache(contractRaw, tNow) ?? cached;
+          const ticker = Array.isArray(tickersRaw) ? tickersRaw[0] : null;
+          if (isRecord(ticker)) {
+            const totalSize = toNonNeg(ticker.total_size);
+            const mult = spec?.quantoMultiplier ?? toPos(ticker.quanto_multiplier);
+            const mark = existing.markPriceUsd ?? toPos(ticker.mark_price) ?? toPos(ticker.last);
+            oiUsd = totalSize !== null && mult !== null && mark !== null ? totalSize * mult * mark : null;
+          }
+          break;
+        }
+        case 'lighter': {
+          const booksRaw = await fetchOiJson(fetcher, CAP_YT_URLS.lighterBooksUrl, {
+            signal,
+            timeoutMs: oiTimeoutMs,
+            label: 'Lighter CAP 未平仓量',
+          });
+          const capBook = findLighterCapBook(booksRaw);
+          const oiTokens = capBook ? toNonNeg(capBook.open_interest) : null;
+          const mark = existing.markPriceUsd ?? (capBook ? (toPos(capBook.mark_price) ?? toPos(capBook.last_trade_price)) : null);
+          oiUsd = oiTokens !== null && mark !== null ? oiTokens * mark : null;
+          break;
+        }
+        case 'variational': {
+          const raw = await fetchOiJson(fetcher, CAP_YT_URLS.variationalStatsUrl, {
+            signal,
+            timeoutMs: oiTimeoutMs,
+            label: 'Variational CAP 未平仓量',
+          });
+          const listings = isRecord(raw) && Array.isArray(raw.listings) ? raw.listings : [];
+          const capRow = listings.find(item => isRecord(item) && String(item.ticker ?? '').toUpperCase() === 'CAP');
+          oiUsd = isRecord(capRow) ? parseVariationalOiUsd(capRow) : null;
+          break;
+        }
+        default:
+          return null;
+      }
+      oiCooldownUntil.delete(key);
+      return roundNum(oiUsd, 2);
+    } catch (err) {
+      recordOiFailure(key, err, signal);
+      return null;
+    }
+  }
 
   async function fetchOnchainYt(addresses: readonly string[], signal?: AbortSignal): Promise<OnchainYtReadResult> {
     const validAddrs = [...new Set(addresses.map(a => a.trim().toLowerCase()).filter(a => /^0x[0-9a-f]{40}$/.test(a)))];
@@ -563,12 +843,25 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
       });
     };
 
-    const [llamaRes, gateRes, lighterRes, varRes] = await Promise.allSettled([
+    const cachedGateSpec = needGate ? getCachedGateContract(tNow) : null;
+    const oiTargets: Array<readonly [string, CapYtFundingVenueView]> = [];
+    for (const [key, existing] of venuesByKey.entries()) {
+      if (existing.openInterestUsd !== null) continue;
+      if (!OI_ENRICH_VENUES.has(key)) continue;
+      if (key === 'gate' && needGate) continue;
+      if (key === 'lighter' && needLighter) continue;
+      if (key === 'variational' && needVar) continue;
+      oiTargets.push([key, existing]);
+    }
+
+    const [llamaRes, gateRes, lighterRes, varRes, oiRes] = await Promise.allSettled([
       fetchJson(fetcher, CAP_YT_URLS.defiLlamaPriceUrl, { signal, timeoutMs: httpTimeoutMs, label: 'DefiLlama CAP 价格' }),
       needGate
         ? Promise.all([
             fetchJson(fetcher, CAP_YT_URLS.gateTickerUrl, { signal, timeoutMs: httpTimeoutMs, label: 'Gate CAP 行情' }),
-            fetchJson(fetcher, CAP_YT_URLS.gateContractUrl, { signal, timeoutMs: httpTimeoutMs, label: 'Gate CAP 合约' }).catch(() => null),
+            cachedGateSpec
+              ? Promise.resolve(null)
+              : fetchJson(fetcher, CAP_YT_URLS.gateContractUrl, { signal, timeoutMs: httpTimeoutMs, label: 'Gate CAP 合约' }).catch(() => null),
           ])
         : Promise.resolve(null),
       needLighter
@@ -580,6 +873,11 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
       needVar
         ? fetchJson(fetcher, CAP_YT_URLS.variationalStatsUrl, { signal, timeoutMs: httpTimeoutMs, label: 'Variational 公开统计' })
         : Promise.resolve(null),
+      oiTargets.length > 0
+        ? Promise.all(
+            oiTargets.map(async ([key, existing]) => [key, await fetchVenueOpenInterestUsd(key, existing, tNow, signal)] as const),
+          )
+        : Promise.resolve([] as Array<readonly [string, number | null]>),
     ]);
 
     let llamaPrice: number | null = null;
@@ -593,16 +891,17 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
 
     if (gateRes.status === 'fulfilled' && Array.isArray(gateRes.value)) {
       const [tickersRaw, contractRaw] = gateRes.value;
+      const gateSpec = updateGateContractCache(contractRaw, tNow) ?? cachedGateSpec;
       const ticker = Array.isArray(tickersRaw) ? tickersRaw[0] : null;
       if (isRecord(ticker)) {
         const mark = toPos(ticker.mark_price) ?? toPos(ticker.last);
         const rate = toFinite(ticker.funding_rate);
-        const intervalSec = isRecord(contractRaw) ? toPos(contractRaw.funding_interval) : null;
+        const intervalSec = gateSpec?.fundingIntervalSec ?? (isRecord(contractRaw) ? toPos(contractRaw.funding_interval) : null);
         const intervalHours = intervalSec ? Math.max(1, Math.round(intervalSec / 3600)) : 4;
         const annPct = rate !== null ? rate * ((365 * 24) / intervalHours) * 100 : null;
-        const oiUsd = toNonNeg(ticker.total_size) !== null && mark !== null && isRecord(contractRaw)
-          ? (toNonNeg(ticker.total_size)! * (toPos(contractRaw.quanto_multiplier) ?? 1) * mark)
-          : null;
+        const totalSize = toNonNeg(ticker.total_size);
+        const mult = gateSpec?.quantoMultiplier ?? toPos(ticker.quanto_multiplier);
+        const oiUsd = totalSize !== null && mult !== null && mark !== null ? totalSize * mult * mark : null;
         mergePublicVenue('gate', {
           venue: 'Gate',
           symbol: 'CAP_USDT',
@@ -623,11 +922,10 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
       const [fundingRaw, booksRaw] = lighterRes.value;
       const rates = isRecord(fundingRaw) && Array.isArray(fundingRaw.funding_rates) ? fundingRaw.funding_rates : [];
       const capRate = rates.find(r => isRecord(r) && String(r.exchange ?? '').toLowerCase() === 'lighter' && String(r.symbol ?? '').toUpperCase() === 'CAP');
-      const books = isRecord(booksRaw) && Array.isArray(booksRaw.order_book_details) ? booksRaw.order_book_details : [];
-      const capBook = books.find(b => isRecord(b) && String(b.symbol ?? '').toUpperCase() === 'CAP');
+      const capBook = findLighterCapBook(booksRaw);
       const rate = isRecord(capRate) ? toFinite(capRate.rate) : null;
-      const mark = isRecord(capBook) ? (toPos(capBook.last_trade_price) ?? toPos(capBook.mark_price)) : null;
-      const oiTokens = isRecord(capBook) ? toNonNeg(capBook.open_interest) : null;
+      const mark = capBook ? (toPos(capBook.last_trade_price) ?? toPos(capBook.mark_price)) : null;
+      const oiTokens = capBook ? toNonNeg(capBook.open_interest) : null;
       if (rate !== null || mark !== null) {
         // Lighter /api/v1/funding-rates 返回 8 小时等价费率
         const intervalHours = 8;
@@ -656,10 +954,6 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         const intervalSec = toPos(capRow.funding_interval_s) ?? 28_800;
         const intervalHours = Math.max(1, Math.round(intervalSec / 3600));
         const ratePerPeriod = annDecimal !== null ? annDecimal * (intervalHours / (365 * 24)) : null;
-        const oiRec = isRecord(capRow.open_interest) ? capRow.open_interest : null;
-        const oiUsd = oiRec
-          ? ((toNonNeg(oiRec.long_open_interest) ?? 0) + (toNonNeg(oiRec.short_open_interest) ?? 0))
-          : null;
         mergePublicVenue('variational', {
           venue: 'Variational',
           symbol: 'CAP',
@@ -667,13 +961,23 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
           fundingRatePeriod: roundNum(ratePerPeriod, 6),
           intervalHours,
           fundingAnnualizedPct: annDecimal !== null ? roundNum(annDecimal * 100, 2) : null,
-          openInterestUsd: oiUsd !== null && oiUsd > 0 ? roundNum(oiUsd, 2) : null,
+          openInterestUsd: parseVariationalOiUsd(capRow),
           source: 'public',
           updatedAt: tNow,
         });
       }
     } else if (varRes.status === 'rejected') {
       errors.push(sanitizeCapYtError(varRes.reason, 'Variational 失败'));
+    }
+
+    if (oiRes.status === 'fulfilled') {
+      for (const [key, oiUsd] of oiRes.value) {
+        if (oiUsd === null) continue;
+        const current = venuesByKey.get(key);
+        if (current && current.openInterestUsd === null) {
+          venuesByKey.set(key, { ...current, openInterestUsd: oiUsd });
+        }
+      }
     }
 
     const funding = [...venuesByKey.entries()]

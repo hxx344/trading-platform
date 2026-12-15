@@ -1078,6 +1078,7 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
 .aster-desk .capyt-tip-row{display:flex;justify-content:space-between;gap:12px;color:var(--text-secondary)}
 .aster-desk .capyt-table-wrap{width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch}
 .aster-desk .capyt-table-wrap table.data{width:100%;border-collapse:collapse}
+.aster-desk .capyt-table-wrap table.data tfoot td{border-top:1px solid var(--surface-5);font-weight:600;color:var(--text-primary)}
 .aster-desk .capyt-row-highlight{background:var(--accent-subtle)}
 .aster-desk .capyt-pos{color:var(--emerald);font-style:normal;font-weight:600}
 .aster-desk .capyt-neg{color:var(--error);font-style:normal;font-weight:600}

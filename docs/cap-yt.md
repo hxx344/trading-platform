@@ -54,8 +54,17 @@
   - `GET https://api.cap.app/v1/pendle-campaign/1/timeseries/1d_1Y` 与 `1h_1W`
 - **Pendle V2 公开接口**：
   - `GET https://api-v2.pendle.finance/core/v1/1/markets/0x0a215d6032a73c3fe9022365f10ff76a977b9dd0`
-- **`$CAP` 价格与多所资金费率**：
-  - 优先复用平台 `monitor.perpetual.liveQuotes()`；缺失时并发回退 DefiLlama（`ethereum:0x99991c6AAbba5a096f24f250b73580F5179b9999`）、Gate（`CAP_USDT`）、Lighter（`CAP`）、Variational（`CAP`）。
+- **`$CAP` 价格、多所资金费率与单边未平仓量**：
+  - 价格与费率优先复用平台 `monitor.perpetual.liveQuotes()`；缺失时并发回退 DefiLlama（`ethereum:0x99991c6AAbba5a096f24f250b73580F5179b9999`）、Gate（`CAP_USDT`）、Lighter（`CAP`）、Variational（`CAP`）。
+  - 平台行情不含未平仓量，针对已上表的 8 家场所并发补拉公开单边未平仓量（均按 6 秒单源超时与独立失败/限流冷却，不污染价格健康状态）：
+    - Binance：`GET https://fapi.binance.com/fapi/v1/openInterest?symbol=CAPUSDT`（`openInterest × markPrice`）
+    - Bybit：`GET https://api.bybit.com/v5/market/tickers?category=linear&symbol=CAPUSDT`（优先 `singleOpenInterestValue` / `singleOpenInterest × markPrice`，缺失时回退双边字段 `openInterestValue / 2`）
+    - OKX：`GET https://www.okx.com/api/v5/public/open-interest?instType=SWAP&instId=CAP-USDT-SWAP`（优先 `oiUsd`，回退 `oiCcy × markPrice`）
+    - Bitget：`GET https://api.bitget.com/api/v2/mix/market/open-interest?productType=USDT-FUTURES&symbol=CAPUSDT`（`size × markPrice`）
+    - Gate：`GET https://api.gateio.ws/api/v4/futures/usdt/tickers?contract=CAP_USDT` + 1 小时缓存合约规格 `contracts/CAP_USDT`（`total_size × quanto_multiplier × markPrice`）
+    - Lighter：`GET https://mainnet.zklighter.elliot.ai/api/v1/orderBookDetails`（匹配 `perp` 合约 `open_interest × markPrice`）
+    - Variational：`GET https://omni-client-api.prod.ap-northeast-1.variational.io/metadata/stats`（`long_open_interest + short_open_interest`）
+    - Aster：`GET https://fapi.asterdex.com/fapi/v1/openInterest?symbol=CAPUSDT`（`openInterest × markPrice`）
 
 ## 3. 安全、隐私与鉴权边界
 
@@ -130,3 +139,11 @@
 - **时间 × 价格表**：行是现在与剩 60 / 30 / 14 / 7 天（只列比现在更晚的），列是现价的 0.5 / 1 / 2 / 3 倍。每格按上述规则算该时点、该价格的生效倍数；填了保证金预算时显示预算能覆盖的已累计奖励对冲比例（封顶 100%），未填时显示全额对冲所需保证金。各行的已累计 = 现在的已累计 + 当前规模预期未来奖励 × 已过比例，不含价格变动带来的稀释。
 - **已知局限**：开方缩放假设对数正态；绝对上限是一个价格观点，币价进入新区间要手动上调锚定价，否则会在高位过度加空；表里的已累计外推不随价格列变化，高倍数列的对冲比例偏保守（实际稀释后已累计更少）；未回测。
 - **回滚**：回到 `v0.284.2` 无需迁移，旧版忽略 `localStorage` 里多出的 `anchor`、`anchorPrice` 字段。
+
+## 多所 CAP 永续单边未平仓量（2026-12-16，R2，回滚版本 `v0.287.0`）
+
+修复「多所 CAP 永续资金费率」表格中除 Variational 外全部显示 `—` 的问题：平台 `monitor.perpetual.liveQuotes()` 不携带 `openInterestUsd`，原逻辑在平台报价完整时跳过 Gate/Lighter 公开回退，且未接 Binance、Bybit、OKX、Bitget、Aster 的公开未平仓量接口。
+
+- **行为与口径**：保留平台实时标记价与资金费率，针对已上表的 8 家场所并发补拉公开单边未平仓量并换算为单边 USD；Bybit 显式取 V5 `singleOpenInterestValue`（避免把双边 `openInterestValue` 重复计入），Gate 必须取得有效 `quanto_multiplier` 后才换算（绝不猜 `1`），不因补拉未平仓量额外伪造未上表的交易所行。
+- **页面展示**：表格副标题注明「未平仓量按单边 USD」，在有效样本大于 0 时于表尾展示「合计」行并标注覆盖所数（如 `8/8 所` 或部分失败时的 `7/8 所`）。
+- **失败隔离与回滚**：每个交易所独立 6 秒超时、禁止重定向、按 HTTP 429/418（60 秒或 `Retry-After`）、HTTP 451（15 分钟）与其他异常（30 秒）冷却，单所失败仅该行显示 `—` 且不阻塞或污染其余交易所与价格状态。仅改动 `src/cap-yt/{contracts,clients}.ts`、`web/src/{CapYtPage.tsx,styles.css}`、`scripts/dev-cap-yt.ts` 与测试文档，不改配置、凭据或库结构，回滚到 **`v0.287.0`**（`d2e38fc9`）无需迁移。

@@ -121,8 +121,11 @@ async function startCapYtPage(t, size, { empty = false } = {}) {
             capPriceUsd: 0.0392,
             capPriceSource: 'Gate',
             funding: [
+              { venue: 'Binance', symbol: 'CAPUSDT', markPriceUsd: 0.03922, fundingRatePeriod: 0.000359, intervalHours: 4, fundingAnnualizedPct: 78.62, openInterestUsd: 18_500_000, source: 'platform', updatedAt: clock },
+              { venue: 'Bybit', symbol: 'CAPUSDT', markPriceUsd: 0.03921, fundingRatePeriod: 0.00005, intervalHours: 4, fundingAnnualizedPct: 10.95, openInterestUsd: 5_620_000, source: 'platform', updatedAt: clock },
               { venue: 'Gate', symbol: 'CAP_USDT', markPriceUsd: 0.0392, fundingRatePeriod: -0.000065, intervalHours: 4, fundingAnnualizedPct: -14.235, openInterestUsd: 1_940_000, source: 'public', updatedAt: clock },
               { venue: 'Lighter', symbol: 'CAP-PERP', markPriceUsd: 0.03915, fundingRatePeriod: -0.000022, intervalHours: 8, fundingAnnualizedPct: -2.409, openInterestUsd: 880_000, source: 'public', updatedAt: clock },
+              { venue: 'Aster', symbol: 'CAPUSDT', markPriceUsd: 0.03925, fundingRatePeriod: 0.000361, intervalHours: 4, fundingAnnualizedPct: 79.06, openInterestUsd: null, source: 'platform', updatedAt: clock },
             ],
             errors: [],
           };
@@ -250,6 +253,18 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     assert.equal(bodyText.includes(W1_ADDR), false, '页面文本绝不含用户完整 EVM 地址');
     assert.equal(bodyText.includes(W2_ADDR), false, '页面文本绝不含用户完整 EVM 地址');
 
+    // 校验多所 CAP 资金费率表的单边未平仓量与覆盖合计行
+    const fundingRegion = page.getByRole('region', { name: '多所 CAP 永续资金费率' });
+    await fundingRegion.getByText(/未平仓量按单边 USD/).waitFor();
+    await fundingRegion.locator('tbody').getByText('$18.50M').waitFor();
+    await fundingRegion.locator('tbody').getByText('$5.62M').waitFor();
+    await fundingRegion.locator('tbody').getByText('$1.94M').waitFor();
+    await fundingRegion.locator('tbody').getByText('$880.0k').waitFor();
+    const fundingFooter = fundingRegion.locator('tfoot');
+    await fundingFooter.getByText('合计').waitFor();
+    await fundingFooter.getByText('4/5 所').waitFor();
+    await fundingFooter.getByText('$26.94M').waitFor();
+
     // 无水平溢出、无非 tooltip 内联 style
     const layout = await page.evaluate(() => {
       const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
@@ -348,6 +363,9 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
   test('移动端 390×844 与空地址引导态：无水平溢出且正常引导至资产页', async t => {
     const { page, consoleErrors, failedUrls } = await startCapYtPage(t, mobile, { empty: true });
     await page.getByText('资产模块尚未添加 EVM 钱包地址').waitFor();
+    const mobileFundingFooter = page.getByRole('region', { name: '多所 CAP 永续资金费率' }).locator('tfoot');
+    await mobileFundingFooter.getByText('4/5 所').waitFor();
+    await mobileFundingFooter.getByText('$26.94M').waitFor();
     await page.locator('.capyt-alerts-summary').click();
     await page.locator('.capyt-alerts-panel').getByRole('button', { name: '发送测试通知' }).waitFor();
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);

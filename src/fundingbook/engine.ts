@@ -4,7 +4,7 @@
 import { ACCOUNT_ID, DEFAULT_SETTINGS, parseSettings, PRICE_VENUES, record, VENUE_SPECS, venueSpec, type Settings } from './model.ts';
 import { accountEquity, accrueFunding, applyPlan, newBook, occupiedAccounts, reconcileAccounts, unrealized, type PaperBook, type PaperPosition } from './paper.ts';
 import { balanced, buildPlan, type PlanLeg } from './plan.ts';
-import { allocate, accountRisk, solve, type SolveAccount, type SolveInput, type Solution } from './solver.ts';
+import { allocate, accountRisk, InfeasibleBudgetError, solve, type SolveAccount, type SolveInput, type Solution } from './solver.ts';
 import { DAY, fundingStats, HOUR, riskAnchor, riskModel, type FundingRecord, type FundingStats, type PricePoint, type RiskModel } from './stats.ts';
 import { matchesContract, missingFunding } from './history.ts';
 import { settlementSchedule, settlementSlot } from '../vendor/funding-schedule.ts';
@@ -573,8 +573,13 @@ export function createFundingBookEngine(options: EngineOptions) {
     const roundBases: RoundBase[] = [];
     for (const [b, base] of bases.entries()) {
       if (!solution.w.some(row => row[b] !== 0)) continue;
-      const without = await solve({ ...input, excludeBase: b }, pause);
+      // 排除一项可能使另一冻结仓失去对冲。没有可行对照时不列该项边际贡献，主规划仍可结息。
+      const without = await solve({ ...input, excludeBase: b }, pause).catch(error => {
+        if (error instanceof InfeasibleBudgetError) return null;
+        throw error;
+      });
       if (rev !== revision || closed) return;
+      if (!without) continue;
       let notional = 0, income = 0, cost = 0;
       const impacts: RoundBase['impacts'] = [];
       for (const [a, account] of accounts.entries()) {

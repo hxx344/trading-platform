@@ -122,6 +122,23 @@ test('一对多数量按共同参考价配平，即使价格不同也按实际�
   }
 });
 
+test('反手先平旧仓再划转，最后开新仓，成交量和费用与净调整一致', () => {
+  const ids = ['a', 'b'], book = newBook(ids, 1000, NOW);
+  for (const [a, id] of ids.entries()) {
+    book.accounts[id].cash = 500;
+    book.accounts[id].positions.BTC = { symbol: 'BTC', qty: a ? -2000 : 2000, entry: 1, fundingAt: NOW };
+  }
+  const steps = buildPlan({
+    accounts: ids, bases: ['BTC'], legs: ids.map(() => [{ symbol: 'BTC', price: 1 }]),
+    current: [[2000], [-2000]], target: [[-100], [100]],
+    equity: [500, 500], targetEquity: [50, 950], minOrder: 10, minTransfer: 50,
+  });
+  assert.deepEqual(steps.map(step => step.close ? 'close' : step.kind), ['close', 'close', 'transfer', 'order', 'order']);
+  applyPlan(book, steps, () => 0.001, NOW + 1);
+  assert.deepEqual(ids.map(id => book.accounts[id].positions.BTC.qty), [-100, 100]);
+  assert.deepEqual(ids.map(id => book.accounts[id].fees), [2.1, 2.1]);
+});
+
 test('模拟盘：开仓扣成本、加仓算均价、减仓结算盈亏、反手按新价开仓、全平不留零头', () => {
   const book = newBook(['a', 'b'], 1000, NOW), cost = () => 0.001;
   applyPlan(book, [

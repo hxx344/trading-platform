@@ -718,6 +718,8 @@ test('MEV 恢复矩阵：过期熔断后重新确认，时钟回拨也只数新�
   assert.deepEqual(s.attempts, { signs: 3, broadcasts: 3 });
 
   s.advanceClock(-120_000);
+  await assert.rejects(s.engine.views.start({ confirm: OPERATOR, haltReason: s.engine.views.state().haltReason }), rejectsWith('lagging', 409));
+  await s.step(); // 时钟回拨后等节点给出时间匹配的区块，仍用原台账核对过期尝试。
   await s.goLive();
   s.chain.state.send = 'accept';
   await s.step();
@@ -1776,20 +1778,39 @@ test('区块时效：估费期间刚超过 24 秒，仍在本地报价窗口内�
   assert.deepEqual(s.store.txTotals(), {});
 });
 
-test('区块时效：读到账户时节点已经回退，追平后同块重核才能恢复', async t => {
+for (const offset of [-1, 1]) test(`区块时效：账户高度比块头${offset < 0 ? '落后' : '超前'}，追平后同块重核才能恢复`, async t => {
   const s = setup(t);
   await s.ready();
   s.chain.state.hook = method => {
-    if (method === 'eth_blockNumber') s.chain.advance(-1);
+    if (method === 'eth_blockNumber') { s.chain.advance(offset); s.chain.state.nonce = 1; }
   };
   await s.step();
   s.chain.state.hook = null;
   assert.equal(s.engine.views.state().lagging, true);
   await assert.rejects(s.engine.views.start({ confirm: OPERATOR }), rejectsWith('lagging', 409));
-  s.chain.advance();
+  s.chain.advance(-offset);
+  s.chain.state.nonce = 0;
   await s.engine.tick();
   assert.equal(s.engine.views.state().lagging, false);
+  assert.equal(s.engine.views.state().wallet?.nonce, 0);
   await s.goLive();
+});
+
+for (const kind of ['未来 120 秒', '误用毫秒'] as const) test(`区块时效：时间戳${kind}不能启动或交易`, async t => {
+  const s = setup(t);
+  await s.ready();
+  s.chain.advance();
+  const { block, timestamp } = s.chain.state;
+  s.chain.state.blockTimestamps.set(block, kind === '误用毫秒' ? timestamp * 1000 : timestamp + 120);
+  await s.engine.tick();
+  assert.equal(s.engine.views.state().lagging, true);
+  s.advanceClock(60_000);
+  await s.engine.tick();
+  await assert.rejects(s.engine.views.start({ confirm: OPERATOR }), rejectsWith('lagging', 409));
+  await s.step();
+  await s.goLive();
+  await s.step();
+  assert.deepEqual(s.attempts, { signs: 1, broadcasts: 1 });
 });
 
 test('区块时效：迟到的新块仍结清旧单，不补发新单', async t => {

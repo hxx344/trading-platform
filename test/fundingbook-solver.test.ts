@@ -192,6 +192,35 @@ test('保持不动的标的在超预算缩仓与合计不为零时也不动', as
   assert.deepEqual(still.w.map(row => row[1]), uneven.map(row => row[1]), '合计偏了也不清掉');
 });
 
+test('冻结仓占满大部分额度时仅缩可交易标的，扣费后仍能配平且不越过新上限', async () => {
+  const result = await solve({
+    ...base, capital: 1000, maxGross: 9.2, accounts: [account('a'), account('b')],
+    current: [[4500, 200], [-4500, -200]], cov: [[0.0001, 0], [0, 0.0001]],
+    apr: [[null, -0.1], [null, 0.1]], hold: [true, false],
+    execution: { minOrder: 10, priceRatios: [[1, 1], [1, 1]] },
+  });
+  const available = 1000 - result.fees[0] - result.fees[1];
+  assert.deepEqual(result.w.map(row => row[0]), [4500, -4500]);
+  assert.ok(result.w[0][1] > 98 && result.w[0][1] < 100);
+  assert.ok(Math.abs(net(result.w, 1)) < 1e-9);
+  assert.ok(result.risk[0].gross + result.risk[1].gross <= 9.2 * available + 1e-6);
+  assert.ok(result.required <= 0.95 * available + 1e-6);
+});
+
+test('反手全量费用超过本金时缩小新仓，仍保留可行的减仓路径', async () => {
+  const result = await solve({
+    ...base, capital: 1000, maxGross: 50, horizonDays: 365, sigmas: 1,
+    accounts: ['a', 'b'].map(id => ({ id, mmr: 0.001, maxLeverage: 100, costRate: 0.015 })),
+    current: [[20_000], [-20_000]], cov: [[0.0001]], apr: [[1], [-1]],
+    execution: { minOrder: 10, priceRatios: [[1], [1]] },
+  });
+  const available = 1000 - result.fees[0] - result.fees[1];
+  assert.ok(available > 0 && available < 400);
+  assert.ok(result.w[0][0] < 0 && Math.abs(net(result.w, 0)) < 1e-9);
+  assert.ok(result.risk[0].gross + result.risk[1].gross <= 50 * available + 1e-6);
+  assert.ok(result.required <= 0.95 * available + 1e-6);
+});
+
 test('多标的稀疏可交易与非对称协方差输入：增量风险计算与全量 accountRisk 精确一致', async () => {
   const accs = [account('a1', 0.02), account('a2', 0.01), account('a3', 0.015), account('a4', 0.012)];
   const B = 8;

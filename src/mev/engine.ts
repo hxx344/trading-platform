@@ -560,7 +560,7 @@ export function createMevEngine({
       persist('revertHalt', reason); halt(reason);
     }
     if (weiToEth(account.balance) < settings.minWalletEth) halt(`热钱包余额 ${weiToEth(account.balance).toFixed(6)} ETH 低于下限 ${settings.minWalletEth}`);
-    headReady = head !== null && account.head >= head.number;
+    headReady = head !== null && account.head === head.number;
   }
 
   async function consider(

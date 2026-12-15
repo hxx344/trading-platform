@@ -674,6 +674,39 @@ async function persistedFixture(t: { after(fn: () => void): void }, paperAuto = 
 const stateUnavailable = (error: unknown) => error instanceof FundingBookError && error.code === 'state_unavailable';
 const accountInUse = (error: unknown) => error instanceof FundingBookError && error.code === 'account_in_use';
 
+test('冻结对冲仓逐一排除均超预算时，仍提交可行主规划与到期资金费', async t => {
+  const h = harness(t);
+  const settings = settingsFor({
+    accounts: DEFAULT_SETTINGS.accounts.slice(0, 2).map(account => ({ ...account, mmrPct: 0.1, maxLeverage: 100, takerBps: 0 })),
+    maxGrossLeverage: 20, slippageBps: 0,
+  });
+  h.engine.views.settings(settings);
+  await oneTick(h.engine);
+  const first = h.engine.views.state(), original = first.book!;
+  assert.ok(first.round, first.roundError ?? '应先建立对冲仓');
+  for (const base of settings.bases) {
+    const positions = original.accounts.map(account => account.positions.find(p => p.base === base)!);
+    assert.ok(Math.abs(positions[0]!.qty + positions[1]!.qty) < 1e-10);
+    const vol = first.risk!.vol[first.risk!.bases.indexOf(base)]!;
+    assert.ok(positions.reduce((sum, p) => sum + Math.abs(p.notional!) * vol * settings.safetySigma, 0) > settings.capital, `${base} 单独保留会超预算`);
+  }
+  // Lighter 两个持仓都在下架，价格和结算仍可读取。排除任意一个标的都不能再缩另一个冻结仓。
+  const quotes = h.market.source.quotes;
+  h.market.source.quotes = () => quotes().map(q => ({ ...q, delisting: q.exchange === 'lighter' }));
+  h.advance(HOUR);
+  await oneTick(h.engine);
+  const state = h.engine.views.state();
+  assert.equal(state.roundError, null);
+  assert.ok(state.round && state.round.id > first.round.id);
+  assert.ok(state.round.required <= state.round.capital * (1 - settings.reservePct / 100));
+  assert.deepEqual(state.round.bases, []);
+  assert.deepEqual(state.round.steps, []);
+  assert.deepEqual(state.book!.accounts.map(a => a.positions), original.accounts.map(a => a.positions));
+  const funding = original.accounts[0]!.positions.reduce((sum, p) => sum - p.notional! * APR.lighter![p.base]! / 8760, 0);
+  assert.ok(Math.abs(funding) > 1e-6);
+  assert.ok(Math.abs(state.book!.funding - original.funding - funding) < 1e-9);
+});
+
 test('旧模拟仓剩余权益已不够支付缩仓费用时，整轮保留原账本及历史', async t => {
   const f = await persistedFixture(t);
   try {

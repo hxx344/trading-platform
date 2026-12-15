@@ -57,10 +57,18 @@ export function buildPlan(input: PlanInput): PlanStep[] {
       if (delta === 0) continue;
       if (!leg || !(leg.price > 0) || !((leg.ref ?? leg.price) > 0)) throw new Error(`缺少 ${bases[b]} 调仓价格`);
       // 模拟盘没有交易所步长，逐腿保留五位有效数字会令一对多的对冲数量失衡。
-      const qty = Math.abs(delta) / (leg.ref ?? leg.price);
-      const reduce = Math.abs(to) < Math.abs(from) && to * from >= 0;
-      const step: PlanStep = { kind: 'order', account: accounts[a], base: bases[b], symbol: leg.symbol, side: delta > 0 ? 'buy' : 'sell', qty, price: leg.price, notional: qty * leg.price, reduce, ...(to === 0 ? { close: true } : {}) };
-      (reduce ? reductions : increases).push(step);
+      const append = (change: number, reduce: boolean, close: boolean) => {
+        const qty = Math.abs(change) / (leg.ref ?? leg.price);
+        (reduce ? reductions : increases).push({
+          kind: 'order', account: accounts[a], base: bases[b], symbol: leg.symbol, side: change > 0 ? 'buy' : 'sell',
+          qty, price: leg.price, notional: qty * leg.price, reduce, ...(close ? { close: true } : {}),
+        });
+      };
+      if (from * to < 0) {
+        // 反手先释放旧方向保证金，再划转、开新方向。
+        append(-from, true, true);
+        append(to, false, false);
+      } else append(delta, Math.abs(to) < Math.abs(from), to === 0);
     }
   }
   const byNotional = (left: PlanStep, right: PlanStep) => right.notional - left.notional;

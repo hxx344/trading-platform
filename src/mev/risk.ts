@@ -8,7 +8,9 @@ export interface TradingHead { number: number; hash: string; timestamp: number; 
 
 /** 异步模拟后还须核对原来的区块，不能借用新块或同高度另一分叉的时效。 */
 export function freshHead(head: TradingHead | null, at: number, expected?: TradingHead): head is TradingHead {
-  return head !== null && Number.isSafeInteger(head.timestamp) && at - head.timestamp * 1000 <= MAX_HEAD_LAG_SEC * 1000
+  if (!head || !Number.isSafeInteger(head.number) || head.number <= 0 || !Number.isSafeInteger(head.timestamp) || head.timestamp <= 0) return false;
+  const blockMs = head.timestamp * 1000;
+  return Number.isSafeInteger(blockMs) && blockMs <= at && at - blockMs <= MAX_HEAD_LAG_SEC * 1000
     && (!expected || (head.number === expected.number && head.hash === expected.hash && head.timestamp === expected.timestamp));
 }
 

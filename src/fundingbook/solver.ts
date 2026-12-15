@@ -10,6 +10,9 @@
 // 一遍（每个解都满足预算），留下净收入最高的那个。
 import { balanced, belowThreshold } from './plan.ts';
 
+/** 主规划遇到此错误须保留原账本，边际贡献的假设情形则仅缺少该项对照。 */
+export class InfeasibleBudgetError extends Error {}
+
 export interface SolveAccount { id: string; mmr: number; maxLeverage: number; /** 单边成交成本（手续费加滑点，小数）。 */ costRate: number }
 export interface SolveInput {
   accounts: readonly SolveAccount[];
@@ -339,21 +342,39 @@ export async function solve(input: SolveInput, pause: () => Promise<void> = asyn
     if (reverted && requiredOf(banded) <= limit + 1e-6 && grossOf(banded) <= Math.max(grossCap, grossOf(wOut)) + 1e-6) for (let a = 0; a < A; a++) wOut[a] = banded[a];
   }
   // 去掉小腿可能去掉了对冲。模拟成交还会扣费（含平旧仓），按扣费后的权益复核两条上限。
-  // 缩仓会改变交易费用，还可能产生新的小腿；每次整组配平再复核，无法满足约束则保留原账本。
   const fees = new Array<number>(A);
-  for (let attempt = 0; ; attempt++) {
+  function fitsBudget(): boolean {
     for (let a = 0; a < A; a++) fees[a] = wOut[a].reduce((sum, value, b) =>
       sum + Math.abs(value - current[a][b]) * (input.execution?.priceRatios[a][b] ?? 1) * accounts[a].costRate, 0);
     const remaining = capital - (input.execution ? fees.reduce((sum, fee) => sum + fee, 0) : 0);
     const prior = before > budget && before <= remaining * (1 - input.reserve / 2) ? before : 0;
     const riskLimit = input.execution ? Math.max(remaining * (1 - input.reserve), prior) : limit;
     const grossLimit = input.execution ? remaining * input.maxGross : Infinity;
-    const after = requiredOf(wOut), gross = grossOf(wOut);
-    if (remaining > 0 && after <= riskLimit + 1e-6 && gross <= grossLimit + 1e-6) break;
-    if (!(remaining > 0) || attempt >= 8) throw new Error('模拟成交扣费后无法满足风险预算或总名义上限，本轮保留原账本');
-    const scale = Math.min(riskLimit / after, grossLimit / gross) * 0.999;
-    for (let a = 0; a < A; a++) for (let b = 0; b < B; b++) if (!kept(b)) wOut[a][b] *= scale;
-    trimLegs();
+    return remaining > 0 && requiredOf(wOut) <= riskLimit + 1e-6 && grossOf(wOut) <= grossLimit + 1e-6;
+  }
+  if (!fitsBudget()) {
+    // 冻结仓占用不随比例变化，不能用组合总额之比缩仓。每次从原目标重算，只缩可交易仓。
+    const target = wOut.map(row => row.slice());
+    const fitsScale = (scale: number): boolean => {
+      for (let a = 0; a < A; a++) for (let b = 0; b < B; b++) if (!kept(b)) wOut[a][b] = target[a][b] * scale;
+      trimLegs();
+      return fitsBudget();
+    };
+    // 反手全量可能付不起费用，缩到零也可能失去冻结仓的对冲。先找可行比例，再向上二分。
+    let low = 0, high = 1;
+    if (!fitsScale(0)) {
+      for (let i = 31; i > 0; i--) {
+        if (fitsScale(i / 32)) { low = i / 32; break; }
+        high = i / 32;
+      }
+      if (low === 0) throw new InfeasibleBudgetError('模拟成交扣费后无法满足风险预算或总名义上限，本轮保留原账本');
+    }
+    for (let i = 0; i < 40; i++) {
+      const mid = (low + high) / 2;
+      if (fitsScale(mid)) low = mid;
+      else high = mid;
+    }
+    fitsScale(low); // 最后一次试探可能不可行，恢复已复核的仓位及其费用。
   }
   const finalRisk = wOut.map((row, a) => accountRisk(row, accounts[a], cov, sigmas));
   let income = 0, cost = 0;

@@ -22,7 +22,7 @@ import {
 } from '../src/cap-yt/model.ts';
 import { CAP_YT_MAX_MANUAL_HEDGES, createCapYtStore } from '../src/cap-yt/store.ts';
 import { createCapYtFeed } from '../src/cap-yt/feed.ts';
-import { createCapYtClients, type CapYtClients } from '../src/cap-yt/clients.ts';
+import { createCapYtClients, type CapPerpetualQuoteInput, type CapYtClients } from '../src/cap-yt/clients.ts';
 import { capYtHttp } from '../src/cap-yt/http.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
 import { createReadTokens, READ_SCOPES, readTokenAllows } from '../src/read-token.ts';
@@ -1277,6 +1277,38 @@ test('慢 OI 应答后按原时间选取有效的 CAP 价格，保留同轮新�
   const expired = await clients.fetchCapPriceAndFunding([first]);
   assert.equal(expired.capPriceUsd, null);
   assert.equal(expired.capPriceAt, null);
+});
+
+test('慢 OI 返回后同所可回退到新鲜盘口、最新成交或已读到的公开字段', async () => {
+  const at = CAP_YT_CAMPAIGN.startMs;
+  const platform = {
+    exchange: 'binance', base: 'CAP', symbol: 'CAPUSDT', mark: 0.10, markAt: at - 178_000,
+    bid: null, ask: null, last: null, fundingAt: at, fundingRate: 0.0003, fundingIntervalHours: 4, receivedAt: at,
+  };
+  const load = async (quote: CapPerpetualQuoteInput) => {
+    let clock = at;
+    return createCapYtClients({
+      now: () => clock,
+      fetchImpl: (async (input: string | URL) => {
+        const url = String(input);
+        if (url.includes('openInterest') || url.includes('tickers')) clock = at + 5000;
+        if (quote.exchange === 'gate' && url.includes('tickers')) return Response.json([{ mark_price: '0.12', funding_rate: '0.0004' }]);
+        return Response.json({});
+      }) as typeof fetch,
+    }).fetchCapPriceAndFunding([quote]);
+  };
+  const book = await load({ ...platform, bid: 0.108, ask: 0.112, bidAskAt: at });
+  assert.equal(book.capPriceUsd, 0.11);
+  assert.equal(book.capPriceAt, at);
+  const last = await load({ ...platform, last: 0.115, lastAt: at });
+  assert.equal(last.capPriceUsd, 0.115);
+  const gate = { ...platform, exchange: 'gate', symbol: 'CAP_USDT' };
+  const price = await load({ ...gate, fundingRate: null });
+  assert.equal(price.capPriceUsd, 0.12);
+  assert.equal(price.funding[0]?.source, 'public');
+  const rate = await load({ ...gate, mark: null, fundingAt: at - 298_000 });
+  assert.equal(rate.funding[0]?.fundingRatePeriod, 0.0004);
+  assert.equal(rate.funding[0]?.fundingAt, at);
 });
 
 test('CAP 价格和资金费按各自字段时间回退，行情接收与另一字段更新不能续期', async () => {

@@ -784,28 +784,26 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
     const venuesByKey = new Map<string, CapYtFundingVenueView>();
     const tNow = now();
 
-    for (const q of platformQuotes) {
-      if (!isPlatformCapQuote(q)) continue;
-      const key = q.exchange.trim().toLowerCase();
-      if (!key) continue;
+    function platformVenue(key: string, q: CapPerpetualQuoteInput, at: number): CapYtFundingVenueView {
+      const fresh = (ts: number | null | undefined, limit: number) =>
+        capYtFreshAt(ts, tNow, limit) && capYtFreshAt(ts, at, limit);
       // receivedAt 也会随费率更新，不能作为价格或费率的替代时间。
-      const markVal = capYtFreshAt(q.markAt, tNow, CAP_YT_PRICE_MAX_AGE_MS) ? toPos(q.mark) : null;
+      const markVal = fresh(q.markAt, CAP_YT_PRICE_MAX_AGE_MS) ? toPos(q.mark) : null;
       const bidVal = toPos(q.bid);
       const askVal = toPos(q.ask);
-      const mid = bidVal !== null && askVal !== null && capYtFreshAt(q.bidAskAt, tNow, CAP_YT_PRICE_MAX_AGE_MS)
+      const mid = bidVal !== null && askVal !== null && fresh(q.bidAskAt, CAP_YT_PRICE_MAX_AGE_MS)
         ? (bidVal + askVal) / 2 : null;
-      const last = capYtFreshAt(q.lastAt, tNow, CAP_YT_PRICE_MAX_AGE_MS) ? toPos(q.last) : null;
+      const last = fresh(q.lastAt, CAP_YT_PRICE_MAX_AGE_MS) ? toPos(q.last) : null;
       const freshMark = markVal ?? mid ?? last;
       const priceAt = markVal !== null ? q.markAt : mid !== null ? q.bidAskAt : q.lastAt;
 
       const fundingAt = q.fundingAt;
-      const fundingFresh = capYtFreshAt(fundingAt, tNow, CAP_YT_FUNDING_MAX_AGE_MS);
+      const fundingFresh = fresh(fundingAt, CAP_YT_FUNDING_MAX_AGE_MS);
       const rate = fundingFresh ? toFinite(q.fundingRate) : null;
       const intervalHours = fundingFresh ? toPos(q.fundingIntervalHours) : null;
       const annPct = rate !== null && intervalHours !== null ? rate * ((365 * 24) / intervalHours) * 100 : null;
-      if (freshMark === null && rate === null) continue;
 
-      venuesByKey.set(key, {
+      return {
         venue: VENUE_LABELS[key] ?? q.exchange,
         symbol: q.symbol,
         markPriceUsd: roundNum(freshMark, 5),
@@ -816,7 +814,18 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
         source: 'platform',
         updatedAt: (freshMark !== null ? priceAt : fundingAt) ?? null,
         fundingAt: rate !== null ? fundingAt : null,
-      });
+      };
+    }
+
+    const platformByKey = new Map<string, CapPerpetualQuoteInput>();
+    for (const q of platformQuotes) {
+      if (!isPlatformCapQuote(q)) continue;
+      const key = q.exchange.trim().toLowerCase();
+      if (!key) continue;
+      const venue = platformVenue(key, q, tNow);
+      if (venue.markPriceUsd === null && venue.fundingRatePeriod === null) continue;
+      platformByKey.set(key, q);
+      venuesByKey.set(key, venue);
     }
 
     const errors: string[] = [];
@@ -890,6 +899,13 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
           )
         : Promise.resolve([] as Array<readonly [string, number | null]>),
     ]);
+
+    // Re-evaluate the original candidates before merging public data. OI requests
+    // may outlive the preferred mark even though the book or last trade is fresh.
+    const selectedAt = now();
+    if (selectedAt !== tNow) {
+      for (const [key, q] of platformByKey) venuesByKey.set(key, platformVenue(key, q, selectedAt));
+    }
 
     let llamaPrice: number | null = null;
     let llamaAt: number | null = null;
@@ -996,8 +1012,6 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
       }
     }
 
-    // A price may have expired while the other venues or their OI were loading.
-    const selectedAt = now();
     const funding = [...venuesByKey.entries()]
       .sort(([a], [b]) => venueSortKey(a) - venueSortKey(b))
       .map(([, v]) => capYtVenueAt(v, selectedAt, CAP_YT_PRICE_MAX_AGE_MS));

@@ -674,7 +674,7 @@ function FundingArbDetailViewPanel({
                     {stabilityGradeLabel(pair.stability?.grade)}
                   </span>
                   {pair.stability
-                    ? ` · 同向 ${pair.stability.sameDirPct !== null ? `${(pair.stability.sameDirPct * 100).toFixed(0)}%` : '—'} · 翻转 ${pair.stability.flips} 次`
+                    ? ` · 同向 ${pair.stability.sameDirPct !== null ? `${pair.stability.sameDirPct.toFixed(0)}%` : '—'} · 翻转 ${pair.stability.flips} 次`
                     : ' · 累积 15 分钟历史桶中'}
                 </span>
               </div>
@@ -1553,7 +1553,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
                           </div>
                           {row.stability ? (
                             <span className="funding-arb-cell-sub">
-                              同向 {row.stability.sameDirPct !== null ? `${(row.stability.sameDirPct * 100).toFixed(0)}%` : '—'}
+                              同向 {row.stability.sameDirPct !== null ? `${row.stability.sameDirPct.toFixed(0)}%` : '—'}
                               {' · '}翻转 {row.stability.flips} · {row.stability.samples} 桶
                             </span>
                           ) : (

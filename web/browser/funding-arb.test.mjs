@@ -20,6 +20,7 @@ async function startFundingArbSite(t, size) {
   const clock = Date.UTC(2026, 11, 15, 10, 0, 0);
   const latestBucket = fundingArbBucketFloor(clock);
   const sentTests = [];
+  let feedRef;
 
   const site = await serve(t, async h => {
     // 预置 24 小时 15m 历史桶（96 点）+ 1 条自选 CAP（Bybit / Binance -> 更优腿 Lighter）
@@ -104,6 +105,7 @@ async function startFundingArbSite(t, size) {
       alertSendTest: async text => { sentTests.push(text); },
       log: () => {},
     });
+    feedRef = feed;
     t.after(() => feed.close());
     await feed.sampleOnce();
 
@@ -123,7 +125,7 @@ async function startFundingArbSite(t, size) {
   });
 
   const page = await openPage(t, browser, site, size);
-  return { site, page, sentTests };
+  return { site, page, sentTests, feed: feedRef };
 }
 
 async function assertCleanLayout(page, label) {
@@ -137,7 +139,7 @@ async function assertCleanLayout(page, label) {
 
 describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
   test('桌面 1280×800：总览筛选、自选 CRUD、更优腿详情走势、已结算核验、飞书告警与严格 CSP', async t => {
-    const { site, page, sentTests } = await startFundingArbSite(t, viewport);
+    const { site, page, sentTests, feed } = await startFundingArbSite(t, viewport);
     await page.goto(`${site.origin}/#/funding-arb`);
     await page.getByRole('heading', { name: '跨所资金费套利监控' }).waitFor();
 
@@ -145,9 +147,12 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     await page.getByRole('button', { name: /12 所健康/ }).click();
     await page.getByRole('heading', { name: '12 所数据源健康状态' }).waitFor();
 
-    // 2) 自选区域呈现预置 CAP 与更优腿推荐
+    // 2) 自选区域呈现预置 CAP 与更优腿推荐；机会榜同向率按 0-100% 展示（绝不放大 100 倍）
     await page.getByText('发现更优腿：').waitFor();
     assert.ok(await page.locator('a[href="#/native-spread/CAPUSDT/lighter/binance"]').first().isVisible());
+    const capRowText = await page.locator('section[aria-label="全市场跨所资金费机会榜"] tbody tr', { hasText: 'CAP' }).first().innerText();
+    assert.match(capRowText, /同向 100%/);
+    assert.doesNotMatch(capRowText, /10000%/);
 
     // 3) Kraken BTC 组合不得出现原生跨所跳转链接
     const btcRow = page.locator('section[aria-label="全市场跨所资金费机会榜"] tbody tr', { hasText: 'BTC' }).first();
@@ -174,21 +179,43 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     await page.getByRole('button', { name: '确认移除' }).click();
     await page.waitForFunction(() => document.querySelectorAll('.funding-arb-watch-card').length === 1);
 
-    // 6) 飞书告警折叠面板：展开、启用保存、发送测试卡片
+    // 6) 飞书告警折叠面板：展开、启用保存、409 冲突后「载入最新配置」同步新版 revision 再保存、发送测试卡片
     await page.getByRole('button', { name: '飞书告警设置' }).click();
     await page.getByRole('heading', { name: /飞书监控与告警/ }).waitFor();
     await page.getByLabel('启用跨所资金费套利飞书告警总开关').check();
     await page.getByRole('button', { name: '保存告警配置' }).click();
     await page.getByText('告警配置已保存（修订号 #1）').waitFor();
+
+    // 模拟另一标签页将修订号推进到 #2（最低净年化改为 66%），同时当前表单处于脏草稿状态（45%）
+    await page.getByLabel('最低净年化 (%)').fill('45');
+    feed.saveAlerts({
+      expectedRevision: 1,
+      config: { ...feed.alertsView().config, oppMinGapAnnPct: 66 },
+    });
+    await page.getByRole('button', { name: '保存告警配置' }).click();
+    await page.getByText(/告警配置已被其他页面修改/).waitFor();
+    await page.getByRole('button', { name: '载入最新配置' }).click();
+    await page.waitForFunction(() => {
+      const el = document.querySelector('#fa-opp-min-gap');
+      return el && el.value === '66';
+    });
+    await page.getByText('修订 #2').waitFor();
+    await page.getByLabel('最低净年化 (%)').fill('55');
+    await page.getByRole('button', { name: '保存告警配置' }).click();
+    await page.getByText('告警配置已保存（修订号 #3）').waitFor();
+
     await page.getByRole('button', { name: '发送测试卡片' }).click();
     await page.getByText(/测试卡片已发送至/).waitFor();
     assert.equal(sentTests.length, 1);
 
     await assertCleanLayout(page, '桌面总览');
 
-    // 7) 进入 CAP 单币详情页：验证 3 线 SvgPlot、已结算核验、12 所矩阵与方向互换
+    // 7) 进入 CAP 单币详情页：验证 3 线 SvgPlot、同向率 100%、已结算核验、12 所矩阵与方向互换
     await page.goto(`${site.origin}/#/funding-arb/crypto/CAP`);
     await page.getByRole('heading', { name: 'CAP 跨所资金费详情' }).waitFor();
+    const detailText = await page.locator('.funding-arb-kpi-grid').first().innerText();
+    assert.match(detailText, /同向 100%/);
+    assert.doesNotMatch(detailText, /10000%/);
     await page.locator('.funding-arb-plot-box svg.svg-plot-surface').waitFor();
     await page.getByRole('heading', { name: /已结算真实资金费率按需核验/ }).waitFor();
     await page.getByRole('heading', { name: /全场所横向对比矩阵/ }).waitFor();

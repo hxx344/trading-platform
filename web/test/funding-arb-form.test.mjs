@@ -185,7 +185,22 @@ test('fundingArbNativeHref 严格复用原生跨所资格校验（覆盖正常/K
     '#/native-spread/BTCUSDT/hyperliquid/binance',
   );
 
-  // 7) 股票未通过 verifiedEquityBase 校验时禁止跳转
+  // 7) 股票：Variational + 已核实对手所（如 AAPL on rh-lighter，USDG 结算）允许原生跳转，未核实股票禁止跳转
+  assert.equal(
+    fundingArbNativeHref({
+      symbol: 'AAPL',
+      category: 'equity',
+      longVenue: 'variational',
+      shortVenue: 'rh-lighter',
+      longSymbol: 'AAPL',
+      shortSymbol: 'AAPL',
+      longQuoteCurrency: 'USDC',
+      shortQuoteCurrency: 'USDG',
+      longScaled: false,
+      shortScaled: false,
+    }),
+    '#/native-spread/AAPLUSDT/variational/rh-lighter',
+  );
   assert.equal(
     fundingArbNativeHref({
       symbol: 'FAKEEQ',
@@ -194,7 +209,7 @@ test('fundingArbNativeHref 严格复用原生跨所资格校验（覆盖正常/K
       shortVenue: 'variational',
       longSymbol: 'FAKEEQ',
       shortSymbol: 'FAKEEQ',
-      longQuoteCurrency: 'USDC',
+      longQuoteCurrency: 'USDG',
       shortQuoteCurrency: 'USDC',
       longScaled: false,
       shortScaled: false,

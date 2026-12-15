@@ -62,12 +62,19 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
 
   const reloadLatest = useCallback(async () => {
     setFeedback(null);
-    await alertsRes.refresh();
-    if (alertsRes.data) {
-      setDraft(draftFromAlertConfig(alertsRes.data.config));
-      setBaseRevision(alertsRes.data.revision);
+    try {
+      const fresh = await api<FundingArbAlertsView>(FUNDING_ARB_ALERTS_PATH, { timeoutMs: FUNDING_ARB_READ_TIMEOUT_MS });
+      alertsRes.commit(fresh);
+      setDraft(draftFromAlertConfig(fresh.config));
+      setBaseRevision(fresh.revision);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        onExpired();
+        return;
+      }
+      setFeedback({ tone: 'error', text: error instanceof Error ? error.message : '载入最新告警配置失败' });
     }
-  }, [alertsRes]);
+  }, [alertsRes, onExpired]);
 
   const resetDraft = useCallback(() => {
     if (!data) return;

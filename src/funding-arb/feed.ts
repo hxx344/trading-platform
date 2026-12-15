@@ -164,24 +164,29 @@ function summarizeSettledRecords(
       }
     }
     if (count === 0) return { count: 0, sumPct: null, ann: null };
-    // 若 coverage 明确覆盖不足该窗口的 80%，仍然返回累计但由上层状态标明 partial
     const sumPct = round6(sum * 100);
-    const ann = round6(sum * (8760 / hours));
+    // 若已知覆盖起点晚于该统计窗口起点，仅返回已发生累计值，不按满窗口分母摊薄年化
+    const windowCovered = coverageFrom === undefined || coverageFrom === null || coverageFrom <= from;
+    const ann = windowCovered ? round6(sum * (8760 / hours)) : null;
     return { count, sumPct, ann };
   };
 
   const w24 = calc(24);
   const w72 = calc(72);
   const w168 = calc(168);
-  const effectiveStatus = status === 'ready' && coverageFrom !== undefined && coverageFrom !== null && coverageFrom > now - 24 * HOUR_MS
+  const coverageIncomplete = coverageFrom !== undefined && coverageFrom !== null && coverageFrom > now - 168 * HOUR_MS;
+  const effectiveStatus = status === 'ready' && coverageIncomplete
     ? 'partial'
     : status;
+  const effectiveReason = reason || (effectiveStatus === 'partial' && coverageIncomplete
+    ? '已结算历史覆盖不足 7 天，较长窗口年化暂不摊薄计算'
+    : '');
 
   return {
     venue,
     symbol,
     status: effectiveStatus,
-    reason,
+    reason: effectiveReason,
     count24h: w24.count,
     count3d: w72.count,
     count7d: w168.count,
@@ -332,7 +337,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
   let lastTestAlertAt = 0;
 
   // 单腿 legFunding 短期内存缓存（仅在无法经 fundingHistory 缓存配对时使用，5 分钟过期，上限 60 条）
-  const singleLegSettledCache = new Map<string, { fetchedAt: number; records: { time: number; rate: number }[] }>();
+  const singleLegSettledCache = new Map<string, { fetchedAt: number; coverageFrom: number; records: { time: number; rate: number }[] }>();
 
   function currentAlertConfig(): FundingArbAlertConfig {
     return decodeStoredAlertConfig(store.getAlertConfigRow().configJson);
@@ -504,8 +509,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     let varScreenerFallback: VarScreenerView | null = null;
     if (!varDir && options.readVarScreener) {
       try {
-        const timeout = AbortSignal.timeout(5_000);
-        const combined = signal ? anySignal([signal, stopController.signal, timeout]) : anySignal([stopController.signal, timeout]);
+        const combined = anySignal([signal, stopController.signal], 5_000);
         varScreenerFallback = await options.readVarScreener(combined);
       } catch {
         varScreenerFallback = null;
@@ -545,12 +549,21 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     const cacheKey = `${leg.venue}:${leg.contractSymbol}`;
     const cached = singleLegSettledCache.get(cacheKey);
     if (cached && ts - cached.fetchedAt <= SETTLED_SINGLE_LEG_CACHE_MS) {
-      return summarizeSettledRecords(leg.venue, leg.contractSymbol, cached.records, ts, 'ready', '', cached.fetchedAt, ts - 7 * 86_400_000);
+      const hasRecords = cached.records.length > 0;
+      return summarizeSettledRecords(
+        leg.venue,
+        leg.contractSymbol,
+        cached.records,
+        ts,
+        hasRecords ? 'ready' : 'partial',
+        hasRecords ? '' : '近 7 天暂无已结算记录',
+        cached.fetchedAt,
+        cached.coverageFrom,
+      );
     }
 
     try {
-      const timeout = AbortSignal.timeout(SETTLED_FETCH_TIMEOUT_MS);
-      const combined = signal ? anySignal([signal, stopController.signal, timeout]) : anySignal([stopController.signal, timeout]);
+      const combined = anySignal([signal, stopController.signal], SETTLED_FETCH_TIMEOUT_MS);
       const mid = Math.floor(ts - SETTLED_CHUNK_MS);
       const from = Math.floor(ts - 7 * 86_400_000);
       const [older, newer] = await Promise.all([
@@ -560,7 +573,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       const dedup = new Map<number, number>();
       for (const r of [...older, ...newer]) dedup.set(r.time, r.rate);
       const merged = [...dedup.entries()].sort(([a], [b]) => a - b).map(([time, rate]) => ({ time, rate }));
-      singleLegSettledCache.set(cacheKey, { fetchedAt: ts, records: merged });
+      singleLegSettledCache.set(cacheKey, { fetchedAt: ts, coverageFrom: from, records: merged });
       if (singleLegSettledCache.size > 60) {
         const oldestKey = singleLegSettledCache.keys().next().value;
         if (oldestKey) singleLegSettledCache.delete(oldestKey);

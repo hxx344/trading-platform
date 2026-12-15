@@ -230,7 +230,7 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
           category: parsed.category,
           venue: item.venue,
           contractSymbol: item.symbol,
-          quoteCurrency: item.venue === 'hyperliquid' ? 'USDC' : 'USDT',
+          quoteCurrency: item.venue === 'hyperliquid' || item.symbol.endsWith('USDC') ? 'USDC' : 'USDT',
           monitorBase: null,
           annualized: item.annualized,
           rate: item.rate,

@@ -174,7 +174,11 @@ export function fundingArbNativeHref(row: NativeJumpInput | null | undefined): s
       return null;
     }
     if (row.category === 'equity') {
-      if (verifiedEquityBase(rawVenue, contractSymbol) !== ticker) return null;
+      if (rawVenue === 'variational') {
+        if (knownEquityTickerOf(ticker) !== ticker) return null;
+      } else if (verifiedEquityBase(rawVenue, contractSymbol) !== ticker) {
+        return null;
+      }
     }
   }
 

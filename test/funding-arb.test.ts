@@ -176,6 +176,36 @@ test('快照归一化：12 所兼容、crypto/equity 严格隔离、计价优先
   });
   assert.equal(fallbackSnap.varSource, 'var_screener');
   assert.equal(fallbackSnap.byAsset.get('crypto:CAP')?.[0]?.venue, 'variational');
+
+  // 4 所公开 REST 回退：Binance USDC 合约保留 USDC 计价币
+  const restSnap = buildFundingArbSnapshot({
+    now,
+    monitorRunning: false,
+    monitorQuotes: [],
+    fallbackExternal: {
+      summary: {
+        source: 'public_rest',
+        updatedAt: now - 3_000,
+        matchedSymbols: 1,
+        venues: [{ id: 'binance', name: 'Binance', ok: true, count: 1, updatedAt: now - 3_000, error: null }],
+      },
+      byKey: new Map([
+        ['crypto:BTC', [{
+          venue: 'binance',
+          venueName: 'Binance',
+          symbol: 'BTCUSDC',
+          rate: 0.0001,
+          intervalHours: 8,
+          annualized: 0.1095,
+          nextAt: now + 3_600_000,
+          spreadBps: 1.0,
+          takerFeeBps: 4.0,
+        }]],
+      ]),
+    },
+    varDirectory: null,
+  });
+  assert.equal(restSnap.byAsset.get('crypto:BTC')?.[0]?.quoteCurrency, 'USDC');
 });
 
 test('核心数学：稳定性分级、方向反转、成本回本排序、盘口比价保护与更优腿切换回本', () => {
@@ -482,4 +512,84 @@ test('HTTP 安全红线与按需已结算核验：401/403 只读令牌/CSRF/exac
   assert.equal(dUnsupported.settled.status, 'unsupported');
   assert.equal(dUnsupported.settled.long.status, 'unsupported');
   assert.equal(dUnsupported.settled.short.status, 'unsupported');
+});
+
+test('已结算核验边界：空记录缓存命中保持 partial，且覆盖不足 7 天时不摊薄 3d/7d 年化', async t => {
+  const dir = makeTempDir();
+  const clock = Date.UTC(2026, 11, 15, 10, 0, 0);
+  let emptyCalls = 0;
+
+  // 1) 单腿 legFunding 返回空数组：首次与 5 分钟内缓存命中均须保持 partial 与空记录提示
+  const emptyFeed = createFundingArbFeed({
+    dir,
+    now: () => clock,
+    asyncHydrate: false,
+    perpetual: () => ({
+      running: () => true,
+      liveQuotes: () => [
+        makeQuote({ exchange: 'binance', symbol: 'NEWUSDT', base: 'NEW', fundingAt: clock - 1_000, bidAskAt: clock - 1_000, markAt: clock - 1_000 }),
+        makeQuote({ exchange: 'bybit', symbol: 'NEWUSDT', base: 'NEW', fundingAt: clock - 1_000, bidAskAt: clock - 1_000, markAt: clock - 1_000 }),
+      ],
+      async legFunding() {
+        emptyCalls++;
+        return [];
+      },
+    }),
+    enableExternalFallback: false,
+    log: () => {},
+  });
+  t.after(() => {
+    emptyFeed.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await emptyFeed.sampleOnce();
+  const e1 = await emptyFeed.detailView('crypto:NEW', { longVenue: 'bybit', shortVenue: 'binance', hours: 72 });
+  assert.ok(e1.settled);
+  assert.equal(e1.settled.status, 'partial');
+  assert.equal(e1.settled.long.status, 'partial');
+  assert.match(e1.settled.long.reason, /暂无已结算记录/);
+  const callsAfter1 = emptyCalls;
+  const e2 = await emptyFeed.detailView('crypto:NEW', { longVenue: 'bybit', shortVenue: 'binance', hours: 72 });
+  assert.ok(e2.settled);
+  assert.equal(emptyCalls, callsAfter1, '空结果命中 5 分钟缓存不应重复请求');
+  assert.equal(e2.settled.long.status, 'partial', '缓存命中空记录时必须维持 partial');
+  assert.match(e2.settled.long.reason, /暂无已结算记录/);
+
+  // 2) fundingHistory 仅覆盖近 48h：24h 年化正常计算，但 3d/7d 年化必须为 null 且状态标 partial
+  const partialFeed = createFundingArbFeed({
+    now: () => clock,
+    asyncHydrate: false,
+    perpetual: () => ({
+      running: () => true,
+      liveQuotes: () => [
+        makeQuote({ exchange: 'binance', symbol: 'YOUNGUSDT', base: 'YOUNG', fundingAt: clock - 1_000, bidAskAt: clock - 1_000, markAt: clock - 1_000 }),
+        makeQuote({ exchange: 'bybit', symbol: 'YOUNGUSDT', base: 'YOUNG', fundingAt: clock - 1_000, bidAskAt: clock - 1_000, markAt: clock - 1_000 }),
+      ],
+      async fundingHistory() {
+        const covFrom = clock - 48 * 3_600_000;
+        const recs = [
+          { time: clock - 36 * 3_600_000, rate: 0.0005 },
+          { time: clock - 12 * 3_600_000, rate: 0.0005 },
+        ];
+        return {
+          schemaVersion: 1,
+          generatedAt: clock,
+          legs: {
+            'bybit:YOUNGUSDT': { key: 'bybit:YOUNGUSDT', exchange: 'bybit', symbol: 'YOUNGUSDT', identity: 'bybit:YOUNGUSDT', status: 'ready', backfillComplete: true, fetchedAt: clock - 1_000, coverage: { from: covFrom, to: clock }, records: recs, error: '' },
+            'binance:YOUNGUSDT': { key: 'binance:YOUNGUSDT', exchange: 'binance', symbol: 'YOUNGUSDT', identity: 'binance:YOUNGUSDT', status: 'ready', backfillComplete: true, fetchedAt: clock - 1_000, coverage: { from: covFrom, to: clock }, records: recs, error: '' },
+          },
+        };
+      },
+    }),
+    enableExternalFallback: false,
+    log: () => {},
+  });
+  t.after(() => partialFeed.close());
+  await partialFeed.sampleOnce();
+  const p = await partialFeed.detailView('crypto:YOUNG', { longVenue: 'bybit', shortVenue: 'binance', hours: 72 });
+  assert.ok(p.settled);
+  assert.equal(p.settled.long.status, 'partial');
+  assert.ok(p.settled.long.ann24h !== null, '48h 覆盖包含完整 24h 窗口');
+  assert.equal(p.settled.long.ann3d, null, '48h 覆盖不足 72h 时不得摊薄 3d 年化');
+  assert.equal(p.settled.long.ann7d, null, '48h 覆盖不足 168h 时不得摊薄 7d 年化');
 });

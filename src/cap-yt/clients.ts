@@ -453,7 +453,7 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
           if (isRecord(item)) {
             const directUsd = toNonNeg(item.oiUsd);
             const oiCcy = toNonNeg(item.oiCcy);
-            oiUsd = directUsd ?? (oiCcy !== null && existing.markPriceUsd !== null ? oiCcy * existing.markPriceUsd : null);
+            oiUsd = directUsd ?? (oiCcy !== null && existing.markPriceUsd !== null && existing.markPriceUsd > 0 ? oiCcy * existing.markPriceUsd : null);
           }
           break;
         }
@@ -486,7 +486,10 @@ export function createCapYtClients(options: CapYtClientsOptions = {}): CapYtClie
             fetchOiJson(fetcher, CAP_YT_URLS.gateTickerUrl, { signal, timeoutMs: oiTimeoutMs, label: 'Gate CAP 未平仓量' }),
             cached
               ? Promise.resolve(null)
-              : fetchOiJson(fetcher, CAP_YT_URLS.gateContractUrl, { signal, timeoutMs: oiTimeoutMs, label: 'Gate CAP 合约' }).catch(() => null),
+              : fetchOiJson(fetcher, CAP_YT_URLS.gateContractUrl, { signal, timeoutMs: oiTimeoutMs, label: 'Gate CAP 合约' }).catch(err => {
+                  if (err instanceof HttpStatusError && (err.status === 429 || err.status === 418 || err.status === 451)) throw err;
+                  return null;
+                }),
           ]);
           const spec = updateGateContractCache(contractRaw, tNow) ?? cached;
           const ticker = Array.isArray(tickersRaw) ? tickersRaw[0] : null;

@@ -181,6 +181,33 @@ test('回补完成后规划一轮并记入模拟盘：在 Lighter 做空 BTC，�
   assert.deepEqual(engine.views.round(round.id), round);
 });
 
+for (const paperAuto of [false, true]) test(`模拟成交扣费后满足账户资金、风险预算与总名义上限（自动记账 ${paperAuto}）`, async t => {
+  const h = harness(t, { price: venue => venue === 'lighter' ? 99_500 : 100_500 });
+  const settings = settingsFor({
+    bases: ['BTC'], capital: 1000, reservePct: 0, maxGrossLeverage: 4, minLegUsd: 50, horizonDays: 365, slippageBps: 100,
+    accounts: DEFAULT_SETTINGS.accounts.slice(0, 2).map(account => ({ ...account, takerBps: 50 })), paperAuto,
+  });
+  h.engine.views.settings(settings);
+  await oneTick(h.engine);
+  const state = h.engine.views.state(), round = state.round!, book = state.book!;
+  assert.ok(round, state.roundError ?? '本轮应生成规划');
+  const cost = round.steps.filter(step => step.kind === 'order').reduce((sum, step) => sum + step.notional * 0.015, 0);
+  assert.ok(cost > 50);
+  const available = round.capital - cost;
+  assert.ok(round.gross <= available * settings.maxGrossLeverage + 1e-6);
+  assert.ok(round.required <= available + 1e-6);
+  assert.ok(Math.abs(round.accounts.reduce((sum, account) => sum + account.equity, 0) - available) < 1e-6);
+  for (const account of round.accounts) {
+    assert.ok(account.equity >= account.required - 1e-6);
+    const actual = book.accounts.find(row => row.id === account.id)!;
+    if (paperAuto) {
+      assert.equal(actual.equity, account.equity);
+      assert.ok(Math.abs(actual.positions[0]!.qty - account.positions[0]!.qty) < 1e-12);
+    } else assert.deepEqual(actual.positions, []);
+  }
+  assert.ok(Math.abs(book.fees - (paperAuto ? cost : 0)) < 1e-6);
+});
+
 for (const missing of [false, true]) test('资金费组合的真实规划经只读 HTTP 与 MCP 保留轮次、金额和可钻取的历史' + (missing ? '（一所缺失）' : ''), async t => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-read-fundingbook-')), now = () => START;
   const market = fakeMarket(now, { fail: venue => missing && venue === 'lighter' });
@@ -646,6 +673,22 @@ async function persistedFixture(t: { after(fn: () => void): void }, paperAuto = 
 
 const stateUnavailable = (error: unknown) => error instanceof FundingBookError && error.code === 'state_unavailable';
 const accountInUse = (error: unknown) => error instanceof FundingBookError && error.code === 'account_in_use';
+
+test('旧模拟仓剩余权益已不够支付缩仓费用时，整轮保留原账本及历史', async t => {
+  const f = await persistedFixture(t);
+  try {
+    const value = JSON.parse(f.db.prepare("SELECT json FROM state WHERE key='book'").get()!.json as string) as PaperBook;
+    for (const account of Object.values(value.accounts)) account.cash = 0.01;
+    f.db.prepare("UPDATE state SET json=? WHERE key='book'").run(JSON.stringify(value));
+    const engine = f.restart(), before = f.snapshot();
+    engine.views.plan();
+    await oneTick(engine);
+    const state = engine.views.state();
+    assert.match(state.roundError ?? '', /扣费后无法满足/);
+    assert.equal(state.round, null);
+    assert.deepEqual(f.snapshot(), before);
+  } finally { f.close(); }
+});
 
 for (const paperAuto of [true, false]) test(`损坏账本在 paperAuto=${paperAuto} 时保留原始记录，仅确认重置后从新轮次继续`, async t => {
   const f = await persistedFixture(t, paperAuto);

@@ -6,7 +6,7 @@ import { AbiReader, isHex, type Hex } from './codec.ts';
 import { MAINNET_DEX_ROUTERS, WETH, type TokenInfo } from './chain.ts';
 import { selectFlashSource, type Cycle } from './cycles.ts';
 import { executeData, gridSizes, simulateBundleLocal } from './simulate.ts';
-import { planTransaction, type Settings } from './risk.ts';
+import { freshHead, planTransaction, type Settings, type TradingHead } from './risk.ts';
 import { sendRecorded, type ChainAccount } from './sender.ts';
 import type { RpcClient } from './rpc.ts';
 import type { MevStore } from './store.ts';
@@ -48,7 +48,7 @@ export interface MempoolBackrunContext {
     value: bigint;
     data: Hex;
   }, privateKey: string) => { raw: Hex; hash: Hex };
-  getHead: () => { number: number; baseFee: bigint } | null;
+  getHead: () => TradingHead | null;
   getAccount: () => ChainAccount | null;
   getSettings: () => Settings;
   getWatchedAddresses: () => ReadonlySet<string>;
@@ -108,7 +108,7 @@ export function createMempoolBackrunner(ctx: MempoolBackrunContext) {
     const capturedSession = ctx.currentLiveSession?.() ?? null;
     const head = ctx.getHead();
     const account = ctx.getAccount();
-    if (!head || !account) return { simulated: false, submitted: false, reason: '链上状态未就绪' };
+    if (!freshHead(head, now()) || !account) return { simulated: false, submitted: false, reason: '区块过期或链上状态未就绪' };
 
     inFlight += 1;
     try {
@@ -196,6 +196,7 @@ export function createMempoolBackrunner(ctx: MempoolBackrunContext) {
         const signedNonce = preSignAccount.nonce;
         const blocked = ctx.canSend(plan.worstCostWei, signedNonce);
         if (blocked) return { simulated: true, submitted: false, reason: blocked };
+        if (!freshHead(ctx.getHead(), now(), head)) return { simulated: true, submitted: false, reason: '区块已过期或变化' };
 
         const finalData = executeData(cycle, {
           flashSource, amountIn: probeSize, minProfit: plan.minProfit,
@@ -234,10 +235,8 @@ export function createMempoolBackrunner(ctx: MempoolBackrunContext) {
             return { simulated: true, submitted: false, reason: '实盘会话已切换' };
           }
           if (!sameSettings(ctx.getSettings(), settings)) return { simulated: true, submitted: false, reason: '风控参数已变化，取消发单' };
-          const freshHead = ctx.getHead();
           const freshAccount = ctx.getAccount();
-          if (!freshHead || !freshAccount) return { simulated: true, submitted: false, reason: '链上状态未就绪' };
-          if (freshHead.number >= Number(deadlineBlock)) return { simulated: true, submitted: false, reason: '目标区块窗口已过' };
+          if (!freshAccount) return { simulated: true, submitted: false, reason: '链上状态未就绪' };
           if (freshAccount.nonce !== signedNonce) return { simulated: true, submitted: false, reason: '账户 nonce 已推进，放弃旧签名' };
           const allowedNow = ctx.getAllowedTokens?.() ?? new Set(ctx.getTokens().keys());
           if (!cycle.hops.every(hop => allowedNow.has(hop.tokenIn) && allowedNow.has(hop.tokenOut))) {
@@ -247,9 +246,10 @@ export function createMempoolBackrunner(ctx: MempoolBackrunContext) {
           if (blockedNow) return { simulated: true, submitted: false, reason: blockedNow };
 
           const commitAt = now();
+          if (!freshHead(ctx.getHead(), commitAt, head)) return { simulated: true, submitted: false, reason: '区块已过期或变化' };
           ctx.store.transaction(() => {
             const opportunityId = ctx.store.addOpportunity({
-              at: commitAt, block: freshHead.number, cycleId: cycle.id, path, start: cycle.start, edgeBps: 0,
+              at: commitAt, block: head.number, cycleId: cycle.id, path, start: cycle.start, edgeBps: 0,
               amountIn: probeSize, profit: grossProfit, profitUsd: plan.profitUsd, bribeUsd: plan.bribeUsd,
               costUsd: plan.costUsd, netUsd: plan.netUsd, outcome: 'sent', sourceKind: 'mempool_backrun', reason: null,
             });

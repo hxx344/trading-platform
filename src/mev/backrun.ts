@@ -11,7 +11,7 @@ import type { Hex } from './codec.ts';
 import { UNISWAP_V4_POOL_MANAGER, WETH, type TokenInfo } from './chain.ts';
 import { cyclesTouchingPools, selectFlashSource, type Cycle } from './cycles.ts';
 import { bestSize, estimateCosts, executeData } from './simulate.ts';
-import { gate, planTransaction, utcDayStart, type Settings } from './risk.ts';
+import { freshHead, gate, planTransaction, utcDayStart, type Settings, type TradingHead } from './risk.ts';
 import type { RpcClient } from './rpc.ts';
 import type { MevStore } from './store.ts';
 import type { ChainAccount } from './sender.ts';
@@ -36,7 +36,7 @@ export interface MevShareBackrunContext {
     value: bigint;
     data: Hex;
   }, privateKey: string) => { raw: Hex; hash: Hex };
-  getHead: () => { number: number; baseFee: bigint } | null;
+  getHead: () => TradingHead | null;
   getAccount: () => ChainAccount | null;
   getSettings: () => Settings;
   getCycles: () => readonly Cycle[];
@@ -108,7 +108,7 @@ export function createMevShareBackrunner(ctx: MevShareBackrunContext) {
     const capturedSession = ctx.currentLiveSession?.() ?? null;
     const head = ctx.getHead();
     const account = ctx.getAccount();
-    if (!head || !account) return { attempted: false, submitted: false, reason: '链上状态未就绪' };
+    if (!freshHead(head, now()) || !account) return { attempted: false, submitted: false, reason: '区块过期或链上状态未就绪' };
 
     // V4 池只按精确 v4:${poolId} 匹配，排除裸 PoolManager 地址防止无关 V4 池 Swap 误触发全部 V4 环路
     const matchedKeys = new Set<string>([
@@ -191,10 +191,8 @@ export function createMevShareBackrunner(ctx: MevShareBackrunContext) {
             return { attempted: true, submitted: false, reason: '实盘会话已切换' };
           }
           if (!sameSettings(ctx.getSettings(), settings)) return { attempted: true, submitted: false, reason: '风控参数已变化，取消发单' };
-          const freshHead = ctx.getHead();
           const freshAccount = ctx.getAccount();
-          if (!freshHead || !freshAccount) return { attempted: true, submitted: false, reason: '链上状态未就绪' };
-          if (freshHead.number >= Number(target.deadlineBlock)) return { attempted: true, submitted: false, reason: '目标区块窗口已过' };
+          if (!freshAccount) return { attempted: true, submitted: false, reason: '链上状态未就绪' };
           const allowedNow = ctx.getAllowedTokens?.() ?? new Set(ctx.getTokens().keys());
           if (!cycle.hops.every(hop => allowedNow.has(hop.tokenIn) && allowedNow.has(hop.tokenOut))) {
             return { attempted: true, submitted: false, reason: '路径上的代币已移出白名单' };
@@ -207,6 +205,7 @@ export function createMevShareBackrunner(ctx: MevShareBackrunContext) {
           const { feeWei: spentTodayWei } = ctx.store.settledSince(utcDayStart(commitAt));
           const gated = gate({ settings, spentTodayWei, requiredWei: plan.worstCostWei, walletWei: freshAccount.balance, consecutiveReverts: 0 });
           if (gated) return { attempted: true, submitted: false, reason: gated.reason };
+          if (!freshHead(ctx.getHead(), now(), head)) return { attempted: true, submitted: false, reason: '区块已过期或变化' };
 
           const data = executeData(cycle, {
             flashSource,
@@ -238,7 +237,7 @@ export function createMevShareBackrunner(ctx: MevShareBackrunContext) {
 
           ctx.store.transaction(() => {
             const opportunityId = ctx.store.addOpportunity({
-              at: commitAt, block: freshHead.number, cycleId: cycle.id, path, start: cycle.start, edgeBps: 0,
+              at: commitAt, block: head.number, cycleId: cycle.id, path, start: cycle.start, edgeBps: 0,
               amountIn: best.amountIn, profit: best.profit, profitUsd: plan.profitUsd, bribeUsd: plan.bribeUsd,
               costUsd: plan.costUsd, netUsd: plan.netUsd, outcome: 'sent', sourceKind: 'mev_share', reason: null,
             });

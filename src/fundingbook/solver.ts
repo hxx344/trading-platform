@@ -8,6 +8,8 @@
 // 仓位（相关性对冲）就是这样进来的：它自己的 Δ收入 ≤ 0，但 −λ × Δ所需资金 > 0，腾出的预算再被息差仓位用掉。
 // 单一标的时目标对 w 是线性的，λ 稍高就一点不做、稍低就做满，没法靠二分 λ 收敛到预算上；所以对 λ 取一组值各解
 // 一遍（每个解都满足预算），留下净收入最高的那个。
+import { balanced, belowThreshold } from './plan.ts';
+
 export interface SolveAccount { id: string; mmr: number; maxLeverage: number; /** 单边成交成本（手续费加滑点，小数）。 */ costRate: number }
 export interface SolveInput {
   accounts: readonly SolveAccount[];
@@ -29,6 +31,8 @@ export interface SolveInput {
   hold?: readonly boolean[];
   /** 不交易带（小数）：一个标的各腿的调整都小于它单边名义金额的这个比例时保持原样。 */
   band?: number;
+  /** 模拟成交时，在求解内按标的处理小额门槛，并用各腿实际成交价与参考价之比复核扣费后预算。 */
+  execution?: { minOrder: number; priceRatios: readonly (readonly number[])[] };
 }
 export interface AccountRisk { gross: number; sigma: number; mm: number; required: number }
 export interface Solution {
@@ -38,6 +42,8 @@ export interface Solution {
   income: number;
   /** 相对当前仓位新增敞口的往返成本（美元）。 */
   cost: number;
+  /** 本轮各账户实际调整（含减仓、平仓）的单边成交费用。 */
+  fees: number[];
   required: number;
   lambda: number;
 }
@@ -298,40 +304,56 @@ export async function solve(input: SolveInput, pause: () => Promise<void> = asyn
   }
 
   // 小于最小单腿金额的腿去掉；由此多出的净敞口从同方向最大的那条腿上减掉，减不掉就整个标的不做。
-  for (let b = 0; b < B; b++) {
-    if (kept(b)) continue;
-    for (let a = 0; a < A; a++) if (wOut[a][b] !== 0 && Math.abs(wOut[a][b]) < minLeg) wOut[a][b] = 0;
-    let net = 0;
-    for (let a = 0; a < A; a++) net += wOut[a][b];
-    if (Math.abs(net) < 1e-9) continue;
-    let target = -1;
-    for (let a = 0; a < A; a++) if (wOut[a][b] * net > 0 && (target < 0 || Math.abs(wOut[a][b]) > Math.abs(wOut[target][b]))) target = a;
-    if (target >= 0 && Math.abs(wOut[target][b]) - Math.abs(net) >= minLeg) wOut[target][b] -= net;
-    else for (let a = 0; a < A; a++) wOut[a][b] = 0;
+  function trimLegs(): void {
+    for (let b = 0; b < B; b++) {
+      if (kept(b)) continue;
+      let net = 0, gross = 0;
+      for (let a = 0; a < A; a++) {
+        if (Math.abs(wOut[a][b]) < minLeg) wOut[a][b] = 0;
+        net += wOut[a][b]; gross += Math.abs(wOut[a][b]);
+      }
+      if (balanced(net, gross)) continue;
+      let target = -1;
+      for (let a = 0; a < A; a++) if (wOut[a][b] * net > 0 && (target < 0 || Math.abs(wOut[a][b]) > Math.abs(wOut[target][b]))) target = a;
+      if (target >= 0 && Math.abs(wOut[target][b]) - Math.abs(net) >= minLeg) wOut[target][b] -= net;
+      else for (let a = 0; a < A; a++) wOut[a][b] = 0;
+    }
   }
+  trimLegs();
   const requiredOf = (rows: readonly (readonly number[])[]): number => rows.reduce((sum, row, a) => sum + accountRisk(row, accounts[a], cov, sigmas).required, 0);
   const grossOf = (rows: readonly (readonly number[])[]): number => rows.reduce((sum, row) => sum + row.reduce((part, value) => part + Math.abs(value), 0), 0);
   // 不交易带：一个标的各腿的调整都小于它单边名义金额的 band（且小于最小单腿金额的也算）时保持原样。没有它，
   // 价格每跌一点、所需资金每降一点就会加一点仓，涨回来又按比例缩，手续费来回付。保持原样后超出预算就不用它。
-  const band = input.band ?? 0;
-  if (band > 0) {
+  const band = input.band ?? 0, minOrder = input.execution?.minOrder ?? 0;
+  if (band > 0 || minOrder > 0) {
     const banded = wOut.map(row => row.slice());
     let reverted = false;
     for (let b = 0; b < B; b++) {
       if (kept(b) || b === excludeBase) continue;
-      let side = 0, delta = 0, open = false;
-      for (let a = 0; a < A; a++) { side += Math.abs(current[a][b]) / 2; delta = Math.max(delta, Math.abs(wOut[a][b] - current[a][b])); if (wOut[a][b] !== 0) open = true; }
-      if (!open || side === 0 || delta === 0 || delta >= Math.max(minLeg, band * side)) continue;
+      const side = current.reduce((sum, row) => sum + Math.abs(row[b]) / 2, 0);
+      const threshold = band > 0 && side > 0 ? Math.max(minOrder, minLeg, band * side) : minOrder;
+      if (!belowThreshold(current, wOut, b, threshold)) continue;
       for (let a = 0; a < A; a++) banded[a][b] = current[a][b];
       reverted = true;
     }
     if (reverted && requiredOf(banded) <= limit + 1e-6 && grossOf(banded) <= Math.max(grossCap, grossOf(wOut)) + 1e-6) for (let a = 0; a < A; a++) wOut[a] = banded[a];
   }
-  // 去掉小腿可能去掉了对冲、让账户的波动金额变大：复核一遍，超出就按比例缩回（保持不动的标的不缩）。
-  const after = requiredOf(wOut);
-  if (after > limit + 1e-6) {
-    const scale = limit / after * 0.999;
+  // 去掉小腿可能去掉了对冲。模拟成交还会扣费（含平旧仓），按扣费后的权益复核两条上限。
+  // 缩仓会改变交易费用，还可能产生新的小腿；每次整组配平再复核，无法满足约束则保留原账本。
+  const fees = new Array<number>(A);
+  for (let attempt = 0; ; attempt++) {
+    for (let a = 0; a < A; a++) fees[a] = wOut[a].reduce((sum, value, b) =>
+      sum + Math.abs(value - current[a][b]) * (input.execution?.priceRatios[a][b] ?? 1) * accounts[a].costRate, 0);
+    const remaining = capital - (input.execution ? fees.reduce((sum, fee) => sum + fee, 0) : 0);
+    const prior = before > budget && before <= remaining * (1 - input.reserve / 2) ? before : 0;
+    const riskLimit = input.execution ? Math.max(remaining * (1 - input.reserve), prior) : limit;
+    const grossLimit = input.execution ? remaining * input.maxGross : Infinity;
+    const after = requiredOf(wOut), gross = grossOf(wOut);
+    if (remaining > 0 && after <= riskLimit + 1e-6 && gross <= grossLimit + 1e-6) break;
+    if (!(remaining > 0) || attempt >= 8) throw new Error('模拟成交扣费后无法满足风险预算或总名义上限，本轮保留原账本');
+    const scale = Math.min(riskLimit / after, grossLimit / gross) * 0.999;
     for (let a = 0; a < A; a++) for (let b = 0; b < B; b++) if (!kept(b)) wOut[a][b] *= scale;
+    trimLegs();
   }
   const finalRisk = wOut.map((row, a) => accountRisk(row, accounts[a], cov, sigmas));
   let income = 0, cost = 0;
@@ -340,7 +362,7 @@ export async function solve(input: SolveInput, pause: () => Promise<void> = asyn
     income += -wOut[a][b] * (apr[a][b] ?? 0) * hz;
     cost += accounts[a].costRate * 2 * increase(wOut[a][b], current[a][b]);
   }
-  return { w: wOut, risk: finalRisk, income, cost, required: finalRisk.reduce((sum, item) => sum + item.required, 0), lambda };
+  return { w: wOut, risk: finalRisk, income, cost, fees, required: finalRisk.reduce((sum, item) => sum + item.required, 0), lambda };
 }
 
 /** 把本金分给各账户：先给够所需资金，余下的按所需资金的比例分；没有仓位时全部放在第一个账户。 */

@@ -21,7 +21,7 @@ import {
 import { enumerateCycles, poolDepthUsd, rankCandidates, selectFlashSource, tokenPricesUsd, type Candidate, type Cycle } from './cycles.ts';
 import { expectedRuntimeCode } from './deploy-data.ts';
 import { discoverPools, readPoolSnapshot, readPoolStates, readToken, MAX_POOLS, MAX_TOKENS, type Pool, type PoolState } from './pools.ts';
-import { gate, parseSettings, planTransaction, storedSettings, utcDayStart, weiToEth, type Plan, type Settings } from './risk.ts';
+import { freshHead, gate, parseSettings, planTransaction, storedSettings, utcDayStart, weiToEth, type Plan, type Settings, type TradingHead } from './risk.ts';
 import type { RpcClient } from './rpc.ts';
 import { MAX_OPEN_PER_NONCE, sendRecorded, settleOpen, type ChainAccount } from './sender.ts';
 import { bestSize, estimateCosts, executeData } from './simulate.ts';
@@ -75,8 +75,7 @@ export interface MevEngineOptions {
 
 export const DIRECTORY_REFRESH_MS = 10 * 60_000;
 const DIRECTORY_RETRY_MS = 30_000;
-/** 以太坊主网 12s 出块：允许 2 个区块（24 秒）时间滞后。 */
-export const MAX_HEAD_LAG_SEC = 24;
+export { MAX_HEAD_LAG_SEC } from './risk.ts';
 export const RPC_DOWN_HALT_MS = 60_000;
 /** 主网 12s 出块窗口内，读到块后 8 秒内仍视为有效报价窗口。 */
 export const SEND_WINDOW_MS = 8_000;
@@ -126,9 +125,12 @@ export function createMevEngine({
   let liveCommand = 0;
   let sessionStartRow = 0;
   let directoryGeneration = 0;
-  let head: { number: number; hash: string; timestamp: number; baseFee: bigint; seenAt: number } | null = null;
+  let head: (TradingHead & { seenAt: number }) | null = null;
+  // RPC 成功仅说明节点可达。回退或尚未核对账户时，不向任何交易路径提供区块。
+  let headReady = false;
+  const tradingHead = () => headReady ? head : null;
   let account: ChainAccount | null = null;
-  let lagging = false, lastError: string | null = null, lastOkAt = 0;
+  let lastError: string | null = null, lastOkAt = 0;
   let lastControlAt = now();
   let pools: Pool[] = store.pools(), cycles: Cycle[] = [], directoryAt = 0, directoryError: string | null = null, directoryStale = true;
   let states = new Map<string, PoolState>(), prices = new Map<string, number>(), usable = new Set<string>();
@@ -446,7 +448,7 @@ export function createMevEngine({
   const activeSession = () => (live && !stopping ? liveSession : null);
   const mevShareBackrunner = createMevShareBackrunner({
     rpc, store, chainId, executor, operator, privateKey, identityPrivateKey, sign,
-    getHead: () => head, getAccount: () => account, getSettings: () => settings,
+    getHead: tradingHead, getAccount: () => account, getSettings: () => settings,
     getCycles: () => cycles, getTokens: tokenMap, getPrices: () => prices, getUsable: () => usable,
     isLive: () => live && !stopping, currentLiveSession: activeSession,
     getAllowedTokens: allowedTokensSet, tryAcquireSendLock, releaseSendLock,
@@ -455,7 +457,7 @@ export function createMevEngine({
   });
   const mempoolBackrunner = createMempoolBackrunner({
     rpc, sendRpc, store, chainId, executor, operator, privateKey, identityPrivateKey, sign,
-    getHead: () => head, getAccount: () => account, getSettings: () => settings,
+    getHead: tradingHead, getAccount: () => account, getSettings: () => settings,
     getWatchedAddresses: () => new Set(pools.map(p => p.address)),
     getTopCycles: () => cycles.filter(c => c.hops.every(h => usable.has(h.pool.id))),
     getTokens: tokenMap, getPrices: () => prices,
@@ -558,11 +560,12 @@ export function createMevEngine({
       persist('revertHalt', reason); halt(reason);
     }
     if (weiToEth(account.balance) < settings.minWalletEth) halt(`热钱包余额 ${weiToEth(account.balance).toFixed(6)} ETH 低于下限 ${settings.minWalletEth}`);
+    headReady = head !== null && account.head >= head.number;
   }
 
   async function consider(
     candidate: Candidate,
-    block: { number: number; baseFee: bigint; seenAt: number },
+    block: TradingHead & { seenAt: number },
     tokens: ReadonlyMap<string, TokenInfo>,
     sentThisBlock: { value: boolean },
     session: string | null,
@@ -655,6 +658,7 @@ export function createMevEngine({
     let signed: { raw: string; hash: string };
     try {
       if (!live || stopping || session !== liveSession || settings !== selectedSettings) return record('observed', null);
+      if (!freshHead(tradingHead(), now(), block)) return record('blocked', '模拟完成时区块已过期或变化');
       const data = executeData(cycle, {
         flashSource,
         amountIn: best.amountIn,
@@ -745,12 +749,14 @@ export function createMevEngine({
     const block = { number: Number(quantity(raw.number)), hash: lower(raw.hash), timestamp: Number(quantity(raw.timestamp)), baseFee: quantity(raw.baseFeePerGas), seenAt: at };
     lastOkAt = at; lastError = null;
 
-    // 同块但收到实时 Swap/Sync 日志时，增量刷新变更池子状态并重算触及环路
-    if (head && block.number <= head.number) {
-      if (block.number === head.number && block.hash !== head.hash) {
-        await settle(at);
-        head = block;
-      } else if (pendingLogPools.size && verification.ok && !lagging && pools.length) {
+    if (head && (block.number < head.number || (block.hash === head.hash && block.timestamp < head.timestamp))) {
+      headReady = false;
+      return false;
+    }
+    // 同哈希保留首次读取的时间。节点追平或上轮结算失败后，先重核账户再恢复交易。
+    if (head && block.number === head.number && block.hash === head.hash) {
+      if (!headReady) await settle(at);
+      if (pendingLogPools.size && verification.ok && freshHead(tradingHead(), now()) && pools.length) {
         const dirtyAddrs = pendingLogPools;
         pendingLogPools = new Set();
         const subset = pools.filter(p => dirtyAddrs.has(p.address));
@@ -763,19 +769,21 @@ export function createMevEngine({
       return false;
     }
 
+    const reorg = head?.number === block.number;
     head = block;
+    headReady = false;
     pendingLogPools.clear();
     states.clear(); prices.clear(); usable.clear();
     rebuildPoolViews();
-    counters.blocks++;
-    lagging = at / 1000 - block.timestamp > MAX_HEAD_LAG_SEC;
+    if (!reorg) counters.blocks++;
     await settle(at);
+    if (reorg) return false;
     dailySummary(at);
     if (live && at - verification.checkedAt >= REVERIFY_MS) await verify(true);
     if (!verification.ok) return true;
     const directoryInterval = directoryError === null ? DIRECTORY_REFRESH_MS : DIRECTORY_RETRY_MS;
     if (directoryStale || at - directoryAt >= directoryInterval) { await refreshDirectory(); store.prune(at); return true; }
-    if (lagging || !pools.length) return true;
+    if (!freshHead(tradingHead(), now(), block) || !pools.length) return true;
     const tag = toQuantity(block.number);
     updatePoolStates(await readPoolStates(rpc, pools, tag));
     for (const [id, until] of cooldownUntil) if (until <= at) cooldownUntil.delete(id);
@@ -786,7 +794,7 @@ export function createMevEngine({
     if (!candidates.length) return true;
     const tokens = tokenMap(), sentThisBlock = { value: false };
     for (const candidate of candidates) {
-      if (selectedSettings !== settings) break;
+      if (selectedSettings !== settings || !freshHead(tradingHead(), now(), block)) break;
       await consider(candidate, block, tokens, sentThisBlock, session, selectedSettings);
     }
     return true;
@@ -898,7 +906,7 @@ export function createMevEngine({
         checkedAt: at, network: 'ethereum', chainId: Number(chainId), executor, owner, operator,
         mode: live ? 'live' : 'observe', liveSession: live ? liveSession : null, liveSince, haltReason, fault, verification,
         head: head ? { number: head.number, ageSec: Math.max(0, Math.round(at / 1000 - head.timestamp)), baseFeeGwei: Number(head.baseFee) / 1e9 } : null,
-        lagging, rpcError: lastError, lastOkAt: lastOkAt || null,
+        lagging: head !== null && !freshHead(tradingHead(), at), rpcError: lastError, lastOkAt: lastOkAt || null,
         wallet: account ? { eth: weiToEth(account.balance), nonce: account.nonce } : null,
         worker: workerView(at),
         builders: builderStatViews(),
@@ -943,7 +951,7 @@ export function createMevEngine({
       if (!verified || !verification.ok) throw new MevError(409, 'not_verified', verification.reason ?? '合约核对未通过');
       if (!account || !head) throw new MevError(409, 'not_ready', '还没有读到链上状态，稍后再试');
       if (store.hasLegacyReceipts()) throw new MevError(409, 'not_ready', '正在逐批核对旧交易的规范链回执，完成后再启动实盘');
-      if (lagging) throw new MevError(409, 'lagging', '节点的最新区块落后，暂不能开始');
+      if (!freshHead(tradingHead(), now())) throw new MevError(409, 'lagging', '节点的最新区块落后或尚未核对，暂不能开始');
       if (weiToEth(account.balance) < settings.minWalletEth) throw new MevError(409, 'low_balance', `热钱包余额低于下限 ${settings.minWalletEth} ETH`);
       if ((seen.fault ?? null) !== fault || (seen.haltReason ?? null) !== haltReason) {
         throw new MevError(409, 'stale', '页面上的故障记录或停止原因已不是最新的，请刷新后重新确认');

@@ -469,6 +469,18 @@ test('多组持仓下的 AI 服务校验：允许不重叠新开仓、拦截同�
     // 6) If final close task of closeGroupId='all' ends unfilled, reopenUnfilled restores proposal to active
     env.service.reopenUnfilled('close-task-2');
     assert.equal(env.service.view().proposals.find(p => p.id === closeAll.proposal.id)!.status, 'active');
+
+    // An unrelated manual exit on the same group must not consume an expired proposal.
+    for (let i = 1; i <= 5; i++) {
+      env.aiStore.saveProposal({ ...closeAll.proposal, id: String(i).padStart(16, 'e'), status: 'invalid', createdAt: closeAll.proposal.createdAt + i });
+    }
+    env.advance(closeAll.proposal.expiresAt - env.now());
+    assert.equal(env.service.view().proposals[5]!.id, closeAll.proposal.id);
+    assert.equal(env.service.notice().pending, null);
+    const memory = env.aiStore.loadMemory();
+    env.service.markCloseExecuted('manual-after-expiry', 'group22222222');
+    assert.equal(env.aiStore.getProposal(closeAll.proposal.id)!.taskId, null, '到期后手动平仓不再归给旧提案');
+    assert.deepEqual(env.aiStore.loadMemory(), memory);
   } finally {
     await env.dispose();
   }

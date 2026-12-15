@@ -170,12 +170,20 @@ test('导航与期权页共享提示：受理、离线和后台恢复均丢弃�
 
 test('AI 预览占用账户期间保留发起提案，拒绝并发带入，到期、陈旧或已受理均作废', () => {
   const proposal = { id: 'p1', status: 'active' as const, expiresAt: 600 };
-  const data = { available: true, requestedAt: 10_000, now: 100, latest: { proposal, live: { executable: true } } };
+  const data = { available: true, account: { busy: false }, requestedAt: 10_000, now: 100, latest: { proposal, live: { executable: true, blockers: [] as string[] } } };
   assert.equal(aiPlanAccess(data, false, 10_010).canStart, true);
   data.latest.live.executable = false;
+  data.account.busy = true;
+  data.latest.live.blockers = ['正在生成预览'];
   assert.deepEqual(aiPlanAccess(data, false, 10_499), { activeId: 'p1', canStart: false, serverNow: 599 });
   assert.equal(aiPlanAccess(data, true, 10_499).activeId, null);
   assert.equal(aiPlanAccess(data, false, 10_500).activeId, null);
+  data.latest.live.blockers.push('行情已过期');
+  assert.equal(aiPlanAccess(data, false, 10_499).activeId, null, '同时有其他拦截时取消预览');
+  data.account.busy = false;
+  data.latest.live.blockers = ['目标组已消失'];
+  assert.equal(aiPlanAccess(data, false, 10_499).activeId, null, '不能带入轮询已经拒绝的提案');
+  data.latest.live.blockers = [];
   data.latest.live.executable = true;
   assert.equal(aiPlanAccess(data, false, 12_000).canStart, false, '请求返回时已经过期');
   assert.equal(aiPlanAccess({ ...data, latest: { ...data.latest, proposal: { ...proposal, status: 'executed' } } }, false, 10_200).activeId, null);

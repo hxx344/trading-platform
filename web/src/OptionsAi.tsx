@@ -133,7 +133,7 @@ export function OptionsAiPane({ onExpired, onOpenPlan, onChanged, refreshRef, re
     const plan = planRef.current;
     if (plan && (stale || (plan.proposalId !== null && plan.proposalId !== activeId))) plan.controller.abort();
   }, [stale, activeId]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;

@@ -704,7 +704,7 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
   function markCloseExecuted(taskId: string, openingGroup?: string | null): void {
     if (!store.available) return;
     const active = store.latestActiveProposal(PROPOSAL_WINDOW);
-    if (active?.output.action !== 'close') return;
+    if (active?.output.action !== 'close' || now() >= active.expiresAt) return;
     const groups = engine.trackedGroupsView();
     const target = active.output.closeGroupId ?? (groups.length === 1 ? groups[0]!.groupId : null);
     if (target === 'all') {

@@ -258,7 +258,7 @@ describe('options AI multi-group UI', { concurrency: 2 }, () => {
     await expectNotice(page, stillPending);
   });
 
-  test('生成方案期间轮询读到同一提案账户正忙，不取消正在生成的预览', async t => {
+  for (const busyOnly of [true, false]) test(`生成方案期间轮询读到同一提案账户正忙，${busyOnly ? '预览仍可带入' : '同时出现其他拦截时丢弃预览'}`, async t => {
     const { site, at } = await setupMultiGroupSite(t, 'open');
     const page = await openPage(t, browser, site, viewport);
     await freeze(page, new Date(at).toISOString());
@@ -271,11 +271,19 @@ describe('options AI multi-group UI', { concurrency: 2 }, () => {
       const view = await (await poll.fetch()).json();
       view.account.busy = true;
       view.latest.live.executable = false;
-      view.latest.live.blockers = ['正在生成计划'];
+      view.latest.live.blockers = busyOnly ? ['正在生成计划'] : ['正在生成计划', '行情已过期'];
       await json(poll, view);
     }, { times: 1 });
     await page.clock.fastForward(10_100);
     await visibleText(page.locator('.ai-banner'), /正在生成计划/);
+    if (!busyOnly) {
+      await lateReply(route, plan);
+      const bring = page.getByRole('button', { name: '带入确认框新增开仓' });
+      await bring.waitFor();
+      assert.ok(await bring.isDisabled());
+      assert.equal(await page.getByRole('dialog').count(), 0);
+      return;
+    }
     await json(route, plan);
     await page.getByRole('dialog', { name: '核对开仓方案' }).waitFor();
   });

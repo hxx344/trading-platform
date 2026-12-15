@@ -59,7 +59,7 @@ export function startPerpetualFundingHistoryFeed(options: PerpetualContractFeedO
   return startPerpetualContractDataFeed({ ...options, cache: options.cache ?? defaultCache() }, {
     validate: isFundingHistoryReport,
     forListing,
-    merge(previous, incoming) {
+    merge(previous, incoming): PerpetualFundingLeg {
       if (!previous || previous.identity !== incoming.identity || listingChanged(previous.listedAt, incoming.listedAt)) return incoming;
       const at = incoming.listedAt ?? previous.listedAt ?? undefined;
       const current = forListing(incoming, at);

@@ -43,8 +43,8 @@ export interface PerpetualMarket {
   id: string; exchange: string; symbol: string; base: string; quoteCurrency: string; multiplier?: number; contractUnit?: string;
   /** A complete Bybit discovery reports null when the directory supplies no period. */
   fundingIntervalHours?: number | null;
-  /** Venue listing time in epoch milliseconds when confirmed by the directory. */
-  listedAt?: number;
+  /** Epoch milliseconds when confirmed. Missing and null both mean unconfirmed. */
+  listedAt?: number | null;
   comparable?: boolean; delisting?: boolean; delistingAt?: number | null; [key: string]: unknown;
 }
 

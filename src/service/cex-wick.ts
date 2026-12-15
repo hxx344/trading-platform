@@ -28,7 +28,8 @@ import { WickEngine, wickSessionHash, type WickStateView } from '../cex-wick/eng
 import { verifySharedBinanceMode } from '../cex-wick/hedger.ts';
 import type { CexWickThreadView, CexWickViews } from '../cex-wick/http.ts';
 import type { WickRecordingSinkFactory } from '../cex-wick/recorder.ts';
-import type { WickRecordingExportQuery } from '../cex-wick/recording-store.ts';
+import { WickRecordingReader } from '../cex-wick/recording-reader.ts';
+import { recordingDbPath } from '../cex-wick/recording-store.ts';
 import {
   checkStoredCredentialsConflicts,
   cleanCredentialsTemps,
@@ -211,6 +212,7 @@ export function openCexWick(
   hooks: CexWickHooks,
 ): CexWickManager {
   const now = options.now ?? Date.now;
+  const recordingReader = new WickRecordingReader(recordingDbPath(dir), now);
   const acquireLocks = options.locks ?? holdAccountLocks;
   const managed = source.config !== undefined;
 
@@ -241,6 +243,7 @@ export function openCexWick(
   let shut = false;
   let stopAt: number | null = null;
   const markStopping = (): void => {
+    recordingReader.close();
     shut = true;
     if (stopAt === null) stopAt = Date.now();
   };
@@ -1260,6 +1263,11 @@ export function openCexWick(
     },
   });
 
+  // Keep SQLite, decompression and export replies off the order worker's port.
+  const recording = () => {
+    const active = requireActive();
+    return active.kind === 'main' ? active.engine.recordingReader : recordingReader;
+  };
   const views: CexWickViews = {
     state: () => {
       if (engine) return { ...engine.stateView(), ...threadView(null), setup: setupView() };
@@ -1273,9 +1281,9 @@ export function openCexWick(
     universe: () => read(e => e.universeView(), 'universe', []),
     history: opts => read(e => e.historyView(opts), 'history', [opts]),
     telemetry: (hours, mode) => read(e => e.telemetryView(hours, mode), 'telemetry', [hours, mode]),
-    recordingSummary: hours => read(e => e.recordingSummaryView(hours), 'recordingSummary', [hours]),
-    recordingSessions: limit => read(e => e.recordingSessionsView(limit), 'recordingSessions', [limit]),
-    recordingExport: query => read(e => e.recordingExportView(query), 'recordingExport', [query]),
+    recordingSummary: (hours, signal) => recording().recordingSummary(hours, signal),
+    recordingSessions: (limit, signal) => recording().recordingSessions(limit, signal),
+    recordingExport: (query, signal) => recording().recordingExport(query, signal),
     positionOrders: (positionId, query) => read(e => e.positionOrdersView(positionId, query), 'positionOrders', [positionId, query]),
     saveConfig: (input, sessionId) => write(e => e.saveConfig(input, sessionId), 'saveConfig', [input, sessionId]),
     start: (input, sessionId) => {

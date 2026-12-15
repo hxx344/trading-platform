@@ -270,6 +270,30 @@ export function buildHistoryPath(params: {
   return `/api/cex-wick/history?${qs.toString()}`;
 }
 
+export interface RecordingSampleFilter {
+  table: WickRecordingExportTable;
+  venue: CatchVenueId | 'binance' | 'all';
+  symbol: string;
+}
+
+export function buildRecordingSamplePath({ table, venue, symbol }: RecordingSampleFilter):
+  { ok: true; path: string } | { ok: false; error: string } {
+  const contract = symbol.trim().toUpperCase();
+  if (venue !== 'all' && venue !== 'gate' && venue !== 'bitget' && !(table === 'books' && venue === 'binance')) {
+    return { ok: false, error: `${RECORDING_TABLE_LABELS[table]}不支持该场所，请重新选择` };
+  }
+  if ((table === 'books' || table === 'trades') && (venue === 'all' || !contract)) {
+    return { ok: false, error: `查询${RECORDING_TABLE_LABELS[table]}须选择场所并填写合约` };
+  }
+  if (contract && !/^[A-Z0-9]{1,24}$/.test(contract)) {
+    return { ok: false, error: '合约须为 1–24 位英文字母或数字' };
+  }
+  const qs = new URLSearchParams({ table, latest: '1', limit: '50' });
+  if (venue !== 'all') qs.set('venue', venue);
+  if (contract) qs.set('symbol', contract);
+  return { ok: true, path: `/api/cex-wick/recording/export?${qs}` };
+}
+
 export function filterUniverseEntries(
   entries: readonly UniverseSymbolEntry[],
   venueFilter: CatchVenueId | 'all',

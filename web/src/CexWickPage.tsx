@@ -25,11 +25,13 @@ import { AccountCredentialsCard, CexWickSetupPanel } from './CexWickSetup.tsx';
 import { DomainTradeRecovery } from './DomainTradeRecovery.tsx';
 import { confirmedDomainTrade, scopedStopQuestion, submitDomainTrade } from './domain-trade-requests.ts';
 import { Callout, StatePanel, TableEmpty } from './StateViews.tsx';
+import { readFailure, type ResourceSnapshot } from './live-resource.ts';
 import { useLiveResource } from './use-live-resource.ts';
 import { Badge, EquityChart, Metric, stampMsText, stampText, useWrite } from './varlighter/parts.tsx';
 import {
   BUDGET_STATE_LABELS,
   buildHistoryPath,
+  buildRecordingSamplePath,
   canOperateWick,
   canStartLive,
   CATCH_VENUE_LABELS,
@@ -61,6 +63,7 @@ import {
   WICK_STATUS_LABELS,
   type CexWickStatePayload,
   type CexWickTab,
+  type RecordingSampleFilter,
   type WickConfigDraft,
   type WickVenueDraft,
 } from './cex-wick-form.ts';
@@ -1685,84 +1688,86 @@ function HistoryTab({
   </div>;
 }
 
+function RecordingReadStatus({ label, resource }: { label: string; resource: ResourceSnapshot<unknown> }) {
+  const failure = readFailure(resource);
+  if (failure) return <Callout tone={resource.data ? 'warning' : 'error'}>
+    {label}读取失败，{failure}{resource.data ? '。当前显示上次结果，数据可能已过期。' : ''}
+  </Callout>;
+  if (resource.status === 'ready') return null;
+  return <span className="small-note">{resource.data ? `正在更新${label}，当前显示上次结果` : `正在读取${label}…`}</span>;
+}
+
 function RecordingExplorerPanel({ state, onExpired }: { state: WickStateView; onExpired: () => void }) {
-  const [table, setTable] = useState<WickRecordingExportTable>('events');
-  const [venue, setVenue] = useState<CatchVenueId | 'binance' | 'all'>('all');
-  const [symbol, setSymbol] = useState<string>('');
-  const [exportRes, setExportRes] = useState<WickRecordingExportResult | null>(null);
-  const [exportErr, setExportErr] = useState<string | null>(null);
-  const [exporting, setExporting] = useState(false);
-  const exportSeqRef = useRef(0);
-  const exportAbortRef = useRef<AbortController | null>(null);
-
-  useEffect(() => () => { exportAbortRef.current?.abort(); }, []);
-
+  const [expanded, setExpanded] = useState(false);
+  const [filter, setFilter] = useState<RecordingSampleFilter>({ table: 'events', venue: 'all', symbol: '' });
+  const { table, venue, symbol } = filter;
+  const required = table === 'books' || table === 'trades';
+  const sample = buildRecordingSamplePath(filter);
+  const [samplePath, setSamplePath] = useState<string | null>(null);
   const summary = useLiveResource<WickRecordingSummary>('/api/cex-wick/recording/summary?hours=24', {
+    enabled: expanded,
     intervalMs: 30_000,
     timeoutMs: 10_000,
     onExpired,
   });
-  const sessions = useLiveResource<{ items: WickRecordingSessionRow[] }>('/api/cex-wick/recording/sessions?limit=15', {
+  const sessions = useLiveResource<WickRecordingSessionRow[]>('/api/cex-wick/recording/sessions?limit=15', {
+    enabled: expanded,
     intervalMs: 30_000,
     timeoutMs: 10_000,
     onExpired,
+    parse(raw) {
+      if (!Array.isArray(raw)) throw new Error('录制会话格式异常');
+      return raw;
+    },
   });
-
-  const handleTableChange = (nextTable: WickRecordingExportTable) => {
-    setTable(nextTable);
-    setExportErr(null);
-    if (nextTable === 'trades' && venue === 'binance') {
-      setVenue('all');
-    }
+  // 样本仅按点击读取。清空路径会撤销订阅，同时丢弃在途响应和上次结果。
+  const samples = useLiveResource<WickRecordingExportResult>(samplePath ?? '', {
+    enabled: expanded && samplePath !== null,
+    intervalMs: null,
+    timeoutMs: 15_000,
+    onExpired,
+    parse(raw) {
+      const result = raw as WickRecordingExportResult;
+      if (result?.table !== table || !Array.isArray(result.items) || result.items.length > 50 ||
+          result.items.some(item => !item || typeof item !== 'object')) {
+        throw new Error('录制样本格式异常，请重新查询');
+      }
+      return result;
+    },
+  });
+  const exportRes = samples.data;
+  const exporting = samplePath !== null && samples.status === 'loading';
+  const changeFilter = (patch: Partial<RecordingSampleFilter>) => {
+    setSamplePath(null);
+    const next = { ...filter, ...patch };
+    if (next.table !== 'books' && next.venue === 'binance') next.venue = 'all';
+    setFilter(next);
   };
 
-  const querySample = async () => {
-    const cleanSymbol = symbol.trim().toUpperCase();
-    if (table === 'books' && !cleanSymbol) {
-      setExportErr('查询盘口快照须指定合约符号（如 WIFUSDT）');
-      return;
-    }
-    if (cleanSymbol && !/^[A-Z0-9._-]{1,32}$/.test(cleanSymbol)) {
-      setExportErr('合约符号格式无效（1–32 位字母/数字/._-）');
-      return;
-    }
-    exportAbortRef.current?.abort();
-    const ctrl = new AbortController();
-    exportAbortRef.current = ctrl;
-    const seq = ++exportSeqRef.current;
-    setExporting(true);
-    setExportErr(null);
-    try {
-      const qs = new URLSearchParams({ table, limit: '50' });
-      if (venue !== 'all' && !(table === 'trades' && venue === 'binance')) qs.set('venue', venue);
-      if (cleanSymbol) qs.set('symbol', cleanSymbol);
-      const res = await api<WickRecordingExportResult>(`/api/cex-wick/recording/export?${qs.toString()}`, {
-        signal: ctrl.signal,
-      });
-      if (ctrl.signal.aborted || seq !== exportSeqRef.current) return;
-      setExportRes(res);
-    } catch (cause) {
-      if (ctrl.signal.aborted || seq !== exportSeqRef.current) return;
-      setExportErr(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      if (seq === exportSeqRef.current) setExporting(false);
-    }
+  const querySample = () => {
+    if (!expanded || !sample.ok || exporting) return;
+    if (samplePath === sample.path) void samples.refresh();
+    else setSamplePath(sample.path);
   };
 
   return <section className="panel" data-cex-wick-recording>
-    <details className="cw-disclosure">
+    <details className="cw-disclosure" onToggle={e => {
+      setExpanded(e.currentTarget.open);
+      if (!e.currentTarget.open) setSamplePath(null);
+    }}>
       <summary className="section-head">
         <div>
           <span>模拟盘实况录制数据（{state.recording.dbFile}）</span>
           <span className="small-note cw-mono">
             {summary.data
-              ? `事件 ${summary.data.counts.events} · 逐笔 ${summary.data.counts.trades} · 盘口 ${summary.data.counts.books}`
-              : '点击展开查看会话与样本'}
+              ? `近 24 小时 · 事件 ${summary.data.counts.events} · 逐笔 ${summary.data.counts.trades} · 盘口 ${summary.data.counts.books} · 扫描 ${summary.data.counts.scans} · 截至 ${fmtDateTime(summary.data.toAt)}`
+              : expanded ? null : '点击展开查看会话与样本'}
           </span>
         </div>
-        <span className="cw-disclosure-cue">展开详情</span>
+        <span className="cw-disclosure-cue">{expanded ? '收起详情' : '展开详情'}</span>
       </summary>
       <div className="panel-body cw-stack">
+        <RecordingReadStatus label="录制统计" resource={summary} />
         {summary.data?.topSymbols?.length ? (
           <div className="table-wrap">
             <table className="data cw-table">
@@ -1785,7 +1790,7 @@ function RecordingExplorerPanel({ state, onExpired }: { state: WickStateView; on
                       <button
                         type="button"
                         className="button secondary"
-                        onClick={() => { setVenue(row.venue); setSymbol(row.symbol); setExportErr(null); }}
+                        onClick={() => changeFilter({ venue: row.venue, symbol: row.symbol })}
                         data-recording-pick-symbol={row.symbol}
                       >
                         {row.symbol}
@@ -1801,9 +1806,10 @@ function RecordingExplorerPanel({ state, onExpired }: { state: WickStateView; on
               </tbody>
             </table>
           </div>
-        ) : <p className="muted">最近 24 小时暂无模拟盘录制热点标的。</p>}
+        ) : summary.data ? <TableEmpty>最近 24 小时暂无模拟盘录制热点标的。</TableEmpty> : null}
 
-        {sessions.data?.items?.length ? (
+        <RecordingReadStatus label="录制会话" resource={sessions} />
+        {sessions.data?.length ? (
           <div className="table-wrap">
             <table className="data cw-table">
               <thead>
@@ -1816,7 +1822,7 @@ function RecordingExplorerPanel({ state, onExpired }: { state: WickStateView; on
                 </tr>
               </thead>
               <tbody>
-                {sessions.data.items.map(s => (
+                {sessions.data.map(s => (
                   <tr key={s.id}>
                     <td className="cw-mono">{s.sessionId}</td>
                     <td className="cw-mono">{fmtDateTime(s.startedAt)}</td>
@@ -1828,13 +1834,13 @@ function RecordingExplorerPanel({ state, onExpired }: { state: WickStateView; on
               </tbody>
             </table>
           </div>
-        ) : null}
+        ) : sessions.data ? <TableEmpty>暂无录制会话。</TableEmpty> : null}
 
         <div className="cw-toolbar">
           <select
             className="cw-input"
             value={table}
-            onChange={e => handleTableChange(e.target.value as WickRecordingExportTable)}
+            onChange={e => changeFilter({ table: e.target.value as WickRecordingExportTable })}
             aria-label="录制表"
             data-recording-table
           >
@@ -1845,53 +1851,62 @@ function RecordingExplorerPanel({ state, onExpired }: { state: WickStateView; on
           <select
             className="cw-input"
             value={venue}
-            onChange={e => { setVenue(e.target.value as CatchVenueId | 'binance' | 'all'); setExportErr(null); }}
+            onChange={e => changeFilter({ venue: e.target.value as RecordingSampleFilter['venue'] })}
             aria-label="录制场所"
             data-recording-venue
           >
-            <option value="all">全部场所</option>
+            <option value="all" disabled={required}>{required ? '请选择场所' : '全部场所'}</option>
             <option value="gate">Gate</option>
             <option value="bitget">Bitget</option>
-            <option value="binance" disabled={table === 'trades'}>Binance{table === 'trades' ? '（仅限盘口/事件）' : ''}</option>
+            <option value="binance" disabled={table !== 'books'}>Binance（仅限盘口）</option>
           </select>
           <input
             type="text"
             className="cw-input cw-mono"
             value={symbol}
-            onChange={e => { setSymbol(e.target.value); setExportErr(null); }}
-            placeholder={table === 'books' ? '必填合约（如 WIFUSDT）' : '可选合约筛选（如 WIFUSDT）'}
+            onChange={e => changeFilter({ symbol: e.target.value })}
+            placeholder={required ? '必填合约（如 WIFUSDT）' : '可选合约筛选（如 WIFUSDT）'}
             aria-label="录制合约"
             data-recording-symbol
           />
           <button
             type="button"
             className="button secondary"
-            disabled={exporting || (table === 'books' && !symbol.trim())}
-            onClick={() => void querySample()}
+            disabled={exporting || !sample.ok}
+            onClick={querySample}
             data-recording-query
           >
             {exporting ? '查询中…' : '查看最近 50 条样本'}
           </button>
         </div>
 
-        {exportErr ? <Callout tone="error">{exportErr}</Callout> : null}
+        {!sample.ok ? <span className="small-note">{sample.error}</span> : null}
+        {samplePath ? <RecordingReadStatus label="录制样本" resource={samples} /> : null}
 
         {exportRes ? (
           exportRes.items.length === 0 ? (
-            <TableEmpty>该表暂无数据</TableEmpty>
+            <TableEmpty>当前条件下暂无样本。</TableEmpty>
           ) : <div className="table-wrap">
-            <table className="data cw-table">
+            <table className="data cw-table" data-recording-samples>
               <thead>
                 <tr>
-                  <th>摘要（共 {exportRes.items.length} 条）</th>
+                  <th>{table === 'scans' ? '扫描时间' : table === 'events' ? '事件时间' : '接收时间'}</th>
+                  <th>
+                    {RECORDING_TABLE_LABELS[table]}（最近 {exportRes.items.length} 条，按时间倒序）· 查询于 {fmtDateTime(samples.receivedAt)}
+                    {table === 'scans' && (venue !== 'all' || symbol.trim()) ? ' · 仅统计符合筛选条件的合约' : ''}
+                  </th>
                 </tr>
               </thead>
               <tbody>
-                {exportRes.items.slice(0, 20).map((item, idx) => {
+                {exportRes.items.map((item, idx) => {
                   const rec = item as Record<string, unknown>;
-                  const kind = typeof rec.kind === 'string' ? (RECORDING_EVENT_LABELS[rec.kind] ?? rec.kind) : table;
+                  const time = table === 'scans' ? rec.scannedAt : table === 'events' ? rec.at : rec.recvMs;
+                  const kind = typeof rec.kind === 'string' ? (RECORDING_EVENT_LABELS[rec.kind] ?? rec.kind) : RECORDING_TABLE_LABELS[table];
                   return <tr key={idx}>
-                    <td className="cw-mono">{kind} · {JSON.stringify(item).slice(0, 180)}</td>
+                    <td className="cw-mono">{typeof time === 'number' ? stampMsText(time) : '—'}</td>
+                    <td className="cw-mono">{table === 'scans'
+                      ? `入选 ${rec.activeCount} · 排除 ${rec.excludedCount} · L205 隔离 ${rec.l205Count}${rec.error ? ` · ${rec.error}` : ''}`
+                      : `${kind} · ${JSON.stringify(item).slice(0, 180)}`}</td>
                   </tr>;
                 })}
               </tbody>

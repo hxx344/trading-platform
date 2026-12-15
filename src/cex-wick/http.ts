@@ -28,9 +28,9 @@ export interface CexWickViews {
   universe(): unknown;
   history(options: { before?: PageCursor | null; limit: number; mode?: WickMode | 'all'; venue?: CatchVenueId | 'all' }): unknown;
   telemetry(hours: number, mode?: WickMode | 'all'): unknown;
-  recordingSummary(hours: number): unknown;
-  recordingSessions(limit: number): unknown;
-  recordingExport(query: WickRecordingExportQuery): unknown;
+  recordingSummary(hours: number, signal?: AbortSignal): unknown;
+  recordingSessions(limit: number, signal?: AbortSignal): unknown;
+  recordingExport(query: WickRecordingExportQuery, signal?: AbortSignal): unknown;
   positionOrders(positionId: string, query: Parameters<WickEngine['positionOrdersView']>[1]): unknown;
   saveConfig(input: { requestId: string; expectedRevision: number; config: unknown }, sessionId: string): Promise<unknown>;
   start(input: { requestId: string; mode: WickMode; confirmLive?: boolean; clearHalt?: boolean; expectedRevision?: number; expectedSessionId?: string }, sessionId: string): Promise<unknown>;
@@ -48,6 +48,8 @@ export type CexWickHttpTarget = CexWickViews | WickEngine;
 
 const isViews = (target: CexWickHttpTarget): target is CexWickViews =>
   typeof (target as CexWickViews).state === 'function';
+
+const recording = (target: CexWickHttpTarget) => isViews(target) ? target : target.recordingReader;
 
 const ok = (body: unknown): ModuleJsonReply => ({ status: 200, body });
 
@@ -172,19 +174,19 @@ export function cexWickHttp(target: CexWickHttpTarget | undefined): ModuleHttp {
         const mode = parseModeFilter(searchParams.get('mode'));
         return ok(isViews(active) ? await active.telemetry(hours, mode) : active.telemetryView(hours, mode));
       }, { allowReadToken: true }),
-      route('GET', `${basePath}/recording/summary`, async (active, { url: { searchParams } }) => {
+      route('GET', `${basePath}/recording/summary`, async (active, { url: { searchParams }, signal }) => {
         const rawHours = Number(searchParams.get('hours') ?? '24');
         const hours = Number.isFinite(rawHours) ? rawHours : 24;
-        return ok(isViews(active) ? await active.recordingSummary(hours) : active.recordingSummaryView(hours));
+        return ok(await recording(active).recordingSummary(hours, signal));
       }),
-      route('GET', `${basePath}/recording/sessions`, async (active, { url: { searchParams } }) => {
+      route('GET', `${basePath}/recording/sessions`, async (active, { url: { searchParams }, signal }) => {
         const rawLimit = Number(searchParams.get('limit') ?? '30');
         const limit = Number.isFinite(rawLimit) ? rawLimit : 30;
-        return ok(isViews(active) ? await active.recordingSessions(limit) : active.recordingSessionsView(limit));
+        return ok(await recording(active).recordingSessions(limit, signal));
       }),
-      route('GET', `${basePath}/recording/export`, async (active, { url: { searchParams } }) => {
+      route('GET', `${basePath}/recording/export`, async (active, { url: { searchParams }, signal }) => {
         const query = parseWickRecordingExportQuery(searchParams);
-        return ok(isViews(active) ? await active.recordingExport(query) : active.recordingExportView(query));
+        return ok(await recording(active).recordingExport(query, signal));
       }),
       route('POST', `${basePath}/setup`, async (active, request) => {
         if (!isViews(active)) throw new ContractError(404, 'unavailable', '当前视图模式不支持在线配置账户');

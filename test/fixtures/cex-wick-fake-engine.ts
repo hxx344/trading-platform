@@ -83,9 +83,6 @@ export function fakeEngine(options: FakeEngineOptions = {}): FakeEngineHandle {
     },
     historyView(opts: unknown) { calls.push('history'); return { items: [], opts }; },
     telemetryView: () => ({}),
-    recordingSummaryView: () => ({}),
-    recordingSessionsView: () => [],
-    recordingExportView: () => ({}),
     positionOrdersView: () => ({ items: [] }),
     async saveConfig() { throw new ContractError(409, 'revision_conflict', '配置版本已变化，请刷新后重试'); },
     async start(input: { requestId: string; mode: string }, sessionId: string) {

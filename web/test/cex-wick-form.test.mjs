@@ -5,6 +5,7 @@ import { insecurePage } from '../src/page-transport.ts';
 import { parseRoute } from '../src/route-parse.ts';
 import {
   buildHistoryPath,
+  buildRecordingSamplePath,
   canOperateWick,
   canStartLive,
   cexWickHref,
@@ -19,6 +20,38 @@ import {
   venueHealthLabel,
   venueHealthTone,
 } from '../src/cex-wick-form.ts';
+
+test('录制最近样本按表校验场所和合约，逐笔及盘口缺任一条件都不能提交', () => {
+  for (const table of ['books', 'trades']) {
+    for (const [venue, symbol] of [['all', ''], ['all', 'WIFUSDT'], ['gate', '  '], ['bitget', ''], ['unknown', 'WIFUSDT']]) {
+      assert.equal(buildRecordingSamplePath({ table, venue, symbol }).ok, false);
+    }
+    for (const venue of ['gate', 'bitget', 'binance']) {
+      const result = buildRecordingSamplePath({ table, venue, symbol: ' 1000pepeUsdt ' });
+      if (table === 'trades' && venue === 'binance') assert.equal(result.ok, false);
+      else assert.deepEqual(result, {
+        ok: true,
+        path: `/api/cex-wick/recording/export?table=${table}&latest=1&limit=50&venue=${venue}&symbol=1000PEPEUSDT`,
+      });
+    }
+  }
+});
+
+test('录制事件与扫描可按场所或合约独立筛选，只允许接针场所和 1–24 位字母数字', () => {
+  for (const table of ['events', 'scans']) {
+    const base = `/api/cex-wick/recording/export?table=${table}&latest=1&limit=50`;
+    for (const [venue, symbol, suffix] of [
+      ['all', ' ', ''], ['all', ' x ', '&symbol=X'], ['gate', '', '&venue=gate'],
+      ['bitget', 'a'.repeat(24), '&venue=bitget&symbol=' + 'A'.repeat(24)],
+    ]) {
+      assert.deepEqual(buildRecordingSamplePath({ table, venue, symbol }), { ok: true, path: base + suffix });
+    }
+    assert.equal(buildRecordingSamplePath({ table, venue: 'binance', symbol: 'WIFUSDT' }).ok, false);
+    for (const symbol of ['x'.repeat(25), 'WIF.USDT', 'WIF_USDT', 'WIF-USDT', 'WIF USDT']) {
+      assert.equal(buildRecordingSamplePath({ table, venue: 'gate', symbol }).ok, false);
+    }
+  }
+});
 
 test('draftFromConfig 与 validateDraft 与服务端 normalizeWickConfig 1:1 往返对齐', () => {
   const draft = draftFromConfig(DEFAULT_WICK_CONFIG);

@@ -1,0 +1,665 @@
+/* 跨所资金费套利监控（#/funding-arb）独立懒加载样式（docs/funding-arb.md）。
+ * 仅由 FundingArbPage.tsx 懒加载引入，绝不混入首屏 styles.css；全用 tokens.css 设计令牌，零内联 style=。 */
+
+.aster-desk .funding-arb-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.aster-desk .funding-arb-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.aster-desk .funding-arb-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.aster-desk .funding-arb-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.aster-desk .funding-arb-subtitle {
+  color: var(--text-tertiary);
+  font-size: 0.75rem;
+  line-height: 1.5;
+}
+
+.aster-desk .funding-arb-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.aster-desk .funding-arb-health-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: var(--control-height);
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--surface-5);
+  background: var(--surface-2);
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  font-weight: 500;
+}
+
+.aster-desk .funding-arb-health-pill:hover {
+  background: var(--surface-3);
+  border-color: var(--surface-6);
+}
+
+.aster-desk .funding-arb-health-pill.ok {
+  border-color: var(--emerald-border);
+  background: var(--emerald-soft);
+  color: var(--emerald);
+}
+
+.aster-desk .funding-arb-health-pill.warn {
+  border-color: var(--warning-border);
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+
+.aster-desk .funding-arb-health-pill.err {
+  border-color: var(--error-border);
+  background: var(--error-soft);
+  color: var(--error);
+}
+
+.aster-desk .funding-arb-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-circle);
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+/* KPI 网格 */
+.aster-desk .funding-arb-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.aster-desk .funding-arb-kpi-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--surface-4);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  box-shadow: var(--panel-highlight);
+  min-width: 0;
+}
+
+.aster-desk .funding-arb-kpi-label {
+  font-size: 0.75rem;
+  color: var(--text-tertiary);
+}
+
+.aster-desk .funding-arb-kpi-value {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 1.1875rem;
+  font-weight: 650;
+  color: var(--text-primary);
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.aster-desk .funding-arb-kpi-sub {
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+/* 徽章 */
+.aster-desk .funding-arb-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+  border: 1px solid var(--surface-5);
+  background: var(--surface-3);
+  color: var(--text-secondary);
+}
+
+.aster-desk .funding-arb-badge.ok {
+  border-color: var(--emerald-border);
+  background: var(--emerald-soft);
+  color: var(--emerald);
+}
+
+.aster-desk .funding-arb-badge.warn {
+  border-color: var(--warning-border);
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+
+.aster-desk .funding-arb-badge.err {
+  border-color: var(--error-border);
+  background: var(--error-soft);
+  color: var(--error);
+}
+
+.aster-desk .funding-arb-badge.info {
+  border-color: var(--info-border);
+  background: var(--info-soft);
+  color: var(--info);
+}
+
+.aster-desk .funding-arb-badge.accent {
+  border-color: var(--accent-border);
+  background: var(--accent-subtle);
+  color: var(--accent);
+}
+
+.aster-desk .funding-arb-pos {
+  color: var(--emerald);
+}
+
+.aster-desk .funding-arb-neg {
+  color: var(--error);
+}
+
+.aster-desk .funding-arb-warn {
+  color: var(--warning);
+}
+
+/* 筛选工具栏与控件 */
+.aster-desk .funding-arb-filters {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--surface-4);
+  background: var(--surface-1);
+}
+
+.aster-desk .funding-arb-filter-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.aster-desk .funding-arb-seg {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--surface-5);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.aster-desk .funding-arb-seg button {
+  min-height: 28px;
+  padding: 3px 9px;
+  border: 0;
+  border-right: 1px solid var(--surface-4);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.aster-desk .funding-arb-seg button:last-child {
+  border-right: 0;
+}
+
+.aster-desk .funding-arb-seg button[aria-pressed="true"] {
+  background: var(--accent-subtle);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.aster-desk .funding-arb-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.75rem;
+  color: var(--text-tertiary);
+  min-width: 0;
+}
+
+.aster-desk .funding-arb-input,
+.aster-desk .funding-arb-select {
+  min-height: 28px;
+  padding: 3px 8px;
+  border: 1px solid var(--surface-5);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--text-primary);
+  font-size: 0.75rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.aster-desk .funding-arb-input.num-sm {
+  width: 74px;
+  font-family: var(--font-mono);
+}
+
+.aster-desk .funding-arb-input.search {
+  width: 150px;
+}
+
+/* 表格单元格细节 */
+.aster-desk .funding-arb-cell-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.aster-desk .funding-arb-cell-sub {
+  font-size: 0.6875rem;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+}
+
+.aster-desk .funding-arb-pair-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  font-weight: 600;
+}
+
+.aster-desk .funding-arb-leg-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 0.75rem;
+}
+
+.aster-desk .funding-arb-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.aster-desk .funding-arb-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 24px;
+  padding: 2px 8px;
+  border: 1px solid var(--surface-5);
+  border-radius: var(--radius-sm);
+  background: var(--surface-3);
+  color: var(--text-primary);
+  font-size: 0.72rem;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.aster-desk .funding-arb-mini-btn:hover:not(:disabled) {
+  background: var(--surface-4);
+  border-color: var(--surface-6);
+}
+
+.aster-desk .funding-arb-mini-btn.accent {
+  border-color: var(--accent-border);
+  background: var(--accent-subtle);
+  color: var(--accent);
+}
+
+.aster-desk .funding-arb-mini-btn.danger {
+  border-color: var(--error-border);
+  background: var(--error-soft);
+  color: var(--error);
+}
+
+.aster-desk .funding-arb-mini-btn.active {
+  border-color: var(--emerald-border);
+  background: var(--emerald-soft);
+  color: var(--emerald);
+}
+
+.aster-desk .funding-arb-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--surface-4);
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+  flex-wrap: wrap;
+}
+
+/* 自选卡片区与表单 */
+.aster-desk .funding-arb-watch-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+}
+
+.aster-desk .funding-arb-watch-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--surface-4);
+  border-radius: var(--radius-md);
+  background: var(--surface-1);
+}
+
+.aster-desk .funding-arb-watch-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.aster-desk .funding-arb-watch-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.aster-desk .funding-arb-watch-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--surface-4);
+  min-width: 0;
+}
+
+.aster-desk .funding-arb-watch-metric span {
+  font-size: 0.6875rem;
+  color: var(--text-tertiary);
+}
+
+.aster-desk .funding-arb-watch-metric strong {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.8125rem;
+  color: var(--text-primary);
+}
+
+.aster-desk .funding-arb-better-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--emerald-border);
+  background: var(--emerald-soft);
+  color: var(--text-primary);
+  font-size: 0.75rem;
+}
+
+.aster-desk .funding-arb-form-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--surface-4);
+  background: var(--surface-1);
+}
+
+.aster-desk .funding-arb-form-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.aster-desk .funding-arb-form-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.aster-desk .funding-arb-form-item label {
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+}
+
+.aster-desk .funding-arb-form-item small {
+  font-size: 0.6875rem;
+  color: var(--text-tertiary);
+}
+
+.aster-desk .funding-arb-check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.75rem;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+/* 详情页：走势图与 12 所矩阵 */
+.aster-desk .funding-arb-detail-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--surface-4);
+  background: var(--surface-1);
+}
+
+.aster-desk .funding-arb-plot-box {
+  height: 280px;
+  width: 100%;
+  min-width: 0;
+  padding: 6px 12px 4px;
+}
+
+.aster-desk .funding-arb-legend {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 8px 14px 0;
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+}
+
+.aster-desk .funding-arb-swatch {
+  display: inline-block;
+  width: 12px;
+  height: 3px;
+  border-radius: 2px;
+  margin-right: 5px;
+  vertical-align: middle;
+}
+
+.aster-desk .funding-arb-swatch.diff {
+  background: var(--emerald);
+}
+
+.aster-desk .funding-arb-swatch.short {
+  background: var(--accent);
+}
+
+.aster-desk .funding-arb-swatch.long {
+  background: var(--warning);
+}
+
+.aster-desk .funding-arb-settled-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  padding: 12px 14px;
+}
+
+.aster-desk .funding-arb-settled-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--surface-4);
+  border-radius: var(--radius-sm);
+  background: var(--surface-1);
+  min-width: 0;
+}
+
+.aster-desk .funding-arb-settled-card h3 {
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.aster-desk .funding-arb-settled-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 0.75rem;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.aster-desk .funding-arb-matrix-row-long {
+  background: var(--warning-soft);
+}
+
+.aster-desk .funding-arb-matrix-row-short {
+  background: var(--accent-subtle);
+}
+
+/* 飞书告警配置面板 */
+.aster-desk .funding-arb-alerts-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 12px 14px;
+}
+
+.aster-desk .funding-arb-alerts-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--surface-4);
+  border-radius: var(--radius-sm);
+  background: var(--surface-1);
+}
+
+.aster-desk .funding-arb-alerts-section h3 {
+  font-size: 0.8125rem;
+  color: var(--text-primary);
+}
+
+.aster-desk .funding-arb-venue-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.aster-desk .funding-arb-venue-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--surface-5);
+  background: var(--surface-2);
+  color: var(--text-secondary);
+  font-size: 0.72rem;
+}
+
+.aster-desk .funding-arb-venue-pill[aria-pressed="true"] {
+  border-color: var(--accent-border);
+  background: var(--accent-subtle);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.aster-desk .funding-arb-health-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  padding: 10px 14px;
+}
+
+.aster-desk .funding-arb-health-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 1px solid var(--surface-4);
+  border-radius: var(--radius-sm);
+  background: var(--surface-1);
+  font-size: 0.72rem;
+  min-width: 0;
+}
+
+.aster-desk .funding-arb-health-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+/* 响应式 */
+@media (max-width: 1080px) {
+  .aster-desk .funding-arb-kpi-grid,
+  .aster-desk .funding-arb-watch-metrics,
+  .aster-desk .funding-arb-health-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .aster-desk .funding-arb-form-grid,
+  .aster-desk .funding-arb-settled-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 720px) {
+  .aster-desk .funding-arb-kpi-grid,
+  .aster-desk .funding-arb-watch-metrics,
+  .aster-desk .funding-arb-form-grid,
+  .aster-desk .funding-arb-settled-grid,
+  .aster-desk .funding-arb-health-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .aster-desk .funding-arb-plot-box {
+    height: 230px;
+    padding: 4px 6px;
+  }
+
+  .aster-desk .funding-arb-input.search {
+    width: 100%;
+    flex: 1 1 140px;
+  }
+}

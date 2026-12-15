@@ -1,0 +1,319 @@
+// 跨所资金费套利监控（fundingArb）无 DOM 纯函数、表单校验、原生跳转资格与历史曲线投影单元测试。
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { DEFAULT_FUNDING_ARB_ALERT_CONFIG } from '../../src/funding-arb/alerts.ts';
+import { FUNDING_ARB_STEP_MS } from '../../src/funding-arb/types.ts';
+import {
+  alertConfigDraftDirty,
+  buildFundingArbDetailPath,
+  buildFundingArbPlotData,
+  buildFundingArbStatePath,
+  draftFromAlertConfig,
+  draftFromOpportunity,
+  draftFromWatchlistRecord,
+  fmtAnnPct,
+  fmtBps,
+  fmtCompactUsd,
+  fmtCountdown,
+  fmtDays,
+  fmtInterval,
+  fmtPrice,
+  fundingArbDetailHash,
+  fundingArbNativeHref,
+  fundingArbXTick,
+  parseAlertConfigDraft,
+  parseWatchlistDraft,
+  stabilityGradeLabel,
+  stabilityGradeTone,
+} from '../src/funding-arb-form.ts';
+
+test('查询 URL 构造与详情哈希规范化', () => {
+  assert.equal(fundingArbDetailHash('crypto:cap'), '#/funding-arb/crypto/CAP');
+  assert.equal(fundingArbDetailHash('equity:aapl'), '#/funding-arb/equity/AAPL');
+  assert.equal(fundingArbDetailHash('invalid'), '#/funding-arb');
+
+  const stateUrl = buildFundingArbStatePath({
+    viewMode: 'allPairs',
+    window: '7d',
+    execMode: 'maker',
+    varTier: '100k',
+    paybackBasis: 'current',
+    category: 'crypto',
+    venue: 'binance',
+    stability: 'high',
+    minGapAnnPct: 30,
+    maxPaybackDays: 2.5,
+    search: ' CAP ',
+    sort: 'paybackAsc',
+    page: 2,
+    pageSize: 25,
+  });
+  const parsed = new URL(`http://127.0.0.1${stateUrl}`);
+  assert.equal(parsed.pathname, '/api/funding-arb/state');
+  assert.equal(parsed.searchParams.get('viewMode'), 'allPairs');
+  assert.equal(parsed.searchParams.get('window'), '7d');
+  assert.equal(parsed.searchParams.get('execMode'), 'maker');
+  assert.equal(parsed.searchParams.get('varTier'), '100k');
+  assert.equal(parsed.searchParams.get('paybackBasis'), 'current');
+  assert.equal(parsed.searchParams.get('category'), 'crypto');
+  assert.equal(parsed.searchParams.get('venue'), 'binance');
+  assert.equal(parsed.searchParams.get('stability'), 'high');
+  assert.equal(parsed.searchParams.get('minGap'), '30');
+  assert.equal(parsed.searchParams.get('maxPaybackDays'), '2.5');
+  assert.equal(parsed.searchParams.get('search'), 'CAP');
+  assert.equal(parsed.searchParams.get('sort'), 'paybackAsc');
+  assert.equal(parsed.searchParams.get('page'), '2');
+  assert.equal(parsed.searchParams.get('pageSize'), '25');
+
+  const detailUrl = buildFundingArbDetailPath({
+    assetKey: 'crypto:CAP',
+    longVenue: 'variational',
+    shortVenue: 'binance',
+    hours: 168,
+    execMode: 'maker',
+    varTier: 'base',
+    paybackBasis: 'current',
+  });
+  const dParsed = new URL(`http://127.0.0.1${detailUrl}`);
+  assert.equal(dParsed.pathname, '/api/funding-arb/detail');
+  assert.equal(dParsed.searchParams.get('assetKey'), 'crypto:CAP');
+  assert.equal(dParsed.searchParams.get('longVenue'), 'variational');
+  assert.equal(dParsed.searchParams.get('shortVenue'), 'binance');
+  assert.equal(dParsed.searchParams.get('hours'), '168');
+});
+
+test('fundingArbNativeHref 严格复用原生跨所资格校验（覆盖正常/Kraken/倍率/Entropy/排除表/股票）', () => {
+  // 1) Binance + Variational 正常加密标的
+  assert.equal(
+    fundingArbNativeHref({
+      symbol: 'CAP',
+      category: 'crypto',
+      longVenue: 'variational',
+      shortVenue: 'binance',
+      longSymbol: 'CAP',
+      shortSymbol: 'CAPUSDT',
+      longQuoteCurrency: 'USDC',
+      shortQuoteCurrency: 'USDT',
+      longScaled: false,
+      shortScaled: false,
+    }),
+    '#/native-spread/CAPUSDT/variational/binance',
+  );
+
+  // 2) Kraken 不在原生 11 所 -> null
+  assert.equal(
+    fundingArbNativeHref({
+      symbol: 'BTC',
+      category: 'crypto',
+      longVenue: 'kraken',
+      shortVenue: 'binance',
+      longSymbol: 'PF_XBTUSD',
+      shortSymbol: 'BTCUSDT',
+      longQuoteCurrency: 'USD',
+      shortQuoteCurrency: 'USDT',
+      longScaled: false,
+      shortScaled: false,
+    }),
+    null,
+  );
+
+  // 3) 倍率合约（1000PEPE 等）禁止原生跳转
+  assert.equal(
+    fundingArbNativeHref({
+      symbol: 'PEPE',
+      category: 'crypto',
+      longVenue: 'bybit',
+      shortVenue: 'binance',
+      longSymbol: 'PEPEUSDT',
+      shortSymbol: 'PEPEUSDT',
+      longQuoteCurrency: 'USDT',
+      shortQuoteCurrency: 'USDT',
+      longScaled: true,
+      shortScaled: false,
+    }),
+    null,
+  );
+
+  // 4) Entropy 加密合约不支持原生跳转
+  assert.equal(
+    fundingArbNativeHref({
+      symbol: 'BTC',
+      category: 'crypto',
+      longVenue: 'entropy',
+      shortVenue: 'binance',
+      longSymbol: 'BTC',
+      shortSymbol: 'BTCUSDT',
+      longQuoteCurrency: 'USDC',
+      shortQuoteCurrency: 'USDT',
+      longScaled: false,
+      shortScaled: false,
+    }),
+    null,
+  );
+
+  // 5) 排除列表标的（gate EDGE / aster MEME）禁止跳转
+  assert.equal(
+    fundingArbNativeHref({
+      symbol: 'EDGE',
+      category: 'crypto',
+      longVenue: 'gate',
+      shortVenue: 'binance',
+      longSymbol: 'EDGE_USDT',
+      shortSymbol: 'EDGEUSDT',
+      longQuoteCurrency: 'USDT',
+      shortQuoteCurrency: 'USDT',
+      longScaled: false,
+      shortScaled: false,
+    }),
+    null,
+  );
+
+  // 6) Hyperliquid 主盘 USDT/USDC 兼容
+  assert.equal(
+    fundingArbNativeHref({
+      symbol: 'BTC',
+      category: 'crypto',
+      longVenue: 'hyperliquid',
+      shortVenue: 'binance',
+      longSymbol: 'BTC',
+      shortSymbol: 'BTCUSDT',
+      longQuoteCurrency: 'USDT',
+      shortQuoteCurrency: 'USDT',
+      longScaled: false,
+      shortScaled: false,
+    }),
+    '#/native-spread/BTCUSDT/hyperliquid/binance',
+  );
+
+  // 7) 股票未通过 verifiedEquityBase 校验时禁止跳转
+  assert.equal(
+    fundingArbNativeHref({
+      symbol: 'FAKEEQ',
+      category: 'equity',
+      longVenue: 'rh-lighter',
+      shortVenue: 'variational',
+      longSymbol: 'FAKEEQ',
+      shortSymbol: 'FAKEEQ',
+      longQuoteCurrency: 'USDC',
+      shortQuoteCurrency: 'USDC',
+      longScaled: false,
+      shortScaled: false,
+    }),
+    null,
+  );
+});
+
+test('自选表单校验覆盖合法输入与边界拦截', () => {
+  const fromOpp = draftFromOpportunity({
+    assetKey: 'crypto:CAP',
+    symbol: 'CAP',
+    longVenue: 'variational',
+    shortVenue: 'binance',
+  });
+  const ok = parseWatchlistDraft({
+    ...fromOpp,
+    note: '  核心仓位  ',
+    minGapAnnPct: '25.5',
+    openSpreadTargetBps: '12',
+    closeSpreadTargetBps: '-4.5',
+  });
+  assert.equal(ok.ok, true);
+  if (ok.ok) {
+    assert.equal(ok.body.assetKey, 'crypto:CAP');
+    assert.equal(ok.body.note, '核心仓位');
+    assert.equal(ok.body.minGapAnnPct, 25.5);
+    assert.equal(ok.body.openSpreadTargetBps, 12);
+    assert.equal(ok.body.closeSpreadTargetBps, -4.5);
+  }
+
+  // 同场所报错
+  const sameVenue = parseWatchlistDraft({ ...fromOpp, shortVenue: 'variational' });
+  assert.equal(sameVenue.ok, false);
+
+  // 超界报错
+  const badGap = parseWatchlistDraft({ ...fromOpp, minGapAnnPct: '250' });
+  assert.equal(badGap.ok, false);
+  const badSpread = parseWatchlistDraft({ ...fromOpp, openSpreadTargetBps: '9999' });
+  assert.equal(badSpread.ok, false);
+
+  // 从记录反序列化草稿
+  const recDraft = draftFromWatchlistRecord({
+    id: 'wl-1',
+    assetKey: 'crypto:CAP',
+    symbol: 'CAP',
+    category: 'crypto',
+    longVenue: 'lighter',
+    shortVenue: 'binance',
+    note: 'memo',
+    alertEnabled: false,
+    minGapAnnPct: 20,
+    openSpreadTargetBps: null,
+    closeSpreadTargetBps: -3,
+    createdAt: 1,
+    updatedAt: 2,
+  });
+  assert.equal(recDraft.id, 'wl-1');
+  assert.equal(recDraft.openSpreadTargetBps, '');
+  assert.equal(recDraft.closeSpreadTargetBps, '-3');
+});
+
+test('告警配置表单草稿校验与脏态检测', () => {
+  const draft = draftFromAlertConfig(DEFAULT_FUNDING_ARB_ALERT_CONFIG);
+  assert.equal(alertConfigDraftDirty(draft, DEFAULT_FUNDING_ARB_ALERT_CONFIG), false);
+
+  const modified = { ...draft, enabled: true, oppMinGapAnnPct: '45', oppMaxPaybackDays: '' };
+  assert.equal(alertConfigDraftDirty(modified, DEFAULT_FUNDING_ARB_ALERT_CONFIG), true);
+
+  const parsed = parseAlertConfigDraft(modified);
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.equal(parsed.config.enabled, true);
+    assert.equal(parsed.config.oppMinGapAnnPct, 45);
+    assert.equal(parsed.config.oppMaxPaybackDays, null);
+  }
+
+  // 空分类拒绝
+  const noCat = parseAlertConfigDraft({ ...draft, oppCategories: [] });
+  assert.equal(noCat.ok, false);
+
+  // 非整数冷却拒绝
+  const floatCooldown = parseAlertConfigDraft({ ...draft, oppCooldownMinutes: '30.5' });
+  assert.equal(floatCooldown.ok, false);
+});
+
+test('历史三线曲线投影在 >30m 缺口处插入 null 断点，并保留 0% 基准范围', () => {
+  const t0 = Date.UTC(2026, 11, 15, 0, 0, 0);
+  const points = [
+    { at: t0, longAnn: 0.1, shortAnn: 0.8, diffAnn: 0.7 },
+    { at: t0 + FUNDING_ARB_STEP_MS, longAnn: 0.12, shortAnn: 0.82, diffAnn: 0.7 },
+    // 缺口 45 分钟（> 30m）-> 应插入断线点
+    { at: t0 + FUNDING_ARB_STEP_MS * 4, longAnn: 0.11, shortAnn: 0.78, diffAnn: 0.67 },
+  ];
+  const plot = buildFundingArbPlotData(points, 24);
+  assert.ok(plot);
+  assert.equal(plot.hoverRows.length, 3);
+  assert.equal(plot.rows.length, 4);
+  assert.equal(plot.rows[2].diffPct, null);
+  assert.equal(plot.rows[2].longPct, null);
+  assert.equal(plot.rows[2].shortPct, null);
+  assert.ok(plot.yDomain[0] <= 0 && plot.yDomain[1] >= 82);
+  assert.equal(buildFundingArbPlotData([], 24), null);
+  assert.match(fundingArbXTick(24)(t0), /^\d{2}:\d{2}$/);
+  assert.match(fundingArbXTick(168)(t0), /^\d{2}\/\d{2} \d{2}h$/);
+});
+
+test('展示格式化纯函数边界行为', () => {
+  assert.equal(fmtAnnPct(0.825), '+82.5%');
+  assert.equal(fmtAnnPct(1.25), '+125%');
+  assert.equal(fmtAnnPct(null), '—');
+  assert.equal(fmtBps(12.34, true), '+12.3 bp');
+  assert.equal(fmtDays(0.5), '12.0 小时');
+  assert.equal(fmtDays(3.25), '3.3 天');
+  assert.equal(fmtDays(1200), '>999 天');
+  assert.equal(fmtInterval(8), '8h');
+  assert.equal(fmtPrice(0.4125), '0.41250');
+  assert.equal(fmtCompactUsd(4_500_000), '$4.50M');
+  assert.equal(fmtCountdown(10_000, 10_000), '即将结算');
+  assert.equal(stabilityGradeLabel('high'), '高稳定');
+  assert.equal(stabilityGradeTone('high'), 'ok');
+});

@@ -22,6 +22,7 @@ test('every address keeps its entry and gets the workspace of the plan', () => {
     ['#/apyx', 'apyx', '链上'],
     ['#/cap-yt', 'cap-yt', '链上'],
     ['#/fundingbook', 'fundingbook', '策略与风险'], ['#/fundingbook/plan', 'fundingbook', '策略与风险'], ['#/fundingbook/paper', 'fundingbook', '策略与风险'], ['#/fundingbook/settings', 'fundingbook', '策略与风险'], ['#/fundingbook/unknown', 'status', '系统'],
+    ['#/funding-arb', 'funding-arb', '策略与风险'], ['#/funding-arb/crypto/CAP', 'funding-arb', '策略与风险'], ['#/funding-arb/equity/AAPL', 'funding-arb', '策略与风险'], ['#/funding-arb/invalid/CAP', 'status', '系统'],
     ['#/options', 'options', '期权'], ['#/options/rfq', 'options', '期权'], ['#/options/performance', 'options', '期权'], ['#/options/iv', 'options', '期权'],
     ['#/xyz-lab', 'xyz-lab', '研究室'],
     ['#/status', 'status', '系统'], ['#/logs', 'logs', '系统'], ['#/feishu-alerts', 'feishu-alerts', '系统'], ['#/settings', 'settings', '系统'], ['#/unknown', 'status', '系统'],
@@ -42,7 +43,7 @@ test('groups follow the plan order and leave out workspaces without an entry', (
   assert.deepEqual(all.map(group => group.label), ['总览与资产', '市场与机会', '交易中心', '策略与风险', '期权', '链上', '研究室', '系统']);
   assert.deepEqual(all.find(group => group.id === 'research')!.entries, ['xyz-lab']);
   assert.deepEqual(all.find(group => group.id === 'onchain')!.entries, ['mev', 'chain-arb', 'apyx', 'cap-yt']);
-  assert.deepEqual(all.find(group => group.id === 'strategy')!.entries, ['fundingbook'], '配对组已下线，策略与风险只剩资金费组合');
+  assert.deepEqual(all.find(group => group.id === 'strategy')!.entries, ['fundingbook', 'funding-arb'], '策略与风险包含资金费组合与跨所资金费套利监控');
   assert.deepEqual(all[0]!.entries, ['asset', 'positions', 'daily-report'], '持仓在资产之后，AI 每日汇报在持仓之后');
   assert.deepEqual(all.at(-1)!.entries, ['status', 'logs', 'crowdsec', 'feishu-alerts', 'settings']);
   assert.deepEqual(all.find(group => group.id === 'trading')!.entries, ['oil', 'hynix', 'goldoil', 'native-spread', 'native-accounts', 'varlighter', 'cex-wick', 'exdiv-arb'], '海力士在原油之后，金油之后是原生跨所与交易账户，随后是 DEX 价差、CEX 接针与除息套利');
@@ -55,6 +56,7 @@ test('groups follow the plan order and leave out workspaces without an entry', (
 test('已打开页面保留已解析的子路由，不复制查询参数或未知路径', () => {
   for (const hash of [
     '#/native-spread/BTCUSDT/binance/rh-lighter', '#/native-accounts/okx', '#/token-regime/ondo',
+    '#/funding-arb', '#/funding-arb/crypto/CAP',
     '#/options/iv', '#/varlighter/arb', '#/varlighter?tab=maker&unused=omit', '#/settings', '#/unknown',
   ]) {
     const route = parseRoute(hash), href = tabHref(route);

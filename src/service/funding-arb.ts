@@ -1,0 +1,55 @@
+// 跨所资金费套利监控（fundingArb）独立监控服务封装（docs/funding-arb.md）。
+import type { FeishuCard } from './feishu-card.ts';
+import {
+  createFundingArbFeed,
+  type FundingArbFeedOptions,
+  type FundingArbLoopContext,
+} from '../funding-arb/feed.ts';
+import type { FundingArbViews } from '../funding-arb/http.ts';
+
+export type FundingArbServiceOptions = Omit<FundingArbFeedOptions, 'dir' | 'log'>;
+
+export interface FundingArbServiceHooks {
+  log: (line: string) => void;
+  monitorRobotName?: string | null;
+  monitorNotify?: (text: string, card?: FeishuCard) => boolean;
+  monitorSendTest?: (text: string, card?: FeishuCard) => Promise<void>;
+}
+
+export interface FundingArbManager {
+  views: FundingArbViews;
+  loop(context: FundingArbLoopContext): Promise<void>;
+  shutdown(): void;
+  close(): void;
+}
+
+export function openFundingArb(
+  dir: string,
+  options: FundingArbServiceOptions,
+  hooks: FundingArbServiceHooks,
+): FundingArbManager {
+  const feed = createFundingArbFeed({
+    dir,
+    log: hooks.log,
+    alertRobotName: hooks.monitorRobotName ?? null,
+    alertNotify: hooks.monitorNotify,
+    alertSendTest: hooks.monitorSendTest,
+    ...options,
+  });
+
+  return {
+    views: {
+      state: (query, opts) => feed.stateView(query, opts),
+      detail: (assetKey, opts) => feed.detailView(assetKey, opts),
+      refresh: signal => feed.refreshNow(signal),
+      saveWatchlist: input => feed.saveWatchlist(input),
+      deleteWatchlist: id => feed.deleteWatchlist(id),
+      alertsView: () => feed.alertsView(),
+      saveAlerts: body => feed.saveAlerts(body),
+      testAlert: () => feed.testAlert(),
+    },
+    loop: context => feed.loop(context),
+    shutdown: () => feed.shutdown(),
+    close: () => feed.close(),
+  };
+}

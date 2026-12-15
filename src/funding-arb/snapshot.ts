@@ -1,0 +1,454 @@
+// 跨所资金费套利监控（fundingArb）12 所实时行情快照标准化（docs/funding-arb.md 第 3 节）。
+// 复用 monitor.perpetual.liveQuotes（11 所）、varDirectory.allDetails（Variational 完整三档报价）
+// 以及未开行情监控时的 4 所公开 REST 回退（src/var-screener/external-funding.ts）。
+import { resolveTakerFee } from '../vendor/perpetual-fees.ts';
+import type { PerpetualQuote } from '../vendor/perpetual-types.ts';
+import type { VarListingDetail } from '../var-screener/feed.ts';
+import {
+  EXTERNAL_BOOK_STALE_MS,
+  EXTERNAL_FUNDING_STALE_MS,
+  annualizeFunding,
+  computeBookSpreadBps,
+  listingLookupKey,
+  normalizeCryptoBase,
+  type ExternalFundingSnapshot,
+} from '../var-screener/external-funding.ts';
+import type { VarScreenerView } from '../var-screener/model.ts';
+import {
+  FUNDING_ARB_VENUES,
+  VENUE_ORDER_MAP,
+  isFundingArbVenueId,
+  parseAssetKey,
+  round2,
+  type FundingArbCategory,
+  type FundingArbMarketSnapshot,
+  type FundingArbVenueHealth,
+  type FundingArbVenueId,
+  type FundingArbVenueLeg,
+  type VarTierQuoteNumbers,
+} from './types.ts';
+
+export const VAR_SNAPSHOT_STALE_MS = 90_000;
+export const VAR_QUOTE_STALE_MS = 10 * 60_000;
+export const MAX_FUTURE_SKEW_MS = 5_000;
+
+const QUOTE_PRIORITY = new Map<string, number>([
+  ['USDT', 5],
+  ['USDC', 4],
+  ['USD', 3],
+  ['USDG', 2],
+  ['USD1', 1],
+]);
+
+const EMPTY_FEE_OVERRIDES = Object.freeze({});
+const SCALED_PREFIX_RE = /^(?:1000|10000|100000|1000000|10000000)[A-Z]/;
+const HL_SCALED_SET = new Set(['kPEPE', 'kSHIB', 'kBONK', 'kFLOKI', 'kLUNC', 'kDOGS']);
+
+function isScaledBase(rawBase: string, exchange: string): boolean {
+  const trimmed = rawBase.trim();
+  if (!trimmed) return false;
+  if (exchange === 'hyperliquid' && HL_SCALED_SET.has(trimmed)) return true;
+  return SCALED_PREFIX_RE.test(trimmed.toUpperCase());
+}
+
+function positiveNum(v: unknown): number | null {
+  if (typeof v === 'number') return Number.isFinite(v) && v > 0 ? v : null;
+  if (typeof v === 'string') {
+    const n = Number(v.trim());
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+
+function roundInterval(hours: number): number {
+  return Math.round(hours * 1000) / 1000;
+}
+
+function isTimestampFresh(ts: number | null | undefined, now: number, maxAgeMs: number): ts is number {
+  return typeof ts === 'number'
+    && Number.isFinite(ts)
+    && ts > 0
+    && ts <= now + MAX_FUTURE_SKEW_MS
+    && now - ts <= maxAgeMs;
+}
+
+function preferLeg(candidate: FundingArbVenueLeg, current: FundingArbVenueLeg | undefined): boolean {
+  if (!current) return true;
+  const qpNew = QUOTE_PRIORITY.get(candidate.quoteCurrency) ?? 0;
+  const qpOld = QUOTE_PRIORITY.get(current.quoteCurrency) ?? 0;
+  if (qpNew !== qpOld) return qpNew > qpOld;
+  if (candidate.fundingAt !== current.fundingAt) return candidate.fundingAt > current.fundingAt;
+  return candidate.contractSymbol < current.contractSymbol;
+}
+
+export interface FundingArbRawPerpetualQuote {
+  exchange: string;
+  symbol: string;
+  base: string;
+  rawBase?: string | null;
+  quoteCurrency?: string | null;
+  assetClass?: string | null;
+  comparable?: boolean | null;
+  delisting?: boolean | null;
+  fundingRate: number | null;
+  fundingIntervalHours: number | null;
+  nextFundingAt?: number | null;
+  fundingAt?: number | null;
+  bid?: number | null;
+  ask?: number | null;
+  mark?: number | null;
+  bidAskAt?: number | null;
+  markAt?: number | null;
+  receivedAt?: number | null;
+  takerFeeRate?: number | null;
+  takerFeeAt?: number | null;
+  takerFeeSource?: string | null;
+}
+
+function normalizeMonitorQuoteKey(quote: FundingArbRawPerpetualQuote): { assetKey: string; category: FundingArbCategory; symbol: string } | null {
+  if (quote.base.startsWith('EQUITY:')) {
+    const sym = quote.base.slice('EQUITY:'.length).trim().toUpperCase();
+    return sym ? { assetKey: `equity:${sym}`, category: 'equity', symbol: sym } : null;
+  }
+  if ((!quote.assetClass || quote.assetClass === 'crypto') && !quote.base.includes(':')) {
+    const norm = normalizeCryptoBase(quote.base, quote.exchange);
+    return norm ? { assetKey: `crypto:${norm}`, category: 'crypto', symbol: norm } : null;
+  }
+  return null;
+}
+
+function parseVarQuoteTier(tier: { bid: string; ask: string; spreadBps: number } | null | undefined): VarTierQuoteNumbers | null {
+  if (!tier) return null;
+  const bid = positiveNum(tier.bid);
+  const ask = positiveNum(tier.ask);
+  if (bid === null || ask === null || ask < bid) return null;
+  const spreadBps = typeof tier.spreadBps === 'number' && Number.isFinite(tier.spreadBps) && tier.spreadBps >= 0
+    ? round2(tier.spreadBps)
+    : computeBookSpreadBps(bid, ask);
+  if (spreadBps === null) return null;
+  return { bid, ask, spreadBps };
+}
+
+export interface BuildSnapshotInput {
+  now: number;
+  monitorRunning: boolean;
+  monitorQuotes: readonly FundingArbRawPerpetualQuote[];
+  fallbackExternal?: ExternalFundingSnapshot | null;
+  varDirectory?: { fetchedAt: number; rows: readonly VarListingDetail[] } | null;
+  varScreenerView?: VarScreenerView | null;
+}
+
+export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMarketSnapshot {
+  const { now } = input;
+  const perVenue = new Map<FundingArbVenueId, Map<string, FundingArbVenueLeg>>();
+  const venueUpdatedAt = new Map<FundingArbVenueId, number>();
+  const venueSource = new Map<FundingArbVenueId, FundingArbVenueHealth['source']>();
+  const venueError = new Map<FundingArbVenueId, string | null>();
+
+  let monitorSource: FundingArbMarketSnapshot['monitorSource'] = 'idle';
+
+  // 1) 11 所行情：优先零开销复用 monitor.perpetual.liveQuotes()
+  if (input.monitorRunning) {
+    monitorSource = 'monitor';
+    for (const quote of input.monitorQuotes) {
+      if (!isFundingArbVenueId(quote.exchange) || quote.exchange === 'variational') continue;
+      if (quote.comparable === false || quote.delisting === true) continue;
+      if (!isTimestampFresh(quote.fundingAt, now, EXTERNAL_FUNDING_STALE_MS)) continue;
+      if (quote.fundingRate === null || quote.fundingIntervalHours === null) continue;
+      const annualized = annualizeFunding(quote.fundingRate, quote.fundingIntervalHours);
+      if (annualized === null) continue;
+      const parsed = normalizeMonitorQuoteKey(quote);
+      if (!parsed) continue;
+
+      const bookFresh = isTimestampFresh(quote.bidAskAt, now, EXTERNAL_BOOK_STALE_MS);
+      const bid = bookFresh ? positiveNum(quote.bid) : null;
+      const ask = bookFresh ? positiveNum(quote.ask) : null;
+      const validBook = bid !== null && ask !== null && ask >= bid;
+      const spreadBps = validBook ? computeBookSpreadBps(bid, ask) : null;
+      const markFresh = isTimestampFresh(quote.markAt ?? quote.receivedAt, now, EXTERNAL_FUNDING_STALE_MS);
+      const mark = markFresh ? positiveNum(quote.mark) : null;
+      const fee = resolveTakerFee(quote as PerpetualQuote, EMPTY_FEE_OVERRIDES, now);
+      const takerFeeBps = fee.percent !== null ? round2(fee.percent * 100) : null;
+      const nextFundingAt = typeof quote.nextFundingAt === 'number' && Number.isFinite(quote.nextFundingAt) && quote.nextFundingAt > 0
+        ? Math.round(quote.nextFundingAt)
+        : null;
+
+      const leg: FundingArbVenueLeg = {
+        assetKey: parsed.assetKey,
+        symbol: parsed.symbol,
+        category: parsed.category,
+        venue: quote.exchange,
+        contractSymbol: quote.symbol,
+        quoteCurrency: quote.quoteCurrency || 'USDT',
+        monitorBase: quote.base,
+        annualized,
+        rate: quote.fundingRate,
+        intervalHours: roundInterval(quote.fundingIntervalHours),
+        nextFundingAt,
+        fundingAt: quote.fundingAt!,
+        bid: validBook ? bid : null,
+        ask: validBook ? ask : null,
+        mark,
+        bidAskAt: validBook ? quote.bidAskAt! : null,
+        spreadBps,
+        spread1kBps: null,
+        spread100kBps: null,
+        varQuotes: null,
+        takerFeeBps,
+        marketStatus: 'open',
+        volume24hUsd: null,
+        openInterestUsd: null,
+        scaled: isScaledBase(quote.rawBase ?? quote.base, quote.exchange),
+      };
+
+      let venueMap = perVenue.get(quote.exchange);
+      if (!venueMap) {
+        venueMap = new Map();
+        perVenue.set(quote.exchange, venueMap);
+      }
+      if (preferLeg(leg, venueMap.get(parsed.assetKey))) {
+        venueMap.set(parsed.assetKey, leg);
+      }
+      venueSource.set(quote.exchange, 'monitor');
+      const prevAt = venueUpdatedAt.get(quote.exchange) ?? 0;
+      if (quote.fundingAt! > prevAt) venueUpdatedAt.set(quote.exchange, quote.fundingAt!);
+    }
+  } else if (input.fallbackExternal && input.fallbackExternal.summary.source === 'public_rest') {
+    monitorSource = 'public_rest';
+    const ext = input.fallbackExternal;
+    const statusByVenue = new Map(ext.summary.venues.map(v => [v.id, v]));
+    for (const [key, list] of ext.byKey) {
+      const parsed = parseAssetKey(key);
+      if (!parsed) continue;
+      for (const item of list) {
+        if (!isFundingArbVenueId(item.venue) || item.venue === 'variational') continue;
+        const vStatus = statusByVenue.get(item.venue);
+        const obsAt = vStatus?.updatedAt ?? ext.summary.updatedAt ?? now;
+        const leg: FundingArbVenueLeg = {
+          assetKey: parsed.assetKey,
+          symbol: parsed.symbol,
+          category: parsed.category,
+          venue: item.venue,
+          contractSymbol: item.symbol,
+          quoteCurrency: item.venue === 'hyperliquid' ? 'USDC' : 'USDT',
+          monitorBase: null,
+          annualized: item.annualized,
+          rate: item.rate,
+          intervalHours: item.intervalHours,
+          nextFundingAt: item.nextAt,
+          fundingAt: obsAt,
+          bid: null,
+          ask: null,
+          mark: null,
+          bidAskAt: null,
+          spreadBps: item.spreadBps ?? null,
+          spread1kBps: null,
+          spread100kBps: null,
+          varQuotes: null,
+          takerFeeBps: item.takerFeeBps ?? null,
+          marketStatus: 'open',
+          volume24hUsd: null,
+          openInterestUsd: null,
+          scaled: isScaledBase(item.symbol.replace(/(?:_?USDT|USDC)$/i, ''), item.venue),
+        };
+        let venueMap = perVenue.get(item.venue);
+        if (!venueMap) {
+          venueMap = new Map();
+          perVenue.set(item.venue, venueMap);
+        }
+        if (preferLeg(leg, venueMap.get(parsed.assetKey))) {
+          venueMap.set(parsed.assetKey, leg);
+        }
+        venueSource.set(item.venue, 'public_rest');
+        if (vStatus?.updatedAt) venueUpdatedAt.set(item.venue, vStatus.updatedAt);
+      }
+    }
+    for (const v of ext.summary.venues) {
+      if (isFundingArbVenueId(v.id) && v.id !== 'variational' && v.error) {
+        venueError.set(v.id, v.error);
+      }
+    }
+  }
+
+  // 2) Variational：优先零开销内存直读 varDirectory.allDetails()（含完整三档报价与开/休市状态）
+  let varSource: FundingArbMarketSnapshot['varSource'] = 'none';
+  if (input.varDirectory && isTimestampFresh(input.varDirectory.fetchedAt, now, VAR_SNAPSHOT_STALE_MS)) {
+    varSource = 'var_directory';
+    const fetchedAt = input.varDirectory.fetchedAt;
+    const varMap = new Map<string, FundingArbVenueLeg>();
+    for (const detail of input.varDirectory.rows) {
+      const { listing } = detail;
+      if (listing.contractType !== 'perpetual') continue;
+      const key = listingLookupKey(listing);
+      if (!key) continue;
+      const parsed = parseAssetKey(key);
+      if (!parsed) continue;
+      if (typeof listing.fundingAnnualized !== 'number' || !Number.isFinite(listing.fundingAnnualized) || Math.abs(listing.fundingAnnualized) >= 100) {
+        continue;
+      }
+
+      const quoteTs = detail.quotes?.updatedAt ?? listing.quoteUpdatedAt;
+      const quoteFresh = isTimestampFresh(quoteTs, now, VAR_QUOTE_STALE_MS);
+      const baseTier = quoteFresh ? parseVarQuoteTier(detail.quotes?.base) : null;
+      const size1kTier = quoteFresh ? parseVarQuoteTier(detail.quotes?.size1k) : null;
+      const size100kTier = quoteFresh ? parseVarQuoteTier(detail.quotes?.size100k) : null;
+      const spreadBase = baseTier?.spreadBps ?? (quoteFresh ? listing.spreadBaseBps : null);
+      const spread1k = size1kTier?.spreadBps ?? (quoteFresh ? listing.spread1kBps : null);
+      const spread100k = size100kTier?.spreadBps ?? (quoteFresh ? listing.spread100kBps : null);
+      const intervalHours = listing.fundingIntervalS && listing.fundingIntervalS > 0
+        ? roundInterval(listing.fundingIntervalS / 3600)
+        : null;
+      const rate = intervalHours ? listing.fundingAnnualized / (8760 / intervalHours) : null;
+      const mark = positiveNum(detail.livePrice?.markPrice) ?? positiveNum(listing.markPrice);
+
+      const leg: FundingArbVenueLeg = {
+        assetKey: parsed.assetKey,
+        symbol: parsed.symbol,
+        category: parsed.category,
+        venue: 'variational',
+        contractSymbol: listing.ticker || `${listing.symbol}-PERP`,
+        quoteCurrency: 'USDC',
+        monitorBase: null,
+        annualized: Math.round(listing.fundingAnnualized * 1_000_000) / 1_000_000,
+        rate,
+        intervalHours,
+        nextFundingAt: null,
+        fundingAt: fetchedAt,
+        bid: size1kTier?.bid ?? baseTier?.bid ?? null,
+        ask: size1kTier?.ask ?? baseTier?.ask ?? null,
+        mark,
+        bidAskAt: quoteFresh && quoteTs ? quoteTs : null,
+        spreadBps: spreadBase !== null ? round2(spreadBase) : null,
+        spread1kBps: spread1k !== null ? round2(spread1k) : null,
+        spread100kBps: spread100k !== null ? round2(spread100k) : null,
+        varQuotes: quoteFresh && (baseTier || size1kTier || size100kTier)
+          ? { base: baseTier, size1k: size1kTier, size100k: size100kTier }
+          : null,
+        takerFeeBps: 0,
+        marketStatus: detail.marketStatus,
+        volume24hUsd: listing.volume24hUsd,
+        openInterestUsd: listing.totalOiUsd,
+        scaled: isScaledBase(listing.symbol, 'variational'),
+      };
+      if (preferLeg(leg, varMap.get(parsed.assetKey))) {
+        varMap.set(parsed.assetKey, leg);
+      }
+    }
+    if (varMap.size > 0) {
+      perVenue.set('variational', varMap);
+      venueUpdatedAt.set('variational', fetchedAt);
+      venueSource.set('variational', 'var_directory');
+    }
+  } else if (input.varScreenerView && isTimestampFresh(input.varScreenerView.rest.at, now, VAR_SNAPSHOT_STALE_MS)) {
+    // 兜底：若目录尚未就绪，降级读取 compact VarScreenerView（缺具体 bid/ask，仅有点差）
+    varSource = 'var_screener';
+    const fetchedAt = input.varScreenerView.rest.at!;
+    const varMap = new Map<string, FundingArbVenueLeg>();
+    for (const item of input.varScreenerView.items) {
+      if (item.contractType !== 'perpetual') continue;
+      const key = listingLookupKey({ symbol: item.symbol, category: item.category });
+      if (!key) continue;
+      const parsed = parseAssetKey(key);
+      if (!parsed) continue;
+      if (typeof item.fundingAnnualized !== 'number' || !Number.isFinite(item.fundingAnnualized) || Math.abs(item.fundingAnnualized) >= 100) {
+        continue;
+      }
+      const quoteFresh = isTimestampFresh(item.quoteUpdatedAt, now, VAR_QUOTE_STALE_MS);
+      const intervalHours = item.fundingIntervalS && item.fundingIntervalS > 0
+        ? roundInterval(item.fundingIntervalS / 3600)
+        : null;
+      const rate = intervalHours ? item.fundingAnnualized / (8760 / intervalHours) : null;
+      const leg: FundingArbVenueLeg = {
+        assetKey: parsed.assetKey,
+        symbol: parsed.symbol,
+        category: parsed.category,
+        venue: 'variational',
+        contractSymbol: item.ticker || `${item.symbol}-PERP`,
+        quoteCurrency: 'USDC',
+        monitorBase: null,
+        annualized: Math.round(item.fundingAnnualized * 1_000_000) / 1_000_000,
+        rate,
+        intervalHours,
+        nextFundingAt: null,
+        fundingAt: fetchedAt,
+        bid: null,
+        ask: null,
+        mark: positiveNum(item.livePrice?.markPrice) ?? positiveNum(item.markPrice),
+        bidAskAt: null,
+        spreadBps: quoteFresh && item.spreadBaseBps !== null ? round2(item.spreadBaseBps) : null,
+        spread1kBps: quoteFresh && item.spread1kBps !== null ? round2(item.spread1kBps) : null,
+        spread100kBps: quoteFresh && item.spread100kBps !== null ? round2(item.spread100kBps) : null,
+        varQuotes: null,
+        takerFeeBps: 0,
+        marketStatus: item.marketStatus,
+        volume24hUsd: item.volume24hUsd,
+        openInterestUsd: item.totalOiUsd,
+        scaled: isScaledBase(item.symbol, 'variational'),
+      };
+      if (preferLeg(leg, varMap.get(parsed.assetKey))) {
+        varMap.set(parsed.assetKey, leg);
+      }
+    }
+    if (varMap.size > 0) {
+      perVenue.set('variational', varMap);
+      venueUpdatedAt.set('variational', fetchedAt);
+      venueSource.set('variational', 'var_screener');
+    }
+  } else if (input.varDirectory && input.varDirectory.fetchedAt > 0) {
+    venueUpdatedAt.set('variational', input.varDirectory.fetchedAt);
+    venueError.set('variational', 'Variational 快照已过期');
+  }
+
+  // 3) 按 assetKey 归并并生成 12 所健康度摘要
+  const byAsset = new Map<string, FundingArbVenueLeg[]>();
+  const venues: FundingArbVenueHealth[] = [];
+
+  for (const meta of FUNDING_ARB_VENUES) {
+    const map = perVenue.get(meta.id);
+    if (map && map.size > 0) {
+      for (const [assetKey, leg] of map) {
+        let list = byAsset.get(assetKey);
+        if (!list) {
+          list = [];
+          byAsset.set(assetKey, list);
+        }
+        list.push(leg);
+      }
+      venues.push({
+        id: meta.id,
+        name: meta.name,
+        kind: meta.kind,
+        ok: true,
+        source: venueSource.get(meta.id) ?? 'monitor',
+        count: map.size,
+        updatedAt: venueUpdatedAt.get(meta.id) ?? null,
+        error: null,
+      });
+    } else {
+      venues.push({
+        id: meta.id,
+        name: meta.name,
+        kind: meta.kind,
+        ok: false,
+        source: 'none',
+        count: 0,
+        updatedAt: venueUpdatedAt.get(meta.id) ?? null,
+        error: venueError.get(meta.id) ?? null,
+      });
+    }
+  }
+
+  for (const list of byAsset.values()) {
+    if (list.length > 1) {
+      list.sort((a, b) => (VENUE_ORDER_MAP.get(a.venue) ?? 999) - (VENUE_ORDER_MAP.get(b.venue) ?? 999));
+    }
+  }
+
+  return {
+    capturedAt: now,
+    monitorSource,
+    varSource,
+    venues,
+    byAsset,
+  };
+}

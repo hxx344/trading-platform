@@ -41,6 +41,11 @@ export const isFundingBookKey = (key: string) =>
   key === '/api/fundingbook/state';
 export const isTokenRegimeKey = (key: string) =>
   key === '/api/token-regime/state' || key === '/api/token-regime/detail' || key.startsWith('/api/token-regime/detail?');
+export const isFundingArbKey = (key: string) =>
+  key === '/api/funding-arb/state'
+  || key.startsWith('/api/funding-arb/state?')
+  || key === '/api/funding-arb/detail'
+  || key.startsWith('/api/funding-arb/detail?');
 
 const invalidator = (matches: (key: string) => boolean) => (error: Error | null, reload = false) => {
   store.invalidate(matches, error, reload);
@@ -52,6 +57,7 @@ export const invalidateOptionsIvDisplay = invalidator(isOptionsIvKey);
 export const invalidateNewsDisplay = invalidator(isNewsKey);
 export const invalidateFundingBookDisplay = invalidator(isFundingBookKey);
 export const invalidateTokenRegimeDisplay = invalidator(isTokenRegimeKey);
+export const invalidateFundingArbDisplay = invalidator(isFundingArbKey);
 
 export const MOVES_STALE_MS = 90_000;
 export const FUNDINGBOOK_STALE_MS = 30_000;

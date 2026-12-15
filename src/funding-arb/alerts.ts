@@ -1,0 +1,806 @@
+// 跨所资金费套利监控（fundingArb）飞书 Card 2.0 告警引擎（docs/funding-arb.md 第 6 节）。
+// 零 node:* 依赖：前后端共享配置结构与校验；严格遵循 L228（过期/缺腿/休市不触发且不重武装）与 16 KiB 卡片红线。
+import { ContractError, exactKeys } from '../contracts.ts';
+import {
+  MAX_ALERT_CARD_BYTES,
+  buildFeishuCard,
+  cardColumns,
+  cardDivider,
+  cardMetric,
+  cardText,
+  formatFeishuStamp,
+  truncateUtf8,
+  utf8ByteLength,
+  type FeishuCard,
+  type FeishuCardTemplate,
+} from '../service/feishu-card.ts';
+import type { StoredAlertHistoryRow, StoredAlertRuleState } from './store.ts';
+import {
+  FUNDING_ARB_VENUES,
+  evaluateBetterLegRecommendation,
+  isFundingArbCategory,
+  isFundingArbVenueId,
+  isFundingArbWindow,
+  round2,
+  venueDisplayName,
+  type FundingArbBetterLegRecommendation,
+  type FundingArbCategory,
+  type FundingArbMarketSnapshot,
+  type FundingArbOpportunityRow,
+  type FundingArbVenueId,
+  type FundingArbWindow,
+  type PairStabilityLookup,
+  type WatchlistPairEvalView,
+} from './types.ts';
+
+export type FundingArbAlertKind =
+  | 'new_stable_opportunity'
+  | 'watch_gap_narrow'
+  | 'watch_direction_flip'
+  | 'watch_better_leg'
+  | 'watch_open_spread'
+  | 'watch_close_spread';
+
+export type FundingArbAlertSeverity = 'critical' | 'warning' | 'opportunity' | 'info';
+export type FundingArbAlertDelivered = 'sent' | 'no_robot' | 'failed';
+export type FundingArbOppMinGrade = 'high' | 'medium_plus';
+
+export interface FundingArbAlertConfig {
+  enabled: boolean;
+  oppEnabled: boolean;
+  oppWindow: FundingArbWindow;
+  oppMinGrade: FundingArbOppMinGrade;
+  oppMinGapAnnPct: number;
+  oppMaxPaybackDays: number | null;
+  oppCategories: FundingArbCategory[];
+  /** 限定场所白名单；空数组表示全部 12 家场所，非空时双腿均须在白名单内。 */
+  oppVenues: FundingArbVenueId[];
+  oppCooldownMinutes: number;
+  watchGapNarrowEnabled: boolean;
+  watchGapNarrowPct: number;
+  watchFlipEnabled: boolean;
+  watchBetterLegEnabled: boolean;
+  watchBetterLegDeltaPct: number;
+  watchBetterLegMaxPaybackDays: number;
+  watchBetterLegCooldownMinutes: number;
+  watchSpreadEnabled: boolean;
+  watchCooldownMinutes: number;
+}
+
+export interface FundingArbAlertsView {
+  storageAvailable: boolean;
+  storageError: string | null;
+  robotAvailable: boolean;
+  robotName: string | null;
+  revision: number;
+  updatedAt: number;
+  config: FundingArbAlertConfig;
+  history: StoredAlertHistoryRow[];
+}
+
+export const FUNDING_ARB_ALERT_HISTORY_MAX = 100;
+export const FUNDING_ARB_ALERT_TEST_COOLDOWN_MS = 60_000;
+export const MAX_OPP_CARDS_PER_CYCLE = 3;
+const OPP_REARM_RATIO = 0.8;
+const WATCH_NARROW_REARM_PP = 0.05;
+const WATCH_FLIP_THRESHOLD = 0.02;
+const WATCH_FLIP_CONFIRM_CYCLES = 2;
+const BETTER_LEG_REARM_RATIO = 0.6;
+const SPREAD_REARM_BPS = 5;
+
+export const DEFAULT_FUNDING_ARB_ALERT_CONFIG: FundingArbAlertConfig = {
+  enabled: false,
+  oppEnabled: true,
+  oppWindow: '24h',
+  oppMinGrade: 'high',
+  oppMinGapAnnPct: 30,
+  oppMaxPaybackDays: 3,
+  oppCategories: ['crypto', 'equity'],
+  oppVenues: [],
+  oppCooldownMinutes: 180,
+  watchGapNarrowEnabled: true,
+  watchGapNarrowPct: 10,
+  watchFlipEnabled: true,
+  watchBetterLegEnabled: true,
+  watchBetterLegDeltaPct: 20,
+  watchBetterLegMaxPaybackDays: 2,
+  watchBetterLegCooldownMinutes: 240,
+  watchSpreadEnabled: true,
+  watchCooldownMinutes: 60,
+};
+
+export const FUNDING_ARB_ALERT_BOUNDS = {
+  oppMinGapAnnPct: { min: 5, max: 500, label: '全市场最低净年化 (%)' },
+  oppMaxPaybackDays: { min: 0.1, max: 60, label: '全市场最大回本天数 (天)' },
+  oppCooldownMinutes: { min: 10, max: 1440, label: '全市场机会冷却 (分钟)' },
+  watchGapNarrowPct: { min: 0, max: 200, label: '自选费差收窄阈值 (%)' },
+  watchBetterLegDeltaPct: { min: 5, max: 300, label: '更优腿最低提升 (%)' },
+  watchBetterLegMaxPaybackDays: { min: 0.1, max: 30, label: '更优腿切换回本上限 (天)' },
+  watchBetterLegCooldownMinutes: { min: 15, max: 1440, label: '更优腿提醒冷却 (分钟)' },
+  watchCooldownMinutes: { min: 5, max: 1440, label: '自选告警冷却 (分钟)' },
+} as const;
+
+const CONFIG_KEYS = [
+  'enabled',
+  'oppEnabled',
+  'oppWindow',
+  'oppMinGrade',
+  'oppMinGapAnnPct',
+  'oppMaxPaybackDays',
+  'oppCategories',
+  'oppVenues',
+  'oppCooldownMinutes',
+  'watchGapNarrowEnabled',
+  'watchGapNarrowPct',
+  'watchFlipEnabled',
+  'watchBetterLegEnabled',
+  'watchBetterLegDeltaPct',
+  'watchBetterLegMaxPaybackDays',
+  'watchBetterLegCooldownMinutes',
+  'watchSpreadEnabled',
+  'watchCooldownMinutes',
+] as const;
+
+function checkBool(value: unknown, field: string): boolean {
+  if (typeof value !== 'boolean') throw new ContractError(400, 'invalid_input', `${field} 须为布尔值`);
+  return value;
+}
+
+function checkBoundedNumber(value: unknown, min: number, max: number, label: string, integer = false): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) {
+    throw new ContractError(400, 'invalid_input', `${label} 须在 ${min}–${max} 之间`);
+  }
+  if (integer && !Number.isInteger(value)) {
+    throw new ContractError(400, 'invalid_input', `${label} 须为整数`);
+  }
+  return integer ? value : round2(value);
+}
+
+export function validateFundingArbAlertConfig(raw: unknown): FundingArbAlertConfig {
+  const obj = exactKeys(raw, CONFIG_KEYS);
+  if (!isFundingArbWindow(obj.oppWindow)) {
+    throw new ContractError(400, 'invalid_input', 'oppWindow 仅支持 24h、3d、7d');
+  }
+  if (obj.oppMinGrade !== 'high' && obj.oppMinGrade !== 'medium_plus') {
+    throw new ContractError(400, 'invalid_input', 'oppMinGrade 仅支持 high 或 medium_plus');
+  }
+  let oppMaxPaybackDays: number | null = null;
+  if (obj.oppMaxPaybackDays !== null) {
+    oppMaxPaybackDays = checkBoundedNumber(
+      obj.oppMaxPaybackDays,
+      FUNDING_ARB_ALERT_BOUNDS.oppMaxPaybackDays.min,
+      FUNDING_ARB_ALERT_BOUNDS.oppMaxPaybackDays.max,
+      FUNDING_ARB_ALERT_BOUNDS.oppMaxPaybackDays.label,
+    );
+  }
+  if (!Array.isArray(obj.oppCategories) || obj.oppCategories.length === 0 || obj.oppCategories.length > 2) {
+    throw new ContractError(400, 'invalid_input', 'oppCategories 至少勾选一个资产类别');
+  }
+  const catSet = new Set<FundingArbCategory>();
+  for (const c of obj.oppCategories) {
+    if (!isFundingArbCategory(c)) throw new ContractError(400, 'invalid_input', 'oppCategories 仅支持 crypto / equity');
+    catSet.add(c);
+  }
+  if (!Array.isArray(obj.oppVenues) || obj.oppVenues.length > FUNDING_ARB_VENUES.length) {
+    throw new ContractError(400, 'invalid_input', 'oppVenues 须为场所 ID 数组');
+  }
+  const venueSet = new Set<FundingArbVenueId>();
+  for (const v of obj.oppVenues) {
+    if (!isFundingArbVenueId(v)) throw new ContractError(400, 'invalid_input', `不支持的场所：${String(v)}`);
+    venueSet.add(v);
+  }
+
+  return {
+    enabled: checkBool(obj.enabled, 'enabled'),
+    oppEnabled: checkBool(obj.oppEnabled, 'oppEnabled'),
+    oppWindow: obj.oppWindow,
+    oppMinGrade: obj.oppMinGrade,
+    oppMinGapAnnPct: checkBoundedNumber(
+      obj.oppMinGapAnnPct,
+      FUNDING_ARB_ALERT_BOUNDS.oppMinGapAnnPct.min,
+      FUNDING_ARB_ALERT_BOUNDS.oppMinGapAnnPct.max,
+      FUNDING_ARB_ALERT_BOUNDS.oppMinGapAnnPct.label,
+    ),
+    oppMaxPaybackDays,
+    oppCategories: [...catSet],
+    oppVenues: [...venueSet],
+    oppCooldownMinutes: checkBoundedNumber(
+      obj.oppCooldownMinutes,
+      FUNDING_ARB_ALERT_BOUNDS.oppCooldownMinutes.min,
+      FUNDING_ARB_ALERT_BOUNDS.oppCooldownMinutes.max,
+      FUNDING_ARB_ALERT_BOUNDS.oppCooldownMinutes.label,
+      true,
+    ),
+    watchGapNarrowEnabled: checkBool(obj.watchGapNarrowEnabled, 'watchGapNarrowEnabled'),
+    watchGapNarrowPct: checkBoundedNumber(
+      obj.watchGapNarrowPct,
+      FUNDING_ARB_ALERT_BOUNDS.watchGapNarrowPct.min,
+      FUNDING_ARB_ALERT_BOUNDS.watchGapNarrowPct.max,
+      FUNDING_ARB_ALERT_BOUNDS.watchGapNarrowPct.label,
+    ),
+    watchFlipEnabled: checkBool(obj.watchFlipEnabled, 'watchFlipEnabled'),
+    watchBetterLegEnabled: checkBool(obj.watchBetterLegEnabled, 'watchBetterLegEnabled'),
+    watchBetterLegDeltaPct: checkBoundedNumber(
+      obj.watchBetterLegDeltaPct,
+      FUNDING_ARB_ALERT_BOUNDS.watchBetterLegDeltaPct.min,
+      FUNDING_ARB_ALERT_BOUNDS.watchBetterLegDeltaPct.max,
+      FUNDING_ARB_ALERT_BOUNDS.watchBetterLegDeltaPct.label,
+    ),
+    watchBetterLegMaxPaybackDays: checkBoundedNumber(
+      obj.watchBetterLegMaxPaybackDays,
+      FUNDING_ARB_ALERT_BOUNDS.watchBetterLegMaxPaybackDays.min,
+      FUNDING_ARB_ALERT_BOUNDS.watchBetterLegMaxPaybackDays.max,
+      FUNDING_ARB_ALERT_BOUNDS.watchBetterLegMaxPaybackDays.label,
+    ),
+    watchBetterLegCooldownMinutes: checkBoundedNumber(
+      obj.watchBetterLegCooldownMinutes,
+      FUNDING_ARB_ALERT_BOUNDS.watchBetterLegCooldownMinutes.min,
+      FUNDING_ARB_ALERT_BOUNDS.watchBetterLegCooldownMinutes.max,
+      FUNDING_ARB_ALERT_BOUNDS.watchBetterLegCooldownMinutes.label,
+      true,
+    ),
+    watchSpreadEnabled: checkBool(obj.watchSpreadEnabled, 'watchSpreadEnabled'),
+    watchCooldownMinutes: checkBoundedNumber(
+      obj.watchCooldownMinutes,
+      FUNDING_ARB_ALERT_BOUNDS.watchCooldownMinutes.min,
+      FUNDING_ARB_ALERT_BOUNDS.watchCooldownMinutes.max,
+      FUNDING_ARB_ALERT_BOUNDS.watchCooldownMinutes.label,
+      true,
+    ),
+  };
+}
+
+export function parseSaveAlertConfigBody(raw: unknown): { expectedRevision: number; config: FundingArbAlertConfig } {
+  const body = exactKeys(raw, ['expectedRevision', 'config']);
+  if (typeof body.expectedRevision !== 'number' || !Number.isInteger(body.expectedRevision) || body.expectedRevision < 0) {
+    throw new ContractError(400, 'invalid_input', 'expectedRevision 须为非负整数');
+  }
+  return {
+    expectedRevision: body.expectedRevision,
+    config: validateFundingArbAlertConfig(body.config),
+  };
+}
+
+export function decodeStoredAlertConfig(json: string | null): FundingArbAlertConfig {
+  if (!json) return { ...DEFAULT_FUNDING_ARB_ALERT_CONFIG, oppCategories: [...DEFAULT_FUNDING_ARB_ALERT_CONFIG.oppCategories], oppVenues: [] };
+  try {
+    return validateFundingArbAlertConfig(JSON.parse(json));
+  } catch {
+    return { ...DEFAULT_FUNDING_ARB_ALERT_CONFIG, oppCategories: [...DEFAULT_FUNDING_ARB_ALERT_CONFIG.oppCategories], oppVenues: [] };
+  }
+}
+
+const fmtSignedPct = (dec: number): string => `${dec >= 0 ? '+' : ''}${(dec * 100).toFixed(1)}%`;
+const fmtBps = (bps: number | null): string => (bps === null ? '—' : `${bps >= 0 ? '+' : ''}${bps.toFixed(1)} bp`);
+const fmtDays = (days: number | null): string => (days === null ? '—' : `${days.toFixed(2)} 天`);
+const gradeText = (grade: string | null | undefined): string =>
+  grade === 'high' ? '高稳' : grade === 'medium' ? '中稳' : grade === 'low' ? '低稳' : '样本不足';
+
+function ensureCardWithinBudget(card: FeishuCard, fallbackTitle: string, fallbackText: string, template: FeishuCardTemplate, now: number): FeishuCard {
+  if (utf8ByteLength(JSON.stringify(card)) <= MAX_ALERT_CARD_BYTES) return card;
+  return buildFeishuCard({
+    template,
+    title: truncateUtf8(fallbackTitle, 160),
+    subtitle: formatFeishuStamp(now),
+    summary: truncateUtf8(fallbackText, 200),
+    elements: [cardText(truncateUtf8(fallbackText, 2048), 'normal', 'default')],
+  });
+}
+
+export function buildOpportunityCard(row: FundingArbOpportunityRow, window: FundingArbWindow, now: number): { text: string; card: FeishuCard } {
+  const longName = venueDisplayName(row.longVenue);
+  const shortName = venueDisplayName(row.shortVenue);
+  const title = `资金费套利机会 · ${row.symbol}（多 ${longName} / 空 ${shortName}）`;
+  const stab = row.stability;
+  const meanStr = stab ? fmtSignedPct(stab.meanDiff) : '—';
+  const sameDirStr = stab?.sameDirPct !== null && stab?.sameDirPct !== undefined ? `${stab.sameDirPct.toFixed(0)}%` : '—';
+  const text = `【跨所资金费套利机会】${row.symbol} 多 ${longName}(${fmtSignedPct(row.longAnn)}) / 空 ${shortName}(${fmtSignedPct(row.shortAnn)})，实时净年化 ${fmtSignedPct(row.netAnn)}，${window} 均值 ${meanStr}（${gradeText(stab?.grade)}，同向 ${sameDirStr}），Taker 回本 ${fmtDays(row.cost.paybackDays)}，开仓基差 ${fmtBps(row.book.openSpreadBps)}`;
+
+  const card = ensureCardWithinBudget(
+    buildFeishuCard({
+      template: 'turquoise',
+      title,
+      subtitle: `${formatFeishuStamp(now)} · ${window} 稳定度 ${gradeText(stab?.grade)}`,
+      summary: text,
+      elements: [
+        cardColumns([
+          cardMetric('实时净年化', fmtSignedPct(row.netAnn), { color: 'green', sub: `约 ${row.dailyBps.toFixed(1)} bp/天` }),
+          cardMetric(`${window} 均值`, meanStr, { color: 'blue', sub: `同向 ${sameDirStr} · 翻号 ${stab?.flips ?? 0}` }),
+          cardMetric('Taker 回本', fmtDays(row.cost.paybackDays), { sub: row.cost.roundTripBps !== null ? `成本 ${row.cost.roundTripBps.toFixed(1)} bp` : '成本待核' }),
+        ], { background: 'grey', padding: '10px' }),
+        cardDivider(),
+        cardText(`做多腿：${longName}（${row.longSymbol}）年化 ${fmtSignedPct(row.longAnn)}`, 'normal', 'default'),
+        cardText(`做空腿：${shortName}（${row.shortSymbol}）年化 ${fmtSignedPct(row.shortAnn)}`, 'normal', 'default'),
+        cardText(`实时基差：开仓 ${fmtBps(row.book.openSpreadBps)} ｜ 平仓 ${fmtBps(row.book.closeSpreadBps)}`, 'notation', 'grey'),
+        cardText('仅公开行情与 15m 录制统计，实盘请先核对盘口深度与账户费率。', 'notation', 'grey'),
+      ],
+    }),
+    title,
+    text,
+    'turquoise',
+    now,
+  );
+  return { text, card };
+}
+
+export function buildOpportunityBatchSummaryCard(rows: readonly FundingArbOpportunityRow[], window: FundingArbWindow, now: number): { text: string; card: FeishuCard } {
+  const title = `资金费套利机会汇总（本轮另发现 ${rows.length} 组）`;
+  const shown = rows.slice(0, 10);
+  const lines = shown.map(r =>
+    `• ${r.symbol} 多 ${venueDisplayName(r.longVenue)} / 空 ${venueDisplayName(r.shortVenue)}：实时 ${fmtSignedPct(r.netAnn)}，${window}均值 ${r.stability ? fmtSignedPct(r.stability.meanDiff) : '—'}（${gradeText(r.stability?.grade)}），回本 ${fmtDays(r.cost.paybackDays)}`,
+  );
+  if (rows.length > shown.length) {
+    lines.push(`…另有 ${rows.length - shown.length} 组稳定机会，请在平台「资金费套利」页面查看。`);
+  }
+  const text = `【${title}】\n${lines.join('\n')}`;
+  const card = ensureCardWithinBudget(
+    buildFeishuCard({
+      template: 'turquoise',
+      title,
+      subtitle: formatFeishuStamp(now),
+      summary: `${title} · 最高 ${shown[0] ? `${shown[0].symbol} ${fmtSignedPct(shown[0].netAnn)}` : ''}`,
+      elements: [
+        ...lines.map(l => cardText(l, 'normal', 'default')),
+        cardDivider(),
+        cardText('仅公开行情监控，不含任何账户持仓信息。', 'notation', 'grey'),
+      ],
+    }),
+    title,
+    text,
+    'turquoise',
+    now,
+  );
+  return { text, card };
+}
+
+export function buildWatchlistAlertCard(params: {
+  kind: Exclude<FundingArbAlertKind, 'new_stable_opportunity'>;
+  severity: FundingArbAlertSeverity;
+  row: FundingArbOpportunityRow;
+  headline: string;
+  detailLines: readonly string[];
+  now: number;
+  betterLeg?: FundingArbBetterLegRecommendation | null;
+}): { text: string; card: FeishuCard } {
+  const { severity, row, headline, detailLines, now } = params;
+  const longName = venueDisplayName(row.longVenue);
+  const shortName = venueDisplayName(row.shortVenue);
+  const template: FeishuCardTemplate = severity === 'critical'
+    ? 'red'
+    : severity === 'warning'
+      ? 'orange'
+      : severity === 'opportunity'
+        ? 'turquoise'
+        : 'blue';
+  const title = `自选资费提醒 · ${row.symbol}（多 ${longName} / 空 ${shortName}）`;
+  const text = `【${title}】${headline}｜${detailLines.join('；')}`;
+
+  const elements: unknown[] = [
+    cardText(headline, 'heading', severity === 'critical' ? 'red' : severity === 'warning' ? 'orange' : 'blue'),
+    cardColumns([
+      cardMetric('当前净年化', fmtSignedPct(row.netAnn), { color: row.netAnn >= 0 ? 'green' : 'red' }),
+      cardMetric('开仓基差', fmtBps(row.book.openSpreadBps)),
+      cardMetric('平仓基差', fmtBps(row.book.closeSpreadBps)),
+    ], { background: 'grey', padding: '10px' }),
+    cardDivider(),
+    ...detailLines.map(line => cardText(line, 'normal', 'default')),
+    cardText('仅公开行情监测，不代表实盘持仓或自动下单。', 'notation', 'grey'),
+  ];
+
+  const card = ensureCardWithinBudget(
+    buildFeishuCard({
+      template,
+      title,
+      subtitle: formatFeishuStamp(now),
+      summary: `${title}：${headline}`,
+      elements,
+    }),
+    title,
+    text,
+    template,
+    now,
+  );
+  return { text, card };
+}
+
+export function buildFundingArbTestCard(robotName: string | null, now: number): { text: string; card: FeishuCard } {
+  const title = '跨所资金费套利监控 · 飞书连接测试';
+  const text = `【${title}】监控机器人${robotName ? `（${robotName}）` : ''}连接正常，可正常接收全市场稳定机会与自选对异动卡片。`;
+  const card = buildFeishuCard({
+    template: 'blue',
+    title,
+    subtitle: formatFeishuStamp(now),
+    summary: text,
+    elements: [
+      cardText('跨所资金费套利监控飞书通知链路测试通过。', 'normal', 'default'),
+      cardText(`通道：${robotName ?? '默认监控机器人'} ｜ 类型：Card JSON 2.0（纯公开行情告警）`, 'notation', 'grey'),
+    ],
+  });
+  return { text, card };
+}
+
+export interface EvaluatedAlertAction {
+  kind: FundingArbAlertKind;
+  severity: FundingArbAlertSeverity;
+  assetKey: string;
+  symbol: string;
+  longVenue: string;
+  shortVenue: string;
+  message: string;
+  text: string;
+  card: FeishuCard;
+}
+
+export interface EvaluateAlertsInput {
+  now: number;
+  config: FundingArbAlertConfig;
+  snapshot: FundingArbMarketSnapshot;
+  allPairs: readonly FundingArbOpportunityRow[];
+  watchlistEvals: readonly WatchlistPairEvalView[];
+  states: ReadonlyMap<string, StoredAlertRuleState>;
+  lookupStability: PairStabilityLookup;
+}
+
+export interface EvaluateAlertsOutput {
+  actions: EvaluatedAlertAction[];
+  stateUpdates: StoredAlertRuleState[];
+}
+
+function getState(states: ReadonlyMap<string, StoredAlertRuleState>, ruleKey: string): StoredAlertRuleState {
+  const found = states.get(ruleKey);
+  if (found) return { ...found };
+  return { ruleKey, armed: true, lastTriggeredAt: null, lastValue: null, meta: null, updatedAt: 0 };
+}
+
+function parseFlipCount(meta: string | null): number {
+  if (!meta) return 0;
+  try {
+    const parsed = JSON.parse(meta) as { flipCount?: unknown };
+    return typeof parsed.flipCount === 'number' && Number.isInteger(parsed.flipCount) && parsed.flipCount >= 0
+      ? parsed.flipCount
+      : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function cooldownOk(lastTriggeredAt: number | null, cooldownMs: number, now: number): boolean {
+  return lastTriggeredAt === null || now - lastTriggeredAt >= cooldownMs;
+}
+
+/**
+ * 纯函数评估一轮全市场与自选对告警规则（严格遵循 L228：过期/缺腿/休市既不触发也不重武装）。
+ */
+export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAlertsOutput {
+  const { now, config, snapshot, allPairs, watchlistEvals, states, lookupStability } = input;
+  if (!config.enabled) return { actions: [], stateUpdates: [] };
+
+  const actions: EvaluatedAlertAction[] = [];
+  const stateUpdates = new Map<string, StoredAlertRuleState>();
+  const setUpdate = (next: StoredAlertRuleState) => { stateUpdates.set(next.ruleKey, next); };
+
+  // 1) 全市场新稳定机会发现
+  if (config.oppEnabled) {
+    const minGapDec = config.oppMinGapAnnPct / 100;
+    const rearmDec = minGapDec * OPP_REARM_RATIO;
+    const cooldownMs = config.oppCooldownMinutes * 60_000;
+    const catSet = new Set<FundingArbCategory>(config.oppCategories);
+    const venueSet = config.oppVenues.length > 0 ? new Set<FundingArbVenueId>(config.oppVenues) : null;
+    const qualified: { row: FundingArbOpportunityRow; ruleKey: string }[] = [];
+
+    for (const row of allPairs) {
+      // L228：休市或缺少充分历史时，跳过且不改变 armed 状态
+      if (row.anyClosed) continue;
+      if (!catSet.has(row.category)) continue;
+      if (venueSet && (!venueSet.has(row.longVenue) || !venueSet.has(row.shortVenue))) continue;
+
+      const ruleKey = `opp:${row.assetKey}:${row.longVenue}:${row.shortVenue}`;
+      const st = getState(states, ruleKey);
+      const stab = row.stability;
+      const gradeOk = stab?.sufficient && (
+        config.oppMinGrade === 'high'
+          ? stab.grade === 'high'
+          : (stab.grade === 'high' || stab.grade === 'medium')
+      );
+      const paybackOk = config.oppMaxPaybackDays === null
+        || (row.cost.complete && row.cost.paybackDays !== null && row.cost.paybackDays <= config.oppMaxPaybackDays);
+      const hits = Boolean(
+        gradeOk
+        && stab
+        && !stab.directionFlipped
+        && stab.meanDiff >= minGapDec
+        && row.netAnn >= minGapDec
+        && paybackOk,
+      );
+
+      if (hits) {
+        if (st.armed && cooldownOk(st.lastTriggeredAt, cooldownMs, now)) {
+          qualified.push({ row, ruleKey });
+        }
+      } else if (!st.armed) {
+        // 迟滞重武装：仅当本对双腿在线未休市且当前与历史均回落至阈值的 80% 以下
+        const histBelow = !stab?.sufficient || stab.meanDiff < rearmDec;
+        if (row.netAnn < rearmDec && histBelow) {
+          setUpdate({ ...st, armed: true, lastValue: row.netAnn, updatedAt: now });
+        }
+      }
+    }
+
+    qualified.sort((a, b) => (b.row.stability?.meanDiff ?? b.row.netAnn) - (a.row.stability?.meanDiff ?? a.row.netAnn));
+
+    if (qualified.length > 0) {
+      const individualCount = qualified.length <= MAX_OPP_CARDS_PER_CYCLE
+        ? qualified.length
+        : MAX_OPP_CARDS_PER_CYCLE - 1;
+      for (let i = 0; i < individualCount; i++) {
+        const { row, ruleKey } = qualified[i]!;
+        const st = getState(states, ruleKey);
+        const { text, card } = buildOpportunityCard(row, config.oppWindow, now);
+        actions.push({
+          kind: 'new_stable_opportunity',
+          severity: 'opportunity',
+          assetKey: row.assetKey,
+          symbol: row.symbol,
+          longVenue: row.longVenue,
+          shortVenue: row.shortVenue,
+          message: `发现稳定套利机会：${row.symbol} 多 ${venueDisplayName(row.longVenue)} / 空 ${venueDisplayName(row.shortVenue)}（实时 ${fmtSignedPct(row.netAnn)}，${config.oppWindow}均值 ${row.stability ? fmtSignedPct(row.stability.meanDiff) : '—'}）`,
+          text,
+          card,
+        });
+        setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: row.netAnn, updatedAt: now });
+      }
+
+      if (qualified.length > individualCount) {
+        const overflow = qualified.slice(individualCount);
+        const overflowRows = overflow.map(item => item.row);
+        const { text, card } = buildOpportunityBatchSummaryCard(overflowRows, config.oppWindow, now);
+        const first = overflowRows[0]!;
+        actions.push({
+          kind: 'new_stable_opportunity',
+          severity: 'opportunity',
+          assetKey: first.assetKey,
+          symbol: `${first.symbol} 等 ${overflowRows.length} 组`,
+          longVenue: first.longVenue,
+          shortVenue: first.shortVenue,
+          message: `本轮合并汇总 ${overflowRows.length} 组稳定套利机会（最高 ${first.symbol} ${fmtSignedPct(first.netAnn)}）`,
+          text,
+          card,
+        });
+        for (const { row, ruleKey } of overflow) {
+          const st = getState(states, ruleKey);
+          setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: row.netAnn, updatedAt: now });
+        }
+      }
+    }
+  }
+
+  // 2) 自选对四类持续追踪告警
+  const watchCooldownMs = config.watchCooldownMinutes * 60_000;
+  const betterCooldownMs = config.watchBetterLegCooldownMinutes * 60_000;
+
+  for (const item of watchlistEvals) {
+    const rec = item.record;
+    if (!rec.alertEnabled) continue;
+    // L228：缺腿、过期或休市时严禁触发也严禁重武装
+    if (item.status !== 'ok' || !item.opportunity || item.opportunity.anyClosed) continue;
+
+    const row = item.opportunity;
+
+    // 2a) 费差收窄
+    if (config.watchGapNarrowEnabled) {
+      const thPct = rec.minGapAnnPct ?? config.watchGapNarrowPct;
+      const thDec = thPct / 100;
+      const ruleKey = `watch:narrow:${rec.id}`;
+      const st = getState(states, ruleKey);
+      if (row.netAnn < thDec) {
+        if (st.armed && cooldownOk(st.lastTriggeredAt, watchCooldownMs, now)) {
+          const headline = `净资金费差已收窄至 ${fmtSignedPct(row.netAnn)}（低于阈值 ${thPct.toFixed(1)}%）`;
+          const detailLines = [
+            `做多 ${venueDisplayName(row.longVenue)} ${fmtSignedPct(row.longAnn)} ｜ 做空 ${venueDisplayName(row.shortVenue)} ${fmtSignedPct(row.shortAnn)}`,
+            `${config.oppWindow} 均值 ${row.stability ? fmtSignedPct(row.stability.meanDiff) : '样本不足'}`,
+            ...(rec.note ? [`备注：${rec.note}`] : []),
+          ];
+          const { text, card } = buildWatchlistAlertCard({ kind: 'watch_gap_narrow', severity: 'warning', row, headline, detailLines, now });
+          actions.push({
+            kind: 'watch_gap_narrow',
+            severity: 'warning',
+            assetKey: rec.assetKey,
+            symbol: rec.symbol,
+            longVenue: rec.longVenue,
+            shortVenue: rec.shortVenue,
+            message: `${rec.symbol} ${headline}`,
+            text,
+            card,
+          });
+          setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: row.netAnn, updatedAt: now });
+        }
+      } else if (!st.armed && row.netAnn >= thDec + WATCH_NARROW_REARM_PP) {
+        setUpdate({ ...st, armed: true, lastValue: row.netAnn, updatedAt: now });
+      }
+    }
+
+    // 2b) 方向反转（连续 2 轮确认 <= -2%，回升 >= +2% 重武装）
+    if (config.watchFlipEnabled) {
+      const ruleKey = `watch:flip:${rec.id}`;
+      const st = getState(states, ruleKey);
+      const prevCount = parseFlipCount(st.meta);
+      if (row.netAnn <= -WATCH_FLIP_THRESHOLD) {
+        const nextCount = prevCount + 1;
+        if (st.armed && nextCount >= WATCH_FLIP_CONFIRM_CYCLES && cooldownOk(st.lastTriggeredAt, watchCooldownMs, now)) {
+          const headline = `资金费差已连续 ${nextCount} 轮反向倒挂（当前 ${fmtSignedPct(row.netAnn)}）`;
+          const detailLines = [
+            `原方向（多 ${venueDisplayName(row.longVenue)} / 空 ${venueDisplayName(row.shortVenue)}）现转为净付资金费`,
+            `做多腿 ${fmtSignedPct(row.longAnn)} ｜ 做空腿 ${fmtSignedPct(row.shortAnn)}`,
+            ...(rec.note ? [`备注：${rec.note}`] : []),
+          ];
+          const { text, card } = buildWatchlistAlertCard({ kind: 'watch_direction_flip', severity: 'critical', row, headline, detailLines, now });
+          actions.push({
+            kind: 'watch_direction_flip',
+            severity: 'critical',
+            assetKey: rec.assetKey,
+            symbol: rec.symbol,
+            longVenue: rec.longVenue,
+            shortVenue: rec.shortVenue,
+            message: `${rec.symbol} ${headline}`,
+            text,
+            card,
+          });
+          setUpdate({
+            ...st,
+            armed: false,
+            lastTriggeredAt: now,
+            lastValue: row.netAnn,
+            meta: JSON.stringify({ flipCount: nextCount }),
+            updatedAt: now,
+          });
+        } else if (nextCount !== prevCount) {
+          setUpdate({
+            ...st,
+            lastValue: row.netAnn,
+            meta: JSON.stringify({ flipCount: nextCount }),
+            updatedAt: now,
+          });
+        }
+      } else {
+        const shouldRearm = !st.armed && row.netAnn >= WATCH_FLIP_THRESHOLD;
+        if (shouldRearm || prevCount !== 0) {
+          setUpdate({
+            ...st,
+            armed: shouldRearm ? true : st.armed,
+            lastValue: row.netAnn,
+            meta: JSON.stringify({ flipCount: 0 }),
+            updatedAt: now,
+          });
+        }
+      }
+    }
+
+    // 2c) 同币更优腿推荐
+    if (config.watchBetterLegEnabled) {
+      const ruleKey = `watch:better:${rec.id}`;
+      const st = getState(states, ruleKey);
+      const legs = snapshot.byAsset.get(rec.assetKey) ?? [];
+      const curLong = legs.find(l => l.venue === rec.longVenue);
+      const curShort = legs.find(l => l.venue === rec.shortVenue);
+      if (curLong && curShort && curLong.marketStatus !== 'closed' && curShort.marketStatus !== 'closed') {
+        const deltaDec = config.watchBetterLegDeltaPct / 100;
+        const bestAlt = evaluateBetterLegRecommendation(curLong, curShort, legs, {
+          window: config.oppWindow,
+          execMode: 'taker',
+          varTier: '1k',
+          lookupStability,
+          minLiftAnn: 0,
+        });
+        const qualifies = Boolean(
+          bestAlt
+          && bestAlt.liftAnn >= deltaDec
+          && (bestAlt.targetGrade === 'high' || bestAlt.targetGrade === 'medium')
+          && bestAlt.costComplete
+          && bestAlt.switchPaybackDays !== null
+          && bestAlt.switchPaybackDays <= config.watchBetterLegMaxPaybackDays,
+        );
+        if (qualifies && bestAlt) {
+          if (st.armed && cooldownOk(st.lastTriggeredAt, betterCooldownMs, now)) {
+            const targetDesc = `多 ${venueDisplayName(bestAlt.targetLongVenue)} / 空 ${venueDisplayName(bestAlt.targetShortVenue)}`;
+            const headline = `发现更优组合：${targetDesc}（净年化提升 ${fmtSignedPct(bestAlt.liftAnn)}）`;
+            const detailLines = [
+              `目标实时净年化 ${fmtSignedPct(bestAlt.targetNetAnn)} ｜ ${config.oppWindow}稳定度 ${gradeText(bestAlt.targetGrade)}`,
+              `换腿成本估算 ${bestAlt.switchCostBps !== null ? `${bestAlt.switchCostBps.toFixed(1)} bp` : '—'} ｜ 切换回本 ${fmtDays(bestAlt.switchPaybackDays)}`,
+              ...(rec.note ? [`备注：${rec.note}`] : []),
+            ];
+            const { text, card } = buildWatchlistAlertCard({
+              kind: 'watch_better_leg',
+              severity: 'opportunity',
+              row,
+              headline,
+              detailLines,
+              now,
+              betterLeg: bestAlt,
+            });
+            actions.push({
+              kind: 'watch_better_leg',
+              severity: 'opportunity',
+              assetKey: rec.assetKey,
+              symbol: rec.symbol,
+              longVenue: bestAlt.targetLongVenue,
+              shortVenue: bestAlt.targetShortVenue,
+              message: `${rec.symbol} ${headline}`,
+              text,
+              card,
+            });
+            setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: bestAlt.liftAnn, updatedAt: now });
+          }
+        } else if (!st.armed && (!bestAlt || bestAlt.liftAnn < deltaDec * BETTER_LEG_REARM_RATIO)) {
+          setUpdate({ ...st, armed: true, lastValue: bestAlt?.liftAnn ?? 0, updatedAt: now });
+        }
+      }
+    }
+
+    // 2d) 开/平仓实时基差达标（仅新鲜盘口且通过 0.5x–2.0x 防护时评估，5bp 迟滞）
+    if (config.watchSpreadEnabled && !row.book.ratioGuarded) {
+      if (rec.openSpreadTargetBps !== null && row.book.openSpreadBps !== null) {
+        const ruleKey = `watch:open:${rec.id}`;
+        const st = getState(states, ruleKey);
+        const val = row.book.openSpreadBps;
+        if (val >= rec.openSpreadTargetBps) {
+          if (st.armed && cooldownOk(st.lastTriggeredAt, watchCooldownMs, now)) {
+            const headline = `开仓基差达标：${fmtBps(val)}（目标 >= ${fmtBps(rec.openSpreadTargetBps)}）`;
+            const detailLines = [
+              `实时净年化 ${fmtSignedPct(row.netAnn)} ｜ 平仓基差 ${fmtBps(row.book.closeSpreadBps)}`,
+              ...(row.book.crossCurrency ? [`提示：${row.book.note}`] : []),
+              ...(rec.note ? [`备注：${rec.note}`] : []),
+            ];
+            const { text, card } = buildWatchlistAlertCard({ kind: 'watch_open_spread', severity: 'opportunity', row, headline, detailLines, now });
+            actions.push({
+              kind: 'watch_open_spread',
+              severity: 'opportunity',
+              assetKey: rec.assetKey,
+              symbol: rec.symbol,
+              longVenue: rec.longVenue,
+              shortVenue: rec.shortVenue,
+              message: `${rec.symbol} ${headline}`,
+              text,
+              card,
+            });
+            setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: val, updatedAt: now });
+          }
+        } else if (!st.armed && val <= rec.openSpreadTargetBps - SPREAD_REARM_BPS) {
+          setUpdate({ ...st, armed: true, lastValue: val, updatedAt: now });
+        }
+      }
+
+      if (rec.closeSpreadTargetBps !== null && row.book.closeSpreadBps !== null) {
+        const ruleKey = `watch:close:${rec.id}`;
+        const st = getState(states, ruleKey);
+        const val = row.book.closeSpreadBps;
+        if (val >= rec.closeSpreadTargetBps) {
+          if (st.armed && cooldownOk(st.lastTriggeredAt, watchCooldownMs, now)) {
+            const headline = `平仓基差达标：${fmtBps(val)}（目标 >= ${fmtBps(rec.closeSpreadTargetBps)}）`;
+            const detailLines = [
+              `实时净年化 ${fmtSignedPct(row.netAnn)} ｜ 开仓基差 ${fmtBps(row.book.openSpreadBps)}`,
+              ...(row.book.crossCurrency ? [`提示：${row.book.note}`] : []),
+              ...(rec.note ? [`备注：${rec.note}`] : []),
+            ];
+            const { text, card } = buildWatchlistAlertCard({ kind: 'watch_close_spread', severity: 'info', row, headline, detailLines, now });
+            actions.push({
+              kind: 'watch_close_spread',
+              severity: 'info',
+              assetKey: rec.assetKey,
+              symbol: rec.symbol,
+              longVenue: rec.longVenue,
+              shortVenue: rec.shortVenue,
+              message: `${rec.symbol} ${headline}`,
+              text,
+              card,
+            });
+            setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: val, updatedAt: now });
+          }
+        } else if (!st.armed && val <= rec.closeSpreadTargetBps - SPREAD_REARM_BPS) {
+          setUpdate({ ...st, armed: true, lastValue: val, updatedAt: now });
+        }
+      }
+    }
+  }
+
+  return { actions, stateUpdates: [...stateUpdates.values()] };
+}

@@ -79,6 +79,7 @@ import { APYX_HEDGE_SYMBOL } from '../apyx/contracts.ts';
 import { apyxModule } from '../apyx/module.ts';
 import { capYtModule } from '../cap-yt/module.ts';
 import { tokenRegimeModule } from '../token-regime/module.ts';
+import { fundingArbModule } from '../funding-arb/module.ts';
 import { mevModule } from '../mev/module.ts';
 import { dexModule } from '../dex/executor-module.ts';
 import { dexTradeRequestReader } from '../dex/http.ts';
@@ -119,6 +120,7 @@ import { openFundingBook, perpetualSource } from './fundingbook.ts';
 import { openApyx, resolveLiveEthPriceUsd, type ApyxServiceOptions } from './apyx.ts';
 import { openCapYt, type CapYtServiceOptions } from './cap-yt.ts';
 import { openTokenRegime, type TokenRegimeServiceOptions } from './token-regime.ts';
+import { openFundingArb, type FundingArbServiceOptions } from './funding-arb.ts';
 import { mevSummary } from './mev-config.ts';
 import { createDexLink } from './dex.ts';
 import { createAgyCliRunner, createAiExecutionGate, withAiExecutionGate, type AiRunner } from '../ai/agy-runner.ts';
@@ -253,16 +255,17 @@ export async function runIsolatedShutdownSteps(
   return errors;
 }
 
-/** 独立行情告警出站队列（notify-monitor.sqlite）的开启条件：覆盖行情监控、期权 IV 监控、Apyx 监控与币种阶段研判。 */
+/** 独立行情告警出站队列（notify-monitor.sqlite）的开启条件：覆盖行情监控、期权 IV 监控、Apyx 监控、币种阶段研判与跨所资金费套利监控。 */
 export function shouldOpenMonitorOutbox(input: {
   hasMonitor: boolean;
   hasOptionsIv: boolean;
   hasApyx: boolean;
   hasTokenRegime?: boolean;
+  hasFundingArb?: boolean;
   hasFeishuMonitor: boolean;
   outboxExists: boolean;
 }): boolean {
-  return (input.hasMonitor || input.hasOptionsIv || input.hasApyx || Boolean(input.hasTokenRegime)) && (input.hasFeishuMonitor || input.outboxExists);
+  return (input.hasMonitor || input.hasOptionsIv || input.hasApyx || Boolean(input.hasTokenRegime) || Boolean(input.hasFundingArb)) && (input.hasFeishuMonitor || input.outboxExists);
 }
 
 export function marketAlertHooks({ secrets, notifier, monitorOutbox, monitorOutboxError, send }: {
@@ -344,6 +347,8 @@ export interface StartOptions {
   capYt?: CapYtServiceOptions;
   /** 币种阶段与见顶见底研判（docs/token-regime.md）；不给就不连。命令行入口默认开启。 */
   tokenRegime?: TokenRegimeServiceOptions;
+  /** 跨所资金费套利监控（docs/funding-arb.md）；不给就不连。命令行入口默认开启。 */
+  fundingArb?: FundingArbServiceOptions;
   /** 除息套利（路径 A/B/C，docs/exdiv-arb.md）；不给就不连。命令行入口默认开启。 */
   exdivArb?: Partial<Omit<ExDivArbServiceOptions, 'dataDir'>>;
   /** DEX 价差服务的套接字（docs/dexspread.md 第 11 节）；不给就不开。命令行入口在 config.json 没写 `"varLighter": false` 且给了 --dex-socket 时给出。 */
@@ -390,7 +395,7 @@ export async function startService(options: StartOptions): Promise<ReturnType<ty
   catch (error) { closeLogs(); throw error; }
 }
 
-async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, configuredOilAccounts, password, app, oilFetch, okxFetch, monitorFetch, variationalFetch, hyperliquidFetch, bitgetFetch, gateFetch, lighterFetch, rhLighterFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsAiRunner, dailyReportAiRunner, optionsIv: optionsIvOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, apyx: apyxOptions, capYt: capYtOptions, tokenRegime: tokenRegimeOptions, exdivArb: exdivArbOptions, dexSocketPath, mevOptions, cexWickOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
+async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyFetch, port = config.port, socketPath, executionBuild, configBuild, marketClient, marketSocketPath, leaseWaitMs, importDir, modules, configuredOilAccounts, password, app, oilFetch, okxFetch, monitorFetch, variationalFetch, hyperliquidFetch, bitgetFetch, gateFetch, lighterFetch, rhLighterFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsAiRunner, dailyReportAiRunner, optionsIv: optionsIvOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions, apyx: apyxOptions, capYt: capYtOptions, tokenRegime: tokenRegimeOptions, fundingArb: fundingArbOptions, exdivArb: exdivArbOptions, dexSocketPath, mevOptions, cexWickOptions }: StartOptions & { marketClient?: MarketClient }, logs: ServiceLog | null, closeLogs: () => void): Promise<ReturnType<typeof runExecutor>> {
   const aiGate = createAiExecutionGate();
   const gatedOptionsAiRunner = withAiExecutionGate(
     optionsAiRunner ?? createAgyCliRunner({ workDir: join(dir, 'options-ai-work') }),
@@ -845,6 +850,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
     hasOptionsIv: Boolean(optionsIvOptions),
     hasApyx: Boolean(apyxOptions),
     hasTokenRegime: Boolean(tokenRegimeOptions),
+    hasFundingArb: Boolean(fundingArbOptions),
     hasFeishuMonitor: Boolean(secrets.feishuMonitor),
     outboxExists: existsSync(join(dir, MONITOR_OUTBOX_FILE)),
   })) {
@@ -1073,6 +1079,26 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
           : undefined,
       })
     : undefined;
+  // 跨所资金费套利监控（docs/funding-arb.md）：零开销复用 11 所永续实时行情、Var 目录与飞书监控机器人。
+  const fundingArb = fundingArbOptions
+    ? openFundingArb(dir, {
+        perpetual: () => monitor?.perpetual ?? null,
+        varDirectory: () => varDirectory?.allDetails() ?? null,
+        readVarScreener: varScreenerReader,
+        ...fundingArbOptions,
+      }, {
+        log: line => process.stderr.write(`${line}\n`),
+        monitorRobotName: monitorRobot?.name ?? null,
+        monitorNotify: monitorRobot ? (text, card) => monitorRobot.queue(text, card) : undefined,
+        monitorSendTest: monitorRobot
+          ? (text, card) => sendFeishu(
+              monitorRobot.secret,
+              buildDirectAlertPayload(text, card, Date.now(), { redact: redactDiagnostic }),
+              { ...(notifyFetch ? { fetchImpl: notifyFetch } : {}) },
+            ).then(() => undefined)
+          : undefined,
+      })
+    : undefined;
   // CEX 接针（Gate + Bitget -> Binance，docs/cex-wick.md）：常驻管理器，支持可选 config.json 与页面直接录入。
   const oilBinanceCredentials = oilBinanceBinding ? secrets.exchanges?.get('binance') : undefined;
   cexWick = openCexWick({
@@ -1249,6 +1275,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
     const apyxLifecycle = when(apyx);
     const capYtLifecycle = when(capYt);
     const tokenRegimeLifecycle = when(tokenRegime);
+    const fundingArbLifecycle = when(fundingArb);
     const exdivArbLifecycle = when(exdivArb);
     const moduleManifest = {
       oil: declareExecutorModule('executor',
@@ -1350,6 +1377,8 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
         capYtModule(capYt && { views: capYt.views, loop: capYt.loop, shutdown: capYt.shutdown })),
       tokenRegime: declareExecutorModule('executor', { http: 'tokenRegime', shell: 'tokenRegime', run: tokenRegimeLifecycle, beginStop: tokenRegimeLifecycle },
         tokenRegimeModule(tokenRegime && { views: tokenRegime.views, loop: tokenRegime.loop, shutdown: tokenRegime.shutdown })),
+      fundingArb: declareExecutorModule('executor', { http: 'fundingArb', shell: 'fundingArb', run: fundingArbLifecycle, beginStop: fundingArbLifecycle },
+        fundingArbModule(fundingArb && { views: fundingArb.views, loop: fundingArb.loop, shutdown: fundingArb.shutdown })),
       cexWick: declareExecutorModule('executor', {
         http: 'cexWick', configKey: 'cexWick', shell: 'cexWick', run: 'required', beginStop: 'required',
       }, cexWickModule(cexWick)),
@@ -1363,7 +1392,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
     boundModules = assembleExecutorModules(moduleManifest, SERVICE_MODULE_KEYS);
   }
   catch (error) {
-    for (const close of [() => dailyReport.close(), () => dependencyHistory?.close(), () => optionsIv?.close(), () => mev.shutdown(), () => fundingbook.close(), () => apyx?.drain(), () => capYt?.close(), () => tokenRegime?.close(), () => cexWick?.drain(), () => exdivArb?.drain(), closeBeforeRuntime]) {
+    for (const close of [() => dailyReport.close(), () => dependencyHistory?.close(), () => optionsIv?.close(), () => mev.shutdown(), () => fundingbook.close(), () => apyx?.drain(), () => capYt?.close(), () => tokenRegime?.close(), () => fundingArb?.close(), () => cexWick?.drain(), () => exdivArb?.drain(), closeBeforeRuntime]) {
       try { await close(); }
       catch (cause) { moduleLog(`执行模块装配失败后清理出错：${cause instanceof Error ? cause.message : String(cause)}`); }
     }
@@ -1463,6 +1492,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
         { label: 'apyx.drain', run: () => apyx?.drain() },
         { label: 'capYt.close', run: () => capYt?.close() },
         { label: 'tokenRegime.close', run: () => tokenRegime?.close() },
+        { label: 'fundingArb.close', run: () => fundingArb?.close() },
         { label: 'dailyReport.close', run: () => dailyReport.close() },
         {
           label: 'notifier.flush',
@@ -1534,7 +1564,7 @@ async function main(): Promise<void> {
   const dexSocketPath = values['dex-socket'];
   if (dexSocketPath !== undefined && !isAbsolute(dexSocketPath)) throw new Error('--dex-socket 必须是绝对路径');
   // The modules switched off stay in the file (and were checked above with their keys); the service starts without them.
-  await startService({ config: activeConfig(config), configPath: values.config, modules: moduleStates(config as unknown as Json), ...(config.oil ? { configuredOilAccounts: config.oil.accounts } : {}), secrets, dir, socketPath: values.socket, marketSocketPath, configBuild, app, ...(importDir ? { importDir } : {}), ...(password ? { password } : {}), news: {}, varScreener: {}, optionsIv: {}, apyx: {}, capYt: {}, tokenRegime: {}, exdivArb: {}, ...(dexSocketPath === undefined || resolveDexRuntimeMode(config) !== 'on' ? {} : { dexSocketPath }) });
+  await startService({ config: activeConfig(config), configPath: values.config, modules: moduleStates(config as unknown as Json), ...(config.oil ? { configuredOilAccounts: config.oil.accounts } : {}), secrets, dir, socketPath: values.socket, marketSocketPath, configBuild, app, ...(importDir ? { importDir } : {}), ...(password ? { password } : {}), news: {}, varScreener: {}, optionsIv: {}, apyx: {}, capYt: {}, tokenRegime: {}, fundingArb: {}, exdivArb: {}, ...(dexSocketPath === undefined || resolveDexRuntimeMode(config) !== 'on' ? {} : { dexSocketPath }) });
 }
 
 if (import.meta.main) main().catch(error => { process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`); process.exitCode = 1; });

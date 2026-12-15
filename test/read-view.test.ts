@@ -38,6 +38,7 @@ test('展示资料的版本协商仅适用于列出的读取，执行盘口、�
     '/api/monitor/hynix/quote', '/api/monitor/oil/exchanges/bybit/funding-history',
     '/api/logs/problems', '/api/news', '/api/news/moves', '/api/apyx', '/api/apyx/history', '/api/cap-yt', '/api/cap-yt/history',
     '/api/token-regime/state', '/api/token-regime/detail',
+    '/api/funding-arb/state', '/api/funding-arb/detail',
     '/api/varlighter/arb/history', '/api/varlighter/scalp/telemetry', '/api/varlighter/scalp/profit',
     '/api/fundingbook/state', '/api/fundingbook/round',
     '/api/cex-wick/telemetry', '/api/cex-wick/history',
@@ -63,7 +64,7 @@ test('展示资料的版本协商仅适用于列出的读取，执行盘口、�
     assert.equal(isDisplayRead('GET', path), false, path);
     assert.equal(isDisplayRead('POST', path), false, path);
   }
-  for (const path of ['/api/monitor/perpetual/depth', '/api/monitor/perpetual/exit', '/api/confirm', '/api/monitor/perpetual/paper', '/api/apyx/refresh', '/api/cap-yt/refresh', '/api/token-regime/refresh']) {
+  for (const path of ['/api/monitor/perpetual/depth', '/api/monitor/perpetual/exit', '/api/confirm', '/api/monitor/perpetual/paper', '/api/apyx/refresh', '/api/cap-yt/refresh', '/api/token-regime/refresh', '/api/funding-arb/refresh', '/api/funding-arb/watchlist/save', '/api/funding-arb/watchlist/delete', '/api/funding-arb/alerts/config', '/api/funding-arb/alerts/test']) {
     assert.equal(isDisplayRead('POST', path), false, path);
   }
 });

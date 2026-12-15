@@ -14,7 +14,7 @@ import type { OptionsAiNotice } from './options-ai-types.ts';
 import { Callout, StatePanel } from './StateViews.tsx';
 import { clock } from './labels.ts';
 import {
-  invalidateApyxDisplay, invalidateFundingBookDisplay, invalidateMonitorDisplay, invalidateNewsDisplay,
+  invalidateApyxDisplay, invalidateFundingArbDisplay, invalidateFundingBookDisplay, invalidateMonitorDisplay, invalidateNewsDisplay,
   invalidateOptionsIvDisplay, invalidateTokenRegimeDisplay, invalidateVarScreenerDisplay, revalidateMonitorState, useLiveResource,
 } from './use-live-resource.ts';
 import { readAccessDenied, type ResourceSnapshot } from './live-resource.ts';
@@ -44,6 +44,7 @@ const CexWickPage = lazy(() => import('./CexWickPage.tsx').then(m => ({ default:
 const ExDivArbPage = lazy(() => import('./ExDivArbPage.tsx').then(m => ({ default: memo(m.ExDivArbPage) })));
 const MevPage = lazy(() => import('./mev/MevPage.tsx').then(m => ({ default: memo(m.MevPage) })));
 const FundingBookPage = lazy(() => import('./fundingbook/FundingBookPage.tsx').then(m => ({ default: memo(m.FundingBookPage) })));
+const FundingArbPage = lazy(() => import('./FundingArbPage.tsx').then(m => ({ default: memo(m.FundingArbPage) })));
 const NativeSpreadPage = lazy(() => import('./NativeSpreadPage.tsx'));
 const NativeAccountsPage = lazy(() => import('./NativeAccountsPage.tsx'));
 const ChainArbPage = lazy(() => import('./ChainArbPage.tsx').then(m => ({ default: m.ChainArbPage })));
@@ -70,6 +71,7 @@ const RETAINED_MODULES = [
   { key: 'optionsIv', disabledMessage: '本服务没有启用期权 IV 监控', invalidate: invalidateOptionsIvDisplay },
   { key: 'news', disabledMessage: '本服务没有开启 EQN 快讯', invalidate: invalidateNewsDisplay },
   { key: 'fundingbook', disabledMessage: '本服务没有资金费组合模块', invalidate: invalidateFundingBookDisplay },
+  { key: 'fundingArb', disabledMessage: '本服务未启用跨所资金费套利监控模块', invalidate: invalidateFundingArbDisplay },
   { key: 'tokenRegime', disabledMessage: '本服务未启用币种阶段研判模块', invalidate: invalidateTokenRegimeDisplay },
 ] as const;
 
@@ -148,6 +150,7 @@ export function App() {
     if (state.modules.exdivArb) available.add('exdiv-arb');
     if (state.modules.apyx) available.add('apyx');
     if (state.modules.capYt) available.add('cap-yt');
+    if (state.modules.fundingArb) available.add('funding-arb');
     if (state.modules.oil) { available.add('hynix'); available.add('goldoil'); }
     if (state.modules.asset) available.add('positions');
     if (state.modules.nativeSpread || state.modules.oil || state.modules.varScreener || state.monitor?.perpetual) available.add('native-spread');
@@ -159,7 +162,7 @@ export function App() {
   const changed = useCallback(() => { void refresh(); }, [refresh]);
   const stale = isStale(shell);
   const failed = status === 'error' || status === 'offline';
-  const aster = ['daily-report', 'xyz-lab', 'status', 'logs', 'crowdsec', 'feishu-alerts', 'settings', 'news', 'var-screener', 'token-regime', 'apyx', 'cap-yt'].includes(route.page);
+  const aster = ['daily-report', 'xyz-lab', 'status', 'logs', 'crowdsec', 'feishu-alerts', 'settings', 'news', 'var-screener', 'token-regime', 'funding-arb', 'apyx', 'cap-yt'].includes(route.page);
   const serviceTone = failed || state?.retired ? 'danger' : stale ? 'amber' : state ? 'mint' : '';
   const serviceLabel = status === 'offline' ? '网络离线' : status === 'error' ? '连接异常' : state?.retired ? '已失去写入权' : stale ? (status === 'paused' ? '已暂停' : '数据陈旧') : state ? '服务正常' : '连接中';
 
@@ -183,6 +186,7 @@ export function App() {
       case 'exdiv-arb': return <ExDivArbPage tab={route.tab} onExpired={onExpired} />;
       case 'mev': return <MevPage tab={route.tab} onExpired={onExpired} />;
       case 'fundingbook': return <FundingBookPage tab={route.tab} onExpired={onExpired} />;
+      case 'funding-arb': return <FundingArbPage assetKey={route.assetKey} hasNativeSpread={Boolean(state?.modules.nativeSpread)} onExpired={onExpired} />;
       case 'native-spread': return <NativeSpreadPage key={JSON.stringify(route.pair)} pair={route.pair} hasVarScreener={Boolean(state?.modules.varScreener)} onExpired={onExpired} />;
       case 'native-accounts': return <NativeAccountsPage focusVenue={route.venue} onExpired={onExpired} />;
       case 'chain-arb': return <ChainArbPage shell={shell} onExpired={onExpired} />;

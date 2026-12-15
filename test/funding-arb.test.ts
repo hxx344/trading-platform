@@ -1,0 +1,485 @@
+// 跨所资金费套利监控（fundingArb）核心单测：快照归一化、稳定性与成本数学、L214 持久化、自选与 HTTP 安全红线。
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { createFundingArbFeed, type FundingArbPerpetualReader } from '../src/funding-arb/feed.ts';
+import { fundingArbHttp } from '../src/funding-arb/http.ts';
+import { buildFundingArbSnapshot, type FundingArbRawPerpetualQuote } from '../src/funding-arb/snapshot.ts';
+import { FUNDING_ARB_DB_FILE, openFundingArbStore } from '../src/funding-arb/store.ts';
+import {
+  DEFAULT_FUNDING_ARB_QUERY,
+  FUNDING_ARB_MAX_WATCHLIST,
+  FUNDING_ARB_STEP_MS,
+  buildOpportunityRow,
+  computeOpenCloseSpread,
+  computePairStabilityFromArrays,
+  evaluateBetterLegRecommendation,
+  filterAndPaginateOpportunities,
+  fundingArbBucketFloor,
+  type FundingArbVenueLeg,
+} from '../src/funding-arb/types.ts';
+import { registerModuleHttp } from '../src/module-routes.ts';
+import { createReadTokens } from '../src/read-token.ts';
+import type { VarListingDetail } from '../src/var-screener/feed.ts';
+import type { VarScreenerView } from '../src/var-screener/model.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
+import { createHarness } from './harness.ts';
+
+function makeTempDir(): string {
+  return mkdtempSync(join(tmpdir(), 'tp-funding-arb-test-'));
+}
+
+function makeQuote(overrides: Partial<FundingArbRawPerpetualQuote>): FundingArbRawPerpetualQuote {
+  const now = 1_760_000_000_000;
+  return {
+    exchange: 'binance',
+    symbol: 'CAPUSDT',
+    base: 'CAP',
+    quoteCurrency: 'USDT',
+    assetClass: 'crypto',
+    fundingRate: 0.0005,
+    fundingIntervalHours: 8,
+    nextFundingAt: now + 3_600_000,
+    fundingAt: now - 5_000,
+    bid: 1.0,
+    ask: 1.0004,
+    mark: 1.0002,
+    bidAskAt: now - 2_000,
+    markAt: now - 2_000,
+    ...overrides,
+  };
+}
+
+function makeVarDetail(overrides: Partial<VarListingDetail['listing']> = {}, extra?: Partial<VarListingDetail>): VarListingDetail {
+  const now = 1_760_000_000_000;
+  return {
+    listing: {
+      ticker: 'CAP',
+      symbol: 'CAP',
+      name: 'Cap Protocol',
+      category: 'crypto',
+      contractType: 'perpetual',
+      markPrice: 1.0001,
+      volume24hUsd: 10_000_000,
+      longOiUsd: 2_000_000,
+      shortOiUsd: 1_800_000,
+      totalOiUsd: 3_800_000,
+      fundingAnnualized: 0.12,
+      fundingIntervalS: 3600,
+      spreadBaseBps: 4.0,
+      spread1kBps: 5.5,
+      spread100kBps: 16.0,
+      quoteUpdatedAt: now - 5_000,
+      ...overrides,
+    },
+    marketStatus: 'open',
+    fetchedAt: now - 5_000,
+    livePrice: { state: 'live', markPrice: 1.0001, indexPrice: 1.0001, at: now - 5_000, receivedAt: now - 4_000, driftBps: 1 },
+    quotes: {
+      updatedAt: now - 5_000,
+      base: { bid: '0.9999', ask: '1.0003', spreadBps: 4.0 },
+      size1k: { bid: '0.9998', ask: '1.00035', spreadBps: 5.5 },
+      size100k: { bid: '0.9993', ask: '1.0009', spreadBps: 16.0 },
+    },
+    ...extra,
+  };
+}
+
+test('快照归一化：12 所兼容、crypto/equity 严格隔离、计价优先级、L208 新鲜度与 Var 回退', () => {
+  const now = 1_760_000_000_000;
+  const snap = buildFundingArbSnapshot({
+    now,
+    monitorRunning: true,
+    monitorQuotes: [
+      // 同所同币：USDT 优先于 USDC
+      makeQuote({ exchange: 'binance', symbol: 'CAPUSDC', quoteCurrency: 'USDC', fundingRate: 0.0001 }),
+      makeQuote({ exchange: 'binance', symbol: 'CAPUSDT', quoteCurrency: 'USDT', fundingRate: 0.0008 }),
+      // 过期资金费应被过滤（> 300s）
+      makeQuote({ exchange: 'bybit', symbol: 'CAPUSDT', fundingAt: now - 350_000 }),
+      // 盘口过期（> 60s）但资金费新鲜：保留资金费，盘口归 null
+      makeQuote({ exchange: 'okx', symbol: 'CAP-USDT-SWAP', fundingAt: now - 10_000, bidAskAt: now - 120_000 }),
+      // 不可比或下架应排除
+      makeQuote({ exchange: 'gate', symbol: 'CAP_USDT', delisting: true }),
+      // 股票与加密隔离：同名 NVDA 不会混配
+      makeQuote({ exchange: 'rh-lighter', symbol: 'NVDA', base: 'EQUITY:NVDA', assetClass: 'equity', quoteCurrency: 'USDC', fundingRate: 0.00004, fundingIntervalHours: 1 }),
+      makeQuote({ exchange: 'binance', symbol: 'NVDAUSDT', base: 'NVDA', assetClass: 'crypto', quoteCurrency: 'USDT', fundingRate: 0.0003 }),
+      // 倍率合约标注 scaled
+      makeQuote({ exchange: 'binance', symbol: '1000PEPEUSDT', base: 'PEPE', rawBase: '1000PEPE', fundingRate: 0.0002 }),
+    ],
+    varDirectory: {
+      fetchedAt: now - 5_000,
+      rows: [
+        makeVarDetail({ ticker: 'CAP', symbol: 'CAP', category: 'crypto' }),
+        makeVarDetail({ ticker: 'NVDA', symbol: 'NVDA', category: 'equity', fundingAnnualized: -0.05 }, { marketStatus: 'closed' }),
+      ],
+    },
+  });
+
+  assert.equal(snap.monitorSource, 'monitor');
+  assert.equal(snap.varSource, 'var_directory');
+
+  const capLegs = snap.byAsset.get('crypto:CAP')!;
+  assert.equal(capLegs.length, 3, 'CAP 应有 binance(USDT) + okx(无盘口) + variational，bybit 过期和 gate 下架被剔除');
+  const bn = capLegs.find(l => l.venue === 'binance')!;
+  assert.equal(bn.contractSymbol, 'CAPUSDT');
+  assert.equal(bn.quoteCurrency, 'USDT');
+  const okx = capLegs.find(l => l.venue === 'okx')!;
+  assert.equal(okx.bid, null);
+  assert.equal(okx.spreadBps, null);
+
+  // 同名加密与股票严格分桶
+  assert.equal(snap.byAsset.get('crypto:NVDA')!.length, 1);
+  assert.equal(snap.byAsset.get('equity:NVDA')!.length, 2);
+  assert.equal(snap.byAsset.get('equity:NVDA')!.find(l => l.venue === 'variational')!.marketStatus, 'closed');
+  assert.equal(snap.byAsset.get('crypto:PEPE')![0]!.scaled, true);
+
+  // Var 目录不可用时降级读取 VarScreenerView（使用 rest.at）
+  const fallbackSnap = buildFundingArbSnapshot({
+    now,
+    monitorRunning: false,
+    monitorQuotes: [],
+    varDirectory: null,
+    varScreenerView: {
+      rest: { at: now - 10_000, error: null, staleAfterMs: 90_000, stale: false },
+      items: [{
+        ticker: 'CAP',
+        symbol: 'CAP',
+        name: 'Cap',
+        category: 'crypto',
+        contractType: 'perpetual',
+        markPrice: '1.0',
+        volume24hUsd: 1000,
+        longOiUsd: 500,
+        shortOiUsd: 500,
+        totalOiUsd: 1000,
+        fundingAnnualized: 0.15,
+        fundingIntervalS: 3600,
+        spreadBaseBps: 4.5,
+        spread1kBps: 6.0,
+        spread100kBps: 15.0,
+        quoteUpdatedAt: now - 10_000,
+        marketStatus: 'open',
+        quoteStale: false,
+        oiMedian24h: null,
+        spreadBaseMedian24h: null,
+        spread1kMedian24h: null,
+        spread100kMedian24h: null,
+        historySamples: 0,
+        watched: false,
+        livePrice: { state: 'idle', markPrice: null, indexPrice: null, at: null, receivedAt: null, driftBps: null },
+        externalFunding: [],
+      }],
+    } as unknown as VarScreenerView,
+  });
+  assert.equal(fallbackSnap.varSource, 'var_screener');
+  assert.equal(fallbackSnap.byAsset.get('crypto:CAP')?.[0]?.venue, 'variational');
+});
+
+test('核心数学：稳定性分级、方向反转、成本回本排序、盘口比价保护与更优腿切换回本', () => {
+  const base = Date.UTC(2026, 11, 15, 0, 0, 0);
+  // 24h 稳定正差：20 个 15m 桶（跨度 4.75h >= 4h, 样本 20 >= 16），同向 100%，0 翻转 -> high
+  const times: number[] = [];
+  const longArr: number[] = [];
+  const shortArr: number[] = [];
+  for (let i = 0; i < 20; i++) {
+    times.push(base + i * FUNDING_ARB_STEP_MS);
+    longArr.push(0.10);
+    shortArr.push(0.80 + (i % 2) * 0.02);
+  }
+  const stabHigh = computePairStabilityFromArrays(times, longArr, shortArr, times.length, '24h', 0.72);
+  assert.ok(stabHigh);
+  assert.equal(stabHigh.grade, 'high');
+  assert.equal(stabHigh.sameDirPct, 100);
+  assert.equal(stabHigh.flips, 0);
+  assert.equal(stabHigh.directionFlipped, false);
+
+  // 当前费差转负 -> directionFlipped = true
+  const stabFlipped = computePairStabilityFromArrays(times, longArr, shortArr, times.length, '24h', -0.15);
+  assert.equal(stabFlipped!.directionFlipped, true);
+
+  // 样本不足 -> insufficient
+  const stabSmall = computePairStabilityFromArrays(times.slice(0, 5), longArr.slice(0, 5), shortArr.slice(0, 5), 5, '24h', 0.7);
+  assert.equal(stabSmall!.grade, 'insufficient');
+
+  // 盘口比价保护：1000 倍错配必须拦截并标 ratioGuarded
+  const legA: FundingArbVenueLeg = {
+    assetKey: 'crypto:PEPE', symbol: 'PEPE', category: 'crypto', venue: 'binance',
+    contractSymbol: '1000PEPEUSDT', quoteCurrency: 'USDT', annualized: 0.80, rate: 0.00073, intervalHours: 8,
+    nextFundingAt: null, fundingAt: base, bid: 10.0, ask: 10.01, mark: 10.005, bidAskAt: base,
+    spreadBps: 10, spread1kBps: null, spread100kBps: null, varQuotes: null, takerFeeBps: 5,
+    marketStatus: 'open', volume24hUsd: null, openInterestUsd: null, scaled: true,
+  };
+  const legB: FundingArbVenueLeg = {
+    ...legA, venue: 'bybit', contractSymbol: 'PEPEUSDT', annualized: 0.10,
+    bid: 0.01, ask: 0.01001, mark: 0.010005, scaled: false,
+  };
+  const guarded = computeOpenCloseSpread(legB, legA, '1k');
+  assert.equal(guarded.ratioGuarded, true);
+  assert.equal(guarded.openSpreadBps, null);
+  assert.equal(guarded.closeSpreadBps, null);
+
+  // 成本排序：缺失成本项（complete=false）按回本升序排序时排在完整项后面
+  const completeLeg: FundingArbVenueLeg = {
+    ...legA, assetKey: 'crypto:CAP', symbol: 'CAP', contractSymbol: 'CAPUSDT',
+    bid: 1.0, ask: 1.0002, spreadBps: 2, takerFeeBps: 5, scaled: false,
+  };
+  const completeShort: FundingArbVenueLeg = { ...completeLeg, venue: 'okx', annualized: 0.90 };
+  const incompleteShort: FundingArbVenueLeg = { ...completeLeg, venue: 'gate', annualized: 1.20, spreadBps: null };
+  const rComplete = buildOpportunityRow(completeLeg, completeShort, 3, {
+    window: '24h', execMode: 'taker', varTier: '1k', paybackBasis: 'current',
+    lookupStability: () => stabHigh, watchedId: null,
+  });
+  const rIncomplete = buildOpportunityRow(completeLeg, incompleteShort, 3, {
+    window: '24h', execMode: 'taker', varTier: '1k', paybackBasis: 'current',
+    lookupStability: () => stabHigh, watchedId: null,
+  });
+  assert.equal(rComplete.cost.complete, true);
+  assert.equal(rIncomplete.cost.complete, false);
+  const paged = filterAndPaginateOpportunities([rIncomplete, rComplete], { ...DEFAULT_FUNDING_ARB_QUERY, sort: 'paybackAsc' });
+  assert.equal(paged.rows[0]!.shortVenue, 'okx', '成本完整项必须排在缺项之前');
+
+  // 更优腿推荐：持有 bybit(+20%) / binance(+80%)，lighter(-10%) 提供 +30% 提升且低切换成本
+  const capBybit: FundingArbVenueLeg = { ...completeLeg, venue: 'bybit', annualized: 0.20, takerFeeBps: 5, spreadBps: 4 };
+  const capBinance: FundingArbVenueLeg = { ...completeLeg, venue: 'binance', annualized: 0.80, takerFeeBps: 5, spreadBps: 3 };
+  const capLighter: FundingArbVenueLeg = { ...completeLeg, venue: 'lighter', annualized: -0.10, takerFeeBps: 2, spreadBps: 4 };
+  const better = evaluateBetterLegRecommendation(capBybit, capBinance, [capBybit, capBinance, capLighter], {
+    window: '24h',
+    execMode: 'taker',
+    varTier: '1k',
+    minLiftAnn: 0.20,
+  });
+  assert.ok(better);
+  assert.equal(better.replaceSide, 'long');
+  assert.equal(better.targetLongVenue, 'lighter');
+  assert.equal(better.targetShortVenue, 'binance');
+  assert.ok(better.liftAnn >= 0.29);
+  assert.ok(better.switchPaybackDays !== null && better.switchPaybackDays < 2);
+});
+
+test('L214 存储引擎：单调续录、异步键集分页恢复、自选 CRUD/409/上限 50 与坏库降级', async t => {
+  const dir = makeTempDir();
+  const badDir = makeTempDir();
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(badDir, { recursive: true, force: true });
+  });
+  let now = Date.UTC(2026, 11, 15, 12, 0, 0);
+  const b0 = fundingArbBucketFloor(now);
+
+  // 1) 写入 20 个桶（5 小时），验证持久化与单调写入
+  const store1 = openFundingArbStore({ dir, now: () => now, asyncHydrate: false, log: () => {} });
+  for (let i = 19; i >= 0; i--) {
+    const bt = b0 - i * FUNDING_ARB_STEP_MS;
+    store1.recordBuckets([
+      { assetKey: 'crypto:CAP', venue: 'variational', annRate: 0.10, rate: 0.10 / 8760, intervalH: 1, spreadBps: 4, spread1kBps: 5, spread100kBps: 15, takerFeeBps: 0 },
+      { assetKey: 'crypto:CAP', venue: 'binance', annRate: 0.80, rate: 0.80 / 1095, intervalH: 8, spreadBps: 3, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
+    ], bt);
+  }
+  // 重复写入旧桶应被忽略（INSERT OR IGNORE + runMaxBucketAt 单调守卫）
+  const ignored = store1.recordBuckets([
+    { assetKey: 'crypto:CAP', venue: 'binance', annRate: -9.99, rate: 0, intervalH: 8, spreadBps: 3, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
+  ], b0 - 5 * FUNDING_ARB_STEP_MS);
+  assert.equal(ignored, 0);
+  store1.close();
+
+  // 2) 重启后以极小分块（hydrateChunkRows: 5）异步键集分页恢复，等待恢复完成并验证历史点完整
+  const store2 = openFundingArbStore({ dir, now: () => now, asyncHydrate: true, hydrateChunkRows: 5, log: () => {} });
+  // 重启回放旧于 bootMaxBucketAt 的桶必须被拒绝（L214）
+  const beforeBootIgnored = store2.recordBuckets([
+    { assetKey: 'crypto:CAP', venue: 'binance', annRate: 0.99, rate: 0, intervalH: 8, spreadBps: 3, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
+  ], b0 - FUNDING_ARB_STEP_MS);
+  assert.equal(beforeBootIgnored, 0);
+
+  for (let i = 0; i < 40 && store2.meta().hydrating; i++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(store2.meta().hydrating, false);
+  const hist = store2.pairHistory('crypto:CAP', 'variational', 'binance', 24, now);
+  assert.equal(hist.points.length, 20);
+  assert.equal(hist.stability?.grade, 'high');
+
+  // 3) 自选 CRUD：重复组合返回 409，上限 50 拦截
+  const first = store2.saveWatchlist({ assetKey: 'crypto:CAP', longVenue: 'variational', shortVenue: 'binance', note: 'first' }, now);
+  assert.throws(
+    () => store2.saveWatchlist({ assetKey: 'crypto:CAP', longVenue: 'variational', shortVenue: 'binance' }, now),
+    (err: unknown) => (err as { status?: number; code?: string }).status === 409 && (err as { code?: string }).code === 'duplicate_pair',
+  );
+  // 编辑原记录允许
+  const edited = store2.saveWatchlist({ id: first.id, assetKey: 'crypto:CAP', longVenue: 'variational', shortVenue: 'binance', note: 'updated' }, now + 1000);
+  assert.equal(edited.note, 'updated');
+  // 塞满到 50 条后第 51 条拒绝
+  for (let i = 1; i < FUNDING_ARB_MAX_WATCHLIST; i++) {
+    store2.saveWatchlist({ assetKey: `crypto:COIN${i}`, longVenue: 'bybit', shortVenue: 'binance' }, now + i);
+  }
+  assert.equal(store2.listWatchlist().length, FUNDING_ARB_MAX_WATCHLIST);
+  assert.throws(
+    () => store2.saveWatchlist({ assetKey: 'crypto:OVERFLOW', longVenue: 'bybit', shortVenue: 'binance' }, now + 999),
+    (err: unknown) => (err as { code?: string }).code === 'watchlist_limit',
+  );
+  assert.equal(store2.deleteWatchlist(first.id), true);
+  store2.close();
+
+  // 4) 损坏 SQLite 文件降级为只读内存模式，不崩溃进程，写操作抛 storage_unavailable
+  writeFileSync(join(badDir, FUNDING_ARB_DB_FILE), 'NOT-A-SQLITE-DATABASE');
+  const degraded = openFundingArbStore({ dir: badDir, now: () => now, asyncHydrate: false, log: () => {} });
+  assert.equal(degraded.isAvailable(), false);
+  assert.ok(degraded.storageError());
+  assert.throws(
+    () => degraded.saveWatchlist({ assetKey: 'crypto:CAP', longVenue: 'bybit', shortVenue: 'binance' }, now),
+    (err: unknown) => (err as { code?: string }).code === 'storage_unavailable',
+  );
+  degraded.close();
+});
+
+test('HTTP 安全红线与按需已结算核验：401/403 只读令牌/CSRF/exactKeys/冷却/10 所与 Variational+Kraken unsupported', async t => {
+  const dir = makeTempDir();
+  const harness = createHarness();
+  let clock = Date.UTC(2026, 11, 15, 10, 0, 0);
+  let legFundingCalls = 0;
+
+  const perpReader: FundingArbPerpetualReader = {
+    running: () => true,
+    liveQuotes: () => [
+      makeQuote({ exchange: 'binance', symbol: 'CAPUSDT', base: 'CAP', fundingRate: 0.00075, fundingAt: clock - 1_000, bidAskAt: clock - 1_000, markAt: clock - 1_000 }),
+      makeQuote({ exchange: 'bybit', symbol: 'CAPUSDT', base: 'CAP', fundingRate: 0.00012, fundingAt: clock - 1_000, bidAskAt: clock - 1_000, markAt: clock - 1_000 }),
+      makeQuote({ exchange: 'kraken', symbol: 'PF_CAPUSD', base: 'CAP', quoteCurrency: 'USD', fundingRate: 0.00005, fundingIntervalHours: 1, fundingAt: clock - 1_000, bidAskAt: clock - 1_000, markAt: clock - 1_000 }),
+    ],
+    async legFunding(exchange, _symbol, range) {
+      legFundingCalls++;
+      const step = 8 * 3_600_000;
+      const rate = exchange === 'binance' ? 0.0007 : 0.0001;
+      const rows: { time: number; rate: number }[] = [];
+      for (let ts = Math.ceil(range.from / step) * step; ts <= range.to; ts += step) {
+        rows.push({ time: ts, rate });
+      }
+      return rows;
+    },
+  };
+
+  const feed = createFundingArbFeed({
+    dir,
+    now: () => clock,
+    asyncHydrate: false,
+    perpetual: () => perpReader,
+    varDirectory: () => ({
+      fetchedAt: clock - 1_000,
+      rows: [makeVarDetail({ quoteUpdatedAt: clock - 1_000 })],
+    }),
+    enableExternalFallback: false,
+    log: () => {},
+  });
+  await feed.sampleOnce();
+
+  const readTokens = createReadTokens({ dir, log: () => {} });
+  const pubTok = readTokens.generate({ name: 'pub', scopes: ['public'] }).token;
+  const fullTok = readTokens.generate({ name: 'full', scopes: ['public', 'system', 'portfolio'] }).token;
+
+  const server = createExecutorServer({
+    executor: harness.ex,
+    accessToken: 'funding-arb-session-tok',
+    readTokens,
+    moduleHttp: registerModuleHttp([fundingArbHttp({
+      state: (q, opts) => feed.stateView(q, opts),
+      detail: (k, opts) => feed.detailView(k, opts),
+      refresh: s => feed.refreshNow(s),
+      saveWatchlist: i => feed.saveWatchlist(i),
+      deleteWatchlist: id => feed.deleteWatchlist(id),
+      alertsView: () => feed.alertsView(),
+      saveAlerts: b => feed.saveAlerts(b),
+      testAlert: () => feed.testAlert(),
+    })]),
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    feed.close();
+    harness.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  // 1) 未登录 401
+  assert.equal((await fetch(`${base}/api/funding-arb/state`)).status, 401);
+
+  // 2) 只读令牌（无论 public 还是全范围只读）全部返回 403 read_only
+  for (const tok of [pubTok, fullTok]) {
+    const r = await fetch(`${base}/api/funding-arb/state`, { headers: { authorization: `Bearer ${tok}` } });
+    assert.equal(r.status, 403);
+    const body = await r.json() as { code: string };
+    assert.equal(body.code, 'read_only');
+  }
+
+  // 登录网页会话
+  const login = await fetch(`${base}/login?token=funding-arb-session-tok`, { redirect: 'manual' });
+  const cookie = login.headers.get('set-cookie')!.split(';')[0]!;
+
+  // 3) 写路由缺 x-pa-executor 返回 403
+  const noCsrf = await fetch(`${base}/api/funding-arb/watchlist/save`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ assetKey: 'crypto:CAP', longVenue: 'bybit', shortVenue: 'binance' }),
+  });
+  assert.equal(noCsrf.status, 403);
+
+  // 4) exactKeys 拒绝多余字段
+  const extraKey = await fetch(`${base}/api/funding-arb/watchlist/save`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+    body: JSON.stringify({ assetKey: 'crypto:CAP', longVenue: 'bybit', shortVenue: 'binance', hack: true }),
+  });
+  assert.equal(extraKey.status, 400);
+
+  // 5) 正常保存自选 -> writeEpoch 递增
+  const beforeEpoch = (await (await fetch(`${base}/api/funding-arb/state`, { headers: { cookie } })).json() as { writeEpoch: number }).writeEpoch;
+  const savedRes = await fetch(`${base}/api/funding-arb/watchlist/save`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+    body: JSON.stringify({ assetKey: 'crypto:CAP', longVenue: 'bybit', shortVenue: 'binance', note: 'cap-test' }),
+  });
+  assert.equal(savedRes.status, 200);
+  const savedBody = await savedRes.json() as { writeEpoch: number; watchlist: { record: { id: string } }[] };
+  assert.ok(savedBody.writeEpoch > beforeEpoch);
+  assert.equal(savedBody.watchlist.length, 1);
+
+  // 6) 手动刷新：首次刷新成功，5 秒内再刷进入 10s 冷却
+  const r1 = await (await fetch(`${base}/api/funding-arb/refresh`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+    body: '{}',
+  })).json() as { refreshed: boolean };
+  assert.equal(r1.refreshed, true);
+  clock += 3_000;
+  const r2 = await (await fetch(`${base}/api/funding-arb/refresh`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+    body: '{}',
+  })).json() as { refreshed: boolean; cooldownRemainingMs: number };
+  assert.equal(r2.refreshed, false);
+  assert.ok(r2.cooldownRemainingMs > 0);
+
+  // 7) 按需已结算历史核验：Bybit+Binance（支持，带 5 分钟缓存） vs Variational+Kraken（明确 unsupported）
+  const d1 = await (await fetch(`${base}/api/funding-arb/detail?assetKey=crypto:CAP&longVenue=bybit&shortVenue=binance&hours=72`, {
+    headers: { cookie },
+  })).json() as { settled: { status: string; long: { status: string }; short: { status: string }; net24hPct: number | null } };
+  assert.equal(d1.settled.status, 'ready');
+  assert.equal(d1.settled.long.status, 'ready');
+  assert.equal(d1.settled.short.status, 'ready');
+  assert.ok(d1.settled.net24hPct !== null && d1.settled.net24hPct > 0);
+  const callsAfterFirst = legFundingCalls;
+  // 再次查询同一对命中 5 分钟缓存，不再额外打交易所
+  await fetch(`${base}/api/funding-arb/detail?assetKey=crypto:CAP&longVenue=bybit&shortVenue=binance&hours=72`, { headers: { cookie } });
+  assert.equal(legFundingCalls, callsAfterFirst);
+
+  // Variational + Kraken 均显式标 unsupported
+  const dUnsupported = await (await fetch(`${base}/api/funding-arb/detail?assetKey=crypto:CAP&longVenue=variational&shortVenue=kraken&hours=72`, {
+    headers: { cookie },
+  })).json() as { settled: { status: string; long: { status: string }; short: { status: string } } };
+  assert.equal(dUnsupported.settled.status, 'unsupported');
+  assert.equal(dUnsupported.settled.long.status, 'unsupported');
+  assert.equal(dUnsupported.settled.short.status, 'unsupported');
+});

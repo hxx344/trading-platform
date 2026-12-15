@@ -1,0 +1,140 @@
+# 跨所资金费套利监控（fundingArb）
+
+## 1. 背景与定位
+
+在持续追踪如 `CAP` 等小市值或高资金费率偏离标的时，全市场 12 家永续场所之间经常出现**持续多天且高年化**的跨所资金费率套利机会（例如 Binance 空腿年化 +70%–90%，对 Variational / Lighter / Bybit 多腿年化 -10%–+15%）。现有页面存在三块能力缺口：
+
+- **行情监控 → 合约价差**：仅覆盖 11 家永续场所（不含 Variational），以价差和实时扫描为主，没有按任意两所组合统计 24h / 3d / 7d 资金费率稳定性、回本天数与自选对监控；
+- **Var 标的筛选**：所有配对强制锚定 Variational 一腿，无法发现 Binance ↔ Lighter / Bybit ↔ Hyperliquid 等非 Var 稳定套利组合，也没有自选对管理与飞书告警；
+- **资金费组合**：面向组合优化与自动再平衡，缺少以“单标的任意两所资费套利”为中心的筛选、历史曲线对比、实时开平仓基差估算、同币更优腿推荐与飞书异动告警。
+
+本模块（模块键 `fundingArb`，前端路由 `#/funding-arb`）提供**只读、通用、覆盖全市场 12 所任意两腿组合**的跨所资金费套利监控与飞书 Card 2.0 告警能力。
+
+## 2. 风险定级、范围与回滚
+
+- **风险等级**：**R2**。仅读公开行情、写独立状态库 `funding-arb.sqlite`、展示只读页面并经既有监控飞书机器人（`monitorRobot`）发送 Card 2.0 告警；不触碰任何下单执行、交易所私钥/凭据、`asset.positions()` 私有持仓、`config.json`/`secrets.json`、安装脚本、systemd 单元、`market` 进程 IPC 协议或 `executor-live.sqlite`。
+- **回滚基线**：`v0.287.0`（`d2e38fc9`）。
+- **显式非目标**：
+  - 不接自动下单或自动调仓；实盘操作沿用既有 `#/native-spread` 执行页（支持 11 所可交易标的的一键带参跳转）；
+  - 不读取账户私有持仓或余额，不把私有数据写入 `funding-arb.sqlite` 或告警卡片；
+  - 不在后台对全市场批量抓取交易所已结算资金费历史（避免触发公共 REST 限频），仅在打开单标的详情页时按需查询；
+  - 不把 `/api/funding-arb/*` 加入 `src/read-token.ts`；全部接口仅限已登录网页会话（`request.access === 'session'`），只读令牌一律返回 `403 read_only`。
+
+## 3. 数据源与 12 所标准化
+
+### 3.1 12 家支持场所
+
+| 编号 | 名称 | 类型 | 数据来源 |
+| --- | --- | --- | --- |
+| `binance` | Binance | CEX | `monitor.perpetual.liveQuotes()`（未开监控时回退公开 REST） |
+| `bybit` | Bybit | CEX | `monitor.perpetual.liveQuotes()`（未开监控时回退公开 REST） |
+| `okx` | OKX | CEX | `monitor.perpetual.liveQuotes()` |
+| `bitget` | Bitget | CEX | `monitor.perpetual.liveQuotes()` |
+| `gate` | Gate | CEX | `monitor.perpetual.liveQuotes()`（未开监控时回退公开 REST） |
+| `hyperliquid` | Hyperliquid | DEX | `monitor.perpetual.liveQuotes()`（未开监控时回退公开 REST） |
+| `lighter` | Lighter | DEX | `monitor.perpetual.liveQuotes()` |
+| `aster` | Aster | DEX | `monitor.perpetual.liveQuotes()` |
+| `kraken` | Kraken | CEX | `monitor.perpetual.liveQuotes()` |
+| `rh-lighter` | rh-Lighter | DEX | `monitor.perpetual.liveQuotes()` |
+| `entropy` | Entropy | DEX | `monitor.perpetual.liveQuotes()` |
+| `variational` | Variational | DEX | `varDirectory.allDetails()`（内存直读，零新增 IPC；缺失时回落 `readVarScreener()`） |
+
+- **零新增 `market` IPC**：`src/service/var-screener-directory.ts` 已在执行器内存中缓存完整的 `VarListingDetail`（含 `open`/`closed` 状态与 `base`/`size1k`/`size100k` 三档实盘买卖价），仅新增只读 `allDetails()` 方法并由 `src/service/observer-modules.ts` 经 `varDirectory.allDetails` 暴露（单进程模式直读 `varBridge.local()?.directory()`）。
+- **4 所公开 REST 回退**：当 `monitor.perpetual` 未启用或暂停时，复用 `src/var-screener/external-funding.ts` 的 `createExternalFundingCollector` 按需拉取 Binance / Bybit / Gate / Hyperliquid 公开永续资金费与一档盘口，保证单模块独立运行时仍有跨所覆盖。
+
+### 3.2 标的命名空间与过滤红线
+
+- **加密合约**：`assetKey = crypto:<BASE>`。通过 `normalizeCryptoBase(rawBase, exchange)` 统一 `1000PEPE`/`kPEPE` 等缩放前缀及 `XBT->BTC`、`LUNA->LUNA2` 等已核实 1:1 别名；
+- **股票 / ETF 永续**：`assetKey = equity:<TICKER>`。仅接纳 `monitor.perpetual` 中 `base` 带 `EQUITY:` 前缀的已核实股票合约，以及 Variational 中 `category === 'equity' | 'etf'` 且 `contractType === 'perpetual'` 的合约；严禁与加密标的跨命名空间同名混配；
+- **显式剔除**：`comparable === false`、`delisting === true`、Variational 的 `contractType !== 'perpetual'`（排除 `swap`/`other`）及 `category` 为 `commodity`/`index`/`other` 的标的；
+- **同所多计价去重**：按 `USDT > USDC > USD > USDG > USD1`、较新观测时间、合约名字典序选出每个 `(assetKey, venue)` 唯一代表腿；
+- **时效性守卫（L208）**：
+  - 11 所资金费率：`0 < now - fundingAt <= 300_000` 且 `fundingAt <= now + 5_000`；一档盘口：`now - bidAskAt <= 60_000` 且 `bidAskAt <= now + 5_000`（过期仅剥离盘口价/点差，保留有效资金费率）；
+  - Variational：快照 `now - fetchedAt <= 90_000`（且不超前 5s）；三档报价 `quoteUpdatedAt` 在 10 分钟内才保留买卖价与点差；`marketStatus === 'closed'` 明确标记休市，**休市时不参与新机会告警与重武装**。
+
+## 4. 核心口径与指标公式
+
+对同一 `assetKey` 任意有序对 `(longVenue, shortVenue)`（多 `longVenue`、空 `shortVenue`）：
+
+1. **实时净资金费差（带符号）**：
+   - 各腿年化资金费率（小数，正值表示多头付空头）：`ann = rate * (8760 / intervalHours)`（Variational 直接使用 `fundingAnnualized`）；
+   - 有序对净年化收益：`netAnn = ann_short - ann_long`（正值表示“多 `longVenue` / 空 `shortVenue`”为净收资金费）；
+   - 折合每 8 小时百分比：`rate8hPct = (netAnn / 1095) * 100`；折合日化基点：`dailyBps = (netAnn * 10_000) / 365`。
+2. **往返摩擦成本与回本天数**：
+   - `taker` 模式（默认）：
+     - 非 Variational 腿：`legCostBps = spreadBps + 2 * takerFeeBps`（公开普通账户 Taker 费率复用 `resolveTakerFee`）；
+     - Variational 腿：按页面选择档位（`base` / `1k` / `100k`，默认 `1k`）取 `spreadBps`，平台手续费按 `0 bp` 计；
+     - 合计往返成本：`roundTripBps = cost_long + cost_short`（缺任一腿新鲜盘口点差或缺失公开 Taker 费率时，`costComplete = false` 并附 `missingCostNote`，不把缺失项静默当 `0`）；
+   - `maker` 模式：双腿按挂单零滑点零手续费估算（`roundTripBps = 0`，前端显著标注“零摩擦参考”）；
+   - **回本天数**：按所选口径 `paybackBasis`（`hist` 优先用所选窗口均值 `meanNetAnn`，样本不足时回落当前 `netAnn`；或 `current` 强制用当前 `netAnn`）：
+     `paybackDays = (roundTripBps / 10_000) / (basisAnn / 365)`（仅当 `costComplete && basisAnn > 0` 计算，否则为 `null`）；在 `paybackAsc` 排序中，`costComplete === false` 永远排在完整估算之后。
+3. **实时开/平仓基差（盘口级）**：
+   - 仅当两腿均有新鲜正买卖价、未倒挂，且中间价比值 `mid_short / mid_long` 处于 `[0.5, 2.0]` 防护区间（防止 1000x / 拆股未对齐造成虚假基差）时计算：
+     - 开仓基差（买 `long.ask`、卖 `short.bid`）：`openSpreadBps = ((short.bid - long.ask) / midRef) * 10_000`；
+     - 平仓基差（卖 `long.bid`、买 `short.ask`）：`closeSpreadBps = ((long.bid - short.ask) / midRef) * 10_000`；
+     - `midRef = (longMid + shortMid) / 2`；不同结算币（如 `USDT` 对 `USDC`）置 `crossCurrency = true` 并在界面提示。
+4. **单腿 15 分钟桶历史与任意对稳定性分级**：
+   - 复用与 `src/var-screener/funding-store.ts` 一致的窗口与稳定性口径，但底层改为**按单腿 `(asset_key, venue, bucket_at)` 持久化**（相比按 $C(k,2)$ 对落盘体积缩小 5–6 倍，支持事后零回填评估任意两所组合）；
+   - 对任意 `(longVenue, shortVenue)` 按双指针取两腿在窗口 `[refBucketAt - windowMs, refBucketAt]` 内的交集桶，计算带符号序列 `d_i = ann_short(t_i) - ann_long(t_i)` 的均值 `meanDiff`、中位数 `medianDiff`、样本标准差 `stdDiff`、四分位距 `iqrDiff`、极值 `minDiff/maxDiff`、主方向占比 `sameDirPct`、死区翻号次数 `flips`（`FLIP_DEADBAND_ABS = 0.005`）、`directionFlipped`（历史主方向与当前净费差反向且均超死区）；
+   - 窗口充分性与分级阈值：
+     - `24h`：至少 16 桶且跨度 ≥ 4h（高稳翻号 ≤ 1、中稳 ≤ 4）；
+     - `3d`：至少 48 桶且跨度 ≥ 12h（高稳 ≤ 1、中稳 ≤ 4）；
+     - `7d`：至少 96 桶且跨度 ≥ 24h（高稳 ≤ 2、中稳 ≤ 6）；
+     - **高稳（`high`）**：充分、`|meanDiff| >= 5%`、同向占比 `>= 90%`、`flips <= maxHighFlips` 且 `stdDiff <= 0.6 * |meanDiff|`；
+     - **中稳（`medium`）**：充分、`|meanDiff| >= 3%`、同向占比 `>= 75%`、`flips <= maxMediumFlips`；
+     - **低稳（`low`）**：充分但不满足中稳；**样本不足（`insufficient`）**：未达最少桶数或跨度。
+5. **同币更优腿推荐（用于自选对与详情页）**：
+   - 针对某条自选对 `(assetKey, longVenue, shortVenue)`，遍历同 `assetKey` 下所有在线且未休市的替代单腿（换多腿或换空腿，或同时换双腿）：
+     - 计算替换后的净年化提升 `liftAnn = altNetAnn - curNetAnn`（按历史均值或当前费差），以及单腿/双腿切换所需的往返成本回本天数 `switchPaybackDays`；
+     - 仅推荐满足正向提升、目标对历史稳定度不低于 `medium`（或冷启动时显式标注仅实时）且切换回本天数合理的最佳方案。
+
+## 5. 持久化与重启单调性（`funding-arb.sqlite`，L214）
+
+独立 SQLite 文件 `funding-arb.sqlite` 位于数据目录（WAL、`synchronous=NORMAL`、`busy_timeout=2000`、`cache_size=-2048`、`journal_size_limit=8388608`）：
+
+- `leg_funding_samples (asset_key, venue, bucket_at, ann_rate, rate, interval_h, spread_bps, spread_1k_bps, spread_100k_bps, taker_fee_bps)`：`WITHOUT ROWID`，主键 `(asset_key, venue, bucket_at)`，二级索引 `idx_leg_funding_bucket(bucket_at)`；保留 **8 天**，每小时自动清理并执行 `PRAGMA wal_checkpoint(PASSIVE)`；
+- `watchlist_pairs`：最多 **50** 条自选对，唯一约束 `(asset_key, long_venue, short_venue)`，支持每对自定义备注、告警总开关、费差收窄阈值、开/平仓基差提醒阈值；
+- `alert_config`：单例行 `id = 1`，带乐观锁 `revision`；
+- `alert_state`：按 `rule_key` 持久化迟滞武装状态 `armed`、上次触发时间 `last_triggered_at`、上次数值与元信息（如连续翻号计数），服务重启不丢冷却与迟滞状态；
+- `alert_history`：保留最近 **100** 条触发与投递记录。
+
+**L214 重启续录与内存索引**：
+- 打开已有库时先查询 `bootMaxBucketAt = MAX(bucket_at)`；仅当 `bucketAt > bootMaxBucketAt`、`bucketAt >= runMaxBucketAt` 且 `bucketAt > series.lastAt()` 时才追加，SQL 使用 `INSERT OR IGNORE`，绝不覆写历史桶；
+- 启动时按联合主键 `(asset_key, venue, bucket_at)` 键集分页异步恢复最近 7 天内存紧凑数组（`Float64Array` 每点 `[bucketAt, annRate]`，每批 15,000 行 `setTimeout(0)` 让出事件循环）；写入或统计若遇恢复未完成则同步收尾；恢复中途异常时清空半截内存并整体降级为只读内存模式（写接口返回 `503 storage_unavailable`）。
+
+## 6. 飞书 Card 2.0 监控告警（L228 迟滞）
+
+仅经执行器既有监控机器人 `monitorRobot` 发送纯 `plain_text` Card JSON 2.0（严格 `<= 16 KiB`，零私有账户信息）。数据过期、缺腿、市场休市或盘口异常时**既不触发也不重武装（L228）**。
+
+1. **全市场新稳定机会发现（`new_stable_opportunity`）**：
+   - 条件：窗口（`24h`/`3d`/`7d`）内样本充分、稳定度达标（`high` 或 `medium_plus`）、`|meanDiff|` 与当前 `netAnn` 均 `>= oppMinGapAnnPct`（默认 `30%`）、未翻号、且（若设置了上限）回本天数 `<= oppMaxPaybackDays`（默认 `3` 天）；支持按场所与资产类别（加密/股票）过滤；
+   - 迟滞重武装：历史与当前均回落至阈值的 `80%` 以下才重新武装，并遵守冷却（默认 `180` 分钟）；单轮最多直发 3 张卡片，超出自动合并为汇总卡。
+2. **自选对四类持续跟踪告警**：
+   - **费差收窄（`watch_gap_narrow`）**：当前净年化低于阈值（全局或单对覆盖，默认 `10%`）触发，回升至 `阈值 + 5pp` 重武装；
+   - **方向反转（`watch_direction_flip`）**：净年化 `<= -2%` **连续 2 轮确认**（过滤单点毛刺）触发，回升至 `>= +2%` 重武装；
+   - **同币更优腿（`watch_better_leg`）**：存在可替换腿使净年化提升 `>= +20%`、目标对稳定度 `>= medium` 且切换回本天数 `<= 2` 天，冷却默认 `240` 分钟，提升幅度回落至阈值 60% 以下重武装；
+   - **开/平仓基差达标（`watch_open_spread` / `watch_close_spread`）**：仅当自选对设置了对应 bp 阈值且两腿新鲜盘口通过 `[0.5, 2.0]` 比值保护时评估，回落 5bp 重武装。
+
+## 7. HTTP 接口契约
+
+全部路由均要求已登录网页会话（`request.access === 'session'`，否则 `403 read_only`）；所有 `POST` 写路由校验 `x-pa-executor: 1` 及 `exactKeys`：
+
+- `GET /api/funding-arb/state`：查询全市场筛选结果（`viewMode=bestPerAsset|allPairs`、`window=24h|3d|7d`、`execMode=taker|maker`、`varTier=base|1k|100k`、`paybackBasis=hist|current`、`category=all|crypto|equity`、`venue`、`stability=all|high|medium_plus|sufficient`、`minGap`、`maxPaybackDays`、`search`、`sort=gapDesc|histGapDesc|paybackAsc|stabilityDesc|openSpreadDesc`、`page`、`pageSize`）、12 所健康度、KPI 汇总与全部自选对实时评估（参与 `displayGets` 增量缓存）；
+- `GET /api/funding-arb/detail`：查询单标的 12 所横向费率/盘口矩阵、指定或默认最优对的 15m 历史三线序列（`hours=24|72|168`）、同币更优腿建议，以及按需拉取的已结算资金费校验（对 10 所复用 `monitor.perpetual.fundingHistory`/`legFunding`，对 Variational 与 Kraken 明确标注无公开已结算历史接口）；
+- `POST /api/funding-arb/refresh`：触发一次手动即时采样刷新（single-flight + 10 秒冷却）；
+- `POST /api/funding-arb/watchlist/save`：新增或更新自选套利对（上限 50 条）；
+- `POST /api/funding-arb/watchlist/delete`：删除自选套利对；
+- `GET /api/funding-arb/alerts`：获取告警配置、`revision`、机器人状态与最近 100 条触发历史；
+- `POST /api/funding-arb/alerts/config`：带 `expectedRevision` 乐观锁保存告警配置（冲突返回 `409 stale_revision`）；
+- `POST /api/funding-arb/alerts/test`：发送飞书 Card 2.0 测试卡片（60 秒冷却）。
+
+## 8. 前端页面与架构约束
+
+- **导航归属**：放入「策略与风险」（`strategy`）工作区，标题 **「资金费套利」**，路由 `#/funding-arb` 与详情子路由 `#/funding-arb/<crypto|equity>/<SYMBOL>`（避免增加 1280×800 侧边栏高度，保持 `navScrollHeight <= navClientHeight`）。
+- **包体积与懒加载红线**：主页面 `web/src/FundingArbPage.tsx`、告警面板 `web/src/FundingArbAlertsPanel.tsx` 与专属样式 `web/src/funding-arb.css` 均按需懒加载，不向全局 `web/src/styles.css` 追加业务样式，确保首屏包体积守在 `600 KB` 解压 / `170 KB` gzip 红线以内。
+- **CSP 与视觉规范**：业务 DOM 零内联 `style=`、零 `<style>`/`<script>`；所有样式限定 `.aster-desk .funding-arb-*` 作用域并仅使用设计令牌；表格包裹 `.table-wrap` 内部横向滚动，保障 1280×800 与 390×844 双视口零页面级横向溢出。
+- **实盘跳转**：对支持原生跨所实盘的标的与两所（复用 `web/src/native-spread-form.ts` 规则，过滤 Kraken / 缩放 / 退市 / 未核实股票，并将 `entropy` 股票腿映射为 `hyperliquid`），提供一键跳转 `#/native-spread/<BASE>USDT/<long>/<short>`。
+
+## 9. 验证与实施记录
+
+（待编码与全套验证、独立审查完成后回填实际检查结果。）

@@ -67,6 +67,7 @@
 | 交易中心 | DEX 价差（原 Var/Lighter 价差） | `#/varlighter`，子页 `#/varlighter/ready`（实盘）、`#/varlighter/settings`（设置）、`#/varlighter/arb`（自适应套利）、`#/varlighter/maker`（预测挂单）、`#/varlighter/order-bench`（下单测速）、`#/varlighter/accounts`（资产，v0.249.0）；v0.237.0 起其余旧子页地址回到总览 | 服务开启了该模块（默认开启，`"varLighter": false` 关闭） | 《DEX 价差页》（以最上面三条「v0.249.0 资产」「v0.238.0 恢复」「v0.237.0 精简」为准，下面各条是历史做法），内容见 [varlighter.md](varlighter.md) 第 10 节、[dexspread.md](dexspread.md) 第 10–49 节 |
 | 交易中心 | CEX 接针（`v0.259.0` 替换原 Aster 接针；`v0.261.0` 默认免 API 观察模式） | `#/cex-wick`，子页 `#/cex-wick/universe`（选币与挂单网）、`#/cex-wick/settings`（参数与风控）、`#/cex-wick/history`（历史与录制）；原 `#/aster-wick` 回落运行状态 | 总是显示（未配置账户时默认进入免 API 观察模式，可随时在页面接入实盘账户；仅凭据损坏或存在未结清实盘账本时展示接入/恢复向导） | 《CEX 接针页（`#/cex-wick`，v0.259.0，R3，回滚版本 v0.258.2）》 |
 | 策略与风险 | 资金费组合 | `#/fundingbook`，子页 `#/fundingbook/plan`、`#/fundingbook/paper`、`#/fundingbook/settings` | 总是显示（默认未启用，在本页设置里打开） | 《资金费组合页》，内容见 [fundingbook.md](fundingbook.md) |
+| 策略与风险 | 资金费套利 | `#/funding-arb`（单币详情 `#/funding-arb/<crypto\|equity>/<SYMBOL>`） | 命令行入口默认启用（`shell.modules.fundingArb` 为真时显示） | 《跨所资金费套利监控页（`#/funding-arb`，R2，回滚版本 v0.287.0）》，做法见 [funding-arb.md](funding-arb.md) |
 | 期权 | 期权 | `#/options`，子页 `#/options/positions`、`#/options/orders`、`#/options/performance`、`#/options/rfq`、`#/options/ai`、`#/options/iv` | 已配置期权（后台重试期间也显示）或启用 Deribit IV 监控 | 《期权页》 |
 | 链上 | MEV 套利 | `#/mev`，子页 `#/mev/opportunities`、`#/mev/transactions`、`#/mev/pools`、`#/mev/settings`、`#/mev/deploy` | 总是显示（v0.86.0 起；还没启用时是启用向导） | 《MEV 套利页》《MEV 套利页：以太坊主网 V2》，做法见 [mev.md](mev.md) |
 | 链上 | 链上折价套利 | `#/chain-arb` | 总是显示，未配置时可进入设置，监控关闭时可进入合约价差开关 | 《链上折价套利》，测算见 [chain-arb.md](chain-arb.md) |
@@ -1450,3 +1451,9 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 
 工作台 `7745181` 无对应页面。沿用平台拦截统计页、状态组件和表格，不复制工作台样式。研究室 `#/xyz-lab` 独立懒加载，用 `useLiveResource` 只订阅一份小型摘要。React 直接显示带单位的七标的统计表、一份最新进度和最多八次可展开的历史，无新增图表包和逐帧刷新。最新采集、研究进度与回放时段分开标时，延迟或重连时保留可核实的旧值，未知项不补零。手机优先显示状态和结论，详细表格在自身容器内滚动，提供键盘可操作的刷新与详情。不新增过滤器、浏览器持久化、导出或资金操作。用替身在 1280 和 390 宽验收导航、状态变化、CSP 和页宽。
 八组导航全部可见且桌面高度不超过 840 时，展开态侧栏菜单最小高度调整为 26px。全量 27 项导航在 1280×800 下保留两列，无需纵向滚动。历史按窗口键保持已展开状态，新记录到达不会折叠在读的记录。
+
+## 跨所资金费套利监控页（`#/funding-arb`，R2，回滚版本 v0.287.0）
+
+- **对照与定位**：工作台无同功能页面；挂载在侧栏「策略与风险」工作区 `资金费组合` 之后（`#/funding-arb` 与 `#/funding-arb/<crypto|equity>/<SYMBOL>`，两列同排零增高，`shell.modules.fundingArb` 为真时显示）。组件（`web/src/FundingArbPage.tsx`、`web/src/FundingArbAlertsPanel.tsx`、`web/src/funding-arb-form.ts`）与专属样式（`web/src/funding-arb.css`）全量懒加载，不改动首屏 `styles.css`，零内联 `style=`、零 `<script>`、复用已有 `Scale` 图标，满足 600 KB 首屏预算与严格 CSP。
+- **页面区块**：页头（12 所在线健康胶囊与展开状态面板、折叠式飞书 Card 2.0 告警配置面板、单飞 10s 冷却「立即刷新」）、4 格核心 KPI、自选套利对（上限 50 组，含实时净年化、历史稳定度、实盘开/平盘口价差、同币种更优腿推荐横幅、内联新增/编辑与二次确认移除）、全市场机会榜（`每币最优`/`全部组合`、`24h`/`3d`/`7d`、`Taker`/`Maker`、Var `base`/`1k`/`100k`、历史/实时回本口径、分类/场所/稳定度/排序/搜索筛选、分页与合资格原生跨所套利一键跳转）；单币详情页提供双腿选择器与方向互换、3 线同步 `SvgPlot` 历史走势（>30 分钟断线 + 0% 基线）、按需真实已结算资金费率核验卡（Variational/Kraken 显式标注不支持）与 12 所横向对比矩阵。
+- **本地预览、验证与回滚**：离线零外网替身 `pnpm build:web; node scripts/dev-funding-arb.ts [--port 4745]`；无 DOM 纯函数单测 `web/test/funding-arb-form.test.mjs`，真实无头 Chrome `1280×800` 与 `390×844` 验收 `web/browser/funding-arb.test.mjs`。**回滚**：`sudo bash install.sh --version v0.287.0`（独立库 `funding-arb.sqlite` 留存磁盘无害，无配置/主库/systemd 变更）。

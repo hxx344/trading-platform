@@ -1,0 +1,1106 @@
+// 跨所资金费套利监控（fundingArb）独立持久化存储（funding-arb.sqlite，docs/funding-arb.md 第 5 节）。
+// 1) 按单腿 (asset_key, venue, bucket_at) 落盘 15 分钟桶并保留 8 天，内存仅维护最近 7 天 Float64Array 紧凑索引；
+// 2) 严格遵循 L214 重启单调续录：记录 bootMaxBucketAt、键集分页异步恢复、INSERT OR IGNORE 不覆写旧桶；
+// 3) 建库或读写异常自动降级为只读内存模式，清空半截恢复前缀，写操作抛出 storage_unavailable 而不崩溃进程。
+import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { ContractError } from '../contracts.ts';
+import {
+  FUNDING_ARB_MAX_WATCHLIST,
+  FUNDING_ARB_RETENTION_DAYS,
+  FUNDING_ARB_RETENTION_MS,
+  FUNDING_ARB_STEP_MINUTES,
+  FUNDING_ARB_WINDOW_RULES,
+  computePairStabilityFromArrays,
+  fundingArbBucketFloor,
+  invertPairStability,
+  isFundingArbVenueId,
+  parseAssetKey,
+  round6,
+  windowForHours,
+  type FundingArbHistoryMeta,
+  type FundingArbHistoryPoint,
+  type FundingArbHours,
+  type FundingArbPairStability,
+  type FundingArbVenueId,
+  type FundingArbWindow,
+  type WatchlistPairRecord,
+} from './types.ts';
+
+export const FUNDING_ARB_DB_FILE = 'funding-arb.sqlite';
+export const FUNDING_ARB_PRUNE_INTERVAL_MS = 60 * 60_000;
+const DEFAULT_HYDRATE_CHUNK_ROWS = 15_000;
+
+export interface LegBucketSample {
+  assetKey: string;
+  venue: FundingArbVenueId;
+  annRate: number;
+  rate: number | null;
+  intervalH: number | null;
+  spreadBps: number | null;
+  spread1kBps: number | null;
+  spread100kBps: number | null;
+  takerFeeBps: number | null;
+}
+
+export interface SaveWatchlistPairInput {
+  id?: string;
+  assetKey: string;
+  longVenue: FundingArbVenueId;
+  shortVenue: FundingArbVenueId;
+  note?: string;
+  alertEnabled?: boolean;
+  minGapAnnPct?: number | null;
+  openSpreadTargetBps?: number | null;
+  closeSpreadTargetBps?: number | null;
+}
+
+export interface StoredAlertConfigRow {
+  revision: number;
+  configJson: string | null;
+  updatedAt: number;
+}
+
+export interface StoredAlertRuleState {
+  ruleKey: string;
+  armed: boolean;
+  lastTriggeredAt: number | null;
+  lastValue: number | null;
+  meta: string | null;
+  updatedAt: number;
+}
+
+export interface StoredAlertHistoryRow {
+  id: number;
+  at: number;
+  kind: string;
+  assetKey: string;
+  symbol: string;
+  longVenue: string;
+  shortVenue: string;
+  severity: 'critical' | 'warning' | 'opportunity' | 'info';
+  message: string;
+  delivered: 'sent' | 'no_robot' | 'failed';
+}
+
+export interface FundingArbStoreOptions {
+  dir?: string;
+  now?: () => number;
+  log?: (line: string) => void;
+  asyncHydrate?: boolean;
+  hydrateChunkRows?: number;
+}
+
+const SCHEMA_SQL = `
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=NORMAL;
+PRAGMA busy_timeout=2000;
+PRAGMA cache_size=-2048;
+PRAGMA journal_size_limit=8388608;
+PRAGMA temp_store=FILE;
+
+CREATE TABLE IF NOT EXISTS leg_funding_samples (
+  asset_key TEXT NOT NULL,
+  venue TEXT NOT NULL,
+  bucket_at INTEGER NOT NULL,
+  ann_rate REAL NOT NULL,
+  rate REAL,
+  interval_h REAL,
+  spread_bps REAL,
+  spread_1k_bps REAL,
+  spread_100k_bps REAL,
+  taker_fee_bps REAL,
+  PRIMARY KEY (asset_key, venue, bucket_at)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_leg_funding_bucket ON leg_funding_samples(bucket_at);
+
+CREATE TABLE IF NOT EXISTS watchlist_pairs (
+  id TEXT PRIMARY KEY,
+  asset_key TEXT NOT NULL,
+  symbol TEXT NOT NULL,
+  category TEXT NOT NULL,
+  long_venue TEXT NOT NULL,
+  short_venue TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  alert_enabled INTEGER NOT NULL DEFAULT 1,
+  min_gap_ann_pct REAL,
+  open_spread_target_bps REAL,
+  close_spread_target_bps REAL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE (asset_key, long_venue, short_venue)
+);
+
+CREATE TABLE IF NOT EXISTS alert_config (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  revision INTEGER NOT NULL DEFAULT 0,
+  config_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS alert_state (
+  rule_key TEXT PRIMARY KEY,
+  armed INTEGER NOT NULL DEFAULT 1,
+  last_triggered_at INTEGER,
+  last_value REAL,
+  meta TEXT,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS alert_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  asset_key TEXT NOT NULL,
+  symbol TEXT NOT NULL,
+  long_venue TEXT NOT NULL,
+  short_venue TEXT NOT NULL,
+  severity TEXT NOT NULL,
+  message TEXT NOT NULL,
+  delivered TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_funding_arb_alert_history_at ON alert_history(at DESC, id DESC);
+`;
+
+const optFinite = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+
+/** 紧凑单腿时间序列（每点 2 个 Float64：[bucketAt, annRate]），消除大堆对象 GC 开销。 */
+class CompactLegSeries {
+  data: Float64Array;
+  length = 0;
+
+  constructor(initialCap = 32) {
+    this.data = new Float64Array(initialCap * 2);
+  }
+
+  push(bucketAt: number, annRate: number): void {
+    const needed = (this.length + 1) * 2;
+    if (needed > this.data.length) {
+      const nextCap = Math.max(this.length * 2, 32);
+      const next = new Float64Array(nextCap * 2);
+      next.set(this.data);
+      this.data = next;
+    }
+    const off = this.length * 2;
+    this.data[off] = bucketAt;
+    this.data[off + 1] = annRate;
+    this.length++;
+  }
+
+  at(index: number): number {
+    return this.data[index * 2]!;
+  }
+
+  rate(index: number): number {
+    return this.data[index * 2 + 1]!;
+  }
+
+  lastAt(): number {
+    return this.length > 0 ? this.data[(this.length - 1) * 2]! : -Infinity;
+  }
+
+  lowerBound(targetAt: number): number {
+    let lo = 0;
+    let hi = this.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.data[mid * 2]! < targetAt) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  upperBound(targetAt: number): number {
+    let lo = 0;
+    let hi = this.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.data[mid * 2]! <= targetAt) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  dropPrefix(drop: number): void {
+    if (drop <= 0) return;
+    if (drop >= this.length) {
+      this.length = 0;
+      return;
+    }
+    this.data.copyWithin(0, drop * 2, this.length * 2);
+    this.length -= drop;
+  }
+}
+
+export interface FundingArbStore {
+  isAvailable(): boolean;
+  storageError(): string | null;
+  meta(): FundingArbHistoryMeta;
+  recordBuckets(samples: readonly LegBucketSample[], at: number): number;
+  pairStability(
+    assetKey: string,
+    longVenue: FundingArbVenueId,
+    shortVenue: FundingArbVenueId,
+    window: FundingArbWindow,
+    currentNow: number,
+  ): FundingArbPairStability | null;
+  pairHistory(
+    assetKey: string,
+    longVenue: FundingArbVenueId,
+    shortVenue: FundingArbVenueId,
+    hours: FundingArbHours,
+    currentNow: number,
+  ): { points: FundingArbHistoryPoint[]; stability: FundingArbPairStability | null };
+  listWatchlist(): WatchlistPairRecord[];
+  saveWatchlist(input: SaveWatchlistPairInput, now: number): WatchlistPairRecord;
+  deleteWatchlist(id: string): boolean;
+  getAlertConfigRow(): StoredAlertConfigRow;
+  saveAlertConfigRow(configJson: string, expectedRevision: number, now: number): StoredAlertConfigRow;
+  getAlertStates(): Map<string, StoredAlertRuleState>;
+  upsertAlertState(state: StoredAlertRuleState): void;
+  appendAlertHistory(entry: Omit<StoredAlertHistoryRow, 'id'>, keepLimit: number): StoredAlertHistoryRow | null;
+  listAlertHistory(limit: number): StoredAlertHistoryRow[];
+  close(): void;
+}
+
+function rowToWatchlist(row: Record<string, unknown>): WatchlistPairRecord | null {
+  const assetKey = typeof row.asset_key === 'string' ? row.asset_key : '';
+  const parsed = parseAssetKey(assetKey);
+  if (!parsed || !isFundingArbVenueId(row.long_venue) || !isFundingArbVenueId(row.short_venue)) return null;
+  return {
+    id: String(row.id),
+    assetKey: parsed.assetKey,
+    symbol: parsed.symbol,
+    category: parsed.category,
+    longVenue: row.long_venue,
+    shortVenue: row.short_venue,
+    note: typeof row.note === 'string' ? row.note : '',
+    alertEnabled: Number(row.alert_enabled) !== 0,
+    minGapAnnPct: optFinite(row.min_gap_ann_pct),
+    openSpreadTargetBps: optFinite(row.open_spread_target_bps),
+    closeSpreadTargetBps: optFinite(row.close_spread_target_bps),
+    createdAt: Number(row.created_at) || 0,
+    updatedAt: Number(row.updated_at) || 0,
+  };
+}
+
+export function openFundingArbStore({
+  dir,
+  now = Date.now,
+  log = line => process.stderr.write(`${line}\n`),
+  asyncHydrate = false,
+  hydrateChunkRows,
+}: FundingArbStoreOptions = {}): FundingArbStore {
+  const dbPath = dir ? join(dir, FUNDING_ARB_DB_FILE) : null;
+  const chunkRows = Math.max(1, Math.floor(hydrateChunkRows ?? DEFAULT_HYDRATE_CHUNK_ROWS));
+
+  let db: DatabaseSync | null = null;
+  let insertSampleStmt: ReturnType<DatabaseSync['prepare']> | null = null;
+  let pruneSamplesStmt: ReturnType<DatabaseSync['prepare']> | null = null;
+  let hydrateFirstStmt: ReturnType<DatabaseSync['prepare']> | null = null;
+  let hydrateNextStmt: ReturnType<DatabaseSync['prepare']> | null = null;
+  let persisted = false;
+  let openFailed = false;
+  let dbError: string | null = null;
+  let closed = false;
+
+  // L214 键集分页异步恢复状态
+  let hydrating = false;
+  let hydrateCutoff = 0;
+  let hydrateCursor: [string, string, number] | null = null;
+  let hydrateLastAsset = '';
+  let hydrateLastVenue = '';
+  let hydrateLastSeries: CompactLegSeries | null = null;
+  let hydrateTimer: ReturnType<typeof setTimeout> | undefined;
+
+  // 内存 7 天单腿索引：assetKey -> venue -> CompactLegSeries
+  const legsByAsset = new Map<string, Map<FundingArbVenueId, CompactLegSeries>>();
+  const bucketCounts = new Map<number, number>();
+  let legSeriesCount = 0;
+
+  let bootMaxBucketAt: number | null = null;
+  let runMaxBucketAt: number | null = null;
+  let oldestBucketAt: number | null = null;
+  let latestBucketAt: number | null = null;
+  let lastPruneAt = 0;
+  let cacheVersion = 0;
+
+  // 窗口级规范对稳定性缓存（key = assetKey\0venueA\0venueB，满足 venueA < venueB）
+  const stabilityCache = new Map<
+    FundingArbWindow,
+    { version: number; refBucketAt: number; pairs: Map<string, FundingArbPairStability | null> }
+  >();
+
+  // 内存缓存（在无 dir 或 DB 不可用时保证只读安全）
+  let watchlistCache: WatchlistPairRecord[] = [];
+  let alertConfigCache: StoredAlertConfigRow = { revision: 0, configJson: null, updatedAt: 0 };
+  let alertStatesCache = new Map<string, StoredAlertRuleState>();
+  let alertHistoryCache: StoredAlertHistoryRow[] = [];
+
+  function recomputeBounds(): void {
+    let min: number | null = null;
+    let max: number | null = null;
+    for (const bucket of bucketCounts.keys()) {
+      if (min === null || bucket < min) min = bucket;
+      if (max === null || bucket > max) max = bucket;
+    }
+    oldestBucketAt = min;
+    latestBucketAt = max;
+  }
+
+  function getOrCreateSeries(assetKey: string, venue: FundingArbVenueId): CompactLegSeries {
+    let byVenue = legsByAsset.get(assetKey);
+    if (!byVenue) {
+      byVenue = new Map();
+      legsByAsset.set(assetKey, byVenue);
+    }
+    let series = byVenue.get(venue);
+    if (!series) {
+      series = new CompactLegSeries();
+      byVenue.set(venue, series);
+      legSeriesCount++;
+    }
+    return series;
+  }
+
+  function pruneMemory(cutoff: number): boolean {
+    let changed = false;
+    for (const [assetKey, byVenue] of legsByAsset) {
+      for (const [venue, series] of byVenue) {
+        let drop = 0;
+        while (drop < series.length && series.at(drop) < cutoff) drop++;
+        if (drop === 0) continue;
+        changed = true;
+        for (let i = 0; i < drop; i++) {
+          const b = series.at(i);
+          const left = (bucketCounts.get(b) ?? 1) - 1;
+          if (left <= 0) bucketCounts.delete(b);
+          else bucketCounts.set(b, left);
+        }
+        series.dropPrefix(drop);
+        if (series.length === 0) {
+          byVenue.delete(venue);
+          legSeriesCount = Math.max(0, legSeriesCount - 1);
+        }
+      }
+      if (byVenue.size === 0) legsByAsset.delete(assetKey);
+    }
+    if (changed) recomputeBounds();
+    return changed;
+  }
+
+  function stopHydrate(): void {
+    if (hydrateTimer !== undefined) {
+      clearTimeout(hydrateTimer);
+      hydrateTimer = undefined;
+    }
+    hydrating = false;
+    hydrateCursor = null;
+    hydrateLastAsset = '';
+    hydrateLastVenue = '';
+    hydrateLastSeries = null;
+  }
+
+  function dropDb(reason: string, error?: unknown): void {
+    const droppedMidHydrate = hydrating;
+    stopHydrate();
+    if (droppedMidHydrate) {
+      // L214：异步恢复中途失败清空半截索引，防止后续统计与新桶建立在截断序列上。
+      legsByAsset.clear();
+      bucketCounts.clear();
+      legSeriesCount = 0;
+    }
+    if (db) {
+      try { db.close(); } catch { /* ignore */ }
+      db = null;
+    }
+    insertSampleStmt = null;
+    pruneSamplesStmt = null;
+    hydrateFirstStmt = null;
+    hydrateNextStmt = null;
+    persisted = false;
+    openFailed = true;
+    dbError = reason;
+    recomputeBounds();
+    cacheVersion++;
+    stabilityCache.clear();
+    log(`跨所资金费套利库降级为只读内存模式：${error instanceof Error ? error.message : reason}`);
+  }
+
+  function hydrateOneChunk(): boolean {
+    if (!hydrating || closed || !db || !hydrateFirstStmt || !hydrateNextStmt) {
+      hydrating = false;
+      return false;
+    }
+    try {
+      const iter = hydrateCursor
+        ? hydrateNextStmt.iterate(hydrateCursor[0], hydrateCursor[1], hydrateCursor[2], hydrateCutoff, chunkRows)
+        : hydrateFirstStmt.iterate(hydrateCutoff, chunkRows);
+      let count = 0;
+      for (const raw of iter) {
+        const row = raw as { asset_key: string; venue: string; bucket_at: number; ann_rate: number };
+        count++;
+        hydrateCursor = [row.asset_key, row.venue, row.bucket_at];
+        if (!Number.isFinite(row.bucket_at) || !Number.isFinite(row.ann_rate) || !isFundingArbVenueId(row.venue)) {
+          continue;
+        }
+        if (row.asset_key !== hydrateLastAsset || row.venue !== hydrateLastVenue || !hydrateLastSeries) {
+          hydrateLastAsset = row.asset_key;
+          hydrateLastVenue = row.venue;
+          hydrateLastSeries = getOrCreateSeries(row.asset_key, row.venue);
+        }
+        if (row.bucket_at <= hydrateLastSeries.lastAt()) continue;
+        hydrateLastSeries.push(row.bucket_at, row.ann_rate);
+        bucketCounts.set(row.bucket_at, (bucketCounts.get(row.bucket_at) ?? 0) + 1);
+        if (oldestBucketAt === null || row.bucket_at < oldestBucketAt) oldestBucketAt = row.bucket_at;
+        if (latestBucketAt === null || row.bucket_at > latestBucketAt) latestBucketAt = row.bucket_at;
+      }
+      if (count < chunkRows) {
+        hydrating = false;
+        hydrateCursor = null;
+        hydrateLastAsset = '';
+        hydrateLastVenue = '';
+        hydrateLastSeries = null;
+        recomputeBounds();
+        cacheVersion++;
+        stabilityCache.clear();
+        return false;
+      }
+      return true;
+    } catch (error) {
+      dropDb('跨所资金费历史恢复失败，已降级为内存模式', error);
+      return false;
+    }
+  }
+
+  function finishHydrateSync(): void {
+    if (hydrateTimer !== undefined) {
+      clearTimeout(hydrateTimer);
+      hydrateTimer = undefined;
+    }
+    while (hydrating && !closed) {
+      if (!hydrateOneChunk()) break;
+    }
+  }
+
+  function scheduleHydrate(): void {
+    if (closed || !hydrating || hydrateTimer !== undefined) return;
+    hydrateTimer = setTimeout(() => {
+      hydrateTimer = undefined;
+      if (closed || !hydrating) return;
+      const hasMore = hydrateOneChunk();
+      if (hasMore && !closed) scheduleHydrate();
+    }, 0);
+    hydrateTimer.unref?.();
+  }
+
+  function loadMetadataFromDb(opened: DatabaseSync): void {
+    const wlRows = opened.prepare(
+      'SELECT * FROM watchlist_pairs ORDER BY created_at ASC, id ASC',
+    ).all() as Record<string, unknown>[];
+    watchlistCache = wlRows.map(rowToWatchlist).filter((r): r is WatchlistPairRecord => r !== null);
+
+    const cfgRow = opened.prepare('SELECT revision, config_json, updated_at FROM alert_config WHERE id = 1').get() as
+      | { revision: number; config_json: string; updated_at: number }
+      | undefined;
+    alertConfigCache = cfgRow
+      ? { revision: Number(cfgRow.revision) || 0, configJson: cfgRow.config_json, updatedAt: Number(cfgRow.updated_at) || 0 }
+      : { revision: 0, configJson: null, updatedAt: 0 };
+
+    const stRows = opened.prepare('SELECT rule_key, armed, last_triggered_at, last_value, meta, updated_at FROM alert_state').all() as {
+      rule_key: string;
+      armed: number;
+      last_triggered_at: number | null;
+      last_value: number | null;
+      meta: string | null;
+      updated_at: number;
+    }[];
+    alertStatesCache = new Map();
+    for (const r of stRows) {
+      alertStatesCache.set(r.rule_key, {
+        ruleKey: r.rule_key,
+        armed: Number(r.armed) !== 0,
+        lastTriggeredAt: optFinite(r.last_triggered_at),
+        lastValue: optFinite(r.last_value),
+        meta: typeof r.meta === 'string' ? r.meta : null,
+        updatedAt: Number(r.updated_at) || 0,
+      });
+    }
+
+    const histRows = opened.prepare(
+      'SELECT id, at, kind, asset_key, symbol, long_venue, short_venue, severity, message, delivered FROM alert_history ORDER BY at DESC, id DESC LIMIT 100',
+    ).all() as {
+      id: number;
+      at: number;
+      kind: string;
+      asset_key: string;
+      symbol: string;
+      long_venue: string;
+      short_venue: string;
+      severity: StoredAlertHistoryRow['severity'];
+      message: string;
+      delivered: StoredAlertHistoryRow['delivered'];
+    }[];
+    alertHistoryCache = histRows.map(r => ({
+      id: Number(r.id),
+      at: Number(r.at),
+      kind: r.kind,
+      assetKey: r.asset_key,
+      symbol: r.symbol,
+      longVenue: r.long_venue,
+      shortVenue: r.short_venue,
+      severity: r.severity,
+      message: r.message,
+      delivered: r.delivered,
+    }));
+  }
+
+  function ensureDb(loadExisting: boolean): boolean {
+    if (closed || !dbPath || openFailed) return false;
+    if (db) return true;
+    let opened: DatabaseSync | null = null;
+    try {
+      opened = new DatabaseSync(dbPath);
+      opened.exec(SCHEMA_SQL);
+      const maxRow = opened.prepare('SELECT MAX(bucket_at) AS max_bucket FROM leg_funding_samples').get() as
+        | { max_bucket: number | null }
+        | undefined;
+      const existingMax = optFinite(maxRow?.max_bucket);
+      if (existingMax !== null) {
+        bootMaxBucketAt = bootMaxBucketAt === null ? existingMax : Math.max(bootMaxBucketAt, existingMax);
+      }
+
+      insertSampleStmt = opened.prepare(`
+        INSERT OR IGNORE INTO leg_funding_samples (
+          asset_key, venue, bucket_at, ann_rate, rate, interval_h,
+          spread_bps, spread_1k_bps, spread_100k_bps, taker_fee_bps
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      pruneSamplesStmt = opened.prepare('DELETE FROM leg_funding_samples WHERE bucket_at < ?');
+      hydrateFirstStmt = opened.prepare(`
+        SELECT asset_key, venue, bucket_at, ann_rate
+        FROM leg_funding_samples
+        WHERE +bucket_at >= ?
+        ORDER BY asset_key ASC, venue ASC, bucket_at ASC
+        LIMIT ?
+      `);
+      hydrateNextStmt = opened.prepare(`
+        SELECT asset_key, venue, bucket_at, ann_rate
+        FROM leg_funding_samples
+        WHERE (asset_key, venue, bucket_at) > (?, ?, ?) AND +bucket_at >= ?
+        ORDER BY asset_key ASC, venue ASC, bucket_at ASC
+        LIMIT ?
+      `);
+
+      loadMetadataFromDb(opened);
+
+      db = opened;
+      persisted = true;
+      dbError = null;
+      cacheVersion++;
+      stabilityCache.clear();
+
+      if (loadExisting && existingMax !== null) {
+        const cutoff = fundingArbBucketFloor(Math.max(now(), existingMax)) - FUNDING_ARB_WINDOW_RULES['7d'].ms;
+        const minRow = opened.prepare('SELECT MIN(bucket_at) AS min_bucket FROM leg_funding_samples WHERE bucket_at >= ?').get(cutoff) as
+          | { min_bucket: number | null }
+          | undefined;
+        const existingMin = optFinite(minRow?.min_bucket);
+        if (existingMin !== null) {
+          oldestBucketAt = existingMin;
+          latestBucketAt = existingMax;
+          hydrateCutoff = cutoff;
+          hydrateCursor = null;
+          hydrateLastAsset = '';
+          hydrateLastVenue = '';
+          hydrateLastSeries = null;
+          hydrating = true;
+          if (asyncHydrate) scheduleHydrate();
+          else finishHydrateSync();
+        }
+      }
+      return db !== null;
+    } catch (error) {
+      if (opened && db !== opened) {
+        try { opened.close(); } catch { /* ignore */ }
+      }
+      dropDb('跨所资金费套利数据库不可用，已降级为只读内存模式', error);
+      return false;
+    }
+  }
+
+  // 若磁盘已存在库则启动即打开恢复（L214）；若目录存在但库尚不存在，延迟到首条写入再创建。
+  if (dbPath && existsSync(dbPath)) {
+    ensureDb(true);
+  }
+
+  function requireWritableDb(): DatabaseSync {
+    if (closed) throw new ContractError(503, 'storage_unavailable', '存储已关闭');
+    if (dbPath && !db && !openFailed) ensureDb(false);
+    if (!db) {
+      throw new ContractError(503, 'storage_unavailable', dbError ?? '跨所资金费套利持久化存储不可用');
+    }
+    return db;
+  }
+
+  function intersectTwoSeries(
+    sA: CompactLegSeries,
+    sB: CompactLegSeries,
+    cutoff: number,
+    refBucketAt: number,
+  ): { ats: number[]; annA: number[]; annB: number[] } {
+    let i = sA.lowerBound(cutoff);
+    const endA = sA.upperBound(refBucketAt);
+    let j = sB.lowerBound(cutoff);
+    const endB = sB.upperBound(refBucketAt);
+    const ats: number[] = [];
+    const annA: number[] = [];
+    const annB: number[] = [];
+    while (i < endA && j < endB) {
+      const tA = sA.at(i);
+      const tB = sB.at(j);
+      if (tA === tB) {
+        ats.push(tA);
+        annA.push(sA.rate(i));
+        annB.push(sB.rate(j));
+        i++;
+        j++;
+      } else if (tA < tB) {
+        i++;
+      } else {
+        j++;
+      }
+    }
+    return { ats, annA, annB };
+  }
+
+  function computePairStabilityCached(
+    assetKey: string,
+    longVenue: FundingArbVenueId,
+    shortVenue: FundingArbVenueId,
+    window: FundingArbWindow,
+    currentNow: number,
+  ): FundingArbPairStability | null {
+    if (longVenue === shortVenue) return null;
+    if (hydrating) finishHydrateSync();
+    const byVenue = legsByAsset.get(assetKey);
+    if (!byVenue) return null;
+    const sLong = byVenue.get(longVenue);
+    const sShort = byVenue.get(shortVenue);
+    if (!sLong || !sShort || sLong.length === 0 || sShort.length === 0) return null;
+
+    const refBucketAt = fundingArbBucketFloor(currentNow);
+    const rule = FUNDING_ARB_WINDOW_RULES[window];
+    const cutoff = refBucketAt - rule.ms;
+    if (sLong.lastAt() < cutoff || sShort.lastAt() < cutoff) return null;
+
+    let winCache = stabilityCache.get(window);
+    if (!winCache || winCache.version !== cacheVersion || winCache.refBucketAt !== refBucketAt) {
+      winCache = { version: cacheVersion, refBucketAt, pairs: new Map() };
+      stabilityCache.set(window, winCache);
+    }
+
+    const inverted = longVenue > shortVenue;
+    const canonLong = inverted ? shortVenue : longVenue;
+    const canonShort = inverted ? longVenue : shortVenue;
+    const cacheKey = `${assetKey}\0${canonLong}\0${canonShort}`;
+
+    let canonicalStats = winCache.pairs.get(cacheKey);
+    if (canonicalStats === undefined) {
+      const sA = inverted ? sShort : sLong;
+      const sB = inverted ? sLong : sShort;
+      const { ats, annA, annB } = intersectTwoSeries(sA, sB, cutoff, refBucketAt);
+      canonicalStats = ats.length > 0
+        ? computePairStabilityFromArrays(ats, annA, annB, ats.length, window, null)
+        : null;
+      winCache.pairs.set(cacheKey, canonicalStats);
+    }
+
+    if (!canonicalStats) return null;
+    return inverted ? invertPairStability(canonicalStats, null) : canonicalStats;
+  }
+
+  return {
+    isAvailable: () => !closed && (dbPath === null ? true : !openFailed),
+    storageError: () => dbError,
+
+    meta(): FundingArbHistoryMeta {
+      return {
+        persisted,
+        hydrating,
+        stepMinutes: FUNDING_ARB_STEP_MINUTES,
+        retentionDays: FUNDING_ARB_RETENTION_DAYS,
+        oldestBucketAt,
+        latestBucketAt,
+        legSeriesCount,
+        error: dbError,
+      };
+    },
+
+    recordBuckets(samples: readonly LegBucketSample[], at: number): number {
+      if (closed || !Number.isFinite(at) || at <= 0 || samples.length === 0) return 0;
+      const bucketAt = fundingArbBucketFloor(at);
+      // L214 严格单调守卫：绝不覆写启动前已落盘的最大桶，也不向过去倒灌。
+      if (bootMaxBucketAt !== null && bucketAt <= bootMaxBucketAt) return 0;
+      if (runMaxBucketAt !== null && bucketAt < runMaxBucketAt) return 0;
+      if (hydrating) finishHydrateSync();
+
+      const seen = new Set<string>();
+      const pending: LegBucketSample[] = [];
+      for (const s of samples) {
+        if (!s.assetKey || !isFundingArbVenueId(s.venue) || !Number.isFinite(s.annRate)) continue;
+        const k = `${s.assetKey}\0${s.venue}`;
+        if (seen.has(k)) continue;
+        seen.add(k);
+        const existing = legsByAsset.get(s.assetKey)?.get(s.venue);
+        if (existing && bucketAt <= existing.lastAt()) continue;
+        pending.push({ ...s, annRate: round6(s.annRate) });
+      }
+      if (pending.length === 0) return 0;
+
+      if (dbPath && !db && !openFailed) ensureDb(false);
+      if (db && insertSampleStmt) {
+        try {
+          db.exec('BEGIN IMMEDIATE');
+          try {
+            for (const s of pending) {
+              insertSampleStmt.run(
+                s.assetKey,
+                s.venue,
+                bucketAt,
+                s.annRate,
+                s.rate,
+                s.intervalH,
+                s.spreadBps,
+                s.spread1kBps,
+                s.spread100kBps,
+                s.takerFeeBps,
+              );
+            }
+            db.exec('COMMIT');
+          } catch (err) {
+            try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+            throw err;
+          }
+        } catch (error) {
+          dropDb('跨所资金费历史写入失败，已降级为内存模式', error);
+        }
+      }
+
+      for (const s of pending) {
+        const series = getOrCreateSeries(s.assetKey, s.venue);
+        if (bucketAt <= series.lastAt()) continue;
+        series.push(bucketAt, s.annRate);
+        bucketCounts.set(bucketAt, (bucketCounts.get(bucketAt) ?? 0) + 1);
+        if (oldestBucketAt === null || bucketAt < oldestBucketAt) oldestBucketAt = bucketAt;
+        if (latestBucketAt === null || bucketAt > latestBucketAt) latestBucketAt = bucketAt;
+      }
+
+      runMaxBucketAt = runMaxBucketAt === null ? bucketAt : Math.max(runMaxBucketAt, bucketAt);
+      cacheVersion++;
+      stabilityCache.clear();
+
+      // 每小时执行一次 8 天保留清理与 PASSIVE WAL 检查点
+      const curNow = now();
+      if (curNow - lastPruneAt >= FUNDING_ARB_PRUNE_INTERVAL_MS) {
+        lastPruneAt = curNow;
+        const memCutoff = bucketAt - FUNDING_ARB_WINDOW_RULES['7d'].ms;
+        pruneMemory(memCutoff);
+        if (db && pruneSamplesStmt) {
+          try {
+            pruneSamplesStmt.run(bucketAt - FUNDING_ARB_RETENTION_MS);
+            db.exec('PRAGMA wal_checkpoint(PASSIVE)');
+          } catch (error) {
+            dropDb('跨所资金费历史清理失败，已降级为内存模式', error);
+          }
+        }
+      }
+
+      return pending.length;
+    },
+
+    pairStability: computePairStabilityCached,
+
+    pairHistory(
+      assetKey: string,
+      longVenue: FundingArbVenueId,
+      shortVenue: FundingArbVenueId,
+      hours: FundingArbHours,
+      currentNow: number,
+    ): { points: FundingArbHistoryPoint[]; stability: FundingArbPairStability | null } {
+      if (longVenue === shortVenue) return { points: [], stability: null };
+      if (hydrating) finishHydrateSync();
+      const byVenue = legsByAsset.get(assetKey);
+      if (!byVenue) return { points: [], stability: null };
+      const sLong = byVenue.get(longVenue);
+      const sShort = byVenue.get(shortVenue);
+      if (!sLong || !sShort || sLong.length === 0 || sShort.length === 0) return { points: [], stability: null };
+
+      const window = windowForHours(hours);
+      const refBucketAt = fundingArbBucketFloor(currentNow);
+      const cutoff = refBucketAt - hours * 3_600_000;
+      const { ats, annA, annB } = intersectTwoSeries(sLong, sShort, cutoff, refBucketAt);
+      if (ats.length === 0) return { points: [], stability: null };
+
+      const points: FundingArbHistoryPoint[] = new Array(ats.length);
+      for (let i = 0; i < ats.length; i++) {
+        points[i] = {
+          at: ats[i]!,
+          longAnn: annA[i]!,
+          shortAnn: annB[i]!,
+          diffAnn: round6(annB[i]! - annA[i]!),
+        };
+      }
+      const stability = computePairStabilityFromArrays(ats, annA, annB, ats.length, window, null);
+      return { points, stability };
+    },
+
+    listWatchlist(): WatchlistPairRecord[] {
+      return watchlistCache.map(r => ({ ...r }));
+    },
+
+    saveWatchlist(input: SaveWatchlistPairInput, ts: number): WatchlistPairRecord {
+      const parsed = parseAssetKey(input.assetKey);
+      if (!parsed) throw new ContractError(400, 'invalid_input', '无效的标的键 assetKey');
+      if (input.longVenue === input.shortVenue) {
+        throw new ContractError(400, 'invalid_input', '做多场所与做空场所不能相同');
+      }
+
+      const existingById = input.id ? watchlistCache.find(r => r.id === input.id) : undefined;
+      if (input.id && !existingById) {
+        throw new ContractError(404, 'not_found', '待修改的自选对不存在');
+      }
+
+      const conflict = watchlistCache.find(
+        r => r.assetKey === parsed.assetKey
+          && r.longVenue === input.longVenue
+          && r.shortVenue === input.shortVenue
+          && r.id !== existingById?.id,
+      );
+      if (conflict) {
+        throw new ContractError(409, 'duplicate_pair', '该标的与多空场所组合已在自选列表中');
+      }
+      if (!existingById && watchlistCache.length >= FUNDING_ARB_MAX_WATCHLIST) {
+        throw new ContractError(400, 'watchlist_limit', `自选对最多支持 ${FUNDING_ARB_MAX_WATCHLIST} 条`);
+      }
+
+      const record: WatchlistPairRecord = {
+        id: existingById?.id ?? randomUUID(),
+        assetKey: parsed.assetKey,
+        symbol: parsed.symbol,
+        category: parsed.category,
+        longVenue: input.longVenue,
+        shortVenue: input.shortVenue,
+        note: (input.note ?? existingById?.note ?? '').trim(),
+        alertEnabled: input.alertEnabled ?? existingById?.alertEnabled ?? true,
+        minGapAnnPct: input.minGapAnnPct !== undefined ? input.minGapAnnPct : (existingById?.minGapAnnPct ?? null),
+        openSpreadTargetBps: input.openSpreadTargetBps !== undefined
+          ? input.openSpreadTargetBps
+          : (existingById?.openSpreadTargetBps ?? null),
+        closeSpreadTargetBps: input.closeSpreadTargetBps !== undefined
+          ? input.closeSpreadTargetBps
+          : (existingById?.closeSpreadTargetBps ?? null),
+        createdAt: existingById?.createdAt ?? ts,
+        updatedAt: ts,
+      };
+
+      if (dbPath) {
+        const opened = requireWritableDb();
+        try {
+          if (existingById) {
+            opened.prepare(`
+              UPDATE watchlist_pairs
+              SET asset_key = ?, symbol = ?, category = ?, long_venue = ?, short_venue = ?,
+                  note = ?, alert_enabled = ?, min_gap_ann_pct = ?, open_spread_target_bps = ?,
+                  close_spread_target_bps = ?, updated_at = ?
+              WHERE id = ?
+            `).run(
+              record.assetKey,
+              record.symbol,
+              record.category,
+              record.longVenue,
+              record.shortVenue,
+              record.note,
+              record.alertEnabled ? 1 : 0,
+              record.minGapAnnPct,
+              record.openSpreadTargetBps,
+              record.closeSpreadTargetBps,
+              record.updatedAt,
+              record.id,
+            );
+          } else {
+            opened.prepare(`
+              INSERT INTO watchlist_pairs (
+                id, asset_key, symbol, category, long_venue, short_venue,
+                note, alert_enabled, min_gap_ann_pct, open_spread_target_bps,
+                close_spread_target_bps, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `).run(
+              record.id,
+              record.assetKey,
+              record.symbol,
+              record.category,
+              record.longVenue,
+              record.shortVenue,
+              record.note,
+              record.alertEnabled ? 1 : 0,
+              record.minGapAnnPct,
+              record.openSpreadTargetBps,
+              record.closeSpreadTargetBps,
+              record.createdAt,
+              record.updatedAt,
+            );
+          }
+        } catch (error) {
+          dropDb('自选对写入失败，已降级为只读内存模式', error);
+          throw new ContractError(503, 'storage_unavailable', '自选对写入失败，已降级为只读内存模式');
+        }
+      }
+
+      if (existingById) {
+        watchlistCache = watchlistCache.map(r => (r.id === record.id ? record : r));
+      } else {
+        watchlistCache = [...watchlistCache, record];
+      }
+      return { ...record };
+    },
+
+    deleteWatchlist(id: string): boolean {
+      const idx = watchlistCache.findIndex(r => r.id === id);
+      if (idx < 0) return false;
+      if (dbPath) {
+        const opened = requireWritableDb();
+        try {
+          opened.prepare('DELETE FROM watchlist_pairs WHERE id = ?').run(id);
+        } catch (error) {
+          dropDb('自选对删除失败，已降级为只读内存模式', error);
+          throw new ContractError(503, 'storage_unavailable', '自选对删除失败，已降级为只读内存模式');
+        }
+      }
+      watchlistCache = watchlistCache.filter(r => r.id !== id);
+      return true;
+    },
+
+    getAlertConfigRow(): StoredAlertConfigRow {
+      return { ...alertConfigCache };
+    },
+
+    saveAlertConfigRow(configJson: string, expectedRevision: number, ts: number): StoredAlertConfigRow {
+      if (expectedRevision !== alertConfigCache.revision) {
+        throw new ContractError(409, 'stale_revision', '告警配置已被其他窗口更新，请刷新后重试');
+      }
+      const nextRevision = alertConfigCache.revision + 1;
+      if (dbPath) {
+        const opened = requireWritableDb();
+        try {
+          if (alertConfigCache.revision === 0 && alertConfigCache.configJson === null) {
+            opened.prepare(
+              'INSERT INTO alert_config (id, revision, config_json, updated_at) VALUES (1, ?, ?, ?)',
+            ).run(nextRevision, configJson, ts);
+          } else {
+            const res = opened.prepare(
+              'UPDATE alert_config SET revision = ?, config_json = ?, updated_at = ? WHERE id = 1 AND revision = ?',
+            ).run(nextRevision, configJson, ts, expectedRevision);
+            if (Number(res.changes) === 0) {
+              throw new ContractError(409, 'stale_revision', '告警配置已被其他窗口更新，请刷新后重试');
+            }
+          }
+        } catch (error) {
+          if (error instanceof ContractError) throw error;
+          dropDb('告警配置写入失败，已降级为只读内存模式', error);
+          throw new ContractError(503, 'storage_unavailable', '告警配置写入失败，已降级为只读内存模式');
+        }
+      }
+      alertConfigCache = { revision: nextRevision, configJson, updatedAt: ts };
+      return { ...alertConfigCache };
+    },
+
+    getAlertStates(): Map<string, StoredAlertRuleState> {
+      const copy = new Map<string, StoredAlertRuleState>();
+      for (const [k, v] of alertStatesCache) copy.set(k, { ...v });
+      return copy;
+    },
+
+    upsertAlertState(state: StoredAlertRuleState): void {
+      if (dbPath && !db && !openFailed) ensureDb(false);
+      if (db) {
+        try {
+          db.prepare(`
+            INSERT INTO alert_state (rule_key, armed, last_triggered_at, last_value, meta, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(rule_key) DO UPDATE SET
+              armed = excluded.armed,
+              last_triggered_at = excluded.last_triggered_at,
+              last_value = excluded.last_value,
+              meta = excluded.meta,
+              updated_at = excluded.updated_at
+          `).run(
+            state.ruleKey,
+            state.armed ? 1 : 0,
+            state.lastTriggeredAt,
+            state.lastValue,
+            state.meta,
+            state.updatedAt,
+          );
+        } catch (error) {
+          dropDb('告警状态写入失败，已降级为内存模式', error);
+        }
+      }
+      alertStatesCache.set(state.ruleKey, { ...state });
+    },
+
+    appendAlertHistory(entry: Omit<StoredAlertHistoryRow, 'id'>, keepLimit: number): StoredAlertHistoryRow | null {
+      let id = (alertHistoryCache[0]?.id ?? 0) + 1;
+      if (dbPath && !db && !openFailed) ensureDb(false);
+      if (db) {
+        try {
+          const res = db.prepare(`
+            INSERT INTO alert_history (at, kind, asset_key, symbol, long_venue, short_venue, severity, message, delivered)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            entry.at,
+            entry.kind,
+            entry.assetKey,
+            entry.symbol,
+            entry.longVenue,
+            entry.shortVenue,
+            entry.severity,
+            entry.message,
+            entry.delivered,
+          );
+          id = Number(res.lastInsertRowid) || id;
+          db.prepare(`
+            DELETE FROM alert_history
+            WHERE id NOT IN (SELECT id FROM alert_history ORDER BY at DESC, id DESC LIMIT ?)
+          `).run(Math.max(1, keepLimit));
+        } catch (error) {
+          dropDb('告警历史写入失败，已降级为内存模式', error);
+        }
+      }
+      const row: StoredAlertHistoryRow = { id, ...entry };
+      alertHistoryCache = [row, ...alertHistoryCache].slice(0, Math.max(1, keepLimit));
+      return { ...row };
+    },
+
+    listAlertHistory(limit: number): StoredAlertHistoryRow[] {
+      return alertHistoryCache.slice(0, Math.max(1, limit)).map(r => ({ ...r }));
+    },
+
+    close(): void {
+      if (closed) return;
+      closed = true;
+      stopHydrate();
+      if (db) {
+        try { db.exec('PRAGMA wal_checkpoint(PASSIVE)'); } catch { /* ignore */ }
+        try { db.close(); } catch { /* ignore */ }
+        db = null;
+      }
+      insertSampleStmt = null;
+      pruneSamplesStmt = null;
+      hydrateFirstStmt = null;
+      hydrateNextStmt = null;
+    },
+  };
+}

@@ -100,7 +100,15 @@ export function prepareObserverModules({ config, dir, news, varScreener, marketC
       run: varUnit?.run, beginStop: varUnit?.beginStop,
     },
   } satisfies Record<string, ExecutorModule>;
-  const varDirectory = varUnit && { listingDetail: varUnit.listingDetail, nativeBases: varUnit.nativeBases };
+  const varDirectory = varUnit && {
+    listingDetail: varUnit.listingDetail,
+    nativeBases: varUnit.nativeBases,
+    allDetails: () => {
+      if (varBridge.ready()) return directory.allDetails();
+      const localDir = varBridge.local()?.directory();
+      return localDir ? { fetchedAt: localDir.fetchedAt, rows: localDir.rows } : null;
+    },
+  };
   const readNewsFlash = newsUnit ? async (): Promise<FlashView | null> => {
     try { return await newsUnit.flash(); } catch { return null; }
   } : undefined;

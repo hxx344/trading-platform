@@ -1,0 +1,402 @@
+// 跨所资金费套利监控（fundingArb）HTTP 路由（docs/funding-arb.md 第 7 节）。
+// 安全红线：全部 /api/funding-arb/* 路由仅限已登录网页会话（request.access === 'session'），
+// 不加入 src/read-token.ts READ_TOKEN_ROUTES，只读令牌一律返回 403 read_only。
+import { ContractError, exactKeys } from '../contracts.ts';
+import type { ModuleHttp, ModuleJsonReply, ModuleRequest } from '../module-routes.ts';
+import type { FundingArbAlertsView } from './alerts.ts';
+import type { FundingArbDetailOptions } from './feed.ts';
+import type { SaveWatchlistPairInput } from './store.ts';
+import {
+  DEFAULT_FUNDING_ARB_QUERY,
+  isFundingArbCategory,
+  isFundingArbExecMode,
+  isFundingArbHours,
+  isFundingArbPaybackBasis,
+  isFundingArbSortKey,
+  isFundingArbStabilityFilter,
+  isFundingArbVarTier,
+  isFundingArbVenueId,
+  isFundingArbViewMode,
+  isFundingArbWindow,
+  parseAssetKey,
+  round2,
+  type FundingArbDetailView,
+  type FundingArbHours,
+  type FundingArbRefreshResult,
+  type FundingArbStateQuery,
+  type FundingArbStateView,
+  type FundingArbVenueId,
+} from './types.ts';
+
+export interface FundingArbViews {
+  state(query?: Partial<FundingArbStateQuery>, options?: { touch?: boolean }): FundingArbStateView;
+  detail(assetKey: string, options?: FundingArbDetailOptions): Promise<FundingArbDetailView>;
+  refresh(signal?: AbortSignal): Promise<FundingArbRefreshResult>;
+  saveWatchlist(input: SaveWatchlistPairInput): FundingArbStateView;
+  deleteWatchlist(id: string): FundingArbStateView;
+  alertsView(): FundingArbAlertsView;
+  saveAlerts(body: unknown): FundingArbAlertsView;
+  testAlert(): Promise<{ ok: true; robot: string; sentAt: number }>;
+}
+
+const ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+function requireSession(request: ModuleRequest): void {
+  if (request.access !== 'session') {
+    throw new ContractError(403, 'read_only', '跨所资金费套利接口暂不对只读令牌开放，请通过已登录网页会话访问');
+  }
+}
+
+function sanitizeError(error: unknown, fallback: string): string {
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+  const clean = msg.replace(/[\r\n]+/g, ' ').trim();
+  return clean ? clean.slice(0, 160) : fallback;
+}
+
+function parseOptionalNumberParam(raw: string | null, min: number, max: number, label: string): number | null {
+  if (raw === null || raw.trim() === '') return null;
+  const n = Number(raw.trim());
+  if (!Number.isFinite(n) || n < min || n > max) {
+    throw new ContractError(400, 'invalid_input', `${label} 须在 ${min}–${max} 之间`);
+  }
+  return round2(n);
+}
+
+function parseStateQuery(params: URLSearchParams): FundingArbStateQuery {
+  const viewMode = params.get('viewMode') ?? DEFAULT_FUNDING_ARB_QUERY.viewMode;
+  if (!isFundingArbViewMode(viewMode)) {
+    throw new ContractError(400, 'invalid_input', 'viewMode 仅支持 bestPerAsset 或 allPairs');
+  }
+  const window = params.get('window') ?? DEFAULT_FUNDING_ARB_QUERY.window;
+  if (!isFundingArbWindow(window)) {
+    throw new ContractError(400, 'invalid_input', 'window 仅支持 24h、3d 或 7d');
+  }
+  const execMode = params.get('execMode') ?? DEFAULT_FUNDING_ARB_QUERY.execMode;
+  if (!isFundingArbExecMode(execMode)) {
+    throw new ContractError(400, 'invalid_input', 'execMode 仅支持 taker 或 maker');
+  }
+  const varTier = params.get('varTier') ?? DEFAULT_FUNDING_ARB_QUERY.varTier;
+  if (!isFundingArbVarTier(varTier)) {
+    throw new ContractError(400, 'invalid_input', 'varTier 仅支持 base、1k 或 100k');
+  }
+  const paybackBasis = params.get('paybackBasis') ?? DEFAULT_FUNDING_ARB_QUERY.paybackBasis;
+  if (!isFundingArbPaybackBasis(paybackBasis)) {
+    throw new ContractError(400, 'invalid_input', 'paybackBasis 仅支持 hist 或 current');
+  }
+  const categoryRaw = params.get('category') ?? DEFAULT_FUNDING_ARB_QUERY.category;
+  if (categoryRaw !== 'all' && !isFundingArbCategory(categoryRaw)) {
+    throw new ContractError(400, 'invalid_input', 'category 仅支持 all、crypto 或 equity');
+  }
+  const venueRaw = params.get('venue') ?? DEFAULT_FUNDING_ARB_QUERY.venue;
+  if (venueRaw !== 'all' && !isFundingArbVenueId(venueRaw)) {
+    throw new ContractError(400, 'invalid_input', 'venue 参数无效');
+  }
+  const stability = params.get('stability') ?? DEFAULT_FUNDING_ARB_QUERY.stability;
+  if (!isFundingArbStabilityFilter(stability)) {
+    throw new ContractError(400, 'invalid_input', 'stability 仅支持 all、high、medium_plus 或 sufficient');
+  }
+  const sort = params.get('sort') ?? DEFAULT_FUNDING_ARB_QUERY.sort;
+  if (!isFundingArbSortKey(sort)) {
+    throw new ContractError(400, 'invalid_input', 'sort 参数无效');
+  }
+  const minGapAnnPct = parseOptionalNumberParam(params.get('minGap'), -500, 1000, 'minGap');
+  const maxPaybackDays = parseOptionalNumberParam(params.get('maxPaybackDays'), 0, 365, 'maxPaybackDays');
+  const search = (params.get('search') ?? '').trim().slice(0, 40);
+
+  let page = DEFAULT_FUNDING_ARB_QUERY.page;
+  const pageRaw = params.get('page');
+  if (pageRaw !== null && pageRaw.trim() !== '') {
+    const n = Number(pageRaw.trim());
+    if (!Number.isInteger(n) || n < 1 || n > 10_000) {
+      throw new ContractError(400, 'invalid_input', 'page 须为 1–10000 的整数');
+    }
+    page = n;
+  }
+
+  let pageSize = DEFAULT_FUNDING_ARB_QUERY.pageSize;
+  const pageSizeRaw = params.get('pageSize');
+  if (pageSizeRaw !== null && pageSizeRaw.trim() !== '') {
+    const n = Number(pageSizeRaw.trim());
+    if (!Number.isInteger(n) || n < 10 || n > 200) {
+      throw new ContractError(400, 'invalid_input', 'pageSize 须为 10–200 的整数');
+    }
+    pageSize = n;
+  }
+
+  return {
+    viewMode,
+    window,
+    execMode,
+    varTier,
+    paybackBasis,
+    category: categoryRaw,
+    venue: venueRaw,
+    stability,
+    minGapAnnPct,
+    maxPaybackDays,
+    search,
+    sort,
+    page,
+    pageSize,
+  };
+}
+
+function parseSaveWatchlistBody(raw: unknown): SaveWatchlistPairInput {
+  const body = exactKeys(
+    raw,
+    ['assetKey', 'longVenue', 'shortVenue'],
+    ['id', 'note', 'alertEnabled', 'minGapAnnPct', 'openSpreadTargetBps', 'closeSpreadTargetBps'],
+  );
+  let id: string | undefined;
+  if (body.id !== undefined) {
+    if (typeof body.id !== 'string' || !ID_RE.test(body.id.trim())) {
+      throw new ContractError(400, 'invalid_input', '自选记录 id 无效');
+    }
+    id = body.id.trim();
+  }
+  if (typeof body.assetKey !== 'string' || !parseAssetKey(body.assetKey)) {
+    throw new ContractError(400, 'invalid_input', 'assetKey 须为 crypto:<SYMBOL> 或 equity:<SYMBOL>');
+  }
+  if (!isFundingArbVenueId(body.longVenue) || !isFundingArbVenueId(body.shortVenue)) {
+    throw new ContractError(400, 'invalid_input', 'longVenue 或 shortVenue 不是支持的场所');
+  }
+  if (body.longVenue === body.shortVenue) {
+    throw new ContractError(400, 'invalid_input', '做多场所与做空场所不能相同');
+  }
+  let note: string | undefined;
+  if (body.note !== undefined) {
+    if (typeof body.note !== 'string' || body.note.trim().length > 160) {
+      throw new ContractError(400, 'invalid_input', '备注最长 160 字符');
+    }
+    note = body.note.trim();
+  }
+  let alertEnabled: boolean | undefined;
+  if (body.alertEnabled !== undefined) {
+    if (typeof body.alertEnabled !== 'boolean') {
+      throw new ContractError(400, 'invalid_input', 'alertEnabled 须为布尔值');
+    }
+    alertEnabled = body.alertEnabled;
+  }
+  let minGapAnnPct: number | null | undefined;
+  if (body.minGapAnnPct !== undefined) {
+    if (body.minGapAnnPct === null) {
+      minGapAnnPct = null;
+    } else if (typeof body.minGapAnnPct === 'number' && Number.isFinite(body.minGapAnnPct) && body.minGapAnnPct >= 0 && body.minGapAnnPct <= 200) {
+      minGapAnnPct = round2(body.minGapAnnPct);
+    } else {
+      throw new ContractError(400, 'invalid_input', 'minGapAnnPct 须为 0–200 的有限数或 null');
+    }
+  }
+  let openSpreadTargetBps: number | null | undefined;
+  if (body.openSpreadTargetBps !== undefined) {
+    if (body.openSpreadTargetBps === null) {
+      openSpreadTargetBps = null;
+    } else if (
+      typeof body.openSpreadTargetBps === 'number'
+      && Number.isFinite(body.openSpreadTargetBps)
+      && body.openSpreadTargetBps >= -500
+      && body.openSpreadTargetBps <= 2000
+    ) {
+      openSpreadTargetBps = round2(body.openSpreadTargetBps);
+    } else {
+      throw new ContractError(400, 'invalid_input', 'openSpreadTargetBps 须在 -500 至 2000 bp 之间或 null');
+    }
+  }
+  let closeSpreadTargetBps: number | null | undefined;
+  if (body.closeSpreadTargetBps !== undefined) {
+    if (body.closeSpreadTargetBps === null) {
+      closeSpreadTargetBps = null;
+    } else if (
+      typeof body.closeSpreadTargetBps === 'number'
+      && Number.isFinite(body.closeSpreadTargetBps)
+      && body.closeSpreadTargetBps >= -500
+      && body.closeSpreadTargetBps <= 2000
+    ) {
+      closeSpreadTargetBps = round2(body.closeSpreadTargetBps);
+    } else {
+      throw new ContractError(400, 'invalid_input', 'closeSpreadTargetBps 须在 -500 至 2000 bp 之间或 null');
+    }
+  }
+
+  return {
+    ...(id ? { id } : {}),
+    assetKey: parseAssetKey(body.assetKey)!.assetKey,
+    longVenue: body.longVenue,
+    shortVenue: body.shortVenue,
+    ...(note !== undefined ? { note } : {}),
+    ...(alertEnabled !== undefined ? { alertEnabled } : {}),
+    ...(minGapAnnPct !== undefined ? { minGapAnnPct } : {}),
+    ...(openSpreadTargetBps !== undefined ? { openSpreadTargetBps } : {}),
+    ...(closeSpreadTargetBps !== undefined ? { closeSpreadTargetBps } : {}),
+  };
+}
+
+function parseDeleteBody(raw: unknown): { id: string } {
+  const body = exactKeys(raw, ['id']);
+  if (typeof body.id !== 'string' || !ID_RE.test(body.id.trim())) {
+    throw new ContractError(400, 'invalid_input', '自选记录 id 无效');
+  }
+  return { id: body.id.trim() };
+}
+
+export function fundingArbHttp(views: FundingArbViews | undefined): ModuleHttp {
+  const missing = (): ModuleJsonReply => ({
+    status: 404,
+    body: { code: 'not_found', message: views ? '不存在' : '本服务未启用跨所资金费套利监控模块' },
+  });
+
+  const handleWrite = <T,>(fn: () => T): ModuleJsonReply => {
+    try {
+      return { status: 200, body: fn() };
+    } catch (error) {
+      if (error instanceof ContractError) throw error;
+      return { status: 503, body: { code: 'storage_unavailable', message: sanitizeError(error, '保存失败') } };
+    }
+  };
+
+  return {
+    key: 'fundingArb',
+    enabled: () => views !== undefined,
+    routes: [
+      {
+        method: 'GET',
+        path: '/api/funding-arb/state',
+        handle(request) {
+          requireSession(request);
+          if (!views) return missing();
+          const query = parseStateQuery(request.url.searchParams);
+          return { status: 200, body: views.state(query, { touch: true }) };
+        },
+      },
+      {
+        method: 'GET',
+        path: '/api/funding-arb/detail',
+        timeoutMs: 15_000,
+        async handle(request) {
+          requireSession(request);
+          if (!views) return missing();
+          const params = request.url.searchParams;
+          const rawKey = (params.get('assetKey') ?? '').trim();
+          const parsedKey = parseAssetKey(rawKey);
+          if (!parsedKey) {
+            return { status: 400, body: { code: 'invalid_input', message: '缺少或无效的 assetKey（格式 crypto:CAP 或 equity:AAPL）' } };
+          }
+          const rawLong = params.get('longVenue')?.trim() ?? '';
+          const rawShort = params.get('shortVenue')?.trim() ?? '';
+          let longVenue: FundingArbVenueId | null = null;
+          let shortVenue: FundingArbVenueId | null = null;
+          if (rawLong) {
+            if (!isFundingArbVenueId(rawLong)) return { status: 400, body: { code: 'invalid_input', message: 'longVenue 无效' } };
+            longVenue = rawLong;
+          }
+          if (rawShort) {
+            if (!isFundingArbVenueId(rawShort)) return { status: 400, body: { code: 'invalid_input', message: 'shortVenue 无效' } };
+            shortVenue = rawShort;
+          }
+          if (longVenue && shortVenue && longVenue === shortVenue) {
+            return { status: 400, body: { code: 'invalid_input', message: '做多场所与做空场所不能相同' } };
+          }
+          let hours: FundingArbHours = 72;
+          const rawHours = params.get('hours');
+          if (rawHours !== null && rawHours.trim() !== '') {
+            const parsedH = Number(rawHours.trim());
+            if (!isFundingArbHours(parsedH)) {
+              return { status: 400, body: { code: 'invalid_input', message: 'hours 仅支持 24、72 或 168' } };
+            }
+            hours = parsedH;
+          }
+          const execMode = params.get('execMode') ?? 'taker';
+          if (!isFundingArbExecMode(execMode)) return { status: 400, body: { code: 'invalid_input', message: 'execMode 无效' } };
+          const varTier = params.get('varTier') ?? '1k';
+          if (!isFundingArbVarTier(varTier)) return { status: 400, body: { code: 'invalid_input', message: 'varTier 无效' } };
+          const paybackBasis = params.get('paybackBasis') ?? 'hist';
+          if (!isFundingArbPaybackBasis(paybackBasis)) return { status: 400, body: { code: 'invalid_input', message: 'paybackBasis 无效' } };
+
+          const view = await views.detail(parsedKey.assetKey, {
+            longVenue,
+            shortVenue,
+            hours,
+            execMode,
+            varTier,
+            paybackBasis,
+            signal: request.signal,
+            touch: true,
+          });
+          return { status: 200, body: view };
+        },
+      },
+      {
+        method: 'POST',
+        path: '/api/funding-arb/refresh',
+        timeoutMs: 15_000,
+        async handle(request) {
+          requireSession(request);
+          if (!views) return missing();
+          exactKeys(await request.readJson(), []);
+          try {
+            return { status: 200, body: await views.refresh(request.signal) };
+          } catch (error) {
+            if (error instanceof ContractError) throw error;
+            if (request.signal.aborted) {
+              return { status: 504, body: { code: 'timeout', message: '手动刷新超时或已取消' } };
+            }
+            return { status: 500, body: { code: 'internal', message: sanitizeError(error, '手动刷新失败') } };
+          }
+        },
+      },
+      {
+        method: 'POST',
+        path: '/api/funding-arb/watchlist/save',
+        async handle(request) {
+          requireSession(request);
+          if (!views) return missing();
+          const parsed = parseSaveWatchlistBody(await request.readJson());
+          return handleWrite(() => views.saveWatchlist(parsed));
+        },
+      },
+      {
+        method: 'POST',
+        path: '/api/funding-arb/watchlist/delete',
+        async handle(request) {
+          requireSession(request);
+          if (!views) return missing();
+          const parsed = parseDeleteBody(await request.readJson());
+          return handleWrite(() => views.deleteWatchlist(parsed.id));
+        },
+      },
+      {
+        method: 'GET',
+        path: '/api/funding-arb/alerts',
+        handle(request) {
+          requireSession(request);
+          if (!views) return missing();
+          return { status: 200, body: views.alertsView() };
+        },
+      },
+      {
+        method: 'POST',
+        path: '/api/funding-arb/alerts/config',
+        async handle(request) {
+          requireSession(request);
+          if (!views) return missing();
+          const raw = await request.readJson();
+          return handleWrite(() => views.saveAlerts(raw));
+        },
+      },
+      {
+        method: 'POST',
+        path: '/api/funding-arb/alerts/test',
+        timeoutMs: 15_000,
+        async handle(request) {
+          requireSession(request);
+          if (!views) return missing();
+          exactKeys(await request.readJson(), []);
+          return { status: 200, body: await views.testAlert() };
+        },
+      },
+    ],
+    fallbacks: [
+      { prefix: '/api/funding-arb/', handle: missing },
+    ],
+  };
+}

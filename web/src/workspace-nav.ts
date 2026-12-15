@@ -14,7 +14,7 @@ export const workspaceLabels: Record<WorkspaceId, string> = {
   options: '期权', onchain: '链上', research: '研究室', system: '系统',
 };
 
-export type NavEntry = 'native-spread' | 'native-accounts' | 'asset' | 'positions' | 'daily-report' | 'monitor' | 'news' | 'var-screener' | 'token-regime' | 'oil' | 'hynix' | 'goldoil' | 'varlighter' | 'cex-wick' | 'exdiv-arb' | 'fundingbook' | 'mev' | 'chain-arb' | 'apyx' | 'cap-yt' | 'options' | 'xyz-lab' | 'status' | 'logs' | 'crowdsec' | 'feishu-alerts' | 'settings';
+export type NavEntry = 'native-spread' | 'native-accounts' | 'asset' | 'positions' | 'daily-report' | 'monitor' | 'news' | 'var-screener' | 'token-regime' | 'oil' | 'hynix' | 'goldoil' | 'varlighter' | 'cex-wick' | 'exdiv-arb' | 'fundingbook' | 'funding-arb' | 'mev' | 'chain-arb' | 'apyx' | 'cap-yt' | 'options' | 'xyz-lab' | 'status' | 'logs' | 'crowdsec' | 'feishu-alerts' | 'settings';
 
 /** Every entry of the side navigation, in its order inside the workspace. A new page is registered here. */
 export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string; href: string }> = {
@@ -45,6 +45,8 @@ export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string
   'exdiv-arb': { workspace: 'trading', text: '除息套利', href: '#/exdiv-arb' },
   // 资金费组合（docs/fundingbook.md）：总是显示；默认不启用，在页面的设置里启用。
   fundingbook: { workspace: 'strategy', text: '资金费组合', href: '#/fundingbook' },
+  // 跨所资金费套利监控（docs/funding-arb.md）：12 所全市场公开只读监控、稳定度与自选/飞书告警，命令行入口默认启用。
+  'funding-arb': { workspace: 'strategy', text: '资金费套利', href: '#/funding-arb' },
   options: { workspace: 'options', text: '期权', href: '#/options' },
   // MEV 套利（docs/mev.md）：总是显示；还没启用时页面是启用向导。
   mev: { workspace: 'onchain', text: 'MEV 套利', href: '#/mev' },
@@ -90,6 +92,7 @@ export function tabHref(route: Route): string {
   if (route.page === 'native-spread' && route.pair) return nativeSpreadHref(route.pair);
   if (route.page === 'native-accounts' && route.venue) return home + '/' + route.venue;
   if (route.page === 'token-regime' && route.tokenId) return home + '/' + route.tokenId;
+  if (route.page === 'funding-arb' && route.assetKey) return home + '/' + route.assetKey.replace(':', '/');
   if ('tab' in route) {
     const root = parseRoute(home);
     if ('tab' in root && root.tab !== route.tab) return home + '/' + route.tab;

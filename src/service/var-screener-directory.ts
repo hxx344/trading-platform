@@ -66,5 +66,9 @@ export function createVarScreenerDirectory(now: () => number) {
     clear() { current = pending = undefined; },
     listingDetail: (base: string) => fresh()?.rows.get(base.trim().toUpperCase()) ?? null,
     nativeBases: () => fresh()?.bases ?? null,
+    allDetails: (): { fetchedAt: number; rows: readonly VarListingDetail[] } | null => {
+      const cur = fresh();
+      return cur ? { fetchedAt: cur.fetchedAt, rows: [...cur.rows.values()] } : null;
+    },
   };
 }

@@ -2,6 +2,18 @@
 import { DEFAULT_ETH_BUILDERS, validBuilderUrl } from '../eth/endpoints.ts';
 import type { EthSubmitMode } from '../eth/builder-client.ts';
 
+/** 主网 12 秒出块，按区块自身时间允许滞后两个区块。 */
+export const MAX_HEAD_LAG_SEC = 24;
+export interface TradingHead { number: number; hash: string; timestamp: number; baseFee: bigint }
+
+/** 异步模拟后还须核对原来的区块，不能借用新块或同高度另一分叉的时效。 */
+export function freshHead(head: TradingHead | null, at: number, expected?: TradingHead): head is TradingHead {
+  if (!head || !Number.isSafeInteger(head.number) || head.number <= 0 || !Number.isSafeInteger(head.timestamp) || head.timestamp <= 0) return false;
+  const blockMs = head.timestamp * 1000;
+  return Number.isSafeInteger(blockMs) && blockMs <= at && at - blockMs <= MAX_HEAD_LAG_SEC * 1000
+    && (!expected || (head.number === expected.number && head.hash === expected.hash && head.timestamp === expected.timestamp));
+}
+
 export interface Settings {
   /** 扣掉主网基础 Gas 与 Builder 贿赂后的最低归 owner 净利（美元）。 */
   minNetUsd: number;

@@ -3,8 +3,8 @@
 // 运行时本模块不采集也不规划。
 import { ACCOUNT_ID, DEFAULT_SETTINGS, parseSettings, PRICE_VENUES, record, VENUE_SPECS, venueSpec, type Settings } from './model.ts';
 import { accountEquity, accrueFunding, applyPlan, newBook, occupiedAccounts, reconcileAccounts, unrealized, type PaperBook, type PaperPosition } from './paper.ts';
-import { buildPlan, type PlanLeg } from './plan.ts';
-import { allocate, accountRisk, solve, type SolveAccount, type SolveInput, type Solution } from './solver.ts';
+import { balanced, buildPlan, type PlanLeg } from './plan.ts';
+import { allocate, accountRisk, InfeasibleBudgetError, solve, type SolveAccount, type SolveInput, type Solution } from './solver.ts';
 import { DAY, fundingStats, HOUR, riskAnchor, riskModel, type FundingRecord, type FundingStats, type PricePoint, type RiskModel } from './stats.ts';
 import { matchesContract, missingFunding } from './history.ts';
 import { settlementSchedule, settlementSlot } from '../vendor/funding-schedule.ts';
@@ -525,6 +525,7 @@ export function createFundingBookEngine(options: EngineOptions) {
     const input: SolveInput = {
       accounts: solveAccounts, cov, apr, current: held, capital, reserve: current.reservePct / 100, sigmas: current.safetySigma,
       horizonDays: current.horizonDays, maxGross: current.maxGrossLeverage, minLeg: current.minLegUsd, hold, band: NO_TRADE_BAND,
+      execution: { minOrder: Math.max(5, current.minLegUsd / 5), priceRatios: prices.map(row => row.map((price, b) => price === null ? 1 : price / ref[b]!)) },
     };
     const pause = yielder(), hz = current.horizonDays / 365;
     const solution = await solve(input, pause);
@@ -535,19 +536,50 @@ export function createFundingBookEngine(options: EngineOptions) {
       const price = prices[a]![b], symbol = item?.symbol;
       return price != null && symbol && ref[b] != null ? { symbol, price, ref: ref[b]! } : null;
     }));
-    let targetEquity = allocate(solution.risk, capital);
+    const afterFees = equity.map((value, a) => value - solution.fees[a]);
+    const available = afterFees.reduce((sum, value) => sum + value, 0);
+    const required = solution.risk.map(item => item.required);
     let steps = buildPlan({
-      accounts: ids, bases, legs: planLegs, current: held, target: solution.w, equity, targetEquity,
-      minOrder: Math.max(5, current.minLegUsd / 5), minTransfer: Math.max(current.minLegUsd, capital * 0.01),
+      accounts: ids, bases, legs: planLegs, current: held, target: solution.w, equity: afterFees, targetEquity: allocate(solution.risk, available), required,
+      // 小额门槛已在求解时按标的处理。不能再跳过为满足风险约束而保留的调整。
+      minOrder: 0, minTransfer: Math.max(current.minLegUsd, capital * 0.01),
     });
     // 没有订单、每个账户现有的权益也都够它的所需资金时不为了凑比例去划转：浮动盈亏每轮都在账户之间挪动，
     // 照着补就是每轮一次跨所调拨。
-    if (!steps.some(step => step.kind === 'order') && accounts.every((_, a) => equity[a]! >= solution.risk[a]!.required)) { steps = []; targetEquity = equity.slice(); }
+    if (!steps.some(step => step.kind === 'order') && accounts.every((_, a) => equity[a] >= required[a])) steps = [];
+
+    // 两种模式均按实际步骤试算，检查每户扣费后权益和每个标的的最终数量。只有自动模拟才写入这份结果。
+    const projected = current.paperAuto ? working : structuredClone(working);
+    applyPlan(projected, steps, id => solveAccounts[ids.indexOf(id)].costRate, at);
+    const targetEquity = ids.map((id, a) => {
+      const value = accountEquity(projected.accounts[id], base => prices[a][bases.indexOf(base)] ?? null);
+      if (value === null || !(value >= required[a] - 1e-6)) throw new FundingBookError(409, 'risk_limit', `账户 ${id} 模拟成交后资金不足，本轮保留原账本`);
+      return value;
+    });
+    if (Math.abs(targetEquity.reduce((sum, value) => sum + value, 0) - available) > 1e-6 + 16 * Number.EPSILON * capital) {
+      throw new FundingBookError(409, 'fee_mismatch', '模拟成交费用与预计费用不符，本轮保留原账本');
+    }
+    for (const [b, base] of bases.entries()) {
+      let net = 0, gross = 0;
+      for (const [a, id] of ids.entries()) {
+        const actual = (projected.accounts[id].positions[base]?.qty ?? 0) * (ref[b] ?? 0);
+        if (!balanced(actual - solution.w[a][b], Math.abs(actual) + Math.abs(held[a][b]))) {
+          throw new FundingBookError(409, 'quantity_mismatch', `账户 ${id} 的 ${base} 模拟成交后数量未达目标，本轮保留原账本`);
+        }
+        net += actual; gross += Math.abs(actual);
+      }
+      if (!hold[b] && !balanced(net, gross)) throw new FundingBookError(409, 'unbalanced', `${base} 模拟成交后数量未配平，本轮保留原账本`);
+    }
     const roundBases: RoundBase[] = [];
     for (const [b, base] of bases.entries()) {
       if (!solution.w.some(row => row[b] !== 0)) continue;
-      const without = await solve({ ...input, excludeBase: b }, pause);
+      // 排除一项可能使另一冻结仓失去对冲。没有可行对照时不列该项边际贡献，主规划仍可结息。
+      const without = await solve({ ...input, excludeBase: b }, pause).catch(error => {
+        if (error instanceof InfeasibleBudgetError) return null;
+        throw error;
+      });
       if (rev !== revision || closed) return;
+      if (!without) continue;
       let notional = 0, income = 0, cost = 0;
       const impacts: RoundBase['impacts'] = [];
       for (const [a, account] of accounts.entries()) {
@@ -580,7 +612,6 @@ export function createFundingBookEngine(options: EngineOptions) {
       return { id: account.id, venue: account.venue, equityBefore: equity[a]!, equity: targetEquity[a]!, gross: item.gross, sigma: item.sigma, mm: item.mm, required: item.required,
         distance: item.sigma > 0 ? (targetEquity[a]! - item.mm) / item.sigma : null, positions };
     });
-    if (current.paperAuto) applyPlan(working, steps, id => solveAccounts[ids.indexOf(id)]?.costRate ?? 0, at);
     for (const { id, venue } of accounts) for (const position of Object.values(working.accounts[id]!.positions)) {
       const contract = store.contract(legKey(venue, position.symbol))!;
       position.contract = { identity: contract.identity, listedAt: contract.listedAt, openedAt: position.contract?.openedAt ?? position.fundingAt };

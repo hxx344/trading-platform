@@ -196,10 +196,12 @@ test('MEV-Share SSE 流动态更新监听目标 + 反跑处理发出带签名的
   const rpc = createRpc({ url: 'https://fake.invalid', fetchImpl: chain.fetchImpl });
   let capturedBody: { method?: string; params?: { body: unknown[] }[] } | null = null;
   let capturedSig = '';
+  let clock = chain.state.timestamp * 1000, signs = 0;
   const backrunner = createMevShareBackrunner({
     rpc, store, chainId: ETH_CHAIN_ID, executor: EXECUTOR, operator: OPERATOR, privateKey: HOT_KEY, identityPrivateKey: ID_KEY,
-    sign: signTransaction,
-    getHead: () => ({ number: chain.state.block, baseFee: 500_000_000n }),
+    now: () => clock,
+    sign: (...args) => { signs++; return signTransaction(...args); },
+    getHead: () => ({ number: chain.state.block, hash: '0x' + 'aa'.repeat(32), timestamp: chain.state.timestamp, baseFee: 500_000_000n }),
     getAccount: () => ({ head: chain.state.block, nonce: 0, balance: 2n * 10n ** 17n }),
     getSettings: () => ({ ...DEFAULT_SETTINGS, mevShareEnabled: true, submitMode: 'bundle', minNetUsd: 1 }),
     getCycles: () => [cycle],
@@ -216,7 +218,7 @@ test('MEV-Share SSE 流动态更新监听目标 + 反跑处理发出带签名的
       return Response.json({ jsonrpc: '2.0', id: 1, result: { bundleHash: '0x' + 'ee'.repeat(32) } });
     },
   });
-  const outcome = await backrunner.handleHint({
+  const hint = {
     hash: targetHash,
     txs: [],
     logs: [{ address: poolAddr, topics: ['0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67'], data: '0x' }],
@@ -226,7 +228,17 @@ test('MEV-Share SSE 流动态更新监听目标 + 反跑处理发出带签名的
     mevGasPrice: null,
     gasUsed: null,
     receivedAt: Date.now(),
-  });
+  };
+  chain.state.hook = method => { if (method === 'eth_estimateGas') clock += 25_000; };
+  const expired = await backrunner.handleHint({ ...hint, hash: '0x' + 'dd'.repeat(32) });
+  assert.equal(expired.submitted, false);
+  assert.equal(signs, 0, 'MEV-Share 估费中区块过期后不签名');
+  assert.equal(store.openTxs().length, 0);
+  assert.equal(capturedBody, null);
+  chain.state.hook = null;
+  chain.advance();
+  clock = chain.state.timestamp * 1000;
+  const outcome = await backrunner.handleHint(hint);
   assert.equal(outcome.submitted, true);
   assert.ok(capturedSig.startsWith(`${addressOf(ID_KEY)}:0x`));
   const bodyObj = capturedBody as { method?: string; params?: { body: unknown[] }[] } | null;
@@ -383,7 +395,7 @@ test('L213/L220 保守分类：HTTP 400 JSON/纯文本返回 already known 与 n
   assert.equal(mevShareHuge.disposition, 'unknown', '超 16KB 4xx 正文仍应识别头部 already known 判 unknown');
 });
 
-test('Mempool Backrun 跨 await 复核：simulateBundleLocal 期间停实盘时绝不广播或落库', async t => {
+for (const reason of ['停实盘', '签名前过期', '签名后过期', '同高度换块'] as const) test(`Mempool Backrun 跨 await 复核：模拟期间${reason}不广播或落库`, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'tp-mev-mempool-race-'));
   const store = openMevStore(join(dir, MEV_FILE));
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
@@ -391,6 +403,7 @@ test('Mempool Backrun 跨 await 复核：simulateBundleLocal 期间停实盘时�
   let live = true;
   let sendCalls = 0;
   let simStep = 0;
+  let clock = 1_800_000_000_000, signs = 0, hash = '0x' + 'ab'.repeat(32);
   const router = [...MAINNET_DEX_ROUTERS][0]!;
   const pool: Pool = { id: '0x' + 'aa'.repeat(20), address: '0x' + 'aa'.repeat(20), factory: '0x' + 'bb'.repeat(20), kind: KIND_V2, token0: WETH, token1: USDC, feePpm: 3000 };
   const cycle: Cycle = { id: 'c1', start: WETH, hops: [{ pool, tokenIn: WETH, tokenOut: USDC }, { pool, tokenIn: USDC, tokenOut: WETH }] };
@@ -399,6 +412,7 @@ test('Mempool Backrun 跨 await 复核：simulateBundleLocal 期间停实盘时�
     fetchImpl: async (_u, init) => {
       const req = JSON.parse(String(init.body)) as { id: number; method: string };
       if (req.method === 'eth_callMany') {
+        if (reason === '签名前过期') clock += 25_000;
         return Response.json({
           jsonrpc: '2.0',
           id: req.id,
@@ -407,8 +421,9 @@ test('Mempool Backrun 跨 await 复核：simulateBundleLocal 期间停实盘时�
       }
       if (req.method === 'eth_callBundle') {
         simStep += 1;
-        // 发单前 2-tx 最终模拟期间模拟用户点击「停止实盘」
-        if (simStep === 1) live = false;
+        if (reason === '停实盘') live = false;
+        if (reason === '签名后过期') clock += 25_000;
+        if (reason === '同高度换块') hash = '0x' + 'cd'.repeat(32);
         return Response.json({
           jsonrpc: '2.0',
           id: req.id,
@@ -421,8 +436,9 @@ test('Mempool Backrun 跨 await 复核：simulateBundleLocal 期间停实盘时�
   const runner = createMempoolBackrunner({
     rpc, sendRpc: rpc, store, chainId: ETH_CHAIN_ID, executor: EXECUTOR, operator: OPERATOR,
     privateKey: HOT_KEY, identityPrivateKey: ID_KEY,
-    sign: () => ({ raw: RAW_TX_B, hash: '0x' + '77'.repeat(32) }),
-    getHead: () => ({ number: 22_000_000, baseFee: 10n ** 9n }),
+    now: () => clock,
+    sign: () => { signs++; return { raw: RAW_TX_B, hash: '0x' + '77'.repeat(32) }; },
+    getHead: () => ({ number: 22_000_000, hash, timestamp: 1_800_000_000, baseFee: 10n ** 9n }),
     getAccount: () => ({ head: 22_000_000, nonce: 7, balance: 10n ** 18n }),
     getSettings: () => ({ ...DEFAULT_SETTINGS, mempoolBackrunEnabled: true, submitMode: 'bundle', builderEndpoints: ['https://b.invalid'] }),
     getWatchedAddresses: () => new Set([pool.address]),
@@ -442,9 +458,11 @@ test('Mempool Backrun 跨 await 复核：simulateBundleLocal 期间停实盘时�
     type: 2, raw: RAW_TX_A, receivedAt: Date.now(),
   });
   assert.equal(out.submitted, false);
-  assert.match(out.reason ?? '', /实盘已停止/);
-  assert.equal(sendCalls, 0, '停实盘后严禁向 Builder 广播');
-  assert.equal(store.openTxs().length, 0, '停实盘后严禁落库 recorded tx');
+  assert.match(out.reason ?? '', reason === '停实盘' ? /实盘已停止/ : /区块/);
+  assert.equal(signs, reason === '签名前过期' ? 0 : 1);
+  assert.equal(simStep, signs);
+  assert.equal(sendCalls, 0);
+  assert.equal(store.openTxs().length, 0);
 });
 
 test('本地多笔模拟回退链：eth_callBundle -> eth_callMany -> eth_simulateV1', async () => {

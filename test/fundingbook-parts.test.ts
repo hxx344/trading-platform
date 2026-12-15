@@ -74,7 +74,7 @@ test('7、8、90 天按整点收益结束时刻入窗，重复、乱序和非整
   }
 });
 
-test('路径规划：先减仓、再划转、最后加仓；小于最小金额的调整不出单，平仓总是出单', () => {
+test('路径规划：先减仓、再划转、最后加仓；同标的配平保留小额调整，平仓总是出单', () => {
   const steps = buildPlan({
     accounts: ['a', 'b', 'c'], bases: ['BTC', 'ETH'],
     legs: [[{ symbol: 'BTC', price: 100_000 }, { symbol: 'ETH', price: 2_000 }], [{ symbol: 'BTCUSDT', price: 100_000 }, { symbol: 'ETHUSDT', price: 2_000 }], [{ symbol: 'BTCUSDT', price: 100_000 }, null]],
@@ -85,10 +85,58 @@ test('路径规划：先减仓、再划转、最后加仓；小于最小金额�
   assert.deepEqual(steps.map(step => step.kind === 'transfer' ? `transfer:${step.account}>${step.to}:${Math.round(step.notional)}` : `order:${step.account}:${step.base}:${step.side}:${Math.round(step.notional)}`), [
     'order:a:ETH:sell:30', 'order:b:ETH:buy:30',
     'transfer:a>c:300', 'transfer:a>b:100',
-    'order:a:BTC:sell:2000', 'order:c:BTC:buy:1996',
+    'order:a:BTC:sell:2000', 'order:c:BTC:buy:1996', 'order:b:BTC:buy:4',
   ]);
   assert.ok(steps[0]!.close && steps[0]!.reduce && !steps[4]!.reduce);
   assert.equal(steps[4]!.qty, 0.02);
+});
+
+test('同标的所有调整都很小时不交易，旧仓失衡或涉及全平时仍修正，缺腿不生成残缺计划', () => {
+  const input = {
+    accounts: ['a', 'b', 'c'], bases: ['BTC'], legs: ['a', 'b', 'c'].map(symbol => [{ symbol, price: 1 }]),
+    current: [[100], [-100], [0]], target: [[101], [-101], [0]],
+    equity: [100, 100, 100], targetEquity: [100, 100, 100], minOrder: 10, minTransfer: 50,
+  };
+  assert.deepEqual(buildPlan(input), []);
+  const fixed = buildPlan({ ...input, current: [[101], [-100], [0]] });
+  assert.deepEqual(fixed.map(step => [step.account, step.side, step.qty]), [['b', 'sell', 1]]);
+  const closed = buildPlan({ ...input, current: [[101], [-100], [-1]] });
+  assert.deepEqual(closed.map(step => [step.account, step.side, step.qty]), [['c', 'buy', 1], ['b', 'sell', 1]]);
+  assert.throws(() => buildPlan({ ...input, target: [[110], [-110], [0]], legs: [input.legs[0]!, [null], [null]] }), /BTC.*价格/);
+});
+
+test('一对多数量按共同参考价配平，即使价格不同也按实际成交数量与场所价格计费', () => {
+  const ids = ['a', 'b', 'c'], ref = 101_234.5, prices = [101_000, 102_000, 100_900], book = newBook(ids, 1000, NOW);
+  const steps = buildPlan({
+    accounts: ids, bases: ['BTC'], legs: prices.map(price => [{ symbol: 'BTC', price, ref }]),
+    current: [[0], [0], [0]], target: [[-2400], [1089.123], [1310.877]],
+    equity: [1000, 0, 0], targetEquity: [500, 490, 10], required: [400, 450, 9], minOrder: 10, minTransfer: 50,
+  });
+  assert.ok(steps.some(step => step.kind === 'transfer' && step.to === 'c' && step.notional === 10));
+  applyPlan(book, steps, () => 0.0007, NOW);
+  const net = ids.reduce((sum, id) => sum + book.accounts[id]!.positions.BTC!.qty, 0);
+  assert.ok(Math.abs(net) * ref < 1e-9);
+  for (const step of steps) if (step.kind === 'order') {
+    assert.equal(step.notional, step.qty! * step.price!);
+    assert.equal(book.accounts[step.account]!.fees, step.notional * 0.0007);
+  }
+});
+
+test('反手先平旧仓再划转，最后开新仓，成交量和费用与净调整一致', () => {
+  const ids = ['a', 'b'], book = newBook(ids, 1000, NOW);
+  for (const [a, id] of ids.entries()) {
+    book.accounts[id].cash = 500;
+    book.accounts[id].positions.BTC = { symbol: 'BTC', qty: a ? -2000 : 2000, entry: 1, fundingAt: NOW };
+  }
+  const steps = buildPlan({
+    accounts: ids, bases: ['BTC'], legs: ids.map(() => [{ symbol: 'BTC', price: 1 }]),
+    current: [[2000], [-2000]], target: [[-100], [100]],
+    equity: [500, 500], targetEquity: [50, 950], minOrder: 10, minTransfer: 50,
+  });
+  assert.deepEqual(steps.map(step => step.close ? 'close' : step.kind), ['close', 'close', 'transfer', 'order', 'order']);
+  applyPlan(book, steps, () => 0.001, NOW + 1);
+  assert.deepEqual(ids.map(id => book.accounts[id].positions.BTC.qty), [-100, 100]);
+  assert.deepEqual(ids.map(id => book.accounts[id].fees), [2.1, 2.1]);
 });
 
 test('模拟盘：开仓扣成本、加仓算均价、减仓结算盈亏、反手按新价开仓、全平不留零头', () => {

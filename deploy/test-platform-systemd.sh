@@ -224,7 +224,7 @@ done
 exit 1
 SH
   chmod 700 "$assets/curl"
-  printf '[Service]\nEnvironment="PATH=%s:%s" "TP_WORKBENCH_ENV=%s"\n' "$assets" "$PATH" "$TP_WORKBENCH_ENV" >"$unitdir/$service-update.service.d/ci-offline.conf"
+  printf '[Service]\nEnvironment="PATH=%s:%s"\n' "$assets" "$PATH" >"$unitdir/$service-update.service.d/ci-offline.conf"
   systemctl daemon-reload
   request_id=$(runuser -u "$control" -- node -e '
     const fs=require("fs"), p=process.argv[1], id=require("crypto").randomUUID();
@@ -246,6 +246,7 @@ SH
   grep -Fq -- "--import-dir $updates" "$unitdir/$control.service"
   grep -Fq -- "--keys-file $dex_conf/keys.env" "$unitdir/$dex.service"
   grep -Fxq "PathExists=$handoff/request.json" "$unitdir/$service-import.path"
+  grep -Fq -- "--workbench-env $TP_WORKBENCH_ENV --unit" "$unitdir/$service-import.service"
   grep -Fxq "PathExists=$updates/update-request.json" "$unitdir/$service-update.path"
   [[ ! -e /var/lib/trading-platform && ! -e /var/lib/trading-platform-update && ! -e /etc/trading-platform ]]
   # Inspect the live executor's open inode as well as its data, rather than trusting command-line strings alone.
@@ -774,13 +775,21 @@ cat >"$fixture/observe-bin/systemctl" <<'SH'
 #!/bin/bash
 case "$1" in
   start|restart|enable) if [[ ${!#} == trading-platform-dex || ${!#} == trading-platform-dex.service ]]; then echo "$1" >>"$CI_DEX_TRACE"; fi ;;
-  show) if [[ ${CI_UNKNOWN_XYZ:-0} == 1 && " $* " == *" xyz-io-ladder.service "* ]]; then exit 1; fi ;;
+  show)
+    if [[ " $* " == *" xyz-io-ladder.service "* ]]; then
+      case ${CI_UNKNOWN_XYZ:-0} in
+        1) exit 1 ;;
+        late)
+          if [[ -f "$CI_DEX_TRACE.first" ]]; then echo failed >>"$CI_DEX_TRACE.first"; exit 1; fi
+          echo queried >"$CI_DEX_TRACE.first" ;;
+      esac
+    fi ;;
 esac
 exec /usr/bin/systemctl "$@"
 SH
 chmod 700 "$fixture/observe-bin/systemctl"
 standby_install() {
-  PATH="$fixture/observe-bin:$PATH" BASH_ENV="$fixture/observe-standby" CI_DEX_TRACE="$fixture/dex-activations" install_release 1
+  PATH="$fixture/observe-bin:$PATH" BASH_ENV="$fixture/observe-standby" CI_DEX_TRACE="$fixture/dex-activations" install_release "${1:-1}"
 }
 standby_install
 assert_standby
@@ -819,6 +828,22 @@ systemctl is-enabled --quiet "$dex"
 systemctl unmask xyz-io-ladder.service
 rm -f "$prototype" "$app/.ci-xyz-ready"
 systemctl daemon-reload
+
+echo 'A persistent prototype query failure after executor activation must allow a standby rollback'
+original_release=$(readlink "$app/current")
+original_executor=$(readlink "$app/executor")
+cp "$source/src/service/main.ts" "$fixture/before-late-failure"
+printf '\n// changed executor for the late failure test\n' >>"$source/src/service/main.ts"
+build 95
+mv "$fixture/before-late-failure" "$source/src/service/main.ts"
+if CI_UNKNOWN_XYZ=late standby_install 95; then echo 'Accepted late loss of prototype state' >&2; exit 1; fi
+[[ $(grep -Fxc failed "$fixture/dex-activations.first") == 2 && ! -e "$fixture/dex-activations" ]]
+grep -Fq '已回退到 v99.1.1，平台 DEX 保持待机' "$fixture/out"
+[[ $(readlink "$app/current") == "$original_release" && $(cat "$app/.deployment/current") == "$original_release" &&
+   $(readlink "/proc/$(pid "$service")/cwd") == "$original_executor" ]]
+assert_standby
+login
+assert_page v99.1.1
 
 echo 'Explicit external and disabled configurations still take effect without the prototype'
 runuser -u "$service" -- cat "$conf/config.json" >"$fixture/initial-dex-config"

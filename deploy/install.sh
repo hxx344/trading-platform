@@ -538,7 +538,7 @@ trusted_page_directory() {
     dir=${dir%/*}
   done
 }
-installed_unit_dir() { # installer-rendered unit, single ExecStart option, optional file suffix
+installed_unit_path() { # installer-rendered unit, single ExecStart option, optional file suffix
   local file=$1 option=$2 suffix=${3:-} path
   [[ -f "$file" && ! -L "$file" && "$(stat -c '%u:%h' -- "$file")" == "$EUID:1" ]] && mode_denies_other_writers "$file" || return 1
   path=$(awk -v opt="$option" '/^ExecStart=/ {
@@ -553,24 +553,28 @@ installed_unit_dir() { # installer-rendered unit, single ExecStart option, optio
 confirm_page_directories() {
   local unit="$UNIT_DIR/$SERVICE-update.service" app data update conf queue dex_conf path
   trusted_page_directory "$UNIT_DIR" || return 1
-  app=$(installed_unit_dir "$unit" --app-dir) && [[ "$app" == "$APP_DIR" ]] || return 1
-  data=$(installed_unit_dir "$unit" --data-dir) && update=$(installed_unit_dir "$unit" --dir) || return 1
-  conf=$(installed_unit_dir "$UNIT_FILE" --config /config.json) && queue=$(installed_unit_dir "$UNIT_FILE" --import-dir) || return 1
-  [[ "$(installed_unit_dir "$UNIT_FILE" --data-dir)" == "$data" &&
-     "$(installed_unit_dir "$UNIT_DIR/$CONTROL.service" --import-dir)" == "$update" ]] || return 1
+  app=$(installed_unit_path "$unit" --app-dir) && [[ "$app" == "$APP_DIR" ]] || return 1
+  data=$(installed_unit_path "$unit" --data-dir) && update=$(installed_unit_path "$unit" --dir) || return 1
+  conf=$(installed_unit_path "$UNIT_FILE" --config /config.json) && queue=$(installed_unit_path "$UNIT_FILE" --import-dir) || return 1
+  [[ "$(installed_unit_path "$UNIT_FILE" --data-dir)" == "$data" &&
+     "$(installed_unit_path "$UNIT_DIR/$CONTROL.service" --import-dir)" == "$update" ]] || return 1
+  # Re-rendering the import helper must retain its existing source. Only copy the path, never load its contents.
+  if [[ -f "$UNIT_DIR/$SERVICE-import.service" ]]; then
+    WORKBENCH_ENV=$(installed_unit_path "$UNIT_DIR/$SERVICE-import.service" --workbench-env) || return 1
+  fi
   if grep -q '^ExecStart=.* --conf-dir ' "$unit"; then
     # A stale helper (even at the same version) must not undo a concurrent CLI directory change.
-    dex_conf=$(installed_unit_dir "$unit" --dex-conf-dir) || return 1
+    dex_conf=$(installed_unit_path "$unit" --dex-conf-dir) || return 1
     if [[ -f "$UNIT_DIR/$DEX.service" ]]; then
-      [[ "$(installed_unit_dir "$UNIT_DIR/$DEX.service" --keys-file /keys.env)" == "$dex_conf" ]] || return 1
+      [[ "$(installed_unit_path "$UNIT_DIR/$DEX.service" --keys-file /keys.env)" == "$dex_conf" ]] || return 1
     fi
-    [[ "$(installed_unit_dir "$unit" --conf-dir)" == "$conf" && "$(installed_unit_dir "$unit" --import-dir)" == "$queue" &&
+    [[ "$(installed_unit_path "$unit" --conf-dir)" == "$conf" && "$(installed_unit_path "$unit" --import-dir)" == "$queue" &&
        "${TP_APP_DIR:-}" == "$app" && "${TP_DATA_DIR:-}" == "$data" && "${TP_CONF_DIR:-}" == "$conf" &&
        "${TP_IMPORT_DIR:-}" == "$queue" && "${TP_UPDATE_DIR:-}" == "$update" && "${TP_DEX_CONF_DIR:-}" == "$dex_conf" ]] || return 1
   else
     # Old helpers had no directory arguments for these three paths. Without a DEX unit its path is unknowable.
     [[ -z "${TP_CONF_DIR:-}${TP_DATA_DIR:-}${TP_IMPORT_DIR:-}${TP_UPDATE_DIR:-}${TP_DEX_CONF_DIR:-}" ]] || return 1
-    dex_conf=$(installed_unit_dir "$UNIT_DIR/$DEX.service" --keys-file /keys.env) || return 1
+    dex_conf=$(installed_unit_path "$UNIT_DIR/$DEX.service" --keys-file /keys.env) || return 1
   fi
   for path in "$data" "$queue" "$update" "$dex_conf"; do
     trusted_page_directory "$(dirname -- "$path")" || return 1
@@ -1433,13 +1437,17 @@ read_dex_config_setting() {
     process.stdout.write(v === false ? "off" : v === "external" ? "external" : "on");
   ' "$CONF_DIR/config.json"
 }
-resolve_dex_mode() { # target, config_present, pre-read setting -> prints none|masked|external|off|on
-  local target=$1 setting=${3:-}
+resolve_dex_mode() { # target, config_present, pre-read setting, candidate|rollback -> prints none|masked|external|off|on
+  local target=$1 setting=${3:-} transition=$4
   if [[ ! -f "$target/.dex-sha256" ]]; then printf 'none\n'; return 0; fi
   if is_unit_masked "$DEX.service"; then printf 'masked\n'; return 0; fi
   if [[ -z "$setting" ]]; then setting=$(read_dex_config_setting "$2") || return 1; fi
   if [[ "$setting" == external ]] || xyz_ladder_taking_over; then printf 'external\n'
-  elif [[ $? != 1 ]]; then return 1
+  elif [[ $? != 1 ]]; then
+    # A late loss of systemd visibility must not trap the executor on the failed candidate. An independent
+    # DEX can remain stopped while we restore the previous components. Legacy handoff and masks take priority.
+    [[ "$transition" == rollback ]] || return 1
+    printf 'external\n'
   elif [[ "$setting" == off ]]; then printf 'off\n'
   else printf 'on\n'; fi
 }
@@ -1475,7 +1483,7 @@ stop_dex_standby() { # ensures DEX is inactive with MainPID=0; echoes stopped|un
 prepare_record() {
   local target=$1 pins=$2 out=$3 keys=$4 name existing unit dex_setting='' dex_mode inject_external=0
   dex_setting=$(read_dex_config_setting "$configured") || return 1
-  dex_mode=$(resolve_dex_mode "$target" "$configured" "$dex_setting") || return 1
+  dex_mode=$(resolve_dex_mode "$target" "$configured" "$dex_setting" "${5:-candidate}") || return 1
   printf '%s\n' "$dex_mode" >"$out/dex-mode" || return 1
   printf '%s\n' "$target" >"$out/current" || return 1
   render_to "$target/deploy/trading-platform.service" "$out/executor.service" || return 1
@@ -2252,11 +2260,14 @@ else
     mkdir -m 700 "$fallback" || fail '无法准备回退记录。'
     ensure_market_account "$previous_dir" || fail "新版本 $new_version 启动失败，上一版本 $previous_version 的行情账户未通过核验，无法重新启用。"
     ensure_dex_account "$previous_dir" || fail "新版本 $new_version 启动失败，上一版本 $previous_version 的 DEX 价差账户未通过核验，无法重新启用。"
-    if prepare_record "$previous_dir" "$STATE" "$fallback" "$DEX_KEYS_FILE" && activate "$fallback" "$candidate"; then
+    if prepare_record "$previous_dir" "$STATE" "$fallback" "$DEX_KEYS_FILE" rollback && activate "$fallback" "$candidate"; then
       finish_password_revocation
       save_record "$fallback" || fail '已切回上一版，但无法保存部署状态。'
       reconcile_crowdsec "$previous_dir" || log '拦截统计单元恢复失败，请重跑安装器'
       if [[ "$TEST_MODE" != 1 ]]; then ensure_import_path "$previous_dir"; fi
+      if [[ "$(read_value "$fallback/dex-mode")" == external ]]; then
+        fail "新版本 $new_version 启动失败，已回退到 $previous_version，平台 DEX 保持待机；请核实外部原型状态后重新执行安装"
+      fi
       fail "新版本 $new_version 启动失败，已回退到 $previous_version 并确认运行正常；请按上面的日志处理"
     fi
     journal_tail

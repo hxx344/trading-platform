@@ -1,11 +1,11 @@
 # 期权 AI 提案内容与决策页面精简审查记录
 
 - 日期：2026-12-15
-- 功能基线：`668a539e`（`feat(options): 精简期权 AI 提案内容与决策页面布局`）；审查修复：`ffce448c`；首屏包预算拆分：见后续 `perf(options)` 提交
-- 范围：`d768caff..HEAD`，覆盖 `src/options/ai-context.ts`、`src/options/ai-schema.ts`、`src/options/ai-service.ts`、`web/src/App.tsx`、`web/src/OptionsPage.tsx`、`web/src/options-ai-notice.ts`、`web/src/options-ai-form.ts`、`web/src/OptionsAi.tsx`、`web/src/options-ai.css`、`web/src/styles.css`、`scripts/dev-options-ai.ts`、`test/options-ai-context.test.ts`、`test/options-ai-form.test.ts`、`test/options-ai-service.test.ts`、`web/browser/options-ai-multi-group.test.mjs`、`docs/options.md`、`docs/frontend.md`
+- 功能基线：`651a529b`（`feat(options): 精简期权 AI 提案内容与决策页面布局`，原开发基线 `668a539e`，已无冲突变基至 `v0.286.0` 主线 `d34c2829`）；审查修复：`0754848c`（原 `ffce448c`）；首屏包预算拆分：`53a89008`（原 `9ce27c5c`）
+- 范围：`d34c2829..HEAD`，覆盖 `src/options/ai-context.ts`、`src/options/ai-schema.ts`、`src/options/ai-service.ts`、`web/src/App.tsx`、`web/src/OptionsPage.tsx`、`web/src/options-ai-notice.ts`、`web/src/options-ai-form.ts`、`web/src/OptionsAi.tsx`、`web/src/options-ai.css`、`web/src/styles.css`、`scripts/dev-options-ai.ts`、`test/options-ai-context.test.ts`、`test/options-ai-form.test.ts`、`test/options-ai-service.test.ts`、`web/browser/options-ai-multi-group.test.mjs`、`docs/options.md`、`docs/frontend.md`
 - 等级：R2（调整 AI 提案提示词、Schema 字段上限、飞书提案文案与前端决策页重排，不改动下单执行、风控校验与数据库结构）
-- 审查方式：作者自审；一路独立只读子代理审查（`origin/main..668a539e`）
-- 回滚版本：`v0.285.0`。不改动 `options-ai.sqlite` 表结构、`AiModelOutput` 12 个字段及 `config.json`，执行 `sudo bash install.sh --version v0.285.0` 即可无损回滚。
+- 审查方式：作者自审；一路独立只读子代理审查（原基线 `d768caff..668a539e`）
+- 回滚版本：`v0.286.0`。不改动 `options-ai.sqlite` 表结构、`AiModelOutput` 12 个字段及 `config.json`，执行 `sudo bash install.sh --version v0.286.0` 即可无损回滚。
 
 ## 结论
 

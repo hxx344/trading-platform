@@ -1823,19 +1823,21 @@ for (const future of [true, false]) test(`区块时效：同高度切叉并回�
   s.chain.advance();
   const { block, timestamp, blockHashes, blockTimestamps } = s.chain.state;
   const a = '0x' + 'aa'.repeat(32);
+  // 改写场景两份时间戳都在 24 秒内，只能由同哈希时间矛盾拦截。
+  const intervalSec = future ? 60 : 5;
   blockHashes.set(block, a);
   blockTimestamps.set(block, timestamp + (future ? 120 : 0));
   await s.engine.tick();
   assert.equal(s.engine.views.state().lagging, future);
-  s.advanceClock(60_000);
+  s.advanceClock(intervalSec * 1000);
   blockHashes.set(block, '0x' + 'bb'.repeat(32));
-  blockTimestamps.set(block, timestamp + 60);
+  blockTimestamps.set(block, timestamp + intervalSec);
   await s.engine.tick();
   assert.equal(s.engine.views.state().lagging, false, '新分叉独立核对');
   s.chain.advance(-1);
   await s.engine.tick();
   assert.equal(s.engine.views.state().lagging, true);
-  s.advanceClock(60_000);
+  s.advanceClock(intervalSec * 1000);
   s.chain.advance();
   blockHashes.set(block, a);
   await s.engine.tick();

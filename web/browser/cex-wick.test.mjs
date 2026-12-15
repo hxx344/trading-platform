@@ -381,7 +381,7 @@ function createMockCexWickViews({ configured = true, observeOnly = false, setupE
         : table === 'trades'
           ? [{ venue, symbol, recvMs: now, tradeMs: now, price: '1.852', qty: '15', isBuyerMaker: false }]
           : [{ venue, symbol, recvMs: now, srcMs: now, bid: '1.851', ask: '1.852' }];
-      return { table, items, nextAfter: null, hasMore: table === 'events' };
+      return { table, latest: query.latest, items, nextAfter: null, hasMore: table === 'events' };
     },
     positionOrders(positionId, query) {
       const pos = [closedGatePos, closedBgPos, attentionPos, openPos].find(x => x.id === positionId) ?? closedGatePos;
@@ -568,6 +568,13 @@ describe('cex-wick browser', { concurrency: 2 }, () => {
         await query.click();
         await panel.getByRole('alert').filter({ hasText: /录制读取繁忙.*已过期/ }).waitFor();
         assert.equal(await rows.count(), 50, '同一条件下刷新失败时保留已标明过期的结果');
+        await page.route(exportPath, route => route.fulfill({ status: 200, body: 'null' }), { times: 1 });
+        await query.click();
+        await panel.getByRole('alert').filter({ hasText: /响应无法解析，请重新查询/ }).waitFor();
+        await page.route(exportPath, route => json(route, mock.views.recordingExport({ table: 'events', limit: 50 })), { times: 1 });
+        await query.click();
+        await panel.getByRole('alert').filter({ hasText: /未返回倒序样本.*已过期/ }).waitFor();
+        assert.match(await rows.first().textContent(), /event-60/, '回滚后旧接口的正序响应不能冒充最近样本');
         await table.selectOption('trades');
         assert.equal(await rows.count(), 0);
         assert.equal(await panel.getByRole('alert').count(), 0);
@@ -578,7 +585,7 @@ describe('cex-wick browser', { concurrency: 2 }, () => {
         await venue.selectOption('gate');
         await symbol.fill(' ');
         assert.equal(await query.isDisabled(), true, '逐笔缺合约');
-        assert.equal(recordingReads.filter(url => url.pathname.endsWith('/export')).length, 2);
+        assert.equal(recordingReads.filter(url => url.pathname.endsWith('/export')).length, 4);
         await symbol.fill(' wifusdt ');
         await query.click();
         await rows.first().waitFor();
@@ -594,7 +601,7 @@ describe('cex-wick browser', { concurrency: 2 }, () => {
         assert.equal(await query.isEnabled(), true);
         await query.click();
         await rows.filter({ hasText: 'gate' }).waitFor();
-        await lateReply(stale, { table: 'books', items: [{ venue: 'binance', symbol: 'WIFUSDT', bid: '123' }] });
+        await lateReply(stale, { table: 'books', latest: true, nextAfter: null, items: [{ venue: 'binance', symbol: 'WIFUSDT', bid: '123' }] });
         assert.match(await rows.first().textContent(), /gate.*1\.851/, '迟到的 Binance 响应不能覆盖热点所选的 Gate 盘口');
         await venue.selectOption('binance');
         await table.selectOption('scans');
@@ -610,7 +617,7 @@ describe('cex-wick browser', { concurrency: 2 }, () => {
         const inFlight = await refreshing.taken;
         await toggle.click();
         await toggle.getByText('展开详情').waitFor();
-        await lateReply(inFlight, mock.views.recordingExport({ table: 'scans' }));
+        await lateReply(inFlight, mock.views.recordingExport({ table: 'scans', latest: true }));
         const foldedCount = recordingReads.length;
         await hidden(page, true);
         await hidden(page, false);

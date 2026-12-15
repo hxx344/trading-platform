@@ -13,6 +13,7 @@ import type {
   WickMode,
   WickPositionRecord,
   WickPositionStatus,
+  WickRecordingExportResult,
   WickRecordingExportTable,
   WickSymbolBudgetState,
   WickTierProfile,
@@ -292,6 +293,18 @@ export function buildRecordingSamplePath({ table, venue, symbol }: RecordingSamp
   if (venue !== 'all') qs.set('venue', venue);
   if (contract) qs.set('symbol', contract);
   return { ok: true, path: `/api/cex-wick/recording/export?${qs}` };
+}
+
+export function parseRecordingSample(raw: unknown, table: WickRecordingExportTable): WickRecordingExportResult {
+  const result = raw as WickRecordingExportResult;
+  if (result?.latest !== true || result.nextAfter !== null) {
+    throw new Error('服务未返回倒序样本，请刷新页面后重试');
+  }
+  if (result.table !== table || !Array.isArray(result.items) || result.items.length > 50 ||
+      result.items.some(item => !item || typeof item !== 'object')) {
+    throw new Error('录制样本格式异常，请重新查询');
+  }
+  return result;
 }
 
 export function filterUniverseEntries(

@@ -14,6 +14,7 @@ import {
   hasActiveWickEngine,
   initialSetupForm,
   liveStartConfirmText,
+  parseRecordingSample,
   parseSymbolListText,
   validateDraft,
   validateSetupForm,
@@ -35,6 +36,15 @@ test('录制最近样本按表校验场所和合约，逐笔及盘口缺任一�
       });
     }
   }
+});
+
+test('录制样本拒绝回滚服务器给出的正序页，包括没有下一页的短结果', () => {
+  const page = { table: 'events', items: [{ id: 1 }, { id: 2 }], nextAfter: null, hasMore: false };
+  assert.throws(() => parseRecordingSample(page, 'events'), /刷新页面/);
+  const sample = { ...page, latest: true, items: page.items.slice().reverse() };
+  assert.throws(() => parseRecordingSample({ ...sample, nextAfter: '2' }, 'events'), /刷新页面/);
+  assert.throws(() => parseRecordingSample(sample, 'scans'), /格式异常/);
+  assert.equal(parseRecordingSample(sample, 'events'), sample);
 });
 
 test('录制事件与扫描可按场所或合约独立筛选，只允许接针场所和 1–24 位字母数字', () => {

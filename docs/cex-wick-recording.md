@@ -10,7 +10,7 @@
 
 把录制摘要、会话、样本和导出从交易线程移到独立只读线程。管理器保留模块可用性检查，HTTP 仍只接受登录会话。读取器仅接收固定录制库路径及已校验的参数，合并同类刷新，限制队列、单次耗时和响应量。跨五分钟块的窗口按实际行键计数，完整块使用元数据。录制库表结构、写入线程、保留期与交易账本均不变。
 
-涉及 `src/cex-wick/recording-store.ts`、新增的录制读取器与 worker、`http.ts`、`engine.ts`、`worker-main.ts`、`worker-protocol.ts` 和 `src/service/cex-wick.ts` 的录制入口。页面仅涉及 `web/src/CexWickPage.tsx`、`cex-wick-form.ts` 及相应表单和浏览器场景。测试覆盖 `test/cex-wick-recording.test.ts`、交易线程替身与 `test/architecture.test.ts` 的 worker 入口登记。
+涉及 `src/cex-wick/recording-store.ts`、新增的录制读取器与 worker、`types.ts` 的样本标记、`http.ts`、`engine.ts`、`worker-main.ts`、`worker-protocol.ts` 和 `src/service/cex-wick.ts` 的录制入口。页面仅涉及 `web/src/CexWickPage.tsx`、`cex-wick-form.ts` 及相应表单和浏览器场景。测试覆盖 `test/cex-wick-recording.test.ts`、交易线程替身与 `test/architecture.test.ts` 的 worker 入口登记。
 
 ## 失败与回滚
 
@@ -24,7 +24,7 @@
 
 - `/api/cex-wick/recording/summary?hours=24` 使用含两端的毫秒窗口。会话按时间交集、事件和扫描按发生时间、行情按接收键 `k` 过滤。完整腿汇总 `row_count`，跨端点的块只解压一次，同块已计的完整腿跳过。行情数量包含断点，首末时间取窗口内实际行情或事件。每次查询在一个只读 SQLite 快照中完成。
 - `sessions?limit=15` 仍返回数组。摘要与会话面板展开后每 30 秒刷新，收起后移除订阅，切换筛选时作废样本。在途同参查询合并，最近一次成功摘要按查询起点最多复用 2 秒。页面显示统计截止时间，失败时提示旧结果可能过期。
-- `export` 默认按事件或扫描的 `id`、盘口或逐笔的 `k` 升序，以 `after` 排他续页。指定 `latest=1` 时只看最近一批，最多 50 条，不能与 `after` 合用。事件和扫描按时间倒序，同毫秒按 `id` 倒序，盘口和逐笔按 `k` 倒序。样本的 `hasMore` 表示有更早数据，`nextAfter` 固定为空。
+- `export` 默认按事件或扫描的 `id`、盘口或逐笔的 `k` 升序，以 `after` 排他续页。指定 `latest=1` 时只看最近一批，最多 50 条，不能与 `after` 合用。事件和扫描按时间倒序，同毫秒按 `id` 倒序，盘口和逐笔按 `k` 倒序。倒序归并保留旧表中比分块更新的记录。样本返回 `latest: true`，`hasMore` 表示有更早数据，`nextAfter` 固定为空。回滚后旧服务缺少样本标记，已打开的新页面会拒绝正序响应并提示刷新。
 - 扫描的场所与合约须命中同一条明细，先选扫描再分页。有筛选时计数只包含命中明细，L205 以隔离合约去重。扫描样本只传摘要，正序导出带完整匹配明细。合约统一为大写英文字母与数字，最长 24 位，`kind` 仅适用于事件。
 - 每个活动入口按需启动一个只读 worker，空闲 35 秒退出，老生代堆上限 128 MiB。最多容纳 4 个不同任务，每个任务最多 8 个等待者，导出最多 2 个。单次排队加查询限时 8 秒。停止或超时会终止线程，等旧线程退出才补建，原生 SQLite 调用退出可能晚于请求超时。单个请求取消不影响同组请求，未开始且已无人等待的任务移出队列。
 - 单页最多 4,000 条扫描明细、2 MiB 事件详情。超出时按整次扫描或整条事件续页。普通行情页按 1 MiB 压缩数据分批，至少允许一个合法块，单块及最近样本的压缩预算为 16 MiB。单条或样本超预算、响应超过 3 MiB 时返回 413，查询拥塞、超时或读库失败返回 503。

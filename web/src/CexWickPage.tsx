@@ -51,6 +51,7 @@ import {
   fmtUsd,
   hasActiveWickEngine,
   liveStartConfirmText,
+  parseRecordingSample,
   POSITION_STATUS_LABELS,
   POSITION_STATUS_TONES,
   RECORDING_EVENT_LABELS,
@@ -1688,10 +1689,11 @@ function HistoryTab({
   </div>;
 }
 
-function RecordingReadStatus({ label, resource }: { label: string; resource: ResourceSnapshot<unknown> }) {
+function RecordingReadStatus({ label, resource, manual }: { label: string; resource: ResourceSnapshot<unknown>; manual?: boolean }) {
   const failure = readFailure(resource);
   if (failure) return <Callout tone={resource.data ? 'warning' : 'error'}>
-    {label}读取失败，{failure}{resource.data ? '。当前显示上次结果，数据可能已过期。' : ''}
+    {label}读取失败，{manual ? failure.replace(/稍后自动重试$/, '请重新查询') : failure}
+    {resource.data ? '。当前显示上次结果，数据可能已过期。' : ''}
   </Callout>;
   if (resource.status === 'ready') return null;
   return <span className="small-note">{resource.data ? `正在更新${label}，当前显示上次结果` : `正在读取${label}…`}</span>;
@@ -1726,14 +1728,7 @@ function RecordingExplorerPanel({ state, onExpired }: { state: WickStateView; on
     intervalMs: null,
     timeoutMs: 15_000,
     onExpired,
-    parse(raw) {
-      const result = raw as WickRecordingExportResult;
-      if (result?.table !== table || !Array.isArray(result.items) || result.items.length > 50 ||
-          result.items.some(item => !item || typeof item !== 'object')) {
-        throw new Error('录制样本格式异常，请重新查询');
-      }
-      return result;
-    },
+    parse: raw => parseRecordingSample(raw, table),
   });
   const exportRes = samples.data;
   const exporting = samplePath !== null && samples.status === 'loading';
@@ -1881,7 +1876,7 @@ function RecordingExplorerPanel({ state, onExpired }: { state: WickStateView; on
         </div>
 
         {!sample.ok ? <span className="small-note">{sample.error}</span> : null}
-        {samplePath ? <RecordingReadStatus label="录制样本" resource={samples} /> : null}
+        {samplePath ? <RecordingReadStatus label="录制样本" resource={samples} manual /> : null}
 
         {exportRes ? (
           exportRes.items.length === 0 ? (

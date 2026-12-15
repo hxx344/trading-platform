@@ -1070,7 +1070,7 @@ export function queryWickRecordingSummary(dbFile: string, hoursRaw: number, nowM
       else books += count;
       track(Math.floor(minK / WICK_RECORDING_SEQ_PER_MS), Math.floor(maxK / WICK_RECORDING_SEQ_PER_MS));
     };
-    type Counts = { sym_id: number; stream: number; n: number; first: number; last: number };
+    type Counts = { sym_id: number; n: number; first: number; last: number };
     for (const table of ['rec_books', 'rec_agg_trades']) {
       const rows = db.prepare(`
         SELECT sym_id, COUNT(*) AS n, MIN(k) AS first, MAX(k) AS last FROM ${table}
@@ -1080,10 +1080,15 @@ export function queryWickRecordingSummary(dbFile: string, hoursRaw: number, nowM
     }
     if (hasChunkTables(db)) {
       const full = db.prepare(`
-        SELECT stream, sym_id, SUM(row_count) AS n, MIN(k_min) AS first, MAX(k_max) AS last
-        FROM rec_chunk_legs WHERE k_min >= ? AND k_max < ? GROUP BY stream, sym_id
-      `).iterate(fromK, untilK) as IterableIterator<Counts>;
-      for (const r of full) addRows(r.sym_id, r.stream >= WICK_REC_STREAM_GATE_TRADE, r.n, r.first, r.last);
+        SELECT stream, sym_id, SUM(l.row_count) AS n, MIN(k_min) AS first, MAX(k_max) AS last,
+               COUNT(*) != COUNT(c.id) AS missing
+        FROM rec_chunk_legs l LEFT JOIN rec_chunks c ON c.id = l.chunk_id
+        WHERE k_min >= ? AND k_max < ? GROUP BY stream, sym_id
+      `).iterate(fromK, untilK) as IterableIterator<Counts & { stream: number; missing: number }>;
+      for (const r of full) {
+        if (r.missing) throw new Error('录制分块缺失');
+        addRows(r.sym_id, r.stream >= WICK_REC_STREAM_GATE_TRADE, r.n, r.first, r.last);
+      }
 
       // A single compressed block can contain many legs. Decode it once, ignoring
       // the fully covered legs already counted above and rows outside the window.
@@ -1294,13 +1299,16 @@ export function queryWickRecordingExport(
 ): WickRecordingExportResult {
   checkExportFilters(query);
   const latest = query.latest === true;
+  // Old servers silently ignore latest=1. A new page must be able to tell
+  // a genuine sample from an ordinary forward page, even if it has no cursor.
+  const result = latest ? { table: query.table, latest: true as const } : { table: query.table };
   const maxLimit = latest ? SAMPLE_MAX_LIMIT : query.table === 'scans' ? EXPORT_SCANS_MAX_LIMIT : EXPORT_MAX_LIMIT;
   const limit = Math.max(1, Math.min(maxLimit, query.limit ?? Math.min(EXPORT_DEFAULT_LIMIT, maxLimit)));
   const fromBound = query.from !== null && query.from !== undefined ? Math.max(0, Math.min(EXPORT_MAX_TS_MS, Math.floor(query.from))) : null;
   const toBound = query.to !== null && query.to !== undefined ? Math.max(0, Math.min(EXPORT_MAX_TS_MS, Math.floor(query.to))) : null;
   const afterNum = query.after !== null && query.after !== undefined ? Number(query.after) : null;
   const db = openReadOnlyIfExists(dbFile);
-  if (!db) return { table: query.table, items: [], nextAfter: null, hasMore: false };
+  if (!db) return { ...result, items: [], nextAfter: null, hasMore: false };
 
   try {
     if (query.table === 'events') {
@@ -1366,7 +1374,7 @@ export function queryWickRecordingExport(
         };
       });
       const last = page[page.length - 1];
-      return { table: 'events', items, nextAfter: !latest && hasMore && last ? String(last.id) : null, hasMore };
+      return { ...result, items, nextAfter: !latest && hasMore && last ? String(last.id) : null, hasMore };
     }
 
     if (query.table === 'scans') {
@@ -1461,17 +1469,20 @@ export function queryWickRecordingExport(
         })),
       }));
       const last = page[page.length - 1];
-      return { table: 'scans', items, nextAfter: !latest && hasMore && last ? String(last.id) : null, hasMore };
+      return { ...result, items, nextAfter: !latest && hasMore && last ? String(last.id) : null, hasMore };
     }
 
     const symRow = db.prepare('SELECT id FROM rec_symbols WHERE symbol = ?').get(query.symbol!) as { id: number } | undefined;
-    if (!symRow) return { table: query.table, items: [], nextAfter: null, hasMore: false };
+    if (!symRow) return { ...result, items: [], nextAfter: null, hasMore: false };
 
     const lowerExclusive = Math.max(
       afterNum ?? -1,
       fromBound !== null ? fromBound * WICK_RECORDING_SEQ_PER_MS - 1 : -1,
     );
     const upperExclusive = toBound !== null ? (toBound + 1) * WICK_RECORDING_SEQ_PER_MS : Number.MAX_SAFE_INTEGER;
+    // Only forward pagination stops at the last decoded chunk. In reverse
+    // order the legacy table may contain newer rows written during a rollback.
+    const legacyCeiling = (horizon: number | null) => latest ? Number.MAX_SAFE_INTEGER : horizon ?? Number.MAX_SAFE_INTEGER;
 
     if (query.table === 'books') {
       const venueCode: RecordingVenueCode = query.venue === 'gate' ? 1 : query.venue === 'bitget' ? 2 : 0;
@@ -1482,7 +1493,7 @@ export function queryWickRecordingExport(
         WHERE venue = ? AND sym_id = ? AND k > ? AND k < ? AND k <= ?
         ORDER BY k ${latest ? 'DESC' : 'ASC'}
         LIMIT ?
-      `).all(venueCode, symRow.id, lowerExclusive, upperExclusive, chunked.horizon ?? Number.MAX_SAFE_INTEGER, limit + 1) as unknown as WickRecBookRow[]);
+      `).all(venueCode, symRow.id, lowerExclusive, upperExclusive, legacyCeiling(chunked.horizon), limit + 1) as unknown as WickRecBookRow[]);
       const { page, hasMore, nextAfter } = mergeExportPage(legacy, chunked, limit, latest);
       const items = page.map(r => ({
         venue: query.venue,
@@ -1496,7 +1507,7 @@ export function queryWickRecordingExport(
         askQty: r.askQty,
         gap: r.bid === null && r.ask === null,
       }));
-      return { table: 'books', items, nextAfter, hasMore };
+      return { ...result, items, nextAfter, hasMore };
     }
 
     const tVenueCode: 1 | 2 = query.venue === 'bitget' ? 2 : 1;
@@ -1508,7 +1519,7 @@ export function queryWickRecordingExport(
       WHERE venue = ? AND sym_id = ? AND k > ? AND k < ? AND k <= ?
       ORDER BY k ${latest ? 'DESC' : 'ASC'}
       LIMIT ?
-    `).all(tVenueCode, symRow.id, lowerExclusive, upperExclusive, chunked.horizon ?? Number.MAX_SAFE_INTEGER, limit + 1) as {
+    `).all(tVenueCode, symRow.id, lowerExclusive, upperExclusive, legacyCeiling(chunked.horizon), limit + 1) as {
       k: number; tradeMs: number | null; aggTradeId: number | null; price: string | null; qty: string | null; maker: number | null;
     }[]).map((r): WickRecTradeRow => ({
       k: r.k,
@@ -1531,7 +1542,7 @@ export function queryWickRecordingExport(
       isBuyerMaker: r.isBuyerMaker,
       gap: r.price === null && r.qty === null,
     }));
-    return { table: 'trades', items, nextAfter, hasMore };
+    return { ...result, items, nextAfter, hasMore };
   } finally {
     db.close();
   }

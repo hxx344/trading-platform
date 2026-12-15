@@ -382,14 +382,22 @@ test('最新盘口和逐笔按 k 倒序取满 50 条，旧表与分块混读时�
         trades: rows.map(row => ({ ...row, tradeMs: null, price: '2', qty: '2', aggTradeId: null, isBuyerMaker: false })),
       }).ok, true);
     }
+    // A rollback can leave newer rows in the legacy tables. The latest chunk
+    // alone fills an exact page, but its max key must not cap these rows.
+    const newer = keys[keys.length - 1]! + 1;
+    keys.push(newer);
+    store.db.prepare('INSERT INTO rec_books(venue, sym_id, k) VALUES(1, 1, ?)').run(newer);
+    store.db.prepare('INSERT INTO rec_agg_trades(venue, sym_id, k) VALUES(1, 1, ?)').run(newer);
     for (const table of ['books', 'trades'] as const) {
       const query = { table, venue: 'gate' as const, symbol: 'ABC' };
       const latest = queryWickRecordingExport(file, { ...query, latest: true });
+      assert.equal(latest.latest, true);
       const extract = (rows: unknown[]) => rows.map(r => (r as { k: number }).k);
       assert.deepEqual(extract(latest.items), keys.slice(-50).reverse());
       assert.equal(latest.nextAfter, null);
       assert.deepEqual(extract(queryWickRecordingExport(file, { ...query, latest: true, to: 300_000 }).items), keys.slice(0, 21).reverse());
       const exact = queryWickRecordingExport(file, { ...query, latest: true, limit: 20 }, 1);
+      assert.equal(extract(exact.items)[0], newer);
       assert.deepEqual(extract(exact.items), keys.slice(-20).reverse());
       assert.equal(exact.hasMore, true);
       const all: number[] = [];
@@ -406,6 +414,7 @@ test('最新盘口和逐笔按 k 倒序取满 50 条，旧表与分块混读时�
     }
     store.db.exec('DELETE FROM rec_chunks WHERE id = 1');
     assert.throws(() => queryWickRecordingExport(file, { table: 'books', venue: 'gate', symbol: 'ABC' }), /录制分块缺失/);
+    assert.throws(() => queryWickRecordingSummary(file, 1, 900_001), /录制分块缺失/);
   } finally {
     store.close();
     cleanDir(dir);
@@ -433,6 +442,8 @@ test('事件和扫描按时间取最新、同毫秒按 id 倒序，筛选先于�
     for (const table of ['events', 'scans']) {
       const filters = `table=${table}&venue=gate&symbol=abc`;
       const first = query(`${filters}&limit=1`);
+      assert.ok(!('latest' in first));
+      assert.equal(query(`${filters}&latest=1`).latest, true);
       assert.equal(first.nextAfter, '2');
       const ids = (params: string) => query(params).items.map(x => (x as { id: number }).id);
       assert.deepEqual(ids(`${filters}&after=2`), [3, 4]);
@@ -565,6 +576,7 @@ test('只读线程不建库，合并等待者可独立取消，过载、超时�
     assert.equal(await reader.recordingSummary(24), missing, '短时间同窗统计合并');
     await Promise.all(other);
     assert.deepEqual(await reader.recordingSessions(15), []);
+    assert.equal((await reader.recordingExport({ table: 'events', latest: true })).latest, true);
     assert.deepEqual(readdirSync(dir), []);
     await assert.rejects(slow.recordingSummary(1), { code: 'recording_timeout' });
     slow.close();

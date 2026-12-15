@@ -975,7 +975,10 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
       }
       // 日志密集时读取块头可能耗尽预算，缩小终点，至少能越过普通重叠区间。
       const maxBlocks = TOKEN_REGIME_LOG_CHUNK_BLOCKS * TOKEN_REGIME_LOG_MAX_CHUNKS_PER_POLL;
-      const budget = Math.max(TOKEN_REGIME_LOG_OVERLAP_BLOCKS + 1, Math.min(params.retryBlocks ?? maxBlocks, maxBlocks));
+      const minimum = TOKEN_REGIME_LOG_OVERLAP_BLOCKS + 1;
+      const budget = Math.max(minimum, Math.min(params.retryBlocks ?? maxBlocks, maxBlocks));
+      // 最小片成功后先增加片数，再扩大单次请求，以便限制单次跨度的节点也能持续推进。
+      const chunkBlocks = budget <= minimum * TOKEN_REGIME_LOG_MAX_CHUNKS_PER_POLL ? minimum : TOKEN_REGIME_LOG_CHUNK_BLOCKS;
       const lastBlock = Math.min(latestBlock, firstBlock + budget - 1);
       const tip = await readBlock(lastBlock);
       const first = firstBlock === lastBlock ? tip : await readBlock(firstBlock);
@@ -985,8 +988,8 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
       const headers = new Map([[firstBlock, first], [lastBlock, tip]]);
       const events: RawTransferLog[] = [];
       let endpointLabel = latestHex.endpointLabel;
-      for (let fromBlock = firstBlock; fromBlock <= lastBlock; fromBlock += TOKEN_REGIME_LOG_CHUNK_BLOCKS) {
-        const toBlock = Math.min(lastBlock, fromBlock + TOKEN_REGIME_LOG_CHUNK_BLOCKS - 1);
+      for (let fromBlock = firstBlock; fromBlock <= lastBlock; fromBlock += chunkBlocks) {
+        const toBlock = Math.min(lastBlock, fromBlock + chunkBlocks - 1);
         const logRes = await rpcCall<Array<{
           address: string;
           topics: string[];

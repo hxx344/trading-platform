@@ -255,6 +255,18 @@ test('单币刷新不能冒充全量刷新，停用或不存在的目标不报�
   assert.equal((await full).refreshed, false);
   assert.ok(!calls.includes('abc/1h'));
   assert.equal(health()?.error, 'fixture limited');
+  clients.fetchDexScreenerBatch = async () => ({ byAddress: new Map(), error: null });
+  await feed.refreshNow('abc');
+  assert.equal(health()?.ok, true, '单币已覆盖全池合约，允许恢复 DEX 健康');
+  assert.equal(health()?.at, clock);
+  feed.saveWatchedToken({ ...token, chains: [
+    { chainId: 1, tokenAddress: '0x' + '56'.repeat(20), decimals: 18, blockscoutBaseUrl: null },
+  ] });
+  clients.fetchDexScreenerBatch = async () => ({ byAddress: new Map(), error: 'fixture partial' });
+  await feed.pollOnce();
+  clients.fetchDexScreenerBatch = async () => ({ byAddress: new Map(), error: null });
+  await feed.refreshNow('abc');
+  assert.equal(health()?.error, 'fixture partial', '局部恢复不能解除其他绑定失败');
   await feed.refreshNow({ tokenId: token.id, samplingEnabled: false });
   calls.length = 0;
   assert.equal((await feed.refreshNow(token.id)).refreshed, false);

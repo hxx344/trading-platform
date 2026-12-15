@@ -487,15 +487,15 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     }
   }
 
-  function buildRadarRows(at: number, binanceOiMap: BinanceOiBatch): RadarRowView[] {
-    const watchedBySym = new Map<string, string>();
+  function buildRadarRows(at: number, binanceOiMap: BinanceOiBatch, phase: 'preview' | 'publish'): RadarRowView[] {
+    const watchedBySym = new Map<string, string[]>();
     for (const w of store.listWatchedTokens()) {
-      watchedBySym.set(normalizeSymbol(w.symbol), w.id);
+      const symbol = normalizeSymbol(w.symbol);
+      watchedBySym.set(symbol, [...(watchedBySym.get(symbol) ?? []), w.id]);
     }
 
     const live = options.perpetualQuotes?.() ?? [];
     const liveValid = live.filter(q => q.comparable !== false && q.delisting !== true && isFreshPerpTime(q.receivedAt, at));
-    perpSourceMode = liveValid.length > 0 ? 'monitor_perpetual' : 'public_rest_fallback';
 
     const byBase = new Map<string, PerpetualQuote[]>();
     for (const q of liveValid) {
@@ -508,7 +508,9 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     const out: RadarRowView[] = [];
     for (const symbol of new Set([...byBase.keys(), ...bulkRowsByBase.keys()])) {
       const monitor = byBase.get(symbol) ?? [];
-      const quotes = liveQuotesForSymbol(symbol, at, watchedBySym.get(symbol), monitor);
+      const tokenIds = watchedBySym.get(symbol) ?? [];
+      const tokenId = tokenIds.at(-1);
+      const quotes = liveQuotesForSymbol(symbol, at, tokenId, monitor);
       if (!quotes.length) continue;
       const assetClass = monitor.find(q => q.assetClass && q.assetClass !== 'crypto')?.assetClass?.toLowerCase()
         ?? (symbol.startsWith('EQUITY:') ? 'equity' : 'crypto');
@@ -549,7 +551,18 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
           pairedVolumeUsd += volume;
         }
       }
-      updateRing(symbol, at, price, oiByVenue);
+      if (phase === 'publish') {
+        // 单币刷新也会发布全市场雷达。非目标观察币虽不拉历史，已发布的各合约费率同样不能倒退。
+        for (const id of tokenIds) {
+          const watermarks = getOrInitRuntime(id, symbol).fundingWatermarks;
+          for (const q of quotes) {
+            if (q.fundingRate8h === null || !isFreshPerpTime(q.fundingAt, at)) continue;
+            const key = `${q.exchange}:${q.symbol}`;
+            watermarks.set(key, Math.max(q.fundingAt, watermarks.get(key) ?? 0));
+          }
+        }
+        updateRing(symbol, at, price, oiByVenue);
+      }
       const ring = ringBySymbol.get(symbol) ?? [];
       const p5 = findPointNear(ring, at - 5 * 60_000, 3 * 60_000);
       const p15 = findPointNear(ring, at - 15 * 60_000, 5 * 60_000);
@@ -607,7 +620,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
         venues: quotes.map(q => q.exchange).sort(),
         tags,
         intensity,
-        watchedTokenId: watchedBySym.get(symbol) ?? null,
+        watchedTokenId: tokenId ?? null,
         // 雷达缓存为整行，参与合计的 REST OI/成交额、价格和费率任一过期即撤下。
         updatedAt: Math.min(at, oiSourceAt, ...rest.map(r => r.updatedAt), ...quotes.map(q => q.updatedAt),
           ...quotes.map(q => q.fundingRate8h !== null ? q.fundingAt ?? at : at)),
@@ -615,6 +628,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     }
 
     out.sort((a, b) => b.intensity - a.intensity || (b.oiUsd ?? 0) - (a.oiUsd ?? 0) || a.symbol.localeCompare(b.symbol));
+    if (phase === 'publish') perpSourceMode = liveValid.length > 0 ? 'monitor_perpetual' : 'public_rest_fallback';
     return out;
   }
 
@@ -1116,7 +1130,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     });
 
     // 先初筛一轮，挑出 Top 20 候选币和观察池币种补查 Binance 单币 OI
-    const preliminary = buildRadarRows(now(), new Map());
+    const preliminary = buildRadarRows(now(), new Map(), 'preview');
     const watchedList = store.listWatchedTokens().filter(t => t.enabled);
     const targetTokens = opts.targetTokenId
       ? watchedList.filter(t => t.id === opts.targetTokenId)
@@ -1132,7 +1146,7 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     ].slice(0, 20);
     const bnOiMap = await clients.fetchBinanceOpenInterestBatch(binanceOiTargets, pollSignal).catch(() => new Map<string, number>());
     if (interrupted()) return incomplete();
-    radarRows = buildRadarRows(now(), bnOiMap);
+    radarRows = buildRadarRows(now(), bnOiMap, 'publish');
 
     // 2. DexScreener 批量合包（所有观察币链合约一次合并请求）
     const allChainAddrs = targetTokens.flatMap(t => t.chains);
@@ -1343,17 +1357,18 @@ export function createTokenRegimeFeed(options: TokenRegimeFeedOptions = {}): Tok
     }
     if (!opts.targetTokenId) resumeTokenId = null;
     if (opts.targetTokenId) {
-      // 单币刷新不代表其他已启用合约的 DEX 请求已恢复，也不能清除全量轮询超时。
-      const shared = sourceHealth.filter(s => s.key === 'poll' || s.key === 'dexscreener');
-      const dex = health.find(s => s.key === 'dexscreener');
-      sourceHealth = [
-        ...health.filter(s => s.key !== 'dexscreener'),
-        ...shared.filter(s => s.key !== 'dexscreener' || !dex?.degraded),
-        ...(dex?.degraded ? [dex] : []),
-      ];
-    } else {
-      sourceHealth = health;
+      // 单币刷新覆盖了全部启用的链绑定时，DEX 状态可以更新，但全量轮询超时仍保留。
+      const allDexCovered = watchedList.every(t => !t.chains.length || t.id === opts.targetTokenId);
+      const previousDex = sourceHealth.find(s => s.key === 'dexscreener');
+      const dexIndex = health.findIndex(s => s.key === 'dexscreener');
+      if (!allDexCovered && !health[dexIndex].degraded) {
+        health[dexIndex] = previousDex?.at != null ? previousDex : {
+          ...health[dexIndex], at: null, ok: false, degraded: true, detail: '等待全部启用合约完成 DEX 采样',
+        };
+      }
+      health.push(...sourceHealth.filter(s => s.key === 'poll'));
     }
+    sourceHealth = health;
     return true;
   }
 

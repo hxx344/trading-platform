@@ -152,7 +152,7 @@ test('1000 → 1250 只限制终点；部分失败、重启、重叠、轻重组
   });
 });
 
-test('持续拒绝大分片的节点，重启后从原游标缩至 10 块、3 块，保留重叠并逐块追上', async () => {
+test('持续拒绝大分片的节点，重启后从原游标缩至 10 块、3 块，保留重叠并分片追上', async () => {
   await withTempDir('regime-retry-', async dir => {
     const { state, newClient, when } = chainFixture();
     state.maxSpan = 3;
@@ -173,11 +173,11 @@ test('持续拒绝大分片的节点，重启后从原游标缩至 10 块、3 �
       store = createTokenRegimeStore({ dir });
       feed = open();
       state.tip = 1250;
-      for (let last = 1247; last <= 1250; last++) {
+      for (const last of [1247, 1250]) {
         await feed.pollOnce();
         assert.equal(store.getOnchainCursor(1, address)?.lastBlock, last);
       }
-      assert.deepEqual(state.spans, [[1245, 1284], [1245, 1284], [1245, 1254], [1245, 1247], [1246, 1248], [1247, 1249], [1248, 1250]]);
+      assert.deepEqual(state.spans, [[1245, 1284], [1245, 1284], [1245, 1254], [1245, 1247], [1246, 1248], [1249, 1250]]);
       assert.equal(store.getOnchainCursor(1, address)?.truncated, false);
       assert.deepEqual(store.queryOnchainTransfers('cap', 0).map(t => t.txHash), [hash(1249)]);
       state.moveOnFork = true;
@@ -185,11 +185,50 @@ test('持续拒绝大分片的节点，重启后从原游标缩至 10 块、3 �
       for (let i = 0; i < 4; i++) await feed.pollOnce();
       assert.equal(store.getOnchainCursor(1, address)?.lastBlock, 1241, '轻重组先重扫 1239–1241');
       assert.deepEqual(feed.detailView('cap', '24h', '1h').onchain.transfers.map(t => t.blockNumber), [1240]);
-      for (let i = 0; i < 9; i++) await feed.pollOnce();
+      for (let i = 0; i < 2; i++) await feed.pollOnce();
       assert.equal(store.getOnchainCursor(1, address)?.lastBlock, 1250);
       assert.deepEqual(store.queryOnchainTransfers('cap', 0).map(t => [t.txHash, t.blockNumber]), [[hash(1249), 1240]]);
     } finally { feed.close(); }
   });
+});
+
+test('节点恢复后在增长的链头下重新扩容，失败不越过日志且每轮最多三片', async t => {
+  const { state, newClient, when } = chainFixture();
+  const store = createTokenRegimeStore();
+  const feed = createTokenRegimeFeed({ store, clients: newClient(), now: () => when(state.tip) });
+  t.after(() => feed.close());
+  feed.saveWatchedToken(token);
+  store.upsertOnchainCursor({
+    chainId: 1, tokenAddress: address, lastBlock: 1000, lastBlockHash: hash(1000), lastScanAt: when(1000), lastError: null,
+  });
+  state.maxSpan = 3;
+  let last = 1000;
+  for (let i = 0; i < 16; i++) {
+    if (i === 4) state.maxSpan = Infinity;
+    state.tip += 5;
+    state.spans.length = 0;
+    await feed.pollOnce();
+    const cur = store.getOnchainCursor(1, address)!;
+    assert.ok(state.spans.length >= 1 && state.spans.length <= 3);
+    let next = last - 1;
+    for (const [from, through] of state.spans) {
+      assert.equal(from, next);
+      assert.ok(through >= from && through - from < 40);
+      next = through + 1;
+    }
+    if (i < 3) {
+      assert.equal(cur.lastBlock, last);
+      assert.ok(cur.lastError);
+    } else {
+      assert.equal(cur.lastError, null);
+      assert.equal(cur.lastBlock, next - 1);
+      assert.ok(cur.lastBlock > last);
+      last = cur.lastBlock;
+      if (!cur.truncated) break;
+    }
+  }
+  assert.equal(last, state.tip);
+  assert.deepEqual(store.queryOnchainTransfers('cap', 0).map(t => t.blockNumber), [1249, 1236, 1118, 1001]);
 });
 
 test('校验游标后、读取本轮终点前发生重组，不越过孤块并在下轮替换', async t => {

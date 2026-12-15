@@ -146,12 +146,13 @@ test('Binance 费率来源择新，同刻优先 monitor，雷达、观察池、�
   }
 });
 
-for (const origin of ['monitor', 'premiumIndex'] as const) {
-  test(`历史先失败再恢复，${origin} 乱序旧费率不能写入 1h/4h 空桶并在下一小时误报`, async t => {
+for (const [origin, target] of [['monitor', null], ['premiumIndex', null], ['monitor', 'a']] as const) {
+  const scenario = target ? '单刷 A 只在雷达发布 BN' : '历史先失败再恢复';
+  test(`${scenario}，${origin} 乱序旧费率不能写入 1h/4h 空桶并在下一小时误报`, async t => {
     const { f, clients } = fixture();
     f.now = f.sourceAt = bucket + 58 * 60_000;
     f.binanceHours = null;
-    f.noKlines = true;
+    f.noKlines = target === null;
     const quote = binanceMonitor(f.now);
     const store = createTokenRegimeStore();
     const sent: string[] = [];
@@ -165,7 +166,15 @@ for (const origin of ['monitor', 'premiumIndex'] as const) {
     feed.saveAlerts({ expectedRevision: config.revision, config: {
       ...config.config, enabled: true, regimeSwitchEnabled: false, fundingCollapseEnabled: true,
     } });
-    assert.equal((await feed.pollOnce()).watchlist[0].fundingRate8h, 0);
+    if (target) {
+      feed.saveWatchedToken({ symbol: 'A', chains: [] });
+      feed.saveWatchedToken({ id: 'bn-alt', symbol: 'BN', chains: [] });
+      const { refreshed, state } = await feed.refreshNow(target);
+      assert.equal(refreshed, true);
+      assert.equal(state.radar.find(r => r.symbol === 'BN')!.fundingRate8h, 0);
+    } else {
+      assert.equal((await feed.pollOnce()).watchlist[0].fundingRate8h, 0);
+    }
     assert.equal(store.getMaxPerpBucketTs('bn', 'binance', '1h'), null);
     f.noKlines = false;
     f.now += 60_000;
@@ -174,7 +183,7 @@ for (const origin of ['monitor', 'premiumIndex'] as const) {
     quote.fundingRate = origin === 'monitor' ? 0.0009 : null;
     f.binanceHours = origin === 'premiumIndex' ? 4 : null;
     f.premiumRate = '0.00045';
-    assert.equal((await feed.pollOnce()).watchlist[0].fundingRate8h, null);
+    const restored = (await feed.pollOnce()).watchlist.filter(r => r.symbol === 'BN').map(r => r.fundingRate8h);
     const recovered = (['1h', '4h'] as const).map(interval => {
       const [saved] = store.queryPerpBars('bn', interval, bucket, f.now);
       return [saved.closePrice, saved.fundingRate8h, saved.fundingAt];
@@ -182,10 +191,40 @@ for (const origin of ['monitor', 'premiumIndex'] as const) {
     f.now = f.sourceAt = f.lastBar = quote.receivedAt = quote.fundingAt = bucket + hour;
     quote.fundingRate = 0;
     f.binanceHours = null;
-    assert.equal((await feed.pollOnce()).watchlist[0].fundingRate8h, 0);
-    assert.deepEqual({ recovered, sent }, { recovered: [[5, null, null], [5, null, null]], sent: [] });
+    assert.equal((await feed.pollOnce()).watchlist.find(r => r.symbol === 'BN')!.fundingRate8h, 0);
+    assert.deepEqual({ restored, recovered, sent }, {
+      restored: target ? [null, null] : [null], recovered: [[5, null, null], [5, null, null]], sent: [],
+    });
   });
 }
+
+test('读接口和中断的预筛不提交雷达来源、价格历史或费率水位', async t => {
+  const { f, clients } = fixture();
+  f.binanceHours = null;
+  const quote = binanceMonitor(f.now);
+  const feed = createTokenRegimeFeed({ clients, now: () => f.now, perpetualQuotes: () => [quote] });
+  t.after(() => feed.close());
+  feed.saveWatchedToken({ symbol: 'BN', chains: [] });
+  assert.equal(feed.stateView().watchlist[0].fundingRate8h, 0);
+  assert.equal(feed.detailView('bn', '24h', '1h').perpQuotes[0].fundingRate8h, 0);
+  const batch = clients.fetchBinanceOpenInterestBatch;
+  clients.fetchBinanceOpenInterestBatch = async () => {
+    // 初筛完成，最终发布前修改配置使本轮失效。
+    feed.saveWatchedToken({ symbol: 'A', chains: [] });
+    return new Map();
+  };
+  const interrupted = await feed.pollOnce();
+  assert.deepEqual(interrupted.radar, []);
+  clients.fetchBinanceOpenInterestBatch = batch;
+  f.now += 4 * 60_000;
+  quote.receivedAt = f.now;
+  quote.fundingAt = start - 1_000;
+  quote.fundingRate = 0.0009;
+  const published = await feed.pollOnce();
+  const bn = published.radar.find(r => r.symbol === 'BN')!;
+  assert.deepEqual([interrupted.perpSourceMode, published.perpSourceMode, bn.change5mPct, bn.fundingRate8h],
+    ['public_rest_fallback', 'monitor_perpetual', null, 0.0009]);
+});
 
 test('Binance 单币 OI 两个读取入口均校验合约与时效，雷达随来源到期', async t => {
   const { f, clients } = fixture();

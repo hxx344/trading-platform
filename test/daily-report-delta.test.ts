@@ -4,7 +4,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import type { CollectedDailyContext } from '../src/daily-report/collector.ts';
+import { collectDailyReportContext, type CollectedDailyContext } from '../src/daily-report/collector.ts';
+import { buildDailyReportCollectors } from '../src/service/daily-report-wiring.ts';
+import { buildDailyReportPrompt } from '../src/daily-report/prompt.ts';
 import {
   computeDailyDelta,
   extractCurrentIssues,
@@ -14,6 +16,7 @@ import {
   updateMemoryWithReport,
 } from '../src/daily-report/delta.ts';
 import {
+  DEFAULT_DAILY_REPORT_SETTINGS,
   emptyDailyReportMemory,
   type DailyReportMemory,
   type DailyReportRecord,
@@ -128,6 +131,122 @@ function makeRecord(reportDate: string, collected: CollectedDailyContext, overri
     },
   };
 }
+
+test('日报跨日：DEX 急停后断源、降级、缺项均保留最后证据，只在明确解除时结案', async t => {
+  const store = openDailyReportStore(':memory:');
+  t.after(() => store.close());
+  const read = async (day: number, body: unknown) => collectDailyReportContext(buildDailyReportCollectors({
+    host: async () => ({ connections: [] }),
+    status: () => ({ health: { loops: [] }, dependencies: { incidents: [] } }),
+    dexForward: async () => ({ status: body === null ? 503 : 200, body }),
+  }), { signal: new AbortController().signal, now: Date.UTC(2026, 11, day, 4), includeNews: false, includeOpportunities: false });
+  const save = (col: CollectedDailyContext) => {
+    const record = makeRecord(col.facts.reportDate, col);
+    store.saveMemory(updateMemoryWithReport(store.loadMemory(), record, col, col.facts.collectedAt), col.facts.collectedAt);
+    return store.loadMemory();
+  };
+  const halted = { live: { positions: [], halt: '风控停机' } };
+  const active = save(await read(8, halted));
+  const item = active.trackedItems.find(i => i.key === 'dex:live_halt');
+  assert.ok(item);
+  assert.equal(item.lastMetric, '风控停机');
+  const failed = await read(9, null);
+  const delta = computeDailyDelta(failed, active);
+  assert.deepEqual(delta.newIssues.map(i => i.key), ['src:dex']);
+  assert.deepEqual(delta.resolvedIssues, []);
+  assert.deepEqual(delta.ongoingStableIssues, []);
+  const { prompt } = buildDailyReportPrompt({ collected: failed, memory: active, settings: DEFAULT_DAILY_REPORT_SETTINGS, now: failed.facts.collectedAt });
+  assert.match(prompt, /【状态未知.*\n.*dex:live_halt.*上次确认 2026-12-08.*DEX 实盘已急停/);
+  assert.doesNotMatch(prompt, /【较上次已消除】/);
+  const afterFailure = save(failed);
+  assert.deepEqual(afterFailure.trackedItems.find(i => i.key === item.key), item);
+  const degraded = await read(10, { live: { positions: [], halt: null, _degraded: true } });
+  assert.equal(degraded.facts.sources.find(i => i.id === 'dex')?.status, 'degraded');
+  assert.deepEqual(computeDailyDelta(degraded, afterFailure).resolvedIssues, []);
+  assert.deepEqual(save(degraded).trackedItems.find(i => i.key === item.key), item);
+  for (const status of ['degraded', 'unavailable', 'disabled', undefined] as const) {
+    const col = makeCollected('2026-12-10', {
+      sources: status ? [{ id: 'dex', label: 'DEX', status, note: null }] : [],
+      strategies: { dex: { live: { halt: null } } },
+    });
+    const check = computeDailyDelta(col, afterFailure);
+    assert.deepEqual(check.resolvedIssues, []);
+    assert.ok(check.unconfirmedIssues.some(i => i.key === item.key));
+    assert.equal(check.isQuietDayHint, false);
+  }
+  for (const body of [{ state: { rows: [] } }, { live: { positions: [] } }, { live: { positions: [], halt: false } }]) {
+    const partial = await read(10, body);
+    const check = computeDailyDelta(partial, store.loadMemory());
+    assert.deepEqual(check.unconfirmedIssues.map(i => i.key), [item.key]);
+    assert.equal(check.isQuietDayHint, false);
+    assert.deepEqual(save(partial).trackedItems, [item]);
+  }
+  const back = await read(11, halted);
+  const resumed = computeDailyDelta(back, store.loadMemory());
+  assert.deepEqual(resumed.newIssues, []);
+  assert.equal(resumed.ongoingStableIssues[0]?.firstSeenDate, '2026-12-08');
+  assert.match(formatDailyDeltaForPrompt(resumed).join('\n'), /今日再次确认/);
+  assert.equal(save(back).trackedItems[0]?.remindCount, 2);
+  const recovered = await read(12, { live: { positions: [], halt: null } });
+  assert.deepEqual(computeDailyDelta(recovered, store.loadMemory()).resolvedIssues.map(i => i.key), [item.key]);
+  assert.match(formatDailyDeltaForPrompt(computeDailyDelta(recovered, store.loadMemory())).join('\n'), /曾确认 2 天/);
+  assert.deepEqual(save(recovered).trackedItems, []);
+  assert.deepEqual(computeDailyDelta(recovered, afterFailure).resolvedIssues.map(i => i.key).sort(), [item.key, 'src:dex']);
+});
+
+test('日报逐项复核：场所缺席、持仓预览截断、子模块失败和部分健康指标都不是恢复证据', () => {
+  const before = makeCollected('2026-12-08', {
+    system: { failingLoops: [{ name: 'abc' }] },
+    assetPositions: { staleOrErrorScopes: 1 },
+    strategies: {
+      dex: { state: { orphanCount: 1 }, live: { positions: [{ singleLeg: true }] }, scalp: { halt: '故障' } },
+      dualLeg: { rules: { reviewCount: 2 }, hynix: { balance: { venues: [{ venue: 'Bybit', status: 'unpaired' }] } } },
+      options: { bybit: { state: { health: { maintenanceMarginRate: 0.8 } } } },
+    },
+  });
+  const memory = updateMemoryWithReport(emptyDailyReportMemory(), makeRecord(before.facts.reportDate, before), before, 1);
+  assert.equal(memory.trackedItems.length, 8);
+  const partial = makeCollected('2026-12-09', {
+    system: { badConnections: [] },
+    assetPositions: { staleOrErrorScopes: 0, loadingScopes: 1 },
+    strategies: {
+      dex: { live: { positions: Array.from({ length: 10 }, () => ({ singleLeg: false })) } },
+      dualLeg: { rules: { available: false }, hynix: { balance: { venues: [
+        { venue: 'Bybit', status: 'unavailable' }, { venue: 'OKX', status: 'paired' },
+      ] } } },
+      options: { bybit: { state: { health: { available: false, maintenanceMarginRate: 0 } } } },
+    },
+  });
+  assert.equal(computeDailyDelta(partial, memory).unconfirmedIssues.length, 8);
+  const retained = updateMemoryWithReport(memory, makeRecord(partial.facts.reportDate, partial), partial, 2);
+  assert.deepEqual(retained.trackedItems, memory.trackedItems);
+  const next = makeCollected('2026-12-10', {
+    strategies: {
+      dex: { live: { positions: [] }, state: { orphanCount: 0 }, scalp: { halt: null } },
+      dualLeg: { rules: { reviewCount: 3 }, hynix: { balance: { venues: [{ venue: 'bybit', status: 'none' }] } } },
+      options: { bybit: { state: { health: { available: true, maintenanceMarginRate: 0.5 } } } },
+    },
+  });
+  const check = computeDailyDelta(next, retained);
+  assert.equal(check.resolvedIssues.length, 7);
+  assert.equal(check.worsenedIssues[0]?.issue.key, 'oil:review_rules');
+  assert.match(check.worsenedIssues[0]!.reason, /2 增至 3/);
+});
+
+test('日报投影保留第 11 条规则的异常，健康子项缺失或依赖历史未读完时不消除', async () => {
+  const read = (day: number, rules: unknown, status: unknown, history: unknown) => collectDailyReportContext(buildDailyReportCollectors({
+    host: async () => ({}), status: () => status, dependencyHistory: () => history,
+    oilState: () => ({ accounts: [], jobs: [] }), oilRules: () => rules,
+  }), { signal: new AbortController().signal, now: Date.UTC(2026, 11, day, 4), includeNews: false, includeOpportunities: false });
+  const before = await read(8, { rules: [...Array(10).fill({ mode: 'observe' }), { mode: 'live', live: { phase: 'review' } }] },
+    { health: { loops: [{ failures: 1 }] }, dependencies: { incidents: [{}] } }, { items: [] });
+  const mem = updateMemoryWithReport(emptyDailyReportMemory(), makeRecord(before.facts.reportDate, before), before, 1);
+  assert.deepEqual(mem.trackedItems.map(i => i.key).sort(), ['oil:review_rules', 'sys:dep_incidents', 'sys:failing_loops']);
+  const partial = await read(9, {}, { dependencies: { incidents: [] } }, { items: [], next: 'more' });
+  assert.equal(computeDailyDelta(partial, mem).unconfirmedIssues.length, 3);
+  const clear = await read(10, { rules: [] }, { health: { loops: [] }, dependencies: { incidents: [] } }, { items: [] });
+  assert.equal(computeDailyDelta(clear, mem).resolvedIssues.length, 3);
+});
 
 test('指标快照提取：兼容真实与桩结构的期权 Greeks 与原油盈亏，并覆盖全部策略与市场模块', () => {
   // 1) Live Bybit greeks.totals + live oil pnl {realized, funding, fee}

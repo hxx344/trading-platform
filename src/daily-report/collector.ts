@@ -680,7 +680,8 @@ function summarizeDependencyHistory(depHistRaw: unknown): Record<string, unknown
   if (depHistRaw.available === false) {
     return { available: false, error: typeof depHistRaw.error === 'string' ? cleanLine(depHistRaw.error, 120) : '不可用' };
   }
-  const items = Array.isArray(depHistRaw.items) ? depHistRaw.items.filter(isObj) : [];
+  if (!Array.isArray(depHistRaw.items)) return null;
+  const items = depHistRaw.items.filter(isObj);
   const isOpen = (item: Json) => (
     typeof item.state === 'string'
       ? item.state === 'open'
@@ -697,6 +698,7 @@ function summarizeDependencyHistory(depHistRaw: unknown): Record<string, unknown
   const highlighted = items.filter(item => isOpen(item) || item.alerted === true || (!isRecovered(item) && item.state !== 'unwatched'));
   return {
     events24h: items.length,
+    ...(depHistRaw.next != null || items.length !== depHistRaw.items.length ? { incomplete: true } : {}),
     ongoing,
     alerted24h: alertedItems.length,
     ...(transientRecovered > 0 ? { transientRecovered24h: transientRecovered } : {}),
@@ -763,11 +765,11 @@ function compactSystemView(hostRaw: unknown, statusRaw: unknown, depHistRaw: unk
       loopDelayP99Ms: isObj(proc?.loopDelayMs) ? round(num(proc.loopDelayMs.p99), 1) : null,
       retired: typeof health?.retired === 'boolean' ? health.retired : null,
       walMb: health && num(health.walBytes) !== null ? round(num(health.walBytes)! / (1024 * 1024), 2) : null,
-      failingLoops,
-      badConnections,
-      openDependencyIncidents: openIncidents,
+      failingLoops: Array.isArray(health?.loops) ? failingLoops : null,
+      badConnections: Array.isArray(host?.connections) ? badConnections : null,
+      openDependencyIncidents: Array.isArray(deps?.incidents) ? openIncidents : null,
       dependencyEvents24h: summarizeDependencyHistory(depHistRaw),
-      feishuOutbox: feishu ? { pending: num(feishu.pending) ?? 0, retrying: feishuRetrying, lastError: feishuLastError } : null,
+      feishuOutbox: feishu ? { pending: num(feishu.pending), retrying: num(feishu.retrying ?? feishu.failed), lastError: feishuLastError } : null,
     },
   };
 }

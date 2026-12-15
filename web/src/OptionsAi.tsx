@@ -1,6 +1,7 @@
 // Bybit Options AI Proposal tab (#/options/ai): triggers headless `agy` analysis, displays live server-validated
 // multi-leg / cross-expiry proposals in a concise decision-first layout, manages schedule & risk guardrails, and
 // hands approved plans to OptionsPage's shared PlanDialog for manual live confirmation (never auto-executes).
+import './options-ai.css';
 import { useEffect, useId, useRef, useState } from 'react';
 import { api, ApiError } from './api.ts';
 import { money, normalizeTrackedGroups, payoffAt, payoffCurve, quantityText, signedMoney, strategyName, utcMinute, utcTime } from './options-form.ts';

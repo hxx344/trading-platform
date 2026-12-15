@@ -9,7 +9,7 @@ import { useRoute } from './route.ts';
 import { HostStatusBadge } from './HostStatusBadge.tsx';
 import { ConnectionStatus } from './ConnectionStatus.tsx';
 import { READ_TOKEN_PATH, READ_TOKEN_REFRESH_MS, navNotice, type ReadTokenView } from './read-token-form.ts';
-import { OPTIONS_AI_NOTICE_MS, OPTIONS_AI_NOTICE_PATH, clearNoticeOnError, optionsAiNoticeText } from './options-ai-form.ts';
+import { OPTIONS_AI_NOTICE_MS, OPTIONS_AI_NOTICE_PATH, clearNoticeOnError, optionsAiNoticeText } from './options-ai-notice.ts';
 import type { OptionsAiNotice } from './options-ai-types.ts';
 import { Callout, StatePanel } from './StateViews.tsx';
 import { clock } from './labels.ts';

@@ -1,8 +1,8 @@
 # 期权 AI 提案内容与决策页面精简审查记录
 
 - 日期：2026-12-15
-- 功能基线：`668a539e`（`feat(options): 精简期权 AI 提案内容与决策页面布局`）；审查修复：`ffce448c`（`fix(options): 提升期权 AI 样式优先级、补齐代理对与小数点安全截断并扩充边界测试`）
-- 范围：`d768caff..ffce448c`，覆盖 `src/options/ai-context.ts`、`src/options/ai-schema.ts`、`src/options/ai-service.ts`、`web/src/options-ai-form.ts`、`web/src/OptionsAi.tsx`、`web/src/styles.css`、`scripts/dev-options-ai.ts`、`test/options-ai-context.test.ts`、`test/options-ai-form.test.ts`、`test/options-ai-service.test.ts`、`web/browser/options-ai-multi-group.test.mjs`、`docs/options.md`、`docs/frontend.md`
+- 功能基线：`668a539e`（`feat(options): 精简期权 AI 提案内容与决策页面布局`）；审查修复：`ffce448c`；首屏包预算拆分：见后续 `perf(options)` 提交
+- 范围：`d768caff..HEAD`，覆盖 `src/options/ai-context.ts`、`src/options/ai-schema.ts`、`src/options/ai-service.ts`、`web/src/App.tsx`、`web/src/OptionsPage.tsx`、`web/src/options-ai-notice.ts`、`web/src/options-ai-form.ts`、`web/src/OptionsAi.tsx`、`web/src/options-ai.css`、`web/src/styles.css`、`scripts/dev-options-ai.ts`、`test/options-ai-context.test.ts`、`test/options-ai-form.test.ts`、`test/options-ai-service.test.ts`、`web/browser/options-ai-multi-group.test.mjs`、`docs/options.md`、`docs/frontend.md`
 - 等级：R2（调整 AI 提案提示词、Schema 字段上限、飞书提案文案与前端决策页重排，不改动下单执行、风控校验与数据库结构）
 - 审查方式：作者自审；一路独立只读子代理审查（`origin/main..668a539e`）
 - 回滚版本：`v0.285.0`。不改动 `options-ai.sqlite` 表结构、`AiModelOutput` 12 个字段及 `config.json`，执行 `sudo bash install.sh --version v0.285.0` 即可无损回滚。
@@ -27,7 +27,7 @@ P0、P1 为 0；独立审查提出的 4 项 P2 与 1 项 P3 均已在 `ffce448c`
   - `pnpm check`：通过。
   - `pnpm build:web`：通过（693ms）。
   - 7 份定向单元测试（`test/options-ai-context.test.ts`、`test/options-ai-form.test.ts`、`test/options-ai-service.test.ts`、`test/options-ai-http.test.ts`、`test/options-ai-reopen.test.ts`、`test/options-custom.test.ts`、`test/feishu-alerts.test.ts`）：全部通过。
-  - 浏览器自动化验收：`node --test --test-reporter=dot web/browser/options-ai-multi-group.test.mjs`（全部通过，覆盖 1280px/390px、`open`/`close=all`/`wait`/`hold` 历史长文折叠/`invalid`/`expired`、懒加载样式计算值、零横向溢出与零 CSP 违例）；`node --test --test-reporter=dot web/browser/options-custom.test.mjs`（全部通过）。
+  - 浏览器自动化验收：`node --test --test-reporter=dot web/browser/loading.test.mjs`（全部通过，严守 600KB 首屏入口预算）、`node --test --test-reporter=dot web/browser/options-ai-multi-group.test.mjs`（全部通过，覆盖 1280px/390px、`open`/`close=all`/`wait`/`hold` 历史长文折叠/`invalid`/`expired`、懒加载样式计算值、零横向溢出与零 CSP 违例）；`node --test --test-reporter=dot web/browser/options-custom.test.mjs`（全部通过）。
   - `git diff --check`：通过。
 - 未运行与待实测：
   - 本机 Windows 未跑全量 `pnpm test` 与 Linux `install.sh` / systemd 验收，推送后交由 GitHub Actions `ci.yml` 覆盖。

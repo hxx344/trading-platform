@@ -14,7 +14,7 @@ import { confirmedDomainTrade, hasPendingDomainTrade, scopedStopQuestion, submit
 import { DomainTradeRecovery } from './DomainTradeRecovery.tsx';
 import { useLiveResource } from './use-live-resource.ts';
 import type { PerformanceChoice } from './OptionsPerformance.tsx';
-import { OPTIONS_AI_NOTICE_MS, OPTIONS_AI_NOTICE_PATH, clearNoticeOnError } from './options-ai-form.ts';
+import { OPTIONS_AI_NOTICE_MS, OPTIONS_AI_NOTICE_PATH, clearNoticeOnError } from './options-ai-notice.ts';
 import type { OptionsAiNotice } from './options-ai-types.ts';
 
 const PerformancePane = lazy(() => import('./OptionsPerformance.tsx').then(m => ({ default: memo(m.PerformancePane) })));

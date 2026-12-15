@@ -604,7 +604,9 @@ in_legacy_update_unit() {
 page_upgrade=0
 if [[ -n "$upgrade_from" ]] || { [[ -n "$version" ]] && in_legacy_update_unit; }; then
   page_upgrade=1
-  [[ "$APP_DIR" != / ]] && trusted_page_directory "$APP_DIR" || fail '无法确认页面更新的程序目录，已停止更新'
+  if [[ "$APP_DIR" == / ]] || ! trusted_page_directory "$APP_DIR"; then
+    fail '无法确认页面更新的程序目录，已停止更新'
+  fi
   lock_install
   locked_version=''
   if [[ -f "$APP_DIR/current/VERSION" ]]; then read -r locked_version _ <"$APP_DIR/current/VERSION" || true; fi

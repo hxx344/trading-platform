@@ -364,7 +364,7 @@ chmod g+w "$TP_UNIT_FILE"
 page_release failed
 chmod g-w "$TP_UNIT_FILE"
 check '不从组可写的执行单元恢复安装路径' '[[ $(readlink -f "$TP_APP_DIR/current") == "$first" ]]'
-page_release done
+page_release 'done'
 assert_page_dirs
 check '自定义目录通过真实更新助手和安装器升级成功' 'grep -q "已更新：程序 v" "$tmp/out"'
 check '升级后指向新包且保留旧包' '[[ "$(readlink -f "$TP_APP_DIR/current")" != "$first" && -d "$first" ]] && grep -q "升级测试" "$TP_APP_DIR/current/README.md"'
@@ -397,18 +397,19 @@ check '旧助手首次更新从已安装单元恢复全部自定义目录' '[[ $
 prepare --package "$tmp/a"
 
 # Keep each installation independent. The other four directories use the standard layout below the sandbox.
+test_custom_page_dir() {
+  local custom=$1 site="$tmp/site-$1"
+  mkdir -p "$site/etc" "$site/var/lib"
+  local -x TP_APP_DIR="$site/opt" TP_UNIT_FILE="$site/unit.service" TP_CONF_DIR="$site/etc/trading-platform" TP_DEX_CONF_DIR="$site/etc/trading-platform-dex"
+  local -x TP_DATA_DIR="$site/var/lib/trading-platform" TP_IMPORT_DIR="$site/var/lib/trading-platform-import" TP_UPDATE_DIR="$site/var/lib/trading-platform-update"
+  printf -v "$custom" '%s' "$site/custom"
+  prepare --package "$tmp/a"
+  page_release 'done'
+  assert_page_dirs
+  printf 'ok   单独指定 %s 时保留原安装目录和更新回执\n' "$custom"
+}
 for custom in TP_CONF_DIR TP_DATA_DIR TP_IMPORT_DIR TP_UPDATE_DIR TP_DEX_CONF_DIR; do
-  (
-    site="$tmp/site-$custom"
-    mkdir -p "$site/etc" "$site/var/lib"
-    export TP_APP_DIR="$site/opt" TP_UNIT_FILE="$site/unit.service" TP_CONF_DIR="$site/etc/trading-platform" TP_DEX_CONF_DIR="$site/etc/trading-platform-dex"
-    export TP_DATA_DIR="$site/var/lib/trading-platform" TP_IMPORT_DIR="$site/var/lib/trading-platform-import" TP_UPDATE_DIR="$site/var/lib/trading-platform-update"
-    printf -v "$custom" '%s' "$site/custom"
-    prepare --package "$tmp/a"
-    page_release done
-    assert_page_dirs
-    printf 'ok   单独指定 %s 时保留原安装目录和更新回执\n' "$custom"
-  )
+  test_custom_page_dir "$custom"
 done
 
 run --version 0.1.0 && status=0 || status=$?

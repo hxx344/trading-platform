@@ -47,9 +47,19 @@ if [[ $scenario == execution ]]; then
   app=$site/app conf=$site/conf data=$site/data dex_conf=$site/dex-config handoff=$site/import updates=$site/update
   export TP_APP_DIR="$app" TP_CONF_DIR="$conf" TP_DATA_DIR="$data" TP_DEX_CONF_DIR="$dex_conf" TP_IMPORT_DIR="$handoff" TP_UPDATE_DIR="$updates"
 fi
+restore_opt() {
+  if [[ -f "$fixture/opt-mode" ]]; then
+    local uid mode
+    read -r uid mode <"$fixture/opt-mode"
+    chown "$uid" /opt
+    chmod "$mode" /opt
+    rm "$fixture/opt-mode"
+  fi
+}
 cleanup() {
   result=$?
   trap - EXIT
+  restore_opt
   if ((result)); then
     [[ ! -f "$fixture/out" ]] || tail -n 20 "$fixture/out"
     systemctl show "$service-update.path" "$service-update.service" "$service-import.path" "$service-import.service" \
@@ -989,7 +999,7 @@ if [[ $scenario == execution ]]; then
     const db = new (require("node:sqlite").DatabaseSync)(process.argv[1]);
     db.exec("PRAGMA busy_timeout=5000; CREATE TABLE ci_pending(id TEXT PRIMARY KEY, status TEXT)");
     db.prepare("INSERT INTO ci_pending VALUES (?, ?)").run("custom-site", "pending"); db.close();' "$data/executor-live.sqlite"
-  page_install 8 "$fixture/release-8/install.sh" done
+  page_install 8 "$fixture/release-8/install.sh" 'done'
 else install_release 8; fi
 [[ $(pid "$service") != "$executor_pid" && $(pid "$control") == "$control_pid" ]]
 executor_pid=$(pid "$service")
@@ -1073,6 +1083,16 @@ fi
 
 if runs topology; then
 echo 'The genuine v0.131.0 page helper cannot undo a CLI upgrade completed during its download'
+# The old helper supplies no TP_APP_DIR. Keep the actual default path and the installer's
+# parent checks. Some disposable runners grant the runner write access to /opt itself.
+[[ -d /opt && ! -L /opt ]]
+read -r opt_uid opt_mode < <(stat -c '%u %a' /opt)
+printf 'Legacy update parent /opt uid=%s mode=%s\n' "$opt_uid" "$opt_mode"
+if [[ $opt_uid != 0 ]] || (( (8#$opt_mode & 0022) != 0 )); then
+  printf '%s %s\n' "$opt_uid" "$opt_mode" >"$fixture/opt-mode"
+  chown 0 /opt
+  chmod go-w /opt
+fi
 legacy_update="$fixture/v0.131.0"
 download_release "$legacy_update"
 mkdir -p "$fixture/legacy-update-code" "$fixture/legacy-update-bin" "$unitdir/$service-update.service.d"
@@ -1114,6 +1134,7 @@ for ((attempt=0; attempt<300; attempt++)); do
 done
 node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1])); if(r.phase!=="failed" || r.from!=="v99.1.8" || r.installed!=="v99.1.91" || !r.message.includes("须高于已装版本")) process.exit(1);' "$updates/update-result.json"
 assert_page v99.1.91
+restore_opt
 rm -- "$unitdir/$service-update.service.d/ci-legacy.conf"; rmdir "$unitdir/$service-update.service.d"; systemctl daemon-reload
 TP_CI_FIXTURE="$fixture" PATH="$fixture/legacy-update-bin:$PATH" bash "$root/deploy/install.sh" --version v99.1.8 >"$fixture/out" 2>&1
 assert_page v99.1.8

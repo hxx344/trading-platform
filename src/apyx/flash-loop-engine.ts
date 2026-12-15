@@ -7228,25 +7228,26 @@ export class ApyxFlashLoopEngine {
         throw new ContractError(409, 'session_changed', '开仓规划期间会话状态已变更或已停机（L202），已取消本次签名');
       }
 
-      const beforeSign = manual && !marketMeta.requiresStrcHedge ? params.snap : this.getMonitorSnapshot();
+      const recheckBasis = !manual || marketMeta.requiresStrcHedge;
+      const beforeSign = recheckBasis ? this.getMonitorSnapshot() : params.snap;
       const strc = marketMeta.requiresStrcHedge ? this.openingStrcAtSign(beforeSign) : undefined;
       const latestContext = this.deriveMarketContext(beforeSign, strc?.price, 'live', strc?.fromBinance);
       checkOpeningWindow(Number(deadlineBlock) - plan.blockNumber, latestContext);
       if (strc?.price === null) {
         throw new ContractError(409, 'strc_stale', '签名前缺少新鲜 STRC 价格，等待重新报价');
       }
-      const entry = manual ? ctx : latestContext;
+      const entry = recheckBasis ? latestContext : ctx;
       const { vaultRate18, effectiveAnchorCr } = entry;
-      if (vaultRate18 === null || effectiveAnchorCr === null || (!manual && !latestContext.anchorOk)) {
+      if (vaultRate18 === null || effectiveAnchorCr === null || !entry.anchorOk) {
         throw new ContractError(409, 'post_quote_discount_rejected', '签名前缺少有效的净值锚或金库汇率，等待重新报价');
       }
       // 日盘缺少同轮基准时保守锚仍可回退至 cappedCr，数值相等不能证明实时折算仍有效。
-      if (marketMeta.requiresStrcHedge && (!latestContext.anchorOk || !Number.isFinite(latestContext.liveEstimatedCr))) {
+      if (marketMeta.requiresStrcHedge && !Number.isFinite(entry.liveEstimatedCr)) {
         throw new ContractError(409, 'live_anchor_missing', '签名前缺少有效的 STRC 实时理论 CR，等待重新报价');
       }
+      const basis = { vaultRate18, effectiveAnchorCr };
       if (!manual) {
         // 已模拟的 calldata 无法原地抬高 minOut。锚价变化后必须仍满足实际采用的档位（包括降档和 MEV 预瞄）。
-        const basis = { vaultRate18, effectiveAnchorCr };
         const navAt = (apyAmountRaw18: bigint) => computeApyFullNavMetrics({
           marketKey: marketMeta.marketKey, loanAmountRaw: totalLoanRaw, apyAmountRaw18, ...basis,
         });
@@ -7256,14 +7257,16 @@ export class ApyxFlashLoopEngine {
           this.lastError = '签名前复核折价已偏离所选档位或安全上限，等待重新报价';
           throw new ContractError(409, 'post_quote_discount_rejected', this.lastError);
         }
-        // 保证金按报价时的锚和汇率预检，休市及档位还决定开仓上限。不能用新值配旧的保证金检查和额度。
-        if (entry.cappedCr !== ctx.cappedCr || effectiveAnchorCr !== ctx.effectiveAnchorCr || vaultRate18 !== ctx.vaultRate18
-          || entry.offHours !== ctx.offHours || entry.activeLadderRungIndex !== ctx.activeLadderRungIndex
-          || entry.realAnchorLtvCapBps !== ctx.realAnchorLtvCapBps || entry.oraclePrice24 !== ctx.oraclePrice24
-          || (entry.offHours && entry.projectedLtvPct !== null && entry.projectedLtvPct >= chosenPolicy.offHoursOpenMaxSafeLtvPct)) {
-          this.lastError = '签名前开仓预检基准已变化或已达休市开仓上限，等待重新报价并核对保证金';
-          throw new ContractError(409, 'sizing_rejected', this.lastError);
-        }
+      }
+      // 手动可豁免折价触发线和净收益，但 USDC 的保证金、档位和休市 LTV 仍须与原预检一致。
+      if (recheckBasis && (entry.cappedCr !== ctx.cappedCr || effectiveAnchorCr !== ctx.effectiveAnchorCr || vaultRate18 !== ctx.vaultRate18
+        || entry.offHours !== ctx.offHours || entry.activeLadderRungIndex !== ctx.activeLadderRungIndex
+        || entry.realAnchorLtvCapBps !== ctx.realAnchorLtvCapBps || entry.oraclePrice24 !== ctx.oraclePrice24
+        || (entry.offHours && entry.projectedLtvPct !== null && entry.projectedLtvPct >= chosenPolicy.offHoursOpenMaxSafeLtvPct))) {
+        this.lastError = '签名前开仓预检基准已变化或已达休市开仓上限，等待重新报价并核对保证金';
+        throw new ContractError(409, 'sizing_rejected', this.lastError);
+      }
+      if (!manual) {
         checkQuotedNetEv(totalLoanRaw, finalFlashRaw, selected.expectedOutRaw, effectiveMinColOut, beforeSign, latestContext, basis);
       }
       const signed = signFlashLoopOperatorTx(plan, liveWallet.operatorPrivateKey);

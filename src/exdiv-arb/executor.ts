@@ -35,6 +35,7 @@ interface CheckedPreview {
   preview: ExDivPreview;
   event: ExDivEvent;
   settingsRevision: number;
+  quoteValidUntil: number;
   autoQuote?: ExDivEventQuote;
   positionHash: string | null;
   accounts: Partial<Record<ExDivVenue, string>>;
@@ -42,9 +43,8 @@ interface CheckedPreview {
 }
 
 interface OpeningCheck {
-  event: ExDivEvent;
+  checked: CheckedPreview;
   rule?: ExDivAutoRule;
-  settingsRevision: number;
 }
 
 function tradingTerms(event: ExDivEvent): string {
@@ -1011,6 +1011,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     const { stepSize, tickSize, bid, ask } = quote.leg2;
     return {
       preview, event, accounts: accountKeys, positionHash: position ? hashPayload(position) : null,
+      quoteValidUntil: Math.min(quote.leg1.receivedAt, quote.leg2.receivedAt) + settings.maxQuoteAgeMs,
       settingsRevision: settings.revision, ...(params.autoOpen ? { autoQuote: quote } : {}),
       leg2Quote: { stepSize, tickSize, bid, ask },
     };
@@ -1033,9 +1034,11 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     });
     const openingBlockReason = (): string | null => {
       if (!params.opening) return null;
-      const { event, rule } = params.opening;
+      const { checked, rule } = params.opening;
+      const { event, preview } = checked;
       const current = store.getEvent(event.id);
-      if (store.getSettings().revision !== params.opening.settingsRevision) return '首腿发送前开仓设置已变化';
+      const settings = store.getSettings();
+      if (settings.revision !== checked.settingsRevision) return '首腿发送前开仓设置已变化';
       if (!current || autoEntryTerms(current) !== autoEntryTerms(event) || current.exemptionStatus !== event.exemptionStatus) {
         return '首腿发送前除息条件或豁免已变化';
       }
@@ -1043,10 +1046,14 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       const at = now();
       const reason = openBlockReason(current, at);
       if (reason) return reason;
-      if (rule && (!current.enabled || !active?.enabled || active.id !== rule.id || active.updatedAt !== rule.updatedAt
-        || at < current.cutoffUtcMs - rule.entryLeadMinutes * 60_000
-        || at > current.cutoffUtcMs - rule.entryStopBeforeMinutes * 60_000)) {
-        return '首腿发送前自动规则或建仓窗口已变化';
+      if (at >= preview.expiresAt) return '首腿发送前开仓预览已过期';
+      if (!(at <= checked.quoteValidUntil)) return '首腿发送前双腿盘口行情已过期';
+      if (rule) {
+        if (!current.enabled || !active?.enabled || active.id !== rule.id || active.updatedAt !== rule.updatedAt) {
+          return '首腿发送前自动规则已变化';
+        }
+        const { problem } = autoEntryCheck(current, checked.autoQuote ?? null, active, settings, at, preview.notionalLeg1Usd);
+        if (problem !== null) return `首腿发送前暂缓开仓：${problem}`;
       }
       return null;
     };
@@ -1071,8 +1078,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         clientOrderId: params.clientOrderId,
         signal: params.signal,
         beforeSend() {
-          if (!params.opening) return;
-          // 持仓模式读取、时间戳拒绝后的校时均可能让出执行权，不能沿用等待前的授权。
+          // 持仓模式读取、时间戳拒绝后的校时均可能让出执行权。对冲和平仓也要核对账户，但不受开仓时限约束。
           const current = resolveBn();
           if (current?.key !== resolved.key || store.getAccountKey('binance') !== resolved.key
             || current.binding.credentialVersion !== credentialVersion || current.credentials.apiSecret !== apiSecret) {
@@ -1101,7 +1107,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       size: Number(params.quantity),
       reduceOnly: params.reduceOnly,
       cloid: params.clientOrderId,
-      entryDeadline: params.opening ? binanceDividendWindow(params.opening.event)?.entryDeadline : undefined,
+      entryDeadline: params.opening ? binanceDividendWindow(params.opening.checked.event)?.entryDeadline : undefined,
       signal: params.signal,
     });
     return {
@@ -1371,7 +1377,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
 
       // === Live 模式：严格先 Leg 1 → 核实成交 → 按实际成交比例发 Leg 2 ===
       // 首腿发送前被取消是干净的「未发送」；一旦发出，核单与对冲腿改用各自的时限，不再跟随调用方的信号。
-      await sendLeg(leg1, job, signal, operation === 'open' ? { event, rule: autoRule, settingsRevision: checked.settingsRevision } : undefined);
+      await sendLeg(leg1, job, signal, operation === 'open' ? { checked, rule: autoRule } : undefined);
       const filled1 = Number(leg1.filledQty);
 
       // Leg 1 确认零成交（rejected / canceled）：未形成敞口，安全失败退出

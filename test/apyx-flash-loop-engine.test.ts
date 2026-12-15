@@ -16406,13 +16406,24 @@ test('Flash-Loop manualDeLoop 无视借款利息并在高 Gas (200 gwei > 80 gwe
   }
 });
 
-for (const entry of ['自动', '手动', '未配置 Binance 的自动'] as const) {
-  test(`循环贷${entry}开仓签名前必须仍有新鲜 STRC 与实时理论 CR，日盘同值 capped CR 不能替代`, async () => {
+for (const { entry, withBook, manual, offHours } of [
+  { entry: '自动', withBook: true, manual: false, offHours: false },
+  { entry: '手动', withBook: true, manual: true, offHours: false },
+  { entry: '未配置 Binance 的自动', withBook: false, manual: false, offHours: false },
+  { entry: '休市未配置 Binance 的手动', withBook: false, manual: true, offHours: true },
+]) {
+  const guard = offHours ? '同源更新导致投影 LTV 越线时取消签名' : '日盘同值 capped CR 不能替代';
+  test(`循环贷${entry}开仓签名前必须仍有新鲜 STRC 与实时理论 CR，${guard}`, async () => {
     const dir = tempDir();
-    const withBook = entry !== '未配置 Binance 的自动';
     let now = 1_800_000_000_000;
-    const chain = defaultMockChain({ usdcBalance: 60_000_000_000n, morphoAvailableUsdc: 120_000_000_000n });
-    const snap = makeSnapshot({ now, apxBuy: 0.88, morphoLiquidityUsdc: 120_000, morphoUtilization: 0.15, morphoBorrowApy: 0.16 });
+    const snap = makeSnapshot({ now, cappedCrOffHours: offHours, apxBuy: 0.88, morphoLiquidityUsdc: 120_000, morphoUtilization: 0.15, morphoBorrowApy: 0.16 });
+    const chain = defaultMockChain({
+      usdcBalance: 60_000_000_000n, morphoAvailableUsdc: 120_000_000_000n,
+      ...(offHours ? {
+        crUpdatedAtSec: BigInt(snap.protocol.cappedCrUpdatedAt! / 1000),
+        collateralApy: 10_000n * 10n ** 18n, debtUsdc: 8_182_350_000n, borrowShares: 8_182_350_000_000_000n, ltvBps: 5700n,
+      } : {}),
+    });
     snap.strc.primaryVenue = 'binance';
     const binance = makeFakeBinance({ bid: '99.90', ask: '100.10', now: () => now, shortQty: '0', longQty: '0', openOrders: [], placed: [] });
     const builderCalls: Array<{ url: string; method: string; sig: string | null; body: Record<string, unknown> }> = [];
@@ -16435,6 +16446,7 @@ for (const entry of ['自动', '手动', '未配置 Binance 的自动'] as const
       const host = engine as unknown as {
         startBlockWatcher(): void;
         evaluateBlock(block: number, signal: AbortSignal): Promise<void>;
+        deriveMarketContext(snap: ApyxSnapshotView, price: number): { projectedLtvPct: number; offHours: boolean; anchorOk: boolean };
         ensureWalletOnDisk(expected: { operatorPrivateKey: string }): { operatorPrivateKey: string } | null;
         hedger: { readBook(signal: AbortSignal): Promise<unknown>; lastQuote: unknown };
       };
@@ -16459,12 +16471,14 @@ for (const entry of ['自动', '手动', '未配置 Binance 的自动'] as const
       const quote = binance.quote.bind(binance);
       binance.quote = async (...args) => ({ ...await quote(...args), receivedAt: now - age });
       const balance = binance.accountBalance!.bind(binance);
-      for (const change of ['margin', 'simulation', 'lost', 'source', 'refresh'] as const) {
+      const changes = offHours ? ['ltv', 'refresh'] as const : ['margin', 'simulation', 'lost', 'source', 'refresh'] as const;
+      for (const change of changes) {
         if (!withBook && change === 'margin') continue;
         simulated = false;
         age = change === 'source' || change === 'lost' ? 0 : 19_999;
         snap.sources.strc.ok = true;
         snap.sources.strc.at = withBook ? now : now - age;
+        snap.strc.markPrice = 100;
         snap.protocol.strcRefSource = 'binance_kline';
         const start = now;
         binance.accountBalance = async (...args) => {
@@ -16483,13 +16497,23 @@ for (const entry of ['自动', '手动', '未配置 Binance 的自动'] as const
             else snap.sources.strc.ok = false;
           }
           if (change === 'source') snap.protocol.strcRefSource = 'hyperliquid_kline';
-          if (!withBook && change === 'refresh') snap.sources.strc.at = now;
+          if (!withBook && (change === 'refresh' || change === 'ltv')) {
+            snap.sources.strc.at = now;
+            // 同一场所最新价 97 对基准 100，保守锚下调 2.4%，投影 LTV 从 57% 升至 58.40%。
+            if (change === 'ltv') snap.strc.markPrice = 97;
+          }
         };
-        const open = () => entry === '手动'
+        const open = () => manual
           ? engine.manualTrigger({ requestId: 'strc-' + change, confirmWallet: VAULT_ADDR, expectedSessionId: started.sessionId! }, 'strc')
           : host.evaluateBlock(chain.blockNumber, signal);
         if (change !== 'refresh') {
-          await assert.rejects(open, { code: change === 'source' ? 'live_anchor_missing' : 'strc_stale' });
+          const code = change === 'ltv' ? 'sizing_rejected' : change === 'source' ? 'live_anchor_missing' : 'strc_stale';
+          await assert.rejects(open, { code });
+          if (change === 'ltv') {
+            const latest = host.deriveMarketContext(snap, snap.strc.markPrice!);
+            assert.ok(latest.offHours && latest.anchorOk);
+            assert.equal(latest.projectedLtvPct, 58.4);
+          }
           assert.equal(signingKeyReads, 0);
           assert.equal(builderCalls.length, 0);
           assert.equal(chain.sendRawTxCalls, 0);

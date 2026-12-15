@@ -286,6 +286,36 @@ test('Gate 目录：严格按整张和最小、最大量预览，乘数变化后
   } finally { h.close(); }
 }));
 
+test('Gate 首腿成交后在目录缓存期限内改变乘数，延迟对冲重新确认目录并保锁', () => withTempDir(async dir => {
+  const h = await gatePair(dir);
+  try {
+    const plan = await h.ex.nativePreview(pair, session);
+    const id = h.ex.confirm(confirm(plan.id), session).job.id;
+    await h.ex.tickJobs();
+    assert.equal(h.gate.net, 10);
+    h.other.clock += 10_500;
+    h.gate.row = btcRow({ quanto_multiplier: '0.00005' });
+    const result = await h.settle(id);
+    assert.equal(result.status, 'attention');
+    assert.equal(result.locked, true);
+    assert.match(result.reason ?? '', /合约目录/);
+    assert.equal(h.other.orders.size, 0);
+  } finally { h.close(); }
+}));
+
+test('动态 OKX 空仓账户在预览后切换持仓模式，首腿不能沿用缓存', () => withTempDir(async dir => {
+  const h = await gatePair(dir);
+  try {
+    const plan = await h.ex.nativePreview(pair, session);
+    h.other.posMode = 'long_short_mode';
+    const id = h.ex.confirm(confirm(plan.id), session).job.id;
+    const result = await h.settle(id);
+    assert.match(result.reason ?? '', /持仓/);
+    assert.equal(h.gate.orders.length, 0);
+    assert.equal(h.other.orders.size, 0);
+  } finally { h.close(); }
+}));
+
 test('动态 OKX 为对冲腿：账户读取结束前删文件，Gate 首腿最终复核阻断两所下单', () => withTempDir(async dir => {
   const h = await gatePair(dir);
   try {

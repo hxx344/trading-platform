@@ -58,7 +58,7 @@ export function createJobHistory(db: DatabaseSync, fills: JobFillHistory['fills'
           next = { through, count: cached.count, rows };
         }
       } else {
-        const rows = db.prepare(`${select} WHERE ${where} ${order}`).all(...params, count) as unknown as HistoryRow[];
+        const rows = db.prepare(`${select} WHERE rowid <= ? AND (${where}) ${order}`).all(through, ...params, count) as unknown as HistoryRow[];
         next = { through, count, rows };
       }
       if (!db.isTransaction) recentByMarket.set(market, next);

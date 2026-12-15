@@ -842,15 +842,15 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     }));
     return Promise.all(requests.map((item, index) => varQuotes[index] ?? read(item)));
   }
-  async function readAccount(binding: AccountBinding, symbol: string, parentSignal?: AbortSignal): Promise<AccountSnapshot> {
+  async function readAccount(binding: AccountBinding, symbol: string, parentSignal?: AbortSignal, refreshMode = false): Promise<AccountSnapshot> {
     let snapshot: AccountSnapshot;
-    try { snapshot = parseAccountSnapshot(await callVenue('read', signal => connectorFor(binding.venue).account(binding, [symbol], { signal }), undefined, parentSignal), binding.venue); } catch (error) { return readFailure(error); }
+    try { snapshot = parseAccountSnapshot(await callVenue('read', signal => connectorFor(binding.venue).account(binding, [symbol], { signal, refreshMode }), undefined, parentSignal), binding.venue); } catch (error) { return readFailure(error); }
     if (snapshot.accountId !== binding.accountId) reject('account_identity', `${VENUE_NAMES[binding.venue]} 账户真实身份与绑定不一致`, 409);
     return snapshot;
   }
-  async function readPairAccount(binding: AccountBinding, symbol: string, signal?: AbortSignal): Promise<AccountSnapshot> {
+  async function readPairAccount(binding: AccountBinding, symbol: string, signal?: AbortSignal, refreshMode = false): Promise<AccountSnapshot> {
     const startedAt = now();
-    const snapshot = await readAccount(binding, symbol, signal);
+    const snapshot = await readAccount(binding, symbol, signal, refreshMode);
     if (snapshot.receivedAt > now() + budgets.futureToleranceMs) reject('venue_read_failed', `${VENUE_NAMES[binding.venue]} 账户快照时间超出容差，未使用`, 409);
     // A connector may combine several requests and report when the last one finished.
     return { ...snapshot, receivedAt: Math.min(startedAt, snapshot.receivedAt) };
@@ -1425,7 +1425,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       if (!hasVar) {
         return Promise.all(job.legs.map(async leg => {
           const binding = bindingStillValid(leg);
-          const [quote, snapshot] = await Promise.all([readQuote(leg.venue, leg.symbol), readAccount(binding, leg.symbol), orderRules?.checkInstrument(job, leg, legRuleReads)]);
+          const [quote, snapshot] = await Promise.all([readQuote(leg.venue, leg.symbol), readAccount(binding, leg.symbol, undefined, true), orderRules?.checkInstrument(job, leg, legRuleReads)]);
           return { leg, quote, snapshot };
         }));
       }
@@ -1436,7 +1436,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       const initial = await Promise.all(job.legs.map(async leg => {
         const binding = bindingStillValid(leg);
         const [snapshot, , quoteRead] = await Promise.all([
-          readPairAccount(binding, leg.symbol),
+          readPairAccount(binding, leg.symbol, undefined, true),
           orderRules?.checkInstrument(job, leg, legRuleReads),
           readVariationalQuote(leg, readLeadQuote),
         ]);
@@ -1447,7 +1447,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       const at = now();
       return Promise.all(initial.map(async ({ leg, snapshot }, index) => ({
         leg, quote: quotes[index]!,
-        snapshot: accountSnapshotFresh(snapshot, at, budgets.sendQuoteMaxAgeMs) ? snapshot : await readPairAccount(bindingStillValid(leg), leg.symbol),
+        snapshot: accountSnapshotFresh(snapshot, at, budgets.sendQuoteMaxAgeMs) ? snapshot : await readPairAccount(bindingStillValid(leg), leg.symbol, undefined, true),
       })));
     })();
     const at = now();
@@ -1534,22 +1534,28 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
    * The hedge reduces the lead's exposure: only the account basis that decides its quantity is required (L084).
    * A resumed hedge expects the preview baseline moved by the fills of this job's earlier hedge orders.
    */
-  async function guardHedge(job: PairJob, quantity: string, recovery: boolean): Promise<SendEvidence | undefined> {
+  async function guardHedge(job: PairJob, quantity: string, fastUntil: number | null): Promise<SendEvidence> {
     const [lead, leg] = job.legs, binding = bindingStillValid(leg);
-    const leadBinding = recovery ? bindingStillValid(lead) : null;
+    const leadBinding = fastUntil === null ? bindingStillValid(lead) : null;
     const orderRules = pairs[marketOfJob(job)].orders;
+    const readLead = async (active: AccountBinding) => {
+      // Gate positions are expressed in contracts. Refresh the multiplier before converting them.
+      if (lead.venue === 'gate') await orderRules?.checkInstrument(job, lead, legRuleReads);
+      return readPairAccount(active, lead.symbol, undefined, true);
+    };
     // A delayed hedge can itself open an unpaired position after an external close.
     // Keep the fast path independent of the lead venue for immediate risk reduction.
     const [snapshot, leadSnapshot] = await Promise.all([
-      recovery ? readPairAccount(binding, leg.symbol) : readAccount(binding, leg.symbol),
-      leadBinding ? readPairAccount(leadBinding, lead.symbol) : undefined,
+      leadBinding ? readPairAccount(binding, leg.symbol, undefined, true) : readAccount(binding, leg.symbol, undefined, true),
+      leadBinding ? readLead(leadBinding) : undefined,
       orderRules?.checkInstrument(job, leg, legRuleReads, quantity),
     ]);
+    if (fastUntil !== null && now() > fastUntil) return guardHedge(job, quantity, null);
     // This job's own orders may still show in a snapshot read just after they ended (as in guardLead): a chasing hedge's post cancelled a moment ago.
     const own = opsOf(job.id);
     const { baseline, positionMode } = checkLegAccount({ ...leg, quantity: '0' }, snapshot, job.action, own);
     if (cmp(baseline, expectedPosition(job, 1, own)) !== 0 || positionMode !== leg.positionMode) reject('position_changed', `${VENUE_NAMES[leg.venue]} ${leg.symbol} 持仓已变化，对冲腿未发送`, 409);
-    if (!leadSnapshot) return;
+    if (!leadSnapshot) return { books: [], accountsValidUntil: fastUntil! };
     const at = now();
     for (const account of [leadSnapshot, snapshot]) checkAccountFresh(account, at, budgets.sendQuoteMaxAgeMs);
     const actual = checkLegAccount({ ...lead, quantity: '0' }, leadSnapshot, job.action, own);
@@ -2151,10 +2157,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         return;
       }
       const lastLead = leads.at(-1)!;
-      const recovery = job.holdNewSends || job.hedgeWaitSince != null || hedges.some(item => item.state === 'not-created')
-        || now() - (lastLead.sentAt ?? lastLead.preparedAt) > budgets.sendQuoteMaxAgeMs;
-      let hedgeEvidence: SendEvidence | undefined;
-      try { hedgeEvidence = await guardHedge(job, hedgeNow, recovery); }
+      const fastUntil = (lastLead.sentAt ?? lastLead.preparedAt) + budgets.sendQuoteMaxAgeMs;
+      const recovery = job.holdNewSends || job.hedgeWaitSince != null || hedges.some(item => item.state === 'not-created') || now() > fastUntil;
+      let hedgeEvidence: SendEvidence;
+      try { hedgeEvidence = await guardHedge(job, hedgeNow, recovery ? null : fastUntil); }
       catch (error) {
         // A position that disagrees may be the venue lagging behind the last fill (L110); it must persist through the grace before a person is called.
         const code = error instanceof ContractError ? error.code : null;

@@ -216,6 +216,27 @@ for (const remaining of ['0', '0.5', '1']) test(`恢复补单先核对首腿，�
   assert.equal(h.bybit.arrived.place, unchanged ? 1 : 0);
 }));
 
+for (const stage of ['account', 'place'] as const) test(`即时对冲在 ${stage} 期间跨过时限，首腿已平则不再下单`, () => withHarness(async h => {
+  bindAccounts(h.ex);
+  const { jobId } = await previewAndConfirm(h);
+  await h.ex.tick();
+  assert.equal(opState(h, jobId, 0), 'filled');
+  h.advance(9_900);
+  const closeLead = () => {
+    h.clock.now += 200;
+    h.binance.setPosition('BN1001', 'CLUSDT', 'long', '0');
+  };
+  const read = h.bybit.account.bind(h.bybit), place = h.bybit.place.bind(h.bybit);
+  if (stage === 'account') h.bybit.account = async (...args) => { h.bybit.account = read; closeLead(); return read(...args); };
+  else h.bybit.place = async (...args) => { h.bybit.place = place; closeLead(); return place(...args); };
+  await h.ex.tick();
+  assert.equal(h.bybit.arrived.place, 0);
+  const end = await settle(h, jobId, { ticks: 9, stepMs: 10_000 });
+  assert.equal(end.status, 'attention');
+  assert.equal(end.locked, true);
+  assert.equal(h.bybit.arrived.place, 0);
+}));
+
 test('恢复对冲不采用过期的首腿快照，新的现场确认后才补单', () => withHarness(async h => {
   bindAccounts(h.ex);
   const { jobId } = await previewAndConfirm(h);

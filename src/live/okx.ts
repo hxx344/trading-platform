@@ -264,7 +264,7 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
     return id;
   }
 
-  /** The account's key, identity and position mode (one row); `fresh` skips the cache (start check). */
+  /** Start checks and execution guards bypass the mode cached for ordinary reads. */
   async function readConfig(binding: AccountBinding, signal: AbortSignal, fresh = false): Promise<AccountConfig> {
     const key = bindingKey(binding), apiKey = credentialsOf(binding, false).apiKey, cached = configs.get(key), time = now();
     if (!fresh && cached && cached.apiKey === apiKey && time >= cached.at && time - cached.at < CONFIG_TTL_MS) return cached.config;
@@ -440,9 +440,9 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
     quote: (symbol: string, { signal }: CallOptions) => reading(async () =>
       (await import('./public-books.ts')).readPublicBook('okx', symbol, signal, fetchImpl, now, timeoutMs)),
 
-    account: (binding: AccountBinding, symbols: readonly string[], { signal }: CallOptions) => reading(async (): Promise<AccountSnapshot> => {
+    account: (binding: AccountBinding, symbols: readonly string[], { signal, refreshMode }: CallOptions & { refreshMode?: boolean }) => reading(async (): Promise<AccountSnapshot> => {
       if (symbols.length === 0 || symbols.some(symbol => !canOrder(symbol))) throw new VenueError('read-failed', '账户快照的合约无效');
-      const config = await readConfig(binding, signal);
+      const config = await readConfig(binding, signal, refreshMode);
       const positions: Position[] = [], openOrders: OpenOrder[] = [], positionModes: Record<string, Mode> = {}, seenOrders = new Set<string>();
       for (const symbol of symbols) {
         const instId = instrumentId(symbol);

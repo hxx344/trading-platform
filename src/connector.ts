@@ -240,7 +240,7 @@ export interface VenueConnector {
   quote(symbol: string, options: QuoteOptions): Promise<Quote>;
   /** Rechecked before a price-dependent send, including after signing or a venue clock retry. */
   quoteCurrent?(quote: Quote): boolean;
-  account(binding: AccountBinding, symbols: readonly string[], options: CallOptions): Promise<AccountSnapshot>;
+  account(binding: AccountBinding, symbols: readonly string[], options: CallOptions & { refreshMode?: boolean }): Promise<AccountSnapshot>;
   place(binding: AccountBinding, order: OrderRequest, options: PlaceOptions): Promise<OrderReport>;
   /** null means the venue answered that no order with the requested ID exists. */
   query(binding: AccountBinding, order: OrderRequest, options: OrderLookupOptions): Promise<OrderReport | null>;

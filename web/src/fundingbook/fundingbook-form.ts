@@ -69,7 +69,7 @@ export const SETTING_FIELDS: readonly SettingField[] = [
   { key: 'capital', label: '模拟盘本金', unit: '美元', hint: '模拟盘的起始本金；改了之后要重置模拟盘才生效', group: 'capital' },
   { key: 'reservePct', label: '预留比例', unit: '%', hint: '不参与分配的本金；已有仓位的所需资金超出一半预留时按比例减仓', group: 'capital' },
   { key: 'maxGrossLeverage', label: '总名义倍数上限', unit: '倍', hint: '全部账户持仓名义金额合计不超过本金的这么多倍', group: 'capital' },
-  { key: 'minLegUsd', label: '最小单腿金额', unit: '美元', hint: '小于它的腿不开；调整小于它的五分之一时不出单', group: 'capital' },
+  { key: 'minLegUsd', label: '最小单腿金额', unit: '美元', hint: '新开仓按单腿设下限。调仓按标的整体判断，小额门槛取该值的五分之一和 5 美元中较大者。配平、全平和满足风险限额所需的调整仍会执行。', group: 'capital' },
   { key: 'shortDays', label: '短窗口', unit: '天', hint: '最近这么多天的已结算资金费折年化', group: 'stats' },
   { key: 'longDays', label: '长窗口', unit: '天', hint: '更长的参照窗口；历史不够时把短窗口按权重向零收缩', group: 'stats' },
   { key: 'shortWeight', label: '短窗口权重', unit: '0–1', hint: '调整均值 = 短窗口 × 权重 + 长窗口 × (1 − 权重)', group: 'stats' },

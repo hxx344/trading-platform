@@ -13,7 +13,7 @@
 ## 2. 风险定级、范围与回滚
 
 - **风险等级**：**R2**。仅读公开行情、写独立状态库 `funding-arb.sqlite`、展示只读页面并经既有监控飞书机器人（`monitorRobot`）发送 Card 2.0 告警；不触碰任何下单执行、交易所私钥/凭据、`asset.positions()` 私有持仓、`config.json`/`secrets.json`、安装脚本、systemd 单元、`market` 进程 IPC 协议或 `executor-live.sqlite`。
-- **回滚基线**：`v0.287.0`（`d2e38fc9`）。
+- **回滚基线**：`v0.287.1`（`9cbc2381`）。
 - **显式非目标**：
   - 不接自动下单或自动调仓；实盘操作沿用既有 `#/native-spread` 执行页（支持 11 所可交易标的的一键带参跳转）；
   - 不读取账户私有持仓或余额，不把私有数据写入 `funding-arb.sqlite` 或告警卡片；
@@ -120,7 +120,7 @@
 全部路由均要求已登录网页会话（`request.access === 'session'`，否则 `403 read_only`）；所有 `POST` 写路由校验 `x-pa-executor: 1` 及 `exactKeys`：
 
 - `GET /api/funding-arb/state`：查询全市场筛选结果（`viewMode=bestPerAsset|allPairs`、`window=24h|3d|7d`、`execMode=taker|maker`、`varTier=base|1k|100k`、`paybackBasis=hist|current`、`category=all|crypto|equity`、`venue`、`stability=all|high|medium_plus|sufficient`、`minGap`、`maxPaybackDays`、`search`、`sort=gapDesc|histGapDesc|paybackAsc|stabilityDesc|openSpreadDesc`、`page`、`pageSize`）、12 所健康度、KPI 汇总与全部自选对实时评估（参与 `displayGets` 增量缓存）；
-- `GET /api/funding-arb/detail`：查询单标的 12 所横向费率/盘口矩阵、指定或默认最优对的 15m 历史三线序列（`hours=24|72|168`）、同币更优腿建议，以及按需拉取的已结算资金费校验（对 10 所复用 `monitor.perpetual.fundingHistory`/`legFunding`，对 Variational 与 Kraken 明确标注无公开已结算历史接口）；
+- `GET /api/funding-arb/detail`：查询单标的 12 所横向费率/盘口矩阵、指定或默认最优对的 15m 历史三线序列（`hours=24|72|168`）、同币更优腿建议，以及按需拉取的已结算资金费校验（对 10 所复用 `monitor.perpetual.fundingHistory`/`legFunding`，缓存 `coverageFrom` 并按窗口覆盖率防止不足 3d/7d 时按整窗摊薄年化——不足窗口仅保留累计值并将对应年化置 `null`、空记录命中维持 `partial`；对 Variational 与 Kraken 明确标注无公开已结算历史接口）；
 - `POST /api/funding-arb/refresh`：触发一次手动即时采样刷新（single-flight + 10 秒冷却）；
 - `POST /api/funding-arb/watchlist/save`：新增或更新自选套利对（上限 50 条）；
 - `POST /api/funding-arb/watchlist/delete`：删除自选套利对；
@@ -133,8 +133,10 @@
 - **导航归属**：放入「策略与风险」（`strategy`）工作区，标题 **「资金费套利」**，路由 `#/funding-arb` 与详情子路由 `#/funding-arb/<crypto|equity>/<SYMBOL>`（避免增加 1280×800 侧边栏高度，保持 `navScrollHeight <= navClientHeight`）。
 - **包体积与懒加载红线**：主页面 `web/src/FundingArbPage.tsx`、告警面板 `web/src/FundingArbAlertsPanel.tsx` 与专属样式 `web/src/funding-arb.css` 均按需懒加载，不向全局 `web/src/styles.css` 追加业务样式，确保首屏包体积守在 `600 KB` 解压 / `170 KB` gzip 红线以内。
 - **CSP 与视觉规范**：业务 DOM 零内联 `style=`、零 `<style>`/`<script>`；所有样式限定 `.aster-desk .funding-arb-*` 作用域并仅使用设计令牌；表格包裹 `.table-wrap` 内部横向滚动，保障 1280×800 与 390×844 双视口零页面级横向溢出。
-- **实盘跳转**：对支持原生跨所实盘的标的与两所（复用 `web/src/native-spread-form.ts` 规则，过滤 Kraken / 缩放 / 退市 / 未核实股票，并将 `entropy` 股票腿映射为 `hyperliquid`），提供一键跳转 `#/native-spread/<BASE>USDT/<long>/<short>`。
+- **实盘跳转**：对支持原生跨所实盘的标的与两所（复用 `web/src/native-spread-form.ts` 规则，过滤 Kraken / 缩放 / 退市 / 未核实股票；对 `variational` 股票腿使用 `knownEquityTickerOf(ticker) === ticker` 核验、`rh-lighter` 股票腿结算币为 `USDG`，并将 `entropy` 股票腿映射为 `hyperliquid`），提供一键跳转 `#/native-spread/<BASE>USDT/<long>/<short>`。
 
 ## 9. 验证与实施记录
 
-（待编码与全套验证、独立审查完成后回填实际检查结果。）
+- **审查记录**：两轮独立审查（首轮 2 P1 / 2 P2 / 2 P3 全部修复，二轮增量复审 0 新问题 PASS）详见 [docs/reviews/2026-12-16-funding-arb.md](reviews/2026-12-16-funding-arb.md)。
+- **本机验证（Windows）**：`pnpm check`、`pnpm build:web`、`test/funding-arb.test.ts`、`test/funding-arb-alerts.test.ts`、`web/test/funding-arb-form.test.mjs`、`web/test/api.test.mjs`、`test/web-css.test.ts`、`test/any-signal.test.ts`、`test/architecture.test.ts`、`test/executor-modules.test.ts`、`test/workspace-nav.test.ts`、`test/read-view.test.ts`、`test/read-token.test.ts`，以及真实无头浏览器套件 `web/browser/loading.test.mjs`、`web/browser/sidebar.test.mjs`、`web/browser/funding-arb.test.mjs`（9/9，含 `1280×800` 与 `390×844`、首屏包预算、28 项侧栏零滚动、CSP 与 409 冲突重载）全部通过。
+- **Linux 与全套 CI**：Windows 上跳过的 Linux/安装/systemd 项交由 GitHub Actions 分支 CI 与主线 CI 完整覆验。

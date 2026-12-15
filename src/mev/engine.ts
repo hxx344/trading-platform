@@ -125,10 +125,11 @@ export function createMevEngine({
   let liveCommand = 0;
   let sessionStartRow = 0;
   let directoryGeneration = 0;
-  let head: (TradingHead & { seenAt: number }) | null = null;
+  let head: (TradingHead & { requestedAt: number; receivedAt: number }) | null = null;
   // RPC 成功仅说明节点可达。回退或尚未核对账户时，不向任何交易路径提供区块。
   let headReady = false;
-  const tradingHead = () => headReady ? head : null;
+  // 首次应答就来自未来的块不能在本机时钟追上后自动变成新块。
+  const tradingHead = () => headReady && head && head.timestamp * 1000 <= head.receivedAt ? head : null;
   let account: ChainAccount | null = null;
   let lastError: string | null = null, lastOkAt = 0;
   let lastControlAt = now();
@@ -565,7 +566,7 @@ export function createMevEngine({
 
   async function consider(
     candidate: Candidate,
-    block: TradingHead & { seenAt: number },
+    block: TradingHead & { requestedAt: number },
     tokens: ReadonlyMap<string, TokenInfo>,
     sentThisBlock: { value: boolean },
     session: string | null,
@@ -621,7 +622,7 @@ export function createMevEngine({
     if (!plan.ok) return record('thin', plan.reason);
     if (!live || stopping || session !== liveSession) return record('observed', null);
     if (sentThisBlock.value) return record('blocked', '本区块已发送一笔');
-    if (at - block.seenAt > SEND_WINDOW_MS) return record('blocked', '模拟完成时区块状态已旧');
+    if (at - block.requestedAt > SEND_WINDOW_MS) return record('blocked', '模拟完成时区块状态已旧');
 
     const seenNonces = new Set<number>(), included = new Set<number>();
     for (const tx of open) {
@@ -746,7 +747,10 @@ export function createMevEngine({
     const raw = await rpc.request('eth_getBlockByNumber', ['latest', false]) as Record<string, unknown> | null;
     if (!raw || typeof raw !== 'object') throw new TypeError('节点没有返回最新区块');
     if (typeof raw.hash !== 'string' || !/^0x[\da-f]{64}$/i.test(raw.hash)) throw new TypeError('最新区块缺少哈希');
-    const block = { number: Number(quantity(raw.number)), hash: lower(raw.hash), timestamp: Number(quantity(raw.timestamp)), baseFee: quantity(raw.baseFeePerGas), seenAt: at };
+    const block = {
+      number: Number(quantity(raw.number)), hash: lower(raw.hash), timestamp: Number(quantity(raw.timestamp)),
+      baseFee: quantity(raw.baseFeePerGas), requestedAt: at, receivedAt: now(),
+    };
     lastOkAt = at; lastError = null;
 
     if (head && (block.number < head.number || (block.hash === head.hash && block.timestamp < head.timestamp))) {

@@ -207,6 +207,25 @@ test('冻结仓占满大部分额度时仅缩可交易标的，扣费后仍能�
   assert.ok(result.required <= 0.95 * available + 1e-6);
 });
 
+test('冻结仓必须保留部分对冲，全部平掉或原量不动都超限时仍找到可行比例', async () => {
+  const input: SolveInput = {
+    ...base, capital: 1000, maxGross: 9.2,
+    accounts: ['a', 'b'].map(id => ({ ...account(id, 0.001), maxLeverage: 100 })),
+    current: [[3000, -3000], [-3000, 3000]], cov: [[0.0025, 0.0025], [0.0025, 0.0025]],
+    apr: [[null, 0.1], [null, -0.1]], hold: [true, false],
+    execution: { minOrder: 10, priceRatios: [[1, 1], [1, 1]] },
+  };
+  assert.ok(2 * accountRisk([3000, 0], input.accounts[0], input.cov, input.sigmas).required > input.capital);
+  assert.ok(12_000 > input.capital * input.maxGross);
+  const result = await solve(input);
+  const available = input.capital - result.fees[0] - result.fees[1];
+  assert.deepEqual(result.w.map(row => row[0]), [3000, -3000]);
+  assert.ok(result.w[0][1] < -1500 && result.w[0][1] > -1600);
+  assert.ok(Math.abs(net(result.w, 1)) < 1e-9);
+  assert.ok(result.risk[0].gross + result.risk[1].gross <= input.maxGross * available + 1e-6);
+  assert.ok(result.required <= (1 - input.reserve) * available + 1e-6);
+});
+
 test('反手全量费用超过本金时缩小新仓，仍保留可行的减仓路径', async () => {
   const result = await solve({
     ...base, capital: 1000, maxGross: 50, horizonDays: 365, sigmas: 1,

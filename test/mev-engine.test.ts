@@ -1807,6 +1807,10 @@ for (const kind of ['未来 120 秒', '误用毫秒'] as const) test(`区块时�
   s.advanceClock(60_000);
   await s.engine.tick();
   await assert.rejects(s.engine.views.start({ confirm: OPERATOR }), rejectsWith('lagging', 409));
+  s.advanceClock(60_000);
+  await s.engine.tick();
+  assert.equal(s.engine.views.state().lagging, true, '本机时钟追上首次读到的异常时间戳时仍不得启用旧块');
+  await assert.rejects(s.engine.views.start({ confirm: OPERATOR }), rejectsWith('lagging', 409));
   await s.step();
   await s.goLive();
   await s.step();

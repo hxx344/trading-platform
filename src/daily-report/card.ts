@@ -1,19 +1,31 @@
-// Feishu Card JSON 2.0 renderer for the platform-wide daily AI report (docs/daily-report.md).
-// Directly binds server-computed exact net worth facts in the top KPI header so numeric facts never drift,
-// prioritizes abnormal modules/actions first, and strictly enforces MAX_DAILY_CARD_BYTES (including any fold notice).
+// Feishu Card JSON 2.0 renderer for the concise incremental daily AI report (docs/daily-report.md).
+// Strictly reuses production-verified Card 2.0 primitives from src/service/feishu-card.ts (div/plain_text,
+// column_set, hr; no markdown/collapsible_panel), binds exact server net-worth KPIs, omits silent/empty sections
+// for 15-second scanning, preserves compatibility with archived v1 reports, and enforces MAX_DAILY_CARD_BYTES.
+import {
+  buildFeishuCard,
+  cardColumns,
+  cardDivider,
+  cardMetric,
+  cardText,
+  utf8ByteLength,
+  type FeishuCardTemplate,
+  type FeishuColumnBackground,
+  type FeishuTextColor,
+} from '../service/feishu-card.ts';
 import type { DailyReportPriority, DailyReportRecord, DailyReportStatus } from './schema.ts';
 
 /** Feishu allows up to 20 KB per card POST; reserve margin for signing fields and footer. */
 export const MAX_DAILY_CARD_BYTES = 17_400;
 
-const STATUS_META: Record<DailyReportStatus, { label: string; template: string; color: string }> = {
-  healthy: { label: '运行正常', template: 'green', color: 'green' },
+const STATUS_META: Record<DailyReportStatus, { label: string; template: FeishuCardTemplate; color: FeishuTextColor }> = {
+  healthy: { label: '平稳', template: 'green', color: 'green' },
   attention: { label: '需留意', template: 'blue', color: 'blue' },
   warning: { label: '预警', template: 'orange', color: 'orange' },
   critical: { label: '严重异常', template: 'red', color: 'red' },
 };
 
-const PRIORITY_META: Record<DailyReportPriority, { label: string; color: string }> = {
+const PRIORITY_META: Record<DailyReportPriority, { label: string; color: FeishuTextColor }> = {
   high: { label: '高优', color: 'red' },
   medium: { label: '关注', color: 'orange' },
   low: { label: '提示', color: 'grey' },
@@ -26,7 +38,7 @@ const STATUS_ORDER: Record<DailyReportStatus, number> = {
   healthy: 3,
 };
 
-const clean = (value: string, maxLen = 280): string => {
+const clean = (value: string, maxLen = 240): string => {
   const s = value.replace(/\s+/g, ' ').trim();
   return s.length > maxLen ? `${s.slice(0, maxLen - 1)}…` : s;
 };
@@ -43,40 +55,13 @@ const stampChina = (ms: number): string => {
   return `${t.getUTCFullYear()}-${two(t.getUTCMonth() + 1)}-${two(t.getUTCDate())} ${two(t.getUTCHours())}:${two(t.getUTCMinutes())} UTC+8`;
 };
 
-const label = (content: string, size = 'normal', color = 'default') => ({
-  tag: 'div',
-  text: { tag: 'plain_text', content, text_size: size, text_color: color },
-});
-
-const columns = (parts: unknown[][], background = 'default', padding = '0px') => ({
-  tag: 'column_set',
-  flex_mode: parts.length === 2 ? 'bisect' : 'none',
-  horizontal_spacing: '12px',
-  background_style: background,
-  columns: parts.map(elements => ({
-    tag: 'column',
-    width: 'weighted',
-    weight: 1,
-    background_style: background,
-    vertical_align: 'top',
-    vertical_spacing: '4px',
-    padding,
-    elements,
-  })),
-});
-
-const metric = (title: string, value: string, size = 'heading-2', color = 'default') => [
-  label(title, 'notation', 'grey'),
-  label(value, size, color),
-];
-
 function buildNetWorthElements(record: DailyReportRecord): unknown[] {
   const nw = record.facts.netWorth;
   const elements: unknown[] = [];
   if (nw.status === 'ok') {
     const noDailyBaseline = nw.noSnapshot || nw.dailyChangeUsd === null;
     const chg = nw.dailyChangeUsd;
-    const chgColor = chg === null ? 'default' : chg > 0 ? 'green' : chg < 0 ? 'red' : 'default';
+    const chgColor: FeishuTextColor = chg === null ? 'default' : chg > 0 ? 'green' : chg < 0 ? 'red' : 'default';
     const pctText = nw.dailyChangePct !== null ? ` (${nw.dailyChangePct > 0 ? '+' : ''}${nw.dailyChangePct.toFixed(2)}%)` : '';
     const titleLeft = noDailyBaseline ? '当前实时账本净值 · USD' : `快照总净值（${nw.snapshotDate?.slice(5) ?? '--'}）· USD`;
     const chgLabel = nw.noSnapshot
@@ -86,34 +71,45 @@ function buildNetWorthElements(record: DailyReportRecord): unknown[] {
         : nw.previousDate
           ? `较 ${nw.previousDate.slice(5)} 日变动${nw.gapDays && nw.gapDays > 1 ? ` · 跨${nw.gapDays}天` : ''}`
           : '较前日净值变动';
-    elements.push(columns([
-      metric(titleLeft, fmtUsd(nw.adjustedUsd), 'heading-1', 'default'),
-      metric(chgLabel, noDailyBaseline ? '无基线' : `${fmtUsd(chg, true)}${pctText}`, 'heading-1', chgColor),
-    ], 'grey-50', '10px'));
-    const detailParts = [
+
+    const leftSubParts = [
       ...(nw.heldUsd !== null ? [`持有 ${fmtUsd(nw.heldUsd)}`] : []),
       ...(nw.withdrawnUsd !== null ? [`出金 ${fmtUsd(nw.withdrawnUsd)}`] : []),
       ...(!noDailyBaseline && nw.liveAdjustedUsd !== null && nw.adjustedUsd !== null && Math.abs(nw.liveAdjustedUsd - nw.adjustedUsd) >= 0.01
-        ? [`实时账本 ${fmtUsd(nw.liveAdjustedUsd)}`]
+        ? [`实时 ${fmtUsd(nw.liveAdjustedUsd)}`]
         : []),
+    ];
+    const rightSubParts = [
+      ...(nw.knownPositionChangeUsd !== null ? [`持仓贡献 ${fmtUsd(nw.knownPositionChangeUsd, true)}`] : []),
       ...(nw.knownCashFlowUsd !== null
-        ? [`已知资金流 ${fmtUsd(nw.knownCashFlowUsd, true)}`]
+        ? [`资金流 ${fmtUsd(nw.knownCashFlowUsd, true)}`]
         : nw.cashFlowStatus === 'none'
           ? ['已登记资金流 0.00']
           : []),
-      ...(nw.knownPositionChangeUsd !== null ? [`已知持仓贡献 ${fmtUsd(nw.knownPositionChangeUsd, true)}`] : []),
-      ...(nw.unexplainedUsd !== null ? [`未解释差额 ${fmtUsd(nw.unexplainedUsd, true)}`] : []),
+      ...(nw.unexplainedUsd !== null && (Math.abs(nw.unexplainedUsd) >= 10 || nw.partial)
+        ? [`未解释 ${fmtUsd(nw.unexplainedUsd, true)}`]
+        : []),
     ];
-    if (detailParts.length) {
-      elements.push(label(detailParts.join(' · '), 'notation', 'grey'));
-    }
+
+    elements.push(cardColumns([
+      cardMetric(titleLeft, fmtUsd(nw.adjustedUsd), {
+        size: 'heading-1',
+        sub: leftSubParts.length ? leftSubParts.join(' · ') : null,
+      }),
+      cardMetric(chgLabel, noDailyBaseline ? '无基线' : `${fmtUsd(chg, true)}${pctText}`, {
+        size: 'heading-1',
+        color: chgColor,
+        sub: rightSubParts.length ? rightSubParts.join(' · ') : null,
+      }),
+    ], { background: 'grey', padding: '10px', flexMode: 'bisect' }));
+
     if (noDailyBaseline || nw.staleSnapshot || nw.partial) {
       const warns: string[] = [];
       if (nw.noSnapshot) warns.push('尚无历史日快照，仅展示当前实时账本净值');
       else if (noDailyBaseline) warns.push(`仅有单日快照（${nw.snapshotDate}），尚无前日对比基线，当前数值为实时账本估值`);
       else if (nw.staleSnapshot) warns.push(`最新资产快照日为 ${nw.snapshotDate}（非今日）`);
       if (nw.partial) warns.push('含缺失估值项，未解释差额非交易收益');
-      elements.push(label(`口径提示：${warns.join('；')}`, 'notation', 'orange'));
+      elements.push(cardText(`口径提示：${warns.join('；')}`, 'notation', 'orange'));
     }
   } else {
     const reason = nw.status === 'disabled'
@@ -121,140 +117,205 @@ function buildNetWorthElements(record: DailyReportRecord): unknown[] {
       : nw.status === 'not_imported'
         ? '资产账本尚未导入'
         : `资产账本读取失败（${clean(nw.error ?? '未知原因', 80)}）`;
-    elements.push(label(`净值日变动：${reason}`, 'notation', nw.status === 'unavailable' ? 'orange' : 'grey'));
+    elements.push(cardText(`净值日变动：${reason}`, 'notation', nw.status === 'unavailable' ? 'orange' : 'grey'));
   }
-  if (record.output.netWorthSummary) {
-    elements.push(label(clean(record.output.netWorthSummary, 320), 'normal'));
+
+  const nwSummary = clean(record.output.netWorthSummary ?? '', 260);
+  if (nwSummary) {
+    elements.push(cardText(nwSummary, 'normal', 'default'));
   }
   return elements;
 }
 
-/** Builds a Feishu Card JSON 2.0 payload for a generated daily AI report. */
+function buildSummaryLine(record: DailyReportRecord, metaLabel: string): string {
+  const nw = record.facts.netWorth;
+  let deltaBrief = '';
+  if (nw.status === 'ok' && !nw.noSnapshot && nw.dailyChangeUsd !== null) {
+    const pct = nw.dailyChangePct !== null ? ` (${nw.dailyChangePct > 0 ? '+' : ''}${nw.dailyChangePct.toFixed(2)}%)` : '';
+    deltaBrief = ` ${fmtUsd(nw.dailyChangeUsd, true)}${pct}`;
+  }
+  const head = clean(record.output.headline, 72);
+  return `${record.reportDate}${deltaBrief} · ${head || metaLabel}`;
+}
+
+/** Builds a compact, high-scannability Feishu Card JSON 2.0 payload for a generated daily AI report. */
 export function dailyReportCard(record: DailyReportRecord, now = record.createdAt): Record<string, unknown> {
-  const meta = STATUS_META[record.output.overallStatus];
+  const out = record.output;
+  const meta = STATUS_META[out.overallStatus];
+  const isV2 = out.formatVersion === 2;
+  const actionCount = out.actionItems.length;
+
+  const bannerBg: FeishuColumnBackground = out.overallStatus === 'critical'
+    ? 'red-50'
+    : out.overallStatus === 'warning'
+      ? 'yellow-50'
+      : out.overallStatus === 'attention'
+        ? 'blue-50'
+        : actionCount === 0
+          ? 'green-50'
+          : 'blue-50';
+
+  const headlineElements: unknown[] = [
+    cardText(clean(out.headline, 140), 'heading', meta.color === 'green' ? 'default' : meta.color),
+  ];
+  const execText = clean(out.executiveSummary ?? '', 360);
+  if (execText) {
+    headlineElements.push(cardText(execText, 'normal', 'default'));
+  }
+  const yesterdayText = clean(out.yesterdayComparison ?? '', 240);
+  if (yesterdayText) {
+    headlineElements.push(cardText(`较昨日：${yesterdayText}`, 'notation', 'grey'));
+  }
+  if (actionCount === 0) {
+    headlineElements.push(cardText('✓ 今日无需操作', 'notation', 'green'));
+  }
+
   const core: unknown[] = [
     ...buildNetWorthElements(record),
-    { tag: 'hr' },
-    label(clean(record.output.headline, 140), 'heading', meta.color === 'green' ? 'default' : meta.color),
-    label(clean(record.output.executiveSummary, 500), 'normal'),
-    label(`昨日对比：${clean(record.output.yesterdayComparison, 260)}`, 'notation', 'grey'),
+    cardColumns([headlineElements], { background: bannerBg, padding: '10px', flexMode: 'none' }),
   ];
 
   const optionalBlocks: unknown[][] = [];
 
-  if (record.output.actionItems.length > 0) {
-    const items = [...record.output.actionItems]
+  // 1) Actionable items right after the headline banner
+  if (actionCount > 0) {
+    const items = [...out.actionItems]
       .sort((a, b) => (a.priority === 'high' ? 0 : a.priority === 'medium' ? 1 : 2) - (b.priority === 'high' ? 0 : b.priority === 'medium' ? 1 : 2));
     optionalBlocks.push([
-      { tag: 'hr' },
-      label(`待关注与行动建议（${items.length}）`, 'heading'),
+      cardDivider(),
+      cardText(`今日待办（${items.length}）`, 'heading', 'default'),
       ...items.map(item => {
         const pm = PRIORITY_META[item.priority];
-        return label(`[${pm.label}] ${clean(item.title, 80)}：${clean(item.detail, 180)}`, 'normal', pm.color);
+        return cardText(`[${pm.label}] ${clean(item.title, 80)}：${clean(item.detail, 180)}`, 'normal', pm.color);
       }),
     ]);
   }
 
-  const sysMeta = STATUS_META[record.output.systemHealth.status];
-  optionalBlocks.push([
-    { tag: 'hr' },
-    label(`系统健康 · ${sysMeta.label}`, 'heading', sysMeta.color === 'green' ? 'default' : sysMeta.color),
-    label(clean(record.output.systemHealth.summary, 260), 'normal'),
-    ...record.output.systemHealth.highlights.slice(0, 5).map(h => label(`· ${clean(h, 160)}`, 'notation')),
-  ]);
+  // 2) System health only when abnormal (silent when healthy to eliminate routine ops noise)
+  if (out.systemHealth.status !== 'healthy') {
+    const sysMeta = STATUS_META[out.systemHealth.status];
+    const sysSummary = clean(out.systemHealth.summary ?? '', 220);
+    const sysEls: unknown[] = [
+      cardDivider(),
+      cardText(`系统异常 · ${sysMeta.label}`, 'heading', sysMeta.color),
+    ];
+    if (sysSummary) sysEls.push(cardText(sysSummary, 'normal', 'default'));
+    for (const h of out.systemHealth.highlights.slice(0, 4)) {
+      const text = clean(h, 150);
+      if (text) sysEls.push(cardText(`· ${text}`, 'notation', 'default'));
+    }
+    optionalBlocks.push(sysEls);
+  }
 
-  const sortedStrategies = [...record.output.strategySections]
+  // 3) Strategy highlights: abnormal first; v2 only includes notable modules, v1 healthy modules compressed to 1-line rows
+  const sortedStrategies = [...out.strategySections]
     .sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status]);
-  for (const sec of sortedStrategies) {
+  const abnormalStrategies = sortedStrategies.filter(sec => sec.status !== 'healthy');
+  const healthyStrategies = sortedStrategies.filter(sec => sec.status === 'healthy');
+
+  for (const [idx, sec] of abnormalStrategies.entries()) {
     const sm = STATUS_META[sec.status];
+    const block: unknown[] = [
+      ...(idx === 0 ? [cardDivider()] : []),
+      cardText(`${clean(sec.module, 48)} · ${sm.label}`, 'heading', sm.color),
+      cardText(clean(sec.summary, 220), 'normal', 'default'),
+      ...(sec.keyMetrics.length ? [cardText(sec.keyMetrics.slice(0, 4).map(m => clean(m, 72)).join(' · '), 'notation', 'grey')] : []),
+    ];
+    optionalBlocks.push(block);
+  }
+
+  if (healthyStrategies.length > 0) {
+    const sectionTitle = isV2 ? '策略变动速览' : `其余运行正常模块（${healthyStrategies.length}）`;
+    for (const [idx, sec] of healthyStrategies.entries()) {
+      const metricsText = sec.keyMetrics.length ? `（${sec.keyMetrics.slice(0, 3).map(m => clean(m, 60)).join(' · ')}）` : '';
+      const line = `· ${clean(sec.module, 40)}：${clean(sec.summary, 180)}${metricsText}`;
+      const block: unknown[] = [
+        ...(idx === 0 ? [cardDivider(), cardText(sectionTitle, 'heading', 'grey')] : []),
+        cardText(line, isV2 ? 'normal' : 'notation', isV2 ? 'default' : 'grey'),
+      ];
+      optionalBlocks.push(block);
+    }
+  }
+
+  // 4) Opportunities & high-relevance news (omitted completely when empty)
+  const mn = out.marketAndNews;
+  const mnSummary = clean(mn.summary ?? '', 200);
+  const opps = mn.opportunities.slice(0, 3).map(o => clean(o, 150)).filter(Boolean);
+  const news = mn.newsHighlights.slice(0, 2).map(n => clean(n, 150)).filter(Boolean);
+  if (mnSummary || opps.length > 0 || news.length > 0) {
+    const title = opps.length > 0 && news.length === 0
+      ? '交易机会'
+      : opps.length === 0 && news.length > 0
+        ? '强相关快讯'
+        : '交易机会与快讯';
     optionalBlocks.push([
-      { tag: 'hr' },
-      label(`${clean(sec.module, 48)} · ${sm.label}`, 'heading', sm.color === 'green' ? 'default' : sm.color),
-      label(clean(sec.summary, 240), 'normal'),
-      ...(sec.keyMetrics.length ? [label(sec.keyMetrics.slice(0, 4).map(m => clean(m, 80)).join(' · '), 'notation', 'grey')] : []),
+      cardDivider(),
+      cardText(title, 'heading', 'default'),
+      ...(mnSummary ? [cardText(mnSummary, 'normal', 'default')] : []),
+      ...opps.map(o => cardText(`机会 · ${o}`, 'notation', 'blue')),
+      ...news.map(n => cardText(`快讯 · ${n}`, 'notation', 'grey')),
     ]);
   }
 
-  const mn = record.output.marketAndNews;
-  if (mn.summary || mn.opportunities.length || mn.newsHighlights.length) {
-    optionalBlocks.push([
-      { tag: 'hr' },
-      label('市场机会与快讯', 'heading'),
-      ...(mn.summary ? [label(clean(mn.summary, 240), 'normal')] : []),
-      ...mn.opportunities.slice(0, 4).map(o => label(`机会 · ${clean(o, 150)}`, 'notation')),
-      ...mn.newsHighlights.slice(0, 4).map(n => label(`快讯 · ${clean(n, 150)}`, 'notation', 'grey')),
-    ]);
-  }
-
+  // 5) Footer: optional concrete risk note + ultra-compact 1-line metadata
+  const riskText = clean(out.riskNotes ?? '', 220);
   const footer: unknown[] = [
-    { tag: 'hr' },
-    label(`风险提示：${clean(record.output.riskNotes, 260)}`, 'notation', 'grey'),
-    label(
-      `采集模块 ${record.facts.moduleCounts.ok}/${record.facts.moduleCounts.enabled} 正常 · 问题日志 ${record.facts.problemLogCount24h} 条 · ${record.trigger === 'scheduled' ? '定时汇报' : '手动生成'}${record.model ? ` · ${record.model}` : ''} · 完整归档见平台 #/daily-report`,
+    cardDivider(),
+    ...(riskText ? [cardText(`风险提示：${riskText}`, 'notation', 'orange')] : []),
+    cardText(
+      `采集 ${record.facts.moduleCounts.ok}/${record.facts.moduleCounts.enabled} 正常 · 异常日志 ${record.facts.problemLogCount24h} 条 · ${record.trigger === 'scheduled' ? '定时' : '手动'}${record.model ? ` · ${record.model}` : ''} · 详情 #/daily-report`,
       'notation',
       'grey',
     ),
   ];
 
-  const card = {
-    schema: '2.0',
-    config: { summary: { content: `AI 每日汇报 ${record.reportDate} · ${meta.label}` } },
-    header: {
-      template: meta.template,
-      title: { tag: 'plain_text', content: `AI 每日汇报 · ${record.reportDate}（${meta.label}）` },
-      subtitle: { tag: 'plain_text', content: stampChina(now) },
-    },
-    body: {
-      direction: 'vertical',
-      padding: '16px',
-      vertical_spacing: '10px',
-      elements: [] as unknown[],
-    },
-  };
+  const baseSubtitle = `${stampChina(now)} · ${actionCount > 0 ? `需处理 ${actionCount} 项` : '今日无需操作'}`;
+  const card = buildFeishuCard({
+    template: meta.template,
+    title: `AI 日报 · ${record.reportDate}（${meta.label}）`,
+    subtitle: baseSubtitle,
+    summary: buildSummaryLine(record, meta.label),
+    elements: [],
+  });
 
-  const omitNote = (count: number) => label(`另有 ${count} 个次要模块已折叠，完整版请在平台「AI 每日汇报」页查看。`, 'notation', 'grey');
+  const omitNote = (count: number) => cardText(`另有 ${count} 项已折叠，完整版请在平台「AI 每日汇报」页查看。`, 'notation', 'grey');
 
   let elements = [...core];
   let omitted = 0;
+  const body = card.body as { elements: unknown[] };
   for (let i = 0; i < optionalBlocks.length; i += 1) {
     const block = optionalBlocks[i]!;
     const remainingAfter = optionalBlocks.length - i - 1;
     const candidate = [...elements, ...block];
-    // Account for the fold-notice element whenever later blocks might still be omitted so final payload never exceeds MAX_DAILY_CARD_BYTES.
-    card.body.elements = remainingAfter > 0 || omitted > 0
+    // Reserve fold-notice bytes whenever later blocks might still be omitted so payload strictly stays <= MAX_DAILY_CARD_BYTES.
+    body.elements = remainingAfter > 0 || omitted > 0
       ? [...candidate, omitNote(omitted + Math.max(1, remainingAfter)), ...footer]
       : [...candidate, ...footer];
-    if (Buffer.byteLength(JSON.stringify(card), 'utf8') <= MAX_DAILY_CARD_BYTES) {
+    if (utf8ByteLength(JSON.stringify(card)) <= MAX_DAILY_CARD_BYTES) {
       elements = candidate;
     } else {
-      omitted += 1;
+      // Stop on first overflow so lower-priority blocks never overtake higher-priority ones or render headless rows.
+      omitted += optionalBlocks.length - i;
+      break;
     }
   }
   if (omitted > 0) {
     elements.push(omitNote(omitted));
   }
-  card.body.elements = [...elements, ...footer];
+  body.elements = [...elements, ...footer];
   return card;
 }
 
 /** Builds a lightweight verification card for the "send test card" button in the UI. */
 export function dailyReportTestCard(now = Date.now()): Record<string, unknown> {
-  return {
-    schema: '2.0',
-    config: { summary: { content: 'AI 每日汇报机器人连通性测试' } },
-    header: {
-      template: 'turquoise',
-      title: { tag: 'plain_text', content: 'AI 每日汇报 · 独立机器人测试成功' },
-      subtitle: { tag: 'plain_text', content: stampChina(now) },
-    },
-    body: {
-      direction: 'vertical',
-      padding: '16px',
-      vertical_spacing: '8px',
-      elements: [
-        label('已成功连通独立的飞书日报机器人。后续每日 AI 汇报将仅发送至此机器人，不占用告警或定时摘要群。', 'normal'),
-        label('可在平台「AI 每日汇报」页配置每日发送时间（默认 12:00 UTC+8）或手动触发生成。', 'notation', 'grey'),
-      ],
-    },
-  };
+  return buildFeishuCard({
+    template: 'turquoise',
+    title: 'AI 每日汇报 · 独立机器人测试成功',
+    subtitle: stampChina(now),
+    summary: 'AI 每日汇报机器人连通性测试',
+    elements: [
+      cardText('已成功连通独立的飞书日报机器人。后续每日 AI 汇报将仅发送至此机器人，不占用告警或定时摘要群。', 'normal', 'default'),
+      cardText('可在平台「AI 每日汇报」页配置每日发送时间（默认 12:00 UTC+8）或手动触发生成。', 'notation', 'grey'),
+    ],
+  });
 }

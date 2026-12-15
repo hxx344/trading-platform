@@ -9,17 +9,20 @@ import {
   okDailyReportAuth,
   type DailyReportAuthStatus,
   type DailyReportMemory,
+  type DailyReportMetricsSnapshot,
   type DailyReportRecord,
   type DailyReportRunRecord,
   type DailyReportScheduleState,
   type DailyReportSettings,
+  type DailyReportTrackedItem,
 } from './schema.ts';
 
 export const DAILY_REPORT_DATABASE = 'daily-report.sqlite';
 const MAX_REPORTS = 90;
 const MAX_RUNS = 60;
-const MAX_MEMORY_BYTES = 8 * 1024;
+export const MAX_MEMORY_BYTES = 8 * 1024;
 const MAX_MEMORY_DAYS = 7;
+const MAX_TRACKED_ITEMS = 16;
 
 export interface DailyReportNotifyState {
   lastAuthAlertEpisode: number;
@@ -47,6 +50,52 @@ export interface DailyReportStore {
   close(): void;
 }
 
+const SNAPSHOT_ALLOWED_KEYS = [
+  'netWorth', 'positions', 'system', 'dualLeg', 'options',
+  'cexWick', 'dex', 'mev', 'apyx', 'fundingbook', 'market',
+] as const;
+
+function sanitizeSnapshot(raw: unknown): DailyReportMetricsSnapshot | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.reportDate !== 'string' || !obj.reportDate) return null;
+  const clean: Record<string, unknown> = { reportDate: obj.reportDate.slice(0, 10) };
+  for (const key of SNAPSHOT_ALLOWED_KEYS) {
+    const val = obj[key];
+    if (val && typeof val === 'object' && !Array.isArray(val)) {
+      clean[key] = val;
+    }
+  }
+  return clean as unknown as DailyReportMetricsSnapshot;
+}
+
+function sanitizeTrackedItems(raw: unknown): DailyReportTrackedItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: DailyReportTrackedItem[] = [];
+  for (const item of raw.slice(0, MAX_TRACKED_ITEMS)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    if (typeof obj.key !== 'string' || !obj.key || typeof obj.title !== 'string' || !obj.title) continue;
+    if (obj.source !== 'system' && obj.source !== 'action') continue;
+    if (obj.severity !== 'high' && obj.severity !== 'medium' && obj.severity !== 'low') continue;
+    if (typeof obj.firstSeenDate !== 'string' || typeof obj.lastSeenDate !== 'string') continue;
+    out.push({
+      key: obj.key.slice(0, 48),
+      source: obj.source,
+      title: obj.title.slice(0, 80),
+      severity: obj.severity,
+      firstSeenDate: obj.firstSeenDate.slice(0, 10),
+      lastSeenDate: obj.lastSeenDate.slice(0, 10),
+      daysOpen: typeof obj.daysOpen === 'number' && Number.isFinite(obj.daysOpen) && obj.daysOpen >= 1 ? Math.floor(obj.daysOpen) : 1,
+      remindCount: typeof obj.remindCount === 'number' && Number.isFinite(obj.remindCount) && obj.remindCount >= 1 ? Math.floor(obj.remindCount) : 1,
+      ...(typeof obj.lastMetric === 'string' && obj.lastMetric ? { lastMetric: obj.lastMetric.slice(0, 48) } : {}),
+      ...(typeof obj.lastMagnitude === 'number' && Number.isFinite(obj.lastMagnitude) ? { lastMagnitude: obj.lastMagnitude } : {}),
+      ...(typeof obj.cooldownUntilDate === 'string' && obj.cooldownUntilDate ? { cooldownUntilDate: obj.cooldownUntilDate.slice(0, 10) } : {}),
+    });
+  }
+  return out;
+}
+
 function fitMemory(memory: DailyReportMemory): DailyReportMemory {
   const copy: DailyReportMemory = {
     updatedAt: memory.updatedAt,
@@ -59,15 +108,56 @@ function fitMemory(memory: DailyReportMemory): DailyReportMemory {
       ...day,
       headline: day.headline.slice(0, 120),
     })),
+    metricsSnapshot: sanitizeSnapshot(memory.metricsSnapshot),
+    prevDayMetricsSnapshot: sanitizeSnapshot(memory.prevDayMetricsSnapshot),
+    trackedItems: sanitizeTrackedItems(memory.trackedItems),
   };
-  while (Buffer.byteLength(JSON.stringify(copy), 'utf8') > MAX_MEMORY_BYTES && copy.recentDays.length > 1) {
+  const byteSize = () => Buffer.byteLength(JSON.stringify(copy), 'utf8');
+
+  // Tier 1: trim oldest recentDays down to 2 entries
+  while (byteSize() > MAX_MEMORY_BYTES && copy.recentDays.length > 2) {
     copy.recentDays = copy.recentDays.slice(0, -1);
   }
-  while (Buffer.byteLength(JSON.stringify(copy), 'utf8') > MAX_MEMORY_BYTES && copy.openActions.length > 0) {
+  // Tier 2: trim legacy text arrays (openActions / openRisks)
+  while (byteSize() > MAX_MEMORY_BYTES && copy.openActions.length > 0) {
     copy.openActions = copy.openActions.slice(0, -1);
   }
-  while (Buffer.byteLength(JSON.stringify(copy), 'utf8') > MAX_MEMORY_BYTES && copy.openRisks.length > 0) {
+  while (byteSize() > MAX_MEMORY_BYTES && copy.openRisks.length > 0) {
     copy.openRisks = copy.openRisks.slice(0, -1);
+  }
+  // Tier 3: drop previous-day backup snapshot before losing current baseline
+  if (byteSize() > MAX_MEMORY_BYTES && copy.prevDayMetricsSnapshot) {
+    copy.prevDayMetricsSnapshot = null;
+  }
+  // Tier 4: drop cooldown/action tracked items first, then oldest system tracked items
+  while (byteSize() > MAX_MEMORY_BYTES && copy.trackedItems.length > 0) {
+    const cooldownIdx = copy.trackedItems.findIndex(item => item.source === 'action' && item.cooldownUntilDate);
+    if (cooldownIdx >= 0) {
+      copy.trackedItems.splice(cooldownIdx, 1);
+      continue;
+    }
+    const actionIdx = copy.trackedItems.findIndex(item => item.source === 'action');
+    if (actionIdx >= 0) {
+      copy.trackedItems.splice(actionIdx, 1);
+      continue;
+    }
+    copy.trackedItems = copy.trackedItems.slice(0, -1);
+  }
+  // Tier 5: drop non-netWorth sub-blocks of metricsSnapshot while preserving netWorth baseline
+  if (byteSize() > MAX_MEMORY_BYTES && copy.metricsSnapshot) {
+    const dropOrder: (keyof DailyReportMetricsSnapshot)[] = [
+      'market', 'fundingbook', 'mev', 'cexWick', 'apyx', 'options', 'dualLeg', 'dex', 'positions', 'system',
+    ];
+    for (const key of dropOrder) {
+      if (byteSize() <= MAX_MEMORY_BYTES) break;
+      delete copy.metricsSnapshot[key];
+    }
+  }
+  while (byteSize() > MAX_MEMORY_BYTES && copy.recentDays.length > 0) {
+    copy.recentDays = copy.recentDays.slice(0, -1);
+  }
+  if (byteSize() > MAX_MEMORY_BYTES) {
+    copy.metricsSnapshot = null;
   }
   return copy;
 }
@@ -227,6 +317,9 @@ export function openDailyReportStore(
         openRisks: Array.isArray(parsed.openRisks) ? parsed.openRisks.slice(0, 8) : [],
         openActions: Array.isArray(parsed.openActions) ? parsed.openActions.slice(0, 8) : [],
         recentDays: Array.isArray(parsed.recentDays) ? parsed.recentDays.slice(0, MAX_MEMORY_DAYS) : [],
+        metricsSnapshot: sanitizeSnapshot(parsed.metricsSnapshot),
+        prevDayMetricsSnapshot: sanitizeSnapshot(parsed.prevDayMetricsSnapshot),
+        trackedItems: sanitizeTrackedItems(parsed.trackedItems),
       };
     },
     saveMemory(memory, at) {

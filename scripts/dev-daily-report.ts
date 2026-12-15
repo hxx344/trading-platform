@@ -1,8 +1,8 @@
 // 「AI 每日汇报」（#/daily-report）离线本地预览：
-// 不联网、不用真实密钥、仅监听 127.0.0.1；按顺序演示：
-//   第 1 次生成：总净值稳步增长 + 1 条 DEX 滑点预警（带昨日对比、行动建议与完整模块覆盖）
-//   第 2 次生成：agy 凭据过期横幅与恢复指引
-//   第 3 次生成：全平台运行正常并恢复凭据状态
+// 不联网、不用真实密钥、仅监听 127.0.0.1；预置 1 份旧版 v1 历史归档以验证兼容折叠，并按顺序演示：
+//   第 1 次生成：v2 事件日（待办置顶 + DEX 异常 + Apyx 交易机会 + 多日追踪记忆）
+//   第 2 次生成：v2 静默平稳日（15 秒极简模式：今日无需操作、空区块完全省略）
+//   第 3 次生成：agy 凭据过期横幅与恢复指引
 // 独立飞书日报机器人测试卡片与日报推送在本地直接拦截返回成功（不外发网络请求）。
 // 用法：pnpm build:web; node scripts/dev-daily-report.ts [--port 4744]
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -34,6 +34,76 @@ const baseNow = Date.UTC(2026, 11, 8, 4, 0, 0); // 2026-12-08 12:00 UTC+8
 let tickOffset = 0;
 const now = () => baseNow + (tickOffset += 1_000);
 
+// Seed a legacy v1 archived report so browser verification covers backward compatibility & healthy-module folding.
+drStore.saveReport({
+  id: 'legacy-v1-report',
+  runId: 'run-legacy-v1',
+  reportDate: '2026-12-07',
+  createdAt: baseNow - 86_400_000,
+  trigger: 'scheduled',
+  provider: 'agy-headless-demo',
+  model: null,
+  effort: null,
+  deliveryStatus: 'sent',
+  deliveredAt: baseNow - 86_400_000 + 2_000,
+  deliveryError: null,
+  deliveryAttempts: 1,
+  facts: {
+    collectedAt: baseNow - 86_400_000,
+    reportDate: '2026-12-07',
+    netWorth: {
+      status: 'ok',
+      error: null,
+      todayDate: '2026-12-07',
+      snapshotDate: '2026-12-07',
+      previousDate: '2026-12-06',
+      gapDays: 1,
+      noSnapshot: false,
+      staleSnapshot: false,
+      partial: false,
+      heldUsd: 101_600,
+      withdrawnUsd: 25_000,
+      adjustedUsd: 126_600,
+      liveHeldUsd: 101_600,
+      liveWithdrawnUsd: 25_000,
+      liveAdjustedUsd: 126_600,
+      previousAdjustedUsd: 126_100,
+      dailyChangeUsd: 500,
+      dailyChangePct: 0.4,
+      heldChangeUsd: 500,
+      withdrawnChangeUsd: 0,
+      knownCashFlowUsd: 0,
+      knownPositionChangeUsd: 480,
+      unexplainedUsd: 20,
+      topSources: [],
+      recentTrend: [],
+    },
+    moduleCounts: { enabled: 6, ok: 6, degraded: 0, unavailable: 0 },
+    problemLogCount24h: 0,
+    dependencyIncidentsOpen: 0,
+    sources: [
+      { id: 'asset', label: '资产账本与净值日变动', status: 'ok', note: '快照日 2026-12-07' },
+      { id: 'dex', label: 'DEX 价差', status: 'ok', note: null },
+    ],
+  },
+  output: {
+    reportDate: '2026-12-07',
+    overallStatus: 'healthy',
+    headline: '旧版 v1 存档：全平台平稳运行，净值小幅增长',
+    executiveSummary: '全平台运行正常，所有策略处于监控状态。',
+    netWorthSummary: '净值主要由现货与合约持仓微幅浮盈驱动。',
+    yesterdayComparison: '较前日无新增风险。',
+    systemHealth: { status: 'healthy', summary: 'CPU 14%，内存 41%，无异常告警。', highlights: ['依赖连线全绿'] },
+    strategySections: [
+      { module: '原油 / 海力士', status: 'healthy', summary: '自动规则待命中，无未结人工任务。', keyMetrics: ['待核对 0'] },
+      { module: 'Bybit 期权', status: 'healthy', summary: 'Greeks 处于预算内。', keyMetrics: ['Delta +0.06'] },
+    ],
+    marketAndNews: { summary: '行情整体温和。', opportunities: [], newsHighlights: [] },
+    actionItems: [],
+    riskNotes: '常规关注市场波动。',
+  },
+});
+
 let step = 0;
 const fakeRunner: AiRunner = {
   provider: 'agy-headless-demo',
@@ -48,55 +118,46 @@ const fakeRunner: AiRunner = {
         output: {
           reportDate: '2026-12-08',
           overallStatus: 'warning',
-          headline: '总净值较前日增长 +1,850.00 USD，DEX 价差出现 1 笔待核查滑点预警',
-          executiveSummary: '今日资产账本调整后总净值 128,450.00 USD（+1.46%），主要由 Binance 与期权持仓盈利贡献。系统负载、主库与大部分策略模块平稳；DEX 价差模块有 1 笔剥头皮订单滑点超出常规阈值，建议午后核对。',
-          netWorthSummary: '快照日 2026-12-08（估值完整）：持有 103,450.00 USD、累计出金 25,000.00 USD；已知持仓贡献 +1,620.00 USD、已标注净资金流 0.00 USD、未解释差额 +230.00 USD（含估值时点差，不视为交易收益）。',
-          yesterdayComparison: '较昨日新增 1 条 DEX 价差滑点预警，其余昨日关注的油气价差偏差已回落至正常区间。',
-          systemHealth: {
-            status: 'healthy',
-            summary: 'CPU 16.4%、内存 42.0%、事件循环 p99 9.8ms，无未恢复依赖告警。',
-            highlights: ['近 24h 问题日志共 4 条（已聚类去重）', '飞书主发件箱无积压'],
-          },
+          headline: '净值 +1,850 USD，DEX 剥头皮滑点超阈需午后核查',
+          executiveSummary: '今日主要变化集中在 Binance 与期权浮盈扩大，以及 DEX 剥头皮单笔 IOC 越价偏高；其余模块平稳静默。',
+          netWorthSummary: '增量主要由 Binance (+1,200 USD) 与 Bybit (+650 USD) 持仓贡献，无新增出入金。',
+          yesterdayComparison: '新增 DEX 剥头皮滑点预警；Apyx 折价走阔至 -0.85% 接近入场窗口。',
+          systemHealth: { status: 'healthy', summary: '', highlights: [] },
           strategySections: [
-            { module: 'DEX 价差', status: 'warning', summary: '剥头皮主策略 24h 净赚 +210 USD，但有 1 笔 IOC 越价偏高触发提醒。', keyMetrics: ['在途仓位 1', '近 24h 成交 14 笔'] },
-            { module: 'Bybit 期权与 IV', status: 'healthy', summary: '当前持有 1 组跨期看涨对角，Greeks 在预算内，Deribit DVOL 位于 42% 中性分位。', keyMetrics: ['Delta +0.08', 'DVOL 42.1%'] },
-            { module: '原油 / 海力士 / 原生跨所', status: 'healthy', summary: '无未结束或待人工核对任务，自动规则正常待命。', keyMetrics: ['待核对 0'] },
+            { module: 'DEX 价差', status: 'warning', summary: '剥头皮 24h 净赚 +210 USD，但出现 1 笔 IOC 越价偏高。', keyMetrics: ['今日 +210 USD', '在途 1'] },
           ],
           marketAndNews: {
-            summary: '永续合约跨所资金费率温和分化，宏观面今日无高影响冲击事件。',
-            opportunities: ['Var 筛选：BTC/ETH 跨所年化费差最高 +19.4%，最快回本 14.2 小时', '海力士 ADR 溢价回落至 +1.35%'],
-            newsHighlights: ['EQN：美股期指盘前小幅走高，加密现货 ETF 净流入延续'],
+            summary: '',
+            opportunities: ['Apyx apxUSD/CR 折价走阔至 -0.85%，接近阶梯入场阈值', 'Var 筛选 BTC 跨所年化费差 +26.4%'],
+            newsHighlights: [],
           },
           actionItems: [
-            { priority: 'high', title: '核查 DEX 价差剥头皮滑点记录', detail: '前往 DEX 价差 → 剥头皮页查看近 24h 遥测直方图，确认是否需收紧最大滑点上限。' },
-            { priority: 'low', title: '确认独立日报机器人每日 12:00 UTC+8 定时开关', detail: '验证测试卡片送达后，可在下方打开自动定时推送。' },
+            { priority: 'high', title: '核查 DEX 剥头皮滑点上限', detail: '前往 DEX 价差 → 剥头皮页核对近 24h 滑点分布，决定是否收紧最大滑点。', issueKey: 'act:dex-slippage' },
           ],
-          riskNotes: '本页顶部总净值与日变动直接取自服务端资产账本；未解释差额不代表交易收益。',
+          riskNotes: '',
         },
       };
     }
     if (step === 2) {
-      return { ok: false, kind: 'auth_expired', message: 'agy 凭据已过期或未登录（离线演示）', durationMs: 30 };
+      return {
+        ok: true,
+        durationMs: 45,
+        output: {
+          reportDate: '2026-12-08',
+          overallStatus: 'healthy',
+          headline: '全线平稳，净值稳步上行，今日无需操作',
+          executiveSummary: '',
+          netWorthSummary: '盈利主要由 Binance 与 Bybit 持仓浮盈贡献，口径完整。',
+          yesterdayComparison: '前次 DEX 滑点预警已核销，其余指标无显著波动。',
+          systemHealth: { status: 'healthy', summary: '', highlights: [] },
+          strategySections: [],
+          marketAndNews: { summary: '', opportunities: [], newsHighlights: [] },
+          actionItems: [],
+          riskNotes: '',
+        },
+      };
     }
-    return {
-      ok: true,
-      durationMs: 45,
-      output: {
-        reportDate: '2026-12-08',
-        overallStatus: 'healthy',
-        headline: '凭据已恢复，全平台各项指标与净值变动均运行正常',
-        executiveSummary: '所有已启用策略与依赖服务恢复全绿状态，资产总净值保持在 128,450.00 USD。',
-        netWorthSummary: '与上一份同日快照一致，无新增异常变动。',
-        yesterdayComparison: '已核销前一份日报中的 DEX 滑点预警，当前无未结高优风险。',
-        systemHealth: { status: 'healthy', summary: '主机与全部子进程健康在线。', highlights: ['CPU 14.2%', '未恢复依赖告警 0'] },
-        strategySections: [
-          { module: '全平台策略模块', status: 'healthy', summary: 'ASTER、原油/海力士、期权、DEX 价差、Apyx 均运行正常。', keyMetrics: ['正常 9/9'] },
-        ],
-        marketAndNews: { summary: '行情平稳，无新增高优先级异动。', opportunities: ['BTC 永续资金费率平稳'], newsHighlights: [] },
-        actionItems: [],
-        riskNotes: '常规关注保证金占用与盘口深度。',
-      },
-    };
+    return { ok: false, kind: 'auth_expired', message: 'agy 凭据已过期或未登录（离线演示）', durationMs: 30 };
   },
 };
 

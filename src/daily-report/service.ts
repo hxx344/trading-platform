@@ -8,7 +8,8 @@ import { describe } from '../live/values.ts';
 import { createAgyCliRunner, type AiRunner } from '../ai/agy-runner.ts';
 import { sendFeishu } from '../service/feishu.ts';
 import { dailyReportCard, dailyReportTestCard } from './card.ts';
-import { collectDailyReportContext, type DailyReportCollectors } from './collector.ts';
+import { collectDailyReportContext, type CollectedDailyContext, type DailyReportCollectors } from './collector.ts';
+import { updateMemoryWithReport } from './delta.ts';
 import { buildDailyReportPrompt } from './prompt.ts';
 import { createDailyReportRobotStore, type DailyReportRobotStore, type DailyReportRobotView } from './robot-store.ts';
 import {
@@ -21,7 +22,6 @@ import {
   parseDailyReportSettingsInput,
   type DailyReportAuthStatus,
   type DailyReportMemory,
-  type DailyReportMemoryDay,
   type DailyReportRecord,
   type DailyReportRunRecord,
   type DailyReportScheduleState,
@@ -145,42 +145,10 @@ export function createDailyReportService(options: DailyReportServiceOptions) {
     }
   }
 
-  function updateMemoryWith(record: DailyReportRecord, at: number): void {
+  function updateMemoryWith(record: DailyReportRecord, collected: CollectedDailyContext, at: number): void {
     const prev = store.loadMemory();
-    const dayEntry: DailyReportMemoryDay = {
-      date: record.reportDate,
-      overallStatus: record.output.overallStatus,
-      adjustedUsd: record.facts.netWorth.adjustedUsd,
-      dailyChangeUsd: record.facts.netWorth.dailyChangeUsd,
-      headline: record.output.headline,
-    };
-    const mergedDays = [dayEntry, ...prev.recentDays.filter(item => item.date !== record.reportDate)].slice(0, 7);
-    const openRisks: string[] = [];
-    if (record.output.systemHealth.status !== 'healthy') {
-      openRisks.push(`系统(${record.output.systemHealth.status})：${record.output.systemHealth.summary.slice(0, 120)}`);
-    }
-    for (const sec of record.output.strategySections) {
-      if (sec.status !== 'healthy') {
-        openRisks.push(`${sec.module}(${sec.status})：${sec.summary.slice(0, 120)}`);
-      }
-    }
-    if (record.output.riskNotes && openRisks.length < 6) {
-      openRisks.push(record.output.riskNotes.slice(0, 160));
-    }
-    const openActions = record.output.actionItems
-      .filter(item => item.priority === 'high' || item.priority === 'medium')
-      .map(item => `[${item.priority}] ${item.title}：${item.detail.slice(0, 100)}`)
-      .slice(0, 6);
-
-    safeStoreWrite('昨日记忆', () => store.saveMemory({
-      updatedAt: at,
-      lastReportDate: record.reportDate,
-      lastOverallStatus: record.output.overallStatus,
-      lastHeadline: record.output.headline,
-      openRisks: openRisks.slice(0, 8),
-      openActions,
-      recentDays: mergedDays,
-    }, at));
+    const next = updateMemoryWithReport(prev, record, collected, at);
+    safeStoreWrite('昨日记忆', () => store.saveMemory(next, at));
   }
 
   async function deliverCard(
@@ -419,7 +387,7 @@ export function createDailyReportService(options: DailyReportServiceOptions) {
       if (!prevAuth.ok) {
         safeStoreWrite('恢复凭据状态', () => store.saveAuthStatus(okDailyReportAuth(prevAuth.episode)));
       }
-      updateMemoryWith(record, finishedAt);
+      updateMemoryWith(record, collected, finishedAt);
       if (trigger === 'scheduled') recordScheduleAttempt(reportDate, true, finishedAt);
 
       safeStoreWrite('运行成功日志', () => store.saveRun({

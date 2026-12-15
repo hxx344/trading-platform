@@ -133,9 +133,11 @@ export interface DailyReportActionItem {
   priority: DailyReportPriority;
   title: string;
   detail: string;
+  issueKey?: string;
 }
 
 export interface DailyReportOutput {
+  formatVersion?: 2;
   reportDate: string;
   overallStatus: DailyReportStatus;
   headline: string;
@@ -199,6 +201,122 @@ export interface DailyReportMemoryDay {
   headline: string;
 }
 
+export interface DailyReportMetricsSnapshot {
+  reportDate: string;
+  netWorth?: {
+    snapshotDate: string | null;
+    adjustedUsd: number | null;
+    liveAdjustedUsd: number | null;
+    dailyChangeUsd: number | null;
+    dailyChangePct: number | null;
+    heldUsd: number | null;
+    withdrawnUsd: number | null;
+    knownPositionChangeUsd: number | null;
+    unexplainedUsd: number | null;
+  };
+  positions?: {
+    totalPositions: number;
+    hedgedAssetsCount: number;
+    staleOrErrorScopes: number;
+  };
+  system?: {
+    enabledSources: number;
+    degradedSources: number;
+    problemLogCount24h: number;
+    openDependencyIncidents: number;
+  };
+  dualLeg?: {
+    oilHeldCount: number | null;
+    oilReviewRules: number | null;
+    oilBlockedRules: number | null;
+    oilPnlNetUsd: number | null;
+    hynixHeldCount: number | null;
+    hynixUnpairedVenues: number | null;
+    goldoilHeldCount: number | null;
+    nativePairCount: number | null;
+    nativeUnmatchedCount: number | null;
+    nativeReviewRules: number | null;
+    nativeUnrealizedPnlUsd: number | null;
+  };
+  options?: {
+    positionCount: number | null;
+    totalEquityUsd: number | null;
+    maintMarginRate: number | null;
+    delta: number | null;
+    gamma: number | null;
+    vega: number | null;
+    theta: number | null;
+    btcDvol: number | null;
+    btcIvPct365: number | null;
+    ethDvol: number | null;
+    ethIvPct365: number | null;
+  };
+  cexWick?: {
+    mode: string | null;
+    status: string | null;
+    liveTrades: number | null;
+    liveNetPnlUsd: number | null;
+    shadowTrades: number | null;
+    shadowNetPnlUsd: number | null;
+  };
+  dex?: {
+    livePositionCount: number | null;
+    liveTodayNetUsd: number | null;
+    liveTotalNetUsd: number | null;
+    scalpPositionCount: number | null;
+    scalpTodayNetUsd: number | null;
+    scalpTotalNetUsd: number | null;
+    scalpFillRate: number | null;
+    scalpSlippageBps: number | null;
+    arbActiveCount: number | null;
+    orphanCount: number | null;
+  };
+  mev?: {
+    mode: string | null;
+    todaySuccess: number | null;
+    todayReverted: number | null;
+    todayProfitUsd: number | null;
+    todayGasEth: number | null;
+  };
+  apyx?: {
+    apxToCrDiscountPct: number | null;
+    zone: string | null;
+    cappedCr: number | null;
+    estimatedLiveCr: number | null;
+    execOpenPositions: number | null;
+    execTodayPnlUsd: number | null;
+    flashActivePositions: number | null;
+    flashProjectedLtvPct: number | null;
+  };
+  fundingbook?: {
+    equity: number | null;
+    funding: number | null;
+    fees: number | null;
+    positionCount: number | null;
+    expectedApr: number | null;
+  };
+  market?: {
+    varTopFundingGapApr: number | null;
+    varTopSymbol: string | null;
+    chainArbTopNetBps: number | null;
+    chainArbTopSymbol: string | null;
+  };
+}
+
+export interface DailyReportTrackedItem {
+  key: string;
+  source: 'system' | 'action';
+  title: string;
+  severity: DailyReportPriority;
+  firstSeenDate: string;
+  lastSeenDate: string;
+  daysOpen: number;
+  remindCount: number;
+  lastMetric?: string;
+  lastMagnitude?: number;
+  cooldownUntilDate?: string;
+}
+
 export interface DailyReportMemory {
   updatedAt: number | null;
   lastReportDate: string | null;
@@ -207,6 +325,9 @@ export interface DailyReportMemory {
   openRisks: string[];
   openActions: string[];
   recentDays: DailyReportMemoryDay[];
+  metricsSnapshot: DailyReportMetricsSnapshot | null;
+  prevDayMetricsSnapshot: DailyReportMetricsSnapshot | null;
+  trackedItems: DailyReportTrackedItem[];
 }
 
 export const emptyDailyReportMemory = (): DailyReportMemory => ({
@@ -217,6 +338,9 @@ export const emptyDailyReportMemory = (): DailyReportMemory => ({
   openRisks: [],
   openActions: [],
   recentDays: [],
+  metricsSnapshot: null,
+  prevDayMetricsSnapshot: null,
+  trackedItems: [],
 });
 
 export interface DailyReportScheduleState {
@@ -241,6 +365,12 @@ export function chinaDateOf(ms: number): string {
 /** Shifts a YYYY-MM-DD date string by whole days. */
 export function shiftChinaDate(dateStr: string, days: number): string {
   return new Date(Date.parse(`${dateStr}T00:00:00Z`) + days * DAY_MS).toISOString().slice(0, 10);
+}
+
+/** Whole calendar days between two YYYY-MM-DD dates (toDate - fromDate); returns 0 if invalid. */
+export function dateDiffDays(fromDate: string, toDate: string): number {
+  if (!isValidCalendarDate(fromDate) || !isValidCalendarDate(toDate)) return 0;
+  return Math.round((Date.parse(`${toDate}T00:00:00Z`) - Date.parse(`${fromDate}T00:00:00Z`)) / DAY_MS);
 }
 
 /** Epoch ms for a given UTC+8 YYYY-MM-DD HH:mm. */
@@ -298,27 +428,27 @@ export const DAILY_REPORT_JSON_SCHEMA: Record<string, unknown> = {
   properties: {
     reportDate: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' },
     overallStatus: { type: 'string', enum: [...OVERALL_STATUSES] },
-    headline: { type: 'string', minLength: 1, maxLength: 140 },
-    executiveSummary: { type: 'string', minLength: 1, maxLength: 1200 },
-    netWorthSummary: { type: 'string', minLength: 1, maxLength: 800 },
-    yesterdayComparison: { type: 'string', minLength: 1, maxLength: 600 },
+    headline: { type: 'string', minLength: 1, maxLength: 90 },
+    executiveSummary: { type: 'string', minLength: 0, maxLength: 420 },
+    netWorthSummary: { type: 'string', minLength: 0, maxLength: 260 },
+    yesterdayComparison: { type: 'string', minLength: 0, maxLength: 320 },
     systemHealth: {
       type: 'object',
       additionalProperties: false,
       required: ['status', 'summary', 'highlights'],
       properties: {
         status: { type: 'string', enum: [...OVERALL_STATUSES] },
-        summary: { type: 'string', minLength: 1, maxLength: 500 },
+        summary: { type: 'string', minLength: 0, maxLength: 240 },
         highlights: {
           type: 'array',
-          maxItems: 8,
-          items: { type: 'string', minLength: 1, maxLength: 200 },
+          maxItems: 4,
+          items: { type: 'string', minLength: 1, maxLength: 160 },
         },
       },
     },
     strategySections: {
       type: 'array',
-      maxItems: 12,
+      maxItems: 8,
       items: {
         type: 'object',
         additionalProperties: false,
@@ -326,11 +456,11 @@ export const DAILY_REPORT_JSON_SCHEMA: Record<string, unknown> = {
         properties: {
           module: { type: 'string', minLength: 1, maxLength: 60 },
           status: { type: 'string', enum: [...OVERALL_STATUSES] },
-          summary: { type: 'string', minLength: 1, maxLength: 400 },
+          summary: { type: 'string', minLength: 1, maxLength: 240 },
           keyMetrics: {
             type: 'array',
-            maxItems: 6,
-            items: { type: 'string', minLength: 1, maxLength: 120 },
+            maxItems: 4,
+            items: { type: 'string', minLength: 1, maxLength: 90 },
           },
         },
       },
@@ -340,34 +470,35 @@ export const DAILY_REPORT_JSON_SCHEMA: Record<string, unknown> = {
       additionalProperties: false,
       required: ['summary', 'opportunities', 'newsHighlights'],
       properties: {
-        summary: { type: 'string', minLength: 1, maxLength: 500 },
+        summary: { type: 'string', minLength: 0, maxLength: 220 },
         opportunities: {
           type: 'array',
-          maxItems: 6,
-          items: { type: 'string', minLength: 1, maxLength: 180 },
+          maxItems: 3,
+          items: { type: 'string', minLength: 1, maxLength: 160 },
         },
         newsHighlights: {
           type: 'array',
-          maxItems: 6,
-          items: { type: 'string', minLength: 1, maxLength: 180 },
+          maxItems: 2,
+          items: { type: 'string', minLength: 1, maxLength: 160 },
         },
       },
     },
     actionItems: {
       type: 'array',
-      maxItems: 8,
+      maxItems: 5,
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['priority', 'title', 'detail'],
+        required: ['priority', 'title', 'detail', 'issueKey'],
         properties: {
           priority: { type: 'string', enum: [...ACTION_PRIORITIES] },
           title: { type: 'string', minLength: 1, maxLength: 100 },
-          detail: { type: 'string', minLength: 1, maxLength: 300 },
+          detail: { type: 'string', minLength: 1, maxLength: 220 },
+          issueKey: { type: 'string', minLength: 0, maxLength: 48 },
         },
       },
     },
-    riskNotes: { type: 'string', minLength: 1, maxLength: 600 },
+    riskNotes: { type: 'string', minLength: 0, maxLength: 240 },
   },
 };
 
@@ -423,13 +554,13 @@ export function parseDailyReportOutput(raw: unknown, authoritativeDate?: string)
   const sys = item.systemHealth as Record<string, unknown>;
   const systemHealth = {
     status: parseStatus(sys.status, 'systemHealth.status'),
-    summary: cleanText(sys.summary, 'systemHealth.summary', 500),
-    highlights: cleanStringList(sys.highlights, 'systemHealth.highlights', 8, 200),
+    summary: cleanText(sys.summary, 'systemHealth.summary', 240, true),
+    highlights: cleanStringList(sys.highlights, 'systemHealth.highlights', 4, 160),
   };
 
   if (!Array.isArray(item.strategySections)) throw new Error('日报输出 strategySections 须为数组');
   const strategySections: DailyReportStrategySection[] = [];
-  for (const rawSection of item.strategySections.slice(0, 12)) {
+  for (const rawSection of item.strategySections.slice(0, 8)) {
     if (typeof rawSection !== 'object' || rawSection === null || Array.isArray(rawSection)) {
       throw new Error('日报输出 strategySections 元素须为对象');
     }
@@ -437,8 +568,8 @@ export function parseDailyReportOutput(raw: unknown, authoritativeDate?: string)
     strategySections.push({
       module: cleanText(sec.module, 'strategySections[].module', 60),
       status: parseStatus(sec.status, 'strategySections[].status'),
-      summary: cleanText(sec.summary, 'strategySections[].summary', 400),
-      keyMetrics: cleanStringList(sec.keyMetrics, 'strategySections[].keyMetrics', 6, 120),
+      summary: cleanText(sec.summary, 'strategySections[].summary', 240),
+      keyMetrics: cleanStringList(sec.keyMetrics, 'strategySections[].keyMetrics', 4, 90),
     });
   }
 
@@ -447,14 +578,14 @@ export function parseDailyReportOutput(raw: unknown, authoritativeDate?: string)
   }
   const mn = item.marketAndNews as Record<string, unknown>;
   const marketAndNews = {
-    summary: cleanText(mn.summary, 'marketAndNews.summary', 500),
-    opportunities: cleanStringList(mn.opportunities, 'marketAndNews.opportunities', 6, 180),
-    newsHighlights: cleanStringList(mn.newsHighlights, 'marketAndNews.newsHighlights', 6, 180),
+    summary: cleanText(mn.summary, 'marketAndNews.summary', 220, true),
+    opportunities: cleanStringList(mn.opportunities, 'marketAndNews.opportunities', 3, 160),
+    newsHighlights: cleanStringList(mn.newsHighlights, 'marketAndNews.newsHighlights', 2, 160),
   };
 
   if (!Array.isArray(item.actionItems)) throw new Error('日报输出 actionItems 须为数组');
   const actionItems: DailyReportActionItem[] = [];
-  for (const rawAction of item.actionItems.slice(0, 8)) {
+  for (const rawAction of item.actionItems.slice(0, 5)) {
     if (typeof rawAction !== 'object' || rawAction === null || Array.isArray(rawAction)) {
       throw new Error('日报输出 actionItems 元素须为对象');
     }
@@ -463,25 +594,28 @@ export function parseDailyReportOutput(raw: unknown, authoritativeDate?: string)
     if (typeof priority !== 'string' || !ACTION_PRIORITIES.includes(priority as DailyReportPriority)) {
       throw new Error(`日报输出 actionItems[].priority 无效：${String(priority)}`);
     }
+    const issueKeyRaw = typeof act.issueKey === 'string' ? stripControls(act.issueKey).slice(0, 48) : '';
     actionItems.push({
       priority: priority as DailyReportPriority,
       title: cleanText(act.title, 'actionItems[].title', 100),
-      detail: cleanText(act.detail, 'actionItems[].detail', 300),
+      detail: cleanText(act.detail, 'actionItems[].detail', 220),
+      ...(issueKeyRaw ? { issueKey: issueKeyRaw } : {}),
     });
   }
 
   return {
+    formatVersion: 2,
     reportDate,
     overallStatus,
     headline: cleanText(item.headline, 'headline', 140),
-    executiveSummary: cleanText(item.executiveSummary, 'executiveSummary', 1200),
-    netWorthSummary: cleanText(item.netWorthSummary, 'netWorthSummary', 800),
-    yesterdayComparison: cleanText(item.yesterdayComparison, 'yesterdayComparison', 600),
+    executiveSummary: cleanText(item.executiveSummary, 'executiveSummary', 420, true),
+    netWorthSummary: cleanText(item.netWorthSummary, 'netWorthSummary', 260, true),
+    yesterdayComparison: cleanText(item.yesterdayComparison, 'yesterdayComparison', 320, true),
     systemHealth,
     strategySections,
     marketAndNews,
     actionItems,
-    riskNotes: cleanText(item.riskNotes, 'riskNotes', 600),
+    riskNotes: cleanText(item.riskNotes, 'riskNotes', 240, true),
   };
 }
 

@@ -10,6 +10,7 @@ import {
   DEFAULT_DAILY_REPORT_SETTINGS,
   chinaDueAt,
   nextScheduledAt,
+  parseDailyReportOutput,
   type DailyReportOutput,
 } from '../src/daily-report/schema.ts';
 import { createDailyReportService } from '../src/daily-report/service.ts';
@@ -392,4 +393,104 @@ test('预热窗口拦截、手动冷却 409、运行中关闭 sendFeishu 重读�
   assert.throws(() => degraded.refresh(), err => err instanceof ContractError && err.status === 503);
   await degraded.close();
   badStore.close();
+});
+
+test('v2 极简空串解析契约与两日端到端记忆快照/追踪项持久化', async t => {
+  // 1) parseDailyReportOutput accepts v2 silent empty strings and attaches formatVersion: 2 + normalized issueKey
+  const quietParsed = parseDailyReportOutput({
+    reportDate: '2026-12-08',
+    overallStatus: 'healthy',
+    headline: '今日净值微增，无新增异常',
+    executiveSummary: '',
+    netWorthSummary: '',
+    yesterdayComparison: '',
+    systemHealth: { status: 'healthy', summary: '', highlights: [] },
+    strategySections: [],
+    marketAndNews: { summary: '', opportunities: [], newsHighlights: [] },
+    actionItems: [
+      { priority: 'medium', title: '确认异常', detail: '核查详情', issueKey: '  dex:single_leg  ' },
+      { priority: 'low', title: '常规留意', detail: '观察即可', issueKey: '' },
+    ],
+    riskNotes: '',
+  });
+  assert.equal(quietParsed.formatVersion, 2);
+  assert.equal(quietParsed.executiveSummary, '');
+  assert.equal(quietParsed.systemHealth.summary, '');
+  assert.equal(quietParsed.riskNotes, '');
+  assert.equal(quietParsed.actionItems[0]!.issueKey, 'dex:single_leg');
+  assert.equal('issueKey' in quietParsed.actionItems[1]!, false);
+
+  // Missing required keys (rollback safety for v0.285.0) are strictly rejected
+  assert.throws(() => parseDailyReportOutput({
+    reportDate: '2026-12-08',
+    overallStatus: 'healthy',
+    headline: '缺字段测试',
+    executiveSummary: '',
+    netWorthSummary: '',
+    yesterdayComparison: '',
+    systemHealth: { status: 'healthy', summary: '', highlights: [] },
+    strategySections: [],
+    marketAndNews: { summary: '', opportunities: [], newsHighlights: [] },
+    actionItems: [],
+    // riskNotes omitted
+  }), /riskNotes/);
+
+  // 2) End-to-end two-day service run persists metricsSnapshot, prevDayMetricsSnapshot, and trackedItems
+  const dir = mkdtempSync(join(tmpdir(), 'tp-dr-v2-e2e-'));
+  const store = openDailyReportStore(join(dir, DAILY_REPORT_DATABASE));
+  let clock = chinaDueAt('2026-12-08', 12, 0);
+  let reviewCount = 1;
+  const service = createDailyReportService({
+    store,
+    dir,
+    runner: {
+      provider: 'agy-stub',
+      bin: 'agy-stub',
+      run: async () => ({
+        ok: true,
+        output: {
+          reportDate: '2026-12-08',
+          overallStatus: reviewCount > 0 ? 'warning' : 'healthy',
+          headline: reviewCount > 0 ? '原油待核对 1 条' : '旧项已消除，今日无事',
+          executiveSummary: '',
+          netWorthSummary: '',
+          yesterdayComparison: '',
+          systemHealth: { status: 'healthy', summary: '', highlights: [] },
+          strategySections: [],
+          marketAndNews: { summary: '', opportunities: [], newsHighlights: [] },
+          actionItems: [],
+          riskNotes: '',
+        },
+        durationMs: 10,
+      }),
+    },
+    collectors: {
+      dualLeg: () => ({ rules: { reviewCount, blockedCount: 0 } }),
+    },
+    now: () => clock,
+    manualCooldownMs: 0,
+    warmupMs: 0,
+  });
+  t.after(async () => {
+    await service.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  service.refresh();
+  await waitUntil(() => service.view().running === null && service.view().reports.length === 1);
+  const mem1 = service.view().memory;
+  assert.equal(mem1.metricsSnapshot?.reportDate, '2026-12-08');
+  assert.equal(mem1.metricsSnapshot?.dualLeg?.oilReviewRules, 1);
+  assert.equal(mem1.trackedItems.some(item => item.key === 'oil:review_rules'), true);
+
+  // Day 2: reviewCount drops to 0 -> prevDayMetricsSnapshot preserved as 12-08 and issue resolved
+  clock = chinaDueAt('2026-12-09', 12, 0);
+  reviewCount = 0;
+  service.refresh();
+  await waitUntil(() => service.view().running === null && service.view().reports.length === 2);
+  const mem2 = service.view().memory;
+  assert.equal(mem2.prevDayMetricsSnapshot?.reportDate, '2026-12-08');
+  assert.equal(mem2.metricsSnapshot?.reportDate, '2026-12-09');
+  assert.equal(mem2.trackedItems.some(item => item.key === 'oil:review_rules'), false);
 });

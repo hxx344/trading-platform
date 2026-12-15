@@ -7,6 +7,7 @@ import type {
   DailyReportDeliveryStatus,
   DailyReportFacts,
   DailyReportMemory,
+  DailyReportMetricsSnapshot,
   DailyReportOutput,
   DailyReportPriority,
   DailyReportRecord,
@@ -17,6 +18,7 @@ import type {
   DailyReportSourceStatus,
   DailyReportStatus,
   DailyReportStrategySection,
+  DailyReportTrackedItem,
   DailyReportTrigger,
 } from '../../src/daily-report/schema.ts';
 import type { DailyReportRobotView } from '../../src/daily-report/robot-store.ts';
@@ -30,6 +32,7 @@ export type {
   DailyReportDeliveryStatus,
   DailyReportFacts,
   DailyReportMemory,
+  DailyReportMetricsSnapshot,
   DailyReportOutput,
   DailyReportPriority,
   DailyReportRecord,
@@ -42,6 +45,7 @@ export type {
   DailyReportStatus,
   DailyReportStrategySection,
   DailyReportSummaryItem,
+  DailyReportTrackedItem,
   DailyReportTrigger,
   DailyReportView,
 };

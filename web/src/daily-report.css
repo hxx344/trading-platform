@@ -28,9 +28,17 @@
 .aster-desk .dr-kpi>strong.profit,.aster-desk .dr-table td.profit{color:var(--emerald)}
 .aster-desk .dr-kpi>strong.loss,.aster-desk .dr-table td.loss{color:var(--error)}
 .aster-desk .dr-kpi>small{font-size:.75rem;color:var(--text-tertiary);line-height:1.45;overflow-wrap:anywhere}
-.aster-desk .dr-headline-box{padding:12px 14px;border:1px solid var(--accent-border);border-radius:var(--radius-sm);background:var(--surface-2);min-width:0}
-.aster-desk .dr-headline-box h3{margin:0 0 6px;font-size:1rem;font-weight:650;color:var(--text-primary);overflow-wrap:anywhere}
+.aster-desk .dr-headline-box{display:flex;flex-direction:column;gap:6px;padding:12px 14px;border:1px solid var(--accent-border);border-radius:var(--radius-sm);background:var(--surface-2);min-width:0}
+.aster-desk .dr-headline-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;min-width:0}
+.aster-desk .dr-headline-box h3{margin:0;font-size:1rem;font-weight:650;color:var(--text-primary);overflow-wrap:anywhere}
 .aster-desk .dr-headline-box p{margin:0;font-size:.875rem;line-height:1.6;color:var(--text-primary);white-space:pre-wrap;overflow-wrap:anywhere}
+.aster-desk .dr-single-col{display:grid;grid-template-columns:minmax(0,1fr);gap:10px;min-width:0}
+.aster-desk .dr-quiet-bar{padding:8px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface-2);font-size:.8125rem;color:var(--text-secondary);line-height:1.5}
+.aster-desk .dr-quiet-bar.ok{border-color:var(--emerald-border);background:var(--emerald-soft);color:var(--emerald)}
+.aster-desk .dr-folded-stack{display:flex;flex-direction:column;gap:10px;min-width:0}
+.aster-desk .dr-tracked-list{display:flex;flex-direction:column;gap:6px;margin-top:4px;min-width:0}
+.aster-desk .dr-tracked-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px 8px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface-1);min-width:0}
+.aster-desk .dr-tracked-title{flex:1 1 180px;font-size:.8rem;color:var(--text-primary);overflow-wrap:anywhere}
 .aster-desk .dr-two-col,.aster-desk .dr-strategy-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;min-width:0}
 .aster-desk .dr-text-box{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface-2);min-width:0}
 .aster-desk .dr-box-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}

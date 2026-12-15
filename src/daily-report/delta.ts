@@ -1,0 +1,1021 @@
+// Deterministic multi-day metrics snapshot extraction, delta computation, and anti-nagging issue tracking
+// for the concise incremental daily AI report (docs/daily-report.md).
+// All inputs are already sanitized/redacted by collectDailyReportContext; this module performs zero I/O.
+import type { CollectedDailyContext } from './collector.ts';
+import {
+  dateDiffDays,
+  shiftChinaDate,
+  type DailyReportMemory,
+  type DailyReportMemoryDay,
+  type DailyReportMetricsSnapshot,
+  type DailyReportPriority,
+  type DailyReportRecord,
+  type DailyReportTrackedItem,
+} from './schema.ts';
+
+type Json = Record<string, unknown>;
+const isObj = (value: unknown): value is Json => value !== null && typeof value === 'object' && !Array.isArray(value);
+const num = (value: unknown): number | null => {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+};
+const str = (value: unknown): string | null => (typeof value === 'string' && value.trim() ? value.trim() : null);
+const round = (value: number | null, digits = 2): number | null => {
+  if (value === null || !Number.isFinite(value)) return null;
+  const f = 10 ** digits;
+  return Math.round(value * f) / f;
+};
+const clip = (text: string, maxLen: number): string => {
+  const s = text.replace(/\s+/g, ' ').trim();
+  return s.length > maxLen ? `${s.slice(0, maxLen - 1)}…` : s;
+};
+
+const SEVERITY_RANK: Record<DailyReportPriority, number> = { high: 3, medium: 2, low: 1 };
+const ACTION_COOLDOWN_DAYS = 3;
+const MAX_TRACKED_ITEMS = 16;
+
+export interface CurrentDetectedIssue {
+  key: string;
+  title: string;
+  severity: DailyReportPriority;
+  metric?: string;
+  magnitude?: number;
+}
+
+export interface MetricDeltaItem {
+  label: string;
+  detail: string;
+  significant: boolean;
+}
+
+export interface DailyDeltaReport {
+  reportDate: string;
+  baselineDate: string | null;
+  currentSnapshot: DailyReportMetricsSnapshot;
+  metricChanges: MetricDeltaItem[];
+  opportunitySignals: string[];
+  newIssues: CurrentDetectedIssue[];
+  worsenedIssues: { issue: CurrentDetectedIssue; prevDaysOpen: number; reason: string }[];
+  resolvedIssues: { key: string; title: string; daysOpen: number }[];
+  ongoingStableIssues: { issue: CurrentDetectedIssue; daysOpen: number; remindCount: number; firstSeenDate: string }[];
+  recentActionReminders: { key: string; title: string; daysOpen: number; remindCount: number; lastSeenDate: string; inCooldown: boolean }[];
+  isQuietDayHint: boolean;
+}
+
+function sumFinite(values: readonly (number | null)[]): number | null {
+  let hasAny = false;
+  let total = 0;
+  for (const v of values) {
+    if (v !== null && Number.isFinite(v)) {
+      hasAny = true;
+      total += v;
+    }
+  }
+  return hasAny ? round(total, 2) : null;
+}
+
+/** Deterministically extracts a compact numeric baseline from already-redacted collected context. */
+export function extractMetricsSnapshot(collected: CollectedDailyContext): DailyReportMetricsSnapshot {
+  const snapshot: DailyReportMetricsSnapshot = {
+    reportDate: collected.facts.reportDate,
+  };
+
+  const nw = collected.facts.netWorth;
+  if (nw.status === 'ok') {
+    snapshot.netWorth = {
+      snapshotDate: nw.snapshotDate,
+      adjustedUsd: round(nw.adjustedUsd, 2),
+      liveAdjustedUsd: round(nw.liveAdjustedUsd, 2),
+      dailyChangeUsd: round(nw.dailyChangeUsd, 2),
+      dailyChangePct: round(nw.dailyChangePct, 2),
+      heldUsd: round(nw.heldUsd, 2),
+      withdrawnUsd: round(nw.withdrawnUsd, 2),
+      knownPositionChangeUsd: round(nw.knownPositionChangeUsd, 2),
+      unexplainedUsd: round(nw.unexplainedUsd, 2),
+    };
+  }
+
+  const pos = collected.payload.assetPositions;
+  if (isObj(pos)) {
+    const hedged = Array.isArray(pos.crossVenueHedged) ? pos.crossVenueHedged.length : 0;
+    snapshot.positions = {
+      totalPositions: num(pos.totalPositions) ?? 0,
+      hedgedAssetsCount: hedged,
+      staleOrErrorScopes: num(pos.staleOrErrorScopes) ?? 0,
+    };
+  }
+
+  snapshot.system = {
+    enabledSources: collected.facts.moduleCounts.enabled,
+    degradedSources: collected.facts.moduleCounts.degraded + collected.facts.moduleCounts.unavailable,
+    problemLogCount24h: collected.facts.problemLogCount24h,
+    openDependencyIncidents: collected.facts.dependencyIncidentsOpen,
+  };
+
+  const strategies = collected.payload.strategies;
+
+  const dualLeg = isObj(strategies.dualLeg) ? strategies.dualLeg : null;
+  if (dualLeg) {
+    const oil = isObj(dualLeg.oil) ? dualLeg.oil : null;
+    const oilPos = oil && isObj(oil.positions) ? oil.positions : null;
+    const rules = isObj(dualLeg.rules) ? dualLeg.rules : null;
+    const pnl = isObj(dualLeg.pnl) ? dualLeg.pnl : null;
+    const pnlTotals = pnl && isObj(pnl.totals) ? pnl.totals : null;
+    const oilPnlNetUsd = pnlTotals
+      ? (num(pnlTotals.net) ?? sumFinite([num(pnlTotals.realized), num(pnlTotals.funding), num(pnlTotals.fee)]))
+      : null;
+
+    const hynix = isObj(dualLeg.hynix) ? dualLeg.hynix : null;
+    const hynixPos = hynix && isObj(hynix.positions) ? hynix.positions : null;
+    const hynixBal = hynix && isObj(hynix.balance) ? hynix.balance : null;
+    const hynixVenues = hynixBal && Array.isArray(hynixBal.venues) ? hynixBal.venues.filter(isObj) : null;
+    const hynixUnpairedVenues = hynixVenues ? hynixVenues.filter(v => str(v.status) === 'unpaired').length : null;
+
+    const goldoil = isObj(dualLeg.goldoil) ? dualLeg.goldoil : null;
+    const goldoilPos = goldoil && isObj(goldoil.positions) ? goldoil.positions : null;
+
+    const native = isObj(dualLeg.native) ? dualLeg.native : null;
+    const nativePf = native && isObj(native.portfolio) ? native.portfolio : null;
+    const nativePairs = nativePf && Array.isArray(nativePf.pairs) ? nativePf.pairs.filter(isObj) : null;
+    const nativeUnrealizedPnlUsd = nativePairs && nativePairs.length > 0
+      ? sumFinite(nativePairs.map(p => num(p.unrealizedPnl)))
+      : (nativePairs ? 0 : null);
+
+    snapshot.dualLeg = {
+      oilHeldCount: oilPos ? num(oilPos.heldCount) : null,
+      oilReviewRules: rules ? num(rules.reviewCount) : null,
+      oilBlockedRules: rules ? num(rules.blockedCount) : null,
+      oilPnlNetUsd: round(oilPnlNetUsd, 2),
+      hynixHeldCount: hynixPos ? num(hynixPos.heldCount) : null,
+      hynixUnpairedVenues,
+      goldoilHeldCount: goldoilPos ? num(goldoilPos.heldCount) : null,
+      nativePairCount: nativePf ? num(nativePf.pairCount) : null,
+      nativeUnmatchedCount: nativePf ? num(nativePf.unmatchedCount) : null,
+      nativeReviewRules: native ? num(native.reviewRuleCount) : null,
+      nativeUnrealizedPnlUsd,
+    };
+  }
+
+  const options = isObj(strategies.options) ? strategies.options : null;
+  if (options) {
+    const bybit = isObj(options.bybit) ? options.bybit : null;
+    const bybitState = bybit && isObj(bybit.state) ? bybit.state : null;
+    const health = bybitState && isObj(bybitState.health) ? bybitState.health : null;
+    const greeksRaw = bybitState && isObj(bybitState.greeks) ? bybitState.greeks : null;
+    // Live Bybit greeks use { status, totals: { delta, gamma, vega, theta } }; tests may stub top-level keys.
+    const greeks = greeksRaw && isObj(greeksRaw.totals) ? greeksRaw.totals : greeksRaw;
+    const iv = isObj(options.deribitIv) ? options.deribitIv : null;
+    const btcIv = iv && isObj(iv.btc) ? iv.btc : null;
+    const btcOv = btcIv && isObj(btcIv.overview) ? btcIv.overview : (btcIv && isObj(btcIv.current) ? btcIv.current : null);
+    const ethIv = iv && isObj(iv.eth) ? iv.eth : null;
+    const ethOv = ethIv && isObj(ethIv.overview) ? ethIv.overview : (ethIv && isObj(ethIv.current) ? ethIv.current : null);
+    snapshot.options = {
+      positionCount: bybitState ? num(bybitState.positionCount) : (bybit ? num(bybit.positionCount) : null),
+      totalEquityUsd: health ? round(num(health.totalEquityUsd), 2) : null,
+      maintMarginRate: health ? round(num(health.maintenanceMarginRate), 4) : null,
+      delta: greeks ? round(num(greeks.delta), 4) : null,
+      gamma: greeks ? round(num(greeks.gamma), 4) : null,
+      vega: greeks ? round(num(greeks.vega), 2) : null,
+      theta: greeks ? round(num(greeks.theta), 2) : null,
+      btcDvol: btcOv ? round(num(btcOv.dvol), 2) : null,
+      btcIvPct365: btcOv ? round(num(btcOv.percentile365d), 1) : null,
+      ethDvol: ethOv ? round(num(ethOv.dvol), 2) : null,
+      ethIvPct365: ethOv ? round(num(ethOv.percentile365d), 1) : null,
+    };
+  }
+
+  const cexWick = isObj(strategies.cexWick) ? strategies.cexWick : null;
+  if (cexWick) {
+    const todayStats = isObj(cexWick.todayStats) ? cexWick.todayStats : null;
+    const liveStats = (todayStats && isObj(todayStats.live) ? todayStats.live : null)
+      ?? (isObj(cexWick.liveTodayStats) ? cexWick.liveTodayStats : null);
+    const shadowStats = todayStats && isObj(todayStats.shadow) ? todayStats.shadow : null;
+    snapshot.cexWick = {
+      mode: str(cexWick.mode),
+      status: str(cexWick.status),
+      liveTrades: liveStats ? num(liveStats.trades) : null,
+      liveNetPnlUsd: liveStats ? round(num(liveStats.netPnlUsd), 2) : null,
+      shadowTrades: shadowStats ? num(shadowStats.trades) : null,
+      shadowNetPnlUsd: shadowStats ? round(num(shadowStats.netPnlUsd), 2) : null,
+    };
+  }
+
+  const dex = isObj(strategies.dex) ? strategies.dex : null;
+  if (dex) {
+    const state = isObj(dex.state) ? dex.state : null;
+    const live = isObj(dex.live) ? dex.live : null;
+    const liveTotals = live && isObj(live.totals) ? live.totals : null;
+    const scalp = isObj(dex.scalp) ? dex.scalp : null;
+    const scalpTotals = scalp && isObj(scalp.totals) ? scalp.totals : null;
+    const scalpStats = scalp && isObj(scalp.stats) ? scalp.stats : null;
+    const arb = isObj(dex.arb) ? dex.arb : null;
+    snapshot.dex = {
+      livePositionCount: live ? num(live.positionCount) : null,
+      liveTodayNetUsd: live ? round(num(live.todayNetUsd), 2) : null,
+      liveTotalNetUsd: liveTotals ? round(num(liveTotals.netUsd), 2) : null,
+      scalpPositionCount: scalp ? num(scalp.positionCount) : null,
+      scalpTodayNetUsd: scalp ? round(num(scalp.todayNetUsd), 2) : null,
+      scalpTotalNetUsd: scalpTotals ? round(num(scalpTotals.netUsd), 2) : null,
+      scalpFillRate: scalpStats ? round(num(scalpStats.fillRate), 4) : null,
+      scalpSlippageBps: scalpStats ? round(num(scalpStats.slippageMeanBps), 2) : null,
+      arbActiveCount: arb ? num(arb.activeCount) : null,
+      orphanCount: state ? num(state.orphanCount) : null,
+    };
+  }
+
+  const mev = isObj(strategies.mev) ? strategies.mev : null;
+  if (mev) {
+    const today = isObj(mev.today) ? mev.today : null;
+    const profits = today && Array.isArray(today.profits) ? today.profits.filter(isObj) : null;
+    const todayProfitUsd = profits
+      ? (profits.length > 0 ? sumFinite(profits.map(p => num(p.usd))) : 0)
+      : null;
+    snapshot.mev = {
+      mode: str(mev.mode),
+      todaySuccess: today ? num(today.success) : null,
+      todayReverted: today ? num(today.reverted) : null,
+      todayProfitUsd,
+      todayGasEth: today ? round(num(today.gasSpentEth), 5) : null,
+    };
+  }
+
+  const apyx = isObj(strategies.apyx) ? strategies.apyx : null;
+  if (apyx) {
+    const monitor = isObj(apyx.monitor) ? apyx.monitor : null;
+    const ratios = monitor && isObj(monitor.ratios) ? monitor.ratios : null;
+    const protocol = monitor && isObj(monitor.protocol) ? monitor.protocol : null;
+    const exec = isObj(apyx.exec) ? apyx.exec : null;
+    const execSummary = exec && isObj(exec.summary) ? exec.summary : null;
+    const flash = isObj(apyx.flashLoop) ? apyx.flashLoop : null;
+    const anchor = flash && isObj(flash.anchor) ? flash.anchor : null;
+    snapshot.apyx = {
+      apxToCrDiscountPct: ratios ? round(num(ratios.apxToCrDiscountPct), 3) : null,
+      zone: ratios ? str(ratios.zone) : null,
+      cappedCr: protocol ? round(num(protocol.cappedCr), 4) : null,
+      estimatedLiveCr: protocol ? round(num(protocol.estimatedLiveCr), 4) : null,
+      execOpenPositions: execSummary ? num(execSummary.openPositionCount) : null,
+      execTodayPnlUsd: execSummary ? round(num(execSummary.todayRealizedPnlUsd), 2) : null,
+      flashActivePositions: flash ? num(flash.activePositionCount) : null,
+      flashProjectedLtvPct: anchor ? round(num(anchor.projectedLtvPct), 2) : null,
+    };
+  }
+
+  const fb = isObj(strategies.fundingbook) ? strategies.fundingbook : null;
+  if (fb) {
+    const book = isObj(fb.book) ? fb.book : null;
+    const roundObj = isObj(fb.round) ? fb.round : null;
+    snapshot.fundingbook = {
+      equity: book ? round(num(book.equity), 2) : null,
+      funding: book ? round(num(book.funding), 2) : null,
+      fees: book ? round(num(book.fees), 2) : null,
+      positionCount: book ? num(book.positionCount) : null,
+      expectedApr: roundObj ? round(num(roundObj.expectedApr), 4) : null,
+    };
+  }
+
+  const market = collected.payload.marketOpportunities;
+  if (isObj(market)) {
+    const vs = isObj(market.varScreener) ? market.varScreener : null;
+    const topItems = vs && Array.isArray(vs.topItems) ? vs.topItems.filter(isObj) : [];
+    let varTopFundingGapApr: number | null = null;
+    let varTopSymbol: string | null = null;
+    for (const item of topItems) {
+      const gap = num(item.maxFundingGapAnnualized);
+      if (gap !== null && (varTopFundingGapApr === null || gap > varTopFundingGapApr)) {
+        varTopFundingGapApr = round(gap, 4);
+        varTopSymbol = str(item.symbol);
+      }
+    }
+    const chainArb = isObj(market.chainArb) ? market.chainArb : null;
+    const topArb = chainArb && Array.isArray(chainArb.top) && isObj(chainArb.top[0]) ? chainArb.top[0] : null;
+    snapshot.market = {
+      varTopFundingGapApr,
+      varTopSymbol,
+      chainArbTopNetBps: topArb ? round(num(topArb.netBps), 1) : null,
+      chainArbTopSymbol: topArb ? str(topArb.symbol) : null,
+    };
+  }
+
+  return snapshot;
+}
+
+/** Deterministically detects active operational or trading faults from collected snapshots (ignoring benign/disabled configs). */
+export function extractCurrentIssues(collected: CollectedDailyContext): CurrentDetectedIssue[] {
+  const issues: CurrentDetectedIssue[] = [];
+  const push = (issue: CurrentDetectedIssue) => {
+    if (issues.some(item => item.key === issue.key)) return;
+    issues.push({
+      ...issue,
+      title: clip(issue.title, 80),
+      ...(issue.metric ? { metric: clip(issue.metric, 48) } : {}),
+    });
+  };
+
+  for (const src of collected.facts.sources) {
+    if (src.id === 'system' && src.status !== 'unavailable') continue;
+    if (src.status === 'unavailable' || src.status === 'degraded') {
+      push({
+        key: `src:${src.id}`,
+        title: `${src.label}${src.status === 'unavailable' ? '不可用' : '降级'}`,
+        severity: src.status === 'unavailable' ? 'high' : 'medium',
+        metric: src.note ?? src.status,
+        magnitude: src.status === 'unavailable' ? 2 : 1,
+      });
+    }
+  }
+
+  const sys = collected.payload.system;
+  if (isObj(sys)) {
+    if (sys.retired === true) {
+      push({ key: 'sys:retired', title: '执行器已失去写入权', severity: 'high', metric: 'retired=true', magnitude: 1 });
+    }
+    const depEvents = isObj(sys.dependencyEvents24h) ? sys.dependencyEvents24h : null;
+    const ongoingDep = Math.max(num(sys.openDependencyIncidents) ?? 0, num(depEvents?.ongoing) ?? 0);
+    if (ongoingDep > 0) {
+      push({ key: 'sys:dep_incidents', title: '存在未恢复依赖告警', severity: 'high', metric: `${ongoingDep} 项`, magnitude: ongoingDep });
+    }
+    const failingLoops = Array.isArray(sys.failingLoops) ? sys.failingLoops.filter(isObj) : [];
+    if (failingLoops.length > 0) {
+      push({ key: 'sys:failing_loops', title: '后台任务循环连续失败', severity: 'high', metric: `${failingLoops.length} 个`, magnitude: failingLoops.length });
+    }
+    const badConns = Array.isArray(sys.badConnections) ? sys.badConnections.filter(isObj) : [];
+    if (badConns.length > 0) {
+      push({ key: 'sys:bad_connections', title: '服务间连线异常', severity: 'medium', metric: `${badConns.length} 项`, magnitude: badConns.length });
+    }
+    const feishu = isObj(sys.feishuOutbox) ? sys.feishuOutbox : null;
+    const retrying = num(feishu?.retrying) ?? 0;
+    if (retrying > 0) {
+      push({ key: 'sys:feishu_retrying', title: '飞书告警发件箱存在重试积压', severity: 'medium', metric: `${retrying} 条`, magnitude: retrying });
+    }
+  }
+
+  const pos = collected.payload.assetPositions;
+  if (isObj(pos)) {
+    const staleScopes = num(pos.staleOrErrorScopes) ?? 0;
+    if (staleScopes > 0) {
+      push({ key: 'pos:stale_scopes', title: '跨所持仓存在异常或陈旧作用域', severity: 'medium', metric: `${staleScopes} 个`, magnitude: staleScopes });
+    }
+  }
+
+  const strategies = collected.payload.strategies;
+
+  const dualLeg = isObj(strategies.dualLeg) ? strategies.dualLeg : null;
+  if (dualLeg) {
+    const rules = isObj(dualLeg.rules) ? dualLeg.rules : null;
+    const reviewOil = num(rules?.reviewCount) ?? 0;
+    if (reviewOil > 0) {
+      push({ key: 'oil:review_rules', title: '原油自动规则待人工核对', severity: 'high', metric: `${reviewOil} 条`, magnitude: reviewOil });
+    }
+    const blockedOil = num(rules?.blockedCount) ?? 0;
+    if (blockedOil > 0) {
+      push({ key: 'oil:blocked_rules', title: '原油自动规则受阻', severity: 'medium', metric: `${blockedOil} 条`, magnitude: blockedOil });
+    }
+    const hynix = isObj(dualLeg.hynix) ? dualLeg.hynix : null;
+    const hynixBal = hynix && isObj(hynix.balance) ? hynix.balance : null;
+    const hynixVenues = hynixBal && Array.isArray(hynixBal.venues) ? hynixBal.venues.filter(isObj) : [];
+    for (const v of hynixVenues) {
+      if (str(v.status) === 'unpaired') {
+        const venue = str(v.venue) ?? 'unknown';
+        push({
+          key: `hynix:unpaired:${venue.toLowerCase()}`,
+          title: `海力士 ${venue} 存在未配对单腿持仓`,
+          severity: 'high',
+          metric: str(v.reason) ?? 'unpaired',
+          magnitude: Array.isArray(v.legs) ? v.legs.length : 1,
+        });
+      }
+    }
+    const native = isObj(dualLeg.native) ? dualLeg.native : null;
+    if (native) {
+      const reviewNative = num(native.reviewRuleCount) ?? 0;
+      if (reviewNative > 0) {
+        push({ key: 'native:review_rules', title: '原生跨所规则待人工核对', severity: 'high', metric: `${reviewNative} 条`, magnitude: reviewNative });
+      }
+      const nativePf = isObj(native.portfolio) ? native.portfolio : null;
+      const unmatched = num(nativePf?.unmatchedCount) ?? 0;
+      if (unmatched > 0) {
+        push({ key: 'native:unmatched', title: '原生跨所存在未匹配单腿持仓', severity: 'high', metric: `${unmatched} 条`, magnitude: unmatched });
+      }
+      const acctErrs = nativePf && Array.isArray(nativePf.accountErrors) ? nativePf.accountErrors : [];
+      if (acctErrs.length > 0) {
+        push({ key: 'native:account_errors', title: '原生跨所账户余额/持仓读取异常', severity: 'medium', metric: `${acctErrs.length} 项`, magnitude: acctErrs.length });
+      }
+    }
+  }
+
+  const options = isObj(strategies.options) ? strategies.options : null;
+  if (options) {
+    const bybit = isObj(options.bybit) ? options.bybit : null;
+    if (bybit) {
+      if (bybit.running === false) {
+        push({ key: 'options:not_running', title: 'Bybit 期权模块未启动', severity: 'high', metric: 'stopped', magnitude: 1 });
+      }
+      const state = isObj(bybit.state) ? bybit.state : null;
+      const rec = state && isObj(state.reconciliation) ? state.reconciliation : null;
+      if (str(rec?.error)) {
+        push({ key: 'options:reconcile_err', title: '期权对账异常', severity: 'high', metric: str(rec?.error)!, magnitude: 1 });
+      }
+      if (str(state?.positionsError)) {
+        push({ key: 'options:positions_err', title: '期权持仓读取失败', severity: 'high', metric: str(state?.positionsError)!, magnitude: 1 });
+      }
+      const mkt = state && isObj(state.market) ? state.market : null;
+      if (mkt?.stale === true) {
+        push({ key: 'options:market_stale', title: '期权行情快照陈旧', severity: 'medium', metric: str(mkt.error) ?? 'stale', magnitude: 1 });
+      }
+      const health = state && isObj(state.health) ? state.health : null;
+      const mmr = num(health?.maintenanceMarginRate);
+      if (mmr !== null && mmr >= 0.7) {
+        push({ key: 'options:high_mmr', title: '期权账户维持保证金率偏高', severity: 'high', metric: `${(mmr * 100).toFixed(1)}%`, magnitude: round(mmr * 100, 1) ?? 70 });
+      }
+    }
+  }
+
+  const cexWick = isObj(strategies.cexWick) ? strategies.cexWick : null;
+  if (cexWick) {
+    if (str(cexWick.haltReason)) push({ key: 'cexWick:halt', title: 'CEX 接针已停机', severity: 'high', metric: str(cexWick.haltReason)!, magnitude: 1 });
+    if (str(cexWick.pauseReason)) push({ key: 'cexWick:pause', title: 'CEX 接针已暂停', severity: 'medium', metric: str(cexWick.pauseReason)!, magnitude: 1 });
+    if (cexWick.marginGuarded === true) push({ key: 'cexWick:margin_guard', title: 'CEX 接针触发保证金守卫', severity: 'high', metric: 'marginGuarded', magnitude: 1 });
+    if (cexWick.wsOutageGuarded === true) push({ key: 'cexWick:ws_guard', title: 'CEX 接针触发 WS 断流守卫', severity: 'high', metric: 'wsOutageGuarded', magnitude: 1 });
+    if (str(cexWick.setupError) || str(cexWick.error)) {
+      push({ key: 'cexWick:setup_err', title: 'CEX 接针初始化或配置异常', severity: 'medium', metric: str(cexWick.setupError) ?? str(cexWick.error)!, magnitude: 1 });
+    }
+  }
+
+  const dex = isObj(strategies.dex) ? strategies.dex : null;
+  if (dex) {
+    const state = isObj(dex.state) ? dex.state : null;
+    const live = isObj(dex.live) ? dex.live : null;
+    const scalp = isObj(dex.scalp) ? dex.scalp : null;
+    const arb = isObj(dex.arb) ? dex.arb : null;
+    if (str(live?.halt)) push({ key: 'dex:live_halt', title: 'DEX 实盘已急停', severity: 'high', metric: str(live?.halt)!, magnitude: 1 });
+    if (str(live?.keysProblem)) push({ key: 'dex:keys_problem', title: 'DEX 密钥异常', severity: 'high', metric: str(live?.keysProblem)!, magnitude: 1 });
+    if (str(live?.signerProblem)) push({ key: 'dex:signer_problem', title: 'DEX 签名器异常', severity: 'high', metric: str(live?.signerProblem)!, magnitude: 1 });
+    const livePositions = live && Array.isArray(live.positions) ? live.positions.filter(isObj) : [];
+    const singleLegCount = livePositions.filter(p => p.singleLeg === true).length;
+    if (singleLegCount > 0) {
+      push({ key: 'dex:single_leg', title: 'DEX 价差存在单腿仓位', severity: 'high', metric: `${singleLegCount} 笔`, magnitude: singleLegCount });
+    }
+    if (str(scalp?.halt)) push({ key: 'dex:scalp_halt', title: 'DEX 剥头皮已停机', severity: 'high', metric: str(scalp?.halt)!, magnitude: 1 });
+    if (str(arb?.liveHalt)) push({ key: 'dex:arb_halt', title: 'DEX 自适应套利已停机', severity: 'high', metric: str(arb?.liveHalt)!, magnitude: 1 });
+    const orphans = num(state?.orphanCount) ?? 0;
+    if (orphans > 0) {
+      push({ key: 'dex:orphans', title: 'DEX 存在孤儿仓位', severity: 'high', metric: `${orphans} 笔`, magnitude: orphans });
+    }
+  }
+
+  const mev = isObj(strategies.mev) ? strategies.mev : null;
+  if (mev) {
+    if (str(mev.haltReason)) push({ key: 'mev:halt', title: 'MEV 套利已停机', severity: 'high', metric: str(mev.haltReason)!, magnitude: 1 });
+    if (str(mev.fault)) push({ key: 'mev:fault', title: 'MEV 套利故障', severity: 'high', metric: str(mev.fault)!, magnitude: 1 });
+    if (mev.lagging === true) push({ key: 'mev:lagging', title: 'MEV 链上同步落后', severity: 'medium', metric: 'lagging', magnitude: 1 });
+    if (str(mev.rpcError)) push({ key: 'mev:rpc_err', title: 'MEV RPC 异常', severity: 'medium', metric: str(mev.rpcError)!, magnitude: 1 });
+    const reverts = num(mev.consecutiveReverts) ?? 0;
+    if (reverts >= 3) {
+      push({ key: 'mev:reverts', title: 'MEV 连续回滚偏高', severity: 'medium', metric: `${reverts} 次`, magnitude: reverts });
+    }
+  }
+
+  const apyx = isObj(strategies.apyx) ? strategies.apyx : null;
+  if (apyx) {
+    const monitor = isObj(apyx.monitor) ? apyx.monitor : null;
+    const exec = isObj(apyx.exec) ? apyx.exec : null;
+    const flash = isObj(apyx.flashLoop) ? apyx.flashLoop : null;
+    const anchor = flash && isObj(flash.anchor) ? flash.anchor : null;
+    if (monitor?.stale === true) push({ key: 'apyx:stale', title: 'Apyx 监控数据陈旧', severity: 'medium', metric: 'stale', magnitude: 1 });
+    if (str(exec?.haltReason)) push({ key: 'apyx:exec_halt', title: 'Apyx 执行器已停机', severity: 'high', metric: str(exec?.haltReason)!, magnitude: 1 });
+    if (str(exec?.blockReason)) push({ key: 'apyx:exec_block', title: 'Apyx 执行受阻', severity: 'medium', metric: str(exec?.blockReason)!, magnitude: 1 });
+    if (str(flash?.haltReason)) push({ key: 'apyx:flash_halt', title: 'Apyx 闪电循环贷已停机', severity: 'high', metric: str(flash?.haltReason)!, magnitude: 1 });
+    if (str(flash?.lastError)) push({ key: 'apyx:flash_err', title: 'Apyx 闪电循环贷报错', severity: 'medium', metric: str(flash?.lastError)!, magnitude: 1 });
+    if (anchor?.oracleSkewDetected === true) push({ key: 'apyx:oracle_skew', title: 'Apyx 预言机偏差告警', severity: 'high', metric: 'oracleSkew', magnitude: 1 });
+  }
+
+  const fb = isObj(strategies.fundingbook) ? strategies.fundingbook : null;
+  if (fb && str(fb.roundError)) {
+    push({ key: 'fundingbook:round_err', title: '资金费组合求解异常', severity: 'medium', metric: str(fb.roundError)!, magnitude: 1 });
+  }
+
+  return issues;
+}
+
+/** Selects the latest snapshot strictly earlier than reportDate so same-day reruns keep cross-day comparison. */
+export function pickBaselineSnapshot(memory: DailyReportMemory, reportDate: string): DailyReportMetricsSnapshot | null {
+  if (memory.metricsSnapshot && memory.metricsSnapshot.reportDate < reportDate) {
+    return memory.metricsSnapshot;
+  }
+  if (memory.prevDayMetricsSnapshot && memory.prevDayMetricsSnapshot.reportDate < reportDate) {
+    return memory.prevDayMetricsSnapshot;
+  }
+  return null;
+}
+
+const fmtSigned = (n: number, digits = 2): string => `${n > 0 ? '+' : ''}${n.toFixed(digits)}`;
+const fmtUsdSigned = (n: number): string => `${n > 0 ? '+' : ''}${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USD`;
+
+function bigrams(text: string): Set<string> {
+  const norm = text.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
+  const set = new Set<string>();
+  if (norm.length <= 2) {
+    if (norm) set.add(norm);
+    return set;
+  }
+  for (let i = 0; i < norm.length - 1; i += 1) {
+    set.add(norm.slice(i, i + 2));
+  }
+  return set;
+}
+
+function jaccardBigrams(a: string, b: string): number {
+  const sa = bigrams(a);
+  const sb = bigrams(b);
+  if (sa.size === 0 || sb.size === 0) return 0;
+  let inter = 0;
+  for (const token of sa) {
+    if (sb.has(token)) inter += 1;
+  }
+  return inter / (sa.size + sb.size - inter);
+}
+
+function normalizeActionKey(title: string, issueKey?: string): string {
+  if (issueKey && issueKey.trim()) return issueKey.trim().slice(0, 48);
+  const slug = title
+    .toLowerCase()
+    .replace(/[\s\p{P}\p{S}]+/gu, '')
+    .slice(0, 28);
+  return `act:${slug || 'item'}`;
+}
+
+/** Computes deterministic day-over-day metric changes, opportunity windows, and anti-nagging issue transitions. */
+export function computeDailyDelta(collected: CollectedDailyContext, memory: DailyReportMemory): DailyDeltaReport {
+  const reportDate = collected.facts.reportDate;
+  const currentSnapshot = extractMetricsSnapshot(collected);
+  const baseline = pickBaselineSnapshot(memory, reportDate);
+  const metricChanges: MetricDeltaItem[] = [];
+  const opportunitySignals: string[] = [];
+
+  const addDelta = (
+    label: string,
+    prevVal: number | null | undefined,
+    currVal: number | null | undefined,
+    threshold: number,
+    format: (prev: number, curr: number, diff: number) => string,
+  ) => {
+    if (prevVal === null || prevVal === undefined || currVal === null || currVal === undefined) return;
+    if (!Number.isFinite(prevVal) || !Number.isFinite(currVal)) return;
+    const diff = currVal - prevVal;
+    if (Math.abs(diff) < 1e-9) return;
+    const significant = Math.abs(diff) >= threshold;
+    if (significant) {
+      metricChanges.push({ label, detail: format(prevVal, currVal, diff), significant: true });
+    }
+  };
+
+  // Strategy & market delta comparisons against previous-day numeric baseline
+  if (baseline) {
+    if (baseline.positions && currentSnapshot.positions) {
+      addDelta('实时持仓数', baseline.positions.totalPositions, currentSnapshot.positions.totalPositions, 1,
+        (p, c, d) => `${p} → ${c} (${d > 0 ? `+${d}` : d})`);
+    }
+    if (baseline.dualLeg && currentSnapshot.dualLeg) {
+      addDelta('原油持仓数', baseline.dualLeg.oilHeldCount, currentSnapshot.dualLeg.oilHeldCount, 1,
+        (p, c, d) => `${p} → ${c} (${d > 0 ? `+${d}` : d})`);
+      addDelta('原油累计盈亏', baseline.dualLeg.oilPnlNetUsd, currentSnapshot.dualLeg.oilPnlNetUsd, 20,
+        (p, c, d) => `${p.toFixed(2)} → ${c.toFixed(2)} USD (${fmtUsdSigned(d)})`);
+      addDelta('海力士持仓数', baseline.dualLeg.hynixHeldCount, currentSnapshot.dualLeg.hynixHeldCount, 1,
+        (p, c, d) => `${p} → ${c} (${d > 0 ? `+${d}` : d})`);
+      addDelta('金油持仓数', baseline.dualLeg.goldoilHeldCount, currentSnapshot.dualLeg.goldoilHeldCount, 1,
+        (p, c, d) => `${p} → ${c} (${d > 0 ? `+${d}` : d})`);
+      addDelta('原生跨所配对数', baseline.dualLeg.nativePairCount, currentSnapshot.dualLeg.nativePairCount, 1,
+        (p, c, d) => `${p} → ${c} (${d > 0 ? `+${d}` : d})`);
+      addDelta('原生跨所浮盈亏', baseline.dualLeg.nativeUnrealizedPnlUsd, currentSnapshot.dualLeg.nativeUnrealizedPnlUsd, 20,
+        (p, c, d) => `${p.toFixed(2)} → ${c.toFixed(2)} USD (${fmtUsdSigned(d)})`);
+    }
+    if (baseline.options && currentSnapshot.options) {
+      addDelta('期权持仓数', baseline.options.positionCount, currentSnapshot.options.positionCount, 1,
+        (p, c, d) => `${p} → ${c} (${d > 0 ? `+${d}` : d})`);
+      addDelta('期权账户权益', baseline.options.totalEquityUsd, currentSnapshot.options.totalEquityUsd, 50,
+        (p, c, d) => `${p.toFixed(2)} → ${c.toFixed(2)} USD (${fmtUsdSigned(d)})`);
+      addDelta('期权净 Delta', baseline.options.delta, currentSnapshot.options.delta, 0.15,
+        (p, c, d) => `${p.toFixed(3)} → ${c.toFixed(3)} (${fmtSigned(d, 3)})`);
+      addDelta('BTC DVOL', baseline.options.btcDvol, currentSnapshot.options.btcDvol, 3,
+        (p, c, d) => `${p.toFixed(1)}% → ${c.toFixed(1)}% (${fmtSigned(d, 1)} pts)`);
+      addDelta('ETH DVOL', baseline.options.ethDvol, currentSnapshot.options.ethDvol, 3,
+        (p, c, d) => `${p.toFixed(1)}% → ${c.toFixed(1)}% (${fmtSigned(d, 1)} pts)`);
+    }
+    if (baseline.dex && currentSnapshot.dex) {
+      addDelta('DEX 实盘持仓', baseline.dex.livePositionCount, currentSnapshot.dex.livePositionCount, 1,
+        (p, c, d) => `${p} → ${c} (${d > 0 ? `+${d}` : d})`);
+      addDelta('DEX 实盘累计净盈亏', baseline.dex.liveTotalNetUsd, currentSnapshot.dex.liveTotalNetUsd, 20,
+        (p, c, d) => `${p.toFixed(2)} → ${c.toFixed(2)} USD (${fmtUsdSigned(d)})`);
+      addDelta('DEX 剥头皮累计净盈亏', baseline.dex.scalpTotalNetUsd, currentSnapshot.dex.scalpTotalNetUsd, 20,
+        (p, c, d) => `${p.toFixed(2)} → ${c.toFixed(2)} USD (${fmtUsdSigned(d)})`);
+      addDelta('DEX 剥头皮平均滑点', baseline.dex.scalpSlippageBps, currentSnapshot.dex.scalpSlippageBps, 1.5,
+        (p, c, d) => `${p.toFixed(2)} → ${c.toFixed(2)} bps (${fmtSigned(d, 2)} bps)`);
+    }
+    if (baseline.apyx && currentSnapshot.apyx) {
+      addDelta('Apyx apxUSD/CR 折价', baseline.apyx.apxToCrDiscountPct, currentSnapshot.apyx.apxToCrDiscountPct, 0.25,
+        (p, c, d) => `${p.toFixed(2)}% → ${c.toFixed(2)}% (${fmtSigned(d, 2)}%)`);
+      if (baseline.apyx.zone && currentSnapshot.apyx.zone && baseline.apyx.zone !== currentSnapshot.apyx.zone) {
+        metricChanges.push({
+          label: 'Apyx 估值区间切换',
+          detail: `${baseline.apyx.zone} → ${currentSnapshot.apyx.zone}`,
+          significant: true,
+        });
+      }
+      addDelta('Apyx 循环贷预估 LTV', baseline.apyx.flashProjectedLtvPct, currentSnapshot.apyx.flashProjectedLtvPct, 2,
+        (p, c, d) => `${p.toFixed(1)}% → ${c.toFixed(1)}% (${fmtSigned(d, 1)}%)`);
+    }
+    if (baseline.fundingbook && currentSnapshot.fundingbook) {
+      addDelta('资金费组合权益', baseline.fundingbook.equity, currentSnapshot.fundingbook.equity, 20,
+        (p, c, d) => `${p.toFixed(2)} → ${c.toFixed(2)} USD (${fmtUsdSigned(d)})`);
+      addDelta('资金费组合预期年化', baseline.fundingbook.expectedApr, currentSnapshot.fundingbook.expectedApr, 0.03,
+        (p, c, d) => `${(p * 100).toFixed(1)}% → ${(c * 100).toFixed(1)}% (${fmtSigned(d * 100, 1)}%)`);
+    }
+  }
+
+  // Same-day strategy PnL highlights even when no baseline exists yet (or within-day realized activity)
+  if (currentSnapshot.dex?.liveTodayNetUsd !== null && currentSnapshot.dex?.liveTodayNetUsd !== undefined && Math.abs(currentSnapshot.dex.liveTodayNetUsd) >= 20) {
+    metricChanges.push({
+      label: 'DEX 实盘今日净盈亏',
+      detail: fmtUsdSigned(currentSnapshot.dex.liveTodayNetUsd),
+      significant: true,
+    });
+  }
+  if (currentSnapshot.dex?.scalpTodayNetUsd !== null && currentSnapshot.dex?.scalpTodayNetUsd !== undefined && Math.abs(currentSnapshot.dex.scalpTodayNetUsd) >= 20) {
+    metricChanges.push({
+      label: 'DEX 剥头皮今日净盈亏',
+      detail: fmtUsdSigned(currentSnapshot.dex.scalpTodayNetUsd),
+      significant: true,
+    });
+  }
+  if (currentSnapshot.cexWick?.liveNetPnlUsd !== null && currentSnapshot.cexWick?.liveNetPnlUsd !== undefined && Math.abs(currentSnapshot.cexWick.liveNetPnlUsd) >= 20) {
+    metricChanges.push({
+      label: 'CEX 接针今日实盘盈亏',
+      detail: `${fmtUsdSigned(currentSnapshot.cexWick.liveNetPnlUsd)}（${currentSnapshot.cexWick.liveTrades ?? 0} 笔）`,
+      significant: true,
+    });
+  }
+  if (currentSnapshot.mev?.todayProfitUsd !== null && currentSnapshot.mev?.todayProfitUsd !== undefined && Math.abs(currentSnapshot.mev.todayProfitUsd) >= 20) {
+    metricChanges.push({
+      label: 'MEV 今日毛收益',
+      detail: `${fmtUsdSigned(currentSnapshot.mev.todayProfitUsd)}（成功 ${currentSnapshot.mev.todaySuccess ?? 0} 笔）`,
+      significant: true,
+    });
+  }
+  if (currentSnapshot.apyx?.execTodayPnlUsd !== null && currentSnapshot.apyx?.execTodayPnlUsd !== undefined && Math.abs(currentSnapshot.apyx.execTodayPnlUsd) >= 20) {
+    metricChanges.push({
+      label: 'Apyx 今日已实现盈亏',
+      detail: fmtUsdSigned(currentSnapshot.apyx.execTodayPnlUsd),
+      significant: true,
+    });
+  }
+
+  // Actionable trading opportunity signals (point-in-time thresholds)
+  if (currentSnapshot.apyx) {
+    const disc = currentSnapshot.apyx.apxToCrDiscountPct;
+    const zone = currentSnapshot.apyx.zone;
+    if ((disc !== null && disc <= -0.5) || (zone && zone !== 'normal')) {
+      opportunitySignals.push(`Apyx apxUSD/CR 折价 ${disc !== null ? `${disc.toFixed(2)}%` : '未知'}（区间 ${zone ?? '未知'}）`);
+    }
+  }
+  if (currentSnapshot.options) {
+    const btcPct = currentSnapshot.options.btcIvPct365;
+    if (btcPct !== null && (btcPct <= 15 || btcPct >= 85)) {
+      opportunitySignals.push(`BTC DVOL ${currentSnapshot.options.btcDvol?.toFixed(1) ?? '--'}% 处于 365D ${btcPct <= 15 ? '低波' : '高波'}极值（${btcPct.toFixed(0)}% 分位）`);
+    }
+    const ethPct = currentSnapshot.options.ethIvPct365;
+    if (ethPct !== null && (ethPct <= 15 || ethPct >= 85)) {
+      opportunitySignals.push(`ETH DVOL ${currentSnapshot.options.ethDvol?.toFixed(1) ?? '--'}% 处于 365D ${ethPct <= 15 ? '低波' : '高波'}极值（${ethPct.toFixed(0)}% 分位）`);
+    }
+  }
+  if (currentSnapshot.market?.varTopFundingGapApr !== null && currentSnapshot.market?.varTopFundingGapApr !== undefined && currentSnapshot.market.varTopFundingGapApr >= 0.25) {
+    opportunitySignals.push(`Var 筛选 ${currentSnapshot.market.varTopSymbol ?? '标的'} 跨所年化费差 ${(currentSnapshot.market.varTopFundingGapApr * 100).toFixed(1)}%`);
+  }
+  if (currentSnapshot.market?.chainArbTopNetBps !== null && currentSnapshot.market?.chainArbTopNetBps !== undefined && currentSnapshot.market.chainArbTopNetBps >= 30) {
+    opportunitySignals.push(`链上折价 ${currentSnapshot.market.chainArbTopSymbol ?? '标的'} 净空间 +${currentSnapshot.market.chainArbTopNetBps.toFixed(1)} bps`);
+  }
+  const dexRaw = isObj(collected.payload.strategies.dex) ? collected.payload.strategies.dex : null;
+  const dexState = dexRaw && isObj(dexRaw.state) ? dexRaw.state : null;
+  const activeRows = dexState && Array.isArray(dexState.activeRows) ? dexState.activeRows.filter(isObj) : [];
+  const reachedSymbols = activeRows
+    .filter(r => isObj(r.gate) && r.gate.reached === true)
+    .map(r => str(r.symbol) ?? str(r.key))
+    .filter((s): s is string => Boolean(s));
+  if (reachedSymbols.length > 0) {
+    opportunitySignals.push(`DEX 价差达标待关注：${reachedSymbols.slice(0, 3).join('、')}`);
+  }
+
+  // Anti-nagging issue transitions
+  const currentIssues = extractCurrentIssues(collected);
+  const prevTracked = Array.isArray(memory.trackedItems) ? memory.trackedItems : [];
+  const prevSystemMap = new Map<string, DailyReportTrackedItem>();
+  for (const item of prevTracked) {
+    if (item.source === 'system') prevSystemMap.set(item.key, item);
+  }
+
+  const newIssues: CurrentDetectedIssue[] = [];
+  const worsenedIssues: DailyDeltaReport['worsenedIssues'] = [];
+  const ongoingStableIssues: DailyDeltaReport['ongoingStableIssues'] = [];
+  const currentSystemKeys = new Set<string>();
+
+  for (const issue of currentIssues) {
+    currentSystemKeys.add(issue.key);
+    const prev = prevSystemMap.get(issue.key);
+    if (!prev) {
+      newIssues.push(issue);
+      continue;
+    }
+    const daysOpen = Math.max(1, dateDiffDays(prev.firstSeenDate, reportDate) + 1);
+    const remindCount = prev.lastSeenDate === reportDate ? prev.remindCount : prev.remindCount + 1;
+    const severityUp = SEVERITY_RANK[issue.severity] > SEVERITY_RANK[prev.severity];
+    const magnitudeUp = issue.magnitude !== undefined && prev.lastMagnitude !== undefined && issue.magnitude > prev.lastMagnitude;
+    if (severityUp || magnitudeUp) {
+      const reason = severityUp
+        ? `级别从 ${prev.severity} 升至 ${issue.severity}`
+        : `规模从 ${prev.lastMagnitude} 增至 ${issue.magnitude}`;
+      worsenedIssues.push({ issue, prevDaysOpen: daysOpen, reason });
+    } else if (daysOpen <= 1) {
+      // Same-day rerun of an issue first seen today: treat as new for today's report.
+      newIssues.push(issue);
+    } else {
+      ongoingStableIssues.push({
+        issue,
+        daysOpen,
+        remindCount,
+        firstSeenDate: prev.firstSeenDate,
+      });
+    }
+  }
+
+  const resolvedIssues: DailyDeltaReport['resolvedIssues'] = [];
+  for (const prev of prevSystemMap.values()) {
+    if (!currentSystemKeys.has(prev.key)) {
+      resolvedIssues.push({
+        key: prev.key,
+        title: prev.title,
+        daysOpen: prev.daysOpen,
+      });
+    }
+  }
+
+  const recentActionReminders: DailyDeltaReport['recentActionReminders'] = [];
+  for (const item of prevTracked) {
+    if (item.source !== 'action') continue;
+    const inCooldown = Boolean(item.cooldownUntilDate);
+    if (item.cooldownUntilDate && reportDate > item.cooldownUntilDate) continue;
+    if (!inCooldown && dateDiffDays(item.lastSeenDate, reportDate) > ACTION_COOLDOWN_DAYS) continue;
+    recentActionReminders.push({
+      key: item.key,
+      title: item.title,
+      daysOpen: Math.max(1, dateDiffDays(item.firstSeenDate, reportDate) + 1),
+      remindCount: item.remindCount,
+      lastSeenDate: item.lastSeenDate,
+      inCooldown,
+    });
+  }
+
+  const nw = collected.facts.netWorth;
+  const bigNetWorthMove = nw.status === 'ok' && nw.dailyChangeUsd !== null && (
+    Math.abs(nw.dailyChangeUsd) >= 500
+    || (nw.dailyChangePct !== null && Math.abs(nw.dailyChangePct) >= 0.8)
+  );
+  const isQuietDayHint = (
+    newIssues.length === 0
+    && worsenedIssues.length === 0
+    && collected.facts.dependencyIncidentsOpen === 0
+    && collected.facts.moduleCounts.unavailable === 0
+    && !bigNetWorthMove
+    && metricChanges.length === 0
+    && opportunitySignals.length === 0
+  );
+
+  return {
+    reportDate,
+    baselineDate: baseline?.reportDate ?? null,
+    currentSnapshot,
+    metricChanges,
+    opportunitySignals,
+    newIssues,
+    worsenedIssues,
+    resolvedIssues,
+    ongoingStableIssues,
+    recentActionReminders,
+    isQuietDayHint,
+  };
+}
+
+/** Renders deterministic delta and anti-nagging tracker summary for prompt injection. */
+export function formatDailyDeltaForPrompt(delta: DailyDeltaReport): string[] {
+  const lines: string[] = [];
+  if (delta.baselineDate) {
+    lines.push(`数值对比基线日: ${delta.baselineDate} → ${delta.reportDate} | 今日节奏提示: ${delta.isQuietDayHint ? '【静默平稳日，请极简输出、无事留空】' : '【存在变动/事件/机会，请聚焦增量】'}`);
+  } else {
+    lines.push(`数值对比基线日: 无（首次建立结构化数值基线）| 今日节奏提示: ${delta.isQuietDayHint ? '【当前整体平稳，请极简输出、无事留空】' : '【存在变动/事件/机会，请聚焦核心】'}`);
+  }
+
+  if (delta.newIssues.length > 0) {
+    lines.push('【今日新增异常（高关注，须核查是否列入 actionItems）】:');
+    for (const issue of delta.newIssues) {
+      lines.push(`- [${issue.severity} | key=${issue.key}] ${issue.title}${issue.metric ? `（${issue.metric}）` : ''}`);
+    }
+  }
+  if (delta.worsenedIssues.length > 0) {
+    lines.push('【明显恶化异常（须重新列入 actionItems）】:');
+    for (const entry of delta.worsenedIssues) {
+      lines.push(`- [${entry.issue.severity} | key=${entry.issue.key} | 持续第${entry.prevDaysOpen}天] ${entry.issue.title}（${entry.reason}${entry.issue.metric ? `，当前 ${entry.issue.metric}` : ''}）`);
+    }
+  }
+  if (delta.resolvedIssues.length > 0) {
+    lines.push(`【较上次已消除】: ${delta.resolvedIssues.map(r => `${r.title}（曾持续${r.daysOpen}天）`).join('；')}`);
+  }
+  if (delta.ongoingStableIssues.length > 0) {
+    lines.push('【持续存在但无恶化的旧项（自动降噪：严禁重复列入 high/medium actionItems，最多在 yesterdayComparison 一笔带过）】:');
+    for (const entry of delta.ongoingStableIssues) {
+      lines.push(`- [key=${entry.issue.key} | 首次 ${entry.firstSeenDate} | 持续第 ${entry.daysOpen} 天 | 已追踪 ${entry.remindCount} 日] ${entry.issue.title}${entry.issue.metric ? `（${entry.issue.metric}）` : ''}`);
+    }
+  }
+  if (delta.recentActionReminders.length > 0) {
+    lines.push('【近 3 日已提醒过的待办（若今日无新进展或恶化，严禁再次写入 actionItems）】:');
+    for (const item of delta.recentActionReminders) {
+      lines.push(`- [key=${item.key} | 已提醒 ${item.remindCount} 日 | 最近 ${item.lastSeenDate}] ${item.title}`);
+    }
+  }
+  if (delta.metricChanges.length > 0) {
+    lines.push('【显著指标与盈亏变动】:');
+    for (const item of delta.metricChanges) {
+      lines.push(`- ${item.label}: ${item.detail}`);
+    }
+  } else if (delta.baselineDate) {
+    lines.push('【显著指标与盈亏变动】: 各策略持仓数、盈亏与关键参数较基线日均无显著变化。');
+  }
+  if (delta.opportunitySignals.length > 0) {
+    lines.push('【临近交易窗口/极值信号】:');
+    for (const sig of delta.opportunitySignals) {
+      lines.push(`- ${sig}`);
+    }
+  }
+  return lines;
+}
+
+/** Updates persisted daily-report memory with new numeric baseline and anti-oscillation tracked items. */
+export function updateMemoryWithReport(
+  prev: DailyReportMemory,
+  record: DailyReportRecord,
+  collected: CollectedDailyContext,
+  at: number,
+): DailyReportMemory {
+  const reportDate = record.reportDate;
+  const currentSnapshot = extractMetricsSnapshot(collected);
+  const currentIssues = extractCurrentIssues(collected);
+
+  // Advance previous-day baseline only when calendar date moves forward so same-day manual reruns keep cross-day diff.
+  const prevDayMetricsSnapshot = prev.metricsSnapshot && prev.metricsSnapshot.reportDate < reportDate
+    ? prev.metricsSnapshot
+    : prev.prevDayMetricsSnapshot;
+
+  const dayEntry: DailyReportMemoryDay = {
+    date: reportDate,
+    overallStatus: record.output.overallStatus,
+    adjustedUsd: record.facts.netWorth.adjustedUsd,
+    dailyChangeUsd: record.facts.netWorth.dailyChangeUsd,
+    headline: record.output.headline,
+  };
+  const mergedDays = [dayEntry, ...prev.recentDays.filter(item => item.date !== reportDate)].slice(0, 7);
+
+  const prevTracked = Array.isArray(prev.trackedItems) ? prev.trackedItems : [];
+  const nextTracked: DailyReportTrackedItem[] = [];
+  const systemKeySet = new Set<string>();
+
+  // 1) System-detected issues are always driven by live collected facts (prevents every-other-day oscillation).
+  for (const issue of currentIssues) {
+    systemKeySet.add(issue.key);
+    const existing = prevTracked.find(item => item.source === 'system' && item.key === issue.key);
+    if (existing) {
+      const daysOpen = Math.max(1, dateDiffDays(existing.firstSeenDate, reportDate) + 1);
+      const remindCount = existing.lastSeenDate === reportDate ? existing.remindCount : existing.remindCount + 1;
+      nextTracked.push({
+        key: issue.key,
+        source: 'system',
+        title: issue.title,
+        severity: issue.severity,
+        firstSeenDate: existing.firstSeenDate,
+        lastSeenDate: reportDate,
+        daysOpen,
+        remindCount,
+        ...(issue.metric ? { lastMetric: issue.metric } : {}),
+        ...(issue.magnitude !== undefined ? { lastMagnitude: issue.magnitude } : {}),
+      });
+    } else {
+      nextTracked.push({
+        key: issue.key,
+        source: 'system',
+        title: issue.title,
+        severity: issue.severity,
+        firstSeenDate: reportDate,
+        lastSeenDate: reportDate,
+        daysOpen: 1,
+        remindCount: 1,
+        ...(issue.metric ? { lastMetric: issue.metric } : {}),
+        ...(issue.magnitude !== undefined ? { lastMagnitude: issue.magnitude } : {}),
+      });
+    }
+  }
+
+  // 2) AI-authored action items: deduplicate against system keys and previous action items via key or bigram similarity.
+  const prevActions = prevTracked.filter(item => item.source === 'action');
+  const matchedPrevActionKeys = new Set<string>();
+
+  for (const action of record.output.actionItems) {
+    const rawKey = action.issueKey?.trim();
+    if (rawKey && systemKeySet.has(rawKey)) continue;
+    const normKey = normalizeActionKey(action.title, rawKey);
+    if (systemKeySet.has(normKey)) continue;
+
+    const existing = prevActions.find(item => item.key === normKey)
+      ?? prevActions.find(item => !matchedPrevActionKeys.has(item.key) && jaccardBigrams(item.title, action.title) >= 0.65);
+
+    if (existing) {
+      matchedPrevActionKeys.add(existing.key);
+      const daysOpen = Math.max(1, dateDiffDays(existing.firstSeenDate, reportDate) + 1);
+      const remindCount = existing.lastSeenDate === reportDate ? existing.remindCount : existing.remindCount + 1;
+      nextTracked.push({
+        key: existing.key,
+        source: 'action',
+        title: clip(action.title, 80),
+        severity: action.priority,
+        firstSeenDate: existing.firstSeenDate,
+        lastSeenDate: reportDate,
+        daysOpen,
+        remindCount,
+      });
+    } else {
+      if (nextTracked.some(item => item.key === normKey)) continue;
+      nextTracked.push({
+        key: normKey,
+        source: 'action',
+        title: clip(action.title, 80),
+        severity: action.priority,
+        firstSeenDate: reportDate,
+        lastSeenDate: reportDate,
+        daysOpen: 1,
+        remindCount: 1,
+      });
+    }
+  }
+
+  // 3) Keep unmentioned action items in a 3-day cooldown window from lastSeenDate to prevent alternating-day nagging.
+  for (const prevAct of prevActions) {
+    if (matchedPrevActionKeys.has(prevAct.key)) continue;
+    const cooldownUntilDate = prevAct.cooldownUntilDate ?? shiftChinaDate(prevAct.lastSeenDate, ACTION_COOLDOWN_DAYS);
+    if (reportDate > cooldownUntilDate) continue;
+    nextTracked.push({
+      ...prevAct,
+      cooldownUntilDate,
+    });
+  }
+
+  nextTracked.sort((a, b) => {
+    if (a.source !== b.source) return a.source === 'system' ? -1 : 1;
+    const aActive = a.cooldownUntilDate ? 1 : 0;
+    const bActive = b.cooldownUntilDate ? 1 : 0;
+    if (aActive !== bActive) return aActive - bActive;
+    if (SEVERITY_RANK[a.severity] !== SEVERITY_RANK[b.severity]) return SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity];
+    return b.daysOpen - a.daysOpen;
+  });
+
+  // Legacy openRisks / openActions kept populated only with real unresolved items for rollback compatibility.
+  const openRisks: string[] = [];
+  for (const issue of currentIssues.slice(0, 6)) {
+    openRisks.push(`${issue.title}${issue.metric ? `（${issue.metric}）` : ''}`);
+  }
+  if (openRisks.length < 6 && record.output.systemHealth.status !== 'healthy' && record.output.systemHealth.summary) {
+    openRisks.push(`系统(${record.output.systemHealth.status})：${record.output.systemHealth.summary.slice(0, 120)}`);
+  }
+  for (const sec of record.output.strategySections) {
+    if (openRisks.length >= 8) break;
+    if (sec.status !== 'healthy') {
+      openRisks.push(`${sec.module}(${sec.status})：${sec.summary.slice(0, 120)}`);
+    }
+  }
+
+  const openActions = record.output.actionItems
+    .filter(item => item.priority === 'high' || item.priority === 'medium')
+    .map(item => `[${item.priority}] ${item.title}：${item.detail.slice(0, 100)}`)
+    .slice(0, 6);
+
+  return {
+    updatedAt: at,
+    lastReportDate: reportDate,
+    lastOverallStatus: record.output.overallStatus,
+    lastHeadline: record.output.headline,
+    openRisks: openRisks.slice(0, 8),
+    openActions,
+    recentDays: mergedDays,
+    metricsSnapshot: currentSnapshot,
+    prevDayMetricsSnapshot,
+    trackedItems: nextTracked.slice(0, MAX_TRACKED_ITEMS),
+  };
+}

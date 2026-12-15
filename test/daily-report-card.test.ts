@@ -137,3 +137,71 @@ test('飞书卡片 2.0：覆盖无日快照、过期快照与实时差异、缺�
     assert.ok(JSON.stringify(dailyReportCard(rec)).includes(expected), status);
   }
 });
+
+test('飞书卡片 2.0 v2 极简增量模式：平静日留空省略常规噪音、事件日待办前置且仅使用安全原语', () => {
+  // 1) Quiet day (v2): silent fields omitted, healthy system omitted, green-50 banner + ✓ 今日无需操作
+  const quiet = sampleRecord(0);
+  quiet.output = {
+    reportDate: '2026-12-08',
+    formatVersion: 2,
+    overallStatus: 'healthy',
+    headline: '总净值微增 +150 USD，无新增异常与待办',
+    executiveSummary: '',
+    netWorthSummary: '',
+    yesterdayComparison: '',
+    systemHealth: { status: 'healthy', summary: '', highlights: [] },
+    strategySections: [],
+    marketAndNews: { summary: '', opportunities: [], newsHighlights: [] },
+    actionItems: [],
+    riskNotes: '',
+  };
+  const quietCard = dailyReportCard(quiet);
+  const quietText = JSON.stringify(quietCard);
+  assert.ok(quietText.includes('今日无需操作'));
+  assert.ok(quietText.includes('✓ 今日无需操作'));
+  assert.ok(quietText.includes('"background_style":"green-50"'));
+  assert.equal(quietText.includes('系统异常'), false);
+  assert.equal(quietText.includes('系统健康'), false);
+  assert.equal(quietText.includes('交易机会'), false);
+  assert.equal(quietText.includes('风险提示'), false);
+  assert.equal(quietText.includes('策略变动速览'), false);
+
+  // 2) Event day (v2): action items first, abnormal system rendered, opportunities-only heading
+  const eventRec = sampleRecord(0);
+  eventRec.output = {
+    reportDate: '2026-12-08',
+    formatVersion: 2,
+    overallStatus: 'warning',
+    headline: '总净值 +1,500 USD，DEX 价差存在 1 笔待处理单腿',
+    executiveSummary: '今日主要变化为 DEX 价差出现单腿敞口，其余策略平稳。',
+    netWorthSummary: '持仓浮盈驱动 +1,300 USD，无出入金。',
+    yesterdayComparison: '较昨日新增 DEX 单腿异常；原油待核对旧项已消除。',
+    systemHealth: { status: 'warning', summary: '依赖连线存在 1 项未恢复告警', highlights: ['DEX 同步延迟偏高'] },
+    strategySections: [
+      { module: 'DEX 价差', status: 'warning', summary: '存在 1 笔单腿敞口待确认', keyMetrics: ['24h -320 USD', '单腿 1'] },
+      { module: '期权与 IV', status: 'healthy', summary: 'BTC DVOL 跳升 5 pts 至 365D 高位', keyMetrics: ['BTC DVOL 58%'] },
+    ],
+    marketAndNews: { summary: '', opportunities: ['Apyx apxUSD 折价扩大至 -0.75%'], newsHighlights: [] },
+    actionItems: [{ priority: 'high', title: '处理 DEX 单腿敞口', detail: '前往 DEX 价差页平补或确认。', issueKey: 'dex:single_leg' }],
+    riskNotes: '',
+  };
+  const eventCard = dailyReportCard(eventRec);
+  const eventText = JSON.stringify(eventCard);
+  assert.ok(eventText.includes('需处理 1 项'));
+  assert.ok(eventText.includes('今日待办（1）'));
+  assert.ok(eventText.includes('系统异常 · 预警'));
+  assert.ok(eventText.includes('策略变动速览'));
+  assert.ok(eventText.includes('交易机会'));
+  assert.equal(eventText.includes('交易机会与快讯'), false);
+  assert.equal(eventText.includes('风险提示：'), false);
+  // Action items appear before abnormal system & strategy sections
+  assert.ok(eventText.indexOf('今日待办（1）') < eventText.indexOf('系统异常 · 预警'));
+  assert.ok(eventText.indexOf('系统异常 · 预警') < eventText.indexOf('DEX 价差 · 预警'));
+
+  // 3) Safety invariant: strictly no markdown / collapsible_panel / table tags
+  for (const serialized of [quietText, eventText]) {
+    assert.equal(serialized.includes('"tag":"markdown"'), false);
+    assert.equal(serialized.includes('"tag":"collapsible_panel"'), false);
+    assert.equal(serialized.includes('"tag":"table"'), false);
+  }
+});

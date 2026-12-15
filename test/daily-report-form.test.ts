@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   dailyDraftDirty,
+  dailyMarketHeading,
   dailySettingsToDraft,
   emptyRobotDraft,
   formatChinaDateTime,
@@ -9,8 +10,11 @@ import {
   formatPct,
   formatScheduleUtc8,
   formatUsd,
+  hasDailyMarketContent,
+  isDailyReportQuiet,
   parseDailyRobotDraft,
   parseDailySettingsDraft,
+  partitionDailyStrategySections,
   sortDailyActionItems,
   sortDailyStrategySections,
 } from '../web/src/daily-report-form.ts';
@@ -103,4 +107,30 @@ test('前端每日汇报表单纯函数：草稿比对、定时/模型校验、�
   assert.equal(entryOf(route), 'daily-report');
   assert.equal(navEntries['daily-report'].workspace, 'overview');
   assert.deepEqual(breadcrumbOf(route), { workspace: '总览与资产', page: 'AI 每日汇报' });
+
+  // Concise v2 vs legacy v1 presentation helpers
+  const sampleSections = [
+    { module: 'OK1', status: 'healthy' as const, summary: '平稳', keyMetrics: [] },
+    { module: 'WARN1', status: 'warning' as const, summary: '告警', keyMetrics: [] },
+  ];
+  const legacyPart = partitionDailyStrategySections(sampleSections, undefined);
+  assert.deepEqual(legacyPart.primary.map(s => s.module), ['WARN1']);
+  assert.deepEqual(legacyPart.foldedHealthy.map(s => s.module), ['OK1']);
+
+  const v2Part = partitionDailyStrategySections(sampleSections, 2);
+  assert.deepEqual(v2Part.primary.map(s => s.module), ['WARN1', 'OK1']);
+  assert.deepEqual(v2Part.foldedHealthy, []);
+
+  assert.equal(hasDailyMarketContent({ summary: '  ', opportunities: [''], newsHighlights: [] }), false);
+  assert.equal(hasDailyMarketContent({ summary: '', opportunities: ['Apyx 折价'], newsHighlights: [] }), true);
+  assert.equal(dailyMarketHeading({ summary: '', opportunities: ['Apyx 折价'], newsHighlights: [] }), '交易机会');
+  assert.equal(dailyMarketHeading({ summary: '', opportunities: [], newsHighlights: ['强相关快讯'] }), '强相关快讯');
+  assert.equal(dailyMarketHeading({ summary: '综述', opportunities: ['A'], newsHighlights: ['B'] }), '交易机会与快讯');
+
+  assert.equal(isDailyReportQuiet({ overallStatus: 'healthy', actionItems: [] }), true);
+  assert.equal(isDailyReportQuiet({ overallStatus: 'warning', actionItems: [] }), false);
+  assert.equal(isDailyReportQuiet({
+    overallStatus: 'healthy',
+    actionItems: [{ priority: 'low', title: '留意', detail: '说明' }],
+  }), false);
 });

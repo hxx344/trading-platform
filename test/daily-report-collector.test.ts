@@ -1260,3 +1260,69 @@ test('日报采集对免 API 观察模式空闲停机 cexWick 标记 disabled，
   });
   assert.equal(blockedRes.facts.sources.find(s => s.id === 'cexWick')?.status, 'ok');
 });
+
+test('提示词注入确定性多日变动与防复读追踪段：平静日与持续旧项降噪提示在超大记忆下仍遵守字节预算', async () => {
+  const wired = buildDailyReportCollectors({
+    host: async () => ({ cpu: { usagePercent: 12 }, memory: { usedPercent: 38 }, disks: [], process: { rssBytes: 1e8, loopDelayMs: { p99: 4 } }, connections: [] }),
+    status: () => ({ health: { walBytes: 1024, loops: [] }, dependencies: { incidents: [] }, feishu: { pending: 0, failed: 0, lastError: null } }),
+    oilState: () => ({ accounts: [{ venue: 'binance', accountMode: 'hedge', credentialVersion: 1 }], positions: { readAt: NOW, accounts: [] }, jobs: [] }),
+    oilRules: () => ({
+      available: true,
+      liveAvailable: true,
+      rules: [{ id: 'r1', title: 'WTI-BZ', mode: 'live', observing: true, problem: null, config: { market: 'oil' }, live: { enabled: true, phase: 'review', phaseName: '待核对', failures: 1, blocked: null, reason: '待核对' } }],
+    }),
+  });
+  const collected = await collectDailyReportContext(wired, {
+    includeNews: false,
+    includeOpportunities: false,
+    now: NOW,
+    signal: new AbortController().signal,
+  });
+
+  const memoryWithTracker = {
+    ...emptyDailyReportMemory(),
+    lastReportDate: '2026-12-07',
+    lastOverallStatus: 'warning' as const,
+    lastHeadline: '前日存在原油待核对规则',
+    metricsSnapshot: { reportDate: '2026-12-07', dualLeg: { oilHeldCount: 0, oilReviewRules: 1, oilBlockedRules: 0, oilPnlNetUsd: 0, hynixHeldCount: 0, hynixUnpairedVenues: 0, goldoilHeldCount: 0, nativePairCount: 0, nativeUnmatchedCount: 0, nativeReviewRules: 0, nativeUnrealizedPnlUsd: 0 } },
+    trackedItems: [
+      {
+        key: 'oil:review_rules',
+        source: 'system' as const,
+        title: '原油自动规则待人工核对',
+        severity: 'high' as const,
+        firstSeenDate: '2026-12-06',
+        lastSeenDate: '2026-12-07',
+        daysOpen: 2,
+        remindCount: 2,
+        lastMetric: '1 条',
+        lastMagnitude: 1,
+      },
+      {
+        key: 'act:fee_check',
+        source: 'action' as const,
+        title: '核对费率档位',
+        severity: 'medium' as const,
+        firstSeenDate: '2026-12-07',
+        lastSeenDate: '2026-12-07',
+        daysOpen: 1,
+        remindCount: 1,
+        cooldownUntilDate: '2026-12-10',
+      },
+    ],
+  };
+
+  const built = buildDailyReportPrompt({
+    collected,
+    memory: memoryWithTracker,
+    settings: DEFAULT_DAILY_REPORT_SETTINGS,
+    now: NOW,
+  });
+  assert.ok(built.promptBytes <= HARD_PROMPT_BYTES);
+  assert.ok(built.prompt.includes('## 今日确定性数值变动与追踪事项（服务端计算）'));
+  assert.ok(built.prompt.includes('持续存在但无恶化的旧项'));
+  assert.ok(built.prompt.includes('持续第 3 天'));
+  assert.ok(built.prompt.includes('近 3 日已提醒过的待办'));
+  assert.ok(built.prompt.includes('核对费率档位'));
+  assert.ok(built.prompt.includes(`<<<END_UNTRUSTED_EXTERNAL_DATA_${built.nonce}>>>`));
+});

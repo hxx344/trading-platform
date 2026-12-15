@@ -72,3 +72,22 @@
 ## DEX 采集失败（#164，R2）
 
 未配置 DEX 转发时来源记为未启用。已配置且摘要读取失败、摘要为空或旧版接口全部不可用时，日报计入已启用和不可用来源，只保留固定错误说明。仅摘要接口返回 404 时查询旧版四路接口。回退到 v0.269.2 不涉及数据迁移，历史日报不改写。
+
+## 7 极简增量简报与多日防复读降噪（v0.286.0，R2，回滚版本 `v0.285.0`）
+
+为解决连续阅读多日后因篇幅冗余、重复数字、常规模块打卡和“狼来了”式重复待办带来的疲劳，对日报管线做增量简报改版（不接入新模块、不动安全边界/机器人凭据/DDL/配置格式）：
+
+- **服务端确定性数值增量与防复读追踪（`src/daily-report/delta.ts`）**：
+  - `extractMetricsSnapshot` 从已脱敏的采集载荷提取各模块结构化数值基线（兼容真实与桩形态的 Bybit `greeks.totals.*`、原油 `pnl.totals.{realized,funding,fee}` 等），落盘于 `dr_memory` 的 `metricsSnapshot` 与 `prevDayMetricsSnapshot`（同日重跑保持跨日基线不自吞）。
+  - `extractCurrentIssues` 按固定 `issueKey` 识别真实故障（跳过未配置、跨所抵消 `offsetBalanced`、`unsupported` 作用域、`all_live` 永续与常规启停日志），结合 `trackedItems` 计算 `newIssues`、`worsenedIssues`（级别或规模上升）、`resolvedIssues` 与 `ongoingStableIssues`（持续存在且无恶化，记录 `firstSeenDate` / `daysOpen` / `remindCount` 并提示自动降噪，防止隔日反复弹出）。
+  - AI 自拟待办按 `issueKey` 或中文/英文字符二元组 Jaccard `>= 0.65` 去重；未再提及的待办自 `lastSeenDate` 起进入 3 日冷却窗（`cooldownUntilDate`），避免同建议反复刷屏。
+  - `store.ts` 的 `loadMemory` 向后兼容旧版记忆 JSON，`sanitizeSnapshot` 仅放行白名单子块，`fitMemory` 按 5 档优先级严格控制在 `8 KiB` 内并优先保住净值基线与活跃系统异常。
+- **提示词与输出契约（`src/daily-report/schema.ts`、`src/daily-report/prompt.ts`）**：
+  - `prompt.ts` 在净值块之后、不可裁剪的高优区注入 `## 今日确定性数值变动与追踪事项（服务端计算）`，明确今日是否为静默平稳日，并划分严格不重叠的字段职责（总览不复述净值数字、平静日允许省略 `executiveSummary`/`netWorthSummary`/`yesterdayComparison`/`systemHealth.summary`/`marketAndNews.summary`/`riskNotes`、默认不写运行正常模块与常规 EQN 快讯）。
+  - JSON Schema 保持全部顶层与嵌套键均为 `required`（空项统一用 `""` 或 `[]`，禁止 `null`/`undefined`），`parseDailyReportOutput` 附带 `formatVersion: 2` 与可选 `actionItems[].issueKey`，确保回退 `v0.285.0` 时旧版卡片与页面读新存档绝不崩溃。
+- **飞书卡片 2.0 与网页精简展示（`src/daily-report/card.ts`、`web/src/DailyReportPage.tsx`）**：
+  - 飞书卡片严格复用 `src/service/feishu-card.ts` 生产验证原语（`div/plain_text`、`column_set`、`hr`，禁用 `markdown` / `collapsible_panel` / `table`）：副标题标明「需处理 N 项」或「今日无需操作」，顶部净值双栏卡后紧跟结论 Banner（平静无待办用 `green-50` + `✓ 今日无需操作`）与前置待办；健康的 `systemHealth`、空机会/快讯与空风险提示完全省略；旧版 v1 存档中的正常策略压缩为单行展示；首遇 `17,400` 字节上限即折叠剩余块防止乱序。
+  - 页面（`#/daily-report`）同步为 15 秒扫描结构：标题行自带待办状态或 `✓ 今日无需操作` 徽章，待办置顶，空解读/空风险/空机会直接不渲染；旧版 v1 历史归档的健康系统状态与正常策略自动收入 `<details>` 折叠块；「多日记忆」区域直观展示结构化指标基线日与追踪事项（首次日期、持续天数与「冷却降噪」标签）。
+- **验证与回滚**：
+  - 覆盖单元测试（`test/daily-report-{delta,card,collector,service,form,robot}.test.ts` 与 `test/read-token.test.ts`）及真实无头 Chrome 双视口验收（`web/browser/daily-report.test.mjs`，1280×800 与 390×844，校验旧版 v1 折叠、v2 事件日、v2 静默平稳日、凭据过期横幅、零横向溢出、零内联样式与零 CSP 报错）。
+  - **回滚版本**：**`v0.285.0`**（`sudo bash install.sh --version v0.285.0`，零配置/数据库迁移，历史 v1/v2 日报存档与记忆均兼容）。

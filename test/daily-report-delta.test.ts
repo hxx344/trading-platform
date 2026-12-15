@@ -1,0 +1,468 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
+import type { CollectedDailyContext } from '../src/daily-report/collector.ts';
+import {
+  computeDailyDelta,
+  extractCurrentIssues,
+  extractMetricsSnapshot,
+  formatDailyDeltaForPrompt,
+  pickBaselineSnapshot,
+  updateMemoryWithReport,
+} from '../src/daily-report/delta.ts';
+import {
+  emptyDailyReportMemory,
+  type DailyReportMemory,
+  type DailyReportRecord,
+} from '../src/daily-report/schema.ts';
+import {
+  DAILY_REPORT_DATABASE,
+  MAX_MEMORY_BYTES,
+  openDailyReportStore,
+} from '../src/daily-report/store.ts';
+
+function makeCollected(reportDate: string, overrides: {
+  dailyChangeUsd?: number | null;
+  dailyChangePct?: number | null;
+  adjustedUsd?: number | null;
+  sources?: CollectedDailyContext['facts']['sources'];
+  problemLogCount24h?: number;
+  dependencyIncidentsOpen?: number;
+  system?: Record<string, unknown> | null;
+  assetPositions?: Record<string, unknown> | null;
+  strategies?: Record<string, Record<string, unknown>>;
+  marketOpportunities?: Record<string, unknown> | null;
+} = {}): CollectedDailyContext {
+  const sources = overrides.sources ?? [
+    { id: 'asset', label: '资产账本与净值日变动', status: 'ok', note: null },
+    { id: 'system', label: '系统与健康状态', status: 'ok', note: null },
+    { id: 'dualLeg', label: '双腿与原生跨所', status: 'ok', note: null },
+    { id: 'options', label: '期权与 IV 监控', status: 'ok', note: null },
+    { id: 'dex', label: 'DEX 价差', status: 'ok', note: null },
+  ];
+  const enabled = sources.filter(s => s.status !== 'disabled').length;
+  const ok = sources.filter(s => s.status === 'ok').length;
+  const degraded = sources.filter(s => s.status === 'degraded').length;
+  const unavailable = sources.filter(s => s.status === 'unavailable').length;
+
+  return {
+    facts: {
+      collectedAt: Date.UTC(2026, 11, 8, 4, 0, 0),
+      reportDate,
+      netWorth: {
+        status: 'ok',
+        error: null,
+        todayDate: reportDate,
+        snapshotDate: reportDate,
+        previousDate: '2026-12-07',
+        gapDays: 1,
+        noSnapshot: false,
+        staleSnapshot: false,
+        partial: false,
+        heldUsd: overrides.adjustedUsd ?? 100_000,
+        withdrawnUsd: 0,
+        adjustedUsd: overrides.adjustedUsd ?? 100_000,
+        liveHeldUsd: overrides.adjustedUsd ?? 100_000,
+        liveWithdrawnUsd: 0,
+        liveAdjustedUsd: overrides.adjustedUsd ?? 100_000,
+        previousAdjustedUsd: 100_000,
+        dailyChangeUsd: overrides.dailyChangeUsd === undefined ? 50 : overrides.dailyChangeUsd,
+        dailyChangePct: overrides.dailyChangePct === undefined ? 0.05 : overrides.dailyChangePct,
+        heldChangeUsd: 50,
+        withdrawnChangeUsd: 0,
+        knownCashFlowUsd: null,
+        cashFlowStatus: 'none',
+        knownPositionChangeUsd: 50,
+        unexplainedUsd: 0,
+        topSources: [],
+        recentTrend: [],
+      },
+      moduleCounts: { enabled, ok, degraded, unavailable },
+      problemLogCount24h: overrides.problemLogCount24h ?? 0,
+      dependencyIncidentsOpen: overrides.dependencyIncidentsOpen ?? 0,
+      sources,
+    },
+    payload: {
+      assetPositions: overrides.assetPositions ?? { totalPositions: 4, crossVenueHedged: [{ base: 'BTC' }], staleOrErrorScopes: 0, unsupportedScopes: 2 },
+      system: overrides.system === undefined ? { openDependencyIncidents: 0, failingLoops: [], badConnections: [], feishuOutbox: { retrying: 0 } } : overrides.system,
+      problemLogs: [],
+      strategies: overrides.strategies ?? {},
+      marketOpportunities: overrides.marketOpportunities ?? null,
+      newsItems: [],
+    },
+  };
+}
+
+function makeRecord(reportDate: string, collected: CollectedDailyContext, overrides: Partial<DailyReportRecord['output']> = {}): DailyReportRecord {
+  return {
+    id: `rep-${reportDate}`,
+    runId: `run-${reportDate}`,
+    reportDate,
+    createdAt: Date.UTC(2026, 11, 8, 4, 0, 0),
+    trigger: 'scheduled',
+    provider: 'agy-stub',
+    model: null,
+    effort: null,
+    deliveryStatus: 'sent',
+    deliveredAt: Date.UTC(2026, 11, 8, 4, 0, 5),
+    deliveryError: null,
+    deliveryAttempts: 1,
+    facts: collected.facts,
+    output: {
+      reportDate,
+      formatVersion: 2,
+      overallStatus: 'healthy',
+      headline: '平稳运行',
+      executiveSummary: '',
+      netWorthSummary: '',
+      yesterdayComparison: '',
+      systemHealth: { status: 'healthy', summary: '', highlights: [] },
+      strategySections: [],
+      marketAndNews: { summary: '', opportunities: [], newsHighlights: [] },
+      actionItems: [],
+      riskNotes: '',
+      ...overrides,
+    },
+  };
+}
+
+test('指标快照提取：兼容真实与桩结构的期权 Greeks 与原油盈亏，并覆盖全部策略与市场模块', () => {
+  // 1) Live Bybit greeks.totals + live oil pnl {realized, funding, fee}
+  const liveCollected = makeCollected('2026-12-08', {
+    strategies: {
+      dualLeg: {
+        oil: { positions: { heldCount: 2 } },
+        rules: { reviewCount: 1, blockedCount: 0 },
+        pnl: { totals: { realized: 150.5, funding: -12.25, fee: -8.25 } },
+        hynix: { positions: { heldCount: 1 }, balance: { venues: [{ venue: 'binance', status: 'none', offsetBalanced: true }, { venue: 'bybit', status: 'unpaired', legs: [{ symbol: 'HYNIX' }] }] } },
+        goldoil: { positions: { heldCount: 1 } },
+        native: { reviewRuleCount: 0, portfolio: { pairCount: 2, unmatchedCount: 0, pairs: [{ unrealizedPnl: '40.5' }, { unrealizedPnl: '-10.25' }] } },
+      },
+      options: {
+        bybit: {
+          running: true,
+          state: {
+            positionCount: 3,
+            health: { totalEquityUsd: 18_500.4, maintenanceMarginRate: 0.145 },
+            greeks: { status: 'ok', totals: { delta: 0.25, gamma: 0.012, vega: 420.5, theta: -85.1 } },
+          },
+        },
+        deribitIv: {
+          btc: { overview: { dvol: 48.2, percentile365d: 12.4 } },
+          eth: { current: { dvol: 61.5, percentile365d: 88.2 } },
+        },
+      },
+      cexWick: { mode: 'live', status: 'running', todayStats: { live: { trades: 4, netPnlUsd: 65.4 }, shadow: { trades: 12, netPnlUsd: 180.1 } } },
+      dex: {
+        state: { orphanCount: 0 },
+        live: { positionCount: 2, todayNetUsd: 35.5, totals: { netUsd: 420.2 } },
+        scalp: { positionCount: 0, todayNetUsd: -24.1, totals: { netUsd: 110.0 }, stats: { fillRate: 0.85, slippageMeanBps: 1.4 } },
+        arb: { activeCount: 1 },
+      },
+      mev: { mode: 'live', today: { success: 3, reverted: 1, profits: [{ usd: 15.5 }, { usd: 12.25 }], gasSpentEth: 0.00412 } },
+      apyx: {
+        monitor: { ratios: { apxToCrDiscountPct: -0.65, zone: 'discount' }, protocol: { cappedCr: 1.0, estimatedLiveCr: 0.992 } },
+        exec: { summary: { openPositionCount: 1, todayRealizedPnlUsd: 28.4 } },
+        flashLoop: { activePositionCount: 1, anchor: { projectedLtvPct: 64.5 } },
+      },
+      fundingbook: { book: { equity: 10_240, funding: 260, fees: 20, positionCount: 4 }, round: { expectedApr: 0.185 } },
+    },
+    marketOpportunities: {
+      varScreener: { topItems: [{ symbol: 'SOL', maxFundingGapAnnualized: 0.31 }, { symbol: 'ETH', maxFundingGapAnnualized: 0.12 }] },
+      chainArb: { top: [{ symbol: 'ARB', netBps: 42.5 }] },
+    },
+  });
+
+  const snap = extractMetricsSnapshot(liveCollected);
+  assert.equal(snap.dualLeg?.oilPnlNetUsd, 130);
+  assert.equal(snap.dualLeg?.hynixUnpairedVenues, 1);
+  assert.equal(snap.dualLeg?.nativeUnrealizedPnlUsd, 30.25);
+  assert.equal(snap.options?.delta, 0.25);
+  assert.equal(snap.options?.theta, -85.1);
+  assert.equal(snap.options?.btcDvol, 48.2);
+  assert.equal(snap.options?.ethIvPct365, 88.2);
+  assert.equal(snap.cexWick?.liveNetPnlUsd, 65.4);
+  assert.equal(snap.dex?.liveTodayNetUsd, 35.5);
+  assert.equal(snap.mev?.todayProfitUsd, 27.75);
+  assert.equal(snap.apyx?.apxToCrDiscountPct, -0.65);
+  assert.equal(snap.fundingbook?.expectedApr, 0.185);
+  assert.equal(snap.market?.varTopSymbol, 'SOL');
+  assert.equal(snap.market?.chainArbTopNetBps, 42.5);
+
+  // 2) Stub fallback shape: top-level greeks.delta + oil pnl.totals.net
+  const stubCollected = makeCollected('2026-12-08', {
+    strategies: {
+      dualLeg: { pnl: { totals: { net: 88.8 } } },
+      options: { bybit: { state: { greeks: { delta: -0.42 } } } },
+    },
+  });
+  const stubSnap = extractMetricsSnapshot(stubCollected);
+  assert.equal(stubSnap.dualLeg?.oilPnlNetUsd, 88.8);
+  assert.equal(stubSnap.options?.delta, -0.42);
+});
+
+test('活跃故障检测：忽略未配置与跨所对冲等良性状态，准确捕捉各模块真实异常含 system unavailable', () => {
+  const benign = makeCollected('2026-12-08', {
+    sources: [
+      { id: 'asset', label: '资产账本', status: 'ok', note: null },
+      { id: 'system', label: '系统', status: 'ok', note: null },
+      { id: 'mev', label: 'MEV', status: 'disabled', note: null },
+    ],
+    strategies: {
+      dualLeg: {
+        hynix: { balance: { venues: [{ venue: 'binance', status: 'none', offsetBalanced: true }] } },
+        rules: { reviewCount: 0, blockedCount: 0 },
+      },
+      options: { bybit: { running: true, state: { health: { maintenanceMarginRate: 0.25 }, market: { stale: false } } } },
+      mev: { consecutiveReverts: 2, lagging: false },
+    },
+  });
+  assert.deepEqual(extractCurrentIssues(benign), []);
+
+  const faulty = makeCollected('2026-12-08', {
+    sources: [
+      { id: 'system', label: '系统与健康状态', status: 'unavailable', note: '主机探针超时' },
+      { id: 'dex', label: 'DEX 价差', status: 'degraded', note: '延迟偏高' },
+    ],
+    system: null,
+    strategies: {
+      dualLeg: {
+        rules: { reviewCount: 2, blockedCount: 1 },
+        hynix: { balance: { venues: [{ venue: 'bybit', status: 'unpaired', reason: '单腿暴露', legs: [{ symbol: 'HYNIX' }] }] } },
+        native: { reviewRuleCount: 1, portfolio: { unmatchedCount: 1, accountErrors: ['超时'] } },
+      },
+      options: { bybit: { running: true, state: { health: { maintenanceMarginRate: 0.78 }, market: { stale: true } } } },
+      cexWick: { marginGuarded: true },
+      dex: { live: { halt: '风控停机', positions: [{ singleLeg: true }] }, state: { orphanCount: 1 } },
+      mev: { consecutiveReverts: 4 },
+      apyx: { flashLoop: { anchor: { oracleSkewDetected: true } } },
+      fundingbook: { roundError: '求解超时' },
+    },
+  });
+  const keys = new Set(extractCurrentIssues(faulty).map(i => i.key));
+  for (const expected of [
+    'src:system', 'src:dex', 'oil:review_rules', 'oil:blocked_rules', 'hynix:unpaired:bybit',
+    'native:review_rules', 'native:unmatched', 'native:account_errors',
+    'options:high_mmr', 'options:market_stale', 'cexWick:margin_guard',
+    'dex:live_halt', 'dex:single_leg', 'dex:orphans', 'mev:reverts', 'apyx:oracle_skew', 'fundingbook:round_err',
+  ]) {
+    assert.ok(keys.has(expected), `missing detected issue ${expected}`);
+  }
+});
+
+test('多日增量引擎：同日重跑保持跨日基线、无恶化旧项抗隔日震荡、规模恶化重升级与 AI 待办 3 日冷却去重', () => {
+  // Day 1 (12-08): new oil:review_rules (1) + AI-authored action item
+  const day1Col = makeCollected('2026-12-08', {
+    strategies: {
+      dualLeg: { rules: { reviewCount: 1 }, pnl: { totals: { net: 100 } } },
+      options: { deribitIv: { btc: { overview: { dvol: 42, percentile365d: 50 } } } },
+    },
+  });
+  const d1 = computeDailyDelta(day1Col, emptyDailyReportMemory());
+  assert.equal(d1.baselineDate, null);
+  assert.equal(d1.newIssues.map(i => i.key).includes('oil:review_rules'), true);
+  assert.equal(d1.isQuietDayHint, false);
+
+  const day1Rec = makeRecord('2026-12-08', day1Col, {
+    overallStatus: 'warning',
+    actionItems: [
+      { priority: 'high', title: '核对原油待审规则', detail: '打开双腿页处理。', issueKey: 'oil:review_rules' },
+      { priority: 'medium', title: '核查 Bybit 永续手续费档位配置', detail: '确认是否触发降档。', issueKey: '' },
+    ],
+  });
+  let mem: DailyReportMemory = updateMemoryWithReport(emptyDailyReportMemory(), day1Rec, day1Col, Date.UTC(2026, 11, 8, 4, 0, 0));
+  assert.equal(mem.metricsSnapshot?.reportDate, '2026-12-08');
+  assert.equal(mem.prevDayMetricsSnapshot, null);
+  // System key is deduplicated against AI action with same issueKey
+  assert.equal(mem.trackedItems.filter(t => t.source === 'system').length, 1);
+  assert.equal(mem.trackedItems.filter(t => t.source === 'action').length, 1);
+
+  // Day 1 same-day manual rerun: still treated as new today (daysOpen=1), remindCount does not increment
+  const d1Rerun = computeDailyDelta(day1Col, mem);
+  assert.equal(pickBaselineSnapshot(mem, '2026-12-08'), null);
+  assert.equal(d1Rerun.newIssues.length, 1);
+  assert.equal(d1Rerun.ongoingStableIssues.length, 0);
+  mem = updateMemoryWithReport(mem, day1Rec, day1Col, Date.UTC(2026, 11, 8, 6, 0, 0));
+  assert.equal(mem.trackedItems.find(t => t.key === 'oil:review_rules')?.remindCount, 1);
+
+  // Day 2 (12-09): same oil:review_rules (1) unchanged; AI obeys suppression and emits empty actionItems
+  const day2Col = makeCollected('2026-12-09', {
+    strategies: {
+      dualLeg: { rules: { reviewCount: 1 }, pnl: { totals: { net: 105 } } },
+      options: { deribitIv: { btc: { overview: { dvol: 42.5, percentile365d: 52 } } } },
+    },
+  });
+  const d2 = computeDailyDelta(day2Col, mem);
+  assert.equal(d2.baselineDate, '2026-12-08');
+  assert.equal(d2.newIssues.length, 0);
+  assert.equal(d2.worsenedIssues.length, 0);
+  assert.equal(d2.ongoingStableIssues.length, 1);
+  assert.equal(d2.ongoingStableIssues[0]!.daysOpen, 2);
+  assert.equal(d2.recentActionReminders.length, 1);
+  assert.ok(formatDailyDeltaForPrompt(d2).join('\n').includes('严禁重复列入 high/medium actionItems'));
+
+  const day2Rec = makeRecord('2026-12-09', day2Col, { overallStatus: 'healthy', actionItems: [] });
+  mem = updateMemoryWithReport(mem, day2Rec, day2Col, Date.UTC(2026, 11, 9, 4, 0, 0));
+  // prevDayMetricsSnapshot advances to 12-08, current becomes 12-09
+  assert.equal(mem.prevDayMetricsSnapshot?.reportDate, '2026-12-08');
+  assert.equal(mem.metricsSnapshot?.reportDate, '2026-12-09');
+  // Anti-oscillation: system issue stays tracked even though AI omitted it from actionItems
+  const sysTracked = mem.trackedItems.find(t => t.key === 'oil:review_rules');
+  assert.ok(sysTracked);
+  assert.equal(sysTracked.daysOpen, 2);
+  assert.equal(sysTracked.remindCount, 2);
+  // Unmentioned AI action enters 3-day cooldown from lastSeenDate (12-08 + 3 = 12-11)
+  const actTracked = mem.trackedItems.find(t => t.source === 'action');
+  assert.equal(actTracked?.cooldownUntilDate, '2026-12-11');
+
+  // Day 2 same-day rerun still compares against 12-08 baseline!
+  assert.equal(pickBaselineSnapshot(mem, '2026-12-09')?.reportDate, '2026-12-08');
+
+  // Day 3 (12-10): oil:review_rules worsens (1 -> 3), oil PnL jumps +60, BTC DVOL jumps +5 into extreme, DEX gate reached
+  const day3Col = makeCollected('2026-12-10', {
+    strategies: {
+      dualLeg: { rules: { reviewCount: 3 }, pnl: { totals: { net: 165 } } },
+      options: { deribitIv: { btc: { overview: { dvol: 47.5, percentile365d: 88 } } } },
+      dex: { state: { activeRows: [{ symbol: 'NVDA', gate: { reached: true } }] } },
+    },
+  });
+  const d3 = computeDailyDelta(day3Col, mem);
+  assert.equal(d3.worsenedIssues.length, 1);
+  assert.ok(d3.worsenedIssues[0]!.reason.includes('1 增至 3'));
+  assert.ok(d3.metricChanges.some(m => m.label === '原油累计盈亏'));
+  assert.ok(d3.metricChanges.some(m => m.label === 'BTC DVOL'));
+  assert.ok(d3.opportunitySignals.some(s => s.includes('BTC DVOL')));
+  assert.ok(d3.opportunitySignals.some(s => s.includes('NVDA')));
+  assert.equal(d3.recentActionReminders.length, 1);
+  assert.equal(d3.recentActionReminders[0]!.inCooldown, true);
+
+  // Bigram Jaccard >= 0.65 merges similar rephrased AI action item into existing tracked action
+  const day3Rec = makeRecord('2026-12-10', day3Col, {
+    overallStatus: 'warning',
+    actionItems: [
+      { priority: 'medium', title: '核查 Bybit 永续手续费档位配置情况', detail: '费率有变化。', issueKey: '' },
+    ],
+  });
+  mem = updateMemoryWithReport(mem, day3Rec, day3Col, Date.UTC(2026, 11, 10, 4, 0, 0));
+  const mergedActions = mem.trackedItems.filter(t => t.source === 'action');
+  assert.equal(mergedActions.length, 1);
+  assert.equal(mergedActions[0]!.firstSeenDate, '2026-12-08');
+  assert.equal(mergedActions[0]!.remindCount, 2);
+  assert.equal(mergedActions[0]!.cooldownUntilDate, undefined);
+
+  // Day 7 (12-14): issue resolved, no significant metric deltas or opportunities, old AI action expired beyond 3 days -> quiet day
+  const day7Col = makeCollected('2026-12-14', {
+    strategies: {
+      dualLeg: { rules: { reviewCount: 0 }, pnl: { totals: { net: 165 } } },
+      options: { deribitIv: { btc: { overview: { dvol: 47.5, percentile365d: 50 } } } },
+    },
+  });
+  const d7 = computeDailyDelta(day7Col, mem);
+  assert.equal(d7.resolvedIssues.length, 1);
+  assert.equal(d7.resolvedIssues[0]!.key, 'oil:review_rules');
+  assert.equal(d7.recentActionReminders.length, 0);
+  assert.equal(d7.isQuietDayHint, true);
+  assert.ok(formatDailyDeltaForPrompt(d7).join('\n').includes('静默平稳日'));
+});
+
+test('记忆存储：旧版记忆 JSON 向后兼容加载，超大载荷严格分级裁剪至 8 KiB 内且保留净值基线', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-dr-mem-'));
+  const file = join(dir, DAILY_REPORT_DATABASE);
+  const store = openDailyReportStore(file);
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // 1) Seed legacy v0.285.0 memory JSON directly into dr_memory without new fields
+  const rawDb = new DatabaseSync(file);
+  rawDb.prepare('INSERT INTO dr_memory (id, json, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at')
+    .run(JSON.stringify({
+      updatedAt: 1000,
+      lastReportDate: '2026-12-07',
+      lastOverallStatus: 'healthy',
+      lastHeadline: '旧版日报标题',
+      openRisks: ['旧风险 1'],
+      openActions: ['旧待办 1'],
+      recentDays: [{ date: '2026-12-07', overallStatus: 'healthy', adjustedUsd: 120_000, dailyChangeUsd: 500, headline: '旧版日报标题' }],
+    }), 1000);
+  rawDb.close();
+
+  const loadedLegacy = store.loadMemory();
+  assert.equal(loadedLegacy.lastReportDate, '2026-12-07');
+  assert.equal(loadedLegacy.metricsSnapshot, null);
+  assert.equal(loadedLegacy.prevDayMetricsSnapshot, null);
+  assert.deepEqual(loadedLegacy.trackedItems, []);
+
+  // 2) Oversized memory with huge fields + unexpected junk key in snapshot gets cleanly trimmed <= 8 KiB
+  const bloated = {
+    ...emptyDailyReportMemory(),
+    updatedAt: 2000,
+    lastReportDate: '2026-12-08',
+    lastOverallStatus: 'warning' as const,
+    lastHeadline: '超长标题'.repeat(60),
+    openRisks: Array.from({ length: 8 }, (_, i) => `风险条目 ${i}：` + '中文超长描述'.repeat(50)),
+    openActions: Array.from({ length: 8 }, (_, i) => `待办条目 ${i}：` + '行动说明细节'.repeat(50)),
+    recentDays: Array.from({ length: 7 }, (_, i) => ({
+      date: `2026-12-0${i + 1}`,
+      overallStatus: 'healthy' as const,
+      adjustedUsd: 120_000 + i * 100,
+      dailyChangeUsd: 100,
+      headline: `第 ${i} 天摘要：` + '较长中文标题内容'.repeat(30),
+    })),
+    metricsSnapshot: {
+      reportDate: '2026-12-08',
+      netWorth: {
+        snapshotDate: '2026-12-08',
+        adjustedUsd: 125_000,
+        liveAdjustedUsd: 125_000,
+        dailyChangeUsd: 1_500,
+        dailyChangePct: 1.2,
+        heldUsd: 100_000,
+        withdrawnUsd: 25_000,
+        knownPositionChangeUsd: 1_400,
+        unexplainedUsd: 100,
+      },
+      // Simulate corrupted extra key in snapshot
+      unexpectedBlob: 'Z'.repeat(12_000),
+    } as unknown as DailyReportMemory['metricsSnapshot'],
+    prevDayMetricsSnapshot: {
+      reportDate: '2026-12-07',
+      netWorth: {
+        snapshotDate: '2026-12-07',
+        adjustedUsd: 123_500,
+        liveAdjustedUsd: 123_500,
+        dailyChangeUsd: 200,
+        dailyChangePct: 0.16,
+        heldUsd: 98_500,
+        withdrawnUsd: 25_000,
+        knownPositionChangeUsd: 200,
+        unexplainedUsd: 0,
+      },
+    },
+    trackedItems: Array.from({ length: 16 }, (_, i) => ({
+      key: `sys:item_${i}`,
+      source: (i < 8 ? 'system' : 'action') as 'system' | 'action',
+      title: `追踪事项 ${i}：` + '持续跟踪详细说明文字'.repeat(10),
+      severity: 'medium' as const,
+      firstSeenDate: '2026-12-01',
+      lastSeenDate: '2026-12-08',
+      daysOpen: 8,
+      remindCount: 3,
+      ...(i >= 12 ? { cooldownUntilDate: '2026-12-11' } : {}),
+    })),
+  };
+
+  store.saveMemory(bloated, 2000);
+  const checkDb = new DatabaseSync(file);
+  const rawRow = checkDb.prepare('SELECT json FROM dr_memory WHERE id = 1').get() as { json: string };
+  checkDb.close();
+  assert.ok(Buffer.byteLength(rawRow.json, 'utf8') <= MAX_MEMORY_BYTES);
+  assert.equal(rawRow.json.includes('unexpectedBlob'), false);
+
+  const reloaded = store.loadMemory();
+  assert.equal(reloaded.metricsSnapshot?.netWorth?.adjustedUsd, 125_000);
+});

@@ -23,6 +23,7 @@ import {
   DAILY_STATUS_LABEL,
   DAILY_STATUS_TONE,
   dailyDraftDirty,
+  dailyMarketHeading,
   dailyReportDetailPath,
   dailyReportResendPath,
   dailySettingsToDraft,
@@ -32,10 +33,12 @@ import {
   formatPct,
   formatScheduleUtc8,
   formatUsd,
+  hasDailyMarketContent,
+  isDailyReportQuiet,
   parseDailyRobotDraft,
   parseDailySettingsDraft,
+  partitionDailyStrategySections,
   sortDailyActionItems,
-  sortDailyStrategySections,
   type DailyReportSettingsDraft,
   type DailyRobotDraft,
 } from './daily-report-form.ts';
@@ -411,7 +414,35 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
   const nw = activeReport?.facts.netWorth ?? null;
   const noDailyBaseline = Boolean(nw?.status === 'ok' && (nw.noSnapshot || nw.dailyChangeUsd === null));
   const sortedActions = activeReport ? sortDailyActionItems(activeReport.output.actionItems) : [];
-  const sortedSections = activeReport ? sortDailyStrategySections(activeReport.output.strategySections) : [];
+  const partitionedStrategies = activeReport
+    ? partitionDailyStrategySections(activeReport.output.strategySections, activeReport.output.formatVersion)
+    : { primary: [], foldedHealthy: [] };
+  const activeOutput = activeReport?.output ?? null;
+  const execSummaryText = activeOutput?.executiveSummary.trim() ?? '';
+  const nwSummaryText = activeOutput?.netWorthSummary.trim() ?? '';
+  const yesterdayText = activeOutput?.yesterdayComparison.trim() ?? '';
+  const riskNoteText = activeOutput?.riskNotes.trim() ?? '';
+  const showSystemInMain = Boolean(activeOutput && activeOutput.systemHealth.status !== 'healthy');
+  const hasFoldedSystem = Boolean(
+    activeOutput
+    && activeOutput.systemHealth.status === 'healthy'
+    && (activeOutput.systemHealth.summary.trim() || activeOutput.systemHealth.highlights.length > 0),
+  );
+  const foldedRoutineCount = partitionedStrategies.foldedHealthy.length + (hasFoldedSystem ? 1 : 0);
+  const showMarketSection = Boolean(activeOutput && hasDailyMarketContent(activeOutput.marketAndNews));
+  const marketOpps = activeOutput ? activeOutput.marketAndNews.opportunities.filter(s => s.trim().length > 0) : [];
+  const marketNews = activeOutput ? activeOutput.marketAndNews.newsHighlights.filter(s => s.trim().length > 0) : [];
+  const quietReport = Boolean(activeOutput && isDailyReportQuiet(activeOutput));
+  const hasAnyMainBody = Boolean(
+    execSummaryText
+    || nwSummaryText
+    || yesterdayText
+    || sortedActions.length > 0
+    || showSystemInMain
+    || partitionedStrategies.primary.length > 0
+    || showMarketSection
+    || riskNoteText,
+  );
   const hasLiveDelta = Boolean(
     nw?.status === 'ok'
     && !noDailyBaseline
@@ -612,24 +643,39 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
           ) : null}
 
           <div className="dr-headline-box">
-            <h3>{activeReport.output.headline}</h3>
-            <p>{activeReport.output.executiveSummary}</p>
+            <div className="dr-headline-head">
+              <h3>{activeReport.output.headline}</h3>
+              {sortedActions.length === 0 ? (
+                <span className="dr-pill ok">✓ 今日无需操作</span>
+              ) : (
+                <span className={`dr-pill ${sortedActions.some(a => a.priority === 'high') ? 'err' : 'warn'}`}>
+                  待处理 {sortedActions.length} 项
+                </span>
+              )}
+            </div>
+            {execSummaryText ? <p>{execSummaryText}</p> : null}
           </div>
 
-          <div className="dr-two-col">
-            <div className="dr-text-box">
-              <h4>净值日变动解读</h4>
-              <p>{activeReport.output.netWorthSummary}</p>
+          {nwSummaryText || yesterdayText ? (
+            <div className={nwSummaryText && yesterdayText ? 'dr-two-col' : 'dr-single-col'}>
+              {nwSummaryText ? (
+                <div className="dr-text-box">
+                  <h4>盈亏归因与口径</h4>
+                  <p>{nwSummaryText}</p>
+                </div>
+              ) : null}
+              {yesterdayText ? (
+                <div className="dr-text-box">
+                  <h4>较昨日变化（Delta）</h4>
+                  <p>{yesterdayText}</p>
+                </div>
+              ) : null}
             </div>
-            <div className="dr-text-box">
-              <h4>昨日对比（Delta）</h4>
-              <p>{activeReport.output.yesterdayComparison}</p>
-            </div>
-          </div>
+          ) : null}
 
           {sortedActions.length > 0 ? (
             <div className="dr-section-block">
-              <h4>待关注与行动建议（{sortedActions.length}）</h4>
+              <h4>今日待办（{sortedActions.length}）</h4>
               <div className="dr-action-list">
                 {sortedActions.map((item, idx) => (
                   <div key={`${item.title}-${idx}`} className="dr-action-card">
@@ -644,28 +690,34 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
                 ))}
               </div>
             </div>
+          ) : !hasAnyMainBody ? (
+            <div className={`dr-quiet-bar ${quietReport ? 'ok' : ''}`}>
+              全平台平稳运行，无新增异常、恶化项或高优先级交易窗口。
+            </div>
           ) : null}
 
-          <div className="dr-text-box">
-            <div className="dr-box-head">
-              <h4>系统健康与告警</h4>
-              <span className={`dr-pill ${DAILY_STATUS_TONE[activeReport.output.systemHealth.status]}`}>
-                {DAILY_STATUS_LABEL[activeReport.output.systemHealth.status]}
-              </span>
+          {showSystemInMain ? (
+            <div className="dr-text-box">
+              <div className="dr-box-head">
+                <h4>系统异常与告警</h4>
+                <span className={`dr-pill ${DAILY_STATUS_TONE[activeReport.output.systemHealth.status]}`}>
+                  {DAILY_STATUS_LABEL[activeReport.output.systemHealth.status]}
+                </span>
+              </div>
+              {activeReport.output.systemHealth.summary.trim() ? <p>{activeReport.output.systemHealth.summary}</p> : null}
+              {activeReport.output.systemHealth.highlights.length > 0 ? (
+                <ul className="dr-bullet-list">
+                  {activeReport.output.systemHealth.highlights.map((h, idx) => <li key={idx}>{h}</li>)}
+                </ul>
+              ) : null}
             </div>
-            <p>{activeReport.output.systemHealth.summary}</p>
-            {activeReport.output.systemHealth.highlights.length > 0 ? (
-              <ul className="dr-bullet-list">
-                {activeReport.output.systemHealth.highlights.map((h, idx) => <li key={idx}>{h}</li>)}
-              </ul>
-            ) : null}
-          </div>
+          ) : null}
 
-          {sortedSections.length > 0 ? (
+          {partitionedStrategies.primary.length > 0 ? (
             <div className="dr-section-block">
-              <h4>各模块运行与策略速览</h4>
+              <h4>{activeReport.output.formatVersion === 2 ? '重点策略变动' : '异常与重点模块'}</h4>
               <div className="dr-strategy-grid">
-                {sortedSections.map((sec, idx) => (
+                {partitionedStrategies.primary.map((sec, idx) => (
                   <div key={`${sec.module}-${idx}`} className="dr-text-box">
                     <div className="dr-box-head">
                       <h4>{sec.module}</h4>
@@ -683,22 +735,64 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
             </div>
           ) : null}
 
-          <div className="dr-text-box">
-            <h4>市场机会与快讯</h4>
-            <p>{activeReport.output.marketAndNews.summary}</p>
-            {activeReport.output.marketAndNews.opportunities.length > 0 ? (
-              <ul className="dr-bullet-list">
-                {activeReport.output.marketAndNews.opportunities.map((item, idx) => <li key={`o-${idx}`}>机会：{item}</li>)}
-              </ul>
-            ) : null}
-            {activeReport.output.marketAndNews.newsHighlights.length > 0 ? (
-              <ul className="dr-bullet-list">
-                {activeReport.output.marketAndNews.newsHighlights.map((item, idx) => <li key={`n-${idx}`}>快讯：{item}</li>)}
-              </ul>
-            ) : null}
-          </div>
+          {showMarketSection ? (
+            <div className="dr-text-box">
+              <h4>{dailyMarketHeading(activeReport.output.marketAndNews)}</h4>
+              {activeReport.output.marketAndNews.summary.trim() ? <p>{activeReport.output.marketAndNews.summary}</p> : null}
+              {marketOpps.length > 0 ? (
+                <ul className="dr-bullet-list">
+                  {marketOpps.map((item, idx) => <li key={`o-${idx}`}>机会：{item}</li>)}
+                </ul>
+              ) : null}
+              {marketNews.length > 0 ? (
+                <ul className="dr-bullet-list">
+                  {marketNews.map((item, idx) => <li key={`n-${idx}`}>快讯：{item}</li>)}
+                </ul>
+              ) : null}
+            </div>
+          ) : null}
 
-          <p className="dr-risk-note">风险提示：{activeReport.output.riskNotes}</p>
+          {riskNoteText ? <p className="dr-risk-note">风险提示：{riskNoteText}</p> : null}
+
+          {foldedRoutineCount > 0 ? (
+            <details className="dr-sub-details">
+              <summary>已折叠的正常模块与系统状态（{foldedRoutineCount} 项）</summary>
+              <div className="dr-folded-stack">
+                {hasFoldedSystem ? (
+                  <div className="dr-text-box">
+                    <div className="dr-box-head">
+                      <h4>系统健康</h4>
+                      <span className="dr-pill ok">{DAILY_STATUS_LABEL.healthy}</span>
+                    </div>
+                    {activeReport.output.systemHealth.summary.trim() ? <p>{activeReport.output.systemHealth.summary}</p> : null}
+                    {activeReport.output.systemHealth.highlights.length > 0 ? (
+                      <ul className="dr-bullet-list">
+                        {activeReport.output.systemHealth.highlights.map((h, idx) => <li key={idx}>{h}</li>)}
+                      </ul>
+                    ) : null}
+                  </div>
+                ) : null}
+                {partitionedStrategies.foldedHealthy.length > 0 ? (
+                  <div className="dr-strategy-grid">
+                    {partitionedStrategies.foldedHealthy.map((sec, idx) => (
+                      <div key={`${sec.module}-${idx}`} className="dr-text-box">
+                        <div className="dr-box-head">
+                          <h4>{sec.module}</h4>
+                          <span className="dr-pill ok">{DAILY_STATUS_LABEL.healthy}</span>
+                        </div>
+                        <p>{sec.summary}</p>
+                        {sec.keyMetrics.length > 0 ? (
+                          <div className="dr-metric-tags">
+                            {sec.keyMetrics.map((m, mIdx) => <span key={mIdx} className="dr-pill">{m}</span>)}
+                          </div>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            </details>
+          ) : null}
 
           <details className="dr-sub-details">
             <summary>查看本次采集源覆盖明细（{activeReport.facts.sources.length} 项）</summary>
@@ -884,7 +978,7 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
                 checked={editor.draft.includeNews}
                 onChange={e => updateDraft({ includeNews: e.target.checked })}
               />
-              <span>纳入近 24 小时 EQN 快讯（防注入隔离边界）</span>
+              <span>纳入近 24 小时 EQN 快讯（默认仅提炼强相关事件，防注入隔离）</span>
             </label>
 
             <label className="dr-field">
@@ -1017,12 +1111,38 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
         </div>
 
         <div className="dr-memory-box">
-          <h4>昨日对比记忆（用于下一份日报 Delta 分析）</h4>
+          <h4>多日数值基线与降噪追踪记忆（用于下一份日报 Delta 与防复读）</h4>
           {data.memory.lastReportDate ? (
             <>
               <p>上次基准日：{data.memory.lastReportDate} · {data.memory.lastOverallStatus ? DAILY_STATUS_LABEL[data.memory.lastOverallStatus] : '--'} · {data.memory.lastHeadline ?? '--'}</p>
-              {data.memory.openRisks.length ? <p>未结风险：{data.memory.openRisks.join('；')}</p> : null}
-              {data.memory.openActions.length ? <p>待办动作：{data.memory.openActions.join('；')}</p> : null}
+              {data.memory.metricsSnapshot ? (
+                <p>
+                  结构化指标基线：{data.memory.metricsSnapshot.reportDate}
+                  {data.memory.prevDayMetricsSnapshot ? `（前日保留基线 ${data.memory.prevDayMetricsSnapshot.reportDate}）` : ''}
+                </p>
+              ) : null}
+              {data.memory.trackedItems && data.memory.trackedItems.length > 0 ? (
+                <div className="dr-tracked-list">
+                  {data.memory.trackedItems.map(item => (
+                    <div key={item.key} className="dr-tracked-row">
+                      <span className={`dr-pill ${item.cooldownUntilDate ? '' : item.severity === 'high' ? 'err' : item.severity === 'medium' ? 'warn' : ''}`}>
+                        {item.cooldownUntilDate ? '冷却降噪' : DAILY_PRIORITY_LABEL[item.severity]}
+                      </span>
+                      <span className="dr-tracked-title">
+                        {item.title}{item.lastMetric ? `（${item.lastMetric}）` : ''}
+                      </span>
+                      <span className="dr-pill info">
+                        首次 {item.firstSeenDate.slice(5)} · 持续 {item.daysOpen} 天
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <>
+                  {data.memory.openRisks.length ? <p>未结风险：{data.memory.openRisks.join('；')}</p> : null}
+                  {data.memory.openActions.length ? <p>待办动作：{data.memory.openActions.join('；')}</p> : null}
+                </>
+              )}
             </>
           ) : <p>尚无历史记忆，生成第一份日报后自动建立对比基线。</p>}
         </div>

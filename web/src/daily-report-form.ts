@@ -3,6 +3,7 @@ import type {
   AiEffort,
   DailyReportActionItem,
   DailyReportDeliveryStatus,
+  DailyReportOutput,
   DailyReportPriority,
   DailyReportRunStatus,
   DailyReportSettings,
@@ -222,6 +223,44 @@ export function sortDailyActionItems(items: readonly DailyReportActionItem[]): D
 /** Sort strategy sections by severity (`critical > warning > attention > healthy`), preserving order for ties. */
 export function sortDailyStrategySections(sections: readonly DailyReportStrategySection[]): DailyReportStrategySection[] {
   return [...sections].sort((a, b) => STATUS_RANK[a.status] - STATUS_RANK[b.status]);
+}
+
+/**
+ * Splits strategy sections into primary visible highlights vs folded routine-healthy sections.
+ * v2 reports only include notable modules so all entries stay visible; legacy v1 archives fold healthy modules.
+ */
+export function partitionDailyStrategySections(
+  sections: readonly DailyReportStrategySection[],
+  formatVersion?: number,
+): { primary: DailyReportStrategySection[]; foldedHealthy: DailyReportStrategySection[] } {
+  const sorted = sortDailyStrategySections(sections);
+  if (formatVersion === 2) {
+    return { primary: sorted, foldedHealthy: [] };
+  }
+  return {
+    primary: sorted.filter(sec => sec.status !== 'healthy'),
+    foldedHealthy: sorted.filter(sec => sec.status === 'healthy'),
+  };
+}
+
+export function hasDailyMarketContent(mn: DailyReportOutput['marketAndNews']): boolean {
+  return Boolean(
+    mn.summary.trim()
+    || mn.opportunities.some(s => s.trim().length > 0)
+    || mn.newsHighlights.some(s => s.trim().length > 0),
+  );
+}
+
+export function dailyMarketHeading(mn: DailyReportOutput['marketAndNews']): string {
+  const hasOpps = mn.opportunities.some(s => s.trim().length > 0);
+  const hasNews = mn.newsHighlights.some(s => s.trim().length > 0);
+  if (hasOpps && !hasNews) return '交易机会';
+  if (!hasOpps && hasNews) return '强相关快讯';
+  return '交易机会与快讯';
+}
+
+export function isDailyReportQuiet(output: Pick<DailyReportOutput, 'overallStatus' | 'actionItems'>): boolean {
+  return output.overallStatus === 'healthy' && output.actionItems.length === 0;
 }
 
 export function formatScheduleUtc8(hour: number, minute: number): string {

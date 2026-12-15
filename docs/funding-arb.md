@@ -88,13 +88,20 @@
      - 计算替换后的净年化提升 `liftAnn = altNetAnn - curNetAnn`（按历史均值或当前费差），以及单腿/双腿切换所需的往返成本回本天数 `switchPaybackDays`；
      - 页面显示正向提升和比较依据，目标对方向反转时剔除。飞书更优腿告警另要求本地稳定度和切换回本天数达标。
 
-### 4.1 历史均值与回本优先采用已结算费率（R2，回滚 v0.288.2）
+### 4.1 历史均值、回本与跨周期已结算稳定度（R2，当前回滚基线 v0.289.0）
 
-- 改动范围为 `src/funding-arb/{feed,settled,snapshot,types,alerts}.ts`、现有监控页面、替身和测试。保留现有会话、接口和交易边界。回退到 v0.288.2 即恢复原有采样均值，无配置或数据库迁移。
-- 历史均值取所选 24h、3d 或 7d 中空腿累计费率减多腿累计费率，再乘以 `8760 / 窗口小时数`。分别按各腿实际结算时刻累计，采用共同截止时间。仅接纳两腿身份一致、覆盖完整、无结算缺口且新鲜的对应窗口。未回补、过期、失败、行情监控停用或未支持的组合回落本地，采样不足时均值留空。回本另标实际来源。
-- 后台每 5 秒最多登记 30 个配对，每组相同标的和 `monitorBase` 的合约用最少配对注册，按合约复用。优先自选和当前页，并留出全市场轮转配额。等待回补时最多保持 3 批活跃，单批校验返回 400 后每轮额外隔离核查一对。数据仍由行情监控的历史服务限速、增量回补并写入原缓存，榜单不直接访问交易所。仅在详情缺少同基础标的的辅助合约或批量接口时才直接查单腿。
-- `historyMeanAnn` 为年化小数，`historySource` 表示已结算（`settled`）、本地采样（`sampled`）或缺失（`null`），`historyAsOf` 为对应截止毫秒。回本用 `cost.paybackBasisUsed` 区分 `settled`、`hist`（本地）与 `current`（实时）。手选实时回本不影响历史栏。
-- 榜单排序和每币最优、回本筛选、自选、详情与机会告警使用同一历史值。换腿比较使用同一来源，按结算比较时对齐新旧组合所有合约的截止时刻。上次推荐消失时，按触发时的目标、窗口和依据核实提升是否已回落。稳定等级、同向占比、翻号、方向反转与图表仍来自本地 15 分钟样本，结算记录不写入采样桶。
+- 改动范围为 `src/vendor/perpetual-funding-history-service.mjs`、`src/funding-arb/{feed,settled,snapshot,types,alerts}.ts`、现有监控页面、替身和测试。保留现有会话、接口和交易边界。回退到 v0.289.0 即恢复此前调度与仅本地采样稳定度逻辑，无配置或数据库迁移。
+- **已结算历史均值**：取所选 24h、3d 或 7d 中空腿累计费率减多腿累计费率，再乘以 `8760 / 窗口小时数`。分别按各腿实际结算时刻累计，采用共同截止时间。仅接纳两腿身份一致、覆盖完整、无结算缺口且新鲜的对应窗口。未回补、过期、失败、行情监控停用或未支持的组合回落本地，采样不足时均值留空。回本另标实际来源。
+- **工作集上限、优先级与六档防饿死调度**：
+  - 后台每 5 秒最多登记 30 个配对，每组相同标的和 `monitorBase` 的合约用最少配对注册，按合约复用；后台追踪规模按实时净年化降序收敛至 `MAX_TRACKED_LEGS = 300` 条腿（为共享 500 腿缓存预留约 200 腿余量，避免全市场轮转驱逐热点缓存）。
+  - 自选对与当前可见屏（按屏幕展示顺序，5 分钟 TTL）无条件插队，不受后台活跃槽上限（`MAX_BG_ACTIVE = 30`）阻断；新增/删除自选或切换页面/筛选时通过 1 秒节流的 `onWake` 立即唤醒轮询，同步视图读取仍零网络 I/O。
+  - 共享历史服务 `perpetual-funding-history-service` 按单 host 分六档调度（`band 0` 首段 4 天 → `band 1` 到期刷新 → `band 2` 4d→8d 补齐 → `band 3` 8..32d 深回补 → `band 4` 缺口修复 → `band 5` 失败重试），并在连续 8 次高优档后让位 1 拍给次级健康档防止饿死。
+  - 整批校验返回 400 进入每轮 1 对隔离核查期间保留未过期健康缓存，避免同批正常组合闪回回补中；仅在单对仍失败或非 400 错误时清除并标 `error`。仅详情页在缺少同基础标的辅助合约或批量接口时直接查单腿。
+- **显式回补状态（`settledStatus`）与返回口径**：
+  - `historyMeanAnn` 为年化小数，`historySource` 表示已结算（`settled`）、本地采样（`sampled`）或缺失（`null`），`historyAsOf` 为对应截止毫秒；`settledStatus` 显式区分 `ready`、`pending`（回补中）、`partial`（历史不足）、`stale`（历史已过期）、`error`（读取失败）、`unsupported`（暂不支持结算）与 `unavailable`（暂不可用）。回本用 `cost.paybackBasisUsed` 区分 `settled`、`hist`（本地）与 `current`（实时）。手选实时回本不影响历史栏。
+- **跨周期已结算稳定度**：
+  - 当双腿已结算历史在所选窗口可用时，严格截止于共同 `end`（零未来泄露），将两腿记录吸附抖动后对齐到公共步长桶 $\Delta = \max(1\text{h}, \max \text{dt}_{\text{snapped}})$，按分段常速应计积分计算每桶年化费差，并复核实际积分区间（含因较慢腿末笔早于 `end` 而左移的扩展段）不存在未修复结算缺口；桶数不少于 3 期即复用既定分档与翻号规则输出 `stability.source = 'settled'`（附 `stepHours`），不足 3 期或命中缺口时自动回落本地 15 分钟采样稳定度（`source = 'sampled'`）。
+  - 榜单排序/筛选/KPI、自选卡、详情 KPI 与飞书告警同步标注稳定度来源（`已结算` / `本地采样`），样本不足时不附冗余采样来源前缀。换腿比较严守 L230 同源比较（不混比已结算与本地均值），按结算比较时对齐新旧组合所有合约的截止时刻。详情三线历史走势图仍来自本地 15 分钟采样，结算记录不写入采样桶。
 - 结算时刻平移会使旧刷新计划失效，正常跨过完整周期则沿用。详情按腿显示统计截止时间。单腿过期或失败时，保留正常腿独立的最新累计，暂停显示组合已结算净年化。
 
 ## 5. 持久化与重启单调性（`funding-arb.sqlite`，L214）
@@ -146,6 +153,6 @@
 
 ## 9. 验证与实施记录
 
-- **审查记录**：两轮独立审查（首轮 2 P1 / 2 P2 / 2 P3 全部修复，二轮增量复审 0 新问题 PASS）详见 [docs/reviews/2026-12-16-funding-arb.md](reviews/2026-12-16-funding-arb.md)。
+- **审查记录**：初始接入审查见 [docs/reviews/2026-12-16-funding-arb.md](reviews/2026-12-16-funding-arb.md)，已结算历史接入审查见 [docs/reviews/2026-12-16-funding-arb-settled.md](reviews/2026-12-16-funding-arb-settled.md)，优先回补、显式回补状态与跨周期已结算稳定度审查见 [docs/reviews/2026-12-16-funding-arb-history-stability.md](reviews/2026-12-16-funding-arb-history-stability.md)。
 - **本机验证（Windows）**：`pnpm check`、`pnpm build:web`、`test/funding-arb.test.ts`、`test/funding-arb-alerts.test.ts`、`web/test/funding-arb-form.test.mjs`、`web/test/api.test.mjs`、`test/web-css.test.ts`、`test/any-signal.test.ts`、`test/architecture.test.ts`、`test/executor-modules.test.ts`、`test/workspace-nav.test.ts`、`test/read-view.test.ts`、`test/read-token.test.ts`，以及真实无头浏览器套件 `web/browser/loading.test.mjs`、`web/browser/sidebar.test.mjs`、`web/browser/funding-arb.test.mjs`（9/9，含 `1280×800` 与 `390×844`、首屏包预算、28 项侧栏零滚动、CSP 与 409 冲突重载）全部通过。
 - **Linux 与全套 CI**：Windows 上跳过的 Linux/安装/systemd 项交由 GitHub Actions 分支 CI 与主线 CI 完整覆验。

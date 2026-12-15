@@ -1,5 +1,5 @@
 import type { TokenRegimeClients } from './clients.ts';
-import { normalizeEvmAddress, sanitizeTokenRegimeError } from './contracts.ts';
+import { normalizeEvmAddress, sanitizeTokenRegimeError, TOKEN_REGIME_LOG_CHUNK_BLOCKS, TOKEN_REGIME_LOG_OVERLAP_BLOCKS } from './contracts.ts';
 import type { OnchainScanCursor, TokenRegimeStore } from './store.ts';
 import {
   classifyTransferFlow,
@@ -55,7 +55,7 @@ export function createOnchainTracker(store: TokenRegimeStore, clients: TokenRegi
         cursorBlock: cursor.lastBlock,
         cursorBlockHash: cursor.lastBlockHash,
         pendingStart: cursor.firstBlock,
-        retrySingleChunk: Boolean(cursor.lastError),
+        retryBlocks: cursor.retryBlocks,
         onColdStart(block) {
           if (interrupted()) throw new Error('轮询中止');
           cursor.firstBlock = block;
@@ -65,7 +65,9 @@ export function createOnchainTracker(store: TokenRegimeStore, clients: TokenRegi
       if (interrupted()) return;
       if (!output.ok || output.lastBlock === null) throw new Error(output.error || '链上扫描失败');
       const { firstBlock, firstBlockAt, lastBlock, lastBlockAt } = output;
-      if (cursor.lastBlock !== null && (lastBlock < cursor.lastBlock
+      // 缩片后一次可能只回放重组区间的开头。先退到已重扫终点，余段在重新覆盖前不可见。
+      const replay = output.reorgDetected && output.truncated;
+      if (cursor.lastBlock !== null && ((lastBlock < cursor.lastBlock && !replay)
         || (firstBlock !== undefined && firstBlock > cursor.lastBlock + 1))) {
         throw new Error('扫描区间与上次游标不连续');
       }
@@ -74,12 +76,15 @@ export function createOnchainTracker(store: TokenRegimeStore, clients: TokenRegi
       }
       const next: OnchainScanCursor = {
         ...cursor, lastBlock, lastBlockHash: output.lastBlockHash, lastScanAt: now(),
-        firstBlock: cursor.coveredFrom ? cursor.firstBlock : firstBlock ?? null,
+        firstBlock: cursor.coveredFrom && cursor.firstBlock && firstBlock
+          ? Math.min(cursor.firstBlock, firstBlock) : firstBlock ?? null,
         coveredFrom: firstBlockAt && lastBlockAt
           ? (firstBlock !== undefined && firstBlock <= (cursor.firstBlock ?? 0) ? firstBlockAt : cursor.coveredFrom ?? firstBlockAt)
           : null,
         coveredTo: lastBlockAt ?? null,
         truncated: output.truncated,
+        retryBlocks: output.truncated && cursor.retryBlocks && cursor.retryBlocks < TOKEN_REGIME_LOG_CHUNK_BLOCKS
+          ? cursor.retryBlocks : null,
         endpointLabel: output.endpointLabel,
         lastError: null,
       };
@@ -96,13 +101,17 @@ export function createOnchainTracker(store: TokenRegimeStore, clients: TokenRegi
           usdValue: price !== null && price > 0 ? ev.amountTokens * price : null,
         };
       });
-      store.commitOnchainScan(next, rows, replaceFrom);
+      // 同一交易可能被重排到更早区块，须先移除旧分叉余段，避免主键冲突吞掉它。
+      store.commitOnchainScan(next, rows, replaceFrom, Math.max(lastBlock, cursor.lastBlock ?? 0));
       writeFailures.delete(key);
     } catch (error) {
       if (interrupted()) return;
       const lastError = sanitizeTokenRegimeError(error, '链上扫描失败');
       try {
-        store.upsertOnchainCursor({ ...cursor, lastError });
+        const retryBlocks = cursor.retryBlocks
+          ? Math.max(TOKEN_REGIME_LOG_OVERLAP_BLOCKS + 1, Math.floor(cursor.retryBlocks / 4))
+          : TOKEN_REGIME_LOG_CHUNK_BLOCKS;
+        store.upsertOnchainCursor({ ...cursor, lastError, retryBlocks });
       } catch {
         writeFailures.set(key, lastError);
       }

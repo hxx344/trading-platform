@@ -68,6 +68,15 @@ export interface BulkPerpSnapshotResult {
   venueStatus: Record<string, { ok: boolean; at: number | null; cooldownUntil: number | null; error: string | null }>;
 }
 
+interface BinanceOpenInterest {
+  symbol: string;
+  oiCoin: number;
+  observedAt: number;
+}
+
+/** 生产客户端返回带来源时间的单币 OI，数字值仅兼容既有离线替身。 */
+export type BinanceOiBatch = ReadonlyMap<string, BinanceOpenInterest | number>;
+
 export interface VenuePerpHistoryResult {
   exchange: string;
   ok: boolean;
@@ -145,7 +154,7 @@ export interface LlamaValuationResult {
 
 export interface TokenRegimeClients {
   fetchBulkPerpMarkets(signal?: AbortSignal): Promise<BulkPerpSnapshotResult>;
-  fetchBinanceOpenInterestBatch(symbols: readonly string[], signal?: AbortSignal): Promise<Map<string, number>>;
+  fetchBinanceOpenInterestBatch(symbols: readonly string[], signal?: AbortSignal): Promise<BinanceOiBatch>;
   fetchTokenPerpHistory(
     tokenId: string,
     symbol: string,
@@ -160,7 +169,7 @@ export interface TokenRegimeClients {
     cursorBlock: number | null;
     cursorBlockHash: string | null;
     pendingStart?: number | null;
-    retrySingleChunk?: boolean;
+    retryBlocks?: number | null;
     onColdStart?: (block: number) => void;
     signal?: AbortSignal;
   }): Promise<OnchainTransferScanOutput>;
@@ -672,21 +681,28 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
     return { rows, venueStatus };
   }
 
-  async function fetchBinanceOpenInterestBatch(symbols: readonly string[], signal?: AbortSignal): Promise<Map<string, number>> {
-    const out = new Map<string, number>();
+  async function fetchBinanceOpenInterest(symbol: string, signal?: AbortSignal): Promise<BinanceOpenInterest | null> {
+    const data = await fetchJson<{ symbol?: string; openInterest?: string; time?: number }>(
+      `https://fapi.binance.com/fapi/v1/openInterest?symbol=${encodeURIComponent(symbol)}`,
+      {},
+      6_000,
+      signal,
+    );
+    const observedAt = toNum(data?.time);
+    const oiCoin = toNum(data?.openInterest);
+    if (data?.symbol !== symbol || !isFreshPerpTime(observedAt, now()) || oiCoin === null || oiCoin < 0) return null;
+    return { symbol, oiCoin, observedAt };
+  }
+
+  async function fetchBinanceOpenInterestBatch(symbols: readonly string[], signal?: AbortSignal): Promise<BinanceOiBatch> {
+    const out = new Map<string, BinanceOpenInterest>();
     if (isCooling('venue:binance')) return out;
     const capped = symbols.slice(0, 20);
     for (const sym of capped) {
       if (signal?.aborted) break;
       try {
-        const data = await fetchJson<{ openInterest?: string }>(
-          `https://fapi.binance.com/fapi/v1/openInterest?symbol=${encodeURIComponent(`${sym}USDT`)}`,
-          {},
-          6_000,
-          signal,
-        );
-        const oi = toNum(data.openInterest);
-        if (oi !== null && oi >= 0) out.set(sym, oi);
+        const oi = await fetchBinanceOpenInterest(`${sym}USDT`, signal);
+        if (oi) out.set(sym, oi);
       } catch (error) {
         if (error instanceof HttpStatusError && (error.status === 429 || error.status === 418 || error.status === 451)) {
           setCooldown('venue:binance', error.retryAfterMs ?? VENUE_COOLDOWN_MS);
@@ -728,12 +744,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
             DEFAULT_TIMEOUT_MS,
             signal,
           ).catch(() => []),
-          fetchJson<{ openInterest?: string }>(
-            `https://fapi.binance.com/fapi/v1/openInterest?symbol=${encodeURIComponent(bnSym)}`,
-            {},
-            6_000,
-            signal,
-          ).catch(() => null),
+          fetchBinanceOpenInterest(bnSym, signal).catch(() => null),
           (signal && fundingByPoll.get(signal)) ?? fetchBinanceFunding(signal, bnSym),
         ]);
         const oiByBucket = new Map<number, { oiCoin: number | null; oiUsd: number | null }>();
@@ -764,12 +775,16 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
             volumeUsd: volUsd,
           });
         }
-        const latestOiCoin = toNum(liveOi?.openInterest) ?? bars.at(-1)?.oiCoin ?? null;
+        const asOf = now();
+        const activeBucket = Math.floor(asOf / step) * step;
+        const currentOi = liveOi && isFreshPerpTime(liveOi.observedAt, asOf)
+          && Math.floor(liveOi.observedAt / step) * step === activeBucket ? liveOi.oiCoin : null;
+        const latestOiCoin = currentOi ?? (bars.at(-1)?.bucketTs === activeBucket ? bars.at(-1)?.oiCoin ?? null : null);
         const current = funding.get(bnSym);
         const latestFunding8h = current && isFreshPerpTime(current.fundingAt, now()) ? current.fundingRate8h : null;
         if (bars.length > 0) {
           const lastBar = bars[bars.length - 1]!;
-          if (lastBar.bucketTs === Math.floor(now() / step) * step && lastBar.oiCoin === null) lastBar.oiCoin = latestOiCoin;
+          if (lastBar.bucketTs === activeBucket && lastBar.oiCoin === null) lastBar.oiCoin = currentOi;
           if (current?.fundingAt && latestFunding8h !== null && lastBar.bucketTs === Math.floor(now() / step) * step
             && lastBar.bucketTs === Math.floor(current.fundingAt / step) * step) {
             lastBar.fundingRate8h = latestFunding8h;
@@ -958,8 +973,9 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
         firstBlock = params.pendingStart ?? Math.max(1, latestBlock - TOKEN_REGIME_LOG_COLD_START_LOOKBACK_BLOCKS + 1);
         if (firstBlock > latestBlock) throw new Error('RPC 链头落后于待扫描起点');
       }
-      // 密集转账还要读取事件所在块的时间。失败后先用一片恢复推进，不能跳过慢区间。
-      const budget = TOKEN_REGIME_LOG_CHUNK_BLOCKS * (params.retrySingleChunk ? 1 : TOKEN_REGIME_LOG_MAX_CHUNKS_PER_POLL);
+      // 日志密集时读取块头可能耗尽预算，缩小终点，至少能越过普通重叠区间。
+      const maxBlocks = TOKEN_REGIME_LOG_CHUNK_BLOCKS * TOKEN_REGIME_LOG_MAX_CHUNKS_PER_POLL;
+      const budget = Math.max(TOKEN_REGIME_LOG_OVERLAP_BLOCKS + 1, Math.min(params.retryBlocks ?? maxBlocks, maxBlocks));
       const lastBlock = Math.min(latestBlock, firstBlock + budget - 1);
       const tip = await readBlock(lastBlock);
       const first = firstBlock === lastBlock ? tip : await readBlock(firstBlock);

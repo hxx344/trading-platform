@@ -79,6 +79,7 @@ export interface OnchainScanCursor {
   coveredFrom?: number | null;
   coveredTo?: number | null;
   truncated?: boolean;
+  retryBlocks?: number | null;
   endpointLabel?: string | null;
 }
 
@@ -152,7 +153,7 @@ export interface TokenRegimeStore extends TokenRegimeAlertPersistence {
   getOnchainCursor(chainId: TokenRegimeChainId, tokenAddress: string): OnchainScanCursor | null;
   listOnchainCursorsForToken(tokenId: string): OnchainScanCursor[];
   upsertOnchainCursor(cursor: OnchainScanCursor): void;
-  commitOnchainScan(cursor: OnchainScanCursor, rows: readonly OnchainTransferRecord[], replaceFromBlock?: number): void;
+  commitOnchainScan(cursor: OnchainScanCursor, rows: readonly OnchainTransferRecord[], replaceFromBlock?: number, replaceThroughBlock?: number): void;
   queryOnchainWindow(tokenId: string, through: number, recipients: string[], largeMinUsd: number | null): OnchainWindow;
 
   insertOnchainTransfers(rows: readonly OnchainTransferRecord[]): number;
@@ -195,11 +196,11 @@ const BOUND_TRANSFERS = `
   FROM onchain_transfers t JOIN token_chains b USING (token_id, chain_id, token_address)
   WHERE t.token_id = $token AND t.timestamp BETWEEN $since AND $through`;
 
-// 旧版时间由平均出块速度反推。即使这些时间落入新窗口，也只能在历史明细中保留。
+// 缺少扫描证明的旧流水仅在库中保留。明细和汇总共用当前绑定、精度和覆盖区间。
 const COVERED_TRANSFERS = `${BOUND_TRANSFERS}
   AND EXISTS (SELECT 1 FROM onchain_scan_cursors c
     WHERE c.chain_id = t.chain_id AND c.token_address = t.token_address AND c.token_id = t.token_id
-      AND t.block_number BETWEEN c.first_block AND c.last_block)`;
+      AND c.decimals = b.decimals AND t.block_number BETWEEN c.first_block AND c.last_block)`;
 
 const TRANSFER_ORDER = 'ORDER BY t.timestamp DESC, t.block_number DESC, t.log_index DESC, t.chain_id, t.tx_hash';
 
@@ -442,7 +443,7 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
     const sampling = db.prepare('SELECT enabled FROM sampling_settings WHERE id = 1').get();
     samplingEnabled = !sampling || sampling.enabled === 1;
 
-    for (const col of ['decimals', 'first_block', 'covered_from', 'covered_to', 'truncated']) {
+    for (const col of ['decimals', 'first_block', 'covered_from', 'covered_to', 'truncated', 'retry_blocks']) {
       ensureColumn(db, 'onchain_scan_cursors', col, 'INTEGER');
     }
     for (const col of ['token_id', 'endpoint_label']) ensureColumn(db, 'onchain_scan_cursors', col, 'TEXT');
@@ -1064,7 +1065,7 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
         `SELECT chain_id AS chainId, token_address AS tokenAddress, token_id AS tokenId, decimals,
                 last_block AS lastBlock, last_block_hash AS lastBlockHash, last_scan_at AS lastScanAt,
                 last_error AS lastError, first_block AS firstBlock, covered_from AS coveredFrom,
-                covered_to AS coveredTo, truncated, endpoint_label AS endpointLabel
+                covered_to AS coveredTo, truncated, retry_blocks AS retryBlocks, endpoint_label AS endpointLabel
            FROM onchain_scan_cursors WHERE chain_id = ? AND token_address = ?`,
       ).get(chainId, normalizeEvmAddress(tokenAddress)) as unknown as OnchainScanCursor | undefined;
       return row ? { ...row, truncated: Boolean(row.truncated) } : null;
@@ -1097,24 +1098,24 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
       requireDb().prepare(
         `INSERT OR REPLACE INTO onchain_scan_cursors
            (chain_id, token_address, last_block, last_block_hash, last_scan_at, last_error, token_id,
-            decimals, first_block, covered_from, covered_to, truncated, endpoint_label)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            decimals, first_block, covered_from, covered_to, truncated, retry_blocks, endpoint_label)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         cursor.chainId, normalizeEvmAddress(cursor.tokenAddress), cursor.lastBlock, cursor.lastBlockHash,
         cursor.lastScanAt, cursor.lastError, cursor.tokenId ?? null, cursor.decimals ?? null,
         cursor.firstBlock ?? null, cursor.coveredFrom ?? null, cursor.coveredTo ?? null,
-        cursor.truncated ? 1 : 0, cursor.endpointLabel ?? null,
+        cursor.truncated ? 1 : 0, cursor.retryBlocks ?? null, cursor.endpointLabel ?? null,
       );
     },
 
-    commitOnchainScan(cursor, rows, replaceFromBlock) {
+    commitOnchainScan(cursor, rows, replaceFromBlock, replaceThroughBlock) {
       const handle = requireDb();
       handle.exec('BEGIN IMMEDIATE');
       try {
         if (replaceFromBlock !== undefined) {
           handle.prepare(
             'DELETE FROM onchain_transfers WHERE chain_id = ? AND token_address = ? AND block_number BETWEEN ? AND ?',
-          ).run(cursor.chainId, normalizeEvmAddress(cursor.tokenAddress), replaceFromBlock, cursor.lastBlock);
+          ).run(cursor.chainId, normalizeEvmAddress(cursor.tokenAddress), replaceFromBlock, replaceThroughBlock ?? cursor.lastBlock);
         }
         writeTransfers(handle, rows);
         this.upsertOnchainCursor(cursor);
@@ -1169,7 +1170,7 @@ export function createTokenRegimeStore(options: { dir?: string; log?: (line: str
       if (!db || degraded || closed) return [];
       try {
         return db.prepare(`
-          SELECT ${TRANSFER_FIELDS} ${BOUND_TRANSFERS}
+          SELECT ${TRANSFER_FIELDS} ${COVERED_TRANSFERS}
             AND (flow_type != 'peer_transfer' OR from_tag_type IS NOT NULL OR to_tag_type IS NOT NULL OR usd_value >= 5000)
           ${TRANSFER_ORDER} LIMIT $limit
         `).all({ $token: tokenId, $since: sinceMs, $through: toMs, $limit: limit }) as unknown as OnchainTransferRecord[];

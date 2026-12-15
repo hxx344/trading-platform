@@ -232,6 +232,36 @@ test('手动刷新期间编辑观察池后，不得把中断返回成成功', as
   assert.deepEqual(calls, ['radar']);
 });
 
+test('单币刷新不能冒充全量刷新，停用或不存在的目标不报告成功，保留其他币的 DEX 降级状态', async t => {
+  const calls: string[] = [];
+  const clients = mockClients(calls);
+  const store = createTokenRegimeStore();
+  const feed = createTokenRegimeFeed({ store, clients, now: () => clock, refreshCooldownMs: 0 });
+  t.after(() => feed.close());
+  feed.saveWatchedToken(token);
+  feed.saveWatchedToken({ symbol: 'ABC', id: 'abc', chains: [
+    { chainId: 1, tokenAddress: '0x' + '34'.repeat(20), decimals: 18, blockscoutBaseUrl: null },
+  ] });
+  clients.fetchDexScreenerBatch = async () => ({ byAddress: new Map(), error: 'fixture limited' });
+  clients.scanErc20Transfers = async () => { throw new Error('fixture missing'); };
+  clients.fetchHolders = async () => ({ ok: false, sourceMode: 'rpc_multicall3', totalSupply: null, holders: [], error: '缺数', blockscoutCooldownUntil: null });
+  const health = () => feed.stateView().sources.find(s => s.key === 'dexscreener');
+  await feed.pollOnce();
+  assert.equal(health()?.ok, false);
+  calls.length = 0;
+  const single = feed.refreshNow(token.id);
+  const full = feed.refreshNow();
+  assert.equal((await single).refreshed, true);
+  assert.equal((await full).refreshed, false);
+  assert.ok(!calls.includes('abc/1h'));
+  assert.equal(health()?.error, 'fixture limited');
+  await feed.refreshNow({ tokenId: token.id, samplingEnabled: false });
+  calls.length = 0;
+  assert.equal((await feed.refreshNow(token.id)).refreshed, false);
+  assert.equal((await feed.refreshNow('missing')).refreshed, false);
+  assert.deepEqual(calls, []);
+});
+
 test('轮次超时仍清理过期数据并从未完成的币继续，手动刷新不报成功', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const store = createTokenRegimeStore();
@@ -246,7 +276,7 @@ test('轮次超时仍清理过期数据并从未完成的币继续，手动刷�
     }
     return [];
   };
-  const feed = createTokenRegimeFeed({ store, clients, now: () => clock });
+  const feed = createTokenRegimeFeed({ store, clients, now: () => clock, refreshCooldownMs: 0 });
   t.after(() => feed.close());
   for (const id of ['aaa', 'bbb', 'ccc']) feed.saveWatchedToken({ ...token, id, symbol: id.toUpperCase() });
   const timedOut = await feed.refreshNow();
@@ -254,8 +284,10 @@ test('轮次超时仍清理过期数据并从未完成的币继续，手动刷�
   assert.equal(timedOut.refreshed, false);
   assert.ok(timedOut.state.sources.some(s => s.key === 'poll' && s.degraded));
   assert.deepEqual(order, ['aaa', 'bbb']);
+  assert.equal((await feed.refreshNow('aaa')).refreshed, true);
+  assert.ok(feed.stateView().sources.some(s => s.key === 'poll' && s.degraded));
   const next = await feed.pollOnce();
-  assert.deepEqual(order, ['aaa', 'bbb', 'bbb', 'ccc', 'aaa']);
+  assert.deepEqual(order, ['aaa', 'bbb', 'aaa', 'bbb', 'ccc', 'aaa']);
   assert.equal(next.sources.some(s => s.key === 'poll' && s.degraded), false);
   assert.equal(pruned, 1);
 });

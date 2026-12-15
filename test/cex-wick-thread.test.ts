@@ -69,7 +69,7 @@ function workerData(dir: string): WickWorkerLiveData {
 
 test('#218 默认 Worker 在两所挂单列表、Gate 规则加载或 Bitget 校时期间撤权，不再发私有请求', async t => {
   const signal = new AbortController().signal;
-  const variants = ['remove', 'replace', 'prepare', 'valid'];
+  const variants = ['remove', 'replace', 'prepare', 'missingFingerprint', 'valid'];
   if (process.platform !== 'win32') variants.push('permissions');
   for (const variant of variants) {
     const dir = tempDir();
@@ -79,7 +79,7 @@ test('#218 默认 Worker 在两所挂单列表、Gate 规则加载或 Bitget 校
     writeFileSync(platform, 'offline-test', { mode: 0o600 });
     const { engine: workerEngine } = buildWickWorkerEngine({
       ...workerData(dir), managed: false,
-      credentialsFingerprint: readFileFingerprint(file), platformBitgetFingerprint: readFileFingerprint(platform),
+      credentialsFingerprint: readFileFingerprint(file), platformBitgetFingerprint: variant === 'missingFingerprint' ? null : readFileFingerprint(platform),
     }, {
       log: () => undefined, notify: () => undefined, onStateChange: () => undefined,
       stopped: () => false, pause: async () => undefined,
@@ -126,7 +126,12 @@ test('#218 默认 Worker 在两所挂单列表、Gate 规则加载或 Bitget 校
       });
       engine['mode'] = 'live';
       engine['status'] = 'halted';
-      if (variant === 'prepare') {
+      if (variant === 'missingFingerprint') {
+        release();
+        await engine.stepOnce(signal);
+        await waitFor(() => !engine['reconcileInFlight']);
+        assert.deepEqual(reads, []);
+      } else if (variant === 'prepare') {
         let sends = 0;
         const attempts = orders.map(({ adapter, clientOrderId }) => adapter.cancelOrder('WIFUSDT', clientOrderId, {
           signal, beforeSend: () => { sends++; },
@@ -308,6 +313,7 @@ test('openCexWick：Worker 崩溃后按所清理挂单、保留脏所 L205 占�
   const cancelCalls: string[] = [];
 
   try {
+    writeFileSync(join(dir, BITGET_ACCOUNT_FILE), 'offline-platform-account', { mode: 0o600 });
     openWickStore(dir, () => 1_000, {
       gateAccountId: 'gate-uid-1',
       gateSource: 'dedicated',
@@ -411,6 +417,59 @@ test('openCexWick：Worker 崩溃后按所清理挂单、保留脏所 L205 占�
   }
 });
 
+for (const change of ['remove', 'replace', 'intact']) test(`#218 更换账户取锁失败，平台 Bitget 文件 ${change}，只恢复原身份`, async () => {
+  const dir = tempDir(), db = executorDb();
+  const platform = join(dir, BITGET_ACCOUNT_FILE);
+  const rig = inThread(fakeBuild({ mode: 'shadow' })), runner = runContext();
+  const { binance } = createSimulatedVenues(Date.now);
+  binance.openAccount(OIL_BINANCE.accountId, { BTCUSDT: 'hedge' });
+  let interrupt = false;
+  try {
+    writeFileSync(platform, 'original', { mode: 0o600 });
+    const mgr = openCexWick({
+      oilBinanceBinding: OIL_BINANCE,
+      oilBinanceCredentials: { apiKey: 'oil-bn-key', apiSecret: 'oil-bn-sec' },
+      platformBitgetCredentials: () => ({
+        userId: PLAT_BITGET_UID, apiKey: 'plat-bg-key', apiSecret: 'plat-bg-sec', passphrase: 'plat-bg-pass', credentialVersion: 1,
+      }),
+      executorDb: db,
+    }, dir, {
+      engineThread: 'auto', spawnEngineWorker: rig.spawn, createBinance: () => binance,
+      verifyGateAccount: async () => ({ userId: 'gate-uid-88' }),
+      locks: async () => {
+        if (interrupt) {
+          interrupt = false;
+          if (change === 'remove') unlinkSync(platform);
+          if (change === 'replace') writeFileSync(platform, 'different-account');
+          throw new Error('lock unavailable');
+        }
+        return { release: () => undefined };
+      },
+    }, { log: () => undefined, notify: () => undefined });
+    const loop = mgr.loop(runner.ctx);
+    try {
+      await waitFor(() => mgr.views.state().setup.stage === 'ready');
+      const dual = {
+        gate: { source: 'dedicated', accountName: 'gate-main', apiKey: 'gk-live', apiSecret: 'gs-live' },
+        bitget: { source: 'platform', accountName: 'bg-plat' }, binanceSource: 'oil',
+      };
+      await mgr.views.setup(dual);
+      await waitFor(() => mgr.views.state().setup.liveReady);
+      const previous = rig.spawned.length;
+      interrupt = true;
+      await assert.rejects(mgr.views.setup({ ...dual, confirm: PLAT_BITGET_UID }), { code: 'account_locked' });
+      if (change === 'intact') {
+        await waitFor(() => mgr.views.state().setup.liveReady && rig.spawned.length > previous);
+      } else {
+        assert.equal(mgr.views.state().setup.stage, 'none');
+        assert.equal(mgr.views.state().setup.liveReady, false);
+        assert.equal(mgr.usesPlatformBitget(), false);
+        assert.equal(rig.spawned.length, previous);
+      }
+    } finally { runner.stop(); await mgr.drain(); await loop; }
+  } finally { db.close(); cleanDir(dir); }
+});
+
 test('openCexWick：页面录入双所+Bitget 平台复用校验、确认码更换与移除、编号收据查询', async () => {
   const dir = tempDir();
   const db = executorDb();
@@ -427,6 +486,7 @@ test('openCexWick：页面录入双所+Bitget 平台复用校验、确认码更�
   binance.openAccount(OIL_BINANCE.accountId, { BTCUSDT: 'one-way' });
 
   try {
+    writeFileSync(join(dir, BITGET_ACCOUNT_FILE), 'offline-platform-account', { mode: 0o600 });
     const mgr = openCexWick({
       oilBinanceBinding: OIL_BINANCE,
       oilBinanceCredentials: { apiKey: 'oil-bn-key', apiSecret: 'oil-bn-sec' },

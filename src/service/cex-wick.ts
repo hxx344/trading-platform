@@ -2,7 +2,6 @@
 // Supports optional config.json `cexWick` block (precedence) and page-saved `cex-wick-credentials.json`
 // with hot-enable/reconfigure/remove, Bitget platform reuse + L205 bidir arbiter + beforeChange guard,
 // host account locks for dedicated credentials, worker-thread isolation, and post-crash multi-venue cleanup.
-import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { VenueConnector } from '../connector.ts';
@@ -326,45 +325,21 @@ export function openCexWick(
     }
   };
 
-  const INVALID_FINGERPRINT: CredentialsFileFingerprint = { ino: -1, size: -1, mtimeMs: -1, ctimeMs: -1 };
-  const resolvePlatformBitgetFingerprint = (id: ResolvedIdentity | null): CredentialsFileFingerprint | null => {
-    if (id?.bitget?.source !== 'platform') return null;
-    const bgFile = join(dir, BITGET_ACCOUNT_FILE);
-    const fp = readFileFingerprint(bgFile);
-    if (fp) return fp;
-    try {
-      lstatSync(bgFile);
-      return INVALID_FINGERPRINT;
-    } catch (err) {
-      return (err as NodeJS.ErrnoException).code === 'ENOENT' ? null : INVALID_FINGERPRINT;
-    }
-  };
+  const resolvePlatformBitgetFingerprint = (id: ResolvedIdentity | null): CredentialsFileFingerprint | null =>
+    id?.bitget?.source === 'platform' ? readFileFingerprint(join(dir, BITGET_ACCOUNT_FILE)) : null;
 
-  const isCredentialsIntact = (): boolean => {
-    if (!activeIdentity) return false;
-    if (!activeIdentity.managed) {
-      if (activeFingerprint === null || !credentialsFingerprintMatches(dir, activeFingerprint)) return false;
-    }
-    if (activeIdentity.bitget?.source === 'platform') {
-      if (
-        activePlatformBitgetFingerprint !== null
-        && !fileFingerprintMatches(join(dir, BITGET_ACCOUNT_FILE), activePlatformBitgetFingerprint)
-      ) {
-        return false;
-      }
-      const cur = source.platformBitgetCredentials?.();
-      if (
-        !cur
-        || cur.userId !== activeIdentity.bitget.accountId
-        || cur.apiKey !== activeIdentity.bitget.credentials.apiKey
-        || cur.apiSecret !== activeIdentity.bitget.credentials.apiSecret
-        || cur.passphrase !== activeIdentity.bitget.credentials.passphrase
-      ) {
-        return false;
-      }
-    }
-    return true;
+  const platformBitgetIntact = (id: ResolvedIdentity, fp: CredentialsFileFingerprint | null): boolean => {
+    if (id.bitget?.source !== 'platform') return true;
+    if (!fp || !fileFingerprintMatches(join(dir, BITGET_ACCOUNT_FILE), fp)) return false;
+    const cur = source.platformBitgetCredentials?.();
+    return !!cur && cur.userId === id.bitget.accountId
+      && cur.apiKey === id.bitget.credentials.apiKey
+      && cur.apiSecret === id.bitget.credentials.apiSecret
+      && cur.passphrase === id.bitget.credentials.passphrase;
   };
+  const isCredentialsIntact = (): boolean => !!activeIdentity
+    && (activeIdentity.managed || (activeFingerprint !== null && credentialsFingerprintMatches(dir, activeFingerprint)))
+    && platformBitgetIntact(activeIdentity, activePlatformBitgetFingerprint);
 
   function assertActiveCredentials(id: ResolvedIdentity): void {
     if (activeIdentity !== id || !isCredentialsIntact()) {
@@ -951,6 +926,7 @@ export function openCexWick(
 
     const prevIdentity = activeIdentity;
     const prevFingerprint = activeFingerprint;
+    const prevPlatformFingerprint = activePlatformBitgetFingerprint;
     const draft = parseCexWickSetupDraft(body, currentConflicts(), {
       ...(prevIdentity?.confirmTokens.length ? { existingConfirmTokens: prevIdentity.confirmTokens } : {}),
       now,
@@ -966,11 +942,12 @@ export function openCexWick(
 
     const restorePreviousIfIntact = () => {
       if (shut) return;
-      if (prevIdentity && (prevIdentity.managed || (prevFingerprint !== null && credentialsFingerprintMatches(dir, prevFingerprint)))) {
+      if (prevIdentity && (prevIdentity.managed || (prevFingerprint !== null && credentialsFingerprintMatches(dir, prevFingerprint)))
+        && platformBitgetIntact(prevIdentity, prevPlatformFingerprint)) {
         observeMode = false;
         activeIdentity = prevIdentity;
         activeFingerprint = prevFingerprint;
-        activePlatformBitgetFingerprint = resolvePlatformBitgetFingerprint(prevIdentity);
+        activePlatformBitgetFingerprint = prevPlatformFingerprint;
         stage = 'starting';
         generation += 1;
       } else {
@@ -1012,6 +989,7 @@ export function openCexWick(
 
       const storedCreds = finalizeCexWickSetup(draft, verifiedIds, currentConflicts());
       const nextIdentity = resolvePageIdentity(storedCreds);
+      const nextPlatformFingerprint = resolvePlatformBitgetFingerprint(nextIdentity);
       const nextAccount = credentialsToWickAccount(storedCreds, nextIdentity.binanceBinding.accountId);
       const ledger = inspectUnsettledWickDb(dir, nextAccount);
 
@@ -1061,6 +1039,9 @@ export function openCexWick(
       }
 
       try {
+        if (!platformBitgetIntact(nextIdentity, nextPlatformFingerprint)) {
+          throw new ContractError(409, 'credentials_missing', '复用平台 Bitget 账户已失效或变更，请重新核对后再保存');
+        }
         checkStoredCredentialsConflicts(storedCreds, currentConflicts());
         const resolvedAgain = resolvePageIdentity(storedCreds);
         const ledger = inspectUnsettledWickDb(dir, nextAccount);
@@ -1098,7 +1079,7 @@ export function openCexWick(
       observeMode = false;
       activeIdentity = nextIdentity;
       activeFingerprint = nextFingerprint;
-      activePlatformBitgetFingerprint = resolvePlatformBitgetFingerprint(nextIdentity);
+      activePlatformBitgetFingerprint = nextPlatformFingerprint;
       claimsVerified = false;
       storedFileOnDisk = true;
       error = null;
@@ -1336,6 +1317,7 @@ export function openCexWick(
         lock = await acquireLocks(specs);
       }
       if (genStopped()) return;
+      if (id) assertActiveCredentials(id);
 
       const allowAutoResume = nextGenAllowAutoResume;
       nextGenAllowAutoResume = true;
@@ -1412,6 +1394,7 @@ export function openCexWick(
         lock = await acquireLocks(specs);
       }
       if (genStopped()) return;
+      if (id) assertActiveCredentials(id);
 
       const allowAutoResume = nextGenAllowAutoResume;
       nextGenAllowAutoResume = true;

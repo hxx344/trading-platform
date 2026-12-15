@@ -295,12 +295,12 @@ export const buildWickWorkerEngine: WickWorkerBuild = (data, hooks) => {
 
   const fingerprint = data.credentialsFingerprint;
   const platformBitgetFp = data.platformBitgetFingerprint ?? null;
-  const hasPlatformBitgetDiskWatch = data.bitget?.source === 'platform' && platformBitgetFp !== null;
+  const hasPlatformBitgetDiskWatch = data.bitget?.source === 'platform';
   const hasDiskWatch = !data.managed || hasPlatformBitgetDiskWatch;
   // The adapters call this again for each signed request and WS login, after any async preparation.
   const intact = (): boolean => {
     if (!data.managed && (fingerprint === null || !credentialsFingerprintMatches(data.dataDir, fingerprint))) return false;
-    if (hasPlatformBitgetDiskWatch && !fileFingerprintMatches(join(data.dataDir, BITGET_ACCOUNT_FILE), platformBitgetFp!)) return false;
+    if (hasPlatformBitgetDiskWatch && (!platformBitgetFp || !fileFingerprintMatches(join(data.dataDir, BITGET_ACCOUNT_FILE), platformBitgetFp))) return false;
     return true;
   };
   const requireIntact = (): void => {

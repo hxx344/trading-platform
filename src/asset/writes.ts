@@ -74,7 +74,8 @@ export function saveWithdrawal(database: Database, lease: SyncLease, ledger: Led
   const existing = ledger.withdrawals.find(row => row.id === input.id);
   if (editing && !existing) throw new Error('未找到出金记录，请刷新页面');
   if (!editing && existing) {
-    if (existing.date === input.date && existing.amount === input.amount && existing.note === input.note) return false;
+    // A matching id in a replacement ledger does not confirm this retry.
+    if (existing.date === input.date && existing.amount === input.amount && existing.note === input.note) return lease.write(() => false);
     throw new Error('出金记录编号重复，请刷新页面');
   }
   if (!editing && ledger.withdrawals.length >= WITHDRAWAL_LIMIT) throw new Error('出金记录已达到 2000 条上限');

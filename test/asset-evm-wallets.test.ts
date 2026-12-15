@@ -633,7 +633,7 @@ test('原表导入保留 EVM 钱包汇总行；HTTP 接口要登录与页面标�
     const cookie = ((await fetch(`${base}/login?token=evm-http-token-0001`, { redirect: 'manual' })).headers.get('set-cookie') ?? '').split(';')[0]!;
     const { generation } = await w.store.ledger();
     const post = async (path: string, body: unknown, headers: Record<string, string> = { 'x-pa-executor': '1', 'content-type': 'application/json' }) => {
-      const input = body && typeof body === 'object' && !Array.isArray(body) ? { ...body, generation } : body;
+      const input = body && typeof body === 'object' && !Array.isArray(body) ? { generation, ...body } : body;
       const response = await fetch(base + path, { method: 'POST', headers: { cookie, ...headers }, body: JSON.stringify(input) });
       const text = await response.text(); texts.push(text);
       return { status: response.status, body: JSON.parse(text) as Record<string, unknown> };
@@ -653,6 +653,8 @@ test('原表导入保留 EVM 钱包汇总行；HTTP 接口要登录与页面标�
       assert.deepEqual([answer.status, answer.body.code], [400, 'invalid_input'], path + ' ' + JSON.stringify(body).slice(0, 40));
     }
     assert.equal((await post('/api/asset/evm-wallets/refresh', {}, { 'content-type': 'application/json' })).status, 403);
+    const stale = await post('/api/asset/evm-wallets/key', { apiKey: KEY, generation: 'stale' });
+    assert.deepEqual([stale.status, stale.body.code, w.control.verified], [409, 'reimported', []]);
     w.control.verify = new ZerionError('unauthorized');
     const refused = await post('/api/asset/evm-wallets/key', { apiKey: KEY });
     assert.deepEqual([refused.status, refused.body.code], [400, 'asset_rejected']);

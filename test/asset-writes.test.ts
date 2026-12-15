@@ -14,7 +14,7 @@ import { importLedger } from '../src/asset/import.ts';
 import { createAssetStore, readLedger, READ_ONLY } from '../src/asset/store.ts';
 import { acquireSyncLock, LOCK_BUSY, NOT_IMPORTED } from '../src/asset/sync-lock.ts';
 import { AssetInputError } from '../src/asset/validation.ts';
-import { dailySnapshot } from '../src/asset/writes.ts';
+import { dailySnapshot, saveWithdrawal } from '../src/asset/writes.ts';
 import type { Asset } from '../src/asset/types.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 import { OWNER, dayBefore, writeWorkbenchLedger } from './asset-fixture.ts';
@@ -213,12 +213,26 @@ async function withServer(views: ServiceViews, run: (post: Post, get: (path: str
   } finally { await new Promise(resolve => server.close(resolve)); h.dispose(); }
 }
 
+test('取锁后同毫秒重导入，重复出金不能用新账本的同号记录确认成功', async t => {
+  const w = imported(t);
+  const database = openAssetDb(w.file, { mode: 'service' });
+  const lease = await acquireSyncLock(database, { now: () => NOW });
+  try {
+    const draft = (await readLedger(database, false, NOW)).withdrawals[0];
+    w.load();
+    const next = await readLedger(database, false, NOW);
+    assert.throws(() => saveWithdrawal(database, lease, next, draft, false, NOW), { code: 'reimported' });
+    assert.equal(w.snapshot(), null);
+  } finally { await lease.release(); database.close(); }
+});
+
 test('资产写接口：同毫秒重导入复用 row-6 和流水编号，缺失或过期版本均 409，拒绝时新账本不变', async t => {
   const w = imported(t);
   await withServer({ asset: w.store }, async (post, get) => {
     const first = await w.store.ledger();
     const generation = first.generation;
     assert.ok(generation);
+    const { recordedAt: _at, ...oldFlow } = (await w.store.cashFlows()).audit[0];
     const edit = { id: 'row-6', quantity: 9_876, price: 1 };
     assert.equal((await post('/api/asset/assets/edit', edit)).status, 409);
     // Change only the content of row-6, preserving the file, owner, counts and timestamp.
@@ -232,11 +246,13 @@ test('资产写接口：同毫秒重导入复用 row-6 和流水编号，缺失�
     assert.notEqual(generation, current.generation);
     assert.equal(row(current.rows, edit.id).project, '新账本项目');
     const flows = await w.store.cashFlows();
+    assert.ok(flows.evidence.some(flow => flow.id === oldFlow.id && flow.revision === oldFlow.revision));
     const withdrawals = await w.store.withdrawals();
     for (const [path, input] of [
       ['assets/edit', edit], ['fx', { fx: 9 }], ['withdrawals/delete', { id: WITHDRAWAL }],
       ['withdrawals/add', { id: NEW_ID, date: TODAY, amount: 7 }],
       ['withdrawals/edit', { id: WITHDRAWAL, date: TODAY, amount: 7 }],
+      ['cash-flows', { ...oldFlow, void: true, reason: '旧页面作废' }],
       ['cash-flows', { id: NEW_ID, revision: 0, date: TODAY, account: 'bank', currency: 'USD', amount: '5', kind: 'external', transferId: null, usdRate: null, rateAt: null, reference: 'r', reason: 'x', void: false }],
       ['connections/delete', { exchange: 'binance' }], ['aster-accounts/delete', { id: NEW_ID, action: 'remove' }],
       ['evm-wallets/key/delete', {}], ['evm-wallets/delete', { id: NEW_ID }], ['evm-wallets/refresh', {}],

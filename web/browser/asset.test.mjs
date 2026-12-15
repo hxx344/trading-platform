@@ -317,6 +317,36 @@ test('#210 已知空明细、找不到记录和未导入分别提示', async t =
   await visibleText(state, /尚未导入资产账本/);
 });
 
+test('新状态先到且新账本仍在读取，迟到的旧保存成功不能取消新读取或提示已保存', async t => {
+  const { page, store, replace } = await reimportPage(t);
+  const form = page.getByRole('region', { name: '编辑 出金' });
+  await page.getByRole('button', { name: '编辑 出金 出金' }).click();
+  await form.getByLabel('数量').fill('999');
+  const held = await nextRequest(page, '**/api/asset/assets/edit');
+  await form.getByRole('button', { name: '保存修改' }).click();
+  const save = await held.taken;
+  const old = await save.fetch();
+  assert.equal(old.status(), 200);
+  replace();
+  const next = await store.ledger();
+  const release = Promise.withResolvers();
+  await page.route('**/api/asset/ledger', async route => {
+    await release.promise;
+    await lateReply(route, next);
+  });
+  try {
+    await hidden(page, true);
+    await hidden(page, false);
+    await form.waitFor({ state: 'detached' });
+    await json(save, await old.json());
+    await page.getByRole('button', { name: '刷新资产', disabled: false }).waitFor();
+    assert.equal(await page.locator('.saved-notice').count(), 0);
+  } finally { release.resolve(); }
+  await visibleText(page.locator('.page-footer'), /起始持仓 2026-10-01/);
+  await page.getByRole('button', { name: '编辑 出金 出金' }).click();
+  assert.equal(await form.getByLabel('数量').inputValue(), '8765');
+});
+
 test('旧标签页的 row-6 草稿保存返回 409，重读或主动刷新切代都关闭编辑', async t => {
   const { page, store, replace } = await reimportPage(t);
   const edit = page.getByRole('button', { name: '编辑 出金 出金' });

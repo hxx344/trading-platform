@@ -3,15 +3,15 @@
 ## 跨窗口重导入与每日变化（2026-12-16，R3，回滚 v0.287.0）
 
 - 行为与范围：编辑、出金、资金流、连接管理和原表导入操作绑定所见账本。另一窗口或独立进程替换账本后，即使毫秒时间、项目编号与期次编号相同，也拒绝旧草稿；切代卸载表单与历史明细。历史列表与明细核对同一代（#210），冲突时主动重读，不循环重试。每日变化按全账本一次去重和配对后分配到快照区间；历史列表复用数字格式并跳过无关外壳刷新。
-- 影响面与文件：`src/asset/` 的 import、source-import、sync-lock、store、views、http、daily-changes 与 cash-flows，`web/src/` 的 AssetPage、AssetTrend 与 asset-format，资产定向测试和 `web/browser/asset.test.mjs`。沿用 SQLite 读事务和持锁写事务，不改表结构。
+- 影响面与文件：`src/asset/` 的 import、source-import、sync-lock、writes、store、views、http、daily-changes 与 cash-flows，`web/src/` 的 AssetPage、AssetTrend 与 asset-format，资产定向测试和 `web/browser/asset.test.mjs`。沿用 SQLite 读事务和持锁写事务，不改表结构。
 - 失败与回滚：过期版本返回 409，不写资产、快照或审计流水，不自动重放；明细不匹配不展示。前后端一起回退 v0.287.0，原库可读，无需迁移。回退后失去跨窗口保护，重新导入后应刷新所有标签页再编辑。
 - 不在本批处理同一代内多人同时编辑的逐行冲突、交易执行或服务器部署。统一构建与浏览器验收由集成会话完成。
 
 **实现与兼容性**
 
 - `state`、`ledger`、`history`、`period`、`withdrawals`、`daily-changes` 和 `cash-flows` 随同一读事务返回 `generation`。它是 `import-info` 原文的 SHA-256，包含每次工作台替换时新生成的 UUID。原表实际应用时也在同一事务更新该 UUID，保留工作台导入时间。旧库没有 UUID 时沿用原文摘要，下一次导入自然换代。日常编辑与同步不换代。
-- 资产页表单 POST 在原有 JSON 顶层增加 `generation`，HTTP 层分离后其余字段仍由原校验器严格检查。取锁事务比较所见版本，每次写事务再核对同一份导入记录与租约。已导入账本收到缺失、无效或过期版本时返回 409 `reimported`。旧页面需重新加载。无草稿的 `sync`、全局 Variational 会话沿用原契约。
-- 页面按账本版本及来源切换重建表单，出金、每日波动和流水也只接受匹配版本。期次查询同时传编号和版本，服务端在查行前核对版本，页面接收时再次核对编号与版本。冲突关闭面板并触发重读，切换、关闭或卸载时取消在途读取。未导入、404 和已知空明细分别提示。历史行不计算当前同步徽标，历史列表以稳定参数使用 React.memo，金额格式按地区和精度复用。
+- 资产页表单 POST 在原有 JSON 顶层增加 `generation`，HTTP 层分离后其余字段仍由原校验器严格检查。取锁事务比较所见版本，每次写事务再核对同一份导入记录与租约。原表预览、已导入和重复出金即使无需写库也在返回前复核。已导入账本收到缺失、无效或过期版本时返回 409 `reimported`。旧页面需重新加载。无草稿的 `sync`、全局 Variational 会话沿用原契约。
+- 账本状态或明细任一先换代时，旧保存及同步应答失效，避免打断新账本的读取。页面按账本版本及来源切换重建表单，出金、每日波动和流水也只接受匹配版本。期次查询同时传编号和版本，服务端在查行前核对版本，页面接收时再次核对编号与版本。冲突关闭面板并触发重读，切换、关闭或卸载时取消在途读取。未导入、404 和已知空明细分别提示。历史行不计算当前同步徽标，历史列表以稳定参数使用 React.memo，金额格式按地区和精度复用。
 - 每日报告按全账本取最高修订、排除作废，再判定内部转账。沿用同日唯一双边配对、跨日或重复候选待配对的口径。按日期二分分配到（上一观测日，当前观测日]，保留窗口前最后一份快照与原有求和顺序。
 
 2026-11-13 用户决定：工作台原有的各模块都要在本仓库里具备（不在工作台上替换）。Asset（资产账本）按下面的批次接入，只在 `config.json` 配置了 `asset` 时启用；未配置时服务行为不变。
@@ -353,8 +353,8 @@ Binance、Bybit 和 OKX 的持仓页用实时账户快照确定当前方向和�
 - **服务端**（`src/asset/source-import.ts`、`source-ledger.ts` 的 `parseSource`、`store.ts` 的 `importSource`、`src/http.ts`）：
   - `parseSource` 把工作台的 zod 规则逐条手写：未知字段丢弃、项目与类别去空白、`future`/`rowSum`/`difference` 按 `startedAt` 重算，结果按 schema 的键序构造，指纹（`sha256(JSON.stringify(解析结果))`）与工作台对同一文件算出的相同；起始快照、行合计、三条必有资产等台账规则与报错原文照搬。
   - `importPlan` 照搬（只把「现在」改成注入的时钟）：保留已同步的交易所余额、手动修改与当前汇率。
-  - 接口 `POST /api/asset/import`，请求体 `{source, apply, fingerprint?}`，多余字段 400。预览返回 `{preview: true, summary, fingerprint}`；应用与「同一份文件已导入」返回账本视图加 `{preview: false, alreadyImported, import: {summary, backupName} | null}`（账本视图本身已有 `summary`，导入摘要放在 `import` 下）。
-  - 报错：超过 5 MB 413「导入文件不能超过 5 MB」；格式不对 400 `invalid_input`；示例文件、账本已有原表数据等工作台的拒绝 400 `asset_rejected`（原文）；文件与预览时不同 409 `import_changed`；锁被占 409 `busy`；备份失败 503 `backup_failed`。
+  - 接口 `POST /api/asset/import`，请求体 `{generation, source, apply, fingerprint?}`，多余字段 400。预览返回 `{preview: true, summary, fingerprint}`；应用与「同一份文件已导入」返回账本视图加 `{preview: false, alreadyImported, import: {summary, backupName} | null}`（账本视图本身已有 `summary`，导入摘要放在 `import` 下）。
+  - 报错：超过 5 MB 413「导入文件不能超过 5 MB」；格式不对 400 `invalid_input`；示例文件、账本已有原表数据等工作台的拒绝 400 `asset_rejected`（原文）；账本版本有变 409 `reimported`；文件与预览时不同 409 `import_changed`；锁被占 409 `busy`；备份失败 503 `backup_failed`。
   - 备份：`<数据目录>/asset-backups/before-import-<uuid>.sqlite`。目录 0700（不能是符号链接，已存在而权限更宽时收紧到 0700），先以 0600 独占创建临时文件 `.partial-<uuid>.sqlite`，再用 node:sqlite 的在线备份 `backup()` 从单独的只读连接一步复制完（`rate: -1`；复制在线程池里进行，事件循环照常运转，ADL、划转等循环不被卡住；分步复制时别的连接在两步之间写一次源库就会从头重来，写得频繁时没有上限，审查实测 24 MB 的库每 5 毫秒写一次 8 秒都没完成），复制件改为普通日志模式（单个文件，没有 -wal/-shm），`PRAGMA quick_check` 通过并 fsync 后才改名为正式的 `before-import-<uuid>.sqlite`，再对目录 fsync；任一步失败删掉临时文件、返回备份失败，账本不动。进程在复制中途退出留下的 `.partial-*` 不算备份、不占保留名额，下一次导入备份前清掉。导入在备份完成后才进入写入事务。导入成功后只保留按修改时间最新的 5 份 `before-import-*.sqlite`，更早的删除（目录里其他文件不动；导入失败时不清理）。
   - 写入在同步锁租约的事务里：再核对 `source-ledger` 仍是预览时那份、`import-info` 未变（`lease.write`），然后替换资产、写 `source-ledger`、`source-import-hash`、`fx`、`fx-status`、`last-attempt='0'`，旧快照与示例的原表期全部归档为 `archive-<批次>-<序号>`，最后用 `saveSnapshot` 写当天快照。
 - **页面**（`web/src/AssetImport.tsx`、`AssetPage.tsx`、`asset.css` 末节）：示例数据提示文案与「导入原表数据」按钮照工作台；点开后在提示下方原位展开面板，标题、说明、文件框、摘要块、帮助文字、「取消 / 导入并保留已有修改」照 `import-ledger-dialog.tsx`；客户端先查 5 MB 与 JSON 格式。请求走页面的写入器（同一时间只有一个写入或同步，401 回登录，409 与 5xx 后重读账本），超时按连接接口的 60 秒。面板挂载期间跳过自动同步、「刷新资产」按钮置灰（`web/src/asset-import-gate.ts`：面板挂载时占用、卸载时释放，所以关闭、切到别的标签、账本不再是示例而收起，任何一种离开都恢复同步；切换标签与打开交易所连接时面板关闭）。成功与重复导入的提示条文案照工作台的 toast。
@@ -445,7 +445,7 @@ Binance、Bybit 和 OKX 的持仓页用实时账户快照确定当前方向和�
 - 读取 `GET https://api.zerion.io/v1/wallets/<地址>/positions/?currency=usd&filter[positions]=no_filter&filter[chain_ids]=ethereum,base,arbitrum,binance-smart-chain&filter[trash]=only_non_trash&sort=value`，`Authorization: Basic base64(<key>:)`。该接口不分页，一次返回钱包代币与 DeFi 协议仓位（存款、质押、锁仓、待领奖励、投资、借款）。[接口文档](https://developers.zerion.io/api-reference/wallets/get-wallet-fungible-positions)
 - 估值口径：总额为各项 `value`（USD）之和，`position_type: 'loan'` 的借款按负数计入（Zerion 返回正值，文档要求自行扣减）。`value` 为 `null`（Zerion 没有可靠价格）的项只列数量、单价与估值记 0，不计入总额，也不把该地址标为估值缺失。`flags.displayable === false` 与四条链之外的项丢弃。垃圾代币由接口默认的 `only_non_trash` 过滤。每个地址的明细最多保留估值绝对值最大的 200 项，其余合并为一行「其余 N 项」。估值时间取收到应答的时间。
 - 刷新频率：`no_filter` 属于 Zerion 的高级请求，只能用套餐月配额的 25%。免费档 2000 次/天，折合约 500 次/天（注册得到的 Demo 套餐后台显示 300 次/天，UTC 零点重置）。每个地址成功读取后 30 分钟内不再自动读取，10 个地址每天最多 480 次。资产页每分钟的同步只读取已到期的地址，逐个串行，其余沿用旧值；右上角「刷新资产」按钮不绕过这个间隔。下次可读时间存在库里，服务重启不会多耗配额。[限频文档](https://developers.zerion.io/rate-limits)
-- 手动更新（2026-12-10，R3，回滚版本 `v0.253.0`）：在「EVM 钱包」卡片右上角提供「立即更新」（刷新全部地址），每个地址卡片提供「更新」（只刷新该地址），调用 `POST /api/asset/evm-wallets/refresh`（`{}` 或 `{id}`），跳过 30 分钟等待立即向 Zerion 读取并更新账本与当日快照，成功后重新按 30 分钟排下一次自动读取。为防连点与保护配额：单地址 10 秒内重复手动刷新返回 409 `cooldown`（全部刷新时自动跳过 10 秒内刚更新的地址，若全部地址都在 10 秒内则返回 409）；处于 429 限流退避期内拒绝手动刷新（409 `rate_limited`），更换 Zerion Key 后立即解除退避与冷却。冷却与 429 窗口独立存于 `settings['evm-wallets-cooldown']`，不改库结构与旧版 `evm-wallets` 视图字段。
+- 手动更新（2026-12-10，R3，回滚版本 `v0.253.0`）：在「EVM 钱包」卡片右上角提供「立即更新」（刷新全部地址），每个地址卡片提供「更新」（只刷新该地址），调用 `POST /api/asset/evm-wallets/refresh`（`{generation}` 或 `{generation,id}`），跳过 30 分钟等待立即向 Zerion 读取并更新账本与当日快照，成功后重新按 30 分钟排下一次自动读取。为防连点与保护配额：单地址 10 秒内重复手动刷新返回 409 `cooldown`（全部刷新时自动跳过 10 秒内刚更新的地址，若全部地址都在 10 秒内则返回 409）；处于 429 限流退避期内拒绝手动刷新（409 `rate_limited`），更换 Zerion Key 后立即解除退避与冷却。冷却与 429 窗口独立存于 `settings['evm-wallets-cooldown']`，不改库结构与旧版 `evm-wallets` 视图字段。
 - 与其他连接不去重：同一地址在 Hyperliquid、Lighter、Aster 里的资金存在各自的合约或 L1 账本里，不在这四条链的钱包余额和协议仓位里重复出现。若 Zerion 把某个已单独连接的场所识别为协议仓位，会重复计入，届时按协议名排除（登记，未实现）。
 
 **存放**
@@ -454,7 +454,7 @@ Binance、Bybit 和 OKX 的持仓页用实时账户快照确定当前方向和�
 - `settings['evm-wallets']` 存 `{wallets:[{id,name,label,value,details,updatedAt,lastSync,nextAttemptAt,error}], key:{label,error,lastSync}}`，`label` 是地址或 Key 的末 4 位，不存完整地址和 Key。接口、日志与报错不回显完整地址和 Key；报错只用本模块内的固定文案。
 - 库结构不变，不改 `config.json` 与安装脚本。
 
-**接口**（都要登录，POST 沿用页面请求标记与严格字段校验，成功返回账本视图）
+**接口**（都要登录，POST 沿用页面请求标记与严格字段校验，成功返回账本视图。下表仅列业务字段，另须附本页读取的 `generation`）
 
 | 接口 | 输入 | 规则 |
 | --- | --- | --- |

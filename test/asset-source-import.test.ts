@@ -191,6 +191,24 @@ async function withServer(views: ServiceViews, run: (post: (path: string, body: 
   } finally { await new Promise(resolve => server.close(resolve)); h.dispose(); }
 }
 
+test('取锁后重导入不能返回异代预览或把新账本的指纹当成本次导入成功', async t => {
+  const w = exampleLedger(t);
+  const source = workbook(), { fingerprint } = await preview(w.store, source);
+  const database = openAssetDb(w.file, { mode: 'service' });
+  const lease = await acquireSyncLock(database, { now: () => NOW });
+  const other = new DatabaseSync(w.file);
+  try {
+    const current = await readLedger(database, false, NOW);
+    const check = (apply: boolean) => importSource(database, lease, current, { source, apply, fingerprint }, { dbFile: w.file, now: () => NOW });
+    assert.equal((await check(false)).kind, 'preview');
+    other.prepare("UPDATE settings SET value = json_set(value, '$.importId', 'next') WHERE key = 'import-info'").run();
+    await assert.rejects(check(false), { code: 'reimported' });
+    other.prepare('INSERT INTO settings(key, value) VALUES(?, ?)').run(IMPORT_FINGERPRINT_KEY, fingerprint);
+    await assert.rejects(check(true), { code: 'reimported' });
+    assert.deepEqual(w.backups(), []);
+  } finally { await lease.release(); other.close(); database.close(); }
+});
+
 test('原表预览后工作台同毫秒重导入，旧确认不备份也不写入', async t => {
   const w = exampleLedger(t);
   const { generation } = await w.store.ledger();

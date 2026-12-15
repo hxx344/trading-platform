@@ -88,7 +88,11 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
     if (!committed) void refreshLedger();
     void refreshHistory(); void refreshWithdrawals();
   }, [state.refresh, refreshLedger, refreshHistory, refreshWithdrawals]);
-  const writer = useWriter({ generation, onExpired, onLedger: ledger.commit, onWritten });
+  // State may observe a replacement before the ledger read finishes. Invalidate a delayed
+  // success immediately so its commit cannot cancel the replacement read. The initial
+  // automatic sync can start with only the state available.
+  const activeGeneration = generation && version !== generation ? '' : version;
+  const writer = useWriter({ generation: activeGeneration, onExpired, onLedger: ledger.commit, onWritten });
   // The workbench's toggleImport: no sync starts while the import panel is shown (dashboard.tsx importOpenRef, checked in
   // its refresh(), as here: the loop's enabled() is only asked on page events, its minute timer calls refresh). The panel
   // holds the gate while mounted, so leaving it any way resumes the syncs; the flag only says whether to show it.
@@ -211,7 +215,7 @@ function useWriter({ generation, onExpired, onLedger, onWritten }: { generation:
     try {
       const result = await api<T>(path, { body: { ...body, generation }, timeoutMs: writeTimeout(path) });
       if (!mounted.current) return;
-      if (generation !== active.current) { onWritten(false); return; }
+      if (!generation || generation !== active.current) { onWritten(false); return; }
       // A success without a readable body (api.ts answers {}) went through; the ledger is read again instead.
       const committed = isLedgerView(result);
       if (!committed && options.preview) { done(result); return; }
@@ -250,7 +254,7 @@ function useWriter({ generation, onExpired, onLedger, onWritten }: { generation:
     try {
       const result = await api<unknown>(SYNC_PATH, { body: {}, timeoutMs: SYNC_TIMEOUT_MS, signal: request.signal });
       if (!mounted.current || request.signal.aborted) return;
-      if (generation !== active.current) { onWritten(false); return; }
+      if (!generation || generation !== active.current) { onWritten(false); return; }
       const committed = isLedgerView(result);
       if (committed) onLedger(result);
       setSyncError(''); onWritten(committed); setWrites(count => count + 1);

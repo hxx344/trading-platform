@@ -16,7 +16,7 @@ import { HEDGE_MAX_PCT, HEDGE_MIN_PCT, HEDGE_SYMBOL, hedgeOpen, hedgePrice, hedg
 import { failedHedgePage, observeHedgeExecutions, observeHedgeOrder, restoreHedgeEvidence, verifiedHedgePage } from './hedge-evidence.ts';
 import { MAX_PAGES } from './listing.ts';
 import { RECONCILE_CHECKS, RECONCILE_INTERVAL_MS, followOrder, iocOrder, reconcileOrder, roundToTick, toTick, type OrderOutcome, type OrderStatus } from './orders.ts';
-import { amountText, buildPerformance, closureRowIdentity, exact, thinPoints, type PerformanceInput, type Sample } from './performance.ts';
+import { amount, amountText, buildPerformance, closureRowIdentity, exact, settlementCurrency, thinPoints, type PerformanceInput, type Sample } from './performance.ts';
 import { QUOTE_MIN_LEFT_MS, RFQ_STATUS_NAMES, chainFor, counterpartiesFrom, filledOrders, isTerminal, observe, parseQuotes, parseRfqRow, quoteProblem, quoteView, rfqFinished, sortQuotes, strategyTypeFor, validRfq, type RfqObservation, type RfqQuote, type RfqRecord } from './rfq.ts';
 import type { OptionsStore } from './store.ts';
 import { domainRequestOwner, type DomainRequest, type DomainRequestEditor } from '../service/domain-request-journal.ts';
@@ -328,6 +328,14 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   const ledger = new Map(store.executions().map(record => [record.execId, record]));
   const unarchived = state.executions.filter(record => !ledger.has(record.execId));
   if (unarchived.length) { store.saveExecutions(unarchived); for (const record of unarchived) ledger.set(record.execId, record); }
+  // Display index only. Reconciliation continues to use the complete ledger and its own conflict checks.
+  const fillsByLink = new Map<string, Set<ExecutionRecord>>();
+  function indexFill(record: ExecutionRecord) {
+    let records = fillsByLink.get(record.orderLinkId);
+    if (!records) fillsByLink.set(record.orderLinkId, records = new Set());
+    records.add(record);
+  }
+  for (const record of ledger.values()) indexFill(record);
   const samples = store.samples();
   const archiveChecked = new Set<string>();
   const archiveAgeMs = 90 * 86_400_000;
@@ -2303,7 +2311,12 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     if (changed.length) {
       store.saveExecutions(changed);
       performanceRevision++;
-      for (const record of changed) ledger.set(record.execId, record);
+      for (const record of changed) {
+        const prior = ledger.get(record.execId);
+        if (prior) fillsByLink.get(prior.orderLinkId)?.delete(prior);
+        ledger.set(record.execId, record);
+        indexFill(record);
+      }
       archivedQuantities = null;
     }
     if (records.size) {
@@ -2684,43 +2697,112 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       warnings,
     };
   }
-  function stateView() {
-    const snapshot = market.snapshot();
-    const tasks = Object.values(state.tasks).sort((a, b) => b.acceptedAt - a.acceptedAt).slice(0, 30).map(task => {
-      if (!task.hedge?.reconciliation) return task;
-      const { reconciliation, ...hedge } = task.hedge;
-      return { ...task, hedge };
+  function trackedGroupsView(): TrackedGroupView[] {
+    return trackedGroupIds().map((groupId): TrackedGroupView => {
+      const task = state.tasks[groupId];
+      const sizes = state.trackedGroups[groupId] ?? {};
+      return {
+        groupId,
+        mode: task?.mode ?? null,
+        acceptedAt: task?.acceptedAt ?? null,
+        aiProposalId: task?.aiProposalId ?? null,
+        riskType: task?.risk?.riskType ?? null,
+        reservedMarginUsd: task?.risk?.reservedUsd ?? null,
+        reservedLossUsd: task?.risk?.reservedLossUsd ?? null,
+        legs: Object.entries(sizes).map(([key, size]) => {
+          const symbol = key.slice(0, key.lastIndexOf('|'));
+          const side = key.slice(key.lastIndexOf('|') + 1) as Side;
+          return { symbol, side, size, expiry: task?.legs[symbol]?.expiry ?? null };
+        }),
+      };
     });
-    const orders = Object.entries(state.journal).map(([link, entry]) => ({ link, ...entry })).sort((a, b) => b.createdAt - a.createdAt).slice(0, 60);
+  }
+
+  // No execution history in the AI read. Busy and pending orders always cover the entire state.
+  function aiStateView(snapshot = market.snapshot()) {
+    let pendingOrders = 0;
+    for (const link in state.journal) if (!state.journal[link]!.terminal) pendingOrders++;
     return {
       settings: { maxRiskUsd: settings.maxRiskUsd, maxMarginUsd: settings.maxMarginUsd, legQty: settings.legQty, strategyMode: settings.strategyMode, orderTimeoutSeconds: settings.orderTimeoutMs / 1000, feeRate: settings.estimates.feeRate, marginBufferPct: settings.estimates.marginBufferPct, marginMode: settings.estimates.marginMode },
       account: `***${uid.slice(-4)}`,
       busy: admitting || held || Object.values(state.tasks).some(task => isActive(task.status)) || !rfqFinished(state.rfq),
       rfqActive: !rfqFinished(state.rfq),
-      tasks, orders, schedule: scheduleView(), m50: m50View(),
       tracked: { groupId: state.tracked.groupId, legs: Object.entries(state.tracked.sizes).map(([key, size]) => ({ symbol: key.slice(0, key.lastIndexOf('|')), side: key.slice(key.lastIndexOf('|') + 1) as Side, size })), mode: state.tracked.groupId ? state.tasks[state.tracked.groupId]?.mode ?? null : null },
-      trackedGroups: trackedGroupIds().map((groupId): TrackedGroupView => {
-        const task = state.tasks[groupId];
-        const sizes = state.trackedGroups[groupId] ?? {};
-        return {
-          groupId,
-          mode: task?.mode ?? null,
-          acceptedAt: task?.acceptedAt ?? null,
-          aiProposalId: task?.aiProposalId ?? null,
-          riskType: task?.risk?.riskType ?? null,
-          reservedMarginUsd: task?.risk?.reservedUsd ?? null,
-          reservedLossUsd: task?.risk?.reservedLossUsd ?? null,
-          legs: Object.entries(sizes).map(([key, size]) => {
-            const symbol = key.slice(0, key.lastIndexOf('|'));
-            const side = key.slice(key.lastIndexOf('|') + 1) as Side;
-            return { symbol, side, size, expiry: task?.legs[symbol]?.expiry ?? null };
-          }),
-        };
-      }),
+      trackedGroups: trackedGroupsView(),
       positions: positions ? { rows: positions.rows, at: positions.at } : null, positionsError,
       greeks: summarizeGreeks(positions?.rows ?? null, snapshot?.greeks ?? new Map(), { marketAt: snapshot?.at ?? null, now: now(), staleMs: QUOTE_STALE_MS }),
       health, pmBaseline: state.pmBaseline,
-      reconciliation: { ...reconciliation, pendingOrders: Object.values(state.journal).filter(entry => !entry.terminal).length },
+      reconciliation: { ...reconciliation, pendingOrders },
+    };
+  }
+
+  /** Match each journal entry separately so a surplus on one order cannot cover a missing IOC fill. */
+  function taskAmounts(task: Task, orders: readonly (JournalEntry & { link: string })[]) {
+    let gross = 0n, fee = 0n;
+    const filled = new Map<string, bigint>();
+    const currency = new Set<string>();
+    for (const order of orders) {
+      const leg = task.legs[order.symbol];
+      if (!leg || leg.side !== order.side || order.conflictingOrderId || order.conflictingExecutionId) return null;
+      let qty = 0n, orderId = order.orderId;
+      for (const fill of fillsByLink.get(order.link) ?? []) {
+        if (fill.execType !== 'Trade' && fill.execType !== 'BlockTrade') continue;
+        const unit = settlementCurrency(fill.symbol);
+        if (!matchesJournal(fill, order) || (orderId && fill.orderId && fill.orderId !== orderId)
+          || !(fill.execQty > 0) || !(fill.execPrice >= 0) || !Number.isFinite(fill.execFee)
+          || (fill.feeCurrency !== unit && (fill.feeCurrency || fill.execFee !== 0))) return null;
+        orderId ||= fill.orderId;
+        currency.add(unit);
+        const size = exact(fill.execQty);
+        qty += size;
+        gross += (fill.side === 'Sell' ? 1n : -1n) * exact(fill.execPrice) * size / exact(1);
+        fee += exact(fill.execFee);
+      }
+      if (qty !== exact(order.filledQty)) return null;
+      filled.set(leg.symbol, (filled.get(leg.symbol) ?? 0n) + qty);
+    }
+    if (currency.size > 1 || (task.status === 'partial' && currency.size === 0)) return null;
+    for (const leg of Object.values(task.legs)) {
+      const size = filled.get(leg.symbol) ?? 0n, target = exact(leg.qty);
+      if (size > target || (task.status === 'completed' && size !== target)) return null;
+    }
+    return { gross: amount(gross), fee: amount(fee), net: amount(gross - fee), currency: [...currency][0] ?? null };
+  }
+
+  function buildHistory() {
+    // Keep a bounded selection, including active tasks even if the clock has moved backwards.
+    const recent: Task[] = [];
+    for (const id in state.tasks) {
+      const task = state.tasks[id]!;
+      const at = recent.findIndex(other => isActive(task.status) !== isActive(other.status)
+        ? isActive(task.status) : task.acceptedAt > other.acceptedAt);
+      if (at >= 0) recent.splice(at, 0, task);
+      else if (recent.length < 30) recent.push(task);
+      if (recent.length > 30) recent.pop();
+    }
+    const byTask = new Map(recent.map(task => [task.id, [] as (JournalEntry & { link: string })[]]));
+    for (const link in state.journal) {
+      const entry = state.journal[link]!;
+      byTask.get(entry.taskId)?.push({ link, ...entry });
+    }
+    const tasks = recent.map(task => {
+      const amounts = taskAmounts(task, byTask.get(task.id)!);
+      if (!task.hedge?.reconciliation) return { ...task, amounts };
+      const { reconciliation, ...hedge } = task.hedge;
+      return { ...task, hedge, amounts };
+    });
+    const orders = [...byTask.values()].flat().sort((a, b) => b.createdAt - a.createdAt);
+    return { tasks, orders };
+  }
+
+  let historyCache: { revision: number; result: ReturnType<typeof buildHistory> } | null = null;
+  function stateView() {
+    const snapshot = market.snapshot();
+    if (!historyCache || historyCache.revision !== performanceRevision) {
+      historyCache = { revision: performanceRevision, result: buildHistory() };
+    }
+    return {
+      ...aiStateView(snapshot), ...historyCache.result, schedule: scheduleView(), m50: m50View(),
       executions: state.executions.slice(0, 50),
       market: { at: snapshot?.at ?? null, stale: !snapshot || now() - snapshot.at > QUOTE_STALE_MS, error: market.error()?.message ?? null },
     };
@@ -2788,7 +2870,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     return { ...accepted, result: task ? { state: 'available' as const, value: taskResponse(task) } : { state: 'unavailable' as const } };
   }
 
-  return { createPlan, startTask, stopTask, createRfq, executeQuote, cancelRfq, rfqTick, reconcileOnce, refreshHealth, autoOpenTick, trendTick, setAutoOpen, performanceTick, close, marketView, previewView, customPreview, stateView, performanceView, rfqView, state: () => state, requests: store.requests, tradeRequestStatus,
+  return { createPlan, startTask, stopTask, createRfq, executeQuote, cancelRfq, rfqTick, reconcileOnce, refreshHealth, autoOpenTick, trendTick, setAutoOpen, performanceTick, close, marketView, previewView, customPreview, stateView, aiStateView, trackedGroupsView, performanceView, rfqView, state: () => state, requests: store.requests, tradeRequestStatus,
     replayRfqCancel, hasRfqCancelRequest: (id: string) => store.hasRfqEvidence(cancelRequestKey(id)) };
 }
 export type OptionsEngine = ReturnType<typeof createOptionsEngine>;

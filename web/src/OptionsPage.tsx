@@ -14,8 +14,7 @@ import { confirmedDomainTrade, hasPendingDomainTrade, scopedStopQuestion, submit
 import { DomainTradeRecovery } from './DomainTradeRecovery.tsx';
 import { useLiveResource } from './use-live-resource.ts';
 import type { PerformanceChoice } from './OptionsPerformance.tsx';
-import { OPTIONS_AI_NOTICE_MS, OPTIONS_AI_NOTICE_PATH, clearNoticeOnError } from './options-ai-notice.ts';
-import type { OptionsAiNotice } from './options-ai-types.ts';
+import { useOptionsAiNotice } from './options-ai-resource.ts';
 
 const PerformancePane = lazy(() => import('./OptionsPerformance.tsx').then(m => ({ default: memo(m.PerformancePane) })));
 const RfqPane = lazy(() => import('./OptionsRfq.tsx').then(m => ({ default: m.RfqPane })));
@@ -391,7 +390,7 @@ function TaskCard({ task, state, stopping, onStop }: { task: Task; state: Option
     <div className="execution-card-head"><div><h3>{task.scheduled ? <span className="lock-badge scheduled-tag">定时</span> : null}{task.aiProposalId ? <span className="lock-badge scheduled-tag" title={`来自 AI 提案 ${task.aiProposalId}`}>AI 提案</span> : null}{task.execution === 'taker' ? <span className="lock-badge scheduled-tag" title="确认时选了对手价立即成交：每腿一张 IOC">对手价</span> : null}{task.rfq ? <span className="lock-badge scheduled-tag" title={`询价 ${task.rfq.rfqId} · 报价 ${task.rfq.quoteId}`}>询价 · {task.rfq.deskCode || '做市商'}</span> : null}{task.type === 'close' ? '平仓组合' : '开仓组合'} · {strategyName(task.mode)}</h3><span className="execution-status">{STATUS_TEXT[task.status]}{unknown ? ' · 成交待核对' : ''}</span></div>
       <span>耗时 {Math.floor(elapsed / 60)}分 {elapsed % 60}秒</span>
       {active ? <button type="button" className="button stop-execution" disabled={stopped || stopping} onClick={() => onStop(task)}>{stopped ? '已请求停止 · 等待终态' : stopping ? '停止请求待核对…' : '停止执行'}</button> : null}</div>
-    <div className="execution-progress"><span>完成 {summary.completedLegs} / {summary.totalLegs} 腿</span><span>{summary.ratio === null ? '进度待核对' : `${Math.round(summary.ratio * 100)}%`}</span><progress max={1} value={summary.ratio ?? undefined} aria-label="组合成交进度" /></div>
+    <div className="execution-progress"><span>{summary.ratio === null ? `共 ${summary.totalLegs} 腿` : `完成 ${summary.completedLegs} / ${summary.totalLegs} 腿`}</span><span>{summary.ratio === null ? '进度待核对' : `${Math.round(summary.ratio * 100)}%`}</span><progress max={1} value={summary.ratio ?? undefined} aria-label="组合成交进度" /></div>
     <div className="execution-amounts"><div><span>累计成交净额（未扣费）</span><strong>{amount(summary.gross)}</strong></div><div><span>手续费</span><strong>{amount(-summary.fee)}</strong></div><div><span>累计成交净额（含费）</span><strong>{amount(summary.net)}</strong></div></div>
     {message ? <p className="execution-caveat">{message}</p> : null}
     {!summary.amountsComplete ? <p className="execution-caveat">金额与费用待核对，缺失数据未计作零。</p> : null}
@@ -512,7 +511,8 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
   const activeTab: OptionsTab = shellPending ? (tab === 'iv' ? 'iv' : 'desk') : !deskEnabled && ivEnabled ? 'iv' : tab === 'iv' && !ivEnabled ? 'desk' : tab;
   const visibleTabs = shellPending ? (tab === 'iv' ? TABS.filter(item => item.tab === 'iv') : []) : TABS.filter(item => item.tab === 'iv' ? ivEnabled : deskEnabled);
   // The same read as the navigation's dot (App.tsx), shared by path: the AI tab is marked while a proposal differs from the holdings.
-  const aiNotice = useLiveResource<OptionsAiNotice>(OPTIONS_AI_NOTICE_PATH, { intervalMs: OPTIONS_AI_NOTICE_MS, enabled: !shellPending && deskEnabled, clearOnError: clearNoticeOnError, onExpired });
+  const aiNotice = useOptionsAiNotice(!shellPending && deskEnabled, onExpired);
+  const paneRefresh = useRef<(() => Promise<void>) | null>(null);
   const [mode, setMode] = useState<DeskStrategyMode | null>(null);
   const [preset, setPreset] = useState<string>('');
   const [custom, setCustom] = useState('');
@@ -735,11 +735,16 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
     }
   }, [activeTab, strategy, quantity, m50Key, hedgeWanted, hedgeRatio, m50Stale, customDraftKey]);
   const refresh = useCallback(() => {
-    setExpiryRowErrors({});
     void state.refresh();
+    if (activeTab !== 'desk') {
+      void paneRefresh.current?.();
+      if (activeTab === 'ai') void aiNotice.refresh();
+      return;
+    }
+    setExpiryRowErrors({});
     void market.refresh();
     if (!isManualCustom) void previewRead.refresh();
-  }, [state, market, previewRead, isManualCustom]);
+  }, [activeTab, state, market, previewRead, isManualCustom, aiNotice.refresh]);
 
   function pickContractRow(expiry: number, optionType: OptionType, targetStrike: number | null, excludeSymbols: ReadonlySet<string> = new Set()): ChainRow | null {
     const rows = rowsByExpiry[expiry] ?? (market.data?.expiry === expiry ? market.data.rows : []);
@@ -883,7 +888,11 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
       const result = await submitDomainTrade('options', 'task-start', requestId =>
         api<TaskAccepted>(tradeRequestWritePath('/api/options/tasks'), { body: { ...built.body, requestId }, timeoutMs: WRITE_TIMEOUT_MS }),
       { accepts: answer => acceptsTask(answer, plan.planId) && answer.operation === plan.operation });
-      if (!dialog.isAlive() || result.state === 'cancelled') return;
+      if (result.state === 'cancelled') return;
+      // A targeted close can consume a proposal even without a proposalId. Only a server read knows
+      // whether another proposal (or another group of a close-all) still requires the reminder.
+      void aiNotice.refresh();
+      if (!dialog.isAlive()) return;
       setPlan(null);
       setUnanswered(null);
       setRiskChecked(false);
@@ -1034,9 +1043,9 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
       <span className="item">{schedule?.applicable === false ? 'M50 按每日信号手动确认' : schedule?.enabled ? `定时开仓 ${scheduleTime(schedule)}` : '只手动开仓'}{schedule?.marketFallback ? ' + IOC 兜底' : ''} · 每腿 {data?.settings.legQty ?? '--'} BTC · 最大亏损上限 {data ? money(data.settings.maxRiskUsd) : '--'} · 保证金上限 {data ? money(data.settings.maxMarginUsd) : '--'}</span>
     </div> : null}
     <main className="shell">
-      {deskEnabled ? <DomainTradeRecovery domain="options" onAcknowledged={() => { setPlan(null); setPlanError(null); setUnanswered(null); void state.refresh(); }} /> : null}
+      {deskEnabled ? <DomainTradeRecovery domain="options" onAcknowledged={() => { setPlan(null); setPlanError(null); setUnanswered(null); void state.refresh(); void aiNotice.refresh(); }} /> : null}
       {notice && activeTab !== 'iv' ? <p className={`orders-notice${notice.tone === 'error' ? ' loss' : ''}`} role="status">{notice.text}</p> : null}
-      {activeTab === 'iv' ? <LazyBoundary key="iv" what="IV 历史" className="empty"><Suspense fallback={<div className="empty" role="status">正在加载 IV 历史…</div>}><IvPane onExpired={onExpired} /></Suspense></LazyBoundary> : shellPending ? <div className="empty">等待服务模块状态…</div> : !deskEnabled && !ivEnabled ? <div className="tab-pane"><div className="empty">当前未启用 Bybit 期权或 IV 监控模块。</div></div> : activeTab === 'desk' ? <div className="tab-pane">
+      {activeTab === 'iv' ? <LazyBoundary key="iv" what="IV 历史" className="empty"><Suspense fallback={<div className="empty" role="status">正在加载 IV 历史…</div>}><IvPane refreshRef={paneRefresh} onExpired={onExpired} /></Suspense></LazyBoundary> : shellPending ? <div className="empty">等待服务模块状态…</div> : !deskEnabled && !ivEnabled ? <div className="tab-pane"><div className="empty">当前未启用 Bybit 期权或 IV 监控模块。</div></div> : activeTab === 'desk' ? <div className="tab-pane">
         <section className="panel kpi-panel" aria-label="策略指标"><div className="kpis">
           <article className="kpi"><span className="l">净权利金 <small>USD</small></span><strong>{money(activePreview?.netCreditUsd)}</strong><small>每组策略</small></article>
           <article className="kpi"><span className="l">最大亏损</span><strong>{activePreview?.unboundedLoss ? '无上限' : money(activePreview?.maxLossUsd)}</strong><small>{strategy === 'trend_m50' ? 'M50 只展示，按保证金上限拦截' : isManualCustom && customPreview?.hasNakedShort ? '含裸卖，按保证金上限拦截' : `风险上限 ${data ? money(data.settings.maxRiskUsd) : '--'}`}</small></article>
@@ -1269,7 +1278,7 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
           <div className="subhead log-title">成交与手续费<span>FILLS</span></div>
           {data?.executions.length ? <div className="executions">{data.executions.map(item => <div className="execution-row" key={item.execId}><strong>{item.symbol}</strong><span>{item.side} {item.execQty.toFixed(4)} · {money(item.execPrice)}{item.chainPrice !== null ? ` · 链基准 ${item.chainPrice.toFixed(4)}` : ''} · {utcTime(item.execTime)}</span><span className="exec-fee">-{item.execFee.toFixed(6)} {item.feeCurrency}</span></div>)}</div> : <div className="executions empty">暂无成交记录</div>}
         </section>
-      </div></div> : activeTab === 'performance' ? <div className="tab-pane"><LazyBoundary key="performance" what="期权收益统计" className="empty"><Suspense fallback={<div className="empty" role="status">正在加载收益统计…</div>}><PerformancePane onExpired={onExpired} choice={performanceChoice} onChoice={setPerformanceChoice} /></Suspense></LazyBoundary></div> : activeTab === 'rfq' ? <LazyBoundary key="rfq" what="组合询价" className="empty"><Suspense fallback={<div className="empty" role="status">正在加载组合询价…</div>}><RfqPane strategy={strategy} quantity={quantity} onExpired={onExpired} onChanged={() => void state.refresh()} /></Suspense></LazyBoundary> : activeTab === 'ai' ? <LazyBoundary key="ai" what="期权 AI 提案" className="empty"><Suspense fallback={<div className="empty" role="status">正在加载 AI 提案…</div>}><AiPane onExpired={onExpired} onOpenPlan={created => { if (planRef.current || sendingRef.current) return; setPlanError(null); setPlan(created); }} onChanged={() => void state.refresh()} /></Suspense></LazyBoundary> : <div className="tab-pane">
+      </div></div> : activeTab === 'performance' ? <div className="tab-pane"><LazyBoundary key="performance" what="期权收益统计" className="empty"><Suspense fallback={<div className="empty" role="status">正在加载收益统计…</div>}><PerformancePane refreshRef={paneRefresh} onExpired={onExpired} choice={performanceChoice} onChoice={setPerformanceChoice} /></Suspense></LazyBoundary></div> : activeTab === 'rfq' ? <LazyBoundary key="rfq" what="组合询价" className="empty"><Suspense fallback={<div className="empty" role="status">正在加载组合询价…</div>}><RfqPane refreshRef={paneRefresh} strategy={strategy} quantity={quantity} onExpired={onExpired} onChanged={() => void state.refresh()} /></Suspense></LazyBoundary> : activeTab === 'ai' ? <LazyBoundary key="ai" what="期权 AI 提案" className="empty"><Suspense fallback={<div className="empty" role="status">正在加载 AI 提案…</div>}><AiPane refreshRef={paneRefresh} refreshNotice={aiNotice.refresh} onExpired={onExpired} onOpenPlan={created => { if (planRef.current || sendingRef.current) return; setPlanError(null); setPlan(created); }} onChanged={() => void state.refresh()} /></Suspense></LazyBoundary> : <div className="tab-pane">
         <section className="panel orders-panel" aria-label="组合执行" data-state={state.error ? 'stale' : 'ready'}>
           <div className="panel-h"><h2>组合执行<span className="heading-detail">当前进度与净额</span></h2><span className="source-tag" id="ordersSyncState">{state.error ? '刷新失败' : state.receivedAt ? `已同步 ${utcTime(state.receivedAt).slice(6)}` : '等待同步'}</span></div>
           <div className="orders-toolbar"><span>执行中 {activeTasks.length} 组 · 最近结束 {history.length} 组</span><span>前台每 {busy ? 1 : 5} 秒</span></div>

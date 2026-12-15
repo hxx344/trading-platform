@@ -116,6 +116,8 @@ test('收益：成交历史不全或手动平仓无法归属时不算收益', ()
   let value = report({ a: group() }, records, { link: entry('a', 'Buy', '2', false, true) });
   assert.equal(value.groups[0]!.status, 'pending');
   assert.equal(value.groups[0]!.netPnl, null);
+  assert.equal(value.groups[0]!.remainingQty, 1);
+  assert.equal(value.holdings[0]!.openCount, 1);
   assert.deepEqual(value.series, []);
   records.splice(1, 0, fill('other', 'Buy', 1, 100, 1, 0, 'b'));
   records[records.length - 1] = { ...records.at(-1)!, openingGroup: null, closedSize: 1 };
@@ -142,6 +144,8 @@ test('收益：v0.14 之前退役、没有金额字段的证据显示待核对�
   const value = report({ a: group({ strategyStatus: 'closed', legs: { [SYMBOL]: { side: 'Sell', qty: '1' } }, closureEvidence: { [`${SYMBOL}|Sell`]: [old] } }) }, [fill('open', 'Sell', 1, 100, 1, 0)]);
   assert.equal(value.groups[0]!.status, 'pending');
   assert.ok(value.groups[0]!.issues.includes('交割或平仓收益待核对'));
+  assert.equal(value.groups[0]!.remainingQty, 0);
+  assert.deepEqual(value.holdings, []);
   assert.deepEqual(value.series, []);
 });
 
@@ -259,6 +263,60 @@ test('收益：持仓组合给出当前浮动盈亏与到期最高盈利、最�
   assert.equal(row.floatingPnl, 50);
   assert.equal(row.markToMarketPnl, 48);
   assert.deepEqual(value.holdings, [{ currency: 'USDT', openCount: 1, valuedCount: 1, markToMarketPnl: 48, expiryPnl: { max: 298, min: -4702 }, expiryBasis: 'combined' }]);
+});
+
+test('收益：有限风险价差加待核对裸卖看涨，按实有敞口计组数，两项汇总都不能只算价差', () => {
+  const groups = { a: group(), b: group(), close: group({ type: 'close', openingGroup: 'b' }) };
+  const spread = [fill('sp', 'Sell', 1, 500, 1, 0, 'a', null, PUT), fill('bp', 'Buy', 1, 200, 1, 0, 'a', null, LOW_PUT)];
+  const short = fill('sc', 'Sell', 1, 300, 1, 0, 'b');
+  const positions = [mark(PUT, 'Sell', '1', 400), mark(LOW_PUT, 'Buy', '1', 150), mark(SYMBOL, 'Sell', '1', 250)];
+  const pending = { currency: 'USDT', openCount: 2, valuedCount: 1, markToMarketPnl: null, expiryPnl: null, expiryBasis: null };
+
+  const closing = report(groups, [...spread, short], { close: entry('close', 'Buy', '0', true, false) }, { positions });
+  assert.deepEqual(byId(closing).a!.expiryPnl, { max: 298, min: -4702 });
+  assert.equal(byId(closing).a!.markToMarketPnl, 48);
+  assert.deepEqual(byId(closing).b!.issues, ['平仓成交仍待确认']);
+  assert.deepEqual(closing.holdings, [pending]);
+
+  const missingClose = report(groups, [...spread, short], { close: entry('close', 'Buy', '0.4', true, true) }, { positions });
+  assert.deepEqual(byId(missingClose).b!.issues, ['平仓成交历史尚未补齐']);
+  assert.equal(byId(missingClose).b!.remainingQty, 0.6);
+  assert.deepEqual(missingClose.holdings, [pending]);
+  const retired = report({ ...groups, b: group({ strategyStatus: 'closed' }) }, [...spread, short], { close: entry('close', 'Buy', '1', true, true) }, { positions });
+  assert.equal(byId(retired).b!.status, 'pending');
+  assert.equal(byId(retired).b!.remainingQty, 0);
+  assert.equal(retired.holdings[0]!.openCount, 1);
+
+  // The journal confirms 1 BTC even if the trade ledger has not yet received a single fill for this leg.
+  const opening = { b: entry('b', 'Sell', '1', false, true) };
+  for (const fills of [[], [{ ...short, execQty: 0.4 }]]) {
+    const missing = report(groups, [...spread, ...fills], opening, { positions });
+    const b = byId(missing).b!;
+    assert.ok(b.issues.includes('开仓成交历史尚未补齐'));
+    assert.equal(b.remainingQty, 1);
+    assert.deepEqual(missing.holdings, [pending]);
+  }
+  const reconciled = report(groups, [...spread, short], opening, { positions });
+  assert.deepEqual(reconciled.holdings, [{ ...pending, valuedCount: 2, markToMarketPnl: 97, expiryPnl: { max: 597, min: null }, expiryBasis: 'combined' }]);
+});
+
+test('收益：全待核对的币种单独汇总，排除仅有开仓计划及已全部平仓的待核对组合', () => {
+  const usdc = SYMBOL.replace('-USDT', '-USDC');
+  const groups = {
+    a: group(), b: group(), c: group(), d: group({ status: 'running', legs: { [SYMBOL]: { side: 'Buy', qty: '1' } } }),
+    close: group({ type: 'close', openingGroup: 'b' }),
+  };
+  const records = [
+    fill('a', 'Buy', 1, 100, 1, 0, 'a', null, usdc),
+    fill('b', 'Sell', 1, 300, 1, 0, 'b'), fill('bc', 'Buy', 1, 200, 1, 1, 'close', 'b'),
+  ];
+  const journal = { close: entry('close', 'Buy', '1', true, false), c: entry('c', 'Sell', '0.5', false, true) };
+  const value = report(groups, records, journal, { positions: [mark(usdc, 'Buy', '1', 120)] });
+  assert.deepEqual(value.groups.filter(row => row.status === 'pending' && row.remainingQty === 0).map(row => row.id).sort(), ['b', 'd']);
+  assert.deepEqual(value.holdings, [
+    { currency: 'USDC', openCount: 1, valuedCount: 1, markToMarketPnl: 19, expiryPnl: { max: null, min: -101 }, expiryBasis: 'combined' },
+    { currency: 'USDT', openCount: 1, valuedCount: 0, markToMarketPnl: null, expiryPnl: null, expiryBasis: null },
+  ]);
 });
 
 test('收益：同一到期日的多组合并推算到期盈亏，裸卖看涨亏损无上限、买入看涨盈利无上限', () => {

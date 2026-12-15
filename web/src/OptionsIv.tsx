@@ -1,6 +1,7 @@
 // Deribit IV monitor tab (#/options/iv) inside .options-desk (docs/options.md, docs/frontend.md).
 // Zero inline styles (CSP strict); charts reuse SvgPlot; alert edits stay protected across polls (L089).
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import type { PaneRefreshRef } from './options-types.ts';
 import { api, ApiError } from './api.ts';
 import { niceAxis } from './svg-plot-geometry.ts';
 import { SvgPlot, type PlotLayer } from './svg-plot.tsx';
@@ -287,13 +288,14 @@ function AlertsDrawer({ onExpired, onSaved }: { onExpired: () => void; onSaved: 
   </details>;
 }
 
-export function IvPane({ onExpired }: { onExpired: () => void }) {
+export function IvPane({ onExpired, refreshRef }: { onExpired: () => void; refreshRef: PaneRefreshRef }) {
   const [currency, setCurrency] = useState<IvCurrency>('BTC');
   const [window, setWindow] = useState<IvWindow>('90d');
   const [filter, setFilter] = useState<CandidateFilter>(DEFAULT_CANDIDATE_FILTER);
   const read = useLiveResource<IvMonitorView>(ivPath(currency, window), {
     intervalMs: IV_REFRESH_MS, timeoutMs: READ_TIMEOUT_MS, retain: optionsIvRetention, onExpired,
   });
+  useImperativeHandle(refreshRef, () => read.refresh, [read.refresh]);
   const data = read.data;
   const detail = data?.detail ?? null;
   const staleMs = data && Number.isFinite(data.staleSeconds) && data.staleSeconds > 0

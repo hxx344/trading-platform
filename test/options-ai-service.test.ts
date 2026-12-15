@@ -502,6 +502,29 @@ test('多组上下文构建按合约+方向匹配交易所持仓，不串用反�
   }
 });
 
+test('AI 实时判定和账户共用一次快照，导航只读跟踪组且保持与提案页相同的历史窗口', async () => {
+  const env = makeEnv(async () => ({ ok: true, output: validCrossExpiryOutput(), durationMs: 20 }));
+  try {
+    await env.market.refresh();
+    env.service.refresh();
+    await until(() => env.service.view().running === null);
+    const original = env.engine.aiStateView;
+    let reads = 0;
+    env.engine.stateView = () => assert.fail('AI 不应构建委托与任务历史');
+    env.engine.aiStateView = snapshot => { reads++; return original(snapshot); };
+    const view = env.service.view();
+    const proposal = view.latest!.proposal;
+    assert.equal(view.latest!.live?.executable, true);
+    assert.equal(reads, 1);
+    for (let i = 1; i <= 20; i++) {
+      env.aiStore.saveProposal({ ...proposal, id: String(i).padStart(16, 'a'), status: 'invalid', createdAt: proposal.createdAt + i });
+      assert.equal(env.service.notice().pending?.id ?? null, i < 20 ? proposal.id : null);
+    }
+    assert.equal(reads, 1, '提醒不读账户和执行历史');
+    assert.equal(env.service.view().latest?.proposal.status, 'invalid');
+  } finally { await env.dispose(); }
+});
+
 test('导航提示：只有与当前跟踪持仓不同的有效开仓、平仓提案才提示，持有、观望、已持有的结构与过期提案不提示', async () => {
   const NEAR_PUT = symbolOf(96_000, 'P', '15NOV26');
   const FAR_PUT = symbolOf(92_000, 'P', '22NOV26');
@@ -519,7 +542,7 @@ test('导航提示：只有与当前跟踪持仓不同的有效开仓、平仓�
 
     const opening = await analyse(validCrossExpiryOutput());
     assert.equal(opening.status, 'active');
-    assert.deepEqual(env.service.notice(), { pending: { id: opening.id, action: 'open', title: opening.output.title, strategyLabel: opening.output.strategyLabel, createdAt: opening.createdAt } });
+    assert.deepEqual(env.service.notice(), { pending: { id: opening.id, action: 'open', title: opening.output.title, strategyLabel: opening.output.strategyLabel, createdAt: opening.createdAt, expiresAt: opening.expiresAt, now: env.now() } });
 
     // The same legs on the same sides are now tracked: the proposal no longer differs from the holdings.
     const sizes = { [`${NEAR_CALL}|Sell`]: '0.1', [`${FAR_CALL}|Buy`]: '0.1' };

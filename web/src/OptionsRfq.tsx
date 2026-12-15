@@ -1,11 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { sha256 } from 'ethers/crypto';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import {
   money, quantityText, quoteFingerprint, quoteSecondsLeft, RFQ_PATH, rfqCreateBody, rfqCreateProblem, rfqExecuteBody, rfqOpen, rfqStrategyLabel, signedMoney, utcTime,
 } from './options-form.ts';
-import type { DeskStrategyMode, RfqAccepted, RfqQuote, RfqStatus, RfqView } from './options-types.ts';
+import type { DeskStrategyMode, PaneRefreshRef, RfqAccepted, RfqQuote, RfqStatus, RfqView } from './options-types.ts';
 import { tradeRequestWritePath } from '../../src/trade-request.ts';
 import { confirmedDomainTrade, hasPendingDomainTrade, scopedStopQuestion, submitDomainTrade } from './domain-trade-requests.ts';
 import { useLiveResource } from './use-live-resource.ts';
@@ -99,9 +99,10 @@ function ExecuteDialog({ selected, view, offset, changed, blocked, error, sendin
   </dialog>;
 }
 
-export function RfqPane({ strategy, quantity, onExpired, onChanged }: { strategy: DeskStrategyMode; quantity: string | null; onExpired: () => void; onChanged: () => void }) {
+export function RfqPane({ strategy, quantity, onExpired, onChanged, refreshRef }: { strategy: DeskStrategyMode; quantity: string | null; onExpired: () => void; onChanged: () => void; refreshRef: PaneRefreshRef }) {
   const openRef = useRef(false);
   const read = useLiveResource<RfqView>(RFQ_PATH, { intervalMs: openRef.current ? OPEN_MS : IDLE_MS, timeoutMs: READ_TIMEOUT_MS, onExpired });
+  useImperativeHandle(refreshRef, () => read.refresh, [read.refresh]);
   const view = read.data;
   const viewRef = useRef(view);
   viewRef.current = view;

@@ -114,7 +114,8 @@ export interface SeriesReport {
   sampleSeconds: number; sampledCount: number; unsampledCount: number;
 }
 /**
- * The combinations still held in one settlement currency. markToMarketPnl is null unless every one of them is valued.
+ * All combinations still held in one settlement currency, including those pending reconciliation.
+ * markToMarketPnl is null unless every one of them is valued.
  * expiryPnl is exact ('combined') when they all expire together; otherwise the combinations of each expiry are merged
  * and the extremes of the expiries added ('sum', an outer bound). It is null when any combination has none.
  */
@@ -146,10 +147,18 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
   const groupOfLink = (link: string): string | null => Object.hasOwn(journal, link) ? journal[link]!.taskId : null;
 
   const journalByGroup = new Map<string, JournalInput[]>(), pendingCloses = new Set<string>();
+  const closeQuantities = new Map<string, Map<string, bigint>>();
   for (const entry of Object.values(journal)) {
     journalByGroup.set(entry.taskId, [...journalByGroup.get(entry.taskId) ?? [], entry]);
     const group = meta(entry.taskId);
     if (group && !entry.terminal && group.openingGroup) pendingCloses.add(group.openingGroup);
+    if (entry.reduceOnly && group?.openingGroup) {
+      const key = legKey(entry.symbol, entry.side === 'Buy' ? 'Sell' : 'Buy');
+      const quantities = closeQuantities.get(group.openingGroup) ?? new Map<string, bigint>();
+      try { quantities.set(key, (quantities.get(key) ?? 0n) + exact(entry.filledQty)); }
+      catch { pendingCloses.add(group.openingGroup); }
+      closeQuantities.set(group.openingGroup, quantities);
+    }
   }
   const buckets = new Map<string, Bucket>();
   const bucket = (id: string, group: GroupInput | null): Bucket => ({
@@ -252,14 +261,13 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
   for (const [id, item] of buckets) {
     const group = item.meta, lots = item.lots;
     const evidence = group?.closureEvidence ?? {};
-    if (group && NOTHING_FILLED.has(group.status) && !lots.length && !Object.keys(evidence).length) continue;
     const actual = new Map<string, bigint>();
     for (const lot of lots) { const key = legKey(lot.execution.symbol, lot.execution.side); actual.set(key, (actual.get(key) ?? 0n) + lot.qty); }
-    let expected = new Map<string, bigint>();
+    const journalFills = new Map<string, bigint>();
     for (const entry of journalByGroup.get(id) ?? []) {
       if (entry.reduceOnly) continue;
       const key = legKey(entry.symbol, entry.side);
-      try { expected.set(key, (expected.get(key) ?? 0n) + exact(entry.filledQty)); } catch { item.issues.push('开仓成交仍待确认'); }
+      try { journalFills.set(key, (journalFills.get(key) ?? 0n) + exact(entry.filledQty)); } catch { item.issues.push('开仓成交仍待确认'); }
       if (!entry.terminal) item.issues.push('开仓成交仍待确认');
     }
     const fromLegs = (): Map<string, bigint> => {
@@ -269,7 +277,9 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
       }
       return legs;
     };
-    if (!expected.size && group) expected = fromLegs();
+    // Only a journal fill, never a planned leg, proves exposure when the trade ledger is incomplete.
+    if (group && NOTHING_FILLED.has(group.status) && !lots.length && !Object.keys(evidence).length && ![...journalFills.values()].some(qty => qty > EPS)) continue;
+    const expected = journalFills.size || !group ? journalFills : fromLegs();
     for (const [key, qty] of expected) if (abs((actual.get(key) ?? 0n) - qty) > EPS) item.issues.push('开仓成交历史尚未补齐');
     let closed = lots.length > 0 && lots.every(lot => lot.remaining <= EPS);
     let source: GroupReport['source'] = 'executions', deliveryFee = 0n;
@@ -371,6 +381,34 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
         if (!closed) item.issues.push('交割或平仓收益待核对');
       }
     }
+    // The engine retires a group after a completed close or verified exchange closure. Missing amounts
+    // on an already retired group must not bring it back into holdings. For active groups a missing leg
+    // can remain even when every lot currently in the trade ledger has already been matched.
+    const remaining = new Map<string, bigint>();
+    if (group?.strategyStatus !== 'closed') {
+      for (const lot of lots) {
+        const key = legKey(lot.execution.symbol, lot.execution.side);
+        if (!evidencedKeys.has(key)) remaining.set(key, (remaining.get(key) ?? 0n) + lot.remaining);
+      }
+      for (const [key, qty] of journalFills) {
+        const missing = qty - (actual.get(key) ?? 0n);
+        if (missing <= EPS || evidencedKeys.has(key)) continue;
+        remaining.set(key, (remaining.get(key) ?? 0n) + missing);
+        item.currencies.add(settlementCurrency(splitLeg(key)[0]));
+        closed = false;
+      }
+      // A terminal reduce-only order can lead its fills. Count the confirmed reduction once, without
+      // pretending to know its price or fee. Contradictory quantities cannot prove that a leg is flat.
+      for (const [key, qty] of closeQuantities.get(id) ?? []) {
+        if (evidencedKeys.has(key)) continue;
+        const opened = actual.get(key) ?? 0n, journalQty = journalFills.get(key) ?? 0n;
+        const left = remaining.get(key) ?? 0n;
+        const missing = qty - ((opened > journalQty ? opened : journalQty) - left);
+        if (missing <= EPS) continue;
+        item.issues.push('平仓成交历史尚未补齐');
+        if (missing <= left) remaining.set(key, left - missing);
+      }
+    }
     if (group?.strategyStatus === 'closed' && !closed) item.issues.push('已结束组合的成交或交割记录不完整');
     if (!lots.length && source === 'executions') item.issues.push('等待实际开仓成交记录');
     if (item.currencies.size !== 1) item.issues.push('结算币种待核对');
@@ -379,10 +417,8 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
     const activeLots = evidencedKeys.size ? lots.filter(lot => !evidencedKeys.has(legKey(lot.execution.symbol, lot.execution.side))) : lots;
     let floating: bigint | null = null;
     if (positions && !closed && activeLots.length && !issues.length) {
-      const residuals = new Map<string, bigint>();
-      for (const lot of activeLots) { const key = legKey(lot.execution.symbol, lot.execution.side); residuals.set(key, (residuals.get(key) ?? 0n) + lot.remaining); }
       let total = 0n, complete = true;
-      for (const [key, qty] of residuals) {
+      for (const [key, qty] of remaining) {
         if (qty <= EPS) continue;
         const [symbol, side] = splitLeg(key);
         const matches = (positionsByLeg.get(key) ?? []).filter(position => { try { return abs(exact(position.size) - qty) <= EPS; } catch { return false; } });
@@ -432,7 +468,8 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
       deliveryFee: amount(deliveryFee), netPnl: issues.length ? null : amount(item.realized), floatingPnl: floating === null ? null : amount(floating),
       markToMarketPnl: markToMarket === null ? null : amount(markToMarket),
       expiryPnl: payoff ? { max: payoff.range.max === null ? null : amount(payoff.range.max), min: payoff.range.min === null ? null : amount(payoff.range.min) } : null,
-      expiry, maxExpiry, eligible, closureKind, exclusionReason, remainingQty: closed ? 0 : amount(sum(activeLots.map(lot => lot.remaining))), source,
+      expiry, maxExpiry, eligible, closureKind, exclusionReason,
+      remainingQty: closed ? 0 : amount(sum([...remaining.values()].filter(qty => qty > EPS))), source,
       fills: [...lots.map(lot => lot.execution), ...item.closes], samples: [], sampleCount: 0,
     });
   }
@@ -482,8 +519,9 @@ export function buildPerformance({ groups, executions, journal, positions, sampl
     });
   }
   const holdings: HoldingReport[] = [];
-  for (const currency of [...new Set(rows.filter(row => row.status === 'open').map(row => row.currency))].sort()) {
-    const open = rows.filter(row => row.status === 'open' && row.currency === currency);
+  const outstanding = rows.filter(row => row.remainingQty > 0);
+  for (const currency of [...new Set(outstanding.map(row => row.currency))].sort()) {
+    const open = outstanding.filter(row => row.currency === currency);
     const valued = open.filter(row => marks.has(row.id));
     const held = open.flatMap(row => payoffs.get(row.id) ?? []);
     let range: { max: bigint | null; min: bigint | null } | null = null, basis: HoldingReport['expiryBasis'] = null;

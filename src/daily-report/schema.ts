@@ -503,7 +503,7 @@ export const DAILY_REPORT_JSON_SCHEMA: Record<string, unknown> = {
 };
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const isValidCalendarDate = (date: string): boolean => {
+export const isValidCalendarDate = (date: string): boolean => {
   if (!DATE_RE.test(date)) return false;
   const parsed = Date.parse(`${date}T00:00:00Z`);
   return Number.isFinite(parsed) && new Date(parsed).toISOString().slice(0, 10) === date;

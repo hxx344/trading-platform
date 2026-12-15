@@ -466,3 +466,115 @@ test('记忆存储：旧版记忆 JSON 向后兼容加载，超大载荷严格�
   const reloaded = store.loadMemory();
   assert.equal(reloaded.metricsSnapshot?.netWorth?.adjustedUsd, 125_000);
 });
+
+test('审查回归边界：Apyx unknown/premium 不误判折价、同轮重复待办唯一键去重与非法日期记忆容错', t => {
+  // 1) Apyx unknown & premium zones must NOT emit discount signals or break quiet-day hint
+  for (const [zone, disc] of [['unknown', null], ['premium', 0.35], ['normal', -0.1]] as const) {
+    const col = makeCollected('2026-12-08', {
+      strategies: {
+        apyx: { monitor: { ratios: { apxToCrDiscountPct: disc, zone } } },
+      },
+    });
+    const d = computeDailyDelta(col, emptyDailyReportMemory());
+    assert.deepEqual(d.opportunitySignals, [], `zone=${zone} should not trigger discount opportunity`);
+    assert.equal(d.isQuietDayHint, true, `zone=${zone} should remain quiet`);
+  }
+
+  // normal -> unknown transition does not emit bogus zone change
+  const prevNormalMem: DailyReportMemory = {
+    ...emptyDailyReportMemory(),
+    metricsSnapshot: {
+      reportDate: '2026-12-07',
+      apyx: { apxToCrDiscountPct: -0.1, zone: 'normal', cappedCr: 1, estimatedLiveCr: 1, execOpenPositions: 0, execTodayPnlUsd: 0, flashActivePositions: 0, flashProjectedLtvPct: null },
+    },
+  };
+  const unknownDay = makeCollected('2026-12-08', {
+    strategies: { apyx: { monitor: { ratios: { apxToCrDiscountPct: null, zone: 'unknown' } } } },
+  });
+  const dUnknown = computeDailyDelta(unknownDay, prevNormalMem);
+  assert.equal(dUnknown.metricChanges.some(m => m.label === 'Apyx 估值区间切换'), false);
+  assert.equal(dUnknown.isQuietDayHint, true);
+
+  // Genuine dip zones (stress / dip_watch / extreme_dip) trigger opportunity signal
+  const dipCol = makeCollected('2026-12-08', {
+    strategies: { apyx: { monitor: { ratios: { apxToCrDiscountPct: -0.85, zone: 'dip_watch' } } } },
+  });
+  const dDip = computeDailyDelta(dipCol, emptyDailyReportMemory());
+  assert.equal(dDip.opportunitySignals.length, 1);
+  assert.equal(dDip.isQuietDayHint, false);
+
+  // 2) Duplicate actionItems in the same report (matching an existing prevAction key) must produce unique keys
+  const dupCol = makeCollected('2026-12-09');
+  const prevActionMem: DailyReportMemory = {
+    ...emptyDailyReportMemory(),
+    trackedItems: [{
+      key: 'act:fee_check',
+      source: 'action',
+      title: '核查费率档位',
+      severity: 'medium',
+      firstSeenDate: '2026-12-08',
+      lastSeenDate: '2026-12-08',
+      daysOpen: 1,
+      remindCount: 1,
+    }],
+  };
+  const dupRec = makeRecord('2026-12-09', dupCol, {
+    overallStatus: 'attention',
+    actionItems: [
+      { priority: 'medium', title: '核查费率档位', detail: '第一次出现', issueKey: 'act:fee_check' },
+      { priority: 'high', title: '核查费率档位', detail: '同轮重复出现', issueKey: 'act:fee_check' },
+    ],
+  });
+  const afterDup = updateMemoryWithReport(prevActionMem, dupRec, dupCol, Date.UTC(2026, 11, 9, 4, 0, 0));
+  const actionKeys = afterDup.trackedItems.map(i => i.key);
+  assert.equal(new Set(actionKeys).size, actionKeys.length);
+  assert.equal(afterDup.trackedItems.filter(i => i.key === 'act:fee_check').length, 1);
+
+  // 3) Corrupt calendar dates in persisted dr_memory are filtered out and never cause RangeError on cooldown shift
+  const dir = mkdtempSync(join(tmpdir(), 'tp-dr-baddate-'));
+  const file = join(dir, DAILY_REPORT_DATABASE);
+  const store = openDailyReportStore(file);
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const rawDb = new DatabaseSync(file);
+  rawDb.prepare('INSERT INTO dr_memory (id, json, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at')
+    .run(JSON.stringify({
+      updatedAt: 1000,
+      lastReportDate: '2026-12-08',
+      lastOverallStatus: 'healthy',
+      lastHeadline: '脏日期测试',
+      openRisks: [],
+      openActions: [],
+      recentDays: [],
+      metricsSnapshot: { reportDate: 'not-a-date', system: { enabledSources: 1, degradedSources: 0, problemLogCount24h: 0, openDependencyIncidents: 0 } },
+      trackedItems: [
+        { key: 'act:bad1', source: 'action', title: '坏日期1', severity: 'low', firstSeenDate: '2026-02-30', lastSeenDate: '2026-12-08', daysOpen: 1, remindCount: 1 },
+        { key: 'act:bad2', source: 'action', title: '坏日期2', severity: 'low', firstSeenDate: '2026-12-07', lastSeenDate: 'invalid', daysOpen: 1, remindCount: 1 },
+        { key: 'act:ok_bad_cd', source: 'action', title: '合法主日但坏冷却日', severity: 'low', firstSeenDate: '2026-12-08', lastSeenDate: '2026-12-08', daysOpen: 1, remindCount: 1, cooldownUntilDate: '9999-99-99' },
+      ],
+    }), 1000);
+  rawDb.close();
+
+  const sanitized = store.loadMemory();
+  assert.equal(sanitized.metricsSnapshot, null);
+  assert.deepEqual(sanitized.trackedItems.map(i => i.key), ['act:ok_bad_cd']);
+  assert.equal(sanitized.trackedItems[0]!.cooldownUntilDate, undefined);
+
+  // Even if an un-sanitized bad lastSeenDate reaches updateMemoryWithReport directly, it must not throw RangeError
+  const directBadMem: DailyReportMemory = {
+    ...emptyDailyReportMemory(),
+    trackedItems: [{
+      key: 'act:direct_bad',
+      source: 'action',
+      title: '直接传入脏日期',
+      severity: 'low',
+      firstSeenDate: '2026-12-07',
+      lastSeenDate: 'bad-date',
+      daysOpen: 1,
+      remindCount: 1,
+    }],
+  };
+  assert.doesNotThrow(() => updateMemoryWithReport(directBadMem, makeRecord('2026-12-09', dupCol), dupCol, Date.UTC(2026, 11, 9, 4, 0, 0)));
+});

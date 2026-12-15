@@ -4,6 +4,7 @@
 import type { CollectedDailyContext } from './collector.ts';
 import {
   dateDiffDays,
+  isValidCalendarDate,
   shiftChinaDate,
   type DailyReportMemory,
   type DailyReportMemoryDay,
@@ -618,7 +619,11 @@ export function computeDailyDelta(collected: CollectedDailyContext, memory: Dail
     if (baseline.apyx && currentSnapshot.apyx) {
       addDelta('Apyx apxUSD/CR 折价', baseline.apyx.apxToCrDiscountPct, currentSnapshot.apyx.apxToCrDiscountPct, 0.25,
         (p, c, d) => `${p.toFixed(2)}% → ${c.toFixed(2)}% (${fmtSigned(d, 2)}%)`);
-      if (baseline.apyx.zone && currentSnapshot.apyx.zone && baseline.apyx.zone !== currentSnapshot.apyx.zone) {
+      if (
+        baseline.apyx.zone && currentSnapshot.apyx.zone
+        && baseline.apyx.zone !== 'unknown' && currentSnapshot.apyx.zone !== 'unknown'
+        && baseline.apyx.zone !== currentSnapshot.apyx.zone
+      ) {
         metricChanges.push({
           label: 'Apyx 估值区间切换',
           detail: `${baseline.apyx.zone} → ${currentSnapshot.apyx.zone}`,
@@ -677,7 +682,8 @@ export function computeDailyDelta(collected: CollectedDailyContext, memory: Dail
   if (currentSnapshot.apyx) {
     const disc = currentSnapshot.apyx.apxToCrDiscountPct;
     const zone = currentSnapshot.apyx.zone;
-    if ((disc !== null && disc <= -0.5) || (zone && zone !== 'normal')) {
+    const isDipZone = zone === 'stress' || zone === 'dip_watch' || zone === 'extreme_dip';
+    if ((disc !== null && disc <= -0.5) || isDipZone) {
       opportunitySignals.push(`Apyx apxUSD/CR 折价 ${disc !== null ? `${disc.toFixed(2)}%` : '未知'}（区间 ${zone ?? '未知'}）`);
     }
   }
@@ -934,10 +940,11 @@ export function updateMemoryWithReport(
     const normKey = normalizeActionKey(action.title, rawKey);
     if (systemKeySet.has(normKey)) continue;
 
-    const existing = prevActions.find(item => item.key === normKey)
+    const existing = prevActions.find(item => !matchedPrevActionKeys.has(item.key) && item.key === normKey)
       ?? prevActions.find(item => !matchedPrevActionKeys.has(item.key) && jaccardBigrams(item.title, action.title) >= 0.65);
 
     if (existing) {
+      if (nextTracked.some(item => item.key === existing.key)) continue;
       matchedPrevActionKeys.add(existing.key);
       const daysOpen = Math.max(1, dateDiffDays(existing.firstSeenDate, reportDate) + 1);
       const remindCount = existing.lastSeenDate === reportDate ? existing.remindCount : existing.remindCount + 1;
@@ -969,7 +976,11 @@ export function updateMemoryWithReport(
   // 3) Keep unmentioned action items in a 3-day cooldown window from lastSeenDate to prevent alternating-day nagging.
   for (const prevAct of prevActions) {
     if (matchedPrevActionKeys.has(prevAct.key)) continue;
-    const cooldownUntilDate = prevAct.cooldownUntilDate ?? shiftChinaDate(prevAct.lastSeenDate, ACTION_COOLDOWN_DAYS);
+    if (nextTracked.some(item => item.key === prevAct.key)) continue;
+    const anchorDate = isValidCalendarDate(prevAct.lastSeenDate) ? prevAct.lastSeenDate : reportDate;
+    const cooldownUntilDate = prevAct.cooldownUntilDate && isValidCalendarDate(prevAct.cooldownUntilDate)
+      ? prevAct.cooldownUntilDate
+      : shiftChinaDate(anchorDate, ACTION_COOLDOWN_DAYS);
     if (reportDate > cooldownUntilDate) continue;
     nextTracked.push({
       ...prevAct,

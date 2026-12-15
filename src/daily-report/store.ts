@@ -6,6 +6,7 @@ import {
   DEFAULT_DAILY_REPORT_SETTINGS,
   emptyDailyReportMemory,
   emptyScheduleState,
+  isValidCalendarDate,
   okDailyReportAuth,
   type DailyReportAuthStatus,
   type DailyReportMemory,
@@ -58,8 +59,8 @@ const SNAPSHOT_ALLOWED_KEYS = [
 function sanitizeSnapshot(raw: unknown): DailyReportMetricsSnapshot | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
-  if (typeof obj.reportDate !== 'string' || !obj.reportDate) return null;
-  const clean: Record<string, unknown> = { reportDate: obj.reportDate.slice(0, 10) };
+  if (typeof obj.reportDate !== 'string' || !isValidCalendarDate(obj.reportDate)) return null;
+  const clean: Record<string, unknown> = { reportDate: obj.reportDate };
   for (const key of SNAPSHOT_ALLOWED_KEYS) {
     const val = obj[key];
     if (val && typeof val === 'object' && !Array.isArray(val)) {
@@ -78,19 +79,23 @@ function sanitizeTrackedItems(raw: unknown): DailyReportTrackedItem[] {
     if (typeof obj.key !== 'string' || !obj.key || typeof obj.title !== 'string' || !obj.title) continue;
     if (obj.source !== 'system' && obj.source !== 'action') continue;
     if (obj.severity !== 'high' && obj.severity !== 'medium' && obj.severity !== 'low') continue;
-    if (typeof obj.firstSeenDate !== 'string' || typeof obj.lastSeenDate !== 'string') continue;
+    if (typeof obj.firstSeenDate !== 'string' || !isValidCalendarDate(obj.firstSeenDate)) continue;
+    if (typeof obj.lastSeenDate !== 'string' || !isValidCalendarDate(obj.lastSeenDate)) continue;
+    const cooldown = typeof obj.cooldownUntilDate === 'string' && isValidCalendarDate(obj.cooldownUntilDate)
+      ? obj.cooldownUntilDate
+      : undefined;
     out.push({
       key: obj.key.slice(0, 48),
       source: obj.source,
       title: obj.title.slice(0, 80),
       severity: obj.severity,
-      firstSeenDate: obj.firstSeenDate.slice(0, 10),
-      lastSeenDate: obj.lastSeenDate.slice(0, 10),
+      firstSeenDate: obj.firstSeenDate,
+      lastSeenDate: obj.lastSeenDate,
       daysOpen: typeof obj.daysOpen === 'number' && Number.isFinite(obj.daysOpen) && obj.daysOpen >= 1 ? Math.floor(obj.daysOpen) : 1,
       remindCount: typeof obj.remindCount === 'number' && Number.isFinite(obj.remindCount) && obj.remindCount >= 1 ? Math.floor(obj.remindCount) : 1,
       ...(typeof obj.lastMetric === 'string' && obj.lastMetric ? { lastMetric: obj.lastMetric.slice(0, 48) } : {}),
       ...(typeof obj.lastMagnitude === 'number' && Number.isFinite(obj.lastMagnitude) ? { lastMagnitude: obj.lastMagnitude } : {}),
-      ...(typeof obj.cooldownUntilDate === 'string' && obj.cooldownUntilDate ? { cooldownUntilDate: obj.cooldownUntilDate.slice(0, 10) } : {}),
+      ...(cooldown ? { cooldownUntilDate: cooldown } : {}),
     });
   }
   return out;

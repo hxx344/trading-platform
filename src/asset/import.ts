@@ -136,7 +136,7 @@ export function prepareLedger(rows: unknown, { file, owner, now = Date.now }: { 
     return { date: row.date, data: row.data };
   });
   const settings = rows.settings.map(row => ({ key: row.key, value: cleanSetting(row.key, row.value) }));
-  const info: ImportInfo = { importedAt: new Date(now()).toISOString(), importId: randomUUID(), file, owner, assets: assets.length, snapshots: snapshots.length, settings: settings.map(row => row.key) };
+  const info: ImportInfo = { importedAt: new Date(now()).toISOString(), file, owner, assets: assets.length, snapshots: snapshots.length, settings: settings.map(row => row.key) };
   return { assets, snapshots, settings, info };
 }
 
@@ -144,6 +144,8 @@ export function prepareLedger(rows: unknown, { file, owner, now = Date.now }: { 
 export interface SealedConnection { exchange: string; encrypted: string }
 /** Replaces the ledger tables and the connections of <dataDir>/asset.sqlite in one transaction, with the import record; the fills cached for the old connections (A-5) go with them. */
 export function writeLedger(dataDir: string, ledger: PreparedLedger, connections: readonly SealedConnection[] = [], at = Date.parse(ledger.info.importedAt)): ImportInfo {
+  // Replacing from the same prepared data twice still creates two different ledgers.
+  const info = { ...ledger.info, importId: randomUUID() };
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const database = openAssetDb(resolve(dataDir, ASSET_DB_FILE));
   try {
@@ -153,10 +155,10 @@ export function writeLedger(dataDir: string, ledger: PreparedLedger, connections
       for (const row of ledger.assets) database.prepare('INSERT INTO assets (id, data) VALUES (?, ?)').bind(row.id, row.data).run();
       for (const row of ledger.snapshots) database.prepare('INSERT INTO snapshots (date, data) VALUES (?, ?)').bind(row.date, row.data).run();
       for (const row of ledger.settings) database.prepare('INSERT INTO settings (key, value) VALUES (?, ?)').bind(row.key, row.value).run();
-      database.prepare("INSERT INTO settings (key, value) VALUES ('import-info', ?)").bind(JSON.stringify(ledger.info)).run();
+      database.prepare("INSERT INTO settings (key, value) VALUES ('import-info', ?)").bind(JSON.stringify(info)).run();
     });
   } finally { database.close(); }
-  return ledger.info;
+  return info;
 }
 
 export function importLedger({ from, owner, dataDir, now = Date.now }: ImportOptions): ImportSummary {

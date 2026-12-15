@@ -35,7 +35,7 @@ import {
 export type WorkerEngine = Pick<WickEngine,
   | 'initialize' | 'runLoop' | 'beginStop' | 'drain' | 'stateView' | 'busy' | 'busySymbols' | 'isHalted'
   | 'deactivationBlockers' | 'tryBeginDeactivate' | 'universeView' | 'historyView' | 'telemetryView'
-  | 'recordingSummaryView' | 'recordingSessionsView' | 'recordingExportView' | 'positionOrdersView'
+  | 'positionOrdersView'
   | 'saveConfig' | 'start' | 'pause' | 'stop' | 'emergencyCancel' | 'forceUnwindPosition' | 'dismissPosition'
   | 'adoptForcedClaims'>;
 
@@ -71,9 +71,6 @@ function dispatch(engine: WorkerEngine, op: WickWorkerOp, args: unknown[]): unkn
     case 'universe': return engine.universeView();
     case 'history': return engine.historyView(a[0]!);
     case 'telemetry': return engine.telemetryView(a[0]!, a[1]);
-    case 'recordingSummary': return engine.recordingSummaryView(a[0]!);
-    case 'recordingSessions': return engine.recordingSessionsView(a[0]!);
-    case 'recordingExport': return engine.recordingExportView(a[0]!);
     case 'positionOrders': return engine.positionOrdersView(a[0]!, a[1]!);
     case 'saveConfig': return engine.saveConfig(a[0]!, a[1]!);
     case 'start': return engine.start(a[0]!, a[1]!);

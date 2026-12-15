@@ -4480,7 +4480,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const hit = historyCache.get(id, from, time);
     if (hit) return Promise.resolve(hit);
     if (!looping || store.file === ':memory:') return Promise.resolve(historyOf(pair, hours, time, bucket, entryBps));
-    return historyCache.runInflight(id, () => {
+    return historyCache.runInflight(id, pair.key, from, time, () => {
       const startAllEpoch = historyEpochAll;
       const startPairEpoch = historyEpochByPair.get(pair.key) ?? 0;
       const startRevision = settings.revision;
@@ -4490,9 +4490,12 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         minSamples: settings.global.minSamples, gapMs, livePair, bucket, entryBps, gapBeforeMs,
         ...(l2Baseline && { l2Baseline: true }),
       };
-      return historyGate(() => {
-        if (!running || !looping) return Promise.reject(new Error('历史走势加载未完成'));
-        return runManagedWorker<HistoryWorkerResult>(
+      return historyGate(async () => {
+        if (!running || !looping) throw new Error('历史走势加载未完成');
+        // 等待工作线程名额期间，其他窗口可能已算出覆盖本次请求的有效边界。
+        const cached = historyCache.get(id, from, time);
+        if (cached) return cached;
+        const result = await runManagedWorker<HistoryWorkerResult>(
           new Worker(new URL('./history-worker.ts', import.meta.url), isolatedWorkerOptions(job)),
           {
             timeoutMs: HISTORY_WORKER_TIMEOUT_MS,
@@ -4502,7 +4505,6 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
             onIncomplete: () => new Error('历史走势加载未完成'),
           },
         );
-      }).then(result => {
         const value: History = { points: result.points, samples: result.samples, stats: result.stats };
         const fresh = startAllEpoch === historyEpochAll
           && startPairEpoch === (historyEpochByPair.get(pair.key) ?? 0)
@@ -4523,7 +4525,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     return { pair, hours, pointsLimit };
   }
 
-  type ArbHistoryCached = Pick<ArbHistoryView, 'points' | 'summary' | 'sampleCount' | 'evalStepMs' | 'telemetryTrades24h'>;
+  type ArbHistoryCached = Pick<ArbHistoryView, 'points' | 'summary' | 'sampleCount' | 'evalStepMs'>;
   const arbHistoryCache = new HistoryWindowCache<ArbHistoryCached>(16, VAR_POLL_MS);
   function invalidateArbPair(key: string): void {
     arbSnapshots.delete(key);
@@ -4641,13 +4643,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       closedPositions: closed,
     });
     const next = store.samplesAfter(pair.key, time, 1)[0];
-    const telemetryTrades24h = summarizeArbTelemetry(closed, pair.key, time - 86_400_000, time).trades;
     const value: ArbHistoryCached = {
       points: replayed.points,
       summary: replayed.summary,
       sampleCount: replayed.sampleCount,
       evalStepMs: replayed.evalStepMs,
-      telemetryTrades24h,
     };
     return arbHistoryCache.set(id, pair.key, from, span, loadWindowMs, time, {
       firstSampleAt: replayed.firstSampleAt,
@@ -4673,7 +4673,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (!looping || store.file === ':memory:') {
       return arbHistorySync(pair, hours, pointsLimit, time, closedPositions, fees, liveLimitsSlippageBps, livePerTradeUsd, refEntryBps);
     }
-    return arbHistoryCache.runInflight(id, () => {
+    return arbHistoryCache.runInflight(id, pair.key, from, time, () => {
       const startAllEpoch = historyEpochAll;
       const startPairEpoch = historyEpochByPair.get(pair.key) ?? 0;
       const startConfigRev = arbConfigRev;
@@ -4701,10 +4701,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         refEntryBps,
         closedPositions: closed,
       };
-      const telemetryTrades24h = summarizeArbTelemetry(closed, pair.key, time - 86_400_000, time).trades;
-      return historyGate(() => {
-        if (!running || !looping) return Promise.reject(new Error('自适应参数演化加载未完成'));
-        return runManagedWorker<ArbHistoryWorkerResult>(
+      return historyGate(async () => {
+        if (!running || !looping) throw new Error('自适应参数演化加载未完成');
+        const cached = arbHistoryCache.get(id, from, time);
+        if (cached) return cached;
+        const result = await runManagedWorker<ArbHistoryWorkerResult>(
           new Worker(new URL('./arb-history-worker.ts', import.meta.url), isolatedWorkerOptions(job)),
           {
             timeoutMs: HISTORY_WORKER_TIMEOUT_MS,
@@ -4714,13 +4715,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
             onIncomplete: () => new Error('自适应参数演化加载未完成'),
           },
         );
-      }).then(result => {
         const value: ArbHistoryCached = {
           points: result.points,
           summary: result.summary,
           sampleCount: result.sampleCount,
           evalStepMs: result.evalStepMs,
-          telemetryTrades24h,
         };
         const fresh = startAllEpoch === historyEpochAll
           && startPairEpoch === (historyEpochByPair.get(pair.key) ?? 0)
@@ -4740,7 +4739,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const liveLimitsSlippageBps = limits?.slippageBps ?? settings.global.slippageBps;
     const livePerTradeUsd = limits?.perTradeUsd ?? arbConfig.clipUsd;
     const refEntryBps = storedOf(pair.key).entryBps;
-    const arbClosed = closedCacheSnapshot().arbClosed;
+    // 24 小时成交窗口与样本边界各自推进。即使复用历史点，也用本次读取时刻的平仓快照统计。
+    const arbClosed = (closedCacheSnapshot().arbByPair.get(pair.key) ?? []).filter(pos => (pos.closedAt ?? pos.updatedAt) <= time);
+    const telemetryTrades24h = viewArbTelemetry(pair.key, time, arbClosed).trades;
     // await worker 前先同步固定此刻完整快照与配置边界，避免 await 返回后用过期 pair/arbClosed 覆写 live arbSnapshots（P1 修复）。
     const current = arbSnapshotFor(pair, time);
     const configBounds: ArbConfigBounds = {
@@ -4778,7 +4779,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       openMode,
       windowHours,
       sampleCount: data.sampleCount,
-      telemetryTrades24h: data.telemetryTrades24h,
+      telemetryTrades24h,
       note: '按当时已到达样本与已平仓自适应成交因果重放；1k 盘口冲击取自历史样本，合约费率与 growthMode 状态按当前目录口径评估。',
       current,
       configBounds,

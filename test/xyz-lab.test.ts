@@ -432,6 +432,8 @@ test('XYZ–IO r23 /v1/metrics 与 /v1/shadow 严格白名单校验与零 0x 拦
   const sh = exampleShadow();
   assert.deepEqual(shadowView(sh, now), sh);
   assert.deepEqual(shadowView({ ...sh, contextAt: null, minsToSettle: 0, symbols: [sh.symbols[0]!] }, now).symbols.length, 1);
+  const mixed = [sh.symbols[0], { ...sh.symbols[1], sourceAt: now - 45_001 }, { ...sh.symbols[2], sourceAt: null }];
+  assert.deepEqual(shadowView({ ...sh, symbols: mixed }, now).symbols, mixed, '逐标的保留过期或未知源时间');
   for (const invalid of [
     null, [], { ...sh, schema: 2 }, { ...sh, policy: 'percentile-v1' }, { ...sh, algoVersion: 'carry-v2' },
     { ...sh, at: now + 1 }, { ...sh, startedAt: now + 1 }, { ...sh, contextAt: now + 1 },
@@ -452,6 +454,7 @@ test('XYZ–IO r23 /v1/metrics 与 /v1/shadow 严格白名单校验与零 0x 拦
     { ...sh, symbols: [{ ...sh.symbols[0]!, book: 'trades' }] },
     { ...sh, symbols: [{ ...sh.symbols[0]!, layers: 101 }] },
     { ...sh, symbols: [{ ...sh.symbols[0]!, sourceAt: now + 1 }] },
+    { ...sh, symbols: [{ ...sh.symbols[0]!, sourceAt: 'unknown' }] },
     { ...sh, symbols: [{ ...sh.symbols[0]!, extra: 1 }] },
   ]) {
     assert.throws(() => shadowView(invalid, now), JSON.stringify(invalid));
@@ -722,6 +725,71 @@ test('XYZ–IO 已核实的历史轮次与单次测时状态各有独立的核�
   assert.equal(snapshotView({ ...v1,research:after }, at+1,hidden,hidden.research,trial).snapshot?.research,null);
 });
 
+test('XYZ–IO 研究校验按安全字段与原因分别节流，日志写入失败也只撤下无效扩展（#209）', async () => {
+  let clock = now, extension = research;
+  const logs: string[] = [];
+  const read = createXyzLabReader({
+    now: () => clock,
+    log: line => { logs.push(line); throw Error('日志不可写'); },
+    readJson: async (_port, path) => {
+      if (path === '/v1/progress') return { ...v1, research: extension };
+      if (path === '/v1/ladder') return exampleLadder(clock);
+      throw Object.assign(Error('响应无效'), { statusCode: 404 });
+    },
+  });
+  assert.deepEqual((await read()).snapshot?.research, research);
+  const invalid = async (fields: Partial<LabResearch>) => {
+    extension = { ...research, ...fields };
+    const view = await read();
+    assert.equal(view.snapshot?.research, null);
+    assert.deepEqual(view.snapshot?.stream, v1.stream);
+    assert.equal(view.ladder?.state, 'ok');
+  };
+  const [last, prior] = research.rows;
+  await invalid({ completed: 999 });
+  await invalid({ completed: 999 });
+  await invalid({ rows: [last, { ...prior, version: 6 }] });
+  clock++;
+  await invalid({ at: clock, rows: [last, { ...prior, samples: prior.samples + 1 }] });
+  await invalid({ at: clock + 10_000 });
+  clock++;
+  await invalid({ at: clock + 10_000 });
+  const trial = { ...research.trial!, at: clock + 10_000 };
+  await invalid({ at: clock, trial });
+  clock++;
+  await invalid({ at: clock, trial });
+  assert.equal(logs.length, 5);
+  assert.match(logs[0], /research\.completed: 有效轮次/);
+  assert.match(logs[1], /research\.rows: 未知的采集版本/);
+  assert.match(logs[2], /research\.rows: 研究窗口与已核实的记录冲突/);
+  assert.match(logs[3], /research\.at: 回传时间/);
+  assert.match(logs[4], /research\.trial\.at: 测时记录时间/);
+  clock = now + 300_000;
+  await invalid({ completed: 999 });
+  assert.equal(logs[5], logs[0]);
+});
+
+test('XYZ–IO 日志最多保留 64 个原因，重新记录的键移到末尾（#209）', async () => {
+  let clock = now, limit = 1;
+  const logs: string[] = [];
+  const read = createXyzLabReader({
+    now: () => clock, log: line => logs.push(line),
+    readJson: async (_port, path) => {
+      if (path === '/v1/progress') return { ...v1, research: { ...research, completed: 999, limit } };
+      throw Object.assign(Error('offline'), { code: 'ECONNREFUSED' });
+    },
+  });
+  await read();
+  clock += 10_000;
+  for (limit = 2; limit <= 64; limit++) await read();
+  assert.equal(logs.length, 64);
+  clock = now + 300_000;
+  for (limit of [1, 65, 1, 2]) await read();
+  assert.equal(logs.length, 67);
+  assert.equal(logs[64], logs[0]);
+  assert.equal(logs[66], logs[1]);
+});
+
 test('XYZ–IO 校验失败输出节流脱敏路径日志，绝不泄漏原始值或凭据，且离线静默', async () => {
   const s = example(now), ladderSnap = {
     schema: 1, at: now - 500, symbol: 'DRAM', state: 'holding', reason: 'ready', checkedAt: now - 1000,
@@ -762,7 +830,7 @@ test('XYZ–IO 校验失败输出节流脱敏路径日志，绝不泄漏原始�
   assert.equal(v.shadow, null);
   assert.equal(logs.length, 2);
   assert.ok(logs.some(line => line.includes('/v1/ladder') && line.includes('rolling.prepMs.p50:')));
-  assert.ok(logs.some(line => line.includes('/v1/progress.research') && line.includes('research')));
+  assert.ok(logs.some(line => line.includes('/v1/progress.research') && line.includes('research.completed: 有效轮次')));
 
   // 同类错误 5 分钟内节流不刷屏；跨过 5 分钟后再次记录
   await read();
@@ -818,4 +886,22 @@ test('XYZ–IO 校验失败输出节流脱敏路径日志，绝不泄漏原始�
   assert.equal(tolerated.ladder?.state, 'error');
   assert.match(logs.at(-1)!, /JSON 解析失败/);
   assert.doesNotMatch(logs.at(-1)!, /secretToken/);
+
+  logs.length = 0;
+  const secret = 'Bearer fake_private_token\n\u001b[2Jvr-token=fake_cookie ' + 'z'.repeat(500);
+  const rejected = await createXyzLabReader({
+    now: () => clock, log: line => logs.push(line),
+    readJson: async (_port, path) => {
+      if (path === '/v1/progress') return { ...example(clock), research: { ...research, focus: secret } };
+      if (path === '/v1/ladder') return exampleLadder(clock);
+      if (path === '/v1/metrics') throw new Error(secret);
+      throw secret;
+    },
+  })();
+  assert.deepEqual([rejected.state, rejected.ladder?.state, rejected.snapshot?.research], ['ok', 'ok', null]);
+  assert.equal(logs.length, 3);
+  for (const line of logs) {
+    assert.doesNotMatch(line, /fake_private_token|fake_cookie|\p{Cc}|zzz/u);
+    assert.ok(line.length < 180);
+  }
 });

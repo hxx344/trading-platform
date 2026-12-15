@@ -23,13 +23,8 @@ import {
   type QuoteSlotSummary,
 } from './quoter.ts';
 import { WickShadowRecorder, type WickRecordingSinkFactory, type WickRecordingStateMeta } from './recorder.ts';
-import {
-  queryWickRecordingExport,
-  queryWickRecordingSessions,
-  queryWickRecordingSummary,
-  recordingDbPath,
-  type WickRecordingExportQuery,
-} from './recording-store.ts';
+import { WickRecordingReader } from './recording-reader.ts';
+import { recordingDbPath } from './recording-store.ts';
 import { UniverseScanner, type L205ExclusionResult, type ScannerVenueApi } from './scanner.ts';
 import { inspectLegacyAsterWickDb, maskAccountId, readLastAccount, writeLastAccount, type UnsettledDbReport } from './setup.ts';
 import { openWickStore, wickCommandDigest, type WickStore, type WickTelemetrySummary } from './store.ts';
@@ -54,10 +49,7 @@ import {
   type WickOrderRecord,
   type WickPersistedStatus,
   type WickPositionRecord,
-  type WickRecordingExportResult,
-  type WickRecordingSessionRow,
   type WickRecordingStatus,
-  type WickRecordingSummary,
   type WickRecoveryNotice,
   type WickRuntimeStateRecord,
   type WickSymbolBudgetState,
@@ -370,6 +362,7 @@ export class WickEngine {
   readonly hedger: WickHedger;
   readonly unwinder: WickUnwinder;
   readonly recorder: WickShadowRecorder;
+  readonly recordingReader: WickRecordingReader;
 
   private readonly observeOnly: boolean;
   private readonly gateAccountName: string | null;
@@ -511,6 +504,7 @@ export class WickEngine {
     this.config = cfgRow.config;
     this.configRevision = cfgRow.revision;
 
+    this.recordingReader = new WickRecordingReader(recordingDbPath(this.dataDir), this.now);
     this.recorder = new WickShadowRecorder({
       dbFile: recordingDbPath(this.dataDir),
       sinkFactory: deps.recordingSinkFactory,
@@ -2127,6 +2121,7 @@ export class WickEngine {
   }
 
   beginStop(): void {
+    this.recordingReader.close();
     if (this.stopping) return;
     this.stopping = true;
     this.lifecycleGeneration++;
@@ -2136,6 +2131,7 @@ export class WickEngine {
   }
 
   drain(): Promise<void> {
+    this.recordingReader.close();
     if (this.drainPromise) return this.drainPromise;
     this.drainPromise = (async () => {
       this.stopping = true;
@@ -2734,18 +2730,6 @@ export class WickEngine {
       return { hours, ...emptyMetrics, byVenue: { gate: { ...emptyMetrics }, bitget: { ...emptyMetrics } }, equityCurve: [], recentSamples: [] };
     }
     return this.store.telemetrySummary(hours, this.now(), mode);
-  }
-
-  recordingSummaryView(hours = 24): WickRecordingSummary {
-    return queryWickRecordingSummary(recordingDbPath(this.dataDir), hours, this.now());
-  }
-
-  recordingSessionsView(limit = 30): WickRecordingSessionRow[] {
-    return queryWickRecordingSessions(recordingDbPath(this.dataDir), limit);
-  }
-
-  recordingExportView(query: WickRecordingExportQuery): WickRecordingExportResult {
-    return queryWickRecordingExport(recordingDbPath(this.dataDir), query);
   }
 
   positionOrdersView(

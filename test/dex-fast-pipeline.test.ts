@@ -18,11 +18,13 @@ import {
 } from '../src/varlighter/live.ts';
 import { createLiveKeysStore } from '../src/varlighter/livekeys.ts';
 import { createVarLighterEngine, SETTINGS_KEY, VarLighterError } from '../src/varlighter/engine.ts';
+import { HistoryWindowCache } from '../src/varlighter/query-worker.ts';
 import { pairKey, type LegInfo, type PairInfo, type Sample, type VenueId } from '../src/varlighter/model.ts';
 import type { OrderOutcome, VenueOrder } from '../src/varlighter/orders.ts';
 import { openVarLighterStore, prepareSampleAfterAt } from '../src/varlighter/store.ts';
 import { checkpointFile } from '../src/varlighter/checkpoint-worker.ts';
 import { DEFAULT_GLOBAL, DEFAULT_SYMBOL, ParamsError } from '../src/varlighter/strategy.ts';
+import { parsePairHistory } from '../web/src/varlighter/overview-series.ts';
 
 const T0 = Date.parse('2026-11-28T10:00:00Z');
 const ENTROPY_KEY = '0x' + '22'.repeat(32);
@@ -301,7 +303,36 @@ test('主循环检查点失败下周期再试，在途去重，停服等它退�
   assert.equal(done, true);
 });
 
-test('history-worker.ts：真实临时库下 loop 运行期间 symbolAsync 走只读工作线程并与同步结果一致（含并发去重）', async t => {
+test('HistoryWindowCache：失效后同一时刻也须另读，旧任务保留容量占用且退出不影响新任务（#213）', async () => {
+  const cache = new HistoryWindowCache<string>(2, 60_000);
+  const read = (time: number, factory: () => Promise<string>) => cache.runInflight('pair:1h', 'pair', time - 3_600_000, time, factory);
+  const unexpected = async () => assert.fail('同一窗口应复用在途查询');
+  for (const invalidate of [() => cache.deleteByKeys(new Set(['pair'])), () => cache.deleteByKey('pair'), () => cache.clear()]) {
+    let finishOld!: (value: string) => void, finishNew!: (value: string) => void;
+    const old = read(T0, () => new Promise(resolve => { finishOld = resolve; }));
+    cache.deleteByKey('other');
+    assert.strictEqual(read(T0, unexpected), old);
+    invalidate();
+    const fresh = read(T0, () => new Promise(resolve => { finishNew = resolve; }));
+    assert.notStrictEqual(fresh, old);
+    assert.strictEqual(read(T0, unexpected), fresh);
+    await assert.rejects(read(T0 + 25, unexpected), (err: unknown) => err instanceof VarLighterError && err.status === 503 && err.code === 'history_busy');
+    finishOld('old');
+    assert.equal(await old, 'old');
+    assert.strictEqual(read(T0, unexpected), fresh);
+    await assert.rejects(read(T0 + 25, async () => { throw new Error('worker failed'); }), /worker failed/);
+    assert.equal(await read(T0 + 25, async () => 'retry'), 'retry');
+    finishNew('fresh');
+    assert.equal(await fresh, 'fresh');
+  }
+  const span = 3_600_000;
+  const bounds = { firstSampleAt: null, firstInRangeAt: null, nextAt: null };
+  cache.set('pair:1h', 'pair', T0 + 25 - span, span, span, T0 + 25, bounds, 'newer');
+  cache.set('pair:1h', 'pair', T0 - span, span, span, T0, { ...bounds, nextAt: T0 + 25 }, 'late');
+  assert.equal(cache.get('pair:1h', T0 + 25 - span, T0 + 25), 'newer', '旧结果迟到不能覆盖已完成的新窗口');
+});
+
+test('history-worker.ts：并发历史各守时间窗口，样本、统计与独立读取一致并能通过总览解析（#213）', async t => {
   const dir = makeTempDir('tp-hist-worker-', t);
   const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
 
@@ -316,47 +347,98 @@ test('history-worker.ts：真实临时库下 loop 运行期间 symbolAsync 走�
     auto: [],
   }, T0);
   const samples = Array.from({ length: 15 }, (_, i) => makeSample(key, T0 - (15 - i) * 60_000, 100 + (i % 3) * 0.2, 100));
-  store.addSamples(samples);
+  store.addSamples([
+    makeSample(key, T0 - 3_600_000, 98, 100),
+    ...samples,
+    makeSample(key, T0 + 50, 102, 100),
+  ]);
+  const closedAt = T0 + 25 - 86_400_000;
+  store.saveLive({
+    id: 'arb-24h', symbol: key, state: 'closed', step: 'settle', direction: 'a_rich', ratio: 1,
+    openedAt: closedAt - 60_000, updatedAt: closedAt, closedAt, closeReason: 'revert', singleLeg: false,
+    a: { venue: 'rh', symbol: 'BTC', side: 'sell', qty: 1, entryQuote: 101, exitQty: 1, exitQuote: 100, feesUsd: 0, estimated: false },
+    b: { venue: 'lighter', symbol: 'BTC', side: 'buy', qty: 1, entryQuote: 100, exitQty: 1, exitQuote: 100, feesUsd: 0, estimated: false },
+    plan: { qty: 1, limit: 101 }, pending: null, tries: 1, retryAt: 0, netUsd: 1, note: '',
+    strategy: { notionalUsd: 100, entrySpread: 100, entryBaseline: 0, entryRegime: 'all', aFeeBps: 0, bFeeBps: 0, estimated: false, arb: true },
+  });
 
   const market = { symbol: 'BTC', market_id: 1, market_type: 'perp', status: 'active', size_decimals: 4, price_decimals: 2, min_base_amount: '0.001', min_quote_amount: '10', taker_fee: '0', mark_price: '100' };
   const fakeSock = (): SocketLike => ({ readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} });
-  const clock = T0 + 1_000;
-  const engine = createVarLighterEngine({
+  let clock = T0;
+  const makeEngine = (store: ReturnType<typeof openVarLighterStore>) => createVarLighterEngine({
     store,
     now: () => clock,
     fetchImpl: async () => new Response(JSON.stringify({ code: 200, order_book_details: [market] }), { status: 200, headers: { 'content-type': 'application/json' } }),
     connect: () => fakeSock(),
   });
 
-  await engine.refreshCatalog(new AbortController().signal, 'rh');
-  await engine.refreshCatalog(new AbortController().signal, 'lighter');
-
+  const engine = makeEngine(store);
+  const reference = makeEngine(openVarLighterStore(store.file));
+  for (const reader of [engine, reference]) {
+    await reader.refreshCatalog(new AbortController().signal, 'rh');
+    await reader.refreshCatalog(new AbortController().signal, 'lighter');
+  }
   let stopped = false;
-  const loopPromise = engine.loop({
-    stopped: () => stopped,
-    pause: ms => new Promise(resolve => setTimeout(resolve, Math.min(ms, 20))),
-  });
-  await new Promise(resolve => setTimeout(resolve, 30));
+  let release!: () => void;
+  const pause = new Promise<void>(resolve => { release = resolve; });
+  const loopPromise = engine.loop({ stopped: () => stopped, pause: () => pause });
 
   try {
-    const syncView = engine.views.symbol(key, '24');
-    // 清掉缓存或直接用不同 hours='12' 验证必须触发 worker（sync 与 async 不同小时参数避免共用 cache）。
-    const [a1, a2] = await Promise.all([
-      engine.views.symbolAsync(key, '12'),
-      engine.views.symbolAsync(key, '12'),
-    ]);
-    const sync12 = engine.views.symbol(key, '12');
-    assert.equal(a1.samples, sync12.samples);
-    assert.equal(a1.points.length, sync12.points.length);
-    assert.deepEqual(a1.stats, sync12.stats);
-    assert.deepEqual(a2, a1, '并发同窗口请求应去重并返回一致视图');
-    assert.equal(syncView.key, key);
+    // 同一 JS 轮次同步派发，首个 worker 的 exit 事件必定还未被主线程处理。
+    const first = engine.views.symbolAsync(key, 1);
+    const duplicate = engine.views.symbolAsync(key, 1);
+    clock += 25;
+    const [a, same, b] = await Promise.all([first, duplicate, engine.views.symbolAsync(key, 1)]);
+    assert.strictEqual(same.points, a.points, '完全相同的在途窗口复用一次回放');
+    assert.deepEqual(same, a);
+    const check = (view: typeof a, time: number, count: number) => {
+      clock = time;
+      const expected = reference.views.symbol(key, 1);
+      assert.equal(view.to, time);
+      assert.deepEqual(parsePairHistory(view, expected, 1), parsePairHistory(expected, expected, 1));
+      assert.equal(view.samples, count);
+      assert.deepEqual(view.stats, expected.stats);
+    };
+    check(a, T0, 16);
+    check(b, T0 + 25, 15);
+    clock = T0 + 49;
+    const cached = await engine.views.symbolAsync(key, 1);
+    assert.strictEqual(cached.points, b.points, '完成缓存未跨样本边界时仍复用');
+    check(cached, clock, 15);
+    clock = T0 + 50;
+    check(await engine.views.symbolAsync(key, 1), clock, 16);
+
+    const unchanged = engine.views.symbolAsync(key, 12);
+    clock += 25;
+    const [c, d] = await Promise.all([unchanged, engine.views.symbolAsync(key, 12)]);
+    assert.deepEqual(c.points, d.points, '两次查询之间没有样本跨界');
+    assert.deepEqual(c.stats, d.stats);
+    assert.equal(d.to - c.to, 25);
+
+    clock = T0;
+    const arb = engine.views.arbHistory(key, 1);
+    clock += 25;
+    const [before, after] = await Promise.all([arb, engine.views.arbHistory(key, 1)]);
+    assert.equal(before.sampleCount, 16);
+    assert.equal(after.sampleCount, 15);
+    const expected = await reference.views.arbHistory(key, 1);
+    assert.deepEqual(after.points, expected.points);
+    assert.deepEqual(after.summary, expected.summary);
+    assert.equal(after.telemetryTrades24h, 1);
+    clock++;
+    for (const [reader, previous] of [[engine, after], [reference, expected]] as const) {
+      const next = await reader.views.arbHistory(key, 1);
+      assert.strictEqual(next.points, previous.points, '未跨行情边界，继续复用回放');
+      assert.equal(next.telemetryTrades24h, 0, '刚离开 24 小时窗口的平仓不再计入');
+    }
 
     await assert.rejects(() => engine.views.symbolAsync('unknown:NOPE|rh:NOPE', '12'), (err: unknown) => err instanceof VarLighterError && err.code === 'unknown_symbol');
   } finally {
     stopped = true;
+    release();
     await loopPromise;
     engine.close();
+    reference.close();
   }
 });
 

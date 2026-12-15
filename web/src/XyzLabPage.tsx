@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Activity, ChevronDown, ClipboardCheck, FlaskConical, RefreshCw, Server, Zap } from 'lucide-react';
 import type {
   LabLadderMetrics, LabLadderReason, LabLadderSnapshot, LabLadderState, LabLadderView, LabResearch, LabRound,
-  LabShadowSnapshot, LabSnapshot, LabStage, LabStream, LabStudy, PairResult, XyzLabView,
+  LabShadowLedger, LabShadowSnapshot, LabSnapshot, LabStage, LabStream, LabStudy, PairResult, XyzLabView,
 } from '../../src/service/xyz-lab.ts';
 import { Callout, StatePanel, TableEmpty } from './StateViews.tsx';
 import { useCoarseNow, useLiveResource } from './use-live-resource.ts';
@@ -587,50 +587,62 @@ function LadderPanel({ ladder, snapshot, metrics, now, globalProblem }: {
   </section>;
 }
 
+function ShadowMtm({ ledger, historical }: { ledger: LabShadowLedger; historical: boolean }) {
+  return <>
+    <span>{ledger.name === 'conservative' ? '保守' : '理想'}含返佣 MTM（USDC）</span>
+    <strong className={historical ? undefined : signedClass(ledger.mtmWithRebateUsd)}>
+      {amount(ledger.mtmWithRebateUsd)}{historical && <small>（历史估值）</small>}
+    </strong>
+    <small>纯现金：{amount(ledger.cashNetUsd)} · {historical && '上次'}未实现：{amount(ledger.unrealizedUsd)}</small>
+  </>;
+}
+
 function ShadowPanel({ shadow, now, globalProblem }: {
   shadow: LabShadowSnapshot; now: number; globalProblem: string | null;
 }) {
   const { conservative: c, ideal: id } = shadow;
-  let latestSourceAt: number | null = null;
-  for (const sym of shadow.symbols) {
-    if (sym.sourceAt !== null && (latestSourceAt === null || sym.sourceAt > latestSourceAt)) {
-      latestSourceAt = sym.sourceAt;
-    }
+  const rows = shadow.symbols.map(s => {
+    const sourceIssue = s.sourceAt === null ? '时间未知' : now - s.sourceAt > SHADOW_STALE_MS ? '已过期' : null;
+    return { s, sourceIssue, staleHolding: s.layers > 0 && sourceIssue !== null };
+  });
+  const affected = rows.filter(row => row.staleHolding).map(row => row.s.symbol);
+  const responseStale = now - shadow.at > SHADOW_STALE_MS;
+  const oldSnapshot = !!globalProblem || responseStale;
+  // 保留原型双账本的完整合计。最新一帧只用于判断全体断流，不能给其他持仓的估值续期。
+  const historical = oldSnapshot || affected.length > 0;
+  const latestSourceAt = Math.max(...shadow.symbols.map(s => s.sourceAt ?? 0)) || null;
+  const feedStale = now - (latestSourceAt ?? shadow.startedAt) > SHADOW_STALE_MS;
+  let staleMessage = null;
+  if (responseStale) {
+    staleMessage = '影子模拟回报超过 45 秒未更新，下方为上次快照（回报于 ' + stamp(shadow.at) + '）。';
+  } else if (feedStale) {
+    staleMessage = latestSourceAt !== null
+      ? '影子模拟盘口源超过 45 秒未更新，下方基差与未实现 MTM 来自上次盘口（最新盘口 ' + stamp(latestSourceAt) + '）。'
+      : '影子模拟启动已超过 45 秒且尚未收到双腿盘口帧（启动于 ' + stamp(shadow.startedAt) + '）。';
+  } else if (affected.length > 0) {
+    staleMessage = affected.join('、') + ' 的盘口已过期或源时间未知，合计 MTM 仍包含这些持仓的历史估值。';
   }
-  const responseStale = !globalProblem && now - shadow.at > SHADOW_STALE_MS;
-  const feedStale = !globalProblem && now - (latestSourceAt ?? shadow.startedAt) > SHADOW_STALE_MS;
-  const staleMessage = responseStale
-    ? '影子模拟回报超过 45 秒未更新，下方为上次快照（回报于 ' + stamp(shadow.at) + '）。'
-    : feedStale
-      ? (latestSourceAt !== null
-        ? '影子模拟盘口源超过 45 秒未更新，下方基差与未实现 MTM 来自上次盘口（最新盘口 ' + stamp(latestSourceAt) + '）。'
-        : '影子模拟启动已超过 45 秒且尚未收到双腿盘口帧（启动于 ' + stamp(shadow.startedAt) + '）。')
-      : null;
   return <section className="panel xyz-shadow" aria-label="影子策略对照">
     <div className="panel-heading">
       <h2><Activity size={16} aria-hidden />影子策略 {shadow.algoVersion} · 24/7 实时模拟
         <span className="xyz-mode">模拟 · 非实盘</span>
       </h2>
       <div className="xyz-ladder-head-meta">
-        <span className="status-line">{latestSourceAt !== null ? '盘口 ' + stamp(latestSourceAt) : '尚无盘口帧'}</span>
+        <span className="status-line">{latestSourceAt !== null ? '最新盘口 ' + stamp(latestSourceAt) : '尚无盘口帧'}</span>
       </div>
     </div>
-    {staleMessage && <Callout tone="warning">{staleMessage}</Callout>}
+    {!globalProblem && staleMessage && <Callout tone="warning">{staleMessage}</Callout>}
     <div className="cs-meta xyz-metrics">
       <span>保守 {fixed(c.feeBps, 4)} bp / {count(c.delayMs)} ms 对照理想 {fixed(id.feeBps, 4)} bp / {count(id.delayMs)} ms（不代表实盘成交与收益）</span>
       <span>累计 {count(shadow.ticks)} 帧 · 重启 {count(shadow.restarts)} 次 · 资金费 {shadow.contextAt ? stamp(shadow.contextAt) : '待同步'} · 距整点 {fixed(shadow.minsToSettle, 1)} 分钟</span>
     </div>
     <div className="cs-summary xyz-ladder-grid">
       <div>
-        <span>保守含返佣 MTM（USDC）</span>
-        <strong className={signedClass(c.mtmWithRebateUsd)}>{amount(c.mtmWithRebateUsd)}</strong>
-        <small>纯现金：{amount(c.cashNetUsd)} · 未实现：{amount(c.unrealizedUsd)}</small>
+        <ShadowMtm ledger={c} historical={historical} />
         <small>已实现含返佣：{amount(c.netWithRebateUsd)}</small>
       </div>
       <div>
-        <span>理想含返佣 MTM（USDC）</span>
-        <strong className={signedClass(id.mtmWithRebateUsd)}>{amount(id.mtmWithRebateUsd)}</strong>
-        <small>纯现金：{amount(id.cashNetUsd)} · 未实现：{amount(id.unrealizedUsd)}</small>
+        <ShadowMtm ledger={id} historical={historical} />
         <small>开 {count(id.entries)} / 自然平 {count(id.naturalCloses)} / 单腿 {count(id.legAborts)}</small>
       </div>
       <div>
@@ -649,11 +661,13 @@ function ShadowPanel({ shadow, now, globalProblem }: {
     <div className="table-wrap" tabIndex={0} role="region" aria-label="影子策略标的明细">
       <table className="data" aria-label="按标的统计影子模拟">
         <thead><tr>
-          <th>标的</th><th>基差 / 公允 / σ（bp）</th><th>套息（bp/h）</th><th>持仓</th>
+          <th>标的 / 盘口</th><th>基差 / 公允 / σ（bp）</th><th>套息（bp/h）</th><th>持仓</th>
           <th>开 / 平 / 单腿</th><th>纯现金（USDC）</th><th>含返佣 MTM（USDC）</th>
         </tr></thead>
-        <tbody>{shadow.symbols.map(s => <tr key={s.symbol}>
-          <td><b>{s.symbol}</b></td>
+        <tbody>{rows.map(({ s, sourceIssue, staleHolding }) => <tr key={s.symbol}>
+          <td><b>{s.symbol}</b><br /><small className={sourceIssue ? 'xyz-warn' : undefined}>
+            {sourceIssue ?? (oldSnapshot ? '上次快照' : '正常')}{s.sourceAt !== null && ' · ' + ageText(now - s.sourceAt)}
+          </small></td>
           <td className="num">{s.basisBp === null ? '—' : fixed(s.basisBp, 2)} / {s.fairBasisBp === null ? '—' : fixed(s.fairBasisBp, 2)} / {fixed(s.sigmaBp, 2)}</td>
           <td className="num">{fixed(s.carryBuyBph, 2)}</td>
           <td className="num">{s.layers > 0
@@ -661,7 +675,9 @@ function ShadowPanel({ shadow, now, globalProblem }: {
             : '空仓'}</td>
           <td className="num">{count(s.entries)} / {count(s.naturalCloses)} / {count(s.legAborts)}</td>
           <td className="num"><span className={signedClass(s.cashNetUsd)}>{amount(s.cashNetUsd)}</span></td>
-          <td className="num"><span className={signedClass(s.mtmWithRebateUsd)}>{amount(s.mtmWithRebateUsd)}</span></td>
+          <td className="num">{oldSnapshot || staleHolding
+            ? <span className="xyz-warn">{amount(s.mtmWithRebateUsd)}（历史）</span>
+            : <span className={signedClass(s.mtmWithRebateUsd)}>{amount(s.mtmWithRebateUsd)}</span>}</td>
         </tr>)}</tbody>
       </table>
     </div>

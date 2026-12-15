@@ -54,7 +54,7 @@ export class AssetBackupError extends Error {
 
 export type ImportInput = { source: unknown; apply: boolean; fingerprint: string | null };
 
-/** The body of POST /api/asset/import: {source, apply: boolean, fingerprint?: sha256 hex}; apply needs the fingerprint. */
+/** After HTTP extracts generation: {source, apply: boolean, fingerprint?: sha256 hex}; apply needs the fingerprint. */
 export function parseImportBody(value: unknown): ImportInput {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new AssetInputError('请求体须为对象');
   const body = value as Record<string, unknown>;
@@ -178,7 +178,8 @@ export async function importSource(database: AssetDb, lease: SyncLease, current:
   if (source.source === EXAMPLE_SOURCE) throw new Error('请选择从原表生成的导入文件，不能再次导入示例');
   const fingerprint = createHash('sha256').update(JSON.stringify(source)).digest('hex');
   const prior = database.prepare('SELECT value FROM settings WHERE key = ?').bind(IMPORT_FINGERPRINT_KEY).get<{ value: string }>();
-  if (prior?.value === fingerprint) return { kind: 'already' };
+  // Even a no-op or preview must still describe the ledger for which the lock was acquired.
+  if (prior?.value === fingerprint) return lease.write(() => ({ kind: 'already' as const }));
   if (current.dataKind !== 'example') throw new Error('此账本已含原表数据，已停止导入以保留现有记录');
   const original = database.prepare("SELECT value FROM settings WHERE key = 'source-ledger'").get<{ value: string }>();
   if (!original) throw new Error('无法读取原有记录，未执行导入');
@@ -190,7 +191,7 @@ export async function importSource(database: AssetDb, lease: SyncLease, current:
     baselineDate: source.baselineDate, baselineTotal: plan.ledger.baselineTotal,
     resultingRows: plan.ledger.assets.length, retained: plan.retained,
   };
-  if (!input.apply) return { kind: 'preview', summary, fingerprint };
+  if (!input.apply) return lease.write(() => ({ kind: 'preview' as const, summary, fingerprint }));
   if (input.fingerprint !== fingerprint) throw new AssetConflict('import_changed', IMPORT_CHANGED);
 
   const batchId = randomUUID(), backupName = 'before-import-' + batchId + '.sqlite';
@@ -208,6 +209,8 @@ export async function importSource(database: AssetDb, lease: SyncLease, current:
     for (const asset of plan.ledger.assets) database.prepare('INSERT INTO assets(id,data) VALUES(?,?)').bind(asset.id, JSON.stringify(asset)).run();
     const settings: Record<string, string> = { 'source-ledger': JSON.stringify(source), [IMPORT_FINGERPRINT_KEY]: fingerprint, fx: String(plan.ledger.fx), 'fx-status': JSON.stringify(plan.ledger.fxStatus), 'last-attempt': '0' };
     for (const [key, value] of Object.entries(settings)) saveSetting(database, key, value);
+    // A workbook replaces the example ledger without changing its workbench timestamp.
+    database.prepare("UPDATE settings SET value = json_set(value, '$.importId', ?) WHERE key = 'import-info'").bind(batchId).run();
     database.prepare('DELETE FROM snapshots').run();
     for (const period of archived) database.prepare('INSERT INTO snapshots(date,data) VALUES(?,?)').bind(period.id, JSON.stringify(period)).run();
     saveSnapshot(database, { ...plan.ledger, connections: current.connections }, at, options.peek);

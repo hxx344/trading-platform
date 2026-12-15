@@ -2,6 +2,34 @@
 
 页面侧栏顶部的「系统更新」可查看当前版本与最新正式版。确认后，服务器上的 root 更新助手执行一次带起始版本校验的安装。对照工作台的同名功能（project-aggregation `src/UpdateStatus.tsx` 提交 `c03c83f`、`src/updates.css` 提交 `9222ed6`、`docs/deployment.md`），按本服务已有的「从工作台导入」root 助手方式做成更轻的一套。
 
+## 自定义目录与 DEX 接管（R3，#211、#212、#224）
+
+- **行为**　页面更新和失败回退沿用安装时的程序、配置、数据、导入、更新、DEX 配置目录。外部原型被屏蔽后只要还在运行，平台 DEX 继续待机。平台 DEX 自身被屏蔽时，回退到无独立 DEX 的旧版仍需把最新库交回执行服务。
+- **影响面与文件**　`deploy/install.sh` 的持锁升级、组件选择与单元渲染，`deploy/trading-platform-update.service` 和 `src/service/update-helper.ts` 的 root 启动参数，`test/update.test.ts`、`deploy/test-install.sh`、`deploy/test-platform-systemd.sh`、`deploy/test-dex-handoff.sh` 的失败回归，以及本文和 [DEX 说明](dexspread.md)。页面请求不接收路径。
+- **失败与回滚**　不能确认部署路径或外部服务状态时停止相关切换，保留现有库。候选失败按原目录恢复上一版。需要回滚时，沿用原安装环境变量，用本版安装器执行 `sudo bash install.sh --version v0.287.0`（自定义变量须传给 sudo 后的脚本）。退回旧助手后，自定义目录继续用命令行升级。
+- **边界**　不修改交易逻辑、数据库结构、配置格式与 CI 编排，不操作外部服务。真实 systemd、安装全流程和故障注入由集成 CI 在一次性环境验收。
+
+### 安装目录如何传递
+
+安装器将路径写入 root 所有的 `trading-platform-update.service`。助手只从启动参数组装安装子进程的环境，网页交接文件仍只包含 `id`、`version` 和 `at`。导入和更新使用不同的目录，`ExecStopPost` 沿用原更新目录恢复被中断的回执。
+
+| 更新单元的参数 | 安装器环境变量 |
+| --- | --- |
+| `--app-dir` | `TP_APP_DIR` |
+| `--conf-dir` | `TP_CONF_DIR` |
+| `--data-dir` | `TP_DATA_DIR` |
+| `--import-dir` | `TP_IMPORT_DIR` |
+| `--dir` | `TP_UPDATE_DIR` |
+| `--dex-conf-dir` | `TP_DEX_CONF_DIR` |
+
+安装器在安装锁内核对起始版本和已装单元，确认目录后才创建或调整组件目录。只认 root 管理、组和其他人不可写的目录链及单链接普通单元文件。单元中的路径须为规范绝对路径，使用字母、数字、下划线、点、斜线、加号或连字符，不能有符号链接或 systemd 展开。配置文件及数据、导入和更新目录须仍存在。即使版本不变，下载期间命令行重装换过路径也会拒绝旧参数。
+
+从 v0.287.0 首次页面升级时，旧助手只给出程序目录。新安装器从已装的执行、控制、更新和 DEX 单元交叉核对并补齐目录。旧单元因停用或屏蔽而缺失、无法确认 DEX 配置目录时，需保留原安装路径用当前安装脚本升级一次。新版更新单元独立记录 DEX 配置目录，关闭 DEX 后仍能核对路径。用新版安装器回退时也应显式传入原有自定义目录。
+
+已安装的导入服务单元还记录了工作台环境文件的路径。页面升级和失败回退重新生成该单元时沿用原 `--workbench-env` 参数，更新助手不加载这个文件。若已屏蔽导入服务，安装器保留屏蔽链接。
+
+`deploy/test-install.sh` 第 5 部分从生成的单元运行离线更新，覆盖各目录、自定义组合、旧助手、逐个丢失路径和不可信单元。`deploy/test-platform-systemd.sh execution` 用临时自定义目录，在真实更新单元升级和候选执行服务启动失败后，分别核对数据库 inode、模拟未决记录和回执。
+
 ## 公开行情独立更新（R3）
 
 ### 安装权限与失败恢复
@@ -90,7 +118,7 @@ EQN 与 Var 采集迁移后的回退同样用当前或更新的安装器，例�
 **怎么做**
 
 - 版本检查在服务进程里：每 30 分钟（启动后约 1 分钟第一次）读 GitHub `repos/hxx344/trading-platform/releases/latest`，取版本号、标题、更新说明、发布时间；v0.52.1 起两次之间每分钟探测一次发布页的跳转，发现新标签立即读一次（第 3 节）。手动检查最短间隔 60 秒；GitHub 返回限流时按它给的恢复时间暂停，手动检查也不绕过；其他失败按 1、2、4、8、15 分钟退避。走服务已有的代理设置（`NODE_USE_ENV_PROXY`）。
-- 只支持默认安装路径（`/opt/trading-platform` 等）：助手执行的 `install.sh` 不带 `TP_APP_DIR` 之类的自定义路径变量。
+- v0.51.0 原方案只支持默认安装路径。现在支持的自定义目录见本文开头。
 - 「确认更新」：服务在页面导入用的交接目录（`/var/lib/trading-platform-import`，root 所有、服务组可写）写一个 `update-request.json`（只有请求编号、目标版本、时间）。新增 systemd 单元 `trading-platform-update.path` 监视这个文件，触发 root 单次服务 `trading-platform-update.service`。
 - 更新助手（`src/service/update-helper.ts`，root）：只接受服务账户写的、2 分钟内的、格式为 `vX.Y.Z` 且比已装版本新的请求；用 curl 下载该版本的 `SHA256SUMS` 与 `install.sh`，核对 `install.sh` 的 SHA-256 后执行 `bash install.sh --version vX.Y.Z`；输出最近 40 行与阶段写进 `update-result.json`（服务账户可读），结束时写成功或失败。`install.sh` 本身照旧做程序包校验、配置检查、重启、90 秒健康检查和失败回退。
 - 与导入、手动安装互斥：`install.sh` 持安装锁，另一个安装或导入在跑时本次更新失败并说明原因，不排队。

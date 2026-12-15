@@ -685,6 +685,32 @@ test('预设模型、仅允许 Binance 美股领先校验与同 Entropy 合约�
   assert.ok(loaded.config.pairs['binance:NVDAUSDT|entropy:NVDA']);
 });
 
+test('剥头皮对账：异常快照重复、无效和断源均不确认，新快照仍对不上才停新仓', async t => {
+  const { state, build } = setupScalpHarness(t);
+  const trader = build(), preset = SCALP_PRESET_MAP.get('sndk_impulse')!;
+  trader.updateConfig({
+    on: true, limits: DEFAULT_SCALP_LIVE_LIMITS,
+    pairs: { [SNDK_BIN.pairKey]: { enabled: true, presetId: preset.id, ...preset.params } },
+  }, k => state.candidates.get(k));
+  state.book.set('io:SNDK', 1);
+  for (const [at, usable] of [
+    [T0 + 20_000, true], [T0 + 20_000, true], [NaN, false], [T0 + 250_000, false], [null, false], [T0 + 20_000, false],
+  ] as const) {
+    state.accountAt = at;
+    state.clock += 60_000;
+    trader.tick();
+    await trader.idle();
+    assert.equal(trader.view().halt, null);
+    assert.equal(trader.pairBlocker(SNDK_BIN)?.reason, usable ? undefined : 'Entropy 剥头皮账户读数不够新');
+  }
+  state.clock += 60_000;
+  state.accountAt = state.clock;
+  trader.tick();
+  await trader.idle();
+  assert.match(trader.view().halt!, /与剥头皮记录对不上：Entropy io:SNDK/);
+  assert.equal(state.sent.length, 0);
+});
+
 test('热路径触发开仓（绑定 entropy_scalp）、已跟上跳过、行情老化与 growthMode / 保证金拦截', async t => {
   const { store, state, setLeadQuote, setEntQuote, build, settle } = setupScalpHarness(t);
   const trader = build();

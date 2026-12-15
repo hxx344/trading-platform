@@ -49,12 +49,17 @@ const COMPACT_SETTLE_MS = 10_000;
 const COMPACT_WINDOWS_PER_PASS = 4;
 const COMPACT_MAX_ROWS = 100_000;
 const EXPORT_CHUNK_BYTES_BUDGET = 1024 * 1024;
+const MAX_READ_CHUNK_BYTES = 16 * 1024 * 1024;
 
 const PRUNE_BATCH_LIMIT = 50_000;
 const INCREMENTAL_VACUUM_PAGES = 2_000;
 const EXPORT_DEFAULT_LIMIT = 1_000;
 const EXPORT_MAX_LIMIT = 5_000;
 const EXPORT_SCANS_MAX_LIMIT = 200;
+const EXPORT_MAX_SCAN_ITEMS = 4_000;
+const EXPORT_MAX_DETAIL_BYTES = 2 * 1024 * 1024;
+const SAMPLE_MAX_LIMIT = 50;
+const tooLarge = () => new ContractError(413, 'recording_too_large', '录制结果过大，请缩小筛选范围');
 const EXPORT_MAX_TS_MS = Math.floor(Number.MAX_SAFE_INTEGER / WICK_RECORDING_SEQ_PER_MS) - 1;
 const SYMBOL_RE = /^[A-Z0-9]{1,24}$/;
 const KIND_RE = /^[a-z0-9_]{1,40}$/;
@@ -933,20 +938,29 @@ export function createWickRecordingWriter(
 }
 
 function openReadOnlyIfExists(dbFile: string): DatabaseSync | null {
-  if (!existsSync(dbFile)) return null;
+  if (!statSync(dbFile, { throwIfNoEntry: false })) return null;
   let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(dbFile, { readOnly: true });
-    db.exec('PRAGMA busy_timeout = 1500; PRAGMA query_only = ON;');
+    // A writer may replace entire chunks or expire a scan between statements.
+    // Pin one WAL snapshot for this query; close() releases the read transaction.
+    db.exec('PRAGMA busy_timeout = 1500; PRAGMA query_only = ON; PRAGMA trusted_schema = OFF; BEGIN');
     return db;
-  } catch {
+  } catch (error) {
     if (db) try { db.close(); } catch { /* ignore */ }
-    return null;
+    throw error;
   }
 }
 
 function hasChunkTables(db: DatabaseSync): boolean {
   return db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'rec_chunk_legs'").get() !== undefined;
+}
+
+type ReadChunk = { id: number | null; data: Uint8Array | null };
+function checkedChunk({ id, data }: ReadChunk): Uint8Array {
+  if (id === null) throw new Error('录制分块缺失');
+  if (!data) throw tooLarge();
+  return data;
 }
 
 function readChunkRows<Row extends { k: number }>(
@@ -957,25 +971,31 @@ function readChunkRows<Row extends { k: number }>(
   upperExclusive: number,
   limit: number,
   bytesBudget: number,
+  latest: boolean,
 ): { rows: Row[]; horizon: number | null } {
   const rows: Row[] = [];
   if (!hasChunkTables(db)) return { rows, horizon: null };
   const iter = db.prepare(`
-    SELECT l.k_max AS k_max, c.data AS data
-    FROM rec_chunk_legs l JOIN rec_chunks c ON c.id = l.chunk_id
+    SELECT c.id, l.k_max, CASE WHEN length(c.data) <= ? THEN c.data END AS data
+    FROM rec_chunk_legs l LEFT JOIN rec_chunks c ON c.id = l.chunk_id
     WHERE l.stream = ? AND l.sym_id = ? AND l.k_max > ? AND l.k_min < ?
-    ORDER BY l.k_max ASC
-  `).iterate(stream, symId, lowerExclusive, upperExclusive) as IterableIterator<{ k_max: number; data: Uint8Array }>;
+    ORDER BY l.k_max ${latest ? 'DESC' : 'ASC'}
+  `).iterate(MAX_READ_CHUNK_BYTES, stream, symId, lowerExclusive, upperExclusive) as IterableIterator<ReadChunk & { k_max: number }>;
   let bytes = 0;
   let lastKMax: number | null = null;
   for (const chunk of iter) {
-    if (rows.length > limit || (bytes > 0 && bytes + chunk.data.length > bytesBudget)) {
+    if (latest && rows.length === limit) return { rows, horizon: lastKMax };
+    const data = checkedChunk(chunk);
+    if (bytes > 0 && bytes + data.length > bytesBudget) {
+      if (latest) throw tooLarge();
       return { rows, horizon: lastKMax };
     }
-    bytes += chunk.data.length;
-    for (const leg of decodeWickRecChunk(chunk.data, { stream, symId })) {
-      for (const row of leg.rows as unknown as Row[]) {
+    bytes += data.length;
+    for (const leg of decodeWickRecChunk(data, { stream, symId })) {
+      const decoded = leg.rows as unknown as Row[];
+      for (const row of latest ? decoded.reverse() : decoded) {
         if (row.k > lowerExclusive && row.k < upperExclusive) rows.push(row);
+        if (rows.length > limit) return { rows, horizon: null };
       }
     }
     lastKMax = chunk.k_max;
@@ -987,13 +1007,14 @@ function mergeExportPage<Row extends { k: number }>(
   legacy: readonly Row[],
   chunked: { rows: Row[]; horizon: number | null },
   limit: number,
+  latest: boolean,
 ): { page: Row[]; hasMore: boolean; nextAfter: string | null } {
-  const all = legacy.length === 0 ? chunked.rows : [...legacy, ...chunked.rows].sort((a, b) => a.k - b.k);
+  const all = legacy.length === 0 ? chunked.rows : [...legacy, ...chunked.rows].sort((a, b) => latest ? b.k - a.k : a.k - b.k);
   const hasMore = all.length > limit || chunked.horizon !== null;
   const page = all.length > limit ? all.slice(0, limit) : all;
   const last = page[page.length - 1];
   const cursor = all.length > limit ? last?.k : chunked.horizon ?? last?.k;
-  return { page, hasMore, nextAfter: hasMore && cursor !== undefined ? String(cursor) : null };
+  return { page, hasMore, nextAfter: !latest && hasMore && cursor !== undefined ? String(cursor) : null };
 }
 
 export function queryWickRecordingSummary(dbFile: string, hoursRaw: number, nowMs: number = Date.now()): WickRecordingSummary {
@@ -1016,65 +1037,76 @@ export function queryWickRecordingSummary(dbFile: string, hoursRaw: number, nowM
   if (!db) return empty;
   try {
     const fromK = fromAt * WICK_RECORDING_SEQ_PER_MS;
-    const syms = db.prepare('SELECT id, symbol FROM rec_symbols').all() as { id: number; symbol: string }[];
-    const sessions = Number((db.prepare('SELECT COUNT(*) AS c FROM rec_sessions WHERE started_at >= ? OR ended_at IS NULL OR ended_at >= ?').get(fromAt, fromAt) as { c: number }).c ?? 0);
-    const scans = Number((db.prepare('SELECT COUNT(*) AS c FROM rec_universe_scans WHERE scanned_at >= ?').get(fromAt) as { c: number }).c ?? 0);
-    const eventRows = db.prepare('SELECT kind, COUNT(*) AS c FROM rec_events WHERE at >= ? GROUP BY kind').all(fromAt) as { kind: string; c: number }[];
+    const untilK = (nowMs + 1) * WICK_RECORDING_SEQ_PER_MS;
+    const sessions = (db.prepare(`
+      SELECT COUNT(*) AS c FROM rec_sessions WHERE started_at <= ? AND (ended_at IS NULL OR ended_at >= ?)
+    `).get(nowMs, fromAt) as { c: number }).c;
+    const scans = (db.prepare('SELECT COUNT(*) AS c FROM rec_universe_scans WHERE scanned_at BETWEEN ? AND ?')
+      .get(fromAt, nowMs) as { c: number }).c;
+    const eventRows = db.prepare(`
+      SELECT kind, COUNT(*) AS c, MIN(at) AS first, MAX(at) AS last
+      FROM rec_events WHERE at BETWEEN ? AND ? GROUP BY kind
+    `).all(fromAt, nowMs) as { kind: string; c: number; first: number; last: number }[];
     const eventKinds: Record<string, number> = {};
     let events = 0;
-    for (const r of eventRows) {
-      eventKinds[r.kind] = Number(r.c);
-      events += Number(r.c);
-    }
-
-    const countBookStmt = db.prepare('SELECT COUNT(*) AS c, MIN(k) AS min_k, MAX(k) AS max_k FROM rec_books WHERE venue = ? AND sym_id = ? AND k >= ?');
-    const countTradeStmt = db.prepare('SELECT COUNT(*) AS c, MIN(k) AS min_k, MAX(k) AS max_k FROM rec_agg_trades WHERE venue = ? AND sym_id = ? AND k >= ?');
-    const countLegStmt = hasChunkTables(db)
-      ? db.prepare('SELECT COALESCE(SUM(row_count), 0) AS c, MIN(k_min) AS min_k, MAX(k_max) AS max_k FROM rec_chunk_legs WHERE stream = ? AND sym_id = ? AND k_max >= ?')
-      : null;
-    let books = 0;
-    let trades = 0;
     let minMs: number | null = null;
     let maxMs: number | null = null;
-    let activeSyms = 0;
-    const trackK = (k: number | null | undefined) => {
-      if (typeof k !== 'number' || !Number.isFinite(k)) return;
-      const ms = Math.floor(k / WICK_RECORDING_SEQ_PER_MS);
-      if (minMs === null || ms < minMs) minMs = ms;
-      if (maxMs === null || ms > maxMs) maxMs = ms;
+    const track = (first: number, last: number) => {
+      if (minMs === null || first < minMs) minMs = first;
+      if (maxMs === null || last > maxMs) maxMs = last;
     };
-    const chunkCount = (stream: WickRecStream, symId: number): number => {
-      if (!countLegStmt) return 0;
-      const r = countLegStmt.get(stream, symId, fromK) as { c: number; min_k: number | null; max_k: number | null };
-      const cnt = Number(r.c ?? 0);
-      if (cnt > 0) {
-        trackK(typeof r.min_k === 'number' ? Math.max(r.min_k, fromK) : null);
-        trackK(r.max_k);
-      }
-      return cnt;
-    };
-    for (const s of syms) {
-      let symHasData = false;
-      for (const venue of [0, 1, 2] as const) {
-        const rb = countBookStmt.get(venue, s.id, fromK) as { c: number; min_k: number | null; max_k: number | null };
-        const cnt = Number(rb.c ?? 0);
-        if (cnt > 0) { books += cnt; symHasData = true; trackK(rb.min_k); trackK(rb.max_k); }
-        const chunkBooks = chunkCount(venue, s.id);
-        if (chunkBooks > 0) { books += chunkBooks; symHasData = true; }
-      }
-      for (const tVenue of [1, 2] as const) {
-        const rt = countTradeStmt.get(tVenue, s.id, fromK) as { c: number; min_k: number | null; max_k: number | null };
-        const tcnt = Number(rt.c ?? 0);
-        if (tcnt > 0) { trades += tcnt; symHasData = true; trackK(rt.min_k); trackK(rt.max_k); }
-        const chunkTrades = chunkCount(tradeStreamOfVenueCode(tVenue), s.id);
-        if (chunkTrades > 0) { trades += chunkTrades; symHasData = true; }
-      }
-      if (symHasData) activeSyms++;
+    for (const r of eventRows) {
+      eventKinds[r.kind] = r.c;
+      events += r.c;
+      track(r.first, r.last);
     }
 
-    const evRange = db.prepare('SELECT MIN(at) AS min_at, MAX(at) AS max_at FROM rec_events WHERE at >= ?').get(fromAt) as { min_at: number | null; max_at: number | null };
-    if (typeof evRange.min_at === 'number' && (minMs === null || evRange.min_at < minMs)) minMs = evRange.min_at;
-    if (typeof evRange.max_at === 'number' && (maxMs === null || evRange.max_at > maxMs)) maxMs = evRange.max_at;
+    let books = 0;
+    let trades = 0;
+    const activeSyms = new Set<number>();
+    const addRows = (symId: number, trade: boolean, count: number, minK: number, maxK: number) => {
+      activeSyms.add(symId);
+      if (trade) trades += count;
+      else books += count;
+      track(Math.floor(minK / WICK_RECORDING_SEQ_PER_MS), Math.floor(maxK / WICK_RECORDING_SEQ_PER_MS));
+    };
+    type Counts = { sym_id: number; n: number; first: number; last: number };
+    for (const table of ['rec_books', 'rec_agg_trades']) {
+      const rows = db.prepare(`
+        SELECT sym_id, COUNT(*) AS n, MIN(k) AS first, MAX(k) AS last FROM ${table}
+        WHERE k >= ? AND k < ? GROUP BY venue, sym_id
+      `).iterate(fromK, untilK) as IterableIterator<Counts>;
+      for (const r of rows) addRows(r.sym_id, table === 'rec_agg_trades', r.n, r.first, r.last);
+    }
+    if (hasChunkTables(db)) {
+      const full = db.prepare(`
+        SELECT stream, sym_id, SUM(l.row_count) AS n, MIN(k_min) AS first, MAX(k_max) AS last,
+               COUNT(*) != COUNT(c.id) AS missing
+        FROM rec_chunk_legs l LEFT JOIN rec_chunks c ON c.id = l.chunk_id
+        WHERE k_min >= ? AND k_max < ? GROUP BY stream, sym_id
+      `).iterate(fromK, untilK) as IterableIterator<Counts & { stream: number; missing: number }>;
+      for (const r of full) {
+        if (r.missing) throw new Error('录制分块缺失');
+        addRows(r.sym_id, r.stream >= WICK_REC_STREAM_GATE_TRADE, r.n, r.first, r.last);
+      }
+
+      // A single compressed block can contain many legs. Decode it once, ignoring
+      // the fully covered legs already counted above and rows outside the window.
+      const edges = db.prepare(`
+        SELECT c.id, CASE WHEN length(c.data) <= ? THEN c.data END AS data FROM (
+          SELECT DISTINCT chunk_id FROM rec_chunk_legs
+          WHERE (k_min < ? AND k_max >= ?) OR (k_min < ? AND k_max >= ?)
+        ) edge LEFT JOIN rec_chunks c ON c.id = edge.chunk_id
+      `).iterate(MAX_READ_CHUNK_BYTES, fromK, fromK, untilK, untilK) as IterableIterator<ReadChunk>;
+      for (const chunk of edges) {
+        for (const { stream, symId, rows } of decodeWickRecChunk(checkedChunk(chunk))) {
+          if (!rows.length || (rows[0]!.k >= fromK && rows[rows.length - 1]!.k < untilK)) continue;
+          for (const { k } of rows) {
+            if (k >= fromK && k < untilK) addRows(symId, stream >= WICK_REC_STREAM_GATE_TRADE, 1, k, k);
+          }
+        }
+      }
+    }
 
     const symAggRows = db.prepare(`
       SELECT
@@ -1086,11 +1118,11 @@ export function queryWickRecordingSummary(dbFile: string, hoursRaw: number, nowM
         SUM(CASE WHEN kind = 'shadow_fill' THEN 1 ELSE 0 END) AS shadow_fills,
         SUM(CASE WHEN kind = 'shadow_close' THEN 1 ELSE 0 END) AS shadow_closes
       FROM rec_events
-      WHERE at >= ? AND symbol != 'ALL'
+      WHERE at BETWEEN ? AND ? AND symbol != 'ALL'
       GROUP BY venue, symbol
       ORDER BY shadow_fills DESC, spikes DESC, momentum_cancels DESC, symbol ASC
       LIMIT 20
-    `).all(fromAt) as {
+    `).all(fromAt, nowMs) as {
       venue: CatchVenueId;
       symbol: string;
       spikes: number;
@@ -1118,7 +1150,7 @@ export function queryWickRecordingSummary(dbFile: string, hoursRaw: number, nowM
       bytes: dbFileBytes(dbFile),
       counts: { sessions, books, trades, scans, events },
       eventKinds,
-      symbolsCount: activeSyms,
+      symbolsCount: activeSyms.size,
       earliestAt: minMs,
       latestAt: maxMs,
       topSymbols,
@@ -1176,6 +1208,21 @@ export interface WickRecordingExportQuery {
   to?: number | null;
   after?: string | null;
   limit?: number;
+  latest?: boolean;
+}
+
+function checkExportFilters({ table, symbol, venue, kind, latest, after }: WickRecordingExportQuery): void {
+  if (table === 'books' && (!symbol || !venue)) {
+    throw new ContractError(400, 'missing_filter', '导出 books 须同时指定 symbol 与 venue (binance、gate 或 bitget)');
+  }
+  if (table === 'trades' && (!symbol || (venue !== 'gate' && venue !== 'bitget'))) {
+    throw new ContractError(400, 'missing_filter', '导出 trades 须指定 symbol 与 venue (gate 或 bitget)');
+  }
+  if (venue === 'binance' && table !== 'books') {
+    throw new ContractError(400, 'invalid_venue', 'Binance 仅提供盘口录制');
+  }
+  if (kind && table !== 'events') throw new ContractError(400, 'invalid_kind', '仅事件表支持 kind 筛选');
+  if (latest && after) throw new ContractError(400, 'invalid_cursor', '最近样本不能与正序游标 after 混用');
 }
 
 export function parseWickRecordingExportQuery(searchParams: URLSearchParams): WickRecordingExportQuery {
@@ -1195,15 +1242,6 @@ export function parseWickRecordingExportQuery(searchParams: URLSearchParams): Wi
     }
     venue = rawVenue;
   }
-  if (rawTable === 'books' && (!rawSym || !venue)) {
-    throw new ContractError(400, 'missing_filter', '导出 books 须同时指定 symbol 与 venue (binance、gate 或 bitget)');
-  }
-  if (rawTable === 'trades') {
-    if (!rawSym || (venue !== 'gate' && venue !== 'bitget')) {
-      throw new ContractError(400, 'missing_filter', '导出 trades 须指定 symbol 与 venue (gate 或 bitget)');
-    }
-  }
-
   const rawKind = searchParams.get('kind')?.trim() || null;
   if (rawKind !== null && !KIND_RE.test(rawKind)) {
     throw new ContractError(400, 'invalid_kind', 'kind 格式无效');
@@ -1234,7 +1272,10 @@ export function parseWickRecordingExportQuery(searchParams: URLSearchParams): Wi
     after = rawAfter;
   }
 
-  const maxLimit = rawTable === 'scans' ? EXPORT_SCANS_MAX_LIMIT : EXPORT_MAX_LIMIT;
+  const rawLatest = searchParams.get('latest');
+  if (rawLatest !== null && rawLatest !== '1') throw new ContractError(400, 'invalid_latest', '最近样本须指定 latest=1');
+  const latest = rawLatest === '1';
+  const maxLimit = latest ? SAMPLE_MAX_LIMIT : rawTable === 'scans' ? EXPORT_SCANS_MAX_LIMIT : EXPORT_MAX_LIMIT;
   const rawLimit = searchParams.get('limit');
   let limit = Math.min(EXPORT_DEFAULT_LIMIT, maxLimit);
   if (rawLimit !== null && rawLimit !== '') {
@@ -1246,21 +1287,28 @@ export function parseWickRecordingExportQuery(searchParams: URLSearchParams): Wi
     limit = parsed;
   }
 
-  return { table: rawTable, symbol: rawSym, venue, kind: rawKind, from, to, after, limit };
+  const query: WickRecordingExportQuery = { table: rawTable, symbol: rawSym, venue, kind: rawKind, from, to, after, limit, latest };
+  checkExportFilters(query);
+  return query;
 }
 
 export function queryWickRecordingExport(
   dbFile: string,
   query: WickRecordingExportQuery,
-  chunkBytesBudget: number = EXPORT_CHUNK_BYTES_BUDGET,
+  chunkBytesBudget: number = query.latest ? MAX_READ_CHUNK_BYTES : EXPORT_CHUNK_BYTES_BUDGET,
 ): WickRecordingExportResult {
-  const maxLimit = query.table === 'scans' ? EXPORT_SCANS_MAX_LIMIT : EXPORT_MAX_LIMIT;
+  checkExportFilters(query);
+  const latest = query.latest === true;
+  // Old servers silently ignore latest=1. A new page must be able to tell
+  // a genuine sample from an ordinary forward page, even if it has no cursor.
+  const result = latest ? { table: query.table, latest: true as const } : { table: query.table };
+  const maxLimit = latest ? SAMPLE_MAX_LIMIT : query.table === 'scans' ? EXPORT_SCANS_MAX_LIMIT : EXPORT_MAX_LIMIT;
   const limit = Math.max(1, Math.min(maxLimit, query.limit ?? Math.min(EXPORT_DEFAULT_LIMIT, maxLimit)));
   const fromBound = query.from !== null && query.from !== undefined ? Math.max(0, Math.min(EXPORT_MAX_TS_MS, Math.floor(query.from))) : null;
   const toBound = query.to !== null && query.to !== undefined ? Math.max(0, Math.min(EXPORT_MAX_TS_MS, Math.floor(query.to))) : null;
   const afterNum = query.after !== null && query.after !== undefined ? Number(query.after) : null;
   const db = openReadOnlyIfExists(dbFile);
-  if (!db) return { table: query.table, items: [], nextAfter: null, hasMore: false };
+  if (!db) return { ...result, items: [], nextAfter: null, hasMore: false };
 
   try {
     if (query.table === 'events') {
@@ -1278,11 +1326,22 @@ export function queryWickRecordingExport(
                target_bps, basis_bps, spread_bps, mom_1s_bps, mom_5s_bps, btc_60s_bps,
                trigger_bin_mid, post_delay_bin_mid, adverse_selection_bps, hedge_delay_ms, detail_json
         FROM rec_events ${where}
-        ORDER BY id ASC
+        ORDER BY ${latest ? 'at DESC, id DESC' : 'id ASC'}
         LIMIT ?
-      `).all(...params, limit + 1) as Record<string, unknown>[];
-      const hasMore = rows.length > limit;
-      const page = hasMore ? rows.slice(0, limit) : rows;
+      `).iterate(...params, limit + 1);
+      const page: Record<string, unknown>[] = [];
+      let bytes = 0;
+      let hasMore = false;
+      for (const row of rows) {
+        if (page.length === limit) { hasMore = true; break; }
+        if (typeof row.detail_json === 'string') bytes += Buffer.byteLength(row.detail_json);
+        if (bytes > EXPORT_MAX_DETAIL_BYTES) {
+          if (latest || !page.length) throw tooLarge();
+          hasMore = true;
+          break;
+        }
+        page.push(row);
+      }
       const items = page.map(r => {
         let detail: unknown = null;
         if (typeof r.detail_json === 'string') {
@@ -1315,7 +1374,7 @@ export function queryWickRecordingExport(
         };
       });
       const last = page[page.length - 1];
-      return { table: 'events', items, nextAfter: hasMore && last ? String(last.id) : null, hasMore };
+      return { ...result, items, nextAfter: !latest && hasMore && last ? String(last.id) : null, hasMore };
     }
 
     if (query.table === 'scans') {
@@ -1324,11 +1383,22 @@ export function queryWickRecordingExport(
       if (afterNum !== null) { clauses.push('id > ?'); params.push(afterNum); }
       if (fromBound !== null) { clauses.push('scanned_at >= ?'); params.push(fromBound); }
       if (toBound !== null) { clauses.push('scanned_at <= ?'); params.push(toBound); }
+      // Require both filters on the same item before applying the parent LIMIT.
+      // Reuse these predicates for the returned counts and rows as well.
+      const filters: string[] = [];
+      const values: string[] = [];
+      if (query.venue) { filters.push('venue = ?'); values.push(query.venue); }
+      if (query.symbol) { filters.push('symbol = ?'); values.push(query.symbol); }
+      const filter = filters.length ? ` AND ${filters.join(' AND ')}` : '';
+      if (filter) {
+        clauses.push(`EXISTS (SELECT 1 FROM rec_universe_items WHERE scan_id = rec_universe_scans.id${filter})`);
+        params.push(...values);
+      }
       const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
       const scanRows = db.prepare(`
         SELECT id, session_id, scanned_at, active_count, excluded_count, l205_count, error
         FROM rec_universe_scans ${where}
-        ORDER BY id ASC
+        ORDER BY ${latest ? 'scanned_at DESC, id DESC' : 'id ASC'}
         LIMIT ?
       `).all(...params, limit + 1) as {
         id: number;
@@ -1339,23 +1409,33 @@ export function queryWickRecordingExport(
         l205_count: number;
         error: string | null;
       }[];
-      const hasMore = scanRows.length > limit;
-      const page = hasMore ? scanRows.slice(0, limit) : scanRows;
+      const page: typeof scanRows = [];
       const byScanId = new Map<number, Record<string, unknown>[]>();
-      if (page.length > 0) {
-        const placeholders = page.map(() => '?').join(', ');
-        const scanIds = page.map(s => s.id);
-        const subRows = (query.symbol
-          ? db.prepare(`SELECT * FROM rec_universe_items WHERE scan_id IN (${placeholders}) AND symbol = ? ORDER BY scan_id ASC, venue ASC, symbol ASC`).all(...scanIds, query.symbol)
-          : db.prepare(`SELECT * FROM rec_universe_items WHERE scan_id IN (${placeholders}) ORDER BY scan_id ASC, status ASC, score DESC, venue ASC, symbol ASC`).all(...scanIds)
-        ) as Record<string, unknown>[];
-        for (const u of subRows) {
-          const sid = Number(u.scan_id);
-          let list = byScanId.get(sid);
-          if (!list) { list = []; byScanId.set(sid, list); }
-          list.push(u);
+      const counts = filter ? db.prepare(`
+        SELECT SUM(status = 'active') AS active_count, SUM(status = 'excluded') AS excluded_count,
+               COUNT(DISTINCT CASE WHEN exclude_category = 'l205' THEN symbol END) AS l205_count
+        FROM rec_universe_items WHERE scan_id = ?${filter}
+      `) : null;
+      const details = latest ? null : db.prepare(`
+        SELECT * FROM rec_universe_items WHERE scan_id = ?${filter}
+        ORDER BY status ASC, score DESC, venue ASC, symbol ASC LIMIT ?
+      `);
+      let remaining = EXPORT_MAX_SCAN_ITEMS;
+      for (const scan of scanRows) {
+        if (page.length === limit) break;
+        if (details) {
+          const rows = details.all(scan.id, ...values, remaining + 1);
+          if (rows.length > remaining) {
+            if (!page.length) throw tooLarge();
+            break; // Continue with this whole scan on the next page.
+          }
+          byScanId.set(scan.id, rows);
+          remaining -= rows.length;
         }
+        if (counts) Object.assign(scan, counts.get(scan.id, ...values));
+        page.push(scan);
       }
+      const hasMore = scanRows.length > page.length;
       const items = page.map(s => ({
         id: s.id,
         sessionId: s.session_id,
@@ -1364,7 +1444,7 @@ export function queryWickRecordingExport(
         excludedCount: s.excluded_count,
         l205Count: s.l205_count,
         error: s.error,
-        items: (byScanId.get(s.id) ?? []).map(u => ({
+        items: byScanId.get(s.id)?.map(u => ({
           venue: u.venue,
           symbol: u.symbol,
           status: u.status,
@@ -1389,29 +1469,32 @@ export function queryWickRecordingExport(
         })),
       }));
       const last = page[page.length - 1];
-      return { table: 'scans', items, nextAfter: hasMore && last ? String(last.id) : null, hasMore };
+      return { ...result, items, nextAfter: !latest && hasMore && last ? String(last.id) : null, hasMore };
     }
 
     const symRow = db.prepare('SELECT id FROM rec_symbols WHERE symbol = ?').get(query.symbol!) as { id: number } | undefined;
-    if (!symRow) return { table: query.table, items: [], nextAfter: null, hasMore: false };
+    if (!symRow) return { ...result, items: [], nextAfter: null, hasMore: false };
 
     const lowerExclusive = Math.max(
       afterNum ?? -1,
       fromBound !== null ? fromBound * WICK_RECORDING_SEQ_PER_MS - 1 : -1,
     );
     const upperExclusive = toBound !== null ? (toBound + 1) * WICK_RECORDING_SEQ_PER_MS : Number.MAX_SAFE_INTEGER;
+    // Only forward pagination stops at the last decoded chunk. In reverse
+    // order the legacy table may contain newer rows written during a rollback.
+    const legacyCeiling = (horizon: number | null) => latest ? Number.MAX_SAFE_INTEGER : horizon ?? Number.MAX_SAFE_INTEGER;
 
     if (query.table === 'books') {
       const venueCode: RecordingVenueCode = query.venue === 'gate' ? 1 : query.venue === 'bitget' ? 2 : 0;
-      const chunked = readChunkRows<WickRecBookRow>(db, venueCode as WickRecBookStream, symRow.id, lowerExclusive, upperExclusive, limit, chunkBytesBudget);
+      const chunked = readChunkRows<WickRecBookRow>(db, venueCode as WickRecBookStream, symRow.id, lowerExclusive, upperExclusive, limit, chunkBytesBudget, latest);
       const legacy = (db.prepare(`
         SELECT k, src_ms AS srcMs, bid, ask, bid_qty AS bidQty, ask_qty AS askQty
         FROM rec_books
         WHERE venue = ? AND sym_id = ? AND k > ? AND k < ? AND k <= ?
-        ORDER BY k ASC
+        ORDER BY k ${latest ? 'DESC' : 'ASC'}
         LIMIT ?
-      `).all(venueCode, symRow.id, lowerExclusive, upperExclusive, chunked.horizon ?? Number.MAX_SAFE_INTEGER, limit + 1) as unknown as WickRecBookRow[]);
-      const { page, hasMore, nextAfter } = mergeExportPage(legacy, chunked, limit);
+      `).all(venueCode, symRow.id, lowerExclusive, upperExclusive, legacyCeiling(chunked.horizon), limit + 1) as unknown as WickRecBookRow[]);
+      const { page, hasMore, nextAfter } = mergeExportPage(legacy, chunked, limit, latest);
       const items = page.map(r => ({
         venue: query.venue,
         symbol: query.symbol,
@@ -1424,19 +1507,19 @@ export function queryWickRecordingExport(
         askQty: r.askQty,
         gap: r.bid === null && r.ask === null,
       }));
-      return { table: 'books', items, nextAfter, hasMore };
+      return { ...result, items, nextAfter, hasMore };
     }
 
     const tVenueCode: 1 | 2 = query.venue === 'bitget' ? 2 : 1;
     const tStream = tradeStreamOfVenueCode(tVenueCode);
-    const chunked = readChunkRows<WickRecTradeRow>(db, tStream, symRow.id, lowerExclusive, upperExclusive, limit, chunkBytesBudget);
+    const chunked = readChunkRows<WickRecTradeRow>(db, tStream, symRow.id, lowerExclusive, upperExclusive, limit, chunkBytesBudget, latest);
     const legacy = (db.prepare(`
       SELECT k, trade_ms AS tradeMs, agg_trade_id AS aggTradeId, price, qty, is_buyer_maker AS maker
       FROM rec_agg_trades
       WHERE venue = ? AND sym_id = ? AND k > ? AND k < ? AND k <= ?
-      ORDER BY k ASC
+      ORDER BY k ${latest ? 'DESC' : 'ASC'}
       LIMIT ?
-    `).all(tVenueCode, symRow.id, lowerExclusive, upperExclusive, chunked.horizon ?? Number.MAX_SAFE_INTEGER, limit + 1) as {
+    `).all(tVenueCode, symRow.id, lowerExclusive, upperExclusive, legacyCeiling(chunked.horizon), limit + 1) as {
       k: number; tradeMs: number | null; aggTradeId: number | null; price: string | null; qty: string | null; maker: number | null;
     }[]).map((r): WickRecTradeRow => ({
       k: r.k,
@@ -1446,7 +1529,7 @@ export function queryWickRecordingExport(
       qty: r.qty,
       isBuyerMaker: r.maker === null ? null : r.maker === 1,
     }));
-    const { page, hasMore, nextAfter } = mergeExportPage(legacy, chunked, limit);
+    const { page, hasMore, nextAfter } = mergeExportPage(legacy, chunked, limit, latest);
     const items = page.map(r => ({
       venue: query.venue,
       symbol: query.symbol,
@@ -1459,7 +1542,7 @@ export function queryWickRecordingExport(
       isBuyerMaker: r.isBuyerMaker,
       gap: r.price === null && r.qty === null,
     }));
-    return { table: 'trades', items, nextAfter, hasMore };
+    return { ...result, items, nextAfter, hasMore };
   } finally {
     db.close();
   }

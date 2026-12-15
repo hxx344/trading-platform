@@ -8,6 +8,7 @@ import { isSeparateHlMode, type AccountSnapshot } from './accounts.ts';
 import { ENTROPY_MAX_REBATE_RATE } from './entropy-cost.ts';
 import type { EntropyExecStatus } from './entropy-exec.ts';
 import { LiveError, SKIP_EVENT_MS, type LiveAlert, type LiveBlock, type LiveStore } from './live.ts';
+import { freshAccountAt, PositionMismatchTracker, type PositionMismatch } from './live-recovery.ts';
 import { accountHashOf, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
 import { IDENTITY_MAX_GAP_BPS, type LegInfo, type LiveVenue, type MarketSpec } from './model.ts';
 import { ORDER_EXPIRY_MS, cloidOf, scrub, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type ResolveOutcome, type VenueOrder, type VenueTrader } from './orders.ts';
@@ -532,7 +533,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
   const hasDirty = () => dirtyKeys.runtime || dirtyKeys.active || dirtyKeys.history || dirtyKeys.summary;
   let nextReconcileAt = now() + SCALP_RECONCILE_MS;
   let lastOperationAt = now();
-  let mismatchStreak = 0;
+  const mismatches = new PositionMismatchTracker();
   let blindSince: number | null = null;
   let lastSkip: { at: number; pairKey: string; reason: string } | null = null;
   let skipStats: ScalpSkipStats = { day: dayStart(now()), total: 0, byReason: {} };
@@ -770,7 +771,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     const venueProb = deps.venueProblem();
     if (venueProb) return act(venueProb);
     const read = deps.account();
-    if (!read || time - read.at > SCALP_ACCOUNT_FRESH_MS) return act('Entropy 剥头皮账户读数不够新');
+    if (!read || !freshAccountAt(read.at, time, SCALP_ACCOUNT_FRESH_MS)) return act('Entropy 剥头皮账户读数不够新');
     if (!read.snapshot.accountMode) return act('剥头皮账户模式尚未确认，禁止开仓（须为非统一账户）');
     if (!isSeparateHlMode(read.snapshot.accountMode)) {
       return act(`剥头皮账户当前为 ${read.snapshot.accountMode}（非独立模式），请先切换为非统一账户后再开仓`);
@@ -1541,7 +1542,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     nextReconcileAt = time + SCALP_RECONCILE_MS;
     const positions = [...active.values()].filter(pos => !isLegacyPosition(pos));
     if (positions.some(pos => pos.state === 'opening' || pos.state === 'closing' || pos.pending !== null)) {
-      mismatchStreak = 0;
+      mismatches.reset();
       return;
     }
     const checks = new Map<string, { coin: string; step: number }>();
@@ -1558,14 +1559,14 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       }
     }
     if (!checks.size) {
-      mismatchStreak = 0;
+      mismatches.reset();
       blindSince = null;
       return;
     }
     const keys = deps.keys.read().keys;
     if (!keys.entropy_scalp) return;
     const read = deps.account();
-    if (!read || time - read.at > SCALP_ACCOUNT_FRESH_MS) {
+    if (!read || !freshAccountAt(read.at, time, SCALP_ACCOUNT_FRESH_MS)) {
       blindSince ??= time;
       if (positions.length && time - blindSince >= SCALP_ACCOUNT_BLIND_ALERT_MS) {
         alert(`scalp-blind:${Math.floor(blindSince / 60_000)}`, '【Entropy 剥头皮】剥头皮专用账户超过 10 分钟读不到，有实盘持仓无法对账');
@@ -1574,21 +1575,20 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     }
     if (read.at < lastOperationAt + SCALP_RECONCILE_SETTLE_MS) return;
     blindSince = null;
-    const problems: string[] = [];
-    for (const item of checks.values()) {
+    const problems: PositionMismatch[] = [];
+    const accountHash = accountHashOf('entropy_scalp', keys);
+    for (const [coin, item] of checks) {
       const want = expectedOnExchange(item.coin);
       const have = actualOnExchange(read.snapshot, item.coin);
       if (Math.abs(want - have) > item.step / 2) {
-        problems.push(`Entropy ${item.coin} 记录期望 ${fmt(want, 6)}、账户实际 ${fmt(have, 6)}`);
+        problems.push({
+          key: `${accountHash}:${coin}`, at: read.at,
+          text: `Entropy ${item.coin} 记录期望 ${fmt(want, 6)}、账户实际 ${fmt(have, 6)}`,
+        });
       }
     }
-    if (!problems.length) {
-      mismatchStreak = 0;
-      return;
-    }
-    if (++mismatchStreak >= 2) {
-      halt(`Entropy 账户净持仓与剥头皮记录对不上：${problems.join('；')}`);
-    }
+    const confirmed = mismatches.confirm(problems);
+    if (confirmed.length) halt(`Entropy 账户净持仓与剥头皮记录对不上：${confirmed.join('；')}`);
   }
 
   async function drive(): Promise<void> {
@@ -2102,7 +2102,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       dirtyKeys.runtime = prevDirtyRuntime;
       throw new LiveError('storage_unavailable', '保存恢复状态失败', 503);
     }
-    mismatchStreak = 0;
+    mismatches.reset();
     nextReconcileAt = time + SCALP_RECONCILE_MS;
     lastOperationAt = time;
     event(null, '剥头皮实盘已恢复', time);

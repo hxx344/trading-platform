@@ -1,6 +1,7 @@
 // Copied from project_aggregation modules/asset/lib/cash-flows.ts at 0014655. The calculation is unchanged.
 // Changes:
 // - compare/multiply/negate come from the trimmed positions-cycle.ts.
+// - daily changes partition one ledger-wide evidence set across observed intervals.
 import { compare, multiply, negate } from './positions-cycle.ts';
 
 export type CashFlowInput = {
@@ -72,7 +73,8 @@ export function readCashFlowAudit(value: string | null | undefined): CashFlowRec
 export function cashFlowEvidence(audit: readonly CashFlowRecord[]): CashFlowEvidence[] {
   const rows = latestCashFlows(audit), groups = new Map<string, CashFlowRecord[]>();
   for (const row of rows) if (row.kind === 'internal') {
-    const key = JSON.stringify([row.transferId, row.currency]); groups.set(key, [...(groups.get(key) ?? []), row]);
+    const key = JSON.stringify([row.transferId, row.currency]), group = groups.get(key);
+    if (group) group.push(row); else groups.set(key, [row]);
   }
   return rows.map(row => {
     const rate = row.currency === 'USD' ? '1' : row.usdRate !== null && row.rateAt && businessDay(Date.parse(row.rateAt)) === row.date ? row.usdRate : null;
@@ -85,10 +87,31 @@ export function cashFlowEvidence(audit: readonly CashFlowRecord[]): CashFlowEvid
       note: paired ? '同币种、同日、不同账户的唯一等额反向双边；净贡献为零' : '待配对：需同日、同币种、不同账户且唯一等额反向记录；跨日不自动配对' };
   });
 }
-export function intervalCashFlows(audit: readonly CashFlowRecord[], previous: string, current: string) {
-  const rows = cashFlowEvidence(audit).filter(row => row.date > previous && row.date <= current);
+function summarizeCashFlows(rows: CashFlowEvidence[]) {
   const known = rows.filter(row => row.status === 'external' && row.usdValue !== null);
   return { knownNetUsd: known.length ? known.reduce((sum, row) => sum + row.usdValue!, 0) : null,
     rows, pending: rows.filter(row => row.status === 'pending').length, missingRate: rows.filter(row => row.status === 'external' && row.usdValue === null).length,
     complete: false as const, note: '仅覆盖已标注记录，未登记流量仍可能存在；金额不代表投资收益。内部配对净贡献为零。' };
+}
+
+/** Ascending snapshot dates define (previous, current] intervals, including gaps. */
+export function cashFlowsByInterval(audit: readonly CashFlowRecord[], dates: readonly string[]) {
+  if (dates.length < 2) return [];
+  const intervals = dates.slice(1).map((): CashFlowEvidence[] => []);
+  // Revisions and duplicate transfers outside the window still affect rows inside it.
+  // Find the first closing snapshot for each row without changing audit or summation order.
+  for (const row of cashFlowEvidence(audit)) {
+    let first = 1, last = dates.length - 1;
+    if (row.date <= dates[0] || row.date > dates[last]) continue;
+    while (first < last) {
+      const middle = Math.floor((first + last) / 2);
+      if (dates[middle] < row.date) first = middle + 1; else last = middle;
+    }
+    intervals[first - 1].push(row);
+  }
+  return intervals.map(summarizeCashFlows);
+}
+
+export function intervalCashFlows(audit: readonly CashFlowRecord[], previous: string, current: string) {
+  return cashFlowsByInterval(audit, [previous, current])[0];
 }

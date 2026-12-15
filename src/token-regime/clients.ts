@@ -15,7 +15,9 @@ import {
   type Multicall3Call,
 } from '../apyx/abi.ts';
 import { createKeepAlivePool, type EthFetchImpl, type KeepAliveHttpPool } from '../eth/http-pool.ts';
+import { discoverMarkets } from '../vendor/perpetual-exchanges.mjs';
 import { readJsonResponse } from '../vendor/response.mjs';
+import { isFreshPerpTime, normalizeFunding } from './perp.ts';
 import {
   CHAIN_RPC_URLS,
   chainIdFromDexScreener,
@@ -49,6 +51,12 @@ export interface BulkMarketVenueRow {
   change24hPct: number | null;
   fundingRate8h: number | null;
   fundingAnnualizedPct: number | null;
+  fundingAt?: number | null;
+  fundingRateRaw?: number | null;
+  fundingIntervalHours?: number | null;
+  fundingSource?: string | null;
+  oiContracts?: number | null;
+  contractSize?: number | null;
   oiCoin: number | null;
   oiUsd: number | null;
   volume24hUsd: number | null;
@@ -84,6 +92,9 @@ export interface RawTransferLog {
 export interface OnchainTransferScanOutput {
   ok: boolean;
   events: RawTransferLog[];
+  firstBlock?: number;
+  firstBlockAt?: number;
+  lastBlockAt?: number;
   lastBlock: number | null;
   lastBlockHash: string | null;
   reorgDetected: boolean;
@@ -101,22 +112,24 @@ export interface OnchainHolderFetchOutput {
   blockscoutCooldownUntil: number | null;
 }
 
+type DexBinding = { chainId: TokenRegimeChainId; tokenAddress: string };
+
+export function dexBindingKey(binding: DexBinding): string {
+  return `${binding.chainId}:${normalizeEvmAddress(binding.tokenAddress)}`;
+}
+
+// 这些字段共同决定同一组池的合计。缺数时沿用批量失败路径，不能用零补齐或剔除缺数池。
+function requireDexMetric(value: unknown, field: string): number {
+  const n = typeof value === 'string' && !/^\d+(?:\.\d+)?$/.test(value.trim()) ? null : toNum(value);
+  if (n === null || n < 0 || (field.startsWith('txns.') && !Number.isSafeInteger(n))) {
+    throw new Error(`DexScreener 的 ${field} 缺失或无效`);
+  }
+  return n;
+}
+
 export interface DexTokenBatchResult {
-  byAddress: Map<string, {
-    liquidityUsd: number;
-    volumeM5: number;
-    volumeH1: number;
-    volumeH6: number;
-    volumeH24: number;
-    buysM5: number;
-    sellsM5: number;
-    buysH1: number;
-    sellsH1: number;
-    buysH24: number;
-    sellsH24: number;
-    fdvUsd: number | null;
-    pools: DexPoolEntry[];
-  }>;
+  /** key = chainId:tokenAddress，小写合约地址。先保留各链池，跨绑定的 Top 5 在观察币范围内统一取。 */
+  byAddress: Map<string, { pools: DexPoolEntry[] }>;
   error: string | null;
 }
 
@@ -146,6 +159,9 @@ export interface TokenRegimeClients {
     decimals: number;
     cursorBlock: number | null;
     cursorBlockHash: string | null;
+    pendingStart?: number | null;
+    retrySingleChunk?: boolean;
+    onColdStart?: (block: number) => void;
     signal?: AbortSignal;
   }): Promise<OnchainTransferScanOutput>;
   fetchHolders(params: {
@@ -156,7 +172,7 @@ export interface TokenRegimeClients {
     fallbackAddresses: readonly string[];
     signal?: AbortSignal;
   }): Promise<OnchainHolderFetchOutput>;
-  fetchDexScreenerBatch(addresses: readonly string[], signal?: AbortSignal): Promise<DexTokenBatchResult>;
+  fetchDexScreenerBatch(bindings: readonly DexBinding[], signal?: AbortSignal): Promise<DexTokenBatchResult>;
   fetchLlamaValuation(slug: string | null, chainHint?: { chainId: TokenRegimeChainId; tokenAddress: string } | null, signal?: AbortSignal): Promise<LlamaValuationResult>;
   searchCandidates(query: string, signal?: AbortSignal): Promise<SearchCandidateResult>;
   getCooldownSnapshot(): Record<string, number>;
@@ -284,6 +300,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
   }
 
   async function fetchJson<T>(url: string, init: RequestInit = {}, timeoutMs = DEFAULT_TIMEOUT_MS, parentSignal?: AbortSignal): Promise<T> {
+    parentSignal?.throwIfAborted();
     const signal = anySignal([parentSignal], timeoutMs);
     const response = await rawFetch(url, {
       ...init,
@@ -344,11 +361,54 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
         rpcCursor.set(chainId, idx);
         return { result: payload.result, endpointLabel: label };
       } catch (error) {
+        parentSignal?.throwIfAborted();
         lastErr = error;
         setCooldown(cdKey, RPC_NODE_COOLDOWN_MS);
       }
     }
     throw new Error(sanitizeTokenRegimeError(lastErr, `链 ${chainId} 公共 RPC 全部失败`));
+  }
+
+  // 每轮现查，绝不在规格失败时沿用上一轮乘数或周期。目录适配器已检查合约类型、状态及分页。
+  async function contractSpecs(venue: 'gate' | 'bybit', signal?: AbortSignal) {
+    const markets = await discoverMarkets(venue, {
+      fetchImpl: (url, init) => {
+        init.signal?.throwIfAborted();
+        return rawFetch(url, init);
+      },
+      signal: anySignal([signal], DEFAULT_TIMEOUT_MS),
+      now: now(),
+    }).catch(() => []);
+    return new Map(markets.filter(m => !m.delisting && m.comparable !== false).map(m => [m.symbol, m]));
+  }
+
+  // runPoll 给全市场、各币及两种历史粒度传同一信号，在本轮内共享快照，不跨轮复用。
+  type BinanceFunding = Map<string, ReturnType<typeof normalizeFunding>>;
+  const fundingByPoll = new WeakMap<AbortSignal, BinanceFunding>();
+  async function fetchBinanceFunding(signal?: AbortSignal, symbol?: string): Promise<BinanceFunding> {
+    type Premium = { symbol?: string; lastFundingRate?: string; time?: number };
+    const [prem, info] = await Promise.all([
+      fetchJson<Premium | Premium[]>(
+        'https://fapi.binance.com/fapi/v1/premiumIndex' + (symbol ? `?symbol=${encodeURIComponent(symbol)}` : ''),
+        {}, DEFAULT_TIMEOUT_MS, signal,
+      ).catch(() => null),
+      fetchJson<Array<{ symbol?: string; fundingIntervalHours?: number }>>(
+        'https://fapi.binance.com/fapi/v1/fundingInfo', {}, DEFAULT_TIMEOUT_MS, signal,
+      ).catch(() => null),
+    ]);
+    const hours = new Map<string, number | null>();
+    for (const row of Array.isArray(info) ? info : []) {
+      if (row?.symbol) hours.set(row.symbol, hours.has(row.symbol) ? null : toNum(row.fundingIntervalHours));
+    }
+    const rates: BinanceFunding = new Map();
+    for (const row of Array.isArray(prem) ? prem : symbol && prem ? [prem] : []) {
+      const contract = row?.symbol ?? symbol;
+      if (!contract || (symbol && symbol !== contract)) continue;
+      rates.set(contract, normalizeFunding(
+        toNum(row.lastFundingRate), hours.get(contract), 'binance_funding_info', toNum(row.time), now(),
+      ));
+    }
+    return rates;
   }
 
   async function fetchBulkPerpMarkets(signal?: AbortSignal): Promise<BulkPerpSnapshotResult> {
@@ -365,8 +425,15 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
       try {
         const list = await fn();
         rows.push(...list);
-        venueStatus[venue] = { ok: true, at: now(), cooldownUntil: null, error: null };
+        const missingSize = list.filter(r => r.oiContracts != null && r.contractSize == null).length;
+        const missingHours = list.filter(r => r.fundingRateRaw != null && r.fundingIntervalHours == null).length;
+        const warnings = [
+          missingSize ? `${missingSize} 个合约缺有效乘数，OI 未知` : '',
+          missingHours ? `${missingHours} 个合约缺结算周期，费率未折算` : '',
+        ].filter(Boolean);
+        venueStatus[venue] = { ok: !warnings.length, at: now(), cooldownUntil: null, error: warnings.join('，') || null };
       } catch (error) {
+        if (signal?.aborted) return;
         let cdUntil: number | null = null;
         if (error instanceof HttpStatusError && (error.status === 429 || error.status === 418 || error.status === 451)) {
           cdUntil = setCooldown(cdKey, error.retryAfterMs ?? (error.status === 451 ? 15 * 60_000 : VENUE_COOLDOWN_MS));
@@ -435,6 +502,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
       // Bybit: category=linear 单次返回按币 OI、成交额与 24h 涨跌
       runVenue('bybit', async () => {
         const resp = await fetchJson<{
+          time?: number;
           retCode?: number;
           retMsg?: string;
           result?: {
@@ -444,6 +512,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
               markPrice?: string;
               price24hPcnt?: string;
               fundingRate?: string;
+              fundingIntervalHour?: string;
               openInterest?: string;
               openInterestValue?: string;
               turnover24h?: string;
@@ -451,6 +520,11 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
           };
         }>('https://api.bybit.com/v5/market/tickers?category=linear', {}, DEFAULT_TIMEOUT_MS, signal);
         if (resp.retCode === 10006) throw new HttpStatusError(429, 'Bybit 10006 限流');
+        if (resp.retCode !== undefined && resp.retCode !== 0) throw new Error('Bybit tickers 不可用');
+        const observedAt = resp.time === undefined ? at : toNum(resp.time);
+        if (!isFreshPerpTime(observedAt, now())) throw new Error('Bybit tickers 来源时间无效或过期');
+        const needsSpecs = resp.result?.list?.some(t => t.fundingIntervalHour == null && toNum(t.fundingRate) !== null);
+        const specs = needsSpecs && !signal?.aborted ? await contractSpecs('bybit', signal) : null;
         const out: BulkMarketVenueRow[] = [];
         for (const item of resp.result?.list ?? []) {
           if (!item.symbol || !item.symbol.endsWith('USDT')) continue;
@@ -459,6 +533,8 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
           const price = toNum(item.markPrice) ?? toNum(item.lastPrice);
           const pcnt = toNum(item.price24hPcnt);
           const fr = toNum(item.fundingRate);
+          const hasTickerHours = item.fundingIntervalHour != null;
+          const hours = hasTickerHours ? toNum(item.fundingIntervalHour) : specs?.get(item.symbol)?.fundingIntervalHours;
           const oiCoin = toNum(item.openInterest);
           const oiUsd = toNum(item.openInterestValue);
           out.push({
@@ -467,30 +543,28 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
             base,
             price,
             change24hPct: pcnt !== null ? pcnt * 100 : null,
-            fundingRate8h: fr,
-            fundingAnnualizedPct: fr !== null ? fr * (8760 / 8) * 100 : null,
+            ...normalizeFunding(fr, hours, hasTickerHours ? 'bybit_ticker' : 'bybit_instruments', observedAt, now()),
             oiCoin,
             oiUsd,
             volume24hUsd: toNum(item.turnover24h),
-            updatedAt: at,
+            updatedAt: observedAt,
           });
         }
         return out;
       }),
 
-      // Gate: futures/usdt/tickers
+      // Gate: total_size 是张数，contracts.quanto_multiplier 是每张基础币数。
       runVenue('gate', async () => {
-        const list = await fetchJson<Array<{
+        const [specs, list] = await Promise.all([contractSpecs('gate', signal), fetchJson<Array<{
           contract?: string;
           last?: string;
           mark_price?: string;
           change_percentage?: string;
           funding_rate?: string;
           total_size?: string;
-          quanto_multiplier?: string;
           volume_24h_quote?: string;
           volume_24h_settle?: string;
-        }>>('https://api.gateio.ws/api/v4/futures/usdt/tickers', {}, DEFAULT_TIMEOUT_MS, signal);
+        }>>('https://api.gateio.ws/api/v4/futures/usdt/tickers', {}, DEFAULT_TIMEOUT_MS, signal)]);
         const out: BulkMarketVenueRow[] = [];
         for (const item of Array.isArray(list) ? list : []) {
           if (!item.contract || !item.contract.endsWith('_USDT')) continue;
@@ -498,8 +572,11 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
           if (!base) continue;
           const price = toNum(item.mark_price) ?? toNum(item.last);
           const totalSize = toNum(item.total_size);
-          const mult = toNum(item.quanto_multiplier) ?? 1;
-          const oiCoin = totalSize !== null && mult > 0 ? totalSize * mult : null;
+          const spec = specs.get(item.contract);
+          const contractSize = toNum(spec?.contractSize);
+          const oiContracts = totalSize !== null && totalSize >= 0 ? totalSize : null;
+          const coins = oiContracts !== null && contractSize !== null && contractSize > 0 ? oiContracts * contractSize : null;
+          const oiCoin = coins !== null && Number.isFinite(coins) ? coins : null;
           const fr = toNum(item.funding_rate);
           out.push({
             exchange: 'gate',
@@ -507,10 +584,11 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
             base,
             price,
             change24hPct: toNum(item.change_percentage),
-            fundingRate8h: fr,
-            fundingAnnualizedPct: fr !== null ? fr * (8760 / 8) * 100 : null,
+            ...normalizeFunding(fr, spec?.fundingIntervalHours, 'gate_contracts', at, now()),
+            oiContracts,
+            contractSize,
             oiCoin,
-            oiUsd: oiCoin !== null && price !== null ? oiCoin * price : null,
+            oiUsd: oiCoin !== null && price !== null && price > 0 && Number.isFinite(oiCoin * price) ? oiCoin * price : null,
             volume24hUsd: toNum(item.volume_24h_quote) ?? toNum(item.volume_24h_settle),
             updatedAt: at,
           });
@@ -550,8 +628,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
             base: name,
             price,
             change24hPct: price !== null && prevDay !== null && prevDay > 0 ? ((price - prevDay) / prevDay) * 100 : null,
-            fundingRate8h: fr1h !== null ? fr1h * 8 : null,
-            fundingAnnualizedPct: fr1h !== null ? fr1h * 8760 * 100 : null,
+            ...normalizeFunding(fr1h, 1, 'hyperliquid', at, now()),
             oiCoin,
             oiUsd: oiCoin !== null && price !== null ? oiCoin * price : null,
             volume24hUsd: toNum(ctx.dayNtlVlm),
@@ -563,12 +640,13 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
 
       // Binance: ticker/24hr（全市场 24h 涨跌与成交额）
       runVenue('binance', async () => {
-        const list = await fetchJson<Array<{
+        const [funding, list] = await Promise.all([fetchBinanceFunding(signal), fetchJson<Array<{
           symbol?: string;
           lastPrice?: string;
           priceChangePercent?: string;
           quoteVolume?: string;
-        }>>('https://fapi.binance.com/fapi/v1/ticker/24hr', {}, DEFAULT_TIMEOUT_MS, signal);
+        }>>('https://fapi.binance.com/fapi/v1/ticker/24hr', {}, DEFAULT_TIMEOUT_MS, signal)]);
+        if (signal) fundingByPoll.set(signal, funding);
         const out: BulkMarketVenueRow[] = [];
         for (const item of Array.isArray(list) ? list : []) {
           if (!item.symbol || !item.symbol.endsWith('USDT')) continue;
@@ -580,8 +658,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
             base,
             price: toNum(item.lastPrice),
             change24hPct: toNum(item.priceChangePercent),
-            fundingRate8h: null,
-            fundingAnnualizedPct: null,
+            ...(funding.get(item.symbol) ?? { fundingRate8h: null, fundingAnnualizedPct: null }),
             oiCoin: null,
             oiUsd: null,
             volume24hUsd: toNum(item.quoteVolume),
@@ -638,7 +715,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
     } else {
       try {
         const bnSym = `${cleanSym}USDT`;
-        const [klines, oiHist, liveOi, prem] = await Promise.all([
+        const [klines, oiHist, liveOi, funding] = await Promise.all([
           fetchJson<unknown[]>(
             `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(bnSym)}&interval=${binanceInterval(interval)}&limit=${safeLimit}`,
             {},
@@ -657,12 +734,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
             6_000,
             signal,
           ).catch(() => null),
-          fetchJson<{ lastFundingRate?: string }>(
-            `https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${encodeURIComponent(bnSym)}`,
-            {},
-            6_000,
-            signal,
-          ).catch(() => null),
+          (signal && fundingByPoll.get(signal)) ?? fetchBinanceFunding(signal, bnSym),
         ]);
         const oiByBucket = new Map<number, { oiCoin: number | null; oiUsd: number | null }>();
         for (const item of Array.isArray(oiHist) ? oiHist : []) {
@@ -693,11 +765,16 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
           });
         }
         const latestOiCoin = toNum(liveOi?.openInterest) ?? bars.at(-1)?.oiCoin ?? null;
-        const latestFunding8h = toNum(prem?.lastFundingRate);
+        const current = funding.get(bnSym);
+        const latestFunding8h = current && isFreshPerpTime(current.fundingAt, now()) ? current.fundingRate8h : null;
         if (bars.length > 0) {
           const lastBar = bars[bars.length - 1]!;
-          if (lastBar.oiCoin === null && latestOiCoin !== null) lastBar.oiCoin = latestOiCoin;
-          if (lastBar.fundingRate8h === null && latestFunding8h !== null) lastBar.fundingRate8h = latestFunding8h;
+          if (lastBar.bucketTs === Math.floor(now() / step) * step && lastBar.oiCoin === null) lastBar.oiCoin = latestOiCoin;
+          if (current?.fundingAt && latestFunding8h !== null && lastBar.bucketTs === Math.floor(now() / step) * step
+            && lastBar.bucketTs === Math.floor(current.fundingAt / step) * step) {
+            lastBar.fundingRate8h = latestFunding8h;
+            lastBar.fundingAt = current.fundingAt;
+          }
         }
         results.push({ exchange: 'binance', ok: bars.length > 0, bars, latestOiCoin, latestFunding8h, error: bars.length ? null : '无 Binance 合约数据' });
       } catch (error) {
@@ -843,70 +920,65 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
     return results;
   }
 
-  async function scanErc20Transfers(params: {
-    chainId: TokenRegimeChainId;
-    tokenAddress: string;
-    decimals: number;
-    cursorBlock: number | null;
-    cursorBlockHash: string | null;
-    signal?: AbortSignal;
-  }): Promise<OnchainTransferScanOutput> {
+  async function scanErc20Transfers(
+    params: Parameters<TokenRegimeClients['scanErc20Transfers']>[0],
+  ): Promise<OnchainTransferScanOutput> {
     const addr = normalizeEvmAddress(params.tokenAddress);
-    const meta = TOKEN_REGIME_CHAIN_META[params.chainId];
+    const signal = anySignal([params.signal], RPC_TOTAL_BUDGET_MS);
+    const hashRe = /^0x[0-9a-f]{64}$/i;
+    async function readBlock(height: number) {
+      const { result } = await rpcCall<{ hash?: string; number?: string; timestamp?: string } | null>(
+        params.chainId, 'eth_getBlockByNumber', [`0x${height.toString(16)}`, false], 'rpc', signal,
+      );
+      const timestamp = Number(result?.timestamp) * 1_000;
+      if (!result?.hash || !hashRe.test(result.hash) || (result.number !== undefined && Number(result.number) !== height)
+        || !Number.isSafeInteger(timestamp) || timestamp <= 0 || timestamp > now() + 60_000) {
+        throw new Error(`区块 ${height} 头或时间无效`);
+      }
+      return { hash: result.hash.toLowerCase(), timestamp };
+    }
     try {
-      const latestHex = await rpcCall<string>(params.chainId, 'eth_blockNumber', [], 'rpc', params.signal);
+      const latestHex = await rpcCall<string>(params.chainId, 'eth_blockNumber', [], 'rpc', signal);
       const latestBlock = Number(BigInt(latestHex.result));
-      if (!Number.isSafeInteger(latestBlock) || latestBlock <= 0) {
-        throw new Error('eth_blockNumber 返回无效区块高度');
+      if (!Number.isSafeInteger(latestBlock) || latestBlock <= 0 || latestBlock < (params.cursorBlock ?? 0)) {
+        throw new Error('RPC 链头无效或落后于扫描游标');
       }
 
-      // L213 轻量重组检出：检查上次游标区块哈希是否发生变化
       let reorgDetected = false;
-      let startBlock: number;
+      let observedCursorHash: string | null = null;
+      let firstBlock: number;
       if (params.cursorBlock !== null && params.cursorBlock > 0) {
         if (params.cursorBlockHash) {
-          try {
-            const blk = await rpcCall<{ hash?: string } | null>(
-              params.chainId,
-              'eth_getBlockByNumber',
-              [`0x${params.cursorBlock.toString(16)}`, false],
-              'rpc',
-              params.signal,
-            );
-            if (blk.result?.hash && blk.result.hash.toLowerCase() !== params.cursorBlockHash.toLowerCase()) {
-              reorgDetected = true;
-            }
-          } catch { /* best effort */ }
+          const prev = await readBlock(params.cursorBlock);
+          observedCursorHash = prev.hash;
+          reorgDetected = prev.hash !== params.cursorBlockHash.toLowerCase();
         }
-        const backtrack = reorgDetected ? 12 : TOKEN_REGIME_LOG_OVERLAP_BLOCKS;
-        startBlock = Math.max(1, params.cursorBlock - backtrack);
+        firstBlock = Math.max(1, params.cursorBlock + 1 - (reorgDetected ? 12 : TOKEN_REGIME_LOG_OVERLAP_BLOCKS));
       } else {
-        startBlock = Math.max(1, latestBlock - TOKEN_REGIME_LOG_COLD_START_LOOKBACK_BLOCKS);
+        firstBlock = params.pendingStart ?? Math.max(1, latestBlock - TOKEN_REGIME_LOG_COLD_START_LOOKBACK_BLOCKS + 1);
+        if (firstBlock > latestBlock) throw new Error('RPC 链头落后于待扫描起点');
       }
-
-      const maxSpan = TOKEN_REGIME_LOG_CHUNK_BLOCKS * TOKEN_REGIME_LOG_MAX_CHUNKS_PER_POLL;
-      let truncated = false;
-      if (latestBlock - startBlock + 1 > maxSpan) {
-        startBlock = latestBlock - maxSpan + 1;
-        truncated = true;
-      }
-
+      // 密集转账还要读取事件所在块的时间。失败后先用一片恢复推进，不能跳过慢区间。
+      const budget = TOKEN_REGIME_LOG_CHUNK_BLOCKS * (params.retrySingleChunk ? 1 : TOKEN_REGIME_LOG_MAX_CHUNKS_PER_POLL);
+      const lastBlock = Math.min(latestBlock, firstBlock + budget - 1);
+      const tip = await readBlock(lastBlock);
+      const first = firstBlock === lastBlock ? tip : await readBlock(firstBlock);
+      if (first.timestamp > tip.timestamp) throw new Error('扫描区间的区块时间倒退');
+      // 首尾区块有效且尚未取日志时固定冷启动起点，失败或重启不能随链头向后漂移。
+      if (params.cursorBlock === null && params.pendingStart == null) params.onColdStart?.(firstBlock);
+      const headers = new Map([[firstBlock, first], [lastBlock, tip]]);
       const events: RawTransferLog[] = [];
-      let scannedTo = startBlock - 1;
       let endpointLabel = latestHex.endpointLabel;
-      const nowMs = now();
-
-      for (let chunk = 0; chunk < TOKEN_REGIME_LOG_MAX_CHUNKS_PER_POLL; chunk++) {
-        const fromBlock = startBlock + chunk * TOKEN_REGIME_LOG_CHUNK_BLOCKS;
-        if (fromBlock > latestBlock) break;
-        const toBlock = Math.min(latestBlock, fromBlock + TOKEN_REGIME_LOG_CHUNK_BLOCKS - 1);
+      for (let fromBlock = firstBlock; fromBlock <= lastBlock; fromBlock += TOKEN_REGIME_LOG_CHUNK_BLOCKS) {
+        const toBlock = Math.min(lastBlock, fromBlock + TOKEN_REGIME_LOG_CHUNK_BLOCKS - 1);
         const logRes = await rpcCall<Array<{
-          address?: string;
-          topics?: string[];
-          data?: string;
-          blockNumber?: string;
-          transactionHash?: string;
-          logIndex?: string;
+          address: string;
+          topics: string[];
+          data: string;
+          blockNumber: string;
+          blockHash?: string;
+          transactionHash: string;
+          logIndex: string;
           removed?: boolean;
         }>>(
           params.chainId,
@@ -918,69 +990,69 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
             toBlock: `0x${toBlock.toString(16)}`,
           }],
           'logs',
-          params.signal,
+          signal,
         );
         endpointLabel = logRes.endpointLabel;
-        scannedTo = toBlock;
-
-        for (const log of logRes.result ?? []) {
-          if (log.removed === true) continue;
-          if (!log.topics || log.topics.length < 3 || !log.transactionHash || !log.blockNumber) continue;
-          const fromHex = log.topics[1]!;
-          const toHex = log.topics[2]!;
-          if (fromHex.length < 42 || toHex.length < 42) continue;
-          const fromAddress = `0x${fromHex.slice(-40).toLowerCase()}`;
-          const toAddress = `0x${toHex.slice(-40).toLowerCase()}`;
-          const rawData = typeof log.data === 'string' ? log.data.trim() : '';
-          let rawVal: bigint | null = null;
-          if (/^0x[0-9a-fA-F]{64,}$/.test(rawData)) {
-            rawVal = decodeUint256(rawData, 0);
-          } else if (/^0x[0-9a-fA-F]+$/.test(rawData)) {
-            try { rawVal = BigInt(rawData); } catch { rawVal = null; }
-          } else if (rawData) {
-            rawVal = parseRawBigInt(rawData);
+        if (!Array.isArray(logRes.result)) throw new Error('RPC 日志响应无效');
+        const logs = logRes.result.filter(log => !log.removed);
+        const missing = new Set<number>();
+        for (const log of logs) {
+          const block = Number(log.blockNumber);
+          if (!Number.isSafeInteger(block) || block < fromBlock || block > toBlock
+            || log.address?.toLowerCase() !== addr || log.topics?.[0]?.toLowerCase() !== ERC20_TRANSFER_TOPIC
+            || !hashRe.test(log.topics[1]!) || !hashRe.test(log.topics[2]!) || !hashRe.test(log.transactionHash)
+            || !/^0x[0-9a-f]+$/i.test(log.logIndex) || !Number.isSafeInteger(Number(log.logIndex))
+            || !/^0x[0-9a-f]{1,64}$/i.test(log.data)) {
+            throw new Error('Transfer 日志身份、位置或数量无效');
           }
-          if (rawVal === null || rawVal <= 0n) continue;
-          const amountTokens = scaleBigInt(rawVal, params.decimals, 6);
-          if (!Number.isFinite(amountTokens) || amountTokens <= 0) continue;
-          const blockNum = Number(BigInt(log.blockNumber));
-          const logIndex = log.logIndex ? Number(BigInt(log.logIndex)) : 0;
-          const approxTs = nowMs - Math.max(0, latestBlock - blockNum) * meta.blockTimeSec * 1_000;
+          if (!headers.has(block)) missing.add(block);
+        }
+        // 同块多个事件只读一次块头。不能用当前时间和平均出块速度反推历史转账时刻。
+        const heights = [...missing];
+        for (let i = 0; i < heights.length; i += 4) {
+          await Promise.all(heights.slice(i, i + 4).map(async height => headers.set(height, await readBlock(height))));
+        }
+        for (const log of logs) {
+          const blockNumber = Number(log.blockNumber);
+          const header = headers.get(blockNumber)!;
+          if ((log.blockHash && header.hash !== log.blockHash.toLowerCase())
+            || header.timestamp < first.timestamp || header.timestamp > tip.timestamp) {
+            throw new Error('Transfer 与规范区块不一致');
+          }
+          const amountTokens = scaleBigInt(BigInt(log.data), params.decimals, params.decimals);
+          if (amountTokens === 0) continue;
           events.push({
             chainId: params.chainId,
             tokenAddress: addr,
             txHash: log.transactionHash.toLowerCase(),
-            logIndex,
-            blockNumber: blockNum,
-            timestamp: approxTs,
-            fromAddress,
-            toAddress,
+            logIndex: Number(log.logIndex),
+            blockNumber,
+            timestamp: header.timestamp,
+            fromAddress: `0x${log.topics[1]!.slice(-40).toLowerCase()}`,
+            toAddress: `0x${log.topics[2]!.slice(-40).toLowerCase()}`,
             amountTokens,
           });
         }
       }
-
-      let lastBlockHash: string | null = null;
-      if (scannedTo > 0) {
-        try {
-          const tip = await rpcCall<{ hash?: string } | null>(
-            params.chainId,
-            'eth_getBlockByNumber',
-            [`0x${scannedTo.toString(16)}`, false],
-            'rpc',
-            params.signal,
-          );
-          lastBlockHash = tip.result?.hash?.toLowerCase() ?? null;
-        } catch { /* ignore */ }
+      const [confirmed, previous] = await Promise.all([
+        readBlock(lastBlock),
+        observedCursorHash && params.cursorBlock !== null && params.cursorBlock !== lastBlock
+          ? readBlock(params.cursorBlock) : null,
+      ]);
+      if (confirmed.hash !== tip.hash || confirmed.timestamp !== tip.timestamp
+        || (observedCursorHash && (previous ?? confirmed).hash !== observedCursorHash)) {
+        throw new Error('日志扫描期间发生重组，保留原游标');
       }
-
       return {
         ok: true,
         events,
-        lastBlock: scannedTo > 0 ? scannedTo : latestBlock,
-        lastBlockHash,
+        firstBlock,
+        firstBlockAt: first.timestamp,
+        lastBlockAt: tip.timestamp,
+        lastBlock,
+        lastBlockHash: tip.hash,
         reorgDetected,
-        truncated,
+        truncated: lastBlock < latestBlock,
         endpointLabel,
         error: null,
       };
@@ -997,7 +1069,6 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
       };
     }
   }
-
   async function fetchHolders(params: {
     chainId: TokenRegimeChainId;
     tokenAddress: string;
@@ -1056,6 +1127,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
           };
         }
       } catch (error) {
+        params.signal?.throwIfAborted();
         if (error instanceof HttpStatusError && (error.status === 401 || error.status === 403 || error.status === 429)) {
           setCooldown(bsCooldownKey, BLOCKSCOUT_COOLDOWN_MS);
         } else {
@@ -1128,9 +1200,12 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
     }
   }
 
-  async function fetchDexScreenerBatch(addresses: readonly string[], signal?: AbortSignal): Promise<DexTokenBatchResult> {
+  async function fetchDexScreenerBatch(bindings: readonly DexBinding[], signal?: AbortSignal): Promise<DexTokenBatchResult> {
     const byAddress: DexTokenBatchResult['byAddress'] = new Map();
-    const clean = [...new Set(addresses.filter(isValidEvmAddress).map(normalizeEvmAddress))];
+    const valid = bindings.filter(b => isValidEvmAddress(b.tokenAddress));
+    const wanted = new Set(valid.map(dexBindingKey));
+    // 公开接口只接受地址串，同址多链复用同一次请求。应答仍须逐池核对绑定。
+    const clean = [...new Set(valid.map(b => normalizeEvmAddress(b.tokenAddress)))];
     if (clean.length === 0) return { byAddress, error: null };
     if (isCooling('dexscreener')) {
       return { byAddress, error: 'DexScreener 冷却中' };
@@ -1157,70 +1232,46 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
           }>;
         }>(`https://api.dexscreener.com/latest/dex/tokens/${batch.join(',')}`, {}, DEFAULT_TIMEOUT_MS, signal);
 
-        const grouped = new Map<string, DexPoolEntry[]>();
-        for (const p of resp?.pairs ?? []) {
-          const baseAddr = p.baseToken?.address ? normalizeEvmAddress(p.baseToken.address) : '';
-          if (!baseAddr || !batch.includes(baseAddr)) continue;
+        if (!Array.isArray(resp?.pairs)) throw new Error('DexScreener 缺少池列表');
+        const seen = new Set<string>();
+        for (const p of resp.pairs) {
+          if (typeof p.baseToken?.address !== 'string' || typeof p.chainId !== 'string' || typeof p.pairAddress !== 'string') continue;
+          const baseAddr = normalizeEvmAddress(p.baseToken.address);
+          if (!batch.includes(baseAddr)) continue;
           const cid = chainIdFromDexScreener(p.chainId);
           if (!cid) continue;
-          const liq = toNum(p.liquidity?.usd) ?? 0;
+          const key = dexBindingKey({ chainId: cid, tokenAddress: baseAddr });
+          if (!wanted.has(key)) continue;
+          const pairAddress = normalizeEvmAddress(p.pairAddress);
+          if (!pairAddress) continue;
+          const liq = requireDexMetric(p.liquidity?.usd, 'liquidity.usd');
           if (liq < 1_000) continue;
+          const identity = `${key}:${pairAddress}`;
+          if (seen.has(identity)) continue;
+          seen.add(identity);
           const entry: DexPoolEntry = {
             dexId: p.dexId || 'dex',
-            pairAddress: p.pairAddress || '',
+            pairAddress,
             chainId: cid,
+            tokenAddress: baseAddr,
             quoteSymbol: p.quoteToken?.symbol || 'USD',
             priceUsd: toNum(p.priceUsd),
             liquidityUsd: liq,
-            volumeM5: toNum(p.volume?.m5) ?? 0,
-            volumeH1: toNum(p.volume?.h1) ?? 0,
-            volumeH6: toNum(p.volume?.h6) ?? 0,
-            volumeH24: toNum(p.volume?.h24) ?? 0,
-            buysM5: Math.max(0, Math.round(toNum(p.txns?.m5?.buys) ?? 0)),
-            sellsM5: Math.max(0, Math.round(toNum(p.txns?.m5?.sells) ?? 0)),
-            buysH1: Math.max(0, Math.round(toNum(p.txns?.h1?.buys) ?? 0)),
-            sellsH1: Math.max(0, Math.round(toNum(p.txns?.h1?.sells) ?? 0)),
-            buysH24: Math.max(0, Math.round(toNum(p.txns?.h24?.buys) ?? 0)),
-            sellsH24: Math.max(0, Math.round(toNum(p.txns?.h24?.sells) ?? 0)),
+            volumeM5: requireDexMetric(p.volume?.m5, 'volume.m5'),
+            volumeH1: requireDexMetric(p.volume?.h1, 'volume.h1'),
+            volumeH6: requireDexMetric(p.volume?.h6, 'volume.h6'),
+            volumeH24: requireDexMetric(p.volume?.h24, 'volume.h24'),
+            buysM5: requireDexMetric(p.txns?.m5?.buys, 'txns.m5.buys'),
+            sellsM5: requireDexMetric(p.txns?.m5?.sells, 'txns.m5.sells'),
+            buysH1: requireDexMetric(p.txns?.h1?.buys, 'txns.h1.buys'),
+            sellsH1: requireDexMetric(p.txns?.h1?.sells, 'txns.h1.sells'),
+            buysH24: requireDexMetric(p.txns?.h24?.buys, 'txns.h24.buys'),
+            sellsH24: requireDexMetric(p.txns?.h24?.sells, 'txns.h24.sells'),
             fdvUsd: toNum(p.fdv),
           };
-          const arr = grouped.get(baseAddr) ?? [];
-          arr.push(entry);
-          grouped.set(baseAddr, arr);
-        }
-
-        for (const [addr, pools] of grouped) {
-          pools.sort((a, b) => b.liquidityUsd - a.liquidityUsd);
-          const top5 = pools.slice(0, 5);
-          const sum = {
-            liquidityUsd: 0,
-            volumeM5: 0,
-            volumeH1: 0,
-            volumeH6: 0,
-            volumeH24: 0,
-            buysM5: 0,
-            sellsM5: 0,
-            buysH1: 0,
-            sellsH1: 0,
-            buysH24: 0,
-            sellsH24: 0,
-            fdvUsd: top5.find(x => x.fdvUsd !== null)?.fdvUsd ?? null,
-            pools: top5,
-          };
-          for (const pool of top5) {
-            sum.liquidityUsd += pool.liquidityUsd;
-            sum.volumeM5 += pool.volumeM5;
-            sum.volumeH1 += pool.volumeH1;
-            sum.volumeH6 += pool.volumeH6;
-            sum.volumeH24 += pool.volumeH24;
-            sum.buysM5 += pool.buysM5;
-            sum.sellsM5 += pool.sellsM5;
-            sum.buysH1 += pool.buysH1;
-            sum.sellsH1 += pool.sellsH1;
-            sum.buysH24 += pool.buysH24;
-            sum.sellsH24 += pool.sellsH24;
-          }
-          byAddress.set(addr, sum);
+          const group = byAddress.get(key);
+          if (group) group.pools.push(entry);
+          else byAddress.set(key, { pools: [entry] });
         }
       }
       return { byAddress, error: null };
@@ -1228,7 +1279,7 @@ export function createTokenRegimeClients(options: TokenRegimeClientOptions = {})
       if (error instanceof HttpStatusError && error.status === 429) {
         setCooldown('dexscreener', error.retryAfterMs ?? DEX_COOLDOWN_MS);
       }
-      return { byAddress, error: sanitizeTokenRegimeError(error, 'DexScreener 批量读取失败') };
+      return { byAddress: new Map(), error: sanitizeTokenRegimeError(error, 'DexScreener 批量读取失败') };
     }
   }
 

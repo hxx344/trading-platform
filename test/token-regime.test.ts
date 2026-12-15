@@ -48,6 +48,10 @@ function baseEvalInput(overrides: Partial<RegimeEvaluationInput> = {}): RegimeEv
     fundingSpreadAnnPct: 10,
     fundingVenueCount: 3,
     hasOnchainBinding: true,
+    flowCoverage: {
+      from: Date.UTC(2026, 11, 10, 12), through: Date.UTC(2026, 11, 11, 12),
+      complete1h: true, complete24h: true, detail: '完整',
+    },
     cexInflow24hUsd: 20_000,
     cexNetInflow24hUsd: 5_000,
     cexInflow1hUsd: 0,
@@ -371,6 +375,22 @@ test('4h 14 天回补与节流：避免 1h 仅 4 天窗口失真，且单所无�
   });
 });
 
+test('控盘主升与高位洗盘不使用未覆盖窗口的零值或大额记录', () => {
+  for (const drawdown of [1, 12]) {
+    const input = baseEvalInput({
+      drawdownFromHighPct: drawdown, pricePercentile14d: 80, change24hPct: 8, oiChange24hPct: 6,
+      cexNetInflow24hUsd: 0, cexInflow1hUsd: 500_000, mmOrTreasuryInflow24hUsd: 200_000,
+      flowCoverage: { from: null, through: null, complete1h: false, complete24h: false, detail: 'RPC 不可用' },
+    });
+    const result = evaluateTokenRegime(input);
+    assert.equal(result.candidate, drawdown === 1 ? 'controlled_markup' : 'high_washout');
+    assert.deepEqual(result.evidences.filter(e => e.dimension === 'onchain').map(e => e.stance), ['neutral']);
+    const partial = evaluateTokenRegime({ ...input, flowCoverage: { ...input.flowCoverage, complete1h: true } });
+    assert.ok(partial.evidences.some(e => e.summary.includes('1h CEX 充所')));
+    assert.ok(!partial.evidences.some(e => /24h CEX 净流入|24h 做市商/.test(e.summary)));
+  }
+});
+
 test('防抖状态机：常规切换需连续 2 轮，高危派发（充所+OI骤降）0 延迟立即迁移', () => {
   const t0 = 1_700_000_000_000;
   let state = { confirmed: 'controlled_markup' as const, confirmedSince: t0 - 3_600_000, pendingCandidate: null, pendingCount: 0 };
@@ -611,6 +631,11 @@ test('HTTP 会话鉴权铁律：网页会话 200，只读令牌一律 403 read_o
       assert.equal(saveTokenRes.status, 200);
 
       const unknownSender = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+      store.upsertOnchainCursor({
+        chainId: 1, tokenId: 'cap', tokenAddress: '0x99991c6aabba5a096f24f250b73580f5179b9999',
+        decimals: 18, firstBlock: 1, lastBlock: 101, lastBlockHash: `0x${'11'.repeat(32)}`, lastScanAt: now,
+        lastError: null, coveredFrom: now - 86_400_000, coveredTo: now,
+      });
       store.insertOnchainTransfers([{
         chainId: 1,
         tokenId: 'cap',
@@ -774,6 +799,7 @@ test('R2 审查 P1/P2 回归：真实 JSON-RPC 十六进制 Transfer 日志解�
   const padTopic = (addr: string) => `0x${'0'.repeat(24)}${addr.slice(2).toLowerCase()}`;
 
   const rpcClients = createTokenRegimeClients({
+    now: () => (1_797_000_000 + 12 * 0x100) * 1_000,
     rpcUrls: { 1: ['https://mock-eth-rpc.local'] },
     fetchImpl: async (_url: string, init?: RequestInit) => {
       const req = JSON.parse(String(init?.body ?? '{}')) as { method?: string; params?: unknown[] };
@@ -783,7 +809,8 @@ test('R2 审查 P1/P2 回归：真实 JSON-RPC 十六进制 Transfer 日志解�
       if (req.method === 'eth_getBlockByNumber') {
         const blk = String(req.params?.[0] ?? '');
         const hash = blk === '0xf0' ? `0x${'22'.repeat(32)}` : `0x${'33'.repeat(32)}`;
-        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { hash } }), { status: 200 });
+        const timestamp = `0x${(1_797_000_000 + 12 * Number(blk)).toString(16)}`;
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { hash, number: blk, timestamp } }), { status: 200 });
       }
       if (req.method === 'eth_getLogs') {
         return new Response(JSON.stringify({
@@ -828,6 +855,7 @@ test('R2 审查 P1/P2 回归：真实 JSON-RPC 十六进制 Transfer 日志解�
     assert.equal(scan.events[0]?.fromAddress, fromAddr);
     assert.equal(scan.events[0]?.toAddress, toAddr);
     assert.equal(scan.events[0]?.amountTokens, 250_000);
+    assert.equal(scan.events[0]?.timestamp, (1_797_000_000 + 12 * 0xf8) * 1_000);
   } finally {
     await rpcClients.close();
   }

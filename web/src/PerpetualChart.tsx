@@ -135,10 +135,11 @@ function PerpetualChart({ selection, snapshot, active, now, onSelectionChange, o
   const [cursorTime, setCursorTime] = useState<number | null>(null);
   const [copied, setCopied] = useState({ key: '', message: '' });
   const [recordsOpen, setRecordsOpen] = useState(false), [recordPage, setRecordPage] = useState(0);
-  const pair = useMemo<FundingHistoryPairRequest>(() => ({ base: selection.base, longKey: selection.longKey, shortKey: selection.shortKey }), [selection.base, selection.longKey, selection.shortKey]);
-  const pairs = useMemo(() => [pair], [pair]);
   const quotes = useMemo(() => [selection.longKey, selection.shortKey].map(key => snapshot?.quotes.find(quote => keyOf(quote) === key && quote.base === selection.base)), [snapshot, selection.longKey, selection.shortKey, selection.base]);
   const [longQuote, shortQuote] = quotes;
+  const pair = useMemo<FundingHistoryPairRequest>(() => ({ base: selection.base, longKey: selection.longKey, shortKey: selection.shortKey,
+    longListedAt: longQuote?.listedAt, shortListedAt: shortQuote?.listedAt }), [selection.base, selection.longKey, selection.shortKey, longQuote?.listedAt, shortQuote?.listedAt]);
+  const pairs = useMemo(() => [pair], [pair]);
   const hasVariational = selection.longKey.startsWith('variational:') || selection.shortKey.startsWith('variational:');
   const usable = Boolean(!hasVariational && longQuote && shortQuote && longQuote.comparable !== false && shortQuote.comparable !== false && longQuote.historyIdentity !== null && shortQuote.historyIdentity !== null);
   const funding = usePerpetualFundingHistory(pairs, active && usable, onExpired);
@@ -244,7 +245,7 @@ function PerpetualChart({ selection, snapshot, active, now, onSelectionChange, o
     <details className="perp-chart-records" onToggle={event => setRecordsOpen(event.currentTarget.open)}><summary>每腿实际结算记录 <span>{analysis.longEvents.length} 条多腿 / {analysis.shortEvents.length} 条空腿</span></summary>
       {recordsOpen ? <><p>每次实际结算费率，未折算为 8h。正费率对多腿是支出、对空腿是收入；“—”表示该时刻无记录。</p><div className="perp-chart-table-wrap"><table><thead><tr><th>结算时刻 / 北京</th><th>多腿 / %</th><th>空腿 / %</th></tr></thead><tbody>{rawRows.slice(visibleRecordPage * 50, (visibleRecordPage + 1) * 50).map(row => <tr key={row.time}><th scope="row">{stamp(row.time)}</th><td>{percent(row.long)}</td><td>{percent(row.short)}</td></tr>)}</tbody></table>{!rawRows.length ? <p>暂未取得实际结算记录。</p> : null}</div><div className="perp-chart-record-pages"><button type="button" disabled={visibleRecordPage === 0} onClick={() => setRecordPage(visibleRecordPage - 1)}>上一页</button><span>{visibleRecordPage + 1} / {pages}</span><button type="button" disabled={visibleRecordPage + 1 >= pages} onClick={() => setRecordPage(visibleRecordPage + 1)}>下一页</button></div></> : null}
     </details>
-    <details className="perp-chart-method"><summary>研究口径与数据来源</summary><p>历史价格来自所选交易所的已闭合小时成交价，不是可成交盘口。当前多腿卖一、空腿买一单独列示，页面约每 20 秒应用最新行情。价格已按合约倍率归一，不重复换算；不同计价币没有历史汇率时不计算价差。</p><p>资金费统计窗口为（起点，共同截止]，共同截止取两腿查询覆盖结束的较早值。分母为单腿等名义金额；统计不含开平仓价差、手续费、滑点，也不是账户实际盈亏。查询覆盖、窗口前真实结算及每日双腿记录用于核对数据，不能证明交易所没有遗漏结算。</p><p>正收益日占比 = 净资金费大于零的天数 ÷ 完整窗口天数；零不算正收益日。完整窗口不足时仅展示可核对的完整天，不补零，不计算总体稳定度。回撤为真实结算累计从历史高点到之后低点的最大下降，含窗口起点零值；不是未来盈利概率。</p><p>多腿历史覆盖 {stamp(longHistory?.coverage?.from)} — {stamp(longHistory?.coverage?.to)}；空腿 {stamp(shortHistory?.coverage?.from)} — {stamp(shortHistory?.coverage?.to)}。资金费最近查询 {stamp(funding.report?.generatedAt)}；价格最近查询 {stamp(prices.report?.generatedAt)}。时间存储为 UTC epoch，页面统一显示北京时间。</p></details>
+    <details className="perp-chart-method"><summary>研究口径与数据来源</summary><p>历史价格来自所选交易所的已闭合小时成交价，不是可成交盘口。当前多腿卖一、空腿买一单独列示，页面约每 20 秒应用最新行情。价格已按合约倍率归一，不重复换算；不同计价币没有历史汇率时不计算价差。</p><p>资金费统计窗口为（起点，共同截止]，共同截止取两腿查询覆盖结束的较早值。分母为单腿等名义金额；统计不含开平仓价差、手续费、滑点，也不是账户实际盈亏。按两腿各自的历史结算间隔核对缺口。缺少结算的日期不计入有效天数，补齐后重新计算。</p><p>正收益日占比 = 净资金费大于零的天数 ÷ 完整窗口天数；零不算正收益日。完整窗口不足时仅展示可核对的完整天，不补零，不计算总体稳定度。回撤为真实结算累计从历史高点到之后低点的最大下降，含窗口起点零值；不是未来盈利概率。</p><p>多腿历史覆盖 {stamp(longHistory?.coverage?.from)} — {stamp(longHistory?.coverage?.to)}；空腿 {stamp(shortHistory?.coverage?.from)} — {stamp(shortHistory?.coverage?.to)}。资金费最近查询 {stamp(funding.report?.generatedAt)}；价格最近查询 {stamp(prices.report?.generatedAt)}。时间存储为 UTC epoch，页面统一显示北京时间。</p></details>
   </section>;
 }
 

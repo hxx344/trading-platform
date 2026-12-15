@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { createPerpetualPriceHistoryService } from '../../src/vendor/perpetual-price-history-service.mjs';
 import { candleKnown, mergeCandleBlocks } from '../../src/candle-blocks.ts';
 import { openPerpetualCache } from '../../src/monitor/perpetual-cache.ts';
+import { createPerpetualChangedPatch, withMarketMetadata } from '../../src/vendor/perpetual-stream.mjs';
 import { validatePerpetualPriceHistory, priceHistoryIsStale, perpetualPriceIdentity, PRICE_BLOCK_MS } from '../../src/vendor/perpetual-price-history.ts';
 
 const HOUR = 3_600_000, NOW = Date.UTC(2026, 9, 11, 12), quote = exchange => ({ exchange, symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT', multiplier: 1 });
@@ -24,6 +25,15 @@ function setup(t, options = {}) {
   return { service, quotes, markets, calls, advance: ms => { now += ms; }, read: (days = 7) => service.read({ pair, days }) };
 }
 async function finish(f) { for (let i = 0; i < 6; i++) { await f.service.collect(); await turn(); } }
+
+test('同名重上即使价格未变也把上市日传给页面，八项合约身份保持不变', () => {
+  const original = { ...quote('binance'), receivedAt: NOW, bid: 100 };
+  const before = withMarketMetadata(original, { ...original, listedAt: NOW - 1000 * HOUR });
+  const after = withMarketMetadata(before, { ...original, listedAt: NOW - HOUR });
+  assert.equal(after.historyIdentity, before.historyIdentity);
+  const delta = createPerpetualChangedPatch({}, new Map([[pair.longKey, after]]), new Map([[pair.longKey, before]]), [pair.longKey]);
+  assert.equal(delta.patches[0][1].listedAt, NOW - HOUR);
+});
 
 test('selected pair caches full 30d; window/direction changes reuse it and refresh only new closed hours', async t => {
   const f = setup(t);
@@ -184,6 +194,48 @@ test('durable cache survives restart and rejects changed identity', async t => {
   assert.equal(f2.read().legs[pair.longKey].points.length, 720); await f2.service.collect(); assert.equal(f2.calls.length, 0);
   f2.quotes[0] = { ...f2.quotes[0], multiplier: 1000 }; f2.markets.set(pair.longKey, f2.quotes[0]);
   assert.equal(f2.read().legs[pair.longKey].points.length, 0);
+});
+test('已确认上市日跨重启保留，目录缺值不误清，同名重上不再返回旧 720 根或复用旧块', async t => {
+  const disk = new Map(), first = NOW - 1000 * HOUR, next = NOW - 2 * HOUR;
+  const store = { loadPriceHistory: key => disk.has(key) ? [structuredClone(disk.get(key))] : [],
+    savePriceHistory: entry => disk.set(entry.key, structuredClone(entry)) };
+  const f = setup(t, { service: { store } });
+  f.markets.set(pair.longKey, { ...f.quotes[0], listedAt: first });
+  f.read(); await finish(f);
+  for (const listedAt of [undefined, null, NaN, 0, NOW + HOUR]) {
+    f.markets.set(pair.longKey, { ...f.quotes[0], listedAt });
+    const leg = f.read().legs[pair.longKey];
+    assert.equal(leg.points.length, 720); assert.equal(leg.listedAt, first);
+  }
+  await f.service.stop();
+  const restored = setup(t, { service: { store } });
+  const cached = restored.read().legs[pair.longKey];
+  assert.equal(cached.points.length, 720); assert.equal(cached.listedAt, first);
+  restored.markets.set(pair.longKey, { ...restored.quotes[0], listedAt: next });
+  const changed = restored.service.read({ pair, days: 30, knownBlocks: { [cached.identity]: '' } }).legs[pair.longKey];
+  assert.equal(changed.status, 'pending'); assert.deepEqual(changed.blocks, []);
+  assert.equal(disk.get(pair.longKey).value.listedAt, next);
+  assert.deepEqual(disk.get(pair.longKey).value.points, []);
+  assert.equal(restored.read().legs[pair.shortKey].points.length, 720);
+  await finish(restored);
+  assert.deepEqual(restored.read().legs[pair.longKey].points, points({ from: next, to: NOW }));
+  await restored.service.stop();
+  const again = setup(t, { service: { store } });
+  again.markets.set(pair.longKey, { ...again.quotes[0], listedAt: NOW - HOUR });
+  assert.deepEqual(again.read().legs[pair.longKey].points, []);
+});
+test('在途价格请求完成时目录已换代，旧收盘价不能写回缓存', async t => {
+  let resolve;
+  const saved = [], reader = (market, range) => market.exchange === 'binance'
+    ? new Promise(done => { resolve = () => done(points(range, 999)); }) : points(range);
+  const f = setup(t, { reader, service: { store: { savePriceHistory: entry => saved.push(structuredClone(entry)) } } });
+  f.markets.set(pair.longKey, { ...f.quotes[0], listedAt: NOW - 1000 * HOUR });
+  f.read(); const job = f.service.collect(); await turn();
+  f.markets.set(pair.longKey, { ...f.quotes[0], listedAt: NOW - HOUR });
+  resolve(); await job;
+  assert.ok(saved.filter(entry => entry.key === pair.longKey).every(entry => !entry.value.points.length));
+  assert.equal(f.read().legs[pair.longKey].listedAt, NOW - HOUR);
+  assert.deepEqual(f.read().legs[pair.longKey].points, []);
 });
 test('unsupported leg is explicit and does not retry each poll', async t => {
   const f = setup(t, { reader: async () => { throw Object.assign(Error('未接入'), { code: 'UNSUPPORTED' }); } });

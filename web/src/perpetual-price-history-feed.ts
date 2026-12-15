@@ -1,9 +1,19 @@
 // 改写自 project-aggregation 的 modules/monitor/lib/perpetual-price-history.ts（提交 c84ba27）。
 import type { FundingHistoryPairRequest } from '../../src/vendor/perpetual-funding-history.ts';
-import type { PriceHistoryDays } from '../../src/vendor/perpetual-price-history.ts';
+import { listingChanged, type PriceHistoryDays } from '../../src/vendor/perpetual-price-history.ts';
 import { ApiError } from './api.ts';
 import { decodePriceHistory, knownPriceBlocks, priceBlocksChanged, readSavedPriceLeg, restoredPriceReport, retainUnscannedPriceBlocks, unscannedPrices, type ChartPriceHistory, type perpetualPriceCache, type SavedPriceLegs } from './perpetual-price-candles.ts';
 import { backgroundReadDelay } from './read-activity.ts';
+
+function listing(pair: FundingHistoryPairRequest | null, key: string) {
+  return pair?.longKey === key ? pair.longListedAt : pair?.shortKey === key ? pair.shortListedAt : null;
+}
+
+export function priceMatchesListing(report: ChartPriceHistory, key: string, listedAt?: number | null) {
+  const leg = report.legs[key];
+  return !leg || listedAt == null || (!listingChanged(leg.listedAt, listedAt)
+    && (leg.points[0]?.time ?? Infinity) > listedAt && (report.unscanned[key]?.[0]?.time ?? Infinity) > listedAt);
+}
 
 interface PriceFeedOptions {
   load: (pair: FundingHistoryPairRequest, days: PriceHistoryDays, signal: AbortSignal, known: Record<string, string>) => Promise<unknown>;
@@ -46,7 +56,11 @@ export function startPerpetualPriceHistoryFeed(options: PriceFeedOptions) {
       if (!identity) continue;
       const restore = (entry: ReturnType<typeof cache.peek>) => {
         if (stopped || restoring !== token || !entry) return;
-        try { saved.set(key, readSavedPriceLeg(key, identity, entry, now())); }
+        try {
+          const leg = readSavedPriceLeg(key, identity, entry, now(), listing(pair, key));
+          saved.set(key, leg);
+          if (leg.listedAt !== entry.listedAt) cache.put(identity, leg);
+        }
         catch { cache.remove(identity); }
       };
       const memory = cache.peek(identity);
@@ -82,8 +96,18 @@ export function startPerpetualPriceHistoryFeed(options: PriceFeedOptions) {
       const legs = { ...incoming.legs }, unscanned: ChartPriceHistory['unscanned'] = {};
       for (const [key, leg] of Object.entries(legs)) {
         const previous = report?.legs[key], oldBlocks = saved.get(key), update = updates.get(key);
-        if (previous?.identity === leg.identity && (previous.points.length || report?.unscanned[key]?.length) && leg.from === null && (leg.status === 'pending' || leg.status === 'error')) {
-          legs[key] = { ...previous, status: leg.status, error: leg.error };
+        const listedAt = leg.listedAt ?? listing(requestedPair, key) ?? (previous?.identity === leg.identity ? previous.listedAt : null);
+        if (listingChanged(listing(requestedPair, key), listedAt) || (leg.points[0]?.time ?? Infinity) <= (listedAt ?? 0)) {
+          saved.delete(key); options.cache?.remove(leg.identity);
+          legs[key] = { ...leg, listedAt: listing(requestedPair, key), points: [], fetchedAt: null, from: null, to: null,
+            status: 'pending', error: '', backfillComplete: false };
+          continue;
+        }
+        if (listedAt != null && leg.listedAt == null) legs[key] = { ...leg, listedAt };
+        const sameListing = report && previous?.identity === leg.identity && priceMatchesListing(report, key, listedAt);
+        if (sameListing && previous && (previous.points.length || report?.unscanned[key]?.length)
+          && leg.from === null && (leg.status === 'pending' || leg.status === 'error')) {
+          legs[key] = { ...previous, listedAt, status: leg.status, error: leg.error };
           if (report?.unscanned[key]) unscanned[key] = report.unscanned[key];
           retained = true;
         }
@@ -92,9 +116,12 @@ export function startPerpetualPriceHistoryFeed(options: PriceFeedOptions) {
           if (cached.archived) { unscanned[key] = unscannedPrices(cached); retained = true; }
           if (priceBlocksChanged(oldBlocks, cached)) options.cache?.put(cached.identity, cached);
           saved.set(key, cached);
-        } else if (oldBlocks && (oldBlocks.identity !== leg.identity || leg.status === 'unsupported')) {
+        } else if (oldBlocks && (!sameListing || leg.status === 'unsupported')) {
           saved.delete(key);
           if (oldBlocks.identity === leg.identity) options.cache?.remove(leg.identity);
+        } else if (oldBlocks && oldBlocks.listedAt == null && listedAt != null) {
+          const current = { ...oldBlocks, listedAt };
+          saved.set(key, current); options.cache?.put(current.identity, current);
         }
       }
       report = { ...incoming, legs, unscanned };
@@ -117,8 +144,11 @@ export function startPerpetualPriceHistoryFeed(options: PriceFeedOptions) {
   }
   return {
     setSelection(value: FundingHistoryPairRequest | null, windowDays: PriceHistoryDays, currentIdentities: Record<string, string> = {}) {
-      days = windowDays; pair = value;
-      const key = value ? JSON.stringify([value.base, ...[value.longKey, value.shortKey].sort().map(key => [key, currentIdentities[key]])]) : '';
+      days = windowDays;
+      const previousListing = (key: string) => currentIdentities[key] === identities[key] ? listing(pair, key) : null;
+      pair = value && { ...value, longListedAt: value.longListedAt ?? previousListing(value.longKey),
+        shortListedAt: value.shortListedAt ?? previousListing(value.shortKey) };
+      const key = pair ? JSON.stringify([pair.base, ...[pair.longKey, pair.shortKey].sort().map(key => [key, currentIdentities[key], listing(pair, key)])]) : '';
       if (key === selection || stopped) return;
       selection = key; identities = currentIdentities; restoring = null;
       clearTimer(); abort(); saved.clear(); report = null; nextAt = 0; failed = false;

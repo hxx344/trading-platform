@@ -4,7 +4,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, ApiError } from './api.ts';
 import { perpetualPriceCache, type ChartPriceHistory } from './perpetual-price-candles.ts';
-import { startPerpetualPriceHistoryFeed } from './perpetual-price-history-feed.ts';
+import { priceMatchesListing, startPerpetualPriceHistoryFeed } from './perpetual-price-history-feed.ts';
 import { observeReadActivity, readsAllowed } from './read-activity.ts';
 import { priceHistoryIsStale, type PriceHistoryDays } from '../../src/vendor/perpetual-price-history.ts';
 import type { FundingHistoryPairRequest } from '../../src/vendor/perpetual-funding-history.ts';
@@ -19,7 +19,7 @@ export function usePerpetualPriceHistory(pair: FundingHistoryPairRequest | null,
   const controls = useRef<ReturnType<typeof startPerpetualPriceHistoryFeed> | null>(null);
   const expired = useRef(onExpired);
   expired.current = onExpired;
-  const requestKey = pair && longIdentity && shortIdentity ? JSON.stringify([pair.base, pair.longKey, pair.shortKey, longIdentity, shortIdentity]) : '';
+  const requestKey = pair && longIdentity && shortIdentity ? JSON.stringify([pair, longIdentity, shortIdentity]) : '';
   useEffect(() => {
     const feed = startPerpetualPriceHistoryFeed({
       cache: perpetualPriceCache,
@@ -41,10 +41,10 @@ export function usePerpetualPriceHistory(pair: FundingHistoryPairRequest | null,
     return () => { feed.stop(); controls.current = null; };
   }, []);
   useEffect(() => {
-    const selected = requestKey ? JSON.parse(requestKey) as string[] : null;
+    const selected = requestKey ? JSON.parse(requestKey) as [FundingHistoryPairRequest, string, string] : null;
     if (selected) {
-      const [base, longKey, shortKey, longId, shortId] = selected;
-      controls.current?.setSelection({ base, longKey, shortKey }, days, { [longKey]: longId, [shortKey]: shortId });
+      const [requested, longId, shortId] = selected;
+      controls.current?.setSelection(requested, days, { [requested.longKey]: longId, [requested.shortKey]: shortId });
     } else controls.current?.setSelection(null, days);
   }, [requestKey, days]);
   useEffect(() => {
@@ -54,7 +54,9 @@ export function usePerpetualPriceHistory(pair: FundingHistoryPairRequest | null,
   }, [enabled]);
   // The render that changes selection must already hide the previous pair,
   // before effects have had an opportunity to cancel its request.
-  const selectedReport = report && pair && longIdentity && shortIdentity && Object.values(report.legs).every(leg =>
+  const selectedReport = report && pair && longIdentity && shortIdentity
+    && priceMatchesListing(report, pair.longKey, pair.longListedAt) && priceMatchesListing(report, pair.shortKey, pair.shortListedAt)
+    && Object.values(report.legs).every(leg =>
     (leg.key === pair.longKey && leg.identity === longIdentity) || (leg.key === pair.shortKey && leg.identity === shortIdentity)) ? report : null;
   const states = Object.values(selectedReport?.legs ?? {}).map(leg => leg.status);
   const status = error || states.includes('error') ? 'error' : states.includes('unsupported') ? 'unsupported' : !selectedReport || states.includes('pending') ? 'pending' : 'ready';

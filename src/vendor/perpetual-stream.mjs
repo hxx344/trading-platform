@@ -4,6 +4,8 @@
 // - MAX_FUTURE_MS 与 withMarketMetadata 改为导出（原文件只在模块内用）；
 // - perpetualPriceIdentity 原从 lib/perpetual-price-history.ts 导入（该文件另引入页面的读取节流），这里只抄这一行函数。
 
+import { confirmedListing } from './perpetual-price-history.ts';
+
 const priceIdentityCache = new WeakMap();
 export function perpetualPriceIdentity(market) {
   const marketId = market.marketId ?? null;
@@ -46,7 +48,7 @@ const fields = ['bid', 'ask', 'mark', 'equityIndex', 'last', 'fundingRate', 'fun
 const priceFields = new Set(['bid', 'ask', 'mark', 'equityIndex', 'last']);
 const feeFields = ['takerFeeRate', 'takerFeeAt', 'takerFeeSource'];
 const identityFields = ['assetClass', 'identitySource', 'identityVerified'];
-const catalogFields = new Set(['delisting', 'delistingAt', ...feeFields, ...identityFields]);
+const catalogFields = new Set(['listedAt', 'delisting', 'delistingAt', ...feeFields, ...identityFields]);
 const equityFields = new Set(['bid', 'ask', 'mark', 'equityIndex']);
 const FIELD_SPECS = fields.map(field => {
   const isPrice = priceFields.has(field);
@@ -405,6 +407,13 @@ export function withMarketMetadata(quote, market) {
   if (historyIdentity !== quote.historyIdentity) {
     if (classified === quote) classified = { ...quote };
     classified.historyIdentity = historyIdentity;
+  }
+  // Keep the optional listing generation separate from the durable eight-field
+  // identity shared by depth, positions and historical readers.
+  const listedAt = historyIdentity && market.listedAt != null ? confirmedListing(market.listedAt, quote.receivedAt) ?? undefined : undefined;
+  if (listedAt !== quote.listedAt) {
+    if (classified === quote) classified = { ...quote };
+    classified.listedAt = listedAt;
   }
   quote = classified;
   const delisting = market?.delisting === true;

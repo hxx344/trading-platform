@@ -3,6 +3,7 @@
 import type { FundingHistoryPairRequest, FundingWindowHours, FundingWindowTotal } from './perpetual-funding-history.ts';
 import type { PerpetualMarketMetricsLeg } from './perpetual-market-metrics.ts';
 import type { PerpetualQuote } from './perpetual-types.ts';
+import { listingChanged } from './perpetual-price-history.ts';
 
 type PerpetualSpread = { base: string; long: PerpetualQuote; short: PerpetualQuote };
 
@@ -20,7 +21,7 @@ export interface PerpetualScannerDataReport {
 }
 export interface ScannerDataRequest extends ScannerDataRequirements { pairs: ScannerDataPair[] }
 
-interface ScannerDataLegIdentity { key: string; quote: PerpetualQuote; identity: string; seen: number }
+interface ScannerDataLegIdentity { key: string; quote: PerpetualQuote; identity: string; listedAt?: number | null; seen: number }
 interface ScannerDataSelectionEntry {
   pair: ScannerDataPair;
   first: ScannerDataLegIdentity;
@@ -45,13 +46,15 @@ export function createScannerDataPairSelector() {
   let entries: ScannerDataSelectionEntry[] = [], result: ScannerDataPair[] = [], revision = 0;
   const legIdentity = (quote: PerpetualQuote): ScannerDataLegIdentity => {
     const key = `${quote.exchange}:${quote.symbol}`, previous = legs.get(key);
-    if (previous && (previous.quote === quote || sameScannerDataLegIdentity(previous.quote, quote))) {
+    const sameContract = previous && (previous.quote === quote || sameScannerDataLegIdentity(previous.quote, quote));
+    const listedAt = quote.listedAt ?? (sameContract ? previous?.listedAt : undefined);
+    if (previous && sameContract && previous.listedAt === listedAt) {
       previous.quote = quote; previous.seen = revision;
       return previous;
     }
     const identity = JSON.stringify([key, quote.base, quote.quoteCurrency, quote.marketId ?? null, quote.multiplier ?? 1,
       quote.contractUnit ?? null, quote.collateralCurrency ?? null, quote.settlementCurrency ?? null]);
-    const next = { key, quote, identity, seen: revision };
+    const next = { key, quote, identity, listedAt, seen: revision };
     legs.set(key, next);
     return next;
   };
@@ -75,7 +78,8 @@ export function createScannerDataPairSelector() {
       if (entry.pair.identity === undefined || entry.first !== first || entry.second !== second) {
         // Preserve the existing locale ordering inside catalog fingerprints.
         const identity = first.key.localeCompare(second.key) <= 0 ? `[${first.identity},${second.identity}]` : `[${second.identity},${first.identity}]`;
-        entry.pair = { base: row.base, longKey: first.key, shortKey: second.key, identity };
+        entry.pair = { base: row.base, longKey: first.key, shortKey: second.key, identity,
+          ...listingFields(first.listedAt, second.listedAt) };
         entry.first = first; entry.second = second; changed = true;
       }
       if (entry.seen !== revision) { entry.seen = revision; selected.push(entry); }
@@ -96,9 +100,13 @@ export function createScannerDataPairSelector() {
   };
 }
 
+function listingFields(longListedAt?: number | null, shortListedAt?: number | null) {
+  return { ...(longListedAt == null ? {} : { longListedAt }), ...(shortListedAt == null ? {} : { shortListedAt }) };
+}
 export function canonicalScannerDataPair(pair: ScannerDataPair): ScannerDataPair {
   const [longKey, shortKey] = [pair.longKey, pair.shortKey].sort();
-  return { base: pair.base, longKey, shortKey, ...(pair.identity === undefined ? {} : { identity: pair.identity }) };
+  const listings = longKey === pair.longKey ? listingFields(pair.longListedAt, pair.shortListedAt) : listingFields(pair.shortListedAt, pair.longListedAt);
+  return { base: pair.base, longKey, shortKey, ...(pair.identity === undefined ? {} : { identity: pair.identity }), ...listings };
 }
 export function scannerDataPairKey(pair: FundingHistoryPairRequest): string {
   const [first, second] = [pair.longKey, pair.shortKey].sort();
@@ -111,10 +119,22 @@ export function scannerDataSelectionKey(pairs: ScannerDataPair[]): string {
 export function scannerDataRequirementsKey(requirements: ScannerDataRequirements): string {
   return JSON.stringify({ metrics: requirements.metrics, historyHours: [...new Set(requirements.historyHours)].sort((a, b) => a - b) });
 }
+/** A quote update can precede the subscription effect that drops the old totals. */
+export function scannerWindowMatches(value: FundingWindowTotal, forward: boolean, long?: number | null, short?: number | null): boolean {
+  // A legacy total without listing metadata may only cover time since listing.
+  const listedAt = Math.max(long ?? 0, short ?? 0, value.longListedAt ?? 0, value.shortListedAt ?? 0);
+  if (listedAt && value.netPercent !== null && value.asOf !== null && listedAt > value.asOf - value.hours * 3_600_000) return false;
+  return !listingChanged(long, forward ? value.longListedAt : value.shortListedAt)
+    && !listingChanged(short, forward ? value.shortListedAt : value.longListedAt);
+}
 /** Consumers never need to infer which direction a cached canonical sum uses. */
 export function scannerDataHistoryForPair(report: PerpetualScannerDataReport | null | undefined, pair: FundingHistoryPairRequest, hours: FundingWindowHours): FundingWindowTotal | undefined {
   const value = report?.history[scannerDataPairKey(pair)]?.[hours];
-  if (!value || pair.longKey < pair.shortKey) return value;
-  return { ...value, longPercent: value.shortPercent, shortPercent: value.longPercent,
+  if (!value) return undefined;
+  const forward = pair.longKey < pair.shortKey;
+  if (!scannerWindowMatches(value, forward, pair.longListedAt, pair.shortListedAt)) return undefined;
+  if (forward) return value;
+  const { longListedAt, shortListedAt, ...rest } = value;
+  return { ...rest, ...listingFields(shortListedAt, longListedAt), longPercent: value.shortPercent, shortPercent: value.longPercent,
     longCount: value.shortCount, shortCount: value.longCount, netPercent: value.netPercent === null ? null : -value.netPercent };
 }

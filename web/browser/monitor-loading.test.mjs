@@ -110,7 +110,7 @@ test('#68 六个行情页签分别测首次和再次进入；异动 200/204 都�
   for (const row of results) t.diagnostic(JSON.stringify(row));
 });
 
-async function openRanking(t) {
+async function openRanking(t, { settlementGap = false } = {}) {
   const site = await serve(t, async h => {
     const mon = openMonitor(parseMonitorConfig({ perpetual: {} }), h.dir,
       { env: {}, perpetualOptions: perpetualVenues(), log() {} });
@@ -123,6 +123,18 @@ async function openRanking(t) {
     return { views: { ...homeViews('nonempty'), monitor: monitorViews(mon) } };
   });
   const page = await openPage(t, browser, site);
+  if (settlementGap) await page.route('**/api/monitor/perpetual/funding-history', async route => {
+    const report = await (await route.fetch()).json();
+    const hour = 3_600_000, to = report.generatedAt;
+    for (const leg of Object.values(report.legs)) {
+      // Full query coverage and plenty of records on every day, except one hourly settlement.
+      const records = Array.from({ length: 769 }, (_, i) => ({ time: to - (768 - i) * hour, rate: 0.0001 }))
+        .filter(row => leg.exchange !== 'binance' || row.time !== to - 5 * hour);
+      Object.assign(leg, { status: 'ready', fetchedAt: to, coverage: { from: to - 768 * hour, to }, records,
+        backfillComplete: true, freshUntil: to + hour, error: '' });
+    }
+    await route.fulfill({ json: report });
+  });
   let seriesReads = 0;
   await page.route('**/api/monitor/perpetual/quality', async route => {
     const selected = route.request().postDataJSON().pairs.filter(pair => pair.includeSeries);
@@ -144,6 +156,20 @@ async function openRanking(t) {
   const row = table.locator('tr[data-preview="true"]');
   return { page, preview, table, row, seriesReads: () => seriesReads };
 }
+
+test('合约排行和稳定度图共同排除缺一笔结算的窗口，完整日仍可核对', async t => {
+  const { page, row } = await openRanking(t, { settlementGap: true });
+  const cell = row.locator('[data-history-hours="24"]');
+  await cell.getByText('历史不足', { exact: true }).waitFor();
+  assert.equal(await cell.locator('strong').innerText(), '—');
+  assert.match(await cell.getAttribute('title'), /结算缺口/);
+  await row.getByRole('button', { name: /创建价差图表/ }).click();
+  const window = page.getByRole('button', { name: '查看 3 天资金费稳定度' });
+  await window.getByText('有效 2 / 3 天', { exact: true }).waitFor();
+  assert.match(await window.innerText(), /历史不足/);
+  assert.match(await window.locator('.perp-chart-window-total').innerText(), /累计\s*—/);
+  await page.locator('.perp-chart-data-status').filter({ hasText: /结算缺口/ }).waitFor();
+});
 
 test('合约排行首行预览不暂停，选中组合才读取分钟走势，收起后仍可点行查看 K 线', async t => {
   const { page, preview, table, row, seriesReads } = await openRanking(t);

@@ -111,6 +111,20 @@ test('fresh completed recent days are usable even while older history remains ba
   assert.equal(week.status, 'pending'); assert.equal(week.validDays, 4); assert.equal(week.total.netPercent, null);
 });
 
+test('单日缺一笔小时结算不累计，真实零费率补回才恢复整体稳定度', () => {
+  const long = leg(), missing = NOW - DAY;
+  long.records = long.records.filter(row => row.time !== missing);
+  const broken = analyzeFundingStability(long, leg(), 3, NOW);
+  assert.equal(broken.status, 'partial'); assert.match(broken.reason, /结算缺口/);
+  assert.equal(broken.validDays, 2); assert.equal(broken.total.netPercent, null);
+  assert.deepEqual(broken.daily.map(day => day.netPercent), [0, null, 0]);
+  assert.equal(broken.daily[1].longCount, 23); assert.equal(broken.longEvents.length, 71);
+  assert.equal(broken.maxDrawdownPercent, null); assert.deepEqual(broken.cumulative, []);
+  long.records.push({ time: missing, rate: 0 });
+  const restored = analyzeFundingStability(long, leg(), 3, NOW);
+  assert.equal(restored.status, 'ready'); near(restored.total.netPercent, 0.01);
+});
+
 test('stale and failed reads keep old numeric evidence and timestamps with explicit status', () => {
   const long = dailyLeg([0, 0, 0]), short = dailyLeg([0.01, 0.01, 0.01]);
   const stale = analyzeFundingStability(long, short, 3, NOW + PERPETUAL_FUNDING_STALE_MS + 1);

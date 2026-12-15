@@ -1,10 +1,11 @@
 // 复制自 project-aggregation 工作台 modules/monitor/lib/perpetual-scanner-data-feed.ts（提交 c84ba27）。改动：资金费历史、市场指标与
 // 汇总数据的类型和函数指向 src/vendor 的副本。
 import type { FundingWindowHours, FundingWindowTotal } from '../../src/vendor/perpetual-funding-history.ts';
+import { confirmedListing, listingChanged } from '../../src/vendor/perpetual-price-history.ts';
 import { backgroundReadDelay } from './read-activity.ts';
 import { isPerpetualMarketMetricsReport } from './perpetual-market-metrics-feed.ts';
 import { PERPETUAL_MARKET_METRICS_REFRESH_MS, type PerpetualMarketMetricsLeg } from '../../src/vendor/perpetual-market-metrics.ts';
-import { canonicalScannerDataPair, scannerDataPairKey, scannerDataRequirementsKey, scannerDataSelectionKey,
+import { scannerDataPairKey, scannerDataRequirementsKey, scannerDataSelectionKey, scannerWindowMatches,
   type PerpetualScannerDataReport, type ScannerDataPair, type ScannerDataRequest, type ScannerDataRequirements } from '../../src/vendor/perpetual-scanner-data.ts';
 
 const HISTORY_REFRESH_MS = 300_000, POLL_MS = 3_000, FAILURE_MS = 60_000, NO_PROGRESS_MS = 20 * 60_000;
@@ -18,6 +19,7 @@ export function isPerpetualScannerDataReport(input: unknown): input is Perpetual
   if (!object(input) || input.schemaVersion !== 1 || !timestamp(input.generatedAt) || !object(input.history)
     || Object.keys(input.history).length > 30 || (input.storageError !== undefined && typeof input.storageError !== 'string')
     || !isPerpetualMarketMetricsReport({ schemaVersion: 1, generatedAt: input.generatedAt, legs: input.metrics })) return false;
+  const generatedAt = Number(input.generatedAt);
   return Object.entries(input.history).every(([key, windows]) => {
     try {
       const [base, longKey, shortKey, extra] = JSON.parse(key);
@@ -26,6 +28,7 @@ export function isPerpetualScannerDataReport(input: unknown): input is Perpetual
       return Object.entries(windows).every(([hours, raw]) => {
         if (!HOURS.includes(Number(hours) as FundingWindowHours) || !object(raw) || raw.hours !== Number(hours)
           || !['ready', 'pending', 'partial', 'stale', 'error', 'unsupported'].includes(String(raw.status)) || typeof raw.reason !== 'string'
+          || [raw.longListedAt, raw.shortListedAt].some(at => at != null && !confirmedListing(at, generatedAt))
           || (raw.asOf !== null && !timestamp(raw.asOf)) || (raw.freshUntil !== undefined && !timestamp(raw.freshUntil)) || !timestamp(raw.longCount) || !timestamp(raw.shortCount)) return false;
         return ['longPercent', 'shortPercent', 'netPercent'].every(field => raw[field] === null || (typeof raw[field] === 'number' && Number.isFinite(raw[field])))
           && (raw.status !== 'ready' || (raw.asOf !== null && raw.longPercent !== null && raw.shortPercent !== null && raw.netPercent !== null));
@@ -50,7 +53,7 @@ interface Subscriber {
   active: boolean;
   delivered: PerpetualScannerDataReport | null;
 }
-interface BatchItem { identity: string; progressAt: number; fingerprint: string }
+interface BatchItem { entry: Entry; progressAt: number; fingerprint: string }
 interface Batch { items: Map<string, BatchItem>; requirements: ScannerDataRequirements; nextReadAt: number }
 interface Demand { entry: Entry; requirements: ScannerDataRequirements }
 export interface ScannerDataFeedOptions {
@@ -83,11 +86,21 @@ function mergeLeg(previous: PerpetualMarketMetricsLeg | undefined, incoming: Per
   return { ...incoming, volume24h: keep('volume24h'), openInterest: keep('openInterest') };
 }
 function mergeWindow(previous: FundingWindowTotal | undefined, incoming: FundingWindowTotal): FundingWindowTotal {
-  if (previous && previous.netPercent !== null && incoming.status !== 'unsupported'
+  if (previous && previous.netPercent !== null && incoming.status !== 'unsupported' && incoming.status !== 'partial'
+    && scannerWindowMatches(previous, true, incoming.longListedAt, incoming.shortListedAt)
     && (incoming.netPercent === null || (incoming.asOf ?? 0) < (previous.asOf ?? 0))) {
     return { ...previous, status: incoming.status, reason: incoming.reason || '保留上次累计，等待更新' };
   }
   return incoming;
+}
+type Listings = Pick<ScannerDataPair, 'longListedAt' | 'shortListedAt'>;
+function relisted(previous: Listings, next: Listings) {
+  return listingChanged(previous.longListedAt, next.longListedAt) || listingChanged(previous.shortListedAt, next.shortListedAt);
+}
+function rememberListings<T extends Listings>(next: T, previous: Listings): T {
+  return { ...next,
+    ...(next.longListedAt == null && previous.longListedAt != null ? { longListedAt: previous.longListedAt } : {}),
+    ...(next.shortListedAt == null && previous.shortListedAt != null ? { shortListedAt: previous.shortListedAt } : {}) };
 }
 function failedLeg(key: string, reason: string, previous?: PerpetualMarketMetricsLeg): PerpetualMarketMetricsLeg {
   const split = key.indexOf(':'), missing = { value: null, currency: null, observedAt: null, source: '', error: reason };
@@ -190,7 +203,7 @@ export class PerpetualScannerDataCache {
     if (this.batch) {
       for (const [key, item] of this.batch.items) {
         const demand = demands.get(key);
-        if (!demand || demand.entry.identity !== item.identity || !enabled(intersect(demand.requirements, this.batch.requirements))) this.batch.items.delete(key);
+        if (!demand || demand.entry !== item.entry || !enabled(intersect(demand.requirements, this.batch.requirements))) this.batch.items.delete(key);
         else this.batch.requirements = union(this.batch.requirements, this.needs(demand.entry, demand.requirements));
       }
       if (!this.batch.items.size) this.batch = null;
@@ -206,7 +219,7 @@ export class PerpetualScannerDataCache {
       if (candidates.length) {
         const batch = this.batch ?? { requirements: emptyRequirements(), nextReadAt: now, items: new Map<string, BatchItem>() };
         for (const item of candidates.slice(0, 30 - batch.items.size)) {
-          batch.items.set(item.key, { identity: item.entry.identity, progressAt: now, fingerprint: '' });
+          batch.items.set(item.key, { entry: item.entry, progressAt: now, fingerprint: '' });
           batch.requirements = union(batch.requirements, item.needed);
         }
         batch.nextReadAt = now;
@@ -249,7 +262,7 @@ export class PerpetualScannerDataCache {
       this.generatedAt = Math.max(this.generatedAt, report.generatedAt); this.storageError = report.storageError ?? ''; this.failure = '';
       for (const [key, item] of batch.items) {
         const entry = this.entries.get(key);
-        if (!entry || entry.identity !== item.identity) { batch.items.delete(key); continue; }
+        if (!entry || entry !== item.entry) { batch.items.delete(key); continue; }
         const needed = requested.get(key);
         if (!needed) continue;
         if (needed.metrics) {
@@ -263,8 +276,13 @@ export class PerpetualScannerDataCache {
         }
         for (const hours of needed.historyHours) {
           const incoming = report.history[key]?.[hours] ?? failedWindow(hours, '接口未返回该组合窗口', entry.history.get(hours)?.value);
+          // A response can observe a new listing before the next quote. Invalidate
+          // even the windows not requested by this batch.
+          if (relisted(entry.pair, incoming)) entry.history.clear();
+          if (incoming.longListedAt != null) entry.pair.longListedAt = incoming.longListedAt;
+          if (incoming.shortListedAt != null) entry.pair.shortListedAt = incoming.shortListedAt;
           const terminal = incoming.status !== 'pending';
-          entry.history.set(hours, { value: mergeWindow(entry.history.get(hours)?.value, incoming), terminal, nextReadAt: now + (terminal ? HISTORY_REFRESH_MS : POLL_MS), receivedAt: now });
+          entry.history.set(hours, { value: rememberListings(mergeWindow(entry.history.get(hours)?.value, incoming), entry.pair), terminal, nextReadAt: now + (terminal ? HISTORY_REFRESH_MS : POLL_MS), receivedAt: now });
         }
         const effective = intersect(batch.requirements, currentDemands.get(key)?.requirements ?? emptyRequirements());
         if (this.slots(entry, effective).every(slot => slot?.terminal)) {
@@ -305,7 +323,7 @@ export class PerpetualScannerDataCache {
       if (this.request !== request || (controller.signal.aborted && !timedOut)) return;
       for (const [key, item] of batch.items) {
         const entry = this.entries.get(key);
-        if (!entry || entry.identity !== item.identity) continue;
+        if (!entry || entry !== item.entry) continue;
         const needed = requested.get(key);
         if (!needed) continue;
         const reason = '筛选数据读取失败，保留上次数据并稍后重试';
@@ -340,8 +358,13 @@ export class PerpetualScannerDataCache {
         subscriber.pairs = new Map((JSON.parse(nextSelection) as ScannerDataPair[]).map(pair => [scannerDataPairKey(pair), pair]));
         for (const [key, pair] of subscriber.pairs) {
           const entry = this.entries.get(key), identity = pair.identity ?? '';
-          if (!entry || entry.identity !== identity) this.entries.set(key, { pair: canonicalScannerDataPair(pair), identity, lastUsed: ++this.order, history: new Map(), deferred: false });
-          else { entry.pair = pair; entry.lastUsed = ++this.order; }
+          const current = entry && entry.identity === identity ? rememberListings(pair, entry.pair) : pair;
+          const firstListing = entry && ((entry.pair.longListedAt == null && current.longListedAt != null) || (entry.pair.shortListedAt == null && current.shortListedAt != null));
+          if (!entry || entry.identity !== identity || relisted(entry.pair, current)
+            || (firstListing && [...entry.history.values()].some(({ value }) => value && !scannerWindowMatches(value, true, current.longListedAt, current.shortListedAt)))) {
+            this.entries.set(key, { pair: current, identity, lastUsed: ++this.order, history: new Map(), deferred: false });
+          }
+          else { entry.pair = current; entry.lastUsed = ++this.order; }
         }
         this.prune(); this.rebuild(); this.pump();
       },

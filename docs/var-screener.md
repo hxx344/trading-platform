@@ -17,7 +17,8 @@
 - **更新后首次切入冷启动提速（v0.185.1，R2，回滚版本 `v0.185.0`）**：[审查记录](reviews/2026-12-06-var-screener-cold-start.md)
   - **主表优先不抢首屏带宽（`web/src/var-screener.ts`、`VarScreenerPage.tsx`）**：新增 `needsFundingStatsImmediately()`；`statsEnabled` 由 `hasData || needsFundingStatsImmediately(filters)` 决定，冷启动尚无主表数据且当前筛选/排序不依赖历史资金费统计时，先让 `/api/var-screener` 独占带宽完成主表（含实时「点差回本」）渲染，主表到位后再拉取 `/api/var-screener/funding-stats` 补全资费稳定列与历史统计指标；若当前筛选/排序已依赖历史统计（`stabilityDesc`/`histGapDesc`/`paybackBasis === 'history'`/`stabilityFilter !== 'all'`）则照常并发拉取。
   - **纯 HTTP 并行预加载 SHA-256 校验块（`web/src/read-view-client.ts`）**：无 `crypto.subtle` 的纯 HTTP 环境下在发起展示读请求时即并行预加载并复用 `ethers/crypto` 分块，消除首包正文收完后再串行多等 1 次往返的问题（失败自动重置可重试）。
-  - **SQLite 7 天历史分批异步恢复与 24h 预热（`src/var-screener/funding-store.ts`、`src/var-screener/feed.ts`）**：打开已有 `var-screener.sqlite` 时先同步 O(log N) 读出 `bootMaxBucketAt`（保持 L214 立即生效）与起止时间，随后按 `(symbol, venue, bucket_at)` 联合主键键集分页（默认每批 15,000 行）经 `setTimeout(0)` 让出事件循环流式恢复，避免大库重启同步阻塞 `market` 触发 `503`；恢复完成后自动预热 `24h` `statsCache`；恢复未完成前调用 `stats()` 或写入新桶自动同步补齐，绝不产出半截统计。回退执行 `sudo bash install.sh --version v0.185.0`，无需改配置或迁库。
+  - **SQLite 7 天历史分批异步恢复与 24h 预热（`src/var-screener/funding-store.ts`、`src/var-screener/feed.ts`）**：打开已有 `var-screener.sqlite` 时先同步 O(log N) 读出 `bootMaxBucketAt`（保持 L214 立即生效）与起止时间，随后按 `(symbol, venue, bucket_at)` 联合主键键集分页，批次间让出事件循环，恢复完成后自动预热 `24h` 缓存。回退执行 `sudo bash install.sh --version v0.185.0`，无需改配置或迁库。
+- **启动期间统计与跨桶写入（R2，回滚版本 `v0.287.0`）**：采集器启用 `asyncHydrate`。历史统计读与新行情写入都不再同步扫描余下历史。HTTP 与 IPC 返回格式不变，`/funding-stats` 与 `/screen` 等待完整索引，单对 `/history` 随时可以直查已提交的明细。此改动不改数据库结构、配置或写入进程，回退无需迁库。启动期的处理和失败降级见第 3 节。
 - **复用至「合约价差 → 资金费套利」（R2，回滚版本 `v0.226.0`）**：[审查记录](reviews/2026-12-09-perpetual-var-funding.md)
   - 独立页 `#/var-screener` 定位不变（继续承载 OI/三档点差双低筛选、全市场分位与原生目录投影）；同时将 `VarPairFundingHistoryChart` 与 `buildVarFundingPlotSeries` 抽离复用，供 `#/monitor` 合约价差「资金费套利」模式按需开启「含 Variational」后在同一张资金费机会表中联合展示 Variational 跨所组合、资费稳定性（`24h`/`3d`/`7d`）、点差回本、15 分钟桶走势图与方向保留的原生跨所跳转（详见 [monitor.md](monitor.md)）。回退执行 `sudo bash install.sh --version v0.226.0`，零配置/数据库迁移。
 - 筛选器默认开启。可在设置页的模块开关中停用，或在 `config.json` 写 `"varScreener": false`。停用时结束采集、`/api/var-screener*` 返回 404、侧栏入口隐藏。
@@ -62,9 +63,10 @@ B2 Var 公共行情解析供筛选器、实盘连接器与原生价差详情共�
 - **双低综合分**：在全市场有效基准池（开市或状态未知、OI 与选中口径点差均有效）内，分别按总 OI 升序和选中档位/口径点差升序计算百分位排名（0–100，越低越靠前）：
   - `双低分 = 100 − (OI 全市场分位 + 点差全市场分位) / 2`（0–100 分，越高表示 OI 与点差同时处于越低位置）。
 - **历史资金费持久化（`src/var-screener/funding-store.ts`，`var-screener.sqlite`）**：
-  - 存放于采集进程私有状态目录（拆分模式在 `market` 状态目录，独立/旧同行模式在 `executor` 目录）。启动时若库文件已存在则立即打开并加载最近 7 天紧凑时间轴到内存；若尚不存在则延迟至首条有效样本写入时建库。
+  - 存放于采集进程私有状态目录（拆分模式在 `market` 状态目录，独立/旧同行模式在 `executor` 目录）。已有库启动时立即打开，按主键分批恢复最近 7 天的时间轴。默认每批最多扫描 4,096 行，过期、非有限值和启动后新增的行也计入扫描上限。无库时延迟至首条有效样本写入时建库。
   - 按 **15 分钟桶**落盘同轮有效的 `(Var, 外所)` 年化费率、带符号净费差 `diff_ann = ext_ann - var_ann`、Var 三档点差及外所点差/费率，磁盘保留 **8 天**并每小时清理过期桶及 `PASSIVE` checkpoint。
-  - 遵守 L214：启动记录 `bootMaxBucketAt`，重启后不覆写 `<= bootMaxBucketAt` 的旧桶、运行时不接受时钟回拨；任何打开/写/读异常均触发降级为内存模式、立即失效聚合缓存并保留降级前内存时间轴（`/history` 与 `/funding-stats` 样本数始终一致）。
+  - 遵守 L214。重启后不覆写 `<= bootMaxBucketAt` 的旧桶，运行中拒绝时钟回拨。恢复期间，新桶立即落盘并单独按标的、交易所和桶时间去重，允许同桶补录其他对。历史扫描只接纳启动水位及之前的记录，结束后将新桶顺序追加到旧时间轴，防止覆盖旧桶或重复计数。预热期间暂缓自动检查点，结束后恢复 SQLite 的 1,000 页阈值，期间遇到的主动检查点顺延到下次每小时清理。
+  - 恢复期间的统计请求共用一次恢复任务，按各自窗口与筛选条件计算。实时请求在恢复完成后取当前桶，显式指定时刻的查询仍使用原时刻。恢复结束后继续同步命中统计缓存。读取明细与聚合都跳过无效费率。恢复中若 SQLite 故障，丢弃不完整的旧历史，保留本次启动后已接受的新桶及点差明细；恢复完成后故障则保留完整内存时间轴。降级会立即失效统计缓存，`/history` 与 `/funding-stats` 的同窗口样本数一致。关闭采集时取消恢复并结束等待中的查询。
 - **资费稳定性（`24h` / `3d` / `7d`）**：全部均值、中位数、标准差与 IQR 均基于带符号费差 `diff_ann`（严禁用 `mean(|d|)` 高估震荡标的）；±0.5% 年化死区内的抖动不计方向翻转；主导方向门槛 `|meanDiff| >= 1%`（否则为 `flat` 且 `sameDirPct = null`）。冷启动样本门控：`24h` 须 `>= 16` 桶且跨度 `>= 4h`，`3d` 须 `>= 48` 桶 / `>= 12h`，`7d` 须 `>= 96` 桶 / `>= 24h`，不足统一标为 `insufficient`（样本不足）。样本充足时分档：`high`（高稳：同向 `>= 90%`、翻转 `<= 1` [7d `<= 2`]、`|meanDiff| >= 5%`、`std <= 0.6*|meanDiff|`）、`medium`（较稳：同向 `>= 75%`、翻转 `<= 4` [7d `<= 6`]、`|meanDiff| >= 3%`）、其余 `low`（易翻）。若当前即时方向与历史主导方向相反，界面标红「已反转」。
 - **点差回本时间（`web/src/var-screener.ts`）**：
   - 吃单模式（默认）：`totalCostBps = varSpreadBps + extSpreadBps + 2 * extTakerFeeBps`（Var 0 手续费；开+平穿过完整点差 `1×`，外所吃单开+平付 `2×`）；挂单 0 费模式：`totalCostBps = varSpreadBps`。

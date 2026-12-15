@@ -105,7 +105,8 @@ export function settlementGaps(records: readonly SettledFundingRecord[], schedul
       if (from >= end) continue;
       // Preserve a consistent sub-minute phase for exact (from, to] cutoffs.
       const first = nearest?.start ?? i, last = nearest?.end ?? i + 1;
-      const offset = offsetAt(first) === offsetAt(last) ? offsetAt(first) : 0;
+      const offset = offsetAt(i) === offsetAt(i + 1) ? offsetAt(i)
+        : offsetAt(first) === offsetAt(last) ? offsetAt(first) : 0;
       gaps.push({ from: from + offset, to: settlementSlot(end - 1, grid) + offset, interval });
     }
   }

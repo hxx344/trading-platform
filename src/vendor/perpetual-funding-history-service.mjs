@@ -25,6 +25,17 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
   reader ??= createPerpetualFundingReader({ clock, requestSpacingMs: hostSpacingMs });
   const cache = new Map(), hostUntil = new Map(), busyHosts = new Set(), jobs = new Set();
   let running = false, timer, order = 0, storageError = '', storageRetryAt = 0;
+  const snapshotQuotes = () => new Map(getSnapshot().quotes.map(quote => [keyOf(quote), quote]));
+  // The catalog owns identity and listing. A live ticker can publish new
+  // settlement terms before the next catalog refresh. Use one precedence rule
+  // for registration, dispatch, progress and completion.
+  function withFundingTerms(market, quote, listedAt) {
+    if (!quote || listingChanged(listedAt, confirmedListing(quote.listedAt, clock()))) return market;
+    const hours = quote.fundingIntervalHours, next = quote.nextFundingAt;
+    return { ...market,
+      fundingIntervalHours: Number.isFinite(hours) && hours > 0 && hours <= 24 ? hours : market.fundingIntervalHours,
+      nextFundingAt: Number.isSafeInteger(next) && next > 0 ? next : market.nextFundingAt };
+  }
   function empty(quote) {
     return { key: keyOf(quote), exchange: quote.exchange, symbol: quote.symbol, identity: identityOf(quote), listedAt: confirmedListing(quote.listedAt, clock()), status: 'pending', fetchedAt: null, coverage: null, records: [], error: '', backfillComplete: false, nextRefreshAt: 0, cacheUpdatedAt: 0 };
   }
@@ -78,8 +89,9 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
     Object.assign(entry, { market, identity: identityOf(market), value: empty(market), retryAt: 0, backfillDueAt: clock(), gapRetryAt: 0, gapCursor: 0, gap: null, late: null, failures: 0, dirty: true });
     persist(entry);
   }
-  function bindMarket(entry, market) {
-    const listedAt = confirmedListing(market.listedAt, clock());
+  function bindMarket(entry, catalog, quote) {
+    const listedAt = confirmedListing(catalog.listedAt, clock());
+    const market = withFundingTerms(catalog, quote, listedAt ?? entry.value.listedAt);
     if (entry.identity !== identityOf(market) || listingChanged(entry.value.listedAt, listedAt)) {
       reset(entry, market);
       return false;
@@ -169,14 +181,14 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
   async function collect() {
     if (!running) return;
     const now = clock(), candidates = [];
+    const quotes = !getQuote && cache.size ? snapshotQuotes() : null;
     for (const entry of cache.values()) {
       persist(entry);
       const market = getMarket(entry.market.exchange, entry.market.symbol);
       // Stored metadata is not an authority: wait for current discovery.
       if (!market || keyOf(market) !== entry.key || market.comparable === false) continue;
-      const live = getQuote?.(market.exchange, market.symbol);
-      const terms = live ? { fundingIntervalHours: live.fundingIntervalHours, nextFundingAt: live.nextFundingAt } : {};
-      bindMarket(entry, { ...market, ...terms });
+      const live = getQuote ? getQuote(market.exchange, market.symbol) : quotes?.get(entry.key);
+      bindMarket(entry, market, live);
       if (entry.controller || now < entry.retryAt) continue;
       const task = taskFor(entry, now);
       if (task) candidates.push({ entry, task, dueAt: Math.max(task.dueAt, entry.retryAt) });
@@ -196,7 +208,7 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
         if (!running || controller.signal.aborted || cache.get(entry.key) !== entry || entry.identity !== identity) return false;
         const market = getMarket(entry.market.exchange, entry.market.symbol);
         if (!market || keyOf(market) !== entry.key || market.comparable === false) return false;
-        return bindMarket(entry, { ...market, fundingIntervalHours: entry.market.fundingIntervalHours, nextFundingAt: entry.market.nextFundingAt });
+        return bindMarket(entry, market, getQuote ? getQuote(market.exchange, market.symbol) : entry.market);
       };
       const job = Promise.resolve().then(() => abortable(reader(entry.market, task.range, { signal: controller.signal, onProgress(progress) {
         if (!current()) return;
@@ -226,7 +238,7 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
     collect,
     read(input) {
       if (!input || !Array.isArray(input.pairs) || input.pairs.length > 30) throw invalid();
-      const quotes = new Map(getSnapshot().quotes.map(quote => [keyOf(quote), quote])), requested = new Map();
+      const quotes = snapshotQuotes(), requested = new Map();
       // Validate the complete batch before creating any cache registration.
       for (const pair of input.pairs) {
         if (!pair || typeof pair.base !== 'string' || pair.base.length > 100 || typeof pair.longKey !== 'string' || pair.longKey.length > 160 || typeof pair.shortKey !== 'string' || pair.shortKey.length > 160) throw invalid();
@@ -235,9 +247,7 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
         for (const quote of [long, short]) {
           const catalog = getMarket(quote.exchange, quote.symbol);
           if (catalog && (catalog.exchange !== quote.exchange || catalog.symbol !== quote.symbol || catalog.base !== quote.base || catalog.quoteCurrency !== quote.quoteCurrency || catalog.comparable === false)) throw invalid();
-          // A delayed quote must not resurrect its old listing when a newer
-          // discovery round momentarily omits this optional field.
-          requested.set(keyOf(quote), catalog ? { ...quote, ...catalog, listedAt: catalog.listedAt } : quote);
+          requested.set(keyOf(quote), catalog ?? quote);
         }
       }
       const now = clock(), legs = Object.create(null);
@@ -253,7 +263,7 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
           cache.set(key, entry);
           registered = true;
         }
-        if (!bindMarket(entry, market)) registered = true;
+        if (!bindMarket(entry, market, quotes.get(key))) registered = true;
         entry.lastAccessAt = now;
         legs[key] = structuredClone(entry.value);
       }

@@ -319,14 +319,19 @@ test('周期切换初期按最新公布时刻确认新段，保留旧周期且�
     quote('bybit', 'BTCUSDT', { fundingIntervalHours: 1, nextFundingAt: NOW + HOUR })];
   const calls = [], hole = NOW - 2 * HOUR;
   let absent = true;
-  const f = fixture(t, { quotes, reader: (market, range) => {
+  const f = fixture(t, { quotes, service: { getQuote: exchange => quotes.find(q => q.exchange === exchange) }, reader: (market, range) => {
     calls.push({ exchange: market.exchange, ...range });
     return within(range).filter(({ time }) => market.exchange === 'binance'
       ? time <= NOW - 16 * HOUR || (time - NOW) % (8 * HOUR) === 0
       : (time - NOW) % (8 * HOUR) === 0 || (time >= NOW - 4 * HOUR && !(absent && time === hole)));
   } });
+  // Both catalogs still publish the previous interval while quotes show the switch.
+  f.markets.set('binance:BTCUSDT', quote('binance', 'BTCUSDT', { fundingIntervalHours: 1 }));
+  f.markets.set('bybit:BTCUSDT', quote('bybit', 'BTCUSDT', { fundingIntervalHours: 8 }));
   f.read(); for (let i = 0; i < 8; i++) await f.service.collect();
   const [long, short] = Object.values(f.read().legs);
+  assert.equal(long.schedule.interval, 8 * HOUR);
+  assert.equal(short.schedule.interval, HOUR);
   assert.equal(fundingWindowTotal(long, long, 24, NOW).status, 'ready');
   assert.equal(fundingWindowTotal(long, short, 24, NOW).status, 'partial');
   calls.length = 0; absent = false; f.advance(HOUR); await f.service.collect();
@@ -337,6 +342,7 @@ test('周期切换初期按最新公布时刻确认新段，保留旧周期且�
 test('24 小时边界沿用每小时第 30 秒的结算偏移，不把缺口提前归入前一天', () => {
   const hole = NOW - 24 * HOUR + 30_000;
   const missing = leg({ records: settlements(95).map(row => ({ ...row, time: row.time - HOUR + 30_000 })).filter(row => row.time !== hole) });
+  missing.records.at(-1).time -= 1000; // A remote outlier cannot shift this gap across the cutoff.
   for (const delta of [10_000, 30_000]) {
     missing.coverage.to = NOW + delta;
     if (delta === 30_000) missing.records.unshift({ time: NOW + delta, rate: 0 });
@@ -387,9 +393,11 @@ test('同名资金费换代隔离热缓存和重启恢复，缺字段与无效�
   assert.equal(disk.get(key).value.coverage, null);
   await restored.service.collect(); await turn();
   assert.deepEqual(restored.read().legs[key].records, within({ from: next, to: NOW }));
-  restored.markets.set(key, quote('binance'));
+  restored.markets.set(key, quote('binance', 'BTCUSDT', { fundingIntervalHours: 1 }));
   restored.quotes[0].listedAt = first;
+  restored.quotes[0].fundingIntervalHours = 8;
   assert.equal(restored.read().legs[key].listedAt, next, '旧报价不能在目录缺字段时恢复上一代');
+  assert.equal(restored.read().legs[key].schedule.interval, HOUR, '已知上一代的报价不能改本代结算周期');
   assert.equal(restored.read().legs[key].records.length, 4);
   await restored.service.stop();
   const again = fixture(t, { service: { store } });

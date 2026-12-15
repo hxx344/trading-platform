@@ -46,6 +46,7 @@ test('每日边界两侧的缺口依实际结算秒数归属，右界当笔算�
   for (const ms of [0, 20_000]) {
     const lost = NOW - DAY + ms;
     const long = leg({ records: hour.map(row => ({ ...row, time: row.time + ms })).filter(row => row.time <= NOW && row.time !== lost) });
+    long.records.at(-1).time += 1_000;
     const report = analyzeFundingStability(long, leg(), 3, NOW);
     assert.equal(report.status, 'partial');
     assert.equal(report.validDays, 2);

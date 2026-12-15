@@ -82,6 +82,7 @@ export interface VarFundingStoreOptions {
 }
 
 const DEFAULT_HYDRATE_CHUNK_ROWS = 4096;
+const PRUNE_CHUNK_ROWS = 2048;
 
 export interface VarFundingStatsFilter {
   venue?: string;
@@ -655,7 +656,8 @@ export function openVarFundingStore({
         if (latestBucketAt === null || row.bucket_at > latestBucketAt) latestBucketAt = row.bucket_at;
       }
       if (count < chunkRows) {
-        if (asyncHydrate && !pruning) db.exec('PRAGMA wal_autocheckpoint=1000');
+        // 过期清理前恢复自动检查点，避免积压删除的 WAL 留到下一桶提交时集中回写。
+        if (asyncHydrate) db.exec('PRAGMA wal_autocheckpoint=1000');
         mergeNewBuckets();
         resetHydration();
         fullByPair.clear();
@@ -696,7 +698,7 @@ export function openVarFundingStore({
 
   async function pruneInBatches(checkpoint: boolean): Promise<void> {
     pruning = true;
-    const limit = Math.min(chunkRows, DEFAULT_HYDRATE_CHUNK_ROWS);
+    const limit = Math.min(chunkRows, PRUNE_CHUNK_ROWS);
     try {
       // 先让等待统计的请求拿到完整索引。积压数据的删除不占用预热的 IPC 时间预算。
       if (hydrating) await hydration;
@@ -715,10 +717,6 @@ export function openVarFundingStore({
       }
     } finally {
       pruning = false;
-      if (!hydrating && db && !closed) {
-        try { db.exec('PRAGMA wal_autocheckpoint=1000'); }
-        catch (error) { dropDb('Var 历史资金费检查点恢复失败，已降级为内存记录', error); }
-      }
     }
   }
 
@@ -867,7 +865,6 @@ export function openVarFundingStore({
       let wroteToDb = false;
       if (db && insertStmt) {
         try {
-          if (asyncHydrate && pruneDue && !hydrating && !pruning) db.exec('PRAGMA wal_autocheckpoint=0');
           db.exec('BEGIN IMMEDIATE');
           try {
             for (const row of pending) {

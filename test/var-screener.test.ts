@@ -1822,7 +1822,7 @@ test('VarScreenerHistory 缓存边界与 Quickselect：精确窗口滑出、时�
   assert.equal(sAfterRecord.oiMedian24h, 400);
 });
 
-test('SQLite 异步过期清理让出事件循环，关闭中止，重启续清不丢同桶或时间边界', async () => {
+test('SQLite 异步过期清理让出事件循环，分批回写 WAL，关闭中止，重启续清不丢同桶或时间边界', async t => {
   const dir = makeTempDir('tp-var-prune-');
   const first = bucketFloor(T0);
   const second = first + FUNDING_HISTORY_STEP_MS;
@@ -1854,14 +1854,23 @@ test('SQLite 异步过期清理让出事件循环，关闭中止，重启续清�
     const expired = () => Number(count.get(keepFrom)!.n);
     const tick = () => new Promise(resolve => setTimeout(resolve, 0));
     const open = (now: number) => openVarFundingStore({ dir, now: () => now, asyncHydrate: true, hydrateChunkRows: 4 });
+    // wal_autocheckpoint 是连接私有设置。只捕获采集连接，随后直接查 SQLite 生效值。
+    const exec = t.mock.method(DatabaseSync.prototype, 'exec');
     active = open(first);
+    const collector = exec.mock.calls[0]!.this;
+    exec.mock.restore();
+    assert.ok(collector instanceof DatabaseSync);
+    const checkpointPages = () => Number(collector.prepare('PRAGMA wal_autocheckpoint').get()!.wal_autocheckpoint);
+    assert.equal(checkpointPages(), 0, '预热中首个写入暂缓自动检查点');
     assert.equal(active.record([sample], first), 1);
     assert.equal(expired(), 26, '首写不在原调用栈清理积压数据');
     await active.stats('7d', first);
     assert.equal(expired(), 26, '等待中的统计先于积压清理返回');
+    assert.equal(checkpointPages(), 1000, '首次删除前恢复自动检查点，避免 WAL 积压到下一桶提交');
     await tick();
     const left = expired();
     assert.ok(left > 0 && left < 26, '后台分批清理，允许定时任务在批次间执行');
+    assert.equal(checkpointPages(), 1000, '分批清理期间检查点持续生效');
     active.close();
     await tick();
     assert.equal(expired(), left, '关闭后停止删除');

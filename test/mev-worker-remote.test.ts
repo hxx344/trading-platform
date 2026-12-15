@@ -477,6 +477,11 @@ test('双平面端到端：独立 Worker 持私钥运行，主平台零私钥观
   await until(() => (remote.views.state() as { worker?: { status: string } }).worker?.status === 'online', '恢复上线');
   assert.ok(notices.some(n => n.text.includes('已恢复')), '应推送远端恢复告警');
 
+  // 失联期间只推进了时钟，控制面恢复后仍须等 Worker 核对新块才能再次启动。
+  assert.equal((remote.views.state() as { lagging: boolean }).lagging, true);
+  chain.advance();
+  await until(() => (remote.views.state() as { lagging: boolean }).lagging === false, 'Worker 核对新块和账户');
+
   // 验证 Worker 侧失联熔断（maxControlDisconnectSec = 60s）：开启实盘后停止主控心跳，超时后 Worker 自动停实盘
   const latestView = remote.views.state() as { fault: string | null; haltReason: string | null };
   await remote.views.start({ confirm: OPERATOR, fault: latestView.fault, haltReason: latestView.haltReason }, 'operator-a');

@@ -193,11 +193,21 @@ export const AI_PROPOSAL_JSON_SCHEMA: Record<string, unknown> = {
 };
 
 const stripControls = (text: string): string => text.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '').trim();
+
+/** Truncates UTF-16 strings without splitting a surrogate pair, keeping output length <= maxLen. */
+export function truncateWithEllipsis(text: string, maxLen: number): string {
+  if (text.length <= maxLen) return text;
+  if (maxLen <= 1) return maxLen === 1 ? '…' : '';
+  let head = text.slice(0, maxLen - 1);
+  if (/[\uD800-\uDBFF]$/.test(head)) head = head.slice(0, -1);
+  return `${head}…`;
+}
+
 const cleanText = (value: unknown, name: string, maxLen: number, allowEmpty = false): string => {
   if (typeof value !== 'string') throw new Error(`AI 输出缺少有效字段 ${name}`);
   const cleaned = stripControls(value);
   if (!allowEmpty && !cleaned) throw new Error(`AI 输出字段 ${name} 不能为空`);
-  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
+  return truncateWithEllipsis(cleaned, maxLen);
 };
 
 /** Strictly validates and normalizes the structured JSON output produced by agy. */

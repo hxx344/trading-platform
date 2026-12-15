@@ -398,4 +398,23 @@ test('精简提示词、JSON Schema 长度约束与 parseAiModelOutput 超长软
   assert.equal(parsed.riskNotes.length, 300);
   assert.equal(parsed.legs[0]!.rationale.length, 160);
   assert.ok(parsed.legs[0]!.rationale.endsWith('…'));
+
+  // Surrogate-pair boundary safety: emoji straddling maxLength-1 must not produce a lone high surrogate
+  const emojiBoundary = parseAiModelOutput({
+    action: 'open',
+    title: `${'标'.repeat(118)}🚀超长标题`,
+    strategyLabel: '策',
+    direction: 'neutral',
+    confidence: 'medium',
+    marketAssessment: '市',
+    thesis: '逻',
+    takeProfitCondition: '止',
+    invalidationCondition: '失',
+    riskNotes: '险',
+    legs: [{ symbol: 'BTC-13DEC26-102000-C', side: 'Buy', qty: '0.1', rationale: `${'腿'.repeat(158)}🚀说明` }],
+  });
+  assert.ok(emojiBoundary.title.length <= 120 && emojiBoundary.title.endsWith('…'));
+  assert.equal(/[\uD800-\uDFFF]/.test(emojiBoundary.title), false, '标题截断不得残留孤立代理项');
+  assert.ok(emojiBoundary.legs[0]!.rationale.length <= 160 && emojiBoundary.legs[0]!.rationale.endsWith('…'));
+  assert.equal(/[\uD800-\uDFFF]/.test(emojiBoundary.legs[0]!.rationale), false, '腿说明截断不得残留孤立代理项');
 });

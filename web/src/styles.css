@@ -1002,7 +1002,7 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
 /* 期权 AI 提案页签（OptionsAi.tsx，docs/options.md） */
 .options-desk .ai-stack{display:flex;flex-direction:column;gap:14px;min-width:0}
 .options-desk .ai-panel{min-width:0}
-.options-desk .ai-toolbar-panel{padding:14px 18px}
+.options-desk .ai-panel.ai-toolbar-panel{padding:14px 18px}
 .options-desk .ai-toolbar-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;min-width:0}
 .options-desk .ai-toolbar-left{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;min-width:0}
 .options-desk .ai-toolbar-title{display:inline-flex;align-items:center;gap:8px;min-width:0}
@@ -1016,12 +1016,12 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
 .options-desk .ai-pill.warn,.options-desk .ai-pill.action-close{border-color:var(--warning-border);background:var(--warning-soft);color:var(--warning)}
 .options-desk .ai-pill.err{border-color:var(--error-border);background:var(--error-soft);color:var(--error)}
 .options-desk .ai-pill.info{border-color:var(--accent-border);background:var(--accent-subtle);color:var(--accent)}
-.options-desk .ai-hero-panel{border-left:3px solid var(--surface-5)}
-.options-desk .ai-hero-panel[data-action="open"]{border-left-color:var(--emerald)}
-.options-desk .ai-hero-panel[data-action="close"]{border-left-color:var(--warning)}
-.options-desk .ai-hero-panel[data-action="hold"]{border-left-color:var(--accent)}
-.options-desk .ai-hero-panel[data-action="wait"]{border-left-color:var(--surface-6)}
-.options-desk .ai-hero-panel[data-status="invalid"],.options-desk .ai-hero-panel[data-status="expired"]{border-left-color:var(--error)}
+.options-desk .ai-panel.ai-hero-panel{border-left:3px solid var(--surface-5)}
+.options-desk .ai-panel.ai-hero-panel[data-action="open"]{border-left-color:var(--emerald)}
+.options-desk .ai-panel.ai-hero-panel[data-action="close"]{border-left-color:var(--warning)}
+.options-desk .ai-panel.ai-hero-panel[data-action="hold"]{border-left-color:var(--accent)}
+.options-desk .ai-panel.ai-hero-panel[data-action="wait"]{border-left-color:var(--surface-6)}
+.options-desk .ai-panel.ai-hero-panel[data-status="invalid"],.options-desk .ai-panel.ai-hero-panel[data-status="expired"]{border-left-color:var(--error)}
 .options-desk .ai-hero-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px 16px;flex-wrap:wrap;min-width:0}
 .options-desk .ai-hero-main{display:flex;flex-direction:column;gap:6px;flex:1 1 320px;min-width:0}
 .options-desk .ai-verdict-badge{display:inline-flex;align-items:center;padding:3px 10px;border-radius:var(--radius-sm);font-size:.8125rem;font-weight:650;letter-spacing:.01em;border:1px solid var(--surface-5);background:var(--surface-3);color:var(--text-primary);white-space:nowrap}
@@ -1108,7 +1108,7 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
 .options-desk .tracked-group-meta strong{color:var(--text-primary);font-family:var(--font-mono);font-weight:600}
 .options-desk .tracked-group-legs{display:flex;flex-wrap:wrap;gap:6px;min-width:0}
 .options-desk .tracked-leg-chip{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border:1px solid var(--surface-5);border-radius:var(--radius-sm);background:var(--surface-2);font-family:var(--font-mono);font-size:.75rem;color:var(--text-primary);max-width:100%;overflow-wrap:anywhere}
-.options-desk .tracked-group-close{width:auto;min-height:30px;padding:4px 10px;font-size:.75rem;margin-top:0}
+.options-desk .button.close-button.tracked-group-close{width:auto;min-height:30px;padding:4px 10px;font-size:.75rem;margin-top:0}
 .options-desk .ai-close-target{display:flex;flex-direction:column;gap:10px;margin:0;padding:10px 12px;border:1px solid var(--warning-border);border-radius:var(--radius-sm);background:var(--warning-soft);color:var(--text-primary);font-size:.8125rem;line-height:1.5;overflow-wrap:anywhere;min-width:0}
 .options-desk .ai-close-target-head{display:flex;flex-wrap:wrap;gap:4px;align-items:baseline}
 .options-desk .ai-close-target-list{display:flex;flex-direction:column;gap:8px;min-width:0}
@@ -1123,7 +1123,7 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
   .options-desk .ai-check{grid-column:span 2}
 }
 @media (max-width:640px){
-  .options-desk .ai-toolbar-panel{padding:12px 14px}
+  .options-desk .ai-panel.ai-toolbar-panel{padding:12px 14px}
   .options-desk .ai-hero-cta{width:100%}
   .options-desk .ai-hero-cta .button{flex:1 1 auto}
   .options-desk .ai-takeaway{flex-direction:column;gap:4px}

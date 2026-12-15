@@ -2,8 +2,9 @@
 // 不联网、不用密钥、仅监听 127.0.0.1；按顺序演示：
 //   第 1 次分析：跨到期日看涨对角组合（可执行、带入 PlanDialog 确认开仓）
 //   第 2 次分析：同到期日牛市看涨价差（展示单一到期日 SVG 到期盈亏图，可忽略）
-//   第 3 次分析：服务端风控拦截提案（无效合约，确认按钮禁用）
-//   第 4 次分析：agy 凭据过期横幅与恢复指引
+//   第 3 次分析：暂且观望（精简无腿视图，过滤占位提示，展示观察条件）
+//   第 4 次分析：服务端风控拦截提案（无效合约，确认按钮禁用）
+//   第 5 次分析：agy 凭据过期横幅与恢复指引
 // 用法：pnpm build:web; node scripts/dev-options-ai.ts [--port 4743]
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';

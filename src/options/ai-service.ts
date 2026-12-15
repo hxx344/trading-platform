@@ -31,6 +31,7 @@ import {
   parseAiModelOutput,
   parseAiSettingsInput,
   proposalFingerprint,
+  truncateWithEllipsis,
   type AiAuthStatus,
   type AiMemory,
   type AiModelOutput,
@@ -427,7 +428,7 @@ export function createOptionsAiService(options: OptionsAiServiceOptions) {
           ? `平掉组合 #${proposal.output.closeGroupId}`
           : '平掉当前跟踪持仓';
     const rawTitle = proposal.output.title.trim();
-    const shortTitle = rawTitle.length > 48 ? `${rawTitle.slice(0, 47)}…` : rawTitle;
+    const shortTitle = truncateWithEllipsis(rawTitle, 48);
     const strategy = proposal.output.strategyLabel.trim();
     const headline = !shortTitle || shortTitle === strategy
       ? strategy

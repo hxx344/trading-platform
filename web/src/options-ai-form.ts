@@ -263,12 +263,14 @@ export function summarizeProposalText(
       cut = i + 1;
       break;
     }
-    if (ch === '.' && (i + 1 === head.length || head[i + 1] === ' ')) {
+    if (ch === '.' && (i + 1 === compact.length || compact[i + 1] === ' ')) {
       cut = i + 1;
       break;
     }
   }
-  const preview = cut > 0 ? head.slice(0, cut).trim() : `${compact.slice(0, limit - 1).trimEnd()}…`;
+  let fallback = compact.slice(0, limit - 1);
+  if (/[\uD800-\uDBFF]$/.test(fallback)) fallback = fallback.slice(0, -1);
+  const preview = cut > 0 ? head.slice(0, cut).trim() : `${fallback.trimEnd()}…`;
   return { preview, full, truncated: true };
 }
 

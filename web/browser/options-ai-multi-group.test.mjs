@@ -145,6 +145,32 @@ async function setupMultiGroupSite(t, proposalKind = 'open') {
         snapshotIndex: 100_000, snapshotAt: at, riskType: null, crossExpiry: false,
         validationErrors: [], taskId: null, ignoredAt: null, executedAt: null,
       }, { supersedeOthers: true });
+    } else if (proposalKind === 'invalid') {
+      aiStore.saveProposal({
+        id: '7777777777777777', runId: 'run7777777777777', createdAt: at, expiresAt: at + 86_400_000,
+        trigger: 'manual', status: 'invalid', fingerprint: 'fp-invalid',
+        output: {
+          action: 'open', closeGroupId: null, title: '失效合约拦截示例', strategyLabel: '单腿买 Call',
+          direction: 'bullish', confidence: 'low', marketAssessment: '测试拦截场景', thesis: '合约不在链上应拦截',
+          takeProfitCondition: '不适用', invalidationCondition: '不适用', riskNotes: '无额外风险',
+          legs: [{ symbol: 'BTC-29DEC29-999000-C', side: 'Buy', qty: '0.1', rationale: '不存在合约' }],
+        },
+        snapshotIndex: 100_000, snapshotAt: at, riskType: null, crossExpiry: false,
+        validationErrors: ['合约 BTC-29DEC29-999000-C 不在当前 Bybit 期权链中'], taskId: null, ignoredAt: null, executedAt: null,
+      }, { supersedeOthers: true });
+    } else if (proposalKind === 'expired') {
+      aiStore.saveProposal({
+        id: '8888888888888888', runId: 'run8888888888888', createdAt: at - 12 * 3_600_000, expiresAt: at - 60_000,
+        trigger: 'manual', status: 'active', fingerprint: 'fp-expired',
+        output: {
+          action: 'open', closeGroupId: null, title: '已过期看涨提案', strategyLabel: '单腿买 Call',
+          direction: 'bullish', confidence: 'medium', marketAssessment: '历史曲面偏便宜', thesis: '已超过有效期',
+          takeProfitCondition: '翻倍止盈', invalidationCondition: '跌破 92k', riskNotes: '无额外风险',
+          legs: [{ symbol: G3_CALL, side: 'Buy', qty: '0.1', rationale: '买远月看涨' }],
+        },
+        snapshotIndex: 100_000, snapshotAt: at - 12 * 3_600_000, riskType: 'defined', crossExpiry: false,
+        validationErrors: [], taskId: null, ignoredAt: null, executedAt: null,
+      }, { supersedeOthers: true });
     } else {
       aiStore.saveProposal({
         id: '4444444444444444', runId: 'run4444444444444', createdAt: at, expiresAt: at + 86_400_000,
@@ -187,6 +213,8 @@ describe('options AI multi-group UI', { concurrency: 2 }, () => {
     await visibleText(page.getByRole('region', { name: '当前跟踪持仓组' }), /第一组看涨对角/);
     const desktopOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     assert.ok(desktopOverflow <= 1, `open 页在 1280px 下不应横向溢出（overflow=${desktopOverflow}）`);
+    const toolbarPad = await page.locator('.ai-toolbar-panel').evaluate(el => getComputedStyle(el).padding);
+    assert.equal(toolbarPad, '14px 18px', '控制栏样式优先级应高于懒加载 options.css 的 .panel');
 
     const openBtn = page.getByRole('button', { name: '带入确认框新增开仓' });
     await openBtn.click();
@@ -223,6 +251,17 @@ describe('options AI multi-group UI', { concurrency: 2 }, () => {
 
   test('桌面 1280px 与移动 390px：close=all 逐组平仓按钮与窄屏无横向溢出', async t => {
     const { site, at, group1Id, group2Id } = await setupMultiGroupSite(t, 'close_all');
+    // Desktop 1280px check
+    const desktopPage = await openPage(t, browser, site, viewport);
+    await freeze(desktopPage, new Date(at).toISOString());
+    await desktopPage.goto(site.origin + '/#/options/ai');
+    await visibleText(desktopPage.locator('.ai-close-target'), /全部剩余跟踪组合/);
+    await desktopPage.getByRole('button', { name: `带入确认框平仓 #${group1Id}` }).waitFor();
+    await desktopPage.getByRole('button', { name: `带入确认框平仓 #${group2Id}` }).waitFor();
+    const desktopOverflow = await desktopPage.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    assert.ok(desktopOverflow <= 1, `close=all 在 1280px 下不应横向溢出（overflow=${desktopOverflow}）`);
+
+    // Mobile 390px check across all options routes
     const page = await openPage(t, browser, site, mobile);
     await freeze(page, new Date(at).toISOString());
 
@@ -230,6 +269,8 @@ describe('options AI multi-group UI', { concurrency: 2 }, () => {
       await page.goto(site.origin + route);
       if (route === '/#/options/ai') {
         await visibleText(page.locator('.ai-close-target'), /全部剩余跟踪组合/);
+        const mobilePad = await page.locator('.ai-toolbar-panel').evaluate(el => getComputedStyle(el).padding);
+        assert.equal(mobilePad, '12px 14px', '窄屏控制栏留白应优先于 options.css');
         const closeBtn1 = page.getByRole('button', { name: `带入确认框平仓 #${group1Id}` });
         const closeBtn2 = page.getByRole('button', { name: `带入确认框平仓 #${group2Id}` });
         await closeBtn1.waitFor();
@@ -281,5 +322,22 @@ describe('options AI multi-group UI', { concurrency: 2 }, () => {
     await visibleText(fold, /近月 IV 回落 2 个点/);
     const holdOverflow = await holdPage.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     assert.ok(holdOverflow <= 1, `hold 页在 1280px 下不应横向溢出（overflow=${holdOverflow}）`);
+
+    // 3) invalid proposal: shows risk banner, 风控拦截 badge, and disabled primary CTA
+    const invEnv = await setupMultiGroupSite(t, 'invalid');
+    const invPage = await openPage(t, browser, invEnv.site, viewport);
+    await freeze(invPage, new Date(invEnv.at).toISOString());
+    await invPage.goto(invEnv.site.origin + '/#/options/ai');
+    await visibleText(invPage.locator('.ai-hero-panel'), /风控拦截/);
+    await visibleText(invPage.locator('.ai-banner.error'), /不在当前 Bybit 期权链中/);
+    assert.equal(await invPage.getByRole('button', { name: '带入确认框新增开仓' }).isDisabled(), true, '拦截提案禁止点击开仓');
+
+    // 4) expired proposal: effective status flips to 已过期 and disables primary CTA
+    const expEnv = await setupMultiGroupSite(t, 'expired');
+    const expPage = await openPage(t, browser, expEnv.site, viewport);
+    await freeze(expPage, new Date(expEnv.at).toISOString());
+    await expPage.goto(expEnv.site.origin + '/#/options/ai');
+    await visibleText(expPage.locator('.ai-verdict-row'), /已过期/);
+    assert.equal(await expPage.getByRole('button', { name: '带入确认框新增开仓' }).isDisabled(), true, '过期提案禁止点击开仓');
   });
 });

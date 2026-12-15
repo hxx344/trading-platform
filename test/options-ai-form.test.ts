@@ -231,6 +231,15 @@ test('提案精简展示辅助函数：占位过滤、长文截断、有效期�
   assert.equal(hardCut.truncated, true);
   assert.equal(hardCut.preview.length, 20);
   assert.ok(hardCut.preview.endsWith('…'));
+  // Decimal point right at limit boundary must NOT be mistaken for a sentence break
+  const decimalCut = summarizeProposalText('Spot BTC 100.5k breaks higher after CPI release', 13);
+  assert.equal(decimalCut.truncated, true);
+  assert.equal(decimalCut.preview, 'Spot BTC 100…');
+  // Surrogate pair straddling limit-1 must not leave a lone high surrogate
+  const emojiCut = summarizeProposalText(`${'测'.repeat(18)}🚀后续内容`, 20);
+  assert.equal(emojiCut.truncated, true);
+  assert.ok(emojiCut.preview.length <= 20 && emojiCut.preview.endsWith('…'));
+  assert.equal(/[\uD800-\uDFFF]/.test(emojiCut.preview), false, '前端摘要截断不得产生孤立代理项');
 
   // formatAiExpiryRemaining
   const now = 1_700_000_000_000;
@@ -248,6 +257,11 @@ test('提案精简展示辅助函数：占位过滤、长文截断、有效期�
   assert.equal(leg.dte, '7.0d');
   const legPut = formatAiLegLabel('BTC-22NOV26-92000-P', null, 92_000, now);
   assert.equal(legPut.title, '22NOV26 · 92,000 P');
+  const legUsdt = formatAiLegLabel('BTC-25DEC26-47000-P-USDT', null, null, now);
+  assert.equal(legUsdt.title, '25DEC26 · 47,000 P');
+  assert.equal(legUsdt.subtitle, 'BTC-25DEC26-47000-P-USDT');
+  const legUsdc = formatAiLegLabel('BTC-25DEC26-98000-C-USDC', null, null, now);
+  assert.equal(legUsdc.title, '25DEC26 · 98,000 C');
   const badLeg = formatAiLegLabel('INVALID-SYMBOL', null, null, now);
   assert.deepEqual(badLeg, { title: 'INVALID-SYMBOL', subtitle: '', dte: null });
 

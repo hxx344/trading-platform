@@ -36,7 +36,7 @@
 - `disabledModules`：不重复的列表（空列表等同于不写），成员只能是 `oil`、`options`、`monitor`、`asset`（旧版残留的 `ondo` 会在解析时平滑忽略），并且对应的块必须存在。助手按这个固定顺序写入，列表为空时删掉键。
 - 关闭的块与密钥文件里的对应内容原样保留，`parseServiceConfig` 照常校验它们（`--check-config` 也是），所以重新开启不会因为旧配置失败，也不需要再导入。
 - 服务启动时用 `activeConfig(config)`：去掉被关闭的块之后，与从未配置该模块时走的是同一条路径（导航入口、接口 404、后台循环都不出现），没有给各模块另加「已关闭」分支。
-- `--check-config` 的输出末尾列出「已关闭的模块」。
+- `--check-config` 的输出末尾以「已关闭：…」列出停用模块。
 - 备选方式：手工编辑 `config.json` 的 `disabledModules` 后执行 `sudo bash install.sh`。
 
 ## 3 页面与请求

@@ -101,9 +101,9 @@ trading-platform/
 
 运行形态：一个 Node 24 进程（systemd 服务 `trading-platform`，系统账号同名），数据在 `/var/lib/trading-platform`，配置在 `/etc/trading-platform`，程序在 `/opt/trading-platform`。拆分部署后另有控制面（`trading-platform-control`）、公开行情（`trading-platform-market`，v0.67.0）与 DEX 价差（`trading-platform-dex`，v0.90.0，[dexspread.md](dexspread.md) 第 11 节）三个独立账户的服务。
 
-- 配置 `config.json`：密钥文件的绝对路径 `secretsFile`、本机端口（默认 4720）、请求预算与各模块的配置块，不配置任何模块也能启动。v0.244.0 前的配对列表 `pairs` 接受并忽略（`--check-config` 提示），保留供回退。
+- 配置 `config.json`：密钥文件的绝对路径 `secretsFile`、本机端口（默认 4720）、请求预算与各模块的配置块，不配置任何模块也能启动。v0.244.0 前的配对列表 `pairs` 静默接受并忽略，保留供回退。
 - 密钥 `secrets.json`：每个 ASTER 账户的 `user`、`signer`、`privateKey`，以及飞书机器人 `webhook` 与签名密钥；两个凭据名不能指向同一个钱包。文件属服务账号，权限 600，最大 64 KiB；启动时校验私钥能推出 signer。
-- 请求预算：ASTER 按出口 IP 计请求权重，工作台 ASTER 模块共用同一 IP 并自限每分钟 1800。`budget.limitPerMinute` 是主进程共享 ASTER 客户端的每分钟上限，默认 1200，全部按普通优先级使用，仍受出口 IP 2100 硬上限保护；用它的只剩接针（复用原油 Binance 身份时，以及接针工作线程崩溃后的撤单清理）。`budget.adlReserve` 随配对下线不再起作用，接受后忽略（`--check-config` 提示）。
+- 请求预算：ASTER 按出口 IP 计请求权重，工作台 ASTER 模块共用同一 IP 并自限每分钟 1800。`budget.limitPerMinute` 是主进程共享 ASTER 客户端的每分钟上限，默认 1200，全部按普通优先级使用，仍受出口 IP 2100 硬上限保护；用它的只剩接针（复用原油 Binance 身份时，以及接针工作线程崩溃后的撤单清理）。`budget.adlReserve` 随配对下线不再起作用，静默接受并忽略。
 - 飞书：发件箱落在独立的 `notify.sqlite`，首次启动从当前事件开始（不补发历史）；单次超时 10 s、失败指数退避（最长 5 分钟）、保留 7 天，同一持续问题 30 分钟内只发一次；发送失败不影响交易。告警项：服务启动与停止（含租约丢失、处理循环连续失败）与各模块自己的告警（[feishu-alerts.md](feishu-alerts.md)）；v0.244.0 前另有 ASTER 配对的划转、保证金异常与 ADL 告警，已随配对去掉。未配置机器人时只写日志。
 - 用户推送（配对下线后不再为配对子账户建立）：每个子账户一条 ASTER 用户推送（listenKey，30 分钟续期、23 小时 50 分计划重连、0.5–30 s 退避），只用来更快发现 ADL；断开时按 60 s 一次的强平历史扫描兜底。ASTER 会断开客户端长时间不发数据的连接（只回应服务端 ping 不够），所以每 30 s 发一次 `LIST_SUBSCRIPTIONS` 保活；收到过应答后 95 s 没有任何消息就判定连接已死并重连。断开日志带关闭码、错误文本与连接时长（v0.10.0）。
 - 飞书定时运行摘要（v0.10.0，`src/service/summary.ts`）：照工作台 `hourly_summary.py` 的卡片，默认每 60 分钟一张，发往 `feishuScheduled`（没有时发往告警机器人）；排程存在 `notify.sqlite`，重启沿用，停机错过的周期只在启动约 2 分钟后补发一张，间隔可在设置页修改（v0.10.1，页面值优先于 config.json），也可立即发送一张，换机器人后先发一张，发送失败隔 1 分钟重试、3 次后放弃本期。

@@ -60,7 +60,7 @@ export interface IpcPerpetualQuoteDiff {
   unset: string[] | null;
   hasChanges: boolean;
 }
-export type IpcPerpetualQuotePatchTuple = [key: string, set: Partial<PerpetualQuote> | null, unset: string[] | null, bookTime: [number, number] | null];
+export type IpcPerpetualQuotePatchTuple = [key: string, set: Partial<PerpetualQuote> | null, unset: string[] | null, bookTime: [number, number] | null, fundingTime?: number | null];
 export function diffIpcPerpetualQuote(prev: PerpetualQuote | undefined, next: PerpetualQuote): IpcPerpetualQuoteDiff;
 export function applyIpcPerpetualQuote(prev: PerpetualQuote | undefined, set: Partial<PerpetualQuote> | null, unset: readonly string[] | null): PerpetualQuote;
 export function mergePerpetualQuote(previous: PerpetualQuote | undefined, update: PerpetualUpdate, now?: number, catalogHours?: number | null): PerpetualQuote | undefined;

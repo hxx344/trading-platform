@@ -334,6 +334,32 @@ function controlledBooks(now: () => number) {
   return { options, markets, sockets, active: (type: string) => sockets.filter(s => s.url.includes(type) && s.readyState === 1).at(-1) };
 }
 
+test('费率连接断开即撤下自动规则信号，原盘口、无来源时间和旧费率不能在重连时恢复', async () => {
+  let time = Date.now();
+  const now = () => time, venue = controlledBooks(now);
+  const collector = createPerpetualMonitor({ ...venue.options, log: quiet });
+  const read = () => collector.fundingQuote('binance', 'BZUSDT');
+  try {
+    collector.start();
+    await until(() => !!venue.active('book') && !!venue.active('ticker'));
+    venue.active('book')!.tick({ bid: 74, ask: 75, sourceTime: time });
+    venue.active('ticker')!.tick({ fundingRate: 0.0002 });
+    assert.equal(read(), undefined);
+    time += 100;
+    venue.active('ticker')!.tick({ fundingRate: 0.0002, sourceTime: time });
+    assert.equal(read()?.fundingRate, 0.0002);
+    venue.active('ticker')!.drop();
+    assert.equal(read(), undefined);
+    await until(() => !!venue.active('ticker'));
+    venue.active('book')!.tick({ bid: 74, ask: 75, sourceTime: ++time });
+    assert.equal(read(), undefined);
+    venue.active('ticker')!.tick({ fundingRate: 0.0003, sourceTime: ++time });
+    assert.equal(read()?.fundingRate, 0.0003);
+    venue.active('ticker')!.tick({ fundingRate: 0.0004, sourceTime: time + 3_000 });
+    assert.equal(read(), undefined);
+  } finally { await collector.stop(); }
+});
+
 test('行情服务丢失/恢复、单个盘口连接丢失、迟到或缺源时间行情均不能续鲜；历史读验证目录身份', async () => {
   let time = Date.now();
   const now = () => time, venue = controlledBooks(now), dir = makeTempDir('tp-market-feed-'), path = socketPath(dir);
@@ -361,6 +387,15 @@ test('行情服务丢失/恢复、单个盘口连接丢失、迟到或缺源时�
     assert.equal(book()!.at, originalAt);
     venue.active('ticker')!.tick({ fundingRate: 0.0002, sourceTime: time });
     await until(() => collector.snapshot().quotes[0]?.fundingRate === 0.0002);
+    const rate = () => collector.fundingQuote('binance', 'BZUSDT');
+    assert.equal(rate()?.fundingRate, 0.0002);
+    venue.active('ticker')!.drop();
+    await until(() => !rate());
+    assert.equal(book()!.at, originalAt);
+    await until(() => !!venue.active('ticker'));
+    assert.equal(rate(), undefined);
+    venue.active('ticker')!.tick({ fundingRate: 0.0003, sourceTime: ++time });
+    await until(() => rate()?.fundingRate === 0.0003);
     assert.equal(book()!.at, originalAt);
     original.drop();
     await until(() => book() === null);

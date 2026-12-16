@@ -140,6 +140,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   let feedEpoch: string | null = null;
   let unsubscribe: (() => void) | undefined;
   const catalogs = new Map<string, Map<string, PerpetualMarket>>(), assembling = new Map<string, Map<string, PerpetualMarket>>();
+  const fundingTimes = new Map<string, number>();
   const bookTimes = new Map<string, [number, number]>();
   const getMarket = (exchange: string, symbol: string) => catalogs.get(exchange)?.get(symbol);
   const connected = () => new Set([...states.values()].filter(state => state.online).map(state => state.id));
@@ -153,7 +154,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
         feedHealth = undefined; lastPublishMs = null; visitedQuotes = null; healthEvents.length = 0;
         feedEpoch = remote?.epoch() ?? null;
         for (const key of quotes.keys()) if (clients.size) publishDirty.add(key);
-        quotes.clear(); bookTimes.clear(); catalogs.clear(); assembling.clear(); states = fresh(); connectionCount = 0;
+        quotes.clear(); bookTimes.clear(); fundingTimes.clear(); catalogs.clear(); assembling.clear(); states = fresh(); connectionCount = 0;
         break;
       case 'catalog': {
         if (event.first) assembling.set(event.exchange, new Map());
@@ -166,11 +167,13 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
       case 'quotes':
         for (const [index, quote] of event.quotes.entries()) {
           const key = `${quote.exchange}:${quote.symbol}`;
+          const source = event.fundingTimes?.[index];
+          if (source && Number.isSafeInteger(source)) fundingTimes.set(key, source); else fundingTimes.delete(key);
           const times = event.bookTimes[index];
           if (times) bookTimes.set(key, times); else bookTimes.delete(key);
           quotes.set(key, quote); if (clients.size) publishDirty.add(key);
         }
-        for (const key of event.removed) { quotes.delete(key); bookTimes.delete(key); if (clients.size) publishDirty.add(key); }
+        for (const key of event.removed) { quotes.delete(key); bookTimes.delete(key); fundingTimes.delete(key); if (clients.size) publishDirty.add(key); }
         break;
       case 'venues':
         feedHealth = event.health;
@@ -186,7 +189,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     }
   }
   function disconnected(): void {
-    feedHealth = undefined; feedEpoch = null; booksAfter = clock(); connectionCount = 0; assembling.clear();
+    feedHealth = undefined; feedEpoch = null; fundingTimes.clear(); booksAfter = clock(); connectionCount = 0; assembling.clear();
     for (const [id, state] of states) states.set(id, { ...state, online: false, error: '行情服务连接中断，等待重新订阅。' });
   }
   let running = false, sequence = 0, streamId = randomUUID();
@@ -401,7 +404,13 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
       const quote = liveBookQuote(`${exchange}:${symbol}`);
       return quote ? { bid: quote.bid!, ask: quote.ask!, at: quote.bidAskAt!, multiplier: quote.multiplier ?? 1 } : null;
     },
-    fundingQuote: (exchange: string, symbol: string) => liveBookQuote(`${exchange}:${symbol}`),
+    fundingQuote(exchange: string, symbol: string) {
+      const key = `${exchange}:${symbol}`, source = fundingTimes.get(key);
+      if (!source || source <= booksAfter || source > clock() + 1_000) return;
+      const quote = liveBookQuote(key);
+      if (!quote?.fundingAt || quote.fundingAt > source || source - quote.fundingAt > 1_000) return;
+      return quote;
+    },
     /** Starts discovery and the connections; idempotent. */
     start(): void {
       if (running) return;
@@ -446,7 +455,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
       const paperStopping = adopting ? adopting.then(() => (running ? undefined : paper.stop())) : paper.stop();
       metricsStopping = Promise.all([marketMetrics.stop(), fundingHistory.stop(), priceHistory.stop(), quality.stop(), opportunityAlerts.stop(), paperStopping].map(stopping => stopping.catch(() => undefined))).then(() => undefined);
       feedRun++; unsubscribe?.(); unsubscribe = undefined; clearInterval(broadcastTimer);
-      quotes.clear(); bookTimes.clear(); catalogs.clear(); assembling.clear(); connectionCount = 0; booksAfter = -Infinity;
+      quotes.clear(); bookTimes.clear(); fundingTimes.clear(); catalogs.clear(); assembling.clear(); connectionCount = 0; booksAfter = -Infinity;
       states = fresh(); feedHealth = undefined; lastPublishMs = null; visitedQuotes = null; healthEvents.length = 0; sequence = 0; streamId = randomUUID();
     },
     snapshot,

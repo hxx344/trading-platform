@@ -23,7 +23,7 @@ export function fundingSignal(pair: NativePair, read: FundingQuoteReader, now: n
     if (!fundingAt || !bidAskAt || !next || !hours || fundingRate == null
       || ![fundingAt, bidAskAt, next, hours, fundingRate, now].every(Number.isFinite)
       || fundingAt > now + 1000 || now - fundingAt > 120_000 || bidAskAt > now + 1000 || now - bidAskAt > 30_000
-      || hours < 1 || hours > 24 || next <= now || next - now > hours * 3_600_000 + 5_000 || Math.abs(fundingRate) > 1) return null;
+      || hours < 1 || hours > 24 || next <= now || fundingAt < next - hours * 3_600_000 || Math.abs(fundingRate) > 1) return null;
     rates.push(fundingRate * 8760 / hours);
     identities.push([q.historyIdentity, q.listedAt ?? null]);
   }

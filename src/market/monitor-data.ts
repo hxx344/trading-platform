@@ -221,6 +221,7 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
       if (!execution) execution = createPerpetualExecutionService({ ...source(), getQuote: feed.quote, getMarket: feed.market, ...options.execution });
       const patchMode = op === 'monitor.perpetual.quotePatches';
       const sentQuotes = patchMode ? new Map<string, PerpetualQuote>() : null;
+      const sentFunding = new Map<string, number | null>();
       const sentBookTimes = patchMode ? new Map<string, [number, number] | null>() : null;
       const sameBookTime = (a: [number, number] | null | undefined, b: [number, number] | null): boolean =>
         a === b || (a !== null && a !== undefined && b !== null && a[0] === b[0] && a[1] === b[1]);
@@ -232,7 +233,7 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
         }
         if (event.type === 'reset') {
           sentQuotes!.clear();
-          sentBookTimes!.clear();
+          sentBookTimes!.clear(); sentFunding.clear();
           emit(event);
           return;
         }
@@ -244,18 +245,20 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
         for (let i = 0; i < event.quotes.length; i++) {
           const quote = event.quotes[i]!;
           const bookTime = event.bookTimes[i] ?? null;
+          const fundingTime = event.fundingTimes?.[i] ?? null;
           const key = `${quote.exchange}:${quote.symbol}`;
           const prevQuote = sentQuotes!.get(key);
           const prevBookTime = sentBookTimes!.get(key);
           const diff = diffIpcPerpetualQuote(prevQuote, quote);
-          if (!diff.hasChanges && prevQuote !== undefined && sameBookTime(prevBookTime, bookTime)) continue;
+          if (!diff.hasChanges && prevQuote !== undefined && sameBookTime(prevBookTime, bookTime) && sentFunding.get(key) === fundingTime) continue;
           sentQuotes!.set(key, quote);
           sentBookTimes!.set(key, bookTime);
-          patches.push([key, diff.set, diff.unset, bookTime]);
+          sentFunding.set(key, fundingTime);
+          patches.push([key, diff.set, diff.unset, bookTime, fundingTime]);
         }
         for (const key of event.removed) {
           sentQuotes!.delete(key);
-          sentBookTimes!.delete(key);
+          sentBookTimes!.delete(key); sentFunding.delete(key);
         }
         if (patches.length > 0 || event.removed.length > 0) {
           emit({ type: 'quotePatches', patches, removed: event.removed });
@@ -263,7 +266,7 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
       });
       function end() {
         signal.removeEventListener('abort', end); subscriptions.delete(end); release();
-        sentQuotes?.clear(); sentBookTimes?.clear();
+        sentQuotes?.clear(); sentBookTimes?.clear(); sentFunding.clear();
         if (!subscriptions.size) { execution?.stop(); execution = null; metric.stop(); }
       }
       subscriptions.add(end); signal.addEventListener('abort', end, { once: true });

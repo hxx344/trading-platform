@@ -761,6 +761,25 @@ test('末段 8h 缺口补齐后仅有三笔，不按之前的 1h 重新报缺', 
   assert.equal(f.service.fundingIssues(gaps).total, 0);
 });
 
+test('修复页确有连续的 1h 结算时，扣除原 8h 缺口后保留新周期内的真实缺笔', async t => {
+  const m = market('binance', 'CHANGEUSDT', 4), start = NOW - 48 * HOUR;
+  let repair = false;
+  const f = fixture(t, async (_m, range) => {
+    if (!repair) return rows(range).filter(r => r.time !== start);
+    return Array.from({ length: 8 }, (_, i) => ({ time: start + i * HOUR, rate: 0 }))
+      .filter((r, i) => i !== 4 && r.time >= range.from && r.time <= range.to);
+  });
+  f.catalog('binance', [m]);
+  const list = () => f.service.fundingIssues(gaps).items[0]?.gaps.map(g => [g.from, g.interval, g.count]) ?? [];
+  await f.tick(0);
+  assert.deepEqual(list(), [[start, 8 * HOUR, 1]]);
+  repair = true;
+  await f.tick(HOUR);
+  assert.deepEqual(list(), [[start + 4 * HOUR, HOUR, 1]]);
+  await f.restart();
+  assert.deepEqual(list(), [[start + 4 * HOUR, HOUR, 1]]);
+});
+
 test('相邻探测窗失败后手动和自动重试相同时间窗，空窗不清除连续失败', async t => {
   const m = market(), requests: number[] = [];
   const f = fixture(t, async (_m, range) => {

@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { FundingHistoryRange, SettledFundingRecord } from '../vendor/exchange-funding-history.mjs';
 import { FUNDING_HISTORY_START, type BitgetCursor } from '../vendor/perpetual-funding-pages.ts';
 import { settlementGaps, type SettlementGap } from '../vendor/perpetual-funding-history.ts';
-import type { SettlementSchedule } from '../vendor/funding-schedule.ts';
+import { settlementSchedule, type SettlementSchedule } from '../vendor/funding-schedule.ts';
 
 export const SETTLEMENT_FILE = 'funding-settlements.sqlite';
 export const EARLIEST = FUNDING_HISTORY_START;
@@ -120,6 +120,23 @@ export function openSettlementStore(file: string) {
       DO UPDATE SET end=MAX(end,excluded.end)`);
     const removeHole = db.prepare('DELETE FROM settlement_holes WHERE contract=? AND start=?');
     const overlaps = db.prepare(holeQuery + ' AND start<=? AND end>=?');
+    // 只有实际落在旧周期之外的新增记录，且与相邻记录共同构成连续四笔，才重算修复页。
+    function changedInRepair(id: number, target: Record<string, unknown>, checked: FundingHistoryRange,
+      rows: SettledFundingRecord[], added: Set<number>, state: SettlementCheckpoint) {
+      const offGrid = (time: number) => added.has(time)
+        && (Math.floor(time / 60_000) * 60_000 - Number(target.start)) % Number(target.step) !== 0;
+      if (!rows.some(r => offGrid(r.time))) return false;
+      const adjacent = [
+        ...before.all(id, checked.from).slice(0, 3).reverse(), ...records(id, checked.from, checked.to),
+        ...after.all(id, checked.to).slice(0, 3),
+      ] as SettledFundingRecord[];
+      const local = adjacent.filter(r => r.time >= state.from && r.time <= state.to);
+      for (let i = 3; i < local.length; i++) {
+        const four = local.slice(i - 3, i + 1);
+        if (four.some(r => offGrid(r.time)) && settlementSchedule(four)) return true;
+      }
+      return false;
+    }
     function records(id: number, from: number, to: number) {
       if (!to) return [];
       return verifiedRecords(bounds.all(id, from, to) as unknown as SettledFundingRecord[], { from, to });
@@ -189,7 +206,8 @@ export function openSettlementStore(file: string) {
           const kraken = contract.host === 'kraken';
           let changedTarget = false;
           const target = checked && fixing ? holeAt.get(id, fixing.from)! : null;
-          if (checked && fixing && target && (!added.size || target.step)) {
+          if (checked && fixing && target && (!added.size || (target.step
+            && (kraken || !changedInRepair(id, target, checked, rows, added, state))))) {
             // 修复请求只覆盖原缺口。逐个扣除命中的时点，不能用缺口之外的旧周期重新拆分。
             const gap = gapBounds(id, target);
             let repaired = false;

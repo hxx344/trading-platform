@@ -62,6 +62,7 @@ export function BackfillIssues({ venue, filter, row, partial, ids, close, onExpi
   // 仅订阅当前展开的一页，按单份查更多缺口时保留返回位置。切换路径即撤销旧读取。
   const details = useLiveResource<BackfillDetails>(issuePath(single ?? query), { intervalMs: 15_000, onExpired });
   const data = details.data;
+  const breakdown = data?.breakdown ?? row;
   const name = partial ? '已收到的合约' : venue === 'all' ? '全市场' : venueLabel(venue);
   const heading = single ? `${venueLabel(single.venue)} ${single.symbol} · 缺口` : `${name} · ${issueLabels[filter]}`;
   const readFailed = !!details.error || details.status === 'offline';
@@ -105,10 +106,10 @@ export function BackfillIssues({ venue, filter, row, partial, ids, close, onExpi
       <button type="button" className="funding-arb-mini-btn" onClick={close}>关闭明细</button>
     </div>
     {filter === 'short' && !single && <>
-      <span>近期已查 {row.scanned} 份，其中 {row.scannedWithout30d} 份未满足 30 天要求。每份只按一个主因归类，可能同时存在读取失败或缺口。</span>
-      {row.shortReasons && <div role="group" aria-label="不足原因" className="funding-arb-actions">
+      <span>近期已查 {breakdown.scanned} 份，其中 {breakdown.scannedWithout30d} 份未满足 30 天要求。每份只按一个主因归类，可能同时存在读取失败或缺口。</span>
+      {breakdown.shortReasons && <div role="group" aria-label="不足原因" className="funding-arb-actions">
         {(['short', ...SHORT_REASONS] as const).map(reason => {
-          const count = reason === 'short' ? row.scannedWithout30d : row.shortReasons![reason];
+          const count = reason === 'short' ? breakdown.scannedWithout30d : breakdown.shortReasons![reason];
           return <button key={reason} type="button" className={`funding-arb-mini-btn${query.filter === reason ? ' accent' : ''}`}
             disabled={!count} aria-pressed={query.filter === reason} onClick={() => setQuery({ venue, filter: reason, page: 1 })}>
             {reason === 'short' ? '全部' : issueLabels[reason]} {count}

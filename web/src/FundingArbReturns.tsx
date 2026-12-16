@@ -181,6 +181,9 @@ const profitLayers: PlotLayer[] = [
   { kind: 'line', key: 'netUsd', color: 'var(--emerald)', width: 2, active: true },
   { kind: 'line', key: 'fundingUsd', color: 'var(--accent)', width: 1.6, dash: '4 3', step: true, active: true },
 ];
+const rateLayers: PlotLayer[] = [
+  { kind: 'line', key: 'fundingPct', color: 'var(--accent)', width: 1.8, step: true, active: true },
+];
 type TrackingPoint = FundingArbTrackingDetail['points'][number];
 export function ReplayCharts({ tracking, domain, hover, hours }: {
   tracking: FundingArbTrackingDetail; domain: [number,number]; hover: HoverStore; hours: FundingArbDetailView['hours'];
@@ -194,29 +197,33 @@ export function ReplayCharts({ tracking, domain, hover, hours }: {
     }
     return result;
   }, [tracking]);
-  return <div className="funding-arb-replay">{[false,true].map(profit => {
-    const values = rows.flatMap(r => profit ? [r.netUsd, r.fundingUsd] : [r.openSpreadBps,r.closeSpreadBps]).filter(v => v !== null);
+  return <div className="funding-arb-replay">{['basis', tracking.crossCurrency ? 'rate' : 'profit'].map(chart => {
+    const rate = chart === 'rate', profit = chart === 'profit';
+    const values = rows.flatMap(r => rate ? [r.fundingPct] : profit ? [r.netUsd, r.fundingUsd] : [r.openSpreadBps, r.closeSpreadBps]).filter(v => v != null);
     const low = Math.min(...values,0), high = Math.max(...values,0);
-    const pad = Math.max((high-low)*0.08,0.01);
+    const pad = Math.max((high-low)*0.08, rate ? 0.0001 : 0.01);
     const axis = niceAxis(low-pad, high+pad, 4);
-    const label = profit ? '累计资金费与模拟平仓净收益 (U)' : '开平仓盘口基差 (bp)';
-    const display = (r: TrackingPoint) => profit
+    const label = rate ? '累计已结算资金费率差 (%)' : profit ? '累计资金费与模拟平仓净收益 (U)' : '开平仓盘口基差 (bp)';
+    const display = (r: TrackingPoint) => rate ? `累计费率差 ${fmtPctDirect(r.fundingPct, true, 6)}` : profit
       ? `模拟净额 ${dollars(r.netUsd)} · 累计资金费 ${dollars(r.fundingUsd)}`
       : `开 ${fmtBps(r.openSpreadBps, true)} · 平 ${fmtBps(r.closeSpreadBps, true)}`;
     return <section key={label}>
       <h3>{label}</h3>
-      <div className="funding-arb-legend">{profit ? <>
+      <div className="funding-arb-legend">{rate ? <>
+        <span><i className="funding-arb-swatch short" />末次采样 {fmtPctDirect(rows.at(-1)?.fundingPct, true, 6)}</span>
+        <span>从首个有效双腿盘口起，按等名义累计已结算费率（空 − 多）。跨计价币仅显示费率差，未核实汇率，不估算净额和回本率。</span>
+      </> : profit ? <>
         <span><i className="funding-arb-swatch diff" />模拟净额</span><span><i className="funding-arb-swatch short" />已结算资金费</span>
         <span>从首个有效盘口按 {tracking.amountUsd.toLocaleString()} U 模拟入场，按买卖一价估值，未计深度滑点</span>
       </> : <>
         <span><i className="funding-arb-swatch short" />开仓分位 {fmtPctDirect(tracking.openPercentile, false, 1)}</span>
         <span><i className="funding-arb-swatch long" />平仓分位 {fmtPctDirect(tracking.closePercentile, false, 1)}</span>
       </>}</div>
-      {values.length ? <SvgPlot rows={rows} hover={hover} xDomain={domain} yDomain={axis.domain} yTicks={axis.ticks} yTick={v => v.toFixed(2)}
-        xTick={fundingArbXTick(hours)} layers={profit ? profitLayers : basisLayers} height={178} label={label}
-        references={[{ y:0, color:'var(--text-tertiary)', dash:'4 4' }]} margin={{top:14,right:56,bottom:30}}
+      {values.length ? <SvgPlot rows={rows} hover={hover} xDomain={domain} yDomain={axis.domain} yTicks={axis.ticks} yTick={v => rate ? `${v}%` : v.toFixed(2)}
+        xTick={fundingArbXTick(hours)} layers={rate ? rateLayers : profit ? profitLayers : basisLayers} height={178} label={label}
+        references={[{ y:0, color:'var(--text-tertiary)', dash:'4 4' }]} margin={{top:14,right:rate ? 76 : 56,bottom:30}}
         tooltip={r => <div className="chart-tip"><strong>{fmtDateTime(r.time)}</strong>{display(r as TrackingPoint & {time:number})}</div>} />
-        : <p className="muted">{profit ? '尚无可核对的双腿结算与开平仓记录。' : '当前窗口缺少同一时刻的双腿有效盘口。'}</p>}
+        : <p className="muted">{rate ? '当前窗口缺少可核对的双腿盘口或结算记录。' : profit ? '尚无可核对的双腿结算与开平仓记录。' : '当前窗口缺少同一时刻的双腿有效盘口。'}</p>}
     </section>;
   })}</div>;
 }

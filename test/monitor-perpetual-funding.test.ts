@@ -41,6 +41,23 @@ function venues() {
 const day = (report: PerpetualFundingHistoryReport) => fundingWindowTotal(report.legs[pair.longKey], report.legs[pair.shortKey], 24, Date.now());
 const historyReady = (report: PerpetualFundingHistoryReport) => report.legs[pair.longKey]?.status === 'ready' && report.legs[pair.shortKey]?.status === 'ready';
 
+test('Kraken 跨整点没有新帧，仍在线的 liveQuotes 保留盘口并撤下上期费率', async t => {
+  const end = Date.UTC(2026, 9, 6, 10);
+  let now = end - 1000;
+  const btc = { id: 'kraken:PF_XBTUSD', exchange: 'kraken', symbol: 'PF_XBTUSD', base: 'BTC', quoteCurrency: 'USD', fundingIntervalHours: 1 };
+  const m = createPerpetualMonitor(createPerpetualOptions({
+    now: () => now, exchanges: [{ id: 'kraken', name: 'Kraken', kind: 'cex' }],
+    discover: async () => [btc],
+    parse: () => [{ ...btc, bid: 44_000, ask: 44_001, mark: 44_000, sourceTime: now, nextFundingAt: end, fundingRate: 0.0001 }],
+  }));
+  t.after(async () => { m.stop(); await m.settled(); });
+  m.start();
+  await until(() => m.liveQuotes().length === 1, 'Kraken 整点前报价');
+  assert.partialDeepStrictEqual(m.liveQuotes()[0], { fundingRate: 0.0001, nextFundingAt: end });
+  now = end;
+  assert.partialDeepStrictEqual(m.liveQuotes()[0], { bid: 44_000, ask: 44_001, mark: 44_000, fundingRate: null, nextFundingAt: null });
+});
+
 test('历史面板与资金费组合查同所同类历史时共用 350 ms 请求间隔', async t => {
   const { options } = venues();
   const fundingStarts: number[] = [], priceStarts: number[] = [];

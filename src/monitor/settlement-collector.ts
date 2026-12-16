@@ -134,6 +134,7 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
 
   function terms(e: Entry, records: SettledFundingRecord[]) {
     const q = quotes.get(e.key), m = e.market;
+    if (m.exchange === 'kraken') return { interval: 3_600_000, anchor: 0 };
     const valid = q && q.historyIdentity === e.identity && (q.listedAt ?? null) === e.listedAt;
     const hours = valid && q.fundingIntervalHours && q.fundingIntervalHours > 0 && q.fundingIntervalHours <= 24
       ? q.fundingIntervalHours : m.fundingIntervalHours;
@@ -149,8 +150,8 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     const failed = s.head.failures > 0 || !!s.head.empty;
     const data: PerpetualFundingLeg = {
       key: e.key, exchange: e.market.exchange, symbol: e.market.symbol, identity: e.identity, listedAt: e.listedAt,
-      status: failed ? 'error' : to ? 'ready' : 'pending',
-      error: s.head.failures ? settlementError : s.head.empty ? '尚未查到新结算，等待复查' : '',
+      status: s.head.failures ? 'error' : to && !s.head.empty ? 'ready' : 'pending',
+      error: s.head.failures ? settlementError : '',
       coverage: to ? { from, to } : null, records, schedule, fetchedAt: s.fetched || null,
       backfillComplete: !!to && (!!s.boundary || !recentLeft(e, clock())), cacheUpdatedAt: s.fetched,
       nextRefreshAt: !to ? 0 : !schedule ? to + REFRESH : e.late && to >= due + FUNDING_PUBLICATION_GRACE_MS
@@ -287,6 +288,14 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     return rows.slice(1).reduce((sum, p) => sum + p[axis], 0) / (now - first.at);
   }
 
+  function firstDue(e: Entry) {
+    if (!e.listedAt || e.state.to) return 0;
+    const schedule = terms(e, []);
+    if (!schedule) return 0;
+    const first = settlementSlot(e.listedAt - 1, schedule) + schedule.interval;
+    return first + (e.market.exchange === 'kraken' ? schedule.interval : 0) + FUNDING_PUBLICATION_GRACE_MS;
+  }
+
   function work(e: Entry, now: number, prefer?: Lane): Work | undefined {
     const s = e.state, floor = e.listedAt ?? EARLIEST, bitget = e.market.exchange === 'bitget';
     // Kraken 单包返回整个可查范围，按月切片以复用同一份应答。
@@ -298,10 +307,7 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     // 超长停机先恢复最近一段。此前水位会在向前翻页接上时重新接管。
     const restart = needsRestart(s, now);
     if (head && (prefer === 'head' || (!prefer && (restart || e.selected % 4 !== 3 || (!back && !repair))))) {
-      if (!s.to && e.listedAt) {
-        const schedule = terms(e, []);
-        if (schedule && settlementSlot(now - FUNDING_PUBLICATION_GRACE_MS, schedule) < e.listedAt) return;
-      }
+      if (now < firstDue(e)) return;
       const from = restart ? Math.max(now - chunk, floor) : Math.max(floor, e.late ?? s.to);
       return { entry: e, band: s.to ? 0 : 1, lane: 'head', range: { from, to: Math.min(now, from + chunk) },
         ...(bitget && restart ? { page: null } : {}) };
@@ -352,7 +358,8 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
 
   function failed(item: Work, error: unknown) {
     const { entry: e, lane } = item, now = clock();
-    const s = e.state, next = { ...s, empty: lane === 'back' ? 0 : s.empty };
+    // 保留相邻空窗探测偏移。下次重试必须核对失败的那一窗。
+    const s = e.state, next = { ...s };
     const reason = error as { status?: number; retryAfterMs?: number; message?: string } | null;
     const failures = Math.min(Number.MAX_SAFE_INTEGER, s[lane].failures + 1);
     next[lane] = { at: now + Math.min(300_000, 60_000 * 2 ** Math.min(3, failures - 1)), failures,
@@ -397,6 +404,12 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     }
     if (lane === 'repair') {
       return save(e, next, rows, now, { from, to }, e.hole);
+    }
+    if (e.market.exchange === 'kraken' && rows.length && (lane === 'back' || !s.to || from > s.to)) {
+      // 单包的首笔可能远晚于请求左界。只有上市后的首个完整计提小时能证明已接到上市日。
+      const start = rows[0]!.time - 3_600_000;
+      // 前一笔的结束时刻恰为 start，须留在左界之外，才能在接口恢复后按 time < s.from 接回。
+      from = e.listedAt && start === Math.ceil(e.listedAt / 3_600_000) * 3_600_000 ? floor : Math.max(from, start + 1);
     }
     if (lane === 'head') {
       const restart = !s.to || item.range.from > s.to;
@@ -558,10 +571,10 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     const late = tail(e);
     const fresh = s.to <= now + 5000 && now <= (e.data.freshUntil ?? 0);
     const covered30d = !restart && !unavailable && e.covered && fresh;
-    const blocked = restart ? !!(s.head.failures || s.head.empty) : !!(s.back.failures || s.empty);
+    const blocked = restart ? !!(s.head.failures || s.head.empty) || now < firstDue(e) : !!(s.back.failures || s.empty);
     return {
       exchange: e.market.exchange, remaining, boundary, gap: !!e.hole || !!late, records: s.count,
-      failed, recentBlocked: blocked, archiveBlocked: blocked, recheck: !!(s.head.empty || s.empty),
+      failed, recentBlocked: blocked, archiveBlocked: blocked, recheck: !!(s.head.empty || (s.empty && !s.back.failures)),
       deepRemaining: boundary ? 0 : restart || s.previous || !e.listedAt ? null : Math.max(0, s.from - e.listedAt),
       covered30d, short: !remaining && !covered30d
         ? shortReason(s, e.listedAt, now, fresh, e.missing || (!!late && !s.head.failures), unavailable) : undefined,
@@ -592,7 +605,7 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
 
   function earliest(e: Entry, lane: Lane) {
     return Math.max(e.state[lane].at, until.get(e.host) ?? 0, spacing.get(e.host) ?? 0, ioRetry,
-      lane === 'head' ? e.data.nextRefreshAt ?? 0 : lane === 'repair' ? e.hole?.due ?? 0
+      lane === 'head' ? Math.max(e.data.nextRefreshAt ?? 0, firstDue(e)) : lane === 'repair' ? e.hole?.due ?? 0
         : e.state.boundary === 'limit' ? e.state.probeAt : 0);
   }
   function canRetry(e: Entry, lane: Lane) {
@@ -610,9 +623,9 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
       return { stage: stages[lane], reason, count: s[lane].failures, nextAt: earliest(e, lane),
         token: canRetry(e, lane) ? tokens[lane] ??= randomUUID() : null, queued: e.retry?.lane === lane };
     });
-    const recheck = [s.head.empty && '最近窗口尚无新结算', s.empty && '追溯窗口未查到更早记录'].filter(Boolean).join('、');
+    const recheck = [s.head.empty && '最近窗口尚无新结算', s.empty && !s.back.failures && '追溯窗口未查到更早记录'].filter(Boolean).join('、');
     const gaps = gapDetails(store, e.id, s, tail(e), e.hole?.from, e.active,
-      Math.max(until.get(e.host) ?? 0, spacing.get(e.host) ?? 0, ioRetry), gapPage);
+      Math.max(until.get(e.host) ?? 0, spacing.get(e.host) ?? 0, ioRetry), earliest(e, 'head'), gapPage);
     return { venue, symbol, base, listedAt: e.listedAt, from: s.from || null, to: s.to || null,
       short: task.short, limited: task.boundary === 'limit', probeAt: task.boundary === 'limit' ? earliest(e, 'back') : undefined,
       recheck: recheck || undefined, failures, ...gaps, active: !!e.controller };
@@ -622,17 +635,24 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     if (!running) throw new ContractError(503, 'unavailable', '归档采集未运行');
     const at = clock(), { venue, filter, symbol } = query;
     const matches: Entry[] = [];
+    // 与列表使用同一次读取。常规面板和明细的刷新频率不同。
+    const breakdown = { scanned: 0, scannedWithout30d: 0, shortReasons: { new: 0, limit: 0, missing: 0, stale: 0, unknown: 0 } };
     for (const e of entries.values()) {
       if ((venue !== 'all' && e.market.exchange !== venue) || (symbol && e.market.symbol !== symbol)
         || !current(e) || e.data.status === 'unsupported' || !isFundingArbVenueId(e.market.exchange)) continue;
       const t = describe(e, at);
+      if (!t.remaining) breakdown.scanned++;
+      if (t.short) {
+        breakdown.scannedWithout30d++;
+        breakdown.shortReasons[t.short]++;
+      }
       if (filter === 'failed' ? t.failed : filter === 'gaps' ? t.gap : filter === 'limited' ? t.boundary === 'limit'
         : filter === 'recheck' ? t.recheck : filter === 'short' ? !!t.short : t.short === filter) matches.push(e);
     }
     matches.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
     const total = matches.length, pages = Math.max(1, Math.ceil(total / 10)), page = Math.min(query.page, pages);
     const items = matches.slice((page - 1) * 10, page * 10).map(e => issue(e, at, query.gapPage ?? 1));
-    return { at, total, page, pages, items };
+    return { at, total, page, pages, items, breakdown };
   }
 
   function retryFunding(input: BackfillRetry): BackfillRetryResult {

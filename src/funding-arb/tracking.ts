@@ -2,6 +2,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { settlementSlot } from '../vendor/funding-schedule.ts';
 import { hasSettlementGap, settlementGaps, type PerpetualFundingLeg } from '../vendor/perpetual-funding-history.ts';
+import { matchesSettledLeg } from './settled.ts';
 import {
   FUNDING_ARB_STEP_MS, fundingArbBucketFloor, round2, round6,
   type FundingArbHours, type FundingArbVenueId, type FundingArbVenueLeg, type WatchlistPairRecord,
@@ -42,6 +43,7 @@ export interface FundingArbTrackingReport {
 }
 export interface FundingArbTrackingDetail {
   amountUsd: number;
+  crossCurrency?: boolean;
   positiveHours: number | null;
   medianLifeHours: number | null;
   pastRuns: number;
@@ -54,6 +56,8 @@ export interface FundingArbTrackingDetail {
     at: number;
     openSpreadBps: number | null;
     closeSpreadBps: number | null;
+    /** 跨计价币按等名义累计两腿实际结算之差，单位 %，不换算成美元。 */
+    fundingPct?: number | null;
     fundingUsd: number | null;
     netUsd: number | null;
   }[];
@@ -142,7 +146,7 @@ export function fill(b: Book | null, side: 'open' | 'close', amount: number, hel
 function eventSum(data: PerpetualFundingLeg | undefined) {
   if (!data?.coverage || data.status !== 'ready' || data.error || !data.records.length) return null;
   const { records, schedule, coverage } = data;
-  const gaps = settlementGaps(records, schedule);
+  const gaps = settlementGaps(records, schedule, data.exchange);
   const sums = new Float64Array(records.length + 1);
   for (let i = 0; i < records.length; i++) {
     const row = records[i]!;
@@ -252,11 +256,17 @@ function spreads(b: Book | null) {
 export function trackingDetail(db: DatabaseSync | null, long: FundingArbVenueLeg, short: FundingArbVenueLeg,
   hours: FundingArbHours, ts: number, records: TrackingRecords, amountUsd: number): FundingArbTrackingDetail {
   const list = db ? samples(db, long, short, ts - hours * HOUR, ts) : [];
-  const carry = carryFor(records(long, ts), records(short, ts));
+  const crossCurrency = long.quoteCurrency !== short.quoteCurrency;
+  const matched = (leg: FundingArbVenueLeg) => {
+    const data = records(leg, ts);
+    return data && matchesSettledLeg(leg, data) ? data : undefined;
+  };
+  const carry = carryFor(matched(long), matched(short));
   const points: FundingArbTrackingDetail['points'] = [];
   const byTime = new Map<number, PairSample>();
   const runs: number[] = [];
   let first: TrackingFill | null = null;
+  let firstBookAt: number | undefined;
   let worst24hUsd: number | null = null;
   let paid = 0, paybackSamples = 0, start = -1;
   const result = (open: TrackingFill | null, end: PairSample) => open
@@ -268,7 +278,11 @@ export function trackingDetail(db: DatabaseSync | null, long: FundingArbVenueLeg
     first ??= fill(row.book, 'open', amountUsd);
     const funding = first ? carry(first.at, row.observed, amountUsd) : null;
     const net = result(first, row);
+    // 跨计价只用同一时刻两腿盘口确定观察起点和采样点。缺盘口断线，结算有缺口则累计值保持未知。
+    if (crossCurrency && row.book) firstBookAt ??= row.observed;
+    const pct = firstBookAt !== undefined && row.book ? carry(firstBookAt, row.observed, 100) : null;
     points.push({ at: row.at, ...spreads(row.book), fundingUsd: funding === null ? null : round6(funding),
+      ...(crossCurrency && { fundingPct: pct === null ? null : round6(pct) }),
       netUsd: net === null ? null : round6(net) });
     const priorDay = byTime.get(row.at - 24 * HOUR);
     if (priorDay) {
@@ -308,7 +322,7 @@ export function trackingDetail(db: DatabaseSync | null, long: FundingArbVenueLeg
   const positiveHours = list.at(-1)?.at !== fundingArbBucketFloor(ts) ? null
     : start < 0 || short.annualized <= long.annualized ? 0 : round2((ts - list[start]!.observed) / HOUR);
   return {
-    points, amountUsd, positiveHours, pastRuns: runs.length,
+    points, amountUsd, ...(crossCurrency && { crossCurrency }), positiveHours, pastRuns: runs.length,
     medianLifeHours: runs.length ? (runs[mid]! + runs[(runs.length - 1) >> 1]!) / 2 : null,
     paybackSamples, paybackPct: paybackSamples ? round2(100 * paid / paybackSamples) : null,
     worst24hUsd: worst24hUsd === null ? null : round6(worst24hUsd),

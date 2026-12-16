@@ -739,6 +739,7 @@
 .aster-desk .funding-arb-market .funding-arb-trend { font-size: .6875rem; gap: 2px 8px; }
 .aster-desk .funding-arb-replay > section { padding: 0 12px; border-top: 1px solid var(--surface-4); }
 .aster-desk .funding-arb-replay .funding-arb-legend { padding: 0 0 6px; }
+.aster-desk .funding-arb-replay .svg-plot { height: 178px; }
 .aster-desk .funding-arb-report details { margin-top: 14px; }
 .aster-desk .funding-arb-report summary { cursor: pointer; color: var(--accent); }
 .aster-desk .funding-arb-market table.data :is(th,td) { padding: 8px 6px; }

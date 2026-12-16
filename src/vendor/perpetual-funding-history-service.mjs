@@ -177,7 +177,7 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
     entry.gap = entry.late = null;
     value.backfillComplete = from <= Math.max(value.listedAt ?? 0, to - PERPETUAL_FUNDING_LOOKBACK_MS);
     if (value.backfillComplete) {
-      const gaps = settlementGaps(value.records, schedule);
+      const gaps = settlementGaps(value.records, schedule, entry.market.exchange);
       const cursor = timestamp(entry.gapCursor) ? entry.gapCursor : 0;
       const gap = gaps.find(item => item.to > cursor) ?? gaps[0];
       if (gap) {

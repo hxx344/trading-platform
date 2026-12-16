@@ -647,3 +647,64 @@ test('旧库按缺口两侧真实节奏复原变周期缺笔，分段分页不�
     assert.equal(gap.checks, null);
   }
 });
+
+test('跨查询接缝从 8h 改为 1h，左侧真实锚点补齐后撤销首段误判的缺口', async t => {
+  const m = { ...market('binance', 'CHANGEUSDT', 32), fundingIntervalHours: 1, nextFundingAt: NOW + HOUR };
+  const change = NOW - 4 * DAY + 8 * HOUR;
+  const f = fixture(t, async (_m, { from, to }) => {
+    const result = [];
+    for (let time = Math.ceil(from / HOUR) * HOUR; time <= to; time += HOUR) {
+      if (time >= change || time % (8 * HOUR) === 0) result.push({ time, rate: 0 });
+    }
+    return result;
+  });
+  f.catalog('binance', [m]);
+  await f.tick(0);
+  for (let i = 0; i < 7; i++) await f.tick();
+  assert.equal(f.progress(m)?.covered30d, true);
+  assert.equal(f.service.fundingIssues(gaps).total, 0);
+  await f.restart();
+  assert.equal(f.progress(m)?.gap, false);
+});
+
+test('相邻探测窗失败后手动和自动重试相同时间窗，空窗不清除连续失败', async t => {
+  const m = market(), requests: number[] = [];
+  const f = fixture(t, async (_m, range) => {
+    requests.push(range.from);
+    if (range.from < NOW - 8 * DAY) throw Error('offline');
+    return rows(range).filter(row => row.time >= NOW - 4 * DAY);
+  });
+  f.catalog('binance', [m]);
+  await f.tick(0);
+  await f.tick();
+  await f.tick(61_000);
+  await f.tick();
+  const failure = () => f.service.fundingIssues(failures).items[0].failures[0];
+  assert.equal(f.summary().recheck, 0);
+  f.service.retryFunding({ venue: 'binance', symbol: m.symbol, requestId: 'retry', token: failure().token! });
+  await f.tick(61_000);
+  assert.equal(failure().count, 2);
+  await f.restart();
+  await f.tick(61_000);
+  assert.equal(failure().count, 2);
+  await f.tick(60_000);
+  assert.equal(failure().count, 3);
+  assert.deepEqual(requests.slice(-3), Array(3).fill(NOW - 12 * DAY));
+});
+
+test('非空应答缺末笔时使用实际刷新时间，首笔未到的其他合约排除在估时之外', async t => {
+  const m = market('binance', 'LATEUSDT', 3);
+  const pending = { ...market('binance', 'NEWUSDT', 0), nextFundingAt: NOW + 4 * HOUR };
+  const f = fixture(t, async (_m, range) => rows(range).filter(r => r.time < NOW));
+  f.catalog('binance', [m, market('binance', 'B', 3), market('binance', 'C', 3), pending]);
+  await f.restored();
+  await f.tick(60_001);
+  await f.tick(10_000);
+  await f.tick(10_000);
+  const late = f.service.fundingIssues(gaps).items.find(i => i.symbol === m.symbol)!;
+  assert.equal(late.gaps[0].nextAt, NOW + 60_001 + 300_000);
+  assert.equal(late.gaps[0].checks, null);
+  assert.ok(f.service.progress()?.venues.get('binance')?.speed);
+  assert.partialDeepStrictEqual(f.summary(), { scanned: 3, failed: 0, etaCount: 0, etaMs: null, recentBlocked: 1 });
+  assert.equal(f.service.fundingIssues({ ...failures, filter: 'new' }).breakdown?.shortReasons?.new, 3);
+});

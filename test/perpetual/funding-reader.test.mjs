@@ -349,6 +349,93 @@ test('Kraken 通过行情 IPC 单包分月归档，上市边界完成后仅归�
   assert.deepEqual(archive.fundingArchive(btc.id).records.at(-1), { time: NOW + HOUR, rate: 0.0001 });
 });
 
+async function krakenArchive(t, days, available = () => true) {
+  const { createSettlementCollector } = await import('../../src/monitor/settlement-collector.ts');
+  const { openSettlementStore } = await import('../../src/monitor/settlement-store.ts');
+  const [btc] = await krakenMarkets();
+  btc.listedAt = NOW - days * 24 * HOUR;
+  let now = NOW + 120_000;
+  const clock = () => now;
+  const reader = createPerpetualFundingReader({ clock, fetchImpl: async () => {
+    const rates = [];
+    for (let start = btc.listedAt; start + HOUR <= now; start += HOUR) {
+      if (available(start + HOUR)) rates.push(krakenRow(start, 0.0001));
+    }
+    return Response.json({ result: 'success', serverTime: iso(now), rates });
+  } });
+  const store = openSettlementStore(':memory:');
+  const archive = createSettlementCollector({ clock, reader, store, quotes: new Map(), getMarket: () => btc });
+  t.after(async () => { await archive.stop(); store.close(); });
+  archive.start();
+  archive.catalog('kraken', new Map([[btc.symbol, btc]]));
+  await archive.collect();
+  return {
+    tick: async (elapsed = 1000) => { now += elapsed; await archive.collect(); },
+    progress: () => archive.progress().archive.get(btc.id),
+    history: () => archive.fundingArchive(btc.id, true),
+    issues: filter => archive.fundingIssues({ venue: 'kraken', filter, page: 1 }),
+  };
+}
+
+test('Kraken 连续隔小时漏三笔不算变周期，逐笔修复后恢复累计与复盘', async t => {
+  const { fundingWindowTotal } = await import('../../src/vendor/perpetual-funding-history.ts');
+  const { carryFor } = await import('../../src/funding-arb/tracking.ts');
+  const missing = [10, 12, 14].map(hours => NOW - hours * HOUR);
+  let fixed = false;
+  const f = await krakenArchive(t, 32, end => fixed || !missing.includes(end));
+  const leg = f.history();
+  assert.partialDeepStrictEqual(fundingWindowTotal(leg, leg, 720, leg.coverage.to),
+    { status: 'partial', longCount: 717, netPercent: null });
+  assert.equal(carryFor(leg, leg)(NOW - 24 * HOUR, NOW, 1000), null);
+  assert.partialDeepStrictEqual(f.progress(), { records: 765, covered30d: false, gap: true, short: 'missing' });
+  const gaps = f.issues('gaps').items[0].gaps;
+  assert.deepEqual(gaps.map(g => [g.from, g.to, g.interval, g.count]), missing.map(time => [time, time, HOUR, 1]));
+  fixed = true;
+  await f.tick(HOUR); // 新一期结算后，三个已到期缺口分别复查。
+  for (let remaining = 2; remaining >= 0; remaining--) {
+    await f.tick();
+    assert.equal(f.issues('gaps').items[0]?.gapTotal ?? 0, remaining);
+  }
+  const repaired = f.history();
+  assert.partialDeepStrictEqual(f.progress(), { records: 769, covered30d: true, gap: false });
+  assert.deepEqual(repaired.records.filter(row => missing.includes(row.time)).map(row => row.rate), [0.0001, 0.0001, 0.0001]);
+  assert.partialDeepStrictEqual(fundingWindowTotal(repaired, repaired, 720, repaired.coverage.to), { status: 'ready', longCount: 720 });
+  assert.equal(carryFor(repaired, repaired)(NOW - 24 * HOUR, NOW, 1000), 0);
+});
+
+test('Kraken 上市 31 天首包只有近 7 天，重复空窗只标可查边界，次日重探补回前缀', async t => {
+  let restored = false;
+  const f = await krakenArchive(t, 31, end => restored || end > NOW - 7 * 24 * HOUR);
+  assert.partialDeepStrictEqual(f.progress(), { records: 168, boundary: null, covered30d: false });
+  await f.tick();
+  assert.partialDeepStrictEqual(f.progress(), { boundary: null, recheck: true, failed: false });
+  await f.tick(61_000);
+  assert.partialDeepStrictEqual(f.progress(), { boundary: 'limit', short: 'limit', covered30d: false });
+  assert.equal(f.issues('limit').total, 1);
+  restored = true;
+  await f.tick(24 * HOUR);
+  await f.tick();
+  assert.partialDeepStrictEqual(f.progress(), { records: 768, boundary: 'listing', covered30d: true, gap: false });
+  assert.equal(f.history().records[0].time, NOW - 31 * 24 * HOUR + HOUR);
+  assert.equal(f.issues('limit').total, 0);
+});
+
+test('Kraken 上市 32 天零 2 分钟，首包含完整 768 个结算小时即到上市边界', async t => {
+  const f = await krakenArchive(t, 32);
+  assert.partialDeepStrictEqual(f.progress(), { records: 768, boundary: 'listing', covered30d: true, gap: false });
+});
+
+test('Kraken 仅缺上市后的首笔，复查找回恰好落在归档左界的结算', async t => {
+  const first = NOW - 31 * 24 * HOUR + HOUR;
+  let restored = false;
+  const f = await krakenArchive(t, 31, end => restored || end !== first);
+  assert.partialDeepStrictEqual(f.progress(), { records: 743, boundary: null });
+  restored = true;
+  await f.tick();
+  assert.partialDeepStrictEqual(f.progress(), { records: 744, boundary: 'listing', recheck: false });
+  assert.deepEqual(f.history().records[0], { time: first, rate: 0.0001 });
+});
+
 test('unsupported venues, unverified Kraken contracts and invalid inputs are rejected before network access', async () => {
   let calls = 0;
   const read = reader(async () => { calls++; throw Error('unexpected request'); });

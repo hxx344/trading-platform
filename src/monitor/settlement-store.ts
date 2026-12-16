@@ -9,6 +9,19 @@ export const SETTLEMENT_FILE = 'funding-settlements.sqlite';
 export const EARLIEST = FUNDING_HISTORY_START;
 export const DAY = 86_400_000;
 export const CHUNK = 4 * DAY;
+// 缺口原来可能只靠翻页接缝一侧推算。新增锚点若证明两端本来就在同一连续节奏上，
+// 撤销旧推算。只有空读、或只剩零散锚点时不能撤销。
+function explainedByCadence(rows: SettledFundingRecord[], start: number, end: number) {
+  const right = rows.findIndex(r => r.time >= start);
+  if (right < 1 || rows[right]!.time <= end) return false;
+  const minute = (i: number) => Math.floor(rows[i]!.time / 60_000);
+  const step = minute(right) - minute(right - 1);
+  if (step <= 0 || step > 1440) return false;
+  let count = 1;
+  for (let i = right - 1; i > 0 && minute(i) - minute(i - 1) === step; i--) count++;
+  for (let i = right + 1; i < rows.length && minute(i) - minute(i - 1) === step; i++) count++;
+  return count >= 3;
+}
 export interface Retry {
   at: number;
   failures: number;
@@ -172,28 +185,34 @@ export function openSettlementStore(file: string) {
             if (insert.run(id, row.time, row.rate).changes) added++;
             else if (one.get(id, row.time)?.rate !== row.rate) throw new SettlementConflict();
           }
+          const kraken = contract.host === 'kraken';
           if (checked && fixing && !added) {
             // 无新行只证明本次查询未修复。长缺口逐段走完才记为一次复查。
             const row = holeAt.get(id, fixing.from)!;
-            const gap = gapBounds(id, row);
-            const resume = checked.to < fixing.to ? checked.to + 1 : null;
-            updateInfo.run(id, fixing.from, gap?.from ?? null, gap?.to ?? null, gap?.interval ?? null,
-              Number(row.checks ?? 0) + (resume ? 0 : 1), resume);
-            delayHole.run(now + (resume ? 0 : DAY), id, fixing.from);
+            const anchors = [...before.all(id, fixing.from).reverse(), ...after.all(id, fixing.from - 1)] as SettledFundingRecord[];
+            if (!kraken && explainedByCadence(anchors.filter(r => r.time >= state.from && r.time <= state.to), fixing.from, fixing.to)) {
+              removeHole.run(id, fixing.from);
+            } else {
+              const gap = gapBounds(id, row);
+              const resume = checked.to < fixing.to ? checked.to + 1 : null;
+              updateInfo.run(id, fixing.from, gap?.from ?? null, gap?.to ?? null, gap?.interval ?? null,
+                Number(row.checks ?? 0) + (resume ? 0 : 1), resume);
+              delayHole.run(now + (resume ? 0 : DAY), id, fixing.from);
+            }
           } else if (checked) {
             // 两侧保留足够的真实锚点以核对翻页接缝。按实际历史节奏找缺口，
             // 只有最近一页允许使用今日的结算条款。长缺口单次最多修复四天。
             const { from, to } = checked;
-            // 部分修复或普通翻页也可能补到原缺口。以真实锚点重新切分剩余的区间。
-            if (added) for (const hole of overlaps.all(id, to, from)) {
-              if (Number(hole.start) >= state.from && rows.some(r => r.time >= Number(hole.start) && r.time <= Number(hole.end))) {
-                removeHole.run(id, hole.start);
-              }
-            }
             const slice = [
               ...before.all(id, from).reverse(), ...records(id, from, to), ...after.all(id, to),
             ] as SettledFundingRecord[];
-            for (const gap of settlementGaps(slice.filter(r => r.time >= state.from && r.time <= state.to), schedule)) {
+            const joined = slice.filter(r => r.time >= state.from && r.time <= state.to);
+            if (added && joined.length) for (const hole of overlaps.all(id, joined.at(-1)!.time, joined[0]!.time)) {
+              const start = Number(hole.start), end = Number(hole.end);
+              if (start >= state.from && (rows.some(r => r.time >= start && r.time <= end)
+                || (!kraken && explainedByCadence(joined, start, end)))) removeHole.run(id, start);
+            }
+            for (const gap of settlementGaps(joined, schedule, contract.host)) {
               const left = Math.max(contract.listedAt ?? EARLIEST, Math.floor(gap.from / 60_000) * 60_000);
               const right = Math.min(state.to, Math.floor(gap.to / 60_000) * 60_000 + gap.interval - 1);
               // 翻页接缝的缺笔可能落在本页右界和下一条锚点之间。

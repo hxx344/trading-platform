@@ -294,6 +294,48 @@ test('详情以实际结算时刻和指定金额复盘，缺盘口断线，正�
   assert.equal(carryFor(earlier, history(m.short, ts))(BASE, ts, 1000), null);
 });
 
+test('Kraken USD 与 Binance USDT 复盘仅累计已结算费率差，错时、漏笔和换约均不补零', t => {
+  let ts = BASE;
+  const store = openFundingArbStore({ now: () => ts });
+  t.after(() => store.close());
+  const btc = (at: number) => {
+    const m = market(at, 100, at === BASE || at === BASE + 8 * HOUR ? 0.5 : 1.095);
+    const asset = { assetKey: 'crypto:BTC', symbol: 'BTC', monitorBase: 'BTC' };
+    Object.assign(m.long, asset, { venue: 'kraken', contractSymbol: 'PF_XBTUSD', quoteCurrency: 'USD', historyIdentity: 'kraken-id' });
+    Object.assign(m.short, asset, { contractSymbol: 'BTCUSDT' });
+    m.snapshot.byAsset = new Map([[asset.assetKey, [m.long, m.short]]]);
+    return m;
+  };
+  for (let i = 0; i <= 96; i++) {
+    const m = btc(ts = BASE + i * FUNDING_ARB_STEP_MS);
+    if (i === 40) m.long.bidAskAt = ts - 5_001;
+    sample(store, m);
+  }
+  const { long, short } = btc(ts);
+  const settled: TrackingRecords = (leg, at) => history(leg.venue === 'kraken' ? { ...leg, rate: 0.00005 } : leg, at);
+  const view = store.trackingDetail(long, short, 24, ts, settled, 2_000);
+  assert.ok(view.crossCurrency);
+  assert.equal(view.points[28]?.fundingPct, -0.035);
+  assert.equal(view.points[32]?.fundingPct, 0.06);
+  assert.equal(view.points[40]?.fundingPct, null);
+  assert.equal(view.points.at(-1)?.fundingPct, 0.18);
+  assert.equal(store.trackingDetail(short, long, 24, ts, settled, 10_000).points.at(-1)?.fundingPct, -0.18);
+  assert.ok(view.points.every(p => p.fundingUsd === null && p.netUsd === null));
+  assert.equal(view.worst24hUsd, null);
+  assert.equal(view.paybackSamples, 0);
+  assert.equal(view.paybackPct, null);
+  const missing = store.trackingDetail(long, short, 24, ts, (leg, at) => {
+    const data = history(leg, at);
+    if (leg === long) data.records = data.records.filter(r => r.time % (2 * HOUR) === 0);
+    return data;
+  });
+  assert.equal(missing.points[0]?.fundingPct, 0);
+  assert.ok(missing.points.slice(4).every(p => p.fundingPct === null));
+  const old = store.trackingDetail(long, short, 24, ts, (leg, at) => history(leg === long ? { ...leg, historyIdentity: 'old' } : leg, at));
+  assert.ok(old.points.every(p => p.fundingPct === null));
+  assert.equal(store.trackingDetail({ ...long, historyIdentity: 'new' }, short, 24, ts, history).points.length, 0);
+});
+
 test('趋势按两腿各自已结算事件，支持 30 天，6h 窗无慢腿结算、过期或身份变化时留空', async () => {
   const ts = BASE + 7 * HOUR;
   const m = market(ts);

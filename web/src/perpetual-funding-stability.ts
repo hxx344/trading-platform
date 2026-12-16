@@ -117,7 +117,8 @@ export function analyzeFundingStability(longInput: PerpetualFundingLeg | undefin
   total.freshUntil = fundingFreshUntil(long, short);
   const stale = now > total.freshUntil;
   const pending = long.backfillComplete === false || short.backfillComplete === false || long.status === 'pending' || short.status === 'pending';
-  const longGaps = settlementGaps(long.records, long.schedule), shortGaps = settlementGaps(short.records, short.schedule);
+  const longGaps = settlementGaps(long.records, long.schedule, long.exchange);
+  const shortGaps = settlementGaps(short.records, short.schedule, short.exchange);
   const state = (complete: boolean, gap = false): { status: FundingStabilityStatus; reason: string } => {
     if (gap) return { status: 'partial', reason: SETTLEMENT_GAP_REASON };
     if (stale) return { status: 'stale', reason: '历史已过期，保留已取得的结算数据' };

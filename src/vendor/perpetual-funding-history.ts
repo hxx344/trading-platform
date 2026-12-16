@@ -59,10 +59,19 @@ export interface SettlementGap extends FundingHistoryRange { interval: number }
  * jitter, retaining exact millisecond timestamps and real zeros in the ledger.
  * A run of four evenly spaced records establishes a historical cadence. At a
  * transition either adjacent cadence can explain the distance between records. */
-export function settlementGaps(records: readonly SettledFundingRecord[], schedule?: SettlementSchedule | null): SettlementGap[] {
+export function settlementGaps(records: readonly SettledFundingRecord[], schedule?: SettlementSchedule | null, exchange?: string): SettlementGap[] {
   if (records.length < 2) return [];
   const raw = records.map(row => row.time);
   if (raw.some((time, i) => i > 0 && time < raw[i - 1]!)) raw.sort((a, b) => a - b);
+  // 已核实的 Kraken PF 按固定整点结算。连续隔小时缺笔不能视为变周期。
+  if (exchange === 'kraken') {
+    const interval = 3_600_000, gaps: SettlementGap[] = [];
+    for (let i = 1; i < raw.length; i++) {
+      const from = raw[i - 1]! + interval, to = raw[i]! - interval;
+      if (from <= to) gaps.push({ from, to, interval });
+    }
+    return gaps;
+  }
   const times = raw.map(time => Math.floor(time / 60_000) * 60_000);
   const offsetAt = (i: number) => raw[i]! - times[i]!;
   const runs: { start: number; end: number; step: number }[] = [];
@@ -141,6 +150,7 @@ export function fundingWindowTotal(long: PerpetualFundingLeg | undefined, short:
   if (long.listedAt != null) result.longListedAt = long.listedAt;
   if (short.listedAt != null) result.shortListedAt = short.listedAt;
   if (long.status === 'unsupported' || short.status === 'unsupported') return { ...result, status: 'unsupported', reason: long.status === 'unsupported' ? long.error : short.error };
+  if (long.status === 'pending' || short.status === 'pending') return result;
   if (!long.coverage || !short.coverage) return { ...result, status: long.status === 'error' || short.status === 'error' ? 'error' : 'pending', reason: long.error || short.error || result.reason };
   const asOf = Math.min(long.coverage.to, short.coverage.to), from = asOf - hours * 3_600_000;
   result.asOf = asOf;
@@ -148,7 +158,7 @@ export function fundingWindowTotal(long: PerpetualFundingLeg | undefined, short:
   const totals = [long, short].map(leg => {
     const rows = leg.records.filter(row => row.time > from && row.time <= asOf);
     const covered = leg.coverage!.from <= from && leg.coverage!.to >= asOf && leg.records.some(row => row.time <= from) && rows.length > 0;
-    const gap = hasSettlementGap(settlementGaps(leg.records, leg.schedule), from, asOf);
+    const gap = hasSettlementGap(settlementGaps(leg.records, leg.schedule, leg.exchange), from, asOf);
     return { gap, count: rows.length, percent: covered && !gap ? rows.reduce((sum, row) => sum + row.rate, 0) * 100 : null };
   });
   [result.longCount, result.shortCount] = totals.map(total => total.count);

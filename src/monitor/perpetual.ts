@@ -645,8 +645,11 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
       for (const [key, quote] of quotes) {
         if (!online.has(quote.exchange)) continue;
         const at = connectedBookTime(key, quote, now), book = fresh(at), mark = fresh(quote.markAt);
-        if (mark && book) live.push(at === quote.bidAskAt ? quote : { ...quote, bidAskAt: at });
-        else live.push({ ...quote, mark: mark ? quote.mark : null, bid: book ? quote.bid : null, ask: book ? quote.ask : null, bidAskAt: at, last: null });
+        // 结算整点后即使场所在线，未收到新一小时的 ticker 也不能延用上一期费率。
+        const current = quote.exchange === 'kraken' && !(quote.nextFundingAt && quote.nextFundingAt > now)
+          ? { ...quote, fundingRate: null, nextFundingAt: null } : quote;
+        if (mark && book) live.push(at === quote.bidAskAt ? current : { ...current, bidAskAt: at });
+        else live.push({ ...current, mark: mark ? quote.mark : null, bid: book ? quote.bid : null, ask: book ? quote.ask : null, bidAskAt: at, last: null });
       }
       return live;
     },

@@ -216,7 +216,9 @@ test('首段空读不当作成功，仍能接入更早历史；已知上市日�
     now += 1_000;
     await service.collect();
     assert.ok(service.progress()!.archive!.get(market.id)!.records > 0);
-    assert.equal(service.fundingArchive(market.id)!.status, 'error');
+    assert.equal(service.fundingArchive(market.id)!.status, 'pending');
+    assert.equal(service.fundingArchive(market.id)!.error, '');
+    assert.equal(service.progress()!.archive!.get(market.id)!.covered30d, false);
     current = { ...market, listedAt: NOW - DAY };
     discover();
     now += 1_000;

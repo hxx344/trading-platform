@@ -455,6 +455,7 @@ export interface BackfillIssue {
   active: boolean;
 }
 export interface BackfillDetails {
+  breakdown?: Pick<FundingArbBackfillVenue, 'scanned' | 'scannedWithout30d' | 'shortReasons'>;
   at: number;
   total: number;
   page: number;

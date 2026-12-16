@@ -47,14 +47,14 @@ export function shortReason(s: SettlementCheckpoint, listed: number | null, now:
 }
 
 export function gapDetails(store: SettlementStore, id: number, s: SettlementCheckpoint, late: number | null,
-  repairStart: number | undefined, busy: Lane | undefined, cooldown: number, page: number) {
+  repairStart: number | undefined, busy: Lane | undefined, cooldown: number, headAt: number, page: number) {
   const gapTotal = store.gapCount(id) + Number(!!late);
   const gapPages = Math.max(1, Math.ceil(gapTotal / 5)), gapPage = Math.min(page, gapPages);
   const gaps: BackfillGap[] = [];
   if (late && gapPage === 1) {
-    gaps.push({ from: late, to: late, interval: null, count: s.head.failures ? null : 1, checks: s.head.empty ?? null,
+    gaps.push({ from: late, to: late, interval: null, count: s.head.failures ? null : 1, checks: null,
       reason: s.head.failures ? '末笔读取失败，待核验' : busy === 'head' ? '正在核对末笔' : '末笔尚未查到，可能延迟发布',
-      nextAt: Math.max(cooldown, s.head.at) || null });
+      nextAt: headAt || null });
   }
   for (const row of store.gaps(id, 5 - gaps.length, Math.max(0, (gapPage - 1) * 5 - Number(!!late)))) {
     const { start, end, gap, checks } = row;

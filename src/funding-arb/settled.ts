@@ -206,8 +206,8 @@ function computeSettledPairStability(
   // 若 tEnd 早于 end 导致对齐区间向左平移，需复核实际被积分覆盖的整段区间是否存在未修复缺口。
   const longLeft = lastTimeAtOrBefore(longRecs, tStart);
   const shortLeft = lastTimeAtOrBefore(shortRecs, tStart);
-  if (hasSettlementGap(settlementGaps(a.records, a.schedule), longLeft, tEnd)
-    || hasSettlementGap(settlementGaps(b.records, b.schedule), shortLeft, tEnd)) {
+  if (hasSettlementGap(settlementGaps(a.records, a.schedule, a.exchange), longLeft, tEnd)
+    || hasSettlementGap(settlementGaps(b.records, b.schedule, b.exchange), shortLeft, tEnd)) {
     return null;
   }
 
@@ -586,7 +586,7 @@ export function createSettledHistory(
     const from = end - 6 * HOUR;
     const six = (leg: PerpetualFundingLeg) => {
       if (leg.coverage!.from > from || leg.records[0]!.time > from || missingTail(leg, end)
-        || hasSettlementGap(settlementGaps(leg.records, leg.schedule), from, end)) return null;
+        || hasSettlementGap(settlementGaps(leg.records, leg.schedule, leg.exchange), from, end)) return null;
       const events = leg.records.filter(row => row.time > from && row.time <= end);
       return events.length ? events.reduce((sum, row) => sum + row.rate, 0) : null;
     };

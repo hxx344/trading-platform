@@ -71,6 +71,8 @@ async function startFundingArbSite(t, size, fundingProgress = marketProgress) {
         { assetKey: 'crypto:CAP', venue: 'binance', identity: legIdentity({ assetKey: 'crypto:CAP', venue: 'binance', contractSymbol: 'CAPUSDT', quoteCurrency: 'USDT', scaled: false }), bid: 0.4122 + wave / 100, ask: 0.4124 + wave / 100, bidAskAt: bt, annRate: 0.82 + wave, rate: (0.82 + wave) / 1095, intervalH: 8, spreadBps: 3.0, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
         { assetKey: 'crypto:CAP', venue: 'bybit', identity: legIdentity({ assetKey: 'crypto:CAP', venue: 'bybit', contractSymbol: 'CAPUSDT', quoteCurrency: 'USDT', scaled: false }), bid: 0.4119 + wave / 100, ask: 0.4121 + wave / 100, bidAskAt: bt, annRate: 0.14 + wave * 0.3, rate: (0.14 + wave * 0.3) / 1095, intervalH: 8, spreadBps: 4.0, spread1kBps: null, spread100kBps: null, takerFeeBps: 5.5 },
         { assetKey: 'crypto:CAP', venue: 'lighter', identity: legIdentity({ assetKey: 'crypto:CAP', venue: 'lighter', contractSymbol: 'CAP', quoteCurrency: 'USDC', scaled: false }), bid: 0.4119 + wave / 100, ask: 0.4121 + wave / 100, bidAskAt: bt, annRate: -0.08 + wave * 0.2, rate: (-0.08 + wave * 0.2) / 8760, intervalH: 1, spreadBps: 4.5, spread1kBps: null, spread100kBps: null, takerFeeBps: 2 },
+        { assetKey: 'crypto:BTC', venue: 'kraken', identity: legIdentity({ assetKey: 'crypto:BTC', venue: 'kraken', contractSymbol: 'PF_XBTUSD', quoteCurrency: 'USD', scaled: false }), bid: 95000, ask: 95010, bidAskAt: bt, annRate: 0.0876, rate: 0.00001, intervalH: 1, spreadBps: 1, spread1kBps: null, spread100kBps: null, takerFeeBps: null },
+        { assetKey: 'crypto:BTC', venue: 'binance', identity: legIdentity({ assetKey: 'crypto:BTC', venue: 'binance', contractSymbol: 'BTCUSDT', quoteCurrency: 'USDT', scaled: false }), bid: 95005, ask: 95008, bidAskAt: bt, annRate: 0.27375, rate: 0.00025, intervalH: 8, spreadBps: 0.3, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
         { assetKey: 'crypto:CAP', venue: 'variational', identity: legIdentity({ assetKey: 'crypto:CAP', venue: 'variational', contractSymbol: 'CAP', quoteCurrency: 'USDC', scaled: false }), bid: 0.4119 + wave / 100, ask: 0.4121 + wave / 100, bidAskAt: bt, annRate: 0.11 + wave * 0.2, rate: (0.11 + wave * 0.2) / 8760, intervalH: 1, spreadBps: 4.0, spread1kBps: 5.0, spread100kBps: 14.0, takerFeeBps: 0 },
       ], bt);
     }
@@ -250,7 +252,8 @@ function mockIssues(at) {
       }) : query.filter === 'short' && query.venue === 'all' ? [listed, missing]
       : query.filter === 'new' || query.venue === 'binance' ? [listed] : [missing];
     const total = query.filter === 'limited' ? 128 : items.length;
-    return { at, total, page: number, pages: Math.ceil(total / 10), items };
+    return { at, total, page: number, pages: Math.ceil(total / 10), items,
+      breakdown: { scanned: 582, scannedWithout30d: 2, shortReasons: { new: 1, missing: 1, limit: 0, stale: 0, unknown: 0 } } };
   }
   function retryFunding(input) {
     retries.push(input);
@@ -260,6 +263,27 @@ function mockIssues(at) {
 }
 
 describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
+  for (const size of [viewport, mobile]) test(`Kraken 跨计价复盘 ${size.width}：已结算费率差可核对与换向`, async t => {
+    const { site, page } = await startFundingArbSite(t, size);
+    await page.goto(`${site.origin}/#/funding-arb/crypto/BTC`);
+    const replay = page.locator('.funding-arb-replay');
+    const chart = replay.locator('svg[aria-label="累计已结算资金费率差 (%)"]');
+    await chart.waitFor();
+    // 从昨日 10:15 到今日 10:00（含），Binance 结算 3 次，Kraken 结算 24 次。
+    await replay.getByText('末次采样 +0.109589%').waitFor();
+    assert.match(await replay.innerText(), /跨计价币仅显示费率差/);
+    assert.doesNotMatch(await replay.innerText(), /模拟净额|\(U\)/);
+    await chart.press('End');
+    await replay.getByText(/累计费率差 \+0\.109589%/).waitFor();
+    await chart.press('Escape');
+    await assertCleanLayout(page, '跨计价复盘');
+    if (process.env.TP_FUNDING_ARB_SHOTS) {
+      await replay.screenshot({ path: join(process.env.TP_FUNDING_ARB_SHOTS, `kraken-replay-${size.width}.png`), caret: 'initial' });
+    }
+    await page.getByRole('button', { name: '互换方向' }).click();
+    await replay.getByText('末次采样 -0.109589%').waitFor();
+  });
+
   for (const size of [viewport, mobile]) test(`回补明细 ${size.width}：按需、竞态、分类、两层分页与单份重试`, async t => {
     const { site, page, diagnostics: { requests, retries, token } } = await startFundingArbSite(t, size);
     await page.goto(`${site.origin}/#/funding-arb`);
@@ -307,7 +331,7 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     await open('返回合约列表');
     await issues.getByText('待修复 6 段').waitFor();
     await open('全市场 30 天不足 2');
-    await issues.getByText(/近期已查 581 份，其中 2 份/).waitFor();
+    await issues.getByText(/近期已查 582 份，其中 2 份/).waitFor();
     await open('上市未满 30 天 1');
     await issues.getByText('SHORTUSDT').waitFor();
     assert.deepEqual(requests.at(-1), { venue: 'all', filter: 'new', page: 1 });

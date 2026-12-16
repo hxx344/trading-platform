@@ -304,14 +304,14 @@ Binance、Bybit 和 OKX 的持仓页用实时账户快照确定当前方向和�
 - 库结构不变。行与快照的 JSON 增加可选的 `quote` 字段，旧版本忽略它；回退后旧版本会把行里的旧 `quote` 原样留着，升级回来时它因时间对不上持仓采样而不被采用。
 - 测试：`test/asset-sources-hyperliquid.test.ts`「the USDC/USD quote of the total comes back with its source and times even when no detail row holds USDC (#63)」；`test/asset-sync.test.ts`「Hyperliquid keeps the USDC/USD quote of each read with its row and daily snapshot; a read without one drops it (#63)」；`test/asset-daily-changes.test.ts` 中 4 例：明细失败时按非 1 报价折算且只计一次；缺失、过期、错位或格式错误的证据保持未知，旧快照照旧；有效报价不让换连接和重复、倒序采样变得可比；证据经快照存取往返后来源与时间不变，损坏的被丢弃。
 
-### 资产变化图下的每日盈亏柱形图
+### 资产变化图下的每日盈亏柱形图（完整日变化，R2，回滚 v0.297.0）
 
-- 范围：只改页面（R1）。「资产变化」折线图正下方加一张柱形图，横轴与折线图相同，两张图共用悬停时点。不加接口，不改库和计算口径；工作台没有这张图，按已有的走势图组件（`svg-plot.tsx`）拼。
+- 资产总览的折线保留所选区间的完整走势，下方柱形图按首末可计算日单独铺开。两图按北京时间联动。上图底部的蓝线标记下图放大的区间，下图标注自己的起止日期和区间内最大的增加、减少金额。工作台没有这张柱形图，沿用平台的 `SvgPlot`。
 - 口径：用 `/api/asset/history` 已返回的走势（每个日期一份快照）在页面上相减，柱高 = 当日调整后资产 − 前一日调整后资产，与「剔除出金影响」折线和「每日波动」同口径：出金加回，入金未剔除，所以不等于投资收益。
 - 相邻两天估值完整时才画柱，增加用 `--positive`，减少用 `--destructive`。两份记录相隔多日时单独显示间隔和跨期差额。任一份估值缺失时跳过计算，「每日波动」仍给出已知金额并标「部分」。
-- 折线按 3 天或 7 天取样时，柱形图仍按日绘制。两图通过 `hoverRows` 查看同一份原始快照，首份没有前值，日变化显示「—」。区间内没有可画的日变化柱时，日期轴保留在折线下方。
-- 计算在 `web/src/asset-format.ts` 的 `dailyProfitBars`，测试在 `test/asset-format.test.ts`。
-- 回滚：退回上一个版本即可，没有数据变化。
+- 折线按 3 天或 7 天取样时，柱形图仍按日绘制。零变化保留短线。中间没有快照、跨日后的首份快照或估值缺失导致的不可比日保留日期并画斜纹。仅一天可比时柱居中，整个区间不可比时保留上图及其日期轴，下面说明原因。
+- 默认上图读末笔快照，下图读末个可计算日并标日期。点上图范围较早或较晚的快照，下图不会吸附到边界。点下图没有快照的日期，金额显示「—」，方向键移动到相邻的已有快照。
+- `web/src/asset-format.ts` 的 `dailyProfitBars` 沿用原计算，`dailyBarWindow` 提取显示区间与日历缺口。测试见 `test/asset-format.test.ts`、`web/browser/asset.test.mjs`。接口和账本无变化，回退无需迁移。
 
 ### 资产走势双线对照（R2，回滚 v0.290.0）
 

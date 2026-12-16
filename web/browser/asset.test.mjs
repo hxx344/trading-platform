@@ -150,37 +150,87 @@ test('总览按实际持有绘制构成，区间联动只改变走势和区间�
   const original = await change.innerText(), full = await annualized.innerText();
   const line = page.getByLabel(/资产变化折线图/), bars = page.getByLabel(/每日变化柱形图/);
   const amounts = page.locator('.trend-amounts strong'), daily = page.locator('.daily-caption');
+  const meta = page.locator('.asset-trend .trend-meta');
+  const selectedDay = async () => (await meta.locator('span').first().innerText()).slice(5, 10);
+  const dailyRange = async () => (await daily.locator('.daily-range').innerText()).match(/\d{2}\/\d{2}(?!\/)/g);
+  const barCursor = () => bars.locator('line').evaluateAll(lines => lines.some(line => line.x1.baseVal.value === line.x2.baseVal.value));
   await line.press('Home');
   assert.deepEqual(await amounts.allTextContents(), ['19,300.00', '18,800.00', '500.00']);
   await visibleText(daily, /每日变化 —.*起始快照/);
   await line.press('ArrowRight');
   await visibleText(daily, /每日变化 —.*较 15 天前 \+1,650\.00/);
 
+  // Only the last nine snapshots are consecutive. Their eight changes should fill the lower plot.
+  const columns = bars.locator('.daily-columns rect');
+  assert.equal(await columns.count(), 8);
+  const plot = await bars.boundingBox(), first = await columns.first().boundingBox();
+  const x = first.x + first.width / 2 - plot.x;
+  assert.ok(x > 0 && x < plot.width / 8, '首个可比日应在柱图最左侧的日格内');
+  await bars.click({ position: { x, y: first.y + first.height / 2 - plot.y } });
+  await line.hover();
+  assert.deepEqual(await amounts.allTextContents(), ['22,930.00', '22,430.00', '500.00']);
+  assert.equal(await daily.locator('b').innerText(), '+165.00');
+  assert.equal(await barCursor(), true);
+  const firstDay = await selectedDay();
+
   // The fifth snapshot from the end includes the new $300 withdrawal as well as $165 of asset growth.
   await bars.press('End');
+  const lastDay = await selectedDay();
+  assert.deepEqual(await dailyRange(), [firstDay, lastDay]);
   for (let step = 0; step < 4; step++) await bars.press('ArrowLeft');
   assert.deepEqual(await amounts.allTextContents(), ['23,725.00', '22,925.00', '800.00']);
   assert.equal(await daily.locator('b').innerText(), '+465.00');
+  assert.ok((await daily.innerText()).includes(await selectedDay()));
   await bars.press('Escape');
   assert.deepEqual(await amounts.allTextContents(), ['24,385.00', '23,585.00', '800.00']);
 
   await line.click({ position: { x: 4, y: 20 } });
   await bars.hover();
   await visibleText(daily, /起始快照/);
+  assert.equal(await barCursor(), false, '上图固定在柱图区间之前时，不能高亮首根柱');
   await trend.getByRole('button', { name: '7天' }).click();
   await trend.getByRole('button', { name: '7天', pressed: true }).waitFor();
   assert.notEqual(await change.innerText(), original);
   assert.equal(await annualized.innerText(), full);
   assert.equal(await daily.locator('b').innerText(), '+165.00');
-  assert.match(await page.locator('.asset-trend .trend-meta').innerText(), / – /);
+  assert.match(await meta.innerText(), / – /);
   await bars.press('Home');
-  await visibleText(daily, /每日变化 —.*起始快照/);
+  assert.deepEqual(await amounts.allTextContents(), ['23,260.00', '22,760.00', '500.00']);
+  assert.equal(await daily.locator('b').innerText(), '+165.00');
+  assert.deepEqual(await dailyRange(), [await selectedDay(), lastDay]);
   await page.setViewportSize(mobile);
   const ranges = await trend.boundingBox(), map = await composition.boundingBox();
   assert.ok(map.y > ranges.y + ranges.height);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await composition.getByRole('button', { name: '全部明细' }).click();
   assert.ok(await page.getByRole('region', { name: '资产明细' }).evaluate(element => document.activeElement === element));
+});
+
+test('每日变化保留中间缺日，选中无快照日时不借用邻日金额，方向键定位左右快照', async t => {
+  const { page, panel } = await ledgerPage(t);
+  await panel.getByRole('button', { name: '取消' }).click();
+  await page.route('**/api/asset/history', async route => {
+    const history = await (await route.fetch({ headers: { [READ_CACHE]: '' } })).json();
+    history.trend.splice(-5, 1);
+    await json(route, history);
+  });
+  await page.clock.fastForward(65_000);
+  await visibleText(page.locator('.daily-legend'), /2 天无法计算/);
+  const bars = page.getByLabel(/每日变化柱形图/), daily = page.locator('.daily-caption');
+  const amounts = page.locator('.trend-amounts strong');
+  // Of the eight calendar slots, the fourth is absent and the fifth spans two days.
+  const first = await bars.locator('.daily-columns rect').first().boundingBox();
+  const last = await bars.locator('.daily-columns rect').last().boundingBox();
+  const absent = first.x + first.width / 2 + (last.x - first.x) * 3 / 7;
+  const box = await bars.boundingBox();
+  for (const key of ['ArrowLeft', 'ArrowRight']) {
+    await bars.click({ position: { x: absent - box.x, y: 24 } });
+    await visibleText(daily, /无快照/);
+    assert.deepEqual(await amounts.allTextContents(), ['—', '—', '—']);
+    await bars.press(key);
+    assert.equal(await amounts.first().innerText(), key === 'ArrowLeft' ? '23,260.00' : '23,890.00');
+  }
+  await visibleText(daily, /每日变化 —.*较 2 天前 \+630\.00/);
 });
 
 test('导入个人账本后，即使导入时间不变、历史失败，也不混显旧示例变化率与曲线', async t => {

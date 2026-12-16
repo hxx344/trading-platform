@@ -260,9 +260,9 @@ verify_release_manifest() { # 私有临时目录，是否显式在线回退到�
   local header='^# hxx344/trading-platform (v[0-9]+\.[0-9]+\.[0-9]+) [0-9a-f]{40}$'
   local row='^([0-9a-f]{64}) [ *]([A-Za-z0-9][A-Za-z0-9._-]*)$'
   if ((legacy)); then
-    [[ $(sha256sum <"$dir/SHA256SUMS") == '9c9fe20f8ee0dd880ec34bbef7e445ba651d8869e1adedafcbe2c76d3fa57a3c  -' ]] ||
-      fail 'v0.296.0 的校验清单与固定摘要不一致。'
-    release_version=v0.296.0
+    [[ $(sha256sum <"$dir/SHA256SUMS") == '2b4dd3643d8d0061378f0503bdddd57c565697e1ef68e55d0bd663cd9e24d274  -' ]] ||
+      fail 'v0.296.1 的校验清单与固定摘要不一致。'
+    release_version=v0.296.1
   else
     command -v openssl >/dev/null || fail '缺少 openssl，无法验证发布签名。'
     printf '%s\n' '-----BEGIN PUBLIC KEY-----' "$RELEASE_PUBLIC_KEY" '-----END PUBLIC KEY-----' >"$dir/release.pem"
@@ -299,7 +299,7 @@ else
   if [[ -n "$version" ]]; then base="$RELEASE_BASE/download/$version"; source_label="版本 $version"
   else base="$RELEASE_BASE/latest/download"; source_label='最新正式版'; fi
   fetch "$base/SHA256SUMS" "$work_dir/SHA256SUMS" || fail '下载 SHA256SUMS 失败。'
-  if ((explicit_version)) && [[ $version == v0.296.0 ]]; then legacy_pin=1
+  if ((explicit_version)) && [[ $version == v0.296.1 ]]; then legacy_pin=1
   else fetch "$base/SHA256SUMS.sig" "$work_dir/SHA256SUMS.sig" || fail '下载发布签名 SHA256SUMS.sig 失败。'; fi
 fi
 verify_release_manifest "$work_dir" "$legacy_pin"

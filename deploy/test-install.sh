@@ -423,21 +423,21 @@ read -r original_tag _ <"$first/VERSION"
 # the trusted manifest reaches the archive check, a modified one must fail before that.
 mkdir "$tmp/legacy"
 cat >"$tmp/legacy/SHA256SUMS" <<'SUMS'
-cb0adc88293f497f0d21141a7638b4b590ceb88d37836015bb8a1a3c65696047  trading-platform.tar.gz
+d072f17a958d37fc2f9dc4e4e632a90d9c917839716f52862a7f2e7bb039c596  trading-platform.tar.gz
 a19acd033ce3441778df19cc134f949013322a3ab0f5122e34d0cc72657ee3fa  install.sh
 70b42f586e1922af35dbfb1fdf2e961df3fcb4ab5136b9b8849d2ded199be5de  install-watch.sh
 c08473445e75a66af5608543b4fc6fc99e506417ec54e924c8dc992dc6c38cbc  install-mev-worker.sh
 94e68e21e98d0b58dc02ef367126e905a6ca02ef16a4263a9f07da90b7859225  main_watch.py
 SUMS
 touch "$tmp/legacy/trading-platform.tar.gz"
-run_release "$tmp/legacy" --version v0.296.0 && status=0 || status=$?
+run_release "$tmp/legacy" --version v0.296.1 && status=0 || status=$?
 check '显式历史回退允许固定清单但仍核对程序包' '[[ $status -ne 0 ]] && grep -q "程序包 SHA-256 与校验清单不一致" "$tmp/out"'
 run --package "$tmp/legacy" && status=0 || status=$?
 check '历史回退例外不适用于离线包' '[[ $status -ne 0 ]] && grep -q "缺少签名" "$tmp/out"'
-run_release "$tmp/legacy" --latest-version v0.296.0 && status=0 || status=$?
+run_release "$tmp/legacy" --latest-version v0.296.1 && status=0 || status=$?
 check '自动解析的版本不能使用无签名回退例外' '[[ $status -ne 0 ]] && grep -q "SHA256SUMS.sig" "$tmp/out"'
 printf '\n' >>"$tmp/legacy/SHA256SUMS"
-run_release "$tmp/legacy" --version v0.296.0 && status=0 || status=$?
+run_release "$tmp/legacy" --version v0.296.1 && status=0 || status=$?
 check '历史回退拒绝清单变动且保留原版本' '[[ $status -ne 0 && $(readlink -f "$TP_APP_DIR/current") == "$first" ]] && grep -q "固定摘要不一致" "$tmp/out"'
 run_release "$tmp/b" --version v9999.0.3 && status=0 || status=$?
 check '命令行指定版本时拒绝另一版本的有效签名' '[[ $status -ne 0 && "$(readlink -f "$TP_APP_DIR/current")" == "$first" ]] && grep -q "清单版本.*不一致" "$tmp/out"'

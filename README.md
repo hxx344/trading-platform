@@ -37,7 +37,7 @@ pnpm test        # 全部离线测试，不连任何交易所
 
 ## 部署（Linux 服务器，root）
 
-首次安装或从 v0.296.0 及更早版本迁移，建议在自己的目录执行下方整条命令。命令固定的是引导器及其摘要，安装目标仍是最新正式版。引导器先验签再调用 sudo，并在当前目录保存已核验的安装脚本供后续配置使用。升级到 v0.297.0 后，页面确认更新也会先验签。
+首次安装或从 v0.296.1 及更早版本迁移，建议在自己的目录执行下方整条命令。命令固定的是引导器及其摘要，安装目标仍是最新正式版。引导器先验签再调用 sudo，并在当前目录保存已核验的安装脚本供后续配置使用。升级到 v0.297.0 后，页面确认更新也会先验签。
 
 ```bash
 b=$(curl -qfsSL --proto '=https' --max-time 60 https://github.com/hxx344/trading-platform/releases/download/v0.297.0/bootstrap.sh) && [ "$(printf '%s\n' "$b" | sha256sum)" = 'af14a5304eba0634d3029c81b655d8f721d3fd964282e07b6f7210218dd29d71  -' ] && bash -c "$b" -- install.sh
@@ -60,7 +60,7 @@ b=$(curl -qfsSL --proto '=https' --max-time 60 https://github.com/hxx344/trading
 - v0.67.0 起，`trading-platform-market.service` 单独运行公开盘口订阅、期权链和行情历史读取。它使用独立账户和本机套接字。单独重启或升级行情服务时，执行器继续订阅账户推送、核对原委托和处理已成交风险。需要盘口的新委托在发送前检查交易所时间、原始接收时间和行情连接代次。恢复后使用新连接取得的新鲜盘口。历史数据仍使用原 SQLite 文件，日志可用 `journalctl -u trading-platform-market` 查看。
 - 修改启动配置后，再运行一次安装命令使它生效。
 - 页面在线更新（v0.51.0 起）：侧栏「系统」组的「系统更新」查看最新正式版，确认后由服务器上的 root 助手执行 `install.sh --version <新版本>`，按组件激活并显示结果。旧助手无法验证首次迁移时下载的脚本。指定旧版本回退使用命令行。
-- 指定或回退版本可用 `sudo bash install.sh --version v0.296.0`。离线安装需保留已验证的安装器，把同一签名版本的 `trading-platform.tar.gz`、`SHA256SUMS` 和 `SHA256SUMS.sig` 放到同一目录，再执行 `sudo bash install.sh --package <目录>`。回退前先看下文《回退到旧版本》。
+- 指定或回退版本可用 `sudo bash install.sh --version v0.296.1`。离线安装需保留已验证的安装器，把同一签名版本的 `trading-platform.tar.gz`、`SHA256SUMS` 和 `SHA256SUMS.sig` 放到同一目录，再执行 `sudo bash install.sh --package <目录>`。回退前先看下文《回退到旧版本》。
 - 打开页面：
   - **Tailscale（推荐）**：在 `/etc/trading-platform/config.json` 加一行 `"host": "<服务器的 Tailscale IP>"`（`tailscale ip -4` 查看，只能填本机的具体 IP，不能填 `0.0.0.0`），再执行一次 `sudo bash install.sh`，之后直接打开 `http://<Tailscale IP>:4720/`。该地址绑不上时（开机 Tailscale 还没连上、节点已登出）服务照常运行，持续重试，间隔最长 30 秒；配置检查会提示地址不在本机网卡上。
   - **SSH 隧道**：服务总在 `127.0.0.1:4720` 监听，写不写 `host` 都能用。在自己电脑上执行 `ssh -N -L 4720:127.0.0.1:4720 <服务器>` 后打开 `http://127.0.0.1:4720/`。
@@ -94,7 +94,7 @@ b=$(curl -qfsSL --proto '=https' --max-time 60 https://github.com/hxx344/trading
 
 ## 回退到旧版本
 
-`sudo bash install.sh --version <版本>`。新版安装器只接受已签名版本，另保留显式在线回退到 v0.296.0 的固定摘要。更早的历史记录仅供兼容性参考。回退前按下表处理：目标版本早于表中某一行的版本时，那一行就要做；跨过多个版本时，涉及的每一行都要做。旧版本不认识的配置字段会让配置检查失败，安装脚本因此也不会自动回退。
+`sudo bash install.sh --version <版本>`。新版安装器只接受已签名版本，另保留显式在线回退到 v0.296.1 的固定摘要。更早的历史记录仅供兼容性参考。回退前按下表处理：目标版本早于表中某一行的版本时，那一行就要做；跨过多个版本时，涉及的每一行都要做。旧版本不认识的配置字段会让配置检查失败，安装脚本因此也不会自动回退。
 
 登录后的「系统更新」对话框可按目标版本做只读回退兼容性预览，一次列出跨过的约束、人工步骤与依据；读不到的业务状态会标为「未知」，不会改配置或切换版本。详见 [docs/update.md](docs/update.md)《目标版本回退兼容性只读预览》。
 

@@ -28,7 +28,7 @@
 
 - 默认就绪地址改为 `http://127.0.0.1:4720/api/ready`。
 - 安装脚本去掉了主服务器推送端（`--sender`）那一半：推送由本服务自己做。
-- 安装脚本先用内置公钥验证发布清单签名及版本，再核对巡检程序和安装器的内容，即使命中缓存也要校验。仅显式在线回退到 v0.296.0 可使用内置历史摘要。本地受信任源码目录沿用原有权限检查。
+- 安装脚本先用内置公钥验证发布清单签名及版本，再核对巡检程序和安装器的内容，即使命中缓存也要校验。仅显式在线回退到 v0.296.1 可使用内置历史摘要。本地受信任源码目录沿用原有权限检查。
 - 程序目录、配置文件、服务名都沿用 `main-watch`。已经用工作台版本部署过的副服务器直接执行新脚本就是升级，原有配置（含令牌和飞书机器人）保留。这条升级路径是对照两份脚本核对的（文件、配置键、服务名都相同），没有在 CI 里用工作台版本实际装一遍。
 - 程序自带的单次推送模式（`--sender`，排查用）默认探测的就绪地址随之变成 4720。同一台机器上还装着工作台推送端、且它的配置没写 `READY_URL` 时，会因此探测错端口；工作台安装器总会写这一行，正常不会遇到。
 
@@ -78,7 +78,7 @@ b=$(curl -qfsSL --proto '=https' --max-time 60 https://github.com/hxx344/trading
 
 - 配置有变化时，脚本结束会打印副服务器读取令牌及主服务器接入命令（经 `--watch-token-stdin` 读取，不在命令行参数回显令牌）。没打印时（例如只是升级），令牌可在副服务器 `/etc/main-watch/config` 的 `HEARTBEAT_TOKEN` 行查看。
 - 已经部署过（包括工作台版本）时不带参数执行即升级，配置保留；内容没变且服务正常时直接结束。
-- 其他选项：`--heartbeat-token`（不给则自动生成）、`--main 主机:端口`（副服务器能直连主服务器页面时另外探测 `/api/ready`，传空串清除）、`--checks`、`--webhook-stdin`、`--secret`、`--secret-stdin`、`--threshold`、`--remind`、`--test`、`--version vX.Y.Z`（签名版本及 v0.296.0）、`--uninstall`（保留 `/etc/main-watch`）。
+- 其他选项：`--heartbeat-token`（不给则自动生成）、`--main 主机:端口`（副服务器能直连主服务器页面时另外探测 `/api/ready`，传空串清除）、`--checks`、`--webhook-stdin`、`--secret`、`--secret-stdin`、`--threshold`、`--remind`、`--test`、`--version vX.Y.Z`（签名版本及 v0.296.1）、`--uninstall`（保留 `/etc/main-watch`）。
 - 安全组：放行 TCP 8792，来源只填主服务器的公网 IP。
 - 排查：`sudo main-watch probe` 逐项探测并打印结果；`journalctl -u main-watch-heartbeat -u main-watch`。
 - 文件：程序 `/opt/main-watch`，配置 `/etc/main-watch/config`（root 所有，含令牌与机器人地址），状态由 systemd 放在 `/var/lib/main-watch`。服务以专用账户运行，带 systemd 沙箱选项。

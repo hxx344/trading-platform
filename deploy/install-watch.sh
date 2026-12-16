@@ -149,9 +149,9 @@ verify_release_manifest() { # 私有临时目录，是否显式在线回退到�
   local header='^# hxx344/trading-platform (v[0-9]+\.[0-9]+\.[0-9]+) [0-9a-f]{40}$'
   local row='^([0-9a-f]{64}) [ *]([A-Za-z0-9][A-Za-z0-9._-]*)$'
   if ((legacy)); then
-    [[ $(sha256sum <"$dir/SHA256SUMS") == '9c9fe20f8ee0dd880ec34bbef7e445ba651d8869e1adedafcbe2c76d3fa57a3c  -' ]] ||
-      die 'v0.296.0 的校验清单与固定摘要不一致。'
-    release_version=v0.296.0
+    [[ $(sha256sum <"$dir/SHA256SUMS") == '2b4dd3643d8d0061378f0503bdddd57c565697e1ef68e55d0bd663cd9e24d274  -' ]] ||
+      die 'v0.296.1 的校验清单与固定摘要不一致。'
+    release_version=v0.296.1
   else
     command -v openssl >/dev/null || die '缺少 openssl，无法验证发布签名。'
     printf '%s\n' '-----BEGIN PUBLIC KEY-----' "$RELEASE_PUBLIC_KEY" '-----END PUBLIC KEY-----' >"$dir/release.pem"
@@ -309,7 +309,7 @@ if [[ -z $source_dir ]]; then
   if [[ -n $version ]]; then base="$release_base/download/$version" label=$version; else base="$release_base/latest/download" label=latest; fi
   download "$base/SHA256SUMS" "$scratch/SHA256SUMS" || die "下载校验清单失败：$base/SHA256SUMS"
   legacy_pin=0
-  if ((explicit_version)) && [[ $version == v0.296.0 ]]; then legacy_pin=1
+  if ((explicit_version)) && [[ $version == v0.296.1 ]]; then legacy_pin=1
   else download "$base/SHA256SUMS.sig" "$scratch/SHA256SUMS.sig" || die "下载发布签名失败：$base/SHA256SUMS.sig"; fi
   verify_release_manifest "$scratch" "$legacy_pin"
   # main_watch.py may stay byte-identical for many releases. Remember the highest authenticated

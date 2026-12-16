@@ -12,6 +12,10 @@ import type { TradeRequestRejectionCode } from '../trade-request.ts';
 import type { ExDivAccountsManager } from './accounts.ts';
 import { autoEntryTerms, normalizeExemptSymbols, parseEventInput } from './calendar.ts';
 import { formatHlPrice, formatHlSize, generateHlCloid, type HlXyzClient } from './hl-xyz-client.ts';
+import {
+  computeKoruMonitorView, createKoruHoldingsFetcher, evaluateKoruMonitorAlerts,
+  isValidKoruHoldingsSnapshot, KORU_EVENT_ID,
+} from './koru-monitor.ts';
 import type { ExDivMarketFeed } from './market-feed.ts';
 import { binanceDividendWindow, computeEventPricing, openBlockReason } from './pricing.ts';
 import type { ExDivStore, TradeRequestRecord } from './store.ts';
@@ -19,7 +23,11 @@ import {
   sanitizeErrorText, type ExDivAutoRule, type ExDivEvent, type ExDivEventQuote, type ExDivEventRowView,
   type ExDivJob, type ExDivJobLeg, type ExDivLegQuote, type ExDivMode, type ExDivPosition,
   type ExDivPreview, type ExDivSettings, type ExDivSide, type ExDivStateView, type ExDivVenue,
+  type KoruHoldingsSnapshot, type KoruMonitorView,
 } from './types.ts';
+
+const KORU_HOLDINGS_META_KEY = 'koru_holdings_cache';
+const KORU_EXTRA_BINANCE_SYMBOLS = ['KORUUSDT', 'EWYUSDT'] as const;
 
 const PREVIEW_TTL_MS = 20_000;
 const LEG2_MAX_ATTEMPTS = 2;
@@ -289,6 +297,61 @@ export function createExDivEngine(options: ExDivEngineOptions) {
   const busyPositions = new Set<string>();
   let lastRefreshAt: number | null = null;
   let lastRefreshError: string | null = null;
+
+  function loadPersistedKoruHoldings(): KoruHoldingsSnapshot | null {
+    try {
+      const raw = store.getMeta(KORU_HOLDINGS_META_KEY);
+      if (!raw) return null;
+      const parsed: unknown = JSON.parse(raw);
+      return isValidKoruHoldingsSnapshot(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  const koruFetcher = createKoruHoldingsFetcher({
+    ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+    now,
+    initialSnapshot: loadPersistedKoruHoldings(),
+    onSnapshot: snap => {
+      try {
+        store.setMeta(KORU_HOLDINGS_META_KEY, JSON.stringify(snap));
+      } catch (err) {
+        log(`保存 KORU 持仓缓存失败：${sanitizeErrorText(err)}`);
+      }
+    },
+  });
+
+  function resolveKoruBinanceQuotes(): { koruQuote: ExDivLegQuote | null; ewyQuote: ExDivLegQuote | null } {
+    let koruQuote = feed.getCachedBinanceQuote?.('KORUUSDT') ?? null;
+    let ewyQuote = feed.getCachedBinanceQuote?.('EWYUSDT') ?? null;
+    if (!koruQuote || !ewyQuote) {
+      const fallback = feed.getCachedQuote(KORU_EVENT_ID);
+      if (!koruQuote && fallback?.leg1?.venue === 'binance' && fallback.leg1.symbol === 'KORUUSDT') {
+        koruQuote = fallback.leg1;
+      }
+      if (!ewyQuote && fallback?.leg2?.venue === 'binance' && fallback.leg2.symbol === 'EWYUSDT') {
+        ewyQuote = fallback.leg2;
+      }
+    }
+    return { koruQuote, ewyQuote };
+  }
+
+  function buildKoruMonitorView(settings: ExDivSettings, activePositions: readonly ExDivPosition[], nowMs: number): KoruMonitorView {
+    const fetcherState = koruFetcher.state();
+    const { koruQuote, ewyQuote } = resolveKoruBinanceQuotes();
+    return computeKoruMonitorView({
+      holdings: fetcherState.snapshot,
+      holdingsStale: fetcherState.isStale(nowMs),
+      lastAttemptAt: fetcherState.lastAttemptAt,
+      lastError: fetcherState.lastError,
+      koruQuote,
+      ewyQuote,
+      positions: activePositions,
+      maxQuoteAgeMs: settings.maxQuoteAgeMs,
+      nowMs,
+    });
+  }
 
   function finishJob(job: ExDivJob, position: ExDivPosition | null): void {
     store.transaction(() => {
@@ -563,11 +626,13 @@ export function createExDivEngine(options: ExDivEngineOptions) {
 
   function stateView(): ExDivStateView {
     recoverInFlight(false);
+    const t = now();
     const settings = store.getSettings();
     const positions = store.listPositions(100);
+    const activePositions = store.listActivePositions();
     const attentionCount = positions.filter(p => p.status === 'attention').length;
     return {
-      now: now(),
+      now: t,
       settings,
       accounts: accounts.view(settings.binanceSource),
       events: computeRows(),
@@ -577,13 +642,14 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       attentionCount,
       lastRefreshAt,
       lastRefreshError,
+      koruMonitor: buildKoruMonitorView(settings, activePositions, t),
     };
   }
 
   async function refreshQuotes(signal: AbortSignal): Promise<ExDivStateView> {
     try {
       const events = store.listEvents();
-      await feed.refreshEvents(events, signal);
+      await feed.refreshEvents(events, signal, KORU_EXTRA_BINANCE_SYMBOLS);
       lastRefreshAt = now();
       lastRefreshError = null;
     } catch (err) {
@@ -591,6 +657,16 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       log(`除息套利行情刷新失败：${lastRefreshError}`);
     }
     return stateView();
+  }
+
+  async function refreshKoruHoldings(signal: AbortSignal): Promise<void> {
+    try {
+      await koruFetcher.refresh(signal);
+    } catch (err) {
+      if (!signal.aborted) {
+        log(`KORU.csv 持仓刷新失败：${sanitizeErrorText(err)}`);
+      }
+    }
   }
 
   function saveSettings(raw: unknown, requestId: string, subject: string): ExDivSettings {
@@ -1969,6 +2045,21 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     }
   }
 
+  function evaluateKoruAlerts(): void {
+    const settings = store.getSettings();
+    const t = now();
+    const view = buildKoruMonitorView(settings, store.listActivePositions(), t);
+    evaluateKoruMonitorAlerts({
+      view,
+      alertOpportunityEnabled: settings.alertOpportunityEnabled,
+      settingsMode: settings.mode,
+      nowMs: t,
+      wasAlertSentRecently: (key, cooldownMs, ts) => store.wasAlertSentRecently(key, cooldownMs, ts),
+      markAlertSent: (key, ts) => store.markAlertSent(key, ts),
+      notify,
+    });
+  }
+
   function rememberPreview(checked: CheckedPreview): ExDivPreview {
     previews.set(checked.preview.previewId, checked);
     return structuredClone(checked.preview);
@@ -2011,6 +2102,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
   return {
     stateView,
     refreshQuotes,
+    refreshKoruHoldings,
     saveSettings,
     upsertEvent,
     deleteEvent,
@@ -2044,6 +2136,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     async settled(): Promise<void> { while (executing.size) await Promise.all([...executing]); },
     evaluateAutoRules,
     evaluateOpportunityAlerts,
+    evaluateKoruAlerts,
     busyBinanceSymbols,
     oilSwitchBlockers,
     activeLiveAccountGuard,

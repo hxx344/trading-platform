@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  autoRuleToDraft, defaultEventDraft, filterAndSortEvents, formatBp, formatCountdown,
-  formatCutoffUtc8, formatFundingFlow, formatFundingNet, settingsToDraft, validateAutoRuleDraft, validateEventDraft,
-  validateSettingsDraft,
+  autoRuleToDraft, defaultEventDraft, filterAndSortEvents, formatBp, formatBpAsPct,
+  formatBpOptional, formatCountdown, formatCutoffUtc8, formatFundingFlow, formatFundingNet,
+  formatIntegerShares, formatKoruCloseStatus, formatKoruFreshness, formatKoruFundingSummary,
+  formatKoruRebalanceSummary, formatSignedPct, formatUsd4, settingsToDraft, validateAutoRuleDraft,
+  validateEventDraft, validateSettingsDraft,
 } from '../src/exdiv-arb-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
 import { breadcrumbOf, navEntries } from '../src/workspace-nav.ts';
@@ -188,4 +190,54 @@ test('未编辑的规则重新载入，只有相同交易条件且仍启用的�
   const opts = { maxSingleNotionalUsd: 2000, unverifiedExemption: true };
   assert.equal(validateAutoRuleDraft(draft('CCC'), opts).ok, false);
   assert.equal(validateAutoRuleDraft({ ...draft('CCC'), confirmUnverifiedExemption: true }, opts).ok, true);
+});
+
+test('KORU 实物穿透监控纯格式化函数覆盖估值、鲜度、资金费、提前收盘与调仓动作', () => {
+  assert.equal(formatUsd4(0.382315), '$0.3823');
+  assert.equal(formatUsd4(null), '—');
+  assert.equal(formatBpOptional(-68.49), '-68.5 bp');
+  assert.equal(formatBpOptional(null), '—');
+  assert.equal(formatSignedPct(7.053), '+7.05%');
+  assert.equal(formatSignedPct(-1.2), '-1.20%');
+  assert.equal(formatBpAsPct(594.65), '5.95%');
+  assert.equal(formatIntegerShares(119_148_482), '119,148,482');
+
+  assert.deepEqual(formatKoruFreshness({ holdings: null, holdingsStale: true, lastError: null }), { tone: 'muted-pill', label: '等待拉取' });
+  assert.deepEqual(formatKoruFreshness({ holdings: null, holdingsStale: true, lastError: 'HTTP 503' }), { tone: 'warn', label: '拉取异常' });
+  assert.deepEqual(formatKoruFreshness({ holdings: { tradeDate: '2026-12-16' }, holdingsStale: true, lastError: null }), { tone: 'warn', label: '数据陈旧' });
+  assert.deepEqual(formatKoruFreshness({ holdings: { tradeDate: '2026-12-16' }, holdingsStale: false, lastError: null }), { tone: 'ok', label: '正常' });
+
+  assert.deepEqual(
+    formatKoruFundingSummary({ syntheticFundingCostBp: -0.3, dailySyntheticFundingCostBp: -0.9 }),
+    { periodText: '单期 净收 0.3 bp', dailyText: '日化 净收 0.9 bp', tone: 'ok' },
+  );
+  assert.deepEqual(
+    formatKoruFundingSummary({ syntheticFundingCostBp: 28.5, dailySyntheticFundingCostBp: 85.5 }),
+    { periodText: '单期 净付 28.5 bp', dailyText: '日化 净付 85.5 bp', tone: 'danger' },
+  );
+  assert.equal(formatKoruFundingSummary({ syntheticFundingCostBp: null, dailySyntheticFundingCostBp: null }).tone, 'muted');
+
+  const eveClose = Date.UTC(2026, 11, 24, 18, 0, 0);
+  const nextClose = Date.UTC(2026, 11, 28, 21, 0, 0);
+  assert.match(formatKoruCloseStatus({ isTradingDay: true, isEarlyClose: true, closeUtcMs: eveClose, nextCloseUtcMs: eveClose, inCloseWindow: true }), /提前收盘 13:00 ET.*调仓窗口内/);
+  assert.match(formatKoruCloseStatus({ isTradingDay: false, isEarlyClose: false, closeUtcMs: null, nextCloseUtcMs: nextClose, inCloseWindow: false }), /今日美股休市.*下次收盘/);
+
+  assert.equal(formatKoruRebalanceSummary({ action: 'no_position' }).headline, '暂无活跃 KORU/EWY 仓位');
+  assert.equal(formatKoruRebalanceSummary({ action: 'index_unavailable' }).headline, '指数价不可用');
+  assert.equal(
+    formatKoruRebalanceSummary({
+      action: 'add_long_ewy', positionMode: 'live', positionCount: 1,
+      targetEwyIndexNotionalUsd: 18_000, currentEwyIndexNotionalUsd: 17_400,
+      deltaEwyUsd: 600, deltaEwyShares: 5, driftPct: 3.33,
+    }).headline,
+    '建议加多 EWY $600.00（+5.00 股）',
+  );
+  assert.equal(
+    formatKoruRebalanceSummary({
+      action: 'reduce_long_ewy', positionMode: 'shadow', positionCount: 2,
+      targetEwyIndexNotionalUsd: 18_000, currentEwyIndexNotionalUsd: 18_600,
+      deltaEwyUsd: -600, deltaEwyShares: -5, driftPct: -3.33,
+    }).headline,
+    '建议减多 EWY $600.00（-5.00 股）',
+  );
 });

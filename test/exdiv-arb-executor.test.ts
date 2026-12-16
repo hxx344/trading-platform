@@ -1717,3 +1717,126 @@ test('实盘双腿：首腿下单与核单耗时不占对冲腿的时限，首�
   assert.equal(result.job.status, 'completed');
   assert.equal(result.position?.status, 'open');
 });
+
+test('seeded_v4 只补入 KORU 观察事件且不触碰既有事件，删除后重启不复活', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-exdiv-seed-v4-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const t0 = Date.UTC(2026, 11, 16, 12, 0, 0);
+  const s1 = openExDivStore(dir, () => t0);
+  // 模拟 v0.292.0（已有 seeded_v1/v2/v3，无 seeded_v4 且无 KORU 种子），且一条内置事件保持未改时间戳但被修改了备注
+  const soxs = s1.getEvent('seed-b-soxs-soxl-2026-12-29')!;
+  s1.upsertEvent({ ...soxs, notes: 'v3 既有事件不可被 v4 覆盖' });
+  s1.deleteEvent('seed-a-koru-ewy-2026-12-29');
+  s1.db.prepare('DELETE FROM meta WHERE key = ?').run('seeded_v4');
+  s1.close();
+
+  // 1. v3 -> v4 升级：补入 KORU 观察事件，绝不覆写既有事件
+  const s2 = openExDivStore(dir, () => t0 + 60_000);
+  const koru = s2.getEvent('seed-a-koru-ewy-2026-12-29');
+  assert.ok(koru);
+  assert.equal(koru.leg1.symbol, 'KORUUSDT');
+  assert.equal(koru.leg2.symbol, 'EWYUSDT');
+  assert.equal(koru.leg1.dividendUsd, 0);
+  assert.equal(koru.exemptionStatus, 'verified');
+  assert.equal(s2.getEvent('seed-b-soxs-soxl-2026-12-29')?.notes, 'v3 既有事件不可被 v4 覆盖');
+
+  // 2. 用户删除 KORU 后重启：不得复活
+  s2.deleteEvent('seed-a-koru-ewy-2026-12-29');
+  s2.close();
+
+  const s3 = openExDivStore(dir, () => t0 + 120_000);
+  try {
+    assert.equal(s3.getEvent('seed-a-koru-ewy-2026-12-29'), null);
+  } finally {
+    s3.close();
+  }
+});
+
+test('KORU 实物穿透监控抓取 CSV 后绝不改写 leg1.dividendUsd，previewOpen 仍按仅观察拒绝，且持久化缓存重启生效', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-exdiv-koru-e2e-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const nowMs = Date.UTC(2026, 11, 16, 18, 0, 0);
+  const store = openExDivStore(dir, () => nowMs);
+  const hlClient = makeFakeHlClient();
+  const accounts = createExDivAccounts({ dataDir: dir, hlClient });
+  const csvBody = [
+    'Shares Outstanding:119148482',
+    'TradeDate,AccountTicker,StockTicker,SecurityDescription,Shares,Price,MarketValue,Cusip,HoldingsPercent',
+    '12/16/2026,KORU,EWY,EWY SWAP ASSET LEG,5000000,120.80,604000000,,88.0',
+    '12/16/2026,KORU,EWY,ISHARES MSCI SOUTH KOREA ETF,3122750,120.80,377228200,464286772,55.12',
+  ].join('\n');
+
+  const baseFeed = makeFakeFeed(() => nowMs);
+  const binanceCache = new Map<string, ExDivLegQuote>();
+  const feed: ExDivMarketFeed = {
+    ...baseFeed,
+    async refreshEvents(events, signal, extra) {
+      const m = await baseFeed.refreshEvents(events, signal, extra);
+      binanceCache.set('KORUUSDT', {
+        ...m.get('seed-a-koru-ewy-2026-12-29')!.leg1!,
+        symbol: 'KORUUSDT', mid: 5.80, bid: 5.79, ask: 5.81, markPrice: 5.80, indexPrice: 5.84, fundingRate: 0.00003, receivedAt: nowMs,
+      });
+      binanceCache.set('EWYUSDT', {
+        ...m.get('seed-a-koru-ewy-2026-12-29')!.leg2!,
+        symbol: 'EWYUSDT', mid: 120.80, bid: 120.78, ask: 120.82, markPrice: 120.80, indexPrice: 120.78, fundingRate: 0, receivedAt: nowMs,
+      });
+      return m;
+    },
+    getCachedBinanceQuote: sym => binanceCache.get(sym) ?? null,
+  };
+
+  let koruFetchCalls = 0;
+  const engine = createExDivEngine({
+    store,
+    feed,
+    accounts,
+    hlClient,
+    now: () => nowMs,
+    fetchImpl: async url => {
+      if (url.includes('direxion.com/holdings/KORU.csv')) {
+        koruFetchCalls++;
+        return new Response(csvBody, { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    },
+  });
+
+  // refreshQuotes 绝不串行拉取 Direxion CSV
+  await engine.refreshQuotes(new AbortController().signal);
+  assert.equal(koruFetchCalls, 0);
+
+  // 独立刷新 KORU.csv
+  await engine.refreshKoruHoldings(new AbortController().signal);
+  assert.equal(koruFetchCalls, 1);
+
+  const view = engine.stateView();
+  assert.ok(view.koruMonitor);
+  assert.equal(view.koruMonitor.holdings?.tradeDate, '2026-12-16');
+  assert.equal(view.koruMonitor.holdings?.sharesOutstanding, 119_148_482);
+  assert.equal(view.koruMonitor.valuation?.dilutionPct, 7.05);
+  assert.equal(view.koruMonitor.market.koruBasisBp, -68.49);
+
+  // 严守：绝不改写 events.leg1.dividendUsd，且 previewOpen 必须按“仅观察”拒绝
+  const koruEvt = store.getEvent('seed-a-koru-ewy-2026-12-29')!;
+  assert.equal(koruEvt.leg1.dividendUsd, 0);
+  await assert.rejects(
+    () => engine.previewOpen({ eventId: 'seed-a-koru-ewy-2026-12-29', notionalLeg1Usd: 500, mode: 'shadow' }, new AbortController().signal),
+    (err: unknown) => err instanceof ContractError && err.code === 'entry_blocked' && /仅观察/.test(err.message),
+  );
+  store.close();
+
+  // 重启后从 meta 恢复缓存快照；且损坏的 JSON 静默忽略不崩启动
+  const store2 = openExDivStore(dir, () => nowMs + 60_000);
+  try {
+    const engine2 = createExDivEngine({ store: store2, feed, accounts, hlClient, now: () => nowMs + 60_000 });
+    assert.equal(engine2.stateView().koruMonitor?.holdings?.sharesOutstanding, 119_148_482);
+
+    store2.setMeta('koru_holdings_cache', '{broken-json');
+    const engine3 = createExDivEngine({ store: store2, feed, accounts, hlClient, now: () => nowMs + 60_000 });
+    assert.equal(engine3.stateView().koruMonitor?.holdings, null);
+  } finally {
+    store2.close();
+  }
+});

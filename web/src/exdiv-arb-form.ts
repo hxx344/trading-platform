@@ -1,7 +1,7 @@
 // 除息套利页纯函数表单校验、格式化与排序逻辑（无 DOM 依赖，便于 web/test 离线单测）。
 import type {
   ExDivAutoRule, ExDivBinanceSource, ExDivEventInput, ExDivEventRowView, ExDivMode, ExDivPath,
-  ExDivSettings, ExDivSide, ExDivWarningCode,
+  ExDivSettings, ExDivSide, ExDivWarningCode, KoruMarketMetrics, KoruMonitorView, KoruRebalanceAdvice,
 } from '../../src/exdiv-arb/types.ts';
 
 export type ExDivTab = 'opportunities' | 'desk' | 'positions' | 'settings';
@@ -55,6 +55,107 @@ export function formatUsd(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return '—';
   const sign = v > 0 ? '+' : v < 0 ? '-' : '';
   return `${sign}$${Math.abs(v).toFixed(2)}`;
+}
+
+export function formatUsd4(v: number | null | undefined): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return '—';
+  const sign = v < 0 ? '-' : '';
+  return `${sign}$${Math.abs(v).toFixed(4)}`;
+}
+
+export function formatBpOptional(bp: number | null | undefined): string {
+  if (bp === null || bp === undefined || !Number.isFinite(bp)) return '—';
+  return formatBp(bp);
+}
+
+export function formatSignedPct(pct: number | null | undefined): string {
+  if (pct === null || pct === undefined || !Number.isFinite(pct)) return '—';
+  const sign = pct > 0 ? '+' : '';
+  return `${sign}${pct.toFixed(2)}%`;
+}
+
+export function formatBpAsPct(bp: number | null | undefined): string {
+  if (bp === null || bp === undefined || !Number.isFinite(bp)) return '—';
+  return `${(bp / 100).toFixed(2)}%`;
+}
+
+export function formatIntegerShares(shares: number | null | undefined): string {
+  if (shares === null || shares === undefined || !Number.isFinite(shares)) return '—';
+  return Math.round(shares).toLocaleString('en-US');
+}
+
+export function formatKoruFreshness(monitor: KoruMonitorView): { tone: 'ok' | 'warn' | 'muted-pill'; label: string } {
+  if (!monitor.holdings) {
+    return monitor.lastError
+      ? { tone: 'warn', label: '拉取异常' }
+      : { tone: 'muted-pill', label: '等待拉取' };
+  }
+  if (monitor.holdingsStale) {
+    return { tone: 'warn', label: '数据陈旧' };
+  }
+  return { tone: 'ok', label: '正常' };
+}
+
+export function formatKoruFundingSummary(market: KoruMarketMetrics): {
+  periodText: string;
+  dailyText: string;
+  tone: 'ok' | 'warn' | 'danger' | 'muted';
+} {
+  const p = market.syntheticFundingCostBp;
+  const d = market.dailySyntheticFundingCostBp;
+  if (p === null || d === null || !Number.isFinite(p) || !Number.isFinite(d)) {
+    return { periodText: '单期 —', dailyText: '日化 —', tone: 'muted' };
+  }
+  const dir = (v: number) => (Math.abs(v) < 0.05 ? '0.0 bp' : `${v > 0 ? '净付' : '净收'} ${Math.abs(v).toFixed(1)} bp`);
+  const tone = p >= 25 || d >= 75 ? 'danger' : p > 0 || d > 0 ? 'warn' : 'ok';
+  return {
+    periodText: `单期 ${dir(p)}`,
+    dailyText: `日化 ${dir(d)}`,
+    tone,
+  };
+}
+
+export function formatKoruCloseStatus(rebalance: KoruRebalanceAdvice): string {
+  if (rebalance.isTradingDay && rebalance.closeUtcMs !== null) {
+    const label = rebalance.isEarlyClose ? '今日提前收盘 13:00 ET' : '今日收盘 16:00 ET';
+    const base = `${label}（${formatCutoffUtc8(rebalance.closeUtcMs)}）`;
+    return rebalance.inCloseWindow ? `${base} · 调仓窗口内` : base;
+  }
+  return `今日美股休市 · 下次收盘 ${formatCutoffUtc8(rebalance.nextCloseUtcMs)}`;
+}
+
+export function formatKoruRebalanceSummary(rebalance: KoruRebalanceAdvice): {
+  tone: 'ok' | 'warn' | 'muted';
+  headline: string;
+  detail: string;
+} {
+  if (rebalance.action === 'no_position') {
+    return {
+      tone: 'muted',
+      headline: '暂无活跃 KORU/EWY 仓位',
+      detail: '建立「空 KORU + 多 EWY」仓位后按双腿指数价核算收盘调仓建议',
+    };
+  }
+  if (rebalance.action === 'index_unavailable') {
+    return {
+      tone: 'warn',
+      headline: '指数价不可用',
+      detail: '缺少双腿新鲜币安指数价，拒绝使用永续合约价替代计算',
+    };
+  }
+  const modeTag = rebalance.positionMode === 'live' ? '实盘' : 'Shadow';
+  const target = rebalance.targetEwyIndexNotionalUsd !== null ? `$${rebalance.targetEwyIndexNotionalUsd.toFixed(0)}` : '—';
+  const current = rebalance.currentEwyIndexNotionalUsd !== null ? `$${rebalance.currentEwyIndexNotionalUsd.toFixed(0)}` : '—';
+  const detail = `${modeTag} ${rebalance.positionCount} 笔 · 目标 ${target} / 当前 ${current}（偏离 ${formatSignedPct(rebalance.driftPct)}）`;
+  if (rebalance.action === 'hold') {
+    return { tone: 'ok', headline: '敞口平衡，无需调仓', detail };
+  }
+  const absUsd = rebalance.deltaEwyUsd !== null ? `$${Math.abs(rebalance.deltaEwyUsd).toFixed(2)}` : '—';
+  const absShares = rebalance.deltaEwyShares !== null ? Math.abs(rebalance.deltaEwyShares).toFixed(2) : '—';
+  if (rebalance.action === 'add_long_ewy') {
+    return { tone: 'warn', headline: `建议加多 EWY ${absUsd}（+${absShares} 股）`, detail };
+  }
+  return { tone: 'warn', headline: `建议减多 EWY ${absUsd}（-${absShares} 股）`, detail };
 }
 
 export function formatCutoffUtc8(utcMs: number): string {

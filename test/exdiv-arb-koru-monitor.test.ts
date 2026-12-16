@@ -1,0 +1,690 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  buildSeedEvents, computeNyCutoffUtcMs, isNyseTradingDay, NYSE_EARLY_CLOSES,
+  nyDateYmd, nyseMarketCloseInfo,
+} from '../src/exdiv-arb/calendar.ts';
+import {
+  computeKoruMonitorView, createKoruHoldingsFetcher, evaluateKoruMonitorAlerts,
+  EWY_EXDIV_PER_SHARE_USD, KORU_ALERT_THRESHOLDS, KORU_BASELINE_EWY_SHARES,
+  KORU_BASELINE_SHARES, KORU_EVENT_ID, KORU_EXPENSE_DEFICIT_BP, KORU_LOCKED_DIVIDEND_POOL_USD,
+  KORU_PESSIMISTIC_DEFICIT_BP, MAX_KORU_CSV_BYTES, parseKoruHoldingsCsv,
+} from '../src/exdiv-arb/koru-monitor.ts';
+import { createExDivMarketFeed } from '../src/exdiv-arb/market-feed.ts';
+import { createExDivScheduler } from '../src/exdiv-arb/scheduler.ts';
+import type { ExDivEngine } from '../src/exdiv-arb/executor.ts';
+import type { ExDivLegQuote, ExDivPosition, KoruHoldingsSnapshot } from '../src/exdiv-arb/types.ts';
+
+const SAMPLE_CSV = [
+  '\uFEFFAccount,KORU',
+  'Fund Name,"Direxion Daily South Korea Bull 3X Shares"',
+  'Shares Outstanding:119,148,482',
+  '',
+  'TradeDate,AccountTicker,StockTicker,SecurityDescription,Shares,Price,MarketValue,Cusip,HoldingsPercent',
+  '12/16/2026 12:00:00 AM,KORU,EWY,EWY SWAP ASSET LEG,"4,820,000",120.80,"582,256,000.00",,85.08',
+  '12/16/2026,KORU,EWY,"EWY SWAP ASSET LEG 2",2410000,120.80,291128000.00,,42.54',
+  '12/16/2026,KORU,EWY,"ISHARES MSCI SOUTH KOREA ETF","3,122,750",120.80,"$377,228,200.00",464286772,55.12%',
+  '12/16/2026,KORU,CASH,US DOLLAR,307100000,1.00,307100000.00,,44.88',
+].join('\r\n');
+
+function makeQuote(overrides: Partial<ExDivLegQuote> & { symbol: string; mid: number }): ExDivLegQuote {
+  const bid = overrides.bid ?? overrides.mid * 0.9998;
+  const ask = overrides.ask ?? overrides.mid * 1.0002;
+  return {
+    venue: 'binance',
+    symbol: overrides.symbol,
+    bid,
+    ask,
+    mid: overrides.mid,
+    markPrice: overrides.markPrice ?? overrides.mid,
+    indexPrice: 'indexPrice' in overrides ? overrides.indexPrice : overrides.mid,
+    fundingRate: overrides.fundingRate ?? 0,
+    fundingIntervalHours: overrides.fundingIntervalHours ?? 8,
+    nextFundingTimeMs: null,
+    volume24hUsd: 50_000_000,
+    openInterestUsd: null,
+    bids: [{ price: bid, size: 1000 }],
+    asks: [{ price: ask, size: 1000 }],
+    stepSize: '0.1',
+    tickSize: '0.001',
+    minQty: '0.1',
+    minNotional: 5,
+    szDecimals: null,
+    hlAssetId: null,
+    receivedAt: overrides.receivedAt ?? Date.UTC(2026, 11, 16, 18, 0, 0),
+  };
+}
+
+function makeKoruPosition(overrides: Partial<ExDivPosition> = {}): ExDivPosition {
+  return {
+    id: overrides.id ?? 'pos-koru-1',
+    eventId: KORU_EVENT_ID,
+    eventName: 'KORU',
+    path: 'A',
+    mode: overrides.mode ?? 'live',
+    status: overrides.status ?? 'open',
+    leg1Venue: 'binance',
+    leg1Symbol: overrides.leg1Symbol ?? 'KORUUSDT',
+    leg1Side: overrides.leg1Side ?? 'short',
+    leg1Qty: overrides.leg1Qty ?? '1000',
+    leg1EntryPrice: 5.8,
+    leg1ClosePrice: null,
+    leg2Venue: 'binance',
+    leg2Symbol: overrides.leg2Symbol ?? 'EWYUSDT',
+    leg2Side: overrides.leg2Side ?? 'long',
+    leg2Qty: overrides.leg2Qty ?? '145',
+    leg2EntryPrice: 120.8,
+    leg2ClosePrice: null,
+    notionalLeg1Usd: 5800,
+    estimatedPnlUsd: null,
+    realizedPnlUsd: null,
+    attentionReason: null,
+    openedAt: Date.UTC(2026, 11, 16, 10, 0, 0),
+    closedAt: null,
+    updatedAt: Date.UTC(2026, 11, 16, 10, 0, 0),
+  };
+}
+
+test('parseKoruHoldingsCsv 精确解析实物 EWY 行并排除 SWAP、兼容引号与 ISO/美式日期', () => {
+  const fetchedAt = Date.UTC(2026, 11, 16, 18, 0, 0);
+  const snap = parseKoruHoldingsCsv(SAMPLE_CSV, fetchedAt);
+  assert.equal(snap.tradeDate, '2026-12-16');
+  assert.equal(snap.sharesOutstanding, 119_148_482);
+  assert.equal(snap.physicalEwyShares, 3_122_750);
+  assert.equal(snap.physicalEwyMarketValueUsd, 377_228_200);
+  assert.equal(snap.physicalEwyWeightPct, 55.12);
+  assert.equal(snap.fetchedAt, fetchedAt);
+
+  // ISO 日期 + 两行实物累加 + 大小写混合 SWAP 排除
+  const isoCsv = [
+    '"Shares Outstanding:","120,000,000"',
+    'TradeDate,AccountTicker,StockTicker,SecurityDescription,Shares,MarketValue,HoldingsPercent',
+    '2026-12-17,KORU,EWY,ewy swap leg,9999999,999999999,90',
+    '2026-12-17,KORU,EWY,ISHARES MSCI SOUTH KOREA ETF,2000000,240000000,35.5',
+    '2026-12-17,KORU,EWY,ISHARES MSCI SOUTH KOREA ETF LOT 2,1000000,120000000,19.5',
+  ].join('\n');
+  const snap2 = parseKoruHoldingsCsv(isoCsv, fetchedAt);
+  assert.equal(snap2.tradeDate, '2026-12-17');
+  assert.equal(snap2.sharesOutstanding, 120_000_000);
+  assert.equal(snap2.physicalEwyShares, 3_000_000);
+  assert.equal(snap2.physicalEwyMarketValueUsd, 360_000_000);
+  assert.equal(snap2.physicalEwyWeightPct, 55);
+});
+
+test('parseKoruHoldingsCsv 严格拒绝空文本、超限体积、HTML 拦截页、无实物行与非法日期/数值', () => {
+  const now = Date.UTC(2026, 11, 16, 18, 0, 0);
+  assert.throws(() => parseKoruHoldingsCsv('', now), /为空/);
+  assert.throws(() => parseKoruHoldingsCsv('<!DOCTYPE html><html><body>blocked</body></html>', now), /非 CSV/);
+  assert.throws(() => parseKoruHoldingsCsv('{"error":"blocked"}', now), /非 CSV/);
+  assert.throws(() => parseKoruHoldingsCsv('a'.repeat(MAX_KORU_CSV_BYTES + 1), now), /超过上限/);
+  assert.throws(() => parseKoruHoldingsCsv('TradeDate,AccountTicker,StockTicker,SecurityDescription,Shares,MarketValue,HoldingsPercent\n12/16/2026,KORU,EWY,ETF,100,1000,50', now), /Shares Outstanding/);
+  assert.throws(() => parseKoruHoldingsCsv('Shares Outstanding:0\nTradeDate,AccountTicker,StockTicker,SecurityDescription,Shares,MarketValue,HoldingsPercent\n12/16/2026,KORU,EWY,ETF,100,1000,50', now), /无效/);
+  assert.throws(() => parseKoruHoldingsCsv('Shares Outstanding:1000000\nfoo,bar\n1,2', now), /缺少必需持仓表头/);
+  // 全是 SWAP 行必须失败
+  const swapOnly = [
+    'Shares Outstanding:119148482',
+    'TradeDate,AccountTicker,StockTicker,SecurityDescription,Shares,MarketValue,HoldingsPercent',
+    '12/16/2026,KORU,EWY,EWY SWAP ASSET LEG,5000000,600000000,85',
+  ].join('\n');
+  assert.throws(() => parseKoruHoldingsCsv(swapOnly, now), /未找到实物 EWY/);
+  // 非法日历日期 02/30/2026
+  const badDate = [
+    'Shares Outstanding:119148482',
+    'TradeDate,AccountTicker,StockTicker,SecurityDescription,Shares,MarketValue,HoldingsPercent',
+    '02/30/2026,KORU,EWY,ISHARES MSCI SOUTH KOREA ETF,3000000,360000000,55',
+  ].join('\n');
+  assert.throws(() => parseKoruHoldingsCsv(badDate, now), /交易日无效/);
+});
+
+test('NYSE 收盘日历精确区分常规日、12/24 提前收盘、12/25 圣诞休市、周末与夏令时', () => {
+  assert.equal(NYSE_EARLY_CLOSES.get('2026-12-24'), 13);
+  assert.equal(isNyseTradingDay('2026-12-16'), true);
+  assert.equal(isNyseTradingDay('2026-12-24'), true);
+  assert.equal(isNyseTradingDay('2026-12-25'), false);
+  assert.equal(isNyseTradingDay('2026-12-26'), false);
+  assert.equal(isNyseTradingDay('2026-12-27'), false);
+  assert.equal(isNyseTradingDay('2026-12-28'), true);
+
+  // 常规冬令时交易日 2026-12-16 15:30 ET = 20:30 UTC → 16:00 ET = 21:00 UTC
+  const reg = nyseMarketCloseInfo(Date.UTC(2026, 11, 16, 20, 30, 0));
+  assert.equal(reg.nyDate, '2026-12-16');
+  assert.equal(reg.isTradingDay, true);
+  assert.equal(reg.isEarlyClose, false);
+  assert.equal(reg.closeUtcMs, Date.UTC(2026, 11, 16, 21, 0, 0));
+  assert.equal(reg.nextCloseUtcMs, Date.UTC(2026, 11, 16, 21, 0, 0));
+
+  // 平安夜提前收盘 2026-12-24 12:30 ET = 17:30 UTC → 13:00 ET = 18:00 UTC
+  const eveBefore = nyseMarketCloseInfo(Date.UTC(2026, 11, 24, 17, 30, 0));
+  assert.equal(eveBefore.nyDate, '2026-12-24');
+  assert.equal(eveBefore.isTradingDay, true);
+  assert.equal(eveBefore.isEarlyClose, true);
+  assert.equal(eveBefore.closeUtcMs, Date.UTC(2026, 11, 24, 18, 0, 0));
+  assert.equal(eveBefore.nextCloseUtcMs, Date.UTC(2026, 11, 24, 18, 0, 0));
+
+  // 平安夜收盘 5 分钟后 → 下一次收盘跳过 12/25、12/26、12/27 指向 12/28 21:00 UTC
+  const eveAfter = nyseMarketCloseInfo(Date.UTC(2026, 11, 24, 18, 5, 0));
+  assert.equal(eveAfter.closeUtcMs, Date.UTC(2026, 11, 24, 18, 0, 0));
+  assert.equal(eveAfter.nextCloseUtcMs, Date.UTC(2026, 11, 28, 21, 0, 0));
+
+  // 圣诞节休市
+  const xmas = nyseMarketCloseInfo(Date.UTC(2026, 11, 25, 16, 0, 0));
+  assert.equal(xmas.nyDate, '2026-12-25');
+  assert.equal(xmas.isTradingDay, false);
+  assert.equal(xmas.isEarlyClose, false);
+  assert.equal(xmas.closeUtcMs, null);
+  assert.equal(xmas.nextCloseUtcMs, Date.UTC(2026, 11, 28, 21, 0, 0));
+
+  // 夏令时 EDT（UTC-4）：2026-06-15 16:00 EDT = 20:00 UTC
+  const summer = nyseMarketCloseInfo(Date.UTC(2026, 5, 15, 19, 0, 0));
+  assert.equal(nyDateYmd(Date.UTC(2026, 5, 15, 19, 0, 0)), '2026-06-15');
+  assert.equal(summer.closeUtcMs, Date.UTC(2026, 5, 15, 20, 0, 0));
+});
+
+test('computeKoruMonitorView 准确计算穿透估值、CSV 隐含净值回退、贴水兑现与异周期合成资金费', () => {
+  const nowMs = Date.UTC(2026, 11, 16, 18, 0, 0);
+  const holdings = parseKoruHoldingsCsv(SAMPLE_CSV, nowMs - 60_000);
+  const koruQuote = makeQuote({
+    symbol: 'KORUUSDT',
+    mid: 5.80,
+    indexPrice: 5.84,
+    fundingRate: -0.0005, // -5 bp/4h → 空 KORU 付 5 bp/期，日化 30 bp
+    fundingIntervalHours: 4,
+    receivedAt: nowMs - 2_000,
+  });
+  const ewyQuote = makeQuote({
+    symbol: 'EWYUSDT',
+    mid: 120.80,
+    indexPrice: 120.78,
+    fundingRate: 0.0002, // +2 bp/8h → 多 3x EWY 付 6 bp/期，日化 18 bp
+    fundingIntervalHours: 8,
+    receivedAt: nowMs - 3_000,
+  });
+
+  const view = computeKoruMonitorView({
+    holdings,
+    holdingsStale: false,
+    lastAttemptAt: nowMs - 60_000,
+    lastError: null,
+    koruQuote,
+    ewyQuote,
+    positions: [],
+    maxQuoteAgeMs: 25_000,
+    nowMs,
+  });
+
+  assert.equal(view.eventId, KORU_EVENT_ID);
+  assert.equal(view.cutoffUtcMs, computeNyCutoffUtcMs('2026-12-29'));
+  assert.ok(view.valuation);
+  assert.equal(view.valuation.baselineShares, KORU_BASELINE_SHARES);
+  assert.equal(view.valuation.baselineEwyShares, KORU_BASELINE_EWY_SHARES);
+  assert.equal(view.valuation.ewyExDivPerShareUsd, EWY_EXDIV_PER_SHARE_USD);
+  assert.ok(Math.abs(view.valuation.lockedDividendPoolUsd - KORU_LOCKED_DIVIDEND_POOL_USD) < 1e-4);
+  assert.equal(view.valuation.dilutionPct, 7.05);
+  assert.equal(view.valuation.priceSource, 'binance_index');
+  assert.equal(view.valuation.referencePriceUsd, 5.84);
+
+  const expectedGross = KORU_LOCKED_DIVIDEND_POOL_USD / 119_148_482;
+  const expectedGrossBp = (expectedGross / 5.84) * 10_000;
+  assert.ok(Math.abs(view.valuation.grossPerShareUsd - expectedGross) < 1e-5);
+  assert.ok(Math.abs(view.valuation.grossYieldBp - expectedGrossBp) < 0.02);
+  assert.ok(Math.abs(view.valuation.conservativeYieldBp - (expectedGrossBp - KORU_EXPENSE_DEFICIT_BP)) < 0.02);
+  assert.ok(Math.abs(view.valuation.conservativeLowYieldBp - (expectedGrossBp - KORU_PESSIMISTIC_DEFICIT_BP)) < 0.02);
+
+  assert.equal(view.market.quoteFresh, true);
+  assert.equal(view.market.koruBasisBp, -68.49);
+  assert.ok(view.market.discountRealizedPct! > 11.4 && view.market.discountRealizedPct! < 11.6);
+  assert.equal(view.market.syntheticFundingCostBp, 11); // +5 + 3*2 = +11 bp/期
+  assert.equal(view.market.dailySyntheticFundingCostBp, 48); // 5*6 + 6*3 = 48 bp/日
+  assert.equal(view.market.quoteReceivedAt, nowMs - 3_000);
+  assert.equal(view.rebalance.action, 'no_position');
+
+  // 缺币安行情时回退 CSV 隐含净值：377,228,200 / 0.5512 / 119,148,482 ≈ $5.7439
+  const noQuoteView = computeKoruMonitorView({
+    holdings,
+    holdingsStale: false,
+    lastAttemptAt: nowMs - 60_000,
+    lastError: null,
+    koruQuote: null,
+    ewyQuote: null,
+    positions: [],
+    maxQuoteAgeMs: 25_000,
+    nowMs,
+  });
+  assert.equal(noQuoteView.valuation?.priceSource, 'csv_implied_nav');
+  assert.ok(Math.abs(noQuoteView.valuation!.referencePriceUsd - (377_228_200 / 0.5512 / 119_148_482)) < 1e-4);
+  assert.equal(noQuoteView.market.quoteFresh, false);
+});
+
+test('收盘 EWY 调仓严格按双腿新鲜指数价计算、抗永续深贴水干扰、缺指数价返回 index_unavailable', () => {
+  // 2026-12-16 15:30 ET = 20:30 UTC（距 16:00 ET 收盘 30 分钟，处于 45m–2m 窗口内）
+  const nowMs = Date.UTC(2026, 11, 16, 20, 30, 0);
+  const holdings = parseKoruHoldingsCsv(SAMPLE_CSV, nowMs - 60_000);
+
+  // 场景 1：KORU 永续深贴水至 5.40（-10%），但指数价仍为 6.00；1000 股 KORU 目标 3x = $18,000，当前 145 股 EWY × 120 = $17,400 → 应加多 +$600 (+5 股)
+  const deepDiscountKoru = makeQuote({ symbol: 'KORUUSDT', mid: 5.40, markPrice: 5.41, indexPrice: 6.00, receivedAt: nowMs - 1_000 });
+  const ewyQ = makeQuote({ symbol: 'EWYUSDT', mid: 120.50, markPrice: 120.40, indexPrice: 120.00, receivedAt: nowMs - 1_000 });
+  const livePos = makeKoruPosition({ id: 'live-1', mode: 'live', leg1Qty: '1000', leg2Qty: '145' });
+  const shadowPos = makeKoruPosition({ id: 'shadow-1', mode: 'shadow', leg1Qty: '500', leg2Qty: '100' });
+
+  const v1 = computeKoruMonitorView({
+    holdings,
+    holdingsStale: false,
+    lastAttemptAt: nowMs,
+    lastError: null,
+    koruQuote: deepDiscountKoru,
+    ewyQuote: ewyQ,
+    positions: [livePos, shadowPos], // live 优先，不与 shadow 混算
+    maxQuoteAgeMs: 25_000,
+    nowMs,
+  });
+  assert.equal(v1.rebalance.inCloseWindow, true);
+  assert.equal(v1.rebalance.positionMode, 'live');
+  assert.equal(v1.rebalance.positionCount, 1);
+  assert.equal(v1.rebalance.targetEwyIndexNotionalUsd, 18_000);
+  assert.equal(v1.rebalance.currentEwyIndexNotionalUsd, 17_400);
+  assert.equal(v1.rebalance.deltaEwyUsd, 600);
+  assert.equal(v1.rebalance.deltaEwyShares, 5);
+  assert.equal(v1.rebalance.driftPct, 3.33);
+  assert.equal(v1.rebalance.action, 'add_long_ewy');
+
+  // 场景 2：缺任一腿 indexPrice → 严格返回 index_unavailable，绝不回退 mid/markPrice
+  const missingIdx = computeKoruMonitorView({
+    holdings,
+    holdingsStale: false,
+    lastAttemptAt: nowMs,
+    lastError: null,
+    koruQuote: makeQuote({ symbol: 'KORUUSDT', mid: 5.80, markPrice: 5.80, indexPrice: null, receivedAt: nowMs - 1_000 }),
+    ewyQuote: ewyQ,
+    positions: [livePos],
+    maxQuoteAgeMs: 25_000,
+    nowMs,
+  });
+  assert.equal(missingIdx.rebalance.action, 'index_unavailable');
+  assert.equal(missingIdx.rebalance.deltaEwyUsd, null);
+  assert.equal(missingIdx.rebalance.deltaEwyShares, null);
+  assert.equal(missingIdx.rebalance.targetEwyIndexNotionalUsd, null);
+
+  // 场景 3：行情过期 → index_unavailable
+  const staleIdx = computeKoruMonitorView({
+    holdings,
+    holdingsStale: false,
+    lastAttemptAt: nowMs,
+    lastError: null,
+    koruQuote: makeQuote({ symbol: 'KORUUSDT', mid: 6.00, indexPrice: 6.00, receivedAt: nowMs - 30_000 }),
+    ewyQuote: ewyQ,
+    positions: [livePos],
+    maxQuoteAgeMs: 25_000,
+    nowMs,
+  });
+  assert.equal(staleIdx.rebalance.action, 'index_unavailable');
+
+  // 场景 4：大仓位偏移 1.2%（<2%）但绝对差额 -$600（>= $500 强制阈值）→ reduce_long_ewy
+  const bigPos = makeKoruPosition({ id: 'live-big', mode: 'live', leg1Qty: '2800', leg2Qty: '425' }); // target 50400, cur 51000, delta -600 (-1.19%)
+  const vBig = computeKoruMonitorView({
+    holdings,
+    holdingsStale: false,
+    lastAttemptAt: nowMs,
+    lastError: null,
+    koruQuote: deepDiscountKoru,
+    ewyQuote: ewyQ,
+    positions: [bigPos],
+    maxQuoteAgeMs: 25_000,
+    nowMs,
+  });
+  assert.equal(vBig.rebalance.action, 'reduce_long_ewy');
+  assert.equal(vBig.rebalance.deltaEwyUsd, -600);
+  assert.equal(vBig.rebalance.deltaEwyShares, -5);
+
+  // 场景 5：小仓位偏离 <2% 且 <$500 → hold
+  const balancedPos = makeKoruPosition({ id: 'live-bal', mode: 'live', leg1Qty: '1000', leg2Qty: '149' }); // target 18000, cur 17880, delta +120 (+0.67%)
+  const vHold = computeKoruMonitorView({
+    holdings,
+    holdingsStale: false,
+    lastAttemptAt: nowMs,
+    lastError: null,
+    koruQuote: deepDiscountKoru,
+    ewyQuote: ewyQ,
+    positions: [balancedPos],
+    maxQuoteAgeMs: 25_000,
+    nowMs,
+  });
+  assert.equal(vHold.rebalance.action, 'hold');
+
+  // 收盘窗口边界：距收盘 46 分钟与 1 分钟均在窗口外
+  const beforeWin = computeKoruMonitorView({
+    holdings, holdingsStale: false, lastAttemptAt: nowMs, lastError: null,
+    koruQuote: deepDiscountKoru, ewyQuote: ewyQ, positions: [livePos], maxQuoteAgeMs: 25_000,
+    nowMs: Date.UTC(2026, 11, 16, 20, 14, 0),
+  });
+  assert.equal(beforeWin.rebalance.inCloseWindow, false);
+  const afterWin = computeKoruMonitorView({
+    holdings, holdingsStale: false, lastAttemptAt: nowMs, lastError: null,
+    koruQuote: deepDiscountKoru, ewyQuote: ewyQ, positions: [livePos], maxQuoteAgeMs: 25_000,
+    nowMs: Date.UTC(2026, 11, 16, 20, 59, 0),
+  });
+  assert.equal(afterWin.rebalance.inCloseWindow, false);
+});
+
+test('createKoruHoldingsFetcher 单飞去重、成败冷却、失败保留旧快照、陈旧判定与取消信号隔离', async () => {
+  let clock = Date.UTC(2026, 11, 16, 12, 0, 0);
+  let calls = 0;
+  let mode: 'ok' | 'fail' | 'oversize' = 'ok';
+  let releasePending!: () => void;
+  const firstPending = new Promise<void>(resolve => { releasePending = resolve; });
+  let firstStarted = false;
+  const saved: KoruHoldingsSnapshot[] = [];
+
+  const fetcher = createKoruHoldingsFetcher({
+    now: () => clock,
+    successCooldownMs: 30 * 60_000,
+    failureCooldownMs: 5 * 60_000,
+    onSnapshot: snap => saved.push(snap),
+    fetchImpl: async (_url, init) => {
+      calls++;
+      if (calls === 1) {
+        firstStarted = true;
+        await firstPending;
+      }
+      if (init.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      if (mode === 'fail') return new Response('upstream down', { status: 503 });
+      if (mode === 'oversize') {
+        return new Response('x'.repeat(MAX_KORU_CSV_BYTES + 100), { status: 200 });
+      }
+      return new Response(SAMPLE_CSV, { status: 200 });
+    },
+  });
+
+  // 1. 并发两次 refresh 合并为一次单飞请求
+  const ac = new AbortController();
+  const p1 = fetcher.refresh(ac.signal);
+  const p2 = fetcher.refresh(ac.signal);
+  while (!firstStarted) await new Promise(r => setImmediate(r));
+  releasePending();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(calls, 1);
+  assert.equal(r1?.sharesOutstanding, 119_148_482);
+  assert.equal(r2?.sharesOutstanding, 119_148_482);
+  assert.equal(saved.length, 1);
+  assert.equal(fetcher.state().isStale(clock), false);
+
+  // 2. 成功冷却 30m 内不重复请求
+  clock += 10 * 60_000;
+  await fetcher.refresh(ac.signal);
+  assert.equal(calls, 1);
+
+  // 3. 超过 30m 后请求失败：保留旧快照并记录 lastError，5m 内不重复重试
+  clock += 21 * 60_000; // 距首次成功 31m
+  mode = 'fail';
+  const rFail = await fetcher.refresh(ac.signal);
+  assert.equal(calls, 2);
+  assert.equal(rFail?.sharesOutstanding, 119_148_482);
+  assert.match(fetcher.state().lastError ?? '', /HTTP 503/);
+  assert.equal(fetcher.state().isStale(clock), false); // 31m < 2h
+
+  clock += 2 * 60_000; // 仅过 2m，在 5m 失败冷却内
+  await fetcher.refresh(ac.signal);
+  assert.equal(calls, 2);
+
+  // 4. 失败超过 2h 后判定陈旧
+  assert.equal(fetcher.state().isStale(Date.UTC(2026, 11, 16, 14, 5, 0)), true);
+
+  // 5. 超大包被拦截，继续保留旧快照
+  clock += 5 * 60_000;
+  mode = 'oversize';
+  await fetcher.refresh(ac.signal);
+  assert.equal(calls, 3);
+  assert.match(fetcher.state().lastError ?? '', /超过上限/);
+  assert.equal(fetcher.state().snapshot?.sharesOutstanding, 119_148_482);
+
+  // 6. 恢复成功，清除 lastError；超过 36h 无新快照则判定陈旧
+  clock += 6 * 60_000;
+  mode = 'ok';
+  await fetcher.refresh(ac.signal);
+  assert.equal(calls, 4);
+  assert.equal(fetcher.state().lastError, null);
+  assert.equal(fetcher.state().isStale(clock + 36 * 3_600_000 + 1), true);
+
+  // 7. 已中止信号不发起请求且不污染 lastError
+  const aborted = new AbortController();
+  aborted.abort();
+  await fetcher.refresh(aborted.signal, { force: true });
+  assert.equal(calls, 4);
+  assert.equal(fetcher.state().lastError, null);
+});
+
+test('evaluateKoruMonitorAlerts 覆盖 5 类提醒、去重冷却、稀释防回退、平安夜调仓与切价后静默', () => {
+  const sentMap = new Map<string, number>();
+  const alerts: { category: string; text: string }[] = [];
+  const evalWith = (view: ReturnType<typeof computeKoruMonitorView>, nowMs: number, enabled = true, mode: 'monitor' | 'shadow' | 'live' = 'monitor') =>
+    evaluateKoruMonitorAlerts({
+      view,
+      alertOpportunityEnabled: enabled,
+      settingsMode: mode,
+      nowMs,
+      wasAlertSentRecently: (key, cd, t) => {
+        const prev = sentMap.get(key);
+        return prev !== undefined && t - prev < cd;
+      },
+      markAlertSent: (key, t) => sentMap.set(key, t),
+      notify: (category, text) => alerts.push({ category, text }),
+    });
+
+  // 1. 2026-12-16 样本（稀释 7.05% < 10%）：贴水 -68.5 bp（在 -50 到 -250 之间）→ 仅触发贴水起跑建仓，不误报稀释
+  const t1 = Date.UTC(2026, 11, 16, 18, 0, 0);
+  const snapBase = parseKoruHoldingsCsv(SAMPLE_CSV, t1 - 60_000);
+  const vEntry = computeKoruMonitorView({
+    holdings: snapBase, holdingsStale: false, lastAttemptAt: t1, lastError: null,
+    koruQuote: makeQuote({ symbol: 'KORUUSDT', mid: 5.80, indexPrice: 5.84, fundingRate: 0.00003, receivedAt: t1 - 1_000 }),
+    ewyQuote: makeQuote({ symbol: 'EWYUSDT', mid: 120.80, indexPrice: 120.78, fundingRate: 0, receivedAt: t1 - 1_000 }),
+    positions: [], maxQuoteAgeMs: 25_000, nowMs: t1,
+  });
+  const e1 = evalWith(vEntry, t1);
+  assert.equal(e1.length, 1);
+  assert.equal(e1[0]?.key, 'koru:entry-frontrun:2026-12-29');
+  assert.equal(e1[0]?.category, 'exdiv-arb-progress');
+  // 4h 冷却内不重复发
+  assert.equal(evalWith(vEntry, t1 + 3_600_000).length, 0);
+
+  // 总开关关闭时全局静默
+  const t2 = t1 + 5 * 3_600_000;
+  assert.equal(evalWith(vEntry, t2, false).length, 0);
+
+  // 2. 贴水吃满止盈（贴水兑现 >= 85%）
+  // conservativeYieldBp ≈ 594.65 bp → 贴水 5.2% (520 bp) → realized ≈ 87.4% >= 85%
+  const vTp = computeKoruMonitorView({
+    holdings: snapBase, holdingsStale: false, lastAttemptAt: t2, lastError: null,
+    koruQuote: makeQuote({ symbol: 'KORUUSDT', mid: 5.535, indexPrice: 5.84, fundingRate: 0, receivedAt: t2 - 1_000 }),
+    ewyQuote: makeQuote({ symbol: 'EWYUSDT', mid: 120.80, indexPrice: 120.78, fundingRate: 0, receivedAt: t2 - 1_000 }),
+    positions: [], maxQuoteAgeMs: 25_000, nowMs: t2,
+  });
+  assert.ok((vTp.market.discountRealizedPct ?? 0) >= KORU_ALERT_THRESHOLDS.takeProfitRealizedPct);
+  const eTp = evalWith(vTp, t2);
+  assert.equal(eTp.length, 1);
+  assert.equal(eTp[0]?.key, 'koru:take-profit:2026-12-29');
+
+  // 3. 合成资金费飙升（单期 15 bp 但 4h 调频 → 日化 90 bp >= 75 bp；即便 holdingsStale=true 也必须告警！）
+  const t3 = t2 + 1_000;
+  const vFund = computeKoruMonitorView({
+    holdings: snapBase, holdingsStale: true, lastAttemptAt: t3, lastError: 'timeout',
+    koruQuote: makeQuote({ symbol: 'KORUUSDT', mid: 5.84, indexPrice: 5.84, fundingRate: -0.0015, fundingIntervalHours: 4, receivedAt: t3 - 1_000 }),
+    ewyQuote: makeQuote({ symbol: 'EWYUSDT', mid: 120.80, indexPrice: 120.78, fundingRate: 0, fundingIntervalHours: 8, receivedAt: t3 - 1_000 }),
+    positions: [], maxQuoteAgeMs: 25_000, nowMs: t3,
+  });
+  const eFund = evalWith(vFund, t3);
+  assert.equal(eFund.length, 1);
+  assert.equal(eFund[0]?.category, 'exdiv-arb-fault');
+  assert.equal(eFund[0]?.key, 'koru:funding-spike:2026-12-29');
+
+  // 4. 份额显著稀释阶梯与防回退：直接跳到 +22% → 仅发 1 条 tier:20，同时封存 tier:10 和 tier:15
+  const t4 = t3 + 1_000;
+  const snap22: KoruHoldingsSnapshot = { ...snapBase, sharesOutstanding: Math.round(KORU_BASELINE_SHARES * 1.22), fetchedAt: t4 };
+  const vDil22 = computeKoruMonitorView({
+    holdings: snap22, holdingsStale: false, lastAttemptAt: t4, lastError: null,
+    koruQuote: makeQuote({ symbol: 'KORUUSDT', mid: 5.84, indexPrice: 5.84, receivedAt: t4 - 1_000 }),
+    ewyQuote: makeQuote({ symbol: 'EWYUSDT', mid: 120.80, indexPrice: 120.78, receivedAt: t4 - 1_000 }),
+    positions: [], maxQuoteAgeMs: 25_000, nowMs: t4,
+  });
+  const eDil22 = evalWith(vDil22, t4);
+  assert.equal(eDil22.length, 1);
+  assert.equal(eDil22[0]?.key, 'koru:dilution:2026-12-29:tier:20');
+
+  // 份额回落到 +12%：不能反向误报 10% 档
+  const t4b = t4 + 86_400_000;
+  const snap12: KoruHoldingsSnapshot = { ...snapBase, sharesOutstanding: Math.round(KORU_BASELINE_SHARES * 1.12), fetchedAt: t4b };
+  const vDil12 = computeKoruMonitorView({
+    holdings: snap12, holdingsStale: false, lastAttemptAt: t4b, lastError: null,
+    koruQuote: makeQuote({ symbol: 'KORUUSDT', mid: 5.84, indexPrice: 5.84, receivedAt: t4b - 1_000 }),
+    ewyQuote: makeQuote({ symbol: 'EWYUSDT', mid: 120.80, indexPrice: 120.78, receivedAt: t4b - 1_000 }),
+    positions: [], maxQuoteAgeMs: 25_000, nowMs: t4b,
+  });
+  assert.equal(evalWith(vDil12, t4b).length, 0);
+
+  // 再升至 +32%：正常触发 tier:30
+  const t4c = t4b + 86_400_000;
+  const snap32: KoruHoldingsSnapshot = { ...snapBase, sharesOutstanding: Math.round(KORU_BASELINE_SHARES * 1.32), fetchedAt: t4c };
+  const vDil32 = computeKoruMonitorView({
+    holdings: snap32, holdingsStale: false, lastAttemptAt: t4c, lastError: null,
+    koruQuote: makeQuote({ symbol: 'KORUUSDT', mid: 5.84, indexPrice: 5.84, receivedAt: t4c - 1_000 }),
+    ewyQuote: makeQuote({ symbol: 'EWYUSDT', mid: 120.80, indexPrice: 120.78, receivedAt: t4c - 1_000 }),
+    positions: [], maxQuoteAgeMs: 25_000, nowMs: t4c,
+  });
+  const eDil32 = evalWith(vDil32, t4c);
+  assert.equal(eDil32.length, 1);
+  assert.equal(eDil32[0]?.key, 'koru:dilution:2026-12-29:tier:30');
+
+  // 5. 平安夜提前收盘窗口（2026-12-24 12:30 ET = 17:30 UTC，距 13:00 ET 收盘 30m）EWY 调仓提醒
+  const tEve = Date.UTC(2026, 11, 24, 17, 30, 0);
+  const shadowPos = makeKoruPosition({ id: 'sh-1', mode: 'shadow', leg1Qty: '1000', leg2Qty: '145' });
+  const vRebShadow = computeKoruMonitorView({
+    holdings: snapBase, holdingsStale: false, lastAttemptAt: tEve, lastError: null,
+    koruQuote: makeQuote({ symbol: 'KORUUSDT', mid: 6.00, indexPrice: 6.00, receivedAt: tEve - 1_000 }),
+    ewyQuote: makeQuote({ symbol: 'EWYUSDT', mid: 120.00, indexPrice: 120.00, receivedAt: tEve - 1_000 }),
+    positions: [shadowPos], maxQuoteAgeMs: 25_000, nowMs: tEve,
+  });
+  // monitor 模式下 shadow 仓不推调仓提醒
+  assert.equal(evalWith(vRebShadow, tEve, true, 'monitor').length, 0);
+  // shadow 模式下 shadow 仓推调仓提醒，且包含平安夜提前收盘提示
+  const eReb = evalWith(vRebShadow, tEve, true, 'shadow');
+  assert.equal(eReb.length, 1);
+  assert.equal(eReb[0]?.key, 'koru:rebalance:2026-12-24');
+  assert.match(eReb[0]!.text, /提前 13:00 ET 收盘/);
+  assert.match(eReb[0]!.text, /Shadow 模拟盘/);
+  assert.match(eReb[0]!.text, /加多 EWYUSDT \$600\.00/);
+
+  // 6. 除息切价（2026-12-29 01:00 UTC）后全部静默
+  const afterCutoff = computeNyCutoffUtcMs('2026-12-29');
+  const vAfter = computeKoruMonitorView({
+    holdings: snapBase, holdingsStale: false, lastAttemptAt: afterCutoff, lastError: null,
+    koruQuote: makeQuote({ symbol: 'KORUUSDT', mid: 5.00, indexPrice: 6.00, fundingRate: -0.01, receivedAt: afterCutoff - 1_000 }),
+    ewyQuote: makeQuote({ symbol: 'EWYUSDT', mid: 120.00, indexPrice: 120.00, receivedAt: afterCutoff - 1_000 }),
+    positions: [makeKoruPosition({ mode: 'live', leg1Qty: '1000', leg2Qty: '100' })],
+    maxQuoteAgeMs: 25_000, nowMs: afterCutoff,
+  });
+  assert.equal(evalWith(vAfter, afterCutoff, true, 'live').length, 0);
+});
+
+test('MarketFeed 读取 Binance indexPrice 并支持 extraBinanceSymbols 独立缓存与单合约故障隔离', async () => {
+  const nowMs = Date.UTC(2026, 11, 16, 18, 0, 0);
+  const feed = createExDivMarketFeed({
+    now: () => nowMs,
+    fetchImpl: async url => {
+      const json = (data: unknown) => new Response(JSON.stringify(data), { status: 200, headers: { 'content-type': 'application/json' } });
+      if (url.includes('/fapi/v1/exchangeInfo')) {
+        return json({
+          symbols: ['KORUUSDT', 'EWYUSDT'].map(symbol => ({
+            symbol,
+            filters: [
+              { filterType: 'LOT_SIZE', stepSize: '0.1', minQty: '0.1' },
+              { filterType: 'PRICE_FILTER', tickSize: '0.001' },
+              { filterType: 'MIN_NOTIONAL', notional: '5' },
+            ],
+          })),
+        });
+      }
+      if (url.includes('/fapi/v1/fundingInfo')) return json([{ symbol: 'KORUUSDT', fundingIntervalHours: 4 }]);
+      if (url.includes('symbol=BADUSDT')) return new Response('err', { status: 500 });
+      const sym = new URL(url).searchParams.get('symbol') ?? '';
+      if (url.includes('/fapi/v1/depth')) {
+        const px = sym === 'KORUUSDT' ? 5.80 : 120.80;
+        return json({ bids: [[String(px - 0.01), '500']], asks: [[String(px + 0.01), '500']] });
+      }
+      if (url.includes('/fapi/v1/premiumIndex')) {
+        const idx = sym === 'KORUUSDT' ? '5.84' : '120.78';
+        return json({ symbol: sym, markPrice: idx, indexPrice: idx, lastFundingRate: '0.00003', nextFundingTime: nowMs + 3_600_000 });
+      }
+      return json({ quoteVolume: '42000000' });
+    },
+  });
+
+  // 即便传入空事件列表，extraBinanceSymbols 也会独立拉取并缓存；BADUSDT 失败不影响 KORUUSDT/EWYUSDT
+  await feed.refreshEvents([], new AbortController().signal, ['KORUUSDT', 'EWYUSDT', 'BADUSDT']);
+  const koru = feed.getCachedBinanceQuote?.('KORUUSDT');
+  const ewy = feed.getCachedBinanceQuote?.('EWYUSDT');
+  assert.ok(koru);
+  assert.ok(ewy);
+  assert.equal(koru.indexPrice, 5.84);
+  assert.equal(koru.fundingIntervalHours, 4);
+  assert.equal(ewy.indexPrice, 120.78);
+  assert.equal(feed.getCachedBinanceQuote?.('BADUSDT'), null);
+});
+
+test('调度器双循环并发隔离：慢 KORU.csv 拉取绝不阻塞主行情循环，且中止信号同步退出', async () => {
+  let releaseKoru!: () => void;
+  let koruStarted = false;
+  let quoteCalls = 0;
+  let koruAlertCalls = 0;
+  const ctrl = new AbortController();
+
+  const fakeEngine = {
+    async refreshQuotes() {
+      quoteCalls++;
+      if (quoteCalls >= 2) ctrl.abort();
+      return {} as ReturnType<ExDivEngine['stateView']>;
+    },
+    async refreshKoruHoldings(signal: AbortSignal) {
+      koruStarted = true;
+      await new Promise<void>(resolve => {
+        releaseKoru = resolve;
+        signal.addEventListener('abort', () => resolve(), { once: true });
+      });
+    },
+    async evaluateAutoRules() {},
+    evaluateOpportunityAlerts() {},
+    evaluateKoruAlerts() { koruAlertCalls++; },
+    stateView: () => ({ koruMonitor: { lastError: null, holdings: null } }) as ReturnType<ExDivEngine['stateView']>,
+  } as unknown as ExDivEngine;
+
+  const scheduler = createExDivScheduler({
+    engine: fakeEngine,
+    intervalMs: 10,
+    koruIntervalMs: 1_000,
+  });
+
+  const ctx = {
+    stopped: () => ctrl.signal.aborted,
+    pause: (ms: number) => new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, Math.min(ms, 15));
+      ctrl.signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+    }),
+  };
+
+  await scheduler.run(ctx as Parameters<typeof scheduler.run>[0], ctrl.signal);
+  assert.equal(koruStarted, true);
+  assert.ok(quoteCalls >= 2, '主行情循环须在 KORU 挂起期间独立完成多轮');
+  assert.ok(koruAlertCalls >= 1);
+  releaseKoru?.();
+});
+
+test('内置种子事件包含 KORU 观察事件且 leg1.dividendUsd 严格为 0、豁免状态为 verified', () => {
+  const seeds = buildSeedEvents(Date.UTC(2026, 11, 16, 0, 0, 0));
+  const koru = seeds.find(s => s.id === KORU_EVENT_ID);
+  assert.ok(koru);
+  assert.equal(koru.path, 'A');
+  assert.equal(koru.exDate, '2026-12-29');
+  assert.equal(koru.leg1.symbol, 'KORUUSDT');
+  assert.equal(koru.leg1.dividendUsd, 0);
+  assert.equal(koru.leg2.symbol, 'EWYUSDT');
+  assert.equal(koru.leg2.openSide, 'long');
+  assert.equal(koru.leg2.notionalRatio, 3);
+  assert.equal(koru.exemptionStatus, 'verified');
+});

@@ -88,6 +88,8 @@ export interface ExDivLegQuote {
   ask: number;
   mid: number;
   markPrice: number;
+  /** Binance 指数价格（fapi premiumIndex.indexPrice；用于无合约贴水干扰的现货敞口与调仓核算）。 */
+  indexPrice?: number | null;
   /** Binance 为单期资金费率（通常 8h，偶见 4h）；HL 为 1h 资金费率。小数形式，如 -0.0005 表示 -5 bp。 */
   fundingRate: number;
   fundingIntervalHours: number;
@@ -364,6 +366,104 @@ export interface ExDivEventRowView {
   openNotionalLeg1Usd: number;
 }
 
+export interface KoruHoldingsSnapshot {
+  /** Direxion KORU.csv 披露的交易日（YYYY-MM-DD）。 */
+  tradeDate: string;
+  /** 当日 KORU 流通股数（Shares Outstanding）。 */
+  sharesOutstanding: number;
+  /** 当日 KORU 实物持有的 EWY 股数（不含 EWY SWAP 腿）。 */
+  physicalEwyShares: number;
+  /** 当日 KORU 实物持有的 EWY 市值（USD）。 */
+  physicalEwyMarketValueUsd: number;
+  /** 当日 KORU 实物持有 EWY 占净值百分比。 */
+  physicalEwyWeightPct: number;
+  /** 成功拉取并解析该 CSV 的本地 UTC 毫秒时间。 */
+  fetchedAt: number;
+}
+
+export interface KoruPenetrationValuation {
+  baselineDate: '2026-12-14';
+  baselineShares: number;
+  baselineEwyShares: number;
+  ewyExDivPerShareUsd: number;
+  lockedDividendPoolUsd: number;
+  /** 相对 2026-12-14 基线流通股数的稀释百分比（正值=申购扩容稀释，负值=赎回反稀释）。 */
+  dilutionPct: number;
+  /** 折算收益率 bp 的 KORU 参考单价（优先币安新鲜指数价，缺席回退 CSV 隐含净值）。 */
+  referencePriceUsd: number;
+  priceSource: 'binance_index' | 'csv_implied_nav';
+  /** 毛穿透每股股息池（USD）。 */
+  grossPerShareUsd: number;
+  /** 毛穿透收益率（bp）。 */
+  grossYieldBp: number;
+  /** 常规费率与赤字扣减（bp，默认 60）。 */
+  expenseDeficitBp: number;
+  /** 悲观费率与赤字扣减（bp，默认 100）。 */
+  pessimisticDeficitBp: number;
+  /** 扣减常规赤字后的保守每股估值（USD）。 */
+  conservativePerShareUsd: number;
+  /** 扣减常规赤字后的保守收益率（bp）。 */
+  conservativeYieldBp: number;
+  /** 扣减悲观赤字后的下沿保守每股估值（USD）。 */
+  conservativeLowPerShareUsd: number;
+  /** 扣减悲观赤字后的下沿保守收益率（bp）。 */
+  conservativeLowYieldBp: number;
+}
+
+export interface KoruMarketMetrics {
+  quoteFresh: boolean;
+  koruMid: number | null;
+  koruIndexPrice: number | null;
+  ewyMid: number | null;
+  ewyIndexPrice: number | null;
+  /** KORUUSDT 永续中间价相对币安指数价的基差（bp，负值代表贴水）。 */
+  koruBasisBp: number | null;
+  /** 当前盘口贴水已兑现保守穿透估值的百分比（%）。 */
+  discountRealizedPct: number | null;
+  koruFundingRate: number | null;
+  koruFundingIntervalHours: number | null;
+  ewyFundingRate: number | null;
+  ewyFundingIntervalHours: number | null;
+  /** 合成「空 1x KORU + 多 3x EWY」单期净资金费成本（bp，正值=净付，负值=净收）。 */
+  syntheticFundingCostBp: number | null;
+  /** 合成「空 1x KORU + 多 3x EWY」日化（24h）净资金费成本（bp，正值=净付，负值=净收）。 */
+  dailySyntheticFundingCostBp: number | null;
+  quoteReceivedAt: number | null;
+}
+
+export interface KoruRebalanceAdvice {
+  nyDate: string;
+  isTradingDay: boolean;
+  isEarlyClose: boolean;
+  closeUtcMs: number | null;
+  nextCloseUtcMs: number;
+  inCloseWindow: boolean;
+  positionMode: 'live' | 'shadow' | null;
+  positionCount: number;
+  koruShortQty: number;
+  ewyLongQty: number;
+  targetEwyIndexNotionalUsd: number | null;
+  currentEwyIndexNotionalUsd: number | null;
+  deltaEwyUsd: number | null;
+  deltaEwyShares: number | null;
+  driftPct: number | null;
+  action: 'no_position' | 'index_unavailable' | 'hold' | 'add_long_ewy' | 'reduce_long_ewy';
+}
+
+export interface KoruMonitorView {
+  eventId: 'seed-a-koru-ewy-2026-12-29';
+  exDate: '2026-12-29';
+  cutoffUtcMs: number;
+  holdings: KoruHoldingsSnapshot | null;
+  holdingsStale: boolean;
+  lastAttemptAt: number | null;
+  lastError: string | null;
+  valuation: KoruPenetrationValuation | null;
+  market: KoruMarketMetrics;
+  rebalance: KoruRebalanceAdvice;
+  computedAt: number;
+}
+
 export interface ExDivStateView {
   now: number;
   settings: ExDivSettings;
@@ -377,6 +477,8 @@ export interface ExDivStateView {
   attentionCount: number;
   lastRefreshAt: number | null;
   lastRefreshError: string | null;
+  /** KORU 实物穿透只读监控视图（绝不自动驱动实盘开仓）。 */
+  koruMonitor?: KoruMonitorView;
 }
 
 export function sanitizeErrorText(raw: unknown, maxLen = 240): string {

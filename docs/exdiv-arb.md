@@ -6,6 +6,13 @@
 
 ---
 
+## KORU 实物穿透监控与飞书提醒（R2，回滚版本 v0.292.0）
+
+- **行为与边界**：新增只读模块 `src/exdiv-arb/koru-monitor.ts`，周期性拉取 Direxion 官方 `KORU.csv`（限 `256 KiB`、拦截非 CSV/HTML、仅累加实物 `EWY` 排除 `EWY SWAP` 腿），结合 2026-12-14 锁定股息池（`2,832,553 × $16.081677 ≈ $4,555.22 万`，基线流通股 `111,298,482`）与币安 `KORUUSDT`/`EWYUSDT` 盘口及指数价，实时计算份额稀释率、毛/保守穿透每股估值（扣 `60–100 bp` 费率与净投资赤字；优先币安新鲜指数价，缺席回退 CSV 隐含净值）、永续贴水与兑现进度、合成 `空 1x KORU + 多 3x EWY` 单期/日化净资金费成本，以及美股收盘前（常规 `16:00 ET`、平安夜等提前收盘日 `13:00 ET`）按双腿新鲜币安 `indexPrice` 核算的 `EWY` 调仓建议（缺新鲜指数价时返回 `index_unavailable`，绝不回退 `mid`/`markPrice`）。**严守纯观察边界**：估算结果绝不写回 `events.leg1.dividendUsd` 或自动触发实盘开仓；内置种子 `seed-a-koru-ewy-2026-12-29`（`seeded_v4` 补入，不修改任何既有事件）保持 `leg1.dividendUsd = 0`，待 12/28 官宣后人工录入。
+- **独立刷新与 5 类飞书提醒**：`scheduler.ts` 拆为并发双循环，KORU 持仓独立刷新（成功 30 分钟冷却、失败 5 分钟退避、单飞合并、`anySignal` 10 秒超时、保留上次有效快照并落盘 `meta.koru_holdings_cache`），绝不阻塞 15 秒主行情与自动规则循环。受 `settings.alertOpportunityEnabled` 与 2026-12-29 切价时刻门控（切价后全静默），在既有 `exdiv-arb-progress` / `exdiv-arb-fault` 通道发送 5 类提醒：① 贴水起跑建仓（贴水 `-50` 至 `-250 bp`、保守收益 `>= 150 bp`、稀释 `< 30%`、4h 去重）；② 贴水吃满止盈（兑现 `>= 85%`、4h 去重）；③ 合成资金费飙升（单期 `>= 25 bp` 或日化 `>= 75 bp`、走 `exdiv-arb-fault`、4h 去重）；④ 份额显著稀释（`10/15/20/30/50%` 阶梯、30d 去重、跨多档仅发最高档并封存低档防回落误报）；⑤ 美股收盘前 `45–2` 分钟窗口 `EWY` 指数价调仓建议（`|$50| ∧ |2%|` 或 `>= $500`、实盘优先、24h 去重）。
+- **页面与影响面**：`web/src/ExDivArbPage.tsx` 机会榜页签顶部新增只读「KORU 实物穿透监控」4 格卡片（复用现有 `/api/exdiv-arb/state`，不新增 HTTP 路由或浏览器外域直连、零内联样式）。涉及文件：`src/exdiv-arb/{types,calendar,store,market-feed,koru-monitor,executor,scheduler}.ts`、`src/service/feishu-alerts.ts`、`web/src/{ExDivArbPage.tsx,exdiv-arb-form.ts,styles.css}`、`scripts/dev-exdiv-arb.ts`、`test/exdiv-arb-{koru-monitor,executor}.test.ts`、`web/test/exdiv-arb-form.test.mjs` 及本文与 [frontend.md](frontend.md)。不改动实盘开平仓状态机、凭据与 L205 锁边界及 `EXDIV_SCHEMA_VERSION = 1`。
+- **失败与回滚**：`KORU.csv` 拉取失败或解析异常时保留上次有效快照并标明错误/陈旧（失败超 2h 或无新快照超 36h 判陈旧，自动暂停依赖 CSV 的提醒，不影响盘口资金费告警与其他事件监控）；损坏的 `meta.koru_holdings_cache` 启动时静默忽略。回滚直接执行 `sudo bash install.sh --version v0.292.0`，旧版忽略 `meta` 中的 `seeded_v4` 与 `koru_holdings_cache`，无库结构与配置迁移成本。
+
 ## Binance 开仓首腿发送前复核（#217，R3，回滚版本 v0.287.0）
 
 - **行为**　路径 A/B 的实盘开仓首腿在读取持仓模式后、每次提交订单前同步复核账户身份、设置修订、除息条件、豁免状态和截止时间。自动开仓另核实事件与规则仍启用、规则版本和建仓窗口仍有效。时间戳被拒后的校时重发执行同一检查。

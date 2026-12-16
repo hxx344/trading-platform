@@ -9,15 +9,19 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ExDivAutoRule, ExDivBinanceSource, ExDivEvent, ExDivEventRowView, ExDivMode,
   ExDivPath, ExDivPosition, ExDivPreview, ExDivSettings, ExDivSide, ExDivStateView,
+  KoruMonitorView,
 } from '../../src/exdiv-arb/types.ts';
 import { api, ApiError, writeTradeRequest } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { submitDomainTrade } from './domain-trade-requests.ts';
 import { DomainTradeRecovery } from './DomainTradeRecovery.tsx';
 import {
-  autoRuleToDraft, defaultEventDraft, EXDIV_TABS, filterAndSortEvents, formatBp, formatCountdown,
-  formatCutoffUtc8, formatFundingFlow, formatFundingNet, formatUsd, type ExDivSortMode, PATH_LABELS, PATH_SHORT_LABELS, settingsToDraft,
-  validateAutoRuleDraft, validateEventDraft, validateSettingsDraft, WARNING_LABELS,
+  autoRuleToDraft, defaultEventDraft, EXDIV_TABS, filterAndSortEvents, formatBp, formatBpAsPct,
+  formatBpOptional, formatCountdown, formatCutoffUtc8, formatFundingFlow, formatFundingNet,
+  formatIntegerShares, formatKoruCloseStatus, formatKoruFreshness, formatKoruFundingSummary,
+  formatKoruRebalanceSummary, formatSignedPct, formatUsd, formatUsd4, type ExDivSortMode,
+  PATH_LABELS, PATH_SHORT_LABELS, settingsToDraft, validateAutoRuleDraft, validateEventDraft,
+  validateSettingsDraft, WARNING_LABELS,
   type AutoRuleDraft, type EventDraft, type ExDivTab, type SettingsDraft,
 } from './exdiv-arb-form.ts';
 import { Callout, StatePanel, TableEmpty } from './StateViews.tsx';
@@ -76,6 +80,91 @@ function jobStatusLabel(status: string): string {
   if (status === 'failed') return '未成交/失败';
   if (status === 'running') return '执行中';
   return '排队中';
+}
+
+function KoruMonitorCard({ monitor }: { monitor: KoruMonitorView }) {
+  const { holdings, valuation, market, rebalance } = monitor;
+  const freshness = formatKoruFreshness(monitor);
+  const funding = formatKoruFundingSummary(market);
+  const rebalanceSummary = formatKoruRebalanceSummary(rebalance);
+  const closeStatus = formatKoruCloseStatus(rebalance);
+  const basisTone = market.discountRealizedPct !== null && market.discountRealizedPct >= 85
+    ? 'ok'
+    : funding.tone === 'danger'
+      ? 'danger'
+      : '';
+  const dilutionTone = valuation && valuation.dilutionPct >= 30
+    ? 'danger'
+    : valuation && valuation.dilutionPct >= 10
+      ? 'warn'
+      : '';
+
+  return (
+    <section className="panel exdiv-koru-panel" aria-label="KORU 实物穿透监控">
+      <div className="panel-heading">
+        <div>
+          <h2>KORU 实物穿透监控（{monitor.exDate}）</h2>
+          <p className="exdiv-koru-note">仅观察估值，不自动改写实盘分红（12/28 官宣后人工录入）</p>
+        </div>
+        <div className="exdiv-koru-head-meta">
+          <span className="exdiv-pill muted-pill">
+            {holdings ? `KORU.csv ${holdings.tradeDate}` : 'KORU.csv 待拉取'}
+          </span>
+          <span className={`exdiv-pill ${freshness.tone}`}>{freshness.label}</span>
+        </div>
+      </div>
+      {monitor.lastError ? (
+        <div className="exdiv-koru-err">最近 KORU.csv 拉取异常（已保留上次有效快照）：{monitor.lastError}</div>
+      ) : null}
+      <div className="exdiv-koru-grid">
+        <div className="exdiv-koru-card">
+          <div className="exdiv-koru-label">当前份额与较 12/14 稀释</div>
+          <div className={`exdiv-koru-val ${dilutionTone}`}>
+            {holdings ? `${formatIntegerShares(holdings.sharesOutstanding)} 股` : '等待拉取'}
+            {valuation ? `（${formatSignedPct(valuation.dilutionPct)}）` : ''}
+          </div>
+          <div className="exdiv-koru-sub">
+            {holdings
+              ? `实物 EWY ${formatIntegerShares(holdings.physicalEwyShares)} 股 · 占比 ${holdings.physicalEwyWeightPct.toFixed(2)}%`
+              : '仅统计实物 EWY 持仓，排除 SWAP 腿'}
+          </div>
+        </div>
+        <div className="exdiv-koru-card">
+          <div className="exdiv-koru-label">穿透每股估值（保守 vs 毛穿透）</div>
+          <div className="exdiv-koru-val ok">
+            {valuation
+              ? `${formatUsd4(valuation.conservativeLowPerShareUsd)}–${formatUsd4(valuation.conservativePerShareUsd)}`
+              : '—'}
+          </div>
+          <div className="exdiv-koru-sub">
+            {valuation
+              ? `保守 ${formatBpAsPct(valuation.conservativeLowYieldBp)}–${formatBpAsPct(valuation.conservativeYieldBp)}（扣 ${valuation.expenseDeficitBp}–${valuation.pessimisticDeficitBp} bp）· 毛 ${formatUsd4(valuation.grossPerShareUsd)}（${formatBpAsPct(valuation.grossYieldBp)}，锚 ${valuation.priceSource === 'binance_index' ? '币安指数' : 'CSV净值'} $${valuation.referencePriceUsd.toFixed(2)}）`
+              : '12/14 锁定 EWY 股息池 ≈ $4,555 万，等待 CSV 快照'}
+          </div>
+        </div>
+        <div className="exdiv-koru-card">
+          <div className="exdiv-koru-label">币安贴水兑现与合成资金费</div>
+          <div className={`exdiv-koru-val ${basisTone}`}>
+            {market.koruBasisBp !== null
+              ? `${formatBpOptional(market.koruBasisBp)}（兑现 ${market.discountRealizedPct !== null ? `${market.discountRealizedPct.toFixed(1)}%` : '—'}）`
+              : '—'}
+          </div>
+          <div className="exdiv-koru-sub">
+            空1x KORU + 多3x EWY：{funding.periodText} · {funding.dailyText}
+            {!market.quoteFresh ? ' · 行情缺失/过期' : ''}
+          </div>
+        </div>
+        <div className="exdiv-koru-card">
+          <div className="exdiv-koru-label">美股收盘 EWY 指数价调仓建议</div>
+          <div className={`exdiv-koru-val ${rebalanceSummary.tone === 'muted' ? '' : rebalanceSummary.tone}`}>
+            {rebalanceSummary.headline}
+          </div>
+          <div className="exdiv-koru-sub">{rebalanceSummary.detail}</div>
+          <div className="exdiv-koru-sub">{closeStatus}</div>
+        </div>
+      </div>
+    </section>
+  );
 }
 
 export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () => void }) {
@@ -761,7 +850,9 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
 
       {/* === Tab 1: 机会榜与日历 === */}
       {tab === 'opportunities' ? (
-        <section className="panel">
+        <div className="exdiv-stack">
+          {state.koruMonitor ? <KoruMonitorCard monitor={state.koruMonitor} /> : null}
+          <section className="panel">
           <div className="panel-heading">
             <h2><ArrowLeftRight size={15} aria-hidden="true" /> 除息套利机会榜（参考 Leg 1 ${state.settings.defaultNotionalUsd}）</h2>
             <div className="exdiv-toolbar">
@@ -1028,6 +1119,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
             )}
           </div>
         </section>
+        </div>
       ) : null}
 
       {/* === Tab 2: 双腿预览与自动规则 === */}

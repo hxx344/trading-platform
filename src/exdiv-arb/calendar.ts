@@ -30,6 +30,13 @@ const NYSE_HOLIDAYS: ReadonlySet<string> = new Set([
   '2027-06-18', '2027-07-05', '2027-09-06', '2027-11-25', '2027-12-24',
 ]);
 
+/** 2026–2027 年 NYSE 提前收盘日（YYYY-MM-DD → 美东收盘小时，通常 13:00 ET）。 */
+export const NYSE_EARLY_CLOSES: ReadonlyMap<string, number> = new Map([
+  ['2026-11-27', 13],
+  ['2026-12-24', 13],
+  ['2027-11-26', 13],
+]);
+
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const BN_SYMBOL_RE = /^[A-Z0-9]{2,16}USDT$/;
 const HL_XYZ_SYMBOL_RE = /^xyz:[A-Z0-9]{1,16}$/;
@@ -106,6 +113,50 @@ export function computeNyCutoffUtcMs(exDate: string): number {
   const { year, month, day } = parseYmd(exDate);
   const prevDay = formatUtcYmd(Date.UTC(year, month - 1, day - 1));
   return nyLocalToUtcMs(prevDay, 20, 0);
+}
+
+/** 将 UTC 毫秒换算为美东本地日期（YYYY-MM-DD）。 */
+export function nyDateYmd(utcMs: number): string {
+  const parts = nyPartsFormatter.formatToParts(new Date(utcMs));
+  const get = (type: string) => parts.find(p => p.type === type)?.value ?? '00';
+  return `${get('year')}-${get('month')}-${get('day')}`;
+}
+
+/** 判断美东日期 YYYY-MM-DD 是否为 NYSE 交易日（剔除周末与节假日）。 */
+export function isNyseTradingDay(ymd: string): boolean {
+  const { year, month, day } = parseYmd(ymd);
+  const dow = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+  return dow !== 0 && dow !== 6 && !NYSE_HOLIDAYS.has(ymd);
+}
+
+/** 计算给定 UTC 毫秒对应的美股当日收盘与下一次收盘时刻（精确处理 EST/EDT 与 13:00 ET 提前收盘日）。 */
+export function nyseMarketCloseInfo(utcMs: number): {
+  nyDate: string;
+  isTradingDay: boolean;
+  isEarlyClose: boolean;
+  closeUtcMs: number | null;
+  nextCloseUtcMs: number;
+} {
+  const nyDate = nyDateYmd(utcMs);
+  const isTradingDay = isNyseTradingDay(nyDate);
+  const earlyHour = NYSE_EARLY_CLOSES.get(nyDate);
+  const isEarlyClose = isTradingDay && earlyHour !== undefined;
+  const closeUtcMs = isTradingDay ? nyLocalToUtcMs(nyDate, earlyHour ?? 16, 0) : null;
+  if (isTradingDay && closeUtcMs !== null && utcMs < closeUtcMs) {
+    return { nyDate, isTradingDay, isEarlyClose, closeUtcMs, nextCloseUtcMs: closeUtcMs };
+  }
+  const { year, month, day } = parseYmd(nyDate);
+  let cursor = Date.UTC(year, month - 1, day) + 86_400_000;
+  for (let i = 0; i < 14; i++) {
+    const candidate = formatUtcYmd(cursor);
+    if (isNyseTradingDay(candidate)) {
+      const hour = NYSE_EARLY_CLOSES.get(candidate) ?? 16;
+      return { nyDate, isTradingDay, isEarlyClose, closeUtcMs, nextCloseUtcMs: nyLocalToUtcMs(candidate, hour, 0) };
+    }
+    cursor += 86_400_000;
+  }
+  const fallback = formatUtcYmd(cursor);
+  return { nyDate, isTradingDay, isEarlyClose, closeUtcMs, nextCloseUtcMs: nyLocalToUtcMs(fallback, 16, 0) };
 }
 
 /** 判断某 UTC 毫秒时刻美东是否处于冬令时（EST，UTC-5）。 */
@@ -452,6 +503,18 @@ export function buildSeedEvents(nowMs: number = Date.now()): ExDivEvent[] {
       notes: 'SPDR 能源板块 ETF 季度分红（2026-09 约 $0.38），需核对双边手续费与基差后是否达门槛。',
     }),
     // Path A — 豁免杠杆 ETF 做空 + 正股永续 1:k 对冲
+    make({
+      id: 'seed-a-koru-ewy-2026-12-29',
+      path: 'A',
+      name: 'KORU 做空 + EWY 做多 1:3（韩国 3x 实物穿透观察）',
+      issuer: 'Direxion 季度/年末分红',
+      exDate: '2026-12-29',
+      leg1Symbol: 'KORUUSDT',
+      leg1DividendUsd: 0,
+      leg2Symbol: 'EWYUSDT',
+      hedgeRatio: 3,
+      notes: 'KORU 约 55% 实物持有 EWY（12/14 锁定 2,832,553 股 × $16.081677 ≈ $4,555 万）；页面顶部「KORU 实物穿透监控」持续跟踪 Direxion 每日 KORU.csv 份额稀释与保守估算。请于 12/28 盘后核对 Direxion 正式公告后再录入每股分红。',
+    }),
     make({
       id: 'seed-a-tsll-tsla-2026-12-29',
       path: 'A',

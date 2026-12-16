@@ -34,9 +34,14 @@ interface HlXyzMeta {
 }
 
 export interface ExDivMarketFeed {
-  refreshEvents(events: readonly ExDivEvent[], signal: AbortSignal): Promise<Map<string, ExDivEventQuote>>;
+  refreshEvents(
+    events: readonly ExDivEvent[],
+    signal: AbortSignal,
+    extraBinanceSymbols?: readonly string[],
+  ): Promise<Map<string, ExDivEventQuote>>;
   fetchEventQuote(event: ExDivEvent, signal: AbortSignal): Promise<ExDivEventQuote>;
   getCachedQuote(eventId: string): ExDivEventQuote | null;
+  getCachedBinanceQuote?(symbol: string): ExDivLegQuote | null;
   resolveHlXyzAsset(coin: string, signal: AbortSignal): Promise<{ assetId: number; szDecimals: number }>;
   resolveBinanceRule(symbol: string, signal: AbortSignal): Promise<BnRule>;
 }
@@ -71,6 +76,7 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
   const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
 
   const quoteCache = new Map<string, ExDivEventQuote>();
+  const bnSymbolCache = new Map<string, ExDivLegQuote>();
   let bnCatalog: { rules: Map<string, BnRule>; fundingIntervals: Map<string, number>; fetchedAt: number } | null = null;
   let hlDexIndexCache: { dexIndex: number; fetchedAt: number } | null = null;
 
@@ -186,6 +192,8 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
     const asks = parseLevels(depth?.asks);
     const prem = premRaw as Record<string, unknown>;
     const markPrice = asNumber(prem?.markPrice) ?? 0;
+    const rawIndex = asNumber(prem?.indexPrice);
+    const indexPrice = rawIndex !== null && rawIndex > 0 ? rawIndex : null;
     const bid = bids[0]?.price ?? 0;
     const ask = asks[0]?.price ?? 0;
     if (!(bid > 0) || !(ask > 0)) throw new Error(`Binance ${symbol} L2 盘口缺失`);
@@ -195,13 +203,14 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
     const ticker = tickerRaw as Record<string, unknown> | null;
     const volume24hUsd = asNumber(ticker?.quoteVolume);
     const rule = catalog.rules.get(symbol);
-    return {
+    const quote: ExDivLegQuote = {
       venue: 'binance',
       symbol,
       bid,
       ask,
       mid,
       markPrice: markPrice > 0 ? markPrice : mid,
+      indexPrice,
       fundingRate,
       fundingIntervalHours: catalog.fundingIntervals.get(symbol) ?? 8,
       nextFundingTimeMs,
@@ -217,6 +226,8 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
       hlAssetId: null,
       receivedAt: now(),
     };
+    bnSymbolCache.set(symbol, quote);
+    return quote;
   }
 
   async function fetchHlXyzLegQuote(
@@ -267,7 +278,11 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
     };
   }
 
-  async function refreshEvents(events: readonly ExDivEvent[], signal: AbortSignal): Promise<Map<string, ExDivEventQuote>> {
+  async function refreshEvents(
+    events: readonly ExDivEvent[],
+    signal: AbortSignal,
+    extraBinanceSymbols?: readonly string[],
+  ): Promise<Map<string, ExDivEventQuote>> {
     const active = events.filter(e => e.enabled);
     const bnSymbols = new Set<string>();
     const hlCoins = new Set<string>();
@@ -275,6 +290,11 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
       for (const leg of [evt.leg1, evt.leg2]) {
         if (leg.venue === 'binance') bnSymbols.add(leg.symbol);
         else hlCoins.add(leg.symbol);
+      }
+    }
+    if (extraBinanceSymbols) {
+      for (const sym of extraBinanceSymbols) {
+        if (sym) bnSymbols.add(sym);
       }
     }
 
@@ -336,6 +356,7 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
       return map.get(event.id) ?? { eventId: event.id, leg1: null, leg2: null, fetchedAt: now(), stale: true, error: '行情抓取失败' };
     },
     getCachedQuote: eventId => quoteCache.get(eventId) ?? null,
+    getCachedBinanceQuote: symbol => bnSymbolCache.get(symbol) ?? null,
     async resolveHlXyzAsset(coin, signal) {
       const meta = await loadHlXyzMeta(signal);
       const found = meta.byCoin.get(coin);

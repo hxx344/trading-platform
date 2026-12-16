@@ -20,7 +20,7 @@ if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('--por
 const app = loadWebApp();
 const dir = mkdtempSync(join(tmpdir(), 'tp-dev-exdiv-arb-'));
 
-const BN_PRICES: Record<string, { mid: number; funding: number; vol: number; step: string; tick: string }> = {
+const BN_PRICES: Record<string, { mid: number; indexPrice?: number; funding: number; vol: number; step: string; tick: string }> = {
   SOXSUSDT: { mid: 52.08, funding: 0.0001, vol: 1_850_000_000, step: '0.1', tick: '0.01' },
   SOXLUSDT: { mid: 32.9, funding: 0.0001, vol: 6_180_000_000, step: '0.1', tick: '0.01' },
   SQQQUSDT: { mid: 47.82, funding: -0.00015, vol: 146_000_000, step: '0.01', tick: '0.01' },
@@ -29,13 +29,14 @@ const BN_PRICES: Record<string, { mid: number; funding: number; vol: number; ste
   TBTUSDT: { mid: 38.15, funding: -0.0001, vol: 18_000_000, step: '0.01', tick: '0.01' },
   NVDUSDT: { mid: 6.21, funding: -0.00054, vol: 95_000_000, step: '0.1', tick: '0.001' },
   NVDLUSDT: { mid: 9.63, funding: 0, vol: 210_000_000, step: '0.1', tick: '0.01' },
+  KORUUSDT: { mid: 5.80, indexPrice: 5.84, funding: 0.00003, vol: 42_000_000, step: '0.1', tick: '0.001' },
   TSLLUSDT: { mid: 14.20, funding: 0.0001, vol: 48_000_000, step: '0.01', tick: '0.01' },
   TSLAUSDT: { mid: 370, funding: 0.0001, vol: 350_000_000, step: '0.01', tick: '0.01' },
   BITOUSDT: { mid: 10.24, funding: 0.0001, vol: 10_000_000, step: '0.01', tick: '0.01' },
   BTCUSDT: { mid: 80_000, funding: 0.0001, vol: 2_000_000_000, step: '0.001', tick: '0.1' },
   URNMUSDT: { mid: 36.76, funding: 0.0001, vol: 12_000_000, step: '0.01', tick: '0.01' },
   EWZUSDT: { mid: 30.43, funding: 0.0001, vol: 45_000_000, step: '0.1', tick: '0.01' },
-  EWYUSDT: { mid: 145.42, funding: 0.0001, vol: 225_000_000, step: '0.01', tick: '0.01' },
+  EWYUSDT: { mid: 120.80, indexPrice: 120.78, funding: 0, vol: 225_000_000, step: '0.01', tick: '0.01' },
   EWJUSDT: { mid: 88.13, funding: 0.0001, vol: 38_000_000, step: '0.01', tick: '0.01' },
   EWTUSDT: { mid: 84.07, funding: 0.0001, vol: 29_000_000, step: '0.01', tick: '0.01' },
   XLEUSDT: { mid: 62.3, funding: 0.0001, vol: 84_000_000, step: '0.01', tick: '0.01' },
@@ -48,11 +49,23 @@ const BN_PRICES: Record<string, { mid: number; funding: number; vol: number; ste
 const HL_XYZ_COINS = [
   { coin: 'xyz:URNM', mid: 36.72, funding: 0.000012, vol: 6_500_000, oi: 2_800_000, szDecimals: 2 },
   { coin: 'xyz:EWZ', mid: 30.4, funding: 0.00001, vol: 9_200_000, oi: 4_100_000, szDecimals: 2 },
-  { coin: 'xyz:EWY', mid: 145.38, funding: 0.000012, vol: 38_000_000, oi: 21_200_000, szDecimals: 2 },
+  { coin: 'xyz:EWY', mid: 120.76, funding: 0.000012, vol: 38_000_000, oi: 21_200_000, szDecimals: 2 },
   { coin: 'xyz:EWJ', mid: 88.08, funding: 0.00001, vol: 8_400_000, oi: 5_400_000, szDecimals: 2 },
   { coin: 'xyz:EWT', mid: 84.02, funding: 0.00001, vol: 4_200_000, oi: 2_100_000, szDecimals: 2 },
   { coin: 'xyz:XLE', mid: 62.26, funding: 0.000012, vol: 14_000_000, oi: 6_900_000, szDecimals: 2 },
 ];
+
+const SAMPLE_KORU_CSV = [
+  'Account,KORU',
+  'Fund Name,Direxion Daily South Korea Bull 3X Shares',
+  'Shares Outstanding:119148482',
+  '',
+  'TradeDate,AccountTicker,StockTicker,SecurityDescription,Shares,Price,MarketValue,Cusip,HoldingsPercent',
+  '12/16/2026,KORU,EWY,EWY SWAP ASSET LEG,4820000,120.80,582256000.00,,85.08',
+  '12/16/2026,KORU,EWY,EWY SWAP ASSET LEG,2410000,120.80,291128000.00,,42.54',
+  '12/16/2026,KORU,EWY,ISHARES MSCI SOUTH KOREA ETF,3122750,120.80,377228200.00,464286772,55.12',
+  '12/16/2026,KORU,CASH,US DOLLAR,307100000,1.00,307100000.00,,44.88',
+].join('\n');
 
 function makeDepth(mid: number) {
   const bids: [string, string][] = [];
@@ -102,7 +115,16 @@ const fakeFetch: typeof fetch = (async (input: string | URL | Request, init?: Re
   if (url.includes('/fapi/v1/premiumIndex')) {
     const sym = new URL(url).searchParams.get('symbol') ?? 'SOXSUSDT';
     const info = BN_PRICES[sym] ?? { mid: 10, funding: 0.0001 };
-    return json({ symbol: sym, markPrice: String(info.mid), lastFundingRate: String(info.funding), nextFundingTime: Date.now() + 3_600_000 });
+    return json({
+      symbol: sym,
+      markPrice: String(info.mid),
+      indexPrice: String(info.indexPrice ?? info.mid),
+      lastFundingRate: String(info.funding),
+      nextFundingTime: Date.now() + 3_600_000,
+    });
+  }
+  if (url.includes('direxion.com/holdings/KORU.csv')) {
+    return new Response(SAMPLE_KORU_CSV, { status: 200, headers: { 'content-type': 'text/csv; charset=utf-8' } });
   }
   if (url.includes('/fapi/v1/ticker/24hr')) {
     const sym = new URL(url).searchParams.get('symbol') ?? 'SOXSUSDT';
@@ -153,9 +175,10 @@ const exdivArb = openExDivArb({
 if (!exdivArb.engine) throw new Error(`除息套利本地预览初始化失败：${exdivArb.degradedReason ?? 'unknown'}`);
 const engine = exdivArb.engine;
 
-// 初始化切换到 shadow 模式并预拉一次离线替身行情，方便浏览器直接预览与下单验证
+// 初始化切换到 shadow 模式并预拉一次离线替身行情与 KORU.csv 快照，方便浏览器直接预览与下单验证
 const initCtrl = new AbortController();
 await engine.refreshQuotes(initCtrl.signal);
+await engine.refreshKoruHoldings(initCtrl.signal);
 engine.saveSettings({
   expectedRevision: 1,
   settings: { mode: 'shadow' },

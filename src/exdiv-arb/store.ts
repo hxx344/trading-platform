@@ -50,6 +50,8 @@ export interface ExDivStore {
   transaction<T>(fn: () => T): T;
   getSettings(): ExDivSettings;
   saveSettings(next: ExDivSettings): ExDivSettings;
+  getMeta(key: string): string | null;
+  setMeta(key: string, value: string): void;
   getAccountKey(venue: ExDivVenue): string | null;
   saveAccountKey(venue: ExDivVenue, key: string): void;
   listEvents(): ExDivEvent[];
@@ -82,46 +84,52 @@ export interface ExDivStore {
 
 function seedEvents(db: DatabaseSync, now: () => number): void {
   const has = db.prepare('SELECT 1 FROM meta WHERE key = ?');
-  const versions = ['seeded_v1', 'seeded_v2', 'seeded_v3'];
+  const versions = ['seeded_v1', 'seeded_v2', 'seeded_v3', 'seeded_v4'];
   if (versions.every(v => has.get(v))) return;
   db.exec('BEGIN IMMEDIATE');
   try {
     const fresh = !has.get('seeded_v1');
+    const upgradeV2 = !has.get('seeded_v2');
     const upgradeV3 = !has.get('seeded_v3');
+    const upgradeV4 = !has.get('seeded_v4');
     const seedTs = now();
     const seeds = buildSeedEvents(seedTs);
     const rows = db.prepare('SELECT json FROM events').all() as { json: string }[];
     const events = rows.map(row => JSON.parse(row.json) as ExDivEvent);
-    const protectedIds = new Set(db.prepare(`
-      SELECT event_id FROM positions WHERE status IN ('open', 'closing', 'attention')
-      UNION SELECT event_id FROM jobs WHERE status IN ('pending', 'running', 'attention')
-    `).all().map(row => row.event_id));
     const insert = db.prepare(`
       INSERT OR IGNORE INTO events (id, path, ex_date, cutoff_utc_ms, enabled, builtin, json, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `);
-    const update = db.prepare(`
-      UPDATE events SET path = ?, ex_date = ?, cutoff_utc_ms = ?, enabled = ?, json = ?, updated_at = ? WHERE id = ?
-    `);
-    const added = new Set(['seed-a-tsll-tsla-2026-12-29', 'seed-a-bito-btc-2026-12-23']);
+    const addedV3 = new Set(['seed-a-tsll-tsla-2026-12-29', 'seed-a-bito-btc-2026-12-23']);
+    const addedV4 = new Set(['seed-a-koru-ewy-2026-12-29']);
     for (const seed of seeds) {
-      if (!fresh && (!upgradeV3 || !added.has(seed.id))) continue;
+      const shouldInsert = fresh || (upgradeV3 && addedV3.has(seed.id)) || (upgradeV4 && addedV4.has(seed.id));
+      if (!shouldInsert) continue;
       if (events.some(e => e.path === seed.path && e.exDate === seed.exDate
         && e.leg1.symbol === seed.leg1.symbol && e.leg2.symbol === seed.leg2.symbol)) continue;
       insert.run(seed.id, seed.path, seed.exDate, seed.cutoffUtcMs, seed.enabled ? 1 : 0, 1, JSON.stringify(seed), seed.updatedAt);
     }
-    const bindRule = db.prepare("UPDATE auto_rules SET json = json_set(json, '$.entryTerms', ?) WHERE event_id = ? AND json_extract(json, '$.entryTerms') IS NULL");
-    for (const existing of events) {
-      // 先绑定旧条件，校准后条件变化的规则只保留退出能力，需重存方可新开。
-      if (upgradeV3) bindRule.run(autoEntryTerms(existing), existing.id);
-      if (protectedIds.has(existing.id)) continue;
-      const seed = existing.builtin && existing.updatedAt === existing.createdAt
-        ? seeds.find(s => s.id === existing.id) : undefined;
-      const wasDefault = existing.cutoffUtcMs === nyLocalToUtcMs(previousNyseTradingDay(existing.exDate), 20);
-      const cutoffUtcMs = upgradeV3 && wasDefault ? computeNyCutoffUtcMs(existing.exDate) : existing.cutoffUtcMs;
-      if (!seed && cutoffUtcMs === existing.cutoffUtcMs) continue;
-      const e = { ...(seed ?? existing), cutoffUtcMs, createdAt: existing.createdAt, updatedAt: existing.updatedAt };
-      update.run(e.path, e.exDate, e.cutoffUtcMs, e.enabled ? 1 : 0, JSON.stringify(e), e.updatedAt, e.id);
+    if (upgradeV2 || upgradeV3) {
+      const protectedIds = new Set(db.prepare(`
+        SELECT event_id FROM positions WHERE status IN ('open', 'closing', 'attention')
+        UNION SELECT event_id FROM jobs WHERE status IN ('pending', 'running', 'attention')
+      `).all().map(row => row.event_id));
+      const update = db.prepare(`
+        UPDATE events SET path = ?, ex_date = ?, cutoff_utc_ms = ?, enabled = ?, json = ?, updated_at = ? WHERE id = ?
+      `);
+      const bindRule = db.prepare("UPDATE auto_rules SET json = json_set(json, '$.entryTerms', ?) WHERE event_id = ? AND json_extract(json, '$.entryTerms') IS NULL");
+      for (const existing of events) {
+        // 先绑定旧条件，校准后条件变化的规则只保留退出能力，需重存方可新开。
+        if (upgradeV3) bindRule.run(autoEntryTerms(existing), existing.id);
+        if (protectedIds.has(existing.id)) continue;
+        const seed = existing.builtin && existing.updatedAt === existing.createdAt
+          ? seeds.find(s => s.id === existing.id) : undefined;
+        const wasDefault = existing.cutoffUtcMs === nyLocalToUtcMs(previousNyseTradingDay(existing.exDate), 20);
+        const cutoffUtcMs = upgradeV3 && wasDefault ? computeNyCutoffUtcMs(existing.exDate) : existing.cutoffUtcMs;
+        if (!seed && cutoffUtcMs === existing.cutoffUtcMs) continue;
+        const e = { ...(seed ?? existing), cutoffUtcMs, createdAt: existing.createdAt, updatedAt: existing.updatedAt };
+        update.run(e.path, e.exDate, e.cutoffUtcMs, e.enabled ? 1 : 0, JSON.stringify(e), e.updatedAt, e.id);
+      }
     }
     const mark = db.prepare('INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)');
     for (const v of versions) mark.run(v, String(seedTs));
@@ -300,6 +308,13 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
         next.updatedAt,
       );
       return next;
+    },
+    getMeta(key) {
+      const row = db.prepare('SELECT value FROM meta WHERE key = ?').get(key) as { value?: unknown } | undefined;
+      return typeof row?.value === 'string' ? row.value : null;
+    },
+    setMeta(key, value) {
+      db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(key, value);
     },
     getAccountKey(venue) {
       const row = db.prepare('SELECT value FROM meta WHERE key = ?').get(`active-account:${venue}`);

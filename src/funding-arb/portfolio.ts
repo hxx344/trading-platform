@@ -160,6 +160,7 @@ export function ledgerHoldings(views: readonly (HubPositions | null)[], now: num
       }
     }
   }
+  if (read.size !== Object.keys(scopes).length) return { holdings, issues: [...issues, '缺少交易所持仓响应，暂停配对。'] };
   if (incomplete) return { holdings, issues };
   for (const [base, legs] of groups) {
     const long = legs.find(l => l.position.side === 'long'), short = legs.find(l => l.position.side === 'short');

@@ -360,6 +360,26 @@ test('费率连接断开即撤下自动规则信号，原盘口、无来源时�
   } finally { await collector.stop(); }
 });
 
+test('批量发布前费率先被置空再断线，已发布费率必须立即失效', async () => {
+  let time = Date.now();
+  const venue = controlledBooks(() => time);
+  const collector = createPerpetualMonitor({ ...venue.options, observationIntervalMs: 120, log: quiet });
+  const read = () => collector.fundingQuote('binance', 'BZUSDT');
+  try {
+    collector.start();
+    await until(() => !!venue.active('book') && !!venue.active('ticker'));
+    const ticker = venue.active('ticker')!;
+    venue.active('book')!.tick({ bid: 74, ask: 75, sourceTime: time });
+    ticker.tick({ fundingRate: 0.001, sourceTime: time });
+    await until(() => read()?.fundingRate === 0.001);
+    ticker.tick({ fundingRate: null, sourceTime: ++time });
+    ticker.drop();
+    assert.equal(collector.snapshot().quotes[0]?.fundingRate, 0.001, '下一批还未发布');
+    assert.equal(collector.book('binance', 'BZUSDT')?.bid, 74);
+    assert.equal(read(), undefined);
+  } finally { await collector.stop(); }
+});
+
 test('行情服务丢失/恢复、单个盘口连接丢失、迟到或缺源时间行情均不能续鲜；历史读验证目录身份', async () => {
   let time = Date.now();
   const now = () => time, venue = controlledBooks(now), dir = makeTempDir('tp-market-feed-'), path = socketPath(dir);

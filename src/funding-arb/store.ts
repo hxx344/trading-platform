@@ -798,7 +798,7 @@ export function openFundingArbStore({
       const sB = inverted ? sLong : sShort;
       const { ats, annA, annB } = intersectTwoSeries(sA, sB, cutoff, refBucketAt);
       canonicalStats = ats.length > 0
-        ? computePairStabilityFromArrays(ats, annA, annB, ats.length, window, null)
+        ? computePairStabilityFromArrays(ats, annA, annB, ats.length, window, null, { refBucketAt })
         : null;
       winCache.pairs.set(cacheKey, canonicalStats);
     }
@@ -950,7 +950,7 @@ export function openFundingArbStore({
           diffAnn: round6(annB[i]! - annA[i]!),
         };
       }
-      const stability = computePairStabilityFromArrays(ats, annA, annB, ats.length, window, null);
+      const stability = computePairStabilityFromArrays(ats, annA, annB, ats.length, window, null, { refBucketAt });
       return { points, stability };
     },
 

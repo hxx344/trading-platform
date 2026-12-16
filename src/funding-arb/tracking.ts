@@ -11,7 +11,7 @@ export type TrackingRecords = (leg: FundingArbVenueLeg, ts: number) => Perpetual
 export type TrackingDepth = (
   long: FundingArbVenueLeg, short: FundingArbVenueLeg,
   usd: 1000 | 10000, side: 'open' | 'close', quantity: number,
-) => Promise<{ longPrice: number; shortPrice: number; at: number } | null>;
+) => Promise<{ longPrice: number; shortPrice: number; at: number } | 'unfilled' | null>;
 
 export type TrackingGroup = 'net' | 'gap' | 'watch';
 export interface FundingArbTrackingStats {
@@ -96,8 +96,10 @@ function book(at: number, longBid: number | null, longAsk: number | null, shortB
   return { at, sourceAt, longBid, longAsk, shortBid, shortAsk, longFee, shortFee, reference };
 }
 
-function fresh(at: number, source: number | null) {
-  return source !== null && source > 0 && at - source <= 60_000 && source <= at + 5_000;
+function freshPair(at: number, a: number | null, b: number | null) {
+  if (a === null || b === null || Math.abs(a - b) > 5_000) return false;
+  const oldest = Math.min(a, b);
+  return oldest > 0 && at - oldest <= 60_000 && Math.max(a, b) <= at + 5_000;
 }
 
 // 跨计价币基差可作观察，但没有汇兑证据不能直接形成美元收益。
@@ -109,7 +111,7 @@ function comparable(long: FundingArbVenueLeg, short: FundingArbVenueLeg) {
 export function currentBook(long: FundingArbVenueLeg, short: FundingArbVenueLeg, ts: number) {
   if (long.scaled || short.scaled || long.assetKey !== short.assetKey || long.venue === short.venue
     || long.marketStatus !== 'open' || short.marketStatus !== 'open'
-    || !fresh(ts, long.bidAskAt) || !fresh(ts, short.bidAskAt)) return null;
+    || !freshPair(ts, long.bidAskAt, short.bidAskAt)) return null;
   const valued = comparable(long, short);
   return book(ts, long.bid, long.ask, short.bid, short.ask, valued ? long.takerFeeBps : null,
     valued ? short.takerFeeBps : null, Math.min(long.bidAskAt!, short.bidAskAt!));
@@ -214,7 +216,7 @@ export function samples(db: DatabaseSync, long: FundingArbVenueLeg, short: Fundi
   `).all(long.assetKey, long.venue, short.venue, fundingArbBucketFloor(from), fundingArbBucketFloor(to),
     legIdentity(long), legIdentity(short), to, to) as unknown as SampleRow[];
   for (const r of rows) {
-    const valid = r.same && !long.scaled && !short.scaled && fresh(r.observed, r.lt) && fresh(r.observed, r.st);
+    const valid = r.same && !long.scaled && !short.scaled && freshPair(r.observed, r.lt, r.st);
     list.push({
       at: r.bucket, observed: r.observed, diff: r.diff,
       book: valid ? book(r.observed, r.lb, r.la, r.sb, r.sa,

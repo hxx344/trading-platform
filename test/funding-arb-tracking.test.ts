@@ -160,9 +160,13 @@ test('迟到结算仅用到期盘口和持有期内事件，漏结算、换约�
   t.after(() => store.close());
   const m = market(ts);
   sample(store, m);
-  await store.track(m.snapshot, m.rows, history, async () => null);
+  await store.track(m.snapshot, m.rows, history, async (_a, _b, usd) => usd === 1000 ? null : 'unfilled');
   const stats = (h: number) => store.trackingReport().stats.find(r => r.method === 'book' && r.group === 'gap' && r.hours === h);
-  assert.equal(store.trackingReport().stats.find(r => r.method === 'depth')?.unfilled, 1);
+  const depth = store.trackingReport().stats.filter(r => r.method === 'depth' && r.group === 'gap' && r.hours === 24);
+  assert.equal(depth.find(r => r.amountUsd === 1000)?.missing, 1);
+  assert.equal(depth.find(r => r.amountUsd === 1000)?.unfilled, 0);
+  assert.equal(depth.find(r => r.amountUsd === 10_000)?.unfilled, 1);
+  assert.equal(depth.find(r => r.amountUsd === 10_000)?.missing, 0);
   const noData: TrackingRecords = () => undefined;
   await store.track(market(ts = BASE + 24 * HOUR, 99).snapshot, () => [], noData);
   assert.equal(stats(24)?.pending, 1);
@@ -180,6 +184,60 @@ test('迟到结算仅用到期盘口和持有期内事件，漏结算、换约�
   await store.track(changed.snapshot, () => [], history);
   assert.equal(stats(72)?.missing, 1);
   assert.equal(stats(168)?.missing, 1);
+});
+
+test('复盘两腿时间相差 5 秒可计价，超过 5 秒的入场、退出和中途估值均缺数', async t => {
+  let ts = BASE;
+  const store = openFundingArbStore({ now: () => ts });
+  t.after(() => store.close());
+  const initial = market(ts);
+  initial.long.bidAskAt = ts - 5_000;
+  sample(store, initial);
+  await store.track(initial.snapshot, initial.rows, history);
+  for (let i = 1; i <= 96; i++) {
+    const m = market(ts = BASE + i * FUNDING_ARB_STEP_MS);
+    if (i === 40) m.short.bidAskAt = ts - 5_001;
+    sample(store, m);
+  }
+  const close = market(ts);
+  await store.track(close.snapshot, () => [], history);
+  const stats = (hours: number) => store.trackingReport().stats.find(r =>
+    r.method === 'book' && r.group === 'gap' && r.hours === hours)!;
+  assert.equal(stats(24).completed, 1);
+  assert.equal(stats(24).drawdownSamples, 0);
+  const points = store.trackingDetail(close.long, close.short, 24, ts, history).points;
+  assert.equal(points[0]?.openSpreadBps, 0);
+  assert.equal(points[40]?.openSpreadBps, null);
+  assert.equal(points[40]?.netUsd, null);
+  const stale = market(ts = BASE + 72 * HOUR);
+  stale.long.bidAskAt = ts - 5_001;
+  await store.track(stale.snapshot, stale.rows, history);
+  assert.equal(stats(72).missing, 2, '同一轮到期和新入围都不能计价');
+  assert.equal(stats(72).pending, 0);
+});
+
+test('退出后补齐截止为 20 小时，最晚重试在截止时刻，超过截止不再读取', async t => {
+  let ts = BASE;
+  const store = openFundingArbStore({ now: () => ts });
+  t.after(() => store.close());
+  const initial = market(ts);
+  await store.track(initial.snapshot, initial.rows, history);
+  const stats = (hours: number) => store.trackingReport().stats.find(r =>
+    r.method === 'book' && r.group === 'gap' && r.hours === hours)!;
+  const retry = (at: number, read: TrackingRecords) => store.track(market(ts = at).snapshot, () => [], read);
+  await retry(BASE + 24 * HOUR, () => undefined);
+  await retry(BASE + 44 * HOUR - 60_000, () => undefined);
+  await retry(BASE + 44 * HOUR, history);
+  assert.equal(stats(24).completed, 1);
+  await retry(BASE + 72 * HOUR, () => undefined);
+  let lateReads = 0;
+  await retry(BASE + 92 * HOUR + 1, (leg, at) => {
+    lateReads++;
+    return history(leg, at);
+  });
+  assert.equal(lateReads, 0);
+  assert.equal(stats(72).missing, 1);
+  assert.equal(stats(72).completed, 0);
 });
 
 test('按入场和退出时不同费率扣四笔费用，不将跨计价或错时双档列为可比收益', async t => {

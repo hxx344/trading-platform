@@ -25,11 +25,17 @@ export function fundingDraftFor(row: FundingArbOpportunityRow, cap = row.economi
   const href = fundingArbNativeHref(row);
   const pair = nativePair(row.symbol + 'USDT', row.longVenue, row.shortVenue);
   const e = row.economics;
+  // Match the execution service's age and settlement boundary. A recent sample from the
+  // preceding funding period cannot be used to initialize the next period's trigger.
+  const currentRate = (at: number, next: number | null, hours: number | null) =>
+    Number.isFinite(at) && at > 0 && at <= now + 1000 && now - at <= 120_000
+    && hours !== null && hours >= 1 && hours <= 24 && next !== null && next > now && at >= next - hours * 3_600_000;
   if (!pair || !href || !FUNDING_RULE_VENUES.includes(pair.longVenue) || !FUNDING_RULE_VENUES.includes(pair.shortVenue)
     || row.category !== 'crypto' || row.longQuoteCurrency !== 'USDT' || row.shortQuoteCurrency !== 'USDT'
     || row.longMarketStatus !== 'open' || row.shortMarketStatus !== 'open'
     || ![row.longBidAskAt, row.shortBidAskAt].every(at => at != null && at <= now + 1000 && now - at <= 30_000)
-    || ![row.longNextFundingAt, row.shortNextFundingAt].every(at => at != null && at > now)
+    || !currentRate(row.longFundingAt, row.longNextFundingAt, row.longIntervalHours)
+    || !currentRate(row.shortFundingAt, row.shortNextFundingAt, row.shortIntervalHours)
     || !row.longBid || !row.longAsk || !row.shortBid || !row.shortAsk
     || ![row.longBid, row.longAsk, row.shortBid, row.shortAsk].every(n => Number.isFinite(n) && n < 1e21)
     || row.longBid > row.longAsk || row.shortBid > row.shortAsk || row.longBid <= 0 || row.shortBid <= 0

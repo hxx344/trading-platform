@@ -1,7 +1,7 @@
 import { anySignal } from '../any-signal.mjs';
 import { untilAborted } from '../until-aborted.ts';
 import { depthEstimateExpired, type PerpetualDepthEstimate } from '../vendor/perpetual-execution.ts';
-import type { PerpetualExitEstimate } from '../vendor/perpetual-exit.ts';
+import { exitEstimateExpired, type PerpetualExitEstimate } from '../vendor/perpetual-exit.ts';
 import { legIdentity, type TrackingDepth } from './tracking.ts';
 import type { FundingArbVenueLeg as Leg } from './types.ts';
 
@@ -68,13 +68,23 @@ export function createArbDepth(source: () => DepthReader | null | undefined, now
         entryLongPrice: sell.bid, entryShortPrice: buy.ask, entryFeePaid: 0, settledFunding: 0, capital: null,
       }), anySignal([stop], 5000));
       const { long, short } = result;
-      if (!eligible(reader, a, b) || !result.bookComplete || !long?.vwap || !short?.vwap
-        || long.symbol !== sell.contractSymbol || long.exchange !== sell.venue || short.symbol !== buy.contractSymbol || short.exchange !== buy.venue
-        || [long, short].some(leg => !leg.complete || Math.abs(leg.filledQuantity / quantity - 1) > 1e-8)) return null;
-      const at = Math.min(long.sourceTime, short.sourceTime, long.receivedAt, short.receivedAt);
+      if (stop.aborted || !eligible(reader, a, b) || !long?.vwap || !short?.vwap || exitEstimateExpired(result, now())
+        || result.position.quantity !== quantity || long.action !== 'sell' || short.action !== 'buy'
+        || long.symbol !== sell.contractSymbol || long.exchange !== sell.venue
+        || short.symbol !== buy.contractSymbol || short.exchange !== buy.venue) return null;
       const times = [long.sourceTime, short.sourceTime, long.receivedAt, short.receivedAt];
-      if (!times.every(Number.isFinite) || Math.max(...times) - at > 5_000 || now() - at > 10_000
-        || Math.max(...times) > now() + 5_000 || ![long.vwap, short.vwap].every(p => Number.isFinite(p) && p > 0)) return null;
+      const at = Math.min(...times);
+      if (Math.max(...times) - at > 5_000) return null;
+      // 仅完整可信的两侧盘口可以证明容量不足。单腿缺失、数量与容量矛盾均按缺数处理。
+      for (const leg of [long, short]) {
+        const expected = Math.min(quantity, leg.capacityQuantity);
+        if (leg.quoteCurrency !== 'USDT' || !leg.vwap || !Number.isFinite(leg.vwap) || leg.vwap <= 0
+          || !Number.isFinite(leg.capacityQuantity) || !(expected > 0) || !Number.isFinite(leg.filledQuantity)
+          || Math.abs(leg.filledQuantity / expected - 1) > 1e-8
+          || leg.complete !== (quantity - expected <= quantity * 1e-8)) return null;
+      }
+      if (result.bookComplete !== (long.complete && short.complete)) return null;
+      if (!result.bookComplete) return 'unfilled';
       return side === 'open' ? { longPrice: short.vwap, shortPrice: long.vwap, at }
         : { longPrice: long.vwap, shortPrice: short.vwap, at };
     } catch { return null; }

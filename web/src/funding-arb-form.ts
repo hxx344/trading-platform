@@ -52,7 +52,7 @@ export const FUNDING_ARB_DETAIL_POLL_MS = 8_000;
 export const FUNDING_ARB_ALERTS_POLL_MS = 30_000;
 export const FUNDING_ARB_READ_TIMEOUT_MS = 15_000;
 
-export const FUNDING_ARB_GAP_BREAK_MS = FUNDING_ARB_STEP_MS * 2; // > 30 分钟断线
+export const FUNDING_ARB_GAP_BREAK_MS = FUNDING_ARB_STEP_MS; // 缺一个桶即断线
 
 export function fundingArbDetailHash(assetKey: string): string {
   const parsed = parseAssetKey(assetKey);
@@ -414,7 +414,7 @@ export function alertConfigDraftDirty(draft: AlertConfigDraft, saved: FundingArb
   return JSON.stringify(draft) !== JSON.stringify(baseline);
 }
 
-// ============ 历史三线 SVG 曲线投影（>30m 缺口自动断线） ============
+// ============ 历史三线 SVG 曲线投影（>15m 缺口自动断线） ============
 
 export interface FundingArbPlotRow {
   time: number;

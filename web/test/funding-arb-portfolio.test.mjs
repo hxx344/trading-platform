@@ -27,10 +27,35 @@ function ledger(venue, offset = 0) {
     scopes: [{ id: okx ? 'SWAP' : 'um', fetchedAt: stamp(now), status: 'live', positions: [position] }] }] }] };
 }
 const asset = view => view.exchanges[0].accounts[0].scopes[0].positions[0];
+const unconfigured = { generatedAt: stamp(now), exchanges: [{ id: 'bybit', accounts: [] }] };
+const three = (a, b, when = now) => ledgerHoldings([a, unconfigured, b], when);
+
+test('三所都已响应且所有已配置账户状态完整才能证明双腿唯一', () => {
+  const a = ledger('binance'), b = ledger('okx');
+  assert.equal(ledgerHoldings([a, b], now).holdings.length, 0);
+  assert.equal(ledgerHoldings([a, null, b], now).holdings.length, 0);
+  const peer = { ...unconfigured, exchanges: [{ id: 'bybit', accounts: [{ configured: true, scopes: [] }] }] };
+  const account = peer.exchanges[0].accounts[0];
+  assert.equal(ledgerHoldings([a, peer, b], now).holdings.length, 0);
+  account.configured = false;
+  assert.equal(ledgerHoldings([a, peer, b], now).holdings.length, 1);
+  account.configured = true;
+  const ok = { id: 'linear-usdt', status: 'live', fetchedAt: stamp(now), positions: [] };
+  account.scopes = [ok];
+  assert.equal(ledgerHoldings([a, peer, b], now).holdings.length, 1);
+  for (const patch of [{ status: 'stale' }, { status: 'error' }, { status: 'loading' }, { fetchedAt: stamp(now - 91_000) }, { id: 'option' }]) {
+    account.scopes = [{ ...ok, ...patch }];
+    assert.equal(ledgerHoldings([a, peer, b], now).holdings.length, 0);
+  }
+  account.scopes = [{ ...ok, positions: [{ ...asset(a), contractSize: null }] }];
+  assert.equal(ledgerHoldings([a, peer, b], now).holdings.length, 0);
+  a.exchanges[0].accounts.push({ configured: true, scopes: [{ ...ok, id: 'um', status: 'error' }] });
+  assert.equal(three(a, b).holdings.length, 0);
+});
 
 test('实收按成交周期对齐 OKX 张数和 Binance 基础币，排除时间、数量、账户和计价歧义', () => {
   const a = ledger('binance'), b = ledger('okx', 1000);
-  const report = ledgerHoldings([a, b], now);
+  const report = three(a, b);
   assert.equal(report.holdings.length, 1);
   const h = report.holdings[0];
   assert.equal(h.quantity, '1');
@@ -38,16 +63,18 @@ test('实收按成交周期对齐 OKX 张数和 Binance 基础币，排除时间
   assert.equal(h.cash.fees, -0.1);
   closeTo(h.liquidationDistance, 10);
   asset(a).liquidationPrice = null;
-  assert.equal(ledgerHoldings([a, b], now).holdings[0].liquidationDistance, 10);
-  assert.equal(ledgerHoldings([a, ledger('okx', 61_000)], now).holdings[0].cash, null);
-  assert.equal(ledgerHoldings([a, b, ledger('okx')], now).holdings.length, 0);
+  assert.equal(three(a, b).holdings[0].liquidationDistance, 10);
+  assert.equal(three(a, ledger('okx', 61_000)).holdings[0].cash, null);
+  const multiple = ledger('okx');
+  multiple.exchanges[0].accounts.push({ ...b.exchanges[0].accounts[0], id: 'okx-account-2' });
+  assert.equal(three(a, multiple).holdings.length, 0);
   for (const patch of [{ quantity: '100.00000000000000001' }, { quantityUnit: '张（USD/张）' },
     { contractSize: null }, { pnlCurrency: 'USDC' }, { instrumentId: 'BTC-USDT-240301' }]) {
     const changed = ledger('okx');
     Object.assign(asset(changed), patch);
-    assert.equal(ledgerHoldings([a, changed], now).holdings.length, 0);
+    assert.equal(three(a, changed).holdings.length, 0);
   }
-  assert.equal(ledgerHoldings([a, b], now + 90_001).holdings.length, 0);
+  assert.equal(three(a, b, now + 90_001).holdings.length, 0);
 });
 
 test('本轮摘要缺项、过期、缓存为旧仓或证据被截断时保留浮盈亏，不伪造净额', () => {
@@ -58,7 +85,7 @@ test('本轮摘要缺项、过期、缓存为旧仓或证据被截断时保留�
     p => { p.cycle.evidence.rows[1].time = p.cycle.since; }]) {
     const b = ledger('okx');
     change(asset(b));
-    const h = ledgerHoldings([ledger('binance'), b], now).holdings[0];
+    const h = three(ledger('binance'), b).holdings[0];
     assert.equal(h.cash, null);
     assert.equal(h.floating, 1);
     assert.equal(compareHolding(h, market(), now, 0).exitNet, null);
@@ -75,7 +102,7 @@ function market() {
   ] };
 }
 test('平仓按实际多卖空买与手续费计价，续持按真实结算次数，换腿仅扣新增往返交易', () => {
-  const h = ledgerHoldings([ledger('binance'), ledger('okx')], now).holdings[0];
+  const h = three(ledger('binance'), ledger('okx')).holdings[0];
   const view = market(), result = compareHolding(h, view, now, 0);
   closeTo(result.exitCost, 0.3);
   closeTo(result.exitNet, 1.4);
@@ -87,8 +114,30 @@ test('平仓按实际多卖空买与手续费计价，续持按真实结算次�
   assert.equal(compareHolding(h, view, now, 0).replacement, null);
   view.legs[0].nextFundingAt = now;
   assert.equal(compareHolding(h, view, now, 0).holdExtra, null);
+  assert.equal(compareHolding(h, view, now, 0).exitNet, null);
   view.legs[1].bidAskAt = now - 5001;
   assert.equal(compareHolding(h, view, now, 0).exitNet, null);
+});
+
+test('07:59 的实收可展示历史，08:01 时缺 08:00 结算不能算立即平仓净额', () => {
+  const h = three(ledger('binance'), ledger('okx')).holdings[0];
+  const last = Date.UTC(2026, 11, 17, 8), when = last + 60_000;
+  h.cash.at = last - 60_000;
+  const detail = market();
+  detail.capturedAt = when;
+  for (const leg of detail.legs) Object.assign(leg, {
+    bidAskAt: when, fundingAt: when, nextFundingAt: last + leg.intervalHours * 3_600_000,
+  });
+  const before = compareHolding(h, detail, when, 0);
+  assert.equal(before.exitNet, null);
+  assert.match(before.warning, /实收尚未覆盖最近结算/);
+  closeTo(before.holdExtra, 2.7);
+  assert.equal(h.cash.funding, 0.8);
+  h.cash.at = last;
+  closeTo(compareHolding(h, detail, when, 0).exitNet, 1.4);
+  detail.legs[1].fundingAt = last - 1;
+  assert.equal(compareHolding(h, detail, when, 0).exitNet, null);
+  assert.equal(compareHolding(h, detail, when, 0).holdExtra, null);
 });
 
 const params = { notional: 1000, holdingHours: 72, bufferPct: 20, leverage: 2, slippageBps: 2 };
@@ -96,6 +145,7 @@ const row = (symbol, longVenue, shortVenue, netUsd) => ({
   assetKey: 'crypto:' + symbol, symbol, category: 'crypto', longVenue, shortVenue,
   longSymbol: symbol + 'USDT', shortSymbol: symbol + 'USDT', longQuoteCurrency: 'USDT', shortQuoteCurrency: 'USDT',
   longBidAskAt: now, shortBidAskAt: now, longBid: 99.99, longAsk: 100, shortBid: 100.1, shortAsk: 100.11,
+  longFundingAt: now, shortFundingAt: now, longIntervalHours: 8, shortIntervalHours: 4,
   longMarketStatus: 'open', shortMarketStatus: 'open', longNextFundingAt: now + 3600_000, shortNextFundingAt: now + 3600_000,
   book: { openSpreadBps: 10 }, cost: { execMode: 'taker' }, netAnn: 0.5,
   economics: { ...params, status: 'verified', depthStatus: 'verified', feasible: true, depthAt: now, netUsd },
@@ -154,9 +204,13 @@ test('自动草稿限精确双腿、固定数量和一轮，缺失资金费参�
   assert.throws(() => checkNativePreview(ticket, altered));
   for (const patch of [{ longScaled: true }, { shortVenue: 'kraken' }, { shortMarketStatus: 'closed' },
     { economics: { ...r.economics, depthAt: now - 10_001 } },
+    { longFundingAt: now - 120_001 }, { shortFundingAt: now + 1001 }, { longIntervalHours: null },
+    { shortFundingAt: now - 60_001, shortNextFundingAt: now + 4 * 3_600_000 - 60_000 },
+    { longFundingAt: now - 1, longNextFundingAt: now + 8 * 3_600_000 },
     { longBidAskAt: now - 31_000 }, { longSymbol: 'ETHUSDT' }, { longQuoteCurrency: 'USDC' }]) {
     assert.equal(fundingDraftFor({ ...r, ...patch }, 1000, now), null);
   }
+  assert.ok(fundingDraftFor({ ...r, shortFundingAt: now - 120_000, longNextFundingAt: now + 8 * 3_600_000 }, 1000, now));
   stageFundingDraft(draft);
   assert.equal(peekFundingDraft({ ...draft.form, symbol: 'ETHUSDT' }), null);
   assert.equal(peekFundingDraft(draft.form), draft);

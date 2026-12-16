@@ -296,13 +296,13 @@ test('告警配置表单草稿校验与脏态检测', () => {
   assert.equal(floatCooldown.ok, false);
 });
 
-test('历史三线曲线投影在 >30m 缺口处插入 null 断点，并保留 0% 基准范围', () => {
+test('历史三线曲线投影在 >15m 缺口处插入 null 断点，并保留 0% 基准范围', () => {
   const t0 = Date.UTC(2026, 11, 15, 0, 0, 0);
   const points = [
     { at: t0, longAnn: 0.1, shortAnn: 0.8, diffAnn: 0.7 },
     { at: t0 + FUNDING_ARB_STEP_MS, longAnn: 0.12, shortAnn: 0.82, diffAnn: 0.7 },
-    // 缺口 45 分钟（> 30m）-> 应插入断线点
-    { at: t0 + FUNDING_ARB_STEP_MS * 4, longAnn: 0.11, shortAnn: 0.78, diffAnn: 0.67 },
+    // 两点间隔 30 分钟-> 应插入断线点
+    { at: t0 + FUNDING_ARB_STEP_MS * 3, longAnn: 0.11, shortAnn: 0.78, diffAnn: 0.67 },
   ];
   const plot = buildFundingArbPlotData(points, 24);
   assert.ok(plot);

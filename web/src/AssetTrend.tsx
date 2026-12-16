@@ -87,6 +87,13 @@ function plotCursor(hover: HoverStore, rows: readonly { time: number }[], daily 
   };
 }
 
+function usePlotCursor(hover: HoverStore, rows: readonly { time: number }[], daily = false) {
+  // SvgPlot clears its selection on a new store. The cursor only uses dates, so a
+  // refreshed valuation for the same snapshots must not replace either store.
+  const dates = rows.map(row => row.time).join(',');
+  return useMemo(() => plotCursor(hover, rows, daily), [hover, dates, daily]);
+}
+
 type BarWindow = NonNullable<ReturnType<typeof dailyBarWindow>>;
 type TrendData = { trend: readonly TrendPoint[]; bars: readonly DailyBar[]; hover: HoverStore };
 function useReading({ trend, bars, hover }: TrendData) {
@@ -213,7 +220,7 @@ const DailyBars = memo(function DailyBars({ period, hover, axis, right }: {
   period: BarWindow; hover: HoverStore; axis: ReturnType<typeof trendAxis>; right: number;
 }) {
   const { first, last, rows, missing } = period;
-  const cursor = useMemo(() => plotCursor(hover, rows, true), [hover, rows]);
+  const cursor = usePlotCursor(hover, rows, true);
   const pattern = useId().replace(/:/g, '');
   return <>
     <div className="chart daily-bars">
@@ -246,7 +253,7 @@ function TrendPlots({ trend }: { trend: TrendPoint[] }) {
   }, [hover]);
   const bars = useMemo(() => dailyProfitBars(trend), [trend]);
   const period = useMemo(() => dailyBarWindow(bars), [bars]);
-  const cursor = useMemo(() => plotCursor(hover, trend), [hover, trend]);
+  const cursor = usePlotCursor(hover, trend);
   const barAxis = useMemo(() => {
     const min = Math.min(0, period?.low.bar ?? 0), max = Math.max(0, period?.high.bar ?? 0);
     const pad = (max - min) * .16;

@@ -28,6 +28,19 @@ test('monotone segments stay between their own samples and flatten at turns', ()
   assert.equal(segments[2][1], 101);
 });
 
+test('paired curves coincide up to the first withdrawal and stay parallel between withdrawals', () => {
+  const rows = [[100, 0], [200, 0], [190, 110], [210, 110], [195, 120]]
+    .map(([held, withdrawn], time) => ({ time, held, withdrawn, total: held + withdrawn }));
+  const curve = { monotoneBy: 'withdrawn' };
+  const total = linePath(rows, 'total', identity, identity, false, curve);
+  const held = linePath(rows, 'held', identity, identity, false, curve);
+  assert.equal(total.split('C')[1], held.split('C')[1]);
+  const offsets = path => path.split('C')[3].split(' ').map(p => Number(p.split(',')[1]));
+  const values = offsets(held);
+  assert.deepEqual(offsets(total).map((n, i) => n - values[i]), [110, 110, 110]);
+  assert.ok(bandPath(rows, 'total', 0, identity, identity, false, curve).startsWith(total + 'L'));
+});
+
 test('monotone lines and fills break at gaps, preserving isolated values and duplicate times', () => {
   const rows = [null, 2, NaN, 3, 4, Infinity, 7].map((value, time) => ({ time, value }));
   rows[4].time = rows[3].time;

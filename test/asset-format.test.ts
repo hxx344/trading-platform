@@ -2,7 +2,7 @@
 // the trend headline, the monthly hint, the order of the daily change lines and the wallet detail lines.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { amountTick, badge, dailyItems, detailLine, detailNote, detailSubtitle, detailTitle, fxView, dailyProfitBars, money, monthlyHint, periodDetail, periodSource, priceText, quantityText, statusTone, trendPlotPoints, trendSummary, zhMoney } from '../web/src/asset-format.ts';
+import { amountTick, badge, dailyItems, detailLine, detailNote, detailSubtitle, detailTitle, fxView, dailyProfitBars, money, monthlyHint, periodDetail, periodSource, priceText, quantityText, statusTone, trendPlotPoints, trendSummary, trendTickFormat, zhMoney } from '../web/src/asset-format.ts';
 import type { Asset, Period } from '../src/asset/types.ts';
 import type { DailyChange } from '../src/asset/daily-changes.ts';
 import type { MonthlyPerformance } from '../src/asset/performance-metrics.ts';
@@ -24,6 +24,13 @@ test('金额交替显示不同精度、负数、缺值与千位缩写时保持�
   assert.deepEqual([money(1234.56789), money(0.000001, 6), money(1200, 0), money(7.1, 4), money(-1234.5)],
     ['1,234.57', '0.000001', '1,200', '7.1000', '-1,234.50']);
   assert.deepEqual([zhMoney(null), zhMoney(-1256), amountTick(-1234), amountTick(99)], ['—', '-1,256.00', '-1.2k', '99']);
+});
+
+test('资产走势纵轴保留窄区间的相邻刻度，整百刻度仍可缩写', () => {
+  const narrow = [10000, 10050, 10100, 10150, 10200];
+  assert.deepEqual(narrow.map(trendTickFormat(narrow)), ['10000', '10050', '10100', '10150', '10200']);
+  const wide = [-2000, 0, 2000];
+  assert.deepEqual(wide.map(trendTickFormat(wide)), ['-2k', '0', '2k']);
 });
 
 test('资产页文案：同步值超过 5 分钟、行情超过 15 分钟显示过期，手动估值与读取失败不改标签', () => {

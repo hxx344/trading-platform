@@ -16,7 +16,7 @@ import { businessDay, type CashFlowInput, type CashFlowRecord } from '../../src/
 import { newRequestId } from './request-ids.ts';
 import type { Writer } from './AssetPage.tsx';
 import type { AssetCashFlowsView, AssetDailyChangesView, AssetHistoryView, TrendPoint } from '../../src/asset/views.ts';
-import { type DailyBar, CASH_FLOW_PAGE, amountTick, auditLine, dailyItems, dayTick, dailyProfitBars, evidenceStatus, monthlyHint, signed, trendPlotPoints, trendStepDays, trendSummary, zhMoney } from './asset-format.ts';
+import { type DailyBar, CASH_FLOW_PAGE, trendTickFormat, auditLine, dailyItems, dayTick, dailyProfitBars, evidenceStatus, monthlyHint, signed, trendPlotPoints, trendStepDays, trendSummary, zhMoney } from './asset-format.ts';
 import { StatePanel } from './StateViews.tsx';
 
 export const DAILY_CHANGES_PATH = '/api/asset/daily-changes';
@@ -27,8 +27,7 @@ const READ_TIMEOUT_MS = 10_000;
 
 const DAY_MS = 86_400_000;
 const NO_LAYERS: PlotLayer[] = [];
-const BAR_MARGIN = { top: 10, right: 56, bottom: 32 };
-const LINE_MARGIN = { ...BAR_MARGIN, top: 14, bottom: 8 };
+const curve = { monotoneBy: 'withdrawn' };
 const noTip = () => null;
 const RANGES = [7, 30, 90, 'all'] as const;
 export type AssetRange = typeof RANGES[number];
@@ -127,11 +126,15 @@ function TrendDates({ data, x, bottom }: { data: TrendData; x: PlotScales['x']; 
   </g>;
 }
 
-const DailyBars = memo(function DailyBars(data: TrendData) {
-  const { trend, bars, hover } = data;
+function trendAxis(axis: ReturnType<typeof niceAxis>) {
+  const label = trendTickFormat(axis.ticks);
+  const right = Math.max(56, ...axis.ticks.map(tick => 18 + label(tick).length * 7));
+  return { ...axis, label, right };
+}
+
+const DailyBars = memo(function DailyBars(data: TrendData & { axis: ReturnType<typeof trendAxis>; right: number }) {
+  const { trend, bars, hover, axis, right } = data;
   const start = trend[0].time, end = trend.at(-1)!.time;
-  const drawn = bars.flatMap(bar => bar.bar === null ? [] : [bar.bar]);
-  const axis = niceAxis(Math.min(0, ...drawn), Math.max(0, ...drawn), 3);
   const first = bars.find(bar => bar.bar !== null);
   const overlay = ({ x, y }: PlotScales) => {
     if (!first) return null;
@@ -151,8 +154,8 @@ const DailyBars = memo(function DailyBars(data: TrendData) {
   return <>
     <DailyCaption {...data} />
     {first ? <div className="chart daily-bars">
-      <SvgPlot rows={bars} hoverRows={trend} xDomain={[start, end]} yDomain={axis.domain} yTicks={axis.ticks} yTick={amountTick} xTick={null} layers={NO_LAYERS}
-        margin={BAR_MARGIN} height={120} hover={hover} overlay={overlay} label="每日变化柱形图，绿色表示增加，红色表示减少。仅比较相邻两天且估值完整的快照。"
+      <SvgPlot rows={bars} hoverRows={trend} xDomain={[start, end]} yDomain={axis.domain} yTicks={axis.ticks} yTick={axis.label} xTick={null} layers={NO_LAYERS}
+        margin={{ top: 10, right, bottom: 32 }} height={120} hover={hover} overlay={overlay} label="每日变化柱形图，绿色表示增加，红色表示减少。仅比较相邻两天且估值完整的快照。"
         tooltip={noTip} />
     </div> : <p className="help daily-bars-empty">没有相邻两天且估值完整的快照，暂无每日变化。</p>}
   </>;
@@ -170,19 +173,24 @@ function TrendPlots({ trend }: { trend: TrendPoint[] }) {
     return () => document.removeEventListener('pointerdown', outside, true);
   }, [hover]);
   const bars = useMemo(() => dailyProfitBars(trend), [trend]);
+  const barAxis = useMemo(() => {
+    const drawn = bars.flatMap(bar => bar.bar === null ? [] : [bar.bar]);
+    return trendAxis(niceAxis(Math.min(0, ...drawn), Math.max(0, ...drawn), 3));
+  }, [bars]);
   const hasBars = bars.some(bar => bar.bar !== null);
   const plotted = useMemo(() => trendPlotPoints(trend), [trend]);
   const axis = useMemo(() => {
     // Include unsampled points so the inspection markers always fit the vertical scale.
     const values = trend.flatMap(point => [point.adjusted, point.held]);
     const min = Math.min(...values), max = Math.max(...values), span = max - min;
-    return fixedAxis(min - span * .1, max + span * .07, 7);
+    return trendAxis(fixedAxis(min - span * .1, max + span * .07, 7));
   }, [trend]);
+  const right = Math.max(axis.right, barAxis.right);
   const fillId = useId().replace(/:/g, '');
   const layers = useMemo<PlotLayer[]>(() => [
-    { kind: 'area', curve: 'monotone', key: 'adjusted', lower: axis.domain[0], fill: `url(#${fillId})` },
-    { kind: 'line', curve: 'monotone', key: 'adjusted', color: 'var(--trend-total)', width: 2.7, active: true },
-    { kind: 'line', curve: 'monotone', key: 'held', color: 'var(--trend-held)', width: 1.8, dash: '6 5', active: true },
+    { kind: 'area', curve, key: 'adjusted', lower: axis.domain[0], fill: `url(#${fillId})` },
+    { kind: 'line', curve, key: 'adjusted', color: 'var(--trend-total)', width: 2.7, active: true },
+    { kind: 'line', curve, key: 'held', color: 'var(--trend-held)', width: 1.8, dash: '6 5', active: true },
   ], [axis.domain, fillId]);
   const fillDef = <linearGradient id={fillId} x1="0" y1="0" x2="0" y2="1">
     <stop offset="0%" stopColor="var(--trend-total)" stopOpacity={0.19} />
@@ -195,19 +203,19 @@ function TrendPlots({ trend }: { trend: TrendPoint[] }) {
     onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) hover.dismiss(); }}>
     <TrendReadout trend={trend} bars={bars} hover={hover} />
     <div className="chart">
-      <SvgPlot rows={plotted} hoverRows={trend} xDomain={[first.time, last.time]} yDomain={axis.domain} yTicks={axis.ticks} yTick={amountTick} xTick={null} layers={layers} defs={fillDef}
-        margin={hasBars ? LINE_MARGIN : BAR_MARGIN} height={300} hover={hover} label="资产变化折线图，实线为表内总额，虚线为实际持有。点击固定或取消选中，左右方向键切换快照。"
+      <SvgPlot rows={plotted} hoverRows={trend} xDomain={[first.time, last.time]} yDomain={axis.domain} yTicks={axis.ticks} yTick={axis.label} xTick={null} layers={layers} defs={fillDef}
+        margin={{ top: 14, right, bottom: hasBars ? 8 : 32 }} height={300} hover={hover} label="资产变化折线图，实线为表内总额，虚线为实际持有。点击固定或取消选中，左右方向键切换快照。"
         overlay={({ x, y }) => <>
           {!hasBars && <TrendDates data={{ trend, bars, hover }} x={x} bottom={y(axis.domain[0])} />}
           {plotted.at(-1) === last ? <g pointerEvents="none">
-          <circle cx={x(last.time)} cy={y(last.adjusted)} r={9} fill="var(--trend-total)" fillOpacity={0.16} />
-          <circle cx={x(last.time)} cy={y(last.held)} r={4} fill="var(--card)" stroke="var(--trend-held)" strokeWidth={1.8} />
-          <circle cx={x(last.time)} cy={y(last.adjusted)} r={4.5} fill="var(--trend-total)" stroke="var(--card)" strokeWidth={1.5} />
+            <circle cx={x(last.time)} cy={y(last.adjusted)} r={9} fill="var(--trend-total)" fillOpacity={0.16} />
+            <circle cx={x(last.time)} cy={y(last.held)} r={4} fill="var(--card)" stroke="var(--trend-held)" strokeWidth={1.8} />
+            <circle cx={x(last.time)} cy={y(last.adjusted)} r={4.5} fill="var(--trend-total)" stroke="var(--card)" strokeWidth={1.5} />
           </g> : null}
         </>}
         tooltip={noTip} />
     </div>
-    {trend.length >= 2 ? <DailyBars trend={trend} bars={bars} hover={hover} /> : null}
+    {trend.length >= 2 ? <DailyBars trend={trend} bars={bars} hover={hover} axis={barAxis} right={right} /> : null}
   </div>;
 }
 

@@ -1,12 +1,12 @@
 // 复制自 project-aggregation 工作台 modules/monitor/app/svg-plot.tsx（提交 8bc3bee）：去掉 "use client"，
 // nearestTimeIndex 内联，横轴标签可传入格式（默认仍为月/日）。
 import { memo, useId, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { bandPath, clampedBandY, dotsPath, inPlotDomain, linePath, plotValue } from "./svg-plot-geometry.ts";
+import { bandPath, clampedBandY, dotsPath, inPlotDomain, linePath, plotValue, type PlotCurve } from "./svg-plot-geometry.ts";
 
 type Row = { time: number };
 export type PlotLayer =
-  | { kind: "line"; key: string; color: string; width: number; dash?: string; opacity?: number; active?: boolean; dots?: number; step?: boolean; curve?: "monotone"; filter?: string }
-  | { kind: "area"; key: string; lower: string | number; fill: string; opacity?: number; step?: boolean; curve?: "monotone" };
+  | { kind: "line"; key: string; color: string; width: number; dash?: string; opacity?: number; active?: boolean; dots?: number; step?: boolean; curve?: PlotCurve; filter?: string }
+  | { kind: "area"; key: string; lower: string | number; fill: string; opacity?: number; step?: boolean; curve?: PlotCurve };
 export type PlotScales = { x: (time: number) => number; y: (value: number) => number };
 
 /** Shared hover time so stacked charts show the same hour; subscribers re-render, the page does not. */

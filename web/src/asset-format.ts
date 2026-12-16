@@ -31,6 +31,11 @@ export const fullStamp = (s: string | null | undefined): string => s ? new Date(
 export const dayTick = (time: number): string => new Date(time).toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit', timeZone: 'Asia/Shanghai' });
 export const amountTick = (value: number): string => Math.abs(value) >= 1000 ? tickFormat.format(value / 1000) + 'k' : String(value);
 
+/** Use whole USD labels when rounding to 0.1k would merge or move a tick. */
+export function trendTickFormat(ticks: readonly number[]): (value: number) => string {
+  return ticks.some(n => Math.abs(n) >= 1000 && n % 100 !== 0) ? String : amountTick;
+}
+
 /** EVM wallets are read every 30 minutes, one due wallet at a time, so their row is older than the others' between reads. */
 const EVM_STALE_MS = 45 * 60_000;
 export function badge(a: Asset, now: number): string {

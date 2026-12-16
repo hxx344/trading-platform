@@ -42,9 +42,11 @@ function tangent(left: number, right: number) {
   return finite(2 / (1 / left + 1 / right)) ?? 0;
 }
 
-function monotonePath(rows: readonly { time: number }[], key: string, x: Scale, y: Scale, lower?: string | number) {
+export type PlotCurve = "monotone" | { monotoneBy: string };
+
+function monotonePath(rows: readonly { time: number }[], key: string, x: Scale, y: Scale, curve: PlotCurve, lower?: string | number) {
   let path = "";
-  const run: { x: number; y: number; base: number }[] = [];
+  const run: { x: number; y: number; base: number; group: number | null }[] = [];
   function flush() {
     if (!run.length) return;
     const first = point(run[0].x, run[0].y);
@@ -53,7 +55,10 @@ function monotonePath(rows: readonly { time: number }[], key: string, x: Scale, 
     let left = slopes[0];
     for (let i = 1; i < run.length; i++) {
       const a = run[i - 1], b = run[i], dx = (b.x - a.x) / 3;
-      const right = i === run.length - 1 ? slopes[i - 1] : tangent(slopes[i - 1], slopes[i]);
+      // Flatten both curves next to a change in their offset. Otherwise an upcoming
+      // divergence can pull apart two lines that still have identical samples.
+      const right = i === run.length - 1 ? slopes[i - 1]
+        : a.group !== b.group || b.group !== run[i + 1].group ? 0 : tangent(slopes[i - 1], slopes[i]);
       if (!dx || !Number.isFinite(dx)) path += `L${point(b.x, b.y)}`;
       else path += `C${point(a.x + dx, a.y + left * dx)} ${point(b.x - dx, b.y - right * dx)} ${point(b.x, b.y)}`;
       left = right;
@@ -73,15 +78,15 @@ function monotonePath(rows: readonly { time: number }[], key: string, x: Scale, 
     if (value === null || low === null) { flush(); continue; }
     const px = x(row.time), py = y(value), base = low === undefined ? py : y(low);
     if (!Number.isFinite(px) || !Number.isFinite(py) || !Number.isFinite(base)) { flush(); continue; }
-    run.push({ x: px, y: py, base });
+    run.push({ x: px, y: py, base, group: curve === "monotone" ? null : plotValue(row, curve.monotoneBy) });
   }
   flush();
   return path;
 }
 
 /** Missing values start a new subpath; an isolated value still draws a zero-length round segment. */
-export function linePath(rows: readonly ({ time: number })[], key: string, x: Scale, y: Scale, step = false, curve?: "monotone") {
-  if (!step && curve === "monotone") return monotonePath(rows, key, x, y);
+export function linePath(rows: readonly ({ time: number })[], key: string, x: Scale, y: Scale, step = false, curve?: PlotCurve) {
+  if (!step && curve) return monotonePath(rows, key, x, y, curve);
   let path = "", connected = false;
   for (const row of rows) {
     const value = plotValue(row, key);
@@ -95,8 +100,8 @@ export function linePath(rows: readonly ({ time: number })[], key: string, x: Sc
 }
 
 /** Closed polygons between `upper` and `lower` (a key or a constant baseline) for each unbroken run. */
-export function bandPath(rows: readonly ({ time: number })[], upper: string, lower: string | number, x: Scale, y: Scale, step = false, curve?: "monotone") {
-  if (!step && curve === "monotone") return monotonePath(rows, upper, x, y, lower);
+export function bandPath(rows: readonly ({ time: number })[], upper: string, lower: string | number, x: Scale, y: Scale, step = false, curve?: PlotCurve) {
+  if (!step && curve) return monotonePath(rows, upper, x, y, curve, lower);
   let path = "", run: { time: number; high: number; low: number }[] = [];
   const flush = () => {
     if (run.length) {

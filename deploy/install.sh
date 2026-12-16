@@ -771,7 +771,7 @@ else
         fail '无法核对部署记录，请显式指定 --version 或 --package。'
       fi
       [[ "$recorded_root" == "$APP_DIR/releases/"* && "$(readlink -f -- "$recorded_root")" == "$recorded_root" ]] ||
-        fail '部署记录中的程序目录不可用。'
+        fail '部署记录中的程序目录不可用，请核对后显式指定 --version 或 --package。'
       check_installed_version "$recorded_root"
     elif [[ ! -d "$APP_DIR/current" && ( -L "$APP_DIR/executor" || -L "$APP_DIR/control" ) ]]; then
       fail '已装组件缺少部署记录，请核对后显式指定 --version 或 --package。'

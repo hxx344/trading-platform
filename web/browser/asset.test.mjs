@@ -560,7 +560,7 @@ test('#62 坏预览和超时不重读账本，可重选同一文件；应用撤�
   const oldRead = await nextRequest(page, '**/api/asset/ledger');
   await hidden(page, false);
   const stale = await oldRead.taken;
-  const snapshot = await stale.fetch();
+  const snapshot = await stale.fetch({ headers: { [READ_CACHE]: '' } });
   await input.setInputFiles(file);
   await visibleText(panel, /合成账本/);
   const applied = page.waitForResponse(res => res.url().endsWith('/api/asset/import') && res.request().postDataJSON().apply);

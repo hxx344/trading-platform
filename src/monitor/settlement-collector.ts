@@ -391,6 +391,7 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
         next.boundary = null;
         next.back = resetRetry();
         next.page = cursor ?? null;
+        next.repairPage = null; // 新区间先从首页定位缺口，旧页码可能已在缺口之前。
         next.empty = 0;
       }
       next.to = to;

@@ -180,6 +180,35 @@ test('长停机后交易所已截短可查历史，旧档缺口保留且不阻�
   assert.ok(f.store.repair(id)!.from <= oldHole && f.store.repair(id)!.to >= oldHole);
 });
 
+test('Bitget 停机时旧缺口仍在翻页，恢复后从首页修当前缺口', async t => {
+  const m = market('bitget'), oldHole = NOW - 37 * DAY, newHole = NOW + 39 * DAY;
+  let end = NOW, available = false;
+  const pages: number[] = [];
+  const reader: PerpetualFundingReader = async () => assert.fail('应当逐页读取');
+  reader.bitgetPage = async (_m, _range, cursor) => {
+    const page = cursor?.page ?? 1;
+    pages.push(page);
+    const records = rows({ from: m.listedAt!, to: end }).filter(r =>
+      r.time !== oldHole && (available || r.time !== newHole)).reverse().slice((page - 1) * 100, page * 100).reverse();
+    const next = records.length === 100 ? { page: page + 1, before: records[0].time } : null;
+    return { records, next, coverage: null };
+  };
+  const f = fixture(t, reader);
+  f.catalog(m.exchange, [m]);
+  await f.tick(0);
+  await f.tick();
+  await f.tick(HOUR);
+  assert.equal(f.saved(m)?.state.repairPage?.page, 2);
+  end += 40 * DAY;
+  await f.restart();
+  await f.tick(40 * DAY);
+  available = true;
+  await f.tick(HOUR);
+  assert.equal(pages.at(-1), 1);
+  assert.equal(f.store.records(f.saved(m)!.id, newHole, newHole).length, 1);
+  assert.equal(f.progress(m)?.gap, true);
+});
+
 test('有明确条款的合约在上市后首结算宽限期内等待，不把空历史计为读取失败', async t => {
   const m = { ...market(), listedAt: NOW, nextFundingAt: NOW + 4 * HOUR };
   let calls = 0;

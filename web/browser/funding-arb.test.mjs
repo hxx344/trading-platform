@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { createFundingArbFeed } from '../../src/funding-arb/feed.ts';
 import { fundingArbHttp } from '../../src/funding-arb/http.ts';
+import { legIdentity } from '../../src/funding-arb/tracking.ts';
 import { openFundingArbStore } from '../../src/funding-arb/store.ts';
 import { FUNDING_ARB_STEP_MS, fundingArbBucketFloor } from '../../src/funding-arb/types.ts';
 import { registerModuleHttp } from '../../src/module-routes.ts';
@@ -30,10 +31,10 @@ async function startFundingArbSite(t, size) {
       const bt = latestBucket - i * FUNDING_ARB_STEP_MS;
       const wave = Math.sin(i / 6) * 0.015;
       seed.recordBuckets([
-        { assetKey: 'crypto:CAP', venue: 'binance', annRate: 0.82 + wave, rate: (0.82 + wave) / 1095, intervalH: 8, spreadBps: 3.0, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
-        { assetKey: 'crypto:CAP', venue: 'bybit', annRate: 0.14 + wave * 0.3, rate: (0.14 + wave * 0.3) / 1095, intervalH: 8, spreadBps: 4.0, spread1kBps: null, spread100kBps: null, takerFeeBps: 5.5 },
-        { assetKey: 'crypto:CAP', venue: 'lighter', annRate: -0.08 + wave * 0.2, rate: (-0.08 + wave * 0.2) / 8760, intervalH: 1, spreadBps: 4.5, spread1kBps: null, spread100kBps: null, takerFeeBps: 2 },
-        { assetKey: 'crypto:CAP', venue: 'variational', annRate: 0.11 + wave * 0.2, rate: (0.11 + wave * 0.2) / 8760, intervalH: 1, spreadBps: 4.0, spread1kBps: 5.0, spread100kBps: 14.0, takerFeeBps: 0 },
+        { assetKey: 'crypto:CAP', venue: 'binance', identity: legIdentity({ assetKey: 'crypto:CAP', venue: 'binance', contractSymbol: 'CAPUSDT', quoteCurrency: 'USDT', scaled: false }), bid: 0.4125 + wave / 100, ask: 0.4127 + wave / 100, bidAskAt: bt, annRate: 0.82 + wave, rate: (0.82 + wave) / 1095, intervalH: 8, spreadBps: 3.0, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
+        { assetKey: 'crypto:CAP', venue: 'bybit', identity: legIdentity({ assetKey: 'crypto:CAP', venue: 'bybit', contractSymbol: 'CAPUSDT', quoteCurrency: 'USDT', scaled: false }), bid: 0.4119 + wave / 100, ask: 0.4121 + wave / 100, bidAskAt: bt, annRate: 0.14 + wave * 0.3, rate: (0.14 + wave * 0.3) / 1095, intervalH: 8, spreadBps: 4.0, spread1kBps: null, spread100kBps: null, takerFeeBps: 5.5 },
+        { assetKey: 'crypto:CAP', venue: 'lighter', identity: legIdentity({ assetKey: 'crypto:CAP', venue: 'lighter', contractSymbol: 'CAP', quoteCurrency: 'USDC', scaled: false }), bid: 0.4119 + wave / 100, ask: 0.4121 + wave / 100, bidAskAt: bt, annRate: -0.08 + wave * 0.2, rate: (-0.08 + wave * 0.2) / 8760, intervalH: 1, spreadBps: 4.5, spread1kBps: null, spread100kBps: null, takerFeeBps: 2 },
+        { assetKey: 'crypto:CAP', venue: 'variational', identity: legIdentity({ assetKey: 'crypto:CAP', venue: 'variational', contractSymbol: 'CAP', quoteCurrency: 'USDC', scaled: false }), bid: 0.4119 + wave / 100, ask: 0.4121 + wave / 100, bidAskAt: bt, annRate: 0.11 + wave * 0.2, rate: (0.11 + wave * 0.2) / 8760, intervalH: 1, spreadBps: 4.0, spread1kBps: 5.0, spread100kBps: 14.0, takerFeeBps: 0 },
       ], bt);
     }
     seed.saveWatchlist({
@@ -180,7 +181,23 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     const { site, page, sentTests, feed } = await startFundingArbSite(t, viewport);
     await page.goto(`${site.origin}/#/funding-arb`);
     await page.getByRole('heading', { name: '跨所资金费套利监控' }).waitFor();
+    const tabs = page.getByRole('navigation', { name: '资金费套利工作区' });
+    const market = tabs.getByRole('button', { name: '机会榜' });
+    const watch = tabs.getByRole('button', { name: /^自选/ });
+    const best = page.locator('.funding-arb-market tbody tr', { hasText: 'CAP' }).first();
+    await best.waitFor();
+    assert.match(await best.innerText(), /Bybit[\s\S]*Binance/);
+    assert.equal(await page.getByLabel('机会榜排序').inputValue(), 'netDesc');
     await captureFundingArb(page, 'overview');
+    await page.getByLabel('单腿金额 (U)').fill('2500');
+    await page.getByLabel('持有 (小时)').fill('168');
+    await page.getByRole('button', { name: '重新测算' }).click();
+    await page.getByRole('columnheader', { name: /预计净额 · 168h/ }).waitFor();
+    await tabs.getByRole('button', { name: '机会复盘' }).click();
+    await page.getByLabel('复盘持有时长').selectOption('24');
+    await page.getByLabel('复盘成交口径').selectOption('depth10000');
+    await page.getByRole('heading', { name: '机会复盘' }).waitFor();
+    await watch.click();
 
     // 1) 12 所健康胶囊展开
     await page.getByRole('button', { name: /12 所健康/ }).click();
@@ -188,11 +205,19 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
 
     // 2) 自选区域呈现预置 CAP 与更优腿推荐；机会榜同向率按 0-100% 展示（绝不放大 100 倍）
     await page.getByText('发现更优腿：').waitFor();
-    assert.ok(await page.locator('a[href="#/native-spread/CAPUSDT/lighter/binance"]').first().isVisible());
     const watchCard = page.locator('.funding-arb-watch-card', { hasText: '浏览器验收主仓' });
     assert.match(await watchCard.innerText(), /\+40\.0% · 已结算[\s\S]*按已结算均值/);
     assert.match(await watchCard.locator('.funding-arb-better-banner').innerText(), /按已结算均值[\s\S]*\+30\.0%/);
-    const capRow = page.locator('section[aria-label="全市场跨所资金费机会榜"] tbody tr', { hasText: 'CAP' }).first();
+    await market.click();
+    async function showAnnual() {
+      await page.getByRole('button', { name: '全部组合' }).click();
+      await page.getByLabel('机会榜排序').selectOption('gapDesc');
+      await page.waitForFunction(() => document.querySelectorAll('.funding-arb-market tbody tr').length > 4);
+    }
+    await showAnnual();
+    const capRow = page.locator('.funding-arb-market tbody tr', { hasText: 'CAP' }).filter({hasText:'Lighter'}).filter({hasText:'Binance'}).first();
+    await capRow.waitFor();
+    assert.ok(await capRow.locator('a[href="#/native-spread/CAPUSDT/lighter/binance"]').first().isVisible());
     const capRowText = await capRow.innerText();
     assert.match(capRowText, /同向 100%/);
     assert.doesNotMatch(capRowText, /10000%/);
@@ -216,12 +241,14 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     assert.equal(await shortRow.locator('.funding-arb-badge.info', { hasText: '回补中' }).count(), 0);
 
     // 4) 机会榜筛选：搜索 CAP 与重置
+    await page.getByRole('button', { name: '每币最优' }).click();
     await page.getByLabel('搜索标的代码').fill('CAP');
     await page.waitForFunction(() => document.querySelectorAll('section[aria-label="全市场跨所资金费机会榜"] tbody tr').length === 1);
     await page.getByRole('button', { name: '重置筛选' }).click();
     await page.waitForFunction(() => document.querySelectorAll('section[aria-label="全市场跨所资金费机会榜"] tbody tr').length >= 2);
 
     // 5) 新增自选（CAP 多 Variational / 空 Binance）并二次确认删除
+    await watch.click();
     await page.getByRole('button', { name: '手动添加自选' }).click();
     await page.getByLabel('做多场所（付/收低费率）').selectOption('variational');
     await page.getByLabel('做空场所（收高费率）').selectOption('binance');
@@ -269,13 +296,17 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     await assertCleanLayout(page, '桌面总览');
 
     // 7) 7 天结算齐全，只有不到 24 小时的本地样本：7d 稳定度由已结算历史直接给出高稳定，且切换回本依据不改变历史均值。
+    await market.click();
+    await showAnnual();
     await page.getByRole('group', { name: '历史均值与稳定度统计窗口' }).getByRole('button', { name: '7d' }).click();
     await capRow.getByText('高稳定').waitFor();
     await capRow.getByText(/已结算 8h · 21 期/).waitFor();
     await capRow.getByText('按已结算均值').waitFor();
     await page.getByRole('button', { name: '实时费差回本' }).click();
     await capRow.getByText('按实时费差').waitFor();
+    await watch.click();
     await watchCard.getByText('按实时费差', { exact: true }).waitFor();
+    await market.click();
     assert.match(await capRow.innerText(), /\+70\.0%\s*已结算/);
     const livePayback = await capRow.getByText(/^回本 /).innerText();
     assert.notEqual(livePayback, historicalPayback);
@@ -317,14 +348,25 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     const { site, page } = await startFundingArbSite(t, mobile);
     await page.goto(`${site.origin}/#/funding-arb`);
     await page.getByRole('heading', { name: '跨所资金费套利监控' }).waitFor();
-    await page.getByText('发现更优腿：').waitFor();
+    await page.locator('.funding-arb-market tbody tr').first().waitFor();
     await assertCleanLayout(page, '移动端总览');
+    const collisions = await page.locator('.funding-arb-market tbody td').evaluateAll(nodes =>
+      nodes.filter(n => n.scrollHeight > n.clientHeight + 1 || n.scrollWidth > n.clientWidth + 1)
+        .map(n => [n.innerText, n.clientHeight, n.scrollHeight, n.clientWidth, n.scrollWidth]));
+    assert.deepEqual(collisions, [], '移动端机会卡内容必须适配每个网格');
     await captureFundingArb(page, 'overview');
+    await page.getByRole('button', { name: /^筛选与排序/ }).click();
+    await page.getByLabel('机会榜排序').waitFor();
+    await page.getByRole('button', { name: /^自选 \d/ }).click();
+    await page.getByText('发现更优腿：').waitFor();
 
     await page.getByRole('link', { name: '详情与走势' }).click();
     await page.getByRole('heading', { name: 'CAP 跨所资金费详情' }).waitFor();
     assert.match(await page.locator('.funding-arb-kpi-grid').innerText(), /历史均值（24h）· 已结算\s*\+40\.0%/);
     await page.locator('.funding-arb-plot-box svg.svg-plot-surface').waitFor();
+    await page.getByRole('heading', { name: /小时净收益测算/ }).waitFor();
+    await page.locator('.funding-arb-replay svg.svg-plot-surface').nth(1).waitFor();
+    assert.equal(await page.locator('.funding-arb-page svg.svg-plot-surface').count(), 3);
     await assertCleanLayout(page, '移动端单币详情');
     await captureFundingArb(page, 'detail');
   });

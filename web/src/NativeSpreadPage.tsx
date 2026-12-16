@@ -16,8 +16,9 @@ import { StatePanel } from './StateViews.tsx';
 import { useLiveResource } from './use-live-resource.ts';
 import {
   balanceCurrencyLabel, checkNativePreview, emptyLadder, formatFundingRate, formatNativeMoney, formatNativePercent, formatNativePrice, formatNativeQty, hasOkxMarginMismatch, makeNativeTicket,
-  nativeAssetClassLabel, nativeFundingKey, nativeFundingPath, nativeMarginModeLabel, nativeReadState, prefillNativeClose, resetNativeRepeat, VENUE_SETTLE, type NativeForm, type NativeSlotState,
+  nativeAssetClassLabel, nativeFundingKey, nativeFundingPath, nativeFundingSummary, nativeMarginModeLabel, nativeReadState, prefillNativeClose, resetNativeRepeat, VENUE_SETTLE, type NativeForm, type NativeSlotState,
 } from './native-spread-form.ts';
+import { peekFundingDraft, releaseFundingDraft } from './funding-arb-portfolio-draft.ts';
 import { isNativeCommand, nativeAcceptedId, nativeCommandStore, nativePreview, type NativeCommand, type NativePreview } from './native-spread-requests.ts';
 import { NativeSpreadDetails } from './NativeSpreadDetails.tsx';
 import { NativeSymbolInput } from './NativeSymbolInput.tsx';
@@ -75,7 +76,7 @@ function orderText(ticket: NativeTicket) {
   }
   return `${VENUE_NAMES[ticket.longVenue]}（${VENUE_SETTLE[ticket.longVenue]}）多 / ${VENUE_NAMES[ticket.shortVenue]}（${VENUE_SETTLE[ticket.shortVenue]}）空，每腿 ${ticket.quantity} ${base}。\n`
     + (cross ? `提示：两腿分别为 ${VENUE_SETTLE[ticket.longVenue]} 与 ${VENUE_SETTLE[ticket.shortVenue]} 结算。\n` : '')
-    + (rule ? `价差 ≥ ${rule.openPercent}%${hold}时开仓，≤ ${rule.closePercent}% 时平仓，最多 ${rule.rounds} 轮。发出首腿前按两所报价核对每腿开仓上限 ${rule.maxLegUsdt} U。首腿成交后的市价对冲可能超过此额度。` : ticket.action === 'open' ? '两腿开仓。' : '两腿只减仓。');
+    + (rule ? `${nativeFundingSummary(rule)}，最多 ${rule.rounds} 轮。发出首腿前按两所报价核对每腿开仓上限 ${rule.maxLegUsdt} U。首腿成交后的市价对冲可能超过此额度。` : ticket.action === 'open' ? '两腿开仓。' : '两腿只减仓。');
 }
 
 function OverviewStrip({ portfolio }: { portfolio: NativePortfolioView }) {
@@ -658,6 +659,12 @@ function Ticket({
   function input(key: 'quantity' | 'slippage' | 'open' | 'close' | 'budget' | 'rounds', title: string) {
     return <label className="execution-choice">{title}<input ref={key === 'quantity' ? quantityInputRef : undefined} required inputMode="decimal" value={form[key]} onChange={event => set(key, event.target.value)} /></label>;
   }
+  function fundingInput(key: keyof NonNullable<NativeForm['funding']>, title: string) {
+    const funding = form.funding;
+    return funding && <label className="execution-choice">{title}<input required inputMode="decimal" value={funding[key]}
+      onChange={event => set('funding', { ...funding, [key]: event.target.value })} /></label>;
+  }
+  const requireFixed = () => setMessage({ tone: 'err', text: '切换前请先取消资金费条件。手动委托和金额梯度都不核对资金费差。' });
   const expired = plan !== null && Date.now() >= plan.expiresAt;
   const planTicket = plan?.intent.native, planBase = planTicket ? baseOfSymbol(planTicket.symbol) : '';
   const planUnavailable = !!state.error || !!planTicket && (!state.venues.includes(planTicket.longVenue) || !state.venues.includes(planTicket.shortVenue));
@@ -679,7 +686,7 @@ function Ticket({
     </section>}
     {!pending && record !== 'invalid' && <form className="execution-builder" onSubmit={event => { event.preventDefault(); void preview(); }}>
       <fieldset disabled={!!plan || busy}><legend className="visually-hidden">原生跨所委托参数</legend>
-        <div className="execution-row"><Choice label="执行方式" value={form.mode} options={Object.entries(modes) as [NativeForm['mode'], string][]} onChange={value => set('mode', value)} /></div>
+        <div className="execution-row"><Choice label="执行方式" value={form.mode} options={Object.entries(modes) as [NativeForm['mode'], string][]} onChange={value => form.funding ? requireFixed() : set('mode', value)} /></div>
         <div className="ns-form-grid">
           <NativeSymbolInput
             className="ns-span-all"
@@ -713,12 +720,22 @@ function Ticket({
             </label>
           </div>
           {form.mode === 'auto' && <div className="ns-span-all"><Choice label="仓位管理" value={form.sizingMode ?? 'fixed'}
-            options={[['fixed', '固定数量'], ['ladder', '金额梯度']] as const} onChange={value => set('sizingMode', value)} /></div>}
+            options={[['fixed', '固定数量'], ['ladder', '金额梯度']] as const} onChange={value => form.funding ? requireFixed() : set('sizingMode', value)} /></div>}
           {ladder ? <NativeLadderEditor value={ladder} change={value => set('ladder', value)} />
             : input('quantity', validSymbol ? `每腿数量（${base}）` : '每腿基础币数量')}
           {input('slippage', '价格保护（bp）')}
           {form.mode === 'auto' && !ladder && <>{input('open', '开仓价差 ≥（%）')}{input('close', '平仓价差 ≤（%）')}{input('budget', '每腿开仓上限（U）')}</>}
           {form.mode === 'auto' && !ladder?.repeat && input('rounds', '完整开平轮数')}
+          {form.mode === 'auto' && !ladder && <label className="ns-span-all">
+            <input type="checkbox" checked={!!form.funding} onChange={event => set('funding', event.target.checked
+              ? { openAnnPct: '', closeAnnPct: '', exitSpreadCapPercent: '' } : undefined)} /> 同时使用资金费条件
+          </label>}
+          {form.funding && <>
+            {fundingInput('openAnnPct', '开仓年化费差 ≥（%）')}
+            {fundingInput('closeAnnPct', '退出年化费差 ≤（%）')}
+            {fundingInput('exitSpreadCapPercent', '费差退出价差上限（%）')}
+            <p className="muted ns-span-all">开仓须同时满足价差和费差。常规价差达标可直接平仓，费差收窄时也可在退出价差上限内平仓。年化费差按空腿减多腿计算。仅支持双腿 USDT 加密永续。请核对每腿数量、步长和账户，预览并确认后才会启动。</p>
+          </>}
         </div>
         {form.mode === 'auto' && <div className="execution-row"><Choice label="开仓触发" value={form.openStrategy ?? 'immediate'} options={openStrategies} onChange={value => set('openStrategy', value)} /></div>}
         {form.mode === 'auto' && <p className="muted">开仓比较空腿买一与多腿卖一，平仓比较空腿卖一与多腿买一。两项毛价差均以多腿价格为分母，未扣手续费和资金费。规则在服务端运行。</p>}
@@ -780,7 +797,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
   const desk = useLiveResource<Desk>('/api/native-spread/state', { intervalMs: 3000, onExpired: sessionExpired });
   const symbolsRes = useLiveResource<SymbolCatalog>('/api/native-spread/symbols', { intervalMs: 60_000, onExpired: sessionExpired });
 
-  const [form, setForm] = useState<NativeForm>(() => ({
+  const [form, setForm] = useState<NativeForm>(() => peekFundingDraft(pair)?.form ?? ({
     symbol: pair?.symbol ?? 'BTCUSDT',
     longVenue: pair?.longVenue ?? 'binance',
     shortVenue: pair?.shortVenue ?? 'bybit',
@@ -792,6 +809,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
     budget: '',
     rounds: '1',
   }));
+  useEffect(releaseFundingDraft, []);
   const venuesSynced = useRef(Boolean(pair));
   const setFormSynced: typeof setForm = useCallback(updater => {
     setForm(prev => {
@@ -847,7 +865,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
     }
   }
   const triggerClosePrefill = (target: NativeSpreadPositionPair) => {
-    if (formLocked || stale) return;
+    if (formLocked || form.funding || stale) return;
     setFormSynced(prev => prefillNativeClose(prev, target));
     setPrefillNonce(n => n + 1);
   };
@@ -933,7 +951,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
       />
     </div></div>
 
-    <PositionsPanel portfolio={portfolio} stale={stale} now={now} formLocked={formLocked} onPrefillClose={triggerClosePrefill} onExpired={sessionExpired} />
+    <PositionsPanel portfolio={portfolio} stale={stale} now={now} formLocked={formLocked || !!form.funding} onPrefillClose={triggerClosePrefill} onExpired={sessionExpired} />
     <AssetsPanel portfolio={portfolio} stale={stale} now={now} />
 
     <section className="trading-panel execution-panel"><header className="trading-panel-heading"><h2>自动规则</h2></header>
@@ -950,7 +968,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
           {ladder ? <>
             <p>金额梯度 · {rule.closeOnly ? '只平不开' : spec?.openStrategy === 'sustained-30s' ? '持续 30 秒开仓' : '即时开仓'} · 已完成 {rule.completed} {rule.closeOnly || rule.phase === 'ended' ? '轮' : ladder.repeat ? '轮 · 持续循环' : `/ ${spec?.rounds} 轮`}</p>
             <NativeLadderSummary ladder={ladder} base={rBase} />
-          </> : <p>开仓 ≥ {spec?.openPercent}%{spec?.openStrategy === 'sustained-30s' ? ' 持续 30 秒' : ''} · 平仓 ≤ {spec?.closePercent}% · 已完成 {rule.completed} / {spec?.rounds} 轮</p>}
+          </> : <p>{spec?.funding ? nativeFundingSummary(spec) : `开仓 ≥ ${spec?.openPercent}%${spec?.openStrategy === 'sustained-30s' ? ' 持续 30 秒' : ''} · 平仓 ≤ ${spec?.closePercent}%`} · 已完成 {rule.completed} / {spec?.rounds} 轮</p>}
           <p>{!ladder && `每腿目标 ${rule.ticket.quantity} ${rBase} · `}{rule.positionVerified === true ? `上次核对每腿 ${rule.held} ${rBase}` : '两腿实际持仓待核对'} · 开仓上限 {spec?.maxLegUsdt} U（{rSettle}）</p>
           {rule.observation && <p>上次{rule.observation.action === 'open' ? '开仓' : '平仓'}毛价差 {pct(rule.observation.percent)} · {time(rule.observation.at)} 北京时间</p>}
           {rule.jobId && <button className="button secondary" title={rule.jobId} onClick={() => track(rule.jobId)}>查看最近任务 {rule.jobId.slice(0, 8)}</button>}

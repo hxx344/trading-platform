@@ -227,7 +227,8 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
       for (const item of list) {
         if (!isFundingArbVenueId(item.venue) || item.venue === 'variational') continue;
         const vStatus = statusByVenue.get(item.venue);
-        const obsAt = vStatus?.updatedAt ?? ext.summary.updatedAt ?? now;
+        const obsAt = vStatus ? vStatus.updatedAt : ext.summary.updatedAt;
+        if (!isTimestampFresh(obsAt, now, EXTERNAL_FUNDING_STALE_MS)) continue;
         const leg: FundingArbVenueLeg = {
           assetKey: parsed.assetKey,
           symbol: parsed.symbol,
@@ -245,7 +246,7 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
           ask: null,
           mark: null,
           bidAskAt: null,
-          spreadBps: item.spreadBps ?? null,
+          spreadBps: isTimestampFresh(obsAt, now, EXTERNAL_BOOK_STALE_MS) ? item.spreadBps ?? null : null,
           spread1kBps: null,
           spread100kBps: null,
           varQuotes: null,
@@ -296,9 +297,10 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
       const baseTier = quoteFresh ? parseVarQuoteTier(detail.quotes?.base) : null;
       const size1kTier = quoteFresh ? parseVarQuoteTier(detail.quotes?.size1k) : null;
       const size100kTier = quoteFresh ? parseVarQuoteTier(detail.quotes?.size100k) : null;
-      const spreadBase = baseTier?.spreadBps ?? (quoteFresh ? listing.spreadBaseBps : null);
-      const spread1k = size1kTier?.spreadBps ?? (quoteFresh ? listing.spread1kBps : null);
-      const spread100k = size100kTier?.spreadBps ?? (quoteFresh ? listing.spread100kBps : null);
+      const spreadOnly = quoteFresh && !detail.quotes;
+      const spreadBase = baseTier?.spreadBps ?? (spreadOnly ? listing.spreadBaseBps : null);
+      const spread1k = size1kTier?.spreadBps ?? (spreadOnly ? listing.spread1kBps : null);
+      const spread100k = size100kTier?.spreadBps ?? (spreadOnly ? listing.spread100kBps : null);
       const intervalHours = listing.fundingIntervalS && listing.fundingIntervalS > 0
         ? roundInterval(listing.fundingIntervalS / 3600)
         : null;
@@ -316,10 +318,10 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
         annualized: Math.round(listing.fundingAnnualized * 1_000_000) / 1_000_000,
         rate,
         intervalHours,
-        nextFundingAt: null,
+        nextFundingAt: listing.nextFundingAt && listing.nextFundingAt > now ? listing.nextFundingAt : null,
         fundingAt: fetchedAt,
-        bid: size1kTier?.bid ?? baseTier?.bid ?? null,
-        ask: size1kTier?.ask ?? baseTier?.ask ?? null,
+        bid: size1kTier?.bid ?? null,
+        ask: size1kTier?.ask ?? null,
         mark,
         bidAskAt: quoteFresh && quoteTs ? quoteTs : null,
         spreadBps: spreadBase !== null ? round2(spreadBase) : null,
@@ -373,7 +375,7 @@ export function buildFundingArbSnapshot(input: BuildSnapshotInput): FundingArbMa
         annualized: Math.round(item.fundingAnnualized * 1_000_000) / 1_000_000,
         rate,
         intervalHours,
-        nextFundingAt: null,
+        nextFundingAt: item.nextFundingAt && item.nextFundingAt > now ? item.nextFundingAt : null,
         fundingAt: fetchedAt,
         bid: null,
         ask: null,

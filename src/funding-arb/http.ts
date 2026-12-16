@@ -62,6 +62,15 @@ function parseOptionalNumberParam(raw: string | null, min: number, max: number, 
   return round2(n);
 }
 
+function parseEconomics(params: URLSearchParams) {
+  const field = (key: 'notional' | 'holdingHours' | 'leverage' | 'bufferPct' | 'slippageBps', lo: number, hi: number) =>
+    parseOptionalNumberParam(params.get(key), lo, hi, key) ?? DEFAULT_FUNDING_ARB_QUERY[key];
+  const holdingHours = field('holdingHours', 1, 168);
+  if (!Number.isInteger(Number(params.get('holdingHours') || holdingHours))) throw new ContractError(400, 'invalid_input', '持有时间须为整数小时');
+  return { notional: field('notional', 1, 10_000_000), holdingHours,
+    leverage: field('leverage', 1, 20), bufferPct: field('bufferPct', 0, 100), slippageBps: field('slippageBps', 0, 1000) };
+}
+
 function parseStateQuery(params: URLSearchParams): FundingArbStateQuery {
   const viewMode = params.get('viewMode') ?? DEFAULT_FUNDING_ARB_QUERY.viewMode;
   if (!isFundingArbViewMode(viewMode)) {
@@ -124,6 +133,7 @@ function parseStateQuery(params: URLSearchParams): FundingArbStateQuery {
   }
 
   return {
+    ...parseEconomics(params),
     viewMode,
     window,
     execMode,
@@ -313,6 +323,7 @@ export function fundingArbHttp(views: FundingArbViews | undefined): ModuleHttp {
           if (!isFundingArbPaybackBasis(paybackBasis)) return { status: 400, body: { code: 'invalid_input', message: 'paybackBasis 无效' } };
 
           const view = await views.detail(parsedKey.assetKey, {
+            ...parseEconomics(params),
             longVenue,
             shortVenue,
             hours,

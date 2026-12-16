@@ -1,7 +1,7 @@
 // 跨所资金费套利监控（#/funding-arb 与 #/funding-arb/<crypto|equity>/<SYMBOL>，docs/funding-arb.md）。
 // - 独立懒加载模块 + 独立 funding-arb.css（零首屏增重）；
 // - 零内联 style=、零 <script>、严格 CSP 兼容；
-// - 只读公开行情 + 自选组合 CRUD + 飞书 Card 2.0 告警，不涉及交易执行或私有凭据。
+// - 公共行情与私有持仓分开读取，自动规则只传递草稿，预览和确认留在原生执行页。
 import './funding-arb.css';
 import {
   ArrowLeft,
@@ -39,6 +39,8 @@ import {
 } from '../../src/funding-arb/types.ts';
 import { api } from './api.ts';
 import { FundingArbAlertsPanel } from './FundingArbAlertsPanel.tsx';
+import { FundingArbPortfolio } from './FundingArbPortfolio.tsx';
+import { dollars, DraftButton, Projection, ReplayCharts, ReturnCell, ScenarioControls, TrackingPanel, Trend } from './FundingArbReturns.tsx';
 import {
   buildFundingArbDetailPath,
   buildFundingArbPlotData,
@@ -65,6 +67,7 @@ import {
   fundingArbNativeHref,
   fundingArbXTick,
   parseWatchlistDraft,
+  scenarioValues,
   stabilityGradeLabel,
   stabilityGradeTone,
   venueLabel,
@@ -73,7 +76,7 @@ import {
   type WatchlistFormDraft,
 } from './funding-arb-form.ts';
 import { Callout, StatePanel, TableEmpty } from './StateViews.tsx';
-import { SvgPlot, type PlotLayer } from './svg-plot.tsx';
+import { SvgPlot, createHoverStore, type PlotLayer } from './svg-plot.tsx';
 import { useCoarseNow, useLiveResource } from './use-live-resource.ts';
 
 interface Props {
@@ -458,6 +461,8 @@ function FundingArbDetailViewPanel({
     initialLegs && initialLegs.assetKey === assetKey ? initialLegs.shortVenue : null,
   );
   const initialQuery = initialLegs?.assetKey === assetKey ? initialLegs.query : null;
+  const [scenario, setScenario] = useState(() => scenarioValues(initialQuery ?? DEFAULT_FUNDING_ARB_QUERY));
+  const hover = useMemo(createHoverStore, []);
   const [hours, setHours] = useState<FundingArbHours>(initialQuery ? FUNDING_ARB_WINDOW_RULES[initialQuery.window].hours : 72);
   const [execMode, setExecMode] = useState<FundingArbExecMode>(initialQuery?.execMode ?? 'taker');
   const [varTier, setVarTier] = useState<FundingArbVarTier>(initialQuery?.varTier ?? '1k');
@@ -481,6 +486,7 @@ function FundingArbDetailViewPanel({
   }, [assetKey, initialLegs]);
 
   const detailPath = useMemo(() => buildFundingArbDetailPath({
+    ...scenario,
     assetKey,
     longVenue,
     shortVenue,
@@ -488,7 +494,7 @@ function FundingArbDetailViewPanel({
     execMode,
     varTier,
     paybackBasis,
-  }), [assetKey, longVenue, shortVenue, hours, execMode, varTier, paybackBasis]);
+  }), [assetKey, longVenue, shortVenue, hours, execMode, varTier, paybackBasis, scenario]);
 
   const detailRes = useLiveResource<FundingArbDetailView>(detailPath, {
     intervalMs: FUNDING_ARB_DETAIL_POLL_MS,
@@ -496,7 +502,7 @@ function FundingArbDetailViewPanel({
     onExpired,
   });
 
-  const now = useCoarseNow(10_000, detailRes.receivedAt);
+  const now = useCoarseNow(1000, detailRes.receivedAt);
   const detail = detailRes.data;
   const pair = detail?.selectedPair ?? null;
   const activeLong = longVenue ?? pair?.longVenue ?? null;
@@ -707,6 +713,7 @@ function FundingArbDetailViewPanel({
           </div>
         </div>
 
+        <ScenarioControls value={scenario} apply={setScenario} />
         {pair ? (
           <div className="panel-body">
             <div className="funding-arb-kpi-grid">
@@ -785,6 +792,8 @@ function FundingArbDetailViewPanel({
         )}
       </section>
 
+      {pair && <Projection detail={detail} row={pair} now={now} native={hasNativeSpread}
+        stale={!!detailRes.error || !detail.capturedAt || now - detail.capturedAt > 90_000} />}
       <section className="panel" aria-label="双腿年化与净费差历史走势">
         <div className="panel-heading">
           <h2>
@@ -803,6 +812,7 @@ function FundingArbDetailViewPanel({
             </div>
             <div className="funding-arb-plot-box">
               <SvgPlot
+                hover={hover}
                 rows={plotData.rows}
                 hoverRows={plotData.hoverRows}
                 xDomain={plotData.xDomain}
@@ -828,10 +838,11 @@ function FundingArbDetailViewPanel({
                 }}
               />
             </div>
+            {detail.tracking && <ReplayCharts tracking={detail.tracking} domain={plotData.xDomain} hover={hover} hours={detail.hours} />}
           </>
         ) : (
           <TableEmpty>
-            暂无该组合的本地采样曲线。本地 15 分钟采样在 {detail.window} 窗口至少需要 {FUNDING_ARB_WINDOW_RULES[detail.window].minSamples} 个双腿样本、跨度至少 {FUNDING_ARB_WINDOW_RULES[detail.window].minSpanHours} 小时。
+            暂无该组合的本地采样曲线。正在积累同一合约的双腿盘口与费率，未核实的历史不会接入新合约。
           </TableEmpty>
         )}
       </section>
@@ -1008,6 +1019,8 @@ function FundingArbDetailViewPanel({
 
 export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) {
   const [query, setQuery] = useState<FundingArbStateQuery>(DEFAULT_FUNDING_ARB_QUERY);
+  const [showFilters, setShowFilters] = useState(() => !window.matchMedia('(max-width: 720px)').matches);
+  const [section, setSection] = useState<'market' | 'watch' | 'portfolio' | 'report'>('market');
   const [minGapInput, setMinGapInput] = useState('');
   const [maxPaybackInput, setMaxPaybackInput] = useState('');
   const [searchInput, setSearchInput] = useState('');
@@ -1024,6 +1037,11 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
   const [wlDeletingId, setWlDeletingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
+  const watchRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (wlDraft) watchRef.current?.scrollIntoView({ block: 'start' });
+  }, [wlDraft !== null]);
+
   // 进入详情时沿用所选组合、历史窗口与成本参数，不写进 URL hash。
   const [pendingLegs, setPendingLegs] = useState<PendingLegs | null>(null);
 
@@ -1039,7 +1057,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
     onExpired,
   });
 
-  const now = useCoarseNow(10_000, stateRes.receivedAt);
+  const now = useCoarseNow(2000, stateRes.receivedAt);
 
   const updateQuery = useCallback((patch: Partial<FundingArbStateQuery>) => {
     setQuery(prev => ({ ...prev, ...patch, page: patch.page ?? 1 }));
@@ -1181,6 +1199,9 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
   }
 
   const onlineVenues = data.venues.filter(v => v.ok).length;
+  const stale = !!stateRes.error || !data.capturedAt || now - data.capturedAt > 90_000;
+  const best = data.rows.filter(r => r.economics.status !== 'observe' && r.economics.netUsd !== null)
+    .sort((a,b) => b.economics.netUsd! - a.economics.netUsd!)[0];
   const healthTone = onlineVenues >= 8 ? 'ok' : onlineVenues >= 2 ? 'warn' : 'err';
 
   return (
@@ -1266,7 +1287,15 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
         </section>
       ) : null}
 
-      <div className="funding-arb-kpi-grid">
+      <nav className="funding-arb-nav" aria-label="资金费套利工作区">
+        {([['market', '机会榜'], ['watch', `自选 ${data.watchlist.length}`], ['portfolio', '持仓与分配'], ['report', '机会复盘']] as const).map(([id, title]) =>
+          <button type="button" key={id} aria-pressed={section === id} onClick={() => setSection(id)}>{title}</button>)}
+      </nav>
+      {stale && <Callout tone="warning">当前为旧快照，暂停生成自动规则草稿。</Callout>}
+      {showAlerts && <FundingArbAlertsPanel onExpired={onExpired} onClose={() => setShowAlerts(false)} />}
+      {section === 'report' && <TrackingPanel report={data.tracking} />}
+      {section === 'portfolio' && <FundingArbPortfolio data={data} hasNativeSpread={hasNativeSpread} onExpired={onExpired} stale={stale} />}
+      <div className="funding-arb-kpi-grid funding-arb-overview" hidden={section !== 'market'}>
         <div className="funding-arb-kpi-card">
           <span className="funding-arb-kpi-label">多所覆盖标的 / 候选组合</span>
           <span className="funding-arb-kpi-value">
@@ -1286,12 +1315,12 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
           </span>
         </div>
         <div className="funding-arb-kpi-card">
-          <span className="funding-arb-kpi-label">当前榜首净年化</span>
-          <span className="funding-arb-kpi-value funding-arb-pos">
-            {fmtAnnPct(data.kpi.bestNetAnn)}
+          <span className="funding-arb-kpi-label">本页最高预计净额 · {data.query.holdingHours}h</span>
+          <span className={`funding-arb-kpi-value ${(best?.economics.netUsd ?? 0) > 0 ? 'funding-arb-pos' : ''}`}>
+            {dollars(best?.economics.netUsd)}
           </span>
           <span className="funding-arb-kpi-sub">
-            {data.kpi.bestPairLabel ?? '暂无有效多所组合'}
+            {best ? `${best.symbol} · 多 ${venueLabel(best.longVenue)} / 空 ${venueLabel(best.shortVenue)}` : '暂无可测算组合'}
           </span>
         </div>
         <div className="funding-arb-kpi-card">
@@ -1303,11 +1332,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
         </div>
       </div>
 
-      {showAlerts ? (
-        <FundingArbAlertsPanel onExpired={onExpired} onClose={() => setShowAlerts(false)} />
-      ) : null}
-
-      <section className="panel" aria-label="自选套利对监控">
+      <section ref={watchRef} className="panel funding-arb-watch" hidden={section !== 'watch'} aria-label="自选套利对监控">
         <div className="panel-heading">
           <h2>
             <Star size={15} aria-hidden="true" />
@@ -1376,7 +1401,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
         )}
       </section>
 
-      <section className="panel" aria-label="全市场跨所资金费机会榜">
+      <section className="panel funding-arb-market" hidden={section !== 'market'} aria-label="全市场跨所资金费机会榜">
         <div className="panel-heading">
           <h2>全市场机会榜（{data.totalFiltered} 条匹配）</h2>
           <span className="muted">
@@ -1384,7 +1409,11 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
           </span>
         </div>
 
-        <div className="funding-arb-filters">
+        <ScenarioControls key={JSON.stringify(scenarioValues(query))} value={query} apply={updateQuery} />
+        <button type="button" className="funding-arb-filter-toggle" aria-expanded={showFilters} onClick={() => setShowFilters(!showFilters)}>
+          {showFilters ? '收起筛选' : '筛选与排序'} · {query.window} · {query.viewMode === 'bestPerAsset' ? '每币最优' : '所有组合'} · {data.totalFiltered} 条
+        </button>
+        <div className="funding-arb-filters" hidden={!showFilters}>
           <div className="funding-arb-filter-row">
             <div className="funding-arb-seg" role="group" aria-label="列表视图模式">
               <button
@@ -1491,6 +1520,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
                 value={query.sort}
                 onChange={e => updateQuery({ sort: e.target.value as FundingArbSortKey })}
               >
+                <option value="netDesc">保守净收益优先</option>
                 <option value="gapDesc">实时净年化高→低</option>
                 <option value="histGapDesc">历史均值高→低</option>
                 <option value="paybackAsc">回本天数短→长</option>
@@ -1546,6 +1576,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
                 <tr>
                   <th>标的</th>
                   <th>做多 / 做空组合</th>
+                  <th>预计净额 · {data.query.holdingHours}h</th>
                   <th>实时净年化</th>
                   <th>净年化历史均值 / 稳定度（{data.query.window}）</th>
                   <th>实时开 / 平盘口</th>
@@ -1587,10 +1618,13 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
                           </span>
                           <span className="funding-arb-cell-sub">
                             周期 {fmtInterval(row.longIntervalHours)} / {fmtInterval(row.shortIntervalHours)}
-                            {' · '}结算 {fmtCountdown(row.shortNextFundingAt ?? row.longNextFundingAt, now)}
+                          </span>
+                          <span className="funding-arb-cell-sub">
+                            多 {fmtCountdown(row.longNextFundingAt, now)} · 空 {fmtCountdown(row.shortNextFundingAt, now)}
                           </span>
                         </div>
                       </td>
+                      <td className="funding-arb-net"><ReturnCell row={row} now={now}/></td>
                       <td className="num">
                         <div className="funding-arb-cell-stack">
                           <strong className={row.netAnn >= 0 ? 'funding-arb-pos' : 'funding-arb-neg'}>
@@ -1627,7 +1661,9 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
                             {row.stability?.directionFlipped ? (
                               <span className="funding-arb-badge err">已反转</span>
                             ) : null}
+                            {row.stability?.shortSample && <span className="funding-arb-badge warn">短样本</span>}
                           </div>
+                          <Trend row={row} />
                         </div>
                       </td>
                       <td className="num">
@@ -1669,6 +1705,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
                               const existing = row.watchedId
                                 ? data.watchlist.find(w => w.record.id === row.watchedId)?.record
                                 : null;
+                              setSection('watch');
                               setWlDraft(existing ? draftFromWatchlistRecord(existing) : draftFromOpportunity(row));
                             }}
                           >
@@ -1677,6 +1714,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
                           {nativeHref ? (
                             <a className="funding-arb-mini-btn" href={nativeHref}>原生套利</a>
                           ) : null}
+                          {hasNativeSpread && <DraftButton row={row} stale={stale} />}
                         </div>
                       </td>
                     </tr>

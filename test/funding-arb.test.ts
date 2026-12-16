@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { createFundingArbFeed, type FundingArbPerpetualReader } from '../src/funding-arb/feed.ts';
 import { fundingArbHttp } from '../src/funding-arb/http.ts';
 import { buildFundingArbSnapshot, type FundingArbRawPerpetualQuote } from '../src/funding-arb/snapshot.ts';
+import { legIdentity } from '../src/funding-arb/tracking.ts';
 import { FUNDING_ARB_DB_FILE, openFundingArbStore } from '../src/funding-arb/store.ts';
 import {
   DEFAULT_FUNDING_ARB_QUERY,
@@ -466,6 +467,15 @@ test('HTTP 安全红线与按需已结算核验：401/403 只读令牌/CSRF/exac
     body: JSON.stringify({ assetKey: 'crypto:CAP', longVenue: 'bybit', shortVenue: 'binance', hack: true }),
   });
   assert.equal(extraKey.status, 400);
+
+  for (const invalid of ['notional=0', 'holdingHours=3.001', 'holdingHours=169', 'leverage=21', 'bufferPct=-1', 'slippageBps=NaN']) {
+    const res = await fetch(`${base}/api/funding-arb/state?${invalid}`, { headers: { cookie } });
+    assert.equal(res.status, 400, invalid);
+  }
+  const scenario = await fetch(`${base}/api/funding-arb/state?notional=1800&holdingHours=48&sort=netDesc`, { headers: { cookie } });
+  const scenarioView = await scenario.json() as { rows: { economics: { notional: number; holdingHours: number } }[] };
+  assert.equal(scenarioView.rows[0]!.economics.notional, 1800);
+  assert.equal(scenarioView.rows[0]!.economics.holdingHours, 48);
 
   // 5) 正常保存自选 -> writeEpoch 递增
   const beforeEpoch = (await (await fetch(`${base}/api/funding-arb/state`, { headers: { cookie } })).json() as { writeEpoch: number }).writeEpoch;
@@ -1127,8 +1137,8 @@ test('跨周期已结算稳定度：4h/8h 错位、周期切换、抖动、翻�
   const seed = openFundingArbStore({ dir, now: () => START, asyncHydrate: false, log: () => {} });
   for (let i = 19; i >= 0; i--) {
     seed.recordBuckets([
-      { assetKey: 'crypto:CAP', venue: 'bybit', annRate: 0.05, rate: 0.05 / 1095, intervalH: 12, spreadBps: 2, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
-      { assetKey: 'crypto:CAP', venue: 'binance', annRate: 0.45, rate: 0.45 / 1095, intervalH: 12, spreadBps: 2, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
+      { assetKey: 'crypto:CAP', venue: 'bybit', identity: legIdentity({ assetKey: 'crypto:CAP', venue: 'bybit', contractSymbol: 'CAPUSDT', quoteCurrency: 'USDT', scaled: false }), annRate: 0.05, rate: 0.05 / 1095, intervalH: 12, spreadBps: 2, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
+      { assetKey: 'crypto:CAP', venue: 'binance', identity: legIdentity({ assetKey: 'crypto:CAP', venue: 'binance', contractSymbol: 'CAPUSDT', quoteCurrency: 'USDT', scaled: false }), annRate: 0.45, rate: 0.45 / 1095, intervalH: 12, spreadBps: 2, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
     ], b0 - i * FUNDING_ARB_STEP_MS);
   }
   seed.close();

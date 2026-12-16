@@ -292,6 +292,9 @@ export function createSettledHistory(
   let preferredWindow: FundingArbWindow = '24h';
   let watchedAssets = new Set<string>();
   let watchedLegs = new Set<string>();
+  let maturingLegs = new Set<string>();
+  // 常规榜仍仅遍历最多 9 天记录，30 天详情按需读取同一次回包的完整记录。
+  const fullRecords = new WeakMap<PerpetualFundingLeg, PerpetualFundingLeg>();
   let serial = 0;
   let polling = false;
   let nextPoll = 0;
@@ -364,7 +367,16 @@ export function createSettledHistory(
       }
     }
     const nextBg = new Set<Job>();
-    const ranked = [...jobs.values()].sort((x, y) => y.score - x.score);
+    // 掉榜组合到期前仍需获取真实结算。仅提升后台顺序，不扩容共享缓存。
+    const maturing = new Set<Job>();
+    if (maturingLegs.size) {
+      for (const job of jobs.values()) {
+        const { a, b } = job;
+        if (maturingLegs.has(legTag(a.leg.assetKey, a.leg.venue))
+          || maturingLegs.has(legTag(b.leg.assetKey, b.leg.venue))) maturing.add(job);
+      }
+    }
+    const ranked = [...jobs.values()].sort((x, y) => Number(maturing.has(y)) - Number(maturing.has(x)) || y.score - x.score);
     for (const job of ranked) {
       if (priorityOf(job, ts).tier >= 1) continue;
       let added = 0;
@@ -469,7 +481,7 @@ export function createSettledHistory(
   const totals = new WeakMap<PerpetualFundingLeg, WeakMap<PerpetualFundingLeg, Map<number, FundingWindowTotal>>>();
   const stabilities = new WeakMap<PerpetualFundingLeg, WeakMap<PerpetualFundingLeg, Map<number, FundingArbPairStability | null>>>();
 
-  function total(a: PerpetualFundingLeg | undefined, b: PerpetualFundingLeg | undefined, hours: FundingArbHours, ts: number, through?: number) {
+  function total(a: PerpetualFundingLeg | undefined, b: PerpetualFundingLeg | undefined, hours: FundingArbHours | 720, ts: number, through?: number) {
     if (!a || !b || a.status !== 'ready' || b.status !== 'ready' || !a.coverage || !b.coverage
       || a.coverage.to > ts + 5_000 || b.coverage.to > ts + 5_000) return;
     // 通用窗口检查识别两次结算之间的缺口。共同截止点已到而末笔仍未发布时也要等待。
@@ -509,6 +521,33 @@ export function createSettledHistory(
     return computed;
   }
 
+  function records(leg: FundingArbVenueLeg, ts: number): PerpetualFundingLeg | undefined {
+    const entry = entries.get(keyOf(leg)), data = entry?.data;
+    if (stop.aborted || entry?.leg !== leg || entry.batchError || !data?.coverage
+      || data.status !== 'ready' || data.error || !matches(leg, data) || !isFresh(data, ts)
+      || !data.records.length || !source()?.running()) return;
+    return fullRecords.get(data) ?? data;
+  }
+
+  function trend(long: FundingArbVenueLeg, short: FundingArbVenueLeg, ts: number) {
+    const result: Record<6 | 24 | 72 | 168 | 720, number | null> = { 6: null, 24: null, 72: null, 168: null, 720: null };
+    const a = records(long, ts), b = records(short, ts);
+    if (!a?.coverage || !b?.coverage) return result;
+    const end = Math.min(ts, a.coverage.to, b.coverage.to);
+    for (const hours of [24, 72, 168, 720] as const) result[hours] = annualized(total(a, b, hours, ts, end));
+    // 6 小时可能短于一腿周期，没有结算时不把该腿记成零费率。
+    const from = end - 6 * HOUR;
+    const six = (leg: PerpetualFundingLeg) => {
+      if (leg.coverage!.from > from || leg.records[0]!.time > from || missingTail(leg, end)
+        || hasSettlementGap(settlementGaps(leg.records, leg.schedule), from, end)) return null;
+      const events = leg.records.filter(row => row.time > from && row.time <= end);
+      return events.length ? events.reduce((sum, row) => sum + row.rate, 0) : null;
+    };
+    const l = six(a), s = six(b);
+    result[6] = l === null || s === null ? null : round6((s - l) * 8760 / 6);
+    return result;
+  }
+
   function lookup(ts: number): PairSettledLookup {
     if (stop.aborted || !source()?.running()) return () => null;
     return (long, short, window, through) => {
@@ -518,9 +557,11 @@ export function createSettledHistory(
       const t = total(a.data, b.data, hours, ts, through);
       const ann = annualized(t);
       if (ann === null || t?.asOf == null) return null;
-      if (through !== undefined) return { ann, asOf: t.asOf };
+      const longAnn = round6(t.longPercent! / 100 * 8760 / hours);
+      const shortAnn = round6(t.shortPercent! / 100 * 8760 / hours);
+      if (through !== undefined) return { ann, asOf: t.asOf, longAnn, shortAnn };
       return {
-        ann,
+        ann, longAnn, shortAnn,
         asOf: t.asOf,
         stability: settledStability(a.data!, b.data!, hours, t.asOf),
       };
@@ -592,9 +633,11 @@ export function createSettledHistory(
         && old.freshUntil === data.freshUntil && old.listedAt === data.listedAt && old.error === data.error
         && old.coverage?.from === data.coverage?.from && old.coverage?.to === data.coverage?.to
         && old.schedule?.anchor === data.schedule?.anchor && old.schedule?.interval === data.schedule?.interval) continue;
-      // 共享服务保有 32 天；这里仅保留最长窗口、前置锚点和识别历史周期所需的记录。
+      // 共享服务已将完整记录限制在 32 天内，9 天足够常规 7 天窗口和周期识别。
       const from = (data.coverage?.to ?? 0) - 9 * DAY;
-      entry.data = { ...data, records: data.records.filter(r => r.time >= from) };
+      const snapshot = { ...data, records: data.records.map(r => ({ ...r })) };
+      entry.data = { ...snapshot, records: snapshot.records.filter(r => r.time >= from) };
+      fullRecords.set(entry.data, snapshot);
     }
   }
 
@@ -845,7 +888,10 @@ export function createSettledHistory(
   }
 
   return {
-    sync, poll, lookup, status, detail,
+    sync, poll, lookup, status, detail, records, trend,
+    setTracking(targets: readonly { assetKey: string; longVenue: string; shortVenue: string }[]) {
+      maturingLegs = new Set(targets.flatMap(t => [legTag(t.assetKey, t.longVenue), legTag(t.assetKey, t.shortVenue)]));
+    },
     setWatchlist(watchlist: readonly { assetKey: string; longVenue?: string; shortVenue?: string }[]) {
       const ts = now();
       updateWatchlist(watchlist);

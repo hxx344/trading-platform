@@ -8,6 +8,7 @@ import { createExecutor } from '../src/executor.ts';
 import { createFundingArbFeed, type FundingArbPerpetualReader } from '../src/funding-arb/feed.ts';
 import { fundingArbHttp } from '../src/funding-arb/http.ts';
 import type { FundingArbRawPerpetualQuote } from '../src/funding-arb/snapshot.ts';
+import { legIdentity } from '../src/funding-arb/tracking.ts';
 import { openFundingArbStore } from '../src/funding-arb/store.ts';
 import { FUNDING_ARB_STEP_MS, fundingArbBucketFloor } from '../src/funding-arb/types.ts';
 import { runExecutor } from '../src/runtime.ts';
@@ -46,14 +47,14 @@ for (let i = 192; i >= 1; i--) {
   const flipBn = i > 6 ? 0.50 + wave : -0.18;
   const flipBy = i > 6 ? 0.05 : 0.25;
   seedStore.recordBuckets([
-    { assetKey: 'crypto:CAP', venue: 'binance', annRate: 0.82 + wave, rate: (0.82 + wave) / 1095, intervalH: 8, spreadBps: 3.2, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
-    { assetKey: 'crypto:CAP', venue: 'bybit', annRate: 0.15 + wave * 0.4, rate: (0.15 + wave * 0.4) / 1095, intervalH: 8, spreadBps: 4.5, spread1kBps: null, spread100kBps: null, takerFeeBps: 5.5 },
-    { assetKey: 'crypto:CAP', venue: 'lighter', annRate: -0.05 + wave * 0.3, rate: (-0.05 + wave * 0.3) / 8760, intervalH: 1, spreadBps: 5.0, spread1kBps: null, spread100kBps: null, takerFeeBps: 2 },
-    { assetKey: 'crypto:CAP', venue: 'variational', annRate: 0.11 + wave * 0.3, rate: (0.11 + wave * 0.3) / 8760, intervalH: 1, spreadBps: 4.0, spread1kBps: 5.2, spread100kBps: 14.0, takerFeeBps: 0 },
-    { assetKey: 'crypto:BTC', venue: 'binance', annRate: 0.1095 + wave * 0.2, rate: 0.0001, intervalH: 8, spreadBps: 0.3, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
-    { assetKey: 'crypto:BTC', venue: 'okx', annRate: 0.085 + wave * 0.2, rate: 0.000078, intervalH: 8, spreadBps: 0.4, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
-    { assetKey: 'crypto:FLIP', venue: 'binance', annRate: flipBn, rate: flipBn / 1095, intervalH: 8, spreadBps: 4.0, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
-    { assetKey: 'crypto:FLIP', venue: 'bybit', annRate: flipBy, rate: flipBy / 1095, intervalH: 8, spreadBps: 4.2, spread1kBps: null, spread100kBps: null, takerFeeBps: 5.5 },
+    { assetKey: 'crypto:CAP', venue: 'binance', identity: legIdentity({ assetKey: 'crypto:CAP', venue: 'binance', contractSymbol: 'CAPUSDT', quoteCurrency: 'USDT', scaled: false }), annRate: 0.82 + wave, rate: (0.82 + wave) / 1095, intervalH: 8, spreadBps: 3.2, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
+    { assetKey: 'crypto:CAP', venue: 'bybit', identity: legIdentity({ assetKey: 'crypto:CAP', venue: 'bybit', contractSymbol: 'CAPUSDT', quoteCurrency: 'USDT', scaled: false }), annRate: 0.15 + wave * 0.4, rate: (0.15 + wave * 0.4) / 1095, intervalH: 8, spreadBps: 4.5, spread1kBps: null, spread100kBps: null, takerFeeBps: 5.5 },
+    { assetKey: 'crypto:CAP', venue: 'lighter', identity: legIdentity({ assetKey: 'crypto:CAP', venue: 'lighter', contractSymbol: 'CAP', quoteCurrency: 'USDC', scaled: false }), annRate: -0.05 + wave * 0.3, rate: (-0.05 + wave * 0.3) / 8760, intervalH: 1, spreadBps: 5.0, spread1kBps: null, spread100kBps: null, takerFeeBps: 2 },
+    { assetKey: 'crypto:CAP', venue: 'variational', identity: legIdentity({ assetKey: 'crypto:CAP', venue: 'variational', contractSymbol: 'CAP', quoteCurrency: 'USDC', scaled: false }), annRate: 0.11 + wave * 0.3, rate: (0.11 + wave * 0.3) / 8760, intervalH: 1, spreadBps: 4.0, spread1kBps: 5.2, spread100kBps: 14.0, takerFeeBps: 0 },
+    { assetKey: 'crypto:BTC', venue: 'binance', identity: legIdentity({ assetKey: 'crypto:BTC', venue: 'binance', contractSymbol: 'BTCUSDT', quoteCurrency: 'USDT', scaled: false }), annRate: 0.1095 + wave * 0.2, rate: 0.0001, intervalH: 8, spreadBps: 0.3, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
+    { assetKey: 'crypto:BTC', venue: 'okx', identity: legIdentity({ assetKey: 'crypto:BTC', venue: 'okx', contractSymbol: 'BTC-USDT-SWAP', quoteCurrency: 'USDT', scaled: false }), annRate: 0.085 + wave * 0.2, rate: 0.000078, intervalH: 8, spreadBps: 0.4, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
+    { assetKey: 'crypto:FLIP', venue: 'binance', identity: legIdentity({ assetKey: 'crypto:FLIP', venue: 'binance', contractSymbol: 'FLIPUSDT', quoteCurrency: 'USDT', scaled: false }), annRate: flipBn, rate: flipBn / 1095, intervalH: 8, spreadBps: 4.0, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
+    { assetKey: 'crypto:FLIP', venue: 'bybit', identity: legIdentity({ assetKey: 'crypto:FLIP', venue: 'bybit', contractSymbol: 'FLIPUSDT', quoteCurrency: 'USDT', scaled: false }), annRate: flipBy, rate: flipBy / 1095, intervalH: 8, spreadBps: 4.2, spread1kBps: null, spread100kBps: null, takerFeeBps: 5.5 },
   ], bucketAt);
 }
 // 预置两条自选：CAP（多 Bybit / 空 Binance，将触发 Lighter/Variational 更优腿推荐）与 FLIP（多 Bybit / 空 Binance，已方向反转）

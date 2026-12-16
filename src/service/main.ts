@@ -51,6 +51,7 @@ import type { VariationalFetcher } from '../vendor/variational-market.mjs';
 import { createNativeSpreadDetails, type NativeVenueMarket } from '../native-spread/details.ts';
 import { createNativeSpreadFunding } from '../native-spread/funding.ts';
 import { createNativeRules } from '../native-spread/rules.ts';
+import { fundingSignal, type FundingQuoteReader } from '../native-spread/funding-guard.ts';
 import { PASSWORD_FILE, hashPassword, loadPasswordHash, type PasswordHash } from '../login-password.ts';
 import { MONITOR_OUTBOX_FILE, createNotifier, sendFeishu, type EventRow, type Notifier } from './feishu.ts';
 import { buildDirectAlertPayload, buildTextAlertPayload, type FeishuCard } from './feishu-card.ts';
@@ -190,7 +191,7 @@ function nativeVenueMarket(market: VenueMarketSource): NativeVenueMarket {
 }
 
 /** Builds the connectors and the executor on an open store and takes the writer lease. */
-export async function wireService(config: ServiceConfig, secrets: ServiceSecrets, store: ReturnType<typeof openStore>, { fetchImpl, now = Date.now, log = (line: string) => process.stderr.write(`${line}\n`), leaseWaitMs = LEASE_WAIT_MS, oil, getOilRules, variationalConnector, hyperliquidConnector, venueConnectors = [], enableNativeSpreads, syncVariationalAccount, syncHyperliquidAccount, syncVenueAccounts, configuredExternalVenues, checkExternalNativeConflict }: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response>; now?: () => number; log?: (line: string) => void; leaseWaitMs?: number; oil?: OilRuntime; getOilRules?: () => OilRulesRuntime | undefined; variationalConnector?: VenueConnector; hyperliquidConnector?: VenueConnector; venueConnectors?: readonly VenueConnector[]; enableNativeSpreads?: boolean; syncVariationalAccount?: (executor: Executor) => void; syncHyperliquidAccount?: (executor: Executor) => void; syncVenueAccounts?: (executor: Executor) => void; configuredExternalVenues?: () => readonly Venue[]; checkExternalNativeConflict?: (symbol: string, venues: readonly Venue[]) => void } = {}): Promise<ServiceWiring> {
+export async function wireService(config: ServiceConfig, secrets: ServiceSecrets, store: ReturnType<typeof openStore>, { fetchImpl, now = Date.now, log = (line: string) => process.stderr.write(`${line}\n`), leaseWaitMs = LEASE_WAIT_MS, oil, getOilRules, variationalConnector, hyperliquidConnector, venueConnectors = [], enableNativeSpreads, syncVariationalAccount, syncHyperliquidAccount, syncVenueAccounts, configuredExternalVenues, checkExternalNativeConflict, fundingQuote }: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response>; now?: () => number; log?: (line: string) => void; leaseWaitMs?: number; oil?: OilRuntime; getOilRules?: () => OilRulesRuntime | undefined; variationalConnector?: VenueConnector; hyperliquidConnector?: VenueConnector; venueConnectors?: readonly VenueConnector[]; enableNativeSpreads?: boolean; syncVariationalAccount?: (executor: Executor) => void; syncHyperliquidAccount?: (executor: Executor) => void; syncVenueAccounts?: (executor: Executor) => void; configuredExternalVenues?: () => readonly Venue[]; fundingQuote?: FundingQuoteReader; checkExternalNativeConflict?: (symbol: string, venues: readonly Venue[]) => void } = {}): Promise<ServiceWiring> {
   const budget = new RequestBudget({ ...config.budget, now });
   const client = new AsterClient({ budget, ...(fetchImpl ? { fetchImpl } : {}) });
   // With oil or Variational / screener, enable native spreads and register available connectors.
@@ -198,7 +199,9 @@ export async function wireService(config: ServiceConfig, secrets: ServiceSecrets
   const connectors = [...(oil?.connectors ?? []), ...(variationalConnector ? [variationalConnector] : []), ...(hyperliquidConnector ? [hyperliquidConnector] : []), ...venueConnectors];
   let readHynixPeers: ReturnType<typeof executorHynixPeers> | undefined;
   const executor: Executor = createExecutor({ store, connectors, environment: 'mainnet', now,
-    ...(nativeSpreads ? { nativeRules: createNativeRules } : {}),
+    ...(nativeSpreads ? { nativeRules: (db, hooks) => createNativeRules(db, {
+      ...hooks, funding: pair => fundingQuote ? fundingSignal(pair, fundingQuote, now()) : null,
+    }) } : {}),
     ...(checkExternalNativeConflict ? { checkExternalNativeConflict } : {}),
     checkHynixRebalance(venue, key, held) {
       const rules = getOilRules?.();
@@ -721,6 +724,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
   ];
   try {
     wiring = await wireService(config, secrets, store, {
+      fundingQuote: (venue, symbol) => monitor?.perpetual?.fundingQuote(venue, symbol),
       ...(fetchImpl ? { fetchImpl } : {}),
       ...(leaseWaitMs === undefined ? {} : { leaseWaitMs }),
       ...(oil ? { oil, getOilRules: () => oilRules } : {}),

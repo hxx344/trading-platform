@@ -19,6 +19,7 @@ import {
   round2,
   venueDisplayName,
   type FundingArbCategory,
+  type FundingArbEconomicsParams,
   type FundingArbExecMode,
   type FundingArbHistoryPoint,
   type FundingArbHours,
@@ -46,8 +47,8 @@ export const FUNDING_ARB_ALERTS_PATH = '/api/funding-arb/alerts';
 export const FUNDING_ARB_ALERTS_CONFIG_PATH = '/api/funding-arb/alerts/config';
 export const FUNDING_ARB_ALERTS_TEST_PATH = '/api/funding-arb/alerts/test';
 
-export const FUNDING_ARB_POLL_MS = 15_000;
-export const FUNDING_ARB_DETAIL_POLL_MS = 15_000;
+export const FUNDING_ARB_POLL_MS = 6_000;
+export const FUNDING_ARB_DETAIL_POLL_MS = 8_000;
 export const FUNDING_ARB_ALERTS_POLL_MS = 30_000;
 export const FUNDING_ARB_READ_TIMEOUT_MS = 15_000;
 
@@ -59,9 +60,33 @@ export function fundingArbDetailHash(assetKey: string): string {
   return `#/funding-arb/${parsed.category}/${parsed.symbol}`;
 }
 
+export const scenarioFields = [
+  ['notional', '单腿金额 (U)', 1, 10_000_000],
+  ['holdingHours', '持有 (小时)', 1, 168],
+  ['leverage', '杠杆 (倍)', 1, 20],
+  ['bufferPct', '保证金缓冲 (%)', 0, 100],
+  ['slippageBps', '额外滑点 (bp)', 0, 1000],
+] as const;
+
+export function scenarioValues(source: Partial<FundingArbEconomicsParams>): FundingArbEconomicsParams {
+  const out = {} as FundingArbEconomicsParams;
+  for (const [key, , min, max] of scenarioFields) {
+    const value = source[key];
+    out[key] = typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max
+      && (key !== 'holdingHours' || Number.isInteger(value)) ? round2(value) : DEFAULT_FUNDING_ARB_QUERY[key];
+  }
+  return out;
+}
+
+function scenarioSearch(source: Partial<FundingArbEconomicsParams>) {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(scenarioValues(source))) params.set(key, String(value));
+  return params;
+}
+
 export function buildFundingArbStatePath(query: Partial<FundingArbStateQuery>): string {
   const q: FundingArbStateQuery = { ...DEFAULT_FUNDING_ARB_QUERY, ...query };
-  const params = new URLSearchParams();
+  const params = scenarioSearch(q);
   params.set('viewMode', q.viewMode);
   params.set('window', q.window);
   params.set('execMode', q.execMode);
@@ -80,7 +105,7 @@ export function buildFundingArbStatePath(query: Partial<FundingArbStateQuery>): 
   return `${FUNDING_ARB_STATE_PATH}?${params.toString()}`;
 }
 
-export function buildFundingArbDetailPath(options: {
+export function buildFundingArbDetailPath(options: Partial<FundingArbEconomicsParams> & {
   assetKey: string;
   longVenue?: FundingArbVenueId | null;
   shortVenue?: FundingArbVenueId | null;
@@ -89,7 +114,7 @@ export function buildFundingArbDetailPath(options: {
   varTier?: FundingArbVarTier;
   paybackBasis?: FundingArbPaybackBasis;
 }): string {
-  const params = new URLSearchParams();
+  const params = scenarioSearch(options);
   params.set('assetKey', options.assetKey);
   if (options.longVenue) params.set('longVenue', options.longVenue);
   if (options.shortVenue) params.set('shortVenue', options.shortVenue);

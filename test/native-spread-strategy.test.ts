@@ -9,6 +9,8 @@ import { checkQuoteFresh, reject, type Confirm, type Quote } from '../src/contra
 import { createExecutor, DEFAULT_BUDGETS } from '../src/executor.ts';
 import type { NativeOpenStrategyId, NativeTicket } from '../src/native-contracts.ts';
 import { createNativeRules } from '../src/native-spread/rules.ts';
+import { fundingSignal } from '../src/native-spread/funding-guard.ts';
+import type { PerpetualQuote } from '../src/vendor/perpetual-types.ts';
 import { SIM_ACCOUNTS } from '../src/simulation.ts';
 import type { openStore, Store } from '../src/store.ts';
 import { bindAccounts, createHarness, SESSION, settle, type Harness } from './harness.ts';
@@ -19,6 +21,7 @@ const confirm = (previewId: string): Confirm => ({ previewId, requestId: randomU
 
 interface LegacyNative { createExecutor: typeof createExecutor; createNativeRules: typeof createNativeRules; openStore: typeof openStore }
 interface Controls {
+  funding?: { identity: string; gapPct: number } | null;
   restart(): void;
   rollback(legacy: LegacyNative): void;
   pause(): void;
@@ -56,6 +59,7 @@ async function fixture(run: (h: Harness, controls: Controls) => Promise<void>) {
         rules = createNativeRules(db, {
           ...hooks,
           monotonicNow: () => controls.monotonicAt,
+          funding: () => controls.funding ?? null,
           async preview(...args) {
             readingPreview = true;
             try {
@@ -146,6 +150,89 @@ const sustainedLadder = { ...manual, quantity: '0', automation: { ...oldAutomati
   ladder: { minOrderUsdt: '10', maxOrderUsdt: '400', repeat: false, levels: [
     { openPercent: '1', closePercent: '0.2', targetUsdt: '1000' }, { openPercent: '2', closePercent: '1', targetUsdt: '2000' },
   ] } } };
+
+const funding = { openAnnPct: 30, closeAnnPct: 10, exitSpreadCapPercent: '1.1' };
+const guarded = { ...manual, automation: { ...oldAutomation, funding } };
+
+test('资金费开仓须同合约新鲜信号，预览期间回落不受理，重启和旧版降级保留保护', () => fixture(async (h, controls) => {
+  const automation = (f: typeof funding) => ({ ...manual, automation: { ...oldAutomation, funding: f } });
+  for (const f of [{ ...funding, closeAnnPct: 31 }, { ...funding, openAnnPct: NaN }, { ...funding, exitSpreadCapPercent: '0.1' }]) {
+    await assert.rejects(h.ex.nativePreview(automation(f), SESSION), { code: 'native_funding' });
+  }
+  const unavailable = await h.ex.nativePreview(guarded, SESSION);
+  assert.throws(() => h.ex.startNative(confirm(unavailable.id), SESSION), { code: 'native_funding' });
+  controls.funding = { identity: 'first', gapPct: 25 };
+  const plan = await h.ex.nativePreview(guarded, SESSION);
+  h.ex.startNative(confirm(plan.id), SESSION);
+  const stored = JSON.parse(String(h.store.db.prepare('SELECT json FROM native_spread_rules WHERE id=?').get(plan.id)!.json));
+  assert.equal(stored.phase, 'review');
+  assert.deepEqual(stored.ticket.automation, oldAutomation);
+  controls.restart();
+  await sample(h);
+  assert.equal(controls.submitted.length, 0);
+  controls.funding = { identity: 'first', gapPct: 32 };
+  controls.afterPreview = () => { controls.funding = null; };
+  await sample(h);
+  assert.equal(controls.submitted.length, 0);
+  controls.afterPreview = undefined;
+  controls.funding = { identity: 'first', gapPct: 30 };
+  await sample(h);
+  assert.equal(controls.submitted.length, 1);
+  assert.equal((await settle(h, h.ex.nativeState().jobs[0]!.id)).status, 'completed');
+  controls.restart();
+  await sample(h);
+  controls.funding = { identity: 'first', gapPct: 8 };
+  h.bybit.setBook(manual.symbol, { bid: '100999', ask: '101000' });
+  await sample(h);
+  assert.equal(controls.submitted.length, 1);
+  h.bybit.setBook(manual.symbol, { bid: '99990', ask: '99991' });
+  controls.afterPreview = () => { controls.funding = { identity: 'first', gapPct: 42 }; };
+  await sample(h);
+  assert.equal(controls.submitted.length, 1);
+  controls.afterPreview = undefined;
+  controls.funding = { identity: 'first', gapPct: 8 };
+  await sample(h);
+  assert.equal(controls.submitted.length, 2);
+  const close = h.ex.nativeState().jobs.find(j => j.action === 'close')!;
+  assert.equal((await settle(h, close.id)).status, 'completed');
+  await sample(h);
+  assert.equal(h.ex.nativeState().rules[0]!.phase, 'ended');
+}));
+
+test('资金费缺失仍能按常规价差平仓，合约换代不新开', () => fixture(async (h, controls) => {
+  controls.funding = { identity: 'first', gapPct: 42 };
+  const plan = await h.ex.nativePreview(guarded, SESSION);
+  h.ex.startNative(confirm(plan.id), SESSION);
+  await sample(h);
+  await settle(h, h.ex.nativeState().jobs[0]!.id);
+  await sample(h);
+  controls.funding = null;
+  h.bybit.setBook(manual.symbol, { bid: '99010', ask: '99012' });
+  await sample(h);
+  await settle(h, h.ex.nativeState().jobs.find(j => j.action === 'close')!.id);
+  await sample(h);
+  h.bybit.setBook(manual.symbol, { bid: '99990', ask: '99991' });
+  controls.funding = { identity: 'first', gapPct: 42 };
+  const next = await h.ex.nativePreview(guarded, SESSION);
+  h.ex.startNative(confirm(next.id), SESSION);
+  controls.funding = { identity: 'other', gapPct: 80 };
+  await sample(h);
+  assert.equal(controls.submitted.length, 2);
+  assert.equal(h.ex.nativeState().rules.find(r => r.id === next.id)!.phase, 'review');
+}));
+
+test('资金费信号按各腿周期计算，拒绝过期、错币、错约和已到期的结算时点', () => {
+  const now = Date.now();
+  const read = (exchange: string, symbol: string): PerpetualQuote => ({
+    exchange, symbol, base: 'BTC', assetClass: 'crypto', historyIdentity: exchange, quoteCurrency: 'USDT',
+    fundingAt: now, bidAskAt: now, receivedAt: now, sourceTime: now, transport: 'ws', nextFundingAt: now + 1_000,
+    bid: 2, ask: 3, mark: 2, last: 2, fundingRate: 0.0001, fundingIntervalHours: exchange === 'binance' ? 8 : 1,
+  });
+  assert.ok(Math.abs(fundingSignal(manual, read, now)!.gapPct - 76.65) < 1e-8);
+  for (const patch of [{ fundingAt: now - 120_001 }, { nextFundingAt: now }, { quoteCurrency: 'USDC' }, { delisting: true }, { symbol: 'XBTUSDT' }, { multiplier: 10 }]) {
+    assert.equal(fundingSignal(manual, (e, s) => ({ ...read(e, s), ...patch }), now), null);
+  }
+});
 
 test('金额梯度切档重新累计 30 秒，持仓时再加仓也需持续达标，减仓不等开仓计时', () => fixture(async (h, controls) => {
   const plan = await h.ex.nativePreview(sustainedLadder, SESSION);

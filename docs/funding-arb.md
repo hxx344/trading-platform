@@ -4,7 +4,7 @@
 
 - **行为**　机会榜按目标单腿金额和持有期估算扣费收益，对入围组合按需核验深度。区分双腿结算时刻、历史覆盖、观察与可测算组合。以当时能看到的行情留档，追踪掉榜和缺数样本。详情对齐费差、开平基差和模拟净收益。持仓核算区分实际收付和估算，比较续持、平仓与换腿。按账户预算分配资金，自动开平仓沿用原生跨所规则，必须先预览并明确启动。
 - **影响面与文件**　涉及 `src/funding-arb/` 的行情、指标、独立 SQLite 记录、告警和会话接口，`src/vendor/variational-stats.ts`、`src/var-screener/` 的公开时间，`web/src/FundingArb*`、表单、图表和样式，以及原生跨所规则、资金费组合、资产账本的关联入口和对应测试。执行器仍是唯一写者，监控采集不得触发交易，私有持仓不得进入公共样本、飞书卡片或只读令牌。
-- **失败与回滚**　关键数据缺失、错币、换约、过期、深度不足或结算存在缺口时，明确说明未核实，不把缺失收益算为零。新增存储与旧表兼容，历史不足等待新样本。回退至 `v0.290.0`（`5a167103`）前停止新增规则，核对在途请求和规则持仓，完成平仓或人工接管，停服备份数据目录后回退程序。旧版无法使用新规则条件，不让旧版本接管活跃新规则。
+- **失败与回滚**　关键数据缺失、错币、换约、过期、深度不足或结算存在缺口时，明确说明未核实，不把缺失收益算为零。新增存储与旧表兼容，历史不足等待新样本。回退至 `v0.291.0`（`c444328c`）前停止新增规则，核对在途请求和规则持仓，完成平仓或人工接管，停服备份数据目录后回退程序。旧版无法使用新规则条件，不让旧版本接管活跃新规则。
 - **边界**　不改安装方式，不自动划款，不在升级时启用交易，不接管其他策略或无法证明归属的仓位。真实账户、实际成交滑点与长期收益另在运行后验证。本轮离线替身覆盖两端报价、历史缺口、重启、回撤、持仓归因、预算和自动规则失败路径，浏览器覆盖桌面和手机。
 
 ### 审查补充边界
@@ -23,7 +23,7 @@
 
 ## 2. 风险定级、范围与回滚
 
-- 风险等级为 R3，涉及持仓显示、持久化和原生规则条件。回滚基线为 `v0.290.0`，按上节先核对规则归属和在途任务。
+- 风险等级为 R3，涉及持仓显示、持久化和原生规则条件。回滚基线为 `v0.291.0`，按上节先核对规则归属和在途任务。
 - 账户数据只进入已登录用户按需打开的持仓与分配页签。模拟与分配均不占用执行账户，只有在原生交易页明确确认后才会启动规则。
   - 不为每一个候选组合直连交易所。后台复用合约行情监控已有的按合约限速、持久化和增量回补，详情可按需核验；
   - 不把 `/api/funding-arb/*` 加入 `src/read-token.ts`；全部接口仅限已登录网页会话（`request.access === 'session'`），只读令牌一律返回 `403 read_only`。
@@ -32,13 +32,13 @@
 
 **机会榜** 默认按保守净额分层，已核深度且正收益优先，其次为一档估算正收益、非正收益和仅观察组合。每币最优先比可用性，查看纯年化排名可用全部组合。列表和详情共用 `notional`（单腿 1–1000 万 U，默认 1000）、`holdingHours`（整数 1–168，默认 72）、`leverage`（1–20，默认 1）、`bufferPct`（0–100，默认 20）、`slippageBps`（0–1000，默认 2）。按各腿下一结算和周期计算收付次数，取当前与历史两个情景中较低的收入，扣往返手续费、点差、额外滑点和已核实的两倍入场深度冲击。假设基差不变，初始基差不直接计利润。首次回本按离散收付时点计算。双腿占用按两倍名义金额除杠杆后加缓冲。无完整历史只作观察。
 
-深度复用行情监控的限流读接口，列表按需探测前列及待核项，详情按目标金额读取。超过 10 秒、错约或不完整时不宣称深度可用。Var 只用所选报价档，不用小额替代大额。稳定度的本地样本覆盖率按 15 分钟含两端计算，低于 80% 或连续缺失超过两小时标短样本。3d 和 7d 短样本不评级，24h 沿用预警最低样本数，连续缺失超两小时不评级。自选和样本均绑定合约身份，旧库无身份的历史桶不参与，既有自选首次见到有效双腿时绑定。更优腿告警逐项核对切换成本与回本时间。
+深度复用行情监控的限流读接口，列表按需探测前列及待核项，详情按目标金额读取。超过 10 秒、错约或不完整时不宣称深度可用。Var 只用所选报价档，不用小额替代大额。稳定度的本地样本覆盖率按 15 分钟含两端计算，低于 80% 或连续缺失超过两小时标短样本。3d 和 7d 短样本不评级，24h 沿用预警最低样本数，冷启动时展示开头缺口，窗口中间或末端连续缺失超两小时不评级。自选和样本均绑定合约身份，旧库无身份的历史桶不参与，既有自选首次见到有效双腿时绑定。更优腿告警逐项核对切换成本与回本时间。
 
 **详情与机会复盘** 展示 6h、24h、3d、7d、30d 已结算年化。没有足够结算事件时留空。三个图共享时间和光标，数据缺口断线。连续正费差、完整区间的寿命中位数与历史回本率依据本地采样。历史平仓估值和最差连续 24h 使用双 USDT 一档与已结算资金费，实际费率记录按单腿等名义估算，盘口盈亏和手续费用等基础币数量。
 
-每 6 小时首次可见快照固定旧年化榜、默认金额一档净额榜各每币前十和全部自选，记录在 `arb_cohorts`、`arb_trials`，保留 30 天。旧榜按原实时费差选腿，不套用新分层。跟踪 24、72、168 小时平仓结果，即使掉榜也保留。每组首位加测 1000 和 10000 U 深度。未成交和缺数不参与均值。退出价格宽限 5 分钟，结算有延迟时固定退出证据再等待最多 20 小时。回撤只统计 15 分钟一档路径齐全的样本，规模衰减只比较时间对齐的同组双档。复盘属于模拟，和具体账户盈亏分开。
+每 6 小时首次可见快照固定旧年化榜、默认金额一档净额榜各前十个标的的最优对和全部自选，记录在 `arb_cohorts`、`arb_trials`，保留 30 天。旧榜按原实时费差选腿，不套用新分层。跟踪 24、72、168 小时平仓结果，即使掉榜也保留。每组首位加测 1000 和 10000 U 深度。未成交和缺数不参与均值。退出价格宽限 5 分钟，结算有延迟时固定退出证据再等待最多 20 小时。回撤只统计 15 分钟一档路径齐全的样本，规模衰减只比较时间对齐的同组双档。复盘属于模拟，和具体账户盈亏分开。
 
-**持仓与分配** 在浏览器内核对 Binance、Bybit、OKX 资产账本双 USDT 持仓。只有唯一匹配且数量、成交时间、现金流均可核对的周期才合计实收。原生账户独立展示，不能凭掩码跨来源认领。按一档估算立即退出、当前费率续持 72 小时和换一腿后相对续持的增量，提示近强平或预期收息非正，私有提醒仅在持仓页。预算分配在当前页与自选范围内按每币一组、固定名义金额求解，按户限制占用与敞口，最多保留 256 个候选状态，截断时提示。手工账户和同所多户仅用于规划。执行入口见 [原生资金费规则](native-spread.md)。
+**持仓与分配** 在浏览器内核对 Binance、Bybit、OKX 资产账本双 USDT 持仓。三个场所都响应且已配置账户完整时，只有唯一匹配且数量、成交时间、现金流均可核对的周期才合计实收。实收未覆盖最近结算时不计算立即平仓净额。原生账户独立展示，不能凭掩码跨来源认领。按一档估算立即退出、当前费率续持 72 小时和换一腿后相对续持的增量，提示近强平或预期收息非正，私有提醒仅在持仓页。预算分配在当前页与自选范围内按每币一组、固定名义金额求解，按户限制占用与敞口，最多保留 256 个候选状态，截断时提示。手工账户和同所多户仅用于规划。执行入口见 [原生资金费规则](native-spread.md)。
 
 ## 3. 数据源与 12 所标准化
 
@@ -89,14 +89,14 @@
    - **回本天数**按所选口径 `paybackBasis` 计算。`hist` 依次取双腿已结算净年化、充分的本地样本均值、当前 `netAnn`。`current` 始终用实时费差。有效历史为零或负值时不改用实时值。
      `paybackDays = (roundTripBps / 10_000) / (basisAnn / 365)`（仅当 `costComplete && basisAnn > 0` 计算，否则为 `null`）；在 `paybackAsc` 排序中，`costComplete === false` 永远排在完整估算之后。
 3. **实时开/平仓基差（盘口级）**：
-   - 仅当两腿均有新鲜正买卖价、未倒挂，且中间价比值 `mid_short / mid_long` 处于 `[0.5, 2.0]` 防护区间（防止 1000x / 拆股未对齐造成虚假基差）时计算：
+   - 仅当两腿均有新鲜正买卖价、未倒挂，盘口时差不超过 5 秒，且中间价比值 `mid_short / mid_long` 处于 `[0.5, 2.0]` 防护区间（防止 1000x / 拆股未对齐造成虚假基差）时计算：
      - 开仓基差（买 `long.ask`、卖 `short.bid`）：`openSpreadBps = ((short.bid - long.ask) / midRef) * 10_000`；
      - 平仓基差（卖 `long.bid`、买 `short.ask`）：`closeSpreadBps = ((long.bid - short.ask) / midRef) * 10_000`；
      - `midRef = (longMid + shortMid) / 2`；不同结算币（如 `USDT` 对 `USDC`）置 `crossCurrency = true` 并在界面提示。
 4. **单腿 15 分钟桶历史与任意对稳定性分级**：
    - 复用与 `src/var-screener/funding-store.ts` 一致的窗口与稳定性口径，但底层改为**按单腿 `(asset_key, venue, bucket_at)` 持久化**（相比按 $C(k,2)$ 对落盘体积缩小 5–6 倍，支持事后零回填评估任意两所组合）；
    - 对任意 `(longVenue, shortVenue)` 按双指针取两腿在窗口 `[refBucketAt - windowMs, refBucketAt]` 内的交集桶，计算带符号序列 `d_i = ann_short(t_i) - ann_long(t_i)` 的均值 `meanDiff`、中位数 `medianDiff`、样本标准差 `stdDiff`、四分位距 `iqrDiff`、极值 `minDiff/maxDiff`、主方向占比 `sameDirPct`、死区翻号次数 `flips`（`FLIP_DEADBAND_ABS = 0.005`）、`directionFlipped`（历史主方向与当前净费差反向且均超死区）；
-   - 窗口充分性与分级阈值：
+   - 本地窗口还需满足第 2 节的覆盖率和最大漏采限制。最低样本数及分级如下。
      - `24h`：至少 16 桶且跨度 ≥ 4h（高稳翻号 ≤ 1、中稳 ≤ 4）；
      - `3d`：至少 48 桶且跨度 ≥ 12h（高稳 ≤ 1、中稳 ≤ 4）；
      - `7d`：至少 96 桶且跨度 ≥ 24h（高稳 ≤ 2、中稳 ≤ 6）；
@@ -128,8 +128,9 @@
 
 独立 SQLite 文件 `funding-arb.sqlite` 位于数据目录（WAL、`synchronous=NORMAL`、`busy_timeout=2000`、`cache_size=-2048`、`journal_size_limit=8388608`）：
 
-- `leg_funding_samples (asset_key, venue, bucket_at, ann_rate, rate, interval_h, spread_bps, spread_1k_bps, spread_100k_bps, taker_fee_bps)`：`WITHOUT ROWID`，主键 `(asset_key, venue, bucket_at)`，二级索引 `idx_leg_funding_bucket(bucket_at)`；保留 **8 天**，每小时自动清理并执行 `PRAGMA wal_checkpoint(PASSIVE)`；
-- `watchlist_pairs`：最多 **50** 条自选对，唯一约束 `(asset_key, long_venue, short_venue)`，支持每对自定义备注、告警总开关、费差收窄阈值、开/平仓基差提醒阈值；
+- `leg_funding_samples (asset_key, venue, bucket_at, ann_rate, rate, interval_h, spread_bps, spread_1k_bps, spread_100k_bps, taker_fee_bps, contract_id, observed_at, bid, ask, book_at)`：`WITHOUT ROWID`，主键 `(asset_key, venue, bucket_at)`，二级索引 `idx_leg_funding_bucket(bucket_at)`；保留 **8 天**，每小时自动清理并执行 `PRAGMA wal_checkpoint(PASSIVE)`；
+- 新增 `funding_contracts` 关联单腿合约身份，`arb_cohorts` 和 `arb_trials` 分别记录入榜条件和模拟进出结果。未拿到有效深度按缺数处理，只有盘口证实容量不足才算未成交。
+- `watchlist_pairs` 新增 `long_identity` 与 `short_identity`。最多 **50** 条自选对，唯一约束 `(asset_key, long_venue, short_venue)`，支持每对自定义备注、告警总开关、费差收窄阈值、开/平仓基差提醒阈值；
 - `alert_config`：单例行 `id = 1`，带乐观锁 `revision`；
 - `alert_state`：按 `rule_key` 持久化迟滞武装状态 `armed`、上次触发时间 `last_triggered_at`、上次数值与元信息（如连续翻号计数），服务重启不丢冷却与迟滞状态；
 - `alert_history`：保留最近 **100** 条触发与投递记录。
@@ -172,6 +173,8 @@
 - **实盘跳转**：对支持原生跨所实盘的标的与两所（复用 `web/src/native-spread-form.ts` 规则，过滤 Kraken / 缩放 / 退市 / 未核实股票；对 `variational` 股票腿使用 `knownEquityTickerOf(ticker) === ticker` 核验、`rh-lighter` 股票腿结算币为 `USDG`，并将 `entropy` 股票腿映射为 `hyperliquid`），提供一键跳转 `#/native-spread/<BASE>USDT/<long>/<short>`。
 
 ## 9. 验证与实施记录
+
+本轮见 [资金费收益、复盘与交易规则审查](reviews/2026-12-17-funding-arb-returns.md)。以下保留初始接入与历史版本记录。
 
 - **审查记录**：初始接入审查见 [docs/reviews/2026-12-16-funding-arb.md](reviews/2026-12-16-funding-arb.md)，已结算历史接入审查见 [docs/reviews/2026-12-16-funding-arb-settled.md](reviews/2026-12-16-funding-arb-settled.md)，优先回补、显式回补状态与跨周期已结算稳定度审查见 [docs/reviews/2026-12-16-funding-arb-history-stability.md](reviews/2026-12-16-funding-arb-history-stability.md)。
 - **本机验证（Windows）**：`pnpm check`、`pnpm build:web`、`test/funding-arb.test.ts`、`test/funding-arb-alerts.test.ts`、`web/test/funding-arb-form.test.mjs`、`web/test/api.test.mjs`、`test/web-css.test.ts`、`test/any-signal.test.ts`、`test/architecture.test.ts`、`test/executor-modules.test.ts`、`test/workspace-nav.test.ts`、`test/read-view.test.ts`、`test/read-token.test.ts`，以及真实无头浏览器套件 `web/browser/loading.test.mjs`、`web/browser/sidebar.test.mjs`、`web/browser/funding-arb.test.mjs`（9/9，含 `1280×800` 与 `390×844`、首屏包预算、28 项侧栏零滚动、CSP 与 409 冲突重载）全部通过。

@@ -227,6 +227,9 @@ fails '清单版本.*不一致' bash "$release/install-watch.sh" --version v99.1
 sed -i '1s/ v99\.1\.1 / v99.1.2 /' "$release/SHA256SUMS"
 fails '签名' bash "$release/install-watch.sh"
 cp "$fixture/release/download/v99.1.2/SHA256SUMS" "$release/"
+ci_sign_release "$release" v99.1.0 main_watch.py install-watch.sh
+fails '低于已验证版本' bash "$release/install-watch.sh"
+ci_sign_release "$release" v99.1.1 main_watch.py install-watch.sh
 printf '\n# changed after the checksum list was made\n' >> "$release/main_watch.py"
 rm -rf /opt/main-watch/sources/*
 fails 'SHA-256 与校验清单不一致' bash "$release/install-watch.sh"

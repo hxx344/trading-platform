@@ -309,6 +309,7 @@ usage() { sed -n '2,55p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 # TP_PAGE_UPGRADE_GUARD=1
 # A verified installer with this capability enforces --upgrade-from under .install.lock.
 version=''
+explicit_version=0
 upgrade_from=''
 package_dir=''
 import_workbench=0
@@ -373,7 +374,7 @@ while (($#)); do
     --mev-owner) [[ $# -ge 2 && -n "$2" ]] || usage 2; mev_owner=$2; shift 2 ;;
     --mev-worker-url) [[ $# -ge 2 && -n "$2" ]] || usage 2; mev_worker_url=$2; shift 2 ;;
     --mev-worker-id) [[ $# -ge 2 && -n "$2" ]] || usage 2; mev_worker_id=$2; shift 2 ;;
-    --version) [[ $# -ge 2 && -n "$2" ]] || usage 2; version=$2; shift 2 ;;
+    --version|--latest-version) [[ $# -ge 2 && -n "$2" ]] || usage 2; version=$2; explicit_version=0; if [[ $1 == --version ]]; then explicit_version=1; fi; shift 2 ;;
     --upgrade-from) [[ $# -ge 2 && -n "$2" ]] || usage 2; upgrade_from=$2; shift 2 ;;
     --package) [[ $# -ge 2 && -n "$2" ]] || usage 2; package_dir=$2; shift 2 ;;
     -h|--help) usage 0 ;;
@@ -748,10 +749,16 @@ else
   else
     if [[ -n "$version" ]]; then base="$RELEASE_BASE/download/$version"; source_label="版本 $version"; else base="$RELEASE_BASE/latest/download"; source_label='最新正式版'; fi
     fetch "$base/SHA256SUMS" "$work_dir/SHA256SUMS"
-    if [[ $version == v0.296.0 ]] && ((!page_upgrade)); then legacy_pin=1
+    if ((explicit_version)) && [[ $version == v0.296.0 ]] && ((!page_upgrade)); then legacy_pin=1
     else fetch "$base/SHA256SUMS.sig" "$work_dir/SHA256SUMS.sig"; fi
   fi
   verify_release_manifest "$work_dir" "$legacy_pin"
+  # The bootstrap pins the resolved latest tag. Only an explicit --version or --package allows a downgrade.
+  if ((!explicit_version)) && [[ -z $package_dir && -f "$APP_DIR/current/VERSION" ]]; then
+    read -r installed_tag _ <"$APP_DIR/current/VERSION" || fail '读取已装版本失败。'
+    [[ $installed_tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail '已装版本格式无效。'
+    printf '%s\n' "$installed_tag" "$release_version" | LC_ALL=C sort -V -C || fail "最新发布 $release_version 低于已装版本 $installed_tag，回退请显式指定 --version。"
+  fi
   # 页面助手和安装器分别下载清单，两次读到的内容必须完全一致。
   if [[ -v TP_VERIFIED_SUMS_SHA256 ]]; then
     [[ $TP_VERIFIED_SUMS_SHA256 =~ ^[a-fA-F0-9]{64}$ && $(sha256sum <"$work_dir/SHA256SUMS") == "${TP_VERIFIED_SUMS_SHA256,,}  -" ]] ||

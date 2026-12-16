@@ -24,7 +24,7 @@ export interface NodeHardwareCard {
   detail: string;
 }
 
-const VERIFIED_BOOTSTRAP = "b=$(curl -qfsSL --proto '=https' --max-time 60 https://github.com/hxx344/trading-platform/releases/download/v0.297.0/bootstrap.sh) && [ \"$(printf '%s\\n' \"$b\" | sha256sum)\" = 'a96dbb83d01a86021a7cf42874cb3cca8c9eb9da174d8c94735e44aaf6c22ede  -' ] && bash -c \"$b\" --";
+const VERIFIED_BOOTSTRAP = "b=$(curl -qfsSL --proto '=https' --max-time 60 https://github.com/hxx344/trading-platform/releases/download/v0.297.0/bootstrap.sh) && [ \"$(printf '%s\\n' \"$b\" | sha256sum)\" = 'af14a5304eba0634d3029c81b655d8f721d3fd964282e07b6f7210218dd29d71  -' ] && bash -c \"$b\" --";
 export const DEFAULT_OWNER_PLACEHOLDER = '0x<冷钱包利润收款地址>';
 export const DEFAULT_PUBLIC_RPC_PLACEHOLDER = 'https://<以太坊主网专用RPC地址>';
 

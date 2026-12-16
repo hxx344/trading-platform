@@ -82,6 +82,7 @@ trusted_ancestors() {
 }
 
 version=''
+explicit_version=0
 package_dir=''
 uninstall=0
 opt_listen=''
@@ -112,7 +113,7 @@ while (($#)); do
     --reth-group) [[ $# -ge 2 && -n "$2" ]] || usage 2; opt_reth_group=$2; has_reth_group=1; shift 2 ;;
     --key-stdin) key_stdin=1; shift ;;
     --control-token-stdin) control_token_stdin=1; shift ;;
-    --version) [[ $# -ge 2 && -n "$2" ]] || usage 2; version=$2; shift 2 ;;
+    --version|--latest-version) [[ $# -ge 2 && -n "$2" ]] || usage 2; version=$2; explicit_version=0; if [[ $1 == --version ]]; then explicit_version=1; fi; shift 2 ;;
     --package) [[ $# -ge 2 && -n "$2" ]] || usage 2; package_dir=$2; shift 2 ;;
     --uninstall) uninstall=1; shift ;;
     -h|--help) usage 0 ;;
@@ -298,10 +299,16 @@ else
   if [[ -n "$version" ]]; then base="$RELEASE_BASE/download/$version"; source_label="版本 $version"
   else base="$RELEASE_BASE/latest/download"; source_label='最新正式版'; fi
   fetch "$base/SHA256SUMS" "$work_dir/SHA256SUMS" || fail '下载 SHA256SUMS 失败。'
-  if [[ $version == v0.296.0 ]]; then legacy_pin=1
+  if ((explicit_version)) && [[ $version == v0.296.0 ]]; then legacy_pin=1
   else fetch "$base/SHA256SUMS.sig" "$work_dir/SHA256SUMS.sig" || fail '下载发布签名 SHA256SUMS.sig 失败。'; fi
 fi
 verify_release_manifest "$work_dir" "$legacy_pin"
+# The bootstrap pins the resolved latest tag. Only an explicit --version or --package allows a downgrade.
+if ((!explicit_version)) && [[ -z $package_dir && -f "$APP_DIR/current/VERSION" ]]; then
+  read -r installed_tag _ <"$APP_DIR/current/VERSION" || fail '读取已装版本失败。'
+  [[ $installed_tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail '已装版本格式无效。'
+  printf '%s\n' "$installed_tag" "$release_version" | LC_ALL=C sort -V -C || fail "最新发布 $release_version 低于已装版本 $installed_tag，回退请显式指定 --version。"
+fi
 expected=${release_hashes[trading-platform.tar.gz]:-}
 [[ -n "$expected" ]] || fail '校验清单里没有 trading-platform.tar.gz 的 SHA-256。'
 

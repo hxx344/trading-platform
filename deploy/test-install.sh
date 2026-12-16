@@ -191,7 +191,7 @@ bootstrap_fixture() (
 )
 for name in install.sh install-watch.sh install-mev-worker.sh; do
   bootstrap_fixture "$name" && status=0 || status=$?
-  check "引导器核验 $name 并传入清单版本" '[[ $status -eq 0 && $(cat "$boot/site/ran") == "$name --version $base_tag fixture" ]] && cmp -s "$boot/assets/$name" "$boot/site/$name"'
+  check "引导器核验 $name 并传入清单版本" '[[ $status -eq 0 && $(cat "$boot/site/ran") == "$name --latest-version $base_tag fixture" ]] && cmp -s "$boot/assets/$name" "$boot/site/$name"'
 done
 bootstrap_fixture install.sh --set-password --password-stdin && status=0 || status=$?
 check '引导器保留仅修改配置的参数与标准输入' '[[ $status -eq 0 && $(cat "$boot/site/ran") == "install.sh --set-password --password-stdin fixture" ]]'
@@ -419,6 +419,26 @@ assert_page_dirs() {
   grep -Fq -- "--keys-file $TP_DEX_CONF_DIR/keys.env" "$unit_dir/trading-platform-dex.service"
 }
 read -r original_tag _ <"$first/VERSION"
+# The only pre-signature release. Use the exact published manifest and a dummy archive:
+# the trusted manifest reaches the archive check, a modified one must fail before that.
+mkdir "$tmp/legacy"
+cat >"$tmp/legacy/SHA256SUMS" <<'SUMS'
+cb0adc88293f497f0d21141a7638b4b590ceb88d37836015bb8a1a3c65696047  trading-platform.tar.gz
+a19acd033ce3441778df19cc134f949013322a3ab0f5122e34d0cc72657ee3fa  install.sh
+70b42f586e1922af35dbfb1fdf2e961df3fcb4ab5136b9b8849d2ded199be5de  install-watch.sh
+c08473445e75a66af5608543b4fc6fc99e506417ec54e924c8dc992dc6c38cbc  install-mev-worker.sh
+94e68e21e98d0b58dc02ef367126e905a6ca02ef16a4263a9f07da90b7859225  main_watch.py
+SUMS
+touch "$tmp/legacy/trading-platform.tar.gz"
+run_release "$tmp/legacy" --version v0.296.0 && status=0 || status=$?
+check '显式历史回退允许固定清单但仍核对程序包' '[[ $status -ne 0 ]] && grep -q "程序包 SHA-256 与校验清单不一致" "$tmp/out"'
+run --package "$tmp/legacy" && status=0 || status=$?
+check '历史回退例外不适用于离线包' '[[ $status -ne 0 ]] && grep -q "缺少签名" "$tmp/out"'
+run_release "$tmp/legacy" --latest-version v0.296.0 && status=0 || status=$?
+check '自动解析的版本不能使用无签名回退例外' '[[ $status -ne 0 ]] && grep -q "SHA256SUMS.sig" "$tmp/out"'
+printf '\n' >>"$tmp/legacy/SHA256SUMS"
+run_release "$tmp/legacy" --version v0.296.0 && status=0 || status=$?
+check '历史回退拒绝清单变动且保留原版本' '[[ $status -ne 0 && $(readlink -f "$TP_APP_DIR/current") == "$first" ]] && grep -q "固定摘要不一致" "$tmp/out"'
 run_release "$tmp/b" --version v9999.0.3 && status=0 || status=$?
 check '命令行指定版本时拒绝另一版本的有效签名' '[[ $status -ne 0 && "$(readlink -f "$TP_APP_DIR/current")" == "$first" ]] && grep -q "清单版本.*不一致" "$tmp/out"'
 run_release "$tmp/b" --version v9999.0.3 --upgrade-from "$original_tag" && status=0 || status=$?
@@ -445,6 +465,8 @@ run_release "$tmp/a" --version v9999.0.1 --upgrade-from "$original_tag" && statu
 check '锁内发现命令行已切到更高版本，拒绝过期页面请求' '[[ $status -ne 0 && "$(readlink -f "$TP_APP_DIR/current")" == "$second" ]] && grep -q "当前版本为 v9999.0.2，请重新确认" "$tmp/out"'
 run_release "$tmp/a" --version "$original_tag" --upgrade-from v9999.0.2 && status=0 || status=$?
 check '页面即使提供当前起始版本也不能降级' '[[ $status -ne 0 && "$(readlink -f "$TP_APP_DIR/current")" == "$second" ]] && grep -q "须高于已装版本" "$tmp/out"'
+run_release "$tmp/a" --latest-version "$original_tag" && status=0 || status=$?
+check '引导器解析的 latest 不得自动降级' '[[ $status -ne 0 && "$(readlink -f "$TP_APP_DIR/current")" == "$second" ]] && grep -q "低于已装版本" "$tmp/out"'
 run_release "$tmp/a" --version "$original_tag" && status=0 || status=$?
 check '命令行显式指定 --version 可装回上一版本' '[[ $status -eq 0 && "$(readlink -f "$TP_APP_DIR/current")" == "$first" ]]'
 
@@ -763,6 +785,18 @@ run_mev_worker_checks() {
   sed -i '1s/.$/a/' "$tmp/altered/SHA256SUMS"
   bash "$package/install-mev-worker.sh" --package "$tmp/altered" >"$tmp/out" 2>&1 && status=0 || status=$?
   check 'MEV Worker 命中缓存仍拒绝篡改过的发布清单' '[[ $status -ne 0 ]] && grep -q "签名" "$tmp/out"'
+  ci_sign_release "$tmp/altered" v9998.0.0 trading-platform.tar.gz
+  mkdir "$tmp/bin"
+  cat >"$tmp/bin/curl" <<'SH'
+#!/bin/bash
+for arg in "$@"; do
+  case "$arg" in */latest/download/SHA256SUMS*) cp -- "$TMPDIR/altered/${arg##*/}" "${!#}"; exit ;; esac
+done
+exit 1
+SH
+  chmod +x "$tmp/bin/curl"
+  PATH="$tmp/bin:$PATH" bash "$package/install-mev-worker.sh" >"$tmp/out" 2>&1 && status=0 || status=$?
+  check 'MEV Worker 拒绝 latest 返回较早的签名版本' '[[ $status -ne 0 ]] && grep -q "低于已装版本" "$tmp/out"'
   printf 'bad-token\n' | bash "$package/install-mev-worker.sh" --package "$package" --control-token-stdin >"$tmp/out" 2>&1 && status=0 || status=$?
   check 'install-mev-worker.sh 校验失败时保留原密钥文件' '[[ $status -ne 0 ]] && ! grep -q "bad-token" "$mw_etc/secrets.json"'
   mw_token2=mev_ctrl_token_rotated_9876543210abcdefghijklmnopqrstuvwxyz

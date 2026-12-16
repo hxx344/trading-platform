@@ -54,11 +54,11 @@ config=$etc/config
 command_path=/usr/local/bin/main-watch
 units=(main-watch.service main-watch.timer main-watch-heartbeat.service)
 
-args=("$@") source_dir='' source_revision='' version='' send_test=0 uninstall=0
+args=("$@") source_dir='' source_revision='' version='' explicit_version=0 send_test=0 uninstall=0
 settings=() webhook_set=0 webhook_stdin=0 secret_set=0 secret_stdin=0
 while (($#)); do
   case $1 in
-    --main|--checks|--webhook|--secret|--name|--threshold|--remind|--heartbeat-listen|--heartbeat-token|--version|--source|--revision)
+    --main|--checks|--webhook|--secret|--name|--threshold|--remind|--heartbeat-listen|--heartbeat-token|--version|--latest-version|--source|--revision)
       [[ $# -ge 2 ]] || die "$1 需要一个值"
       case $1 in
         --main)
@@ -72,7 +72,7 @@ while (($#)); do
         --remind) settings+=("REMIND_MINUTES=$2") ;;
         --heartbeat-listen) settings+=("HEARTBEAT_LISTEN=$2") ;;
         --heartbeat-token) settings+=("HEARTBEAT_TOKEN=$2") ;;
-        --version) [[ -n $2 ]] || die '--version 需要一个值'; version=$2 ;;
+        --version|--latest-version) [[ -n $2 ]] || die '--version 需要一个值'; version=$2; explicit_version=0; if [[ $1 == --version ]]; then explicit_version=1; fi ;;
         --source) source_dir=$2 ;;
         --revision) source_revision=$2 ;;
       esac
@@ -309,9 +309,21 @@ if [[ -z $source_dir ]]; then
   if [[ -n $version ]]; then base="$release_base/download/$version" label=$version; else base="$release_base/latest/download" label=latest; fi
   download "$base/SHA256SUMS" "$scratch/SHA256SUMS" || die "下载校验清单失败：$base/SHA256SUMS"
   legacy_pin=0
-  if [[ $version == v0.296.0 ]]; then legacy_pin=1
+  if ((explicit_version)) && [[ $version == v0.296.0 ]]; then legacy_pin=1
   else download "$base/SHA256SUMS.sig" "$scratch/SHA256SUMS.sig" || die "下载发布签名失败：$base/SHA256SUMS.sig"; fi
   verify_release_manifest "$scratch" "$legacy_pin"
+  # main_watch.py may stay byte-identical for many releases. Remember the highest authenticated
+  # release of both files separately from the source cache, under the installation lock.
+  high_water="$root/.verified-version"
+  previous_tag=
+  if [[ -e $high_water ]]; then
+    read -r previous_tag <"$high_water" || die '读取巡检版本失败。'
+    [[ $previous_tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die '巡检版本格式无效。'
+    if ! printf '%s\n' "$previous_tag" "$release_version" | LC_ALL=C sort -V -C; then
+      ((explicit_version)) || die "最新发布 $release_version 低于已验证版本 $previous_tag，回退请显式指定 --version。"
+      high_water=''
+    fi
+  fi
   want_program=${release_hashes[main_watch.py]:-}
   want_installer=${release_hashes[install-watch.sh]:-}
   [[ -n $want_program && -n $want_installer ]] || die "该版本的发布里没有副服务器巡检文件（v0.47.0 起提供）。"
@@ -332,6 +344,10 @@ if [[ -z $source_dir ]]; then
     : > "$scratch/source/.source-complete"
     chmod -R go-w,a+rX "$scratch/source"
     mv -T "$scratch/source" "$source_dir"
+  fi
+  if [[ -n $high_water && $previous_tag != "$release_version" ]]; then
+    printf '%s\n' "$release_version" >"$scratch/version"
+    mv -fT -- "$scratch/version" "$high_water"
   fi
   # 只保留当前版本的源码缓存。
   find "$root/sources" -mindepth 1 -maxdepth 1 -type d ! -name "$(basename -- "$source_dir")" -exec rm -rf -- {} +

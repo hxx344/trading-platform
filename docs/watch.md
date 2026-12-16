@@ -73,7 +73,7 @@
 ### 副服务器
 
 ```bash
-b=$(curl -qfsSL --proto '=https' --max-time 60 https://github.com/hxx344/trading-platform/releases/download/v0.297.0/bootstrap.sh) && [ "$(printf '%s\n' "$b" | sha256sum)" = 'a96dbb83d01a86021a7cf42874cb3cca8c9eb9da174d8c94735e44aaf6c22ede  -' ] && bash -c "$b" -- install-watch.sh --heartbeat-listen 0.0.0.0:8792 --webhook <飞书机器人地址> --name 统一交易平台
+b=$(curl -qfsSL --proto '=https' --max-time 60 https://github.com/hxx344/trading-platform/releases/download/v0.297.0/bootstrap.sh) && [ "$(printf '%s\n' "$b" | sha256sum)" = 'af14a5304eba0634d3029c81b655d8f721d3fd964282e07b6f7210218dd29d71  -' ] && bash -c "$b" -- install-watch.sh --heartbeat-listen 0.0.0.0:8792 --webhook-stdin --name 统一交易平台 < /path/to/webhook
 ```
 
 - 配置有变化时，脚本结束会打印副服务器读取令牌及主服务器接入命令（经 `--watch-token-stdin` 读取，不在命令行参数回显令牌）。没打印时（例如只是升级），令牌可在副服务器 `/etc/main-watch/config` 的 `HEARTBEAT_TOKEN` 行查看。

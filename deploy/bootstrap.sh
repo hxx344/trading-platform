@@ -37,7 +37,7 @@ cp "$work/$name" "$work/copy"
 mv -fT -- "$work/copy" "./$name"
 # Configuration-only main commands intentionally stay on the currently installed release.
 if [[ $name != install.sh || $# == 0 ]]; then
-  pinned=(--version "$tag")
+  pinned=(--latest-version "$tag")
   for option in "$@"; do
     case "$option" in --version|--package|--source) pinned=(); break ;; esac
   done

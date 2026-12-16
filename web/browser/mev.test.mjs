@@ -203,7 +203,7 @@ test('MEV 远端未连通与本地启用向导页：零私钥泄漏、390px 零�
   await pSetup.goto(`${siteLocal.origin}/#/mev`);
   await pSetup.getByText('推荐生产架构：独立节点 Worker（主平台零私钥）').first().waitFor();
   await pSetup.getByText('展开完整节点与 Worker 部署指南').first().click();
-  await pSetup.getByText('sudo bash install-mev-worker.sh').first().waitFor();
+  await pSetup.locator('pre').filter({ hasText: /bootstrap\.sh.*sha256sum.*-- install-mev-worker\.sh/ }).first().waitFor();
   await checkLayout(pSetup, 'mobile-390:local-setup');
 });
 });

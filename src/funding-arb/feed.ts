@@ -7,6 +7,8 @@ import { ContractError } from '../contracts.ts';
 import type { FeishuCard } from '../service/feishu-card.ts';
 import type { PerpetualFundingHistoryReport } from '../vendor/perpetual-funding-history.ts';
 import { createSettledHistory, SETTLED_POLL_MS } from './settled.ts';
+import { createArbDepth, type DepthReader } from './depth.ts';
+import { legIdentity, watchMatches } from './tracking.ts';
 import { createExternalFundingCollector } from '../var-screener/external-funding.ts';
 import type { VarListingDetail } from '../var-screener/feed.ts';
 import type { VarScreenerView } from '../var-screener/model.ts';
@@ -40,6 +42,7 @@ import {
   round6,
   windowForHours,
   type FundingArbDetailView,
+  type FundingArbEconomicsParams,
   type FundingArbExecMode,
   type FundingArbHours,
   type FundingArbKpiSummary,
@@ -60,7 +63,7 @@ import {
 export const FUNDING_ARB_SAMPLE_MS = 60_000;
 export const FUNDING_ARB_REFRESH_COOLDOWN_MS = 10_000;
 
-export interface FundingArbPerpetualReader {
+export interface FundingArbPerpetualReader extends DepthReader {
   running(): boolean;
   liveQuotes(): readonly FundingArbRawPerpetualQuote[];
   fundingHistory?: (input: unknown) => Promise<PerpetualFundingHistoryReport>;
@@ -97,7 +100,7 @@ export interface FundingArbLoopContext {
   signal?: AbortSignal;
 }
 
-export interface FundingArbDetailOptions {
+export interface FundingArbDetailOptions extends Partial<FundingArbEconomicsParams> {
   longVenue?: FundingArbVenueId | null;
   shortVenue?: FundingArbVenueId | null;
   hours?: FundingArbHours;
@@ -192,6 +195,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
   };
 
   const history = createSettledHistory(() => options.perpetual?.(), now, stopController.signal, { onWake: wakeLoop });
+  const depth = createArbDepth(() => options.perpetual?.(), now, stopController.signal);
 
   function currentAlertConfig(): FundingArbAlertConfig {
     return decodeStoredAlertConfig(store.getAlertConfigRow().configJson);
@@ -212,6 +216,8 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       varDirectory: varDir,
       varScreenerView: varDir ? null : varScreenerFallback,
     });
+    store.bindWatchlist(snapshot);
+    history.setTracking(store.trackingTargets(snapshot.capturedAt));
     history.sync(snapshot, store.listWatchlist());
     latestSnapshot = snapshot;
     return snapshot;
@@ -224,6 +230,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       if (legs.length < 2) continue;
       for (const leg of legs) {
         samples.push({
+          identity: legIdentity(leg), bid: leg.bid, ask: leg.ask, bidAskAt: leg.bidAskAt, closed: leg.marketStatus !== 'open',
           assetKey: leg.assetKey,
           venue: leg.venue,
           annRate: leg.annualized,
@@ -240,9 +247,16 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     return store.recordBuckets(samples, snapshot.capturedAt);
   }
 
+  function matchingWatches(snapshot: FundingArbMarketSnapshot) {
+    return store.listWatchlist().filter(record => {
+      const legs = snapshot.byAsset.get(record.assetKey);
+      return watchMatches(record, legs?.find(l => l.venue === record.longVenue), legs?.find(l => l.venue === record.shortVenue));
+    });
+  }
+
   function evaluateWatchlist(
     snapshot: FundingArbMarketSnapshot,
-    optionsEval: { window: FundingArbWindow; execMode: FundingArbExecMode; varTier: FundingArbVarTier; paybackBasis: FundingArbPaybackBasis },
+    optionsEval: Partial<FundingArbEconomicsParams> & { window: FundingArbWindow; execMode: FundingArbExecMode; varTier: FundingArbVarTier; paybackBasis: FundingArbPaybackBasis },
     ts: number,
   ): WatchlistPairEvalView[] {
     const records = store.listWatchlist();
@@ -268,8 +282,12 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
         };
       }
 
+      if (!watchMatches(record, longLeg, shortLeg)) {
+        return { record, status: 'stale', statusNote: '合约身份已变更或未核实，暂停跟踪。请核对原合约后移除并重新添加。', opportunity: null, betterLeg: null };
+      }
       const opportunity = buildOpportunityRow(longLeg, shortLeg, legs.length, {
         ...optionsEval,
+        now: ts, lookupDepth: depth.lookup,
         lookupStability,
         lookupSettled,
         lookupSettledStatus,
@@ -303,7 +321,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
 
     const lookupSettled = history.lookup(ts);
     const lookupSettledStatus = history.status(ts);
-    const watchlistRecords = store.listWatchlist();
+    const watchlistRecords = matchingWatches(snapshot);
     const watchlistMap = new Map<string, string>();
     for (const r of watchlistRecords) {
       watchlistMap.set(`${r.assetKey}\0${r.longVenue}\0${r.shortVenue}`, r.id);
@@ -384,7 +402,16 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     const snapshot = captureSyncSnapshot(varScreenerFallback);
     persistSnapshotBuckets(snapshot);
     await history.poll();
-    if (latestSnapshot === snapshot && !stopController.signal.aborted && !signal?.aborted) runAlertEvaluation(snapshot);
+    if (latestSnapshot === snapshot && !stopController.signal.aborted && !signal?.aborted) {
+      runAlertEvaluation(snapshot);
+      const ts = snapshot.capturedAt;
+      void store.track(snapshot, () => buildAllCandidatePairs(snapshot, {
+        ...DEFAULT_FUNDING_ARB_QUERY, now: ts,
+        lookupStability: (key, a, b, w) => store.pairStability(key, a, b, w, ts),
+        lookupSettled: history.lookup(ts),
+      }).allPairs, history.records, options.perpetual?.()?.exit ? depth.tracking : undefined, stopController.signal)
+        .catch(() => { if (!stopController.signal.aborted) log('跨所资金费复盘采集失败'); });
+    }
     return snapshot;
   }
 
@@ -399,7 +426,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     }
     const snapshot = latestSnapshot ?? captureSyncSnapshot();
 
-    const watchlistRecords = store.listWatchlist();
+    const watchlistRecords = matchingWatches(snapshot);
     const watchlistMap = new Map<string, string>();
     for (const r of watchlistRecords) {
       watchlistMap.set(`${r.assetKey}\0${r.longVenue}\0${r.shortVenue}`, r.id);
@@ -411,10 +438,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     const lookupSettled = history.lookup(ts);
     const lookupSettledStatus = history.status(ts);
     const { allPairs, multiVenueAssets } = buildAllCandidatePairs(snapshot, {
-      window: query.window,
-      execMode: query.execMode,
-      varTier: query.varTier,
-      paybackBasis: query.paybackBasis,
+      ...query, now: ts, lookupDepth: depth.lookup,
       lookupStability,
       lookupSettled,
       lookupSettledStatus,
@@ -423,9 +447,23 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
 
     const { totalFiltered, totalPages, rows } = filterAndPaginateOpportunities(allPairs, query);
     if (viewOpts?.touch) history.prioritize(rows, query.window);
+    let requested = 0, probed = false;
+    for (const row of rows) {
+      const legs = snapshot.byAsset.get(row.assetKey);
+      const a = legs?.find(leg => leg.venue === row.longVenue), b = legs?.find(leg => leg.venue === row.shortVenue);
+      if (!a || !b) continue;
+      row.trend = history.trend(a, b, ts);
+      if (viewOpts?.touch && (requested < 2 || (!probed && row.economics.depthStatus === 'pending')) && query.execMode === 'taker'
+        && !row.anyClosed && row.cost.complete && !row.book.crossCurrency && !row.stability?.directionFlipped) {
+        if (a.venue === 'variational' || b.venue === 'variational') continue;
+        requested++;
+        if (row.economics.depthStatus === 'pending') probed = true;
+        void depth.inspect(a, b, query.notional);
+      }
+    }
     const watchlist = evaluateWatchlist(
       snapshot,
-      { window: query.window, execMode: query.execMode, varTier: query.varTier, paybackBasis: query.paybackBasis },
+      query,
       ts,
     );
 
@@ -463,6 +501,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       historyMeta,
       kpi,
       query: { ...query, page: Math.max(1, Math.min(totalPages, query.page)) },
+      tracking: store.trackingReport(),
       totalFiltered,
       totalPages,
       rows,
@@ -519,7 +558,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
         }))
         .sort((a, b) => a.annualized - b.annualized);
 
-      const watchlistAll = store.listWatchlist();
+      const watchlistAll = matchingWatches(snapshot);
       const watchlistMatches = watchlistAll.filter(r => r.assetKey === parsed.assetKey);
       const watchlistMap = new Map<string, string>();
       for (const r of watchlistMatches) {
@@ -547,6 +586,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
             const l = a.annualized <= b.annualized ? a : b;
             const s = l === a ? b : a;
             candidates.push(buildOpportunityRow(l, s, assetLegs.length, {
+              ...detailOpts, now: ts, lookupSettled: history.lookup(ts), lookupDepth: depth.lookup,
               window,
               execMode,
               varTier,
@@ -556,7 +596,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
             }));
           }
         }
-        candidates.sort((a, b) => compareOpportunityRows(a, b, 'gapDesc'));
+        candidates.sort((a, b) => compareOpportunityRows(a, b, 'netDesc'));
         const top = candidates[0];
         if (top) {
           chosenLongVenue = top.longVenue;
@@ -566,14 +606,21 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
         }
       }
 
-      const settled = longLeg && shortLeg
-        ? await history.detail(longLeg, shortLeg, detailOpts.signal)
-        : null;
+      const notional = detailOpts.notional ?? DEFAULT_FUNDING_ARB_QUERY.notional;
+      const [settled] = await Promise.all([
+        longLeg && shortLeg ? history.detail(longLeg, shortLeg, detailOpts.signal) : null,
+        detailOpts.touch && longLeg && shortLeg ? depth.inspect(longLeg, shortLeg, notional) : undefined,
+      ]);
+      if (latestSnapshot !== snapshot && [longLeg, shortLeg].some(leg => leg
+        && !latestSnapshot?.byAsset.get(leg.assetKey)?.some(next => legIdentity(leg) === legIdentity(next)))) {
+        throw new ContractError(409, 'stale_pair', '查询期间合约变更，请刷新');
+      }
       const settledTs = now();
       const lookupSettled = history.lookup(settledTs);
       const lookupSettledStatus = history.status(settledTs);
       const selectedPair = longLeg && shortLeg
         ? buildOpportunityRow(longLeg, shortLeg, assetLegs.length, {
+            ...detailOpts, now: settledTs, lookupDepth: depth.lookup,
             window,
             execMode,
             varTier,
@@ -585,6 +632,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
           })
         : null;
 
+      if (selectedPair && longLeg && shortLeg) selectedPair.trend = history.trend(longLeg, shortLeg, settledTs);
       const betterLeg = longLeg && shortLeg
         ? evaluateBetterLegRecommendation(longLeg, shortLeg, assetLegs, {
             window,
@@ -615,6 +663,8 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
         paybackBasis,
         legs,
         selectedPair,
+        depth: longLeg && shortLeg ? depth.lookup(longLeg, shortLeg, notional) : null,
+        tracking: longLeg && shortLeg ? store.trackingDetail(longLeg, shortLeg, hours, settledTs, history.records, notional) : null,
         betterLeg,
         history: {
           stepMinutes: meta.stepMinutes,
@@ -666,7 +716,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     },
 
     saveWatchlist(input: SaveWatchlistPairInput): FundingArbStateView {
-      store.saveWatchlist(input, now());
+      store.saveWatchlist(input, now(), latestSnapshot ?? captureSyncSnapshot());
       writeEpoch++;
       history.setWatchlist(store.listWatchlist());
       return buildStateView();

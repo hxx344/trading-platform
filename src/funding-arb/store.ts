@@ -7,6 +7,11 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError } from '../contracts.ts';
+import { createTracker, emptyTrackingReport, type TrackingTarget } from './tracking-archive.ts';
+import {
+  legIdentity, trackingDetail,
+  type FundingArbTrackingDetail, type FundingArbTrackingReport, type TrackingDepth, type TrackingRecords,
+} from './tracking.ts';
 import {
   FUNDING_ARB_MAX_WATCHLIST,
   FUNDING_ARB_RETENTION_DAYS,
@@ -23,8 +28,11 @@ import {
   type FundingArbHistoryMeta,
   type FundingArbHistoryPoint,
   type FundingArbHours,
+  type FundingArbMarketSnapshot,
+  type FundingArbOpportunityRow,
   type FundingArbPairStability,
   type FundingArbVenueId,
+  type FundingArbVenueLeg,
   type FundingArbWindow,
   type WatchlistPairRecord,
 } from './types.ts';
@@ -36,6 +44,11 @@ const DEFAULT_HYDRATE_CHUNK_ROWS = 15_000;
 export interface LegBucketSample {
   assetKey: string;
   venue: FundingArbVenueId;
+  identity?: string;
+  bid?: number | null;
+  ask?: number | null;
+  bidAskAt?: number | null;
+  closed?: boolean;
   annRate: number;
   rate: number | null;
   intervalH: number | null;
@@ -115,6 +128,10 @@ CREATE TABLE IF NOT EXISTS leg_funding_samples (
   PRIMARY KEY (asset_key, venue, bucket_at)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_leg_funding_bucket ON leg_funding_samples(bucket_at);
+CREATE TABLE IF NOT EXISTS funding_contracts (
+  id INTEGER PRIMARY KEY,
+  identity TEXT NOT NULL UNIQUE
+);
 
 CREATE TABLE IF NOT EXISTS watchlist_pairs (
   id TEXT PRIMARY KEY,
@@ -166,8 +183,24 @@ CREATE INDEX IF NOT EXISTS idx_funding_arb_alert_history_at ON alert_history(at 
 
 const optFinite = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 
+// 旧表只增可空列，旧版本仍可读写。旧桶无合约身份，只在未指定身份的旧读取中可见。
+function migrate(opened: DatabaseSync): void {
+  const add = (table: string, columns: Record<string, string>) => {
+    const names = new Set(opened.prepare(`PRAGMA table_info(${table})`).all().map(row => row.name));
+    for (const [column, type] of Object.entries(columns)) {
+      if (!names.has(column)) opened.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+    }
+  };
+  add('leg_funding_samples', {
+    contract_id: 'INTEGER', observed_at: 'INTEGER', bid: 'REAL', ask: 'REAL', book_at: 'INTEGER',
+  });
+  add('watchlist_pairs', { long_identity: 'TEXT', short_identity: 'TEXT' });
+}
+
 /** 紧凑单腿时间序列（每点 2 个 Float64：[bucketAt, annRate]），消除大堆对象 GC 开销。 */
 class CompactLegSeries {
+  identity: string | null = null;
+  observedIdentity: string | null = null;
   data: Float64Array;
   length = 0;
 
@@ -254,8 +287,15 @@ export interface FundingArbStore {
     currentNow: number,
   ): { points: FundingArbHistoryPoint[]; stability: FundingArbPairStability | null };
   listWatchlist(): WatchlistPairRecord[];
-  saveWatchlist(input: SaveWatchlistPairInput, now: number): WatchlistPairRecord;
+  bindWatchlist(snapshot: FundingArbMarketSnapshot): void;
+  saveWatchlist(input: SaveWatchlistPairInput, now: number, snapshot?: FundingArbMarketSnapshot): WatchlistPairRecord;
   deleteWatchlist(id: string): boolean;
+  track(snapshot: FundingArbMarketSnapshot, rows: () => readonly FundingArbOpportunityRow[],
+    records: TrackingRecords, depth?: TrackingDepth, signal?: AbortSignal): Promise<void>;
+  trackingReport(): FundingArbTrackingReport;
+  trackingTargets(ts: number): TrackingTarget[];
+  trackingDetail(long: FundingArbVenueLeg, short: FundingArbVenueLeg, hours: FundingArbHours,
+    ts: number, records: TrackingRecords, amountUsd?: number): FundingArbTrackingDetail;
   getAlertConfigRow(): StoredAlertConfigRow;
   saveAlertConfigRow(configJson: string, expectedRevision: number, now: number): StoredAlertConfigRow;
   getAlertStates(): Map<string, StoredAlertRuleState>;
@@ -276,6 +316,8 @@ function rowToWatchlist(row: Record<string, unknown>): WatchlistPairRecord | nul
     category: parsed.category,
     longVenue: row.long_venue,
     shortVenue: row.short_venue,
+    longIdentity: typeof row.long_identity === 'string' ? row.long_identity : null,
+    shortIdentity: typeof row.short_identity === 'string' ? row.short_identity : null,
     note: typeof row.note === 'string' ? row.note : '',
     alertEnabled: Number(row.alert_enabled) !== 0,
     minGapAnnPct: optFinite(row.min_gap_ann_pct),
@@ -284,6 +326,11 @@ function rowToWatchlist(row: Record<string, unknown>): WatchlistPairRecord | nul
     createdAt: Number(row.created_at) || 0,
     updatedAt: Number(row.updated_at) || 0,
   };
+}
+
+function identityAt(snapshot: FundingArbMarketSnapshot | undefined, asset: string, venue: FundingArbVenueId) {
+  const leg = snapshot?.byAsset.get(asset)?.find(item => item.venue === venue);
+  return leg && leg.historyIdentity !== null ? legIdentity(leg) : null;
 }
 
 export function openFundingArbStore({
@@ -297,6 +344,11 @@ export function openFundingArbStore({
   const chunkRows = Math.max(1, Math.floor(hydrateChunkRows ?? DEFAULT_HYDRATE_CHUNK_ROWS));
 
   let db: DatabaseSync | null = null;
+  let tracker: ReturnType<typeof createTracker> | null = null;
+  let currentSnapshot: FundingArbMarketSnapshot | undefined;
+  const currentIdentities = new Map<string, string | null>();
+  const contracts = new Map<string, number>();
+  const identities = new Map<number, string>();
   let insertSampleStmt: ReturnType<DatabaseSync['prepare']> | null = null;
   let pruneSamplesStmt: ReturnType<DatabaseSync['prepare']> | null = null;
   let hydrateFirstStmt: ReturnType<DatabaseSync['prepare']> | null = null;
@@ -365,6 +417,32 @@ export function openFundingArbStore({
     return series;
   }
 
+  function activeSeries(assetKey: string, venue: FundingArbVenueId) {
+    const series = legsByAsset.get(assetKey)?.get(venue);
+    if (!series || series.observedIdentity !== series.identity) return;
+    if (currentSnapshot) {
+      const key = assetKey + '\0' + venue;
+      if (!currentIdentities.has(key)) currentIdentities.set(key, identityAt(currentSnapshot, assetKey, venue));
+      if (!series.identity || currentIdentities.get(key) !== series.identity) return;
+    }
+    return series;
+  }
+
+  function changeContract(series: CompactLegSeries, identity: string | null) {
+    series.observedIdentity = identity;
+    if (series.identity === identity) return;
+    // 同一场所换了代表合约，序列从新合约第一桶重新起算。重启恢复也遵循这个边界。
+    for (let i = 0; i < series.length; i++) {
+      const at = series.at(i);
+      const left = (bucketCounts.get(at) ?? 1) - 1;
+      if (left <= 0) bucketCounts.delete(at);
+      else bucketCounts.set(at, left);
+    }
+    if (series.length) recomputeBounds();
+    series.length = 0;
+    series.identity = identity;
+  }
+
   function pruneMemory(cutoff: number): boolean {
     let changed = false;
     for (const [assetKey, byVenue] of legsByAsset) {
@@ -417,6 +495,7 @@ export function openFundingArbStore({
       db = null;
     }
     insertSampleStmt = null;
+    tracker = null;
     pruneSamplesStmt = null;
     hydrateFirstStmt = null;
     hydrateNextStmt = null;
@@ -440,7 +519,7 @@ export function openFundingArbStore({
         : hydrateFirstStmt.iterate(hydrateCutoff, chunkRows);
       let count = 0;
       for (const raw of iter) {
-        const row = raw as { asset_key: string; venue: string; bucket_at: number; ann_rate: number };
+        const row = raw as { asset_key: string; venue: string; bucket_at: number; ann_rate: number; contract_id: number | null };
         count++;
         hydrateCursor = [row.asset_key, row.venue, row.bucket_at];
         if (!Number.isFinite(row.bucket_at) || !Number.isFinite(row.ann_rate) || !isFundingArbVenueId(row.venue)) {
@@ -452,6 +531,7 @@ export function openFundingArbStore({
           hydrateLastSeries = getOrCreateSeries(row.asset_key, row.venue);
         }
         if (row.bucket_at <= hydrateLastSeries.lastAt()) continue;
+        changeContract(hydrateLastSeries, row.contract_id === null ? null : (identities.get(row.contract_id) ?? null));
         hydrateLastSeries.push(row.bucket_at, row.ann_rate);
         bucketCounts.set(row.bucket_at, (bucketCounts.get(row.bucket_at) ?? 0) + 1);
         if (oldestBucketAt === null || row.bucket_at < oldestBucketAt) oldestBucketAt = row.bucket_at;
@@ -558,12 +638,18 @@ export function openFundingArbStore({
   }
 
   function ensureDb(loadExisting: boolean): boolean {
-    if (closed || !dbPath || openFailed) return false;
+    if (closed || openFailed) return false;
     if (db) return true;
     let opened: DatabaseSync | null = null;
     try {
-      opened = new DatabaseSync(dbPath);
+      opened = new DatabaseSync(dbPath ?? ':memory:');
       opened.exec(SCHEMA_SQL);
+      migrate(opened);
+      for (const row of opened.prepare('SELECT id, identity FROM funding_contracts').iterate()) {
+        contracts.set(String(row.identity), Number(row.id));
+        identities.set(Number(row.id), String(row.identity));
+      }
+      tracker = createTracker(opened, now, () => closed || openFailed);
       const maxRow = opened.prepare('SELECT MAX(bucket_at) AS max_bucket FROM leg_funding_samples').get() as
         | { max_bucket: number | null }
         | undefined;
@@ -575,19 +661,20 @@ export function openFundingArbStore({
       insertSampleStmt = opened.prepare(`
         INSERT OR IGNORE INTO leg_funding_samples (
           asset_key, venue, bucket_at, ann_rate, rate, interval_h,
-          spread_bps, spread_1k_bps, spread_100k_bps, taker_fee_bps
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          spread_bps, spread_1k_bps, spread_100k_bps, taker_fee_bps,
+          contract_id, observed_at, bid, ask, book_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       pruneSamplesStmt = opened.prepare('DELETE FROM leg_funding_samples WHERE bucket_at < ?');
       hydrateFirstStmt = opened.prepare(`
-        SELECT asset_key, venue, bucket_at, ann_rate
+        SELECT asset_key, venue, bucket_at, ann_rate, contract_id
         FROM leg_funding_samples
         WHERE +bucket_at >= ?
         ORDER BY asset_key ASC, venue ASC, bucket_at ASC
         LIMIT ?
       `);
       hydrateNextStmt = opened.prepare(`
-        SELECT asset_key, venue, bucket_at, ann_rate
+        SELECT asset_key, venue, bucket_at, ann_rate, contract_id
         FROM leg_funding_samples
         WHERE (asset_key, venue, bucket_at) > (?, ?, ?) AND +bucket_at >= ?
         ORDER BY asset_key ASC, venue ASC, bucket_at ASC
@@ -597,7 +684,7 @@ export function openFundingArbStore({
       loadMetadataFromDb(opened);
 
       db = opened;
-      persisted = true;
+      persisted = Boolean(dbPath);
       dbError = null;
       cacheVersion++;
       stabilityCache.clear();
@@ -632,7 +719,7 @@ export function openFundingArbStore({
   }
 
   // 若磁盘已存在库则启动即打开恢复（L214）；若目录存在但库尚不存在，延迟到首条写入再创建。
-  if (dbPath && existsSync(dbPath)) {
+  if (!dbPath || existsSync(dbPath)) {
     ensureDb(true);
   }
 
@@ -685,10 +772,8 @@ export function openFundingArbStore({
   ): FundingArbPairStability | null {
     if (longVenue === shortVenue) return null;
     if (hydrating) finishHydrateSync();
-    const byVenue = legsByAsset.get(assetKey);
-    if (!byVenue) return null;
-    const sLong = byVenue.get(longVenue);
-    const sShort = byVenue.get(shortVenue);
+    const sLong = activeSeries(assetKey, longVenue);
+    const sShort = activeSeries(assetKey, shortVenue);
     if (!sLong || !sShort || sLong.length === 0 || sShort.length === 0) return null;
 
     const refBucketAt = fundingArbBucketFloor(currentNow);
@@ -743,7 +828,7 @@ export function openFundingArbStore({
       if (closed || !Number.isFinite(at) || at <= 0 || samples.length === 0) return 0;
       const bucketAt = fundingArbBucketFloor(at);
       // L214 严格单调守卫：绝不覆写启动前已落盘的最大桶，也不向过去倒灌。
-      if (bootMaxBucketAt !== null && bucketAt <= bootMaxBucketAt) return 0;
+      if (bootMaxBucketAt !== null && bucketAt < bootMaxBucketAt) return 0;
       if (runMaxBucketAt !== null && bucketAt < runMaxBucketAt) return 0;
       if (hydrating) finishHydrateSync();
 
@@ -755,6 +840,8 @@ export function openFundingArbStore({
         if (seen.has(k)) continue;
         seen.add(k);
         const existing = legsByAsset.get(s.assetKey)?.get(s.venue);
+        if (existing) existing.observedIdentity = s.identity ?? null;
+        if (bucketAt === bootMaxBucketAt) continue;
         if (existing && bucketAt <= existing.lastAt()) continue;
         pending.push({ ...s, annRate: round6(s.annRate) });
       }
@@ -765,7 +852,13 @@ export function openFundingArbStore({
         try {
           db.exec('BEGIN IMMEDIATE');
           try {
+            const insertContract = db.prepare('INSERT INTO funding_contracts (identity) VALUES (?)');
             for (const s of pending) {
+              if (s.identity && !contracts.has(s.identity)) {
+                const id = Number(insertContract.run(s.identity).lastInsertRowid);
+                contracts.set(s.identity, id);
+                identities.set(id, s.identity);
+              }
               insertSampleStmt.run(
                 s.assetKey,
                 s.venue,
@@ -777,6 +870,11 @@ export function openFundingArbStore({
                 s.spread1kBps,
                 s.spread100kBps,
                 s.takerFeeBps,
+                s.identity ? contracts.get(s.identity)! : null,
+                at,
+                s.closed ? null : optFinite(s.bid),
+                s.closed ? null : optFinite(s.ask),
+                s.closed ? null : optFinite(s.bidAskAt),
               );
             }
             db.exec('COMMIT');
@@ -792,6 +890,7 @@ export function openFundingArbStore({
       for (const s of pending) {
         const series = getOrCreateSeries(s.assetKey, s.venue);
         if (bucketAt <= series.lastAt()) continue;
+        changeContract(series, s.identity ?? null);
         series.push(bucketAt, s.annRate);
         bucketCounts.set(bucketAt, (bucketCounts.get(bucketAt) ?? 0) + 1);
         if (oldestBucketAt === null || bucketAt < oldestBucketAt) oldestBucketAt = bucketAt;
@@ -832,10 +931,8 @@ export function openFundingArbStore({
     ): { points: FundingArbHistoryPoint[]; stability: FundingArbPairStability | null } {
       if (longVenue === shortVenue) return { points: [], stability: null };
       if (hydrating) finishHydrateSync();
-      const byVenue = legsByAsset.get(assetKey);
-      if (!byVenue) return { points: [], stability: null };
-      const sLong = byVenue.get(longVenue);
-      const sShort = byVenue.get(shortVenue);
+      const sLong = activeSeries(assetKey, longVenue);
+      const sShort = activeSeries(assetKey, shortVenue);
       if (!sLong || !sShort || sLong.length === 0 || sShort.length === 0) return { points: [], stability: null };
 
       const window = windowForHours(hours);
@@ -861,7 +958,28 @@ export function openFundingArbStore({
       return watchlistCache.map(r => ({ ...r }));
     },
 
-    saveWatchlist(input: SaveWatchlistPairInput, ts: number): WatchlistPairRecord {
+    bindWatchlist(snapshot: FundingArbMarketSnapshot): void {
+      currentSnapshot = snapshot;
+      currentIdentities.clear();
+      for (const record of watchlistCache) {
+        if (record.longIdentity && record.shortIdentity) continue;
+        const long = record.longIdentity ?? identityAt(snapshot, record.assetKey, record.longVenue);
+        const short = record.shortIdentity ?? identityAt(snapshot, record.assetKey, record.shortVenue);
+        if (long === record.longIdentity && short === record.shortIdentity) continue;
+        try {
+          if (dbPath) requireWritableDb().prepare(
+            'UPDATE watchlist_pairs SET long_identity = ?, short_identity = ? WHERE id = ?',
+          ).run(long, short, record.id);
+          record.longIdentity = long;
+          record.shortIdentity = short;
+        } catch (error) {
+          if (!openFailed) dropDb('自选合约身份更新失败，已降级为只读内存模式', error);
+          return;
+        }
+      }
+    },
+
+    saveWatchlist(input: SaveWatchlistPairInput, ts: number, snapshot = currentSnapshot): WatchlistPairRecord {
       const parsed = parseAssetKey(input.assetKey);
       if (!parsed) throw new ContractError(400, 'invalid_input', '无效的标的键 assetKey');
       if (input.longVenue === input.shortVenue) {
@@ -886,6 +1004,14 @@ export function openFundingArbStore({
         throw new ContractError(400, 'watchlist_limit', `自选对最多支持 ${FUNDING_ARB_MAX_WATCHLIST} 条`);
       }
 
+      const fixedIdentity = (venue: FundingArbVenueId) => {
+        // 编辑备注、更换另一腿都不能静默接管原场所新上市或不同计价的合约。
+        if (existingById?.assetKey === parsed.assetKey) {
+          if (existingById.longVenue === venue && existingById.longIdentity) return existingById.longIdentity;
+          if (existingById.shortVenue === venue && existingById.shortIdentity) return existingById.shortIdentity;
+        }
+        return identityAt(snapshot, parsed.assetKey, venue);
+      };
       const record: WatchlistPairRecord = {
         id: existingById?.id ?? randomUUID(),
         assetKey: parsed.assetKey,
@@ -893,6 +1019,8 @@ export function openFundingArbStore({
         category: parsed.category,
         longVenue: input.longVenue,
         shortVenue: input.shortVenue,
+        longIdentity: fixedIdentity(input.longVenue),
+        shortIdentity: fixedIdentity(input.shortVenue),
         note: (input.note ?? existingById?.note ?? '').trim(),
         alertEnabled: input.alertEnabled ?? existingById?.alertEnabled ?? true,
         minGapAnnPct: input.minGapAnnPct !== undefined ? input.minGapAnnPct : (existingById?.minGapAnnPct ?? null),
@@ -914,7 +1042,7 @@ export function openFundingArbStore({
               UPDATE watchlist_pairs
               SET asset_key = ?, symbol = ?, category = ?, long_venue = ?, short_venue = ?,
                   note = ?, alert_enabled = ?, min_gap_ann_pct = ?, open_spread_target_bps = ?,
-                  close_spread_target_bps = ?, updated_at = ?
+                  close_spread_target_bps = ?, updated_at = ?, long_identity = ?, short_identity = ?
               WHERE id = ?
             `).run(
               record.assetKey,
@@ -928,6 +1056,8 @@ export function openFundingArbStore({
               record.openSpreadTargetBps,
               record.closeSpreadTargetBps,
               record.updatedAt,
+              record.longIdentity ?? null,
+              record.shortIdentity ?? null,
               record.id,
             );
           } else {
@@ -935,8 +1065,8 @@ export function openFundingArbStore({
               INSERT INTO watchlist_pairs (
                 id, asset_key, symbol, category, long_venue, short_venue,
                 note, alert_enabled, min_gap_ann_pct, open_spread_target_bps,
-                close_spread_target_bps, created_at, updated_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                close_spread_target_bps, created_at, updated_at, long_identity, short_identity
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `).run(
               record.id,
               record.assetKey,
@@ -951,6 +1081,8 @@ export function openFundingArbStore({
               record.closeSpreadTargetBps,
               record.createdAt,
               record.updatedAt,
+              record.longIdentity ?? null,
+              record.shortIdentity ?? null,
             );
           }
         } catch (error) {
@@ -981,6 +1113,43 @@ export function openFundingArbStore({
       }
       watchlistCache = watchlistCache.filter(r => r.id !== id);
       return true;
+    },
+
+    async track(snapshot, rows, records, depth, signal) {
+      if (closed || openFailed || signal?.aborted) return;
+      if (!db) ensureDb(false);
+      try {
+        await tracker?.track(snapshot, rows, watchlistCache, records, depth, signal);
+      } catch (error) {
+        if (!closed && !openFailed) dropDb('前向跟踪写入失败，已降级为只读内存模式', error);
+      }
+    },
+
+    trackingReport() {
+      try {
+        return tracker?.report() ?? emptyTrackingReport();
+      } catch (error) {
+        dropDb('前向跟踪汇总读取失败，已降级为只读内存模式', error);
+        return emptyTrackingReport();
+      }
+    },
+
+    trackingTargets(ts) {
+      try {
+        return tracker?.targets(ts) ?? [];
+      } catch (error) {
+        dropDb('前向跟踪到期样本读取失败，已降级为只读内存模式', error);
+        return [];
+      }
+    },
+
+    trackingDetail(long, short, hours, ts, records, amountUsd = 1_000) {
+      try {
+        return trackingDetail(db, long, short, hours, ts, records, amountUsd);
+      } catch (error) {
+        dropDb('前向跟踪明细读取失败，已降级为只读内存模式', error);
+        return trackingDetail(null, long, short, hours, ts, () => undefined, amountUsd);
+      }
     },
 
     getAlertConfigRow(): StoredAlertConfigRow {
@@ -1091,6 +1260,7 @@ export function openFundingArbStore({
     close(): void {
       if (closed) return;
       closed = true;
+      tracker = null;
       stopHydrate();
       if (db) {
         try { db.exec('PRAGMA wal_checkpoint(PASSIVE)'); } catch { /* ignore */ }

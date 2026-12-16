@@ -44,7 +44,8 @@ function validatePlan(rule: Pick<Rule, 'principals' | 'held' | 'ticket'>, plan: 
     if (!binding || binding.accountKey !== leg.accountKey || binding.credentialVersion !== leg.credentialVersion || binding.accountMode !== leg.accountMode
       || binding.contractSize !== leg.instrument.contractSize || leg.venue !== (i === 0 ? rule.ticket.longVenue : rule.ticket.shortVenue) || leg.symbol !== rule.ticket.symbol
       || (leg.venue === 'gate' && (binding.gateQuantityUnit !== 'base' || leg.instrument.contractSize !== '1'))
-      || ((rule.ticket.automation.ladder || leg.venue === 'gate') && (binding.quantityStep !== leg.instrument.quantityStep || binding.assetClass !== (leg.instrument.assetClass ?? 'crypto')))) {
+      || (rule.ticket.automation.funding && binding.assetClass !== 'crypto')
+      || ((rule.ticket.automation.ladder || rule.ticket.automation.funding || leg.venue === 'gate') && (binding.quantityStep !== leg.instrument.quantityStep || binding.assetClass !== (leg.instrument.assetClass ?? 'crypto')))) {
       reject('native_binding', '原生规则的账户、合约或面值已变化，请核对', 409);
     }
     if (cmp(mul(leg.baseline, leg.instrument.contractSize), rule.held) !== 0) reject('native_position', '交易所同方向持仓与规则持有数量不符，请核对', 409);
@@ -64,7 +65,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     return row ? decode(row) : reject('native_rule', '找不到这条原生规则', 404);
   };
   const update = (rule: Rule) => {
-    const generation = inFlight(rule.phase) && !rule.stopping && (rule.ticket.automation.ladder || rule.ticket.automation.openStrategy === 'sustained-30s')
+    const generation = inFlight(rule.phase) && !rule.stopping && (rule.ticket.automation.funding || rule.ticket.automation.ladder || rule.ticket.automation.openStrategy === 'sustained-30s')
       ? (db.prepare('SELECT generation FROM writer WHERE id=1').get() as { generation: number } | undefined)?.generation : undefined;
     db.prepare('UPDATE native_spread_rules SET ended=?,json=? WHERE id=?').run(rule.phase === 'ended' ? 1 : 0, encodeRule(rule, generation), rule.id);
   };
@@ -78,7 +79,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     const monotonicAt = monotonicNow();
     return { wallAt: hooks.now(), monotonicAt };
   };
-  const view = ({ principals: _principals, pending, renewContinuation: _renewContinuation, ...rule }: Rule) => ({
+  const view = ({ principals: _principals, fundingIdentity: _identity, pending, renewContinuation: _renewContinuation, ...rule }: Rule) => ({
     ...rule, positionVerified: rule.positionVerified && !inFlight(rule.phase), jobId: pending?.jobId ?? rule.lastJob, observation: observations.get(rule.id) ?? null,
   });
   /** Called again inside the executor's confirm transaction, including for manual previews issued before the rule started. */
@@ -105,6 +106,11 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       const rule: Rule = { id: plan.id, ticket, principals: plan.legs.map(principal), positionVerified: true, held: '0', completed: 0, phase: 'waiting',
         stopping: false, pending: null, lastJob: null, note: '等待开仓阈值', createdAt: hooks.now() };
       validatePlan(rule, plan, 'open');
+      if (ticket.automation.funding) {
+        const signal = hooks.funding?.(ticket);
+        if (!signal?.identity || !Number.isFinite(signal.gapPct)) return reject('native_funding', '请先启用合约行情监控并核实两腿 USDT 加密永续、周期和新鲜资金费', 409);
+        rule.fundingIdentity = signal.identity;
+      }
       try {
         db.prepare('INSERT INTO native_spread_rules(id,request,session,ended,json) VALUES (?,?,?,0,?)').run(rule.id, body.requestId, session, encodeRule(rule));
       } catch (error) { rethrowCommandWrite(error); }
@@ -365,8 +371,21 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     const { books, advanced, timing } = continuous ? checkSources(rule.id, incoming, true)
       : { books: incoming, advanced: true, timing: { wallAt: hooks.now(), wallValidUntil: Infinity, monotonicAt: 0, monotonicValidUntil: Infinity } };
     observations.set(rule.id, { percent: spreadPercent(action, books), at: timing.wallAt, action });
+    const guard = spec.funding;
+    const fundingExit = !!guard && action === 'close' && !meetsThreshold(action, books, level.closePercent);
+    // Regular price-based exits remain available if the funding feed is interrupted.
+    const checkFunding = () => {
+      if (!guard || (action === 'close' && !fundingExit)) return;
+      const signal = hooks.funding?.(rule.ticket);
+      if (!signal?.identity || !Number.isFinite(signal.gapPct)) return reject('quote_incomplete', '等待双腿新鲜资金费与结算时间', 409);
+      if (signal.identity !== rule.fundingIdentity) return reject('native_binding', '资金费合约身份已变化，请核对持仓', 409);
+      if (action === 'open' ? signal.gapPct < guard.openAnnPct : signal.gapPct > guard.closeAnnPct) {
+        return reject('quote_incomplete', action === 'open' ? '等待开仓资金费差达标' : '等待平仓价差或退出费差达标', 409);
+      }
+    };
     let bounds: [string, string];
     if (action === 'open') {
+      checkFunding();
       let activeCheck = openChecks.get(rule.id);
       const key = level.openPercent + '/' + (move?.quantity ?? rule.ticket.quantity);
       if (activeCheck?.key !== key) {
@@ -379,7 +398,8 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       bounds = intent.bounds;
     } else {
       openChecks.delete(rule.id);
-      if (!meetsThreshold(action, books, level.closePercent)) return;
+      if (!meetsThreshold(action, books, fundingExit ? guard!.exitSpreadCapPercent : level.closePercent)) return;
+      checkFunding();
       bounds = spreadPrices(action, books);
     }
     const { automation: _spec, ...fixed } = rule.ticket;
@@ -396,10 +416,11 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     }
     hooks.fence(() => {
       if (!current()) return;
+      checkFunding();
       const sampleAcceptanceTime = observePreviewClock && continuousAcceptanceTime(rule.id, books, timing, observePreviewClock, plan.quoteEvidence);
       const jobId = acceptNativeIntent(hooks, { previewId: plan.id, requestId: randomUUID(), confirmLive: true }, session, sampleAcceptanceTime);
       rule.pending = { jobId, action, ...(move ? { quantity: ticket.quantity } : {}) }; rule.lastJob = jobId;
-      rule.phase = 'working'; rule.note = (move ? `第 ${move.index + 1} 档 · ${move.quantity} · ` : '') + (action === 'open' ? '开仓执行中' : '平仓执行中');
+      rule.phase = 'working'; rule.note = (move ? `第 ${move.index + 1} 档 · ${move.quantity} · ` : '') + (action === 'open' ? '开仓执行中' : fundingExit ? '费差收窄，平仓执行中' : '平仓执行中');
       // A job cannot survive without its owning rule's progress, or vice versa.
       update(rule);
     });

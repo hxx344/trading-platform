@@ -13,6 +13,7 @@ import {
 import { createFundingArbFeed, type FundingArbPerpetualReader } from '../src/funding-arb/feed.ts';
 import type { FundingArbRawPerpetualQuote } from '../src/funding-arb/snapshot.ts';
 import { openFundingArbStore, type StoredAlertRuleState } from '../src/funding-arb/store.ts';
+import { legIdentity } from '../src/funding-arb/tracking.ts';
 import {
   DEFAULT_FUNDING_ARB_QUERY,
   FUNDING_ARB_STEP_MS,
@@ -539,12 +540,14 @@ test('告警持久化、乐观锁 409、重启不重发与测试卡片 60s 冷�
   let clock = Date.UTC(2026, 11, 15, 12, 0, 0);
   const b0 = fundingArbBucketFloor(clock);
 
-  // 先种入 20 个高稳定 CAP 历史桶
+  // 覆盖完整 24h，合约身份与下方公开报价一致，重启后可以继续使用这段样本。
   const seed = openFundingArbStore({ dir, now: () => clock, asyncHydrate: false, log: () => {} });
-  for (let i = 19; i >= 0; i--) {
+  const bybit = legIdentity(makeLeg('CAP', 'bybit', 0.10));
+  const binance = legIdentity(makeLeg('CAP', 'binance', 0.80));
+  for (let i = 96; i >= 0; i--) {
     seed.recordBuckets([
-      { assetKey: 'crypto:CAP', venue: 'bybit', annRate: 0.10, rate: 0.10 / 1095, intervalH: 8, spreadBps: 3, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
-      { assetKey: 'crypto:CAP', venue: 'binance', annRate: 0.80, rate: 0.80 / 1095, intervalH: 8, spreadBps: 3, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
+      { assetKey: 'crypto:CAP', venue: 'bybit', identity: bybit, annRate: 0.10, rate: 0.10 / 1095, intervalH: 8, spreadBps: 3, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
+      { assetKey: 'crypto:CAP', venue: 'binance', identity: binance, annRate: 0.80, rate: 0.80 / 1095, intervalH: 8, spreadBps: 3, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
     ], b0 - i * FUNDING_ARB_STEP_MS);
   }
   seed.close();

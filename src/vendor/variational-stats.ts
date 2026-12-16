@@ -19,6 +19,8 @@ export interface VarStatsListing {
   totalOiUsd: number | null;
   fundingAnnualized: number | null;
   fundingIntervalS: number | null;
+  /** funding.next_timestamp 使用秒，目录统一为毫秒。旧快照或时间无效时缺省。 */
+  nextFundingAt?: number;
   spreadBaseBps: number | null;
   spread1kBps: number | null;
   spread100kBps: number | null;
@@ -226,6 +228,10 @@ export function parseVarStatsWithQuotes(input: unknown, receivedAt: number): { s
     const fundingIntervalS = rawInterval !== null && Number.isInteger(rawInterval) && rawInterval >= 3600 && rawInterval <= 86_400
       ? rawInterval
       : null;
+    const nextSeconds = decimal(fundingObj?.next_timestamp);
+    const nextFundingAt = nextSeconds !== null && Number.isSafeInteger(nextSeconds) ? nextSeconds * 1000 : null;
+    const validNext = nextFundingAt !== null && Number.isSafeInteger(nextFundingAt)
+      && nextFundingAt > receivedAt && nextFundingAt <= receivedAt + (fundingIntervalS ?? 86_400) * 1000 + 5_000;
 
     listings.push({
       ticker,
@@ -240,6 +246,7 @@ export function parseVarStatsWithQuotes(input: unknown, receivedAt: number): { s
       totalOiUsd,
       fundingAnnualized,
       fundingIntervalS,
+      ...(validNext ? { nextFundingAt } : {}),
       spreadBaseBps,
       spread1kBps,
       spread100kBps,

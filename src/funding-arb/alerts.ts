@@ -291,7 +291,8 @@ function historyLabel(row: FundingArbOpportunityRow, window: FundingArbWindow): 
 }
 
 function historyText(row: FundingArbOpportunityRow, window: FundingArbWindow): string {
-  return `${historyLabel(row, window)} ${row.historyMeanAnn === null ? '—' : fmtSignedPct(row.historyMeanAnn)}`;
+  const short = row.stability?.shortSample ? ` · 短样本，覆盖 ${row.stability.coveragePct}%` : '';
+  return `${historyLabel(row, window)} ${row.historyMeanAnn === null ? '—' : fmtSignedPct(row.historyMeanAnn)}${short}`;
 }
 
 function ensureCardWithinBudget(card: FeishuCard, fallbackTitle: string, fallbackText: string, template: FeishuCardTemplate, now: number): FeishuCard {
@@ -543,10 +544,15 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
 
     for (const row of allPairs) {
       // L228：休市或缺少充分历史时，跳过且不改变 armed 状态
-      if (row.anyClosed || row.historyMeanAnn === null) continue;
+      if (row.anyClosed || row.historyMeanAnn === null || row.book.ratioGuarded || !row.cost.complete) continue;
       if (!catSet.has(row.category)) continue;
       if (venueSet && (!venueSet.has(row.longVenue) || !venueSet.has(row.shortVenue))) continue;
 
+      // 榜单只生成当下费差为正的一侧。翻向后，原方向也必须按有符号的双重回落判断重武装。
+      const reverse = states.get(`opp:${row.assetKey}:${row.shortVenue}:${row.longVenue}`);
+      if (reverse && !reverse.armed && -row.netAnn < rearmDec && -row.historyMeanAnn < rearmDec) {
+        setUpdate({ ...reverse, armed: true, lastValue: -row.netAnn, updatedAt: now });
+      }
       const ruleKey = `opp:${row.assetKey}:${row.longVenue}:${row.shortVenue}`;
       const st = getState(states, ruleKey);
       const stab = row.stability;
@@ -736,6 +742,7 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
       const curShort = legs.find(l => l.venue === rec.shortVenue);
       if (curLong && curShort && curLong.marketStatus !== 'closed' && curShort.marketStatus !== 'closed') {
         const deltaDec = config.watchBetterLegDeltaPct / 100;
+        let highestLift = 0;
         const bestAlt = evaluateBetterLegRecommendation(curLong, curShort, legs, {
           window: config.oppWindow,
           execMode: 'taker',
@@ -743,16 +750,17 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
           lookupStability,
           lookupSettled,
           minLiftAnn: 0,
+          accept: candidate => {
+            // 迟滞沿用全部候选中的最大提升，触发只在合格候选中取优。
+            highestLift = Math.max(highestLift, candidate.liftAnn);
+            return candidate.liftAnn >= deltaDec
+              && (candidate.targetGrade === 'high' || candidate.targetGrade === 'medium')
+              && candidate.costComplete
+              && candidate.switchPaybackDays !== null
+              && candidate.switchPaybackDays <= config.watchBetterLegMaxPaybackDays;
+          },
         });
-        const qualifies = Boolean(
-          bestAlt
-          && bestAlt.liftAnn >= deltaDec
-          && (bestAlt.targetGrade === 'high' || bestAlt.targetGrade === 'medium')
-          && bestAlt.costComplete
-          && bestAlt.switchPaybackDays !== null
-          && bestAlt.switchPaybackDays <= config.watchBetterLegMaxPaybackDays,
-        );
-        if (qualifies && bestAlt) {
+        if (bestAlt) {
           if (st.armed && cooldownOk(st.lastTriggeredAt, betterCooldownMs, now)) {
             const targetDesc = `多 ${venueDisplayName(bestAlt.targetLongVenue)} / 空 ${venueDisplayName(bestAlt.targetShortVenue)}`;
             const basis = bestAlt.liftBasis === 'current' ? FUNDING_ARB_BASIS_LABEL.current
@@ -787,9 +795,9 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
             const meta = JSON.stringify({ targetLongVenue, targetShortVenue, liftBasis, window: config.oppWindow });
             setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: bestAlt.liftAnn, meta, updatedAt: now });
           }
-        } else if (!st.armed && (!bestAlt || bestAlt.liftAnn < deltaDec * BETTER_LEG_REARM_RATIO)) {
+        } else if (!st.armed && highestLift < deltaDec * BETTER_LEG_REARM_RATIO) {
           // 旧版未保存目标时沿用原判断。新触发须用原目标、窗口和数据来源证实回落。
-          const lift = st.meta ? previousLift(input, row, st.meta) : bestAlt?.liftAnn ?? 0;
+          const lift = st.meta ? previousLift(input, row, st.meta) : highestLift;
           if (lift !== null && lift < deltaDec * BETTER_LEG_REARM_RATIO) {
             setUpdate({ ...st, armed: true, lastValue: lift, updatedAt: now });
           }

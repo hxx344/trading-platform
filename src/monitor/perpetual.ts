@@ -401,6 +401,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
       const quote = liveBookQuote(`${exchange}:${symbol}`);
       return quote ? { bid: quote.bid!, ask: quote.ask!, at: quote.bidAskAt!, multiplier: quote.multiplier ?? 1 } : null;
     },
+    fundingQuote: (exchange: string, symbol: string) => liveBookQuote(`${exchange}:${symbol}`),
     /** Starts discovery and the connections; idempotent. */
     start(): void {
       if (running) return;

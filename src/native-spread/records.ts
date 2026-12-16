@@ -9,6 +9,7 @@ export interface Principal {
 }
 export type RuleTicket = NativeTicket & { automation: NativeAutomation };
 export interface Rule {
+  fundingIdentity?: string;
   id: string; ticket: RuleTicket; principals: Principal[]; phase: Phase; held: string; positionVerified: boolean; completed: number;
   stopping: boolean; pending: { action: Action; jobId: string; quantity?: string } | null; lastJob: string | null; note: string; createdAt: number;
   closeOnly?: true;
@@ -20,11 +21,13 @@ interface SustainedOpen {
   continuing?: { jobId: string; generation: number };
 }
 type StoredRule = Omit<Rule, 'renewContinuation'> & {
+  fundingGuard?: SustainedOpen & { funding: NonNullable<NativeAutomation['funding']>; openStrategy?: NativeOpenStrategyId };
   sustainedOpen?: SustainedOpen;
   amountLadder?: SustainedOpen & { ladder: NativeLadder; openStrategy?: NativeOpenStrategyId };
 };
 
 const legacyReviewNote = '持续开仓规则已暂停，请核对任务和两所持仓，再停止规则并接管。';
+const fundingReviewNote = '资金费规则已暂停，请核对任务和两所持仓，再停止规则并接管。';
 const ladderReviewNote = '金额梯度规则已暂停，请核对任务和两所持仓，再停止规则并接管。';
 export const gateReviewNote = 'Gate 旧规则的持仓数量单位未核实，请按原单及两所实际持仓人工核对，停止后重新预览。';
 export function unverifiedGateUnits(rule: Rule): boolean {
@@ -36,18 +39,19 @@ export function unverifiedGateUnits(rule: Rule): boolean {
 }
 
 export function encodeRule({ renewContinuation: _renewContinuation, ...rule }: Rule, writerGeneration?: number): string {
-  const { openStrategy, ladder, ...automation } = rule.ticket.automation;
-  if (!ladder && openStrategy !== 'sustained-30s') return JSON.stringify(rule);
+  const { openStrategy, ladder, funding, ...automation } = rule.ticket.automation;
+  if (!funding && !ladder && openStrategy !== 'sustained-30s') return JSON.stringify(rule);
   // v0.165.0 strictly parses the ticket and round-trips the enclosing rule fields.
   const stored: StoredRule = { ...rule, ticket: { ...rule.ticket, automation } };
   // Do not expose a sustainedOpen marker for ladders. v0.269.2 would resume a single-size rule.
   const recovery: SustainedOpen = {};
-  if (ladder) stored.amountLadder = Object.assign(recovery, { ladder, openStrategy });
+  if (funding) stored.fundingGuard = Object.assign(recovery, { funding, openStrategy });
+  else if (ladder) stored.amountLadder = Object.assign(recovery, { ladder, openStrategy });
   else stored.sustainedOpen = recovery;
   if (rule.phase === 'waiting' || rule.phase === 'holding') {
     recovery.resume = { phase: rule.phase, note: rule.note, positionVerified: rule.positionVerified };
     stored.phase = 'review';
-    stored.note = ladder ? ladderReviewNote : legacyReviewNote;
+    stored.note = funding ? fundingReviewNote : ladder ? ladderReviewNote : legacyReviewNote;
     stored.positionVerified = false;
   }
   if (rule.phase === 'working') {
@@ -73,12 +77,25 @@ export function decodeRule(json: string, ended: number, writerGeneration: number
 }
 
 function restoreRule(json: string, ended: number, writerGeneration: number | null): Rule {
-  const { sustainedOpen, amountLadder, ...stored } = JSON.parse(json) as StoredRule;
+  const { sustainedOpen, amountLadder, fundingGuard, ...stored } = JSON.parse(json) as StoredRule;
   const rule: Rule = stored;
   if (ended) rule.phase = 'ended';
-  const recovery = amountLadder ?? sustainedOpen;
+  const recovery = fundingGuard ?? amountLadder ?? sustainedOpen;
   if (!recovery) return rule;
-  if (amountLadder) {
+  if (fundingGuard) {
+    try {
+      const { funding, openStrategy } = fundingGuard;
+      const automation = parseNativeTicket({ ...rule.ticket, automation: { ...rule.ticket.automation, funding, openStrategy } }).automation;
+      if (!automation?.funding || !rule.fundingIdentity || amountLadder || sustainedOpen) throw new Error('资金费证据缺失');
+      rule.ticket.automation = automation;
+    } catch {
+      rule.stopping = true;
+      if (rule.phase !== 'working' && !ended) { rule.phase = 'review'; rule.stopping = false; }
+      rule.positionVerified = false;
+      rule.note = '资金费规则条件或合约身份异常，请人工核对';
+      return rule;
+    }
+  } else if (amountLadder) {
     try {
       const { ladder, openStrategy } = amountLadder;
       const automation = { ...rule.ticket.automation, ladder, ...(openStrategy !== undefined ? { openStrategy } : {}) };
@@ -95,7 +112,7 @@ function restoreRule(json: string, ended: number, writerGeneration: number | nul
     }
   } else rule.ticket.automation.openStrategy = 'sustained-30s';
   const { resume, continuing } = recovery;
-  if (rule.phase === 'review' && rule.note === (amountLadder ? ladderReviewNote : legacyReviewNote) && !rule.stopping && !rule.pending && resume &&
+  if (rule.phase === 'review' && rule.note === (fundingGuard ? fundingReviewNote : amountLadder ? ladderReviewNote : legacyReviewNote) && !rule.stopping && !rule.pending && resume &&
     resume.phase === (rule.held === '0' ? 'waiting' : 'holding')) {
     rule.phase = resume.phase;
     rule.note = resume.note;

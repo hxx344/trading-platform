@@ -265,7 +265,15 @@ export interface NativeForm extends NativePair {
   openStrategy?: NativeOpenStrategyId;
   sizingMode?: 'fixed' | 'ladder';
   ladder?: Omit<NativeLadder, 'sizing'>;
+  funding?: { openAnnPct: string; closeAnnPct: string; exitSpreadCapPercent: string };
 }
+export function nativeFundingSummary(rule: NonNullable<NativeTicket['automation']>): string {
+  const trigger = rule.funding;
+  const hold = rule.openStrategy === 'sustained-30s' ? '持续 30 秒' : '';
+  if (!trigger) return `价差 ≥ ${rule.openPercent}%${hold}时开仓，≤ ${rule.closePercent}% 时平仓`;
+  return `开仓须价差 ≥ ${rule.openPercent}% 且实时净年化费差 ≥ ${trigger.openAnnPct}%${hold}。平仓条件为价差 ≤ ${rule.closePercent}%，或实时净年化费差 ≤ ${trigger.closeAnnPct}% 且价差 ≤ ${trigger.exitSpreadCapPercent}%`;
+}
+
 export const blankLevel = () => ({ openPercent: '', closePercent: '', targetUsdt: '' });
 export const emptyLadder = () => ({ levels: [blankLevel(), blankLevel()], minOrderUsdt: '', maxOrderUsdt: '', repeat: false });
 export function resetNativeRepeat(form: NativeForm): NativeForm {
@@ -273,6 +281,15 @@ export function resetNativeRepeat(form: NativeForm): NativeForm {
 }
 export function makeNativeTicket(form: NativeForm) {
   const draft = form.mode === 'auto' && form.sizingMode === 'ladder' ? form.ladder ?? emptyLadder() : undefined;
+  if (form.funding && (draft || form.mode !== 'auto')) throw new Error('资金费条件仅适用于固定数量自动规则。');
+  const percent = (value: string) => {
+    if (!/^-?\d+(?:\.\d+)?$/.test(value.trim())) throw new Error('请完整填写开仓和平仓的年化费差百分数。');
+    return Number(value);
+  };
+  const funding = form.funding && {
+    openAnnPct: percent(form.funding.openAnnPct), closeAnnPct: percent(form.funding.closeAnnPct),
+    exitSpreadCapPercent: form.funding.exitSpreadCapPercent.trim(),
+  };
   const ladder = draft && {
     levels: draft.levels.map(level => ({
       openPercent: level.openPercent.trim(), closePercent: level.closePercent.trim(), targetUsdt: level.targetUsdt.trim(),
@@ -283,7 +300,7 @@ export function makeNativeTicket(form: NativeForm) {
     quantity: ladder ? '0' : form.quantity.trim(), slippageBps: Number(form.slippage), ...(form.mode === 'auto' ? { automation: {
       openPercent: ladder?.levels[0]?.openPercent ?? form.open.trim(), closePercent: ladder?.levels[0]?.closePercent ?? form.close.trim(),
       maxLegUsdt: ladder?.levels.at(-1)?.targetUsdt ?? form.budget.trim(), rounds: ladder?.repeat ? 1 : Number(form.rounds),
-      openStrategy: form.openStrategy, ...(ladder ? { ladder } : {}),
+      openStrategy: form.openStrategy, ...(ladder ? { ladder } : {}), ...(funding ? { funding } : {}),
     } } : {}) });
 }
 

@@ -1,5 +1,15 @@
 // 跨所资金费套利监控（fundingArb）共享类型、口径与纯计算模块（docs/funding-arb.md）。
 // 零 node:* 依赖：供服务端采集/告警与前端懒加载页面共享类型与纯数学逻辑。
+import {
+  DEFAULT_FUNDING_ARB_ECONOMICS,
+  computeFundingArbEconomics,
+  type FundingArbEconomics,
+  type FundingArbEconomicsOptions,
+  type FundingArbEconomicsParams,
+} from './economics.ts';
+
+export { DEFAULT_FUNDING_ARB_ECONOMICS };
+export type { FundingArbEconomics, FundingArbEconomicsOptions, FundingArbEconomicsParams };
 
 export const FUNDING_ARB_VENUES = [
   { id: 'binance', name: 'Binance', kind: 'cex', settledSupported: true },
@@ -28,7 +38,7 @@ export type FundingArbMetricBasis = 'settled' | 'hist' | 'current';
 export type FundingArbSettledStatus = 'ready' | 'pending' | 'partial' | 'stale' | 'error' | 'unsupported' | 'unavailable';
 export type FundingArbStabilitySource = 'settled' | 'sampled';
 export type FundingArbViewMode = 'bestPerAsset' | 'allPairs';
-export type FundingArbSortKey = 'gapDesc' | 'histGapDesc' | 'paybackAsc' | 'stabilityDesc' | 'openSpreadDesc';
+export type FundingArbSortKey = 'netDesc' | 'gapDesc' | 'histGapDesc' | 'paybackAsc' | 'stabilityDesc' | 'openSpreadDesc';
 export type FundingArbStabilityFilter = 'all' | 'high' | 'medium_plus' | 'sufficient';
 export type FundingArbStabilityGrade = 'high' | 'medium' | 'low' | 'insufficient';
 export type FundingArbDominantDir = 'positive' | 'negative' | 'flat';
@@ -114,7 +124,8 @@ export function isFundingArbViewMode(value: unknown): value is FundingArbViewMod
 }
 
 export function isFundingArbSortKey(value: unknown): value is FundingArbSortKey {
-  return value === 'gapDesc'
+  return value === 'netDesc'
+    || value === 'gapDesc'
     || value === 'histGapDesc'
     || value === 'paybackAsc'
     || value === 'stabilityDesc'
@@ -212,6 +223,10 @@ export interface FundingArbPairStability {
   stepHours?: number;
   samples: number;
   spanHours: number;
+  coveragePct?: number;
+  missingSamples?: number;
+  maxGapHours?: number;
+  shortSample?: boolean;
   meanLongAnn: number;
   meanShortAnn: number;
   meanDiff: number;
@@ -255,6 +270,7 @@ export interface FundingArbBookSpread {
 }
 
 export interface FundingArbOpportunityRow {
+  trend?: Record<6 | 24 | 72 | 168 | 720, number | null>;
   assetKey: string;
   symbol: string;
   category: FundingArbCategory;
@@ -264,6 +280,12 @@ export interface FundingArbOpportunityRow {
   shortSymbol: string;
   longQuoteCurrency: string;
   shortQuoteCurrency: string;
+  longBid: number | null;
+  longAsk: number | null;
+  shortBid: number | null;
+  shortAsk: number | null;
+  longBidAskAt: number | null;
+  shortBidAskAt: number | null;
   longAnn: number;
   shortAnn: number;
   netAnn: number;
@@ -283,6 +305,7 @@ export interface FundingArbOpportunityRow {
   stability: FundingArbPairStability | null;
   cost: FundingArbCostEstimate;
   book: FundingArbBookSpread;
+  economics: FundingArbEconomics;
   venueCount: number;
   watchedId: string | null;
   longScaled: boolean;
@@ -306,6 +329,8 @@ export interface FundingArbBetterLegRecommendation {
 }
 
 export interface WatchlistPairRecord {
+  longIdentity?: string | null;
+  shortIdentity?: string | null;
   id: string;
   assetKey: string;
   symbol: string;
@@ -340,7 +365,7 @@ export interface FundingArbHistoryMeta {
   error: string | null;
 }
 
-export interface FundingArbStateQuery {
+export interface FundingArbStateQuery extends FundingArbEconomicsParams {
   viewMode: FundingArbViewMode;
   window: FundingArbWindow;
   execMode: FundingArbExecMode;
@@ -358,6 +383,7 @@ export interface FundingArbStateQuery {
 }
 
 export const DEFAULT_FUNDING_ARB_QUERY: FundingArbStateQuery = {
+  ...DEFAULT_FUNDING_ARB_ECONOMICS,
   viewMode: 'bestPerAsset',
   window: '24h',
   execMode: 'taker',
@@ -369,7 +395,7 @@ export const DEFAULT_FUNDING_ARB_QUERY: FundingArbStateQuery = {
   minGapAnnPct: null,
   maxPaybackDays: null,
   search: '',
-  sort: 'gapDesc',
+  sort: 'netDesc',
   page: 1,
   pageSize: 50,
 };
@@ -386,6 +412,7 @@ export interface FundingArbKpiSummary {
 }
 
 export interface FundingArbStateView {
+  tracking: import('./tracking.ts').FundingArbTrackingReport;
   generatedAt: number;
   capturedAt: number | null;
   writeEpoch: number;
@@ -467,6 +494,8 @@ export interface FundingArbVenueMatrixRow {
 }
 
 export interface FundingArbDetailView {
+  tracking: import('./tracking.ts').FundingArbTrackingDetail | null;
+  depth: import('../vendor/perpetual-execution.ts').PerpetualDepthEstimate | null;
   generatedAt: number;
   capturedAt: number | null;
   assetKey: string;
@@ -558,8 +587,10 @@ export function computePairStabilityFromArrays(
   const diffs = new Float64Array(n);
   let lastSign: 1 | -1 | 0 = 0;
   let flips = 0;
+  let maxGapMs = 0;
 
   for (let i = 0; i < n; i++) {
+    if (i > 0) maxGapMs = Math.max(maxGapMs, ats[i]! - ats[i - 1]! - stepHours * 3_600_000);
     const la = longAnns[i]!;
     const sa = shortAnns[i]!;
     const rawD = sa - la;
@@ -619,7 +650,14 @@ export function computePairStabilityFromArrays(
     sameDirPct = round1((same / n) * 100);
   }
 
-  const sufficient = n >= minSamples && spanHours >= rule.minSpanHours;
+  // 本地采样含左右端点；已结算每个积分桶已覆盖一个完整周期。
+  const expected = Math.ceil(rule.hours / stepHours) + (source === 'sampled' ? 1 : 0);
+  const coveragePct = round1(Math.min(n / expected, 1) * 100);
+  const maxGapHours = round2(maxGapMs / 3_600_000);
+  const shortSample = n < expected * 0.8 || maxGapHours > 2;
+  // 24h 沿用短期预警的最小样本，另标覆盖不足；多日窗口不以短样本评稳。
+  const sufficient = n >= minSamples && spanHours >= rule.minSpanHours
+    && (window === '24h' ? maxGapHours <= 2 : !shortSample);
   let grade: FundingArbStabilityGrade = 'insufficient';
   if (sufficient) {
     const absMean = Math.abs(meanDiff);
@@ -654,6 +692,10 @@ export function computePairStabilityFromArrays(
     stepHours,
     samples: n,
     spanHours,
+    coveragePct,
+    missingSamples: Math.max(0, expected - n),
+    maxGapHours,
+    shortSample,
     meanLongAnn,
     meanShortAnn,
     meanDiff,
@@ -712,9 +754,12 @@ export function attachCurrentDirectionFlip(
 
 export function selectLegSpreadBps(leg: FundingArbVenueLeg, varTier: FundingArbVarTier): number | null {
   if (leg.venue !== 'variational') return leg.spreadBps;
-  if (varTier === 'base') return leg.varQuotes?.base?.spreadBps ?? leg.spreadBps;
-  if (varTier === '1k') return leg.varQuotes?.size1k?.spreadBps ?? leg.spread1kBps;
-  return leg.varQuotes?.size100k?.spreadBps ?? leg.spread100kBps;
+  if (leg.varQuotes) return varQuote(leg, varTier)?.spreadBps ?? null;
+  return varTier === 'base' ? leg.spreadBps : varTier === '1k' ? leg.spread1kBps : leg.spread100kBps;
+}
+
+function varQuote(leg: FundingArbVenueLeg, tier: FundingArbVarTier) {
+  return tier === 'base' ? leg.varQuotes?.base : tier === '1k' ? leg.varQuotes?.size1k : leg.varQuotes?.size100k;
 }
 
 export function selectLegBidAsk(
@@ -722,13 +767,8 @@ export function selectLegBidAsk(
   varTier: FundingArbVarTier,
 ): { bid: number | null; ask: number | null } {
   if (leg.venue !== 'variational') return { bid: leg.bid, ask: leg.ask };
-  const tier = varTier === 'base'
-    ? leg.varQuotes?.base
-    : varTier === '1k'
-      ? leg.varQuotes?.size1k
-      : leg.varQuotes?.size100k;
-  if (tier) return { bid: tier.bid, ask: tier.ask };
-  return { bid: leg.bid, ask: leg.ask };
+  const tier = varQuote(leg, varTier);
+  return { bid: tier?.bid ?? null, ask: tier?.ask ?? null };
 }
 
 /** 计算单腿往返（开+平）成本 bp（不含外部滑点）。 */
@@ -825,10 +865,13 @@ export function computeOpenCloseSpread(
   const crossCurrency = longLeg.quoteCurrency !== shortLeg.quoteCurrency;
   const longBa = selectLegBidAsk(longLeg, varTier);
   const shortBa = selectLegBidAsk(shortLeg, varTier);
+  const skewed = longLeg.bidAskAt !== null && shortLeg.bidAskAt !== null
+    && Math.abs(longLeg.bidAskAt - shortLeg.bidAskAt) > 5_000;
 
   if (
     longBa.bid === null || longBa.ask === null || shortBa.bid === null || shortBa.ask === null
     || longBa.bid <= 0 || longBa.ask < longBa.bid || shortBa.bid <= 0 || shortBa.ask < shortBa.bid
+    || skewed || longLeg.bidAskAt === null || shortLeg.bidAskAt === null
   ) {
     return {
       openSpreadBps: null,
@@ -837,7 +880,7 @@ export function computeOpenCloseSpread(
       shortMid: null,
       crossCurrency,
       ratioGuarded: false,
-      note: '缺少双腿新鲜盘口买卖价',
+      note: skewed ? '双腿盘口时间相差超过 5 秒' : '缺少双腿新鲜盘口买卖价',
     };
   }
 
@@ -880,6 +923,8 @@ export type PairStabilityLookup = (
 
 export interface PairSettledLookupResult {
   ann: number;
+  longAnn?: number;
+  shortAnn?: number;
   asOf: number;
   stability?: FundingArbPairStability | null;
 }
@@ -918,7 +963,7 @@ export function buildOpportunityRow(
   longLeg: FundingArbVenueLeg,
   shortLeg: FundingArbVenueLeg,
   venueCount: number,
-  options: {
+  options: FundingArbEconomicsOptions & {
     window: FundingArbWindow;
     execMode: FundingArbExecMode;
     varTier: FundingArbVarTier;
@@ -958,6 +1003,11 @@ export function buildOpportunityRow(
   );
   const book = computeOpenCloseSpread(longLeg, shortLeg, options.varTier);
   const anyClosed = longLeg.marketStatus === 'closed' || shortLeg.marketStatus === 'closed';
+  const longBook = selectLegBidAsk(longLeg, options.varTier);
+  const shortBook = selectLegBidAsk(shortLeg, options.varTier);
+  const economics = computeFundingArbEconomics(longLeg, shortLeg, options, {
+    cost, book, netAnn, stability, settled, sampled,
+  });
 
   return {
     assetKey: longLeg.assetKey,
@@ -969,6 +1019,12 @@ export function buildOpportunityRow(
     shortSymbol: shortLeg.contractSymbol,
     longQuoteCurrency: longLeg.quoteCurrency,
     shortQuoteCurrency: shortLeg.quoteCurrency,
+    longBid: longBook.bid,
+    longAsk: longBook.ask,
+    shortBid: shortBook.bid,
+    shortAsk: shortBook.ask,
+    longBidAskAt: longLeg.bidAskAt,
+    shortBidAskAt: shortLeg.bidAskAt,
     longAnn: longLeg.annualized,
     shortAnn: shortLeg.annualized,
     netAnn,
@@ -988,6 +1044,7 @@ export function buildOpportunityRow(
     stability,
     cost,
     book,
+    economics,
     venueCount,
     watchedId: options.watchedId ?? null,
     longScaled: longLeg.scaled,
@@ -1008,6 +1065,7 @@ export function evaluateBetterLegRecommendation(
     lookupStability?: PairStabilityLookup;
     lookupSettled?: PairSettledLookup;
     minLiftAnn?: number;
+    accept?: (candidate: FundingArbBetterLegRecommendation) => boolean;
   },
 ): FundingArbBetterLegRecommendation | null {
   const openLegs = allAssetLegs.filter(leg => leg.marketStatus !== 'closed');
@@ -1109,6 +1167,7 @@ export function evaluateBetterLegRecommendation(
           : (missingNotes.length ? missingNotes.join('；') : null),
       };
 
+      if (options.accept && !options.accept(candidate)) continue;
       if (
         !best
         || candidate.liftAnn > best.liftAnn + 1e-6
@@ -1136,6 +1195,17 @@ export function stabilityGradeRank(grade: FundingArbStabilityGrade | null | unde
   return grade ? STABILITY_GRADE_RANK[grade] : 0;
 }
 
+function opportunityRank({ economics, anyClosed, cost, book, stability, historyMeanAnn }: FundingArbOpportunityRow): number {
+  if (economics.feasible) return 5;
+  if (economics.status === 'estimated' && (economics.netUsd ?? 0) > 0) return 4;
+  if (economics.status !== 'observe') return 3;
+  if (economics.screenable) return 2;
+  if (anyClosed || !cost.complete || book.openSpreadBps === null || stability?.directionFlipped
+    || (historyMeanAnn !== null && historyMeanAnn <= 0)
+    || economics.depthStatus === 'stale' || economics.depthStatus === 'insufficient') return 0;
+  return 1;
+}
+
 export function compareOpportunityRows(
   a: FundingArbOpportunityRow,
   b: FundingArbOpportunityRow,
@@ -1148,6 +1218,11 @@ export function compareOpportunityRows(
     || a.shortVenue.localeCompare(b.shortVenue)
   );
 
+  if (sort === 'netDesc') {
+    return opportunityRank(b) - opportunityRank(a)
+      || (b.economics.netUsd ?? -Infinity) - (a.economics.netUsd ?? -Infinity)
+      || tieBreak();
+  }
   if (sort === 'gapDesc') {
     return b.netAnn - a.netAnn || tieBreak();
   }
@@ -1184,7 +1259,7 @@ export function compareOpportunityRows(
 
 export function buildAllCandidatePairs(
   snapshot: FundingArbMarketSnapshot,
-  options: {
+  options: FundingArbEconomicsOptions & {
     window: FundingArbWindow;
     execMode: FundingArbExecMode;
     varTier: FundingArbVarTier;
@@ -1197,6 +1272,8 @@ export function buildAllCandidatePairs(
 ): { allPairs: FundingArbOpportunityRow[]; multiVenueAssets: number } {
   const allPairs: FundingArbOpportunityRow[] = [];
   let multiVenueAssets = 0;
+  const pairOptions = { ...options, now: options.now ?? snapshot.capturedAt, watchedId: null as string | null };
+  const watches = options.watchlistMap;
 
   for (const legs of snapshot.byAsset.values()) {
     if (legs.length < 2) continue;
@@ -1209,9 +1286,10 @@ export function buildAllCandidatePairs(
         // 总是以“净费差 >= 0”的方向作为主候选方向（多低费率腿、空高费率腿）；相等时按场所序固定
         const longLeg = legA.annualized <= legB.annualized ? legA : legB;
         const shortLeg = longLeg === legA ? legB : legA;
-        const watchKey = `${longLeg.assetKey}\0${longLeg.venue}\0${shortLeg.venue}`;
-        const watchedId = options.watchlistMap?.get(watchKey) ?? null;
-        allPairs.push(buildOpportunityRow(longLeg, shortLeg, n, { ...options, watchedId }));
+        if (watches?.size) {
+          pairOptions.watchedId = watches.get(`${longLeg.assetKey}\0${longLeg.venue}\0${shortLeg.venue}`) ?? null;
+        }
+        allPairs.push(buildOpportunityRow(longLeg, shortLeg, n, pairOptions));
       }
     }
   }
@@ -1256,7 +1334,7 @@ export function filterAndPaginateOpportunities(
     const bestByAsset = new Map<string, FundingArbOpportunityRow>();
     for (const row of filtered) {
       const prev = bestByAsset.get(row.assetKey);
-      if (!prev || compareOpportunityRows(row, prev, query.sort) < 0) {
+      if (!prev || (opportunityRank(prev) - opportunityRank(row) || compareOpportunityRows(row, prev, query.sort)) < 0) {
         bestByAsset.set(row.assetKey, row);
       }
     }

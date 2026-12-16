@@ -13,7 +13,14 @@ export interface NativeLadder {
   sizing?: LadderSizing;
 }
 export const MAX_NATIVE_LEVELS = 10;
+export interface NativeFundingGuard {
+  openAnnPct: number;
+  closeAnnPct: number;
+  exitSpreadCapPercent: string;
+}
+export const FUNDING_RULE_VENUES: readonly Venue[] = ['binance', 'bybit', 'okx', 'bitget', 'gate', 'aster'];
 export interface NativeAutomation {
+  funding?: NativeFundingGuard;
   openPercent: string; closePercent: string; maxLegUsdt: string; rounds: number; openStrategy?: NativeOpenStrategyId; ladder?: NativeLadder;
 }
 export interface NativeTicket extends NativePair { action: Action; quantity: string; slippageBps: number; automation?: NativeAutomation }
@@ -63,13 +70,28 @@ export function parseNativeTicket(input: unknown): NativeTicket {
   const action = oneOf(row.action, ['open', 'close'] as const, '开平仓');
   const ticket: NativeTicket = { symbol, longVenue, shortVenue, action, quantity: decimalField(row.quantity, '每腿基础币数量', row.automation === undefined ? 'positive' : 'nonnegative'), slippageBps: integer(row.slippageBps, 1, 1000, '价格保护基点') };
   if (row.automation === undefined) return ticket;
-  const rule = exactKeys(row.automation, ['openPercent', 'closePercent', 'maxLegUsdt', 'rounds'], ['openStrategy', 'ladder']);
+  const rule = exactKeys(row.automation, ['openPercent', 'closePercent', 'maxLegUsdt', 'rounds'], ['openStrategy', 'ladder', 'funding']);
   const openStrategy = rule.openStrategy === undefined ? 'immediate' : oneOf(rule.openStrategy, NATIVE_OPEN_STRATEGIES, '开仓触发方式');
   const openPercent = decimalField(rule.openPercent, '开仓价差', 'any'), closePercent = decimalField(rule.closePercent, '平仓价差', 'any');
   if (action !== 'open' || cmp(openPercent, closePercent) <= 0 || cmp(closePercent, '-100') <= 0) reject('native_threshold', '自动规则须从开仓开始，开仓阈值须高于平仓阈值，平仓阈值须大于 -100%');
   const maxLegUsdt = decimalField(rule.maxLegUsdt, '每腿开仓名义额上限');
   const rounds = integer(rule.rounds, 1, 100, '完整开平轮数');
   const ladder = rule.ladder === undefined ? undefined : parseLadder(rule.ladder);
+  let funding: NativeFundingGuard | undefined;
+  if (rule.funding !== undefined) {
+    if (ladder || !FUNDING_RULE_VENUES.includes(longVenue) || !FUNDING_RULE_VENUES.includes(shortVenue)) {
+      return reject('native_funding', '资金费条件只支持固定数量、两腿均为支持场所的 USDT 加密永续');
+    }
+    const f = exactKeys(rule.funding, ['openAnnPct', 'closeAnnPct', 'exitSpreadCapPercent']);
+    const { openAnnPct, closeAnnPct } = f;
+    const exitSpreadCapPercent = decimalField(f.exitSpreadCapPercent, '费差收窄平仓价差上限', 'any');
+    if (typeof openAnnPct !== 'number' || !Number.isFinite(openAnnPct) || openAnnPct < 0.01 || openAnnPct > 1000
+      || typeof closeAnnPct !== 'number' || !Number.isFinite(closeAnnPct) || closeAnnPct < -1000 || closeAnnPct > 999.99
+      || closeAnnPct >= openAnnPct || cmp(exitSpreadCapPercent, closePercent) < 0 || cmp(exitSpreadCapPercent, '10') > 0) {
+      return reject('native_funding', '开仓年化须为 0.01 至 1000%，退出年化须为 -1000 至 999.99% 且低于开仓值，退出价差上限从常规平仓阈值至 10%');
+    }
+    funding = { openAnnPct, closeAnnPct, exitSpreadCapPercent };
+  }
   if (ladder && (openPercent !== ladder.levels[0]!.openPercent || closePercent !== ladder.levels[0]!.closePercent
     || maxLegUsdt !== ladder.levels.at(-1)!.targetUsdt || (ladder.repeat && rounds !== 1))) {
     reject('native_ladder', '规则阈值、总额度或轮数与梯度配置不一致');
@@ -78,7 +100,7 @@ export function parseNativeTicket(input: unknown): NativeTicket {
     if (ticket.quantity !== '0') reject('native_ladder', '金额梯度按实时报价换算数量');
   } else if (ticket.quantity === '0') reject('invalid_decimal', '每腿基础币数量必须为正');
   return { ...ticket, automation: { openPercent, closePercent, maxLegUsdt, rounds,
-    ...(openStrategy === 'immediate' ? {} : { openStrategy }), ...(ladder ? { ladder } : {}) } };
+    ...(openStrategy === 'immediate' ? {} : { openStrategy }), ...(ladder ? { ladder } : {}), ...(funding ? { funding } : {}) } };
 }
 
 export type NativeBooks = readonly [{ bid: string; ask: string }, { bid: string; ask: string }];

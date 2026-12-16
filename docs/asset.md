@@ -304,7 +304,7 @@ Binance、Bybit 和 OKX 的持仓页用实时账户快照确定当前方向和�
 - 库结构不变。行与快照的 JSON 增加可选的 `quote` 字段，旧版本忽略它；回退后旧版本会把行里的旧 `quote` 原样留着，升级回来时它因时间对不上持仓采样而不被采用。
 - 测试：`test/asset-sources-hyperliquid.test.ts`「the USDC/USD quote of the total comes back with its source and times even when no detail row holds USDC (#63)」；`test/asset-sync.test.ts`「Hyperliquid keeps the USDC/USD quote of each read with its row and daily snapshot; a read without one drops it (#63)」；`test/asset-daily-changes.test.ts` 中 4 例：明细失败时按非 1 报价折算且只计一次；缺失、过期、错位或格式错误的证据保持未知，旧快照照旧；有效报价不让换连接和重复、倒序采样变得可比；证据经快照存取往返后来源与时间不变，损坏的被丢弃。
 
-### 资产变化图下的每日盈亏柱形图（完整日变化，R2，回滚 v0.297.0）
+### 资产变化图下的每日盈亏柱形图（完整日变化，R2，回滚 v0.298.0）
 
 - 资产总览的折线保留所选区间的完整走势，下方柱形图按首末可计算日单独铺开。两图按北京时间联动。上图底部的蓝线标记下图放大的区间，下图标注自己的起止日期和区间内最大的增加、减少金额。工作台没有这张柱形图，沿用平台的 `SvgPlot`。
 - 口径：用 `/api/asset/history` 已返回的走势（每个日期一份快照）在页面上相减，柱高 = 当日调整后资产 − 前一日调整后资产，与「剔除出金影响」折线和「每日波动」同口径：出金加回，入金未剔除，所以不等于投资收益。

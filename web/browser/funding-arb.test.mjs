@@ -18,6 +18,27 @@ after(async () => {
   await browser?.close().catch(() => {});
 });
 
+function marketProgress(now) {
+  const day = 86_400_000;
+  const legs = new Map();
+  function add(exchange, symbol, days, status = 'ready') {
+    const key = `${exchange}:${symbol}`;
+    legs.set(key, {
+      key, identity: key, exchange, symbol, status, error: status === 'error' ? '读取失败' : '',
+      listedAt: symbol === 'SHORTUSDT' ? now - days * day : null,
+      coverage: { from: now - days * day, to: now },
+      records: Array.from({ length: days * 3 + 1 }, (_, i) => ({ time: now - days * day + i * day / 3, rate: 0 })),
+    });
+  }
+  add('binance', 'CAPUSDT', 32);
+  add('binance', 'PENDUSDT', 8);
+  add('binance', 'SHORTUSDT', 8);
+  add('bybit', 'CAPUSDT', 32);
+  add('bybit', 'PENDUSDT', 4, 'error');
+  add('lighter', 'CAP', 8);
+  return { legs, venues: new Map([['binance', { speed: 24 * day / 120_000, cooldownUntil: 0, stalled: false }]]) };
+}
+
 async function startFundingArbSite(t, size) {
   const clock = Date.UTC(2026, 11, 15, 10, 0, 0);
   const latestBucket = fundingArbBucketFloor(clock);
@@ -66,6 +87,7 @@ async function startFundingArbSite(t, size) {
           { exchange: 'bybit', symbol: 'SHORTUSDT', base: 'SHORT', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.00001, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 2_000, bid: 2.0, ask: 2.0008, mark: 2.0004, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
           { exchange: 'binance', symbol: 'SHORTUSDT', base: 'SHORT', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.0003, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 2_000, bid: 2.0, ask: 2.0008, mark: 2.0004, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
         ],
+        fundingProgress: () => marketProgress(clock),
         async fundingHistory({ pairs }) {
           // 已结算净年化为 70%（Lighter / Binance）、40%（Bybit / Binance），与本地及实时费差明显不同；
           // PEND 处于后台回补中，SHORT 为新上线且已完成回补但不足 24h。
@@ -188,7 +210,22 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     await best.waitFor();
     assert.match(await best.innerText(), /Bybit[\s\S]*Binance/);
     assert.equal(await page.getByLabel('机会榜排序').inputValue(), 'netDesc');
+    const progress = page.getByRole('region', { name: '全市场回补进度' });
+    assert.equal(await progress.locator('tbody tr').count(), 12);
+    const binance = progress.getByRole('row', { name: /Binance/ });
+    assert.match(await binance.innerText(), /未入队 1[\s\S]*66.7%[\s\S]*查完 2\/3[\s\S]*25%[\s\S]*1\/4[\s\S]*约 2 分/);
+    assert.match(await progress.getByRole('row', { name: /Bybit/ }).innerText(), /待重试[\s\S]*失败 1/);
+    assert.match(await progress.getByRole('row', { name: /^Lighter/ }).innerText(), /测速中/);
+    assert.match(await progress.getByRole('row', { name: /Kraken/ }).innerText(), /不支持历史/);
+    assert.match(await progress.locator('.funding-arb-backfill-summary').innerText(), /25%（2\/8）/);
+    assert.match(await progress.innerText(), /已查完但 30 天历史不可用 · Binance 1/);
+    if (process.env.TP_FUNDING_ARB_SHOTS) {
+      await progress.screenshot({ path: join(process.env.TP_FUNDING_ARB_SHOTS, 'backfill-1280.png') });
+    }
     await captureFundingArb(page, 'overview');
+    await progress.getByRole('button', { name: '收起明细' }).click();
+    assert.equal(await binance.isVisible(), false);
+    await progress.getByRole('button', { name: '查看各所' }).click();
     await page.getByLabel('单腿金额 (U)').fill('2500');
     await page.getByLabel('持有 (小时)').fill('168');
     await page.getByRole('button', { name: '重新测算' }).click();
@@ -244,6 +281,7 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     await page.getByRole('button', { name: '每币最优' }).click();
     await page.getByLabel('搜索标的代码').fill('CAP');
     await page.waitForFunction(() => document.querySelectorAll('section[aria-label="全市场跨所资金费机会榜"] tbody tr').length === 1);
+    assert.match(await binance.innerText(), /25%[\s\S]*1\/4/);
     await page.getByRole('button', { name: '重置筛选' }).click();
     await page.waitForFunction(() => document.querySelectorAll('section[aria-label="全市场跨所资金费机会榜"] tbody tr').length >= 2);
 
@@ -344,12 +382,30 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     await assertCleanLayout(page, '桌面单币详情');
   });
 
+  test('旧快照保留回补记录并撤下估时', async t => {
+    const { site, page } = await startFundingArbSite(t, viewport);
+    await page.clock.setFixedTime(new Date(Date.UTC(2026, 11, 15, 10, 2)));
+    await page.goto(`${site.origin}/#/funding-arb`);
+    const panel = page.getByRole('region', { name: '全市场回补进度' });
+    await panel.getByText('旧快照 · 暂停估时').waitFor();
+    const text = await panel.getByRole('row', { name: /Binance/ }).innerText();
+    assert.match(text, /查完 2\/3/);
+    assert.doesNotMatch(text, /约 2 分/);
+  });
+
   test('移动端 390×844：总览与单币详情无横向溢出、无内联样式与严格 CSP', async t => {
     const { site, page } = await startFundingArbSite(t, mobile);
     await page.goto(`${site.origin}/#/funding-arb`);
     await page.getByRole('heading', { name: '跨所资金费套利监控' }).waitFor();
     await page.locator('.funding-arb-market tbody tr').first().waitFor();
     await assertCleanLayout(page, '移动端总览');
+    const panel = page.getByRole('region', { name: '全市场回补进度' });
+    assert.ok(await panel.getByRole('progressbar', { name: 'Binance 回补进度' }).isVisible());
+    assert.ok(await panel.getByText('约 2 分').isVisible());
+    assert.equal(await panel.evaluate(el => el.scrollWidth - el.clientWidth), 0);
+    if (process.env.TP_FUNDING_ARB_SHOTS) {
+      await panel.screenshot({ path: join(process.env.TP_FUNDING_ARB_SHOTS, 'backfill-390.png') });
+    }
     const collisions = await page.locator('.funding-arb-market tbody td').evaluateAll(nodes =>
       nodes.filter(n => n.scrollHeight > n.clientHeight + 1 || n.scrollWidth > n.clientWidth + 1)
         .map(n => [n.innerText, n.clientHeight, n.scrollHeight, n.clientWidth, n.scrollWidth]));

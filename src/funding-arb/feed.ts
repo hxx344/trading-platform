@@ -6,6 +6,8 @@ import { anySignal } from '../any-signal.mjs';
 import { ContractError } from '../contracts.ts';
 import type { FeishuCard } from '../service/feishu-card.ts';
 import type { PerpetualFundingHistoryReport } from '../vendor/perpetual-funding-history.ts';
+import { fundingBackfill } from './backfill.ts';
+import type { PerpetualFundingProgress } from '../vendor/perpetual-funding-history-service.mjs';
 import { createSettledHistory, SETTLED_POLL_MS } from './settled.ts';
 import { createArbDepth, type DepthReader } from './depth.ts';
 import { legIdentity, watchMatches } from './tracking.ts';
@@ -66,6 +68,7 @@ export const FUNDING_ARB_REFRESH_COOLDOWN_MS = 10_000;
 export interface FundingArbPerpetualReader extends DepthReader {
   running(): boolean;
   liveQuotes(): readonly FundingArbRawPerpetualQuote[];
+  fundingProgress?: () => PerpetualFundingProgress | null;
   fundingHistory?: (input: unknown) => Promise<PerpetualFundingHistoryReport>;
   legFunding?: (
     exchange: string,
@@ -491,6 +494,8 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     };
 
     const historyMeta = store.meta();
+    const perp = options.perpetual?.();
+    const progress = snapshot.monitorSource === 'monitor' && perp?.running() ? perp.fundingProgress?.() : null;
     return {
       generatedAt: ts,
       capturedAt: snapshot.capturedAt,
@@ -502,6 +507,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       kpi,
       query: { ...query, page: Math.max(1, Math.min(totalPages, query.page)) },
       tracking: store.trackingReport(),
+      backfill: fundingBackfill(snapshot, progress, ts),
       totalFiltered,
       totalPages,
       rows,

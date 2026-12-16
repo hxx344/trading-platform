@@ -561,6 +561,10 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     async fundingHistory(input: unknown): Promise<PerpetualFundingHistoryReport> {
       return cachedRead('合约价差采集未运行，开启后再读取历史资金费', () => fundingHistory.read(input));
     },
+    /** 供资金费套利统计回补进度。只读已登记缓存，不发起历史查询。 */
+    fundingProgress() {
+      return fundingHistory.progress();
+    },
     /**
      * M-5b2: the range filters' and full sorting's data for up to 30 current pairs (the workbench's scanner-data action):
      * metrics and the requested net window totals, registering the legs with both services. 503 / 400 as above.

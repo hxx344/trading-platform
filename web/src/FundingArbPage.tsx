@@ -39,6 +39,7 @@ import {
 } from '../../src/funding-arb/types.ts';
 import { api } from './api.ts';
 import { FundingArbAlertsPanel } from './FundingArbAlertsPanel.tsx';
+import { BackfillPanel } from './FundingArbBackfill.tsx';
 import { FundingArbPortfolio } from './FundingArbPortfolio.tsx';
 import { dollars, DraftButton, Projection, ReplayCharts, ReturnCell, ScenarioControls, TrackingPanel, Trend } from './FundingArbReturns.tsx';
 import {
@@ -1331,6 +1332,8 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
           <span className="funding-arb-kpi-sub">最多监控 50 组（含更优腿自动巡检）</span>
         </div>
       </div>
+
+      {section === 'market' && data.backfill && <BackfillPanel report={data.backfill} at={data.generatedAt} stale={stale} />}
 
       <section ref={watchRef} className="panel funding-arb-watch" hidden={section !== 'watch'} aria-label="自选套利对监控">
         <div className="panel-heading">

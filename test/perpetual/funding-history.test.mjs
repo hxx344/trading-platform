@@ -81,6 +81,82 @@ function fixture(t, options = {}) {
   return { service, quotes, markets, read: (pairs = [pair(quotes[0], quotes[1])]) => service.read({ pairs }), advance: ms => { now += ms; }, calls: () => calls };
 }
 
+test('回补进度只读在册同代的热缓存，不登记、触碰或重置合约', async t => {
+  const key = 'binance:BTCUSDT', listedAt = NOW - 900 * HOUR;
+  const quotes = [quote('binance', 'BTCUSDT', { listedAt }), quote('bybit'), quote('okx')];
+  let snapshots = 0, loads = 0;
+  const saves = [];
+  const f = fixture(t, { quotes, service: {
+    getSnapshot: () => { snapshots++; return { quotes }; },
+    store: { loadFundingHistory() { loads++; return []; }, saveFundingHistory(entry) { saves.push(entry.lastAccessAt); } },
+  } });
+  const progress = () => f.service.progress();
+  assert.equal(progress().legs.size, 0);
+  f.read(); await f.service.collect();
+  const before = [snapshots, loads, saves.length, f.calls()];
+  const original = progress().legs.get(key);
+  assert.equal(original.records.length, 97);
+  assert.equal(progress().legs.has('okx:BTCUSDT'), false);
+  f.advance(20_000);
+  for (const change of [{ marketId: 1 }, { comparable: false }, { listedAt: NOW - HOUR }]) {
+    f.markets.set(key, { ...quotes[0], ...change });
+    assert.equal(progress().legs.has(key), false);
+  }
+  f.markets.delete(key);
+  assert.equal(progress().legs.has(key), false);
+  f.markets.set(key, quotes[0]);
+  f.markets.set('bybit:BTCUSDT', { ...quotes[1], listedAt: NOW - HOUR });
+  assert.equal(progress().legs.has('bybit:BTCUSDT'), false);
+  assert.equal(progress().legs.get(key).records, original.records);
+  await turn();
+  assert.deepEqual([snapshots, loads, saves.length, f.calls()], before);
+  assert.equal(f.service.metrics().cached, 2);
+  await f.service.collect();
+  assert.ok(saves.every(at => at === NOW), '进度读取不更新缓存访问时间');
+  assert.equal(progress().legs.get('bybit:BTCUSDT').records.length, 2);
+  await f.service.stop();
+  assert.equal(progress(), null);
+});
+
+test('按交易所用实际回补跨度和经过时间测速，未推进与停启后停止估时', async t => {
+  const f = fixture(t, { quotes: [quote('binance'), quote('bybit', 'BTCUSDT', { listedAt: NOW - HOUR })], service: { hostSpacingMs: 350 } });
+  const venue = (name = 'binance') => f.service.progress().venues.get(name);
+  f.read(); await f.service.collect();
+  assert.deepEqual(venue(), { speed: null, cooldownUntil: 0, stalled: false });
+  f.advance(10_000); await f.service.collect();
+  assert.equal(venue().speed, null);
+  f.advance(10_000); await f.service.collect();
+  near(venue().speed, 8 * 24 * HOUR / 20_000);
+  f.advance(20_000);
+  near(venue().speed, 8 * 24 * HOUR / 40_000);
+  f.advance(70_000);
+  assert.deepEqual(venue(), { speed: null, cooldownUntil: 0, stalled: true });
+  assert.equal(venue('bybit').stalled, false, '已查到上市日的合约不算停滞');
+  await f.service.collect();
+  assert.equal(venue().stalled, false);
+  await f.service.stop(); f.service.start();
+  assert.deepEqual(venue(), { speed: null, cooldownUntil: 0, stalled: false });
+});
+
+test('Bitget 分页回调仅计算新增覆盖，重复回调与最终合并不重复计速', async t => {
+  const f = fixture(t, { quotes: [quote('bitget'), quote('bybit')], reader: async (market, range, { onProgress }) => {
+    if (market.exchange === 'bitget') {
+      for (const days of [8, 16, 32]) {
+        if (days > 8) f.advance(10_000);
+        const coverage = { from: range.to - days * 24 * HOUR, to: range.to };
+        const page = { coverage, records: within(coverage) };
+        onProgress(page); onProgress(page);
+      }
+    }
+    return within(range);
+  } });
+  f.read(); await f.service.collect();
+  const venue = () => f.service.progress().venues.get('bitget');
+  near(venue().speed, 24 * 24 * HOUR / 20_000);
+  f.advance(100_000);
+  assert.deepEqual(venue(), { speed: null, cooldownUntil: 0, stalled: false });
+});
+
 test('reads reuse one contract cache while bounded chunks backfill once, then only the tail refreshes', async t => {
   const ranges = [], f = fixture(t, { reader: async (market, range) => { ranges.push({ key: market.exchange, ...range }); return within(range); } });
   assert.equal(f.read().legs['binance:BTCUSDT'].status, 'pending'); assert.equal(f.calls(), 0);
@@ -146,7 +222,13 @@ test('rate limits defer all contracts on the same host; stopped jobs cannot publ
   } });
   f.read([pair(quotes[0], quotes[2]), pair(quotes[1], quotes[2])]); await f.service.collect();
   await f.service.collect(); assert.equal(called.filter(exchange => exchange !== 'bybit').length, 1);
+  const venues = f.service.progress().venues;
+  assert.equal(venues.get('hyperliquid').cooldownUntil, NOW + 180_000);
+  assert.equal(venues.get('entropy').cooldownUntil, NOW + 180_000);
+  assert.equal(venues.get('bybit').cooldownUntil, 0);
   f.advance(60_000); f.read([pair(quotes[1], quotes[2])]); await f.service.collect(); assert.equal(called.filter(exchange => exchange !== 'bybit').length, 1);
+  f.advance(120_000);
+  assert.equal(f.service.progress().venues.get('entropy').cooldownUntil, 0);
   let aborted = false;
   const pending = fixture(t, { reader: (_market, _range, { signal }) => new Promise((resolve, reject) => { signal.addEventListener('abort', () => { aborted = true; reject(Error('aborted')); }); }) });
   pending.read(); void pending.service.collect(); await turn(); await pending.service.stop();

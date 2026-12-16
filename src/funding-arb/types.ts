@@ -413,7 +413,29 @@ export interface FundingArbKpiSummary {
   watchlistAlertCount: number;
 }
 
+export interface FundingArbBackfillVenue {
+  id: FundingArbVenueId;
+  market: number;
+  queued: number;
+  scanned: number;
+  covered30d: number;
+  scannedWithout30d: number;
+  failed: number;
+  unsupported: number;
+  /** 已查询跨度 / 目标跨度，0..1。 */
+  progress: number | null;
+  status: 'unsupported' | 'unavailable' | 'offline' | 'unqueued' | 'measuring' | 'running'
+    | 'cooldown' | 'stalled' | 'retry' | 'scanned' | 'stale';
+  etaMs: number | null;
+}
+
+export interface FundingArbBackfill {
+  available: boolean;
+  venues: FundingArbBackfillVenue[];
+}
+
 export interface FundingArbStateView {
+  backfill: FundingArbBackfill;
   tracking: import('./tracking.ts').FundingArbTrackingReport;
   generatedAt: number;
   capturedAt: number | null;

@@ -56,6 +56,8 @@ function matches(leg: FundingArbVenueLeg, data: PerpetualFundingLeg): boolean {
     && !listingChanged(leg.listedAt, data.listedAt);
 }
 
+export { matches as matchesSettledLeg, missingTail as missingSettlementTail };
+
 function sameSchedule(a: FundingArbVenueLeg, b: FundingArbVenueLeg): boolean {
   if (a.intervalHours !== b.intervalHours) return false;
   if (a.nextFundingAt === b.nextFundingAt) return true;

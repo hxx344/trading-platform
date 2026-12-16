@@ -794,3 +794,86 @@
   .aster-desk .funding-arb-market tbody td:nth-child(7)::before { content: "往返成本"; }
   .aster-desk .funding-arb-market tbody td::before { display: block; margin-bottom: 2px; color: var(--text-tertiary); font: .6875rem var(--font-sans); }
 }
+
+/* 全市场回补进度。两栏按场所固定排序，窄屏保留相同列序。 */
+.aster-desk .funding-arb-backfill {
+  container-type: inline-size;
+  padding: var(--space-sm) var(--space-md);
+  font-size: .75rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+.aster-desk .funding-arb-backfill-head,
+.aster-desk .funding-arb-backfill-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs) var(--space-lg);
+}
+.aster-desk .funding-arb-backfill-head h2 { margin: 0; font-size: .875rem; color: var(--text-primary); }
+.aster-desk .funding-arb-backfill-head button { margin-left: auto; }
+.aster-desk .funding-arb-backfill strong { color: var(--emerald); }
+.aster-desk .funding-arb-backfill-summary strong { font-size: .875rem; }
+.aster-desk .funding-arb-backfill-summary b { color: var(--text-primary); }
+.aster-desk .funding-arb-backfill-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-xl);
+  margin: var(--space-sm) 0;
+  border-block: 1px solid var(--border);
+}
+.aster-desk .funding-arb-backfill table { width: 100%; table-layout: fixed; border-collapse: collapse; }
+.aster-desk .funding-arb-backfill :is(th,td) {
+  text-align: right;
+  padding: var(--space-xs);
+  font-weight: 500;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.aster-desk .funding-arb-backfill :is(thead, tbody tr:not(:last-child)) { border-bottom: 1px solid var(--border); }
+.aster-desk .funding-arb-backfill th:first-child { text-align: left; }
+.aster-desk .funding-arb-backfill th:nth-child(2) { width: 30%; }
+.aster-desk .funding-arb-backfill tbody th { color: var(--text-primary); font-weight: 600; }
+.aster-desk .funding-arb-backfill tbody tr:hover { background: var(--surface-3); }
+.aster-desk .funding-arb-backfill small {
+  display: block;
+  color: var(--text-tertiary);
+  font-weight: 400;
+  font-size: .6875rem;
+}
+.aster-desk .funding-arb-backfill :is(thead,p,.funding-arb-backfill-muted),
+.aster-desk .funding-arb-backfill .funding-arb-backfill-muted th { color: var(--text-tertiary); }
+.aster-desk .funding-arb-backfill .funding-arb-backfill-error { color: var(--error); }
+.aster-desk .funding-arb-backfill p { margin: 0; }
+.aster-desk .funding-arb-backfill-meter {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-xs);
+  color: var(--accent-dim);
+}
+.aster-desk .funding-arb-backfill .funding-arb-backfill-short { color: var(--warning); }
+.aster-desk .funding-arb-backfill-meter span { min-width: 3.25em; }
+.aster-desk .funding-arb-backfill progress {
+  appearance: none;
+  flex: 1;
+  min-width: 0;
+  height: .375rem;
+  border: none;
+  background: var(--surface-5);
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+}
+.aster-desk .funding-arb-backfill progress::-webkit-progress-bar { background: var(--surface-5); }
+.aster-desk .funding-arb-backfill progress::-webkit-progress-value { background: var(--accent); }
+.aster-desk .funding-arb-backfill progress::-moz-progress-bar { background: var(--accent); }
+@container (max-width: 840px) {
+  .aster-desk .funding-arb-backfill-grid { grid-template-columns: 1fr; gap: var(--space-sm); }
+  .aster-desk .funding-arb-backfill-summary { order: 1; width: 100%; }
+}
+@container (max-width: 420px) {
+  .aster-desk .funding-arb-backfill :is(th,td) { padding-inline: 0; }
+  .aster-desk .funding-arb-backfill th:nth-child(2) { width: 28%; }
+  .aster-desk .funding-arb-backfill-head,
+  .aster-desk .funding-arb-backfill-summary { gap: var(--space-xs) var(--space-sm); }
+}

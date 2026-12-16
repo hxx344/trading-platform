@@ -6,6 +6,7 @@ import { FUNDING_PUBLICATION_GRACE_MS, settlementSchedule, settlementSlot } from
 import { confirmedListing, listingChanged, perpetualPriceIdentity as identityOf } from './perpetual-price-history.ts';
 
 const DAY = 86_400_000, CHUNK_MS = 4 * DAY, EIGHT_DAY = 8 * DAY, GAP_RETRY_MS = 3_600_000, HOST_STREAK_YIELD = 8;
+const SPEED_WINDOW_MS = 300_000, SPEED_MIN_MS = 15_000, STALL_MS = 90_000;
 const keyOf = quote => `${quote.exchange}:${quote.symbol}`;
 const hostOf = exchange => exchange === 'entropy' ? 'hyperliquid' : exchange;
 const invalid = () => Object.assign(new Error('历史资金费请求必须包含至多 30 个有效的当前合约组合'), { status: 400 });
@@ -24,8 +25,52 @@ function abortable(promise, signal) {
 export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = () => null, getQuote, store, clock = Date.now, reader, cacheLimit = 500, maxConcurrent = 3, hostSpacingMs = 350 } = {}) {
   reader ??= createPerpetualFundingReader({ clock, requestSpacingMs: hostSpacingMs });
   const cache = new Map(), hostUntil = new Map(), busyHosts = new Set(), jobs = new Set(), hostStreaks = new Map();
+  const hostCooldown = new Map(), advances = new Map();
+  let pendingSince = new Map();
   let running = false, timer, order = 0, storageError = '', storageRetryAt = 0;
   const snapshotQuotes = () => new Map(getSnapshot().quotes.map(quote => [keyOf(quote), quote]));
+  function deferHost(host, until) {
+    // Keep actual 429/418 cooldowns separate from normal inter-request spacing.
+    hostUntil.set(host, Math.max(hostUntil.get(host) ?? 0, until));
+    hostCooldown.set(host, Math.max(hostCooldown.get(host) ?? 0, until));
+  }
+  function noteAdvance(exchange, now, span) {
+    if (span <= 0) return;
+    const points = advances.get(exchange) ?? [];
+    if (points.at(-1)?.at > now) points.length = 0;
+    while (points[0]?.at < now - SPEED_WINDOW_MS) points.shift();
+    // At most one point per second, even for a burst of Bitget pages.
+    if (Math.floor(points.at(-1)?.at / 1000) === Math.floor(now / 1000)) span += points.pop().span;
+    points.push({ at: now, span });
+    advances.set(exchange, points);
+  }
+  function venueProgress(exchange, now, pending) {
+    const points = (advances.get(exchange) ?? []).filter(point => point.at >= now - SPEED_WINDOW_MS && point.at <= now);
+    const first = points[0], last = points.at(-1);
+    const cooldown = hostCooldown.get(hostOf(exchange)) ?? 0;
+    // The first point is the baseline. Include subsequent waiting time in the denominator.
+    const speed = points.length >= 3 && last.at - first.at >= SPEED_MIN_MS && now - last.at < STALL_MS
+      ? points.slice(1).reduce((sum, point) => sum + point.span, 0) / (now - first.at) : null;
+    const stalled = pending && now - Math.max(pendingSince.get(exchange) ?? now, last?.at ?? 0) >= STALL_MS;
+    return { speed, cooldownUntil: cooldown > now ? cooldown : 0, stalled };
+  }
+  function progress() {
+    if (!running) return null;
+    const now = clock(), legs = new Map(), pending = new Map();
+    for (const { key, market, identity, value } of cache.values()) {
+      const current = getMarket(market.exchange, market.symbol);
+      if (!current || current.comparable === false || keyOf(current) !== key || identityOf(current) !== identity ||
+          value.exchange !== current.exchange || value.symbol !== current.symbol) continue;
+      const listedAt = confirmedListing(current.listedAt, now);
+      // Wait for bindMarket to filter records when the catalog first supplies a listing.
+      if (listedAt !== null && value.listedAt !== listedAt) continue;
+      legs.set(key, { ...value });
+      pending.set(current.exchange, pending.get(current.exchange) || (!value.backfillComplete && value.status !== 'unsupported'));
+    }
+    const venues = new Map();
+    for (const [exchange, waiting] of pending) venues.set(exchange, venueProgress(exchange, now, waiting));
+    return { legs, venues };
+  }
   // The catalog owns identity and listing. A live ticker can publish new
   // settlement terms before the next catalog refresh. Use one precedence rule
   // for registration, dispatch, progress and completion.
@@ -60,7 +105,7 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
       if (!value.coverage && (value.status === 'ready' || value.records?.length)) return null;
       const entry = { ...saved, value: { ...value, listedAt, records }, retryAt: timestamp(saved.retryAt) ? saved.retryAt : 0, backfillDueAt: timestamp(saved.backfillDueAt) ? saved.backfillDueAt : clock(), failures: Number.isInteger(saved.failures) ? Math.max(0, Math.min(saved.failures, 10)) : 0, lastScheduled: 0, controller: null, dirty: false };
       entry.gapRetryAt = timestamp(saved.gapRetryAt) ? saved.gapRetryAt : clock();
-      if (timestamp(saved.hostRetryAt) && saved.hostRetryAt <= clock() + 900_000) hostUntil.set(hostOf(saved.market.exchange), Math.max(hostUntil.get(hostOf(saved.market.exchange)) ?? 0, saved.hostRetryAt));
+      if (timestamp(saved.hostRetryAt) && saved.hostRetryAt <= clock() + 900_000) deferHost(hostOf(saved.market.exchange), saved.hostRetryAt);
       if (value.coverage) planSettlements(entry, false);
       return entry;
     } catch { return null; }
@@ -176,6 +221,8 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
     if (repaired) entry.gapCursor = range.to;
     planSettlements(entry, range.to === coverage.to);
     entry.failures = 0; entry.retryAt = 0; entry.dirty = true;
+    // Only count accepted left-edge extensions. Repeated pages and tail refreshes add nothing.
+    if (!repaired) noteAdvance(entry.market.exchange, entry.value.fetchedAt, (previous?.from ?? coverage.to) - coverage.from);
     persist(entry);
   }
   function bandOf(entry, task) {
@@ -213,7 +260,7 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
   }
   async function collect() {
     if (!running) return;
-    const now = clock(), byHost = new Map();
+    const now = clock(), byHost = new Map(), pending = new Map();
     const quotes = !getQuote && cache.size ? snapshotQuotes() : null;
     for (const entry of cache.values()) {
       persist(entry);
@@ -222,6 +269,7 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
       if (!market || keyOf(market) !== entry.key || market.comparable === false) continue;
       const live = getQuote ? getQuote(market.exchange, market.symbol) : quotes?.get(entry.key);
       bindMarket(entry, market, live);
+      if (!entry.value.backfillComplete && entry.value.status !== 'unsupported') pending.set(market.exchange, pendingSince.get(market.exchange) ?? now);
       if (entry.controller || now < entry.retryAt) continue;
       const host = hostOf(entry.market.exchange);
       if (busyHosts.has(host) || now < (hostUntil.get(host) ?? 0)) continue;
@@ -232,6 +280,7 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
       if (list) list.push(item);
       else byHost.set(host, [item]);
     }
+    pendingSince = pending;
     const winners = [];
     for (const [host, list] of byHost) winners.push(pickHostWinner(host, list));
     winners.sort((a, b) => a.band - b.band || a.dueAt - b.dueAt || a.entry.lastScheduled - b.entry.lastScheduled);
@@ -265,7 +314,7 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
         entry.retryAt = clock() + (unsupported ? 3_600_000 : Math.min(300_000, 60_000 * 2 ** Math.min(entry.failures++, 3)));
         if (error?.status === 429 || error?.status === 418) {
           const retry = Number.isFinite(error.retryAfterMs) ? Math.max(60_000, Math.min(900_000, error.retryAfterMs)) : 60_000;
-          entry.hostRetryAt = Math.max(hostUntil.get(host) ?? 0, clock() + retry); hostUntil.set(host, entry.hostRetryAt);
+          entry.hostRetryAt = Math.max(hostUntil.get(host) ?? 0, clock() + retry); deferHost(host, entry.hostRetryAt);
         }
         entry.dirty = true; persist(entry);
       }).finally(() => { entry.controller = null; busyHosts.delete(host); jobs.delete(job); });
@@ -275,8 +324,8 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
   }
   return {
     start() { if (running) return; running = true; timer = setInterval(() => { void collect(); }, 1000); timer.unref?.(); queueMicrotask(() => { void collect(); }); },
-    async stop() { running = false; clearInterval(timer); hostStreaks.clear(); for (const entry of cache.values()) entry.controller?.abort(); await Promise.allSettled([...jobs]); storageRetryAt = 0; for (const entry of cache.values()) persist(entry); },
-    collect,
+    async stop() { running = false; clearInterval(timer); hostStreaks.clear(); advances.clear(); pendingSince.clear(); for (const entry of cache.values()) entry.controller?.abort(); await Promise.allSettled([...jobs]); storageRetryAt = 0; for (const entry of cache.values()) persist(entry); },
+    collect, progress,
     read(input) {
       if (!input || !Array.isArray(input.pairs) || input.pairs.length > 30) throw invalid();
       const quotes = snapshotQuotes(), requested = new Map();

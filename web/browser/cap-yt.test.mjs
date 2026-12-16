@@ -18,8 +18,8 @@ before(async () => {
 });
 after(async () => { await browser?.close().catch(() => {}); });
 
-async function startCapYtPage(t, size, { empty = false } = {}) {
-  let clock = Date.UTC(2026, 10, 21, 8, 0, 0);
+async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(2026, 10, 21, 8, 0, 0) } = {}) {
+  let clock = initialClock;
   let sourceMode = 'live';
   let block = 22_000_100;
   const sentTests = [];
@@ -265,6 +265,15 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     assert.equal(bodyText.includes(W1_ADDR), false, '页面文本绝不含用户完整 EVM 地址');
     assert.equal(bodyText.includes(W2_ADDR), false, '页面文本绝不含用户完整 EVM 地址');
 
+    // 校验 YT 到期进度条（桌面用例时钟早于起息日：活动未开始，进度 0%，给出剩余倒计时）
+    const maturityRegion = page.getByRole('region', { name: 'YT 到期进度' });
+    await maturityRegion.getByText('活动未开始').waitFor();
+    await maturityRegion.getByText(/距到期还剩 116 天 1[56] 小时/).waitFor();
+    await maturityRegion.getByText('起息 2026-11-26 09:00 UTC').waitFor();
+    await maturityRegion.getByText('到期 2027-03-18 00:00 UTC').waitFor();
+    const desktopProgress = Number(await maturityRegion.locator('progress').getAttribute('value'));
+    assert.equal(desktopProgress, 0);
+
     // 校验多所 CAP 资金费率表的单边未平仓量与覆盖合计行
     const fundingRegion = page.getByRole('region', { name: '多所 CAP 永续资金费率' });
     await fundingRegion.getByText(/未平仓量按单边 USD/).waitFor();
@@ -406,8 +415,16 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
   });
 
   test('移动端 390×844 与空地址引导态：无水平溢出且正常引导至资产页', async t => {
-    const { page, consoleErrors, failedUrls } = await startCapYtPage(t, mobile, { empty: true });
+    const { page, consoleErrors, failedUrls } = await startCapYtPage(t, mobile, {
+      empty: true,
+      initialClock: Date.UTC(2026, 11, 17, 12, 30, 0),
+    });
     await page.getByText('资产模块尚未添加 EVM 钱包地址').waitFor();
+    const mobileMaturity = page.getByRole('region', { name: 'YT 到期进度' });
+    await mobileMaturity.getByText('距到期还剩 90 天 11 小时').waitFor();
+    await mobileMaturity.getByText('已过 18.9% · 剩 81.1%').waitFor();
+    const mobileProgress = Number(await mobileMaturity.locator('progress').getAttribute('value'));
+    assert.ok(mobileProgress > 18.8 && mobileProgress < 19.1, `移动端 YT 进度值异常: ${mobileProgress}`);
     const mobileFundingFooter = page.getByRole('region', { name: '多所 CAP 永续资金费率' }).locator('tfoot');
     await mobileFundingFooter.getByText('4/5 所').waitFor();
     await mobileFundingFooter.getByText('$26.94M').waitFor();
@@ -417,8 +434,13 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     await page.getByRole('region', { name: 'CAP 空单对冲明细' }).getByText('资产自动', { exact: true }).waitFor();
     await page.locator('.capyt-alerts-summary').click();
     await page.locator('.capyt-alerts-panel').getByRole('button', { name: '发送测试通知' }).waitFor();
-    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
-    assert.ok(overflow <= 1, `移动端水平溢出 ${overflow}px`);
+    const mobileLayout = await page.evaluate(() => {
+      const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+      const inlineStyles = [...document.querySelectorAll('.capyt-page [style]')].filter(el => !el.closest('.svg-plot')).length;
+      return { overflow, inlineStyles };
+    });
+    assert.ok(mobileLayout.overflow <= 1, `移动端水平溢出 ${mobileLayout.overflow}px`);
+    assert.equal(mobileLayout.inlineStyles, 0, '移动端不允许在业务组件写内联 style');
     assert.deepEqual(failedUrls.filter(u => !/^404 \/api\/(update|host|read-token)$/.test(u)), [], `非外壳可选接口零 4xx/5xx（failedUrls=${JSON.stringify(failedUrls)}）`);
     assert.deepEqual(consoleErrors.filter(m => !m.includes('status of 404')), [], `零非预期控制台错误（consoleErrors=${JSON.stringify(consoleErrors)}）`);
   });

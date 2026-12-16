@@ -4,16 +4,19 @@ import {
   buildCapYtPlotData,
   capYtDecayRow,
   capYtDisplayAt,
+  computeCapYtMaturityProgress,
   createCapYtSnapshotReceiver,
   EMPTY_MANUAL_HEDGE_DRAFT,
   fmtCompactNum,
   fmtCompactUsd,
   fmtDays,
+  fmtDurationLeft,
   fmtPct,
   fmtPriceUsd,
   fmtSignedPct,
   fmtSignedUsd,
   fmtUsd,
+  fmtUtcDateShort,
   fmtWalletTag,
   parseCapYtHistory,
   parseCapYtSnapshot,
@@ -216,4 +219,62 @@ test('格式化函数对 null/负值/标签输出一致', () => {
   assert.equal(fmtSignedPct(-4.5), '-4.50%');
   assert.equal(fmtDays(236.44), '236.4 天');
   assert.equal(fmtWalletTag('主力钱包', '1a2b'), '主力钱包 (…1a2b)');
+});
+
+test('computeCapYtMaturityProgress 与 fmtDurationLeft 正确覆盖未开始、进行中、临近到期、已到期与异常区间', () => {
+  const startAt = Date.parse('2026-11-26T09:00:00.000Z');
+  const maturityAt = Date.parse('2027-03-18T00:00:00.000Z');
+  const campaign = { startAt, maturityAt, daysLeft: 90, totalDays: 111.625 };
+
+  // 未开始：进度 0%，同时准确给出距到期与距开始时长
+  const before = computeCapYtMaturityProgress(campaign, Date.parse('2026-11-21T08:00:00.000Z'));
+  assert.equal(before.status, 'before_start');
+  assert.equal(before.elapsedPct, 0);
+  assert.equal(before.remainingPct, 100);
+  assert.equal(before.elapsedDays, 0);
+  assert.equal(fmtDurationLeft(before.remainingMs), '116 天 16 小时');
+  assert.equal(fmtDurationLeft(before.untilStartMs), '5 天 1 小时');
+
+  // 进行中：精确比例与剩余时长
+  const active = computeCapYtMaturityProgress(campaign, Date.parse('2026-12-17T12:30:00.000Z'));
+  assert.equal(active.status, 'active');
+  assert.ok(Math.abs(active.elapsedDays - 21.1458333) < 1e-4);
+  assert.ok(Math.abs(active.elapsedPct - (21.1458333 / 111.625) * 100) < 1e-3);
+  assert.ok(Math.abs(active.elapsedPct + active.remainingPct - 100) < 1e-9);
+  assert.equal(fmtDurationLeft(active.remainingMs), '90 天 11 小时');
+
+  // 临近到期（< 24 小时、< 1 小时、< 1 分钟）
+  assert.equal(fmtDurationLeft((14 * 60 + 25) * 60_000), '14 小时 25 分');
+  assert.equal(fmtDurationLeft(3 * 3600_000), '3 小时');
+  assert.equal(fmtDurationLeft(45 * 60_000), '45 分钟');
+  assert.equal(fmtDurationLeft(25_000), '不足 1 分钟');
+  assert.equal(fmtDurationLeft(0), '0 分钟');
+  assert.equal(fmtDurationLeft(-5000), '0 分钟');
+  assert.equal(fmtDurationLeft(Number.NaN), '0 分钟');
+
+  // 恰好到期与过期后
+  const exact = computeCapYtMaturityProgress(campaign, maturityAt);
+  assert.equal(exact.status, 'matured');
+  assert.equal(exact.elapsedPct, 100);
+  assert.equal(exact.remainingPct, 0);
+  assert.equal(exact.remainingMs, 0);
+  assert.equal(exact.daysLeft, 0);
+
+  const after = computeCapYtMaturityProgress(campaign, maturityAt + 5 * 86_400_000);
+  assert.equal(after.status, 'matured');
+  assert.equal(after.elapsedPct, 100);
+  assert.equal(after.remainingMs, 0);
+
+  // 非法或退化时间区间安全兜底
+  const fallbackNow = computeCapYtMaturityProgress(campaign, Number.NaN);
+  assert.equal(fallbackNow.status, 'active');
+  assert.ok(Math.abs(fallbackNow.daysLeft - 90) < 1e-6);
+
+  const degenerate = computeCapYtMaturityProgress({ startAt: maturityAt, maturityAt: startAt, daysLeft: 0, totalDays: 10 }, maturityAt);
+  assert.equal(degenerate.status, 'matured');
+  assert.equal(degenerate.elapsedPct, 100);
+
+  assert.equal(fmtUtcDateShort(startAt), '2026-11-26 09:00 UTC');
+  assert.equal(fmtUtcDateShort(maturityAt), '2027-03-18 00:00 UTC');
+  assert.equal(fmtUtcDateShort(Number.NaN), '—');
 });

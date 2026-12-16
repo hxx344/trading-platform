@@ -286,6 +286,114 @@ export function fmtDays(v: number | null): string {
   return `${v.toFixed(1)} 天`;
 }
 
+export interface CapYtMaturityProgress {
+  startAt: number;
+  maturityAt: number;
+  totalDays: number;
+  elapsedDays: number;
+  daysLeft: number;
+  remainingMs: number;
+  elapsedPct: number;
+  remainingPct: number;
+  status: 'before_start' | 'active' | 'matured';
+  untilStartMs: number;
+}
+
+/** 按服务端同步时钟计算 YT 活动起息至到期的时间进度，避免浏览器本地时钟偏差。 */
+export function computeCapYtMaturityProgress(
+  campaign: Pick<CapYtSnapshotView['campaign'], 'startAt' | 'maturityAt' | 'daysLeft' | 'totalDays'>,
+  nowMs: number,
+): CapYtMaturityProgress {
+  const startAt = Number.isFinite(campaign.startAt) ? campaign.startAt : CAP_YT_CAMPAIGN.startMs;
+  const maturityAt = Number.isFinite(campaign.maturityAt) ? campaign.maturityAt : CAP_YT_CAMPAIGN.maturityMs;
+  const fallbackDaysLeft = Number.isFinite(campaign.daysLeft) ? Math.max(0, campaign.daysLeft) : 0;
+  const now = Number.isFinite(nowMs) ? nowMs : maturityAt - fallbackDaysLeft * DAY_MS;
+  const totalMs = maturityAt - startAt;
+  const remainingMs = Math.max(0, maturityAt - now);
+  const daysLeft = remainingMs / DAY_MS;
+
+  if (totalMs <= 0) {
+    const totalDays = Math.max(1, Number.isFinite(campaign.totalDays) && campaign.totalDays > 0 ? campaign.totalDays : 1);
+    const matured = now >= maturityAt;
+    return {
+      startAt,
+      maturityAt,
+      totalDays,
+      elapsedDays: matured ? totalDays : 0,
+      daysLeft,
+      remainingMs,
+      elapsedPct: matured ? 100 : 0,
+      remainingPct: matured ? 0 : 100,
+      status: matured ? 'matured' : 'before_start',
+      untilStartMs: Math.max(0, startAt - now),
+    };
+  }
+
+  const totalDays = totalMs / DAY_MS;
+  if (now < startAt) {
+    return {
+      startAt,
+      maturityAt,
+      totalDays,
+      elapsedDays: 0,
+      daysLeft,
+      remainingMs,
+      elapsedPct: 0,
+      remainingPct: 100,
+      status: 'before_start',
+      untilStartMs: startAt - now,
+    };
+  }
+  if (now >= maturityAt) {
+    return {
+      startAt,
+      maturityAt,
+      totalDays,
+      elapsedDays: totalDays,
+      daysLeft: 0,
+      remainingMs: 0,
+      elapsedPct: 100,
+      remainingPct: 0,
+      status: 'matured',
+      untilStartMs: 0,
+    };
+  }
+
+  const elapsedMs = now - startAt;
+  const elapsedPct = Math.max(0, Math.min(100, (elapsedMs / totalMs) * 100));
+  return {
+    startAt,
+    maturityAt,
+    totalDays,
+    elapsedDays: elapsedMs / DAY_MS,
+    daysLeft,
+    remainingMs,
+    elapsedPct,
+    remainingPct: 100 - elapsedPct,
+    status: 'active',
+    untilStartMs: 0,
+  };
+}
+
+export function fmtDurationLeft(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '0 分钟';
+  if (ms < 60_000) return '不足 1 分钟';
+  const totalMinutes = Math.floor(ms / 60_000);
+  const days = Math.floor(totalMinutes / 1440);
+  const hours = Math.floor((totalMinutes % 1440) / 60);
+  const minutes = totalMinutes % 60;
+  if (days >= 1) return hours > 0 ? `${days} 天 ${hours} 小时` : `${days} 天`;
+  if (hours >= 1) return minutes > 0 ? `${hours} 小时 ${minutes} 分` : `${hours} 小时`;
+  return `${minutes} 分钟`;
+}
+
+export function fmtUtcDateShort(ms: number): string {
+  if (!Number.isFinite(ms)) return '—';
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())} UTC`;
+}
+
 export function fmtWalletTag(name: string, label: string): string {
   return label ? `${name} (…${label})` : name;
 }

@@ -21,6 +21,7 @@ import {
   CAP_YT_SNAPSHOT_PATH,
   capYtDisplayAt,
   chartXTick,
+  computeCapYtMaturityProgress,
   createCapYtSnapshotReceiver,
   EMPTY_MANUAL_HEDGE_DRAFT,
   fmtAge,
@@ -29,12 +30,14 @@ import {
   fmtCompactUsd,
   fmtDateTime,
   fmtDays,
+  fmtDurationLeft,
   fmtIsoShort,
   fmtPct,
   fmtPriceUsd,
   fmtSignedPct,
   fmtSignedUsd,
   fmtUsd,
+  fmtUtcDateShort,
   fmtWalletTag,
   parseCapYtHistory,
   parseCostBasisDraft,
@@ -293,6 +296,8 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
   const alertsSummary = data.alertsSummary;
   const morphoHealth: CapYtSourceHealth = sources.morpho ?? { ok: false, at: null, error: null };
   const expansionPct = Math.max(0, Math.min(100, campaign.progressToExpansionPct ?? 0));
+  const maturity = computeCapYtMaturityProgress(campaign, sourceNow);
+  const maturityDateText = fmtUtcDateShort(maturity.maturityAt).slice(0, 10);
 
   const renderTooltip = (row: { time: number }) => {
     const r = row as CapYtPlotRow;
@@ -318,7 +323,7 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
       <div className="capyt-head-main">
         <h1>Cap Pendle YT-stcUSD</h1>
         <p className="capyt-sub">
-          Ethereum 主网 · 到期 2027-03-18（剩 {fmtDays(campaign.daysLeft)}） · 复用资产模块 EVM 地址与 CAP 空单对冲
+          Ethereum 主网 · 到期 {maturityDateText}（{maturity.status === 'matured' ? '已到期' : `剩 ${fmtDays(maturity.daysLeft)}`}） · 复用资产模块 EVM 地址与 CAP 空单对冲
         </p>
       </div>
       <div className="capyt-head-actions">
@@ -379,6 +384,41 @@ export function CapYtPage({ onExpired }: { onExpired: () => void }) {
         <span>前往「资产 → 交易所连接 → EVM 钱包」添加持有 YT-stcUSD 的地址后，本页会自动读取仓位与奖励；下方仍可查看全网活动、资金费率并登记手动对冲。</span>
       </Callout>
     ) : null}
+
+    <section className="panel capyt-maturity" aria-label="YT 到期进度">
+      <div className="capyt-maturity-head">
+        <div className="capyt-maturity-title">
+          <span className="capyt-maturity-label">YT 到期进度</span>
+          {maturity.status === 'matured'
+            ? <span className="capyt-badge ok">已到期</span>
+            : maturity.status === 'before_start'
+              ? <span className="capyt-badge info">活动未开始</span>
+              : <span className="capyt-meta num">已过 {fmtPct(maturity.elapsedPct, 1)} · 剩 {fmtPct(maturity.remainingPct, 1)}</span>}
+        </div>
+        <strong className={`capyt-maturity-left num${maturity.status === 'matured' ? ' done' : ''}`}>
+          {maturity.status === 'matured'
+            ? '已到期'
+            : `距到期还剩 ${fmtDurationLeft(maturity.remainingMs)}`}
+        </strong>
+      </div>
+      <progress
+        className={`capyt-progress capyt-maturity-progress${maturity.status === 'matured' ? ' done' : ''}`}
+        max={100}
+        value={maturity.elapsedPct}
+        aria-label={`YT 到期进度 ${fmtPct(maturity.elapsedPct, 1)}`}
+      />
+      <div className="capyt-maturity-foot">
+        <span className="num">起息 {fmtUtcDateShort(maturity.startAt)}</span>
+        <span className="num">
+          {maturity.status === 'before_start'
+            ? `距开始 ${fmtDurationLeft(maturity.untilStartMs)} · 总期 ${fmtDays(maturity.totalDays)}`
+            : maturity.status === 'matured'
+              ? `已满 ${fmtDays(maturity.totalDays)}（100.0%）`
+              : `已过 ${fmtDays(maturity.elapsedDays)} / 总 ${fmtDays(maturity.totalDays)}`}
+        </span>
+        <span className="num">到期 {fmtUtcDateShort(maturity.maturityAt)}</span>
+      </div>
+    </section>
 
     <div className="capyt-kpis">
       <article className="panel capyt-kpi">

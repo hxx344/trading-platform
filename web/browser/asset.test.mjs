@@ -233,6 +233,30 @@ test('每日变化保留中间缺日，选中无快照日时不借用邻日金�
   await visibleText(daily, /每日变化 —.*较 2 天前 \+630\.00/);
 });
 
+test('刷新末笔金额时，两图保留键盘选中的可比日', async t => {
+  const { page, panel } = await ledgerPage(t);
+  await panel.getByRole('button', { name: '取消' }).click();
+  const bars = page.getByLabel(/每日变化柱形图/);
+  await bars.press('Home');
+  await bars.press('ArrowRight');
+  const total = page.locator('.trend-amounts strong').first();
+  assert.equal(await total.innerText(), '23,095.00');
+  await page.route('**/api/asset/history', async route => {
+    const history = await (await route.fetch({ headers: { [READ_CACHE]: '' } })).json();
+    const last = history.trend.at(-1);
+    last.held += 1000;
+    last.adjusted += 1000;
+    await json(route, history);
+  });
+  await page.clock.fastForward(65_000);
+  await visibleText(page.locator('.range-change .kpi-sub'), /\+6,085\.00/);
+  assert.equal(await total.innerText(), '23,095.00');
+  await bars.press('ArrowRight');
+  assert.equal(await total.innerText(), '23,260.00');
+  await bars.press('End');
+  assert.equal(await total.innerText(), '25,385.00');
+});
+
 test('导入个人账本后，即使导入时间不变、历史失败，也不混显旧示例变化率与曲线', async t => {
   const { page, panel } = await ledgerPage(t);
   const trend = page.getByRole('group', { name: '走势区间' });

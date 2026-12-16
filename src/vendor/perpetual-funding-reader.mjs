@@ -1,7 +1,8 @@
 // 源自工作台 perpetual-funding-reader.mjs（c84ba27）。信号组合和同一主机的并发请求间隔复用本地实现。
 // CEX 分页读取见 perpetual-funding-cex.ts，Lighter 解析见 exchange-funding-history.mjs。
 import { createCexFundingHistoryReader, readBitgetFundingPage } from './perpetual-funding-cex.ts';
-import { parseLighterFundingHistory } from './exchange-funding-history.mjs';
+import { BITGET_WINDOW_MS, FUNDING_HISTORY_START } from './perpetual-funding-pages.ts';
+import { parseLighterFundingPage } from './exchange-funding-history.mjs';
 import { anySignal } from '../any-signal.mjs';
 import { createHistoryRequestSpacing } from './perpetual-request-spacing.ts';
 
@@ -18,12 +19,12 @@ const numeric = value => {
 };
 const milliseconds = value => {
   const time = numeric(value);
-  if (!Number.isSafeInteger(time) || time < Date.UTC(2020, 0, 1)) throw Error('历史资金费时间戳无效');
+  if (!Number.isSafeInteger(time) || time < FUNDING_HISTORY_START) throw Error('历史资金费时间戳无效');
   return time;
 };
 const seconds = value => {
   const time = numeric(value);
-  if (!Number.isSafeInteger(time) || time < 1_000_000_000 || time >= 100_000_000_000) throw Error('历史资金费秒时间戳无效');
+  if (!Number.isSafeInteger(time) || time < FUNDING_HISTORY_START / 1000 || time >= 100_000_000_000) throw Error('历史资金费秒时间戳无效');
   return milliseconds(time * 1000);
 };
 const object = value => {
@@ -74,6 +75,12 @@ function validateMarket(market) {
   throw unsupported('该平台尚未提供已核实的历史结算资金费接口。');
 }
 
+/** Catalog eligibility must use the same exact contract checks as a network read. */
+export function fundingHistorySupported(market) {
+  try { validateMarket(market); return true; }
+  catch { return false; }
+}
+
 function retryAfter(response, now) {
   const header = response.headers?.get?.('retry-after');
   if (!header) return undefined;
@@ -91,8 +98,9 @@ export function createPerpetualFundingReader({ fetchImpl = fetch, clock = Date.n
     validateMarket(market);
     const now = milliseconds(clock());
     const from = milliseconds(range?.from), to = milliseconds(range?.to);
-    const maxRange = market.exchange === 'bitget' ? 32 * 24 * HOUR : MAX_RANGE_MS;
-    if (from > to || to > now || to - from > maxRange) throw Error('历史资金费查询区间无效');
+    // A single numbered page costs one request regardless of the archive's lower bound.
+    const maxRange = market.exchange === 'bitget' ? BITGET_WINDOW_MS : MAX_RANGE_MS;
+    if (from > to || to > now || (!page && to - from > maxRange)) throw Error('历史资金费查询区间无效');
     range = { from, to };
     signal?.throwIfAborted();
     async function request(url, init = {}) {
@@ -121,6 +129,7 @@ export function createPerpetualFundingReader({ fetchImpl = fetch, clock = Date.n
       const read = createCexFundingHistoryReader({ request, clock: () => now, contracts: { [market.exchange]: [market.symbol] }, bitgetProductType: market.quoteCurrency === 'USDC' ? 'USDC-FUTURES' : 'USDT-FUTURES', onProgress: market.exchange === 'bitget' ? onProgress : undefined });
       return read(market.exchange, market.symbol, range);
     }
+    const records = new Map();
     if (Object.hasOwn(LIGHTER_HOSTS, market.exchange)) {
       // count_back overrides start_timestamp when nonzero. Ask for the entire
       // hourly window (<100 rows in four days), with one preceding hour because
@@ -128,7 +137,7 @@ export function createPerpetualFundingReader({ fetchImpl = fetch, clock = Date.n
       // RH has its own deployment and market ids; never send them to mainnet.
       // https://apidocs.rh.lighter.xyz/reference/fundings
       // https://apidocs.lighter.xyz/reference/fundings
-      const startSeconds = Math.floor(from / HOUR) * 3600 - 3600;
+      const startSeconds = Math.max(FUNDING_HISTORY_START / 1000, Math.floor(from / HOUR) * 3600 - 3600);
       const query = new URLSearchParams({ market_id: String(market.marketId), resolution: '1h', start_timestamp: String(startSeconds), end_timestamp: String(Math.floor(to / 1000)), count_back: '0' });
       const input = object(await request(`${LIGHTER_HOSTS[market.exchange]}/api/v1/fundings?${query}`));
       const raw = list(input.fundings);
@@ -138,11 +147,10 @@ export function createPerpetualFundingReader({ fetchImpl = fetch, clock = Date.n
         numeric(row.rate);
         if (row.market_id !== undefined && numeric(row.market_id) !== market.marketId) throw Error('Lighter 历史资金费市场编号不匹配');
       }
-      // Shared parser verifies payer direction, percentage-to-decimal units,
-      // exact market id, duplicate conflicts and actual zero settlements.
-      return parseLighterFundingHistory(input, market.marketId, to).filter(row => row.time >= from && row.time <= to).sort((a, b) => a.time - b.time);
+      // Share direction and unit checks without clipping to the comparison page's history window.
+      for (const row of parseLighterFundingPage(input, market.marketId)) add(records, row.time, row.rate);
+      return result(records, range);
     }
-    const records = new Map();
     if (market.exchange === 'gate') {
       // Gate's time bounds are seconds; live checks confirm `to` is exclusive.
       // https://www.gate.com/docs/developers/apiv4/en/futures/#futures-market-historical-funding-rate
@@ -151,7 +159,8 @@ export function createPerpetualFundingReader({ fetchImpl = fetch, clock = Date.n
         const query = new URLSearchParams({ contract: market.symbol, limit: '100', from: String(Math.floor(from / 1000)), to: String(cursor) });
         const rows = list(await request(`https://api.gateio.ws/api/v4/futures/usdt/funding_rate?${query}`));
         if (rows.length > 100) throw Error('Gate 历史资金费分页大小无效');
-        if (!rows.length) return result(records, range);
+        if (!rows.length && page > 0) throw Error('Gate 历史资金费续页为空');
+        if (!rows.length) return [];
         let oldest = Infinity;
         for (const value of rows) {
           const row = object(value), time = seconds(row.t);
@@ -172,6 +181,7 @@ export function createPerpetualFundingReader({ fetchImpl = fetch, clock = Date.n
     for (let page = 0; page < MAX_PAGES; page++) {
       const rows = list(await request('https://api.hyperliquid.xyz/info', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'fundingHistory', coin: market.symbol, startTime: cursor, endTime: to }) }));
       if (rows.length > 500) throw Error('Hyperliquid 历史资金费分页大小无效');
+      if (!rows.length && page > 0) throw Error('Hyperliquid 历史资金费续页为空');
       let newest = -Infinity;
       for (const value of rows) {
         const row = object(value), time = milliseconds(row.time);

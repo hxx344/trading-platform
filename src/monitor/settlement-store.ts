@@ -1,0 +1,145 @@
+// 执行器内的永续历史采集器是唯一写者。热缓存、合约目录和归档的寿命彼此独立。
+import { DatabaseSync } from 'node:sqlite';
+import type { FundingHistoryRange, SettledFundingRecord } from '../vendor/exchange-funding-history.mjs';
+import { FUNDING_HISTORY_START, type BitgetCursor } from '../vendor/perpetual-funding-pages.ts';
+import { settlementGaps } from '../vendor/perpetual-funding-history.ts';
+import type { SettlementSchedule } from '../vendor/funding-schedule.ts';
+
+export const SETTLEMENT_FILE = 'funding-settlements.sqlite';
+export const EARLIEST = FUNDING_HISTORY_START;
+export const DAY = 86_400_000;
+export const CHUNK = 4 * DAY;
+export interface Retry { at: number; failures: number }
+export interface SettlementCheckpoint {
+  from: number;
+  to: number;
+  fetched: number;
+  count: number;
+  boundary: 'listing' | 'limit' | null;
+  // 接口没有声明历史起点时，保留最后一笔可查位置，低频再探。
+  probeAt: number;
+  empty: number;
+  page: BitgetCursor | null;
+  repairPage: BitgetCursor | null;
+  previous: Pick<SettlementCheckpoint, 'from' | 'to' | 'boundary' | 'page'> | null;
+  head: Retry;
+  back: Retry;
+  repair: Retry;
+  cooldown: number;
+}
+export interface Repair extends FundingHistoryRange { due: number }
+export function blankCheckpoint(): SettlementCheckpoint {
+  return {
+    from: 0, to: 0, fetched: 0, count: 0, boundary: null, probeAt: 0, empty: 0, page: null,
+    previous: null, repairPage: null,
+    head: { at: 0, failures: 0 }, back: { at: 0, failures: 0 }, repair: { at: 0, failures: 0 }, cooldown: 0,
+  };
+}
+export function verifiedRecords(records: SettledFundingRecord[], { from, to }: FundingHistoryRange) {
+  if (!Array.isArray(records) || records.length > 2000 || from < EARLIEST || from > to) throw Error('历史区间无效');
+  const unique = new Map<number, number>();
+  for (const { time, rate } of records) {
+    if (!Number.isSafeInteger(time) || time < from || time > to || !Number.isFinite(rate) || Math.abs(rate) > 1
+      || (unique.has(time) && unique.get(time) !== rate)) throw Error('结算记录无效或冲突');
+    unique.set(time, rate);
+  }
+  return [...unique].map(([time, rate]) => ({ time, rate })).sort((a, b) => a.time - b.time);
+}
+
+export function openSettlementStore(file: string) {
+  const db = new DatabaseSync(file);
+  try {
+    db.exec(`PRAGMA busy_timeout=25; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+      PRAGMA cache_size=-4096; PRAGMA journal_size_limit=8388608;
+      CREATE TABLE IF NOT EXISTS settlement_contracts (
+        id INTEGER PRIMARY KEY, identity TEXT NOT NULL, listed INTEGER NOT NULL,
+        checkpoint TEXT NOT NULL, UNIQUE(identity,listed)
+      );
+      CREATE TABLE IF NOT EXISTS settlements (
+        contract INTEGER NOT NULL, time INTEGER NOT NULL, rate REAL NOT NULL,
+        PRIMARY KEY(contract,time)
+      ) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS settlement_holes (
+        contract INTEGER NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, due INTEGER NOT NULL,
+        PRIMARY KEY(contract,start)
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS settlement_due ON settlement_holes(contract,due,start);
+      CREATE TABLE IF NOT EXISTS settlement_hosts (host TEXT PRIMARY KEY, retry INTEGER NOT NULL);`);
+    const get = db.prepare('SELECT id,checkpoint FROM settlement_contracts WHERE identity=? AND listed=?');
+    const listed = db.prepare('SELECT 1 FROM settlement_contracts WHERE identity=? AND listed>0 LIMIT 1');
+    const start = db.prepare('INSERT INTO settlement_contracts(identity,listed,checkpoint) VALUES(?,?,?)');
+    const save = db.prepare('UPDATE settlement_contracts SET checkpoint=? WHERE id=?');
+    const cooldown = db.prepare('INSERT INTO settlement_hosts VALUES(?,?) ON CONFLICT(host) DO UPDATE SET retry=MAX(retry,excluded.retry)');
+    const one = db.prepare('SELECT rate FROM settlements WHERE contract=? AND time=?');
+    const insert = db.prepare('INSERT INTO settlements VALUES(?,?,?) ON CONFLICT(contract,time) DO NOTHING');
+    const bounds = db.prepare('SELECT time,rate FROM settlements WHERE contract=? AND time BETWEEN ? AND ? ORDER BY time LIMIT 2001');
+    const before = db.prepare('SELECT time,rate FROM settlements WHERE contract=? AND time<? ORDER BY time DESC LIMIT 6');
+    const after = db.prepare('SELECT time,rate FROM settlements WHERE contract=? AND time>? ORDER BY time LIMIT 6');
+    const nextHole = db.prepare('SELECT start,end,due FROM settlement_holes WHERE contract=? ORDER BY due,start LIMIT 1');
+    const addHole = db.prepare(`INSERT INTO settlement_holes VALUES(?,?,?,?) ON CONFLICT(contract,start)
+      DO UPDATE SET end=MAX(end,excluded.end)`);
+    const removeHole = db.prepare('DELETE FROM settlement_holes WHERE contract=? AND start=?');
+    function records(id: number, from: number, to: number) {
+      if (!to) return [];
+      return verifiedRecords(bounds.all(id, from, to) as unknown as SettledFundingRecord[], { from, to });
+    }
+    function repair(id: number): Repair | null {
+      const hole = nextHole.get(id);
+      return hole ? { from: Number(hole.start), to: Number(hole.end), due: Number(hole.due) } : null;
+    }
+    return {
+      close: () => db.close(),
+      cooldowns: () => new Map(db.prepare('SELECT host,retry FROM settlement_hosts').all().map(r => [String(r.host), Number(r.retry)])),
+      records, repair,
+      hasListing: (identity: string) => !!listed.get(identity),
+      load(identity: string, listedAt: number | null) {
+        const stored = get.get(identity, listedAt ?? 0);
+        if (!stored) return null;
+        const state: SettlementCheckpoint = JSON.parse(String(stored.checkpoint));
+        if (![state.from, state.to, state.count, state.fetched, state.empty, state.probeAt, state.cooldown,
+          ...[state.back, state.head, state.repair].flatMap(r => [r.at, r.failures])].every(n => Number.isSafeInteger(n) && n >= 0)
+          || state.from > state.to || (state.to && state.from < (listedAt ?? EARLIEST))
+          || ![null, 'listing', 'limit'].includes(state.boundary)) throw Error('归档断点无效');
+        return { id: Number(stored.id), state };
+      },
+      // 先检查本批，再以事务发布游标。相同键相同值可重放，不接受静默更正。
+      commit(contract: { id: number; identity: string; listedAt: number | null; host: string },
+        state: SettlementCheckpoint, rows: SettledFundingRecord[], now: number,
+        checked?: FundingHistoryRange, fixing?: Repair | null, schedule?: SettlementSchedule | null) {
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          const id = contract.id || Number(start.run(contract.identity, contract.listedAt ?? 0, '{}').lastInsertRowid);
+          let added = 0;
+          for (const row of rows) {
+            if (row.time < (contract.listedAt ?? EARLIEST) || row.time > now) throw Error('结算时间越界');
+            if (insert.run(id, row.time, row.rate).changes) added++;
+            else if (one.get(id, row.time)?.rate !== row.rate) throw new SettlementConflict();
+          }
+          if (checked) {
+            if (fixing) removeHole.run(id, fixing.from);
+            // 两侧保留足够的真实锚点以核对翻页接缝。按实际历史节奏找缺口，
+            // 只有最近一页允许使用今日的结算条款。长缺口单次最多修复四天。
+            const { from, to } = checked;
+            const slice = [
+              ...before.all(id, from).reverse(), ...records(id, from, to), ...after.all(id, to),
+            ] as SettledFundingRecord[];
+            for (const gap of settlementGaps(slice.filter(r => r.time >= state.from && r.time <= state.to), schedule)) {
+              const left = Math.max(contract.listedAt ?? EARLIEST, Math.floor(gap.from / 60_000) * 60_000);
+              const right = Math.min(state.to, Math.floor(gap.to / 60_000) * 60_000 + gap.interval - 1);
+              // 翻页接缝的缺笔可能落在本页右界和下一条锚点之间。
+              if (right >= left) addHole.run(id, left, right, now + (fixing ? DAY : 3_600_000));
+            }
+          }
+          const next = { ...state, count: state.count + added };
+          if (next.cooldown > now) cooldown.run(contract.host, next.cooldown);
+          save.run(JSON.stringify(next), id);
+          const hole = repair(id);
+          db.exec('COMMIT');
+          return { id, state: next, hole };
+        } catch (error) { db.exec('ROLLBACK'); throw error; }
+      },
+    };
+  } catch (error) { db.close(); throw error; }
+}
+export class SettlementConflict extends Error {}
+export type SettlementStore = ReturnType<typeof openSettlementStore>;

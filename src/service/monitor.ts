@@ -18,6 +18,7 @@ import { ALERT_CHECK_MS, createAlertService, createTestGate, type AlertHooks, ty
 import { createAnthropicMonitor, type AnthropicMonitor, type LoopContext } from '../monitor/anthropic.ts';
 import { createExchangeReader, type ExchangeReader } from '../monitor/exchanges.ts';
 import { createFundingArchive } from '../monitor/funding-archive.ts';
+import { openSettlementStore, SETTLEMENT_FILE, type SettlementStore } from '../monitor/settlement-store.ts';
 import { createHynixMonitor, type HynixMonitor } from '../monitor/hynix.ts';
 import { createOilMonitor, type OilMonitor } from '../monitor/oil.ts';
 import { createGoldOilMonitor, type GoldOilMonitor } from '../monitor/goldoil.ts';
@@ -55,12 +56,14 @@ export interface MonitorRuntime {
   chainArbBackground?: ReturnType<typeof createChainArbBackground>;
   /** M-5b1: the perpetual collector's public-data cache (perpetual-cache.sqlite); null when not configured or not openable. */
   perpetualCache: PerpetualCache | null;
+  settlements?: SettlementStore;
 }
 
 export { perpetualQualityEnv } from '../monitor/quality-config.ts';
 
 /** Opens monitor.sqlite and reads the saved history back; throws when the file cannot be opened. */
-export function openMonitor(config: MonitorConfig, dir: string, { fetchImpl, now, log, WebSocketImpl, alertHooks, variationalFetch, variationalSession, perpetualOptions, chainArbFetch, okxLedger, gateLedger, binanceLedger, bitgetLedger, marketClient, env = process.env }: { fetchImpl?: AnthropicFetcher; now?: () => number; log?: (line: string) => void; WebSocketImpl?: typeof WebSocket; alertHooks?: AlertHooks;
+export function openMonitor(config: MonitorConfig, dir: string, { fetchImpl, now, log, WebSocketImpl, alertHooks, variationalFetch, variationalSession, perpetualOptions, chainArbFetch, okxLedger, gateLedger, binanceLedger, bitgetLedger, marketClient, fundingArchive, env = process.env }: { fetchImpl?: AnthropicFetcher; now?: () => number; log?: (line: string) => void; WebSocketImpl?: typeof WebSocket; alertHooks?: AlertHooks;
+  fundingArchive?: boolean;
   /** The transport to omni.variational.io; python3 and scripts/variational-request.py unless given (tests, the local preview). */
   variationalFetch?: VariationalFetcher;
   /** Optional shared VariationalSession owned by the parent service. */
@@ -106,11 +109,20 @@ export function openMonitor(config: MonitorConfig, dir: string, { fetchImpl, now
     // A cache that cannot be opened costs only the cached figures: the metrics then live in memory, the log says so and
     // every metrics report carries the notice (the page shows it under the table).
     let perpetualCache: PerpetualCache | null = null;
+    let settlements: SettlementStore | undefined;
+    let settlementError = '';
     // M-5e1: paper-position records that cannot be read cost only the position tracking (the page shows the reason); the
     // file is left as it is for the operator to repair or restore.
     let opportunityStore: PerpetualAlertStore | undefined, opportunityUnavailable = '';
     let paperStore: PerpetualPaperFileStore | undefined, paperUnavailable = '';
     if (config.perpetual) {
+      if (fundingArchive) {
+        try { settlements = openSettlementStore(join(dir, SETTLEMENT_FILE)); }
+        catch {
+          settlementError = '资金费永久归档无法打开，全市场回补暂停。当前仅使用历史缓存。';
+          (log ?? (line => process.stderr.write(line + '\n')))(settlementError);
+        }
+      }
       try { opportunityStore = openPerpetualAlertStore(join(dir, 'perpetual'), join(dir, PERPETUAL_ALERT_IMPORT)); }
       catch (error) {
         opportunityUnavailable = error instanceof Error ? error.message : '机会提醒文件无法读取';
@@ -130,7 +142,7 @@ export function openMonitor(config: MonitorConfig, dir: string, { fetchImpl, now
       }
     }
     try {
-      const perpetual = config.perpetual ? createPerpetualMonitor({ ...(fetchImpl ? { fetchImpl } : {}), ...(now ? { now } : {}), ...(log ? { log } : {}), cache: perpetualCache,
+      const perpetual = config.perpetual ? createPerpetualMonitor({ ...(fetchImpl ? { fetchImpl } : {}), ...(now ? { now } : {}), ...(log ? { log } : {}), cache: perpetualCache, settlements, settlementError,
         ...(perpetualCache ? {} : { cacheUnavailable: `缓存库 ${PERPETUAL_CACHE_FILE} 打不开，市场指标、历史资金费、成交价历史与质量样本只存内存，重启后重新采集。` }),
         alerts: { store: opportunityStore, unavailableReason: opportunityUnavailable, notifications: alertHooks?.sendOpportunity ? {
           configured: () => Boolean(alertHooks.robot()), send: alertHooks.sendOpportunity,
@@ -143,9 +155,9 @@ export function openMonitor(config: MonitorConfig, dir: string, { fetchImpl, now
       const chainArbBackground = chain ? createChainArbBackground({ store, scan: chain.scanChainArb, okxResultCurrent: chain.okxResultCurrent,
         gateResultCurrent: chain.gateResultCurrent, binanceResultCurrent: chain.binanceResultCurrent, bitgetResultCurrent: chain.bitgetResultCurrent, okxDepositResultCurrent: chain.okxDepositResultCurrent, now,
         control: () => control.view('perpetual'), hooks: alertHooks }) : undefined;
-      return { config, store, anthropic: config.anthropic ? createAnthropicMonitor(options) : null, oil, goldoil, hynix, exchanges, alerts, control, variational, ownsVariational, perpetual, perpetualCache,
+      return { config, store, anthropic: config.anthropic ? createAnthropicMonitor(options) : null, oil, goldoil, hynix, exchanges, alerts, control, variational, ownsVariational, perpetual, perpetualCache, settlements,
         chainArb: chain?.chainArb, scanChainArb: chain?.scanChainArb, closeChainArb: () => { chain?.close(); localChain?.closeChainArb(); }, chainArbBackground };
-    } catch (error) { perpetualCache?.close(); throw error; }
+    } catch (error) { settlements?.close(); perpetualCache?.close(); throw error; }
   } catch (error) { store.close(); throw error; }
 }
 
@@ -276,6 +288,7 @@ export const monitorLoops = (monitor: MonitorRuntime, context: LoopContext, log:
 export const stopMonitor = (monitor: MonitorRuntime): void => { monitor.anthropic?.stop(); monitor.oil?.stop(); monitor.goldoil?.stop(); monitor.hynix?.stop(); monitor.exchanges?.stop(); if (monitor.ownsVariational !== false) monitor.variational?.stop(); monitor.perpetual?.stop(); monitor.chainArbBackground?.stop(); };
 export const closeMonitor = (monitor: MonitorRuntime): void => {
   monitor.closeChainArb?.();
+  try { monitor.settlements?.close(); } catch { /* best effort */ }
   try { monitor.store.close(); } catch { /* best effort */ }
   try { monitor.perpetualCache?.close(); } catch { /* best effort */ }
 };

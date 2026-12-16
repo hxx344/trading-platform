@@ -44,6 +44,7 @@ export declare function parseFundingRangeInput(input: string): number | null;
 export declare function analyzeFundingRange(history: ExchangeFundingHistory, range: FundingHistoryRange, direction: 'short' | 'long'): { left: FundingRangeLeg; right: FundingRangeLeg };
 export declare function parseCexFundingHistory(exchange: 'binance' | 'bybit' | 'okx' | 'bitget', symbol: string, input: unknown, now?: number): SettledFundingRecord[];
 export declare function parseHyperliquidFundingHistory(input: unknown, symbol: string, now: number): SettledFundingRecord[];
+export declare function parseLighterFundingPage(input: unknown, marketId: number): SettledFundingRecord[];
 export declare function parseLighterFundingHistory(input: unknown, marketId: number, now: number): SettledFundingRecord[];
 export declare function parseGateFundingHistory(input: unknown, now: number): SettledFundingRecord[];
 export declare function createFundingLegReader(options: { request: FundingRequest; clock?: () => number; lighterMarkets: () => Promise<LighterMarket[]> }): FundingLegReader;

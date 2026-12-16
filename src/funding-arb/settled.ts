@@ -1,4 +1,4 @@
-// 将已有合约历史服务的单腿缓存投影到任意两腿。行情接口只读缓存，交易所请求、限频和持久化仍由 monitor 管理。
+// 将完整目录的近期归档投影到任意两腿。交易所请求、限频和持久化由 monitor 统一管理。
 import { anySignal } from '../any-signal.mjs';
 import { untilAborted } from '../until-aborted.ts';
 import {
@@ -22,6 +22,7 @@ const DAY = 86_400_000;
 export const SETTLED_POLL_MS = 5_000;
 const BATCH_SIZE = 30;
 const MAX_TRACKED_LEGS = 300;
+const OPEN_LEG_BONUS = 1e6;
 const MAX_BG_ACTIVE = 30;
 const VISIBLE_TTL_MS = 5 * 60_000;
 const MIN_WAKE_GAP_MS = 1_000;
@@ -295,6 +296,9 @@ export function createSettledHistory(
   let watchedAssets = new Set<string>();
   let watchedLegs = new Set<string>();
   let maturingLegs = new Set<string>();
+  let heldContracts: ReadonlySet<string> | undefined;
+  const archiveKeys = new Map<string, string>();
+  let highYield: string[] = [];
   // 常规榜仍仅遍历最多 9 天记录，30 天详情按需读取同一次回包的完整记录。
   const fullRecords = new WeakMap<PerpetualFundingLeg, PerpetualFundingLeg>();
   let serial = 0;
@@ -359,8 +363,27 @@ export function createSettledHistory(
     }
   }
 
-  // 限制后台轮转的总追踪腿数，为 monitor.perpetual 与用户翻页保留共享 500 腿缓存余量。
+  // 调度提示只改变优先次序。持仓可包含非代表计价币、单所合约，直接用原始合约代码。
+  function publishPriority(perp: FundingArbPerpetualReader, ts: number) {
+    if (!perp.fundingPriority || !perp.running() || stop.aborted) return;
+    const hints = new Map<string, number>(highYield.map(key => [key, 1]));
+    const raise = (tags: Iterable<string>, priority: number) => {
+      for (const tag of tags) {
+        const key = archiveKeys.get(tag);
+        if (key) hints.set(key, priority);
+      }
+    };
+    if (visibleAt > 0 && ts - visibleAt <= VISIBLE_TTL_MS) raise(visibleLegOrder.keys(), 2);
+    raise(maturingLegs, 3);
+    raise(watchedLegs, 4);
+    if (heldContracts) for (const key of heldContracts) hints.set(key, 5);
+    perp.fundingPriority(hints);
+  }
+
   function rebuildBgJobs(ts: number) {
+    const perp = source();
+    if (perp?.fundingArchive) return publishPriority(perp, ts);
+    // 旧读取器没有独立归档，维持原有 500 腿共享缓存的工作集上限。
     const tracked = new Set<string>();
     for (const job of jobs.values()) {
       if (priorityOf(job, ts).tier >= 1) {
@@ -419,11 +442,14 @@ export function createSettledHistory(
   // 每轮仅保留仍在线的代表合约。合约换代或结算周期改变后，旧的在途读取不得写入新条目。
   function sync(snapshot: FundingArbMarketSnapshot, watchlist: readonly { assetKey: string; longVenue?: string; shortVenue?: string }[]) {
     updateWatchlist(watchlist);
+    const archive = source()?.fundingArchive;
+    archiveKeys.clear();
+    const ranked: { key: string; score: number }[] = [];
     const current = new Map<string, Entry>();
     const work = new Map<string, Job>();
     const nextScheduled = new Set<Entry>();
     for (const legs of snapshot.byAsset.values()) {
-      if (legs.length < 2) continue;
+      if (!archive && legs.length < 2) continue;
       const supportedLegs = legs.filter(leg => supported(leg) && leg.monitorBase && leg.historyIdentity !== null);
       let minOpenAnn = Infinity, maxOpenAnn = -Infinity;
       let minAnyAnn = Infinity, maxAnyAnn = -Infinity;
@@ -440,11 +466,19 @@ export function createSettledHistory(
         const hi = open && Number.isFinite(maxOpenAnn) ? maxOpenAnn : maxAnyAnn;
         const lo = open && Number.isFinite(minOpenAnn) ? minOpenAnn : minAnyAnn;
         const gap = Math.max(Math.abs(hi - leg.annualized), Math.abs(leg.annualized - lo));
-        return (open ? 1e6 : 0) + (Number.isFinite(gap) ? gap : 0);
+        return (open ? OPEN_LEG_BONUS : 0) + (Number.isFinite(gap) ? gap : 0);
       };
       const groups = new Map<string, Entry[]>();
       for (const leg of supportedLegs) {
         const key = keyOf(leg);
+        if (archive) {
+          // 不依赖同 base 的辅助腿、批量登记或活跃缓存。所有代表腿都直接可读。
+          current.set(key, { key, leg, serial: 0 });
+          archiveKeys.set(legTag(leg.assetKey, leg.venue), key);
+          const score = legScore(leg);
+          if (score > OPEN_LEG_BONUS) ranked.push({ key, score });
+          continue;
+        }
         const old = entries.get(key);
         const entry = old && old.leg.assetKey === leg.assetKey && old.leg.monitorBase === leg.monitorBase
           && old.leg.quoteCurrency === leg.quoteCurrency && old.leg.historyIdentity === leg.historyIdentity
@@ -474,6 +508,7 @@ export function createSettledHistory(
       }
     }
     entries = current;
+    highYield = ranked.sort((a, b) => b.score - a.score).slice(0, MAX_TRACKED_LEGS).map(item => item.key);
     jobs = work;
     scheduledEntries = nextScheduled;
     rebuildBgJobs(now());
@@ -523,11 +558,22 @@ export function createSettledHistory(
     return computed;
   }
 
+  function readData(perp: FundingArbPerpetualReader, entry: Entry, full = false) {
+    if (!perp.fundingArchive) return entry.data;
+    const { leg, key } = entry;
+    if (!leg.historyIdentity) return;
+    const data = perp.fundingArchive(key, full);
+    // 一侧新学到上市日时，等待另一侧跟进，不能沿用同名旧约或未知代次。
+    if (data && matches(leg, data) && (leg.listedAt ?? null) === (data.listedAt ?? null)) return data;
+  }
+
   function records(leg: FundingArbVenueLeg, ts: number): PerpetualFundingLeg | undefined {
-    const entry = entries.get(keyOf(leg)), data = entry?.data;
-    if (stop.aborted || entry?.leg !== leg || entry.batchError || !data?.coverage
+    const entry = entries.get(keyOf(leg)), perp = source();
+    if (stop.aborted || entry?.leg !== leg || entry.batchError || !perp?.running()) return;
+    const data = readData(perp, entry, true);
+    if (!data?.coverage
       || data.status !== 'ready' || data.error || !matches(leg, data) || !isFresh(data, ts)
-      || !data.records.length || !source()?.running()) return;
+      || !data.records.length) return;
     return fullRecords.get(data) ?? data;
   }
 
@@ -551,12 +597,20 @@ export function createSettledHistory(
   }
 
   function lookup(ts: number): PairSettledLookup {
-    if (stop.aborted || !source()?.running()) return () => null;
+    const perp = source();
+    if (stop.aborted || !perp?.running()) return () => null;
+    // 一轮排序只查每腿一次。全窗口只在展示行、详情和复盘中按需读取。
+    const seen = new Map<Entry, PerpetualFundingLeg | undefined>();
+    const read = (entry: Entry) => {
+      if (!seen.has(entry)) seen.set(entry, readData(perp, entry));
+      return seen.get(entry);
+    };
     return (long, short, window, through) => {
       const a = entries.get(keyOf(long)), b = entries.get(keyOf(short));
       if (a?.leg !== long || b?.leg !== short) return null;
       const hours = FUNDING_ARB_WINDOW_RULES[window].hours;
-      const t = total(a.data, b.data, hours, ts, through);
+      const da = read(a), db = read(b);
+      const t = total(da, db, hours, ts, through);
       const ann = annualized(t);
       if (ann === null || t?.asOf == null) return null;
       const longAnn = round6(t.longPercent! / 100 * 8760 / hours);
@@ -565,7 +619,7 @@ export function createSettledHistory(
       return {
         ann, longAnn, shortAnn,
         asOf: t.asOf,
-        stability: settledStability(a.data!, b.data!, hours, t.asOf),
+        stability: settledStability(da!, db!, hours, t.asOf),
       };
     };
   }
@@ -577,10 +631,10 @@ export function createSettledHistory(
       if (!supported(long) || !supported(short) || long.historyIdentity === null || short.historyIdentity === null) {
         return 'unsupported';
       }
-      if (!running) return 'unavailable';
+      if (!running || !perp) return 'unavailable';
       const a = entries.get(keyOf(long)), b = entries.get(keyOf(short));
       if (a?.leg !== long || b?.leg !== short) return 'unavailable';
-      const da = a.data, db = b.data;
+      const da = readData(perp, a), db = readData(perp, b);
       if (!perp?.fundingHistory && (!da || !db)) return 'unavailable';
       if (da?.status === 'unsupported' || db?.status === 'unsupported') return 'unsupported';
       if (a.batchError || b.batchError || da?.status === 'error' || db?.status === 'error' || da?.error || db?.error) {
@@ -679,7 +733,7 @@ export function createSettledHistory(
     const ts = now();
     if (polling || stop.aborted || ts < nextPoll) return;
     const perp = source();
-    if (!perp?.running() || !perp.fundingHistory) return;
+    if (!perp?.running() || perp.fundingArchive || !perp.fundingHistory) return;
     if (visibleAt > 0 && ts - visibleAt > VISIBLE_TTL_MS) {
       visibleAssetOrder.clear();
       visibleLegOrder.clear();
@@ -838,7 +892,7 @@ export function createSettledHistory(
     const perp = source();
     const a = entries.get(keyOf(long)), b = entries.get(keyOf(short));
     let failed = false;
-    if (perp?.running() && !stop.aborted) {
+    if (perp?.running() && !perp.fundingArchive && !stop.aborted) {
       const batch: Pick<Job, 'a' | 'b'>[] = [];
       const singles: Entry[] = [];
       for (const entry of [a, b]) {
@@ -855,8 +909,8 @@ export function createSettledHistory(
     }
     const ts = now();
     const running = !!perp?.running() && !stop.aborted;
-    const left = running && a?.leg === long ? a.data : undefined;
-    const right = running && b?.leg === short ? b.data : undefined;
+    const left = running && perp && a?.leg === long ? readData(perp, a) : undefined;
+    const right = running && perp && b?.leg === short ? readData(perp, b) : undefined;
     // 异常腿可能保留很早的 coverage，不能据此截掉另一腿最近的有效结算。
     const end = left?.status === 'ready' && right?.status === 'ready' && left.coverage && right.coverage
       && isFresh(left, ts) && isFresh(right, ts) ? Math.min(left.coverage.to, right.coverage.to) : null;
@@ -891,6 +945,7 @@ export function createSettledHistory(
 
   return {
     sync, poll, lookup, status, detail, records, trend,
+    setPositions(keys: ReadonlySet<string> | undefined) { heldContracts = keys; },
     setTracking(targets: readonly { assetKey: string; longVenue: string; shortVenue: string }[]) {
       maturingLegs = new Set(targets.flatMap(t => [legTag(t.assetKey, t.longVenue), legTag(t.assetKey, t.shortVenue)]));
     },

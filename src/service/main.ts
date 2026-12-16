@@ -883,6 +883,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
       ),
     });
     try { monitor = openMonitor(config.monitor, dir, { ...(monitorFetch ? { fetchImpl: monitorFetch } : {}),
+      fundingArchive: Boolean(fundingArbOptions),
       variationalSession, variationalFetch: varFetch,
       okxLedger: asset ?? undefined, gateLedger: asset ?? undefined, binanceLedger: asset ?? undefined, bitgetLedger: asset ?? undefined, alertHooks, marketClient }); collector = monitor.perpetual; }
     catch (error) { monitorError = error instanceof Error ? error.message.slice(0, 200) : String(error); process.stderr.write(`行情监控库无法打开，行情监控页不可用：${monitorError}\n`); }
@@ -1076,6 +1077,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
   const fundingArb = fundingArbOptions
     ? openFundingArb(dir, {
         perpetual: () => monitor?.perpetual ?? null,
+        heldContracts: asset?.cachedFundingContracts,
         varDirectory: () => varDirectory?.allDetails() ?? null,
         readVarScreener: varScreenerReader,
         ...fundingArbOptions,

@@ -151,6 +151,8 @@ export interface AssetStore extends OkxDirectorySource, GateDepositSource, Binan
    * fills). Before the import every account is unconfigured. A failure throws (the HTTP layer answers 503).
    */
   positions(options?: PositionsReadOptions): Promise<HubPositions>;
+  /** 仅供进程内公开行情调度。只读已有的有效持仓缓存，不打开账本或访问账户。 */
+  cachedFundingContracts(): ReadonlySet<string>;
   fills(market: FillMarket): Promise<HubFills>;
   /** 仅限服务端内部使用：在快照事务中解出已配置 EVM 钱包地址，绝不直接序列化到对外视图。 */
   evmWalletAddresses(): Promise<AssetEvmWalletsResult>;
@@ -514,6 +516,16 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
       return cashFlows();
     },
     async positions(options?: PositionsReadOptions) { return positionsService.read(await source(), vault.unseal, options); },
+    cachedFundingContracts() {
+      const keys = new Set<string>();
+      if (!handle || identity() !== opened) return keys;
+      for (const { exchange, scope, status, positions } of peek(handle)) {
+        if (status !== 'live' || !['um', 'pm-um', 'linear-usdt', 'linear-usdc', 'SWAP', 'perpetual', 'xyz', 'io'].includes(scope)) continue;
+        const venue = exchange === 'hyperliquid' && scope === 'io' ? 'entropy' : exchange;
+        for (const { instrumentId } of positions) keys.add(`${venue}:${instrumentId}`);
+      }
+      return keys;
+    },
     async fills(market) { return fillsService.read(await source(), vault.unseal, market); },
     async evmWalletAddresses(): Promise<AssetEvmWalletsResult> {
       const result = await snapshot(async database => {

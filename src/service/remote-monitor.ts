@@ -16,7 +16,7 @@ import { applyIpcPerpetualQuote, perpetualPriceIdentity, type IpcPerpetualQuoteP
 import { confirmedListing } from '../vendor/perpetual-price-history.ts';
 import type { PerpetualExecutionService } from '../vendor/perpetual-depth.mjs';
 import type { FundamentalsClient } from '../vendor/perpetual-fundamentals.mjs';
-import { collectBitgetPages } from '../vendor/perpetual-funding-pages.ts';
+import { BITGET_WINDOW_MS, collectBitgetPages, type BitgetFundingPage } from '../vendor/perpetual-funding-pages.ts';
 import type { PerpetualFundingReader } from '../vendor/perpetual-funding-reader.mjs';
 import { perpetualMetricsCacheKeys } from '../vendor/perpetual-metrics-reader.mjs';
 import { perpetualMetricsIdentity, type PerpetualMarketMetricsServiceOptions } from '../vendor/perpetual-market-metrics-service.mjs';
@@ -100,6 +100,14 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
     },
     stop() { cached.clear(); retries.clear(); },
   });
+  const funding: PerpetualFundingReader = async (market, range, options) => {
+    const input = { ...historyContract(market), range };
+    if (market.exchange !== 'bitget') return read('perpetual.funding', input, options?.signal);
+    if (range.to - range.from > BITGET_WINDOW_MS) throw new Error('历史资金费查询区间无效');
+    return collectBitgetPages(range, cursor => read('perpetual.fundingPage', { ...input, cursor }, options?.signal), options?.onProgress);
+  };
+  funding.bitgetPage = (market, range, cursor, options) =>
+    read<BitgetFundingPage>('perpetual.fundingPage', { ...historyContract(market), range, cursor }, options?.signal);
   const assets = new Map<string, FundamentalRow>();
   const perpetual: RemotePerpetual = {
     epoch: () => client.epoch(),
@@ -241,11 +249,7 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
       };
     },
     metrics,
-    async funding(market, range, options) {
-      const input = { ...historyContract(market), range };
-      if (market.exchange !== 'bitget') return read('perpetual.funding', input, options?.signal);
-      return collectBitgetPages(range, cursor => read('perpetual.fundingPage', { ...input, cursor }, options?.signal), options?.onProgress);
-    },
+    funding,
     price: (market, range, options) => read('perpetual.price', { ...historyContract(market), range }, options?.signal),
     fundamentals: {
       async refresh(bases, options) {

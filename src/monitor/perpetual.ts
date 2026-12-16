@@ -43,6 +43,8 @@ import { createPerpetualExecutionService, type PerpetualExecutionOptions, type P
 import { createPerpetualMarketMetricsService, type PerpetualContractMetricsStore } from '../vendor/perpetual-market-metrics-service.mjs';
 import { createPerpetualFundingHistoryService, type PerpetualFundingHistoryStore } from '../vendor/perpetual-funding-history-service.mjs';
 import { createPerpetualFundingReader } from '../vendor/perpetual-funding-reader.mjs';
+import { createSettlementCollector } from './settlement-collector.ts';
+import type { SettlementStore } from './settlement-store.ts';
 import { createPerpetualScannerDataService } from '../vendor/perpetual-scanner-data-service.mjs';
 import { createPerpetualPriceHistoryService, type PerpetualPriceHistoryStore } from '../vendor/perpetual-price-history-service.mjs';
 import { createPerpetualPriceReader } from '../vendor/perpetual-price-reader.mjs';
@@ -85,6 +87,8 @@ export interface PerpetualOptions extends PerpetualFeedOptions {
   metrics?: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response>; intervalMs?: number };
   /** M-5b2: the settled-funding history reads' venues (tests and the local preview stand in for them). */
   fundingHistory?: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response> };
+  settlements?: SettlementStore;
+  settlementError?: string;
   /** M-5c: the hourly trade-close reads' venues (tests and the local preview stand in for them). */
   priceHistory?: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response> };
   /**
@@ -151,6 +155,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   function receive(event: FeedEvent): void {
     switch (event.type) {
       case 'reset':
+        archive?.clear();
         feedHealth = undefined; lastPublishMs = null; visitedQuotes = null; healthEvents.length = 0;
         feedEpoch = remote?.epoch() ?? null;
         for (const key of quotes.keys()) if (clients.size) publishDirty.add(key);
@@ -161,7 +166,11 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
         const group = assembling.get(event.exchange);
         if (!group) break;
         for (const market of event.markets) group.set(market.symbol, market);
-        if (event.last) { catalogs.set(event.exchange, group); assembling.delete(event.exchange); }
+        if (event.last) {
+          catalogs.set(event.exchange, group);
+          assembling.delete(event.exchange);
+          archive?.catalog(event.exchange, group);
+        }
         break;
       }
       case 'quotes':
@@ -214,7 +223,10 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   });
   const fundingFetch = fundingOptions?.fetchImpl ?? fetchImpl;
   const fundingReader = remote?.funding ?? createPerpetualFundingReader({ clock, requestSpacingMs: 350, ...(fundingFetch ? { fetchImpl: fundingFetch } : {}) });
-  const fundingHistory = createPerpetualFundingHistoryService({
+  const archive = options.settlements ? createSettlementCollector({
+    store: options.settlements, cache, reader: fundingReader, clock, quotes, getMarket,
+  }) : undefined;
+  const fundingHistory = archive ?? createPerpetualFundingHistoryService({
     getSnapshot: () => ({ quotes: [...quotes.values()] }), getMarket,
     getQuote: (exchange, symbol) => quotes.get(`${exchange}:${symbol}`),
     store: cache, clock, reader: fundingReader,
@@ -396,6 +408,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
 
   return {
     running: (): boolean => running,
+    ...(archive ? { fundingArchive: archive.fundingArchive, fundingPriority: archive.fundingPriority } : {}),
     /**
      * O7 (docs/oil.md section 12): one contract's committed best bid and ask with their time (the earlier of the venue's bid and
      * ask times), for the oil and hynix book readers; null while stopped or without a book. Read only.
@@ -563,7 +576,8 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     },
     /** 供资金费套利统计回补进度。只读已登记缓存，不发起历史查询。 */
     fundingProgress() {
-      return fundingHistory.progress();
+      const progress = fundingHistory.progress();
+      return progress && options.settlementError ? { ...progress, storageError: options.settlementError } : progress;
     },
     /**
      * M-5b2: the range filters' and full sorting's data for up to 30 current pairs (the workbench's scanner-data action):

@@ -209,14 +209,18 @@ export function parseHyperliquidFundingHistory(input, symbol, now) {
  * https://apidocs.lighter.xyz/reference/fundings
  * https://apidocs.lighter.xyz/docs/websocket-reference#market-stats
  */
-export function parseLighterFundingHistory(input, marketId, now) {
+export function parseLighterFundingPage(input, marketId) {
   const value = object(input);
   if (value.code !== 200 || (value.market_id !== undefined && number(value.market_id) !== marketId)) throw Error('Lighter funding response failed');
-  return normalizeSettledFunding(list(value.fundings).map(row => {
+  return list(value.fundings).map(row => {
     const magnitude = number(row.rate), seconds = number(row.timestamp);
-    if (magnitude < 0 || magnitude > 100 || !Number.isSafeInteger(seconds) || seconds < 1_000_000_000 || seconds >= 100_000_000_000 || !['long', 'short'].includes(String(row.direction)) || (row.market_id !== undefined && number(row.market_id) !== marketId)) throw Error('Invalid Lighter funding settlement');
+    if (magnitude < 0 || magnitude > 100 || !Number.isSafeInteger(seconds) || seconds < Date.UTC(2000, 0, 1) / 1000 || seconds >= 100_000_000_000 || !['long', 'short'].includes(row.direction) || (row.market_id !== undefined && number(row.market_id) !== marketId)) throw Error('Invalid Lighter funding settlement');
     return { time: seconds * 1000, rate: magnitude === 0 ? 0 : magnitude / 100 * (row.direction === 'short' ? -1 : 1) };
-  }), now);
+  });
+}
+
+export function parseLighterFundingHistory(input, marketId, now) {
+  return normalizeSettledFunding(parseLighterFundingPage(input, marketId), now);
 }
 
 /** Gate reports settlement times in Unix seconds and rates as decimal strings.

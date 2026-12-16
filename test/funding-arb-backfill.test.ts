@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
+import { fundingBackfill } from '../src/funding-arb/backfill.ts';
 import { createFundingArbFeed } from '../src/funding-arb/feed.ts';
-import type { FundingArbRawPerpetualQuote } from '../src/funding-arb/snapshot.ts';
+import { buildFundingArbSnapshot, type FundingArbRawPerpetualQuote } from '../src/funding-arb/snapshot.ts';
 import type { FundingArbVenueId } from '../src/funding-arb/types.ts';
 import type { PerpetualFundingLeg } from '../src/vendor/perpetual-funding-history.ts';
+import type { FundingArchiveProgress } from '../src/vendor/perpetual-funding-history-service.mjs';
 
 const NOW = Date.UTC(2026, 11, 15);
 const DAY = 86_400_000;
@@ -68,7 +70,7 @@ test('回补范围取筛选前的有效合约，单所计入、重复腿只计�
   assert.equal(row('kraken').status, 'unsupported');
   assert.equal(row('variational').status, 'unsupported');
   legs.delete(solo.historyIdentity);
-  assert.partialDeepStrictEqual(row(), { market: 2, queued: 1, covered30d: 1 });
+  assert.partialDeepStrictEqual(row(), { market: 2, queued: 1, covered30d: 1, progress: 0.5 });
   assert.equal(monitor.historyReads, 0, '读取进度不应触发历史登记');
 });
 
@@ -78,14 +80,14 @@ test('合约换身份、重新上市或身份未核实时，不沿用同名合�
     { ...a, historyIdentity: 'new' }, { ...b, listedAt: NOW - DAY }, { ...c, historyIdentity: null }, d,
   ], history(a), history(b), history(c), { ...history(d), status: 'unsupported' });
   assert.partialDeepStrictEqual(row(), {
-    market: 4, queued: 0, unsupported: 1, covered30d: 0, status: 'unqueued', progress: null, etaMs: null,
+    market: 4, queued: 0, unsupported: 1, covered30d: 0, status: 'unqueued', progress: 0, etaMs: null,
   });
 });
 
 test('恰好 720 小时的零费率记录可用，32 天查完仍须校验前置记录、缺口、末笔与时效', t => {
   const btc = quote('BTC'), full = history(btc);
   const { row, legs } = market(t, [btc], history(btc, 30));
-  assert.partialDeepStrictEqual(row(), { covered30d: 1, scanned: 0, progress: 30 / 32 });
+  assert.partialDeepStrictEqual(row(), { covered30d: 1, scanned: 0, progress: 0 });
   legs.set(full.key, full);
   assert.partialDeepStrictEqual(row(), { covered30d: 1, scanned: 1, status: 'scanned' });
   const invalid: Record<string, Partial<PerpetualFundingLeg>> = {
@@ -102,15 +104,18 @@ test('恰好 720 小时的零费率记录可用，32 天查完仍须校验前置
   }
 });
 
-test('按上市以来的目标跨度加权，估时排除失败与未入队合约，限流、停滞、旧快照和停采均撤下估时', t => {
+test('兼容旧服务时未登记合约计入剩余，读取失败、限流、停滞、旧快照和停采均撤下估时', t => {
   const btc = quote('BTC'), recent = quote('NEW', 'binance', NOW - 4 * DAY), failed = quote('ERR');
   const { row, feed, legs, timing, monitor } = market(t, [btc, recent, failed, quote('IDLE')],
     history(btc, 8), history(recent, 2), { ...history(failed, 4), status: 'error', error: 'timeout' });
   assert.partialDeepStrictEqual(row(), {
-    market: 4, queued: 3, failed: 1, progress: 14 / 68, status: 'measuring', etaMs: null,
+    market: 4, queued: 3, failed: 1, progress: 0, status: 'retry', etaMs: null,
   });
-  timing.speed = DAY / 1_000; // 每秒向前补一天，正常队列余 24 + 2 天
-  assert.partialDeepStrictEqual(row(), { status: 'running', etaMs: 26_000 });
+  timing.speed = DAY / 1_000;
+  assert.equal(row().etaMs, null);
+  legs.set(failed.historyIdentity, history(failed, 4));
+  // 每秒向前补一天，所有待查合约余 24 + 2 + 28 + 32 天。
+  assert.partialDeepStrictEqual(row(), { status: 'running', etaMs: 86_000 });
   timing.cooldownUntil = NOW + 1_000;
   assert.partialDeepStrictEqual(row(), { status: 'cooldown', etaMs: null });
   monitor.now += 1_000;
@@ -118,10 +123,90 @@ test('按上市以来的目标跨度加权，估时排除失败与未入队合�
   assert.partialDeepStrictEqual(row(), { status: 'stalled', etaMs: null });
   timing.stalled = false;
   legs.set(recent.historyIdentity, history(recent, 4));
-  assert.partialDeepStrictEqual(row(), { scanned: 1, covered30d: 0, scannedWithout30d: 1, etaMs: 24_000 });
+  assert.partialDeepStrictEqual(row(), { scanned: 1, covered30d: 0, scannedWithout30d: 1, etaMs: 84_000, progress: 0.25 });
   monitor.now = NOW + 90_001;
   assert.partialDeepStrictEqual(row(), { status: 'stale', etaMs: null });
   monitor.running = false;
   assert.equal(feed.stateView().backfill.available, false);
   assert.partialDeepStrictEqual(row(), { status: 'unavailable', etaMs: null });
+});
+
+function directory() {
+  const archive = new Map<string, FundingArchiveProgress>();
+  function add(key: string, patch: Partial<FundingArchiveProgress> = {}) {
+    const item: FundingArchiveProgress = {
+      exchange: key.split(':')[0], state: 'idle', remaining: 0, covered30d: true,
+      boundary: 'listing', deepRemaining: 0, gap: false, records: 100, ...patch,
+    };
+    archive.set(key, item);
+    return item;
+  }
+  const snapshot = buildFundingArbSnapshot({ now: NOW, monitorRunning: true, monitorQuotes: [] });
+  const timing = () => ({ speed: DAY / 1_000 as number | null, deepSpeed: DAY / 2_000, cooldownUntil: 0, stalled: false });
+  const a = timing(), b = timing();
+  const venues = new Map([['binance', a], ['bybit', b]]);
+  const report = (now = NOW, storageError?: string) => fundingBackfill(snapshot, { archive, legs: new Map(), venues, storageError }, now);
+  return { add, report, a, b };
+}
+
+test('没有即时行情时从真实合约目录计数，500 个已查任务不代表已覆盖同所多计价及长尾', () => {
+  const { add, report } = directory();
+  for (let i = 0; i < 500; i++) add('binance:A' + i + 'USDT');
+  add('binance:A1USDC', { state: 'pending', remaining: 32 * DAY, deepRemaining: null, records: 0, covered30d: false, boundary: null });
+  add('binance:A1ABC', { state: 'unsupported', covered30d: false, records: 0, boundary: null });
+  add('kraken:A', { state: 'unsupported', covered30d: false, records: 0, boundary: null });
+  add('bybit:B', { state: 'active', remaining: DAY, boundary: null, deepRemaining: DAY });
+  const { total, venues } = report();
+  assert.partialDeepStrictEqual(venues.find(v => v.id === 'binance')!, {
+    market: 502, queued: 501, scanned: 500, unsupported: 1, waiting: 1, progress: 500 / 501, etaMs: 32_000,
+  });
+  assert.partialDeepStrictEqual(total!, {
+    market: 504, unsupported: 2, scanned: 500, progress: 500 / 502, covered30d: 501, active: 1,
+    archived: 500, records: 50_100, etaMs: 32_000, archiveEtaMs: null,
+  });
+});
+
+test('各所实测吞吐按最慢所估时，失败、缺数、断源、写入异常和旧快照不能冒充进度', () => {
+  const { add, report, a, b } = directory();
+  const partial = { state: 'waiting', remaining: 3 * DAY, covered30d: false, boundary: null, deepRemaining: DAY } as const;
+  add('binance:A', partial);
+  const item = add('bybit:B', { ...partial, remaining: 7 * DAY });
+  assert.equal(report().total!.etaMs, 7_000);
+  assert.equal(report().total!.archiveEtaMs, null);
+  a.speed = null;
+  assert.equal(report().total!.etaMs, null);
+  a.speed = DAY / 1_000;
+  b.cooldownUntil = NOW + 1_000;
+  assert.partialDeepStrictEqual(report().total!, { etaMs: null, status: 'cooldown' });
+  assert.equal(report(NOW + 1_000).total!.etaMs, 7_000);
+  b.cooldownUntil = 0;
+  item.state = 'error';
+  assert.partialDeepStrictEqual(report().total!, { etaMs: null, status: 'retry', failed: 1 });
+  item.state = 'unavailable';
+  assert.partialDeepStrictEqual(report().total!, { etaMs: null, unavailable: 1, failed: 0 });
+  item.state = 'active';
+  assert.partialDeepStrictEqual(report(NOW, '写入失败'), { storageError: '写入失败', total: { etaMs: null } });
+  assert.partialDeepStrictEqual(report(NOW + 90_001).total!, { etaMs: null, status: 'stale' });
+});
+
+test('历史追溯仅在近期完成且边界可估时提供 ETA，区分真实上市、公开接口限制、历史不足与缺口', () => {
+  const { add, report } = directory();
+  const one = add('binance:A', { state: 'active', boundary: null, deepRemaining: 8 * DAY });
+  const two = add('bybit:B', { state: 'waiting', boundary: null, deepRemaining: null });
+  add('binance:NEW', { covered30d: false });
+  add('bybit:OLD', { covered30d: false, gap: true, boundary: 'limit' });
+  assert.partialDeepStrictEqual(report().total!, {
+    status: 'archiving', scanned: 4, progress: 1, archived: 2, limited: 1, gaps: 1, covered30d: 2,
+    scannedWithout30d: 2, etaMs: null, archiveEtaMs: null,
+  });
+  two.deepRemaining = 12 * DAY;
+  assert.equal(report().total!.archiveEtaMs, 24_000);
+  two.state = 'error';
+  two.covered30d = false;
+  assert.partialDeepStrictEqual(report().total!, { failed: 1, scannedWithout30d: 2, archiveEtaMs: null });
+  one.state = two.state = 'idle';
+  one.boundary = 'limit';
+  two.boundary = 'listing';
+  one.deepRemaining = two.deepRemaining = 0;
+  assert.partialDeepStrictEqual(report().total!, { status: 'incremental', archived: 4, limited: 2, archiveEtaMs: null });
 });

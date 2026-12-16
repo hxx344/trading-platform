@@ -989,6 +989,10 @@ Anthropic 详情的成交标记不做（A-5 范围外，登记在 asset.md）；
 
 ### M-5b2：资金费历史、汇总接口与范围筛选
 
+**2026-12-17 更新**　跨所资金费套利启用时，永续采集器改用 [全目录归档](funding-arb.md#42-全市场归档与回补进度r32026-12-17)，下文 500 份热缓存与 32 天裁剪仅描述原路径。执行器在数据目录单独打开 `funding-settlements.sqlite`，不随 `perpetual-cache.sqlite` 清理。行情进程只按已核对的目录代读公开接口。停采时中止在途任务，服务关闭时释放数据库。备份时保留此文件及未检查点的 WAL。回滚至 v0.294.0 可保留新库。
+
+执行端 `settlement-collector.ts` 从完整目录恢复任务，`settlement-store.ts` 在同一事务内保存合约代次、实际结算毫秒与小数费率、覆盖断点、Bitget 页游标、缺口和退避。归档不设保留天数。每轮按 4 天时间窗或 Bitget 一个编号页读取；编号页按时间去重，漂移后从头定位。未披露上市日的时间窗口经重复空读及相邻窗口探测后记为接口受限，编号页需再次复核，次日再探。不会将接口边界前的历史用零填充。结算时刻后保留 1 分钟发布宽限。长停机后先恢复近期再接回旧档。边界处缺口由相邻真实结算的节奏识别并单独回补。独立库打不开时回落原缓存服务并在面板报错，写入失败不前移断点。
+
 扫描器按合约的资金费周期和下次结算时间调度。报价缺少周期时可用近期连续三段一致的实际间隔判断，仍无法判断时每 5 分钟检查。已经到期的结算缺失时重试对应时段，每小时轮流复查已分页历史中的缺口。最近 32 天分段进度和限流退避可跨重启恢复。详情、稳定度和汇总筛选均按应结算时刻判断过期，两腿共同统计截止仍取各自实际查询终点的较早值。
 
 **对照**：工作台 `server/perpetual-{funding-history,funding-reader,scanner-data,store}.mjs`、`lib/exchange-funding-cex.ts`、`lib/perpetual-{scanner-data,scanner-data-feed,funding-history-feed}.ts`、`hooks/use-perpetual-{funding-history,scanner-data}.ts`、`app/perpetual-scanner-filters.tsx`、`app/perpetual-panel.tsx`（范围筛选、历史列、展开详情的 `FundingHistory`、全量排序）与 `perpetual-scanner.css`（提交 `c84ba27`）。

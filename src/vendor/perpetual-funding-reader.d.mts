@@ -7,9 +7,11 @@ export interface PerpetualFundingReaderOptions {
   fetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
   clock?: () => number; requestSpacingMs?: number;
 }
-export type PerpetualFundingReader = (market: PerpetualMarket, range: FundingHistoryRange, options?: {
-  signal?: AbortSignal; onProgress?: (progress: { coverage: FundingHistoryRange; records: SettledFundingRecord[] }) => void;
-}) => Promise<SettledFundingRecord[]>;
-export declare function createPerpetualFundingReader(options?: PerpetualFundingReaderOptions): PerpetualFundingReader & {
-  bitgetPage(market: PerpetualMarket, range: FundingHistoryRange, cursor: BitgetCursor | null, options?: { signal?: AbortSignal }): Promise<BitgetFundingPage>;
-};
+export interface PerpetualFundingReader {
+  (market: PerpetualMarket, range: FundingHistoryRange, options?: {
+    signal?: AbortSignal; onProgress?: (progress: { coverage: FundingHistoryRange; records: SettledFundingRecord[] }) => void;
+  }): Promise<SettledFundingRecord[]>;
+  bitgetPage?(market: PerpetualMarket, range: FundingHistoryRange, cursor: BitgetCursor | null, options?: { signal?: AbortSignal }): Promise<BitgetFundingPage>;
+}
+export declare function fundingHistorySupported(market: PerpetualMarket): boolean;
+export declare function createPerpetualFundingReader(options?: PerpetualFundingReaderOptions): PerpetualFundingReader & Required<Pick<PerpetualFundingReader, 'bitgetPage'>>;

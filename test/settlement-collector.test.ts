@@ -1,0 +1,302 @@
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { test, type TestContext } from 'node:test';
+import { setImmediate as turn } from 'node:timers/promises';
+import { createSettlementCollector } from '../src/monitor/settlement-collector.ts';
+import { openSettlementStore, SETTLEMENT_FILE } from '../src/monitor/settlement-store.ts';
+import type { FundingHistoryRange, SettledFundingRecord } from '../src/vendor/exchange-funding-history.mjs';
+import type { PerpetualFundingReader } from '../src/vendor/perpetual-funding-reader.mjs';
+import { perpetualPriceIdentity } from '../src/vendor/perpetual-price-history.ts';
+import type { PerpetualMarket } from '../src/vendor/perpetual-stream.mjs';
+import { makeTempDir, removeTempDir } from './helpers/temp-dir.ts';
+
+const NOW = Date.UTC(2026, 11, 15), HOUR = 3_600_000, DAY = 24 * HOUR;
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(ready => { resolve = ready; });
+  return { promise, resolve };
+}
+
+function market(exchange = 'binance', symbol = 'BTCUSDT', days = 40): PerpetualMarket {
+  return { exchange, symbol, id: exchange + ':' + symbol, base: symbol.replace(/USDT$/, ''), quoteCurrency: 'USDT',
+    fundingIntervalHours: 8, nextFundingAt: NOW + 8 * HOUR, listedAt: NOW - days * DAY };
+}
+
+function rows(range: FundingHistoryRange, rate = 0.0001): SettledFundingRecord[] {
+  const period = 8 * HOUR, records = [];
+  for (let time = Math.ceil(range.from / period) * period; time <= range.to; time += period) records.push({ time, rate });
+  return records;
+}
+
+function fixture(t: TestContext, reader: PerpetualFundingReader) {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const dir = makeTempDir('tp-settlements-'), file = join(dir, SETTLEMENT_FILE);
+  const markets = new Map<string, Map<string, PerpetualMarket>>();
+  let now = NOW;
+  const open = () => {
+    const store = openSettlementStore(file);
+    const service = createSettlementCollector({
+      store, clock: () => now, reader, cacheLimit: 2, quotes: new Map(),
+      getMarket: (exchange, symbol) => markets.get(exchange)?.get(symbol),
+    });
+    service.start();
+    for (const [exchange, group] of markets) service.catalog(exchange, group);
+    return { service, store };
+  };
+  let active = open();
+  async function close() {
+    await active.service.stop();
+    active.store.close();
+  }
+  t.after(async () => { await close(); removeTempDir(dir); });
+  return {
+    file,
+    get service() { return active.service; },
+    get store() { return active.store; },
+    catalog(exchange: string, contracts: PerpetualMarket[]) {
+      const group = new Map(contracts.map(m => [m.symbol, m]));
+      markets.set(exchange, group);
+      active.service.catalog(exchange, group);
+    },
+    async restored() {
+      for (let i = 0; i < 1_000; i++) {
+        if (![...active.service.progress()!.archive!.values()].some(row => row.state === 'pending')) return;
+        await turn();
+      }
+      assert.fail('目录载入未完成');
+    },
+    async restart() { await close(); active = open(); await this.restored(); },
+    tick(ms = 1_000) { now += ms; return active.service.collect(); },
+    progress(m: PerpetualMarket) { return active.service.progress()!.archive!.get(m.id); },
+    saved(m: PerpetualMarket) { return active.store.load(perpetualPriceIdentity(m), m.listedAt ?? null); },
+  };
+}
+
+test('无网页、无行情帧时，单所 510 个合约持续回补至上市，优先持仓并保留热缓存之外的历史', async t => {
+  const calls: string[] = [];
+  const f = fixture(t, async (m, range) => { calls.push(m.symbol); return rows(range); });
+  const contracts = Array.from({ length: 510 }, (_, i) => market('binance', 'T' + i + 'USDT', 7));
+  const [first, second, third] = contracts, held = contracts.at(-1)!;
+  f.catalog('binance', contracts);
+  await f.restored();
+  f.service.fundingPriority(new Map([[held.id, 5], [third.id, 4]]));
+  for (let i = 0; i < 1_050; i++) await f.tick();
+  assert.equal(calls[0], held.symbol);
+  assert.equal(new Set(calls).size, contracts.length);
+  for (const m of contracts) {
+    assert.partialDeepStrictEqual(f.progress(m)!, { boundary: 'listing', remaining: 0, covered30d: false, records: 22 });
+  }
+  const before = calls.length;
+  for (const m of [first, second, third, held, first]) {
+    assert.deepEqual(f.service.fundingArchive(m.id, true)?.records, rows({ from: m.listedAt!, to: NOW }));
+  }
+  assert.equal(calls.length, before, '读取冷合约无需重新请求');
+  const added = market('binance', 'NEWUSDT', 1);
+  f.catalog('binance', [...contracts, added]);
+  await f.tick();
+  assert.equal(f.progress(added)?.records, 4);
+});
+
+test('同所优先合约不断新增时，普通合约仍能补到上市日', async t => {
+  const calls: string[] = [];
+  const f = fixture(t, async (m, range) => { calls.push(m.symbol); return rows(range); });
+  const solo = market('binance', 'SOLOUSDT', 7);
+  for (let i = 0; i < 30; i++) {
+    const star = market('binance', 'HOT' + i + 'USDT', 1);
+    f.catalog('binance', [solo, star]);
+    f.service.fundingPriority(new Map([[star.id, 4]]));
+    await f.tick();
+  }
+  assert.equal(calls[0], 'HOT0USDT');
+  assert.partialDeepStrictEqual(f.progress(solo)!, { boundary: 'listing', remaining: 0, records: 22 });
+});
+
+test('近月和深回补速度按各自成功提交的查询跨度测速，重启后不沿用旧速度', async t => {
+  const f = fixture(t, async (_m, range) => rows(range));
+  const m = market('binance', 'ETHUSDT', 80);
+  f.catalog(m.exchange, [m]);
+  const timing = () => f.service.progress()!.venues.get(m.exchange)!;
+  await f.tick(0);
+  assert.equal(timing().speed, null);
+  await f.tick(10_000);
+  await f.tick(10_000);
+  assert.equal(timing().speed, 4 * DAY / 10_000);
+  assert.equal(timing().deepSpeed, null);
+  for (let i = 0; i < 5; i++) await f.tick(10_000);
+  assert.equal(f.progress(m)?.remaining, 0);
+  for (let i = 0; i < 3; i++) await f.tick(20_000);
+  assert.equal(timing().deepSpeed, 4 * DAY / 20_000);
+  await f.restart();
+  assert.equal(timing().speed, null);
+  assert.equal(timing().deepSpeed, null);
+});
+
+test('最多三路并行，同主机串行，Hyperliquid 与 Entropy 共享 429 冷却并跨进程重启保留', async t => {
+  const gate = deferred<void>(), calls: string[] = [];
+  let active = 0, peak = 0, blocked = true;
+  const f = fixture(t, async (m, range) => {
+    calls.push(m.exchange);
+    peak = Math.max(peak, ++active);
+    await gate.promise;
+    active--;
+    if (blocked && m.exchange === 'hyperliquid') throw Object.assign(Error(), { status: 429, retryAfterMs: 120_000 });
+    return rows(range);
+  });
+  const all = [market('hyperliquid', 'BTC'), market('entropy', 'io:BTC'), market(), market('bybit'), market('okx'), market('aster')];
+  for (const m of all) f.catalog(m.exchange, [m]);
+  await f.restored();
+  const pending = f.tick(0);
+  await f.tick(1_000);
+  assert.equal(calls.length, 3);
+  assert.equal(peak, 3);
+  assert.equal(calls.filter(id => ['hyperliquid', 'entropy'].includes(id)).length, 1);
+  gate.resolve();
+  await pending;
+  assert.equal(f.progress(all[0])?.state, 'error');
+  blocked = false;
+  await f.restart();
+  await f.tick(60_001);
+  await f.tick(1_000);
+  for (const m of all.slice(2)) assert.ok(calls.includes(m.exchange), m.exchange + ' 不应被其他场所的限流阻断');
+  assert.equal(calls.filter(id => ['hyperliquid', 'entropy'].includes(id)).length, 1);
+  await f.tick(60_000);
+  await f.tick(1_000);
+  await f.tick(1_000);
+  assert.ok(f.progress(all[0])!.records > 0);
+  assert.ok(f.progress(all[1])!.records > 0);
+});
+
+test('分段写入幂等，重启续补超过 32 天，结算时刻自动刷新，长停机先恢复近月再接回原档', async t => {
+  const requests: FundingHistoryRange[] = [];
+  const f = fixture(t, async (_m, range) => {
+    requests.push(range);
+    const result = rows(range, 0);
+    if (result.length) result.push(result[0]);
+    return result;
+  });
+  const m = market();
+  f.catalog(m.exchange, [m]);
+  await f.tick(0);
+  await f.restart();
+  await f.tick();
+  assert.equal(requests[1].to, requests[0].from);
+  for (let i = 0; i < 8; i++) await f.tick();
+  assert.partialDeepStrictEqual(f.progress(m)!, { boundary: 'listing', records: 121, covered30d: true });
+  await f.tick(8 * HOUR - 9_000);
+  assert.equal(requests.length, 10, '发布宽限期内不抢查');
+  await f.tick(61_000);
+  assert.equal(requests.at(-1)?.from, NOW);
+  assert.equal(f.progress(m)?.records, 122);
+  await f.restart();
+  await f.tick(40 * DAY);
+  assert.ok(requests.at(-1)!.from >= NOW + 36 * DAY);
+  assert.equal(f.progress(m)?.covered30d, false);
+  for (let i = 0; i < 11; i++) await f.tick();
+  await f.restart();
+  const saved = f.saved(m)!;
+  assert.partialDeepStrictEqual(f.progress(m)!, { boundary: 'listing', records: 242, covered30d: true, gap: false });
+  assert.deepEqual(f.store.records(saved.id, m.listedAt!, NOW + 41 * DAY), rows({ from: m.listedAt!, to: NOW + 40 * DAY + 8 * HOUR }, 0));
+  assert.ok(f.service.fundingArchive(m.id, true)!.records[0].time > NOW, '常用窗口仅加载近月');
+});
+
+test('换代、上市日变化和下架不会串档，在途返回不得越过目录边界', async t => {
+  const late = deferred<SettledFundingRecord[]>();
+  let count = 0, signal: AbortSignal | undefined;
+  const f = fixture(t, async (_m, range, options) => {
+    if (++count === 2) { signal = options?.signal; return late.promise; }
+    return rows(range, count / 100);
+  });
+  const m = market();
+  f.catalog(m.exchange, [m]);
+  await f.tick(0);
+  const pending = f.tick();
+  const relisted = { ...m, listedAt: NOW - DAY };
+  f.catalog(m.exchange, [relisted]);
+  assert.equal(signal?.aborted, true);
+  late.resolve(rows({ from: NOW - 8 * DAY, to: NOW - 4 * DAY }, 0.01));
+  await pending;
+  assert.equal(f.progress(relisted)?.records, 0);
+  await f.tick();
+  assert.equal(f.service.fundingArchive(m.id)?.records[0].rate, 0.03);
+  const changed = { ...relisted, multiplier: 1000 };
+  f.catalog(m.exchange, [changed]);
+  await f.tick();
+  assert.equal(f.service.fundingArchive(m.id)?.records[0].rate, 0.04);
+  f.catalog(m.exchange, []);
+  await f.tick(9 * HOUR);
+  assert.equal(f.progress(m), undefined);
+  assert.equal(f.service.fundingArchive(m.id), undefined);
+  assert.equal(count, 4);
+  assert.equal(f.saved(m)?.state.count, 13);
+  assert.equal(f.saved(relisted)?.state.count, 4);
+  assert.equal(f.saved(changed)?.state.count, 4);
+});
+
+test('归档写失败和重叠页费率冲突均回滚全部新行，原断点可继续重试', async t => {
+  let conflict = false;
+  const f = fixture(t, async (_m, range) => rows(range).map(row => conflict && row.time === NOW - 4 * DAY ? { ...row, rate: -0.01 } : row));
+  const m = market();
+  f.catalog(m.exchange, [m]);
+  await f.tick(0);
+  const saved = f.saved(m)!;
+  const db = new DatabaseSync(f.file);
+  try {
+    db.exec("CREATE TRIGGER fail_cursor BEFORE UPDATE ON settlement_contracts BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+    await f.tick();
+    assert.ok(f.service.progress()?.storageError);
+    assert.deepEqual(f.saved(m), saved);
+    assert.deepEqual(f.store.records(saved.id, m.listedAt!, NOW), rows({ from: NOW - 4 * DAY, to: NOW }));
+    db.exec('DROP TRIGGER fail_cursor');
+  } finally { db.close(); }
+  conflict = true;
+  await f.tick(6_000);
+  assert.equal(f.progress(m)?.state, 'error');
+  assert.equal(f.saved(m)?.state.from, saved.state.from);
+  assert.deepEqual(f.store.records(saved.id, m.listedAt!, NOW), rows({ from: NOW - 4 * DAY, to: NOW }));
+  conflict = false;
+  await f.restart();
+  await f.tick(61_000);
+  assert.deepEqual(f.store.records(saved.id, m.listedAt!, NOW), rows({ from: NOW - 8 * DAY, to: NOW }));
+});
+
+test('整月查询结束仍识别中间缺口，重启后只补缺失结算，空修复响应不恢复覆盖率', async t => {
+  const hole = NOW - DAY, requests: FundingHistoryRange[] = [];
+  let missing = true;
+  const f = fixture(t, async (_m, range) => {
+    requests.push(range);
+    return rows(range).filter(row => !missing || row.time !== hole);
+  });
+  const m = market('binance', 'ZEROUSDT', 32);
+  f.catalog(m.exchange, [m]);
+  await f.tick(0);
+  for (let i = 0; i < 7; i++) await f.tick();
+  assert.partialDeepStrictEqual(f.progress(m)!, { covered30d: false, gap: true, records: 96 });
+  await f.restart();
+  await f.tick(HOUR);
+  assert.ok(requests.at(-1)!.from <= hole && requests.at(-1)!.to >= hole);
+  assert.partialDeepStrictEqual(f.progress(m)!, { covered30d: false, gap: true, records: 96 });
+  missing = false;
+  await f.tick(DAY);
+  await f.tick();
+  assert.partialDeepStrictEqual(f.progress(m)!, { covered30d: true, gap: false, records: 100 });
+  assert.ok(f.service.fundingArchive(m.id, true)!.records.some(row => row.time === hole));
+});
+
+test('跨页缺口位于前一页的最开头，读到更早的锚点后仍会自动修复', async t => {
+  // 第一次从 NOW - 4 天 + 1 分开始，缺失的第一笔直到下一次请求才能获得左锚点。
+  const hole = NOW - 4 * DAY + 8 * HOUR;
+  let missing = true;
+  const f = fixture(t, async (_m, range) => rows(range).filter(row => !missing || row.time !== hole));
+  const m = market('binance', 'SEAMUSDT', 8);
+  f.catalog(m.exchange, [m]);
+  await f.tick(60_000);
+  await f.tick();
+  await f.tick();
+  assert.partialDeepStrictEqual(f.progress(m)!, { gap: true, records: 24 });
+  missing = false;
+  await f.tick(2 * HOUR);
+  assert.partialDeepStrictEqual(f.progress(m)!, { gap: false, records: 25 });
+  assert.deepEqual(f.service.fundingArchive(m.id)?.records, rows({ from: m.listedAt!, to: NOW }));
+});

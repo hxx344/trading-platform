@@ -209,6 +209,46 @@ test('持仓和两个成交市场共享一次 SWAP 读取，入出场与覆盖�
   } finally { release.resolve(); }
 });
 
+test('资金费调度只借用有效持仓的合约键，冷缓存、过期和拒权时撤下提示，不触发账户读取', async t => {
+  const calls: string[] = [];
+  let allow = true;
+  const w = world(t, {
+    sources: okxSources,
+    fetch: async input => {
+      const path = new URL(String(input)).pathname;
+      calls.push(path);
+      assert.equal(path, '/api/v5/account/config');
+      return Response.json({ code: '0', data: [{ perm: allow ? 'read_only' : 'trade,read_only' }] });
+    },
+    positions: {
+      permission: verifyAssetPermission, cycle: null,
+      read: async (_c, scope) => {
+        calls.push(scope);
+        return [position(scope === 'SWAP' ? 'CL-USDT-SWAP' : 'BTC-USD-261225', 'long', '3', '张')];
+      },
+    },
+  });
+  await w.store.connect(okx);
+  const cached = async (expected: string[]) => {
+    const before = calls.length;
+    assert.deepEqual([...w.store.cachedFundingContracts()], expected);
+    await idle(w.store);
+    assert.equal(calls.length, before);
+  };
+  await cached([]);
+  await w.store.positions({ wait: true });
+  await cached(['okx:CL-USDT-SWAP']);
+  w.clock.at += 90_000;
+  await cached([]);
+  await w.store.positions({ wait: true });
+  await cached(['okx:CL-USDT-SWAP']);
+  allow = false;
+  await w.store.fills('oil');
+  await idle(w.store);
+  assert.equal(fillScope(await w.store.fills('oil'), 'okx', 'SWAP').error, FILLS_PERMISSION);
+  await cached([]);
+});
+
 test('重开账本先核验只读权限，旧快照标为过期，拒权后的在途读取不能把持仓写回', async t => {
   const sample = [position('CL-USDT-SWAP', 'long', '3', '张')];
   const w = world(t, { sources: okxSources, positions: { read: async (_c, scope) => scope === 'SWAP' ? sample : [] } });

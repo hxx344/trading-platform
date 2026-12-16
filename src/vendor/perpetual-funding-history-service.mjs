@@ -20,6 +20,23 @@ function abortable(promise, signal) {
   });
 }
 
+export function validateFundingPairs(input, quotes, getMarket) {
+  if (!input || !Array.isArray(input.pairs) || input.pairs.length > 30) throw invalid();
+  const requested = new Map();
+  // Validate the complete batch before creating any cache registration.
+  for (const pair of input.pairs) {
+    if (!pair || typeof pair.base !== 'string' || pair.base.length > 100 || typeof pair.longKey !== 'string' || pair.longKey.length > 160 || typeof pair.shortKey !== 'string' || pair.shortKey.length > 160) throw invalid();
+    const long = quotes.get(pair.longKey), short = quotes.get(pair.shortKey);
+    if (!long || !short || long.exchange === short.exchange || long.base !== pair.base || short.base !== pair.base || long.comparable === false || short.comparable === false) throw invalid();
+    for (const quote of [long, short]) {
+      const catalog = getMarket(quote.exchange, quote.symbol);
+      if (catalog && (catalog.exchange !== quote.exchange || catalog.symbol !== quote.symbol || catalog.base !== quote.base || catalog.quoteCurrency !== quote.quoteCurrency || catalog.comparable === false)) throw invalid();
+      requested.set(keyOf(quote), catalog ?? quote);
+    }
+  }
+  return requested;
+}
+
 /** One durable history per contract. HTTP reads return caches; the scheduler owns
  * incremental refresh and resumable, contiguous backfill independently of tabs. */
 export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = () => null, getQuote, store, clock = Date.now, reader, cacheLimit = 500, maxConcurrent = 3, hostSpacingMs = 350 } = {}) {
@@ -327,19 +344,7 @@ export function createPerpetualFundingHistoryService({ getSnapshot, getMarket = 
     async stop() { running = false; clearInterval(timer); hostStreaks.clear(); advances.clear(); pendingSince.clear(); for (const entry of cache.values()) entry.controller?.abort(); await Promise.allSettled([...jobs]); storageRetryAt = 0; for (const entry of cache.values()) persist(entry); },
     collect, progress,
     read(input) {
-      if (!input || !Array.isArray(input.pairs) || input.pairs.length > 30) throw invalid();
-      const quotes = snapshotQuotes(), requested = new Map();
-      // Validate the complete batch before creating any cache registration.
-      for (const pair of input.pairs) {
-        if (!pair || typeof pair.base !== 'string' || pair.base.length > 100 || typeof pair.longKey !== 'string' || pair.longKey.length > 160 || typeof pair.shortKey !== 'string' || pair.shortKey.length > 160) throw invalid();
-        const long = quotes.get(pair.longKey), short = quotes.get(pair.shortKey);
-        if (!long || !short || long.exchange === short.exchange || long.base !== pair.base || short.base !== pair.base || long.comparable === false || short.comparable === false) throw invalid();
-        for (const quote of [long, short]) {
-          const catalog = getMarket(quote.exchange, quote.symbol);
-          if (catalog && (catalog.exchange !== quote.exchange || catalog.symbol !== quote.symbol || catalog.base !== quote.base || catalog.quoteCurrency !== quote.quoteCurrency || catalog.comparable === false)) throw invalid();
-          requested.set(keyOf(quote), catalog ?? quote);
-        }
-      }
+      const quotes = snapshotQuotes(), requested = validateFundingPairs(input, quotes, getMarket);
       const now = clock(), legs = Object.create(null);
       let registered = false;
       for (const [key, market] of requested) {

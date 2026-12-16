@@ -1,11 +1,11 @@
 // 跨所资金费套利监控（fundingArb）后台采集、查询视图、按需已结算核验与告警调度（docs/funding-arb.md）。
 // - 每 60s 采样（扣除执行耗时，L049），每 15m 桶将跨所标的（>=2 有效场所）单腿费率写入 funding-arb.sqlite；
 // - 零开销复用 monitor.perpetual.liveQuotes() 与 varDirectory.allDetails()；无监控时按需启用 4 所公开 REST 回退；
-// - 后台按优先级分批登记已结算历史，列表同步读缓存，历史均值与稳定度均优先使用已结算历史。
+// - 后台向归档调度提供合约优先级，列表同步读近期投影，历史均值与稳定度均优先使用已结算历史。
 import { anySignal } from '../any-signal.mjs';
 import { ContractError } from '../contracts.ts';
 import type { FeishuCard } from '../service/feishu-card.ts';
-import type { PerpetualFundingHistoryReport } from '../vendor/perpetual-funding-history.ts';
+import type { PerpetualFundingHistoryReport, PerpetualFundingLeg } from '../vendor/perpetual-funding-history.ts';
 import { fundingBackfill } from './backfill.ts';
 import type { PerpetualFundingProgress } from '../vendor/perpetual-funding-history-service.mjs';
 import { createSettledHistory, SETTLED_POLL_MS } from './settled.ts';
@@ -69,6 +69,8 @@ export interface FundingArbPerpetualReader extends DepthReader {
   running(): boolean;
   liveQuotes(): readonly FundingArbRawPerpetualQuote[];
   fundingProgress?: () => PerpetualFundingProgress | null;
+  fundingArchive?: (key: string, full?: boolean) => PerpetualFundingLeg | undefined;
+  fundingPriority?: (keys: ReadonlyMap<string, number>) => void;
   fundingHistory?: (input: unknown) => Promise<PerpetualFundingHistoryReport>;
   legFunding?: (
     exchange: string,
@@ -88,6 +90,7 @@ export interface FundingArbFeedOptions {
   asyncHydrate?: boolean;
   hydrateChunkRows?: number;
   perpetual?: () => FundingArbPerpetualReader | null | undefined;
+  heldContracts?: () => ReadonlySet<string>;
   varDirectory?: () => { fetchedAt: number; rows: readonly VarListingDetail[] } | null | undefined;
   readVarScreener?: (signal?: AbortSignal) => Promise<VarScreenerView | null>;
   externalFetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
@@ -401,6 +404,12 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       } catch {
         varScreenerFallback = null;
       }
+    }
+    // 仅在采样时查看账本已有的持仓提示。账本不可用仍按自选、复盘及机会推进。
+    if (perp?.fundingPriority && perp.running() && !stopController.signal.aborted) {
+      let held: ReadonlySet<string> | undefined;
+      try { held = options.heldContracts?.(); } catch { /* 本轮撤下失效提示 */ }
+      history.setPositions(held);
     }
     const snapshot = captureSyncSnapshot(varScreenerFallback);
     persistSnapshotBuckets(snapshot);

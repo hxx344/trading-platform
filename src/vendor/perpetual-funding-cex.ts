@@ -1,6 +1,6 @@
 // 复制自 project-aggregation 工作台 modules/monitor/lib/exchange-funding-cex.ts（提交 c84ba27；改名表明只供合约价差的资金费历史用，
-// M-2d 的 exchange-funding-history.mjs 另有一份去掉了 Aster、Bitget USDC、合约白名单与进度回调的改写），只改导入路径。
-import { MAX_FUNDING_PAGES, collectBitgetPages, type BitgetCursor, type BitgetFundingPage } from './perpetual-funding-pages.ts';
+// M-2d 的 exchange-funding-history.mjs 另有一份去掉了 Aster、Bitget USDC、合约白名单与进度回调的改写）。本地支持跨批续页。
+import { FUNDING_HISTORY_START, MAX_FUNDING_PAGES, collectBitgetPages, type BitgetCursor, type BitgetFundingPage } from './perpetual-funding-pages.ts';
 import { HISTORY_WINDOW_MS, type FundingHistoryRange, type SettledFundingRecord } from './exchange-funding-history.mjs';
 
 export type CexFundingExchange = 'binance' | 'bybit' | 'okx' | 'bitget' | 'aster';
@@ -40,7 +40,7 @@ function timestamp(value: unknown): number {
   const time = number(value);
   // These APIs use Unix milliseconds. A seconds timestamp must not become a
   // plausible-looking 1970 settlement, and sub-millisecond data is invalid.
-  if (!Number.isSafeInteger(time) || time < 1_000_000_000_000) throw new Error('Invalid CEX funding timestamp');
+  if (!Number.isSafeInteger(time) || time < FUNDING_HISTORY_START) throw new Error('Invalid CEX funding timestamp');
   return time;
 }
 function rows(exchange: CexFundingExchange, input: unknown): unknown[] {
@@ -90,8 +90,11 @@ function parseFundingPage(exchange: CexFundingExchange, symbol: string, input: u
 /** Bitget has numbered pages, without a time cursor. The next cursor is issued only after checking strict backwards progress. */
 export async function readBitgetFundingPage(request: ReaderOptions['request'], symbol: string, productType: string, range: FundingHistoryRange, now: number, cursor: BitgetCursor | null): Promise<BitgetFundingPage> {
   const page = cursor?.page ?? 1, size = PAGE_SIZES.bitget;
-  if (!Number.isInteger(page) || page > MAX_FUNDING_PAGES) throw new Error('CEX funding history pagination exceeded page limit');
-  if (cursor && (page < 2 || !Number.isSafeInteger(cursor.before) || cursor.before < 1e12)) throw new Error('Invalid Bitget funding page cursor');
+  // MAX_FUNDING_PAGES limits work per batch, not how far a single-page resume can reach.
+  if (cursor !== null && (!Number.isSafeInteger(page) || page < 2 || page >= Number.MAX_SAFE_INTEGER
+    || !Number.isSafeInteger(cursor.before) || cursor.before < FUNDING_HISTORY_START || cursor.before > now)) {
+    throw new Error('Invalid Bitget funding page cursor');
+  }
   if (!['USDT-FUTURES', 'USDC-FUTURES'].includes(productType)) throw new Error('Invalid Bitget funding product type');
   const url = new URL('https://api.bitget.com/api/v2/mix/market/history-fund-rate');
   url.search = new URLSearchParams({ symbol, productType, pageSize: String(size), pageNo: String(page) }).toString();
@@ -132,12 +135,15 @@ export function createCexFundingHistoryReader({ request, clock = Date.now, contr
         url.search = new URLSearchParams({ instId: symbol, limit: String(pageSize), after: String(cursor) }).toString();
       }
       const response = await request(url.toString()), rawCount = rows(exchange, response).length;
-      if (!rawCount) break;
+      if (!rawCount) {
+        if (page > 1) throw new Error('CEX funding history empty continuation page');
+        break;
+      }
       if (rawCount > pageSize) throw new Error('Invalid CEX funding history page size');
       const settlements = parseFundingPage(exchange, symbol, response, now);
       if (!settlements.length) throw new Error('CEX funding history pagination did not advance');
       const oldest = settlements[0].time, newest = settlements[settlements.length - 1].time;
-      if (newest > to) throw new Error('Invalid CEX funding history page range');
+      if (newest > to || (forward && oldest < from)) throw new Error('Invalid CEX funding history page range');
       for (const { time, rate } of settlements) {
         if (records.has(time) && records.get(time) !== rate) throw new Error('Conflicting CEX funding settlements');
         records.set(time, rate);

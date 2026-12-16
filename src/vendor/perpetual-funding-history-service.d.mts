@@ -21,9 +21,24 @@ export interface PerpetualFundingHistoryServiceOptions {
 /** Internal read-only view. Records are shared with the hot cache. */
 export interface PerpetualFundingProgress {
   legs: ReadonlyMap<string, PerpetualFundingLeg>;
+  /** 全目录任务，独立于页面缓存。只在服务进程内读取。 */
+  archive?: ReadonlyMap<string, FundingArchiveProgress>;
+  storageError?: string;
   /** Speed is newly queried historical milliseconds per elapsed millisecond. */
-  venues: ReadonlyMap<string, { speed: number | null; cooldownUntil: number; stalled: boolean }>;
+  venues: ReadonlyMap<string, { speed: number | null; deepSpeed?: number | null; cooldownUntil: number; stalled: boolean }>;
 }
+export interface FundingArchiveProgress {
+  exchange: string;
+  state: 'pending' | 'active' | 'waiting' | 'error' | 'unsupported' | 'unavailable' | 'idle';
+  remaining: number;
+  deepRemaining: number | null;
+  covered30d: boolean;
+  boundary: 'listing' | 'limit' | null;
+  gap: boolean;
+  records: number;
+}
+export declare function validateFundingPairs(input: unknown, quotes: Map<string, PerpetualQuote>,
+  getMarket: (exchange: string, symbol: string) => PerpetualMarket | undefined | null): Map<string, PerpetualMarket>;
 export interface PerpetualFundingHistoryService {
   start(): void;
   stop(): Promise<void>;

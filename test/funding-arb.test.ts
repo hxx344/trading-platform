@@ -773,6 +773,106 @@ test('全市场历史：按腿复用，限批、可见页优先、轮转并从�
   assert.ok(rows.every(row => row.historySource === 'settled'));
 });
 
+test('全市场归档：榜单读取 500 腿外的长尾，趋势和详情仅按需取 32 天，持仓提示不进入响应', async t => {
+  const recent = new Map<string, PerpetualFundingLeg>();
+  const quotes = Array.from({ length: 260 }, (_, i) => ['binance', 'bybit'].map(exchange => {
+    const base = 'TOKEN' + String(i).padStart(3, '0'), symbol = base + 'USDT';
+    const rate = exchange === 'binance' ? 0.0002 : 0;
+    const data = fundingLeg(exchange, START, 8, rate, symbol);
+    recent.set(data.key, data);
+    return makeQuote({ exchange, base, symbol, historyIdentity: data.identity,
+      fundingAt: START - 1_000, bidAskAt: START - 1_000, nextFundingAt: START + 8 * HOUR,
+      fundingRate: rate * (i + 1) / 260 });
+  })).flat();
+  let hints: ReadonlyMap<string, number> = new Map();
+  let network = 0, peeks = 0;
+  const fullReads: string[] = [];
+  const feed = createFundingArbFeed({
+    now: () => START, asyncHydrate: false, enableExternalFallback: false,
+    heldContracts() {
+      if (++peeks > 1) throw Error('账本暂不可用');
+      return new Set(['binance:HELDUSDC']);
+    },
+    perpetual: () => ({
+      running: () => true, liveQuotes: () => quotes,
+      fundingPriority: keys => { hints = keys; },
+      fundingArchive(key, full) {
+        const leg = recent.get(key);
+        if (!full || !leg) return leg;
+        fullReads.push(key);
+        const from = START - 32 * 24 * HOUR;
+        return { ...leg, coverage: { from, to: START },
+          records: Array.from({ length: 97 }, (_, i) => ({ time: from + i * 8 * HOUR, rate: leg.records[0].rate })) };
+      },
+      async fundingHistory() { network++; throw Error('不应重复登记'); },
+      async legFunding() { network++; throw Error('不应绕过归档直查'); },
+    }),
+  });
+  t.after(() => feed.close());
+  await feed.sampleOnce();
+  assert.equal(hints.get('binance:HELDUSDC'), 5);
+  assert.equal(hints.get('binance:TOKEN259USDT'), 1);
+  assert.equal(hints.has('binance:TOKEN000USDT'), false, '低收益合约尚未得到任何优先级');
+  const result = feed.stateView({ search: 'TOKEN000', window: '7d' }, { touch: true });
+  const row = result.rows[0];
+  assert.equal(row.historySource, 'settled');
+  assert.equal(row.stability?.source, 'settled');
+  assert.equal(row.historyMeanAnn, 0.219);
+  assert.equal(row.trend?.[720], 0.219);
+  assert.deepEqual(fullReads.sort(), ['binance:TOKEN000USDT', 'bybit:TOKEN000USDT']);
+  assert.equal(hints.get('bybit:TOKEN000USDT'), 2);
+  assert.doesNotMatch(JSON.stringify(result), /HELDUSDC/);
+  const detail = await feed.detailView(row.assetKey, { longVenue: 'bybit', shortVenue: 'binance' });
+  assert.equal(detail.settled?.netAnn7d, 0.219);
+  assert.equal(detail.selectedPair?.trend?.[720], 0.219);
+  const saved = feed.saveWatchlist({ assetKey: row.assetKey, longVenue: 'bybit', shortVenue: 'binance' });
+  assert.equal(saved.watchlist[0].opportunity?.historySource, 'settled');
+  assert.equal(hints.get('bybit:TOKEN000USDT'), 4);
+  assert.equal(peeks, 1, '页面操作不读取账本');
+  await feed.sampleOnce();
+  assert.equal(hints.has('binance:HELDUSDC'), false);
+  assert.equal(hints.get('bybit:TOKEN000USDT'), 4);
+  assert.equal(network, 0);
+});
+
+test('归档消费：非同 base 配对复用单腿，身份、上市代次和完整窗口各自核实', async t => {
+  const bybit = fundingLeg('bybit', START, 8, 0, 'PEPEUSDT'), binance = fundingLeg('binance', START, 8, 0.0002, '1000PEPEUSDT');
+  const listedAt = START - 50 * 24 * HOUR;
+  bybit.listedAt = listedAt;
+  let candidate: PerpetualFundingLeg | undefined = bybit;
+  let fullCandidate = bybit;
+  let network = 0;
+  const feed = createFundingArbFeed({
+    now: () => START, asyncHydrate: false, enableExternalFallback: false,
+    perpetual: () => ({
+      running: () => true,
+      liveQuotes: () => [bybit, binance].map(leg => makeQuote({
+        exchange: leg.exchange, symbol: leg.symbol, base: leg.exchange === 'bybit' ? 'PEPE' : '1000PEPE',
+        historyIdentity: leg.identity, listedAt: leg.listedAt,
+        fundingAt: START - 1_000, nextFundingAt: START + 8 * HOUR, fundingRate: leg.records[0].rate,
+      })),
+      fundingArchive: (key, full) => key === bybit.key ? (full ? fullCandidate : candidate) : binance,
+      async legFunding() { network++; throw Error('不应额外直查'); },
+    }),
+  });
+  t.after(() => feed.close());
+  await feed.sampleOnce();
+  const row = () => feed.stateView().rows[0];
+  assert.equal(row().historySource, 'settled');
+  assert.equal(row().trend?.[24], 0.219);
+  fullCandidate = { ...bybit, listedAt: null };
+  assert.equal(row().trend?.[24], null);
+  for (const bad of [undefined, { ...bybit, identity: 'other' }, { ...bybit, listedAt: null }, { ...bybit, listedAt: listedAt + HOUR }]) {
+    candidate = bad;
+    assert.equal(row().historySource, null);
+    assert.equal(row().settledStatus, 'unavailable');
+    const detail = await feed.detailView('crypto:PEPE', { longVenue: 'bybit', shortVenue: 'binance' });
+    assert.equal(detail.settled?.netAnn24h, null);
+    assert.equal(detail.settled?.short.ann24h, 0.219);
+  }
+  assert.equal(network, 0);
+});
+
 test('合约历史服务分段回补后，首段可用 24h 和 3d、次段补齐 7d，列表不等待交易所', async t => {
   let ts = START;
   const quotes = ['bybit', 'binance'].map(exchange => {

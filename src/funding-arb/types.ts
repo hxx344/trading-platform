@@ -422,16 +422,26 @@ export interface FundingArbBackfillVenue {
   scannedWithout30d: number;
   failed: number;
   unsupported: number;
-  /** 已查询跨度 / 目标跨度，0..1。 */
+  /** 已查近 32 天或上市以来的合约数 / 全部支持合约数。 */
   progress: number | null;
   status: 'unsupported' | 'unavailable' | 'offline' | 'unqueued' | 'measuring' | 'running'
-    | 'cooldown' | 'stalled' | 'retry' | 'scanned' | 'stale';
+    | 'cooldown' | 'stalled' | 'retry' | 'scanned' | 'stale' | 'archiving' | 'incremental';
   etaMs: number | null;
+  active?: number;
+  waiting?: number;
+  unavailable?: number;
+  archived?: number;
+  limited?: number;
+  gaps?: number;
+  archiveEtaMs?: number | null;
+  records?: number;
 }
 
 export interface FundingArbBackfill {
   available: boolean;
   venues: FundingArbBackfillVenue[];
+  total?: FundingArbBackfillVenue;
+  storageError?: string;
 }
 
 export interface FundingArbStateView {

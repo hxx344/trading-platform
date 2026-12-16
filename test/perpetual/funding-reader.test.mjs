@@ -1,7 +1,7 @@
-// Ported from project-aggregation 工作台 modules/monitor/tests/perpetual-funding-reader.test.mjs (commit c84ba27). Changes: import paths only (exchange-funding-cex.ts is src/vendor/perpetual-funding-cex.ts here).
+// Ported from project-aggregation 工作台 modules/monitor/tests/perpetual-funding-reader.test.mjs (commit c84ba27), with local archive and IPC coverage.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createPerpetualFundingReader } from '../../src/vendor/perpetual-funding-reader.mjs';
+import { createPerpetualFundingReader, fundingHistorySupported } from '../../src/vendor/perpetual-funding-reader.mjs';
 import { createCexFundingHistoryReader, parseCexFundingHistory } from '../../src/vendor/perpetual-funding-cex.ts';
 
 const HOUR = 3_600_000, NOW = Date.UTC(2026, 9, 6, 10), FROM = NOW - 4 * 24 * HOUR;
@@ -158,6 +158,7 @@ test('history parsers reject bad identities, rate units, timestamps and conflict
     [market('hyperliquid'), [{ coin: 'BTC', time: NOW, fundingRate: null }]],
     [market('hyperliquid'), [{ coin: 'BTC', time: NOW, fundingRate: '0' }, { coin: 'BTC', time: NOW, fundingRate: '0.01' }]],
     [market('lighter'), makeLighter([lighterRow(NOW, '0.01', 'buy')])],
+    [market('lighter'), makeLighter([lighterRow(NOW, '0.01', ['short'])])],
     [market('lighter'), makeLighter([lighterRow(NOW, '-0.01')])],
     [market('lighter'), makeLighter([lighterRow(NOW, '0x1')])],
     [market('lighter'), makeLighter([lighterRow(NOW + HOUR)])],
@@ -250,4 +251,101 @@ test('Bitget 32-day backfill reads each page once and publishes only verified co
   await assert.rejects(fail(market('bitget'), range, { onProgress: value => partial.push(value) }), /disconnected/);
   assert.equal(partial.length, 2); assert.equal(partial.at(-1).coverage.from, NOW - 199 * HOUR);
   await assert.rejects(read(market('bitget'), { ...range, from: range.from - 1 }));
+});
+
+test('全市场目录沿用实际可读条件，早于 2020 年的真实时间戳不被窗口裁剪', async () => {
+  const from = Date.UTC(2000, 0, 1), range = { from, to: from + HOUR };
+  for (const exchange of [...cexIds, 'gate', 'hyperliquid', 'entropy', 'lighter', 'rh-lighter']) {
+    const target = market(exchange);
+    assert.equal(fundingHistorySupported(target), true);
+    const input = cexIds.includes(exchange) ? cexEnvelope(exchange, [cexRow(exchange, from, '0')])
+      : exchange === 'gate' ? [{ t: from / 1000, r: '0' }]
+      : exchange.includes('lighter') ? makeLighter([lighterRow(from, '0')])
+      : [{ coin: target.symbol, time: from, fundingRate: '0' }];
+    const read = reader(async () => response(input));
+    assert.deepEqual(await read(target, range), [{ time: from, rate: 0 }]);
+    await assert.rejects(read(target, { ...range, from: from - 1 }));
+  }
+  for (const target of [market('kraken'), market('gate', { quoteCurrency: 'BTC' }), market('lighter', { marketId: -1 }),
+    market('bitget', { productType: 'USDC-FUTURES' }), market('variational')]) assert.equal(fundingHistorySupported(target), false);
+});
+
+test('Bitget 深页一次仅发一条请求，支持跨重启后的页边重叠，拒绝停滞或畸形游标', async () => {
+  const target = market('bitget'), range = { from: Date.UTC(2000, 0, 1), to: NOW };
+  const before = NOW - 3_200 * HOUR, cursor = { page: 33, before };
+  const rows = Array.from({ length: 100 }, (_, i) => cexRow('bitget', before + (1 - i) * HOUR));
+  const calls = [];
+  const read = reader(async url => {
+    calls.push(new URL(url).searchParams.get('pageNo'));
+    return response(cexEnvelope('bitget', rows));
+  });
+  const page = await read.bitgetPage(target, range, cursor);
+  assert.deepEqual(calls, ['33']);
+  assert.deepEqual(page.next, { page: 34, before: before - 98 * HOUR });
+  assert.equal(page.records.at(-1).time, before + HOUR);
+  await assert.rejects(read.bitgetPage(target, range, page.next), /did not advance/);
+  for (const invalid of [{ page: 1, before }, { page: 2.5, before }, { page: Number.MAX_SAFE_INTEGER, before },
+    { page: 33, before: before / 1000 }, { page: 33, before: NOW + 1 }]) {
+    await assert.rejects(read.bitgetPage(target, range, invalid), /cursor/);
+  }
+  await assert.rejects(read(target, range));
+  assert.deepEqual(calls, ['33', '34']);
+  rows.length = 0;
+  assert.deepEqual(await read.bitgetPage(target, range, page.next), { records: [], next: null, coverage: null });
+});
+
+test('满页后空页不得伪装成完整区间，Bitget 仅发布已确认的第一页', async () => {
+  for (const exchange of [...cexIds, 'gate', 'hyperliquid']) {
+    const size = pageSizes[exchange] ?? (exchange === 'gate' ? 100 : 500);
+    const first = Array.from({ length: size }, (_, i) => exchange === 'gate' ? { t: NOW / 1000 - i * 60, r: '0' }
+      : exchange === 'hyperliquid' ? { coin: 'BTC', time: FROM + i * 1000, fundingRate: '0' }
+      : cexRow(exchange, NOW - i * 1000 - 1));
+    let calls = 0;
+    const read = reader(async () => {
+      const rows = ++calls === 1 ? first : [];
+      return response(cexIds.includes(exchange) ? cexEnvelope(exchange, rows) : rows);
+    });
+    const progress = [];
+    await assert.rejects(read(market(exchange), RANGE, { onProgress: p => progress.push(p) }), /empty continuation|续页为空/);
+    assert.equal(calls, 2);
+    if (exchange === 'bitget') {
+      assert.equal(progress.length, 1);
+      assert.equal(progress[0].coverage.from, NOW - 99_001);
+    }
+  }
+});
+
+test('Bitget 单页续读通过行情 IPC 校验身份与上市日，常规跨进程读取仍限 32 天', async t => {
+  const { createMonitorData } = await import('../../src/market/monitor-data.ts');
+  const { createRemoteMonitor } = await import('../../src/service/remote-monitor.ts');
+  const target = market('bitget', { base: 'BTC', id: 'bitget:BTCUSDT', listedAt: Date.UTC(2019, 0, 1) });
+  const now = () => NOW, controller = new AbortController(), calls = [];
+  const worker = createMonitorData({
+    now,
+    fetchImpl: async url => {
+      calls.push(new URL(url).searchParams.get('pageNo'));
+      return Response.json(cexEnvelope('bitget', [cexRow('bitget', NOW - 3_201 * HOUR)]));
+    },
+    perpetual: {
+      exchanges: [{ id: 'bitget', name: 'Bitget', kind: 'cex' }], discover: async () => [target],
+      subscriptions: (_exchange, markets) => [{ url: 'wss://bitget.test/ws', markets }],
+      WebSocketImpl: class { readyState = 0; addEventListener() {} close() {} },
+    },
+  });
+  t.after(() => { controller.abort(); worker.close(); });
+  await new Promise(resolve => worker.stream('monitor.perpetual.quotes', null, event => {
+    if (event.type === 'catalog' && event.last) resolve();
+  }, controller.signal));
+  const { funding } = createRemoteMonitor({ call: worker.call }, now).perpetual;
+  const options = { signal: controller.signal }, range = { from: target.listedAt, to: NOW };
+  const cursor = { page: 33, before: NOW - 3_200 * HOUR };
+  await assert.rejects(funding(target, range, options), /查询区间/);
+  for (const other of [{ ...target, multiplier: 2 }, { ...target, listedAt: target.listedAt + HOUR }]) {
+    await assert.rejects(funding.bitgetPage(other, range, cursor, options), /身份/);
+  }
+  assert.deepEqual(calls, []);
+  const page = await funding.bitgetPage(target, range, cursor, options);
+  assert.equal(page.next, null);
+  assert.deepEqual(page.records, [{ time: NOW - 3_201 * HOUR, rate: -0.000125 }]);
+  assert.deepEqual(calls, ['33']);
 });

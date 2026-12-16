@@ -780,6 +780,27 @@ test('修复页确有连续的 1h 结算时，扣除原 8h 缺口后保留新周
   assert.deepEqual(list(), [[start + 4 * HOUR, HOUR, 1]]);
 });
 
+test('修复页两次才补成连续小时，第二次只新增旧时点也能发现中间仍缺一笔', async t => {
+  const m = market('binance', 'CHANGEUSDT', 4), start = NOW - 48 * HOUR;
+  let pass = 0;
+  const f = fixture(t, async (_m, range) => {
+    if (range.from !== start) return rows(range).filter(r => r.time !== start && r.time !== start + 8 * HOUR);
+    pass++;
+    return [0, 1, 2, 3, 5, 6, 7, 8].filter(i => pass > 1 || i % 8 !== 0)
+      .map(i => ({ time: start + i * HOUR, rate: 0 }));
+  });
+  f.catalog('binance', [m]);
+  const list = () => f.service.fundingIssues(gaps).items[0]?.gaps.map(g => [g.from, g.interval, g.count]) ?? [];
+  await f.tick(0);
+  await f.tick(HOUR);
+  assert.deepEqual(list(), [[start, 8 * HOUR, 2]]);
+  await f.restart();
+  await f.tick(DAY);
+  await f.tick();
+  assert.equal(pass, 2);
+  assert.deepEqual(list(), [[start + 4 * HOUR, HOUR, 1]]);
+});
+
 test('相邻探测窗失败后手动和自动重试相同时间窗，空窗不清除连续失败', async t => {
   const m = market(), requests: number[] = [];
   const f = fixture(t, async (_m, range) => {

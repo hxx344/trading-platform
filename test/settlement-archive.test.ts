@@ -7,6 +7,7 @@ import { DAY, openSettlementStore, SETTLEMENT_FILE } from '../src/monitor/settle
 import { openPerpetualCache, PERPETUAL_CACHE_FILE } from '../src/monitor/perpetual-cache.ts';
 import { perpetualPriceIdentity } from '../src/vendor/perpetual-price-history.ts';
 import { createPerpetualFundingReader } from '../src/vendor/perpetual-funding-reader.mjs';
+import { fundingWindowTotal } from '../src/vendor/perpetual-funding-history.ts';
 import { parseServiceConfig } from '../src/service/config.ts';
 import { closeMonitor, openMonitor, settleMonitor, stopMonitor } from '../src/service/monitor.ts';
 import { withTempDir } from './helpers/temp-dir.ts';
@@ -218,6 +219,12 @@ test('首段空读不当作成功，仍能接入更早历史；已知上市日�
     assert.ok(service.progress()!.archive!.get(market.id)!.records > 0);
     assert.equal(service.fundingArchive(market.id)!.status, 'pending');
     assert.equal(service.fundingArchive(market.id)!.error, '');
+    const pending = service.fundingArchive(market.id)!;
+    const failed = { ...pending, status: 'error' as const, coverage: null, error: '历史读取失败' };
+    assert.equal(fundingWindowTotal(pending, pending, 24, now).status, 'pending');
+    for (const total of [fundingWindowTotal(pending, failed, 24, now), fundingWindowTotal(failed, pending, 24, now)]) {
+      assert.partialDeepStrictEqual(total, { status: 'error', reason: failed.error, netPercent: null });
+    }
     assert.equal(service.progress()!.archive!.get(market.id)!.covered30d, false);
     current = { ...market, listedAt: NOW - DAY };
     discover();

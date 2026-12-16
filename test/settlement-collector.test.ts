@@ -667,6 +667,34 @@ test('跨查询接缝从 8h 改为 1h，左侧真实锚点补齐后撤销首段�
   assert.equal(f.progress(m)?.gap, false);
 });
 
+test('跨页变周期同时缺一笔，旧推断被准确窗口替换，重启、复查、修复不重复计数', async t => {
+  const m = { ...market('binance', 'CHANGEUSDT', 8), fundingIntervalHours: 1, nextFundingAt: NOW + HOUR };
+  const missing = NOW - 4 * DAY + 8 * HOUR;
+  let fixed = false;
+  const f = fixture(t, async (_m, { from, to }) => {
+    const result = [];
+    for (let time = Math.ceil(from / HOUR) * HOUR; time <= to; time += HOUR) {
+      if (time >= missing + 8 * HOUR || (time % (8 * HOUR) === 0 && (time !== missing || fixed))) result.push({ time, rate: 0 });
+    }
+    return result;
+  });
+  const list = () => f.service.fundingIssues(gaps).items[0]?.gaps ?? [];
+  f.catalog('binance', [m]);
+  await f.tick(0);
+  assert.equal(list()[0].count, 15);
+  await f.tick();
+  assert.deepEqual(list().map(g => [g.from, g.to, g.interval, g.count]), [[missing, missing, 8 * HOUR, 1]]);
+  await f.restart();
+  await f.tick(HOUR + 61_000);
+  await f.tick();
+  assert.deepEqual(list().map(g => [g.from, g.count, g.checks]), [[missing, 1, 1]]);
+  fixed = true;
+  await f.tick(DAY);
+  await f.tick();
+  assert.equal(list().length, 0);
+  assert.equal(f.saved(m)!.state.count, f.progress(m)?.records);
+});
+
 test('相邻探测窗失败后手动和自动重试相同时间窗，空窗不清除连续失败', async t => {
   const m = market(), requests: number[] = [];
   const f = fixture(t, async (_m, range) => {

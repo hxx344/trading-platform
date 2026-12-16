@@ -403,6 +403,35 @@ test('Kraken 连续隔小时漏三笔不算变周期，逐笔修复后恢复累�
   assert.equal(carryFor(repaired, repaired)(NOW - 24 * HOUR, NOW, 1000), 0);
 });
 
+test('Kraken 到首个计提结束加宽限后再查询，期间不算失败、空窗或可估任务', async t => {
+  const f = await krakenArchive(t, 0);
+  assert.partialDeepStrictEqual(f.progress(), { records: 0, failed: false, recheck: false, recentBlocked: true });
+  await f.tick(HOUR - 60_001);
+  assert.partialDeepStrictEqual(f.progress(), { records: 0, recheck: false, recentBlocked: true });
+  await f.tick(1);
+  assert.partialDeepStrictEqual(f.progress(), { records: 1, boundary: 'listing', recentBlocked: false });
+});
+
+test('Kraken 首包少末笔时停止该窗口累计与稳定度，较早共同截止及补齐后仍可用', async t => {
+  const { fundingWindowTotal } = await import('../../src/vendor/perpetual-funding-history.ts');
+  const { analyzeFundingStability } = await import('../../web/src/perpetual-funding-stability.ts');
+  let fixed = false;
+  const f = await krakenArchive(t, 32, end => fixed || end !== NOW);
+  const leg = f.history(), at = leg.coverage.to;
+  const other = { ...leg, exchange: 'binance', records: [...leg.records, { time: NOW, rate: 0.0001 }] };
+  const totals = (a, b, cutoff) => [fundingWindowTotal(a, b, 720, cutoff), analyzeFundingStability(a, b, 30, cutoff).total];
+  for (const total of totals(leg, other, at)) {
+    assert.partialDeepStrictEqual(total, { status: 'partial', longCount: 719, shortCount: 720, netPercent: null, longPercent: null });
+    assert.match(total.reason, /末笔/);
+  }
+  assert.equal(analyzeFundingStability(other, leg, 30, at).validDays, 29);
+  const earlier = { ...other, coverage: { ...other.coverage, to: NOW - 1 } };
+  for (const total of totals(earlier, leg, at)) assert.partialDeepStrictEqual(total, { status: 'ready', netPercent: 0 });
+  fixed = true;
+  await f.tick(300_001);
+  for (const total of totals(f.history(), other, at)) assert.partialDeepStrictEqual(total, { status: 'ready', netPercent: 0 });
+});
+
 test('Kraken 上市 31 天首包只有近 7 天，重复空窗只标可查边界，次日重探补回前缀', async t => {
   let restored = false;
   const f = await krakenArchive(t, 31, end => restored || end > NOW - 7 * 24 * HOUR);

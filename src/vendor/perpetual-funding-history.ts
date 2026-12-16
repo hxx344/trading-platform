@@ -6,6 +6,7 @@ export const PERPETUAL_FUNDING_REFRESH_MS = 300_000;
 export const PERPETUAL_FUNDING_STALE_MS = 615_000;
 export const PERPETUAL_FUNDING_LOOKBACK_MS = 32 * 86_400_000;
 export const SETTLEMENT_GAP_REASON = '窗口内有结算缺口，待回补后计算';
+export const KRAKEN_TAIL_REASON = 'Kraken 末笔结算尚未查到，等待复查';
 export type FundingWindowHours = 24 | 72 | 168 | 720;
 export interface FundingHistoryPairRequest {
   base: string; longKey: string; shortKey: string;
@@ -131,6 +132,13 @@ export function hasSettlementGap(gaps: readonly SettlementGap[], from: number, t
   });
 }
 
+// 两条真实记录间的缺口由 settlementGaps 处理。共同截止可能早于单腿的查询水位。
+export function missingKrakenTail(leg: PerpetualFundingLeg, to: number) {
+  if (leg.exchange !== 'kraken') return false;
+  const slot = Math.floor(to / 3_600_000) * 3_600_000;
+  return !leg.records.some(row => row.time >= slot);
+}
+
 export function fundingFreshUntil(long?: PerpetualFundingLeg, short?: PerpetualFundingLeg): number {
   const deadline = (leg?: PerpetualFundingLeg) => leg?.freshUntil ?? ((leg?.coverage?.to ?? 0) + PERPETUAL_FUNDING_STALE_MS);
   return Math.min(deadline(long), deadline(short));
@@ -150,8 +158,10 @@ export function fundingWindowTotal(long: PerpetualFundingLeg | undefined, short:
   if (long.listedAt != null) result.longListedAt = long.listedAt;
   if (short.listedAt != null) result.shortListedAt = short.listedAt;
   if (long.status === 'unsupported' || short.status === 'unsupported') return { ...result, status: 'unsupported', reason: long.status === 'unsupported' ? long.error : short.error };
-  if (long.status === 'pending' || short.status === 'pending') return result;
-  if (!long.coverage || !short.coverage) return { ...result, status: long.status === 'error' || short.status === 'error' ? 'error' : 'pending', reason: long.error || short.error || result.reason };
+  if (!long.coverage || !short.coverage || long.status === 'pending' || short.status === 'pending') {
+    const failed = [long, short].find(leg => leg.status === 'error');
+    return failed ? { ...result, status: 'error', reason: failed.error || '历史结算读取失败' } : result;
+  }
   const asOf = Math.min(long.coverage.to, short.coverage.to), from = asOf - hours * 3_600_000;
   result.asOf = asOf;
   result.freshUntil = fundingFreshUntil(long, short);
@@ -159,11 +169,13 @@ export function fundingWindowTotal(long: PerpetualFundingLeg | undefined, short:
     const rows = leg.records.filter(row => row.time > from && row.time <= asOf);
     const covered = leg.coverage!.from <= from && leg.coverage!.to >= asOf && leg.records.some(row => row.time <= from) && rows.length > 0;
     const gap = hasSettlementGap(settlementGaps(leg.records, leg.schedule, leg.exchange), from, asOf);
-    return { gap, count: rows.length, percent: covered && !gap ? rows.reduce((sum, row) => sum + row.rate, 0) * 100 : null };
+    const late = missingKrakenTail(leg, asOf);
+    return { gap, late, count: rows.length, percent: covered && !gap && !late ? rows.reduce((sum, row) => sum + row.rate, 0) * 100 : null };
   });
   [result.longCount, result.shortCount] = totals.map(total => total.count);
   [result.longPercent, result.shortPercent] = totals.map(total => total.percent);
   if (totals.some(total => total.gap)) return { ...result, status: 'partial', reason: SETTLEMENT_GAP_REASON };
+  if (totals.some(total => total.late)) return { ...result, status: 'partial', reason: KRAKEN_TAIL_REASON };
   if (totals.some(total => total.percent === null)) return { ...result, status: long.backfillComplete === false || short.backfillComplete === false ? 'pending' : 'partial', reason: long.backfillComplete === false || short.backfillComplete === false ? '正在回补历史结算' : '历史不足或窗口内无结算记录' };
   result.netPercent = result.shortPercent! - result.longPercent!;
   if (!fundingTotalIsFresh(result, now)) return { ...result, status: 'stale', reason: '历史已过期，保留上次累计' };

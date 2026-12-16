@@ -1,7 +1,6 @@
-// 复制自 project-aggregation 工作台 modules/monitor/lib/perpetual-funding-stability.ts（提交 c84ba27），只改导入路径（本仓库的
-// exchange-funding-history 副本是 .mjs 加类型声明）。
+// 源自 project-aggregation 工作台 modules/monitor/lib/perpetual-funding-stability.ts（提交 c84ba27）。
 import type { SettledFundingRecord } from '../../src/vendor/exchange-funding-history.mjs';
-import { fundingFreshUntil, hasSettlementGap, settlementGaps, SETTLEMENT_GAP_REASON, type SettlementGap, type FundingWindowHours, type FundingWindowTotal, type PerpetualFundingLeg } from '../../src/vendor/perpetual-funding-history.ts';
+import { fundingFreshUntil, hasSettlementGap, missingKrakenTail, settlementGaps, KRAKEN_TAIL_REASON, SETTLEMENT_GAP_REASON, type SettlementGap, type FundingWindowHours, type FundingWindowTotal, type PerpetualFundingLeg } from '../../src/vendor/perpetual-funding-history.ts';
 
 const DAY_MS = 86_400_000;
 export type FundingStabilityDays = 3 | 7 | 30;
@@ -83,7 +82,8 @@ function amount(leg: PerpetualFundingLeg, gaps: SettlementGap[], from: number, t
   const gap = hasSettlementGap(gaps, from, to);
   const covered = Boolean(leg.coverage && leg.coverage.from <= from && leg.coverage.to >= to
     && leg.records.some(row => row.time <= from) && rows.length);
-  return { gap, count: rows.length, percent: covered && !gap ? sum(rows.map(row => row.rate)) * 100 : null };
+  const late = missingKrakenTail(leg, to);
+  return { gap, late, count: rows.length, percent: covered && !gap && !late ? sum(rows.map(row => row.rate)) * 100 : null };
 }
 
 /** Actual settled carry for (from, asOf], short receipts minus long charges.
@@ -119,22 +119,24 @@ export function analyzeFundingStability(longInput: PerpetualFundingLeg | undefin
   const pending = long.backfillComplete === false || short.backfillComplete === false || long.status === 'pending' || short.status === 'pending';
   const longGaps = settlementGaps(long.records, long.schedule, long.exchange);
   const shortGaps = settlementGaps(short.records, short.schedule, short.exchange);
-  const state = (complete: boolean, gap = false): { status: FundingStabilityStatus; reason: string } => {
+  const state = (complete: boolean, gap = false, late = false): { status: FundingStabilityStatus; reason: string } => {
     if (gap) return { status: 'partial', reason: SETTLEMENT_GAP_REASON };
+    if (late) return { status: 'partial', reason: KRAKEN_TAIL_REASON };
     if (stale) return { status: 'stale', reason: '历史已过期，保留已取得的结算数据' };
     if (failed) return { status: 'error', reason: '更新失败，保留已取得的结算数据' };
     if (!complete) return pending ? { status: 'pending', reason: '正在回补历史结算，完整日之外不补零' }
       : { status: 'partial', reason: '历史覆盖、窗口前结算或每日结算记录不足' };
     return { status: 'ready', reason: '' };
   };
-  let hasGap = false;
+  let hasGap = false, hasLate = false;
   for (let day = 0; day < days; day++) {
     const start = from + day * DAY_MS, end = start + DAY_MS;
     const debit = amount(long, longGaps, start, end), credit = amount(short, shortGaps, start, end);
     hasGap ||= debit.gap || credit.gap;
+    hasLate ||= debit.late || credit.late;
     const netPercent = debit.percent === null || credit.percent === null ? null : net(debit.percent, credit.percent);
     result.daily.push({ from: start, to: end, longPercent: debit.percent, shortPercent: credit.percent,
-      netPercent, longCount: debit.count, shortCount: credit.count, ...state(netPercent !== null, debit.gap || credit.gap) });
+      netPercent, longCount: debit.count, shortCount: credit.count, ...state(netPercent !== null, debit.gap || credit.gap, debit.late || credit.late) });
   }
   const raw = (leg: PerpetualFundingLeg): FundingStabilityLegEvent[] => leg.records
     .filter(row => row.time > from && row.time <= asOf).map(row => ({ ...row, percent: row.rate * 100 }));
@@ -144,7 +146,7 @@ export function analyzeFundingStability(longInput: PerpetualFundingLeg | undefin
   if (result.daily.every(day => day.shortPercent !== null)) total.shortPercent = sum(result.shortEvents.map(row => row.percent));
   const valid = result.daily.filter(day => day.netPercent !== null);
   result.validDays = valid.length; result.positiveDays = valid.filter(day => day.netPercent! > 0).length;
-  if (valid.length !== days) { const status = state(false, hasGap); return finish(status.status, status.reason); }
+  if (valid.length !== days) { const status = state(false, hasGap, hasLate); return finish(status.status, status.reason); }
   total.netPercent = net(total.longPercent!, total.shortPercent!);
   const grouped = new Map<number, { longPercent: number; shortPercent: number }>();
   for (const side of ['long', 'short'] as const) for (const row of result[`${side}Events`]) {

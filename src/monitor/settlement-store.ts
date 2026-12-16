@@ -16,9 +16,10 @@ function newCadence(rows: SettledFundingRecord[], right: number, added: Set<numb
   const distance = minute(right) - minute(right - 1);
   const step = interval === undefined ? distance : interval / 60_000;
   if (step <= 0 || step > 1440) return false;
+  const side = distance === step ? 2 : 3;
   let first = right - 1, last = right;
-  while (first > 0 && minute(first) - minute(first - 1) === step) first--;
-  while (last + 1 < rows.length && minute(last + 1) - minute(last) === step) last++;
+  while (first > 0 && first > right - 1 - side && minute(first) - minute(first - 1) === step) first--;
+  while (last + 1 < rows.length && last < right + side && minute(last + 1) - minute(last) === step) last++;
   const proven = (a: number, b: number) => b - a >= 3 && rows.slice(a, b + 1).some(row => added.has(row.time));
   return distance === step ? proven(first, last) : proven(first, right - 1) || proven(right, last);
 }
@@ -187,14 +188,39 @@ export function openSettlementStore(file: string) {
           }
           const kraken = contract.host === 'kraken';
           let changedTarget = false;
-          if (checked && fixing && !added.size) {
-            // 空复查不带当时的结算条款，不能推翻已核实的周期。长缺口逐段走完才计一次。
-            const row = holeAt.get(id, fixing.from)!;
-            const gap = gapBounds(id, row);
-            const resume = checked.to < fixing.to ? checked.to + 1 : null;
-            updateInfo.run(id, fixing.from, gap?.from ?? null, gap?.to ?? null, gap?.interval ?? null,
-              Number(row.checks ?? 0) + (resume ? 0 : 1), resume);
-            delayHole.run(now + (resume ? 0 : DAY), id, fixing.from);
+          const target = checked && fixing ? holeAt.get(id, fixing.from)! : null;
+          if (checked && fixing && target && (!added.size || target.step)) {
+            // 修复请求只覆盖原缺口。逐个扣除命中的时点，不能用缺口之外的旧周期重新拆分。
+            const gap = gapBounds(id, target);
+            let repaired = false;
+            if (gap && added.size) {
+              const remaining = (from: number, to: number) => {
+                if (from > to) return;
+                const left = Math.floor(from / 60_000) * 60_000;
+                const right = Math.min(fixing.to, Math.floor(to / 60_000) * 60_000 + gap.interval - 1);
+                addHole.run(id, left, right, now + DAY);
+                updateInfo.run(id, left, from, to, gap.interval, 0, null);
+              };
+              let cursor = gap.from;
+              const origin = Math.floor(gap.from / 60_000) * 60_000;
+              for (const row of rows) {
+                const offset = Math.floor(row.time / 60_000) * 60_000 - origin;
+                const slot = gap.from + offset;
+                if (offset % gap.interval || slot < cursor || slot > gap.to) continue;
+                if (!repaired) removeHole.run(id, fixing.from);
+                repaired = true;
+                remaining(cursor, slot - gap.interval);
+                cursor = slot + gap.interval;
+              }
+              if (repaired) remaining(cursor, gap.to);
+            }
+            if (!repaired) {
+              // 没有补到预期时点。长缺口逐段走完才计一次。
+              const resume = checked.to < fixing.to ? checked.to + 1 : null;
+              updateInfo.run(id, fixing.from, gap?.from ?? null, gap?.to ?? null, gap?.interval ?? null,
+                Number(target.checks ?? 0) + (resume ? 0 : 1), resume);
+              delayHole.run(now + (resume ? 0 : DAY), id, fixing.from);
+            }
           } else if (checked) {
             // 两侧保留足够的真实锚点以核对翻页接缝。按实际历史节奏找缺口，
             // 只有最近一页允许使用今日的结算条款。长缺口单次最多修复四天。

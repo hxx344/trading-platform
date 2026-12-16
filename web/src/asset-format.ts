@@ -160,6 +160,27 @@ export function dailyProfitBars(trend: readonly TrendPoint[]): DailyBar[] {
   });
 }
 
+/** Trim the ends only. Count calendar slots between comparable days without expanding sparse history. */
+export function dailyBarWindow(bars: readonly DailyBar[]) {
+  const firstIndex = bars.findIndex(row => row.bar !== null);
+  if (firstIndex < 0) return null;
+  const rows = bars.slice(firstIndex, bars.findLastIndex(row => row.bar !== null) + 1);
+  const first = rows[0], last = rows.at(-1)!;
+  const gaps: { from: number; to: number }[] = [];
+  let missing = 0, next = first.time, high = first, low = first;
+  for (const row of rows) {
+    if (row.bar === null) continue;
+    if (row.time > next) {
+      gaps.push({ from: next, to: row.time });
+      missing += (row.time - next) / DAY_MS;
+    }
+    if (row.bar > high.bar!) high = row;
+    if (row.bar < low.bar!) low = row;
+    next = row.time + DAY_MS;
+  }
+  return { first, last, rows, gaps, missing, high, low };
+}
+
 export function monthlyHint(month: MonthlyPerformance | null): string {
   return !month ? '本月还没有快照'
     : month.snapshotCount < 2 || month.daysSpan < MIN_MONTHLY_SPAN_DAYS ? `需要两个不同日期，首末快照间隔至少 ${MIN_MONTHLY_SPAN_DAYS} 天`

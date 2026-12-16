@@ -2,7 +2,7 @@
 // the trend headline, the monthly hint, the order of the daily change lines and the wallet detail lines.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { amountTick, badge, dailyItems, detailLine, detailNote, detailSubtitle, detailTitle, fxView, dailyProfitBars, money, monthlyHint, periodDetail, periodSource, priceText, quantityText, statusTone, trendPlotPoints, trendSummary, trendTickFormat, zhMoney } from '../web/src/asset-format.ts';
+import { amountTick, badge, dailyBarWindow, dailyItems, detailLine, detailNote, detailSubtitle, detailTitle, fxView, dailyProfitBars, money, monthlyHint, periodDetail, periodSource, priceText, quantityText, statusTone, trendPlotPoints, trendSummary, trendTickFormat, zhMoney } from '../web/src/asset-format.ts';
 import type { Asset, Period } from '../src/asset/types.ts';
 import type { DailyChange } from '../src/asset/daily-changes.ts';
 import type { MonthlyPerformance } from '../src/asset/performance-metrics.ts';
@@ -89,6 +89,28 @@ test('每日盈亏柱：只有相邻两天且估值完整才画柱，隔天的�
   assert.deepEqual([bars[2].gapDays, bars[2].previousDate], [3, '2026-11-03']);
   assert.deepEqual(dailyProfitBars([at('2026-11-01', 100)]), []);
   assert.deepEqual(dailyProfitBars([]), []);
+});
+
+test('每日变化横轴只裁掉两端不可比日，保留真实零值和区间内连续缺口', () => {
+  const at = (date: string, adjusted: number, missingValues = 0) => ({ date, time: Date.parse(date + 'T00:00:00+08:00'), adjusted, missingValues }) as TrendPoint;
+  const trend = [
+    at('2025-06-01', 10), at('2025-12-29', 100), at('2025-12-30', 100),
+    at('2026-01-02', 80), at('2026-01-03', 70), at('2026-01-04', 0, 1),
+    at('2026-01-05', 90), at('2026-01-06', 115), at('2026-01-08', 180),
+  ];
+  const period = dailyBarWindow(dailyProfitBars(trend));
+  assert.ok(period);
+  assert.deepEqual([period.first.date, period.last.date], ['2025-12-30', '2026-01-06']);
+  assert.deepEqual(period.rows.map(row => row.bar), [0, null, -10, null, null, 25]);
+  assert.deepEqual([period.high.bar, period.low.bar, period.missing], [25, -10, 5]);
+  assert.deepEqual(period.gaps, [
+    { from: at('2025-12-31', 0).time, to: trend[4].time },
+    { from: trend[5].time, to: trend[7].time },
+  ]);
+  const only = dailyBarWindow(dailyProfitBars(trend.slice(0, 4)));
+  assert.ok(only && only.first === only.last && only.first.bar === 0 && !only.missing);
+  assert.equal(dailyBarWindow(dailyProfitBars(trend.slice(0, 2))), null);
+  assert.equal(dailyBarWindow([]), null);
 });
 
 test('资产页文案：当月表现的提示按快照数、间隔与收益率是否可算区分', () => {

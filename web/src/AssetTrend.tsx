@@ -6,7 +6,7 @@
 import { memo, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { TriangleAlert } from 'lucide-react';
 import { SvgPlot, createHoverStore, nearestTimeIndex, type HoverStore, type PlotLayer, type PlotScales } from './svg-plot.tsx';
-import { fixedAxis, niceAxis } from './svg-plot-geometry.ts';
+import { fixedAxis } from './svg-plot-geometry.ts';
 import { useLiveResource } from './use-live-resource.ts';
 import { readFailure } from './live-resource.ts';
 import { MIN_MONTHLY_SPAN_DAYS, formatGain, formatReturnRate, performanceTone } from '../../src/asset/performance-metrics.ts';
@@ -16,7 +16,7 @@ import { businessDay, type CashFlowInput, type CashFlowRecord } from '../../src/
 import { newRequestId } from './request-ids.ts';
 import type { Writer } from './AssetPage.tsx';
 import type { AssetCashFlowsView, AssetDailyChangesView, AssetHistoryView, TrendPoint } from '../../src/asset/views.ts';
-import { type DailyBar, CASH_FLOW_PAGE, trendTickFormat, auditLine, dailyItems, dayTick, dailyProfitBars, evidenceStatus, monthlyHint, signed, trendPlotPoints, trendStepDays, trendSummary, zhMoney } from './asset-format.ts';
+import { type DailyBar, CASH_FLOW_PAGE, trendTickFormat, auditLine, dailyItems, dayTick, dailyBarWindow, dailyProfitBars, evidenceStatus, monthlyHint, signed, trendPlotPoints, trendStepDays, trendSummary, zhMoney } from './asset-format.ts';
 import { StatePanel } from './StateViews.tsx';
 
 export const DAILY_CHANGES_PATH = '/api/asset/daily-changes';
@@ -58,10 +58,9 @@ function createTrendCursor() {
   return {
     ...hover,
     set(time: number | null) { pointer = time; if (pinned === null) hover.set(time); },
-    toggle(trend: readonly TrendPoint[]) {
+    toggle() {
       if (pointer === null) return;
-      const time = trend[nearestTimeIndex(trend, pointer)].time;
-      pinned = pinned === time ? null : time;
+      pinned = pinned === pointer ? null : pointer;
       hover.set(pinned);
     },
     release() { pinned = null; },
@@ -69,95 +68,168 @@ function createTrendCursor() {
   };
 }
 
+// Share the exact Beijing day, not a pixel or an index. SvgPlot normally snaps to the
+// nearest row, which would highlight an unrelated edge bar or jump over a missing day.
+function plotCursor(hover: HoverStore, rows: readonly { time: number }[], daily = false): HoverStore {
+  const start = rows[0].time, end = rows.at(-1)!.time;
+  return {
+    subscribe: hover.subscribe,
+    get() {
+      const time = hover.get();
+      return time !== null && rows[nearestTimeIndex(rows, time)].time === time ? time : null;
+    },
+    set(time) {
+      if (time === null) return hover.set(null);
+      if (!daily) return hover.set(rows[nearestTimeIndex(rows, time)].time);
+      const day = start + Math.round((time - start) / DAY_MS) * DAY_MS;
+      hover.set(Math.min(end, Math.max(start, day)));
+    },
+  };
+}
+
+type BarWindow = NonNullable<ReturnType<typeof dailyBarWindow>>;
 type TrendData = { trend: readonly TrendPoint[]; bars: readonly DailyBar[]; hover: HoverStore };
 function useReading({ trend, bars, hover }: TrendData) {
   const time = useSyncExternalStore(hover.subscribe, hover.get, hover.get);
   const index = time === null ? trend.length - 1 : nearestTimeIndex(trend, time);
-  return { point: trend[index], bar: bars[index - 1], inspecting: time !== null };
+  const present = time === null || trend[index].time === time;
+  return { point: present ? trend[index] : null, bar: present ? bars[index - 1] : null, time };
+}
+
+function dateRange(first: { date: string }, last: { date: string }, short = false) {
+  const sameYear = first.date.slice(0, 4) === last.date.slice(0, 4);
+  const start = first.date.slice(short && sameYear ? 5 : 0);
+  return (first.date === last.date ? start : start + ' – ' + last.date.slice(sameYear ? 5 : 0)).replaceAll('-', '/');
 }
 
 function TrendReadout(data: TrendData) {
-  const { point, inspecting } = useReading(data);
+  const { point, time } = useReading(data);
   const first = data.trend[0], last = data.trend.at(-1)!;
   const step = trendStepDays((last.time - first.time) / DAY_MS);
-  const date = inspecting || first === last ? point.date : first.date + ' – ' + last.date.slice(first.date.slice(0, 4) === last.date.slice(0, 4) ? 5 : 0);
-  const quality = point.missingValues ? '部分估值' : point.partial ? '含旧值' : '';
+  const date = time === null ? dateRange(first, last) : (point?.date ?? businessDay(time)).replaceAll('-', '/');
+  const quality = !point ? '无快照' : point.missingValues ? '部分估值' : point.partial ? '含旧值' : '';
   return <div className="trend-summary" aria-live="polite" aria-atomic="true">
     <div className="trend-amounts">
-      <div><span><i className="adjusted-line" />表内总额</span><strong>{zhMoney(point.adjusted)}</strong></div>
-      <div><span><i className="held-line" />实际持有</span><strong>{zhMoney(point.held)}</strong></div>
-      <div><span>累计出金</span><strong>{zhMoney(point.withdrawn)}</strong></div>
+      <div><span><i className="adjusted-line" />表内总额</span><strong>{zhMoney(point?.adjusted ?? null)}</strong></div>
+      <div><span><i className="held-line" />实际持有</span><strong>{zhMoney(point?.held ?? null)}</strong></div>
+      <div><span>累计出金</span><strong>{zhMoney(point?.withdrawn ?? null)}</strong></div>
     </div>
     <div className="trend-meta">
-      <span>{date.replaceAll('-', '/')}{quality && <b className="trend-quality"> {quality}</b>}</span>
-      {point.difference ? <span className="trend-quality">原表合计差异 $ {zhMoney(point.difference)}</span>
+      <span>{date}{quality && <b className="trend-quality"> {quality}</b>}</span>
+      {point?.difference ? <span className="trend-quality">原表合计差异 $ {zhMoney(point.difference)}</span>
         : <span>北京时间 · {step > 1 ? `每 ${step} 天取样` : '逐日取样'}</span>}
     </div>
   </div>;
 }
 
-function DailyCaption(data: TrendData) {
-  const { bar } = useReading(data);
+function DailyCaption({ period, ...data }: TrendData & { period: BarWindow | null }) {
+  const { point, bar, time } = useReading(data);
+  const current = time === null && period ? period.last : bar;
+  const detail = !point ? '无快照' : !current ? '起始快照' : current.change === null ? '估值缺失，未计算变化'
+    : current.gapDays > 1 ? `较 ${current.gapDays} 天前 ${signed(current.change)}` : dayTick(current.time);
   return <div className="daily-caption">
-    <span>每日变化 <b className={performanceTone(bar?.bar ?? null)}>{bar?.bar != null ? formatGain(bar.bar) : '—'}</b></span>
-    <span>{!bar ? '起始快照' : bar.change === null ? '估值缺失，未计算变化' : bar.gapDays > 1
-      ? `较 ${bar.gapDays} 天前 ${signed(bar.change)}` : '已加回出金，未剔除入金'}</span>
+    <span>每日变化 <b className={performanceTone(current?.bar ?? null)}>{formatGain(current?.bar ?? null)}</b> <small>{detail}</small></span>
+    {period && <span className="daily-range">{dateRange(period.first, period.last, true)}</span>}
   </div>;
 }
 
-// One date axis for both plots, with a slot for the selected day even at the edges.
-function TrendDates({ data, x, bottom }: { data: TrendData; x: PlotScales['x']; bottom: number }) {
-  const { point, inspecting } = useReading(data);
-  const start = data.trend[0].time, end = data.trend.at(-1)!.time;
-  const days = Math.round((end - start) / DAY_MS), width = x(end) - x(start);
+// Both axes label the same day at their own scale. Columns have half a day of padding at either end.
+function TrendDates({ hover, start, end, x, bottom, daily = false }: {
+  hover: HoverStore; start: number; end: number; x: PlotScales['x']; bottom: number; daily?: boolean;
+}) {
+  const selected = useSyncExternalStore(hover.subscribe, hover.get, hover.get);
+  const inspecting = selected !== null && selected >= start && selected <= end;
+  const days = Math.round((end - start) / DAY_MS), width = x(end + (daily ? DAY_MS / 2 : 0));
   const intervals = Math.min(days, 8, Math.max(1, Math.floor(width / 80)));
-  const center = days ? Math.max(26, Math.min(width - 26, x(point.time))) : x(start);
+  const center = inspecting && days ? Math.max(26, Math.min(width - 26, x(selected))) : x(start);
   return <g aria-hidden="true" pointerEvents="none" transform={`translate(0 ${bottom + 18})`}>
     {Array.from({ length: intervals + 1 }, (_, i) => {
       const time = start + Math.round(i * days / Math.max(1, intervals)) * DAY_MS;
-      const anchor = !days ? 'middle' : !i ? 'start' : i === intervals ? 'end' : 'middle';
+      const anchor = !days || (daily && x(start) > 22) ? 'middle' : !i ? 'start' : i === intervals ? 'end' : 'middle';
       if (inspecting && Math.abs(x(time) - center) < (anchor === 'middle' ? 50 : 68)) return null;
       return <text key={time} className="svg-plot-tick" x={x(time)} y={4} textAnchor={anchor}>{dayTick(time)}</text>;
     })}
     {inspecting ? <g transform={`translate(${center} 0)`}>
       <rect x={-26} y={-11} width={52} height={22} rx={5} fill="var(--surface-5)" />
-      <text y={4} textAnchor="middle" fill="var(--foreground)" fontSize={12}>{dayTick(point.time)}</text>
+      <text y={4} textAnchor="middle" fill="var(--foreground)" fontSize={12}>{dayTick(selected)}</text>
     </g> : null}
   </g>;
 }
 
-function trendAxis(axis: ReturnType<typeof niceAxis>) {
-  const label = trendTickFormat(axis.ticks);
+function trendAxis(axis: ReturnType<typeof fixedAxis>, signedTicks = false) {
+  const format = trendTickFormat(axis.ticks);
+  const label = (tick: number) => (signedTicks && tick > 0 ? '+' : '') + format(tick);
   const right = Math.max(56, ...axis.ticks.map(tick => 18 + label(tick).length * 7));
   return { ...axis, label, right };
 }
 
-const DailyBars = memo(function DailyBars(data: TrendData & { axis: ReturnType<typeof trendAxis>; right: number }) {
-  const { trend, bars, hover, axis, right } = data;
-  const start = trend[0].time, end = trend.at(-1)!.time;
-  const first = bars.find(bar => bar.bar !== null);
-  const overlay = ({ x, y }: PlotScales) => {
-    if (!first) return null;
-    const width = Math.max(1, Math.min(12, (x(start + DAY_MS) - x(start)) * 0.7)), zero = y(0);
-    const gap = first === bars[0] ? 0 : x(first.time) - width;
-    return <g aria-hidden="true" pointerEvents="none">
-      <line x1={Math.max(0, gap)} x2={x(end)} y1={zero} y2={zero} stroke="var(--surface-6)" />
-      {gap > 108 ? <text className="svg-plot-tick gap-note" x={gap / 2} y={y((axis.domain[0] + axis.domain[1]) / 2)} textAnchor="middle">{gap > 245 ? '早期缺少可比记录，未计算日变化' : '无可比日记录'}</text> : null}
-      <TrendDates data={data} x={x} bottom={y(axis.domain[0])} />
-      {bars.map(bar => {
-        if (!bar.bar) return null;
-        const height = Math.max(1, Math.abs(y(bar.bar) - zero));
-        return <rect key={bar.time} x={x(bar.time) - width / 2} width={width} y={bar.bar > 0 ? zero - height : zero} height={height} rx={Math.min(1.5, width / 4, height / 3)} fill={bar.bar > 0 ? 'var(--positive)' : 'var(--destructive)'} />;
-      })}
+const barColor = (value: number) => value === 0 ? 'var(--text-secondary)' : value > 0 ? 'var(--positive)' : 'var(--destructive)';
+
+function DailyColumns({ period, hover, axis, x, y, pattern }: PlotScales & {
+  period: BarWindow; hover: HoverStore; axis: ReturnType<typeof trendAxis>; pattern: string;
+}) {
+  const { first, last, rows, high, low, gaps } = period;
+  const time = useSyncExternalStore(hover.subscribe, hover.get, hover.get);
+  const active = time !== null && time >= first.time && time <= last.time;
+  const selected = active ? rows[nearestTimeIndex(rows, time)] : null;
+  const absent = active && selected?.time !== time;
+  const pitch = x(first.time + DAY_MS) - x(first.time);
+  const width = Math.min(28, pitch * (pitch > 30 ? .56 : .72));
+  const right = x(last.time + DAY_MS / 2), top = y(axis.domain[1]), bottom = y(axis.domain[0]), zero = y(0);
+
+  function annotation(day: number, value: number | null) {
+    const label = value === null ? absent ? '无快照' : '不可比' : formatGain(value, active || !Number.isInteger(value) ? 2 : 0);
+    const half = Math.max(30, label.length * 3.9 + 8);
+    if (half * 2 > right) return null; // The full value is also available in the caption.
+    const cx = Math.max(half, Math.min(right - half, x(day)));
+    const cy = value === null ? top + 16 : y(value) + (value < 0 ? 14 : -14);
+    return <g transform={`translate(${cx} ${cy})`}>
+      {active && <rect x={-half} width={half * 2} y={-11} height={22} rx={5} fill="var(--surface-3)" />}
+      <text textAnchor="middle" y={4} fontSize={12} fontWeight={600} fill={value === null ? 'var(--text-secondary)' : barColor(value)}>{label}</text>
     </g>;
-  };
+  }
+
+  return <g aria-hidden="true" pointerEvents="none">
+    {gaps.map(gap => <rect key={gap.from} x={x(gap.from - DAY_MS / 2)} width={x(gap.to) - x(gap.from)} y={top} height={bottom - top} fill={`url(#${pattern})`} />)}
+    <line x1={0} x2={right} y1={zero} y2={zero} stroke="var(--surface-6)" />
+    <g className="daily-columns">
+      {rows.map(({ time: day, bar }) => {
+        if (bar === null) return null;
+        const height = bar === 0 ? 2 : Math.max(1, Math.abs(y(bar) - zero));
+        return <rect key={day} x={x(day) - width / 2} width={width} y={bar === 0 ? zero - 1 : bar > 0 ? zero - height : zero}
+          height={height} rx={Math.min(3, width / 4, height / 3)} fill={barColor(bar)} opacity={active && time !== day ? .5 : 1} />;
+      })}
+    </g>
+    {absent && <line x1={x(time)} x2={x(time)} y1={top} y2={bottom} stroke="var(--text-tertiary)" strokeDasharray="3 3" />}
+    {active ? annotation(time, absent ? null : selected!.bar) : <>
+      {high.bar! > 0 && annotation(high.time, high.bar)}
+      {low.bar! < 0 && annotation(low.time, low.bar)}
+    </>}
+    <TrendDates hover={hover} start={first.time} end={last.time} x={x} bottom={bottom} daily />
+  </g>;
+}
+
+const DailyBars = memo(function DailyBars({ period, hover, axis, right }: {
+  period: BarWindow; hover: HoverStore; axis: ReturnType<typeof trendAxis>; right: number;
+}) {
+  const { first, last, rows, missing } = period;
+  const cursor = useMemo(() => plotCursor(hover, rows, true), [hover, rows]);
+  const pattern = useId().replace(/:/g, '');
   return <>
-    <DailyCaption {...data} />
-    {first ? <div className="chart daily-bars">
-      <SvgPlot rows={bars} hoverRows={trend} xDomain={[start, end]} yDomain={axis.domain} yTicks={axis.ticks} yTick={axis.label} xTick={null} layers={NO_LAYERS}
-        margin={{ top: 10, right, bottom: 32 }} height={120} hover={hover} overlay={overlay} label="每日变化柱形图，绿色表示增加，红色表示减少。仅比较相邻两天且估值完整的快照。"
+    <div className="chart daily-bars">
+      <SvgPlot rows={rows} xDomain={[first.time - DAY_MS / 2, last.time + DAY_MS / 2]} yDomain={axis.domain}
+        yTicks={axis.ticks} yTick={axis.label} xTick={null} layers={NO_LAYERS} margin={{ top: 10, right, bottom: 32 }} height={220}
+        hover={cursor} label={`每日变化柱形图，${dateRange(first, last)}。仅比较相邻两天且估值完整的快照，绿色表示增加，红色表示减少，斜纹表示无法计算。`}
+        defs={<pattern id={pattern} patternUnits="userSpaceOnUse" width={6} height={6}>
+          <path d="M-1 1L1 -1M0 6L6 0M5 7L7 5" stroke="var(--surface-6)" />
+        </pattern>}
+        overlay={scales => <DailyColumns {...scales} period={period} hover={hover} axis={axis} pattern={pattern} />}
         tooltip={noTip} />
-    </div> : <p className="help daily-bars-empty">没有相邻两天且估值完整的快照，暂无每日变化。</p>}
+    </div>
+    <div className="daily-legend">
+      <span>增加</span><span>减少</span>{missing > 0 && <span>{missing} 天无法计算</span>}
+      <span>已加回出金，未剔除入金</span>
+    </div>
   </>;
 });
 
@@ -173,11 +245,13 @@ function TrendPlots({ trend }: { trend: TrendPoint[] }) {
     return () => document.removeEventListener('pointerdown', outside, true);
   }, [hover]);
   const bars = useMemo(() => dailyProfitBars(trend), [trend]);
+  const period = useMemo(() => dailyBarWindow(bars), [bars]);
+  const cursor = useMemo(() => plotCursor(hover, trend), [hover, trend]);
   const barAxis = useMemo(() => {
-    const drawn = bars.flatMap(bar => bar.bar === null ? [] : [bar.bar]);
-    return trendAxis(niceAxis(Math.min(0, ...drawn), Math.max(0, ...drawn), 3));
-  }, [bars]);
-  const hasBars = bars.some(bar => bar.bar !== null);
+    const min = Math.min(0, period?.low.bar ?? 0), max = Math.max(0, period?.high.bar ?? 0);
+    const pad = (max - min) * .16;
+    return trendAxis(fixedAxis(min - pad, max + pad, 7), true);
+  }, [period]);
   const plotted = useMemo(() => trendPlotPoints(trend), [trend]);
   const axis = useMemo(() => {
     // Include unsampled points so the inspection markers always fit the vertical scale.
@@ -198,15 +272,31 @@ function TrendPlots({ trend }: { trend: TrendPoint[] }) {
     <stop offset="100%" stopColor="var(--trend-total)" stopOpacity={0} />
   </linearGradient>;
   return <div className="trend-plots" ref={plots}
-    onPointerDown={event => { if (event.button === 0 && (event.target as Element).closest('.svg-plot-surface')) hover.toggle(trend); else hover.dismiss(); }}
-    onKeyDownCapture={hover.release}
+    onPointerDown={event => { if (event.button === 0 && (event.target as Element).closest('.svg-plot-surface')) hover.toggle(); else hover.dismiss(); }}
+    onKeyDownCapture={event => {
+      hover.release();
+      const time = hover.get();
+      if (time === null || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight')) return;
+      // A click on a hatched day without a snapshot has no native SvgPlot row to step from.
+      const index = nearestTimeIndex(trend, time);
+      if (trend[index].time === time) return;
+      const next = trend[index].time > time ? index : index + 1;
+      event.preventDefault();
+      event.stopPropagation();
+      hover.set(trend[event.key === 'ArrowLeft' ? next - 1 : next].time);
+    }}
     onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) hover.dismiss(); }}>
     <TrendReadout trend={trend} bars={bars} hover={hover} />
     <div className="chart">
       <SvgPlot rows={plotted} hoverRows={trend} xDomain={[first.time, last.time]} yDomain={axis.domain} yTicks={axis.ticks} yTick={axis.label} xTick={null} layers={layers} defs={fillDef}
-        margin={{ top: 14, right, bottom: hasBars ? 8 : 32 }} height={300} hover={hover} label="资产变化折线图，实线为表内总额，虚线为实际持有。点击固定或取消选中，左右方向键切换快照。"
+        margin={{ top: 14, right, bottom: 32 }} height={300} hover={cursor} label="资产变化折线图，实线为表内总额，虚线为实际持有。点击固定或取消选中，左右方向键切换快照。"
         overlay={({ x, y }) => <>
-          {!hasBars && <TrendDates data={{ trend, bars, hover }} x={x} bottom={y(axis.domain[0])} />}
+          <TrendDates hover={hover} start={first.time} end={last.time} x={x} bottom={y(axis.domain[0])} />
+          {period && (period.first.time > first.time + DAY_MS || period.last.time < last.time) &&
+            <g aria-hidden="true" pointerEvents="none" transform={`translate(0 ${y(axis.domain[0])})`}>
+              <line x1={0} x2={x(last.time)} stroke="var(--border)" strokeWidth={2} />
+              <line x1={x(period.first.time)} x2={x(period.last.time)} stroke="var(--trend-total)" strokeWidth={3} strokeLinecap="round" />
+            </g>}
           {plotted.at(-1) === last ? <g pointerEvents="none">
             <circle cx={x(last.time)} cy={y(last.adjusted)} r={9} fill="var(--trend-total)" fillOpacity={0.16} />
             <circle cx={x(last.time)} cy={y(last.held)} r={4} fill="var(--card)" stroke="var(--trend-held)" strokeWidth={1.8} />
@@ -215,7 +305,11 @@ function TrendPlots({ trend }: { trend: TrendPoint[] }) {
         </>}
         tooltip={noTip} />
     </div>
-    {trend.length >= 2 ? <DailyBars trend={trend} bars={bars} hover={hover} axis={barAxis} right={right} /> : null}
+    {trend.length >= 2 && <>
+      <DailyCaption trend={trend} bars={bars} hover={hover} period={period} />
+      {period ? <DailyBars period={period} hover={hover} axis={barAxis} right={right} />
+        : <p className="help daily-bars-empty">没有相邻两天且估值完整的快照，暂无每日变化。</p>}
+    </>}
   </div>;
 }
 

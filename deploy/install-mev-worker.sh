@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 以太坊主网 MEV Worker 独立节点机一键部署与增量升级脚本（docs/mev.md 第 3 节）。
 #
-#   curl -fsSLO https://github.com/hxx344/trading-platform/releases/latest/download/install-mev-worker.sh
+#   首次安装请用 README 中带摘要校验的一键命令。
 #   sudo bash install-mev-worker.sh --owner 0x... --ipc-path /var/lib/reth/reth.ipc --listen 100.64.0.9:4735
 #
 # 重复执行为增量幂等升级：先核对 SHA256SUMS、.mev-worker-sha256、Node.js、配置、密钥与单元摘要，
@@ -45,7 +45,7 @@ usage() {
   --key-stdin             从标准输入读取两行：第 1 行热钱包私钥（空行沿用），第 2 行控制令牌（空行沿用或首次自动生成）
   --control-token-stdin   仅从标准输入读取一行新的控制令牌（不改热钱包私钥）
   --version vX.Y.Z        安装指定版本（也用于回退）；默认最新正式版
-  --package DIR           从本地发布目录安装（含 trading-platform.tar.gz 与 SHA256SUMS）
+  --package DIR           从本地发布目录安装（含 trading-platform.tar.gz、SHA256SUMS 与 SHA256SUMS.sig）
   --uninstall             停止并移除服务与程序目录，保留 /etc/mev-worker 与 /var/lib/mev-worker
   -h, --help              显示本说明
 USAGE
@@ -251,17 +251,59 @@ updated=()
 skipped=()
 
 # ---- 1. 校验清单与程序包（增量跳过已解压的同版本包） ----------------------------
+# 安装器可独立分发，三个脚本内置同一把 P-256 公钥。先验证原始字节，再解析版本与摘要。
+RELEASE_PUBLIC_KEY='MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVkaGwObWWyj9ZEacgtbVw5P/bsgi4lz4zTBMuPI8nNN3h9nQ8IWdHwS0thFPiixHvrGjHh0Tc0Pi0oD1c34g2g=='
+declare -A release_hashes=()
+verify_release_manifest() { # 私有临时目录，是否显式在线回退到签名前的固定版本
+  local dir=$1 legacy=$2 LC_ALL=C line name
+  local header='^# hxx344/trading-platform (v[0-9]+\.[0-9]+\.[0-9]+) [0-9a-f]{40}$'
+  local row='^([0-9a-f]{64}) [ *]([A-Za-z0-9][A-Za-z0-9._-]*)$'
+  if ((legacy)); then
+    [[ $(sha256sum <"$dir/SHA256SUMS") == '9c9fe20f8ee0dd880ec34bbef7e445ba651d8869e1adedafcbe2c76d3fa57a3c  -' ]] ||
+      fail 'v0.296.0 的校验清单与固定摘要不一致。'
+    release_version=v0.296.0
+  else
+    command -v openssl >/dev/null || fail '缺少 openssl，无法验证发布签名。'
+    printf '%s\n' '-----BEGIN PUBLIC KEY-----' "$RELEASE_PUBLIC_KEY" '-----END PUBLIC KEY-----' >"$dir/release.pem"
+    # P-256 的 DER 签名不超过 72 字节，拒绝验证器可能忽略的尾部数据。
+    [[ $(stat -c %s -- "$dir/SHA256SUMS.sig") -le 72 ]] || fail '发布签名长度异常。'
+    openssl dgst -sha256 -verify "$dir/release.pem" -signature "$dir/SHA256SUMS.sig" "$dir/SHA256SUMS" >/dev/null ||
+      fail 'SHA256SUMS 发布签名校验失败。'
+  fi
+  # Bash 的 read 会跳过 NUL，拒绝可被不同读取器解析成不同内容的清单。
+  if IFS= read -r -d '' _ <"$dir/SHA256SUMS"; then fail '发布清单含非法字符。'; fi
+  {
+    if ((!legacy)); then
+      IFS= read -r line || fail '发布清单缺少版本。'
+      [[ $line =~ $header ]] || fail '发布清单的仓库、版本或提交格式不正确。'
+      release_version=${BASH_REMATCH[1]}
+      [[ -z $version || $version == "$release_version" ]] || fail "清单版本 $release_version 与指定的 $version 不一致。"
+    fi
+    while IFS= read -r line || [[ -n $line ]]; do
+      [[ $line =~ $row ]] || fail '发布清单的摘要格式不正确。'
+      name=${BASH_REMATCH[2]}
+      [[ -z ${release_hashes[$name]:-} ]] || fail "发布清单的文件名重复：$name"
+      release_hashes[$name]=${BASH_REMATCH[1]}
+    done
+  } <"$dir/SHA256SUMS"
+}
+
+legacy_pin=0
 if [[ -n "$package_dir" ]]; then
   [[ -f "$package_dir/SHA256SUMS" && -f "$package_dir/trading-platform.tar.gz" ]] || fail "$package_dir 缺少 SHA256SUMS 或 trading-platform.tar.gz"
-  cp -- "$package_dir/SHA256SUMS" "$work_dir/SHA256SUMS"
+  [[ -f "$package_dir/SHA256SUMS.sig" ]] || fail "$package_dir 缺少签名 SHA256SUMS.sig"
+  cp -- "$package_dir/SHA256SUMS" "$package_dir/SHA256SUMS.sig" "$work_dir/"
   source_label="本地目录 $package_dir"
 else
   if [[ -n "$version" ]]; then base="$RELEASE_BASE/download/$version"; source_label="版本 $version"
   else base="$RELEASE_BASE/latest/download"; source_label='最新正式版'; fi
-  fetch "$base/SHA256SUMS" "$work_dir/SHA256SUMS"
+  fetch "$base/SHA256SUMS" "$work_dir/SHA256SUMS" || fail '下载 SHA256SUMS 失败。'
+  if [[ $version == v0.296.0 ]]; then legacy_pin=1
+  else fetch "$base/SHA256SUMS.sig" "$work_dir/SHA256SUMS.sig" || fail '下载发布签名 SHA256SUMS.sig 失败。'; fi
 fi
-expected=$(awk '$2 == "trading-platform.tar.gz" { print $1 }' "$work_dir/SHA256SUMS")
-[[ "$expected" =~ ^[a-f0-9]{64}$ ]] || fail '校验清单里没有 trading-platform.tar.gz 的 SHA-256。'
+verify_release_manifest "$work_dir" "$legacy_pin"
+expected=${release_hashes[trading-platform.tar.gz]:-}
+[[ -n "$expected" ]] || fail '校验清单里没有 trading-platform.tar.gz 的 SHA-256。'
 
 release_dir="$APP_DIR/releases/${expected:0:16}"
 if [[ -d "$release_dir" && "$(cat "$release_dir/.package-sha256" 2>/dev/null || true)" != "$expected" ]]; then
@@ -285,6 +327,9 @@ else
   mv -- "$extract_dir/trading-platform" "$release_dir"
   updated+=("程序包（$source_label）")
 fi
+[[ -f "$release_dir/VERSION" ]] || fail '程序包版本缺失。'
+read -r packaged_version _ <"$release_dir/VERSION" || fail '无法读取程序包版本。'
+[[ "$packaged_version" == "$release_version" ]] || fail "程序包版本 $packaged_version 与清单版本 $release_version 不一致"
 
 # ---- 2. Node.js 24.15+（优先复用本机或已缓存运行时） ----------------------------
 node_supported() {

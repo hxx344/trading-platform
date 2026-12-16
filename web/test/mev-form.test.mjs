@@ -242,6 +242,9 @@ test('部署指南命令生成器：IPC 与外部 RPC 模式、私网/公网协�
   assert.ok(rpcCmd.includes(`--worker-id ${shellArg(rpcParams.workerId)}`));
   assert.ok(!rpcCmd.includes('\nrm -rf /'), '严禁通过换行符注入额外 Shell 命令');
   const ops = opsCommands(rpcParams);
+  for (const command of [ops.upgrade, ipcCmd, rpcCmd, mainLinkCommand(prefilled)]) {
+    assert.match(command, /bootstrap\.sh\) && .*sha256sum.*[a-f0-9]{64}  -' \] && bash -c "\$b" -- install(?:-mev-worker)?\.sh/);
+  }
   assert.match(ops.rotateToken, /--control-token-stdin/);
   assert.match(ops.forkCheck, /mev-fork-check\.ts --rpc https:\/\/eth-mainnet\.example\.com\/v2\/key/);
   assert.match(ops.unbindAndUninstall, /--unset-mev/);

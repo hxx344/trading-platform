@@ -1,6 +1,6 @@
 // The root side of the page's online update (docs/update.md), started by trading-platform-update.path when the service
 // leaves update-request.json in the update hand-off directory. It takes the request (a version only), checks it is a
-// vX.Y.Z newer than the installed release, downloads that release's SHA256SUMS and install.sh, checks install.sh against
+// vX.Y.Z newer than the installed release, verifies the signed SHA256SUMS for that version, checks install.sh against
 // the sums and runs `bash install.sh --version <version>`: the same download, config check, restart, health check and
 // rollback as the one-line install. Its progress and the installer's last lines go to update-result.json for the page.
 //
@@ -10,7 +10,7 @@
 //
 // --recover (the unit's ExecStopPost) marks a result the helper left running as interrupted.
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, createPublicKey, verify } from 'node:crypto';
 import { fchownSync, lstatSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
@@ -30,10 +30,11 @@ const LINE_CHARS = 300;
 const WRITE_EVERY_MS = 2_000;
 const HEARTBEAT_MS = 20_000;
 export const RELEASE_BASE = `https://github.com/${RELEASE_REPO}/releases`;
+export const RELEASE_PUBLIC_KEY = 'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVkaGwObWWyj9ZEacgtbVw5P/bsgi4lz4zTBMuPI8nNN3h9nQ8IWdHwS0thFPiixHvrGjHh0Tc0Pi0oD1c34g2g==';
 
 export interface Owner { uid: number; gid: number }
 
-type InstallerPaths = Record<'TP_APP_DIR' | 'TP_CONF_DIR' | 'TP_DATA_DIR' | 'TP_IMPORT_DIR' | 'TP_UPDATE_DIR' | 'TP_DEX_CONF_DIR', string>;
+type InstallerEnv = Record<'TP_APP_DIR' | 'TP_CONF_DIR' | 'TP_DATA_DIR' | 'TP_IMPORT_DIR' | 'TP_UPDATE_DIR' | 'TP_DEX_CONF_DIR' | 'TP_VERIFIED_SUMS_SHA256', string>;
 
 export interface UpdateHelperOptions {
   /** The root-owned update hand-off directory, writable by the requesting account's private group. */
@@ -52,10 +53,12 @@ export interface UpdateHelperOptions {
   readOwner?: (path: string) => Owner;
   currentUid?: number;
   releaseBase?: string;
+  /** In-process test fixtures only. The root CLI always uses the embedded P-256 SPKI key. */
+  releasePublicKey?: string;
   /** Fetches `url` to `target`; throws with the reason. curl by default. */
   download?: (url: string, target: string) => void;
   /** Runs the checked install.sh with the upgrade precondition, handing over each line it prints. */
-  runInstaller?: (script: string, args: string[], onLine: (line: string) => void, paths: InstallerPaths) => Promise<number>;
+  runInstaller?: (script: string, args: string[], onLine: (line: string) => void, env: InstallerEnv) => Promise<number>;
   now?: () => number;
   log?: (line: string) => void;
 }
@@ -91,13 +94,35 @@ export function takeUpdateRequest(dir: string, owner: { uid: number }): UpdateRe
   catch (error) { return { invalid: error instanceof SyntaxError ? '请求不是有效 JSON' : message(error) }; }
 }
 
-/** The SHA-256 SHA256SUMS gives for `name`; null when it lists none. */
+/** Reject ambiguous entries even if they occur after the file we need. */
 export function checksumOf(sums: string, name: string): string | null {
-  for (const line of sums.split('\n')) {
-    const match = /^([0-9a-f]{64}) [ *](.+)$/.exec(line.trim());
-    if (match && match[2] === name) return match[1]!;
+  const lines = sums.split('\n');
+  if (lines[0].startsWith('# ')) lines.shift();
+  if (lines.at(-1) === '') lines.pop();
+  const hashes = new Map<string, string>();
+  for (const line of lines) {
+    const match = /^([0-9a-f]{64}) [ *]([A-Za-z0-9][A-Za-z0-9._-]*)$/.exec(line);
+    if (!match || hashes.has(match[2])) throw new Error('SHA256SUMS 条目格式无效或文件名重复');
+    hashes.set(match[2], match[1]);
   }
-  return null;
+  return hashes.get(name) ?? null;
+}
+
+function verifyRelease(sums: Buffer, signature: Buffer, version: string, publicKey: string): string {
+  const key = createPublicKey({ key: Buffer.from(publicKey, 'base64'), type: 'spki', format: 'der' });
+  if (key.asymmetricKeyType !== 'ec' || key.asymmetricKeyDetails?.namedCurve !== 'prime256v1'
+      || !verify('sha256', sums, { key, dsaEncoding: 'der' }, signature)) {
+    throw new Error(`${version} 的 SHA256SUMS 签名校验失败`);
+  }
+  const text = sums.toString('utf8');
+  const header = text.split('\n', 1)[0];
+  const prefix = `# ${RELEASE_REPO} ${version} `;
+  if (!header.startsWith(prefix) || !/^[0-9a-f]{40}$/.test(header.slice(prefix.length))) {
+    throw new Error(`SHA256SUMS 的仓库、版本或提交与目标 ${version} 不符`);
+  }
+  const expected = checksumOf(text, 'install.sh');
+  if (!expected || !checksumOf(text, 'trading-platform.tar.gz')) throw new Error(`${version} 的 SHA256SUMS 缺少 install.sh 或 trading-platform.tar.gz`);
+  return expected;
 }
 
 function curl(url: string, target: string): void {
@@ -107,9 +132,9 @@ function curl(url: string, target: string): void {
   if (run.status !== 0) throw new Error(`下载失败：${url}（${(run.stderr || `curl 退出代码 ${run.status}`).trim().slice(0, 200)}）`);
 }
 
-function bash(script: string, args: string[], onLine: (line: string) => void, paths: InstallerPaths): Promise<number> {
+function bash(script: string, args: string[], onLine: (line: string) => void, env: InstallerEnv): Promise<number> {
   return new Promise((resolve, reject) => {
-    const child = spawn('bash', [script, ...args], { cwd: '/', env: { ...process.env, ...paths }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn('bash', [script, ...args], { cwd: '/', env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
     for (const stream of [child.stdout, child.stderr]) createInterface({ input: stream, crlfDelay: Infinity }).on('line', onLine);
     child.on('error', reject);
     child.on('close', code => { resolve(code ?? 1); });
@@ -183,7 +208,7 @@ export async function runUpdateHelper(options: UpdateHelperOptions): Promise<boo
     answer({ phase: 'failed', from, installed: from, message: '更新单元缺少有效安装目录，请沿用原安装路径重新执行一键部署命令' });
     return true;
   }
-  const paths: InstallerPaths = {
+  const paths = {
     TP_APP_DIR: appDir, TP_CONF_DIR: confDir, TP_DATA_DIR: dataDir,
     TP_IMPORT_DIR: importDir, TP_UPDATE_DIR: dir, TP_DEX_CONF_DIR: dexConfDir,
   };
@@ -196,11 +221,17 @@ export async function runUpdateHelper(options: UpdateHelperOptions): Promise<boo
   const work = mkdtempSync(join(tmpdir(), 'tp-update-'));
   try {
     const script = join(work, 'install.sh');
+    let sumsDigest: string;
     try {
-      download(`${releaseBase}/download/${request.version}/SHA256SUMS`, join(work, 'SHA256SUMS'));
-      download(`${releaseBase}/download/${request.version}/install.sh`, script);
-      const expected = checksumOf(readFileSync(join(work, 'SHA256SUMS'), 'utf8'), 'install.sh');
-      if (!expected) throw new Error(`${request.version} 的 SHA256SUMS 里没有 install.sh`);
+      const base = `${releaseBase}/download/${request.version}`;
+      const manifest = join(work, 'SHA256SUMS');
+      download(`${base}/SHA256SUMS`, manifest);
+      download(`${base}/SHA256SUMS.sig`, `${manifest}.sig`);
+      const sums = readFileSync(manifest);
+      const expected = verifyRelease(sums, readFileSync(`${manifest}.sig`), request.version, options.releasePublicKey ?? RELEASE_PUBLIC_KEY);
+      // Bind the installer's second download to the exact bytes that authorized this script.
+      sumsDigest = createHash('sha256').update(sums).digest('hex');
+      download(`${base}/install.sh`, script);
       const bytes = readFileSync(script);
       if (createHash('sha256').update(bytes).digest('hex') !== expected) throw new Error(`${request.version} 的 install.sh 与 SHA256SUMS 不一致`);
       if (!/^# TP_PAGE_UPGRADE_GUARD=1$/m.test(bytes.toString('utf8'))) throw new Error(`${request.version} 的安装器不支持持锁核对起始版本。要安装该版本，请在服务器上显式指定 --version`);
@@ -233,7 +264,7 @@ export async function runUpdateHelper(options: UpdateHelperOptions): Promise<boo
         if (output.length > OUTPUT_LINES) output.splice(0, output.length - OUTPUT_LINES);
         status = line; dirty = true;
         log(`install.sh: ${line}`);
-      }, paths);
+      }, { ...paths, TP_VERIFIED_SUMS_SHA256: sumsDigest });
     } catch (error) { code = -1; output.push(`无法运行 install.sh：${message(error)}`); }
     finally { clearInterval(timer); }
     const installed = installedVersion(appDir);

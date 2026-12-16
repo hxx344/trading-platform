@@ -31,10 +31,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/setup
       - id: tsc-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/tsc
           key: tsc-buildinfo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'tsconfig.json', 'web/tsconfig.json') }}-${{ github.sha }}
@@ -49,7 +49,7 @@ jobs:
           node_modules/.bin/tsc -p web/tsconfig.json --incremental --tsBuildInfoFile "$RUNNER_TEMP/tsc/web.tsbuildinfo" || { wait "$server" || true; exit 1; }
           wait "$server"
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main' && success() && steps.tsc-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/tsc
           key: tsc-buildinfo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'tsconfig.json', 'web/tsconfig.json') }}-${{ github.sha }}
@@ -72,7 +72,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - run: shellcheck deploy/*.sh
@@ -87,7 +87,7 @@ jobs:
       matrix:
         part: ${{ fromJSON(inputs.install_full && '["all"]' || '["1+4","2+7","3+5","6","8"]') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
@@ -128,8 +128,8 @@ jobs:
       signal_nodes: ${{ steps.runtime.outputs.nodes }}
       snapshot_artifact: ${{ steps.durations-snapshot.outputs.artifact }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache/restore@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/ci-cache/test-durations-live.json
           key: ci-test-durations-v1-${{ github.sha }}
@@ -145,7 +145,7 @@ jobs:
             cp scripts/test-durations.json "$RUNNER_TEMP/ci-cache/test-durations-snapshot.json"
           fi
           echo "artifact=ci-test-durations-snapshot-attempt-${GITHUB_RUN_ATTEMPT}" >>"$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ steps.durations-snapshot.outputs.artifact }}
           path: ${{ runner.temp }}/ci-cache/test-durations-snapshot.json
@@ -166,7 +166,7 @@ jobs:
           fi
           echo "base=$BASE" >>"$GITHUB_OUTPUT"
           if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]] && { git cat-file -e "$BASE^{commit}" || git fetch --no-tags --depth=1 origin "$BASE"; } &&
-              git diff --quiet "$BASE" HEAD -- .github/workflows/ci.yml .github/actions/setup scripts/ci-systemd.mjs 'deploy/trading-platform*' deploy/install.sh deploy/package.sh deploy/component-digests.mjs deploy/ci-release-checksums.txt deploy/test-platform-systemd.sh deploy/test-dex-handoff.sh scripts/build-lighter-signer.sh src/core/lighter-signer \
+              git diff --quiet "$BASE" HEAD -- .github/workflows/ci.yml .github/actions/setup scripts/ci-systemd.mjs 'deploy/trading-platform*' deploy/install.sh deploy/package.sh deploy/component-digests.mjs deploy/ci-release-checksums.txt deploy/ci-sign-fixture.sh deploy/test-platform-systemd.sh deploy/test-dex-handoff.sh scripts/build-lighter-signer.sh src/core/lighter-signer \
                 src/control src/market src/funding-ranking src/dex src/monitor/perpetual-feed.ts src/monitor/market-readers.ts src/vendor/perpetual-exchanges.mjs src/vendor/perpetual-stream.mjs 'src/vendor/perpetual-*-reader.mjs' 'src/service/remote-*.ts' \
                 'src/http*.ts' src/runtime.ts src/component-build.ts src/web-assets.ts src/data-dir.ts src/login-password.ts src/live/setup.ts \
                 src/service/main.ts 'src/service/*config*.ts' 'src/service/update*.ts' 'src/service/crowdsec*.ts' src/service/handoff-file.ts src/service/take-handoff.ts 'src/service/import-*.ts' src/service/workbench-source.ts; then
@@ -202,10 +202,10 @@ jobs:
       matrix:
         node: ${{ fromJSON(needs.platform-plan.outputs.signal_nodes) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ matrix.node }}
       - name: Forced GC guards
@@ -214,7 +214,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: node --expose-gc scripts/check-signal-runtime.mjs signal-runtime.json
       - name: Upload runtime report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: ${{ !cancelled() }}
         with:
           name: signal-runtime-${{ matrix.node }}-${{ github.sha }}-attempt-${{ github.run_attempt }}
@@ -232,12 +232,12 @@ jobs:
       matrix:
         scenario: ${{ fromJSON(needs.platform-plan.outputs.scenarios) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
       - if: contains(fromJSON('["migration","topology","reconcile","downgrade","dex-handoff"]'), matrix.scenario)
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/ci-releases
           key: ci-systemd-releases-${{ matrix.scenario }}-v2-${{ hashFiles('deploy/ci-release-checksums.txt') }}
@@ -265,11 +265,11 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4, 5, 6]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ${{ needs.platform-plan.outputs.snapshot_artifact }}
           path: ${{ runner.temp }}/ci-cache
@@ -282,7 +282,7 @@ jobs:
           NODE_COMPILE_CACHE: ${{ runner.temp }}/node-compile-cache
           TEST_DURATIONS_FILE: ${{ runner.temp }}/ci-cache/test-durations-snapshot.json
           TEST_TIMINGS_OUT: ${{ runner.temp }}/timings-test-${{ matrix.shard }}.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && success()
         with:
           name: ci-timings-test-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
@@ -312,11 +312,11 @@ jobs:
             timeout 45s "$chrome" --version || rc=$?
             echo "$rc" >"$RUNNER_TEMP/chrome-version.status"
           ) </dev/null >"$RUNNER_TEMP/chrome-version.log" 2>&1 &
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ${{ needs.platform-plan.outputs.snapshot_artifact }}
           path: ${{ runner.temp }}/ci-cache
@@ -341,14 +341,14 @@ jobs:
           npm run test:web-browser || rc=$?
           if [[ -f "$RUNNER_TEMP/web-loading-baseline.json" ]]; then echo 'has_baseline=true' >>"$GITHUB_OUTPUT"; fi
           exit "$rc"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always() && steps.browser.outputs.has_baseline == 'true' && !cancelled()
         with:
           name: web-loading-baseline
           path: ${{ runner.temp }}/web-loading-baseline.json
           overwrite: true
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && success()
         with:
           name: ci-timings-browser-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
@@ -366,12 +366,12 @@ jobs:
       matrix:
         scenario: [fresh, upgrade]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: 取工作台旧巡检接收端夹具
         if: matrix.scenario == 'upgrade'
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: hxx344/project-aggregation
           ref: 7745181e4a8faf6e9e40e4cbc4e88a43392ae15f
@@ -396,7 +396,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
@@ -404,7 +404,7 @@ jobs:
       - run: node scripts/test.ts --measure
       # Uploaded even when a file failed: that file keeps its old duration, and the job still fails.
       - if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: test-durations
           path: scripts/test-durations.json

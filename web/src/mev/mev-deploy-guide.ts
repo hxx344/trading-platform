@@ -24,7 +24,7 @@ export interface NodeHardwareCard {
   detail: string;
 }
 
-export const INSTALL_WORKER_URL = 'https://github.com/hxx344/trading-platform/releases/latest/download/install-mev-worker.sh';
+const VERIFIED_BOOTSTRAP = "b=$(curl -qfsSL --proto '=https' --max-time 60 https://github.com/hxx344/trading-platform/releases/download/v0.297.0/bootstrap.sh) && [ \"$(printf '%s\\n' \"$b\" | sha256sum)\" = 'a96dbb83d01a86021a7cf42874cb3cca8c9eb9da174d8c94735e44aaf6c22ede  -' ] && bash -c \"$b\" --";
 export const DEFAULT_OWNER_PLACEHOLDER = '0x<冷钱包利润收款地址>';
 export const DEFAULT_PUBLIC_RPC_PLACEHOLDER = 'https://<以太坊主网专用RPC地址>';
 
@@ -194,8 +194,7 @@ export function workerInstallCommand(params: DeployGuideParams): string {
   }
   const joined = flags.map(flag => `  ${flag}`).join(' \\\n');
   return [
-    `curl -fsSLO ${INSTALL_WORKER_URL}`,
-    'sudo bash install-mev-worker.sh \\',
+    `${VERIFIED_BOOTSTRAP} install-mev-worker.sh \\`,
     joined,
   ].join('\n');
 }
@@ -206,8 +205,7 @@ export function mainLinkCommand(params: DeployGuideParams): string {
   const args = [`--mev-worker-url ${shellArg(url)}`];
   if (workerId) args.push(`--mev-worker-id ${shellArg(workerId)}`);
   return [
-    'curl -fsSLO https://github.com/hxx344/trading-platform/releases/latest/download/install.sh',
-    `sudo bash install.sh --set-mev-remote ${args.join(' ')}`,
+    `${VERIFIED_BOOTSTRAP} install.sh --set-mev-remote ${args.join(' ')}`,
   ].join('\n');
 }
 
@@ -229,8 +227,7 @@ export function opsCommands(params: DeployGuideParams): OpsCommandSet {
   return {
     upgrade: [
       '# 节点机增量升级（代码/配置未变化时自动跳过不重启，失败自动原子回滚）',
-      `curl -fsSLO ${INSTALL_WORKER_URL}`,
-      'sudo bash install-mev-worker.sh',
+      `${VERIFIED_BOOTSTRAP} install-mev-worker.sh`,
     ].join('\n'),
     rotateToken: [
       '# 1) 在节点机生成新令牌并仅轮换令牌（保留热钱包私钥不动）',

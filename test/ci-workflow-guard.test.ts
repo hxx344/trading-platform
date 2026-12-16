@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { createHash, createPublicKey } from 'node:crypto';
 import { copyFileSync, mkdirSync, mkdtempDisposableSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -24,7 +25,36 @@ import {
 } from '../scripts/ci-perf-audit.mjs';
 
 const rootDir = fileURLToPath(new URL('..', import.meta.url));
-const rootFile = (rel: string) => readFileSync(fileURLToPath(new URL(`../${rel}`, import.meta.url)), 'utf8');
+const rootFile = (rel: string) => readFileSync(fileURLToPath(new URL(`../${rel}`, import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
+
+test('发布权限隔离，所有安装入口与签名作业共用同一公钥，首次安装指令固定引导器摘要', () => {
+  const release = rootFile('.github/workflows/release.yml');
+  for (const file of ['.github/workflows/ci.yml', '.github/workflows/release.yml', '.github/workflows/ci-perf-guard.yml', '.github/actions/setup/action.yml']) {
+    for (const [, action] of rootFile(file).matchAll(/^[ -]*uses:\s*(\S+)/gm)) {
+      if (!action.startsWith('./')) assert.match(action, /@[a-f0-9]{40}$/, file);
+    }
+  }
+  const [before, rest] = release.split('\n  sign:\n');
+  const [sign, publish] = rest.split('\n  publish:\n');
+  assert.doesNotMatch(before + sign, /contents: write/);
+  assert.doesNotMatch(before + publish, /secrets\.RELEASE_SIGNING_KEY/);
+  assert.doesNotMatch(sign + publish, /actions\/checkout|pnpm |npm run/);
+  assert.match(sign, /environment: release-signing/);
+  assert.match(sign, /secrets\.RELEASE_SIGNING_KEY/);
+  assert.match(publish, /contents: write/);
+  assert.match(publish, /openssl dgst [^\n]+-verify [^\n]+SHA256SUMS\.sig SHA256SUMS[\s\S]+sha256sum --strict -c SHA256SUMS[\s\S]+gh release create [^\n]+dist\/SHA256SUMS\.sig/);
+  const key = /RELEASE_PUBLIC_KEY: '([^']+)'/.exec(release)![1];
+  assert.equal(createPublicKey({ key: Buffer.from(key, 'base64'), type: 'spki', format: 'der' }).asymmetricKeyDetails?.namedCurve, 'prime256v1');
+  for (const file of ['deploy/bootstrap.sh', 'deploy/install.sh', 'deploy/install-watch.sh', 'deploy/install-mev-worker.sh', 'src/service/update-helper.ts']) {
+    assert.equal(/RELEASE_PUBLIC_KEY\s*=\s*'([^']+)'/.exec(rootFile(file))?.[1], key, file);
+  }
+  const hash = createHash('sha256').update(rootFile('deploy/bootstrap.sh')).digest('hex');
+  for (const file of ['README.md', 'docs/watch.md', 'docs/mev.md', 'web/src/mev/mev-deploy-guide.ts']) {
+    const commands = rootFile(file).split('\n').filter(line => line.includes('/bootstrap.sh)'));
+    assert.ok(commands.length && commands.every(line => line.includes(`'${hash}  -'`)), file);
+    assert.doesNotMatch(rootFile(file), /releases\/latest\/download\/install[^/\s]*\.sh/);
+  }
+});
 
 test('CI 工作流静态防退化守卫：无注入、无默认重型触发、不可变分片快照、无工作区污染、常规峰值不超 20 槽', () => {
   const ci = rootFile('.github/workflows/ci.yml');
@@ -93,8 +123,9 @@ test('CI 工作流静态防退化守卫：无注入、无默认重型触发、�
   assert.equal(watchSlots, 2);
   const release = rootFile('.github/workflows/release.yml').split('\njobs:')[1];
   const releaseJobs = [...release.matchAll(/^  ([\w-]+):\s*$/gm)].map(m => m[1]);
-  assert.deepEqual(releaseJobs, ['ci', 'build', 'publish']);
-  assert.match(release, /publish:\s+needs: \[ci, build\]/);
+  assert.deepEqual(releaseJobs, ['ci', 'build', 'sign', 'publish']);
+  assert.match(release, /sign:\s+needs: \[ci, build\]/);
+  assert.match(release, /publish:\s+needs: \[ci, build, sign\]/);
   const wave1 = 1 /* check */ + 1 /* lint */ + 1 /* platform-plan */ + watchSlots + groups.length + 2 /* release */;
   const wave2 = (wave1 - 1 /* platform-plan finished */) + testShards + browserShards;
   assert.ok(wave1 <= 20 && wave2 <= 20, `常规 push 峰值并发超 20 槽：wave1=${wave1}, wave2=${wave2}`);

@@ -118,8 +118,7 @@ lighthouse bn --network mainnet \
 3. **节点机一键安装并启动 `trading-platform-mev-worker`**：
 
 ```bash
-curl -fsSLO https://github.com/hxx344/trading-platform/releases/latest/download/install-mev-worker.sh
-sudo bash install-mev-worker.sh \
+b=$(curl -qfsSL --proto '=https' --max-time 60 https://github.com/hxx344/trading-platform/releases/download/v0.297.0/bootstrap.sh) && [ "$(printf '%s\n' "$b" | sha256sum)" = 'a96dbb83d01a86021a7cf42874cb3cca8c9eb9da174d8c94735e44aaf6c22ede  -' ] && bash -c "$b" -- install-mev-worker.sh \
   --listen 100.x.y.z:4735 \
   --owner 0x<冷钱包收款地址> \
   --worker-id eth-node-01 \
@@ -135,8 +134,7 @@ sudo bash install-mev-worker.sh \
 4. **主平台绑定远端节点（主平台零私钥）**：
 
 ```bash
-curl -fsSLO https://github.com/hxx344/trading-platform/releases/latest/download/install.sh
-sudo bash install.sh --set-mev-remote \
+b=$(curl -qfsSL --proto '=https' --max-time 60 https://github.com/hxx344/trading-platform/releases/download/v0.297.0/bootstrap.sh) && [ "$(printf '%s\n' "$b" | sha256sum)" = 'a96dbb83d01a86021a7cf42874cb3cca8c9eb9da174d8c94735e44aaf6c22ede  -' ] && bash -c "$b" -- install.sh --set-mev-remote \
   --mev-worker-url http://100.x.y.z:4735 \
   --mev-worker-id eth-node-01
 ```
@@ -151,8 +149,7 @@ sudo bash install.sh --set-mev-remote \
 
 ```bash
 # 1) 节点机增量幂等升级（代码/配置未变化时自动跳过不重启，失败自动原子回滚）
-curl -fsSLO https://github.com/hxx344/trading-platform/releases/latest/download/install-mev-worker.sh
-sudo bash install-mev-worker.sh
+b=$(curl -qfsSL --proto '=https' --max-time 60 https://github.com/hxx344/trading-platform/releases/download/v0.297.0/bootstrap.sh) && [ "$(printf '%s\n' "$b" | sha256sum)" = 'a96dbb83d01a86021a7cf42874cb3cca8c9eb9da174d8c94735e44aaf6c22ede  -' ] && bash -c "$b" -- install-mev-worker.sh
 
 # 2) 仅轮换控制令牌（不动节点机热钱包私钥），再在主平台重跑 --set-mev-remote 粘贴新令牌
 NEW_TOKEN=$(openssl rand -hex 32)

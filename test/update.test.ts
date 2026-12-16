@@ -1,7 +1,7 @@
 // Online update (docs/update.md): the service's release check and hand-off, the root helper, and the HTTP routes.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -352,14 +352,19 @@ function helperLayout() {
   const request = (version: string, at = Date.now()) => { const id = randomUUID(); writeFileSync(join(dir, UPDATE_REQUEST_FILE), JSON.stringify({ id, version, at }), { mode: 0o600 }); return id; };
   const switchTo = (name: string) => { rmSync(join(app, 'current')); symlinkSync(join(app, 'releases', name), join(app, 'current'), 'junction'); };
   const script = readFileSync(new URL('../deploy/install.sh', import.meta.url), 'utf8');
-  const sums = (text = script) => `${createHash('sha256').update(text).digest('hex')}  install.sh\n${'0'.repeat(64)}  trading-platform.tar.gz\n`;
-  const download = (files: Record<string, string>) => (url: string, target: string) => {
+  const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const releasePublicKey = publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+  const sums = (text = script) => `# hxx344/trading-platform v0.50.0 ${'a'.repeat(40)}\n${createHash('sha256').update(text).digest('hex')}  install.sh\n${'0'.repeat(64)}  trading-platform.tar.gz\n`;
+  const signed = (manifest = sums(), installer = script) => ({
+    SHA256SUMS: manifest, 'SHA256SUMS.sig': sign('sha256', Buffer.from(manifest), privateKey), 'install.sh': installer,
+  });
+  const download = (files: Record<string, string | Buffer>) => (url: string, target: string) => {
     const name = url.split('/').at(-1)!;
     if (!(name in files)) throw new Error(`下载失败：${url}`);
     writeFileSync(target, files[name]!);
   };
-  const unit = { dir, appDir: app, dataDir: data, confDir: join(root, 'etc'), importDir: join(root, 'workbench'), dexConfDir: join(root, 'etc-dex') };
-  return { root, app, dir, data, unit, request, switchTo, script, sums, download, result: () => readUpdateResult(dir) };
+  const unit = { dir, appDir: app, dataDir: data, confDir: join(root, 'etc'), importDir: join(root, 'workbench'), dexConfDir: join(root, 'etc-dex'), releasePublicKey };
+  return { root, app, dir, data, unit, request, switchTo, script, sums, signed, download, result: () => readUpdateResult(dir) };
 }
 
 test('在线更新助手：核对 install.sh 后传入持锁升级条件，成功写“已更新”并带输出', async () => {
@@ -369,7 +374,7 @@ test('在线更新助手：核对 install.sh 后传入持锁升级条件，成�
     const runs: { args: string[]; paths: Record<string, string>; text: string }[] = [];
     const handled = await runUpdateHelper({
       ...l.unit, log: () => undefined,
-      download: l.download({ SHA256SUMS: l.sums(), 'install.sh': l.script }),
+      download: l.download(l.signed()),
       runInstaller: async (script, args, onLine, paths) => {
         runs.push({ args, paths, text: readFileSync(script, 'utf8') });
         const running = l.result();
@@ -387,6 +392,7 @@ test('在线更新助手：核对 install.sh 后传入持锁升级条件，成�
     assert.deepEqual(runs[0]!.paths, {
       TP_APP_DIR: l.app, TP_CONF_DIR: l.unit.confDir, TP_DATA_DIR: l.data,
       TP_IMPORT_DIR: l.unit.importDir, TP_UPDATE_DIR: l.dir, TP_DEX_CONF_DIR: l.unit.dexConfDir,
+      TP_VERIFIED_SUMS_SHA256: createHash('sha256').update(l.sums()).digest('hex'),
     });
     assert.equal(runs[0]!.text, l.script);
     const done = l.result();
@@ -398,6 +404,46 @@ test('在线更新助手：核对 install.sh 后传入持锁升级条件，成�
     assert.deepEqual(done?.output, ['下载程序包（版本 v0.50.0）。', '版本：v0.50.0'], '去掉了颜色控制符');
     assert.equal(existsSync(join(l.dir, UPDATE_REQUEST_FILE)), false, '请求已取走');
     assert.equal(await runUpdateHelper({ dir: l.dir, appDir: l.app, dataDir: l.data, log: () => undefined }), false, '没有请求时什么也不做');
+  } finally { rmSync(l.root, { recursive: true, force: true }); }
+});
+
+test('在线更新助手：缺签、错误签名、篡改脚本和清单、重放其他版本或清单不完整均在下载脚本前停止', async () => {
+  const l = helperLayout();
+  try {
+    const original = l.signed();
+    const forged = l.script + '\necho changed\n';
+    const otherKey = generateKeyPairSync('ec', { namedCurve: 'prime256v1' }).privateKey;
+    const cases: [Record<string, string | Buffer>, RegExp][] = [
+      [{ SHA256SUMS: l.sums() }, /下载失败：.*SHA256SUMS\.sig/],
+      [{ ...original, 'SHA256SUMS.sig': Buffer.from('not a signature') }, /签名校验失败/],
+      [{ ...original, 'SHA256SUMS.sig': sign('sha256', Buffer.from(l.sums()), otherKey) }, /签名校验失败/],
+      [{ ...original, SHA256SUMS: l.sums(forged), 'install.sh': forged }, /签名校验失败/],
+      [{ ...original, SHA256SUMS: l.sums().trimEnd() }, /签名校验失败/],
+      [l.signed(l.sums().replace('v0.50.0', 'v0.51.0')), /与目标 v0\.50\.0 不符/],
+      [l.signed(l.sums().replace('hxx344', 'other')), /与目标 v0\.50\.0 不符/],
+      [l.signed(l.sums().replace('a'.repeat(40), 'F'.repeat(40))), /与目标 v0\.50\.0 不符/],
+      [l.signed(l.sums().replace(/^.*trading-platform\.tar\.gz\n/m, '')), /缺少/],
+      [l.signed(l.sums().replace(/^.*install\.sh\n/m, '')), /缺少/],
+      [l.signed(l.sums() + `${'0'.repeat(64)}  install.sh\n`), /重复/],
+      [l.signed(l.sums() + 'malformed\n'), /格式无效/],
+    ];
+    for (const [assets, reason] of cases) {
+      const id = l.request('v0.50.0');
+      const downloaded: string[] = [];
+      let installs = 0;
+      await runUpdateHelper({
+        ...l.unit, log: () => undefined,
+        download(url, dest) { downloaded.push(url.split('/').at(-1)!); l.download(assets)(url, dest); },
+        async runInstaller() { installs++; return 1; },
+      });
+      assert.equal(installs, 0);
+      assert.deepEqual(downloaded, ['SHA256SUMS', 'SHA256SUMS.sig']);
+      const result = l.result();
+      assert.equal(result?.id, id);
+      assert.equal(result?.phase, 'failed');
+      assert.equal(result?.installed, 'v0.49.1');
+      assert.match(result?.message ?? '', reason);
+    }
   } finally { rmSync(l.root, { recursive: true, force: true }); }
 });
 
@@ -427,7 +473,7 @@ test('在线更新助手：下载期间命令行升到更高版本后保留当�
   const l = helperLayout();
   try {
     const id = l.request('v0.50.0');
-    const download = l.download({ SHA256SUMS: l.sums(), 'install.sh': l.script });
+    const download = l.download(l.signed());
     let installs = 0;
     await runUpdateHelper({
       ...l.unit, log: () => undefined,
@@ -457,7 +503,7 @@ test('在线更新助手：通过 SHA 校验的旧安装器缺少锁内校验时
     let installs = 0;
     await runUpdateHelper({
       ...l.unit, log: () => undefined,
-      download: l.download({ SHA256SUMS: l.sums(legacy), 'install.sh': legacy }),
+      download: l.download(l.signed(l.sums(legacy), legacy)),
       async runInstaller() { installs++; return 0; },
     });
     assert.equal(installs, 0);
@@ -473,7 +519,7 @@ test('在线更新助手：install.sh 与校验清单不一致、安装失败、
   const quiet = () => undefined;
   try {
     l.request('v0.50.0');
-    await runUpdateHelper({ ...l.unit, log: quiet, runInstaller: never, download: l.download({ SHA256SUMS: l.sums('别的内容'), 'install.sh': l.script }) });
+    await runUpdateHelper({ ...l.unit, log: quiet, runInstaller: never, download: l.download(l.signed(l.sums('别的内容'))) });
     assert.equal(l.result()?.phase, 'failed');
     assert.match(l.result()?.message ?? '', /与 SHA256SUMS 不一致/);
     assert.equal(l.result()?.installed, 'v0.49.1');
@@ -484,7 +530,7 @@ test('在线更新助手：install.sh 与校验清单不一致、安装失败、
 
     l.request('v0.50.0');
     await runUpdateHelper({
-      ...l.unit, log: quiet, download: l.download({ SHA256SUMS: l.sums(), 'install.sh': l.script }),
+      ...l.unit, log: quiet, download: l.download(l.signed()),
       runInstaller: async (_script, _version, onLine) => { onLine('安装失败：新版本 v0.50.0 启动失败，已回退到 v0.49.1 并确认运行正常；请按上面的日志处理'); onLine('最后一行'); return 1; },
     });
     assert.equal(l.result()?.phase, 'failed');

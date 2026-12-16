@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # 统一交易平台：安装与升级（root 运行，可重复执行，保留配置与数据）。
 #
-#   curl -fsSLO https://github.com/hxx344/trading-platform/releases/latest/download/install.sh && sudo bash install.sh
-#   sudo bash install.sh --version v0.1.0     安装指定版本（也用于回退）
-#   sudo bash install.sh --package <目录>     从本地目录安装（含 trading-platform.tar.gz 与 SHA256SUMS）
+#   首次安装请用 README 中带摘要校验的一键命令。
+#   sudo bash install.sh --version v0.296.0   安装指定版本（也用于回退）
+#   sudo bash install.sh --package <目录>     从本地目录安装（含 trading-platform.tar.gz、SHA256SUMS 与 SHA256SUMS.sig）
 #   sudo bash install.sh --import-workbench --oil
 #                                             命令行方式从本机工作台导入原油执行账户（Binance / Bybit / OKX，hub.sqlite 解密）并启动；
 #                                             --import-workbench 须带下面至少一个模块选项（ASTER 配对已下线，不再导入），可加
@@ -53,7 +53,7 @@
 #
 # 首次安装写入不含任何模块的空配置并启动服务；之后在本机页面「设置」的「从工作台导入」里勾选模块导入（由随本脚本安装的 root
 # 导入助手 trading-platform-import.path/.service 执行，写好配置后自动重启服务）。已有配置只追加，旧版留下的 pairs 原样保留。
-# 之后每次执行：先只下载校验清单，程序包、Node.js、systemd 单元、配置都没变且服务在运行时直接结束；
+# 之后每次执行：先只下载校验清单和签名，程序包、Node.js、systemd 单元、配置都没变且服务在运行时直接结束；
 # 有变化时先用新程序校验配置，校验不过就保持原版本；重启后 90 秒内没有正常监听就自动回退到上一版本。
 set -euo pipefail
 umask 022
@@ -373,9 +373,9 @@ while (($#)); do
     --mev-owner) [[ $# -ge 2 && -n "$2" ]] || usage 2; mev_owner=$2; shift 2 ;;
     --mev-worker-url) [[ $# -ge 2 && -n "$2" ]] || usage 2; mev_worker_url=$2; shift 2 ;;
     --mev-worker-id) [[ $# -ge 2 && -n "$2" ]] || usage 2; mev_worker_id=$2; shift 2 ;;
-    --version) [[ $# -ge 2 ]] || usage 2; version=$2; shift 2 ;;
+    --version) [[ $# -ge 2 && -n "$2" ]] || usage 2; version=$2; shift 2 ;;
     --upgrade-from) [[ $# -ge 2 && -n "$2" ]] || usage 2; upgrade_from=$2; shift 2 ;;
-    --package) [[ $# -ge 2 ]] || usage 2; package_dir=$2; shift 2 ;;
+    --package) [[ $# -ge 2 && -n "$2" ]] || usage 2; package_dir=$2; shift 2 ;;
     -h|--help) usage 0 ;;
     *) printf '未知参数：%s\n' "$1" >&2; usage 2 ;;
   esac
@@ -674,6 +674,46 @@ trap cleanup_install EXIT
 trap 'exit 130' INT TERM HUP
 
 # ---- 1. 校验清单与程序包 ----------------------------------------------------------
+# 安装器可独立分发，三个脚本内置同一把 P-256 公钥。先验证原始字节，再解析版本与摘要。
+RELEASE_PUBLIC_KEY='MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVkaGwObWWyj9ZEacgtbVw5P/bsgi4lz4zTBMuPI8nNN3h9nQ8IWdHwS0thFPiixHvrGjHh0Tc0Pi0oD1c34g2g=='
+declare -A release_hashes=()
+verify_release_manifest() { # 私有临时目录，是否显式在线回退到签名前的固定版本
+  local dir=$1 legacy=$2 LC_ALL=C line name
+  local header='^# hxx344/trading-platform (v[0-9]+\.[0-9]+\.[0-9]+) [0-9a-f]{40}$'
+  local row='^([0-9a-f]{64}) [ *]([A-Za-z0-9][A-Za-z0-9._-]*)$'
+  if ((legacy)); then
+    [[ $(sha256sum <"$dir/SHA256SUMS") == '9c9fe20f8ee0dd880ec34bbef7e445ba651d8869e1adedafcbe2c76d3fa57a3c  -' ]] ||
+      fail 'v0.296.0 的校验清单与固定摘要不一致。'
+    release_version=v0.296.0
+  else
+    command -v openssl >/dev/null || fail '缺少 openssl，无法验证发布签名。'
+    printf '%s\n' '-----BEGIN PUBLIC KEY-----' "$RELEASE_PUBLIC_KEY" '-----END PUBLIC KEY-----' >"$dir/release.pem"
+    # P-256 的 DER 签名不超过 72 字节，拒绝验证器可能忽略的尾部数据。
+    [[ $(stat -c %s -- "$dir/SHA256SUMS.sig") -le 72 ]] || fail '发布签名长度异常。'
+    openssl dgst -sha256 -verify "$dir/release.pem" -signature "$dir/SHA256SUMS.sig" "$dir/SHA256SUMS" >/dev/null ||
+      fail 'SHA256SUMS 发布签名校验失败。'
+  fi
+  # Bash 的 read 会跳过 NUL，拒绝可被不同读取器解析成不同内容的清单。
+  if IFS= read -r -d '' _ <"$dir/SHA256SUMS"; then fail '发布清单含非法字符。'; fi
+  {
+    if ((!legacy)); then
+      IFS= read -r line || fail '发布清单缺少版本。'
+      [[ $line =~ $header ]] || fail '发布清单的仓库、版本或提交格式不正确。'
+      release_version=${BASH_REMATCH[1]}
+      if [[ -n $version && $version != "$release_version" ]]; then
+        if ((page_upgrade)); then fail "清单版本 $release_version 与页面确认的 $version 不一致。"; fi
+        fail "清单版本 $release_version 与指定的 $version 不一致。"
+      fi
+    fi
+    while IFS= read -r line || [[ -n $line ]]; do
+      [[ $line =~ $row ]] || fail '发布清单的摘要格式不正确。'
+      name=${BASH_REMATCH[2]}
+      [[ -z ${release_hashes[$name]:-} ]] || fail "发布清单的文件名重复：$name"
+      release_hashes[$name]=${BASH_REMATCH[1]}
+    done
+  } <"$dir/SHA256SUMS"
+}
+
 # Changing only the password or the heartbeat keeps the installed release: nothing is downloaded and the program does
 # not change. An installed release from before the heartbeat existed cannot switch it, so that case takes the latest.
 installed_root="$APP_DIR/current"
@@ -696,18 +736,30 @@ if [[ -z "$version$package_dir" && "$installed_sha" =~ ^[a-f0-9]{64}$ ]]; then
   if ((unset_dex_keys)); then keep_installed=1; fi
 fi
 if ((keep_installed)); then
-  printf '%s  trading-platform.tar.gz\n' "$installed_sha" >"$work_dir/SHA256SUMS"
+  expected=$installed_sha
   source_label='当前已装版本'
-elif [[ -n "$package_dir" ]]; then
-  [[ -f "$package_dir/SHA256SUMS" && -f "$package_dir/trading-platform.tar.gz" ]] || fail "$package_dir 里缺少 SHA256SUMS 或 trading-platform.tar.gz"
-  cp "$package_dir/SHA256SUMS" "$work_dir/SHA256SUMS"
-  source_label="本地目录 $package_dir"
 else
-  if [[ -n "$version" ]]; then base="$RELEASE_BASE/download/$version"; source_label="版本 $version"; else base="$RELEASE_BASE/latest/download"; source_label='最新正式版'; fi
-  fetch "$base/SHA256SUMS" "$work_dir/SHA256SUMS"
+  legacy_pin=0
+  if [[ -n "$package_dir" ]]; then
+    [[ -f "$package_dir/SHA256SUMS" && -f "$package_dir/trading-platform.tar.gz" ]] || fail "$package_dir 里缺少 SHA256SUMS 或 trading-platform.tar.gz"
+    [[ -f "$package_dir/SHA256SUMS.sig" ]] || fail "$package_dir 里缺少签名 SHA256SUMS.sig"
+    cp -- "$package_dir/SHA256SUMS" "$package_dir/SHA256SUMS.sig" "$work_dir/"
+    source_label="本地目录 $package_dir"
+  else
+    if [[ -n "$version" ]]; then base="$RELEASE_BASE/download/$version"; source_label="版本 $version"; else base="$RELEASE_BASE/latest/download"; source_label='最新正式版'; fi
+    fetch "$base/SHA256SUMS" "$work_dir/SHA256SUMS"
+    if [[ $version == v0.296.0 ]] && ((!page_upgrade)); then legacy_pin=1
+    else fetch "$base/SHA256SUMS.sig" "$work_dir/SHA256SUMS.sig"; fi
+  fi
+  verify_release_manifest "$work_dir" "$legacy_pin"
+  # 页面助手和安装器分别下载清单，两次读到的内容必须完全一致。
+  if [[ -v TP_VERIFIED_SUMS_SHA256 ]]; then
+    [[ $TP_VERIFIED_SUMS_SHA256 =~ ^[a-fA-F0-9]{64}$ && $(sha256sum <"$work_dir/SHA256SUMS") == "${TP_VERIFIED_SUMS_SHA256,,}  -" ]] ||
+      fail '发布清单与更新助手验证的摘要不一致。'
+  fi
+  expected=${release_hashes[trading-platform.tar.gz]:-}
+  [[ -n "$expected" ]] || fail '校验清单里没有程序包的 SHA-256。'
 fi
-expected=$(awk '$2 == "trading-platform.tar.gz" { print $1 }' "$work_dir/SHA256SUMS")
-[[ "$expected" =~ ^[a-f0-9]{64}$ ]] || fail '校验清单里没有程序包的 SHA-256。'
 release_dir="$APP_DIR/releases/${expected:0:16}"
 if [[ -d "$release_dir" && "$(cat "$release_dir/.package-sha256" 2>/dev/null || true)" != "$expected" ]]; then
   # A damaged marker or an abbreviated-name collision must not remove a package a live process may still use.
@@ -731,7 +783,7 @@ if [[ -f "$release_dir/.package-sha256" && "$(cat "$release_dir/.package-sha256"
   [[ "$current_sha" == "$expected" ]] && skipped+=('程序包（未变化）')
 else
   [[ ! -e "$release_dir" ]] || fail "已有版本目录 $release_dir 校验标记异常，已保留原目录。"
-  if [[ -n "$package_dir" ]]; then cp "$package_dir/trading-platform.tar.gz" "$work_dir/package.tar.gz"
+  if [[ -n "$package_dir" ]]; then cp -- "$package_dir/trading-platform.tar.gz" "$work_dir/package.tar.gz"
   else log "下载程序包（$source_label）。"; fetch "$base/trading-platform.tar.gz" "$work_dir/package.tar.gz"; fi
   (cd "$work_dir" && printf '%s  %s\n' "$expected" package.tar.gz | sha256sum --check --status) || fail '程序包 SHA-256 与校验清单不一致。'
   mkdir "$work_dir/extract"
@@ -745,9 +797,9 @@ else
   mv "$release_dir.staging" "$release_dir"
 fi
 new_version=$(head -n1 "$release_dir/VERSION")
-if ((page_upgrade)); then
+if ((!keep_installed)); then
   read -r packaged_version _ <<<"$new_version"
-  [[ "$packaged_version" == "$version" ]] || fail "程序包版本 $packaged_version 与页面确认的 $version 不一致"
+  [[ "$packaged_version" == "$release_version" ]] || fail "程序包版本 $packaged_version 与清单版本 $release_version 不一致"
 fi
 read_value() { if [[ -f "$1" ]]; then cat "$1"; fi; }
 split=0

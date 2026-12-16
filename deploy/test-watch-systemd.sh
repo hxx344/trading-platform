@@ -45,7 +45,7 @@ cleanup() {
 trap cleanup EXIT
 chmod 755 "$fixture"
 mkdir "$fixture/source"
-git -c safe.directory="$repository" -C "$repository" archive HEAD deploy/install-watch.sh deploy/main-watch | \
+git -c safe.directory="$repository" -C "$repository" archive HEAD deploy/install-watch.sh deploy/main-watch deploy/ci-sign-fixture.sh | \
   tar -x -C "$fixture/source" --no-same-owner
 chmod -R go-w,a+rX "$fixture/source"
 program="$fixture/source/deploy/main-watch/main_watch.py"
@@ -202,11 +202,15 @@ if grep -q '跳过部署' "$fixture/hand-edit.log"; then echo 'Stale heartbeat r
 bash "${installer[@]}" | tee "$fixture/hand-edit-noop.log"
 grep -q '跳过部署' "$fixture/hand-edit-noop.log"
 
-echo '== installing from release files: checksum list first, then verified and cached files'
+echo '== installing from release files: signed checksums first, then verified and cached files'
+# shellcheck source=deploy/ci-sign-fixture.sh
+source "$fixture/source/deploy/ci-sign-fixture.sh"
+ci_init_signer "$fixture"
 release="$fixture/release/latest/download"
 mkdir -p "$release"
 cp "$fixture/source/deploy/install-watch.sh" "$program" "$release/"
-(cd "$release" && sha256sum main_watch.py install-watch.sh > SHA256SUMS)
+ci_pin_fixture_key "$release/install-watch.sh"
+ci_sign_release "$release" v99.1.1 main_watch.py install-watch.sh
 release_port=$(free_port)
 python3 -I -m http.server "$release_port" --bind 127.0.0.1 --directory "$fixture/release" >/dev/null 2>&1 & release_pid=$!
 for _ in {1..50}; do curl -fsS -o /dev/null "http://127.0.0.1:$release_port/latest/download/SHA256SUMS" 2>/dev/null && break; sleep 0.1; done
@@ -217,11 +221,17 @@ grep -q '版本 latest:.*跳过部署' "$fixture/release.log"  # the same progra
 bash "$release/install-watch.sh" | tee "$fixture/release-cached.log"
 grep -q '已缓存，跳过下载' "$fixture/release-cached.log"
 [[ $(find /opt/main-watch/sources -mindepth 1 -maxdepth 1 -type d | wc -l) == 1 ]]
+mkdir -p "$fixture/release/download/v99.1.2"
+cp "$release/"{SHA256SUMS,SHA256SUMS.sig} "$fixture/release/download/v99.1.2/"
+fails '清单版本.*不一致' bash "$release/install-watch.sh" --version v99.1.2
+sed -i '1s/ v99\.1\.1 / v99.1.2 /' "$release/SHA256SUMS"
+fails '签名' bash "$release/install-watch.sh"
+cp "$fixture/release/download/v99.1.2/SHA256SUMS" "$release/"
 printf '\n# changed after the checksum list was made\n' >> "$release/main_watch.py"
 rm -rf /opt/main-watch/sources/*
 fails 'SHA-256 与校验清单不一致' bash "$release/install-watch.sh"
 [[ -z $(find /opt/main-watch/sources -mindepth 1 -maxdepth 1) ]]
-printf 'none\n' > "$release/SHA256SUMS"
+ci_sign_release "$release" v99.1.1 install-watch.sh
 fails '没有副服务器巡检文件' bash "$release/install-watch.sh"
 unset MAIN_WATCH_RELEASE_BASE
 cmp -s "$program" /opt/main-watch/main_watch.py

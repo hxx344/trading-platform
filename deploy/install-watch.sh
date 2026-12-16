@@ -2,7 +2,7 @@
 # 副服务器一键部署主服务器巡检（main-watch）：常驻接收统一交易平台推送的签名心跳，每分钟巡检一次，
 # 连续失败发飞书告警，恢复后通知。说明见 docs/watch.md。
 #
-#   curl -fsSLO https://github.com/hxx344/trading-platform/releases/latest/download/install-watch.sh && sudo bash install-watch.sh [选项]
+#   首次安装请用 README 中带摘要校验的一键命令。
 #
 # 可重复执行升级；未传参数时保留已有配置，内容未变且服务正常时直接结束。
 # 来源：project-aggregation 的 deploy/install-main-watch.sh（提交 7745181）；程序目录、配置与服务名沿用 main-watch，
@@ -72,7 +72,7 @@ while (($#)); do
         --remind) settings+=("REMIND_MINUTES=$2") ;;
         --heartbeat-listen) settings+=("HEARTBEAT_LISTEN=$2") ;;
         --heartbeat-token) settings+=("HEARTBEAT_TOKEN=$2") ;;
-        --version) version=$2 ;;
+        --version) [[ -n $2 ]] || die '--version 需要一个值'; version=$2 ;;
         --source) source_dir=$2 ;;
         --revision) source_revision=$2 ;;
       esac
@@ -101,18 +101,18 @@ fi
 pick_python() { if [[ -x /usr/bin/python3 ]]; then python_bin=/usr/bin/python3; else python_bin=$(command -v python3 || true); fi; }
 system_ready() {
   local tool
-  for tool in curl flock systemctl useradd runuser install cmp sha256sum awk; do command -v "$tool" >/dev/null || return 1; done
+  for tool in curl openssl flock systemctl useradd runuser install cmp sha256sum stat; do command -v "$tool" >/dev/null || return 1; done
   pick_python
   [[ -n $python_bin ]] && "$python_bin" -I -c 'import sys, ssl; ssl.create_default_context(); sys.exit(sys.version_info < (3, 8))' 2>/dev/null
 }
 if ! system_ready; then
-  command -v apt-get >/dev/null || die '缺少 python3(>=3.8)/curl，且系统不是 apt 系，请先手工安装。'
-  say '安装缺少的依赖：python3 curl ca-certificates'
+  command -v apt-get >/dev/null || die '缺少 python3(>=3.8)/curl/openssl，且系统不是 apt 系，请先手工安装。'
+  say '安装缺少的依赖：python3 curl openssl ca-certificates'
   # 经 curl | bash 运行时脚本在标准输入里，不能让 apt 读走。
   apt-get update -qq </dev/null
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 curl ca-certificates util-linux passwd diffutils coreutils gawk </dev/null >/dev/null
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 curl openssl ca-certificates util-linux passwd diffutils coreutils </dev/null >/dev/null
 fi
-system_ready || die '需要 python3 3.8+、curl 与 systemd。'
+system_ready || die '需要 python3 3.8+、curl、openssl 与 systemd。'
 
 trusted() {
   python3 -I - "$@" <<'PY'
@@ -141,6 +141,43 @@ download() {
   curl --proto "$proto" --proto-redir "$proto" --tlsv1.2 --retry 2 --retry-max-time 120 \
     --connect-timeout 15 --max-time 60 --max-filesize 1048576 -fsSL "$1" -o "$2"
 }
+# 安装器可独立分发，三个脚本内置同一把 P-256 公钥。先验证原始字节，再解析版本与摘要。
+RELEASE_PUBLIC_KEY='MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVkaGwObWWyj9ZEacgtbVw5P/bsgi4lz4zTBMuPI8nNN3h9nQ8IWdHwS0thFPiixHvrGjHh0Tc0Pi0oD1c34g2g=='
+declare -A release_hashes=()
+verify_release_manifest() { # 私有临时目录，是否显式在线回退到签名前的固定版本
+  local dir=$1 legacy=$2 LC_ALL=C line name
+  local header='^# hxx344/trading-platform (v[0-9]+\.[0-9]+\.[0-9]+) [0-9a-f]{40}$'
+  local row='^([0-9a-f]{64}) [ *]([A-Za-z0-9][A-Za-z0-9._-]*)$'
+  if ((legacy)); then
+    [[ $(sha256sum <"$dir/SHA256SUMS") == '9c9fe20f8ee0dd880ec34bbef7e445ba651d8869e1adedafcbe2c76d3fa57a3c  -' ]] ||
+      die 'v0.296.0 的校验清单与固定摘要不一致。'
+    release_version=v0.296.0
+  else
+    command -v openssl >/dev/null || die '缺少 openssl，无法验证发布签名。'
+    printf '%s\n' '-----BEGIN PUBLIC KEY-----' "$RELEASE_PUBLIC_KEY" '-----END PUBLIC KEY-----' >"$dir/release.pem"
+    # P-256 的 DER 签名不超过 72 字节，拒绝验证器可能忽略的尾部数据。
+    [[ $(stat -c %s -- "$dir/SHA256SUMS.sig") -le 72 ]] || die '发布签名长度异常。'
+    openssl dgst -sha256 -verify "$dir/release.pem" -signature "$dir/SHA256SUMS.sig" "$dir/SHA256SUMS" >/dev/null ||
+      die 'SHA256SUMS 发布签名校验失败。'
+  fi
+  # Bash 的 read 会跳过 NUL，拒绝可被不同读取器解析成不同内容的清单。
+  if IFS= read -r -d '' _ <"$dir/SHA256SUMS"; then die '发布清单含非法字符。'; fi
+  {
+    if ((!legacy)); then
+      IFS= read -r line || die '发布清单缺少版本。'
+      [[ $line =~ $header ]] || die '发布清单的仓库、版本或提交格式不正确。'
+      release_version=${BASH_REMATCH[1]}
+      [[ -z $version || $version == "$release_version" ]] || die "清单版本 $release_version 与指定的 $version 不一致。"
+    fi
+    while IFS= read -r line || [[ -n $line ]]; do
+      [[ $line =~ $row ]] || die '发布清单的摘要格式不正确。'
+      name=${BASH_REMATCH[2]}
+      [[ -z ${release_hashes[$name]:-} ]] || die "发布清单的文件名重复：$name"
+      release_hashes[$name]=${BASH_REMATCH[1]}
+    done
+  } <"$dir/SHA256SUMS"
+}
+
 # 发布清单 SHA256SUMS 里两份巡检文件的校验和；目录里的文件与之一致才算完整。
 source_matches() { (cd "$1" && printf '%s  main_watch.py\n%s  install-watch.sh\n' "$2" "$3" | sha256sum --check --status); }
 
@@ -268,12 +305,16 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 if [[ -z $source_dir ]]; then
-  # 引导阶段：先只取发布的校验清单，巡检程序与安装器按清单核对后缓存，再用同一版本的安装器完成部署。
+  # 引导阶段：验证发布清单签名，按清单核对巡检程序与安装器后缓存，再用同一版本的安装器完成部署。
   if [[ -n $version ]]; then base="$release_base/download/$version" label=$version; else base="$release_base/latest/download" label=latest; fi
   download "$base/SHA256SUMS" "$scratch/SHA256SUMS" || die "下载校验清单失败：$base/SHA256SUMS"
-  want_program=$(awk '$2 == "main_watch.py" { print $1 }' "$scratch/SHA256SUMS")
-  want_installer=$(awk '$2 == "install-watch.sh" { print $1 }' "$scratch/SHA256SUMS")
-  [[ $want_program =~ ^[a-f0-9]{64}$ && $want_installer =~ ^[a-f0-9]{64}$ ]] || die "该版本的发布里没有副服务器巡检文件（v0.47.0 起提供）。"
+  legacy_pin=0
+  if [[ $version == v0.296.0 ]]; then legacy_pin=1
+  else download "$base/SHA256SUMS.sig" "$scratch/SHA256SUMS.sig" || die "下载发布签名失败：$base/SHA256SUMS.sig"; fi
+  verify_release_manifest "$scratch" "$legacy_pin"
+  want_program=${release_hashes[main_watch.py]:-}
+  want_installer=${release_hashes[install-watch.sh]:-}
+  [[ -n $want_program && -n $want_installer ]] || die "该版本的发布里没有副服务器巡检文件（v0.47.0 起提供）。"
   source_revision="$label:${want_program:0:12}"
   source_dir="$root/sources/${want_program:0:16}${want_installer:0:16}"
   if [[ -f $source_dir/.source-complete ]]; then

@@ -115,6 +115,9 @@ JS
 }
 trap cleanup EXIT
 umask 022
+# shellcheck source=deploy/ci-sign-fixture.sh
+source "$root/deploy/ci-sign-fixture.sh"
+ci_init_signer "$fixture"
 mkdir "$fixture/source"
 # The actual page import below enables the read-only monitor module using an empty fixture, without any keys.
 # Keep the executor on loopback throughout this acceptance, including after its import-triggered restart.
@@ -130,7 +133,7 @@ old="$fixture/v0.63.0"
 dual="$fixture/v0.64.0"
 previous="$fixture/v0.66.0"
 release_checksums="$root/deploy/ci-release-checksums.txt"
-download_release() {
+fetch_verified_release() {
   local dir=$1 version=${1##*/} asset cache_owner="" cached="" cache_ok=0
   local expected_sums="$dir/expected.sha256"
   mkdir "$dir"
@@ -176,6 +179,12 @@ download_release() {
     ) || echo "Warning: skipped caching $version into $TP_CI_RELEASE_CACHE" >&2
   fi
 }
+download_release() {
+  # The historic cache retains the original assets. Only sign the two files verified
+  # against the repository's pinned checksums, in the root-private working copy.
+  fetch_verified_release "$1"
+  ci_sign_release "$1" "${1##*/}" trading-platform.tar.gz install.sh
+}
 if runs migration || runs topology || runs reconcile; then download_release "$old"; fi
 if runs topology || runs downgrade; then download_release "$dual"; fi
 if runs reconcile; then download_release "$previous"; fi
@@ -189,6 +198,7 @@ fi
 # Build all candidates with the production packager. Their independently changed files exercise component selection.
 source="$fixture/source"
 cp -R "$root/src" "$root/package.json" "$root/README.md" "$root/deploy" "$root/scripts" "$source/"
+ci_pin_fixture_key "$source/deploy/"{install.sh,install-watch.sh,install-mev-worker.sh} "$source/src/service/update-helper.ts"
 mkdir "$source/web"
 cp -R "$root/web/dist" "$source/web/"
 # The fixture probe reports only pass/fail under its real control UID. Enable observation for
@@ -213,8 +223,9 @@ sed -i 's/gzip -n -9/gzip -n -1/' "$source/deploy/package.sh"
 build() {
   node -e 'const fs = require("fs"), file=process.argv[1], pkg=JSON.parse(fs.readFileSync(file)); pkg.version=process.argv[2]; fs.writeFileSync(file, JSON.stringify(pkg));' "$source/package.json" "99.1.$1"
   bash "$source/deploy/package.sh" "$fixture/release-$1" >/dev/null
+  ci_sign_release "$fixture/release-$1" "v99.1.$1"
 }
-install_release() { bash "$root/deploy/install.sh" --package "$fixture/release-$1" >"$fixture/out" 2>&1; }
+install_release() { bash "$source/deploy/install.sh" --package "$fixture/release-$1" >"$fixture/out" 2>&1; }
 # Leave the update path, helper, checksum verification, child environment and activation intact. Substitute only
 # the transport, using a root-private offline release and, for the failing candidate, the usual CI probe wrapper.
 page_install() {
@@ -222,12 +233,12 @@ page_install() {
   mkdir -p "$assets" "$unitdir/$service-update.service.d"
   cp "$fixture/release-$version/trading-platform.tar.gz" "$assets/"
   cp "$script" "$assets/install.sh"
-  (cd "$assets" && sha256sum trading-platform.tar.gz install.sh >SHA256SUMS)
+  ci_sign_release "$assets" "v99.1.$version" trading-platform.tar.gz install.sh
   cat >"$assets/curl" <<'SH'
 #!/bin/bash
 set -eu
 for arg in "$@"; do
-  case "$arg" in */download/*/SHA256SUMS|*/download/*/install.sh|*/download/*/trading-platform.tar.gz)
+  case "$arg" in */download/*/SHA256SUMS|*/download/*/SHA256SUMS.sig|*/download/*/install.sh|*/download/*/trading-platform.tar.gz)
     cp -- "${0%/*}/${arg##*/}" "${!#}"; exit ;;
   esac
 done
@@ -285,7 +296,7 @@ expect_unhealthy_release() {
     *) echo "Unknown component $component" >&2; return 1 ;;
   esac
   bad_sha=$(awk '$2 == "trading-platform.tar.gz" { print $1 }' "$fixture/release-$version/SHA256SUMS")
-  [[ "$bad_sha" =~ ^[a-f0-9]{64}$ && "$good_sha" != "$bad_sha" && $(grep -Fxc "$check() {" "$root/deploy/install.sh") == 1 ]]
+  [[ "$bad_sha" =~ ^[a-f0-9]{64}$ && "$good_sha" != "$bad_sha" && $(grep -Fxc "$check() {" "$source/deploy/install.sh") == 1 ]]
   {
     printf '%s() {\n  local bad_sha=%q trace=%q\n' "$check" "$bad_sha" "$trace"
     cat <<'PROBE'
@@ -297,7 +308,7 @@ expect_unhealthy_release() {
   return "$result"
 }
 PROBE
-    sed "s/^$check() {$/ci_original_health() {/" "$root/deploy/install.sh"
+    sed "s/^$check() {$/ci_original_health() {/" "$source/deploy/install.sh"
   } >"$installer"
   since=$(date +%s)
   if [[ $scenario == execution && $component == executor ]]; then
@@ -442,7 +453,7 @@ case $scenario in
       market_probe "$app/market"
     elif [[ $scenario == downgrade ]]; then
       # As after the topology scenario: the genuine two-process release is live and the execution side owns the database.
-      bash "$root/deploy/install.sh" --package "$dual" >"$fixture/out" 2>&1
+      bash "$source/deploy/install.sh" --package "$dual" >"$fixture/out" 2>&1
       login
       assert_page v0.64.0
       assert_market_absent
@@ -452,7 +463,7 @@ case $scenario in
       install_release 8
     elif [[ $scenario == reconcile ]]; then
       # The old installer must find a live two-process deployment and a session that survives the downgrade.
-      bash "$root/deploy/install.sh" --package "$previous" >"$fixture/out" 2>&1
+      bash "$source/deploy/install.sh" --package "$previous" >"$fixture/out" 2>&1
       login
       assert_page v0.66.0
       assert_market_absent
@@ -516,7 +527,7 @@ dex_probe "$app/dex"
 # service at start, the service account can see the file but not read it, and only the DEX service restarts.
 executor_before=$(pid "$service"); dex_before=$(pid "$dex")
 printf '%s\n\n%s\n' 7654321 0x00000000000000000000000000000000000E0E0E |
-  bash "$root/deploy/install.sh" --package "$fixture/release-1" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
+  bash "$source/deploy/install.sh" --package "$fixture/release-1" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
 [[ $(stat -c '%U:%G %a' "$dex_conf") == 'root:root 755' && $(stat -c '%U:%G %a' "$dex_conf/keys.env") == 'root:root 600' ]]
 if grep -Eqi '7654321|0E0E0E' "$fixture/out"; then echo 'Installer echoed a venue account' >&2; exit 1; fi
 dex_pid=$(pid "$dex")
@@ -527,7 +538,7 @@ journalctl --sync
 journalctl -q -u "$dex" "_PID=$dex_pid" --no-pager -o cat | grep -Fq '场所账户：已取到 2 个场所'
 # Entering nothing keeps the file byte for byte and metadata for metadata, and restarts nothing.
 keys_ctime=$(stat -c %z "$dex_conf/keys.env")
-printf '\n\n\n' | bash "$root/deploy/install.sh" --package "$fixture/release-1" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
+printf '\n\n\n' | bash "$source/deploy/install.sh" --package "$fixture/release-1" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
 [[ $(stat -c %z "$dex_conf/keys.env") == "$keys_ctime" && $(pid "$dex") == "$dex_pid" && $(pid "$service") == "$executor_before" ]]
 runuser -u "$dex" -g "$dex-ipc" -- test -e "$dex_conf/keys.env"
 if runuser -u "$dex" -g "$dex-ipc" -- test -r "$dex_conf/keys.env" || runuser -u "$dex" -g "$dex-ipc" -- test -w "$dex_conf" ||
@@ -536,7 +547,7 @@ if runuser -u "$dex" -g "$dex-ipc" -- test -r "$dex_conf/keys.env" || runuser -u
 fi
 dex_probe "$app/dex"
 dex_before=$dex_pid
-bash "$root/deploy/install.sh" --package "$fixture/release-1" --unset-dex-keys >"$fixture/out" 2>&1
+bash "$source/deploy/install.sh" --package "$fixture/release-1" --unset-dex-keys >"$fixture/out" 2>&1
 dex_pid=$(pid "$dex")
 [[ ! -e "$dex_conf/keys.env" && $dex_pid != "$dex_before" && $(pid "$service") == "$executor_before" ]]
 if tr '\0' '\n' <"/proc/$dex_pid/environ" | grep -q '^TP_DEX_KEYS='; then echo 'Removed venue accounts still reach the DEX service' >&2; exit 1; fi
@@ -679,40 +690,40 @@ if runs dex-keys; then
 echo 'Missing main configuration preserves the installation while explicit DEX account edits reach the running process'
 mv -- "$conf/config.json" "$fixture/saved-main-config"
 kept_release=$(readlink "$app/current"); kept_record=$(readlink "$app/.deployment"); dex_before=$(pid "$dex")
-printf '4567890\n\n\n' | bash "$root/deploy/install.sh" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
+printf '4567890\n\n\n' | bash "$source/deploy/install.sh" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
 dex_now=$(pid "$dex")
 [[ $dex_now != "$dex_before" && $(pid "$service") == "$executor_pid" && ! -e "$conf/config.json" ]]
 cmp -s "$dex_conf/keys.env" <(tr '\0' '\n' <"/proc/$dex_now/environ" | grep '^TP_DEX_KEYS=')
 key_identity=$(stat -c '%i:%z' "$dex_conf/keys.env")
-printf '\n\n\n' | bash "$root/deploy/install.sh" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
+printf '\n\n\n' | bash "$source/deploy/install.sh" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
 [[ $(pid "$dex") == "$dex_now" && $(stat -c '%i:%z' "$dex_conf/keys.env") == "$key_identity" ]]
 # The DEX guards the inode as well as the bytes. Replacing it externally requires exactly one verified restart.
 install -m 600 "$dex_conf/keys.env" "$dex_conf/equivalent"; mv -Tf "$dex_conf/equivalent" "$dex_conf/keys.env"
 [[ $(stat -c '%i:%z' "$dex_conf/keys.env") != "$key_identity" ]]
-printf '\n\n\n' | bash "$root/deploy/install.sh" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
+printf '\n\n\n' | bash "$source/deploy/install.sh" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
 dex_after_replacement=$(pid "$dex")
 [[ $dex_after_replacement != "$dex_now" && $(stat -c '%U:%a' "$app/.dex-loaded-generation") == root:600 ]]
 journalctl --sync
 journalctl -q -u "$dex" "_PID=$dex_after_replacement" --no-pager -o cat | grep -Fq '场所账户：已取到 1 个场所'
-printf '\n\n\n' | bash "$root/deploy/install.sh" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
+printf '\n\n\n' | bash "$source/deploy/install.sh" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
 [[ $(pid "$dex") == "$dex_after_replacement" && $(pid "$service") == "$executor_pid" ]]
 printf '[Service]\nExecStartPre=/usr/bin/test -f %s/keys.env\n' "$dex_conf" >"$unitdir/$dex.service.d/ci-require-keys.conf"
 systemctl daemon-reload
-if bash "$root/deploy/install.sh" --unset-dex-keys >"$fixture/out" 2>&1; then echo 'Failed DEX reload reported success' >&2; exit 1; fi
+if bash "$source/deploy/install.sh" --unset-dex-keys >"$fixture/out" 2>&1; then echo 'Failed DEX reload reported success' >&2; exit 1; fi
 grep -q '变更失败.*恢复原账户' "$fixture/out"
 cmp -s "$dex_conf/keys.env" <(tr '\0' '\n' <"/proc/$(pid "$dex")/environ" | grep '^TP_DEX_KEYS=')
 rm -- "$unitdir/$dex.service.d/ci-require-keys.conf"; systemctl daemon-reload
-bash "$root/deploy/install.sh" --unset-dex-keys >"$fixture/out" 2>&1
+bash "$source/deploy/install.sh" --unset-dex-keys >"$fixture/out" 2>&1
 [[ ! -e "$dex_conf/keys.env" && $(pid "$dex") != "$dex_now" && $(pid "$control") == "$control_pid" ]]
 if tr '\0' '\n' <"/proc/$(pid "$dex")/environ" | grep -q '^TP_DEX_KEYS='; then echo 'Removed keys survived the reload' >&2; exit 1; fi
 systemctl stop "$dex"
-printf '4567890\n\n\n' | bash "$root/deploy/install.sh" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
+printf '4567890\n\n\n' | bash "$source/deploy/install.sh" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
 [[ -f "$dex_conf/keys.env" && $(systemctl show -p ActiveState --value "$dex") == inactive ]]
-bash "$root/deploy/install.sh" --unset-dex-keys >"$fixture/out" 2>&1
+bash "$source/deploy/install.sh" --unset-dex-keys >"$fixture/out" 2>&1
 [[ ! -e "$dex_conf/keys.env" && $(systemctl show -p ActiveState --value "$dex") == inactive &&
    $(readlink "$app/current") == "$kept_release" && $(readlink "$app/.deployment") == "$kept_record" && ! -e "$conf/config.json" ]]
 mv -- "$fixture/saved-main-config" "$conf/config.json"
-printf '\n\n\n' | bash "$root/deploy/install.sh" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
+printf '\n\n\n' | bash "$source/deploy/install.sh" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
 dex_probe "$app/dex"
 
 echo 'External prototype xyz-io-ladder.service takeover keeps DEX unit loaded & stopped without executor alerts'
@@ -812,7 +823,7 @@ assert_standby
 # shellcheck disable=SC2016
 sed -e '/^xyz_ladder_taking_over() {/a\  [[ $(systemctl show -p LoadState --value "$XYZ_LADDER_SERVICE") == loaded ]] || return 1' \
     -e '/^  dex_mode=$(resolve_dex_mode /a\  echo "CI masked prototype selected $dex_mode" >&2; return 1' \
-    "$root/deploy/install.sh" >"$fixture/old-load-guard.sh"
+    "$source/deploy/install.sh" >"$fixture/old-load-guard.sh"
 [[ $(grep -Fc 'CI masked prototype selected' "$fixture/old-load-guard.sh") == 1 ]]
 if bash "$fixture/old-load-guard.sh" --package "$fixture/release-1" >"$fixture/out" 2>&1; then exit 1; fi
 grep -Fx 'CI masked prototype selected on' "$fixture/out"
@@ -822,7 +833,7 @@ echo 'Masking DEX unit preserves /dev/null symlink across upgrades and warns com
 rm -f "$unitdir/$dex.service"
 systemctl daemon-reload
 systemctl mask "$dex"
-bash "$root/deploy/install.sh" --package "$fixture/release-1" >"$fixture/out" 2>&1
+bash "$source/deploy/install.sh" --package "$fixture/release-1" >"$fixture/out" 2>&1
 [[ -L "$unitdir/$dex.service" && "$(readlink -- "$unitdir/$dex.service")" == /dev/null ]]
 [[ $(systemctl show -p UnitFileState --value "$dex") == masked ]]
 grep -q '如需兼容旧版原型可先 systemctl unmask' "$fixture/out"
@@ -919,7 +930,7 @@ dex_probe "$app/dex"
 assert_page v99.1.13
 cp "$fixture/good-dex" "$source/src/dex/main.ts"
 echo 'A configured instance repairs metadata-only drift; a legacy unit works without certifying delivery'
-printf '4567890\n\n\n' | bash "$root/deploy/install.sh" --package "$fixture/release-13" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
+printf '4567890\n\n\n' | bash "$source/deploy/install.sh" --package "$fixture/release-13" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
 dex_before=$(pid "$dex"); key_identity=$(stat -c '%i:%z' "$dex_conf/keys.env")
 chmod 600 "$dex_conf/keys.env"
 [[ $(stat -c '%i:%z' "$dex_conf/keys.env") != "$key_identity" ]]
@@ -940,7 +951,7 @@ install_release 93
 cp -- "$fixture/modern-dex.service" "$source/deploy/$dex.service"
 install_release 13
 cmp -s "$dex_conf/keys.env" <(tr '\0' '\n' <"/proc/$(pid "$dex")/environ" | grep '^TP_DEX_KEYS=')
-bash "$root/deploy/install.sh" --package "$fixture/release-13" --unset-dex-keys >"$fixture/out" 2>&1
+bash "$source/deploy/install.sh" --package "$fixture/release-13" --unset-dex-keys >"$fixture/out" 2>&1
 fi
 
 if runs execution; then
@@ -964,7 +975,7 @@ grep -q '无变化' "$fixture/out"
 
 echo 'A control activation that exits keeps the execution PID and restores the known-good page and control code'
 printf '%s\n\n%s\n' 3456789 0x00000000000000000000000000000000000E0E0E |
-  bash "$root/deploy/install.sh" --package "$fixture/release-6" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
+  bash "$source/deploy/install.sh" --package "$fixture/release-6" --set-dex-keys --dex-keys-stdin >"$fixture/out" 2>&1
 cp -p "$dex_conf/keys.env" "$fixture/pre-control-keys"
 dex_before=$(pid "$dex")
 journalctl --sync
@@ -984,7 +995,7 @@ journalctl --sync
 [[ $(journalctl -q -u "$dex" --after-cursor="$dex_cursor" --grep '^DEX 价差服务已就绪$' --no-pager -o cat | wc -l) == 2 ]]
 journalctl -q -u "$dex" "_PID=$dex_after" --no-pager -o cat | grep -Fq '场所账户：已取到 2 个场所'
 dex_probe "$app/dex"
-bash "$root/deploy/install.sh" --package "$fixture/release-6" --unset-dex-keys >"$fixture/out" 2>&1
+bash "$source/deploy/install.sh" --package "$fixture/release-6" --unset-dex-keys >"$fixture/out" 2>&1
 assert_page v99.1.6
 control_pid=$(pid "$control")
 cp "$fixture/good-control" "$source/src/control/main.ts"
@@ -1062,7 +1073,7 @@ cat >"$unitdir/$service-update.service.d/ci-probe.conf" <<UNIT
 [Service]
 Environment="PATH=$PATH" "TP_WORKBENCH_ENV=$TP_WORKBENCH_ENV" CI_UPDATE_PARENT_ONLY=fixture
 ExecStartPre=$fixture/check-helper-env
-ExecStartPost=/usr/bin/bash $root/deploy/install.sh --package $fixture/release-8
+ExecStartPost=/usr/bin/bash $source/deploy/install.sh --package $fixture/release-8
 UNIT
 systemctl daemon-reload
 systemctl start "$service-update.service"
@@ -1109,8 +1120,8 @@ for arg in "$@"; do
       for ((attempt=0; attempt<1200; attempt++)); do [[ ! -e "$TP_CI_FIXTURE/cli-finished" ]] || break; sleep 0.1; done
       [[ -e "$TP_CI_FIXTURE/cli-finished" ]] || exit 1
       cp -- "$TP_CI_FIXTURE/release-90/install.sh" "${!#}"; exit ;;
-    */download/v99.1.90/SHA256SUMS|*/download/v99.1.90/trading-platform.tar.gz) cp -- "$TP_CI_FIXTURE/release-90/${arg##*/}" "${!#}"; exit ;;
-    */download/v99.1.8/SHA256SUMS|*/download/v99.1.8/trading-platform.tar.gz) cp -- "$TP_CI_FIXTURE/release-8/${arg##*/}" "${!#}"; exit ;;
+    */download/v99.1.90/SHA256SUMS|*/download/v99.1.90/SHA256SUMS.sig|*/download/v99.1.90/trading-platform.tar.gz) cp -- "$TP_CI_FIXTURE/release-90/${arg##*/}" "${!#}"; exit ;;
+    */download/v99.1.8/SHA256SUMS|*/download/v99.1.8/SHA256SUMS.sig|*/download/v99.1.8/trading-platform.tar.gz) cp -- "$TP_CI_FIXTURE/release-8/${arg##*/}" "${!#}"; exit ;;
   esac
 done
 exit 1
@@ -1136,7 +1147,7 @@ node -e 'const r=JSON.parse(require("fs").readFileSync(process.argv[1])); if(r.p
 assert_page v99.1.91
 restore_opt
 rm -- "$unitdir/$service-update.service.d/ci-legacy.conf"; rmdir "$unitdir/$service-update.service.d"; systemctl daemon-reload
-TP_CI_FIXTURE="$fixture" PATH="$fixture/legacy-update-bin:$PATH" bash "$root/deploy/install.sh" --version v99.1.8 >"$fixture/out" 2>&1
+TP_CI_FIXTURE="$fixture" PATH="$fixture/legacy-update-bin:$PATH" bash "$source/deploy/install.sh" --version v99.1.8 >"$fixture/out" 2>&1
 assert_page v99.1.8
 echo 'Downgrade frees TCP for the original unit and can migrate forward again'
 before_legacy=$(readlink "$app/current")
@@ -1145,7 +1156,7 @@ grep -Fq -- '--upgrade-from' "$fixture/out"
 [[ $(readlink "$app/current") == "$before_legacy" ]]
 # Downgrading to v0.63.0-v0.66.0 requires dropping monitor.goldoil (introduced in v0.74.0) when scenario=all ran page_import.
 node -e 'const fs=require("fs"),p=process.argv[1],c=JSON.parse(fs.readFileSync(p,"utf8")); if(c.monitor&&Object.hasOwn(c.monitor,"goldoil")){delete c.monitor.goldoil; fs.writeFileSync(p,JSON.stringify(c,null,2)+"\n");}' "$conf/config.json"
-bash "$root/deploy/install.sh" --package "$old" >"$fixture/out" 2>&1
+bash "$source/deploy/install.sh" --package "$old" >"$fixture/out" 2>&1
 [[ ! -e "$unitdir/$control.service" && ! -e "$app/control" && ! -e /run/trading-platform/execution.sock ]]
 assert_market_absent
 grep -qF "PathChanged=$handoff/update-request.json" "$unitdir/$service-update.path"
@@ -1168,7 +1179,7 @@ dex_probe "$app/dex"
 [[ $(cat "$app/.dex-db") == dex && $(dex_db_rows "$dex" "$dex_state") == 37 ]]
 echo 'Removing the market service still succeeds after an unrelated user joins its socket group'
 useradd --system --no-user-group --gid "$market-ipc" --no-create-home --shell /usr/sbin/nologin "$extra_user"
-bash "$root/deploy/install.sh" --package "$dual" >"$fixture/out" 2>&1
+bash "$source/deploy/install.sh" --package "$dual" >"$fixture/out" 2>&1
 login
 assert_page v0.64.0
 assert_market_absent
@@ -1190,15 +1201,15 @@ tar -xzf "$dual/trading-platform.tar.gz" -C "$broken_dual/source"
 # An unsuccessful ExecStartPre fails the real systemctl restart job immediately, before the 90-second health wait.
 printf '\n[Service]\nExecStartPre=/bin/false\nRestart=no\n' >>"$broken_dual/source/trading-platform/deploy/$service.service"
 tar -C "$broken_dual/source" -cf - trading-platform | gzip -n -1 >"$broken_dual/trading-platform.tar.gz"
-(cd "$broken_dual" && sha256sum trading-platform.tar.gz >SHA256SUMS)
-if bash "$root/deploy/install.sh" --package "$broken_dual" >"$fixture/out" 2>&1; then echo 'Broken downgrade accepted' >&2; exit 1; fi
+ci_sign_release "$broken_dual" "${dual##*/}" trading-platform.tar.gz
+if bash "$source/deploy/install.sh" --package "$broken_dual" >"$fixture/out" 2>&1; then echo 'Broken downgrade accepted' >&2; exit 1; fi
 systemctl is-failed --quiet "$service"
 grep -Fxq 'ExecStartPre=/bin/false' "$unitdir/$service.service"
 grep -Fq '上一版本 v99.1.8 的行情账户未通过核验，无法重新启用' "$fixture/out"
 [[ $(cat "$app/.deployment/current") == "$last_good" && $(readlink "$app/current") != "$last_good" ]]
 assert_market_absent
 # The known-good two-process package can recover execution without granting the unrelated UID any new access.
-bash "$root/deploy/install.sh" --package "$dual" >"$fixture/out" 2>&1
+bash "$source/deploy/install.sh" --package "$dual" >"$fixture/out" 2>&1
 login
 assert_page v0.64.0
 assert_market_absent
@@ -1347,7 +1358,7 @@ systemctl reset-failed "$service-crowdsec.service"
 systemctl start "$service-crowdsec.service"
 grep -Fq '"packets":42' "$snapshot"
 echo 'Roll back to the last two-process release and upgrade to the independent market again'
-bash "$root/deploy/install.sh" --package "$previous" >"$fixture/out" 2>&1
+bash "$source/deploy/install.sh" --package "$previous" >"$fixture/out" 2>&1
 [[ ! -e "$unitdir/$service-crowdsec.timer" && ! -e "$unitdir/$service-crowdsec.service" && ! -e "$snapshot" ]]
 [[ -f "$observer_dir/unrelated" ]]
 rm "$observer_dir/unrelated"
@@ -1399,7 +1410,7 @@ JS
   [[ ! -e "$data/$cooldown" ]] && cmp -s "$expected_var" "$market_state/$cooldown"
   systemctl kill --signal=SIGKILL "$market"
   systemctl stop "$market"
-  bash "$root/deploy/install.sh" --package "$legacy_var" >"$fixture/out" 2>&1
+  bash "$source/deploy/install.sh" --package "$legacy_var" >"$fixture/out" 2>&1
   cmp -s "$expected_var" "$data/$cooldown"
   [[ $(stat -c '%U:%a' "$data/$cooldown") == "$service:600" ]]
 
@@ -1444,7 +1455,7 @@ ExecStopPost=/bin/sh -ec 'echo fixture > "$data/read-token.json"'
 ExecStartPre=/usr/bin/test ! -e $data/read-token.json
 UNIT
   systemctl daemon-reload
-  printf 'fixture-password-only\n' | bash "$root/deploy/install.sh" --set-password --password-stdin >"$fixture/out" 2>&1
+  printf 'fixture-password-only\n' | bash "$source/deploy/install.sh" --set-password --password-stdin >"$fixture/out" 2>&1
   [[ $(readonly_status before) == 401 && ! -e $data/read-token.json && ! -e $app/.revoking-read-tokens ]]
   rm -- "$unitdir/$service.service.d/90-ci-password.conf"
   systemctl daemon-reload
@@ -1468,7 +1479,7 @@ ExecStartPre=/bin/sh -ec 'echo attempt >> "$data/ci-password-starts"'
 ExecStopPost=/bin/sh -ec 'echo fixture > "$data/read-token.json"'
 UNIT
   systemctl daemon-reload
-  if printf 'fixture-password-second\n' | bash "$root/deploy/install.sh" --set-password --password-stdin >"$fixture/out" 2>&1; then exit 1; fi
+  if printf 'fixture-password-second\n' | bash "$source/deploy/install.sh" --set-password --password-stdin >"$fixture/out" 2>&1; then exit 1; fi
   grep -Fq '已恢复设置密码前的配置文件' "$fixture/out"
   [[ $(sha256sum -- "$conf/login-password") == "$saved_password" && $(stat -c %a "$conf/login-password") == 600 ]]
   [[ $(wc -l <"$data/ci-password-starts") == 2 && -f $app/.revoking-read-tokens && -f $data/.read-token-start-pending ]]
@@ -1477,7 +1488,7 @@ UNIT
   setfacl --restore="$fixture/password-dirs.acl"
   rm -- "$unitdir/$service.service.d/99-ci-password-missing.conf"
   systemctl daemon-reload
-  bash "$root/deploy/install.sh" >"$fixture/out" 2>&1
+  bash "$source/deploy/install.sh" >"$fixture/out" 2>&1
   [[ $(readonly_status after) == 401 && ! -e $app/.revoking-read-tokens && ! -e $data/.read-token-start-pending ]]
   curl --noproxy '*' -fsS --max-time 3 -c "$fixture/cookie" -o /dev/null -d 'password=fixture-password-only' "$(url /login)"
   issue_fixture_token recovered

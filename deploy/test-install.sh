@@ -15,11 +15,16 @@ part_is() { [[ $part == all || $part == "$1" ]]; }
 root=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+# shellcheck source=deploy/ci-sign-fixture.sh
+source "$root/deploy/ci-sign-fixture.sh"
+ci_init_signer "$tmp"
+# Keep the offline releases distinct from the real, pinned pre-signature rollback.
+base_tag=v9999.0.0
 export TP_TEST_MODE=1 TP_NODE_BIN TP_APP_DIR="$tmp/opt" TP_CONF_DIR="$tmp/etc" TP_DATA_DIR="$tmp/var" TP_UNIT_FILE="$tmp/unit.service" TP_IMPORT_DIR="$tmp/import" TP_UPDATE_DIR="$tmp/update" TP_DEX_CONF_DIR="$tmp/etc-dex"
 TP_NODE_BIN=$(command -v node)
 # Every install.sh run starts node on the same release files; the compile cache saves re-parsing them each time.
 export NODE_COMPILE_CACHE=${NODE_COMPILE_CACHE:-$tmp/node-compile-cache}
-install_sh="$root/deploy/install.sh"
+install_sh="$tmp/a/install.sh"
 failures=0
 check() { if eval "$2"; then printf 'ok   %s\n' "$1"; else printf 'FAIL %s\n' "$1"; if [[ -f "$tmp/out" ]]; then tail -n 8 "$tmp/out"; fi; failures=$((failures + 1)); fi; }
 run() { bash "$install_sh" "$@" >"$tmp/out" 2>&1; }
@@ -64,23 +69,21 @@ prepare() { run "$@" || { printf '前置步骤失败：%s\n' "$*"; cat "$tmp/out
 dex_account=7654321
 dex_address=0x00000000000000000000000000000000000E0E0E
 copy_source_tree() {
-  local dest=$1
+  local dest=$1 tag=${2:-$base_tag}
   mkdir -p "$dest/deploy/main-watch" && cp "$root/deploy/main-watch/main_watch.py" "$dest/deploy/main-watch/"
   cp -R "$root/src" "$root/package.json" "$root/README.md" "$dest/"
+  node -e 'const fs=require("fs"),file=process.argv[1],pkg=JSON.parse(fs.readFileSync(file)); pkg.version=process.argv[2]; fs.writeFileSync(file,JSON.stringify(pkg));' "$dest/package.json" "${tag#v}"
   mkdir -p "$dest/web" && cp -R "$root/web/dist" "$dest/web/"
   mkdir -p "$dest/scripts" && cp "$root/scripts/variational-balance.py" "$root/scripts/variational-request.py" "$root/scripts/import-workbook.py" "$root/scripts/apyx-rollback-config.ts" "$dest/scripts/"
   cp "$root/deploy/"{package.sh,component-digests.mjs,install.sh,install-watch.sh,install-mev-worker.sh,trading-platform-crowdsec.service,trading-platform-crowdsec.timer,trading-platform.service,trading-platform-control.service,trading-platform-market.service,trading-platform-dex.service,trading-platform-mev-worker.service,trading-platform-import.service,trading-platform-import.path,trading-platform-update.service,trading-platform-update.path,config.example.json,secrets.example.json} "$dest/deploy/"
+  ci_pin_fixture_key "$dest/deploy/"{install.sh,install-watch.sh,install-mev-worker.sh} "$dest/src/service/update-helper.ts"
 }
 
+copy_source_tree "$tmp/src-a"
+if ! part_is 1; then fast_gzip "$tmp/src-a"; fi
+bash "$tmp/src-a/deploy/package.sh" "$tmp/a" >/dev/null
 if part_is 1; then
-  bash "$root/deploy/package.sh" "$tmp/a" >/dev/null
-else
-  copy_source_tree "$tmp/src-a"
-  fast_gzip "$tmp/src-a"
-  bash "$tmp/src-a/deploy/package.sh" "$tmp/a" >/dev/null
-fi
-if part_is 1; then
-bash "$root/deploy/package.sh" "$tmp/a2" >/dev/null
+bash "$tmp/src-a/deploy/package.sh" "$tmp/a2" >/dev/null
 check '同一源码打出的包校验和相同' 'cmp -s "$tmp/a/SHA256SUMS" "$tmp/a2/SHA256SUMS"'
 tar -tzf "$tmp/a/trading-platform.tar.gz" >"$tmp/a.list"
 check '发布包含 CrowdSec 只读采集器和定时单元' '[[ $(grep -Exc "trading-platform/(src/service/crowdsec-collector\.ts|deploy/trading-platform-crowdsec\.(service|timer))" "$tmp/a.list") == 3 ]]'
@@ -106,16 +109,17 @@ sed -i "1i import '../mev-worker/server.ts';" "$tmp/fp5/src/service/main.ts"
 check '执行面导入 src/mev-worker 运行时时打包失败并说明原因' '! node "$root/deploy/component-digests.mjs" "$tmp/fp5" >"$tmp/fp5.out" 2>&1 && grep -Fq "执行面不得导入独立 MEV Worker 运行时" "$tmp/fp5.out"'
 check '发布包含原表转换脚本（资产 A-6）' 'grep -q "/scripts/import-workbook.py$" "$tmp/a.list"'
 check '发布包含 Apyx 回滚清理脚本（docs/apyx.md §11.1）' 'grep -q "/scripts/apyx-rollback-config.ts$" "$tmp/a.list"'
-check '发布文件含巡检与 MEV Worker 安装脚本，且与源码、校验清单一致' 'cmp -s "$root/deploy/install-watch.sh" "$tmp/a/install-watch.sh" && cmp -s "$root/deploy/install-mev-worker.sh" "$tmp/a/install-mev-worker.sh" && cmp -s "$root/deploy/main-watch/main_watch.py" "$tmp/a/main_watch.py" && (cd "$tmp/a" && sha256sum -c --quiet SHA256SUMS) && [[ "$(wc -l <"$tmp/a/SHA256SUMS")" == 5 ]]'
+check '发布文件含巡检与 MEV Worker 安装脚本，且与源码、校验清单一致' 'cmp -s "$tmp/src-a/deploy/install-watch.sh" "$tmp/a/install-watch.sh" && cmp -s "$tmp/src-a/deploy/install-mev-worker.sh" "$tmp/a/install-mev-worker.sh" && cmp -s "$root/deploy/main-watch/main_watch.py" "$tmp/a/main_watch.py" && (cd "$tmp/a" && sha256sum -c --quiet SHA256SUMS) && [[ "$(wc -l <"$tmp/a/SHA256SUMS")" == 5 ]]'
 fi
+ci_sign_release "$tmp/a" "$base_tag"
 
 if part_is 1 || part_is 5 || part_is 6; then
 # A second package with different contents, for the upgrade; part 1 derives the release without the update helper from it.
-copy_source_tree "$tmp/src-b"
+copy_source_tree "$tmp/src-b" v9999.0.2
 printf '\n升级测试\n' >>"$tmp/src-b/README.md"
-node -e 'const fs=require("fs"),file=process.argv[1],pkg=JSON.parse(fs.readFileSync(file)); pkg.version="9999.0.2"; fs.writeFileSync(file,JSON.stringify(pkg));' "$tmp/src-b/package.json"
 fast_gzip "$tmp/src-b"
 bash "$tmp/src-b/deploy/package.sh" "$tmp/b" >/dev/null
+ci_sign_release "$tmp/b" v9999.0.2
 fi
 if part_is 2 || part_is 3 || part_is 6 || part_is 8; then
 # A program whose config check always fails: the files a run changes are put back, the old release stays current.
@@ -123,6 +127,7 @@ copy_source_tree "$tmp/src-c"
 sed -i "s|if (values\['check-config'\]) {|if (values['check-config']) { throw new Error('测试：配置检查失败');|" "$tmp/src-c/src/service/main.ts"
 fast_gzip "$tmp/src-c"
 bash "$tmp/src-c/deploy/package.sh" "$tmp/c" >/dev/null
+ci_sign_release "$tmp/c" "$base_tag"
 fi
 
 run --package "$tmp/a" && status=0 || status=$?
@@ -140,6 +145,65 @@ check 'systemd 单元已填入路径' '! grep -q "@" "$TP_UNIT_FILE" && grep -q 
 check '行情单元只接收专用环境，通过独立通信组向执行账户提供套接字' '! grep -q "@" "$tmp/trading-platform-market.service" && grep -Fqx "Group=trading-platform-market-ipc" "$tmp/trading-platform-market.service" && grep -Fqx "ExecStart=$TP_NODE_BIN $TP_APP_DIR/market/src/market/main.ts --socket /run/trading-platform-market/market.sock" "$tmp/trading-platform-market.service" && grep -Fqx "EnvironmentFile=-$TP_APP_DIR/market.env" "$tmp/trading-platform-market.service" && grep -Fq -- "--market-socket /run/trading-platform-market/market.sock" "$TP_UNIT_FILE" && [[ $(stat -c %a "$TP_APP_DIR/market.env") == 600 ]]'
 check 'DEX 价差单元以专用账户运行、状态目录 700，执行单元加入其通信组并带套接字参数' '! grep -q "@" "$tmp/trading-platform-dex.service" && grep -Fqx "User=trading-platform-dex" "$tmp/trading-platform-dex.service" && grep -Fqx "Group=trading-platform-dex-ipc" "$tmp/trading-platform-dex.service" && grep -Fqx "StateDirectoryMode=0700" "$tmp/trading-platform-dex.service" && grep -Fqx "ExecStart=$TP_NODE_BIN $TP_APP_DIR/dex/src/dex/main.ts --socket /run/trading-platform-dex/dex.sock --state-dir /var/lib/trading-platform-dex --keys-file $TP_DEX_CONF_DIR/keys.env" "$tmp/trading-platform-dex.service" && grep -Fqx "EnvironmentFile=-$TP_DEX_CONF_DIR/keys.env" "$tmp/trading-platform-dex.service" && grep -Fq "InaccessiblePaths=$TP_CONF_DIR $TP_DATA_DIR" "$tmp/trading-platform-dex.service" && grep -Fq -- "--dex-socket /run/trading-platform-dex/dex.sock" "$TP_UNIT_FILE" && grep -q "^SupplementaryGroups=.*trading-platform-dex-ipc" "$TP_UNIT_FILE" && [[ $(stat -c %a "$TP_APP_DIR/dex.env") == 600 && -n "$(cat "$TP_APP_DIR/.deployment/dex")" ]]'
 first=$(readlink -f "$TP_APP_DIR/current")
+
+if part_is 1; then
+# a2 contains the same bytes as the cached installation. Missing signatures must still fail.
+cp "$tmp/a/SHA256SUMS" "$tmp/a2/"
+run --package "$tmp/a2" && status=0 || status=$?
+check '程序包命中缓存仍拒绝缺签名的清单' '[[ $status -ne 0 && $(readlink -f "$TP_APP_DIR/current") == "$first" ]] && grep -Eq "签名|SHA256SUMS\.sig" "$tmp/out"'
+other_digest=$(sha256sum <"$tmp/b/SHA256SUMS")
+TP_VERIFIED_SUMS_SHA256=${other_digest%% *} run --package "$tmp/a" && status=0 || status=$?
+check '两次下载的清单都有效但内容不同，拒绝切换' '[[ $status -ne 0 && $(readlink -f "$TP_APP_DIR/current") == "$first" ]] && grep -q "清单与更新助手验证的摘要不一致" "$tmp/out"'
+# Replace both the package and its digest with another valid build, replaying a's signature.
+cp "$tmp/a/SHA256SUMS.sig" "$tmp/b/trading-platform.tar.gz" "$tmp/a2/"
+(cd "$tmp/a2" && { head -n1 "$tmp/a/SHA256SUMS"; sha256sum trading-platform.tar.gz install.sh install-watch.sh install-mev-worker.sh main_watch.py; } >SHA256SUMS)
+run --package "$tmp/a2" && status=0 || status=$?
+check '同时替换程序包和清单中的摘要仍无法通过验签' '[[ $status -ne 0 && $(readlink -f "$TP_APP_DIR/current") == "$first" ]] && grep -q "签名" "$tmp/out"'
+ci_sign_release "$tmp/a2" "$base_tag" trading-platform.tar.gz install.sh
+run --package "$tmp/a2" && status=0 || status=$?
+check '签名有效但包内版本与清单不符时保留原版本' '[[ $status -ne 0 && $(readlink -f "$TP_APP_DIR/current") == "$first" ]] && grep -q "程序包版本.*不一致" "$tmp/out"'
+
+# Exercise the actual one-line bootstrap, with three harmless installers and no network or privilege change.
+boot="$tmp/bootstrap"
+mkdir -p "$boot/bin" "$boot/assets" "$boot/site"
+cp "$root/deploy/bootstrap.sh" "$boot/"
+ci_pin_fixture_key "$boot/bootstrap.sh"
+cat >"$boot/bin/curl" <<'SH'
+#!/usr/bin/env bash
+set -eu
+for arg in "$@"; do
+  case "$arg" in
+    */latest/download/SHA256SUMS|*/latest/download/SHA256SUMS.sig|*/download/"$TP_BOOT_TAG"/install*.sh)
+      cp -- "$TP_BOOT_ASSETS/${arg##*/}" "${!#}"; exit ;;
+  esac
+done
+exit 1
+SH
+printf '%s\n' '#!/bin/bash' 'exec "$@"' >"$boot/bin/sudo"
+chmod +x "$boot/bin/"{curl,sudo}
+for name in install.sh install-watch.sh install-mev-worker.sh; do
+  printf '%s\n' 'read -r input' 'printf "%s\\n" "${0##*/} $* $input" >ran' >"$boot/assets/$name"
+done
+ci_sign_release "$boot/assets" "$base_tag" install.sh install-watch.sh install-mev-worker.sh
+bootstrap_fixture() (
+  cd "$boot/site" || exit 1
+  TP_BOOT_ASSETS="$boot/assets" TP_BOOT_TAG="$base_tag" PATH="$boot/bin:$PATH" bash "$boot/bootstrap.sh" "$@" <<<fixture >"$tmp/out" 2>&1
+)
+for name in install.sh install-watch.sh install-mev-worker.sh; do
+  bootstrap_fixture "$name" && status=0 || status=$?
+  check "引导器核验 $name 并传入清单版本" '[[ $status -eq 0 && $(cat "$boot/site/ran") == "$name --version $base_tag fixture" ]] && cmp -s "$boot/assets/$name" "$boot/site/$name"'
+done
+bootstrap_fixture install.sh --set-password --password-stdin && status=0 || status=$?
+check '引导器保留仅修改配置的参数与标准输入' '[[ $status -eq 0 && $(cat "$boot/site/ran") == "install.sh --set-password --password-stdin fixture" ]]'
+rm -f "$boot/site/ran"
+cp "$boot/site/install.sh" "$boot/original"
+printf '\n# altered\n' >>"$boot/assets/install.sh"
+bootstrap_fixture install.sh && status=0 || status=$?
+check '引导器拒绝被替换的安装器，保留本地副本' '[[ $status -ne 0 && ! -e "$boot/site/ran" ]] && cmp -s "$boot/original" "$boot/site/install.sh"'
+(cd "$boot/assets" && { head -n1 SHA256SUMS; sha256sum install.sh install-watch.sh install-mev-worker.sh; } >forged && mv forged SHA256SUMS)
+bootstrap_fixture install.sh && status=0 || status=$?
+check '引导器拒绝同时被替换的安装器和清单' '[[ $status -ne 0 && ! -e "$boot/site/ran" ]] && cmp -s "$boot/original" "$boot/site/install.sh"'
+fi
 
 if part_is 4; then
 for unsafe_queue in "$TP_APP_DIR/releases" "$TP_APP_DIR/runtime/updates" "$TP_CONF_DIR/queue" "$TP_DATA_DIR/queue" "$TP_IMPORT_DIR/queue" "/run/trading-platform-market/update" "$tmp"; do
@@ -278,6 +342,7 @@ arm --package "$tmp/a" >/dev/null && [[ -f "$TP_APP_DIR/.update-helper" ]]
 mkdir -p "$tmp/src-d" && cp -R "$tmp/src-b/." "$tmp/src-d/" && rm "$tmp/src-d/src/service/update-helper.ts"
 printf '\n没有在线更新助手\n' >>"$tmp/src-d/README.md"
 bash "$tmp/src-d/deploy/package.sh" "$tmp/d" >/dev/null
+ci_sign_release "$tmp/d" v9999.0.2
 arm --package "$tmp/d" && status=0 || status=$?
 check '装没有在线更新助手的版本时删掉就绪标记、保留单元' '[[ $status -eq 0 && ! -e "$TP_APP_DIR/.update-helper" && -f "$tmp/trading-platform-update.path" ]]'
 rm -f "$tmp/trading-platform-update.path" && ln -s /dev/null "$tmp/trading-platform-update.path"
@@ -317,7 +382,7 @@ cat >"$tmp/release-bin/curl" <<'SH'
 #!/usr/bin/env bash
 set -eu
 for arg in "$@"; do
-  case "$arg" in */download/*/SHA256SUMS|*/download/*/install.sh|*/download/*/trading-platform.tar.gz) cp -- "$TP_FIXTURE_ASSETS/${arg##*/}" "${!#}"; exit; esac
+  case "$arg" in */download/*/SHA256SUMS|*/download/*/SHA256SUMS.sig|*/download/*/install.sh|*/download/*/trading-platform.tar.gz) cp -- "$TP_FIXTURE_ASSETS/${arg##*/}" "${!#}"; exit; esac
 done
 exit 1
 SH
@@ -354,8 +419,10 @@ assert_page_dirs() {
   grep -Fq -- "--keys-file $TP_DEX_CONF_DIR/keys.env" "$unit_dir/trading-platform-dex.service"
 }
 read -r original_tag _ <"$first/VERSION"
+run_release "$tmp/b" --version v9999.0.3 && status=0 || status=$?
+check '命令行指定版本时拒绝另一版本的有效签名' '[[ $status -ne 0 && "$(readlink -f "$TP_APP_DIR/current")" == "$first" ]] && grep -q "清单版本.*不一致" "$tmp/out"'
 run_release "$tmp/b" --version v9999.0.3 --upgrade-from "$original_tag" && status=0 || status=$?
-check '页面核对实际程序包版本，包与目标不符时保留原版' '[[ $status -ne 0 && "$(readlink -f "$TP_APP_DIR/current")" == "$first" ]] && grep -q "与页面确认的.*不一致" "$tmp/out"'
+check '页面确认的目标与签名清单不符时保留原版' '[[ $status -ne 0 && "$(readlink -f "$TP_APP_DIR/current")" == "$first" ]] && grep -q "与页面确认的.*不一致" "$tmp/out"'
 for dropped in TP_CONF_DIR TP_DATA_DIR TP_IMPORT_DIR TP_UPDATE_DIR TP_DEX_CONF_DIR; do
   page_release failed "$dropped"
   check "子进程缺失 $dropped 时拒绝更新并保留原版本" '[[ $(readlink -f "$TP_APP_DIR/current") == "$first" ]]'
@@ -523,6 +590,7 @@ copy_source_tree "$tmp/src-d"
 sed -i "s|if (values\['check-config'\]) {|if (values['check-config']) { (await import('node:fs')).writeFileSync(process.env.TP_TEST_MARK, ''); await new Promise(resolve => setTimeout(resolve, 1500));|" "$tmp/src-d/src/service/main.ts"
 fast_gzip "$tmp/src-d"
 bash "$tmp/src-d/deploy/package.sh" "$tmp/d" >/dev/null
+ci_sign_release "$tmp/d" "$base_tag"
 rm -f "$tmp/mark"
 TP_TEST_MARK="$tmp/mark" TP_WORKBENCH_ENV="$tmp/wb/workbench.env" bash "$install_sh" --package "$tmp/d" --import-workbench --oil >"$tmp/out" 2>&1 &
 pid=$!
@@ -686,16 +754,21 @@ run_mev_worker_checks() {
   local -x MEV_WORKER_APP_DIR="$mw_app" MEV_WORKER_CONF_DIR="$mw_etc" MEV_WORKER_DATA_DIR="$mw_var" MEV_WORKER_UNIT_FILE="$mw_unit"
   local -x TMPDIR="$tmp" NODE_COMPILE_CACHE="$tmp/node-compile-cache"
   check 'install-mev-worker.sh 语法正确' 'bash -n "$root/deploy/install-mev-worker.sh"'
-  printf '%s\n\n' "$mev_key" | bash "$root/deploy/install-mev-worker.sh" --package "$package" --owner "$mev_owner" --rpc-url "$mev_rpc" --worker-id node-01 --reth-group reth --key-stdin >"$tmp/out" 2>&1 && status=0 || status=$?
+  printf '%s\n\n' "$mev_key" | bash "$package/install-mev-worker.sh" --package "$package" --owner "$mev_owner" --rpc-url "$mev_rpc" --worker-id node-01 --reth-group reth --key-stdin >"$tmp/out" 2>&1 && status=0 || status=$?
   check 'install-mev-worker.sh 首次安装生成 LoadCredential 单元与 0600 密钥（不回显私钥）' '[[ $status -eq 0 ]] && grep -q "LoadCredential=secrets:$mw_etc/secrets.json" "$mw_unit" && grep -q "SupplementaryGroups=reth" "$mw_unit" && [[ "$(stat -c %a "$mw_etc/secrets.json")" == 600 ]] && ! grep -q "${mev_key#0x}" "$tmp/out" "$mw_unit" "$mw_etc/config.json"'
-  bash "$root/deploy/install-mev-worker.sh" --package "$package" >"$tmp/out" 2>&1 && status=0 || status=$?
+  bash "$package/install-mev-worker.sh" --package "$package" >"$tmp/out" 2>&1 && status=0 || status=$?
   check 'install-mev-worker.sh 重复执行无变化时增量跳过' '[[ $status -eq 0 ]] && grep -q "无变化" "$tmp/out"'
-  printf 'bad-token\n' | bash "$root/deploy/install-mev-worker.sh" --package "$package" --control-token-stdin >"$tmp/out" 2>&1 && status=0 || status=$?
+  mkdir "$tmp/altered"
+  cp "$package/"{trading-platform.tar.gz,SHA256SUMS,SHA256SUMS.sig} "$tmp/altered/"
+  sed -i '1s/.$/a/' "$tmp/altered/SHA256SUMS"
+  bash "$package/install-mev-worker.sh" --package "$tmp/altered" >"$tmp/out" 2>&1 && status=0 || status=$?
+  check 'MEV Worker 命中缓存仍拒绝篡改过的发布清单' '[[ $status -ne 0 ]] && grep -q "签名" "$tmp/out"'
+  printf 'bad-token\n' | bash "$package/install-mev-worker.sh" --package "$package" --control-token-stdin >"$tmp/out" 2>&1 && status=0 || status=$?
   check 'install-mev-worker.sh 校验失败时保留原密钥文件' '[[ $status -ne 0 ]] && ! grep -q "bad-token" "$mw_etc/secrets.json"'
   mw_token2=mev_ctrl_token_rotated_9876543210abcdefghijklmnopqrstuvwxyz
-  printf '%s\n' "$mw_token2" | bash "$root/deploy/install-mev-worker.sh" --package "$package" --control-token-stdin >"$tmp/out" 2>&1 && status=0 || status=$?
+  printf '%s\n' "$mw_token2" | bash "$package/install-mev-worker.sh" --package "$package" --control-token-stdin >"$tmp/out" 2>&1 && status=0 || status=$?
   check 'install-mev-worker.sh --control-token-stdin 仅轮换令牌并保留私钥' '[[ $status -eq 0 ]] && grep -q "$mw_token2" "$mw_etc/secrets.json" && grep -q "$mev_key" "$mw_etc/secrets.json" && ! grep -q "$mw_token2" "$tmp/out"'
-  bash "$root/deploy/install-mev-worker.sh" --uninstall >"$tmp/out" 2>&1 && status=0 || status=$?
+  bash "$package/install-mev-worker.sh" --uninstall >"$tmp/out" 2>&1 && status=0 || status=$?
   check 'install-mev-worker.sh --uninstall 移除服务与程序并保留配置与数据目录' '[[ $status -eq 0 && ! -e "$mw_unit" && ! -e "$mw_app" && -f "$mw_etc/secrets.json" && -d "$mw_var" ]]'
 }
 if [[ $part == 8 ]]; then start_install_batch "$tmp/mw" run_mev_worker_checks; fi

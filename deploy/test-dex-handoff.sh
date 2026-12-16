@@ -5,7 +5,7 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then echo 'Run deploy/test-platform-systemd.
 
 before_split="$fixture/v0.89.0"
 download_release "$before_split"
-bash "$root/deploy/install.sh" --package "$before_split" >"$fixture/out" 2>&1
+bash "$source/deploy/install.sh" --package "$before_split" >"$fixture/out" 2>&1
 login
 assert_page v0.89.0
 echo 'Checking interrupted DEX database handoffs from and to the last in-process writer'
@@ -124,12 +124,12 @@ copy_dex_db() {
 SH
 # shellcheck disable=SC2016  # Match literal commands in the installer, not the current shell's variables.
 for anchor in 'set_dex_db() {' 'copy_dex_db() {' '"$NODE_BIN" "$tool" import --dir'; do
-  [[ $(grep -Fc "$anchor" "$root/deploy/install.sh") == 1 ]]
+  [[ $(grep -Fc "$anchor" "$source/deploy/install.sh") == 1 ]]
 done
 # shellcheck disable=SC2016
 sed -e 's/^set_dex_db()/ci_set_owner()/' -e 's/^copy_dex_db()/ci_copy_database()/' \
   -e 's|"\$NODE_BIN" "\$tool" import --dir|"$NODE_BIN" --require "$APP_DIR/.ci-dex-handoff/rename.cjs" "$tool" import --dir|' \
-  "$root/deploy/install.sh" >>"$installer"
+  "$source/deploy/install.sh" >>"$installer"
 apply_package() { bash "$installer" --package "$1" >"$fixture/out" 2>&1; }
 interrupt_at() {
   local point=$1 package=$2 result=0
@@ -202,13 +202,13 @@ assert_masked_owner() {
   [[ $(systemctl show -p ActiveState --value "$dex") == inactive && $(systemctl show -p MainPID --value "$dex") == 0 ]]
 }
 [[ ! -e "$app/current/.dex-sha256" && ! -e "$app/current/src/dex/move-db.ts" ]]
-bash "$root/deploy/install.sh" --package "$current_package" >"$fixture/out" 2>&1
+bash "$source/deploy/install.sh" --package "$current_package" >"$fixture/out" 2>&1
 only_writer "$dex" "$dex_state" "$data"
 systemctl disable --now "$dex"
 position "$dex" "$dex_state" wal 5
 rm "$unitdir/$dex.service"
 systemctl mask "$dex"
-bash "$root/deploy/install.sh" --package "$current_package" >"$fixture/out" 2>&1
+bash "$source/deploy/install.sh" --package "$current_package" >"$fixture/out" 2>&1
 assert_masked_owner dex
 [[ $(cat "$app/.deployment/dex-mode") == masked ]]
 tool_release=$(readlink -f "$app/current")
@@ -217,7 +217,7 @@ tool_release=$(readlink -f "$app/current")
 # Negative control: restrict only the fixture installer to the pre-b7245ba0 tool sources.
 # shellcheck disable=SC2016
 sed '/^ *for dex_candidate_dir in /,/; do$/c\        for dex_candidate_dir in "$target" "$(readlink -f "$APP_DIR/dex" 2>/dev/null || true)"; do' \
-  "$root/deploy/install.sh" >"$fixture/install-no-fallback.sh"
+  "$source/deploy/install.sh" >"$fixture/install-no-fallback.sh"
 if bash "$fixture/install-no-fallback.sh" --package "$before_split" >"$fixture/out" 2>&1; then
   echo 'Rollback unexpectedly succeeded without the fallback tool sources' >&2; exit 1
 fi
@@ -235,7 +235,7 @@ assert_masked_owner dex
 position "$service" "$data" read 5
 position "$dex" "$dex_state" wal 6
 position "$dex" "$dex_state" main 5
-bash "$root/deploy/install.sh" --package "$before_split" >"$fixture/out" 2>&1
+bash "$source/deploy/install.sh" --package "$before_split" >"$fixture/out" 2>&1
 assert_masked_owner executor
 [[ $(stat -c '%U %a' "$data/varlighter.sqlite") == "$service 600" ]]
 only_writer "$service" "$data" "$dex_state"
@@ -245,7 +245,7 @@ assert_page v0.89.0
 assert_paper_position 6
 executor_writer=$(pid "$service")
 position "$dex" "$dex_state" write 7
-bash "$root/deploy/install.sh" --package "$before_split" >"$fixture/out" 2>&1
+bash "$source/deploy/install.sh" --package "$before_split" >"$fixture/out" 2>&1
 [[ $(pid "$service") == "$executor_writer" ]]
 assert_masked_owner executor
 only_writer "$service" "$data" "$dex_state"

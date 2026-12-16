@@ -695,6 +695,35 @@ test('跨页变周期同时缺一笔，旧推断被准确窗口替换，重启�
   assert.equal(f.saved(m)!.state.count, f.progress(m)?.records);
 });
 
+test('从 1h 改为 8h 后保留条款核实的末段缺口，空复查和头部更新不扩大笔数', async t => {
+  const m = market('binance', 'CHANGEUSDT', 4), missing = NOW - 8 * HOUR;
+  let fixed = false;
+  const f = fixture(t, async (_m, { from, to }) => {
+    const result = [];
+    for (let time = Math.ceil(from / HOUR) * HOUR; time <= to; time += HOUR) {
+      if (time <= NOW - DAY || (time % (8 * HOUR) === 0 && (time !== missing || fixed))) result.push({ time, rate: 0 });
+    }
+    return result;
+  });
+  const list = () => f.service.fundingIssues(gaps).items[0]?.gaps.map(g => [g.from, g.to, g.interval, g.count, g.checks]) ?? [];
+  f.catalog('binance', [m]);
+  await f.tick(0);
+  assert.deepEqual(list(), [[missing, missing, 8 * HOUR, 1, 0]]);
+  await f.restart();
+  await f.tick(HOUR);
+  assert.deepEqual(list(), [[missing, missing, 8 * HOUR, 1, 1]]);
+  await f.tick(7 * HOUR + 61_000);
+  assert.deepEqual(list(), [[missing, missing, 8 * HOUR, 1, 1]]);
+  await f.tick(DAY);
+  await f.tick();
+  assert.deepEqual(list(), [[missing, missing, 8 * HOUR, 1, 2]]);
+  fixed = true;
+  await f.tick(DAY);
+  await f.tick();
+  assert.deepEqual(list(), []);
+  assert.deepEqual(f.store.records(f.saved(m)!.id, missing, missing), [{ time: missing, rate: 0 }]);
+});
+
 test('相邻探测窗失败后手动和自动重试相同时间窗，空窗不清除连续失败', async t => {
   const m = market(), requests: number[] = [];
   const f = fixture(t, async (_m, range) => {

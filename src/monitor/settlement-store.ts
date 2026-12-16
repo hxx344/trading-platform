@@ -9,18 +9,18 @@ export const SETTLEMENT_FILE = 'funding-settlements.sqlite';
 export const EARLIEST = FUNDING_HISTORY_START;
 export const DAY = 86_400_000;
 export const CHUNK = 4 * DAY;
-// 缺口原来可能只靠翻页接缝一侧推算。新增锚点若证明两端本来就在同一连续节奏上，
-// 撤销旧推算。只有空读、或只剩零散锚点时不能撤销。
-function explainedByCadence(rows: SettledFundingRecord[], start: number, end: number) {
-  const right = rows.findIndex(r => r.time >= start);
-  if (right < 1 || rows[right]!.time <= end) return false;
+// 修订已有推断时，紧邻缺口的连续四笔结算中必须有本次新增的记录。
+// 若两端本来就是相邻两期，允许连同两端一起核实并撤销旧推断。
+function newCadence(rows: SettledFundingRecord[], right: number, added: Set<number>, interval?: number) {
   const minute = (i: number) => Math.floor(rows[i]!.time / 60_000);
-  const step = minute(right) - minute(right - 1);
+  const distance = minute(right) - minute(right - 1);
+  const step = interval === undefined ? distance : interval / 60_000;
   if (step <= 0 || step > 1440) return false;
-  let count = 1;
-  for (let i = right - 1; i > 0 && minute(i) - minute(i - 1) === step; i--) count++;
-  for (let i = right + 1; i < rows.length && minute(i) - minute(i - 1) === step; i++) count++;
-  return count >= 3;
+  let first = right - 1, last = right;
+  while (first > 0 && minute(first) - minute(first - 1) === step) first--;
+  while (last + 1 < rows.length && minute(last + 1) - minute(last) === step) last++;
+  const proven = (a: number, b: number) => b - a >= 3 && rows.slice(a, b + 1).some(row => added.has(row.time));
+  return distance === step ? proven(first, last) : proven(first, right - 1) || proven(right, last);
 }
 export interface Retry {
   at: number;
@@ -179,55 +179,53 @@ export function openSettlementStore(file: string) {
         db.exec('BEGIN IMMEDIATE');
         try {
           const id = contract.id || Number(start.run(contract.identity, contract.listedAt ?? 0, '{}').lastInsertRowid);
-          let added = 0;
+          const added = new Set<number>();
           for (const row of rows) {
             if (row.time < (contract.listedAt ?? EARLIEST) || row.time > now) throw Error('结算时间越界');
-            if (insert.run(id, row.time, row.rate).changes) added++;
+            if (insert.run(id, row.time, row.rate).changes) added.add(row.time);
             else if (one.get(id, row.time)?.rate !== row.rate) throw new SettlementConflict();
           }
           const kraken = contract.host === 'kraken';
           let changedTarget = false;
-          if (checked) {
+          if (checked && fixing && !added.size) {
+            // 空复查不带当时的结算条款，不能推翻已核实的周期。长缺口逐段走完才计一次。
+            const row = holeAt.get(id, fixing.from)!;
+            const gap = gapBounds(id, row);
+            const resume = checked.to < fixing.to ? checked.to + 1 : null;
+            updateInfo.run(id, fixing.from, gap?.from ?? null, gap?.to ?? null, gap?.interval ?? null,
+              Number(row.checks ?? 0) + (resume ? 0 : 1), resume);
+            delayHole.run(now + (resume ? 0 : DAY), id, fixing.from);
+          } else if (checked) {
             // 两侧保留足够的真实锚点以核对翻页接缝。按实际历史节奏找缺口，
             // 只有最近一页允许使用今日的结算条款。长缺口单次最多修复四天。
             const { from, to } = checked;
-            const recheck = fixing && !added;
-            const slice = (recheck ? [
-              ...before.all(id, fixing.from).reverse(), ...after.all(id, fixing.from - 1),
-            ] : [
+            const slice = [
               ...before.all(id, from).reverse(), ...records(id, from, to), ...after.all(id, to),
-            ]) as SettledFundingRecord[];
+            ] as SettledFundingRecord[];
             const joined = slice.filter(r => r.time >= state.from && r.time <= state.to);
             const inferred = settlementGaps(joined, schedule, contract.host);
-            const prior = recheck ? [holeAt.get(id, fixing.from)!]
-              : added && joined.length ? overlaps.all(id, joined.at(-1)!.time, joined[0]!.time) : [];
-            const corrections = new Set<SettlementGap>();
+            const prior = joined.length ? overlaps.all(id, joined.at(-1)!.time, joined[0]!.time) : [];
+            const keep = new Set<SettlementGap>();
             for (const hole of prior) {
               const start = Number(hole.start), end = Number(hole.end);
               if (start < state.from) continue;
-              const filled = added && rows.some(r => r.time >= start && r.time <= end);
-              // 同一对结算之间只能有一个推断。两侧锚点补全后，可能从缺 15 个 1h 改判为缺 1 个 8h。
-              const right = !kraken && !filled ? joined.findIndex(r => r.time >= start) : -1;
-              const revised = right > 0 && joined[right]!.time > Number(hole.last ?? end)
-                ? inferred.find(g => g.from > joined[right - 1]!.time && g.to < joined[right]!.time) : undefined;
-              if (revised && (Math.floor(revised.from / 60_000) * 60_000 !== start
-                || (hole.step && (revised.interval !== hole.step || revised.to !== hole.last)))) {
-                corrections.add(revised);
-              } else if (!filled && (kraken || !explainedByCadence(joined, start, end))) {
-                if (recheck) {
-                  // 无新证据只推迟复查。长缺口逐段走完才计为一次。
-                  const gap = gapBounds(id, hole);
-                  const resume = to < end ? to + 1 : null;
-                  updateInfo.run(id, start, gap?.from ?? null, gap?.to ?? null, gap?.interval ?? null,
-                    Number(hole.checks ?? 0) + (resume ? 0 : 1), resume);
-                  delayHole.run(now + (resume ? 0 : DAY), id, start);
+              if (!rows.some(r => added.has(r.time) && r.time >= start && r.time <= end)) {
+                if (kraken) continue;
+                const right = joined.findIndex(r => r.time >= start);
+                if (right < 1 || joined[right]!.time <= Number(hole.last ?? end)) continue;
+                // 同一对真实结算之间只保留一个推断。证据不足时禁止另插一份。
+                const revised = inferred.find(g => g.from > joined[right - 1]!.time && g.to < joined[right]!.time);
+                const same = revised && revised.from === hole.first && revised.to === hole.last && revised.interval === hole.step;
+                if (same || !newCadence(joined, right, added, revised?.interval)) {
+                  if (revised) keep.add(revised);
+                  continue;
                 }
-                continue;
               }
               removeHole.run(id, start);
               if (state.repair.target === start) changedTarget = true;
             }
-            for (const gap of recheck ? corrections : inferred) {
+            for (const gap of inferred) {
+              if (keep.has(gap)) continue;
               const left = Math.max(contract.listedAt ?? EARLIEST, Math.floor(gap.from / 60_000) * 60_000);
               const right = Math.min(state.to, Math.floor(gap.to / 60_000) * 60_000 + gap.interval - 1);
               // 翻页接缝的缺笔可能落在本页右界和下一条锚点之间。
@@ -239,7 +237,7 @@ export function openSettlementStore(file: string) {
               }
             }
           }
-          const next = { ...state, count: state.count + added };
+          const next = { ...state, count: state.count + added.size };
           const hole = repair(id, next.from);
           // 普通翻页可能已经填平原目标，不能把失败次数和翻页位置转给另一个缺口。
           if (changedTarget || (next.repair.target && next.repair.target !== hole?.from)) {

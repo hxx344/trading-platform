@@ -1,5 +1,6 @@
 // 跨所资金费套利监控（fundingArb）共享类型、口径与纯计算模块（docs/funding-arb.md）。
 // 零 node:* 依赖：供服务端采集/告警与前端懒加载页面共享类型与纯数学逻辑。
+import type { FundingArbBasisProjection } from './basis.ts';
 import {
   DEFAULT_FUNDING_ARB_ECONOMICS,
   computeFundingArbEconomics,
@@ -270,6 +271,8 @@ export interface FundingArbBookSpread {
 }
 
 export interface FundingArbOpportunityRow {
+  /** 仅在分页后和详情补齐。 */
+  basis?: FundingArbBasisProjection;
   trend?: Record<6 | 24 | 72 | 168 | 720, number | null>;
   assetKey: string;
   symbol: string;

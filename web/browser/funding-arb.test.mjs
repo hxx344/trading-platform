@@ -63,7 +63,7 @@ async function startFundingArbSite(t, size, fundingProgress = marketProgress) {
       const bt = latestBucket - i * FUNDING_ARB_STEP_MS;
       const wave = Math.sin(i / 6) * 0.015;
       seed.recordBuckets([
-        { assetKey: 'crypto:CAP', venue: 'binance', identity: legIdentity({ assetKey: 'crypto:CAP', venue: 'binance', contractSymbol: 'CAPUSDT', quoteCurrency: 'USDT', scaled: false }), bid: 0.4125 + wave / 100, ask: 0.4127 + wave / 100, bidAskAt: bt, annRate: 0.82 + wave, rate: (0.82 + wave) / 1095, intervalH: 8, spreadBps: 3.0, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
+        { assetKey: 'crypto:CAP', venue: 'binance', identity: legIdentity({ assetKey: 'crypto:CAP', venue: 'binance', contractSymbol: 'CAPUSDT', quoteCurrency: 'USDT', scaled: false }), bid: 0.4122 + wave / 100, ask: 0.4124 + wave / 100, bidAskAt: bt, annRate: 0.82 + wave, rate: (0.82 + wave) / 1095, intervalH: 8, spreadBps: 3.0, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
         { assetKey: 'crypto:CAP', venue: 'bybit', identity: legIdentity({ assetKey: 'crypto:CAP', venue: 'bybit', contractSymbol: 'CAPUSDT', quoteCurrency: 'USDT', scaled: false }), bid: 0.4119 + wave / 100, ask: 0.4121 + wave / 100, bidAskAt: bt, annRate: 0.14 + wave * 0.3, rate: (0.14 + wave * 0.3) / 1095, intervalH: 8, spreadBps: 4.0, spread1kBps: null, spread100kBps: null, takerFeeBps: 5.5 },
         { assetKey: 'crypto:CAP', venue: 'lighter', identity: legIdentity({ assetKey: 'crypto:CAP', venue: 'lighter', contractSymbol: 'CAP', quoteCurrency: 'USDC', scaled: false }), bid: 0.4119 + wave / 100, ask: 0.4121 + wave / 100, bidAskAt: bt, annRate: -0.08 + wave * 0.2, rate: (-0.08 + wave * 0.2) / 8760, intervalH: 1, spreadBps: 4.5, spread1kBps: null, spread100kBps: null, takerFeeBps: 2 },
         { assetKey: 'crypto:CAP', venue: 'variational', identity: legIdentity({ assetKey: 'crypto:CAP', venue: 'variational', contractSymbol: 'CAP', quoteCurrency: 'USDC', scaled: false }), bid: 0.4119 + wave / 100, ask: 0.4121 + wave / 100, bidAskAt: bt, annRate: 0.11 + wave * 0.2, rate: (0.11 + wave * 0.2) / 8760, intervalH: 1, spreadBps: 4.0, spread1kBps: 5.0, spread100kBps: 14.0, takerFeeBps: 0 },
@@ -220,6 +220,11 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     const best = page.locator('.funding-arb-market tbody tr', { hasText: 'CAP' }).first();
     await best.waitFor();
     assert.match(await best.innerText(), /Bybit[\s\S]*Binance/);
+    const amounts = best.locator('.funding-arb-returns');
+    assert.match(await amounts.innerText(), /资金费 \+3\.29 U[\s\S]*成本 3\.27 U/);
+    assert.match(await amounts.innerText(), /维持当前\s+0\.00 U[\s\S]*回归零\s+\+1\.46 U[\s\S]*历史均值\s+\+0\.72 U/);
+    assert.equal(new Set(await amounts.locator('strong').allTextContents()).size, 3);
+    if (process.env.TP_FUNDING_ARB_SHOTS) await best.screenshot({ path: join(process.env.TP_FUNDING_ARB_SHOTS, 'row-1280.png') });
     assert.equal(await page.getByLabel('机会榜排序').inputValue(), 'netDesc');
     const progress = page.getByRole('region', { name: '全市场回补进度' });
     assert.equal(await progress.locator('#funding-arb-backfill-detail tr').count(), 12);
@@ -250,6 +255,7 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     await page.getByLabel('持有 (小时)').fill('168');
     await page.getByRole('button', { name: '重新测算' }).click();
     await page.getByRole('columnheader', { name: /预计净额 · 168h/ }).waitFor();
+    assert.match(await amounts.innerText(), /资金费 \+19\.18 U[\s\S]*回归零\s+\+3\.64 U/);
     await tabs.getByRole('button', { name: '机会复盘' }).click();
     await page.getByLabel('复盘持有时长').selectOption('24');
     await page.getByLabel('复盘成交口径').selectOption('depth10000');
@@ -359,6 +365,9 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     await page.getByRole('group', { name: '历史均值与稳定度统计窗口' }).getByRole('button', { name: '7d' }).click();
     await capRow.getByText('高稳定').waitFor();
     await capRow.getByText(/已结算 8h · 21 期/).waitFor();
+    assert.match(await capRow.innerText(), /跨计价币缺少汇率/);
+    const sameCurrency = page.locator('.funding-arb-market tbody tr', { hasText: 'CAP' }).filter({ hasText: 'Bybit' }).filter({ hasText: 'Binance' }).first();
+    assert.match(await sameCurrency.locator('.funding-arb-returns').innerText(), /历史均值\s+—\s+—[\s\S]*跨度不足/);
     await capRow.getByText('按已结算均值').waitFor();
     await page.getByRole('button', { name: '实时费差回本' }).click();
     await capRow.getByText('按实时费差').waitFor();
@@ -375,6 +384,8 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     await page.getByRole('button', { name: '7d', pressed: true }).waitFor();
     await page.getByRole('button', { name: '实时费差回本', pressed: true }).waitFor();
     const kpis = page.locator('.funding-arb-kpi-grid');
+    const comparison = page.getByRole('table', { name: '平仓基差情景对照' });
+    assert.deepEqual(await comparison.locator('.funding-arb-total td').allTextContents().then(x => x.slice(1)), ['—','—']);
     const detailText = await kpis.innerText();
     assert.ok(detailText.includes(livePayback));
     assert.match(detailText, /历史均值（7d）· 已结算\s*\+70\.0%[\s\S]*已结算 8h\s*高稳定[\s\S]*按实时费差/);
@@ -475,9 +486,20 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     assert.match(await page.locator('.funding-arb-kpi-grid').innerText(), /历史均值（24h）· 已结算\s*\+40\.0%/);
     await page.locator('.funding-arb-plot-box svg.svg-plot-surface').waitFor();
     await page.getByRole('heading', { name: /小时净收益测算/ }).waitFor();
+    const comparison = page.getByRole('table', { name: '平仓基差情景对照' });
+    const spreads = comparison.getByRole('row', { name: /^价差收益/ }).locator('td');
+    assert.deepEqual(await spreads.allTextContents(), ['0.00 U', '+1.46 U', '+0.72 U']);
+    assert.equal(await comparison.evaluate(n => n.scrollWidth - n.clientWidth), 0);
     await page.locator('.funding-arb-replay svg.svg-plot-surface').nth(1).waitFor();
     assert.equal(await page.locator('.funding-arb-page svg.svg-plot-surface').count(), 3);
     await assertCleanLayout(page, '移动端单币详情');
     await captureFundingArb(page, 'detail');
+    if (process.env.TP_FUNDING_ARB_SHOTS) await comparison.screenshot({ path: join(process.env.TP_FUNDING_ARB_SHOTS, 'projection-390.png') });
+    await page.getByRole('button', { name: '互换方向' }).click();
+    await spreads.nth(1).filter({ hasText: '-1.46 U' }).waitFor();
+    assert.deepEqual(await spreads.allTextContents(), ['0.00 U', '-1.46 U', '-0.72 U']);
+    await page.getByRole('button', { name: 'Maker' }).click();
+    await page.getByText('Maker 零摩擦参考').waitFor();
+    assert.deepEqual(await comparison.getByRole('row', { name: /^往返成本/ }).locator('td').allTextContents(), ['0.00 U','0.00 U','0.00 U']);
   });
 });

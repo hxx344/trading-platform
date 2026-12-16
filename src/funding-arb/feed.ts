@@ -7,6 +7,7 @@ import { ContractError } from '../contracts.ts';
 import type { FeishuCard } from '../service/feishu-card.ts';
 import type { PerpetualFundingHistoryReport, PerpetualFundingLeg } from '../vendor/perpetual-funding-history.ts';
 import { fundingBackfill } from './backfill.ts';
+import { projectBasis } from './basis.ts';
 import type { PerpetualFundingProgress } from '../vendor/perpetual-funding-history-service.mjs';
 import { createSettledHistory, SETTLED_POLL_MS } from './settled.ts';
 import { createArbDepth, type DepthReader } from './depth.ts';
@@ -427,6 +428,19 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     return snapshot;
   }
 
+  function attachReturns(
+    row: FundingArbOpportunityRow, long: FundingArbVenueLeg, short: FundingArbVenueLeg,
+    window: FundingArbWindow, tier: FundingArbVarTier, ts: number,
+  ) {
+    row.trend = history.trend(long, short, ts);
+    // Var 的单腿历史买卖价只记录 1k 档，其他档位的点差无法还原中价。
+    const otherTier = tier !== '1k' && (long.venue === 'variational' || short.venue === 'variational');
+    const samples = otherTier
+      ? { window, samples: 0, latestAt: null, meanBps: null, note: 'Var 仅有 1k 档历史盘口' }
+      : store.pairBasis(long, short, window, ts);
+    row.basis = projectBasis(row, samples, ts, long.historyIdentity !== null && short.historyIdentity !== null);
+  }
+
   function buildStateView(partialQuery?: Partial<FundingArbStateQuery>, viewOpts?: { touch?: boolean }): FundingArbStateView {
     const query: FundingArbStateQuery = {
       ...DEFAULT_FUNDING_ARB_QUERY,
@@ -464,7 +478,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       const legs = snapshot.byAsset.get(row.assetKey);
       const a = legs?.find(leg => leg.venue === row.longVenue), b = legs?.find(leg => leg.venue === row.shortVenue);
       if (!a || !b) continue;
-      row.trend = history.trend(a, b, ts);
+      attachReturns(row, a, b, query.window, query.varTier, ts);
       if (viewOpts?.touch && (requested < 2 || (!probed && row.economics.depthStatus === 'pending')) && query.execMode === 'taker'
         && !row.anyClosed && row.cost.complete && !row.book.crossCurrency && !row.stability?.directionFlipped) {
         if (a.venue === 'variational' || b.venue === 'variational') continue;
@@ -647,7 +661,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
           })
         : null;
 
-      if (selectedPair && longLeg && shortLeg) selectedPair.trend = history.trend(longLeg, shortLeg, settledTs);
+      if (selectedPair && longLeg && shortLeg) attachReturns(selectedPair, longLeg, shortLeg, window, varTier, settledTs);
       const betterLeg = longLeg && shortLeg
         ? evaluateBetterLegRecommendation(longLeg, shortLeg, assetLegs, {
             window,

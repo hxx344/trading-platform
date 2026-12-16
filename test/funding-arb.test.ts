@@ -643,6 +643,46 @@ function pairFeed(getLegs: () => PerpetualFundingLeg[]) {
   return { feed, advance: (ms: number) => { ts += ms; }, stop: () => { running = false; }, relist: () => { identity = 'new'; } };
 }
 
+test('后台盘口不依赖页面，列表与详情共用同一档位，Var 不用 1k 档代替其他档位的历史', async t => {
+  let clock = START;
+  const feed = createFundingArbFeed({
+    now: () => clock, asyncHydrate: false, enableExternalFallback: false,
+    perpetual: () => ({
+      running: () => true,
+      liveQuotes: () => [makeQuote({
+        exchange: 'lighter', symbol: 'CAP', quoteCurrency: 'USDC', fundingRate: -0.0001,
+        fundingIntervalHours: 1, nextFundingAt: clock + HOUR / 2, fundingAt: clock, bidAskAt: clock,
+        bid: 0.9998, ask: 1.0002,
+      })],
+    }),
+    varDirectory: () => {
+      const detail = makeVarDetail({ nextFundingAt: clock + HOUR / 2 });
+      detail.quotes!.updatedAt = clock;
+      return { fetchedAt: clock, rows: [detail] };
+    },
+  });
+  t.after(() => feed.close());
+  for (let i = 0; i <= 16; i++) {
+    clock = START + i * FUNDING_ARB_STEP_MS;
+    await feed.sampleOnce();
+  }
+  const query = { execMode: 'maker', holdingHours: 6, notional: 3500, leverage: 3, bufferPct: 5 } as const;
+  const row = feed.stateView(query).rows[0];
+  assert.equal(row.basis?.history.samples, 17);
+  assert.ok(row.basis!.entryBps! > 0 && row.basis!.zero.netUsd! > row.economics.netUsd!);
+  assert.ok(Math.abs(row.basis!.mean.spreadUsd!) < 1e-8);
+  const detail = await feed.detailView('crypto:CAP', { ...query, hours: 24, longVenue: 'lighter', shortVenue: 'variational' });
+  assert.deepEqual(detail.selectedPair?.basis, row.basis);
+  const large = feed.stateView({ ...query, varTier: '100k' }).rows[0];
+  assert.notEqual(large.basis?.entryBps, row.basis?.entryBps);
+  assert.equal(large.basis?.mean.netUsd, null);
+  assert.match(large.basis!.history.note!, /1k/);
+  clock += 61_000;
+  const stale = feed.stateView(query).rows[0];
+  assert.equal(stale.basis?.zero.spreadUsd, null);
+  assert.equal(stale.basis?.mean.netUsd, null);
+});
+
 test('已结算历史：共同截止、不同周期、方向互换与零净收益均独立于本地样本', async t => {
   const a = fundingLeg('bybit', START, 1, 0.00001);
   const b = fundingLeg('binance', START - 2 * HOUR, 8, 0.0002);
@@ -652,6 +692,7 @@ test('已结算历史：共同截止、不同周期、方向互换与零净收�
   t.after(() => feed.close());
   await feed.sampleOnce();
   const current = feed.stateView().rows[0];
+  assert.equal(current.basis?.mean.netUsd, null, '已结算费率无法补足历史基差');
   assert.equal(current.historySource, 'settled');
   assert.equal(current.settledStatus, 'ready');
   assert.equal(current.historyAsOf, START - 2 * HOUR);

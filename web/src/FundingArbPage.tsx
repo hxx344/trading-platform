@@ -41,7 +41,7 @@ import { api } from './api.ts';
 import { FundingArbAlertsPanel } from './FundingArbAlertsPanel.tsx';
 import { BackfillPanel } from './FundingArbBackfill.tsx';
 import { FundingArbPortfolio } from './FundingArbPortfolio.tsx';
-import { dollars, DraftButton, Projection, ReplayCharts, ReturnCell, ScenarioControls, TrackingPanel, Trend } from './FundingArbReturns.tsx';
+import { dollars, DraftButton, estimateExpired, Projection, ReplayCharts, ReturnCell, ScenarioControls, TrackingPanel, Trend } from './FundingArbReturns.tsx';
 import {
   buildFundingArbDetailPath,
   buildFundingArbPlotData,
@@ -746,7 +746,7 @@ function FundingArbDetailViewPanel({
                 </span>
               </div>
               <div className="funding-arb-kpi-card">
-                <span className="funding-arb-kpi-label">预估双边往返成本</span>
+                <span className="funding-arb-kpi-label">双腿基础成本 · 未加滑点</span>
                 <span className="funding-arb-kpi-value">
                   {fmtBps(pair.cost.roundTripBps, false)}
                 </span>
@@ -1201,7 +1201,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
 
   const onlineVenues = data.venues.filter(v => v.ok).length;
   const stale = !!stateRes.error || !data.capturedAt || now - data.capturedAt > 90_000;
-  const best = data.rows.filter(r => r.economics.status !== 'observe' && r.economics.netUsd !== null)
+  const best = data.rows.filter(r => !stale && !estimateExpired(r, now) && r.economics.status !== 'observe' && r.economics.netUsd !== null)
     .sort((a,b) => b.economics.netUsd! - a.economics.netUsd!)[0];
   const healthTone = onlineVenues >= 8 ? 'ok' : onlineVenues >= 2 ? 'warn' : 'err';
 
@@ -1316,7 +1316,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
           </span>
         </div>
         <div className="funding-arb-kpi-card">
-          <span className="funding-arb-kpi-label">本页最高预计净额 · {data.query.holdingHours}h</span>
+          <span className="funding-arb-kpi-label">本页最高净额 · 基差不变 · {data.query.holdingHours}h</span>
           <span className={`funding-arb-kpi-value ${(best?.economics.netUsd ?? 0) > 0 ? 'funding-arb-pos' : ''}`}>
             {dollars(best?.economics.netUsd)}
           </span>
@@ -1523,7 +1523,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
                 value={query.sort}
                 onChange={e => updateQuery({ sort: e.target.value as FundingArbSortKey })}
               >
-                <option value="netDesc">保守净收益优先</option>
+                <option value="netDesc">基差不变 · 净收益优先</option>
                 <option value="gapDesc">实时净年化高→低</option>
                 <option value="histGapDesc">历史均值高→低</option>
                 <option value="paybackAsc">回本天数短→长</option>
@@ -1570,6 +1570,9 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
           </div>
         </div>
 
+        <p className="funding-arb-returns-guide">
+          合计净收益 = 资金费 + 价差收益 − 模拟往返成本。净收益排序先看可行性，再按基差不变时的净额比较。基础成本与回本未加滑点。
+        </p>
         {data.rows.length === 0 ? (
           <TableEmpty>当前筛选条件下暂无符合的跨所套利机会。</TableEmpty>
         ) : (
@@ -1583,7 +1586,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
                   <th>实时净年化</th>
                   <th>净年化历史均值 / 稳定度（{data.query.window}）</th>
                   <th>实时开 / 平盘口</th>
-                  <th>往返成本 & 回本</th>
+                  <th>基础成本 & 回本</th>
                   <th>操作</th>
                 </tr>
               </thead>
@@ -1627,7 +1630,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
                           </span>
                         </div>
                       </td>
-                      <td className="funding-arb-net"><ReturnCell row={row} now={now}/></td>
+                      <td className="funding-arb-net"><ReturnCell row={row} now={now} stale={stale}/></td>
                       <td className="num">
                         <div className="funding-arb-cell-stack">
                           <strong className={row.netAnn >= 0 ? 'funding-arb-pos' : 'funding-arb-neg'}>

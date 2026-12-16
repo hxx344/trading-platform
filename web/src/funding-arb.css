@@ -745,7 +745,58 @@
 .aster-desk .funding-arb-market table.data td { min-width: 78px; }
 .aster-desk .funding-arb-market table.data td:nth-child(5) { min-width: 205px; }
 .aster-desk .funding-arb-market .funding-arb-cell-sub { white-space: normal; }
-.aster-desk .funding-arb-market .funding-arb-net { min-width: 118px; }
+.aster-desk .funding-arb-returns-guide {
+  margin: 0;
+  padding: var(--space-xs) var(--space-md);
+  font-size: .75rem;
+  color: var(--text-secondary);
+}
+.aster-desk .funding-arb-returns {
+  min-width: 218px;
+  max-width: 280px;
+  white-space: normal;
+  font-size: .75rem;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.aster-desk .funding-arb-amounts {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--space-xs);
+  color: var(--text-primary);
+}
+.aster-desk .funding-arb-outcomes {
+  display: grid;
+  grid-template-columns: auto repeat(2,minmax(0,1fr));
+  gap: 2px var(--space-xs);
+  align-items: baseline;
+  padding-block: var(--space-xs);
+  overflow-wrap: anywhere;
+  text-align: right;
+}
+.aster-desk .funding-arb-outcomes > :nth-child(3n+1) { text-align: left; }
+.aster-desk .funding-arb-outcomes > :nth-child(-n+3) { font-size: .6875rem; color: var(--text-tertiary); }
+.aster-desk .funding-arb-comparison {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  margin-block: var(--space-sm);
+  font-variant-numeric: tabular-nums;
+}
+.aster-desk .funding-arb-comparison :is(th,td) {
+  text-align: right;
+  padding: var(--space-xs) var(--space-sm);
+  overflow-wrap: anywhere;
+}
+.aster-desk .funding-arb-comparison th:first-child { text-align: left; }
+.aster-desk .funding-arb-comparison tbody th { color: var(--text-secondary); font-weight: 500; }
+.aster-desk .funding-arb-comparison thead { background: var(--surface-2); }
+.aster-desk .funding-arb-comparison .funding-arb-total {
+  border-top: 1px solid var(--surface-4);
+  font-weight: 650;
+  background: var(--surface-2);
+}
 .aster-desk .funding-arb-market .funding-arb-net strong { font: 650 .88rem var(--font-mono); }
 .aster-desk .funding-arb-market .funding-arb-row-actions { min-width: 98px; }
 @media (max-width: 1080px) {
@@ -784,14 +835,16 @@
     overflow-wrap: anywhere;
     border: 0;
   }
-  .aster-desk .funding-arb-market tbody td:nth-child(3) { grid-area: 1 / 2; }
-  .aster-desk .funding-arb-market tbody td:is(:nth-child(5),:last-child) { grid-column: 1/-1; }
+  .aster-desk .funding-arb-market tbody td:nth-child(4) { grid-area: 1 / 2; }
+  .aster-desk .funding-arb-market tbody td:is(:nth-child(2),:nth-child(3),:nth-child(5),:last-child) { grid-column: 1/-1; }
+  .aster-desk .funding-arb-returns { min-width: 0; max-width: none; }
+  .aster-desk .funding-arb-comparison { font-size: .75rem; }
+  .aster-desk .funding-arb-comparison :is(th,td) { padding-inline: 2px; }
   .aster-desk .funding-arb-market tbody td:first-child strong { font-size: 1rem; }
-  .aster-desk .funding-arb-market tbody td:nth-child(3)::before { content: "预计净额"; }
   .aster-desk .funding-arb-market tbody td:nth-child(4)::before { content: "实时净年化"; }
   .aster-desk .funding-arb-market tbody td:nth-child(5)::before { content: "历史费差与稳定度"; }
   .aster-desk .funding-arb-market tbody td:nth-child(6)::before { content: "开平盘口"; }
-  .aster-desk .funding-arb-market tbody td:nth-child(7)::before { content: "往返成本"; }
+  .aster-desk .funding-arb-market tbody td:nth-child(7)::before { content: "基础成本与回本"; }
   .aster-desk .funding-arb-market tbody td::before { display: block; margin-bottom: 2px; color: var(--text-tertiary); font: .6875rem var(--font-sans); }
 }
 

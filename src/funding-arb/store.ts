@@ -1,5 +1,5 @@
 // 跨所资金费套利监控（fundingArb）独立持久化存储（funding-arb.sqlite，docs/funding-arb.md 第 5 节）。
-// 1) 按单腿 (asset_key, venue, bucket_at) 落盘 15 分钟桶并保留 8 天，内存仅维护最近 7 天 Float64Array 紧凑索引；
+// 1) 按单腿 (asset_key, venue, bucket_at) 落盘 15 分钟桶并保留 8 天，内存仅维护最近 7 天紧凑索引；
 // 2) 严格遵循 L214 重启单调续录：记录 bootMaxBucketAt、键集分页异步恢复、INSERT OR IGNORE 不覆写旧桶；
 // 3) 建库或读写异常自动降级为只读内存模式，清空半截恢复前缀，写操作抛出 storage_unavailable 而不崩溃进程。
 import { randomUUID } from 'node:crypto';
@@ -7,6 +7,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError } from '../contracts.ts';
+import { midBasisBps, type FundingArbBasisHistory } from './basis.ts';
 import { createTracker, emptyTrackingReport, type TrackingTarget } from './tracking-archive.ts';
 import {
   legIdentity, trackingDetail,
@@ -17,6 +18,7 @@ import {
   FUNDING_ARB_RETENTION_DAYS,
   FUNDING_ARB_RETENTION_MS,
   FUNDING_ARB_STEP_MINUTES,
+  FUNDING_ARB_STEP_MS,
   FUNDING_ARB_WINDOW_RULES,
   computePairStabilityFromArrays,
   fundingArbBucketFloor,
@@ -197,28 +199,61 @@ function migrate(opened: DatabaseSync): void {
   add('watchlist_pairs', { long_identity: 'TEXT', short_identity: 'TEXT' });
 }
 
-/** 紧凑单腿时间序列（每点 2 个 Float64：[bucketAt, annRate]），消除大堆对象 GC 开销。 */
+// 7 天含两端，加上清理间隔和一桶调度偏移，避免每条完整序列扩容到 1024 桶。
+const SERIES_CAPACITY = 2 + Math.ceil((FUNDING_ARB_WINDOW_RULES['7d'].ms + FUNDING_ARB_PRUNE_INTERVAL_MS) / FUNDING_ARB_STEP_MS);
+// 来源时间相对观测允许 -60s 到 +5s，编码为 1..65001，0 表示无有效盘口。
+const BOOK_TIME_BIAS = 60_001;
+
+function bookBuffers(capacity: number) {
+  return {
+    mid: new Float64Array(capacity),
+    observedOffset: new Uint32Array(capacity),
+    bookOffset: new Uint16Array(capacity),
+  };
+}
+
+/** 每点两个 Float64 [bucketAt, annRate]，有盘口的序列额外保存每点 14 字节的中价和时间。 */
 class CompactLegSeries {
   identity: string | null = null;
   observedIdentity: string | null = null;
   data: Float64Array;
+  books: ReturnType<typeof bookBuffers> | null = null;
   length = 0;
 
   constructor(initialCap = 32) {
     this.data = new Float64Array(initialCap * 2);
   }
 
-  push(bucketAt: number, annRate: number): void {
+  push(bucketAt: number, annRate: number, observedAt: number | null,
+    bid: number | null, ask: number | null, bookAt: number | null): void {
     const needed = (this.length + 1) * 2;
     if (needed > this.data.length) {
-      const nextCap = Math.max(this.length * 2, 32);
+      const nextCap = this.length < SERIES_CAPACITY ? Math.min(this.length * 2, SERIES_CAPACITY) : this.length * 2;
       const next = new Float64Array(nextCap * 2);
       next.set(this.data);
       this.data = next;
+      if (this.books) {
+        const books = bookBuffers(nextCap);
+        books.mid.set(this.books.mid);
+        books.observedOffset.set(this.books.observedOffset);
+        books.bookOffset.set(this.books.bookOffset);
+        this.books = books;
+      }
     }
     const off = this.length * 2;
     this.data[off] = bucketAt;
     this.data[off + 1] = annRate;
+    // 实时与恢复走同一校验。换约、裁剪后可能复用旧下标，无效盘口必须清零。
+    if (observedAt !== null && Number.isSafeInteger(observedAt) && observedAt >= bucketAt && observedAt < bucketAt + FUNDING_ARB_STEP_MS
+      && bookAt !== null && Number.isSafeInteger(bookAt) && bookAt > 0 && bookAt >= observedAt - 60_000 && bookAt <= observedAt + 5_000
+      && bid !== null && ask !== null && bid > 0 && ask >= bid && Number.isFinite(bid + ask)) {
+      const books = this.books ??= bookBuffers(this.data.length / 2);
+      books.mid[this.length] = (bid + ask) / 2;
+      books.observedOffset[this.length] = observedAt - bucketAt;
+      books.bookOffset[this.length] = bookAt - observedAt + BOOK_TIME_BIAS;
+    } else if (this.books) {
+      this.books.bookOffset[this.length] = 0;
+    }
     this.length++;
   }
 
@@ -263,6 +298,11 @@ class CompactLegSeries {
       return;
     }
     this.data.copyWithin(0, drop * 2, this.length * 2);
+    if (this.books) {
+      this.books.mid.copyWithin(0, drop, this.length);
+      this.books.observedOffset.copyWithin(0, drop, this.length);
+      this.books.bookOffset.copyWithin(0, drop, this.length);
+    }
     this.length -= drop;
   }
 }
@@ -272,6 +312,7 @@ export interface FundingArbStore {
   storageError(): string | null;
   meta(): FundingArbHistoryMeta;
   recordBuckets(samples: readonly LegBucketSample[], at: number): number;
+  pairBasis(long: FundingArbVenueLeg, short: FundingArbVenueLeg, window: FundingArbWindow, now: number): FundingArbBasisHistory;
   pairStability(
     assetKey: string,
     longVenue: FundingArbVenueId,
@@ -519,7 +560,10 @@ export function openFundingArbStore({
         : hydrateFirstStmt.iterate(hydrateCutoff, chunkRows);
       let count = 0;
       for (const raw of iter) {
-        const row = raw as { asset_key: string; venue: string; bucket_at: number; ann_rate: number; contract_id: number | null };
+        const row = raw as {
+          asset_key: string; venue: string; bucket_at: number; ann_rate: number; contract_id: number | null;
+          observed_at: number | null; bid: number | null; ask: number | null; book_at: number | null;
+        };
         count++;
         hydrateCursor = [row.asset_key, row.venue, row.bucket_at];
         if (!Number.isFinite(row.bucket_at) || !Number.isFinite(row.ann_rate) || !isFundingArbVenueId(row.venue)) {
@@ -532,7 +576,7 @@ export function openFundingArbStore({
         }
         if (row.bucket_at <= hydrateLastSeries.lastAt()) continue;
         changeContract(hydrateLastSeries, row.contract_id === null ? null : (identities.get(row.contract_id) ?? null));
-        hydrateLastSeries.push(row.bucket_at, row.ann_rate);
+        hydrateLastSeries.push(row.bucket_at, row.ann_rate, row.observed_at, row.bid, row.ask, row.book_at);
         bucketCounts.set(row.bucket_at, (bucketCounts.get(row.bucket_at) ?? 0) + 1);
         if (oldestBucketAt === null || row.bucket_at < oldestBucketAt) oldestBucketAt = row.bucket_at;
         if (latestBucketAt === null || row.bucket_at > latestBucketAt) latestBucketAt = row.bucket_at;
@@ -667,14 +711,14 @@ export function openFundingArbStore({
       `);
       pruneSamplesStmt = opened.prepare('DELETE FROM leg_funding_samples WHERE bucket_at < ?');
       hydrateFirstStmt = opened.prepare(`
-        SELECT asset_key, venue, bucket_at, ann_rate, contract_id
+        SELECT asset_key, venue, bucket_at, ann_rate, contract_id, observed_at, bid, ask, book_at
         FROM leg_funding_samples
         WHERE +bucket_at >= ?
         ORDER BY asset_key ASC, venue ASC, bucket_at ASC
         LIMIT ?
       `);
       hydrateNextStmt = opened.prepare(`
-        SELECT asset_key, venue, bucket_at, ann_rate, contract_id
+        SELECT asset_key, venue, bucket_at, ann_rate, contract_id, observed_at, bid, ask, book_at
         FROM leg_funding_samples
         WHERE (asset_key, venue, bucket_at) > (?, ?, ?) AND +bucket_at >= ?
         ORDER BY asset_key ASC, venue ASC, bucket_at ASC
@@ -891,7 +935,7 @@ export function openFundingArbStore({
         const series = getOrCreateSeries(s.assetKey, s.venue);
         if (bucketAt <= series.lastAt()) continue;
         changeContract(series, s.identity ?? null);
-        series.push(bucketAt, s.annRate);
+        series.push(bucketAt, s.annRate, at, s.bid ?? null, s.ask ?? null, s.closed ? null : s.bidAskAt ?? null);
         bucketCounts.set(bucketAt, (bucketCounts.get(bucketAt) ?? 0) + 1);
         if (oldestBucketAt === null || bucketAt < oldestBucketAt) oldestBucketAt = bucketAt;
         if (latestBucketAt === null || bucketAt > latestBucketAt) latestBucketAt = bucketAt;
@@ -921,6 +965,69 @@ export function openFundingArbStore({
     },
 
     pairStability: computePairStabilityCached,
+
+    pairBasis(long, short, window, currentNow) {
+      const rule = FUNDING_ARB_WINDOW_RULES[window];
+      let samples = 0;
+      let latestAt: number | null = null;
+      const unavailable = (note: string): FundingArbBasisHistory => ({ window, samples, latestAt, meanBps: null, note });
+      if (!Number.isFinite(currentNow)) return unavailable('统计时间无效');
+      if (long.assetKey !== short.assetKey || long.venue === short.venue || long.historyIdentity === null
+        || short.historyIdentity === null || !long.contractSymbol || !short.contractSymbol) {
+        return unavailable('双腿合约身份未核实');
+      }
+      if (!long.quoteCurrency || long.quoteCurrency !== short.quoteCurrency) return unavailable('双腿计价币不同或缺失');
+      if (long.scaled || short.scaled) return unavailable('合约倍率未对齐');
+      if (hydrating) finishHydrateSync();
+      // activeSeries 排除同桶已换约的旧腿，changeContract 只保留连续同身份的落盘桶。
+      const a = activeSeries(long.assetKey, long.venue);
+      const b = activeSeries(short.assetKey, short.venue);
+      if (!a || !b || a.identity !== legIdentity(long) || b.identity !== legIdentity(short)) {
+        return unavailable('暂无当前双腿合约的历史采样');
+      }
+      const left = a.books;
+      const right = b.books;
+      if (!left || !right) return unavailable('缺少有效的历史盘口');
+
+      // 只对当前页逐对求交，不分配点数组。窗口按实际观测时间滚动，不能复用整桶的稳定度缓存。
+      const cutoff = currentNow - rule.ms;
+      const from = fundingArbBucketFloor(cutoff);
+      let i = a.lowerBound(from);
+      let j = b.lowerBound(from);
+      let firstAt = 0;
+      let lastLong = 0;
+      let lastShort = 0;
+      let sum = 0;
+      while (i < a.length && j < b.length) {
+        const t = a.at(i);
+        const other = b.at(j);
+        if (t > currentNow || other > currentNow) break;
+        if (t < other) { i++; continue; }
+        if (other < t) { j++; continue; }
+        const l = i++;
+        const r = j++;
+        if (!left.bookOffset[l] || !right.bookOffset[r] || left.observedOffset[l] !== right.observedOffset[r]) continue;
+        const observed = t + left.observedOffset[l];
+        if (observed < cutoff || observed > currentNow) continue;
+        const longAt = observed + left.bookOffset[l] - BOOK_TIME_BIAS;
+        const shortAt = observed + right.bookOffset[r] - BOOK_TIME_BIAS;
+        if (Math.abs(longAt - shortAt) > 5_000 || longAt > currentNow || shortAt > currentNow
+          || longAt <= lastLong || shortAt <= lastShort) continue;
+        const basis = midBasisBps(left.mid[l], right.mid[r]);
+        if (basis === null) continue;
+        if (samples === 0) firstAt = observed;
+        latestAt = observed;
+        lastLong = longAt;
+        lastShort = shortAt;
+        samples++;
+        sum += basis;
+      }
+      if (latestAt === null) return unavailable('窗口内无时间对齐的有效双腿盘口');
+      if (currentNow - latestAt > 30 * 60_000) return unavailable('最近有效样本已超过 30 分钟');
+      if (samples < rule.minSamples) return unavailable(`有效样本不足 ${rule.minSamples} 个`);
+      if (latestAt - firstAt < rule.minSpanHours * 3_600_000) return unavailable(`样本跨度不足 ${rule.minSpanHours} 小时`);
+      return { window, samples, latestAt, meanBps: sum / samples, note: null };
+    },
 
     pairHistory(
       assetKey: string,

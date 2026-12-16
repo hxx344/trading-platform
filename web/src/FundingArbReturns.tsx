@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { Fragment, useMemo, useState } from 'react';
 import type { FundingArbDetailView, FundingArbEconomicsParams, FundingArbOpportunityRow, FundingArbStateView } from '../../src/funding-arb/types.ts';
 import type { FundingArbTrackingDetail } from '../../src/funding-arb/tracking.ts';
 import { fmtAnnPct, fmtBps, fmtDateTime, fmtInterval, fmtPctDirect, fmtPrice, fundingArbXTick, scenarioFields, scenarioValues, venueLabel } from './funding-arb-form.ts';
@@ -6,9 +6,10 @@ import { fundingDraftFor, stageFundingDraft } from './funding-arb-portfolio.ts';
 import { niceAxis } from './svg-plot-geometry.ts';
 import { SvgPlot, type HoverStore, type PlotLayer } from './svg-plot.tsx';
 
+const amountFormat = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 export const dollars = (n: number | null | undefined, signed = true) => n != null && Number.isFinite(n)
-  ? `${n > 0 && signed ? '+' : ''}${n.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} U` : '—';
-const kind = { carry: '持续收息', carryBasis: '收息加基差', spike: '短期异常' };
+  ? `${n > 0 && signed ? '+' : ''}${amountFormat.format(n)} U` : '—';
+const kind = { carry: '持续收息', carryBasis: '开仓价差有利', spike: '短期异常' };
 const depthText = { pending: '待核深度', insufficient: '深度不足或未核实', stale: '深度已过期', verified: '深度已核', unsupported: '仅分档报价' };
 const duration = (hours: number | null) => hours == null ? '—' : hours.toFixed(1) + ' h';
 const windows = [[6, '6h'], [24, '24h'], [72, '3d'], [168, '7d'], [720, '30d']] as const;
@@ -42,13 +43,66 @@ export function DraftButton({ row, stale }: { row: FundingArbOpportunityRow; sta
   }}>自动规则草稿</button>;
 }
 
-export function ReturnCell({ row, now }: { row: FundingArbOpportunityRow; now: number }) {
+const assumptions = [['unchanged', '维持当前'], ['zero', '回归零'], ['mean', '历史均值']] as const;
+const basisText = (bps: number | null | undefined) => bps == null ? '—' : `${bps > 0 ? '+' : ''}${bps.toFixed(2)} bp`;
+
+export function estimateExpired(row: FundingArbOpportunityRow, now: number) {
   const e = row.economics;
-  const expired = e.depthAt != null && now - e.depthAt > 10_000;
-  return <div className="funding-arb-cell-stack">
-    <strong className={e.status === 'observe' || expired ? 'funding-arb-neutral' : (e.netUsd ?? 0) > 0 ? 'funding-arb-pos' : 'funding-arb-neg'}>{dollars(e.netUsd)}</strong>
-    <span className="funding-arb-cell-sub">{e.status === 'observe' ? '仅观察' : e.kind ? kind[e.kind] : '估算'} · {depthText[expired ? 'stale' : e.depthStatus]}</span>
-    <span className="funding-arb-cell-sub">{e.status === 'observe' ? e.reasons[0] : `资金回报 ${fmtPctDirect(e.capitalReturnPct, true, 2)}`}</span>
+  return (e.depthStatus === 'verified' && e.depthAt != null && now - e.depthAt > 10_000)
+    || now - row.longFundingAt > (row.longVenue === 'variational' ? 90_000 : 300_000)
+    || now - row.shortFundingAt > (row.shortVenue === 'variational' ? 90_000 : 300_000)
+    || (row.longBidAskAt != null && now - row.longBidAskAt > 60_000)
+    || (row.shortBidAskAt != null && now - row.shortBidAskAt > 60_000)
+    || (row.longNextFundingAt != null && now >= row.longNextFundingAt)
+    || (row.shortNextFundingAt != null && now >= row.shortNextFundingAt);
+}
+
+function returnView(row: FundingArbOpportunityRow, now: number, stale: boolean) {
+  const { economics: e, basis } = row;
+  const expired = stale || estimateExpired(row, now);
+  const maker = row.cost.execMode === 'maker';
+  const status = maker ? 'Maker 零摩擦参考' : e.status === 'observe' ? '仅观察' : e.kind ? kind[e.kind] : '估算';
+  const depth = e.depthStatus === 'verified' && e.depthAt !== null && now - e.depthAt > 10_000 ? 'stale' : e.depthStatus;
+  const history = basis?.history;
+  const interrupted = history?.latestAt != null && now - history.latestAt > 30 * 60_000;
+  const note = basis?.note ?? (interrupted ? '历史盘口采样中断' : history?.note);
+  const tone = (n: number | null | undefined) => expired || e.status === 'observe' || !n
+    ? 'funding-arb-neutral' : n > 0 ? 'funding-arb-pos' : 'funding-arb-neg';
+  const cases = assumptions.map(([key, label]) => {
+    const result = key === 'mean' && interrupted ? null : basis?.[key];
+    return {
+      key, label, exit: basisText(result?.exitBps),
+      spread: dollars(result?.spreadUsd), net: dollars(result?.netUsd),
+      tone: tone(result?.netUsd), roi: fmtPctDirect(result?.capitalReturnPct, true, 3),
+    };
+  });
+  return {
+    cases, note, history, expired,
+    status: [
+      expired && '上次测算已过期', status, !maker && depthText[depth],
+      !row.book.crossCurrency && row.longQuoteCurrency !== 'USDT' && `${row.longQuoteCurrency} 按等值参考`,
+    ].filter(Boolean).join(' · '),
+  };
+}
+
+export function ReturnCell({ row, now, stale }: { row: FundingArbOpportunityRow; now: number; stale: boolean }) {
+  const e = row.economics;
+  const { cases, note, history, status, expired } = returnView(row, now, stale);
+  if (!row.basis) return <span>基差不变 {dollars(e.netUsd)} · 暂无情景数据</span>;
+  return <div className="funding-arb-cell-stack funding-arb-returns">
+    <div className="funding-arb-amounts"><span>资金费 {dollars(e.fundingUsd)}</span><span>成本 {dollars(e.costUsd, false)}</span></div>
+    <div className="funding-arb-outcomes">
+      <span>平仓基差</span><span>价差收益</span><span>合计净收益</span>
+      {cases.map(c => <Fragment key={c.key}>
+        <span>{c.label}</span><span>{c.spread}</span><strong className={c.tone}>{c.net}</strong>
+      </Fragment>)}
+    </div>
+    <span className={expired ? 'funding-arb-warn' : 'funding-arb-cell-sub'}>{status}</span>
+    <span className="funding-arb-cell-sub">
+      {row.basis.note ?? `${history?.window} · ${history?.samples} 组盘口${note ? ' · ' + note : ''}`}
+      {e.status !== 'observe' && !expired && ` · 基准回报 ${cases[0]!.roi}`}
+    </span>
+    {e.status === 'observe' && row.cost.execMode !== 'maker' && !row.basis.note && <span className="funding-arb-cell-sub">{e.reasons[0]}</span>}
   </div>;
 }
 
@@ -62,10 +116,12 @@ export function Projection({ detail, row, now, stale, native }: {
 }) {
   const e = row.economics, d = detail.depth, t = detail.tracking, st = row.stability;
   const expired = e.depthAt !== null && now - e.depthAt > 10_000;
+  const view = returnView(row, now, stale);
+  const history = view.history;
   const metrics = [
     ['24h 净额', dollars(e.net24hUsd)], ['72h 净额', dollars(e.net72hUsd)], ['7d 净额', dollars(e.net168hUsd)],
     ['持有期内首次回本', duration(e.paybackHours)], ['可承受基差恶化', fmtBps(e.basisToleranceBps, true)],
-    ['双腿占用含缓冲', dollars(e.capitalUsd, false)], ['资金回报', fmtPctDirect(e.capitalReturnPct, true, 3)],
+    ['双腿占用含缓冲', dollars(e.capitalUsd, false)], ['基准资金回报', fmtPctDirect(e.capitalReturnPct, true, 3)],
     ['模拟往返总成本', dollars(e.costUsd, false)], ['多 / 空结算次数', `${e.longPayments ?? '—'} / ${e.shortPayments ?? '—'}`],
     ['多 / 空成交均价', !expired && e.depthStatus === 'verified' ? `${fmtPrice(d?.long?.vwap)} / ${fmtPrice(d?.short?.vwap)}` : '—'],
     ['深度可容金额约', expired ? '—' : dollars(e.depthCapacityUsd, false)], ['往返深度滑点估计', expired ? '—' : fmtBps(e.depthSlipBps)],
@@ -77,11 +133,32 @@ export function Projection({ detail, row, now, stale, native }: {
     </div>
     <div className="panel-body">
       <div className="funding-arb-return-head">
-        <ReturnCell row={row} now={now}/>
-        <span>按当前费差收付 {dollars(e.currentFundingUsd)} · 按历史收付 {dollars(e.historyFundingUsd)} · 往返成本 {fmtBps(e.costBps)}</span>
+        <span>开仓中价基差 <strong>{basisText(row.basis?.entryBps)}</strong></span>
+        <span className={view.expired ? 'funding-arb-warn' : undefined}>{view.status}</span>
       </div>
+      {row.basis ? <table className="funding-arb-comparison" aria-label="平仓基差情景对照">
+        <thead><tr><th scope="col">平仓假设</th>{view.cases.map(c => <th key={c.key} scope="col">{c.label}</th>)}</tr></thead>
+        <tbody>
+          <tr><th scope="row">平仓基差</th>{view.cases.map(c => <td key={c.key}>{c.exit}</td>)}</tr>
+          <tr><th scope="row">资金费收益</th>{view.cases.map(c => <td key={c.key}>{dollars(e.fundingUsd)}</td>)}</tr>
+          <tr><th scope="row">价差收益</th>{view.cases.map(c => <td key={c.key}>{c.spread}</td>)}</tr>
+          <tr><th scope="row">往返成本</th>{view.cases.map(c => <td key={c.key}>{dollars(e.costUsd, false)}</td>)}</tr>
+          <tr className="funding-arb-total"><th scope="row">合计净收益</th>{view.cases.map(c => <td key={c.key} className={c.tone}>{c.net}</td>)}</tr>
+          <tr><th scope="row">资金回报</th>{view.cases.map(c => <td key={c.key}>{c.roi}</td>)}</tr>
+        </tbody>
+      </table> : <p>基差不变 {dollars(e.netUsd)} · 暂无情景数据</p>}
+      {row.basis?.note && <p className="funding-arb-warn">{row.basis.note}，仅保留基差不变参考值。</p>}
+      {history && <p className="muted">历史基差 · {history.window} 内 {history.samples} 组同步盘口
+        {history.latestAt !== null && ` · 最新 ${fmtDateTime(history.latestAt)}`}
+        {!row.basis?.note && view.note && <span className="funding-arb-warn"> · {view.note}</span>}</p>}
+      <p className="muted">基差按空腿中价减多腿中价，除以两腿平均中价。价差收益 ≈ 单腿金额 ×（开仓基差 − 平仓基差）÷ 10,000。合计净收益 = 资金费收益 + 价差收益 − 往返成本，先合计再四舍五入。</p>
+      <p>按当前费率 {dollars(e.currentFundingUsd)} · 按历史费率 {dollars(e.historyFundingUsd)} · 模拟往返成本 {fmtBps(e.costBps)}</p>
+      <p className="muted">按两腿各自结算时间取当前和历史收益较低值，缺历史时仅参考当前费率。{row.cost.execMode === 'maker'
+        ? 'Maker 按零摩擦模拟，不保证成交。'
+        : 'Taker 成本含双腿点差、手续费和额外滑点，深度已核实时再计入两倍入场滑点。'} 资金回报按净收益除以含缓冲的双腿占用计算。</p>
+      <h3>基差不变 · 回本与不同持有期</h3>
       <dl className="funding-arb-metrics">{metrics.map(([name, amount]) => <div key={name}><dt>{name}</dt><dd>{amount}</dd></div>)}</dl>
-      <p className="muted">按两腿各自结算时间推算，取当前与历史收入较低值，假设基差不变。缺历史时仅参考实时值。可承受幅度为负表示仍需基差改善。深度按入场滑点估算往返。</p>
+      <p className="muted">可承受幅度为负表示仍需基差改善。情景仅供模拟，榜单排序和规则草稿沿用基差不变的测算。</p>
       {e.reasons.length > 0 && <p className="funding-arb-warn">{e.reasons.join(' · ')}</p>}
       {expired && <p className="funding-arb-warn">深度数据已超过 10 秒，请刷新核实。</p>}
       <h3>已结算年化费差</h3><Trend row={row} />

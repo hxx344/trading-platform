@@ -1,0 +1,137 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { openFundingArbStore, type LegBucketSample } from '../src/funding-arb/store.ts';
+import { legIdentity } from '../src/funding-arb/tracking.ts';
+import { FUNDING_ARB_STEP_MS as STEP, type FundingArbVenueLeg } from '../src/funding-arb/types.ts';
+
+const BASE = Date.UTC(2026, 11, 1);
+const long: FundingArbVenueLeg = {
+  venue: 'bybit', assetKey: 'crypto:CAP', symbol: 'CAP', category: 'crypto', contractSymbol: 'CAPUSDT',
+  quoteCurrency: 'USDT', historyIdentity: 'bybit-id', scaled: false, marketStatus: 'open',
+  rate: 0.0001, intervalHours: 1, nextFundingAt: null, annualized: 0.876, fundingAt: BASE,
+  bid: 98, ask: 100, mark: null, bidAskAt: BASE, takerFeeBps: 1,
+  spreadBps: null, spread1kBps: null, spread100kBps: null, varQuotes: null,
+  openInterestUsd: null, volume24hUsd: null,
+};
+const short: FundingArbVenueLeg = { ...long, venue: 'binance', historyIdentity: 'binance-id', bid: 99, ask: 103 };
+
+function sample(leg: FundingArbVenueLeg, ts: number, patch?: Partial<LegBucketSample>): LegBucketSample {
+  return {
+    assetKey: leg.assetKey, venue: leg.venue, annRate: leg.annualized, identity: legIdentity(leg),
+    rate: leg.rate, intervalH: leg.intervalHours, takerFeeBps: leg.takerFeeBps,
+    bid: leg.bid, ask: leg.ask, bidAskAt: ts, spreadBps: null, spread1kBps: null, spread100kBps: null, ...patch,
+  };
+}
+
+test('按观测时间滚动三个窗口，反向只变符号，扩容和裁剪保留中价和时间', t => {
+  let ts = BASE;
+  const store = openFundingArbStore({ now: () => ts });
+  t.after(() => store.close());
+  for (let i = 0; i <= 688; i++) {
+    ts = BASE + i * STEP + 123_456;
+    // 最后 17 个样本从 +200bp 变成 -200bp，两腿买卖价宽度不同。
+    store.recordBuckets([
+      sample(long, ts - 60_000, i >= 672 ? { bid: 100, ask: 102 } : {}),
+      sample(short, ts - 55_000, i >= 672 ? { bid: 97, ask: 101 } : {}),
+    ], ts);
+  }
+  for (const [window, count] of [['24h', 97], ['3d', 289], ['7d', 673]] as const) {
+    const history = store.pairBasis(long, short, window, ts);
+    assert.deepEqual(history, { window, samples: count, latestAt: ts, meanBps: 200 * (count - 34) / count, note: null });
+    assert.equal(store.pairBasis(short, long, window, ts).meanBps, -history.meanBps!);
+    assert.equal(store.pairBasis(long, short, window, ts + 1).samples, count - 1);
+    assert.equal(store.pairBasis(long, short, window, ts - 1).latestAt, ts - STEP);
+  }
+  assert.notEqual(store.pairBasis(long, short, '24h', ts + 2 * STEP).meanBps, null);
+  const stale = store.pairBasis(long, short, '24h', ts + 2 * STEP + 1);
+  assert.equal(stale.meanBps, null);
+  assert.equal(stale.latestAt, ts);
+  assert.match(stale.note!, /30 分钟/);
+});
+
+test('过滤无效、错时、休市及跨桶重放盘口，不用费率代替价格，样本数和跨度分别设限', t => {
+  const store = openFundingArbStore({ now: () => BASE });
+  t.after(() => store.close());
+  let ts = BASE;
+  const history = () => store.pairBasis(long, short, '24h', ts);
+  for (const patch of [
+    { bid: null }, { ask: 90 }, { bid: 0 }, { bid: 0.3, ask: 0.4 }, { closed: true }, { bidAskAt: null },
+  ]) {
+    store.recordBuckets([sample(long, ts, patch), sample(short, ts)], ts);
+    ts += STEP;
+  }
+  for (const [a, b] of [[-5_001, 0], [-60_001, -60_000], [5_001, 5_000]]) {
+    store.recordBuckets([sample(long, ts + a), sample(short, ts + b)], ts);
+    ts += STEP;
+  }
+  // 同桶但分两次观测，各有一条记录，盘口时间相同也不能合并。
+  store.recordBuckets([sample(long, ts)], ts);
+  store.recordBuckets([sample(short, ts)], ts + 1);
+  ts += STEP;
+  assert.equal(history().samples, 0);
+  assert.equal(history().meanBps, null);
+  assert.ok(history().note);
+  ts += STEP - 1;
+  store.recordBuckets([sample(long, ts), sample(short, ts + 5_000)], ts);
+  assert.equal(history().samples, 0);
+  ts += 5_000;
+  store.recordBuckets([sample(long, ts - 5_000), sample(short, ts)], ts);
+  assert.equal(history().samples, 1);
+  assert.equal(history().latestAt, ts - 5_000);
+  assert.match(history().note!, /16 个/);
+  for (let i = 0; i < 15; i++) {
+    ts += STEP;
+    store.recordBuckets([sample(long, ts), sample(short, ts)], ts);
+  }
+  assert.equal(history().samples, 16);
+  assert.equal(history().meanBps, null);
+  assert.match(history().note!, /4 小时/);
+  ts += STEP;
+  store.recordBuckets([sample(long, ts), sample(short, ts)], ts);
+  assert.equal(history().meanBps, 200);
+  assert.equal(store.pairBasis(long, short, '3d', ts).meanBps, null);
+});
+
+test('同桶换约立即隔离，连续落盘 A→B→A 只读最后一代，旧身份、跨币和缩放腿不参与', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-basis-identity-'));
+  let ts = BASE;
+  let store = openFundingArbStore({ dir, now: () => ts });
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const changed = { ...long, listedAt: BASE };
+  const history = (leg = long) => store.pairBasis(leg, short, '24h', ts);
+  for (let i = 0; i <= 16; i++) {
+    ts = BASE + i * STEP + 123_456;
+    store.recordBuckets([sample(long, ts - 60_000), sample(short, ts - 55_000)], ts);
+  }
+  const original = history();
+  assert.equal(original.meanBps, 200);
+  store.close();
+  store = openFundingArbStore({ dir, now: () => ts, asyncHydrate: true, hydrateChunkRows: 5 });
+  assert.deepEqual(history(), original);
+  assert.equal(history(changed).samples, 0);
+  assert.match(history({ ...long, quoteCurrency: 'USDC' }).note!, /计价币/);
+  assert.match(history({ ...long, scaled: true }).note!, /倍率/);
+  assert.match(history({ ...long, historyIdentity: null }).note!, /身份/);
+  ts += 1;
+  store.recordBuckets([sample(changed, ts)], ts);
+  assert.equal(history().samples, 0);
+  assert.equal(history(changed).samples, 0);
+  ts += STEP;
+  store.recordBuckets([sample(changed, ts), sample(short, ts)], ts);
+  assert.equal(history(changed).samples, 1);
+  ts += STEP;
+  store.recordBuckets([sample(long, ts, { closed: true }), sample(short, ts)], ts);
+  assert.equal(history().samples, 0);
+  ts += STEP;
+  store.recordBuckets([sample(long, ts), sample(short, ts)], ts);
+  const before = history();
+  assert.equal(before.samples, 1);
+  assert.equal(before.meanBps, null);
+  store.close();
+  store = openFundingArbStore({ dir, now: () => ts, asyncHydrate: true, hydrateChunkRows: 1 });
+  assert.deepEqual(history(), before);
+  assert.equal(history(changed).samples, 0);
+});

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { DEFAULT_FUNDING_ARB_ALERT_CONFIG, evaluateFundingArbAlerts } from '../src/funding-arb/alerts.ts';
+import { projectBasis } from '../src/funding-arb/basis.ts';
 import { createArbDepth } from '../src/funding-arb/depth.ts';
 import { buildFundingArbSnapshot } from '../src/funding-arb/snapshot.ts';
 import { openFundingArbStore } from '../src/funding-arb/store.ts';
@@ -77,6 +78,65 @@ test('按 (当前, 期末] 分腿计入资金费，使用较低情景净额，�
   assert.equal(inverse.economics.paybackHours, 3);
 });
 
+const basisHistory = { window: '24h', samples: 96, latestAt: now, meanBps: 5, note: null } as const;
+
+test('持有期按中价基差变化独立结算价差收益，负基差和放大基差保留亏损', () => {
+  const params = { ...query, lookupSettled, holdingHours: 2, notional: 2500, leverage: 2, bufferPct: 10 };
+  const row = buildOpportunityRow(long, short, 2, params);
+  const baseline = structuredClone(row.economics);
+  const cases = projectBasis(row, basisHistory, now, true);
+  near(cases.entryBps, 2);
+  near(row.book.openSpreadBps, 0); // 可成交开仓价差已含各腿半个点差
+  near(row.economics.fundingUsd, 3.5);
+  near(row.economics.costUsd, 6.5);
+  near(cases.unchanged.spreadUsd, 0);
+  near(cases.unchanged.netUsd, -3);
+  near(cases.zero.spreadUsd, 0.5);
+  near(cases.zero.netUsd, -2.5);
+  near(cases.mean.spreadUsd, -0.75);
+  near(cases.mean.netUsd, -3.75);
+  near(cases.mean.capitalReturnPct, -3.75 / 2750 * 100);
+  assert.deepEqual(row.economics, baseline);
+  const reverse = projectBasis(buildOpportunityRow(short, long, 2, params), { ...basisHistory, meanBps: -5 }, now, true);
+  near(reverse.zero.spreadUsd, -0.5);
+  near(reverse.mean.spreadUsd, 0.75);
+
+  const tiny = buildOpportunityRow(
+    { ...long, bid: 9.998e-9, ask: 1e-8 }, { ...short, bid: 1e-8, ask: 1.0002e-8 },
+    2, { ...params, execMode: 'maker' },
+  );
+  const maker = projectBasis(tiny, basisHistory, now, true);
+  near(maker.zero.netUsd, 4);
+  assert.equal(tiny.economics.status, 'observe');
+  assert.equal(tiny.economics.feasible, false);
+});
+
+test('价差收益不可比时只保留基准，缺历史、成本或结算信息不把缺项当成零', () => {
+  const build = (patch: Partial<FundingArbVenueLeg> = {}) => buildOpportunityRow(long, { ...short, ...patch }, 2, query);
+  for (const patch of [{ scaled: true }, { quoteCurrency: 'USDC' }, { marketStatus: 'closed' as const },
+    { bidAskAt: now - 5_001 }, { bid: 500, ask: 501 }, { ask: null }]) {
+    const row = build(patch);
+    const result = projectBasis(row, basisHistory, now, true);
+    assert.equal(result.unchanged.netUsd, row.economics.netUsd);
+    assert.ok(result.note);
+    assert.equal(result.entryBps, null);
+    assert.equal(result.zero.spreadUsd, null);
+    assert.equal(result.mean.netUsd, null);
+  }
+  assert.equal(projectBasis(build(), basisHistory, now + 60_001, true).zero.netUsd, null);
+  assert.equal(projectBasis(build(), basisHistory, now, false).zero.netUsd, null);
+  const cold = projectBasis(build(), { ...basisHistory, meanBps: null, samples: 0, note: '无样本' }, now, true);
+  near(cold.zero.spreadUsd, 0.2);
+  assert.equal(cold.mean.netUsd, null);
+  assert.equal(cold.mean.capitalReturnPct, null);
+  for (const patch of [{ takerFeeBps: null }, { nextFundingAt: null }]) {
+    const cases = projectBasis(build(patch), basisHistory, now, true);
+    near(cases.zero.spreadUsd, 0.2);
+    assert.equal(cases.zero.netUsd, null);
+    assert.equal(cases.mean.netUsd, null);
+  }
+});
+
 test('复用公开深度按等量撮合，往返深度冲击只扣新增滑点，深度不足仍展示容量', async () => {
   const depth = (enough: boolean) => createPerpetualEstimates({
     clock: () => now,
@@ -118,6 +178,8 @@ test('复用公开深度按等量撮合，往返深度冲击只扣新增滑点�
   near(checked.depthCapacityUsd, 2000);
   near(checked.costBps, 30);
   near(checked.netUsd, 4.2);
+  const verified = buildOpportunityRow(long, short, 2, { ...query, lookupSettled, lookupDepth: () => full });
+  near(projectBasis(verified, basisHistory, now, true).zero.netUsd, 4.4);
   const thin = view(await depth(false));
   assert.equal(thin.depthStatus, 'insufficient');
   near(thin.depthCapacityUsd, 500);

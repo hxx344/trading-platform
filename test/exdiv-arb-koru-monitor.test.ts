@@ -136,6 +136,36 @@ test('parseKoruHoldingsCsv 严格拒绝空文本、超限体积、HTML 拦截页
   assert.throws(() => parseKoruHoldingsCsv(badDate, now), /交易日无效/);
 });
 
+test('parseKoruHoldingsCsv Shares Outstanding 严格按单元格与千分位格式解析并防跨列拼接', () => {
+  const now = Date.UTC(2026, 11, 16, 18, 0, 0);
+  const body = [
+    'TradeDate,AccountTicker,StockTicker,SecurityDescription,Shares,MarketValue,HoldingsPercent',
+    '12/16/2026,KORU,EWY,ISHARES MSCI SOUTH KOREA ETF,3122750,377228200.00,55.12',
+  ].join('\n');
+
+  // 1. 多列未加引号：绝不可跨逗号吞并日期首位 "12" 变成 11914848212
+  const s1 = parseKoruHoldingsCsv(`Shares Outstanding,119148482,12/16/2026\n${body}`, now);
+  assert.equal(s1.sharesOutstanding, 119_148_482);
+
+  // 2. 多列带引号合法千分位
+  const s2 = parseKoruHoldingsCsv(`Shares Outstanding,"119,148,482",12/16/2026\n${body}`, now);
+  assert.equal(s2.sharesOutstanding, 119_148_482);
+
+  // 3. 冒号同行未加引号千分位且后跟日期列
+  const s3 = parseKoruHoldingsCsv(`Shares Outstanding:119,148,482,12/16/2026\n${body}`, now);
+  assert.equal(s3.sharesOutstanding, 119_148_482);
+
+  // 4. 非法逗号分组必须拒绝并抛错
+  assert.throws(
+    () => parseKoruHoldingsCsv(`Shares Outstanding,"119148482,12"\n${body}`, now),
+    /Shares Outstanding 数值无效/,
+  );
+  assert.throws(
+    () => parseKoruHoldingsCsv(`Shares Outstanding:119,148,48\n${body}`, now),
+    /Shares Outstanding 数值无效/,
+  );
+});
+
 test('NYSE 收盘日历精确区分常规日、12/24 提前收盘、12/25 圣诞休市、周末与夏令时', () => {
   assert.equal(NYSE_EARLY_CLOSES.get('2026-12-24'), 13);
   assert.equal(isNyseTradingDay('2026-12-16'), true);
@@ -452,6 +482,56 @@ test('createKoruHoldingsFetcher 单飞去重、成败冷却、失败保留旧快
   assert.equal(fetcher.state().lastError, null);
 });
 
+test('createKoruHoldingsFetcher force 模式突破 1ms 冷却边界并保留单飞去重，默认调用仍受冷却保护', async () => {
+  let clock = Date.UTC(2026, 11, 16, 12, 0, 0);
+  let calls = 0;
+  let holdSecond = false;
+  let secondStarted = false;
+  let releaseSecond!: () => void;
+  const secondGate = new Promise<void>(resolve => { releaseSecond = resolve; });
+
+  const fetcher = createKoruHoldingsFetcher({
+    now: () => clock,
+    successCooldownMs: 30 * 60_000,
+    failureCooldownMs: 5 * 60_000,
+    fetchImpl: async () => {
+      calls++;
+      if (holdSecond && calls === 2) {
+        secondStarted = true;
+        await secondGate;
+      }
+      return new Response(SAMPLE_CSV, { status: 200 });
+    },
+  });
+
+  const ac = new AbortController();
+  await fetcher.refresh(ac.signal);
+  assert.equal(calls, 1);
+
+  // 距冷却期满差 1ms：默认 refresh 必须受冷却保护跳过
+  clock += 30 * 60_000 - 1;
+  await fetcher.refresh(ac.signal);
+  assert.equal(calls, 1);
+
+  // 同一 1ms 冷却边界内，调度侧 force: true 必须触发拉取，且并发调用仍单飞合并
+  holdSecond = true;
+  const pForce1 = fetcher.refresh(ac.signal, { force: true });
+  const pForce2 = fetcher.refresh(ac.signal, { force: true });
+  const pNormal = fetcher.refresh(ac.signal);
+  while (!secondStarted) await new Promise(r => setImmediate(r));
+  releaseSecond();
+  const [r1, r2, r3] = await Promise.all([pForce1, pForce2, pNormal]);
+  assert.equal(calls, 2);
+  assert.equal(r1?.sharesOutstanding, 119_148_482);
+  assert.equal(r2?.sharesOutstanding, 119_148_482);
+  assert.equal(r3?.sharesOutstanding, 119_148_482);
+
+  // 强刷完成后，默认非 force 调用仍受新一轮 30m 冷却保护
+  clock += 10 * 60_000;
+  await fetcher.refresh(ac.signal);
+  assert.equal(calls, 2);
+});
+
 test('evaluateKoruMonitorAlerts 覆盖 5 类提醒、去重冷却、稀释防回退、平安夜调仓与切价后静默', () => {
   const sentMap = new Map<string, number>();
   const alerts: { category: string; text: string }[] = [];
@@ -673,6 +753,72 @@ test('调度器双循环并发隔离：慢 KORU.csv 拉取绝不阻塞主行情�
   assert.ok(quoteCalls >= 2, '主行情循环须在 KORU 挂起期间独立完成多轮');
   assert.ok(koruAlertCalls >= 1);
   releaseKoru?.();
+});
+
+test('调度器 koruLoop 失败退避按 koruFailureIntervalMs 触发并传 force，stop 后干净退出', async () => {
+  const ctrl = new AbortController();
+  let stopped = false;
+  const stop = () => {
+    stopped = true;
+    ctrl.abort();
+  };
+
+  const snap = parseKoruHoldingsCsv(SAMPLE_CSV, Date.UTC(2026, 11, 16, 18, 0, 0));
+  const koruCalls: Array<{ at: number; force: boolean | undefined }> = [];
+  let monState: { lastError: string | null; holdings: KoruHoldingsSnapshot | null } = {
+    lastError: 'HTTP 503',
+    holdings: snap,
+  };
+
+  const fakeEngine = {
+    async refreshQuotes() {
+      return {} as ReturnType<ExDivEngine['stateView']>;
+    },
+    async refreshKoruHoldings(_signal: AbortSignal, opts?: { force?: boolean }) {
+      koruCalls.push({ at: Date.now(), force: opts?.force });
+      if (koruCalls.length === 1) {
+        // 第 1 轮：保留旧快照但 lastError !== null → 触发失败退避
+        monState = { lastError: 'HTTP 503', holdings: snap };
+      } else if (koruCalls.length === 2) {
+        // 第 2 轮：无快照 holdings === null → 仍触发失败退避
+        monState = { lastError: null, holdings: null };
+      } else {
+        // 第 3 轮触发后停止调度
+        stop();
+      }
+    },
+    async evaluateAutoRules() {},
+    evaluateOpportunityAlerts() {},
+    evaluateKoruAlerts() {},
+    stateView: () => ({ koruMonitor: monState }) as ReturnType<ExDivEngine['stateView']>,
+  } as unknown as ExDivEngine;
+
+  const scheduler = createExDivScheduler({
+    engine: fakeEngine,
+    intervalMs: 5_000,
+    koruIntervalMs: 5_000,
+    koruFailureIntervalMs: 25,
+  });
+
+  const ctx = {
+    stopped: () => stopped || ctrl.signal.aborted,
+    pause: (ms: number) => new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, ms);
+      ctrl.signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+    }),
+  };
+
+  const startedAt = Date.now();
+  await scheduler.run(ctx as Parameters<typeof scheduler.run>[0], ctrl.signal);
+  const totalElapsedMs = Date.now() - startedAt;
+
+  assert.equal(koruCalls.length, 3);
+  assert.deepEqual(koruCalls.map(c => c.force), [true, true, true]);
+  assert.ok(totalElapsedMs < 1_500, `失败退避应按 ~25ms 而非 5000ms 触发，实际耗时 ${totalElapsedMs}ms`);
+
+  // stop() 后等待超过退避周期，绝不再产生额外调用
+  await new Promise(resolve => setTimeout(resolve, 70));
+  assert.equal(koruCalls.length, 3);
 });
 
 test('内置种子事件包含 KORU 观察事件且 leg1.dividendUsd 严格为 0、豁免状态为 verified', () => {

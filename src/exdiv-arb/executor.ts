@@ -659,9 +659,9 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     return stateView();
   }
 
-  async function refreshKoruHoldings(signal: AbortSignal): Promise<void> {
+  async function refreshKoruHoldings(signal: AbortSignal, opts?: { force?: boolean }): Promise<void> {
     try {
-      await koruFetcher.refresh(signal);
+      await koruFetcher.refresh(signal, opts);
     } catch (err) {
       if (!signal.aborted) {
         log(`KORU.csv 持仓刷新失败：${sanitizeErrorText(err)}`);

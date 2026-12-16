@@ -63,10 +63,16 @@ const round2 = (v: number): number => Math.round(v * 100) / 100;
 const round4 = (v: number): number => Math.round(v * 10_000) / 10_000;
 const round6 = (v: number): number => Math.round(v * 1_000_000) / 1_000_000;
 
-function parseCsvLine(line: string): string[] {
-  const fields: string[] = [];
+interface CsvCell {
+  value: string;
+  quoted: boolean;
+}
+
+function parseCsvCells(line: string): CsvCell[] {
+  const fields: CsvCell[] = [];
   let current = '';
   let inQuotes = false;
+  let quoted = false;
   for (let i = 0; i < line.length; i++) {
     const ch = line[i]!;
     if (inQuotes) {
@@ -82,15 +88,92 @@ function parseCsvLine(line: string): string[] {
       }
     } else if (ch === '"') {
       inQuotes = true;
+      quoted = true;
     } else if (ch === ',') {
-      fields.push(current);
+      fields.push({ value: current, quoted });
       current = '';
+      quoted = false;
     } else {
       current += ch;
     }
   }
-  fields.push(current);
+  fields.push({ value: current, quoted });
   return fields;
+}
+
+function parseCsvLine(line: string): string[] {
+  return parseCsvCells(line).map(cell => cell.value);
+}
+
+const STRICT_SHARES_NUMBER_RE = /^(?:\d+(?:\.\d+)?|\d{1,3}(?:,\d{3})+(?:\.\d+)?)$/;
+
+function parseStrictSharesNumber(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!STRICT_SHARES_NUMBER_RE.test(trimmed)) return null;
+  const n = Number(trimmed.replace(/,/g, ''));
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function collectUnquotedThousands(cells: readonly CsvCell[], startIdx: number, initial: string): string {
+  let raw = initial;
+  if (!/^\d{1,3}$/.test(raw) || cells[startIdx]?.quoted) return raw;
+  for (let j = startIdx + 1; j < cells.length; j++) {
+    const next = cells[j]!;
+    if (next.quoted) break;
+    const part = next.value.trim();
+    if (/^\d{3}$/.test(part)) {
+      raw += `,${part}`;
+      continue;
+    }
+    if (/^\d{3}\.\d+$/.test(part)) {
+      raw += `,${part}`;
+      break;
+    }
+    if (raw.includes(',') && /^\d+(?:\.\d+)?$/.test(part)) {
+      raw += `,${part}`;
+    }
+    break;
+  }
+  return raw;
+}
+
+function extractSharesOutstanding(lines: readonly string[]): number {
+  let foundLabel = false;
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const cells = parseCsvCells(line);
+    for (let c = 0; c < cells.length; c++) {
+      const cell = cells[c]!;
+      const match = /shares\s+outstanding/i.exec(cell.value);
+      if (!match) continue;
+      foundLabel = true;
+      const afterLabel = cell.value.slice(match.index + match[0].length).replace(/^[\s:=]+/, '').trim();
+      let rawCandidate: string | null = null;
+      if (afterLabel) {
+        rawCandidate = collectUnquotedThousands(cells, c, afterLabel);
+      } else {
+        for (let k = c + 1; k < cells.length; k++) {
+          const nextVal = cells[k]!.value.trim();
+          if (nextVal) {
+            rawCandidate = collectUnquotedThousands(cells, k, nextVal);
+            break;
+          }
+        }
+      }
+      if (rawCandidate === null) {
+        throw new Error('KORU.csv Shares Outstanding 数值无效');
+      }
+      const parsed = parseStrictSharesNumber(rawCandidate);
+      if (parsed === null) {
+        throw new Error('KORU.csv Shares Outstanding 数值无效');
+      }
+      return parsed;
+    }
+  }
+  if (!foundLabel) {
+    throw new Error('KORU.csv 缺少 Shares Outstanding 字段');
+  }
+  throw new Error('KORU.csv Shares Outstanding 数值无效');
 }
 
 function parseCsvNumber(raw: string | undefined): number | null {
@@ -149,16 +232,8 @@ export function parseKoruHoldingsCsv(csvText: string, fetchedAt: number): KoruHo
     throw new Error('KORU.csv 返回非 CSV 内容（疑似 HTML/JSON 拦截页）');
   }
 
-  const sharesMatch = /(?:^|\r?\n)\s*"?Shares\s+Outstanding\s*:?\s*"?\s*[,:]?\s*"?([0-9][0-9,]*(?:\.[0-9]+)?)"?/i.exec(normalized);
-  if (!sharesMatch) {
-    throw new Error('KORU.csv 缺少 Shares Outstanding 字段');
-  }
-  const sharesOutstanding = parseCsvNumber(sharesMatch[1]);
-  if (sharesOutstanding === null || !(sharesOutstanding > 0)) {
-    throw new Error('KORU.csv Shares Outstanding 数值无效');
-  }
-
   const lines = normalized.split(/\r?\n/);
+  const sharesOutstanding = extractSharesOutstanding(lines);
   const requiredCols = [
     'tradedate',
     'accountticker',

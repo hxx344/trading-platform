@@ -60,7 +60,7 @@ export function createExDivScheduler(options: ExDivSchedulerOptions) {
       const started = Date.now();
       let failed = false;
       try {
-        await options.engine.refreshKoruHoldings(signal);
+        await options.engine.refreshKoruHoldings(signal, { force: true });
         if (!ctx.stopped() && !signal.aborted) {
           options.engine.evaluateKoruAlerts?.();
           const mon = options.engine.stateView().koruMonitor;

@@ -69,6 +69,9 @@ export function createPerpetualFeed({
   retryMs = 5_000, discoveryIntervalMs = PERPETUAL_DISCOVERY_MS, observationIntervalMs = PERPETUAL_OBSERVATION_MS,
   watchdogIntervalMs = 10_000, quoteTimeoutMs = 45_000,
 }: PerpetualFeedOptions = {}) {
+  // A sparse update can clear or replace the next batch's funding observation before
+  // publication. The current batch must retain its own connection until it is retired.
+  const committedFunding = new Map<string, FundingObservation>();
   const quotes = new Map<string, PerpetualQuote>(), pendingQuotes = new Map<string, PerpetualQuote>(), pendingCatalogRevs = new Map<string, number>();
   const dirty = new Set<string>(), listeners = new Set<(event: FeedEvent) => void>();
   const sides = new Map<string, { bid?: BookSide; ask?: BookSide }>();
@@ -114,7 +117,7 @@ export function createPerpetualFeed({
       const quote = quotes.get(key);
       if (quote) {
         updated.push(quote);
-        const observation = states.get(quote.exchange)?.funding.get(quote.symbol);
+        const observation = committedFunding.get(key);
         active ??= new Set([...connections].filter(c => !c.closed && c.socket?.readyState === 1).map(c => c.id));
         fundingTimes.push(observation && observation.sourceAt !== null && active.has(observation.connectionId)
           && observation.sourceAt === fundingRateSourceAt(quote) && observation.sourceAt <= observation.receivedAt + 1_000
@@ -139,6 +142,9 @@ export function createPerpetualFeed({
       const committed = st && pendingCatalogRevs.get(key) === st.catalogRev
         ? quote
         : withMarketMetadata(quote, st?.markets?.get(quote.symbol), clock());
+      const observation = st?.funding.get(quote.symbol);
+      if (observation) committedFunding.set(key, observation);
+      else committedFunding.delete(key);
       changedQuote(key, committed);
     }
     pendingQuotes.clear(); pendingCatalogRevs.clear();
@@ -168,8 +174,11 @@ export function createPerpetualFeed({
       try { connection.socket?.close(); } catch { /* already closed */ }
       if (!running) return;
       const lost = new Set<string>();
-      for (const [symbol, saved] of state.funding) {
-        if (saved.connectionId === connection.id) lost.add(`${exchange}:${symbol}`);
+      for (const [key, saved] of committedFunding) {
+        if (saved.connectionId === connection.id) {
+          committedFunding.delete(key);
+          lost.add(key);
+        }
       }
       for (const [key, owner] of sides) {
         if (owner.bid?.connection !== connection && owner.ask?.connection !== connection) continue;
@@ -363,7 +372,7 @@ export function createPerpetualFeed({
             || (quote.multiplier ?? 1) !== (market.multiplier ?? 1) || (market.contractUnit && market.contractUnit !== quote.contractUnit)
             || (market.comparable === false && quote.comparable !== false)
             || quote.historyIdentity !== perpetualPriceIdentity(market) || relisted(market))) {
-            quotes.delete(key); sides.delete(key); dirty.add(key);
+            quotes.delete(key); committedFunding.delete(key); sides.delete(key); dirty.add(key);
             continue;
           }
           if (market) {
@@ -418,7 +427,7 @@ export function createPerpetualFeed({
     for (const item of discoveries.values()) item.controller.abort();
     discoveries.clear();
     for (const connection of [...connections]) connection.dispose();
-    quotes.clear(); pendingQuotes.clear(); pendingCatalogRevs.clear(); dirty.clear(); sides.clear(); pollBudgets.clear();
+    quotes.clear(); committedFunding.clear(); pendingQuotes.clear(); pendingCatalogRevs.clear(); dirty.clear(); sides.clear(); pollBudgets.clear();
     states = fresh();
   }
   return {

@@ -34,6 +34,7 @@ test('三所都已响应且所有已配置账户状态完整才能证明双腿�
   const a = ledger('binance'), b = ledger('okx');
   assert.equal(ledgerHoldings([a, b], now).holdings.length, 0);
   assert.equal(ledgerHoldings([a, null, b], now).holdings.length, 0);
+  assert.equal(ledgerHoldings([a, { ...unconfigured, exchanges: [] }, b], now).holdings.length, 0);
   const peer = { ...unconfigured, exchanges: [{ id: 'bybit', accounts: [{ configured: true, scopes: [] }] }] };
   const account = peer.exchanges[0].accounts[0];
   assert.equal(ledgerHoldings([a, peer, b], now).holdings.length, 0);

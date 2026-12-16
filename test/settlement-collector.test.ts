@@ -68,11 +68,105 @@ function fixture(t: TestContext, reader: PerpetualFundingReader) {
       assert.fail('目录载入未完成');
     },
     async restart() { await close(); active = open(); await this.restored(); },
+    advance(ms: number) { now += ms; },
     tick(ms = 1_000) { now += ms; return active.service.collect(); },
     progress(m: PerpetualMarket) { return active.service.progress()!.archive!.get(m.id); },
     saved(m: PerpetualMarket) { return active.store.load(perpetualPriceIdentity(m), m.listedAt ?? null); },
   };
 }
+
+for (const known of [true, false]) {
+  test((known ? '已知' : '未知') + '上市日，连续空窗保持真实断点并在次日从原窗复查', async t => {
+    const m = { ...market(), listedAt: known ? NOW - 12 * DAY : null };
+    let limited = true;
+    const requests: FundingHistoryRange[] = [];
+    const f = fixture(t, async (_m, range) => {
+      requests.push(range);
+      return rows(range).filter(row => !limited || row.time >= NOW - 4 * DAY);
+    });
+    f.catalog(m.exchange, [m]);
+    await f.tick(0);
+    await f.tick();
+    await f.tick(61_000);
+    await f.restart();
+    await f.tick();
+    await f.tick();
+    assert.partialDeepStrictEqual(f.progress(m)!, { records: 13, boundary: 'limit', covered30d: false });
+    assert.equal(f.saved(m)?.state.from, NOW - 4 * DAY);
+    limited = false;
+    requests.length = 0;
+    await f.tick(DAY);
+    await f.tick();
+    assert.ok(requests.some(range => range.from === NOW - 8 * DAY && range.to === NOW - 4 * DAY));
+    assert.equal(f.saved(m)?.state.from, NOW - 8 * DAY);
+    assert.equal(f.progress(m)?.boundary, null);
+  });
+}
+
+test('已识别新代次但尚未轮到首请求，重启后缺失上市日也不重新启用旧档', async t => {
+  const f = fixture(t, async (_m, range) => rows(range));
+  const m = { ...market(), listedAt: null };
+  f.catalog(m.exchange, [m]);
+  await f.tick(0);
+  assert.equal(f.progress(m)?.records, 13);
+  f.catalog(m.exchange, [market()]);
+  f.catalog(m.exchange, []);
+  await f.restart();
+  f.catalog(m.exchange, [m]);
+  await f.tick();
+  assert.equal(f.progress(m)?.state, 'unavailable');
+  assert.equal(f.service.fundingArchive(m.id), undefined);
+  assert.equal(f.saved(m)?.state.count, 13);
+});
+
+test('长停机在首请求前、在途和失败时撤回完成标志，接回旧档前不重复估时或丢掉旧缺口', async t => {
+  const hole = NOW - 10 * DAY;
+  let retry = false, missing = true;
+  const f = fixture(t, async (_m, range) => {
+    if (retry) throw Error('offline');
+    return rows(range).filter(row => !missing || row.time !== hole);
+  });
+  const m = market();
+  f.catalog(m.exchange, [m]);
+  await f.tick(0);
+  for (let i = 0; i < 9; i++) await f.tick();
+  assert.partialDeepStrictEqual(f.progress(m)!, { boundary: 'listing', records: 120, gap: true });
+  f.advance(40 * DAY);
+  await f.restart();
+  const check = (state: string) => assert.partialDeepStrictEqual(f.progress(m)!, {
+    boundary: null, remaining: 32 * DAY, gap: true, records: 120, covered30d: false, state,
+  });
+  check('waiting');
+  retry = true;
+  const flight = f.tick();
+  check('active');
+  await flight;
+  check('error');
+  retry = false;
+  await f.tick(61_000);
+  for (let i = 0; i < 7; i++) await f.tick();
+  assert.partialDeepStrictEqual(f.progress(m)!, { remaining: 0, boundary: null, deepRemaining: null, gap: true });
+  for (let i = 0; i < 5; i++) await f.tick();
+  assert.partialDeepStrictEqual(f.progress(m)!, { boundary: 'listing', gap: true });
+  missing = false;
+  await f.tick(DAY);
+  await f.tick();
+  assert.equal(f.progress(m)?.gap, false);
+  assert.equal(f.store.records(f.saved(m)!.id, hole, hole).length, 1);
+});
+
+test('有明确条款的合约在上市后首结算宽限期内等待，不把空历史计为读取失败', async t => {
+  const m = { ...market(), listedAt: NOW, nextFundingAt: NOW + 4 * HOUR };
+  let calls = 0;
+  const f = fixture(t, async () => { calls++; return [{ time: NOW + 4 * HOUR, rate: 0 }]; });
+  f.catalog(m.exchange, [m]);
+  await f.tick(4 * HOUR);
+  assert.equal(calls, 0);
+  assert.equal(f.progress(m)?.state, 'waiting');
+  await f.tick(60_000);
+  assert.equal(calls, 1);
+  assert.partialDeepStrictEqual(f.progress(m)!, { records: 1, boundary: 'listing' });
+});
 
 test('无网页、无行情帧时，单所 510 个合约持续回补至上市，优先持仓并保留热缓存之外的历史', async t => {
   const calls: string[] = [];

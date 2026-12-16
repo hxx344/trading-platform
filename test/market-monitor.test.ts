@@ -21,7 +21,7 @@ import { closeMonitor, openMonitor, settleMonitor, stopMonitor } from '../src/se
 import { parseServiceConfig } from '../src/service/config.ts';
 import { createPerpetualMonitor, type PerpetualOptions } from '../src/monitor/perpetual.ts';
 import { perpetualSource } from '../src/service/fundingbook.ts';
-import type { PerpetualMarket, PerpetualUpdate } from '../src/vendor/perpetual-stream.mjs';
+import { perpetualPriceIdentity, type PerpetualMarket, type PerpetualUpdate } from '../src/vendor/perpetual-stream.mjs';
 import { fakePerpetualVenues } from './perpetual-fake.ts';
 import { fakeAnthropicPrice, fakeAnthropicVenues, fakeVariationalToken } from './monitor-fake.ts';
 
@@ -626,6 +626,52 @@ test('独立行情进程在应答前重新核对上市日，原请求失效后�
   for (const row of await reads) { assert.equal(row.status, 'rejected'); assert.match(String(row.reason), /身份已变化/); }
   assert.deepEqual(await remote.price(venue.markets[0]!, range), [{ time: range.to, close: 1 }]);
   assert.deepEqual(await remote.funding(venue.markets[0]!, range), [{ time: range.from, rate: 0.0001 }]);
+});
+
+for (const exchange of ['binance', 'bitget'] as const) test(`资金费 IPC ${exchange} 在请求前和返回时均隔离未知上市日`, async t => {
+  const now = () => Date.UTC(2026, 11, 1, 12), venue = controlledBooks(now);
+  const old = { ...venue.markets[0]!, exchange, id: exchange + ':BZUSDT' };
+  const known = { ...old, listedAt: now() - 90 * DAY };
+  venue.markets[0] = old;
+  const range = { from: now() - 2 * HOUR, to: now() - HOUR };
+  const dir = makeTempDir('tp-funding-listing-'), path = socketPath(dir);
+  let calls = 0, hold = false, release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const daemon = await listen(path, { now, log: quiet, perpetual: {
+    ...venue.options, exchanges: [{ id: exchange, name: exchange, kind: 'cex' }], discoveryIntervalMs: 40,
+  }, fetchImpl: async url => {
+    calls++;
+    if (hold) await held;
+    if (new URL(url).pathname.endsWith('/klines')) return Response.json([[range.from, '1', '1', '1', '1', '0', range.to - 1]]);
+    const data = [{ symbol: old.symbol, fundingTime: range.from, fundingRate: '0.0001' }];
+    return Response.json(exchange === 'bitget' ? { code: '00000', data } : data);
+  } });
+  const client = createMarketClient(path), remote = createRemoteMonitor(client, now).perpetual;
+  const stop = client.stream('monitor.perpetual.quotes', null, { data() {}, down() {} });
+  t.after(() => { release(); stop(); client.close(); daemon.close(); removeTempDir(dir); });
+  await until(() => !!venue.active('book'));
+  const read = (market: PerpetualMarket) => exchange === 'bitget'
+    ? remote.funding.bitgetPage!(market, range, null).then(page => page.records)
+    : remote.funding(market, range);
+  await assert.rejects(read(known), /身份已变化/);
+  assert.equal(calls, 0, '执行端已有上市日、行情端仍未知时不向上游发请求');
+  const initial = venue.active('book');
+  hold = true;
+  const pending = assert.rejects(read(old), /身份已变化/);
+  await until(() => calls === 1);
+  venue.markets[0] = known;
+  await until(() => !!venue.active('book') && venue.active('book') !== initial);
+  release();
+  await pending;
+  await assert.rejects(read(old), /身份已变化/);
+  if (exchange === 'bitget') await assert.rejects(remote.funding(old, range), /身份已变化/);
+  assert.equal(calls, 1, '行情端已确认上市日，执行端未更新时不能混入未知代次');
+  assert.deepEqual(await read(known), [{ time: range.from, rate: 0.0001 }]);
+  const page = exchange === 'bitget';
+  const legacy = await client.call<MarketRead<unknown>>(page ? 'monitor.perpetual.fundingPage' : 'monitor.perpetual.funding',
+    { exchange, symbol: old.symbol, identity: perpetualPriceIdentity(old), range, ...(page ? { cursor: null } : {}) });
+  assert.equal(legacy.ok, true, '旧版调用省略字段仍可读取');
+  if (!page) assert.deepEqual(await remote.price(old, range), [{ time: range.to, close: 1 }]);
 });
 
 test('合约详情只向行情服务传合约身份；资金、成交和市场指标经原页面入口落入原缓存', async () => {

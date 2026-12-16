@@ -23,6 +23,7 @@ export interface PerpetualFundingProgress {
   legs: ReadonlyMap<string, PerpetualFundingLeg>;
   /** 全目录任务，独立于页面缓存。只在服务进程内读取。 */
   archive?: ReadonlyMap<string, FundingArchiveProgress>;
+  catalogs?: ReadonlyMap<string, boolean>;
   storageError?: string;
   /** Speed is newly queried historical milliseconds per elapsed millisecond. */
   venues: ReadonlyMap<string, { speed: number | null; deepSpeed?: number | null; cooldownUntil: number; stalled: boolean }>;

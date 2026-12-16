@@ -37,6 +37,7 @@ test('服务端目录收到后自动采集，同所不同计价合约不合并�
       await until(() => reads.length >= 2, '两种计价的自动回补');
       assert.deepEqual(new Set(reads), new Set(['BTCUSDT', 'BTCUSDC']));
       assert.equal(monitor.fundingProgress()?.archive?.size, 2);
+      assert.equal(monitor.fundingProgress()?.catalogs?.get('binance'), true);
       assert.equal(monitor.fundingArchive!(market.id)!.records.length, 1);
       stopMonitor(runtime);
       await settleMonitor(runtime);
@@ -79,6 +80,52 @@ test('原 SQLite 热缓存以外的历史按身份导入一次，查到更早历
       assert.equal(service.fundingArchive(market.id, true)?.records.length, 32 * 24 + 1);
     } finally { await service.stop(); store.close(); cache.close(); }
   }));
+
+test('无历史行的旧缓存仍迁移有效主机冷却，冷却前不请求', async () => {
+  let now = NOW, calls = 0;
+  const store = openSettlementStore(':memory:');
+  const cache = { loadFundingHistory: () => [{ key: market.id, market, identity: perpetualPriceIdentity(market),
+    lastAccessAt: NOW, hostRetryAt: NOW + 120_000, value: {} }] };
+  const service = createSettlementCollector({ store, cache, quotes: new Map(), clock: () => now,
+    getMarket: () => market, reader: async () => { calls++; return []; } });
+  try {
+    service.start();
+    service.catalog(market.exchange, new Map([[market.symbol, market]]));
+    await service.collect();
+    assert.equal(calls, 0);
+    assert.equal(store.cooldowns().get('binance'), NOW + 120_000);
+    now += 120_000;
+    await service.collect();
+    assert.equal(calls, 1);
+  } finally { await service.stop(); store.close(); }
+});
+
+test('Bitget 新增两笔造成翻页重叠，边界以外的重复笔冲突也拒收整页', async () => {
+  let now = NOW, conflict = true;
+  const target = { ...market, exchange: 'bitget', id: 'bitget:BTCUSDT' };
+  const store = openSettlementStore(':memory:');
+  const reader = createPerpetualFundingReader({ clock: () => now, fetchImpl: async url => {
+    const page = Number(new URL(url).searchParams.get('pageNo'));
+    return Response.json({ code: '00000', data: Array.from({ length: 100 }, (_, i) => ({
+      symbol: target.symbol, fundingTime: NOW - ((page - 1) * 98 + i) * HOUR,
+      fundingRate: page === 2 && !i && conflict ? '0.0002' : '0.0001',
+    })) });
+  } });
+  const service = createSettlementCollector({ store, reader, clock: () => now, getMarket: () => target, quotes: new Map() });
+  try {
+    service.start();
+    service.catalog('bitget', new Map([[target.symbol, target]]));
+    await service.collect();
+    now += 1_000;
+    await service.collect();
+    const progress = () => service.progress()!.archive!.get(target.id)!;
+    assert.partialDeepStrictEqual(progress(), { records: 100, state: 'error' });
+    conflict = false;
+    now += 61_000;
+    await service.collect();
+    assert.partialDeepStrictEqual(progress(), { records: 198, state: 'waiting' });
+  } finally { await service.stop(); store.close(); }
+});
 
 test('Bitget 第 33 页从已提交游标恢复；空续页复核后标受限并在次日重新探测', () =>
   withTempDir('tp-settlement-pages-', async dir => {

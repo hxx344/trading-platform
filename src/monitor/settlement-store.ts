@@ -68,6 +68,8 @@ export function openSettlementStore(file: string) {
     const get = db.prepare('SELECT id,checkpoint FROM settlement_contracts WHERE identity=? AND listed=?');
     const listed = db.prepare('SELECT 1 FROM settlement_contracts WHERE identity=? AND listed>0 LIMIT 1');
     const start = db.prepare('INSERT INTO settlement_contracts(identity,listed,checkpoint) VALUES(?,?,?)');
+    const observe = db.prepare('INSERT OR IGNORE INTO settlement_contracts(identity,listed,checkpoint) VALUES(?,?,?)');
+    const initial = JSON.stringify(blankCheckpoint());
     const save = db.prepare('UPDATE settlement_contracts SET checkpoint=? WHERE id=?');
     const cooldown = db.prepare('INSERT INTO settlement_hosts VALUES(?,?) ON CONFLICT(host) DO UPDATE SET retry=MAX(retry,excluded.retry)');
     const one = db.prepare('SELECT rate FROM settlements WHERE contract=? AND time=?');
@@ -91,7 +93,22 @@ export function openSettlementStore(file: string) {
       close: () => db.close(),
       cooldowns: () => new Map(db.prepare('SELECT host,retry FROM settlement_hosts').all().map(r => [String(r.host), Number(r.retry)])),
       records, repair,
+      defer: (host: string, retryAt: number) => { cooldown.run(host, retryAt); },
+      // 目录已能辨认代次时就登记，不等该合约轮到首次请求。
+      observeListings(listings: ReadonlyMap<string, number>) {
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          for (const [identity, date] of listings) observe.run(identity, date, initial);
+          db.exec('COMMIT');
+        } catch (error) { db.exec('ROLLBACK'); throw error; }
+      },
       hasListing: (identity: string) => !!listed.get(identity),
+      checkOverlap(id: number, rows: SettledFundingRecord[]) {
+        for (const row of rows) {
+          const saved = one.get(id, row.time);
+          if (saved && saved.rate !== row.rate) throw new SettlementConflict();
+        }
+      },
       load(identity: string, listedAt: number | null) {
         const stored = get.get(identity, listedAt ?? 0);
         if (!stored) return null;

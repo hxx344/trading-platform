@@ -159,8 +159,18 @@ export function fundingBackfill(
     }
     return venueProgress(id, rows, source, now, stale);
   });
+  const total = totalProgress(venues, source, stale);
+  const expected = FUNDING_ARB_VENUES.filter(v => v.settledSupported && source?.catalogs?.has(v.id));
+  const missing = expected.filter(v => !source!.catalogs!.get(v.id)).map(v => v.id);
+  if (missing.length) {
+    for (const row of [total, ...venues.filter(v => missing.includes(v.id))]) {
+      row.status = 'unavailable';
+      row.etaMs = row.archiveEtaMs = row.progress = null;
+    }
+  }
   return {
-    available: !!source, venues, total: totalProgress(venues, source, stale),
+    available: !!source, venues, total,
+    ...(expected.length ? { catalogs: { received: expected.length - missing.length, expected: expected.length, missing } } : {}),
     ...(source?.storageError ? { storageError: source.storageError } : {}),
   };
 }

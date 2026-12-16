@@ -145,9 +145,30 @@ function directory() {
   const timing = () => ({ speed: DAY / 1_000 as number | null, deepSpeed: DAY / 2_000, cooldownUntil: 0, stalled: false });
   const a = timing(), b = timing();
   const venues = new Map([['binance', a], ['bybit', b]]);
-  const report = (now = NOW, storageError?: string) => fundingBackfill(snapshot, { archive, legs: new Map(), venues, storageError }, now);
+  const report = (now = NOW, storageError?: string, catalogs?: Map<string, boolean>) =>
+    fundingBackfill(snapshot, { archive, legs: new Map(), venues, storageError, catalogs }, now);
   return { add, report, a, b };
 }
+
+test('目录未到齐或断流后不能以先到的一所代替全市场，不支持历史的场所不参与等待', () => {
+  const { add, report } = directory();
+  const catalogs = new Map([['binance', false], ['bybit', false], ['kraken', false]]);
+  const view = () => report(NOW, undefined, catalogs);
+  assert.deepEqual(view().catalogs, { received: 0, expected: 2, missing: ['binance', 'bybit'] });
+  add('binance:A');
+  catalogs.set('binance', true);
+  assert.partialDeepStrictEqual(view(), { catalogs: { received: 1, missing: ['bybit'] },
+    total: { market: 1, scanned: 1, progress: null, status: 'unavailable', etaMs: null, archiveEtaMs: null } });
+  assert.equal(view().venues.find(v => v.id === 'binance')?.progress, 1);
+  const second = add('bybit:B', { remaining: DAY, boundary: null });
+  assert.equal(view().total?.etaMs, null);
+  catalogs.set('bybit', true);
+  assert.partialDeepStrictEqual(view().total!, { progress: 0.5, etaMs: 1_000 });
+  Object.assign(second, { remaining: 0, boundary: 'listing' });
+  assert.equal(view().total?.status, 'incremental');
+  catalogs.set('binance', false);
+  assert.equal(view().total?.progress, null);
+});
 
 test('没有即时行情时从真实合约目录计数，500 个已查任务不代表已覆盖同所多计价及长尾', () => {
   const { add, report } = directory();

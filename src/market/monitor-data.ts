@@ -177,11 +177,14 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
       case 'monitor.perpetual.price': {
         const page = op.endsWith('.fundingPage'), p = fields(input, page ? ['exchange', 'symbol', 'identity', 'listedAt', 'range', 'cursor'] : ['exchange', 'symbol', 'identity', 'listedAt', 'range']);
         const market = contract(p), bounds = fields(p.range, ['from', 'to']);
-        const listed = confirmedListing(market.listedAt, now()), expected = p.listedAt === undefined ? listed : timestamp(p.listedAt);
-        if (listingChanged(expected, listed)) throw new Error('行情合约目录或身份已变化');
+        const priceRead = op.endsWith('.price'), listed = confirmedListing(market.listedAt, now());
+        // 旧客户端未传上市日时以请求开始时的目录为准。资金费须严格核对未知↔已知的切换。
+        const expected = p.listedAt === undefined ? listed : !priceRead && p.listedAt === null ? null : timestamp(p.listedAt);
+        const changed = (current: number | null) => priceRead ? listingChanged(expected, current) : expected !== current;
+        if (changed(listed)) throw new Error('行情合约目录或身份已变化');
         const window = { from: timestamp(bounds.from), to: timestamp(bounds.to) };
         let result;
-        if (op.endsWith('.price')) result = await price(market, window, { signal });
+        if (priceRead) result = await price(market, window, { signal });
         else if (!page) {
           if (market.exchange === 'bitget') throw new Error('Bitget 资金费需逐页读取');
           result = await funding(market, window, { signal });
@@ -189,7 +192,7 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
           const cursor = p.cursor === null ? null : fields(p.cursor, ['page', 'before']);
           result = await funding.bitgetPage(market, window, cursor && { page: timestamp(cursor.page), before: timestamp(cursor.before) }, { signal });
         }
-        if (listingChanged(expected, confirmedListing(contract(p).listedAt, now()))) throw new Error('行情合约目录或身份已变化');
+        if (changed(confirmedListing(contract(p).listedAt, now()))) throw new Error('行情合约目录或身份已变化');
         return result;
       }
       case 'monitor.perpetual.positioning': {

@@ -56,6 +56,8 @@ const validMarket = (m: PerpetualMarket, now: number) =>
 const settlementError = '历史结算读取失败，稍后重试';
 const storageError = '永久归档读写失败，保留已提交的记录和进度，稍后重试';
 const resetRetry = () => ({ at: 0, failures: 0 });
+const needsRestart = (s: SettlementCheckpoint, now: number) =>
+  !s.to || now - s.to > MONTH || (s.head.failures > 0 && now - s.to > CHUNK);
 const recentLeft = (e: Entry, now: number, s = e.state) => {
   const end = s.to || now;
   return Math.max(0, (s.from || end) - Math.max(e.listedAt ?? EARLIEST, end - MONTH));
@@ -76,6 +78,7 @@ function newEntry(market: PerpetualMarket, now: number): Entry {
 // 最近 9 天作为机会榜的共同输入。只有复盘、趋势和明细需要展开整月。
 export function createSettlementCollector({ clock, store, cache, reader, quotes, getMarket, cacheLimit = 500 }: Options) {
   const entries = new Map<string, Entry>(), restore = new Set<Entry>(), full = new Map<Entry, PerpetualFundingLeg>();
+  const listings = new Map<string, number>();
   const busy = new Set<string>(), until = store.cooldowns(), spacing = new Map<string, number>();
   const jobs = new Set<Promise<void>>(), hostLast = new Map<string, number>(), turns = new Map<string, number>();
   const samples = new Map<string, Sample[]>(), pendingSince = new Map<string, number>();
@@ -113,7 +116,10 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
       const e = newEntry(market, now);
       e.last = serial;
       entries.set(e.key, e);
-      if (!e.loaded) restore.add(e);
+      if (!e.loaded) {
+        if (e.listedAt !== null) listings.set(e.identity, e.listedAt);
+        restore.add(e);
+      }
     }
     hydrate();
   }
@@ -183,10 +189,19 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
   // 只接纳原缓存中指纹、上市代次及区间相互印证的真实行。按键读取也能找回已淘汰的冷条目。
   function seed(e: Entry) {
     let value: PerpetualFundingLeg, rows: SettledFundingRecord[];
+    let saved;
     try {
-      const saved = cache?.loadFundingHistory?.(e.key)?.[0];
+      saved = cache?.loadFundingHistory?.(e.key)?.[0];
       if (!saved || saved.key !== e.key || saved.identity !== e.identity
         || perpetualPriceIdentity(saved.market as PerpetualMarket) !== e.identity) return;
+    } catch { return; }
+    const retry = saved.hostRetryAt, now = clock();
+    if (typeof retry === 'number' && Number.isSafeInteger(retry) && retry > now && retry <= now + 900_000
+      && retry > (until.get(e.host) ?? 0)) {
+      until.set(e.host, retry);
+      store.defer(e.host, retry);
+    }
+    try {
       value = saved.value as PerpetualFundingLeg;
       const range = value.coverage;
       if (!range || value.key !== e.key || value.exchange !== e.market.exchange || value.symbol !== e.market.symbol
@@ -202,7 +217,12 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     Object.assign(e, store.commit(e, state, rows, clock(), value.coverage!, null, terms(e, rows)));
   }
   async function hydrate() {
-    if (!running || restoring || clock() < ioRetry || !restore.size) return;
+    if (!running || clock() < ioRetry) return;
+    if (listings.size) {
+      try { store.observeListings(listings); listings.clear(); }
+      catch { ioRetry = clock() + 5_000; return; }
+    }
+    if (restoring || !restore.size) return;
     restoring = true;
     try {
       while (running && restore.size && clock() >= ioRetry) {
@@ -220,7 +240,8 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
             if (saved) {
               Object.assign(e, saved);
               e.hole = store.repair(saved.id);
-            } else seed(e);
+            }
+            if (!saved || (!saved.state.to && !saved.state.head.failures)) seed(e);
             publish(e, month(e));
             e.loaded = true;
             e.broken = false;
@@ -254,11 +275,15 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     const s = e.state, floor = e.listedAt ?? EARLIEST, bitget = e.market.exchange === 'bitget';
     const due = !s.to || (now > s.to && now >= (e.data.nextRefreshAt ?? 0));
     const head = due && now >= s.head.at;
-    const repair = e.hole && e.hole.due <= now && s.repair.at <= now;
+    const repair = e.hole && e.hole.from >= s.from && e.hole.due <= now && s.repair.at <= now;
     const back = !!s.to && s.back.at <= now && (!s.boundary || (s.boundary === 'limit' && now >= s.probeAt));
     // 超长停机先恢复最近一段。此前水位会在向前翻页接上时重新接管。
-    const restart = !s.to || now - s.to > MONTH || (s.head.failures > 0 && now - s.to > CHUNK);
+    const restart = needsRestart(s, now);
     if (head && (restart || e.selected % 4 !== 3 || (!back && !repair))) {
+      if (!s.to && e.listedAt) {
+        const schedule = terms(e, []);
+        if (schedule && settlementSlot(now - FUNDING_PUBLICATION_GRACE_MS, schedule) < e.listedAt) return;
+      }
       const from = restart ? Math.max(now - CHUNK, floor) : Math.max(floor, e.late ?? s.to);
       return { entry: e, band: s.to ? 0 : 1, lane: 'head', range: { from, to: Math.min(now, from + CHUNK) },
         ...(bitget && restart ? { page: null } : {}) };
@@ -269,8 +294,11 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
         ...(bitget ? { page: s.repairPage } : {}) };
     }
     if (back) {
+      // 空读只移动探测窗口，不移动归档断点。先原窗再查一次，再向更早的相邻窗探测。
+      const offset = bitget ? 0 : Math.max(0, s.empty - 1) * CHUNK;
+      const to = Math.max(floor, s.from - offset);
       return { entry: e, band: recentLeft(e, now) ? 2 : 4, lane: 'back',
-        range: { from: Math.max(floor, s.from - CHUNK), to: s.from },
+        range: { from: Math.max(floor, to - CHUNK), to },
         ...(bitget ? { page: s.page } : {}) };
     }
   }
@@ -376,12 +404,12 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
           next.back = { at: now + 60_000, failures: 1 };
           return save(e, next, [], now);
         }
-        if (item.page !== undefined || (next.empty >= 4 && !s.previous && from > floor && !e.listedAt)) {
+        if (item.page !== undefined || from === floor || next.empty >= 4) {
           next.boundary = 'limit';
           next.probeAt = now + DAY;
           next.empty = 0;
-          return save(e, next, [], now);
         }
+        return save(e, next, [], now);
       } else {
         next.empty = 0;
         next.boundary = null;
@@ -395,7 +423,8 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
       }
     }
     if (next.from <= floor) next.boundary = e.listedAt ? 'listing' : 'limit';
-    if (next.boundary === 'limit') next.probeAt = now + DAY;
+    // 日常结算不能顺延追溯复查，否则每天都有增量的合约永远不会复查。
+    if (next.boundary === 'limit' && (lane === 'back' || next.boundary !== s.boundary)) next.probeAt = now + DAY;
     save(e, next, rows, now, from <= to ? { from, to } : undefined);
   }
 
@@ -409,6 +438,15 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
         const result = await untilAborted(reader.bitgetPage(e.market, window, page, { signal }), signal);
         if (!current(e) || controller.signal.aborted) return;
         const rows = verifiedRecords(result.records, { from: EARLIEST, to: window.to });
+        // 页码可能因新结算漂移。重定位或裁剪之前，同一写者先核对整页的已知记录。
+        if (e.id) {
+          try { store.checkOverlap(e.id, rows); }
+          catch (error) {
+            if (error instanceof SettlementConflict) throw error;
+            fault(e);
+            return;
+          }
+        }
         const cursor = result.next;
         if (page && rows.length && rows[0].time >= page.before) throw Error('Bitget pagination did not advance');
         if (cursor && (cursor.page !== (page?.page ?? 1) + 1 || cursor.before !== rows[0]?.time)) throw Error('Bitget cursor invalid');
@@ -425,6 +463,7 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
   async function collect() {
     if (!running || clock() < ioRetry) return;
     void hydrate();
+    if (restoring || listings.size) return;
     const now = clock(), hosts = new Map<string, Work>();
     const priority = (e: Entry) => Math.max(priorities.get(e.key) ?? 0, e.requestedUntil > now ? 2 : 0);
     for (const e of entries.values()) {
@@ -470,24 +509,26 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     if (!running) return null;
     const now = clock(), archive = new Map<string, FundingArchiveProgress>(), waiting = new Set<string>();
     const venues = new Map<string, { speed: number | null; deepSpeed: number | null; cooldownUntil: number; stalled: boolean }>();
-    let broken = false;
+    let broken = listings.size > 0 && now < ioRetry;
     for (const e of entries.values()) {
       if (!current(e)) continue;
       const s = e.state, exchange = e.market.exchange;
-      const remaining = !s.count ? Math.max(1, recentLeft(e, now, blankCheckpoint()))
-        : s.boundary ? 0 : recentLeft(e, now);
+      const restart = !s.count || needsRestart(s, now);
+      const boundary = restart ? null : s.boundary;
+      const remaining = restart ? Math.max(1, recentLeft(e, now, blankCheckpoint()))
+        : boundary ? 0 : recentLeft(e, now);
       const unsupported = e.data.status === 'unsupported';
       const failed = s.head.failures || s.back.failures || s.repair.failures;
       broken ||= e.broken;
-      const pending = !s.boundary || e.hole || now >= (e.data.nextRefreshAt ?? 0);
+      const pending = !boundary || e.hole || now >= (e.data.nextRefreshAt ?? 0);
       archive.set(e.key, {
-        exchange, remaining, boundary: s.count ? s.boundary : null, gap: !!e.hole || !!e.late, records: s.count,
-        deepRemaining: s.boundary ? 0 : e.listedAt ? Math.max(0, (s.from || now) - e.listedAt) : null,
-        covered30d: !e.broken && e.covered && s.to <= now + 5000 && now <= (e.data.freshUntil ?? 0),
+        exchange, remaining, boundary, gap: !!e.hole || !!e.late, records: s.count,
+        deepRemaining: boundary ? 0 : restart || s.previous || !e.listedAt ? null : Math.max(0, s.from - e.listedAt),
+        covered30d: !restart && !e.broken && e.covered && s.to <= now + 5000 && now <= (e.data.freshUntil ?? 0),
         state: unsupported ? 'unsupported' : e.broken || e.ambiguous ? 'unavailable' : e.controller ? 'active' : failed ? 'error'
           : !e.loaded ? 'pending' : pending ? 'waiting' : 'idle',
       });
-      if (!unsupported && (!s.boundary || (until.get(e.host) ?? 0) > now)) waiting.add(exchange);
+      if (!unsupported && (!boundary || (until.get(e.host) ?? 0) > now)) waiting.add(exchange);
     }
     for (const exchange of waiting) {
       const points = samples.get(exchange) ?? [];

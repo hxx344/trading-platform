@@ -50,7 +50,7 @@ function marketProgress() {
   ]) };
 }
 
-async function startFundingArbSite(t, size) {
+async function startFundingArbSite(t, size, fundingProgress = marketProgress) {
   const clock = Date.UTC(2026, 11, 15, 10, 0, 0);
   const latestBucket = fundingArbBucketFloor(clock);
   const sentTests = [];
@@ -98,7 +98,7 @@ async function startFundingArbSite(t, size) {
           { exchange: 'bybit', symbol: 'SHORTUSDT', base: 'SHORT', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.00001, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 2_000, bid: 2.0, ask: 2.0008, mark: 2.0004, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
           { exchange: 'binance', symbol: 'SHORTUSDT', base: 'SHORT', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.0003, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 2_000, bid: 2.0, ask: 2.0008, mark: 2.0004, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
         ],
-        fundingProgress: marketProgress,
+        fundingProgress,
         async fundingHistory({ pairs }) {
           // 已结算净年化为 70%（Lighter / Binance）、40%（Bybit / Binance），与本地及实时费差明显不同；
           // PEND 处于后台回补中，SHORT 为新上线且已完成回补但不足 24h。
@@ -400,6 +400,29 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     await page.getByRole('button', { name: '互换方向' }).click();
     await kpis.getByText('-70.0%', { exact: true }).waitFor();
     await assertCleanLayout(page, '桌面单币详情');
+  });
+
+  test('部分目录已收齐的合约即使全部查完，也不宣称全市场完成', async t => {
+    const { site, page } = await startFundingArbSite(t, mobile, () => {
+      const progress = marketProgress();
+      return {
+        ...progress, catalogs: new Map([['binance', true], ['bybit', false]]),
+        archive: new Map([['binance:CAPUSDT', progress.archive.get('binance:CAPUSDT')]]),
+      };
+    });
+    await page.goto(`${site.origin}/#/funding-arb`);
+    const panel = page.getByRole('region', { name: '全市场回补进度' });
+    const notice = panel.getByText(/已收到 1\/2 所，等待 Bybit 的合约目录/);
+    await notice.waitFor();
+    const summary = panel.locator('.funding-arb-backfill-summary');
+    assert.match(await summary.innerText(), /已收到的合约[\s\S]*支持历史 1 份[\s\S]*已查 1 份[\s\S]*已归档 1 份/);
+    assert.doesNotMatch(await summary.innerText(), /%|剩 \d|约 \d|增量更新/);
+    assert.equal(await summary.getByRole('progressbar').count(), 0);
+    assert.match(await panel.getByRole('row', { name: /^Binance/ }).innerText(), /增量更新[\s\S]*100%/);
+    assert.match(await panel.getByRole('row', { name: /^Bybit/ }).innerText(), /等待合约目录/);
+    await panel.getByRole('button', { name: '收起明细' }).click();
+    assert.ok(await notice.isVisible() && await summary.isVisible());
+    assert.equal(await panel.evaluate(el => el.scrollWidth - el.clientWidth), 0);
   });
 
   test('旧快照保留回补记录并撤下估时', async t => {

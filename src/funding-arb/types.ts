@@ -438,6 +438,7 @@ export interface FundingArbBackfillVenue {
 }
 
 export interface FundingArbBackfill {
+  catalogs?: { received: number; expected: number; missing: FundingArbVenueId[] };
   available: boolean;
   venues: FundingArbBackfillVenue[];
   total?: FundingArbBackfillVenue;

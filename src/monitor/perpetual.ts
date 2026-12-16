@@ -198,6 +198,7 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     }
   }
   function disconnected(): void {
+    archive?.clear();
     feedHealth = undefined; feedEpoch = null; fundingTimes.clear(); booksAfter = clock(); connectionCount = 0; assembling.clear();
     for (const [id, state] of states) states.set(id, { ...state, online: false, error: '行情服务连接中断，等待重新订阅。' });
   }
@@ -577,6 +578,18 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     /** 供资金费套利统计回补进度。只读已登记缓存，不发起历史查询。 */
     fundingProgress() {
       const progress = fundingHistory.progress();
+      if (progress?.archive) {
+        const connected = !remote || (!!feedEpoch && remote.epoch() === feedEpoch);
+        const ready = new Map<string, boolean>();
+        for (const { id } of exchanges) {
+          const group = catalogs.get(id);
+          // Bitget 两个产品独立发现，单侧异常时行情仍能使用另一侧。
+          const complete = id !== 'bitget' || ['USDC', 'USDT'].every(currency =>
+            group && [...group.values()].some(m => m.quoteCurrency === currency));
+          ready.set(id, connected && !!group?.size && complete);
+        }
+        return { ...progress, catalogs: ready };
+      }
       return progress && options.settlementError ? { ...progress, storageError: options.settlementError } : progress;
     },
     /**

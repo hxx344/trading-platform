@@ -42,9 +42,11 @@ export interface RemotePerpetual {
 }
 
 export function createRemoteMonitor(client: MarketClient, clock: () => number = Date.now) {
-  const historyContract = (market: PerpetualMarket) => {
+  const historyContract = (market: PerpetualMarket, kind: 'funding' | 'price') => {
     const listedAt = confirmedListing(market.listedAt, clock());
-    return { exchange: market.exchange, symbol: market.symbol, identity: perpetualPriceIdentity(market), ...(listedAt === null ? {} : { listedAt }) };
+    // 归档把未知上市日也当作独立代次，不能交给行情进程用自己的目录补写。
+    return { exchange: market.exchange, symbol: market.symbol, identity: perpetualPriceIdentity(market),
+      ...(kind === 'price' && listedAt === null ? {} : { listedAt }) };
   };
   async function read<T>(name: string, input: unknown, signal?: AbortSignal): Promise<T> {
     return unwrapMarketRead(await client.call<MarketRead<T>>('monitor.' + name, input, signal));
@@ -101,13 +103,13 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
     stop() { cached.clear(); retries.clear(); },
   });
   const funding: PerpetualFundingReader = async (market, range, options) => {
-    const input = { ...historyContract(market), range };
+    const input = { ...historyContract(market, 'funding'), range };
     if (market.exchange !== 'bitget') return read('perpetual.funding', input, options?.signal);
     if (range.to - range.from > BITGET_WINDOW_MS) throw new Error('历史资金费查询区间无效');
     return collectBitgetPages(range, cursor => read('perpetual.fundingPage', { ...input, cursor }, options?.signal), options?.onProgress);
   };
   funding.bitgetPage = (market, range, cursor, options) =>
-    read<BitgetFundingPage>('perpetual.fundingPage', { ...historyContract(market), range, cursor }, options?.signal);
+    read<BitgetFundingPage>('perpetual.fundingPage', { ...historyContract(market, 'funding'), range, cursor }, options?.signal);
   const assets = new Map<string, FundamentalRow>();
   const perpetual: RemotePerpetual = {
     epoch: () => client.epoch(),
@@ -250,7 +252,7 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
     },
     metrics,
     funding,
-    price: (market, range, options) => read('perpetual.price', { ...historyContract(market), range }, options?.signal),
+    price: (market, range, options) => read('perpetual.price', { ...historyContract(market, 'price'), range }, options?.signal),
     fundamentals: {
       async refresh(bases, options) {
         const rows = await read<FundamentalRow[]>('perpetual.fundamentals', { bases }, options?.signal);

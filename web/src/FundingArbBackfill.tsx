@@ -36,8 +36,8 @@ function estimate(row: FundingArbBackfillVenue, archive: boolean, paused: boolea
 const recentLabel = '近 32 天回补';
 const archiveLabel = '全部历史归档';
 
-function ProgressCell({ name, row, paused, archive = false }: {
-  name: string; row: FundingArbBackfillVenue; paused: boolean; archive?: boolean;
+function ProgressCell({ name, row, paused, partial, archive = false }: {
+  name: string; row: FundingArbBackfillVenue; paused: boolean; partial: boolean; archive?: boolean;
 }) {
   const label = archive ? archiveLabel : recentLabel;
   // 同一行的三个指标都按支持历史的合约计数，不能把已入队的子集当成分母。
@@ -45,7 +45,7 @@ function ProgressCell({ name, row, paused, archive = false }: {
   const done = archive ? row.archived : row.scanned;
   return <td className="funding-arb-backfill-stage">
     <span className="funding-arb-backfill-label" aria-hidden="true">{label}</span>
-    {done == null ? '暂无进度' : <>
+    {done == null ? '暂无进度' : partial ? <b>{archive ? '已归档' : '已查'} {done} 份</b> : <>
       <div className="funding-arb-backfill-meter">
         <progress aria-label={`${name} ${label}进度`} value={done} max={target} />
         <b>{percent(done / target)}</b>
@@ -56,28 +56,33 @@ function ProgressCell({ name, row, paused, archive = false }: {
   </td>;
 }
 
-function VenueRow({ row, paused, summary = false }: { row: FundingArbBackfillVenue; paused: boolean; summary?: boolean }) {
-  const name = summary ? '全市场' : VENUE_META_MAP.get(row.id)!.name;
+function VenueRow({ row, paused, kind = 'venue' }: {
+  row: FundingArbBackfillVenue; paused: boolean; kind?: 'venue' | 'summary' | 'partial' | 'missing';
+}) {
+  const partial = kind === 'partial';
+  const name = partial ? '已收到的合约' : kind === 'summary' ? '全市场' : VENUE_META_MAP.get(row.id)!.name;
   const target = row.market - row.unsupported;
   const status = row.market > 0 && !target ? 'unsupported' : row.status;
-  if (!target || status === 'unsupported' || status === 'offline' || (status === 'unavailable' && !row.unavailable)) {
+  if (!partial && (kind === 'missing' || !target || status === 'unsupported' || status === 'offline' || (status === 'unavailable' && !row.unavailable))) {
     return <tr className="funding-arb-backfill-muted">
       <th scope="row">{name}</th>
-      <td colSpan={4}>{statusText[status]}{row.market > 0 && ` · ${row.market} 份合约`}</td>
+      <td colSpan={4}>{kind === 'missing' ? '等待合约目录' : statusText[status]}{row.market > 0 && ` · ${row.market} 份合约`}</td>
     </tr>;
   }
   return <tr>
     <th scope="row">
       {name}
-      <small>{statusText[status]}</small>
+      <small>{partial ? `支持历史 ${target} 份` : statusText[status]}</small>
     </th>
-    <ProgressCell name={name} row={row} paused={paused} />
+    <ProgressCell name={name} row={row} paused={paused} partial={partial} />
     <td className="funding-arb-backfill-coverage">
       <span className="funding-arb-backfill-label" aria-hidden="true">30 天可用</span>
-      <strong>{percent(row.covered30d / target)}</strong>
-      <small>{row.covered30d}/{target}</small>
+      {partial ? <strong>{row.covered30d} 份</strong> : <>
+        <strong>{percent(row.covered30d / target)}</strong>
+        <small>{row.covered30d}/{target}</small>
+      </>}
     </td>
-    <ProgressCell name={name} row={row} paused={paused} archive />
+    <ProgressCell name={name} row={row} paused={paused} partial={partial} archive />
     <td>
       <div className="funding-arb-backfill-tasks">
         {!!row.active && <span>{row.status === 'incremental' ? '更新中' : '在补'} {row.active}</span>}
@@ -98,6 +103,7 @@ export function BackfillPanel({ report, at, stale }: {
 }) {
   const [open, setOpen] = useState(true);
   const total = report.total;
+  const partial = report.catalogs?.missing.length ? report.catalogs : null;
   const paused = stale || !!report.storageError || !report.available;
   const ToggleIcon = open ? ChevronUp : ChevronDown;
   return <section className="panel funding-arb-backfill" aria-label="全市场回补进度">
@@ -113,7 +119,9 @@ export function BackfillPanel({ report, at, stale }: {
     </div>
     {report.storageError && <p role="status" className="funding-arb-backfill-error">{report.storageError}</p>}
     {!report.available && !report.storageError && <p>历史采集不可用，请检查合约价差采集状态。</p>}
-    {report.available && !total?.market && <p>等待合约目录</p>}
+    {partial ? <p role="status" className="funding-arb-backfill-short">
+      已收到 {partial.received}/{partial.expected} 所，等待 {partial.missing.map(id => VENUE_META_MAP.get(id)!.name).join('、')} 的合约目录。目录收齐后显示全市场进度和估时。
+    </p> : report.available && !total?.market && <p>等待合约目录</p>}
     <table>
       <thead><tr>
         <th scope="col">交易所</th>
@@ -123,10 +131,11 @@ export function BackfillPanel({ report, at, stale }: {
         <th scope="col">合约状态</th>
       </tr></thead>
       {total && total.market > 0 && <tbody className="funding-arb-backfill-summary">
-        <VenueRow row={total} paused={paused} summary />
+        <VenueRow row={total} paused={paused} kind={partial ? 'partial' : 'summary'} />
       </tbody>}
       <tbody id="funding-arb-backfill-detail" hidden={!open}>
-        {report.venues.map(row => <VenueRow key={row.id} row={row} paused={paused} />)}
+        {report.venues.map(row => <VenueRow key={row.id} row={row} paused={paused}
+          kind={partial?.missing.includes(row.id) ? 'missing' : 'venue'} />)}
       </tbody>
     </table>
     {open && <p>按支持历史的合约统计。先查近 32 天或上市以来，再追溯到上市日或公开接口最早可查时间。30 天可用要求记录完整且未过期。</p>}

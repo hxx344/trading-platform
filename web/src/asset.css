@@ -62,15 +62,9 @@
 .asset-desk .chart-note .text-button { font-size: .75rem }
 .asset-desk .import-notice { display: flex; justify-content: space-between; align-items: center; gap: 16px }
 @media (max-width: 600px) { .asset-desk .import-notice { align-items: flex-start; flex-direction: column } }
-.asset-desk .trend-key { display: flex; flex-wrap: wrap; gap: 10px 20px; padding: 10px 16px 0; font-size: .75rem; color: var(--muted-foreground) }
-.asset-desk .trend-key span { display: flex; align-items: center; gap: 7px }
-.asset-desk .trend-key i { width: 23px; border-top: 3px solid var(--primary) }
-.asset-desk .trend-key .held-line { border-color: var(--chart-2); border-top-style: dashed }
-.asset-desk .trend-tooltip { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 12px 16px; font-size: .8125rem; line-height: 1.85; box-shadow: 0 4px 16px var(--shadow-color) }
-.asset-desk .trend-tooltip p { color: var(--warning) }
 .asset-desk .withdrawal-note { max-width: 400px; white-space: normal; overflow-wrap: anywhere }
 .asset-desk .trend-panel .chart-note { line-height: 1.8 }
-@media (max-width: 600px) { .asset-desk .trend-key { padding-left: 16px; padding-right: 16px } .asset-desk .withdrawal-note { min-width: 100px } }
+@media (max-width: 600px) { .asset-desk .withdrawal-note { min-width: 100px } }
 .asset-desk .icon-button { width: 32px; height: 32px }
 .asset-desk .text-button { min-height: 32px }
 
@@ -181,18 +175,6 @@
 .asset-desk .sync-panel .connection-row:last-of-type { border-bottom: 0 }
 .asset-desk .sync-panel .connection-row strong { font-size: 13px }
 .asset-desk .sync-panel .connection-row small { margin-top: 1px; font-size: 11px; color: var(--subtle-foreground) }
-.asset-desk .trend-heading { flex-wrap: wrap }
-.asset-desk .trend-range { margin-left: auto; display: flex; gap: var(--space-xs) }
-.asset-desk .trend-range button { color: var(--text-secondary); background: transparent; border: 1px solid transparent; border-radius: var(--radius-sm); padding: var(--space-xs) var(--space-md); min-height: var(--control-height); font-size: .8125rem }
-.asset-desk .trend-range button:hover { color: var(--text-primary); background: var(--surface-3) }
-.asset-desk .trend-range button[aria-pressed=true] { color: var(--accent); background: var(--accent-subtle); border-color: var(--accent-border); font-weight: 600 }
-.asset-desk .trend-panel .trend-key { padding: var(--space-sm) var(--space-md) var(--space-xs); gap: var(--space-xs) var(--space-md); font-size: .75rem }
-.asset-desk .trend-panel .trend-key span:last-child { margin-left: auto }
-.asset-desk .trend-panel .trend-key i { width: 24px; border-top-width: 2px }
-.asset-desk .trend-panel .chart { height: clamp(260px, 34vh, 400px); margin: var(--space-xs) var(--space-sm) var(--space-sm) var(--space-md) }
-.asset-desk .trend-panel .chart:not(.daily-bars) { flex: 1 0 auto }
-.asset-desk .trend-panel .svg-plot-tick { fill: var(--text-secondary) }
-.asset-desk .trend-panel .daily-bars-key { border-top: 1px solid var(--border) }
 .asset-desk .trend-panel .performance-metrics { margin: 0; padding: 0; background: none; border: 0; border-top: 1px solid var(--border); border-radius: 0 }
 .asset-desk .trend-panel .performance-annualized { gap: 0 }
 .asset-desk .trend-panel .performance-card { padding: 10px 14px; background: none; border: 0; border-radius: 0 }
@@ -257,14 +239,6 @@
   .asset-desk .ledger-secondary .kpi:nth-child(2) { border-right: 0 }
   .asset-desk .ledger-secondary .kpi:last-child { grid-column: 1 / -1; border-top: 1px solid var(--border) }
   .asset-desk .ledger-secondary .kpi-edit { width: 32px; height: 32px }
-  .asset-desk .trend-panel .trend-heading { padding: var(--space-xs) var(--space-sm); gap: var(--space-xs) }
-  .asset-desk .trend-range button { padding: 0 var(--space-sm); min-height: 38px }
-  .asset-desk .trend-panel .trend-key { gap: var(--space-xs) var(--space-sm) }
-  .asset-desk .trend-panel .trend-key span:last-child { margin-left: 0 }
-  .asset-desk .trend-panel .chart { height: 180px }
-  .asset-desk .trend-panel .trend-tooltip { font-size: .75rem; padding: var(--space-xs) var(--space-sm) }
-  .asset-desk .overview-charts .trend-panel .chart.daily-bars { height: 98px }
-  .asset-desk .trend-panel .chart-note { padding: var(--space-xs) var(--space-sm) }
   .asset-desk .import-notice { flex-wrap: wrap }
   .asset-desk .holdings-heading { padding: 8px 14px }
   .asset-desk .holdings-heading .panel-h-right { margin-left: 0; white-space: normal }
@@ -362,15 +336,78 @@
 .asset-desk .cash-flow-pages { margin-top: 6px; color: var(--muted-foreground) }
 .asset-desk .daily-change-list details { margin-top: 4px; font-size: 11px; color: var(--muted-foreground) }
 .asset-desk .daily-change-list details ul { margin: 4px 0 0; padding-left: 18px }
-/* The copied SvgPlot wraps its tooltip in a box of its own; the workbench's trend tooltip carries the frame here. */
-.asset-desk .svg-plot-tooltip { padding: 0; border: 0; background: none; box-shadow: none }
-/* 资产变化图下的每日盈亏柱形图 */
-.asset-desk .trend-panel .chart.daily-bars { height: 130px }
-.asset-desk .trend-panel .daily-bars-key { padding-top: var(--space-sm) }
-.asset-desk .trend-panel .daily-bars-key span:first-child { color: var(--foreground); font-weight: 500 }
-.asset-desk .trend-panel .trend-key .bar-gain, .asset-desk .trend-panel .trend-key .bar-loss { width: 8px; height: 8px; border: 0; border-radius: 2px; background: var(--positive) }
-.asset-desk .trend-panel .trend-key .bar-loss { background: var(--destructive) }
-.asset-desk .trend-panel .daily-bars-empty { padding: 8px 14px 0; font-size: 12px }
+/* 资产走势双线对照。按面板宽度适配，窄桌面分栏和手机共用紧凑布局。 */
+.asset-desk .asset-trend {
+  container-type: inline-size;
+  --trend-total: color-mix(in srgb, var(--info) 88%, var(--chart-1));
+  --trend-held: color-mix(in srgb, var(--chart-5) 80%, var(--accent));
+  --trend-pad: clamp(var(--space-md), 3cqi, var(--space-xl));
+}
+.asset-desk .trend-heading, .asset-desk .trend-summary, .asset-desk .daily-caption, .asset-desk .asset-trend .chart-note {
+  display: flex; align-items: center; gap: var(--space-sm); flex-wrap: wrap;
+}
+.asset-desk .trend-heading { padding: var(--space-lg) var(--trend-pad) 0 }
+.asset-desk .trend-heading h2 { font-size: 1.125rem; letter-spacing: .01em }
+.asset-desk .trend-heading > span { border-left: 1px solid var(--surface-5); padding-left: var(--space-sm); color: var(--text-tertiary); font-size: .75rem; line-height: 1.1 }
+.asset-desk .trend-range { margin-left: auto; display: flex; gap: 2px; background: var(--surface-0); border: 1px solid var(--surface-4); border-radius: var(--radius-md); padding: 3px }
+.asset-desk .trend-range button { min-width: 50px; min-height: 28px; padding: 0 var(--space-sm); border: 0; border-radius: var(--radius-sm); color: var(--text-secondary); background: transparent; font-size: .75rem }
+.asset-desk .trend-range button:hover { color: var(--text-primary); background: var(--surface-3) }
+.asset-desk .trend-range button[aria-pressed=true] { color: var(--info); background: color-mix(in srgb, var(--trend-total) 22%, var(--surface-1)); font-weight: 650 }
+.asset-desk .trend-plots { display: flex; flex-direction: column; flex: 1 0 auto; padding: 0 var(--trend-pad); min-width: 0 }
+.asset-desk .trend-summary { justify-content: space-between; margin: var(--space-lg) 0 var(--space-md); color: var(--text-secondary); font-size: .75rem }
+.asset-desk .trend-amounts { display: flex; gap: clamp(var(--space-lg), 4cqi, 52px); max-width: 100% }
+.asset-desk .trend-amounts > div { min-width: 0 }
+.asset-desk .trend-amounts > div:last-child { border-left: 1px solid var(--border); padding-left: clamp(var(--space-md), 2.6cqi, var(--space-2xl)) }
+.asset-desk .trend-amounts span { display: flex; gap: 6px; align-items: center; white-space: nowrap }
+.asset-desk .trend-amounts i { width: 20px; height: 3px; background: var(--trend-total) }
+.asset-desk .trend-amounts .held-line { height: 2px; background: linear-gradient(90deg, var(--trend-held) 40%, transparent 40% 60%, var(--trend-held) 60%) }
+.asset-desk .trend-amounts strong { display: block; color: var(--foreground); font-size: clamp(1.25rem, 3.5cqi, 1.875rem); font-weight: 600; line-height: 1.25; letter-spacing: -.025em; margin-top: var(--space-xs); overflow-wrap: anywhere }
+.asset-desk .trend-amounts > div:last-child strong { color: var(--text-secondary); font-weight: 500 }
+.asset-desk .trend-meta { margin-left: auto; text-align: right; line-height: 1.9; color: var(--text-tertiary) }
+.asset-desk .trend-meta span { display: block }
+.asset-desk .trend-quality { color: var(--warning); font-weight: 500 }
+.asset-desk .asset-trend .chart { position: relative; margin: 0 0 0 var(--space-xs); height: clamp(260px, 32cqi, 374px); flex: 1 0 auto }
+.asset-desk .asset-trend .svg-plot { position: absolute; inset: 0 }
+.asset-desk .asset-trend .chart.daily-bars { flex: none; height: 122px }
+.asset-desk .asset-trend .svg-plot-surface { cursor: crosshair }
+.asset-desk .asset-trend .svg-plot-tick { fill: var(--text-tertiary); font-family: var(--font-ui); font-size: .75rem }
+.asset-desk .asset-trend .svg-plot-surface > g > line + .svg-plot-tick { transform: translateX(7px) }
+.asset-desk .asset-trend .svg-plot-surface > g:has(> .svg-plot-tick) > line { stroke-dasharray: none; stroke-width: .8 }
+.asset-desk .asset-trend .gap-note { paint-order: stroke; stroke: var(--card); stroke-width: 5px }
+.asset-desk .daily-caption { justify-content: space-between; margin: var(--space-md) 0 var(--space-sm); font-weight: 550 }
+.asset-desk .daily-caption b { margin-left: var(--space-xs); font-weight: 600 }
+.asset-desk .daily-caption span:last-child, .asset-desk .daily-bars-empty { color: var(--text-tertiary); font-size: .75rem; font-weight: 400 }
+.asset-desk .daily-bars-empty { margin-bottom: var(--space-md) }
+.asset-desk .asset-trend .chart-note { justify-content: space-between; flex-wrap: nowrap; line-height: 1.5; padding: var(--space-sm) var(--trend-pad); border-top: 1px solid var(--border); color: var(--text-tertiary) }
+.asset-desk .trend-warning { display: flex; align-items: center; gap: var(--space-xs) }
+.asset-desk .trend-warning svg { color: var(--warning); flex-shrink: 0 }
+.asset-desk .asset-trend .chart-note .text-button { white-space: nowrap; margin: 0 }
+@container (max-width: 660px) {
+  .asset-desk .trend-heading { padding-top: var(--space-md) }
+  .asset-desk .trend-heading h2 { font-size: 1rem }
+  .asset-desk .trend-range button { min-width: 42px; padding: 0 var(--space-xs) }
+  .asset-desk .trend-summary { margin: var(--space-md) 0 var(--space-xs) }
+  .asset-desk .trend-amounts, .asset-desk .trend-meta { width: 100%; justify-content: space-between; gap: var(--space-xs) }
+  .asset-desk .trend-meta { display: flex; flex-wrap: wrap; font-size: .6875rem; line-height: 1.4; text-align: left }
+  .asset-desk .trend-amounts > div:last-child { border: 0; padding-left: 0 }
+  .asset-desk .trend-amounts strong { font-size: clamp(.9375rem, 4.65cqi, 1.5rem) }
+  .asset-desk .trend-amounts i { width: 15px }
+  .asset-desk .asset-trend .chart { height: 232px }
+  .asset-desk .asset-trend .chart.daily-bars { height: 104px }
+  .asset-desk .daily-caption { font-size: .75rem }
+  .asset-desk .asset-trend .svg-plot-tick, .asset-desk .daily-caption span:last-child, .asset-desk .asset-trend .chart-note { font-size: .6875rem }
+}
+@container (max-width: 340px) {
+  .asset-desk .trend-heading { gap: var(--space-xs) }
+  .asset-desk .trend-range { gap: 0 }
+  .asset-desk .trend-range button { min-width: 39px }
+  .asset-desk .trend-heading h2 { font-size: .9375rem }
+  .asset-desk .trend-heading > span { padding-left: var(--space-xs); font-size: .6875rem }
+  .asset-desk .trend-amounts span { gap: var(--space-xs); font-size: .6875rem }
+}
+@media (pointer: coarse) {
+  .asset-desk .trend-range button { min-height: 36px; min-width: 44px }
+}
 /* A-2：工作台的弹窗在本页改为原位展开的面板 */
 .asset-desk .edit-panel { margin-bottom: 14px; padding: 14px 16px }
 .asset-desk .edit-panel h2 { margin-bottom: 4px }

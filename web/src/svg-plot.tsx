@@ -5,8 +5,8 @@ import { bandPath, clampedBandY, dotsPath, inPlotDomain, linePath, plotValue } f
 
 type Row = { time: number };
 export type PlotLayer =
-  | { kind: "line"; key: string; color: string; width: number; dash?: string; opacity?: number; active?: boolean; dots?: number; step?: boolean; filter?: string }
-  | { kind: "area"; key: string; lower: string | number; fill: string; opacity?: number; step?: boolean };
+  | { kind: "line"; key: string; color: string; width: number; dash?: string; opacity?: number; active?: boolean; dots?: number; step?: boolean; curve?: "monotone"; filter?: string }
+  | { kind: "area"; key: string; lower: string | number; fill: string; opacity?: number; step?: boolean; curve?: "monotone" };
 export type PlotScales = { x: (time: number) => number; y: (value: number) => number };
 
 /** Shared hover time so stacked charts show the same hour; subscribers re-render, the page does not. */
@@ -44,8 +44,8 @@ export const SvgPlot = memo(function SvgPlot({ rows, hoverRows = rows, xDomain, 
   yDomain: readonly [number, number];
   yTicks: readonly number[];
   yTick: (value: number) => string;
-  /** Labels under the x axis; month/day by default. */
-  xTick?: (time: number) => string;
+  /** Labels under the x axis; month/day by default, null to hide. */
+  xTick?: ((time: number) => string) | null;
   layers: readonly PlotLayer[];
   references?: readonly { y: number; color: string; dash?: string }[];
   zones?: readonly { from: number; to: number; fill: string; opacity: number }[];
@@ -82,7 +82,9 @@ export const SvgPlot = memo(function SvgPlot({ rows, hoverRows = rows, xDomain, 
     const left = 0, right = size.width - margin.right, top = margin.top, bottom = Math.max(top + 1, size.height - margin.bottom);
     const x = (time: number) => left + (domainEnd === domainStart ? 0.5 : (time - domainStart) / (domainEnd - domainStart)) * (right - left);
     const y = (value: number) => top + (yMax === yMin ? 0.5 : (yMax - value) / (yMax - yMin)) * (bottom - top);
-    const paths = layers.map(layer => layer.kind === "area" ? bandPath(rows, layer.key, layer.lower, x, y, layer.step) : linePath(rows, layer.key, x, y, layer.step));
+    const paths = layers.map(layer => layer.kind === "area"
+      ? bandPath(rows, layer.key, layer.lower, x, y, layer.step, layer.curve)
+      : linePath(rows, layer.key, x, y, layer.step, layer.curve));
     const dots = layers.map(layer => layer.kind === "line" && layer.dots ? dotsPath(rows, layer.key, x, y) : "");
     const count = domainEnd === domainStart ? 1 : Math.max(2, Math.min(6, Math.floor((right - left) / 115)));
     const times = Array.from({ length: count }, (_, index) => domainStart + (domainEnd - domainStart) * index / Math.max(1, count - 1));
@@ -136,7 +138,7 @@ export const SvgPlot = memo(function SvgPlot({ rows, hoverRows = rows, xDomain, 
         <line x1={geometry.left} x2={geometry.right} y1={y} y2={y} stroke="var(--border)" strokeDasharray="3 5"/>
         <text className="svg-plot-tick" x={geometry.right + 8} y={y + 4} textAnchor="start">{yTick(value)}</text>
       </g>; })}
-      {geometry.times.map((time, key) => <text key={key} className="svg-plot-tick" x={geometry.x(time)} y={geometry.bottom + 22} textAnchor={key === 0 ? "start" : key === geometry.times.length - 1 ? "end" : "middle"}>{xTick(time)}</text>)}
+      {xTick && geometry.times.map((time, key) => <text key={key} className="svg-plot-tick" x={geometry.x(time)} y={geometry.bottom + 22} textAnchor={key === 0 ? "start" : key === geometry.times.length - 1 ? "end" : "middle"}>{xTick(time)}</text>)}
       <g clipPath={`url(#${clip})`}>
       {references.map(line => <line key={line.y} x1={geometry.left} x2={geometry.right} y1={geometry.y(line.y)} y2={geometry.y(line.y)} stroke={line.color} strokeDasharray={line.dash}/>)}
       {layers.map((layer, key) => layer.kind === "area"

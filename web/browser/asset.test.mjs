@@ -148,10 +148,33 @@ test('总览按实际持有绘制构成，区间联动只改变走势和区间�
   const annualized = page.getByRole('region', { name: '资产变化指标' });
   await trend.getByRole('button', { name: '90天', pressed: true }).waitFor();
   const original = await change.innerText(), full = await annualized.innerText();
+  const line = page.getByLabel(/资产变化折线图/), bars = page.getByLabel(/每日变化柱形图/);
+  const amounts = page.locator('.trend-amounts strong'), daily = page.locator('.daily-caption');
+  await line.press('Home');
+  assert.deepEqual(await amounts.allTextContents(), ['19,300.00', '18,800.00', '500.00']);
+  await visibleText(daily, /每日变化 —.*起始快照/);
+  await line.press('ArrowRight');
+  await visibleText(daily, /每日变化 —.*较 15 天前 \+1,650\.00/);
+
+  // The fifth snapshot from the end includes the new $300 withdrawal as well as $165 of asset growth.
+  await bars.press('End');
+  for (let step = 0; step < 4; step++) await bars.press('ArrowLeft');
+  assert.deepEqual(await amounts.allTextContents(), ['23,725.00', '22,925.00', '800.00']);
+  assert.equal(await daily.locator('b').innerText(), '+465.00');
+  await bars.press('Escape');
+  assert.deepEqual(await amounts.allTextContents(), ['24,385.00', '23,585.00', '800.00']);
+
+  await line.click({ position: { x: 4, y: 20 } });
+  await bars.hover();
+  await visibleText(daily, /起始快照/);
   await trend.getByRole('button', { name: '7天' }).click();
   await trend.getByRole('button', { name: '7天', pressed: true }).waitFor();
   assert.notEqual(await change.innerText(), original);
   assert.equal(await annualized.innerText(), full);
+  assert.equal(await daily.locator('b').innerText(), '+165.00');
+  assert.match(await page.locator('.asset-trend .trend-meta').innerText(), / – /);
+  await bars.press('Home');
+  await visibleText(daily, /每日变化 —.*起始快照/);
   await page.setViewportSize(mobile);
   const ranges = await trend.boundingBox(), map = await composition.boundingBox();
   assert.ok(map.y > ranges.y + ranges.height);

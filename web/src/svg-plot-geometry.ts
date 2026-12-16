@@ -35,8 +35,53 @@ export function fixedAxis(min: number, max: number, count = 5): { domain: [numbe
 type Scale = (value: number) => number;
 const point = (x: number, y: number) => `${x.toFixed(1)},${y.toFixed(1)}`;
 
+// A horizontal tangent at each extremum and a harmonic mean elsewhere keep each
+// Bézier control point between the samples, even for very uneven time intervals.
+function tangent(left: number, right: number) {
+  if (!left || !right || Math.sign(left) !== Math.sign(right)) return 0;
+  return finite(2 / (1 / left + 1 / right)) ?? 0;
+}
+
+function monotonePath(rows: readonly { time: number }[], key: string, x: Scale, y: Scale, lower?: string | number) {
+  let path = "";
+  const run: { x: number; y: number; base: number }[] = [];
+  function flush() {
+    if (!run.length) return;
+    const first = point(run[0].x, run[0].y);
+    path += run.length === 1 ? `M${first}L${first}` : `M${first}`;
+    const slopes = run.slice(1).map((b, i) => finite((b.y - run[i].y) / (b.x - run[i].x)) ?? 0);
+    let left = slopes[0];
+    for (let i = 1; i < run.length; i++) {
+      const a = run[i - 1], b = run[i], dx = (b.x - a.x) / 3;
+      const right = i === run.length - 1 ? slopes[i - 1] : tangent(slopes[i - 1], slopes[i]);
+      if (!dx || !Number.isFinite(dx)) path += `L${point(b.x, b.y)}`;
+      else path += `C${point(a.x + dx, a.y + left * dx)} ${point(b.x - dx, b.y - right * dx)} ${point(b.x, b.y)}`;
+      left = right;
+    }
+    if (typeof lower === "number") {
+      const last = run[run.length - 1];
+      path += `L${point(last.x, last.base)}L${point(run[0].x, run[0].base)}Z`;
+    } else if (lower !== undefined) {
+      for (let i = run.length - 1; i >= 0; i--) path += `L${point(run[i].x, run[i].base)}`;
+      path += "Z";
+    }
+    run.length = 0;
+  }
+  for (const row of rows) {
+    const value = plotValue(row, key);
+    const low = typeof lower === "string" ? plotValue(row, lower) : lower;
+    if (value === null || low === null) { flush(); continue; }
+    const px = x(row.time), py = y(value), base = low === undefined ? py : y(low);
+    if (!Number.isFinite(px) || !Number.isFinite(py) || !Number.isFinite(base)) { flush(); continue; }
+    run.push({ x: px, y: py, base });
+  }
+  flush();
+  return path;
+}
+
 /** Missing values start a new subpath; an isolated value still draws a zero-length round segment. */
-export function linePath(rows: readonly ({ time: number })[], key: string, x: Scale, y: Scale, step = false) {
+export function linePath(rows: readonly ({ time: number })[], key: string, x: Scale, y: Scale, step = false, curve?: "monotone") {
+  if (!step && curve === "monotone") return monotonePath(rows, key, x, y);
   let path = "", connected = false;
   for (const row of rows) {
     const value = plotValue(row, key);
@@ -50,7 +95,8 @@ export function linePath(rows: readonly ({ time: number })[], key: string, x: Sc
 }
 
 /** Closed polygons between `upper` and `lower` (a key or a constant baseline) for each unbroken run. */
-export function bandPath(rows: readonly ({ time: number })[], upper: string, lower: string | number, x: Scale, y: Scale, step = false) {
+export function bandPath(rows: readonly ({ time: number })[], upper: string, lower: string | number, x: Scale, y: Scale, step = false, curve?: "monotone") {
+  if (!step && curve === "monotone") return monotonePath(rows, upper, x, y, lower);
   let path = "", run: { time: number; high: number; low: number }[] = [];
   const flush = () => {
     if (run.length) {

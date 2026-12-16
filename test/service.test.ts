@@ -69,7 +69,6 @@ test('服务配置：默认端口与请求额度，未知字段拒绝；密钥�
   const config = parseServiceConfig(configRaw());
   assert.equal(config.port, 4720);
   assert.deepEqual(config.budget, { limitPerMinute: 1200 });
-  assert.equal(config.retiredPairs, undefined);
   assert.throws(() => parseServiceConfig({ ...configRaw(), secretsFile: 'relative.json' }), /绝对路径/);
   assert.throws(() => parseServiceConfig({ ...configRaw(), extra: 1 }), /不支持的字段/);
   assert.throws(() => parseServiceConfig({ ...configRaw(), budget: { limitPerMinute: 1200, extra: 1 } }), /不支持的字段/);
@@ -726,7 +725,7 @@ test('服务装配：原生规则账本由服务入口注入执行器；未启�
 
 test('旧版 Ondo 遗留配置兼容：config.json、disabledModules、secrets.json 与工作台导入均平滑忽略已移除的 ondo', () => {
   const ondoOnly = parseServiceConfig({ secretsFile: '/etc/tp/secrets.json', ondo: { initial: { mode: 'observe' } } });
-  assert.deepEqual([ondoOnly.retiredPairs, ondoOnly.oil, ondoOnly.asset], [undefined, undefined, undefined]);
+  assert.deepEqual([ondoOnly.oil, ondoOnly.asset], [undefined, undefined]);
 
   const withDisabled = parseServiceConfig({
     secretsFile: '/etc/tp/secrets.json',

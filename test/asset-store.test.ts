@@ -11,7 +11,6 @@ import { importLedger } from '../src/asset/import.ts';
 import { createAssetStore, parseImportInfo } from '../src/asset/store.ts';
 import { notImported } from '../src/asset/views.ts';
 import { parseServiceConfig } from '../src/service/config.ts';
-import { assetSummary } from '../src/service/asset-config.ts';
 import { OTHER_OWNER, OWNER, dayBefore, writeWorkbenchLedger } from './asset-fixture.ts';
 
 const NOW = Date.parse('2026-11-10T04:00:00Z');
@@ -226,16 +225,14 @@ test('资产读取：读取事务出错即释放，不挡另一连接的写入�
 test('服务配置：asset 可选，只接受空对象；只配 asset 即可启动', () => {
   const base = { secretsFile: '/etc/tp/secrets.json' };
   const only = parseServiceConfig({ ...base, asset: {} });
-  assert.deepEqual([only.asset, only.retiredPairs, only.oil], [{}, undefined, undefined]);
+  assert.deepEqual([only.asset, only.oil], [{}, undefined]);
   assert.ok(!('asset' in parseServiceConfig(base)), '没有 asset 时配置里没有它');
   // A retired `pairs` block next to asset is ignored (docs/pair-removal.md) and does not change the asset block.
   const withRetired = parseServiceConfig({ ...base, pairs: [{ id: 'p1', main: 'main', long: 'a', short: 'b' }], asset: {} });
-  assert.deepEqual([withRetired.asset, withRetired.retiredPairs], [{}, { count: 1, accounts: ['main', 'a', 'b'] }]);
+  assert.deepEqual(withRetired.asset, {});
   assert.throws(() => parseServiceConfig({ ...base, asset: { dataDir: '/x' } }), /asset 无效（本版本只接受空对象 \{\}）/);
   assert.throws(() => parseServiceConfig({ ...base, asset: [] }), /asset 无效/);
   assert.throws(() => parseServiceConfig({ ...base, asset: null }), /asset 无效/);
-  assert.equal(assetSummary(undefined), '');
-  assert.match(assetSummary({}), /资产账本已启用/);
 });
 
 test('资产读视图缓存：同版本复用对象，跨连接行修改、本进程写入与跨日均立即失效', async () => {

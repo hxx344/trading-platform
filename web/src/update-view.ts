@@ -57,10 +57,17 @@ export function updating(view: UpdateView | null): boolean {
   return view.job?.phase === 'running' && view.job.stale !== true;
 }
 
+export type JobPhase = 'running' | 'done' | 'failed' | 'interrupted';
+
 /** The job's result as the page shows it: a running result past the helper's limit counts as interrupted. */
-export function jobPhase(job: UpdateJob): 'running' | 'done' | 'failed' | 'interrupted' {
+export function jobPhase(job: UpdateJob): JobPhase {
   if (job.phase === 'running') return job.stale ? 'interrupted' : 'running';
   return job.phase;
+}
+
+/** Installer output stays collapsed while running or done, and expands automatically on failure or interruption. */
+export function outputExpandedByDefault(phase: JobPhase): boolean {
+  return phase === 'failed' || phase === 'interrupted';
 }
 
 export const jobLabels = { running: '正在更新', done: '更新已完成', failed: '上次更新未完成', interrupted: '上次更新已中断' } as const;

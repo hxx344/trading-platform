@@ -1,7 +1,7 @@
 // The 系统更新 button's wording and when the page lets the update start (web/src/update-view.ts, docs/update.md).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { BACKGROUND_SILENCE_MS, blockedReason, nextLoaded, nextWatched, parseUpdateView, readsInBackground, reloading, summaryOf, toneOf, updating, type UpdatePageState, type UpdateView } from '../web/src/update-view.ts';
+import { BACKGROUND_SILENCE_MS, blockedReason, nextLoaded, nextWatched, outputExpandedByDefault, parseUpdateView, readsInBackground, reloading, summaryOf, toneOf, updating, type UpdatePageState, type UpdateView } from '../web/src/update-view.ts';
 
 const base = (over: Partial<UpdateView> = {}): UpdateView => ({
   current: { version: 'v0.49.1', commit: 'abcdef123456', packaged: true },
@@ -122,4 +122,11 @@ test('系统更新：载入版本只取第一次读到的服务版本，之后�
   const first = nextLoaded(null, base());
   assert.equal(first, 'v0.49.1');
   assert.equal(nextLoaded(first, base({ current: { version: 'v0.50.0', commit: null, packaged: true } })), 'v0.49.1');
+});
+
+test('系统更新：安装脚本输出在运行中与完成后默认折叠，仅在失败或中断时默认展开', () => {
+  assert.equal(outputExpandedByDefault('running'), false);
+  assert.equal(outputExpandedByDefault('done'), false);
+  assert.equal(outputExpandedByDefault('failed'), true);
+  assert.equal(outputExpandedByDefault('interrupted'), true);
 });

@@ -9,7 +9,6 @@ import { join } from 'node:path';
 import { createMonitorStore, MONITOR_FILE, type MonitorStore } from '../src/monitor/store.ts';
 import { BINANCE_REBASE, CANDLE_KEY, CANDLE_STALE_MS, MAX_REPLY_BYTES, QUOTE_KEY, QUOTE_STALE_MS, boundedReply, createAnthropicMonitor, rebaseBinanceCandles } from '../src/monitor/anthropic.ts';
 import { MODULE_KEYS, parseServiceConfig } from '../src/service/config.ts';
-import { monitorSummary } from '../src/service/monitor-config.ts';
 import { ANTHROPIC_LEG_KEYS, type AnthropicCandleRow } from '../src/vendor/anthropic-market.mjs';
 import { createMarketReaders } from '../src/monitor/market-readers.ts';
 import { fakeAnthropicPrice, fakeAnthropicVenues } from './monitor-fake.ts';
@@ -450,16 +449,13 @@ test('服务配置：monitor 段的默认股数与校验；只配 monitor 即可
   assert.deepEqual(MODULE_KEYS, ['oil', 'options', 'monitor', 'asset', 'cexWick', 'mev']);
   const secretsFile = '/etc/tp/secrets.json';
   const config = parseServiceConfig({ secretsFile, monitor: { anthropic: {} } });
-  assert.equal(config.retiredPairs, undefined);
   assert.equal(config.oil, undefined);
   assert.deepEqual(config.monitor, { anthropic: { shares: { outstanding: 13.116, diluted: 17.68 } } });
-  assert.equal(monitorSummary(config.monitor), '，行情监控 Anthropic 价差（流通股 13.116 十亿、完全稀释 17.68 十亿股）');
-  assert.equal(monitorSummary(undefined), '');
   for (const shares of [{ outstanding: 13, diluted: 13 }, { outstanding: 1, diluted: 100 }]) {
     assert.deepEqual(parseServiceConfig({ secretsFile, monitor: { anthropic: { shares } } }).monitor!.anthropic!.shares, shares);
   }
   const paired = parseServiceConfig({ secretsFile, pairs: [{ id: 'p1', main: 'main', long: 'a', short: 'b' }], monitor: { anthropic: {} } });
-  assert.deepEqual([paired.monitor, paired.retiredPairs], [config.monitor, { count: 1, accounts: ['main', 'a', 'b'] }], '已下线的 pairs 被忽略，不影响 monitor');
+  assert.deepEqual(paired.monitor, config.monitor, '已下线的 pairs 被忽略，不影响 monitor');
   for (const shares of [{ outstanding: 0.9, diluted: 16.7 }, { outstanding: 14, diluted: 13 }, { outstanding: 12.7, diluted: 100.1 }, { outstanding: '12.7', diluted: 16.7 }, { outstanding: 12.7 }, { outstanding: 12.7, diluted: 16.7, total: 20 }, null]) {
     assert.throws(() => parseServiceConfig({ secretsFile, monitor: { anthropic: { shares } } }), /monitor\.anthropic\.shares/, JSON.stringify(shares));
   }

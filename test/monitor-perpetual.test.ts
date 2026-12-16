@@ -13,7 +13,7 @@ import { PERPETUAL_CLIENT_BACKLOG, acceptsGzip, createPerpetualMonitor, type Per
 import { createPerpetualFeed, PERPETUAL_DISCOVERY_MS } from '../src/monitor/perpetual-feed.ts';
 import type { LoopContext } from '../src/monitor/anthropic.ts';
 import { parseServiceConfig } from '../src/service/config.ts';
-import { monitorSummary, parseMonitorConfig } from '../src/service/monitor-config.ts';
+import { parseMonitorConfig } from '../src/service/monitor-config.ts';
 import { planMonitor } from '../src/service/import-modules.ts';
 import { closeMonitor, settleMonitor, monitorLoops, monitorStatus, monitorViews, openMonitor } from '../src/service/monitor.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
@@ -366,10 +366,9 @@ test('接口：未配置合约价差时各读取 404', () => withTempDir('tp-per
   }
 }));
 
-test('配置与导入：perpetual 不带设置；--check-config 摘要；从工作台导入补上 perpetual，已有的保留', () => {
+test('配置与导入：perpetual 不带设置；从工作台导入补上 perpetual，已有的保留', () => {
   assert.deepEqual(parseMonitorConfig({ perpetual: {} }), { perpetual: {} });
   assert.throws(() => parseMonitorConfig({ perpetual: { venues: ['binance'] } }), /monitor\.perpetual 无效（不带设置，写 \{\}）/);
-  assert.match(monitorSummary({ perpetual: {} }), /合约价差（各交易所永续合约公开盘口）/);
   const fits = () => undefined;
   const fresh: Record<string, any> = {};
   planMonitor({ workbench: false }, fresh, fits, []);

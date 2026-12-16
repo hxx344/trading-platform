@@ -56,15 +56,3 @@ function parseAnthropic(value: unknown): AnthropicShares {
   if (!(shares.outstanding >= 1 && shares.outstanding <= shares.diluted && shares.diluted <= 100)) throw new Error('monitor.anthropic.shares 须满足 1 ≤ outstanding ≤ diluted ≤ 100（十亿股）');
   return shares;
 }
-
-/** For --check-config; empty without monitor so that output stays as it was. */
-export function monitorSummary(monitor: MonitorConfig | undefined): string {
-  if (!monitor) return '';
-  const parts: string[] = [];
-  if (monitor.anthropic) parts.push(`Anthropic 价差（流通股 ${monitor.anthropic.shares.outstanding} 十亿、完全稀释 ${monitor.anthropic.shares.diluted} 十亿股）`);
-  if (monitor.oil) parts.push('原油价差（Binance 布伦特 − WTI）');
-  if (monitor.goldoil) parts.push('金油比（Binance XAU ÷ WTI / 布伦特）');
-  if (monitor.hynix) parts.push('海力士溢价（Binance SKHY / SKHYNIX）');
-  if (monitor.perpetual) parts.push('合约价差（各交易所永续合约公开盘口）');
-  return `，行情监控 ${parts.join('、')}`;
-}

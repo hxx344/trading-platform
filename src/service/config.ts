@@ -1,7 +1,7 @@
 // The service's two operator files. config.json chooses the listen address and port, the request budget and the modules;
 // secrets.json holds each account's wallet triple and the Feishu robot. Both are read through the same owner-and-mode
 // check as the live canary files, and no message built here carries a key or a webhook.
-import { parseListenConfig } from './listen-config.ts';
+import { parseListenConfig, urlHost } from './listen-config.ts';
 export { DEFAULT_PORT, parseListenHost, urlHost } from './listen-config.ts';
 import { isAbsolute } from 'node:path';
 import { ContractError, VENUES, exactKeys, exactSecretKeys, integer } from '../contracts.ts';
@@ -25,28 +25,16 @@ export const FEISHU_HOOK = /^https:\/\/open\.(feishu\.cn|larksuite\.com)\/open-a
 export const FEISHU_SECRET_RE = /^[!-~]{1,128}$/;
 /** The main process's shared Aster client limit when config.json has no budget (docs/pair-removal.md 第 5 节第 3 步). */
 export const DEFAULT_ASTER_LIMIT_PER_MINUTE = 1_200;
-/**
- * What is left in config.json of the retired ASTER pairs (docs/pair-removal.md): the `pairs` block and `budget.adlReserve`
- * are accepted and ignored, kept for a rollback to a version before the removal. The account names the pairs named stay
- * reserved: Aster 接针 may not take one of them (their keys stay in secrets.json for that rollback).
- */
-export interface RetiredPairs { count: number; accounts: string[] }
 export interface ServiceConfig {
   port: number;
   /** One more address listened on besides 127.0.0.1 (say the server's Tailscale IP); null for loopback only. */
   host: string | null;
   /**
    * The main process's shared Aster client (native-spread / asset / crash cleanup); all normal priority.
-   * When legacy `asterWick` or `pairs` remain in config.json, they are tolerated & ignored for safe rollback.
+   * Legacy `pairs`, `budget.adlReserve`, `asterWick` and `ondo` in config.json stay silently ignored for upgrade safety.
    */
   budget: { limitPerMinute: number };
   secretsFile: string;
-  /** Present when config.json still has a `pairs` block; nothing runs on it. */
-  retiredPairs?: RetiredPairs;
-  /** config.json still has `budget.adlReserve`, which no longer does anything. */
-  retiredAdlReserve?: true;
-  /** config.json still has the retired `asterWick` block; tolerated & ignored for rollback. */
-  retiredAsterWick?: true;
   /** The oil module's Binance/Bybit/OKX execution accounts and caps; absent means the service runs as before (oil-config.ts). */
   oil?: OilConfig;
   /** The read-only market monitors (monitor-config.ts); absent means no monitor page. */
@@ -92,25 +80,30 @@ export interface ServiceSecrets {
   /** The heartbeat's shared token; needed with config.json `watch`. */ watch?: WatchSecret;
 }
 
-/**
- * The account names a retired `pairs` block names, read leniently: the block is not validated any more (a rollback target
- * validates it), only well-formed names are kept as reserved.
- */
-function retiredPairAccounts(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
-  const names = raw.flatMap(item => item !== null && typeof item === 'object' && !Array.isArray(item)
-    ? (['main', 'long', 'short'] as const).map(key => (item as Record<string, unknown>)[key]).filter((name): name is string => typeof name === 'string' && ACCOUNT_NAME.test(name))
-    : []);
-  return [...new Set(names)];
-}
+const CONFIG_SUMMARY_MODULES = [
+  ['oil', '原油'],
+  ['options', '期权'],
+  ['monitor', '行情监控'],
+  ['asset', '资产账本'],
+  ['cexWick', 'CEX 接针'],
+  ['mev', 'MEV'],
+  ['watch', '巡检心跳'],
+] as const;
 
-/** The `--check-config` notes for what config.json still carries of retired pairs / asterWick. */
-export function retiredNotes(config: Pick<ServiceConfig, 'retiredPairs' | 'retiredAdlReserve' | 'retiredAsterWick'>): string[] {
-  return [
-    ...(config.retiredPairs ? [`ASTER 配对已下线，config.json 的 pairs（${config.retiredPairs.count} 个）不再生效，保留供回退到旧版本`] : []),
-    ...(config.retiredAdlReserve ? ['ASTER 配对已下线，budget.adlReserve 已不起作用'] : []),
-    ...(config.retiredAsterWick ? ['Aster 接针已替换为 CEX 接针（Gate + Bitget），config.json 的 asterWick 与 secrets.json 的 asterWickBinance 已不再生效，保留供回退到旧版本'] : []),
-  ];
+/** Compact single-line summary for `--check-config` (stays well under update-helper's 300-char line cap). */
+export function formatConfigSummary(
+  config: ServiceConfig,
+  info: { accountCount: number; feishu: boolean; password: boolean; assetCount: number },
+): string {
+  const disabled = new Set<string>(config.disabledModules ?? []);
+  const enabled: string[] = [];
+  const off: string[] = [];
+  for (const [key, label] of CONFIG_SUMMARY_MODULES) {
+    if (config[key] === undefined) continue;
+    (disabled.has(key) ? off : enabled).push(label);
+  }
+  const dex = config.varLighter === 'external' ? '，DEX 待机' : config.varLighter === false ? '，DEX 已关闭' : '';
+  return `配置有效：${info.accountCount} 个账户，端口 ${config.port}，飞书${info.feishu ? '已配置' : '未配置'}，监听 127.0.0.1${config.host ? ` 与 ${urlHost(config.host)}` : ''}，登录密码${info.password ? '已设置' : '未设置'}，页面 ${info.assetCount} 个文件${enabled.length ? `，模块：${enabled.join('、')}` : ''}${dex}${off.length ? `，已关闭：${off.join('、')}` : ''}`;
 }
 
 const fail = (name: string, error: unknown): Error => new Error(`${name}无效：${error instanceof ContractError || error instanceof Error ? error.message : '格式错误'}`);
@@ -133,8 +126,6 @@ export function parseServiceConfig(raw: unknown): ServiceConfig {
   if (typeof value.secretsFile !== 'string' || !isAbsolute(value.secretsFile)) throw new Error('secretsFile 必须是绝对路径');
   const { port, host } = parseListenConfig(value);
   const budgetRaw = exactKeys(value.budget ?? {}, [], ['limitPerMinute', 'adlReserve']);
-  const retiredPairs: RetiredPairs | undefined = value.pairs === undefined ? undefined : { count: Array.isArray(value.pairs) ? value.pairs.length : 0, accounts: retiredPairAccounts(value.pairs) };
-  const retiredAsterWick = Object.hasOwn(value, 'asterWick') && value.asterWick !== undefined;
   if (cexWick) {
     if (cexWick.binanceSource === 'oil') {
       if (!(oil && oil.accounts.some(a => a.venue === 'binance'))) {
@@ -163,7 +154,7 @@ export function parseServiceConfig(raw: unknown): ServiceConfig {
     if (setting !== undefined && typeof setting !== 'boolean') throw new Error(`${key} 须为 true 或 false（${description}，不写为开启）`);
     if (setting === false) flags[key] = false;
   }
-  return { port, host, budget: { limitPerMinute }, secretsFile: value.secretsFile, ...(retiredPairs ? { retiredPairs } : {}), ...(budgetRaw.adlReserve !== undefined ? { retiredAdlReserve: true as const } : {}), ...(retiredAsterWick ? { retiredAsterWick: true as const } : {}), ...(oil ? { oil } : {}), ...(options ? { options } : {}), ...(monitor ? { monitor } : {}), ...(asset ? { asset } : {}), ...(summary ? { summary } : {}), ...(cexWick ? { cexWick } : {}), ...(mev ? { mev } : {}), ...(watch ? { watch } : {}), ...flags, ...(disabledModules.length ? { disabledModules } : {}) };
+  return { port, host, budget: { limitPerMinute }, secretsFile: value.secretsFile, ...(oil ? { oil } : {}), ...(options ? { options } : {}), ...(monitor ? { monitor } : {}), ...(asset ? { asset } : {}), ...(summary ? { summary } : {}), ...(cexWick ? { cexWick } : {}), ...(mev ? { mev } : {}), ...(watch ? { watch } : {}), ...flags, ...(disabledModules.length ? { disabledModules } : {}) };
 }
 
 export type DexRuntimeMode = 'on' | 'off' | 'external';

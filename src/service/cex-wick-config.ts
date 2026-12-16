@@ -1,7 +1,6 @@
 // Operator file parsing for optional cexWick config block and secrets (docs/cex-wick.md section 3.3).
 import { ContractError, exactKeys, parseBinding, type AccountBinding } from '../contracts.ts';
 import type { VenueSourceKind } from '../cex-wick/types.ts';
-import { maskAccountId } from '../cex-wick/setup.ts';
 import { gateCredentialsValid, type GateCredentials } from '../cex-wick/venues/gate-rest.ts';
 import { bitgetCredentialsValid, type BitgetCredentials } from '../live/bitget-signing.ts';
 import { validCredentials, type LiveCredentials } from '../live/values.ts';
@@ -168,15 +167,4 @@ export function parseCexWickSecrets(
     throw new Error('缺少 cexWickBinance 密钥（cexWick.binanceSource 为 dedicated 时必填）');
   }
   return out;
-}
-
-export function cexWickSummary(config: CexWickServiceConfig | undefined): string {
-  if (!config) return '';
-  const legs: string[] = [];
-  if (config.gate) legs.push(`Gate(${config.gate.source === 'platform' ? '复用平台' : maskAccountId(config.gate.accountId)})`);
-  if (config.bitget) legs.push(`Bitget(${config.bitget.source === 'platform' ? '复用平台' : maskAccountId(config.bitget.accountId)})`);
-  const bn = config.binanceSource === 'oil'
-    ? '复用 oil Binance（含 L205 隔离）'
-    : `独立 Binance ${maskAccountId(config.binanceAccount?.accountId)}（${config.binanceAccount?.accountMode ?? ''}）`;
-  return `，CEX 接针（${legs.join(' + ')}，对冲腿 ${bn}）`;
 }

@@ -9,7 +9,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { SIGNATURE_HEADER, createWatch, heartbeatBody, heartbeatSignature, parseWatchConfig, parseWatchSecret, watchLoop, watchSummary } from '../src/service/watch.ts';
+import { SIGNATURE_HEADER, createWatch, heartbeatBody, heartbeatSignature, parseWatchConfig, parseWatchSecret, watchLoop } from '../src/service/watch.ts';
 import { parseSenderFile, planWatch } from '../src/service/watch-config.ts';
 import { parseServiceConfig, parseServiceSecrets } from '../src/service/config.ts';
 
@@ -25,8 +25,6 @@ test('巡检心跳配置：地址须为不带账号的 http(s)，令牌 32~256 �
   assert.throws(() => parseWatchConfig({ url: URL_, token: TOKEN }), /不支持的字段/);
   assert.deepEqual(parseWatchSecret({ token: TOKEN }), { token: TOKEN });
   for (const token of ['short', 'a'.repeat(257), `${'a'.repeat(31)}!`, 5]) assert.throws(() => parseWatchSecret({ token }), (error: unknown) => error instanceof Error && /watch\.token/.test(error.message) && (typeof token !== 'string' || !error.message.includes(token)), String(token));
-  assert.equal(watchSummary(undefined), '');
-  assert.equal(watchSummary({ url: URL_ }), `，巡检心跳推送到 ${URL_}`);
 
   const config = parseServiceConfig({ secretsFile: '/etc/tp/secrets.json', pairs: [], watch: { url: URL_ } });
   assert.deepEqual(config.watch, { url: URL_ });

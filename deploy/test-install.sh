@@ -288,7 +288,7 @@ run --package "$tmp/a" >/dev/null || true
 fi
 
 # What a server set up before the ASTER pairs were retired still has (docs/pair-removal.md): the pair, its three accounts
-# (test-only keys from the ASTER stand-in) and the ADL reserve. The new program accepts them, ignores them and says so.
+# (test-only keys from the ASTER stand-in) and the ADL reserve. The new program accepts and ignores them silently.
 (cd "$root" && node --input-type=module -e '
   const { MAIN, LONG, SHORT } = await import("./test/aster-fake.ts");
   process.stdout.write(JSON.stringify({ accounts: { main: MAIN, "long-1": LONG, "short-1": SHORT } }));') >"$TP_CONF_DIR/secrets.json"
@@ -299,7 +299,7 @@ chmod 644 "$TP_CONF_DIR/config.json" "$TP_CONF_DIR/secrets.json"
 run --package "$tmp/a" && status=0 || status=$?
 check '写好配置后执行成功' '[[ $status -eq 0 ]]'
 check '配置经新程序校验' 'grep -q "配置有效：3 个账户，端口 4720，飞书未配置" "$tmp/out"'
-check '已下线配对的 pairs 与 budget.adlReserve 被接受并提示不再生效' 'grep -q "注意：ASTER 配对已下线，config.json 的 pairs（1 个）不再生效，保留供回退到旧版本" "$tmp/out" && grep -q "注意：ASTER 配对已下线，budget.adlReserve 已不起作用" "$tmp/out" && grep -q "\"short\": \"short-1\"" "$TP_CONF_DIR/config.json"'
+check '已下线配对的 pairs 与 budget.adlReserve 被静默忽略且原样保留' '! grep -q "ASTER 配对已下线" "$tmp/out" && ! grep -q "adlReserve" "$tmp/out" && grep -q "\"short\": \"short-1\"" "$TP_CONF_DIR/config.json"'
 check '没有模块时仍提示在页面导入' 'grep -q "下一步：在页面「设置」的「从工作台导入」" "$tmp/out"'
 check '配置检查同时载入页面' 'grep -Eq "页面 [1-9][0-9]* 个文件" "$tmp/out"'
 check '配置与密钥改为 600' '[[ "$(stat -c %a "$TP_CONF_DIR/config.json")" == 600 && "$(stat -c %a "$TP_CONF_DIR/secrets.json")" == 600 ]]'
@@ -532,8 +532,8 @@ check '导入后收到停止信号时恢复导入前的配置' '[[ -e "$tmp/mark
 check '收到停止信号时仍是原版本' '[[ "$(readlink -f "$TP_APP_DIR/current")" == "$current_before" ]]'
 
 TP_WORKBENCH_ENV="$tmp/wb/workbench.env" run --package "$tmp/a" --import-workbench --oil && status=0 || status=$?
-check '--oil 导入原油执行账户并通过配置检查' '[[ $status -eq 0 ]] && grep -q "导入原油执行账户 Binance standard 账户 \*\*\*6789" "$tmp/out" && grep -q "配置有效：3 个账户" "$tmp/out" && grep -q "原油执行账户 Binance \*\*\*6789（standard，凭据版本 2）" "$tmp/out" && grep -q "不设名义金额上限" "$tmp/out" && ! grep -q "notionalLimits" "$TP_CONF_DIR/config.json"'
-check '--oil 一并导入 OKX 执行账户（带 Passphrase）' 'grep -q "导入原油执行账户 OKX cross 账户 \*\*\*4567，凭据版本 1" "$tmp/out" && grep -q "OKX \*\*\*4567（cross，凭据版本 1）" "$tmp/out" && grep -q "\"passphrase\": \"Pp-zzzzzzzzzzzz\"" "$TP_CONF_DIR/secrets.json"'
+check '--oil 导入原油执行账户并通过配置检查' '[[ $status -eq 0 ]] && grep -q "导入原油执行账户 Binance standard 账户 \*\*\*6789" "$tmp/out" && grep -q "配置有效：3 个账户" "$tmp/out" && grep -q "，模块：原油" "$tmp/out" && ! grep -q "notionalLimits" "$TP_CONF_DIR/config.json"'
+check '--oil 一并导入 OKX 执行账户（带 Passphrase）' 'grep -q "导入原油执行账户 OKX cross 账户 \*\*\*4567，凭据版本 1" "$tmp/out" && grep -Eq "\"venue\"[[:space:]]*:[[:space:]]*\"okx\"" "$TP_CONF_DIR/config.json" && grep -q "\"passphrase\": \"Pp-zzzzzzzzzzzz\"" "$TP_CONF_DIR/secrets.json"'
 check '导入原油账户的输出不含密钥' '! grep -q "kkkkkkkk\|ssssssss\|qqqqqqqq\|wwwwwwww\|zzzzzzzz" "$tmp/out"'
 TP_WORKBENCH_ENV="$tmp/wb/workbench.env" run --package "$tmp/a" --import-workbench --oil && status=0 || status=$?
 check '导入后配置与密钥仍为 600，已下线配对的 pairs 与账户原样保留' '[[ "$(stat -c %a "$TP_CONF_DIR/config.json")" == 600 && "$(stat -c %a "$TP_CONF_DIR/secrets.json")" == 600 ]] && grep -q "\"short\": \"short-1\"" "$TP_CONF_DIR/config.json" && grep -q "\"short-1\"" "$TP_CONF_DIR/secrets.json"'
@@ -583,7 +583,7 @@ mkdir -p "$tmp/wb/data/modules/asset"
 TP_WORKBENCH_ENV="$tmp/wb/workbench.env" run --package "$tmp/a" --import-workbench --monitor --asset && status=0 || status=$?
 check '账本有多个用户时须指定 --asset-owner，不改任何文件' '[[ $status -ne 0 && ! -e "$TP_DATA_DIR/asset.sqlite" ]] && grep -q "有多个用户（alice、bob），请用 --asset-owner <用户> 指定，未改动任何文件" "$tmp/out" && cmp -s "$tmp/config.before" "$TP_CONF_DIR/config.json"'
 TP_WORKBENCH_ENV="$tmp/wb/workbench.env" run --package "$tmp/a" --import-workbench --monitor --asset --asset-owner alice && status=0 || status=$?
-check '--monitor --asset 启用行情监控、导入资产账本并通过配置检查' '[[ $status -eq 0 ]] && grep -q "启用行情监控 Anthropic 价差" "$tmp/out" && grep -q "已写入资产账本 $TP_DATA_DIR/asset.sqlite：用户 alice" "$tmp/out" && grep -q "行情监控 Anthropic 价差（流通股 13.116 十亿" "$tmp/out" && grep -q "资产账本已启用" "$tmp/out"'
+check '--monitor --asset 启用行情监控、导入资产账本并通过配置检查' '[[ $status -eq 0 ]] && grep -q "启用行情监控 Anthropic 价差" "$tmp/out" && grep -q "已写入资产账本 $TP_DATA_DIR/asset.sqlite：用户 alice" "$tmp/out" && grep -q "配置有效：.*行情监控、资产账本" "$tmp/out"'
 check '导入的资产账本仅服务账户可读写且不含凭据' '[[ "$(stat -c %a "$TP_DATA_DIR/asset.sqlite")" == 600 ]] && ! grep -q "ciphertext-\|tail-k3y9" "$TP_DATA_DIR/asset.sqlite" "$tmp/out"'
 cp "$TP_CONF_DIR/config.json" "$tmp/config.before"
 TP_WORKBENCH_ENV="$tmp/wb/workbench.env" run --package "$tmp/a" --import-workbench --monitor --asset --asset-owner bob && status=0 || status=$?
@@ -645,27 +645,27 @@ current_before=$(readlink -f "$TP_APP_DIR/current")
 run --package "$tmp/c" --watch-url "$watch_to" --watch-token "$watch_token" && status=0 || status=$?
 check '开启心跳后配置检查失败时恢复两个文件、仍是原版本' '[[ $status -ne 0 ]] && grep -q "巡检心跳：每 30 秒推送到 $watch_to" "$tmp/out" && grep -q "已恢复设置巡检心跳前的配置文件" "$tmp/out" && cmp -s "$tmp/config.before" "$TP_CONF_DIR/config.json" && cmp -s "$tmp/secrets.before" "$TP_CONF_DIR/secrets.json" && [[ "$(readlink -f "$TP_APP_DIR/current")" == "$current_before" ]]'
 run --package "$tmp/a" --watch-url "$watch_to" --watch-token "$watch_token" && status=0 || status=$?
-check '--watch-url 写入地址与令牌并通过配置检查' '[[ $status -eq 0 ]] && grep -q "巡检心跳：每 30 秒推送到 $watch_to" "$tmp/out" && grep -q "，巡检心跳推送到 $watch_to" "$tmp/out" && [[ "$("$TP_NODE_BIN" -p "JSON.parse(require(\"fs\").readFileSync(process.argv[1], \"utf8\")).watch.url" "$TP_CONF_DIR/config.json")" == "$watch_to" && "$("$TP_NODE_BIN" -p "JSON.parse(require(\"fs\").readFileSync(process.argv[1], \"utf8\")).watch.token" "$TP_CONF_DIR/secrets.json")" == "$watch_token" ]]'
+check '--watch-url 写入地址与令牌并通过配置检查' '[[ $status -eq 0 ]] && grep -q "巡检心跳：每 30 秒推送到 $watch_to" "$tmp/out" && grep -q "配置有效：.*巡检心跳" "$tmp/out" && [[ "$("$TP_NODE_BIN" -p "JSON.parse(require(\"fs\").readFileSync(process.argv[1], \"utf8\")).watch.url" "$TP_CONF_DIR/config.json")" == "$watch_to" && "$("$TP_NODE_BIN" -p "JSON.parse(require(\"fs\").readFileSync(process.argv[1], \"utf8\")).watch.token" "$TP_CONF_DIR/secrets.json")" == "$watch_token" ]]'
 check '心跳令牌只在密钥文件里，两个文件仍为 600' '! grep -q "$watch_token" "$tmp/out" "$TP_CONF_DIR/config.json" && [[ "$(stat -c %a "$TP_CONF_DIR/config.json")" == 600 && "$(stat -c %a "$TP_CONF_DIR/secrets.json")" == 600 ]]'
 check '开启心跳不动其余配置' '[[ "$("$TP_NODE_BIN" -e "const f = p => { const v = JSON.parse(require(\"fs\").readFileSync(p, \"utf8\")); delete v.watch; return JSON.stringify(v); }; process.stdout.write(String(f(process.argv[1]) === f(process.argv[2]) && f(process.argv[3]) === f(process.argv[4])))" "$tmp/config.before" "$TP_CONF_DIR/config.json" "$tmp/secrets.before" "$TP_CONF_DIR/secrets.json")" == true ]]'
 run --package "$tmp/a" --watch-url "$watch_to" --watch-token-stdin <<<"$watch_token" && status=0 || status=$?
 check '从标准输入重复开启心跳不改动配置' '[[ $status -eq 0 ]] && grep -q "巡检心跳已是推送到 $watch_to，配置未改动" "$tmp/out" && grep -q "无变化" "$tmp/out"'
 run --package "$tmp/a" --watch-url http://203.0.113.10:8792/heartbeat && status=0 || status=$?
-check '只换心跳地址时沿用已存的令牌' '[[ $status -eq 0 ]] && grep -q "，巡检心跳推送到 http://203.0.113.10:8792/heartbeat" "$tmp/out" && grep -q "\"token\": \"$watch_token\"" "$TP_CONF_DIR/secrets.json"'
+check '只换心跳地址时沿用已存的令牌' '[[ $status -eq 0 ]] && grep -q "巡检心跳：每 30 秒推送到 http://203.0.113.10:8792/heartbeat" "$tmp/out" && grep -q "配置有效：.*巡检心跳" "$tmp/out" && grep -q "http://203.0.113.10:8792/heartbeat" "$TP_CONF_DIR/config.json" && grep -q "\"token\": \"$watch_token\"" "$TP_CONF_DIR/secrets.json"'
 TP_WATCH_SENDER="$tmp/none/sender" run --package "$tmp/a" --watch-import && status=0 || status=$?
 check '--watch-import 找不到工作台推送端配置时说明改用 --watch-url' '[[ $status -ne 0 ]] && grep -q "没有找到工作台心跳推送端的配置" "$tmp/out" && grep -q "请改用 --watch-url 与 --watch-token" "$tmp/out"'
 sender_token=sender-file-token-0123456789abcdefghij
 printf 'HEARTBEAT_URL=http://203.0.113.11:8792/heartbeat\nHEARTBEAT_TOKEN=%s\nREADY_URL=http://127.0.0.1:3100/api/ready\nTIMEOUT=5\n' "$sender_token" >"$tmp/sender"
 TP_WATCH_SENDER="$tmp/sender" run --package "$tmp/a" --watch-import && status=0 || status=$?
-check '--watch-import 取工作台推送端的地址与令牌，输出不含令牌' '[[ $status -eq 0 ]] && grep -q "，巡检心跳推送到 http://203.0.113.11:8792/heartbeat" "$tmp/out" && grep -q "\"token\": \"$sender_token\"" "$TP_CONF_DIR/secrets.json" && ! grep -q "$sender_token" "$tmp/out"'
+check '--watch-import 取工作台推送端的地址与令牌，输出不含令牌' '[[ $status -eq 0 ]] && grep -q "巡检心跳：每 30 秒推送到 http://203.0.113.11:8792/heartbeat" "$tmp/out" && grep -q "配置有效：.*巡检心跳" "$tmp/out" && grep -q "http://203.0.113.11:8792/heartbeat" "$TP_CONF_DIR/config.json" && grep -q "\"token\": \"$sender_token\"" "$TP_CONF_DIR/secrets.json" && ! grep -q "$sender_token" "$tmp/out"'
 run --package "$tmp/a" --watch-off && status=0 || status=$?
-check '--watch-off 去掉地址与令牌，配置回到开启前' '[[ $status -eq 0 ]] && grep -q "巡检心跳已关闭" "$tmp/out" && ! grep -q "巡检心跳推送到" "$tmp/out" && ! grep -q "\"watch\"" "$TP_CONF_DIR/config.json" "$TP_CONF_DIR/secrets.json" && [[ "$("$TP_NODE_BIN" -e "const f = p => JSON.stringify(JSON.parse(require(\"fs\").readFileSync(p, \"utf8\"))); process.stdout.write(String(f(process.argv[1]) === f(process.argv[2]) && f(process.argv[3]) === f(process.argv[4])))" "$tmp/config.before" "$TP_CONF_DIR/config.json" "$tmp/secrets.before" "$TP_CONF_DIR/secrets.json")" == true ]]'
+check '--watch-off 去掉地址与令牌，配置回到开启前' '[[ $status -eq 0 ]] && grep -q "巡检心跳已关闭" "$tmp/out" && ! grep -q "配置有效：.*巡检心跳" "$tmp/out" && ! grep -q "\"watch\"" "$TP_CONF_DIR/config.json" "$TP_CONF_DIR/secrets.json" && [[ "$("$TP_NODE_BIN" -e "const f = p => JSON.stringify(JSON.parse(require(\"fs\").readFileSync(p, \"utf8\"))); process.stdout.write(String(f(process.argv[1]) === f(process.argv[2]) && f(process.argv[3]) === f(process.argv[4])))" "$tmp/config.before" "$TP_CONF_DIR/config.json" "$tmp/secrets.before" "$TP_CONF_DIR/secrets.json")" == true ]]'
 run --package "$tmp/a" --watch-off && status=0 || status=$?
 check '重复关闭心跳不改动配置' '[[ $status -eq 0 ]] && grep -q "巡检心跳本来就没有开启，配置未改动" "$tmp/out"'
 # No --version or --package: the installed release is kept, nothing is fetched (TP_RELEASE_BASE points nowhere).
 current_before=$(readlink -f "$TP_APP_DIR/current")
 TP_RELEASE_BASE=https://127.0.0.1:9/none run --watch-url "$watch_to" --watch-token "$watch_token" && status=0 || status=$?
-check '只开心跳时沿用已装版本、不联网' '[[ $status -eq 0 && "$(readlink -f "$TP_APP_DIR/current")" == "$current_before" ]] && grep -q "程序包（未变化）" "$tmp/out" && grep -q "，巡检心跳推送到 $watch_to" "$tmp/out"'
+check '只开心跳时沿用已装版本、不联网' '[[ $status -eq 0 && "$(readlink -f "$TP_APP_DIR/current")" == "$current_before" ]] && grep -q "程序包（未变化）" "$tmp/out" && grep -q "巡检心跳：每 30 秒推送到 $watch_to" "$tmp/out" && grep -q "配置有效：.*巡检心跳" "$tmp/out"'
 TP_RELEASE_BASE=https://127.0.0.1:9/none run --watch-off && status=0 || status=$?
 check '只关心跳时沿用已装版本、不联网' '[[ $status -eq 0 && "$(readlink -f "$TP_APP_DIR/current")" == "$current_before" ]] && grep -q "巡检心跳已关闭" "$tmp/out"'
 fi
@@ -721,7 +721,7 @@ current_before=$(readlink -f "$TP_APP_DIR/current")
 printf '%s\n\n%s\n' "$mev_rpc" "$mev_key" | run --package "$tmp/c" --set-mev --mev-stdin --mev-executor "$mev_executor" --mev-owner "$mev_owner" && status=0 || status=$?
 check '开启 MEV 后配置检查失败时恢复两个文件、仍是原版本' '[[ $status -ne 0 ]] && grep -q "已恢复设置 MEV 套利前的配置文件" "$tmp/out" && cmp -s "$tmp/config.before" "$TP_CONF_DIR/config.json" && cmp -s "$tmp/secrets.before" "$TP_CONF_DIR/secrets.json" && [[ "$(readlink -f "$TP_APP_DIR/current")" == "$current_before" ]]'
 printf '%s\n\n%s\n' "$mev_rpc" "$mev_key" | run --package "$tmp/a" --set-mev --mev-stdin --mev-executor "$mev_executor" --mev-owner "$mev_owner" && status=0 || status=$?
-check '--set-mev 写入地址、节点与私钥并通过配置检查' '[[ $status -eq 0 ]] && grep -q "MEV 套利（以太坊主网）：执行合约 0x00000000000000000000000000000000004d4556，利润收款 0x000000000000000000000000000000000000b0b0，热钱包 0x[0-9a-f]\{40\}，节点 eth.example.invalid" "$tmp/out" && grep -q "，MEV 套利（以太坊主网，执行合约 0x0000…4556，热钱包 0x" "$tmp/out" && [[ "$(mev_field "$TP_CONF_DIR/config.json" executor)" == 0x00000000000000000000000000000000004d4556 && "$(mev_field "$TP_CONF_DIR/secrets.json" rpcUrl)" == "$mev_rpc" && "$(mev_field "$TP_CONF_DIR/secrets.json" privateKey)" == "$mev_key" ]]'
+check '--set-mev 写入地址、节点与私钥并通过配置检查' '[[ $status -eq 0 ]] && grep -q "MEV 套利（以太坊主网）：执行合约 0x00000000000000000000000000000000004d4556，利润收款 0x000000000000000000000000000000000000b0b0，热钱包 0x[0-9a-f]\{40\}，节点 eth.example.invalid" "$tmp/out" && grep -q "配置有效：.*MEV" "$tmp/out" && [[ "$(mev_field "$TP_CONF_DIR/config.json" executor)" == 0x00000000000000000000000000000000004d4556 && "$(mev_field "$TP_CONF_DIR/secrets.json" rpcUrl)" == "$mev_rpc" && "$(mev_field "$TP_CONF_DIR/secrets.json" privateKey)" == "$mev_key" ]]'
 check '私钥与节点地址只在密钥文件里，两个文件仍为 600' '! grep -q "${mev_key#0x}\|rpc-key-secret" "$tmp/out" "$TP_CONF_DIR/config.json" && [[ "$(stat -c %a "$TP_CONF_DIR/config.json")" == 600 && "$(stat -c %a "$TP_CONF_DIR/secrets.json")" == 600 ]]'
 check '开启 MEV 不动其余配置' '[[ "$("$TP_NODE_BIN" -e "const f = p => { const v = JSON.parse(require(\"fs\").readFileSync(p, \"utf8\")); delete v.mev; return JSON.stringify(v); }; process.stdout.write(String(f(process.argv[1]) === f(process.argv[2]) && f(process.argv[3]) === f(process.argv[4])))" "$tmp/config.before" "$TP_CONF_DIR/config.json" "$tmp/secrets.before" "$TP_CONF_DIR/secrets.json")" == true ]]'
 printf '%s\n\n%s\n' "$mev_rpc" "$mev_key" | run --package "$tmp/a" --set-mev --mev-stdin --mev-executor "$mev_executor" --mev-owner "$mev_owner" && status=0 || status=$?
@@ -731,7 +731,7 @@ check '只换 owner 与发送节点时沿用已存的节点地址与私钥' '[[ 
 printf '\n-\n\n' | TP_RELEASE_BASE=https://127.0.0.1:9/none run --set-mev --mev-stdin --mev-executor "$mev_executor" --mev-owner "$mev_owner" && status=0 || status=$?
 check '只改 MEV 时沿用已装版本、不联网；- 去掉发送节点' '[[ $status -eq 0 && "$(readlink -f "$TP_APP_DIR/current")" == "$current_before" ]] && grep -q "程序包（未变化）" "$tmp/out" && [[ -z "$(mev_field "$TP_CONF_DIR/secrets.json" sendRpcUrl)" ]]'
 TP_RELEASE_BASE=https://127.0.0.1:9/none run --unset-mev && status=0 || status=$?
-check '--unset-mev 去掉地址、节点与私钥，配置回到开启前' '[[ $status -eq 0 ]] && grep -q "MEV 套利已关闭" "$tmp/out" && ! grep -q "，MEV 套利（" "$tmp/out" && ! grep -q "\"mev\"" "$TP_CONF_DIR/config.json" "$TP_CONF_DIR/secrets.json" && [[ "$("$TP_NODE_BIN" -e "const f = p => JSON.stringify(JSON.parse(require(\"fs\").readFileSync(p, \"utf8\"))); process.stdout.write(String(f(process.argv[1]) === f(process.argv[2]) && f(process.argv[3]) === f(process.argv[4])))" "$tmp/config.before" "$TP_CONF_DIR/config.json" "$tmp/secrets.before" "$TP_CONF_DIR/secrets.json")" == true ]]'
+check '--unset-mev 去掉地址、节点与私钥，配置回到开启前' '[[ $status -eq 0 ]] && grep -q "MEV 套利已关闭" "$tmp/out" && ! grep -q "配置有效：.*MEV" "$tmp/out" && ! grep -q "\"mev\"" "$TP_CONF_DIR/config.json" "$TP_CONF_DIR/secrets.json" && [[ "$("$TP_NODE_BIN" -e "const f = p => JSON.stringify(JSON.parse(require(\"fs\").readFileSync(p, \"utf8\"))); process.stdout.write(String(f(process.argv[1]) === f(process.argv[2]) && f(process.argv[3]) === f(process.argv[4])))" "$tmp/config.before" "$TP_CONF_DIR/config.json" "$tmp/secrets.before" "$TP_CONF_DIR/secrets.json")" == true ]]'
 run --package "$tmp/a" --unset-mev && status=0 || status=$?
 check '重复关闭 MEV 不改动配置' '[[ $status -eq 0 ]] && grep -q "MEV 套利本来就没有开启，配置未改动" "$tmp/out"'
 # Dual-plane remote MEV Worker (--set-mev-remote, zero privateKey on main host).

@@ -4,7 +4,7 @@
 // 2) 本机托管模式（单机/开发兼容）：config.mev = { mode?: 'local', executor, owner, wsUrl?, ipcPath? }，secrets.mev = { rpcUrl, privateKey, sendRpcUrl? }。
 import { ContractError, exactKeys } from '../contracts.ts';
 import { addressOf, isAddress, lower } from '../mev/codec.ts';
-import { sanitizeEndpointLabel, validEthHttpUrl, validEthWsUrl, validIpcPath } from '../eth/endpoints.ts';
+import { validEthHttpUrl, validEthWsUrl, validIpcPath } from '../eth/endpoints.ts';
 import { validWorkerToken } from '../mev-worker/auth.ts';
 
 export interface MevLocalConfig {
@@ -109,16 +109,4 @@ export function assertDedicatedWallet(config: MevServiceConfig, secrets: MevSecr
   const operator = addressOf(secrets.privateKey);
   if (operator === config.owner || operator === config.executor) throw new Error('mev 的热钱包不能是 owner 或执行合约的地址');
   if (others.some(address => lower(address) === operator)) throw new Error('mev 的热钱包与某个 ASTER 账户共用同一个钱包；热钱包必须专用');
-}
-
-const short = (address: string): string => `${address.slice(0, 6)}…${address.slice(-4)}`;
-
-export function mevSummary(config: MevServiceConfig | undefined, secrets: MevSecrets | undefined): string {
-  if (!config || !secrets) return '';
-  if (isRemoteMevConfig(config)) {
-    const label = config.workerId ? `${config.workerId} @ ` : '';
-    return `，MEV 套利（以太坊主网，远端节点 ${label}${sanitizeEndpointLabel(config.url)}）`;
-  }
-  if (isRemoteMevSecrets(secrets)) return '';
-  return `，MEV 套利（以太坊主网，执行合约 ${short(config.executor)}，热钱包 ${short(addressOf(secrets.privateKey))}）`;
 }

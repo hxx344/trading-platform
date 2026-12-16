@@ -16,7 +16,6 @@ import { createMonitorData } from '../src/market/monitor-data.ts';
 import { CANDLE_STALE_MS, QUOTE_STALE_MS } from '../src/monitor/anthropic.ts';
 import { HYNIX_CANDLE_KEY, HYNIX_GAP_RETRY_MS, HYNIX_LEGACY_CANDLE_KEY, HYNIX_QUOTE_KEY, createHynixMonitor, hynixError } from '../src/monitor/hynix.ts';
 import { parseServiceConfig } from '../src/service/config.ts';
-import { monitorSummary } from '../src/service/monitor-config.ts';
 import { monitorStatus, monitorViews, openMonitor } from '../src/service/monitor.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
 import { HYNIX_SPREAD_CHART, coversHynixRange, hynixHistory, hynixQuote, hynixWarnings } from '../web/src/monitor-hynix.ts';
@@ -405,7 +404,6 @@ test('配置与接口：monitor.hynix 不带设置；只配海力士时其他市
   const secretsFile = '/etc/tp/secrets.json';
   const config = parseServiceConfig({ secretsFile, monitor: { hynix: {} } });
   assert.deepEqual(config.monitor, { hynix: {} });
-  assert.equal(monitorSummary(config.monitor), '，行情监控 海力士溢价（Binance SKHY / SKHYNIX）');
   for (const hynix of [{ refreshMs: 1 }, null, 1, []]) assert.throws(() => parseServiceConfig({ secretsFile, monitor: { hynix } }), /monitor\.hynix 无效/, JSON.stringify(hynix));
 
   const dir = mkdtempSync(join(tmpdir(), 'tp-monitor-hynix-'));

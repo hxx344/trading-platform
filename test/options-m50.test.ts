@@ -11,7 +11,7 @@ import { createOptionsEngine, m50SignalDay, type AutoOpenSettings, type OptionsE
 import { createOptionMarket } from '../src/options/market.ts';
 import { openOptionsStore, type OptionsStore } from '../src/options/store.ts';
 import { DEFAULT_ESTIMATES, StrategyError, buildStrategy, chooseTrendExpiry, trendSignal, validateStructure } from '../src/options/strategy.ts';
-import { optionsSummary, parseOptionsConfig } from '../src/service/options-config.ts';
+import { parseOptionsConfig } from '../src/service/options-config.ts';
 import { readOptionData } from '../src/market/options-data.ts';
 import type { MarketClient } from '../src/market/ipc.ts';
 import { FRIDAY, FakeOptions, UID, symbolOf } from './options-fake.ts';
@@ -212,10 +212,9 @@ test('M50：配置为其他模式时不读日线，页面要 M50 预览后才开
   } finally { await s.engine.close(); s.dispose(); }
 });
 
-test('M50 配置：strategyMode 接受 trend_m50，摘要标明定时开仓不适用', () => {
+test('M50 配置：strategyMode 接受 trend_m50，非法值拒绝', () => {
   const config = parseOptionsConfig({ accountId: UID, limits: { maxRiskUsd: 1000, maxMarginUsd: 5000 }, strategyMode: 'trend_m50' });
   assert.equal(config.strategyMode, 'trend_m50');
-  assert.match(optionsSummary(config), /M50 均线择边.*不适用/);
   assert.throws(() => parseOptionsConfig({ accountId: UID, limits: { maxRiskUsd: 1000, maxMarginUsd: 5000 }, strategyMode: 'm50' }), /trend_m50/);
 });
 

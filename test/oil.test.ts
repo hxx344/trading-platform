@@ -11,7 +11,7 @@ import { createExecutor } from '../src/executor.ts';
 import { SIM_ACCOUNTS } from '../src/simulation.ts';
 import { nearestBarrels, quantityForBarrels } from '../src/barrels.ts';
 import { parseServiceConfig, parseServiceSecrets } from '../src/service/config.ts';
-import { oilSummary, type OilConfig } from '../src/service/oil-config.ts';
+import type { OilConfig } from '../src/service/oil-config.ts';
 import { strandedOilJobs } from '../src/service/oil.ts';
 import { createNotifier, describeJob } from '../src/service/feishu.ts';
 import { SESSION, bindAccounts, createHarness, openIntent, previewAndConfirm, settle, type Harness } from './harness.ts';
@@ -164,12 +164,9 @@ test('服务配置：oil 可选；没有任何模块也可启动、有 oil 时�
   const oil = { notionalLimits: { perJob: '200', openPer24h: '1000' }, accounts: [{ venue: 'binance', accountId: '123456789', accountMode: 'standard', credentialVersion: 1 }] };
   const plain = parseServiceConfig({ secretsFile: '/etc/tp/secrets.json' });
   assert.equal(plain.oil, undefined);
-  assert.equal(oilSummary(plain.oil), '');
   assert.throws(() => parseServiceConfig({ secretsFile: '/etc/tp/secrets.json', oil: undefined, extra: 1 }), /不支持的字段/);
   const config = parseServiceConfig({ secretsFile: '/etc/tp/secrets.json', oil });
-  assert.equal(config.retiredPairs, undefined);
   assert.equal(config.oil!.accounts[0]!.environment, 'mainnet');
-  assert.match(oilSummary(config.oil), /原油执行账户 Binance \*\*\*6789（standard，凭据版本 1）（不设名义金额上限）$/);
   // notionalLimits is a leftover of v0.49.2 and earlier: accepted in any shape, never required, never applied.
   const { notionalLimits: _legacy, ...bare } = oil;
   assert.deepEqual(parseServiceConfig({ secretsFile: '/x/s.json', oil: bare }).oil, config.oil);

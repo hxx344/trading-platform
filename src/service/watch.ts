@@ -36,8 +36,6 @@ export function parseWatchSecret(raw: unknown): WatchSecret {
   return { token: value.token };
 }
 
-export const watchSummary = (config: WatchConfig | undefined): string => config ? `，巡检心跳推送到 ${config.url}` : '';
-
 /** `problem` null means ready; otherwise it is the reason the second server puts in its alert. */
 export function heartbeatBody(sentAt: number, problem: string | null): string {
   return JSON.stringify({ sent_at: sentAt, ready: problem === null, detail: problem === null ? '' : Array.from(problem).slice(0, MAX_DETAIL).join('') });

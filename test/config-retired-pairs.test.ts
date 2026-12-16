@@ -1,6 +1,6 @@
 // What an upgraded server keeps of the retired ASTER pairs (docs/pair-removal.md 第 2、7 节): config.json's `pairs` block
-// and `budget.adlReserve` are accepted and ignored (kept for a rollback), the pair accounts' keys stay in secrets.json,
-// a config without any module starts, and Aster 接针 may not take a pair account or share its signer.
+// and `budget.adlReserve` are silently accepted and ignored (kept for a rollback), the pair accounts' keys stay in
+// secrets.json, and a config without any module starts.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError } from '../src/contracts.ts';
 import { IP_CEILING } from '../src/aster/client.ts';
-import { DEFAULT_ASTER_LIMIT_PER_MINUTE, activeConfig, loadServiceSecrets, parseServiceConfig, parseServiceSecrets, retiredNotes } from '../src/service/config.ts';
+import { DEFAULT_ASTER_LIMIT_PER_MINUTE, activeConfig, formatConfigSummary, loadServiceSecrets, parseServiceConfig, parseServiceSecrets } from '../src/service/config.ts';
 import { ALERT_CATEGORIES, openAlertSettings, type AlertGroup } from '../src/service/feishu-alerts.ts';
 import { LONG, MAIN, OTHER_WALLETS, SHORT } from './aster-fake.ts';
 import { KEY, SECRET } from './live-fake-binance.ts';
@@ -24,32 +24,24 @@ const pairSecrets = { main: MAIN, a: LONG, b: SHORT };
 const binance = { apiKey: KEY, apiSecret: SECRET };
 const reads = (secrets: unknown) => () => JSON.stringify(secrets);
 
-test('旧版完整配置照常解析：pairs 与 budget.adlReserve 被忽略并记下配对个数与账户，其余模块不受影响', () => {
+test('旧版完整配置照常解析：pairs 与 budget.adlReserve 静默忽略，其余模块不受影响', () => {
   const legacy = {
     secretsFile, port: 4720, budget: { limitPerMinute: 1500, adlReserve: 200 }, summary: { intervalMinutes: 60 },
     pairs: PAIRS, oil: OIL, monitor: { anthropic: {} }, asset: {},
   };
   const config = parseServiceConfig(legacy);
   assert.deepEqual(config.budget, { limitPerMinute: 1500 }, 'limitPerMinute 照常生效，adlReserve 不进入额度');
-  assert.deepEqual(config.retiredPairs, { count: 2, accounts: ['main', 'a', 'b', 'c', 'd'] });
-  assert.equal(config.retiredAdlReserve, true);
   assert.equal(Object.hasOwn(config, 'pairs'), false, '解析结果里没有 pairs');
+  assert.equal(Object.hasOwn(config, 'retiredPairs'), false);
+  assert.equal(Object.hasOwn(config, 'retiredAdlReserve'), false);
   assert.equal(config.oil!.accounts[0]!.venue, 'binance');
   assert.ok(config.monitor?.anthropic);
   assert.deepEqual(config.asset, {});
   assert.deepEqual(config.summary, { intervalMinutes: 60 });
-  assert.deepEqual(retiredNotes(config), [
-    'ASTER 配对已下线，config.json 的 pairs（2 个）不再生效，保留供回退到旧版本',
-    'ASTER 配对已下线，budget.adlReserve 已不起作用',
-  ]);
-  // Each note on its own: only the one that applies.
-  assert.deepEqual(retiredNotes(parseServiceConfig({ secretsFile, pairs: [] })), ['ASTER 配对已下线，config.json 的 pairs（0 个）不再生效，保留供回退到旧版本']);
-  assert.deepEqual(retiredNotes(parseServiceConfig({ secretsFile, budget: { adlReserve: 200 } })), ['ASTER 配对已下线，budget.adlReserve 已不起作用']);
   assert.deepEqual(parseServiceConfig({ secretsFile, budget: { adlReserve: 200 } }).budget, { limitPerMinute: DEFAULT_ASTER_LIMIT_PER_MINUTE });
-  // The block is no longer validated (a rollback target does that): only well-formed account names are kept, once each.
-  const loose = parseServiceConfig({ secretsFile, pairs: [{ id: 'x', main: 'bad name', long: 'ok', short: 5 }, null, 'text', [], { main: 'ok', long: 'a', short: 'a' }] });
-  assert.deepEqual(loose.retiredPairs, { count: 5, accounts: ['ok', 'a'] });
-  assert.deepEqual(parseServiceConfig({ secretsFile, pairs: {} }).retiredPairs, { count: 0, accounts: [] });
+  // The retired `pairs` block is no longer validated (a rollback target does that).
+  assert.deepEqual(Object.keys(parseServiceConfig({ secretsFile, pairs: [{ id: 'x', main: 'bad name', long: 'ok', short: 5 }, null, 'text', []] })).sort(), ['budget', 'host', 'port', 'secretsFile']);
+  assert.deepEqual(Object.keys(parseServiceConfig({ secretsFile, pairs: {} })).sort(), ['budget', 'host', 'port', 'secretsFile']);
   // The other keys keep their checks.
   assert.throws(() => parseServiceConfig({ ...legacy, extra: 1 }), /不支持的字段/);
   assert.throws(() => parseServiceConfig({ ...legacy, budget: { limitPerMinute: 1500, adlReserve: 200, idle: 1 } }), /不支持的字段/);
@@ -58,8 +50,7 @@ test('旧版完整配置照常解析：pairs 与 budget.adlReserve 被忽略并�
 test('只有 pairs、没有任何模块的旧配置可以启动；密钥文件里的配对账户照常载入、原样保留', () => {
   const config = parseServiceConfig({ secretsFile, pairs: PAIRS.slice(0, 1) });
   assert.deepEqual([config.oil, config.options, config.monitor, config.asset, config.cexWick, config.mev], [undefined, undefined, undefined, undefined, undefined, undefined]);
-  assert.deepEqual(config.retiredPairs, { count: 1, accounts: ['main', 'a', 'b'] });
-  assert.deepEqual(activeConfig(config).retiredPairs, config.retiredPairs);
+  assert.deepEqual(activeConfig(config), config);
   const secrets = loadServiceSecrets(config, reads({ accounts: pairSecrets, feishu: null }));
   assert.deepEqual([...secrets.accounts.keys()], ['main', 'a', 'b']);
   assert.equal(secrets.accounts.get('a')!.user, LONG.user);
@@ -71,13 +62,10 @@ test('只有 pairs、没有任何模块的旧配置可以启动；密钥文件�
   assert.deepEqual([both.accounts.size, both.exchanges?.get('binance')], [3, binance]);
 });
 
-test('空配置（只有 secretsFile）可以启动：没有模块、没有已下线的配对，也没有提示', () => {
+test('空配置（只有 secretsFile）可以启动：没有模块，也没有多余字段', () => {
   const config = parseServiceConfig({ secretsFile });
   assert.equal(config.port, 4720);
   assert.deepEqual(config.budget, { limitPerMinute: 1200 });
-  assert.equal(config.retiredPairs, undefined);
-  assert.equal(config.retiredAdlReserve, undefined);
-  assert.deepEqual(retiredNotes(config), []);
   assert.deepEqual(Object.keys(config).sort(), ['budget', 'host', 'port', 'secretsFile']);
   assert.equal(loadServiceSecrets(config, reads({ accounts: {} })).accounts.size, 0);
   assert.throws(() => parseServiceConfig({}), /secretsFile/);
@@ -101,11 +89,10 @@ test('旧版 asterWick、disabledModules[asterWick] 与 secrets.asterWickBinance
     asterWick: { asterAccount: 'wick', binanceSource: 'dedicated', anythingElse: true },
     disabledModules: ['asterWick', 'aster-wick'],
   });
-  assert.equal(legacyWick.retiredAsterWick, true);
   assert.equal(legacyWick.cexWick, undefined);
   assert.equal(legacyWick.disabledModules, undefined);
   assert.equal(Object.hasOwn(legacyWick, 'asterWick'), false);
-  assert.match(retiredNotes(legacyWick)[0]!, /Aster 接针已替换为 CEX 接针/);
+  assert.equal(Object.hasOwn(legacyWick, 'retiredAsterWick'), false);
 
   const secretsWithLegacy = loadServiceSecrets(legacyWick, reads({
     accounts: { main: MAIN },
@@ -153,4 +140,39 @@ test('旧版 notify.sqlite 里已下线配对告警类别的开关行：读时�
       assert.deepEqual(kept, [...retired, 'service-lifecycle'].sort(), '旧行保留，供回退到旧版本');
     } finally { after.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('formatConfigSummary：精简单行摘要，不含模块细项与已下线提示，全开也远低于 300 字截断线', () => {
+  const empty = parseServiceConfig({ secretsFile });
+  assert.equal(
+    formatConfigSummary(empty, { accountCount: 0, feishu: false, password: false, assetCount: 144 }),
+    '配置有效：0 个账户，端口 4720，飞书未配置，监听 127.0.0.1，登录密码未设置，页面 144 个文件',
+  );
+
+  const full = parseServiceConfig({
+    secretsFile,
+    host: '2001:db8::1',
+    pairs: PAIRS,
+    budget: { limitPerMinute: 1200, adlReserve: 200 },
+    asterWick: { asterAccount: 'wick' },
+    oil: OIL,
+    options: { accountId: '12345678', limits: { maxRiskUsd: 25_000, maxMarginUsd: 25_000 } },
+    monitor: { anthropic: {}, oil: {}, goldoil: {}, hynix: {}, perpetual: {} },
+    asset: {},
+    cexWick: { gate: { source: 'dedicated', accountId: 'g-1' }, binanceSource: 'oil' },
+    mev: { mode: 'remote', url: 'https://100.64.0.9:4735', workerId: 'node-1' },
+    watch: { url: 'http://203.0.113.9:8792/heartbeat' },
+    varLighter: 'external',
+    disabledModules: ['monitor', 'asset'],
+  });
+  const line = formatConfigSummary(full, { accountCount: 3, feishu: true, password: true, assetCount: 144 });
+  assert.equal(
+    line,
+    '配置有效：3 个账户，端口 4720，飞书已配置，监听 127.0.0.1 与 [2001:db8::1]，登录密码已设置，页面 144 个文件，模块：原油、期权、CEX 接针、MEV、巡检心跳，DEX 待机，已关闭：行情监控、资产账本',
+  );
+  assert.ok(line.length < 200, `摘要长度 ${line.length} 应远低于 update-helper 300 字符上限`);
+  assert.doesNotMatch(line, /ASTER 配对已下线|流通股|凭据版本|最大亏损上限/);
+
+  const dexOff = parseServiceConfig({ secretsFile, varLighter: false });
+  assert.match(formatConfigSummary(dexOff, { accountCount: 0, feishu: false, password: false, assetCount: 10 }), /，DEX 已关闭$/);
 });

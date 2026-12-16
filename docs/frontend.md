@@ -685,7 +685,7 @@
 
 **对照的工作台页面**：侧栏「系统更新」按钮与对话框（project-aggregation `src/UpdateStatus.tsx` 提交 `c03c83f`，样式 `src/updates.css` 提交 `9222ed6`）。
 
-**页面**：`web/src/UpdateStatus.tsx` 固定放在左侧栏顶部品牌区下方（v0.252.2 从「系统」组末尾移至左上角），按钮下方小字是状态；对话框照工作台的顺序：摘要、警告（待启用、断线、检查失败、请求没被取走）、本次更新进度与安装脚本输出、版本（当前 → 最新正式版、更新内容）、确认区、底部「检查更新 / 查看更新」或「返回 / 确认更新到 vX」。文字与按钮能否点的规则在 `web/src/update-view.ts`，单元测试 `test/update-view.test.ts`。没做工作台的 Token、更新方式、事件流、下载进度条、新版本弹窗与阶段耗时（[update.md](update.md)《本次不做》）。
+**页面**：`web/src/UpdateStatus.tsx` 固定放在左侧栏顶部品牌区下方（v0.252.2 从「系统」组末尾移至左上角），按钮下方小字是状态；对话框照工作台的顺序：摘要、警告（待启用、断线、检查失败、请求没被取走）、本次更新进度与安装脚本输出（更新进行中与完成后默认折叠，仅在失败或中断时自动展开，手动切换在同任务同阶段轮询间保持）、版本（当前 → 最新正式版、更新内容）、确认区、底部「检查更新 / 查看更新」或「返回 / 确认更新到 vX」。文字与按钮能否点的规则在 `web/src/update-view.ts`，单元测试 `test/update-view.test.ts`。没做工作台的 Token、更新方式、事件流、下载进度条、新版本弹窗与阶段耗时（[update.md](update.md)《本次不做》）。
 
 **样式**：`web/src/updates.css` 文件头写明从工作台复制的行段；`.icon-button`、`.text-button` 取自工作台 `src/styles.css` 提交 `3e1d69b` 第 98–100 行并限定在对话框内；本仓库新增的只有 `.update-job-step` 与 `.update-output`（安装脚本输出框）。
 

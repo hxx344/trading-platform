@@ -80,7 +80,7 @@ test('导入工作台：已有 config.json 的 pairs 与 budget.adlReserve 原�
     assert.equal(plan.config.port, 4800);
     assert.deepEqual(plan.secrets, existing.secrets, '配对账户的密钥原样保留');
     assert.deepEqual(existing, before, '不改动传入的现有配置');
-    assert.deepEqual(parseServiceConfig(plan.config).retiredPairs, { count: 1, accounts: ['main', 'long-1', 'short-1'] });
+    assert.equal(Object.hasOwn(parseServiceConfig(plan.config), 'pairs'), false);
     // Nothing new: the files stay as they are, pairs included.
     const again = planImport({ config: plan.config, secrets: plan.secrets }, { secretsFile: '/unused', monitor });
     assert.equal(again.monitor?.status, 'skipped');

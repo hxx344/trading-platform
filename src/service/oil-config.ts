@@ -48,10 +48,3 @@ export function parseOilSecrets(value: Record<string, unknown>, venues: readonly
   }
   return keys;
 }
-
-/** For --check-config: the accounts masked; empty without oil so that output stays as it was. */
-export function oilSummary(oil: OilConfig | undefined): string {
-  if (!oil) return '';
-  const accounts = oil.accounts.map(account => `${VENUE_NAMES[account.venue]} ***${account.accountId.slice(-4)}（${account.accountMode}，凭据版本 ${account.credentialVersion}）`).join('、');
-  return `，原油执行账户 ${accounts}（不设名义金额上限）`;
-}

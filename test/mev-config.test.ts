@@ -11,7 +11,7 @@ import { addressOf } from '../src/mev/codec.ts';
 import { deploymentData } from '../src/mev/deploy-data.ts';
 import { createFakeChain } from '../src/mev/fake-chain.ts';
 import { loadServiceSecrets, parseServiceConfig } from '../src/service/config.ts';
-import { assertDedicatedWallet, mevSummary, parseMevConfig, parseMevSecrets } from '../src/service/mev-config.ts';
+import { assertDedicatedWallet, parseMevConfig, parseMevSecrets } from '../src/service/mev-config.ts';
 import { parseRemoteTokenInput, parseSetupInput, planMev } from '../src/service/mev-setup.ts';
 
 const KEY = '0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318';
@@ -52,9 +52,6 @@ test('热钱包必须专用：不能是 owner、执行合约或任何 ASTER 账�
   assert.throws(() => assertDedicatedWallet({ executor: EXECUTOR, owner: OPERATOR }, secrets, []), /不能是 owner 或执行合约/);
   assert.throws(() => assertDedicatedWallet({ executor: OPERATOR, owner: OWNER }, secrets, []), /不能是 owner 或执行合约/);
   assert.throws(() => assertDedicatedWallet(config, secrets, [OPERATOR.toUpperCase().replace('0X', '0x')]), /必须专用/);
-  assert.equal(mevSummary(undefined, undefined), '');
-  assert.equal(mevSummary(config, undefined), '');
-  assert.equal(mevSummary(config, secrets), `，MEV 套利（以太坊主网，执行合约 0x0000…4556，热钱包 ${OPERATOR.slice(0, 6)}…${OPERATOR.slice(-4)}）`);
 });
 
 test('远端节点模式配置与密钥：主平台零私钥，只存 url/workerId 与 controlToken，报错与摘要不泄露令牌', () => {
@@ -74,7 +71,6 @@ test('远端节点模式配置与密钥：主平台零私钥，只存 url/worker
   assertDedicatedWallet(remoteCfg, remoteSec!, [OPERATOR]);
   assert.throws(() => assertDedicatedWallet(remoteCfg, { rpcUrl: RPC, privateKey: KEY }, []), /不得在主平台存私钥/);
   assert.throws(() => assertDedicatedWallet({ executor: EXECUTOR, owner: OWNER }, remoteSec!, []), /须提供 rpcUrl 与 privateKey/);
-  assert.equal(mevSummary(remoteCfg, remoteSec), '，MEV 套利（以太坊主网，远端节点 hetzner-1 @ eth-node.example.invalid）');
 
   const empty = { config: { secretsFile: '/etc/tp/secrets.json', port: 8443 }, secrets: { accounts: {} } };
   assert.throws(() => planMev(empty, { mode: 'remote', url: 'https://eth-node.example.invalid:9110', controlToken: null }), /还没有保存过控制令牌/);

@@ -10,7 +10,7 @@ import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowRight, Check, ChevronRight, CircleAlert, Download, LoaderCircle, RefreshCw, X } from 'lucide-react';
 import { api, ApiError } from './api.ts';
-import { blockedReason, dateTime, jobLabels, jobPhase, nextLoaded, nextWatched, parseUpdateView, readsInBackground, reloading, stepLabels, summaryOf, toneOf, updating, type UpdateJob, type UpdatePageState, type UpdateView } from './update-view.ts';
+import { blockedReason, dateTime, jobLabels, jobPhase, nextLoaded, nextWatched, outputExpandedByDefault, parseUpdateView, readsInBackground, reloading, stepLabels, summaryOf, toneOf, updating, type UpdateJob, type UpdatePageState, type UpdateView } from './update-view.ts';
 import { useLiveResource } from './use-live-resource.ts';
 import { RollbackPreviewPanel } from './RollbackPreview.tsx';
 import './updates.css';
@@ -22,11 +22,15 @@ const RELOAD_DELAY = 1_500;
 
 function JobProgress({ job }: { job: UpdateJob }) {
   const phase = jobPhase(job);
+  const [outputOpen, setOutputOpen] = useState(() => outputExpandedByDefault(phase));
+  useEffect(() => {
+    setOutputOpen(outputExpandedByDefault(phase));
+  }, [job.id, job.startedAt, phase]);
   return <section className={`update-progress ${phase === 'done' ? 'succeeded' : phase}`} aria-labelledby="update-progress-title">
     <div className="update-progress-heading"><h3 id="update-progress-title">{phase === 'running' ? <LoaderCircle size={18} className="spin" /> : phase === 'done' ? <Check size={18} /> : <CircleAlert size={18} />}{jobLabels[phase]}{job.version ? ` ${job.version}` : ''}</h3><span>{dateTime(job.at)}</span></div>
     <p role="status">{phase === 'interrupted' ? '更新助手超过时限仍未结束，可能已被中断；请在服务器上查看 journalctl -u trading-platform-update。' : job.message}</p>
     {phase === 'running' && job.step ? <p className="update-job-step">当前步骤：{stepLabels[job.step]}</p> : null}
-    {job.output.length ? <details className="update-output" open={phase !== 'done'}><summary>安装脚本输出（最近 {job.output.length} 行）</summary><pre>{job.output.join('\n')}</pre></details> : null}
+    {job.output.length ? <details className="update-output" open={outputOpen} onToggle={event => setOutputOpen(event.currentTarget.open)}><summary>安装脚本输出（最近 {job.output.length} 行）</summary><pre>{job.output.join('\n')}</pre></details> : null}
     {phase === 'failed' || phase === 'interrupted' ? <p className="update-progress-note">此处保留上次更新结果，当前版本见下方。</p> : null}
     {phase === 'running' ? <small className="update-progress-note">关闭面板后更新会继续。页面连接恢复后可查看进度。</small> : null}
   </section>;

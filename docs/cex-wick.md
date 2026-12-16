@@ -60,7 +60,7 @@
 
 | 情形 | 后果与处理 |
 | --- | --- |
-| 旧服务器 `config.json` 残留 `asterWick` 或 `disabledModules` 含 `asterWick`/`aster-wick`、`secrets.json` 残留 `asterWickBinance` | **宽容接受并忽略**（同 `ondo`/`pairs` 规则），不阻断启动；`--check-config` 与启动日志通过 `retiredNotes()` 提示已下线并保留供回退 |
+| 旧服务器 `config.json` 残留 `asterWick` 或 `disabledModules` 含 `asterWick`/`aster-wick`、`secrets.json` 残留 `asterWickBinance` | **宽容接受并静默忽略**（同 `ondo`/`pairs` 规则），不阻断启动，也不再每次打印历史下线提示 |
 | 数据目录残留 `aster-wick.sqlite` / `aster-wick-recording.sqlite` / `aster-wick-credentials.json` | 新版本不修改、不删除；启动时对 `aster-wick.sqlite` 做一次只读检查，若存在未平实盘持仓/未结对冲则推告警提醒人工结清，不阻塞 `cex-wick` 启动 |
 | Gate 与 Bitget 同时持有同一 `symbol` 对冲到同一 Binance 账户 | `WickHedger` 按 `symbol` 单飞串行对冲并按 `positionId` 记账；Binance 远端 L205 外部持仓核对时汇总两所活跃实盘仓位的净对冲量，防止互判为“未知外部持仓” |
 | Bitget 复用平台账户时原生跨所与接针冲突，或尝试更换/移除平台 Bitget 账户 | 主线程 L205 裁决器按 `(venue, accountId, symbol)` 互斥；`checkExternalNativeConflict` 拦截冲突；`bitgetAccount.beforeChange` 在 `cex-wick` 有活跃挂单/持仓/未核实时返回 409 拒绝变更 |

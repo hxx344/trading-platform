@@ -69,11 +69,3 @@ export function parseOptionsSecrets(value: Record<string, unknown>): LiveCredent
   if (!validCredentials(credentials)) throw new Error('bybitOptions 的密钥不完整或格式无效');
   return credentials;
 }
-
-/** For --check-config: the account masked and the limits; empty without options so that output stays as it was. */
-export function optionsSummary(options: OptionsConfig | undefined): string {
-  if (!options) return '';
-  const mode = options.strategyMode === 'iron_condor' ? '铁鹰' : options.strategyMode === 'trend_m50' ? 'M50 均线择边' : '卖出宽跨';
-  const time = `${String(options.openHourUtc).padStart(2, '0')}:${String(options.openMinuteUtc).padStart(2, '0')}`;
-  return `，期权账户 Bybit ***${options.accountId.slice(-4)}（${mode}，每腿 ${options.legQty}，最大亏损上限 ${options.limits.maxRiskUsd} / 保证金上限 ${options.limits.maxMarginUsd} USD，定时开仓配置${options.strategyMode === 'trend_m50' ? '不适用（M50 按每日信号手动确认）' : options.autoOpen ? `开（周五 ${time} UTC）` : '关'}${options.marketFallback ? '，IOC 兜底开' : ''}）`;
-}

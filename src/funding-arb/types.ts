@@ -286,6 +286,8 @@ export interface FundingArbOpportunityRow {
   shortAsk: number | null;
   longBidAskAt: number | null;
   shortBidAskAt: number | null;
+  longFundingAt: number;
+  shortFundingAt: number;
   longAnn: number;
   shortAnn: number;
   netAnn: number;
@@ -555,6 +557,7 @@ export interface StabilitySampleInput {
 
 export interface PairStabilityComputeOptions {
   source?: FundingArbStabilitySource;
+  refBucketAt?: number;
   stepHours?: number;
   minSamples?: number;
   spanHoursOverride?: number;
@@ -653,11 +656,14 @@ export function computePairStabilityFromArrays(
   // 本地采样含左右端点；已结算每个积分桶已覆盖一个完整周期。
   const expected = Math.ceil(rule.hours / stepHours) + (source === 'sampled' ? 1 : 0);
   const coveragePct = round1(Math.min(n / expected, 1) * 100);
-  const maxGapHours = round2(maxGapMs / 3_600_000);
+  const end = opts?.refBucketAt ?? lastAt;
+  const leadingGapMs = source === 'sampled' ? Math.max(0, firstAt - (end - rule.ms)) : 0;
+  const trailingGapMs = source === 'sampled' ? Math.max(0, end - lastAt) : 0;
+  const maxGapHours = round2(Math.max(leadingGapMs, maxGapMs, trailingGapMs) / 3_600_000);
   const shortSample = n < expected * 0.8 || maxGapHours > 2;
-  // 24h 沿用短期预警的最小样本，另标覆盖不足；多日窗口不以短样本评稳。
+  // 24h 冷启动仅豁免首段未采集时间，窗口中断与末端断流仍须拦截。
   const sufficient = n >= minSamples && spanHours >= rule.minSpanHours
-    && (window === '24h' ? maxGapHours <= 2 : !shortSample);
+    && (window === '24h' ? Math.max(maxGapMs, trailingGapMs) <= 2 * 3_600_000 : !shortSample);
   let grade: FundingArbStabilityGrade = 'insufficient';
   if (sufficient) {
     const absMean = Math.abs(meanDiff);
@@ -1025,6 +1031,8 @@ export function buildOpportunityRow(
     shortAsk: shortBook.ask,
     longBidAskAt: longLeg.bidAskAt,
     shortBidAskAt: shortLeg.bidAskAt,
+    longFundingAt: longLeg.fundingAt,
+    shortFundingAt: shortLeg.fundingAt,
     longAnn: longLeg.annualized,
     shortAnn: shortLeg.annualized,
     netAnn,
@@ -1065,7 +1073,7 @@ export function evaluateBetterLegRecommendation(
     lookupStability?: PairStabilityLookup;
     lookupSettled?: PairSettledLookup;
     minLiftAnn?: number;
-    accept?: (candidate: FundingArbBetterLegRecommendation) => boolean;
+    accept?: (candidate: FundingArbBetterLegRecommendation, long: FundingArbVenueLeg, short: FundingArbVenueLeg) => boolean;
   },
 ): FundingArbBetterLegRecommendation | null {
   const openLegs = allAssetLegs.filter(leg => leg.marketStatus !== 'closed');
@@ -1167,7 +1175,7 @@ export function evaluateBetterLegRecommendation(
           : (missingNotes.length ? missingNotes.join('；') : null),
       };
 
-      if (options.accept && !options.accept(candidate)) continue;
+      if (options.accept && !options.accept(candidate, candLong, candShort)) continue;
       if (
         !best
         || candidate.liftAnn > best.liftAnn + 1e-6

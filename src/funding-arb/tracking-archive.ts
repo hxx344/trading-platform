@@ -247,8 +247,12 @@ export function createTracker(db: DatabaseSync, now: () => number, stopped: () =
   // 退出价只能取到期首轮快照。结算发布滞后时先固定退出证据，再按原起止点补算。
   function settle(row: Trial, closed: TrackingFill, snapshot: FundingArbMarketSnapshot, records: TrackingRecords) {
     const ts = snapshot.capturedAt;
-    const entry: TrackingFill = JSON.parse(row.entry!);
     const exit = JSON.stringify(closed);
+    const deadline = closed.at + WAIT_FOR_SETTLEMENT;
+    const checkedAt = Math.max(ts, now());
+    // 即使重启后缓存已补齐，也不能让截止之后取得的记录改变该批结果。
+    if (checkedAt > deadline) return update(row, 'missing', null, row.entry, exit);
+    const entry: TrackingFill = JSON.parse(row.entry!);
     const pair = livePair(snapshot, row);
     if (pair) {
       const [a, b] = pair;
@@ -262,8 +266,8 @@ export function createTracker(db: DatabaseSync, now: () => number, stopped: () =
         return;
       }
     }
-    if (ts >= closed.at + WAIT_FOR_SETTLEMENT) update(row, 'missing', null, row.entry, exit);
-    else update(row, 'settle', ts + 5 * 60_000, row.entry, exit);
+    if (checkedAt >= deadline) update(row, 'missing', null, row.entry, exit);
+    else update(row, 'settle', Math.min(deadline, checkedAt + 5 * 60_000), row.entry, exit);
   }
 
   async function quote(depth: TrackingDepth | undefined, row: Trial, a: FundingArbVenueLeg, b: FundingArbVenueLeg, ts: number) {
@@ -273,8 +277,9 @@ export function createTracker(db: DatabaseSync, now: () => number, stopped: () =
     const quantity = row.entry ? (JSON.parse(row.entry) as TrackingFill).quantity : row.amount / book.reference;
     const price = await depth(a, b, row.amount, side, quantity).catch(() => null);
     const received = Math.max(now(), ts);
-    if (!price || received - price.at > 10_000 || price.at > received + 5_000
-      || !Number.isFinite(price.at) || received - row.due > PRICE_GRACE) return null;
+    if (!price || received - row.due > PRICE_GRACE) return null;
+    if (price === 'unfilled') return price;
+    if (received - price.at > 10_000 || price.at > received + 5_000 || !Number.isFinite(price.at)) return null;
     return fill({ ...book, at: received }, side, row.amount, quantity, price);
   }
 
@@ -333,7 +338,8 @@ export function createTracker(db: DatabaseSync, now: () => number, stopped: () =
       transaction(() => {
         for (const { rows: batch, price } of results) {
           for (const row of batch) {
-            if (!price) update(row, 'unfilled');
+            if (!price) update(row, 'missing');
+            else if (price === 'unfilled') update(row, 'unfilled');
             else if (row.stage === 'entry') update(row, 'exit', price.at + row.hours * HOUR, JSON.stringify(price));
             else settle(row, price, snapshot, records);
           }

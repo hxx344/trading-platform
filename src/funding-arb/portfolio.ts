@@ -115,24 +115,44 @@ export function closestLiquidation(
   return known !== null && known <= 10 ? known : null;
 }
 
-export function ledgerHoldings(views: readonly HubPositions[], now: number) {
+export function ledgerHoldings(views: readonly (HubPositions | null)[], now: number) {
   const groups = new Map<string, Leg[]>(), holdings: Holding[] = [], issues: string[] = [];
-  for (const view of views) for (const exchange of view.exchanges) {
-    if (!Object.hasOwn(scopes, exchange.id)) continue;
+  // Each venue is read separately. A response with no configured account is conclusive,
+  // whereas a missing view or a stale scope could conceal a third leg.
+  const read = new Set<string>();
+  const ambiguous = new Set<string>();
+  let incomplete = false;
+  if (views.length !== Object.keys(scopes).length || views.some(v => !v || !fresh(time(v.generatedAt), now, 90_000))) {
+    return { holdings, issues: ['三所持仓快照尚未全部更新，暂停配对。'] };
+  }
+  for (const view of views) for (const exchange of view!.exchanges) {
+    if (!Object.hasOwn(scopes, exchange.id) || read.has(exchange.id)) {
+      return { holdings, issues: ['持仓场所重复或无法核实，暂停配对。'] };
+    }
+    read.add(exchange.id);
     const venue = exchange.id as Source;
     for (const account of exchange.accounts) {
-      if (!account.configured) continue;
+      if (account.configured === false) continue;
       const label = `${exchange.name} · ${account.name} (${account.id})`;
-      for (const scope of account.scopes) {
-        if (!scopes[venue].includes(scope.id)) continue;
+      const required = account.scopes.filter(scope => scopes[venue].includes(scope.id));
+      if (!account.configured || !required.length) {
+        incomplete = true;
+        issues.push(`${label} · 缺少 USDT 永续持仓范围`);
+      }
+      for (const scope of required) {
         const at = time(scope.fetchedAt);
-        if (scope.status !== 'live' || scope.error || !fresh(at, now, 90_000) || !fresh(time(view.generatedAt), now, 90_000)) {
+        if (scope.status !== 'live' || scope.error || !fresh(at, now, 90_000)) {
+          incomplete = true;
           issues.push(`${label} · ${scope.label} 持仓未更新`);
           continue;
         }
         for (const p of scope.positions) {
           const leg = asLeg(venue, label, p, at);
-          if (!leg) { issues.push(`${label} · ${p.instrumentId} 合约、单位或计价币不匹配`); continue; }
+          if (!leg) {
+            ambiguous.add(p.instrumentId.replace(/(?:-USDT-SWAP|USDT)$/, ''));
+            issues.push(`${label} · ${p.instrumentId} 合约、单位或计价币不匹配`);
+            continue;
+          }
           const group = groups.get(leg.base) ?? [];
           group.push(leg);
           groups.set(leg.base, group);
@@ -140,9 +160,10 @@ export function ledgerHoldings(views: readonly HubPositions[], now: number) {
       }
     }
   }
+  if (incomplete) return { holdings, issues };
   for (const [base, legs] of groups) {
     const long = legs.find(l => l.position.side === 'long'), short = legs.find(l => l.position.side === 'short');
-    if (legs.length !== 2 || !long || !short || long.venue === short.venue || compare(long.quantity, short.quantity)
+    if (ambiguous.has(base) || legs.length !== 2 || !long || !short || long.venue === short.venue || compare(long.quantity, short.quantity)
       || Math.abs(long.at - short.at) > 30_000) {
       issues.push(`${base} · ${legs.map(l => l.account).join(' / ')} 多空配对不唯一、数量不等或快照错位`);
       continue;
@@ -174,10 +195,17 @@ const mid = (book: Book) => (book.ask + book.bid) / 2;
 const comparable = (a: Book, b: Book) => Math.abs(a.bidAskAt - b.bidAskAt) <= 5_000
   && mid(a) / mid(b) >= 0.5 && mid(a) / mid(b) <= 2;
 
+function lastSettlement(leg: Book, now: number) {
+  const { intervalHours: interval, nextFundingAt: next } = leg;
+  if (!fresh(leg.fundingAt, now, 300_000) || !interval || interval <= 0 || interval > 168
+    || !next || next <= now || !Number.isFinite(next)) return null;
+  const last = next - interval * 3_600_000;
+  return leg.fundingAt >= last && last <= now ? last : null;
+}
+
 function funding72(leg: Book, qty: number, now: number) {
   const { intervalHours: interval, nextFundingAt: next, rate } = leg;
-  if (!fresh(leg.fundingAt, now, 300_000) || !interval || interval <= 0 || interval > 168
-    || !next || next <= now || next > now + interval * 3_600_000 + 5000
+  if (lastSettlement(leg, now) === null || !interval || !next
     || rate === null || !Number.isFinite(rate) || Math.abs(rate) > 1) return null;
   const count = Math.max(0, 1 + Math.floor((now + 72 * 3_600_000 - next) / (interval * 3_600_000)));
   return count * rate * mid(leg) * qty;
@@ -204,15 +232,18 @@ export function compareHolding(h: Holding, detail: FundingArbDetailView | null, 
   const qty = Number(h.quantity);
   if (!Number.isFinite(qty) || qty <= 0) return { ...result, warning: '持仓数量无效' };
   const exitFees = qty * (a.bid * a.takerFeeBps + b.ask * b.takerFeeBps + (a.bid + b.ask) * slippageBps / 4) / 10_000;
+  const lastLong = lastSettlement(a, now), lastShort = lastSettlement(b, now);
+  const covered = h.cash && lastLong !== null && lastShort !== null && h.cash.at >= Math.max(lastLong, lastShort);
   if (h.longEntry && h.shortEntry && h.longEntry > 0 && h.shortEntry > 0) {
     const gross = qty * (a.bid - h.longEntry + h.shortEntry - b.ask);
     if (h.floating !== null) result.exitCost = h.floating - gross + exitFees;
-    if (h.cash) result.exitNet = gross + h.cash.realized + h.cash.funding + h.cash.fees - exitFees;
+    if (h.cash && covered) result.exitNet = gross + h.cash.realized + h.cash.funding + h.cash.fees - exitFees;
   }
   const x = funding72(a, qty, now), y = funding72(b, qty, now);
   if (x === null || y === null) return { ...result, warning: '双腿结算时刻或费率未核实' };
   result.holdExtra = y - x;
   if (result.holdExtra <= 0) result.warning = '续持 72 小时预计资金费非正，请核对退出条件';
+  if (h.cash && !covered) result.warning = ['实收尚未覆盖最近结算，暂停估算平仓净利润', result.warning].filter(Boolean).join(' · ');
   for (const leg of books) {
     if (leg.venue === a.venue || leg.venue === b.venue || !comparable(a, leg) || !comparable(b, leg)) continue;
     const z = funding72(leg, qty, now);

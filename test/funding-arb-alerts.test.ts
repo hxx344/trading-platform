@@ -240,6 +240,66 @@ test('机会触发、排序、汇总和重武装同用有效历史，缺历史�
   assert.equal(evaluate(row('CAP', 0, 0.50, 0.10)).stateUpdates[0]?.armed, true);
 });
 
+test('错时盘口不触发稳定机会，不恢复同向或反向机会的武装', () => {
+  const now = 1_760_000_000_000;
+  const states = new Map<string, StoredAlertRuleState>();
+  const evaluate = (gap: number, skew: number, reversed = false, age = 0) => {
+    const l = makeLeg('CAP', reversed ? 'binance' : 'bybit', 0, { bidAskAt: now - age });
+    const s = makeLeg('CAP', reversed ? 'bybit' : 'binance', gap, { bidAskAt: now - age - skew });
+    const lookupStability = () => makeHighStability(gap);
+    const row = buildOpportunityRow(l, s, 2, { ...historyOptions, lookupStability });
+    assert.ok(row.cost.complete);
+    return evaluateFundingArbAlerts({
+      now, config: { ...DEFAULT_FUNDING_ARB_ALERT_CONFIG, enabled: true }, states,
+      snapshot: makeSnapshot(now, new Map([[l.assetKey, [l, s]]])), allPairs: [row], watchlistEvals: [], lookupStability,
+    });
+  };
+  assert.deepEqual(evaluate(0.6, 15_000), { actions: [], stateUpdates: [] });
+  const hit = evaluate(0.6, 5000);
+  assert.equal(hit.actions.length, 1);
+  applyUpdates(states, hit.stateUpdates);
+  assert.equal(evaluate(0.1, 5001).stateUpdates.length, 0);
+  assert.equal(evaluate(0.1, 0, false, 60_001).stateUpdates.length, 0);
+  assert.equal(evaluate(0.1, 15_000, true).stateUpdates.length, 0);
+  assert.equal(evaluate(0.1, 0, true).stateUpdates[0]?.armed, true);
+});
+
+test('换腿触发和重武装同时核对原组合、目标组合及两组之间的盘口时差', () => {
+  const now = 1_760_000_000_000;
+  const states = new Map<string, StoredAlertRuleState>();
+  const config = {
+    ...DEFAULT_FUNDING_ARB_ALERT_CONFIG, enabled: true, oppEnabled: false,
+    watchGapNarrowEnabled: false, watchFlipEnabled: false, watchSpreadEnabled: false,
+  };
+  const evaluate = (lift: number, targetAge: number, currentSkew = 0) => {
+    const l = makeLeg('CAP', 'bybit', 0.1, { bidAskAt: now });
+    const s = makeLeg('CAP', 'binance', 0.4, { bidAskAt: now - currentSkew });
+    const altL = makeLeg('CAP', 'okx', 0.1 - lift / 2, { bidAskAt: now - targetAge });
+    const altS = makeLeg('CAP', 'gate', 0.4 + lift / 2, { bidAskAt: now - targetAge });
+    const lookupStability: PairStabilityLookup = (_, a, b) =>
+      a === altL.venue && b === altS.venue ? makeHighStability(0.3 + lift) : null;
+    return evaluateFundingArbAlerts({
+      now, config, states, snapshot: makeSnapshot(now, new Map([[l.assetKey, [l, s, altL, altS]]])),
+      allPairs: [], lookupStability, watchlistEvals: [{
+        status: 'ok', statusNote: null, betterLeg: null, opportunity: buildOpportunityRow(l, s, 4, historyOptions),
+        record: {
+          id: 'book', assetKey: l.assetKey, symbol: l.symbol, category: l.category, longVenue: l.venue, shortVenue: s.venue,
+          note: '', alertEnabled: true, minGapAnnPct: null, openSpreadTargetBps: null, closeSpreadTargetBps: null,
+          createdAt: now, updatedAt: now,
+        },
+      }],
+    });
+  };
+  assert.equal(evaluate(0.6, 15_000).actions.length, 0);
+  assert.equal(evaluate(0.6, 0, 15_000).actions.length, 0);
+  const hit = evaluate(0.6, 5000);
+  assert.equal(hit.actions[0]?.kind, 'watch_better_leg');
+  applyUpdates(states, hit.stateUpdates);
+  assert.equal(evaluate(0.04, 15_000).stateUpdates.length, 0);
+  assert.equal(evaluate(0.04, 0, 15_000).stateUpdates.length, 0);
+  assert.equal(evaluate(0.04, 0).stateUpdates[0]?.armed, true);
+});
+
 test('全市场新稳定机会：80% 迟滞重武装、L228 休市/过期不触发不重武装、单轮超 3 张自动合并', () => {
   const t0 = 1_760_000_000_000;
   const config: FundingArbAlertConfig = {
@@ -253,9 +313,11 @@ test('全市场新稳定机会：80% 迟滞重武装、L228 休市/过期不触�
   };
   const states = new Map<string, StoredAlertRuleState>();
 
-  const buildRow = (sym: string, annGap: number, closed = false): FundingArbOpportunityRow => {
-    const l = makeLeg(sym, 'bybit', 0.10, { marketStatus: closed ? 'closed' : 'open' });
-    const s = makeLeg(sym, 'binance', 0.10 + annGap);
+  const buildRow = (sym: string, annGap: number, closed = false, minutes = 0): FundingArbOpportunityRow => {
+    const at = t0 + minutes * 60_000;
+    const times = { bidAskAt: at - 1000, fundingAt: at - 1000, nextFundingAt: at + 3_600_000 };
+    const l = makeLeg(sym, 'bybit', 0.10, { ...times, marketStatus: closed ? 'closed' : 'open' });
+    const s = makeLeg(sym, 'binance', 0.10 + annGap, times);
     return buildOpportunityRow(l, s, 2, {
       window: '24h', execMode: 'taker', varTier: '1k', paybackBasis: 'hist',
       lookupStability: () => makeHighStability(annGap), watchedId: null,
@@ -279,7 +341,7 @@ test('全市场新稳定机会：80% 迟滞重武装、L228 休市/过期不触�
   applyUpdates(states, res1.stateUpdates);
 
   // 2) 回落到 26%（高于 30%*0.8=24% 重武装线）且已过冷却 -> 不重武装，再次冲高到 50% 不重复发
-  const cap26 = buildRow('CAP', 0.26);
+  const cap26 = buildRow('CAP', 0.26, false, 90);
   const res2 = evaluateFundingArbAlerts({
     now: t0 + 90 * 60_000,
     config,
@@ -296,7 +358,7 @@ test('全市场新稳定机会：80% 迟滞重武装、L228 休市/过期不触�
     now: t0 + 100 * 60_000,
     config,
     snapshot: makeSnapshot(t0 + 100 * 60_000, new Map([['crypto:CAP', []]])),
-    allPairs: [cap50],
+    allPairs: [buildRow('CAP', 0.50, false, 100)],
     watchlistEvals: [],
     states,
     lookupStability: () => cap50.stability,
@@ -304,7 +366,7 @@ test('全市场新稳定机会：80% 迟滞重武装、L228 休市/过期不触�
   assert.equal(res3.actions.length, 0, '未跌破 80% 重武装线时不应重复触发');
 
   // 3) 休市标的即使低费差也不重武装（L228）
-  const capClosed = buildRow('CAP', 0.05, true);
+  const capClosed = buildRow('CAP', 0.05, true, 110);
   const resClosed = evaluateFundingArbAlerts({
     now: t0 + 110 * 60_000,
     config,
@@ -317,7 +379,7 @@ test('全市场新稳定机会：80% 迟滞重武装、L228 休市/过期不触�
   assert.equal(resClosed.stateUpdates.length, 0, '休市期间既不触发也不重武装');
 
   // 4) 正常在线跌破 24%（如 20%）-> 重武装，随后再次站上 50% 触发
-  const cap20 = buildRow('CAP', 0.20);
+  const cap20 = buildRow('CAP', 0.20, false, 120);
   const resRearm = evaluateFundingArbAlerts({
     now: t0 + 120 * 60_000,
     config,
@@ -333,7 +395,7 @@ test('全市场新稳定机会：80% 迟滞重武装、L228 休市/过期不触�
     now: t0 + 130 * 60_000,
     config,
     snapshot: makeSnapshot(t0 + 130 * 60_000, new Map([['crypto:CAP', []]])),
-    allPairs: [cap50],
+    allPairs: [buildRow('CAP', 0.50, false, 130)],
     watchlistEvals: [],
     states,
     lookupStability: () => cap50.stability,
@@ -646,9 +708,10 @@ test('冷启动已结算稳定度可触发新机会与更优腿告警，且换�
   });
 
   // 1) 无任何本地 15m 桶，仅靠已结算稳定度触发全市场新机会告警，卡片文案显示“已结算”而非“本地采样”
-  const long = makeLeg('CAP', 'bybit', 0.10);
-  const short = makeLeg('CAP', 'binance', 0.70);
-  const altLong = makeLeg('CAP', 'lighter', -0.20);
+  const fresh = { bidAskAt: t0 - 1000, fundingAt: t0 - 1000, nextFundingAt: t0 + 3_600_000 };
+  const long = makeLeg('CAP', 'bybit', 0.10, fresh);
+  const short = makeLeg('CAP', 'binance', 0.70, fresh);
+  const altLong = makeLeg('CAP', 'lighter', -0.20, fresh);
   const lookupSettled: PairSettledLookup = (l, s) => {
     if (l.venue === 'bybit' && s.venue === 'binance') return { ann: 0.60, asOf: t0, stability: settledHigh(0.60) };
     if (l.venue === 'lighter' && s.venue === 'binance') return { ann: 0.90, asOf: t0, stability: settledHigh(0.90) };

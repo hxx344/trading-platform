@@ -118,7 +118,8 @@ function schedule(leg: FundingArbVenueLeg, now: number, historyAnn: number | und
     || !finite(nextFundingAt) || nextFundingAt <= now || nextFundingAt > now + intervalHours * HOUR + 5_000
     || !finite(annualized) || (leg.rate !== null && !finite(leg.rate))) return null;
   const step = Math.round(intervalHours * HOUR);
-  if (step <= 0) return null;
+  // 结算倒计时可能先于费率更新进入下个周期，不把旧费率当成新一轮的证据。
+  if (step <= 0 || !finite(leg.fundingAt) || leg.fundingAt < nextFundingAt - step) return null;
   return {
     first: nextFundingAt - now,
     step,
@@ -222,7 +223,7 @@ export function computeFundingArbEconomics(
   if (book.openSpreadBps !== null && (!fresh(long.bidAskAt, now, 60_000) || !fresh(short.bidAskAt, now, 60_000))) {
     reasons.push('盘口已过期');
   }
-  if (!a || !b) reasons.push('缺少有效的下次结算时间或周期');
+  if (!a || !b) reasons.push('下次结算时间、周期或本期费率未确认');
   if (depth.depthStatus === 'stale') reasons.push('深度报价过期或时间错位');
   if (depth.depthStatus === 'insufficient') reasons.push('目标金额深度不足或合约未核实');
   if (depth.depthStatus === 'unsupported') reasons.push('Variational 分档报价未核实目标金额深度');

@@ -20,6 +20,8 @@ import {
   FUNDING_ARB_VENUES,
   comparableSettlements,
   compareOpportunityRows,
+  computeLegRoundTripCostBps,
+  computeOpenCloseSpread,
   evaluateBetterLegRecommendation,
   isFundingArbCategory,
   isFundingArbVenueId,
@@ -33,6 +35,7 @@ import {
   type FundingArbOpportunityRow,
   type FundingArbStabilitySource,
   type FundingArbVenueId,
+  type FundingArbVenueLeg,
   type FundingArbWindow,
   type PairSettledLookup,
   type PairStabilityLookup,
@@ -495,6 +498,35 @@ function cooldownOk(lastTriggeredAt: number | null, cooldownMs: number, now: num
   return lastTriggeredAt === null || now - lastTriggeredAt >= cooldownMs;
 }
 
+function synchronizedBooks(now: number, ...times: (number | null)[]): boolean {
+  let oldest = Infinity;
+  let newest = -Infinity;
+  for (const at of times) {
+    if (at === null || !Number.isFinite(at) || at <= 0 || at < now - 60_000 || at > now + 5_000) return false;
+    oldest = Math.min(oldest, at);
+    newest = Math.max(newest, at);
+  }
+  return newest - oldest <= 5_000;
+}
+
+function opportunityBookAvailable(row: FundingArbOpportunityRow, now: number): boolean {
+  return row.longMarketStatus === 'open' && row.shortMarketStatus === 'open' && row.cost.complete
+    && row.book.openSpreadBps !== null && row.book.closeSpreadBps !== null
+    && synchronizedBooks(now, row.longBidAskAt, row.shortBidAskAt);
+}
+
+// 替换双腿时，新旧组合各自同步仍可能互相错时。所有相关盘口必须能在同一时间窗成交。
+function switchBookAvailable(
+  row: FundingArbOpportunityRow, long: FundingArbVenueLeg, short: FundingArbVenueLeg, now: number,
+): boolean {
+  if (long.marketStatus !== 'open' || short.marketStatus !== 'open'
+    || !synchronizedBooks(now, row.longBidAskAt, row.shortBidAskAt, long.bidAskAt, short.bidAskAt)) return false;
+  const book = computeOpenCloseSpread(long, short, '1k');
+  return book.openSpreadBps !== null && book.closeSpreadBps !== null
+    && computeLegRoundTripCostBps(long, 'taker', '1k').totalBps !== null
+    && computeLegRoundTripCostBps(short, 'taker', '1k').totalBps !== null;
+}
+
 // L228：先核对上次触发的目标，缺腿或丢失共同历史导致推荐消失，不能视作提升回落。
 function previousLift(input: EvaluateAlertsInput, row: FundingArbOpportunityRow, meta: string): number | null {
   let previous: Pick<FundingArbBetterLegRecommendation, 'targetLongVenue' | 'targetShortVenue' | 'liftBasis'> & { window: FundingArbWindow };
@@ -506,7 +538,7 @@ function previousLift(input: EvaluateAlertsInput, row: FundingArbOpportunityRow,
   const legs = input.snapshot.byAsset.get(row.assetKey);
   const long = legs?.find(l => l.venue === previous?.targetLongVenue);
   const short = legs?.find(l => l.venue === previous?.targetShortVenue);
-  if (!long || !short || long.marketStatus === 'closed' || short.marketStatus === 'closed') return null;
+  if (!long || !short || !switchBookAvailable(row, long, short, input.now)) return null;
   if (previous.liftBasis === 'current') return round6(short.annualized - long.annualized - row.netAnn);
   const window = previous.window;
   if (!isFundingArbWindow(window)) return null;
@@ -544,7 +576,7 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
 
     for (const row of allPairs) {
       // L228：休市或缺少充分历史时，跳过且不改变 armed 状态
-      if (row.anyClosed || row.historyMeanAnn === null || row.book.ratioGuarded || !row.cost.complete) continue;
+      if (row.historyMeanAnn === null || !opportunityBookAvailable(row, now)) continue;
       if (!catSet.has(row.category)) continue;
       if (venueSet && (!venueSet.has(row.longVenue) || !venueSet.has(row.shortVenue))) continue;
 
@@ -734,7 +766,7 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
     }
 
     // 2c) 同币更优腿推荐
-    if (config.watchBetterLegEnabled) {
+    if (config.watchBetterLegEnabled && opportunityBookAvailable(row, now)) {
       const ruleKey = `watch:better:${rec.id}`;
       const st = getState(states, ruleKey);
       const legs = snapshot.byAsset.get(rec.assetKey) ?? [];
@@ -742,7 +774,7 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
       const curShort = legs.find(l => l.venue === rec.shortVenue);
       if (curLong && curShort && curLong.marketStatus !== 'closed' && curShort.marketStatus !== 'closed') {
         const deltaDec = config.watchBetterLegDeltaPct / 100;
-        let highestLift = 0;
+        let highestLift: number | null = null;
         const bestAlt = evaluateBetterLegRecommendation(curLong, curShort, legs, {
           window: config.oppWindow,
           execMode: 'taker',
@@ -750,9 +782,10 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
           lookupStability,
           lookupSettled,
           minLiftAnn: 0,
-          accept: candidate => {
+          accept: (candidate, long, short) => {
+            if (!switchBookAvailable(row, long, short, now)) return false;
             // 迟滞沿用全部候选中的最大提升，触发只在合格候选中取优。
-            highestLift = Math.max(highestLift, candidate.liftAnn);
+            highestLift = Math.max(highestLift ?? 0, candidate.liftAnn);
             return candidate.liftAnn >= deltaDec
               && (candidate.targetGrade === 'high' || candidate.targetGrade === 'medium')
               && candidate.costComplete
@@ -795,8 +828,8 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
             const meta = JSON.stringify({ targetLongVenue, targetShortVenue, liftBasis, window: config.oppWindow });
             setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: bestAlt.liftAnn, meta, updatedAt: now });
           }
-        } else if (!st.armed && highestLift < deltaDec * BETTER_LEG_REARM_RATIO) {
-          // 旧版未保存目标时沿用原判断。新触发须用原目标、窗口和数据来源证实回落。
+        } else if (!st.armed && (highestLift ?? 0) < deltaDec * BETTER_LEG_REARM_RATIO) {
+          // 旧版未保存目标时也需要有效候选。新触发须用原目标、窗口和数据来源证实回落。
           const lift = st.meta ? previousLift(input, row, st.meta) : highestLift;
           if (lift !== null && lift < deltaDec * BETTER_LEG_REARM_RATIO) {
             setUpdate({ ...st, armed: true, lastValue: lift, updatedAt: now });

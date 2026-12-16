@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { DEFAULT_FUNDING_ARB_ALERT_CONFIG, evaluateFundingArbAlerts } from '../src/funding-arb/alerts.ts';
 import { createArbDepth } from '../src/funding-arb/depth.ts';
 import { buildFundingArbSnapshot } from '../src/funding-arb/snapshot.ts';
+import { openFundingArbStore } from '../src/funding-arb/store.ts';
 import {
   DEFAULT_FUNDING_ARB_QUERY, FUNDING_ARB_STEP_MS, buildOpportunityRow, computePairStabilityFromArrays,
   filterAndPaginateOpportunities, type FundingArbMarketSnapshot, type FundingArbVenueLeg, type FundingArbWindow,
@@ -100,6 +101,19 @@ test('复用公开深度按等量撮合，往返深度冲击只扣新增滑点�
   const checked = view(full);
   assert.equal(checked.depthStatus, 'verified');
   assert.equal(checked.feasible, true);
+  // 结算时间已滚到下一轮，延迟 1ms 的上一期费率仍在时效阈值内，但不可用于下一期。
+  const previous = buildOpportunityRow({ ...long, fundingAt: now - 1 }, short, 2, {
+    ...query, lookupSettled, lookupDepth: () => full,
+  });
+  assert.equal(previous.longFundingAt, now - 1);
+  assert.equal(previous.shortFundingAt, now);
+  assert.equal(previous.economics.depthStatus, 'verified');
+  assert.equal(previous.economics.status, 'observe');
+  assert.equal(previous.economics.feasible, false);
+  assert.equal(previous.economics.currentFundingUsd, null);
+  assert.equal(previous.economics.netUsd, null);
+  assert.equal(previous.economics.net168hUsd, null);
+  assert.equal(previous.economics.paybackHours, null);
   near(checked.depthSlipBps, 4);
   near(checked.depthCapacityUsd, 2000);
   near(checked.costBps, 30);
@@ -189,7 +203,30 @@ test('多日稳定度要求覆盖窗口，独立报告样本覆盖与最长中�
   assert.equal(gap.maxGapHours, 3);
   assert.equal(gap.missingSamples, 12);
   assert.equal(gap.grade, 'insufficient');
-  assert.equal(stats(0.5, '24h', all.slice(0, 20)).shortSample, true);
+  const early = stats(0.5, '24h', all.slice(0, 20));
+  assert.equal(early.shortSample, true);
+  assert.equal(early.grade, 'high');
+  assert.equal(early.maxGapHours, 19.25);
+});
+
+test('3d 稳定度同时核对窗口两端缺口，列表和详情同样处理末端停采', t => {
+  const store = openFundingArbStore({ now: () => now, asyncHydrate: false });
+  t.after(() => store.close());
+  const bucket = [long, short].map(leg => ({
+    assetKey: leg.assetKey, venue: leg.venue, annRate: leg.annualized, rate: leg.rate,
+    intervalH: leg.intervalHours, spreadBps: 2, spread1kBps: null, spread100kBps: null, takerFeeBps: 5,
+  }));
+  for (let at = now - 68 * hour; at <= now; at += FUNDING_ARB_STEP_MS) store.recordBuckets(bucket, at);
+  for (const [offset, gap] of [[0, 4], [2, 2], [4, 4]]) {
+    const end = now + offset * hour;
+    const ranking = store.pairStability(long.assetKey, long.venue, short.venue, '3d', end)!;
+    const detail = store.pairHistory(long.assetKey, long.venue, short.venue, 72, end);
+    assert.ok(ranking.coveragePct! > 90);
+    assert.equal(ranking.maxGapHours, gap);
+    assert.equal(ranking.grade, gap > 2 ? 'insufficient' : 'high');
+    assert.equal(detail.stability?.maxGapHours, gap);
+    assert.equal(detail.stability?.grade, ranking.grade);
+  }
 });
 
 const snapshot = (legs: FundingArbVenueLeg[]): FundingArbMarketSnapshot => ({
@@ -234,6 +271,7 @@ test('换腿优先筛选，较高提升缺成本时仍推送可回本的次优�
 
 test('深度取价以同一基础币数量分别走买卖两侧，拒绝错时、换约和不完整成交', async () => {
   let skew = 0, reads = 0;
+  let offline = false;
   const mock = createPerpetualEstimates({
     clock: () => now,
     getQuote: (exchange, symbol) => ({
@@ -244,6 +282,7 @@ test('深度取价以同一基础币数量分别走买卖两侧，拒绝错时�
     fx: async () => { throw new Error('no fx'); },
     books: async legs => {
       reads++;
+      if (offline) return [{ reason: '限流' }, { reason: '行情中断' }];
       return legs.map(leg => ({
         ...leg, source: 'fixture', sourceTime: now - (leg.exchange === 'binance' ? skew : 0),
         bids: [[leg.exchange === 'binance' ? 97 : 101, 15]], asks: [[leg.exchange === 'binance' ? 99 : 102, 15]],
@@ -259,10 +298,16 @@ test('深度取价以同一基础币数量分别走买卖两侧，拒绝错时�
   assert.equal(depth.lookup(a,b,10000), null);
   assert.deepEqual(await depth.tracking(a,b,1000,'open',10), { longPrice:99, shortPrice:101, at:now });
   assert.deepEqual(await depth.tracking(a,b,1000,'close',10), { longPrice:97, shortPrice:102, at:now });
+  assert.equal(await depth.tracking(a,b,10000,'close',100), 'unfilled');
+  offline = true;
   assert.equal(await depth.tracking(a,b,10000,'close',100), null);
+  offline = false;
   skew = 5100;
   assert.equal(await depth.tracking(a,b,1000,'open',10), null);
+  assert.equal(await depth.tracking(a,b,10000,'close',100), null);
+  skew = 0;
   const replaced = { ...b, historyIdentity:'relisted' };
   assert.equal(depth.lookup(a,replaced,1000), null);
   assert.equal(await depth.tracking(a,replaced,1000,'open',10), null);
+  assert.equal(await depth.tracking(a,replaced,10000,'open',100), null);
 });

@@ -15,13 +15,15 @@ interface Props {
   hasNativeSpread: boolean;
   stale?: boolean;
   onExpired: () => void;
+  onOpenDetail: (assetKey: string, long: FundingArbVenueId, short: FundingArbVenueId) => void;
 }
 const fmt = (n: number | null | undefined) => n == null || !Number.isFinite(n) ? '未核实'
   : n.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 5 });
 const current = <T,>(r: LiveResource<T>) => !r.error && r.status !== 'offline' && r.status !== 'paused' ? r.data : null;
 
-function HoldingCard({ holding: h, now, slippage, onExpired }: {
+function HoldingCard({ holding: h, now, slippage, onExpired, onOpenDetail }: {
   holding: Holding; now: number; slippage: number; onExpired: () => void;
+  onOpenDetail: Props['onOpenDetail'];
 }) {
   const assetKey = 'crypto:' + h.base;
   const quotes = useLiveResource<FundingArbDetailView>(buildFundingArbDetailPath({
@@ -33,10 +35,11 @@ function HoldingCard({ holding: h, now, slippage, onExpired }: {
     <div className="funding-arb-watch-top">
       <strong>{h.base} · 每腿 {h.quantity} {h.base}</strong>
       <span>多 {h.longAccount} / 空 {h.shortAccount}</span>
-      <a className="funding-arb-mini-btn" href={fundingArbDetailHash(assetKey)}>行情详情</a>
+      <a className="funding-arb-mini-btn" href={fundingArbDetailHash(assetKey)}
+        onClick={() => onOpenDetail(assetKey, h.longVenue, h.shortVenue)}>行情详情</a>
     </div>
     <div className="funding-arb-subtitle">{h.cash
-      ? `本轮实收已核对 · ${fmtDateTime(h.cash.since)} 至 ${fmtDateTime(h.cash.at)} · USDT`
+      ? `本轮实收已核对 · 开仓 ${fmtDateTime(h.cash.since)} · 实收截至 ${fmtDateTime(h.cash.at)} · USDT`
       : h.note}</div>
     <div className="funding-arb-watch-metrics">
       <div className="funding-arb-watch-metric"><span>累计实收资金费</span><strong>{fmt(h.cash?.funding)}</strong></div>
@@ -63,9 +66,10 @@ function HoldingCard({ holding: h, now, slippage, onExpired }: {
   </article>;
 }
 
-function Holdings({ ledger, native, now, slippage, onExpired }: {
+function Holdings({ ledger, native, now, slippage, onExpired, onOpenDetail }: {
   ledger: ReturnType<typeof ledgerHoldings>; native: ReturnType<typeof nativeFundingView> | null;
   now: number; slippage: number; onExpired: () => void;
+  onOpenDetail: Props['onOpenDetail'];
 }) {
   const [page, changePage] = useState(0);
   const all = [...ledger.holdings.map(h => ({ h, source: '资产账本' })), ...(native?.holdings ?? []).map(h => ({ h, source: '原生账户' }))];
@@ -76,7 +80,7 @@ function Holdings({ ledger, native, now, slippage, onExpired }: {
     <p className="funding-arb-subtitle">估算单位为 USDT。按一档盘口、吃单费和双腿往返额外滑点 {slippage} bp 测算，未核实整仓深度。假定价格和当前费率不变，按各腿实际结算时点推算未来 72 小时。换腿只比较同币合约，原腿在两种情景均平一次。</p>
     {all.slice(at * 4, at * 4 + 4).map(({ h, source }, i) => <div className="funding-arb-cell-stack" key={source + h.base + i}>
       <span className="funding-arb-subtitle">{source}</span>
-      <HoldingCard holding={h} now={now} slippage={slippage} onExpired={onExpired} />
+      <HoldingCard holding={h} now={now} slippage={slippage} onExpired={onExpired} onOpenDetail={onOpenDetail} />
     </div>)}
     {!all.length && <TableEmpty>暂无已核实的双腿组合。未配对仓位和读取状态可在<a href="#/positions">持仓页</a>核对。</TableEmpty>}
     {pages > 1 && <div className="funding-arb-actions">
@@ -180,7 +184,7 @@ function Allocation({ data, native, stale, now }: {
   </>;
 }
 
-export function FundingArbPortfolio({ data, hasNativeSpread, stale = false, onExpired }: Props) {
+export function FundingArbPortfolio({ data, hasNativeSpread, stale = false, onExpired, onOpenDetail }: Props) {
   const [tab, select] = useState<'holdings' | 'allocation'>('holdings');
   const now = useCoarseNow(5_000, data.generatedAt);
   const options = { onExpired, intervalMs: 15_000, timeoutMs: 15_000, enabled: tab === 'holdings' };
@@ -189,7 +193,7 @@ export function FundingArbPortfolio({ data, hasNativeSpread, stale = false, onEx
   const okx = useLiveResource<HubPositions>('/api/asset/positions?exchange=okx', options);
   const accounts = useLiveResource<FundingDesk>('/api/native-spread/state', { onExpired, enabled: hasNativeSpread, intervalMs: 10_000 });
   const a = current(binance), b = current(bybit), c = current(okx);
-  const ledger = useMemo(() => ledgerHoldings([a, b, c].filter(v => v !== null), now), [a, b, c, now]);
+  const ledger = useMemo(() => ledgerHoldings([a, b, c], now), [a, b, c, now]);
   const native = hasNativeSpread ? nativeFundingView(current(accounts), now) : null;
   return <section className="panel funding-arb-portfolio" aria-label="持仓与资金分配">
     <div className="panel-heading">
@@ -205,7 +209,7 @@ export function FundingArbPortfolio({ data, hasNativeSpread, stale = false, onEx
       </div>}
       {tab === 'holdings' ? <>
         {(!a || !b || !c) && <Callout tone="warning">部分资产账本仓位尚未读到，请检查资产模块与各所只读连接。</Callout>}
-        <Holdings ledger={ledger} native={native} now={now} slippage={data.query.slippageBps} onExpired={onExpired} />
+        <Holdings ledger={ledger} native={native} now={now} slippage={data.query.slippageBps} onExpired={onExpired} onOpenDetail={onOpenDetail} />
       </> : <Allocation data={data} native={native} stale={stale} now={now} />}
     </div>
   </section>;

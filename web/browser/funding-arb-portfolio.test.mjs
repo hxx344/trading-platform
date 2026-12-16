@@ -11,7 +11,7 @@ const now = Date.UTC(2026, 11, 17, 12);
 const at = new Date(now).toISOString(), since = now - 86_400_000;
 const venues = ['binance', 'bybit'];
 const legs = venues.map((venue, i) => ({
-  assetKey: 'crypto:BTC', symbol: 'BTC', contractSymbol: 'BTCUSDT', quoteCurrency: 'USDT', category: 'crypto', venue,
+  assetKey: 'crypto:BTC', symbol: 'BTC', contractSymbol: 'BTCUSDT', quoteCurrency: 'USDT', category: 'crypto', venue, venueName: venue, kind: 'cex',
   annualized: i, rate: i / 1095, fundingAt: now, intervalHours: 8, nextFundingAt: now + 3600_000, marketStatus: 'open',
   bid: 100 + i * 0.1, ask: 100.01 + i * 0.1, bidAskAt: now, spreadBps: 1, takerFeeBps: 5, scaled: false,
 }));
@@ -23,7 +23,7 @@ const state = { generatedAt: now, capturedAt: now, rows: [row], query, historyMe
   storageAvailable: true, totalPages: 1, totalFiltered: 1 };
 
 function positions(venue) {
-  if (!venues.includes(venue)) return { generatedAt: at, exchanges: [] };
+  if (!venues.includes(venue)) return { generatedAt: at, exchanges: [{ id: venue, accounts: [] }] };
   const long = venue === 'binance';
   const position = {
     symbol: 'BTCUSDT', instrumentId: 'BTCUSDT', side: long ? 'long' : 'short', quantity: '1', quantityUnit: 'BTC',
@@ -62,7 +62,8 @@ test('持仓收益、预算和原生资金费规则草稿分开读取，预览�
   const writes = [];
   let reads = 0;
   await page.route('**/api/funding-arb/state*', route => json(route, state));
-  await page.route('**/api/funding-arb/detail*', route => json(route, { generatedAt: now, capturedAt: now, assetKey: 'crypto:BTC', legs }));
+  await page.route('**/api/funding-arb/detail*', route => json(route, { generatedAt: now, capturedAt: now, assetKey: 'crypto:BTC', legs,
+    symbol: 'BTC', category: 'crypto', hours: 24, window: '24h', history: { points: [], stepMinutes: 15 }, selectedPair: row }));
   await page.route('**/api/asset/positions*', route => {
     reads++;
     return json(route, positions(new URL(route.request().url()).searchParams.get('exchange')));
@@ -92,6 +93,17 @@ test('持仓收益、预算和原生资金费规则草稿分开读取，预览�
   await checkLayout(page, 'holdings');
   await page.setViewportSize(mobile);
   await checkLayout(page, 'holdings');
+  const nextDetail = page.waitForRequest(r => new URL(r.url()).pathname === '/api/funding-arb/detail');
+  await panel.getByRole('link', { name: '行情详情' }).click();
+  const params = new URL((await nextDetail).url()).searchParams;
+  assert.equal(params.get('longVenue'), 'binance');
+  assert.equal(params.get('shortVenue'), 'bybit');
+  assert.equal(params.get('hours'), '24', '沿用机会榜窗口，不回退成详情默认的 72 小时');
+  assert.equal(await page.getByLabel('详情做多场所').inputValue(), 'binance');
+  assert.equal(await page.getByLabel('详情做空场所').inputValue(), 'bybit');
+  await page.getByRole('link', { name: '返回总览' }).click();
+  await portfolioTab.waitFor();
+  if (!await panel.isVisible()) await portfolioTab.click();
   await panel.getByRole('button', { name: '账户分配' }).click();
   const draft = panel.getByRole('button', { name: '自动草稿', exact: true });
   await draft.waitFor();

@@ -800,7 +800,7 @@ function FundingArbDetailViewPanel({
             双腿年化与净费差历史走势（{detail.window} · 本地 {detail.history.stepMinutes} 分钟采样）
           </h2>
           <span className="muted">
-            采样点 {detail.history.points.length} 个 · 间隔超 30 分钟自动断线
+            采样点 {detail.history.points.length} 个 · 间隔超 15 分钟自动断线
           </span>
         </div>
         {plotData ? (
@@ -1294,7 +1294,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
       {stale && <Callout tone="warning">当前为旧快照，暂停生成自动规则草稿。</Callout>}
       {showAlerts && <FundingArbAlertsPanel onExpired={onExpired} onClose={() => setShowAlerts(false)} />}
       {section === 'report' && <TrackingPanel report={data.tracking} />}
-      {section === 'portfolio' && <FundingArbPortfolio data={data} hasNativeSpread={hasNativeSpread} onExpired={onExpired} stale={stale} />}
+      {section === 'portfolio' && <FundingArbPortfolio data={data} hasNativeSpread={hasNativeSpread} onExpired={onExpired} stale={stale} onOpenDetail={openDetailWithLegs} />}
       <div className="funding-arb-kpi-grid funding-arb-overview" hidden={section !== 'market'}>
         <div className="funding-arb-kpi-card">
           <span className="funding-arb-kpi-label">多所覆盖标的 / 候选组合</span>

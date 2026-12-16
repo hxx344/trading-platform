@@ -34,7 +34,7 @@ function marketProgress(now) {
   add('binance', 'PENDUSDT', 8);
   add('binance', 'SHORTUSDT', 8);
   add('bybit', 'CAPUSDT', 32);
-  add('bybit', 'PENDUSDT', 4, 'error');
+  add('bybit', 'PENDUSDT', 32, 'error'); // 历史查完后刷新失败，单列失败。
   add('lighter', 'CAP', 8);
   return { legs, venues: new Map([['binance', { speed: 24 * day / 120_000, cooldownUntil: 0, stalled: false }]]) };
 }
@@ -218,7 +218,8 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     assert.match(await progress.getByRole('row', { name: /^Lighter/ }).innerText(), /测速中/);
     assert.match(await progress.getByRole('row', { name: /Kraken/ }).innerText(), /不支持历史/);
     assert.match(await progress.locator('.funding-arb-backfill-summary').innerText(), /25%（2\/8）/);
-    assert.match(await progress.innerText(), /已查完但 30 天历史不可用 · Binance 1/);
+    assert.equal(await progress.locator('.funding-arb-backfill-short').innerText(),
+      '已查完但 30 天历史不可用（不含读取失败） · Binance 1');
     if (process.env.TP_FUNDING_ARB_SHOTS) {
       await progress.screenshot({ path: join(process.env.TP_FUNDING_ARB_SHOTS, 'backfill-1280.png') });
     }

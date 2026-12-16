@@ -110,7 +110,7 @@ export function BackfillPanel({ report, at, stale }: {
             <tbody>{rows.map(row => <VenueRow key={row.id} row={row} stale={stale} />)}</tbody>
           </table>)}
       </div>
-      {missing.length > 0 && <p className="funding-arb-backfill-short">已查完但 30 天历史不可用 · {missing.join('，')}</p>}
+      {missing.length > 0 && <p className="funding-arb-backfill-short">已查完但 30 天历史不可用（不含读取失败） · {missing.join('，')}</p>}
       <p>回补进度按已查时长计算，最多查 32 天或查至上市日。30 天覆盖率统计支持历史的交易所，含未入队合约。</p>
       <p>剩余时间按近 5 分钟的速度估算，不含未入队、失败重试和缺口修复。更新于 {fmtDateTime(at)}</p>
     </div>

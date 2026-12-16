@@ -239,7 +239,7 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
             const saved = store.load(e.identity, e.listedAt);
             if (saved) {
               Object.assign(e, saved);
-              e.hole = store.repair(saved.id);
+              e.hole = store.repair(saved.id, saved.state.from);
             }
             if (!saved || (!saved.state.to && !saved.state.head.failures)) seed(e);
             publish(e, month(e));

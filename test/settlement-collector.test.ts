@@ -155,6 +155,31 @@ test('长停机在首请求前、在途和失败时撤回完成标志，接回�
   assert.equal(f.store.records(f.saved(m)!.id, hole, hole).length, 1);
 });
 
+test('长停机后交易所已截短可查历史，旧档缺口保留且不阻塞近期缺口修复', async t => {
+  const oldHole = NOW - DAY, newHole = NOW + 39 * DAY;
+  let resumed = false, available = false;
+  const f = fixture(t, async (_m, range) => rows(range).filter(row => resumed
+    ? row.time >= NOW + 10 * DAY && (available || row.time !== newHole)
+    : row.time !== oldHole));
+  const m = market();
+  f.catalog(m.exchange, [m]);
+  await f.tick(0);
+  assert.ok(f.progress(m)?.gap);
+  resumed = true;
+  await f.tick(40 * DAY);
+  for (let i = 0; i < 12; i++) await f.tick(61_000);
+  assert.equal(f.progress(m)?.boundary, 'limit');
+  await f.restart();
+  const id = f.saved(m)!.id;
+  assert.equal(f.store.records(id, newHole, newHole).length, 0);
+  available = true;
+  await f.tick(HOUR);
+  assert.equal(f.store.records(id, newHole, newHole).length, 1);
+  assert.equal(f.store.records(id, oldHole, oldHole).length, 0);
+  assert.equal(f.progress(m)?.gap, true);
+  assert.ok(f.store.repair(id)!.from <= oldHole && f.store.repair(id)!.to >= oldHole);
+});
+
 test('有明确条款的合约在上市后首结算宽限期内等待，不把空历史计为读取失败', async t => {
   const m = { ...market(), listedAt: NOW, nextFundingAt: NOW + 4 * HOUR };
   let calls = 0;

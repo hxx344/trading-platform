@@ -77,7 +77,7 @@ export function openSettlementStore(file: string) {
     const bounds = db.prepare('SELECT time,rate FROM settlements WHERE contract=? AND time BETWEEN ? AND ? ORDER BY time LIMIT 2001');
     const before = db.prepare('SELECT time,rate FROM settlements WHERE contract=? AND time<? ORDER BY time DESC LIMIT 6');
     const after = db.prepare('SELECT time,rate FROM settlements WHERE contract=? AND time>? ORDER BY time LIMIT 6');
-    const nextHole = db.prepare('SELECT start,end,due FROM settlement_holes WHERE contract=? ORDER BY due,start LIMIT 1');
+    const nextHole = db.prepare('SELECT start,end,due FROM settlement_holes WHERE contract=? AND start>=? ORDER BY due,start LIMIT 1');
     const addHole = db.prepare(`INSERT INTO settlement_holes VALUES(?,?,?,?) ON CONFLICT(contract,start)
       DO UPDATE SET end=MAX(end,excluded.end)`);
     const removeHole = db.prepare('DELETE FROM settlement_holes WHERE contract=? AND start=?');
@@ -85,8 +85,9 @@ export function openSettlementStore(file: string) {
       if (!to) return [];
       return verifiedRecords(bounds.all(id, from, to) as unknown as SettledFundingRecord[], { from, to });
     }
-    function repair(id: number): Repair | null {
-      const hole = nextHole.get(id);
+    function repair(id: number, from = 0): Repair | null {
+      // 旧档尚未接回时先选有连续锚点的缺口。只有旧缺口时仍返回给面板，调度会等接回再修。
+      const hole = nextHole.get(id, from) ?? (from ? nextHole.get(id, 0) : undefined);
       return hole ? { from: Number(hole.start), to: Number(hole.end), due: Number(hole.due) } : null;
     }
     return {
@@ -150,7 +151,7 @@ export function openSettlementStore(file: string) {
           const next = { ...state, count: state.count + added };
           if (next.cooldown > now) cooldown.run(contract.host, next.cooldown);
           save.run(JSON.stringify(next), id);
-          const hole = repair(id);
+          const hole = repair(id, next.from);
           db.exec('COMMIT');
           return { id, state: next, hole };
         } catch (error) { db.exec('ROLLBACK'); throw error; }

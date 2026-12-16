@@ -20,6 +20,7 @@ import { createRemoteMonitor } from '../src/service/remote-monitor.ts';
 import { closeMonitor, openMonitor, settleMonitor, stopMonitor } from '../src/service/monitor.ts';
 import { parseServiceConfig } from '../src/service/config.ts';
 import { createPerpetualMonitor, type PerpetualOptions } from '../src/monitor/perpetual.ts';
+import { openSettlementStore } from '../src/monitor/settlement-store.ts';
 import { perpetualSource } from '../src/service/fundingbook.ts';
 import { perpetualPriceIdentity, type PerpetualMarket, type PerpetualUpdate } from '../src/vendor/perpetual-stream.mjs';
 import { fakePerpetualVenues } from './perpetual-fake.ts';
@@ -626,6 +627,33 @@ test('独立行情进程在应答前重新核对上市日，原请求失效后�
   for (const row of await reads) { assert.equal(row.status, 'rejected'); assert.match(String(row.reason), /身份已变化/); }
   assert.deepEqual(await remote.price(venue.markets[0]!, range), [{ time: range.to, close: 1 }]);
   assert.deepEqual(await remote.funding(venue.markets[0]!, range), [{ time: range.from, rate: 0.0001 }]);
+});
+
+test('资金费归档 IPC 断开后撤回全市场统计，Bitget 产品目录收齐后恢复', async t => {
+  const now = Date.now, venue = controlledBooks(now), dir = makeTempDir('tp-funding-catalog-'), path = socketPath(dir);
+  const first = { ...venue.markets[0]!, exchange: 'bitget', id: 'bitget:BZUSDT' };
+  venue.markets[0] = first;
+  const exchanges = [{ id: 'bitget', name: 'Bitget', kind: 'cex' as const }];
+  const source = { now, log: quiet, perpetual: { ...venue.options, exchanges, discoveryIntervalMs: 50 },
+    fetchImpl: async () => Response.json({ code: '00000', data: [] }) };
+  let daemon = await listen(path, source);
+  const client = createMarketClient(path), remote = createRemoteMonitor(client, now).perpetual;
+  const settlements = openSettlementStore(':memory:');
+  const collector = createPerpetualMonitor({ ...venue.options, exchanges, now, remote, settlements, log: quiet });
+  t.after(async () => {
+    collector.stop(); await collector.settled(); settlements.close(); client.close(); daemon.close(); removeTempDir(dir);
+  });
+  const progress = () => collector.fundingProgress()!;
+  collector.start();
+  await until(() => progress().archive?.size === 1);
+  assert.equal(progress().catalogs?.get('bitget'), false);
+  venue.markets.push({ ...first, symbol: 'BZUSDC', id: 'bitget:BZUSDC', quoteCurrency: 'USDC' });
+  await until(() => progress().archive?.size === 2 && progress().catalogs?.get('bitget') === true);
+  daemon.close();
+  await until(() => !client.epoch() && progress().archive?.size === 0);
+  assert.equal(progress().catalogs?.get('bitget'), false);
+  daemon = await listen(path, source);
+  await until(() => progress().archive?.size === 2 && progress().catalogs?.get('bitget') === true);
 });
 
 for (const exchange of ['binance', 'bitget'] as const) test(`资金费 IPC ${exchange} 在请求前和返回时均隔离未知上市日`, async t => {

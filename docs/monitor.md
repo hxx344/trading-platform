@@ -991,14 +991,16 @@ Anthropic 详情的成交标记不做（A-5 范围外，登记在 asset.md）；
 
 **2026-12-17 更新**　跨所资金费套利启用时，永续采集器改用 [全目录归档](funding-arb.md#42-全市场归档与回补进度r32026-12-17)，下文 500 份热缓存与 32 天裁剪仅描述原路径。执行器在数据目录单独打开 `funding-settlements.sqlite`，不随 `perpetual-cache.sqlite` 清理。行情进程只按已核对的目录代读公开接口。停采时中止在途任务，服务关闭时释放数据库。备份时保留此文件及未检查点的 WAL。回滚至 v0.294.0 可保留新库。
 
-执行端 `settlement-collector.ts` 从完整目录恢复任务，`settlement-store.ts` 在同一事务内保存合约代次、实际结算毫秒与小数费率、覆盖断点、Bitget 页游标、缺口和退避。归档不设保留天数。每轮按 4 天时间窗或 Bitget 一个编号页读取；编号页按时间去重，漂移后从头定位。未披露上市日的时间窗口经重复空读及相邻窗口探测后记为接口受限，编号页需再次复核，次日再探。不会将接口边界前的历史用零填充。结算时刻后保留 1 分钟发布宽限。长停机后先恢复近期再接回旧档。边界处缺口由相邻真实结算的节奏识别并单独回补。独立库打不开时回落原缓存服务并在面板报错，写入失败不前移断点。
+执行端 `settlement-collector.ts` 从完整目录恢复任务，`settlement-store.ts` 在同一事务内保存合约代次、实际结算毫秒与小数费率、覆盖断点、Bitget 页游标、缺口和退避。归档不设保留天数。每轮按 4 天时间窗、Kraken 最多 32 天或 Bitget 一个编号页读取；编号页按时间去重，漂移后从头定位。未披露上市日的时间窗口经重复空读及相邻窗口探测后记为接口受限，编号页需再次复核，次日再探。不会将接口边界前的历史用零填充。结算时刻后保留 1 分钟发布宽限。长停机后先恢复近期再接回旧档。边界处缺口由相邻真实结算的节奏识别并单独回补。独立库打不开时回落原缓存服务并在面板报错，写入失败不前移断点。
+
+归档诊断沿用原断点和结算表，另表 settlement_gap_info 记录预期缺口和分段复查进度。明细由执行器分页读取，手动重试只提交当前合约失败任务的优先级提示。Kraken 线性美元 PF 合约的计提开始时间平移一小时后按相对费率归档，详见[来源及限制](funding-arb.md#42-全市场归档与回补进度r32026-12-17)。可保留原库回滚 v0.297.0。
 
 扫描器按合约的资金费周期和下次结算时间调度。报价缺少周期时可用近期连续三段一致的实际间隔判断，仍无法判断时每 5 分钟检查。已经到期的结算缺失时重试对应时段，每小时轮流复查已分页历史中的缺口。最近 32 天分段进度和限流退避可跨重启恢复。详情、稳定度和汇总筛选均按应结算时刻判断过期，两腿共同统计截止仍取各自实际查询终点的较早值。
 
 **对照**：工作台 `server/perpetual-{funding-history,funding-reader,scanner-data,store}.mjs`、`lib/exchange-funding-cex.ts`、`lib/perpetual-{scanner-data,scanner-data-feed,funding-history-feed}.ts`、`hooks/use-perpetual-{funding-history,scanner-data}.ts`、`app/perpetual-scanner-filters.tsx`、`app/perpetual-panel.tsx`（范围筛选、历史列、展开详情的 `FundingHistory`、全量排序）与 `perpetual-scanner.css`（提交 `c84ba27`）。
 
 **范围**：
-- 服务：采集器内建资金费历史服务（工作台 `createPerpetualFundingHistoryService` 与读取器原样复制），与 M-5b1 的指标服务同样随开关启停、跨开关复用：页面读过的合约（缓存至多 500 个）每秒调度一次，每家交易所同时只有一个请求（两次之间至少 350 ms）、全部交易所合计同时至多 3 个，先读最近 4 天再每次向前回补 4 天、回补到 32 天，之后按结算周期增量刷新；429/418 按 `Retry-After` 退避该交易所。Kraken 与未核实的计价币返回“不支持”。汇总接口（`createPerpetualScannerDataService`）一次校验至多 30 个组合，登记到两个服务并返回指标与 24h / 3天 / 7天 / 30天净累计。
+- 服务：采集器内建资金费历史服务（工作台 `createPerpetualFundingHistoryService` 与读取器原样复制），与 M-5b1 的指标服务同样随开关启停、跨开关复用：页面读过的合约（缓存至多 500 个）每秒调度一次，每家交易所同时只有一个请求（两次之间至少 350 ms）、全部交易所合计同时至多 3 个，先读最近 4 天再每次向前回补 4 天、回补到 32 天，之后按结算周期增量刷新；429/418 按 `Retry-After` 退避该交易所。未核实的合约返回“不支持”。汇总接口（`createPerpetualScannerDataService`）一次校验至多 30 个组合，登记到两个服务并返回指标与 24h / 3天 / 7天 / 30天净累计。
 - 读取器依赖：工作台 `lib/exchange-funding-cex.ts` 原样复制为 `src/vendor/perpetual-funding-cex.ts`（本仓库 M-2d 的 `exchange-funding-history.mjs` 去掉了 Aster、Bitget USDC、合约白名单与进度回调，这里都要用）；Lighter 解析复用 `exchange-funding-history.mjs` 的 `parseLighterFundingHistory`（与工作台同函数逐字一致）。
 - 缓存：`perpetual-cache.sqlite` 加 `funding_history_cache` 表（同 M-5b1 的写法）。
 - 接口：`POST /api/monitor/perpetual/funding-history`、`POST /api/monitor/perpetual/scanner-data`（带页面请求标记）；未运行 503，组合无效 400，其它 500；缓存打不开时回复带 `storageError`。

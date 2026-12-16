@@ -2,14 +2,22 @@
 import { DatabaseSync } from 'node:sqlite';
 import type { FundingHistoryRange, SettledFundingRecord } from '../vendor/exchange-funding-history.mjs';
 import { FUNDING_HISTORY_START, type BitgetCursor } from '../vendor/perpetual-funding-pages.ts';
-import { settlementGaps } from '../vendor/perpetual-funding-history.ts';
+import { settlementGaps, type SettlementGap } from '../vendor/perpetual-funding-history.ts';
 import type { SettlementSchedule } from '../vendor/funding-schedule.ts';
 
 export const SETTLEMENT_FILE = 'funding-settlements.sqlite';
 export const EARLIEST = FUNDING_HISTORY_START;
 export const DAY = 86_400_000;
 export const CHUNK = 4 * DAY;
-export interface Retry { at: number; failures: number }
+export interface Retry {
+  at: number;
+  failures: number;
+  /** 兼容旧断点。仅存枚举和数值，不保存原始异常。 */
+  reason?: string;
+  status?: number;
+  empty?: number;
+  target?: number;
+}
 export interface SettlementCheckpoint {
   from: number;
   to: number;
@@ -27,7 +35,7 @@ export interface SettlementCheckpoint {
   repair: Retry;
   cooldown: number;
 }
-export interface Repair extends FundingHistoryRange { due: number }
+export interface Repair extends FundingHistoryRange { due: number; resume?: number }
 export function blankCheckpoint(): SettlementCheckpoint {
   return {
     from: 0, to: 0, fetched: 0, count: 0, boundary: null, probeAt: 0, empty: 0, page: null,
@@ -64,6 +72,13 @@ export function openSettlementStore(file: string) {
         PRIMARY KEY(contract,start)
       ) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS settlement_due ON settlement_holes(contract,due,start);
+      CREATE TABLE IF NOT EXISTS settlement_gap_info (
+        contract INTEGER NOT NULL, start INTEGER NOT NULL, first INTEGER, last INTEGER, step INTEGER,
+        checks INTEGER NOT NULL, resume INTEGER, PRIMARY KEY(contract,start)
+      ) WITHOUT ROWID;
+      CREATE TRIGGER IF NOT EXISTS settlement_gap_removed AFTER DELETE ON settlement_holes BEGIN
+        DELETE FROM settlement_gap_info WHERE contract=old.contract AND start=old.start;
+      END;
       CREATE TABLE IF NOT EXISTS settlement_hosts (host TEXT PRIMARY KEY, retry INTEGER NOT NULL);`);
     const get = db.prepare('SELECT id,checkpoint FROM settlement_contracts WHERE identity=? AND listed=?');
     const listed = db.prepare('SELECT 1 FROM settlement_contracts WHERE identity=? AND listed>0 LIMIT 1');
@@ -77,10 +92,20 @@ export function openSettlementStore(file: string) {
     const bounds = db.prepare('SELECT time,rate FROM settlements WHERE contract=? AND time BETWEEN ? AND ? ORDER BY time LIMIT 2001');
     const before = db.prepare('SELECT time,rate FROM settlements WHERE contract=? AND time<? ORDER BY time DESC LIMIT 6');
     const after = db.prepare('SELECT time,rate FROM settlements WHERE contract=? AND time>? ORDER BY time LIMIT 6');
-    const nextHole = db.prepare('SELECT start,end,due FROM settlement_holes WHERE contract=? AND start>=? ORDER BY due,start LIMIT 1');
+    const holeQuery = `SELECT start,end,due,first,last,step,checks,resume FROM settlement_holes
+      LEFT JOIN settlement_gap_info USING(contract,start) WHERE contract=?`;
+    const nextHole = db.prepare(holeQuery + ' AND start>=? ORDER BY due,start LIMIT 1');
+    const listHoles = db.prepare(holeQuery + ' ORDER BY start DESC LIMIT ? OFFSET ?');
+    const countHoles = db.prepare('SELECT COUNT(*) n FROM settlement_holes WHERE contract=?');
+    const updateInfo = db.prepare(`INSERT INTO settlement_gap_info(contract,start,first,last,step,checks,resume)
+      VALUES(?,?,?,?,?,?,?) ON CONFLICT(contract,start) DO UPDATE SET
+      first=excluded.first,last=excluded.last,step=excluded.step,checks=excluded.checks,resume=excluded.resume`);
+    const delayHole = db.prepare('UPDATE settlement_holes SET due=? WHERE contract=? AND start=?');
+    const holeAt = db.prepare(holeQuery + ' AND start=?');
     const addHole = db.prepare(`INSERT INTO settlement_holes VALUES(?,?,?,?) ON CONFLICT(contract,start)
       DO UPDATE SET end=MAX(end,excluded.end)`);
     const removeHole = db.prepare('DELETE FROM settlement_holes WHERE contract=? AND start=?');
+    const overlaps = db.prepare('SELECT start,end FROM settlement_holes WHERE contract=? AND start<=? AND end>=?');
     function records(id: number, from: number, to: number) {
       if (!to) return [];
       return verifiedRecords(bounds.all(id, from, to) as unknown as SettledFundingRecord[], { from, to });
@@ -88,12 +113,26 @@ export function openSettlementStore(file: string) {
     function repair(id: number, from = 0): Repair | null {
       // 旧档尚未接回时先选有连续锚点的缺口。只有旧缺口时仍返回给面板，调度会等接回再修。
       const hole = nextHole.get(id, from) ?? (from ? nextHole.get(id, 0) : undefined);
-      return hole ? { from: Number(hole.start), to: Number(hole.end), due: Number(hole.due) } : null;
+      return hole ? { from: Number(hole.start), to: Number(hole.end), due: Number(hole.due),
+        ...(hole.resume ? { resume: Number(hole.resume) } : {}) } : null;
+    }
+    function gapBounds(id: number, row: Record<string, unknown>): SettlementGap | null {
+      const start = Number(row.start), end = Number(row.end);
+      if (row.step) return { from: Number(row.first), to: Number(row.last), interval: Number(row.step) };
+      // 旧库只有查询窗口。只用缺口两侧的实际节奏重建，不拿今日的周期外推。
+      const anchors = [...before.all(id, start).reverse(), ...after.all(id, start - 1)] as SettledFundingRecord[];
+      return settlementGaps(anchors).find(gap => Math.floor(gap.from / 60_000) * 60_000 === start
+        && gap.to <= end && gap.to + gap.interval > end) ?? null;
     }
     return {
       close: () => db.close(),
       cooldowns: () => new Map(db.prepare('SELECT host,retry FROM settlement_hosts').all().map(r => [String(r.host), Number(r.retry)])),
       records, repair,
+      gapCount: (id: number) => Number(countHoles.get(id)!.n),
+      gaps: (id: number, limit: number, offset: number) => listHoles.all(id, limit, offset).map(row => ({
+        start: Number(row.start), end: Number(row.end), due: Number(row.due), gap: gapBounds(id, row),
+        checks: row.checks == null ? null : Number(row.checks), resume: Number(row.resume) || null,
+      })),
       defer: (host: string, retryAt: number) => { cooldown.run(host, retryAt); },
       // 目录已能辨认代次时就登记，不等该合约轮到首次请求。
       observeListings(listings: ReadonlyMap<string, number>) {
@@ -133,11 +172,24 @@ export function openSettlementStore(file: string) {
             if (insert.run(id, row.time, row.rate).changes) added++;
             else if (one.get(id, row.time)?.rate !== row.rate) throw new SettlementConflict();
           }
-          if (checked) {
-            if (fixing) removeHole.run(id, fixing.from);
+          if (checked && fixing && !added) {
+            // 无新行只证明本次查询未修复。长缺口逐段走完才记为一次复查。
+            const row = holeAt.get(id, fixing.from)!;
+            const gap = gapBounds(id, row);
+            const resume = checked.to < fixing.to ? checked.to + 1 : null;
+            updateInfo.run(id, fixing.from, gap?.from ?? null, gap?.to ?? null, gap?.interval ?? null,
+              Number(row.checks ?? 0) + (resume ? 0 : 1), resume);
+            delayHole.run(now + (resume ? 0 : DAY), id, fixing.from);
+          } else if (checked) {
             // 两侧保留足够的真实锚点以核对翻页接缝。按实际历史节奏找缺口，
             // 只有最近一页允许使用今日的结算条款。长缺口单次最多修复四天。
             const { from, to } = checked;
+            // 部分修复或普通翻页也可能补到原缺口。以真实锚点重新切分剩余的区间。
+            if (added) for (const hole of overlaps.all(id, to, from)) {
+              if (Number(hole.start) >= state.from && rows.some(r => r.time >= Number(hole.start) && r.time <= Number(hole.end))) {
+                removeHole.run(id, hole.start);
+              }
+            }
             const slice = [
               ...before.all(id, from).reverse(), ...records(id, from, to), ...after.all(id, to),
             ] as SettledFundingRecord[];
@@ -145,13 +197,23 @@ export function openSettlementStore(file: string) {
               const left = Math.max(contract.listedAt ?? EARLIEST, Math.floor(gap.from / 60_000) * 60_000);
               const right = Math.min(state.to, Math.floor(gap.to / 60_000) * 60_000 + gap.interval - 1);
               // 翻页接缝的缺笔可能落在本页右界和下一条锚点之间。
-              if (right >= left) addHole.run(id, left, right, now + (fixing ? DAY : 3_600_000));
+              if (right < left) continue;
+              const old = holeAt.get(id, left);
+              addHole.run(id, left, right, now + (fixing ? DAY : 3_600_000));
+              if (!old || Number(old.end) < right || (!old.step && Number(old.end) === right)) {
+                updateInfo.run(id, left, gap.from, gap.to, gap.interval, 0, null);
+              }
             }
           }
           const next = { ...state, count: state.count + added };
+          const hole = repair(id, next.from);
+          // 普通翻页可能已经填平原目标，不能把失败次数和翻页位置转给另一个缺口。
+          if (next.repair.target && next.repair.target !== hole?.from) {
+            next.repair = { failures: 0, at: 0 };
+            next.repairPage = null;
+          }
           if (next.cooldown > now) cooldown.run(contract.host, next.cooldown);
           save.run(JSON.stringify(next), id);
-          const hole = repair(id, next.from);
           db.exec('COMMIT');
           return { id, state: next, hole };
         } catch (error) { db.exec('ROLLBACK'); throw error; }

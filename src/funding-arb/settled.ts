@@ -239,8 +239,7 @@ function legView(leg: FundingArbVenueLeg, data: PerpetualFundingLeg | undefined,
   let reason = data?.error ?? '';
   if (!supported(leg) || leg.historyIdentity === null) {
     status = 'unsupported';
-    reason = leg.venue === 'variational' ? 'Variational 暂未接入已结算历史'
-      : leg.venue === 'kraken' ? 'Kraken 公开历史含当前计提周期，暂不作已结算累计' : '合约身份尚未核实';
+    reason = leg.venue === 'variational' ? 'Variational 暂未接入已结算历史' : '合约身份尚未核实';
   } else if (!running) {
     status = 'error';
     reason = '合约行情监控未运行';

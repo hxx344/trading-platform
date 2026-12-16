@@ -220,6 +220,8 @@ const running = await runExecutor({
   startedMessage: `跨所资金费套利离线预览已启动（127.0.0.1:${port}）`,
   ...demoHttp(executor, {
     modules: [fundingArbHttp({
+      fundingIssues: feed.fundingIssues,
+      retryFunding: feed.retryFunding,
       state: (q, opts) => feed.stateView(q, opts),
       detail: (key, opts) => feed.detailView(key, opts),
       refresh: signal => feed.refreshNow(signal),

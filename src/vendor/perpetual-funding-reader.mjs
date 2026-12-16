@@ -5,6 +5,10 @@ import { BITGET_WINDOW_MS, FUNDING_HISTORY_START } from './perpetual-funding-pag
 import { parseLighterFundingPage } from './exchange-funding-history.mjs';
 import { anySignal } from '../any-signal.mjs';
 import { createHistoryRequestSpacing } from './perpetual-request-spacing.ts';
+import { canonicalBase } from './asset-identity.mjs';
+import { perpetualPriceIdentity } from './perpetual-price-history.ts';
+import { PERPETUAL_FUNDING_LOOKBACK_MS } from './perpetual-funding-history.ts';
+import { readJsonResponse } from './response.mjs';
 
 const HOUR = 3_600_000;
 const MAX_RANGE_MS = 4 * 24 * HOUR;
@@ -47,11 +51,12 @@ const result = (records, range) => [...records].filter(([time]) => time >= range
 function validateMarket(market) {
   if (!market || typeof market.exchange !== 'string' || typeof market.symbol !== 'string' || !market.symbol.trim() || market.symbol.length > 160 || /[\s/?#&]/.test(market.symbol)) throw Error('历史资金费合约元数据无效');
   if (market.exchange === 'kraken') {
-    // The public history includes the rate currently accruing, not only settled
-    // periods. Its timestamp semantics are not specified by the endpoint.
-    // Never sum fundingRate (USD/contract/hour), or label the current relative
-    // rate as settled. https://docs.kraken.com/api-reference/historical-funding-rates/historical-funding-rates
-    throw unsupported('Kraken 历史接口包含当前计提周期，公开时间戳尚不能可靠对应已结算区间，暂不累计。');
+    if (!/^PF_[A-Z0-9]+USD$/.test(market.symbol) || market.quoteCurrency !== 'USD' || market.settlementCurrency !== 'USD'
+      || market.contractKind !== 'linear' || market.multiplier !== 1 || market.identityVerified !== true || market.collateralCurrency !== 'MULTI'
+      || canonicalBase('kraken', market.symbol.slice(3, -3)) !== market.base || market.fundingIntervalHours !== 1) {
+      throw unsupported('Kraken 历史仅支持目录已核实、每小时结算的 PF 线性美元永续合约。');
+    }
+    return;
   }
   if (CEX_EXCHANGES.has(market.exchange)) {
     const currencies = ['aster', 'binance'].includes(market.exchange) ? ['USDT', 'USDC', 'USD1'] : ['USDT', 'USDC'];
@@ -89,17 +94,73 @@ function retryAfter(response, now) {
   return Number.isFinite(duration) && duration >= 0 ? duration : undefined;
 }
 
+// https://docs.kraken.com/api-reference/historical-funding-rates/historical-funding-rates.md
+// https://support.kraken.com/articles/4844359082772-linear-multi-collateral-derivatives-contract-specifications
+// timestamp 是计提开始。仅在完整一小时结束后记 relativeFundingRate（小数，正数多付空）。
+// 接口仅按原生 symbol 返回一整包，无日期和分页参数。按身份暂存已结算小时，
+// 只复用逐笔齐全的窗口，空窗、缺口和下一期都要重新向交易所核验。
+function createKrakenHistory() {
+  const cache = new Map();
+  const utc = value => {
+    if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(value)) throw Error('Kraken 资金费时间戳无效');
+    const time = milliseconds(Date.parse(value));
+    if (new Date(time).toISOString().slice(0, 19) !== value.slice(0, 19)) throw Error('Kraken 资金费时间戳无效');
+    return time;
+  };
+  return async (market, range, now, request) => {
+    const key = JSON.stringify([perpetualPriceIdentity(market), market.listedAt ?? null]);
+    const cached = cache.get(key);
+    if (cached && now >= cached.at && now - cached.at < HOUR) {
+      const rows = [];
+      // 上市后的首个完整计提小时，最早也要到上市时间加一小时才会入账。
+      let time = Math.ceil(Math.max(range.from, (market.listedAt ?? 0) + HOUR) / HOUR) * HOUR;
+      for (; time <= range.to; time += HOUR) {
+        const rate = cached.values[(time - cached.first) / HOUR];
+        if (!Number.isFinite(rate)) break;
+        rows.push({ time, rate });
+      }
+      if (rows.length && time > range.to) return rows;
+    }
+    cache.delete(key);
+    const input = object(await request(`https://futures.kraken.com/derivatives/api/v3/historical-funding-rates?symbol=${market.symbol}`));
+    if (input.error === 'apiLimitExceeded') throw Object.assign(Error('Kraken 历史资金费请求受限'), { status: 429 });
+    if (input.result !== 'success' || (input.symbol !== undefined && input.symbol !== market.symbol)) throw Error('Kraken 历史资金费响应无效');
+    const server = utc(input.serverTime);
+    const settled = new Map();
+    let last = 0;
+    for (const value of list(input.rates)) {
+      const row = object(value), start = utc(row.timestamp), rate = numeric(row.relativeFundingRate);
+      if (start % HOUR || !/:00:00(?:\.0+)?Z$/.test(row.timestamp) || start < last || start > server || Math.abs(rate) > 0.005
+        || (row.symbol !== undefined && row.symbol !== market.symbol)) throw Error('Kraken 资金费合约、周期或费率无效');
+      last = start;
+      const end = start + HOUR;
+      if (start >= (market.listedAt ?? 0) && end <= Math.min(now, server)) add(settled, end, rate);
+    }
+    const first = settled.keys().next().value;
+    // 仅缓存跨度不超过两年的包，至多 256 份。缺失槽保留 NaN，绝不按 0 计。
+    if (first && last - first <= 2 * 366 * 24 * HOUR) {
+      const values = new Float64Array((last - first) / HOUR + 2).fill(NaN);
+      for (const [time, rate] of settled) values[(time - first) / HOUR] = rate;
+      cache.set(key, { first, values, at: now });
+      if (cache.size > 256) cache.delete(cache.keys().next().value);
+    }
+    return result(settled, range);
+  };
+}
+
 /** Public histories for exact directory-verified contracts. Returned rates are
  * decimal amounts at their actual settlement timestamps, in inclusive bounds.
  * The owning service controls market authorization, host budgets and caching. */
 export function createPerpetualFundingReader({ fetchImpl = fetch, clock = Date.now, requestSpacingMs = 0 } = {}) {
   const waitForHost = createHistoryRequestSpacing(requestSpacingMs);
+  const kraken = createKrakenHistory();
   async function read(market, range, { signal, onProgress, page } = {}) {
     validateMarket(market);
     const now = milliseconds(clock());
     const from = milliseconds(range?.from), to = milliseconds(range?.to);
     // A single numbered page costs one request regardless of the archive's lower bound.
-    const maxRange = market.exchange === 'bitget' ? BITGET_WINDOW_MS : MAX_RANGE_MS;
+    const maxRange = market.exchange === 'bitget' ? BITGET_WINDOW_MS
+      : market.exchange === 'kraken' ? PERPETUAL_FUNDING_LOOKBACK_MS : MAX_RANGE_MS;
     if (from > to || to > now || (!page && to - from > maxRange)) throw Error('历史资金费查询区间无效');
     range = { from, to };
     signal?.throwIfAborted();
@@ -115,7 +176,9 @@ export function createPerpetualFundingReader({ fetchImpl = fetch, clock = Date.n
         if (duration !== undefined) error.retryAfterMs = duration;
         throw error;
       }
-      const data = await response.json();
+      const data = market.exchange === 'kraken'
+        ? await readJsonResponse(response, { maxBytes: 8 * 1024 * 1024, signal: requestSignal })
+        : await response.json();
       requestSignal.throwIfAborted();
       return data;
     }
@@ -123,6 +186,7 @@ export function createPerpetualFundingReader({ fetchImpl = fetch, clock = Date.n
       if (market.exchange !== 'bitget') throw Error('Bitget 资金费分页合约无效');
       return readBitgetFundingPage(request, market.symbol, market.quoteCurrency === 'USDC' ? 'USDC-FUTURES' : 'USDT-FUTURES', range, now, page.cursor);
     }
+    if (market.exchange === 'kraken') return kraken(market, range, now, request);
     if (CEX_EXCHANGES.has(market.exchange)) {
       // The optional exact allowlist is created only from the server's verified
       // market. Existing oil readers retain their fixed BZ/CL allowlist.

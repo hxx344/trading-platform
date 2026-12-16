@@ -368,7 +368,7 @@ test('L214 存储引擎：单调续录、异步键集分页恢复、自选 CRUD/
   degraded.close();
 });
 
-test('HTTP 安全红线与按需已结算核验：401/403 只读令牌/CSRF/exactKeys/冷却/10 所与 Variational+Kraken unsupported', async t => {
+test('HTTP 安全红线与按需已结算核验：401/403 只读令牌/CSRF/exactKeys/冷却/含 Kraken 的单腿校验', async t => {
   const dir = makeTempDir();
   const harness = createHarness();
   let clock = Date.UTC(2026, 11, 15, 10, 0, 0);
@@ -376,6 +376,14 @@ test('HTTP 安全红线与按需已结算核验：401/403 只读令牌/CSRF/exac
 
   const perpReader: FundingArbPerpetualReader = {
     running: () => true,
+    fundingIssues: q => {
+      if (q.venue === 'bybit') throw Error('/private/secret.sqlite');
+      return { at: clock, total: 0, pages: 1, page: q.page, items: [] };
+    },
+    retryFunding: input => {
+      if (input.symbol !== 'CAPUSDT') throw Error('/private/secret.sqlite');
+      return { queued: true, nextAt: clock + 60_000 };
+    },
     liveQuotes: () => [
       makeQuote({ exchange: 'binance', symbol: 'CAPUSDT', base: 'CAP', fundingRate: 0.00075, fundingAt: clock - 1_000, bidAskAt: clock - 1_000, markAt: clock - 1_000 }),
       makeQuote({ exchange: 'bybit', symbol: 'CAPUSDT', base: 'CAP', fundingRate: 0.00012, fundingAt: clock - 1_000, bidAskAt: clock - 1_000, markAt: clock - 1_000 }),
@@ -383,7 +391,7 @@ test('HTTP 安全红线与按需已结算核验：401/403 只读令牌/CSRF/exac
     ],
     async legFunding(exchange, _symbol, range) {
       legFundingCalls++;
-      const step = 8 * 3_600_000;
+      const step = (exchange === 'kraken' ? 1 : 8) * 3_600_000;
       const rate = exchange === 'binance' ? 0.0007 : 0.0001;
       const rows: { time: number; rate: number }[] = [];
       for (let ts = Math.ceil(range.from / step) * step; ts <= range.to; ts += step) {
@@ -416,6 +424,8 @@ test('HTTP 安全红线与按需已结算核验：401/403 只读令牌/CSRF/exac
     accessToken: 'funding-arb-session-tok',
     readTokens,
     moduleHttp: registerModuleHttp([fundingArbHttp({
+      fundingIssues: feed.fundingIssues,
+      retryFunding: feed.retryFunding,
       state: (q, opts) => feed.stateView(q, opts),
       detail: (k, opts) => feed.detailView(k, opts),
       refresh: s => feed.refreshNow(s),
@@ -451,6 +461,34 @@ test('HTTP 安全红线与按需已结算核验：401/403 只读令牌/CSRF/exac
   // 登录网页会话
   const login = await fetch(`${base}/login?token=funding-arb-session-tok`, { redirect: 'manual' });
   const cookie = login.headers.get('set-cookie')!.split(';')[0]!;
+
+  const archive = base + '/api/funding-arb/backfill';
+  const retry = { venue: 'binance', symbol: 'CAPUSDT', token: 'failure-id', requestId: 'request-id' };
+  const postRetry = (body: unknown, headers: Record<string, string> = { cookie, 'x-pa-executor': '1' }) =>
+    fetch(archive + '/retry', { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  assert.equal((await fetch(archive + '?filter=failed')).status, 401);
+  assert.equal((await postRetry(retry, { 'x-pa-executor': '1' })).status, 401);
+  for (const tok of [pubTok, fullTok]) {
+    const headers = { authorization: `Bearer ${tok}`, 'x-pa-executor': '1' };
+    assert.equal((await fetch(archive + '?filter=failed', { headers })).status, 403);
+    assert.equal((await postRetry(retry, headers)).status, 403);
+  }
+  assert.equal((await postRetry(retry, { cookie })).status, 403);
+  assert.equal((await postRetry({ ...retry, at: 0 })).status, 400);
+  assert.equal((await postRetry({ ...retry, venue: 'all' })).status, 400);
+  assert.equal((await postRetry({ ...retry, symbol: 'X/Y' })).status, 400);
+  for (const q of ['filter=other', 'filter=failed&page=0', 'filter=gaps&gapPage=1', 'filter=new&filter=short',
+    'filter=short&page=10001', 'filter=failed&venue=bad', 'filter=gaps&venue=all&symbol=ABC&gapPage=1']) {
+    assert.equal((await fetch(archive + '?' + q, { headers: { cookie } })).status, 400, q);
+  }
+  const list = await fetch(archive + '?venue=binance&filter=gaps&page=1&symbol=CAPUSDT&gapPage=2', { headers: { cookie } });
+  assert.equal(list.status, 200);
+  assert.deepEqual(await (await postRetry(retry)).json(), { queued: true, nextAt: clock + 60_000 });
+  for (const response of [await postRetry({ ...retry, symbol: 'ERR' }),
+    await fetch(archive + '?filter=failed&venue=bybit', { headers: { cookie } })]) {
+    assert.equal(response.status, 503);
+    assert.doesNotMatch(await response.text(), /private|secret/i);
+  }
 
   // 3) 写路由缺 x-pa-executor 返回 403
   const noCsrf = await fetch(`${base}/api/funding-arb/watchlist/save`, {
@@ -505,7 +543,7 @@ test('HTTP 安全红线与按需已结算核验：401/403 只读令牌/CSRF/exac
   assert.equal(r2.refreshed, false);
   assert.ok(r2.cooldownRemainingMs > 0);
 
-  // 7) 按需已结算历史核验：Bybit+Binance（支持，带 5 分钟缓存） vs Variational+Kraken（明确 unsupported）
+  // 7) 按需已结算历史核验，带 5 分钟缓存。
   const d1 = await (await fetch(`${base}/api/funding-arb/detail?assetKey=crypto:CAP&longVenue=bybit&shortVenue=binance&hours=72`, {
     headers: { cookie },
   })).json() as { settled: { status: string; long: { status: string }; short: { status: string }; net24hPct: number | null } };
@@ -518,13 +556,14 @@ test('HTTP 安全红线与按需已结算核验：401/403 只读令牌/CSRF/exac
   await fetch(`${base}/api/funding-arb/detail?assetKey=crypto:CAP&longVenue=bybit&shortVenue=binance&hours=72`, { headers: { cookie } });
   assert.equal(legFundingCalls, callsAfterFirst);
 
-  // Variational + Kraken 均显式标 unsupported
-  const dUnsupported = await (await fetch(`${base}/api/funding-arb/detail?assetKey=crypto:CAP&longVenue=variational&shortVenue=kraken&hours=72`, {
+  // 另一腿不支持时仍保留 Kraken 实际按小时结算的累计。
+  const mixed = await (await fetch(`${base}/api/funding-arb/detail?assetKey=crypto:CAP&longVenue=variational&shortVenue=kraken&hours=72`, {
     headers: { cookie },
-  })).json() as { settled: { status: string; long: { status: string }; short: { status: string } } };
-  assert.equal(dUnsupported.settled.status, 'unsupported');
-  assert.equal(dUnsupported.settled.long.status, 'unsupported');
-  assert.equal(dUnsupported.settled.short.status, 'unsupported');
+  })).json() as { settled: { status: string; long: { status: string }; short: { status: string; sum24hPct: number } } };
+  assert.equal(mixed.settled.status, 'partial');
+  assert.equal(mixed.settled.long.status, 'unsupported');
+  assert.equal(mixed.settled.short.status, 'ready');
+  assert.equal(mixed.settled.short.sum24hPct, 0.24);
 });
 
 test('已结算核验边界：空记录缓存命中保持 partial，且覆盖不足 7 天时不摊薄 3d/7d 年化', async t => {
@@ -1042,7 +1081,8 @@ test('只有一侧可查且单腿接口拒绝时，明确表示失败或不支�
       now: () => START, enableExternalFallback: false,
       perpetual: () => ({
         running: () => true,
-        liveQuotes: () => ['bybit', 'kraken'].map(exchange => makeQuote({ exchange, fundingAt: START - 1000 })),
+        liveQuotes: () => ['bybit', 'kraken'].map(exchange => makeQuote({ exchange, fundingAt: START - 1000,
+          historyIdentity: exchange === 'kraken' ? null : undefined })),
         async legFunding() { throw Object.assign(Error('sensitive internal details'), { code }); },
       }),
     });
@@ -1182,7 +1222,7 @@ test('settledStatus 精确区分回补中、历史不足、暂不支持、读取
         makeQuote({ exchange: 'binance', base: 'SHORT', symbol: 'SHORTUSDT', fundingRate: 0.0004, fundingAt: ts - 1_000 }),
         makeQuote({ exchange: 'bybit', base: 'ERR', symbol: 'ERRUSDT', fundingAt: ts - 1_000 }),
         makeQuote({ exchange: 'binance', base: 'ERR', symbol: 'ERRUSDT', fundingRate: 0.0004, fundingAt: ts - 1_000 }),
-        makeQuote({ exchange: 'kraken', base: 'KRK', symbol: 'PF_KRKUSD', quoteCurrency: 'USD', fundingAt: ts - 1_000 }),
+        makeQuote({ exchange: 'kraken', base: 'KRK', symbol: 'PF_KRKUSD', quoteCurrency: 'USD', fundingAt: ts - 1_000, historyIdentity: null }),
         makeQuote({ exchange: 'binance', base: 'KRK', symbol: 'KRKUSDT', fundingRate: 0.0004, fundingAt: ts - 1_000 }),
       ],
       async fundingHistory({ pairs }: any) {

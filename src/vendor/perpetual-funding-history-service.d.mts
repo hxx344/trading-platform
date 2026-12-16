@@ -23,6 +23,7 @@ export interface PerpetualFundingProgress {
   legs: ReadonlyMap<string, PerpetualFundingLeg>;
   /** 全目录任务，独立于页面缓存。只在服务进程内读取。 */
   archive?: ReadonlyMap<string, FundingArchiveProgress>;
+  diagnostics?: boolean;
   catalogs?: ReadonlyMap<string, boolean>;
   storageError?: string;
   /** Speed is newly queried historical milliseconds per elapsed millisecond. */
@@ -30,6 +31,11 @@ export interface PerpetualFundingProgress {
 }
 export interface FundingArchiveProgress {
   exchange: string;
+  failed?: boolean;
+  recentBlocked?: boolean;
+  archiveBlocked?: boolean;
+  short?: import('../funding-arb/types.ts').ShortReason;
+  recheck?: boolean;
   state: 'pending' | 'active' | 'waiting' | 'error' | 'unsupported' | 'unavailable' | 'idle';
   remaining: number;
   deepRemaining: number | null;

@@ -1,14 +1,19 @@
-// 复制自 project-aggregation 工作台 modules/monitor/modules/perpetual/kraken.mjs（提交 c84ba27），只改了相对导入路径，AbortSignal.any 改用 ../any-signal.mjs（Node 24.15 下与长期信号组合会泄漏内存）。
+// 源自 project-aggregation 工作台 modules/monitor/modules/perpetual/kraken.mjs（提交 c84ba27），本地增加上市代次、类别隔离及当前小时相对费率。
 // Public Kraken Multi-M perpetual feeds only. No account or trading endpoints.
 import { canonicalBase } from './asset-identity.mjs';
 import { anySignal } from '../any-signal.mjs';
 import { MAX_CATALOG_BYTES } from './perpetual-collection-policy.mjs';
 import { readJsonResponse } from './response.mjs';
+import { confirmedListing } from './perpetual-price-history.ts';
 // https://docs.kraken.com/api-reference/instrument-details/get-instruments
 // https://docs.kraken.com/exchange/api-reference/futures-websocket/ticker
 // https://support.kraken.com/articles/4844429542676-trading-multi-collateral-derivatives
 export { KRAKEN_EXCHANGE } from './perpetual-venues.mjs';
 const API = 'https://futures.kraken.com/derivatives/api/v3/instruments';
+const HOUR = 3_600_000;
+// 部分非币合约同样有 tradfi=false，未核实同一标的时不参加跨所配对。
+const CRYPTO_CATEGORIES = new Set(['Layer 1', 'Layer 2', 'DeFi', 'DePIN', 'DEX', 'Privacy', 'Community',
+  'Gaming', 'Stablecoin', 'AI', 'Web3', 'Meme', 'Utility', 'Infrastructure', 'Real-world assets']);
 const finite = value => (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')) && Number.isFinite(Number(value)) ? Number(value) : null;
 const positive = value => { const result = finite(value); return result !== null && result > 0 ? result : null; };
 const baseAlias = base => canonicalBase('kraken', base);
@@ -35,13 +40,17 @@ export async function discoverKrakenMarkets({ fetchImpl = fetch, signal, now = D
       delistingAt = typeof row.lastTradingTime === 'string' ? Date.parse(row.lastTradingTime) : NaN;
       if (!Number.isSafeInteger(delistingAt) || delistingAt <= now || delistingAt > 8.64e15) continue;
     }
+    const listedAt = typeof row.openingDate === 'string' && row.openingDate.endsWith('Z')
+      ? confirmedListing(Date.parse(row.openingDate), now) : null;
+    if (row.openingDate != null && !listedAt) continue;
+    const isolated = !CRYPTO_CATEGORIES.has(row.category);
     if (symbols.has(row.symbol)) throw new Error('Kraken: duplicate market identity');
     symbols.add(row.symbol);
     markets.push({
       id: `kraken:${row.symbol}`, exchange: 'kraken', symbol: row.symbol, rawBase: row.base, base,
       quoteCurrency: 'USD', collateralCurrency: 'MULTI', settlementCurrency: 'USD', counterCurrency: 'USD',
-      contractKind: 'linear', multiplier: 1, contractUnit: '每枚', fundingIntervalHours: null,
-      assetClass: 'crypto', comparable: true, identityVerified: true,
+      contractKind: 'linear', multiplier: 1, contractUnit: '每枚', fundingIntervalHours: 1, listedAt,
+      assetClass: isolated ? 'other' : 'crypto', comparable: !isolated, identityVerified: true,
       identitySource: `Kraken instruments: base=${row.base};quote=USD;type=flexible_futures;contractSize=1;tradfi=false;isExpired=false`,
       delisting: delistingAt !== null, delistingAt,
     });
@@ -83,9 +92,16 @@ export function parseKrakenMessage(payload, markets, receivedAt = Date.now(), co
   }
   if (Object.hasOwn(payload, 'markPrice')) fields.mark = positive(payload.markPrice);
   if (Object.hasOwn(payload, 'last')) fields.last = positive(payload.last);
-  // funding_rate is a cash amount, not a decimal rate. Leave funding unknown
-  // until the venue's relative rate and accrual interval are both established.
-  if (!Object.keys(fields).length) return [];
+  // Full ticker. Never carry an omitted rate across hours or substitute the
+  // cash amount, the next-period prediction or an inferred zero.
+  const next = (Math.floor(sourceTime / HOUR) + 1) * HOUR;
+  const rate = payload.relative_funding_rate;
+  const current = payload.suspended !== true && payload.post_only !== true
+    && payload.next_funding_rate_time === next && receivedAt >= next - HOUR && receivedAt < next
+    && Number.isFinite(rate) && Math.abs(rate) <= 0.005;
+  fields.fundingRate = current ? rate : null;
+  fields.fundingIntervalHours = 1;
+  fields.nextFundingAt = current ? next : null;
   context.krakenTimes.set(market.id, sourceTime);
   return [{ id: market.id, exchange: 'kraken', symbol: market.symbol, base: market.base,
     quoteCurrency: market.quoteCurrency, collateralCurrency: market.collateralCurrency, settlementCurrency: market.settlementCurrency,

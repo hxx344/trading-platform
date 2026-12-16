@@ -21,7 +21,7 @@ export const FUNDING_ARB_VENUES = [
   { id: 'hyperliquid', name: 'Hyperliquid', kind: 'dex', settledSupported: true },
   { id: 'lighter', name: 'Lighter', kind: 'dex', settledSupported: true },
   { id: 'aster', name: 'Aster', kind: 'dex', settledSupported: true },
-  { id: 'kraken', name: 'Kraken', kind: 'cex', settledSupported: false },
+  { id: 'kraken', name: 'Kraken', kind: 'cex', settledSupported: true },
   { id: 'rh-lighter', name: 'rh-Lighter', kind: 'dex', settledSupported: true },
   { id: 'entropy', name: 'Entropy', kind: 'dex', settledSupported: true },
   { id: 'variational', name: 'Variational', kind: 'dex', settledSupported: false },
@@ -416,6 +416,54 @@ export interface FundingArbKpiSummary {
   watchlistAlertCount: number;
 }
 
+export const SHORT_REASONS = ['new', 'limit', 'missing', 'stale', 'unknown'] as const;
+export type ShortReason = typeof SHORT_REASONS[number];
+export type BackfillFilter = 'failed' | 'gaps' | 'short' | 'limited' | 'recheck' | ShortReason;
+export interface BackfillQuery {
+  venue: FundingArbVenueId | 'all';
+  filter: BackfillFilter;
+  page: number;
+  /** 单份合约有多段缺口时单独翻页。 */
+  symbol?: string;
+  gapPage?: number;
+}
+export interface BackfillGap {
+  from: number;
+  to: number;
+  interval: number | null;
+  count: number | null;
+  reason: string;
+  checks: number | null;
+  nextAt: number | null;
+}
+export interface BackfillIssue {
+  venue: FundingArbVenueId;
+  symbol: string;
+  base: string;
+  listedAt: number | null;
+  from: number | null;
+  to: number | null;
+  short?: ShortReason;
+  limited: boolean;
+  probeAt?: number;
+  recheck?: string;
+  failures: { stage: string; reason: string; count: number; nextAt: number; token: string | null; queued: boolean }[];
+  gaps: BackfillGap[];
+  gapTotal: number;
+  gapPage: number;
+  gapPages: number;
+  active: boolean;
+}
+export interface BackfillDetails {
+  at: number;
+  total: number;
+  page: number;
+  pages: number;
+  items: BackfillIssue[];
+}
+export interface BackfillRetry { venue: FundingArbVenueId; symbol: string; token: string; requestId: string }
+export interface BackfillRetryResult { queued: true; nextAt: number }
+
 export interface FundingArbBackfillVenue {
   id: FundingArbVenueId;
   market: number;
@@ -437,10 +485,17 @@ export interface FundingArbBackfillVenue {
   limited?: number;
   gaps?: number;
   archiveEtaMs?: number | null;
+  etaCount?: number;
+  archiveEtaCount?: number;
+  recentBlocked?: number;
+  archiveBlocked?: number;
+  shortReasons?: Record<ShortReason, number>;
+  recheck?: number;
   records?: number;
 }
 
 export interface FundingArbBackfill {
+  diagnostics?: boolean;
   catalogs?: { received: number; expected: number; missing: FundingArbVenueId[] };
   available: boolean;
   venues: FundingArbBackfillVenue[];

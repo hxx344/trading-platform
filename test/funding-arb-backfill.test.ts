@@ -67,7 +67,7 @@ test('回补范围取筛选前的有效合约，单所计入、重复腿只计�
   assert.partialDeepStrictEqual(row(), { market: 2, queued: 2, scanned: 2, covered30d: 2, progress: 1 });
   assert.equal(row('bybit').status, 'unqueued');
   assert.equal(row('gate').status, 'offline');
-  assert.equal(row('kraken').status, 'unsupported');
+  assert.equal(row('kraken').status, 'unqueued');
   assert.equal(row('variational').status, 'unsupported');
   legs.delete(solo.historyIdentity);
   assert.partialDeepStrictEqual(row(), { market: 2, queued: 1, covered30d: 1, progress: 0.5 });
@@ -142,17 +142,17 @@ function directory() {
     return item;
   }
   const snapshot = buildFundingArbSnapshot({ now: NOW, monitorRunning: true, monitorQuotes: [] });
-  const timing = () => ({ speed: DAY / 1_000 as number | null, deepSpeed: DAY / 2_000, cooldownUntil: 0, stalled: false });
+  const timing = () => ({ speed: DAY / 1_000 as number | null, deepSpeed: DAY / 2_000 as number | null, cooldownUntil: 0, stalled: false });
   const a = timing(), b = timing();
   const venues = new Map([['binance', a], ['bybit', b]]);
   const report = (now = NOW, storageError?: string, catalogs?: Map<string, boolean>) =>
-    fundingBackfill(snapshot, { archive, legs: new Map(), venues, storageError, catalogs }, now);
+    fundingBackfill(snapshot, { archive, legs: new Map(), venues, storageError, catalogs, diagnostics: true }, now);
   return { add, report, a, b };
 }
 
 test('目录未到齐或断流后不能以先到的一所代替全市场，不支持历史的场所不参与等待', () => {
   const { add, report } = directory();
-  const catalogs = new Map([['binance', false], ['bybit', false], ['kraken', false]]);
+  const catalogs = new Map([['binance', false], ['bybit', false], ['variational', false]]);
   const view = () => report(NOW, undefined, catalogs);
   assert.deepEqual(view().catalogs, { received: 0, expected: 2, missing: ['binance', 'bybit'] });
   add('binance:A');
@@ -161,13 +161,16 @@ test('目录未到齐或断流后不能以先到的一所代替全市场，不�
     total: { market: 1, scanned: 1, progress: null, status: 'unavailable', etaMs: null, archiveEtaMs: null } });
   assert.equal(view().venues.find(v => v.id === 'binance')?.progress, 1);
   const second = add('bybit:B', { remaining: DAY, boundary: null });
-  assert.equal(view().total?.etaMs, null);
+  assert.partialDeepStrictEqual(view().total!, { etaMs: null, etaCount: 0 });
+  assert.partialDeepStrictEqual(view().venues.find(v => v.id === 'bybit')!, { etaMs: null, etaCount: 0 });
   catalogs.set('bybit', true);
   assert.partialDeepStrictEqual(view().total!, { progress: 0.5, etaMs: 1_000 });
   Object.assign(second, { remaining: 0, boundary: 'listing' });
   assert.equal(view().total?.status, 'incremental');
   catalogs.set('binance', false);
   assert.equal(view().total?.progress, null);
+  catalogs.set('kraken', false);
+  assert.deepEqual(view().catalogs, { received: 1, expected: 3, missing: ['binance', 'kraken'] });
 });
 
 test('没有即时行情时从真实合约目录计数，500 个已查任务不代表已覆盖同所多计价及长尾', () => {
@@ -175,7 +178,7 @@ test('没有即时行情时从真实合约目录计数，500 个已查任务不�
   for (let i = 0; i < 500; i++) add('binance:A' + i + 'USDT');
   add('binance:A1USDC', { state: 'pending', remaining: 32 * DAY, deepRemaining: null, records: 0, covered30d: false, boundary: null });
   add('binance:A1ABC', { state: 'unsupported', covered30d: false, records: 0, boundary: null });
-  add('kraken:A', { state: 'unsupported', covered30d: false, records: 0, boundary: null });
+  add('variational:A', { state: 'unsupported', covered30d: false, records: 0, boundary: null });
   add('bybit:B', { state: 'active', remaining: DAY, boundary: null, deepRemaining: DAY });
   const { total, venues } = report();
   assert.partialDeepStrictEqual(venues.find(v => v.id === 'binance')!, {
@@ -187,47 +190,115 @@ test('没有即时行情时从真实合约目录计数，500 个已查任务不�
   });
 });
 
-test('各所实测吞吐按最慢所估时，失败、缺数、断源、写入异常和旧快照不能冒充进度', () => {
+test('只有可估的场所参与最长耗时，单所限流、失败和无速度不影响其余，写入异常和旧快照全局暂停估时', () => {
   const { add, report, a, b } = directory();
   const partial = { state: 'waiting', remaining: 3 * DAY, covered30d: false, boundary: null, deepRemaining: DAY } as const;
   add('binance:A', partial);
   const item = add('bybit:B', { ...partial, remaining: 7 * DAY });
-  assert.equal(report().total!.etaMs, 7_000);
-  assert.equal(report().total!.archiveEtaMs, null);
+  assert.partialDeepStrictEqual(report().total!, { etaMs: 7_000, etaCount: 2, archiveEtaMs: null, archiveEtaCount: 0 });
   a.speed = null;
-  assert.equal(report().total!.etaMs, null);
+  assert.partialDeepStrictEqual(report().total!, { etaMs: 7_000, etaCount: 1, status: 'running', recentBlocked: 0 });
+  b.speed = null;
+  assert.partialDeepStrictEqual(report().total!, { etaMs: null, etaCount: 0, status: 'measuring', recentBlocked: 0 });
+  b.speed = DAY / 1_000;
   a.speed = DAY / 1_000;
   b.cooldownUntil = NOW + 1_000;
-  assert.partialDeepStrictEqual(report().total!, { etaMs: null, status: 'cooldown' });
+  assert.partialDeepStrictEqual(report().total!, { etaMs: 3_000, etaCount: 1, status: 'running', recentBlocked: 1 });
+  assert.partialDeepStrictEqual(report().venues.find(v => v.id === 'bybit')!, { etaMs: null, status: 'cooldown', recentBlocked: 1 });
   assert.equal(report(NOW + 1_000).total!.etaMs, 7_000);
+  a.stalled = true;
+  assert.partialDeepStrictEqual(report().total!, { etaMs: null, etaCount: 0, status: 'cooldown', recentBlocked: 2 });
+  a.stalled = false;
   b.cooldownUntil = 0;
   item.state = 'error';
-  assert.partialDeepStrictEqual(report().total!, { etaMs: null, status: 'retry', failed: 1 });
+  assert.partialDeepStrictEqual(report().total!, { etaMs: 3_000, etaCount: 1, status: 'running', failed: 1 });
   item.state = 'unavailable';
-  assert.partialDeepStrictEqual(report().total!, { etaMs: null, unavailable: 1, failed: 0 });
+  assert.partialDeepStrictEqual(report().total!, { etaMs: 3_000, etaCount: 1, unavailable: 1, failed: 0 });
   item.state = 'active';
-  assert.partialDeepStrictEqual(report(NOW, '写入失败'), { storageError: '写入失败', total: { etaMs: null } });
-  assert.partialDeepStrictEqual(report(NOW + 90_001).total!, { etaMs: null, status: 'stale' });
+  add('binance:DEEP', { boundary: null, deepRemaining: 4 * DAY });
+  const paused = { etaMs: null, archiveEtaMs: null, etaCount: 0, archiveEtaCount: 0 };
+  assert.partialDeepStrictEqual(report(NOW, '写入失败'), { storageError: '写入失败', total: paused });
+  assert.partialDeepStrictEqual(report(NOW + 90_001).total!, { ...paused, status: 'stale' });
+  assert.partialDeepStrictEqual(report(NOW - 5_001).total!, { ...paused, status: 'stale' });
 });
 
-test('历史追溯仅在近期完成且边界可估时提供 ETA，区分真实上市、公开接口限制、历史不足与缺口', () => {
-  const { add, report } = directory();
+test('历史追溯仅估算近期已查完且起点已知的合约，缺少边界、速度或单个失败只缩小估时范围', () => {
+  const { add, report, b } = directory();
   const one = add('binance:A', { state: 'active', boundary: null, deepRemaining: 8 * DAY });
   const two = add('bybit:B', { state: 'waiting', boundary: null, deepRemaining: null });
   add('binance:NEW', { covered30d: false });
   add('bybit:OLD', { covered30d: false, gap: true, boundary: 'limit' });
   assert.partialDeepStrictEqual(report().total!, {
     status: 'archiving', scanned: 4, progress: 1, archived: 2, limited: 1, gaps: 1, covered30d: 2,
-    scannedWithout30d: 2, etaMs: null, archiveEtaMs: null,
+    scannedWithout30d: 2, etaMs: null, archiveEtaMs: 16_000, archiveEtaCount: 1, archiveBlocked: 0,
   });
   two.deepRemaining = 12 * DAY;
-  assert.equal(report().total!.archiveEtaMs, 24_000);
+  assert.partialDeepStrictEqual(report().total!, { archiveEtaMs: 24_000, archiveEtaCount: 2 });
+  b.deepSpeed = null;
+  assert.partialDeepStrictEqual(report().total!, { archiveEtaMs: 16_000, archiveEtaCount: 1, archiveBlocked: 0 });
+  b.deepSpeed = DAY / 2_000;
   two.state = 'error';
   two.covered30d = false;
-  assert.partialDeepStrictEqual(report().total!, { failed: 1, scannedWithout30d: 2, archiveEtaMs: null });
+  assert.partialDeepStrictEqual(report().total!, { failed: 1, scannedWithout30d: 3, status: 'archiving',
+    archiveEtaMs: 16_000, archiveEtaCount: 1, archiveBlocked: 1 });
   one.state = two.state = 'idle';
   one.boundary = 'limit';
   two.boundary = 'listing';
   one.deepRemaining = two.deepRemaining = 0;
   assert.partialDeepStrictEqual(report().total!, { status: 'incremental', archived: 4, limited: 2, archiveEtaMs: null });
+});
+
+test('同所两阶段各自估时，失败在途不消失，修缺失败不阻塞可继续的回补，近期全受阻时可继续追溯', () => {
+  const { add, report } = directory();
+  const partial = { boundary: null, covered30d: false, deepRemaining: 90 * DAY } as const;
+  add('binance:FAIL', { ...partial, state: 'error', remaining: 12 * DAY });
+  const recent = add('binance:RECENT', { ...partial, remaining: 3 * DAY, state: 'active', failed: true, recentBlocked: false });
+  const deep = add('binance:DEEP', { state: 'error', boundary: null, failed: true, archiveBlocked: false, deepRemaining: 8 * DAY });
+  const mixed = { status: 'running', failed: 3, active: 1, etaMs: 3_000, etaCount: 1, recentBlocked: 1,
+    archiveEtaMs: 16_000, archiveEtaCount: 1, archiveBlocked: 1 };
+  const view = report();
+  assert.partialDeepStrictEqual(view.total!, mixed);
+  assert.partialDeepStrictEqual(view.venues.find(v => v.id === 'binance')!, mixed);
+  recent.recentBlocked = true;
+  assert.partialDeepStrictEqual(report().total!, { status: 'archiving', recentBlocked: 2, etaMs: null, etaCount: 0,
+    archiveEtaMs: 16_000, archiveEtaCount: 1, archiveBlocked: 2 });
+  deep.archiveBlocked = true;
+  assert.partialDeepStrictEqual(report().total!, { status: 'retry', failed: 3, recentBlocked: 2, etaMs: null,
+    archiveEtaMs: null, archiveEtaCount: 0, archiveBlocked: 3 });
+});
+
+test('已归档场所限流时，其他场所按自身的追溯、正常复查、错误重试和增量状态展示', () => {
+  const { add, report, a, b } = directory();
+  add('binance:DONE');
+  a.cooldownUntil = NOW + 1_000;
+  const other = add('bybit:DEEP', { boundary: null, deepRemaining: DAY });
+  assert.partialDeepStrictEqual(report().total!, { status: 'archiving', archiveEtaCount: 1, archiveEtaMs: 2_000 });
+  Object.assign(other, { recheck: true, archiveBlocked: true });
+  assert.partialDeepStrictEqual(report().total!, { status: 'stalled', recheck: 1, failed: 0, archiveEtaMs: null });
+  Object.assign(other, { recheck: false, state: 'error' });
+  assert.partialDeepStrictEqual(report().total!, { status: 'retry', recheck: 0, failed: 1 });
+  Object.assign(other, { state: 'idle', archiveBlocked: false, boundary: 'listing', deepRemaining: 0 });
+  assert.equal(report().total!.status, 'incremental');
+  b.cooldownUntil = NOW + 1_000;
+  assert.equal(report().total!.status, 'cooldown');
+});
+
+test('30 天不足按合约独立归因，允许与失败、缺口、受限重叠，不从已查和可用之差反推', () => {
+  const { add, report } = directory();
+  add('binance:NEW', { covered30d: false, short: 'new' });
+  add('binance:LIMIT', { covered30d: false, short: 'limit', boundary: 'limit', recheck: true });
+  add('binance:OLDER', { boundary: 'limit', gap: true });
+  add('kraken:MISSING', { covered30d: false, short: 'missing', gap: true, state: 'error' });
+  add('kraken:STALE', { covered30d: false, short: 'stale' });
+  add('kraken:OLD', { covered30d: false, state: 'unavailable' });
+  add('kraken:PARTIAL', { remaining: DAY, boundary: null, covered30d: true });
+  add('kraken:NONE', { remaining: DAY, boundary: null, covered30d: false });
+  add('kraken:UNSUPPORTED', { state: 'unsupported', covered30d: false });
+  const view = report();
+  assert.equal(view.diagnostics, true);
+  assert.partialDeepStrictEqual(view.total!, { market: 9, unsupported: 1, scanned: 6, covered30d: 2,
+    scannedWithout30d: 5, limited: 2, gaps: 2, recheck: 1, failed: 1, unavailable: 1,
+    shortReasons: { new: 1, limit: 1, missing: 1, stale: 1, unknown: 1 } });
+  assert.partialDeepStrictEqual(view.venues.find(v => v.id === 'kraken')!, { scannedWithout30d: 3,
+    shortReasons: { new: 0, limit: 0, missing: 1, stale: 1, unknown: 1 } });
 });

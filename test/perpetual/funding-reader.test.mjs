@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createPerpetualFundingReader, fundingHistorySupported } from '../../src/vendor/perpetual-funding-reader.mjs';
 import { createCexFundingHistoryReader, parseCexFundingHistory } from '../../src/vendor/perpetual-funding-cex.ts';
+import { discoverKrakenMarkets, parseKrakenMessage } from '../../src/vendor/perpetual-kraken.mjs';
 
 const HOUR = 3_600_000, NOW = Date.UTC(2026, 9, 6, 10), FROM = NOW - 4 * 24 * HOUR;
 const RANGE = { from: FROM, to: NOW };
@@ -219,7 +220,136 @@ test('abort signals cancel active requests and prevent subsequent pages', async 
   assert.equal(calls, 1);
 });
 
-test('unsupported venues, Kraken accrual semantics and invalid inputs are rejected before network access', async () => {
+const iso = at => new Date(at).toISOString();
+const krakenRow = (start, relativeFundingRate) => ({ timestamp: iso(start), fundingRate: relativeFundingRate * 44_000, relativeFundingRate });
+async function krakenMarkets() {
+  const normal = {
+    type: 'flexible_futures', tradeable: true, isExpired: false, tradfi: false, quote: 'USD', contractSize: 1,
+    symbol: 'PF_XBTUSD', base: 'BTC', category: 'Layer 1', openingDate: iso(NOW - 64 * 24 * HOUR),
+  };
+  return discoverKrakenMarkets({ now: NOW, fetchImpl: async () => Response.json({ result: 'success', instruments: [
+    normal, { ...normal, symbol: 'PI_XBTUSD' }, { ...normal, symbol: 'PF_ETHUSD', base: 'ETH', contractSize: 10 },
+    { ...normal, symbol: 'PF_PLTRUSD', base: 'PLTR', category: 'Equities' },
+  ] }) });
+}
+
+test('Kraken PF 目录确认首个交易日和每币单位，实时仅使用本小时相对费率，隔离同名非币标的', async () => {
+  const markets = await krakenMarkets();
+  assert.deepEqual(markets.map(m => m.symbol), ['PF_XBTUSD', 'PF_PLTRUSD']);
+  const [btc, stock] = markets;
+  assert.equal(stock.comparable, false);
+  const unknown = await discoverKrakenMarkets({ now: NOW, fetchImpl: async () => Response.json({
+    result: 'success', instruments: [{ type: 'flexible_futures', tradeable: true, isExpired: false, tradfi: false,
+      quote: 'USD', contractSize: 1, symbol: 'PF_BTCUSD', base: 'BTC', category: 'Unclassified' }],
+  }) });
+  assert.equal(unknown[0].comparable, false);
+  assert.equal(btc.listedAt, NOW - 64 * 24 * HOUR);
+  assert.equal(fundingHistorySupported(btc), true);
+  for (const bad of [{ symbol: 'PI_XBTUSD' }, { base: 'ETH' }, { identityVerified: false }, { multiplier: 100 }, { fundingIntervalHours: 4 }]) {
+    assert.equal(fundingHistorySupported({ ...btc, ...bad }), false);
+  }
+  const tick = { feed: 'ticker', tag: 'perpetual', product_id: 'PF_XBTUSD', pair: 'XBT:USD', time: NOW + 200,
+    next_funding_rate_time: NOW + HOUR, relative_funding_rate: 0.000004346379166667, funding_rate: 0.190073,
+    relative_funding_rate_prediction: -0.000012, last: 44_000 };
+  const [quote] = parseKrakenMessage(tick, markets, NOW + 201);
+  assert.equal(quote.fundingRate, tick.relative_funding_rate);
+  assert.equal(quote.fundingIntervalHours, 1);
+  assert.equal(quote.nextFundingAt, NOW + HOUR);
+  for (const bad of [{ relative_funding_rate: undefined }, { next_funding_rate_time: NOW }, { suspended: true }]) {
+    assert.equal(parseKrakenMessage({ ...tick, ...bad }, markets, NOW + 201)[0].fundingRate, null);
+  }
+});
+
+test('Kraken 历史按计提结束整点存相对小数，前后边界均含，已完成区间复用，换代和缺口实查', async () => {
+  const [btc] = await krakenMarkets(), calls = [];
+  let now = NOW + 10_000;
+  const rates = [krakenRow(NOW - 4 * HOUR, -0.00001), krakenRow(NOW - 3 * HOUR, 0), krakenRow(NOW - HOUR, 0.000035), krakenRow(NOW, 0.0009)];
+  const read = createPerpetualFundingReader({ clock: () => now, fetchImpl: async (url, opts) => {
+    calls.push(url);
+    assert.equal(opts.credentials, 'omit');
+    assert.equal(opts.redirect, 'error');
+    return Response.json({ result: 'success', serverTime: iso(now), rates });
+  } });
+  assert.deepEqual(await read(btc, { from: now - 32 * 24 * HOUR, to: now }), [
+    { time: NOW - 3 * HOUR, rate: -0.00001 }, { time: NOW - 2 * HOUR, rate: 0 }, { time: NOW, rate: 0.000035 },
+  ]);
+  await assert.rejects(read(btc, { from: now - 32 * 24 * HOUR - 1, to: now }), /查询区间/);
+  assert.deepEqual(await read({ ...btc }, { from: NOW - 3 * HOUR, to: NOW - 2 * HOUR }), [
+    { time: NOW - 3 * HOUR, rate: -0.00001 }, { time: NOW - 2 * HOUR, rate: 0 },
+  ]);
+  assert.deepEqual(calls, ['https://futures.kraken.com/derivatives/api/v3/historical-funding-rates?symbol=PF_XBTUSD']);
+  rates.splice(2, 0, krakenRow(NOW - 2 * HOUR, 0.00004));
+  assert.deepEqual(await read(btc, { from: NOW - HOUR, to: NOW - 1 }), [{ time: NOW - HOUR, rate: 0.00004 }]);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(await read({ ...btc, listedAt: NOW - HOUR }, { from: NOW - HOUR, to: NOW }), [{ time: NOW, rate: 0.000035 }]);
+  assert.equal(calls.length, 3);
+  now = NOW + HOUR;
+  rates.at(-1).relativeFundingRate = 0.0001;
+  assert.deepEqual(await read(btc, { from: NOW + 1, to: now }), [{ time: now, rate: 0.0001 }]);
+  assert.equal(calls.length, 4, '当前计提值不可在下一整点由缓存转正');
+});
+
+test('Kraken 服务端尚未结算时不计入，拒绝无相对费率、冲突、非整点及无效响应，识别限流', async () => {
+  const [btc] = await krakenMarkets(), row = krakenRow(NOW - HOUR, 0.0001);
+  const attempt = data => reader(async () => Response.json({ result: 'success', serverTime: iso(NOW), rates: [row], ...data }))(btc, RANGE);
+  assert.deepEqual(await attempt({ serverTime: iso(NOW - 1) }), []);
+  for (const data of [{ result: 'error' }, { symbol: 'PF_ETHUSD' }, { serverTime: 'bad' },
+    { rates: [{ ...row, relativeFundingRate: null }] }, { rates: [{ ...row, timestamp: iso(NOW - 1) }] },
+    { rates: [row, krakenRow(NOW - HOUR, 0.00005)] }]) await assert.rejects(attempt(data));
+  await assert.rejects(attempt({ result: 'error', error: 'apiLimitExceeded' }), { status: 429 });
+});
+
+test('Kraken 通过行情 IPC 单包分月归档，上市边界完成后仅归档新结束的小时', async t => {
+  const { createMonitorData } = await import('../../src/market/monitor-data.ts');
+  const { createRemoteMonitor } = await import('../../src/service/remote-monitor.ts');
+  const { createSettlementCollector } = await import('../../src/monitor/settlement-collector.ts');
+  const { openSettlementStore } = await import('../../src/monitor/settlement-store.ts');
+  const [btc] = await krakenMarkets(), controller = new AbortController();
+  btc.listedAt += HOUR;
+  const rates = Array.from({ length: 64 * 24 }, (_, i) => krakenRow(btc.listedAt + i * HOUR, 0.0001));
+  let clock = NOW + 120_000, calls = 0;
+  const now = () => clock;
+  const worker = createMonitorData({
+    now,
+    fetchImpl: async () => {
+      calls++;
+      return Response.json({ result: 'success', serverTime: iso(clock), rates });
+    },
+    perpetual: {
+      exchanges: [{ id: 'kraken', name: 'Kraken', kind: 'cex' }], discover: async () => [btc],
+      subscriptions: (_exchange, markets) => [{ url: 'wss://kraken.test/ws', markets }],
+      WebSocketImpl: class { readyState = 0; addEventListener() {} close() {} },
+    },
+  });
+  t.after(() => { controller.abort(); worker.close(); });
+  await new Promise(resolve => worker.stream('monitor.perpetual.quotes', null, event => {
+    if (event.type === 'catalog' && event.last) resolve();
+  }, controller.signal));
+  const { funding } = createRemoteMonitor({ call: worker.call }, now).perpetual;
+  await assert.rejects(funding({ ...btc, listedAt: NOW }, RANGE), /身份/);
+  const store = openSettlementStore(':memory:');
+  const archive = createSettlementCollector({ clock: now, reader: funding, store, quotes: new Map(), getMarket: () => btc });
+  t.after(async () => { await archive.stop(); store.close(); });
+  archive.start();
+  archive.catalog('kraken', new Map([[btc.symbol, btc]]));
+  const progress = () => archive.progress().archive.get(btc.id);
+  await archive.collect();
+  assert.equal(progress().records, 32 * 24);
+  assert.equal(progress().covered30d, true);
+  clock += 1000;
+  await archive.collect();
+  assert.equal(progress().records, rates.length - 1);
+  assert.equal(progress().boundary, 'listing');
+  assert.equal(calls, 1);
+  clock += HOUR;
+  rates.push(krakenRow(NOW + HOUR, 0.0002));
+  await archive.collect();
+  assert.equal(calls, 2);
+  assert.equal(progress().records, rates.length - 1);
+  assert.deepEqual(archive.fundingArchive(btc.id).records.at(-1), { time: NOW + HOUR, rate: 0.0001 });
+});
+
+test('unsupported venues, unverified Kraken contracts and invalid inputs are rejected before network access', async () => {
   let calls = 0;
   const read = reader(async () => { calls++; throw Error('unexpected request'); });
   for (const target of [market('unknown'), market('kraken', { symbol: 'PF_XBTUSD', quoteCurrency: 'USD' }), market('gate', { quoteCurrency: 'BTC' }), market('binance', { quoteCurrency: 'BTC' })]) {

@@ -1,5 +1,10 @@
 // 单一调度链同时服务合约价差和资金费套利。目录决定任务集，页面只能提升优先级。
 import { setImmediate as yieldTurn } from 'node:timers/promises';
+import { randomUUID } from 'node:crypto';
+import { ContractError } from '../contracts.ts';
+import { isFundingArbVenueId, type BackfillDetails, type BackfillIssue, type BackfillQuery,
+  type BackfillRetry, type BackfillRetryResult } from '../funding-arb/types.ts';
+import { failureKind, failureText, gapDetails, lanes, shortReason, stages, type Lane } from './settlement-diagnostics.ts';
 import { untilAborted } from '../until-aborted.ts';
 import { anySignal } from '../any-signal.mjs';
 import { confirmedListing, perpetualPriceIdentity } from '../vendor/perpetual-price-history.ts';
@@ -24,7 +29,6 @@ interface Options {
   getMarket: (exchange: string, symbol: string) => PerpetualMarket | undefined;
   cacheLimit?: number;
 }
-type Lane = 'head' | 'back' | 'repair';
 interface Entry {
   market: PerpetualMarket;
   key: string;
@@ -41,11 +45,15 @@ interface Entry {
   termsQuote?: PerpetualQuote;
   termsMarket?: PerpetualMarket;
   covered: boolean;
+  missing: boolean;
   late: number | null;
   last: number;
   selected: number;
   requestedUntil: number;
   controller?: AbortController;
+  active?: Lane;
+  retry?: { lane: Lane; token: string; requestId: string };
+  tokens?: Partial<Record<Lane, string>>;
 }
 interface Work { entry: Entry; lane: Lane; band: number; range: FundingHistoryRange; page?: BitgetCursor | null }
 interface Sample { at: number; recent: number; deep: number }
@@ -57,7 +65,7 @@ const settlementError = '历史结算读取失败，稍后重试';
 const storageError = '永久归档读写失败，保留已提交的记录和进度，稍后重试';
 const resetRetry = () => ({ at: 0, failures: 0 });
 const needsRestart = (s: SettlementCheckpoint, now: number) =>
-  !s.to || now - s.to > MONTH || (s.head.failures > 0 && now - s.to > CHUNK);
+  !s.to || now - s.to > MONTH || ((s.head.failures > 0 || !!s.head.empty) && now - s.to > CHUNK);
 const recentLeft = (e: Entry, now: number, s = e.state) => {
   const end = s.to || now;
   return Math.max(0, (s.from || end) - Math.max(e.listedAt ?? EARLIEST, end - MONTH));
@@ -69,7 +77,7 @@ function newEntry(market: PerpetualMarket, now: number): Entry {
   const supported = fundingHistorySupported(market);
   return {
     market, identity, listedAt, key, host: hostOf(exchange), id: 0, loaded: !supported, broken: false, ambiguous: false,
-    state: blankCheckpoint(), hole: null, covered: false, late: null, last: 0, selected: 0, requestedUntil: 0,
+    state: blankCheckpoint(), hole: null, covered: false, missing: false, late: null, last: 0, selected: 0, requestedUntil: 0,
     data: { key, exchange, symbol, identity, listedAt, status: supported ? 'pending' : 'unsupported',
       records: [], coverage: null, fetchedAt: null, error: supported ? '' : '暂不支持该合约的已结算历史' },
   };
@@ -138,17 +146,21 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     const slot = schedule && to ? settlementSlot(to, schedule) : 0;
     e.late = slot && slot >= from && (!last || last < slot) ? slot : null;
     const due = schedule ? (e.late ?? slot + schedule.interval) : 0;
-    const failed = s.head.failures > 0;
+    const failed = s.head.failures > 0 || !!s.head.empty;
     const data: PerpetualFundingLeg = {
       key: e.key, exchange: e.market.exchange, symbol: e.market.symbol, identity: e.identity, listedAt: e.listedAt,
-      status: failed ? 'error' : to ? 'ready' : 'pending', error: failed ? settlementError : '',
+      status: failed ? 'error' : to ? 'ready' : 'pending',
+      error: s.head.failures ? settlementError : s.head.empty ? '尚未查到新结算，等待复查' : '',
       coverage: to ? { from, to } : null, records, schedule, fetchedAt: s.fetched || null,
       backfillComplete: !!to && (!!s.boundary || !recentLeft(e, clock())), cacheUpdatedAt: s.fetched,
       nextRefreshAt: !to ? 0 : !schedule ? to + REFRESH : e.late && to >= due + FUNDING_PUBLICATION_GRACE_MS
         ? to + REFRESH : due + FUNDING_PUBLICATION_GRACE_MS,
       freshUntil: (e.late && last && schedule ? settlementSlot(last, schedule) + schedule.interval : due || to) + STALE,
     };
-    e.covered = !failed && !e.late && !!last && to - from >= 30 * DAY && fundingWindowTotal(data, data, 720, to).status === 'ready';
+    const total = to - from >= 30 * DAY && last ? fundingWindowTotal(data, data, 720, to) : null;
+    e.missing = !!e.late || (!!total && (total.status === 'partial' || !total.longCount
+      || records[0]!.time > to - 30 * DAY));
+    e.covered = !failed && !e.late && total?.status === 'ready';
     e.data = { ...data, records: records.filter(r => r.time >= to - 9 * DAY) };
     full.delete(e);
   }
@@ -239,6 +251,10 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
             const saved = store.load(e.identity, e.listedAt);
             if (saved) {
               Object.assign(e, saved);
+              if (saved.state.empty === 1 && saved.state.back.failures === 1 && !saved.state.back.reason) {
+                saved.state.back = { at: saved.state.back.at, failures: 0 };
+              }
+              e.tokens = e.retry = undefined;
               e.hole = store.repair(saved.id, saved.state.from);
             }
             if (!saved || (!saved.state.to && !saved.state.head.failures)) seed(e);
@@ -271,34 +287,36 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     return rows.slice(1).reduce((sum, p) => sum + p[axis], 0) / (now - first.at);
   }
 
-  function work(e: Entry, now: number): Work | undefined {
+  function work(e: Entry, now: number, prefer?: Lane): Work | undefined {
     const s = e.state, floor = e.listedAt ?? EARLIEST, bitget = e.market.exchange === 'bitget';
+    // Kraken 单包返回整个可查范围，按月切片以复用同一份应答。
+    const chunk = e.market.exchange === 'kraken' ? MONTH : CHUNK;
     const due = !s.to || (now > s.to && now >= (e.data.nextRefreshAt ?? 0));
     const head = due && now >= s.head.at;
     const repair = e.hole && e.hole.from >= s.from && e.hole.due <= now && s.repair.at <= now;
     const back = !!s.to && s.back.at <= now && (!s.boundary || (s.boundary === 'limit' && now >= s.probeAt));
     // 超长停机先恢复最近一段。此前水位会在向前翻页接上时重新接管。
     const restart = needsRestart(s, now);
-    if (head && (restart || e.selected % 4 !== 3 || (!back && !repair))) {
+    if (head && (prefer === 'head' || (!prefer && (restart || e.selected % 4 !== 3 || (!back && !repair))))) {
       if (!s.to && e.listedAt) {
         const schedule = terms(e, []);
         if (schedule && settlementSlot(now - FUNDING_PUBLICATION_GRACE_MS, schedule) < e.listedAt) return;
       }
-      const from = restart ? Math.max(now - CHUNK, floor) : Math.max(floor, e.late ?? s.to);
-      return { entry: e, band: s.to ? 0 : 1, lane: 'head', range: { from, to: Math.min(now, from + CHUNK) },
+      const from = restart ? Math.max(now - chunk, floor) : Math.max(floor, e.late ?? s.to);
+      return { entry: e, band: s.to ? 0 : 1, lane: 'head', range: { from, to: Math.min(now, from + chunk) },
         ...(bitget && restart ? { page: null } : {}) };
     }
-    if (e.hole && repair && (!back || e.selected % 2 === 1)) {
-      const from = e.hole.from;
+    if (e.hole && repair && (prefer === 'repair' || (!prefer && (!back || e.selected % 2 === 1)))) {
+      const from = e.hole.resume ?? e.hole.from;
       return { entry: e, band: 3, lane: 'repair', range: { from, to: Math.min(e.hole.to, from + CHUNK - 1) },
         ...(bitget ? { page: s.repairPage } : {}) };
     }
-    if (back) {
+    if (back && (!prefer || prefer === 'back')) {
       // 空读只移动探测窗口，不移动归档断点。先原窗再查一次，再向更早的相邻窗探测。
-      const offset = bitget ? 0 : Math.max(0, s.empty - 1) * CHUNK;
+      const offset = bitget ? 0 : Math.max(0, s.empty - 1) * chunk;
       const to = Math.max(floor, s.from - offset);
       return { entry: e, band: recentLeft(e, now) ? 2 : 4, lane: 'back',
-        range: { from: Math.max(floor, to - CHUNK), to },
+        range: { from: Math.max(floor, to - chunk), to },
         ...(bitget ? { page: s.page } : {}) };
     }
   }
@@ -309,7 +327,13 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     try {
       Object.assign(e, store.commit(e, next, rows, now, checked, repair,
         checked?.to === next.to ? terms(e, rows) : undefined));
-      if (!old.to || next.to !== old.to || next.head.failures !== old.head.failures || next.boundary !== old.boundary
+      for (const lane of lanes) {
+        if (e.state[lane] !== old[lane]) {
+          if (e.tokens) delete e.tokens[lane];
+          if (e.retry?.lane === lane) e.retry = undefined;
+        }
+      }
+      if (!old.to || next.to !== old.to || next.head !== old.head || next.boundary !== old.boundary
         || (checked && checked.to >= next.to - MONTH)) publish(e, month(e));
     } catch (error) {
       if (error instanceof SettlementConflict) throw error;
@@ -330,8 +354,9 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     const { entry: e, lane } = item, now = clock();
     const s = e.state, next = { ...s, empty: lane === 'back' ? 0 : s.empty };
     const reason = error as { status?: number; retryAfterMs?: number; message?: string } | null;
-    const failures = Math.min(10, s[lane].failures + 1);
-    next[lane] = { at: now + Math.min(300_000, 60_000 * 2 ** (failures - 1)), failures };
+    const failures = Math.min(Number.MAX_SAFE_INTEGER, s[lane].failures + 1);
+    next[lane] = { at: now + Math.min(300_000, 60_000 * 2 ** Math.min(3, failures - 1)), failures,
+      ...failureKind(error), target: lane === 'repair' ? e.hole?.from : item.range.to };
     if (reason?.status === 429 || reason?.status === 418) {
       const retry = Number.isFinite(reason.retryAfterMs) ? Math.max(60_000, Math.min(900_000, reason.retryAfterMs!)) : 60_000;
       next.cooldown = Math.max(until.get(e.host) ?? 0, now + retry);
@@ -375,15 +400,15 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     }
     if (lane === 'head') {
       const restart = !s.to || item.range.from > s.to;
-      if (!rows.length && !s.to && s.head.failures > 0 && item.page === undefined && from > floor) {
-        // 首段反复空读不证明更老历史也为空。保留尾部失败，允许另一方向继续查。
-        next.from = from;
-        next.to = to;
-        next.head = { at: now + REFRESH, failures: s.head.failures + 1 };
-        return save(e, next, [], now);
-      }
       if (!rows.length || (!restart && !rows.some(r => r.time > s.to || (e.late && r.time >= e.late)))) {
-        throw Error('结算尚未发布');
+        // 空读只安排复查，不能与网络或数据错误共用连续失败计数。
+        const empty = (s.head.empty ?? 0) + 1;
+        if (!s.to && empty > 1 && item.page === undefined && from > floor) {
+          next.from = from;
+          next.to = to;
+        }
+        next.head = { at: now + (empty > 1 ? REFRESH : 60_000), failures: 0, empty, target: to };
+        return save(e, next, [], now);
       }
       if (restart) {
         if (s.to) next.previous = s.previous ?? { from: s.from, to: s.to, boundary: s.boundary, page: s.page };
@@ -402,7 +427,7 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
         // 之后探测相邻更早窗口。只把重复空读标为可查边界，并定期重新探测。
         next.empty++;
         if (next.empty === 1) {
-          next.back = { at: now + 60_000, failures: 1 };
+          next.back = { at: now + 60_000, failures: 0 };
           return save(e, next, [], now);
         }
         if (item.page !== undefined || from === floor || next.empty >= 4) {
@@ -474,8 +499,10 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
       const host = e.host;
       if (busy.has(host) || now < (until.get(host) ?? 0) || now < (spacing.get(host) ?? 0)) continue;
       try { syncTerms(e); } catch { fault(e); break; }
-      const candidate = work(e, now);
+      const manual = e.retry && work(e, now, e.retry.lane);
+      const candidate = manual ?? work(e, now);
       if (!candidate) continue;
+      if (manual) candidate.band = -1;
       const old = hosts.get(host);
       // 每第九次无条件给最久未调度的任务。其余时间先结算、再近月、再追溯。
       const fair = (turns.get(host) ?? 0) % 9 === 8;
@@ -493,10 +520,12 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
       hostLast.set(host, serial);
       turns.set(host, (turns.get(host) ?? 0) + 1);
       const controller = e.controller = new AbortController();
+      e.active = item.lane;
       busy.add(host);
       spacing.set(host, now + 350);
       const job = collectOne(item, controller).finally(() => {
         e.controller = undefined;
+        e.active = undefined;
         busy.delete(host);
         jobs.delete(job);
       });
@@ -506,6 +535,40 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     await Promise.all(launched);
   }
 
+  function tail(e: Entry) {
+    const { head } = e.state;
+    const schedule = e.data.schedule ?? (!e.state.to && head.target ? terms(e, []) : null);
+    // 失败或空读没有推进已查水位。只标出这次实际查询所对应的末笔，不向前外推整段。
+    if (schedule && head.target && head.target > e.state.to) {
+      const due = settlementSlot(head.target - FUNDING_PUBLICATION_GRACE_MS, schedule);
+      if (due > e.state.to && due >= (e.listedAt ?? EARLIEST)) return due;
+    }
+    return e.late;
+  }
+
+  function describe(e: Entry, now: number): FundingArchiveProgress {
+    const s = e.state;
+    const restart = !s.count || needsRestart(s, now);
+    const boundary = restart ? null : s.boundary;
+    const remaining = restart ? Math.max(1, recentLeft(e, now, blankCheckpoint()))
+      : boundary ? 0 : recentLeft(e, now);
+    const unavailable = e.broken || e.ambiguous;
+    const failed = !!(s.head.failures || s.back.failures || s.repair.failures);
+    const pending = !boundary || e.hole || now >= (e.data.nextRefreshAt ?? 0);
+    const late = tail(e);
+    const fresh = s.to <= now + 5000 && now <= (e.data.freshUntil ?? 0);
+    const covered30d = !restart && !unavailable && e.covered && fresh;
+    const blocked = restart ? !!(s.head.failures || s.head.empty) : !!(s.back.failures || s.empty);
+    return {
+      exchange: e.market.exchange, remaining, boundary, gap: !!e.hole || !!late, records: s.count,
+      failed, recentBlocked: blocked, archiveBlocked: blocked, recheck: !!(s.head.empty || s.empty),
+      deepRemaining: boundary ? 0 : restart || s.previous || !e.listedAt ? null : Math.max(0, s.from - e.listedAt),
+      covered30d, short: !remaining && !covered30d
+        ? shortReason(s, e.listedAt, now, fresh, e.missing || (!!late && !s.head.failures), unavailable) : undefined,
+      state: e.data.status === 'unsupported' ? 'unsupported' : unavailable ? 'unavailable' : e.controller ? 'active'
+        : failed ? 'error' : !e.loaded ? 'pending' : pending ? 'waiting' : 'idle',
+    };
+  }
   function progress(): PerpetualFundingProgress | null {
     if (!running) return null;
     const now = clock(), archive = new Map<string, FundingArchiveProgress>(), waiting = new Set<string>();
@@ -513,23 +576,10 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     let broken = listings.size > 0 && now < ioRetry;
     for (const e of entries.values()) {
       if (!current(e)) continue;
-      const s = e.state, exchange = e.market.exchange;
-      const restart = !s.count || needsRestart(s, now);
-      const boundary = restart ? null : s.boundary;
-      const remaining = restart ? Math.max(1, recentLeft(e, now, blankCheckpoint()))
-        : boundary ? 0 : recentLeft(e, now);
-      const unsupported = e.data.status === 'unsupported';
-      const failed = s.head.failures || s.back.failures || s.repair.failures;
+      const task = describe(e, now), { exchange, boundary } = task;
       broken ||= e.broken;
-      const pending = !boundary || e.hole || now >= (e.data.nextRefreshAt ?? 0);
-      archive.set(e.key, {
-        exchange, remaining, boundary, gap: !!e.hole || !!e.late, records: s.count,
-        deepRemaining: boundary ? 0 : restart || s.previous || !e.listedAt ? null : Math.max(0, s.from - e.listedAt),
-        covered30d: !restart && !e.broken && e.covered && s.to <= now + 5000 && now <= (e.data.freshUntil ?? 0),
-        state: unsupported ? 'unsupported' : e.broken || e.ambiguous ? 'unavailable' : e.controller ? 'active' : failed ? 'error'
-          : !e.loaded ? 'pending' : pending ? 'waiting' : 'idle',
-      });
-      if (!unsupported && (!boundary || (until.get(e.host) ?? 0) > now)) waiting.add(exchange);
+      archive.set(e.key, task);
+      if (task.state !== 'unsupported' && (!boundary || (until.get(e.host) ?? 0) > now)) waiting.add(exchange);
     }
     for (const exchange of waiting) {
       const points = samples.get(exchange) ?? [];
@@ -537,10 +587,69 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
       venues.set(exchange, { speed: speed(points, 'recent', now), deepSpeed: speed(points, 'deep', now),
         cooldownUntil: until.get(hostOf(exchange)) ?? 0, stalled: now - last >= 90_000 });
     }
-    return { legs: new Map(), venues, archive, ...(broken ? { storageError } : {}) };
+    return { legs: new Map(), venues, archive, diagnostics: true, ...(broken ? { storageError } : {}) };
+  }
+
+  function earliest(e: Entry, lane: Lane) {
+    return Math.max(e.state[lane].at, until.get(e.host) ?? 0, spacing.get(e.host) ?? 0, ioRetry,
+      lane === 'head' ? e.data.nextRefreshAt ?? 0 : lane === 'repair' ? e.hole?.due ?? 0
+        : e.state.boundary === 'limit' ? e.state.probeAt : 0);
+  }
+  function canRetry(e: Entry, lane: Lane) {
+    return e.loaded && !e.broken && !e.ambiguous && !e.controller && !e.retry && e.state[lane].failures > 0
+      && (lane !== 'repair' || (e.hole && e.hole.from >= e.state.from
+        && (e.state.repair.target ?? e.hole.from) === e.hole.from));
+  }
+  function issue(e: Entry, now: number, gapPage: number): BackfillIssue {
+    const { exchange: venue, symbol, base } = e.market, s = e.state;
+    if (!isFundingArbVenueId(venue)) throw Error('未知场所');
+    const task = describe(e, now);
+    const failures = lanes.filter(lane => s[lane].failures > 0).map(lane => {
+      const reason = failureText(s[lane]);
+      const tokens = e.tokens ??= {};
+      return { stage: stages[lane], reason, count: s[lane].failures, nextAt: earliest(e, lane),
+        token: canRetry(e, lane) ? tokens[lane] ??= randomUUID() : null, queued: e.retry?.lane === lane };
+    });
+    const recheck = [s.head.empty && '最近窗口尚无新结算', s.empty && '追溯窗口未查到更早记录'].filter(Boolean).join('、');
+    const gaps = gapDetails(store, e.id, s, tail(e), e.hole?.from, e.active,
+      Math.max(until.get(e.host) ?? 0, spacing.get(e.host) ?? 0, ioRetry), gapPage);
+    return { venue, symbol, base, listedAt: e.listedAt, from: s.from || null, to: s.to || null,
+      short: task.short, limited: task.boundary === 'limit', probeAt: task.boundary === 'limit' ? earliest(e, 'back') : undefined,
+      recheck: recheck || undefined, failures, ...gaps, active: !!e.controller };
+  }
+
+  function fundingIssues(query: BackfillQuery): BackfillDetails {
+    if (!running) throw new ContractError(503, 'unavailable', '归档采集未运行');
+    const at = clock(), { venue, filter, symbol } = query;
+    const matches: Entry[] = [];
+    for (const e of entries.values()) {
+      if ((venue !== 'all' && e.market.exchange !== venue) || (symbol && e.market.symbol !== symbol)
+        || !current(e) || e.data.status === 'unsupported' || !isFundingArbVenueId(e.market.exchange)) continue;
+      const t = describe(e, at);
+      if (filter === 'failed' ? t.failed : filter === 'gaps' ? t.gap : filter === 'limited' ? t.boundary === 'limit'
+        : filter === 'recheck' ? t.recheck : filter === 'short' ? !!t.short : t.short === filter) matches.push(e);
+    }
+    matches.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+    const total = matches.length, pages = Math.max(1, Math.ceil(total / 10)), page = Math.min(query.page, pages);
+    const items = matches.slice((page - 1) * 10, page * 10).map(e => issue(e, at, query.gapPage ?? 1));
+    return { at, total, page, pages, items };
+  }
+
+  function retryFunding(input: BackfillRetry): BackfillRetryResult {
+    const e = entries.get(input.venue + ':' + input.symbol);
+    if (!running || clock() < ioRetry) throw new ContractError(503, 'unavailable', '归档采集暂不可用');
+    if (e && current(e)) {
+      const lane = lanes.find(l => e.tokens?.[l] === input.token);
+      if (lane && (canRetry(e, lane) || (e.retry?.requestId === input.requestId && e.retry.token === input.token))) {
+        // 只提升该次失败的优先级，不清除任何冷却或断点。实际请求仍由 collect 唯一派发。
+        e.retry = { lane, token: input.token, requestId: input.requestId };
+        return { queued: true, nextAt: earliest(e, lane) };
+      }
+    }
+    throw new ContractError(409, 'conflict', '合约或失败任务已变化、正在处理或已排队，请刷新明细');
   }
   return {
-    catalog, clear, progress, collect, fundingArchive: read,
+    catalog, clear, progress, collect, fundingArchive: read, fundingIssues, retryFunding,
     fundingPriority(hints: ReadonlyMap<string, number>) { priorities = hints; },
     start() {
       if (running) return;

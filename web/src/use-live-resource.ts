@@ -44,6 +44,7 @@ export const isTokenRegimeKey = (key: string) =>
 export const isFundingArbKey = (key: string) =>
   key === '/api/funding-arb/state'
   || key.startsWith('/api/funding-arb/state?')
+  || key.startsWith('/api/funding-arb/backfill?')
   || key === '/api/funding-arb/detail'
   || key.startsWith('/api/funding-arb/detail?');
 

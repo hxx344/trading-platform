@@ -1333,7 +1333,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
         </div>
       </div>
 
-      {section === 'market' && data.backfill && <BackfillPanel report={data.backfill} at={data.generatedAt} stale={stale} />}
+      {section === 'market' && data.backfill && <BackfillPanel report={data.backfill} at={data.generatedAt} stale={stale} onExpired={onExpired} />}
 
       <section ref={watchRef} className="panel funding-arb-watch" hidden={section !== 'watch'} aria-label="自选套利对监控">
         <div className="panel-heading">

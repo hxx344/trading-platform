@@ -867,6 +867,18 @@
 .aster-desk .funding-arb-backfill-head button { margin-left: auto; }
 .aster-desk .funding-arb-backfill strong { color: var(--emerald); }
 .aster-desk .funding-arb-backfill-tasks { gap: 0 var(--space-sm); }
+.aster-desk .funding-arb-backfill-tasks button {
+  padding: var(--space-xs) 0;
+  background: transparent;
+  border: 0;
+  color: var(--accent-dim);
+  font: inherit;
+  text-decoration: underline dotted;
+  text-underline-offset: .25em;
+  white-space: nowrap;
+}
+.aster-desk .funding-arb-backfill-tasks button:is(:hover,[aria-expanded="true"]) { text-decoration-style: solid; }
+.aster-desk .funding-arb-backfill-tasks button[aria-expanded="true"] { font-weight: 700; }
 .aster-desk .funding-arb-backfill-tasks:empty::after { content: "—"; }
 .aster-desk .funding-arb-backfill-summary { background: var(--surface-3); }
 .aster-desk .funding-arb-backfill-summary :is(th,strong,b) { font-size: .875rem; }
@@ -928,6 +940,33 @@
 .aster-desk .funding-arb-backfill progress::-webkit-progress-bar { background: var(--surface-5); }
 .aster-desk .funding-arb-backfill progress::-webkit-progress-value { background: var(--accent); }
 .aster-desk .funding-arb-backfill progress::-moz-progress-bar { background: var(--accent); }
+.aster-desk .funding-arb-issues {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-sm);
+  padding: var(--space-md);
+  border-left: 2px solid var(--accent);
+  background: var(--surface-1);
+}
+.aster-desk .funding-arb-issues h3 { color: var(--text-primary); font-size: .875rem; margin: 0; }
+.aster-desk .funding-arb-issues > .funding-arb-actions:first-child > span { margin-right: auto; color: var(--text-tertiary); }
+.aster-desk .funding-arb-issue {
+  display: grid;
+  grid-template-columns: minmax(10rem, 18%) minmax(0, 1fr);
+  gap: var(--space-sm);
+  border-top: 1px solid var(--border);
+  padding-top: var(--space-sm);
+}
+.aster-desk .funding-arb-issues b { color: var(--text-primary); font-size: inherit; }
+.aster-desk .funding-arb-issue-name,
+.aster-desk .funding-arb-issue-body { display: flex; flex-direction: column; gap: var(--space-xs); min-width: 0; }
+.aster-desk .funding-arb-issue-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-xs) var(--space-md);
+}
+.aster-desk .funding-arb-issue-line > button { margin-left: auto; }
 @container (max-width: 800px) {
   .aster-desk .funding-arb-backfill-head { gap: var(--space-xs) var(--space-sm); }
   .aster-desk .funding-arb-backfill-head button { order: -1; min-height: var(--control-height-lg); }
@@ -964,6 +1003,19 @@
   .aster-desk .funding-arb-backfill tr:not(.funding-arb-backfill-muted) td:last-child { grid-column: 1 / -1; }
   .aster-desk .funding-arb-backfill td:has(.funding-arb-backfill-tasks:empty) { display: none; }
   .aster-desk .funding-arb-backfill-label { display: block; font-size: .6875rem; color: var(--text-tertiary); }
+  .aster-desk .funding-arb-backfill-tasks button,
+  .aster-desk .funding-arb-issues .funding-arb-mini-btn { min-height: var(--control-height-lg); }
+  .aster-desk .funding-arb-backfill tbody tr.funding-arb-backfill-expanded { display: block; padding: 0; }
+  .aster-desk .funding-arb-backfill tbody tr.funding-arb-backfill-expanded > td { display: block; }
+  .aster-desk .funding-arb-issue { grid-template-columns: minmax(0, 1fr); }
+  .aster-desk .funding-arb-issue-name { flex-flow: row wrap; gap: var(--space-xs) var(--space-sm); }
+  .aster-desk .funding-arb-gap + .funding-arb-gap {
+    border-top: 1px solid var(--border);
+    margin-top: var(--space-xs);
+    padding-top: var(--space-sm);
+  }
+  .aster-desk .funding-arb-issues > .funding-arb-actions:first-child > span { flex-basis: 100%; }
+  .aster-desk .funding-arb-issue-line > button { margin-left: 0; }
 }
 @container (max-width: 435px) {
   .aster-desk .funding-arb-backfill-meter { grid-template-columns: minmax(0,1fr) auto; }

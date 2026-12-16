@@ -34,6 +34,7 @@ import {
 } from './store.ts';
 import {
   DEFAULT_FUNDING_ARB_QUERY,
+  type BackfillQuery, type BackfillDetails, type BackfillRetry, type BackfillRetryResult,
   VENUE_META_MAP,
   buildAllCandidatePairs,
   buildOpportunityRow,
@@ -70,6 +71,8 @@ export interface FundingArbPerpetualReader extends DepthReader {
   running(): boolean;
   liveQuotes(): readonly FundingArbRawPerpetualQuote[];
   fundingProgress?: () => PerpetualFundingProgress | null;
+  fundingIssues?: (query: BackfillQuery) => BackfillDetails;
+  retryFunding?: (input: BackfillRetry) => BackfillRetryResult;
   fundingArchive?: (key: string, full?: boolean) => PerpetualFundingLeg | undefined;
   fundingPriority?: (keys: ReadonlyMap<string, number>) => void;
   fundingHistory?: (input: unknown) => Promise<PerpetualFundingHistoryReport>;
@@ -119,6 +122,8 @@ export interface FundingArbDetailOptions extends Partial<FundingArbEconomicsPara
 }
 
 export interface FundingArbFeed {
+  fundingIssues(query: BackfillQuery): BackfillDetails;
+  retryFunding(input: BackfillRetry): BackfillRetryResult;
   stateView(query?: Partial<FundingArbStateQuery>, options?: { touch?: boolean }): FundingArbStateView;
   detailView(assetKey: string, options?: FundingArbDetailOptions): Promise<FundingArbDetailView>;
   refreshNow(signal?: AbortSignal): Promise<FundingArbRefreshResult>;
@@ -542,6 +547,20 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
 
   return {
     stateView: buildStateView,
+    fundingIssues(query) {
+      const perp = options.perpetual?.();
+      if (stopController.signal.aborted || !perp?.running() || !perp.fundingIssues) {
+        throw new ContractError(503, 'unavailable', '归档采集未运行');
+      }
+      return perp.fundingIssues(query);
+    },
+    retryFunding(input) {
+      const perp = options.perpetual?.();
+      if (stopController.signal.aborted || !perp?.running() || !perp.retryFunding) {
+        throw new ContractError(503, 'unavailable', '归档采集未运行');
+      }
+      return perp.retryFunding(input);
+    },
 
     async detailView(rawAssetKey: string, detailOpts: FundingArbDetailOptions = {}): Promise<FundingArbDetailView> {
       const parsed = parseAssetKey(rawAssetKey);

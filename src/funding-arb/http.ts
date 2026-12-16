@@ -4,10 +4,11 @@
 import { ContractError, exactKeys } from '../contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest } from '../module-routes.ts';
 import type { FundingArbAlertsView } from './alerts.ts';
-import type { FundingArbDetailOptions } from './feed.ts';
+import type { FundingArbDetailOptions, FundingArbFeed } from './feed.ts';
 import type { SaveWatchlistPairInput } from './store.ts';
 import {
   DEFAULT_FUNDING_ARB_QUERY,
+  SHORT_REASONS, type BackfillFilter, type BackfillQuery, type BackfillRetry,
   isFundingArbCategory,
   isFundingArbExecMode,
   isFundingArbHours,
@@ -28,7 +29,7 @@ import {
   type FundingArbVenueId,
 } from './types.ts';
 
-export interface FundingArbViews {
+export interface FundingArbViews extends Pick<FundingArbFeed, 'fundingIssues' | 'retryFunding'> {
   state(query?: Partial<FundingArbStateQuery>, options?: { touch?: boolean }): FundingArbStateView;
   detail(assetKey: string, options?: FundingArbDetailOptions): Promise<FundingArbDetailView>;
   refresh(signal?: AbortSignal): Promise<FundingArbRefreshResult>;
@@ -40,6 +41,40 @@ export interface FundingArbViews {
 }
 
 const ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const contractSymbol = (v: unknown): v is string => typeof v === 'string' && v.length > 0
+  && v.length <= 160 && !/[\s/?#&]/.test(v);
+
+function parseBackfillQuery(params: URLSearchParams): BackfillQuery {
+  const venue = params.get('venue') ?? 'all', filter = params.get('filter') ?? '';
+  const symbol = params.get('symbol'), gapPage = params.get('gapPage'), page = params.get('page') ?? '1';
+  const filters: BackfillFilter[] = ['failed', 'gaps', 'short', 'limited', 'recheck', ...SHORT_REASONS];
+  const validPage = (s: string) => /^[1-9]\d{0,4}$/.test(s) && Number(s) <= 10_000;
+  if ([...params.keys()].some(key => !['venue', 'filter', 'symbol', 'gapPage', 'page'].includes(key) || params.getAll(key).length > 1)
+    || (venue !== 'all' && !isFundingArbVenueId(venue)) || !filters.includes(filter as BackfillFilter)
+    || !validPage(page) || ((symbol !== null || gapPage !== null)
+      && (!contractSymbol(symbol) || !gapPage || !validPage(gapPage) || venue === 'all' || filter !== 'gaps' || page !== '1'))) {
+    throw new ContractError(400, 'invalid_input', '回补明细范围或页码无效');
+  }
+  return { venue, filter: filter as BackfillFilter, page: Number(page),
+    ...(symbol && gapPage ? { symbol, gapPage: Number(gapPage) } : {}) };
+}
+
+function parseRetry(raw: unknown): BackfillRetry {
+  const { venue, symbol, token, requestId } = exactKeys(raw, ['venue', 'symbol', 'token', 'requestId']);
+  if (!isFundingArbVenueId(venue) || !contractSymbol(symbol)
+    || typeof token !== 'string' || !ID_RE.test(token) || typeof requestId !== 'string' || !ID_RE.test(requestId)) {
+    throw new ContractError(400, 'invalid_input', '重试合约或请求编号无效');
+  }
+  return { venue, symbol, token, requestId };
+}
+
+function archiveReply(read: () => unknown): ModuleJsonReply {
+  try { return { status: 200, body: read() }; }
+  catch (error) {
+    if (error instanceof ContractError) throw error;
+    return { status: 503, body: { code: 'unavailable', message: '归档服务暂不可用，请稍后再试' } };
+  }
+}
 
 function requireSession(request: ModuleRequest): void {
   if (request.access !== 'session') {
@@ -268,6 +303,26 @@ export function fundingArbHttp(views: FundingArbViews | undefined): ModuleHttp {
     key: 'fundingArb',
     enabled: () => views !== undefined,
     routes: [
+      {
+        method: 'GET',
+        path: '/api/funding-arb/backfill',
+        handle(request) {
+          requireSession(request);
+          if (!views) return missing();
+          return archiveReply(() => views.fundingIssues(parseBackfillQuery(request.url.searchParams)));
+        },
+      },
+      {
+        method: 'POST',
+        path: '/api/funding-arb/backfill/retry',
+        async handle(request) {
+          requireSession(request);
+          if (!views) return missing();
+          const input = parseRetry(await request.readJson());
+          if (request.signal.aborted) throw new ContractError(504, 'timeout', '重试请求已取消');
+          return archiveReply(() => views.retryFunding(input));
+        },
+      },
       {
         method: 'GET',
         path: '/api/funding-arb/state',

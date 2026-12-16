@@ -39,6 +39,8 @@ export function openFundingArb(
 
   return {
     views: {
+      fundingIssues: feed.fundingIssues,
+      retryFunding: feed.retryFunding,
       state: (query, opts) => feed.stateView(query, opts),
       detail: (assetKey, opts) => feed.detailView(assetKey, opts),
       refresh: signal => feed.refreshNow(signal),

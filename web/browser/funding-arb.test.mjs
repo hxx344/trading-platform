@@ -8,7 +8,7 @@ import { legIdentity } from '../../src/funding-arb/tracking.ts';
 import { openFundingArbStore } from '../../src/funding-arb/store.ts';
 import { FUNDING_ARB_STEP_MS, fundingArbBucketFloor } from '../../src/funding-arb/types.ts';
 import { registerModuleHttp } from '../../src/module-routes.ts';
-import { launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
+import { json, lateReply, launchBrowser, mobile, nextRequest, openPage, serve, viewport } from './fixture.mjs';
 
 let browser;
 before(async () => {
@@ -33,8 +33,12 @@ function marketProgress() {
   add('binance', 'BTCUSDT', 'pending', 32);
   add('binance', 'SHORTUSDT', 'idle', 0, false, 'listing');
   add('bybit', 'CAPUSDT', 'waiting', 0, true);
-  add('bybit', 'PENDUSDT', 'error', 0); // 近期查完，刷新失败，单列失败。
+  add('bybit', 'PENDUSDT', 'error', 0); // 近期查完，刷新失败，缺结算记录，同时进入三个集合。
   add('bybit', 'SHORTUSDT', 'waiting', 32);
+  archive.get('bybit:PENDUSDT').short = 'missing';
+  archive.get('bybit:SHORTUSDT').recheck = true;
+  archive.get('binance:SHORTUSDT').short = 'new';
+  add('kraken', 'PF_XBTUSD', 'idle', 0, true, 'listing');
   add('lighter', 'CAP', 'waiting', 24);
   // 其余合约只在目录内，覆盖超过旧缓存上限的场所和不支持的计价币。
   for (let i = 0; i < 512; i++) {
@@ -44,7 +48,7 @@ function marketProgress() {
   for (let i = 0; i < 64; i++) add('okx', `O${i}-USDT-SWAP`, 'idle', 0, true, 'listing');
   add('okx', 'ABC-USD-SWAP', 'unsupported', 32);
   for (let i = 0; i < 16; i++) add('bitget', `B${i}USDT`, i ? 'waiting' : 'unavailable', 32);
-  return { legs: new Map(), archive, venues: new Map([
+  return { legs: new Map(), archive, diagnostics: true, venues: new Map([
     ['binance', { speed: 24 * day / 120_000, cooldownUntil: 0, stalled: false }],
     ['gate', { speed: null, deepSpeed: 48 * day / 60_000, cooldownUntil: 0, stalled: false }],
   ]) };
@@ -54,6 +58,7 @@ async function startFundingArbSite(t, size, fundingProgress = marketProgress) {
   const clock = Date.UTC(2026, 11, 15, 10, 0, 0);
   const latestBucket = fundingArbBucketFloor(clock);
   const sentTests = [];
+  const diagnostics = mockIssues(clock);
   let feedRef;
 
   const site = await serve(t, async h => {
@@ -86,12 +91,14 @@ async function startFundingArbSite(t, size, fundingProgress = marketProgress) {
       now: () => clock,
       asyncHydrate: false,
       perpetual: () => ({
+        fundingIssues: diagnostics.fundingIssues,
+        retryFunding: diagnostics.retryFunding,
         running: () => true,
         liveQuotes: () => [
           { exchange: 'binance', symbol: 'CAPUSDT', base: 'CAP', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.82 / 1095, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 2_000, bid: 0.4125, ask: 0.4127, mark: 0.4126, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
           { exchange: 'bybit', symbol: 'CAPUSDT', base: 'CAP', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.14 / 1095, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 2_000, bid: 0.4119, ask: 0.4121, mark: 0.4120, bidAskAt: clock - 1_000, markAt: clock - 1_000, takerFeeRate: 0.00055, takerFeeAt: clock - 2_000, takerFeeSource: 'bybit-standard' },
           { exchange: 'lighter', symbol: 'CAP', base: 'CAP', quoteCurrency: 'USDC', assetClass: 'crypto', fundingRate: -0.08 / 8760, fundingIntervalHours: 1, nextFundingAt: clock + 1_800_000, fundingAt: clock - 2_000, bid: 0.4118, ask: 0.4120, mark: 0.4119, bidAskAt: clock - 1_000, markAt: clock - 1_000, takerFeeRate: 0.0002, takerFeeAt: clock - 2_000, takerFeeSource: 'lighter-standard' },
-          { exchange: 'kraken', symbol: 'PF_BTCUSD', base: 'BTC', quoteCurrency: 'USD', assetClass: 'crypto', fundingRate: 0.00001, fundingIntervalHours: 1, nextFundingAt: clock + 1_800_000, fundingAt: clock - 2_000, bid: 95_000, ask: 95_010, mark: 95_005, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
+          { exchange: 'kraken', symbol: 'PF_XBTUSD', base: 'BTC', quoteCurrency: 'USD', assetClass: 'crypto', fundingRate: 0.00001, fundingIntervalHours: 1, nextFundingAt: clock + 1_800_000, fundingAt: clock - 2_000, bid: 95_000, ask: 95_010, mark: 95_005, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
           { exchange: 'binance', symbol: 'BTCUSDT', base: 'BTC', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.00025, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 2_000, bid: 95_005, ask: 95_008, mark: 95_006, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
           { exchange: 'bybit', symbol: 'PENDUSDT', base: 'PEND', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.00001, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 2_000, bid: 1.0, ask: 1.0004, mark: 1.0002, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
           { exchange: 'binance', symbol: 'PENDUSDT', base: 'PEND', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.0004, fundingIntervalHours: 8, nextFundingAt: clock + 3_600_000, fundingAt: clock - 2_000, bid: 1.0, ask: 1.0004, mark: 1.0002, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
@@ -119,7 +126,7 @@ async function startFundingArbSite(t, size, fundingProgress = marketProgress) {
               };
               continue;
             }
-            const hours = exchange === 'lighter' ? 1 : 8;
+            const hours = ['lighter', 'kraken'].includes(exchange) ? 1 : 8;
             const ann = exchange === 'binance' ? 0.60 : exchange === 'lighter' ? -0.10 : 0.20;
             const records = [];
             for (let time = coverage.from; time <= clock; time += hours * 3_600_000) {
@@ -173,6 +180,8 @@ async function startFundingArbSite(t, size, fundingProgress = marketProgress) {
 
     return {
       moduleHttp: registerModuleHttp([fundingArbHttp({
+        fundingIssues: query => feed.fundingIssues(query),
+        retryFunding: body => feed.retryFunding(body),
         state: (q, opts) => feed.stateView(q, opts),
         detail: (k, opts) => feed.detailView(k, opts),
         refresh: s => feed.refreshNow(s),
@@ -188,7 +197,7 @@ async function startFundingArbSite(t, size, fundingProgress = marketProgress) {
 
   const page = await openPage(t, browser, site, size);
   await page.clock.setFixedTime(new Date(clock));
-  return { site, page, sentTests, feed: feedRef };
+  return { site, page, sentTests, feed: feedRef, diagnostics };
 }
 
 async function captureFundingArb(page, name) {
@@ -209,7 +218,118 @@ async function assertCleanLayout(page, label) {
   assert.equal(stats.inlineStyles, 0, `${label} 业务 DOM 不得出现内联 style=`);
 }
 
+// 明细只在点击后加载。用不同的近期失败、旧档缺口、空窗和查询边界检验各入口是否传对范围。
+const issuesUrl = /\/api\/funding-arb\/backfill\?/;
+function mockIssues(at) {
+  const hour = 3_600_000;
+  const requests = [], retries = [];
+  const token = 'a1a0db25-b10d-4efc-933c-9e6dc0d3ccba';
+  const template = {
+    venue: 'bybit', symbol: 'PENDUSDT', base: 'PEND', listedAt: null, from: at - 768 * hour, to: at, limited: false,
+    failures: [], gaps: [], gapTotal: 0, gapPage: 1, gapPages: 1, active: false,
+  };
+  function fundingIssues(query) {
+    requests.push(query);
+    const gapPage = query.gapPage ?? 1;
+    const gaps = gapPage === 1 ? Array.from({ length: 5 }, (_, i) => ({
+      from: at - (42 + i * 48) * hour, to: at - (26 + i * 48) * hour, interval: 8 * hour, count: 3,
+      reason: i ? '多次复查仍未补齐，可能受接口可查范围限制' : '修复读取失败，等待重试',
+      checks: i + 1, nextAt: at + hour,
+    })) : [{ from: at - 900 * hour, to: at - 800 * hour, interval: null, count: null,
+      reason: '旧档待接回，暂缓修复', checks: null, nextAt: null }];
+    const missing = { ...template, short: 'missing', gapTotal: 6, gapPage, gapPages: 2, gaps,
+      failures: [{ stage: '缺口修复', reason: '交易所限流 · HTTP 429', count: 3, nextAt: at + hour,
+        token: retries.length ? null : token, queued: !!retries.length }] };
+    const listed = { ...template, venue: 'binance', symbol: 'SHORTUSDT', base: 'SHORT', listedAt: at - 8 * hour,
+      from: at - 8 * hour, short: 'new' };
+    const number = query.page;
+    const items = query.filter === 'recheck' ? [{ ...template, symbol: 'SHORTUSDT', base: 'SHORT', recheck: '最近窗口尚无新结算' }]
+      : query.filter === 'limited' ? Array.from({ length: 10 }, (_, i) => {
+        const base = 'G' + ((number - 1) * 10 + i);
+        return { ...template, venue: 'gate', symbol: base + '_USDT', base, limited: true, probeAt: at + 24 * hour };
+      }) : query.filter === 'short' && query.venue === 'all' ? [listed, missing]
+      : query.filter === 'new' || query.venue === 'binance' ? [listed] : [missing];
+    const total = query.filter === 'limited' ? 128 : items.length;
+    return { at, total, page: number, pages: Math.ceil(total / 10), items };
+  }
+  function retryFunding(input) {
+    retries.push(input);
+    return { queued: true, nextAt: at + hour };
+  }
+  return { requests, retries, token, fundingIssues, retryFunding };
+}
+
 describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
+  for (const size of [viewport, mobile]) test(`回补明细 ${size.width}：按需、竞态、分类、两层分页与单份重试`, async t => {
+    const { site, page, diagnostics: { requests, retries, token } } = await startFundingArbSite(t, size);
+    await page.goto(`${site.origin}/#/funding-arb`);
+    const panel = page.getByRole('region', { name: '全市场回补进度' });
+    const issues = panel.locator('.funding-arb-issues');
+    const open = name => panel.getByRole('button', { name, exact: true }).click();
+    await panel.waitFor();
+    assert.deepEqual(requests, []);
+    await open('全市场 失败重试 1');
+    await issues.getByText(/交易所限流 · HTTP 429/).waitFor();
+    assert.deepEqual(requests.at(-1), { venue: 'all', filter: 'failed', page: 1 });
+    assert.match(await issues.innerText(), /PEND · Bybit[\s\S]*PENDUSDT[\s\S]*连续失败 3 次[\s\S]*最早重试 2026-12-15 11:00:00/);
+    await assertCleanLayout(page, '失败明细');
+    if (process.env.TP_FUNDING_ARB_SHOTS) {
+      await issues.screenshot({ path: join(process.env.TP_FUNDING_ARB_SHOTS, `issues-${size.width}.png`), caret: 'initial' });
+    }
+    const retryName = '重试 Bybit PENDUSDT 缺口修复';
+    const conflict = await nextRequest(page, '**/api/funding-arb/backfill/retry');
+    await open(retryName);
+    const rejected = await conflict.taken;
+    await json(rejected, { code: 'conflict' }, 409);
+    await issues.getByText(/合约或任务状态已变化/).waitFor();
+    const network = await nextRequest(page, '**/api/funding-arb/backfill/retry');
+    await open(retryName);
+    const lost = await network.taken;
+    const { requestId } = lost.request().postDataJSON();
+    assert.notEqual(requestId, rejected.request().postDataJSON().requestId);
+    assert.equal(lost.request().headers()['x-pa-executor'], '1');
+    assert.ok(requestId && await panel.getByRole('button', { name: retryName }).isDisabled());
+    await lost.abort('failed');
+    await issues.getByText(/排队结果未知/).waitFor();
+    await open(retryName);
+    await issues.getByText('已排队', { exact: true }).waitFor();
+    assert.deepEqual(retries, [{ venue: 'bybit', symbol: 'PENDUSDT', token, requestId }]);
+    await open('Bybit 失败重试 1');
+    await issues.getByText('已排队', { exact: true }).waitFor();
+    assert.deepEqual(requests.at(-1), { venue: 'bybit', filter: 'failed', page: 1 });
+    await open('Bybit 缺口 1');
+    await issues.getByText(/预计缺失 2026-12-13 16:00:00 至 2026-12-14 08:00:00 · 3 笔 · 每 8 小时/).waitFor();
+    assert.match(await issues.innerText(), /待修复 6 段[\s\S]*已复查 2 次/);
+    await open('下一页');
+    await issues.getByText('旧档待接回，暂缓修复').waitFor();
+    assert.deepEqual(requests.at(-1), { venue: 'bybit', filter: 'gaps', page: 1, symbol: 'PENDUSDT', gapPage: 2 });
+    assert.doesNotMatch(await issues.innerText(), /预计缺失|\d+ 笔/);
+    await open('返回合约列表');
+    await issues.getByText('待修复 6 段').waitFor();
+    await open('全市场 30 天不足 2');
+    await issues.getByText(/近期已查 581 份，其中 2 份/).waitFor();
+    await open('上市未满 30 天 1');
+    await issues.getByText('SHORTUSDT').waitFor();
+    assert.deepEqual(requests.at(-1), { venue: 'all', filter: 'new', page: 1 });
+    assert.equal(await issues.locator('article').count(), 1);
+    await assertCleanLayout(page, '历史不足');
+    const held = await nextRequest(page, issuesUrl);
+    await open('结算记录缺失 1');
+    const old = await held.taken;
+    await open('Bybit 空窗复查 1');
+    await issues.getByText('最近窗口尚无新结算').waitFor();
+    await lateReply(old, { at: 0, total: 0, page: 1, pages: 1, items: [] });
+    assert.equal(await issues.getByRole('button', { name: /重试/ }).count(), 0);
+    assert.match(await issues.innerText(), /最近窗口尚无新结算/);
+    await open('Gate 接口受限 128');
+    await issues.getByText('G0_USDT').waitFor();
+    await open('下一页');
+    await issues.getByText('G10_USDT').waitFor();
+    assert.deepEqual(requests.at(-1), { venue: 'gate', filter: 'limited', page: 2 });
+    await open('关闭明细');
+    assert.equal(await issues.count(), 0);
+  });
+
   test('桌面 1280×800：总览筛选、自选 CRUD、更优腿详情走势、已结算核验、飞书告警与严格 CSP', async t => {
     const { site, page, sentTests, feed } = await startFundingArbSite(t, viewport);
     await page.goto(`${site.origin}/#/funding-arb`);
@@ -233,16 +353,17 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     assert.match(await binance.innerText(), /在补 1[\s\S]*30 天不足 1/);
     const bybit = await progress.getByRole('row', { name: /Bybit/ }).innerText();
     assert.match(bybit, /失败重试 1[\s\S]*缺口 1/);
-    assert.doesNotMatch(bybit, /30 天不足/);
+    assert.match(bybit, /30 天不足 1[\s\S]*空窗复查 1/);
     assert.match(await progress.getByRole('row', { name: /^Lighter/ }).innerText(), /测速中/);
-    assert.match(await progress.getByRole('row', { name: /Kraken/ }).innerText(), /不支持历史/);
+    assert.match(await progress.getByRole('row', { name: /Kraken/ }).innerText(), /增量更新[\s\S]*1\/1/);
+    assert.match(await progress.getByRole('row', { name: /Variational/ }).innerText(), /不支持历史[\s\S]*当前和预测费率/);
     assert.match(await progress.getByRole('row', { name: /Gate/ }).innerText(),
       /追溯中[\s\S]*512\/512[\s\S]*75%[\s\S]*384\/512[\s\S]*剩 128[\s\S]*约 2\.1 小时[\s\S]*接口受限 128/);
     assert.match(await progress.getByRole('row', { name: /OKX/ }).innerText(), /增量更新[\s\S]*64\/64[\s\S]*不支持 1/);
     assert.match(await progress.getByRole('row', { name: /Bitget/ }).innerText(), /不可用 1/);
     const summary = progress.locator('.funding-arb-backfill-summary');
-    assert.match(await summary.innerText(), /580\/600[\s\S]*剩 20[\s\S]*578\/600[\s\S]*450\/600[\s\S]*剩 150/);
-    assert.equal(await progress.getByRole('progressbar', { name: '全市场 近 32 天回补进度' }).getAttribute('max'), '600');
+    assert.match(await summary.innerText(), /回补中 · 1 个待重试[\s\S]*581\/601[\s\S]*剩 20[\s\S]*仅 2 份 · 约 5 分钟[\s\S]*579\/601[\s\S]*451\/601[\s\S]*剩 150[\s\S]*仅 128 份 · 约 2\.1 小时/);
+    assert.equal(await progress.getByRole('progressbar', { name: '全市场 近 32 天回补进度' }).getAttribute('max'), '601');
     if (process.env.TP_FUNDING_ARB_SHOTS) {
       await progress.screenshot({ path: join(process.env.TP_FUNDING_ARB_SHOTS, 'backfill-1280.png') });
     }
@@ -288,11 +409,11 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     const historicalPayback = await capRow.getByText(/^回本 /).innerText();
     assert.match(historicalPayback, /[\d.]+ 天/);
 
-    // 3) Kraken BTC 显示“暂不支持结算”且不得生成原生跳转；PEND 显示“回补中”；SHORT 显示“历史不足”
+    // 3) Kraken BTC 可核对结算且不得生成原生跳转；PEND 显示“回补中”；SHORT 显示“历史不足”
     const btcRow = page.locator('section[aria-label="全市场跨所资金费机会榜"] tbody tr', { hasText: 'BTC' }).first();
     await btcRow.waitFor();
     assert.equal(await btcRow.locator('a[href^="#/native-spread/"]').count(), 0, '含 Kraken 组合不得生成原生套利跳转');
-    assert.match(await btcRow.innerText(), /暂不支持结算[\s\S]*回退实时费差/);
+    assert.match(await btcRow.innerText(), /\+40\.0%\s*已结算[\s\S]*按已结算均值/);
 
     const pendRow = page.locator('section[aria-label="全市场跨所资金费机会榜"] tbody tr', { hasText: 'PEND' }).first();
     await pendRow.waitFor();
@@ -445,6 +566,7 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     const text = await panel.getByRole('row', { name: /Binance/ }).innerText();
     assert.match(text, /2\/4[\s\S]*暂停估时/);
     assert.doesNotMatch(await panel.innerText(), /约 \d/);
+    assert.equal(await panel.getByRole('button', { name: /失败重试/ }).count(), 0);
   });
 
   test('移动端 390×844：总览与单币详情无横向溢出、无内联样式与严格 CSP', async t => {
@@ -456,7 +578,7 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     const panel = page.getByRole('region', { name: '全市场回补进度' });
     assert.ok(await panel.getByRole('progressbar', { name: 'Binance 近 32 天回补进度' }).isVisible());
     assert.ok(await panel.getByRole('progressbar', { name: 'Gate 全部历史归档进度' }).isVisible());
-    assert.ok(await panel.getByText('约 5 分钟', { exact: true }).isVisible());
+    assert.ok(await panel.getByRole('row', { name: /^Binance/ }).getByText('约 5 分钟', { exact: true }).isVisible());
     assert.equal(await panel.evaluate(el => el.scrollWidth - el.clientWidth), 0);
     if (process.env.TP_FUNDING_ARB_SHOTS) {
       await panel.screenshot({ path: join(process.env.TP_FUNDING_ARB_SHOTS, 'backfill-390.png') });

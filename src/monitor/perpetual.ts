@@ -409,7 +409,8 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
 
   return {
     running: (): boolean => running,
-    ...(archive ? { fundingArchive: archive.fundingArchive, fundingPriority: archive.fundingPriority } : {}),
+    ...(archive ? { fundingArchive: archive.fundingArchive, fundingPriority: archive.fundingPriority,
+      fundingIssues: archive.fundingIssues, retryFunding: archive.retryFunding } : {}),
     /**
      * O7 (docs/oil.md section 12): one contract's committed best bid and ask with their time (the earlier of the venue's bid and
      * ask times), for the oil and hynix book readers; null while stopped or without a book. Read only.

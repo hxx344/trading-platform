@@ -467,6 +467,17 @@ run_release "$tmp/a" --version "$original_tag" --upgrade-from v9999.0.2 && statu
 check '页面即使提供当前起始版本也不能降级' '[[ $status -ne 0 && "$(readlink -f "$TP_APP_DIR/current")" == "$second" ]] && grep -q "须高于已装版本" "$tmp/out"'
 run_release "$tmp/a" --latest-version "$original_tag" && status=0 || status=$?
 check '引导器解析的 latest 不得自动降级' '[[ $status -ne 0 && "$(readlink -f "$TP_APP_DIR/current")" == "$second" ]] && grep -q "低于已装版本" "$tmp/out"'
+mv "$TP_APP_DIR/current" "$TP_APP_DIR/current.saved"
+run_release "$tmp/a" --latest-version "$original_tag" && status=0 || status=$?
+check '修复安装缺失 current 仍使用持久部署记录防降级' '[[ $status -ne 0 && ! -L "$TP_APP_DIR/current" ]] && grep -q "低于已装版本" "$tmp/out"'
+ln -s "$first" "$TP_APP_DIR/current"
+run_release "$tmp/a" --latest-version "$original_tag" && status=0 || status=$?
+check '过时的 current 不能覆盖更新的部署记录' '[[ $status -ne 0 && "$(cat "$TP_APP_DIR/.deployment/current")" == "$second" ]] && grep -q "低于已装版本" "$tmp/out"'
+mv -Tf "$TP_APP_DIR/current.saved" "$TP_APP_DIR/current"
+mv "$second/VERSION" "$second/VERSION.saved"
+run_release "$tmp/b" --latest-version v9999.0.2 && status=0 || status=$?
+mv "$second/VERSION.saved" "$second/VERSION"
+check '已装目录缺 VERSION 拒绝默认安装' '[[ $status -ne 0 ]] && grep -q "无法读取已装版本" "$tmp/out"'
 run_release "$tmp/a" --version "$original_tag" && status=0 || status=$?
 check '命令行显式指定 --version 可装回上一版本' '[[ $status -eq 0 && "$(readlink -f "$TP_APP_DIR/current")" == "$first" ]]'
 
@@ -797,6 +808,10 @@ SH
   chmod +x "$tmp/bin/curl"
   PATH="$tmp/bin:$PATH" bash "$package/install-mev-worker.sh" >"$tmp/out" 2>&1 && status=0 || status=$?
   check 'MEV Worker 拒绝 latest 返回较早的签名版本' '[[ $status -ne 0 ]] && grep -q "低于已装版本" "$tmp/out"'
+  mv "$mw_app/current" "$mw_app/current.saved"
+  PATH="$tmp/bin:$PATH" bash "$package/install-mev-worker.sh" >"$tmp/out" 2>&1 && status=0 || status=$?
+  mv -Tf "$mw_app/current.saved" "$mw_app/current"
+  check 'MEV Worker 有安装标记但缺少 current 拒绝默认安装' '[[ $status -ne 0 ]] && grep -q "无法读取已装版本" "$tmp/out"'
   printf 'bad-token\n' | bash "$package/install-mev-worker.sh" --package "$package" --control-token-stdin >"$tmp/out" 2>&1 && status=0 || status=$?
   check 'install-mev-worker.sh 校验失败时保留原密钥文件' '[[ $status -ne 0 ]] && ! grep -q "bad-token" "$mw_etc/secrets.json"'
   mw_token2=mev_ctrl_token_rotated_9876543210abcdefghijklmnopqrstuvwxyz

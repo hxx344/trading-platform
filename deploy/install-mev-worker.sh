@@ -304,8 +304,10 @@ else
 fi
 verify_release_manifest "$work_dir" "$legacy_pin"
 # The bootstrap pins the resolved latest tag. Only an explicit --version or --package allows a downgrade.
-if ((!explicit_version)) && [[ -z $package_dir && -f "$APP_DIR/current/VERSION" ]]; then
-  read -r installed_tag _ <"$APP_DIR/current/VERSION" || fail '读取已装版本失败。'
+if ((!explicit_version)) && [[ -z $package_dir && ( -e "$APP_DIR/current" || -L "$APP_DIR/current" || -e "$APP_DIR/.mev-worker-applied-sha256" ) ]]; then
+  if [[ ! -f "$APP_DIR/current/VERSION" || -L "$APP_DIR/current/VERSION" ]] || ! read -r installed_tag _ <"$APP_DIR/current/VERSION"; then
+    fail '无法读取已装版本，请核对部署后显式指定 --version 或 --package。'
+  fi
   [[ $installed_tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail '已装版本格式无效。'
   printf '%s\n' "$installed_tag" "$release_version" | LC_ALL=C sort -V -C || fail "最新发布 $release_version 低于已装版本 $installed_tag，回退请显式指定 --version。"
 fi

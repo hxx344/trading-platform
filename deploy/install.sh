@@ -754,10 +754,31 @@ else
   fi
   verify_release_manifest "$work_dir" "$legacy_pin"
   # The bootstrap pins the resolved latest tag. Only an explicit --version or --package allows a downgrade.
-  if ((!explicit_version)) && [[ -z $package_dir && -f "$APP_DIR/current/VERSION" ]]; then
-    read -r installed_tag _ <"$APP_DIR/current/VERSION" || fail '读取已装版本失败。'
-    [[ $installed_tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail '已装版本格式无效。'
-    printf '%s\n' "$installed_tag" "$release_version" | LC_ALL=C sort -V -C || fail "最新发布 $release_version 低于已装版本 $installed_tag，回退请显式指定 --version。"
+  if ((!explicit_version)) && [[ -z $package_dir ]]; then
+    # A repair can encounter a lost or stale current link. The persisted activation record
+    # and the link independently constrain the default target, even if they disagree.
+    check_installed_version() {
+      local dir=$1 installed_tag
+      if [[ ! -f "$dir/VERSION" || -L "$dir/VERSION" ]] || ! read -r installed_tag _ <"$dir/VERSION"; then
+        fail '无法读取已装版本，请核对部署后显式指定 --version 或 --package。'
+      fi
+      [[ $installed_tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail '已装版本格式无效。'
+      printf '%s\n' "$installed_tag" "$release_version" | LC_ALL=C sort -V -C || fail "最新发布 $release_version 低于已装版本 $installed_tag，回退请显式指定 --version。"
+    }
+    if [[ -e "$APP_DIR/.deployment" || -L "$APP_DIR/.deployment" ]]; then
+      record="$APP_DIR/.deployment/current"
+      if [[ ! -f $record || -L $record ]] || ! read -r recorded_root <"$record"; then
+        fail '无法核对部署记录，请显式指定 --version 或 --package。'
+      fi
+      [[ "$recorded_root" == "$APP_DIR/releases/"* && "$(readlink -f -- "$recorded_root")" == "$recorded_root" ]] ||
+        fail '部署记录中的程序目录不可用。'
+      check_installed_version "$recorded_root"
+    elif [[ ! -d "$APP_DIR/current" && ( -L "$APP_DIR/executor" || -L "$APP_DIR/control" ) ]]; then
+      fail '已装组件缺少部署记录，请核对后显式指定 --version 或 --package。'
+    fi
+    if [[ -e "$APP_DIR/current" || -L "$APP_DIR/current" ]]; then
+      check_installed_version "$APP_DIR/current"
+    fi
   fi
   # 页面助手和安装器分别下载清单，两次读到的内容必须完全一致。
   if [[ -v TP_VERIFIED_SUMS_SHA256 ]]; then

@@ -176,16 +176,18 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
                 }
                 if (event.type === 'quotePatches') {
                   const quotes: PerpetualQuote[] = [];
+                  const fundingTimes: (number | null)[] = [];
                   const bookTimes: ([number, number] | null)[] = [];
                   for (let i = 0; i < event.patches.length; i++) {
-                    const [key, set, unset, bookTime] = event.patches[i]!;
+                    const [key, set, unset, bookTime, fundingTime] = event.patches[i]!;
                     const next = applyIpcPerpetualQuote(hydratedQuotes.get(key), set, unset);
                     hydratedQuotes.set(key, next);
                     quotes.push(next);
                     bookTimes.push(bookTime);
+                    fundingTimes.push(fundingTime ?? null);
                   }
                   for (const key of event.removed) hydratedQuotes.delete(key);
-                  receive({ type: 'quotes', quotes, removed: event.removed, bookTimes });
+                  receive({ type: 'quotes', quotes, removed: event.removed, bookTimes, fundingTimes });
                   return;
                 }
                 receive(event);

@@ -9,6 +9,7 @@ import { checkQuoteFresh, reject, type Confirm, type Quote } from '../src/contra
 import { createExecutor, DEFAULT_BUDGETS } from '../src/executor.ts';
 import type { NativeOpenStrategyId, NativeTicket } from '../src/native-contracts.ts';
 import { createNativeRules } from '../src/native-spread/rules.ts';
+import { decodeRule } from '../src/native-spread/records.ts';
 import { fundingSignal } from '../src/native-spread/funding-guard.ts';
 import type { PerpetualQuote } from '../src/vendor/perpetual-types.ts';
 import { SIM_ACCOUNTS } from '../src/simulation.ts';
@@ -160,13 +161,18 @@ test('资金费开仓须同合约新鲜信号，预览期间回落不受理，�
     await assert.rejects(h.ex.nativePreview(automation(f), SESSION), { code: 'native_funding' });
   }
   const unavailable = await h.ex.nativePreview(guarded, SESSION);
-  assert.throws(() => h.ex.startNative(confirm(unavailable.id), SESSION), { code: 'native_funding' });
+  const declined = confirm(unavailable.id);
+  assert.throws(() => h.ex.startNative(declined, SESSION), { code: 'native_preview' });
+  assert.equal(h.ex.nativeTradeRequestStatus('native-start', declined.requestId, SESSION).state, 'rejected');
   controls.funding = { identity: 'first', gapPct: 25 };
+  assert.throws(() => h.ex.startNative(declined, SESSION), { code: 'native_preview' });
+  assert.equal(h.ex.nativeState().rules.length, 0);
   const plan = await h.ex.nativePreview(guarded, SESSION);
   h.ex.startNative(confirm(plan.id), SESSION);
   const stored = JSON.parse(String(h.store.db.prepare('SELECT json FROM native_spread_rules WHERE id=?').get(plan.id)!.json));
   assert.equal(stored.phase, 'review');
   assert.deepEqual(stored.ticket.automation, oldAutomation);
+  assert.equal(decodeRule(JSON.stringify({ ...stored, fundingIdentity: undefined }), 0, 1).phase, 'review');
   controls.restart();
   await sample(h);
   assert.equal(controls.submitted.length, 0);
@@ -178,6 +184,16 @@ test('资金费开仓须同合约新鲜信号，预览期间回落不受理，�
   controls.funding = { identity: 'first', gapPct: 30 };
   await sample(h);
   assert.equal(controls.submitted.length, 1);
+  const json = String(h.store.db.prepare('SELECT json FROM native_spread_rules WHERE id=?').get(plan.id)!.json);
+  const working = JSON.parse(json);
+  assert.equal(working.phase, 'working');
+  assert.equal(working.stopping, true);
+  assert.equal(working.pending.jobId, h.ex.nativeState().jobs[0]!.id);
+  assert.equal(working.ticket.automation.funding, undefined);
+  const generation = working.fundingGuard.continuing.generation;
+  assert.equal(decodeRule(json, 0, generation + 1).stopping, false);
+  assert.equal(decodeRule(json, 0, generation + 2).stopping, true);
+  assert.equal(decodeRule(JSON.stringify({ ...working, fundingIdentity: undefined }), 0, generation).stopping, true);
   assert.equal((await settle(h, h.ex.nativeState().jobs[0]!.id)).status, 'completed');
   controls.restart();
   await sample(h);
@@ -197,6 +213,19 @@ test('资金费开仓须同合约新鲜信号，预览期间回落不受理，�
   assert.equal((await settle(h, close.id)).status, 'completed');
   await sample(h);
   assert.equal(h.ex.nativeState().rules[0]!.phase, 'ended');
+}));
+
+test('同名股票永续不能启用资金费条件，拒绝请求留有回执', () => fixture(async (h, controls) => {
+  controls.funding = { identity: 'first', gapPct: 42 };
+  for (const connector of [h.binance, h.bybit]) {
+    const contract = connector.instruments.get(manual.symbol)!;
+    connector.instruments.set(manual.symbol, { ...contract, assetClass: 'equity' });
+  }
+  const preview = await h.ex.nativePreview(guarded, SESSION);
+  const command = confirm(preview.id);
+  assert.throws(() => h.ex.startNative(command, SESSION), { code: 'native_preview' });
+  assert.equal(h.ex.nativeTradeRequestStatus('native-start', command.requestId, SESSION).state, 'rejected');
+  assert.equal(controls.submitted.length, 0);
 }));
 
 test('资金费缺失仍能按常规价差平仓，合约换代不新开', () => fixture(async (h, controls) => {
@@ -229,6 +258,10 @@ test('资金费信号按各腿周期计算，拒绝过期、错币、错约和�
     bid: 2, ask: 3, mark: 2, last: 2, fundingRate: 0.0001, fundingIntervalHours: exchange === 'binance' ? 8 : 1,
   });
   assert.ok(Math.abs(fundingSignal(manual, read, now)!.gapPct - 76.65) < 1e-8);
+  const rollover = (e: string, s: string, age: number) => e === 'bybit'
+    ? { ...read(e,s), fundingAt: now - age, nextFundingAt: now + 3_600_000 - 5_000 } : read(e,s);
+  assert.equal(fundingSignal(manual, (e,s) => rollover(e,s,10_000), now), null);
+  assert.ok(fundingSignal(manual, (e,s) => rollover(e,s,1_000), now));
   for (const patch of [{ fundingAt: now - 120_001 }, { nextFundingAt: now }, { quoteCurrency: 'USDC' }, { delisting: true }, { symbol: 'XBTUSDT' }, { multiplier: 10 }]) {
     assert.equal(fundingSignal(manual, (e, s) => ({ ...read(e, s), ...patch }), now), null);
   }

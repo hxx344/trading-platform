@@ -29,7 +29,7 @@ interface VenueState {
   funding: Map<string, FundingObservation>;
 }
 interface BookSide { connection: Connection; at: number; source: number | null }
-interface FundingObservation { connectionId: number; sourceAt: number | null; receivedAt: number; transport: 'ws' | 'rest' }
+interface FundingObservation { rate: number; connectionId: number; sourceAt: number | null; receivedAt: number; transport: 'ws' | 'rest' }
 interface Connection { id: number; exchange: string; socket: SocketLike | null; timers: Set<ReturnType<typeof setTimeout>>; closed: boolean; lastMessageAt: number; lastQuoteAt: number; snapshotController?: AbortController; dispose(): void }
 interface PollBudget { startedAt: number; sent: number; nextAt: number; blockedUntil: number; failures: number }
 type GenerationSpec = PerpetualSpec & { generation: number };
@@ -56,7 +56,7 @@ export interface FeedHealth { sampledAt: number; cpuPercent: number; eventLoopP9
 export type FeedEvent =
   | { type: 'reset' }
   | { type: 'catalog'; exchange: string; first: boolean; last: boolean; markets: PerpetualMarket[] }
-  | { type: 'quotes'; quotes: PerpetualQuote[]; removed: string[]; bookTimes: ([number, number] | null)[] }
+  | { type: 'quotes'; quotes: PerpetualQuote[]; removed: string[]; bookTimes: ([number, number] | null)[]; fundingTimes?: (number | null)[] }
   | { type: 'venues'; venues: FeedVenue[]; connections: number; health?: FeedHealth };
 export type SubscribeFeed = (receive: (event: FeedEvent) => void, down: () => void) => () => void;
 
@@ -105,20 +105,30 @@ export function createPerpetualFeed({
     }
   }
   function publishQuotes(keys: Iterable<string>, emit: (event: FeedEvent) => void): void {
+    // A book socket can outlive the socket that supplied the rate. Bind the published
+    // rate (not a pending update) to an active source, including during re-subscription.
+    let active: Set<number> | undefined;
+    let fundingTimes: (number | null)[] = [];
     let updated: PerpetualQuote[] = [], removed: string[] = [], bookTimes: ([number, number] | null)[] = [];
     for (const key of keys) {
       const quote = quotes.get(key);
       if (quote) {
         updated.push(quote);
+        const observation = states.get(quote.exchange)?.funding.get(quote.symbol);
+        active ??= new Set([...connections].filter(c => !c.closed && c.socket?.readyState === 1).map(c => c.id));
+        fundingTimes.push(observation && observation.sourceAt !== null && active.has(observation.connectionId)
+          && observation.sourceAt === fundingRateSourceAt(quote) && observation.sourceAt <= observation.receivedAt + 1_000
+          && quote.fundingAt === Math.min(observation.sourceAt, observation.receivedAt)
+          && quote.fundingRate === observation.rate ? observation.sourceAt : null);
         const owner = sides.get(key);
         const bid = owner?.bid, ask = owner?.ask;
         // Display timestamps may use local receipt for sources without a clock. Only original exchange times qualify for execution.
         bookTimes.push(bid && ask && bid.connection.socket?.readyState === 1 && ask.connection.socket?.readyState === 1 && !bid.connection.closed && !ask.connection.closed && bid.at === quote.bidAt && ask.at === quote.askAt && bid.source !== null && ask.source !== null
           ? [Math.min(bid.source, ask.source), Math.max(bid.source, ask.source)] : null);
       } else removed.push(key);
-      if (updated.length + removed.length === BATCH_SIZE) { emit({ type: 'quotes', quotes: updated, removed, bookTimes }); updated = []; removed = []; bookTimes = []; }
+      if (updated.length + removed.length === BATCH_SIZE) { emit({ type: 'quotes', quotes: updated, removed, bookTimes, fundingTimes }); updated = []; removed = []; bookTimes = []; fundingTimes = []; }
     }
-    if (updated.length || removed.length) emit({ type: 'quotes', quotes: updated, removed, bookTimes });
+    if (updated.length || removed.length) emit({ type: 'quotes', quotes: updated, removed, bookTimes, fundingTimes });
   }
   const venue = (exchange: string): VenueState => states.get(exchange)!;
   function changedQuote(key: string, quote: PerpetualQuote): void { quotes.set(key, quote); dirty.add(key); }
@@ -157,13 +167,16 @@ export function createPerpetualFeed({
       connection.closed = true; clear(); connection.snapshotController?.abort();
       try { connection.socket?.close(); } catch { /* already closed */ }
       if (!running) return;
-      const lost = [];
+      const lost = new Set<string>();
+      for (const [symbol, saved] of state.funding) {
+        if (saved.connectionId === connection.id) lost.add(`${exchange}:${symbol}`);
+      }
       for (const [key, owner] of sides) {
         if (owner.bid?.connection !== connection && owner.ask?.connection !== connection) continue;
         if (owner.bid?.connection === connection) delete owner.bid;
         if (owner.ask?.connection === connection) delete owner.ask;
         if (!owner.bid && !owner.ask) sides.delete(key);
-        lost.push(key);
+        lost.add(key);
       }
       publishQuotes(lost, publish);
     };
@@ -189,7 +202,7 @@ export function createPerpetualFeed({
           // Two accepted venue times may share one clamped freshness stamp.
           if (next.fundingRate === null) state.funding.delete(update.symbol);
           else if (next.fundingAt !== previous?.fundingAt || next.fundingRate !== previous?.fundingRate || fundingSource !== fundingRateSourceAt(previous)) {
-            state.funding.set(update.symbol, { connectionId: connection.id, sourceAt: fundingSource, receivedAt: now, transport });
+            state.funding.set(update.symbol, { rate: next.fundingRate, connectionId: connection.id, sourceAt: fundingSource, receivedAt: now, transport });
           }
           let owner = sides.get(key);
           if (!owner) { owner = {}; sides.set(key, owner); }
@@ -375,8 +388,8 @@ export function createPerpetualFeed({
         }
         // Retire the previous generation's reconnect timers as well as its live connections.
         state.generation++;
-        state.funding.clear();
         for (const connection of [...connections]) if (connection.exchange === exchange) connection.dispose();
+        state.funding.clear();
         state.signature = signature;
         for (const spec of specs) {
           const current = { ...spec, generation: state.generation };

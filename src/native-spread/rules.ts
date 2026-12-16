@@ -105,10 +105,13 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       if (active().length >= 12) reject('native_limit', '最多同时管理 12 条原生规则', 409);
       const rule: Rule = { id: plan.id, ticket, principals: plan.legs.map(principal), positionVerified: true, held: '0', completed: 0, phase: 'waiting',
         stopping: false, pending: null, lastJob: null, note: '等待开仓阈值', createdAt: hooks.now() };
+      if (ticket.automation.funding && rule.principals.some(p => p.assetClass !== 'crypto')) {
+        return reject('native_preview', '资金费规则仅支持加密永续，请重新预览', 409);
+      }
       validatePlan(rule, plan, 'open');
       if (ticket.automation.funding) {
         const signal = hooks.funding?.(ticket);
-        if (!signal?.identity || !Number.isFinite(signal.gapPct)) return reject('native_funding', '请先启用合约行情监控并核实两腿 USDT 加密永续、周期和新鲜资金费', 409);
+        if (!signal?.identity || !Number.isFinite(signal.gapPct)) return reject('native_preview', '请先启用合约行情监控并核实两腿 USDT 加密永续、周期和新鲜资金费', 409);
         rule.fundingIdentity = signal.identity;
       }
       try {

@@ -1,8 +1,31 @@
-# 飞书告警开关
+# 飞书告警开关与值班治理
 
 2026-12-03 用户要求：海力士调平等没有任何设置的飞书通知，统一放进单独的「飞书告警」模块按类别开关。v0.154.0，定级 R2（通知；不改下单、划转、ADL 的判断与执行），回滚版本 v0.153.0。
 
 v0.244.0 起 ASTER 配对下线（[pair-removal.md](pair-removal.md)），「ASTER 配对」组的七类（`transfer-fault`、`transfer-audit`、`margin`、`adl-fault`、`adl-done`、`unwind-fault`、`unwind-progress`）一起去掉；`notify.sqlite` 里这些类别的旧开关行保留并被忽略，回退到下线前的版本时原开关仍然生效。
+
+## 0 值班治理与备用通道升级（R3，回滚版本 `v0.306.0`）
+
+> 本次改动涉及独立凭据文件（`alert-fallback.json`，`0o600` + L207 磁盘身份核验）、防 SSRF 外部投递白名单、会话专属管理接口与 `notify.sqlite` 增量建表，按 [code-review.md](code-review.md) 定级 **R3**，回滚版本 **`v0.306.0`**。
+
+### R3 四项对齐
+
+1. **用户可见行为变更**：
+   - **补齐近期新模块告警分组与开关**：新增 `CrossEx 跨所全仓`（`crossex`）、`Cap YT 监控`（`cap-yt`）、`跨所资金费套利`（`funding-arb`）、`币种阶段研判`（`token-regime`）、`资金费组合`（`fundingbook`）、`拦截统计（CrowdSec）`（`crowdsec`）六个分组共 12 类开关，并将 `capYt`、`fundingArb`、`tokenRegime` 的通知回调接入类别开关校验。
+   - **重启窗口合并与风暴折叠**：正常更新/重启时在可配置窗口（默认 45 秒）内将 `【服务启动】` 与 Apyx CoW / 循环贷、CEX 接针等自动恢复进度合并为单条重启摘要（在线更新触发的正常停服同步抑制独立停服刷屏）；故障、崩溃与自动恢复拦截等 P0/P1 告警绝不延迟或折叠吞没。同签名高频重复告警超过阈值（默认 60 秒 5 条）后自动折叠并周期输出折叠汇总。
+   - **定时摘要防限流下限与退避**：页面与服务端将定时摘要非零间隔下限收紧至 `15` 分钟（`0` 仍为关闭，避免 10 分钟高频触发飞书 `code 11233` 群限流）；旧库或 `config.json` 中低于 15 分钟的存量间隔启动时平滑按 15 分钟执行并写日志，不拒绝启动。飞书返回 HTTP 429 / 业务码 `11232` / `11233` 时，主通道与定时摘要均按指数退避冷却，且主通道在同轮多批发送间保持最小节拍间隔。
+   - **P0/P1/P2 分级、维护静默窗与 Ack 闭环**：每条告警按标题与类别划分为 `P0`（资金与安全阻断）、`P1`（重要风险/异常）、`P2`（常规进度/恢复/机会）；支持一次性维护窗（如 30 分钟 / 2 小时 / 自定义截止时刻）及每日 UTC+8 免打扰时段，可配置静默期是否放行 P0；P0/P1 告警记录入 `notify.sqlite` 的 `alert_history` 表，在页面提供未确认列表、单条/批量/全部确认（Ack）及备注。
+   - **备用告警通道（Telegram Bot / 自定义 HTTPS Webhook）**：凭据存入数据目录独立 `0o600` 文件 `alert-fallback.json`（遵守 L207 磁盘身份核验与符号链接拒绝）；自定义 Webhook 强制仅允许 `https://`（443 端口、禁止 IP 字面量与内网域名）、域名白名单、发送前 DNS 公网 IP 校验（拦截回环/RFC1918/Tailscale CGNAT/云元数据/IPv6 ULA）及 `redirect: 'error'`；仅在主通道连续失败/限流、未配主机器人或 P0 级告警时兜底；所有日志、错误与页面响应严格脱敏，绝不回显 Token、Webhook 完整路径或签名密钥。
+2. **影响面**：
+   - 后端：`src/service/feishu-alerts.ts`、`src/service/feishu.ts`、`src/service/feishu-card.ts`、`src/service/summary.ts`、新增 `src/service/alert-policy.ts` 与 `src/service/alert-fallback.ts`、`src/http-operations.ts`、`src/service/main.ts`（仅最小告警接线与重启合并钩子）。不修改主库 `executor-live.sqlite`、不修改交易执行状态机、不修改 `src/read-token.ts` 与 `src/read-redact.ts`。
+   - 前端：`web/src/FeishuAlertsPage.tsx`、`web/src/feishu-alerts-form.ts`、`web/src/SettingsPage.tsx`（定时摘要下限提示与校验同步为 15 分钟）、`web/src/styles.css`。零内联样式，严格满足既有生产 CSP。
+   - 接口安全边界：`GET /api/feishu-alerts` 保持原有只读开关视图结构不变（兼容既有 `system` 范围只读令牌）；新增 `/api/feishu-alerts/console`、`/policy`、`/unacked`、`/ack`、`/fallback`、`/fallback/test`、`/fallback/remove` 全部为**登录会话专属接口**（不在 `READ_TOKEN_ROUTES` 且处理器内显式校验 `access === 'session'`，只读令牌一律 403；全部写操作由 `src/http.ts` 强制校验会话 Cookie + `x-pa-executor: 1` + `application/json`）。
+3. **失败与回滚**：
+   - `notify.sqlite` 仅使用 `CREATE TABLE IF NOT EXISTS` 新增 `alert_policy_config`、`alert_runtime_state`、`alert_history` 三张独立表，不修改任何旧表结构或旧行。策略库打开失败时降级放行全部告警，保存返回 503。
+   - `alert-fallback.json` 损坏、权限过宽（POSIX 非 `0o600`）或为符号链接时按 fail-closed 拒绝加载并立即清空内存密钥，不影响主通道飞书发送；磁盘文件被外部删除时，下次读写或发送前立即清空内存状态且不把旧凭据写回（L207）。备用通道发送失败只记脱敏日志与状态，不阻塞主告警出站。
+   - **回滚至 `v0.306.0`**：直接执行 `sudo bash install.sh --version v0.306.0`，无需任何数据迁移。旧版忽略新增的 3 张 SQLite 表与 `alert-fallback.json`（如需彻底清除备用通道密钥，回滚前可在页面点击移除或手工删除 `<dataDir>/alert-fallback.json`）。
+4. **本次不做（后续项）**：
+   - 暂不支持从备用通道（如 Telegram Bot 回调）反向执行 Ack 或交易控制；暂不支持自定义非白名单自建域名 Webhook；暂不改动 CrossEx / FundingBook / CrowdSec 模块内部新增业务告警事件，仅先补齐开关分组与归类函数供后续接线复用。
 
 ## 1 范围
 
@@ -28,14 +51,28 @@ v0.244.0 起 ASTER 配对下线（[pair-removal.md](pair-removal.md)），「AST
 | 系统与服务 | 依赖不可用 `health-outage` | 行情服务、DEX 价差服务、页面控制面不可用，永续行情断流及“仍未恢复”（v0.244.0 之前还有 ASTER 配对的用户推送断开） | 是 |
 | 系统与服务 | 依赖恢复与重启 `health-recovery` | 上述依赖恢复、行情服务与 DEX 价差服务已重启 | |
 | 系统与服务 | 只读令牌到期提醒 `read-token` | 只读接口令牌即将到期 | |
+| 拦截统计（CrowdSec） | CrowdSec 攻击与采集异常 `crowdsec-fault` | SSH/HTTP 暴力破解突增、封禁告警激增与采集快照断源或过期 | 是 |
+| 拦截统计（CrowdSec） | CrowdSec 封禁恢复与汇总 `crowdsec-info` | 采集恢复正常、封禁概览与常规安全提示 | |
 | CEX 接针 | CEX 接针异常与熔断 `cex-wick-fault` | 对冲失败、裸露敞口转人工、日亏熔断、连亏暂停、行情/用户流断连急撤、一键急停、重启自动恢复拦截 | 是 |
 | CEX 接针 | CEX 接针启动与成交 `cex-wick-progress` | 账户录入与移除、启动与重启自动恢复、接针成交并完成对冲、回归平仓收益汇总 | |
+| CrossEx 跨所全仓 | CrossEx 异常与人工核对 `crossex-fault` | KORU 跨所全仓分时开平仓残腿交接、FOK 未成交/部分成交转人工、同 UID 锁冲突、保证金与风控异常 | 是 |
+| CrossEx 跨所全仓 | CrossEx 建仓与平仓进度 `crossex-progress` | KORU 分时开仓、平仓任务确认、完成与常规状态通知 | |
 | Apyx 脱锚执行 | Apyx 执行异常与熔断 `apyx-fault` | STRC 对冲失败、裸露敞口转人工、急跌撤单熔断、CR 骤降或下限熔断、基本面异常熔断、健康因子预警与紧急降杠杆、链上重组孤立、Morpho 外部强平、日亏熔断、CoW 连续异常与一键急停 | 是 |
 | Apyx 脱锚执行 | Apyx 成交与钱包操作 `apyx-progress` | 启动运行、热钱包录入与移除、链上授权发出、CoW 接针成交并完成对冲、回归平仓收益汇总 | |
+| Cap YT 监控 | Cap YT 风险与对冲告警 `cap-yt-fault` | Pendle YT-stcUSD 隐含/底层 APY 越线、大额买 PT、Morpho 池异动、到期稀释临界与对冲覆盖异常 | 是 |
+| Cap YT 监控 | Cap YT 指标恢复与提示 `cap-yt-progress` | Cap YT 各项风险指标回落恢复与常规状态提醒 | |
+| 除息套利 | 除息套利对冲异常与人工核对 `exdiv-arb-fault` | 双腿建仓/平仓首腿不确定、次腿对冲失败或部分成交转人工、合约锁定提醒、KORU/EWY 合成资金费飙升、自动加多护栏拦截与实仓核对异常 | 是 |
+| 除息套利 | 除息套利机会与成交进度 `exdiv-arb-progress` | 除息套利高净收益机会提醒、实盘双腿建仓与平仓完成通知、KORU 实物穿透贴水起跑/止盈/份额稀释与美股收盘 EWY 调仓提醒及单腿调仓成交汇总 | |
 | 双腿交易 | 任务转人工与失败 `job-fault` | 各品种任务转人工、失败或读不到详情，四腿成交不等、首腿偏离、另一任务暂停，委托待人工核对，追价策略身份不一致，移除 Variational 会话时仍有未结束任务 | 是 |
 | 双腿交易 | 原油 / 海力士 / 海力士调平 / 金油 / 原生跨所任务进度 `job-oil` `job-hynix` `job-hynix-rebalance` `job-goldoil` `job-native` | 该品种任务已确认、完成、已停止 | |
 | 双腿交易 | 海力士两腿失衡 `hynix-balance` | 建议调平、尽快处理、升级、重复提醒、恢复平衡 | 是 |
 | 双腿交易 | 自动规则受阻 `rules-blocked` | 原油、海力士、金油自动规则受阻 | 是 |
+| 跨所资金费套利 | 资金费套利风险与自选异动 `funding-arb-fault` | 自选/持仓组合资金费反转、基差恶化、回本天数超限与采集故障提醒 | 是 |
+| 跨所资金费套利 | 资金费套利机会与汇总 `funding-arb-progress` | 全市场高稳定度跨所资金费套利机会与周期机会汇总 | |
+| 币种阶段研判 | 币种阶段高危异动 `token-regime-fault` | 大额充所、OI 骤降、高位资金费率坍塌与见顶/派发等高危阶段切换 | 是 |
+| 币种阶段研判 | 币种阶段常规切换 `token-regime-progress` | 非高危阶段切换播报、初筛雷达入池与状态恢复提示 | |
+| 资金费组合 | 资金费组合异常与风控 `fundingbook-fault` | 组合求解或路径规划失败、模拟盘风控异常与行情采集故障 | 是 |
+| 资金费组合 | 资金费组合调仓与汇总 `fundingbook-progress` | 资金费组合换仓计划、轮次收益汇总与常规运行状态 | |
 | 期权 | 期权异常 `options-fault` | 未启动、订单状态未确认、任务部分成交、失败或已停止、询价未成交或回退、定时开仓未执行、M50 信号缺失 | 是 |
 | 期权 | 期权进度 `options-progress` | 任务已确认、已完成（对冲单全部成交或没有对冲；对冲单部分成交、没有成交、未下单，或平仓后留有永续仓位的“已完成”归期权异常），询价开仓已成交，M50 建议，重试后已启动 | |
 | DEX 价差 | DEX 价差实盘与测速 `dex-live` | 实盘与下单测速的全部告警、DEX 价差服务上次异常退出 | 是 |
@@ -51,8 +88,17 @@ v0.244.0 起 ASTER 配对下线（[pair-removal.md](pair-removal.md)），「AST
 - 通知器的 `notify(text, category?)`、`notifyCard(text, card, category?)`、`notifyOnce(key, text, category?)` 多一个可选的类别；事件日志转出的消息由 `describeEvent` 给出类别（`EVENT_CATEGORIES`，任务按品种与状态另判；已下线配对的划转与 ADL 事件类型不再登记，旧日志行不再生成消息）。入队前（`insert`）判断开关：关闭的只写日志、返回 null。去重键（`once`、`repeats`）、事件游标与各模块自己的告警状态照常推进，所以关闭期间不积压，重新开启后不补发，也不会只发恢复不发异常之外的错乱。
 - 各模块的发送回调在 `src/service/main.ts` 接线时带上类别。期权、依赖巡检、MEV 各自只有一个回调，接线处按消息标题归类（`optionsCategory` 等），不改模块内部。
 - 设置存在数据目录 `notify.sqlite` 的新表 `alert_switches(category, enabled, updated_at)`，用单独的连接；只有改过的类别有行。旧版本不读这张表；新版本留下的未知类别行保留并忽略。
-- 接口（须登录；写入另须页面请求标记）：`GET /api/feishu-alerts` 返回 `{ available, error, robot, groups: [{ id, name, categories: [{ id, name, detail, critical, enabled, updatedAt }] }] }`；`POST /api/feishu-alerts` 请求体 `{ category, enabled }`，一次改一个开关，返回新的视图；同值不写库也不通知。只读接口令牌读不到这个接口。
-- 页面 `web/src/FeishuAlertsPage.tsx`，逻辑在不依赖 DOM 的 `web/src/feishu-alerts-form.ts`。见 [frontend.md](frontend.md)《飞书告警页》。
+- 值班治理引擎（`src/service/alert-policy.ts`）：在 `notify.sqlite` 中采用只加不改的 `CREATE TABLE IF NOT EXISTS` 新增 `alert_policy_config`、`alert_runtime_state`、`alert_history` 三张表；`feishu.ts` 在 `txWithSideEffects` 事务提交后统一落盘告警历史与触发备用通道，避免跨连接写锁冲突。`summary.ts` 将非零定时摘要下限收紧为 `MIN_SUMMARY_MINUTES = 15`，兼容旧库/旧配置低于 15 分钟时平滑按 15 分钟运行，遇到 HTTP 429 或飞书 `code 11232 / 11233` 按 5→10→20→30 分钟指数退避。
+- 备用告警通道（`src/service/alert-fallback.ts`）：凭据保存在 `<dataDir>/alert-fallback.json`（`0o600` 原子写入），所有读/写/测试/移除/兜底发送入口统一执行 L207 磁盘身份、符号链接与权限核验；自定义 Webhook 强制 HTTPS 443 + 域名白名单（`ALLOWED_WEBHOOK_HOSTS`）+ 发送前 DNS 公网 IP 防 SSRF 校验 + `redirect: 'error'`；所有响应与错误日志严格脱敏，绝不回显原始 Token、完整路径或签名密钥。
+- 接口（须登录；写入另须页面请求标记 `x-pa-executor: 1`）：
+  - `GET /api/feishu-alerts`（兼容 `system` 范围只读令牌）：仅返回分类开关视图 `{ available, error, robot, groups }`，不含任何备用通道或历史文本。
+  - `POST /api/feishu-alerts`：修改单个分类开关。
+  - 以下全部为**页面登录会话专属接口**（不在 `READ_TOKEN_ROUTES`，且处理器内强制 `access === 'session'`，只读令牌一律 403）：
+    - `GET /api/feishu-alerts/console`：聚合策略、待确认告警、最近历史与脱敏备用通道视图。
+    - `GET / POST /api/feishu-alerts/policy`：读写维护静默窗、风暴折叠与重启合并策略。
+    - `GET /api/feishu-alerts/unacked`、`POST /api/feishu-alerts/ack`：查询待确认告警并按单条/批量/全部确认（会话 ID 经 SHA-256 截断后入库）。
+    - `GET / POST /api/feishu-alerts/fallback`、`POST /api/feishu-alerts/fallback/test`、`POST /api/feishu-alerts/fallback/remove`：配置、测试（10 秒冷却）与移除备用通道。
+- 页面 `web/src/FeishuAlertsPage.tsx`（配套独立懒加载样式 `web/src/feishu-alerts.css`，不增加首屏 `index.css` 体积），纯逻辑在无 DOM 依赖的 `web/src/feishu-alerts-form.ts`。见 [frontend.md](frontend.md)《飞书告警页》。
 
 ## 5 失败与回滚
 
@@ -61,7 +107,10 @@ v0.244.0 起 ASTER 配对下线（[pair-removal.md](pair-removal.md)），「AST
 
 ## 6 验证
 
-- `test/feishu-alerts.test.ts`：类别表与事件表的一致性（`eventMessage` 里每个事件都登记了类别）、按标题归类、任务的归类、设置库的保存、重开、同值、非法请求、未知行（含已下线配对的七类旧行）与打不开时的降级、通知器对关闭类别不入队而游标与去重键照常推进、页面逻辑。
+- `test/feishu-alerts.test.ts`：类别表与事件表的一致性（`eventMessage` 里每个事件都登记了类别）、全部 14 个模块分组与新模块标题归类、任务的归类、设置库的保存/重开/同值/非法请求/未知行/降级、通知器开关过滤、页面纯逻辑（含静默/策略/Ack/备用通道前端防 SSRF 校验）。
+- `test/alert-governance.test.ts`：P0/P1/P2 分级、临时与每日跨午夜静默窗（P0 穿透/拦截）、在线更新重启 4→1 合并与崩溃/自动恢复拦截零延迟、风暴折叠与汇总、飞书 `code 11233` 限流退避与备用通道兜底去重、备用通道 L207 磁盘身份核验/外部删档清空/符号链接拒绝/防 SSRF 白名单与 DNS 私网拦截/全链路脱敏、`notify.sqlite` 回滚 `v0.306.0` 表结构兼容、真实 HTTP 会话专属 401/403/200 鉴权矩阵。
+- `test/summary.test.ts`：定时摘要 15 分钟安全下限拒绝与旧配置平滑钳制、飞书 `code 11233` / HTTP 429 指数退避。
+- `web/browser/feishu-alerts.test.mjs`：生产构建包 + 真实 HTTP 替身后端无头 Chromium `1280×800` 与 `390×844` 验收（零控制台/页面/CSP 报错、零内联 `style=`、零横向溢出、全部新模块分组渲染、静默窗开关、Ack 确认、备用通道保存清密/脱敏/测试闭环）。
 - `test/service.test.ts`：接口的登录与页面请求标记、非法请求、保存后读回、只列出已接入模块的分组。`test/workspace-nav.test.ts`：新页面的地址与分组。
 - 审查记录：[reviews/2026-12-03-feishu-alerts.md](reviews/2026-12-03-feishu-alerts.md)。
 

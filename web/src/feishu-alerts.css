@@ -1,0 +1,39 @@
+/* 飞书告警与值班治理页（FeishuAlertsPage.tsx，docs/feishu-alerts.md）：
+   待确认告警（Ack）、维护静默窗与风暴折叠策略、备用告警通道面板；全部使用设计令牌，零硬编码色，390 宽度无横向溢出。 */
+table.data.feishu-unacked-table td.alert-name{white-space:normal;overflow-wrap:anywhere}
+table.data.feishu-unacked-table td small{display:block;margin-top:var(--space-xs)}
+table.data.feishu-unacked-table small.alert-detail{color:var(--text-secondary)}
+@media (max-width:720px){table.data.feishu-unacked-table{min-width:0}table.data.feishu-unacked-table .alert-stamp{display:none}}
+.alert-callout-row{display:flex;align-items:center;justify-content:space-between;gap:var(--space-sm);flex-wrap:wrap}
+.alert-ack-bar{display:flex;align-items:flex-end;justify-content:space-between;gap:var(--space-sm);flex-wrap:wrap}
+.aster-module label.alert-ack-note-label,.aster-module label.alert-field{display:flex;flex-direction:column;gap:5px;min-width:0;color:var(--text-secondary);font-size:.75rem;margin:0}
+.aster-module label.alert-ack-note-label{flex:1 1 260px}
+.aster-module label.alert-ack-note-label>span,.aster-module label.alert-field>span,.aster-module label.alert-inline-num>span{float:none;color:var(--text-secondary);font-size:.75rem}
+.aster-module label.alert-ack-note-label input,.aster-module label.alert-field input,.aster-module label.alert-inline-num input{height:34px;min-height:34px;margin:0;padding:5px 10px;border:1px solid var(--surface-5);border-radius:var(--radius-sm);background:var(--surface-1);color:var(--text-primary);width:100%}
+.alert-sev{display:inline-block;padding:2px 7px;border-radius:var(--radius-sm);font-size:.6875rem;font-weight:600;white-space:nowrap}
+.alert-sev-p0{background:var(--error-soft);color:var(--error);border:1px solid var(--error-border)}
+.alert-sev-p1{background:var(--warning-soft);color:var(--warning);border:1px solid var(--warning-border)}
+.alert-sev-p2{background:var(--info-soft);color:var(--info);border:1px solid var(--info-border)}
+.alert-meta-row{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}
+.alert-tag{display:inline-block;padding:1px 6px;border-radius:var(--radius-sm);font-size:.6875rem;background:var(--surface-3);color:var(--text-secondary);border:1px solid var(--surface-5);white-space:nowrap}
+.alert-tag-ok{background:var(--emerald-soft);color:var(--emerald);border-color:var(--emerald-border)}
+.alert-tag-warn{background:var(--warning-soft);color:var(--warning);border-color:var(--warning-border)}
+.alert-tag-err{background:var(--error-soft);color:var(--error);border-color:var(--error-border)}
+.alert-ack-col{white-space:nowrap}
+.alert-history-details{border-top:1px solid var(--surface-4);padding-top:var(--space-sm)}
+.alert-history-details>summary{font-size:.75rem;color:var(--text-secondary);padding:4px 0}
+.alert-preset-bar{display:flex;align-items:center;gap:var(--space-sm);flex-wrap:wrap}
+.alert-policy-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--space-sm) var(--space-md)}
+@media (max-width:860px){.alert-policy-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:560px){.alert-policy-grid{grid-template-columns:1fr}}
+.alert-check-group{display:flex;flex-direction:column;gap:var(--space-sm)}
+.aster-module label.alert-check-row{display:inline-flex;align-items:center;justify-content:flex-start;gap:var(--space-sm);font-size:.75rem;color:var(--text-primary);cursor:pointer;margin:0}
+.aster-module label.alert-check-row>span{float:none;color:var(--text-primary);font-size:.75rem;line-height:1.4}
+.aster-module label.alert-check-row input{margin:0;flex-shrink:0}
+.alert-trigger-bar{display:flex;align-items:center;gap:var(--space-md);flex-wrap:wrap;padding-bottom:var(--space-sm);border-bottom:1px solid var(--surface-4)}
+.aster-module label.alert-inline-num{display:inline-flex;align-items:center;gap:var(--space-xs);font-size:.75rem;color:var(--text-secondary);margin:0}
+.aster-module label.alert-inline-num input{width:64px}
+.alert-channel-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--space-md)}
+@media (max-width:860px){.alert-channel-grid{grid-template-columns:1fr}}
+.alert-channel-card{display:flex;flex-direction:column;gap:var(--space-sm);padding:var(--space-md);border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-1);min-width:0}
+.alert-channel-head{display:flex;align-items:center;justify-content:space-between;gap:var(--space-sm);flex-wrap:wrap}

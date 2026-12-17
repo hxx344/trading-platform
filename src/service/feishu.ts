@@ -8,10 +8,13 @@ import { anySignal } from '../any-signal.mjs';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { FeishuSecret } from './config.ts';
 import { alertCategoryName, type AlertCategory } from './feishu-alerts.ts';
+import { resolveAlertSeverity, type AlertPolicy } from './alert-policy.ts';
+import type { AlertFallback } from './alert-fallback.ts';
 import {
   MAX_ALERT_CARD_BYTES,
   buildTextAlertsCard,
   isValidFeishuCard,
+  parseAlertText,
   redactCardValue,
   utf8ByteLength,
   type FeishuCard,
@@ -22,6 +25,9 @@ const SEND_TIMEOUT_MS = 10_000;
 const MAX_RESPONSE_BYTES = 64 * 1024;
 const RETRY_BASE_MS = 5_000;
 const RETRY_MAX_MS = 5 * 60_000;
+const RATE_LIMIT_DEFAULT_MS = 30_000;
+const MAX_RETRY_AFTER_MS = 30 * 60_000;
+const MAX_FALLBACK_DEDUP = 500;
 const RETENTION_MS = 7 * 24 * 3_600_000, PRUNE_EVERY_MS = 3_600_000;
 const EVENTS_PER_POLL = 500;
 /** Messages joined into one robot post; the robot allows a few posts per second at most. */
@@ -105,6 +111,13 @@ export interface NotifierOptions {
   feishu: FeishuSecret | null;
   /** The page's switch of a category (feishu-alerts.ts); a message of one switched off is logged and not queued. Absent: all on. */
   alertEnabled?(category: AlertCategory): boolean;
+  /** Optional alert governance policy (quiet window, storm folding, restart coalescing, rate-limit state, Ack history). */
+  policy?: AlertPolicy;
+  /** Optional fallback delivery channels (Telegram / HTTPS Webhook) for P0 or degraded primary channel. */
+  fallback?: AlertFallback;
+  /** Minimum pacing gap (ms) between consecutive Feishu webhook posts within one flush batch; 0 disables sleep. */
+  minSendGapMs?: number;
+  sleep?: (ms: number) => Promise<void>;
   now?: () => number;
   fetchImpl?: (url: string, init: RequestInit) => Promise<Response>;
   log?: (line: string) => void;
@@ -315,6 +328,35 @@ function eventMessage(row: EventRow, job?: (id: string) => JobSummary | null): {
 /** Feishu custom robot signature: base64 HMAC-SHA256 keyed by "timestamp\nsecret" over an empty message. */
 export const feishuSign = (timestampSeconds: number, secret: string): string => createHmac('sha256', `${timestampSeconds}\n${secret}`).update('').digest('base64');
 
+/** 飞书发送错误：保留原有可读文案，并附带 HTTP/业务码与限流（code 11233 / 11232 / HTTP 429）标记。 */
+export class FeishuSendError extends Error {
+  readonly status?: number;
+  readonly code?: number;
+  readonly rateLimited: boolean;
+  readonly retryAfterMs?: number;
+  constructor(message: string, detail: { status?: number; code?: number; rateLimited: boolean; retryAfterMs?: number }) {
+    super(message);
+    this.status = detail.status;
+    this.code = detail.code;
+    this.rateLimited = detail.rateLimited;
+    this.retryAfterMs = detail.retryAfterMs;
+  }
+}
+
+export function isFeishuRateLimit(status: number, code: unknown, msg: unknown): boolean {
+  if (status === 429) return true;
+  if (code === 11233 || code === 11232) return true;
+  return typeof msg === 'string' && /rate\s*limit|too\s*many\s*requests|frequency\s*limit|频率超限|限流/i.test(msg);
+}
+
+function parseRetryAfterMs(response: Response): number | undefined {
+  const raw = response.headers?.get?.('retry-after');
+  if (!raw) return undefined;
+  const seconds = Number(raw.trim());
+  if (!Number.isFinite(seconds) || seconds <= 0) return undefined;
+  return Math.min(MAX_RETRY_AFTER_MS, Math.max(RETRY_BASE_MS, Math.ceil(seconds * 1000)));
+}
+
 /**
  * One signed post to a custom robot (10-second timeout, no retry here: the caller decides). Throws on an HTTP error or a
  * non-zero robot code, with both in the message.
@@ -339,17 +381,24 @@ export async function sendFeishu(feishu: FeishuSecret, message: Record<string, u
     /* judged by status below */
   }
   const code = answer?.code ?? answer?.StatusCode;
+  const rateLimited = isFeishuRateLimit(response.status, code, answer?.msg);
+  const retryAfterMs = rateLimited ? parseRetryAfterMs(response) : undefined;
   if (opportunityReceipt) {
-    if (!response.ok) throw Object.assign(new Error(`飞书返回 HTTP ${response.status}`), { uncertain: response.status >= 500 });
+    if (!response.ok) throw Object.assign(new FeishuSendError(`飞书返回 HTTP ${response.status}`, { status: response.status, rateLimited, retryAfterMs }), { uncertain: response.status >= 500 });
     if (!Number.isInteger(code)) throw Object.assign(new Error('飞书未返回可确认的业务状态码'), { uncertain: true });
-    if (code !== 0) throw new Error(`飞书拒绝本次提醒（业务码 ${String(code)}）`);
+    if (code !== 0) throw new FeishuSendError(`飞书拒绝本次提醒（业务码 ${String(code)}）`, { status: response.status, code: Number(code), rateLimited, retryAfterMs });
     return;
   }
   if (response.ok && !Number.isInteger(code)) throw new Error('飞书未返回可确认的业务状态码');
-  if (!response.ok || code !== 0) throw new Error(`飞书返回 HTTP ${response.status}${Number.isInteger(code) ? ` code ${code}` : ''}${typeof answer?.msg === 'string' ? ` ${redactDiagnostic(answer.msg).slice(0, 80)}` : ''}`);
+  if (!response.ok || code !== 0) {
+    throw new FeishuSendError(
+      `飞书返回 HTTP ${response.status}${Number.isInteger(code) ? ` code ${code}` : ''}${typeof answer?.msg === 'string' ? ` ${redactDiagnostic(answer.msg).slice(0, 80)}` : ''}`,
+      { status: response.status, ...(Number.isInteger(code) ? { code: Number(code) } : {}), rateLimited, retryAfterMs },
+    );
+  }
 }
 
-export function createNotifier({ file, events, latestSeq, job, feishu, alertEnabled, now = Date.now, fetchImpl = (url, init) => fetch(url, init), log = line => process.stderr.write(`${line}\n`), chainArbNotificationExpiry }: NotifierOptions) {
+export function createNotifier({ file, events, latestSeq, job, feishu, alertEnabled, policy, fallback, minSendGapMs = 0, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), now = Date.now, fetchImpl = (url, init) => fetch(url, init), log = line => process.stderr.write(`${line}\n`), chainArbNotificationExpiry }: NotifierOptions) {
   const db = new DatabaseSync(file);
   db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000; PRAGMA cache_size=-256; PRAGMA temp_store=FILE;
     CREATE TABLE IF NOT EXISTS cursor (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL);
@@ -388,11 +437,112 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
     }
     return prepared;
   };
+  const fallbackSentOutboxIds = new Set<number>();
+  const pendingFallbacks = new Set<Promise<void>>();
+  let localConsecutiveFailures = 0;
+  let localRateLimitedUntil: number | null = null;
+
+  const rememberFallbackOutboxId = (outboxId: number): void => {
+    if (fallbackSentOutboxIds.size >= MAX_FALLBACK_DEDUP) {
+      const oldest = fallbackSentOutboxIds.values().next().value;
+      if (oldest !== undefined) fallbackSentOutboxIds.delete(oldest);
+    }
+    fallbackSentOutboxIds.add(outboxId);
+  };
+
+  const launchFallback = (entry: { severity: 'P0' | 'P1' | 'P2'; title: string; text: string; reason: string; at: number; historyId?: number | null; outboxId?: number | null }): void => {
+    if (!fallback) return;
+    if (typeof entry.outboxId === 'number') {
+      if (fallbackSentOutboxIds.has(entry.outboxId)) return;
+      rememberFallbackOutboxId(entry.outboxId);
+    }
+    const task = fallback.dispatch({
+      severity: entry.severity,
+      title: entry.title,
+      text: entry.text,
+      reason: entry.reason,
+      at: entry.at,
+    }).then(result => {
+      if (result.delivered) {
+        policy?.markFallbackDelivered({ historyId: entry.historyId ?? null, outboxId: entry.outboxId ?? null });
+      }
+    }).catch(() => { /* fallback 内部已记脱敏日志 */ }).finally(() => {
+      pendingFallbacks.delete(task);
+    });
+    pendingFallbacks.add(task);
+  };
+
+  const primaryHealthSnapshot = (at: number) => {
+    if (policy) return policy.primaryHealth(at);
+    return {
+      consecutiveFailures: localConsecutiveFailures,
+      rateLimited: localRateLimitedUntil !== null && at < localRateLimitedUntil,
+      rateLimitedUntil: localRateLimitedUntil !== null && at < localRateLimitedUntil ? localRateLimitedUntil : null,
+    };
+  };
+
+  interface PostCommitAction {
+    record?: Parameters<AlertPolicy['recordAlert']>[0];
+    fallback?: { severity: 'P0' | 'P1' | 'P2'; title: string; text: string; reason: string; at: number; outboxId: number | null };
+  }
+  let activePostCommit: PostCommitAction[] | null = null;
+  const runPostCommit = (actions: readonly PostCommitAction[]): void => {
+    for (const action of actions) {
+      let historyId: number | null = null;
+      if (action.record && policy) {
+        historyId = policy.recordAlert(action.record);
+      }
+      if (action.fallback) {
+        launchFallback({ ...action.fallback, historyId });
+      }
+    }
+  };
+  const txWithSideEffects = <T>(operation: () => T): T => {
+    const actions: PostCommitAction[] = [];
+    activePostCommit = actions;
+    let result: T;
+    try {
+      result = tx(operation);
+    } finally {
+      activePostCommit = null;
+    }
+    runPostCommit(actions);
+    return result;
+  };
+  const enqueuePostCommit = (action: PostCommitAction): void => {
+    if (activePostCommit) activePostCommit.push(action);
+    else runPostCommit([action]);
+  };
+
   /** The queued message's id, or null without a robot (the text is only logged then). */
-  const insert = (text: string, at: number, repeatKey: string | null = null, category?: AlertCategory, card: FeishuCard | null = null): number | null => {
+  const insert = (text: string, at: number, repeatKey: string | null = null, category?: AlertCategory, card: FeishuCard | null = null, bypassPolicy = false): number | null => {
     text = redactDiagnostic(text);
+    const severity = resolveAlertSeverity(text, category);
+    const title = parseAlertText(text).title;
     // Switched off on the page: the line still reaches the log tab, nothing is queued.
-    if (category && alertEnabled && !alertEnabled(category)) { log(`告警：${text}（「${alertCategoryName(category)}」的飞书通知已关闭，未发送）`); return null; }
+    if (category && alertEnabled && !alertEnabled(category)) {
+      log(`告警：${text}（「${alertCategoryName(category)}」的飞书通知已关闭，未发送）`);
+      if (policy) enqueuePostCommit({ record: { at, severity, category, title, text, status: 'muted_switch', ackRequired: false } });
+      return null;
+    }
+    if (policy && !bypassPolicy) {
+      const decision = policy.evaluate({ text, category, at });
+      if (decision.action === 'coalesce_restart') {
+        log(`告警：${text}（重启合并窗口内，将合并发送）`);
+        enqueuePostCommit({ record: { at, severity: decision.severity, category, title: decision.title, text, status: 'coalesced_restart', ackRequired: false } });
+        return null;
+      }
+      if (decision.action === 'mute_quiet') {
+        log(`告警：${text}（维护静默窗生效，仅记日志未发送）`);
+        enqueuePostCommit({ record: { at, severity: decision.severity, category, title: decision.title, text, status: 'muted_quiet', ackRequired: decision.severity === 'P0' || decision.severity === 'P1' } });
+        return null;
+      }
+      if (decision.action === 'fold_storm') {
+        log(`告警：${text}（触发告警风暴折叠，已累计折叠 ${decision.foldedCount ?? 1} 条）`);
+        enqueuePostCommit({ record: { at, severity: decision.severity, category, title: decision.title, text, status: 'folded_storm', foldedCount: decision.foldedCount ?? 1, ackRequired: false } });
+        return null;
+      }
+    }
     let cardJson: string | null = null;
     if (card) {
       const safeCard = redactCardValue(card, redactDiagnostic);
@@ -407,6 +557,32 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
     const id = feishu ? Number(stmt('INSERT INTO outbox(created_at, text, next_at, repeat_key, guarded_due_at, card_json) VALUES (?, ?, ?, ?, ?, ?)')
       .run(at, text.slice(0, MAX_TEXT), guarded ? GUARDED_LEGACY_DUE : at, repeatKey, guarded ? at : null, cardJson).lastInsertRowid) : null;
     log(`告警：${text}`);
+    const action: PostCommitAction = {};
+    if (policy) {
+      action.record = {
+        at,
+        severity,
+        category,
+        title,
+        text,
+        status: feishu ? 'queued' : 'logged_only',
+        outboxId: id,
+        ackRequired: !bypassPolicy && (severity === 'P0' || severity === 'P1'),
+      };
+    }
+    if (fallback && !bypassPolicy) {
+      const health = primaryHealthSnapshot(at);
+      const check = fallback.shouldDispatch({
+        severity,
+        primaryConfigured: feishu !== null,
+        primaryConsecutiveFailures: health.consecutiveFailures,
+        primaryRateLimited: health.rateLimited,
+      });
+      if (check.send) {
+        action.fallback = { severity, title, text, reason: check.reason, at, outboxId: id };
+      }
+    }
+    if (action.record || action.fallback) enqueuePostCommit(action);
     return id;
   };
   /** False when the same ongoing problem was already posted within REPEAT_MS. */
@@ -423,7 +599,7 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
       const after = (stmt('SELECT seq FROM cursor WHERE id = 1').get() as { seq: number }).seq;
       const rows = events(after, EVENTS_PER_POLL);
       if (!rows.length) break;
-      tx(() => {
+      txWithSideEffects(() => {
         for (const row of rows) {
           const message = describeEvent(row, job);
           if (message && (!message.repeatKey || fresh(message.repeatKey, at)) && (!message.onceKey || first(message.onceKey, at))) insert(message.text, at, null, message.category);
@@ -440,15 +616,21 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
    * Queues a message that does not come from the event log (start, stop, lost lease, market alerts); its outbox id, null
    * without a robot or when its category is switched off. Messages with a setting of their own name no category.
    */
-  function notify(text: string, category?: AlertCategory): number | null { return tx(() => insert(text, now(), null, category)); }
+  function notify(text: string, category?: AlertCategory, options?: { bypassPolicy?: boolean }): number | null {
+    return txWithSideEffects(() => insert(text, now(), null, category, null, Boolean(options?.bypassPolicy)));
+  }
   /** Queues a pre-built Feishu Card 2.0 alert while keeping a concise human-readable `text` for logs, status page and rollback. */
-  function notifyCard(text: string, card: FeishuCard, category?: AlertCategory): number | null { return tx(() => insert(text, now(), null, category, card)); }
+  function notifyCard(text: string, card: FeishuCard, category?: AlertCategory, options?: { bypassPolicy?: boolean }): number | null {
+    return txWithSideEffects(() => insert(text, now(), null, category, card, Boolean(options?.bypassPolicy)));
+  }
   function notifyRepeating(key: string, text: string): void {
     const guarded = key.startsWith('chain-arb-deposit:') || key.startsWith('chain-arb:');
-    tx(() => { const at = now(); if (fresh(key, at)) insert(text, at, guarded ? key : null); });
+    txWithSideEffects(() => { const at = now(); if (fresh(key, at)) insert(text, at, guarded ? key : null); });
   }
   /** Like notify, once per key while the key is kept (the outbox retention period); false when already sent, true when queued (or only logged without a robot). */
-  function notifyOnce(key: string, text: string, category?: AlertCategory): boolean { return tx(() => { const at = now(); if (!first(key, at)) return false; insert(text, at, null, category); return true; }); }
+  function notifyOnce(key: string, text: string, category?: AlertCategory): boolean {
+    return txWithSideEffects(() => { const at = now(); if (!first(key, at)) return false; insert(text, at, null, category); return true; });
+  }
 
   async function postCard(card: FeishuCard): Promise<void> {
     if (!feishu) return;
@@ -460,11 +642,21 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
   const expireRepeats = db.prepare('DELETE FROM repeats WHERE at < ?');
   const expireOnce = db.prepare('DELETE FROM once WHERE at < ?');
   /** Sends what is due, oldest first, as Feishu Card 2.0 messages (custom cards sent solo, plain rows grouped per post). */
-  async function flush(): Promise<void> {
+  async function flush(options: { forceDigests?: boolean } = {}): Promise<void> {
     if (sending) return;
     sending = true;
     try {
       const at = now();
+      if (policy) {
+        const digests = policy.drainPendingDigests(at, Boolean(options.forceDigests));
+        if (digests.length > 0) {
+          txWithSideEffects(() => {
+            for (const digest of digests) {
+              insert(digest.text, at, null, digest.category, null, true);
+            }
+          });
+        }
+      }
       // Kept to the retention also without a robot (an outbox left after its robot was removed). Once an hour, and on the
       // first flush after a start: the retention is seven days, and each DELETE scans its table. A clock set back by
       // more than the interval prunes at once instead of waiting for the old time to come round again.
@@ -473,11 +665,38 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
         expireOutbox.run(cutoff);
         expireRepeats.run(cutoff);
         expireOnce.run(cutoff);
+        policy?.pruneHistory(at);
         pruneAt = at + PRUNE_EVERY_MS;
       }
-      if (!feishu) return;
+      if (!feishu) {
+        if (pendingFallbacks.size > 0) await Promise.allSettled([...pendingFallbacks]);
+        return;
+      }
       const due = stmt('SELECT id, text, attempts, repeat_key AS key, created_at AS created, card_json AS cardJson FROM outbox WHERE sent_at IS NULL AND COALESCE(guarded_due_at, next_at) <= ? ORDER BY id LIMIT ?').all(at, LINES_PER_POST) as { id: number; text: string; attempts: number; key: string | null; created: number; cardJson: string | null }[];
-      if (!due.length) return;
+      if (!due.length) {
+        if (pendingFallbacks.size > 0) await Promise.allSettled([...pendingFallbacks]);
+        return;
+      }
+      // 若主通道处于飞书限流冷却期，不继续撞击飞书接口，改为触发备用通道兜底（每条仅兜底一次）。
+      const healthBefore = primaryHealthSnapshot(at);
+      if (healthBefore.rateLimited) {
+        if (fallback) {
+          for (const row of due) {
+            const severity = resolveAlertSeverity(row.text);
+            const decision = fallback.shouldDispatch({
+              severity,
+              primaryConfigured: true,
+              primaryConsecutiveFailures: healthBefore.consecutiveFailures,
+              primaryRateLimited: true,
+            });
+            if (decision.send) {
+              launchFallback({ severity, title: parseAlertText(row.text).title, text: row.text, reason: decision.reason, at, outboxId: row.id });
+            }
+          }
+        }
+        if (pendingFallbacks.size > 0) await Promise.allSettled([...pendingFallbacks]);
+        return;
+      }
       // Old versions can still have produced rows after a downgrade. Keyless chain-arb alerts and legacy keys never post.
       const candidates = due.map(row => {
         let deadline = 0;
@@ -491,7 +710,11 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
         return { row, deadline };
       });
       // A later account check or earlier batch post may have used the last milliseconds of an earlier quote.
+      let postedBatches = 0;
       for (let offset = 0; offset < candidates.length;) {
+        if (postedBatches > 0 && minSendGapMs > 0) {
+          await sleep(minSendGapMs);
+        }
         const batchNow = now();
         while (offset < candidates.length && candidates[offset]!.deadline <= batchNow) offset++;
         if (offset >= candidates.length) break;
@@ -540,17 +763,53 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
         }
         try {
           await postCard(card);
-          tx(() => { for (const row of batch) stmt('UPDATE outbox SET sent_at = ?, last_error = NULL WHERE id = ?').run(now(), row.id); });
+          postedBatches += 1;
+          localConsecutiveFailures = 0;
+          localRateLimitedUntil = null;
+          policy?.recordPrimarySuccess();
+          tx(() => {
+            for (const row of batch) {
+              stmt('UPDATE outbox SET sent_at = ?, last_error = NULL WHERE id = ?').run(now(), row.id);
+              fallbackSentOutboxIds.delete(row.id);
+            }
+          });
         } catch (error) {
           const reason = error instanceof Error ? redactDiagnostic(error.message).slice(0, 200) : '未知错误';
-          log(`飞书发送失败：${reason}`);
+          const rateLimited = error instanceof FeishuSendError && error.rateLimited;
+          const retryAfterMs = error instanceof FeishuSendError ? error.retryAfterMs : undefined;
+          const failNow = now();
+          localConsecutiveFailures += 1;
+          let cooldownMs = 0;
+          if (policy) {
+            cooldownMs = policy.recordPrimaryFailure({ at: failNow, rateLimited, retryAfterMs, error: reason }).cooldownMs;
+          } else if (rateLimited) {
+            cooldownMs = Math.min(RETRY_MAX_MS, Math.max(RATE_LIMIT_DEFAULT_MS, retryAfterMs ?? 0));
+            localRateLimitedUntil = failNow + cooldownMs;
+          }
+          log(`飞书发送失败${rateLimited ? '（触发限流退避）' : ''}：${reason}`);
           tx(() => {
             for (const row of batch) {
               const dueColumn = row.key === null ? 'next_at' : 'guarded_due_at';
+              const delayMs = Math.max(Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** row.attempts), cooldownMs);
               stmt(`UPDATE outbox SET attempts = attempts + 1, ${dueColumn} = ?, last_error = ? WHERE id = ?`)
-                .run(now() + Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** row.attempts), reason, row.id);
+                .run(failNow + delayMs, reason, row.id);
             }
           });
+          if (fallback) {
+            const healthAfter = primaryHealthSnapshot(failNow);
+            for (const row of batch) {
+              const severity = resolveAlertSeverity(row.text);
+              const decision = fallback.shouldDispatch({
+                severity,
+                primaryConfigured: true,
+                primaryConsecutiveFailures: healthAfter.consecutiveFailures,
+                primaryRateLimited: healthAfter.rateLimited,
+              });
+              if (decision.send) {
+                launchFallback({ severity, title: parseAlertText(row.text).title, text: row.text, reason: decision.reason, at: failNow, outboxId: row.id });
+              }
+            }
+          }
           break;
         }
       }
@@ -562,6 +821,7 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
           if (removed.changes > 0 && row.key) stmt('DELETE FROM repeats WHERE key = ? AND at = ?').run(row.key, row.created);
         } });
       }
+      if (pendingFallbacks.size > 0) await Promise.allSettled([...pendingFallbacks]);
     } finally { sending = false; }
   }
 

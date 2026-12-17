@@ -6,7 +6,19 @@ export interface OperationsViews {
   xyzLab?(): Promise<import('./service/xyz-lab.ts').XyzLabView>;
   logs?(filter: 'all' | 'problems', before: number | null, limit: number): unknown;
   summary?: { setInterval(minutes: number): unknown; sendNow(): unknown };
-  feishuAlerts?: { view(): unknown; save(body: unknown): unknown };
+  feishuAlerts?: {
+    view(): unknown;
+    save(body: unknown): unknown;
+    console?(): unknown;
+    policyView?(): unknown;
+    savePolicy?(body: unknown): unknown;
+    unacked?(query: { limit?: number; severity?: 'P0' | 'P1' | 'P2' | null; includeAcked?: boolean }): unknown;
+    ack?(body: unknown, sessionId: string): unknown;
+    fallbackView?(): unknown;
+    saveFallback?(body: unknown): unknown;
+    testFallback?(body: unknown, signal: AbortSignal): Promise<unknown>;
+    removeFallback?(body: unknown): unknown;
+  };
   /** The dependency incidents across restarts (src/service/dependency-history.ts); page sessions only, never a read-only token. */
   dependencyHistory?(query: { key: string | null; range: string | null; from: number | null; to: number | null; before: string | null; limit: number }): unknown;
   /** Read-only target-version compatibility report; page sessions only, never a read-only token. */
@@ -82,6 +94,75 @@ export function operationsHttp(views: OperationsViews | undefined): ModuleHttp {
         views?.feishuAlerts ? ok(views.feishuAlerts.view()) : missing('本服务没有飞书告警设置') },
       { method: 'POST', path: '/api/feishu-alerts', async handle(request) {
         return views?.feishuAlerts ? ok(views.feishuAlerts.save(await request.readJson())) : missing('本服务没有飞书告警设置');
+      } },
+      // 以下告警治理接口全部为页面登录会话专属（不在 READ_TOKEN_ROUTES，且处理器内二次校验 access === 'session'）。
+      { method: 'GET', path: '/api/feishu-alerts/console', handle({ access, url }) {
+        if (access !== 'session') return { status: 403, body: { code: 'read_only', message: '告警治理控制台仅对登录的页面会话开放' } };
+        if (url.search) return { status: 400, body: { code: 'invalid_query', message: '不接受查询参数' } };
+        return views?.feishuAlerts?.console ? ok(views.feishuAlerts.console()) : missing('本服务没有告警治理控制台');
+      } },
+      { method: 'GET', path: '/api/feishu-alerts/policy', handle({ access, url }) {
+        if (access !== 'session') return { status: 403, body: { code: 'read_only', message: '告警静默与折叠策略仅对登录的页面会话开放' } };
+        if (url.search) return { status: 400, body: { code: 'invalid_query', message: '不接受查询参数' } };
+        return views?.feishuAlerts?.policyView ? ok(views.feishuAlerts.policyView()) : missing('本服务没有告警策略配置');
+      } },
+      { method: 'POST', path: '/api/feishu-alerts/policy', async handle(request) {
+        if (request.access !== 'session') return { status: 403, body: { code: 'read_only', message: '告警静默与折叠策略仅对登录的页面会话开放' } };
+        return views?.feishuAlerts?.savePolicy ? ok(views.feishuAlerts.savePolicy(await request.readJson())) : missing('本服务没有告警策略配置');
+      } },
+      { method: 'GET', path: '/api/feishu-alerts/unacked', handle({ access, url }) {
+        if (access !== 'session') return { status: 403, body: { code: 'read_only', message: '待确认告警列表仅对登录的页面会话开放' } };
+        if (!views?.feishuAlerts?.unacked) return missing('本服务没有待确认告警记录');
+        const allowed = new Set(['limit', 'severity', 'includeAcked']);
+        for (const key of url.searchParams.keys()) {
+          if (!allowed.has(key)) return { status: 400, body: { code: 'invalid_query', message: `不支持的查询参数：${key}` } };
+        }
+        const limitRaw = url.searchParams.get('limit');
+        let limit: number | undefined;
+        if (limitRaw !== null) {
+          if (!/^\d{1,3}$/.test(limitRaw) || Number(limitRaw) < 1 || Number(limitRaw) > 100) {
+            return { status: 400, body: { code: 'invalid_limit', message: 'limit 须为 1–100 的整数' } };
+          }
+          limit = Number(limitRaw);
+        }
+        const sevRaw = url.searchParams.get('severity');
+        let severity: 'P0' | 'P1' | 'P2' | null = null;
+        if (sevRaw !== null) {
+          if (sevRaw !== 'P0' && sevRaw !== 'P1' && sevRaw !== 'P2') {
+            return { status: 400, body: { code: 'invalid_severity', message: 'severity 须为 P0、P1 或 P2' } };
+          }
+          severity = sevRaw;
+        }
+        const incRaw = url.searchParams.get('includeAcked');
+        let includeAcked = false;
+        if (incRaw !== null) {
+          if (incRaw !== '0' && incRaw !== '1') {
+            return { status: 400, body: { code: 'invalid_query', message: 'includeAcked 须为 0 或 1' } };
+          }
+          includeAcked = incRaw === '1';
+        }
+        return ok(views.feishuAlerts.unacked({ limit, severity, includeAcked }));
+      } },
+      { method: 'POST', path: '/api/feishu-alerts/ack', async handle(request) {
+        if (request.access !== 'session') return { status: 403, body: { code: 'read_only', message: '告警确认仅对登录的页面会话开放' } };
+        return views?.feishuAlerts?.ack ? ok(views.feishuAlerts.ack(await request.readJson(), request.sessionId ?? '')) : missing('本服务没有告警确认能力');
+      } },
+      { method: 'GET', path: '/api/feishu-alerts/fallback', handle({ access, url }) {
+        if (access !== 'session') return { status: 403, body: { code: 'read_only', message: '备用告警通道仅对登录的页面会话开放' } };
+        if (url.search) return { status: 400, body: { code: 'invalid_query', message: '不接受查询参数' } };
+        return views?.feishuAlerts?.fallbackView ? ok(views.feishuAlerts.fallbackView()) : missing('本服务没有备用告警通道');
+      } },
+      { method: 'POST', path: '/api/feishu-alerts/fallback', async handle(request) {
+        if (request.access !== 'session') return { status: 403, body: { code: 'read_only', message: '备用告警通道仅对登录的页面会话开放' } };
+        return views?.feishuAlerts?.saveFallback ? ok(views.feishuAlerts.saveFallback(await request.readJson())) : missing('本服务没有备用告警通道');
+      } },
+      { method: 'POST', path: '/api/feishu-alerts/fallback/test', timeoutMs: 12_000, async handle(request) {
+        if (request.access !== 'session') return { status: 403, body: { code: 'read_only', message: '备用告警通道测试仅对登录的页面会话开放' } };
+        return views?.feishuAlerts?.testFallback ? ok(await views.feishuAlerts.testFallback(await request.readJson(), request.signal)) : missing('本服务没有备用告警通道');
+      } },
+      { method: 'POST', path: '/api/feishu-alerts/fallback/remove', async handle(request) {
+        if (request.access !== 'session') return { status: 403, body: { code: 'read_only', message: '备用告警通道移除仅对登录的页面会话开放' } };
+        return views?.feishuAlerts?.removeFallback ? ok(views.feishuAlerts.removeFallback(await request.readJson())) : missing('本服务没有备用告警通道');
       } },
       { method: 'POST', path: '/api/summary/interval', async handle(request) {
         if (!views?.summary) return missing('本服务没有定时运行摘要');

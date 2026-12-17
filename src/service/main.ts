@@ -56,7 +56,19 @@ import { PASSWORD_FILE, hashPassword, loadPasswordHash, type PasswordHash } from
 import { MONITOR_OUTBOX_FILE, createNotifier, sendFeishu, type EventRow, type Notifier } from './feishu.ts';
 import { buildDirectAlertPayload, buildTextAlertPayload, type FeishuCard } from './feishu-card.ts';
 import { redactDiagnostic } from '../redact-diagnostic.ts';
-import { healthCategory, mevCategory, openAlertSettings, optionsCategory, type AlertGroup } from './feishu-alerts.ts';
+import { openAlertFallback } from './alert-fallback.ts';
+import { openAlertPolicy } from './alert-policy.ts';
+import {
+  capYtCategory,
+  fundingArbCategory,
+  healthCategory,
+  mevCategory,
+  openAlertSettings,
+  optionsCategory,
+  tokenRegimeCategory,
+  type AlertCategory,
+  type AlertGroup,
+} from './feishu-alerts.ts';
 import type { AlertHooks, AlertRobot } from '../monitor/alerts.ts';
 import type { SocketLike } from './stream.ts';
 import { submitImportRequest } from './import-channel.ts';
@@ -506,6 +518,9 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
   let apyxRef: ReturnType<typeof openApyx> | undefined;
   // The asset ledger is opened before the Cap YT module; it reads the accrued $CAP through this once that module is up.
   let capYtRef: ReturnType<typeof openCapYt> | undefined;
+  let tokenRegimeRef: ReturnType<typeof openTokenRegime> | undefined;
+  let fundingArbRef: ReturnType<typeof openFundingArb> | undefined;
+  let crossExRef: ReturnType<typeof openCrossEx> | undefined;
   let exdivArb: ExDivArbManager | undefined;
   let hlXyzAccountRef: ReturnType<typeof createHlXyzAccount> | undefined;
   // Hyperliquid 下单账户（docs/native-spread.md《Hyperliquid 场所》）：私钥只在执行进程的数据目录与内存里。
@@ -796,22 +811,40 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
   };
   // The page's switches of the alerts without a setting of their own (docs/feishu-alerts.md). The groups follow the
   // modules this service runs; they are read on each request, once the modules below exist.
-  const alertGroups = (): ReadonlySet<AlertGroup> => new Set<AlertGroup>(['system', 'cex-wick', 'mev', ...(oil || executor.nativeConfigured() ? ['trading' as const] : []),
+  const alertGroups = (): ReadonlySet<AlertGroup> => new Set<AlertGroup>([
+    'system',
+    'crowdsec',
+    'cex-wick',
+    'mev',
+    'fundingbook',
+    ...(crossExRef ? ['crossex' as const] : []),
+    ...(oil || executor.nativeConfigured() ? ['trading' as const] : []),
     ...(apyxRef ? ['apyx' as const] : []),
+    ...(capYtRef ? ['cap-yt' as const] : []),
     ...(exdivArb ? ['exdiv-arb' as const] : []),
-    ...(options ? ['options' as const] : []), ...(dex ? ['dex' as const] : [])]);
+    ...(fundingArbRef ? ['funding-arb' as const] : []),
+    ...(tokenRegimeRef ? ['token-regime' as const] : []),
+    ...(options ? ['options' as const] : []),
+    ...(dex ? ['dex' as const] : []),
+  ]);
   const alertSettings = openAlertSettings(join(dir, 'notify.sqlite'), { robot: secrets.feishu !== null, groups: alertGroups,
-    onChange: text => { if (notifierRef) notifierRef.notify(text); else process.stderr.write(`${text}\n`); } });
+    onChange: text => { if (notifierRef) notifierRef.notify(text, undefined, { bypassPolicy: true }); else process.stderr.write(`${text}\n`); } });
+  const alertPolicy = openAlertPolicy(join(dir, 'notify.sqlite'), {
+    onChange: text => { if (notifierRef) notifierRef.notify(text, undefined, { bypassPolicy: true }); else process.stderr.write(`${text}\n`); },
+  });
+  const alertFallback = openAlertFallback(dir, { ...(notifyFetch ? { fetchImpl: notifyFetch } : {}) });
   let notifier: Notifier;
   try {
     notifier = createNotifier({
-      file: join(dir, 'notify.sqlite'), feishu: secrets.feishu, alertEnabled: category => alertSettings.enabled(category), ...(notifyFetch ? { fetchImpl: notifyFetch } : {}),
+      file: join(dir, 'notify.sqlite'), feishu: secrets.feishu, alertEnabled: category => alertSettings.enabled(category),
+      policy: alertPolicy, fallback: alertFallback, minSendGapMs: notifyFetch ? 0 : 1_200,
+      ...(notifyFetch ? { fetchImpl: notifyFetch } : {}),
       chainArbNotificationExpiry: secrets.feishuMonitor ? undefined : chainArbNotificationExpiry,
       events: (after, limit) => store.db.prepare('SELECT seq, type, at, json, job_id AS jobId FROM events WHERE seq > ? ORDER BY seq LIMIT ?').all(after, limit) as unknown as EventRow[],
       latestSeq: () => (store.db.prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM events').get() as { seq: number }).seq,
       ...(oil ? { job: (id: string) => executor.jobView(id) } : {}),
     });
-  } catch (error) { alertSettings.close(); executor.close(); store.close(); releaseOil(); throw error; }
+  } catch (error) { alertFallback.close(); alertPolicy.close(); alertSettings.close(); executor.close(); store.close(); releaseOil(); throw error; }
   // The scheduled summary card: the workbench's 定时 robot when imported, else the alert robot.
   const intervalMinutes = config.summary?.intervalMinutes ?? 60;
   // A module switched off is not in this config (activeConfig), so it has no section.
@@ -828,7 +861,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
   try {
     const robot = secrets.feishuScheduled ? { secret: secrets.feishuScheduled, kind: 'scheduled' as const } : secrets.feishu ? { secret: secrets.feishu, kind: 'event' as const } : null;
     summary = createSummary({ file: join(dir, 'notify.sqlite'), intervalMinutes, robot, collect, ...(notifyFetch ? { fetchImpl: notifyFetch } : {}) });
-  } catch (error) { notifier.close(); alertSettings.close(); executor.close(); store.close(); releaseOil(); throw error; }
+  } catch (error) { notifier.close(); alertFallback.close(); alertPolicy.close(); alertSettings.close(); executor.close(); store.close(); releaseOil(); throw error; }
   // Without its file the monitor page is left out, nothing else.
   // M-3b: with secrets.json `feishuMonitor` the market alerts have a robot and an outbox of their own (notify-monitor.sqlite,
   // no event log behind it); without it they queue with the ASTER messages in notify.sqlite (M-3a). The file is opened while
@@ -844,7 +877,9 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
     outboxExists: existsSync(join(dir, MONITOR_OUTBOX_FILE)),
   })) {
     try {
-      monitorOutbox = createNotifier({ file: join(dir, MONITOR_OUTBOX_FILE), feishu: secrets.feishuMonitor ?? null, ...(notifyFetch ? { fetchImpl: notifyFetch } : {}),
+      monitorOutbox = createNotifier({ file: join(dir, MONITOR_OUTBOX_FILE), feishu: secrets.feishuMonitor ?? null,
+        alertEnabled: category => alertSettings.enabled(category),
+        ...(notifyFetch ? { fetchImpl: notifyFetch } : {}),
         chainArbNotificationExpiry,
         events: () => [], latestSeq: () => 0 });
     } catch (error) { monitorOutboxError = error instanceof Error ? error.message.slice(0, 200) : String(error); process.stderr.write(`行情告警的出站队列（${MONITOR_OUTBOX_FILE}）无法打开，行情告警暂停入队：${monitorOutboxError}\n`); }
@@ -909,6 +944,8 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
       () => asset?.close(),
       () => summary.close(),
       () => notifier.close(),
+      () => alertFallback.close(),
+      () => alertPolicy.close(),
       () => alertSettings.close(),
       () => executor.close(),
       () => store.close(),
@@ -922,6 +959,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
     // A crash skips the stop alert (crash-guard.ts): its marker is reported here, before the start alert, and removed only
     // once the report is queued. Keyed, so a marker that could not be removed is not reported again next start.
     const crash = readCrashRecord(dir);
+    alertPolicy.beginStartup({ hadCrash: Boolean(crash) });
     if (crash) notifier.notifyOnce(crashReportKey(crash), `【服务上次异常退出】北京时间 ${new Date(crash.at + 8 * 3600_000).toISOString().slice(0, 19).replace('T', ' ')}，${crash.kind === 'unhandledRejection' ? '未处理的 Promise 拒绝' : '未捕获的异常'}：${crash.message}${crash.stack ? `（${crash.stack.split('\n').slice(0, 3).join(' ← ')}）` : ''}。已由 systemd 重启，进行中的委托按启动核对处理`, 'service-fault');
     if (crash) clearCrashRecord(dir);
     notifier.notify(`【服务启动】交易服务已启动${oilText}`, 'service-lifecycle');
@@ -966,13 +1004,13 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
     ? {
         name: '行情告警机器人',
         secret: secrets.feishuMonitor,
-        queue: (text: string, card?: FeishuCard) => (card ? monitorOutbox!.notifyCard(text, card) : monitorOutbox!.notify(text)) !== null,
+        queue: (text: string, card?: FeishuCard, category?: AlertCategory) => (card ? monitorOutbox!.notifyCard(text, card, category) : monitorOutbox!.notify(text, category)) !== null,
       }
     : secrets.feishu
       ? {
           name: '主告警机器人',
           secret: secrets.feishu,
-          queue: (text: string, card?: FeishuCard) => (card ? notifier.notifyCard(text, card) : notifier.notify(text)) !== null,
+          queue: (text: string, card?: FeishuCard, category?: AlertCategory) => (card ? notifier.notifyCard(text, card, category) : notifier.notify(text, category)) !== null,
         }
       : null;
   const optionsIv = optionsIvOptions ? createOptionsIvService({
@@ -1040,7 +1078,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
       }, {
         log: line => process.stderr.write(`${line}\n`),
         monitorRobotName: monitorRobot?.name ?? null,
-        monitorNotify: monitorRobot ? (text, card) => monitorRobot.queue(text, card) : undefined,
+        monitorNotify: monitorRobot ? (text, card) => monitorRobot.queue(text, card, capYtCategory(text)) : undefined,
         monitorSendTest: monitorRobot
           ? (text, card) => sendFeishu(
               monitorRobot.secret,
@@ -1059,7 +1097,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
       }, {
         log: line => process.stderr.write(`${line}\n`),
         monitorRobotName: monitorRobot?.name ?? null,
-        monitorNotify: monitorRobot ? (text, card) => monitorRobot.queue(text, card) : undefined,
+        monitorNotify: monitorRobot ? (text, card) => monitorRobot.queue(text, card, tokenRegimeCategory(text)) : undefined,
         monitorSendTest: monitorRobot
           ? (text, card) => sendFeishu(
               monitorRobot.secret,
@@ -1069,6 +1107,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
           : undefined,
       })
     : undefined;
+  tokenRegimeRef = tokenRegime;
   // 跨所资金费套利监控（docs/funding-arb.md）：零开销复用 11 所永续实时行情、Var 目录与飞书监控机器人。
   const fundingArb = fundingArbOptions
     ? openFundingArb(dir, {
@@ -1080,7 +1119,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
       }, {
         log: line => process.stderr.write(`${line}\n`),
         monitorRobotName: monitorRobot?.name ?? null,
-        monitorNotify: monitorRobot ? (text, card) => monitorRobot.queue(text, card) : undefined,
+        monitorNotify: monitorRobot ? (text, card) => monitorRobot.queue(text, card, fundingArbCategory(text)) : undefined,
         monitorSendTest: monitorRobot
           ? (text, card) => sendFeishu(
               monitorRobot.secret,
@@ -1090,6 +1129,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
           : undefined,
       })
     : undefined;
+  fundingArbRef = fundingArb;
   // CEX 接针（Gate + Bitget -> Binance，docs/cex-wick.md）：常驻管理器，支持可选 config.json 与页面直接录入。
   const oilBinanceCredentials = oilBinanceBinding ? secrets.exchanges?.get('binance') : undefined;
   cexWick = openCexWick({
@@ -1263,6 +1303,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
     );
     const when = (active: unknown) => active ? 'required' : 'absent';
     if (config.crossExKoru !== false) crossEx = openCrossEx({ dir, assertWriter: executor.assertWriter });
+    crossExRef = crossEx;
     const crossExLifecycle = when(crossEx);
     const newsLifecycle = when(config.news !== false && newsOptions);
     const varScreenerLifecycle = when(config.varScreener !== false && varScreenerOptions);
@@ -1413,7 +1454,28 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
       crowdsec: readCrowdSec,
       xyzLab: createXyzLabReader(),
       summary: { setInterval: (minutes: number) => summary.setInterval(minutes), sendNow: () => summary.sendNow() },
-      feishuAlerts: { view: () => alertSettings.view(), save: (body: unknown) => alertSettings.save(body) },
+      feishuAlerts: {
+        view: () => alertSettings.view(),
+        save: (body: unknown) => alertSettings.save(body),
+        console: () => {
+          const unacked = alertPolicy.listUnacked({ limit: 50 });
+          return {
+            policy: alertPolicy.view(),
+            unacked: unacked.items,
+            unackedCounts: unacked.counts,
+            recentHistory: alertPolicy.listRecentHistory(30),
+            fallback: alertFallback.view(),
+          };
+        },
+        policyView: () => alertPolicy.view(),
+        savePolicy: (body: unknown) => alertPolicy.save(body),
+        unacked: query => alertPolicy.listUnacked(query),
+        ack: (body: unknown, sid: string) => alertPolicy.ack(body, sid),
+        fallbackView: () => alertFallback.view(),
+        saveFallback: (body: unknown) => alertFallback.save(body),
+        testFallback: (body: unknown, signal: AbortSignal) => alertFallback.test(body, signal),
+        removeFallback: (body: unknown) => alertFallback.remove(body),
+      },
       ...(logs ? { logs: (filter: 'all' | 'problems', before: number | null, limit: number) => logs.page({ filter, before, limit }) } : {}),
       dependencyHistory: query => dependencyHistory ? dependencyHistory.query(query) : unavailableHistory(dependencyHistoryError ?? '未打开', Date.now()),
       rollbackPreview: createRollbackPreviewView({ configPath, dataDir: dir, nativeConfigured: () => executor.nativeConfigured(), hyperliquidRegistered: () => hyperliquidRow() !== undefined,
@@ -1472,7 +1534,22 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
     onStopping: (reason, detail) => {
       const text = reason === 'signal' ? '【服务停止】收到停止信号，正常退出' : `【服务异常停止】${detail || reason}。请查看服务日志和运行状态`;
       try { notifier.poll(); } catch { /* A failed event read must not suppress the stop alert. */ }
-      try { notifier.notify(text, reason === 'signal' ? 'service-lifecycle' : 'service-fault'); } catch { /* best effort */ }
+      if (reason === 'signal') {
+        let isUpdateRestart = false;
+        try {
+          const updateState = updates?.status();
+          const phase = updateState?.job?.phase;
+          isUpdateRestart = Boolean((updateState?.pending && !updateState.pending.stale) || (phase && !['done', 'failed'].includes(phase)));
+        } catch { /* best effort */ }
+        const { sendStopAlert } = alertPolicy.recordGracefulStop({ isUpdateRestart });
+        if (sendStopAlert) {
+          try { notifier.notify(text, 'service-lifecycle', { bypassPolicy: true }); } catch { /* best effort */ }
+        } else {
+          process.stderr.write(`告警：${text}（重启合并窗口已抑制独立停服推送）\n`);
+        }
+      } else {
+        try { notifier.notify(text, 'service-fault', { bypassPolicy: true }); } catch { /* best effort */ }
+      }
       // A beat or a version check in flight must not hold the stop for its timeout.
       watch?.abort();
       updates?.abort();
@@ -1519,6 +1596,8 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
         ...(monitor ? [{ label: 'settleMonitor', run: () => settleMonitor(monitor) }] : []),
         { label: 'readTokens.flush', run: () => readTokens.flush() },
         { label: 'notifier.close', run: () => notifier.close() },
+        { label: 'alertFallback.close', run: () => alertFallback.close() },
+        { label: 'alertPolicy.close', run: () => alertPolicy.close() },
         { label: 'alertSettings.close', run: () => alertSettings.close() },
         { label: 'monitorOutbox.close', run: () => monitorOutbox?.close() },
         { label: 'summary.close', run: () => summary.close() },

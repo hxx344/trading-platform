@@ -35,6 +35,7 @@ export interface SummaryStatus {
   /** In effect: the page's value once set, else config.json's. */
   intervalMinutes: number;
   configIntervalMinutes: number;
+  minIntervalMinutes?: number;
   fromPage: boolean;
   robot: 'scheduled' | 'event' | null;
   nextDueAt: number | null;
@@ -42,4 +43,5 @@ export interface SummaryStatus {
   lastSentRobot: 'scheduled' | 'event' | null;
   lastError: string | null;
   lastErrorAt: number | null;
+  rateLimitedUntil?: number | null;
 }

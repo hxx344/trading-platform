@@ -8,7 +8,14 @@ export type FeishuTextSize = 'heading-1' | 'heading-2' | 'heading' | 'normal' | 
 export type FeishuTextColor = 'default' | 'grey' | 'red' | 'orange' | 'green' | 'blue';
 export type FeishuColumnBackground = 'default' | 'grey' | 'blue-50' | 'red-50' | 'green-50' | 'yellow-50';
 export type FeishuCardTone = 'critical' | 'warning' | 'opportunity' | 'recovery' | 'info' | 'test';
+export type AlertSeverity = 'P0' | 'P1' | 'P2';
 export type FeishuCard = Record<string, unknown>;
+
+export const ALERT_SEVERITY_LABELS: Readonly<Record<AlertSeverity, string>> = {
+  P0: 'P0 紧急',
+  P1: 'P1 告警',
+  P2: 'P2 常规',
+};
 
 /** 飞书单条互动卡片上限 20 KB；预留签名、封装与转义余量，与 outbox 的 16 KB 分批口径一致。 */
 export const MAX_ALERT_CARD_BYTES = 16 * 1024;
@@ -241,7 +248,9 @@ export function classifyAlertTone(title: string, body: string): FeishuCardTone {
   const combined = `${title} ${body}`;
   if (/测试|连接测试/.test(title) || /^飞书连接测试/.test(body.trim())) return 'test';
   if (/^(?:链上折价套利|合约机会告警)/.test(title)) return 'opportunity';
-  if (/^飞书告警设置/.test(title)) return 'info';
+  if (/^(?:飞书告警设置|飞书告警策略)/.test(title)) return 'info';
+  if (/^服务已完成重启/.test(title)) return 'recovery';
+  if (/^告警风暴折叠/.test(title)) return 'warning';
 
   const negRecovery = NEGATIVE_RECOVERY_RE.test(combined);
   const bodyCritical = BODY_CRITICAL_RE.test(body);
@@ -255,6 +264,20 @@ export function classifyAlertTone(title: string, body: string): FeishuCardTone {
     return 'warning';
   }
   return 'info';
+}
+
+/** 根据标题、正文色调与类别属性划分为 P0（资金与安全阻断）/ P1（重要告警）/ P2（常规进度与恢复）。 */
+export function classifyAlertSeverity(
+  text: string,
+  options: { categoryCritical?: boolean; forceP0Category?: boolean } = {},
+): AlertSeverity {
+  const parsed = parseAlertText(text);
+  if (parsed.tone === 'critical') return 'P0';
+  if (parsed.tone === 'recovery' || parsed.tone === 'test') return 'P2';
+  if (options.forceP0Category) return 'P0';
+  if (parsed.tone === 'warning') return 'P1';
+  if (options.categoryCritical) return 'P1';
+  return 'P2';
 }
 
 export function parseAlertText(rawText: string): ParsedAlertText {
@@ -382,6 +405,7 @@ export interface TextAlertsCardOptions {
   redact?: (text: string) => string;
   maxBytes?: number;
   clampSingle?: boolean;
+  severity?: AlertSeverity;
 }
 
 function buildSingleTextCard(parsed: ParsedAlertText, subtitle: string): FeishuCard {
@@ -422,7 +446,8 @@ export function buildTextAlertsCard(
 
   if (parsedList.length === 1) {
     const only = parsedList[0]!;
-    const subtitle = formatFeishuStamp(only.createdAt);
+    const stamp = formatFeishuStamp(only.createdAt);
+    const subtitle = options.severity ? `${ALERT_SEVERITY_LABELS[options.severity]} · ${stamp}` : stamp;
     let card = buildSingleTextCard(only.parsed, subtitle);
     if (options.clampSingle && utf8ByteLength(JSON.stringify(card)) > maxBytes) {
       // 单条超限时按 UTF-8 字节边界逐步收缩正文，确保最终卡片严格 <= maxBytes 且无 U+FFFD。
@@ -476,10 +501,12 @@ export function buildTextAlertsCard(
   });
 
   const first = parsedList[0]!.parsed;
+  const stamp = formatFeishuStamp(latestAt);
+  const subtitle = options.severity ? `${ALERT_SEVERITY_LABELS[options.severity]} · ${stamp}` : stamp;
   return buildFeishuCard({
     template: TONE_TEMPLATE[topTone],
     title: headerTitle,
-    subtitle: formatFeishuStamp(latestAt),
+    subtitle,
     summary: `${headerTitle} · ${first.title}`,
     elements,
   });

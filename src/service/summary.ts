@@ -7,13 +7,16 @@
 // A service with no module section sends nothing.
 import { DatabaseSync } from 'node:sqlite';
 import type { FeishuSecret } from './config.ts';
-import { sendFeishu } from './feishu.ts';
+import { FeishuSendError, sendFeishu } from './feishu.ts';
+import { MIN_SUMMARY_MINUTES } from './alert-policy.ts';
 import { redactDiagnostic } from '../redact-diagnostic.ts';
 import { reject } from '../contracts.ts';
 
 /** The first card after a fresh start, once the modules have been read. */
 export const FIRST_SUMMARY_MS = 2 * 60_000;
 const RETRY_MS = 60_000;
+const RATE_LIMIT_BACKOFF_BASE_MS = 5 * 60_000;
+const RATE_LIMIT_BACKOFF_MAX_MS = 30 * 60_000;
 const TRIES = 3;
 
 export interface SummaryInput {
@@ -84,8 +87,16 @@ export interface SummaryOptions {
   log?: (line: string) => void;
 }
 
+export { MIN_SUMMARY_MINUTES };
 export const MAX_SUMMARY_MINUTES = 1_440;
+const MIN_SUMMARY_MS = MIN_SUMMARY_MINUTES * 60_000;
 const ROBOT_NAME = { scheduled: '定时机器人', event: '告警机器人' } as const;
+
+/** 旧配置或旧库里低于安全下限的非零间隔平滑按 15 分钟执行，防止触发飞书 code 11233 限流。 */
+function clampSummaryIntervalMs(rawMs: number): number {
+  if (rawMs <= 0) return 0;
+  return Math.max(MIN_SUMMARY_MS, rawMs);
+}
 
 export function createSummary({ file, intervalMinutes, robot, collect, now = Date.now, fetchImpl, log = line => process.stderr.write(`${line}\n`) }: SummaryOptions) {
   const db = new DatabaseSync(file);
@@ -102,7 +113,8 @@ export function createSummary({ file, intervalMinutes, robot, collect, now = Dat
   type Row = { nextDueAt: number; intervalMs: number; pageIntervalMs: number | null; attempts: number; retryAt: number | null; lastSentAt: number | null; lastSentRobot: 'scheduled' | 'event' | null; robot: string | null; lastError: string | null; lastErrorAt: number | null };
   const read = (): Row => db.prepare(`SELECT next_due_at AS nextDueAt, interval_ms AS intervalMs, page_interval_ms AS pageIntervalMs, attempts, retry_at AS retryAt,
     last_sent_at AS lastSentAt, last_sent_robot AS lastSentRobot, robot, last_error AS lastError, last_error_at AS lastErrorAt FROM summary_schedule WHERE id = 1`).get() as Row;
-  const intervalOf = (row: Row): number => row.pageIntervalMs ?? configInterval;
+  const rawIntervalOf = (row: Row): number => row.pageIntervalMs ?? configInterval;
+  const intervalOf = (row: Row): number => clampSummaryIntervalMs(rawIntervalOf(row));
   const first = (interval: number): number => Math.min(FIRST_SUMMARY_MS, interval);
   const startedAt = now();
   // The first minutes after a start (a clock set back before the start does not stretch them).
@@ -111,9 +123,17 @@ export function createSummary({ file, intervalMinutes, robot, collect, now = Dat
   // instead of waiting a whole period); a changed interval starts over one interval from now.
   {
     const existing = db.prepare('SELECT 1 FROM summary_schedule WHERE id = 1').get();
-    if (!existing) db.prepare('INSERT INTO summary_schedule (id, next_due_at, interval_ms, robot) VALUES (1, ?, ?, ?)').run(startedAt + first(configInterval), configInterval, robot?.kind ?? null);
-    else {
-      const row = read(), interval = intervalOf(row);
+    const initialInterval = clampSummaryIntervalMs(configInterval);
+    if (!existing) {
+      if (configInterval > 0 && configInterval < MIN_SUMMARY_MS) {
+        log(`定时运行摘要配置间隔 ${intervalMinutes} 分钟低于安全下限 ${MIN_SUMMARY_MINUTES} 分钟，已按 ${MIN_SUMMARY_MINUTES} 分钟执行以防飞书限流`);
+      }
+      db.prepare('INSERT INTO summary_schedule (id, next_due_at, interval_ms, robot) VALUES (1, ?, ?, ?)').run(startedAt + first(initialInterval), initialInterval, robot?.kind ?? null);
+    } else {
+      const row = read(), raw = rawIntervalOf(row), interval = intervalOf(row);
+      if (raw > 0 && raw < MIN_SUMMARY_MS) {
+        log(`定时运行摘要已存间隔 ${Math.round(raw / 60_000)} 分钟低于安全下限 ${MIN_SUMMARY_MINUTES} 分钟，已按 ${MIN_SUMMARY_MINUTES} 分钟执行以防飞书限流`);
+      }
       // A new robot, or a schedule that was off, starts like a fresh one (also when the interval changed with it).
       const fresh = interval > 0 && ((robot !== null && row.robot !== robot.kind) || row.intervalMs <= 0);
       if (fresh || row.intervalMs !== interval) db.prepare('UPDATE summary_schedule SET next_due_at = ?, interval_ms = ?, attempts = 0, retry_at = NULL WHERE id = 1').run(startedAt + (fresh ? first(interval) : interval), interval);
@@ -121,6 +141,8 @@ export function createSummary({ file, intervalMinutes, robot, collect, now = Dat
     }
   }
   let sending = false;
+  let rateLimitStreak = 0;
+  let rateLimitedUntil: number | null = null;
 
   async function tick(): Promise<void> {
     if (!robot || sending) return;
@@ -146,29 +168,45 @@ export function createSummary({ file, intervalMinutes, robot, collect, now = Dat
       const modules = input.modules ?? [];
       if (!modules.length) { advance('next_due_at = ?, attempts = 0, retry_at = NULL', boundary); return; }
       await sendFeishu(robot.secret, { msg_type: 'interactive', card: summaryCard({ ...input, intervalMinutes: interval / 60_000 }, at) }, { now, ...(fetchImpl ? { fetchImpl } : {}) });
+      rateLimitStreak = 0;
+      rateLimitedUntil = null;
       db.prepare('UPDATE summary_schedule SET last_sent_at = ?, last_sent_robot = ? WHERE id = 1').run(now(), robot.kind);
       advance('next_due_at = ?, attempts = 0, retry_at = NULL', boundary);
       log(`定时运行摘要已发送（${modules.map(module => module.name).join('、')}，${ROBOT_NAME[robot.kind]}）`);
     } catch (error) {
       const reason = error instanceof Error ? redactDiagnostic(error.message).slice(0, 200) : '未知错误';
+      const rateLimited = error instanceof FeishuSendError && error.rateLimited;
       const attempts = row.attempts + 1;
       const giveUp = attempts >= TRIES;
-      db.prepare('UPDATE summary_schedule SET last_error = ?, last_error_at = ? WHERE id = 1').run(reason, now());
-      if (giveUp) advance('next_due_at = ?, attempts = 0, retry_at = NULL', boundary);
-      else advance('attempts = ?, retry_at = ?', attempts, now() + RETRY_MS);
-      log(`定时运行摘要发送失败（第 ${attempts} 次）：${reason}${giveUp ? '；本期不再重试，下期照常' : `；${RETRY_MS / 1000} 秒后重试`}`);
+      const failNow = now();
+      db.prepare('UPDATE summary_schedule SET last_error = ?, last_error_at = ? WHERE id = 1').run(reason, failNow);
+      if (rateLimited) {
+        const exp = Math.min(RATE_LIMIT_BACKOFF_MAX_MS, RATE_LIMIT_BACKOFF_BASE_MS * (2 ** Math.min(rateLimitStreak, 3)));
+        const backoffMs = Math.min(RATE_LIMIT_BACKOFF_MAX_MS, Math.max(exp, error.retryAfterMs ?? 0));
+        rateLimitStreak += 1;
+        rateLimitedUntil = failNow + backoffMs;
+        if (giveUp) advance('next_due_at = ?, attempts = 0, retry_at = NULL', Math.max(boundary, failNow + backoffMs));
+        else advance('attempts = ?, retry_at = ?', attempts, failNow + backoffMs);
+        log(`定时运行摘要触发飞书限流（第 ${attempts} 次）：${reason}；已退避 ${Math.ceil(backoffMs / 60_000)} 分钟${giveUp ? '（本期不再重试）' : ''}`);
+      } else {
+        if (giveUp) advance('next_due_at = ?, attempts = 0, retry_at = NULL', boundary);
+        else advance('attempts = ?, retry_at = ?', attempts, failNow + RETRY_MS);
+        log(`定时运行摘要发送失败（第 ${attempts} 次）：${reason}${giveUp ? '；本期不再重试，下期照常' : `；${RETRY_MS / 1000} 秒后重试`}`);
+      }
     } finally { sending = false; }
   }
 
   function status() {
     const row = read(), interval = intervalOf(row);
     const enabled = robot !== null && interval > 0;
+    const currentNow = now();
     return {
-      enabled, intervalMinutes: interval / 60_000, configIntervalMinutes: intervalMinutes, fromPage: row.pageIntervalMs !== null,
+      enabled, intervalMinutes: interval / 60_000, configIntervalMinutes: intervalMinutes, minIntervalMinutes: MIN_SUMMARY_MINUTES, fromPage: row.pageIntervalMs !== null,
       robot: robot?.kind ?? null,
-      nextDueAt: enabled ? Math.max(row.nextDueAt, row.retryAt ?? 0, warming(now(), interval) ? startedAt + first(interval) : 0) : null,
+      nextDueAt: enabled ? Math.max(row.nextDueAt, row.retryAt ?? 0, warming(currentNow, interval) ? startedAt + first(interval) : 0) : null,
       lastSentAt: row.lastSentAt, lastSentRobot: row.lastSentRobot,
       lastError: row.lastError && redactDiagnostic(row.lastError), lastErrorAt: row.lastErrorAt,
+      rateLimitedUntil: rateLimitedUntil !== null && currentNow < rateLimitedUntil ? rateLimitedUntil : null,
     };
   }
 
@@ -178,7 +216,9 @@ export function createSummary({ file, intervalMinutes, robot, collect, now = Dat
     status,
     /** The page's interval, kept over config.json from now on; the next card comes one interval from now (0: off). */
     setInterval(minutes: number) {
-      if (!Number.isInteger(minutes) || minutes < 0 || minutes > MAX_SUMMARY_MINUTES) reject('summary_interval', `间隔须为 0–${MAX_SUMMARY_MINUTES} 的整数分钟（0 关闭）`);
+      if (!Number.isInteger(minutes) || (minutes !== 0 && (minutes < MIN_SUMMARY_MINUTES || minutes > MAX_SUMMARY_MINUTES))) {
+        reject('summary_interval', `间隔须为 0（关闭）或 ${MIN_SUMMARY_MINUTES}–${MAX_SUMMARY_MINUTES} 的整数分钟（不低于 ${MIN_SUMMARY_MINUTES} 分钟以防飞书限流）`);
+      }
       const interval = minutes * 60_000;
       db.prepare('UPDATE summary_schedule SET page_interval_ms = ?, interval_ms = ?, next_due_at = ?, attempts = 0, retry_at = NULL WHERE id = 1').run(interval, interval, now() + interval);
       log(`定时运行摘要间隔已在页面改为${minutes ? ` ${minutes} 分钟` : '关闭'}`);

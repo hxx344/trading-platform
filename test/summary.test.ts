@@ -114,10 +114,11 @@ test('定时摘要排程：页面设置的间隔优先于 config.json 并在重�
     assert.deepEqual(posts, ['https://open.feishu.cn/open-apis/bot/v2/hook/scheduled1234']);
     assert.equal(summary.status().lastSentRobot, 'scheduled');
     // The page's interval: next card one interval from now, kept over config.json after a restart.
-    assert.throws(() => summary.setInterval(1441), /0–1440/);
+    assert.throws(() => summary.setInterval(1441), /15–1440/);
+    assert.throws(() => summary.setInterval(10), /15–1440/);
     assert.throws(() => summary.setInterval(1.5), /整数/);
     let status = summary.setInterval(15);
-    assert.deepEqual([status.intervalMinutes, status.fromPage, status.configIntervalMinutes, status.nextDueAt], [15, true, 60, clock + 15 * 60_000]);
+    assert.deepEqual([status.intervalMinutes, status.minIntervalMinutes, status.fromPage, status.configIntervalMinutes, status.nextDueAt], [15, 15, true, 60, clock + 15 * 60_000]);
     assert.ok(lines.some(line => line.includes('页面改为 15 分钟')));
     summary.close();
     clock += 60_000;
@@ -329,4 +330,50 @@ test('定时摘要排程：有原油或期权段时照常发送，日志写模�
     assert.equal(bodies.length, 3);
     assert.ok(lines.includes('定时运行摘要已发送（原油、期权，定时机器人）'), lines.join('\n'));
   } finally { summary.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('定时摘要防限流：旧库/旧配置低于 15 分钟启动平滑按 15 分钟执行；遇飞书 code 11233 指数退避至少 5 分钟', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-summary-ratelimit-'));
+  const file = join(dir, 'notify.sqlite');
+  let clock = NOW;
+  const calls: number[] = [], lines: string[] = [];
+  let mode: '11233' | '429' | 'ok' = '11233';
+  const fetchImpl = async () => {
+    calls.push(clock);
+    if (mode === '11233') return new Response(JSON.stringify({ code: 11233, msg: 'chat rate limit' }), { status: 200 });
+    if (mode === '429') return new Response(JSON.stringify({ code: 11233, msg: 'too many requests' }), { status: 429, headers: { 'retry-after': '420' } });
+    return new Response(JSON.stringify({ code: 0 }), { status: 200 });
+  };
+  const robot = { secret: { webhook: 'https://open.feishu.cn/open-apis/bot/v2/hook/rl1234', secret: null }, kind: 'scheduled' as const };
+  let summary: ReturnType<typeof createSummary> | null = null;
+  try {
+    // 模拟旧版 config.json 写了 10 分钟：启动不拒，平滑提升至 15 分钟。
+    summary = createSummary({ file, intervalMinutes: 10, robot, collect: () => input(), now: () => clock, fetchImpl, log: line => lines.push(line) });
+    assert.equal(summary.status().intervalMinutes, 15);
+    assert.ok(lines.some(line => /低于安全下限 15 分钟/.test(line)));
+    clock += FIRST_SUMMARY_MS;
+    await summary.tick();
+    assert.equal(calls.length, 1);
+    assert.ok(lines.some(line => /触发飞书限流.*退避 5 分钟/.test(line)));
+    // 1 分钟后不应像普通错误那样立即重试，必须等待 5 分钟退避窗
+    clock += 60_000;
+    await summary.tick();
+    assert.equal(calls.length, 1);
+    assert.equal(summary.status().rateLimitedUntil, NOW + FIRST_SUMMARY_MS + 5 * 60_000);
+    // 到达 5 分钟后第二次仍遇 HTTP 429 + Retry-After=420s -> 按 max(10m, 7m) = 10 分钟退避
+    mode = '429';
+    clock = NOW + FIRST_SUMMARY_MS + 5 * 60_000;
+    await summary.tick();
+    assert.equal(calls.length, 2);
+    assert.equal(summary.status().rateLimitedUntil, clock + 10 * 60_000);
+    // 恢复成功后清空限流状态
+    mode = 'ok';
+    clock += 10 * 60_000;
+    await summary.tick();
+    assert.equal(calls.length, 3);
+    assert.equal(summary.status().rateLimitedUntil, null);
+  } finally {
+    summary?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

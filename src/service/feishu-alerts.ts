@@ -4,14 +4,40 @@
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError, exactKeys } from '../contracts.ts';
 
-export type AlertGroup = 'system' | 'cex-wick' | 'apyx' | 'exdiv-arb' | 'trading' | 'options' | 'dex' | 'mev';
+export type AlertGroup =
+  | 'system'
+  | 'crowdsec'
+  | 'cex-wick'
+  | 'crossex'
+  | 'apyx'
+  | 'cap-yt'
+  | 'exdiv-arb'
+  | 'trading'
+  | 'funding-arb'
+  | 'token-regime'
+  | 'fundingbook'
+  | 'options'
+  | 'dex'
+  | 'mev';
 
 export const ALERT_GROUPS: Record<AlertGroup, string> = {
-  system: '系统与服务', 'cex-wick': 'CEX 接针', apyx: 'Apyx 脱锚执行', 'exdiv-arb': '除息套利', trading: '双腿交易（原油、海力士、金油、原生跨所）', options: '期权',
-  dex: 'DEX 价差', mev: 'MEV 套利',
+  system: '系统与服务',
+  crowdsec: '拦截统计（CrowdSec）',
+  'cex-wick': 'CEX 接针',
+  crossex: 'CrossEx 跨所全仓',
+  apyx: 'Apyx 脱锚执行',
+  'cap-yt': 'Cap YT 监控',
+  'exdiv-arb': '除息套利',
+  trading: '双腿交易（原油、海力士、金油、原生跨所）',
+  'funding-arb': '跨所资金费套利',
+  'token-regime': '币种阶段研判',
+  fundingbook: '资金费组合',
+  options: '期权',
+  dex: 'DEX 价差',
+  mev: 'MEV 套利',
 };
 
-interface CategoryDef {
+export interface CategoryDef {
   id: string; group: AlertGroup; name: string;
   /** The messages the category covers, as the page lists them. */
   detail: string;
@@ -21,14 +47,20 @@ interface CategoryDef {
 
 export const ALERT_CATEGORIES = [
   { id: 'service-fault', group: 'system', name: '服务异常', detail: '服务上次异常退出、服务异常停止、配置未生效、停止期间写入租约失效', critical: true },
-  { id: 'service-lifecycle', group: 'system', name: '服务启动与停止', detail: '服务启动、收到停止信号后正常退出', critical: false },
+  { id: 'service-lifecycle', group: 'system', name: '服务启动与停止', detail: '服务启动、收到停止信号后正常退出与重启合并摘要', critical: false },
   { id: 'health-outage', group: 'system', name: '依赖不可用', detail: '行情服务、DEX 价差服务、页面控制面不可用，永续行情断流，以及“仍未恢复”的重复提醒', critical: true },
   { id: 'health-recovery', group: 'system', name: '依赖恢复与重启', detail: '上述依赖恢复；行情服务、DEX 价差服务已重启', critical: false },
   { id: 'read-token', group: 'system', name: '只读令牌到期提醒', detail: '只读接口令牌到期前 7 天与 1 天的提醒', critical: false },
+  { id: 'crowdsec-fault', group: 'crowdsec', name: 'CrowdSec 攻击与采集异常', detail: 'SSH/HTTP 暴力破解突增、封禁告警激增与采集快照断源或过期', critical: true },
+  { id: 'crowdsec-info', group: 'crowdsec', name: 'CrowdSec 封禁恢复与汇总', detail: '采集恢复正常、封禁概览与常规安全提示', critical: false },
   { id: 'cex-wick-fault', group: 'cex-wick', name: 'CEX 接针异常与熔断', detail: '对冲失败、裸露敞口转人工、日亏熔断、连亏暂停、行情/私有流断连急撤、一键急停、重启自动恢复拦截', critical: true },
   { id: 'cex-wick-progress', group: 'cex-wick', name: 'CEX 接针启动与成交', detail: '账户录入与移除、启动与重启自动恢复、接针成交并完成对冲、回归平仓收益汇总', critical: false },
+  { id: 'crossex-fault', group: 'crossex', name: 'CrossEx 异常与人工核对', detail: 'KORU 跨所全仓分时开平仓残腿交接、FOK 未成交/部分成交转人工、同 UID 锁冲突、保证金与风控异常', critical: true },
+  { id: 'crossex-progress', group: 'crossex', name: 'CrossEx 建仓与平仓进度', detail: 'KORU 分时开仓、平仓任务确认、完成与常规状态通知', critical: false },
   { id: 'apyx-fault', group: 'apyx', name: 'Apyx 执行异常与熔断', detail: 'STRC 对冲失败、裸露敞口转人工、急跌撤单熔断、CR 骤降或下限熔断、基本面异常熔断、健康因子预警与紧急降杠杆、链上重组孤立、Morpho 外部强平、日亏熔断、CoW 连续异常与一键急停', critical: true },
   { id: 'apyx-progress', group: 'apyx', name: 'Apyx 成交与钱包操作', detail: '启动运行、热钱包录入与移除、链上授权发出、CoW 接针成交并完成对冲、回归平仓收益汇总', critical: false },
+  { id: 'cap-yt-fault', group: 'cap-yt', name: 'Cap YT 风险与对冲告警', detail: 'Pendle YT-stcUSD 隐含/底层 APY 越线、大额买 PT、Morpho 池异动、到期稀释临界与对冲覆盖异常', critical: true },
+  { id: 'cap-yt-progress', group: 'cap-yt', name: 'Cap YT 指标恢复与提示', detail: 'Cap YT 各项风险指标回落恢复与常规状态提醒', critical: false },
   { id: 'exdiv-arb-fault', group: 'exdiv-arb', name: '除息套利对冲异常与人工核对', detail: '双腿建仓/平仓首腿不确定、次腿对冲失败或部分成交转人工、合约锁定提醒、KORU/EWY 合成资金费飙升、自动加多护栏拦截与实仓核对异常', critical: true },
   { id: 'exdiv-arb-progress', group: 'exdiv-arb', name: '除息套利机会与成交进度', detail: '除息套利高净收益机会提醒、实盘双腿建仓与平仓完成通知、KORU 实物穿透贴水起跑/止盈/份额稀释与美股收盘 EWY 调仓提醒及单腿调仓成交汇总', critical: false },
   { id: 'job-fault', group: 'trading', name: '任务转人工与失败', detail: '原油、海力士、调平、金油、原生跨所任务转人工或失败，四腿成交不等、首腿偏离与另一任务暂停，委托待人工核对，追价策略身份不一致，移除 Variational 会话时仍有未结束任务', critical: true },
@@ -39,6 +71,12 @@ export const ALERT_CATEGORIES = [
   { id: 'job-native', group: 'trading', name: '原生跨所任务进度', detail: '原生跨所任务已确认、完成、已停止', critical: false },
   { id: 'hynix-balance', group: 'trading', name: '海力士两腿失衡', detail: '两腿失衡建议调平、尽快处理、升级、30 分钟重复提醒与恢复平衡通知（此处仅控制飞书发送、关闭后仍记日志；阈值与检测开关在海力士页修改）', critical: true },
   { id: 'rules-blocked', group: 'trading', name: '自动规则受阻', detail: '原油、海力士、金油自动规则受阻', critical: true },
+  { id: 'funding-arb-fault', group: 'funding-arb', name: '资金费套利风险与自选异动', detail: '自选/持仓组合资金费反转、基差恶化、回本天数超限与采集故障提醒', critical: true },
+  { id: 'funding-arb-progress', group: 'funding-arb', name: '资金费套利机会与汇总', detail: '全市场高稳定度跨所资金费套利机会与周期机会汇总', critical: false },
+  { id: 'token-regime-fault', group: 'token-regime', name: '币种阶段高危异动', detail: '大额充所、OI 骤降、高位资金费率坍塌与见顶/派发等高危阶段切换', critical: true },
+  { id: 'token-regime-progress', group: 'token-regime', name: '币种阶段常规切换', detail: '非高危阶段切换播报、初筛雷达入池与状态恢复提示', critical: false },
+  { id: 'fundingbook-fault', group: 'fundingbook', name: '资金费组合异常与风控', detail: '组合求解或路径规划失败、模拟盘风控异常与行情采集故障', critical: true },
+  { id: 'fundingbook-progress', group: 'fundingbook', name: '资金费组合调仓与汇总', detail: '资金费组合换仓计划、轮次收益汇总与常规运行状态', critical: false },
   { id: 'options-fault', group: 'options', name: '期权异常', detail: '期权未启动、订单状态未确认、任务部分成交、失败或已停止、询价未成交或回退、定时开仓未执行、M50 信号缺失、AI 提案凭据过期或异常', critical: true },
   { id: 'options-progress', group: 'options', name: '期权进度', detail: '任务已确认、已完成（对冲单全部成交或没有对冲），询价开仓已成交，M50 开仓或换边建议，AI 提案建议与凭据恢复，重试后已启动', critical: false },
   { id: 'dex-live', group: 'dex', name: 'DEX 价差实盘与测速', detail: '实盘已停止、持仓需人工处理、对冲单或平仓单未发出、当日亏损上限、测速单待核对或意外成交，以及 DEX 价差服务上次异常退出', critical: true },
@@ -48,6 +86,7 @@ export const ALERT_CATEGORIES = [
 
 export type AlertCategory = typeof ALERT_CATEGORIES[number]['id'];
 const BY_ID = new Map<string, CategoryDef>(ALERT_CATEGORIES.map(item => [item.id, item]));
+export const alertCategoryMeta = (id: AlertCategory): CategoryDef => BY_ID.get(id)!;
 export const alertCategoryName = (id: AlertCategory): string => { const item = BY_ID.get(id)!; return `${ALERT_GROUPS[item.group]} · ${item.name}`; };
 
 // The modules below post finished texts through one callback each, so the wiring sorts them by their titles. A title
@@ -61,6 +100,29 @@ export const mevCategory = (text: string): AlertCategory =>
  *  not sent or left open by a closing asks for a manual step and stays with the faults. */
 export const optionsCategory = (text: string): AlertCategory =>
   /^期权\S*任务 \S+ (?:已确认：|结束：已完成(?:；BTC 永续（[^）]*）：\S+ \S+ \S+ 已成交(?:，均价 \S+)?)?$)|^期权询价开仓已成交|^期权 M50（[^）]*）：指数 |^期权 AI 提案：|^【期权已启动】/.test(text) ? 'options-progress' : 'options-fault';
+/** CrossEx 跨所全仓：仅确认/完成/正常停止/恢复归进度，未知标题一律归异常。 */
+export const crossexCategory = (text: string): AlertCategory =>
+  /^【CrossEx[^】]*(?:已确认|已完成|任务完成|已停止|(?<!仍未)恢复|进度)】/.test(text) ? 'crossex-progress' : 'crossex-fault';
+/** Cap YT 监控：仅恢复/回落正常通知归进度，越线/异动/故障归异常。 */
+export const capYtCategory = (text: string): AlertCategory =>
+  /^【Cap YT 监控[^】]*(?:(?<!仍未)恢复|已回落|回升至下限上方|回落至上限下方)】/.test(text) ? 'cap-yt-progress' : 'cap-yt-fault';
+/** 跨所资金费套利：机会播报与汇总归进度，自选/持仓资费异动与故障归异常。 */
+export const fundingArbCategory = (text: string): AlertCategory =>
+  /^【(?:跨所资金费套利机会|资金费套利机会汇总|跨所资金费套利[^】]*(?<!仍未)恢复)/.test(text) ? 'funding-arb-progress' : 'funding-arb-fault';
+/** 币种阶段研判：仅非高危阶段切换与恢复归进度，大额充所/OI骤降/费率坍塌/见顶派发归异常。 */
+export const tokenRegimeCategory = (text: string): AlertCategory => {
+  const cleaned = text.trim();
+  if (/^【[^】]*(?:大额充所|净充所|OI\s*骤降|坍塌|异常|告警|见顶|派发|崩盘)/.test(cleaned)) return 'token-regime-fault';
+  if (/^(?:【[^】]*】\s*)?\[[^\]]+\]\s*阶段切换：.*→\s*(?!.*(?:见顶|筑顶|派发|崩盘|高危|尾部风险))/.test(cleaned)) return 'token-regime-progress';
+  if (/^【币种阶段研判[^】]*(?:(?<!仍未)恢复|入池)】/.test(cleaned)) return 'token-regime-progress';
+  return 'token-regime-fault';
+};
+/** 资金费组合：仅调仓/汇总/恢复/启动归进度，其余一律归异常。 */
+export const fundingbookCategory = (text: string): AlertCategory =>
+  /^【资金费组合[^】]*(?:调仓|汇总|完成|(?<!仍未)恢复|启动)】/.test(text) ? 'fundingbook-progress' : 'fundingbook-fault';
+/** CrowdSec 拦截统计：恢复与概览汇总归信息，攻击突增/采集故障归异常。 */
+export const crowdsecCategory = (text: string): AlertCategory =>
+  /^【(?:CrowdSec|拦截统计)[^】]*(?:(?<!仍未)恢复|汇总|概览)】/.test(text) ? 'crowdsec-info' : 'crowdsec-fault';
 
 export interface AlertSettingsView {
   /** False when the switches could not be opened: every category is sent and saves are refused. */

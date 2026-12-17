@@ -47,10 +47,14 @@ function SummarySettings({ summary, refresh }: { summary: SummaryStatus | undefi
     } catch (error) { setMessage({ tone: 'err', text: errorText(error) }); }
     finally { busyRef.current = false; setBusy(false); void refresh(); }
   };
+  const minMinutes = summary.minIntervalMinutes ?? 15;
   const save = () => {
     if (busyRef.current) return;
     const minutes = Number(value.trim());
-    if (!/^\d{1,4}$/.test(value.trim()) || minutes > 1440) { setMessage({ tone: 'err', text: '间隔须为 0–1440 的整数分钟（0 关闭）' }); return; }
+    if (!/^\d{1,4}$/.test(value.trim()) || (minutes !== 0 && (minutes < minMinutes || minutes > 1440))) {
+      setMessage({ tone: 'err', text: `间隔须为 0（关闭）或 ${minMinutes}–1440 的整数分钟（避免触发飞书限流）` });
+      return;
+    }
     void run('/api/summary/interval', { intervalMinutes: minutes }, status => status.enabled ? `已保存：每 ${status.intervalMinutes} 分钟一张，下一张约 ${stamp(status.nextDueAt)}` : status.intervalMinutes === 0 ? '已保存：定时运行摘要已关闭' : `已保存：每 ${status.intervalMinutes} 分钟；未配置飞书机器人，暂不发送`, true);
   };
   const robot = summary.robot === 'scheduled' ? '定时机器人' : summary.robot === 'event' ? '告警机器人' : null;
@@ -63,7 +67,7 @@ function SummarySettings({ summary, refresh }: { summary: SummaryStatus | undefi
           间隔 <span>分钟</span>
           <input id="summary-interval" data-slot="input" type="text" inputMode="numeric" value={value} disabled={busy} data-summary-interval
             onChange={event => { setDraft(event.target.value); setMessage(null); }} />
-          <small>1–1440 分钟，0 关闭；{summary.fromPage ? '当前为页面设置' : `当前沿用 config.json（${summary.configIntervalMinutes} 分钟）`}，保存后以页面为准</small>
+          <small>{minMinutes}–1440 分钟，0 关闭（不低于 {minMinutes} 分钟以防飞书限流）；{summary.fromPage ? '当前为页面设置' : `当前沿用 config.json（${summary.configIntervalMinutes} 分钟）`}，保存后以页面为准</small>
         </label>
         <p className="muted">保存后下一张在一个间隔之后发出；「立即发送一张」在几秒内发出（服务刚启动约 2 分钟内会等各模块读到状态再发），之后按间隔继续；没有任何模块段时不发送。</p>
       </fieldset>

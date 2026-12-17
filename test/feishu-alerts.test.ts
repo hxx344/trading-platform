@@ -7,11 +7,41 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError } from '../src/contracts.ts';
-import { ALERT_CATEGORIES, ALERT_GROUPS, healthCategory, mevCategory, openAlertSettings, optionsCategory, type AlertCategory, type AlertGroup } from '../src/service/feishu-alerts.ts';
+import {
+  ALERT_CATEGORIES,
+  ALERT_GROUPS,
+  capYtCategory,
+  crossexCategory,
+  crowdsecCategory,
+  fundingArbCategory,
+  fundingbookCategory,
+  healthCategory,
+  mevCategory,
+  openAlertSettings,
+  optionsCategory,
+  tokenRegimeCategory,
+  type AlertCategory,
+  type AlertGroup,
+} from '../src/service/feishu-alerts.ts';
 import { EVENT_CATEGORIES, createNotifier, describeEvent, type EventRow, type JobSummary } from '../src/service/feishu.ts';
 import { STATUS_NAMES } from '../src/options/engine.ts';
 import { hedgeText, type Hedge } from '../src/options/hedge.ts';
-import { groupSummary, mutedCount, switchBody, switchConfirm, type AlertSettingsView as PageView } from '../web/src/feishu-alerts-form.ts';
+import {
+  ackAllBody,
+  ackAllConfirm,
+  ackSingleBody,
+  groupSummary,
+  mutedCount,
+  parseFallbackTriggerDraft,
+  parsePolicyDraft,
+  parseTelegramDraft,
+  parseWebhookDraft,
+  policyDraftFromConfig,
+  quietPresetBody,
+  switchBody,
+  switchConfirm,
+  type AlertSettingsView as PageView,
+} from '../web/src/feishu-alerts-form.ts';
 
 const ALL = new Set(Object.keys(ALERT_GROUPS) as AlertGroup[]);
 /** The ASTER pair categories before docs/pair-removal.md; notify.sqlite may still hold their switches. */
@@ -229,4 +259,76 @@ test('页面逻辑：分组计数、关闭数量、资金与安全类别关闭�
   assert.equal(switchConfirm(group, group.categories[0]!, true), null, '开启不用确认');
   assert.equal(switchConfirm(group, group.categories[1]!, false), null, '进度类关闭不用确认');
   assert.deepEqual(switchBody(group.categories[1]!, true), { category: 'job-oil', enabled: true });
+});
+
+test('新补齐模块分组与归类函数：CrossEx、Cap YT、资金费套利、币种阶段研判、资金费组合、CrowdSec 均覆盖且未知标题默认归异常', () => {
+  for (const id of ['crossex', 'cap-yt', 'funding-arb', 'token-regime', 'fundingbook', 'crowdsec'] as const) {
+    assert.ok(id in ALERT_GROUPS, `缺少模块分组 ${id}`);
+  }
+  assert.equal(crossexCategory('【CrossEx 建仓任务完成】KORU'), 'crossex-progress');
+  assert.equal(crossexCategory('【CrossEx 残腿待人工核对】KORU'), 'crossex-fault');
+  assert.equal(crossexCategory('【CrossEx 未知新标题】x'), 'crossex-fault');
+
+  assert.equal(capYtCategory('【Cap YT 监控 · 指标恢复】Pendle Implied APY 回落至上限下方'), 'cap-yt-progress');
+  assert.equal(capYtCategory('【Cap YT 监控 · 风险告警】5 分钟累计大额买 PT'), 'cap-yt-fault');
+  assert.equal(capYtCategory('【Cap YT 监控 · 仍未恢复】异常'), 'cap-yt-fault');
+
+  assert.equal(fundingArbCategory('【跨所资金费套利机会】BTC 多 Binance / 空 Bybit'), 'funding-arb-progress');
+  assert.equal(fundingArbCategory('【资金费套利机会汇总（本轮另发现 3 组）】x'), 'funding-arb-progress');
+  assert.equal(fundingArbCategory('【自选资费提醒 · ETH】反转'), 'funding-arb-fault');
+
+  assert.equal(tokenRegimeCategory('[BTC] 阶段切换：震荡蓄势 → 趋势拉升'), 'token-regime-progress');
+  assert.equal(tokenRegimeCategory('[BTC] 阶段切换：趋势拉升 → 见顶派发'), 'token-regime-fault');
+  assert.equal(tokenRegimeCategory('【做市商充所】[ETH] 大额充所 $2.5M'), 'token-regime-fault');
+  assert.equal(tokenRegimeCategory('[SOL] 1h 按币 OI 骤降 22.0%'), 'token-regime-fault');
+
+  assert.equal(fundingbookCategory('【资金费组合调仓】第 12 轮完成'), 'fundingbook-progress');
+  assert.equal(fundingbookCategory('【资金费组合求解失败】无可行路径'), 'fundingbook-fault');
+
+  assert.equal(crowdsecCategory('【CrowdSec 封禁恢复】采集已恢复'), 'crowdsec-info');
+  assert.equal(crowdsecCategory('【CrowdSec 攻击突增】SSH 暴力破解告警'), 'crowdsec-fault');
+  assert.equal(crowdsecCategory('【CrowdSec 采集仍未恢复】快照过期'), 'crowdsec-fault');
+});
+
+test('页面表单纯逻辑：策略校验、静默预设、Ack 请求体与备用通道前端防 SSRF / 脱敏校验', () => {
+  const baseDraft = policyDraftFromConfig({
+    quietUntil: null,
+    dailyQuietEnabled: true,
+    dailyQuietStart: '23:00',
+    dailyQuietEnd: '07:30',
+    quietAllowP0: true,
+    quietReason: '夜间免打扰',
+    stormWindowSec: 60,
+    stormThreshold: 5,
+    restartCoalesceEnabled: true,
+    restartWindowSec: 45,
+    restartSuppressStop: false,
+  });
+  const okPolicy = parsePolicyDraft(baseDraft);
+  assert.equal(okPolicy.ok, true);
+  assert.equal(parsePolicyDraft({ ...baseDraft, dailyQuietStart: '25:00' }).ok, false);
+  assert.equal(parsePolicyDraft({ ...baseDraft, dailyQuietEnd: '' }).ok, false);
+  assert.equal(parsePolicyDraft({ ...baseDraft, dailyQuietStart: '08:00', dailyQuietEnd: '08:00' }).ok, false);
+  assert.equal(parsePolicyDraft({ ...baseDraft, stormWindowSec: '5' }).ok, false);
+  assert.equal(parsePolicyDraft({ ...baseDraft, stormThreshold: '1' }).ok, false);
+  assert.equal(parsePolicyDraft({ ...baseDraft, restartWindowSec: '500' }).ok, false);
+
+  assert.deepEqual(quietPresetBody(30, ' 发布维护 '), { quietMinutes: 30, quietReason: '发布维护' });
+  assert.deepEqual(ackSingleBody(7, ' 已核对 '), { id: 7, note: '已核对' });
+  assert.deepEqual(ackAllBody(''), { all: true });
+  assert.match(ackAllConfirm({ total: 3, p0: 1, p1: 2 }), /全部 3 条.*含 1 条 P0/);
+
+  assert.equal(parseFallbackTriggerDraft({ triggerOnP0: true, triggerOnPrimaryFailure: true, failureThreshold: '3' }).ok, true);
+  assert.equal(parseFallbackTriggerDraft({ triggerOnP0: true, triggerOnPrimaryFailure: true, failureThreshold: '0' }).ok, false);
+
+  assert.equal(parseTelegramDraft({ enabled: true, botToken: '', chatId: '', configured: false }).ok, false);
+  assert.equal(parseTelegramDraft({ enabled: true, botToken: 'bad', chatId: '-100123456', configured: false }).ok, false);
+  assert.equal(parseTelegramDraft({ enabled: true, botToken: '12345678:ABCDEFGHIJKLMNOPQRSTUVWXYZ123', chatId: '-100123456', configured: false }).ok, true);
+  assert.equal(parseTelegramDraft({ enabled: false, botToken: '', chatId: '', configured: true }).ok, true);
+
+  const hosts = ['hooks.slack.com', 'open.feishu.cn'];
+  assert.equal(parseWebhookDraft({ enabled: true, url: 'http://hooks.slack.com/services/a/b/c', secret: '', clearSecret: false, configured: false, allowedHosts: hosts }).ok, false);
+  assert.equal(parseWebhookDraft({ enabled: true, url: 'https://127.0.0.1/hook', secret: '', clearSecret: false, configured: false, allowedHosts: hosts }).ok, false);
+  assert.equal(parseWebhookDraft({ enabled: true, url: 'https://evil.example/hook', secret: '', clearSecret: false, configured: false, allowedHosts: hosts }).ok, false);
+  assert.equal(parseWebhookDraft({ enabled: true, url: 'https://hooks.slack.com/services/T1/B1/X1', secret: 'my-secret-1234', clearSecret: false, configured: false, allowedHosts: hosts }).ok, true);
 });

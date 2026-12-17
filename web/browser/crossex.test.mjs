@@ -50,7 +50,8 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
           const id = String(orders.length + 1);
           const filled = skipHedge && intent.venue !== 'GATE' ? '0' : intent.qty;
           positions[intent.venue] = String(Number(positions[intent.venue]) + Number(filled) * (intent.side === 'BUY' ? 1 : -1));
-          orders.push({ ...intent, id, filled, average: intent.price, at: Date.now(), status: filled === '0' ? 'CANCELED' : 'FILLED', terminal: true });
+          orders.push({ ...intent, id, filled, average: filled === '0' ? null : intent.price, at: Date.now(),
+            status: filled === '0' ? 'CANCELLED' : 'FILLED', terminal: true });
           return id;
         },
         async lookup(intent) { return orders.find(o => o.text === intent.text); },

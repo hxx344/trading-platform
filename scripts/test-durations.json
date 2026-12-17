@@ -1,6 +1,7 @@
 {
   "test/agent-proof.test.ts": 40,
   "test/ai-runner.test.ts": 55,
+  "test/analytics.test.ts": 450,
   "test/any-signal.test.ts": 6817,
   "test/apyx-abi.test.ts": 236,
   "test/apyx-alerts.test.ts": 564,
@@ -356,6 +357,7 @@
   "test/web.test.ts": 493,
   "test/workspace-nav.test.ts": 12,
   "test/xyz-lab.test.ts": 176,
+  "web/browser/analytics.test.mjs": 4500,
   "web/browser/apyx-vault-binding.test.mjs": 10969,
   "web/browser/apyx-vault-deploy.test.mjs": 16103,
   "web/browser/asset.test.mjs": 18758,

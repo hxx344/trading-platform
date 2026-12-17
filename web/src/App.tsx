@@ -31,6 +31,7 @@ const READ_TIMEOUT_MS = 10_000;
 // rely on that 2s tick for live countdowns/previews; pure display/status/settings pages are memoized
 // (their props stay stable, and any local time-dependent text uses server timestamps or its own timer).
 const OverviewPage = lazy(() => import('./OverviewPage.tsx').then(m => ({ default: memo(m.OverviewPage) })));
+const AnalyticsPage = lazy(() => import('./AnalyticsPage.tsx').then(m => ({ default: memo(m.AnalyticsPage) })));
 const KillSwitchDialog = lazy(() => import('./KillSwitchDialog.tsx').then(m => ({ default: m.KillSwitchDialog })));
 const AssetPage = lazy(() => import('./AssetPage.tsx').then(m => ({ default: m.AssetPage })));
 const AssetPositions = lazy(() => import('./AssetPositions.tsx').then(m => ({ default: memo(m.AssetPositions) })));
@@ -80,7 +81,7 @@ const RETAINED_MODULES = [
   { key: 'tokenRegime', disabledMessage: '本服务未启用币种阶段研判模块', invalidate: invalidateTokenRegimeDisplay },
 ] as const;
 
-const ALWAYS: readonly NavEntry[] = ['overview', 'daily-report', 'native-accounts', 'chain-arb', 'xyz-lab', 'replay', 'status', 'logs', 'crowdsec', 'audit', 'feishu-alerts', 'settings'];
+const ALWAYS: readonly NavEntry[] = ['overview', 'analytics', 'daily-report', 'native-accounts', 'chain-arb', 'xyz-lab', 'replay', 'status', 'logs', 'crowdsec', 'audit', 'feishu-alerts', 'settings'];
 
 type StepUpModalComponent = ComponentType<{ readonly prompt: ActiveStepUpPrompt }>;
 const STEP_UP_LOAD_ERROR = '二次校验弹窗加载失败，可能是服务刚升级或网络中断，请刷新页面后重试';
@@ -245,6 +246,7 @@ export function App() {
   function pageContent() {
     switch (route.page) {
       case 'overview': return <OverviewPage onExpired={onExpired} onOpenKillSwitch={openKillSwitch} refreshNonce={overviewRefreshNonce} />;
+      case 'analytics': return <AnalyticsPage onExpired={onExpired} />;
       case 'settings': return <SettingsPage onChanged={changed} onExpired={onExpired} />;
       case 'daily-report': return <DailyReportPage onExpired={onExpired} />;
       case 'xyz-lab': return <XyzLabPage onExpired={onExpired} />;

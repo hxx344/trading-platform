@@ -14,12 +14,14 @@ export const workspaceLabels: Record<WorkspaceId, string> = {
   options: '期权', onchain: '链上', research: '研究室', system: '系统',
 };
 
-export type NavEntry = 'overview' | 'native-spread' | 'crossex' | 'native-accounts' | 'asset' | 'positions' | 'daily-report' | 'monitor' | 'news' | 'var-screener' | 'token-regime' | 'oil' | 'hynix' | 'goldoil' | 'varlighter' | 'cex-wick' | 'exdiv-arb' | 'fundingbook' | 'funding-arb' | 'mev' | 'chain-arb' | 'apyx' | 'cap-yt' | 'options' | 'xyz-lab' | 'replay' | 'status' | 'logs' | 'crowdsec' | 'audit' | 'feishu-alerts' | 'settings';
+export type NavEntry = 'overview' | 'analytics' | 'native-spread' | 'crossex' | 'native-accounts' | 'asset' | 'positions' | 'daily-report' | 'monitor' | 'news' | 'var-screener' | 'token-regime' | 'oil' | 'hynix' | 'goldoil' | 'varlighter' | 'cex-wick' | 'exdiv-arb' | 'fundingbook' | 'funding-arb' | 'mev' | 'chain-arb' | 'apyx' | 'cap-yt' | 'options' | 'xyz-lab' | 'replay' | 'status' | 'logs' | 'crowdsec' | 'audit' | 'feishu-alerts' | 'settings';
 
 /** Every entry of the side navigation, in its order inside the workspace. A new page is registered here. */
 export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string; href: string }> = {
   // 全平台总览驾驶舱（docs/global-risk.md）：默认首页，汇总资产净值、策略健康度、跨策略敞口/保证金与一键全局急停；总是显示。
   overview: { workspace: 'overview', text: '总览驾驶舱', href: '#/overview' },
+  // 绩效归因与执行质量（docs/analytics.md）：纯本地只读汇总策略 PnL 归因、组合净值/回撤/夏普与跨策略执行质量；总是显示。
+  analytics: { workspace: 'overview', text: '绩效归因', href: '#/analytics' },
   asset: { workspace: 'overview', text: '资产', href: '#/asset' },
   // 持仓页（A-5）：资产账本已连接账户的持仓，只读；与资产页同条件显示。
   positions: { workspace: 'overview', text: '持仓', href: '#/positions' },

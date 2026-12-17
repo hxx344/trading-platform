@@ -86,10 +86,12 @@
 
 ## 页面一览
 
-左侧栏按工作区分组（《导航按工作区组织》），工作区与页面顺序与 `web/src/workspace-nav.ts` 保持完全一致，共 **8 个工作区、29 个页面入口**（当前服务没有可用入口的工作区不显示）。
+左侧栏按工作区分组（《导航按工作区组织》），工作区与页面顺序与 `web/src/workspace-nav.ts` 保持完全一致，共 **8 个工作区、33 个页面入口**（当前服务没有可用入口的工作区不显示）。
 
 | 工作区 | 页面 | 地址 | 何时显示 | 本文小节 |
 | --- | --- | --- | --- | --- |
+| 总览与资产 | 总览驾驶舱 | `#/overview` | 总是显示（默认首页） | [全平台总览驾驶舱](global-risk.md) |
+| 总览与资产 | 绩效归因 | `#/analytics` | 总是显示 | 《策略级绩效归因与执行质量页（`#/analytics`，R2，回滚版本 `v0.311.0`）》，口径见 [analytics.md](analytics.md) |
 | 总览与资产 | 资产 | `#/asset` | 已配置资产账本（`modules.asset`），账本读取失败时也显示 | 《资产页》《资产页写入》《资产页同步与交易所连接》《资产页：Variational 复用共享会话表单（v0.163.1，R3，回滚版本 v0.162.1）》 |
 | 总览与资产 | 持仓 | `#/positions` | 同资产（`modules.asset`） | 《持仓页与成交标记（Asset A-5）》 |
 | 总览与资产 | AI 每日汇报 | `#/daily-report` | 总是显示 | 《AI 每日汇报页（`#/daily-report`，R3，回滚版本 v0.210.0）》，做法见 [daily-report.md](daily-report.md) |
@@ -114,6 +116,7 @@
 | 链上 | Apyx 监控 | `#/apyx`，子页 `#/apyx/trade`、`#/apyx/wallet`、`#/apyx/history`、`#/apyx/flash-loop` | 命令行入口默认启用（`modules.apyx` 为真时显示） | 《Apyx 独立监控与 CoW Swap 实盘执行页》《Apyx apyUSD 单块循环贷页签》，做法见 [apyx.md](apyx.md) |
 | 链上 | Cap YT | `#/cap-yt` | 命令行入口默认启用（`modules.capYt` 为真时显示） | 《Cap Pendle YT-stcUSD 监控页（`#/cap-yt`，R3，回滚版本 v0.254.1）》，做法见 [cap-yt.md](cap-yt.md) |
 | 研究室 | XYZ–IO 迭代 | `#/xyz-lab` | 总是显示（只读本机独立原型 `127.0.0.1:18744/18745` 摘要，不向只读令牌开放） | 《XYZ–IO 迭代》《XYZ–IO 迭代进展与内容》《XYZ–IO 实盘执行器只读面板》《XYZ–IO r23 执行质量指标与 24/7 影子模拟对照》 |
+| 研究室 | 历史回放 | `#/replay` | 总是显示（Wave 3 离线回放与多策略模拟，独立懒加载 `ReplayPage.tsx` + `replay-model.ts` + `replay.css`） | 做法见 [replay-sim.md](replay-sim.md)（R2，回滚 `v0.311.0`） |
 | 系统 | 运行状态 | `#/status`（默认页：`#/`、空地址与未知地址，含已下线的 `#/pair/<配对>`、`#/aster-wick`，均落于此） | 总是显示 | F2、《日志页与定时摘要状态》、《ASTER 配对下线（v0.244.0）》 |
 | 系统 | 日志 | `#/logs` | 总是显示 | 《日志页与定时摘要状态》 |
 | 系统 | 拦截统计 | `#/crowdsec` | 总是显示 | [CrowdSec 拦截统计](crowdsec.md)（v0.273.0），常驻只读入口；v0.275.0 增加可筛选的封禁快照与告警，回滚至 v0.274.0 |
@@ -1519,3 +1522,9 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 双盘口增补（回滚 v0.304.1）沿用原页面表格与主题。桌面与手机都按普通 Gate、含 RPI Gate、所选空腿三列同时显示本批对照。仅盘口组件接收同源 SSE，后端按需订阅交易所公共 WS，页面隐藏、切腿、切页断开旧流。状态与账户保留两秒轮询，实盘参数、预览与确认均不读推送。来源、回退和时效见 [CrossEx 双盘口](crossex.md)。
 
 对照工作台 project_aggregation@7745181 的 modules/crossex/src/TradingTerminal.tsx 和 PositionsPanel.tsx。工作台没有 KORU 分时页面，未复制旧执行面或样式。交易中心的 #/crossex 使用平台的交易面板与主题令牌，独立懒加载 CrossExPage.tsx 和 crossex.css。桌面并排展示双腿报价、保证金、分时委托与任务，手机按单列阅读。按批量比较开平深度均价，按总量估算 IM/MM，旧行情有时间提示并禁用预览。use-live-resource 负责两秒轮询，表单转换在 crossex-form.ts，确认编号和断线回执走平台交易请求。构建后用 node --test web/browser/crossex.test.mjs 验收 1280 与 390。配置、单写者边界与回滚详见 [CrossEx](crossex.md)。
+
+## 策略级绩效归因与执行质量页（`#/analytics`，R2，回滚版本 `v0.311.0`）
+
+- **对照与定位**：工作台无同功能页面；挂载在左侧栏「总览与资产」工作区「总览驾驶舱」之后（`#/analytics`，名称「绩效归因」，总是显示）。组件（`web/src/AnalyticsPage.tsx` 经 `memo` 包裹、`web/src/analytics-model.ts`）与独立样式（`web/src/analytics.css`）全量懒加载，不改动 `index.css`，零新增依赖、零内联 `style=`、零 CSP 违例。
+- **页面区块**：时间窗口切换（`7d` / `30d` / `90d` / `all`）、4 格组合绩效 KPI（累计收益与策略已实现对照、最大回撤及峰谷恢复日、年化夏普/索提诺及样本数校验、跨策略执行质量概览）、基于 `SvgPlot` 的联动净值曲线与动态回撤曲线（`tooltip={() => null}` + 联动读数栏）、策略级 PnL 归因拆解表（含模拟 vs 实盘偏差、纯模拟盘排除标注与数据口径说明）、跨策略执行质量总览表，以及归因/日频/执行三类 CSV/JSON 直链下载导出。
+- **验收与回滚**：覆盖 `test/analytics.test.ts` 与无头 Chrome `web/browser/analytics.test.mjs`（`1280×800` 与 `390×844` 双视口零横向溢出、零 `[style]`、零 CSP/console 报错及下载导出验证）。回滚直接切回 `v0.311.0`，零库结构与配置迁移。

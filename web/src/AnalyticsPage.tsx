@@ -1,0 +1,618 @@
+import {
+  Activity,
+  BarChart3,
+  Download,
+  Gauge,
+  Info,
+  Layers,
+  RefreshCw,
+  TrendingDown,
+  TrendingUp,
+} from 'lucide-react';
+import { useMemo, useState, useSyncExternalStore } from 'react';
+import {
+  ANALYTICS_RANGE_OPTIONS,
+  ANALYTICS_REFRESH_MS,
+  ANALYTICS_TIMEOUT_MS,
+  QUALITY_LABELS,
+  analyticsExportFilename,
+  analyticsExportUrl,
+  analyticsOverviewPath,
+  computeDrawdownAxis,
+  computeEquityAxis,
+  computeXDomain,
+  filterAttributionRows,
+  filterExecutionRows,
+  formatAxisPct,
+  formatAxisUsd,
+  formatBps,
+  formatInt,
+  formatMs,
+  formatPct,
+  formatRatioNumber,
+  formatRatioPct,
+  formatSignedPct,
+  formatSignedUsd,
+  formatUsd,
+  shortDayLabel,
+  valueTone,
+  type AnalyticsOverviewReport,
+  type AnalyticsRange,
+  type PortfolioDailyPoint,
+} from './analytics-model.ts';
+import { clock } from './labels.ts';
+import { Callout, StatePanel, TableEmpty } from './StateViews.tsx';
+import { SvgPlot, createHoverStore, nearestTimeIndex, type HoverStore, type PlotLayer } from './svg-plot.tsx';
+import { useLiveResource } from './use-live-resource.ts';
+import './analytics.css';
+
+interface AnalyticsPageProps {
+  onExpired: () => void;
+}
+
+const NO_TIP = () => null;
+const CHART_MARGIN = { top: 12, right: 66, bottom: 28 };
+
+const EQUITY_LAYERS: readonly PlotLayer[] = [
+  { kind: 'area', key: 'equityUsd', lower: 0, fill: 'var(--accent)', opacity: 0.12 },
+  { kind: 'line', key: 'equityUsd', color: 'var(--accent)', width: 2 },
+];
+
+const DRAWDOWN_LAYERS: readonly PlotLayer[] = [
+  { kind: 'area', key: 'drawdownPct', lower: 0, fill: 'var(--error)', opacity: 0.16 },
+  { kind: 'line', key: 'drawdownPct', color: 'var(--error)', width: 2 },
+];
+
+const DRAWDOWN_REFS = [{ y: 0, color: 'var(--border)', dash: '3 4' }] as const;
+
+function useActivePoint(series: readonly PortfolioDailyPoint[], hover: HoverStore): PortfolioDailyPoint | null {
+  const hoverTime = useSyncExternalStore(hover.subscribe, hover.get, hover.get);
+  if (series.length === 0) return null;
+  if (hoverTime === null) return series[series.length - 1]!;
+  const idx = nearestTimeIndex(series, hoverTime);
+  return idx >= 0 ? series[idx]! : series[series.length - 1]!;
+}
+
+function EquityReadout({ series, hover }: { series: readonly PortfolioDailyPoint[]; hover: HoverStore }) {
+  const pt = useActivePoint(series, hover);
+  if (!pt) return null;
+  const tone = valueTone(pt.dailyReturnUsd);
+  return (
+    <div className="an-chart-readout" aria-live="polite">
+      <div className="an-chart-readout-vals">
+        <span>表内净值 <strong>{formatUsd(pt.equityUsd)}</strong></span>
+        <span className={tone === 'up' ? 'an-up' : tone === 'down' ? 'an-down' : ''}>
+          日变动 {formatSignedUsd(pt.dailyReturnUsd)}
+          {pt.dailyReturnPct !== null ? ` (${formatSignedPct(pt.dailyReturnPct)})` : ''}
+        </span>
+      </div>
+      <span className="an-chart-readout-date">
+        {pt.date}{pt.partial ? ' · 部分估值' : ''}
+      </span>
+    </div>
+  );
+}
+
+function DrawdownReadout({ series, hover }: { series: readonly PortfolioDailyPoint[]; hover: HoverStore }) {
+  const pt = useActivePoint(series, hover);
+  if (!pt) return null;
+  return (
+    <div className="an-chart-readout" aria-live="polite">
+      <div className="an-chart-readout-vals">
+        <span className={pt.drawdownPct !== null && pt.drawdownPct < 0 ? 'an-down' : ''}>
+          回撤幅度 <strong>{formatPct(pt.drawdownPct)}</strong>
+        </span>
+        <span className={pt.drawdownUsd !== null && pt.drawdownUsd < 0 ? 'an-down' : ''}>
+          回撤金额 {formatSignedUsd(pt.drawdownUsd)}
+        </span>
+      </div>
+      <span className="an-chart-readout-date">{pt.date}</span>
+    </div>
+  );
+}
+
+export function AnalyticsPage({ onExpired }: AnalyticsPageProps) {
+  const [range, setRange] = useState<AnalyticsRange>('30d');
+  const [showAllAttr, setShowAllAttr] = useState(false);
+  const [showAllExec, setShowAllExec] = useState(false);
+  const [hover] = useState(createHoverStore);
+
+  const path = useMemo(() => analyticsOverviewPath(range), [range]);
+  const res = useLiveResource<AnalyticsOverviewReport>(path, {
+    intervalMs: ANALYTICS_REFRESH_MS,
+    timeoutMs: ANALYTICS_TIMEOUT_MS,
+    onExpired,
+  });
+  const { data, status, error, receivedAt, refresh } = res;
+
+  const series = data?.portfolio.series ?? [];
+  const xDomain = useMemo(() => computeXDomain(series), [series]);
+  const eqAxis = useMemo(() => computeEquityAxis(series), [series]);
+  const ddAxis = useMemo(() => computeDrawdownAxis(series), [series]);
+
+  const equityLayers = useMemo<readonly PlotLayer[]>(() => [
+    { kind: 'area', key: 'equityUsd', lower: eqAxis.domain[0], fill: 'var(--accent)', opacity: 0.14 },
+    EQUITY_LAYERS[1]!,
+  ], [eqAxis.domain]);
+
+  const attrRows = useMemo(
+    () => (data ? filterAttributionRows(data.attribution.modules, showAllAttr) : []),
+    [data, showAllAttr],
+  );
+
+  const execRows = useMemo(
+    () => (data ? filterExecutionRows(data.execution.modules, showAllExec) : []),
+    [data, showAllExec],
+  );
+
+  if (!data) {
+    if (status === 'error' || status === 'offline') {
+      return (
+        <section className="an-page" data-analytics-error="">
+          <StatePanel kind="error" title="绩效归因与执行质量暂时无法读取" detail={error?.message ?? '网络离线'}>
+            <button type="button" className="button primary" onClick={() => void refresh()}>重试读取</button>
+          </StatePanel>
+        </section>
+      );
+    }
+    return (
+      <section className="an-page" data-analytics-loading="">
+        <StatePanel kind="loading" title="正在汇聚策略归因、组合净值绩效与执行质量…" />
+      </section>
+    );
+  }
+
+  const { portfolio, attribution, execution, dataQuality } = data;
+  const cumTone = valueTone(portfolio.cumulativeReturnUsd);
+  const realizedTone = valueTone(attribution.totals.netPnlUsd);
+
+  return (
+    <section className="an-page" data-analytics-page="">
+      <header className="an-header">
+        <div className="an-title-group">
+          <div className="an-title-row">
+            <h1>绩效归因与执行质量</h1>
+            <span className={`an-pill ${dataQuality.partial ? 'partial' : 'complete'}`} data-analytics-quality="">
+              {dataQuality.partial ? '部分口径覆盖' : '本地账本完整'}
+            </span>
+          </div>
+          <p className="an-subtitle">
+            纯本地只读汇总（0 外网阻塞 · 未记录项如实显示 —） · 更新于 {clock(receivedAt ?? data.generatedAt)}
+            {status === 'error' || status === 'offline' ? `（刷新失败：${error?.message ?? '网络离线'}，下方为上次快照）` : ''}
+          </p>
+        </div>
+
+        <div className="an-controls">
+          <div className="an-range-group" role="group" aria-label="统计时间窗口" data-analytics-ranges="">
+            {ANALYTICS_RANGE_OPTIONS.map(opt => (
+              <button
+                key={opt.value}
+                type="button"
+                className={`an-range-btn${range === opt.value ? ' active' : ''}`}
+                aria-pressed={range === opt.value}
+                data-analytics-range={opt.value}
+                onClick={() => setRange(opt.value)}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <button type="button" className="button secondary" onClick={() => void refresh()}>
+            <RefreshCw size={14} aria-hidden="true" />
+            立即刷新
+          </button>
+        </div>
+      </header>
+
+      {dataQuality.missingSources.length > 0 ? (
+        <Callout tone="warning">
+          部分数据源读取异常或未就绪（{dataQuality.missingSources.join('、')}），相关分项如实留空，不参与伪造汇总。
+        </Callout>
+      ) : null}
+
+      {/* 顶部核心组合绩效 KPI 卡片 */}
+      <div className="an-kpi-grid" data-analytics-kpis="">
+        <article className="an-kpi">
+          <div className="an-kpi-head">
+            <span className="an-kpi-head-label"><TrendingUp size={14} aria-hidden="true" />区间累计收益</span>
+            <span className="an-mono an-kpi-tag">{portfolio.startDate && portfolio.endDate ? `${portfolio.startDate.slice(5)} ~ ${portfolio.endDate.slice(5)}` : '—'}</span>
+          </div>
+          <div className={`an-kpi-value ${cumTone}`} data-kpi-cum-return="">
+            {formatSignedUsd(portfolio.cumulativeReturnUsd)}
+          </div>
+          <div className="an-kpi-meta">
+            <div className="an-kpi-meta-row">
+              <span className={cumTone === 'up' ? 'an-up' : cumTone === 'down' ? 'an-down' : ''}>
+                收益率 {formatSignedPct(portfolio.cumulativeReturnPct)}
+              </span>
+              <span>· 期末净值 {formatUsd(portfolio.endEquityUsd)}</span>
+            </div>
+            <div className="an-kpi-meta-row">
+              <span className={realizedTone === 'up' ? 'an-up' : realizedTone === 'down' ? 'an-down' : ''}>
+                实盘策略已实现净盈亏 {formatSignedUsd(attribution.totals.netPnlUsd)}
+              </span>
+            </div>
+          </div>
+        </article>
+
+        <article className="an-kpi">
+          <div className="an-kpi-head">
+            <span className="an-kpi-head-label"><TrendingDown size={14} aria-hidden="true" />最大回撤</span>
+            <span className="an-mono an-kpi-tag">{portfolio.maxDrawdownRecoveredDate ? `已修复 ${portfolio.maxDrawdownRecoveredDate.slice(5)}` : '尚未修复'}</span>
+          </div>
+          <div className={`an-kpi-value ${portfolio.maxDrawdownPct !== null && portfolio.maxDrawdownPct < 0 ? 'down' : ''}`} data-kpi-max-dd="">
+            {formatPct(portfolio.maxDrawdownPct)}
+          </div>
+          <div className="an-kpi-meta">
+            <div className="an-kpi-meta-row">
+              <span>金额 {formatSignedUsd(portfolio.maxDrawdownUsd)}</span>
+            </div>
+            <div className="an-kpi-meta-row">
+              <span>峰 {portfolio.maxDrawdownPeakDate ?? '—'} → 谷 {portfolio.maxDrawdownTroughDate ?? '—'}</span>
+            </div>
+          </div>
+        </article>
+
+        <article className="an-kpi">
+          <div className="an-kpi-head">
+            <span className="an-kpi-head-label"><BarChart3 size={14} aria-hidden="true" />年化夏普 / 索提诺</span>
+            <span className="an-mono an-kpi-tag">样本 {portfolio.validDailyReturnCount} 日</span>
+          </div>
+          <div className="an-kpi-value" data-kpi-sharpe-sortino="">
+            {formatRatioNumber(portfolio.sharpeRatio)} / {formatRatioNumber(portfolio.sortinoRatio)}
+          </div>
+          <div className="an-kpi-meta">
+            <span>{portfolio.annualizedNote ?? '365 日历年化（Rf=0）'}</span>
+          </div>
+        </article>
+
+        <article className="an-kpi">
+          <div className="an-kpi-head">
+            <span className="an-kpi-head-label"><Gauge size={14} aria-hidden="true" />跨策略执行质量</span>
+            <span className="an-mono an-kpi-tag">覆盖 {execution.summary.coveredModules} / {execution.summary.totalEnabledModules}</span>
+          </div>
+          <div className="an-kpi-value" data-kpi-exec-fill="">
+            {formatRatioPct(execution.summary.fillRate)}
+          </div>
+          <div className="an-kpi-meta">
+            <div className="an-kpi-meta-row">
+              <span>延迟 P50 {formatMs(execution.summary.latencyP50Ms)}</span>
+              <span>· P95 {formatMs(execution.summary.latencyP95Ms)}</span>
+            </div>
+            <div className="an-kpi-meta-row">
+              <span>均滑点 {formatBps(execution.summary.avgSlippageBps)}</span>
+              <span>· 残腿 {formatRatioPct(execution.summary.residualLegRate)}</span>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      {/* 净值与回撤双 SVG 曲线 */}
+      <div className="an-charts-grid" data-analytics-charts="">
+        <section className="panel">
+          <header className="panel-heading">
+            <h2><TrendingUp size={15} aria-hidden="true" />组合表内净值曲线</h2>
+            <div className="an-panel-actions">
+              <a
+                className="an-export-btn"
+                href={analyticsExportUrl('daily', range, 'csv')}
+                download={analyticsExportFilename('daily', range, 'csv')}
+                data-export-link="daily-csv"
+              >
+                <Download size={13} aria-hidden="true" />日频 CSV
+              </a>
+              <a
+                className="an-export-btn"
+                href={analyticsExportUrl('daily', range, 'json')}
+                download={analyticsExportFilename('daily', range, 'json')}
+                data-export-link="daily-json"
+              >
+                <Download size={13} aria-hidden="true" />日频 JSON
+              </a>
+            </div>
+          </header>
+          <div className="an-chart-body">
+            {series.length >= 2 ? (
+              <>
+                <EquityReadout series={series} hover={hover} />
+                <div className="an-plot-box" data-chart="equity">
+                  <SvgPlot
+                    rows={series}
+                    xDomain={xDomain}
+                    yDomain={eqAxis.domain}
+                    yTicks={eqAxis.ticks}
+                    yTick={formatAxisUsd}
+                    xTick={shortDayLabel}
+                    layers={equityLayers}
+                    margin={CHART_MARGIN}
+                    label="组合表内净值曲线"
+                    height={220}
+                    hover={hover}
+                    tooltip={NO_TIP}
+                  />
+                </div>
+              </>
+            ) : (
+              <StatePanel
+                kind="empty"
+                title={portfolio.imported ? '所选窗口内净值快照不足 2 日' : '资产账本尚未导入历史净值'}
+                detail="至少需要 2 个有效净值快照方可绘制净值曲线。"
+              />
+            )}
+          </div>
+        </section>
+
+        <section className="panel">
+          <header className="panel-heading">
+            <h2><TrendingDown size={15} aria-hidden="true" />动态回撤曲线（%）</h2>
+            <span className="an-muted an-mono">
+              最大回撤 {formatPct(portfolio.maxDrawdownPct)}
+            </span>
+          </header>
+          <div className="an-chart-body">
+            {series.length >= 2 ? (
+              <>
+                <DrawdownReadout series={series} hover={hover} />
+                <div className="an-plot-box" data-chart="drawdown">
+                  <SvgPlot
+                    rows={series}
+                    xDomain={xDomain}
+                    yDomain={ddAxis.domain}
+                    yTicks={ddAxis.ticks}
+                    yTick={formatAxisPct}
+                    xTick={shortDayLabel}
+                    layers={DRAWDOWN_LAYERS}
+                    references={DRAWDOWN_REFS}
+                    margin={CHART_MARGIN}
+                    label="组合动态回撤曲线"
+                    height={220}
+                    hover={hover}
+                    tooltip={NO_TIP}
+                  />
+                </div>
+              </>
+            ) : (
+              <StatePanel
+                kind="empty"
+                title="暂无回撤时序数据"
+                detail="导入资产净值并积累至少 2 日快照后自动展示回撤曲线。"
+              />
+            )}
+          </div>
+        </section>
+      </div>
+
+      {/* 策略级 PnL 归因拆解表 */}
+      <section className="panel" data-analytics-attribution="">
+        <header className="panel-heading">
+          <h2><Layers size={15} aria-hidden="true" />策略级 PnL 归因拆解</h2>
+          <div className="an-panel-actions">
+            <button
+              type="button"
+              className={`an-toggle-btn${showAllAttr ? ' active' : ''}`}
+              onClick={() => setShowAllAttr(prev => !prev)}
+            >
+              {showAllAttr ? '仅看已启用' : `显示全部 (${attribution.modules.length})`}
+            </button>
+            <a
+              className="an-export-btn"
+              href={analyticsExportUrl('attribution', range, 'csv')}
+              download={analyticsExportFilename('attribution', range, 'csv')}
+              data-export-link="attribution-csv"
+            >
+              <Download size={13} aria-hidden="true" />归因 CSV
+            </a>
+            <a
+              className="an-export-btn"
+              href={analyticsExportUrl('attribution', range, 'json')}
+              download={analyticsExportFilename('attribution', range, 'json')}
+              data-export-link="attribution-json"
+            >
+              <Download size={13} aria-hidden="true" />归因 JSON
+            </a>
+          </div>
+        </header>
+        <div className="table-wrap">
+          <table className="data an-attr-table">
+            <thead>
+              <tr>
+                <th>策略模块</th>
+                <th className="num">毛盈亏</th>
+                <th className="num">手续费</th>
+                <th className="num">资金费</th>
+                <th className="num">滑点 (USD)</th>
+                <th className="num">净盈亏</th>
+                <th className="num">笔数 / 胜率</th>
+                <th>模拟 vs 实盘对照</th>
+                <th>数据口径与说明</th>
+              </tr>
+            </thead>
+            <tbody>
+              {attrRows.length === 0 ? (
+                <tr><td colSpan={9}><TableEmpty>暂无已启用的策略归因记录</TableEmpty></td></tr>
+              ) : (
+                attrRows.map(row => {
+                  const grossTone = valueTone(row.grossPnlUsd);
+                  const fundTone = valueTone(row.fundingUsd);
+                  const netTone = valueTone(row.netPnlUsd);
+                  const pvl = row.paperVsLive;
+                  const deltaTone = valueTone(pvl?.deltaUsd);
+                  return (
+                    <tr key={row.module} data-attr-row={row.module}>
+                      <td>
+                        <div className="an-mod-cell">
+                          <div className="an-mod-head">
+                            <a className="an-mod-link" href={row.href}>{row.label}</a>
+                            {row.paperOnly ? <span className="an-pill paper">纯模拟</span> : null}
+                            <span className={`an-pill ${row.dataQuality}`}>{QUALITY_LABELS[row.dataQuality]}</span>
+                          </div>
+                          <span className="an-mod-sub">{row.module}{row.enabled ? '' : ' · 未启用'}</span>
+                        </div>
+                      </td>
+                      <td className={`num an-mono ${grossTone === 'up' ? 'an-up' : grossTone === 'down' ? 'an-down' : ''}`}>
+                        {formatSignedUsd(row.grossPnlUsd)}
+                      </td>
+                      <td className="num an-mono">{formatUsd(row.feesUsd)}</td>
+                      <td className={`num an-mono ${fundTone === 'up' ? 'an-up' : fundTone === 'down' ? 'an-down' : ''}`}>
+                        {formatSignedUsd(row.fundingUsd)}
+                      </td>
+                      <td className="num an-mono">{formatSignedUsd(row.slippageUsd)}</td>
+                      <td className={`num an-mono ${netTone === 'up' ? 'an-up' : netTone === 'down' ? 'an-down' : ''}`}>
+                        {formatSignedUsd(row.netPnlUsd)}
+                      </td>
+                      <td className="num an-mono">
+                        {formatInt(row.tradeCount)} / {formatRatioPct(row.winRate)}
+                      </td>
+                      <td>
+                        {pvl ? (
+                          <div className="an-pvl-cell">
+                            <span>模拟 {formatSignedUsd(pvl.paperNetPnlUsd)} ({formatInt(pvl.paperTradeCount)})</span>
+                            <span>实盘 {formatSignedUsd(pvl.liveNetPnlUsd)} ({formatInt(pvl.liveTradeCount)})</span>
+                            <span className={deltaTone === 'up' ? 'an-up' : deltaTone === 'down' ? 'an-down' : 'an-muted'}>
+                              偏差 Δ {formatSignedUsd(pvl.deltaUsd)}
+                            </span>
+                          </div>
+                        ) : (
+                          <span className="an-muted">—</span>
+                        )}
+                      </td>
+                      <td className="an-note-cell">{row.notes.join('；') || '—'}</td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+            <tfoot>
+              <tr className="an-tfoot-row" data-attr-totals="">
+                <td>
+                  实盘已启用合计（{attribution.totals.coveredModules} / {attribution.totals.totalEnabledModules} 具账本）
+                </td>
+                <td className="num an-mono">{formatSignedUsd(attribution.totals.grossPnlUsd)}</td>
+                <td className="num an-mono">{formatUsd(attribution.totals.feesUsd)}</td>
+                <td className="num an-mono">{formatSignedUsd(attribution.totals.fundingUsd)}</td>
+                <td className="num an-mono">{formatSignedUsd(attribution.totals.slippageUsd)}</td>
+                <td className={`num an-mono ${realizedTone === 'up' ? 'an-up' : realizedTone === 'down' ? 'an-down' : ''}`}>
+                  {formatSignedUsd(attribution.totals.netPnlUsd)}
+                </td>
+                <td className="num an-mono">
+                  {formatInt(attribution.totals.tradeCount)} / {formatRatioPct(attribution.totals.winRate)}
+                </td>
+                <td className="an-muted">
+                  {attribution.totals.excludedPaperModules.length > 0
+                    ? `不含模拟盘：${attribution.totals.excludedPaperModules.join('、')}`
+                    : '—'}
+                </td>
+                <td className="an-note-cell">{attribution.totals.notes.join('；') || '—'}</td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      </section>
+
+      {/* 跨策略执行质量总览表 */}
+      <section className="panel" data-analytics-execution="">
+        <header className="panel-heading">
+          <h2><Activity size={15} aria-hidden="true" />跨策略执行质量总览</h2>
+          <div className="an-panel-actions">
+            <button
+              type="button"
+              className={`an-toggle-btn${showAllExec ? ' active' : ''}`}
+              onClick={() => setShowAllExec(prev => !prev)}
+            >
+              {showAllExec ? '仅看已启用' : `显示全部 (${execution.modules.length})`}
+            </button>
+            <a
+              className="an-export-btn"
+              href={analyticsExportUrl('execution', range, 'csv')}
+              download={analyticsExportFilename('execution', range, 'csv')}
+              data-export-link="execution-csv"
+            >
+              <Download size={13} aria-hidden="true" />执行 CSV
+            </a>
+            <a
+              className="an-export-btn"
+              href={analyticsExportUrl('execution', range, 'json')}
+              download={analyticsExportFilename('execution', range, 'json')}
+              data-export-link="execution-json"
+            >
+              <Download size={13} aria-hidden="true" />执行 JSON
+            </a>
+          </div>
+        </header>
+        <div className="table-wrap">
+          <table className="data an-exec-table">
+            <thead>
+              <tr>
+                <th>策略模块</th>
+                <th className="num">委托 / 任务数</th>
+                <th className="num">成交率</th>
+                <th className="num">延迟 P50</th>
+                <th className="num">延迟 P95</th>
+                <th className="num">平均滑点</th>
+                <th className="num">部分成交</th>
+                <th className="num">残腿占比</th>
+                <th className="num">卡单占比</th>
+                <th>遥测说明</th>
+              </tr>
+            </thead>
+            <tbody>
+              {execRows.length === 0 ? (
+                <tr><td colSpan={10}><TableEmpty>暂无已启用的策略执行遥测</TableEmpty></td></tr>
+              ) : (
+                execRows.map(row => (
+                  <tr key={row.module} data-exec-row={row.module}>
+                    <td>
+                      <div className="an-mod-cell">
+                        <div className="an-mod-head">
+                          <a className="an-mod-link" href={row.href}>{row.label}</a>
+                          <span className={`an-pill ${row.dataQuality}`}>{QUALITY_LABELS[row.dataQuality]}</span>
+                        </div>
+                        <span className="an-mod-sub">{row.module}{row.enabled ? '' : ' · 未启用'}</span>
+                      </div>
+                    </td>
+                    <td className="num an-mono">{formatInt(row.orderCount)}</td>
+                    <td className="num an-mono">{formatRatioPct(row.fillRate)}</td>
+                    <td className="num an-mono">{formatMs(row.latencyP50Ms)}</td>
+                    <td className="num an-mono">{formatMs(row.latencyP95Ms)}</td>
+                    <td className="num an-mono">{formatBps(row.avgSlippageBps)}</td>
+                    <td className="num an-mono">{formatRatioPct(row.partialFillRate)}</td>
+                    <td className="num an-mono">{formatRatioPct(row.residualLegRate)}</td>
+                    <td className="num an-mono">{formatRatioPct(row.stuckOrderRate)}</td>
+                    <td className="an-note-cell">{row.notes.join('；') || '—'}</td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+            <tfoot>
+              <tr className="an-tfoot-row" data-exec-summary="">
+                <td>跨策略汇总（{execution.summary.coveredModules} / {execution.summary.totalEnabledModules} 活跃）</td>
+                <td className="num an-mono">{formatInt(execution.summary.totalOrders)}</td>
+                <td className="num an-mono">{formatRatioPct(execution.summary.fillRate)}</td>
+                <td className="num an-mono">{formatMs(execution.summary.latencyP50Ms)}</td>
+                <td className="num an-mono">{formatMs(execution.summary.latencyP95Ms)}</td>
+                <td className="num an-mono">{formatBps(execution.summary.avgSlippageBps)}</td>
+                <td className="num an-mono">{formatRatioPct(execution.summary.partialFillRate)}</td>
+                <td className="num an-mono">{formatRatioPct(execution.summary.residualLegRate)}</td>
+                <td className="num an-mono">{formatRatioPct(execution.summary.stuckOrderRate)}</td>
+                <td className="an-note-cell">池化原始样本计算 P50 / P95 与均滑点，无遥测字段的模块不填 0 稀释</td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      </section>
+
+      {/* 口径与数据质量说明 */}
+      {dataQuality.notes.length > 0 ? (
+        <section className="panel" data-analytics-notes="">
+          <header className="panel-heading">
+            <h2><Info size={15} aria-hidden="true" />口径与数据完整度说明</h2>
+          </header>
+          <ul className="an-notes-list">
+            {portfolio.strategyRealizedNote ? <li>{portfolio.strategyRealizedNote}</li> : null}
+            {dataQuality.notes.map((note, idx) => <li key={idx}>{note}</li>)}
+          </ul>
+        </section>
+      ) : null}
+    </section>
+  );
+}

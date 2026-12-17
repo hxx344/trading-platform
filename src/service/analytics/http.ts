@@ -1,0 +1,167 @@
+// 策略级归因分析、组合绩效与执行质量 HTTP 路由（docs/analytics.md）：
+// - 全部 /api/analytics/* 接口仅为已登录页面会话开放（不在 READ_TOKEN_ROUTES，处理器二次校验 access === 'session'，全 scope 只读令牌一律 403）
+// - 严格查询参数白名单与值域校验；导出路由强制 CSV 公式注入中和与 2,000 行 / 2 MiB 双上限
+import { ContractError } from '../../contracts.ts';
+import type { ModuleHttp, ModuleJsonReply, ModuleRequest, ModuleTextReply } from '../../module-routes.ts';
+import { formatAnalyticsExport } from './export.ts';
+import {
+  isAnalyticsExportFormat,
+  isAnalyticsExportKind,
+  isAnalyticsModuleKey,
+  isAnalyticsRange,
+  type AnalyticsExportFormat,
+  type AnalyticsExportKind,
+  type AnalyticsModuleKey,
+  type AnalyticsOverviewReport,
+  type AnalyticsRange,
+  type AttributionReport,
+  type ExecutionQualityReport,
+} from './types.ts';
+
+export interface AnalyticsHttpViews {
+  overview(range: AnalyticsRange, signal: AbortSignal): Promise<AnalyticsOverviewReport>;
+  attribution(range: AnalyticsRange, signal: AbortSignal): Promise<AttributionReport>;
+  execution(range: AnalyticsRange, signal: AbortSignal): Promise<ExecutionQualityReport>;
+}
+
+const ok = (body: unknown): ModuleJsonReply => ({ status: 200, body });
+
+function requireSession(request: ModuleRequest, message: string): void {
+  if (request.access !== 'session') {
+    throw new ContractError(403, 'read_only', message);
+  }
+}
+
+function assertAllowedParams(searchParams: URLSearchParams, allowed: readonly string[]): void {
+  const allowSet = new Set(allowed);
+  const seen = new Set<string>();
+  for (const key of searchParams.keys()) {
+    if (!allowSet.has(key)) {
+      throw new ContractError(400, 'invalid_query', `不支持的查询参数：${key.slice(0, 40)}`);
+    }
+    if (seen.has(key)) {
+      throw new ContractError(400, 'invalid_query', `查询参数重复：${key}`);
+    }
+    seen.add(key);
+  }
+}
+
+function parseRangeParam(searchParams: URLSearchParams): AnalyticsRange {
+  const raw = searchParams.get('range');
+  if (raw === null || raw === '') return '30d';
+  if (!isAnalyticsRange(raw)) {
+    throw new ContractError(400, 'invalid_range', 'range 须为 7d、30d、90d 或 all');
+  }
+  return raw;
+}
+
+function parseModuleParam(searchParams: URLSearchParams): AnalyticsModuleKey | null {
+  const raw = searchParams.get('module');
+  if (raw === null || raw === '') return null;
+  if (!isAnalyticsModuleKey(raw)) {
+    throw new ContractError(400, 'invalid_module', '不支持的策略模块筛选键');
+  }
+  return raw;
+}
+
+function parseExportKind(searchParams: URLSearchParams): AnalyticsExportKind {
+  const raw = searchParams.get('kind');
+  if (!raw || !isAnalyticsExportKind(raw)) {
+    throw new ContractError(400, 'invalid_kind', 'kind 须为 attribution、daily 或 execution');
+  }
+  return raw;
+}
+
+function parseExportFormat(searchParams: URLSearchParams): AnalyticsExportFormat {
+  const raw = searchParams.get('format');
+  if (raw === null || raw === '') return 'csv';
+  if (!isAnalyticsExportFormat(raw)) {
+    throw new ContractError(400, 'invalid_format', 'format 须为 csv 或 json');
+  }
+  return raw;
+}
+
+export function analyticsHttp(views: AnalyticsHttpViews | undefined): ModuleHttp {
+  const unavailable = (): ModuleJsonReply => ({
+    status: 503,
+    body: { code: 'analytics_unavailable', message: '策略归因与组合绩效服务暂不可用' },
+  });
+
+  return {
+    key: 'analytics',
+    enabled: () => views !== undefined,
+    routes: [
+      {
+        method: 'GET',
+        path: '/api/analytics/overview',
+        timeoutMs: 10_000,
+        async handle(request) {
+          requireSession(request, '组合绩效与归因总览仅对登录的页面会话开放');
+          assertAllowedParams(request.url.searchParams, ['range']);
+          const range = parseRangeParam(request.url.searchParams);
+          if (!views) return unavailable();
+          return ok(await views.overview(range, request.signal));
+        },
+      },
+      {
+        method: 'GET',
+        path: '/api/analytics/attribution',
+        timeoutMs: 10_000,
+        async handle(request) {
+          requireSession(request, '策略级 PnL 归因仅对登录的页面会话开放');
+          assertAllowedParams(request.url.searchParams, ['range', 'module']);
+          const range = parseRangeParam(request.url.searchParams);
+          const moduleKey = parseModuleParam(request.url.searchParams);
+          if (!views) return unavailable();
+          const report = await views.attribution(range, request.signal);
+          if (!moduleKey) return ok(report);
+          const matched = report.modules.find(item => item.module === moduleKey) ?? null;
+          return ok({
+            ...report,
+            module: moduleKey,
+            selected: matched,
+            modules: matched ? [matched] : [],
+          });
+        },
+      },
+      {
+        method: 'GET',
+        path: '/api/analytics/execution',
+        timeoutMs: 10_000,
+        async handle(request) {
+          requireSession(request, '跨策略执行质量汇总仅对登录的页面会话开放');
+          assertAllowedParams(request.url.searchParams, ['range']);
+          const range = parseRangeParam(request.url.searchParams);
+          if (!views) return unavailable();
+          return ok(await views.execution(range, request.signal));
+        },
+      },
+      {
+        method: 'GET',
+        path: '/api/analytics/export',
+        timeoutMs: 10_000,
+        async handle(request): Promise<ModuleJsonReply | ModuleTextReply> {
+          requireSession(request, '组合绩效与归因导出仅对登录的页面会话开放');
+          assertAllowedParams(request.url.searchParams, ['kind', 'range', 'format']);
+          const kind = parseExportKind(request.url.searchParams);
+          const range = parseRangeParam(request.url.searchParams);
+          const format = parseExportFormat(request.url.searchParams);
+          if (!views) return unavailable();
+          const overview = await views.overview(range, request.signal);
+          const exported = formatAnalyticsExport(overview, kind, format);
+          return {
+            kind: 'text',
+            status: 200,
+            contentType: exported.contentType,
+            body: exported.body,
+            headers: {
+              'content-disposition': `attachment; filename="${exported.filename}"`,
+              'x-analytics-rows': String(exported.rowCount),
+              'x-analytics-truncated': exported.truncated ? '1' : '0',
+            },
+          };
+        },
+      },
+    ],
+  };
+}

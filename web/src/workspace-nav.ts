@@ -14,7 +14,7 @@ export const workspaceLabels: Record<WorkspaceId, string> = {
   options: '期权', onchain: '链上', research: '研究室', system: '系统',
 };
 
-export type NavEntry = 'native-spread' | 'native-accounts' | 'asset' | 'positions' | 'daily-report' | 'monitor' | 'news' | 'var-screener' | 'token-regime' | 'oil' | 'hynix' | 'goldoil' | 'varlighter' | 'cex-wick' | 'exdiv-arb' | 'fundingbook' | 'funding-arb' | 'mev' | 'chain-arb' | 'apyx' | 'cap-yt' | 'options' | 'xyz-lab' | 'status' | 'logs' | 'crowdsec' | 'feishu-alerts' | 'settings';
+export type NavEntry = 'native-spread' | 'crossex' | 'native-accounts' | 'asset' | 'positions' | 'daily-report' | 'monitor' | 'news' | 'var-screener' | 'token-regime' | 'oil' | 'hynix' | 'goldoil' | 'varlighter' | 'cex-wick' | 'exdiv-arb' | 'fundingbook' | 'funding-arb' | 'mev' | 'chain-arb' | 'apyx' | 'cap-yt' | 'options' | 'xyz-lab' | 'status' | 'logs' | 'crowdsec' | 'feishu-alerts' | 'settings';
 
 /** Every entry of the side navigation, in its order inside the workspace. A new page is registered here. */
 export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string; href: string }> = {
@@ -35,6 +35,7 @@ export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string
   // 金油（docs/goldoil.md）：与原油共用执行账户，与海力士同条件显示。
   goldoil: { workspace: 'trading', text: '金油', href: '#/goldoil' },
   'native-spread': { workspace: 'trading', text: '原生跨所套利', href: '#/native-spread' },
+  crossex: { workspace: 'trading', text: 'CrossEx', href: '#/crossex' },
   // 交易账户（docs/native-spread.md）：集中管理原生跨所 11 所下单账户与静态 CEX 托管状态；总是显示。
   'native-accounts': { workspace: 'trading', text: '交易账户', href: '#/native-accounts' },
   // DEX 价差（原 Var/Lighter 价差回归，docs/varlighter.md、docs/dexspread.md）：config.json 写了 "varLighter": false 时没有。

@@ -8,6 +8,7 @@ export const MODULE_CONFIG = [
   { key: 'mev', kind: 'block' },
   { key: 'news', kind: 'flag', label: '快讯与异动行情', description: 'EQN 快讯' },
   { key: 'varScreener', kind: 'flag', label: 'Var 标的筛选', description: 'Var 标的筛选' },
+  { key: 'crossExKoru', kind: 'flag', label: 'CrossEx', description: 'CrossEx KORU 跨所对冲' },
   { key: 'varLighter', kind: 'flag', description: 'Var/Lighter 价差' },
 ] as const;
 

@@ -1510,3 +1510,7 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 - **本地预览、验证与回滚**：离线零外网替身 `pnpm build:web; node scripts/dev-funding-arb.ts [--port 4745]`；无 DOM 纯函数单测 `web/test/funding-arb-form.test.mjs`，真实无头 Chrome `1280×800`（全量 28 项侧栏零纵向滚动）与 `390×844` 验收 `web/browser/funding-arb.test.mjs`。**回滚**：`sudo bash install.sh --version v0.287.1`（独立库 `funding-arb.sqlite` 留存磁盘无害，无配置/主库/systemd 变更）。
 
 - **回补诊断（R3，回滚 v0.299.0）**　沿用机会榜的进度表与模块样式。点击全市场或场所的任务数量展开一个明细区，15 秒刷新，切换范围或停采取消旧请求。手机逐项排列，缺口和重试时间以 UTC 显示，汇总时间沿用本地时间。跨计价币复盘显示空减多的已结算费率差（%），没有汇率依据时不展示模拟净额。
+
+## CrossEx 分时等股对冲（R3，回滚 v0.302.1）
+
+对照工作台 project_aggregation@7745181 的 modules/crossex/src/TradingTerminal.tsx 和 PositionsPanel.tsx。工作台没有 KORU 分时页面，未复制旧执行面或样式。交易中心的 #/crossex 使用平台的交易面板与主题令牌，独立懒加载 CrossExPage.tsx 和 crossex.css。桌面并排展示双腿报价、保证金、分时委托与任务，手机按单列阅读。按批量比较开平深度均价，按总量估算 IM/MM，旧行情有时间提示并禁用预览。use-live-resource 负责两秒轮询，表单转换在 crossex-form.ts，确认编号和断线回执走平台交易请求。构建后用 node --test web/browser/crossex.test.mjs 验收 1280 与 390。配置、单写者边界与回滚详见 [CrossEx](crossex.md)。

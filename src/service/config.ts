@@ -55,6 +55,8 @@ export interface ServiceConfig {
   news?: boolean;
   /** Var 标的筛选（docs/var-screener.md）；不写为开启，`"varScreener": false` 关闭。 */
   varScreener?: boolean;
+  /** 独立 CrossEx 模块开关。旧 crossex 配置仍拒绝载入。 */
+  crossExKoru?: boolean;
   /** Var 与 Lighter（RH、主网）价差采集与模拟盘（docs/varlighter.md）；不写为开启，`"varLighter": false` 关闭，`"varLighter": "external"` 由外部实盘原型接管并保持平台 DEX 待机。 */
   varLighter?: boolean | 'external';
   /**
@@ -110,7 +112,7 @@ const fail = (name: string, error: unknown): Error => new Error(`${name}无效�
 
 export function parseServiceConfig(raw: unknown): ServiceConfig {
   if (raw !== null && typeof raw === 'object' && !Array.isArray(raw) && Object.hasOwn(raw, 'crossex') && (raw as Record<string, unknown>).crossex !== undefined) {
-    throw new Error('CrossEx 模块已移除，不支持 config.json 中的 crossex 字段，请先从 config.json 删除该字段后再启动');
+    throw new Error('旧版 CrossEx 模块已移除，不支持 config.json 中的 crossex 字段，请先从 config.json 删除该字段后再启动');
   }
   // The retired pairs (docs/pair-removal.md) and the legacy `ondo` block stay tolerated and ignored, so existing servers
   // upgrade without failing boot; no module at all is a valid start too (the page is up, modules come in from the import).
@@ -173,7 +175,7 @@ function parseDisabledModules(raw: unknown, configured: readonly string[]): Park
   if (raw === undefined) return [];
   if (!Array.isArray(raw) || !raw.every((item): item is ParkableModule | 'ondo' | 'asterWick' | 'aster-wick' => item === 'ondo' || item === 'asterWick' || item === 'aster-wick' || (PARKABLE_MODULES as readonly unknown[]).includes(item))) {
     const hints: string[] = [];
-    if (Array.isArray(raw) && raw.includes('crossex')) hints.push('CrossEx 模块已移除，请先从 config.json 的 disabledModules 中删除 crossex 后再启动');
+    if (Array.isArray(raw) && raw.includes('crossex')) hints.push('旧版 CrossEx 模块已移除，请先从 config.json 的 disabledModules 中删除 crossex 后再启动');
     throw new Error(`disabledModules 须为列表，只能包含 ${PARKABLE_MODULES.join('、')}${hints.length ? `（${hints.join('；')}）` : ''}`);
   }
   if (new Set(raw).size !== raw.length) throw new Error('disabledModules 有重复项');
@@ -198,7 +200,7 @@ export function parseServiceSecrets(
   cexWickRequired: { gate: boolean; bitget: boolean; binance: boolean } | boolean = false,
 ): ServiceSecrets {
   if (raw !== null && typeof raw === 'object' && !Array.isArray(raw) && Object.hasOwn(raw, 'gate') && (raw as Record<string, unknown>).gate !== undefined) {
-    throw new Error('CrossEx 模块已移除，不支持密钥文件中的 gate 字段，请先从 secrets.json 删除该字段后再启动');
+    throw new Error('旧版 CrossEx 模块已移除，不支持密钥文件中的 gate 字段，请先从 secrets.json 删除该字段后再启动');
   }
   const req = typeof cexWickRequired === 'boolean'
     ? { gate: false, bitget: false, binance: cexWickRequired }

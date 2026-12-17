@@ -75,6 +75,8 @@ import { monitorModules } from '../monitor/module.ts';
 import { fundingBookModule } from '../fundingbook/module.ts';
 import { APYX_HEDGE_SYMBOL } from '../apyx/contracts.ts';
 import { apyxModule } from '../apyx/module.ts';
+import { crossExModule } from '../crossex/module.ts';
+import { openCrossEx } from '../crossex/service.ts';
 import { capYtModule } from '../cap-yt/module.ts';
 import { tokenRegimeModule } from '../token-regime/module.ts';
 import { fundingArbModule } from '../funding-arb/module.ts';
@@ -1253,12 +1255,15 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
       newsFlash: newsFlashReader ?? null,
     }),
   });
+  let crossEx: ReturnType<typeof openCrossEx> | undefined;
   let boundModules: ReturnType<typeof assembleExecutorModules>;
   try {
     const { monitor: monitorModule, fundingRanking } = monitorModules(
       monitor, marketClient ? signal => readFundingRankingSnapshot(marketClient, signal) : undefined,
     );
     const when = (active: unknown) => active ? 'required' : 'absent';
+    if (config.crossExKoru !== false) crossEx = openCrossEx({ dir, assertWriter: executor.assertWriter });
+    const crossExLifecycle = when(crossEx);
     const newsLifecycle = when(config.news !== false && newsOptions);
     const varScreenerLifecycle = when(config.varScreener !== false && varScreenerOptions);
     const apyxLifecycle = when(apyx);
@@ -1368,6 +1373,10 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
         tokenRegimeModule(tokenRegime && { views: tokenRegime.views, loop: tokenRegime.loop, shutdown: tokenRegime.shutdown })),
       fundingArb: declareExecutorModule('executor', { http: 'fundingArb', shell: 'fundingArb', run: fundingArbLifecycle, beginStop: fundingArbLifecycle },
         fundingArbModule(fundingArb && { views: fundingArb.views, loop: fundingArb.loop, shutdown: fundingArb.shutdown })),
+      crossExKoru: declareExecutorModule('executor', {
+        http: 'crossExKoru', configKey: 'crossExKoru', switchKey: 'crossExKoru', shell: 'crossExKoru',
+        run: crossExLifecycle, beginStop: crossExLifecycle, busy: crossExLifecycle,
+      }, crossExModule(crossEx)),
       cexWick: declareExecutorModule('executor', {
         http: 'cexWick', configKey: 'cexWick', shell: 'cexWick', run: 'required', beginStop: 'required',
       }, cexWickModule(cexWick)),
@@ -1381,7 +1390,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
     boundModules = assembleExecutorModules(moduleManifest, SERVICE_MODULE_KEYS);
   }
   catch (error) {
-    for (const close of [() => dailyReport.close(), () => dependencyHistory?.close(), () => optionsIv?.close(), () => mev.shutdown(), () => fundingbook.close(), () => apyx?.drain(), () => capYt?.close(), () => tokenRegime?.close(), () => fundingArb?.close(), () => cexWick?.drain(), () => exdivArb?.drain(), closeBeforeRuntime]) {
+    for (const close of [() => crossEx?.close(), () => dailyReport.close(), () => dependencyHistory?.close(), () => optionsIv?.close(), () => mev.shutdown(), () => fundingbook.close(), () => apyx?.drain(), () => capYt?.close(), () => tokenRegime?.close(), () => fundingArb?.close(), () => cexWick?.drain(), () => exdivArb?.drain(), closeBeforeRuntime]) {
       try { await close(); }
       catch (cause) { moduleLog(`执行模块装配失败后清理出错：${cause instanceof Error ? cause.message : String(cause)}`); }
     }
@@ -1392,7 +1401,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
     moduleHttp: boundModules.http,
     onStatusSource: read => { runtimeStatusReader = read; },
     tradeRequests: {
-      ...independentTradeRequestReaders({ cexWick: cexWick.views, apyx: apyx?.views.exec, apyxFlashLoop: apyx?.views.flashLoop, options: options?.views, mev: mev.views, exdivArb: exdivArb?.engine }),
+      ...independentTradeRequestReaders({ crossEx, cexWick: cexWick.views, apyx: apyx?.views.exec, apyxFlashLoop: apyx?.views.flashLoop, options: options?.views, mev: mev.views, exdivArb: exdivArb?.engine }),
       dex: dexTradeRequestReader(dex?.forward),
       'oil-rules': oilRules?.tradeRequests,
     },
@@ -1495,6 +1504,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
             }
           },
         },
+        { label: 'crossEx.close', run: () => crossEx?.close() },
         { label: 'capYt.close', run: () => capYt?.close() },
         { label: 'tokenRegime.close', run: () => tokenRegime?.close() },
         { label: 'fundingArb.close', run: () => fundingArb?.close() },

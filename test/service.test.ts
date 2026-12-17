@@ -680,7 +680,7 @@ test('服务进程：没有任何模块也启动，页面导入接口可用；�
     assert.equal((await fetch(`http://127.0.0.1:${port}/api/transfer-pairs/p1/balances?range=7d`, { headers: { cookie } })).status, 404, '余额走势接口已下线');
     assert.deepEqual(await (await fetch(`http://127.0.0.1:${port}/api/import`, { headers: { cookie } })).json(), { result: null });
     // The settings page's module switches: the states come with the status, and a module never set up is refused before the helper is asked.
-    assert.deepEqual((status as unknown as { modules: { key: string; state: string }[] }).modules.map(item => [item.key, item.state]), [['oil', 'absent'], ['options', 'absent'], ['monitor', 'absent'], ['asset', 'absent'], ['news', 'on'], ['varScreener', 'on']]);
+    assert.deepEqual((status as unknown as { modules: { key: string; state: string }[] }).modules.map(item => [item.key, item.state]), [['oil', 'absent'], ['options', 'absent'], ['monitor', 'absent'], ['asset', 'absent'], ['news', 'on'], ['varScreener', 'on'], ['crossExKoru', 'on']]);
     const absent = await fetch(`http://127.0.0.1:${port}/api/import`, { method: 'POST', headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: JSON.stringify({ action: 'modules', modules: { oil: false } }) });
     assert.deepEqual([absent.status, ((await absent.json()) as { code: string }).code], [409, 'module_absent']);
     assert.ok(!existsSync(join(importDir, 'request.json')), '被拒绝的开关请求不交给导入助手');
@@ -763,7 +763,7 @@ test('旧版 Ondo 遗留配置兼容：config.json、disabledModules、secrets.j
   assert.deepEqual(imported.secrets.ondo, { keyId: 'k', secret: 's' });
 });
 
-test('配置与密钥：CrossEx 已移除，旧 config.json 与 secrets.json 残留字段按 fail-closed 拒绝并给出中文提示', () => {
+test('配置与密钥：旧版 CrossEx 已移除，旧 config.json 与 secrets.json 残留字段按 fail-closed 拒绝并给出中文提示', () => {
   assert.throws(
     () => parseServiceConfig({ ...configRaw(), crossex: { accountUid: '10001' } }),
     /CrossEx 模块已移除.*config\.json.*crossex/,

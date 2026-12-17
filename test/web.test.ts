@@ -253,7 +253,8 @@ test('页面地址：#/status 与 #/settings 分别打开运行状态与设置�
   assert.deepEqual(parseRoute('#/options/rfq'), { page: 'options', tab: 'rfq' });
   assert.deepEqual(parseRoute('#/options/iv'), { page: 'options', tab: 'iv' });
   assert.deepEqual(parseRoute('#/options/x'), { page: 'status' });
-  for (const hash of ['#/crossex', '#/crossex/trade', '#/crossex/settings']) assert.deepEqual(parseRoute(hash), { page: 'status' }, hash);
+  assert.deepEqual(parseRoute('#/crossex'), { page: 'crossex' });
+  for (const hash of ['#/crossex/trade', '#/crossex/settings']) assert.deepEqual(parseRoute(hash), { page: 'status' }, hash);
   for (const hash of ['#/pair', '#/pair/', '#/pair/p_1-a', '#/pair/%E0%A4%A']) assert.deepEqual(parseRoute(hash), { page: 'status' }, hash);
   assert.deepEqual(parseRoute('#/other'), { page: 'status' });
 });

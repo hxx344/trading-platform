@@ -1,0 +1,232 @@
+import assert from 'node:assert/strict';
+import { createHash, createHmac } from 'node:crypto';
+import { chmodSync, linkSync, mkdtempSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { createClient, OrderRejected } from '../src/crossex/client.ts';
+import { readCredentials, saveCredentials, validateCredentials } from '../src/crossex/credentials.ts';
+import type { Intent } from '../src/crossex/types.ts';
+
+const creds = { key: 'test-key', secret: 'test-secret' };
+const intent: Intent = {
+  venue: 'GATE', side: 'BUY', qty: '0.1', price: '6.45', text: 'cx-test-1', reduceOnly: false,
+};
+const gate = 'GATE_FUTURE_KORU_USDT';
+const binance = 'BINANCE_FUTURE_KORU_USDT';
+const okx = 'OKX_FUTURE_KORU_USDT';
+const stamp = '1797512528300';
+const order = {
+  user_id: '19', order_id: '19272947239792819', text: intent.text, symbol: gate,
+  type: 'LIMIT', time_in_force: 'FOK', reduce_only: 'false', position_side: 'NONE', side: 'BUY',
+  qty: '0.10', price: '6.4500', executed_qty: '0.1', executed_avg_price: '6.44', state: 'FILLED', update_time: stamp,
+};
+const open = {
+  ...order, text: undefined, client_order_id: 'cx-2', executed_qty: '0', executed_avg_price: '0', state: 'OPEN',
+};
+const account = {
+  user_id: '19', account_mode: 'CROSS_EXCHANGE', position_mode: 'SINGLE', exchange_type: 'CROSSEX',
+  maintenance_margin: '16250', maintenance_margin_rate: '6.15', initial_margin: '44000',
+  initial_margin_rate: '2.272727', available_margin: '56000', margin_balance: '100000',
+};
+const tiers = [{
+  tier: '1', min_risk_limit_value: '0', max_risk_limit_value: '1000000', quick_cal_amount: '0',
+  leverage_max: '12', maintenance_rate: '0.015',
+}];
+const position = {
+  user_id: '19', symbol: gate, position_side: 'NONE', position_qty: '100.30', margin_mode: 'CROSS',
+  leverage: '25', risk_limits: [{ symbol: gate, tiers }],
+};
+const leverage = { [gate]: '25', [binance]: '20', [okx]: '12' };
+const fixtures = {
+  accounts: account, positions: [position, { symbol: binance, position_side: 'SHORT', position_qty: '100.3' }],
+  open_orders: [open], 'positions/leverage': leverage,
+  history_orders: [order, { ...order, symbol: 'GATE_FUTURE_ETH_USDT' }],
+  history_trades: [{ transaction_id: '1200', symbol: gate, side: 'BUY', qty: '0.10', price: '6.44', create_time: stamp }],
+};
+
+// Compute Gate v4 HMAC from the exact request bytes independently of the production signer.
+type Request = { method: string; path: string; query: string; body: string };
+function fixture(replies: Record<string, unknown> = {}, guard?: () => void, uid?: string) {
+  const calls: Request[] = [];
+  const client = createClient(creds, async (input, init) => {
+    const url = new URL(String(input));
+    const headers = new Headers(init?.headers);
+    const body = String(init?.body ?? '');
+    const method = init?.method!;
+    const query = url.search.slice(1);
+    const timestamp = headers.get('Timestamp')!;
+    assert.match(timestamp, /^\d{10}$/);
+    assert.equal(url.origin, 'https://api.gateio.ws');
+    assert.match(url.pathname, /^\/api\/v4\/crossex\//);
+    assert.equal(init?.redirect, 'error');
+    assert.equal(init?.cache, 'no-store');
+    const hashed = createHash('sha512').update(body).digest('hex');
+    const signed = [method, url.pathname, query, hashed, timestamp].join('\n');
+    assert.equal(headers.get('SIGN'), createHmac('sha512', creds.secret).update(signed).digest('hex'));
+    assert.equal(headers.get('KEY'), creds.key);
+    const path = url.pathname.slice('/api/v4/crossex/'.length);
+    calls.push({ method, path, query, body });
+    const data = { ...fixtures, ...replies }[path];
+    if (data instanceof Error) throw data;
+    return data instanceof Response ? data : Response.json(data);
+  }, guard, uid);
+  return { calls, client };
+}
+
+test('CrossEx signs only Gate requests, preserves KORU shares, closes reduce-only and verifies leverage receipt', async () => {
+  let checked = 0;
+  const { client, calls } = fixture({
+    orders: { order_id: order.order_id, text: intent.text },
+    'positions/leverage': Response.json({ symbol: okx, leverage: '10' }, { status: 202 }),
+  }, () => { checked++; });
+  assert.equal(await client.place(intent), order.order_id);
+  await client.place({ ...intent, venue: 'BINANCE', text: intent.text, reduceOnly: true });
+  await client.setLeverage('OKX', '10');
+  assert.equal(checked, 3);
+  assert.deepEqual(calls.map(r => [r.path, r.method]), [['orders', 'POST'], ['orders', 'POST'], ['positions/leverage', 'POST']]);
+  const expected = {
+    type: 'LIMIT', time_in_force: 'FOK', side: 'BUY', text: 'cx-test-1', symbol: gate, qty: '0.1',
+    price: '6.45', reduce_only: 'false', position_side: 'NONE',
+  };
+  assert.deepEqual(JSON.parse(calls[0].body), expected);
+  assert.deepEqual(JSON.parse(calls[1].body), { ...expected, symbol: binance, reduce_only: 'true' });
+  assert.deepEqual(JSON.parse(calls[2].body), { symbol: okx, leverage: '10' });
+  await assert.rejects(fixture({ 'positions/leverage': { symbol: gate, leverage: '10' } }).client.setLeverage('OKX', '10'));
+});
+
+test('CrossEx rejects malformed or reversed orders and lost permission synchronously before fetch', async () => {
+  const { client, calls } = fixture({}, () => { throw new Error(creds.secret); });
+  for (const patch of [{ text: '../' }, { text: 'a'.repeat(64) }, { qty: '0' }, { price: '-1' },
+    { qty: '1e5' }, { side: 'SELL' as const }, { venue: 'OKX' as const }, { reduceOnly: true }, {}]) {
+    await assert.rejects(client.place({ ...intent, ...patch }), (e: Error) => e instanceof OrderRejected && !e.message.includes(creds.secret));
+  }
+  await assert.rejects(client.setLeverage('BINANCE', '5'));
+  assert.equal(calls.length, 0);
+});
+
+test('CrossEx only explicitly rejects known refusals, never retries or echoes private response material', async () => {
+  const deny = (status: number, label: string) => Response.json({ label, message: creds.secret }, { status });
+  await assert.rejects(fixture({ orders: deny(422, 'TRADE_ORDER_TICK_SIZE_ERROR') }).client.place(intent), OrderRejected);
+  await assert.rejects(fixture({ 'positions/leverage': deny(422, 'TRADE_SET_LEVERAGE_EXCEED_LIMIT_ERROR') })
+    .client.setLeverage('GATE', '30'), OrderRejected);
+  await assert.rejects(fixture({ 'positions/leverage': deny(500, 'TRADE_SET_LEVERAGE_EXCEED_LIMIT_ERROR') })
+    .client.setLeverage('GATE', '30'), (e: Error) => !(e instanceof OrderRejected));
+  for (const result of [
+    deny(422, 'TRADE_ORDER_DUPLICATE_ERROR'), deny(400, 'UNRECOGNIZED'), deny(500, 'TRADE_ORDER_TICK_SIZE_ERROR'),
+    new Error(creds.secret), new Response(creds.secret), { order_id: '12', text: 'unexpected' },
+    { order_id: creds.secret, text: intent.text }, Response.redirect('https://example.com', 302),
+  ]) {
+    const { calls, client } = fixture({ orders: result });
+    await assert.rejects(client.place(intent), (e: Error) => !(e instanceof OrderRejected) && !e.message.includes(creds.secret));
+    assert.equal(calls.length, 1);
+  }
+});
+
+test('CrossEx reads all three actual leverages, signed positions, specific tiers, open orders and recent trades', async () => {
+  const { client, calls } = fixture();
+  const snapshot = await client.account();
+  assert.equal(snapshot.uid, '19');
+  assert.equal(snapshot.equity, '100000');
+  assert.equal(snapshot.available, '56000');
+  assert.equal(snapshot.openBlocked, null);
+  assert.deepEqual(snapshot.positions, { GATE: '100.3', OKX: '0', BINANCE: '-100.3' });
+  assert.deepEqual(snapshot.leverage, { GATE: '25', OKX: '12', BINANCE: '20' });
+  assert.deepEqual(snapshot.risks.GATE, [{ min: '0', max: '1000000', leverage: '12', maintenance: '0.015', deduction: '0' }]);
+  assert.equal(snapshot.openOrders[0].text, 'cx-2');
+  assert.equal(snapshot.openOrders[0].terminal, false);
+  assert.equal(calls.find(r => r.path === 'positions/leverage')!.query, `symbols=${gate},${binance},${okx}`);
+  const history = await client.history();
+  assert.deepEqual(history.trades, [{ id: '1200', venue: 'GATE', side: 'BUY', qty: '0.1', price: '6.44', at: Number(stamp) }]);
+  assert.deepEqual(history.orders.map(o => [o.id, o.filled, o.average]), [[order.order_id, '0.1', '6.44']]);
+});
+
+test('CrossEx rejects incomplete or mismatched private evidence and flags low margin without hiding positions', async () => {
+  for (const override of [
+    { accounts: { ...account, user_id: '20' } }, { accounts: { ...account, account_mode: 'ISOLATED_EXCHANGE' } },
+    { accounts: { ...account, account_mode: null, exchange_type: null } },
+    { accounts: { ...account, position_mode: 'DUAL' } }, { accounts: { ...account, available_margin: null } },
+    { positions: [position, position] }, { positions: [{ ...position, margin_mode: 'ISOLATED' }] },
+    { positions: [{ ...position, position_qty: '0', position_value: '17' }] },
+    { positions: [{ ...position, symbol: ' ' + gate }] },
+    { positions: [{ ...position, position_qty: '' }] }, { positions: [{ ...position, risk_limits: [{ symbol: okx, tiers }] }] },
+    { positions: [{ ...position, risk_limits: [{ symbol: gate, tiers: [] }] }] },
+    { open_orders: [order] }, { open_orders: [open, open] }, { open_orders: null },
+    { open_orders: Array(1000).fill({ symbol: 'BINANCE_FUTURE_ETH_USDT' }) },
+    { 'positions/leverage': { [binance]: '20', [gate]: '25' } },
+  ]) await assert.rejects(fixture(override).client.account());
+  await assert.rejects(fixture({}, undefined, '20').client.account(), /账户/);
+  const im = await fixture({ accounts: { ...account, initial_margin_rate: '0.99' } }).client.account();
+  assert.match(im.openBlocked!, /初始/);
+  const mm = await fixture({ accounts: { ...account, maintenance_margin_rate: '1' } }).client.account();
+  assert.match(mm.openBlocked!, /维持/);
+  assert.equal(mm.positions.GATE, '100.3');
+});
+
+test('CrossEx accepts an empty cross account with zero margin rates, checks missing leverage directly', async () => {
+  const empty = {
+    ...account, account_mode: undefined, initial_margin: '0', maintenance_margin: '0',
+    initial_margin_rate: '0', maintenance_margin_rate: '0', available_margin: '123.123456789012345678901',
+  };
+  const { client } = fixture({ accounts: empty, positions: [], open_orders: [] });
+  const snapshot = await client.account();
+  assert.equal(snapshot.openBlocked, null);
+  assert.equal(snapshot.available, empty.available_margin);
+  assert.deepEqual(snapshot.positions, { GATE: '0', OKX: '0', BINANCE: '0' });
+  const { client: sparse, calls } = fixture({ 'positions/leverage': { [binance]: '20', [gate]: '25' } });
+  await assert.rejects(sparse.account(), /杠杆/);
+  assert.equal(calls.at(-1)!.query, 'symbols=' + okx);
+});
+
+test('CrossEx lookup checks terminal identity and economics, falls back to exact history, absence remains unknown', async () => {
+  const path = 'orders/' + intent.text;
+  const report = await fixture({ [path]: order }).client.lookup(intent);
+  assert.equal(report?.terminal, true);
+  const accepted = fixture({ ['orders/' + order.order_id]: order });
+  assert.deepEqual(await accepted.client.lookup(intent, order.order_id), report);
+  assert.equal(accepted.calls[0].path, 'orders/' + order.order_id);
+  await assert.rejects(fixture({ 'orders/10': order }).client.lookup(intent, '10'));
+  for (const patch of [
+    { text: 'other' }, { client_order_id: 'other' }, { symbol: binance }, { side: 'SELL' }, { user_id: '20' },
+    { qty: '1' }, { executed_qty: '0' }, { executed_qty: '0.21' }, { reduce_only: 'true' }, { price: '6.46' },
+    { type: 'MARKET' }, { position_side: 'LONG' }, { time_in_force: 'IOC' }, { executed_avg_price: '6.46' },
+    { state: 'CANCELLED', executed_qty: '0', executed_avg_price: '0', executed_amount: '0.644' },
+    { state: 'CANCELLED', executed_qty: '0', executed_avg_price: '0', last_executed_qty: '0.1' },
+    { state: 'UNRECOGNIZED' }, { state: 'REJECT' },
+  ]) await assert.rejects(fixture({ [path]: { ...order, ...patch } }, undefined, '19').client.lookup(intent));
+  const missing = () => Response.json({ label: 'TRADE_ORDER_NOT_FOUND_ERROR' }, { status: 404 });
+  const { client, calls } = fixture({ [path]: missing(), history_orders: [order] });
+  assert.deepEqual(await client.lookup(intent), report);
+  assert.deepEqual(calls.map(r => [r.method, r.path, r.query]), [['GET', path, ''], ['GET', 'history_orders', 'text=' + intent.text]]);
+  assert.equal(await fixture({ [path]: missing(), history_orders: [] }).client.lookup(intent), null);
+  await assert.rejects(fixture({ [path]: missing(), history_orders: [order, order] }).client.lookup(intent));
+});
+
+test('CrossEx credentials are isolated, bounded, atomically replaced, revocable and never echoed on invalid input', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-cross-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'crossex-koru-credentials.json');
+  writeFileSync(join(dir, 'cex-wick-credentials.json'), JSON.stringify(creds));
+  assert.equal(readCredentials(dir), null);
+  for (const value of [{ ...creds, [creds.secret]: 'x' }, { ...creds, key: 'a\nb' }, { ...creds, secret: '' }]) {
+    assert.throws(() => validateCredentials(value), (e: Error) => !e.message.includes(creds.secret));
+  }
+  saveCredentials(dir, creds);
+  assert.deepEqual(readCredentials(dir), creds);
+  if (process.platform !== 'win32') {
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    chmodSync(file, 0o640);
+    assert.throws(() => readCredentials(dir));
+    chmodSync(file, 0o600);
+  }
+  const link = join(dir, 'unexpected');
+  linkSync(file, link);
+  assert.throws(() => readCredentials(dir));
+  unlinkSync(link);
+  saveCredentials(dir, { ...creds, secret: 'new' });
+  assert.equal(readCredentials(dir)!.secret, 'new');
+  writeFileSync(file, creds.secret.repeat(500));
+  assert.throws(() => readCredentials(dir), (e: Error) => !e.message.includes(creds.secret));
+  saveCredentials(dir, null);
+  assert.equal(readCredentials(dir), null);
+});

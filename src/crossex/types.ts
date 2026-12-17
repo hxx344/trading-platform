@@ -1,0 +1,91 @@
+import type { Market, Tier } from './market.ts';
+import type { Pricing } from './pricing.ts';
+
+export type Venue = 'GATE' | 'BINANCE' | 'OKX';
+export type ShortVenue = Exclude<Venue, 'GATE'>;
+export interface Credentials { key: string; secret: string }
+export interface Intent {
+  venue: Venue;
+  side: 'BUY' | 'SELL';
+  qty: string;
+  price: string;
+  reduceOnly: boolean;
+  text: string;
+}
+export interface Order extends Intent {
+  id: string;
+  status: string;
+  terminal: boolean;
+  filled: string;
+  average: string | null;
+  at: number;
+}
+export interface Trade { id: string; venue: Venue; side: 'BUY' | 'SELL'; qty: string; price: string; at: number }
+export interface Account {
+  uid: string;
+  at: number;
+  equity: string;
+  available: string;
+  leverage: Record<Venue, string>;
+  positions: Record<Venue, string>;
+  openOrders: Order[];
+  risks: Partial<Record<Venue, Tier[]>>;
+  openBlocked: string | null;
+}
+export interface CrossExClient {
+  account(): Promise<Account>;
+  history(): Promise<{orders: Order[]; trades: Trade[]}>;
+  place(intent: Intent): Promise<string>;
+  lookup(intent: Intent, orderId?: string | null): Promise<Order | null>;
+  setLeverage(venue: Venue, leverage: string): Promise<void>;
+}
+export interface Plan {
+  action: 'open' | 'close';
+  short: ShortVenue;
+  qty: string;
+  slice: string;
+  intervalSec: number;
+  spreadBps: string;
+  slippageBps: string;
+  capital: string;
+  gateLeverage: string;
+  shortLeverage: string;
+  feeBps: string;
+  dividend: string;
+}
+export interface Preview {
+  previewId: string;
+  expiresAt: number;
+  plan: Plan;
+  pricing: Pricing;
+  account: Account;
+}
+export interface Job {
+  id: string;
+  plan: Plan;
+  status: 'running' | 'paused' | 'review' | 'completed' | 'stopped';
+  message: string;
+  done: string;
+  batches: number;
+  nextAt: number | null;
+  createdAt: number;
+  validUntil: number;
+  updatedAt: number;
+  pending: Intent | null;
+  lastOrders: Order[];
+}
+export interface State {
+  now: number;
+  configured: boolean;
+  market: Market;
+  account: Account | null;
+  accountError: string | null;
+  historyError: string | null;
+  orders: Order[];
+  trades: Trade[];
+  owned: Record<Venue, string>;
+  job: Job | null;
+  notice: string | null;
+}
+export interface Receipt { message: string; jobId?: string }
+export type Control = 'pause' | 'resume' | 'stop' | 'reconcile' | 'handoff';

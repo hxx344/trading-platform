@@ -1,0 +1,142 @@
+import { useState } from 'react';
+import type { Job, Order, State, Venue } from '../../src/crossex/types.ts';
+import Decimal from '../../src/vendor/decimal.mjs';
+import { availableToClose, num, summary, toClose, VENUE } from './crossex-form.ts';
+import { Callout, TableEmpty } from './StateViews.tsx';
+import { stamp } from './labels.ts';
+import { Metric } from './CrossExMarket.tsx';
+import type { CrossExVM } from './use-crossex.ts';
+
+const VENUES: Venue[] = ['GATE', 'BINANCE', 'OKX'];
+const STATUS = { running: '执行中', paused: '已暂停', review: '待核对', completed: '已完成', stopped: '已停止' };
+const side = { BUY: '买', SELL: '卖' };
+const hasOwned = (state: State) => VENUES.some(v => !new Decimal(state.owned[v]).isZero());
+
+export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: State }) {
+  const { plan, status, pending } = job;
+  const locked = vm.unavailable || vm.busy;
+  const review = status === 'review';
+  const residual = new Decimal(state.owned.GATE).plus(state.owned[plan.short]);
+  const canClose = !vm.busyJob && availableToClose(state, plan.short);
+  function fillClose() {
+    vm.edit({ ...toClose(state, plan.short), short: plan.short, timed: plan.qty !== plan.slice,
+      slice: plan.slice, intervalSec: String(plan.intervalSec), spreadBps: '0', slippageBps: plan.slippageBps });
+    document.querySelector('.cx-ticket')?.scrollIntoView({ block: 'start' });
+  }
+  return <section className="panel cx-progress">
+    <div className="panel-heading">
+      <h2>{plan.action === 'open' ? '建仓' : '只减平仓'} · Gate / {VENUE[plan.short]} <span className={review ? 'err' : 'cx-warn'}>{STATUS[status]}</span></h2>
+      <div className="toolbar">
+        {status === 'running' && <button className="button secondary" disabled={vm.busy} onClick={() => void vm.control('pause')}>暂停</button>}
+        {status === 'paused' && <button className="button primary" disabled={locked} onClick={() => void vm.control('resume')}>继续执行</button>}
+        {(status === 'running' || status === 'paused') && <button className="button danger" disabled={vm.busy} onClick={() => void vm.control('stop')}>停止任务</button>}
+        {(review || (!vm.busyJob && hasOwned(state))) && <button className="button secondary" disabled={locked} onClick={() => void vm.control('reconcile')}>核对订单与持仓</button>}
+        {status !== 'running' && !pending && hasOwned(state) && <button className="button danger" disabled={locked} onClick={() => void vm.control('handoff')}>已在外部全平</button>}
+        {canClose && <button className="button primary" disabled={locked} onClick={fillClose}>填入平仓计划</button>}
+      </div>
+    </div>
+    <div className="panel-body">
+      <div className="cx-line"><b>已配对 {job.done} / {plan.qty} 股 · {job.batches} 批</b>
+        <span>每批最多 {plan.slice} 股 · 间隔 {plan.intervalSec} 秒 · 最低价差 {plan.spreadBps} bp · 滑点 {plan.slippageBps} bp</span>
+        {job.nextAt && status === 'running' ? <span>下次检查 {stamp(job.nextAt)} · 有效至 {stamp(job.validUntil)}</span> : null}
+      </div>
+      <progress aria-label="双腿成交进度" value={Number(job.done)} max={Number(plan.qty)} />
+      <p className={review ? 'err' : ''} role="status">{job.message}</p>
+      {review && !residual.isZero() && <Callout tone="error">本模块有{residual.gt(0) ? '多' : '空'}头残腿 {residual.abs().toFixed()} 股。请先核对原委托与实际仓位，再到 CrossEx 人工处理风险。确认三腿均已空仓后，选择「已在外部全平」。</Callout>}
+      {pending && <Callout tone="warning">待查 {VENUE[pending.venue]} {side[pending.side]} {pending.qty} 股，限价 {pending.price}，原号 {pending.text}。核对前请勿重复发送。</Callout>}
+      <div className="cx-line">{VENUES.map(v => <span key={v}>{VENUE[v]} 本模块 <b>{state.owned[v]}</b> / 实仓 <b>{state.account?.positions[v] ?? '—'}</b> 股</span>)}</div>
+      <details><summary>任务 {job.id} · 更新于 {stamp(job.updatedAt)}</summary>
+        <p className="cx-pre">{summary(plan)}</p>
+        <OrderRows rows={job.lastOrders} />
+      </details>
+    </div>
+  </section>;
+}
+
+function OrderRows({ rows }: { rows: Order[] }) {
+  if (!rows.length) return <TableEmpty>暂无委托记录</TableEmpty>;
+  return <div className="table-wrap"><table className="data">
+    <thead><tr><th>时间</th><th>场所</th><th>方向</th><th>委托 / 已成（股）</th><th>限价 / 均价</th><th>状态</th><th>订单号 / 原号</th></tr></thead>
+    <tbody>{rows.map(o => <tr key={o.venue + o.id}>
+      <td>{stamp(o.at)}</td><td>{VENUE[o.venue]}</td><td>{side[o.side]}{o.reduceOnly ? ' · 只减' : ''}</td>
+      <td>{o.qty} / {o.filled}</td><td>{o.price} / {o.average ?? '—'}</td><td>{o.status}</td><td>{o.id} / {o.text}</td>
+    </tr>)}</tbody>
+  </table></div>;
+}
+
+function CredentialsForm({ vm }: { vm: CrossExVM }) {
+  return <form autoComplete="off" className="cx-config" onSubmit={event => {
+    event.preventDefault();
+    const fields = new FormData(event.currentTarget);
+    event.currentTarget.reset();
+    void vm.setup({ key: String(fields.get('key') ?? '').trim(), secret: String(fields.get('secret') ?? '').trim() });
+  }}>
+    <label>Gate API Key<input name="key" required type="password" maxLength={256} autoComplete="new-password" /></label>
+    <label>Gate API Secret<input name="secret" required type="password" maxLength={256} autoComplete="new-password" /></label>
+    <button type="submit" className="button primary" disabled={vm.busy || vm.unavailable || vm.state?.job?.status === 'running'}>{vm.state?.configured ? '验证并更换' : '验证并连接'}</button>
+  </form>;
+}
+
+export function Account({ vm, state }: { vm: CrossExVM; state: State }) {
+  const [venue, setVenue] = useState<Venue>('GATE');
+  const [value, setValue] = useState('');
+  const { account } = state;
+  const locked = vm.busyJob || vm.busy || vm.unavailable || hasOwned(state);
+  const exposure = account && (account.openOrders.length > 0 || VENUES.some(v => !new Decimal(account.positions[v]).isZero()));
+  if (!state.configured) return <section className="panel cx-setup">
+    <div className="panel-heading"><h2>连接专用 Gate CrossEx 账户</h2></div>
+    <div className="panel-body">
+      <p>使用跨所全仓、单向持仓的专用 Gate API Key。三份 KORU 合约仅由本模块交易。无需原生 Binance 或 OKX 密钥。</p>
+      <CredentialsForm vm={vm} />
+    </div>
+  </section>;
+  return <section className="panel cx-setup">
+    <div className="panel-heading"><h2>Gate CrossEx · UID {account?.uid ?? '待核实'}</h2>
+      <button className="button secondary" disabled={locked || !!exposure} onClick={() => void vm.setup(null)}>移除连接</button>
+    </div>
+    <div className="panel-body">
+      {account && <>
+        <div className="cx-line"><span>账户净值 <b>{num(account.equity, 2)} USDT</b></span><span>可用保证金 <b>{num(account.available, 2)} USDT</b></span><span>读取于 {stamp(account.at)}</span></div>
+        <div className="cx-positions">
+          {VENUES.map(v => <Metric key={v} name={VENUE[v] + ' · ' + account.leverage[v] + '× · 实仓 / 本模块（股）'} value={account.positions[v] + ' / ' + state.owned[v]} />)}
+        </div>
+        <form className="cx-config" onSubmit={event => {
+          event.preventDefault();
+          void vm.leverage(venue, value);
+          setValue('');
+        }}>
+          <label>调整实盘杠杆<select value={venue} onChange={e => { setVenue(e.target.value as Venue); setValue(''); }}>
+            {VENUES.map(v => <option key={v} value={v}>{VENUE[v]} KORU / USDT</option>)}
+          </select></label>
+          <label>目标倍数<input required inputMode="numeric" value={value} onChange={e => setValue(e.target.value)} maxLength={3} /></label>
+          <button className="button secondary" disabled={locked || !!exposure || !/^[1-9]\d{0,2}$/.test(value) || value === account.leverage[venue]}>修改杠杆</button>
+        </form>
+        <small className="muted">无任务、无挂单且三腿均为空仓时可逐腿修改。正数为多仓，负数为空仓。</small>
+      </>}
+      <details>
+        <summary>更换密钥 · 只允许同一 UID 重新验证，原任务和归属不变</summary>
+        {state.job?.status === 'running' ? <small>更换密钥前请先暂停任务。</small> : <CredentialsForm vm={vm} />}
+      </details>
+    </div>
+  </section>;
+}
+
+export function History({ state }: { state: State }) {
+  const [tab, setTab] = useState<'open' | 'orders' | 'trades'>('open');
+  const labels = { open: '当前挂单', orders: '近期委托', trades: '近期成交' };
+  return <section className="panel cx-history">
+    <div className="panel-heading">
+      <h2>账户记录 · KORU</h2>
+      <div className="cx-seg">{(['open', 'orders', 'trades'] as const).map(key =>
+        <button key={key} aria-pressed={tab === key} onClick={() => setTab(key)}>{labels[key]}</button>)}</div>
+    </div>
+    {state.historyError && <div className="panel-body"><Callout tone="warning">{state.historyError}</Callout></div>}
+    {tab === 'open' ? state.account ? <OrderRows rows={state.account.openOrders} /> : <TableEmpty>挂单读取失败</TableEmpty>
+      : state.historyError ? null : tab === 'orders' ? <OrderRows rows={state.orders} />
+        : state.trades.length ? <div className="table-wrap"><table className="data">
+          <thead><tr><th>时间</th><th>场所</th><th>方向</th><th>成交股数</th><th>成交价格</th><th>成交号</th></tr></thead>
+          <tbody>{state.trades.map(row => <tr key={row.venue + row.id}><td>{stamp(row.at)}</td><td>{VENUE[row.venue]}</td>
+            <td>{side[row.side]}</td><td>{row.qty}</td><td>{row.price}</td><td>{row.id}</td></tr>)}</tbody>
+        </table></div> : <TableEmpty>暂无成交记录</TableEmpty>}
+  </section>;
+}

@@ -12,6 +12,8 @@
 
 第五个模块“资产账本”（工作台 Asset）分批接入：第一批（v0.12.0）是从工作台导入的账本、资产走势、日变化归因、出金与资金流的只读展示，第二批（v0.16.0）可在页面编辑手动资产、修改汇率、登记出金与资金流，第三批（v0.19.0）连接交易所并在页面打开时每 60 秒同步余额、行情与人民币汇率（凭据加密保存在数据目录）。方案与进度见 [docs/asset.md](docs/asset.md)；只在 `config.json` 有 `asset` 时启用，启用与导入账本都在设置页「从工作台导入」里完成（见下文部署一节）。
 
+独立 [CrossEx](docs/crossex.md) 位于「交易中心 → CrossEx」，默认提供 KORU 公开行情和保证金试算。用「连接账户」新建 Gate CrossEx 专用连接，逐腿核实杠杆，在预览确认后按等股单次或分时建仓、只减平仓。设置页可开关，不导入旧版凭据或交易任务。
+
 新增模块的启用与数据迁移一律做进「从工作台导入」面板及其命令行，不要求手改 `config.json`，见 [docs/module-import.md](docs/module-import.md)。
 
 方案、决策与进度见 [docs/plan.md](docs/plan.md)；执行器的状态机语义、回滚与已知限制见 [docs/executor.md](docs/executor.md)。
@@ -100,6 +102,7 @@ b=$(curl -qfsSL --proto '=https' --max-time 60 https://github.com/hxx344/trading
 
 | 回退到早于 | 回退前要做的事 | 说明 | 详见 |
 | --- | --- | --- | --- |
+| v0.303.0 | 停止 CrossEx 分时计划，核对委托并结清 KORU 双腿或人工交接，移除专用连接；如有配置键 `crossExKoru` 则先移除该键 | 旧版不识别新开关，也不会管理 CrossEx 任务及仓位 | [docs/crossex.md](docs/crossex.md) |
 | v0.281.0 | `config.json` 写了 `"varLighter": "external"` 的：改为 `false`（如不再由外部原型机接管则删掉 `varLighter`）后再回退；曾屏蔽 `trading-platform-dex.service` 的机器用当前或更新的安装器执行回退 | `v0.280.0` 及更早版本只认 `boolean` 类型的 `varLighter`，不认 `"external"`，旧版安装脚本遇到 `mask` 单元会阻断或失败回滚 | [docs/dexspread.md](docs/dexspread.md) 第 88 节 |
 | v0.271.0 | 停止原生跨所金额梯度规则，核实并结清在途委托与两腿余仓 | 旧版无法继续梯度调仓，固定数量规则可沿用 | [docs/native-spread.md](docs/native-spread.md)《按金额分档开平仓》 |
 | v0.269.0 | 在「交易账户」页配置过 OKX 账户的（非工作台导入/原油托管）：先停止所有含 OKX 的原生自动规则，在任务进度与 OKX 上核实并结清在途单和两腿持仓，再在「交易账户」页移除页面配置的 OKX 账户，然后回退 | v0.268.0 及更早版本不读 `okx-account.json`，未在 `config.json` `oil` 中配置 OKX 时不会挂载 OKX 连接器；通过工作台导入/原油配置托管的 OKX 账户不受影响，无需移除 | [docs/native-spread.md](docs/native-spread.md)《独立「交易账户」模块与 OKX 页面账户配置》 |

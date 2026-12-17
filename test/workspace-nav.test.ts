@@ -16,7 +16,7 @@ test('every address keeps its entry and gets the workspace of the plan', () => {
     ['#/cex-wick', 'cex-wick', '交易中心'], ['#/cex-wick/universe', 'cex-wick', '交易中心'], ['#/cex-wick/settings', 'cex-wick', '交易中心'], ['#/cex-wick/history', 'cex-wick', '交易中心'], ['#/cex-wick/unknown', 'status', '系统'],
     // 已下线的 #/aster-wick 与未知地址一样回落到运行状态。
     ['#/aster-wick', 'status', '系统'], ['#/aster-wick/settings', 'status', '系统'],
-    ['#/exdiv-arb', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/desk', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/positions', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/settings', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/unknown', 'status', '系统'],
+    ['#/crossex', 'crossex', '交易中心'], ['#/exdiv-arb', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/desk', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/positions', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/settings', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/unknown', 'status', '系统'],
     ['#/mev', 'mev', '链上'], ['#/mev/opportunities', 'mev', '链上'], ['#/mev/transactions', 'mev', '链上'], ['#/mev/pools', 'mev', '链上'], ['#/mev/settings', 'mev', '链上'], ['#/mev/deploy', 'mev', '链上'], ['#/mev/unknown', 'status', '系统'],
     ['#/chain-arb', 'chain-arb', '链上'],
     ['#/apyx', 'apyx', '链上'],
@@ -46,7 +46,7 @@ test('groups follow the plan order and leave out workspaces without an entry', (
   assert.deepEqual(all.find(group => group.id === 'strategy')!.entries, ['fundingbook', 'funding-arb'], '策略与风险包含资金费组合与跨所资金费套利监控');
   assert.deepEqual(all[0]!.entries, ['asset', 'positions', 'daily-report'], '持仓在资产之后，AI 每日汇报在持仓之后');
   assert.deepEqual(all.at(-1)!.entries, ['status', 'logs', 'crowdsec', 'feishu-alerts', 'settings']);
-  assert.deepEqual(all.find(group => group.id === 'trading')!.entries, ['oil', 'hynix', 'goldoil', 'native-spread', 'native-accounts', 'varlighter', 'cex-wick', 'exdiv-arb'], '海力士在原油之后，金油之后是原生跨所与交易账户，随后是 DEX 价差、CEX 接针与除息套利');
+  assert.deepEqual(all.find(group => group.id === 'trading')!.entries, ['oil', 'hynix', 'goldoil', 'native-spread', 'crossex', 'native-accounts', 'varlighter', 'cex-wick', 'exdiv-arb'], '海力士在原油之后，金油之后是原生跨所、CrossEx 与交易账户，随后是 DEX 价差、CEX 接针与除息套利');
   assert.deepEqual(all.map(group => group.id), ['overview', 'market', 'trading', 'strategy', 'options', 'onchain', 'research', 'system']);
   // A service with no module configured (an empty config.json is valid since the pairs were retired).
   const bare = workspaceGroups(new Set<NavEntry>(['status', 'logs', 'settings']));

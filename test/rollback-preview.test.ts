@@ -256,7 +256,18 @@ test('回退规则表：README 行与规则双向对应，id 唯一、版本已�
   assert.ok(ROLLBACK_RULES.every(rule => !newer(rule.before, ROLLBACK_KNOWN_RELEASES_THROUGH)));
   // Rules past the review mark are only the ones registered ahead with their own change (the ASTER pairs' removal); the
   // range between stays an unreviewed item until it is reviewed one by one.
-  assert.deepEqual(ROLLBACK_RULES.filter(rule => newer(rule.before, ROLLBACK_RULES_REVIEWED_THROUGH)).map(rule => rule.id), ['dex-external-config', 'native-amount-ladder', 'native-okx-account', 'native-gate', 'native-lighter', 'native-rh-lighter', 'native-hl-xyz', 'cex-wick-config', 'cex-wick-page', 'retired-pairs-accounts', 'retired-pairs-empty-config']);
+  assert.deepEqual(ROLLBACK_RULES.filter(rule => newer(rule.before, ROLLBACK_RULES_REVIEWED_THROUGH)).map(rule => rule.id), ['dex-external-config', 'native-amount-ladder', 'native-okx-account', 'native-gate', 'native-lighter', 'native-rh-lighter', 'native-hl-xyz', 'crossex-koru-config', 'crossex-koru-page', 'cex-wick-config', 'cex-wick-page', 'retired-pairs-accounts', 'retired-pairs-empty-config']);
+});
+
+test('回退到 v0.302.1 前识别 CrossEx 新开关与专用连接，不接管历史 CrossEx', () => {
+  const preview = report('v0.303.0', 'v0.302.1', facts({
+    config: { crossExKoru: false }, dataFiles: { ...emptyFiles(), 'crossex-koru-credentials.json': true },
+  }));
+  assert.equal(item(preview, 'crossex-koru-config').verdict, 'blocking');
+  assert.equal(item(preview, 'crossex-koru-page').verdict, 'unknown', '有凭据不能证明已经平仓');
+  assert.match(item(preview, 'crossex-koru-page').steps.join(' '), /CrossEx/);
+  const old = report('v0.303.0', 'v0.302.1', facts({ dataFiles: { ...emptyFiles(), 'crossex.sqlite': true } }));
+  assert.equal(item(old, 'crossex-koru-page').verdict, 'compatible');
 });
 
 test('回退预览：v0.205.0 回到 v0.204.0 时仍有 Hyperliquid 账户文件即阻断', () => {

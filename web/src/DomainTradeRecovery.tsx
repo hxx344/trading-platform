@@ -8,6 +8,7 @@ import type { TradeRequestResolution } from '../../src/trade-request.ts';
 type Domain = Parameters<typeof pendingTradeRequests>[0];
 const operations: Record<string, string> = {
   start: '启动', pause: '暂停', resume: '继续', cancel: '结束',
+  control: '任务控制', setup: '账户配置', leverage: '设置杠杆',
   'task-start': '执行组合', 'task-stop': '停止组合', 'auto-open': '定时开仓开关',
   'rfq-create': '发起询价', 'rfq-execute': '执行报价', 'rfq-cancel': '取消询价',
   stop: '停止挂单', cleanup: '清理遗留委托', 'recovery-discard': '结束恢复跟踪',

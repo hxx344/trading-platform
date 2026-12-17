@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
 import { OrderEvidence, OrderRejected } from './client.ts';
 import { D, isFlat, matched, requireCurrent, requireOwned, requirePlan } from './guards.ts';
-import { rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
+import { rememberEvidence, validateReport, watchEvidence, type privateReads } from './evidence.ts';
 import { conflict, emptyEvidence, flat, type Book, type Ledger } from './ledger.ts';
 import type { MarketFeed } from './market.ts';
 import { checkHedge, pricePlan } from './pricing.ts';
@@ -10,6 +10,7 @@ import type { CrossExClient, Intent, Job, Order } from './types.ts';
 
 export interface Runtime {
   book: Book;
+  reads: ReturnType<typeof privateReads>;
   market: MarketFeed;
   client: (guard?: () => void) => CrossExClient;
   now: () => number;
@@ -58,11 +59,14 @@ async function resolvePending(runtime: Runtime, client: CrossExClient): Promise<
     });
     if (!order) continue;
     rememberEvidence(watch, [order]);
-    validateReport(book, order);
     if (order.terminal) {
-      recordTerminal(book, order, runtime.now());
+      await runtime.reads.settle(watch.intent.text, () => {
+        validateReport(book, order);
+        recordTerminal(book, order, runtime.now());
+      });
       return order;
     }
+    validateReport(book, order);
   }
   throw conflict('委托结果未确认，请按原编号核对，未重发');
 }
@@ -83,8 +87,10 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent) {
   catch (error) {
     if (book.blocked || book.state.job?.pending?.text !== intent.text) throw error;
     if (error instanceof OrderRejected) {
-      if (book.state.orderEvidence || book.state.pendingId) throw conflict('委托拒绝与已见证据不符，保留原号');
-      book.update(s => { s.job!.pending = null; s.pendingAt = null; });
+      await runtime.reads.settle(intent.text, () => {
+        if (book.state.orderEvidence || book.state.pendingId) throw conflict('委托拒绝与已见证据不符，保留原号');
+        book.update(s => { s.job!.pending = null; s.pendingAt = null; });
+      });
       throw conflict(error.message);
     }
     if (error instanceof OrderEvidence) {

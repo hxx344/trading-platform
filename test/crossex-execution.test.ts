@@ -11,7 +11,7 @@ import { flat } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
 import { crossExModule } from '../src/crossex/module.ts';
 import { openCrossEx, type Operation, type ServiceOptions } from '../src/crossex/service.ts';
-import type { Account, Control, CrossExClient, EvidenceWatch, Intent, Order, Plan, Trade, Venue } from '../src/crossex/types.ts';
+import type { Account, Control, CrossExClient, EvidenceWatch, Intent, Order, Plan, ReadWatch, Trade, Venue } from '../src/crossex/types.ts';
 import type { ModuleRequest } from '../src/module-routes.ts';
 
 const plan: Plan = {
@@ -84,7 +84,7 @@ async function fixture(t: TestContext) {
         if (intent.venue !== 'GATE' && flags.rejectHedge) throw new OrderRejected('交易所拒绝');
         const filled = intent.venue === 'GATE' && flags.gateFill ? flags.gateFill : intent.qty;
         const order: Order = {
-          ...intent, id: String(orders.length + 1), at: flags.now, terminal: true, filled, average: intent.price,
+          ...intent, id: String(orders.length + 1), at: flags.now, terminal: true, filled, average: filled === '0' ? null : intent.price,
           status: filled === intent.qty ? 'FILLED' : 'CANCELLED',
         };
         orders.push(order);
@@ -601,13 +601,14 @@ test('CrossEx 非终态同量回报推进时间，重启拒绝更旧的撤单，
     const at = f.flags.now;
     let reads = 0;
     f.flags.lookup = order => ({
-      ...order, terminal: false, status: filled === '0' ? 'OPEN' : 'PARTIALLY_FILLED', filled, at: at + 100 * reads++,
+      ...order, terminal: false, status: filled === '0' ? 'OPEN' : 'PARTIALLY_FILLED', filled,
+      average: filled === '0' ? null : order.price, at: at + 100 * reads++,
     });
     await f.start();
     await f.tick();
     assert.equal(reads, 3);
     f.restart();
-    f.flags.lookup = order => ({ ...order, status: 'CANCELLED', filled, at: at + 199 });
+    f.flags.lookup = order => ({ ...order, status: 'CANCELLED', filled, average: filled === '0' ? null : order.price, at: at + 199 });
     await f.tick();
     const state = await f.read();
     assert.equal(state.pendingId, f.orders[0].id);
@@ -619,15 +620,15 @@ test('CrossEx 非终态同量回报推进时间，重启拒绝更旧的撤单，
   }
 });
 
-test('CrossEx 历史读取期间任务变化须丢弃较早空仓，有限重读与新账本对齐', async t => {
+test('CrossEx 私有读取已完成但行情仍在途时不拦结清，丢弃较早空仓后有限重读与新账本对齐', async t => {
   const f = await fixture(t);
   await f.start({ qty: '15' });
   let rereads = 0;
-  f.flags.onHistory = async () => {
-    if (++rereads === 1) {
-      await Promise.resolve();
-      await f.tick();
-    }
+  f.flags.onHistory = async () => { rereads++; };
+  f.flags.onMarket = async () => {
+    f.flags.onMarket = undefined;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await f.tick();
   };
   const state = await f.read();
   assert.equal(rereads, 2);
@@ -729,7 +730,7 @@ function privateReads(paths: Record<string, unknown>) {
     const name = new URL(String(input)).pathname.split('/crossex/')[1];
     const value = paths[name];
     if (value === undefined || value instanceof Error) throw new Error('read failed');
-    return Response.json(value);
+    return Response.json(typeof value === 'function' ? await value() : value);
   }, undefined, '42');
 }
 
@@ -840,7 +841,7 @@ test('CrossEx 历史或账户单路失败、同页坏行时保留真实原号证
 
 test('CrossEx 同 UID 换钥保留迟到的同原号证据，旧任务的读取不能污染下一任务', async t => {
   const { f, order } = await unresolved(t);
-  let prior!: EvidenceWatch;
+  let prior!: ReadWatch;
   f.flags.reads.history = async watch => {
     prior = watch!;
     return { orders: [], trades: [] };
@@ -1070,4 +1071,303 @@ test('CrossEx POST 未回号且同页同原号出现两个候选委托号，不�
   assert.equal(after.absentAfter, null);
   assert.equal(after.owned.GATE, '0');
   assert.equal(f.orders.length, 1);
+});
+
+function exchangeFill(order: Order, transaction_id: string, qty: string, order_id = order.id) {
+  return {
+    transaction_id, qty, order_id, user_id: '42', text: order.text, side: order.side, price: order.price,
+    symbol: order.venue + '_FUTURE_KORU_USDT', create_time: String(order.at),
+  };
+}
+const immediate = () => new Promise<void>(resolve => setImmediate(resolve));
+function signal() {
+  let release!: () => void;
+  const ready = new Promise<void>(resolve => { release = resolve; });
+  return { ready, release };
+}
+
+test('CrossEx 原始或已解析的同单成交超量、买卖越价均保留冲突，先正常后矛盾不能用较小终态解锁', async t => {
+  for (const raw of [false, true]) for (const mode of ['over', 'buy', 'sell', 'repeat']) {
+    const f = await fixture(t);
+    f.flags.hideHistory = true;
+    f.flags.onPlace = async () => {
+      if (mode !== 'sell' || f.orders.length === 2) f.flags.unknown = f.flags.missing = true;
+    };
+    await f.start();
+    await f.tick();
+    const order = f.orders.at(-1)!;
+    const apply = (qty: string, price: string) => {
+      if (raw) f.flags.reads.history = privateReads({
+        history_trades: [{ ...exchangeFill(order, '7', qty), price }], history_orders: [],
+      }).history;
+      else f.flags.trades = [{
+        venue: order.venue, id: '7', orderId: order.id, text: order.text, side: order.side, qty, price, at: order.at,
+      }];
+    };
+    if (mode === 'repeat') {
+      apply('2', order.price);
+      assert.equal((await f.read()).pendingFill, '2');
+    }
+    apply(mode === 'buy' || mode === 'sell' ? '1' : '16', mode === 'buy' ? '10.01' : mode === 'sell' ? '9.99' : order.price);
+    const seen = await f.read();
+    assert.equal(seen.pendingConflict, true, mode);
+    assert.equal(seen.pendingPositive, true);
+    const filled = mode === 'repeat' ? '2' : '0';
+    assert.equal(seen.pendingFill, filled);
+    f.flags.reads = {};
+    f.flags.trades = [];
+    f.flags.missing = false;
+    f.flags.lookup = o => ({ ...o, filled, status: 'CANCELLED', at: f.flags.now });
+    f.restart();
+    await f.tick();
+    const held = await f.read();
+    assert.equal(held.job?.status, 'review');
+    assert.equal(held.job?.pending?.text, order.text);
+    assert.equal(held.absentAfter, null);
+    assert.equal(held.owned[order.venue], '0');
+  }
+});
+
+test('CrossEx 同页坏行和空原号不遮蔽仅凭订单号关联的成交，顺序不改合计和时间下限', async t => {
+  for (const reverse of [false, true]) for (const raw of [false, true]) {
+    const { f, order, trade } = await unresolved(t);
+    const text = reverse ? '' : undefined;
+    const both = [exchangeFill(order, '1', '2'), { ...exchangeFill(order, '2', '3'), text }];
+    if (raw) f.flags.reads.history = privateReads({
+      history_orders: [], history_trades: [null, ...(reverse ? both : both.reverse())],
+    }).history;
+    else {
+      f.flags.trades = [trade('1', '2', 0), { ...trade('2', '3', 1), text }];
+      if (!reverse) f.flags.trades.reverse();
+    }
+    const seen = await f.read();
+    if (raw) assert.ok(seen.historyError);
+    assert.equal(seen.pendingId, order.id);
+    assert.equal(seen.pendingFill, '5');
+    assert.equal(seen.pendingConflict, false);
+  }
+});
+
+test('CrossEx 同批异路先成交后订单或先订单后成交，坏行、兄弟失败仍关联，可信双编号不先到先占', async t => {
+  for (const lateOrders of [false, true]) for (const conflict of [false, true]) {
+    const { f, order, raw } = await unresolved(t);
+    const orders = async () => {
+      if (lateOrders) await immediate();
+      return [null, { ...raw('0', 0), order_id: '11' }];
+    };
+    const fills = async () => {
+      if (!lateOrders) await immediate();
+      return [null, {
+        ...exchangeFill(order, '9', '2', conflict ? '22' : '11'), text: conflict ? order.text : '',
+      }];
+    };
+    const api = privateReads({ open_orders: orders, history_trades: fills });
+    f.flags.reads = { account: api.account, history: api.history };
+    const state = await f.read();
+    assert.ok(state.historyError && state.accountError);
+    assert.equal(state.pendingId, conflict ? null : '11');
+    assert.equal(state.pendingFill, conflict ? '0' : '2');
+    assert.equal(state.pendingPositive, true);
+    assert.equal(state.pendingConflict, conflict);
+    f.flags.reads = {};
+    f.flags.missing = false;
+    f.flags.lookup = o => ({ ...o, id: '11', filled: '0', at: f.flags.now, status: 'CANCELLED' });
+    f.restart();
+    await f.tick();
+    assert.ok((await f.read()).job?.pending);
+  }
+});
+
+test('CrossEx 同批跨接口有可信原号时，异方向、场所和已绑定的其他编号只能阻止查无', async t => {
+  const { f, raw, order } = await unresolved(t);
+  f.flags.reads.history = privateReads({
+    history_orders: [{ ...raw('0', 1), order_id: '11' }],
+    history_trades: [{ ...exchangeFill(order, '1', '2', '11'), text: undefined },
+      { ...exchangeFill(order, '2', '12', '22'), side: 'SELL' },
+      { ...exchangeFill(order, '3', '14', '33'), symbol: 'OKX_FUTURE_KORU_USDT' }],
+  }).history;
+  assert.equal((await f.read()).pendingFill, '2');
+  f.flags.reads.history = privateReads({ history_orders: [], history_trades: [exchangeFill(order, '4', '13', '22')] }).history;
+  const state = await f.read();
+  assert.equal(state.pendingId, '11');
+  assert.equal(state.pendingFill, '2');
+  assert.equal(state.pendingConflict, false);
+  assert.equal(state.absentAfter, null);
+});
+
+test('CrossEx 私有读取开始时尚无未决，派发后迟到的同任务原始或已解析成交仍阻止归档', async t => {
+  for (const raw of [false, true]) {
+    const f = await fixture(t);
+    f.flags.unknown = f.flags.hideHistory = f.flags.missing = true;
+    await f.start();
+    const entered = signal(), release = signal();
+    const wait = async () => { entered.release(); await release.ready; };
+    if (raw) f.flags.reads.history = privateReads({ history_trades: async () => {
+      await wait();
+      return [null, exchangeFill(f.orders[0], '1', '2')];
+    } }).history;
+    else f.flags.reads.history = async () => {
+      await wait();
+      const o = f.orders[0];
+      return { orders: [], trades: [{ id: '1', orderId: o.id, text: o.text, venue: o.venue, side: o.side, qty: '2', price: o.price, at: o.at }] };
+    };
+    const read = f.read();
+    await entered.ready;
+    await f.tick();
+    f.flags.reads = {};
+    release.release();
+    const state = await read;
+    assert.equal(state.pendingFill, '2');
+    assert.equal(state.pendingId, f.orders[0].id);
+    f.flags.absent = true;
+    f.a.positions = flat();
+    f.restart();
+    await f.tick(121_000);
+    await assert.rejects(f.send('control', {
+      action: 'archive-missing', pendingText: f.orders[0].text, jobId: state.job!.id,
+    }), /受理证据/);
+    assert.equal((await f.read()).pendingFill, '2');
+  }
+});
+
+test('CrossEx 终态和明确拒绝等待同任务既有读取后同步核对，等待期间可停发且不追新轮询', async t => {
+  for (const reject of [false, true]) {
+    const f = await fixture(t);
+    const { jobId } = await f.start();
+    const entered = signal(), release = signal(), placed = signal();
+    let reads = 0;
+    f.flags.reads.history = async () => {
+      reads++;
+      entered.release();
+      await release.ready;
+      return { orders: [{ ...f.orders[0], filled: '2' }], trades: [] };
+    };
+    f.flags.onPlace = async () => {
+      placed.release();
+      if (reject) throw new OrderRejected('明确拒绝');
+    };
+    f.flags.lookup = o => ({ ...o, status: 'CANCELLED', filled: '0', average: null });
+    const read = f.read();
+    await entered.ready;
+    const execution = f.tick();
+    await placed.ready;
+    await immediate();
+    const attempt = await f.read();
+    assert.equal(reads, 1);
+    assert.ok(attempt.accountError);
+    assert.ok(attempt.job?.pending);
+    await f.send('control', { jobId, action: reject ? 'pause' : 'stop' });
+    f.flags.hideHistory = true;
+    f.flags.reads = {};
+    release.release();
+    await Promise.all([execution, read]);
+    const held = await f.read();
+    assert.equal(held.job?.status, 'review');
+    assert.equal(held.pendingFill, '2');
+    assert.ok(held.job?.pending);
+    assert.equal(f.orders.length, 1);
+  }
+});
+
+test('CrossEx 归档完成双读后仍等既有私有请求，迟到的唯一成交阻止归档', async t => {
+  const { f, order, trade } = await unresolved(t);
+  f.a.positions = flat();
+  f.flags.absent = true;
+  f.flags.now += 121_000;
+  const { job } = await f.read();
+  const entered = signal(), release = signal(), checked = signal();
+  f.flags.reads.history = async () => {
+    entered.release();
+    await release.ready;
+    return { orders: [], trades: [trade('81', '2', 0)] };
+  };
+  const previous = f.read();
+  await entered.ready;
+  f.flags.onProof = () => { if (f.flags.proofCount === 2) checked.release(); };
+  const archive = f.send('control', { jobId: job!.id, action: 'archive-missing', pendingText: order.text });
+  await checked.ready;
+  await immediate();
+  f.flags.reads = {};
+  release.release();
+  await assert.rejects(archive, /归档前出现新证据/);
+  await previous;
+  const after = await f.read();
+  assert.equal(after.pendingFill, '2');
+  assert.equal(after.job?.pending?.text, order.text);
+});
+
+test('CrossEx 1.32 秒的普通私有历史读取仍可双腿全成，真实零成交与明确拒绝均可正常结束', async t => {
+  for (const mode of ['full', 'zero', 'refused']) {
+    const f = await fixture(t);
+    const entered = signal();
+    if (mode !== 'full') f.flags.gateFill = '0';
+    if (mode === 'refused') f.flags.onPlace = async () => { throw new OrderRejected('明确拒绝'); };
+    await f.start({ qty: '15' });
+    f.flags.hideHistory = true;
+    f.flags.reads.history = privateReads({
+      history_orders: async () => {
+        entered.release();
+        if (mode === 'full') await new Promise(resolve => setTimeout(resolve, 1320));
+        else await immediate();
+        return [];
+      }, history_trades: [],
+    }).history;
+    const read = f.read();
+    await entered.ready;
+    f.flags.reads = {};
+    await Promise.all([read, f.tick()]);
+    const state = await f.read();
+    assert.equal(state.job?.pending, null);
+    if (mode === 'refused') {
+      assert.equal(state.job?.status, 'review');
+      await f.control('reconcile');
+    }
+    assert.equal((await f.read()).job?.status, mode === 'full' ? 'completed' : 'paused');
+    assert.equal(f.orders.length, mode === 'full' ? 2 : 1);
+  }
+});
+
+test('CrossEx 页面私有读取始终未返回时有界退出，保留未决委托不发第二腿', { timeout: 12000 }, async t => {
+  const f = await fixture(t);
+  await f.start({ qty: '15' });
+  const entered = signal(), release = signal();
+  f.flags.onHistory = async () => { entered.release(); await release.ready; };
+  const read = f.read();
+  await entered.ready;
+  f.flags.onHistory = undefined;
+  const started = Date.now();
+  try {
+    await f.tick();
+    assert.ok(Date.now() - started < 10000);
+    const state = await f.read();
+    assert.equal(state.job?.status, 'review');
+    assert.ok(state.job?.pending);
+    assert.match(state.job!.message, /私有读取尚未结束/);
+    assert.equal(f.orders.length, 1);
+  } finally {
+    release.release();
+    await read;
+  }
+});
+
+test('CrossEx 已收到原始挂单和历史时，慢余额请求不延迟当前批次结清', { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  await f.start({ qty: '15' });
+  const entered = signal(), release = signal();
+  const slow = privateReads({
+    open_orders: [], history_orders: [], history_trades: [], positions: [], 'positions/leverage': {},
+    accounts: async () => { entered.release(); await release.ready; return {}; },
+  });
+  f.flags.reads = { account: slow.account, history: slow.history };
+  const reading = f.read();
+  await entered.ready;
+  f.flags.reads = {};
+  try {
+    await f.tick();
+    assert.equal(f.orders.length, 2);
+    assert.equal((await f.read()).job?.status, 'completed');
+  } finally {
+    release.release();
+    await reading;
+  }
 });

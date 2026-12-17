@@ -224,6 +224,47 @@ function tracker(orderId: string | null = null) {
 }
 const knownTrade = { ...otherTrade, order_id: order.order_id, text: intent.text, qty: '0.03', price: '6.4400' };
 
+for (const [name, side, qty, price] of [
+  ['oversized fill', 'BUY', '0.100000000000000001', '6.44'],
+  ['buy above limit', 'BUY', '0.03', '6.450000000000000001'],
+  ['sell below limit', 'SELL', '0.03', '6.449999999999999999'],
+] as const) {
+  test('CrossEx watch preserves positive conflict without adopting invalid economics: ' + name, async () => {
+    const { watch, seen } = tracker(order.order_id);
+    const venue = side === 'BUY' ? 'GATE' : 'BINANCE';
+    const trade = { ...knownTrade, symbol: venue === 'GATE' ? gate : binance, side, qty, price };
+    const { client } = missingFixture({ history_trades: [trade] });
+    await assert.rejects(client.history({ ...watch, intent: { ...intent, venue, side } }), OrderEvidence);
+    assert.equal(seen.length, 1);
+    assert.partialDeepStrictEqual(seen[0], { conflict: true, positive: true });
+    assert.equal(Object.hasOwn(seen[0], 'filled'), false);
+  });
+}
+
+test('CrossEx watch matches an empty client reference by known exchange order ID', async () => {
+  const { watch, seen } = tracker(order.order_id);
+  await missingFixture({ history_trades: [{ ...knownTrade, text: '' }] }).client.history(watch);
+  assert.deepEqual(seen.splice(0), [{
+    orderId: order.order_id, tradeId: '1200', at: Number(stamp), tradePrice: '6.44', filled: '0.03', positive: true,
+  }]);
+  await missingFixture({ history_orders: [{ ...order, text: '' }] }).client.history(watch);
+  assert.deepEqual(seen, [{ orderId: order.order_id, at: Number(stamp), filled: '0.1', positive: true }]);
+});
+
+for (const accounts of [{}, null]) {
+  test('CrossEx watch on replacement credentials trusts only explicitly owned rows after HTTP 200 ' + JSON.stringify(accounts), async () => {
+    const matched = { ...open, client_order_id: intent.text, state: 'PARTIALLY_FILLED', executed_qty: '0.03', executed_avg_price: '6.44' };
+    for (const user_id of [undefined, '20', '19']) {
+      const { watch, seen } = tracker();
+      // No pre-bound UID: use the pending intent's watch while checking a candidate API key.
+      const { client } = fixture({ accounts, open_orders: [{ ...matched, user_id }] });
+      await assert.rejects(client.account(watch));
+      assert.deepEqual(seen, user_id === watch.uid
+        ? [{ orderId: order.order_id, at: Number(stamp), filled: '0.03', positive: true }] : []);
+    }
+  });
+}
+
 test('CrossEx observes quantity, order ID and update time independently of a rejected report', async () => {
   const { watch, seen } = tracker();
   const partial = { ...order, executed_qty: '0.02', last_executed_qty: '0.05', update_time: 'broken' };

@@ -5,7 +5,7 @@ import Decimal from '../vendor/decimal.mjs';
 import { gateAuthHeaders } from '../vendor/gate.mjs';
 import { validateCredentials } from './credentials.ts';
 import { parseTiers } from './market.ts';
-import type { Account, Credentials, CrossExClient, EvidenceWatch, Intent, Observation, Order, Trade, Venue } from './types.ts';
+import type { Account, Credentials, CrossExClient, EvidenceWatch, Intent, Observation, Order, ReadWatch, Trade, Venue } from './types.ts';
 
 const HOST = 'https://api.gateio.ws';
 const PREFIX = '/api/v4/crossex/';
@@ -105,9 +105,9 @@ const EXECUTION_FIELDS = ['executed_amount', 'executed_avg_price', 'last_execute
 
 function parseOrder(row: Row, venue: Venue): Order {
   const { state, side, reduce_only } = row;
-  const text = row.text ?? row.client_order_id;
+  const text = row.text === '' ? row.client_order_id ?? '' : row.text ?? row.client_order_id;
   check(typeof text === 'string' && /^[A-Za-z0-9_-]{0,128}$/.test(text));
-  check(row.client_order_id == null || text === row.client_order_id);
+  check(row.client_order_id == null || row.client_order_id === '' || text === row.client_order_id);
   check(typeof state === 'string' && (FINISHED.has(state) || PENDING.has(state)));
   check(side === 'BUY' || side === 'SELL');
   check(reduce_only === 'true' || reduce_only === 'false');
@@ -136,9 +136,9 @@ function parseOrder(row: Row, venue: Venue): Order {
 function parseTrade(row: Row, venue: Venue): Trade {
   const { side } = row;
   check(side === 'BUY' || side === 'SELL');
-  const text = row.text ?? row.client_order_id;
+  const text = row.text === '' ? row.client_order_id ?? '' : row.text ?? row.client_order_id;
   if (text != null) check(typeof text === 'string' && /^[A-Za-z0-9_-]{0,128}$/.test(text) &&
-    (row.client_order_id == null || row.client_order_id === text));
+    (row.client_order_id == null || row.client_order_id === '' || row.client_order_id === text));
   return {
     id: id(row.transaction_id), venue, side, qty: amount(row.qty, 'positive'),
     ...(text ? { text } : {}), ...(row.order_id == null ? {} : { orderId: id(row.order_id) }),
@@ -277,45 +277,72 @@ function observation(row: Row, trade: boolean): Observation {
   return out;
 }
 
-function conflicts(row: Row, watch: EvidenceWatch, trade: boolean): boolean {
-  const { intent, orderId } = watch;
-  if ((row.text != null && row.text !== intent.text) || (row.client_order_id != null && row.client_order_id !== intent.text) ||
+function identityConflict(row: Row, intent: Intent, orderId: string | null, trade: boolean) {
+  if ((row.text != null && row.text !== '' && row.text !== intent.text) ||
+      (row.client_order_id != null && row.client_order_id !== '' && row.client_order_id !== intent.text) ||
       (orderId && row.order_id != null && row.order_id !== orderId) ||
       (row.symbol != null && row.symbol !== symbol(intent.venue)) || (row.side != null && row.side !== intent.side) ||
       (row.exchange_type != null && row.exchange_type !== intent.venue) || (row.business_type != null && row.business_type !== 'FUTURE') ||
       (row.position_side != null && row.position_side !== 'NONE') ||
       (row.reduce_only != null && row.reduce_only !== String(intent.reduceOnly))) return true;
-  const qty = usable(() => amount(row.qty, 'positive'));
-  const price = usable(() => amount(row.price, 'positive'));
-  if (trade) {
-    // Individual fills can be smaller and better priced than the limit.
-    return Boolean((qty && cmp(qty, intent.qty) > 0) ||
-      (price && (intent.side === 'BUY' ? cmp(price, intent.price) > 0 : cmp(price, intent.price) < 0)));
-  }
-  return (row.qty != null && (!qty || cmp(qty, intent.qty) !== 0)) ||
-    (row.price != null && (!price || cmp(price, intent.price) !== 0)) ||
+  if (trade) return false;
+  return (row.qty != null && !usable(() => cmp(amount(row.qty, 'positive'), intent.qty) === 0)) ||
+    (row.price != null && !usable(() => cmp(amount(row.price, 'positive'), intent.price) === 0)) ||
     (row.type != null && row.type !== 'LIMIT') || (row.time_in_force != null && row.time_in_force !== 'FOK');
 }
 
-function observe(watch: EvidenceWatch | undefined, data: unknown, kind: 'exact' | 'detail' | 'orders' | 'trades') {
-  if (!watch) return;
+export type EvidenceRow = { row: Row; trade: boolean };
+export function evidenceRows(data: unknown, trade: boolean): EvidenceRow[] {
+  return (Array.isArray(data) ? data : [data]).filter(isRecord).map(row => ({ row, trade }));
+}
+
+// The identity of an order and the plausibility of its executions are different checks.
+// Both parsed reads and partially malformed exchange pages go through these two passes.
+export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], kind?: 'detail' | 'exact', fallbackId: string | null = null) {
+  const { uid, orderId, intent } = watch;
   const seen: Observation[] = [];
   let other = false, conflict = false;
-  for (const row of Array.isArray(data) ? data : [data]) {
-    if (!isRecord(row)) continue;
-    const matches = row.text === watch.intent.text || row.client_order_id === watch.intent.text ||
-      (watch.orderId !== null && row.order_id === watch.orderId);
-    if (row.user_id != null && row.user_id !== watch.uid) { other = true; continue; }
-    if (!matches) {
-      if ((kind === 'exact' || kind === 'detail') && (row.text || row.client_order_id || row.order_id)) other = true;
+  const byText = (row: Row) => row.text === intent.text || row.client_order_id === intent.text;
+  const sameUid = (row: Row) => row.user_id == null || row.user_id === uid;
+  const candidates = new Set<string>();
+  if (!orderId) for (const { row, trade } of lines) {
+    if (!sameUid(row) || !byText(row) || identityConflict(row, intent, null, trade)) continue;
+    const candidate = usable(() => id(row.order_id));
+    if (candidate) candidates.add(candidate);
+  }
+  const known = orderId ?? (candidates.size === 1 ? [...candidates][0] : candidates.size ? null : fallbackId);
+  for (const { row, trade } of lines) {
+    if (!sameUid(row)) { other = true; continue; }
+    if (!byText(row) && (!known || row.order_id !== known)) {
+      if (kind && (row.text || row.client_order_id || row.order_id)) other = true;
       continue;
     }
-    if ((kind === 'detail' && row.user_id == null) || conflicts(row, watch, kind === 'trades')) {
-      // One identifier matches, another conflicts. Only veto archival; never bind the other ID or quantity.
+    if ((kind === 'detail' && row.user_id == null) || identityConflict(row, intent, known, trade)) {
       seen.push({});
       conflict = true;
-    } else seen.push(observation(row, kind === 'trades'));
+      continue;
+    }
+    const fact = observation(row, trade);
+    const prices = trade ? [row.price] : [row.executed_avg_price, row.last_executed_price];
+    if ((fact.filled && cmp(fact.filled, intent.qty) > 0) || prices.some(value => {
+      if (value == null) return false;
+      const price = usable(() => amount(value, 'positive'));
+      return price && (intent.side === 'BUY' ? cmp(price, intent.price) > 0 : cmp(price, intent.price) < 0);
+    })) {
+      delete fact.filled;
+      fact.conflict = fact.positive = true;
+      conflict = true;
+    }
+    seen.push(fact);
   }
+  return { seen, conflict, other };
+}
+
+function observe(watch: ReadWatch | undefined, data: unknown, kind: 'exact' | 'detail' | 'orders' | 'trades') {
+  if (!watch) return;
+  if ('capture' in watch) return watch.capture(data, kind === 'trades');
+  const { seen, conflict, other } = classify(watch, evidenceRows(data, kind === 'trades'),
+    kind === 'exact' || kind === 'detail' ? kind : undefined);
   if (seen.length) watch.record(seen);
   if (conflict || other) throw new OrderEvidence(!seen.length);
 }
@@ -358,13 +385,13 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
   expectedUid?: string): CrossExClient {
   const { key, secret } = validateCredentials(credentials);
   let uid = expectedUid;
-  function bound(watch?: EvidenceWatch, intent?: Intent, orderId?: string | null) {
+  function bound(watch?: ReadWatch, intent?: Intent, orderId?: string | null) {
     if (!watch) return;
-    if ((uid && uid !== watch.uid) || (intent && (watch.intent.text !== intent.text ||
+    if ((uid && uid !== watch.uid) || (intent && (!('intent' in watch) || watch.intent.text !== intent.text ||
         watch.intent.venue !== intent.venue || watch.intent.side !== intent.side ||
         watch.intent.reduceOnly !== intent.reduceOnly || cmp(watch.intent.price, intent.price) !== 0 ||
         cmp(watch.intent.qty, intent.qty) !== 0)) ||
-        (orderId && watch.orderId && orderId !== watch.orderId)) throw new OrderEvidence(true);
+        (orderId && 'orderId' in watch && watch.orderId && orderId !== watch.orderId)) throw new OrderEvidence(true);
   }
   async function request(path: string, query = '', payload?: Row): Promise<HttpReply & { headers: Headers }> {
     const method = payload ? 'POST' : 'GET';
@@ -454,20 +481,25 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     }
     return data;
   }
-  async function list(path: 'open_orders' | 'history_orders' | 'history_trades', query: string, watch?: EvidenceWatch) {
-    const reply = await request(path, query);
-    observe(watch, reply.data, path === 'history_trades' ? 'trades' : 'orders');
-    return dataOf(reply);
+  async function list(path: 'open_orders' | 'history_orders' | 'history_trades', query: string, watch?: ReadWatch) {
+    try {
+      const reply = await request(path, query);
+      observe(watch, reply.data, path === 'history_trades' ? 'trades' : 'orders');
+      return dataOf(reply);
+    } finally {
+      if (path === 'open_orders' && watch && 'capture' in watch) watch.openOrdersDone();
+    }
   }
   // A replacement key has not yet proved its UID. Do not accept anonymous rows
   // under that key until the sibling account response independently binds it.
-  async function candidateAccount(watch: EvidenceWatch) {
+  async function candidateAccount(watch: ReadWatch) {
     const [balance, open] = await Promise.allSettled([get('accounts'), request('open_orders')]);
     if (open.status === 'fulfilled') {
       const data = open.value.data;
-      if (balance.status === 'fulfilled' && isRecord(balance.value) && balance.value.user_id === watch.uid) {
+      const owner = balance.status === 'fulfilled' && isRecord(balance.value) ? balance.value.user_id : undefined;
+      if (owner === watch.uid) {
         observe(watch, data, 'orders');
-      } else if (balance.status === 'rejected' && Array.isArray(data)) {
+      } else if (owner == null && Array.isArray(data)) {
         observe(watch, data.filter(row => isRecord(row) && row.user_id === watch.uid), 'orders');
       }
     }

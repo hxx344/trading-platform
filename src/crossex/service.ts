@@ -6,7 +6,7 @@ import { validTradeRequestId } from '../trade-request.ts';
 import { createClient, OrderRejected } from './client.ts';
 import { readCredentials, saveCredentials, validateCredentials } from './credentials.ts';
 import { absentAfter, executeBatch, markRestart, reconcile, transition, verifyHandoff, verifyMissing, verifyLeverage, type Runtime } from './execution.ts';
-import { rememberEvidence, watchEvidence } from './evidence.ts';
+import { privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
 import { D, isFlat, parsePlan, requireCurrent, requireOwned, requirePlan } from './guards.ts';
 import { conflict, digest, openLedger, venues, type Command, type Ledger } from './ledger.ts';
 import { createMarket, type MarketFeed } from './market.ts';
@@ -77,8 +77,9 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       guard();
     }, book.state.binding!.uid);
   }
+  const reads = privateReads(book);
   const runtime: Runtime = {
-    book, market, client, now,
+    book, market, client, now, reads,
     pause: pause ?? (ms => context ? context.pause(ms) : new Promise(resolve => setTimeout(resolve, ms))),
   };
 
@@ -91,14 +92,23 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     async function privateView(): Promise<State['account']> {
       try {
         if (!binding && !readCredentials(dir)) return null;
-        const api = client(), watch = watchEvidence(book);
-        const [balance, history] = await Promise.allSettled([api.account(watch), api.history(watch)]);
-        const account = balance.status === 'fulfilled' ? balance.value : null;
-        if (balance.status === 'rejected') accountError = reason(balance.reason);
-        if (history.status === 'fulfilled') ({ orders, trades } = history.value);
-        else historyError = reason(history.reason);
-        rememberEvidence(watch, [...orders, ...(account?.uid === binding?.uid ? account?.openOrders ?? [] : [])], trades);
-        return account;
+        const api = client(), read = reads.begin(), watch = read?.watch;
+        try {
+          const [balance, history] = await Promise.allSettled([
+            api.account(watch).then(value => {
+              if (value.uid === binding?.uid) rememberEvidence(watch, value.openOrders);
+              return value;
+            }).finally(watch?.openOrdersDone),
+            api.history(watch).then(value => {
+              rememberEvidence(watch, value.orders, value.trades);
+              return value;
+            }).finally(read?.historyDone),
+          ]);
+          if (balance.status === 'rejected') accountError = reason(balance.reason);
+          if (history.status === 'fulfilled') ({ orders, trades } = history.value);
+          else historyError = reason(history.reason);
+          return balance.status === 'fulfilled' ? balance.value : null;
+        } finally { read?.finish(); }
       } catch (error) {
         accountError = error instanceof ContractError ? error.message : reason(error);
         return null;
@@ -235,7 +245,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         if (action === 'archive-missing') {
           if (working) throw conflict('等待当前批次完成');
           const { change, message } = await verifyMissing(runtime, body.pendingText);
-          return accept({ message, jobId: job.id }, change);
+          return await reads.settle(job.pending!.text, () => accept({ message, jobId: job.id }, change));
         }
         if (action === 'handoff') {
           if (working) throw conflict('等待当前批次完成');

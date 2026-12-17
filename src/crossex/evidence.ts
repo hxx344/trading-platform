@@ -1,6 +1,7 @@
+import { classify, evidenceRows, type EvidenceRow } from './client.ts';
 import { D } from './guards.ts';
 import { conflict, type Book, type PendingEvidence } from './ledger.ts';
-import type { EvidenceWatch, Observation, Order, Trade } from './types.ts';
+import type { EvidenceWatch, Observation, Order, ReadBatch, ReadWatch, Trade } from './types.ts';
 
 // One intent owns this set. New information may only raise either bound or veto settlement.
 // Never add the cumulative order report to the per-trade total.
@@ -19,6 +20,7 @@ function merge(book: Book, rows: readonly Observation[]) {
   if (ambiguous) disputed = true;
   for (const row of rows) {
     if (old.pendingId && row.orderId && row.orderId !== old.pendingId) continue;
+    if (row.conflict) disputed = true;
     if (row.positive || (row.filled && new D(row.filled).gt(0))) positive = true;
     if (ambiguous) continue;
     if (row.at && Number.isSafeInteger(row.at)) latest = Math.max(latest, row.at);
@@ -76,27 +78,113 @@ export function watchEvidence(book: Book): EvidenceWatch | undefined {
   };
 }
 
-// Also accept normalized rows from adapters. This never authorizes a fill. Only a
-// validated lookup of the pending order can move its quantity into owned positions.
-export function rememberEvidence(watch: EvidenceWatch | undefined, orders: readonly Order[], trades: readonly Trade[] = []) {
+// Project adapters' parsed rows onto the same fields as raw Gate responses. Never
+// authorize a fill here: only an exact, validated terminal lookup can settle one.
+export function rememberEvidence(watch: ReadWatch | undefined, orders: readonly Order[], trades: readonly Trade[] = []) {
   if (!watch) return;
-  const { intent, orderId } = watch;
-  const seen: Observation[] = [];
-  for (const o of orders) {
-    if (o.text !== intent.text && o.id !== orderId) continue;
-    seen.push((o.text && o.text !== intent.text) || (orderId && o.id !== orderId) ||
-      o.venue !== intent.venue || o.side !== intent.side || o.reduceOnly !== intent.reduceOnly ||
-      !new D(o.qty).eq(intent.qty) || !new D(o.price).eq(intent.price)
-      ? {} : { orderId: o.id, filled: o.filled, at: o.at });
+  const rows = orders.map(o => ({
+    text: o.text, order_id: o.id, side: o.side, exchange_type: o.venue, reduce_only: String(o.reduceOnly),
+    qty: o.qty, price: o.price, executed_qty: o.filled, executed_avg_price: o.average, update_time: String(o.at),
+  }));
+  const fills = trades.map(t => ({
+    text: t.text, order_id: t.orderId, side: t.side, exchange_type: t.venue,
+    transaction_id: t.id, qty: t.qty, price: t.price, create_time: String(t.at),
+  }));
+  if ('capture' in watch) {
+    watch.capture(rows, false);
+    watch.capture(fills, true);
+  } else {
+    const { seen } = classify(watch, [...evidenceRows(rows, false), ...evidenceRows(fills, true)]);
+    if (seen.length) watch.record(seen);
   }
-  for (const t of trades) {
-    if (t.text !== intent.text && t.orderId !== orderId) continue;
-    seen.push((t.text && t.text !== intent.text) || (orderId && t.orderId && t.orderId !== orderId) ||
-      t.venue !== intent.venue || t.side !== intent.side || new D(t.qty).gt(intent.qty) ||
-      (t.side === 'BUY' ? new D(t.price).gt(intent.price) : new D(t.price).lt(intent.price))
-      ? {} : { ...(t.orderId && { orderId: t.orderId }), tradeId: t.id, filled: t.qty, at: t.at, tradePrice: t.price });
+}
+
+// One registration spans only the parallel private calls, never public prices or
+// a recursive state refresh. Rows without a text are kept only for this read.
+export function privateReads(book: Book) {
+  const active = new Map<Promise<void>, string>();
+  let closing = false;
+
+  function begin() {
+    if (closing) throw conflict('委托结清核对中，请稍后刷新账户');
+    const { binding, job } = book.state;
+    if (!binding || !job) return;
+    const uid = binding.uid, jobId = job.id;
+    const initialId = book.evidence.pendingId;
+    let text = job.pending?.text;
+    const lines: EvidenceRow[] = [];
+    let done!: () => void;
+    const wait = new Promise<void>(resolve => { done = resolve; });
+    active.set(wait, jobId);
+    function current() {
+      const live = book.state;
+      if (live.binding?.uid !== uid || live.job?.id !== jobId || !live.job.pending) return;
+      text ??= live.job.pending.text;
+      return live.job.pending.text === text ? watchEvidence(book) : undefined;
+    }
+    let openDone = false, historyDone = false;
+    const watch: ReadBatch = {
+      uid,
+      record(rows) { current()?.record(rows); },
+      openOrdersDone() { openDone = true; if (historyDone) finish(); },
+      capture(data, trade) {
+        if (!active.has(wait)) return;
+        const target = current();
+        if (!target) return;
+        const rows = evidenceRows(data, trade);
+        lines.push(...rows);
+        // Persist the veto immediately even when a sibling request is still pending.
+        // Bind an exchange ID only after examining all candidates together.
+        const { seen } = classify({ ...target, orderId: initialId }, rows);
+        if (seen.length) target.record(initialId ? seen : [{
+          positive: seen.some(row => row.positive), conflict: seen.some(row => row.conflict),
+        }]);
+      },
+    };
+    function finish() {
+      if (!active.has(wait)) return;
+      try {
+        const target = current();
+        if (!target || !lines.length) return;
+        const { seen } = classify({ ...target, orderId: initialId }, lines, undefined, target.orderId);
+        if (!initialId && target.orderId && seen.some(row => row.orderId && row.orderId !== target.orderId)) {
+          target.record([{ conflict: true, positive: seen.some(row => row.positive) }]);
+        } else if (seen.length) target.record(seen);
+      } finally {
+        lines.length = 0;
+        active.delete(wait);
+        done();
+      }
+    }
+    return {
+      watch, finish,
+      historyDone() { historyDone = true; if (openDone) finish(); },
+    };
   }
-  if (seen.length) watch.record(seen);
+
+  async function settle<T>(text: string, commit: () => T): Promise<T> {
+    const { job } = book.state;
+    if (closing || job?.pending?.text !== text) throw conflict('未决原号已变化，请重新核对');
+    closing = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const pending = [...active].filter(([, id]) => id === job.id).map(([read]) => read);
+      if (pending.length) await Promise.race([
+        Promise.all(pending),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(conflict('私有读取尚未结束，保留未决委托')), 6000);
+        }),
+      ]);
+      if (book.blocked || book.state.job?.id !== job.id || book.state.job.pending?.text !== text) {
+        throw conflict('未决委托或账本已变化，请重新核对');
+      }
+      return commit();
+    } finally {
+      clearTimeout(timer);
+      closing = false;
+    }
+  }
+  return { begin, settle };
 }
 
 export function validateReport(book: Book, order: Order) {

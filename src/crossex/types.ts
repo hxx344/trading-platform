@@ -36,7 +36,7 @@ export interface Account {
   openBlocked: string | null;
 }
 export interface Observation {
-  orderId?: string; at?: number; filled?: string; positive?: boolean; tradeId?: string; tradePrice?: string;
+  orderId?: string; at?: number; filled?: string; positive?: boolean; tradeId?: string; tradePrice?: string; conflict?: boolean;
 }
 export interface EvidenceWatch {
   uid: string;
@@ -44,9 +44,16 @@ export interface EvidenceWatch {
   orderId: string | null;
   record(observations: readonly Observation[]): void;
 }
+export interface ReadBatch {
+  uid: string;
+  record: EvidenceWatch['record'];
+  capture(data: unknown, trade: boolean): void;
+  openOrdersDone(): void;
+}
+export type ReadWatch = EvidenceWatch | ReadBatch;
 export interface CrossExClient {
-  account(watch?: EvidenceWatch): Promise<Account>;
-  history(watch?: EvidenceWatch): Promise<{orders: Order[]; trades: Trade[]}>;
+  account(watch?: ReadWatch): Promise<Account>;
+  history(watch?: ReadWatch): Promise<{orders: Order[]; trades: Trade[]}>;
   place(intent: Intent, watch?: EvidenceWatch): Promise<string>;
   lookup(intent: Intent, orderId?: string | null, watch?: EvidenceWatch): Promise<Order | null>;
   proveMissing(intent: Intent, sentAt: number, watch?: EvidenceWatch): Promise<void>;

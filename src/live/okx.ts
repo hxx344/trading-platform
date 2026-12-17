@@ -112,7 +112,8 @@ function classify(reply: HttpReply): Failure | null {
   return { kind: KNOWN_REJECTIONS.has(effective) ? 'rejected' : 'unknown', message, code: effective };
 }
 function isPriceRefusal(data: unknown, clOrdId: unknown): boolean {
-  if (!isRecord(data) || !Object.keys(data).every(key => ['code', 'msg', 'inTime', 'outTime', 'data'].includes(key))) return false;
+  if (!isRecord(data) || !Object.entries(data).every(([key, value]) =>
+    key === 'data' || (['code', 'msg', 'inTime', 'outTime'].includes(key) && typeof value === 'string'))) return false;
   const rows = data.data;
   if (data.code === '51006') return rows == null || (Array.isArray(rows) && rows.length === 0);
   // 单笔全拒为 code=1。部分成功、非本单或同时返回受理编号的结果均需查原单。

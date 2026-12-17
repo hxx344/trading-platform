@@ -263,6 +263,8 @@ test('OKX 连接器：50011 限频与清单内拒绝码按已拒绝且不重发�
     [() => json({ code: '1', data: [{ sCode: '51006', accFillSz: '1' }] }), 'uncertain'],
     [() => json({ code: '2', data: [{ sCode: '51006' }] }), 'uncertain'],
     [() => json({ code: '51006', data: [{ sCode: '0', ordId: '123' }] }), 'uncertain'],
+    [() => json({ code: '51006', msg: { ordId: '123', accFillSz: '1' }, data: [] }), 'uncertain'],
+    [() => json({ code: '1', inTime: [{ ordId: '123' }], data: [{ sCode: '51006' }] }), 'uncertain'],
     [() => failWrite('51006', 'price limit', 502), 'uncertain'],
     [() => failWrite('50011', 'Too Many Requests', 429), 'rejected'], [() => fail('50011', 'Too Many Requests', 429), 'rejected'], [() => failWrite('51008', 'Insufficient balance'), 'rejected'],
     [() => failWrite('51016', 'Duplicated clOrdId'), 'uncertain'], [() => fail('50001', 'Service temporarily unavailable', 503), 'uncertain'], [() => failWrite('51008', 'x', 502), 'uncertain'],

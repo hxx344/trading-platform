@@ -106,8 +106,10 @@ test('Variational 仅明确滑点拒单带价格标记，其他拒单和网关�
       error.kind === kind && error.reasonCode === reason);
     assert.equal(h.orders.length, 1);
   }
-  const conflict = await fixture(t, { refusal: Response.json({ message: 'Max slippage exceeded', rfq_id: 'abc', filled_qty: '1' }, { status: 422 }) });
-  await assert.rejects(conflict.place(), { kind: 'uncertain' });
+  for (const fields of [{ rfq_id: 'abc', filled_qty: '1' }, { status_code: 200 }]) {
+    const conflict = await fixture(t, { refusal: Response.json({ message: 'Max slippage exceeded', ...fields }, { status: 422 }) });
+    await assert.rejects(conflict.place(), { kind: 'uncertain' });
+  }
 });
 
 test('Variational 临发询价 502 确认未发，鉴权错误不可按断流继续', async t => {

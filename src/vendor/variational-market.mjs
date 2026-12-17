@@ -269,7 +269,7 @@ export async function requestVariationalWrite(path, token, { fetcher, body, sign
         // An error string mixed with a receipt or fill is not proof the write failed.
         if (slippageRejected && !Object.entries(errBody).every(([key, value]) =>
           (['message', 'error', 'detail'].includes(key) && isVariationalSlippageRejection(value)) ||
-          (['code', 'status_code'].includes(key) && (typeof value === 'string' || typeof value === 'number')))) {
+          (['code', 'status_code'].includes(key) && (value === response.status || value === String(response.status))))) {
           throw Error('Variational 拒单回报包含未核实字段');
         }
         if (typeof msg === 'string') detail = msg.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 120);

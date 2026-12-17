@@ -106,6 +106,7 @@ function classify(reply: HttpReply): Failure | null {
 }
 function isPriceRefusal(data: unknown, orderLinkId: unknown): boolean {
   if (!isRecord(data) || !Object.keys(data).every(key => ['retCode', 'retMsg', 'time', 'retExtInfo', 'result'].includes(key))) return false;
+  if ((data.retMsg !== undefined && typeof data.retMsg !== 'string') || (data.time !== undefined && !Number.isSafeInteger(data.time))) return false;
   if (data.retExtInfo != null && (!isRecord(data.retExtInfo) || Object.keys(data.retExtInfo).length)) return false;
   // 拒单通常返回空 result。允许回显本次客户订单号，不能同时包含受理或成交证据。
   return data.result == null || (isRecord(data.result) && Object.entries(data.result).every(([key, value]) =>

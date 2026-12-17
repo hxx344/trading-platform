@@ -828,6 +828,9 @@ test('Gate 下单应答分类：400/422 明确拒单标签为 rejected；429/5xx
   clock += 1_000;
   await connector.preflight!(binding(), { signal: signal() });
   assert.equal(connector.available?.(), true);
+  postAction = async () => jsonReply(401, { label: 'IOC_NOT_FILL', id: '123', left: 12 });
+  await assert.rejects(connector.place(binding(), orderReq(), { signal: signal(), beforeSend: () => undefined, ackOnly: true }), kind('uncertain'));
+  assert.equal(connector.available?.(), false);
 });
 
 test('Gate 查单与多页成交核对：404 ORDER_NOT_FOUND 返回 null，满页多读一页确认结束，L093 张数不一致报 read-failed', async () => {

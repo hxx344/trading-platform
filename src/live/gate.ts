@@ -175,8 +175,8 @@ const failureText = (reply: ParsedReply): string =>
 function writeFailure(reply: ParsedReply, outcome: Outcome, order?: { contract: string; text: string }): VenueError {
   const what = order ? '委托' : '撤单';
   const definite = outcome === 'denied' || outcome === 'timestamp' || outcome === 'rejected';
-  const priceMoved = order && outcome === 'rejected' && reply.label !== null && PRICE_REJECTIONS.has(reply.label);
-  if (priceMoved && (!isRecord(reply.data) || !Object.entries(reply.data).every(([key, value]) =>
+  const priceMoved = order && reply.label !== null && PRICE_REJECTIONS.has(reply.label);
+  if (priceMoved && (outcome !== 'rejected' || !isRecord(reply.data) || !Object.entries(reply.data).every(([key, value]) =>
     key === 'label' || ((key === 'message' || key === 'detail') && typeof value === 'string')
     || (key === 'text' && value === order.text) || (key === 'contract' && value === order.contract)))) {
     return new VenueError('uncertain', 'Gate 价格拒单回报与委托信息冲突');

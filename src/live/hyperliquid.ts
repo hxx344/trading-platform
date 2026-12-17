@@ -156,13 +156,24 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
   /** 动作应答里的状态列表；明确拒绝抛 rejected，读不懂抛 uncertain。 */
   function statusesOf(reply: HttpReply, type: 'order' | 'cancel', what: string): unknown[] {
     const body = isRecord(reply.data) ? reply.data : null;
-    if (reply.status === 200 && body?.status === 'err' && typeof body.response === 'string' && body.response.trim()) {
+    const explicitError = body?.status === 'err' && typeof body.response === 'string' && !!body.response.trim() && Object.keys(body).length === 2;
+    if (reply.status === 200 && explicitError) {
       throw new VenueError('rejected', `${profile.label} 拒绝${what}：${scrub(body.response)}`);
     }
     const response = body?.status === 'ok' && isRecord(body.response) ? body.response : null, data = response && isRecord(response.data) ? response.data : null;
-    if (reply.status === 200 && response?.type === type && data && Array.isArray(data.statuses) && data.statuses.length === 1) return data.statuses;
+    if (reply.status === 200 && body && response?.type === type && data && Array.isArray(data.statuses) && data.statuses.length === 1) {
+      const status = data.statuses[0];
+      // A single refusal cannot prove zero fills if another result accompanies it at any level.
+      if (isRecord(status) && 'error' in status && (Object.keys(body).length !== 2 || Object.keys(response).length !== 2 ||
+        Object.keys(data).length !== 1 || Object.keys(status).length !== 1)) {
+        throw new VenueError('uncertain', `${profile.label} ${what}拒绝与其他回报冲突`);
+      }
+      return data.statuses;
+    }
     // 400、422（格式）、429（限流）是交易所明确没有受理；其余读不懂的应答（含中间层的 408、499、5xx）结果未知。
-    if (reply.status === 400 || reply.status === 422 || reply.status === 429) throw new VenueError('rejected', `${profile.label} 没有受理${what}（HTTP ${reply.status}）`);
+    const refusal = reply.data === undefined || typeof reply.data === 'string' || explicitError ||
+      (body && typeof body.error === 'string' && Object.keys(body).length === 1);
+    if (refusal && (reply.status === 400 || reply.status === 422 || reply.status === 429)) throw new VenueError('rejected', `${profile.label} 没有受理${what}（HTTP ${reply.status}）`);
     throw new VenueError('uncertain', `${profile.label} ${what}应答读不懂（HTTP ${reply.status}）`);
   }
 

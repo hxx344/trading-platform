@@ -125,6 +125,8 @@ test('Bybit 连接器：只有明确拒绝码才算已拒绝；5xx、未知码�
     [json({ retCode: 110003, result: { orderLinkId: 'other' } }), 'uncertain'],
     [json({ retCode: 110003, result: { orderId: '123' } }), 'uncertain'],
     [json({ retCode: 110003, result: { cumExecQty: '1' } }), 'uncertain'],
+    [json({ retCode: 110003, retMsg: { orderId: '123', cumExecQty: '1' }, result: {} }), 'uncertain'],
+    [json({ retCode: 110003, time: [{ orderId: '123' }] }), 'uncertain'],
     [fail(110007, 'ab not enough for new order'), 'rejected'],
     [fail(10001, 'params error'), 'rejected'],
     [fail(110072, 'OrderLinkedID is duplicate'), 'uncertain'],

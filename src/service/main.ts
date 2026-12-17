@@ -1233,6 +1233,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
     ...(fundingArb ? { fundingArbState: () => fundingArb.views.state({ pageSize: 20 }, { touch: false }) } : {}),
     ...(tokenRegime ? { tokenRegimeState: () => tokenRegime.views.state({ touch: false }) } : {}),
     alerts: { unacked: limit => alertPolicy.listUnacked({ limit }), policyView: () => alertPolicy.view() },
+    readL205: () => l205.httpViews.snapshot(),
   });
   const dailyReport = createDailyReportService({
     store: dailyReportStore,

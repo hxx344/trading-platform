@@ -325,7 +325,7 @@ describe('overview cockpit and global kill-switch', { concurrency: 1 }, () => {
 
         const statusViews = homeViews('nonempty', now);
         return {
-          views: { status: statusViews.status, dependencyHistory: statusViews.dependencyHistory },
+          views: { status: statusViews.status, dependencyHistory: statusViews.dependencyHistory, metricsHistory: statusViews.metricsHistory },
           shell: () => ({ modules: { asset: true, oil: true, cexWick: true, nativeSpread: true, apyx: true, varlighter: true }, monitor: { perpetual: { enabled: true, revision: 1 } } }),
           moduleHttp: registerModuleHttp([cockpitHttp({
             overview: async () => buildCockpitOverview(now, ks.snapshot(10), { embeddedL205: true }),
@@ -441,7 +441,7 @@ describe('overview cockpit and global kill-switch', { concurrency: 1 }, () => {
     const site = await serve(t, () => {
       const statusViews = homeViews('nonempty', now);
       return {
-        views: { status: statusViews.status, dependencyHistory: statusViews.dependencyHistory },
+        views: { status: statusViews.status, dependencyHistory: statusViews.dependencyHistory, metricsHistory: statusViews.metricsHistory },
         moduleHttp: registerModuleHttp([cockpitHttp({
           overview: async () => buildCockpitOverview(now, {
             available: true, inProgress: false, lastEvent: null, recentEvents: [], storeError: null,

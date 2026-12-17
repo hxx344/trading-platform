@@ -130,15 +130,16 @@ export function createLogAggregator({
   let inFlightSync: Promise<void> | null = null;
   let lastGlobalSyncAt = -Infinity;
 
-  async function pullOne(source: Exclude<LogSource, 'executor'>, reader: RemoteLogReader, signal?: AbortSignal): Promise<void> {
+  async function pullOne(source: Exclude<LogSource, 'executor'>, reader: RemoteLogReader): Promise<void> {
     const cursor = cursors.get(source)!;
     const at = now();
     if (!cursor.supported && cursor.unsupportedAt !== null && at - cursor.unsupportedAt < REMOTE_LOG_UNSUPPORTED_RETRY_MS) {
       return;
     }
-    const callSignal = anySignal(signal ? [signal] : [], timeoutMs);
+    const callSignal = anySignal([], timeoutMs);
+    const requestedSince = cursor.lastSeq;
     try {
-      const result = await reader({ since: cursor.lastSeq, limit: REMOTE_LOG_FETCH_LIMIT, signal: callSignal });
+      let result = await reader({ since: requestedSince, limit: REMOTE_LOG_FETCH_LIMIT, signal: callSignal });
       if (!result.supported) {
         cursor.supported = false;
         cursor.unsupportedAt = now();
@@ -153,12 +154,32 @@ export function createLogAggregator({
         cursor.lastError = cleanError(result.error);
         return;
       }
-      cursor.lastError = null;
       const remoteInstance = typeof result.instance === 'string' && result.instance ? result.instance : null;
       if (remoteInstance && cursor.instance && remoteInstance !== cursor.instance) {
+        cursor.instance = remoteInstance;
         cursor.lastSeq = 0;
+        if (requestedSince > 0) {
+          // Sibling restarted with a fresh seq counter: immediately replay from seq 0 on the same bounded signal
+          // so startup lines 1..oldLastSeq are never skipped even when the restarted sibling already passed oldLastSeq.
+          const replay = await reader({ since: 0, limit: REMOTE_LOG_FETCH_LIMIT, signal: callSignal });
+          cursor.lastSyncAt = now();
+          if (!replay.supported) {
+            cursor.supported = false;
+            cursor.unsupportedAt = now();
+            cursor.lastError = null;
+            return;
+          }
+          if (replay.error) {
+            cursor.lastError = cleanError(replay.error);
+            return;
+          }
+          if (typeof replay.instance === 'string' && replay.instance) cursor.instance = replay.instance;
+          result = replay;
+        }
+      } else if (remoteInstance) {
+        cursor.instance = remoteInstance;
       }
-      if (remoteInstance) cursor.instance = remoteInstance;
+      cursor.lastError = null;
 
       const sorted = [...result.items].sort((a, b) => a.seq - b.seq);
       for (const item of sorted) {
@@ -176,27 +197,46 @@ export function createLogAggregator({
         if (item.seq > cursor.lastSeq) cursor.lastSeq = item.seq;
       }
     } catch (error) {
-      if (signal?.aborted) return;
       cursor.lastSyncAt = now();
       cursor.lastError = cleanError(error);
     }
   }
 
+  async function awaitWithSignal(work: Promise<void>, signal?: AbortSignal): Promise<void> {
+    if (!signal) {
+      await work;
+      return;
+    }
+    if (signal.aborted) return;
+    let onAbort!: () => void;
+    const aborted = new Promise<void>(resolve => {
+      onAbort = () => resolve();
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      await Promise.race([work, aborted]);
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
+
   async function syncRemote({ force = false, signal }: { force?: boolean; signal?: AbortSignal } = {}): Promise<void> {
+    if (signal?.aborted) return;
     const configured = (Object.entries(remotes) as [Exclude<LogSource, 'executor'>, RemoteLogReader | undefined][])
       .filter((entry): entry is [Exclude<LogSource, 'executor'>, RemoteLogReader] => typeof entry[1] === 'function');
     if (!configured.length) return;
     const at = now();
     if (!force && at - lastGlobalSyncAt < syncCooldownMs) return;
     if (inFlightSync) {
-      await inFlightSync;
+      await awaitWithSignal(inFlightSync, signal);
       return;
     }
-    const work = Promise.allSettled(configured.map(([source, reader]) => pullOne(source, reader, signal)))
+    // Shared IPC sync runs under its own bounded timeout so one caller aborting cannot cancel sibling pulls or poison cooldown.
+    const work = Promise.allSettled(configured.map(([source, reader]) => pullOne(source, reader)))
       .then(() => { lastGlobalSyncAt = now(); })
       .finally(() => { if (inFlightSync === work) inFlightSync = null; });
     inFlightSync = work;
-    await work;
+    await awaitWithSignal(work, signal);
   }
 
   function sourceStatuses(): LogSourceStatus[] {

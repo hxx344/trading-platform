@@ -345,12 +345,26 @@ function tailMedian(values: readonly number[]): number | null {
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
-/** Computes deterministic, actionable trend alerts from chronological metric points. */
-export function computeMetricsAlerts(points: readonly MetricsPoint[]): MetricsTrendAlert[] {
+const RECENT_METRICS_WINDOW_MS = 5 * 60_000;
+const RECENT_WS_WINDOW_MS = 10 * 60_000;
+
+/**
+ * Computes deterministic, actionable trend alerts from chronological raw 1-minute metric points.
+ * Recent watermarks/spikes (RSS, event loop p99, 429/403, WS reconnects) always evaluate a fixed
+ * recent window (5 min / 10 min) so long ranges (24h / 7d) never inflate thresholds on downsampled buckets;
+ * only SQLite net growth compares the queried window's first and last points.
+ */
+export function computeMetricsAlerts(
+  points: readonly MetricsPoint[],
+  options: { recentAnchorTs?: number } = {},
+): MetricsTrendAlert[] {
   if (!points.length) return [];
   const alerts: MetricsTrendAlert[] = [];
-  const tailCount = Math.min(5, points.length);
-  const tail = points.slice(points.length - tailCount);
+  const anchorTs = options.recentAnchorTs ?? points[points.length - 1]!.ts;
+  const recent5m = points.filter(p => p.ts >= anchorTs - RECENT_METRICS_WINDOW_MS && p.ts <= anchorTs);
+  const tail = recent5m.length > 5 ? recent5m.slice(recent5m.length - 5) : recent5m;
+  const recent10m = points.filter(p => p.ts >= anchorTs - RECENT_WS_WINDOW_MS && p.ts <= anchorTs);
+  const wsTail = recent10m.length > 10 ? recent10m.slice(recent10m.length - 10) : recent10m;
 
   const checkRss = (key: 'executor' | 'market' | 'dex', label: string, pick: (p: MetricsPoint) => number | null) => {
     const vals = tail.map(pick).filter((v): v is number => v !== null);
@@ -364,7 +378,7 @@ export function computeMetricsAlerts(points: readonly MetricsPoint[]): MetricsTr
         metric: 'rss',
         severity: 'critical',
         title: `${label} 内存 RSS 持续高水位`,
-        detail: `近期中位 ${(med / MiB).toFixed(1)} MiB，已超过 ${(RSS_CRIT[key] / MiB).toFixed(0)} MiB 危险阈值`,
+        detail: `近 5 分钟中位 ${(med / MiB).toFixed(1)} MiB，已超过 ${(RSS_CRIT[key] / MiB).toFixed(0)} MiB 危险阈值`,
         value: Math.round(med),
         threshold: RSS_CRIT[key],
       });
@@ -374,7 +388,7 @@ export function computeMetricsAlerts(points: readonly MetricsPoint[]): MetricsTr
         metric: 'rss',
         severity: 'warn',
         title: `${label} 内存 RSS 偏高`,
-        detail: `近期中位 ${(med / MiB).toFixed(1)} MiB，持续高于 ${(RSS_WARN[key] / MiB).toFixed(0)} MiB 警戒线`,
+        detail: `近 5 分钟中位 ${(med / MiB).toFixed(1)} MiB，持续高于 ${(RSS_WARN[key] / MiB).toFixed(0)} MiB 警戒线`,
         value: Math.round(med),
         threshold: RSS_WARN[key],
       });
@@ -398,7 +412,7 @@ export function computeMetricsAlerts(points: readonly MetricsPoint[]): MetricsTr
         metric: 'loop_delay',
         severity: 'critical',
         title: `${label} 事件循环 p99 持续卡顿`,
-        detail: `近期中位 ${med.toFixed(1)} ms，高于 ${LOOP_CRIT_MS} ms 严重阈值`,
+        detail: `近 5 分钟中位 ${med.toFixed(1)} ms，高于 ${LOOP_CRIT_MS} ms 严重阈值`,
         value: Math.round(med * 10) / 10,
         threshold: LOOP_CRIT_MS,
       });
@@ -408,7 +422,7 @@ export function computeMetricsAlerts(points: readonly MetricsPoint[]): MetricsTr
         metric: 'loop_delay',
         severity: 'warn',
         title: `${label} 事件循环 p99 偏高`,
-        detail: `近期中位 ${med.toFixed(1)} ms，高于 ${LOOP_WARN_MS} ms 警戒线`,
+        detail: `近 5 分钟中位 ${med.toFixed(1)} ms，高于 ${LOOP_WARN_MS} ms 警戒线`,
         value: Math.round(med * 10) / 10,
         threshold: LOOP_WARN_MS,
       });
@@ -453,7 +467,7 @@ export function computeMetricsAlerts(points: readonly MetricsPoint[]): MetricsTr
       metric: 'rate_limit',
       severity: 'critical',
       title: '交易所 REST 429/403 限流突增',
-      detail: `近期出现 ${recent429} 次 429 与 ${recent403} 次 403，存在被冷却或 WAF 拦截风险`,
+      detail: `近 5 分钟出现 ${recent429} 次 429 与 ${recent403} 次 403，存在被冷却或 WAF 拦截风险`,
       value: recentRl,
       threshold: RATE_LIMIT_RECENT_CRIT,
     });
@@ -463,13 +477,12 @@ export function computeMetricsAlerts(points: readonly MetricsPoint[]): MetricsTr
       metric: 'rate_limit',
       severity: 'warn',
       title: '交易所 REST 429/403 限流抬头',
-      detail: `近期出现 ${recent429} 次 429 与 ${recent403} 次 403，请留意请求频次`,
+      detail: `近 5 分钟出现 ${recent429} 次 429 与 ${recent403} 次 403，请留意请求频次`,
       value: recentRl,
       threshold: RATE_LIMIT_RECENT_WARN,
     });
   }
 
-  const wsTail = points.slice(Math.max(0, points.length - 10));
   const recentWs = wsTail.reduce((s, p) => s + p.wsReconnects, 0);
   if (recentWs >= WS_RECONNECT_RECENT_CRIT) {
     alerts.push({
@@ -477,7 +490,7 @@ export function computeMetricsAlerts(points: readonly MetricsPoint[]): MetricsTr
       metric: 'ws_reconnect',
       severity: 'critical',
       title: '永续行情 WS 频繁断线重连',
-      detail: `近期累计重连 ${recentWs} 次，行情推送稳定性下降`,
+      detail: `近 10 分钟累计重连 ${recentWs} 次，行情推送稳定性下降`,
       value: recentWs,
       threshold: WS_RECONNECT_RECENT_CRIT,
     });
@@ -487,13 +500,33 @@ export function computeMetricsAlerts(points: readonly MetricsPoint[]): MetricsTr
       metric: 'ws_reconnect',
       severity: 'warn',
       title: '永续行情 WS 重连次数偏多',
-      detail: `近期累计重连 ${recentWs} 次，请关注上游网络状态`,
+      detail: `近 10 分钟累计重连 ${recentWs} 次，请关注上游网络状态`,
       value: recentWs,
       threshold: WS_RECONNECT_RECENT_WARN,
     });
   }
 
   return alerts;
+}
+
+function buildAlertPoints(stored: readonly StoredRow[], to: number): MetricsPoint[] {
+  if (!stored.length) return [];
+  const cutoff = to - RECENT_WS_WINDOW_MS;
+  const recentRows: StoredRow[] = [];
+  for (let i = stored.length - 1; i >= 0; i--) {
+    const row = stored[i]!;
+    if (row.ts < cutoff) break;
+    recentRows.push(row);
+    if (recentRows.length >= 12) break;
+  }
+  recentRows.reverse();
+  const firstRow = stored[0]!;
+  const lastRow = stored[stored.length - 1]!;
+  const picked: StoredRow[] = [];
+  if (!recentRows.length || recentRows[0] !== firstRow) picked.push(firstRow);
+  picked.push(...recentRows);
+  if (picked[picked.length - 1] !== lastRow) picked.push(lastRow);
+  return picked.map(toPoint);
 }
 
 function toStoredRow(raw: Record<string, unknown>): StoredRow {
@@ -558,7 +591,8 @@ function downsamplePoints(rows: readonly StoredRow[], from: number, to: number):
   const bucketMs = Math.max(METRICS_SAMPLE_MS, Math.ceil(span / METRICS_MAX_POINTS));
   const buckets = new Map<number, MetricsPoint>();
   for (const row of rows) {
-    const slot = from + Math.floor(Math.max(0, row.ts - from) / bucketMs) * bucketMs;
+    const idx = Math.min(METRICS_MAX_POINTS - 1, Math.floor(Math.max(0, row.ts - from) / bucketMs));
+    const slot = from + idx * bucketMs;
     const prev = buckets.get(slot);
     if (!prev) {
       buckets.set(slot, toPoint(row));
@@ -922,7 +956,7 @@ export function openMetricsHistory({
           totalWsReconnects,
           sqliteGrowthBytes,
         },
-        alerts: computeMetricsAlerts(points),
+        alerts: computeMetricsAlerts(buildAlertPoints(stored, to), { recentAnchorTs: to }),
         writes: { failing: failingSince !== null, since: failingSince, lastError },
       };
     } catch (error) {

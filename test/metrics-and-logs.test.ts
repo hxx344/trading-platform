@@ -13,15 +13,20 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import {
+  LOG_EXPORT_MAX_BYTES,
   LOG_EXPORT_MAX_ROWS,
   createProcessLogRing,
   extractTraceId,
   formatLogsCsv,
+  formatLogsJson,
   sanitizeCsvCell,
+  type ProcessLogEntry,
 } from '../src/core/log-ring.ts';
+import { createControl } from '../src/control/main.ts';
 import { dexLogs } from '../src/dex/ipc.ts';
 import { createDexServer } from '../src/dex/server.ts';
 import type { HostStatus } from '../src/host-status.ts';
+import { CONTROL_HEADER } from '../src/http-public.ts';
 import { marketLogs } from '../src/market/ipc.ts';
 import { createMarketServer } from '../src/market/server.ts';
 import { READ_SCOPES, createReadTokens, readTokenAllows } from '../src/read-token.ts';
@@ -41,7 +46,17 @@ import {
 import { createObservabilityWiring } from '../src/service/obs-wiring.ts';
 import { createServiceLog } from '../src/service/service-log.ts';
 import { buildChartGeometry, metricsHistoryPath } from '../web/src/metrics-trend-model.ts';
-import { buildLogsUrl, buildTraceTimeline, formatOffsetMs } from '../web/src/logs-query-model.ts';
+import {
+  buildLogsUrl,
+  buildTraceTimeline,
+  formatOffsetMs,
+  matchesLogCriteria,
+  mergeCsvExportText,
+  mergeJsonExportText,
+  mergeLogRows,
+  mergeLogSources,
+  toControlLogLines,
+} from '../web/src/logs-query-model.ts';
 import { fileURLToPath } from 'node:url';
 import { readSourceGraph, runtimeGraph } from './architecture-graph.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
@@ -576,8 +591,15 @@ test('HTTP 接口与权限隔离：/api/metrics/history 与扩展 /api/logs 对�
     assert.equal((await sesGet('/api/metrics/history?range=30d')).status, 400);
     assert.equal((await sesGet('/api/metrics/history?range=1h&extra=1')).status, 400);
 
-    // /api/logs/control
-    assert.equal((await sesGet('/api/logs/control')).status, 200);
+    // /api/logs/control（单进程执行面直连模式返回 available: false 且带 CONTROL_HEADER 供拆分控制面交接）
+    const ctrlStandalone = await sesGet('/api/logs/control');
+    assert.equal(ctrlStandalone.status, 200);
+    assert.equal(ctrlStandalone.headers.get(CONTROL_HEADER), '1');
+    const ctrlBody = await ctrlStandalone.json() as { source: string; available: boolean; items: unknown[] };
+    assert.deepEqual(ctrlBody, { source: 'control', available: false, items: [] });
+    assert.equal((await sesGet('/api/logs/control?limit=301')).status, 400);
+    assert.equal((await sesGet('/api/logs/control?since=bad')).status, 400);
+    assert.equal((await sesGet('/api/logs/control?extra=1')).status, 400);
 
     // /api/logs 跨进程筛选与 traceId 串联
     const traceRes = await sesGet(`/api/logs?traceId=${encodeURIComponent(trace)}`);
@@ -685,4 +707,406 @@ test('架构边界守卫：执行面观测/日志模块严禁导入 src/varlight
     const leakedMev = [...reachable].filter(file => file.startsWith('src/mev-worker/') && !['src/mev-worker/auth.ts', 'src/mev-worker/protocol.ts'].includes(file));
     assert.deepEqual(leakedMev, [], `${entry} 不得导入 mev-worker 独立运行时`);
   }
+});
+
+test('P1-1 真实拆分控制面集成：createControl + createExecutorServer 握手、权限隔离与版本不匹配拒绝', async () => {
+  const h = createHarness();
+  bindAccounts(h.ex);
+  const releaseDir = mkdtempSync(join(tmpdir(), 'tp-ctrl-logs-rel-'));
+  mkdirSync(join(releaseDir, 'web', 'dist'), { recursive: true });
+  writeFileSync(join(releaseDir, 'web', 'dist', 'index.html'), '<title>control</title>');
+  writeFileSync(join(releaseDir, 'VERSION'), 'v0.307.1 0123456789ab\n');
+
+  const tokens = createReadTokens({ dir: h.dir, log() {} });
+  const fullToken = tokens.generate({ name: '控制面日志越权校验', scopes: [...READ_SCOPES] }).token;
+  const serviceLog = createServiceLog({ file: join(h.dir, 'logs.sqlite'), now: () => START });
+  const obs = createObservabilityWiring({
+    dataDir: h.dir,
+    readHost: async () => makeHostStatus(START),
+    health: { view: () => ({ market: null, control: null, incidents: [] }) },
+    serviceLog,
+    now: () => START,
+    log() {},
+  });
+
+  const trace = 'req-split-control-77';
+  const controlRing = createProcessLogRing({ source: 'control', now: () => START + 500 });
+  controlRing.append(`控制面转发下单 traceId=${trace}`);
+  controlRing.append(`=HYPERLINK("http://evil") 页面资源切换失败 traceId=${trace}`);
+
+  const socketPath = tempSocket(h.dir, 'split-exec');
+  const control = createControl({ current: releaseDir, socketPath, logRing: controlRing, log() {} });
+  await once(control.server.listen(0, '127.0.0.1'), 'listening');
+  const controlPort = (control.server.address() as AddressInfo).port;
+  const base = `http://127.0.0.1:${controlPort}`;
+
+  const execServer = createExecutorServer({
+    executor: h.ex,
+    accessToken: 'split-ctrl-access-token',
+    readTokens: tokens,
+    browserPort: controlPort,
+    executionBuild: 'development',
+    views: {
+      metricsHistory: obs.metricsHistory,
+      logs: (filter, before, limit) => serviceLog.page({ filter, before, limit }),
+      logsQuery: obs.logsQuery,
+    },
+    log() {},
+  });
+  await once(execServer.listen(socketPath), 'listening');
+
+  // 另起一对版本不匹配的拆分实例，验证 executionBuild 不一致时绝不泄露控制面日志
+  const mismatchSock = tempSocket(h.dir, 'split-mismatch');
+  const mismatchCtrl = createControl({ current: releaseDir, socketPath: mismatchSock, logRing: controlRing, log() {} });
+  await once(mismatchCtrl.server.listen(0, '127.0.0.1'), 'listening');
+  const mismatchPort = (mismatchCtrl.server.address() as AddressInfo).port;
+  const mismatchExec = createExecutorServer({
+    executor: h.ex,
+    accessToken: 'split-ctrl-access-token',
+    browserPort: mismatchPort,
+    executionBuild: 'f'.repeat(64),
+    views: { logsQuery: obs.logsQuery },
+    log() {},
+  });
+  await once(mismatchExec.listen(mismatchSock), 'listening');
+
+  try {
+    // 1. 未登录一律 401，绝不泄露控制面日志
+    const anon = await fetch(`${base}/api/logs/control`);
+    assert.equal(anon.status, 401);
+    assert.ok(!(await anon.text()).includes(trace));
+
+    // 2. 只读令牌一律 403，绝不泄露控制面日志
+    const tokRes = await fetch(`${base}/api/logs/control`, { headers: { authorization: `Bearer ${fullToken}` } });
+    assert.equal(tokRes.status, 403);
+    assert.ok(!(await tokRes.text()).includes(trace));
+
+    // 3. 登录页面会话 200 返回真实控制面环形缓冲，且对外响应不泄露内部交接头
+    const login = await fetch(`${base}/login?token=split-ctrl-access-token`, { redirect: 'manual' });
+    assert.equal(login.status, 303);
+    const cookie = login.headers.get('set-cookie')!.split(';')[0]!;
+    const okRes = await fetch(`${base}/api/logs/control?limit=50`, { headers: { cookie } });
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.headers.get(CONTROL_HEADER), null, '对外响应不得暴露内部交接头');
+    const body = await okRes.json() as {
+      source: string;
+      available: boolean;
+      items: { seq: number; source: string; traceId: string | null; level: string; text: string }[];
+    };
+    assert.equal(body.source, 'control');
+    assert.equal(body.available, true);
+    assert.equal(body.items.length, 2);
+    assert.equal(body.items[0]!.traceId, trace);
+    assert.equal(body.items[1]!.level, 'problem');
+
+    // 4. since 游标增量拉取与非法参数 400
+    const deltaRes = await fetch(`${base}/api/logs/control?since=${body.items[0]!.seq}&limit=50`, { headers: { cookie } });
+    assert.equal(deltaRes.status, 200);
+    const delta = await deltaRes.json() as { available: boolean; items: { seq: number }[] };
+    assert.equal(delta.available, true);
+    assert.equal(delta.items.length, 1);
+    assert.equal(delta.items[0]!.seq, body.items[1]!.seq);
+    assert.equal((await fetch(`${base}/api/logs/control?limit=999`, { headers: { cookie } })).status, 400);
+    assert.equal((await fetch(`${base}/api/logs/control?extra=1`, { headers: { cookie } })).status, 400);
+
+    // 5. 执行面构建版本不匹配时返回 503，绝不触发控制面日志回填
+    const mismatchRes = await fetch(`http://127.0.0.1:${mismatchPort}/api/logs/control`, { headers: { cookie } });
+    assert.equal(mismatchRes.status, 503);
+    assert.ok(!(await mismatchRes.text()).includes(trace));
+  } finally {
+    control.close();
+    mismatchCtrl.close();
+    execServer.closeAllConnections();
+    mismatchExec.closeAllConnections();
+    await Promise.all([control.server, execServer, mismatchCtrl.server, mismatchExec].map(s => new Promise<void>(r => s.close(() => r()))));
+    obs.close();
+    serviceLog.close();
+    rmSync(releaseDir, { recursive: true, force: true });
+    h.dispose();
+  }
+});
+
+test('P1-2 长窗口降采样预警口径回归：7d 降采样不得放大低频偶发事件或历史孤立毛刺导致误报', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-metrics-7d-alert-'));
+  const file = join(dir, METRICS_HISTORY_FILE);
+  const sevenDaysMs = 7 * 24 * 3_600_000;
+  const endTs = START + sevenDaysMs;
+  const history = openMetricsHistory({ file, now: () => endTs, log() {} });
+  try {
+    // 构造 7 天区间内约 1,400 个原始样本：历史阶段每 30 分钟出现 1 次孤立 1 分钟 RSS/loop 毛刺与 1 次偶发 429/WS 重连
+    // （若按 7d 降采样 42 分钟桶计算，近 5/10 桶覆盖 3.5h/7h 且 max 会把每个桶放大成持续高水位，必误报！）
+    const stepHist = 7 * 60_000;
+    let idx = 0;
+    for (let ts = START; ts < endTs - 15 * 60_000; ts += stepHist) {
+      idx += 1;
+      const isolatedSpike = idx % 4 === 0;
+      history.record({
+        ts,
+        cpuPct: 18,
+        memUsedPct: 40,
+        memAvailBytes: 4 * 1024 * MiB,
+        diskUsedPct: 42,
+        execRssBytes: isolatedSpike ? 460 * MiB : 175 * MiB,
+        execHeapBytes: 70 * MiB,
+        execLoopP99Ms: isolatedSpike ? 135 : 11,
+        marketRssBytes: 140 * MiB,
+        marketHeapBytes: 50 * MiB,
+        marketLoopP99Ms: 9,
+        dexRssBytes: 210 * MiB,
+        dexHeapBytes: 80 * MiB,
+        dexLoopP99Ms: 12,
+        rest429Delta: isolatedSpike ? 1 : 0,
+        rest403Delta: 0,
+        restErrorDelta: 0,
+        wsReconnectDelta: isolatedSpike ? 1 : 0,
+        wsReconnectTotal: idx,
+        wsLiveVenues: 10,
+        wsTotalVenues: 10,
+        sqliteTotalBytes: 30 * MiB,
+        sqliteTop: [{ name: 'logs.sqlite', bytes: 30 * MiB }],
+      });
+    }
+    // 近 15 分钟完全健康（每分钟 1 条原始样本，仅 3 分钟前偶发 1 次 429 与 8 分钟前偶发 1 次 WS 重连，均远低于 5 次告警线）
+    for (let m = 14; m >= 0; m--) {
+      const ts = endTs - m * 60_000;
+      history.record({
+        ts,
+        cpuPct: 16,
+        memUsedPct: 39,
+        memAvailBytes: 4 * 1024 * MiB,
+        diskUsedPct: 42,
+        execRssBytes: 175 * MiB,
+        execHeapBytes: 68 * MiB,
+        execLoopP99Ms: 11,
+        marketRssBytes: 140 * MiB,
+        marketHeapBytes: 50 * MiB,
+        marketLoopP99Ms: 9,
+        dexRssBytes: 210 * MiB,
+        dexHeapBytes: 80 * MiB,
+        dexLoopP99Ms: 12,
+        rest429Delta: m === 3 ? 1 : 0,
+        rest403Delta: 0,
+        restErrorDelta: 0,
+        wsReconnectDelta: m === 8 ? 1 : 0,
+        wsReconnectTotal: idx + 2,
+        wsLiveVenues: 10,
+        wsTotalVenues: 10,
+        sqliteTotalBytes: 30 * MiB,
+        sqliteTop: [{ name: 'logs.sqlite', bytes: 30 * MiB }],
+      });
+    }
+
+    const view1h = history.query({ range: '1h' });
+    const view7d = history.query({ range: '7d' });
+    assert.ok(view7d.bucketMs > 60_000 && view7d.points.length <= METRICS_MAX_POINTS, '7d 视图应处于降采样状态');
+    // 确认降采样后的尾部桶确实含历史峰值（若误对降采样桶跑告警必会误报）
+    assert.ok(view7d.points.slice(-5).some(p => p.execRssBytes === 460 * MiB), '降采样图表仍须保留毛刺峰值');
+    assert.deepEqual(view1h.alerts, [], '1h 健康窗口不应误报');
+    assert.deepEqual(view7d.alerts, [], '7d 降采样窗口与 1h 近期口径一致，不得误报');
+
+    // 验证真正的近 5 分钟持续异常在 1h 与 7d 下触发完全一致的预警
+    const degradedEnd = endTs + 5 * 60_000;
+    const history2 = openMetricsHistory({ file, now: () => degradedEnd, log() {} });
+    try {
+      for (let m = 1; m <= 5; m++) {
+        history2.record({
+          ts: endTs + m * 60_000,
+          cpuPct: 40,
+          memUsedPct: 60,
+          memAvailBytes: 3 * 1024 * MiB,
+          diskUsedPct: 42,
+          execRssBytes: 460 * MiB,
+          execHeapBytes: 180 * MiB,
+          execLoopP99Ms: 14,
+          marketRssBytes: 140 * MiB,
+          marketHeapBytes: 50 * MiB,
+          marketLoopP99Ms: 9,
+          dexRssBytes: 210 * MiB,
+          dexHeapBytes: 80 * MiB,
+          dexLoopP99Ms: 12,
+          rest429Delta: 4,
+          rest403Delta: 0,
+          restErrorDelta: 0,
+          wsReconnectDelta: 0,
+          wsReconnectTotal: idx + 2,
+          wsLiveVenues: 10,
+          wsTotalVenues: 10,
+          sqliteTotalBytes: 30 * MiB,
+          sqliteTop: [{ name: 'logs.sqlite', bytes: 30 * MiB }],
+        });
+      }
+      const d1h = history2.query({ range: '1h' });
+      const d7d = history2.query({ range: '7d' });
+      assert.deepEqual(
+        d1h.alerts.map(a => [a.id, a.severity]),
+        d7d.alerts.map(a => [a.id, a.severity]),
+        '真实近期持续异常在 1h 与 7d 预警结论须完全一致',
+      );
+      assert.ok(d7d.alerts.some(a => a.id === 'rss-executor' && a.severity === 'critical'));
+      assert.ok(d7d.alerts.some(a => a.id === 'rate-limit-spike' && a.severity === 'critical'));
+    } finally {
+      history2.close();
+    }
+  } finally {
+    history.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P2-1 远端实例重启补拉回归：instance 变更且新 seq 超过旧游标时立刻 since=0 补拉不跳过启动日志', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-logs-restart-'));
+  const serviceLog = createServiceLog({ file: join(dir, 'logs.sqlite'), now: () => START });
+  try {
+    let instance = 'market-inst-A';
+    let entries: ProcessLogEntry[] = [
+      { seq: 1, at: START + 100, level: 'info', source: 'market', traceId: null, text: 'A-line-1' },
+      { seq: 2, at: START + 200, level: 'info', source: 'market', traceId: null, text: 'A-line-2' },
+      { seq: 3, at: START + 300, level: 'info', source: 'market', traceId: null, text: 'A-line-3' },
+    ];
+    const requestedSince: number[] = [];
+    const aggregator = createLogAggregator({
+      serviceLog,
+      syncCooldownMs: 0,
+      remotes: {
+        market: async ({ since }) => {
+          requestedSince.push(since);
+          return {
+            supported: true,
+            instance,
+            items: entries.filter(item => item.seq > since),
+          };
+        },
+      },
+    });
+
+    await aggregator.syncRemote({ force: true });
+    assert.deepEqual(requestedSince, [0]);
+
+    // 模拟 market 重启为 inst-B，且在下次同步前已产生 5 条日志（seq 1..5，超过旧游标 lastSeq=3）
+    instance = 'market-inst-B';
+    entries = [1, 2, 3, 4, 5].map(seq => ({
+      seq,
+      at: START + 10_000 + seq * 100,
+      level: 'info' as const,
+      source: 'market' as const,
+      traceId: 'req-boot-check',
+      text: `B-startup-${seq}`,
+    }));
+
+    await aggregator.syncRemote({ force: true });
+    // 应先按旧游标 3 探测到 instance 变化，再立即在同一轮按 since=0 补拉，绝不跳过 1..3
+    assert.deepEqual(requestedSince, [0, 3, 0]);
+    const rows = serviceLog.query({ source: 'market', traceId: 'req-boot-check' }).items;
+    assert.deepEqual(
+      rows.map(r => r.text).sort(),
+      ['B-startup-1', 'B-startup-2', 'B-startup-3', 'B-startup-4', 'B-startup-5'],
+    );
+  } finally {
+    serviceLog.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P2-2 JSON 导出 2 MiB 字节上限与前端控制面日志合并（表格/Trace/CSV公式中和/JSON裁剪）', async () => {
+  assert.equal(LOG_EXPORT_MAX_BYTES, 2 * 1024 * 1024);
+  const bigRows = Array.from({ length: 40 }, (_, i) => ({
+    id: String(i + 1),
+    at: START + i * 1000,
+    level: 'info' as const,
+    source: 'executor' as const,
+    traceId: null,
+    text: `payload-${i}-` + 'x'.repeat(300),
+  }));
+  const capped = formatLogsJson(bigRows, {
+    exportedAt: START,
+    filter: 'all',
+    query: { q: null, source: null, from: null, to: null, traceId: null },
+    next: null,
+  }, { maxRows: 100, maxBytes: 4_096 });
+  assert.ok(Buffer.byteLength(capped.json, 'utf8') <= 4_096);
+  assert.equal(capped.truncated, true);
+  assert.ok(capped.count > 0 && capped.count < bigRows.length);
+  const parsedCapped = JSON.parse(capped.json) as { count: number; truncated: boolean; items: unknown[] };
+  assert.equal(parsedCapped.count, capped.count);
+  assert.equal(parsedCapped.truncated, true);
+  assert.equal(parsedCapped.items.length, capped.count);
+
+  // HTTP 端验证 /api/logs?format=json 在超大日志下严格不超过 2 MiB 且标记 truncated
+  const h = createHarness();
+  bindAccounts(h.ex);
+  const serviceLog = createServiceLog({ file: join(h.dir, 'logs.sqlite'), now: () => START });
+  const bigLine = 'A'.repeat(1_800);
+  for (let i = 0; i < 1_500; i++) {
+    serviceLog.append(`${i}-${bigLine}`);
+  }
+  const obs = createObservabilityWiring({
+    dataDir: h.dir,
+    readHost: async () => makeHostStatus(START),
+    health: { view: () => ({ market: null, control: null, incidents: [] }) },
+    serviceLog,
+    now: () => START,
+    log() {},
+  });
+  const server = createExecutorServer({
+    executor: h.ex,
+    accessToken: 'json-cap-token',
+    views: { logsQuery: obs.logsQuery },
+    log() {},
+  });
+  await once(server.listen(0, '127.0.0.1'), 'listening');
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  try {
+    const login = await fetch(`${base}/login?token=json-cap-token`, { redirect: 'manual' });
+    const cookie = login.headers.get('set-cookie')!.split(';')[0]!;
+    const res = await fetch(`${base}/api/logs?format=json&limit=2000`, { headers: { cookie } });
+    assert.equal(res.status, 200);
+    const bodyText = await res.text();
+    assert.ok(Buffer.byteLength(bodyText, 'utf8') <= LOG_EXPORT_MAX_BYTES, 'JSON 导出严格不超过 2 MiB');
+    const json = JSON.parse(bodyText) as { count: number; truncated: boolean; items: unknown[] };
+    assert.equal(json.truncated, true);
+    assert.ok(json.count > 0 && json.count < 1_500);
+  } finally {
+    await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); });
+    obs.close();
+    serviceLog.close();
+    h.dispose();
+  }
+
+  // 验证前端控制面日志合并模型（来源状态、筛选、Trace 排序、CSV 公式中和、JSON 合并）
+  const ctrlLines = toControlLogLines([
+    { seq: 1, at: START - 500, level: 'problem', source: 'control', traceId: 'req-c1', text: '=CMD|calc 转发失败' },
+    { seq: 2, at: START + 100, level: 'info', source: 'control', traceId: null, text: '页面切换完成' },
+  ]);
+  const matched = ctrlLines.filter(row => matchesLogCriteria(row, {
+    filter: 'problems', source: 'control', q: '转发', traceId: 'req-c1', fromMs: null, toMs: null,
+  }));
+  assert.equal(matched.length, 1);
+  const merged = mergeLogRows(
+    [{ id: '10', at: START, level: 'info', source: 'executor', traceId: 'req-c1', text: '执行器处理' }],
+    matched,
+  );
+  assert.deepEqual(merged.map(r => r.source), ['executor', 'control']);
+  const timeline = buildTraceTimeline(merged);
+  assert.deepEqual(timeline.map(s => [s.source, formatOffsetMs(s.offsetMs)]), [
+    ['control', '+0 ms'],
+    ['executor', '+500 ms'],
+  ]);
+  const sources = mergeLogSources(
+    [
+      { source: 'executor', state: 'local', lastSyncAt: START, lastError: null, ingested: 0 },
+      { source: 'control', state: 'unconfigured', lastSyncAt: null, lastError: null, ingested: 0 },
+    ],
+    { status: 'ok', items: ctrlLines, lastSyncAt: START + 1_000 },
+  );
+  assert.equal(sources.find(s => s.source === 'control')?.state, 'ok');
+
+  const serverCsv = formatLogsCsv([{ id: '10', at: START, level: 'info', source: 'executor', traceId: 'req-c1', text: '执行器处理' }]).csv;
+  const mergedCsv = mergeCsvExportText(serverCsv, matched);
+  assert.ok(mergedCsv.includes(`"'=CMD|calc 转发失败"`), '合并控制面 CSV 导出须中和公式注入');
+  const mergedJson = JSON.parse(mergeJsonExportText(
+    JSON.stringify({ exportedAt: START, count: 1, truncated: false, items: [{ id: '10', at: START, level: 'info', source: 'executor', traceId: 'req-c1', text: '执行器处理' }] }),
+    matched,
+  )) as { count: number; items: { source: string }[] };
+  assert.equal(mergedJson.count, 2);
+  assert.deepEqual(mergedJson.items.map(i => i.source), ['executor', 'control']);
 });

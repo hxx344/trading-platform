@@ -181,14 +181,14 @@ export function createControl(options: {
         if (forwardedWrite && upstream.statusCode === 503 && upstream.headers[EXECUTION_HEADER] !== undefined && !matched) {
           upstream.resume(); response.destroy(); return;
         }
-        if (request.method === 'GET' && pathname === '/api/logs/control' && upstream.statusCode === 200 && matched) {
+        if (request.method === 'GET' && pathname === '/api/logs/control' && upstream.statusCode === 200 && upstream.headers[CONTROL_HEADER] === '1') {
           upstream.resume();
           const parsedUrl = URL.parse(path, 'http://localhost');
           const rawLimit = Number(parsedUrl?.searchParams.get('limit') ?? 200);
           const rawSince = Number(parsedUrl?.searchParams.get('since') ?? 0);
           const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(300, Math.trunc(rawLimit))) : 200;
           const since = Number.isFinite(rawSince) && rawSince > 0 ? Math.trunc(rawSince) : 0;
-          sendJson(response, 200, { source: 'control', items: logRing.list({ since, limit }) });
+          sendJson(response, 200, { source: 'control', available: true, items: logRing.list({ since, limit }) });
           return;
         }
         relay(upstream, response, probe && matched ? probeResponse(challenge, controlBuild, release.root, release.version) : undefined);

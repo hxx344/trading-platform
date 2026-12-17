@@ -101,17 +101,17 @@ CI 从 `deploy/install.sh` 读取固定 Node，由 `scripts/ci-signal-plan.mjs` 
   - 交易所 REST 429/403 限流与错误增量计数（`createRestTelemetryTracker` 监听运行日志与显式计数，按场所枚举聚合，不存原文或 URL）；
   - 永续行情 WS 断线重连增量与在线交易所数（取自 `perpetual.status()`，重启归零时单调保护不出现负增量）；
   - 数据目录 SQLite 文件总大小与 Top 5 文件大小（异步非递归扫描，将 `-wal`/`-shm` 归并到主 `.sqlite` 文件名下，仅返回纯文件名）。
-- **趋势预警与接口**：按查询窗口计算确定性预警（RSS 持续高水位、SQLite 体积急剧增长、事件循环 p99 持续偏高、429/403 突增、WS 重连频发）；`GET /api/metrics/history?range=1h|6h|24h|7d` 仅对登录页面会话开放（不在 `READ_TOKEN_ROUTES`，路由再次校验 `access === 'session'`，只读令牌一律 403），大窗口自动按最多 240 桶降采样（水位指标取峰值 `max`、计数增量取和 `sum`），防 OOM 且不抹平毛刺。
+- **趋势预警与接口**：按原始 1 分钟样本的固定近期窗（RSS / 事件循环 p99 / 429 与 403 取近 5 分钟，永续 WS 重连取近 10 分钟，仅 SQLite 净增长按查询区间首尾计算）生成确定性预警，确保切至 `24h`/`7d` 降采样大窗口时口径一致、不因降采样桶放大导致误报；`GET /api/metrics/history?range=1h|6h|24h|7d` 仅对登录页面会话开放（不在 `READ_TOKEN_ROUTES`，路由再次校验 `access === 'session'`，只读令牌一律 403），图表曲线按最多 240 桶保峰降采样（水位取 `max`、计数增量取 `sum`），防 OOM 且不抹平毛刺。
 - **运行状态页趋势面板（`web/src/MetricsTrendPanel.tsx`、`web/src/metrics-trend.css`）**：嵌入 `#/status` 页，支持 `1h/6h/24h/7d` 切换与 4 张纯响应式 SVG 曲线图（0 外部图表库、0 内联 `style=`、遵守 CSP 与 `tokens.css` 视觉令牌），支持指针悬停与方向键查看各时点读数。
 
 ### 7.2 跨四服务日志检索与 Trace 链路串联（`src/core/log-ring.ts`、`src/service/service-log.ts`、`src/service/log-aggregator.ts`、`src/service/obs-wiring.ts`）
 
 - **向后兼容表结构**：`logs.sqlite` 启动时通过 `PRAGMA table_info(lines)` 检测并按需追加可空列 `source`（`executor|market|dex|control|mev-worker`，旧行 `NULL` 读取为 `executor`）与 `trace_id`（自动从日志文本抽取 `requestId`/`jobId`/`orderId`/`cloid`/版本化请求号/UUID 或接收结构化字段），并建 `lines_source`、`lines_trace` 索引；`mev-remote:` / `[mev-worker]` 行自动归类至 `mev-worker`。
-- **四进程隔离与平滑降级**：共享层 `src/core/log-ring.ts`（0 外部依赖）为 `market`（`GET /market/v1/logs`）、`dex`（`GET /dex/v1/logs`）与 `control`（经执行面会话鉴权后应答的 `GET /api/logs/control`）提供有界内存环形缓冲。执行面通过 `marketLogs` / `dexLogs` 仅经既有私有协议读取，绝不导入 `src/varlighter/` 或 `src/mev-worker/` 运行时（由 `test/architecture.test.ts` 与 `deploy/component-digests.mjs` 守卫）；单次拉取严格限时 2 秒（复用 `anySignal` 守 L206），旧版子进程返回 404 时平滑降级为 `unsupported`，按 `(source, instance, seq)` 与有界指纹去重入库。
+- **四进程隔离与平滑降级**：共享层 `src/core/log-ring.ts`（0 外部依赖）为 `market`（`GET /market/v1/logs`）、`dex`（`GET /dex/v1/logs`）与 `control`（`GET /api/logs/control`，由执行面验证 Host、执行器构建版本与页面会话后回写 `x-trading-platform-control: 1` 交接给控制面返回 `available: true` 及环形缓冲，单进程模式返回 `available: false`）提供有界内存环形缓冲。执行面通过 `marketLogs` / `dexLogs` 仅经既有私有协议读取，绝不导入 `src/varlighter/` 或 `src/mev-worker/` 运行时（由 `test/architecture.test.ts` 与 `deploy/component-digests.mjs` 守卫）；单次拉取严格限时 2 秒（复用 `anySignal` 守 L206），旧版子进程返回 404 时平滑降级为 `unsupported`，检测到远端 `instance` 重启变更时复用同一超时信号立即按 `since=0` 补拉避免跳过启动初期日志，按 `(source, instance, seq)` 与有界指纹去重入库。
 - **升级 `GET /api/logs` 与安全导出**：
   - 对只读令牌 100% 保持既有 `READ_TOKEN_ROUTES` 白名单（仅允许 `before`、`limit`）与 4 字段脱敏投影（`{ id, at, level, text }`），传 `q`/`source`/`from`/`to`/`traceId`/`format`/`filter` 一律 403；
-  - 页面会话新增 `filter=all|problems`、`q`（安全有界 `instr(lower(...))` 关键词检索，上限 120 字，无 LIKE 通配符注入）、`source`、`from`/`to`（毫秒时间窗）、`traceId`（按请求号/任务号/订单号跨进程串联）与 `format=json|csv`（单次导出上限 2,000 行 / 2 MiB 防 OOM）；
+  - 页面会话新增 `filter=all|problems`、`q`（安全有界 `instr(lower(...))` 关键词检索，上限 120 字，无 LIKE 通配符注入）、`source`、`from`/`to`（毫秒时间窗）、`traceId`（按请求号/任务号/订单号跨进程串联）与 `format=json|csv`（CSV 与 JSON 均强制实施 2,000 行与 2 MiB 双上限防 OOM）；
   - CSV 导出强制中和公式注入（前导 `=`、`+`、`-`、`@`、`\t`、`\r` 及前导空格后公式字符一律加 `'` 并按 RFC 4180 转义引用，内嵌换行折叠为空格防伪造新行）。
-- **日志页升级（`web/src/LogsPage.tsx`、`web/src/logs-page.css`）**：随 `LogsPage` 懒加载独立 CSS（`index.css` 0 增量、0 内联 `style=`），提供进程来源筛选、关键词搜索、时间预设与自定义起止窗、点击/输入 `traceId` 一键进入按时间正序与相对耗时标注的「Trace 跨进程链路视图」及 CSV/JSON 导出按钮。
+- **日志页升级（`web/src/LogsPage.tsx`、`web/src/logs-page.css`）**：随 `LogsPage` 懒加载独立 CSS（`index.css` 0 增量、0 内联 `style=`），在登录会话下同步拉取 `GET /api/logs/control`（独立控制面部署返回 `available: true` 时平滑合并到进程状态条、检索列表、Trace 链路与 CSV/JSON 导出；单进程或旧版平滑降级），提供进程来源筛选、关键词搜索、时间预设与自定义起止窗、点击/输入 `traceId` 一键进入按时间正序与相对耗时标注的「Trace 跨进程链路视图」及 CSV/JSON 导出按钮。
 - **验证**：单元测试见 [metrics-and-logs.test.ts](../test/metrics-and-logs.test.ts) 与 [logs.test.ts](../test/logs.test.ts)；双视口（1280 / 390）浏览器验收见 [observability-logs.test.mjs](../web/browser/observability-logs.test.mjs)。
 

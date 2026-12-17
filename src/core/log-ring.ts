@@ -240,3 +240,53 @@ export function formatLogsCsv(
   }
   return { csv: lines.join('\n') + '\n', count, truncated };
 }
+
+export interface JsonLogExportMeta {
+  exportedAt: number;
+  filter: string;
+  query: {
+    q: string | null;
+    source: LogSource | null;
+    from: number | null;
+    to: number | null;
+    traceId: string | null;
+  };
+  next: string | null;
+}
+
+/** Serializes bounded log rows to UTF-8 JSON with the same 2,000-row and 2 MiB byte cap as CSV export. */
+export function formatLogsJson(
+  rows: readonly CsvLogRow[],
+  meta: JsonLogExportMeta,
+  options: { maxRows?: number; maxBytes?: number } = {},
+): { json: string; count: number; truncated: boolean } {
+  const maxRows = Math.max(1, Math.min(LOG_EXPORT_MAX_ROWS, Math.floor(options.maxRows ?? LOG_EXPORT_MAX_ROWS)));
+  const maxBytes = Math.max(4_096, Math.min(LOG_EXPORT_MAX_BYTES, Math.floor(options.maxBytes ?? LOG_EXPORT_MAX_BYTES)));
+  const target = rows.slice(0, maxRows);
+  let truncated = rows.length > maxRows || meta.next !== null;
+
+  const buildEnvelope = (serializedItems: readonly string[], isTruncated: boolean, nextCursor: string | null): string =>
+    `{"exportedAt":${JSON.stringify(meta.exportedAt)},"count":${serializedItems.length},"truncated":${isTruncated ? 'true' : 'false'},"filter":${JSON.stringify(meta.filter)},"query":${JSON.stringify(meta.query)},"items":[${serializedItems.join(',')}],"next":${JSON.stringify(nextCursor)}}`;
+
+  const overheadBytes = Buffer.byteLength(buildEnvelope([], true, meta.next ?? '999999999999999'), 'utf8') + 16;
+  const serialized: string[] = [];
+  let bytes = overheadBytes;
+  for (const row of target) {
+    const entry = JSON.stringify(row);
+    const entryBytes = Buffer.byteLength(entry, 'utf8') + (serialized.length > 0 ? 1 : 0);
+    if (bytes + entryBytes > maxBytes) {
+      truncated = true;
+      break;
+    }
+    serialized.push(entry);
+    bytes += entryBytes;
+  }
+  const nextCursor = truncated && serialized.length < target.length
+    ? (target[serialized.length - 1]?.id ?? meta.next)
+    : meta.next;
+  return {
+    json: buildEnvelope(serialized, truncated, nextCursor),
+    count: serialized.length,
+    truncated,
+  };
+}

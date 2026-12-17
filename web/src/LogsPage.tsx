@@ -1,18 +1,28 @@
-import { useMemo, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Download, GitBranch, Search, X } from 'lucide-react';
 import { More } from './HistoryMore.tsx';
 import { StatePanel, TableEmpty } from './StateViews.tsx';
 import { stamp } from './labels.ts';
 import { isUnreadable, usePagedHistory, type HistoryRow } from './paged-history.ts';
 import {
+  LOG_EXPORT_MAX_BYTES,
+  LOG_EXPORT_MAX_ROWS,
   LOG_SOURCE_LABELS,
   LOG_SOURCE_OPTIONS,
   LOG_WINDOW_PRESETS,
   buildLogsUrl,
   buildTraceTimeline,
   formatOffsetMs,
+  matchesLogCriteria,
+  mergeCsvExportText,
+  mergeJsonExportText,
+  mergeLogRows,
+  mergeLogSources,
   parseLocalDateTimeMs,
+  toControlLogLines,
   windowSpanMs,
+  type ControlFetchState,
+  type ControlLogsResponse,
   type LogFilter,
   type LogSourceFilter,
   type LogWindowPreset,
@@ -20,10 +30,12 @@ import {
 import type { LogHistoryPage, LogLine, LogSource, LogSourceStatus } from './types.ts';
 import './logs-page.css';
 
-// Cross-process service logs & trace stitching (executor, market, dex, control, mev-worker), read from /api/logs.
+// Cross-process service logs & trace stitching (executor, market, dex, control, mev-worker), read from /api/logs
+// plus session-authenticated /api/logs/control (smoothly downgraded when running without a split control plane).
 
 const PAGE = 100;
-const EXPORT_LIMIT = 2_000;
+const EXPORT_LIMIT = LOG_EXPORT_MAX_ROWS;
+const CONTROL_LOG_LIMIT = 300;
 const REFRESH_MS = 5_000;
 const FILTERS: readonly [LogFilter, string][] = [['all', '全部'], ['problems', '告警与问题']];
 const LEVEL: Record<LogLine['level'], { text: string; className: string }> = {
@@ -66,7 +78,66 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
   const [timeError, setTimeError] = useState<string | null>(null);
   const [exporting, setExporting] = useState<'csv' | 'json' | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
+  const [controlState, setControlState] = useState<ControlFetchState>({ status: 'idle', items: [] });
   const exportLock = useRef(false);
+
+  // Pull recent control-plane logs over the same authenticated browser session (split deployment returns available: true;
+  // standalone executor returns available: false; older builds return 404 and smoothly downgrade).
+  useEffect(() => {
+    let active = true;
+    let controller: AbortController | null = null;
+    const pull = async () => {
+      controller?.abort();
+      const next = new AbortController();
+      controller = next;
+      try {
+        const res = await fetch(`/api/logs/control?limit=${CONTROL_LOG_LIMIT}`, {
+          credentials: 'same-origin',
+          signal: next.signal,
+        });
+        if (!active || next.signal.aborted) return;
+        if (res.status === 401) {
+          onExpired();
+          return;
+        }
+        if (res.status === 404) {
+          setControlState({ status: 'unsupported', items: [] });
+          return;
+        }
+        if (!res.ok) {
+          setControlState(prev => ({
+            status: 'unavailable',
+            items: prev.items,
+            error: `HTTP ${res.status}`,
+            lastSyncAt: prev.status === 'ok' ? prev.lastSyncAt : prev.status === 'unavailable' ? prev.lastSyncAt : null,
+          }));
+          return;
+        }
+        const body = await res.json().catch(() => null) as ControlLogsResponse | null;
+        if (!active || next.signal.aborted) return;
+        if (body && body.available === true && Array.isArray(body.items)) {
+          setControlState({ status: 'ok', items: toControlLogLines(body.items), lastSyncAt: Date.now() });
+        } else {
+          setControlState({ status: 'unconfigured', items: [] });
+        }
+      } catch (failure) {
+        if (!active || next.signal.aborted) return;
+        setControlState(prev => ({
+          status: 'unavailable',
+          items: prev.items,
+          error: failure instanceof Error ? failure.message : String(failure),
+          lastSyncAt: prev.status === 'ok' ? prev.lastSyncAt : prev.status === 'unavailable' ? prev.lastSyncAt : null,
+        }));
+      }
+    };
+    void pull();
+    const timer = setInterval(() => { void pull(); }, REFRESH_MS);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      controller?.abort();
+    };
+  }, [onExpired]);
 
   const { fromMs, toMs } = useMemo(() => {
     if (preset === 'custom') {
@@ -94,15 +165,28 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
     onExpired,
   });
 
-  const sorted = useMemo(
-    () => [...rows].filter((row): row is LogLine => !isUnreadable(row)).sort((a, b) => Number(b.id) - Number(a.id)),
+  const baseRows = useMemo(
+    () => rows.filter((row): row is LogLine => !isUnreadable(row)),
     [rows],
+  );
+  const matchingControlRows = useMemo(
+    () => (controlState.status === 'ok' || controlState.status === 'unavailable'
+      ? controlState.items.filter(row => matchesLogCriteria(row, criteria))
+      : []),
+    [controlState, criteria],
+  );
+  const sorted = useMemo(
+    () => mergeLogRows(baseRows, matchingControlRows),
+    [baseRows, matchingControlRows],
   );
   const traceSteps = useMemo(
     () => (appliedTraceId ? buildTraceTimeline(sorted) : []),
     [appliedTraceId, sorted],
   );
-  const sources = (live.data as LogHistoryPage | null)?.sources ?? [];
+  const sources = useMemo(
+    () => mergeLogSources((live.data as LogHistoryPage | null)?.sources ?? [], controlState),
+    [live.data, controlState],
+  );
 
   const selectPreset = (next: Exclude<LogWindowPreset, 'custom'>) => {
     setTimeError(null);
@@ -175,7 +259,12 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
         const body = await response.json().catch(() => null) as { message?: unknown } | null;
         throw new Error(typeof body?.message === 'string' ? body.message : `导出失败（HTTP ${response.status}）`);
       }
-      const text = await response.text();
+      let text = await response.text();
+      if (matchingControlRows.length > 0) {
+        text = format === 'csv'
+          ? mergeCsvExportText(text, matchingControlRows, EXPORT_LIMIT, LOG_EXPORT_MAX_BYTES)
+          : mergeJsonExportText(text, matchingControlRows, EXPORT_LIMIT, LOG_EXPORT_MAX_BYTES);
+      }
       const mime = format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8';
       const stampTag = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
       triggerDownload(new Blob([text], { type: mime }), `trading-platform-logs-${stampTag}.${format}`);
@@ -322,6 +411,8 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
           <span
             key={item.source}
             className={`logs-source-pill ${item.state}`}
+            data-log-source-pill={item.source}
+            data-log-source-state={item.state}
             title={item.lastError ?? undefined}
           >
             {LOG_SOURCE_LABELS[item.source]} · {SOURCE_STATE_TEXT[item.state]}
@@ -362,7 +453,7 @@ export function LogsPage({ onExpired }: { onExpired: () => void }) {
       </div>
     ) : null}
 
-    {!live.data && !rows.length
+    {!live.data && !sorted.length
       ? live.status === 'error' || live.status === 'offline'
         ? <StatePanel kind="error" title="读取日志失败" detail={live.error?.message ?? '网络离线'} />
         : <StatePanel kind="loading" title="加载中…" />

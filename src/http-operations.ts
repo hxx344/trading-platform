@@ -3,11 +3,13 @@ import {
   LOG_EXPORT_MAX_ROWS,
   LOG_SOURCES,
   formatLogsCsv,
+  formatLogsJson,
   isLogSource,
   type CsvLogRow,
   type LogLevel,
   type LogSource,
 } from './core/log-ring.ts';
+import { CONTROL_HEADER } from './http-public.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleReply, ModuleRequest } from './module-routes.ts';
 import { readTokenCrowdSecView } from './read-token.ts';
 
@@ -189,16 +191,21 @@ export function operationsHttp(views: OperationsViews | undefined): ModuleHttp {
     }
     if (format === 'json') {
       const items = extractLogItems(reply);
-      const next = reply && typeof reply === 'object' && !Array.isArray(reply) ? (reply as { next?: unknown }).next ?? null : null;
-      return ok({
+      const rawNext = reply && typeof reply === 'object' && !Array.isArray(reply) ? (reply as { next?: unknown }).next : null;
+      const next = typeof rawNext === 'string' ? rawNext : null;
+      const { json } = formatLogsJson(items, {
         exportedAt: Date.now(),
-        count: items.length,
-        truncated: next !== null,
         filter,
         query: { q, source, from, to, traceId },
-        items,
         next,
-      });
+      }, { maxRows: limit });
+      return {
+        kind: 'text',
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        headers: { 'content-disposition': 'attachment; filename="service-logs.json"' },
+        body: json,
+      };
     }
     return ok(reply);
   };
@@ -215,12 +222,28 @@ export function operationsHttp(views: OperationsViews | undefined): ModuleHttp {
     return ok(views.metricsHistory(rangeRaw as '1h' | '6h' | '24h' | '7d'));
   };
 
-  const controlLogs = ({ url, access }: ModuleRequest): ModuleJsonReply => {
+  const controlLogs = ({ url, access }: ModuleRequest): ModuleReply => {
     if (access !== 'session') return { status: 403, body: { code: 'read_only', message: '控制面日志只对登录的页面会话开放' } };
     for (const key of url.searchParams.keys()) {
       if (key !== 'limit' && key !== 'since') return bad('invalid_query', `不支持的查询参数：${key}`);
     }
-    return ok({ source: 'control', items: [] });
+    const limitRaw = url.searchParams.get('limit');
+    if (limitRaw !== null && (!/^\d{1,3}$/.test(limitRaw) || Number(limitRaw) < 1 || Number(limitRaw) > 300)) {
+      return bad('invalid_limit', '每页条数须为 1–300');
+    }
+    const sinceRaw = url.searchParams.get('since');
+    if (sinceRaw !== null && !/^\d{1,12}$/.test(sinceRaw)) {
+      return bad('invalid_cursor', 'since 参数无效');
+    }
+    // Hand-off marker tells the split control plane that executor verified the host, execution build and page session.
+    // In standalone mode (no control proxy), clients receive available: false and keep control logs unconfigured.
+    return {
+      kind: 'text',
+      status: 200,
+      contentType: 'application/json; charset=utf-8',
+      headers: { [CONTROL_HEADER]: '1' },
+      body: JSON.stringify({ source: 'control', available: false, items: [] }),
+    };
   };
 
   const dependencyHistory = ({ url, access }: ModuleRequest): ModuleJsonReply => {

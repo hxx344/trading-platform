@@ -78,7 +78,7 @@ function OrderRows({ rows, fees }: { rows: Order[]; fees?: ReadonlyMap<string, F
     <thead><tr><th>时间</th><th>场所</th><th>方向</th><th>委托 / 已成（股）</th><th>限价 / 均价</th><th>手续费</th><th>状态</th><th>订单号 / 原号</th></tr></thead>
     <tbody>{rows.map(o => {
       const resolved = fees?.get(o.id);
-      const feeText = o.filled === '0' ? '—' : resolved ? formatFeeSummary(resolved) : formatFee(o.fee, o.feeCoin);
+      const feeText = resolved ? formatFeeSummary(resolved) : o.filled === '0' ? '—' : formatFee(o.fee, o.feeCoin);
       return <tr key={o.venue + o.id}>
         <td>{stamp(o.at)}</td><td>{VENUE[o.venue]}</td><td>{side[o.side]}{o.reduceOnly ? ' · 只减' : ''}</td>
         <td>{o.qty} / {o.filled}</td><td>{o.price} / {o.average ?? '—'}</td><td>{feeText}</td><td>{o.status}</td><td>{o.id} / {o.text}</td>
@@ -195,16 +195,19 @@ export function History({ state, open, onToggle }: { state: State; open: boolean
   const labels = { open: '当前挂单', orders: '近期委托', trades: '近期成交' };
   const openCount = state.account ? String(state.account.openOrders.length) : '—';
   const unloaded = state.historyLoaded === false;
+  const hasCachedHistory = Boolean(state.historyError && (state.orders.length || state.trades.length));
+  const canAnalyze = open && (!unloaded || hasCachedHistory);
   const analysis = useMemo(
-    () => open && !unloaded
+    () => canAnalyze
       ? analyzeCrossExHistory(state.orders, state.trades, {
           ordersTruncated: state.ordersTruncated,
           tradesTruncated: state.tradesTruncated,
+          openOrders: state.account?.openOrders,
         })
       : null,
-    [open, unloaded, state.orders, state.trades, state.ordersTruncated, state.tradesTruncated],
+    [canAnalyze, state.orders, state.trades, state.ordersTruncated, state.tradesTruncated, state.account?.openOrders],
   );
-  const hasTradeView = Boolean(state.trades.length || analysis?.pairs.length);
+  const hasTradeView = Boolean(state.trades.length || analysis?.pairs.length || analysis?.unmatched.length);
   const rowsEmpty = tab === 'orders' ? !state.orders.length : !hasTradeView;
   const s = analysis?.summary;
   const truncatedList = s ? [s.ordersTruncated && '历史委托', s.tradesTruncated && '逐笔成交'].filter(Boolean).join('、') : '';
@@ -231,7 +234,12 @@ export function History({ state, open, onToggle }: { state: State; open: boolean
       {tab === 'open' ? state.account ? <OrderRows rows={state.account.openOrders} /> : <TableEmpty>挂单读取失败</TableEmpty>
         : state.historyError && rowsEmpty ? <TableEmpty>历史记录读取失败，请刷新重试</TableEmpty>
           : !state.historyError && unloaded ? <TableEmpty>{open ? '正在加载最近 100 条委托与成交…' : '展开后加载最近 100 条委托与成交'}</TableEmpty>
-            : tab === 'orders' ? <OrderRows rows={state.orders} fees={analysis?.orderFees} />
+            : tab === 'orders' ? <div className="cx-history-trades">
+              {state.ordersTruncated && <Callout tone="warning">
+                历史委托已达单页 100 条上限，更早的 KORU 委托可能被截断或已被其他合约记录挤出当前窗口。
+              </Callout>}
+              <OrderRows rows={state.orders} fees={analysis?.orderFees} />
+            </div>
               : hasTradeView && analysis && s ? <div className="cx-history-trades">
                 {truncatedList && <Callout tone="warning">
                   {truncatedList}已达单页 100 条上限，更早记录可能被截断，以下仅汇总当前窗口内的完整配对。
@@ -269,7 +277,7 @@ export function History({ state, open, onToggle }: { state: State; open: boolean
                 {analysis.pairs.length > 0 && <>
                   <div className="cx-line cx-subhead">
                     <b>双腿配对明细</b>
-                    <span>正数 = 损失 / 成本 · 负数 = 收益 / 返佣</span>
+                    <span>差价损失 / 成本 / 手续费：正为支出、负为收益或返佣；实际价差正为有利</span>
                   </div>
                   <div className="table-wrap"><table className="data cx-pairs">
                     <thead><tr><th>时间</th><th>方向 / 空腿</th><th>股数</th><th>Gate / 空腿均价</th><th>实际价差</th><th>差价损失</th><th>两腿手续费</th><th>合计成本</th></tr></thead>
@@ -295,7 +303,7 @@ export function History({ state, open, onToggle }: { state: State; open: boolean
                 </>}
                 <div className="cx-line cx-subhead">
                   <b>逐笔成交明细</b>
-                  <span>{state.trades.length ? `共 ${state.trades.length} 笔` : '逐笔未返回，以上按终态委托统计'}</span>
+                  <span>{state.trades.length ? `共 ${state.trades.length} 笔` : '逐笔未返回，以上按委托记录统计'}</span>
                 </div>
                 {state.trades.length > 0 && <div className="table-wrap"><table className="data cx-trades">
                   <thead><tr><th>时间</th><th>场所</th><th>方向</th><th>成交股数</th><th>成交价格</th><th>手续费</th><th>角色</th><th>成交号 / 订单号</th></tr></thead>
@@ -308,7 +316,13 @@ export function History({ state, open, onToggle }: { state: State; open: boolean
                   </tr>)}</tbody>
                 </table></div>}
                 <small className="muted">仅统计最近 100 条委托与成交；差价损失 = 买入金额 − 卖出金额（正为损失、负为收益），实际价差 =（卖出 − 买入）÷ 买入；手续费按交易所原符号统计（正为扣费、负为返佣），缺费或非 USDT 币种不折算计入合计成本，不含资金费率与股息。</small>
-              </div> : <TableEmpty>暂无成交记录</TableEmpty>}
+              </div> : state.historyError ? <TableEmpty>历史记录读取失败，请刷新重试</TableEmpty>
+                : truncatedList ? <div className="cx-history-trades">
+                  <Callout tone="warning">
+                    {truncatedList}已达单页 100 条上限，当前窗口内未筛出 KORU 成交记录，更早记录可能已被截断。
+                  </Callout>
+                  <TableEmpty>暂无成交记录</TableEmpty>
+                </div> : <TableEmpty>暂无成交记录</TableEmpty>}
     </div>
   </details>;
 }

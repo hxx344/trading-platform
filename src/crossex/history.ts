@@ -7,6 +7,7 @@ type Dec = InstanceType<typeof D>;
 const MAX_PAIR_FORWARD_MS = 30_000;
 const MAX_PAIR_BACKWARD_MS = 1_000;
 const TRUNCATED_TAIL_GUARD_MS = 5_000;
+const ORPHAN_TEXT_SPLIT_MS = 60_000;
 const EXECUTED_AMOUNT_TOLERANCE = new D('0.001');
 
 export type CostUnavailableReason = 'missing-fee' | 'non-usdt-fee' | 'unknown-fee-coin';
@@ -92,6 +93,7 @@ export interface HistoryAnalysis {
 export interface AnalyzeOptions {
   ordersTruncated?: boolean;
   tradesTruncated?: boolean;
+  openOrders?: readonly Order[];
 }
 
 interface InternalLeg extends LegExecution {
@@ -135,7 +137,6 @@ function summarizeEntries(entries: ReadonlyArray<{ fee?: string; feeCoin?: strin
   }
   const coins = new Map<string, Dec>();
   let complete = true;
-  let hasNonUsdt = false;
   let hasUnknownCoin = false;
   let unknownSum = new D(0);
   let sawUsdt = false;
@@ -149,7 +150,6 @@ function summarizeEntries(entries: ReadonlyArray<{ fee?: string; feeCoin?: strin
     const coin = typeof entry.feeCoin === 'string' && entry.feeCoin.trim() ? entry.feeCoin.trim().toUpperCase() : undefined;
     if (coin) {
       if (coin === 'USDT') sawUsdt = true;
-      else if (!val.isZero()) hasNonUsdt = true;
       coins.set(coin, (coins.get(coin) ?? new D(0)).plus(val));
     } else if (!val.isZero()) {
       hasUnknownCoin = true;
@@ -157,8 +157,10 @@ function summarizeEntries(entries: ReadonlyArray<{ fee?: string; feeCoin?: strin
     }
   }
 
+  const byCoin = sortedCoins(coins, sawUsdt);
+  const hasNonUsdt = Object.keys(byCoin).some(c => c !== 'USDT');
   return {
-    byCoin: sortedCoins(coins, sawUsdt),
+    byCoin,
     complete,
     hasNonUsdt,
     hasUnknownCoin,
@@ -172,14 +174,12 @@ export function combineFeeSummaries(items: readonly FeeSummary[]): FeeSummary {
   }
   const coins = new Map<string, Dec>();
   let complete = true;
-  let hasNonUsdt = false;
   let hasUnknownCoin = false;
   let unknownSum = new D(0);
   let sawUsdt = false;
 
   for (const item of items) {
     if (!item.complete) complete = false;
-    if (item.hasNonUsdt) hasNonUsdt = true;
     if (item.hasUnknownCoin) hasUnknownCoin = true;
     if (item.unknownCoinAmount !== null) {
       const u = safeDec(item.unknownCoinAmount);
@@ -192,13 +192,14 @@ export function combineFeeSummaries(items: readonly FeeSummary[]): FeeSummary {
         continue;
       }
       if (coin === 'USDT') sawUsdt = true;
-      else if (!val.isZero()) hasNonUsdt = true;
       coins.set(coin, (coins.get(coin) ?? new D(0)).plus(val));
     }
   }
 
+  const byCoin = sortedCoins(coins, sawUsdt);
+  const hasNonUsdt = Object.keys(byCoin).some(c => c !== 'USDT');
   return {
-    byCoin: sortedCoins(coins, sawUsdt),
+    byCoin,
     complete,
     hasNonUsdt,
     hasUnknownCoin,
@@ -213,13 +214,13 @@ function feeUnavailableReason(fee: FeeSummary): CostUnavailableReason | null {
   return null;
 }
 
-function trustedOrderNotional(order: Order, filled: Dec, average: Dec): Dec {
+function trustedOrderEconomics(order: Order, filled: Dec, average: Dec): { notional: Dec; vwap: Dec } {
   const fallback = filled.mul(average);
   const executed = safeDec(order.executedAmount);
   if (executed && executed.gt(0) && executed.minus(fallback).abs().lte(fallback.mul(EXECUTED_AMOUNT_TOLERANCE))) {
-    return executed;
+    return { notional: executed, vwap: executed.div(filled) };
   }
-  return fallback;
+  return { notional: fallback, vwap: average };
 }
 
 function chooseOrderLegFee(fillsFee: FeeSummary, orderFee: FeeSummary): { fee: FeeSummary; source: 'trades' | 'order' } {
@@ -424,20 +425,38 @@ export function analyzeCrossExHistory(
     uniqueTrades.push(trade);
   }
 
+  const openOrderIds = new Set<string>();
+  const openOrdersByVenueSideText = new Set<string>();
+  const openFilledVenueSides = new Set<string>();
+  for (const openOrder of opts.openOrders ?? []) {
+    openOrderIds.add(openOrder.id);
+    if (openOrder.text) {
+      openOrdersByVenueSideText.add(`${openOrder.venue}:${openOrder.side}:${openOrder.text}`);
+    }
+    const openFilled = safeDec(openOrder.filled);
+    if (openFilled && openFilled.gt(0)) {
+      openFilledVenueSides.add(`${openOrder.venue}:${openOrder.side}`);
+    }
+  }
+
   const orderById = new Map<string, Order>();
-  const orderByVenueTextSide = new Map<string, Order | 'ambiguous'>();
+  const ordersByVenueSideText = new Map<string, Order[]>();
   for (const order of uniqueOrders) {
     orderById.set(order.id, order);
-    const filled = safeDec(order.filled);
-    if (order.text && filled && filled.gt(0)) {
-      const k = `${order.venue}:${order.text}:${order.side}`;
-      orderByVenueTextSide.set(k, orderByVenueTextSide.has(k) ? 'ambiguous' : order);
+    if (order.text) {
+      const k = `${order.venue}:${order.side}:${order.text}`;
+      const list = ordersByVenueSideText.get(k) ?? [];
+      list.push(order);
+      ordersByVenueSideText.set(k, list);
     }
   }
 
   const orderFills = new Map<string, Trade[]>();
   const orderInconsistent = new Set<string>();
-  const orphanGroups = new Map<string, Trade[]>();
+  const orphanOidGroups = new Map<string, Trade[]>();
+  const orphanTxtGroups = new Map<string, Trade[]>();
+  const ambiguousTextTrades: Array<{ trade: Trade; matches: Order[] }> = [];
+  const anonymousTrades: Trade[] = [];
 
   for (const trade of uniqueTrades) {
     if (trade.orderId && orderById.has(trade.orderId)) {
@@ -451,23 +470,105 @@ export function analyzeCrossExHistory(
       }
       continue;
     }
-    if (!trade.orderId && trade.text) {
-      const match = orderByVenueTextSide.get(`${trade.venue}:${trade.text}:${trade.side}`);
-      if (match && match !== 'ambiguous') {
+    if (trade.orderId) {
+      const key = `oid:${trade.orderId}`;
+      const list = orphanOidGroups.get(key) ?? [];
+      list.push(trade);
+      orphanOidGroups.set(key, list);
+      continue;
+    }
+    if (trade.text) {
+      const matches = ordersByVenueSideText.get(`${trade.venue}:${trade.side}:${trade.text}`);
+      if (matches && matches.length === 1) {
+        const match = matches[0];
         const list = orderFills.get(match.id) ?? [];
         list.push(trade);
         orderFills.set(match.id, list);
+        const filled = safeDec(match.filled);
+        if (!filled || filled.lte(0)) {
+          orderInconsistent.add(match.id);
+        }
         continue;
       }
+      if (matches && matches.length > 1) {
+        ambiguousTextTrades.push({ trade, matches });
+        continue;
+      }
+      const key = `${trade.venue}:${trade.side}:txt:${trade.text}`;
+      const list = orphanTxtGroups.get(key) ?? [];
+      list.push(trade);
+      orphanTxtGroups.set(key, list);
+      continue;
     }
-    const orphanKey = trade.orderId
-      ? `${trade.venue}:oid:${trade.orderId}`
-      : trade.text
-        ? `${trade.venue}:txt:${trade.text}`
-        : `${trade.venue}:tid:${trade.id}`;
-    const list = orphanGroups.get(orphanKey) ?? [];
+    anonymousTrades.push(trade);
+  }
+
+  const hasUnattributedFill = (order: Order): boolean => {
+    const filled = safeDec(order.filled);
+    if (!filled || filled.lte(0)) return false;
+    const fills = orderFills.get(order.id);
+    if (!fills || !fills.length) return true;
+    const summed = sumFills(fills);
+    return !summed || summed.qty.lt(filled);
+  };
+
+  for (const { trade, matches } of ambiguousTextTrades) {
+    const anyFilled = matches.some(o => {
+      const f = safeDec(o.filled);
+      return Boolean(f && f.gt(0));
+    });
+    if (!anyFilled) {
+      // Every matching order reports 0 filled yet a trade carries the same (venue, side, text).
+      const target = matches[0];
+      const list = orderFills.get(target.id) ?? [];
+      list.push(trade);
+      orderFills.set(target.id, list);
+      orderInconsistent.add(target.id);
+      continue;
+    }
+    if (matches.some(hasUnattributedFill)) {
+      // Filled orders in this ambiguous text bucket already represent the execution via order fallback.
+      continue;
+    }
+    const key = `${trade.venue}:${trade.side}:txt:${trade.text}`;
+    const list = orphanTxtGroups.get(key) ?? [];
     list.push(trade);
-    orphanGroups.set(orphanKey, list);
+    orphanTxtGroups.set(key, list);
+  }
+
+  const unattributedVenueSides = new Set<string>();
+  for (const order of uniqueOrders) {
+    if (hasUnattributedFill(order) || orderInconsistent.has(order.id)) {
+      unattributedVenueSides.add(`${order.venue}:${order.side}`);
+    }
+  }
+
+  const orphanGroups = new Map<string, Trade[]>();
+  for (const [key, fills] of orphanOidGroups) {
+    orphanGroups.set(key, fills);
+  }
+  for (const [baseKey, fills] of orphanTxtGroups) {
+    const sorted = [...fills].sort((a, b) => a.at - b.at || a.id.localeCompare(b.id));
+    let sub: Trade[] = [];
+    let subIdx = 0;
+    for (const fill of sorted) {
+      if (sub.length > 0 && fill.at - sub[sub.length - 1].at > ORPHAN_TEXT_SPLIT_MS) {
+        orphanGroups.set(subIdx === 0 ? baseKey : `${baseKey}#${subIdx}`, sub);
+        sub = [];
+        subIdx++;
+      }
+      sub.push(fill);
+    }
+    if (sub.length > 0) {
+      orphanGroups.set(subIdx === 0 ? baseKey : `${baseKey}#${subIdx}`, sub);
+    }
+  }
+  for (const trade of anonymousTrades) {
+    if (unattributedVenueSides.has(`${trade.venue}:${trade.side}`)) {
+      // Unattributed filled order(s) already exist on this (venue, side); do not double-count anonymous trades.
+      continue;
+    }
+    orphanGroups.set(`${trade.venue}:tid:${trade.id}`, [trade]);
   }
 
   const minKoruTradeAt = uniqueTrades.length
@@ -484,6 +585,7 @@ export function analyzeCrossExHistory(
       if (fills.length > 0) {
         const summed = sumFills(fills);
         const rawFee = { ...summarizeEntries(fills), complete: false };
+        orderFees.set(order.id, rawFee);
         if (summed) {
           legs.push({
             key: `ord:${order.id}`,
@@ -515,12 +617,11 @@ export function analyzeCrossExHistory(
 
     if (orderInconsistent.has(order.id)) {
       const summed = fills.length ? sumFills(fills) : null;
-      const notional = average && average.gt(0)
-        ? trustedOrderNotional(order, filled, average)
-        : summed?.notional ?? new D(0);
-      const vwap = average && average.gt(0)
-        ? average
-        : summed ? summed.notional.div(summed.qty) : new D(0);
+      const econ = average && average.gt(0) ? trustedOrderEconomics(order, filled, average) : null;
+      const notional = econ ? econ.notional : summed?.notional ?? new D(0);
+      const vwap = econ ? econ.vwap : summed ? summed.notional.div(summed.qty) : new D(0);
+      const inconsistentFee = { ...orderFee, complete: false };
+      orderFees.set(order.id, inconsistentFee);
       legs.push({
         key: `ord:${order.id}`,
         venue: order.venue,
@@ -534,7 +635,7 @@ export function analyzeCrossExHistory(
         at: order.at,
         earliestAt: summed ? Math.min(order.at, summed.earliestAt) : order.at,
         fillCount: fills.length,
-        fee: { ...orderFee, complete: false },
+        fee: inconsistentFee,
         source: 'order',
         incomplete: true,
         reason: 'inconsistent',
@@ -547,12 +648,11 @@ export function analyzeCrossExHistory(
     if (fills.length > 0) {
       const summed = sumFills(fills);
       if (!summed || summed.qty.gt(filled)) {
-        const notional = average && average.gt(0)
-          ? trustedOrderNotional(order, filled, average)
-          : summed?.notional ?? new D(0);
-        const vwap = average && average.gt(0)
-          ? average
-          : summed ? summed.notional.div(summed.qty) : new D(0);
+        const econ = average && average.gt(0) ? trustedOrderEconomics(order, filled, average) : null;
+        const notional = econ ? econ.notional : summed?.notional ?? new D(0);
+        const vwap = econ ? econ.vwap : summed ? summed.notional.div(summed.qty) : new D(0);
+        const inconsistentFee = { ...orderFee, complete: false };
+        orderFees.set(order.id, inconsistentFee);
         legs.push({
           key: `ord:${order.id}`,
           venue: order.venue,
@@ -566,7 +666,7 @@ export function analyzeCrossExHistory(
           at: order.at,
           earliestAt: summed ? summed.earliestAt : order.at,
           fillCount: fills.length,
-          fee: { ...orderFee, complete: false },
+          fee: inconsistentFee,
           source: 'order',
           incomplete: true,
           reason: 'inconsistent',
@@ -604,9 +704,9 @@ export function analyzeCrossExHistory(
       }
 
       // Trade window truncated for this order (summed.qty < filled): fall back to order totals only.
-      orderFees.set(order.id, orderFee);
       if (order.terminal && average && average.gt(0)) {
-        const notional = trustedOrderNotional(order, filled, average);
+        orderFees.set(order.id, orderFee);
+        const econ = trustedOrderEconomics(order, filled, average);
         legs.push({
           key: `ord:${order.id}`,
           venue: order.venue,
@@ -615,8 +715,8 @@ export function analyzeCrossExHistory(
           orderId: order.id,
           text: order.text || undefined,
           qty: normalizeZero(filled),
-          notional: normalizeZero(notional),
-          vwap: normalizeZero(average.toDecimalPlaces(12)),
+          notional: normalizeZero(econ.notional),
+          vwap: normalizeZero(econ.vwap.toDecimalPlaces(12)),
           at: order.at,
           earliestAt: order.at,
           fillCount: fills.length,
@@ -624,11 +724,14 @@ export function analyzeCrossExHistory(
           source: 'order',
           incomplete: false,
           qtyDec: filled,
-          notionalDec: notional,
+          notionalDec: econ.notional,
         });
       } else {
-        const notional = average && average.gt(0) ? trustedOrderNotional(order, filled, average) : summed.notional;
-        const vwap = average && average.gt(0) ? average : summed.notional.div(summed.qty);
+        const econ = average && average.gt(0) ? trustedOrderEconomics(order, filled, average) : null;
+        const notional = econ ? econ.notional : summed.notional;
+        const vwap = econ ? econ.vwap : summed.notional.div(summed.qty);
+        const incompleteFee = { ...orderFee, complete: false };
+        orderFees.set(order.id, incompleteFee);
         legs.push({
           key: `ord:${order.id}`,
           venue: order.venue,
@@ -642,7 +745,7 @@ export function analyzeCrossExHistory(
           at: order.at,
           earliestAt: summed.earliestAt,
           fillCount: fills.length,
-          fee: { ...orderFee, complete: false },
+          fee: incompleteFee,
           source: 'order',
           incomplete: true,
           reason: 'non-terminal',
@@ -654,9 +757,9 @@ export function analyzeCrossExHistory(
     }
 
     // Order has fills on exchange (filled > 0) but no matching trades in the current 100-trade window.
-    orderFees.set(order.id, orderFee);
     if (order.terminal && average && average.gt(0)) {
-      const notional = trustedOrderNotional(order, filled, average);
+      orderFees.set(order.id, orderFee);
+      const econ = trustedOrderEconomics(order, filled, average);
       legs.push({
         key: `ord:${order.id}`,
         venue: order.venue,
@@ -665,8 +768,8 @@ export function analyzeCrossExHistory(
         orderId: order.id,
         text: order.text || undefined,
         qty: normalizeZero(filled),
-        notional: normalizeZero(notional),
-        vwap: normalizeZero(average.toDecimalPlaces(12)),
+        notional: normalizeZero(econ.notional),
+        vwap: normalizeZero(econ.vwap.toDecimalPlaces(12)),
         at: order.at,
         earliestAt: order.at,
         fillCount: 0,
@@ -674,11 +777,14 @@ export function analyzeCrossExHistory(
         source: 'order',
         incomplete: false,
         qtyDec: filled,
-        notionalDec: notional,
+        notionalDec: econ.notional,
       });
     } else {
-      const notional = average && average.gt(0) ? trustedOrderNotional(order, filled, average) : new D(0);
-      const vwap = average && average.gt(0) ? average : new D(0);
+      const econ = average && average.gt(0) ? trustedOrderEconomics(order, filled, average) : null;
+      const notional = econ ? econ.notional : new D(0);
+      const vwap = econ ? econ.vwap : new D(0);
+      const incompleteFee = { ...orderFee, complete: false };
+      orderFees.set(order.id, incompleteFee);
       legs.push({
         key: `ord:${order.id}`,
         venue: order.venue,
@@ -692,7 +798,7 @@ export function analyzeCrossExHistory(
         at: order.at,
         earliestAt: order.at,
         fillCount: 0,
-        fee: { ...orderFee, complete: false },
+        fee: incompleteFee,
         source: 'order',
         incomplete: true,
         reason: 'non-terminal',
@@ -708,15 +814,22 @@ export function analyzeCrossExHistory(
     const summed = sumFills(fills);
     if (!summed) continue;
     const rawFee = summarizeEntries(fills);
-    const truncatedBoundary = Boolean(
-      tradesTruncated && minKoruTradeAt !== null && summed.earliestAt <= minKoruTradeAt + TRUNCATED_TAIL_GUARD_MS,
+    const fromOpenOrder = fills.some(f =>
+      (f.orderId != null && openOrderIds.has(f.orderId))
+      || (!f.orderId && Boolean(f.text) && openOrdersByVenueSideText.has(`${f.venue}:${f.side}:${f.text}`))
+      || (!f.orderId && !f.text && openFilledVenueSides.has(`${f.venue}:${f.side}`)),
     );
-    const incomplete = !uniform || truncatedBoundary;
+    const truncatedBoundary = Boolean(
+      !fromOpenOrder && tradesTruncated && minKoruTradeAt !== null && summed.earliestAt <= minKoruTradeAt + TRUNCATED_TAIL_GUARD_MS,
+    );
+    const incomplete = !uniform || fromOpenOrder || truncatedBoundary;
     const reason: UnmatchedReason | undefined = !uniform
       ? 'inconsistent'
-      : truncatedBoundary
-        ? 'truncated-boundary'
-        : undefined;
+      : fromOpenOrder
+        ? 'non-terminal'
+        : truncatedBoundary
+          ? 'truncated-boundary'
+          : undefined;
     legs.push({
       key: `trd:${key}`,
       venue: first.venue,
@@ -729,7 +842,7 @@ export function analyzeCrossExHistory(
       at: summed.at,
       earliestAt: summed.earliestAt,
       fillCount: fills.length,
-      fee: !uniform ? { ...rawFee, complete: false } : rawFee,
+      fee: !uniform || fromOpenOrder ? { ...rawFee, complete: false } : rawFee,
       source: 'trades',
       incomplete,
       ...(reason ? { reason } : {}),

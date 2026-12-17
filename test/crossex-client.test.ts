@@ -195,6 +195,28 @@ test('CrossEx 解析可选手续费/角色字段、保持坏展示字段不阻�
   assert.equal(badCoinOrder?.fee, '0.05');
   assert.equal(badCoinOrder?.feeCoin, undefined);
 
+  // Zero-fill order must STILL strictly reject non-zero/scientific/malformed fee (EXECUTION_FIELDS guard)
+  for (const zeroBadFee of ['1e-6', '0.01', 'bad']) {
+    await assert.rejects(missingFixture({
+      [detailPath]: { ...order, state: 'CANCELLED', executed_qty: '0', executed_avg_price: '', fee: zeroBadFee },
+    }).client.lookup(intent), OrderEvidence);
+  }
+
+  // parseAccount open_orders with PARTIALLY_FILLED must stay fail-soft on malformed fee/fee_coin and parse valid fee
+  const partialBadFee = {
+    ...open, state: 'PARTIALLY_FILLED', executed_qty: '0.04', executed_avg_price: '6.44',
+    fee: 'bad', fee_coin: 'bad coin!',
+  };
+  const accBad = await fixture({ open_orders: [partialBadFee] }).client.account();
+  assert.equal(accBad.openOrders[0].filled, '0.04');
+  assert.equal(accBad.openOrders[0].fee, undefined);
+  assert.equal(accBad.openOrders[0].feeCoin, undefined);
+  const accGood = await fixture({
+    open_orders: [{ ...partialBadFee, fee: '0.002', fee_coin: 'usdt' }],
+  }).client.account();
+  assert.equal(accGood.openOrders[0].fee, '0.002');
+  assert.equal(accGood.openOrders[0].feeCoin, 'USDT');
+
   // proveMissing excludeTrades must tolerate malformed optional display fields on unrelated trades
   const sent = Number(stamp);
   const messyOther = {
@@ -238,6 +260,22 @@ test('CrossEx 解析可选手续费/角色字段、保持坏展示字段不阻�
   }).client.history();
   assert.equal(exactHeader.ordersTruncated, false);
   assert.equal(exactHeader.tradesTruncated, false);
+
+  // Offset, Content-Range, contradictory total (< rawCount), and malformed pagination headers all mark truncated
+  for (const headers of [
+    { 'X-Pagination-Offset': '100' },
+    { 'Content-Range': 'items 0-0/5' },
+    { 'X-Pagination-Total': '0' },
+    { 'X-Pagination-Total': 'abc' },
+    { 'X-Pagination-Limit': '0' },
+  ]) {
+    const flagged = await fixture({
+      history_orders: Response.json([order], { headers }),
+      history_trades: Response.json([fixtures.history_trades[0]], { headers }),
+    }).client.history();
+    assert.equal(flagged.ordersTruncated, true);
+    assert.equal(flagged.tradesTruncated, true);
+  }
 });
 
 test('CrossEx 持仓上限与身份只认非零实仓，换仓可检测，乱序和坏上限不影响只减读仓', async () => {

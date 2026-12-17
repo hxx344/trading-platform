@@ -214,7 +214,7 @@ function readList<T extends Order | Trade>(raw: unknown, uid: string | undefined
 function isTruncated(rawCount: number, headers: Headers, limit: number): boolean {
   if (rawCount >= limit) return true;
   const total = headers.get('x-pagination-total');
-  if (total !== null && (!/^\d+$/.test(total) || Number(total) > rawCount)) return true;
+  if (total !== null && (!/^\d+$/.test(total) || Number(total) !== rawCount)) return true;
   const offset = headers.get('x-pagination-offset');
   if (offset !== null && offset !== '0') return true;
   const pageLimit = headers.get('x-pagination-limit');

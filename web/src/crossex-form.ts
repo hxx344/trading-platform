@@ -218,13 +218,22 @@ export function formatDecimal(
   try { d = new Decimal(value); } catch { return '—'; }
   if (!d.isFinite()) return '—';
   if (d.isZero()) return '0';
-  let effDigits = digits;
-  if (digits > 0 && d.abs().lt(new Decimal(10).pow(-digits))) {
-    effDigits = opts.minPrecision ?? Math.max(digits, 10);
+  const abs = d.abs();
+  const sign = d.isNegative() ? '-' : opts.signed ? '+' : '';
+  let rounded: InstanceType<typeof Decimal>;
+  if (digits > 0 && abs.lt(new Decimal(10).pow(-digits))) {
+    if (-abs.e > 18) return sign + abs.toSignificantDigits(3).toExponential();
+    const needed = Math.max(-abs.e + 2, opts.minPrecision ?? 0);
+    rounded = d.toDecimalPlaces(Math.min(needed, 20));
+    if (rounded.isZero()) return sign + abs.toSignificantDigits(3).toExponential();
+  } else {
+    rounded = d.toDecimalPlaces(digits);
+    if (rounded.isZero()) {
+      if (-abs.e > 18) return sign + abs.toSignificantDigits(3).toExponential();
+      rounded = d.toDecimalPlaces(Math.min(-abs.e + 2, 20));
+      if (rounded.isZero()) return sign + abs.toSignificantDigits(3).toExponential();
+    }
   }
-  const rounded = d.toDecimalPlaces(effDigits);
-  if (rounded.isZero()) return '0';
-  const sign = rounded.isNegative() ? '-' : opts.signed ? '+' : '';
   const [intRaw, fracRaw] = rounded.abs().toFixed().split('.');
   const intPart = intRaw.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
   const fracPart = fracRaw ? fracRaw.replace(/0+$/, '') : '';
@@ -236,9 +245,10 @@ export function formatFee(fee?: string | null, coin?: string | null, feeRate?: s
   let d: InstanceType<typeof Decimal>;
   try { d = new Decimal(fee); } catch { return '—'; }
   if (!d.isFinite()) return '—';
-  const amountText = formatDecimal(fee, 6, { minPrecision: 10 });
+  const amountText = formatDecimal(fee, 6);
   if (amountText === '—') return '—';
-  const coinText = coin ? ' ' + coin : d.isZero() ? '' : ' 未知币种';
+  const normCoin = typeof coin === 'string' ? coin.trim().toUpperCase() : '';
+  const coinText = normCoin ? ' ' + normCoin : d.isZero() ? '' : ' 未知币种';
   let rateText = '';
   if (feeRate != null && feeRate !== '') {
     try {
@@ -252,18 +262,39 @@ export function formatFee(fee?: string | null, coin?: string | null, feeRate?: s
 }
 
 export function formatFeeSummary(fee: FeeSummary, emptyZero = true): string {
-  const parts: string[] = [];
+  const items: Array<{ text: string; negative: boolean }> = [];
   for (const [coin, amount] of Object.entries(fee.byCoin)) {
-    const formatted = formatDecimal(amount, 6, { minPrecision: 10 });
-    if (formatted !== '—') parts.push(`${formatted} ${coin}`);
+    const formatted = formatDecimal(amount, 6);
+    if (formatted === '—') continue;
+    if (formatted.startsWith('-')) {
+      items.push({ text: `${formatted.slice(1)} ${coin}`, negative: true });
+    } else {
+      items.push({ text: `${formatted} ${coin}`, negative: false });
+    }
   }
   if (fee.hasUnknownCoin) {
-    parts.push(fee.unknownCoinAmount !== null
-      ? `${formatDecimal(fee.unknownCoinAmount, 6, { minPrecision: 10 })} 未知币种`
-      : '未知币种');
+    if (fee.unknownCoinAmount !== null) {
+      const formatted = formatDecimal(fee.unknownCoinAmount, 6);
+      if (formatted !== '—') {
+        if (formatted.startsWith('-')) {
+          items.push({ text: `${formatted.slice(1)} 未知币种`, negative: true });
+        } else {
+          items.push({ text: `${formatted} 未知币种`, negative: false });
+        }
+      } else {
+        items.push({ text: '未知币种', negative: false });
+      }
+    } else {
+      items.push({ text: '未知币种', negative: false });
+    }
   }
-  if (!parts.length) return fee.complete ? (emptyZero ? '0' : '—') : '—';
-  return parts.join(' + ') + (fee.complete ? '' : '（部分缺费）');
+  if (!items.length) return fee.complete ? (emptyZero ? '0' : '—') : '—';
+  const joined = items.map((item, idx) =>
+    idx === 0
+      ? (item.negative ? '-' : '') + item.text
+      : (item.negative ? ' - ' : ' + ') + item.text,
+  ).join('');
+  return joined + (fee.complete ? '' : '（部分缺费）');
 }
 
 export function costUnavailableText(reason: CostUnavailableReason | null): string | null {

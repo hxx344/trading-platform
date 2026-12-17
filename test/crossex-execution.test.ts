@@ -2517,25 +2517,103 @@ test('CrossEx 未决杠杆期间运行或暂停只减平仓任务时，调度按
   assert.equal(state.pendingLeverage, null);
 });
 
-test('CrossEx state 透传历史截断标记，并在未加载、失败或并发变更失效时重置为 false', async t => {
+test('CrossEx state 透传历史截断标记，并在未加载、失败、并发合并与并发变更失效时正确重置', async t => {
   const f = await fixture(t);
-  f.flags.reads.history = async () => ({
-    orders: [], trades: [], ordersTruncated: true, tradesTruncated: true,
-  });
-  const loaded = await f.service.state('BINANCE', subject, { history: true });
-  assert.equal(loaded.historyLoaded, true);
-  assert.equal(loaded.ordersTruncated, true);
-  assert.equal(loaded.tradesTruncated, true);
 
+  // 1. Concurrent coalescing (inflightStates) shares one history read and preserves truncation flags
+  let historyCalls = 0;
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+  f.flags.reads.history = async () => {
+    historyCalls++;
+    await firstGate;
+    return { orders: [], trades: [], ordersTruncated: true, tradesTruncated: true };
+  };
+  const p1 = f.service.state('BINANCE', subject, { history: true });
+  const p2 = f.service.state('BINANCE', subject, { history: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(historyCalls, 1);
+  releaseFirst();
+  const [loaded1, loaded2] = await Promise.all([p1, p2]);
+  assert.equal(loaded1.historyLoaded, true);
+  assert.equal(loaded1.ordersTruncated, true);
+  assert.equal(loaded1.tradesTruncated, true);
+  assert.equal(loaded2.ordersTruncated, true);
+  assert.equal(loaded2.tradesTruncated, true);
+
+  // 2. history: false resets truncation flags to false
   const skipped = await f.service.state('BINANCE', subject, { history: false });
   assert.equal(skipped.historyLoaded, false);
   assert.equal(skipped.ordersTruncated, false);
   assert.equal(skipped.tradesTruncated, false);
 
+  // 3. history() failure resets truncation flags to false
   f.flags.reads.history = async () => { throw new Error('CrossEx 历史读取超时'); };
   const failed = await f.service.state('BINANCE', subject, { history: true });
   assert.equal(failed.historyLoaded, false);
   assert.equal(failed.ordersTruncated, false);
   assert.equal(failed.tradesTruncated, false);
   assert.match(failed.historyError!, /超时/);
+
+  // 4. Single mid-read revision bump triggers one retry and adopts fresh truncation flags
+  let revAttempt = 0;
+  f.flags.reads.history = async () => {
+    revAttempt++;
+    if (revAttempt === 1) {
+      const s = await f.service.state('BINANCE', subject, { history: false });
+      await f.send('leverage', {
+        uid: '42', venue: 'BINANCE', expectedPosition: '0', revision: s.revision, expectedLeverage: '20', leverage: '15',
+      }, 'rev-bump-1');
+      return { orders: [], trades: [], ordersTruncated: true, tradesTruncated: true };
+    }
+    return { orders: [], trades: [], ordersTruncated: false, tradesTruncated: false };
+  };
+  const retried = await f.service.state('BINANCE', subject, { history: true });
+  assert.equal(revAttempt, 2);
+  assert.equal(retried.historyLoaded, true);
+  assert.equal(retried.ordersTruncated, false);
+  assert.equal(retried.tradesTruncated, false);
+
+  // 5. Persistent mid-read revision bump exhausts retry and resets truncation flags to false
+  let bumpIdx = 0;
+  f.flags.reads.history = async () => {
+    bumpIdx++;
+    const s = await f.service.state('BINANCE', subject, { history: false });
+    const nextLev = bumpIdx % 2 === 1 ? '10' : '15';
+    const curLev = bumpIdx % 2 === 1 ? '15' : '10';
+    await f.send('leverage', {
+      uid: '42', venue: 'BINANCE', expectedPosition: '0', revision: s.revision, expectedLeverage: curLev, leverage: nextLev,
+    }, 'rev-bump-loop-' + bumpIdx);
+    return { orders: [], trades: [], ordersTruncated: true, tradesTruncated: true };
+  };
+  const invalidated = await f.service.state('BINANCE', subject, { history: true });
+  assert.equal(bumpIdx, 2);
+  assert.equal(invalidated.historyLoaded, false);
+  assert.equal(invalidated.ordersTruncated, false);
+  assert.equal(invalidated.tradesTruncated, false);
+  assert.match(invalidated.historyError!, /正在变化/);
+
+  // 6. Outer privateView error (e.g. clientFactory throws before account/history settle) resets flags to false
+  const dir = mkdtempSync(join(tmpdir(), 'tp-cross-outer-'));
+  const tNow = 1_797_512_500_000;
+  const q = (venue: Venue): Quote => ({
+    venue, at: tNow, bid: '9.99', ask: '10', bids: [['9.99', '10000']], asks: [['10', '10000']],
+    mark: '10', markAt: tNow, capacity: null, capacityAt: tNow, capacityError: null,
+    funding: '0', nextFunding: tNow + 90_000, ruleAt: tNow, error: null,
+    rule: { min: '0.1', minNotional: '5', step: '0.1', maxLimit: '50000', maxMarket: '1000', tick: '0.001',
+      defaultLeverage: '5', tiers: [{ min: '0', max: '999999', leverage: '25', maintenance: '0.01', deduction: '0' }] },
+  });
+  const svc = openCrossEx({
+    dir, now: () => tNow, assertWriter() {},
+    holdLocks: async () => ({ release() {} }),
+    market: { read: async short => ({ gate: q('GATE'), short: q(short) }) },
+    clientFactory: () => { throw new Error('客户端初始化失败'); },
+  });
+  t.after(() => { svc.close(); rmSync(dir, { recursive: true, force: true }); });
+  saveCredentials(dir, credentials);
+  const outerErr = await svc.state('BINANCE', subject, { history: true });
+  assert.equal(outerErr.historyLoaded, false);
+  assert.equal(outerErr.ordersTruncated, false);
+  assert.equal(outerErr.tradesTruncated, false);
+  assert.match(outerErr.historyError!, /账户锁/);
 });

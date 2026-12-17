@@ -110,7 +110,9 @@ test('逐笔残缺或缺失时回退终态委托并校核 executedAmount，绝�
   assert.equal(pair.gate.source, 'order');
   assert.equal(pair.short.source, 'order');
   assert.equal(pair.buyNotional, '100.05');
+  assert.equal(pair.gatePrice, '10.005');
   assert.equal(pair.sellNotional, '100.2');
+  assert.equal(pair.shortPrice, '10.02');
   assert.equal(pair.spreadLoss, '-0.15');
   assert.deepEqual(pair.fee.byCoin, { USDT: '0.11' });
   assert.equal(pair.totalCostUsdt, '-0.04');
@@ -248,4 +250,157 @@ test('多币种手续费、未知币种非零费、零费省略币种与矛盾�
   ]);
   assert.equal(combined.hasUnknownCoin, true);
   assert.equal(combined.unknownCoinAmount, null);
+});
+
+test('无 orderId 的匿名/重名 text 逐笔绝不双倍计数，零成交 text 冲突、跨所同 orderId 孤立与跨时段 text 拆分均受控', () => {
+  // 1. Anonymous trades (no orderId/text) alongside matching filled orders must NOT double-count
+  const anonOrders: Order[] = [
+    makeOrder({ id: 'a1', venue: 'GATE', side: 'BUY', qty: '10', average: '10', fee: '0.05', feeCoin: 'USDT', at: T0 }),
+    makeOrder({ id: 'a2', venue: 'BINANCE', side: 'SELL', qty: '10', average: '10.1', fee: '0.05', feeCoin: 'USDT', at: T0 + 200 }),
+  ];
+  const anonTrades: Trade[] = [
+    makeTrade({ id: 'at1', venue: 'GATE', side: 'BUY', qty: '4', price: '10', fee: '0.02', feeCoin: 'USDT', at: T0 }),
+    makeTrade({ id: 'at2', venue: 'GATE', side: 'BUY', qty: '6', price: '10', fee: '0.03', feeCoin: 'USDT', at: T0 + 10 }),
+    makeTrade({ id: 'at3', venue: 'BINANCE', side: 'SELL', qty: '10', price: '10.1', fee: '0.05', feeCoin: 'USDT', at: T0 + 200 }),
+  ];
+  const anonRes = analyzeCrossExHistory(anonOrders, anonTrades);
+  assert.equal(anonRes.pairs.length, 1);
+  assert.equal(anonRes.unmatched.length, 0);
+  assert.equal(anonRes.summary.pairedQty, '10');
+  assert.equal(anonRes.summary.totalSpreadLoss, '-1');
+  assert.deepEqual(anonRes.summary.pairedFees.byCoin, { USDT: '0.1' });
+  assert.equal(anonRes.summary.totalCostUsdt, '-0.9');
+
+  // When orders are empty, anonymous trades still pair legitimately
+  const tradeOnlyAnon = analyzeCrossExHistory([], [
+    makeTrade({ id: 'to1', venue: 'GATE', side: 'BUY', qty: '10', price: '10', fee: '0.05', feeCoin: 'USDT', at: T0 }),
+    makeTrade({ id: 'to2', venue: 'BINANCE', side: 'SELL', qty: '10', price: '10.1', fee: '0.05', feeCoin: 'USDT', at: T0 + 200 }),
+  ]);
+  assert.equal(tradeOnlyAnon.pairs.length, 1);
+  assert.equal(tradeOnlyAnon.summary.pairedQty, '10');
+
+  // 2. Ambiguous shared text ('web') across 2 filled orders + 2 no-orderId trades must NOT create a 3rd orphan leg
+  const ambigRes = analyzeCrossExHistory([
+    makeOrder({ id: 'w1', venue: 'GATE', side: 'BUY', text: 'web', qty: '10', average: '10', fee: '0.05', feeCoin: 'USDT', at: T0 }),
+    makeOrder({ id: 'w2', venue: 'GATE', side: 'BUY', text: 'web', qty: '10', average: '10.1', fee: '0.05', feeCoin: 'USDT', at: T0 + 5_000 }),
+  ], [
+    makeTrade({ id: 'wt1', venue: 'GATE', side: 'BUY', text: 'web', qty: '10', price: '10', fee: '0.05', feeCoin: 'USDT', at: T0 }),
+    makeTrade({ id: 'wt2', venue: 'GATE', side: 'BUY', text: 'web', qty: '10', price: '10.1', fee: '0.05', feeCoin: 'USDT', at: T0 + 5_000 }),
+  ]);
+  assert.equal(ambigRes.pairs.length, 0);
+  assert.equal(ambigRes.unmatched.length, 2);
+  assert.deepEqual(ambigRes.summary.allFees.byCoin, { USDT: '0.1' });
+
+  // 3. Unique no-orderId text matching a filled === '0' order triggers inconsistent (never pairs)
+  const zeroTextConflict = analyzeCrossExHistory([
+    makeOrder({ id: 'z1', venue: 'GATE', side: 'BUY', text: 'cx-zero', status: 'CANCELLED', qty: '10', filled: '0', average: null, at: T0 }),
+    makeOrder({ id: 'z2', venue: 'BINANCE', side: 'SELL', qty: '10', filled: '10', average: '10.1', fee: '0.05', feeCoin: 'USDT', at: T0 + 100 }),
+  ], [
+    makeTrade({ id: 'zt1', venue: 'GATE', side: 'BUY', text: 'cx-zero', qty: '10', price: '10', fee: '0.05', feeCoin: 'USDT', at: T0 }),
+  ]);
+  assert.equal(zeroTextConflict.pairs.length, 0);
+  assert.equal(zeroTextConflict.unmatched.find(u => u.orderId === 'z1')?.reason, 'inconsistent');
+  assert.equal(zeroTextConflict.orderFees.get('z1')?.complete, false);
+
+  // 4. Unique no-orderId text matching a filled > 0 order aggregates split fills cleanly
+  const uniqueTextMatch = analyzeCrossExHistory([
+    makeOrder({ id: 'u1', venue: 'GATE', side: 'BUY', text: 'cx-uniq', qty: '10', filled: '10', average: '10.03', at: T0 }),
+    makeOrder({ id: 'u2', venue: 'BINANCE', side: 'SELL', text: 'cx-uniq-s', qty: '10', filled: '10', average: '10.05', fee: '0.05', feeCoin: 'USDT', at: T0 + 300 }),
+  ], [
+    makeTrade({ id: 'ut1', venue: 'GATE', side: 'BUY', text: 'cx-uniq', qty: '4', price: '10.00', fee: '0.02', feeCoin: 'USDT', at: T0 }),
+    makeTrade({ id: 'ut2', venue: 'GATE', side: 'BUY', text: 'cx-uniq', qty: '6', price: '10.05', fee: '0.03', feeCoin: 'USDT', at: T0 + 100 }),
+  ]);
+  assert.equal(uniqueTextMatch.pairs.length, 1);
+  assert.equal(uniqueTextMatch.pairs[0].gate.source, 'trades');
+  assert.deepEqual(uniqueTextMatch.pairs[0].fee.byCoin, { USDT: '0.1' });
+
+  // 5. Cross-venue orphan trades sharing the same orderId are flagged inconsistent
+  const crossVenueOid = analyzeCrossExHistory([], [
+    makeTrade({ id: 'co1', orderId: 'same-oid', venue: 'GATE', side: 'BUY', qty: '5', price: '10', fee: '0.02', feeCoin: 'USDT', at: T0 }),
+    makeTrade({ id: 'co2', orderId: 'same-oid', venue: 'BINANCE', side: 'SELL', qty: '5', price: '10.1', fee: '0.02', feeCoin: 'USDT', at: T0 + 50 }),
+  ]);
+  assert.equal(crossVenueOid.pairs.length, 0);
+  assert.equal(crossVenueOid.unmatched.length, 1);
+  assert.equal(crossVenueOid.unmatched[0].reason, 'inconsistent');
+  assert.equal(crossVenueOid.unmatched[0].fee.complete, false);
+
+  // 6. Orphan text trades with different sides or >60s apart do NOT falsely merge into one leg
+  const splitTxtOrphans = analyzeCrossExHistory([], [
+    makeTrade({ id: 'st1', venue: 'GATE', side: 'BUY', text: 'web', qty: '5', price: '10', fee: '0.02', feeCoin: 'USDT', at: T0 }),
+    makeTrade({ id: 'st2', venue: 'GATE', side: 'SELL', text: 'web', qty: '5', price: '10.2', fee: '0.02', feeCoin: 'USDT', at: T0 + 100 }),
+    makeTrade({ id: 'st3', venue: 'GATE', side: 'BUY', text: 'web', qty: '5', price: '10.3', fee: '0.02', feeCoin: 'USDT', at: T0 + 120_000 }),
+  ]);
+  assert.equal(splitTxtOrphans.unmatched.length, 3);
+});
+
+test('同币种非 USDT 正负抵消归零、活动挂单禁配对、跨所交错批次、同毫秒批次、回退选费与去重', () => {
+  // 1. Same non-USDT coin (+0.02 GT + -0.02 GT) nets to 0 => hasNonUsdt = false, totalCostUsdt valid
+  const nettedGt = analyzeCrossExHistory([
+    makeOrder({ id: 'gt1', venue: 'GATE', side: 'BUY', qty: '10', average: '10.0', fee: '0.02', feeCoin: 'GT', at: T0 }),
+    makeOrder({ id: 'gt2', venue: 'BINANCE', side: 'SELL', qty: '10', average: '10.05', fee: '-0.02', feeCoin: 'GT', at: T0 + 100 }),
+  ], []);
+  assert.equal(nettedGt.pairs.length, 1);
+  assert.deepEqual(nettedGt.pairs[0].fee.byCoin, {});
+  assert.equal(nettedGt.pairs[0].fee.hasNonUsdt, false);
+  assert.equal(nettedGt.pairs[0].costUnavailableReason, null);
+  assert.equal(nettedGt.pairs[0].totalCostUsdt, '-0.5');
+
+  // Also works across pairs via combineFeeSummaries
+  const multiPairNet = analyzeCrossExHistory([
+    makeOrder({ id: 'mp1', venue: 'GATE', side: 'BUY', qty: '10', average: '10.0', fee: '0.02', feeCoin: 'GT', at: T0 }),
+    makeOrder({ id: 'mp2', venue: 'BINANCE', side: 'SELL', qty: '10', average: '10.0', fee: '0.05', feeCoin: 'USDT', at: T0 + 100 }),
+    makeOrder({ id: 'mp3', venue: 'GATE', side: 'BUY', qty: '10', average: '10.0', fee: '-0.02', feeCoin: 'GT', at: T0 + 40_000 }),
+    makeOrder({ id: 'mp4', venue: 'BINANCE', side: 'SELL', qty: '10', average: '10.0', fee: '0.05', feeCoin: 'USDT', at: T0 + 40_100 }),
+  ], []);
+  assert.equal(multiPairNet.pairs.length, 2);
+  assert.deepEqual(multiPairNet.summary.pairedFees.byCoin, { USDT: '0.1' });
+  assert.equal(multiPairNet.summary.pairedFees.hasNonUsdt, false);
+  assert.equal(multiPairNet.summary.totalCostUsdt, '0.1');
+
+  // 2. Active openOrders (PARTIALLY_FILLED) trades excluded from auto-pairing as non-terminal
+  const activeOpen: Order = makeOrder({
+    id: 'open-1', venue: 'GATE', side: 'BUY', qty: '20', filled: '10', average: '10.0',
+    status: 'PARTIALLY_FILLED', terminal: false, at: T0,
+  });
+  const withOpen = analyzeCrossExHistory([
+    makeOrder({ id: 's-open', venue: 'BINANCE', side: 'SELL', qty: '10', average: '10.1', fee: '0.05', feeCoin: 'USDT', at: T0 + 100 }),
+  ], [
+    makeTrade({ id: 'to-open', orderId: 'open-1', venue: 'GATE', side: 'BUY', qty: '10', price: '10.0', fee: '0.05', feeCoin: 'USDT', at: T0 }),
+  ], { openOrders: [activeOpen] });
+  assert.equal(withOpen.pairs.length, 0);
+  const openLeg = withOpen.unmatched.find(u => u.orderId === 'open-1');
+  assert.equal(openLeg?.reason, 'non-terminal');
+  assert.equal(openLeg?.fee.complete, false);
+
+  // 3. Interleaved Binance/OKX same-qty, same-ms batch, residual short leg, chooseOrderLegFee fallback, and dedup
+  const orderWithFee = makeOrder({ id: 'cf1', venue: 'GATE', side: 'BUY', qty: '10', average: '10', fee: '0.05', feeCoin: 'USDT', at: T0 });
+  const shortBn = makeOrder({ id: 'cf2', venue: 'BINANCE', side: 'SELL', qty: '10', average: '10.1', fee: '0.05', feeCoin: 'USDT', at: T0 });
+  const residualShort = makeOrder({ id: 'cf-res', venue: 'BINANCE', side: 'SELL', qty: '10', average: '10.05', fee: '0.05', feeCoin: 'USDT', at: T0 + 2_000 });
+  const gate2 = makeOrder({ id: 'cf3', venue: 'GATE', side: 'BUY', qty: '10', average: '10.2', fee: '0.05', feeCoin: 'USDT', at: T0 + 5_000 });
+  const shortOkx = makeOrder({ id: 'cf4', venue: 'OKX', side: 'SELL', qty: '10', average: '10.3', fee: '0.05', feeCoin: 'USDT', at: T0 + 5_200 });
+  // Trade for cf1 lacks feeCoin -> chooseOrderLegFee falls back to orderFee (known USDT)
+  const cfTrade = makeTrade({ id: 'cft1', orderId: 'cf1', venue: 'GATE', side: 'BUY', qty: '10', price: '10', fee: '0.05', at: T0 });
+  const complex = analyzeCrossExHistory(
+    [orderWithFee, orderWithFee, shortBn, residualShort, gate2, shortOkx],
+    [cfTrade, cfTrade],
+  );
+  assert.equal(complex.pairs.length, 2);
+  assert.equal(complex.unmatched.length, 1);
+  assert.equal(complex.unmatched[0].orderId, 'cf-res');
+  const [pOkx, pBn] = complex.pairs;
+  assert.equal(pOkx.shortVenue, 'OKX');
+  assert.equal(pBn.shortVenue, 'BINANCE');
+  assert.equal(pBn.gapMs, 0);
+  assert.equal(pBn.gate.source, 'order');
+  assert.deepEqual(pBn.gate.fee.byCoin, { USDT: '0.05' });
+
+  // 4. Order with mismatched trade venue/side marks orderInconsistent and propagates complete:false to orderFees
+  const mismatch = analyzeCrossExHistory([
+    makeOrder({ id: 'mm1', venue: 'GATE', side: 'BUY', qty: '10', average: '10', fee: '0.05', feeCoin: 'USDT', at: T0 }),
+  ], [
+    makeTrade({ id: 'mmt1', orderId: 'mm1', venue: 'BINANCE', side: 'SELL', qty: '10', price: '10', fee: '0.05', feeCoin: 'USDT', at: T0 }),
+  ]);
+  assert.equal(mismatch.pairs.length, 0);
+  assert.equal(mismatch.unmatched[0].reason, 'inconsistent');
+  assert.equal(mismatch.orderFees.get('mm1')?.complete, false);
 });

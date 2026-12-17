@@ -903,27 +903,51 @@ test('CrossEx 历史失败与在途态、展开保预览、确认窗过期与切
 
 test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、缺费降级、残腿与截断提示，1280 / 390', async t => {
   const browser = await launchBrowser();
+  t.after(async () => browser.close());
   const now = Date.now();
+  const openOrder = {
+    id: '201', venue: 'GATE', side: 'BUY', qty: '30', price: '10.00', reduceOnly: false, text: 'cx-open-partial',
+    status: 'PARTIALLY_FILLED', terminal: false, filled: '10', average: '10.00', at: now - 1_500, fee: '0.04', feeCoin: 'USDT',
+  };
   const baseOrders = [
     // Batch 1 (open): Gate buy 100 @ 10.01 (notional 1001, fee from split trades: +0.30 - 0.05 = 0.25 USDT)
     // Binance sell 100 @ 10.00 (notional 1000, fee 0.50 USDT) => spreadLoss +1 USDT, total fee 0.75 USDT, totalCost +1.75 USDT
     {
       id: '101', venue: 'GATE', side: 'BUY', qty: '100', price: '10.05', reduceOnly: false, text: 'cx-open-g',
-      status: 'FILLED', terminal: true, filled: '100', average: '10.01', at: now - 30_000,
+      status: 'FILLED', terminal: true, filled: '100', average: '10.01', at: now - 50_000,
     },
     {
       id: '102', venue: 'BINANCE', side: 'SELL', qty: '100', price: '9.99', reduceOnly: false, text: 'cx-open-b',
-      status: 'FILLED', terminal: true, filled: '100', average: '10.00', at: now - 29_500, fee: '0.5', feeCoin: 'USDT',
+      status: 'FILLED', terminal: true, filled: '100', average: '10.00', at: now - 49_500, fee: '0.5', feeCoin: 'USDT',
     },
     // Batch 2 (close): Gate sell 50 @ 10.10 (505, fee 0.02 GT), OKX buy 50 @ 10.00 (500, fee 0.25 USDT)
     // => spreadLoss -5 USDT (gain), non-USDT fee => totalCost unavailable
     {
       id: '103', venue: 'GATE', side: 'SELL', qty: '50', price: '10.05', reduceOnly: true, text: 'cx-close-g',
-      status: 'FILLED', terminal: true, filled: '50', average: '10.10', at: now - 10_000, fee: '0.02', feeCoin: 'GT',
+      status: 'FILLED', terminal: true, filled: '50', average: '10.10', at: now - 30_000, fee: '0.02', feeCoin: 'GT',
     },
     {
       id: '104', venue: 'OKX', side: 'BUY', qty: '50', price: '10.05', reduceOnly: true, text: 'cx-close-o',
-      status: 'FILLED', terminal: true, filled: '50', average: '10.00', at: now - 9_600, fee: '0.25', feeCoin: 'USDT',
+      status: 'FILLED', terminal: true, filled: '50', average: '10.00', at: now - 29_600, fee: '0.25', feeCoin: 'USDT',
+    },
+    // Batch 3 (open, missing fee on Binance leg): Gate buy 10 @ 10.00 (100, fee 0.05 USDT), Binance sell 10 @ 10.00 (100, no fee)
+    // => spreadLoss 0, fee 0.05 USDT（部分缺费）, cost unavailable ('missing-fee')
+    {
+      id: '106', venue: 'GATE', side: 'BUY', qty: '10', price: '10.00', reduceOnly: false, text: 'cx-mf-g',
+      status: 'FILLED', terminal: true, filled: '10', average: '10.00', at: now - 20_000, fee: '0.05', feeCoin: 'USDT',
+    },
+    {
+      id: '107', venue: 'BINANCE', side: 'SELL', qty: '10', price: '10.00', reduceOnly: false, text: 'cx-mf-b',
+      status: 'FILLED', terminal: true, filled: '10', average: '10.00', at: now - 19_800,
+    },
+    // Batch 4 (open, unknown feeCoin): Gate buy 5 @ 10.00 (50, fee 0.01 no coin), OKX sell 5 @ 10.00 (50, fee 0.02 USDT)
+    {
+      id: '108', venue: 'GATE', side: 'BUY', qty: '5', price: '10.00', reduceOnly: false, text: 'cx-unk-g',
+      status: 'FILLED', terminal: true, filled: '5', average: '10.00', at: now - 10_000, fee: '0.01',
+    },
+    {
+      id: '109', venue: 'OKX', side: 'SELL', qty: '5', price: '10.00', reduceOnly: false, text: 'cx-unk-o',
+      status: 'FILLED', terminal: true, filled: '5', average: '10.00', at: now - 9_800, fee: '0.02', feeCoin: 'USDT',
     },
     // Unmatched residual leg (no matching short leg)
     {
@@ -932,13 +956,20 @@ test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、
     },
   ];
   const baseTrades = [
-    { id: 't101a', orderId: '101', venue: 'GATE', side: 'BUY', qty: '60', price: '10.00', at: now - 30_100, fee: '0.3', feeCoin: 'USDT', feeRate: '0.0005', role: 'TAKER' },
-    { id: 't101b', orderId: '101', venue: 'GATE', side: 'BUY', qty: '40', price: '10.025', at: now - 30_000, fee: '-0.05', feeCoin: 'USDT', feeRate: '-0.0001', role: 'MAKER' },
-    { id: 't102', orderId: '102', venue: 'BINANCE', side: 'SELL', qty: '100', price: '10.00', at: now - 29_500, fee: '0.5', feeCoin: 'USDT', feeRate: '0.0005', role: 'TAKER' },
-    { id: 't103', orderId: '103', venue: 'GATE', side: 'SELL', qty: '50', price: '10.10', at: now - 10_000, fee: '0.02', feeCoin: 'GT', role: 'TAKER' },
-    { id: 't104', orderId: '104', venue: 'OKX', side: 'BUY', qty: '50', price: '10.00', at: now - 9_600, fee: '0.25', feeCoin: 'USDT', role: 'TAKER' },
+    { id: 't101a', orderId: '101', venue: 'GATE', side: 'BUY', qty: '60', price: '10.00', at: now - 50_100, fee: '0.3', feeCoin: 'USDT', feeRate: '0.0005', role: 'TAKER' },
+    { id: 't101b', orderId: '101', venue: 'GATE', side: 'BUY', qty: '40', price: '10.025', at: now - 50_000, fee: '-0.05', feeCoin: 'USDT', feeRate: '-0.0001', role: 'MAKER' },
+    { id: 't102', orderId: '102', venue: 'BINANCE', side: 'SELL', qty: '100', price: '10.00', at: now - 49_500, fee: '0.5', feeCoin: 'USDT', feeRate: '0.0005', role: 'TAKER' },
+    { id: 't103', orderId: '103', venue: 'GATE', side: 'SELL', qty: '50', price: '10.10', at: now - 30_000, fee: '0.02', feeCoin: 'GT', role: 'TAKER' },
+    { id: 't104', orderId: '104', venue: 'OKX', side: 'BUY', qty: '50', price: '10.00', at: now - 29_600, fee: '0.25', feeCoin: 'USDT', role: 'TAKER' },
+    { id: 't106', orderId: '106', venue: 'GATE', side: 'BUY', qty: '10', price: '10.00', at: now - 20_000, fee: '0.05', feeCoin: 'USDT', role: 'TAKER' },
+    { id: 't107', orderId: '107', venue: 'BINANCE', side: 'SELL', qty: '10', price: '10.00', at: now - 19_800, role: 'TAKER' },
+    { id: 't108', orderId: '108', venue: 'GATE', side: 'BUY', qty: '5', price: '10.00', at: now - 10_000, fee: '0.01', role: 'TAKER' },
+    { id: 't109', orderId: '109', venue: 'OKX', side: 'SELL', qty: '5', price: '10.00', at: now - 9_800, fee: '0.02', feeCoin: 'USDT', role: 'TAKER' },
     { id: 't105', orderId: '105', venue: 'GATE', side: 'BUY', qty: '20', price: '10.00', at: now - 2_000, fee: '0.1', feeCoin: 'USDT', role: 'TAKER' },
+    // Partial fill of active openOrder (id 201) -> excluded from pairing as non-terminal!
+    { id: 't201', orderId: '201', venue: 'GATE', side: 'BUY', qty: '10', price: '10.00', at: now - 1_500, fee: '0.04', feeCoin: 'USDT', role: 'TAKER' },
   ];
+  let mode = 'setup';
   let service;
   const site = await serve(t, h => {
     service = openCrossEx({
@@ -951,11 +982,23 @@ test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、
             at: now, uid: '8899', available: '100000', initialMargin: '0', equity: '100000',
             leverage: { GATE: '25', BINANCE: '20', OKX: '12' },
             positions: { GATE: '0', BINANCE: '0', OKX: '0' },
-            risks: {}, openOrders: [], openBlocked: null,
+            risks: {}, openOrders: mode === 'full' ? [openOrder] : [], openBlocked: null,
           };
         },
         async history() {
-          return { orders: baseOrders, trades: baseTrades, ordersTruncated: false, tradesTruncated: true };
+          if (mode === 'unmatched-order-only') {
+            return {
+              orders: [baseOrders[8]], trades: [],
+              ordersTruncated: false, tradesTruncated: false,
+            };
+          }
+          if (mode === 'empty-truncated') {
+            return {
+              orders: [], trades: [],
+              ordersTruncated: true, tradesTruncated: true,
+            };
+          }
+          return { orders: baseOrders, trades: baseTrades, ordersTruncated: true, tradesTruncated: true };
         },
         async setLeverage() {},
         async place() { throw new Error('unused'); },
@@ -975,17 +1018,23 @@ test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、
     bindingVersion: (await service.state('BINANCE')).bindingVersion,
     credentials: { key: 'fixture-key', secret: 'fixture-secret' },
   }, 'hist-session');
-  t.after(async () => browser.close());
+  mode = 'full';
 
   const page = await openPage(t, browser, site, viewport);
   await page.goto(site.origin + '/#/crossex');
   await page.getByRole('button', { name: '账户与杠杆', exact: true }).click();
   await page.getByText('Gate CrossEx · UID 8899').waitFor();
   await page.locator('.cx-history > summary').click();
-  await page.locator('.cx-history > summary').getByText('当前挂单 0 · 委托 5 · 成交 6').waitFor();
+  await page.locator('.cx-history > summary').getByText('当前挂单 1 · 委托 9 · 成交 11').waitFor();
 
-  // Orders tab displays resolved fee column (order 101 resolves 0.25 USDT from its two fills)
+  // Open orders tab renders fee column on PARTIALLY_FILLED open order
+  const openRow201 = page.locator('.cx-history tbody tr').filter({ hasText: '201 / cx-open-partial' });
+  await openRow201.waitFor();
+  assert.match(await openRow201.innerText(), /0\.04 USDT/);
+
+  // Orders tab displays truncation callout + resolved fee column (order 101 resolves 0.25 USDT from its two fills)
   await page.getByRole('button', { name: '近期委托', exact: true }).click();
+  assert.match(await page.locator('.cx-history').innerText(), /历史委托已达单页 100 条上限/);
   const orderRow101 = page.locator('.cx-history tbody tr').filter({ hasText: '101 / cx-open-g' });
   await orderRow101.waitFor();
   assert.match(await orderRow101.innerText(), /0\.25 USDT/);
@@ -994,31 +1043,52 @@ test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、
   await page.getByRole('button', { name: '近期成交', exact: true }).click();
   await page.locator('.cx-history-metrics').waitFor();
   const historyText = await page.locator('.cx-history').innerText();
-  assert.match(historyText, /逐笔成交已达单页 100 条上限/);
-  assert.match(historyText, /1 笔未配对单腿成交/);
-  assert.match(historyText, /单腿手续费 0\.1 USDT/);
-  assert.match(historyText, /2 批 · 150 股/);
+  assert.match(historyText, /历史委托、逐笔成交已达单页 100 条上限/);
+  assert.match(historyText, /2 笔未配对单腿成交/);
+  assert.match(historyText, /4 批 · 165 股/);
   assert.match(historyText, /-4 USDT/);
-  assert.match(historyText, /1 USDT \+ 0\.02 GT/);
-  assert.match(historyText, /含非 USDT 手续费/);
+  assert.match(historyText, /1\.07 USDT \+ 0\.02 GT \+ 0\.01 未知币种（部分缺费）/);
+  assert.match(historyText, /缺少部分手续费/);
 
   const pairRows = page.locator('.cx-history table.cx-pairs tbody tr');
-  assert.equal(await pairRows.count(), 2);
-  // Row 0: close OKX (-5 USDT spread gain, 0.25 USDT + 0.02 GT, cost unavailable)
-  const closeText = await pairRows.nth(0).innerText();
+  assert.equal(await pairRows.count(), 4);
+  // Row 0: unknown feeCoin batch
+  const unkText = await pairRows.nth(0).innerText();
+  assert.match(unkText, /0\.02 USDT \+ 0\.01 未知币种/);
+  assert.match(unkText, /存在未知币种手续费/);
+  // Row 1: missing fee batch
+  const mfText = await pairRows.nth(1).innerText();
+  assert.match(mfText, /0\.05 USDT（部分缺费）/);
+  assert.match(mfText, /缺少部分手续费/);
+  // Row 2: close OKX (-5 USDT spread gain, 0.25 USDT + 0.02 GT, cost unavailable)
+  const closeText = await pairRows.nth(2).innerText();
   assert.match(closeText, /平仓 · OKX/);
   assert.match(closeText, /-5 USDT/);
   assert.match(closeText, /0\.25 USDT \+ 0\.02 GT/);
   assert.match(closeText, /含非 USDT 手续费/);
-  // Row 1: open Binance (+1 USDT spread loss, 0.75 USDT fee, +1.75 USDT total cost)
-  const openText = await pairRows.nth(1).innerText();
+  // Row 3: open Binance (+1 USDT spread loss, 0.75 USDT fee, +1.75 USDT total cost)
+  const openText = await pairRows.nth(3).innerText();
   assert.match(openText, /开仓 · Binance/);
   assert.match(openText, /\+1 USDT/);
   assert.match(openText, /0\.75 USDT/);
   assert.match(openText, /\+1\.75 USDT/);
 
+  // Verify computed CSS colors actually apply to .cx-up / .cx-down inside metrics & pair table (not overridden by defaults)
+  const colors = await page.evaluate(() => {
+    const metricDefault = getComputedStyle(document.querySelector('.cx-history-metrics .cx-metric strong:not(.cx-up):not(.cx-down)')).color;
+    const metricUp = getComputedStyle(document.querySelector('.cx-history-metrics strong.cx-up')).color;
+    const tdDefault = getComputedStyle(document.querySelector('table.cx-pairs tbody td:first-child')).color;
+    const tdUp = getComputedStyle(document.querySelector('table.cx-pairs tbody td.cx-up')).color;
+    const tdDown = getComputedStyle(document.querySelector('table.cx-pairs tbody td.cx-down')).color;
+    return { metricDefault, metricUp, tdDefault, tdUp, tdDown };
+  });
+  assert.notEqual(colors.metricUp, colors.metricDefault);
+  assert.notEqual(colors.tdUp, colors.tdDefault);
+  assert.notEqual(colors.tdDown, colors.tdDefault);
+  assert.notEqual(colors.tdUp, colors.tdDown);
+
   const tradeRows = page.locator('.cx-history table.cx-trades tbody tr');
-  assert.equal(await tradeRows.count(), 6);
+  assert.equal(await tradeRows.count(), 11);
   const makerRow = tradeRows.filter({ hasText: 't101b / 101' });
   assert.match(await makerRow.innerText(), /-0\.05 USDT \(-1 bp\)/);
   assert.match(await makerRow.innerText(), /Maker/);
@@ -1026,4 +1096,29 @@ test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、
   await layout(page, '1280-history-fees');
   await page.setViewportSize(mobile);
   await layout(page, '390-history-fees');
+
+  // Switch to 0-trade unmatched-order-only mode: must NOT show "暂无成交记录"
+  await page.setViewportSize(viewport);
+  mode = 'unmatched-order-only';
+  await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  await page.locator('.cx-history > summary').getByText('当前挂单 0 · 委托 1 · 成交 0').waitFor();
+  const orderOnlyText = await page.locator('.cx-history').innerText();
+  assert.match(orderOnlyText, /1 笔未配对单腿成交/);
+  assert.match(orderOnlyText, /窗口内手续费/);
+  assert.match(orderOnlyText, /0\.1 USDT/);
+  assert.match(orderOnlyText, /逐笔未返回，以上按委托记录统计/);
+  assert.equal(await page.locator('.cx-history table.cx-pairs').count(), 0);
+  assert.doesNotMatch(orderOnlyText, /暂无成交记录/);
+
+  // Switch to empty-truncated mode (0 KORU rows after 100-row truncation): both tabs show truncation warning
+  mode = 'empty-truncated';
+  await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  await page.locator('.cx-history > summary').getByText('当前挂单 0 · 委托 0 · 成交 0').waitFor();
+  const emptyTradeText = await page.locator('.cx-history').innerText();
+  assert.match(emptyTradeText, /历史委托、逐笔成交已达单页 100 条上限/);
+  assert.match(emptyTradeText, /暂无成交记录/);
+  await page.getByRole('button', { name: '近期委托', exact: true }).click();
+  const emptyOrderText = await page.locator('.cx-history').innerText();
+  assert.match(emptyOrderText, /历史委托已达单页 100 条上限/);
+  assert.match(emptyOrderText, /暂无委托记录/);
 });

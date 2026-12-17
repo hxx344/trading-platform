@@ -251,17 +251,36 @@ test('成交历史手续费、极小额、分币种汇总与差价损失格式�
   assert.equal(formatDecimal('1234.56789', 4, { signed: true }), '+1,234.5679');
   assert.equal(formatDecimal('-0.5', 4, { signed: true }), '-0.5');
   assert.equal(formatDecimal('0', 4, { signed: true }), '0');
+  assert.equal(formatDecimal('-0', 4, { signed: true }), '0');
   assert.equal(formatDecimal('0.0000004', 6, { minPrecision: 10 }), '0.0000004');
+  assert.equal(formatDecimal('1e-12', 4, { signed: true }), '+0.000000000001');
+  assert.equal(formatDecimal('-4e-11', 6), '-0.00000000004');
+  assert.equal(formatDecimal('1e-25', 6, { signed: true }), '+1e-25');
+  assert.equal(formatDecimal('0.00412345', 2), '0.00412');
   assert.equal(formatDecimal('bad', 4), '—');
+  assert.equal(formatDecimal(NaN, 4), '—');
+  assert.equal(formatDecimal(Infinity, 4), '—');
   assert.equal(formatFee('0.0322', 'USDT', '0.0005'), '0.0322 USDT (5 bp)');
   assert.equal(formatFee('-0.000325', 'USDT', '-0.0001'), '-0.000325 USDT (-1 bp)');
   assert.equal(formatFee('0.0000004', 'USDT'), '0.0000004 USDT');
+  assert.equal(formatFee('1e-12'), '0.000000000001 未知币种');
   assert.equal(formatFee('0.02'), '0.02 未知币种');
+  assert.equal(formatFee('0.02', '   '), '0.02 未知币种');
+  assert.equal(formatFee('0.02', 'gt', 'bad'), '0.02 GT');
   assert.equal(formatFee('0'), '0');
   assert.equal(formatFee(undefined, 'USDT'), '—');
   assert.equal(formatFeeSummary({
     byCoin: { USDT: '0.05', GT: '0.02' }, complete: true, hasNonUsdt: true, hasUnknownCoin: false, unknownCoinAmount: null,
   }), '0.05 USDT + 0.02 GT');
+  assert.equal(formatFeeSummary({
+    byCoin: { USDT: '0.05', GT: '-0.02' }, complete: true, hasNonUsdt: true, hasUnknownCoin: false, unknownCoinAmount: null,
+  }), '0.05 USDT - 0.02 GT');
+  assert.equal(formatFeeSummary({
+    byCoin: { USDT: '0.05' }, complete: true, hasNonUsdt: false, hasUnknownCoin: true, unknownCoinAmount: '0.02',
+  }), '0.05 USDT + 0.02 未知币种');
+  assert.equal(formatFeeSummary({
+    byCoin: {}, complete: true, hasNonUsdt: false, hasUnknownCoin: true, unknownCoinAmount: null,
+  }), '未知币种');
   assert.equal(formatFeeSummary({
     byCoin: { USDT: '0.05' }, complete: false, hasNonUsdt: false, hasUnknownCoin: false, unknownCoinAmount: null,
   }), '0.05 USDT（部分缺费）');
@@ -271,6 +290,9 @@ test('成交历史手续费、极小额、分币种汇总与差价损失格式�
   assert.equal(formatFeeSummary({
     byCoin: {}, complete: true, hasNonUsdt: false, hasUnknownCoin: false, unknownCoinAmount: null,
   }), '0');
+  assert.equal(formatFeeSummary({
+    byCoin: {}, complete: true, hasNonUsdt: false, hasUnknownCoin: false, unknownCoinAmount: null,
+  }, false), '—');
   assert.equal(costUnavailableText('missing-fee'), '缺少部分手续费');
   assert.equal(costUnavailableText('non-usdt-fee'), '含非 USDT 手续费');
   assert.equal(costUnavailableText('unknown-fee-coin'), '存在未知币种手续费');

@@ -79,16 +79,25 @@ export const SETTING_FIELDS: readonly SettingField[] = [
   { key: 'slippageBps', label: '滑点', unit: '基点', hint: '每次成交在手续费之外再扣的成本', group: 'risk' },
   { key: 'roundMinutes', label: '规划间隔', unit: '分钟', hint: '每隔这么久重新求解一次', group: 'run' },
 ];
-export interface AccountForm { id: string; venue: string; mmrPct: string; maxLeverage: string; takerBps: string }
+export interface AccountForm { clientKey?: string; id: string; venue: string; mmrPct: string; maxLeverage: string; takerBps: string }
 export type SettingsForm = Record<NumericKey, string> & { enabled: boolean; paperAuto: boolean; bases: string; accounts: AccountForm[] };
 
+let nextAccountKey = 1;
+const makeAccountKey = (): string => `fb-acct-${nextAccountKey++}`;
+
 const tidy = (value: number): string => String(Number(value.toPrecision(12)));
-export function settingsForm(settings: Settings): SettingsForm {
+function buildSettingsForm(settings: Settings, withKeys: boolean): SettingsForm {
   return {
     ...Object.fromEntries(SETTING_FIELDS.map(field => [field.key, tidy(settings[field.key])])) as Record<NumericKey, string>,
     enabled: settings.enabled, paperAuto: settings.paperAuto, bases: settings.bases.join(', '),
-    accounts: settings.accounts.map(account => ({ id: account.id, venue: account.venue, mmrPct: tidy(account.mmrPct), maxLeverage: tidy(account.maxLeverage), takerBps: tidy(account.takerBps) })),
+    accounts: settings.accounts.map(account => ({
+      ...(withKeys ? { clientKey: makeAccountKey() } : {}),
+      id: account.id, venue: account.venue, mmrPct: tidy(account.mmrPct), maxLeverage: tidy(account.maxLeverage), takerBps: tidy(account.takerBps),
+    })),
   };
+}
+export function settingsForm(settings: Settings): SettingsForm {
+  return buildSettingsForm(settings, true);
 }
 /** 换场所时带出这个场所默认的费率、保证金率与杠杆：留着上一个场所的值会算错成本。 */
 export function venueDefaults(venue: string, venues: StateView['venues']): Partial<AccountForm> {
@@ -101,7 +110,7 @@ export function newAccount(form: SettingsForm, venues: StateView['venues']): Acc
   const spec = venues.find(venue => !form.accounts.some(account => account.venue === venue.id)) ?? venues[0]!;
   let index = 1;
   while (used.has(`${spec.id}-${index}`)) index += 1;
-  return { id: `${spec.id}-${index}`, venue: spec.id, mmrPct: tidy(spec.mmrPct), maxLeverage: tidy(spec.maxLeverage), takerBps: tidy(spec.takerBps) };
+  return { clientKey: makeAccountKey(), id: `${spec.id}-${index}`, venue: spec.id, mmrPct: tidy(spec.mmrPct), maxLeverage: tidy(spec.maxLeverage), takerBps: tidy(spec.takerBps) };
 }
 const NUMBER = /^\d+(\.\d+)?$/;
 /** 表单转成请求体；只查格式，范围由服务端校验。有填错的项时给出第一处的说明。 */
@@ -126,7 +135,7 @@ export function settingsRequest(form: SettingsForm): { ok: true; body: Settings 
 }
 export function settingsChanged(form: SettingsForm, settings: Settings): boolean {
   const request = settingsRequest(form);
-  return !request.ok || JSON.stringify(settingsForm(request.body)) !== JSON.stringify(settingsForm(settings));
+  return !request.ok || JSON.stringify(buildSettingsForm(request.body, false)) !== JSON.stringify(buildSettingsForm(settings, false));
 }
 export const resetConfirmText = (state: Pick<StateView, 'settings' | 'rounds' | 'recovery'>): string =>
   `确认后删除${state.recovery.book ? '原始账本、' : ''}全部模拟持仓、现金和规划记录（最近 ${state.rounds.length} 轮可见）。${state.recovery.settings ? '恢复参数后才能重新规划。' : `下一轮规划按本金 ${usd(state.settings.capital)} 重新开始。`}已回补的行情历史保留。`;

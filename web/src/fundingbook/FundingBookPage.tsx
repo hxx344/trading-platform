@@ -316,7 +316,7 @@ function SettingsTab({ view, write, onWrite }: { view: StateView; write: Write; 
     <div className="fb-group">账户（模拟）</div>
     <div className="vl-table fb-accounts"><table>
       <thead><tr><th>名称</th><th>场所</th><th>维持保证金率（%）</th><th>最大杠杆（倍）</th><th>吃单费率（基点）</th><th /></tr></thead>
-      <tbody>{form.accounts.map((account, index) => <tr key={index}>
+      <tbody>{form.accounts.map((account, index) => <tr key={account.clientKey ?? index}>
         <td><input aria-label={`账户 ${index + 1} 名称`} value={account.id} spellCheck={false} onChange={event => editAccount(index, { id: event.target.value })} /></td>
         <td><select aria-label={`账户 ${index + 1} 场所`} value={account.venue} onChange={event => editAccount(index, venueDefaults(event.target.value, view.venues))}>{view.venues.map(venue => <option key={venue.id} value={venue.id}>{venue.name}</option>)}</select></td>
         <td><input aria-label={`账户 ${index + 1} 维持保证金率`} inputMode="decimal" value={account.mmrPct} onChange={event => editAccount(index, { mmrPct: event.target.value })} /></td>

@@ -133,8 +133,9 @@ const TerminalSidebar = memo(function TerminalSidebar({
         const Icon = single ? ICONS[single] : SectionIcon;
         const label = single === 'daily-report' ? '日报' : single === 'news' ? '快讯'
           : single === 'var-screener' ? '筛选' : single === 'token-regime' ? '研判' : sectionName;
-        const contents = <><Icon size={21} aria-hidden="true" />{label}{(group.id === 'system' && tokenNotice || group.id === 'options' && optionsNotice) && <span className="nav-dot" data-nav-dot={group.id} />}</>;
-        const hint = group.id === 'options' && optionsNotice ? ' · ' + optionsNotice : '';
+        const dotNotice = group.id === 'system' ? tokenNotice : group.id === 'options' ? optionsNotice : null;
+        const contents = <><Icon size={21} aria-hidden="true" />{label}{dotNotice && <span className="nav-dot" data-nav-dot={group.id} role="img" aria-label={dotNotice} />}</>;
+        const hint = dotNotice ? ' · ' + dotNotice : '';
         const cls = current.workspace === group.id ? 'rail-item active' : 'rail-item';
         return single ? <a key={group.id} className={cls} href={navEntries[single].href} title={navEntries[single].text + hint}
           aria-label={navEntries[single].text + hint} aria-current={route.page === single ? 'page' : undefined} onClick={closeMenu}>{contents}</a>
@@ -189,7 +190,7 @@ const TerminalMobileQuick = memo(function TerminalMobileQuick({
     <button type="button" aria-expanded={activeSection === 'trading'} className={current.workspace === 'trading' ? 'active' : ''} onClick={e => show('trading', e.currentTarget)}><ArrowLeftRight size={20} />交易</button>
     {shortLink('positions', '持仓')}
     {!available.has('asset') && shortLink('status', '状态')}
-    <button type="button" aria-expanded={activeSection === 'all'} onClick={e => show('all', e.currentTarget)}><LayoutGrid size={19} />更多{(tokenNotice || optionsNotice) && <span className="nav-dot" />}</button>
+    <button type="button" aria-expanded={activeSection === 'all'} onClick={e => show('all', e.currentTarget)}><LayoutGrid size={19} aria-hidden="true" />更多{(tokenNotice || optionsNotice) && <span className="nav-dot" role="img" aria-label={[tokenNotice, optionsNotice].filter(Boolean).join(' · ') || '有待处理提示'} />}</button>
   </nav>;
 });
 

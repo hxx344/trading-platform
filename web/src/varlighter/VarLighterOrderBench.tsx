@@ -554,12 +554,15 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
             const modeBadge = run.venue === 'entropy' ? entropyAccountModeBadge(run.accountMode) : null;
             const selected = displayedRun?.id === run.id;
             const anom = run.summary.filledCount + run.summary.unknownCount;
-            return <tr key={run.id} className={`vl-bench-row${selected ? ' vl-bench-active-row' : ''}`} onClick={() => setSelectedRunId(run.id)}>
+            return <tr key={run.id} className={`vl-bench-row${selected ? ' vl-bench-active-row' : ''}`} onClick={event => {
+              if (!(event.target as HTMLElement).closest('button, a, input, select')) setSelectedRunId(run.id);
+            }}>
               <td>
                 <button
                   type="button"
                   className="vl-bench-select-btn"
                   aria-pressed={selected}
+                  aria-label={`选择测速记录 ${stampText(run.startedAt)} · ${run.venueName} ${run.symbol}`}
                   onClick={() => setSelectedRunId(run.id)}
                 >
                   {stampText(run.startedAt)}

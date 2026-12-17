@@ -1,9 +1,6 @@
-import {
-  TRADE_REQUEST_STATUS_PATH, TRADE_REQUEST_VERSION, tradeRequestResolution,
-  type TradeRequestDomain, type TradeRequestResolution,
-} from '../../src/trade-request.ts';
-import { api } from './api.ts';
+import type { TradeRequestDomain, TradeRequestResolution } from '../../src/trade-request.ts';
 import { newRequestId } from './request-ids.ts';
+import { readTradeRequest as readSharedTradeRequest } from './trade-request-client.ts';
 
 // The retired ASTER pairs' `aster-gtx` domain is gone (docs/pair-removal.md): its session key is never read again, so a
 // leftover original there is dropped with the tab and blocks nothing.
@@ -97,13 +94,8 @@ export function acknowledgeTradeRequest(domain: Domain, requestId: string): bool
   } catch { return false; }
 }
 
-export async function readTradeRequest(domain: TradeRequestDomain, operation: string, requestId: string, signal?: AbortSignal): Promise<TradeRequestResolution> {
-  const query = new URLSearchParams({ domain, operation, requestId });
-  const answer = await api<Record<string, unknown>>(`${TRADE_REQUEST_STATUS_PATH}?${query}`, { signal, timeoutMs: 12_000 });
-  if (answer?.version !== TRADE_REQUEST_VERSION || answer.domain !== domain || answer.operation !== operation || answer.requestId !== requestId) {
-    return { state: 'unavailable' };
-  }
-  return tradeRequestResolution(answer);
+export function readTradeRequest(domain: TradeRequestDomain, operation: string, requestId: string, signal?: AbortSignal): Promise<TradeRequestResolution> {
+  return readSharedTradeRequest(domain, operation, requestId, { signal, timeoutMs: 12_000 });
 }
 
 export function hasPendingDomainTrade(domain: Domain, operation: string): boolean {

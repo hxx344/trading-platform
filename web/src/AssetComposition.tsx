@@ -75,13 +75,13 @@ export const AssetComposition = memo(function AssetComposition({ assets, now, on
       </svg>
     </div> : <StatePanel kind="empty" title="暂无可绘制的持仓" detail="尚无估值为正的持有项目。" />}
     <div className="panel-h"><h2>主要资产</h2><button type="button" className="text-button" onClick={onDetails}>全部明细<ChevronRight size={15} aria-hidden="true" /></button></div>
-    {items.length ? <table className="allocation-list">
+    {items.length ? <div className="table-wrap"><table className="allocation-list">
       <thead><tr><th scope="col">项目 / 类型</th><th scope="col">估值 / USD</th><th scope="col">更新时间</th></tr></thead>
       <tbody>{items.map(({ name, asset, share, value, count }, index) => <tr key={index}>
         <th scope="row"><strong>{name}</strong><small>{asset?.kind ?? count + ' 项合计'}</small></th>
         <td>{money(value)}<small>{share}</small></td>
         <td>{asset ? stamp(asset.updatedAt) : '—'}{asset && staleRow(asset, badge(asset, now)) ? <small className="warn-text">旧值</small> : null}</td>
       </tr>)}</tbody>
-    </table> : null}
+    </table></div> : null}
   </section>;
 });

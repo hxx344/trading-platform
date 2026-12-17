@@ -71,9 +71,26 @@ test('参数表单：标的拆分与大写，改动被识别，填错给出第�
   assert.equal(settingsChanged({ ...form, capital: 'x' }, DEFAULT_SETTINGS), true);
 });
 
-test('添加账户：取还没用过的场所与名称，带上这个场所的默认值', () => {
+test('添加账户：取还没用过的场所与名称，带上这个场所的默认值，并保留稳定 clientKey 供编辑且保存时剥离', () => {
   const form = settingsForm(DEFAULT_SETTINGS), added = newAccount(form, VENUE_SPECS);
-  assert.deepEqual(added, { id: 'hyperliquid-1', venue: 'hyperliquid', mmrPct: '2', maxLeverage: '10', takerBps: '4.5' });
+  assert.equal(typeof added.clientKey, 'string');
+  assert.ok(added.clientKey.length > 0);
+  const { clientKey: _addedKey, ...addedFields } = added;
+  assert.deepEqual(addedFields, { id: 'hyperliquid-1', venue: 'hyperliquid', mmrPct: '2', maxLeverage: '10', takerBps: '4.5' });
+  const keys = [...form.accounts.map(a => a.clientKey), added.clientKey];
+  assert.equal(new Set(keys).size, keys.length);
+  assert.equal(settingsChanged(form, DEFAULT_SETTINGS), false);
+
+  const withAdded = { ...form, accounts: [...form.accounts, added] };
+  const request = settingsRequest(withAdded);
+  assert.equal(request.ok, true);
+  assert.equal(request.body.accounts.length, form.accounts.length + 1);
+  for (const account of request.body.accounts) {
+    assert.equal('clientKey' in account, false);
+    assert.deepEqual(Object.keys(account).sort(), ['id', 'maxLeverage', 'mmrPct', 'takerBps', 'venue']);
+  }
+  assert.deepEqual(parseSettings(request.body).accounts, request.body.accounts);
+
   const full = { ...form, accounts: VENUE_SPECS.map(venue => ({ ...added, id: `${venue.id}-1`, venue: venue.id })) };
   assert.equal(newAccount(full, VENUE_SPECS).id, 'lighter-2');
 });

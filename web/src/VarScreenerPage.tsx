@@ -208,12 +208,13 @@ const VarScreenerTableRow = memo(function VarScreenerTableRow({
     ? `WS 实时价 · 漂移 ${item.livePrice.driftBps !== null ? `${item.livePrice.driftBps >= 0 ? '+' : ''}${item.livePrice.driftBps.toFixed(1)} bp` : '—'} · ${item.livePrice.receivedAt !== null ? clock(item.livePrice.receivedAt) : '—'}`
     : `统计标记价 · 报价 ${ageLabel(item.quoteUpdatedAt, serverNow)}${item.livePrice.state === 'unsupported' ? ' · 实时价不支持' : item.livePrice.state === 'pending' ? ' · 实时价订阅中' : ''}`;
   const nativeHref = hasNativeSpread ? varScreenerNativeHref(item) : null;
+  const marketStatusText = item.marketStatus === 'open' ? '开市中' : item.marketStatus === 'closed' ? '休市中' : '状态未知';
   return <Fragment>
     <tr data-ticker={item.ticker}>
       <td>
         <div className="var-screener-sym">
           <span className="var-screener-rank">{rank}</span>
-          <span className={`var-status-dot ${item.marketStatus}`} title={item.marketStatus === 'open' ? '开市中' : item.marketStatus === 'closed' ? '休市中' : '状态未知'} />
+          <span className={`var-status-dot ${item.marketStatus}`} role="img" aria-label={marketStatusText} title={marketStatusText} />
           <strong title={item.name || item.ticker}>{item.symbol}</strong>
           <span className="var-badge">{CATEGORY_LABELS[item.category]}</span>
           {item.contractType === 'swap' ? <span className="var-badge swap">{CONTRACT_LABELS.swap}</span> : null}

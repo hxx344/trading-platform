@@ -20,10 +20,19 @@ type TrackedAnswer<T> = { state: 'submitted'; value: T } | { state: 'recovered';
 
 const STORAGE_KEY = 'trading-platform:trade-requests:v1';
 
+type ReadTradeRequestOptions = AbortSignal | { signal?: AbortSignal; timeoutMs?: number };
+
 /** Read only, including during recovery. A bad reply or a different version leaves the request unresolved. */
-export async function readTradeRequest(domain: TradeRequestDomain, operation: string, requestId: string, signal?: AbortSignal): Promise<TradeRequestResolution> {
+export async function readTradeRequest(
+  domain: TradeRequestDomain, operation: string, requestId: string, options?: ReadTradeRequestOptions,
+): Promise<TradeRequestResolution> {
+  const resolved = options === undefined
+    ? {}
+    : (typeof AbortSignal !== 'undefined' && options instanceof AbortSignal) || 'aborted' in options
+      ? { signal: options as AbortSignal }
+      : options;
   const query = new URLSearchParams({ domain, operation, requestId });
-  const data = await api<Record<string, unknown>>(TRADE_REQUEST_STATUS_PATH + '?' + query, { signal });
+  const data = await api<Record<string, unknown>>(TRADE_REQUEST_STATUS_PATH + '?' + query, resolved);
   if (data?.version !== TRADE_REQUEST_VERSION || data.domain !== domain || data.operation !== operation || data.requestId !== requestId) {
     return { state: 'unavailable' };
   }

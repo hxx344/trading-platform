@@ -24,7 +24,7 @@ export function NativeLadderEditor({ value, change }: { value: Draft; change(nex
           onClick={() => change({ ...value, levels: [...levels, blankLevel()] })}><Plus size={14} aria-hidden="true" />添加一档</button>
       </div>
       <div className="ns-level-row" aria-hidden="true"><span>档</span>{columns.map(([key, label]) => <span key={key}>{label}</span>)}</div>
-      {levels.map((level, i) => <div className="ns-level-row" key={i}>
+      {levels.map((level, i) => <div className="ns-level-row" key={level.clientKey ?? i}>
         <span>{i + 1}</span>
         {columns.map(([key, label]) => <input key={key} aria-label={`第 ${i + 1} 档${label}`} required inputMode="decimal"
           value={level[key]} onChange={event => edit(i, key, event.target.value)} />)}
@@ -47,11 +47,11 @@ export function NativeLadderSummary({ ladder, base }: { ladder: NativeLadder; ba
   const targets = ladderTargets(ladder);
   return <div className="ns-ladder-summary">
     <p>每腿单笔开仓 {ladder.minOrderUsdt}–{ladder.maxOrderUsdt} U · 换算价 {ladder.sizing!.price} · 共同步长 {ladder.sizing!.step} {base}</p>
-    <table aria-label={base + ' 梯度仓位'}><thead><tr>
+    <div className="table-wrap"><table aria-label={base + ' 梯度仓位'}><thead><tr>
       <th>开仓 ≥</th><th>减仓 ≤</th><th>累计 U</th><th>加至 {base}</th><th>减至 {base}</th>
     </tr></thead><tbody>{ladder.levels.map((level, index) => <tr key={index}>
       <td>{level.openPercent}%</td><td>{level.closePercent}%</td><td>{level.targetUsdt}</td>
       <td>{targets[index]}</td><td>{targets[index - 1] ?? '0'}</td>
-    </tr>)}</tbody></table>
+    </tr>)}</tbody></table></div>
   </div>;
 }

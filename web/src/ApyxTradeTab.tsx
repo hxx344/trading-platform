@@ -22,6 +22,7 @@ import {
   APYX_EXEC_BASE,
   configToDraft,
   COW_STATUS_LABELS,
+  createTierDraft,
   EXEC_STATUS_LABELS,
   EXEC_STATUS_TONES,
   filterActiveVaultOrders,
@@ -1275,14 +1276,16 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
             disabled={draft.tiers.length >= APYX_MAX_TIERS}
             onClick={() => mutateDraft(d => ({
               ...d,
-              tiers: [...d.tiers, { discountPct: String(Math.min(50, (Number(d.tiers[d.tiers.length - 1]?.discountPct ?? 12) || 12) + 2)), amountUsdc: '500', enabled: true }],
+              tiers: [...d.tiers, createTierDraft(String(Math.min(50, (Number(d.tiers[d.tiers.length - 1]?.discountPct ?? 12) || 12) + 2)), '500', true)],
             }))}
           >
             <Plus size={14} aria-hidden="true" /> 新增档位
           </button>
         </div>
-        {draft.tiers.map((tier, idx) => (
-          <div className="apyx-tier-row" key={idx}>
+        {draft.tiers.map((tier, idx) => {
+          const rowKey = tier.clientKey ?? String(idx);
+          return (
+          <div className="apyx-tier-row" key={rowKey}>
             <label className="apyx-check">
               <input
                 type="checkbox"
@@ -1292,18 +1295,18 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
               <span>#{idx + 1}</span>
             </label>
             <div className="apyx-field">
-              <label htmlFor={`apyx-tier-disc-${idx}`}>折价 (%)</label>
+              <label htmlFor={`apyx-tier-disc-${rowKey}`}>折价 (%)</label>
               <input
-                id={`apyx-tier-disc-${idx}`}
+                id={`apyx-tier-disc-${rowKey}`}
                 type="text"
                 value={tier.discountPct}
                 onChange={e => mutateDraft(d => ({ ...d, tiers: d.tiers.map((t, i) => i === idx ? { ...t, discountPct: e.target.value } : t) }))}
               />
             </div>
             <div className="apyx-field">
-              <label htmlFor={`apyx-tier-amt-${idx}`}>金额 (USDC)</label>
+              <label htmlFor={`apyx-tier-amt-${rowKey}`}>金额 (USDC)</label>
               <input
-                id={`apyx-tier-amt-${idx}`}
+                id={`apyx-tier-amt-${rowKey}`}
                 type="text"
                 value={tier.amountUsdc}
                 onChange={e => mutateDraft(d => ({ ...d, tiers: d.tiers.map((t, i) => i === idx ? { ...t, amountUsdc: e.target.value } : t) }))}
@@ -1319,7 +1322,8 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
               <Trash2 size={14} aria-hidden="true" />
             </button>
           </div>
-        ))}
+          );
+        })}
       </div>
 
       <div className="apyx-form-grid">
@@ -1363,14 +1367,16 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
                 disabled={draft.apyUsdTiers.length >= APYX_MAX_TIERS}
                 onClick={() => mutateDraft(d => ({
                   ...d,
-                  apyUsdTiers: [...d.apyUsdTiers, { discountPct: String(Math.min(50, (Number(d.apyUsdTiers[d.apyUsdTiers.length - 1]?.discountPct ?? 12) || 12) + 2)), amountUsdc: '500', enabled: true }],
+                  apyUsdTiers: [...d.apyUsdTiers, createTierDraft(String(Math.min(50, (Number(d.apyUsdTiers[d.apyUsdTiers.length - 1]?.discountPct ?? 12) || 12) + 2)), '500', true)],
                 }))}
               >
                 <Plus size={14} aria-hidden="true" /> 新增 apyUSD 档位
               </button>
             </div>
-            {draft.apyUsdTiers.map((tier, idx) => (
-              <div className="apyx-tier-row" key={idx}>
+            {draft.apyUsdTiers.map((tier, idx) => {
+              const rowKey = tier.clientKey ?? String(idx);
+              return (
+              <div className="apyx-tier-row" key={rowKey}>
                 <label className="apyx-check">
                   <input
                     type="checkbox"
@@ -1380,18 +1386,18 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
                   <span>#{idx + 1}</span>
                 </label>
                 <div className="apyx-field">
-                  <label htmlFor={`apyx-apytier-disc-${idx}`}>折价 (%)</label>
+                  <label htmlFor={`apyx-apytier-disc-${rowKey}`}>折价 (%)</label>
                   <input
-                    id={`apyx-apytier-disc-${idx}`}
+                    id={`apyx-apytier-disc-${rowKey}`}
                     type="text"
                     value={tier.discountPct}
                     onChange={e => mutateDraft(d => ({ ...d, apyUsdTiers: d.apyUsdTiers.map((t, i) => i === idx ? { ...t, discountPct: e.target.value } : t) }))}
                   />
                 </div>
                 <div className="apyx-field">
-                  <label htmlFor={`apyx-apytier-amt-${idx}`}>金额 (USDC)</label>
+                  <label htmlFor={`apyx-apytier-amt-${rowKey}`}>金额 (USDC)</label>
                   <input
-                    id={`apyx-apytier-amt-${idx}`}
+                    id={`apyx-apytier-amt-${rowKey}`}
                     type="text"
                     value={tier.amountUsdc}
                     onChange={e => mutateDraft(d => ({ ...d, apyUsdTiers: d.apyUsdTiers.map((t, i) => i === idx ? { ...t, amountUsdc: e.target.value } : t) }))}
@@ -1407,7 +1413,8 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
                   <Trash2 size={14} aria-hidden="true" />
                 </button>
               </div>
-            ))}
+              );
+            })}
           </div>
         ) : null}
       </div>

@@ -29,12 +29,12 @@ import {
 const ConnectionsView = lazy(() => import('./AssetConnections.tsx').then(m => ({ default: m.ConnectionsView })));
 const ImportPanel = lazy(() => import('./AssetImport.tsx').then(m => ({ default: m.ImportPanel })));
 
-export const ASSET_STATE_PATH = '/api/asset/state';
-export const ASSET_READ_TIMEOUT_MS = 10_000;
+const ASSET_STATE_PATH = '/api/asset/state';
+const ASSET_READ_TIMEOUT_MS = 10_000;
 /** The data changes with a new import or a write here; the minute is how soon one from elsewhere shows. */
 const REFRESH_MS = 60_000;
 /** A write waits longer than a read: it runs under the ledger's sync lock (docs/asset.md A-2). */
-export const ASSET_WRITE_TIMEOUT_MS = 20_000;
+const ASSET_WRITE_TIMEOUT_MS = 20_000;
 /** The workbench's limits (dashboard.tsx api()): a sync reads every exchange, a connection is verified with one first. */
 const SYNC_PATH = '/api/asset/sync';
 const SYNC_TIMEOUT_MS = 80_000, CONNECT_TIMEOUT_MS = 60_000;

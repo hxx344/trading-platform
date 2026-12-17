@@ -19,8 +19,8 @@ import type { AssetCashFlowsView, AssetDailyChangesView, AssetHistoryView, Trend
 import { type DailyBar, CASH_FLOW_PAGE, trendTickFormat, auditLine, dailyItems, dayTick, dailyBarWindow, dailyProfitBars, evidenceStatus, monthlyHint, signed, trendPlotPoints, trendStepDays, trendSummary, zhMoney } from './asset-format.ts';
 import { StatePanel } from './StateViews.tsx';
 
-export const DAILY_CHANGES_PATH = '/api/asset/daily-changes';
-export const CASH_FLOWS_PATH = '/api/asset/cash-flows';
+const DAILY_CHANGES_PATH = '/api/asset/daily-changes';
+const CASH_FLOWS_PATH = '/api/asset/cash-flows';
 /** The daily report compares up to 90 snapshots with their holdings; it may take longer than the other reads. */
 const DAILY_TIMEOUT_MS = 20_000;
 const READ_TIMEOUT_MS = 10_000;

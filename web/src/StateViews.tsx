@@ -2,7 +2,7 @@
 import { CircleAlert, CircleCheck, Info, LoaderCircle } from 'lucide-react';
 import type { ReactNode } from 'react';
 
-// 工作台通用的状态展示：提示条（Callout）与整块状态（StatePanel、LoadingFallback）。
+// 工作台通用的状态展示：提示条（Callout）与整块状态（StatePanel）。
 // 只负责外观与无障碍角色，文案、重试与数据时效判断仍由各页面决定。
 
 export type CalloutTone = 'info' | 'success' | 'warning' | 'error';
@@ -38,10 +38,6 @@ export function StatePanel({ kind, title, detail, children }: { kind: 'loading' 
     {kind === 'loading' ? <LoadingSkeleton /> : null}
     {children}
   </section>;
-}
-
-export function LoadingFallback({ label }: { label: string }) {
-  return <div className="empty-state loading-state" role="status"><LoaderCircle className="spin" aria-hidden="true" /><p>{label}</p><LoadingSkeleton /></div>;
 }
 
 export function TableEmpty({ children }: { children: ReactNode }) {

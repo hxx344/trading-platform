@@ -144,9 +144,65 @@ export const VAULT_TX_KIND_LABELS: Record<ApyxVaultTxKind, string> = {
 };
 
 export interface ApyxTierDraft {
+  clientKey?: string;
   discountPct: string;
   amountUsdc: string;
   enabled: boolean;
+}
+
+let nextTierKey = 1;
+const makeTierKey = (): string => `apyx-tier-${nextTierKey++}`;
+
+export function createTierDraft(discountPct: string, amountUsdc: string, enabled: boolean): ApyxTierDraft {
+  return { clientKey: makeTierKey(), discountPct, amountUsdc, enabled };
+}
+
+function scaleDecimalHalfUp(raw: string | number, decimals: number): { neg: boolean; scaled: bigint } | null {
+  if (!Number.isInteger(decimals) || decimals < 0) throw new RangeError(`decimals 无效: ${decimals}`);
+  const text = (typeof raw === 'number' ? String(raw) : raw).trim();
+  const m = /^([+-])?(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(text);
+  if (!m) return null;
+  const exp = m[5] ? Number(m[5]) : 0;
+  if (!Number.isSafeInteger(exp) || Math.abs(exp) > 1000) return null;
+  const neg = m[1] === '-';
+  const intDigits = m[2] ?? '';
+  const fracDigits = m[3] ?? m[4] ?? '';
+  let digits = intDigits + fracDigits;
+  let pointPos = intDigits.length + exp;
+  if (pointPos <= 0) {
+    digits = '0'.repeat(1 - pointPos) + digits;
+    pointPos = 1;
+  } else if (pointPos > digits.length) {
+    digits = digits + '0'.repeat(pointPos - digits.length);
+  }
+  const cut = pointPos + decimals;
+  const padded = cut + 1 > digits.length ? digits.padEnd(cut + 1, '0') : digits;
+  const kept = padded.slice(0, cut) || '0';
+  const nextDigit = padded.charCodeAt(cut) - 48;
+  let scaled = BigInt(kept);
+  if (nextDigit >= 5) scaled += 1n;
+  return { neg, scaled };
+}
+
+/** 精确十进制 half-up 舍入，避免 `Math.round(v * 10^d) / 10^d` 在 1.005 等边界值下出现二进制浮点漂移。 */
+export function roundDecimalHalfUp(raw: string | number, decimals: number): number {
+  const parts = scaleDecimalHalfUp(raw, decimals);
+  if (!parts) {
+    const n = typeof raw === 'number' ? raw : Number(raw.trim());
+    if (!Number.isFinite(n)) return NaN;
+    const f = 10 ** decimals;
+    return Math.round(n * f) / f;
+  }
+  if (parts.scaled === 0n) return 0;
+  const s = parts.scaled.toString().padStart(decimals + 1, '0');
+  const out = decimals === 0 ? s : `${s.slice(0, s.length - decimals)}.${s.slice(s.length - decimals)}`;
+  return Number((parts.neg ? '-' : '') + out);
+}
+
+function decimalToScaledBigInt(raw: number, decimals: number): bigint {
+  const parts = scaleDecimalHalfUp(raw, decimals);
+  if (!parts) return BigInt(Math.round(raw * 10 ** decimals));
+  return parts.neg && parts.scaled !== 0n ? -parts.scaled : parts.scaled;
 }
 
 export interface ApyxExecConfigDraft {
@@ -182,11 +238,7 @@ export interface ApyxExecConfigDraft {
 
 export function configToDraft(cfg: ApyxExecConfig): ApyxExecConfigDraft {
   return {
-    tiers: cfg.tiers.map(t => ({
-      discountPct: String(t.discountPct),
-      amountUsdc: String(t.amountUsdc),
-      enabled: t.enabled,
-    })),
+    tiers: cfg.tiers.map(t => createTierDraft(String(t.discountPct), String(t.amountUsdc), t.enabled)),
     maxTotalUsdc: String(cfg.maxTotalUsdc),
     orderTtlSec: String(cfg.orderTtlSec),
     refreshLeadSec: String(cfg.refreshLeadSec),
@@ -213,11 +265,7 @@ export function configToDraft(cfg: ApyxExecConfig): ApyxExecConfigDraft {
     kyberProvisionalHedgeEnabled: cfg.kyberProvisionalHedgeEnabled ?? true,
     maxUnhedgedDustUsd: String(cfg.maxUnhedgedDustUsd ?? 20),
     apyUsdEnabled: cfg.apyUsdEnabled ?? false,
-    apyUsdTiers: (cfg.apyUsdTiers ?? []).map(t => ({
-      discountPct: String(t.discountPct),
-      amountUsdc: String(t.amountUsdc),
-      enabled: t.enabled,
-    })),
+    apyUsdTiers: (cfg.apyUsdTiers ?? []).map(t => createTierDraft(String(t.discountPct), String(t.amountUsdc), t.enabled)),
   };
 }
 
@@ -272,8 +320,8 @@ export function validateConfigDraft(draft: ApyxExecConfigDraft): { ok: true; con
     if (!d.ok) return d;
     const a = num('tiers', row.amountUsdc, 50, 500_000, `第 ${i + 1} 档金额(USDC)`);
     if (!a.ok) return a;
-    const discountPct = Math.round(d.value * 100) / 100;
-    const amountUsdc = Math.round(a.value * 100) / 100;
+    const discountPct = roundDecimalHalfUp(row.discountPct, 2);
+    const amountUsdc = roundDecimalHalfUp(row.amountUsdc, 2);
     const key = discountPct.toFixed(2);
     if (seen.has(key)) return fail('tiers', `档位折价 ${discountPct}% 重复`);
     seen.add(key);
@@ -288,7 +336,7 @@ export function validateConfigDraft(draft: ApyxExecConfigDraft): { ok: true; con
 
   const maxTotalUsdc = num('maxTotalUsdc', draft.maxTotalUsdc, 100, 1_000_000, '总仓位上限(USDC)');
   if (!maxTotalUsdc.ok) return maxTotalUsdc;
-  const maxTotalRounded = Math.round(maxTotalUsdc.value * 100) / 100;
+  const maxTotalRounded = roundDecimalHalfUp(draft.maxTotalUsdc, 2);
   for (const tier of tiers) {
     if (tier.enabled && tier.amountUsdc > maxTotalRounded) {
       return fail('maxTotalUsdc', `启用档位（-${tier.discountPct}%）金额 ${tier.amountUsdc} 不能超过总上限 ${maxTotalRounded}`);
@@ -314,7 +362,7 @@ export function validateConfigDraft(draft: ApyxExecConfigDraft): { ok: true; con
   if (!hedgeMaxSpreadBps.ok) return hedgeMaxSpreadBps;
   const exitTargetRatio = num('exitTargetRatio', draft.exitTargetRatio, 0.85, 1.01, '回归退出目标比率');
   if (!exitTargetRatio.ok) return exitTargetRatio;
-  const exitTargetRounded = Math.round(exitTargetRatio.value * 10000) / 10000;
+  const exitTargetRounded = roundDecimalHalfUp(draft.exitTargetRatio, 4);
   const shallowest = 1 - minEnabledDiscount / 100;
   if (exitTargetRounded <= shallowest + 0.01) {
     return fail('exitTargetRatio', `回归退出目标比率须高于最浅买单比率（${shallowest.toFixed(4)}）至少 0.01`);
@@ -366,8 +414,8 @@ export function validateConfigDraft(draft: ApyxExecConfigDraft): { ok: true; con
     if (!d.ok) return d;
     const a = num('apyUsdTiers', row.amountUsdc, 50, 500_000, `apyUSD 第 ${i + 1} 档金额(USDC)`);
     if (!a.ok) return a;
-    const discountPct = Math.round(d.value * 100) / 100;
-    const amountUsdc = Math.round(a.value * 100) / 100;
+    const discountPct = roundDecimalHalfUp(row.discountPct, 2);
+    const amountUsdc = roundDecimalHalfUp(row.amountUsdc, 2);
     const key = discountPct.toFixed(2);
     if (seenApy.has(key)) return fail('apyUsdTiers', `apyUSD 档位折价 ${discountPct}% 重复`);
     seenApy.add(key);
@@ -399,7 +447,7 @@ export function validateConfigDraft(draft: ApyxExecConfigDraft): { ok: true; con
       orderTtlSec: orderTtlSec.value,
       refreshLeadSec: refreshLeadSec.value,
       repriceThresholdBps: repriceThresholdBps.value,
-      hedgeRatio: Math.round(hedgeRatio.value * 1000) / 1000,
+      hedgeRatio: roundDecimalHalfUp(draft.hedgeRatio, 3),
       hedgeSlip1Bps: hedgeSlip1Bps.value,
       hedgeSlip2Bps: hedgeSlip2Bps.value,
       hedgeMarketFallback: draft.hedgeMarketFallback,
@@ -407,19 +455,19 @@ export function validateConfigDraft(draft: ApyxExecConfigDraft): { ok: true; con
       exitTargetRatio: exitTargetRounded,
       exitDiscountBps: exitDiscountBps.value,
       maxHoldHours: maxHoldHours.value,
-      strcDrop1mPct: Math.round(strcDrop1mPct.value * 100) / 100,
-      strcDrop5mPct: Math.round(strcDrop5mPct.value * 100) / 100,
+      strcDrop1mPct: roundDecimalHalfUp(draft.strcDrop1mPct, 2),
+      strcDrop5mPct: roundDecimalHalfUp(draft.strcDrop5mPct, 2),
       strcCooldownSec: strcCooldownSec.value,
-      crDropStepPct: Math.round(crDropStepPct.value * 100) / 100,
-      minCappedCr: Math.round(minCappedCr.value * 10000) / 10000,
+      crDropStepPct: roundDecimalHalfUp(draft.crDropStepPct, 2),
+      minCappedCr: roundDecimalHalfUp(draft.minCappedCr, 4),
       maxRpcStaleSec: maxRpcStaleSec.value,
       maxStrcStaleSec: maxStrcStaleSec.value,
-      maxDailyLossUsd: Math.round(maxDailyLossUsd.value * 100) / 100,
-      minEthGas: Math.round(minEthGas.value * 10000) / 10000,
+      maxDailyLossUsd: roundDecimalHalfUp(draft.maxDailyLossUsd, 2),
+      minEthGas: roundDecimalHalfUp(draft.minEthGas, 4),
       kyberEnabled: Boolean(draft.kyberEnabled),
       kyberSharePct: kyberSharePct.value,
       kyberProvisionalHedgeEnabled: draft.kyberProvisionalHedgeEnabled !== false,
-      maxUnhedgedDustUsd: Math.round(maxUnhedgedDustUsd.value * 100) / 100,
+      maxUnhedgedDustUsd: roundDecimalHalfUp(draft.maxUnhedgedDustUsd ?? '20', 2),
       apyUsdEnabled: Boolean(draft.apyUsdEnabled),
       apyUsdTiers,
     },
@@ -609,8 +657,8 @@ export function recommendCowVaultGuardDraft(input: {
 }): VaultGuardDraft {
   const isV3 = input.vaultVersion !== undefined ? input.vaultVersion === 3 : input.base?.vaultVersion === 3;
   const fallback = isV3 ? DEFAULT_VAULT_V3_GUARD_DRAFT : DEFAULT_VAULT_GUARD_DRAFT;
-  const clamp2 = (v: number, lo: number, hi: number): number => Math.round(Math.min(hi, Math.max(lo, v)) * 100) / 100;
-  const fmt2 = (n: number): string => (Math.round(n * 100) / 100).toFixed(2);
+  const clamp2 = (v: number, lo: number, hi: number): number => roundDecimalHalfUp(Math.min(hi, Math.max(lo, v)), 2);
+  const fmt2 = (n: number): string => roundDecimalHalfUp(n, 2).toFixed(2);
 
   let maxBuyPrice = fallback.maxBuyPrice;
   let minSellPrice = fallback.minSellPrice;
@@ -618,7 +666,7 @@ export function recommendCowVaultGuardDraft(input: {
   const crValid = typeof cr === 'number' && Number.isFinite(cr) && cr >= 0.10 && cr <= 1.2;
   if (crValid) {
     const buy = clamp2(cr * 0.945, 0.10, 1.04);
-    const sell = clamp2(Math.max(buy + 0.02, cr * 0.965), Math.round((buy + 0.01) * 100) / 100, 1.20);
+    const sell = clamp2(Math.max(buy + 0.02, cr * 0.965), roundDecimalHalfUp(buy + 0.01, 2), 1.20);
     maxBuyPrice = fmt2(buy);
     minSellPrice = fmt2(sell);
   }
@@ -662,7 +710,7 @@ export function recommendCowVaultGuardDraft(input: {
     const fullNav = cr * vr;
     if (Number.isFinite(fullNav) && fullNav >= 0.11) {
       const secBuy = clamp2(fullNav * 0.94, 0.10, 2.99);
-      const secSell = clamp2(Math.max(secBuy + 0.02, fullNav * 0.955), Math.round((secBuy + 0.01) * 100) / 100, 3.50);
+      const secSell = clamp2(Math.max(secBuy + 0.02, fullNav * 0.955), roundDecimalHalfUp(secBuy + 0.01, 2), 3.50);
       secondaryMaxBuyPrice = fmt2(secBuy);
       secondaryMinSellPrice = fmt2(secSell);
     }
@@ -995,7 +1043,7 @@ export function liveStartBlocker(state: ApyxExecStateView, liveError: string | n
 
   const enabledTiers = state.config.tiers.filter(t => t.enabled);
   const minTierUsdc = enabledTiers.length > 0 ? Math.min(...enabledTiers.map(t => t.amountUsdc)) : 0;
-  const minTierUsdcRaw = BigInt(Math.round(minTierUsdc * 1e6));
+  const minTierUsdcRaw = decimalToScaledBigInt(minTierUsdc, 6);
 
   if (w.mode === 'vault') {
     if (!w.vaultAddress) return '缺少 Vault 金库合约地址';
@@ -1017,7 +1065,7 @@ export function liveStartBlocker(state: ApyxExecStateView, liveError: string | n
       }
     }
     if (state.config.minEthGas > 0) {
-      const minEthWei = BigInt(Math.round(state.config.minEthGas * 1e18));
+      const minEthWei = decimalToScaledBigInt(state.config.minEthGas, 18);
       if (BigInt(w.onchain.ethWei) < minEthWei) {
         return `Vault Operator ETH 余额低于警戒线 ${state.config.minEthGas} ETH`;
       }
@@ -1037,7 +1085,7 @@ export function liveStartBlocker(state: ApyxExecStateView, liveError: string | n
       }
     }
     if (state.config.minEthGas > 0) {
-      const minEthWei = BigInt(Math.round(state.config.minEthGas * 1e18));
+      const minEthWei = decimalToScaledBigInt(state.config.minEthGas, 18);
       if (BigInt(w.onchain.ethWei) < minEthWei) {
         return `热钱包 ETH 余额低于警戒线 ${state.config.minEthGas} ETH`;
       }
@@ -1234,8 +1282,8 @@ export interface VaultReadyChecklist {
 function splitTierUsdcForUi(amountUsdc: number, cfg: ApyxExecConfig): { cowUsdc: number; kyberUsdc: number } {
   if (!cfg.kyberEnabled || cfg.kyberSharePct <= 0) return { cowUsdc: amountUsdc, kyberUsdc: 0 };
   if (cfg.kyberSharePct >= 100) return { cowUsdc: 0, kyberUsdc: amountUsdc };
-  const kyberUsdc = Math.round(amountUsdc * (cfg.kyberSharePct / 100) * 100) / 100;
-  return { cowUsdc: Math.max(0, Math.round((amountUsdc - kyberUsdc) * 100) / 100), kyberUsdc };
+  const kyberUsdc = roundDecimalHalfUp(amountUsdc * (cfg.kyberSharePct / 100), 2);
+  return { cowUsdc: Math.max(0, roundDecimalHalfUp(amountUsdc - kyberUsdc, 2)), kyberUsdc };
 }
 
 export function vaultReadyChecklist(state: ApyxExecStateView, localBlocker: string | null = null): VaultReadyChecklist {
@@ -1252,9 +1300,9 @@ export function vaultReadyChecklist(state: ApyxExecStateView, localBlocker: stri
     ...enabledTiers.map(t => splitTierUsdcForUi(t.amountUsdc, state.config).kyberUsdc).filter(x => x > 0),
     Infinity,
   );
-  const minTierRaw = BigInt(Math.round(minTierUsdc * 1e6));
-  const minCowRaw = Number.isFinite(minCowUsdc) ? BigInt(Math.round(minCowUsdc * 1e6)) : 0n;
-  const minKyberRaw = Number.isFinite(minKyberUsdc) ? BigInt(Math.round(minKyberUsdc * 1e6)) : 0n;
+  const minTierRaw = decimalToScaledBigInt(minTierUsdc, 6);
+  const minCowRaw = Number.isFinite(minCowUsdc) ? decimalToScaledBigInt(minCowUsdc, 6) : 0n;
+  const minKyberRaw = Number.isFinite(minKyberUsdc) ? decimalToScaledBigInt(minKyberUsdc, 6) : 0n;
   const v = state.wallet.vault;
   const oc = state.wallet.onchain;
 

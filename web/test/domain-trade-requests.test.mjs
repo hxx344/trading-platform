@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { parsePendingTradeRequests, pendingTradeRequests, submitDomainTrade } from '../src/domain-trade-requests.ts';
+import { parsePendingTradeRequests, pendingTradeRequests, readTradeRequest, submitDomainTrade } from '../src/domain-trade-requests.ts';
 import { api } from '../src/api.ts';
 
 function fixture(t) {
@@ -153,4 +153,25 @@ test('已下线的 aster-gtx 域留在会话存储里的原号不读、不挡同
   assert.notEqual(f.posts[0].requestId, stale);
   assert.deepEqual(f.reads, []);
   assert.deepEqual(f.pending('cex-wick'), []);
+});
+
+test('domain-trade-requests 的 readTradeRequest 沿用 12 秒超时并透传 AbortSignal', async t => {
+  const requestId = crypto.randomUUID();
+  t.mock.method(globalThis, 'fetch', (_url, init) => new Promise((_resolve, reject) => {
+    init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+  }));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  let settled = false;
+  const timed = readTradeRequest('mev', 'live-stop', requestId).catch(error => { settled = true; throw error; });
+  t.mock.timers.tick(11_999);
+  await Promise.resolve();
+  assert.equal(settled, false);
+  t.mock.timers.tick(1);
+  await assert.rejects(timed, { name: 'TimeoutError' });
+
+  const controller = new AbortController();
+  const aborted = readTradeRequest('mev', 'live-stop', requestId, controller.signal);
+  controller.abort(new DOMException('stopped', 'AbortError'));
+  await assert.rejects(aborted, { name: 'AbortError' });
 });

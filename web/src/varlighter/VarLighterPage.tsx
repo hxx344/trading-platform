@@ -5,6 +5,7 @@
 import './varlighter.css';
 import { Suspense, lazy, memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { LazyBoundary } from '../LazyBoundary.tsx';
+import { clock } from '../labels.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
@@ -33,16 +34,16 @@ const VarLighterMaker = lazy(() => loadMaker().then(m => ({ default: m.VarLighte
 const VarLighterOrderBench = lazy(() => loadOrderBench().then(m => ({ default: m.VarLighterOrderBench })));
 const VarLighterAccounts = lazy(() => loadAccounts().then(m => ({ default: m.VarLighterAccounts })));
 
-export const STATE_PATH = `${VARLIGHTER_BASE}/state`;
+const STATE_PATH = `${VARLIGHTER_BASE}/state`;
 // 两腿都是行情流的配对启用后 5 秒一个样本，页面跟着 5 秒读一次；自适应套利、预测挂单、下单测速与资产自己读数据，页头状态 30 秒刷新一次即可。
-export const STATE_REFRESH_MS = 5_000;
+const STATE_REFRESH_MS = 5_000;
 const STATE_BACKGROUND_REFRESH_MS = 30_000;
 const INDEPENDENT_TABS = new Set<VarLighterTab>(['arb', 'maker', 'order-bench', 'accounts']);
 const READ_TIMEOUT_MS = 15_000;
 const TAB_LABELS = Object.fromEntries(VARLIGHTER_TABS.map(item => [item.id, item.label])) as Record<VarLighterTab, string>;
 
 /** 同一路径的订阅共用一次读取，各页签用同样的选项。 */
-export function useVarLighterState(onExpired: () => void, intervalMs = STATE_REFRESH_MS, enabled = true) {
+function useVarLighterState(onExpired: () => void, intervalMs = STATE_REFRESH_MS, enabled = true) {
   return useLiveResource<StateView>(STATE_PATH, { intervalMs, timeoutMs: READ_TIMEOUT_MS, parse: parseState, enabled, onExpired });
 }
 
@@ -94,7 +95,7 @@ export function VarLighterPage({ tab, enabled, onExpired }: { tab: VarLighterTab
       {VARLIGHTER_TABS.map(item => <a key={item.id} href={varLighterHref(item.id)} aria-current={tab === item.id ? 'page' : undefined}>{item.label}</a>)}
     </nav>
     <DexCommandRecovery onChanged={live.refresh} onExpired={onExpired} />
-    {failure && data ? <p className="vl-note err" role="status">刷新失败：{failure}（数据停留在 {receivedAt ? new Date(receivedAt).toLocaleTimeString() : '—'}）</p> : null}
+    {failure && data ? <p className="vl-note err" role="status">刷新失败：{failure}（数据停留在 {clock(receivedAt)}）</p> : null}
     {tab === 'arb' ? lazyTab(<VarLighterArb stateView={data ?? undefined} stateFailure={failure} onStateChanged={live.refresh} onExpired={onExpired} />)
       : tab === 'maker' ? lazyTab(<VarLighterMaker onStateChanged={live.refresh} onExpired={onExpired} />)
       : tab === 'order-bench' ? lazyTab(<VarLighterOrderBench onExpired={onExpired} />)

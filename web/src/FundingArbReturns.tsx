@@ -136,7 +136,7 @@ export function Projection({ detail, row, now, stale, native }: {
         <span>开仓中价基差 <strong>{basisText(row.basis?.entryBps)}</strong></span>
         <span className={view.expired ? 'funding-arb-warn' : undefined}>{view.status}</span>
       </div>
-      {row.basis ? <table className="funding-arb-comparison" aria-label="平仓基差情景对照">
+      {row.basis ? <div className="table-wrap"><table className="funding-arb-comparison" aria-label="平仓基差情景对照">
         <thead><tr><th scope="col">平仓假设</th>{view.cases.map(c => <th key={c.key} scope="col">{c.label}</th>)}</tr></thead>
         <tbody>
           <tr><th scope="row">平仓基差</th>{view.cases.map(c => <td key={c.key}>{c.exit}</td>)}</tr>
@@ -146,7 +146,7 @@ export function Projection({ detail, row, now, stale, native }: {
           <tr className="funding-arb-total"><th scope="row">合计净收益</th>{view.cases.map(c => <td key={c.key} className={c.tone}>{c.net}</td>)}</tr>
           <tr><th scope="row">资金回报</th>{view.cases.map(c => <td key={c.key}>{c.roi}</td>)}</tr>
         </tbody>
-      </table> : <p>基差不变 {dollars(e.netUsd)} · 暂无情景数据</p>}
+      </table></div> : <p>基差不变 {dollars(e.netUsd)} · 暂无情景数据</p>}
       {row.basis?.note && <p className="funding-arb-warn">{row.basis.note}，仅保留基差不变参考值。</p>}
       {history && <p className="muted">历史基差 · {history.window} 内 {history.samples} 组同步盘口
         {history.latestAt !== null && ` · 最新 ${fmtDateTime(history.latestAt)}`}

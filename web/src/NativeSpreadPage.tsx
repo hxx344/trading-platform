@@ -677,16 +677,17 @@ function Ticket({
   const includesHl = form.longVenue === 'hyperliquid' || form.shortVenue === 'hyperliquid' || form.longVenue === 'hl-xyz' || form.shortVenue === 'hl-xyz';
   const includesLighter = form.longVenue === 'lighter' || form.shortVenue === 'lighter' || form.longVenue === 'rh-lighter' || form.shortVenue === 'rh-lighter';
   const crossSettle = VENUE_SETTLE[form.longVenue] !== VENUE_SETTLE[form.shortVenue];
-  const ladder = form.mode === 'auto' && form.sizingMode === 'ladder' ? form.ladder ?? emptyLadder() : null;
+  const emptyLadderFallback = useMemo(() => emptyLadder(), []);
+  const ladder = form.mode === 'auto' && form.sizingMode === 'ladder' ? form.ladder ?? emptyLadderFallback : null;
   return <section ref={panelRef} className="trading-panel execution-panel ns-ticket" aria-labelledby="native-ticket-title">
     <header className="trading-panel-heading"><h2 id="native-ticket-title">双腿委托</h2><span className="execution-badge">{state.transport === 'live' ? '实盘' : '模拟'}</span></header>
-    {record === 'unavailable' && <p className="notice" role="status">无法读取此标签页的确认记录。请允许本站使用会话存储，再确认委托。 <button className="button secondary" onClick={readRecord}>重新读取</button></p>}
+    {record === 'unavailable' && <p className="notice" role="status">无法读取此标签页的确认记录。请允许本站使用会话存储，再确认委托。 <button type="button" className="button secondary" onClick={readRecord}>重新读取</button></p>}
     {(pending || record === 'invalid') && <section className="execution-review" aria-label="上次确认">
       <div className="execution-review-title"><div><h3>{pending?.kind === 'auto' ? '自动规则启动记录' : pending ? '双腿委托确认记录' : '确认记录待核对'}</h3>
         <p>{pending ? `请求编号 ${pending.requestId}` : '此标签页的原请求编号无法读取，请先核对现有任务与自动规则。'}</p></div></div>
       <div className="execution-actions">
-        {pending && <button className="button secondary" disabled={busy || !!lookup} onClick={readRecord}>{lookup ? '正在查询原请求…' : '核对上次确认'}</button>}
-        <button className="button secondary" disabled={busy || !!lookup} onClick={() => void abandon()}>保留原号并重新预览</button>
+        {pending && <button type="button" className="button secondary" disabled={busy || !!lookup} onClick={readRecord}>{lookup ? '正在查询原请求…' : '核对上次确认'}</button>}
+        <button type="button" className="button secondary" disabled={busy || !!lookup} onClick={() => void abandon()}>保留原号并重新预览</button>
       </div>
     </section>}
     {!pending && record !== 'invalid' && <form className="execution-builder" onSubmit={event => { event.preventDefault(); void preview(); }}>
@@ -765,8 +766,8 @@ function Ticket({
         <td data-label="买一 / 卖一">{leg.quote.bid} / {leg.quote.ask} {VENUE_SETTLE[leg.venue]}<small>{time(leg.quote.receivedAt)} 北京时间</small></td><td data-label="价格界限">{leg.priceBound} {VENUE_SETTLE[leg.venue]}</td>
       </tr>)}</tbody></table></div>
       <p>首腿以保护价 IOC 下单，成交部分由另一所市价对冲。对冲成交价可能越过预览界限。</p>
-      <div className="execution-actions"><button className="button primary" disabled={busy || !!lookup || expired || stale || planUnavailable || typeof record === 'string'} onClick={() => void confirm(plan)}>{expired ? '预览已过期' : pending ? '按原请求编号确认' : plan.intent.native.automation ? '确认启动规则' : '确认双腿委托'}</button>
-        {!pending && <button className="button secondary" disabled={busy} onClick={() => { setPlan(null); setMessage(null); }}>返回修改</button>}</div>
+      <div className="execution-actions"><button type="button" className="button primary" disabled={busy || !!lookup || expired || stale || planUnavailable || typeof record === 'string'} onClick={() => void confirm(plan)}>{expired ? '预览已过期' : pending ? '按原请求编号确认' : plan.intent.native.automation ? '确认启动规则' : '确认双腿委托'}</button>
+        {!pending && <button type="button" className="button secondary" disabled={busy} onClick={() => { setPlan(null); setMessage(null); }}>返回修改</button>}</div>
     </section>}
     {message && <p role="status" className={message.tone === 'err' ? 'execution-message warning' : 'execution-message'}>{message.text}</p>}
   </section>;
@@ -970,8 +971,8 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
         const rSettle = VENUE_SETTLE[rule.ticket.longVenue] === VENUE_SETTLE[rule.ticket.shortVenue] ? VENUE_SETTLE[rule.ticket.longVenue] : `${VENUE_SETTLE[rule.ticket.longVenue]}/${VENUE_SETTLE[rule.ticket.shortVenue]}`;
         return <article key={rule.id} className="execution-job"><header><div><h3>{rule.ticket.symbol} · {VENUE_NAMES[rule.ticket.longVenue]} 多 / {VENUE_NAMES[rule.ticket.shortVenue]} 空</h3>
           <p>{ladder && rule.phase === 'holding' ? '持仓中' : phases[rule.phase]} · {rule.note}</p></div>{rule.phase !== 'ended' && <div className="execution-actions">
-            {ladder && !rule.closeOnly && rule.phase !== 'review' && <button className="button secondary" disabled={rule.stopping || stale} onClick={() => void stop(rule, true)}>只平不开</button>}
-            <button className="button secondary" disabled={rule.stopping || stale} onClick={() => void stop(rule)}>停止规则</button></div>}</header>
+            {ladder && !rule.closeOnly && rule.phase !== 'review' && <button type="button" className="button secondary" disabled={rule.stopping || stale} onClick={() => void stop(rule, true)}>只平不开</button>}
+            <button type="button" className="button secondary" disabled={rule.stopping || stale} onClick={() => void stop(rule)}>停止规则</button></div>}</header>
           <div className="ns-rule-body">
           {ladder ? <>
             <p>金额梯度 · {rule.closeOnly ? '只平不开' : spec?.openStrategy === 'sustained-30s' ? '持续 30 秒开仓' : '即时开仓'} · 已完成 {rule.completed} {rule.closeOnly || rule.phase === 'ended' ? '轮' : ladder.repeat ? '轮 · 持续循环' : `/ ${spec?.rounds} 轮`}</p>
@@ -979,7 +980,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
           </> : <p>{spec?.funding ? nativeFundingSummary(spec) : `开仓 ≥ ${spec?.openPercent}%${spec?.openStrategy === 'sustained-30s' ? ' 持续 30 秒' : ''} · 平仓 ≤ ${spec?.closePercent}%`} · 已完成 {rule.completed} / {spec?.rounds} 轮</p>}
           <p>{!ladder && `每腿目标 ${rule.ticket.quantity} ${rBase} · `}{rule.positionVerified === true ? `上次核对每腿 ${rule.held} ${rBase}` : '两腿实际持仓待核对'} · 开仓上限 {spec?.maxLegUsdt} U（{rSettle}）</p>
           {rule.observation && <p>上次{rule.observation.action === 'open' ? '开仓' : '平仓'}毛价差 {pct(rule.observation.percent)} · {time(rule.observation.at)} 北京时间</p>}
-          {rule.jobId && <button className="button secondary" title={rule.jobId} onClick={() => track(rule.jobId)}>查看最近任务 {rule.jobId.slice(0, 8)}</button>}
+          {rule.jobId && <button type="button" className="button secondary" title={rule.jobId} onClick={() => track(rule.jobId)}>查看最近任务 {rule.jobId.slice(0, 8)}</button>}
           </div>
         </article>;
       })}
@@ -987,7 +988,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
     </section>
     <section className="trading-panel execution-panel"><header className="trading-panel-heading"><h2>执行任务</h2></header>
       {tracked && !listed && !pastJob ? <p role="status" className="execution-message">{historical.error ? `读取任务失败：${historical.error.message} ` : '正在读取任务…'}
-        {historical.error && <button className="button secondary" onClick={() => void historical.refresh()}>重试</button>}</p>
+        {historical.error && <button type="button" className="button secondary" onClick={() => void historical.refresh()}>重试</button>}</p>
         : !jobs.length && <p className="execution-message">暂无执行任务</p>}
       <JobsSection jobs={jobs} tracked={tracked} stale={stale || !!pastJob && !!historical.error} onUntrack={() => track(null)} onChanged={() => { void desk.refresh(); if (pastJob) void historical.refresh(); }}/>
     </section>

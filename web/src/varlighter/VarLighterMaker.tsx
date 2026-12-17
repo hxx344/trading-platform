@@ -2,7 +2,7 @@
 // - 观察模式高保真模拟盘（严格 Strict / 550ms 挂单延迟 / 500ms 撤单在途打穿 / Lighter 250+320ms L2 VWAP 对冲）；
 // - 实盘模式开关锁定禁用至 M2 接入；停机操作强校验 sessionId + mode（L202）；
 // - 实时展示挂单漏斗、撤单逃逸率、+1s/+3s/+10s 毒流 Markout、返佣前后盈亏拆账与分标的预测参数编辑器。
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { LoaderCircle, PauseOctagon, RotateCcw, Save, SlidersHorizontal, Trash2 } from 'lucide-react';
 import { dexCommand } from './dex-trade-requests.ts';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
@@ -69,6 +69,8 @@ export function VarLighterMaker({
   const [query, setQuery] = useState('');
   const [telemetryHours, setTelemetryHours] = useState<MakerTelemetryHours>(DEFAULT_MAKER_TELEMETRY_HOURS);
   const [telemetryPair, setTelemetryPair] = useState<string>('');
+  const pairSearchId = useId();
+  const telemetryPairId = useId();
   const telemetryPath = makerTelemetryUrl(telemetryHours, telemetryPair || null);
   const telemetry = useLiveResource<MakerTelemetryView>(telemetryPath, {
     intervalMs: MAKER_TELEMETRY_REFRESH_MS,
@@ -406,7 +408,9 @@ export function VarLighterMaker({
           <p className="vl-note">Lighter 主网/RH + Entropy L2 盘口与 Binance 美股/加密领先微价格实时评估</p>
         </div>
         <div className="vl-toolbar">
+          <label htmlFor={pairSearchId} className="visually-hidden">过滤配对候选</label>
           <input
+            id={pairSearchId}
             type="search"
             className="vl-search"
             value={query}
@@ -455,11 +459,21 @@ export function VarLighterMaker({
                   <tr
                     key={cand.pairKey}
                     className={isSelected ? 'vl-scalp-row-selected vl-maker-row-click' : 'vl-maker-row-click'}
-                    onClick={() => setSelectedKey(cand.pairKey)}
+                    onClick={event => {
+                      if (!(event.target as HTMLElement).closest('button, a, input, select')) setSelectedKey(cand.pairKey);
+                    }}
                   >
                     <td>
                       <div className="vl-maker-stack">
-                        <strong>{cand.pairKey}</strong>
+                        <button
+                          type="button"
+                          className="vl-bench-select-btn"
+                          aria-pressed={isSelected}
+                          aria-label={`选择配对 ${cand.pairKey}`}
+                          onClick={() => setSelectedKey(cand.pairKey)}
+                        >
+                          {cand.pairKey}
+                        </button>
                         <small className="vl-dim">{cand.binanceSymbol ?? '无 Binance 映射'}</small>
                       </div>
                     </td>
@@ -770,7 +784,9 @@ export function VarLighterMaker({
               </button>
             ))}
           </div>
+          <label htmlFor={telemetryPairId} className="visually-hidden">按配对筛选遥测</label>
           <select
+            id={telemetryPairId}
             className="vl-scalp-profit-select"
             value={telemetryPair}
             onChange={e => setTelemetryPair(e.target.value)}

@@ -4,6 +4,7 @@
 // 登记按钮，字段、默认值、校验与幂等 requestId 与工作台相同。
 import { memo, useEffect, useId, useRef, useState } from "react";
 import { api, ApiError } from "./api.ts";
+import { newRequestId } from "./request-ids.ts";
 import type { PerpetualQuote } from "../../src/vendor/perpetual-types.ts";
 import { resolveTakerFee, type QualityBudget } from "../../src/vendor/perpetual-fees.ts";
 import { exitEstimateExpired, perpetualExitIdentity, validatePerpetualExitPosition, type PerpetualExitEstimate, type PerpetualExitInput } from "../../src/vendor/perpetual-exit.ts";
@@ -79,20 +80,25 @@ function ExitWorkspace({ long, short, budget, active, now, onRegistered, onExpir
   const supported = [long, short].every(quote => quote.quoteCurrency === "USDT" && (!quote.collateralCurrency || quote.collateralCurrency === "USDT"));
   const input: PerpetualExitInput = { long: { exchange: long.exchange, symbol: long.symbol }, short: { exchange: short.exchange, symbol: short.symbol }, identity: perpetualExitIdentity(long, short), quantity: amount(fields.quantity), entryLongPrice: amount(fields.entryLongPrice), entryShortPrice: amount(fields.entryShortPrice), entryFeePaid: amount(fields.entryFeePaid), settledFunding: amount(fields.settledFunding), capital: fields.capital.trim() ? amount(fields.capital) : null, takerOverrides: budget.takerOverrides };
   async function register() {
-    if (busy || !active || document.hidden) return;
+    if (pending.current || busy || !active || document.hidden) return;
     try { validatePerpetualExitPosition(input); } catch (cause) { setError((cause as Error).message); return; }
     const registrationKey = JSON.stringify({ mode, fields, input });
     const openedAt = registration.current?.key === registrationKey ? registration.current.openedAt : mode === "paper" ? now : Date.parse(`${fields.openedAt}:00+08:00`);
     if (!Number.isFinite(openedAt) || openedAt > now + 5_000) { setError("请填写有效的开仓北京时间，不能晚于当前时间"); return; }
-    if (registration.current?.key !== registrationKey) registration.current = { key: registrationKey, requestId: globalThis.crypto?.randomUUID?.() ?? `paper-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 14)}`, openedAt };
+    if (registration.current?.key !== registrationKey) registration.current = { key: registrationKey, requestId: newRequestId(), openedAt };
     const controller = new AbortController(); pending.current = controller; setBusy(true); setError("");
     try {
       const state = await api<PerpetualPaperView>("/api/monitor/perpetual/paper", { signal: controller.signal, timeoutMs: 8_000 });
       if (!state.available) throw new Error(state.error || "持仓跟踪暂不可用");
       await api<PerpetualPaperView>("/api/monitor/perpetual/paper", { signal: controller.signal, timeoutMs: 20_000, body: { revision: state.revision, action: "create", position: { ...input, mode, requestId: registration.current!.requestId, base: long.base, longKey: `${long.exchange}:${long.symbol}`, shortKey: `${short.exchange}:${short.symbol}`, openedAt, targetNetProfit: fields.targetNetProfit.trim() ? amount(fields.targetNetProfit) : null, maxHoldingHours: fields.maxHoldingHours.trim() ? amount(fields.maxHoldingHours) : null } } });
-      if (!controller.signal.aborted) onRegistered();
+      if (!controller.signal.aborted) {
+        registration.current = null;
+        onRegistered();
+      }
     } catch (cause) {
       if (cause instanceof ApiError && cause.status === 401) onExpired();
+      // Explicit 4xx server rejections (e.g. 400 validation / 409 conflict) settle this requestId; unknown/timeout/network/5xx errors keep it for safe idempotent retry.
+      if (cause instanceof ApiError && cause.status >= 400 && cause.status < 500) registration.current = null;
       if (!controller.signal.aborted) setError(cause instanceof Error && cause.message ? cause.message : "登记失败");
     }
     finally { if (pending.current === controller) { pending.current = null; setBusy(false); } }

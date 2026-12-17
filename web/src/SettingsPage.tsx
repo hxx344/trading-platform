@@ -32,19 +32,23 @@ const errorText = (error: unknown): string => error instanceof Error ? error.mes
 function SummarySettings({ summary, refresh }: { summary: SummaryStatus | undefined; refresh: () => Promise<void> }) {
   const [draft, setDraft] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const [message, setMessage] = useState<Message>(null);
   if (!summary) return null;
   const value = draft ?? String(summary.intervalMinutes);
   const run = async (path: string, body: unknown, done: (status: SummaryStatus) => string, saved: boolean) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true); setMessage(null);
     try {
       const status = await api<SummaryStatus>(path, { body });
       if (saved) setDraft(null);
       setMessage({ tone: 'ok', text: done(status) });
     } catch (error) { setMessage({ tone: 'err', text: errorText(error) }); }
-    finally { setBusy(false); void refresh(); }
+    finally { busyRef.current = false; setBusy(false); void refresh(); }
   };
   const save = () => {
+    if (busyRef.current) return;
     const minutes = Number(value.trim());
     if (!/^\d{1,4}$/.test(value.trim()) || minutes > 1440) { setMessage({ tone: 'err', text: '间隔须为 0–1440 的整数分钟（0 关闭）' }); return; }
     void run('/api/summary/interval', { intervalMinutes: minutes }, status => status.enabled ? `已保存：每 ${status.intervalMinutes} 分钟一张，下一张约 ${stamp(status.nextDueAt)}` : status.intervalMinutes === 0 ? '已保存：定时运行摘要已关闭' : `已保存：每 ${status.intervalMinutes} 分钟；未配置飞书机器人，暂不发送`, true);
@@ -52,7 +56,7 @@ function SummarySettings({ summary, refresh }: { summary: SummaryStatus | undefi
   const robot = summary.robot === 'scheduled' ? '定时机器人' : summary.robot === 'event' ? '告警机器人' : null;
   return <section className="panel" aria-label="飞书定时运行摘要">
     <div className="section-head"><h2>飞书定时运行摘要</h2><span className="small-note">{robot ? `发往${robot}` : '未配置飞书机器人'}</span></div>
-    <div className="execution-live-state"><form className="settings-form form-stack" data-summary-form onSubmit={event => { event.preventDefault(); if (!busy) save(); }}>
+    <div className="execution-live-state"><form className="settings-form form-stack" data-summary-form onSubmit={event => { event.preventDefault(); if (!busyRef.current) save(); }}>
       <fieldset className="settings-form-grid">
         <legend>发送间隔</legend>
         <label htmlFor="summary-interval">
@@ -82,15 +86,14 @@ function SessionSettings({ onExpired }: { onExpired: () => void }) {
   const dialog = useDialogGuard();
   const { data } = useLiveResource<SessionView>('/api/session', { intervalMs: STATUS_REFRESH_MS, onExpired });
   const [busy, setBusy] = useState(false);
-  const busyRef = useRef(busy);
-  busyRef.current = busy;
+  const busyRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const leave = async (all: boolean) => {
     if (busyRef.current) return;
-    if (all && !await dialog.confirm(`注销全部 ${data?.count ?? ''} 个登录会话？所有浏览器（包括本页）都要重新登录。`, { title: '注销全部设备', confirmLabel: '全部注销', tone: 'danger' })) return;
-    if (!dialog.isAlive() || busyRef.current) return;
     busyRef.current = true; setBusy(true); setError(null);
     try {
+      if (all && !await dialog.confirm(`注销全部 ${data?.count ?? ''} 个登录会话？所有浏览器（包括本页）都要重新登录。`, { title: '注销全部设备', confirmLabel: '全部注销', tone: 'danger' })) return;
+      if (!dialog.isAlive()) return;
       await api(all ? '/api/session/logout-all' : '/api/session/logout', { body: {} });
       window.location.assign('/');
     } catch (failure) {

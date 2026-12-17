@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  balanceCurrencyLabel, checkNativePreview, formatFundingRate, formatNativeMoney, formatNativePercent, formatNativePrice, formatNativeQty, hasOkxMarginMismatch,
+  balanceCurrencyLabel, blankLevel, checkNativePreview, emptyLadder, formatFundingRate, formatNativeMoney, formatNativePercent, formatNativePrice, formatNativeQty, hasOkxMarginMismatch,
   matchNativeSymbols, nativeFundingKey, nativeFundingPath,
   isPortfolioStale, makeNativeTicket, nativeAssetClassLabel, nativeMarginModeLabel, nativeOpportunity, nativePair, nativeReadState,
   prefillNativeClose, prepareNativeSpreadImport, prepareVarNativeSpreadImport, resetNativeRepeat, varScreenerNativeHref,
@@ -333,6 +333,29 @@ test('金额梯度只发送用户档位，忽略旧数量并逐档核对服务�
   assert.equal(makeNativeTicket({ ...form, mode: 'close' }).quantity, '0.025');
   const next = makeNativeTicket(resetNativeRepeat(form));
   assert.deepEqual([next.automation.ladder.repeat, next.automation.rounds, sent.automation.ladder.repeat], [false, 1, true]);
+
+  const draftLadder = emptyLadder();
+  const extraLevel = blankLevel();
+  assert.equal(typeof draftLadder.levels[0].clientKey, 'string');
+  assert.equal(typeof extraLevel.clientKey, 'string');
+  assert.notEqual(draftLadder.levels[0].clientKey, draftLadder.levels[1].clientKey);
+  assert.notEqual(draftLadder.levels[1].clientKey, extraLevel.clientKey);
+  const ticketWithClientKeys = makeNativeTicket({
+    ...form,
+    ladder: {
+      minOrderUsdt: '10',
+      maxOrderUsdt: '95',
+      repeat: false,
+      levels: [
+        { ...draftLadder.levels[0], openPercent: '1', closePercent: '0', targetUsdt: '100' },
+        { ...extraLevel, openPercent: '2', closePercent: '1', targetUsdt: '300' },
+      ],
+    },
+  });
+  for (const lvl of ticketWithClientKeys.automation.ladder.levels) {
+    assert.equal('clientKey' in lvl, false);
+    assert.deepEqual(Object.keys(lvl), ['openPercent', 'closePercent', 'targetUsdt']);
+  }
 });
 
 test('手动平仓与自动开平仓请求各自校验适用的参数', () => {

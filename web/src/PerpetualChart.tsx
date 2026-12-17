@@ -29,9 +29,12 @@ const DAY = 86_400_000, WINDOWS = [3, 7, 30] as const;
 const labels: Record<DataStatus, string> = { ready: '完整', pending: '采集中', partial: '历史不足', stale: '已过期', error: '更新失败', unsupported: '暂不支持', loading: '加载中', cached: '上次缓存' };
 const stampFormat = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 const dayFormat = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit' });
+const numberFormat = new Intl.NumberFormat('en-US', { maximumSignificantDigits: 7 });
+const percentFormat = new Intl.NumberFormat('en-US', { maximumFractionDigits: 5 });
+const axisNumberFormat = new Intl.NumberFormat('en-US', { maximumSignificantDigits: 3 });
 const stamp = (time: number | null | undefined) => time && Number.isFinite(time) ? stampFormat.format(time) : '—';
-const number = (value: number | null | undefined) => value !== null && value !== undefined && Number.isFinite(value) ? value.toLocaleString('en-US', { maximumSignificantDigits: 7 }) : '—';
-const percent = (value: number | null | undefined) => value !== null && value !== undefined && Number.isFinite(value) ? `${value > 0 ? '+' : ''}${value.toLocaleString('en-US', { maximumFractionDigits: 5 })}%` : '—';
+const number = (value: number | null | undefined) => value !== null && value !== undefined && Number.isFinite(value) ? numberFormat.format(value) : '—';
+const percent = (value: number | null | undefined) => value !== null && value !== undefined && Number.isFinite(value) ? `${value > 0 ? '+' : ''}${percentFormat.format(value)}%` : '—';
 const polarity = (value: number | null | undefined) => value == null || value === 0 ? '' : value > 0 ? 'is-positive' : 'is-negative';
 const keyOf = (quote: PerpetualQuote) => `${quote.exchange}:${quote.symbol}`;
 // The server's directory fingerprint joins both histories without changing quote eligibility.
@@ -89,7 +92,7 @@ const TimePlot = memo(function TimePlot({ title, series, bars, start, end, curso
     <svg viewBox={`0 0 ${width} 188`} height="188" width="100%" role="img" aria-label={title}
       onPointerDown={select} onPointerMove={event => { if (event.pointerType === 'mouse' || event.buttons) select(event); }}>
       <defs><clipPath id={clip}><rect x={geometry.left} y={geometry.top} width={geometry.right - geometry.left} height={geometry.bottom - geometry.top}/></clipPath></defs>
-      {geometry.ticks.map(value => <g key={value}><line className="perp-chart-grid" x1={geometry.left} x2={geometry.right} y1={geometry.y(value)} y2={geometry.y(value)}/><text className="perp-chart-axis" x={geometry.left - 8} y={geometry.y(value) + 4} textAnchor="end">{Number(value.toPrecision(3)).toLocaleString('en-US', { maximumSignificantDigits: 3 })}</text></g>)}
+      {geometry.ticks.map(value => <g key={value}><line className="perp-chart-grid" x1={geometry.left} x2={geometry.right} y1={geometry.y(value)} y2={geometry.y(value)}/><text className="perp-chart-axis" x={geometry.left - 8} y={geometry.y(value) + 4} textAnchor="end">{axisNumberFormat.format(Number(value.toPrecision(3)))}</text></g>)}
       <text className="perp-chart-axis" x="3" y="12">{unit}</text>
       <g clipPath={`url(#${clip})`}>
         {bars?.map(day => { const x = geometry.x(day.from) + 2, barWidth = Math.max(2, geometry.x(day.to) - x - 2); return day.netPercent === null

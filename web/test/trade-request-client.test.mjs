@@ -2,7 +2,7 @@
 // session (the ASTER pairs' `aster` and `aster-gtx`, docs/pair-removal.md) are dropped without an error.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createTradeRequestTracker, pendingTradeRequests, storedTradeRequests } from '../src/trade-request-client.ts';
+import { createTradeRequestTracker, pendingTradeRequests, readTradeRequest, storedTradeRequests } from '../src/trade-request-client.ts';
 
 const KEY = 'trading-platform:trade-requests:v1';
 const retired = () => [
@@ -53,4 +53,40 @@ test('已下线域的原号与其他域的原号混存时，只丢前者，后�
   assert.deepEqual(JSON.parse(values.get(KEY)), [kept]);
   await assert.rejects(tracker.submit({ slot: 'job:2:stop', label: '合约任务', domain: 'execution', operation: 'stop' }, async () => ({})), /已保留原请求编号/);
   assert.deepEqual(reads, [{ domain: 'execution', operation: 'stop', requestId: kept.requestId }]);
+});
+
+test('readTradeRequest 支持传入 AbortSignal 或 { signal, timeoutMs }，并在版本或字段不匹配时返回 unavailable', async t => {
+  const requestId = 'exec-v1-' + crypto.randomUUID();
+  let reply = () => Response.json({ version: 1, domain: 'execution', operation: 'confirm', requestId, state: 'unknown' });
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    if (reply === 'hang') {
+      return await new Promise((_resolve, reject) => {
+        init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+      });
+    }
+    return reply();
+  });
+
+  const controller = new AbortController();
+  assert.deepEqual(await readTradeRequest('execution', 'confirm', requestId, controller.signal), { state: 'unknown' });
+  reply = 'hang';
+  const aborted = readTradeRequest('execution', 'confirm', requestId, controller.signal);
+  controller.abort(new DOMException('cancelled', 'AbortError'));
+  await assert.rejects(aborted, { name: 'AbortError' });
+
+  reply = () => Response.json({ version: 2, domain: 'execution', operation: 'confirm', requestId, state: 'unknown' });
+  assert.deepEqual(await readTradeRequest('execution', 'confirm', requestId), { state: 'unavailable' });
+
+  reply = () => Response.json({ version: 1, domain: 'execution', operation: 'other', requestId, state: 'unknown' });
+  assert.deepEqual(await readTradeRequest('execution', 'confirm', requestId), { state: 'unavailable' });
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  reply = 'hang';
+  let rejected = false;
+  const timed = readTradeRequest('execution', 'confirm', requestId, { timeoutMs: 250 }).catch(error => { rejected = true; throw error; });
+  t.mock.timers.tick(249);
+  await Promise.resolve();
+  assert.equal(rejected, false);
+  t.mock.timers.tick(1);
+  await assert.rejects(timed, { name: 'TimeoutError' });
 });

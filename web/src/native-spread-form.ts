@@ -1,5 +1,5 @@
 import { CEX_VENUES, VENUES, VENUE_SETTLE_ASSET, type CexVenue, type SettleAsset, type Venue } from '../../src/contracts.ts';
-import { NATIVE_FUNDING_MAX_PAIRS, parseNativeTicket, type NativeLadder, type NativeOpenStrategyId, type NativePair, type NativeTicket } from '../../src/native-contracts.ts';
+import { NATIVE_FUNDING_MAX_PAIRS, parseNativeTicket, type NativeLadder, type NativeLevel, type NativeOpenStrategyId, type NativePair, type NativeTicket } from '../../src/native-contracts.ts';
 import type { NativePositionAssetClass } from '../../src/connector.ts';
 import type { BalanceCurrency, NativeReadSlot, NativeSpreadPositionPair } from '../../src/dual-leg/native-portfolio.ts';
 import { isDynamicNativeSymbol, isNativeBase, isNativeSymbol, knownEquityTickerOf, nativeBaseOf, nativeVenueSymbol, normalizeNativeSymbol, verifiedEquityBase } from '../../src/live/native-symbols.ts';
@@ -257,11 +257,20 @@ export function prepareVarNativeSpreadImport(
   return { pair, href: nativeSpreadHref(pair), reason: null };
 }
 
+export interface NativeLevelDraft extends NativeLevel {
+  clientKey?: string;
+}
+export interface NativeLadderDraft {
+  levels: NativeLevelDraft[];
+  minOrderUsdt: string;
+  maxOrderUsdt: string;
+  repeat: boolean;
+}
 export interface NativeForm extends NativePair {
   mode: 'open' | 'close' | 'auto'; quantity: string; slippage: string; open: string; close: string; budget: string; rounds: string;
   openStrategy?: NativeOpenStrategyId;
   sizingMode?: 'fixed' | 'ladder';
-  ladder?: Omit<NativeLadder, 'sizing'>;
+  ladder?: NativeLadderDraft;
   funding?: { openAnnPct: string; closeAnnPct: string; exitSpreadCapPercent: string };
 }
 export function nativeFundingSummary(rule: NonNullable<NativeTicket['automation']>): string {
@@ -271,8 +280,10 @@ export function nativeFundingSummary(rule: NonNullable<NativeTicket['automation'
   return `开仓须价差 ≥ ${rule.openPercent}% 且实时净年化费差 ≥ ${trigger.openAnnPct}%${hold}。平仓条件为价差 ≤ ${rule.closePercent}%，或实时净年化费差 ≤ ${trigger.closeAnnPct}% 且价差 ≤ ${trigger.exitSpreadCapPercent}%`;
 }
 
-export const blankLevel = () => ({ openPercent: '', closePercent: '', targetUsdt: '' });
-export const emptyLadder = () => ({ levels: [blankLevel(), blankLevel()], minOrderUsdt: '', maxOrderUsdt: '', repeat: false });
+let nextLevelKey = 1;
+const makeLevelKey = (): string => `native-lvl-${nextLevelKey++}`;
+export const blankLevel = (): NativeLevelDraft => ({ clientKey: makeLevelKey(), openPercent: '', closePercent: '', targetUsdt: '' });
+export const emptyLadder = (): NativeLadderDraft => ({ levels: [blankLevel(), blankLevel()], minOrderUsdt: '', maxOrderUsdt: '', repeat: false });
 export function resetNativeRepeat(form: NativeForm): NativeForm {
   return form.ladder?.repeat ? { ...form, ladder: { ...form.ladder, repeat: false }, rounds: '1' } : form;
 }

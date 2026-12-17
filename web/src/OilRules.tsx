@@ -28,16 +28,23 @@ const PANEL = {
 const RuleFormView = memo(function RuleFormView({ initial, editing, venues, disabled, onSave, onCancel }: { initial: RuleForm; editing: OilRule | null; venues: readonly RuleVenue[]; disabled: boolean; onSave: (form: RuleForm, observe: boolean) => Promise<string | null>; onCancel: () => void }) {
   const [form, setForm] = useState(initial);
   const [observe, setObserve] = useState(true), [error, setError] = useState('');
+  const submittingRef = useRef(false);
   const set = <K extends keyof RuleForm>(key: K, value: RuleForm[K]) => setForm(current => ({ ...current, [key]: value }));
   const short = form.direction === 'short', text = RULE_MARKET_TEXT[form.market], panel = PANEL[form.market];
   // A live rule that holds or waits for review keeps its venue and direction (the service refuses the change).
   const lockSides = !!editing && ruleActions(editing, false).lockSides;
   async function submit() {
+    if (disabled || submittingRef.current) return;
     const checked = ruleConfigOf(form);
     if ('error' in checked) { setError(checked.error); return; }
+    submittingRef.current = true;
     setError('');
-    const refused = await onSave(form, observe);
-    if (refused) setError(refused);
+    try {
+      const refused = await onSave(form, observe);
+      if (refused) setError(refused);
+    } finally {
+      submittingRef.current = false;
+    }
   }
   return <form className="auto-rule-form" onSubmit={event => { event.preventDefault(); void submit(); }} aria-label={editing ? `修改自动规则 ${editing.title}` : '新建自动规则'}>
     <fieldset disabled={disabled}>
@@ -124,13 +131,18 @@ export function OilRules({ onExpired, market = 'oil' }: { onExpired: () => void;
   // Counts are only shown from a read that is current: a failed, paused or old read hides them and blocks writes.
   const evidenceValid = !uncertain && (live.status === 'ready' || (live.status === 'loading' && live.error === null)) && live.receivedAt !== null && Date.now() - live.receivedAt <= 2 * RULES_MS + READ_TIMEOUT_MS;
   const dialog = useDialogGuard();
-  const guardRef = useRef({ busy, evidenceValid });
-  guardRef.current = { busy, evidenceValid };
+  const busyRef = useRef(false);
+  const evidenceValidRef = useRef(evidenceValid);
+  evidenceValidRef.current = evidenceValid;
+  const setBusySync = (next: boolean) => {
+    busyRef.current = next;
+    if (dialog.isAlive()) setBusy(next);
+  };
 
   /** Sends a write; returns null when it went through, else the message to show. */
   async function write(path: `/api/${string}`, body: Record<string, unknown>, done: string, inline = false, tracked?: { id: string; operation: RuleAction }): Promise<string | null> {
-    if (busy) return '上一次操作尚未完成';
-    setBusy(true); setWriteError(''); setNotice('');
+    if (busyRef.current) return '上一次操作尚未完成';
+    setBusySync(true); setWriteError(''); setNotice('');
     try {
       const send = async (requestId?: string) => {
         const next = requestId === undefined ? await api<OilRulesView>(path, { body })
@@ -174,7 +186,7 @@ export function OilRules({ onExpired, market = 'oil' }: { onExpired: () => void;
       else if (!inline || unknown) setWriteError(message);
       if (stale) { setUncertain(true); void live.refresh().finally(() => setUncertain(false)); }
       return message;
-    } finally { setBusy(false); }
+    } finally { setBusySync(false); }
   }
   async function save(form: RuleForm, observe: boolean): Promise<string | null> {
     const checked = ruleConfigOf(form);
@@ -186,10 +198,20 @@ export function OilRules({ onExpired, market = 'oil' }: { onExpired: () => void;
     return refused;
   }
   async function act(rule: OilRule, action: RuleAction): Promise<void> {
-    if (guardRef.current.busy || !guardRef.current.evidenceValid) return;
-    if (action === 'delete' && !await dialog.confirm(`删除自动规则「${rule.title}」？规则记录一并删除。`, { title: '删除自动规则', confirmLabel: '确认删除', tone: 'danger' })) return;
-    if ((action === 'live' || action === 'enable' || action === 'reset') && !await dialog.confirm(liveConfirmText(rule, action, VENUES[rule.config.venue]), { title: '确认自动规则操作', confirmLabel: '确认执行', tone: 'danger' })) return;
-    if (!dialog.isAlive() || guardRef.current.busy || !guardRef.current.evidenceValid) return;
+    if (busyRef.current || !evidenceValidRef.current) return;
+    if (action === 'delete' || action === 'live' || action === 'enable' || action === 'reset') {
+      setBusySync(true);
+      let ok = false;
+      try {
+        ok = action === 'delete'
+          ? await dialog.confirm(`删除自动规则「${rule.title}」？规则记录一并删除。`, { title: '删除自动规则', confirmLabel: '确认删除', tone: 'danger' })
+          : await dialog.confirm(liveConfirmText(rule, action, VENUES[rule.config.venue]), { title: '确认自动规则操作', confirmLabel: '确认执行', tone: 'danger' });
+      } finally {
+        if (!ok || !dialog.isAlive() || !evidenceValidRef.current) setBusySync(false);
+      }
+      if (!ok || !dialog.isAlive() || !evidenceValidRef.current) return;
+      busyRef.current = false;
+    }
     const body = action === 'live' || action === 'enable' ? { revision: rule.revision, confirmLive: true } : { revision: rule.revision };
     const tracked = ['live', 'enable', 'disable', 'reset'].includes(action) || (action === 'delete' && rule.mode === 'live');
     void write(`${OIL_RULES_PATH}/${rule.id}/${action}`, body, ACTION_DONE[action], false, tracked ? { id: rule.id, operation: action } : undefined);

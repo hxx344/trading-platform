@@ -84,9 +84,9 @@ function Holdings({ ledger, native, now, slippage, onExpired, onOpenDetail }: {
     </div>)}
     {!all.length && <TableEmpty>暂无已核实的双腿组合。未配对仓位和读取状态可在<a href="#/positions">持仓页</a>核对。</TableEmpty>}
     {pages > 1 && <div className="funding-arb-actions">
-      <button className="funding-arb-mini-btn" disabled={!at} onClick={() => changePage(at - 1)}>上一组</button>
+      <button type="button" className="funding-arb-mini-btn" disabled={!at} onClick={() => changePage(at - 1)}>上一组</button>
       {at + 1} / {pages}
-      <button className="funding-arb-mini-btn" disabled={at + 1 === pages} onClick={() => changePage(at + 1)}>下一组</button>
+      <button type="button" className="funding-arb-mini-btn" disabled={at + 1 === pages} onClick={() => changePage(at + 1)}>下一组</button>
     </div>}
     {issues.length > 0 && <details><summary className="funding-arb-warn">未核实或未配对（{issues.length}）</summary>
       {issues.map((issue, i) => <div className="funding-arb-subtitle" key={i}>{issue}</div>)}

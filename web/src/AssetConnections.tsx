@@ -15,16 +15,16 @@ import type { EvmWalletView, EvmWalletsView } from '../../src/asset/evm-wallets.
 import type { AssetLedgerView } from '../../src/asset/views.ts';
 import type { Writer } from './AssetPage.tsx';
 
-export const CONNECTIONS_DELETE_PATH = '/api/asset/connections/delete';
-export const ASTER_ADD_PATH = '/api/asset/aster-accounts/add';
-export const ASTER_EDIT_PATH = '/api/asset/aster-accounts/edit';
-export const ASTER_DELETE_PATH = '/api/asset/aster-accounts/delete';
-export const EVM_KEY_PATH = '/api/asset/evm-wallets/key';
-export const EVM_KEY_DELETE_PATH = '/api/asset/evm-wallets/key/delete';
-export const EVM_ADD_PATH = '/api/asset/evm-wallets/add';
-export const EVM_EDIT_PATH = '/api/asset/evm-wallets/edit';
-export const EVM_DELETE_PATH = '/api/asset/evm-wallets/delete';
-export const EVM_REFRESH_PATH = '/api/asset/evm-wallets/refresh';
+const CONNECTIONS_DELETE_PATH = '/api/asset/connections/delete';
+const ASTER_ADD_PATH = '/api/asset/aster-accounts/add';
+const ASTER_EDIT_PATH = '/api/asset/aster-accounts/edit';
+const ASTER_DELETE_PATH = '/api/asset/aster-accounts/delete';
+const EVM_KEY_PATH = '/api/asset/evm-wallets/key';
+const EVM_KEY_DELETE_PATH = '/api/asset/evm-wallets/key/delete';
+const EVM_ADD_PATH = '/api/asset/evm-wallets/add';
+const EVM_EDIT_PATH = '/api/asset/evm-wallets/edit';
+const EVM_DELETE_PATH = '/api/asset/evm-wallets/delete';
+const EVM_REFRESH_PATH = '/api/asset/evm-wallets/refresh';
 const EVM_MANUAL_COOLDOWN_MS = 10_000;
 const ASTER_LIMIT = 10;
 
@@ -151,7 +151,7 @@ function ConnectPanel({ exchange, configured, accountMode: savedMode, writer, on
       <div className="form-actions">
         <button type="button" className="button" disabled={writer.busy} onClick={onClose}>取消</button>
         {configured ? <button type="button" className="button" disabled={writer.busy} onClick={() => void writer.run(CONNECTIONS_DELETE_PATH, { exchange }, onClose)}>{exchange === 'bitget' ? '断开充值核验连接' : '断开并保留估值'}</button> : null}
-        <button className="button primary" disabled={writer.busy}>{writer.busy ? '验证中…' : '验证并连接'}</button>
+        <button type="submit" className="button primary" disabled={writer.busy}>{writer.busy ? '验证中…' : '验证并连接'}</button>
       </div>
     </form>
   </section>;
@@ -209,7 +209,7 @@ function AsterForm({ editing, account, writer, onClose }: { editing: Editing; ac
       <div className="form-actions">
         <button type="button" className="button" disabled={writer.busy} onClick={onClose}>取消</button>
         {editing.existing && account?.configured ? <button type="button" className="button" disabled={writer.busy} onClick={() => void writer.run(ASTER_DELETE_PATH, { id: editing.id, action: 'disconnect' }, onClose)}>断开并保留估值</button> : null}
-        <button className="button primary" disabled={writer.busy}>{writer.busy ? '验证中…' : '验证并保存'}</button>
+        <button type="submit" className="button primary" disabled={writer.busy}>{writer.busy ? '验证中…' : '验证并保存'}</button>
       </div>
     </form>
   </section>;
@@ -313,7 +313,7 @@ function EvmKeyForm({ configured, writer, onClose }: { configured: boolean; writ
       <div className="form-actions">
         <button type="button" className="button" disabled={writer.busy} onClick={onClose}>取消</button>
         {configured ? <button type="button" className="button" disabled={writer.busy} onClick={() => void writer.run(EVM_KEY_DELETE_PATH, {}, onClose)}>删除 Key 并保留估值</button> : null}
-        <button className="button primary" disabled={writer.busy}>{writer.busy ? '验证中…' : '验证并保存'}</button>
+        <button type="submit" className="button primary" disabled={writer.busy}>{writer.busy ? '验证中…' : '验证并保存'}</button>
       </div>
     </form>
   </section>;
@@ -335,7 +335,7 @@ function EvmWalletForm({ id, wallet, writer, onClose }: { id: string; wallet?: E
       {error ? <p className="error-text" role="alert">{error}</p> : null}
       <div className="form-actions">
         <button type="button" className="button" disabled={writer.busy} onClick={onClose}>取消</button>
-        <button className="button primary" disabled={writer.busy}>{writer.busy ? (wallet ? '正在保存' : '读取中…') : wallet ? '保存名称' : '读取并添加'}</button>
+        <button type="submit" className="button primary" disabled={writer.busy}>{writer.busy ? (wallet ? '正在保存' : '读取中…') : wallet ? '保存名称' : '读取并添加'}</button>
       </div>
     </form>
   </section>;

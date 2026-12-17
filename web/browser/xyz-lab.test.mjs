@@ -33,7 +33,10 @@ for (const size of [viewport, mobile]) test('研究室迭代状态、时效、�
   const panel = page.locator('[data-xyz-lab]');
   const refresh = panel.getByRole('button', { name: '刷新', exact: true });
   await panel.getByText(/等待首个 15 秒窗口/).waitFor();
-  if (size === viewport) await page.locator('a[href="#/xyz-lab"]').first().waitFor();
+  if (size === viewport) {
+    await page.locator('.open-pages a[href="#/xyz-lab"]').waitFor();
+    await page.locator('.workspace-rail button.rail-item.active[aria-label="研究室"]').waitFor();
+  }
   view = { now, state: 'ok', snapshot };
   await refresh.click();
   await panel.getByText('已完成', { exact: true }).waitFor();

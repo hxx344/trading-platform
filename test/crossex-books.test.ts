@@ -206,6 +206,17 @@ test('Gate 全量空侧立即撤销旧盘，倒序重放不得恢复，只有后
   rpi.push(gate(12, at + 400, true));
   tick();
   assert.equal(page.last().rpi?.asks[0][1], '1489.4');
+  // 同一轮的空盘未单独发布，后续断线也不能允许更老的 REST 重新出现。
+  const ordinary = latest('futures.order_book');
+  ordinary.push(JSON.stringify({ ...empty, channel: 'futures.order_book' }));
+  ordinary.push(gate(12, at + 600));
+  tick();
+  assert.equal(page.last().gate?.at, at + 600);
+  assert.equal(page.last().withdrawn.gate, at + 200);
+  ordinary.onclose!();
+  tick();
+  assert.equal(page.last().gate, null);
+  assert.equal(page.last().withdrawn.gate, at + 200);
 });
 
 test('已连接的 Gate 两盘遇规格切换同时失效，按新乘数独立恢复，不影响币安', async t => {

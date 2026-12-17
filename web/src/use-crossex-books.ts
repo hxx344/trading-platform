@@ -62,6 +62,8 @@ export function useCrossExBooks(short: ShortVenue, now: number, enabled: boolean
           clockOffset.current = Math.max(clockOffset.current, frame.now - Date.now());
           for (const key of ['gate', 'rpi', 'hedge'] as const) {
             const book = frame[key], venue = key === 'hedge' ? short : key;
+            const at = frame.withdrawn?.[key];
+            if (Number.isSafeInteger(at) && at <= frame.now + 1000) withdrawn.current[venue] = Math.max(withdrawn.current[venue], at);
             if (book && !book.bids.length) withdrawn.current[venue] = Math.max(withdrawn.current[venue], book.at);
           }
           clearTimeout(timer);

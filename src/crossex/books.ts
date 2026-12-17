@@ -53,7 +53,7 @@ type SocketFactory = (url: string) => WebSocket;
 type Spec = { at: number; value: string };
 function subscribe(source: Source, socket: SocketFactory, spec: () => Spec | null) {
   let ws: WebSocket | undefined, book: Book | null = null;
-  let lastSequence = -1n, lastAt = 0, lastMultiplier = '';
+  let lastSequence = -1n, lastAt = 0, lastMultiplier = '', withdrawn = 0;
   let deadline = 0, retry = 1000, retryAt = 0;
   function disconnect() {
     if (book?.bids.length) book = null;
@@ -97,10 +97,11 @@ function subscribe(source: Source, socket: SocketFactory, spec: () => Spec | nul
       if (book.bids.length) {
         retry = 1000;
         deadline = received + 15_000;
-      }
+      } else withdrawn = book.at;
     };
   }
   return {
+    get withdrawn() { return withdrawn; },
     read(now: number) {
       if (ws && now >= deadline) disconnect();
       if (!ws && now >= retryAt) {
@@ -174,7 +175,12 @@ export function createBookStream(socket: SocketFactory = url => new WebSocket(ur
       const { short } = client;
       let frame = frames.get(short);
       if (!frame) {
-        const data: BookFrame = { now, short, gate, rpi, hedge: read(short, now) };
+        const data: BookFrame = {
+          now, short, gate, rpi, hedge: read(short, now),
+          withdrawn: {
+            gate: feeds.get('GATE')!.withdrawn, rpi: feeds.get('RPI')!.withdrawn, hedge: feeds.get(short)!.withdrawn,
+          },
+        };
         frame = 'data: ' + JSON.stringify(data) + '\n\n';
         frames.set(short, frame);
       }

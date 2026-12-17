@@ -17,6 +17,8 @@ export interface Book {
 }
 export interface BookFrame {
   now: number; short: ShortVenue;
+  // 合并推送或背压可能跳过空盘帧，后续每帧仍须携带撤销证据。
+  withdrawn: { gate: number; rpi: number; hedge: number };
   // null 表示断源。双侧为空的快照表示该源时刻已撤销之前的深度。
   gate: Book | null; rpi: Book | null; hedge: Book | null;
 }

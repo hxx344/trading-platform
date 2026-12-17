@@ -165,10 +165,16 @@ test('CrossEx 双盘口独立推送、同批深度、断源回退与切腿，实
   books.push('OKX', { ...snapshot(), hedge: book('10.09', '10.10') });
   await cell('买一', 2).filter({ hasText: '10.09' }).waitFor();
   assert.match(await cell('开仓价差', 1).innerText(), /90/);
-  const reconnect = subscribed('OKX');
-  books.push('OKX', { ...snapshot(), gate: { at: Date.now() + 100, bids: [], asks: [] } });
+  const withdrawn = Date.now() + 500;
+  books.push('OKX', { ...snapshot(), gate: { ...book('9.97', '10'), at: withdrawn + 1 }, withdrawn: { gate: withdrawn, rpi: 0, hedge: 0 } });
+  await cell('买一', 0).filter({ hasText: '9.97' }).waitFor();
+  books.push('OKX', { gate: null, rpi: null, hedge: null });
   await panel.getByText('深度无效').waitFor();
   assert.equal(await cell('买一', 0).innerText(), '—');
+  books.push('OKX', { ...snapshot(), gate: { at: withdrawn + 2, bids: [], asks: [] } });
+  await cell('买一', 1).filter({ hasText: '9.995' }).waitFor();
+  assert.equal(await cell('买一', 0).innerText(), '—');
+  const reconnect = subscribed('OKX');
   books.stop();
   await panel.getByText(/推送重连中/).waitFor();
   assert.match(await cell('买一', 1).innerText(), /—/);

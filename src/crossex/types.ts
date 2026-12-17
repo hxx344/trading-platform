@@ -53,7 +53,7 @@ export interface EvidenceWatch {
   uid: string;
   intent: Intent;
   orderId: string | null;
-  record(observations: readonly Observation[]): void;
+  record(observations: readonly Observation[], aliases?: readonly Observation[]): void;
 }
 export interface ReadBatch {
   uid: string;

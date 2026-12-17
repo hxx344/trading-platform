@@ -1,4 +1,4 @@
-import { alreadyCaptured, classify, evidenceRows, type EvidenceRow } from './client.ts';
+import { alreadyCaptured, classify, collectEvidence, evidenceRows, type EvidenceRow } from './client.ts';
 import { D } from './guards.ts';
 import { conflict, type Book, type PendingEvidence } from './ledger.ts';
 import type { EvidenceWatch, Observation, Order, ReadBatch, ReadWatch, Trade } from './types.ts';
@@ -7,30 +7,40 @@ type Slot = 'pending' | 'ioc';
 type ActiveRead = { jobId: string; slot: Slot; aliases(orderId: string): Observation[] };
 const evidence = (book: Book, slot: Slot) => slot === 'ioc' ? book.iocEvidence : book.evidence;
 const inFlight = new WeakMap<Book, Map<Promise<void>, ActiveRead>>();
+const MAX_ALIASES = 2048; // Full open orders and two 100-row history pages, plus concurrent pushes.
 
 // One intent owns this set. New information may only raise either bound or veto settlement.
 // Never add the cumulative order report to the per-trade total.
-function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta = 0, aliases: Observation[] = []) {
+function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta = 0, aliases: readonly Observation[] = []) {
   if (!rows.length && !readDelta && !aliases.length) return;
   const old = evidence(book, slot)!;
   const limit = new D(book.state.job![slot]!.qty);
   const ids = new Set(rows.flatMap(row => row.orderId ?? []));
   const pendingId = old.pendingId ?? (ids.size === 1 ? [...ids][0] : null);
-  const buffered = [...old.pendingAliases ?? [], ...aliases];
+  const buffered = [...old.pendingAliases ?? []];
+  let overflow = false;
   // A POST, lookup or another read can first identify rows that arrived without
   // a text. Commit their bounds with the ID, before any sibling needs to finish.
   if (!old.pendingId && pendingId) {
     const extra = [...(inFlight.get(book)?.values() ?? [])].flatMap(read => read.slot === slot ? read.aliases(pendingId) : []);
     rows = [...rows, ...extra, ...buffered.filter(row => row.orderId === pendingId)];
+  } else if (!pendingId && aliases.length && !old.pendingIdentityConflict) {
+    const keys = new Set(buffered.map(row => JSON.stringify(row)));
+    for (const row of aliases) {
+      const key = JSON.stringify(row);
+      if (keys.has(key)) continue;
+      if (buffered.length >= MAX_ALIASES) { overflow = true; break; }
+      keys.add(key);
+      buffered.push(row);
+    }
   }
   const trades = { ...old.pendingTrades };
   let latest = old.pendingUpdate, floor = new D(old.pendingFill);
   let positive = old.pendingPositive, disputed = old.pendingConflict, changed = false;
-  if (buffered.length > 64) disputed = true;
   // Two plausible exchange IDs in the first window cannot be resolved by picking
   // whichever one later returns a cancellation. Neither can supply a trusted size.
   const ambiguous = !old.pendingId && ids.size > 1;
-  const identityConflict = Boolean(old.pendingIdentityConflict || ambiguous ||
+  const identityConflict = Boolean(old.pendingIdentityConflict || overflow || ambiguous ||
     rows.some(row => row.identityConflict || (old.pendingId && row.orderId && row.orderId !== old.pendingId)));
   if (identityConflict) disputed = true;
   for (const row of rows) {
@@ -72,35 +82,24 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
   const next: PendingEvidence = {
     pendingId, pendingFill: floor.toFixed(), pendingUpdate: latest, pendingPositive: positive,
     pendingConflict: disputed, pendingIdentityConflict: identityConflict, pendingTrades: trades,
-    pendingAliases: pendingId ? [] : buffered.slice(0, 64),
+    pendingAliases: pendingId ? [] : buffered,
     orderEvidence: old.orderEvidence || rows.length > 0 || disputed,
     pendingReads: (old.pendingReads ?? 0) + readDelta,
   };
-  if (aliases.length || readDelta || changed || !old.orderEvidence || (identityConflict && !old.pendingIdentityConflict) ||
+  if (buffered.length !== (old.pendingAliases?.length ?? 0) || readDelta || changed ||
+      next.orderEvidence !== old.orderEvidence || (identityConflict && !old.pendingIdentityConflict) ||
       pendingId !== old.pendingId || latest !== old.pendingUpdate ||
       positive !== old.pendingPositive || disputed !== old.pendingConflict || !floor.eq(old.pendingFill)) {
     book.saveEvidence(next, slot === 'ioc');
   }
 }
 
-// A push can beat the POST acknowledgment. Hold only normalized, same-symbol facts
-// until a trusted response binds the ID. No raw socket payloads enter the ledger.
+// The socket validates the UID and subscribed symbols before delivery.
 export function capturePush(book: Book, data: unknown, trade: boolean) {
   const rows = evidenceRows(data, trade);
   for (const slot of ['pending', 'ioc'] as const) {
     const watch = watchEvidence(book, slot);
-    if (!watch) continue;
-    const { seen } = classify(watch, rows);
-    const aliases: Observation[] = [];
-    if (!watch.orderId) for (const line of rows) {
-      const { row } = line;
-      if (row.user_id !== watch.uid || row.symbol !== watch.intent.venue + '_FUTURE_KORU_USDT' ||
-          row.text === watch.intent.text || row.client_order_id === watch.intent.text ||
-          typeof row.order_id !== 'string' || !/^[1-9]\d{0,39}$/.test(row.order_id)) continue;
-      const orderId = row.order_id;
-      for (const fact of classify({ ...watch, orderId }, [line]).seen) aliases.push({ ...fact, orderId });
-    }
-    merge(book, slot, seen, 0, aliases);
+    if (watch) collectEvidence(watch, rows);
   }
 }
 
@@ -113,10 +112,10 @@ export function watchEvidence(book: Book, slot: Slot = 'pending'): EvidenceWatch
   return {
     uid: binding.uid, intent,
     get orderId() { return evidence(book, slot)?.pendingId ?? null; },
-    record(rows) {
+    record(rows, aliases) {
       const s = book.state;
       if (s.binding?.uid === binding.uid && s.job?.id === job.id && s.job[slot]?.text === intent.text) {
-        merge(book, slot, rows);
+        merge(book, slot, rows, 0, aliases);
       }
     },
   };
@@ -138,13 +137,12 @@ export function rememberEvidence(watch: ReadWatch | undefined, orders: readonly 
     watch.capture(rows, false);
     watch.capture(fills, true);
   } else {
-    const { seen } = classify(watch, [...evidenceRows(rows, false), ...evidenceRows(fills, true)]);
-    if (seen.length) watch.record(seen);
+    collectEvidence(watch, [...evidenceRows(rows, false), ...evidenceRows(fills, true)]);
   }
 }
 
 // One registration spans only the parallel private calls, never public prices or
-// a recursive state refresh. Rows without a text are kept only for this read.
+// a recursive state refresh. Only FOK uses the request-scoped replay buffer.
 export function privateReads(book: Book) {
   const active = inFlight.get(book) ?? new Map<Promise<void>, ActiveRead>();
   inFlight.set(book, active);
@@ -172,10 +170,7 @@ export function privateReads(book: Book) {
         if (initialId || !lines.length) return [];
         const target = current();
         if (!target) return [];
-        // Reclassify both directions of an ID/text collision before an ACK can
-        // authorize cancellation, even if another page request is still running.
-        const matches = target.intent.tif === 'RPI' || target.intent.tif === 'IOC' ? lines :
-          lines.filter(({ row }) => row.order_id === orderId && !row.text && !row.client_order_id);
+        const matches = lines.filter(({ row }) => row.order_id === orderId && !row.text && !row.client_order_id);
         return classify({ ...target, orderId }, matches).seen;
       },
     });
@@ -189,11 +184,14 @@ export function privateReads(book: Book) {
         const target = current();
         if (!target) return;
         const rows = evidenceRows(data, trade);
+        if (target.intent.tif === 'RPI' || target.intent.tif === 'IOC') {
+          collectEvidence(target, rows);
+          return;
+        }
         lines.push(...rows);
         // Persist the veto immediately even when a sibling request is still pending.
         // Bind an exchange ID only after examining all candidates together.
-        const bound = target.intent.tif === 'RPI' || target.intent.tif === 'IOC' ? target.orderId : initialId;
-        const { seen } = classify({ ...target, orderId: bound }, rows, undefined, target.orderId);
+        const { seen } = classify({ ...target, orderId: initialId }, rows, undefined, target.orderId);
         if (!seen.length) return;
         if (initialId) return target.record(seen);
         // Until all aliases are resolved, persist one hold per overlapping read.

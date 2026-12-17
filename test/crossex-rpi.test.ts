@@ -1,16 +1,16 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { OrderRejected } from '../src/crossex/client.ts';
 import { D } from '../src/crossex/guards.ts';
-import { flat } from '../src/crossex/ledger.ts';
+import { digest, flat } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
 import { openCrossEx, type Operation, type ServiceOptions } from '../src/crossex/service.ts';
-import type { Account, Order, Plan, Venue } from '../src/crossex/types.ts';
+import type { Account, Order, Plan, Trade, Venue } from '../src/crossex/types.ts';
 
 const plan: Plan = {
   mode: 'rpi', action: 'open', short: 'BINANCE', qty: '10', slice: '10', intervalSec: 3,
@@ -28,6 +28,8 @@ async function fixture(t: TestContext) {
     ioc: '', iocUnknown: false, ackOnly: false, noDetail: false, bid: '10.01', stale: false,
     notify: (_data: unknown, _trade: boolean) => {}, lost: () => {},
     placing: (_o: Order) => {}, onCancel: () => {}, onAccount: () => {}, onSleep: async () => {},
+    beforeAck: null as ((o: Order) => Promise<void>) | null,
+    page: null as { orders: Order[]; trades: Trade[] } | null,
     report: (o: Order) => o,
     lockHeld: false, beforeLookup: async () => {}, misses: 0,
   };
@@ -62,9 +64,10 @@ async function fixture(t: TestContext) {
     clientFactory: (_credentials, _fetch, guard) => ({
       async account() {
         flags.onAccount();
-        return structuredClone({ ...a, at: flags.now, openOrders: [...orders.filter(o => !o.terminal), ...a.openOrders] });
+        const active = (flags.page?.orders ?? orders).filter(o => !o.terminal);
+        return structuredClone({ ...a, at: flags.now, openOrders: [...active, ...a.openOrders] });
       },
-      async history() { return { orders: structuredClone(orders), trades: [] }; },
+      async history() { return structuredClone(flags.page ?? { orders, trades: [] }); },
       async subscribe(uid, notify, lost) {
         if (flags.failWs) throw new Error('offline');
         assert.equal(uid, a.uid);
@@ -79,6 +82,7 @@ async function fixture(t: TestContext) {
         orders.push(o);
         if (intent.tif === 'IOC') fill(o, flags.ioc || o.qty, true);
         flags.placing(o);
+        if (flags.beforeAck) await flags.beforeAck(o);
         if (flags.postLost) throw new Error('offline');
         return o.id;
       },
@@ -353,6 +357,21 @@ test('崩溃遗留读取或逐笔冲突只禁结清，重启精确查撤，身�
   }
 });
 
+test('证据落盘失败遗留的 .hold 跨重启阻断撤单与结清', async t => {
+  const f = await interrupted(t);
+  const o = f.maker();
+  writeFileSync(join(f.dir, 'crossex-koru-' + digest(o.text) + '.hold'), '');
+  f.restart();
+  assert.equal((await f.tick()).pendingConflict, true);
+  assert.deepEqual(f.canceled, []);
+  f.fill(o, '0', true);
+  f.restart();
+  const state = await f.tick();
+  assert.equal(state.job!.status, 'review');
+  assert.equal(state.job!.pending?.text, o.text);
+  assert.equal(f.orders.length, 1);
+});
+
 test('新租约先于旧 UID 锁释放，重取锁后才可核对撤单', async t => {
   const f = await interrupted(t);
   f.flags.lockHeld = true;
@@ -453,6 +472,33 @@ test('同号异 text 的推送无论在 ACK 前后都不得按该号撤单或结
     assert.equal(f.orders.length, 1);
   }
 });
+
+for (const kind of ['同号异 text', '仅号正成交']) {
+  test('ACK 前已结束的页面读取保留' + kind, async t => {
+    const f = await fixture(t);
+    await f.start();
+    let before: string | null | undefined;
+    f.flags.beforeAck = async o => {
+      if (o.tif !== 'RPI') return;
+      f.flags.page = kind === '同号异 text'
+        ? { orders: [{ ...o, text: 'foreign' }], trades: [] }
+        : { orders: [], trades: [{ id: '88', orderId: o.id, venue: o.venue, side: o.side, qty: '2', price: o.price, at: o.at }] };
+      try { before = (await f.state()).pendingId; }
+      finally { f.flags.page = null; }
+      if (kind === '同号异 text') f.fill(o, '2');
+      else f.fill(o, '0', true);
+    };
+    const state = await f.tick();
+    assert.equal(before, null);
+    assert.equal(state.job!.status, 'review');
+    assert.equal(state.job!.pending?.text, f.maker().text);
+    assert.equal(state.job!.done, '0');
+    assert.deepEqual(f.canceled, []);
+    assert.equal(f.orders.length, 1);
+    if (kind === '同号异 text') assert.equal(state.pendingConflict, true);
+    else assert.equal(state.pendingFill, '2');
+  });
+}
 
 test('人工核对在途时关停，保留写租约和锁直到原号撤核', async t => {
   const f = await fixture(t);

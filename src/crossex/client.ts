@@ -451,12 +451,31 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
   return { seen, conflict, other };
 }
 
+// Private reads and pushes can finish before the POST identifies the exchange ID.
+// Retain only normalized facts, including mismatched texts. They are not evidence
+// for this intent unless its independently established ID later matches.
+export function collectEvidence(watch: EvidenceWatch, lines: readonly EvidenceRow[], kind?: 'exact' | 'detail') {
+  const result = classify(watch, lines, kind);
+  const aliases: Observation[] = [];
+  if (incremental(watch.intent.tif) && !watch.orderId && !result.seen.some(fact => fact.orderId)) {
+    for (const line of lines) {
+      const { row } = line;
+      if ((row.user_id != null && row.user_id !== watch.uid) ||
+          row.text === watch.intent.text || row.client_order_id === watch.intent.text) continue;
+      const orderId = usable(() => id(row.order_id));
+      if (!orderId) continue;
+      for (const fact of classify({ ...watch, orderId }, [line], kind).seen) aliases.push({ ...fact, orderId });
+    }
+  }
+  if (result.seen.length || aliases.length) watch.record(result.seen, aliases);
+  return result;
+}
+
 function observe(watch: ReadWatch | undefined, data: unknown, kind: 'exact' | 'detail' | 'orders' | 'trades') {
   if (!watch) return;
   if ('capture' in watch) return watch.capture(data, kind === 'trades');
-  const { seen, conflict, other } = classify(watch, evidenceRows(data, kind === 'trades'),
+  const { seen, conflict, other } = collectEvidence(watch, evidenceRows(data, kind === 'trades'),
     kind === 'exact' || kind === 'detail' ? kind : undefined);
-  if (seen.length) watch.record(seen);
   if (conflict || other) throw new OrderEvidence(!seen.length);
 }
 

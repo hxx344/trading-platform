@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { classify, createClient, evidenceRows, OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
 import { readCredentials, saveCredentials, validateCredentials } from '../src/crossex/credentials.ts';
-import { privateReads, watchEvidence } from '../src/crossex/evidence.ts';
+import { capturePush, privateReads, watchEvidence } from '../src/crossex/evidence.ts';
 import { emptyEvidence, type Book, type PendingEvidence } from '../src/crossex/ledger.ts';
 import type { EvidenceWatch, Intent, Observation, ReadBatch } from '../src/crossex/types.ts';
 
@@ -858,23 +858,92 @@ test('CrossEx ReadBatch persists pendingConflict on second matching order_id bot
   assert.equal(b2.getEvidence().pendingFill, '0.04');
 });
 
-test('RPI 并发页面读取与 ACK 按任意次序到达，身份冲突必须在同页其余请求返回前阻断', () => {
-  for (const early of [true, false]) for (const conflict of [{ text: 'foreign' }, { order_id: '999' }]) {
-    let evidence = emptyEvidence();
-    const book = {
-      state: { binding: { uid: '19' }, job: { id: 'j1', plan: { mode: 'rpi' }, pending: maker } },
-      get evidence() { return evidence; },
-      saveEvidence(next: PendingEvidence) { evidence = next; },
-    } as unknown as Book;
+function rpiBook(evidence = emptyEvidence(), iocEvidence?: PendingEvidence) {
+  return {
+    state: { binding: { uid: '19' }, job: { id: 'j1', plan: { mode: 'rpi' }, pending: maker, ioc: iocEvidence && hedge } },
+    get evidence() { return evidence; },
+    get iocEvidence() { return iocEvidence; },
+    saveEvidence(next: PendingEvidence, ioc: boolean) {
+      if (ioc) iocEvidence = next;
+      else evidence = next;
+    },
+  } as unknown as Book;
+}
+
+test('RPI 页面先后于 ACK 或在 ACK 前结束，同号异原号、同原号异号都阻断', () => {
+  for (const timing of ['bound', 'during', 'after']) for (const conflict of [{ text: 'foreign' }, { order_id: '999' }]) {
+    let book = rpiBook();
     const batch = privateReads(book).begin()!;
     const bind = () => watchEvidence(book)!.record([{ orderId: makerRow.order_id }]);
-    if (!early) bind();
+    if (timing === 'bound') bind();
     batch.watch.capture([{ ...makerRow, ...conflict }], false);
-    if (early) bind();
-    assert.equal(evidence.pendingIdentityConflict, true);
-    assert.equal(evidence.pendingConflict, true);
+    if (timing === 'after') {
+      batch.watch.openOrdersDone();
+      batch.historyDone();
+      book = rpiBook(JSON.parse(JSON.stringify(book.evidence)));
+    }
+    if (timing !== 'bound') bind();
+    assert.equal(book.evidence.pendingIdentityConflict, true);
+    assert.equal(book.evidence.pendingConflict, true);
     batch.finish();
-    assert.equal(evidence.pendingIdentityConflict, true);
+    assert.equal(book.evidence.pendingIdentityConflict, true);
+  }
+});
+
+test('RPI 与 IOC 独立跨读取保留仅号成交，按号绑定时不重复计入或混入其他账户', () => {
+  let book = rpiBook(emptyEvidence(), emptyEvidence());
+  const batch = privateReads(book).begin()!;
+  const trade = { order_id: '88', transaction_id: '87', qty: '0.02', price: hedge.price, exchange_type: 'OKX' };
+  batch.watch.capture([{ ...makerRow, text: undefined }, { ...makerRow, user_id: '77', text: 'foreign' }], false);
+  batch.watch.capture([trade, trade], true);
+  batch.finish();
+  assert.equal(book.evidence.orderEvidence, false);
+  assert.equal(book.iocEvidence!.orderEvidence, false);
+  book = rpiBook(structuredClone(book.evidence), structuredClone(book.iocEvidence));
+  capturePush(book, ack, false);
+  assert.equal(book.evidence.pendingFill, '0.03');
+  assert.equal(book.evidence.pendingConflict, false);
+  assert.equal(book.iocEvidence!.pendingId, null);
+  watchEvidence(book, 'ioc')!.record([{ orderId: '88' }]);
+  assert.equal(book.iocEvidence!.pendingFill, '0.02');
+  assert.equal(book.iocEvidence!.pendingConflict, false);
+  assert.equal(book.evidence.pendingFill, '0.03');
+});
+
+test('无关满页去重不阻断拒单，早到推送第 65 条仍可在 ACK 时否决撤单', () => {
+  const book = rpiBook();
+  const rows = Array.from({ length: 1199 }, (_, i) => ({ ...makerRow, text: 'foreign', order_id: String(i + 1) }));
+  function read() {
+    const batch = privateReads(book).begin()!;
+    batch.watch.capture(rows.slice(0, 999), false);
+    batch.watch.capture(rows.slice(999, 1099), false);
+    batch.watch.capture(rows.slice(1099), true);
+    batch.finish();
+  }
+  read();
+  const snapshot = book.evidence;
+  read();
+  assert.equal(book.evidence, snapshot);
+  for (let i = 0; i < 65; i++) capturePush(book, { ...rows[0], order_id: String(2000 + i) }, false);
+  assert.equal(book.evidence.orderEvidence, false);
+  assert.equal(book.evidence.pendingConflict, false);
+  watchEvidence(book)!.record([{ orderId: '2064' }]);
+  assert.equal(book.evidence.pendingIdentityConflict, true);
+  assert.equal(book.evidence.pendingConflict, true);
+});
+
+test('候选超限阻断撤单及结清，已可按原号识别的同批无关行不占限额', () => {
+  const rows = Array.from({ length: 2049 }, (_, i) => ({ ...makerRow, order_id: String(i + 1), text: 'foreign' }));
+  for (const bound of [true, false]) {
+    let book = rpiBook();
+    const batch = privateReads(book).begin()!;
+    batch.watch.capture(bound ? [...rows, ack] : rows, false);
+    batch.finish();
+    book = rpiBook(structuredClone(book.evidence));
+    assert.equal(book.evidence.orderEvidence, true);
+    if (!bound) watchEvidence(book)!.record([{ orderId: ack.order_id }]);
+    assert.equal(book.evidence.pendingIdentityConflict, !bound);
+    assert.equal(book.evidence.pendingConflict, !bound);
   }
 });
 

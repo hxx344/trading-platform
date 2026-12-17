@@ -224,8 +224,16 @@ function emptySnapshot(): AlertHysteresisSnapshot {
   };
 }
 
-function finiteOrNull(val: unknown): number | null {
-  return typeof val === 'number' && Number.isFinite(val) ? val : null;
+function parseNullableFinite(val: unknown): { ok: true; value: number | null } | { ok: false } {
+  if (val === null) return { ok: true, value: null };
+  if (typeof val === 'number' && Number.isFinite(val)) return { ok: true, value: val };
+  return { ok: false };
+}
+
+function parseNullableString(val: unknown): { ok: true; value: string | null } | { ok: false } {
+  if (val === null) return { ok: true, value: null };
+  if (typeof val === 'string') return { ok: true, value: val };
+  return { ok: false };
 }
 
 function nonNegIntOrNull(val: unknown): number | null {
@@ -233,12 +241,43 @@ function nonNegIntOrNull(val: unknown): number | null {
 }
 
 /**
- * 校验并反序列化持久化的告警迟滞快照；结构损坏或版本不匹配时返回 null（调用方可安全回退初始态）。
+ * 校验并反序列化持久化的告警迟滞快照；任一字段类型或枚举非法、结构损坏或版本不匹配时返回 null（拒绝坏快照覆盖）。
  */
 export function parseAlertHysteresisSnapshot(raw: unknown): AlertHysteresisSnapshot | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
   if (obj.version !== 1 || typeof obj.active !== 'boolean') return null;
+
+  const activeSince = parseNullableFinite(obj.activeSince);
+  const triggeredValue = parseNullableFinite(obj.triggeredValue);
+  const triggeredSourceId = parseNullableString(obj.triggeredSourceId);
+  const lastNotifiedAt = parseNullableFinite(obj.lastNotifiedAt);
+  const lastRecoveredAt = parseNullableFinite(obj.lastRecoveredAt);
+  const lastTransitionAt = parseNullableFinite(obj.lastTransitionAt);
+  const lastFreshSnapshotTs = parseNullableFinite(obj.lastFreshSnapshotTs);
+  const lastObservedAt = parseNullableFinite(obj.lastObservedAt);
+  const lastValue = parseNullableFinite(obj.lastValue);
+  const firstTriggerHitAt = parseNullableFinite(obj.firstTriggerHitAt);
+  const firstRecoverHitAt = parseNullableFinite(obj.firstRecoverHitAt);
+  const lastStaleAt = parseNullableFinite(obj.lastStaleAt);
+
+  if (
+    !activeSince.ok
+    || !triggeredValue.ok
+    || !triggeredSourceId.ok
+    || !lastNotifiedAt.ok
+    || !lastRecoveredAt.ok
+    || !lastTransitionAt.ok
+    || !lastFreshSnapshotTs.ok
+    || !lastObservedAt.ok
+    || !lastValue.ok
+    || !firstTriggerHitAt.ok
+    || !firstRecoverHitAt.ok
+    || !lastStaleAt.ok
+  ) {
+    return null;
+  }
+
   const triggerStreak = nonNegIntOrNull(obj.triggerStreak);
   const recoverStreak = nonNegIntOrNull(obj.recoverStreak);
   const consecutiveStaleCount = nonNegIntOrNull(obj.consecutiveStaleCount);
@@ -257,35 +296,44 @@ export function parseAlertHysteresisSnapshot(raw: unknown): AlertHysteresisSnaps
   ) {
     return null;
   }
-  const lastTransitionAction = obj.lastTransitionAction === null
-    ? null
-    : (typeof obj.lastTransitionAction === 'string' && VALID_ACTIONS.has(obj.lastTransitionAction as AlertHysteresisAction))
-      ? obj.lastTransitionAction as AlertHysteresisAction
-      : null;
-  const lastStaleReason = obj.lastStaleReason === null
-    ? null
-    : (typeof obj.lastStaleReason === 'string' && VALID_STALE_REASONS.has(obj.lastStaleReason as AlertStaleReason))
-      ? obj.lastStaleReason as AlertStaleReason
-      : null;
+
+  let lastTransitionAction: AlertHysteresisAction | null;
+  if (obj.lastTransitionAction === null) {
+    lastTransitionAction = null;
+  } else if (typeof obj.lastTransitionAction === 'string' && VALID_ACTIONS.has(obj.lastTransitionAction as AlertHysteresisAction)) {
+    lastTransitionAction = obj.lastTransitionAction as AlertHysteresisAction;
+  } else {
+    return null;
+  }
+
+  let lastStaleReason: AlertStaleReason | null;
+  if (obj.lastStaleReason === null) {
+    lastStaleReason = null;
+  } else if (typeof obj.lastStaleReason === 'string' && VALID_STALE_REASONS.has(obj.lastStaleReason as AlertStaleReason)) {
+    lastStaleReason = obj.lastStaleReason as AlertStaleReason;
+  } else {
+    return null;
+  }
+
   return {
     version: 1,
     active: obj.active,
-    activeSince: finiteOrNull(obj.activeSince),
-    triggeredValue: finiteOrNull(obj.triggeredValue),
-    triggeredSourceId: typeof obj.triggeredSourceId === 'string' ? obj.triggeredSourceId : null,
-    lastNotifiedAt: finiteOrNull(obj.lastNotifiedAt),
-    lastRecoveredAt: finiteOrNull(obj.lastRecoveredAt),
-    lastTransitionAt: finiteOrNull(obj.lastTransitionAt),
+    activeSince: activeSince.value,
+    triggeredValue: triggeredValue.value,
+    triggeredSourceId: triggeredSourceId.value,
+    lastNotifiedAt: lastNotifiedAt.value,
+    lastRecoveredAt: lastRecoveredAt.value,
+    lastTransitionAt: lastTransitionAt.value,
     lastTransitionAction,
-    lastFreshSnapshotTs: finiteOrNull(obj.lastFreshSnapshotTs),
-    lastObservedAt: finiteOrNull(obj.lastObservedAt),
-    lastValue: finiteOrNull(obj.lastValue),
+    lastFreshSnapshotTs: lastFreshSnapshotTs.value,
+    lastObservedAt: lastObservedAt.value,
+    lastValue: lastValue.value,
     triggerStreak,
-    firstTriggerHitAt: finiteOrNull(obj.firstTriggerHitAt),
+    firstTriggerHitAt: firstTriggerHitAt.value,
     recoverStreak,
-    firstRecoverHitAt: finiteOrNull(obj.firstRecoverHitAt),
+    firstRecoverHitAt: firstRecoverHitAt.value,
     consecutiveStaleCount,
-    lastStaleAt: finiteOrNull(obj.lastStaleAt),
+    lastStaleAt: lastStaleAt.value,
     lastStaleReason,
     triggerCount,
     remindCount,
@@ -336,16 +384,18 @@ export function createAlertHysteresis(
     snapshotTs: number | null,
     value: number | null,
   ): AlertHysteresisEvaluation {
-    // L228 核心不变量：过期/断源/缺证样本绝不清除 active 状态，同时清零未完成的防抖计数防止拼接断裂样本。
+    // L228 核心不变量：过期/断源/缺证/异源样本绝不清除 active 状态且绝不推进 lastFreshSnapshotTs；
+    // 同源缺证/过期样本清零未完成防抖计数防止拼接断裂样本；异源样本（source_mismatch）不干扰当前源的恢复连续计数。
+    const keepRecoverStreak = reason === 'source_mismatch';
     state = {
       ...state,
       lastObservedAt: Number.isFinite(observedAt) ? observedAt : state.lastObservedAt,
       lastTransitionAt: Number.isFinite(observedAt) ? observedAt : state.lastTransitionAt,
       lastTransitionAction: 'stale_ignored',
-      triggerStreak: 0,
-      firstTriggerHitAt: null,
-      recoverStreak: 0,
-      firstRecoverHitAt: null,
+      triggerStreak: keepRecoverStreak ? state.triggerStreak : 0,
+      firstTriggerHitAt: keepRecoverStreak ? state.firstTriggerHitAt : null,
+      recoverStreak: keepRecoverStreak ? state.recoverStreak : 0,
+      firstRecoverHitAt: keepRecoverStreak ? state.firstRecoverHitAt : null,
       consecutiveStaleCount: state.consecutiveStaleCount + 1,
       lastStaleAt: Number.isFinite(observedAt) ? observedAt : state.lastStaleAt,
       lastStaleReason: reason,
@@ -523,16 +573,16 @@ export function createAlertHysteresis(
       };
     }
 
-    // 3. 当前已活跃：优先核对恢复阈值与同源性（L228 / L230）
-    if (isRecoverCondition(rawValue)) {
-      if (
-        cfg.requireMatchingSourceForRecovery
-        && state.triggeredSourceId !== null
-        && sampleSourceId !== state.triggeredSourceId
-      ) {
-        return staleOutcome('source_mismatch', observedAt, snapshotTs, rawValue);
-      }
+    // 3. 当前已活跃：先在全区间拦截异源样本（L230，防止异源推进 lastFreshSnapshotTs 或错发提醒），再核对恢复阈值
+    if (
+      cfg.requireMatchingSourceForRecovery
+      && state.triggeredSourceId !== null
+      && sampleSourceId !== state.triggeredSourceId
+    ) {
+      return staleOutcome('source_mismatch', observedAt, snapshotTs, rawValue);
+    }
 
+    if (!isTriggerCondition(rawValue) && isRecoverCondition(rawValue)) {
       const nextRecoverStreak = state.recoverStreak + 1;
       const firstRecAt = state.firstRecoverHitAt !== null && snapshotTs >= state.firstRecoverHitAt
         ? state.firstRecoverHitAt

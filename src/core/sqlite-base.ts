@@ -278,8 +278,8 @@ export function openManagedSqlite(
   const db = new DatabaseSync(filePath);
   try {
     const pragmas: string[] = [
-      'PRAGMA journal_mode = WAL;',
       `PRAGMA busy_timeout = ${busyTimeoutMs};`,
+      'PRAGMA journal_mode = WAL;',
       `PRAGMA synchronous = ${synchronous};`,
       `PRAGMA journal_size_limit = ${journalSizeLimitBytes};`,
       `PRAGMA foreign_keys = ${foreignKeys ? 'ON' : 'OFF'};`,

@@ -103,7 +103,7 @@
 - **编译期品牌类型**：`UnitDecimal`、`NotionalUsd`、`BaseQty`、`QuotePrice`、`BasisPoints`（底层均为 `src/decimal.ts` 18 位定点规范十进制字符串，编译期禁止混传名义额、数量、价格与基点）。
 - **边界校验**：安全构造器统一拒绝 `NaN`、`Infinity`、`-Infinity`、非有限字符串、超长小数（>18 位）、负金额/负数量及非正价格，抛出 `UnitValidationError`。
 - **精确 BigInt 步长与换算**：
-  - `roundStepFloor` / `roundStepCeil` / `roundStepNearest`（支持 `half_up` / `half_even`）与价格专用 `roundPriceStep`（禁止产出 `0` 价）；
+  - `roundStepFloor` / `roundStepNearest`（编译期通过 `NonPriceUnitDecimal` 排除 `QuotePrice`，支持 `half_up` / `half_even`）、`roundStepCeil` 与价格专用 `roundPriceStep`（禁止产出 `0` 价）；
   - `notionalFromQtyPrice`、`qtyFromNotionalPrice`（单次 BigInt 除法零中间舍入漂移）、`applyBasisPoints`（L100 拦截非正界限）；
   - `planSplitBatches`（L227：在 `[minQty, maxQty]` 与 `step` 下为每一笔余单预留最小量，无可行无残仓拆法时显式抛错）。
 

@@ -8,7 +8,7 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { DecimalError, decimal, fromUnits, units, type Sign } from '../decimal.ts';
-import { redactDiagnostic } from '../redact-diagnostic.ts';
+import { formatSanitizedHttpError } from './http-guard.ts';
 import {
   openManagedSqlite,
   withImmediateTransaction,
@@ -163,11 +163,22 @@ const OUTBOX_DDL = `
 `;
 
 const VALID_OUTBOX_STATES = new Set<OutboxState>(['not_sent', 'in_flight', 'confirmed', 'rejected', 'unknown']);
+const VALID_UNKNOWN_FAILURE_KINDS = new Set<OutboxUnknownFailureKind>([
+  'network_timeout',
+  'http_5xx',
+  'connection_drop',
+  'crash_recovery',
+  'unknown_error',
+]);
+const VALID_REJECTION_KINDS = new Set<OutboxRejectionKind>([
+  'local_veto',
+  'venue_rejected',
+  'not_found_verified',
+]);
 const MAX_EVIDENCE_NOTES = 20;
 
 function sanitizeOutboxText(raw: string, maxLen = 240): string {
-  const clean = redactDiagnostic(raw).replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
-  return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
+  return formatSanitizedHttpError(raw, { maxLen });
 }
 
 function assertNonEmptyId(value: string, label: string): string {
@@ -253,7 +264,7 @@ export function openCommandOutbox(
     if (closed) throw new Error('CommandOutbox 已关闭');
   };
 
-  const stmts: {
+  let stmts!: {
     getByKey: StatementSync;
     getByClientOrderId: StatementSync;
     getByRequestId: StatementSync;
@@ -265,63 +276,73 @@ export function openCommandOutbox(
     updateRejected: StatementSync;
     updateProbe: StatementSync;
     convergeInFlight: StatementSync;
-  } = {
-    getByKey: db.prepare('SELECT * FROM safety_command_outbox WHERE command_key = ?'),
-    getByClientOrderId: db.prepare('SELECT * FROM safety_command_outbox WHERE client_order_id = ?'),
-    getByRequestId: db.prepare('SELECT * FROM safety_command_outbox WHERE request_id = ?'),
-    listPending: db.prepare("SELECT * FROM safety_command_outbox WHERE state IN ('not_sent', 'in_flight', 'unknown') ORDER BY created_at ASC"),
-    insert: db.prepare(`
-      INSERT INTO safety_command_outbox (
-        command_key, client_order_id, request_id, payload_hash, state,
-        attempt_count, external_order_id, last_error, last_failure_kind,
-        consecutive_empty_reads, has_seen_evidence, evidence_json,
-        created_at, updated_at, last_sent_at, settled_at
-      ) VALUES (?, ?, ?, ?, 'not_sent', 0, NULL, NULL, NULL, 0, 0, '[]', ?, ?, NULL, NULL)
-    `),
-    updateInFlight: db.prepare(`
-      UPDATE safety_command_outbox
-      SET state = 'in_flight', attempt_count = attempt_count + 1, last_sent_at = ?, updated_at = ?
-      WHERE command_key = ?
-    `),
-    updateUnknown: db.prepare(`
-      UPDATE safety_command_outbox
-      SET state = 'unknown', last_failure_kind = ?, last_error = ?, updated_at = ?
-      WHERE command_key = ?
-    `),
-    updateConfirmed: db.prepare(`
-      UPDATE safety_command_outbox
-      SET state = 'confirmed', external_order_id = COALESCE(?, external_order_id), last_error = NULL,
-          updated_at = ?, settled_at = ?
-      WHERE command_key = ?
-    `),
-    updateRejected: db.prepare(`
-      UPDATE safety_command_outbox
-      SET state = 'rejected', last_failure_kind = ?, last_error = ?, updated_at = ?, settled_at = ?
-      WHERE command_key = ?
-    `),
-    updateProbe: db.prepare(`
-      UPDATE safety_command_outbox
-      SET consecutive_empty_reads = ?, has_seen_evidence = ?, evidence_json = ?, updated_at = ?
-      WHERE command_key = ?
-    `),
-    convergeInFlight: db.prepare(`
-      UPDATE safety_command_outbox
-      SET state = 'unknown',
-          last_failure_kind = 'crash_recovery',
-          last_error = ?,
-          updated_at = ?
-      WHERE state = 'in_flight'
-    `),
   };
+  let recoveredInFlightCount = 0;
 
-  // L212 启动自动收敛：重启时将所有遗留 in_flight 原子转为 unknown，锁定原 clientOrderId / requestId，只查不重发新号。
-  const recoveredInFlightCount = withImmediateTransaction(db, () => {
-    const res = stmts.convergeInFlight.run(
-      '进程在指令在途期间重启，结果未知且原订单编号已锁定，须先按原号核对后再决定后续动作',
-      now(),
-    );
-    return Number(res.changes);
-  });
+  try {
+    stmts = {
+      getByKey: db.prepare('SELECT * FROM safety_command_outbox WHERE command_key = ?'),
+      getByClientOrderId: db.prepare('SELECT * FROM safety_command_outbox WHERE client_order_id = ?'),
+      getByRequestId: db.prepare('SELECT * FROM safety_command_outbox WHERE request_id = ?'),
+      listPending: db.prepare("SELECT * FROM safety_command_outbox WHERE state IN ('not_sent', 'in_flight', 'unknown') ORDER BY created_at ASC"),
+      insert: db.prepare(`
+        INSERT INTO safety_command_outbox (
+          command_key, client_order_id, request_id, payload_hash, state,
+          attempt_count, external_order_id, last_error, last_failure_kind,
+          consecutive_empty_reads, has_seen_evidence, evidence_json,
+          created_at, updated_at, last_sent_at, settled_at
+        ) VALUES (?, ?, ?, ?, 'not_sent', 0, NULL, NULL, NULL, 0, 0, '[]', ?, ?, NULL, NULL)
+      `),
+      // 每次重新发单（in_flight）必须清零上一轮的 consecutive_empty_reads，防止历史空读跨轮复用绕过 L039/L093
+      updateInFlight: db.prepare(`
+        UPDATE safety_command_outbox
+        SET state = 'in_flight', attempt_count = attempt_count + 1, consecutive_empty_reads = 0, last_sent_at = ?, updated_at = ?
+        WHERE command_key = ?
+      `),
+      updateUnknown: db.prepare(`
+        UPDATE safety_command_outbox
+        SET state = 'unknown', last_failure_kind = ?, last_error = ?, updated_at = ?
+        WHERE command_key = ?
+      `),
+      updateConfirmed: db.prepare(`
+        UPDATE safety_command_outbox
+        SET state = 'confirmed', external_order_id = COALESCE(?, external_order_id), last_error = NULL,
+            updated_at = ?, settled_at = ?
+        WHERE command_key = ?
+      `),
+      updateRejected: db.prepare(`
+        UPDATE safety_command_outbox
+        SET state = 'rejected', last_failure_kind = ?, last_error = ?, updated_at = ?, settled_at = ?
+        WHERE command_key = ?
+      `),
+      updateProbe: db.prepare(`
+        UPDATE safety_command_outbox
+        SET consecutive_empty_reads = ?, has_seen_evidence = ?, evidence_json = ?, updated_at = ?
+        WHERE command_key = ?
+      `),
+      convergeInFlight: db.prepare(`
+        UPDATE safety_command_outbox
+        SET state = 'unknown',
+            last_failure_kind = 'crash_recovery',
+            last_error = ?,
+            updated_at = ?
+        WHERE state = 'in_flight'
+      `),
+    };
+
+    // L212 启动自动收敛：重启时将所有遗留 in_flight 原子转为 unknown，锁定原 clientOrderId / requestId，只查不重发新号。
+    recoveredInFlightCount = withImmediateTransaction(db, () => {
+      const res = stmts.convergeInFlight.run(
+        '进程在指令在途期间重启，结果未知且原订单编号已锁定，须先按原号核对后再决定后续动作',
+        now(),
+      );
+      return Number(res.changes);
+    });
+  } catch (error) {
+    ownsManaged?.close();
+    ownsManaged = null;
+    throw error;
+  }
 
   function requireRow(key: string): OutboxRecord {
     const raw = stmts.getByKey.get(key) as Record<string, unknown> | undefined;
@@ -396,6 +417,9 @@ export function openCommandOutbox(
   ): OutboxRecord {
     ensureOpen();
     const safeKey = assertNonEmptyId(key, 'commandKey');
+    if (!VALID_UNKNOWN_FAILURE_KINDS.has(input.failureKind)) {
+      throw new TypeError(`非法的 unknown 失败类型：${String(input.failureKind)}`);
+    }
     const at = input.at ?? now();
     const safeErr = sanitizeOutboxText(input.error || '发送结果未知');
     return withImmediateTransaction(db, () => {
@@ -452,6 +476,15 @@ export function openCommandOutbox(
   ): OutboxRecord {
     ensureOpen();
     const safeKey = assertNonEmptyId(key, 'commandKey');
+    if (!VALID_REJECTION_KINDS.has(input.kind)) {
+      throw new TypeError(`非法的拒单结算类型：${String(input.kind)}`);
+    }
+    if (
+      input.minEmptyReads !== undefined
+      && (typeof input.minEmptyReads !== 'number' || !Number.isSafeInteger(input.minEmptyReads) || input.minEmptyReads < 1)
+    ) {
+      throw new TypeError(`minEmptyReads 须为 >= 1 的安全整数，收到：${String(input.minEmptyReads)}`);
+    }
     const at = input.at ?? now();
     const safeReason = sanitizeOutboxText(input.reason || '指令已拒绝');
     return withImmediateTransaction(db, () => {
@@ -504,6 +537,8 @@ export function openCommandOutbox(
             `指令 ${safeKey} 连续完整空读仅 ${current.consecutiveEmptyReads} 次（需 >= ${needed} 次，L093），禁止判 rejected`,
           );
         }
+      } else {
+        throw new TypeError(`非法的拒单结算类型：${String(input.kind)}`);
       }
       stmts.updateRejected.run(input.kind, safeReason, at, at, safeKey);
       return requireRow(safeKey);
@@ -511,13 +546,19 @@ export function openCommandOutbox(
   }
 
   function recordSendOutcome(key: string, outcome: OutboxSendOutcome, at = now()): OutboxRecord {
+    if (!outcome || typeof outcome !== 'object') {
+      throw new TypeError('发送结果 outcome 无效');
+    }
     if (outcome.kind === 'confirmed') {
       return markConfirmed(key, { externalOrderId: outcome.externalOrderId, at });
     }
     if (outcome.kind === 'venue_rejected') {
       return markRejected(key, { kind: 'venue_rejected', reason: outcome.reason, at });
     }
-    return markUnknown(key, { failureKind: outcome.kind, error: outcome.error, at });
+    if (VALID_UNKNOWN_FAILURE_KINDS.has(outcome.kind)) {
+      return markUnknown(key, { failureKind: outcome.kind, error: outcome.error, at });
+    }
+    throw new TypeError(`非法的发送结果类型：${String((outcome as { kind?: unknown }).kind)}`);
   }
 
   function recordQueryProbe(key: string, probe: OutboxQueryProbeInput): OutboxRecord {
@@ -538,6 +579,9 @@ export function openCommandOutbox(
       let nextEmpty = current.consecutiveEmptyReads;
       if (probe.found || probe.hasConflict) {
         nextHasEvidence = true;
+        nextEmpty = 0;
+      } else if (current.state === 'in_flight') {
+        // L039 / L212：指令仍在途期间的空读绝不能累加为查无计数，仅保留发现/冲突证据
         nextEmpty = 0;
       } else if (!probe.readComplete) {
         // L093：任一次不完整/截断/报错读取必须清零连续空读计数
@@ -675,6 +719,7 @@ export type HighWaterHealthStatus = 'healthy' | 'stale' | 'disconnected' | 'pois
 
 export type HighWaterRejectReason =
   | 'invalid_timestamp'
+  | 'invalid_seq'
   | 'stale_generation'
   | 'unknown_generation'
   | 'future_timestamp_poisoned'
@@ -835,9 +880,13 @@ export function createHighWaterGuard(options: HighWaterGuardOptions = {}) {
     if (typeof input.sourceTsMs !== 'number' || !Number.isFinite(input.sourceTsMs) || input.sourceTsMs <= 0) {
       throw new TypeError('持久化水位 sourceTsMs 须为正有限毫秒时间戳');
     }
-    const seq = input.seq === undefined || input.seq === null
-      ? null
-      : (typeof input.seq === 'number' && Number.isSafeInteger(input.seq) && input.seq >= 0 ? input.seq : null);
+    let seq: number | null = null;
+    if (input.seq !== undefined && input.seq !== null) {
+      if (typeof input.seq !== 'number' || !Number.isSafeInteger(input.seq) || input.seq < 0) {
+        throw new TypeError('持久化水位 seq 须为非负安全整数');
+      }
+      seq = input.seq;
+    }
     if (highWaterSourceTsMs === null || input.sourceTsMs > highWaterSourceTsMs) {
       highWaterSourceTsMs = input.sourceTsMs;
       highWaterSeq = seq;
@@ -868,39 +917,47 @@ export function createHighWaterGuard(options: HighWaterGuardOptions = {}) {
   }
 
   function evaluate(sample: HighWaterSample): HighWaterEvaluation {
-    const recvTsMs = sample.recvTsMs ?? now();
+    const rawRecv = sample.recvTsMs ?? now();
+    const statusAt = typeof rawRecv === 'number' && Number.isFinite(rawRecv) && rawRecv > 0 ? rawRecv : now();
+
+    // 1. 先检查连接代际围栏（旧代际/未知代际直接拒收且绝不得毒化当前健康代际）
+    if (typeof sample.generation !== 'number' || !Number.isInteger(sample.generation) || sample.generation < 0) {
+      return reject('stale_generation', statusAt);
+    }
+    if (sample.generation < currentGeneration) {
+      return reject('stale_generation', statusAt);
+    }
+    if (sample.generation > currentGeneration) {
+      return reject('unknown_generation', statusAt);
+    }
+
+    // 2. 仅当前代际校验时间戳与未来毒化（L223：严禁 0/缺失/非法或超前时间戳续期锚点）
     if (
       typeof sample.sourceTsMs !== 'number'
       || !Number.isFinite(sample.sourceTsMs)
       || sample.sourceTsMs <= 0
-      || typeof recvTsMs !== 'number'
-      || !Number.isFinite(recvTsMs)
-      || recvTsMs <= 0
+      || typeof rawRecv !== 'number'
+      || !Number.isFinite(rawRecv)
+      || rawRecv <= 0
     ) {
-      // L223：严禁 0/缺失/非法时间戳续期锚点
-      return reject('invalid_timestamp', Number.isFinite(recvTsMs) ? recvTsMs : now(), true);
+      return reject('invalid_timestamp', statusAt, true);
     }
+    const recvTsMs = rawRecv;
 
-    if (typeof sample.generation !== 'number' || !Number.isInteger(sample.generation) || sample.generation < 0) {
-      return reject('stale_generation', recvTsMs);
-    }
-    if (sample.generation < currentGeneration) {
-      return reject('stale_generation', recvTsMs);
-    }
-    if (sample.generation > currentGeneration) {
-      return reject('unknown_generation', recvTsMs);
-    }
-
-    // 未来时间戳毒化硬限：拒收并标 poisoned，绝不推进高水位，确保后续正常行情不被锁死
     if (sample.sourceTsMs - recvTsMs > maxFutureSkewMs) {
       return reject('future_timestamp_poisoned', recvTsMs, true);
     }
 
-    const seq = sample.seq === undefined || sample.seq === null
-      ? null
-      : (typeof sample.seq === 'number' && Number.isSafeInteger(sample.seq) && sample.seq >= 0 ? sample.seq : null);
+    // 3. 显式传入非法 seq 直接拒收（不静默降级为 null）
+    let seq: number | null = null;
+    if (sample.seq !== undefined && sample.seq !== null) {
+      if (typeof sample.seq !== 'number' || !Number.isSafeInteger(sample.seq) || sample.seq < 0) {
+        return reject('invalid_seq', recvTsMs);
+      }
+      seq = sample.seq;
+    }
 
-    // 来源时间单调检查（L214 / L100）
+    // 4. 来源时间与同毫秒序号单调检查（L214 / L100）
     if (highWaterSourceTsMs !== null) {
       if (sample.sourceTsMs < highWaterSourceTsMs) {
         return reject('source_ts_regressed', recvTsMs);
@@ -916,7 +973,7 @@ export function createHighWaterGuard(options: HighWaterGuardOptions = {}) {
       }
     }
 
-    // 同代际接收时间单调检查（防同连接乱序回写）
+    // 5. 同代际接收时间单调检查（防同连接乱序回写）
     if (genRecvTsMs !== null && recvTsMs < genRecvTsMs) {
       return reject('recv_ts_regressed', recvTsMs);
     }
@@ -925,9 +982,11 @@ export function createHighWaterGuard(options: HighWaterGuardOptions = {}) {
       return reject('source_too_old', recvTsMs);
     }
 
+    // 同毫秒无 seq 样本（allowEqualSourceTsWithoutSeq=true）保留既有 highWaterSeq，防后续乱序 seq 绕过拦截
+    const sameSourceTs = highWaterSourceTsMs === sample.sourceTsMs;
     highWaterSourceTsMs = sample.sourceTsMs;
     highWaterRecvTsMs = recvTsMs;
-    highWaterSeq = seq;
+    highWaterSeq = seq !== null ? seq : (sameSourceTs ? highWaterSeq : null);
     genRecvTsMs = recvTsMs;
     hasAcceptedInCurrentGen = true;
     disconnected = false;
@@ -993,9 +1052,19 @@ export function createHighWaterGuard(options: HighWaterGuardOptions = {}) {
       };
     }
 
-    const nextSeq = input.seq === undefined || input.seq === null
-      ? null
-      : (typeof input.seq === 'number' && Number.isSafeInteger(input.seq) && input.seq >= 0 ? input.seq : null);
+    let nextSeq: number | null = null;
+    if (input.seq !== undefined && input.seq !== null) {
+      if (typeof input.seq !== 'number' || !Number.isSafeInteger(input.seq) || input.seq < 0) {
+        return {
+          healed: false,
+          reason: '自愈锚点 seq 非法',
+          event: null,
+          status: status(recvTsMs),
+          watermark: currentWatermark(),
+        };
+      }
+      nextSeq = input.seq;
+    }
     const prevSourceTsMs = highWaterSourceTsMs;
     highWaterSourceTsMs = input.sourceTsMs;
     highWaterRecvTsMs = recvTsMs;
@@ -1086,6 +1155,11 @@ export type QuotePrice = UnitDecimal & {
 
 export type BasisPoints = UnitDecimal & {
   readonly [UNIT_KIND_BRAND]: 'BasisPoints';
+};
+
+/** 排除严格正值价格 QuotePrice 的品牌集合（防止向下/就近取整产出 0 价，QuotePrice 须显式调用 roundPriceStep）。 */
+export type NonPriceUnitDecimal = UnitDecimal & {
+  readonly [UNIT_KIND_BRAND]?: 'NotionalUsd' | 'BaseQty' | 'BasisPoints';
 };
 
 export type StepRoundingMode = 'floor' | 'ceil' | 'nearest';
@@ -1239,7 +1313,7 @@ function roundStepInternal<T extends UnitDecimal>(
   return fromUnits(steps * stepUnits) as T;
 }
 
-export function roundStepFloor<T extends UnitDecimal>(value: T, step: string | UnitDecimal): T {
+export function roundStepFloor<T extends NonPriceUnitDecimal>(value: T, step: string | UnitDecimal): T {
   return roundStepInternal(value, step, 'floor');
 }
 
@@ -1247,7 +1321,7 @@ export function roundStepCeil<T extends UnitDecimal>(value: T, step: string | Un
   return roundStepInternal(value, step, 'ceil');
 }
 
-export function roundStepNearest<T extends UnitDecimal>(
+export function roundStepNearest<T extends NonPriceUnitDecimal>(
   value: T,
   step: string | UnitDecimal,
   tieBreaker: NearestTieBreaker = 'half_up',

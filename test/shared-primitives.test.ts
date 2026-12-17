@@ -64,6 +64,8 @@ import {
   toQuotePrice,
   toUnitDecimal,
   UnitValidationError,
+  type NonPriceUnitDecimal,
+  type QuotePrice,
 } from '../src/core/safety-primitives.ts';
 
 function withTempDir<T>(prefix: string, fn: (dir: string) => T): T {
@@ -374,7 +376,7 @@ test('http-guard：L206 有界超时与监听器释放、重试退避、流式�
   );
   assert.deepEqual(await readBoundedJson<{ v: number }>(Response.json({ v: 42 }), 1024), { v: 42 });
 
-  // 5) L207 / L215 错误脱敏：绝不泄露 URL、凭据、私钥、Bearer Token 与客户端 IP
+  // 5) L207 / L215 错误脱敏：绝不泄露 URL、凭据、私钥、Bearer Token、非 Bearer Authorization、多段 Cookie、复合交易所凭据键与客户端 IP
   const dirty = new Error(
     'GET https://api.binance.com/fapi/v1/order?apiKey=my_secret_123&signature=deadbeef failed from 10.20.30.40 ' +
     'and [2001:db8::1] Authorization: Bearer eyJhbGciOi.secret.sig private_key=0x' + 'ab'.repeat(32) + ' vr-token=topsecret',
@@ -388,6 +390,95 @@ test('http-guard：L206 有界超时与监听器释放、重试退避、流式�
   assert.ok(!safe.includes('ab'.repeat(32)));
   assert.ok(!safe.includes('topsecret'));
   assert.match(safe, /^\[binance\]/);
+
+  // P0-2 专项脱敏回归：非 Bearer Authorization、多对 Cookie/Set-Cookie、复合/交易所键名与含凭据/控制字符的 scope
+  const complexSecretErr = new Error(
+    'Authorization: ApiKey SUPER_SECRET_999 Cookie: a=1; session=COOKIE_SECRET_888; theme=dark ' +
+    'Set-Cookie: sid=SET_COOKIE_777; HttpOnly accessToken=ACC_TOK_111 secretKey=SEC_KEY_222 ' +
+    'refreshToken=REF_TOK_333 secretBase32=JBSWY3DPEHPK3PXP X-BAPI-SIGN=BAPI_SIG_444 OK-ACCESS-SIGN: OK_SIG_555',
+  );
+  const safeComplex = formatSanitizedHttpError(complexSecretErr, {
+    scope: 'okx\r\nAuthorization: ApiKey SCOPE_LEAK_666',
+  });
+  for (const leaked of [
+    'SUPER_SECRET_999',
+    'COOKIE_SECRET_888',
+    'SET_COOKIE_777',
+    'ACC_TOK_111',
+    'SEC_KEY_222',
+    'REF_TOK_333',
+    'JBSWY3DPEHPK3PXP',
+    'BAPI_SIG_444',
+    'OK_SIG_555',
+    'SCOPE_LEAK_666',
+  ]) {
+    assert.ok(!safeComplex.includes(leaked), `脱敏输出不得包含敏感片段 ${leaked}，实际：${safeComplex}`);
+  }
+  assert.ok(!/[\r\n]/.test(safeComplex), 'scope 中的控制字符必须被清除');
+});
+
+test('http-guard：P1-3 同时传 init.signal 与 opts.signal 均生效；P2-2 LRU 先清理过期桶不误杀冷却桶与 503 长 Retry-After 不截短强重', async () => {
+  // 1) P1-3：init.signal 未中止但 opts.signal 已中止时，必须立即拒绝且不发上游请求
+  const guardSig = createHttpGuard();
+  const s1 = new AbortController();
+  const s2 = new AbortController();
+  s2.abort(new Error('cancelled by opts.signal'));
+  let fetched = 0;
+  await assert.rejects(
+    guardSig.guardedFetch(async () => {
+      fetched += 1;
+      return new Response('ok');
+    }, 'https://api.example.com/v1/order', { signal: s1.signal }, { signal: s2.signal }),
+    (err: unknown) => err instanceof HttpGuardError && err.code === 'request_aborted',
+  );
+  assert.equal(fetched, 0, 'opts.signal 已中止时不得发出上游请求');
+
+  // 运行中通过 opts.signal 取消正在进行的请求
+  const s3 = new AbortController();
+  const s4 = new AbortController();
+  const inFlightPromise = guardSig.guardedFetch(async (_url, init) => {
+    await new Promise((_resolve, reject) => {
+      init.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+    });
+    return new Response('never');
+  }, 'https://api.example.com/v1/slow', { signal: s3.signal }, { signal: s4.signal, timeoutMs: 10_000 });
+  s4.abort(new Error('mid-flight cancel via opts.signal'));
+  await assert.rejects(
+    inFlightPromise,
+    (err: unknown) => err instanceof HttpGuardError && err.code === 'request_aborted',
+  );
+
+  // 2) P2-2a：LRU 满载时先清理过期窗口再选淘汰对象，绝不误杀活跃冷却桶
+  let clock = Date.UTC(2026, 11, 1, 12, 0, 0);
+  const guardLru = createHttpGuard({
+    now: () => clock,
+    windowMs: 10_000,
+    maxScopes: 2,
+    cooldownByStatus: { 403: 60_000 },
+  });
+  guardLru.recordRequest('expired-host');
+  guardLru.noteResponse('cooled-host', new Response('waf', { status: 403 }), clock);
+  clock += 15_000; // expired-host 窗口已清空，cooled-host 仍在 60s 冷却期内
+  guardLru.recordRequest('new-host');
+  assert.ok(guardLru.cooldownRemainingMs('cooled-host', clock) > 0, '活跃冷却桶不得被未清理的过期闲置桶挤掉');
+
+  // 3) P2-2b：503 返回 Retry-After: 3600（远大于 maxRetryWaitMs=500）时直接返回 503，绝不截短为 500ms 继续重试
+  let retries503 = 0;
+  let slept = 0;
+  const guard503 = createHttpGuard({
+    now: () => clock,
+    backoffBaseMs: 50,
+    backoffMaxMs: 500,
+    backoffJitterRatio: 0,
+    sleep: async ms => { slept += ms; clock += ms; },
+  });
+  const res503 = await guard503.guardedFetch(async () => {
+    retries503 += 1;
+    return new Response('maintenance', { status: 503, headers: { 'retry-after': '3600' } });
+  }, 'https://api.example.com/v1/maintenance', {}, { maxRetries: 3, maxRetryWaitMs: 500 });
+  assert.equal(res503.status, 503);
+  assert.equal(retries503, 1, '503 Retry-After 超过 maxRetryWaitMs 时不得截短重试');
+  assert.equal(slept, 0);
 });
 
 // ============================================================================
@@ -520,6 +611,51 @@ test('alert-hysteresis：迟滞带、次数/时长防抖、冷却提醒与 L228/
   assert.equal(lowFsm.evaluate({ value: 1.15, observedAt: t0 + 2_000 }).action, 'recovered');
   assert.throws(() => createAlertHysteresis({ direction: 'above', triggerThreshold: 60, recoverThreshold: 80 }), TypeError);
   assert.throws(() => createAlertHysteresis({ direction: 'below', triggerThreshold: 80, recoverThreshold: 60 }), TypeError);
+
+  // 9) P1-2a：等阈值（triggerThreshold === recoverThreshold）在边界值绝不无限震荡
+  const eqFsm = createAlertHysteresis({
+    direction: 'above',
+    triggerThreshold: 80,
+    recoverThreshold: 80,
+    cooldownMs: 60_000,
+  });
+  assert.equal(eqFsm.evaluate({ value: 80, observedAt: t0 }).action, 'triggered');
+  const eqNext = eqFsm.evaluate({ value: 80, observedAt: t0 + 1_000 });
+  assert.equal(eqNext.action, 'suppressed');
+  assert.equal(eqNext.reason, 'cooldown');
+  assert.equal(eqNext.active, true, '等阈值边界值 80 不得误恢复产生震荡');
+  assert.equal(eqFsm.evaluate({ value: 79.99, observedAt: t0 + 2_000 }).action, 'recovered');
+
+  // 10) P1-2b：活跃态全区间（触发区/迟滞区/恢复区）异源样本统一拦截为 source_mismatch，绝不推进 lastFreshSnapshotTs 或错发提醒
+  const srcFsm = createAlertHysteresis({
+    direction: 'above',
+    triggerThreshold: 80,
+    recoverThreshold: 65,
+    cooldownMs: 1_000,
+    maxSnapshotAgeMs: 60_000,
+    requireMatchingSourceForRecovery: true,
+  });
+  assert.equal(srcFsm.evaluate({ value: 85, observedAt: t0, snapshotTs: t0, sourceId: 'acct-A' }).action, 'triggered');
+  const alienTrigger = srcFsm.evaluate({ value: 99, observedAt: t0 + 5_000, snapshotTs: t0 + 5_000, sourceId: 'acct-B' });
+  assert.equal(alienTrigger.action, 'stale_ignored');
+  assert.equal(alienTrigger.reason, 'source_mismatch');
+  assert.equal(alienTrigger.snapshot.lastFreshSnapshotTs, t0, '异源触发区样本不得推进 lastFreshSnapshotTs');
+  const alienHold = srcFsm.evaluate({ value: 70, observedAt: t0 + 6_000, snapshotTs: t0 + 6_000, sourceId: 'acct-B' });
+  assert.equal(alienHold.action, 'stale_ignored');
+  assert.equal(alienHold.reason, 'source_mismatch');
+  assert.equal(alienHold.snapshot.lastFreshSnapshotTs, t0, '异源迟滞区样本不得推进 lastFreshSnapshotTs');
+  // 原源在 t0 + 2_000 的合法恢复样本不会被异源 t0 + 6_000 误杀为 clock_regression
+  const origRecover = srcFsm.evaluate({ value: 50, observedAt: t0 + 7_000, snapshotTs: t0 + 2_000, sourceId: 'acct-A' });
+  assert.equal(origRecover.action, 'recovered');
+  assert.equal(origRecover.active, false);
+
+  // 11) P2-4：parseAlertHysteresisSnapshot 严格拒绝字段类型或枚举非法的损坏快照（不静默置空）
+  const baseSnap = srcFsm.snapshot();
+  assert.equal(parseAlertHysteresisSnapshot({ ...baseSnap, activeSince: 'not-a-number' }), null);
+  assert.equal(parseAlertHysteresisSnapshot({ ...baseSnap, triggeredSourceId: 12345 }), null);
+  assert.equal(parseAlertHysteresisSnapshot({ ...baseSnap, lastTransitionAction: 'bogus_action' }), null);
+  assert.equal(parseAlertHysteresisSnapshot({ ...baseSnap, lastStaleReason: 'bogus_reason' }), null);
+  assert.equal(parseAlertHysteresisSnapshot({ ...baseSnap, lastValue: Number.NaN }), null);
 });
 
 // ============================================================================
@@ -661,9 +797,75 @@ test('CommandOutbox：网络超时/5xx/断连落入 unknown 锁定原号、崩�
       assert.equal(ob2.prepareRetry('order:timeout').canSend, false);
       assert.throws(() => ob2.markConfirmed('order:timeout', { externalOrderId: 'ex-OTHER' }), OutboxConflictError);
       assert.throws(() => ob2.markRejected('order:timeout', { kind: 'venue_rejected', reason: 'late' }), OutboxStateError);
+
+      // 4) P0-1 专项回归：第 2 轮原号重发必须清零上一轮空读计数；in_flight 态空读不得累加；非法 minEmptyReads / kind 必须报错
+      ob2.register({ key: 'order:round2', clientOrderId: 'cid-r2', requestId: 'req-r2', payloadHash: 'hash-r2' });
+      ob2.markInFlight('order:round2');
+      // in_flight 期间写入空读绝不累加 consecutiveEmptyReads
+      ob2.recordQueryProbe('order:round2', { found: false, readComplete: true });
+      ob2.recordQueryProbe('order:round2', { found: false, readComplete: true });
+      ob2.recordQueryProbe('order:round2', { found: false, readComplete: true });
+      assert.equal(ob2.get('order:round2')?.consecutiveEmptyReads, 0, 'in_flight 态空读绝不能计入查无次数');
+
+      ob2.markUnknown('order:round2', { failureKind: 'network_timeout', error: 'round1 timeout' });
+      ob2.recordQueryProbe('order:round2', { found: false, readComplete: true });
+      ob2.recordQueryProbe('order:round2', { found: false, readComplete: true });
+      ob2.recordQueryProbe('order:round2', { found: false, readComplete: true });
+      assert.equal(ob2.get('order:round2')?.consecutiveEmptyReads, 3);
+
+      // 用原号发起第 2 轮重发：必须立刻清零 consecutiveEmptyReads
+      const round2InFlight = ob2.markInFlight('order:round2');
+      assert.equal(round2InFlight.attemptCount, 2);
+      assert.equal(round2InFlight.consecutiveEmptyReads, 0, '第 2 轮进入 in_flight 必须清零历史空读计数');
+      ob2.markUnknown('order:round2', { failureKind: 'http_5xx', error: 'round2 502' });
+      assert.throws(
+        () => ob2.markRejected('order:round2', { kind: 'not_found_verified', reason: 'stale round1 reads', windowExpired: true }),
+        OutboxInvariantError,
+        '第 2 轮超时后零次查单绝不能借第 1 轮旧空读判 rejected',
+      );
+      // 非法 minEmptyReads（0 / NaN / 负数 / 小数）与未知 kind / failureKind 必须抛出 TypeError
+      for (const badMin of [0, -1, Number.NaN, 1.5, Number.POSITIVE_INFINITY]) {
+        assert.throws(
+          () => ob2.markRejected('order:round2', { kind: 'not_found_verified', reason: 'bad min', minEmptyReads: badMin, windowExpired: true }),
+          TypeError,
+        );
+      }
+      assert.throws(
+        () => ob2.markRejected('order:round2', { kind: 'bogus_kind' as 'venue_rejected', reason: 'bypass attempt' }),
+        TypeError,
+      );
+      assert.throws(
+        () => ob2.markUnknown('order:round2', { failureKind: 'bogus_fail' as 'network_timeout', error: 'bad' }),
+        TypeError,
+      );
+
+      // 5) P0-2 专项回归：发件箱落盘错误信息与证据摘要必须完整脱敏（Bearer / ApiKey / Cookie / 64 位私钥 / IP）
+      ob2.markUnknown('order:round2', {
+        failureKind: 'connection_drop',
+        error: 'Authorization: ApiKey OUTBOX_SECRET_1 Cookie: a=1; session=OUTBOX_COOKIE_2 X-BAPI-SIGN=OUTBOX_SIG_3 from 192.168.1.9 key=0x' + 'cd'.repeat(32),
+      });
+      ob2.recordQueryProbe('order:round2', {
+        found: false,
+        readComplete: false,
+        evidenceSummary: 'accessToken=PROBE_TOKEN_4 Bearer PROBE_BEARER_5',
+      });
+      const persisted = ob2.get('order:round2')!;
+      const serializedRecord = JSON.stringify(persisted);
+      for (const secret of ['OUTBOX_SECRET_1', 'OUTBOX_COOKIE_2', 'OUTBOX_SIG_3', '192.168.1.9', 'cd'.repeat(32), 'PROBE_TOKEN_4', 'PROBE_BEARER_5']) {
+        assert.ok(!serializedRecord.includes(secret), `发件箱持久化记录不得包含明文敏感内容 ${secret}`);
+      }
     } finally {
       ob2.close();
     }
+
+    // 6) P2-3：openCommandOutbox 在 prepare/converge 失败时必须关闭自建句柄（Windows 下句柄未关会导致删除文件 EBUSY）
+    const brokenOutboxFile = join(dir, 'broken-outbox.sqlite');
+    const seedBroken = openManagedSqlite(brokenOutboxFile, {
+      initSql: 'CREATE TABLE safety_command_outbox (only_id INTEGER PRIMARY KEY);',
+    });
+    seedBroken.close();
+    assert.throws(() => openCommandOutbox(brokenOutboxFile));
+    rmSync(brokenOutboxFile);
   });
 });
 
@@ -762,6 +964,43 @@ test('HighWaterGuard：代际围栏、乱序倒退拒收、未来时间戳防毒
   // 自愈后正常样本顺利通过，且保留 L100 轻度领先后拒绝旧源时间行为（T+800 后收到 T+400 被拒）
   assert.equal(guard.evaluate({ generation: 2, sourceTsMs: clock + 800, recvTsMs: clock + 200, seq: 6 }).accepted, true);
   assert.equal(guard.evaluate({ generation: 2, sourceTsMs: clock + 400, recvTsMs: clock + 3_000, seq: 7 }).reason, 'source_ts_regressed');
+
+  // P1-1a：旧代际迟到回调携带 sourceTsMs=0 / NaN / 未来时间戳时，按 stale_generation 拒收且绝不毒化当前健康代际
+  assert.equal(guard.status(clock + 200), 'healthy');
+  const staleZero = guard.evaluate({ generation: 1, sourceTsMs: 0, recvTsMs: clock + 250 });
+  assert.equal(staleZero.accepted, false);
+  assert.equal(staleZero.reason, 'stale_generation');
+  assert.equal(staleZero.status, 'healthy', '旧代际零时间戳回调不得误毒化当前健康代际');
+  const staleFuture = guard.evaluate({ generation: 1, sourceTsMs: clock + 999_999, recvTsMs: clock + 260 });
+  assert.equal(staleFuture.accepted, false);
+  assert.equal(staleFuture.reason, 'stale_generation');
+  assert.equal(staleFuture.status, 'healthy', '旧代际未来时间戳回调不得误毒化当前健康代际');
+
+  // P1-1b：显式非法 seq 必须以 invalid_seq 拒收；allowEqualSourceTsWithoutSeq=true 同毫秒无 seq 样本不得清空 highWaterSeq
+  const badSeq = guard.evaluate({ generation: 2, sourceTsMs: clock + 900, recvTsMs: clock + 300, seq: -1 });
+  assert.equal(badSeq.accepted, false);
+  assert.equal(badSeq.reason, 'invalid_seq');
+  const nanSeq = guard.evaluate({ generation: 2, sourceTsMs: clock + 900, recvTsMs: clock + 300, seq: Number.NaN });
+  assert.equal(nanSeq.accepted, false);
+  assert.equal(nanSeq.reason, 'invalid_seq');
+
+  const looseGuard = createHighWaterGuard({
+    now: () => clock,
+    initialGeneration: 1,
+    allowEqualSourceTsWithoutSeq: true,
+    maxStaleMs: 10_000,
+    maxFutureSkewMs: 3_000,
+  });
+  const tsT = clock + 1_000;
+  assert.equal(looseGuard.evaluate({ generation: 1, sourceTsMs: tsT, recvTsMs: tsT, seq: 5 }).accepted, true);
+  // 同毫秒无 seq 样本放行，但保留既有 highWaterSeq=5
+  const noSeqSameMs = looseGuard.evaluate({ generation: 1, sourceTsMs: tsT, recvTsMs: tsT + 5 });
+  assert.equal(noSeqSameMs.accepted, true);
+  assert.equal(noSeqSameMs.watermark.seq, 5);
+  // 后续乱序 seq=3 仍必须被 seq_regressed 拦截
+  const regressedAfterNoSeq = looseGuard.evaluate({ generation: 1, sourceTsMs: tsT, recvTsMs: tsT + 10, seq: 3 });
+  assert.equal(regressedAfterNoSeq.accepted, false);
+  assert.equal(regressedAfterNoSeq.reason, 'seq_regressed');
 });
 
 // ============================================================================
@@ -808,6 +1047,11 @@ test('BrandedUnits：安全构造拒非法值、18 位定点零浮点漂移、�
   assert.throws(() => roundStepCeil(toBaseQty('1'), '-0.1'), UnitValidationError);
   assert.equal(roundPriceStep(toQuotePrice('100.27'), '0.1', 'floor'), '100.2');
   assert.throws(() => roundPriceStep(toQuotePrice('0.04'), '0.1', 'floor'), UnitValidationError);
+  // P2-3 编译期类型守卫：QuotePrice 被排除在 NonPriceUnitDecimal / roundStepFloor / roundStepNearest 之外，而 roundStepCeil 允许
+  type QuoteExcludedFromFloor = QuotePrice extends NonPriceUnitDecimal ? false : true;
+  const quoteExcluded: QuoteExcludedFromFloor = true;
+  assert.equal(quoteExcluded, true);
+  assert.equal(roundStepCeil(toQuotePrice('0.04'), '0.1'), '0.1');
 
   // 4) 零漂移换算（0.1 * 0.2 === '0.02'，单次除法 100 / 3 步长 0.01）
   assert.equal(notionalFromQtyPrice(toBaseQty('0.1'), toQuotePrice('0.2')), '0.02');

@@ -18,9 +18,14 @@ export const DEFAULT_BACKOFF_FACTOR = 2;
 export const DEFAULT_BACKOFF_JITTER_RATIO = 0.2;
 const DEFAULT_MAX_SCOPES = 256;
 
+const AUTHORIZATION_HEADER_RE = /\b(Authorization\s*[:=]\s*)(?:(?:Bearer|Basic|Digest|Token|ApiKey|API-Key|HMAC[^\s]*|AWS4[^\s]*|OAuth|[A-Za-z][A-Za-z0-9._-]{0,24})\s+)?(?:"[^"]*"|'[^']*'|[^\s,，；;'"`}]+)/gi;
 const AUTH_SCHEME_RE = /\b(Bearer|Basic)\s+[^\s,，；;'"`]+/gi;
-const SECRET_KV_RE = /(["']?\b(?:api[_-]?key|api[_-]?secret|secret|token|passphrase|password|passwd|signature|x-mbx-apikey|x-api-key|authorization|cookie|private[_-]?key|webhook(?:Url)?)\b["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,，；;&}'"]+)/gi;
-const HEX_64_RE = /\b0x[0-9a-fA-F]{64}\b/g;
+const COOKIE_HEADER_RE = /\b((?:Set-)?Cookie\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,，；;'"`}]+(?:\s*;\s*[^\s,，；;'"`}]+)*)/gi;
+const OTPAUTH_RE = /otpauth:\/\/[^\s<>"'`]+/gi;
+const PLATFORM_TOKEN_RE = /\b(?:tpr|tps)_[A-Za-z0-9_-]{12,}\b/g;
+const BOT_TOKEN_RE = /\bbot\d{5,16}:[A-Za-z0-9_-]{8,}|\b\d{5,16}:[A-Za-z0-9_-]{20,100}\b/gi;
+const SECRET_KV_RE = /(["']?\b(?:[a-z0-9_-]*(?:api[_-]?key|api[_-]?secret|secret(?:[_-]?key|[_-]?base32)?|access[_-]?token|refresh[_-]?token|step[_-]?up[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?token|session[_-]?id|bot[_-]?token|control[_-]?token|token|passphrase|password|passwd|private[_-]?key|mnemonic|recovery[_-]?codes?|totp(?:[_-]?secret|[_-]?code)?|signature|webhook(?:[_-]?url)?)|x-mbx-apikey|x-api-key|x-bapi-sign|x-bapi-api-key|ok-access-sign|ok-access-key|ok-access-passphrase|access-sign|access-key|access-passphrase|session|sign)\b["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,，；;&}'"]+)/gi;
+const HEX_64_RE = /\b(?:0x)?[0-9a-fA-F]{64}\b/g;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/g;
 
 export type HttpFetchLike = (url: string, init: RequestInit) => Promise<Response>;
@@ -196,8 +201,26 @@ export function computeBackoffMs(attempt: number, opts: BackoffOptions = {}): nu
   return Math.max(0, Math.min(maxMs, Math.max(jittered, retryAfter)));
 }
 
+function sanitizeFragment(raw: string): string {
+  let cleaned = redactDiagnostic(raw);
+  cleaned = redactClientAddresses(cleaned);
+  return cleaned
+    .replace(OTPAUTH_RE, '[REDACTED_OTPAUTH]')
+    .replace(AUTHORIZATION_HEADER_RE, '$1[REDACTED]')
+    .replace(COOKIE_HEADER_RE, '$1[REDACTED]')
+    .replace(AUTH_SCHEME_RE, '$1 [REDACTED]')
+    .replace(PLATFORM_TOKEN_RE, '[REDACTED_TOKEN]')
+    .replace(BOT_TOKEN_RE, '[REDACTED_BOT_TOKEN]')
+    .replace(HEX_64_RE, '[REDACTED_KEY]')
+    .replace(SECRET_KV_RE, '$1[REDACTED]')
+    .replace(CONTROL_CHAR_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 /**
- * 脱敏格式化 HTTP 错误（L207 / L215）：剥离完整 URL、查询串凭据、Authorization/Cookie/API Key、64 位十六进制私钥与 IP 地址。
+ * 脱敏格式化 HTTP 错误（L207 / L215）：剥离完整 URL、查询串凭据、任意 Authorization 方案、整段 Cookie/Set-Cookie、
+ * 各类复合与交易所 API Key/Secret/Token/Sign、64 位十六进制私钥与 IP 地址，同时脱敏 scope 标签。
  */
 export function formatSanitizedHttpError(
   error: unknown,
@@ -211,17 +234,10 @@ export function formatSanitizedHttpError(
     : typeof error === 'string'
       ? error
       : String(error ?? '未知网络错误');
-  let cleaned = redactDiagnostic(raw);
-  cleaned = redactClientAddresses(cleaned);
-  cleaned = cleaned
-    .replace(AUTH_SCHEME_RE, '$1 [REDACTED]')
-    .replace(HEX_64_RE, '[REDACTED_KEY]')
-    .replace(SECRET_KV_RE, '$1[REDACTED]')
-    .replace(CONTROL_CHAR_RE, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  let cleaned = sanitizeFragment(raw);
   if (!cleaned) cleaned = 'HTTP 请求失败';
-  const prefixed = opts.scope ? `[${opts.scope}] ${cleaned}` : cleaned;
+  const safeScope = opts.scope ? sanitizeFragment(opts.scope).slice(0, 64) : '';
+  const prefixed = safeScope ? `[${safeScope}] ${cleaned}` : cleaned;
   return prefixed.length > maxLen ? `${prefixed.slice(0, maxLen - 1)}…` : prefixed;
 }
 
@@ -389,9 +405,10 @@ export function createHttpGuard(options: HttpGuardOptions = {}) {
       return bucket;
     }
     if (scopes.size >= maxScopes) {
-      // 优先淘汰无活跃冷却且窗口为空的最老键，否则淘汰 LRU 首项
+      // 优先清理过期窗口后淘汰无活跃冷却且窗口为空的最老键，避免过期闲置桶挤掉活跃冷却桶
       let evictKey: string | undefined;
       for (const [key, item] of scopes) {
+        pruneBucket(item, at);
         if (item.cooldownUntil <= at && item.timestamps.length - item.head === 0) {
           evictKey = key;
           break;
@@ -579,10 +596,15 @@ export function createHttpGuard(options: HttpGuardOptions = {}) {
     const retryStatusSet = new Set<number>(opts.retryOnStatuses ?? [429, 500, 502, 503, 504]);
     const maxRetryWaitMs = opts.maxRetryWaitMs ?? backoffMaxMs;
 
-    const callerSignal = init.signal ?? opts.signal ?? null;
-    const compositeParent = callerSignal || lifetimeSignal
-      ? createBoundedSignal([callerSignal, lifetimeSignal])
+    const initSignal = init.signal ?? null;
+    const optSignal = opts.signal ?? null;
+    const parentSignals = [initSignal, optSignal, lifetimeSignal];
+    const compositeParent = initSignal || optSignal || lifetimeSignal
+      ? createBoundedSignal(parentSignals)
       : null;
+    const anyParentAborted = (): boolean => Boolean(
+      initSignal?.aborted || optSignal?.aborted || lifetimeSignal?.aborted,
+    );
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       if (compositeParent?.aborted) {
@@ -606,17 +628,16 @@ export function createHttpGuard(options: HttpGuardOptions = {}) {
       }
 
       recordRequest(scopeKey, at);
-      const attemptSignal = createBoundedSignal([callerSignal, lifetimeSignal], timeoutMs);
+      const attemptSignal = createBoundedSignal(parentSignals, timeoutMs);
       let response: Response;
       try {
         response = await fetchImpl(rawUrl, { ...init, signal: attemptSignal });
       } catch (cause) {
+        const isAborted = anyParentAborted();
         const isTimeout = attemptSignal.aborted
-          && !callerSignal?.aborted
-          && !lifetimeSignal?.aborted
+          && !isAborted
           && attemptSignal.reason instanceof DOMException
           && attemptSignal.reason.name === 'TimeoutError';
-        const isAborted = callerSignal?.aborted || lifetimeSignal?.aborted;
         if (isAborted) {
           throw new HttpGuardError('request_aborted', formatSanitizedHttpError(cause, { scope: scopeKey }), {
             scopeKey,
@@ -651,17 +672,20 @@ export function createHttpGuard(options: HttpGuardOptions = {}) {
       const noted = noteResponse(scopeKey, response, now());
       const canRetryStatus = attempt < maxRetries && retryStatusSet.has(response.status);
       if (canRetryStatus) {
-        const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'), now(), maxRetryWaitMs);
+        // 先读未截断的原始 Retry-After，若服务端要求的等待时长超过 maxRetryWaitMs 则直接返回响应，不截短强重
+        const rawRetryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'), now());
         const waitMs = noted.triggered
           ? noted.cooldownMs
-          : computeBackoffMs(attempt, {
-              baseMs: backoffBaseMs,
-              maxMs: maxRetryWaitMs,
-              factor: backoffFactor,
-              jitterRatio: backoffJitterRatio,
-              retryAfterMs,
-              random,
-            });
+          : rawRetryAfterMs !== null && rawRetryAfterMs > maxRetryWaitMs
+            ? rawRetryAfterMs
+            : computeBackoffMs(attempt, {
+                baseMs: backoffBaseMs,
+                maxMs: maxRetryWaitMs,
+                factor: backoffFactor,
+                jitterRatio: backoffJitterRatio,
+                retryAfterMs: rawRetryAfterMs,
+                random,
+              });
         if (waitMs <= maxRetryWaitMs) {
           void response.body?.cancel().catch(() => undefined);
           try {

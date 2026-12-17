@@ -343,7 +343,7 @@ export function createKillSwitchController(options: KillSwitchOptions): KillSwit
 
   // 内存兜底记录（库不可用时仍保证同进程幂等与近期展示）
   const memoryHistory: Array<{ event: KillSwitchEvent; payloadHash: string }> = [];
-  const inFlight = new Map<string, { payloadHash: string; promise: Promise<KillSwitchEvent> }>();
+  const inFlight = new Map<string, { payloadHash: string; sessionHash: string; promise: Promise<KillSwitchEvent> }>();
   let activeCount = 0;
   let executionChain: Promise<void> = Promise.resolve();
 
@@ -610,26 +610,26 @@ export function createKillSwitchController(options: KillSwitchOptions): KillSwit
       return Promise.reject(error);
     }
     const { requestId, reason, selectedTargets, targetModuleNames, payloadHash } = validated;
+    const sessionHash = sha256Hex(sessionId || 'anonymous').slice(0, 12);
 
-    // 1. 并发同编号单飞去重（L204 / L212）
+    // 1. 并发同编号单飞去重（L204 / L212，跨会话复用同 requestId 返回 409）
     const existingFlight = inFlight.get(requestId);
     if (existingFlight) {
-      if (existingFlight.payloadHash !== payloadHash) {
-        return Promise.reject(new ContractError(409, 'request_reused', '该请求编号正用于不同参数的急停请求'));
+      if (existingFlight.payloadHash !== payloadHash || existingFlight.sessionHash !== sessionHash) {
+        return Promise.reject(new ContractError(409, 'request_reused', '该请求编号正用于其他会话或不同参数的急停请求'));
       }
       return existingFlight.promise.then(ev => ({ ...ev, replayed: true }));
     }
 
-    // 2. 已落盘 / 内存历史幂等重放
+    // 2. 已落盘 / 内存历史幂等重放（跨会话复用同 requestId 返回 409）
     const existingStored = lookupByRequestId(requestId);
     if (existingStored) {
-      if (existingStored.payloadHash !== payloadHash) {
-        return Promise.reject(new ContractError(409, 'request_reused', '该请求编号已被用于不同参数的急停请求'));
+      if (existingStored.payloadHash !== payloadHash || existingStored.event.sessionHash !== sessionHash) {
+        return Promise.reject(new ContractError(409, 'request_reused', '该请求编号已被其他会话或不同参数的急停请求使用'));
       }
       return Promise.resolve({ ...existingStored.event, replayed: true });
     }
 
-    const sessionHash = sha256Hex(sessionId || 'anonymous').slice(0, 12);
     const id = `ks-${randomUUID()}`;
 
     const runWork = async (): Promise<KillSwitchEvent> => {
@@ -717,7 +717,7 @@ export function createKillSwitchController(options: KillSwitchOptions): KillSwit
       releaseQueue();
     });
 
-    inFlight.set(requestId, { payloadHash, promise });
+    inFlight.set(requestId, { payloadHash, sessionHash, promise });
     return promise;
   }
 

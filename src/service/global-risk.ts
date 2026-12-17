@@ -224,6 +224,56 @@ const boolOrNull = (v: unknown): boolean | null => (typeof v === 'boolean' ? v :
 const round2 = (n: number): number => Math.round(n * 100) / 100;
 const round4 = (n: number): number => Math.round(n * 10_000) / 10_000;
 
+function scaleRawBigInt(raw: unknown, decimals: number): number | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  try {
+    const val = BigInt(trimmed);
+    const scale = 10n ** BigInt(decimals);
+    const whole = Number(val / scale);
+    const frac = Number(val % scale) / Number(scale);
+    const out = whole + frac;
+    return Number.isFinite(out) ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractExDivAutoRules(raw: unknown): JsonObj[] {
+  if (!isObj(raw)) return [];
+  const rules: JsonObj[] = [];
+  const seen = new Set<string>();
+  const pushRule = (r: JsonObj) => {
+    const id = strOrNull(r.eventId);
+    if (id && seen.has(id)) return;
+    if (id) seen.add(id);
+    rules.push(r);
+  };
+  if (Array.isArray(raw.events)) {
+    for (const row of raw.events) {
+      if (isObj(row) && isObj(row.autoRule)) pushRule(row.autoRule);
+    }
+  }
+  if (Array.isArray(raw.autoRules)) {
+    for (const r of raw.autoRules) {
+      if (isObj(r)) pushRule(r);
+    }
+  }
+  return rules;
+}
+
+function remainingDexLiveLegNotional(leg: JsonObj): number | null {
+  const qty = numOrNull(leg.qty);
+  const entryQuote = numOrNull(leg.entryQuote);
+  if (qty !== null && qty > 0 && entryQuote !== null && entryQuote > 0) {
+    const exitQty = Math.max(0, numOrNull(leg.exitQty) ?? 0);
+    const remRatio = Math.max(0, qty - exitQty) / qty;
+    return Math.abs(entryQuote) * remRatio;
+  }
+  return null;
+}
+
 const SECRET_RE = /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}|(["']?(?:api[_-]?key|secret(?:Base32)?|token|passphrase|password)["']?\s*[=:]\s*["']?)[^\s,;'"&}]+/gi;
 
 function cleanText(value: unknown, maxLen = 140): string | null {
@@ -823,13 +873,63 @@ export async function collectGlobalRiskOverview(
             });
           }
         }
+        const mode = strOrNull(raw.mode) ?? 'shadow';
+        // 去重：positions（listActivePositions）已含 attention，按 id 去重防双算；且过滤 shadow 模拟仓。
+        const seenWickIds = new Set<string>();
         for (const pos of [...positions, ...attentionPositions]) {
+          const id = strOrNull(pos.id);
+          if (id) {
+            if (seenWickIds.has(id)) continue;
+            seenWickIds.add(id);
+          }
+          const posMode = strOrNull(pos.mode) ?? mode;
+          if (posMode === 'shadow' || pos.status === 'closed') continue;
           const sym = strOrNull(pos.symbol);
           const venue = strOrNull(pos.venue) ?? 'cex-wick';
-          const notional = numOrNull(pos.notionalUsd) ?? numOrNull(pos.filledNotionalUsd) ?? numOrNull(pos.entryNotionalUsd);
-          const side = pos.side === 'short' || pos.catchSide === 'sell' ? 'short' : 'long';
-          exposure.addLeg(sym, side, notional, `cex-wick:${venue}`, venue);
-          const hedgeNotional = numOrNull(pos.hedgedNotionalUsd);
+          const direction = strOrNull(pos.direction);
+          const side: 'long' | 'short' = direction === 'short_catch'
+            ? 'short'
+            : direction === 'long_catch'
+              ? 'long'
+              : (pos.side === 'short' || pos.catchSide === 'sell' ? 'short' : 'long');
+
+          const catchQty = numOrNull(pos.catchQty);
+          let catchNotional: number | null = null;
+          if (catchQty !== null) {
+            const remCatchQty = Math.max(0, catchQty - Math.max(0, numOrNull(pos.catchClosedQty) ?? 0));
+            if (remCatchQty > 0) {
+              const catchAvg = numOrNull(pos.catchAvgPrice);
+              const openNotional = numOrNull(pos.catchNotional);
+              const closeNotional = Math.max(0, numOrNull(pos.catchCloseNotional) ?? 0);
+              catchNotional = catchAvg !== null && catchAvg > 0
+                ? remCatchQty * catchAvg
+                : (openNotional !== null ? Math.max(0, openNotional - closeNotional) : null);
+            }
+          } else {
+            catchNotional = numOrNull(pos.catchNotional)
+              ?? numOrNull(pos.notionalUsd)
+              ?? numOrNull(pos.filledNotionalUsd)
+              ?? numOrNull(pos.entryNotionalUsd);
+          }
+          if (catchNotional !== null && catchNotional > 0) {
+            exposure.addLeg(sym, side, catchNotional, `cex-wick:${venue}`, venue);
+          }
+
+          const binQty = numOrNull(pos.binanceQty);
+          let hedgeNotional: number | null = null;
+          if (binQty !== null) {
+            const remBinQty = Math.max(0, binQty - Math.max(0, numOrNull(pos.binanceClosedQty) ?? 0));
+            if (remBinQty > 0) {
+              const binAvg = numOrNull(pos.binanceAvgPrice);
+              const openBin = numOrNull(pos.binanceNotional);
+              const closeBin = Math.max(0, numOrNull(pos.binanceCloseNotional) ?? 0);
+              hedgeNotional = binAvg !== null && binAvg > 0
+                ? remBinQty * binAvg
+                : (openBin !== null ? Math.max(0, openBin - closeBin) : null);
+            }
+          } else {
+            hedgeNotional = numOrNull(pos.binanceNotional) ?? numOrNull(pos.hedgedNotionalUsd);
+          }
           if (hedgeNotional !== null && hedgeNotional > 0) {
             exposure.addLeg(sym, side === 'long' ? 'short' : 'long', hedgeNotional, 'cex-wick:binance', 'binance');
           }
@@ -840,7 +940,6 @@ export async function collectGlobalRiskOverview(
             : statusStr === 'running' ? 'running'
               : statusStr === 'paused' ? 'paused'
                 : 'stopped';
-        const mode = strOrNull(raw.mode) ?? 'shadow';
         strategies.push({
           key: 'cex-wick',
           label: 'CEX 接针',
@@ -882,13 +981,50 @@ export async function collectGlobalRiskOverview(
     if (execRaw || execErr) {
       const status = isObj(execRaw) ? (strOrNull(execRaw.status) ?? 'stopped') : 'error';
       const activePositions = isObj(execRaw) && Array.isArray(execRaw.activePositions) ? execRaw.activePositions.filter(isObj) : [];
-      const activeOrders = isObj(execRaw) && Array.isArray(execRaw.activeOrders) ? execRaw.activeOrders.filter(isObj) : [];
+      const activeCowOrders = isObj(execRaw) && Array.isArray(execRaw.activeOrders) ? execRaw.activeOrders.filter(isObj) : [];
+      const activeKyberOrders = isObj(execRaw) && Array.isArray(execRaw.activeKyberOrders) ? execRaw.activeKyberOrders.filter(isObj) : [];
+      const activeOrderCount = activeCowOrders.length + activeKyberOrders.length;
+      const execTopMode = strOrNull(isObj(execRaw) ? execRaw.mode : null);
       const attentionCount = activePositions.filter(p => p.status === 'attention' || p.needsAttention === true).length;
       for (const pos of activePositions) {
-        const apxNotional = numOrNull(pos.buyNotionalUsd) ?? numOrNull(pos.notionalUsd) ?? numOrNull(pos.filledUsdc);
-        const hedgeNotional = numOrNull(pos.hedgedNotionalUsd) ?? numOrNull(pos.shortNotionalUsd);
-        exposure.addLeg('APXUSD', 'long', apxNotional, 'apyx-exec:ethereum');
-        exposure.addLeg('STRC', 'short', hedgeNotional, 'apyx-exec:binance', 'binance');
+        const posMode = strOrNull(pos.mode) ?? execTopMode;
+        if (posMode === 'observe' || posMode === 'shadow' || pos.status === 'closed') continue;
+        const baseAsset = (strOrNull(pos.baseAsset) ?? 'APXUSD').toUpperCase();
+        const apxQty = scaleRawBigInt(pos.apxQtyRaw, 18);
+        const apxSold = scaleRawBigInt(pos.apxSoldRaw, 18) ?? 0;
+        const entryUsdc = scaleRawBigInt(pos.entryUsdcRaw, 6);
+        const exitUsdc = scaleRawBigInt(pos.exitUsdcRaw, 6) ?? 0;
+        const entryAvg = numOrNull(pos.entryAvgPriceUsd);
+        let apxNotional: number | null = null;
+        if (apxQty !== null) {
+          const remApx = Math.max(0, apxQty - apxSold);
+          if (remApx > 0) {
+            if (entryAvg !== null && entryAvg > 0) apxNotional = remApx * entryAvg;
+            else if (entryUsdc !== null && apxQty > 0) apxNotional = entryUsdc * (remApx / apxQty);
+          }
+        } else if (entryUsdc !== null) {
+          apxNotional = Math.max(0, entryUsdc - exitUsdc);
+        } else {
+          apxNotional = numOrNull(pos.buyNotionalUsd) ?? numOrNull(pos.notionalUsd) ?? numOrNull(pos.filledUsdc);
+        }
+
+        const hedgedStrc = numOrNull(pos.hedgedStrcQty);
+        let hedgeNotional: number | null = null;
+        if (hedgedStrc !== null) {
+          const remStrc = Math.max(0, hedgedStrc - Math.max(0, numOrNull(pos.unwoundStrcQty) ?? 0));
+          const hedgePx = numOrNull(pos.hedgeAvgPrice);
+          if (remStrc > 0 && hedgePx !== null && hedgePx > 0) {
+            hedgeNotional = remStrc * hedgePx;
+          }
+        } else {
+          hedgeNotional = numOrNull(pos.hedgedNotionalUsd) ?? numOrNull(pos.shortNotionalUsd);
+        }
+        if (apxNotional !== null && apxNotional > 0) {
+          exposure.addLeg(baseAsset, 'long', apxNotional, 'apyx-exec:ethereum');
+        }
+        if (hedgeNotional !== null && hedgeNotional > 0) {
+          exposure.addLeg('STRC', 'short', hedgeNotional, 'apyx-exec:binance', 'binance');
+        }
       }
       const state: StrategyRunState = execErr || status === 'halted' ? 'error'
         : attentionCount > 0 ? 'attention'
@@ -904,10 +1040,10 @@ export async function collectGlobalRiskOverview(
         level: state === 'error' || state === 'attention' ? 'danger' : state === 'paused' ? 'warn' : 'normal',
         activeCount: status === 'running' ? Math.max(1, activePositions.length) : activePositions.length,
         attentionCount,
-        pendingCount: activeOrders.length,
+        pendingCount: activeOrderCount,
         summary: execErr
           ? `不可用：${cleanText(execErr, 100)}`
-          : `${strOrNull(isObj(execRaw) ? execRaw.mode : null) === 'live' ? '实盘' : '观察'} ${status} · 挂单 ${activeOrders.length} · 持仓 ${activePositions.length}`,
+          : `${execTopMode === 'live' ? '实盘' : '观察'} ${status} · 挂单 ${activeOrderCount} · 持仓 ${activePositions.length}`,
         canKillSwitch: true,
       });
       if (execErr) missingSources.push('Apyx 脱锚执行');
@@ -928,16 +1064,49 @@ export async function collectGlobalRiskOverview(
 
       let totalCollateralUsd = 0;
       let totalDebtUsd = 0;
+      const flTopMode = strOrNull(isObj(flRaw) ? flRaw.mode : null);
       for (const pos of activePositions) {
-        const coll = numOrNull(pos.collateralNotionalUsd) ?? numOrNull(pos.collateralUsd);
-        const debt = numOrNull(pos.debtUsd) ?? numOrNull(pos.borrowUsd);
-        const hedge = numOrNull(pos.hedgedNotionalUsd) ?? numOrNull(pos.shortNotionalUsd);
-        if (coll !== null) {
+        const posMode = strOrNull(pos.mode) ?? flTopMode;
+        if (posMode === 'observe' || posMode === 'shadow' || pos.status === 'closed') continue;
+        const collApy = numOrNull(pos.collateralApy);
+        const closedApy = scaleRawBigInt(pos.closedCollateralApyRaw, 18) ?? 0;
+        const entryPx = numOrNull(pos.entryPriceUsdc);
+        const eqUsdc = numOrNull(pos.equityUsdc);
+        const rawDebtUsdc = numOrNull(pos.debtUsdc);
+        const repaidDebt = scaleRawBigInt(pos.repaidDebtUsdcRaw, 6) ?? 0;
+
+        let coll: number | null = null;
+        if (collApy !== null && entryPx !== null && entryPx > 0) {
+          coll = Math.max(0, collApy - closedApy) * entryPx;
+        } else if (eqUsdc !== null && rawDebtUsdc !== null) {
+          coll = Math.max(0, eqUsdc + Math.max(0, rawDebtUsdc - repaidDebt));
+        } else {
+          coll = numOrNull(pos.collateralNotionalUsd) ?? numOrNull(pos.collateralUsd);
+        }
+
+        const debt = rawDebtUsdc !== null
+          ? Math.max(0, rawDebtUsdc - repaidDebt)
+          : (numOrNull(pos.debtUsd) ?? numOrNull(pos.borrowUsd));
+
+        const hedgeQty = numOrNull(pos.hedgeQty);
+        let hedge: number | null = null;
+        if (hedgeQty !== null) {
+          const remHedge = Math.max(0, hedgeQty - Math.max(0, numOrNull(pos.unwoundHedgeQty) ?? 0));
+          const hedgePx = numOrNull(pos.hedgeAvgPrice);
+          if (remHedge > 0 && hedgePx !== null && hedgePx > 0) hedge = remHedge * hedgePx;
+        } else {
+          hedge = numOrNull(pos.hedgedNotionalUsd) ?? numOrNull(pos.shortNotionalUsd);
+        }
+
+        if (coll !== null && coll > 0) {
           totalCollateralUsd += coll;
           exposure.addLeg('APYUSD', 'long', coll, 'apyx-loop:morpho');
         }
-        if (debt !== null) totalDebtUsd += debt;
-        exposure.addLeg('STRC', 'short', hedge, 'apyx-loop:binance', 'binance');
+        if (debt !== null && debt > 0) totalDebtUsd += debt;
+        if (hedge !== null && hedge > 0) {
+          const hedgeSym = strOrNull(pos.hedgeSymbol) ?? 'STRC';
+          exposure.addLeg(hedgeSym, 'short', hedge, 'apyx-loop:binance', 'binance');
+        }
       }
 
       const ltvBps = posState ? numOrNull(posState.ltvBps) : null;
@@ -1049,24 +1218,38 @@ export async function collectGlobalRiskOverview(
     let err: string | null = safeSync(collectors.exdivArb.degradedReason) ?? null;
     const raw = safeSync(() => collectors.exdivArb!.state(), e => { err = err ?? e; });
     const positions = isObj(raw) && Array.isArray(raw.positions) ? raw.positions.filter(isObj) : [];
-    const activePos = positions.filter(p => p.status === 'open' || p.status === 'attention');
+    const activePos = positions.filter(p => p.status === 'open' || p.status === 'attention' || p.status === 'closing');
+    const closingCount = positions.filter(p => p.status === 'closing').length;
     const attentionCount = isObj(raw) ? (numOrNull(raw.attentionCount) ?? activePos.filter(p => p.status === 'attention').length) : 0;
-    const autoRules = isObj(raw) && Array.isArray(raw.autoRules) ? raw.autoRules.filter(isObj) : [];
+    const autoRules = extractExDivAutoRules(raw);
     const enabledAuto = autoRules.filter(r => r.enabled === true).length;
     const reb = isObj(raw) && isObj(raw.koruRebalance) && isObj(raw.koruRebalance.config) ? raw.koruRebalance.config : null;
     const rebEnabled = reb?.enabled === true;
     const recentJobs = isObj(raw) && Array.isArray(raw.recentJobs) ? raw.recentJobs.filter(isObj) : [];
-    const pendingJobs = recentJobs.filter(j => j.status === 'running' || j.status === 'pending').length;
+    const pendingJobs = recentJobs.filter(j => j.status === 'running' || j.status === 'pending').length + closingCount;
 
     for (const p of activePos) {
+      if (p.mode === 'shadow') continue;
       const leg1Sym = strOrNull(p.leg1Symbol);
       const leg2Sym = strOrNull(p.leg2Symbol);
       const leg1Side = p.leg1Side === 'short' ? 'short' : 'long';
       const leg2Side = p.leg2Side === 'short' ? 'short' : 'long';
-      const n1 = numOrNull(p.leg1NotionalUsd) ?? numOrNull(p.notionalUsd);
-      const n2 = numOrNull(p.leg2NotionalUsd) ?? numOrNull(p.notionalUsd);
-      exposure.addLeg(leg1Sym, leg1Side, n1, 'exdiv-arb');
-      exposure.addLeg(leg2Sym, leg2Side, n2, 'exdiv-arb');
+      const leg1Venue = strOrNull(p.leg1Venue) ?? undefined;
+      const leg2Venue = strOrNull(p.leg2Venue) ?? undefined;
+      const leg1Qty = numOrNull(p.leg1Qty);
+      const leg1Px = numOrNull(p.leg1EntryPrice);
+      const leg2Qty = numOrNull(p.leg2Qty);
+      const leg2Px = numOrNull(p.leg2EntryPrice);
+      const n1 = numOrNull(p.notionalLeg1Usd)
+        ?? (leg1Qty !== null && leg1Px !== null && leg1Px > 0 ? Math.abs(leg1Qty) * leg1Px : null)
+        ?? numOrNull(p.leg1NotionalUsd)
+        ?? numOrNull(p.notionalUsd);
+      const n2 = numOrNull(p.initialLeg2NotionalUsd)
+        ?? (leg2Qty !== null && leg2Px !== null && leg2Px > 0 ? Math.abs(leg2Qty) * leg2Px : null)
+        ?? numOrNull(p.leg2NotionalUsd)
+        ?? numOrNull(p.notionalUsd);
+      exposure.addLeg(leg1Sym, leg1Side, n1, leg1Venue ? `exdiv:${leg1Venue}` : 'exdiv-arb', leg1Venue);
+      exposure.addLeg(leg2Sym, leg2Side, n2, leg2Venue ? `exdiv:${leg2Venue}` : 'exdiv-arb', leg2Venue);
     }
 
     const state: StrategyRunState = err ? 'error'
@@ -1103,8 +1286,9 @@ export async function collectGlobalRiskOverview(
       const health = isObj(raw) && isObj(raw.health) ? raw.health : null;
       const recon = isObj(raw) && isObj(raw.reconciliation) ? raw.reconciliation : null;
       const schedule = isObj(raw) && isObj(raw.schedule) ? raw.schedule : null;
-      const tasksObj = isObj(raw) && isObj(raw.tasks) ? raw.tasks : null;
-      const taskList = tasksObj ? Object.values(tasksObj).filter(isObj) : [];
+      const taskList = isObj(raw)
+        ? (Array.isArray(raw.tasks) ? raw.tasks.filter(isObj) : isObj(raw.tasks) ? Object.values(raw.tasks).filter(isObj) : [])
+        : [];
       const activeTasks = taskList.filter(t => ['accepted', 'running', 'stopping', 'recovering', 'recovery_needed'].includes(String(t.status ?? '')));
       const recoveryNeeded = taskList.filter(t => t.status === 'recovery_needed').length;
       const pendingOrders = recon ? (numOrNull(recon.pendingOrders) ?? 0) : 0;
@@ -1137,7 +1321,13 @@ export async function collectGlobalRiskOverview(
         const sym = strOrNull(row.symbol);
         const sideRaw = String(row.side ?? '').toLowerCase();
         const side: 'long' | 'short' = sideRaw === 'sell' || sideRaw === 'short' ? 'short' : 'long';
-        const val = numOrNull(row.positionValue) ?? numOrNull(row.notionalUsd);
+        const sizeNum = numOrNull(row.size);
+        const markPx = numOrNull(row.markPrice);
+        const avgPx = numOrNull(row.avgPrice);
+        const px = (markPx !== null && markPx > 0) ? markPx : (avgPx !== null && avgPx > 0 ? avgPx : null);
+        const val = numOrNull(row.positionValue)
+          ?? numOrNull(row.notionalUsd)
+          ?? (sizeNum !== null && px !== null ? Math.abs(sizeNum) * px : null);
         exposure.addLeg(sym, side, val, 'options:bybit', 'bybit');
       }
 
@@ -1172,25 +1362,52 @@ export async function collectGlobalRiskOverview(
         key: 'mev', label: 'MEV 套利', href: '#/mev', enabled: true, state: 'error', level: 'danger',
         activeCount: 0, attentionCount: 0, pendingCount: 0, summary: `读取失败：${err}`, canKillSwitch: true,
       });
-    } else if (isObj(raw) && typeof raw.mode === 'string') {
-      const halt = cleanText(raw.haltReason, 100);
-      const fault = cleanText(raw.fault, 100);
-      const rpcErr = cleanText(raw.rpcError, 100);
-      const live = raw.mode === 'live';
-      const state: StrategyRunState = fault || halt ? 'error' : live ? 'running' : 'idle';
-      strategies.push({
-        key: 'mev',
-        label: 'MEV 套利',
-        href: '#/mev',
-        enabled: true,
-        state,
-        level: fault || halt ? 'danger' : (rpcErr || raw.lagging === true ? 'warn' : 'normal'),
-        activeCount: live ? 1 : 0,
-        attentionCount: halt ? 1 : 0,
-        pendingCount: 0,
-        summary: fault ?? halt ?? (live ? '实盘运行中' : '观察模式'),
-        canKillSwitch: true,
-      });
+      missingSources.push('MEV 套利');
+    } else if (isObj(raw)) {
+      const setup = isObj(raw.setup) ? raw.setup : null;
+      const worker = isObj(raw.worker) ? raw.worker : null;
+      const isRemote = setup?.remote === true || worker?.mode === 'remote';
+      const workerStatus = worker ? strOrNull(worker.status) : null;
+      const workerUnhealthy = Boolean(
+        worker && (worker.stale === true || (workerStatus !== null && workerStatus !== 'online')),
+      );
+      if (workerUnhealthy || (typeof raw.mode !== 'string' && (isRemote || Boolean(worker) || (setup && setup.stage !== 'none')))) {
+        const reason = cleanText(worker?.error ?? setup?.error, 100)
+          ?? (workerUnhealthy ? `远端节点异常（${workerStatus ?? '心跳陈旧'}）` : '本地库或远端状态不可用');
+        strategies.push({
+          key: 'mev',
+          label: 'MEV 套利',
+          href: '#/mev',
+          enabled: true,
+          state: 'error',
+          level: 'danger',
+          activeCount: 0,
+          attentionCount: 1,
+          pendingCount: 0,
+          summary: reason,
+          canKillSwitch: true,
+        });
+        missingSources.push('MEV 套利');
+      } else if (typeof raw.mode === 'string') {
+        const halt = cleanText(raw.haltReason, 100);
+        const fault = cleanText(raw.fault, 100);
+        const rpcErr = cleanText(raw.rpcError, 100);
+        const live = raw.mode === 'live';
+        const state: StrategyRunState = fault || halt ? 'error' : live ? 'running' : 'idle';
+        strategies.push({
+          key: 'mev',
+          label: 'MEV 套利',
+          href: '#/mev',
+          enabled: true,
+          state,
+          level: fault || halt ? 'danger' : (rpcErr || raw.lagging === true ? 'warn' : 'normal'),
+          activeCount: live ? 1 : 0,
+          attentionCount: halt ? 1 : 0,
+          pendingCount: 0,
+          summary: fault ?? halt ?? (live ? '实盘运行中' : '观察模式'),
+          canKillSwitch: true,
+        });
+      }
     }
   }
 
@@ -1239,16 +1456,67 @@ export async function collectGlobalRiskOverview(
       const halt = cleanText(live?.halt ?? scalp?.halt ?? arb?.liveHalt, 100);
       const livePositions = live && Array.isArray(live.positions) ? live.positions.filter(isObj) : [];
       const scalpPositions = scalp && Array.isArray(scalp.positions) ? scalp.positions.filter(isObj) : [];
-      const allDexPos = [...livePositions, ...scalpPositions];
-      const singleLegs = allDexPos.filter(p => p.singleLeg === true || p.state === 'attention').length;
-      for (const p of allDexPos) {
+      const allDexPos = [...livePositions, ...scalpPositions].filter(p => p.state !== 'closed');
+      const singleLegs = allDexPos.filter(p => p.singleLeg === true || p.state === 'stuck' || p.state === 'attention').length;
+
+      // 11a. DEX 双腿套利持仓（LivePosition）：按真实 a/b 两腿剩余成交额独立入账，不遗漏单腿敞口。
+      for (const p of livePositions) {
+        if (p.state === 'closed') continue;
         const sym = strOrNull(p.symbol);
-        const n = numOrNull(p.notionalUsd) ?? numOrNull(p.sizeUsd);
-        if (p.singleLeg === true) {
-          exposure.addLeg(sym, p.direction === 'short' ? 'short' : 'long', n, 'dex:single-leg');
-        } else if (n !== null) {
-          exposure.addLeg(sym, 'long', n, 'dex:long');
-          exposure.addLeg(sym, 'short', n, 'dex:short');
+        const legA = isObj(p.a) ? p.a : null;
+        const legB = isObj(p.b) ? p.b : null;
+        const strat = isObj(p.strategy) ? p.strategy : null;
+        if (legA || legB) {
+          let added = false;
+          for (const leg of [legA, legB]) {
+            if (!leg) continue;
+            const legNotional = remainingDexLiveLegNotional(leg);
+            if (legNotional === null || legNotional <= 0) continue;
+            const legSym = strOrNull(leg.symbol) ?? sym;
+            const legVenue = strOrNull(leg.venue) ?? 'dex';
+            const legSide: 'long' | 'short' = leg.side === 'sell' ? 'short' : 'long';
+            exposure.addLeg(legSym, legSide, legNotional, `dex:${legVenue}`, legVenue);
+            added = true;
+          }
+          if (!added) {
+            const planned = strat ? numOrNull(strat.notionalUsd) : null;
+            if (planned !== null && planned > 0) {
+              if (p.singleLeg === true) {
+                exposure.addLeg(sym, p.direction === 'short_a' ? 'short' : 'long', planned, 'dex:single-leg');
+              } else {
+                exposure.addLeg(sym, 'long', planned, 'dex:long');
+                exposure.addLeg(sym, 'short', planned, 'dex:short');
+              }
+            }
+          }
+        } else {
+          const n = (strat ? numOrNull(strat.notionalUsd) : null) ?? numOrNull(p.notionalUsd) ?? numOrNull(p.sizeUsd);
+          if (p.singleLeg === true) {
+            exposure.addLeg(sym, p.direction === 'short' || p.direction === 'short_a' ? 'short' : 'long', n, 'dex:single-leg');
+          } else if (n !== null) {
+            exposure.addLeg(sym, 'long', n, 'dex:long');
+            exposure.addLeg(sym, 'short', n, 'dex:short');
+          }
+        }
+      }
+
+      // 11b. DEX 剥头皮持仓（ScalpLivePosition）：单边方向性持仓，严禁拆成对称多空把净 Delta 轧为 0。
+      for (const p of scalpPositions) {
+        if (p.state === 'closed') continue;
+        const sym = strOrNull(p.entropySymbol) ?? strOrNull(p.symbol) ?? strOrNull(p.leadSymbol);
+        const side: 'long' | 'short' = p.side === 'sell' || p.side === 'short' ? 'short' : 'long';
+        const qty = numOrNull(p.qty);
+        const entryQuote = numOrNull(p.entryQuote);
+        let n: number | null = null;
+        if (qty !== null && qty > 0 && entryQuote !== null && entryQuote > 0) {
+          const exitQty = Math.max(0, numOrNull(p.exitQty) ?? 0);
+          n = Math.abs(entryQuote) * (Math.max(0, qty - exitQty) / qty);
+        } else {
+          const planObj = isObj(p.plan) ? p.plan : null;
+          n = (planObj ? numOrNull(planObj.notionalUsd) : null) ?? numOrNull(p.notionalUsd) ?? numOrNull(p.sizeUsd);
+        }
+        if (n !== null && n > 0) {
+          exposure.addLeg(sym, side, n, 'dex-scalp:entropy', 'entropy');
         }
       }
       const state: StrategyRunState = halt ? 'error' : singleLegs > 0 ? 'attention' : liveOn ? 'running' : 'idle';

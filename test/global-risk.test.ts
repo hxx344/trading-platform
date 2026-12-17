@@ -129,11 +129,17 @@ test('全局急停：并发同 requestId 单飞去重、完成后幂等回放与
   assert.equal(r2.replayed, true);
   assert.equal(alertTexts.length, 1, 'P0 告警只发送一次');
 
-  // 完成后重放相同 requestId + 相同载荷 -> 返回历史记录不重复执行
-  const r3 = await controller.trigger({ confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE, requestId: reqId, reason: '风控演练' }, 'sess-b');
+  // 完成后同会话重放相同 requestId + 相同载荷 -> 返回历史记录不重复执行
+  const r3 = await controller.trigger({ confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE, requestId: reqId, reason: '风控演练' }, 'sess-a');
   assert.equal(calls, 1);
   assert.equal(r3.id, r1.id);
   assert.equal(r3.replayed, true);
+
+  // 跨不同会话复用相同 requestId -> 409 request_reused（P2-1）
+  await assert.rejects(
+    controller.trigger({ confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE, requestId: reqId, reason: '风控演练' }, 'sess-b'),
+    err => err instanceof ContractError && err.status === 409 && err.code === 'request_reused',
+  );
 
   // 同 requestId 改 reason 或 modules -> 409 request_reused
   await assert.rejects(
@@ -767,4 +773,425 @@ test('cockpit-wiring：DEX IPC 急停在未配置子引擎时不误发写请求�
   const posts = calls.filter(c => c.method === 'POST');
   assert.deepEqual(posts.map(p => p.path).sort(), ['arb/config', 'live/settings', 'maker/stop']);
   assert.deepEqual(posts.find(p => p.path === 'maker/stop')?.body, { sessionId: 'mk-123456', mode: 'live' });
+
+  // 3. DEX report-summary 返回非 200 -> 保留状态码细节并 fail-closed
+  const errRuntime = openCockpit({
+    dir: tmp.dir,
+    log() {},
+    dexForward: {
+      page: async req => {
+        if (req.method === 'GET' && req.path === 'report-summary') return { status: 503, body: { error: 'booting' } };
+        if (req.method === 'GET' && req.path === 'maker') return { status: 200, body: { sessionId: 'mk-1', mode: 'paper', config: { on: false } } };
+        return { status: 200, body: { ok: true } };
+      },
+    },
+  });
+  try {
+    const errRes = await errRuntime.views.killSwitch({
+      confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
+      requestId: 'dex-wiring-503-03',
+      modules: ['dex'],
+    }, 'sess-dex');
+    assert.equal(errRes.allConfirmedStopped, false);
+    assert.equal(errRes.modules[0]?.status, 'failed');
+    assert.match(errRes.modules[0]?.error ?? '', /report-summary HTTP 503/);
+  } finally {
+    errRuntime.close();
+  }
+});
+
+test('cockpit-wiring 真实契约回归：CrossEx confirm:true/在途批次、Options 数组任务/RFQ、MEV 远端失联、ExDiv events.autoRule/closing、Apyx Kyber、CEX 接针过渡态', async t => {
+  const tmp = makeTempDir();
+  const crossExPayloads: unknown[] = [];
+  const optionsStopped: string[] = [];
+  const optionsRfqCancelled: string[] = [];
+  const exdivSavedRules: unknown[] = [];
+  let cexWickCancelCalls = 0;
+  let apyxCancelCalls = 0;
+
+  let crossExAfterInBatch = true;
+  let optionsRfqState: unknown = { rfq: { rfqId: 'rfq-live-1', status: 'Active' }, finished: false };
+  let mevStateObj: unknown = {
+    mode: 'observe',
+    setup: { stage: 'ready', remote: true },
+    worker: { mode: 'remote', status: 'offline', stale: true, error: '远端心跳超时' },
+  };
+  let apyxKyberAfter: unknown[] = [{ id: 'kyber-stuck-1' }];
+  let cexWickStateObj: unknown = {
+    status: 'pausing',
+    mode: 'live',
+    venues: { gate: { activeOrders: 0 }, bitget: { activeOrders: 0 } },
+    positions: [{ id: 'p1', status: 'unwinding' }],
+  };
+
+  const runtime = openCockpit({
+    dir: tmp.dir,
+    log() {},
+    crossEx: () => ({
+      readonlyState: () => ({
+        ledgerBlocked: false,
+        working: false,
+        inBatch: crossExAfterInBatch,
+        pendingId: null,
+        job: { id: 'cx-job-1', status: 'running' },
+      }),
+      command: async (op, body) => {
+        assert.equal(op, 'control');
+        const obj = body as Record<string, unknown>;
+        assert.equal(obj.confirm, true, 'CrossEx control 必须显式携带 confirm: true');
+        assert.equal(obj.jobId, 'cx-job-1');
+        assert.equal(obj.action, 'stop');
+        crossExPayloads.push(obj);
+        return { ok: true };
+      },
+    }),
+    options: {
+      running: () => true,
+      views: {
+        state: () => ({
+          schedule: { enabled: false },
+          tasks: [
+            { id: 'opt-run-1', status: 'running' },
+            { id: 'opt-rec-2', status: 'recovery_needed' },
+            { id: 'opt-done-3', status: 'completed' },
+          ],
+        }),
+        rfq: () => optionsRfqState,
+        autoOpen: () => ({ ok: true }),
+        stop: id => { optionsStopped.push(id); return { ok: true }; },
+        rfqCancel: async body => {
+          optionsRfqCancelled.push(String((body as { rfqId?: unknown }).rfqId ?? ''));
+          return { ok: true };
+        },
+      },
+    },
+    mev: {
+      state: () => mevStateObj,
+      stop: () => ({ ok: true }),
+    },
+    exdivArb: {
+      degradedReason: () => null,
+      engine: {
+        stateView: () => ({
+          events: [
+            { event: { id: 'ev-koru' }, autoRule: { eventId: 'ev-koru', enabled: true, mode: 'live' } },
+            { event: { id: 'ev-off' }, autoRule: { eventId: 'ev-off', enabled: false } },
+          ],
+          positions: [{ id: 'ex-pos-1', status: 'closing', mode: 'live' }],
+          recentJobs: [],
+          koruRebalance: { config: { enabled: false, revision: 1 } },
+        }),
+        saveAutoRule: raw => { exdivSavedRules.push(raw); return { ok: true }; },
+        saveKoruRebalanceConfig: () => ({ ok: true }),
+      },
+    },
+    apyx: {
+      view: () => ({}),
+      exec: {
+        stateView: () => ({
+          status: apyxCancelCalls > 0 ? 'halted' : 'stopped',
+          mode: 'live',
+          activeOrders: [],
+          activeKyberOrders: apyxCancelCalls > 0 ? apyxKyberAfter : [{ id: 'kyber-1' }],
+          activePositions: [],
+        }),
+        emergencyCancel: async () => { apyxCancelCalls += 1; return { ok: true }; },
+      },
+    },
+    cexWick: {
+      state: () => cexWickStateObj,
+      emergencyCancel: async () => { cexWickCancelCalls += 1; return { ok: true }; },
+    },
+  });
+  t.after(() => { runtime.close(); tmp.cleanup(); });
+
+  const r1 = await runtime.views.killSwitch({
+    confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
+    requestId: 'real-contracts-001',
+    modules: ['crossex', 'options', 'mev', 'exdiv-arb', 'apyx-exec', 'cex-wick'],
+  }, 'sess-real');
+
+  assert.equal(r1.allConfirmedStopped, false);
+  const byMod = new Map(r1.modules.map(m => [m.module, m]));
+
+  // P0-1 / P0-3 CrossEx: 携带 confirm: true，因停后仍在途批次 -> unknown
+  assert.equal(crossExPayloads.length, 1);
+  assert.equal(byMod.get('crossex')?.status, 'unknown');
+
+  // P0-2 / P0-1 Options: 数组任务停 2 条 + 撤 RFQ rfq-live-1
+  assert.deepEqual(optionsStopped, ['opt-run-1', 'opt-rec-2']);
+  assert.deepEqual(optionsRfqCancelled, ['rfq-live-1']);
+  assert.equal(byMod.get('options')?.status, 'cancelled');
+
+  // P0-3 MEV: 远端 worker offline/stale 即使 mode='observe' 也必须 fail-closed -> unknown
+  assert.equal(byMod.get('mev')?.status, 'unknown');
+
+  // P0-2 / P1-3 ExDiv: 从 events[i].autoRule 禁用 ev-koru，并因 closing 持仓标 unknown
+  assert.equal(exdivSavedRules.length, 1);
+  assert.equal((exdivSavedRules[0] as { eventId?: string; enabled?: boolean }).eventId, 'ev-koru');
+  assert.equal((exdivSavedRules[0] as { enabled?: boolean }).enabled, false);
+  assert.equal(byMod.get('exdiv-arb')?.status, 'unknown');
+
+  // P0-4 Apyx: 仅有 activeKyberOrders 时仍触发急停，急停后 Kyber 未撤清 -> failed
+  assert.equal(apyxCancelCalls, 1);
+  assert.equal(byMod.get('apyx-exec')?.status, 'failed');
+  assert.match(byMod.get('apyx-exec')?.error ?? '', /remaining_kyber=1/);
+
+  // P0-4 / P1-2 CEX 接针: pausing + unwinding 持仓必须调用 emergencyCancel
+  assert.equal(cexWickCancelCalls, 1);
+  assert.equal(byMod.get('cex-wick')?.status, 'cancelled');
+
+  // 额外 fail-closed 边界：Options CreationUnknown（无 rfqId）-> unknown；MEV 本地库损坏 -> failed；CEX 冷却期 -> emergencyCancel
+  optionsRfqState = { rfq: { rfqId: null, status: 'CreationUnknown' }, finished: false };
+  mevStateObj = { setup: { stage: 'ready', remote: false, error: '打不开 mev.sqlite' } };
+  cexWickStateObj = {
+    status: 'stopped',
+    mode: 'live',
+    lossCooldownUntil: Date.now() + 60_000,
+    venues: { gate: { activeOrders: 0 } },
+    positions: [],
+  };
+  apyxKyberAfter = [];
+  crossExAfterInBatch = false;
+
+  const r2 = await runtime.views.killSwitch({
+    confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
+    requestId: 'real-contracts-002',
+    modules: ['options', 'mev', 'cex-wick', 'crossex'],
+  }, 'sess-real');
+  const byMod2 = new Map(r2.modules.map(m => [m.module, m]));
+  assert.equal(byMod2.get('options')?.status, 'unknown');
+  assert.equal(byMod2.get('mev')?.status, 'failed');
+  assert.equal(cexWickCancelCalls, 2);
+  assert.equal(byMod2.get('crossex')?.status, 'cancelled');
+});
+
+test('全局风险总览：6 大策略真实生产持仓结构、影子仓过滤、重复去重、单边 DEX 剥头皮与 MEV 异常暴露', async () => {
+  const now = Date.UTC(2026, 11, 17, 15, 0, 0);
+  const sharedWickAttention = {
+    id: 'wick-live-1',
+    venue: 'gate',
+    mode: 'live',
+    symbol: 'WIFUSDT',
+    direction: 'short_catch',
+    status: 'attention',
+    catchQty: '1000',
+    catchClosedQty: '200',
+    catchAvgPrice: '2.5',       // 剩余空头 800 * 2.5 = 2,000
+    binanceQty: '800',
+    binanceClosedQty: '0',
+    binanceAvgPrice: '2.5',     // 对冲多头 800 * 2.5 = 2,000 -> 净 Delta = 0
+  };
+
+  const overview = await collectGlobalRiskOverview({
+    now: () => now,
+    cexWickState: () => ({
+      status: 'running',
+      mode: 'live',
+      venues: { gate: { activeOrders: 1 } },
+      // 模拟真实 listActivePositions 已包含 attentionPositions，按 id 去重不得双算；且 shadow 仓必须过滤
+      positions: [
+        sharedWickAttention,
+        { id: 'wick-shadow-2', venue: 'bitget', mode: 'shadow', symbol: 'DOGEUSDT', direction: 'long_catch', status: 'hedged', catchQty: '100000', catchClosedQty: '0', catchAvgPrice: '0.5', binanceQty: '0', binanceClosedQty: '0' },
+      ],
+      attentionPositions: [sharedWickAttention],
+    }),
+    apyx: {
+      view: () => ({}),
+      execState: () => ({
+        status: 'running',
+        mode: 'live',
+        activeOrders: [],
+        activeKyberOrders: [{ id: 'kyber-ord-1' }],
+        activePositions: [
+          {
+            id: 'apx-live-1',
+            mode: 'live',
+            baseAsset: 'apxUSD',
+            status: 'hedged',
+            apxQtyRaw: '15000000000000000000000',  // 15,000 apxUSD
+            apxSoldRaw: '5000000000000000000000',  // 已卖 5,000 -> 剩 10,000
+            entryAvgPriceUsd: 0.98,                // 9,800 USD
+            hedgedStrcQty: '100',
+            unwoundStrcQty: '20',                  // 剩 80 STRC
+            hedgeAvgPrice: '100',                  // 8,000 USD 空头
+          },
+          {
+            id: 'apx-obs-2',
+            mode: 'observe',
+            baseAsset: 'apxUSD',
+            status: 'hedged',
+            apxQtyRaw: '999000000000000000000000',
+            apxSoldRaw: '0',
+            entryAvgPriceUsd: 1,
+            hedgedStrcQty: '0',
+            unwoundStrcQty: '0',
+          },
+        ],
+      }),
+      flashLoopState: () => ({
+        status: 'running',
+        mode: 'live',
+        activePositions: [{
+          id: 'fl-live-1',
+          mode: 'live',
+          status: 'active',
+          equityUsdc: 40_000,
+          debtUsdc: 160_000,
+          repaidDebtUsdcRaw: '10000000000', // 已还 10,000 -> 剩 150,000
+          collateralApy: 200_000,
+          closedCollateralApyRaw: '10000000000000000000000', // 已撤 10,000 -> 剩 190,000
+          entryPriceUsdc: 1.0,                               // 抵押 190,000 USD
+          hedgeSymbol: 'STRC',
+          hedgeQty: '500',
+          unwoundHedgeQty: '100',
+          hedgeAvgPrice: '100',                              // 空头 40,000 USD
+        }],
+        wallet: {
+          onchain: {
+            checkedAt: now - 5_000,
+            positionState: { ltvBps: 7895, healthFactor1e4: 11_600 },
+            vaultState: { lltv: '915000000000000000' },
+          },
+        },
+        anchor: { currentLtvPct: 78.95, projectedLtvPct: 78.95, oracleSkewDetected: false },
+        config: { emergencyDeLoopLtvPct: 80, targetSafeLtvPct: 70 },
+      }),
+    },
+    exdivArb: {
+      degradedReason: () => null,
+      state: () => ({
+        events: [{ event: { id: 'ev-1' }, autoRule: { eventId: 'ev-1', enabled: true } }],
+        positions: [
+          {
+            id: 'ex-live-1',
+            mode: 'live',
+            status: 'open',
+            leg1Venue: 'binance',
+            leg1Symbol: 'KORUUSDT',
+            leg1Side: 'short',
+            leg1Qty: '100',
+            leg1EntryPrice: 50,
+            notionalLeg1Usd: 5_000,
+            leg2Venue: 'hl-xyz',
+            leg2Symbol: 'EWYUSDT',
+            leg2Side: 'long',
+            leg2Qty: '250',
+            leg2EntryPrice: 60,
+            initialLeg2NotionalUsd: 15_000,
+          },
+          {
+            id: 'ex-shadow-2',
+            mode: 'shadow',
+            status: 'open',
+            leg1Symbol: 'SHADOWUSDT',
+            leg1Side: 'long',
+            notionalLeg1Usd: 999_000,
+            leg2Symbol: 'SHADOW2USDT',
+            leg2Side: 'short',
+            initialLeg2NotionalUsd: 999_000,
+          },
+        ],
+        recentJobs: [],
+        koruRebalance: { config: { enabled: false } },
+      }),
+    },
+    options: {
+      running: () => true,
+      state: () => ({
+        schedule: { enabled: false },
+        tasks: [
+          { id: 't1', status: 'running' },
+          { id: 't2', status: 'recovery_needed' },
+        ],
+        positions: {
+          rows: [{ symbol: 'BTC-27MAR26-90000-C', side: 'Sell', size: '2', avgPrice: 1200, markPrice: 1500, unrealisedPnl: -600 }],
+        },
+      }),
+    },
+    mevState: () => ({
+      setup: { stage: 'ready', remote: true, error: '远端节点断连' },
+      worker: { mode: 'remote', status: 'offline', stale: true, error: '远端节点断连' },
+    }),
+    dexRead: async () => ({
+      live: {
+        settings: { on: true },
+        positions: [{
+          id: 'dex-live-1',
+          symbol: 'ETH',
+          state: 'stuck',
+          singleLeg: false,
+          direction: 'long_a',
+          a: { venue: 'lighter', symbol: 'ETH', side: 'buy', qty: 10, exitQty: 2, entryQuote: 30_000 }, // 剩 24,000 多
+          b: { venue: 'entropy', symbol: 'ETH', side: 'sell', qty: 10, exitQty: 5, entryQuote: 30_000 }, // 剩 15,000 空 -> 净多 9,000
+        }],
+      },
+      scalp: {
+        config: { on: true },
+        positions: [{
+          id: 'dex-scalp-1',
+          symbol: 'AVAX',
+          entropySymbol: 'AVAX',
+          side: 'buy',
+          state: 'open',
+          qty: 1000,
+          exitQty: 200,
+          entryQuote: 50_000, // 单边多头剩余 40,000 USD（绝不可轧为 0）
+        }],
+      },
+      arb: { config: { enabled: false }, liveOn: false },
+    }),
+  });
+
+  // CEX 接针：去重后 WIF 应为 2,000 多 + 2,000 空（非 4,000），shadow DOGE 必须过滤
+  const wif = overview.risk.symbolExposures.find(s => s.symbol === 'WIF');
+  assert.ok(wif);
+  assert.equal(wif.longNotionalUsd, 2_000);
+  assert.equal(wif.shortNotionalUsd, 2_000);
+  assert.equal(overview.risk.symbolExposures.find(s => s.symbol === 'DOGE'), undefined, 'shadow 模拟仓不得计入真实敞口');
+
+  // Apyx Exec + Flash-Loop：真实 raw 换算与 DeFi 抵押/债务
+  const apxUsd = overview.risk.symbolExposures.find(s => s.symbol === 'APXUSD');
+  assert.ok(apxUsd);
+  assert.equal(apxUsd.longNotionalUsd, 9_800);
+  const strc = overview.risk.symbolExposures.find(s => s.symbol === 'STRC');
+  assert.ok(strc);
+  assert.equal(strc.shortNotionalUsd, 48_000); // 8,000 + 40,000
+  assert.equal(overview.strategies.find(s => s.key === 'apyx-exec')?.pendingCount, 1, '应计入 activeKyberOrders');
+  const morpho = overview.risk.defiHealth[0];
+  assert.ok(morpho);
+  assert.equal(morpho.collateralUsd, 190_000);
+  assert.equal(morpho.debtUsd, 150_000);
+
+  // ExDiv：从 events.autoRule 识别自动规则 1，过滤 shadow，真实 notionalLeg1Usd / initialLeg2NotionalUsd 入账
+  const exdivStrat = overview.strategies.find(s => s.key === 'exdiv-arb');
+  assert.match(exdivStrat?.summary ?? '', /自动规则 1/);
+  assert.equal(overview.risk.symbolExposures.find(s => s.symbol === 'KORU')?.shortNotionalUsd, 5_000);
+  assert.equal(overview.risk.symbolExposures.find(s => s.symbol === 'EWY')?.longNotionalUsd, 15_000);
+  assert.equal(overview.risk.symbolExposures.find(s => s.symbol === 'SHADOW'), undefined);
+
+  // Options：数组 tasks 识别 2 活动 + 1 recovery_needed，持仓按 size*markPrice=3,000 入账
+  const optStrat = overview.strategies.find(s => s.key === 'options');
+  assert.equal(optStrat?.state, 'attention');
+  assert.equal(optStrat?.attentionCount, 1);
+  assert.equal(optStrat?.pendingCount, 2);
+  assert.equal(overview.risk.symbolExposures.find(s => s.symbol === 'BTC')?.shortNotionalUsd, 3_000);
+
+  // MEV：远端离线须暴露为 error 并进入 missingSources
+  const mevStrat = overview.strategies.find(s => s.key === 'mev');
+  assert.equal(mevStrat?.state, 'error');
+  assert.ok(overview.risk.dataQuality.missingSources.includes('MEV 套利'));
+
+  // DEX：stuck 计为 attention，双腿剩余不等额正确轧差（ETH 净多 9,000），单边剥头皮 AVAX 净多 40,000 绝不归零
+  const dexStrat = overview.strategies.find(s => s.key === 'dex');
+  assert.equal(dexStrat?.state, 'attention');
+  assert.equal(dexStrat?.attentionCount, 1);
+  const eth = overview.risk.symbolExposures.find(s => s.symbol === 'ETH');
+  assert.equal(eth?.longNotionalUsd, 24_000);
+  assert.equal(eth?.shortNotionalUsd, 15_000);
+  assert.equal(eth?.netDeltaUsd, 9_000);
+  const avax = overview.risk.symbolExposures.find(s => s.symbol === 'AVAX');
+  assert.equal(avax?.longNotionalUsd, 40_000);
+  assert.equal(avax?.shortNotionalUsd, 0);
+  assert.equal(avax?.netDeltaUsd, 40_000);
 });

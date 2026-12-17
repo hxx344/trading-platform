@@ -103,6 +103,39 @@ export interface CockpitRuntime {
   close(): void;
 }
 
+const OPTIONS_ACTIVE_TASK_STATUSES = new Set(['accepted', 'running', 'stopping', 'recovering', 'recovery_needed']);
+const OPTIONS_TERMINAL_RFQ_STATUSES = new Set(['filled', 'canceled', 'cancelled', 'expired', 'failed']);
+
+function extractOptionsTaskList(state: unknown): JsonObj[] {
+  if (!isObj(state)) return [];
+  if (Array.isArray(state.tasks)) return state.tasks.filter(isObj);
+  if (isObj(state.tasks)) return Object.values(state.tasks).filter(isObj);
+  return [];
+}
+
+function extractExDivAutoRules(raw: unknown): JsonObj[] {
+  if (!isObj(raw)) return [];
+  const rules: JsonObj[] = [];
+  const seen = new Set<string>();
+  const pushRule = (r: JsonObj) => {
+    const id = strOrNull(r.eventId);
+    if (id && seen.has(id)) return;
+    if (id) seen.add(id);
+    rules.push(r);
+  };
+  if (Array.isArray(raw.events)) {
+    for (const row of raw.events) {
+      if (isObj(row) && isObj(row.autoRule)) pushRule(row.autoRule);
+    }
+  }
+  if (Array.isArray(raw.autoRules)) {
+    for (const r of raw.autoRules) {
+      if (isObj(r)) pushRule(r);
+    }
+  }
+  return rules;
+}
+
 function errMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -235,19 +268,29 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
           if (isObj(v)) activeOrders += numOrNull(v.activeOrders) ?? 0;
         }
       }
-      if (status !== 'running' && status !== 'paused' && activeOrders === 0) {
-        return { status: 'idle', message: `接针已处于 ${status} 且无挂单` };
+      const positions = Array.isArray(raw.positions) ? raw.positions.filter(isObj) : [];
+      const unwindingCount = positions.filter(p => p.status === 'unwinding').length;
+      const runtimeObj = isObj(raw.runtime) ? raw.runtime : null;
+      const hasCooldown = numOrNull(raw.lossCooldownUntil) !== null
+        || (runtimeObj !== null && numOrNull(runtimeObj.lossCooldownUntil) !== null);
+      // 仅确认处于终态 stopped / halted、无挂单、无 Maker 平仓单且无自动恢复冷却时返回 idle；
+      // running / shadow / paused / pausing / draining 或存在平仓/冷却一律执行 emergencyCancel 确认终态。
+      if ((status === 'stopped' || status === 'halted') && activeOrders === 0 && unwindingCount === 0 && !hasCooldown) {
+        return { status: 'idle', message: `接针已处于 ${status} 且无挂单或平仓单` };
       }
       try {
         await cw.emergencyCancel(
           { requestId: ctx.deriveUuid('emergency'), ...(ctx.reason ? { reason: ctx.reason } : {}) },
           ctx.sessionId,
         );
+        const totalCancelled = activeOrders + unwindingCount;
         return {
-          status: activeOrders > 0 ? 'cancelled' : 'paused',
+          status: totalCancelled > 0 ? 'cancelled' : 'paused',
           pausedCount: 1,
-          cancelledCount: activeOrders,
-          message: activeOrders > 0 ? `已暂停接针并撤回 ${activeOrders} 笔挂单` : '已暂停接针开新单',
+          cancelledCount: totalCancelled,
+          message: totalCancelled > 0
+            ? `已暂停接针并撤回 ${activeOrders} 笔挂单${unwindingCount ? `及 ${unwindingCount} 笔平仓挂单` : ''}`
+            : '已暂停接针并清除自动恢复/过渡态',
         };
       } catch (error) {
         return {
@@ -276,33 +319,39 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
       }
       const before = exec.stateView({ touch: false });
       const status = isObj(before) ? strOrNull(before.status) : null;
-      const activeOrders = isObj(before) && Array.isArray(before.activeOrders) ? before.activeOrders.length : 0;
+      const beforeCowOrders = isObj(before) && Array.isArray(before.activeOrders) ? before.activeOrders.length : 0;
+      const beforeKyberOrders = isObj(before) && Array.isArray(before.activeKyberOrders) ? before.activeKyberOrders.length : 0;
+      const beforeTotalOrders = beforeCowOrders + beforeKyberOrders;
       const autoResume = isObj(before) && isObj(before.autoResume) ? strOrNull(before.autoResume.state) : null;
       const autoPending = autoResume === 'pending' || autoResume === 'retrying';
-      if (status !== 'running' && status !== 'paused' && activeOrders === 0 && !autoPending) {
-        return { status: 'idle', message: `CoW 执行处于 ${status ?? 'stopped'} 且无在途买单` };
+      if (status !== 'running' && status !== 'paused' && beforeTotalOrders === 0 && !autoPending) {
+        return { status: 'idle', message: `脱锚执行处于 ${status ?? 'stopped'} 且无在途 CoW/Kyber 买单` };
       }
       await exec.emergencyCancel({ requestId: ctx.deriveUuid('emergency') }, ctx.sessionId);
       const after = exec.stateView({ touch: false });
       const afterStatus = isObj(after) ? strOrNull(after.status) : null;
-      const afterOrders = isObj(after) && Array.isArray(after.activeOrders) ? after.activeOrders.length : 0;
+      const afterCowOrders = isObj(after) && Array.isArray(after.activeOrders) ? after.activeOrders.length : 0;
+      const afterKyberOrders = isObj(after) && Array.isArray(after.activeKyberOrders) ? after.activeKyberOrders.length : 0;
+      const afterTotalOrders = afterCowOrders + afterKyberOrders;
       if (afterStatus !== 'halted') {
         return { status: 'failed', message: `急停后状态仍为 ${afterStatus ?? 'unknown'}，请人工核对`, error: 'not_halted' };
       }
-      if (afterOrders > 0) {
+      if (afterTotalOrders > 0) {
         return {
           status: 'failed',
           pausedCount: 1,
-          cancelledCount: Math.max(0, activeOrders - afterOrders),
-          message: `已熔断新开仓，但仍有 ${afterOrders} 笔在途 CoW 买单未撤清，请立即核对`,
-          error: `remaining_orders=${afterOrders}`,
+          cancelledCount: Math.max(0, beforeTotalOrders - afterTotalOrders),
+          message: `已熔断新开仓，但仍有在途买单未撤清（CoW ${afterCowOrders} / Kyber ${afterKyberOrders}），请立即核对`,
+          error: `remaining_cow=${afterCowOrders},remaining_kyber=${afterKyberOrders}`,
         };
       }
       return {
-        status: activeOrders > 0 ? 'cancelled' : 'paused',
+        status: beforeTotalOrders > 0 ? 'cancelled' : 'paused',
         pausedCount: 1,
-        cancelledCount: activeOrders,
-        message: activeOrders > 0 ? `已熔断并撤销 ${activeOrders} 笔在途 CoW 买单` : '已熔断 Apyx 脱锚执行并中止自动恢复',
+        cancelledCount: beforeTotalOrders,
+        message: beforeTotalOrders > 0
+          ? `已熔断并撤销在途买单（CoW ${beforeCowOrders} / Kyber ${beforeKyberOrders}）`
+          : '已熔断 Apyx 脱锚执行并中止自动恢复',
       };
     },
   });
@@ -356,11 +405,31 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
       const job = isObj(raw.job) ? raw.job : null;
       const jobId = job ? strOrNull(job.id) : null;
       const jobStatus = job ? strOrNull(job.status) : null;
+      const hasInFlight = (s: JsonObj): boolean => (
+        s.working === true || s.inBatch === true || Boolean(strOrNull(s.pendingId))
+      );
       if (!jobId || (jobStatus !== 'running' && jobStatus !== 'paused')) {
+        if (hasInFlight(raw)) {
+          return {
+            status: 'unknown',
+            message: 'CrossEx 无运行中计划但存在在途批次或待核操作，请立即人工核对',
+            error: 'in_flight_batch',
+          };
+        }
         return { status: 'idle', message: '无运行中的 CrossEx 执行计划' };
       }
-      await svc.command('control', { requestId: ctx.deriveUuid('stop'), jobId, action: 'stop' }, ctx.sessionId);
-      return { status: 'cancelled', pausedCount: 1, cancelledCount: 1, message: '已停止 CrossEx 计划并中止 RPI 挂单（在途批次仍须核对）' };
+      await svc.command('control', { requestId: ctx.deriveUuid('stop'), confirm: true, jobId, action: 'stop' }, ctx.sessionId);
+      const after = svc.readonlyState();
+      if (isObj(after) && hasInFlight(after)) {
+        return {
+          status: 'unknown',
+          pausedCount: 1,
+          cancelledCount: 1,
+          message: '已停止 CrossEx 计划并中止 RPI 挂单，但存在在途批次/待核操作尚未落定，请立即人工核对',
+          error: 'in_flight_batch',
+        };
+      }
+      return { status: 'cancelled', pausedCount: 1, cancelledCount: 1, message: '已停止 CrossEx 计划并中止 RPI 挂单' };
     },
   });
 
@@ -377,12 +446,14 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
       }
       const raw = exdiv.engine.stateView({ readonly: true });
       if (!isObj(raw)) return { status: 'failed', message: '无法读取除息套利状态', error: 'invalid_state' };
-      const autoRules = Array.isArray(raw.autoRules) ? raw.autoRules.filter(isObj) : [];
+      const autoRules = extractExDivAutoRules(raw);
       const enabledRules = autoRules.filter(r => r.enabled === true);
       const rebCfg = isObj(raw.koruRebalance) && isObj(raw.koruRebalance.config) ? raw.koruRebalance.config : null;
       const rebEnabled = rebCfg?.enabled === true;
       const recentJobs = Array.isArray(raw.recentJobs) ? raw.recentJobs.filter(isObj) : [];
       const inFlightJobs = recentJobs.filter(j => j.status === 'running' || j.status === 'pending').length;
+      const positions = Array.isArray(raw.positions) ? raw.positions.filter(isObj) : [];
+      const closingPositions = positions.filter(p => p.status === 'closing').length;
 
       let paused = 0;
       const errors: string[] = [];
@@ -410,12 +481,12 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
       if (errors.length > 0) {
         return { status: 'failed', pausedCount: paused, message: `除息套利部分关闭失败（已关 ${paused}，失败 ${errors.length}）`, error: errors.join('；') };
       }
-      if (inFlightJobs > 0) {
+      if (inFlightJobs > 0 || closingPositions > 0) {
         return {
           status: 'unknown',
           pausedCount: paused,
-          message: `已关闭 ${paused} 项自动规则，但存在 ${inFlightJobs} 个在途任务无法同步撤单，请核对除息持仓`,
-          error: `in_flight_jobs=${inFlightJobs}`,
+          message: `已关闭 ${paused} 项自动规则，但存在 ${inFlightJobs} 个在途任务 / ${closingPositions} 笔在途平仓无法同步撤单，请核对除息持仓`,
+          error: `in_flight_jobs=${inFlightJobs},closing_positions=${closingPositions}`,
         };
       }
       return paused > 0
@@ -448,11 +519,11 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
           errors.push(`关闭定时开仓失败: ${errMessage(error)}`);
         }
       }
-      const tasks = isObj(state) && isObj(state.tasks) ? Object.values(state.tasks).filter(isObj) : [];
+      const tasks = extractOptionsTaskList(state);
       for (const task of tasks) {
         const taskId = strOrNull(task.id);
         const st = strOrNull(task.status);
-        if (!taskId || !st || !['accepted', 'running', 'recovering', 'recovery_needed'].includes(st)) continue;
+        if (!taskId || !st || !OPTIONS_ACTIVE_TASK_STATUSES.has(st)) continue;
         try {
           await Promise.resolve(opt.views.stop(taskId, { requestId: ctx.deriveUuid(`task:${taskId}`) }, ctx.sessionId));
           cancelled += 1;
@@ -460,20 +531,44 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
           errors.push(`停单 ${taskId}: ${errMessage(error)}`);
         }
       }
-      const activeRfq = isObj(rfqView) && isObj(rfqView.active) ? rfqView.active
-        : isObj(rfqView) && isObj(rfqView.current) ? rfqView.current : null;
-      const rfqId = activeRfq && activeRfq.status !== 'cancelled' && activeRfq.status !== 'filled' && activeRfq.status !== 'expired'
-        ? strOrNull(activeRfq.rfqId) : null;
-      if (rfqId) {
-        try {
-          await opt.views.rfqCancel({ rfqId, requestId: ctx.deriveUuid(`rfq:${rfqId}`) }, ctx.sessionId);
-          cancelled += 1;
-        } catch (error) {
-          errors.push(`撤 RFQ ${rfqId}: ${errMessage(error)}`);
+      let rfqUnknownError: string | null = null;
+      const rfqObj = isObj(rfqView)
+        ? (isObj(rfqView.rfq) ? rfqView.rfq : isObj(rfqView.active) ? rfqView.active : isObj(rfqView.current) ? rfqView.current : null)
+        : null;
+      const rfqStatusLower = rfqObj ? String(rfqObj.status ?? '').toLowerCase() : '';
+      const rfqIsFinished = isObj(rfqView) && typeof rfqView.finished === 'boolean'
+        ? rfqView.finished
+        : (!rfqObj || OPTIONS_TERMINAL_RFQ_STATUSES.has(rfqStatusLower));
+      if (!rfqIsFinished && rfqObj) {
+        const rfqId = strOrNull(rfqObj.rfqId);
+        if (rfqId) {
+          try {
+            await opt.views.rfqCancel({ rfqId, requestId: ctx.deriveUuid(`rfq:${rfqId}`) }, ctx.sessionId);
+            cancelled += 1;
+          } catch (error) {
+            errors.push(`撤 RFQ ${rfqId}: ${errMessage(error)}`);
+          }
+        } else {
+          rfqUnknownError = `活动 RFQ 尚无 rfqId（状态 ${strOrNull(rfqObj.status) ?? 'unknown'}），无法自动撤销，请人工核对`;
         }
       }
       if (errors.length > 0) {
-        return { status: 'failed', pausedCount: paused, cancelledCount: cancelled, message: '期权急停存在失败项', error: errors.join('；') };
+        return {
+          status: 'failed',
+          pausedCount: paused,
+          cancelledCount: cancelled,
+          message: '期权急停存在失败项',
+          error: [...errors, ...(rfqUnknownError ? [rfqUnknownError] : [])].join('；'),
+        };
+      }
+      if (rfqUnknownError) {
+        return {
+          status: 'unknown',
+          pausedCount: paused,
+          cancelledCount: cancelled,
+          message: '存在未获得交易所编号的在途期权 RFQ，无法确认已撤销，请立即人工核对',
+          error: rfqUnknownError,
+        };
       }
       if (cancelled > 0) return { status: 'cancelled', pausedCount: paused, cancelledCount: cancelled, message: `已停止 ${cancelled} 项活动期权任务/询价${paused ? '并关闭自动开仓' : ''}` };
       if (paused > 0) return { status: 'paused', pausedCount: paused, message: '已关闭期权定时自动开仓' };
@@ -489,8 +584,33 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
     async execute(ctx): Promise<KillSwitchModuleOutcome> {
       const mev = input.mev!;
       const raw = mev.state();
-      if (!isObj(raw) || typeof raw.mode !== 'string') {
-        return { status: 'idle', message: 'MEV 未配置或未就绪' };
+      if (!isObj(raw)) {
+        return { status: 'failed', message: '无法读取 MEV 状态，无法确认是否已停机', error: 'invalid_state' };
+      }
+      const setup = isObj(raw.setup) ? raw.setup : null;
+      const worker = isObj(raw.worker) ? raw.worker : null;
+      const isRemote = setup?.remote === true || worker?.mode === 'remote';
+      const workerStatus = worker ? strOrNull(worker.status) : null;
+      const workerUnhealthy = Boolean(
+        worker && (worker.stale === true || (workerStatus !== null && workerStatus !== 'online')),
+      );
+      if (workerUnhealthy) {
+        return {
+          status: 'unknown',
+          message: 'MEV 远端 Worker 离线、降级或心跳陈旧，无法确认节点是否仍在实盘发单，请立即核对远端节点',
+          error: strOrNull(worker?.error) ?? strOrNull(setup?.error) ?? `worker=${workerStatus ?? 'stale'}`,
+        };
+      }
+      if (typeof raw.mode !== 'string') {
+        const localUnconfigured = !isRemote && !worker && (!setup || (setup.stage === 'none' && !strOrNull(setup.error)));
+        if (localUnconfigured) {
+          return { status: 'idle', message: 'MEV 未配置' };
+        }
+        return {
+          status: 'failed',
+          message: 'MEV 本地库损坏或远端状态缺失，无法确认是否仍在运行，请立即核对',
+          error: strOrNull(setup?.error) ?? `stage=${strOrNull(setup?.stage) ?? 'unknown'}`,
+        };
       }
       if (raw.mode !== 'live') {
         return { status: 'idle', message: 'MEV 当前已处于观察模式' };
@@ -547,6 +667,12 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
         callDex('GET', 'report-summary'),
         callDex('GET', 'maker'),
       ]);
+      if (summaryRes && summaryRes.status !== 200) {
+        errors.push(`report-summary HTTP ${summaryRes.status}`);
+      }
+      if (makerRes && makerRes.status !== 200) {
+        errors.push(`maker HTTP ${makerRes.status}`);
+      }
 
       const summaryBody = summaryRes?.status === 200 && isObj(summaryRes.body) ? summaryRes.body : null;
       const liveBody = summaryBody && isObj(summaryBody.live) ? summaryBody.live : null;

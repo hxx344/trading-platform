@@ -40,10 +40,11 @@
    - 单个模块抛错返回 `failed`，超时或返回不可判定应答（如 DEX `DexOutcomeUnknown`）返回 `unknown`。
    - 仅当**全部**模块均非 `failed` 且非 `unknown` 时，`allConfirmedStopped` 才为 `true`、`status` 为 `completed`；只要存在任一 `failed` 或 `unknown`，整体明确标记为 `partial` 或 `failed` 且 `allConfirmedStopped = false`。
    - 触发前严格校验 `confirmPhrase === 'EMERGENCY-STOP'` 与 `requestId` 合法性；拒绝前不写入任何会驱动后续轮询的指令（守 L229）。
-   - 同一 `requestId` 并发或重放返回同一执行结果（单飞 + 持久化回执，不同载荷返回 `409 request_reused`，守 L204/L212）；若上次急停中途进程崩溃遗留 `in_progress` 行，重启打开库时自动收敛为 `unknown`，避免永久卡死。
+   - 同一 `requestId` 仅限原登录会话内并发或重放返回同一执行结果（单飞 + 持久化回执，不同载荷或跨会话复用均返回 `409 request_reused`，守 L204/L212）；若上次急停中途进程崩溃遗留 `in_progress` 行，重启打开库时自动收敛为 `unknown`，避免永久卡死。
    - 若 `risk-control.sqlite` 异常不可写，急停作为减险动作仍照常执行（绝不因审计库写故障阻塞停机），并在返回体与 P0 告警中明确标出 `persisted: false` 与错误摘要。
 2. **总览读取降级**：
    - 单模块快照读取抛出异常时隔离捕获，将该模块标为 `error` 并在 `risk.dataQuality.partial` 与 `missingSources` 中诚实暴露，绝不把缺失数据当成零敞口或零风险（守 L228）。
+   - **跨策略与资产缓存去重口径**：`asset.cachedPositions()` 仅用于补齐策略未上报的交易所敞口，按 `(venue, baseSymbol, side)` 去重以防重复叠加；若同一交易所下存在多个独立账户持有同标的同向仓位，策略已上报一侧时资产缓存侧同向仓位会保守去重，细粒度多账户核对请以资产页与对应策略页为准。
    - 若 L205 仲裁接口 `/api/risk/l205` 未接入，返回 `available: false` 与平滑降级提示，不报错、不刷屏 404。
 3. **回滚至 `v0.307.1`**：
    - 执行标准回退流程切换回 `v0.307.1` 即可，无需修改 `config.json`、`secrets.json` 或迁移任何数据库。

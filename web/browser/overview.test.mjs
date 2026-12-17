@@ -503,5 +503,60 @@ describe('overview cockpit and global kill-switch', { concurrency: 1 }, () => {
       await cockpit.getByText('Fail-Closed').waitFor();
       assert.deepEqual(consoleErrors, [], '外部 L205 可用时 0 控制台报错');
     }
+
+    // 场景 C：急停遭遇 504 网关超时时保留原 requestId 幂等续查（L204 / L229）
+    {
+      const page = await openPage(t, browser, site, viewport);
+      await page.route('**/api/host', route => route.fulfill({
+        status: 200,
+        json: { generatedAt: now, cpu: { usagePercent: 18, cores: 8, loadAverage: [] }, memory: { totalBytes: 16 * 2 ** 30, availableBytes: 10 * 2 ** 30, usedBytes: 6 * 2 ** 30, usedPercent: 37.5, swap: null }, disks: [], uptimeSeconds: 1000, process: { rssBytes: 100, heapUsedBytes: 50, uptimeSeconds: 100, loopDelayMs: 1 }, connections: [] },
+      }));
+      await page.route('**/api/read-token', route => route.fulfill({ status: 200, json: { tokens: [], max: 5, error: null } }));
+      await page.route('**/api/update', route => route.fulfill({ status: 200, json: { available: false, attention: false, checkedAt: new Date(now).toISOString(), current: { version: '0.308.0' }, latest: { version: '0.308.0' }, job: null } }));
+      await page.route('**/api/risk/l205', route => route.fulfill({ status: 404, json: { code: 'not_found' } }));
+
+      const seenRequestIds = [];
+      let failOnce504 = true;
+      await page.route('**/api/risk/kill-switch', async route => {
+        const body = route.request().postDataJSON();
+        seenRequestIds.push(body.requestId);
+        if (failOnce504) {
+          failOnce504 = false;
+          return route.fulfill({ status: 504, json: { code: 'gateway_timeout', message: '上游超时' } });
+        }
+        return route.fulfill({
+          status: 200,
+          json: {
+            id: 'ks-504-retry',
+            requestId: body.requestId,
+            sessionHash: 's',
+            reason: body.reason ?? '',
+            targetModules: null,
+            status: 'completed',
+            allConfirmedStopped: true,
+            startedAt: now,
+            finishedAt: now + 50,
+            summary: { total: 1, paused: 1, cancelled: 0, idle: 0, failed: 0, unknown: 0 },
+            modules: [{ module: 'oil-rules', label: '原油规则', enabled: true, status: 'paused', pausedCount: 1, cancelledCount: 0, durationMs: 20, message: '已暂停', error: null }],
+            alertSent: true,
+            persisted: true,
+            persistError: null,
+            replayed: true,
+          },
+        });
+      });
+
+      await page.goto(site.origin + '/#/overview');
+      await page.locator('[data-overview-cockpit]').waitFor();
+      await page.locator('[data-kill-switch-trigger="topbar"]').click();
+      const dialog = page.locator('[data-kill-switch-dialog]');
+      await dialog.locator('[data-ks-confirm-input]').fill('EMERGENCY-STOP');
+      await dialog.locator('[data-ks-submit]').click();
+      await dialog.getByText(/已保留原请求编号/).waitFor();
+      await dialog.locator('[data-ks-submit]').click();
+      await dialog.getByText(/全部目标模块已确认停止或处于空闲/).waitFor();
+      assert.equal(seenRequestIds.length, 2);
+      assert.equal(seenRequestIds[0], seenRequestIds[1], '504 超时重试必须沿用同一 requestId 实现幂等续查');
+    }
   });
 });

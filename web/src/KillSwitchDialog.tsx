@@ -67,8 +67,18 @@ export function KillSwitchDialog({ open, onClose, onCompleted, onExpired }: Kill
     });
 
     try {
-      const event = await requestIdsRef.current.run(key, fingerprint, requestId =>
-        api<KillSwitchEvent>(KILL_SWITCH_PATH, {
+      // L204 / L229：网络断连、超时及 502/503/504 视为结果未知，保留原 requestId 供重试幂等续查。
+      const settles = (error: unknown): boolean => (
+        error instanceof ApiError
+        && typeof error.status === 'number'
+        && error.status !== 502
+        && error.status !== 503
+        && error.status !== 504
+      );
+      const event = await requestIdsRef.current.run(
+        key,
+        fingerprint,
+        requestId => api<KillSwitchEvent>(KILL_SWITCH_PATH, {
           body: buildKillSwitchBody({
             confirmPhrase: confirmInput,
             requestId,
@@ -77,6 +87,7 @@ export function KillSwitchDialog({ open, onClose, onCompleted, onExpired }: Kill
           }),
           timeoutMs: KILL_SWITCH_TIMEOUT_MS,
         }),
+        settles,
       );
       setResult(event);
       setRetryRound(prev => prev + 1);
@@ -85,8 +96,12 @@ export function KillSwitchDialog({ open, onClose, onCompleted, onExpired }: Kill
       if (error instanceof ApiError && error.status === 401) {
         onExpired?.();
       }
-      const hasHttpStatus = error instanceof ApiError && typeof error.status === 'number';
-      if (!hasHttpStatus) {
+      const isSettledHttp = error instanceof ApiError
+        && typeof error.status === 'number'
+        && error.status !== 502
+        && error.status !== 503
+        && error.status !== 504;
+      if (!isSettledHttp) {
         setUnknownRetryHint(true);
       }
       setErrorMessage(error instanceof Error ? error.message : '急停请求失败，请重试并核对各模块状态');

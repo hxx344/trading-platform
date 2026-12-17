@@ -1477,3 +1477,52 @@ test('CrossEx 未回齐的匹配读取跨重启保留约束，另一完整读取
     assert.equal(state.absentAfter, null);
   }
 });
+
+for (const source of ['history', 'POST', 'unrelated']) {
+  test('CrossEx 首次绑定订单号同步核对其他在途读取的无原号成交，重启不丢下限 ' + source, async t => {
+    const f = await fixture(t);
+    f.flags.missing = f.flags.hideHistory = true;
+    f.flags.unknown = source !== 'POST';
+    f.flags.onPlace = async () => {
+      const order = f.orders[0], arrived = signal();
+      order.id = '11';
+      // A returns fills before the order ID is known. Its sibling never returns before restart.
+      const early = exchangeFill(order, '101', '3', source === 'unrelated' ? '99' : '11');
+      f.flags.reads.account = () => new Promise<never>(() => {});
+      f.flags.reads.history = privateReads({
+        history_orders: [],
+        history_trades: () => {
+          arrived.release();
+          return [{ ...early, text: source === 'POST' ? undefined : '' },
+            { ...exchangeFill(order, '103', '5'), text: '', user_id: '77' }];
+        },
+      }).history;
+      void f.read();
+      if (source === 'history') void f.read(); // overlapping copies of transaction 101
+      await arrived.ready;
+      await immediate();
+      f.flags.reads = {};
+    };
+    await f.start();
+    await f.tick();
+    const order = f.orders[0];
+    if (source !== 'POST') {
+      f.flags.reads.history = privateReads({ history_orders: [], history_trades: [exchangeFill(order, '102', '1')] }).history;
+    }
+    const bound = await f.read();
+    assert.equal(bound.pendingId, '11');
+    assert.equal(bound.pendingFill, source === 'POST' ? '3' : source === 'history' ? '4' : '1');
+    f.flags.reads = {};
+    f.flags.missing = false;
+    f.flags.lookup = o => ({ ...o, filled: '1', status: 'CANCELLED', at: f.flags.now });
+    f.a.positions.GATE = '1';
+    f.restart();
+    await f.tick();
+    const state = await f.read();
+    assert.equal(state.pendingConflict, false);
+    assert.equal(state.pendingFill, source === 'unrelated' ? '0' : bound.pendingFill);
+    assert.equal(state.job?.pending?.text, source === 'unrelated' ? undefined : order.text);
+    assert.equal(state.owned.GATE, source === 'unrelated' ? '1' : '0');
+    assert.equal(f.orders.length, 1);
+  });
+}

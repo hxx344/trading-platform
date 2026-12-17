@@ -3,6 +3,9 @@ import { D } from './guards.ts';
 import { conflict, type Book, type PendingEvidence } from './ledger.ts';
 import type { EvidenceWatch, Observation, Order, ReadBatch, ReadWatch, Trade } from './types.ts';
 
+type ActiveRead = { jobId: string; aliases(orderId: string): Observation[] };
+const inFlight = new WeakMap<Book, Map<Promise<void>, ActiveRead>>();
+
 // One intent owns this set. New information may only raise either bound or veto settlement.
 // Never add the cumulative order report to the per-trade total.
 function merge(book: Book, rows: readonly Observation[], readDelta = 0) {
@@ -11,6 +14,12 @@ function merge(book: Book, rows: readonly Observation[], readDelta = 0) {
   const limit = new D(book.state.job!.pending!.qty);
   const ids = new Set(rows.flatMap(row => row.orderId ?? []));
   const pendingId = old.pendingId ?? (ids.size === 1 ? [...ids][0] : null);
+  // A POST, lookup or another read can first identify rows that arrived without
+  // a text. Commit their bounds with the ID, before any sibling needs to finish.
+  if (!old.pendingId && pendingId) {
+    const extra = [...(inFlight.get(book)?.values() ?? [])].flatMap(read => read.aliases(pendingId));
+    if (extra.length) rows = [...rows, ...extra];
+  }
   const trades = { ...old.pendingTrades };
   let latest = old.pendingUpdate, floor = new D(old.pendingFill);
   let positive = old.pendingPositive, disputed = old.pendingConflict, changed = false;
@@ -103,7 +112,8 @@ export function rememberEvidence(watch: ReadWatch | undefined, orders: readonly 
 // One registration spans only the parallel private calls, never public prices or
 // a recursive state refresh. Rows without a text are kept only for this read.
 export function privateReads(book: Book) {
-  const active = new Map<Promise<void>, string>();
+  const active = inFlight.get(book) ?? new Map<Promise<void>, ActiveRead>();
+  inFlight.set(book, active);
   let closing = false;
 
   function begin() {
@@ -116,13 +126,22 @@ export function privateReads(book: Book) {
     const lines: EvidenceRow[] = [];
     let done!: () => void;
     const wait = new Promise<void>(resolve => { done = resolve; });
-    active.set(wait, jobId);
     function current() {
       const live = book.state;
       if (live.binding?.uid !== uid || live.job?.id !== jobId || !live.job.pending) return;
       text ??= live.job.pending.text;
       return live.job.pending.text === text ? watchEvidence(book) : undefined;
     }
+    active.set(wait, {
+      jobId,
+      aliases(orderId) {
+        if (initialId || !lines.length) return [];
+        const target = current();
+        if (!target) return [];
+        const matches = lines.filter(({ row }) => row.order_id === orderId && !row.text && !row.client_order_id);
+        return classify({ ...target, orderId }, matches).seen;
+      },
+    });
     let openDone = false, historyDone = false, marked = false;
     const watch: ReadBatch = {
       uid,
@@ -147,7 +166,7 @@ export function privateReads(book: Book) {
       },
     };
     function finish() {
-      if (!active.has(wait)) return;
+      if (!active.delete(wait)) return;
       try {
         const target = current();
         if (!target || !lines.length) return;
@@ -157,7 +176,6 @@ export function privateReads(book: Book) {
         } else merge(book, seen, marked ? -1 : 0);
       } finally {
         lines.length = 0;
-        active.delete(wait);
         done();
       }
     }
@@ -173,7 +191,7 @@ export function privateReads(book: Book) {
     closing = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const pending = [...active].filter(([, id]) => id === job.id).map(([read]) => read);
+      const pending = [...active].filter(([, read]) => read.jobId === job.id).map(([wait]) => wait);
       if (pending.length) await Promise.race([
         Promise.all(pending),
         new Promise<never>((_, reject) => {

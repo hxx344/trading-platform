@@ -88,9 +88,9 @@ CI 从 `deploy/install.sh` 读取固定 Node，由 `scripts/ci-signal-plan.mjs` 
   - `settlement-collector.ts` 默认整月展开 LRU `cacheLimit` 由 500 降至 128 并于停机清空内部状态表；`oil`/`goldoil`/`anthropic`/`hynix` 在 K 线更新及停机时立即清空旧窗口缓存 `windows`；`exchanges.ts` 与 `remote-monitor.ts` 按过期边界清理 `cache`/`histories`/`historyFailures`/`retries`/`assets`；`ipc.ts` 单块 NDJSON 帧跳过 `Buffer.concat`、跨块小半帧独立拷贝避免钉住整块 64 KB 读缓冲、订阅流改用显式释放的 `raceAbort`。
 - **回滚**：零配置与数据库结构变更，直接执行 `sudo bash install.sh --version v0.306.0` 回滚。回归测试见 [oil-funding-guard-and-mem.test.ts](../test/oil-funding-guard-and-mem.test.ts)。
 
-## 7 时序指标持久化趋势与跨四服务日志检索/链路追踪（R2，回滚基线 `v0.307.1`）
+## 7 时序指标持久化趋势与跨四服务日志检索/链路追踪（R2，回滚基线 `v0.310.0`）
 
-本次改动定级 **R2**（纯观测采样、独立只读库、日志检索与展示，不改交易执行、鉴权边界、主库结构或 `deploy/` 单元配置）。回滚基线 **`v0.307.1`**：新增独立库 `metrics-history.sqlite` 且 `logs.sqlite` 仅追加两个可空列（`source`、`trace_id`），旧版 `v0.307.1` 打开原库和继续写入均零崩溃，无需任何手工迁移。
+本次改动定级 **R2**（纯观测采样、独立只读库、日志检索与展示，不改交易执行、鉴权边界、主库结构或 `deploy/` 单元配置）。回滚基线 **`v0.310.0`**：新增独立库 `metrics-history.sqlite` 且 `logs.sqlite` 仅追加两个可空列（`source`、`trace_id`），旧版 `v0.310.0`（及 `v0.307.1` 起各版本）打开原库和继续写入均零崩溃，无需任何手工迁移。
 
 ### 7.1 持久化时序指标库与趋势预警（`src/service/metrics-history.ts`）
 

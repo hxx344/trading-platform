@@ -1,7 +1,7 @@
 # 安全加固：TOTP 2FA、持久化防爆破、高危二次校验、不可篡改审计与密钥轮换
 
 风险等级：**R3（高风险，涉及鉴权、凭据边界、独立状态库与高危资金写接口保护）**  
-回滚基线：**`v0.307.1`**（零改动 `executor-live.sqlite` 与 `config.json`，回退旧版本后忽略新增的 `totp.json` 与 `security-audit.sqlite`，服务照常启动，无迁移与锁死风险）。
+回滚基线：**`v0.310.0`**（零改动 `executor-live.sqlite` 与 `config.json`，回退旧版本后忽略新增的 `totp.json` 与 `security-audit.sqlite`，服务照常启动，无迁移与锁死风险）。
 
 ---
 
@@ -65,7 +65,7 @@
   - 升级后未主动绑定 2FA 时，单密码与 `access-url` 登录、全部现有写操作与测试保持 100% 兼容。
   - 若丢失验证器，可用 8 个一次性恢复码之一登录，或使用服务器数据目录 `access-url` 登录并删除 `totp.json` 立即解除 2FA。
 - **回滚步骤**：
-  - 按既有升级流程切回 **`v0.307.1`**。
+  - 按既有升级流程切回 **`v0.310.0`**。
   - 无需修改 `config.json` 或回迁 `executor-live.sqlite`；数据目录遗留的 `totp.json` 与 `security-audit.sqlite` 不会被旧版本读取，也可按需手工归档或删除。
 
 ### 1.4 本次不做（明确边界）

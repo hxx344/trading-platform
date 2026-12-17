@@ -33,8 +33,6 @@ const eligible = (reader: DepthReader, a: Leg, b: Leg) => reader.running()
 export function createArbDepth(source: () => DepthReader | null | undefined, now: () => number, stop: AbortSignal) {
   const cache = new Map<string, PerpetualDepthEstimate>();
   const pending = new Map<string, Promise<void>>();
-  // 缓存每次变化都递增，供上层判断按深度算出的收益是否需要重算。
-  let version = 0;
   const lookup = (a: Leg, b: Leg, usd: number) => {
     const hit = cache.size ? cache.get(key(a, b, usd)) : null;
     return hit && now() - hit.generatedAt < 30_000 ? hit : null;
@@ -53,8 +51,7 @@ export function createArbDepth(source: () => DepthReader | null | undefined, now
       cache.delete(k);
       if (cache.size >= 64) cache.delete(cache.keys().next().value!);
       cache.set(k, result);
-      version++;
-    }).catch(() => { if (cache.delete(k)) version++; }).finally(() => pending.delete(k));
+    }).catch(() => { cache.delete(k); }).finally(() => pending.delete(k));
     pending.set(k, request);
     return request;
   }
@@ -92,5 +89,5 @@ export function createArbDepth(source: () => DepthReader | null | undefined, now
         : { longPrice: long.vwap, shortPrice: short.vwap, at };
     } catch { return null; }
   };
-  return { lookup, inspect, tracking, version: () => version };
+  return { lookup, inspect, tracking };
 }

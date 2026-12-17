@@ -516,12 +516,12 @@ test('自选 4 类规则：收窄与反转持续 3 分钟确认、+5pp / +2% 重
   applyUpdates(states, out1.stateUpdates);
   assert.equal(states.get('watch:narrow:w-cap')?.armed, true);
 
-  // 1b) 60 秒后仍低于阈值，但未满 3 分钟，继续计时。
+  // 1b) 90 秒后仍低于阈值，但未满 3 分钟，继续计时（相隔不超过 90 秒才算连续）。
   const confirm = (at: number) => evaluateFundingArbAlerts({
     now: at, config, snapshot: makeSnapshot(at, new Map([['crypto:CAP', round1.assetLegs]])),
     allPairs: [], watchlistEvals: [round1.evalView], states, lookupStability: () => null,
   });
-  const early = confirm(t0 + 60_000);
+  const early = confirm(t0 + 90_000);
   assert.equal(early.actions.some(a => a.kind === 'watch_gap_narrow' || a.kind === 'watch_direction_flip'), false);
   applyUpdates(states, early.stateUpdates);
   // 1c) 满 3 分钟，收窄与反转同时确认触发。
@@ -637,8 +637,8 @@ test('告警持久化、乐观锁 409、重启不重发与测试卡片 60s 冷�
   const notified: { text: string; card?: FeishuCard }[] = [];
   const testCards: { text: string; card?: FeishuCard }[] = [];
   const quotes = (): FundingArbRawPerpetualQuote[] => [
-    { exchange: 'bybit', symbol: 'CAPUSDT', base: 'CAP', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.10 / 1095, fundingIntervalHours: 8, fundingAt: clock - 1_000, bid: 1.0, ask: 1.0003, mark: 1.00015, bidAskAt: clock - 1_000, markAt: clock - 1_000, takerFeeRate: 0.00055, takerFeeAt: clock - 1_000, takerFeeSource: 'bybit-standard' },
-    { exchange: 'binance', symbol: 'CAPUSDT', base: 'CAP', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.80 / 1095, fundingIntervalHours: 8, fundingAt: clock - 1_000, bid: 1.0, ask: 1.0003, mark: 1.00015, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
+    { exchange: 'bybit', symbol: 'CAPUSDT', base: 'CAP', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.10 / 1095, fundingIntervalHours: 8, fundingAt: clock - 1_000, nextFundingAt: clock + 3_600_000, bid: 1.0, ask: 1.0003, mark: 1.00015, bidAskAt: clock - 1_000, markAt: clock - 1_000, takerFeeRate: 0.00055, takerFeeAt: clock - 1_000, takerFeeSource: 'bybit-standard' },
+    { exchange: 'binance', symbol: 'CAPUSDT', base: 'CAP', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.80 / 1095, fundingIntervalHours: 8, fundingAt: clock - 1_000, nextFundingAt: clock + 3_600_000, bid: 1.0, ask: 1.0003, mark: 1.00015, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
   ];
   const perp: FundingArbPerpetualReader = { running: () => true, liveQuotes: quotes };
 
@@ -927,8 +927,8 @@ test('飞书未受理的告警保持武装并在下一轮重发，失败日志�
   }
   seed.close();
   const quotes = (): FundingArbRawPerpetualQuote[] => [
-    { exchange: 'bybit', symbol: 'CAPUSDT', base: 'CAP', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.10 / 1095, fundingIntervalHours: 8, fundingAt: clock - 1_000, bid: 1.0, ask: 1.0003, mark: 1.00015, bidAskAt: clock - 1_000, markAt: clock - 1_000, takerFeeRate: 0.00055, takerFeeAt: clock - 1_000, takerFeeSource: 'bybit-standard' },
-    { exchange: 'binance', symbol: 'CAPUSDT', base: 'CAP', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.80 / 1095, fundingIntervalHours: 8, fundingAt: clock - 1_000, bid: 1.0, ask: 1.0003, mark: 1.00015, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
+    { exchange: 'bybit', symbol: 'CAPUSDT', base: 'CAP', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.10 / 1095, fundingIntervalHours: 8, fundingAt: clock - 1_000, nextFundingAt: clock + 3_600_000, bid: 1.0, ask: 1.0003, mark: 1.00015, bidAskAt: clock - 1_000, markAt: clock - 1_000, takerFeeRate: 0.00055, takerFeeAt: clock - 1_000, takerFeeSource: 'bybit-standard' },
+    { exchange: 'binance', symbol: 'CAPUSDT', base: 'CAP', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.80 / 1095, fundingIntervalHours: 8, fundingAt: clock - 1_000, nextFundingAt: clock + 3_600_000, bid: 1.0, ask: 1.0003, mark: 1.00015, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
   ];
   let accept = false;
   let attempts = 0;
@@ -967,4 +967,87 @@ test('删除告警状态只清指定规则', t => {
   }
   assert.equal(store.deleteAlertStates(['watch:flip:a', 'watch:narrow:a', 'watch:open:a']), 2);
   assert.deepEqual([...store.getAlertStates().keys()], ['watch:flip:b']);
+});
+
+function watchFlipFeed(clock: { ts: number }, notify: () => boolean, extra: Partial<Parameters<typeof createFundingArbFeed>[0]> = {}) {
+  const quotes = (): FundingArbRawPerpetualQuote[] => [
+    { exchange: 'bybit', symbol: 'CAPUSDT', base: 'CAP', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.10 / 1095, fundingIntervalHours: 8, fundingAt: clock.ts - 1_000, nextFundingAt: clock.ts + 3_600_000, bid: 1.0, ask: 1.0003, mark: 1.00015, bidAskAt: clock.ts - 1_000, markAt: clock.ts - 1_000 },
+    { exchange: 'binance', symbol: 'CAPUSDT', base: 'CAP', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.80 / 1095, fundingIntervalHours: 8, fundingAt: clock.ts - 1_000, nextFundingAt: clock.ts + 3_600_000, bid: 1.0, ask: 1.0003, mark: 1.00015, bidAskAt: clock.ts - 1_000, markAt: clock.ts - 1_000 },
+  ];
+  const feed = createFundingArbFeed({
+    now: () => clock.ts, asyncHydrate: false, enableExternalFallback: false,
+    perpetual: () => ({ running: () => true, liveQuotes: quotes }),
+    alertRobotName: '测试机器人', alertNotify: notify, log: () => {}, ...extra,
+  });
+  feed.saveAlerts({
+    expectedRevision: 0,
+    config: {
+      ...DEFAULT_FUNDING_ARB_ALERT_CONFIG, enabled: true, oppEnabled: false, watchGapNarrowEnabled: false,
+      watchFlipEnabled: true, watchBetterLegEnabled: false, watchSpreadEnabled: false,
+    },
+  });
+  // 做多 Binance、做空 Bybit：净费差 -70%，持续倒挂。
+  feed.saveWatchlist({ assetKey: 'crypto:CAP', longVenue: 'binance', shortVenue: 'bybit' });
+  return feed;
+}
+
+test('自选规则投递持续失败时仍推进确认进度，60 秒一轮也能逐轮重发，恢复后只送达一次', async t => {
+  const clock = { ts: Date.UTC(2026, 11, 15, 12, 0, 0) };
+  let accept = false;
+  let attempts = 0;
+  const feed = watchFlipFeed(clock, () => { attempts++; return accept; });
+  t.after(() => feed.close());
+  for (let i = 0; i <= 3; i++) {
+    await feed.sampleOnce();
+    if (i < 3) clock.ts += 60_000;
+  }
+  assert.equal(attempts, 1, '持续 3 分钟后首次尝试');
+  for (let i = 0; i < 3; i++) {
+    clock.ts += 60_000;
+    await feed.sampleOnce();
+  }
+  assert.equal(attempts, 4, '失败后每轮都重发，不会因断档从头确认');
+  accept = true;
+  clock.ts += 60_000;
+  await feed.sampleOnce();
+  assert.equal(attempts, 5);
+  clock.ts += 60_000;
+  await feed.sampleOnce();
+  assert.equal(attempts, 5, '送达后解除武装');
+  assert.equal(feed.alertsView().history.filter(h => h.kind === 'watch_direction_flip' && h.delivered === 'sent').length, 1);
+});
+
+test('loop 在两轮采样之间按 5 秒评估自选告警', async t => {
+  const start = Date.UTC(2026, 11, 15, 12, 0, 0);
+  const clock = { ts: start };
+  let attempts = 0;
+  let stopped = false;
+  const feed = watchFlipFeed(clock, () => { attempts++; return false; }, { sampleIntervalMs: 60_000 });
+  t.after(() => { stopped = true; feed.close(); });
+  await feed.loop({
+    stopped: () => stopped,
+    async pause(ms) {
+      clock.ts += ms;
+      if (clock.ts >= start + 5 * 60_000) stopped = true;
+      await new Promise(resolve => setImmediate(resolve));
+    },
+  });
+  // 3 分钟确认后约 2 分钟，按 5 秒评估应重试二十多次；只靠 60 秒采样最多 2 次。
+  assert.ok(attempts >= 15, `attempts=${attempts}`);
+});
+
+test('同一快照内改测算参数或自选，榜单立即反映', t => {
+  const clock = { ts: Date.UTC(2026, 11, 15, 12, 0, 0) };
+  const feed = watchFlipFeed(clock, () => true);
+  t.after(() => feed.close());
+  const first = feed.stateView({ viewMode: 'allPairs' });
+  const again = feed.stateView({ viewMode: 'allPairs' });
+  assert.deepEqual(again.rows, first.rows);
+  const bigger = feed.stateView({ viewMode: 'allPairs', notional: 5000 });
+  assert.equal(bigger.rows[0]!.economics.notional, 5000);
+  const row = first.rows.find(r => r.longVenue === 'bybit')!;
+  assert.equal(row.watchedId, null);
+  const saved = feed.saveWatchlist({ assetKey: 'crypto:CAP', longVenue: 'bybit', shortVenue: 'binance' });
+  const id = saved.watchlist.find(w => w.record.longVenue === 'bybit')!.record.id;
+  assert.equal(feed.stateView({ viewMode: 'allPairs' }).rows.find(r => r.longVenue === 'bybit')!.watchedId, id);
 });

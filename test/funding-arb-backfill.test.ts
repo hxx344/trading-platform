@@ -124,8 +124,9 @@ test('兼容旧服务时未登记合约计入剩余，读取失败、限流、�
   timing.stalled = false;
   legs.set(recent.historyIdentity, history(recent, 4));
   assert.partialDeepStrictEqual(row(), { scanned: 1, covered30d: 0, scannedWithout30d: 1, etaMs: 84_000, progress: 0.25 });
+  // 页面读取时现取快照，后台采样间隔不再让回补进度显示为旧快照。
   monitor.now = NOW + 90_001;
-  assert.partialDeepStrictEqual(row(), { status: 'stale', etaMs: null });
+  assert.notEqual(row().status, 'stale');
   monitor.running = false;
   assert.equal(feed.stateView().backfill.available, false);
   assert.partialDeepStrictEqual(row(), { status: 'unavailable', etaMs: null });

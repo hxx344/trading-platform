@@ -30,6 +30,7 @@ import { buildFundingArbSnapshot, type FundingArbRawPerpetualQuote } from './sna
 import {
   openFundingArbStore,
   type FundingArbStore,
+  type StoredAlertRuleState,
   type LegBucketSample,
   type SaveWatchlistPairInput,
 } from './store.ts';
@@ -202,7 +203,6 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
   let lastVarScreener: VarScreenerView | null = null;
   let sampleSeq = 0;
   let writeEpoch = 0;
-  let pairCache: { key: string; snapshot: FundingArbMarketSnapshot; result: ReturnType<typeof buildAllCandidatePairs> } | null = null;
   const alertFailureLoggedAt = new Map<string, number>();
   let lastRefreshAt = 0;
   let inflightRefresh: Promise<FundingArbRefreshResult> | null = null;
@@ -419,6 +419,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     });
 
     const undelivered = new Set<string>();
+    const retryStates: StoredAlertRuleState[] = [];
     for (const action of actions) {
       let delivered: 'sent' | 'no_robot' | 'failed' = 'no_robot';
       if (options.alertNotify) {
@@ -430,6 +431,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       }
       if (delivered === 'failed') {
         for (const key of action.ruleKeys) undelivered.add(key);
+        retryStates.push(...(action.retryStates ?? []));
         const logKey = action.ruleKeys[0] ?? action.kind;
         const loggedAt = alertFailureLoggedAt.get(logKey);
         if (loggedAt !== undefined && ts - loggedAt < FUNDING_ARB_ALERT_FAILURE_LOG_MS) continue;
@@ -455,6 +457,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     for (const update of stateUpdates) {
       if (!undelivered.has(update.ruleKey)) store.upsertAlertState(update);
     }
+    for (const update of retryStates) store.upsertAlertState(update);
   }
 
   async function sampleOnce(signal?: AbortSignal): Promise<FundingArbMarketSnapshot> {
@@ -532,23 +535,14 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
 
     const lookupSettled = history.lookup(ts);
     const lookupSettledStatus = history.status(ts);
-    // 筛选、排序与分页不影响逐对结果。同一快照、测算参数、自选和深度读数下复用上次的全市场配对；
-    // 快照最长 5 秒就换新，已结算状态因此最多晚 5 秒反映。
-    const pairKey = JSON.stringify([
-      query.window, query.execMode, query.varTier, query.paybackBasis,
-      query.notional, query.holdingHours, query.leverage, query.bufferPct, query.slippageBps,
-      writeEpoch, depth.version(), store.meta().latestBucketAt,
-    ]);
-    const cached = pairCache?.snapshot === snapshot && pairCache.key === pairKey ? pairCache.result : null;
-    const built = cached ?? buildAllCandidatePairs(snapshot, {
+    // 已结算状态随历史服务在线与否、归档内容实时变化，逐次重算（全市场约 16 毫秒），不缓存配对结果。
+    const { allPairs, multiVenueAssets } = buildAllCandidatePairs(snapshot, {
       ...query, now: ts, lookupDepth: depth.lookup,
       lookupStability,
       lookupSettled,
       lookupSettledStatus,
       watchlistMap,
     });
-    if (!cached) pairCache = { key: pairKey, snapshot, result: built };
-    const { allPairs, multiVenueAssets } = built;
 
     const { totalFiltered, totalPages, rows } = filterAndPaginateOpportunities(allPairs, query);
     if (viewOpts?.touch) history.prioritize(rows, query.window);

@@ -324,7 +324,7 @@ export function buildOpportunityCard(row: FundingArbOpportunityRow, window: Fund
   const stabSource = stabilitySourceLabel(stab?.source);
   const meanStr = row.historyMeanAnn === null ? '—' : fmtSignedPct(row.historyMeanAnn);
   const sameDirStr = stab?.sameDirPct !== null && stab?.sameDirPct !== undefined ? `${stab.sameDirPct.toFixed(0)}%` : '—';
-  const text = `【跨所资金费套利机会】${row.symbol} 多 ${longName}(${fmtSignedPct(row.longAnn)}) / 空 ${shortName}(${fmtSignedPct(row.shortAnn)})，实时净年化 ${fmtSignedPct(row.netAnn)}，${historyText(row, window)}（${stabSource}${gradeText(stab?.grade)}，同向 ${sameDirStr}），Taker 回本 ${fmtDays(row.cost.paybackDays)}，开仓基差 ${fmtBps(row.book.openSpreadBps)}`;
+  const text = `【跨所资金费套利机会】${row.symbol} 多 ${longName}(${fmtSignedPct(row.longAnn)}) / 空 ${shortName}(${fmtSignedPct(row.shortAnn)})，实时净年化 ${fmtSignedPct(row.netAnn)}，${historyText(row, window)}（${stabSource}${gradeText(stab?.grade)}，同向 ${sameDirStr}），Taker 回本 ${fmtDays(row.cost.paybackDays)}，开仓基差 ${fmtBps(row.book.openSpreadBps)}${row.economics.netUsd !== null ? `，按单腿 ${row.economics.notional} U 持有 ${row.economics.holdingHours} 小时扣费净收益约 ${row.economics.netUsd.toFixed(2)} U` : ''}`;
 
   const card = ensureCardWithinBudget(
     buildFeishuCard({
@@ -463,6 +463,8 @@ export interface EvaluatedAlertAction {
   kind: FundingArbAlertKind;
   /** 本次触发所解除武装的规则。发送失败时调用方不提交这些规则的状态。 */
   ruleKeys: string[];
+  /** 发送失败时改为写入的状态：保持武装，只推进确认进度，避免重试时确认因断档清零。 */
+  retryStates?: StoredAlertRuleState[];
   severity: FundingArbAlertSeverity;
   assetKey: string;
   symbol: string;
@@ -513,9 +515,9 @@ function parseConfirmation(meta: string | null): Confirmation | null {
 }
 
 function advanceConfirmation(prev: Confirmation | null, now: number): Confirmation {
-  if (!prev || now < prev.lastAt || now - prev.lastAt > WATCH_CONFIRM_GAP_MS) return { since: now, lastAt: now, count: 1 };
-  // 同一快照被复用时不算新观测。
-  if (now === prev.lastAt) return prev;
+  if (!prev || now - prev.lastAt > WATCH_CONFIRM_GAP_MS) return { since: now, lastAt: now, count: 1 };
+  // 同一快照被复用或乱序到达的旧观测不算新观测，也不清零。
+  if (now <= prev.lastAt) return prev;
   return { since: prev.since, lastAt: now, count: Math.min(prev.count + 1, 10_000) };
 }
 
@@ -525,12 +527,11 @@ const confirmed = (c: Confirmation, now: number) => c.count >= 2 && now - c.sinc
 const confirmationMeta = (c: Confirmation | null, flip = false) => c === null ? null
   : JSON.stringify(flip ? { flipCount: c.count, since: c.since, lastAt: c.lastAt } : { count: c.count, since: c.since, lastAt: c.lastAt });
 
-/** 默认情景（单腿 1000 U、持有 72 小时）的持有期净收益为正，且身份、计价币与深度没有被证伪。 */
+/** 默认情景（单腿 1000 U、持有 72 小时）的持有期净收益为正，双腿身份已核实且同计价币。告警不核验深度。 */
 export function opportunityProfitable(row: FundingArbOpportunityRow): boolean {
   const e = row.economics;
   return e.identityVerified && !row.book.crossCurrency && e.netUsd !== null && e.netUsd > 0
-    && e.notional === OPP_PROFIT_NOTIONAL && e.holdingHours === OPP_PROFIT_HOLDING_HOURS
-    && e.depthStatus !== 'insufficient' && e.depthStatus !== 'stale';
+    && e.notional === OPP_PROFIT_NOTIONAL && e.holdingHours === OPP_PROFIT_HOLDING_HOURS;
 }
 
 const fmtUsdCompact = (usd: number | null | undefined): string => {
@@ -755,6 +756,7 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
             actions.push({
               kind: 'watch_gap_narrow',
               ruleKeys: [ruleKey],
+              retryStates: [{ ...st, lastValue: row.netAnn, meta: confirmationMeta(c), updatedAt: now }],
               severity: 'warning',
               assetKey: rec.assetKey,
               symbol: rec.symbol,
@@ -795,6 +797,7 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
             actions.push({
               kind: 'watch_direction_flip',
               ruleKeys: [ruleKey],
+              retryStates: [{ ...st, lastValue: row.netAnn, meta: confirmationMeta(c, true), updatedAt: now }],
               severity: 'critical',
               assetKey: rec.assetKey,
               symbol: rec.symbol,

@@ -2049,7 +2049,7 @@ test('Variational 原生连接器：首腿与对冲开平、动态币种、未�
       positions.splice(0); fakeBn.net.set('KAITOUSDT', 0); history = () => [];
       const rfqId = 'lead-rejected-slippage-rfq', before = marketCalls, hedgeBefore = fakeBn.orders.size;
       receipt = () => ({ rfq_id: rfqId });
-      // Shape seen on the real account: status + qty + price, no cumulative amount or execution price.
+      // Real pending and cleared rows carry status + qty + price only; the rejected row shape is inferred from them.
       const row = {
         rfq_id: rfqId,
         instrument: { underlying: 'KAITO', instrument_type: 'perpetual_future', settlement_asset: 'USDC' },
@@ -2069,7 +2069,33 @@ test('Variational 原生连接器：首腿与对冲开平、动态币种、未�
         job.legs[1].filledQuantity, job.legs[1].operation, marketCalls, fakeBn.orders.size],
       [false, 'rejected', '0', null, '0', null, before + 1, hedgeBefore]);
       assert.equal(job.legs[0].operation?.note, null);
-      assert.notEqual(job.status, 'attention');
+      // No end code: an automatic rule goes to review instead of retrying.
+      assert.deepEqual([job.status, job.endCode], ['failed', null]);
+      assert.match(job.reason ?? '', /首腿未成交.*未发送对冲腿/);
+    });
+
+    await t.test('Var 首腿 pending 超过收尾等待转人工后才拒单：委托按零成交结清，任务保持 attention 与锁，零对冲', async () => {
+      positions.splice(0); fakeBn.net.set('KAITOUSDT', 0); history = () => [];
+      const rfqId = 'lead-late-rejected-rfq', before = marketCalls, hedgeBefore = fakeBn.orders.size;
+      receipt = () => ({ rfq_id: rfqId });
+      const row = {
+        rfq_id: rfqId,
+        instrument: { underlying: 'KAITO', instrument_type: 'perpetual_future', settlement_asset: 'USDC' },
+        side: 'buy', qty: '10', price: '70.12', status: 'pending', updated_at: new Date(now).toISOString(),
+      };
+      history = q => q.get('rfq_id') === rfqId ? { result: [row], total: 1 } : { result: [], total: 0 };
+      const plan = await ex.nativePreview(leadTicket, SESSION);
+      const jobId = ex.confirm(confirm(plan.id), SESSION).job.id;
+      const held = await settle({ ex, advance } as Harness, jobId, { ticks: 120, stepMs: 1_000 });
+      assert.deepEqual([held.status, held.locked, held.legs[0].operation?.state, fakeBn.orders.size], ['attention', true, 'open', hedgeBefore]);
+      assert.match(held.reason ?? '', /不支持撤单/);
+      Object.assign(row, { status: 'rejected', updated_at: new Date(now).toISOString() });
+      for (let i = 0; i < 10 && ex.jobView(jobId).legs[0].operation?.state === 'open'; i++) { await ex.tick(); advance(1_000); }
+      const job = ex.jobView(jobId);
+      assert.deepEqual([job.status, job.locked, job.legs[0].operation?.state, job.legs[0].filledQuantity, job.legs[1].operation, marketCalls, fakeBn.orders.size],
+        ['attention', true, 'rejected', '0', null, before + 1, hedgeBefore]);
+      await ex.acknowledge(jobId, randomUUID(), SESSION);
+      assert.equal(ex.jobView(jobId).locked, false);
     });
 
     for (const foreign of [false, true]) {

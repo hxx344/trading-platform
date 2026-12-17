@@ -117,7 +117,9 @@ async function readOrder(rt: Runtime, slot: Slot, identified?: (order: Order) =>
 // are mandatory even if the account is flat. A fresh live report is required for a retry.
 async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false, onLive?: () => Promise<void>) {
   let cancels = Number(cancelSent);
-  for (let attempt = 0; attempt < 3; attempt++) {
+  const maxCancels = onLive ? 3 : 2;
+  const lastAttempt = onLive ? 4 : 2;
+  for (let attempt = 0; attempt <= lastAttempt; attempt++) {
     if (attempt) await rt.pause(200 * attempt);
     let active: Order | undefined;
     let confirmed = false;
@@ -126,7 +128,7 @@ async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false, onLive?:
       if (order.terminal) return order;
       confirmed = true;
     } catch (error) {
-      if (attempt === 2 && !active) throw error;
+      if (attempt === lastAttempt && !active) throw error;
       if (!(error instanceof OrderEvidence) && !active && slot === 'pending' && !cancelSent && attempt === 0 && !rt.book.evidence.pendingIdentityConflict) {
         // A missing detail endpoint need not strand a live maker. Only a full private
         // open-order identity is sufficient for DELETE, never for credit or settlement.
@@ -139,12 +141,13 @@ async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false, onLive?:
         }
       }
     }
-    if (active && cancels < 2 && (!cancelSent || attempt > 0)) {
+    const shouldCancel = active && cancels < maxCancels && (!cancelSent || attempt > 0);
+    if (active && shouldCancel) {
       await rt.cancelMaker(rt.book.state.job!.pending!, active.id).catch(() => {});
       cancels++;
     }
     if (confirmed && onLive && !rt.stopping()) await onLive();
-    if (active && attempt === 2 && cancels) {
+    if (shouldCancel && attempt === lastAttempt) {
       const last = await readOrder(rt, slot);
       if (last.terminal) return last;
       if (onLive && !rt.stopping()) await onLive();
@@ -177,12 +180,19 @@ async function liveAccount(rt: Runtime, maker: Intent): Promise<Account> {
   return { ...a, openOrders: [] };
 }
 
+function withinMaker(rt: Runtime, maker: Intent, a: Account) {
+  const { owned, job } = rt.book.state;
+  const extra = new D(a.positions.GATE).minus(owned.GATE).times(maker.reduceOnly ? -1 : 1);
+  return extra.gte(0) && extra.lte(new D(maker.qty).minus(job!.makerFilled!)) &&
+    venues.every(v => v === 'GATE' || new D(a.positions[v]).eq(owned[v]));
+}
+
 async function confirmedAccount(rt: Runtime, maker: Intent, previous: Account['positions'], advanced?: () => boolean) {
   for (const wait of [0, 150, 350]) {
     if (wait) await rt.pause(wait);
     const a = await liveAccount(rt, maker);
     requireCurrent(a, rt.now());
-    if (advanced?.() && venues.every(v => v === 'GATE' || new D(a.positions[v]).eq(rt.book.state.owned[v]))) {
+    if (advanced?.() && withinMaker(rt, maker, a)) {
       return a; // New maker fills require a new lookup before this snapshot is usable.
     }
     try { requireOwned(rt.book.state, a, rt.now()); return a; }
@@ -205,7 +215,7 @@ export async function executeRpi(rt: Runtime, price: Pricing, guard: () => void)
   };
   const limit = price.shortLimit!;
   let previous = book.state.owned;
-  let disconnected = false, withdrawing = false, closed = false;
+  let disconnected = false, withdrawing = false, closed = false, draining = false;
   let verified: Order | undefined, cancellation: Promise<void> | undefined;
   let wake: (() => void) | undefined;
   let exposedAt: number | undefined, expires = price.expiresAt;
@@ -294,10 +304,16 @@ export async function executeRpi(rt: Runtime, price: Pricing, guard: () => void)
       monitor();
       if (withdrawing) {
         await cancellation;
+        // A single online drain owns every cancellation retry and any late fills.
+        // If a hedge fails, continue checking the maker, never retry that hedge.
+        draining = true;
+        const failures: unknown[] = [];
         final = await finishOrder(rt, 'pending', !!cancellation, async () => {
+          if (failures.length) return;
           if (gap(book.state).gt(0)) exposedAt ??= checkedAt;
-          await hedge();
+          try { await hedge(); } catch (error) { failures.push(error); }
         });
+        if (failures.length) throw failures[0];
       } else {
         try {
           const report = await readOrder(rt, 'pending', identified);
@@ -316,8 +332,9 @@ export async function executeRpi(rt: Runtime, price: Pricing, guard: () => void)
       if (more() || withdrawing) continue;
       if (now() >= nextTrack) {
         const [m, a] = await Promise.all([market.read(plan.short, true), liveAccount(rt, maker)]);
-        if (more() || withdrawing) continue;
+        if (more() && withinMaker(rt, maker, a)) continue;
         requireOwned(book.state, a, now());
+        if (withdrawing) continue;
         const remaining = new D(maker.qty).minus(book.state.job!.makerFilled!).plus(gap(book.state));
         if (!trackRpi(m, plan, now(), a, maker.price, limit, remaining.toFixed())) {
           withdraw();
@@ -346,6 +363,7 @@ export async function executeRpi(rt: Runtime, price: Pricing, guard: () => void)
     withdraw();
     await cancellation;
     if (book.state.job?.pending) {
+      if (draining) throw conflict('Gate RPI 余单未核清，请立即到 CrossEx 按原号查撤');
       try { await finishOrder(rt, 'pending', !!cancellation); }
       catch { throw conflict('Gate RPI 余单未核清，请立即到 CrossEx 按原号查撤'); }
     }

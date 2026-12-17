@@ -95,7 +95,8 @@ export function capturePush(book: Book, data: unknown, trade: boolean) {
     if (!watch.orderId) for (const line of rows) {
       const { row } = line;
       if (row.user_id !== watch.uid || row.symbol !== watch.intent.venue + '_FUTURE_KORU_USDT' ||
-          row.text || row.client_order_id || typeof row.order_id !== 'string' || !/^[1-9]\d{0,39}$/.test(row.order_id)) continue;
+          row.text === watch.intent.text || row.client_order_id === watch.intent.text ||
+          typeof row.order_id !== 'string' || !/^[1-9]\d{0,39}$/.test(row.order_id)) continue;
       const orderId = row.order_id;
       for (const fact of classify({ ...watch, orderId }, [line]).seen) aliases.push({ ...fact, orderId });
     }
@@ -171,7 +172,10 @@ export function privateReads(book: Book) {
         if (initialId || !lines.length) return [];
         const target = current();
         if (!target) return [];
-        const matches = lines.filter(({ row }) => row.order_id === orderId && !row.text && !row.client_order_id);
+        // Reclassify both directions of an ID/text collision before an ACK can
+        // authorize cancellation, even if another page request is still running.
+        const matches = target.intent.tif === 'RPI' || target.intent.tif === 'IOC' ? lines :
+          lines.filter(({ row }) => row.order_id === orderId && !row.text && !row.client_order_id);
         return classify({ ...target, orderId }, matches).seen;
       },
     });
@@ -188,7 +192,8 @@ export function privateReads(book: Book) {
         lines.push(...rows);
         // Persist the veto immediately even when a sibling request is still pending.
         // Bind an exchange ID only after examining all candidates together.
-        const { seen } = classify({ ...target, orderId: initialId }, rows, undefined, target.orderId);
+        const bound = target.intent.tif === 'RPI' || target.intent.tif === 'IOC' ? target.orderId : initialId;
+        const { seen } = classify({ ...target, orderId: bound }, rows, undefined, target.orderId);
         if (!seen.length) return;
         if (initialId) return target.record(seen);
         // Until all aliases are resolved, persist one hold per overlapping read.

@@ -396,6 +396,64 @@ test('停止后撤单受理但仍有成交，核实即对冲一次，重启结�
   assert.equal(f.orders.length, 2);
 });
 
+test('第三次撤单才有成交，末笔只对冲一次，IOC 未足不追单', async t => {
+  for (const qty of ['2', '1']) {
+    const f = await fixture(t);
+    await f.start();
+    f.flags.ackOnly = true;
+    f.flags.ioc = qty;
+    f.flags.onSleep = async () => { await f.control('stop'); };
+    f.flags.onCancel = () => {
+      if (f.canceled.length !== 3) return;
+      f.fill(f.maker(), '2');
+      f.flags.ackOnly = false;
+    };
+    const state = await f.tick();
+    assert.deepEqual(f.canceled, ['1', '1', '1']);
+    assert.deepEqual(f.orders.map(o => [o.tif, o.qty]), [['RPI', '10'], ['IOC', '2']]);
+    assert.equal(state.job!.done, qty);
+    assert.equal(state.job!.status, qty === '2' ? 'stopped' : 'review');
+  }
+});
+
+test('累计成交同时出现 Gate 反向或超出本张最大量的快照，立即拦截 IOC', async t => {
+  for (const abnormal of ['-3', '11']) {
+    const f = await fixture(t);
+    await f.start();
+    f.flags.placing = o => {
+      if (o.tif !== 'RPI') return;
+      f.fill(o, '2');
+      f.flags.onAccount = () => {
+        f.fill(o, '4');
+        f.a.positions.GATE = abnormal;
+        f.flags.onAccount = () => { f.a.positions.GATE = '4'; };
+      };
+    };
+    const state = await f.tick();
+    assert.equal(f.orders.length, 1);
+    assert.equal(state.job!.status, 'review');
+    assert.deepEqual(f.canceled, ['1']);
+  }
+});
+
+test('同号异 text 的推送无论在 ACK 前后都不得按该号撤单或结清', async t => {
+  for (const early of [true, false]) {
+    const f = await fixture(t);
+    await f.start();
+    const notify = (o: Order) => f.flags.notify({ user_id: '42', symbol: 'GATE_FUTURE_KORU_USDT',
+      order_id: o.id, text: 'foreign', transaction_id: '88', qty: '2', price: o.price,
+      create_time: String(f.flags.now) }, true);
+    if (early) f.flags.placing = notify;
+    else f.flags.beforeLookup = async () => notify(f.maker());
+    const state = await f.tick();
+    assert.deepEqual(f.canceled, []);
+    assert.equal(state.pendingConflict, true);
+    assert.ok(state.job!.pending);
+    assert.equal(state.job!.status, 'review');
+    assert.equal(f.orders.length, 1);
+  }
+});
+
 test('人工核对在途时关停，保留写租约和锁直到原号撤核', async t => {
   const f = await fixture(t);
   await f.start();

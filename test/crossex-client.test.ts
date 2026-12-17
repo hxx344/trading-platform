@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { classify, createClient, evidenceRows, OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
 import { readCredentials, saveCredentials, validateCredentials } from '../src/crossex/credentials.ts';
-import { privateReads } from '../src/crossex/evidence.ts';
+import { privateReads, watchEvidence } from '../src/crossex/evidence.ts';
 import { emptyEvidence, type Book, type PendingEvidence } from '../src/crossex/ledger.ts';
 import type { EvidenceWatch, Intent, Observation, ReadBatch } from '../src/crossex/types.ts';
 
@@ -856,6 +856,26 @@ test('CrossEx ReadBatch persists pendingConflict on second matching order_id bot
   assert.equal(b2.getEvidence().pendingReads, 0);
   assert.equal(b2.getEvidence().pendingId, order.order_id);
   assert.equal(b2.getEvidence().pendingFill, '0.04');
+});
+
+test('RPI 并发页面读取与 ACK 按任意次序到达，身份冲突必须在同页其余请求返回前阻断', () => {
+  for (const early of [true, false]) for (const conflict of [{ text: 'foreign' }, { order_id: '999' }]) {
+    let evidence = emptyEvidence();
+    const book = {
+      state: { binding: { uid: '19' }, job: { id: 'j1', plan: { mode: 'rpi' }, pending: maker } },
+      get evidence() { return evidence; },
+      saveEvidence(next: PendingEvidence) { evidence = next; },
+    } as unknown as Book;
+    const batch = privateReads(book).begin()!;
+    const bind = () => watchEvidence(book)!.record([{ orderId: makerRow.order_id }]);
+    if (!early) bind();
+    batch.watch.capture([{ ...makerRow, ...conflict }], false);
+    if (early) bind();
+    assert.equal(evidence.pendingIdentityConflict, true);
+    assert.equal(evidence.pendingConflict, true);
+    batch.finish();
+    assert.equal(evidence.pendingIdentityConflict, true);
+  }
 });
 
 test('CrossEx narrows history timeout to 4000ms while keeping account at 6000ms', async t => {

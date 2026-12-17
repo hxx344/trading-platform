@@ -42,7 +42,26 @@ export function homeViews(dataset, now = Date.UTC(2026, 10, 13, 8, 15)) {
     available: true, error: null, now, from: now - 86_400_000, to: now, retentionMs: 7 * 86_400_000, items: [], next: null, keys: [], gaps: [],
     run: { startedAt: now - 3_600_000, lastSeenAt: now }, writes: { failing: false, since: null, lastError: null, unwritten: 0, dropped: 0 },
   };
-  return { status: () => status, dependencyHistory: () => dependencies };
+  const metrics = {
+    available: true, error: null, range: '24h', now, from: now - 86_400_000, to: now,
+    sampleIntervalMs: 60_000, retentionMs: 7 * 86_400_000, bucketMs: 60_000,
+    points: rows ? [{
+      ts: now - 60_000, cpuPct: 14.2, memUsedPct: 41.5, diskUsedPct: 38.0,
+      execRssBytes: 180 * 1024 * 1024, execHeapBytes: 72 * 1024 * 1024, execLoopP99Ms: 12.4,
+      marketRssBytes: 120 * 1024 * 1024, marketHeapBytes: 44 * 1024 * 1024, marketLoopP99Ms: 9.8,
+      dexRssBytes: null, dexHeapBytes: null, dexLoopP99Ms: null,
+      rest429: 0, rest403: 0, restErrors: 0, wsReconnects: 0, wsLiveVenues: 10, wsTotalVenues: 10,
+      sqliteTotalBytes: 24 * 1024 * 1024,
+    }] : [],
+    latest: rows ? { ts: now - 60_000, sqliteTotalBytes: 24 * 1024 * 1024, sqliteTop: [{ name: 'logs.sqlite', bytes: 8 * 1024 * 1024 }], restByVenue: [] } : null,
+    summary: {
+      sampleCount: rows ? 1 : 0, maxExecRssBytes: rows ? 180 * 1024 * 1024 : null, maxMarketRssBytes: rows ? 120 * 1024 * 1024 : null, maxDexRssBytes: null,
+      maxExecLoopP99Ms: rows ? 12.4 : null, maxMarketLoopP99Ms: rows ? 9.8 : null, maxDexLoopP99Ms: null,
+      totalRest429: 0, totalRest403: 0, totalRestErrors: 0, totalWsReconnects: 0, sqliteGrowthBytes: null,
+    },
+    alerts: [], writes: { failing: false, since: null, lastError: null },
+  };
+  return { status: () => status, dependencyHistory: () => dependencies, metricsHistory: () => metrics };
 }
 
 /** Marks `home-content` once the default page shows the service's status (not its loading or error panel). */
@@ -80,7 +99,7 @@ export async function loadingSite(t, dataset, { publicToken = false } = {}) {
       news.items.push({ no: 1, time: now, zh: '固定快讯样本', coins: ['BTC'], channels: [], points: [], pushed: false });
     }
     const home = homeViews(dataset, now);
-    return { readTokens, views: { status: measure('status', home.status), dependencyHistory: measure('dependencies', home.dependencyHistory) },
+    return { readTokens, views: { status: measure('status', home.status), dependencyHistory: measure('dependencies', home.dependencyHistory), metricsHistory: measure('metrics', home.metricsHistory) },
       moduleHttp: registerModuleHttp([newsHttp(() => ({ flash: measure('news', () => news), moves: measure('moves', () => moves) }))]),
       shell: () => ({ modules: { news: true }, monitor: {} }),
     };

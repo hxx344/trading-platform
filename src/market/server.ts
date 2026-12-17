@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { FRAME_LIMIT, HEARTBEAT_MS, INPUT_LIMIT, INSTANCE_HEADER, MARKET_PATH, MarketError, OPERATION_NAME, OUTPUT_LIMIT, RPC_TIMEOUT_MS, type MarketOperations } from './protocol.ts';
 import { anySignal } from '../any-signal.mjs';
+import type { ProcessLogEntry } from '../core/log-ring.ts';
 
 async function readInput(req: IncomingMessage): Promise<unknown> {
   const pieces: Buffer[] = []; let bytes = 0;
@@ -24,7 +25,13 @@ function json(res: ServerResponse, status: number, value: unknown): void {
   res.end(bytes);
 }
 
-export function createMarketServer(groups: Readonly<Record<string, MarketOperations>>, build: string, { callTimeoutMs = RPC_TIMEOUT_MS, maxCalls = 128 } = {}) {
+export interface MarketServerOptions {
+  callTimeoutMs?: number;
+  maxCalls?: number;
+  logs?: (options: { since: number; limit: number }) => readonly ProcessLogEntry[];
+}
+
+export function createMarketServer(groups: Readonly<Record<string, MarketOperations>>, build: string, { callTimeoutMs = RPC_TIMEOUT_MS, maxCalls = 128, logs }: MarketServerOptions = {}) {
   const instance = randomUUID();
   const stopped = new AbortController();
   const loop = monitorEventLoopDelay({ resolution: 20 });
@@ -39,6 +46,14 @@ export function createMarketServer(groups: Readonly<Record<string, MarketOperati
   async function handle(req: IncomingMessage, res: ServerResponse) {
     res.setHeader(INSTANCE_HEADER, instance);
     if (req.method === 'GET' && req.url === MARKET_PATH + 'status') return json(res, 200, { build, instance, protocol: 1, process: processStatus() });
+    if (req.method === 'GET' && (req.url === MARKET_PATH + 'logs' || req.url?.startsWith(MARKET_PATH + 'logs?'))) {
+      const parsed = URL.parse(req.url, 'http://market.local');
+      const rawLimit = Number(parsed?.searchParams.get('limit') ?? 200);
+      const rawSince = Number(parsed?.searchParams.get('since') ?? 0);
+      const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.trunc(rawLimit))) : 200;
+      const since = Number.isFinite(rawSince) && rawSince > 0 ? Math.trunc(rawSince) : 0;
+      return json(res, 200, { source: 'market', instance, items: logs ? logs({ since, limit }) : [] });
+    }
     const match = /^\/market\/v1\/(call|stream)\/([^/?]+)$/.exec(req.url ?? '');
     if (req.method !== 'POST' || !match || !OPERATION_NAME.test(match[2])) return json(res, 404, { message: '未知行情操作' });
     if (req.headers['content-type'] !== 'application/json') return json(res, 415, { message: '行情请求需要 JSON' });

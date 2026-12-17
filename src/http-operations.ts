@@ -1,11 +1,37 @@
 import { exactKeys } from './contracts.ts';
-import type { ModuleHttp, ModuleJsonReply, ModuleRequest } from './module-routes.ts';
+import {
+  LOG_EXPORT_MAX_ROWS,
+  LOG_SOURCES,
+  formatLogsCsv,
+  isLogSource,
+  type CsvLogRow,
+  type LogLevel,
+  type LogSource,
+} from './core/log-ring.ts';
+import type { ModuleHttp, ModuleJsonReply, ModuleReply, ModuleRequest } from './module-routes.ts';
 import { readTokenCrowdSecView } from './read-token.ts';
+
+export interface LogsQueryViewParams {
+  filter: 'all' | 'problems';
+  before: number | null;
+  limit: number;
+  q: string | null;
+  source: LogSource | null;
+  from: number | null;
+  to: number | null;
+  traceId: string | null;
+  format: 'json' | 'csv' | null;
+  access: 'session' | 'read-token';
+}
 
 export interface OperationsViews {
   crowdsec?(): Promise<import('./service/crowdsec.ts').CrowdSecView>;
   xyzLab?(): Promise<import('./service/xyz-lab.ts').XyzLabView>;
   logs?(filter: 'all' | 'problems', before: number | null, limit: number): unknown;
+  /** Upgraded cross-process log query & trace stitching (src/service/log-aggregator.ts). */
+  logsQuery?(params: LogsQueryViewParams, signal: AbortSignal): unknown | Promise<unknown>;
+  /** Persistent time-series metrics & trend warnings (src/service/metrics-history.ts); page sessions only. */
+  metricsHistory?(range: '1h' | '6h' | '24h' | '7d'): unknown;
   summary?: { setInterval(minutes: number): unknown; sendNow(): unknown };
   feishuAlerts?: {
     view(): unknown;
@@ -28,27 +54,181 @@ export interface OperationsViews {
 
 const ok = (body: unknown): ModuleJsonReply => ({ status: 200, body });
 const missing = (message: string): ModuleJsonReply => ({ status: 404, body: { code: 'not_found', message } });
+const bad = (code: string, message: string): ModuleJsonReply => ({ status: 400, body: { code, message } });
+
+const SESSION_LOG_KEYS = new Set(['before', 'limit', 'filter', 'q', 'source', 'from', 'to', 'traceId', 'format']);
+const TOKEN_LOG_KEYS = new Set(['before', 'limit']);
+const METRICS_RANGES = new Set(['1h', '6h', '24h', '7d']);
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const TRACE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$/;
+
+function extractLogItems(page: unknown): CsvLogRow[] {
+  if (!page || typeof page !== 'object' || Array.isArray(page)) return [];
+  const raw = (page as { items?: unknown }).items;
+  if (!Array.isArray(raw)) return [];
+  const rows: CsvLogRow[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const id = typeof rec.id === 'string' || typeof rec.id === 'number' ? String(rec.id) : '';
+    const at = typeof rec.at === 'number' && Number.isFinite(rec.at) ? rec.at : 0;
+    const level: LogLevel = rec.level === 'alert' || rec.level === 'problem' ? rec.level : 'info';
+    const source: LogSource = isLogSource(rec.source) ? rec.source : 'executor';
+    const traceId = typeof rec.traceId === 'string' && rec.traceId ? rec.traceId : null;
+    const text = typeof rec.text === 'string' ? rec.text : '';
+    rows.push({ id, at, level, source, traceId, text });
+  }
+  return rows;
+}
+
+function projectTokenLogsReply(reply: unknown): unknown {
+  if (!reply || typeof reply !== 'object' || Array.isArray(reply)) return reply;
+  const rec = reply as Record<string, unknown>;
+  if (!Array.isArray(rec.items)) return reply;
+  const items = rec.items.map(item => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+    const row = item as Record<string, unknown>;
+    return { id: row.id, at: row.at, level: row.level, text: row.text };
+  });
+  return {
+    items,
+    next: rec.next ?? null,
+    ...(rec.pendingWrites !== undefined ? { pendingWrites: rec.pendingWrites } : {}),
+  };
+}
 
 /** Shared operator commands and service logs, behind the same HTTP permissions as the execution routes. */
 export function operationsHttp(views: OperationsViews | undefined): ModuleHttp {
-  const logs = (filter: 'all' | 'problems') => ({ url }: ModuleRequest): ModuleJsonReply => {
-    if (!views?.logs) return missing('本服务没有页面日志');
-    const before = url.searchParams.get('before'), limit = url.searchParams.get('limit');
-    if (before !== null && !/^[1-9]\d{0,14}$/.test(before)) {
-      return { status: 400, body: { code: 'invalid_cursor', message: '翻页位置无效' } };
+  const logs = (defaultFilter: 'all' | 'problems') => async ({ url, access, signal }: ModuleRequest): Promise<ModuleReply> => {
+    if (!views?.logs && !views?.logsQuery) return missing('本服务没有页面日志');
+    const isSession = access === 'session';
+    for (const key of url.searchParams.keys()) {
+      if (!isSession && !TOKEN_LOG_KEYS.has(key)) {
+        return { status: 403, body: { code: 'read_only', message: '只读令牌仅支持使用 before 和 limit 读取日志' } };
+      }
+      if (isSession && !SESSION_LOG_KEYS.has(key)) {
+        return bad('invalid_query', `不支持的日志查询参数：${key}`);
+      }
     }
-    if (limit !== null && (!/^\d{1,3}$/.test(limit) || Number(limit) < 1 || Number(limit) > 200)) {
-      return { status: 400, body: { code: 'invalid_limit', message: '每页条数须为 1–200' } };
+    const get = (name: string) => url.searchParams.get(name);
+    const beforeRaw = get('before');
+    const limitRaw = get('limit');
+    const filterRaw = get('filter');
+    const qRaw = get('q');
+    const sourceRaw = get('source');
+    const fromRaw = get('from');
+    const toRaw = get('to');
+    const traceRaw = get('traceId');
+    const formatRaw = get('format');
+
+    if (beforeRaw !== null && !/^[1-9]\d{0,14}$/.test(beforeRaw)) {
+      return bad('invalid_cursor', '翻页位置无效');
     }
-    return ok(views.logs(filter, before === null ? null : Number(before), limit === null ? 100 : Number(limit)));
+    let filter: 'all' | 'problems' = defaultFilter;
+    if (filterRaw !== null) {
+      if (filterRaw !== 'all' && filterRaw !== 'problems') return bad('invalid_filter', 'filter 须为 all 或 problems');
+      filter = filterRaw;
+    }
+    let format: 'json' | 'csv' | null = null;
+    if (formatRaw !== null) {
+      if (formatRaw !== 'json' && formatRaw !== 'csv') return bad('invalid_format', 'format 须为 json 或 csv');
+      format = formatRaw;
+    }
+    const maxLimit = format ? LOG_EXPORT_MAX_ROWS : 200;
+    const defaultLimit = format ? 500 : 100;
+    if (limitRaw !== null && (!/^\d{1,4}$/.test(limitRaw) || Number(limitRaw) < 1 || Number(limitRaw) > maxLimit)) {
+      return bad('invalid_limit', `每页条数须为 1–${maxLimit}`);
+    }
+    let q: string | null = null;
+    if (qRaw !== null && qRaw.trim() !== '') {
+      const trimmed = qRaw.trim();
+      if (trimmed.length > 120 || CONTROL_CHAR_RE.test(trimmed)) return bad('invalid_query', '搜索关键词须不超过 120 字且不含控制字符');
+      q = trimmed;
+    }
+    let source: LogSource | null = null;
+    if (sourceRaw !== null && sourceRaw !== '' && sourceRaw !== 'all') {
+      if (!isLogSource(sourceRaw)) return bad('invalid_source', `source 须为 ${LOG_SOURCES.join('、')}`);
+      source = sourceRaw;
+    }
+    for (const value of [fromRaw, toRaw]) {
+      if (value !== null && !/^\d{1,15}$/.test(value)) return bad('invalid_time', '起止时间须为毫秒时间戳');
+    }
+    const from = fromRaw === null ? null : Number(fromRaw);
+    const to = toRaw === null ? null : Number(toRaw);
+    if (from !== null && to !== null && from > to) return bad('invalid_time', '起始时间不能晚于结束时间');
+    let traceId: string | null = null;
+    if (traceRaw !== null && traceRaw.trim() !== '') {
+      const trimmed = traceRaw.trim();
+      if (!TRACE_ID_RE.test(trimmed)) return bad('invalid_trace_id', 'traceId 格式无效（须为 1–96 位字母数字或 _ . : -）');
+      traceId = trimmed;
+    }
+
+    const before = beforeRaw === null ? null : Number(beforeRaw);
+    const limit = limitRaw === null ? defaultLimit : Number(limitRaw);
+
+    let reply: unknown;
+    if (views.logsQuery) {
+      reply = await views.logsQuery({ filter, before, limit, q, source, from, to, traceId, format, access }, signal);
+    } else {
+      reply = await views.logs!(filter, before, Math.min(200, limit));
+    }
+
+    if (!isSession) {
+      return ok(projectTokenLogsReply(reply));
+    }
+    if (format === 'csv') {
+      const items = extractLogItems(reply);
+      const { csv } = formatLogsCsv(items, { maxRows: limit });
+      return {
+        kind: 'text',
+        status: 200,
+        contentType: 'text/csv; charset=utf-8',
+        headers: { 'content-disposition': 'attachment; filename="service-logs.csv"' },
+        body: csv,
+      };
+    }
+    if (format === 'json') {
+      const items = extractLogItems(reply);
+      const next = reply && typeof reply === 'object' && !Array.isArray(reply) ? (reply as { next?: unknown }).next ?? null : null;
+      return ok({
+        exportedAt: Date.now(),
+        count: items.length,
+        truncated: next !== null,
+        filter,
+        query: { q, source, from, to, traceId },
+        items,
+        next,
+      });
+    }
+    return ok(reply);
   };
+
+  const metricsHistory = ({ url, access }: ModuleRequest): ModuleJsonReply => {
+    // Deliberately absent from READ_TOKEN_ROUTES; refused here as well as defense-in-depth.
+    if (access !== 'session') return { status: 403, body: { code: 'read_only', message: '时序指标趋势只对登录的页面会话开放' } };
+    if (!views?.metricsHistory) return missing('本服务没有时序指标趋势');
+    for (const key of url.searchParams.keys()) {
+      if (key !== 'range') return bad('invalid_query', `不支持的查询参数：${key}`);
+    }
+    const rangeRaw = url.searchParams.get('range') ?? '24h';
+    if (!METRICS_RANGES.has(rangeRaw)) return bad('invalid_range', '时间范围须为 1h、6h、24h 或 7d');
+    return ok(views.metricsHistory(rangeRaw as '1h' | '6h' | '24h' | '7d'));
+  };
+
+  const controlLogs = ({ url, access }: ModuleRequest): ModuleJsonReply => {
+    if (access !== 'session') return { status: 403, body: { code: 'read_only', message: '控制面日志只对登录的页面会话开放' } };
+    for (const key of url.searchParams.keys()) {
+      if (key !== 'limit' && key !== 'since') return bad('invalid_query', `不支持的查询参数：${key}`);
+    }
+    return ok({ source: 'control', items: [] });
+  };
+
   const dependencyHistory = ({ url, access }: ModuleRequest): ModuleJsonReply => {
     // Not on the read-only token's list (src/read-token.ts) either; refused here as well should it ever be added there.
     if (access !== 'session') return { status: 403, body: { code: 'read_only', message: '依赖故障时间线只对登录的页面会话开放' } };
     if (!views?.dependencyHistory) return missing('本服务没有依赖故障时间线');
     const get = (name: string) => url.searchParams.get(name);
     const key = get('key'), range = get('range'), from = get('from'), to = get('to'), before = get('before'), limit = get('limit');
-    const bad = (code: string, message: string): ModuleJsonReply => ({ status: 400, body: { code, message } });
     if (key !== null && !/^[0-9A-Za-z:_.*-]{1,80}$/.test(key)) return bad('invalid_key', '依赖键无效');
     if (range !== null && !['1h', '6h', '24h', '7d'].includes(range)) return bad('invalid_range', '时间范围须为 1h、6h、24h 或 7d');
     for (const value of [from, to]) if (value !== null && !/^\d{1,15}$/.test(value)) return bad('invalid_time', '起止时间须为毫秒时间戳');
@@ -78,8 +258,10 @@ export function operationsHttp(views: OperationsViews | undefined): ModuleHttp {
     key: 'operations',
     enabled: () => true,
     routes: [
-      { method: 'GET', path: '/api/logs', handle: logs('all') },
-      { method: 'GET', path: '/api/logs/problems', handle: logs('problems') },
+      { method: 'GET', path: '/api/logs', timeoutMs: 8_000, handle: logs('all') },
+      { method: 'GET', path: '/api/logs/problems', timeoutMs: 8_000, handle: logs('problems') },
+      { method: 'GET', path: '/api/logs/control', handle: controlLogs },
+      { method: 'GET', path: '/api/metrics/history', handle: metricsHistory },
       { method: 'GET', path: '/api/crowdsec', async handle({ access }) {
         if (!views?.crowdsec) return missing('本服务没有拦截统计');
         const view = await views.crowdsec();

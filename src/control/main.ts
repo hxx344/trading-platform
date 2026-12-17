@@ -12,6 +12,7 @@ import { parseListenConfig, urlHost } from '../service/listen-config.ts';
 import { createUpdates, readInstalledVersion, updateReadyFile, type UpdateFetch, type UpdateView } from '../service/update.ts';
 import { loadWebApp } from '../web-assets.ts';
 import { PROBE_HEADER, probeResponse } from './probe.ts';
+import { createProcessLogRing, teeProcessLogStream, type ProcessLogRing } from '../core/log-ring.ts';
 import { installCrashGuard } from '../crash-guard.ts';
 
 const CODE_ROOT = fileURLToPath(new URL('../..', import.meta.url));
@@ -69,9 +70,14 @@ function failure(response: ServerResponse, error: unknown): void {
 }
 
 export function createControl(options: {
-  current: string; socketPath: string; host?: string | null; upstreamLimit?: number; importDir?: string; updateFetch?: UpdateFetch; log?: (line: string) => void; previousAssetsTtlMs?: number;
+  current: string; socketPath: string; host?: string | null; upstreamLimit?: number; importDir?: string; updateFetch?: UpdateFetch; log?: (line: string) => void; previousAssetsTtlMs?: number; logRing?: ProcessLogRing;
 }) {
-  const log = options.log ?? (line => process.stderr.write(`${line}\n`));
+  const logRing = options.logRing ?? createProcessLogRing({ source: 'control', capacity: 300 });
+  const rawLog = options.log ?? (line => process.stderr.write(`${line}\n`));
+  const log = options.logRing && !options.log ? rawLog : (line: string) => {
+    logRing.append(line);
+    rawLog(line);
+  };
   const previousAssetsTtlMs = Math.max(0, options.previousAssetsTtlMs ?? PREVIOUS_ASSETS_TTL_MS);
   const controlBuild = readComponentBuild(CODE_ROOT, 'control');
   let active = loadRelease(realpathSync(options.current), controlBuild);
@@ -175,6 +181,16 @@ export function createControl(options: {
         if (forwardedWrite && upstream.statusCode === 503 && upstream.headers[EXECUTION_HEADER] !== undefined && !matched) {
           upstream.resume(); response.destroy(); return;
         }
+        if (request.method === 'GET' && pathname === '/api/logs/control' && upstream.statusCode === 200 && matched) {
+          upstream.resume();
+          const parsedUrl = URL.parse(path, 'http://localhost');
+          const rawLimit = Number(parsedUrl?.searchParams.get('limit') ?? 200);
+          const rawSince = Number(parsedUrl?.searchParams.get('since') ?? 0);
+          const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(300, Math.trunc(rawLimit))) : 200;
+          const since = Number.isFinite(rawSince) && rawSince > 0 ? Math.trunc(rawSince) : 0;
+          sendJson(response, 200, { source: 'control', items: logRing.list({ since, limit }) });
+          return;
+        }
         relay(upstream, response, probe && matched ? probeResponse(challenge, controlBuild, release.root, release.version) : undefined);
         return;
       }
@@ -220,7 +236,12 @@ export function createControl(options: {
   }
   const poll = setInterval(() => { void updates.tick().catch(error => log(`检查新版本出错：${error instanceof Error ? error.message : String(error)}`)); }, 15_000);
   poll.unref();
-  return { server, reload, close() { clearInterval(poll); if (previousAssetsTimer) { clearTimeout(previousAssetsTimer); previousAssetsTimer = undefined; } previousAssets = undefined; updates.abort(); server.closeAllConnections(); } };
+  return {
+    server,
+    reload,
+    logs: (opts?: { since?: number; limit?: number }) => logRing.list(opts),
+    close() { clearInterval(poll); if (previousAssetsTimer) { clearTimeout(previousAssetsTimer); previousAssetsTimer = undefined; } previousAssets = undefined; updates.abort(); server.closeAllConnections(); },
+  };
 }
 
 function main(): void {
@@ -229,11 +250,14 @@ function main(): void {
     throw new Error('需要绝对路径 --current、--socket、--listen-file，可选 --import-dir');
   }
   const { port, host } = parseListenConfig(JSON.parse(readFileSync(values['listen-file'], 'utf8')));
-  const control = createControl({ current: values.current, socketPath: values.socket, host, importDir: values['import-dir'] });
+  const logRing = createProcessLogRing({ source: 'control', capacity: 300 });
+  const undoOut = teeProcessLogStream(process.stdout, logRing);
+  const undoErr = teeProcessLogStream(process.stderr, logRing);
+  const control = createControl({ current: values.current, socketPath: values.socket, host, importDir: values['import-dir'], logRing });
   const stopListen = listenPublic(control.server, { port, ...(host ? { listen: { address: host, urlHost: urlHost(host) } } : {}),
     onListening: port => process.stdout.write(`控制面已监听 127.0.0.1:${port}\n`),
     onError: error => { process.stderr.write(`控制面监听失败：${error.message}\n`); process.exitCode = 1; stop(); } });
-  function stop(): void { stopListen(); control.close(); }
+  function stop(): void { undoOut(); undoErr(); stopListen(); control.close(); }
   process.on('SIGHUP', control.reload);
   process.once('SIGTERM', stop);
   process.once('SIGINT', stop);

@@ -26,7 +26,15 @@ export interface ModuleJsonReply {
   body: unknown;
 }
 
-export type ModuleReply = ModuleJsonReply |
+export interface ModuleTextReply {
+  kind: 'text';
+  status: number;
+  contentType: string;
+  body: string;
+  headers?: Record<string, string>;
+}
+
+export type ModuleReply = ModuleJsonReply | ModuleTextReply |
   { kind: 'disconnect' } |
   { kind: 'sse'; start(stream: ModuleSse): void | Promise<void> };
 

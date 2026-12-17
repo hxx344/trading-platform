@@ -87,3 +87,31 @@ CI 从 `deploy/install.sh` 读取固定 Node，由 `scripts/ci-signal-plan.mjs` 
   - `monitor/store.ts`、`service-log.ts`、`dependency-history.ts`、`settlement-store.ts` 补齐预编译语句复用与 `PRAGMA journal_size_limit=4194304`；`settlement-store.ts` 补设 `PRAGMA temp_store=FILE` 并将 `cache_size` 收口至 `-2048`（2 MB），消除每次读写重建 `StatementSync` 产生的原生 C 堆抖动与 WAL 膨胀。
   - `settlement-collector.ts` 默认整月展开 LRU `cacheLimit` 由 500 降至 128 并于停机清空内部状态表；`oil`/`goldoil`/`anthropic`/`hynix` 在 K 线更新及停机时立即清空旧窗口缓存 `windows`；`exchanges.ts` 与 `remote-monitor.ts` 按过期边界清理 `cache`/`histories`/`historyFailures`/`retries`/`assets`；`ipc.ts` 单块 NDJSON 帧跳过 `Buffer.concat`、跨块小半帧独立拷贝避免钉住整块 64 KB 读缓冲、订阅流改用显式释放的 `raceAbort`。
 - **回滚**：零配置与数据库结构变更，直接执行 `sudo bash install.sh --version v0.306.0` 回滚。回归测试见 [oil-funding-guard-and-mem.test.ts](../test/oil-funding-guard-and-mem.test.ts)。
+
+## 7 时序指标持久化趋势与跨四服务日志检索/链路追踪（R2，回滚基线 `v0.307.1`）
+
+本次改动定级 **R2**（纯观测采样、独立只读库、日志检索与展示，不改交易执行、鉴权边界、主库结构或 `deploy/` 单元配置）。回滚基线 **`v0.307.1`**：新增独立库 `metrics-history.sqlite` 且 `logs.sqlite` 仅追加两个可空列（`source`、`trace_id`），旧版 `v0.307.1` 打开原库和继续写入均零崩溃，无需任何手工迁移。
+
+### 7.1 持久化时序指标库与趋势预警（`src/service/metrics-history.ts`）
+
+- **独立库与内存/磁盘护栏**：数据目录独立文件 `metrics-history.sqlite`（`CREATE TABLE IF NOT EXISTS metrics_samples`），开启 `WAL`、`PRAGMA journal_size_limit=4194304`、`PRAGMA cache_size=-512`、`PRAGMA temp_store=FILE`、`busy_timeout=200 ms`。保留 7 天（`METRICS_RETENTION_MS`）与最多 12,000 条样本，每小时有界裁剪；坏库或打不开时降级返回 `available: false`（错误信息经 `metricsOpenError` 脱敏，仅保留文件名，绝不暴露目录路径、主机名或凭据），不影响实时状态与交易循环。
+- **每 60 秒采样落盘**：
+  - 宿主机 CPU、内存占用与可用内存、磁盘占用（复用 `src/host-status.ts`）；
+  - `executor`、`market`、`dex` 进程常驻内存 RSS、堆内存与事件循环 p99 延迟（分别取自本机 `host-status` 与 `health-watch` 探测快照）；
+  - 交易所 REST 429/403 限流与错误增量计数（`createRestTelemetryTracker` 监听运行日志与显式计数，按场所枚举聚合，不存原文或 URL）；
+  - 永续行情 WS 断线重连增量与在线交易所数（取自 `perpetual.status()`，重启归零时单调保护不出现负增量）；
+  - 数据目录 SQLite 文件总大小与 Top 5 文件大小（异步非递归扫描，将 `-wal`/`-shm` 归并到主 `.sqlite` 文件名下，仅返回纯文件名）。
+- **趋势预警与接口**：按查询窗口计算确定性预警（RSS 持续高水位、SQLite 体积急剧增长、事件循环 p99 持续偏高、429/403 突增、WS 重连频发）；`GET /api/metrics/history?range=1h|6h|24h|7d` 仅对登录页面会话开放（不在 `READ_TOKEN_ROUTES`，路由再次校验 `access === 'session'`，只读令牌一律 403），大窗口自动按最多 240 桶降采样（水位指标取峰值 `max`、计数增量取和 `sum`），防 OOM 且不抹平毛刺。
+- **运行状态页趋势面板（`web/src/MetricsTrendPanel.tsx`、`web/src/metrics-trend.css`）**：嵌入 `#/status` 页，支持 `1h/6h/24h/7d` 切换与 4 张纯响应式 SVG 曲线图（0 外部图表库、0 内联 `style=`、遵守 CSP 与 `tokens.css` 视觉令牌），支持指针悬停与方向键查看各时点读数。
+
+### 7.2 跨四服务日志检索与 Trace 链路串联（`src/core/log-ring.ts`、`src/service/service-log.ts`、`src/service/log-aggregator.ts`、`src/service/obs-wiring.ts`）
+
+- **向后兼容表结构**：`logs.sqlite` 启动时通过 `PRAGMA table_info(lines)` 检测并按需追加可空列 `source`（`executor|market|dex|control|mev-worker`，旧行 `NULL` 读取为 `executor`）与 `trace_id`（自动从日志文本抽取 `requestId`/`jobId`/`orderId`/`cloid`/版本化请求号/UUID 或接收结构化字段），并建 `lines_source`、`lines_trace` 索引；`mev-remote:` / `[mev-worker]` 行自动归类至 `mev-worker`。
+- **四进程隔离与平滑降级**：共享层 `src/core/log-ring.ts`（0 外部依赖）为 `market`（`GET /market/v1/logs`）、`dex`（`GET /dex/v1/logs`）与 `control`（经执行面会话鉴权后应答的 `GET /api/logs/control`）提供有界内存环形缓冲。执行面通过 `marketLogs` / `dexLogs` 仅经既有私有协议读取，绝不导入 `src/varlighter/` 或 `src/mev-worker/` 运行时（由 `test/architecture.test.ts` 与 `deploy/component-digests.mjs` 守卫）；单次拉取严格限时 2 秒（复用 `anySignal` 守 L206），旧版子进程返回 404 时平滑降级为 `unsupported`，按 `(source, instance, seq)` 与有界指纹去重入库。
+- **升级 `GET /api/logs` 与安全导出**：
+  - 对只读令牌 100% 保持既有 `READ_TOKEN_ROUTES` 白名单（仅允许 `before`、`limit`）与 4 字段脱敏投影（`{ id, at, level, text }`），传 `q`/`source`/`from`/`to`/`traceId`/`format`/`filter` 一律 403；
+  - 页面会话新增 `filter=all|problems`、`q`（安全有界 `instr(lower(...))` 关键词检索，上限 120 字，无 LIKE 通配符注入）、`source`、`from`/`to`（毫秒时间窗）、`traceId`（按请求号/任务号/订单号跨进程串联）与 `format=json|csv`（单次导出上限 2,000 行 / 2 MiB 防 OOM）；
+  - CSV 导出强制中和公式注入（前导 `=`、`+`、`-`、`@`、`\t`、`\r` 及前导空格后公式字符一律加 `'` 并按 RFC 4180 转义引用，内嵌换行折叠为空格防伪造新行）。
+- **日志页升级（`web/src/LogsPage.tsx`、`web/src/logs-page.css`）**：随 `LogsPage` 懒加载独立 CSS（`index.css` 0 增量、0 内联 `style=`），提供进程来源筛选、关键词搜索、时间预设与自定义起止窗、点击/输入 `traceId` 一键进入按时间正序与相对耗时标注的「Trace 跨进程链路视图」及 CSV/JSON 导出按钮。
+- **验证**：单元测试见 [metrics-and-logs.test.ts](../test/metrics-and-logs.test.ts) 与 [logs.test.ts](../test/logs.test.ts)；双视口（1280 / 390）浏览器验收见 [observability-logs.test.mjs](../web/browser/observability-logs.test.mjs)。
+

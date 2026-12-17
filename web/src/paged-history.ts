@@ -12,7 +12,8 @@ export type HistoryRow<T> = T | Unreadable;
 export const isUnreadable = (row: object): row is Unreadable => (row as Partial<Unreadable>).unreadable === true;
 
 export function usePagedHistory<T extends Row>(path: string, { limit, intervalMs, at, onExpired }: { limit: number; intervalMs: number; at: (row: HistoryRow<T>) => number; onExpired: () => void }) {
-  const live = useLiveResource<HistoryPage<T>>(`${path}?limit=${limit}`, { intervalMs, onExpired });
+  const sep = path.includes('?') ? '&' : '?';
+  const live = useLiveResource<HistoryPage<T>>(`${path}${sep}limit=${limit}`, { intervalMs, onExpired });
   const [view, setView] = useState<{ path: string; history: HistoryView<HistoryRow<T>> }>(() => ({ path, history: emptyHistory() }));
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -37,7 +38,7 @@ export function usePagedHistory<T extends Row>(path: string, { limit, intervalMs
     older.current = controller;
     setLoading(true); setError(null);
     try {
-      const result = await api<HistoryPage<T>>(`${path}?limit=${limit}&before=${encodeURIComponent(next)}`, { signal: controller.signal });
+      const result = await api<HistoryPage<T>>(`${path}${sep}limit=${limit}&before=${encodeURIComponent(next)}`, { signal: controller.signal });
       if (controller.signal.aborted) return;
       setView(current => current.path === path ? { path, history: mergeOlder(current.history, next, result) } : current);
     } catch (failure) {

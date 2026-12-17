@@ -2,6 +2,7 @@ import { Activity, BellRing, CalendarClock, ChevronRight, Database, RefreshCw, S
 import { HOST_PATH, HOST_REFRESH_MS, HOST_TIMEOUT_MS, formatBytes, hostLevel, hostWorst, pct, readHost, type HostView } from './host-status.ts';
 import './status.css';
 import { DependencyHistory } from './DependencyHistory.tsx';
+import { MetricsTrendPanel } from './MetricsTrendPanel.tsx';
 import { StatePanel, TableEmpty } from './StateViews.tsx';
 import { ago, clock, stamp } from './labels.ts';
 import { useLiveResource } from './use-live-resource.ts';
@@ -139,6 +140,7 @@ export function StatusPage({ onExpired }: { onExpired: () => void }) {
     <div className="status-grid">
       <div className="status-main">
         <DependencyHistory onExpired={onExpired} connections={connections} hostFailed={hostFailed} />
+        <MetricsTrendPanel onExpired={onExpired} />
         <section className="panel status-loops" data-status-health>
           <div className="section-head">
             <h2><Activity size={17} />后台循环</h2>

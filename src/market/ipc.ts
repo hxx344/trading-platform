@@ -3,6 +3,7 @@ import { request, type IncomingMessage } from 'node:http';
 import { setTimeout as pause } from 'node:timers/promises';
 import { FRAME_LIMIT, INPUT_LIMIT, INSTANCE_HEADER, MARKET_PATH, MarketError, OPERATION_NAME, OUTPUT_LIMIT, RPC_TIMEOUT_MS, STREAM_TIMEOUT_MS } from './protocol.ts';
 import { anySignal } from '../any-signal.mjs';
+import { normalizeTraceId, type LogLevel, type ProcessLogEntry } from '../core/log-ring.ts';
 
 export type { MarketOperations } from './protocol.ts';
 export { MarketError } from './protocol.ts';
@@ -80,6 +81,48 @@ async function frames(res: IncomingMessage, data: (value: unknown) => void): Pro
 
 export async function marketHealth(socketPath: string): Promise<unknown> {
   return payload(await open(socketPath, MARKET_PATH + 'status', null, AbortSignal.timeout(2500)));
+}
+
+function parseRemoteLogItems(raw: unknown, source: 'market'): ProcessLogEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const items: ProcessLogEntry[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const seq = typeof rec.seq === 'number' && Number.isSafeInteger(rec.seq) && rec.seq > 0 ? rec.seq : null;
+    const at = typeof rec.at === 'number' && Number.isFinite(rec.at) && rec.at >= 0 ? Math.trunc(rec.at) : null;
+    const text = typeof rec.text === 'string' && rec.text.trim() ? rec.text.slice(0, 2_000) : null;
+    if (seq === null || at === null || text === null) continue;
+    const level: LogLevel = rec.level === 'alert' || rec.level === 'problem' ? rec.level : 'info';
+    const traceId = normalizeTraceId(rec.traceId);
+    items.push({ seq, at, level, source, traceId, text });
+    if (items.length >= 500) break;
+  }
+  return items;
+}
+
+/** Reads recent logs from the market process ring buffer; smoothly downgrades on HTTP 404 from older market builds. */
+export async function marketLogs(
+  socketPath: string,
+  { since = 0, limit = 200, timeoutMs = 2_000, signal }: { since?: number; limit?: number; timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<{ supported: boolean; instance?: string; items: ProcessLogEntry[]; error?: string }> {
+  const safeSince = Number.isSafeInteger(since) && since > 0 ? since : 0;
+  const safeLimit = Math.max(1, Math.min(500, Math.trunc(limit)));
+  const combined = anySignal(signal ? [signal] : [], timeoutMs);
+  try {
+    const res = await open(socketPath, `${MARKET_PATH}logs?since=${safeSince}&limit=${safeLimit}`, null, combined);
+    if (res.statusCode === 404) {
+      res.resume();
+      return { supported: false, items: [] };
+    }
+    const raw = await payload(res);
+    const body = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+    const instance = typeof body.instance === 'string' ? body.instance : undefined;
+    return { supported: true, ...(instance ? { instance } : {}), items: parseRemoteLogItems(body.items, 'market') };
+  } catch (error) {
+    if (error instanceof MarketError && error.status === 404) return { supported: false, items: [] };
+    return { supported: true, items: [], error: error instanceof Error ? error.message.slice(0, 180) : '行情日志读取失败' };
+  }
 }
 
 function raceAbort(signals: readonly (AbortSignal | undefined)[], timeoutMs?: number): { signal: AbortSignal; dispose(): void } {

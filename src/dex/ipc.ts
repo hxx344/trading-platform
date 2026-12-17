@@ -1,6 +1,7 @@
 // 执行服务连 DEX 价差服务的客户端（docs/dexspread.md 第 11.2 节）。只导入协议，不导入 src/varlighter/**（11.3 的打包断言）。
 import { request, type IncomingMessage } from 'node:http';
 import { anySignal } from '../any-signal.mjs';
+import { normalizeTraceId, type LogLevel, type ProcessLogEntry } from '../core/log-ring.ts';
 import { DEX_AGENT_CHECK_TIMEOUT_MS, DEX_BACKTEST_TIMEOUT_MS, DEX_INPUT_LIMIT, DEX_OUTPUT_LIMIT, DEX_PATH, DEX_PROTOCOL, DEX_READ_TIMEOUT_MS, DEX_TRADE_IPC, DexError,
   type DexAccountsState, type DexPageAnswer, type DexPageRequest, type DexStatus, type DexTokenPush } from './protocol.ts';
 import { DEX_KEYS_VERSION, parseDexAccounts } from './keys.ts';
@@ -73,6 +74,45 @@ export async function dexStatus(socketPath: string, timeoutMs = 2500): Promise<D
   const value = parse(body) as DexStatus;
   if (res.statusCode !== 200 || !value || typeof value.instance !== 'string' || typeof value.build !== 'string') throw new DexError('DEX 价差服务状态应答无效');
   return value;
+}
+
+function parseDexLogItems(raw: unknown): ProcessLogEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const items: ProcessLogEntry[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const seq = typeof rec.seq === 'number' && Number.isSafeInteger(rec.seq) && rec.seq > 0 ? rec.seq : null;
+    const at = typeof rec.at === 'number' && Number.isFinite(rec.at) && rec.at >= 0 ? Math.trunc(rec.at) : null;
+    const text = typeof rec.text === 'string' && rec.text.trim() ? rec.text.slice(0, 2_000) : null;
+    if (seq === null || at === null || text === null) continue;
+    const level: LogLevel = rec.level === 'alert' || rec.level === 'problem' ? rec.level : 'info';
+    const traceId = normalizeTraceId(rec.traceId);
+    items.push({ seq, at, level, source: 'dex', traceId, text });
+    if (items.length >= 500) break;
+  }
+  return items;
+}
+
+/** 读取 DEX 价差进程近期日志环形缓冲；旧版 DEX 返回 404 时平滑降级，绝不抛错阻断主服务。 */
+export async function dexLogs(
+  socketPath: string,
+  { since = 0, limit = 200, timeoutMs = 2_000, signal }: { since?: number; limit?: number; timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<{ supported: boolean; instance?: string; items: ProcessLogEntry[]; error?: string }> {
+  const safeSince = Number.isSafeInteger(since) && since > 0 ? since : 0;
+  const safeLimit = Math.max(1, Math.min(500, Math.trunc(limit)));
+  const combined = anySignal(signal ? [signal] : [], timeoutMs);
+  try {
+    const { res, body } = await exchange(socketPath, `${DEX_PATH}logs?since=${safeSince}&limit=${safeLimit}`, null, combined, { sent: false });
+    if (res.statusCode === 404) return { supported: false, items: [] };
+    if (res.statusCode !== 200) return { supported: true, items: [], error: `DEX 日志接口返回 HTTP ${res.statusCode}` };
+    const raw = parse(body);
+    const rec = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+    const instance = typeof rec.instance === 'string' ? rec.instance : undefined;
+    return { supported: true, ...(instance ? { instance } : {}), items: parseDexLogItems(rec.items) };
+  } catch (error) {
+    return { supported: true, items: [], error: error instanceof Error ? error.message.slice(0, 180) : 'DEX 日志读取失败' };
+  }
 }
 
 function parseAccountsState(value: unknown): DexAccountsState {

@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { readComponentBuild } from '../component-build.ts';
 import { crashReportKey, installCrashGuard, readCrashRecord } from '../crash-guard.ts';
+import { createProcessLogRing, teeProcessLogStream, type ProcessLogRing } from '../core/log-ring.ts';
 import type { VarLighterOptions } from './host.ts';
 import { configuredVenues, guardedAccounts, takeDexKeys } from './keys.ts';
 import { createVarLighterModule } from './modules.ts';
@@ -19,12 +20,16 @@ export const DEX_PROCESS_NAME = 'DEX 价差服务';
 export const DEX_CRASH_REPORT_MS = 24 * 3600_000;
 
 /** 起 DEX 服务：打开库、监听套接字、跑采集循环；返回停止函数（等循环关库后才结束）。测试与本地预览在同一进程里调用。 */
-export function startDex({ socket, stateDir, build, options = {}, log = line => process.stderr.write(`${line}\n`), now = Date.now }:
-  { socket: string; stateDir: string; build: string; options?: VarLighterOptions; log?: (line: string) => void; now?: () => number }) {
-  const varlighter = createVarLighterModule('dex', stateDir, options, log, now);
+export function startDex({ socket, stateDir, build, options = {}, log, now = Date.now, logRing: givenRing }:
+  { socket: string; stateDir: string; build: string; options?: VarLighterOptions; log?: (line: string) => void; now?: () => number; logRing?: ProcessLogRing }) {
+  const logRing = givenRing ?? createProcessLogRing({ source: 'dex', capacity: 500, now });
+  const sink = log ?? (line => process.stderr.write(`${line}\n`));
+  // When main() provides a shared logRing already teeing stdout/stderr, avoid double-recording default stderr writes.
+  const captureLog = givenRing && !log ? sink : (line: string) => { logRing.append(line); sink(line); };
+  const varlighter = createVarLighterModule('dex', stateDir, options, captureLog, now);
   const last = readCrashRecord(stateDir);
   const crash: DexCrashView | null = last && now() - last.at <= DEX_CRASH_REPORT_MS ? { at: last.at, key: crashReportKey(last), text: `${last.kind === 'unhandledRejection' ? '未处理的 Promise 拒绝' : '未捕获的异常'}：${last.message}` } : null;
-  const service = createDexServer({ ...varlighter.handlers, crash: () => crash }, build);
+  const service = createDexServer({ ...varlighter.handlers, crash: () => crash, logs: opts => logRing.list(opts) }, build);
   let stopped = false;
   let stopPromise: Promise<void> | null = null;
   const stopping = new AbortController();
@@ -62,15 +67,20 @@ function main(): void {
   if (!stateDir || !isAbsolute(stateDir)) throw new Error('需要绝对路径 --state-dir');
   const build = readComponentBuild(fileURLToPath(new URL('../..', import.meta.url)), 'dex');
   const accounts = guardedAccounts(taken, keysFile ?? null);
+  const logRing = createProcessLogRing({ source: 'dex', capacity: 500 });
+  const undoOut = teeProcessLogStream(process.stdout, logRing);
+  const undoErr = teeProcessLogStream(process.stderr, logRing);
   // 启动时说一句账户取用的结果（只有场所个数，没有编号与地址）：真实 systemd 验收靠它确认正常录入的文件被接受。
   const first = accounts();
   if (taken.present || first.problem) process.stdout.write(first.problem ? `场所账户未使用：${first.problem}\n` : `场所账户：已取到 ${configuredVenues(first.accounts).length} 个场所\n`);
-  const dex = startDex({ socket: values.socket, stateDir, build, options: { accounts } });
+  const dex = startDex({ socket: values.socket, stateDir, build, options: { accounts }, logRing });
   let exiting = false;
   const shutdown = (code: number) => {
     if (code) process.exitCode = code;
     if (exiting) return;
     exiting = true;
+    undoOut();
+    undoErr();
     // Node 24 undici CONNECTING 态 WebSocket 关闭后可能残留长达 10 秒的连接超时句柄；
     // 等 IPC 套接字、采集循环与所有状态库/工作线程彻底关闭后再退出，避免升级重启卡顿。
     void dex.stop()

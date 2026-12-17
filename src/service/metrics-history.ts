@@ -1,0 +1,1031 @@
+// Persistent 60s time-series operational metrics and trend warnings (docs/observability.md).
+// Stored in an independent database `metrics-history.sqlite` (`CREATE TABLE IF NOT EXISTS`, WAL, bounded size/retention)
+// so rolling back to v0.307.1 is completely lossless. Never returns absolute paths, hostnames, PIDs, or credentials.
+import { readdir, stat } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import type { HostStatus } from '../host-status.ts';
+import type { PerpetualStatusView } from '../monitor/perpetual.ts';
+import { redactDiagnostic } from '../redact-diagnostic.ts';
+
+export const METRICS_HISTORY_FILE = 'metrics-history.sqlite';
+export const METRICS_SAMPLE_MS = 60_000;
+export const METRICS_RETENTION_MS = 7 * 24 * 3_600_000;
+export const METRICS_MAX_ROWS = 12_000;
+export const METRICS_MAX_POINTS = 240;
+const PRUNE_EVERY_MS = 3_600_000;
+const BUSY_TIMEOUT_MS = 200;
+const MAX_SQLITE_SCAN_ENTRIES = 512;
+const MAX_TOP_SQLITE_FILES = 5;
+const MAX_REST_VENUES = 16;
+
+export const METRICS_RANGES = Object.freeze({
+  '1h': 3_600_000,
+  '6h': 6 * 3_600_000,
+  '24h': 24 * 3_600_000,
+  '7d': METRICS_RETENTION_MS,
+} as const);
+export type MetricsRange = keyof typeof METRICS_RANGES;
+
+export function isMetricsRange(value: unknown): value is MetricsRange {
+  return typeof value === 'string' && Object.hasOwn(METRICS_RANGES, value);
+}
+
+export interface ProcessMetricsSlice {
+  rss: number;
+  heapUsed: number;
+  loopDelayMs: number | null;
+}
+
+export interface VenueRestCounts {
+  r429: number;
+  r403: number;
+  errors: number;
+}
+
+export interface MetricsSampleInput {
+  ts?: number;
+  cpuPct: number | null;
+  memUsedPct: number | null;
+  memAvailBytes: number | null;
+  diskUsedPct: number | null;
+  execRssBytes: number | null;
+  execHeapBytes: number | null;
+  execLoopP99Ms: number | null;
+  marketRssBytes: number | null;
+  marketHeapBytes: number | null;
+  marketLoopP99Ms: number | null;
+  dexRssBytes: number | null;
+  dexHeapBytes: number | null;
+  dexLoopP99Ms: number | null;
+  rest429Delta: number;
+  rest403Delta: number;
+  restErrorDelta: number;
+  restByVenue?: Readonly<Record<string, VenueRestCounts>>;
+  wsReconnectDelta: number;
+  wsReconnectTotal: number;
+  wsLiveVenues: number | null;
+  wsTotalVenues: number | null;
+  sqliteTotalBytes: number;
+  sqliteTop: readonly { name: string; bytes: number }[];
+}
+
+export interface MetricsPoint {
+  ts: number;
+  cpuPct: number | null;
+  memUsedPct: number | null;
+  diskUsedPct: number | null;
+  execRssBytes: number | null;
+  execHeapBytes: number | null;
+  execLoopP99Ms: number | null;
+  marketRssBytes: number | null;
+  marketHeapBytes: number | null;
+  marketLoopP99Ms: number | null;
+  dexRssBytes: number | null;
+  dexHeapBytes: number | null;
+  dexLoopP99Ms: number | null;
+  rest429: number;
+  rest403: number;
+  restErrors: number;
+  wsReconnects: number;
+  wsLiveVenues: number | null;
+  wsTotalVenues: number | null;
+  sqliteTotalBytes: number;
+}
+
+export interface MetricsTrendAlert {
+  id: string;
+  metric: 'rss' | 'sqlite' | 'loop_delay' | 'rate_limit' | 'ws_reconnect';
+  severity: 'warn' | 'critical';
+  title: string;
+  detail: string;
+  value: number;
+  threshold: number;
+}
+
+export interface MetricsHistoryView {
+  available: boolean;
+  error: string | null;
+  range: MetricsRange;
+  now: number;
+  from: number;
+  to: number;
+  sampleIntervalMs: number;
+  retentionMs: number;
+  bucketMs: number;
+  points: MetricsPoint[];
+  latest: {
+    ts: number;
+    sqliteTotalBytes: number;
+    sqliteTop: { name: string; bytes: number }[];
+    restByVenue: { venue: string; r429: number; r403: number; errors: number }[];
+  } | null;
+  summary: {
+    sampleCount: number;
+    maxExecRssBytes: number | null;
+    maxMarketRssBytes: number | null;
+    maxDexRssBytes: number | null;
+    maxExecLoopP99Ms: number | null;
+    maxMarketLoopP99Ms: number | null;
+    maxDexLoopP99Ms: number | null;
+    totalRest429: number;
+    totalRest403: number;
+    totalRestErrors: number;
+    totalWsReconnects: number;
+    sqliteGrowthBytes: number | null;
+  };
+  alerts: MetricsTrendAlert[];
+  writes: { failing: boolean; since: number | null; lastError: string | null };
+}
+
+interface StoredRow {
+  ts: number;
+  cpuPct: number | null;
+  memUsedPct: number | null;
+  memAvailBytes: number | null;
+  diskUsedPct: number | null;
+  execRssBytes: number | null;
+  execHeapBytes: number | null;
+  execLoopP99Ms: number | null;
+  marketRssBytes: number | null;
+  marketHeapBytes: number | null;
+  marketLoopP99Ms: number | null;
+  dexRssBytes: number | null;
+  dexHeapBytes: number | null;
+  dexLoopP99Ms: number | null;
+  rest429Delta: number;
+  rest403Delta: number;
+  restErrorDelta: number;
+  restByVenueJson: string | null;
+  wsReconnectDelta: number;
+  wsReconnectTotal: number;
+  wsLiveVenues: number | null;
+  wsTotalVenues: number | null;
+  sqliteTotalBytes: number;
+  sqliteTopJson: string | null;
+}
+
+const KNOWN_VENUES = [
+  ['binance', /\bbinance\b|币安|fapi\.binance/i],
+  ['okx', /\bokx\b/i],
+  ['bybit', /\bbybit\b/i],
+  ['gate', /\bgate(?:\.io)?\b/i],
+  ['bitget', /\bbitget\b/i],
+  ['hyperliquid', /\bhyperliquid\b|\bhl[-_]?xyz\b/i],
+  ['lighter', /\blighter\b/i],
+  ['variational', /\bvariational\b|\bvar\b/i],
+  ['aster', /\baster\b/i],
+  ['deribit', /\bderibit\b/i],
+  ['feishu', /飞书|feishu/i],
+  ['cow', /\bcow\b/i],
+  ['morpho', /\bmorpho\b/i],
+] as const;
+
+const SAFE_VENUE_RE = /^[a-z0-9_-]{1,24}$/;
+const SAFE_SQLITE_NAME_RE = /^[A-Za-z0-9._-]{1,120}$/;
+
+function cleanVenue(raw: string): string {
+  const lowered = raw.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '');
+  return SAFE_VENUE_RE.test(lowered) ? lowered : 'other';
+}
+
+function cleanSqliteName(raw: string): string | null {
+  const base = basename(raw);
+  if (!SAFE_SQLITE_NAME_RE.test(base)) return null;
+  return base;
+}
+
+function numOrNull(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  return null;
+}
+
+function intOrZero(value: unknown): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return Math.max(0, Math.trunc(value));
+  return 0;
+}
+
+function round1(value: number | null): number | null {
+  return value === null || !Number.isFinite(value) ? null : Math.round(value * 10) / 10;
+}
+
+function maxNullable(a: number | null, b: number | null): number | null {
+  if (a === null) return b;
+  if (b === null) return a;
+  return Math.max(a, b);
+}
+
+/**
+ * Lightweight in-process REST 429/403 & error counter that observes service log lines and explicit records,
+ * returning bounded per-interval deltas without holding raw error strings or URLs.
+ */
+export function createRestTelemetryTracker() {
+  let r429 = 0;
+  let r403 = 0;
+  let errors = 0;
+  const byVenue = new Map<string, VenueRestCounts>();
+
+  function bump(venueRaw: string, kind: '429' | '403' | 'error'): void {
+    const venue = cleanVenue(venueRaw);
+    if (kind === '429') r429 += 1;
+    else if (kind === '403') r403 += 1;
+    else errors += 1;
+    let bucket = byVenue.get(venue);
+    if (!bucket) {
+      if (byVenue.size >= MAX_REST_VENUES) bucket = byVenue.get('other') ?? { r429: 0, r403: 0, errors: 0 };
+      else bucket = { r429: 0, r403: 0, errors: 0 };
+      byVenue.set(byVenue.size >= MAX_REST_VENUES ? 'other' : venue, bucket);
+    }
+    if (kind === '429') bucket.r429 += 1;
+    else if (kind === '403') bucket.r403 += 1;
+    else bucket.errors += 1;
+  }
+
+  function detectVenue(text: string): string {
+    for (const [id, pattern] of KNOWN_VENUES) {
+      if (pattern.test(text)) return id;
+    }
+    return 'other';
+  }
+
+  function observeLogLine(text: string, level: 'alert' | 'problem' | 'info'): void {
+    const has429 = /\bHTTP\s*(?:429|418)\b|\b(?:429|418)\b.*(?:限流|rate.?limit|too many requests)|(?:限流|rate.?limit|too many requests).*\b(?:429|418)\b|接口限流/i.test(text);
+    const has403 = /\bHTTP\s*403\b|WAF\s*403|403\s*(?:Forbidden|冷却|限流)|(?:Binance|币安|资金费|接口).*403\b/i.test(text);
+    if (has429) {
+      bump(detectVenue(text), '429');
+      return;
+    }
+    if (has403) {
+      bump(detectVenue(text), '403');
+      return;
+    }
+    if (level !== 'info' && /\bHTTP\s*5\d\d\b|REST|接口返回|读取失败|请求失败|连接失败|拉取失败|查询失败|超时/i.test(text)) {
+      bump(detectVenue(text), 'error');
+    }
+  }
+
+  function drain(): { r429: number; r403: number; errors: number; byVenue: Record<string, VenueRestCounts> } {
+    const out: Record<string, VenueRestCounts> = {};
+    for (const [venue, counts] of byVenue) {
+      out[venue] = { r429: counts.r429, r403: counts.r403, errors: counts.errors };
+    }
+    const snapshot = { r429, r403, errors, byVenue: out };
+    r429 = 0;
+    r403 = 0;
+    errors = 0;
+    byVenue.clear();
+    return snapshot;
+  }
+
+  return { record: bump, observeLogLine, drain };
+}
+export type RestTelemetryTracker = ReturnType<typeof createRestTelemetryTracker>;
+
+/** Scans dataDir non-recursively for SQLite database files (folding -wal/-shm into each base .sqlite). */
+export async function scanSqliteFootprint(dataDir: string): Promise<{ totalBytes: number; top: { name: string; bytes: number }[] }> {
+  try {
+    const entries = await readdir(dataDir, { withFileTypes: true });
+    const totals = new Map<string, number>();
+    let totalBytes = 0;
+    let scanned = 0;
+    for (const entry of entries) {
+      if (scanned >= MAX_SQLITE_SCAN_ENTRIES) break;
+      if (!entry.isFile()) continue;
+      const name = entry.name;
+      const match = /^(.+\.sqlite)(?:-(?:wal|shm))?$/i.exec(name);
+      if (!match?.[1]) continue;
+      scanned += 1;
+      const baseName = cleanSqliteName(match[1]);
+      if (!baseName) continue;
+      try {
+        const info = await stat(join(dataDir, name));
+        if (!info.isFile()) continue;
+        const size = Math.max(0, info.size);
+        totalBytes += size;
+        totals.set(baseName, (totals.get(baseName) ?? 0) + size);
+      } catch {
+        /* transient -wal/-shm file disappeared mid-scan */
+      }
+    }
+    const top = [...totals.entries()]
+      .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
+      .slice(0, MAX_TOP_SQLITE_FILES)
+      .map(([name, bytes]) => ({ name, bytes }));
+    return { totalBytes, top };
+  } catch {
+    return { totalBytes: 0, top: [] };
+  }
+}
+
+const MiB = 1024 * 1024;
+const RSS_WARN: Record<'executor' | 'market' | 'dex', number> = {
+  executor: 320 * MiB,
+  market: 320 * MiB,
+  dex: 440 * MiB,
+};
+const RSS_CRIT: Record<'executor' | 'market' | 'dex', number> = {
+  executor: 450 * MiB,
+  market: 450 * MiB,
+  dex: 560 * MiB,
+};
+const LOOP_WARN_MS = 50;
+const LOOP_CRIT_MS = 120;
+const SQLITE_GROWTH_WARN_BYTES = 128 * MiB;
+const SQLITE_GROWTH_CRIT_BYTES = 512 * MiB;
+const SQLITE_TOTAL_CRIT_BYTES = 2 * 1024 * MiB;
+const RATE_LIMIT_RECENT_WARN = 5;
+const RATE_LIMIT_RECENT_CRIT = 20;
+const WS_RECONNECT_RECENT_WARN = 5;
+const WS_RECONNECT_RECENT_CRIT = 15;
+
+function tailMedian(values: readonly number[]): number | null {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+/** Computes deterministic, actionable trend alerts from chronological metric points. */
+export function computeMetricsAlerts(points: readonly MetricsPoint[]): MetricsTrendAlert[] {
+  if (!points.length) return [];
+  const alerts: MetricsTrendAlert[] = [];
+  const tailCount = Math.min(5, points.length);
+  const tail = points.slice(points.length - tailCount);
+
+  const checkRss = (key: 'executor' | 'market' | 'dex', label: string, pick: (p: MetricsPoint) => number | null) => {
+    const vals = tail.map(pick).filter((v): v is number => v !== null);
+    if (!vals.length) return;
+    const med = tailMedian(vals)!;
+    const sustainedWarn = vals.length >= 3 ? vals.filter(v => v >= RSS_WARN[key]).length >= 3 : med >= RSS_WARN[key];
+    const sustainedCrit = vals.length >= 3 ? vals.filter(v => v >= RSS_CRIT[key]).length >= 3 : med >= RSS_CRIT[key];
+    if (sustainedCrit) {
+      alerts.push({
+        id: `rss-${key}`,
+        metric: 'rss',
+        severity: 'critical',
+        title: `${label} 内存 RSS 持续高水位`,
+        detail: `近期中位 ${(med / MiB).toFixed(1)} MiB，已超过 ${(RSS_CRIT[key] / MiB).toFixed(0)} MiB 危险阈值`,
+        value: Math.round(med),
+        threshold: RSS_CRIT[key],
+      });
+    } else if (sustainedWarn) {
+      alerts.push({
+        id: `rss-${key}`,
+        metric: 'rss',
+        severity: 'warn',
+        title: `${label} 内存 RSS 偏高`,
+        detail: `近期中位 ${(med / MiB).toFixed(1)} MiB，持续高于 ${(RSS_WARN[key] / MiB).toFixed(0)} MiB 警戒线`,
+        value: Math.round(med),
+        threshold: RSS_WARN[key],
+      });
+    }
+  };
+  checkRss('executor', '执行器', p => p.execRssBytes);
+  checkRss('market', '行情服务', p => p.marketRssBytes);
+  checkRss('dex', 'DEX 价差', p => p.dexRssBytes);
+
+  const checkLoop = (key: 'executor' | 'market' | 'dex', label: string, pick: (p: MetricsPoint) => number | null) => {
+    const vals = tail.map(pick).filter((v): v is number => v !== null);
+    if (!vals.length) return;
+    const med = tailMedian(vals)!;
+    const highCount = vals.filter(v => v >= LOOP_WARN_MS).length;
+    const critCount = vals.filter(v => v >= LOOP_CRIT_MS).length;
+    const isCrit = vals.length >= 3 ? critCount >= 2 || med >= LOOP_CRIT_MS : med >= LOOP_CRIT_MS;
+    const isWarn = vals.length >= 3 ? highCount >= 3 || med >= LOOP_WARN_MS : med >= LOOP_WARN_MS;
+    if (isCrit) {
+      alerts.push({
+        id: `loop-${key}`,
+        metric: 'loop_delay',
+        severity: 'critical',
+        title: `${label} 事件循环 p99 持续卡顿`,
+        detail: `近期中位 ${med.toFixed(1)} ms，高于 ${LOOP_CRIT_MS} ms 严重阈值`,
+        value: Math.round(med * 10) / 10,
+        threshold: LOOP_CRIT_MS,
+      });
+    } else if (isWarn) {
+      alerts.push({
+        id: `loop-${key}`,
+        metric: 'loop_delay',
+        severity: 'warn',
+        title: `${label} 事件循环 p99 偏高`,
+        detail: `近期中位 ${med.toFixed(1)} ms，高于 ${LOOP_WARN_MS} ms 警戒线`,
+        value: Math.round(med * 10) / 10,
+        threshold: LOOP_WARN_MS,
+      });
+    }
+  };
+  checkLoop('executor', '执行器', p => p.execLoopP99Ms);
+  checkLoop('market', '行情服务', p => p.marketLoopP99Ms);
+  checkLoop('dex', 'DEX 价差', p => p.dexLoopP99Ms);
+
+  const firstSqlite = points[0]!.sqliteTotalBytes;
+  const lastSqlite = points[points.length - 1]!.sqliteTotalBytes;
+  const sqliteGrowth = points.length >= 2 ? lastSqlite - firstSqlite : 0;
+  const sqliteGrowthPct = firstSqlite > 0 ? sqliteGrowth / firstSqlite : 0;
+  if (lastSqlite >= SQLITE_TOTAL_CRIT_BYTES || sqliteGrowth >= SQLITE_GROWTH_CRIT_BYTES) {
+    alerts.push({
+      id: 'sqlite-growth',
+      metric: 'sqlite',
+      severity: 'critical',
+      title: 'SQLite 数据体积异常增长',
+      detail: `当前总计 ${(lastSqlite / MiB).toFixed(1)} MiB，区间净增 ${(sqliteGrowth / MiB).toFixed(1)} MiB`,
+      value: sqliteGrowth >= SQLITE_GROWTH_CRIT_BYTES ? sqliteGrowth : lastSqlite,
+      threshold: sqliteGrowth >= SQLITE_GROWTH_CRIT_BYTES ? SQLITE_GROWTH_CRIT_BYTES : SQLITE_TOTAL_CRIT_BYTES,
+    });
+  } else if (sqliteGrowth >= SQLITE_GROWTH_WARN_BYTES || (sqliteGrowth >= 32 * MiB && sqliteGrowthPct >= 0.3)) {
+    alerts.push({
+      id: 'sqlite-growth',
+      metric: 'sqlite',
+      severity: 'warn',
+      title: 'SQLite 体积增长较快',
+      detail: `当前总计 ${(lastSqlite / MiB).toFixed(1)} MiB，区间净增 ${(sqliteGrowth / MiB).toFixed(1)} MiB`,
+      value: sqliteGrowth,
+      threshold: SQLITE_GROWTH_WARN_BYTES,
+    });
+  }
+
+  const recent429 = tail.reduce((s, p) => s + p.rest429, 0);
+  const recent403 = tail.reduce((s, p) => s + p.rest403, 0);
+  const recentRl = recent429 + recent403;
+  if (recentRl >= RATE_LIMIT_RECENT_CRIT || recent403 >= 3) {
+    alerts.push({
+      id: 'rate-limit-spike',
+      metric: 'rate_limit',
+      severity: 'critical',
+      title: '交易所 REST 429/403 限流突增',
+      detail: `近期出现 ${recent429} 次 429 与 ${recent403} 次 403，存在被冷却或 WAF 拦截风险`,
+      value: recentRl,
+      threshold: RATE_LIMIT_RECENT_CRIT,
+    });
+  } else if (recentRl >= RATE_LIMIT_RECENT_WARN || recent403 >= 1) {
+    alerts.push({
+      id: 'rate-limit-spike',
+      metric: 'rate_limit',
+      severity: 'warn',
+      title: '交易所 REST 429/403 限流抬头',
+      detail: `近期出现 ${recent429} 次 429 与 ${recent403} 次 403，请留意请求频次`,
+      value: recentRl,
+      threshold: RATE_LIMIT_RECENT_WARN,
+    });
+  }
+
+  const wsTail = points.slice(Math.max(0, points.length - 10));
+  const recentWs = wsTail.reduce((s, p) => s + p.wsReconnects, 0);
+  if (recentWs >= WS_RECONNECT_RECENT_CRIT) {
+    alerts.push({
+      id: 'ws-reconnect-burst',
+      metric: 'ws_reconnect',
+      severity: 'critical',
+      title: '永续行情 WS 频繁断线重连',
+      detail: `近期累计重连 ${recentWs} 次，行情推送稳定性下降`,
+      value: recentWs,
+      threshold: WS_RECONNECT_RECENT_CRIT,
+    });
+  } else if (recentWs >= WS_RECONNECT_RECENT_WARN) {
+    alerts.push({
+      id: 'ws-reconnect-burst',
+      metric: 'ws_reconnect',
+      severity: 'warn',
+      title: '永续行情 WS 重连次数偏多',
+      detail: `近期累计重连 ${recentWs} 次，请关注上游网络状态`,
+      value: recentWs,
+      threshold: WS_RECONNECT_RECENT_WARN,
+    });
+  }
+
+  return alerts;
+}
+
+function toStoredRow(raw: Record<string, unknown>): StoredRow {
+  return {
+    ts: intOrZero(raw.ts),
+    cpuPct: numOrNull(raw.cpu_pct),
+    memUsedPct: numOrNull(raw.mem_used_pct),
+    memAvailBytes: numOrNull(raw.mem_avail_bytes),
+    diskUsedPct: numOrNull(raw.disk_used_pct),
+    execRssBytes: numOrNull(raw.exec_rss_bytes),
+    execHeapBytes: numOrNull(raw.exec_heap_bytes),
+    execLoopP99Ms: numOrNull(raw.exec_loop_p99_ms),
+    marketRssBytes: numOrNull(raw.market_rss_bytes),
+    marketHeapBytes: numOrNull(raw.market_heap_bytes),
+    marketLoopP99Ms: numOrNull(raw.market_loop_p99_ms),
+    dexRssBytes: numOrNull(raw.dex_rss_bytes),
+    dexHeapBytes: numOrNull(raw.dex_heap_bytes),
+    dexLoopP99Ms: numOrNull(raw.dex_loop_p99_ms),
+    rest429Delta: intOrZero(raw.rest_429_delta),
+    rest403Delta: intOrZero(raw.rest_403_delta),
+    restErrorDelta: intOrZero(raw.rest_error_delta),
+    restByVenueJson: typeof raw.rest_by_venue_json === 'string' ? raw.rest_by_venue_json : null,
+    wsReconnectDelta: intOrZero(raw.ws_reconnect_delta),
+    wsReconnectTotal: intOrZero(raw.ws_reconnect_total),
+    wsLiveVenues: numOrNull(raw.ws_live_venues),
+    wsTotalVenues: numOrNull(raw.ws_total_venues),
+    sqliteTotalBytes: intOrZero(raw.sqlite_total_bytes),
+    sqliteTopJson: typeof raw.sqlite_top_json === 'string' ? raw.sqlite_top_json : null,
+  };
+}
+
+function toPoint(row: StoredRow): MetricsPoint {
+  return {
+    ts: row.ts,
+    cpuPct: round1(row.cpuPct),
+    memUsedPct: round1(row.memUsedPct),
+    diskUsedPct: round1(row.diskUsedPct),
+    execRssBytes: row.execRssBytes,
+    execHeapBytes: row.execHeapBytes,
+    execLoopP99Ms: round1(row.execLoopP99Ms),
+    marketRssBytes: row.marketRssBytes,
+    marketHeapBytes: row.marketHeapBytes,
+    marketLoopP99Ms: round1(row.marketLoopP99Ms),
+    dexRssBytes: row.dexRssBytes,
+    dexHeapBytes: row.dexHeapBytes,
+    dexLoopP99Ms: round1(row.dexLoopP99Ms),
+    rest429: row.rest429Delta,
+    rest403: row.rest403Delta,
+    restErrors: row.restErrorDelta,
+    wsReconnects: row.wsReconnectDelta,
+    wsLiveVenues: row.wsLiveVenues,
+    wsTotalVenues: row.wsTotalVenues,
+    sqliteTotalBytes: row.sqliteTotalBytes,
+  };
+}
+
+function downsamplePoints(rows: readonly StoredRow[], from: number, to: number): { points: MetricsPoint[]; bucketMs: number } {
+  if (rows.length <= METRICS_MAX_POINTS) {
+    return { points: rows.map(toPoint), bucketMs: METRICS_SAMPLE_MS };
+  }
+  const span = Math.max(METRICS_SAMPLE_MS, to - from);
+  const bucketMs = Math.max(METRICS_SAMPLE_MS, Math.ceil(span / METRICS_MAX_POINTS));
+  const buckets = new Map<number, MetricsPoint>();
+  for (const row of rows) {
+    const slot = from + Math.floor(Math.max(0, row.ts - from) / bucketMs) * bucketMs;
+    const prev = buckets.get(slot);
+    if (!prev) {
+      buckets.set(slot, toPoint(row));
+      continue;
+    }
+    prev.ts = Math.max(prev.ts, row.ts);
+    prev.cpuPct = round1(maxNullable(prev.cpuPct, row.cpuPct));
+    prev.memUsedPct = round1(maxNullable(prev.memUsedPct, row.memUsedPct));
+    prev.diskUsedPct = round1(maxNullable(prev.diskUsedPct, row.diskUsedPct));
+    prev.execRssBytes = maxNullable(prev.execRssBytes, row.execRssBytes);
+    prev.execHeapBytes = maxNullable(prev.execHeapBytes, row.execHeapBytes);
+    prev.execLoopP99Ms = round1(maxNullable(prev.execLoopP99Ms, row.execLoopP99Ms));
+    prev.marketRssBytes = maxNullable(prev.marketRssBytes, row.marketRssBytes);
+    prev.marketHeapBytes = maxNullable(prev.marketHeapBytes, row.marketHeapBytes);
+    prev.marketLoopP99Ms = round1(maxNullable(prev.marketLoopP99Ms, row.marketLoopP99Ms));
+    prev.dexRssBytes = maxNullable(prev.dexRssBytes, row.dexRssBytes);
+    prev.dexHeapBytes = maxNullable(prev.dexHeapBytes, row.dexHeapBytes);
+    prev.dexLoopP99Ms = round1(maxNullable(prev.dexLoopP99Ms, row.dexLoopP99Ms));
+    prev.rest429 += row.rest429Delta;
+    prev.rest403 += row.rest403Delta;
+    prev.restErrors += row.restErrorDelta;
+    prev.wsReconnects += row.wsReconnectDelta;
+    prev.wsLiveVenues = row.wsLiveVenues ?? prev.wsLiveVenues;
+    prev.wsTotalVenues = row.wsTotalVenues ?? prev.wsTotalVenues;
+    prev.sqliteTotalBytes = Math.max(prev.sqliteTotalBytes, row.sqliteTotalBytes);
+  }
+  return {
+    points: [...buckets.entries()].sort((a, b) => a[0] - b[0]).map(([, pt]) => pt),
+    bucketMs,
+  };
+}
+
+function parseSqliteTop(raw: string | null): { name: string; bytes: number }[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: { name: string; bytes: number }[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as { name?: unknown; bytes?: unknown };
+      const name = typeof rec.name === 'string' ? cleanSqliteName(rec.name) : null;
+      const bytes = typeof rec.bytes === 'number' && Number.isFinite(rec.bytes) && rec.bytes >= 0 ? Math.trunc(rec.bytes) : null;
+      if (name && bytes !== null) out.push({ name, bytes });
+      if (out.length >= MAX_TOP_SQLITE_FILES) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function aggregateRestByVenue(rows: readonly StoredRow[]): { venue: string; r429: number; r403: number; errors: number }[] {
+  const totals = new Map<string, VenueRestCounts>();
+  for (const row of rows) {
+    if (!row.restByVenueJson) continue;
+    try {
+      const parsed: unknown = JSON.parse(row.restByVenueJson);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      for (const [key, val] of Object.entries(parsed)) {
+        if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
+        const venue = cleanVenue(key);
+        const rec = val as { r429?: unknown; r403?: unknown; errors?: unknown };
+        const entry = totals.get(venue) ?? { r429: 0, r403: 0, errors: 0 };
+        entry.r429 += intOrZero(rec.r429);
+        entry.r403 += intOrZero(rec.r403);
+        entry.errors += intOrZero(rec.errors);
+        if (entry.r429 > 0 || entry.r403 > 0 || entry.errors > 0) totals.set(venue, entry);
+      }
+    } catch {
+      /* ignore malformed legacy json */
+    }
+  }
+  return [...totals.entries()]
+    .map(([venue, counts]) => ({ venue, ...counts }))
+    .sort((a, b) => (b.r429 + b.r403 * 2 + b.errors) - (a.r429 + a.r403 * 2 + a.errors) || (a.venue < b.venue ? -1 : 1))
+    .slice(0, MAX_REST_VENUES);
+}
+
+/** Redacts an open/read error so no directory path, hostname, or credential reaches the UI or logs. */
+export function metricsOpenError(error: unknown, file: string): string {
+  const name = basename(file);
+  let message = error instanceof Error ? error.message : String(error);
+  for (const path of [file, dirname(file)]) {
+    if (path) message = message.split(path).join(path === file ? name : '<数据目录>');
+  }
+  message = redactDiagnostic(message)
+    .replace(/\b(Bearer)\s+\S+/gi, '$1 [隐藏]')
+    .replace(/\b(token|secret|password|passwd|apikey|api_key|private_key)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s;,，。；（）]+)/gi, '$1=[隐藏]')
+    .replace(
+      /(?:(?<!\w)[A-Za-z]:[\\/]|\\\\)[^\s'"，。；（）()]+|(?<![\w.:/])\/(?:[^\s'"，。；（）()/]+\/)+[^\s'"，。；（）()]*/g,
+      path => path.split(/[\\/]/).filter(Boolean).at(-1) ?? '<路径>',
+    );
+  return message.slice(0, 200);
+}
+
+export function unavailableMetricsHistory(error: string, range: MetricsRange = '24h', at = Date.now()): MetricsHistoryView {
+  const span = METRICS_RANGES[range];
+  return {
+    available: false,
+    error,
+    range,
+    now: at,
+    from: at - span,
+    to: at,
+    sampleIntervalMs: METRICS_SAMPLE_MS,
+    retentionMs: METRICS_RETENTION_MS,
+    bucketMs: METRICS_SAMPLE_MS,
+    points: [],
+    latest: null,
+    summary: {
+      sampleCount: 0,
+      maxExecRssBytes: null,
+      maxMarketRssBytes: null,
+      maxDexRssBytes: null,
+      maxExecLoopP99Ms: null,
+      maxMarketLoopP99Ms: null,
+      maxDexLoopP99Ms: null,
+      totalRest429: 0,
+      totalRest403: 0,
+      totalRestErrors: 0,
+      totalWsReconnects: 0,
+      sqliteGrowthBytes: null,
+    },
+    alerts: [],
+    writes: { failing: false, since: null, lastError: null },
+  };
+}
+
+export function openMetricsHistory({
+  file,
+  now = Date.now,
+  log = line => process.stderr.write(`${line}\n`),
+}: {
+  file: string;
+  now?: () => number;
+  log?: (line: string) => void;
+}) {
+  const db = new DatabaseSync(file);
+  try {
+    db.exec(`PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};
+      PRAGMA journal_size_limit = 4194304;
+      PRAGMA cache_size = -512;
+      PRAGMA temp_store = FILE;
+      CREATE TABLE IF NOT EXISTS metrics_samples (
+        ts INTEGER PRIMARY KEY,
+        cpu_pct REAL,
+        mem_used_pct REAL,
+        mem_avail_bytes INTEGER,
+        disk_used_pct REAL,
+        exec_rss_bytes INTEGER,
+        exec_heap_bytes INTEGER,
+        exec_loop_p99_ms REAL,
+        market_rss_bytes INTEGER,
+        market_heap_bytes INTEGER,
+        market_loop_p99_ms REAL,
+        dex_rss_bytes INTEGER,
+        dex_heap_bytes INTEGER,
+        dex_loop_p99_ms REAL,
+        rest_429_delta INTEGER NOT NULL DEFAULT 0,
+        rest_403_delta INTEGER NOT NULL DEFAULT 0,
+        rest_error_delta INTEGER NOT NULL DEFAULT 0,
+        rest_by_venue_json TEXT,
+        ws_reconnect_delta INTEGER NOT NULL DEFAULT 0,
+        ws_reconnect_total INTEGER NOT NULL DEFAULT 0,
+        ws_live_venues INTEGER,
+        ws_total_venues INTEGER,
+        sqlite_total_bytes INTEGER NOT NULL DEFAULT 0,
+        sqlite_top_json TEXT
+      );`);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+
+  const upsertStmt: StatementSync = db.prepare(`INSERT INTO metrics_samples (
+      ts, cpu_pct, mem_used_pct, mem_avail_bytes, disk_used_pct,
+      exec_rss_bytes, exec_heap_bytes, exec_loop_p99_ms,
+      market_rss_bytes, market_heap_bytes, market_loop_p99_ms,
+      dex_rss_bytes, dex_heap_bytes, dex_loop_p99_ms,
+      rest_429_delta, rest_403_delta, rest_error_delta, rest_by_venue_json,
+      ws_reconnect_delta, ws_reconnect_total, ws_live_venues, ws_total_venues,
+      sqlite_total_bytes, sqlite_top_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(ts) DO UPDATE SET
+      cpu_pct = excluded.cpu_pct, mem_used_pct = excluded.mem_used_pct, mem_avail_bytes = excluded.mem_avail_bytes, disk_used_pct = excluded.disk_used_pct,
+      exec_rss_bytes = excluded.exec_rss_bytes, exec_heap_bytes = excluded.exec_heap_bytes, exec_loop_p99_ms = excluded.exec_loop_p99_ms,
+      market_rss_bytes = excluded.market_rss_bytes, market_heap_bytes = excluded.market_heap_bytes, market_loop_p99_ms = excluded.market_loop_p99_ms,
+      dex_rss_bytes = excluded.dex_rss_bytes, dex_heap_bytes = excluded.dex_heap_bytes, dex_loop_p99_ms = excluded.dex_loop_p99_ms,
+      rest_429_delta = excluded.rest_429_delta, rest_403_delta = excluded.rest_403_delta, rest_error_delta = excluded.rest_error_delta, rest_by_venue_json = excluded.rest_by_venue_json,
+      ws_reconnect_delta = excluded.ws_reconnect_delta, ws_reconnect_total = excluded.ws_reconnect_total, ws_live_venues = excluded.ws_live_venues, ws_total_venues = excluded.ws_total_venues,
+      sqlite_total_bytes = excluded.sqlite_total_bytes, sqlite_top_json = excluded.sqlite_top_json`);
+  const selectRangeStmt: StatementSync = db.prepare(`SELECT * FROM metrics_samples WHERE ts >= ? AND ts <= ? ORDER BY ts ASC LIMIT ?`);
+  const deleteExpiredStmt: StatementSync = db.prepare('DELETE FROM metrics_samples WHERE ts < ?');
+  const countStmt: StatementSync = db.prepare('SELECT COUNT(*) AS n FROM metrics_samples');
+  const deleteOverflowStmt: StatementSync = db.prepare('DELETE FROM metrics_samples WHERE ts IN (SELECT ts FROM metrics_samples ORDER BY ts ASC LIMIT ?)');
+
+  let closed = false;
+  let prunedAt = -Infinity;
+  let failingSince: number | null = null;
+  let lastError: string | null = null;
+
+  function prune(at = now()): void {
+    if (closed) return;
+    deleteExpiredStmt.run(at - METRICS_RETENTION_MS);
+    const row = countStmt.get();
+    const total = typeof row?.n === 'number' ? row.n : Number(row?.n ?? 0);
+    if (total > METRICS_MAX_ROWS) {
+      deleteOverflowStmt.run(total - METRICS_MAX_ROWS);
+    }
+    prunedAt = at;
+  }
+
+  function record(sample: MetricsSampleInput): boolean {
+    if (closed) return false;
+    const ts = typeof sample.ts === 'number' && Number.isFinite(sample.ts) && sample.ts >= 0 ? Math.trunc(sample.ts) : now();
+    const safeTop = sample.sqliteTop
+      .slice(0, MAX_TOP_SQLITE_FILES)
+      .map(item => ({ name: cleanSqliteName(item.name), bytes: Math.max(0, Math.trunc(item.bytes)) }))
+      .filter((item): item is { name: string; bytes: number } => item.name !== null);
+    const cleanRest: Record<string, VenueRestCounts> = {};
+    if (sample.restByVenue) {
+      let count = 0;
+      for (const [k, v] of Object.entries(sample.restByVenue)) {
+        if (count >= MAX_REST_VENUES) break;
+        const venue = cleanVenue(k);
+        const r429 = intOrZero(v.r429);
+        const r403 = intOrZero(v.r403);
+        const errs = intOrZero(v.errors);
+        if (r429 > 0 || r403 > 0 || errs > 0) {
+          cleanRest[venue] = { r429, r403, errors: errs };
+          count += 1;
+        }
+      }
+    }
+    const restJson = Object.keys(cleanRest).length ? JSON.stringify(cleanRest) : null;
+    const topJson = safeTop.length ? JSON.stringify(safeTop) : null;
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        upsertStmt.run(
+          ts,
+          numOrNull(sample.cpuPct),
+          numOrNull(sample.memUsedPct),
+          numOrNull(sample.memAvailBytes),
+          numOrNull(sample.diskUsedPct),
+          numOrNull(sample.execRssBytes),
+          numOrNull(sample.execHeapBytes),
+          numOrNull(sample.execLoopP99Ms),
+          numOrNull(sample.marketRssBytes),
+          numOrNull(sample.marketHeapBytes),
+          numOrNull(sample.marketLoopP99Ms),
+          numOrNull(sample.dexRssBytes),
+          numOrNull(sample.dexHeapBytes),
+          numOrNull(sample.dexLoopP99Ms),
+          intOrZero(sample.rest429Delta),
+          intOrZero(sample.rest403Delta),
+          intOrZero(sample.restErrorDelta),
+          restJson,
+          intOrZero(sample.wsReconnectDelta),
+          intOrZero(sample.wsReconnectTotal),
+          numOrNull(sample.wsLiveVenues),
+          numOrNull(sample.wsTotalVenues),
+          intOrZero(sample.sqliteTotalBytes),
+          topJson,
+        );
+        if (ts < prunedAt || ts - prunedAt >= PRUNE_EVERY_MS) prune(ts);
+        db.exec('COMMIT');
+      } catch (error) {
+        if (db.isTransaction) try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+        throw error;
+      }
+      if (failingSince !== null) {
+        log('时序指标历史库已恢复写入');
+        failingSince = null;
+        lastError = null;
+      }
+      return true;
+    } catch (error) {
+      const reason = metricsOpenError(error, file);
+      if (failingSince === null) {
+        failingSince = ts;
+        log(`时序指标历史写入失败（监控与交易照常）：${reason}`);
+      }
+      lastError = reason;
+      return false;
+    }
+  }
+
+  function query({ range = '24h' }: { range?: MetricsRange } = {}): MetricsHistoryView {
+    const at = now();
+    const safeRange: MetricsRange = isMetricsRange(range) ? range : '24h';
+    if (closed) return unavailableMetricsHistory('指标库已关闭', safeRange, at);
+    const span = METRICS_RANGES[safeRange];
+    const from = at - span;
+    const to = at;
+    try {
+      const rawRows = selectRangeStmt.all(from, to, METRICS_MAX_ROWS);
+      const stored = rawRows.map(row => toStoredRow(row));
+      const { points, bucketMs } = downsamplePoints(stored, from, to);
+      const lastRow = stored.at(-1) ?? null;
+      const firstRow = stored[0] ?? null;
+
+      let maxExecRss: number | null = null;
+      let maxMarketRss: number | null = null;
+      let maxDexRss: number | null = null;
+      let maxExecLoop: number | null = null;
+      let maxMarketLoop: number | null = null;
+      let maxDexLoop: number | null = null;
+      let totalRest429 = 0;
+      let totalRest403 = 0;
+      let totalRestErrors = 0;
+      let totalWsReconnects = 0;
+      for (const row of stored) {
+        maxExecRss = maxNullable(maxExecRss, row.execRssBytes);
+        maxMarketRss = maxNullable(maxMarketRss, row.marketRssBytes);
+        maxDexRss = maxNullable(maxDexRss, row.dexRssBytes);
+        maxExecLoop = maxNullable(maxExecLoop, row.execLoopP99Ms);
+        maxMarketLoop = maxNullable(maxMarketLoop, row.marketLoopP99Ms);
+        maxDexLoop = maxNullable(maxDexLoop, row.dexLoopP99Ms);
+        totalRest429 += row.rest429Delta;
+        totalRest403 += row.rest403Delta;
+        totalRestErrors += row.restErrorDelta;
+        totalWsReconnects += row.wsReconnectDelta;
+      }
+
+      const sqliteGrowthBytes = firstRow && lastRow && stored.length >= 2
+        ? lastRow.sqliteTotalBytes - firstRow.sqliteTotalBytes
+        : null;
+
+      return {
+        available: true,
+        error: null,
+        range: safeRange,
+        now: at,
+        from,
+        to,
+        sampleIntervalMs: METRICS_SAMPLE_MS,
+        retentionMs: METRICS_RETENTION_MS,
+        bucketMs,
+        points,
+        latest: lastRow ? {
+          ts: lastRow.ts,
+          sqliteTotalBytes: lastRow.sqliteTotalBytes,
+          sqliteTop: parseSqliteTop(lastRow.sqliteTopJson),
+          restByVenue: aggregateRestByVenue(stored),
+        } : null,
+        summary: {
+          sampleCount: stored.length,
+          maxExecRssBytes: maxExecRss,
+          maxMarketRssBytes: maxMarketRss,
+          maxDexRssBytes: maxDexRss,
+          maxExecLoopP99Ms: round1(maxExecLoop),
+          maxMarketLoopP99Ms: round1(maxMarketLoop),
+          maxDexLoopP99Ms: round1(maxDexLoop),
+          totalRest429,
+          totalRest403,
+          totalRestErrors,
+          totalWsReconnects,
+          sqliteGrowthBytes,
+        },
+        alerts: computeMetricsAlerts(points),
+        writes: { failing: failingSince !== null, since: failingSince, lastError },
+      };
+    } catch (error) {
+      return unavailableMetricsHistory(metricsOpenError(error, file), safeRange, at);
+    }
+  }
+
+  return {
+    record,
+    query,
+    prune,
+    pragmas() {
+      const readVal = (sql: string, key: string) => (db.prepare(sql).get() as Record<string, unknown> | undefined)?.[key];
+      return {
+        journalMode: String(readVal('PRAGMA journal_mode', 'journal_mode') ?? '').toLowerCase(),
+        journalSizeLimit: Number(readVal('PRAGMA journal_size_limit', 'journal_size_limit') ?? -1),
+        cacheSize: Number(readVal('PRAGMA cache_size', 'cache_size') ?? 0),
+        tempStore: Number(readVal('PRAGMA temp_store', 'temp_store') ?? 0),
+      };
+    },
+    close(): void {
+      if (closed) return;
+      closed = true;
+      db.close();
+    },
+  };
+}
+export type MetricsHistory = ReturnType<typeof openMetricsHistory>;
+
+export interface MetricsCollectorSources {
+  dataDir: string;
+  readHost: () => Promise<HostStatus>;
+  readMarketProcess?: () => ProcessMetricsSlice | null | undefined;
+  readDexProcess?: () => ProcessMetricsSlice | null | undefined;
+  readPerpetual?: () => PerpetualStatusView | null | undefined;
+  restTracker: RestTelemetryTracker;
+  now?: () => number;
+}
+
+/** Collects one 60s snapshot across host, executor/market/dex processes, REST 429/403, WS reconnects, and SQLite disk usage. */
+export function createMetricsSampler(history: MetricsHistory, sources: MetricsCollectorSources) {
+  let prevWsTotal: number | null = null;
+  const now = sources.now ?? Date.now;
+
+  async function sampleOnce(): Promise<MetricsSampleInput> {
+    const [host, sqlite] = await Promise.all([
+      sources.readHost().catch(() => null),
+      scanSqliteFootprint(sources.dataDir),
+    ]);
+    const market = sources.readMarketProcess?.() ?? null;
+    const dex = sources.readDexProcess?.() ?? null;
+    const perp = sources.readPerpetual?.() ?? null;
+    const rest = sources.restTracker.drain();
+
+    let wsTotal = 0;
+    let wsLiveVenues: number | null = null;
+    let wsTotalVenues: number | null = null;
+    if (perp?.running) {
+      const active = perp.venues.filter(v => v.status !== 'disabled');
+      wsTotalVenues = active.length;
+      wsLiveVenues = active.filter(v => v.status === 'live').length;
+      for (const venue of active) wsTotal += Math.max(0, Math.trunc(venue.reconnects));
+    }
+    const wsDelta = prevWsTotal === null
+      ? 0
+      : wsTotal >= prevWsTotal
+        ? wsTotal - prevWsTotal
+        : wsTotal;
+    prevWsTotal = wsTotal;
+
+    const diskUsedPct = host
+      ? host.disks.reduce<number | null>((acc, d) => typeof d.usedPercent === 'number' ? maxNullable(acc, d.usedPercent) : acc, null)
+      : null;
+
+    const snapshot: MetricsSampleInput = {
+      ts: now(),
+      cpuPct: host?.cpu.usagePercent ?? null,
+      memUsedPct: host?.memory.usedPercent ?? null,
+      memAvailBytes: host?.memory.availableBytes ?? null,
+      diskUsedPct,
+      execRssBytes: host?.process.rssBytes ?? null,
+      execHeapBytes: host?.process.heapUsedBytes ?? null,
+      execLoopP99Ms: host?.process.loopDelayMs?.p99 ?? null,
+      marketRssBytes: market ? market.rss : null,
+      marketHeapBytes: market ? market.heapUsed : null,
+      marketLoopP99Ms: market ? market.loopDelayMs : null,
+      dexRssBytes: dex ? dex.rss : null,
+      dexHeapBytes: dex ? dex.heapUsed : null,
+      dexLoopP99Ms: dex ? dex.loopDelayMs : null,
+      rest429Delta: rest.r429,
+      rest403Delta: rest.r403,
+      restErrorDelta: rest.errors,
+      restByVenue: rest.byVenue,
+      wsReconnectDelta: wsDelta,
+      wsReconnectTotal: wsTotal,
+      wsLiveVenues,
+      wsTotalVenues,
+      sqliteTotalBytes: sqlite.totalBytes,
+      sqliteTop: sqlite.top,
+    };
+    history.record(snapshot);
+    return snapshot;
+  }
+
+  return { sampleOnce };
+}

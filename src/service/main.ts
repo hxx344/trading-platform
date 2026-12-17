@@ -126,6 +126,7 @@ import { readCrowdSec } from './crowdsec.ts';
 import { createXyzLabReader } from './xyz-lab.ts';
 import { HEALTH_TICK_MS, createHealthWatch, type HealthWatch } from './health-watch.ts';
 import { DEPENDENCY_HISTORY_FILE, historyOpenError, openDependencyHistory, unavailableHistory, type DependencyHistory } from './dependency-history.ts';
+import { createObservabilityWiring } from './obs-wiring.ts';
 import { openMev, type MevOptions } from './mev.ts';
 import { openFundingBook, perpetualSource } from './fundingbook.ts';
 import { openApyx, resolveLiveEthPriceUsd, type ApyxServiceOptions } from './apyx.ts';
@@ -984,6 +985,10 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
     perpetual: () => monitor?.perpetual?.status() ?? null, notify: text => notifier.notify(text, healthCategory(text)),
     ...(dependencyHistory ? { history: dependencyHistory.recorder } : {}),
   });
+  const obs = createObservabilityWiring({
+    dataDir: dir, readHost: host.read, health, perpetual: () => monitor?.perpetual?.status() ?? null, serviceLog: logs,
+    ...(marketSocketPath ? { marketSocketPath } : {}), ...(effectiveDexSocketPath ? { dexSocketPath: effectiveDexSocketPath } : {}),
+  });
   // The read-only API token (docs/mcp.md); without read-token.json no token is accepted.
   const readTokens = createReadTokens({ dir });
   // 安全加固底座：2FA、持久化防爆破、高危二次校验、不可篡改审计与密钥轮换提醒（docs/security-audit.md）。
@@ -1446,7 +1451,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
     boundModules = assembleExecutorModules(moduleManifest, SERVICE_MODULE_KEYS);
   }
   catch (error) {
-    for (const close of [() => security.close(), () => crossEx?.close(), () => dailyReport.close(), () => dependencyHistory?.close(), () => optionsIv?.close(), () => mev.shutdown(), () => fundingbook.close(), () => apyx?.drain(), () => capYt?.close(), () => tokenRegime?.close(), () => fundingArb?.close(), () => cexWick?.drain(), () => exdivArb?.drain(), closeBeforeRuntime]) {
+    for (const close of [() => security.close(), () => crossEx?.close(), () => dailyReport.close(), () => obs.close(), () => dependencyHistory?.close(), () => optionsIv?.close(), () => mev.shutdown(), () => fundingbook.close(), () => apyx?.drain(), () => capYt?.close(), () => tokenRegime?.close(), () => fundingArb?.close(), () => cexWick?.drain(), () => exdivArb?.drain(), closeBeforeRuntime]) {
       try { await close(); }
       catch (cause) { moduleLog(`执行模块装配失败后清理出错：${cause instanceof Error ? cause.message : String(cause)}`); }
     }
@@ -1492,6 +1497,8 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
         removeFallback: (body: unknown) => alertFallback.remove(body),
       },
       ...(logs ? { logs: (filter: 'all' | 'problems', before: number | null, limit: number) => logs.page({ filter, before, limit }) } : {}),
+      ...(obs.logsQuery ? { logsQuery: obs.logsQuery } : {}),
+      metricsHistory: obs.metricsHistory,
       dependencyHistory: query => dependencyHistory ? dependencyHistory.query(query) : unavailableHistory(dependencyHistoryError ?? '未打开', Date.now()),
       rollbackPreview: createRollbackPreviewView({ configPath, dataDir: dir, nativeConfigured: () => executor.nativeConfigured(), hyperliquidRegistered: () => hyperliquidRow() !== undefined,
         okxPageRegistered: () => !okxManagedByOil && venueRow('okx') !== undefined,
@@ -1545,6 +1552,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
           await context.pause(SUMMARY_TICK_MS);
         }
       })(),
+      ...obs.background(context),
       ...boundModules.run(context),
       ...(config.watch && secrets.watch ? [watchLoop(watch = createWatch({ config: config.watch, secret: secrets.watch, problem: context.notReady, ...(watchOptions?.fetchImpl ? { fetchImpl: watchOptions.fetchImpl } : {}), log: line => process.stderr.write(`${line}\n`) }), context, watchOptions)] : []),
     ],
@@ -1614,6 +1622,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
         { label: 'alertSettings.close', run: () => alertSettings.close() },
         { label: 'monitorOutbox.close', run: () => monitorOutbox?.close() },
         { label: 'summary.close', run: () => summary.close() },
+        { label: 'obs.close', run: () => obs.close() },
         { label: 'dependencyHistory.close', run: () => dependencyHistory?.close() },
         { label: 'closeMonitorStore', run: () => closeMonitorStore() },
         { label: 'asset.close', run: () => asset?.close() },

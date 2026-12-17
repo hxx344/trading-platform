@@ -786,6 +786,21 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
         await reply.start(openModuleSse(request, response, controller.signal));
         return;
       }
+      if (reply.kind === 'text') {
+        if (token) return send(response, 403, { code: 'read_only', message: '文本导出须通过页面会话读取' });
+        const refusal = checkReply(response, reply.status);
+        if (refusal) return send(response, refusal.status, refusal.body, {}, false);
+        const bytes = Buffer.from(reply.body, 'utf8');
+        response.writeHead(reply.status, {
+          'content-type': reply.contentType,
+          'content-length': bytes.length,
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+          ...reply.headers,
+        });
+        response.end(bytes);
+        return;
+      }
       send(response, reply.status, reply.body);
     } finally {
       clearTimeout(timer);

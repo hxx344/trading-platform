@@ -27,7 +27,25 @@ export interface ServiceStatus {
 }
 
 /** One line of the service log (GET /api/logs). */
-export interface LogLine { id: string; at: number; level: 'alert' | 'problem' | 'info'; text: string }
+export type LogSource = 'executor' | 'market' | 'dex' | 'control' | 'mev-worker';
+export interface LogSourceStatus {
+  source: LogSource;
+  state: 'local' | 'ok' | 'unsupported' | 'unavailable' | 'unconfigured';
+  lastSyncAt: number | null;
+  lastError: string | null;
+  ingested: number;
+}
+export interface LogLine {
+  id: string;
+  at: number;
+  level: 'alert' | 'problem' | 'info';
+  source?: LogSource;
+  traceId?: string | null;
+  text: string;
+}
+export interface LogHistoryPage extends HistoryPage<LogLine> {
+  sources?: LogSourceStatus[];
+}
 
 /** The scheduled summary card's schedule (GET /api/status, and the answer to its two writes). */
 export interface SummaryStatus {

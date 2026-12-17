@@ -10,8 +10,8 @@ import { buildInfo, instrument, loadingSite, network } from './loading-fixture.m
 let browser;
 before(async () => { browser = await launchBrowser(); });
 after(() => browser?.close());
-// The default page is 运行状态 (#/status): its status and dependency timeline, besides the shell's reads.
-const homeApis = ['/api/dependencies/history?range=24h&limit=50', '/api/host', '/api/read-token', '/api/shell', '/api/status', '/api/update'];
+// The default page is 运行状态 (#/status): its status, metrics trend and dependency timeline, besides the shell's reads.
+const homeApis = ['/api/dependencies/history?range=24h&limit=50', '/api/host', '/api/metrics/history?range=24h', '/api/read-token', '/api/shell', '/api/status', '/api/update'];
 const entryAsset = /^(?:index|vendor-react|vendor-icons|rolldown-runtime|api|request-ids)-[\w-]+\.(?:js|css)$/;
 const pathname = url => new URL(url).pathname + new URL(url).search;
 const unique = list => [...new Set(list)].sort();

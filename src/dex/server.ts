@@ -6,6 +6,7 @@ import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { orderBenchStartUnconfirmed } from './order-bench-receipt.ts';
 import { DEX_INPUT_LIMIT, DEX_INSTANCE_HEADER, DEX_OUTPUT_LIMIT, DEX_PAGE_PATH, DEX_PATH, DEX_PROTOCOL, DEX_TRADE_IPC, DexError,
   type DexAccountsState, type DexCrashView, type DexPageAnswer, type DexPageRequest, type DexStatus, type DexTokenPush } from './protocol.ts';
+import type { ProcessLogEntry } from '../core/log-ring.ts';
 import { isTradeSubject } from './trade-commands.ts';
 
 export interface DexHandlers {
@@ -20,6 +21,8 @@ export interface DexHandlers {
   alerts?(): { key: string; text: string }[];
   /** 只读场所账户标识（不含私钥与 API 密钥编号），供资产账本同步去重。 */
   accounts?(): DexAccountsState;
+  /** 只读近期日志环形缓冲，供执行面跨进程日志聚合。 */
+  logs?(options: { since: number; limit: number }): readonly ProcessLogEntry[];
 }
 
 async function readInput(req: IncomingMessage): Promise<unknown> {
@@ -77,6 +80,14 @@ export function createDexServer(handlers: DexHandlers, build: string) {
     }
     if (req.method === 'GET' && req.url === DEX_PATH + 'accounts') {
       return json(res, 200, handlers.accounts?.() ?? { accounts: {}, problem: null });
+    }
+    if (req.method === 'GET' && (req.url === DEX_PATH + 'logs' || req.url?.startsWith(DEX_PATH + 'logs?'))) {
+      const parsed = URL.parse(req.url, 'http://dex.local');
+      const rawLimit = Number(parsed?.searchParams.get('limit') ?? 200);
+      const rawSince = Number(parsed?.searchParams.get('since') ?? 0);
+      const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.trunc(rawLimit))) : 200;
+      const since = Number.isFinite(rawSince) && rawSince > 0 ? Math.trunc(rawSince) : 0;
+      return json(res, 200, { source: 'dex', instance, items: handlers.logs ? handlers.logs({ since, limit }) : [] });
     }
     const op = req.method === 'POST' && req.url?.startsWith(DEX_PATH) ? req.url.slice(DEX_PATH.length) : '';
     if (op !== 'page' && op !== 'var-token' && (op !== DEX_TRADE_IPC || !handlers.trade)) return json(res, 404, { message: '未知 DEX 操作' });

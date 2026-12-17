@@ -160,13 +160,19 @@ test('更新弹窗：安装脚本输出默认折叠、手动展开跨轮询保�
   // 切换到新任务的 done 状态自动收起；转为 interrupted 自动展开
   jobState = { id: 'job-2', version: 'v0.297.0', from: 'v0.296.0', startedAt: 2000, at: 2001, phase: 'done', message: '已更新到 v0.297.0', output: ['版本：v0.297.0'] };
   await page.getByRole('button', { name: '关闭系统更新' }).click();
+  const doneReply = page.waitForResponse(res => res.url().endsWith('/api/update'));
   await page.getByRole('button', { name: /系统更新/ }).click();
+  await doneReply;
+  await visibleText(page.locator('#update-progress-title'), /更新已完成/);
   await visibleText(details.locator('summary'), /最近 1 行/);
   assert.equal(await details.evaluate(el => el.open), false, '已完成任务默认折叠');
 
   jobState = { id: 'job-3', version: 'v0.297.0', from: 'v0.296.0', startedAt: 3000, at: 3001, phase: 'running', stale: true, message: '运行中', output: ['下载程序包'] };
   await page.getByRole('button', { name: '关闭系统更新' }).click();
+  const interruptedReply = page.waitForResponse(res => res.url().endsWith('/api/update'));
   await page.getByRole('button', { name: /系统更新/ }).click();
+  await interruptedReply;
+  await visibleText(page.locator('#update-progress-title'), /上次更新已中断/);
   await visibleText(details.locator('summary'), /最近 1 行/);
   assert.equal(await details.evaluate(el => el.open), true, '中断任务自动展开');
 

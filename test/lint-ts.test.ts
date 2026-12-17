@@ -245,6 +245,32 @@ test('CLI 退出码契约：通过退出 0，违规退出 1，空目录或非法
   );
 });
 
+test('精确排除 CI 生成的 src/core/lighter-signer/wasm_exec.js，同目录其他文件仍受约束', () => {
+  using dir = mkdtempDisposableSync(join(tmpdir(), 'tp-lint-generated-'));
+  mkdirSync(join(dir.path, 'src/core/lighter-signer'), { recursive: true });
+  writeFileSync(join(dir.path, 'src/good.ts'), 'export const ok = 1;\n');
+  writeFileSync(
+    join(dir.path, 'src/core/lighter-signer/wasm_exec.js'),
+    'console.log("go wasm runtime output");\n',
+  );
+
+  const pass = runLintTs({ rootDir: dir.path, asUnknownAsBaseline: {}, explicitAnyBaseline: {} });
+  assert.equal(pass.ok, true, formatLintOutput(pass));
+  assert.deepEqual(pass.violations, []);
+  assert.equal(pass.scannedProdFiles, 1);
+
+  writeFileSync(
+    join(dir.path, 'src/core/lighter-signer/other.js'),
+    'console.log("should be flagged");\n',
+  );
+  const fail = runLintTs({ rootDir: dir.path, asUnknownAsBaseline: {}, explicitAnyBaseline: {} });
+  assert.equal(fail.ok, false);
+  assert.deepEqual(
+    fail.violations.map(v => [v.file, v.rule]),
+    [['src/core/lighter-signer/other.js', 'console-debug']],
+  );
+});
+
 test('当前仓库全量扫描通过且基线数据无越界，package/CI/测试清单已接线', () => {
   const res = runLintTs({ rootDir });
   assert.equal(res.ok, true, formatLintOutput(res));

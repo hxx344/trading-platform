@@ -484,7 +484,7 @@ test('真实执行装配拒绝无效清单、关库并允许同目录重启', { 
     assert.equal(existsSync(join(dir, 'access-url')), false, '失败装配始终早于监听');
     assertClosed(++refused);
     if (refused === 1) {
-      assert.equal(closed.get('notify.sqlite'), 3, '摘要、通知和告警设置都已关闭');
+      assert.equal(closed.get('notify.sqlite'), 4, '摘要、通知、告警设置和告警策略都已关闭');
       for (const file of [mevFile, join(dir, DATABASE_FILES.mainnet)]) {
         const moved = file + '.moved';
         renameSync(file, moved);

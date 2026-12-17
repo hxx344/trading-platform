@@ -24,6 +24,11 @@ export const DEFAULT_TEST_DIRS = Object.freeze(['test', 'web/test', 'web/browser
 
 const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']);
 const SKIP_DIRS = new Set(['node_modules', 'dist', '.git']);
+// CI generates the pinned Go runtime alongside the WASM (scripts/build-lighter-signer.sh, same convention as test/architecture-graph.ts).
+export const IGNORED_GENERATED_FILES = Object.freeze([
+  'src/core/lighter-signer/wasm_exec.js',
+]);
+const IGNORED_GENERATED_FILE_SET = new Set(IGNORED_GENERATED_FILES);
 const TEST_RUNNER_CALLEES = new Set(['test', 'it', 'describe', 'suite', 'context', 'specify']);
 const TS_SINGLE_LINE_DIRECTIVE_RE = /^\/\/+\s*@ts-(ignore|expect-error|nocheck)\b/;
 const TS_BLOCK_FIRST_DIRECTIVE_RE = /^\/\*+\s*\*?\s*@ts-(ignore|expect-error|nocheck)\b/;
@@ -139,7 +144,10 @@ function walkSourceFiles(rootDir, relDirs) {
         if (entry.isDirectory()) {
           if (!SKIP_DIRS.has(entry.name)) stack.push(full);
         } else if (entry.isFile() && SOURCE_EXTENSIONS.has(extname(entry.name).toLowerCase())) {
-          out.push({ absPath: full, relPath: toPosixRel(rootDir, full) });
+          const relPath = toPosixRel(rootDir, full);
+          if (!IGNORED_GENERATED_FILE_SET.has(relPath)) {
+            out.push({ absPath: full, relPath });
+          }
         }
       }
     }

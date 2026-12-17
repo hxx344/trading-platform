@@ -19,7 +19,7 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
   const p = estimate?.pricing;
   const remaining = preview ? Math.ceil((preview.expiresAt - now) / 1000) : 0;
   const canClose = availableToClose(state, draft.short);
-  const errors = p?.waitForSpread ? [] : [...new Set(p?.errors ?? [])];
+  const errors = p?.waitForSpread || vm.busyJob ? [] : [...new Set(p?.errors ?? [])];
   function field(key: TextField, label: string, unit: string) {
     return <label>{label}<span className="cx-control">
       <input maxLength={22} inputMode={key === 'spreadBps' ? 'text' : 'decimal'} value={draft[key]} onChange={event => edit({ [key]: event.target.value })} />
@@ -31,7 +31,7 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
     edit({ short, shortLeverage: short === 'BINANCE' ? '20' : '12', ...(opening ? {} : toClose(state, short)) });
   }
   return <section className="panel cx-ticket">
-    <div className="panel-heading"><h2>双腿委托</h2><small className={live ? 'cx-warn' : 'muted'}>{live ? '实盘 · 全仓' : '公开试算'} · 限价 FOK</small></div>
+    <div className="panel-heading"><h2>双腿委托{vm.busyJob ? '草稿' : ''}</h2><small className={live ? 'cx-warn' : 'muted'}>{live ? '实盘 · 全仓' : '公开试算'} · 限价 FOK</small></div>
     <div className="panel-body">
       <fieldset disabled={busy} aria-label="委托参数">
         <div className="cx-seg">
@@ -63,8 +63,8 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
       <div className="cx-line"><span>预计 {p?.batches ?? '—'} 批</span><span>限价最差价差 <b>{num(p?.worstBps, 2)} bp</b></span></div>
       {live && <div className="cx-line"><span>可用 <b>{num(state.account?.available, 2)} USDT</b></span>
         <span>当前杠杆 <b>{state.account?.leverage.GATE}× / {state.account?.leverage[draft.short]}×</b></span></div>}
-      {p?.waitForSpread && <Callout tone="warning">价差未达。启动后按间隔复查，满 24 小时仍未达时暂停。</Callout>}
-      {(estimate?.error || errors.length > 0) && <Callout tone="warning">{estimate?.error || errors.join(' · ')}</Callout>}
+      {!vm.busyJob && p?.waitForSpread && <Callout tone="warning">价差未达。启动后按间隔复查，满 24 小时仍未达时暂停。</Callout>}
+      {!vm.busyJob && (estimate?.error || errors.length > 0) && <Callout tone="warning">{estimate?.error || errors.join(' · ')}</Callout>}
       {deny && !errors.includes(deny) && deny !== estimate?.error && <small className="muted">{deny}</small>}
       {preview ? <div className="cx-preview">
         <b>实盘预览 · {remaining > 0 ? '剩余 ' + remaining + ' 秒' : '已失效，请重新预览'}</b>
@@ -105,18 +105,19 @@ export function CrossExPage({ onExpired, retired }: { onExpired: () => void; ret
         </button>
       </div>
     </header>
-    <DomainTradeRecovery domain="crossex" onAcknowledged={() => void refresh()} onSeal={busy || vm.unavailable ? undefined : vm.seal} />
+    <DomainTradeRecovery key={state.sessionScope} domain="crossex" sessionScope={state.sessionScope}
+      onAcknowledged={() => void refresh()} onSeal={busy || vm.unavailable ? undefined : vm.seal} />
     {vm.unavailable && <Callout tone="error">{error?.message ?? '连接中断或数据过期'}。以下为上次读数，暂不能启动新任务。</Callout>}
     {banner && <Callout tone={banner.tone}>{banner.text}</Callout>}
     {state.notice && <Callout tone="warning">{state.notice}</Callout>}
     {state.accountError && <Callout tone="error">{state.accountError}</Callout>}
     <PendingLeverage vm={vm} state={state} />
     {state.job && <Progress vm={vm} job={state.job} state={state} />}
-    {settings && <Account key={state.bindingVersion} vm={vm} state={state} />}
+    {settings && <Account key={state.sessionScope + ':' + state.bindingVersion} vm={vm} state={state} />}
     <div className="cx-grid">
       <Quotes market={state.market} pricing={pricing} now={now} />
       <Ticket vm={vm} state={state} />
-      <Risk market={state.market} pricing={pricing} now={now} live={!!state.account} />
+      <Risk market={state.market} pricing={pricing} now={now} live={!!state.account} busyJob={vm.busyJob} />
       <Dividend pricing={pricing} />
     </div>
     {state.configured && <History state={state} />}

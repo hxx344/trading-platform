@@ -35,12 +35,21 @@ export interface Account {
   risks: Partial<Record<Venue, Tier[]>>;
   openBlocked: string | null;
 }
+export interface Observation {
+  orderId?: string; at?: number; filled?: string; positive?: boolean; tradeId?: string; tradePrice?: string;
+}
+export interface EvidenceWatch {
+  uid: string;
+  intent: Intent;
+  orderId: string | null;
+  record(observations: readonly Observation[]): void;
+}
 export interface CrossExClient {
-  account(): Promise<Account>;
-  history(): Promise<{orders: Order[]; trades: Trade[]}>;
-  place(intent: Intent): Promise<string>;
-  lookup(intent: Intent, orderId?: string | null): Promise<Order | null>;
-  proveMissing(intent: Intent, sentAt: number): Promise<void>;
+  account(watch?: EvidenceWatch): Promise<Account>;
+  history(watch?: EvidenceWatch): Promise<{orders: Order[]; trades: Trade[]}>;
+  place(intent: Intent, watch?: EvidenceWatch): Promise<string>;
+  lookup(intent: Intent, orderId?: string | null, watch?: EvidenceWatch): Promise<Order | null>;
+  proveMissing(intent: Intent, sentAt: number, watch?: EvidenceWatch): Promise<void>;
   setLeverage(venue: Venue, leverage: string): Promise<void>;
 }
 export interface Plan {
@@ -80,12 +89,16 @@ export interface Job {
 }
 export interface State {
   now: number;
+  sessionScope: string;
+  revision: number;
   configured: boolean;
   bindingVersion: string;
   pendingLeverage: { venue: Venue; target: string; requestedAt: number; requestId: string } | null;
   absentAfter: number | null;
   pendingFill: string;
   pendingId: string | null;
+  pendingPositive: boolean;
+  pendingConflict: boolean;
   market: Market;
   account: Account | null;
   accountError: string | null;

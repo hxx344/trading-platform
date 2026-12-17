@@ -5,7 +5,8 @@ import { holdAccountLocks } from '../live/setup.ts';
 import { validTradeRequestId } from '../trade-request.ts';
 import { createClient, OrderRejected } from './client.ts';
 import { readCredentials, saveCredentials, validateCredentials } from './credentials.ts';
-import { absentAfter, executeBatch, markRestart, reconcile, rememberEvidence, transition, verifyHandoff, verifyMissing, verifyLeverage, type Runtime } from './execution.ts';
+import { absentAfter, executeBatch, markRestart, reconcile, transition, verifyHandoff, verifyMissing, verifyLeverage, type Runtime } from './execution.ts';
+import { rememberEvidence, watchEvidence } from './evidence.ts';
 import { D, isFlat, parsePlan, requireCurrent, requireOwned, requirePlan } from './guards.ts';
 import { conflict, digest, openLedger, venues, type Command, type Ledger } from './ledger.ts';
 import { createMarket, type MarketFeed } from './market.ts';
@@ -13,6 +14,7 @@ import { pricePlan } from './pricing.ts';
 import type { Credentials, Preview, Receipt, ShortVenue, State } from './types.ts';
 
 const fingerprint = ({ key, secret }: Credentials) => digest(JSON.stringify([key, secret]));
+const sessionScope = (subject: string) => digest('crossex:page:' + subject);
 const active = (s: Ledger) => s.inBatch || ['running', 'review', 'paused'].includes(s.job?.status ?? '');
 const reason = (error: unknown) => error instanceof Error && /^(CrossEx|请先在 CrossEx|同一 CrossEx|持仓与实时杠杆)/.test(error.message)
   ? error.message : 'CrossEx 请求失败，请核对账户、权限与网络';
@@ -35,6 +37,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   let stopping = false, working = false, commanding: Command | undefined, context: RunContext | undefined;
   const previews = new Map<string, { subject: string; revision: number; view: Preview }>();
   let automaticCheck = book.state.inBatch, halted = false;
+  const blocked = () => halted || book.blocked;
   let nextCheck = 0;
   try { markRestart(book, now()); } catch (error) { book.close(); throw error; }
 
@@ -70,7 +73,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     const credentials = connected();
     return clientFactory(credentials, undefined, () => {
       assertActive();
-      if (!guard || fingerprint(connected()) !== fingerprint(credentials)) throw conflict('连接或执行授权已变化');
+      if (blocked() || !guard || fingerprint(connected()) !== fingerprint(credentials)) throw conflict('连接或执行授权已变化');
       guard();
     }, book.state.binding!.uid);
   }
@@ -79,7 +82,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     pause: pause ?? (ms => context ? context.pause(ms) : new Promise(resolve => setTimeout(resolve, ms))),
   };
 
-  async function state(short: ShortVenue, retry = true): Promise<State> {
+  async function state(short: ShortVenue, subject = '', retry = true): Promise<State> {
     await ready;
     const revision = book.revision;
     const { binding, bindingVersion } = book.state;
@@ -88,13 +91,13 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     async function privateView(): Promise<State['account']> {
       try {
         if (!binding && !readCredentials(dir)) return null;
-        const api = client();
-        const [balance, history] = await Promise.allSettled([api.account(), api.history()]);
+        const api = client(), watch = watchEvidence(book);
+        const [balance, history] = await Promise.allSettled([api.account(watch), api.history(watch)]);
         const account = balance.status === 'fulfilled' ? balance.value : null;
         if (balance.status === 'rejected') accountError = reason(balance.reason);
         if (history.status === 'fulfilled') ({ orders, trades } = history.value);
         else historyError = reason(history.reason);
-        if (bindingVersion === book.state.bindingVersion) rememberEvidence(book, [...orders, ...(account?.openOrders ?? [])], trades);
+        rememberEvidence(watch, [...orders, ...(account?.uid === binding?.uid ? account?.openOrders ?? [] : [])], trades);
         return account;
       } catch (error) {
         accountError = error instanceof ContractError ? error.message : reason(error);
@@ -104,7 +107,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     const [quotes, snapshot] = await Promise.all([market.read(short, false), privateView()]);
     let account = snapshot;
     if (revision !== book.revision) {
-      if (retry) return state(short, false);
+      if (retry) return state(short, subject, false);
       account = null;
       orders = [];
       trades = [];
@@ -113,20 +116,22 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       account = null;
       accountError = '账户现场已过期，请刷新';
     }
-    const s = book.state;
+    const s = book.state, evidence = book.evidence;
     if (bindingVersion !== s.bindingVersion) throw conflict('连接已变化，请刷新');
     return {
-      bindingVersion, pendingLeverage: s.leverage, absentAfter: absentAfter(s),
-      pendingId: s.pendingId, pendingFill: s.pendingFill,
+      sessionScope: sessionScope(subject), revision: book.revision,
+      bindingVersion, pendingLeverage: s.leverage, absentAfter: blocked() ? null : absentAfter(s),
+      pendingId: evidence.pendingId, pendingFill: evidence.pendingFill,
+      pendingPositive: evidence.pendingPositive, pendingConflict: evidence.pendingConflict,
       now: now(), configured: Boolean(binding), market: quotes, account, accountError,
       historyError, orders, trades, owned: s.owned, job: s.job,
-      notice: halted ? '执行账本暂不可写，已拦截所有新委托，恢复后须人工核对' : s.notice,
+      notice: blocked() ? '执行账本暂不可写，已拦截所有新委托，恢复后须人工核对' : s.notice,
     };
   }
 
   async function preview(raw: unknown, subject: string): Promise<Preview> {
     await ready;
-    if (halted || active(book.state) || commanding || working) throw conflict('请先停止或核对当前任务');
+    if (blocked() || active(book.state) || commanding || working) throw conflict('请先停止或核对当前任务');
     const revision = book.revision, plan = parsePlan(raw);
     const [quotes, account] = await Promise.all([market.read(plan.short, true), client().account()]);
     if (book.revision !== revision || commanding || working) throw conflict('账户或任务有变更，请重新预览');
@@ -162,7 +167,8 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   // A lost request may still arrive at the executor after the browser times out. Occupy its ID
   // before acknowledging absence. An existing decision (or an in-flight write) always wins.
   function seal(raw: unknown, subject: string) {
-    const { operation, requestId, confirm } = exactSecretKeys(raw, ['operation', 'requestId', 'confirm']);
+    const { operation, requestId, confirm, sessionScope: scope } = exactSecretKeys(raw, ['operation', 'requestId', 'confirm'], ['sessionScope']);
+    if (scope !== undefined && scope !== sessionScope(subject)) throw conflict('登录会话已变化，请重新确认');
     if (typeof operation !== 'string' || !Object.hasOwn(options, operation) || !validTradeRequestId(requestId)
       || !subject || confirm !== true) throw conflict('须确认封存的原请求操作及编号');
     assertActive();
@@ -179,8 +185,9 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   async function command(operation: Operation, raw: unknown, subject: string): Promise<Receipt> {
     await ready;
     const action = operation === 'control' && (raw as { action?: unknown } | null)?.action;
-    const extra = action === 'archive-missing' ? ['pendingText'] : action === 'resume' ? ['uid', 'remaining'] : [];
-    const body = exactSecretKeys(raw, ['requestId', 'confirm', ...options[operation], ...extra]);
+    const extra = action === 'archive-missing' ? ['pendingText'] : action === 'resume' ? ['uid', 'remaining', 'revision'] : [];
+    const body = exactSecretKeys(raw, ['requestId', 'confirm', ...options[operation], ...extra], ['sessionScope']);
+    if (body.sessionScope !== undefined && body.sessionScope !== sessionScope(subject)) throw conflict('登录会话已变化，请重新确认');
     if (!validTradeRequestId(body.requestId) || !subject || body.confirm !== true) throw conflict('须携带请求编号并明确确认操作');
     const fields = [...Object.keys(body), 'key', 'secret'].sort();
     const cmd: Command = { requestId: body.requestId, subject: digest(subject), hash: digest(JSON.stringify(body, fields)), operation };
@@ -201,9 +208,27 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       accepted = receipt;
       return receipt;
     };
+    // Commit intent, generation and receipt together before changing the credential file.
+    // A crash in the gap leaves a fingerprint mismatch, never an active unrecorded key.
+    const bind = async (uid: string, credentials: Credentials) => {
+      await acquire(uid);
+      const receipt = accept({ message: '已核实账户并受理连接变更，请以最新账户读数为准' }, draft => {
+        draft.bindingVersion = randomUUID();
+        draft.binding = { uid, fingerprint: fingerprint(credentials) };
+        if (!draft.leverage) draft.notice = null;
+      });
+      assertActive();
+      try { saveCredentials(dir, credentials); }
+      catch {
+        const message = '凭据写入未确认，请核对账户并使用同一 UID 重新验证连接';
+        book.update(draft => { draft.notice = message; });
+        return { message };
+      }
+      return receipt;
+    };
     try {
       const s = book.state;
-      if (halted) throw conflict('账本故障尚未恢复，不能启动或变更任务');
+      if (blocked()) throw conflict('账本故障尚未恢复，不能启动或变更任务');
       if (operation === 'control') {
         const { action, jobId } = body, job = s.job;
         if (!job || job.id !== jobId) throw conflict('任务已变化，请刷新');
@@ -232,6 +257,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           if (body.uid !== account.uid || body.remaining !== new D(job.plan.qty).minus(job.done).toFixed()) {
             throw conflict('账户或剩余股数已变化，请重新核对');
           }
+          if (body.revision !== book.revision) throw conflict('暂停后任务已变化，请重新确认继续执行');
           requirePlan(s, account, job.plan, now(), job.done);
         }
         const status = resume ? 'running' : action === 'pause' ? 'paused' : 'stopped';
@@ -249,15 +275,11 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       if (operation === 'setup' && body.credentials !== null && s.binding) {
         if (s.job?.status === 'running') throw conflict('请先暂停计划');
         const credentials = validateCredentials(body.credentials);
-        const account = await clientFactory(credentials).account();
+        const watch = watchEvidence(book);
+        const account = await clientFactory(credentials).account(watch);
         if (account.uid !== s.binding.uid) throw conflict('仅可更换同一 UID 的凭据');
-        await acquire(account.uid);
-        assertActive();
-        saveCredentials(dir, credentials);
-        return accept({ message: '已核实同一 UID 并更换凭据，持仓归属和计划不变' }, draft => {
-          draft.bindingVersion = randomUUID();
-          draft.binding = { uid: account.uid, fingerprint: fingerprint(credentials) };
-        });
+        rememberEvidence(watch, account.openOrders);
+        return await bind(account.uid, credentials);
       }
       if (active(s)) throw conflict('请先处理当前任务');
       if (operation === 'settle-leverage') {
@@ -296,14 +318,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         const account = await clientFactory(credentials).account();
         requireCurrent(account, now());
         if (!isFlat(account.positions)) throw conflict('专用账户须无 KORU 持仓');
-        await acquire(account.uid);
-        assertActive();
-        saveCredentials(dir, credentials);
-        return accept({ message: '已核实并连接 CrossEx 专用账户' }, draft => {
-          draft.bindingVersion = randomUUID();
-          draft.binding = { uid: account.uid, fingerprint: fingerprint(credentials) };
-          draft.notice = null;
-        });
+        return await bind(account.uid, credentials);
       }
       const venue = venues.find(v => v === body.venue), target = body.leverage;
       if (!venue || typeof target !== 'string' || !/^[1-9]\d{0,2}$/.test(target) || !s.binding || body.uid !== s.binding.uid) {
@@ -348,9 +363,9 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     const { job, leverage } = book.state;
     working = true;
     try {
-      if (halted) {
+      if (blocked()) {
         // Never automatically return to the running state, even if storage starts working again.
-        book.update(s => {
+        book.recover(s => {
           if (s.inBatch || s.job?.status === 'running') {
             transition(s, s.inBatch ? 'review' : 'paused', '执行账本已恢复，请核对现场后再操作', now());
           }
@@ -375,13 +390,13 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   }
   return {
     state, preview, command, status, seal, tick,
-    busy: () => halted || working || commanding || active(book.state) || book.state.leverage || !isFlat(book.state.owned)
+    busy: () => blocked() || working || commanding || active(book.state) || book.state.leverage || !isFlat(book.state.owned)
       ? ['CrossEx 有计划、未核实操作或持仓'] : [],
     async run(ctx: RunContext) {
       context = ctx;
       while (!ctx.stopped() && !stopping) {
         await tick();
-        await ctx.pause(halted ? 3000 : 500);
+        await ctx.pause(blocked() ? 3000 : 500);
       }
     },
     beginStop() { stopping = true; },

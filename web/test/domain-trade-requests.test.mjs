@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { parsePendingTradeRequests, pendingTradeRequests, readTradeRequest, submitDomainTrade } from '../src/domain-trade-requests.ts';
+import {
+  acknowledgeTradeRequest, parsePendingTradeRequests, pendingTradeRequests, readTradeRequest,
+  scopeLegacyCrossEx, sessionPending, submitDomainTrade,
+} from '../src/domain-trade-requests.ts';
 import { api } from '../src/api.ts';
 
 function fixture(t) {
@@ -44,6 +47,33 @@ function fixture(t) {
     pending: domain => parsePendingTradeRequests(pendingTradeRequests(domain)),
   };
 }
+
+test('CrossEx 旧原号先阻断当前登录；换登录保留旧编号，不查、不重发、也不能误清', async t => {
+  const f = fixture(t);
+  const a = 'a'.repeat(64), b = 'b'.repeat(64);
+  const legacy = { operation: 'start', requestId: crypto.randomUUID() };
+  sessionStorage.setItem(`tp:pending-trade:v1:${location.pathname}:crossex`, JSON.stringify([legacy]));
+  const start = sessionScope => submitDomainTrade('crossex', 'start', f.send, {
+    sessionScope, accepts: answer => answer?.ok,
+  });
+  for (const invalid of [undefined, '', 'secret']) await assert.rejects(start(invalid), /尚未核实/);
+  assert.deepEqual(f.reads, []);
+  await assert.rejects(start(a), new RegExp(legacy.requestId));
+  scopeLegacyCrossEx(a);
+  scopeLegacyCrossEx(b);
+  assert.equal(f.posts.length, 0);
+  assert.deepEqual(sessionPending('crossex', a), [{ ...legacy, sessionScope: a }]);
+  assert.deepEqual(sessionPending('crossex', b), []);
+  acknowledgeTradeRequest('crossex', legacy.requestId, b);
+  f.setReply(() => Response.json({ ok: true }));
+  assert.equal((await start(b)).state, 'submitted');
+  assert.equal(f.posts.length, 1);
+  assert.notEqual(f.posts[0].requestId, legacy.requestId);
+  assert.equal(f.reads.length, 1);
+  assert.deepEqual(f.pending('crossex'), [{ ...legacy, sessionScope: a }]);
+  await assert.rejects(start(a), new RegExp(legacy.requestId));
+  assert.equal(f.posts.length, 1);
+});
 
 test('有范围的停发收到空应答后保留原号，再次停发需读同一目标并明确确认', async t => {
   const f = fixture(t), steps = [];

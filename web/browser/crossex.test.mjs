@@ -129,9 +129,13 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
     await page.locator('.cx-progress').getByText('已暂停', { exact: true }).waitFor();
   } finally { held.resolve(); }
   await page.getByText(/已配对 1000 \/ 2000 股/).waitFor();
+  // Remaining margin is based on the live job, independent of the editable 2,000-share draft.
+  await page.getByText(/本任务剩余 1000 股，含缓冲所需保证金 1,016\.68 USDT/).waitFor();
+  assert.equal(await page.getByText(/草稿开仓估算|实际持仓与本次建仓进度不一致/).count(), 0);
   accountOffline = true;
   await refresh();
   await page.getByText(/未核实前不能继续执行/).waitFor();
+  assert.equal(await page.getByText(/本任务剩余/).count(), 0);
   assert.ok(await button('继续执行').isDisabled());
   assert.ok(await button('停止任务').isEnabled());
   assert.equal(await page.getByText(/已按原号/).count(), 0);
@@ -139,6 +143,19 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
   await refresh();
   await click('继续执行');
   await page.getByRole('dialog').getByText(/账户 31415 · 每腿剩余 1000 股/).waitFor();
+  // Same UID, status and remaining size, but a later pause superseded this confirmation.
+  const statePath = '**/api/crossex/state?*';
+  await page.route(statePath, async route => {
+    const state = await (await route.fetch()).json();
+    await route.fulfill({ json: { ...state, revision: state.revision + 1, notice: '测试版本切换' } });
+  });
+  await page.getByText('测试版本切换').waitFor();
+  await confirm('确认继续实盘');
+  await page.getByText(/账户、任务或剩余股数已变化/).waitFor();
+  await page.unroute(statePath);
+  await refresh();
+  await page.getByText('测试版本切换').waitFor({ state: 'hidden' });
+  await click('继续执行');
   await confirm('确认继续实盘');
   await page.locator('.cx-progress').getByText('执行中').waitFor();
   await service.tick();
@@ -242,7 +259,11 @@ test('CrossEx 连接换版、原号封存、未决杠杆及查无委托的独立
   const seal = '封存未到达的原号';
   await click(seal);
   await confirm('取消');
-  await page.route('**/api/crossex/seal', route => route.fulfill({ json: { state: 'unknown' } }), { times: 1 });
+  assert.match(original.sessionScope, /^[a-f0-9]{64}$/);
+  await page.route('**/api/crossex/seal', route => {
+    assert.equal(route.request().postDataJSON().sessionScope, original.sessionScope);
+    return route.fulfill({ json: { state: 'unknown' } });
+  }, { times: 1 });
   await click(seal);
   await confirm('确认核查并封存');
   await page.getByText(/无法确认封存结果/).waitFor();
@@ -256,10 +277,48 @@ test('CrossEx 连接换版、原号封存、未决杠杆及查无委托的独立
     headers: { 'x-pa-executor': '1' }, data: original,
   });
   assert.equal(late.status(), 409);
+  // A real server acceptance, but both the reply and all original receipt reads are lost.
+  const statusPath = '**/api/trade-requests/v1/status?*';
+  const setupPath = '**/api/trade-requests/v1/write/crossex/setup';
+  let writes = 0;
+  await page.route(statusPath, route => route.abort());
+  await page.route(setupPath, async route => {
+    if (++writes > 1) return route.continue();
+    assert.equal((await route.fetch()).status(), 200);
+    await route.abort();
+  });
   await fill();
   await click('验证并连接');
   await confirm('确认连接');
   await page.getByText('Gate CrossEx · UID 123').waitFor();
+  const pending = JSON.parse(await current());
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].sessionScope, original.sessionScope);
+  await click('移除连接');
+  await confirm('确认移除');
+  await page.getByText(/仍在核对原请求/).waitFor();
+  assert.equal(writes, 1);
+  await page.unroute(statusPath);
+  let oldReads = 0;
+  page.on('request', r => { if (r.url().includes(pending[0].requestId)) oldReads++; });
+  await site.login(page.context());
+  await page.reload();
+  await click('账户与杠杆');
+  await page.getByText('Gate CrossEx · UID 123').waitFor();
+  assert.equal(await page.getByText(pending[0].requestId, { exact: false }).count(), 0);
+  await page.getByText(/更换密钥 ·/).click();
+  await fill();
+  await click('验证并更换');
+  const rotated = page.waitForResponse(r => r.url().endsWith('/write/crossex/setup') && r.ok());
+  await confirm('确认更换');
+  const update = (await rotated).request().postDataJSON();
+  assert.match(update.sessionScope, /^[a-f0-9]{64}$/);
+  assert.notEqual(update.sessionScope, original.sessionScope);
+  assert.notEqual(update.requestId, pending[0].requestId);
+  await page.locator('.cx-setup details:not([open])').waitFor();
+  assert.equal(writes, 2);
+  assert.equal(oldReads, 0);
+  assert.deepEqual(JSON.parse(await current()), pending);
 
   // A concurrent same-UID credential rotation must also discard stale drafts and invalidate an open confirmation.
   const rotate = async requestId => service.command('setup', {
@@ -319,4 +378,16 @@ test('CrossEx 连接换版、原号封存、未决杠杆及查无委托的独立
   assert.equal(await page.getByText(/头残腿/).count(), 0);
   assert.equal(await button('已在外部全平').count(), 0);
   assert.equal(await button('归档查无委托').count(), 0);
+  let conflict = false;
+  await page.route('**/api/crossex/state?*', async route => {
+    const state = await (await route.fetch()).json();
+    await route.fulfill({ json: { ...state, pendingPositive: true, pendingFill: conflict ? '120' : '0', pendingConflict: conflict } });
+  });
+  await refresh();
+  await page.getByText(/有成交迹象，数量待核/).waitFor();
+  assert.equal(await page.getByText(/已知成交下限|本任务剩余/).count(), 0);
+  conflict = true;
+  await refresh();
+  await page.getByText(/回报冲突，无法确认成交数量，不能结清/).waitFor();
+  assert.equal(await page.getByText(/已知成交下限|本任务剩余/).count(), 0);
 });

@@ -5,13 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
+import { createClient, OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
 import { readCredentials, saveCredentials } from '../src/crossex/credentials.ts';
 import { flat } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
 import { crossExModule } from '../src/crossex/module.ts';
 import { openCrossEx, type Operation, type ServiceOptions } from '../src/crossex/service.ts';
-import type { Account, Control, Intent, Order, Plan, Trade, Venue } from '../src/crossex/types.ts';
+import type { Account, Control, CrossExClient, EvidenceWatch, Intent, Order, Plan, Trade, Venue } from '../src/crossex/types.ts';
 import type { ModuleRequest } from '../src/module-routes.ts';
 
 const plan: Plan = {
@@ -38,7 +38,9 @@ async function fixture(t: TestContext) {
     onHistory: undefined as (() => Promise<void>) | undefined,
     onMarket: undefined as (() => Promise<void>) | undefined,
     trades: [] as Trade[],
-    onProof: undefined as (() => void) | undefined,
+    onProof: undefined as ((watch?: EvidenceWatch) => void) | undefined,
+    writer: undefined as (() => void) | undefined,
+    reads: {} as Partial<Pick<CrossExClient, 'lookup' | 'history' | 'account'>>,
     lookup: undefined as ((order: Order) => Order) | undefined,
   };
   const quote = (venue: Venue): Quote => {
@@ -54,7 +56,7 @@ async function fixture(t: TestContext) {
   const opts: ServiceOptions = {
     dir, now: () => flags.now,
     async pause(ms) { flags.now += ms; flags.onPause?.(ms); },
-    assertWriter() { if (flags.expired) throw new Error('lost lease'); },
+    assertWriter() { if (flags.expired) throw new Error('lost lease'); flags.writer?.(); },
     holdLocks: async accounts => {
       assert.deepEqual(accounts, [{ venue: 'gate-crossex', accountId: a.uid }]);
       if (flags.externalLock || flags.locked) throw new Error('locked');
@@ -63,13 +65,18 @@ async function fixture(t: TestContext) {
     },
     market: { async read(short) { await flags.onMarket?.(); return { gate: quote('GATE'), short: quote(short) }; } },
     clientFactory: (_credentials, _fetch, guard) => ({
-      async account() {
+      async account(watch) {
+        if (flags.reads.account) return flags.reads.account(watch);
         flags.seen++;
         if (flags.readFailed) throw new Error('offline');
         await flags.onAccount?.();
         return structuredClone({ ...a, positions: flags.delayed ? flat() : a.positions, at: flags.now - flags.accountAge });
       },
-      async history() { await flags.onHistory?.(); return { orders: flags.hideHistory ? [] : orders, trades: flags.trades }; },
+      async history(watch) {
+        if (flags.reads.history) return flags.reads.history(watch);
+        await flags.onHistory?.();
+        return { orders: flags.hideHistory ? [] : orders, trades: flags.trades };
+      },
       async place(intent: Intent) {
         guard!();
         assert.ok(flags.locked);
@@ -86,14 +93,15 @@ async function fixture(t: TestContext) {
         if (flags.unknown) throw new Error('connection lost');
         return order.id;
       },
-      async lookup(intent) {
+      async lookup(intent, id, watch) {
+        if (flags.reads.lookup) return flags.reads.lookup(intent, id, watch);
         const order = orders.find(o => o.text === intent.text);
         return flags.missing || !order ? null : flags.lookup?.(order) ?? order;
       },
-      async proveMissing() {
+      async proveMissing(_intent, _at, watch) {
         flags.proofCount++;
         if (!flags.absent) throw new Error('替身无未成交证明');
-        flags.onProof?.();
+        flags.onProof?.(watch);
       },
       async setLeverage(venue, leverage) {
         guard!();
@@ -111,8 +119,8 @@ async function fixture(t: TestContext) {
   }
   const read = () => service.state('BINANCE');
   const control = async (action: Control) => {
-    const job = (await read()).job!;
-    const extra = action === 'resume' ? { uid: '42', remaining: String(Number(job.plan.qty) - Number(job.done)) } : {};
+    const state = await read(), job = state.job!;
+    const extra = action === 'resume' ? { uid: '42', revision: state.revision, remaining: String(Number(job.plan.qty) - Number(job.done)) } : {};
     return send('control', { jobId: job.id, action, ...extra });
   };
   const start = async (partial: Partial<Plan> = {}) => {
@@ -653,9 +661,14 @@ test('CrossEx 写锁连续失败不退出调度，限速重试后保守暂停或
         },
       });
       assert.deepEqual(delays, [3000, 3000, 500, 500]);
+      f.flags.hideHistory = true;
       const state = await f.read();
       assert.equal(state.job!.status, during ? 'review' : 'paused');
       assert.equal(Boolean(state.job!.pending), during);
+      if (during) {
+        assert.equal(state.pendingId, f.orders[0].id);
+        assert.equal(state.absentAfter, null);
+      }
       assert.equal(f.orders.length, Number(during));
     } finally { db.close(); }
   }
@@ -673,8 +686,8 @@ test('CrossEx 原号摘要不依赖字段顺序，旧杠杆和旧恢复确认均
   }, 'key-order'), receipt);
   const { jobId } = await f.start();
   await f.control('pause');
-  await assert.rejects(f.send('control', { jobId, action: 'resume', uid: '42', remaining: '15' }), /剩余股数/);
-  await assert.rejects(f.send('control', { jobId, action: 'resume', uid: '43', remaining: '45' }), /剩余股数/);
+  await assert.rejects(f.send('control', { jobId, action: 'resume', uid: '42', revision: (await f.read()).revision, remaining: '15' }), /剩余股数/);
+  await assert.rejects(f.send('control', { jobId, action: 'resume', uid: '43', revision: (await f.read()).revision, remaining: '45' }), /剩余股数/);
   f.flags.accountAge = 6001;
   await assert.rejects(f.control('resume'), /过期/);
   f.flags.readFailed = true;
@@ -708,4 +721,353 @@ test('CrossEx 全部路由仅限页面会话，实盘操作须经版本化交易
   f.restart();
   assert.equal(retired.status('start', 'unseen', subject).state, 'unavailable');
   assert.equal(f.service.status('start', 'unseen', subject).state, 'rejected');
+});
+
+// Keep signing and parsing on the production client. Only the transport is a fixture.
+function privateReads(paths: Record<string, unknown>) {
+  return createClient(credentials, async input => {
+    const name = new URL(String(input)).pathname.split('/crossex/')[1];
+    const value = paths[name];
+    if (value === undefined || value instanceof Error) throw new Error('read failed');
+    return Response.json(value);
+  }, undefined, '42');
+}
+
+async function unresolved(t: TestContext) {
+  const f = await fixture(t);
+  f.flags.unknown = f.flags.missing = f.flags.hideHistory = true;
+  await f.start();
+  await f.tick();
+  const order = f.orders[0], base = f.flags.now;
+  const raw = (filled: string, at: number) => ({
+    text: order.text, order_id: order.id, user_id: '42', symbol: 'GATE_FUTURE_KORU_USDT',
+    state: 'CANCELLED', side: 'BUY', type: 'LIMIT', position_side: 'NONE', reduce_only: 'false',
+    time_in_force: 'FOK', qty: order.qty, price: order.price, executed_qty: filled,
+    executed_avg_price: filled === '0' ? '0' : '10', update_time: String(base + at),
+  });
+  const report = (row: object) => {
+    f.flags.reads.lookup = privateReads({ ['orders/' + order.id]: row, ['orders/' + order.text]: row }).lookup;
+  };
+  const trade = (id: string, qty: string, at: number): Trade => ({
+    venue: 'GATE', side: 'BUY', orderId: order.id, text: order.text, id, qty, price: '10', at: base + at,
+  });
+  return { f, raw, report, trade, order, base };
+}
+
+test('CrossEx 同号矛盾末次成交的数量和时间跨重启分别保留，正金额缺量禁止后续零成交结清', async t => {
+  for (const signal of ['last_executed_qty', 'last_executed_amount', 'last_executed_price']) {
+    const { f, raw, report } = await unresolved(t);
+    report({ ...raw('0', 200), [signal]: '2' });
+    await assert.rejects(f.control('reconcile'));
+    const initial = await f.read();
+    assert.equal(initial.pendingFill, signal === 'last_executed_qty' ? '2' : '0');
+    assert.equal(initial.pendingPositive, true);
+    assert.equal(initial.pendingConflict, false);
+    report(raw('0', 100));
+    f.restart();
+    await f.tick();
+    assert.ok((await f.read()).job?.pending);
+    report(raw('0', 300));
+    await assert.rejects(f.control('reconcile'), /不符/);
+    report(raw('2', 299));
+    await assert.rejects(f.control('reconcile'), /不符/);
+    assert.equal((await f.read()).owned.GATE, '0');
+    report(raw('2', 301));
+    f.a.positions.GATE = '2';
+    await assert.rejects(f.control('reconcile'), /残腿/);
+    const final = await f.read();
+    assert.equal(final.job?.pending, null);
+    assert.equal(final.owned.GATE, '2');
+    assert.equal(f.orders.length, 1);
+  }
+});
+
+test('CrossEx 旧回报中更高累计量仍须保留，较新小量不能销账，身份冲突不能污染委托', async t => {
+  const { f, raw, report, order } = await unresolved(t);
+  report({ ...raw('12', 9999), user_id: '9' });
+  await assert.rejects(f.control('reconcile'));
+  assert.ok((await f.read()).absentAfter);
+  report({ ...raw('12', 9999), side: 'SELL', order_id: '7' });
+  await assert.rejects(f.control('reconcile'));
+  const conflict = await f.read();
+  assert.equal(conflict.pendingId, null);
+  assert.equal(conflict.pendingFill, '0');
+  assert.equal(conflict.absentAfter, null);
+  report({ ...raw('2', 200), state: 'PARTIALLY_FILLED' });
+  await assert.rejects(f.control('reconcile'));
+  report(raw('3', 100));
+  await assert.rejects(f.control('reconcile'), /不符/);
+  f.restart();
+  report(raw('2', 300));
+  await f.tick();
+  const held = await f.read();
+  assert.equal(held.pendingId, order.id);
+  assert.equal(held.pendingFill, '3');
+  assert.equal(held.owned.GATE, '0');
+  report(raw('3', 301));
+  f.a.positions.GATE = '3';
+  await assert.rejects(f.control('reconcile'), /残腿/);
+  assert.equal((await f.read()).owned.GATE, '3');
+});
+
+test('CrossEx 历史或账户单路失败、同页坏行时保留真实原号证据，重启后的查无不能归档', async t => {
+  for (const path of ['history_orders', 'history_trades', 'open_orders']) {
+    const { f, raw, order, base } = await unresolved(t);
+    const partial = { ...raw('2', 100), state: 'PARTIALLY_FILLED' };
+    const client = privateReads({
+      [path]: [null, path === 'history_trades' ? {
+        transaction_id: '991', qty: '2', price: '10', text: order.text, user_id: '42',
+        symbol: partial.symbol, order_id: order.id, side: 'BUY', create_time: String(base + 100),
+      } : partial],
+    });
+    f.flags.reads = path === 'open_orders' ? { account: client.account } : { history: client.history };
+    const state = await f.read();
+    assert.ok(path === 'open_orders' ? state.accountError : state.historyError);
+    assert.equal(state.pendingId, order.id);
+    assert.equal(state.pendingFill, '2');
+    assert.equal(state.owned.GATE, '0');
+    f.flags.reads = {};
+    f.flags.absent = true;
+    f.a.positions = flat();
+    f.restart();
+    await f.tick(121_000);
+    const after = await f.read();
+    assert.equal(after.absentAfter, null);
+    assert.equal(after.pendingFill, '2');
+    await assert.rejects(f.send('control', { action: 'archive-missing', pendingText: order.text, jobId: after.job!.id }), /受理证据/);
+  }
+});
+
+test('CrossEx 同 UID 换钥保留迟到的同原号证据，旧任务的读取不能污染下一任务', async t => {
+  const { f, order } = await unresolved(t);
+  let prior!: EvidenceWatch;
+  f.flags.reads.history = async watch => {
+    prior = watch!;
+    return { orders: [], trades: [] };
+  };
+  const state = await f.read();
+  f.flags.reads = {};
+  await f.send('setup', { bindingVersion: state.bindingVersion, credentials: { key: 'replaced', secret: 'secret' } });
+  prior.record([{ orderId: order.id, at: order.at, filled: '2' }]);
+  assert.equal((await f.read()).pendingFill, '2');
+  f.flags.missing = false;
+  await assert.rejects(f.control('reconcile'), /残腿/);
+  f.a.positions = flat();
+  f.flags.now += 11_000;
+  await f.control('handoff');
+  f.flags.missing = true;
+  await f.start();
+  await f.tick();
+  prior.record([{ orderId: order.id, at: f.flags.now, filled: '12' }]);
+  assert.equal((await f.read()).pendingFill, '0');
+  assert.ok((await f.read()).absentAfter);
+});
+
+test('CrossEx 同一未决逐笔成交跨窗口与重启去重累加，累计字段取大值，早于明细的终态被拒', async t => {
+  const { f, trade, raw, report } = await unresolved(t);
+  f.flags.trades = [trade('1', '2', 100)];
+  assert.equal((await f.read()).pendingFill, '2');
+  f.restart();
+  await f.tick();
+  f.flags.trades = [trade('2', '3', 300)];
+  assert.equal((await f.read()).pendingFill, '5');
+  f.flags.trades = [trade('1', '2', 100), trade('2', '3', 300)];
+  assert.equal((await f.read()).pendingFill, '5');
+  f.flags.trades = [];
+  report(raw('6', 299));
+  await assert.rejects(f.control('reconcile'), /不符/);
+  assert.equal((await f.read()).pendingFill, '6');
+  report(raw('5', 400));
+  await assert.rejects(f.control('reconcile'), /不符/);
+  report(raw('6', 401));
+  f.a.positions.GATE = '6';
+  await assert.rejects(f.control('reconcile'), /残腿/);
+  assert.equal((await f.read()).owned.GATE, '6');
+});
+
+test('CrossEx 同一成交号矛盾、逐笔合计或末次数量超过委托时禁止结清，不显示超委托的下限', async t => {
+  for (const mode of ['qty', 'price', 'time', 'excess', 'last']) {
+    const { f, trade, raw, report, order } = await unresolved(t);
+    if (mode === 'last') {
+      report({ ...raw('0', 200), last_executed_qty: '16' });
+      await assert.rejects(f.control('reconcile'));
+    } else {
+      f.flags.trades = [trade('1', '10', 100)];
+      await f.read();
+      f.flags.trades = [mode === 'qty' ? trade('1', '11', 100)
+        : mode === 'time' ? trade('1', '10', 101) : mode === 'excess' ? trade('2', '6', 200)
+          : { ...trade('1', '10', 100), price: '9.99' }];
+      await f.read();
+    }
+    f.flags.trades = [];
+    report(raw(order.qty, 500));
+    f.restart();
+    await f.tick();
+    const held = await f.read();
+    assert.equal(held.pendingConflict, true, mode);
+    assert.ok(held.job?.pending);
+    assert.ok(Number(held.pendingFill) <= Number(order.qty));
+    assert.equal(held.owned.GATE, '0');
+    assert.equal(held.absentAfter, null);
+  }
+});
+
+test('CrossEx 归档双读后至受理前出现反证，同步复核保留未决委托', async t => {
+  const { f, order } = await unresolved(t);
+  f.a.positions = flat();
+  f.flags.absent = true;
+  f.flags.now += 121_000;
+  f.flags.onProof = watch => {
+    if (f.flags.proofCount === 2) f.flags.writer = () => {
+      f.flags.writer = undefined;
+      watch!.record([{ orderId: order.id, filled: '2' }]);
+    };
+  };
+  const { job } = await f.read();
+  await assert.rejects(f.send('control', {
+    jobId: job!.id, action: 'archive-missing', pendingText: order.text,
+  }), /归档前出现新证据/);
+  const after = await f.read();
+  assert.equal(after.job?.pending?.text, order.text);
+  assert.equal(after.pendingFill, '2');
+  assert.equal(after.absentAfter, null);
+});
+
+test('CrossEx 读到成交时写锁未释放，恢复前不得归档或结清，恢复后先保存证据且重启不丢', async t => {
+  for (const interrupt of [false, true]) {
+    const { f, order, trade, raw, report } = await unresolved(t);
+    const db = new DatabaseSync(join(f.dir, 'crossex-koru.sqlite'));
+    f.a.positions = flat();
+    f.flags.absent = true;
+    f.flags.now += 121_000;
+    const { job } = await f.read();
+    const archive = () => f.send('control', { action: 'archive-missing', jobId: job!.id, pendingText: order.text });
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      f.flags.trades = [trade('99', '2', 100)];
+      const locked = await f.read();
+      assert.equal(locked.pendingFill, '2');
+      assert.match(locked.notice!, /暂不可写/);
+      assert.equal(locked.absentAfter, null);
+      f.flags.trades = [trade('100', '1', 101)];
+      assert.equal((await f.read()).pendingFill, '3');
+    } finally {
+      db.exec('ROLLBACK');
+      db.close();
+    }
+    f.flags.trades = [];
+    await assert.rejects(archive(), /账本故障/);
+    await assert.rejects(f.control('reconcile'), /账本故障/);
+    if (interrupt) f.restart();
+    await f.tick();
+    const restored = await f.read();
+    assert.equal(restored.job?.status, 'review');
+    assert.equal(restored.absentAfter, null);
+    if (interrupt) assert.equal(restored.pendingConflict, true);
+    else assert.equal(restored.pendingFill, '3');
+    f.restart();
+    report(raw('0', 500));
+    await f.tick();
+    assert.ok((await f.read()).job?.pending);
+    await assert.rejects(archive(), /受理证据/);
+    assert.equal(f.orders.length, 1);
+  }
+});
+
+test('CrossEx POST 在途已见成交时，迟到的拒绝或另一受理编号不能覆盖原号或清除未决', async t => {
+  for (const reject of [true, false]) {
+    const f = await fixture(t);
+    f.flags.gateFill = '2';
+    f.flags.onPlace = async () => {
+      f.orders[0].id = '11';
+      const during = await f.read();
+      assert.equal(during.pendingId, '11');
+      assert.equal(during.pendingFill, '2');
+      f.flags.hideHistory = true;
+      if (reject) throw new OrderRejected('迟到拒绝');
+      f.orders[0].id = '22';
+    };
+    await f.start();
+    await f.tick();
+    f.flags.missing = true;
+    f.restart();
+    await f.tick();
+    const state = await f.read();
+    assert.equal(state.job?.status, 'review');
+    assert.equal(state.job?.pending?.text, f.orders[0].text);
+    assert.equal(state.pendingId, '11');
+    assert.equal(state.pendingFill, '2');
+    assert.equal(state.owned.GATE, '0');
+    assert.equal(state.absentAfter, null);
+    assert.equal(f.orders.length, 1);
+  }
+});
+
+test('CrossEx 继续执行绑定确切暂停代次，同毫秒再暂停后原号重放仅查回执，迟到新号不能重新授权', async t => {
+  const f = await fixture(t);
+  const { jobId } = await f.start();
+  await f.control('pause');
+  const original = await f.read();
+  const resume = { action: 'resume', jobId, revision: original.revision, uid: '42', remaining: '45' };
+  const accepted = await f.send('control', resume, 'accepted-resume');
+  await f.control('pause');
+  const paused = await f.read();
+  assert.equal(paused.job!.updatedAt, original.job!.updatedAt);
+  assert.notEqual(paused.revision, original.revision);
+  assert.deepEqual(await f.send('control', resume, 'accepted-resume'), accepted);
+  f.flags.now += 10_000;
+  await assert.rejects(f.send('control', resume, 'late-resume'), /暂停后任务已变化/);
+  assert.equal(f.service.status('control', 'late-resume', subject).state, 'rejected');
+  await f.tick();
+  const after = await f.read();
+  assert.equal(after.job?.status, 'paused');
+  assert.equal(after.job?.validUntil, paused.job?.validUntil);
+  assert.equal(f.orders.length, 0);
+  await f.control('resume');
+  assert.equal((await f.read()).job!.status, 'running');
+});
+
+test('CrossEx 登录会话隔离原号，摘要稳定且不含原会话，失效表单不能在新登录写入或封存', async t => {
+  const f = await fixture(t);
+  const first = await f.service.state('BINANCE', subject);
+  const second = await f.service.state('BINANCE', 'login-b');
+  assert.notEqual(first.sessionScope, second.sessionScope);
+  assert.equal(first.sessionScope, (await f.service.state('OKX', subject)).sessionScope);
+  assert.match(first.sessionScope, /^[a-f0-9]{64}$/);
+  assert.ok(!JSON.stringify(first).includes(subject));
+  const seal = { operation: 'setup', requestId: 'older', confirm: true, sessionScope: first.sessionScope };
+  assert.throws(() => f.service.seal(seal, 'login-b'), /会话已变化/);
+  const body = { confirm: true, requestId: 'older', credentials: null, bindingVersion: first.bindingVersion, sessionScope: first.sessionScope };
+  await assert.rejects(f.service.command('setup', body, 'login-b'), /会话已变化/);
+  assert.equal(f.service.status('setup', 'older', 'login-b').state, 'unknown');
+  assert.equal((await f.read()).configured, true);
+  await f.send('setup', body, 'older');
+  assert.equal(f.service.status('setup', 'older', subject).state, 'accepted');
+  assert.equal(f.service.status('setup', 'older', 'login-b').state, 'unknown');
+});
+
+test('CrossEx POST 未回号且同页同原号出现两个候选委托号，不取错量，不因其一撤单解除未决', async t => {
+  const { f, order, base, report, raw } = await unresolved(t);
+  const history_trades = ['1234', '5678'].map((order_id, i) => ({
+    text: order.text, user_id: '42', symbol: 'GATE_FUTURE_KORU_USDT', side: 'BUY', order_id,
+    transaction_id: String(i + 1), create_time: String(base + i), price: '10', qty: '0.1',
+  }));
+  f.flags.reads.history = privateReads({ history_orders: [], history_trades }).history;
+  const before = await f.read();
+  assert.equal(before.pendingConflict, true);
+  assert.equal(before.pendingPositive, true);
+  assert.equal(before.pendingId, null);
+  assert.equal(before.pendingFill, '0');
+  f.flags.reads = {};
+  f.a.positions = flat();
+  report({ ...raw('0', 200), order_id: '1234' });
+  f.restart();
+  await f.tick();
+  const after = await f.read();
+  assert.equal(after.pendingConflict, true);
+  assert.equal(after.job?.pending?.text, order.text);
+  assert.equal(after.job?.status, 'review');
+  assert.equal(after.absentAfter, null);
+  assert.equal(after.owned.GATE, '0');
+  assert.equal(f.orders.length, 1);
 });

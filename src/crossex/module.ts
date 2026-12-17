@@ -30,9 +30,9 @@ export function crossExModule(service?: CrossExService): ExecutorModule {
       {
         method: 'GET', path: '/api/crossex/state', timeoutMs: 20_000,
         async handle(request) {
-          const { service } = session(request);
+          const { service, subject } = session(request);
           const short = parseShort(request.url.searchParams.get('short') ?? 'BINANCE');
-          return { status: 200, body: await service.state(short) };
+          return { status: 200, body: await service.state(short, subject) };
         },
       },
       {

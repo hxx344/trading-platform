@@ -78,6 +78,7 @@ test('人工核实未决杠杆与委托须有新鲜现场，空仓单独核对�
     { absentAfter: null }, { absentAfter: now + 1 }, { absentAfter: now - 86400000 + 120000 },
     { account: { ...account, openOrders: [{}] } }, { account: { ...account, positions: { ...account.positions, OKX: '-0.1' } } },
     { job: { status: 'review', pending: null } }, { pendingFill: '0.1' }, { pendingId: '123' },
+    { pendingPositive: true }, { pendingConflict: true },
   ]) assert.equal(canArchiveMissing({ ...state, ...patch }, now), false);
 });
 
@@ -86,9 +87,9 @@ test('恢复计划按实际剩余等股数量确认，账号不可用、旧读�
   const owned = { GATE: '3.1', BINANCE: '-3.1', OKX: '0' };
   const account = { uid: '42', positions: owned, at: now, openOrders: [] };
   const job = { status: 'paused', plan: { ...DEFAULT_DRAFT, qty: '10.3' }, done: '3.1' };
-  const state = { job, account, owned };
-  assert.deepEqual(resumeScope(state, now), { uid: '42', remaining: '7.2' });
-  for (const change of [{ account: null }, { accountError: 'offline' }, { account: { ...account, at: now - 6000 } },
+  const state = { job, account, owned, revision: 3 };
+  assert.deepEqual(resumeScope(state, now), { uid: '42', remaining: '7.2', revision: 3 });
+  for (const change of [{ revision: undefined }, { revision: -1 }, { account: null }, { accountError: 'offline' }, { account: { ...account, at: now - 6000 } },
     { job: { ...job, pending: {} } }, { owned: { ...owned, GATE: '1' } }]) {
     assert.equal(resumeScope({ ...state, ...change }, now), null);
   }

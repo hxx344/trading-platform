@@ -5,7 +5,7 @@ import Decimal from '../vendor/decimal.mjs';
 import { gateAuthHeaders } from '../vendor/gate.mjs';
 import { validateCredentials } from './credentials.ts';
 import { parseTiers } from './market.ts';
-import type { Account, Credentials, CrossExClient, Intent, Order, Trade, Venue } from './types.ts';
+import type { Account, Credentials, CrossExClient, EvidenceWatch, Intent, Observation, Order, Trade, Venue } from './types.ts';
 
 const HOST = 'https://api.gateio.ws';
 const PREFIX = '/api/v4/crossex/';
@@ -32,9 +32,14 @@ const REFUSED = new Set([
 ]);
 
 export class OrderRejected extends Error {}
+class ReadFailure extends Error {}
 /** Even an inconsistent order response bars an operator from later declaring it absent. */
 export class OrderEvidence extends Error {
-  constructor() { super('CrossEx 已有委托或成交证据，不能按查无处理，请核对原委托'); }
+  readonly unrelated: boolean;
+  constructor(unrelated = false) {
+    super(unrelated ? 'CrossEx 返回了其他账户或委托的记录，请重新核对' : 'CrossEx 已有委托或成交证据，不能按查无处理，请核对原委托');
+    this.unrelated = unrelated;
+  }
 }
 
 const PROOF_GUARD_MS = 120_000;
@@ -240,6 +245,96 @@ function orderSignal(data: unknown): boolean {
       .some(k => Object.hasOwn(data, k)));
 }
 
+// Recover independent lower bounds before validating the entire response. A broken price,
+// timestamp or sibling row must not erase a previously visible quantity (or vice versa).
+function usable<T>(parse: () => T): T | undefined {
+  try { return parse(); } catch { return undefined; }
+}
+
+function observation(row: Row, trade: boolean): Observation {
+  const out: Observation = {};
+  const orderId = usable(() => id(row.order_id));
+  const at = usable(() => timestamp(trade ? row.create_time : row.update_time));
+  if (orderId) out.orderId = orderId;
+  if (at) out.at = at;
+  if (trade) {
+    const tradeId = usable(() => id(row.transaction_id));
+    const price = usable(() => amount(row.price, 'positive'));
+    if (tradeId) out.tradeId = tradeId;
+    if (price) out.tradePrice = price;
+  }
+  for (const key of trade ? ['qty'] : ['executed_qty', 'last_executed_qty']) {
+    if (row[key] == null) continue;
+    const qty = usable(() => amount(row[key], 'nonnegative'));
+    if (qty && (!out.filled || cmp(qty, out.filled) > 0)) out.filled = qty;
+  }
+  if (trade || row.state === 'FILLED' || row.state === 'PARTIALLY_FILLED' || (out.filled && out.filled !== '0') ||
+      EXECUTION_FIELDS.some(key => {
+        if (row[key] == null) return false;
+        const value = usable(() => amount(row[key], key === 'fee' ? 'any' : 'nonnegative'));
+        return value !== undefined && value !== '0';
+      })) out.positive = true;
+  return out;
+}
+
+function conflicts(row: Row, watch: EvidenceWatch, trade: boolean): boolean {
+  const { intent, orderId } = watch;
+  if ((row.text != null && row.text !== intent.text) || (row.client_order_id != null && row.client_order_id !== intent.text) ||
+      (orderId && row.order_id != null && row.order_id !== orderId) ||
+      (row.symbol != null && row.symbol !== symbol(intent.venue)) || (row.side != null && row.side !== intent.side) ||
+      (row.exchange_type != null && row.exchange_type !== intent.venue) || (row.business_type != null && row.business_type !== 'FUTURE') ||
+      (row.position_side != null && row.position_side !== 'NONE') ||
+      (row.reduce_only != null && row.reduce_only !== String(intent.reduceOnly))) return true;
+  const qty = usable(() => amount(row.qty, 'positive'));
+  const price = usable(() => amount(row.price, 'positive'));
+  if (trade) {
+    // Individual fills can be smaller and better priced than the limit.
+    return Boolean((qty && cmp(qty, intent.qty) > 0) ||
+      (price && (intent.side === 'BUY' ? cmp(price, intent.price) > 0 : cmp(price, intent.price) < 0)));
+  }
+  return (row.qty != null && (!qty || cmp(qty, intent.qty) !== 0)) ||
+    (row.price != null && (!price || cmp(price, intent.price) !== 0)) ||
+    (row.type != null && row.type !== 'LIMIT') || (row.time_in_force != null && row.time_in_force !== 'FOK');
+}
+
+function observe(watch: EvidenceWatch | undefined, data: unknown, kind: 'exact' | 'detail' | 'orders' | 'trades') {
+  if (!watch) return;
+  const seen: Observation[] = [];
+  let other = false, conflict = false;
+  for (const row of Array.isArray(data) ? data : [data]) {
+    if (!isRecord(row)) continue;
+    const matches = row.text === watch.intent.text || row.client_order_id === watch.intent.text ||
+      (watch.orderId !== null && row.order_id === watch.orderId);
+    if (row.user_id != null && row.user_id !== watch.uid) { other = true; continue; }
+    if (!matches) {
+      if ((kind === 'exact' || kind === 'detail') && (row.text || row.client_order_id || row.order_id)) other = true;
+      continue;
+    }
+    if ((kind === 'detail' && row.user_id == null) || conflicts(row, watch, kind === 'trades')) {
+      // One identifier matches, another conflicts. Only veto archival; never bind the other ID or quantity.
+      seen.push({});
+      conflict = true;
+    } else seen.push(observation(row, kind === 'trades'));
+  }
+  if (seen.length) watch.record(seen);
+  if (conflict || other) throw new OrderEvidence(!seen.length);
+}
+
+async function collect(reads: Promise<unknown>[]) {
+  // Do not let a failed sibling end the read while its callbacks can still write to the ledger.
+  const settled = await Promise.allSettled(reads);
+  // A storage failure must not be masked by a simultaneous network or identity failure.
+  for (const result of settled) {
+    if (result.status === 'rejected' && !(result.reason instanceof ReadFailure || result.reason instanceof OrderEvidence)) {
+      throw result.reason;
+    }
+  }
+  return settled.map(result => {
+    if (result.status === 'rejected') throw result.reason;
+    return result.value;
+  });
+}
+
 // history_trades supports symbol/time filters, but not text. Every row must independently
 // and unambiguously identify a different order. A full page cannot prove completeness.
 function excludeTrades(data: unknown, intent: Intent, uid: string, from: number, to: number) {
@@ -263,6 +358,14 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
   expectedUid?: string): CrossExClient {
   const { key, secret } = validateCredentials(credentials);
   let uid = expectedUid;
+  function bound(watch?: EvidenceWatch, intent?: Intent, orderId?: string | null) {
+    if (!watch) return;
+    if ((uid && uid !== watch.uid) || (intent && (watch.intent.text !== intent.text ||
+        watch.intent.venue !== intent.venue || watch.intent.side !== intent.side ||
+        watch.intent.reduceOnly !== intent.reduceOnly || cmp(watch.intent.price, intent.price) !== 0 ||
+        cmp(watch.intent.qty, intent.qty) !== 0)) ||
+        (orderId && watch.orderId && orderId !== watch.orderId)) throw new OrderEvidence(true);
+  }
   async function request(path: string, query = '', payload?: Row): Promise<HttpReply & { headers: Headers }> {
     const method = payload ? 'POST' : 'GET';
     const body = payload ? JSON.stringify(payload) : undefined;
@@ -292,19 +395,22 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       if (payload && error instanceof VenueError && error.kind === 'not-sent') {
         throw new OrderRejected('CrossEx 发送前检查未通过，请求未发出');
       }
-      throw new Error(payload ? 'CrossEx 写入结果未知，请按原请求核对' : 'CrossEx 读取超时或连接异常');
+      if (payload) throw new Error('CrossEx 写入结果未知，请按原请求核对');
+      throw new ReadFailure('CrossEx 读取超时或连接异常');
     }
   }
 
   function dataOf({ data, status }: HttpReply, write = false): unknown {
     if (status === 200 || (write && status === 202)) return data;
-    if (!write && (status === 401 || status === 403)) throw new Error('CrossEx 鉴权失败，请检查密钥、权限与 IP 白名单');
-    throw new Error(write ? 'CrossEx 写入结果未知，请按原请求核对' : 'CrossEx 查询失败，请检查账户与权限');
+    if (write) throw new Error('CrossEx 写入结果未知，请按原请求核对');
+    if (status === 401 || status === 403) throw new ReadFailure('CrossEx 鉴权失败，请检查密钥、权限与 IP 白名单');
+    throw new ReadFailure('CrossEx 查询失败，请检查账户与权限');
   }
   const get = async (path: string, query?: string) => dataOf(await request(path, query));
-  async function post(path: 'orders' | 'positions/leverage', payload: Row) {
+  async function post(path: 'orders' | 'positions/leverage', payload: Row, watch?: EvidenceWatch) {
     const reply = await request(path, '', payload);
     const error = reply.data;
+    observe(watch, error, 'exact');
     if (path === 'orders' && reply.status !== 200 && reply.status !== 202 && orderSignal(error)) throw new OrderEvidence();
     if ([400, 401, 403, 422].includes(reply.status) && isRecord(error) && !('order_id' in error) &&
         typeof error.label === 'string') {
@@ -316,9 +422,10 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     return dataOf(reply, true);
   }
 
-  async function detail(key: string) {
+  async function detail(key: string, watch?: EvidenceWatch) {
     const reply = await request('orders/' + key);
     const { status, data } = reply;
+    observe(watch, data, 'detail');
     if (status === 200) return reply;
     if (orderSignal(data)) throw new OrderEvidence();
     if ([400, 404, 422].includes(status) && isRecord(data) && data.label === 'TRADE_ORDER_NOT_FOUND_ERROR' &&
@@ -326,8 +433,9 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     throw new Error('CrossEx 未能明确核实委托状态');
   }
 
-  async function historyRows(path: 'history_orders' | 'history_trades', query: string) {
+  async function historyRows(path: 'history_orders' | 'history_trades', query: string, watch?: EvidenceWatch) {
     const reply = await request(path, query);
+    observe(watch, reply.data, path === 'history_orders' ? 'exact' : 'trades');
     if (orderSignal(reply.data) || (reply.status !== 200 && Array.isArray(reply.data) && reply.data.length)) {
       throw new OrderEvidence();
     }
@@ -346,6 +454,27 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     }
     return data;
   }
+  async function list(path: 'open_orders' | 'history_orders' | 'history_trades', query: string, watch?: EvidenceWatch) {
+    const reply = await request(path, query);
+    observe(watch, reply.data, path === 'history_trades' ? 'trades' : 'orders');
+    return dataOf(reply);
+  }
+  // A replacement key has not yet proved its UID. Do not accept anonymous rows
+  // under that key until the sibling account response independently binds it.
+  async function candidateAccount(watch: EvidenceWatch) {
+    const [balance, open] = await Promise.allSettled([get('accounts'), request('open_orders')]);
+    if (open.status === 'fulfilled') {
+      const data = open.value.data;
+      if (balance.status === 'fulfilled' && isRecord(balance.value) && balance.value.user_id === watch.uid) {
+        observe(watch, data, 'orders');
+      } else if (balance.status === 'rejected' && Array.isArray(data)) {
+        observe(watch, data.filter(row => isRecord(row) && row.user_id === watch.uid), 'orders');
+      }
+    }
+    if (balance.status === 'rejected') throw balance.reason;
+    if (open.status === 'rejected') throw open.reason;
+    return [dataOf(open.value), balance.value];
+  }
   async function readLeverage() {
     const symbols = VENUES.map(symbol);
     const result = await get('positions/leverage', 'symbols=' + symbols.join(','));
@@ -360,45 +489,51 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
   }
 
   return {
-    async account() {
+    async account(watch) {
+      bound(watch);
       const at = Date.now();
-      const values = await Promise.all([
-        get('accounts'), get('positions'), get('open_orders'), readLeverage(),
-      ]);
-      const account = parseAccount(at, uid, ...values);
+      const accountReads = watch && !uid ? candidateAccount(watch) :
+        collect([list('open_orders', '', watch), get('accounts')]);
+      const [pair, positions, leverage] = await collect([accountReads, get('positions'), readLeverage()]);
+      const [open, balance] = pair as unknown[];
+      const account = parseAccount(at, uid ?? watch?.uid, balance, positions, open, leverage);
       uid = account.uid;
       return account;
     },
-    async history() {
+    async history(watch) {
+      bound(watch);
       // A bounded display window only. An absent row here cannot settle an outstanding order.
       const query = 'page=1&limit=' + HISTORY_LIMIT;
-      const [orders, trades] = await Promise.all([get('history_orders', query), get('history_trades', query)]);
+      const [orders, trades] = await collect([list('history_orders', query, watch), list('history_trades', query, watch)]);
       return {
         orders: readList(orders, uid, HISTORY_LIMIT, parseOrder),
         trades: readList(trades, uid, HISTORY_LIMIT, parseTrade),
       };
     },
-    async place(intent) {
+    async place(intent, watch) {
       try { validIntent(intent); }
       catch { throw new OrderRejected('CrossEx 委托参数不合法，委托未发出'); }
+      bound(watch, intent);
       const { side, qty, price, venue, text, reduceOnly } = intent;
       const result = await post('orders', {
         symbol: symbol(venue), text, side, qty, price, type: 'LIMIT', time_in_force: 'FOK',
         position_side: 'NONE', reduce_only: String(reduceOnly),
-      });
+      }, watch);
       try {
         check(isRecord(result) && result.text === text);
         return id(result.order_id);
       } catch { throw new OrderEvidence(); }
     },
-    async lookup(intent, orderId) {
+    async lookup(intent, orderId, watch) {
       validIntent(intent);
-      const reply = await detail(orderId == null ? intent.text : id(orderId));
+      bound(watch, intent, orderId);
+      if (watch && orderId && !watch.orderId) watch = { ...watch, orderId };
+      const reply = await detail(orderId == null ? intent.text : id(orderId), watch);
       let data = reply?.data;
       if (!reply) {
         // Gate can stop resolving a completed order by text. Only positive, unique evidence counts.
         const query = 'text=' + intent.text + (orderId == null ? '' : '&order_id=' + orderId);
-        const history = await historyRows('history_orders', query);
+        const history = await historyRows('history_orders', query, watch);
         check(Array.isArray(history));
         if (history.length === 0) return null;
         if (history.length !== 1) throw new OrderEvidence();
@@ -407,20 +542,21 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       try { return matchOrder(data, intent, uid, orderId); }
       catch { throw new OrderEvidence(); }
     },
-    async proveMissing(intent, sentAt) {
+    async proveMissing(intent, sentAt, watch) {
       validIntent(intent);
+      bound(watch, intent);
       const user = id(uid);
       const clock = proofClock(sentAt);
       clock();
-      if (await detail(intent.text)) throw new OrderEvidence();
+      if (await detail(intent.text, watch)) throw new OrderEvidence();
       // Gate signatures tolerate 60s of skew. Pad both sides of the FOK send by 120s.
       const from = sentAt - PROOF_GUARD_MS, to = sentAt + PROOF_GUARD_MS;
       const page = 'page=1&limit=' + HISTORY_LIMIT + '&from=' + from;
-      const orders = await historyRows('history_orders', page + '&to=' + clock() + '&text=' + intent.text);
+      const orders = await historyRows('history_orders', page + '&to=' + clock() + '&text=' + intent.text, watch);
       check(Array.isArray(orders), 'CrossEx 委托历史不完整');
       if (orders.length) throw new OrderEvidence();
       clock();
-      const trades = await historyRows('history_trades', page + '&to=' + to + '&symbol=' + symbol(intent.venue));
+      const trades = await historyRows('history_trades', page + '&to=' + to + '&symbol=' + symbol(intent.venue), watch);
       excludeTrades(trades, intent, user, from, to);
       clock();
     },

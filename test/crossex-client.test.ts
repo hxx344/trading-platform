@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { createClient, OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
 import { readCredentials, saveCredentials, validateCredentials } from '../src/crossex/credentials.ts';
-import type { Intent } from '../src/crossex/types.ts';
+import type { EvidenceWatch, Intent, Observation } from '../src/crossex/types.ts';
 
 const creds = { key: 'test-key', secret: 'test-secret' };
 const intent: Intent = {
@@ -69,6 +69,7 @@ function fixture(replies: Record<string, unknown> = {}, guard?: () => void, uid?
     calls.push({ method, path, query, body });
     const data = { ...fixtures, ...replies }[path];
     if (data instanceof Error) throw data;
+    if (data instanceof Promise) return data;
     return data instanceof Response ? data : Response.json(data);
   }, guard, uid);
   return { calls, client };
@@ -210,6 +211,119 @@ const missingFixture = (overrides: Record<string, unknown> = {}) => fixture({
   [detailPath]: notFound(), history_orders: [], history_trades: [], ...overrides,
 }, undefined, '19');
 const otherTrade = { ...fixtures.history_trades[0], user_id: '19', order_id: '9988', text: 'koru-other' };
+
+function tracker(orderId: string | null = null) {
+  const seen: Observation[] = [];
+  const watch: EvidenceWatch = {
+    uid: '19', intent, orderId, record(rows) {
+      assert.ok(rows.length);
+      seen.push(...rows);
+    },
+  };
+  return { watch, seen };
+}
+const knownTrade = { ...otherTrade, order_id: order.order_id, text: intent.text, qty: '0.03', price: '6.4400' };
+
+test('CrossEx observes quantity, order ID and update time independently of a rejected report', async () => {
+  const { watch, seen } = tracker();
+  const partial = { ...order, executed_qty: '0.02', last_executed_qty: '0.05', update_time: 'broken' };
+  await assert.rejects(missingFixture({ [detailPath]: partial }).client.lookup(intent, null, watch), OrderEvidence);
+  const invalid = { ...order, executed_qty: 'bad', state: 'CANCELLED', last_executed_price: '6.44' };
+  await assert.rejects(missingFixture({ history_orders: [invalid] }).client.lookup(intent, null, watch), OrderEvidence);
+  const ack = { text: intent.text, order_id: order.order_id, executed_qty: '0.01', update_time: stamp };
+  assert.equal(await missingFixture({ orders: ack }).client.place(intent, watch), order.order_id);
+  const last = { ...ack, executed_qty: '0', last_executed_amount: '0.3' };
+  await assert.rejects(missingFixture({ [detailPath]: { ...last, user_id: '19' } })
+    .client.proveMissing(intent, Date.now() - 180_000, watch), OrderEvidence);
+  assert.deepEqual(seen, [
+    { orderId: order.order_id, filled: '0.05', positive: true },
+    { orderId: order.order_id, positive: true, at: Number(stamp) },
+    { orderId: order.order_id, filled: '0.01', positive: true, at: Number(stamp) },
+    { orderId: order.order_id, filled: '0', positive: true, at: Number(stamp) },
+  ]);
+});
+
+test('CrossEx rejects unrelated identities and only vetoes archival for a conflicting original reference', async () => {
+  const { watch, seen } = tracker(order.order_id);
+  const path = 'orders/' + order.order_id;
+  for (const bad of [{ user_id: '20' }, { text: 'someone', order_id: '9000' }]) {
+    await assert.rejects(missingFixture({ [path]: { ...order, ...bad } }).client.lookup(intent, order.order_id, watch),
+      (error: Error) => error instanceof OrderEvidence && error.unrelated);
+  }
+  await assert.rejects(missingFixture({ history_trades: [{ ...knownTrade, user_id: '20' }] }).client.history(watch),
+    (error: Error) => error instanceof OrderEvidence && error.unrelated);
+  await assert.rejects(missingFixture({ orders: order }).client.place(intent, { ...watch, uid: '21' }),
+    (error: Error) => error instanceof OrderEvidence && error.unrelated);
+  assert.deepEqual(seen, []);
+  for (const mismatch of [
+    { symbol: okx }, { side: 'SELL' }, { price: '7' }, { qty: '0.2' }, { order_id: '88' },
+    { text: 'other' }, { client_order_id: 'other' }, { exchange_type: 'BINANCE' }, { reduce_only: 'true' },
+  ]) {
+    await assert.rejects(missingFixture({ [path]: { ...order, ...mismatch } }).client.lookup(intent, order.order_id, watch),
+      (error: Error) => error instanceof OrderEvidence && !error.unrelated);
+    assert.deepEqual(seen.splice(0), [{}]);
+  }
+  const early = tracker();
+  await assert.rejects(missingFixture({ [path]: { ...order, order_id: '88' } }).client.lookup(intent, order.order_id, early.watch), OrderEvidence);
+  assert.deepEqual(early.seen, [{}]);
+});
+
+test('CrossEx captures all trade observations, including duplicate IDs, before sibling and list validation', async () => {
+  const { watch, seen } = tracker(order.order_id);
+  const later = { ...knownTrade, user_id: undefined, text: undefined, qty: '0.04', price: '6.42', create_time: String(Number(stamp) + 1) };
+  await assert.rejects(missingFixture({ history_orders: [null], history_trades: [knownTrade, later] }).client.history(watch));
+  const first = { orderId: order.order_id, tradeId: '1200', at: Number(stamp), tradePrice: '6.44', filled: '0.03', positive: true };
+  assert.deepEqual(seen.splice(0), [first, { ...first, tradePrice: '6.42', filled: '0.04', at: Number(stamp) + 1 }]);
+  await assert.rejects(missingFixture({ history_trades: [null, knownTrade] }).client.history(watch));
+  assert.deepEqual(seen.splice(0), [first]);
+  await assert.rejects(missingFixture({ history_trades: [knownTrade] }).client.proveMissing(intent, Date.now() - 180_000, watch), OrderEvidence);
+  assert.deepEqual(seen.splice(0), [first]);
+  await assert.rejects(missingFixture({ history_orders: [null, order] }).client.proveMissing(intent, Date.now() - 180_000, watch), OrderEvidence);
+  assert.deepEqual(seen.splice(0), [{ orderId: order.order_id, at: Number(stamp), filled: '0.1', positive: true }]);
+});
+
+test('CrossEx waits for late evidence on sibling failures and reports before the other read settles', async () => {
+  const { watch, seen } = tracker();
+  const later = (value: unknown) => new Promise<Response>(resolve => setImmediate(() => resolve(Response.json(value))));
+  const matched = { ...open, client_order_id: intent.text, user_id: undefined };
+  await assert.rejects(missingFixture({ accounts: new Error(), open_orders: later([null, matched]) }).client.account(watch));
+  assert.deepEqual(seen.splice(0), [{ orderId: order.order_id, at: Number(stamp), filled: '0' }]);
+  await assert.rejects(missingFixture({ history_orders: new Error(), history_trades: later([knownTrade]) }).client.history(watch));
+  assert.equal(seen.splice(0)[0].tradeId, '1200');
+  let finish!: (r: Response) => void;
+  const waiting = new Promise<Response>(resolve => { finish = resolve; });
+  const read = missingFixture({ history_orders: [order], history_trades: waiting }).client.history(watch);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(seen[0]?.filled, '0.1');
+  finish(Response.json([]));
+  await read;
+});
+
+test('CrossEx never swallows a ledger callback failure', async () => {
+  const failure = new Error('ledger offline');
+  const watch = { ...tracker().watch, record: () => { throw failure; } };
+  const { client } = missingFixture({ [detailPath]: order, history_trades: [knownTrade], orders: order });
+  await assert.rejects(client.lookup(intent, null, watch), e => e === failure);
+  await assert.rejects(client.place(intent, watch), e => e === failure);
+  await assert.rejects(client.history(watch), e => e === failure);
+  await assert.rejects(missingFixture({ history_orders: new Error(), history_trades: [knownTrade] })
+    .client.history(watch), e => e === failure);
+});
+
+test('CrossEx replacement credentials require matching UID before accepting anonymous open orders', async () => {
+  const { watch, seen } = tracker();
+  const row = { ...open, client_order_id: intent.text, user_id: undefined };
+  const read = (accounts: unknown, entry: object) => fixture({
+    accounts, open_orders: [entry], positions: new Error('unavailable'),
+  }).client.account(watch);
+  await assert.rejects(read({ ...account, user_id: '20' }, row));
+  await assert.rejects(read(new Error(), row));
+  assert.equal(seen.length, 0);
+  await assert.rejects(read(account, row));
+  assert.equal(seen.splice(0)[0].orderId, order.order_id);
+  await assert.rejects(read(new Error(), { ...row, user_id: '19' }));
+  assert.equal(seen.splice(0)[0].orderId, order.order_id);
+});
 
 test('CrossEx rejects zero fills contradicted by a last execution or unreadable amounts in detail and history', async () => {
   const cancelled = {

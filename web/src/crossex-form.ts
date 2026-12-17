@@ -1,5 +1,5 @@
 import type { Account, Plan, ShortVenue, State, Venue } from '../../src/crossex/types.ts';
-import { qtyForAmount } from '../../src/crossex/pricing.ts';
+import { pricePlan, qtyForAmount } from '../../src/crossex/pricing.ts';
 import Decimal from '../../src/vendor/decimal.mjs';
 
 export const VENUE: Record<Venue, string> = { GATE: 'Gate', BINANCE: 'Binance', OKX: 'OKX' };
@@ -14,6 +14,7 @@ const refusalHints = new Map([
   ['KORU 仍有挂单，请先核对', '请先核对 KORU 挂单。'],
   ['实际持仓与本模块成交不符，禁止操作外部仓位', '实际持仓与本模块记录不一致，请先核对。'],
   ['账户或剩余股数已变化，请重新核对', '账户或剩余股数已变，请重新核对。'],
+  ['暂停后任务已变化，请重新确认继续执行', '暂停后任务已更新，请核实最新进度再继续。'],
   ['当前杠杆已变化，请重新核对', '当前杠杆已变，请核对最新倍数。'],
   ['实际杠杆已变化，请重新核对', '杠杆读数已变，请重新核对。'],
   ['无有效档位或目标杠杆超过首档上限', '请检查当前风险档位和首档杠杆上限。'],
@@ -75,20 +76,33 @@ export function canSettleLeverage(state: State, now: number) {
 export function canArchiveMissing(state: State, now: number) {
   const { job, account, absentAfter } = state;
   return job?.status === 'review' && !!job.pending && Number.isFinite(absentAfter) && absentAfter !== null &&
-    !state.pendingId && state.pendingFill === '0' && now >= absentAfter && now < absentAfter - 120000 + 86400000 &&
+    !state.pendingId && !state.pendingPositive && !state.pendingConflict && state.pendingFill === '0' &&
+    now >= absentAfter && now < absentAfter - 120000 + 86400000 &&
     !!account && !state.accountError && now >= account.at && now < account.at + 6000 && account.openOrders.length === 0 &&
     (Object.keys(VENUE) as Venue[]).every(v => new Decimal(account.positions[v]).isZero());
+}
+
+/** Only a synchronized, reconciled pair can describe the next batch of this exact job. */
+export function remainingMargin(state: State, now: number) {
+  const { job, account, market } = state;
+  if (!job || job.plan.action !== 'open' || !['running', 'paused'].includes(job.status) ||
+      job.pending || !account || state.accountError || market.short.venue !== job.plan.short ||
+      ownershipError(state, job.plan)) return null;
+  const pricing = pricePlan(market, job.plan, now, account, job.done);
+  if (pricing.expiresAt <= now || (pricing.errors.length && !pricing.waitForSpread) || !pricing.requiredMargin) return null;
+  return { qty: new Decimal(job.plan.qty).minus(job.done).toFixed(), margin: pricing.requiredMargin };
 }
 
 export function resumeScope(state: State, now: number) {
   const { job, account } = state;
   if (!job || job.status !== 'paused' || job.pending || !account?.uid || state.accountError ||
+      !Number.isSafeInteger(state.revision) || state.revision < 0 ||
       !Number.isSafeInteger(account.at) || now < account.at || now >= account.at + 6000 ||
       account.openOrders.length) return null;
   if (job.plan.action === 'open' && (state.pendingLeverage || account.openBlocked)) return null;
   const remaining = new Decimal(job.plan.qty).minus(job.done);
   if (!remaining.gt(0) || ownershipError(state, { ...job.plan, qty: remaining.toFixed() })) return null;
-  return { uid: account.uid, remaining: remaining.toFixed() };
+  return { uid: account.uid, remaining: remaining.toFixed(), revision: state.revision };
 }
 
 export function toClose(state: Pick<State, 'owned'>, short: ShortVenue): Partial<Draft> {

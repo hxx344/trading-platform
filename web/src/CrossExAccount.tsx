@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { Job, Order, State, Venue } from '../../src/crossex/types.ts';
 import Decimal from '../../src/vendor/decimal.mjs';
-import { availableToClose, canArchiveMissing, canSettleLeverage, num, resumeScope, summary, toClose, VENUE } from './crossex-form.ts';
+import { availableToClose, canArchiveMissing, canSettleLeverage, num, remainingMargin, resumeScope, summary, toClose, VENUE } from './crossex-form.ts';
 import { Callout, TableEmpty } from './StateViews.tsx';
 import { stamp } from './labels.ts';
 import { Metric } from './CrossExMarket.tsx';
@@ -16,6 +16,7 @@ export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: S
   const { plan, status, pending } = job;
   const locked = vm.unavailable || vm.busy;
   const review = status === 'review';
+  const remaining = vm.unavailable ? null : remainingMargin(state, vm.now);
   const residual = new Decimal(state.owned.GATE).plus(state.owned[plan.short]);
   const canClose = !vm.busyJob && availableToClose(state, plan.short);
   function fillClose() {
@@ -41,14 +42,17 @@ export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: S
         {job.nextAt && status === 'running' ? <span>下次检查 {stamp(job.nextAt)} · 有效至 {stamp(job.validUntil)}</span> : null}
       </div>
       <progress aria-label="双腿成交进度" value={Number(job.done)} max={Number(plan.qty)} />
+      {remaining && <p>本任务剩余 {remaining.qty} 股，含缓冲所需保证金 {num(remaining.margin, 2)} USDT。</p>}
       <p className={review ? 'err' : ''} role="status">{job.message}</p>
       {status === 'paused' && !resumeScope(state, vm.now) && <Callout tone="warning">请核对最新账户、委托和持仓。未核实前不能继续执行。</Callout>}
       {review && !pending && !residual.isZero() && <Callout tone="error">本模块有{residual.gt(0) ? '多' : '空'}头残腿 {residual.abs().toFixed()} 股。请先核对原委托与实际仓位，再到 CrossEx 人工处理风险。确认三腿均已空仓后，选择「已在外部全平」。</Callout>}
-      {pending && <Callout tone="warning">
+      {pending && <Callout tone={state.pendingConflict ? 'error' : 'warning'}>
         <p>待查 {VENUE[pending.venue]} {side[pending.side]} {pending.qty} 股，限价 {pending.price}，原号 {pending.text}，订单号 {state.pendingId ?? '待核实'}。</p>
-        <p>已知成交下限 {state.pendingFill} 股，未计入本模块已确认持仓。净敞口待核，核对前请勿重复发送。</p>
+        <p>{state.pendingConflict ? '委托或成交回报冲突，无法确认成交数量，不能结清，请到 CrossEx 核实'
+          : state.pendingPositive && state.pendingFill === '0' ? '有成交迹象，数量待核'
+            : '已知成交下限 ' + state.pendingFill + ' 股'}。此委托未计入本模块已确认持仓。净敞口待核，核对前请勿重复发送。</p>
       </Callout>}
-      {review && pending && state.absentAfter != null && <div className="cx-line">
+      {review && pending && !state.pendingPositive && !state.pendingConflict && state.absentAfter != null && <div className="cx-line">
         <span>{stamp(state.absentAfter)} 起可尝试归档。须在委托发出 24 小时内核实从未创建、三腿全空且无挂单。</span>
         <button className="button danger" disabled={locked || !canArchiveMissing(state, vm.now)}
           onClick={() => void vm.control('archive-missing')}>归档查无委托</button>

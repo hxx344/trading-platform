@@ -2,10 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
 import { OrderEvidence, OrderRejected } from './client.ts';
 import { D, isFlat, matched, requireCurrent, requireOwned, requirePlan } from './guards.ts';
-import { conflict, flat, type Book, type Ledger } from './ledger.ts';
+import { rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
+import { conflict, emptyEvidence, flat, type Book, type Ledger } from './ledger.ts';
 import type { MarketFeed } from './market.ts';
 import { checkHedge, pricePlan } from './pricing.ts';
-import type { CrossExClient, Intent, Job, Order, Trade } from './types.ts';
+import type { CrossExClient, Intent, Job, Order } from './types.ts';
 
 export interface Runtime {
   book: Book;
@@ -29,25 +30,13 @@ export function markRestart(book: Book, now: number) {
 }
 
 function recordTerminal(book: Book, order: Order, now: number) {
-  const current = book.state, intent = current.job?.pending;
-  if (!intent || !order.terminal || order.text !== intent.text || order.venue !== intent.venue
-    || order.side !== intent.side || order.reduceOnly !== intent.reduceOnly
-    || !new D(order.qty).eq(intent.qty) || !new D(order.price).eq(intent.price)
-    || !new D(order.filled).gte(current.pendingFill) || new D(order.filled).gt(intent.qty)
-    || !Number.isSafeInteger(order.at) || order.at < (current.pendingUpdate ?? 0)
-    || (current.pendingId !== null && current.pendingId !== order.id)) {
-    throw conflict('委托身份、数量或回执与本地记录不符，请人工核对');
-  }
   book.update(s => {
     const job = s.job!;
     const filled = new D(order.filled);
     s.owned[order.venue] = new D(s.owned[order.venue]).plus(order.side === 'BUY' ? filled : filled.neg()).toFixed();
     job.pending = null;
-    s.pendingId = null;
-    s.pendingFill = '0';
+    Object.assign(s, emptyEvidence());
     s.pendingAt = null;
-    s.pendingUpdate = 0;
-    s.orderEvidence = false;
     job.lastOrders = [order, ...job.lastOrders].slice(0, 20);
     job.updatedAt = now;
     if (order.venue !== 'GATE' && filled.gt(0)) {
@@ -59,27 +48,20 @@ function recordTerminal(book: Book, order: Order, now: number) {
 
 // Both the normal flow and a restart use this same one-way settlement. Never resubmit on a missing answer.
 async function resolvePending(runtime: Runtime, client: CrossExClient): Promise<Order> {
-  const intent = runtime.book.state.job!.pending!;
+  const { book } = runtime;
+  const watch = watchEvidence(book)!;
   for (let i = 0; i < 3; i++) {
     if (i) await runtime.pause(i * 250);
-    const order = await client.lookup(intent, runtime.book.state.pendingId).catch(error => {
-      if (error instanceof OrderEvidence) runtime.book.update(s => { s.orderEvidence = true; });
+    const order = await client.lookup(watch.intent, watch.orderId, watch).catch(error => {
+      if (error instanceof OrderEvidence && !error.unrelated) watch.record([{}]);
       throw error;
     });
-    if (order?.terminal) {
-      recordTerminal(runtime.book, order, runtime.now());
+    if (!order) continue;
+    rememberEvidence(watch, [order]);
+    validateReport(book, order);
+    if (order.terminal) {
+      recordTerminal(book, order, runtime.now());
       return order;
-    }
-    if (order) {
-      // A later zero-fill report cannot supersede previously observed execution evidence.
-      const { pendingFill, pendingId, pendingUpdate = 0 } = runtime.book.state;
-      if ((pendingId && order.id !== pendingId) || new D(order.filled).lt(pendingFill)
-        || !Number.isSafeInteger(order.at) || order.at < pendingUpdate) throw conflict('委托回报与先前成交证据矛盾');
-      if (!pendingId || new D(order.filled).gt(pendingFill) || order.at > pendingUpdate) runtime.book.update(s => {
-        s.pendingId = order.id;
-        s.pendingFill = order.filled;
-        s.pendingUpdate = order.at;
-      });
     }
   }
   throw conflict('委托结果未确认，请按原编号核对，未重发');
@@ -92,24 +74,28 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent) {
     s.job!.pending = intent;
     s.job!.updatedAt = now();
     s.pendingAt = s.job!.updatedAt;
-    s.pendingUpdate = 0;
-    s.orderEvidence = false;
+    Object.assign(s, emptyEvidence());
     s.job!.message = '核对 ' + intent.venue + ' 委托';
-    s.pendingId = null;
-    s.pendingFill = '0';
   });
+  const watch = watchEvidence(book)!;
   let id: string | undefined;
-  try {
-    id = await client.place(intent);
-  } catch (error) {
+  try { id = await client.place(intent, watch); }
+  catch (error) {
+    if (book.blocked || book.state.job?.pending?.text !== intent.text) throw error;
     if (error instanceof OrderRejected) {
+      if (book.state.orderEvidence || book.state.pendingId) throw conflict('委托拒绝与已见证据不符，保留原号');
       book.update(s => { s.job!.pending = null; s.pendingAt = null; });
       throw conflict(error.message);
     }
-    if (error instanceof OrderEvidence) book.update(s => { s.orderEvidence = true; });
+    if (error instanceof OrderEvidence) {
+      if (!error.unrelated) watch.record([{}]);
+      throw conflict('委托受理回执无法匹配，保留原号');
+    }
     // A disconnected POST may already have filled. Its original text is durable.
   }
-  if (id) book.update(s => { s.pendingId = id; });
+  if (book.blocked || book.state.job?.pending?.text !== intent.text ||
+      (id && watch.orderId && watch.orderId !== id)) throw conflict('受理号与已见委托不符，保留原号');
+  if (id) watch.record([{ orderId: id }]);
   return resolvePending(runtime, client);
 }
 
@@ -141,29 +127,6 @@ export function absentAfter(state: Ledger) {
     at !== null && Number.isSafeInteger(at) ? at + SETTLEMENT_DELAY : null;
 }
 
-// Display reads cannot authorize a fill. A matching row can only narrow recovery:
-// persist positive evidence so a later empty lookup can never justify archival.
-export function rememberEvidence(book: Book, orders: readonly Order[], trades: readonly Trade[] = []) {
-  const { job, orderEvidence, pendingFill, pendingId, pendingUpdate = 0 } = book.state;
-  const intent = job?.pending;
-  if (!intent) return;
-  const seen = orders.filter(row => row.text === intent.text || row.id === pendingId);
-  const fills = trades.filter(row => row.text === intent.text || row.orderId === pendingId);
-  if (!seen.length && !fills.length) return;
-  const ids = new Set([...seen.map(row => row.id), ...fills.flatMap(row => row.orderId ?? [])]);
-  const id = pendingId ?? (ids.size === 1 ? [...ids][0] : null);
-  // The display window can repeat on every refresh. Use its highest known subtotal, never add it twice.
-  const subtotal = fills.reduce((sum, row) => sum.plus(row.qty), new D(0));
-  const maximum = D.max(pendingFill, subtotal, ...seen.map(row => row.filled));
-  const latest = Math.max(pendingUpdate, ...seen.map(row => row.at));
-  if (!orderEvidence || maximum.gt(pendingFill) || latest > pendingUpdate || id !== pendingId) book.update(s => {
-    s.orderEvidence = true;
-    s.pendingId = id;
-    s.pendingFill = maximum.toFixed();
-    s.pendingUpdate = latest;
-  });
-}
-
 // The explicit archive path is unavailable if ANY previous lookup saw a live order,
 // an exchange ID or fill. Missing public history, network failures and position deltas
 // cannot prove a negative. The original job can never be resumed after archival.
@@ -174,16 +137,17 @@ export async function verifyMissing({ book, now, client, pause }: Runtime, text:
     throw conflict('未决原号不符、仍在等待期或已有受理证据，不能归档');
   }
   const intent = job.pending;
+  const watch = watchEvidence(book)!;
   const verify = async () => {
     const api = client();
     if (now() < after || now() - pendingAt > 86_400_000) throw conflict('已超出委托查无核实窗口');
-    try { await api.proveMissing(intent, pendingAt); }
+    try { await api.proveMissing(intent, pendingAt, watch); }
     catch (error) {
-      if (error instanceof OrderEvidence) book.update(s => { s.orderEvidence = true; });
+      if (error instanceof OrderEvidence && !error.unrelated) watch.record([{}]);
       throw conflict('无法完整证明原委托未创建，请保留原号并继续核对');
     }
-    const account = await api.account();
-    rememberEvidence(book, account.openOrders);
+    const account = await api.account(watch);
+    if (account.uid === binding.uid) rememberEvidence(watch, account.openOrders);
     requireCurrent(account, now());
     if (account.uid !== binding.uid || !isFlat(account.positions) || account.at < after) {
       throw conflict('须同一专用账户三份合约全部空仓');
@@ -200,6 +164,10 @@ export async function verifyMissing({ book, now, client, pause }: Runtime, text:
   return {
     message,
     change(s: Ledger) {
+      if (s.job?.id !== job.id || s.job.pending?.text !== intent.text || s.binding?.uid !== binding.uid ||
+        absentAfter(s) !== after || now() < after || now() - pendingAt > 86_400_000) {
+        throw conflict('归档前出现新证据，须再次核实原号');
+      }
       s.job!.pending = null;
       s.pendingAt = null;
       s.inBatch = false;

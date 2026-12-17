@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react';
 import {
-  acknowledgeTradeRequest, parsePendingTradeRequests, pendingTradeRequests,
+  acknowledgeTradeRequest, scopeLegacyCrossEx, sessionPending,
   readTradeRequest, watchPendingTradeRequests, type PendingDomainRequest,
 } from './domain-trade-requests.ts';
 import type { TradeRequestResolution } from '../../src/trade-request.ts';
 
-type Domain = Parameters<typeof pendingTradeRequests>[0];
+type Domain = Parameters<typeof sessionPending>[0];
 const operations: Record<string, string> = {
   start: '启动', pause: '暂停', resume: '继续', cancel: '结束',
   control: '任务控制', setup: '账户配置', leverage: '设置杠杆', 'settle-leverage': '核实杠杆',
@@ -24,17 +24,21 @@ const operations: Record<string, string> = {
 
 type Check = PendingDomainRequest & { resolution?: TradeRequestResolution };
 
-export function DomainTradeRecovery({ domain, onAcknowledged, onSeal }: {
+export function DomainTradeRecovery({ domain, sessionScope, onAcknowledged, onSeal }: {
   domain: Domain;
+  sessionScope?: string;
   onAcknowledged?: () => void;
   onSeal?: (operation: string, requestId: string) => void;
 }) {
   const [revision, setRevision] = useState(0);
-  const [checks, setChecks] = useState<Check[]>(() => parsePendingTradeRequests(pendingTradeRequests(domain)));
+  const [checks, setChecks] = useState<Check[]>(() => sessionPending(domain, sessionScope));
+  useEffect(() => {
+    if (domain === 'crossex' && sessionScope) scopeLegacyCrossEx(sessionScope);
+  }, [domain, sessionScope]);
   useEffect(() => watchPendingTradeRequests(domain, () => setRevision(value => value + 1)), [domain]);
   useEffect(() => {
     const controller = new AbortController();
-    const pending = parsePendingTradeRequests(pendingTradeRequests(domain));
+    const pending = sessionPending(domain, sessionScope);
     setChecks(pending);
     void Promise.all(pending.map(async item => ({
       ...item,
@@ -42,10 +46,11 @@ export function DomainTradeRecovery({ domain, onAcknowledged, onSeal }: {
         .catch(() => ({ state: 'unavailable' as const })),
     }))).then(results => { if (!controller.signal.aborted) setChecks(results); });
     return () => controller.abort();
-  }, [domain, revision]);
+  }, [domain, sessionScope, revision]);
 
   if (!checks.length) return null;
   return <div aria-label="交易回执" role="status">
+    {domain === 'crossex' && <p className="vl-note">待核原号保留在此标签页，按登录会话分别核对。</p>}
     {checks.map(({ operation, requestId, resolution, volatile }) => <p className="vl-note" key={requestId}>
       <strong>{operations[operation] ?? operation}</strong>{' '}
       {resolution?.state === 'accepted' ? `已受理（${resolution.receipt.reference.id}），业务进度见页面状态。`
@@ -55,7 +60,7 @@ export function DomainTradeRecovery({ domain, onAcknowledged, onSeal }: {
       <span className="muted">请求 {requestId}{volatile && ' · 编号仅在当前页面保留'}</span>{' '}
       {resolution?.state === 'accepted' || resolution?.state === 'rejected'
         ? <button type="button" className="button secondary" onClick={() => {
-          if (acknowledgeTradeRequest(domain, requestId)) onAcknowledged?.();
+          if (acknowledgeTradeRequest(domain, requestId, sessionScope)) onAcknowledged?.();
         }}>已核对</button>
         : <button type="button" className="button secondary" onClick={() => setRevision(value => value + 1)}>查询原回执</button>}
       {domain === 'crossex' && onSeal && (resolution?.state === 'unavailable' || resolution?.state === 'unknown') &&

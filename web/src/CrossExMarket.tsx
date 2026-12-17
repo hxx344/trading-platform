@@ -64,7 +64,7 @@ function capacity(quote: Quote, now: number) {
   return quote.capacity === null ? '未列低容量' : num(quote.capacity, 2);
 }
 
-export function Risk({ market, pricing, now, live }: { market: Market; pricing: Pricing | null; now: number; live: boolean }) {
+export function Risk({ market, pricing, now, live, busyJob }: { market: Market; pricing: Pricing | null; now: number; live: boolean; busyJob: boolean }) {
   const { gate, short } = market;
   const risk = (q: Quote) => q.venue === 'GATE' ? pricing?.gate : pricing?.short;
   const leverage = (value?: string) => value ? value + '×' : '—';
@@ -81,7 +81,7 @@ export function Risk({ market, pricing, now, live }: { market: Market; pricing: 
     ['最低金额 / 价格步长', q => num(q.rule?.minNotional) + ' / ' + num(q.rule?.tick, 8)],
   ];
   return <section className="panel cx-risk">
-    <div className="panel-heading"><h2>全仓保证金与限额</h2><small className="muted">计划总量 · 两腿相加 · USDT</small></div>
+    <div className="panel-heading"><h2>全仓保证金与限额</h2><small className="muted">草稿总量 · 两腿相加 · USDT</small></div>
     <div className="cx-metrics">
       <Metric name="挂单初始 IM" value={num(pricing?.orderIM, 2)} />
       <Metric name="持仓初始 IM" value={num(pricing?.positionIM, 2)} />
@@ -90,7 +90,8 @@ export function Risk({ market, pricing, now, live }: { market: Market; pricing: 
     </div>
     <div className="panel-body">
       {pricing && now >= pricing.expiresAt && <Callout tone="warning">行情、账户或规则已过期，等待下一次刷新。</Callout>}
-      <div className="cx-line"><span>剩余开仓所需保证金（含缓冲）</span><b>{num(pricing?.requiredMargin, 2)} USDT</b></div>
+      {busyJob ? <small className="muted">按委托草稿总量试算。任务进度单独核对，未决时不估算剩余保证金。</small>
+        : <div className="cx-line"><span>草稿开仓估算（含缓冲）</span><b>{num(pricing?.requiredMargin, 2)} USDT</b></div>}
       <table className="cx-compare">
         <thead><tr><th>CrossEx 规则</th><th>Gate 多</th><th>{VENUE[short.venue]} 空</th></tr></thead>
         <tbody>{rows.map(([label, show]) => <tr key={label}><th>{label}</th><td>{show(gate)}</td><td>{show(short)}</td></tr>)}</tbody>

@@ -1,10 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Control, Credentials, Job, Preview, Receipt, State, Venue } from '../../src/crossex/types.ts';
 import { pricePlan } from '../../src/crossex/pricing.ts';
 import { api, ApiError, writeTradeRequest } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import {
-  acknowledgeTradeRequest, confirmedDomainTrade, parsePendingTradeRequests, pendingTradeRequests,
+  acknowledgeTradeRequest, confirmedDomainTrade, sessionPending, validSessionScope,
   scopedStopQuestion, submitDomainTrade, type ScopedTradeStop,
 } from './domain-trade-requests.ts';
 import { readAccessDenied } from './live-resource.ts';
@@ -39,8 +39,17 @@ export function useCrossEx(onExpired: () => void, retired: boolean) {
   const job = state?.job;
   const accountId = account?.uid;
   const busyJob = active(job);
-  const unavailable = retired || status !== 'ready' || !receivedAt || clock - receivedAt > 12000;
+  const sessionScope = state?.sessionScope;
+  const unavailable = retired || status !== 'ready' || !receivedAt || clock - receivedAt > 12000 || !validSessionScope(sessionScope);
   const [preview, setPreview] = useState<Preview | null>(null);
+  const previousScope = useRef(sessionScope);
+  useLayoutEffect(() => {
+    if (!sessionScope || sessionScope === previousScope.current) return;
+    previousScope.current = sessionScope;
+    revision.current++;
+    setBanner(null);
+    setPreview(null);
+  }, [sessionScope]);
   useEffect(() => { setPreview(null); }, [accountId, state?.bindingVersion, state?.pendingLeverage?.requestId, job?.id, unavailable]);
 
   function edit(patch: Partial<Draft>) {
@@ -91,13 +100,15 @@ export function useCrossEx(onExpired: () => void, retired: boolean) {
 
   async function write(operation: Operation, body: Record<string, unknown>, stop?: ScopedTradeStop) {
     if (!dialog.isAlive()) return;
+    if (!sessionScope || latest.current.state?.sessionScope !== sessionScope) throw new Error('登录会话已变化，请重新确认');
     const token = revision.current;
     setPreview(null);
     let sent = '', hint: string | undefined;
     const send = async (requestId: string) => {
+      if (latest.current.state?.sessionScope !== sessionScope) throw new Error('登录会话已变化，请重新确认');
       sent = requestId;
       try {
-        return await writeTradeRequest<Receipt>(`/api/crossex/${operation}`, { ...body, requestId, confirm: true }, { timeoutMs: 30000 });
+        return await writeTradeRequest<Receipt>(`/api/crossex/${operation}`, { ...body, requestId, sessionScope, confirm: true }, { timeoutMs: 30000 });
       } catch (error) {
         if (error instanceof ApiError) {
           if (error.status === 401) onExpired();
@@ -108,7 +119,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean) {
     };
     try {
       const result = await submitDomainTrade<Receipt>('crossex', operation, send,
-        { accepts: value => typeof value?.message === 'string' && !!value.message, stop });
+        { accepts: value => typeof value?.message === 'string' && !!value.message, stop, sessionScope });
       if (token === revision.current && result.state !== 'cancelled') {
         setBanner({ tone: 'info', text: result.state === 'submitted' ? result.value.message : confirmedDomainTrade(result.requestId) });
       }
@@ -197,7 +208,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean) {
 
   const seal = (operation: string, requestId: string) => perform(async () => {
     const outstanding = () => {
-      const matching = parsePendingTradeRequests(pendingTradeRequests('crossex')).filter(item => item.requestId === requestId);
+      if (latest.current.state?.sessionScope !== sessionScope) return false;
+      const matching = sessionPending('crossex', sessionScope).filter(item => item.requestId === requestId);
       return matching.length === 1 && matching[0].operation === operation;
     };
     if (unavailable || !outstanding()) return;
@@ -206,13 +218,13 @@ export function useCrossEx(onExpired: () => void, retired: boolean) {
     if (!await dialog.confirm(text, { title: '封存未到达的原号', confirmLabel: '确认核查并封存', tone: 'danger' })) return;
     if (!dialog.isAlive() || latest.current.unavailable || !outstanding()) return;
     const token = revision.current;
-    const result = await api<{state: string}>('/api/crossex/seal', { body: { requestId, operation, confirm: true } })
+    const result = await api<{state: string}>('/api/crossex/seal', { body: { requestId, operation, sessionScope, confirm: true } })
       .catch(error => {
         if (error instanceof ApiError && error.status === 401) onExpired();
         throw new Error('无法核实原请求或请求仍在处理中，已保留原号');
       });
     if (result?.state !== 'accepted' && result?.state !== 'rejected') throw new Error('无法确认封存结果，已保留原号');
-    if (outstanding() && !acknowledgeTradeRequest('crossex', requestId)) throw new Error('原号已核实，本地回执未能清除，请重新核对');
+    if (outstanding() && !acknowledgeTradeRequest('crossex', requestId, sessionScope)) throw new Error('原号已核实，本地回执未能清除，请重新核对');
     if (token !== revision.current) return;
     setBanner({ tone: 'info', text: result.state === 'accepted' ? confirmedDomainTrade(requestId) : '原请求未受理，已封存原号 ' + requestId });
     await refresh();
@@ -257,8 +269,9 @@ export function useCrossEx(onExpired: () => void, retired: boolean) {
       if (current.unavailable || !current.state || !same(current.state)) throw new Error('任务状态已变化，请重新核对');
       if (resume) {
         const fresh = resumeScope(current.state, current.now);
-        if (current.state.bindingVersion !== state?.bindingVersion || resume.uid !== fresh?.uid || resume.remaining !== fresh.remaining) {
-          throw new Error('账户或剩余股数已变化，请重新核对');
+        if (current.state.bindingVersion !== state?.bindingVersion || resume.uid !== fresh?.uid ||
+            resume.remaining !== fresh.remaining || resume.revision !== fresh.revision) {
+          throw new Error('账户、任务或剩余股数已变化，请重新核对');
         }
       }
       await write('control', body);

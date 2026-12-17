@@ -16,7 +16,7 @@ import {
 import type { CalloutTone } from './StateViews.tsx';
 
 type Operation = 'setup' | 'leverage' | 'settle-leverage' | 'start' | 'control';
-type Banner = { tone: CalloutTone; text: string };
+type Banner = { tone: CalloutTone; text: string; untilRevisionChanges?: number };
 const errorText = (e: unknown) => e instanceof Error ? e.message : '请求失败，请核对服务状态';
 const active = (job: Job | null | undefined) => !!job && ['running', 'paused', 'review'].includes(job.status);
 
@@ -122,7 +122,9 @@ export function useCrossEx(onExpired: () => void, retired: boolean) {
       const result = await submitDomainTrade<Receipt>('crossex', operation, send,
         { accepts: value => typeof value?.message === 'string' && !!value.message, stop, sessionScope });
       if (token === revision.current && result.state !== 'cancelled') {
-        setBanner({ tone: 'info', text: result.state === 'submitted' ? result.value.message : confirmedDomainTrade(result.requestId) });
+        // After a leverage write, the newer ledger notice supersedes even a delayed acceptance receipt.
+        setBanner({ tone: 'info', text: result.state === 'submitted' ? result.value.message : confirmedDomainTrade(result.requestId),
+          untilRevisionChanges: operation === 'leverage' || operation === 'settle-leverage' ? state?.revision : undefined });
       }
     } catch (error) {
       const refusal = confirmedRefusal(sent, hint, error);
@@ -194,6 +196,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean) {
     const fresh = current.state && leverageDraft(current.state, venue, value, current.serverNow());
     if (current.unavailable || current.state?.bindingVersion !== state.bindingVersion ||
         fresh?.request?.uid !== request.uid || fresh.request.revision !== request.revision ||
+        fresh.request.positionVersion !== request.positionVersion ||
         fresh.request.expectedPosition !== request.expectedPosition || fresh.request.expectedLeverage !== request.expectedLeverage) {
       throw new Error(fresh?.error ?? '账户、任务、持仓或杠杆已变化，请重新确认');
     }
@@ -211,11 +214,12 @@ export function useCrossEx(onExpired: () => void, retired: boolean) {
     const current = latest.current;
     if (current.unavailable || current.state?.bindingVersion !== state.bindingVersion || current.state.revision !== state.revision ||
         current.state.pendingLeverage?.requestId !== requestId || current.state.account?.uid !== account.uid ||
-        current.state.account.positions[venue] !== account.positions[venue] ||
+        current.state.account.positionVersion !== account.positionVersion || current.state.account.positions[venue] !== account.positions[venue] ||
         current.state.account.leverage[venue] !== observed || !canSettleLeverage(current.state, current.serverNow())) {
       throw new Error('账户、任务、持仓或实际杠杆已变化，请重新核对');
     }
-    await write('settle-leverage', { pendingRequestId: requestId, uid: account.uid, observed, revision: state.revision });
+    await write('settle-leverage', { pendingRequestId: requestId, uid: account.uid, observed,
+      revision: state.revision, positionVersion: account.positionVersion });
   });
 
   const seal = (operation: string, requestId: string) => perform(async () => {
@@ -292,7 +296,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean) {
 
   return {
     draft, edit, estimate, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
-    state, resource, busy, stopBusy: halting || retired, banner, busyJob, unavailable, now, deny, setup, leverage, settleLeverage, control, seal,
+    state, resource, busy, stopBusy: halting || retired, busyJob, unavailable, now, deny, setup, leverage, settleLeverage, control, seal,
+    banner: banner?.untilRevisionChanges === undefined || banner.untilRevisionChanges === state?.revision ? banner : null,
   };
 }
 

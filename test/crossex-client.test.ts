@@ -145,6 +145,26 @@ test('CrossEx reads all three actual leverages, signed positions, specific tiers
   assert.deepEqual(history.orders.map(o => [o.id, o.filled, o.average]), [[order.order_id, '0.1', '6.44']]);
 });
 
+test('CrossEx 持仓上限与身份只认非零实仓，换仓可检测，乱序和坏上限不影响只减读仓', async () => {
+  const long = { ...position, position_id: 'old-id', create_time: stamp, max_leverage: '10.0' };
+  const short = { ...fixtures.positions[1], position_id: 'short-id' };
+  const read = (positions: unknown[]) => fixture({ positions }).client.account();
+  const before = await read([long, short]);
+  assert.deepEqual(before.positionMaxLeverage, { GATE: '10' });
+  assert.match(before.positionVersion!, /^[a-f0-9]{64}$/);
+  assert.ok(!JSON.stringify(before).includes('old-id'));
+  const reordered = await read([short, { ...long, max_leverage: 'bad' }]);
+  assert.equal(reordered.positionVersion, before.positionVersion);
+  assert.equal(reordered.positionMaxLeverage?.GATE, null);
+  assert.deepEqual(reordered.positions, before.positions);
+  assert.notEqual((await read([{ ...long, position_id: 'new-id' }, short])).positionVersion, before.positionVersion);
+  assert.notEqual((await read([long, { ...short, create_time: stamp }])).positionVersion, before.positionVersion);
+  const empty = await read([{ ...long, position_qty: '0' }]);
+  assert.equal(empty.positionVersion, undefined);
+  assert.equal(empty.positionMaxLeverage, undefined);
+  await assert.rejects(read([{ ...long, leverage: '5' }, short]), /持仓与实时杠杆不一致/);
+});
+
 test('CrossEx rejects incomplete or mismatched private evidence and flags low margin without hiding positions', async () => {
   for (const override of [
     { accounts: { ...account, user_id: '20' } }, { accounts: { ...account, account_mode: 'ISOLATED_EXCHANGE' } },

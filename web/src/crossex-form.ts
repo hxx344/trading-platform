@@ -28,6 +28,7 @@ for (const message of [
   '账户、任务或持仓已变化，请重新确认杠杆', '请先切换到目标合约对应的空腿行情', '账户现场已过期，请重新核对',
   '合约规则或风险档位缺失或过期', '标记价缺失或过期', '账户保证金率不足，暂不能带仓调整杠杆', '实际持仓超出风险档位',
   '目标杠杆须为 1 至 999 的整数', '当前杠杆无效，请重新核对', '目标杠杆超过当前风险档位上限', '可用保证金不足以降低杠杆',
+  '持仓杠杆上限无效，请刷新后核对',
 ]) refusalHints.set(message, message + '。');
 export function refusalHint(status: number, code: string | undefined, text: string) {
   return status === 409 && code === 'precondition_failed' ? refusalHints.get(text) : undefined;
@@ -96,7 +97,8 @@ export function leverageDraft(state: State, venue: Venue, target: string, now: n
     check.additionalIM && check.additionalIM !== '0' &&
       '预计新增初始保证金 ' + new Decimal(check.additionalIM).toDecimalPlaces(4, Decimal.ROUND_CEIL).toFixed() + ' USDT',
   ].filter(Boolean).join(' · ');
-  const request = error ? null : { venue, leverage: target, uid: account.uid, expectedLeverage, expectedPosition, revision };
+  const request = error ? null : { venue, leverage: target, uid: account.uid, expectedLeverage, expectedPosition, revision,
+    ...(account.positionVersion && { positionVersion: account.positionVersion }) };
   return { error, detail, request };
 }
 

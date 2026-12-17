@@ -223,6 +223,14 @@ test('调杠杆按目标腿标记名义额取专属档，超过边界一个最�
   account.risks.BINANCE = parseTiers([tier(1, 0, 1518, '0.01', 0, 20), tier(2, 1518, 2000, '0.02', 0, 10)]);
   const check = (target = '20') => leverageCheck(market, account, 'BINANCE', target, now);
   assert.deepEqual(check(), { error: null, maxLeverage: '20', additionalIM: '0' });
+  account.positionMaxLeverage = { BINANCE: '25' };
+  assert.equal(check().maxLeverage, '20');
+  account.positionMaxLeverage.BINANCE = '10';
+  assert.equal(check().maxLeverage, '10');
+  assert.match(check().error!, /上限/);
+  account.positionMaxLeverage.BINANCE = null;
+  assert.match(check('10').error!, /上限无效/);
+  delete account.positionMaxLeverage;
   market.short.mark = '10.000000000000000000000001';
   assert.match(check().error!, /风险档位上限/);
   assert.deepEqual(check('10'), { error: null, maxLeverage: '10', additionalIM: '0' });

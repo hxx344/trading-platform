@@ -21,7 +21,7 @@ async function layout(page, label) {
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0, label);
   assert.equal(await page.locator('.cx-desk [style]').count(), 0);
   if (process.env.TP_CROSSEX_SCREENSHOTS) {
-    await page.screenshot({ path: 'output/playwright/crossex-' + label + '.png', fullPage: true });
+    await page.screenshot({ path: 'output/playwright/crossex-' + label + '.png', fullPage: true, caret: 'initial' });
   }
 }
 
@@ -38,6 +38,7 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
         async account() {
           if (flags.accountOffline) throw new Error('offline');
           return { at: Date.now(), uid: '31415', available: flags.available, initialMargin: flags.initialMargin, equity: '100000',
+            positionVersion: flags.positionVersion,
             leverage: { ...leverage }, positions: { ...positions }, risks: {}, openOrders: [], openBlocked: null };
         },
         async history() {
@@ -227,6 +228,7 @@ test('CrossEx 带仓只调 Binance 5× 到 20×，旧确认不派发，低保证
   await service.tick();
   flags.available = '502.69';
   flags.initialMargin = '609.477';
+  flags.positionVersion = 'a'.repeat(64);
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
@@ -268,6 +270,7 @@ test('CrossEx 带仓只调 Binance 5× 到 20×，旧确认不派发，低保证
   const body = (await sent).postDataJSON();
   assert.equal(body.revision, revision);
   assert.equal(body.expectedPosition, '-151.8');
+  assert.equal(body.positionVersion, flags.positionVersion);
   await page.locator('.cx-setup').getByText(/Binance · 20×/).waitFor();
   await page.locator('.cx-setup').getByText('381.78 USDT').waitFor();
   assert.deepEqual(changes, [['BINANCE', '20']]);
@@ -275,6 +278,17 @@ test('CrossEx 带仓只调 Binance 5× 到 20×，旧确认不派发，低保证
   assert.deepEqual(positions, { GATE: '151.8', BINANCE: '-151.8', OKX: '0' });
   assert.deepEqual((await snapshot()).owned, positions);
   assert.equal(orders.length, 2);
+  // The exchange applied the change but the response was lost. A later read supersedes the pending receipt.
+  flags.afterChange = () => { throw new Error('lost reply'); };
+  await target.fill('5');
+  await change.click();
+  await button('确认修改杠杆').click();
+  await button('核实未决杠杆').waitFor();
+  await service.tick();
+  await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  await page.getByText(/BINANCE 杠杆已核实为 5 倍/).waitFor();
+  assert.equal(await page.getByText(/结果待核对|杠杆待核实/).count(), 0);
+  assert.deepEqual(changes, [['BINANCE', '20'], ['BINANCE', '5']]);
 });
 
 test('CrossEx 连接换版、原号封存、未决杠杆及查无委托的独立确认', async t => {

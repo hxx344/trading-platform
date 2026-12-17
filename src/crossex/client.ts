@@ -1,4 +1,5 @@
 // Gate CrossEx REST v1.0.10. Fixed host, paths and instruments; no redirects or order retries.
+import { createHash } from 'node:crypto';
 import { VenueError } from '../connector.ts';
 import { exchange, isRecord, type HttpReply } from '../live/http.ts';
 import Decimal from '../vendor/decimal.mjs';
@@ -191,6 +192,7 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
   };
   check(result.openOrders.every(order => !order.terminal), 'CrossEx 挂单与终态矛盾');
   const seen = new Set<Venue>();
+  const identities: Partial<Record<Venue, [string, string]>> = {};
   for (const row of rows(positions, 9999)) {
     const venue = koru(row, user);
     if (!venue) continue;
@@ -204,6 +206,17 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
     const side = row.position_side;
     check(side === 'NONE' || side === 'SHORT' || (side === 'LONG' && !qty.startsWith('-')));
     result.positions[venue] = side === 'SHORT' && !qty.startsWith('-') && qty !== '0' ? `-${qty}` : qty;
+    if (qty !== '0') {
+      const ref = typeof row.position_id === 'string' ? row.position_id : '';
+      const created = typeof row.create_time === 'string' ? row.create_time : '';
+      if (ref || created) identities[venue] = [ref, created];
+      if (row.max_leverage !== undefined) {
+        // A bad limit blocks changes to this leg, never the account read needed for a reduce-only exit.
+        result.positionMaxLeverage ??= {};
+        try { result.positionMaxLeverage[venue] = amount(row.max_leverage, 'positive'); }
+        catch { result.positionMaxLeverage[venue] = null; }
+      }
+    }
     if (row.risk_limits !== undefined) {
       const [limit] = rows(row.risk_limits, 1);
       if (limit) {
@@ -212,6 +225,10 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
         catch { throw new Error('CrossEx 持仓专属风险档位无效'); }
       }
     }
+  }
+  // Stable across row reordering, price updates and partial closes. Do not expose exchange position IDs.
+  if (Object.keys(identities).length) {
+    result.positionVersion = createHash('sha256').update(JSON.stringify(VENUES.map(v => identities[v]))).digest('hex');
   }
   return result;
 }

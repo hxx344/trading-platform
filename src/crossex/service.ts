@@ -207,7 +207,8 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     const action = operation === 'control' && (raw as { action?: unknown } | null)?.action;
     const extra = action === 'archive-missing' ? ['pendingText'] : action === 'resume' ? ['uid', 'remaining', 'revision'] : [];
     // Keep old, flat-only commands replayable with their original digest.
-    const scope = operation === 'leverage' ? ['revision', 'expectedPosition'] : operation === 'settle-leverage' ? ['revision'] : [];
+    const scope = operation === 'leverage' ? ['revision', 'expectedPosition', 'positionVersion']
+      : operation === 'settle-leverage' ? ['revision', 'positionVersion'] : [];
     const body = exactSecretKeys(raw, ['requestId', 'confirm', ...options[operation], ...extra], ['sessionScope', ...scope]);
     if (body.sessionScope !== undefined && body.sessionScope !== sessionScope(subject)) throw conflict('登录会话已变化，请重新确认');
     if (!validTradeRequestId(body.requestId) || !subject || body.confirm !== true) throw conflict('须携带请求编号并明确确认操作');
@@ -356,7 +357,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         requireLeverageReady(book.state, account, at);
         // The sole permitted change between confirmation and dispatch is our own durable intent.
         if ((!legacyFlat && (body.revision !== revision || body.expectedPosition !== account.positions[venue])) ||
-            book.revision !== revision + Number(dispatch) ||
+            body.positionVersion !== account.positionVersion || book.revision !== revision + Number(dispatch) ||
             (dispatch && book.state.leverage?.requestId !== cmd.requestId)) {
           throw conflict('账户、任务或持仓已变化，请重新确认杠杆');
         }

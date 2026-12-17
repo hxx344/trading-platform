@@ -32,6 +32,8 @@ export interface Account {
   available: string;
   leverage: Record<Venue, string>;
   positions: Record<Venue, string>;
+  positionVersion?: string;
+  positionMaxLeverage?: Partial<Record<Venue, string | null>>;
   openOrders: Order[];
   risks: Partial<Record<Venue, Tier[]>>;
   openBlocked: string | null;

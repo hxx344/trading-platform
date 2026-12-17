@@ -155,8 +155,11 @@ export function leverageCheck(market: Market, account: Account, venue: Venue, ta
     value = shares.times(quote.mark);
   }
   const tiers = account.risks[venue] ?? quote.rule.tiers;
-  const maxLeverage = tiers[tierAt(tiers, value)]?.leverage;
-  if (!maxLeverage) return deny('实际持仓超出风险档位');
+  const tierMax = tiers[tierAt(tiers, value)]?.leverage;
+  if (!tierMax) return deny('实际持仓超出风险档位');
+  const positionMax = shares.isZero() ? undefined : account.positionMaxLeverage?.[venue];
+  if (positionMax === null) return deny('持仓杠杆上限无效，请刷新后核对');
+  const maxLeverage = D.min(tierMax, positionMax ?? tierMax).toFixed();
   if (!/^[1-9]\d{0,2}$/.test(target)) return deny('目标杠杆须为 1 至 999 的整数', maxLeverage);
   if (!/^[1-9]\d{0,2}$/.test(account.leverage[venue])) return deny('当前杠杆无效，请重新核对', maxLeverage);
   const current = new D(account.leverage[venue]), next = new D(target);

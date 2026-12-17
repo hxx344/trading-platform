@@ -409,6 +409,30 @@ test('CrossEx 带仓拒绝旧页面、账户与持仓不符、挂单、旧倍数
   assert.equal(f.a.leverage.BINANCE, '5');
 });
 
+test('CrossEx 即使公开上限足够也须遵守持仓上限，同量换仓使调倍和双读确认失效', async t => {
+  const { f, change } = await holding(t);
+  f.a.positionMaxLeverage = { BINANCE: '10' };
+  await assert.rejects(f.send('leverage', change), /风险档位上限/);
+  f.a.positionMaxLeverage.BINANCE = '20';
+  f.a.positionVersion = 'a'.repeat(64);
+  await assert.rejects(f.send('leverage', change), /重新确认杠杆/);
+  await assert.rejects(f.send('leverage', { ...change, positionVersion: 'b'.repeat(64) }), /重新确认杠杆/);
+  assert.equal(f.flags.setCalls, 0);
+  f.flags.setting = 'lost';
+  const original = { ...change, positionVersion: f.a.positionVersion };
+  await f.send('leverage', original, 'pending');
+  await assert.rejects(f.send('leverage', { ...original, positionVersion: 'b'.repeat(64) }, 'pending'), /请求编号/);
+  f.flags.now += 120000;
+  const settle = { uid: '42', pendingRequestId: 'pending', observed: '5', revision: (await f.read()).revision,
+    positionVersion: f.a.positionVersion };
+  f.flags.onPause = () => { f.a.positionVersion = 'b'.repeat(64); };
+  await assert.rejects(f.send('settle-leverage', settle), /重新核对|重新确认/);
+  assert.equal((await f.read()).pendingLeverage?.requestId, 'pending');
+  await f.send('settle-leverage', { ...settle, positionVersion: f.a.positionVersion });
+  assert.equal((await f.read()).pendingLeverage, null);
+  assert.equal(f.flags.setCalls, 1);
+});
+
 test('CrossEx 调杠杆禁止执行中、暂停和待核对，平后再开同量同倍数也不得沿用旧确认', async t => {
   const { f, change } = await holding(t);
   await f.start({ ...openPair, action: 'close' });
@@ -460,6 +484,34 @@ test('CrossEx 带仓杠杆回执丢失跨重启只回读，实际倍数变动不
   await f.tick();
   assert.equal((await f.read()).pendingLeverage, null);
   assert.equal(f.flags.setCalls, 1);
+});
+
+test('CrossEx 只减首腿成交后杠杆读数冲突，保留残腿和原号，交接后再核实杠杆', async t => {
+  const { f, change } = await holding(t);
+  f.flags.setting = 'lost';
+  await f.send('leverage', change, 'pending');
+  await f.start({ ...openPair, action: 'close' });
+  f.flags.onAccount = async () => {
+    if (f.orders.length === 3) throw new Error('持仓与实时杠杆不一致，请重新核对');
+  };
+  await f.tick();
+  f.flags.onAccount = undefined;
+  f.a.leverage.BINANCE = '20';
+  await f.tick(30000);
+  const state = await f.read();
+  assert.equal(state.job?.status, 'review');
+  assert.deepEqual(state.owned, { ...heldPair, GATE: '0' });
+  assert.equal(state.pendingLeverage?.requestId, 'pending');
+  assert.equal(f.orders.length, 3);
+  assert.ok(f.orders[2].reduceOnly);
+  await assert.rejects(f.control('handoff'), /全部平仓/);
+  f.a.positions = flat();
+  await f.control('handoff');
+  assert.equal((await f.read()).pendingLeverage?.requestId, 'pending');
+  await f.tick();
+  assert.equal((await f.read()).pendingLeverage, null);
+  assert.equal(f.flags.setCalls, 1);
+  assert.equal(f.orders.length, 3);
 });
 
 test('CrossEx 带仓未决自动核实要求同仓同 UID，非目标结果仅在等待期后双读一致才可结清', async t => {

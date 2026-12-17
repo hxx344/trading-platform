@@ -200,7 +200,7 @@ export async function verifyLeverage({ book, now, client, pause }: Runtime, inpu
   const verify = async () => {
     const account = await client().account();
     requireLeverageReady(book.state, account, now());
-    if (book.revision !== revision || book.state.leverage?.requestId !== requestId ||
+    if (book.revision !== revision || book.state.leverage?.requestId !== requestId || input.positionVersion !== account.positionVersion ||
         account.at < requestedAt + SETTLEMENT_DELAY || !new D(account.leverage[venue]).eq(observed)) {
       throw conflict('实际杠杆已变化，请重新核对');
     }

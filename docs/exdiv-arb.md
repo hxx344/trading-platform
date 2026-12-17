@@ -6,7 +6,7 @@
 
 ---
 
-## KORU/EWY 仅 EWY 侧实盘自动调仓与开仓口径修正（R3，回滚版本 v0.300.0）
+## KORU/EWY 仅 EWY 侧实盘自动调仓与开仓口径修正（R3，回滚版本 v0.301.0）
 
 - **要改变的用户可见行为**：
   - **仅 EWY 侧实盘自动/手动单腿调仓**：面向 `KORUUSDT` 空单 + `EWYUSDT` 多单的 `live` 实盘持仓（不做 `shadow` 调仓分支），新增美股收盘前窗口自动调仓（默认关闭，须在机会榜「KORU 实物穿透监控」面板保存开启，自动适配 `12/24` 等 `13:00 ET` 提前收盘，休市日与过 `2026-12-29` 切价不运行，按美东日期 `nyDate` 每天最多自动完成一轮）与手动「预览 → 确认」一键单腿调仓入口。
@@ -19,11 +19,11 @@
   - 前端与替身：`web/src/{api.ts,DomainTradeRecovery.tsx,exdiv-arb-form.ts,ExDivArbPage.tsx,styles.css}`、`scripts/dev-exdiv-arb.ts`。
   - 测试与文档：`test/exdiv-arb-{pricing,koru-monitor,executor,rebalance}.test.ts`、`web/test/{api,exdiv-arb-form}.test.mjs`、`docs/exdiv-arb.md`、`docs/frontend.md`。
   - 明确不改：`executor-live.sqlite`、`src/live/binance.ts`、`src/exdiv-arb/hl-xyz-client.ts`、`deploy/install.sh` 及其他交易模块。
-- **失败路径与回滚至 `v0.300.0`**：
+- **失败路径与回滚至 `v0.301.0`**：
   - 缺新鲜 `indexPrice` / 盘口过期 / 实仓接口失败 → fail-closed 拒单。
   - 多笔拆单 IOC 途中任一笔超时/5xx/`uncertain` → 立即停发后续拆单，使用独立超时按原 `clientOrderId` 有界核单；仍未知则按 `rebalanceStart` + 已确认成交幂等记账、标 `attention`、保 L205 锁、锁当日 `lastAutoNyDate` 并发 `exdiv-arb-fault`。重启 `recoverInFlight` 对未决 `rebalance` 任务同样只查不发转 `attention`。
   - 旧库已存在多条活跃 live `KORU/EWY` `open` 仓位时，调仓 fail-closed 拒绝（`multiple_open_positions`）不标 `attention`，待先平仓归并；新开仓合入最老主仓。
-  - **回滚步骤**：页面关闭 KORU 自动调仓开关，核清在途调仓任务与 `attention` 仓位，直接执行 `sudo bash install.sh --version v0.300.0`；`EXDIV_SCHEMA_VERSION` 保持 `1`，旧版忽略新增 `meta` 键与扩展字段，无需迁移库结构或配置。
+  - **回滚步骤**：页面关闭 KORU 自动调仓开关，核清在途调仓任务与 `attention` 仓位，直接执行 `sudo bash install.sh --version v0.301.0`；`EXDIV_SCHEMA_VERSION` 保持 `1`，旧版忽略新增 `meta` 键与扩展字段，无需迁移库结构或配置。
 - **明确不做**：
   - 不做 `shadow` 模式的自动/手动 EWY 调仓；
   - 不自动减空或止盈 `KORUUSDT`（触及加多护栏时仅停加多并发飞书提醒，交由人工决定）；

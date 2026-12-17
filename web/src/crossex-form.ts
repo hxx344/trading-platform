@@ -1,4 +1,4 @@
-import type { Account, Plan, ShortVenue, State, Venue } from '../../src/crossex/types.ts';
+import type { Account, Plan, Preview, ShortVenue, State, Venue } from '../../src/crossex/types.ts';
 import type { CostUnavailableReason, FeeSummary } from '../../src/crossex/history.ts';
 import { computePricing, evaluatePricing, leverageCheck, qtyForAmount, type PricingBase } from '../../src/crossex/pricing.ts';
 import Decimal from '../../src/vendor/decimal.mjs';
@@ -41,7 +41,8 @@ export function confirmedRefusal(requestId: string, hint: string | undefined, er
   return hint && error instanceof Error && error.message === '原请求 ' + requestId + ' 已被拒绝，未派发。'
     ? error.message + hint : null;
 }
-export type Draft = Omit<Plan, 'intervalSec'> & {
+export type Draft = Omit<Plan, 'intervalSec' | 'mode'> & {
+  mode: NonNullable<Plan['mode']>;
   unit: 'quantity' | 'amount';
   amount: string;
   timed: boolean;
@@ -49,7 +50,7 @@ export type Draft = Omit<Plan, 'intervalSec'> & {
 };
 
 export const DEFAULT_DRAFT: Draft = {
-  action: 'open', short: 'BINANCE', unit: 'amount', amount: '500000', qty: '',
+  action: 'open', short: 'BINANCE', mode: 'fok', unit: 'amount', amount: '500000', qty: '',
   timed: true, slice: '1000', intervalSec: '60', spreadBps: '0', slippageBps: '10',
   capital: '100000', gateLeverage: '25', shortLeverage: '20', feeBps: '7.5', dividend: '0',
 };
@@ -112,7 +113,8 @@ export function canSettleLeverage(state: State, now: number) {
 
 export function canArchiveMissing(state: State, now: number) {
   const { job, account, absentAfter } = state;
-  return job?.status === 'review' && !!job.pending && Number.isFinite(absentAfter) && absentAfter !== null &&
+  return job?.status === 'review' && job.plan?.mode !== 'rpi' && !job.ioc && !!job.pending &&
+    (!job.pending.tif || job.pending.tif === 'FOK') && Number.isFinite(absentAfter) && absentAfter !== null &&
     !state.pendingId && !state.pendingPositive && !state.pendingConflict && state.pendingFill === '0' &&
     now >= absentAfter && now < absentAfter - 120000 + 86400000 &&
     !!account && !state.accountError && now >= account.at && now < account.at + 6000 && account.openOrders.length === 0 &&
@@ -123,7 +125,7 @@ export function canArchiveMissing(state: State, now: number) {
 export function computeRemainingMargin(state: State): { qty: string; base: PricingBase } | null {
   const { job, account, market } = state;
   if (!job || job.plan.action !== 'open' || !['running', 'paused'].includes(job.status) ||
-      job.pending || !account || state.accountError || market.short.venue !== job.plan.short ||
+      job.pending || job.ioc || !account || state.accountError || market.short.venue !== job.plan.short ||
       ownershipError(state, job.plan)) return null;
   return {
     qty: new Decimal(job.plan.qty).minus(job.done).toFixed(),
@@ -157,14 +159,20 @@ export function credentialsInputError(key: string, secret: string): string | nul
 
 export function resumeScope(state: State, now: number) {
   const { job, account } = state;
-  if (!job || job.status !== 'paused' || job.pending || !account?.uid || state.accountError ||
+  if (!job || job.status !== 'paused' || job.pending || job.ioc || !account?.uid || state.accountError ||
       !Number.isSafeInteger(state.revision) || state.revision < 0 ||
       !Number.isSafeInteger(account.at) || now < account.at || now >= account.at + 6000 ||
       account.openOrders.length) return null;
   if (job.plan.action === 'open' && (state.pendingLeverage || account.openBlocked)) return null;
   const remaining = new Decimal(job.plan.qty).minus(job.done);
   if (!remaining.gt(0) || ownershipError(state, { ...job.plan, qty: remaining.toFixed() })) return null;
-  return { uid: account.uid, remaining: remaining.toFixed(), revision: state.revision };
+  return { uid: account.uid, remaining: remaining.toFixed(), revision: state.revision, ...confirmMode(job.plan) };
+}
+
+// Preserve the original request and receipt shape for FOK, including plans from earlier versions.
+export function confirmMode(plan: Pick<Plan, 'mode'>) {
+  if (plan.mode !== undefined && plan.mode !== 'fok' && plan.mode !== 'rpi') throw new Error('委托模式无效，请重新核对');
+  return plan.mode === 'rpi' ? { mode: plan.mode } : {};
 }
 
 export function toClose(state: Pick<State, 'owned'>, short: ShortVenue): Partial<Draft> {
@@ -192,9 +200,9 @@ export function toPlan(draft: Draft, market: State['market'], account: Account |
   if (!new Decimal(slice).gt(0)) throw new Error('每批股数必须大于 0');
   const intervalSec = draft.timed ? Number(field(draft.intervalSec, '间隔秒数', 1, 86400, true)) : 1;
   return {
-    action, short, qty, slice: Decimal.min(slice, qty).toFixed(), intervalSec,
+    action, short, ...confirmMode(draft), qty, slice: Decimal.min(slice, qty).toFixed(), intervalSec,
     spreadBps: field(draft.spreadBps, '最低价差', -10000, 10000),
-    slippageBps: field(draft.slippageBps, '单腿滑点上限', 0, 500),
+    slippageBps: field(draft.slippageBps, draft.mode === 'rpi' ? '对冲滑点上限' : '单腿滑点上限', 0, 500),
     capital: account ? DEFAULT_DRAFT.capital : field(draft.capital, '模拟本金', 0.00000001),
     gateLeverage: account?.leverage.GATE ?? field(draft.gateLeverage, 'Gate 模拟杠杆', 1, undefined, true),
     shortLeverage: account?.leverage[short] ?? field(draft.shortLeverage, '空腿模拟杠杆', 1, undefined, true),
@@ -324,10 +332,18 @@ export function spreadTone(value: string | null | undefined): 'up' | 'down' | un
 
 export function summary(plan: Plan) {
   const opening = plan.action === 'open';
+  const rpi = plan.mode === 'rpi';
   return [
     opening ? '开仓 · 买入 Gate，卖出 ' + VENUE[plan.short] : '只减平仓 · 卖出 Gate，买入 ' + VENUE[plan.short],
+    rpi ? 'Gate RPI 挂单，' + VENUE[plan.short] + ' 按实际成交增量用限价 IOC 对冲' : '双腿限价 FOK',
     '每腿 ' + plan.qty + ' 股 KORU，' + (new Decimal(plan.qty).gt(plan.slice)
-      ? '每批最多 ' + plan.slice + ' 股，间隔 ' + plan.intervalSec + ' 秒' : '单次委托'),
-    '最低价差 ' + plan.spreadBps + ' bp，单腿滑点上限 ' + plan.slippageBps + ' bp',
+      ? '每批最多 ' + plan.slice + ' 股，间隔 ' + plan.intervalSec + ' 秒' : rpi ? '单批上限为总股数' : '单次委托'),
+    '最低价差 ' + plan.spreadBps + ' bp，' + (rpi ? '对冲' : '单腿') + '滑点上限 ' + plan.slippageBps + ' bp',
   ].join('\n');
+}
+
+export function previewLimits({ plan, pricing }: Preview) {
+  const rpi = plan.mode === 'rpi';
+  return '预览首批 ' + pricing.next + ' 股，Gate ' + (rpi ? 'RPI 挂单价 ' : '限价 ') + pricing.gateLimit +
+    '，' + VENUE[plan.short] + (rpi ? ' IOC 保护价 ' : ' 限价 ') + pricing.shortLimit + ' USDT。';
 }

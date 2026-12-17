@@ -4,7 +4,7 @@ import { chmodSync, linkSync, mkdtempSync, rmSync, statSync, unlinkSync, writeFi
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { createClient, OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
+import { classify, createClient, evidenceRows, OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
 import { readCredentials, saveCredentials, validateCredentials } from '../src/crossex/credentials.ts';
 import { privateReads } from '../src/crossex/evidence.ts';
 import { emptyEvidence, type Book, type PendingEvidence } from '../src/crossex/ledger.ts';
@@ -386,6 +386,194 @@ function tracker(orderId: string | null = null) {
 }
 const knownTrade = { ...otherTrade, order_id: order.order_id, text: intent.text, qty: '0.03', price: '6.4400' };
 
+const uuid = 'e7caf318-01be-49ed-84f8-f4ef404b284e';
+const maker: Intent = { ...intent, text: 'koru-r-' + uuid, tif: 'RPI' };
+const hedge: Intent = { ...intent, side: 'SELL', venue: 'OKX', text: 'koru-i-' + uuid + '-0123456789abcdef', tif: 'IOC' };
+const makerRow = { ...order, text: maker.text, time_in_force: 'RPI', state: 'PARTIALLY_FILLED', executed_qty: '0.03' };
+const ack = { text: maker.text, order_id: order.order_id };
+const byId = 'orders/' + ack.order_id;
+
+test('CrossEx signs Gate RPI and short-leg IOC only for their own directions, including both reduce-only exits', async () => {
+  for (const base of [maker, hedge, { ...hedge, venue: 'BINANCE' as const }]) {
+    for (const reduceOnly of [false, true]) {
+      const side = (base.venue === 'GATE') !== reduceOnly ? 'BUY' : 'SELL';
+      const target: Intent = { ...base, side, reduceOnly };
+      let checked = 0;
+      const { client, calls } = fixture({ orders: { ...ack, text: target.text } }, () => { checked++; }, '19');
+      assert.equal(await client.place(target), ack.order_id);
+      assert.equal(checked, 1);
+      assert.deepEqual(JSON.parse(calls[0].body), {
+        symbol: base.venue + '_FUTURE_KORU_USDT', text: target.text, side, qty: '0.1', price: '6.45', type: 'LIMIT',
+        time_in_force: target.tif, position_side: 'NONE', reduce_only: String(reduceOnly),
+      });
+      for (const tif of [null, 'GTC', 'POC', base.tif === 'IOC' ? 'RPI' : 'IOC']) {
+        await assert.rejects(client.place({ ...target, tif } as Intent), OrderRejected);
+      }
+      await assert.rejects(client.place(target, { ...tracker().watch, intent: { ...target, tif: 'FOK' } }), OrderEvidence);
+      await assert.rejects(client.proveMissing(target, Date.now() - 180_000), /双 FOK/);
+      assert.equal(calls.length, 1);
+    }
+  }
+});
+
+test('CrossEx binds partial maker and IOC terminal reports to the original UID, text, ID, tif and limit', async () => {
+  const { watch, seen } = tracker(ack.order_id);
+  watch.intent = maker;
+  const { client } = fixture({ [byId]: makerRow, open_orders: [makerRow] }, undefined, '19');
+  const partial = await client.lookup(maker, ack.order_id, watch);
+  assert.equal(partial?.tif, 'RPI');
+  assert.equal(partial?.filled, '0.03');
+  assert.equal(partial?.terminal, false);
+  assert.deepEqual((await client.account()).openOrders, [partial]);
+  assert.deepEqual(seen.splice(0), [{ orderId: ack.order_id, filled: '0.03', positive: true, at: Number(stamp) }]);
+  const ioc = { ...makerRow, state: 'CANCELLED', side: 'SELL', symbol: okx, time_in_force: 'IOC',
+    text: hedge.text, executed_avg_price: '6.48' };
+  const actual = await missingFixture({ [byId]: notFound(), history_orders: [ioc] }).client.lookup(hedge, ack.order_id);
+  assert.equal(actual?.tif, 'IOC');
+  assert.equal(actual?.terminal, true);
+  assert.equal(actual?.filled, '0.03');
+  for (const bad of [{ time_in_force: 'FOK' }, { time_in_force: 'IOC' }, { position_side: 'LONG' }, { attribute: 'ADL' },
+    { user_id: undefined }, { reduce_only: 'true' }, { order_id: '999' }, { text: hedge.text }, { executed_avg_price: '6.46' }]) {
+    await assert.rejects(missingFixture({ [byId]: { ...makerRow, ...bad } }).client.lookup(maker, ack.order_id, watch), OrderEvidence);
+    assert.equal(seen.splice(0)[0].conflict, true);
+  }
+  await assert.rejects(missingFixture({ [byId]: { ...makerRow, user_id: '11' } }).client.lookup(maker, ack.order_id, watch),
+    (e: Error) => e instanceof OrderEvidence && e.unrelated);
+  assert.equal(seen.length, 0);
+});
+
+test('CrossEx RPI permission refusal never falls back or echoes raw private reasons, ambiguous outcomes stay unresolved', async () => {
+  const denial = { label: 'TRADE_RPI_USER_NOT_SUPPORT', message: creds.secret };
+  const { client, calls } = fixture({ orders: Response.json(denial, { status: 422 }) }, () => {}, '19');
+  await assert.rejects(client.place(maker), (e: Error) =>
+    e instanceof OrderRejected && e.message.includes('RPI 做市权限') && !e.message.includes(creds.secret));
+  assert.equal(calls.length, 1);
+  for (const response of [Response.json(denial, { status: 500 }), Response.json({ ...denial, ...ack }, { status: 422 })]) {
+    await assert.rejects(fixture({ orders: response }, () => {}, '19').client.place(maker), (e: Error) => !(e instanceof OrderRejected));
+  }
+  const failed = { ...makerRow, state: 'FAIL', executed_qty: '0', executed_avg_price: '0', reason: JSON.stringify(denial) };
+  const row = await missingFixture({ [byId]: failed }).client.lookup(maker, ack.order_id);
+  assert.match(row!.rejection!, /RPI 做市权限/);
+  assert.equal(JSON.stringify(row).includes(creds.secret), false);
+});
+
+test('CrossEx signs empty-body DELETE for the original maker only, with a synchronous final write guard', async () => {
+  let checked = 0;
+  const { client, calls } = fixture({ [byId]: ack }, () => { checked++; }, '19');
+  await client.cancel!(maker, ack.order_id);
+  await assert.rejects(client.cancel!(intent, ack.order_id));
+  await assert.rejects(client.cancel!(hedge, ack.order_id));
+  await assert.rejects(client.cancel!(maker, '../123'));
+  assert.equal(checked, 1);
+  assert.deepEqual(calls, [{ method: 'DELETE', path: byId, query: '', body: '' }]);
+  for (const f of [fixture({}, () => {}, undefined), fixture({}, undefined, '19'),
+    fixture({}, () => { throw new Error(creds.secret); }, '19'), fixture({}, async () => {}, '19')]) {
+    await assert.rejects(f.client.cancel!(maker, ack.order_id), (e: Error) => !e.message.includes(creds.secret));
+    assert.equal(f.calls.length, 0);
+  }
+  for (const data of [{ ...ack, order_id: '120' }, { ...ack, text: 'other' }, { ...ack, user_id: '10' },
+    Response.json(ack, { status: 202 }), Response.json(ack, { status: 500 }), new Error(creds.secret)]) {
+    const f = fixture({ [byId]: data }, () => {}, '19');
+    await assert.rejects(f.client.cancel!(maker, ack.order_id), (e: Error) =>
+      !(e instanceof OrderRejected) && !e.message.includes(creds.secret));
+    assert.equal(f.calls.length, 1);
+  }
+});
+
+test('CrossEx bounds RPI/IOC and DELETE requests without assuming a timeout means rejection', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let calls = 0;
+  const client = createClient(creds, () => { calls++; return new Promise<Response>(() => {}); }, () => {}, '19');
+  const attempts = [client.place(maker), client.place(hedge), client.cancel!(maker, ack.order_id), client.lookup(maker)];
+  const results = attempts.map((p, i) => assert.rejects(p, (e: Error) => !(e instanceof OrderRejected)
+    && e.message.includes(i === 3 ? '读取超时' : '写入结果未知')));
+  t.mock.timers.tick(2000);
+  await Promise.all(results);
+  assert.equal(calls, 4);
+});
+
+function privateSocket() {
+  const sent: string[] = [], observed: Observation[] = [];
+  const ws = {
+    sent, observed, closed: 0, lost: 0,
+    onopen: null as (() => void) | null,
+    onclose: null as (() => void) | null,
+    onmessage: null as ((e: { data: string }) => void) | null,
+    send(data: string) { sent.push(data); },
+    close() { this.closed++; },
+    push(event: string, payload?: unknown, channel?: string, code = '100000') {
+      this.onmessage?.({ data: JSON.stringify({ event, channel, payload, result: { code, message: creds.secret } }) });
+    },
+  };
+  const client = createClient(creds, undefined, undefined, '19', url => {
+    assert.equal(url, 'wss://api.gateio.ws/ws/crossex');
+    return ws as unknown as WebSocket;
+  });
+  const watch = { ...tracker(ack.order_id).watch, intent: maker };
+  const start = (owner = '19') => client.subscribe!(owner, (raw, trade) => {
+    observed.push(...classify(watch, evidenceRows(raw, trade)).seen);
+  }, () => { ws.lost++; });
+  return { ws, start };
+}
+
+test('CrossEx private WS signs login, waits for both subscriptions, parses push evidence and disconnects on missing pong', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: Number(stamp) });
+  const { ws, start } = privateSocket();
+  const ready = start();
+  ws.onopen!();
+  const time = Math.floor(Number(stamp) / 1000);
+  const sign = createHmac('sha512', creds.secret).update('channel=&event=login&time=' + time).digest('hex');
+  assert.deepEqual(JSON.parse(ws.sent[0]), { time, event: 'login', payload: { api_key: creds.key, method: 'api_key', sign } });
+  ws.push('login', { conn_id: 'test-conn' });
+  const symbols = [gate, binance, okx];
+  assert.deepEqual(ws.sent.slice(1).map(s => JSON.parse(s)), ['order', 'usertrades'].map(channel =>
+    ({ time, event: 'subscribe', channel, payload: symbols })));
+  for (const channel of ['usertrades', 'order']) ws.push('subscribe', symbols, channel);
+  const stop = await ready;
+  ws.push('subscribe', { ...makerRow, reduce_only: false }, 'order');
+  ws.push('subscribe', { ...knownTrade, text: maker.text, position_side: '' }, 'usertrades');
+  const common = { orderId: ack.order_id, filled: '0.03', positive: true, at: Number(stamp) };
+  assert.deepEqual(ws.observed, [common, { ...common, tradeId: '1200', tradePrice: '6.44' }]);
+  t.mock.timers.tick(2000);
+  assert.deepEqual(JSON.parse(ws.sent[3]), { time: time + 2, event: 'ping', channel: 'crossex.ping' });
+  ws.push('ping', undefined, 'crossex.pong');
+  t.mock.timers.tick(2000);
+  assert.equal(ws.lost, 0);
+  t.mock.timers.tick(2000);
+  assert.equal(ws.lost, 1);
+  stop();
+  t.mock.timers.tick(5000);
+  assert.equal(ws.closed, 1);
+  assert.equal(ws.sent.length, 5);
+});
+
+test('CrossEx private WS rejects incomplete handshake, foreign UID, disabled channel, and ignores events after close', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  await assert.rejects(privateSocket().start('42'));
+  const symbols = [gate, binance, okx];
+  for (const failure of ['login', 'partial', 'missing', 'closed', 'disabled', 'foreign', 'stop']) {
+    const { ws, start } = privateSocket();
+    const ready = start();
+    ws.onopen!();
+    ws.push('login', { conn_id: 'conn' }, undefined, failure === 'login' ? '100006' : '100000');
+    ws.push('subscribe', failure === 'partial' ? [gate] : symbols, 'order');
+    if (failure === 'missing') {
+      ws.push('subscribe', makerRow, 'order');
+      t.mock.timers.tick(4000);
+    } else if (failure === 'closed') ws.onclose!();
+    else ws.push('subscribe', symbols, 'usertrades', failure === 'disabled' ? '100002' : '100000');
+    if (failure === 'foreign' || failure === 'stop') {
+      const stop = await ready;
+      if (failure === 'foreign') ws.push('subscribe', { ...makerRow, user_id: '73' }, 'order');
+      stop();
+      ws.push('subscribe', makerRow, 'order');
+      assert.deepEqual(ws.observed, []);
+    } else await assert.rejects(ready, (e: Error) => !e.message.includes(creds.secret));
+    assert.equal(ws.closed, 1);
+    assert.equal(ws.lost, failure === 'foreign' ? 1 : 0);
+  }
+});
+
 for (const [name, side, qty, price] of [
   ['oversized fill', 'BUY', '0.100000000000000001', '6.44'],
   ['buy above limit', 'BUY', '0.03', '6.450000000000000001'],
@@ -604,7 +792,7 @@ test('CrossEx candidateAccount uses ReadBatch capture without throwing OrderEvid
   // Verify real privateReads ReadBatch records conflict from conflicting open order without blocking key rotation
   let evidence: PendingEvidence = { ...emptyEvidence(), pendingId: order.order_id };
   const book = {
-    get state() { return { binding: { uid: '19', fingerprint: 'fp' }, job: { id: 'j1', pending: intent } }; },
+    get state() { return { binding: { uid: '19', fingerprint: 'fp' }, job: { id: 'j1', plan: {}, pending: intent } }; },
     get evidence() { return evidence; },
     blocked: false,
     saveEvidence(next: PendingEvidence) { evidence = next; },
@@ -633,7 +821,7 @@ test('CrossEx ReadBatch persists pendingConflict on second matching order_id bot
   const makeBook = (initialPendingId: string | null) => {
     let evidence: PendingEvidence = { ...emptyEvidence(), pendingId: initialPendingId };
     const book = {
-      get state() { return { binding: { uid: '19', fingerprint: 'fp' }, job: { id: 'j1', pending: intent } }; },
+      get state() { return { binding: { uid: '19', fingerprint: 'fp' }, job: { id: 'j1', plan: {}, pending: intent } }; },
       get evidence() { return evidence; },
       blocked: false,
       saveEvidence(next: PendingEvidence) { evidence = next; },

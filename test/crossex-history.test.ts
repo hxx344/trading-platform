@@ -29,6 +29,115 @@ function makeTrade(patch: Partial<Trade> & { id: string; venue: Venue; side: 'BU
   };
 }
 
+function rpiBatch() {
+  const batch = '01501893-0123-4abc-8020-fedcba987654';
+  const gate = makeOrder({
+    id: 'maker', tif: 'RPI', text: 'koru-r-' + batch, venue: 'GATE', side: 'BUY',
+    qty: '12', filled: '10', status: 'CANCELLED', fee: '-0.01', feeCoin: 'USDT', at: T0 + 3000,
+  });
+  const first = makeOrder({
+    id: 'ioc-1', tif: 'IOC', text: 'koru-i-' + batch + '-0123456789abcdef', venue: 'BINANCE', side: 'SELL',
+    qty: '4', average: '10.05', fee: '0.02', feeCoin: 'USDT', at: T0 + 100,
+  });
+  const second = makeOrder({
+    id: 'ioc-2', tif: 'IOC', text: 'koru-i-' + batch + '-fedcba9876543210', venue: 'BINANCE', side: 'SELL',
+    qty: '6', average: '10.1', fee: '0.03', feeCoin: 'USDT', at: T0 + 3100,
+  });
+  return { gate, first, second };
+}
+
+test('RPI 撤余后按已成数量汇总同批多张 IOC，逐笔去重、缺行回退委托，返佣与价差只计一次', () => {
+  const { gate, first, second } = rpiBatch();
+  const fills = [
+    makeTrade({ id: 'g1', orderId: gate.id, venue: 'GATE', side: 'BUY', qty: '4', fee: '-0.004', feeCoin: 'USDT' }),
+    makeTrade({ id: 'g2', orderId: gate.id, venue: 'GATE', side: 'BUY', qty: '6', fee: '-0.006', feeCoin: 'USDT', at: T0 + 3000 }),
+    makeTrade({ id: 's1', orderId: first.id, venue: 'BINANCE', side: 'SELL', qty: '3', price: '10.06', fee: '0.015', feeCoin: 'USDT', at: T0 + 90 }),
+    makeTrade({ id: 's2', orderId: first.id, venue: 'BINANCE', side: 'SELL', qty: '1', price: '10.02', fee: '0.005', feeCoin: 'USDT', at: T0 + 100 }),
+    makeTrade({ id: 's3', orderId: second.id, venue: 'BINANCE', side: 'SELL', qty: '2', price: '10.11', fee: '0.01', feeCoin: 'USDT', at: T0 + 3100 }),
+  ];
+  const { pairs, summary, orderFees } = analyzeCrossExHistory(
+    [second, gate, first, first], [fills[0], ...fills], { tradesTruncated: true },
+  );
+  assert.equal(summary.pairedCount, 1);
+  assert.equal(summary.unmatchedCount, 0);
+  const [pair] = pairs;
+  assert.deepEqual([pair.mode, pair.action, pair.shortVenue, pair.qty], ['rpi', 'open', 'BINANCE', '10']);
+  assert.equal(pair.short.orderId, undefined);
+  assert.deepEqual([pair.gatePrice, pair.shortPrice, pair.buyNotional, pair.sellNotional], ['10', '10.08', '100', '100.8']);
+  assert.deepEqual([pair.gate.fillCount, pair.short.fillCount], [2, 3]);
+  assert.deepEqual([pair.spreadLoss, pair.spreadBps, pair.totalCostUsdt], ['-0.8', '80', '-0.76']);
+  assert.deepEqual(orderFees.get(second.id)?.byCoin, { USDT: '0.03' });
+  assert.deepEqual(summary.allFees.byCoin, { USDT: '0.04' });
+  assert.deepEqual([summary.pairedQty, summary.weightedSpreadBps, summary.totalCostUsdt], ['10', '80', '-0.76']);
+});
+
+test('RPI 平仓按已核实的 OKX 买入与 Gate 卖出计价，一张 IOC 缺费时保留价差、合计成本留空', () => {
+  const { gate, first, second } = rpiBatch();
+  const orders: Order[] = [
+    { ...gate, side: 'SELL', price: '9.9', average: '9.9', reduceOnly: true },
+    { ...first, venue: 'OKX', side: 'BUY', price: '9.7', average: '9.7', reduceOnly: true },
+    { ...second, venue: 'OKX', side: 'BUY', price: '10.2', average: '10.2', reduceOnly: true, fee: undefined },
+  ];
+  const { pairs, summary } = analyzeCrossExHistory(orders, []);
+  assert.equal(pairs.length, 1);
+  assert.deepEqual([pairs[0].mode, pairs[0].action, pairs[0].shortVenue], ['rpi', 'close', 'OKX']);
+  assert.deepEqual([pairs[0].buyNotional, pairs[0].sellNotional, pairs[0].spreadBps], ['100', '99', '-100']);
+  assert.equal(summary.totalSpreadLoss, '1');
+  assert.equal(summary.costUnavailableReason, 'missing-fee');
+  assert.equal(summary.totalCostUsdt, null);
+  assert.equal(pairs[0].totalCostUsdt, null);
+});
+
+test('截断、缺腿、仅逐笔和活动 RPI 都不推断配对，也不借用时间相邻的等股双 FOK', () => {
+  const { gate, first, second } = rpiBatch();
+  const fokGate = makeOrder({ id: 'fok-g', tif: 'FOK', venue: 'GATE', side: 'BUY', at: gate.at, fee: '0.1', feeCoin: 'USDT' });
+  const fokShort = makeOrder({ id: 'fok-s', tif: 'FOK', venue: 'BINANCE', side: 'SELL', at: gate.at, fee: '0.2', feeCoin: 'USDT' });
+  const partial = analyzeCrossExHistory([gate, first, fokGate, fokShort], [], { ordersTruncated: true });
+  assert.equal(partial.pairs.length, 1);
+  assert.deepEqual([partial.pairs[0].gate.orderId, partial.pairs[0].short.orderId], [fokGate.id, fokShort.id]);
+  assert.deepEqual(partial.summary.pairedFees.byCoin, { USDT: '0.3' });
+  assert.deepEqual(partial.summary.unmatchedFees.byCoin, { USDT: '0.01' });
+  assert.equal(partial.summary.unmatchedCount, 2);
+  const orphan = makeTrade({
+    id: 'ioc-only-trade', orderId: second.id, text: second.text, venue: 'BINANCE', side: 'SELL', qty: '6', price: '10.1',
+  });
+  const missing = analyzeCrossExHistory([gate, first], [orphan], { ordersTruncated: true });
+  assert.equal(missing.pairs.length, 0);
+  assert.equal(missing.summary.unmatchedCount, 3);
+  assert.equal(missing.summary.totalSpreadLoss, null);
+  const anonymousMaker = makeTrade({ id: 'anon', orderId: '100', venue: 'GATE', side: 'BUY', role: 'MAKER', at: gate.at });
+  assert.equal(analyzeCrossExHistory([fokShort], [anonymousMaker], { ordersTruncated: true }).pairs.length, 0);
+  const anonymousIoc = makeTrade({ id: 'anon-ioc', orderId: '200', venue: 'OKX', side: 'SELL', at: gate.at });
+  assert.equal(analyzeCrossExHistory([fokGate, gate], [anonymousIoc]).pairs.length, 0);
+  const live = { ...gate, terminal: false, status: 'PARTIALLY_FILLED' };
+  for (const row of [live, gate]) {
+    const result = analyzeCrossExHistory([row, first, second], [], { openOrders: [live] });
+    assert.equal(result.pairs.length, 0);
+    assert.equal(result.summary.unmatchedCount, 3);
+  }
+});
+
+test('RPI 同批校验原号、唯一 IOC 编号、委托类型、方向、只减、空腿场所和累计股数', () => {
+  const { gate, first, second } = rpiBatch();
+  const bad: Partial<Order>[] = [
+    { text: second.text.replace('01501893', '11501893') }, { text: first.text }, { text: second.text.slice(0, -1) },
+    { tif: 'FOK' }, { side: 'BUY' }, { reduceOnly: true }, { venue: 'OKX' }, { filled: '5.999999999999999999' },
+    { terminal: false, status: 'PARTIALLY_FILLED' },
+  ];
+  for (const patch of bad) {
+    const result = analyzeCrossExHistory([gate, first, { ...second, ...patch }], []);
+    assert.equal(result.pairs.length, 0, JSON.stringify(patch));
+    assert.equal(result.summary.unmatchedCount, 3);
+    assert.equal(result.summary.totalCostUsdt, null);
+  }
+  const wrongText = makeTrade({
+    id: 'wrong-text', orderId: first.id, text: second.text, venue: 'BINANCE', side: 'SELL', qty: '4', price: '10.05',
+  });
+  const mismatch = analyzeCrossExHistory([gate, first, second], [wrongText]);
+  assert.equal(mismatch.pairs.length, 0);
+  assert.equal(mismatch.unmatched.find(u => u.orderId === first.id)?.reason, 'inconsistent');
+});
+
 test('单单多笔拆分成交按委托聚合 VWAP 与精确净手续费（含 Maker 负返佣），计算开平仓差价损失与合计执行成本', () => {
   const orders: Order[] = [
     // Batch 1 (open): Buy 10 Gate (split into 4 @ 10.00 + 6 @ 10.05 => notional 100.3, vwap 10.03),

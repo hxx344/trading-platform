@@ -1,0 +1,315 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { OrderRejected } from '../src/crossex/client.ts';
+import { D } from '../src/crossex/guards.ts';
+import { flat } from '../src/crossex/ledger.ts';
+import type { Quote } from '../src/crossex/market.ts';
+import { openCrossEx, type Operation, type ServiceOptions } from '../src/crossex/service.ts';
+import type { Account, Order, Plan, Venue } from '../src/crossex/types.ts';
+
+const plan: Plan = {
+  mode: 'rpi', action: 'open', short: 'BINANCE', qty: '10', slice: '10', intervalSec: 3,
+  spreadBps: '1', slippageBps: '5', capital: '100000', gateLeverage: '10', shortLeverage: '10', feeBps: '5', dividend: '0',
+};
+async function fixture(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-rpi-'));
+  const a: Account = {
+    uid: '42', at: 0, available: '100000', equity: '100000', initialMargin: '0', positions: flat(), openOrders: [], risks: {},
+    leverage: { GATE: '10', BINANCE: '10', OKX: '10' }, openBlocked: null,
+  };
+  const orders: Order[] = [], canceled: string[] = [];
+  const flags = {
+    now: Date.now(), locked: false, writer: true, connected: false, failWs: false, refuse: false, postLost: false,
+    ioc: '', iocUnknown: false, ackOnly: false, noDetail: false, bid: '10.01', stale: false,
+    notify: (_data: unknown, _trade: boolean) => {}, lost: () => {},
+    placing: (_o: Order) => {}, onCancel: () => {}, onAccount: () => {}, onSleep: async () => {},
+    report: (o: Order) => o,
+  };
+  const quote = (venue: Venue): Quote => {
+    const bid = venue === 'GATE' ? '9.99' : flags.bid, ask = venue === 'GATE' ? '10' : '10.02';
+    return {
+      venue, at: flags.now - (flags.stale ? 8000 : 0), bid, ask, bids: [[bid, '10000']], asks: [[ask, '10000']],
+      mark: '10', markAt: flags.now, capacity: null, capacityAt: flags.now, capacityError: null,
+      funding: '0', nextFunding: flags.now + 90000, ruleAt: flags.now, error: null,
+      rule: { supportRpi: true, min: '0.1', minNotional: '5', step: '0.1', maxLimit: '50000', maxMarket: '1000', tick: '0.001',
+        defaultLeverage: '5', tiers: [{ min: '0', max: '999999', leverage: '25', maintenance: '0.01', deduction: '0' }] },
+    };
+  };
+  const maker = () => orders.filter(o => o.tif === 'RPI').at(-1)!;
+  function fill(o: Order, qty: string, terminal = qty === o.qty) {
+    const delta = new D(qty).minus(o.filled);
+    a.positions[o.venue] = new D(a.positions[o.venue]).plus(o.side === 'BUY' ? delta : delta.neg()).toFixed();
+    Object.assign(o, { terminal, filled: qty, average: qty === '0' ? null : o.price, at: flags.now,
+      status: terminal ? qty === o.qty ? 'FILLED' : 'CANCELLED' : 'PARTIALLY_FILLED' });
+  }
+  const opts: ServiceOptions = {
+    dir, now: () => flags.now,
+    assertWriter() { if (!flags.writer) throw new Error('lost lease'); },
+    async pause(ms) { flags.now += ms; if (ms === 500) await flags.onSleep(); },
+    holdLocks: async () => {
+      assert.equal(flags.locked, false);
+      flags.locked = true;
+      return { release() { flags.locked = false; } };
+    },
+    market: { async read(short) { return { gate: quote('GATE'), short: quote(short) }; } },
+    clientFactory: (_credentials, _fetch, guard) => ({
+      async account() {
+        flags.onAccount();
+        return structuredClone({ ...a, at: flags.now, openOrders: [...orders.filter(o => !o.terminal), ...a.openOrders] });
+      },
+      async history() { return { orders: structuredClone(orders), trades: [] }; },
+      async subscribe(uid, notify, lost) {
+        if (flags.failWs) throw new Error('offline');
+        assert.equal(uid, a.uid);
+        Object.assign(flags, { notify, lost, connected: true });
+        return () => { flags.connected = false; };
+      },
+      async place(intent) {
+        guard!();
+        assert.ok(flags.locked && flags.connected);
+        if (flags.refuse) throw new OrderRejected('CrossEx 专户未获 RPI 做市权限');
+        const o: Order = { ...intent, id: String(orders.length + 1), at: flags.now, status: 'NEW', terminal: false, filled: '0', average: null };
+        orders.push(o);
+        if (intent.tif === 'IOC') fill(o, flags.ioc || o.qty, true);
+        flags.placing(o);
+        if (flags.postLost) throw new Error('offline');
+        return o.id;
+      },
+      async lookup(intent, id) {
+        if (flags.noDetail || (flags.iocUnknown && intent.tif === 'IOC')) return null;
+        return flags.report(structuredClone(orders.find(o => id ? o.id === id : intent.text === o.text)!));
+      },
+      async cancel(intent, id) {
+        guard!();
+        assert.ok(flags.locked);
+        const o = maker();
+        assert.equal(id, o.id);
+        assert.deepEqual([intent.text, intent.tif], [o.text, 'RPI']);
+        canceled.push(id);
+        flags.onCancel();
+        if (!flags.ackOnly) fill(o, o.filled, true);
+      },
+      async proveMissing() { assert.fail(); }, async setLeverage() { assert.fail(); },
+    }),
+  };
+  let service = openCrossEx(opts), jobId = '';
+  t.after(() => { service.close(); rmSync(dir, { recursive: true, force: true }); });
+  const command = (op: Operation, params: object) => service.command(op, { requestId: randomUUID(), confirm: true, ...params }, 'session');
+  const state = () => service.state('BINANCE');
+  await command('setup', { bindingVersion: (await state()).bindingVersion, credentials: { key: 'fictional-key', secret: 'fictional-secret' } });
+  return {
+    a, flags, orders, canceled, state, maker, fill, command,
+    restart() { service.close(); flags.writer = true; service = openCrossEx(opts); },
+    get service() { return service; },
+    control: (action: string, fields = {}) => command('control', { jobId, action, ...fields }),
+    async start(changes: Partial<Plan> = {}) {
+      const view = await service.preview({ ...plan, ...changes }, 'session');
+      jobId = (await command('start', { previewId: view.previewId, mode: 'rpi' })).jobId!;
+    },
+    async tick(ms = 0) { flags.now += ms; await service.tick(); return state(); },
+  };
+}
+
+test('RPI 要求模式二次确认，预览与继续都防旧版确认，私有流未就绪时不下单', async t => {
+  const f = await fixture(t);
+  const view = await f.service.preview(plan, 'session');
+  await assert.rejects(f.command('start', { previewId: view.previewId }), /模式/);
+  await f.start();
+  await f.control('pause');
+  const fields = { uid: '42', remaining: '10', revision: (await f.state()).revision };
+  await assert.rejects(f.control('resume', fields), /模式/);
+  await f.control('resume', { ...fields, mode: 'rpi' });
+  f.flags.failWs = true;
+  assert.equal((await f.tick()).job!.status, 'paused');
+  assert.equal(f.orders.length, 0);
+});
+
+test('同一 RPI 多次增量对冲，乱序和重复逐笔不重记，丢 POST 用原号，OKX 分时只减反向', async t => {
+  const f = await fixture(t), x = f.flags;
+  x.postLost = true;
+  await f.start({ slice: '5', short: 'OKX' });
+  x.placing = o => { if (o.tif === 'RPI') f.fill(o, '2'); };
+  x.onSleep = async () => {
+    const o = f.maker();
+    f.fill(o, o.qty);
+    const event = { user_id: '42', order_id: o.id, text: o.text, qty: '3', price: o.price, create_time: String(x.now), transaction_id: '99' };
+    x.notify(event, true);
+    x.notify(event, true);
+    x.notify({ ...event, user_id: '43', qty: '10' }, true);
+    x.notify({ order_id: o.id, text: o.text, executed_qty: '1', update_time: String(x.now - 500) }, false);
+  };
+  const first = await f.tick();
+  assert.equal(first.job!.done, '5');
+  assert.equal(first.job!.batches, 1);
+  assert.equal(first.job!.status, 'running');
+  assert.equal(f.orders.length, 3);
+  assert.deepEqual(f.orders.map(o => [o.venue, o.tif, o.qty]), [['GATE', 'RPI', '5'], ['OKX', 'IOC', '2'], ['OKX', 'IOC', '3']]);
+  assert.equal((await f.tick(3000)).job!.status, 'completed');
+  await f.start({ action: 'close', short: 'OKX' });
+  const end = await f.tick();
+  assert.deepEqual(end.owned, flat());
+  assert.equal(end.job!.status, 'completed');
+  assert.deepEqual(f.orders.slice(-3).map(o => [o.side, o.reduceOnly]), [['SELL', true], ['BUY', true], ['BUY', true]]);
+  assert.equal(x.connected, false);
+});
+
+test('读持仓时又成交先合并原单，未到起订量只累计，达到后按真实增量套保', async t => {
+  const f = await fixture(t);
+  await f.start();
+  f.flags.placing = o => {
+    if (o.tif === 'RPI') {
+      f.fill(o, '0.1');
+      f.flags.onAccount = () => {
+        f.flags.onAccount = () => {};
+        f.fill(o, '0.2');
+      };
+    }
+  };
+  let count = 0;
+  f.flags.onSleep = async () => f.fill(f.maker(), ++count === 1 ? '0.7' : '10');
+  const state = await f.tick();
+  assert.equal(state.job!.status, 'completed');
+  assert.deepEqual(f.orders.map(o => o.qty), ['10', '0.7', '9.3']);
+});
+
+test('显式拒绝不会降级，未达到最小量超时撤余单且保留残腿', async t => {
+  const f = await fixture(t);
+  f.flags.refuse = true;
+  await f.start();
+  assert.match((await f.tick()).job!.message, /做市权限/);
+  assert.equal(f.orders.length, 0);
+  f.flags.refuse = false;
+  await f.control('stop');
+  await f.start();
+  f.flags.placing = o => f.fill(o, '0.1');
+  const start = f.flags.now, end = await f.tick();
+  assert.equal(end.job!.status, 'review');
+  assert.equal(end.owned.GATE, '0.1');
+  assert.equal(f.orders.length, 1);
+  assert.equal(f.canceled.length, 1);
+  assert.ok(f.flags.now - start <= 2500);
+});
+
+for (const action of ['pause', 'stop', 'disconnect', 'shutdown', 'reprice', 'timeout']) {
+  test('撤后核实末笔，不重复对冲或提前重挂 ' + action, async t => {
+    const f = await fixture(t);
+    await f.start();
+    let once = true;
+    f.flags.onSleep = async () => {
+      if (!once) return;
+      once = false;
+      if (action === 'disconnect') f.flags.lost();
+      else if (action === 'shutdown') f.service.beginStop();
+      else if (action === 'reprice') f.flags.bid = '9.98';
+      else if (action !== 'timeout') await f.control(action);
+    };
+    f.flags.onCancel = () => f.fill(f.maker(), '2');
+    const at = f.flags.now, state = await f.tick();
+    assert.deepEqual(f.canceled, ['1']);
+    assert.equal(state.owned.GATE, '2');
+    assert.equal(state.job!.pending, null);
+    if (action === 'shutdown' || action === 'reprice') {
+      assert.equal(state.job!.status, 'review');
+      assert.equal(f.orders.length, 1);
+    } else {
+      assert.equal(state.job!.done, '2');
+      assert.equal(state.owned.BINANCE, '-2');
+      assert.equal(state.job!.status, action === 'stop' ? 'stopped' : action === 'timeout' ? 'running' : 'paused');
+      if (action === 'timeout') assert.equal(f.flags.now - at, 12000);
+    }
+  });
+}
+
+for (const qty of ['0', '1.2']) {
+  test('IOC 未足额只记真实成交，撤余单并保留残腿 ' + qty, async t => {
+    const f = await fixture(t);
+    await f.start();
+    f.flags.placing = o => { if (o.tif === 'RPI') f.fill(o, '2'); };
+    f.flags.ioc = qty;
+    const state = await f.tick();
+    assert.equal(state.owned.BINANCE, qty === '0' ? '0' : '-1.2');
+    assert.equal(state.job!.done, qty);
+    assert.equal(state.job!.status, 'review');
+    assert.deepEqual(f.canceled, ['1']);
+    assert.equal(f.orders.length, 2);
+    await assert.rejects(f.control('reconcile'), /残腿/);
+  });
+}
+
+test('撤单仅受理且 IOC 未知，双原号独立跨重启恢复，不追加任何订单', async t => {
+  const f = await fixture(t);
+  await f.start();
+  f.flags.placing = o => { if (o.tif === 'RPI') f.fill(o, '2'); };
+  f.flags.ackOnly = f.flags.iocUnknown = true;
+  const state = await f.tick();
+  assert.ok(state.job!.pending && state.job!.ioc);
+  assert.equal(state.pendingId, '1');
+  assert.equal(state.iocId, '2');
+  assert.equal(state.pendingFill, '2');
+  assert.equal(state.iocFill, '2');
+  assert.equal(state.absentAfter, null);
+  assert.equal(state.job!.done, '0');
+  await assert.rejects(f.control('handoff'), /在途/);
+  f.restart();
+  f.flags.ackOnly = f.flags.iocUnknown = false;
+  const resolved = await f.tick();
+  assert.equal(resolved.job!.status, 'paused');
+  assert.equal(resolved.job!.done, '2');
+  assert.equal(resolved.job!.batches, 1);
+  assert.equal(f.orders.length, 2);
+  assert.deepEqual(resolved.owned, { GATE: '2', BINANCE: '-2', OKX: '0' });
+});
+
+test('失租旧写者不能撤，重启后新写者只查撤', async t => {
+  const f = await fixture(t);
+  await f.start();
+  f.flags.onSleep = async () => { f.flags.writer = false; f.flags.lost(); };
+  await f.tick();
+  assert.equal(f.canceled.length, 0);
+  f.restart();
+  assert.equal((await f.tick()).job!.status, 'paused');
+  assert.deepEqual(f.canceled, ['1']);
+  assert.equal(f.orders.length, 1);
+});
+
+test('委托身份不符不撤，不允许按空仓走 FOK 查无归档', async t => {
+  const f = await fixture(t);
+  await f.start();
+  f.flags.report = o => ({ ...o, text: 'other' });
+  const state = await f.tick();
+  assert.equal(state.job!.status, 'review');
+  assert.equal(state.absentAfter, null);
+  assert.equal(f.canceled.length, 0);
+  await assert.rejects(f.control('archive-missing', { pendingText: state.job!.pending!.text }), /不能归档/);
+});
+
+test('外部挂单阻断 IOC，撤单始终只针对已核实的本任务 Gate 单', async t => {
+  const f = await fixture(t);
+  await f.start();
+  f.flags.placing = o => {
+    f.fill(o, '2');
+    f.a.openOrders = [{ ...o, id: '133', text: 'external' }];
+  };
+  const state = await f.tick();
+  assert.equal(state.job!.status, 'review');
+  assert.equal(f.orders.length, 1);
+  assert.deepEqual(f.canceled, ['1']);
+});
+
+test('详情缺失时靠同 UID 精确挂单撤余，不用撤单回执或空仓结清', async t => {
+  const f = await fixture(t);
+  await f.start();
+  f.flags.noDetail = true;
+  const state = await f.tick();
+  assert.deepEqual(f.canceled, ['1']);
+  assert.equal(state.job!.status, 'review');
+  assert.ok(state.job!.pending);
+  f.flags.noDetail = false;
+  await f.control('reconcile');
+  assert.equal((await f.state()).job!.status, 'paused');
+  assert.equal(f.orders.length, 1);
+});

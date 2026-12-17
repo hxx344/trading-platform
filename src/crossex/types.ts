@@ -3,8 +3,10 @@ import type { Pricing } from './pricing.ts';
 
 export type Venue = 'GATE' | 'BINANCE' | 'OKX';
 export type ShortVenue = Exclude<Venue, 'GATE'>;
+export const RPI_TTL_MS = 12_000, RPI_DUST_MS = 2000;
 export interface Credentials { key: string; secret: string }
 export interface Intent {
+  tif?: 'FOK' | 'IOC' | 'RPI';
   venue: Venue;
   side: 'BUY' | 'SELL';
   qty: string;
@@ -13,6 +15,7 @@ export interface Intent {
   text: string;
 }
 export interface Order extends Intent {
+  rejection?: string;
   id: string;
   status: string;
   terminal: boolean;
@@ -67,11 +70,14 @@ export interface CrossExClient {
     tradesTruncated?: boolean;
   }>;
   place(intent: Intent, watch?: EvidenceWatch): Promise<string>;
+  cancel?(intent: Intent, orderId: string): Promise<void>;
+  subscribe?(uid: string, notify: (data: unknown, trade: boolean) => void, lost: () => void): Promise<() => void>;
   lookup(intent: Intent, orderId?: string | null, watch?: EvidenceWatch): Promise<Order | null>;
   proveMissing(intent: Intent, sentAt: number, watch?: EvidenceWatch): Promise<void>;
   setLeverage(venue: Venue, leverage: string): Promise<void>;
 }
 export interface Plan {
+  mode?: 'fok' | 'rpi';
   action: 'open' | 'close';
   short: ShortVenue;
   qty: string;
@@ -104,6 +110,8 @@ export interface Job {
   validUntil: number;
   updatedAt: number;
   pending: Intent | null;
+  ioc?: Intent | null;
+  makerFilled?: string;
   lastOrders: Order[];
 }
 export interface State {
@@ -119,6 +127,10 @@ export interface State {
   pendingId: string | null;
   pendingPositive: boolean;
   pendingConflict: boolean;
+  iocId?: string | null;
+  iocFill?: string;
+  iocPositive?: boolean;
+  iocConflict?: boolean;
   market: Market;
   account: Account | null;
   accountError: string | null;

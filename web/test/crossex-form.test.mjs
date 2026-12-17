@@ -4,8 +4,8 @@ import { compareDepth, evaluatePricing } from '../../src/crossex/pricing.ts';
 import { displayBook } from '../src/use-crossex-books.ts';
 import {
   availableToClose, canArchiveMissing, canSettleLeverage, checkRemainingMargin, computeRemainingMargin,
-  confirmedRefusal, costTone, costUnavailableText, credentialsInputError, DEFAULT_DRAFT, formatDecimal,
-  formatFee, formatFeeSummary, leverageDraft, ownershipError, refusalHint, remainingMargin,
+  confirmedRefusal, confirmMode, costTone, costUnavailableText, credentialsInputError, DEFAULT_DRAFT, formatDecimal,
+  formatFee, formatFeeSummary, leverageDraft, ownershipError, previewLimits, refusalHint, remainingMargin,
   resumeScope, spreadTone, STATE_PATH, summary, toClose, toPlan,
 } from '../src/crossex-form.ts';
 
@@ -79,6 +79,27 @@ test('仅同一原号已核实拒绝才使用白名单提示，不回显拼接�
   assert.equal(confirmedRefusal('this-id', hint, new Error('仍在核对原请求 this-id')), null);
 });
 
+test('旧委托保持双 FOK，只有明确选择的 RPI 进入预览、启动及继续确认，单批也可分笔对冲', () => {
+  const draft = { ...DEFAULT_DRAFT, timed: false, qty: '5', unit: 'quantity' };
+  const fok = toPlan(draft, market, null);
+  assert.equal(fok.mode, undefined);
+  assert.deepEqual(confirmMode(fok), {});
+  assert.match(summary(fok), /双腿限价 FOK/);
+  assert.throws(() => toPlan({ ...draft, mode: 'maker' }, market, null), /模式无效/);
+  const owned = { GATE: '5', BINANCE: '-5', OKX: '0' };
+  const plan = toPlan({ ...draft, mode: 'rpi', ...toClose({ owned }, 'BINANCE') }, market, null);
+  assert.equal(plan.mode, 'rpi');
+  assert.deepEqual(confirmMode(plan), { mode: 'rpi' });
+  assert.match(summary(plan), /只减平仓.*卖出 Gate，买入 Binance\nGate RPI 挂单.*限价 IOC 对冲/);
+  assert.match(previewLimits({ plan, pricing: { next: '5', gateLimit: '10', shortLimit: '9.99' } }),
+    /RPI 挂单价 10，Binance IOC 保护价 9\.99/);
+  const job = { status: 'paused', plan, done: '0' };
+  const account = { uid: '42', positions: owned, at: 10000, openOrders: [] };
+  const state = { revision: 8, job, account, owned };
+  assert.deepEqual(resumeScope(state, 10000), { uid: '42', remaining: '5', revision: 8, mode: 'rpi' });
+  assert.equal(resumeScope({ ...state, job: { ...job, ioc: {} } }, 10000), null);
+});
+
 test('空输入、越界、组合切换期间的旧盘口均不生成计划', () => {
   for (const patch of [
     { amount: '' }, { amount: '1e5' }, { short: 'OKX' }, { slice: '0' },
@@ -148,6 +169,7 @@ test('人工核实未决杠杆允许已核对的持仓，查无委托仍须空�
     { absentAfter: null }, { absentAfter: now + 1 }, { absentAfter: now - 86400000 + 120000 },
     { account: { ...account, openOrders: [{}] } }, { account: { ...account, positions: { ...account.positions, OKX: '-0.1' } } },
     { job: { status: 'review', pending: null } }, { pendingFill: '0.1' }, { pendingId: '123' },
+    { job: { ...state.job, plan: { mode: 'rpi' } } }, { job: { ...state.job, ioc: {} } },
     { pendingPositive: true }, { pendingConflict: true },
   ]) assert.equal(canArchiveMissing({ ...state, ...patch }, now), false);
 });
@@ -224,6 +246,7 @@ test('拆分剩余保证金计算与时效校验，结果与 remainingMargin 一
     { job: null },
     { job: { ...state.job, status: 'stopped' } },
     { job: { ...state.job, pending: { text: 'pending' } } },
+    { job: { ...state.job, ioc: { text: 'pending' } } },
     { job: { ...state.job, plan: { ...plan, action: 'close' } } },
     { account: null },
     { accountError: '断源' },

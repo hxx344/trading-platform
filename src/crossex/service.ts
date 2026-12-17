@@ -11,6 +11,7 @@ import { active, D, isFlat, parsePlan, requireCurrent, requireLeverageReady, req
 import { conflict, digest, openLedger, venues, type Command, type Ledger } from './ledger.ts';
 import { createMarket, type MarketFeed } from './market.ts';
 import { leverageCheck, pricePlan } from './pricing.ts';
+import { recoverRpi } from './rpi.ts';
 import type { Account, Credentials, Preview, Receipt, ShortVenue, State } from './types.ts';
 
 const fingerprint = ({ key, secret }: Credentials) => digest(JSON.stringify([key, secret]));
@@ -97,6 +98,25 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   const runtime: Runtime = {
     book, market, client, now, reads,
     pause: pause ?? (ms => context ? context.pause(ms) : new Promise(resolve => setTimeout(resolve, ms))),
+    stopping: () => stopping || Boolean(context?.stopped()),
+    // During drain only this exact cancellation is authorized. The writer and account lock
+    // are still required, even after a disk failure or the stop signal.
+    async cancelMaker(intent, orderId) {
+      const credentials = connected(), uid = held!.uid;
+      const guard = () => {
+        assertWriter();
+        const job = book.state.job;
+        if (job?.plan.mode !== 'rpi' || job.pending?.text !== intent.text || intent.venue !== 'GATE' ||
+            intent.tif !== 'RPI' || book.evidence.pendingId !== orderId ||
+            fingerprint(connected()) !== fingerprint(credentials) || held?.uid !== uid) {
+          throw conflict('RPI 撤单身份已变化');
+        }
+      };
+      guard();
+      const api = clientFactory(credentials, undefined, guard, uid);
+      if (!api.cancel) throw conflict('当前连接无法撤销 RPI');
+      await api.cancel(intent, orderId);
+    },
   };
 
   async function state(short: ShortVenue, subject = '', opts: { history?: boolean } = {}, retry = true): Promise<State> {
@@ -198,6 +218,8 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       bindingVersion, leverageBlocked, pendingLeverage: s.leverage, absentAfter: blocked() ? null : absentAfter(s),
       pendingId: evidence.pendingId, pendingFill: evidence.pendingFill,
       pendingPositive: evidence.pendingPositive, pendingConflict: evidence.pendingConflict,
+      iocId: book.iocEvidence?.pendingId, iocFill: book.iocEvidence?.pendingFill,
+      iocConflict: book.iocEvidence?.pendingConflict, iocPositive: book.iocEvidence?.pendingPositive,
       now: now(), configured: Boolean(binding), market: quotes, account, accountError,
       historyError, historyLoaded, orders, trades, ordersTruncated, tradesTruncated, owned: s.owned, job: s.job,
       notice: blocked() ? '执行账本暂不可写，已拦截所有新委托，恢复后须人工核对' : s.notice,
@@ -274,7 +296,8 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     // Keep old, flat-only commands replayable with their original digest.
     const scope = operation === 'leverage' ? ['revision', 'expectedPosition', 'positionVersion']
       : operation === 'settle-leverage' ? ['revision', 'positionVersion'] : [];
-    const body = exactSecretKeys(raw, ['requestId', 'confirm', ...options[operation], ...extra], ['sessionScope', ...scope]);
+    const mode = operation === 'start' || action === 'resume' ? ['mode'] : [];
+    const body = exactSecretKeys(raw, ['requestId', 'confirm', ...options[operation], ...extra], ['sessionScope', ...scope, ...mode]);
     if (body.sessionScope !== undefined && body.sessionScope !== sessionScope(subject)) throw conflict('登录会话已变化，请重新确认');
     if (!validTradeRequestId(body.requestId) || !subject || body.confirm !== true) throw conflict('须携带请求编号并明确确认操作');
     const fields = [...Object.keys(body), 'key', 'secret'].sort();
@@ -287,6 +310,9 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     }
     const prior = book.replay(cmd);
     if (prior) return prior;
+    const confirmMode = (expected: Preview['plan']['mode']) => {
+      if ((body.mode === undefined ? 'fok' : body.mode) !== (expected ?? 'fok')) throw conflict('请重新确认执行模式');
+    };
     assertActive();
     if (commanding) {
       const refusal = '其他操作正在处理中，本次未派发';
@@ -350,6 +376,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           : action === 'pause' ? job.status !== 'running'
             : action !== 'stop' || !['running', 'paused'].includes(job.status)) throw conflict('当前状态不能执行此操作');
         if (resume) {
+          confirmMode(job.plan.mode);
           const account = await client().account();
           if (body.uid !== account.uid || body.remaining !== new D(job.plan.qty).minus(job.done).toFixed()) {
             throw conflict('账户或剩余股数已变化，请重新核对');
@@ -359,13 +386,15 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         }
         const status = resume ? 'running' : action === 'pause' ? 'paused' : 'stopped';
         const message = resume ? '已恢复，将重新检查两腿' : (action === 'pause' ? '已暂停' : '已停止') + '，在途批次仍须核对';
-        return accept({ message, jobId: job.id }, draft => {
+        const receipt = accept({ message, jobId: job.id }, draft => {
           transition(draft, status, message, now());
           if (resume) {
             draft.job!.nextAt = now();
             draft.job!.validUntil = now() + 86_400_000;
           }
         });
+        if (!resume) runtime.stopMaker?.();
+        return receipt;
       }
       if (working) throw conflict('请先等待当前批次完成');
       if (operation === 'setup' && body.bindingVersion !== s.bindingVersion) throw conflict('账户连接版本已变化，请刷新后重新确认');
@@ -373,7 +402,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         if (s.job?.status === 'running') throw conflict('请先暂停计划');
         const credentials = validateCredentials(body.credentials);
         let account: Account;
-        if (s.job?.pending) {
+        if (s.job?.pending || s.job?.ioc) {
           const read = reads.begin();
           try {
             account = await clientFactory(credentials).account(read?.watch);
@@ -400,6 +429,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           throw conflict('预览失效，请重新核对账户和计划');
         }
         if (s.leverage && item.view.plan.action !== 'close') throw conflict('杠杆变更结果待核对，暂不能开仓');
+        confirmMode(item.view.plan.mode);
         connected();
         const jobId = randomUUID(), at = now();
         return accept({ message: '已受理，将在每批发送前重新核对', jobId }, draft => {
@@ -506,8 +536,13 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         halted = false;
       } else if (automaticCheck && job?.status === 'review') {
         automaticCheck = false;
+        nextCheck = now() + 5000;
         try { await reconcile(runtime); }
         catch { book.update(s => transition(s, 'review', '重启后未能结清，请核对委托和残腿', now())); }
+      } else if (needsRecovery() && now() >= nextCheck) {
+        try { await recoverRpi(runtime); }
+        catch { /* Keep review and original IDs. Each pass must re-identify the live order. */ }
+        nextCheck = now() + 30_000;
       } else if (leverage && !active(book.state) && now() >= nextCheck) {
         nextCheck = now() + 30_000;
         try { await refreshLeverage(); } catch { /* Only a matching read-back clears the hold. */ }
@@ -520,6 +555,10 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       halted = true;
     } finally { working = false; }
   }
+  function needsRecovery() {
+    const job = book.state.job;
+    return job?.status === 'review' && job.plan.mode === 'rpi' && (job.pending || job.ioc);
+  }
   function nextDelay() {
     if (blocked()) return 3000;
     if (commanding || working) return 500;
@@ -529,7 +568,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     if (job?.status === 'running' && job.nextAt !== null) {
       delay = Math.min(delay, Math.max(0, job.nextAt - now()));
     }
-    if (leverage && !active(book.state)) {
+    if ((leverage && !active(book.state)) || needsRecovery()) {
       delay = Math.min(delay, Math.max(0, nextCheck - now()));
     }
     return delay;
@@ -555,8 +594,11 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           }
         }
       }
+      if (needsRecovery() && !commanding && !working) {
+        try { await recoverRpi(runtime); } catch { /* Original IDs survive into the next lease. */ }
+      }
     },
-    beginStop() { stopping = true; wake(); },
+    beginStop() { stopping = true; runtime.stopMaker?.(); wake(); },
     close() { stopping = true; wake(); release(); book.close(); },
   };
 }

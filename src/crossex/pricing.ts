@@ -177,6 +177,61 @@ function limits(result: Pricing, plan: Plan, buy: Fill, sell: Fill, buyTick: str
   return seller.lt(buyer.times(ratio));
 }
 
+// 首腿按可对冲的最差档倒推。即使 Gate 普通盘口不足整批，也只取其对侧一档防止穿价。
+const spreadRatio = (plan: Plan) => new D(1).plus(new D(plan.spreadBps).div(10000));
+function rpiGatePrice(gate: Quote, plan: Plan, hedge: Decimal): Decimal {
+  const tick = gate.rule!.tick, ratio = spreadRatio(plan);
+  if (plan.action === 'open') {
+    const passive = up(new D(gate.ask!), tick).minus(tick);
+    return ratio.isZero() ? passive : D.min(passive, down(hedge.div(ratio), tick));
+  }
+  return D.max(down(new D(gate.bid!), tick).plus(tick), up(hedge.times(ratio), tick));
+}
+
+// 挂单期间不得放宽预先配好的对冲界限。按当前一档和规则重新收紧，随后用 checkHedge 复核可吃深度和账户。
+export function rpiHedgeLimit(q: Quote, plan: Plan, gatePrice: string, originalLimit: string): string {
+  if (q.venue !== plan.short || !q.rule || !q.bid || !q.ask) throw new Error('对冲盘口或规则缺失');
+  const gate = new D(gatePrice), ratio = spreadRatio(plan), slip = new D(plan.slippageBps).div(10000);
+  if (plan.action === 'open') {
+    const floor = D.max(originalLimit, new D(q.bid).times(new D(1).minus(slip)), gate.times(ratio));
+    return up(floor, q.rule.tick).toFixed();
+  }
+  const ceiling = D.min(originalLimit, new D(q.ask).times(slip.plus(1)));
+  return down(ratio.isZero() ? ceiling : D.min(ceiling, gate.div(ratio)), q.rule.tick).toFixed();
+}
+
+export function hedgeSize(q: Quote, plan: Plan, unhedged: string, limit: string): string {
+  if (!q.rule || q.venue !== plan.short || !new D(limit).gt(0)) throw new Error('对冲数量规则或限价无效');
+  const qty = down(D.min(unhedged, q.rule.maxLimit), q.rule.step);
+  return qty.gte(minimum(q.rule, new D(limit), plan.action === 'open')) ? qty.toFixed() : '0';
+}
+
+function rpiLimits(result: Pricing, market: Market, plan: Plan, depth: Fill | null, slipLimit: Decimal) {
+  if (!depth) {
+    result.errors.push('对冲盘口深度不足以覆盖整批');
+    return;
+  }
+  const { gate, short } = market, opening = plan.action === 'open';
+  const last = (opening ? down : up)(depth.last, short.rule!.tick);
+  if (opening ? last.lt(slipLimit) : last.gt(slipLimit)) {
+    result.errors.push('对冲腿滑点上限内的深度不足');
+    return;
+  }
+  const maker = rpiGatePrice(gate, plan, last);
+  if (!maker.gt(0)) {
+    result.errors.push('无法按最小价位生成有效的 RPI 挂单价');
+    return;
+  }
+  const hedge = new D(rpiHedgeLimit(short, plan, maker.toFixed(), slipLimit.toFixed()));
+  if (opening ? last.lt(hedge) : last.gt(hedge)) {
+    result.errors.push('对冲腿保护价内的深度不足');
+    return;
+  }
+  result.gateLimit = maker.toFixed();
+  result.shortLimit = hedge.toFixed();
+  result.worstBps = opening ? bps(hedge, maker) : bps(maker, hedge);
+}
+
 function tierAt(tiers: Tier[], notional: Decimal): number {
   return tiers.findIndex(t => notional.gte(t.min) && notional.lte(t.max));
 }
@@ -314,6 +369,9 @@ export function computePricing(market: Market, plan: Plan, account: Account | nu
     return base;
   };
   const remaining = new D(plan.qty).minus(done);
+  const rpi = plan.mode === 'rpi';
+  if (rpi && gate.rule?.supportRpi !== true) post.push('未确认 Gate KORU 支持 RPI 挂单');
+  if (!rpi && plan.mode !== undefined && plan.mode !== 'fok') post.push('执行模式无效');
   if (account) {
     if (account.openOrders.length) post.push('仍有未完成委托');
     const long = new D(account.positions.GATE), hedge = new D(account.positions[plan.short]).neg();
@@ -330,7 +388,9 @@ export function computePricing(market: Market, plan: Plan, account: Account | nu
   const slip = new D(plan.slippageBps).div(10000);
   const maxBuy = down(new D(buy.ask!).times(slip.plus(1)), buy.rule!.tick);
   const minSell = up(new D(sell.bid!).times(new D(1).minus(slip)), sell.rule!.tick);
-  const qty = batchSize(result, plan, remaining, gate.rule, short.rule, new D(gate.ask), minSell);
+  // RPI 买价可能低于 Gate 卖一。按对冲滑点下限反推最低可能挂价，给每个后续批次预留起订量。
+  const minGate = rpi && opening ? D.max(gate.rule.tick, rpiGatePrice(gate, plan, minSell)) : new D(gate.ask);
+  const qty = batchSize(result, plan, remaining, gate.rule, short.rule, minGate, minSell);
   if (!qty) return finish(false);
   if (!opening && account) {
     const min = D.max(gate.rule.min, short.rule.min);
@@ -349,7 +409,9 @@ export function computePricing(market: Market, plan: Plan, account: Account | nu
   }
   const [buyer, seller] = opening ? [gateBuy, shortSell] : [shortBuy, gateSell];
   let below = false;
-  if (!buyer || !seller) post.push('所选方向盘口深度不足以覆盖整批');
+  if (rpi) {
+    if (!venueMismatch) rpiLimits(result, market, plan, opening ? shortSell : shortBuy, opening ? minSell : maxBuy);
+  } else if (!buyer || !seller) post.push('所选方向盘口深度不足以覆盖整批');
   else below = limits(result, plan, buyer, seller, buy.rule!.tick, sell.rule!.tick, maxBuy, minSell);
   checkMargin(result, market, plan, account, remaining);
   return finish(below);
@@ -384,7 +446,34 @@ export function pricePlan(market: Market, plan: Plan, now: number, account: Acco
   return evaluatePricing(computePricing(market, plan, account, done), market, account, now);
 }
 
-// 首腿已全成时，不重新分配两腿价差余量，也不因 Gate 盘口变化重新定价。
+// 账户已核对归属且只移除了本张挂单。remaining 包括未对冲的增量，故 Gate 只需检查尚未成交部分。
+// 挂单 IM 已冻结，空腿按剩余全部敞口查可用额。任何一项不满足都应撤核，不直接按新价改挂。
+export function trackRpi(market: Market, plan: Plan, now: number, account: Account,
+  makerPrice: string, originalLimit: string, remaining: string): boolean {
+  const { gate, short } = market, opening = plan.action === 'open';
+  if (plan.mode !== 'rpi' || gate.venue !== 'GATE' || short.venue !== plan.short
+      || gate.rule?.supportRpi !== true || !short.rule || account.openOrders.length
+      || account.at > now || stale(account.at, now, 6000) || Math.abs(gate.at - short.at) > 2000
+      || quoteErrors(gate, now, opening).length || quoteErrors(short, now, opening).length) return false;
+  const shares = new D(remaining), held = new D(account.positions.GATE), covered = new D(account.positions[plan.short]).neg();
+  const unhedged = opening ? held.minus(covered) : covered.minus(held);
+  const outstanding = shares.minus(unhedged);
+  if (held.lt(0) || covered.lt(0) || unhedged.lt(0) || !outstanding.gt(0) || shares.gt(plan.slice)
+      || !outstanding.mod(gate.rule.step).isZero() || outstanding.gt(gate.rule.maxLimit)) return false;
+  if (opening) {
+    const errors: string[] = [];
+    if (held.plus(outstanding).gt(plan.qty) || !new D(account.leverage.GATE).eq(plan.gateLeverage)
+        || !margin(gate, makerPrice, plan, account, outstanding, errors) || errors.length) return false;
+  } else if (outstanding.gt(held)) return false;
+  const depth = fill(opening ? short.bids : short.asks, shares);
+  if (!depth) return false;
+  const last = (opening ? down : up)(depth.last, short.rule.tick);
+  if (!rpiGatePrice(gate, plan, last).eq(makerPrice)) return false;
+  const limit = rpiHedgeLimit(short, plan, makerPrice, originalLimit);
+  return checkHedge(short, plan, now, remaining, limit, account).length === 0;
+}
+
+// 首腿已成交，按该笔增量核实对冲腿。不因 Gate 盘口变化重新分配价差余量。
 export function checkHedge(market: Market | Quote, plan: Plan, now: number, qty: string, shortLimit: string, account?: Account): string[] {
   const q = 'short' in market ? market.short : market;
   const opening = plan.action === 'open';
@@ -398,6 +487,12 @@ export function checkHedge(market: Market | Quote, plan: Plan, now: number, qty:
   }
   const value = fill(opening ? q.bids : q.asks, shares);
   if (!value || (opening ? value.last.lt(limit) : value.last.gt(limit))) errors.push('原保护价内对冲深度不足');
+  if (plan.mode === 'rpi' && account) {
+    if (opening && (account.openBlocked || !new D(account.leverage[plan.short]).eq(plan.shortLeverage))) {
+      errors.push('空腿账户风险或杠杆已变化');
+    }
+    if (!opening && new D(account.positions[plan.short]).neg().lt(shares)) errors.push('对冲数量超出实际可平空仓');
+  }
   if (opening) {
     const worst = shares.times(D.max(q.mark, q.bid, limit));
     if (q.capacity !== null && worst.gt(q.capacity)) errors.push('对冲腿开仓容量不足');

@@ -25,6 +25,7 @@ export const emptyEvidence = (): PendingEvidence => ({
   pendingConflict: false, pendingReads: 0, pendingTrades: {}, orderEvidence: false,
 });
 export interface Ledger extends PendingEvidence {
+  iocEvidence?: PendingEvidence;
   binding: { uid: string; fingerprint: string } | null;
   bindingVersion: string;
   leverage: State['pendingLeverage'];
@@ -59,6 +60,8 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     inBatch: false, pendingAt: null, ...emptyEvidence(),
   };
   let unsaved: PendingEvidence | undefined;
+  let unsavedIoc: PendingEvidence | undefined;
+  const blocked = () => !!(unsaved || unsavedIoc);
   let closed = false;
   let commits = 0;
   let db: DatabaseSync | null = null;
@@ -188,23 +191,27 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
   }
   function update(change: (draft: Ledger) => void, result?: Decision, order?: Order) {
     assertOpen();
-    if (unsaved) throw conflict('委托证据尚未落盘，暂停变更');
+    if (blocked()) throw conflict('委托证据尚未落盘，暂停变更');
     commit(change, result, order);
   }
   function rejectAccepted(requestId: string, rejection: string, change: (draft: Ledger) => void) {
     assertOpen();
-    if (unsaved) throw conflict('委托证据尚未落盘，暂停变更');
+    if (blocked()) throw conflict('委托证据尚未落盘，暂停变更');
     commit(change, undefined, undefined, { requestId, rejection });
   }
   // Never let a failed observation be followed by a successful settlement or handoff.
   // The marker contains no account data. A crash before recovery makes this one intent
   // unverifiable. A crash before dispatch, with no evidence, has no such marker.
-  function saveEvidence(next: PendingEvidence) {
-    const text = state.job!.pending!.text;
-    try { update(draft => Object.assign(draft, next)); }
+  function saveEvidence(next: PendingEvidence, ioc = false) {
+    const text = (ioc ? state.job!.ioc : state.job!.pending)!.text;
+    try { update(draft => {
+      if (ioc) draft.iocEvidence = next;
+      else Object.assign(draft, next);
+    }); }
     catch (error) {
-      const firstBlock = !unsaved;
-      unsaved = next;
+      const firstBlock = !blocked();
+      if (ioc) unsavedIoc = next;
+      else unsaved = next;
       try {
         assertWriter();
         writeFileSync(marker(text), '', { flag: 'wx', mode: 0o600, flush: true });
@@ -214,15 +221,17 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     }
   }
   function recover(change: (draft: Ledger) => void) {
-    const text = state.job?.pending?.text;
+    const texts = [unsaved && state.job?.pending?.text, unsavedIoc && state.job?.ioc?.text];
     commit(draft => {
       if (unsaved) Object.assign(draft, unsaved);
+      if (unsavedIoc) draft.iocEvidence = unsavedIoc;
       change(draft);
     });
-    if (unsaved && text) {
+    for (const text of texts) if (text) {
       try { unlinkSync(marker(text)); } catch { /* Surviving markers fail closed on restart. */ }
     }
     unsaved = undefined;
+    unsavedIoc = undefined;
   }
   if (existsSync(dbPath)) {
     try {
@@ -230,16 +239,19 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       const row = handle.prepare('SELECT revision,payload FROM ledger WHERE id=1').get()!;
       revision = Number(row.revision);
       state = JSON.parse(String(row.payload)) as Ledger;
-      if (state.job?.pending) {
+      for (const slot of ['pending', 'ioc'] as const) {
+        const text = state.job?.[slot]?.text;
+        if (!text) continue;
+        const evidence = slot === 'ioc' ? state.iocEvidence : state;
         let interrupted = false;
-        try { lstatSync(marker(state.job.pending.text)); interrupted = true; }
+        try { lstatSync(marker(text)); interrupted = true; }
         catch (error) { interrupted = (error as NodeJS.ErrnoException).code !== 'ENOENT'; }
-        if (interrupted || state.pendingReads > 0 || !state.pendingTrades) {
-          const text = state.job.pending.text;
+        if (interrupted || !evidence || evidence.pendingReads > 0 || !evidence.pendingTrades) {
           update(draft => {
-            draft.pendingTrades ??= {};
-            draft.pendingReads = 0;
-            draft.pendingConflict = draft.orderEvidence = true;
+            const e = slot === 'ioc' ? draft.iocEvidence ??= emptyEvidence() : draft;
+            e.pendingTrades ??= {};
+            e.pendingReads = 0;
+            e.pendingConflict = e.orderEvidence = true;
           });
           if (interrupted) {
             try { unlinkSync(marker(text)); } catch { /* ignore */ }
@@ -254,7 +266,8 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
   }
   return {
     get state() { return state; }, get revision() { return revision; },
-    get evidence() { return unsaved ?? state; }, get blocked() { return !!unsaved; },
+    get evidence() { return unsaved ?? state; }, get iocEvidence() { return unsavedIoc ?? state.iocEvidence; },
+    get blocked() { return blocked(); },
     saveEvidence, recover, rejectAccepted,
     replay, status, decision, refuse, update, close,
   };

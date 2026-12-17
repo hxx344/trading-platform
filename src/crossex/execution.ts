@@ -6,6 +6,7 @@ import { rememberEvidence, validateReport, watchEvidence, type privateReads } fr
 import { conflict, emptyEvidence, flat, venues, type Book, type Ledger } from './ledger.ts';
 import type { MarketFeed } from './market.ts';
 import { checkHedge, pricePlan } from './pricing.ts';
+import { executeRpi, recoverRpi } from './rpi.ts';
 import type { Account, CrossExClient, Intent, Job, Order, Venue } from './types.ts';
 
 const samePositions = (a: Record<Venue, string>, b: Record<Venue, string>) =>
@@ -18,6 +19,9 @@ export interface Runtime {
   client: (guard?: () => void) => CrossExClient;
   now: () => number;
   pause: (ms: number) => Promise<void>;
+  cancelMaker: (intent: Intent, orderId: string) => Promise<void>;
+  stopping: () => boolean;
+  stopMaker?: () => void;
 }
 
 export function transition(state: Ledger, status: Job['status'], message: string, now: number) {
@@ -120,7 +124,8 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent) {
 export async function verifyReconcile(runtime: Runtime): Promise<(s: Ledger) => void> {
   const { book, now } = runtime;
   const client = runtime.client();
-  if (book.state.job?.pending) await resolvePending(runtime, client);
+  if (book.state.job?.plan.mode === 'rpi') await recoverRpi(runtime);
+  else if (book.state.job?.pending) await resolvePending(runtime, client);
   // Read after lookup, never settle a pending order from a position delta alone.
   const account = await client.account();
   requireCurrent(account, now());
@@ -144,7 +149,7 @@ const SETTLEMENT_DELAY = 120_000;
 
 export function absentAfter(state: Ledger) {
   const at = state.pendingAt;
-  return state.job?.status === 'review' && state.inBatch && state.job.pending &&
+  return state.job?.status === 'review' && state.job.plan.mode !== 'rpi' && state.inBatch && state.job.pending &&
     !state.pendingId && state.pendingFill === '0' && state.orderEvidence === false &&
     at !== null && Number.isSafeInteger(at) ? at + SETTLEMENT_DELAY : null;
 }
@@ -233,7 +238,7 @@ export async function verifyLeverage({ book, now, client, pause }: Runtime, inpu
 // never erases ownership. Only an explicit handoff with two independent, flat reads may do so.
 export async function verifyHandoff({ book, now, client, pause }: Runtime) {
   const { job, owned, binding } = book.state;
-  if (!job || job.pending || job.status === 'running' || isFlat(owned)) throw conflict('请先停止计划并查清全部在途委托');
+  if (!job || job.pending || job.ioc || job.status === 'running' || isFlat(owned)) throw conflict('请先停止计划并查清全部在途委托');
   const api = client();
   const flatRead = async () => {
     const snapshot = await api.account();
@@ -305,6 +310,21 @@ export async function executeBatch(runtime: Runtime) {
       return;
     }
     if (price.errors.length || !price.gateLimit || !price.shortLimit) throw conflict(price.errors[0] ?? '本批未取得保护价');
+    if (plan.mode === 'rpi') {
+      const outcome = await executeRpi(runtime, price, () => {
+        requireWindow();
+        requirePlan(book.state, account, plan, now(), job.done);
+        if (!sameJob() || now() >= price.expiresAt) throw conflict('RPI 发送条件失效');
+      });
+      book.update(s => {
+        const current = s.job!;
+        s.inBatch = false;
+        if (new D(current.done).eq(plan.qty)) transition(s, 'completed', '计划已完成，RPI、IOC 与双腿持仓已核对', now());
+        else if (current.status !== 'running') transition(s, current.status, '余单与两腿已核实，不再追加委托', now());
+        else transition(s, outcome.pause ? 'paused' : 'running', outcome.message, now());
+      });
+      return;
+    }
     const started = now(), qty = price.next;
     const text = () => 'koru-' + randomUUID();
     const beforeGate = { ...book.state.owned };

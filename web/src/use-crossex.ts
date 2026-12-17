@@ -10,15 +10,15 @@ import {
 import { readAccessDenied } from './live-resource.ts';
 import { useCoarseNow, useLiveResource } from './use-live-resource.ts';
 import {
-  canArchiveMissing, canSettleLeverage, confirmedRefusal, DEFAULT_DRAFT, type Draft, leverageDraft,
-  num, ownershipError, refusalHint, resumeScope, STATE_PATH, summary, toPlan, VENUE,
+  canArchiveMissing, canSettleLeverage, confirmedRefusal, confirmMode, DEFAULT_DRAFT, type Draft, leverageDraft,
+  num, ownershipError, previewLimits, refusalHint, resumeScope, STATE_PATH, summary, toPlan, VENUE,
 } from './crossex-form.ts';
 import type { CalloutTone } from './StateViews.tsx';
 
 type Operation = 'setup' | 'leverage' | 'settle-leverage' | 'start' | 'control';
 type Banner = { tone: CalloutTone; text: string; untilRevisionChanges?: number };
 const errorText = (e: unknown) => e instanceof Error ? e.message : '请求失败，请核对服务状态';
-const active = (job: Job | null | undefined) => !!job && (['running', 'paused', 'review'].includes(job.status) || !!job.pending);
+const active = (job: Job | null | undefined) => !!job && (['running', 'paused', 'review'].includes(job.status) || !!job.pending || !!job.ioc);
 
 export function useCrossEx(onExpired: () => void, retired: boolean, showHistory = false) {
   const [draft, updateDraft] = useState(DEFAULT_DRAFT);
@@ -79,7 +79,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   }
 
   // A changing mark must not resize a plan that is already waiting for confirmation.
-  const livePreview = preview?.account.uid === accountId && preview?.plan.short === draft.short ? preview : null;
+  const livePreview = preview?.account.uid === accountId && preview?.plan.short === draft.short &&
+    preview.plan.action === draft.action && (preview.plan.mode ?? 'fok') === draft.mode ? preview : null;
   const baseEstimate = useMemo(() => {
     if (!state) return null;
     try {
@@ -153,9 +154,11 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       const result = await submitDomainTrade<Receipt>('crossex', operation, send,
         { accepts: value => typeof value?.message === 'string' && !!value.message, stop, sessionScope });
       if (token === revision.current && result.state !== 'cancelled') {
-        // After a leverage write, the newer ledger notice supersedes even a delayed acceptance receipt.
+        // A newer ledger notice or RPI task state supersedes even a delayed acceptance receipt.
+        const rpiChange = operation === 'start' ? body.mode === 'rpi'
+          : operation === 'control' && job?.plan.mode === 'rpi' && body.action !== 'reconcile';
         setBanner({ tone: 'info', text: result.state === 'submitted' ? result.value.message : confirmedDomainTrade(result.requestId),
-          untilRevisionChanges: operation === 'leverage' || operation === 'settle-leverage' ? state?.revision : undefined });
+          untilRevisionChanges: operation === 'leverage' || operation === 'settle-leverage' || rpiChange ? state?.revision : undefined });
       }
     } catch (error) {
       const refusal = confirmedRefusal(sent, hint, error);
@@ -171,8 +174,9 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     if (token !== revision.current) return;
     if (!response?.previewId || response.account.uid !== latest.current.state?.account?.uid ||
         latest.current.state?.bindingVersion !== state?.bindingVersion ||
-        response.plan.short !== draft.short || response.plan.action !== draft.action || !Number.isFinite(response.expiresAt)) {
-      throw new Error('预览与当前账户或组合不一致，请重新预览');
+        response.plan.short !== draft.short || response.plan.action !== draft.action ||
+        (response.plan.mode ?? 'fok') !== draft.mode || !Number.isFinite(response.expiresAt)) {
+      throw new Error('预览与当前账户、组合或执行模式不一致，请重新预览');
     }
     if (response.pricing.errors.length && !response.pricing.waitForSpread) throw new Error(response.pricing.errors.join(' · '));
     setPreview(response);
@@ -180,12 +184,15 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
 
   const start = () => perform(async () => {
     if (!livePreview || deny) return;
-    const { previewId, plan, pricing, expiresAt } = livePreview;
+    const { previewId, plan, expiresAt } = livePreview;
     const message = [
       'CrossEx 账户 ' + livePreview.account.uid + ' · KORU/USDT',
       summary(plan),
-      '预览首批 ' + pricing.next + ' 股，Gate 限价 ' + pricing.gateLimit + '，' + VENUE[plan.short] + ' 限价 ' + pricing.shortLimit,
-      '实盘每批按最新盘口重新定价，未达价差时等待。确认后 24 小时内有效，超时暂停。两腿依次发送，可能只成交一腿。关闭页面不会停止任务。',
+      previewLimits(livePreview),
+      plan.mode === 'rpi'
+        ? '改价先撤余单并核实，可能多次挂单和对冲。IOC 未足额成交或零头不足起订时，可能留下单腿敞口。'
+        : '两腿依次发送，可能只成交一腿。',
+      '每批按最新盘口定价。确认后 24 小时内有效，超时暂停。关闭页面不会停止任务。',
     ].join('\n');
     if (!await dialog.confirm(message, { title: '确认实盘' + (plan.action === 'open' ? '开仓' : '平仓'), confirmLabel: '确认发送实盘委托', tone: 'danger' })) return;
     const current = latest.current;
@@ -193,7 +200,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       setPreview(null);
       throw new Error('预览已失效或行情条件变化，请重新核对');
     }
-    await write('start', { previewId });
+    await write('start', { previewId, ...confirmMode(plan) });
   });
 
   const setup = (credentials: Credentials | null, bindingVersion: string) => perform(async () => {
@@ -302,10 +309,12 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     if (action === 'resume' && !resume) throw new Error('请重新核实账户和剩余数量');
     const body = { action, jobId: job.id, ...resume };
     const label = { pause: '暂停', resume: '继续实盘', stop: '停止任务', reconcile: '核对订单与持仓', handoff: '确认外部全平' }[action];
+    const rpi = job.plan.mode === 'rpi';
     const what = resume ? '账户 ' + resume.uid + ' · 每腿剩余 ' + resume.remaining + ' 股。继续执行原计划，有效期重新计为 24 小时，仍有单腿成交风险。\n' + summary(job.plan)
       : action === 'handoff' ? '仅在已人工平掉三个场所全部 KORU 仓位，且任务最后更新已满 10 秒后确认。服务将间隔 3 秒复查空仓，核实后清除本模块持仓并终止原计划。此操作不会下单。'
-        : action === 'reconcile' ? '按原编号查询委托并与实际持仓核对。此操作不会补单、平仓或清除本地持仓。'
-          : '停止追加新批次。当前批次可能继续发出对冲腿。已有仓位不会自动平仓。' + (action === 'pause' ? '稍后可继续。' : '此任务不能恢复。');
+        : action === 'reconcile' ? (rpi ? '如本任务仍有 RPI 挂单，将尝试撤销余单。' : '') + '按原编号查询委托并与实际持仓核对。此操作不会补单、平仓或清除本地持仓。'
+          : '停止追加新批次。' + (rpi ? '将尝试撤销 Gate RPI 余单，撤单期间仍可能成交并触发 IOC 对冲。' : '当前批次可能继续发出对冲腿。') +
+            '已有仓位不会自动平仓。' + (action === 'pause' ? '核实后可继续。' : '此任务不能恢复。');
     const confirm = (original?: string) => dialog.confirm(scopedStopQuestion(original, '任务 ' + job.id + '\n' + what), {
       title: 'CrossEx · ' + label, confirmLabel: action === 'handoff' ? '确认已全平并交接' : '确认' + label,
       tone: action === 'resume' || action === 'stop' || action === 'handoff' ? 'danger' : 'default',
@@ -322,7 +331,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       if (resume) {
         const fresh = resumeScope(current.state, current.now);
         if (current.state.bindingVersion !== state?.bindingVersion || resume.uid !== fresh?.uid ||
-            resume.remaining !== fresh.remaining || resume.revision !== fresh.revision) {
+            resume.remaining !== fresh.remaining || resume.revision !== fresh.revision || resume.mode !== fresh.mode) {
           throw new Error('账户、任务或剩余股数已变化，请重新核对');
         }
       }

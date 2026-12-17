@@ -9,6 +9,7 @@ export interface Tier {
 export interface Rule {
   step: string; min: string; minNotional: string | null; tick: string;
   maxLimit: string; maxMarket: string; defaultLeverage: string; tiers: Tier[];
+  supportRpi?: boolean;
 }
 type Level = [price: string, shares: string];
 export interface Book {
@@ -92,6 +93,7 @@ function ruleOf(venue: Venue, contracts: unknown, risks: unknown): Rule {
   requireData(info.exchange_type === venue && info.business_type === 'FUTURE' && info.state === 'live'
     && (info.support_cross === 'true' || info.support_cross === true) && String(info.delist_time) === '0');
   return {
+    supportRpi: info.support_rpi === 'true' || info.support_rpi === true,
     step: decimal(info.lot_size), tick: decimal(info.tick_size), min: decimal(info.min_size),
     minNotional: info.min_notional === null ? null : decimal(info.min_notional, 'nonnegative'),
     maxLimit: decimal(info.max_limit_size), maxMarket: decimal(info.max_market_size),

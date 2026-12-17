@@ -58,6 +58,7 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
       dir: h.dir, assertWriter() {}, holdLocks: async () => ({ release() {} }),
       market: { read: async (short, fresh) => {
         const gate = quote('GATE', Date.now());
+        gate.rule.supportRpi = flags.supportRpi === true;
         if (fresh && flags.previewAsk) gate.ask = gate.asks[0][0] = flags.previewAsk;
         return { gate, short: quote(short, Date.now() - (flags.stale ? 8000 : 0)) };
       } },
@@ -88,6 +89,8 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
           return id;
         },
         async lookup(intent) { return orders.find(o => o.text === intent.text); },
+        async subscribe() { return () => {}; },
+        async cancel() { throw new Error('fixture orders immediately terminal'); },
       }),
     });
     t.after(() => service.close());
@@ -205,6 +208,111 @@ test('CrossEx 双盘口独立推送、同批深度、断源回退与切腿，实
   assert.equal(await cell('开仓价差', 0).innerText(), '—');
   assert.match(await panel.innerText(), /本批试算快照已过期/);
   await Promise.all([books.closed('OKX'), page.goto(site.origin + '/#/status')]);
+});
+
+test('CrossEx 明确选择 RPI，预览防串、暂停恢复、OKX 等股开平与双未决提示，1280 / 390', async t => {
+  const { site, service, orders, flags } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true, requestId: 'rpi-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site);
+  const button = name => page.getByRole('button', { name, exact: true });
+  const click = name => button(name).click();
+  const progress = page.locator('.cx-progress');
+  const preview = page.locator('.cx-preview');
+  const dialog = page.getByRole('dialog');
+  const refresh = () => page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  const start = async () => {
+    await click('确认实盘计划');
+    assert.match(await dialog.innerText(), /Gate RPI 挂单，OKX.*限价 IOC 对冲/);
+    await click('确认发送实盘委托');
+    await progress.getByText('执行中', { exact: true }).waitFor();
+    assert.match(await progress.locator('h2').innerText(), /Gate \/ OKX · RPI \+ IOC/);
+  };
+  await page.goto(site.origin + '/#/crossex');
+  assert.equal(await button('双 FOK').getAttribute('aria-pressed'), 'true');
+  await click('按股数');
+  await page.getByLabel('每腿总股数').fill('5');
+  await click('单次');
+  await click('预览实盘开仓');
+  await preview.getByText(/双腿限价 FOK/).waitFor();
+  await click('RPI 挂单 + IOC 对冲');
+  assert.equal(await preview.count(), 0);
+  assert.ok(await button('预览实盘开仓').isDisabled());
+  flags.supportRpi = true;
+  await click('OKX');
+  await page.locator('.cx-ticket').getByText(/OKX IOC 保护价/).waitFor();
+  await page.route('**/api/crossex/preview', async route => {
+    const body = await (await route.fetch()).json();
+    assert.equal(body.plan.mode, 'rpi');
+    delete body.plan.mode;
+    await route.fulfill({ json: body });
+  }, { times: 1 });
+  await click('预览实盘开仓');
+  await page.getByText(/执行模式不一致/).waitFor();
+  assert.equal(await preview.count(), 0);
+  await click('预览实盘开仓');
+  await preview.getByText(/Gate RPI 挂单价.*OKX IOC 保护价/).waitFor();
+  if (process.env.TP_CROSSEX_SCREENSHOTS) await page.evaluate(() => window.scrollTo(0, 0));
+  await layout(page, '1280-rpi');
+  await page.setViewportSize(mobile);
+  await layout(page, '390-rpi');
+  await start();
+  await click('暂停');
+  assert.match(await dialog.innerText(), /撤销 Gate RPI 余单/);
+  await click('确认暂停');
+  await click('继续执行');
+  assert.match(await dialog.innerText(), /Gate RPI 挂单，OKX/);
+  await click('确认继续实盘');
+  await progress.getByText('执行中', { exact: true }).waitFor();
+  await service.tick();
+  await refresh();
+  await progress.getByText(/已配对 5 \/ 5 股/).waitFor();
+  assert.deepEqual(orders.map(o => [o.venue, o.side, o.tif, o.reduceOnly]), [
+    ['GATE', 'BUY', 'RPI', false], ['OKX', 'SELL', 'IOC', false],
+  ]);
+  await click('填入平仓计划');
+  await click('预览实盘平仓');
+  await preview.getByText(/只减平仓.*卖出 Gate，买入 OKX/).waitFor();
+  await start();
+  await service.tick();
+  await refresh();
+  await progress.getByText('已完成', { exact: true }).waitFor();
+  assert.deepEqual(orders.slice(2).map(o => [o.venue, o.side, o.tif, o.reduceOnly]), [
+    ['GATE', 'SELL', 'RPI', true], ['OKX', 'BUY', 'IOC', true],
+  ]);
+  await page.locator('.cx-history > summary').click();
+  await click('近期成交');
+  const pairs = page.locator('.cx-pairs tbody tr');
+  await pairs.first().waitFor();
+  assert.equal(await pairs.filter({ hasText: 'RPI + IOC' }).count(), 2);
+  await page.locator('.cx-history > summary').click();
+
+  // Replay a disconnected, partially filled pair. Never offer FOK absence proof or external handoff.
+  await page.route('**/api/crossex/state?*', async route => {
+    const body = await (await route.fetch()).json();
+    await route.fulfill({ json: {
+      ...body, pendingId: '3', pendingFill: '1.5', iocId: '4', iocConflict: true,
+      owned: { GATE: '3.5', OKX: '-5', BINANCE: '0' },
+      job: { ...body.job, status: 'review', message: '撤单待核', done: '0', batches: 0,
+        pending: orders[2], makerFilled: '1.5', ioc: { ...orders[3], qty: '1.5' } },
+    } });
+  });
+  await refresh();
+  await progress.getByText(/挂单已知成交下限 1.5 股，本单已入账 1.5 股/).waitFor();
+  assert.equal(await page.getByText(/已受理，将在每批发送前重新核对/).count(), 0);
+  assert.match(await progress.innerText(), /已入账净敞口 -1.5 股，实际敞口待核/);
+  assert.match(await progress.innerText(), /对冲回报冲突/);
+  for (const label of ['归档查无委托', '已在外部全平', '继续执行']) assert.equal(await button(label).count(), 0);
+  await layout(page, '390-rpi-pending');
+  await page.setViewportSize(viewport);
+  await layout(page, '1280-rpi-pending');
+  await click('核对订单与持仓');
+  assert.match(await dialog.innerText(), /尝试撤销余单/);
+  await click('取消');
 });
 
 test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、残腿核对和陈旧保护，1280 / 390', async t => {

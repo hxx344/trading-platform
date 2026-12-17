@@ -17,8 +17,30 @@ const STATUS = { running: '执行中', paused: '已暂停', review: '待核对',
 const side = { BUY: '买', SELL: '卖' };
 const hasOwned = (state: State) => VENUES.some(v => !new Decimal(state.owned[v]).isZero());
 
+function RpiProgress({ job, state }: { job: Job; state: State }) {
+  const { pending, ioc, status, makerFilled } = job;
+  if (!pending && !ioc) return null;
+  const conflict = state.pendingConflict || state.iocConflict;
+  const net = new Decimal(state.owned.GATE).plus(state.owned[job.plan.short]);
+  return <Callout tone={conflict || status === 'review' ? 'error' : 'warning'}>
+    {pending && <>
+      <p>Gate RPI {side[pending.side]} {pending.qty} 股，挂单价 {pending.price}，原号 {pending.text}，订单号 {state.pendingId ?? '待核实'}。</p>
+      <p>{state.pendingConflict ? '挂单回报冲突，实际成交量待核' : state.pendingPositive && state.pendingFill === '0'
+        ? '挂单有成交迹象，数量待核' : '挂单已知成交下限 ' + state.pendingFill + ' 股'}，本单已入账 {makerFilled ?? '—'} 股。</p>
+    </>}
+    {ioc && <>
+      <p>{VENUE[ioc.venue]} IOC {side[ioc.side]} {ioc.qty} 股，保护价 {ioc.price}，原号 {ioc.text}，订单号 {state.iocId ?? '待核实'}。</p>
+      <p>{state.iocConflict ? '对冲回报冲突，实际成交量待核' : state.iocPositive && state.iocFill === '0'
+        ? '对冲有成交迹象，数量待核' : '对冲已知成交下限 ' + (state.iocFill ?? '—') + ' 股'}，终态待核。</p>
+    </>}
+    <p>已入账净敞口 {formatDecimal(net.toFixed(), 8, { signed: true })} 股，实际敞口待核。{status === 'review' || conflict
+      ? '请在 CrossEx 按原号核查挂单、末笔成交和持仓，若仍有余单请撤销，再核对订单与持仓。' : '撤单期间仍可能成交，请勿重复发送。'}</p>
+  </Callout>;
+}
+
 export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: State }) {
   const { plan, status, pending } = job;
+  const rpi = plan.mode === 'rpi', unsettled = !!pending || !!job.ioc;
   const locked = vm.unavailable || vm.busy;
   const review = status === 'review';
   const computedRemaining = useMemo(() => computeRemainingMargin(state), [state]);
@@ -32,33 +54,33 @@ export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: S
   }
   return <section className="panel cx-progress">
     <div className="panel-heading">
-      <h2>{plan.action === 'open' ? '建仓' : '只减平仓'} · Gate / {VENUE[plan.short]} <span className={review ? 'err' : 'cx-warn'}>{STATUS[status]}</span></h2>
+      <h2>{plan.action === 'open' ? '建仓' : '只减平仓'} · Gate / {VENUE[plan.short]} · {rpi ? 'RPI + IOC' : '双 FOK'} <span className={review ? 'err' : 'cx-warn'}>{STATUS[status]}</span></h2>
       <div className="toolbar">
         {status === 'running' && <button className="button secondary" disabled={vm.stopBusy} onClick={() => void vm.control('pause')}>暂停</button>}
         {status === 'paused' && <button className="button primary" disabled={locked || !resumeScope(state, vm.now)} onClick={() => void vm.control('resume')}>继续执行</button>}
         {(status === 'running' || status === 'paused') && <button className="button danger" disabled={vm.stopBusy} onClick={() => void vm.control('stop')}>停止任务</button>}
         {(review || (!vm.busyJob && hasOwned(state))) && <button className="button secondary" disabled={locked} onClick={() => void vm.control('reconcile')}>核对订单与持仓</button>}
-        {status !== 'running' && !pending && hasOwned(state) && <button className="button danger" disabled={locked} onClick={() => void vm.control('handoff')}>已在外部全平</button>}
+        {status !== 'running' && !unsettled && hasOwned(state) && <button className="button danger" disabled={locked} onClick={() => void vm.control('handoff')}>已在外部全平</button>}
         {canClose && <button className="button primary" disabled={locked} onClick={fillClose}>填入平仓计划</button>}
       </div>
     </div>
     <div className="panel-body">
-      <div className="cx-line"><b>已配对 {job.done} / {plan.qty} 股 · {job.batches} 批</b>
+      <div className="cx-line"><b>已配对 {job.done} / {plan.qty} 股 · {rpi ? 'Gate 已结成交单 ' + job.batches + ' 笔' : job.batches + ' 批'}</b>
         <span>每批最多 {plan.slice} 股 · 间隔 {plan.intervalSec} 秒 · 最低价差 {plan.spreadBps} bp · 滑点 {plan.slippageBps} bp</span>
-        {job.nextAt && status === 'running' ? <span>下次检查 {stamp(job.nextAt)} · 有效至 {stamp(job.validUntil)}</span> : null}
+        {status === 'running' && <span>{!unsettled && job.nextAt ? '下次检查 ' + stamp(job.nextAt) + ' · ' : ''}有效至 {stamp(job.validUntil)}</span>}
       </div>
       <progress aria-label="双腿成交进度" value={Number(job.done)} max={Number(plan.qty)} />
       {remaining && <p>本任务剩余 {remaining.qty} 股，含缓冲所需保证金 {num(remaining.margin, 2)} USDT。</p>}
       <p className={review ? 'err' : ''} role="status">{job.message}</p>
       {status === 'paused' && !resumeScope(state, vm.now) && <Callout tone="warning">请核对最新账户、委托和持仓。未核实前不能继续执行。</Callout>}
-      {review && !pending && !residual.isZero() && <Callout tone="error">本模块有{residual.gt(0) ? '多' : '空'}头残腿 {residual.abs().toFixed()} 股。请先核对原委托与实际仓位，再到 CrossEx 人工处理风险。确认三腿均已空仓后，选择「已在外部全平」。</Callout>}
-      {pending && <Callout tone={state.pendingConflict ? 'error' : 'warning'}>
+      {review && !unsettled && !residual.isZero() && <Callout tone="error">本模块有{residual.gt(0) ? '多' : '空'}头残腿 {residual.abs().toFixed()} 股。请先核对原委托与实际仓位，再到 CrossEx 人工处理风险。确认三腿均已空仓后，选择「已在外部全平」。</Callout>}
+      {rpi ? <RpiProgress job={job} state={state} /> : pending && <Callout tone={state.pendingConflict ? 'error' : 'warning'}>
         <p>待查 {VENUE[pending.venue]} {side[pending.side]} {pending.qty} 股，限价 {pending.price}，原号 {pending.text}，订单号 {state.pendingId ?? '待核实'}。</p>
         <p>{state.pendingConflict ? '委托或成交回报冲突，无法确认成交数量，不能结清，请到 CrossEx 核实'
           : state.pendingPositive && state.pendingFill === '0' ? '有成交迹象，数量待核'
             : '已知成交下限 ' + state.pendingFill + ' 股'}。此委托未计入本模块已确认持仓。净敞口待核，核对前请勿重复发送。</p>
       </Callout>}
-      {review && pending && !state.pendingPositive && !state.pendingConflict && state.absentAfter != null && <div className="cx-line">
+      {!rpi && review && pending && !state.pendingPositive && !state.pendingConflict && state.absentAfter != null && <div className="cx-line">
         <span>{stamp(state.absentAfter)} 起可尝试归档。须在委托发出 24 小时内核实从未创建、三腿全空且无挂单。</span>
         <button className="button danger" disabled={locked || !canArchiveMissing(state, vm.now)}
           onClick={() => void vm.control('archive-missing')}>归档查无委托</button>
@@ -80,7 +102,7 @@ function OrderRows({ rows, fees }: { rows: Order[]; fees?: ReadonlyMap<string, F
       const resolved = fees?.get(o.id);
       const feeText = resolved ? formatFeeSummary(resolved) : o.filled === '0' ? '—' : formatFee(o.fee, o.feeCoin);
       return <tr key={o.venue + o.id}>
-        <td>{stamp(o.at)}</td><td>{VENUE[o.venue]}</td><td>{side[o.side]}{o.reduceOnly ? ' · 只减' : ''}</td>
+        <td>{stamp(o.at)}</td><td>{VENUE[o.venue]}</td><td>{side[o.side]}{o.reduceOnly ? ' · 只减' : ''}{o.tif && ' · ' + o.tif}</td>
         <td>{o.qty} / {o.filled}</td><td>{o.price} / {o.average ?? '—'}</td><td>{feeText}</td><td>{o.status}</td><td>{o.id} / {o.text}</td>
       </tr>;
     })}</tbody>
@@ -246,7 +268,7 @@ export function History({ state, open, onToggle }: { state: State; open: boolean
                   {s.truncatedBoundaryCount > 0 ? `另有 ${s.truncatedBoundaryCount} 笔位于截断尾部且无委托佐证的逐笔组已排除自动配对。` : ''}
                 </Callout>}
                 {s.unmatchedCount > 0 && <Callout tone="warning">
-                  窗口内有 {s.unmatchedCount} 笔未配对单腿成交（残腿、非终态、超出配对窗口或截断尾部），不计入配对差价损失
+                  窗口内有 {s.unmatchedCount} 笔未配对单腿成交（含残腿、未结清或关联记录不全），不计入配对差价损失
                   {Object.keys(s.unmatchedFees.byCoin).length > 0 || s.unmatchedFees.hasUnknownCoin
                     ? `；单腿手续费 ${formatFeeSummary(s.unmatchedFees)}` : ''}。
                 </Callout>}
@@ -287,7 +309,7 @@ export function History({ state, open, onToggle }: { state: State; open: boolean
                       const cTone = costTone(p.totalCostUsdt);
                       return <tr key={p.id}>
                         <td>{stamp(p.at)}</td>
-                        <td>{p.action === 'open' ? '开仓' : '平仓'} · {VENUE[p.shortVenue]}</td>
+                        <td>{p.action === 'open' ? '开仓' : '平仓'} · {VENUE[p.shortVenue]}{p.mode === 'rpi' && <small className="cx-cell-note">RPI + IOC</small>}</td>
                         <td>{p.qty}</td>
                         <td>{formatDecimal(p.gatePrice, 6)} / {formatDecimal(p.shortPrice, 6)}</td>
                         <td className={sTone && 'cx-' + sTone}>{formatDecimal(p.spreadBps, 2, { signed: true })} bp</td>
@@ -315,7 +337,7 @@ export function History({ state, open, onToggle }: { state: State; open: boolean
                     <td>{row.orderId ? `${row.id} / ${row.orderId}` : row.id}</td>
                   </tr>)}</tbody>
                 </table></div>}
-                <small className="muted">仅统计最近 100 条委托与成交；差价损失 = 买入金额 − 卖出金额（正为损失、负为收益），实际价差 =（卖出 − 买入）÷ 买入；手续费按交易所原符号统计（正为扣费、负为返佣），缺费或非 USDT 币种不折算计入合计成本，不含资金费率与股息。</small>
+                <small className="muted">仅统计最近 100 条委托与成交。RPI 挂单与关联 IOC 按原号汇总，终态或等股数量不全时不配对。差价损失 = 买入金额 − 卖出金额（正为损失、负为收益），实际价差 =（卖出 − 买入）÷ 买入。手续费按交易所原符号统计（正为扣费、负为返佣），缺费或非 USDT 币种不折算计入合计成本，不含资金费率与股息。</small>
               </div> : state.historyError ? <TableEmpty>历史记录读取失败，请刷新重试</TableEmpty>
                 : truncatedList ? <div className="cx-history-trades">
                   <Callout tone="warning">

@@ -6,6 +6,7 @@ import Decimal from '../vendor/decimal.mjs';
 import { gateAuthHeaders } from '../vendor/gate.mjs';
 import { validateCredentials } from './credentials.ts';
 import { parseTiers } from './market.ts';
+import { subscribePrivate } from './private-stream.ts';
 import type { Account, Credentials, CrossExClient, EvidenceWatch, Intent, Observation, Order, ReadWatch, Trade, Venue } from './types.ts';
 
 const HOST = 'https://api.gateio.ws';
@@ -15,6 +16,8 @@ const symbol = (venue: Venue) => `${venue}_FUTURE_KORU_USDT`;
 const FINISHED = new Set(['FILLED', 'FAIL', 'REJECT', 'CANCELLED']);
 const PENDING = new Set(['NEW', 'OPEN', 'PARTIALLY_FILLED']);
 const HISTORY_LIMIT = 100;
+const LIVE_LEG_TIMEOUT = 2000;
+const incremental = (tif: unknown): tif is 'RPI' | 'IOC' => tif === 'RPI' || tif === 'IOC';
 const DENIED = new Set(['INVALID_KEY', 'INVALID_CREDENTIALS', 'INVALID_SIGNATURE', 'IP_FORBIDDEN',
   'READ_ONLY', 'FORBIDDEN', 'REQUEST_EXPIRED', 'ACCOUNT_LOCKED']);
 // Explicit validation/risk refusals only. In particular, duplicate text does not rule out a fill.
@@ -132,6 +135,20 @@ function koru(row: Row, uid: string | undefined): Venue | undefined {
 const EXECUTION_FIELDS = ['executed_amount', 'executed_avg_price', 'last_executed_qty',
   'last_executed_amount', 'last_executed_price', 'fee'];
 
+// Both a synchronous refusal and an accepted request that fails at the venue can
+// carry an RPI error. Never expose the exchange's raw reason or message.
+function rpiRefusal(reason: unknown): string | undefined {
+  if (typeof reason === 'string' && reason.length <= 4096 && reason.trimStart().startsWith('{')) {
+    try { reason = JSON.parse(reason); } catch { return; }
+  }
+  switch (isRecord(reason) ? reason.label : reason) {
+    case 'TRADE_RPI_USER_NOT_SUPPORT': return 'CrossEx 专户未获 RPI 做市权限，委托已拒绝，未切换模式';
+    case 'TRADE_RPI_EXCHANGE_NOT_SUPPORT':
+    case 'TRADE_RPI_SYMBOL_NOT_SUPPORT': return 'CrossEx 当前场所或合约不支持 RPI，未切换模式';
+    case 'TRADE_RPI_LIMIT_ORDER_REQUIRED': return 'CrossEx 仅接受 RPI 限价委托，未切换模式';
+  }
+}
+
 function parseOrder(row: Row, venue: Venue): Order {
   const { state, side, reduce_only } = row;
   const text = row.text === '' ? row.client_order_id ?? '' : row.text ?? row.client_order_id;
@@ -160,10 +177,15 @@ function parseOrder(row: Row, venue: Venue): Order {
     fee = optionalDecimal(row.fee);
     if (fee !== undefined) feeCoin = optionalCoin(row.fee_coin);
   }
+  const tif = row.time_in_force;
+  const rejection = tif === 'RPI' && (state === 'FAIL' || state === 'REJECT') ? rpiRefusal(row.reason) : undefined;
   return {
     venue, side, text, id: id(row.order_id), qty, filled, average,
     price: amount(row.price, 'nonnegative'), reduceOnly: reduce_only === 'true',
     status: state, terminal: FINISHED.has(state), at: timestamp(row.update_time),
+    ...(incremental(tif) && row.type === 'LIMIT' && row.position_side === 'NONE'
+      && (row.attribute == null || row.attribute === 'COMMON') && row.user_id != null ? { tif } : {}),
+    ...(rejection ? { rejection } : {}),
     ...(executedAmount !== undefined ? { executedAmount } : {}),
     ...(fee !== undefined ? { fee } : {}),
     ...(feeCoin !== undefined ? { feeCoin } : {}),
@@ -296,6 +318,7 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
 
 function validIntent(intent: Intent): void {
   check(VENUES.includes(intent.venue) && typeof intent.reduceOnly === 'boolean');
+  check(intent.tif === undefined || intent.tif === 'FOK' || intent.tif === (intent.venue === 'GATE' ? 'RPI' : 'IOC'));
   const buy = (intent.venue === 'GATE') !== intent.reduceOnly;
   check(intent.side === (buy ? 'BUY' : 'SELL'));
   check(typeof intent.text === 'string' && /^[a-z0-9_-]{1,63}$/.test(intent.text));
@@ -306,8 +329,9 @@ function validIntent(intent: Intent): void {
 function matchOrder(raw: unknown, intent: Intent, uid?: string, orderId?: string | null): Order {
   check(isRecord(raw) && koru(raw, uid) === intent.venue);
   check(!uid || raw.user_id === uid, 'CrossEx 委托账户不一致');
-  check(raw.type === 'LIMIT' && raw.time_in_force === 'FOK' && raw.position_side === 'NONE');
+  check(raw.type === 'LIMIT' && raw.time_in_force === (intent.tif ?? 'FOK') && raw.position_side === 'NONE');
   const order = parseOrder(raw, intent.venue);
+  check((order.tif ?? 'FOK') === (intent.tif ?? 'FOK'));
   check((orderId == null || order.id === orderId) && order.text === intent.text && order.side === intent.side && order.reduceOnly === intent.reduceOnly &&
     order.qty === amount(intent.qty) && order.price === amount(intent.price), 'CrossEx 委托回报与原请求不一致');
   if (order.average) {
@@ -360,12 +384,13 @@ function paramConflict(row: Row, intent: Intent, trade: boolean) {
       (!absent(row.client_order_id) && row.client_order_id !== intent.text) ||
       (row.symbol != null && row.symbol !== symbol(intent.venue)) || (row.side != null && row.side !== intent.side) ||
       (row.exchange_type != null && row.exchange_type !== intent.venue) || (row.business_type != null && row.business_type !== 'FUTURE') ||
-      (row.position_side != null && row.position_side !== 'NONE') ||
+      (row.position_side != null && row.position_side !== 'NONE' && !(incremental(intent.tif) && trade && row.position_side === '')) ||
       (row.reduce_only != null && row.reduce_only !== String(intent.reduceOnly))) return true;
   if (trade) return false;
   return (row.qty != null && !usable(() => cmp(amount(row.qty, 'positive'), intent.qty) === 0)) ||
     (row.price != null && !usable(() => cmp(amount(row.price, 'positive'), intent.price) === 0)) ||
-    (row.type != null && row.type !== 'LIMIT') || (row.time_in_force != null && row.time_in_force !== 'FOK');
+    (incremental(intent.tif) && row.attribute != null && row.attribute !== 'COMMON') ||
+    (row.type != null && row.type !== 'LIMIT') || (row.time_in_force != null && row.time_in_force !== (intent.tif ?? 'FOK'));
 }
 
 // The parsed lists omit some identity fields such as time_in_force. They must
@@ -399,7 +424,7 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
       continue;
     }
     if ((kind === 'detail' && row.user_id == null) || paramConflict(row, intent, trade)) {
-      seen.push({});
+      seen.push(incremental(intent.tif) ? { conflict: true } : {});
       conflict = true;
       continue;
     }
@@ -470,19 +495,20 @@ function excludeTrades(data: unknown, intent: Intent, uid: string, from: number,
 }
 
 export function createClient(credentials: Credentials, fetchImpl: typeof fetch = fetch, beforeSubmit?: () => void,
-  expectedUid?: string): CrossExClient {
+  expectedUid?: string, socket?: (url: string) => WebSocket): CrossExClient {
   const { key, secret } = validateCredentials(credentials);
   let uid = expectedUid;
   function bound(watch?: ReadWatch, intent?: Intent, orderId?: string | null) {
     if (!watch) return;
     if ((uid && uid !== watch.uid) || (intent && (!('intent' in watch) || watch.intent.text !== intent.text ||
-        watch.intent.venue !== intent.venue || watch.intent.side !== intent.side ||
+        watch.intent.venue !== intent.venue || watch.intent.side !== intent.side || (watch.intent.tif ?? 'FOK') !== (intent.tif ?? 'FOK') ||
         watch.intent.reduceOnly !== intent.reduceOnly || cmp(watch.intent.price, intent.price) !== 0 ||
         cmp(watch.intent.qty, intent.qty) !== 0)) ||
         (orderId && 'orderId' in watch && watch.orderId && orderId !== watch.orderId)) throw new OrderEvidence(true);
   }
-  async function request(path: string, query = '', payload?: Row, timeoutMs = 6000): Promise<HttpReply & { headers: Headers }> {
-    const method = payload ? 'POST' : 'GET';
+  async function request(method: 'GET' | 'POST' | 'DELETE', path: string, query = '', payload?: Row,
+    timeoutMs = 6000): Promise<HttpReply & { headers: Headers }> {
+    const write = method !== 'GET';
     const body = payload ? JSON.stringify(payload) : undefined;
     const timestamp = String(Math.floor(Date.now() / 1000));
     const signed = gateAuthHeaders({ apiKey: key, apiSecret: secret }, { method, path: PREFIX + path, query, body, timestamp });
@@ -497,7 +523,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         headers: { ...signed, Accept: 'application/json', 'Content-Type': 'application/json' },
       }, {
         signal: new AbortController().signal,
-        beforeSend: payload ? () => {
+        beforeSend: write ? () => {
           const result: unknown = beforeSubmit?.();
           if (result !== undefined) {
             void Promise.resolve(result).catch(() => {});
@@ -507,10 +533,10 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       });
       return { ...reply, headers };
     } catch (error) {
-      if (payload && error instanceof VenueError && error.kind === 'not-sent') {
+      if (write && error instanceof VenueError && error.kind === 'not-sent') {
         throw new OrderRejected('CrossEx 发送前检查未通过，请求未发出');
       }
-      if (payload) throw new Error('CrossEx 写入结果未知，请按原请求核对');
+      if (write) throw new Error('CrossEx 写入结果未知，请按原请求核对');
       throw new ReadFailure('CrossEx 读取超时或连接异常');
     }
   }
@@ -521,15 +547,17 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     if (status === 401 || status === 403) throw new ReadFailure('CrossEx 鉴权失败，请检查密钥、权限与 IP 白名单');
     throw new ReadFailure('CrossEx 查询失败，请检查账户与权限');
   }
-  const get = async (path: string, query?: string) => dataOf(await request(path, query));
+  const get = async (path: string, query?: string) => dataOf(await request('GET', path, query));
   async function post(path: 'orders' | 'positions/leverage', payload: Row, watch?: EvidenceWatch) {
-    const reply = await request(path, '', payload);
+    const reply = await request('POST', path, '', payload, incremental(payload.time_in_force) ? LIVE_LEG_TIMEOUT : undefined);
     const error = reply.data;
     observe(watch, error, 'exact');
     if (path === 'orders' && reply.status !== 200 && reply.status !== 202 && orderSignal(error)) throw new OrderEvidence();
     if ([400, 401, 403, 422].includes(reply.status) && isRecord(error) && !('order_id' in error) &&
         typeof error.label === 'string') {
       if (DENIED.has(error.label)) throw new OrderRejected('CrossEx 拒绝授权，请检查密钥、交易权限与时间');
+      const refusal = payload.time_in_force === 'RPI' && rpiRefusal(error);
+      if (refusal) throw new OrderRejected(refusal);
       if (REFUSED.has(error.label)) throw new OrderRejected(path === 'orders'
         ? 'CrossEx 拒绝委托，请核对合约限制、持仓和可用保证金'
         : 'CrossEx 拒绝调整杠杆，请核对风险档位和可用保证金');
@@ -537,8 +565,8 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     return dataOf(reply, true);
   }
 
-  async function detail(key: string, watch?: EvidenceWatch) {
-    const reply = await request('orders/' + key);
+  async function detail(key: string, watch?: EvidenceWatch, timeoutMs?: number) {
+    const reply = await request('GET', 'orders/' + key, '', undefined, timeoutMs);
     const { status, data } = reply;
     observe(watch, data, 'detail');
     if (status === 200) return reply;
@@ -548,8 +576,8 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     throw new Error('CrossEx 未能明确核实委托状态');
   }
 
-  async function historyRows(path: 'history_orders' | 'history_trades', query: string, watch?: EvidenceWatch) {
-    const reply = await request(path, query);
+  async function historyRows(path: 'history_orders' | 'history_trades', query: string, watch?: EvidenceWatch, timeoutMs?: number) {
+    const reply = await request('GET', path, query, undefined, timeoutMs);
     observe(watch, reply.data, path === 'history_orders' ? 'exact' : 'trades');
     if (orderSignal(reply.data) || (reply.status !== 200 && Array.isArray(reply.data) && reply.data.length)) {
       throw new OrderEvidence();
@@ -571,7 +599,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
   }
   async function listReply(path: 'open_orders' | 'history_orders' | 'history_trades', query: string, watch?: ReadWatch, timeoutMs = 6000) {
     try {
-      const reply = await request(path, query, undefined, timeoutMs);
+      const reply = await request('GET', path, query, undefined, timeoutMs);
       observe(watch, reply.data, path === 'history_trades' ? 'trades' : 'orders');
       return { data: dataOf(reply), headers: reply.headers };
     } finally {
@@ -584,7 +612,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
   // under that key until the sibling account response independently binds it.
   async function candidateAccount(watch: ReadWatch) {
     try {
-      const [balance, open] = await Promise.allSettled([get('accounts'), request('open_orders')]);
+      const [balance, open] = await Promise.allSettled([get('accounts'), request('GET', 'open_orders')]);
       if (open.status === 'fulfilled') {
         const data = open.value.data;
         const owner = balance.status === 'fulfilled' && isRecord(balance.value) ? balance.value.user_id : undefined;
@@ -650,12 +678,14 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       return result;
     },
     async place(intent, watch) {
-      try { validIntent(intent); }
-      catch { throw new OrderRejected('CrossEx 委托参数不合法，委托未发出'); }
+      try {
+        validIntent(intent);
+        if (incremental(intent.tif)) check(id(uid) && beforeSubmit);
+      } catch { throw new OrderRejected('CrossEx 委托参数不合法，委托未发出'); }
       bound(watch, intent);
       const { side, qty, price, venue, text, reduceOnly } = intent;
       const result = await post('orders', {
-        symbol: symbol(venue), text, side, qty, price, type: 'LIMIT', time_in_force: 'FOK',
+        symbol: symbol(venue), text, side, qty, price, type: 'LIMIT', time_in_force: intent.tif ?? 'FOK',
         position_side: 'NONE', reduce_only: String(reduceOnly),
       }, watch);
       try {
@@ -663,16 +693,31 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         return id(result.order_id);
       } catch { throw new OrderEvidence(); }
     },
+    async cancel(intent, orderId) {
+      validIntent(intent);
+      check(intent.tif === 'RPI' && id(uid) && beforeSubmit, 'CrossEx 仅可撤销本任务的 Gate RPI 挂单');
+      // The caller binds this exchange ID to the exact intent before authorizing
+      // DELETE. The acknowledgement alone never proves cancellation or zero fill.
+      const { status, data } = await request('DELETE', 'orders/' + id(orderId), '', undefined, LIVE_LEG_TIMEOUT);
+      if (status !== 200 || !isRecord(data) || data.order_id !== orderId || data.text !== intent.text
+        || (data.user_id != null && data.user_id !== uid) || paramConflict(data, intent, false)) throw new OrderEvidence();
+    },
+    async subscribe(owner, notify, lost) {
+      check(id(uid) === owner, 'CrossEx 私有推送账户不符');
+      return subscribePrivate({ key, secret }, owner, VENUES.map(symbol), notify, lost, socket);
+    },
     async lookup(intent, orderId, watch) {
       validIntent(intent);
       bound(watch, intent, orderId);
+      const timeout = incremental(intent.tif) ? LIVE_LEG_TIMEOUT : undefined;
+      if (incremental(intent.tif)) id(uid);
       if (watch && orderId && !watch.orderId) watch = { ...watch, orderId };
-      const reply = await detail(orderId == null ? intent.text : id(orderId), watch);
+      const reply = await detail(orderId == null ? intent.text : id(orderId), watch, timeout);
       let data = reply?.data;
       if (!reply) {
         // Gate can stop resolving a completed order by text. Only positive, unique evidence counts.
         const query = 'text=' + intent.text + (orderId == null ? '' : '&order_id=' + orderId);
-        const history = await historyRows('history_orders', query, watch);
+        const history = await historyRows('history_orders', query, watch, timeout);
         check(Array.isArray(history));
         if (history.length === 0) return null;
         if (history.length !== 1) throw new OrderEvidence();
@@ -683,6 +728,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     },
     async proveMissing(intent, sentAt, watch) {
       validIntent(intent);
+      check((intent.tif ?? 'FOK') === 'FOK', 'CrossEx 仅限双 FOK 执行查无归档');
       bound(watch, intent);
       const user = id(uid);
       const clock = proofClock(sentAt);

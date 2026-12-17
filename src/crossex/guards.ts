@@ -51,7 +51,8 @@ export function parseShort(raw: unknown): ShortVenue {
 }
 export function parsePlan(raw: unknown): Plan {
   const p = exactKeys(raw, ['action', 'short', 'qty', 'slice', 'intervalSec', 'slippageBps', 'spreadBps',
-    'capital', 'gateLeverage', 'shortLeverage', 'feeBps', 'dividend']);
+    'capital', 'gateLeverage', 'shortLeverage', 'feeBps', 'dividend'], ['mode']);
+  if (p.mode !== undefined && p.mode !== 'fok' && p.mode !== 'rpi') throw conflict('执行模式仅支持双 FOK 或 RPI 挂单加 IOC 对冲');
   if (p.action !== 'open' && p.action !== 'close') throw conflict('须指定开仓或平仓');
   if (typeof p.intervalSec !== 'number' || !Number.isInteger(p.intervalSec) || p.intervalSec < 1 || p.intervalSec > 86400) {
     throw conflict('间隔须为 1 至 86400 秒的整数');
@@ -65,6 +66,7 @@ export function parsePlan(raw: unknown): Plan {
   const qty = numeric('qty', 0, 1e12), slice = numeric('slice', 0, 1e12);
   if (!new D(qty).gt(0) || !new D(slice).gt(0) || new D(slice).gt(qty)) throw conflict('总股数和每批股数须大于零且每批不超总量');
   return {
+    ...(p.mode === undefined ? {} : { mode: p.mode }),
     action: p.action, short: parseShort(p.short), qty, slice, intervalSec: p.intervalSec,
     spreadBps: numeric('spreadBps', -10000, 10000), slippageBps: numeric('slippageBps', 0, 500),
     capital: numeric('capital', -1e18, 1e18), gateLeverage: numeric('gateLeverage', 1, 1000),

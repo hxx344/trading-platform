@@ -3,21 +3,23 @@ import { D } from './guards.ts';
 import { conflict, type Book, type PendingEvidence } from './ledger.ts';
 import type { EvidenceWatch, Observation, Order, ReadBatch, ReadWatch, Trade } from './types.ts';
 
-type ActiveRead = { jobId: string; aliases(orderId: string): Observation[] };
+type Slot = 'pending' | 'ioc';
+type ActiveRead = { jobId: string; slot: Slot; aliases(orderId: string): Observation[] };
+const evidence = (book: Book, slot: Slot) => slot === 'ioc' ? book.iocEvidence : book.evidence;
 const inFlight = new WeakMap<Book, Map<Promise<void>, ActiveRead>>();
 
 // One intent owns this set. New information may only raise either bound or veto settlement.
 // Never add the cumulative order report to the per-trade total.
-function merge(book: Book, rows: readonly Observation[], readDelta = 0) {
+function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta = 0) {
   if (!rows.length && !readDelta) return;
-  const old = book.evidence;
-  const limit = new D(book.state.job!.pending!.qty);
+  const old = evidence(book, slot)!;
+  const limit = new D(book.state.job![slot]!.qty);
   const ids = new Set(rows.flatMap(row => row.orderId ?? []));
   const pendingId = old.pendingId ?? (ids.size === 1 ? [...ids][0] : null);
   // A POST, lookup or another read can first identify rows that arrived without
   // a text. Commit their bounds with the ID, before any sibling needs to finish.
   if (!old.pendingId && pendingId) {
-    const extra = [...(inFlight.get(book)?.values() ?? [])].flatMap(read => read.aliases(pendingId));
+    const extra = [...(inFlight.get(book)?.values() ?? [])].flatMap(read => read.slot === slot ? read.aliases(pendingId) : []);
     if (extra.length) rows = [...rows, ...extra];
   }
   const trades = { ...old.pendingTrades };
@@ -70,23 +72,23 @@ function merge(book: Book, rows: readonly Observation[], readDelta = 0) {
   };
   if (readDelta || changed || !old.orderEvidence || pendingId !== old.pendingId || latest !== old.pendingUpdate ||
       positive !== old.pendingPositive || disputed !== old.pendingConflict || !floor.eq(old.pendingFill)) {
-    book.saveEvidence(next);
+    book.saveEvidence(next, slot === 'ioc');
   }
 }
 
 // A same-UID key rotation during the read does not erase execution evidence. Ignore
 // responses for a retired intent, another account, or a job that has already settled.
-export function watchEvidence(book: Book): EvidenceWatch | undefined {
+export function watchEvidence(book: Book, slot: Slot = 'pending'): EvidenceWatch | undefined {
   const { binding, job } = book.state;
-  const intent = job?.pending;
+  const intent = job?.[slot];
   if (!binding || !intent) return;
   return {
     uid: binding.uid, intent,
-    get orderId() { return book.evidence.pendingId; },
+    get orderId() { return evidence(book, slot)?.pendingId ?? null; },
     record(rows) {
       const s = book.state;
-      if (s.binding?.uid === binding.uid && s.job?.id === job.id && s.job.pending?.text === intent.text) {
-        merge(book, rows);
+      if (s.binding?.uid === binding.uid && s.job?.id === job.id && s.job[slot]?.text === intent.text) {
+        merge(book, slot, rows);
       }
     },
   };
@@ -97,7 +99,7 @@ export function watchEvidence(book: Book): EvidenceWatch | undefined {
 export function rememberEvidence(watch: ReadWatch | undefined, orders: readonly Order[], trades: readonly Trade[] = []) {
   if (!watch) return;
   const rows = (alreadyCaptured(watch, orders) ? [] : orders).map(o => ({
-    text: o.text, order_id: o.id, side: o.side, exchange_type: o.venue, reduce_only: String(o.reduceOnly),
+    text: o.text, order_id: o.id, side: o.side, exchange_type: o.venue, reduce_only: String(o.reduceOnly), time_in_force: o.tif,
     qty: o.qty, price: o.price, executed_qty: o.filled, executed_avg_price: o.average, update_time: String(o.at),
   }));
   const fills = (alreadyCaptured(watch, trades) ? [] : trades).map(t => ({
@@ -120,24 +122,24 @@ export function privateReads(book: Book) {
   inFlight.set(book, active);
   let closing = false;
 
-  function begin() {
+  function beginSlot(slot: Slot) {
     if (closing) throw conflict('委托结清核对中，请稍后刷新账户');
     const { binding, job } = book.state;
     if (!binding || !job) return;
     const uid = binding.uid, jobId = job.id;
-    const initialId = book.evidence.pendingId;
-    let text = job.pending?.text;
+    const initialId = evidence(book, slot)?.pendingId ?? null;
+    let text = job[slot]?.text;
     const lines: EvidenceRow[] = [];
     let done!: () => void;
     const wait = new Promise<void>(resolve => { done = resolve; });
     function current() {
       const live = book.state;
-      if (live.binding?.uid !== uid || live.job?.id !== jobId || !live.job.pending) return;
-      text ??= live.job.pending.text;
-      return live.job.pending.text === text ? watchEvidence(book) : undefined;
+      if (live.binding?.uid !== uid || live.job?.id !== jobId || !live.job[slot]) return;
+      text ??= live.job[slot].text;
+      return live.job[slot].text === text ? watchEvidence(book, slot) : undefined;
     }
     active.set(wait, {
-      jobId,
+      jobId, slot,
       aliases(orderId) {
         if (initialId || !lines.length) return [];
         const target = current();
@@ -168,7 +170,7 @@ export function privateReads(book: Book) {
           || Boolean(target.orderId && seen.some(row => row.orderId && row.orderId !== target.orderId));
         const add = !marked && seen.some(row => row.orderId || row.positive || row.at);
         marked ||= add;
-        merge(book, [{ positive: seen.some(row => row.positive), conflict: idConflict || seen.some(row => row.conflict) }], add ? 1 : 0);
+        merge(book, slot, [{ positive: seen.some(row => row.positive), conflict: idConflict || seen.some(row => row.conflict) }], add ? 1 : 0);
       },
     };
     function finish() {
@@ -178,8 +180,8 @@ export function privateReads(book: Book) {
         if (!target || !lines.length) return;
         const { seen } = classify({ ...target, orderId: initialId }, lines, undefined, target.orderId);
         if (!initialId && target.orderId && seen.some(row => row.orderId && row.orderId !== target.orderId)) {
-          merge(book, [{ conflict: true, positive: seen.some(row => row.positive) }], marked ? -1 : 0);
-        } else merge(book, seen, marked ? -1 : 0);
+          merge(book, slot, [{ conflict: true, positive: seen.some(row => row.positive) }], marked ? -1 : 0);
+        } else merge(book, slot, seen, marked ? -1 : 0);
       } finally {
         lines.length = 0;
         done();
@@ -191,9 +193,26 @@ export function privateReads(book: Book) {
     };
   }
 
+  function begin() {
+    const first = beginSlot('pending');
+    if (!first || book.state.job?.plan.mode !== 'rpi') return first;
+    const second = beginSlot('ioc')!;
+    const both = (fn: (read: typeof second) => void) => {
+      try { fn(first); } finally { fn(second); }
+    };
+    const watch: ReadBatch = {
+      uid: first.watch.uid,
+      record: first.watch.record,
+      openOrdersDone() { both(r => r.watch.openOrdersDone()); },
+      capture(data, trade) { both(r => r.watch.capture(data, trade)); },
+    };
+    return { watch, finish() { both(r => r.finish()); }, historyDone() { both(r => r.historyDone()); } };
+  }
+
   async function settle<T>(text: string, commit: () => T): Promise<T> {
     const { job } = book.state;
-    if (closing || job?.pending?.text !== text) throw conflict('未决原号已变化，请重新核对');
+    const slot = job?.ioc?.text === text ? 'ioc' : 'pending';
+    if (closing || !job || job[slot]?.text !== text) throw conflict('未决原号已变化，请重新核对');
     closing = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -204,7 +223,7 @@ export function privateReads(book: Book) {
           timer = setTimeout(() => reject(conflict('私有读取尚未结束，保留未决委托')), 6000);
         }),
       ]);
-      if (book.blocked || book.evidence.pendingReads || book.state.job?.id !== job.id || book.state.job.pending?.text !== text) {
+      if (book.blocked || evidence(book, slot)?.pendingReads || book.state.job?.id !== job.id || book.state.job[slot]?.text !== text) {
         throw conflict('未决委托或账本已变化，请重新核对');
       }
       return commit();
@@ -216,9 +235,10 @@ export function privateReads(book: Book) {
   return { begin, settle };
 }
 
-export function validateReport(book: Book, order: Order) {
-  const current = book.state, intent = current.job?.pending;
-  if (!intent || book.blocked || current.pendingConflict || order.text !== intent.text || order.venue !== intent.venue
+export function validateReport(book: Book, order: Order, slot: Slot = 'pending') {
+  const current = evidence(book, slot), intent = book.state.job?.[slot];
+  if (!intent || !current || book.blocked || current.pendingConflict || order.text !== intent.text || order.venue !== intent.venue
+    || (order.tif ?? 'FOK') !== (intent.tif ?? 'FOK')
     || order.side !== intent.side || order.reduceOnly !== intent.reduceOnly
     || !new D(order.qty).eq(intent.qty) || !new D(order.price).eq(intent.price)
     || !new D(order.filled).gte(current.pendingFill) || new D(order.filled).gt(intent.qty)

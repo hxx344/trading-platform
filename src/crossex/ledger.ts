@@ -16,13 +16,15 @@ export interface PendingEvidence {
   pendingUpdate: number;
   pendingPositive: boolean;
   pendingConflict: boolean;
+  pendingIdentityConflict?: boolean;
+  pendingAliases?: Observation[];
   pendingReads: number;
   pendingTrades: Record<string, Observation>;
   orderEvidence: boolean;
 }
 export const emptyEvidence = (): PendingEvidence => ({
   pendingId: null, pendingFill: '0', pendingUpdate: 0, pendingPositive: false,
-  pendingConflict: false, pendingReads: 0, pendingTrades: {}, orderEvidence: false,
+  pendingConflict: false, pendingIdentityConflict: false, pendingAliases: [], pendingReads: 0, pendingTrades: {}, orderEvidence: false,
 });
 export interface Ledger extends PendingEvidence {
   iocEvidence?: PendingEvidence;

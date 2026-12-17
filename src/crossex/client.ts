@@ -424,14 +424,14 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
       continue;
     }
     if ((kind === 'detail' && row.user_id == null) || paramConflict(row, intent, trade)) {
-      seen.push(incremental(intent.tif) ? { conflict: true } : {});
+      seen.push(incremental(intent.tif) ? { conflict: true, identityConflict: true } : {});
       conflict = true;
       continue;
     }
     const idConflict = Boolean(known && !absent(row.order_id) && row.order_id !== known);
     if (idConflict) {
       const fact = observation(row, trade);
-      seen.push({ conflict: true, ...(fact.positive ? { positive: true } : {}) });
+      seen.push({ conflict: true, ...(incremental(intent.tif) ? { identityConflict: true } : {}), ...(fact.positive ? { positive: true } : {}) });
       conflict = true;
       continue;
     }

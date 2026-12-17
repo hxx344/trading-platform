@@ -46,6 +46,7 @@ export interface Account {
   openBlocked: string | null;
 }
 export interface Observation {
+  identityConflict?: boolean;
   orderId?: string; at?: number; filled?: string; positive?: boolean; tradeId?: string; tradePrice?: string; conflict?: boolean;
 }
 export interface EvidenceWatch {
@@ -112,6 +113,7 @@ export interface Job {
   pending: Intent | null;
   ioc?: Intent | null;
   makerFilled?: string;
+  stopRequested?: boolean;
   lastOrders: Order[];
 }
 export interface State {

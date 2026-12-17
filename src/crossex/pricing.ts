@@ -464,6 +464,13 @@ export function trackRpi(market: Market, plan: Plan, now: number, account: Accou
     const errors: string[] = [];
     if (held.plus(outstanding).gt(plan.qty) || !new D(account.leverage.GATE).eq(plan.gateLeverage)
         || !margin(gate, makerPrice, plan, account, outstanding, errors) || errors.length) return false;
+    // Only the live order IM has been frozen. Reserve any excess needed on conversion
+    // to a position (fees, mark loss, tier change) before testing the hedge budget.
+    const leverage = new D(account.leverage.GATE), limit = new D(makerPrice);
+    const need = requiredForLeg(gate, limit, outstanding, held, leverage, account.risks.GATE ?? gate.rule.tiers, plan.feeBps);
+    if (!need) return false;
+    const extra = D.max(0, need.minus(orderIM(outstanding.times(limit), leverage)));
+    account = { ...account, available: new D(account.available).minus(extra).toFixed() };
   } else if (outstanding.gt(held)) return false;
   const depth = fill(opening ? short.bids : short.asks, shares);
   if (!depth) return false;

@@ -33,7 +33,7 @@
 | 新模块接入、范围与决策 | [docs/plan.md](docs/plan.md) |
 | 执行器语义 | [docs/executor.md](docs/executor.md) |
 | ASTER 配对整体下线（v0.244.0：划转、ADL、拆单、导入与配置兼容、回滚；原说明归档） | [docs/pair-removal.md](docs/pair-removal.md)，归档 [docs/archive/aster-pairs.md](docs/archive/aster-pairs.md)、[docs/archive/aster-unwind.md](docs/archive/aster-unwind.md) |
-| CrossEx 跨所全仓 KORU 分时开平仓、专用账户、同 UID 锁、限价 FOK 与残腿交接 | [docs/crossex.md](docs/crossex.md) |
+| CrossEx 跨所全仓 KORU 分时开平仓、专用账户、同 UID 锁、双 FOK、RPI 挂单与 IOC 对冲、残腿交接 | [docs/crossex.md](docs/crossex.md) |
 | CEX 接针（Gate + Bitget 并行远档挂单接针 + Binance 同步对冲、L205 隔离、Day-1 真实模拟盘；原 `aster-wick` 已下线归档至 [docs/archive/aster-wick.md](docs/archive/aster-wick.md)） | [docs/cex-wick.md](docs/cex-wick.md) |
 | 除息套利（路径 A 杠杆 ETF+正股、路径 B 站内多空双空、路径 C Hyperliquid `xyz:`+Binance 1:1；监控、模拟盘、双腿实盘与自动规则） | [docs/exdiv-arb.md](docs/exdiv-arb.md) |
 | 原油双腿 | [docs/oil.md](docs/oil.md) |
@@ -106,7 +106,7 @@
 | root 运行的安装脚本与助手、服务可写的交接目录 | L201 |
 | 跨进程转发交易写入、更新后核对在途请求 | L204 |
 | 同账户的规则持仓、手动调平与执行任务交接 | L205 |
-| CrossEx 带仓调杠杆、同量换仓、持仓上限和未决恢复 | L039 L205 |
+| CrossEx 带仓调杠杆、同量换仓、持仓上限、RPI 挂单与未决恢复 | L039 L205 L212 |
 | Apyx CoW 与循环贷共用 STRC 账户、在途平空与零头归属 | L205 L212 |
 | 中止信号组合、长驻进程的请求超时 | L206 |
 | 交易所只读凭据、权限撤销后的缓存与恢复 | L209 |

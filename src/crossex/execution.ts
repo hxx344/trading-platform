@@ -136,7 +136,7 @@ export async function verifyReconcile(runtime: Runtime): Promise<(s: Ledger) => 
     s.inBatch = false;
     if (s.job!.status === 'review') {
       const complete = new D(s.job!.done).eq(s.job!.plan.qty);
-      transition(s, complete ? 'completed' : 'paused', '两腿与委托已核实，未追加委托', now());
+      transition(s, complete ? 'completed' : s.job!.stopRequested ? 'stopped' : 'paused', '两腿与委托已核实，未追加委托', now());
     }
   };
 }

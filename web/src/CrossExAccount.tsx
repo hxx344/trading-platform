@@ -225,9 +225,10 @@ export function History({ state, open, onToggle }: { state: State; open: boolean
           ordersTruncated: state.ordersTruncated,
           tradesTruncated: state.tradesTruncated,
           openOrders: state.account?.openOrders,
+          rpiJob: state.job?.plan.mode === 'rpi',
         })
       : null,
-    [canAnalyze, state.orders, state.trades, state.ordersTruncated, state.tradesTruncated, state.account?.openOrders],
+    [canAnalyze, state.orders, state.trades, state.ordersTruncated, state.tradesTruncated, state.account?.openOrders, state.job?.plan.mode],
   );
   const hasTradeView = Boolean(state.trades.length || analysis?.pairs.length || analysis?.unmatched.length);
   const rowsEmpty = tab === 'orders' ? !state.orders.length : !hasTradeView;

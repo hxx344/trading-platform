@@ -110,6 +110,8 @@ test('截断、缺腿、仅逐笔和活动 RPI 都不推断配对，也不借用
   const anonymousIoc = makeTrade({ id: 'anon-ioc', orderId: '200', venue: 'OKX', side: 'SELL', at: gate.at });
   assert.equal(analyzeCrossExHistory([fokGate, gate], [anonymousIoc]).pairs.length, 0);
   const live = { ...gate, terminal: false, status: 'PARTIALLY_FILLED' };
+  assert.equal(analyzeCrossExHistory([fokGate], [anonymousIoc], { openOrders: [live] }).pairs.length, 0);
+  assert.equal(analyzeCrossExHistory([fokGate], [anonymousIoc], { rpiJob: true }).pairs.length, 0);
   for (const row of [live, gate]) {
     const result = analyzeCrossExHistory([row, first, second], [], { openOrders: [live] });
     assert.equal(result.pairs.length, 0);

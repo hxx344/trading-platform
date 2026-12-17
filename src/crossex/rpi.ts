@@ -1,14 +1,13 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { classify, evidenceRows, OrderEvidence, OrderRejected } from './client.ts';
-import { rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
+import { OrderEvidence, OrderRejected } from './client.ts';
+import { capturePush, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
-import { D, matched, requireOwned } from './guards.ts';
-import { conflict, emptyEvidence, type Ledger } from './ledger.ts';
+import { D, matched, requireCurrent, requireOwned } from './guards.ts';
+import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
 import { checkHedge, hedgeSize, rpiHedgeLimit, trackRpi, type Pricing } from './pricing.ts';
 import { RPI_DUST_MS, RPI_TTL_MS, type Account, type Intent, type Order } from './types.ts';
 
 type Slot = 'pending' | 'ioc';
-const slots = ['pending', 'ioc'] as const;
 const gap = (s: Ledger) => {
   const plan = s.job!.plan;
   return new D(s.owned.GATE).plus(s.owned[plan.short]).times(plan.action === 'open' ? 1 : -1);
@@ -105,7 +104,9 @@ async function readOrder(rt: Runtime, slot: Slot, identified?: (order: Order) =>
   rememberEvidence(watch, [order]);
   if (slot === 'pending') {
     if (!sameMaker(watch.intent, order, watch.orderId)) throw new OrderEvidence();
-    if (!book.evidence.pendingConflict) identified?.(order);
+    // A crash during a read or conflicting fill amounts veto accounting. They do
+    // not invalidate a unique live identity. Conflicting identities veto both.
+    if (!book.evidence.pendingIdentityConflict) identified?.(order);
   }
   if (order.terminal) await rt.reads.settle(order.text, () => applyReport(rt, slot, order));
   else applyReport(rt, slot, order);
@@ -114,16 +115,19 @@ async function readOrder(rt: Runtime, slot: Slot, identified?: (order: Order) =>
 
 // A successful DELETE only acknowledges the request. A terminal lookup and evidence fence
 // are mandatory even if the account is flat. A fresh live report is required for a retry.
-async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false) {
+async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false, onLive?: () => Promise<void>) {
+  let cancels = Number(cancelSent);
   for (let attempt = 0; attempt < 3; attempt++) {
     if (attempt) await rt.pause(200 * attempt);
     let active: Order | undefined;
+    let confirmed = false;
     try {
       const order = await readOrder(rt, slot, o => { if (!o.terminal) active = o; });
       if (order.terminal) return order;
+      confirmed = true;
     } catch (error) {
-      if (attempt === 2) throw error;
-      if (!(error instanceof OrderEvidence) && !active && slot === 'pending' && !cancelSent && attempt === 0 && !rt.book.evidence.pendingConflict) {
+      if (attempt === 2 && !active) throw error;
+      if (!(error instanceof OrderEvidence) && !active && slot === 'pending' && !cancelSent && attempt === 0 && !rt.book.evidence.pendingIdentityConflict) {
         // A missing detail endpoint need not strand a live maker. Only a full private
         // open-order identity is sufficient for DELETE, never for credit or settlement.
         const watch = watchEvidence(rt.book)!;
@@ -131,12 +135,19 @@ async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false) {
         if (snapshot?.uid === watch.uid && snapshot.at <= rt.now() && rt.now() - snapshot.at < 6000) {
           rememberEvidence(watch, snapshot.openOrders);
           const found = snapshot.openOrders.filter(o => !o.terminal && sameMaker(watch.intent, o, watch.orderId));
-          if (found.length === 1 && !rt.book.evidence.pendingConflict) active = found[0];
+          if (found.length === 1 && !rt.book.evidence.pendingIdentityConflict) active = found[0];
         }
       }
     }
-    if (active && attempt < 2 && (!cancelSent || attempt > 0)) {
+    if (active && cancels < 2 && (!cancelSent || attempt > 0)) {
       await rt.cancelMaker(rt.book.state.job!.pending!, active.id).catch(() => {});
+      cancels++;
+    }
+    if (confirmed && onLive && !rt.stopping()) await onLive();
+    if (active && attempt === 2 && cancels) {
+      const last = await readOrder(rt, slot);
+      if (last.terminal) return last;
+      if (onLive && !rt.stopping()) await onLive();
     }
   }
   throw conflict(slot === 'pending' ? 'RPI 撤单终态未确认，请立即到 CrossEx 核对余单' : 'IOC 终态未确认，未再次对冲');
@@ -166,13 +177,18 @@ async function liveAccount(rt: Runtime, maker: Intent): Promise<Account> {
   return { ...a, openOrders: [] };
 }
 
-async function confirmedAccount(rt: Runtime, maker: Intent, advanced?: () => boolean) {
+async function confirmedAccount(rt: Runtime, maker: Intent, previous: Account['positions'], advanced?: () => boolean) {
   for (const wait of [0, 150, 350]) {
     if (wait) await rt.pause(wait);
     const a = await liveAccount(rt, maker);
-    if (advanced?.()) return a; // New maker fills require a new lookup before this snapshot is usable.
+    requireCurrent(a, rt.now());
+    if (advanced?.() && venues.every(v => v === 'GATE' || new D(a.positions[v]).eq(rt.book.state.owned[v]))) {
+      return a; // New maker fills require a new lookup before this snapshot is usable.
+    }
     try { requireOwned(rt.book.state, a, rt.now()); return a; }
-    catch (error) { if (wait === 350 || rt.stopping()) throw error; }
+    catch (error) {
+      if (wait === 350 || rt.stopping() || venues.some(v => !new D(a.positions[v]).eq(previous[v]))) throw error;
+    }
   }
   throw conflict('未确认成交后的持仓');
 }
@@ -188,6 +204,7 @@ export async function executeRpi(rt: Runtime, price: Pricing, guard: () => void)
     reduceOnly: closing, side: closing ? 'SELL' : 'BUY',
   };
   const limit = price.shortLimit!;
+  let previous = book.state.owned;
   let disconnected = false, withdrawing = false, closed = false;
   let verified: Order | undefined, cancellation: Promise<void> | undefined;
   let wake: (() => void) | undefined;
@@ -204,15 +221,9 @@ export async function executeRpi(rt: Runtime, price: Pricing, guard: () => void)
   const notify = (data: unknown, trade: boolean) => {
     if (closed) return;
     try {
-      const rows = evidenceRows(data, trade);
-      for (const slot of slots) {
-        const watch = watchEvidence(book, slot);
-        if (!watch) continue;
-        const { seen } = classify(watch, rows);
-        if (!seen.length) continue;
-        watch.record(seen);
-        wake?.();
-      }
+      const revision = book.revision;
+      capturePush(book, data, trade);
+      if (revision !== book.revision) wake?.();
     } catch { lost(); }
   };
   const disconnect = await api.subscribe(book.state.binding!.uid, notify, lost).catch(() => {
@@ -244,7 +255,7 @@ export async function executeRpi(rt: Runtime, price: Pricing, guard: () => void)
     const [q, a] = await Promise.all([
       market.readQuote ? market.readQuote(plan.short, { fresh: true, capacity: !closing, funding: false }) :
         market.read(plan.short, true).then(m => m.short),
-      confirmedAccount(rt, maker, more),
+      confirmedAccount(rt, maker, previous, more),
     ]);
     if (more()) return;
     const bound = rpiHedgeLimit(q, plan, maker.price, limit);
@@ -259,6 +270,7 @@ export async function executeRpi(rt: Runtime, price: Pricing, guard: () => void)
       const errors = checkHedge(q, plan, now(), qty, bound, a);
       if (errors.length) throw conflict(errors[0]);
     };
+    previous = book.state.owned;
     await send(rt, 'ioc', {
       venue: plan.short, tif: 'IOC', text: 'koru-i-' + batch + '-' + randomBytes(8).toString('hex'),
       price: bound, qty, side: closing ? 'BUY' : 'SELL', reduceOnly: closing,
@@ -278,10 +290,14 @@ export async function executeRpi(rt: Runtime, price: Pricing, guard: () => void)
     let final: Order | undefined;
     for (let round = 0; round < 80; round++) {
       const checkedAt = now();
+      if (gap(book.state).isZero()) previous = book.state.owned;
       monitor();
       if (withdrawing) {
         await cancellation;
-        final = await finishOrder(rt, 'pending', !!cancellation);
+        final = await finishOrder(rt, 'pending', !!cancellation, async () => {
+          if (gap(book.state).gt(0)) exposedAt ??= checkedAt;
+          await hedge();
+        });
       } else {
         try {
           const report = await readOrder(rt, 'pending', identified);
@@ -319,7 +335,7 @@ export async function executeRpi(rt: Runtime, price: Pricing, guard: () => void)
     }
     if (!final) throw conflict('RPI 回报频率异常，已停止挂单');
     if (!matched(book.state.owned, plan.short)) throw conflict('存在未对冲零头或残腿，请到 CrossEx 处理后核对');
-    await confirmedAccount(rt, maker);
+    await confirmedAccount(rt, maker, previous);
     if (final.rejection || ['FAIL', 'REJECT'].includes(final.status)) {
       return { pause: true, message: final.rejection ?? 'Gate 拒绝 RPI 挂单，请核对做市权限，未切换模式' };
     }

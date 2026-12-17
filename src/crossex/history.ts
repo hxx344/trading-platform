@@ -92,6 +92,7 @@ export interface HistoryAnalysis {
 }
 
 export interface AnalyzeOptions {
+  rpiJob?: boolean;
   ordersTruncated?: boolean;
   tradesTruncated?: boolean;
   openOrders?: readonly Order[];
@@ -840,7 +841,8 @@ export function analyzeCrossExHistory(
     }
   }
 
-  const hasRpi = uniqueOrders.some(o => o.tif === 'RPI' || o.tif === 'IOC' || rpiPrefix.test(o.text)) ||
+  const hasRpi = opts.rpiJob || [...uniqueOrders, ...opts.openOrders ?? []].some(o =>
+    o.tif === 'RPI' || o.tif === 'IOC' || rpiPrefix.test(o.text)) ||
     uniqueTrades.some(t => rpiPrefix.test(t.text ?? ''));
   for (const [key, fills] of orphanGroups) {
     const first = fills[0];

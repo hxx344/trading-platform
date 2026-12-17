@@ -40,6 +40,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   }
   const book = openLedger(dir, assertWriter, wake);
   let stopping = false, working = false, commanding: Command | undefined, context: RunContext | undefined;
+  let commandDone: (() => void) | undefined;
   const previews = new Map<string, { subject: string; revision: number; view: Preview }>();
   let automaticCheck = book.state.inBatch, halted = false;
   const blocked = () => halted || book.blocked;
@@ -107,7 +108,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         assertWriter();
         const job = book.state.job;
         if (job?.plan.mode !== 'rpi' || job.pending?.text !== intent.text || intent.venue !== 'GATE' ||
-            intent.tif !== 'RPI' || book.evidence.pendingId !== orderId ||
+            intent.tif !== 'RPI' || book.evidence.pendingId !== orderId || book.evidence.pendingIdentityConflict ||
             fingerprint(connected()) !== fingerprint(credentials) || held?.uid !== uid) {
           throw conflict('RPI 撤单身份已变化');
         }
@@ -366,13 +367,14 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         }
         if (action === 'reconcile') {
           if (working || job.status === 'running') throw conflict('请先暂停，等待当前批次完成');
+          await acquireRecoveryLock();
           const change = await verifyReconcile(runtime);
           const receipt = accept({ message: '已核对持仓与委托', jobId: job.id }, change);
           automaticCheck = false;
           return receipt;
         }
         const resume = action === 'resume';
-        if (resume ? (working || s.inBatch || job.status !== 'paused')
+        if (resume ? (working || s.inBatch || job.status !== 'paused' || job.stopRequested)
           : action === 'pause' ? job.status !== 'running'
             : action !== 'stop' || !['running', 'paused'].includes(job.status)) throw conflict('当前状态不能执行此操作');
         if (resume) {
@@ -387,6 +389,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         const status = resume ? 'running' : action === 'pause' ? 'paused' : 'stopped';
         const message = resume ? '已恢复，将重新检查两腿' : (action === 'pause' ? '已暂停' : '已停止') + '，在途批次仍须核对';
         const receipt = accept({ message, jobId: job.id }, draft => {
+          if (action === 'stop') draft.job!.stopRequested = true;
           transition(draft, status, message, now());
           if (resume) {
             draft.job!.nextAt = now();
@@ -516,7 +519,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       const message = error instanceof ContractError ? error.message : reason(error);
       if (!alreadyRecorded) book.refuse(cmd, message, now());
       throw conflict(message);
-    } finally { commanding = undefined; wake(); }
+    } finally { commanding = undefined; commandDone?.(); wake(); }
   }
 
   async function tick() {
@@ -537,12 +540,12 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       } else if (automaticCheck && job?.status === 'review') {
         automaticCheck = false;
         nextCheck = now() + 5000;
-        try { await reconcile(runtime); }
+        try { await acquireRecoveryLock(); await reconcile(runtime); }
         catch { book.update(s => transition(s, 'review', '重启后未能结清，请核对委托和残腿', now())); }
       } else if (needsRecovery() && now() >= nextCheck) {
-        try { await recoverRpi(runtime); }
+        try { await acquireRecoveryLock(); await recoverRpi(runtime); }
         catch { /* Keep review and original IDs. Each pass must re-identify the live order. */ }
-        nextCheck = now() + 30_000;
+        nextCheck = now() + (held ? 30_000 : 3000);
       } else if (leverage && !active(book.state) && now() >= nextCheck) {
         nextCheck = now() + 30_000;
         try { await refreshLeverage(); } catch { /* Only a matching read-back clears the hold. */ }
@@ -558,6 +561,18 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   function needsRecovery() {
     const job = book.state.job;
     return job?.status === 'review' && job.plan.mode === 'rpi' && (job.pending || job.ioc);
+  }
+  // A retired writer may still be draining when this instance acquires its lease.
+  // Only reacquire the persisted UID for recovery, never switch accounts or resume.
+  async function acquireRecoveryLock() {
+    const uid = book.state.binding?.uid;
+    if (!uid || held || !needsRecovery()) return;
+    assertActive();
+    await acquire(uid);
+    if (book.state.binding?.uid !== uid) {
+      release();
+      throw conflict('接管时账户已变化，停止核对');
+    }
   }
   function nextDelay() {
     if (blocked()) return 3000;
@@ -593,6 +608,17 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
             wakeup = undefined;
           }
         }
+      }
+      // HTTP reconciliation may own the pending order when SIGTERM wakes the scheduler.
+      // Keep the writer alive for that command inside the executor's 20 s drain budget.
+      if (needsRecovery() && commanding) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await new Promise<void>(resolve => {
+            commandDone = resolve;
+            timer = setTimeout(resolve, 15_000);
+          });
+        } finally { commandDone = undefined; clearTimeout(timer); }
       }
       if (needsRecovery() && !commanding && !working) {
         try { await recoverRpi(runtime); } catch { /* Original IDs survive into the next lease. */ }

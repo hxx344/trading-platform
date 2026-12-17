@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import { OrderRejected } from '../src/crossex/client.ts';
 import { D } from '../src/crossex/guards.ts';
 import { flat } from '../src/crossex/ledger.ts';
@@ -28,6 +29,7 @@ async function fixture(t: TestContext) {
     notify: (_data: unknown, _trade: boolean) => {}, lost: () => {},
     placing: (_o: Order) => {}, onCancel: () => {}, onAccount: () => {}, onSleep: async () => {},
     report: (o: Order) => o,
+    lockHeld: false, beforeLookup: async () => {}, misses: 0,
   };
   const quote = (venue: Venue): Quote => {
     const bid = venue === 'GATE' ? '9.99' : flags.bid, ask = venue === 'GATE' ? '10' : '10.02';
@@ -51,6 +53,7 @@ async function fixture(t: TestContext) {
     assertWriter() { if (!flags.writer) throw new Error('lost lease'); },
     async pause(ms) { flags.now += ms; if (ms === 500) await flags.onSleep(); },
     holdLocks: async () => {
+      if (flags.lockHeld) throw new Error('previous owner draining');
       assert.equal(flags.locked, false);
       flags.locked = true;
       return { release() { flags.locked = false; } };
@@ -80,6 +83,8 @@ async function fixture(t: TestContext) {
         return o.id;
       },
       async lookup(intent, id) {
+        await flags.beforeLookup();
+        if (flags.misses > 0) { flags.misses--; return null; }
         if (flags.noDetail || (flags.iocUnknown && intent.tif === 'IOC')) return null;
         return flags.report(structuredClone(orders.find(o => id ? o.id === id : intent.text === o.text)!));
       },
@@ -102,7 +107,7 @@ async function fixture(t: TestContext) {
   const state = () => service.state('BINANCE');
   await command('setup', { bindingVersion: (await state()).bindingVersion, credentials: { key: 'fictional-key', secret: 'fictional-secret' } });
   return {
-    a, flags, orders, canceled, state, maker, fill, command,
+    a, flags, orders, canceled, state, maker, fill, command, dir,
     restart() { service.close(); flags.writer = true; service = openCrossEx(opts); },
     get service() { return service; },
     control: (action: string, fields = {}) => command('control', { jobId, action, ...fields }),
@@ -313,3 +318,145 @@ test('详情缺失时靠同 UID 精确挂单撤余，不用撤单回执或空仓
   assert.equal((await f.state()).job!.status, 'paused');
   assert.equal(f.orders.length, 1);
 });
+
+async function interrupted(t: TestContext) {
+  const f = await fixture(t);
+  await f.start();
+  f.flags.onSleep = async () => { f.flags.writer = false; f.flags.lost(); };
+  await f.tick();
+  assert.equal(f.canceled.length, 0);
+  return f;
+}
+
+test('崩溃遗留读取或逐笔冲突只禁结清，重启精确查撤，身份冲突不撤', async t => {
+  for (const kind of ['read', 'amount', 'identity']) {
+    const f = await interrupted(t);
+    f.service.close();
+    const db = new DatabaseSync(join(f.dir, 'crossex-koru.sqlite'));
+    try {
+      const saved = JSON.parse(String(db.prepare('SELECT payload FROM ledger').get()!.payload));
+      assert.equal(saved.pendingId, '1');
+      if (kind === 'read') saved.pendingReads = 1;
+      else {
+        saved.pendingConflict = true;
+        saved.pendingIdentityConflict = kind === 'identity';
+      }
+      db.prepare('UPDATE ledger SET payload=?').run(JSON.stringify(saved));
+    } finally { db.close(); }
+    f.restart();
+    const state = await f.tick();
+    assert.equal(state.pendingConflict, true);
+    assert.equal(state.job!.status, 'review');
+    assert.equal(state.job!.pending?.text, f.maker().text);
+    assert.deepEqual(f.canceled, kind === 'identity' ? [] : ['1']);
+    assert.equal(f.orders.length, 1);
+  }
+});
+
+test('新租约先于旧 UID 锁释放，重取锁后才可核对撤单', async t => {
+  const f = await interrupted(t);
+  f.flags.lockHeld = true;
+  f.restart();
+  assert.equal((await f.tick()).job!.status, 'review');
+  assert.deepEqual(f.canceled, []);
+  f.flags.lockHeld = false;
+  await f.tick(5000);
+  assert.deepEqual(f.canceled, ['1']);
+  assert.equal(f.orders.length, 1);
+  assert.equal(f.maker().terminal, true);
+});
+
+test('第三次才确认活单仍要撤单并查终态', async t => {
+  const f = await interrupted(t);
+  f.flags.misses = 2;
+  f.flags.onAccount = () => { f.flags.onAccount = () => {}; throw new Error('open orders unavailable'); };
+  f.restart();
+  const state = await f.tick();
+  assert.deepEqual(f.canceled, ['1']);
+  assert.equal(state.job!.pending, null);
+  assert.equal(state.job!.status, 'paused');
+});
+
+test('停止后撤单受理但仍有成交，核实即对冲一次，重启结清不恢复原计划', async t => {
+  const f = await fixture(t);
+  await f.start();
+  f.flags.ackOnly = true;
+  f.flags.onSleep = async () => { await f.control('stop'); };
+  f.flags.onCancel = () => f.fill(f.maker(), '2');
+  const pending = await f.tick();
+  assert.equal(pending.job!.status, 'review');
+  assert.ok(pending.job!.pending);
+  assert.equal(pending.job!.done, '2');
+  assert.deepEqual(f.orders.map(o => [o.tif, o.qty]), [['RPI', '10'], ['IOC', '2']]);
+  f.flags.ackOnly = false;
+  f.restart();
+  const stopped = await f.tick();
+  assert.equal(stopped.job!.status, 'stopped');
+  await assert.rejects(f.control('resume', { uid: '42', remaining: '8', revision: stopped.revision, mode: 'rpi' }), /不能执行/);
+  assert.equal(f.orders.length, 2);
+});
+
+test('人工核对在途时关停，保留写租约和锁直到原号撤核', async t => {
+  const f = await fixture(t);
+  await f.start();
+  f.flags.ackOnly = true;
+  f.flags.onSleep = async () => { await f.control('pause'); };
+  assert.equal((await f.tick()).job!.status, 'review');
+  f.canceled.length = 0;
+  f.flags.ackOnly = false;
+  let started!: () => void, unblock!: () => void;
+  const entered = new Promise<void>(resolve => { started = resolve; });
+  const proceed = new Promise<void>(resolve => { unblock = resolve; });
+  f.flags.beforeLookup = async () => { started(); await proceed; };
+  const command = assert.rejects(f.control('reconcile'), /服务正在停止/);
+  await entered;
+  let drained = false;
+  const running = f.service.run({ stopped: () => false, notReady: () => null, pause: async () => {} }).then(() => { drained = true; });
+  f.service.beginStop();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(drained, false);
+  unblock();
+  await Promise.all([command, running]);
+  assert.deepEqual(f.canceled, ['1']);
+  assert.equal(f.maker().terminal, true);
+});
+
+test('先出现非本任务 OKX 持仓，即使下一读恢复也不能继续开空', async t => {
+  const f = await fixture(t);
+  await f.start();
+  f.flags.placing = o => {
+    if (o.tif !== 'RPI') return;
+    f.fill(o, '2');
+    f.flags.onAccount = () => {
+      f.a.positions.OKX = '-3';
+      f.flags.onAccount = () => { f.a.positions.OKX = '0'; };
+    };
+  };
+  assert.equal((await f.tick()).job!.status, 'review');
+  assert.equal(f.orders.length, 1);
+  assert.deepEqual(f.canceled, ['1']);
+});
+
+for (const leg of ['RPI', 'IOC', 'foreign']) {
+  test('仅有交易所号的早到推送与迟到 ACK 按意图隔离 ' + leg, async t => {
+    const f = await fixture(t);
+    await f.start();
+    f.flags.placing = o => {
+      if (leg === 'IOC' && o.tif === 'RPI') return f.fill(o, '10');
+      f.flags.notify({ user_id: '42', symbol: o.venue + '_FUTURE_KORU_USDT',
+        order_id: leg === 'foreign' ? '9999' : o.id, transaction_id: '88', qty: '2', price: o.price,
+        create_time: String(f.flags.now) }, true);
+      f.fill(o, '0', true);
+    };
+    const state = await f.tick();
+    assert.equal(state.job!.done, '0');
+    if (leg === 'foreign') {
+      assert.equal(state.job!.status, 'paused');
+      assert.equal(state.job!.pending, null);
+    } else {
+      assert.equal(state.job!.status, 'review');
+      assert.equal(leg === 'IOC' ? state.iocFill : state.pendingFill, '2');
+      assert.equal((leg === 'IOC' ? state.job!.ioc : state.job!.pending)?.tif, leg);
+    }
+  });
+}

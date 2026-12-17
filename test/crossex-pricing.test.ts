@@ -65,6 +65,27 @@ function source(extra?: { headers?: (key: string) => Record<string, string> | un
 
 const maker: Plan = { ...plan, mode: 'rpi', spreadBps: '10', slippageBps: '20' };
 
+test('RPI 挂单只抵扣已冻结的 IM，Gate 标记价偏离后的增量浮亏仍需预留', async () => {
+  const { feed, account, now } = source();
+  const market = await feed.read('BINANCE', true);
+  market.gate.rule!.supportRpi = true;
+  market.gate.bid = market.gate.bids[0][0] = '10';
+  market.gate.ask = market.gate.asks[0][0] = '10.01';
+  const request: Plan = { ...plan, mode: 'rpi', qty: '10', slice: '10', gateLeverage: '10', shortLeverage: '10' };
+  account.leverage.GATE = account.leverage.BINANCE = '10';
+  account.available = '20.4';
+  const p = pricePlan(market, request, now, account);
+  assert.deepEqual(p.errors, []);
+  assert.equal(p.requiredMargin, '20.3');
+  account.available = '10.25';
+  const track = () => trackRpi(market, request, now, account, p.gateLimit!, p.shortLimit!, '10');
+  assert.equal(track(), true);
+  market.gate.mark = '9.98';
+  assert.equal(track(), false);
+  account.available = '10.35';
+  assert.equal(track(), true);
+});
+
 test('仅显式 RPI 且 Gate 合约明确支持才可挂单，空腿能力不能替代，旧计划和显式双 FOK 一致', async () => {
   const { feed, payloads, now } = source();
   const contracts = payloads.symbols as Record<string, unknown>[];
@@ -168,12 +189,15 @@ test('RPI 跟踪只复查 Gate 剩单容量，不重复预留已冻结金额；�
   const p = pricePlan(market, maker, now, account);
   account.positions = { GATE: '600', BINANCE: '-500', OKX: '0' };
   market.gate.capacity = '4000';
-  account.available = '257.5'; // 500 股空腿恰好够用
-  const track = () => trackRpi(market, maker, now, account, p.gateLimit!, p.shortLimit!, '500');
-  assert.equal(track(), true);
-  account.available = '257.49999999';
-  assert.equal(track(), false);
+  // 空腿 257.5，Gate 剩 400 股的持仓 IM 和费用 165.997，减冻结挂单 IM 165.834。
   account.available = '257.5';
+  const track = () => trackRpi(market, maker, now, account, p.gateLimit!, p.shortLimit!, '500');
+  assert.equal(track(), false);
+  account.available = '257.663';
+  assert.equal(track(), true);
+  account.available = '257.66299999';
+  assert.equal(track(), false);
+  account.available = '257.663';
   market.gate.capacity = '3999.99999999';
   assert.equal(track(), false);
   market.gate.capacity = '4000';

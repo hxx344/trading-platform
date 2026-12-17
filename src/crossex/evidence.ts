@@ -10,25 +10,29 @@ const inFlight = new WeakMap<Book, Map<Promise<void>, ActiveRead>>();
 
 // One intent owns this set. New information may only raise either bound or veto settlement.
 // Never add the cumulative order report to the per-trade total.
-function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta = 0) {
-  if (!rows.length && !readDelta) return;
+function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta = 0, aliases: Observation[] = []) {
+  if (!rows.length && !readDelta && !aliases.length) return;
   const old = evidence(book, slot)!;
   const limit = new D(book.state.job![slot]!.qty);
   const ids = new Set(rows.flatMap(row => row.orderId ?? []));
   const pendingId = old.pendingId ?? (ids.size === 1 ? [...ids][0] : null);
+  const buffered = [...old.pendingAliases ?? [], ...aliases];
   // A POST, lookup or another read can first identify rows that arrived without
   // a text. Commit their bounds with the ID, before any sibling needs to finish.
   if (!old.pendingId && pendingId) {
     const extra = [...(inFlight.get(book)?.values() ?? [])].flatMap(read => read.slot === slot ? read.aliases(pendingId) : []);
-    if (extra.length) rows = [...rows, ...extra];
+    rows = [...rows, ...extra, ...buffered.filter(row => row.orderId === pendingId)];
   }
   const trades = { ...old.pendingTrades };
   let latest = old.pendingUpdate, floor = new D(old.pendingFill);
   let positive = old.pendingPositive, disputed = old.pendingConflict, changed = false;
+  if (buffered.length > 64) disputed = true;
   // Two plausible exchange IDs in the first window cannot be resolved by picking
   // whichever one later returns a cancellation. Neither can supply a trusted size.
   const ambiguous = !old.pendingId && ids.size > 1;
-  if (ambiguous) disputed = true;
+  const identityConflict = Boolean(old.pendingIdentityConflict || ambiguous ||
+    rows.some(row => row.identityConflict || (old.pendingId && row.orderId && row.orderId !== old.pendingId)));
+  if (identityConflict) disputed = true;
   for (const row of rows) {
     if (old.pendingId && row.orderId && row.orderId !== old.pendingId) {
       disputed = true;
@@ -67,12 +71,35 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
   }
   const next: PendingEvidence = {
     pendingId, pendingFill: floor.toFixed(), pendingUpdate: latest, pendingPositive: positive,
-    pendingConflict: disputed, pendingTrades: trades, orderEvidence: true,
+    pendingConflict: disputed, pendingIdentityConflict: identityConflict, pendingTrades: trades,
+    pendingAliases: pendingId ? [] : buffered.slice(0, 64),
+    orderEvidence: old.orderEvidence || rows.length > 0 || disputed,
     pendingReads: (old.pendingReads ?? 0) + readDelta,
   };
-  if (readDelta || changed || !old.orderEvidence || pendingId !== old.pendingId || latest !== old.pendingUpdate ||
+  if (aliases.length || readDelta || changed || !old.orderEvidence || (identityConflict && !old.pendingIdentityConflict) ||
+      pendingId !== old.pendingId || latest !== old.pendingUpdate ||
       positive !== old.pendingPositive || disputed !== old.pendingConflict || !floor.eq(old.pendingFill)) {
     book.saveEvidence(next, slot === 'ioc');
+  }
+}
+
+// A push can beat the POST acknowledgment. Hold only normalized, same-symbol facts
+// until a trusted response binds the ID. No raw socket payloads enter the ledger.
+export function capturePush(book: Book, data: unknown, trade: boolean) {
+  const rows = evidenceRows(data, trade);
+  for (const slot of ['pending', 'ioc'] as const) {
+    const watch = watchEvidence(book, slot);
+    if (!watch) continue;
+    const { seen } = classify(watch, rows);
+    const aliases: Observation[] = [];
+    if (!watch.orderId) for (const line of rows) {
+      const { row } = line;
+      if (row.user_id !== watch.uid || row.symbol !== watch.intent.venue + '_FUTURE_KORU_USDT' ||
+          row.text || row.client_order_id || typeof row.order_id !== 'string' || !/^[1-9]\d{0,39}$/.test(row.order_id)) continue;
+      const orderId = row.order_id;
+      for (const fact of classify({ ...watch, orderId }, [line]).seen) aliases.push({ ...fact, orderId });
+    }
+    merge(book, slot, seen, 0, aliases);
   }
 }
 
@@ -170,7 +197,8 @@ export function privateReads(book: Book) {
           || Boolean(target.orderId && seen.some(row => row.orderId && row.orderId !== target.orderId));
         const add = !marked && seen.some(row => row.orderId || row.positive || row.at);
         marked ||= add;
-        merge(book, slot, [{ positive: seen.some(row => row.positive), conflict: idConflict || seen.some(row => row.conflict) }], add ? 1 : 0);
+        merge(book, slot, [{ positive: seen.some(row => row.positive), conflict: seen.some(row => row.conflict),
+          identityConflict: idConflict || seen.some(row => row.identityConflict) }], add ? 1 : 0);
       },
     };
     function finish() {
@@ -180,7 +208,7 @@ export function privateReads(book: Book) {
         if (!target || !lines.length) return;
         const { seen } = classify({ ...target, orderId: initialId }, lines, undefined, target.orderId);
         if (!initialId && target.orderId && seen.some(row => row.orderId && row.orderId !== target.orderId)) {
-          merge(book, slot, [{ conflict: true, positive: seen.some(row => row.positive) }], marked ? -1 : 0);
+          merge(book, slot, [{ conflict: true, identityConflict: true, positive: seen.some(row => row.positive) }], marked ? -1 : 0);
         } else merge(book, slot, seen, marked ? -1 : 0);
       } finally {
         lines.length = 0;

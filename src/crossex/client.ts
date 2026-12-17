@@ -291,6 +291,10 @@ function identityConflict(row: Row, intent: Intent, orderId: string | null, trad
     (row.type != null && row.type !== 'LIMIT') || (row.time_in_force != null && row.time_in_force !== 'FOK');
 }
 
+// The parsed lists omit some identity fields such as time_in_force. They must
+// never override a decision made from their original rows in the same read.
+const capturedLists = new WeakMap<readonly unknown[], ReadWatch>();
+export const alreadyCaptured = (watch: ReadWatch, rows: readonly unknown[]) => capturedLists.get(rows) === watch;
 export type EvidenceRow = { row: Row; trade: boolean };
 export function evidenceRows(data: unknown, trade: boolean): EvidenceRow[] {
   return (Array.isArray(data) ? data : [data]).filter(isRecord).map(row => ({ row, trade }));
@@ -499,8 +503,8 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       const owner = balance.status === 'fulfilled' && isRecord(balance.value) ? balance.value.user_id : undefined;
       if (owner === watch.uid) {
         observe(watch, data, 'orders');
-      } else if (owner == null && Array.isArray(data)) {
-        observe(watch, data.filter(row => isRecord(row) && row.user_id === watch.uid), 'orders');
+      } else if (owner == null || owner === '') {
+        observe(watch, evidenceRows(data, false).map(item => item.row).filter(row => row.user_id === watch.uid), 'orders');
       }
     }
     if (balance.status === 'rejected') throw balance.reason;
@@ -529,6 +533,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       const [pair, positions, leverage] = await collect([accountReads, get('positions'), readLeverage()]);
       const [open, balance] = pair as unknown[];
       const account = parseAccount(at, uid ?? watch?.uid, balance, positions, open, leverage);
+      if (watch) capturedLists.set(account.openOrders, watch);
       uid = account.uid;
       return account;
     },
@@ -537,10 +542,15 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       // A bounded display window only. An absent row here cannot settle an outstanding order.
       const query = 'page=1&limit=' + HISTORY_LIMIT;
       const [orders, trades] = await collect([list('history_orders', query, watch), list('history_trades', query, watch)]);
-      return {
+      const result = {
         orders: readList(orders, uid, HISTORY_LIMIT, parseOrder),
         trades: readList(trades, uid, HISTORY_LIMIT, parseTrade),
       };
+      if (watch) {
+        capturedLists.set(result.orders, watch);
+        capturedLists.set(result.trades, watch);
+      }
+      return result;
     },
     async place(intent, watch) {
       try { validIntent(intent); }

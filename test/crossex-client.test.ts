@@ -251,13 +251,14 @@ test('CrossEx watch matches an empty client reference by known exchange order ID
   assert.deepEqual(seen, [{ orderId: order.order_id, at: Number(stamp), filled: '0.1', positive: true }]);
 });
 
-for (const accounts of [{}, null]) {
+for (const accounts of [{}, null, { user_id: '' }]) {
   test('CrossEx watch on replacement credentials trusts only explicitly owned rows after HTTP 200 ' + JSON.stringify(accounts), async () => {
     const matched = { ...open, client_order_id: intent.text, state: 'PARTIALLY_FILLED', executed_qty: '0.03', executed_avg_price: '6.44' };
     for (const user_id of [undefined, '20', '19']) {
       const { watch, seen } = tracker();
       // No pre-bound UID: use the pending intent's watch while checking a candidate API key.
-      const { client } = fixture({ accounts, open_orders: [{ ...matched, user_id }] });
+      const row = { ...matched, user_id };
+      const { client } = fixture({ accounts, open_orders: accounts?.user_id === '' ? row : [row] });
       await assert.rejects(client.account(watch));
       assert.deepEqual(seen, user_id === watch.uid
         ? [{ orderId: order.order_id, at: Number(stamp), filled: '0.03', positive: true }] : []);

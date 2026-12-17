@@ -1,12 +1,12 @@
-import { classify, evidenceRows, type EvidenceRow } from './client.ts';
+import { alreadyCaptured, classify, evidenceRows, type EvidenceRow } from './client.ts';
 import { D } from './guards.ts';
 import { conflict, type Book, type PendingEvidence } from './ledger.ts';
 import type { EvidenceWatch, Observation, Order, ReadBatch, ReadWatch, Trade } from './types.ts';
 
 // One intent owns this set. New information may only raise either bound or veto settlement.
 // Never add the cumulative order report to the per-trade total.
-function merge(book: Book, rows: readonly Observation[]) {
-  if (!rows.length) return;
+function merge(book: Book, rows: readonly Observation[], readDelta = 0) {
+  if (!rows.length && !readDelta) return;
   const old = book.evidence;
   const limit = new D(book.state.job!.pending!.qty);
   const ids = new Set(rows.flatMap(row => row.orderId ?? []));
@@ -53,8 +53,9 @@ function merge(book: Book, rows: readonly Observation[]) {
   const next: PendingEvidence = {
     pendingId, pendingFill: floor.toFixed(), pendingUpdate: latest, pendingPositive: positive,
     pendingConflict: disputed, pendingTrades: trades, orderEvidence: true,
+    pendingReads: (old.pendingReads ?? 0) + readDelta,
   };
-  if (changed || !old.orderEvidence || pendingId !== old.pendingId || latest !== old.pendingUpdate ||
+  if (readDelta || changed || !old.orderEvidence || pendingId !== old.pendingId || latest !== old.pendingUpdate ||
       positive !== old.pendingPositive || disputed !== old.pendingConflict || !floor.eq(old.pendingFill)) {
     book.saveEvidence(next);
   }
@@ -82,11 +83,11 @@ export function watchEvidence(book: Book): EvidenceWatch | undefined {
 // authorize a fill here: only an exact, validated terminal lookup can settle one.
 export function rememberEvidence(watch: ReadWatch | undefined, orders: readonly Order[], trades: readonly Trade[] = []) {
   if (!watch) return;
-  const rows = orders.map(o => ({
+  const rows = (alreadyCaptured(watch, orders) ? [] : orders).map(o => ({
     text: o.text, order_id: o.id, side: o.side, exchange_type: o.venue, reduce_only: String(o.reduceOnly),
     qty: o.qty, price: o.price, executed_qty: o.filled, executed_avg_price: o.average, update_time: String(o.at),
   }));
-  const fills = trades.map(t => ({
+  const fills = (alreadyCaptured(watch, trades) ? [] : trades).map(t => ({
     text: t.text, order_id: t.orderId, side: t.side, exchange_type: t.venue,
     transaction_id: t.id, qty: t.qty, price: t.price, create_time: String(t.at),
   }));
@@ -122,7 +123,7 @@ export function privateReads(book: Book) {
       text ??= live.job.pending.text;
       return live.job.pending.text === text ? watchEvidence(book) : undefined;
     }
-    let openDone = false, historyDone = false;
+    let openDone = false, historyDone = false, marked = false;
     const watch: ReadBatch = {
       uid,
       record(rows) { current()?.record(rows); },
@@ -135,10 +136,14 @@ export function privateReads(book: Book) {
         lines.push(...rows);
         // Persist the veto immediately even when a sibling request is still pending.
         // Bind an exchange ID only after examining all candidates together.
-        const { seen } = classify({ ...target, orderId: initialId }, rows);
-        if (seen.length) target.record(initialId ? seen : [{
-          positive: seen.some(row => row.positive), conflict: seen.some(row => row.conflict),
-        }]);
+        const { seen } = classify({ ...target, orderId: initialId }, rows, undefined, target.orderId);
+        if (!seen.length) return;
+        if (initialId) return target.record(seen);
+        // Until all aliases are resolved, persist one hold per overlapping read.
+        // An interruption must not turn a partial batch into weaker evidence.
+        const add = !marked && seen.some(row => row.orderId || row.positive || row.at);
+        marked ||= add;
+        merge(book, [{ positive: seen.some(row => row.positive), conflict: seen.some(row => row.conflict) }], add ? 1 : 0);
       },
     };
     function finish() {
@@ -148,8 +153,8 @@ export function privateReads(book: Book) {
         if (!target || !lines.length) return;
         const { seen } = classify({ ...target, orderId: initialId }, lines, undefined, target.orderId);
         if (!initialId && target.orderId && seen.some(row => row.orderId && row.orderId !== target.orderId)) {
-          target.record([{ conflict: true, positive: seen.some(row => row.positive) }]);
-        } else if (seen.length) target.record(seen);
+          merge(book, [{ conflict: true, positive: seen.some(row => row.positive) }], marked ? -1 : 0);
+        } else merge(book, seen, marked ? -1 : 0);
       } finally {
         lines.length = 0;
         active.delete(wait);
@@ -175,7 +180,7 @@ export function privateReads(book: Book) {
           timer = setTimeout(() => reject(conflict('私有读取尚未结束，保留未决委托')), 6000);
         }),
       ]);
-      if (book.blocked || book.state.job?.id !== job.id || book.state.job.pending?.text !== text) {
+      if (book.blocked || book.evidence.pendingReads || book.state.job?.id !== job.id || book.state.job.pending?.text !== text) {
         throw conflict('未决委托或账本已变化，请重新核对');
       }
       return commit();

@@ -1371,3 +1371,109 @@ test('CrossEx 已收到原始挂单和历史时，慢余额请求不延迟当前
     await reading;
   }
 });
+
+test('CrossEx 已采集原始列表不再用缺失身份字段的解析结果认单，纯解析适配器仍独立取证', async t => {
+  for (const rawLists of [true, false]) {
+    const { f, raw, trade, order } = await unresolved(t);
+    const valid = { ...raw('0', 100), order_id: '11' };
+    const alien = { ...valid, order_id: '22', time_in_force: 'IOC' };
+    const ignored = { ...exchangeFill(order, '91', '8', '33'), reduce_only: 'true' };
+    const observed = { ...exchangeFill(order, '92', '9', '44'), position_side: 'LONG' };
+    if (rawLists) {
+      const api = privateReads({
+        accounts: { user_id: '42', account_mode: 'CROSS_EXCHANGE', position_mode: 'SINGLE', margin_balance: '1000',
+          available_margin: '1000', initial_margin: '0', maintenance_margin: '0', initial_margin_rate: '0', maintenance_margin_rate: '0' },
+        positions: [], 'positions/leverage': { GATE_FUTURE_KORU_USDT: '25', BINANCE_FUTURE_KORU_USDT: '20', OKX_FUTURE_KORU_USDT: '12' },
+        open_orders: [{ ...alien, state: 'OPEN', order_id: '55' }],
+        history_orders: [alien, valid], history_trades: [ignored, observed, exchangeFill(order, '93', '2', '11')],
+      });
+      f.flags.reads = { account: api.account, history: api.history };
+    } else {
+      f.flags.reads.history = async () => ({
+        orders: [{ ...order, id: '11', status: 'CANCELLED', filled: '0', average: null }],
+        trades: [{ ...trade('93', '2', 0), orderId: '11', text: '' }],
+      });
+    }
+    const state = await f.read();
+    assert.equal(state.historyError, null);
+    assert.equal(state.accountError, null);
+    assert.equal(state.pendingConflict, false);
+    assert.equal(state.pendingId, '11');
+    assert.equal(state.pendingFill, '2');
+  }
+});
+
+test('CrossEx 归档双读虽成功，等私有读取后第二份空仓已过期或时间倒退仍保留原号', async t => {
+  for (const delay of [4800, -1251]) {
+    const { f, order } = await unresolved(t);
+    f.a.positions = flat();
+    f.flags.absent = true;
+    f.flags.now += 121_000;
+    const { job } = await f.read();
+    const entered = signal(), release = signal(), checked = signal();
+    f.flags.reads.history = async () => {
+      entered.release();
+      await release.ready;
+      return { orders: [], trades: [] };
+    };
+    const reading = f.read();
+    await entered.ready;
+    f.flags.onProof = () => {
+      if (f.flags.proofCount === 2) {
+        f.flags.now += 1250;
+        f.flags.accountAge = 1250;
+        checked.release();
+      }
+    };
+    const archive = f.send('control', { jobId: job!.id, action: 'archive-missing', pendingText: order.text });
+    await checked.ready;
+    await immediate();
+    f.flags.now += delay;
+    f.flags.reads = {};
+    release.release();
+    await assert.rejects(archive, /空仓读数/);
+    await reading;
+    assert.equal((await f.read()).job?.pending?.text, order.text);
+  }
+});
+
+test('CrossEx 未回齐的匹配读取跨重启保留约束，另一完整读取不能提前解除，无关记录不影响查无', async t => {
+  for (const mode of ['ambiguous', 'linked', 'overlap', 'unrelated']) {
+    const { f, order, trade, raw } = await unresolved(t);
+    const arrived = signal();
+    f.flags.reads.account = () => new Promise<never>(() => {});
+    f.flags.reads.history = privateReads({
+      history_orders: [],
+      history_trades: () => {
+        arrived.release();
+        return mode === 'unrelated' ? [{ ...exchangeFill(order, '1', '2', '11'), text: 'other' }]
+          : [exchangeFill(order, '1', '2', '11'), mode === 'ambiguous' ? exchangeFill(order, '2', '3', '22')
+            : { ...exchangeFill(order, '2', '3', '11'), text: '' }];
+      },
+    }).history;
+    // Simulated process interruption: the old read never returns or runs its finalizer.
+    void f.read();
+    await arrived.ready;
+    await immediate();
+    f.flags.reads = {};
+    if (mode === 'overlap') {
+      f.flags.trades = [{ ...trade('9', '0.5', 0), orderId: '11' }];
+      await f.read();
+      f.flags.trades = [];
+    }
+    f.restart();
+    if (mode === 'unrelated') {
+      assert.ok((await f.read()).absentAfter);
+      continue;
+    }
+    const lower = { ...raw('1', 100), order_id: '11' };
+    f.flags.reads.lookup = privateReads({ 'orders/11': lower, ['orders/' + order.text]: lower }).lookup;
+    f.a.positions.GATE = '1';
+    await f.tick();
+    const state = await f.read();
+    assert.equal(state.pendingConflict, true, mode);
+    assert.equal(state.job?.pending?.text, order.text);
+    assert.equal(state.owned.GATE, '0');
+    assert.equal(state.absentAfter, null);
+  }
+});

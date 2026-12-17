@@ -16,12 +16,13 @@ export interface PendingEvidence {
   pendingUpdate: number;
   pendingPositive: boolean;
   pendingConflict: boolean;
+  pendingReads: number;
   pendingTrades: Record<string, Observation>;
   orderEvidence: boolean;
 }
 export const emptyEvidence = (): PendingEvidence => ({
   pendingId: null, pendingFill: '0', pendingUpdate: 0, pendingPositive: false,
-  pendingConflict: false, pendingTrades: {}, orderEvidence: false,
+  pendingConflict: false, pendingReads: 0, pendingTrades: {}, orderEvidence: false,
 });
 export interface Ledger extends PendingEvidence {
   binding: { uid: string; fingerprint: string } | null;
@@ -144,8 +145,9 @@ export function openLedger(dir: string, assertWriter: () => void) {
       let interrupted = false;
       try { lstatSync(marker(state.job.pending.text)); interrupted = true; }
       catch (error) { interrupted = (error as NodeJS.ErrnoException).code !== 'ENOENT'; }
-      if (interrupted || !state.pendingTrades) update(draft => {
+      if (interrupted || state.pendingReads > 0 || !state.pendingTrades) update(draft => {
         draft.pendingTrades ??= {};
+        draft.pendingReads = 0;
         draft.pendingConflict = draft.orderEvidence = true;
       });
     }

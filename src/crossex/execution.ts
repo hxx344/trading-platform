@@ -170,8 +170,10 @@ export async function verifyMissing({ book, now, client, pause }: Runtime, text:
   return {
     message,
     change(s: Ledger) {
+      const at = now();
+      if (!(second <= at && at - second < 6000)) throw conflict('归档前第二次空仓读数已过期，请重新核对');
       if (s.job?.id !== job.id || s.job.pending?.text !== intent.text || s.binding?.uid !== binding.uid ||
-        absentAfter(s) !== after || now() < after || now() - pendingAt > 86_400_000) {
+        absentAfter(s) !== after || at < after || at - pendingAt > 86_400_000) {
         throw conflict('归档前出现新证据，须再次核实原号');
       }
       s.job!.pending = null;

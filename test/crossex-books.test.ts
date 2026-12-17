@@ -25,11 +25,13 @@ test('CrossEx 只解码指定合约和全量频道，保留源时间、十进制
   assert.deepEqual(parseBook('GATE', raw, '0.1'), {
     sequence: 9007199254740993n, book: { at, bids: [['6.713', '151.7999999999999999999']], asks: [['6.715', '17.8']] },
   });
+  for (const bad of [gate(1, at, true), raw.replace('all', 'update'), raw.replace('KORU', 'BTC')]) {
+    assert.equal(parseBook('GATE', bad, '0.1'), null, bad);
+  }
   for (const bad of [
-    gate(1, at, true), raw.replace('all', 'update'), raw.replace('KORU', 'BTC'),
     raw.replace('6.715', '6.712'), raw.replace('"asks":[', '"asks":[{"p":"6.72","s":1},'),
     raw.replace('"bids":[', '"bids":[{"p":"6.71","s":1},'), raw.replace('"s":178', '"s":0'),
-  ]) assert.equal(parseBook('GATE', bad, '0.1'), null, bad);
+  ]) assert.deepEqual(parseBook('GATE', bad, '0.1')?.book, { at, bids: [], asks: [] }, bad);
   assert.equal(parseBook('RPI', raw, '0.1'), null);
   for (const bad of [binance.replace('depth20', 'depth'), binance.replace('KORU', 'BTC'), binance.replace('"st":1', '"st":2')]) {
     assert.equal(parseBook('BINANCE', bad, '1'), null);
@@ -184,4 +186,61 @@ test('CrossEx 规格不可用时不猜张数，慢页背压不拖累正常页，
   assert.ok(page.closed && sockets.every(s => s.closed));
   tick(20000);
   assert.equal(sockets.length, 3);
+});
+
+test('Gate 全量空侧立即撤销旧盘，倒序重放不得恢复，只有后续有效快照恢复', async t => {
+  const { stream, latest, tick } = fixture(t);
+  const page = new Page();
+  stream.start('BINANCE', page);
+  await setImmediate();
+  const rpi = latest('futures.rpi_order_book');
+  rpi.push(gate(10, at, true));
+  tick();
+  assert.equal(page.last().rpi?.asks[0][1], '1489.4');
+  const empty = JSON.parse(gate(11, at + 200, true));
+  empty.result.asks = [];
+  rpi.push(JSON.stringify(empty));
+  rpi.push(gate(10, at + 201, true));
+  tick();
+  assert.deepEqual(page.last().rpi, { at: at + 200, bids: [], asks: [] });
+  rpi.push(gate(12, at + 400, true));
+  tick();
+  assert.equal(page.last().rpi?.asks[0][1], '1489.4');
+});
+
+test('已连接的 Gate 两盘遇规格切换同时失效，按新乘数独立恢复，不影响币安', async t => {
+  const { stream, latest, tick, spec } = fixture(t);
+  const page = new Page();
+  stream.start('BINANCE', page);
+  await setImmediate();
+  const push = (seq: number) => {
+    latest('futures.order_book').push(gate(seq, Date.now()));
+    latest('futures.rpi_order_book').push(gate(seq, Date.now(), true));
+    latest('koruusdt').push(binance.replace(String(at), String(Date.now())).replace('"u":33', '"u":' + seq));
+  };
+  push(1);
+  tick(14_800);
+  push(2);
+  spec.quanto_multiplier = '0.01';
+  tick();
+  assert.equal(page.last().gate?.bids[0][1], '17.8');
+  await setImmediate();
+  tick();
+  assert.equal(page.last().gate, null);
+  assert.equal(page.last().rpi, null);
+  latest('futures.rpi_order_book').push(gate(3, Date.now(), true));
+  tick();
+  assert.equal(page.last().gate, null);
+  assert.equal(page.last().rpi?.asks[0][1], '148.94');
+  tick(10_000);
+  push(4);
+  tick(4400);
+  push(5);
+  spec.enable_decimal = true;
+  tick();
+  await setImmediate();
+  tick();
+  assert.equal(page.last().gate, null);
+  assert.equal(page.last().rpi, null);
+  assert.equal(page.last().hedge?.bids[0][1], '151.8');
 });

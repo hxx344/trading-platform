@@ -12,9 +12,14 @@ const url = (source: Source) => source === 'BINANCE' ? 'wss://fstream.binance.co
   : source === 'OKX' ? 'wss://ws.okx.com/ws/v5/public' : 'wss://fx-ws.gateio.ws/v4/ws/usdt';
 
 function snapshot(at: unknown, id: unknown, bids: unknown, asks: unknown, limit: number, multiplier: string) {
-  if (typeof at !== 'string' || !/^\d{13}$/.test(at) || typeof id !== 'string' || !/^\d{1,20}$/.test(id)
-    || !Array.isArray(bids) || bids.length > limit || !Array.isArray(asks) || asks.length > limit) return null;
-  return { sequence: BigInt(id), book: { at: Number(at), ...bookDepth(bids, asks, multiplier) } };
+  if (typeof at !== 'string' || !/^\d{13}$/.test(at) || typeof id !== 'string' || !/^\d{1,20}$/.test(id)) return null;
+  // 同标的的新全量帧已取代旧深度。空侧或坏档位也须推进序号，双空数组仅作失效标记。
+  let book: Book = { at: Number(at), bids: [], asks: [] };
+  if (Array.isArray(bids) && bids.length <= limit && Array.isArray(asks) && asks.length <= limit) {
+    try { book = { at: Number(at), ...bookDepth(bids, asks, multiplier) }; }
+    catch { /* 保留失效时刻，禁止旧深度回填 */ }
+  }
+  return { sequence: BigInt(id), book };
 }
 
 // 仅接收有界全量快照。币安的增量频道也叫 depthUpdate，必须核实外层 stream。
@@ -51,7 +56,7 @@ function subscribe(source: Source, socket: SocketFactory, spec: () => Spec | nul
   let lastSequence = -1n, lastAt = 0, lastMultiplier = '';
   let deadline = 0, retry = 1000, retryAt = 0;
   function disconnect() {
-    book = null;
+    if (book?.bids.length) book = null;
     const previous = ws;
     ws = undefined;
     retryAt = Date.now() + retry;
@@ -63,6 +68,7 @@ function subscribe(source: Source, socket: SocketFactory, spec: () => Spec | nul
   }
   function connect(now: number) {
     deadline = now + 8000;
+    let first = true;
     const current = ws = socket(url(source));
     current.onclose = current.onerror = () => { if (ws === current) disconnect(); };
     current.onopen = () => {
@@ -82,13 +88,16 @@ function subscribe(source: Source, socket: SocketFactory, spec: () => Spec | nul
       const received = Date.now();
       if (!next || next.book.at > received + 1000 || received - next.book.at >= 6000 || next.book.at < lastAt) return;
       // 维护后序号可能重置。只在重连、旧快照已失效且有更新源时间时重新建立基准。
-      if (next.sequence <= lastSequence && (book || received - lastAt < 6000 || next.book.at <= lastAt)) return;
+      if (next.sequence === lastSequence || (next.sequence < lastSequence && (!first || received - lastAt < 6000 || next.book.at <= lastAt))) return;
+      first = false;
       lastMultiplier = multiplier.value;
       lastAt = next.book.at;
       lastSequence = next.sequence;
       book = next.book;
-      retry = 1000;
-      deadline = received + 15_000;
+      if (book.bids.length) {
+        retry = 1000;
+        deadline = received + 15_000;
+      }
     };
   }
   return {
@@ -98,7 +107,11 @@ function subscribe(source: Source, socket: SocketFactory, spec: () => Spec | nul
         try { connect(now); } catch { disconnect(); }
       }
       const multiplier = spec();
-      return multiplier && multiplier.value === lastMultiplier && now - multiplier.at < 30_000 ? book : null;
+      if (!multiplier || multiplier.value !== lastMultiplier || now - multiplier.at >= 30_000) {
+        book = null;
+        return null;
+      }
+      return book;
     },
     disconnect,
   };

@@ -17,6 +17,7 @@ export interface Book {
 }
 export interface BookFrame {
   now: number; short: ShortVenue;
+  // null 表示断源。双侧为空的快照表示该源时刻已撤销之前的深度。
   gate: Book | null; rpi: Book | null; hedge: Book | null;
 }
 export interface Quote extends Book {

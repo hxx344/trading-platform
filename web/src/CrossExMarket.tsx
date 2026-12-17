@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
 import type { Quote, Market } from '../../src/crossex/market.ts';
 import { compareDepth, type Pricing } from '../../src/crossex/pricing.ts';
-import type { ShortVenue } from '../../src/crossex/types.ts';
+import type { Preview, ShortVenue } from '../../src/crossex/types.ts';
 import { displayBook, useCrossExBooks } from './use-crossex-books.ts';
 import { clock, stamp } from './labels.ts';
 import { num, VENUE } from './crossex-form.ts';
@@ -37,16 +37,17 @@ function bookTime(at?: number) {
   return date.toTimeString().slice(0, 8) + '.' + String(date.getMilliseconds()).padStart(3, '0');
 }
 
-export function Quotes({ market, pricing, now, short, feeBps, retired }: {
-  market: Market; pricing: Pricing | null; now: number; short: ShortVenue; feeBps?: string; retired: boolean;
+export function Quotes({ market, pricing, now, short, feeBps, retired, preview }: {
+  market: Market; pricing: Pricing | null; now: number; short: ShortVenue; feeBps?: string; retired: boolean; preview: Preview | null;
 }) {
   const switching = short !== market.short.venue;
-  const { frame, time, status } = useCrossExBooks(short, now, !retired);
-  const gate = displayBook(frame?.gate ?? null, market.gate, time);
-  const rpi = displayBook(frame?.rpi ?? null, null, time);
-  const hedge = displayBook(frame?.hedge ?? null, switching ? null : market.short, time);
+  const { frame, time, status, withdrawn } = useCrossExBooks(short, now, !retired);
+  const gate = displayBook(frame?.gate ?? null, market.gate, time, withdrawn.gate);
+  const rpi = displayBook(frame?.rpi ?? null, null, time, withdrawn.rpi);
+  const hedge = displayBook(frame?.hedge ?? null, switching ? null : market.short, time, withdrawn[short]);
   const expired = pricing && time >= pricing.expiresAt;
-  const next = !switching && !expired && feeBps && pricing ? pricing.next : '0';
+  const previewQty = preview && preview.expiresAt > time && preview.plan.short === short ? preview.pricing.next : null;
+  const next = !switching && !expired && feeBps && pricing ? previewQty ?? pricing.next : '0';
   const { ordinary, reference, short: other, regular, inclusive, fee, pnl } =
     compareDepth(gate.book, rpi.book, hedge.book, next, feeBps ?? '0');
   const columns = [
@@ -63,7 +64,7 @@ export function Quotes({ market, pricing, now, short, feeBps, retired }: {
       <small className={status ? 'cx-warn' : 'muted'}>{status && '推送' + status + ' · '}USDT / 股 · 本地时间</small>
     </div>
     <div className="panel-body">
-      <div className="cx-line"><b>本批 {next === '0' ? '—' : num(next, 8)} 股</b>
+      <div className="cx-line"><b>{previewQty ? '预览首批' : '试算本批'} {next === '0' ? '—' : num(next, 8)} 股</b>
         <span>开仓买 Gate、卖 {VENUE[short]}，平仓反向</span></div>
       <table className="cx-compare cx-depth" aria-label="Gate 普通与含 RPI 盘口对照">
         <thead><tr><th scope="col">原生深度</th>{columns.map(({ name, feed, limit }) =>

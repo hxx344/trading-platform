@@ -42,6 +42,11 @@ test('推送不续期，普通盘只能回退到独立且新鲜的 REST，含 RP
   assert.equal(displayBook(book, null, 16000).book, null);
   assert.equal(displayBook(book, rest, 17000).book, null);
   assert.equal(displayBook(book, rest, 8999).book, null);
+  const revoked = { at: 11000, bids: [], asks: [] };
+  assert.equal(displayBook(revoked, rest, 11100).book, null);
+  assert.equal(displayBook(null, rest, 11100, revoked.at).book, null);
+  assert.equal(displayBook(book, rest, 11100, revoked.at).book, null);
+  assert.equal(displayBook(revoked, { ...rest, at: 11100 }, 11100).book.at, 11100);
 });
 
 test('按较高标记价折算，切换单笔后不沿用分时参数，实盘不套用情景杠杆', () => {

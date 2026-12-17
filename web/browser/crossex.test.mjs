@@ -20,12 +20,16 @@ function quote(venue, at) {
 // Exercise the real authenticated SSE transport without opening any exchange connection.
 function mockBooks() {
   const streams = new Map();
+  const closed = new Map();
   return {
     start(short, stream) {
+      const done = Promise.withResolvers();
+      closed.set(short, done.promise);
       streams.set(stream, short);
-      stream.signal.addEventListener('abort', () => streams.delete(stream), { once: true });
+      stream.signal.addEventListener('abort', () => { streams.delete(stream); done.resolve(); }, { once: true });
       stream.write(': ready\n\n');
     },
+    closed(short) { return closed.get(short); },
     push(short, snapshot) {
       const listeners = [...streams].filter(([, venue]) => venue === short);
       assert.ok(listeners.length, 'expected active ' + short + ' book subscription');
@@ -52,7 +56,11 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
   const site = await serve(t, h => {
     service = openCrossEx({
       dir: h.dir, assertWriter() {}, holdLocks: async () => ({ release() {} }),
-      market: { read: async short => ({ gate: quote('GATE', Date.now()), short: quote(short, Date.now() - (flags.stale ? 8000 : 0)) }) },
+      market: { read: async (short, fresh) => {
+        const gate = quote('GATE', Date.now());
+        if (fresh && flags.previewAsk) gate.ask = gate.asks[0][0] = flags.previewAsk;
+        return { gate, short: quote(short, Date.now() - (flags.stale ? 8000 : 0)) };
+      } },
       clientFactory: (_credentials, _fetch, guard) => ({
         async account() {
           if (flags.accountOffline) throw new Error('offline');
@@ -92,7 +100,7 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
   return { site, service, positions, orders, changes, flags, books };
 }
 
-test('CrossEx 双盘口独立推送、同批深度、断源回退与切腿，实时行情不放行过期预览', async t => {
+test('CrossEx 双盘口独立推送、同批深度、断源回退与切腿，实时行情不放行过期预览', { timeout: 30000 }, async t => {
   const { site, service, flags, books } = await tradingSite(t);
   await service.command('setup', {
     confirm: true, requestId: 'books-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
@@ -150,22 +158,47 @@ test('CrossEx 双盘口独立推送、同批深度、断源回退与切腿，实
   await cell('买一', 1).filter({ hasText: '9.995' }).waitFor();
   assert.ok(await button('预览实盘开仓').isDisabled());
   flags.stale = false;
-  await Promise.all([subscribed('OKX'), button('OKX').click()]);
+  await Promise.all([subscribed('OKX'), books.closed('BINANCE'), button('OKX').click()]);
   await page.locator('.cx-quote').getByText('OKX · 空').waitFor();
   assert.match(await cell('买一', 1).innerText(), /—/);
   assert.doesNotMatch(await cell('买一', 2).innerText(), /10\.03/);
   books.push('OKX', { ...snapshot(), hedge: book('10.09', '10.10') });
   await cell('买一', 2).filter({ hasText: '10.09' }).waitFor();
   assert.match(await cell('开仓价差', 1).innerText(), /90/);
+  const reconnect = subscribed('OKX');
+  books.push('OKX', { ...snapshot(), gate: { at: Date.now() + 100, bids: [], asks: [] } });
+  await panel.getByText('深度无效').waitFor();
+  assert.equal(await cell('买一', 0).innerText(), '—');
   books.stop();
   await panel.getByText(/推送重连中/).waitFor();
   assert.match(await cell('买一', 1).innerText(), /—/);
-  await Promise.all([subscribed('OKX'), panel.getByText(/推送重连中/).waitFor({ state: 'hidden' })]);
+  await reconnect;
   books.push('OKX', snapshot());
   await cell('买一', 1).filter({ hasText: '9.995' }).waitFor();
-  await hidden(page, true);
+  await Promise.all([books.closed('OKX'), hidden(page, true)]);
   await cell('买一', 1).filter({ hasText: '—' }).waitFor();
   await Promise.all([subscribed('OKX'), hidden(page, false)]);
+
+  // 预览读到更低卖价，余批最低量增加，已预览的首批与后续状态试算相差 0.1 股。
+  flags.previewAsk = '9.999';
+  await button('按股数').click();
+  await page.getByLabel('每腿总股数').fill('1.3');
+  await page.getByLabel('每批上限').fill('0.8');
+  await panel.getByText('试算本批 0.8 股').waitFor();
+  await button('预览实盘开仓').click();
+  await panel.getByText('预览首批 0.7 股').waitFor();
+  await button('返回修改').click();
+  await panel.getByText('试算本批 0.8 股').waitFor();
+
+  // SSE 比被延迟的 HTTP 快照先观察到过期，断开不能把时钟拨回。
+  books.push('OKX', { now: Date.now() + 6500, gate: null, hedge: null, rpi: null });
+  await panel.getByText(/本批试算快照已过期/).waitFor();
+  books.stop();
+  await panel.getByText(/推送重连中/).waitFor();
+  assert.equal(await cell('买一', 0).innerText(), '—');
+  assert.equal(await cell('开仓价差', 0).innerText(), '—');
+  assert.match(await panel.innerText(), /本批试算快照已过期/);
+  await Promise.all([books.closed('OKX'), page.goto(site.origin + '/#/status')]);
 });
 
 test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、残腿核对和陈旧保护，1280 / 390', async t => {

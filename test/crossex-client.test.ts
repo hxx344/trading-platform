@@ -4,7 +4,7 @@ import { chmodSync, linkSync, mkdtempSync, rmSync, statSync, unlinkSync, writeFi
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { createClient, OrderRejected } from '../src/crossex/client.ts';
+import { createClient, OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
 import { readCredentials, saveCredentials, validateCredentials } from '../src/crossex/credentials.ts';
 import type { Intent } from '../src/crossex/types.ts';
 
@@ -138,6 +138,8 @@ test('CrossEx reads all three actual leverages, signed positions, specific tiers
   assert.equal(calls.find(r => r.path === 'positions/leverage')!.query, `symbols=${gate},${binance},${okx}`);
   const history = await client.history();
   assert.deepEqual(history.trades, [{ id: '1200', venue: 'GATE', side: 'BUY', qty: '0.1', price: '6.44', at: Number(stamp) }]);
+  const detailed = await fixture({ history_trades: [{ ...fixtures.history_trades[0], text: order.text, order_id: order.order_id }] }).client.history();
+  assert.deepEqual(detailed.trades, [{ ...history.trades[0], text: order.text, orderId: order.order_id }]);
   assert.deepEqual(history.orders.map(o => [o.id, o.filled, o.average]), [[order.order_id, '0.1', '6.44']]);
 });
 
@@ -200,6 +202,98 @@ test('CrossEx lookup checks terminal identity and economics, falls back to exact
   assert.deepEqual(calls.map(r => [r.method, r.path, r.query]), [['GET', path, ''], ['GET', 'history_orders', 'text=' + intent.text]]);
   assert.equal(await fixture({ [path]: missing(), history_orders: [] }).client.lookup(intent), null);
   await assert.rejects(fixture({ [path]: missing(), history_orders: [order, order] }).client.lookup(intent));
+});
+
+const detailPath = 'orders/' + intent.text;
+const notFound = () => Response.json({ label: 'TRADE_ORDER_NOT_FOUND_ERROR' }, { status: 404 });
+const missingFixture = (overrides: Record<string, unknown> = {}) => fixture({
+  [detailPath]: notFound(), history_orders: [], history_trades: [], ...overrides,
+}, undefined, '19');
+const otherTrade = { ...fixtures.history_trades[0], user_id: '19', order_id: '9988', text: 'koru-other' };
+
+test('CrossEx rejects zero fills contradicted by a last execution or unreadable amounts in detail and history', async () => {
+  const cancelled = {
+    ...order, state: 'CANCELLED', executed_qty: '0', executed_amount: '0.000', executed_avg_price: '0',
+    last_executed_qty: '0', last_executed_amount: '0', last_executed_price: '0.00', fee: '0',
+  };
+  assert.equal((await missingFixture({ [detailPath]: cancelled }).client.lookup(intent))?.filled, '0');
+  for (const key of ['last_executed_amount', 'last_executed_price', 'fee']) {
+    for (const value of ['0.000000000000000001', '-1', '', 'invalid', 0, null]) {
+      const row = { ...cancelled, [key]: value };
+      await assert.rejects(missingFixture({ [detailPath]: row }).client.lookup(intent), OrderEvidence);
+      await assert.rejects(missingFixture({ history_orders: [row] }).client.lookup(intent), OrderEvidence);
+    }
+  }
+});
+
+test('CrossEx absence requires an explicit detail miss, exact order history and a bounded complete trade window', async t => {
+  const sent = Number(stamp);
+  t.mock.method(Date, 'now', () => sent + 180_000);
+  const { client, calls } = missingFixture({ history_trades: [otherTrade] });
+  await client.proveMissing(intent, sent);
+  assert.deepEqual(calls.map(r => [r.method, r.path]), [
+    ['GET', detailPath], ['GET', 'history_orders'], ['GET', 'history_trades'],
+  ]);
+  const params = (i: number) => Object.fromEntries(new URLSearchParams(calls[i].query));
+  const page = { page: '1', limit: '100', from: String(sent - 120_000) };
+  assert.deepEqual(params(1), { ...page, to: String(sent + 180_000), text: intent.text });
+  assert.deepEqual(params(2), { ...page, to: String(sent + 120_000), symbol: gate });
+  await missingFixture().client.proveMissing(intent, sent);
+});
+
+test('CrossEx never treats ambiguous network, malformed lists or a full trade page as absence', async () => {
+  const sent = Date.now() - 180_000;
+  for (const bad of [
+    { [detailPath]: Response.json({ label: 'OTHER' }, { status: 404 }) },
+    { [detailPath]: Response.json({ label: 'TRADE_ORDER_NOT_FOUND_ERROR' }, { status: 500 }) },
+    { [detailPath]: new Error(creds.secret) }, { history_orders: { data: [] } },
+    { history_orders: Response.json([], { status: 206 }) }, { history_orders: null },
+    { history_orders: Response.json([], { headers: { 'X-Pagination-Offset': '100' } }) },
+    { history_trades: Response.json([], { headers: { 'X-Pagination-Total': '10' } }) },
+    { history_trades: Response.json([], { headers: { 'Content-Range': 'items 0-0/10' } }) },
+    { history_trades: new Error(creds.secret) }, { history_trades: null },
+    { history_trades: Array.from({ length: 100 }, (_, i) => ({
+      ...otherTrade, create_time: String(sent), transaction_id: String(i + 1),
+    })) },
+  ]) {
+    await assert.rejects(missingFixture(bad).client.proveMissing(intent, sent),
+      (error: Error) => !(error instanceof OrderEvidence) && !error.message.includes(creds.secret));
+  }
+});
+
+test('CrossEx contradictory or malformed order evidence permanently disqualifies a missing-order decision', async () => {
+  const sent = Date.now() - 180_000;
+  const trade = { ...otherTrade, create_time: String(sent) };
+  for (const bad of [
+    { [detailPath]: order }, { [detailPath]: { state: 'OPEN' } },
+    { [detailPath]: Response.json({ label: 'TRADE_ORDER_NOT_FOUND_ERROR', order_id: '123' }, { status: 404 }) },
+    { history_orders: [order] }, { history_orders: [null] }, { history_orders: [{ text: 'other' }] },
+    { history_orders: Response.json([], { headers: { 'X-Pagination-Total': '1' } }) },
+    { history_trades: [{ ...trade, text: intent.text }] }, { history_trades: [{ ...trade, text: null }] },
+    { history_trades: [{ ...trade, symbol: binance }] }, { history_trades: [{ ...trade, user_id: '23' }] },
+    { history_trades: [trade, trade] }, { history_trades: [{ ...trade, create_time: String(sent - 120_001) }] },
+  ]) await assert.rejects(missingFixture(bad).client.proveMissing(intent, sent), OrderEvidence);
+  await assert.rejects(missingFixture({ [detailPath]: { ...order, qty: '0.2' } }).client.lookup(intent), OrderEvidence);
+  await assert.rejects(missingFixture({ history_orders: [{ state: 'CANCELLED' }] }).client.lookup(intent), OrderEvidence);
+  await assert.rejects(missingFixture({ orders: { text: 'other', order_id: '11' } }).client.place(intent), OrderEvidence);
+  await assert.rejects(missingFixture({ orders: Response.json({ label: 'TRADE_ORDER_DUPLICATE_ERROR' }, { status: 422 }) })
+    .client.place(intent), OrderEvidence);
+});
+
+test('CrossEx refuses premature, expired, future or clock-shifted evidence', async t => {
+  const now = Number(stamp);
+  const clock = t.mock.method(Date, 'now', () => now);
+  for (const invalid of [now - 119_999, now - 86_400_001, now + 1, NaN, Infinity, now - 120_000.1]) {
+    const { client, calls } = missingFixture();
+    await assert.rejects(client.proveMissing(intent, invalid), /时钟/);
+    assert.equal(calls.length, 0);
+  }
+  await missingFixture().client.proveMissing(intent, now - 120_000);
+  for (const shifted of [now - 1, now + 7000, now + 5000, NaN]) {
+    let reads = 0;
+    clock.mock.mockImplementation(() => ++reads <= 3 ? now : shifted);
+    await assert.rejects(missingFixture().client.proveMissing(intent, now - 180_000), /时钟/);
+  }
 });
 
 test('CrossEx credentials are isolated, bounded, atomically replaced, revocable and never echoed on invalid input', t => {

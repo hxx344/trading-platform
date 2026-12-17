@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
-import { OrderRejected } from './client.ts';
+import { OrderEvidence, OrderRejected } from './client.ts';
 import { D, isFlat, matched, requireCurrent, requireOwned, requirePlan } from './guards.ts';
 import { conflict, flat, type Book, type Ledger } from './ledger.ts';
 import type { MarketFeed } from './market.ts';
 import { checkHedge, pricePlan } from './pricing.ts';
-import type { CrossExClient, Intent, Job, Order } from './types.ts';
+import type { CrossExClient, Intent, Job, Order, Trade } from './types.ts';
 
 export interface Runtime {
   book: Book;
@@ -34,6 +34,7 @@ function recordTerminal(book: Book, order: Order, now: number) {
     || order.side !== intent.side || order.reduceOnly !== intent.reduceOnly
     || !new D(order.qty).eq(intent.qty) || !new D(order.price).eq(intent.price)
     || !new D(order.filled).gte(current.pendingFill) || new D(order.filled).gt(intent.qty)
+    || !Number.isSafeInteger(order.at) || order.at < (current.pendingUpdate ?? 0)
     || (current.pendingId !== null && current.pendingId !== order.id)) {
     throw conflict('委托身份、数量或回执与本地记录不符，请人工核对');
   }
@@ -44,6 +45,9 @@ function recordTerminal(book: Book, order: Order, now: number) {
     job.pending = null;
     s.pendingId = null;
     s.pendingFill = '0';
+    s.pendingAt = null;
+    s.pendingUpdate = 0;
+    s.orderEvidence = false;
     job.lastOrders = [order, ...job.lastOrders].slice(0, 20);
     job.updatedAt = now;
     if (order.venue !== 'GATE' && filled.gt(0)) {
@@ -58,18 +62,23 @@ async function resolvePending(runtime: Runtime, client: CrossExClient): Promise<
   const intent = runtime.book.state.job!.pending!;
   for (let i = 0; i < 3; i++) {
     if (i) await runtime.pause(i * 250);
-    const order = await client.lookup(intent, runtime.book.state.pendingId);
+    const order = await client.lookup(intent, runtime.book.state.pendingId).catch(error => {
+      if (error instanceof OrderEvidence) runtime.book.update(s => { s.orderEvidence = true; });
+      throw error;
+    });
     if (order?.terminal) {
       recordTerminal(runtime.book, order, runtime.now());
       return order;
     }
     if (order) {
       // A later zero-fill report cannot supersede previously observed execution evidence.
-      const { pendingFill, pendingId } = runtime.book.state;
-      if ((pendingId && order.id !== pendingId) || new D(order.filled).lt(pendingFill)) throw conflict('委托回报与先前成交证据矛盾');
-      if (!pendingId || new D(order.filled).gt(pendingFill)) runtime.book.update(s => {
+      const { pendingFill, pendingId, pendingUpdate = 0 } = runtime.book.state;
+      if ((pendingId && order.id !== pendingId) || new D(order.filled).lt(pendingFill)
+        || !Number.isSafeInteger(order.at) || order.at < pendingUpdate) throw conflict('委托回报与先前成交证据矛盾');
+      if (!pendingId || new D(order.filled).gt(pendingFill) || order.at > pendingUpdate) runtime.book.update(s => {
         s.pendingId = order.id;
         s.pendingFill = order.filled;
+        s.pendingUpdate = order.at;
       });
     }
   }
@@ -82,6 +91,9 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent) {
     s.inBatch = true;
     s.job!.pending = intent;
     s.job!.updatedAt = now();
+    s.pendingAt = s.job!.updatedAt;
+    s.pendingUpdate = 0;
+    s.orderEvidence = false;
     s.job!.message = '核对 ' + intent.venue + ' 委托';
     s.pendingId = null;
     s.pendingFill = '0';
@@ -91,9 +103,10 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent) {
     id = await client.place(intent);
   } catch (error) {
     if (error instanceof OrderRejected) {
-      book.update(s => { s.job!.pending = null; });
+      book.update(s => { s.job!.pending = null; s.pendingAt = null; });
       throw conflict(error.message);
     }
+    if (error instanceof OrderEvidence) book.update(s => { s.orderEvidence = true; });
     // A disconnected POST may already have filled. Its original text is durable.
   }
   if (id) book.update(s => { s.pendingId = id; });
@@ -117,6 +130,106 @@ export async function reconcile(runtime: Runtime) {
       transition(s, complete ? 'completed' : 'paused', '两腿与委托已核实，未追加委托', now());
     }
   });
+}
+
+const SETTLEMENT_DELAY = 120_000;
+
+export function absentAfter(state: Ledger) {
+  const at = state.pendingAt;
+  return state.job?.status === 'review' && state.inBatch && state.job.pending &&
+    !state.pendingId && state.pendingFill === '0' && state.orderEvidence === false &&
+    at !== null && Number.isSafeInteger(at) ? at + SETTLEMENT_DELAY : null;
+}
+
+// Display reads cannot authorize a fill. A matching row can only narrow recovery:
+// persist positive evidence so a later empty lookup can never justify archival.
+export function rememberEvidence(book: Book, orders: readonly Order[], trades: readonly Trade[] = []) {
+  const { job, orderEvidence, pendingFill, pendingId, pendingUpdate = 0 } = book.state;
+  const intent = job?.pending;
+  if (!intent) return;
+  const seen = orders.filter(row => row.text === intent.text || row.id === pendingId);
+  const fills = trades.filter(row => row.text === intent.text || row.orderId === pendingId);
+  if (!seen.length && !fills.length) return;
+  const ids = new Set([...seen.map(row => row.id), ...fills.flatMap(row => row.orderId ?? [])]);
+  const id = pendingId ?? (ids.size === 1 ? [...ids][0] : null);
+  // The display window can repeat on every refresh. Use its highest known subtotal, never add it twice.
+  const subtotal = fills.reduce((sum, row) => sum.plus(row.qty), new D(0));
+  const maximum = D.max(pendingFill, subtotal, ...seen.map(row => row.filled));
+  const latest = Math.max(pendingUpdate, ...seen.map(row => row.at));
+  if (!orderEvidence || maximum.gt(pendingFill) || latest > pendingUpdate || id !== pendingId) book.update(s => {
+    s.orderEvidence = true;
+    s.pendingId = id;
+    s.pendingFill = maximum.toFixed();
+    s.pendingUpdate = latest;
+  });
+}
+
+// The explicit archive path is unavailable if ANY previous lookup saw a live order,
+// an exchange ID or fill. Missing public history, network failures and position deltas
+// cannot prove a negative. The original job can never be resumed after archival.
+export async function verifyMissing({ book, now, client, pause }: Runtime, text: unknown) {
+  const { binding, job, pendingAt } = book.state;
+  const after = absentAfter(book.state);
+  if (!binding || !job?.pending || job.pending.text !== text || !pendingAt || after === null || now() < after) {
+    throw conflict('未决原号不符、仍在等待期或已有受理证据，不能归档');
+  }
+  const intent = job.pending;
+  const verify = async () => {
+    const api = client();
+    if (now() < after || now() - pendingAt > 86_400_000) throw conflict('已超出委托查无核实窗口');
+    try { await api.proveMissing(intent, pendingAt); }
+    catch (error) {
+      if (error instanceof OrderEvidence) book.update(s => { s.orderEvidence = true; });
+      throw conflict('无法完整证明原委托未创建，请保留原号并继续核对');
+    }
+    const account = await api.account();
+    rememberEvidence(book, account.openOrders);
+    requireCurrent(account, now());
+    if (account.uid !== binding.uid || !isFlat(account.positions) || account.at < after) {
+      throw conflict('须同一专用账户三份合约全部空仓');
+    }
+    return account.at;
+  };
+  const first = await verify();
+  await pause(3000);
+  const second = await verify();
+  if (second - first < 3000 || absentAfter(book.state) !== after || now() - pendingAt > 86_400_000) {
+    throw conflict('查无证据不完整或已变化');
+  }
+  const message = '已人工核实并归档未创建委托 ' + intent.text + '，未补发。两次空仓读取 ' + first + ' / ' + second;
+  return {
+    message,
+    change(s: Ledger) {
+      s.job!.pending = null;
+      s.pendingAt = null;
+      s.inBatch = false;
+      transition(s, 'stopped', message + (!isFlat(s.owned) ? '。本地仍有已知成交，请单独确认外部全平。' : ''), now());
+    },
+  };
+}
+
+export async function verifyLeverage({ book, now, client, pause }: Runtime, input: Record<string, unknown>) {
+  const { leverage, binding, owned } = book.state;
+  if (!leverage || !binding || input.pendingRequestId !== leverage.requestId || input.uid !== binding.uid ||
+    !Number.isSafeInteger(leverage.requestedAt) || now() - leverage.requestedAt < SETTLEMENT_DELAY || !isFlat(owned)) {
+    throw conflict('杠杆原号或账户不符，或尚未过 120 秒核实等待期');
+  }
+  const { venue, requestedAt, requestId } = leverage;
+  const observed = input.observed;
+  if (typeof observed !== 'string' || !/^[1-9]\d{0,2}$/.test(observed)) throw conflict('请先核对实际杠杆');
+  const verify = async () => {
+    const account = await client().account();
+    requireOwned(book.state, account, now());
+    if (account.at < requestedAt + SETTLEMENT_DELAY || !new D(account.leverage[venue]).eq(observed)) {
+      throw conflict('实际杠杆已变化，请重新核对');
+    }
+    return account.at;
+  };
+  const first = await verify();
+  await pause(3000);
+  const second = await verify();
+  if (second - first < 3000) throw conflict('两次杠杆回读间隔不足');
+  return '杠杆请求 ' + requestId + ' 已人工核实，' + venue + ' 当前 ' + observed + ' 倍，未重发。两次回读 ' + first + ' / ' + second;
 }
 
 // Delayed position snapshots can be empty immediately after a fill. A regular reconciliation

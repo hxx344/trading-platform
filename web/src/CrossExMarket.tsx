@@ -90,6 +90,7 @@ export function Risk({ market, pricing, now, live }: { market: Market; pricing: 
     </div>
     <div className="panel-body">
       {pricing && now >= pricing.expiresAt && <Callout tone="warning">行情、账户或规则已过期，等待下一次刷新。</Callout>}
+      <div className="cx-line"><span>剩余开仓所需保证金（含缓冲）</span><b>{num(pricing?.requiredMargin, 2)} USDT</b></div>
       <table className="cx-compare">
         <thead><tr><th>CrossEx 规则</th><th>Gate 多</th><th>{VENUE[short.venue]} 空</th></tr></thead>
         <tbody>{rows.map(([label, show]) => <tr key={label}><th>{label}</th><td>{show(gate)}</td><td>{show(short)}</td></tr>)}</tbody>

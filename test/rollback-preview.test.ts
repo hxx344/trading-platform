@@ -266,6 +266,9 @@ test('回退到 v0.302.1 前识别 CrossEx 新开关与专用连接，不接管�
   assert.equal(item(preview, 'crossex-koru-config').verdict, 'blocking');
   assert.equal(item(preview, 'crossex-koru-page').verdict, 'unknown', '有凭据不能证明已经平仓');
   assert.match(item(preview, 'crossex-koru-page').steps.join(' '), /CrossEx/);
+  const revoked = report('v0.303.0', 'v0.302.1', facts({ dataFiles: { ...emptyFiles(), 'crossex-koru.sqlite': true } }));
+  assert.equal(item(revoked, 'crossex-koru-page').verdict, 'unknown');
+  assert.match(item(revoked, 'crossex-koru-page').steps.join(' '), /交接/);
   const old = report('v0.303.0', 'v0.302.1', facts({ dataFiles: { ...emptyFiles(), 'crossex.sqlite': true } }));
   assert.equal(item(old, 'crossex-koru-page').verdict, 'compatible');
 });

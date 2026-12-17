@@ -1,9 +1,9 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { ContractError } from '../contracts.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
-import type { Job, Order, Receipt, Venue } from './types.ts';
+import type { Job, Order, Receipt, State, Venue } from './types.ts';
 
 export const venues = ['GATE', 'BINANCE', 'OKX'] as const;
 export const flat = () => ({ GATE: '0', BINANCE: '0', OKX: '0' });
@@ -11,7 +11,8 @@ export const digest = (text: string) => createHash('sha256').update(text).digest
 
 export interface Ledger {
   binding: { uid: string; fingerprint: string } | null;
-  leverage: { venue: Venue; target: string } | null;
+  bindingVersion: string;
+  leverage: State['pendingLeverage'];
   notice: string | null;
   owned: Record<Venue, string>;
   job: Job | null;
@@ -19,6 +20,9 @@ export interface Ledger {
   inBatch: boolean;
   pendingId: string | null;
   pendingFill: string;
+  pendingUpdate: number;
+  pendingAt: number | null;
+  orderEvidence: boolean;
 }
 export interface Command { requestId: string; operation: string; subject: string; hash: string }
 interface Decision extends Command { at: number; receipt: Receipt | null; rejection: string | null }
@@ -34,7 +38,10 @@ export function openLedger(dir: string, assertWriter: () => void) {
       CREATE TABLE IF NOT EXISTS commands (requestId TEXT PRIMARY KEY, operation TEXT, subject TEXT, hash TEXT, at INTEGER, receipt TEXT, rejection TEXT);
       CREATE TABLE IF NOT EXISTS executions (text TEXT PRIMARY KEY, jobId TEXT, payload TEXT NOT NULL);
     `);
-    const initial: Ledger = { binding: null, leverage: null, notice: null, owned: flat(), job: null, inBatch: false, pendingId: null, pendingFill: '0' };
+    const initial: Ledger = {
+      binding: null, bindingVersion: randomUUID(), leverage: null, notice: null, owned: flat(), job: null,
+      inBatch: false, pendingId: null, pendingFill: '0', pendingUpdate: 0, pendingAt: null, orderEvidence: false,
+    };
     db.prepare('INSERT OR IGNORE INTO ledger VALUES(1,0,?)').run(JSON.stringify(initial));
     const row = db.prepare('SELECT revision,payload FROM ledger WHERE id=1').get()!;
     let revision = Number(row.revision);
@@ -45,7 +52,7 @@ export function openLedger(dir: string, assertWriter: () => void) {
     }
     function status(operation: string, requestId: string, subject: string): TradeRequestResolution {
       const record = decision(requestId);
-      if (!record || record.subject !== digest(subject) || operation !== record.operation) return { state: 'unavailable' };
+      if (!record || record.subject !== digest(subject) || operation !== record.operation) return { state: 'unknown' };
       if (record.rejection) return { state: 'rejected', code: 'precondition_failed' };
       return {
         state: 'accepted',
@@ -56,11 +63,18 @@ export function openLedger(dir: string, assertWriter: () => void) {
     function replay(cmd: Command): Receipt | null {
       const row = decision(cmd.requestId);
       if (!row) return null;
-      if (row.operation !== cmd.operation || row.subject !== cmd.subject || row.hash !== cmd.hash) {
+      if (row.operation !== cmd.operation || row.subject !== cmd.subject || (row.hash !== cmd.hash && row.hash !== 'sealed')) {
         throw new ContractError(409, 'request_reused', '请求编号已被其他操作使用');
       }
       if (row.rejection) throw conflict(row.rejection);
       return row.receipt;
+    }
+    // An explicit rejection never touches the active job, account revision or concurrent preview.
+    function refuse(cmd: Command, reason: string, at: number) {
+      assertWriter();
+      db.prepare('INSERT INTO commands VALUES(?,?,?,?,?,NULL,?)').run(
+        cmd.requestId, cmd.operation, cmd.subject, cmd.hash, at, reason,
+      );
     }
     // No state escapes an unsuccessful commit. The revision also fences a replaced writer's stale snapshot.
     function update(change: (draft: Ledger) => void, result?: Decision, order?: Order) {
@@ -84,9 +98,10 @@ export function openLedger(dir: string, assertWriter: () => void) {
         throw error;
       }
     }
+    if (!state.bindingVersion) update(draft => { draft.bindingVersion = randomUUID(); });
     return {
       get state() { return state; }, get revision() { return revision; },
-      replay, status, update, close: () => db.close(),
+      replay, status, decision, refuse, update, close: () => db.close(),
     };
   } catch (error) {
     db.close();

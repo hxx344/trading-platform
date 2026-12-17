@@ -2,7 +2,7 @@ import './crossex.css';
 import { useState } from 'react';
 import { KeyRound, RefreshCw } from 'lucide-react';
 import type { ShortVenue, State } from '../../src/crossex/types.ts';
-import { Account, History, Progress } from './CrossExAccount.tsx';
+import { Account, History, PendingLeverage, Progress } from './CrossExAccount.tsx';
 import { Dividend, Quotes, Risk } from './CrossExMarket.tsx';
 import { availableToClose, type Draft, num, summary, toClose, VENUE } from './crossex-form.ts';
 import { useCrossEx, type CrossExVM } from './use-crossex.ts';
@@ -71,6 +71,7 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
         <p className="cx-pre">{summary(preview.plan)}</p>
         <p>预览首批 {preview.pricing.next} 股，Gate 限价 {preview.pricing.gateLimit}，{VENUE[preview.plan.short]} 限价 {preview.pricing.shortLimit}。</p>
         <p>可用保证金 {num(preview.account.available, 2)}，挂单 IM {num(preview.pricing.orderIM, 2)} USDT。</p>
+        {opening && <p>含缓冲所需保证金 {num(preview.pricing.requiredMargin, 2)} USDT。</p>}
         <div className="toolbar">
           <button className="button secondary" disabled={busy} onClick={vm.clearPreview}>返回修改</button>
           <button className="button danger" disabled={busy || !!deny || remaining <= 0} onClick={() => void vm.start()}>确认实盘计划</button>
@@ -104,13 +105,14 @@ export function CrossExPage({ onExpired, retired }: { onExpired: () => void; ret
         </button>
       </div>
     </header>
-    <DomainTradeRecovery domain="crossex" onAcknowledged={() => void refresh()} />
+    <DomainTradeRecovery domain="crossex" onAcknowledged={() => void refresh()} onSeal={busy || vm.unavailable ? undefined : vm.seal} />
     {vm.unavailable && <Callout tone="error">{error?.message ?? '连接中断或数据过期'}。以下为上次读数，暂不能启动新任务。</Callout>}
     {banner && <Callout tone={banner.tone}>{banner.text}</Callout>}
     {state.notice && <Callout tone="warning">{state.notice}</Callout>}
     {state.accountError && <Callout tone="error">{state.accountError}</Callout>}
+    <PendingLeverage vm={vm} state={state} />
     {state.job && <Progress vm={vm} job={state.job} state={state} />}
-    {settings && <Account vm={vm} state={state} />}
+    {settings && <Account key={state.bindingVersion} vm={vm} state={state} />}
     <div className="cx-grid">
       <Quotes market={state.market} pricing={pricing} now={now} />
       <Ticket vm={vm} state={state} />

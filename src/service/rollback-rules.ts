@@ -36,7 +36,7 @@ export interface RollbackFacts {
 }
 
 export const ROLLBACK_DATA_FILES = [
-  'crossex-koru-credentials.json', 'cex-wick-credentials.json', 'cex-wick-account.json',
+  'crossex-koru-credentials.json', 'crossex-koru.sqlite', 'cex-wick-credentials.json', 'cex-wick-account.json',
   'aster-wick-credentials.json', 'aster-wick-account.json', 'aster-unwind.sqlite', 'mev-wallet.json', 'read-token.json',
   'apyx-wallet.json', 'apyx-exec.sqlite', 'apyx-vault-setup.json', 'apyx-flash-loop-wallet.json', 'apyx-flash-loop.sqlite',
   'hyperliquid-account.json', 'okx-account.json', 'aster-account.json', 'bitget-account.json',
@@ -365,7 +365,7 @@ export const ROLLBACK_RULES: readonly RollbackRule[] = [
     detail: '旧版本不再管理本模块订单与持仓',
     steps: ['停止计划、核清未决委托和两腿，完成平仓或人工交接，再移除连接'],
     unknownHint: '在 CrossEx 页面核对专用连接、委托和持仓',
-    when: filesState(['crossex-koru-credentials.json'], 'CrossEx KORU 连接'),
+    when: filesState(['crossex-koru-credentials.json', 'crossex-koru.sqlite'], 'CrossEx KORU 在途委托与持仓'),
     sources: [readme(CROSS_EX_KORU_IN), src('docs/crossex.md', '完成平仓或人工交接')],
   },
   {

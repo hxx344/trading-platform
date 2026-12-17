@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { Job, Order, State, Venue } from '../../src/crossex/types.ts';
 import Decimal from '../../src/vendor/decimal.mjs';
-import { availableToClose, num, summary, toClose, VENUE } from './crossex-form.ts';
+import { availableToClose, canArchiveMissing, canSettleLeverage, num, resumeScope, summary, toClose, VENUE } from './crossex-form.ts';
 import { Callout, TableEmpty } from './StateViews.tsx';
 import { stamp } from './labels.ts';
 import { Metric } from './CrossExMarket.tsx';
@@ -27,9 +27,9 @@ export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: S
     <div className="panel-heading">
       <h2>{plan.action === 'open' ? '建仓' : '只减平仓'} · Gate / {VENUE[plan.short]} <span className={review ? 'err' : 'cx-warn'}>{STATUS[status]}</span></h2>
       <div className="toolbar">
-        {status === 'running' && <button className="button secondary" disabled={vm.busy} onClick={() => void vm.control('pause')}>暂停</button>}
-        {status === 'paused' && <button className="button primary" disabled={locked} onClick={() => void vm.control('resume')}>继续执行</button>}
-        {(status === 'running' || status === 'paused') && <button className="button danger" disabled={vm.busy} onClick={() => void vm.control('stop')}>停止任务</button>}
+        {status === 'running' && <button className="button secondary" disabled={vm.stopBusy} onClick={() => void vm.control('pause')}>暂停</button>}
+        {status === 'paused' && <button className="button primary" disabled={locked || !resumeScope(state, vm.now)} onClick={() => void vm.control('resume')}>继续执行</button>}
+        {(status === 'running' || status === 'paused') && <button className="button danger" disabled={vm.stopBusy} onClick={() => void vm.control('stop')}>停止任务</button>}
         {(review || (!vm.busyJob && hasOwned(state))) && <button className="button secondary" disabled={locked} onClick={() => void vm.control('reconcile')}>核对订单与持仓</button>}
         {status !== 'running' && !pending && hasOwned(state) && <button className="button danger" disabled={locked} onClick={() => void vm.control('handoff')}>已在外部全平</button>}
         {canClose && <button className="button primary" disabled={locked} onClick={fillClose}>填入平仓计划</button>}
@@ -42,8 +42,17 @@ export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: S
       </div>
       <progress aria-label="双腿成交进度" value={Number(job.done)} max={Number(plan.qty)} />
       <p className={review ? 'err' : ''} role="status">{job.message}</p>
-      {review && !residual.isZero() && <Callout tone="error">本模块有{residual.gt(0) ? '多' : '空'}头残腿 {residual.abs().toFixed()} 股。请先核对原委托与实际仓位，再到 CrossEx 人工处理风险。确认三腿均已空仓后，选择「已在外部全平」。</Callout>}
-      {pending && <Callout tone="warning">待查 {VENUE[pending.venue]} {side[pending.side]} {pending.qty} 股，限价 {pending.price}，原号 {pending.text}。核对前请勿重复发送。</Callout>}
+      {status === 'paused' && !resumeScope(state, vm.now) && <Callout tone="warning">请核对最新账户、委托和持仓。未核实前不能继续执行。</Callout>}
+      {review && !pending && !residual.isZero() && <Callout tone="error">本模块有{residual.gt(0) ? '多' : '空'}头残腿 {residual.abs().toFixed()} 股。请先核对原委托与实际仓位，再到 CrossEx 人工处理风险。确认三腿均已空仓后，选择「已在外部全平」。</Callout>}
+      {pending && <Callout tone="warning">
+        <p>待查 {VENUE[pending.venue]} {side[pending.side]} {pending.qty} 股，限价 {pending.price}，原号 {pending.text}，订单号 {state.pendingId ?? '待核实'}。</p>
+        <p>已知成交下限 {state.pendingFill} 股，未计入本模块已确认持仓。净敞口待核，核对前请勿重复发送。</p>
+      </Callout>}
+      {review && pending && state.absentAfter != null && <div className="cx-line">
+        <span>{stamp(state.absentAfter)} 起可尝试归档。须在委托发出 24 小时内核实从未创建、三腿全空且无挂单。</span>
+        <button className="button danger" disabled={locked || !canArchiveMissing(state, vm.now)}
+          onClick={() => void vm.control('archive-missing')}>归档查无委托</button>
+      </div>}
       <div className="cx-line">{VENUES.map(v => <span key={v}>{VENUE[v]} 本模块 <b>{state.owned[v]}</b> / 实仓 <b>{state.account?.positions[v] ?? '—'}</b> 股</span>)}</div>
       <details><summary>任务 {job.id} · 更新于 {stamp(job.updatedAt)}</summary>
         <p className="cx-pre">{summary(plan)}</p>
@@ -64,12 +73,12 @@ function OrderRows({ rows }: { rows: Order[] }) {
   </table></div>;
 }
 
-function CredentialsForm({ vm }: { vm: CrossExVM }) {
+function CredentialsForm({ vm, version }: { vm: CrossExVM; version: string }) {
   return <form autoComplete="off" className="cx-config" onSubmit={event => {
     event.preventDefault();
     const fields = new FormData(event.currentTarget);
     event.currentTarget.reset();
-    void vm.setup({ key: String(fields.get('key') ?? '').trim(), secret: String(fields.get('secret') ?? '').trim() });
+    void vm.setup({ key: String(fields.get('key') ?? '').trim(), secret: String(fields.get('secret') ?? '').trim() }, version);
   }}>
     <label>Gate API Key<input name="key" required type="password" maxLength={256} autoComplete="new-password" /></label>
     <label>Gate API Secret<input name="secret" required type="password" maxLength={256} autoComplete="new-password" /></label>
@@ -77,22 +86,37 @@ function CredentialsForm({ vm }: { vm: CrossExVM }) {
   </form>;
 }
 
+export function PendingLeverage({ vm, state }: { vm: CrossExVM; state: State }) {
+  const pending = state.pendingLeverage;
+  if (!pending) return null;
+  return <Callout tone="warning">
+    <p>{VENUE[pending.venue]} 杠杆待核实，目标 {pending.target}×，当前 {state.account?.leverage[pending.venue] ?? '—'}×。暂不能开仓、移除连接或再次调整。可更换同一账户的密钥。</p>
+    <div className="toolbar">
+      <span>{stamp(pending.requestedAt + 120000)} 起可在 CrossEx 核实后手动结清。</span>
+      <button className="button danger" disabled={vm.busy || vm.unavailable || !canSettleLeverage(state, vm.now)}
+        onClick={() => void vm.settleLeverage()}>核实未决杠杆</button>
+    </div>
+  </Callout>;
+}
+
 export function Account({ vm, state }: { vm: CrossExVM; state: State }) {
   const [venue, setVenue] = useState<Venue>('GATE');
   const [value, setValue] = useState('');
   const { account } = state;
-  const locked = vm.busyJob || vm.busy || vm.unavailable || hasOwned(state);
+  // The parent mounts a fresh editor on each binding revision, including same-UID key rotation.
+  const [version] = useState(state.bindingVersion);
+  const locked = vm.busyJob || vm.busy || vm.unavailable || hasOwned(state) || !!state.pendingLeverage;
   const exposure = account && (account.openOrders.length > 0 || VENUES.some(v => !new Decimal(account.positions[v]).isZero()));
   if (!state.configured) return <section className="panel cx-setup">
     <div className="panel-heading"><h2>连接专用 Gate CrossEx 账户</h2></div>
     <div className="panel-body">
       <p>使用跨所全仓、单向持仓的专用 Gate API Key。三份 KORU 合约仅由本模块交易。无需原生 Binance 或 OKX 密钥。</p>
-      <CredentialsForm vm={vm} />
+      <CredentialsForm vm={vm} version={version} />
     </div>
   </section>;
   return <section className="panel cx-setup">
     <div className="panel-heading"><h2>Gate CrossEx · UID {account?.uid ?? '待核实'}</h2>
-      <button className="button secondary" disabled={locked || !!exposure} onClick={() => void vm.setup(null)}>移除连接</button>
+      <button className="button secondary" disabled={locked || !!exposure} onClick={() => void vm.setup(null, version)}>移除连接</button>
     </div>
     <div className="panel-body">
       {account && <>
@@ -115,7 +139,7 @@ export function Account({ vm, state }: { vm: CrossExVM; state: State }) {
       </>}
       <details>
         <summary>更换密钥 · 只允许同一 UID 重新验证，原任务和归属不变</summary>
-        {state.job?.status === 'running' ? <small>更换密钥前请先暂停任务。</small> : <CredentialsForm vm={vm} />}
+        {state.job?.status === 'running' ? <small>更换密钥前请先暂停任务。</small> : <CredentialsForm vm={vm} version={version} />}
       </details>
     </div>
   </section>;

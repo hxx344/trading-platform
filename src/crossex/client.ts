@@ -32,6 +32,28 @@ const REFUSED = new Set([
 ]);
 
 export class OrderRejected extends Error {}
+/** Even an inconsistent order response bars an operator from later declaring it absent. */
+export class OrderEvidence extends Error {
+  constructor() { super('CrossEx 已有委托或成交证据，不能按查无处理，请核对原委托'); }
+}
+
+const PROOF_GUARD_MS = 120_000;
+const PROOF_AGE_MS = 86_400_000;
+
+function proofClock(sentAt: number) {
+  const start = Date.now(), monotonic = performance.now();
+  let previous = start;
+  return () => {
+    const now = Date.now();
+    check(Number.isSafeInteger(sentAt) && sentAt >= 1e12 && sentAt < 1e13 &&
+      Number.isSafeInteger(start) && Number.isSafeInteger(now) && now >= previous &&
+      start - sentAt >= PROOF_GUARD_MS && now - sentAt <= PROOF_AGE_MS &&
+      now - start < 6000 && Math.abs(now - start - (performance.now() - monotonic)) < 1000,
+    'CrossEx 查无核对须在委托发出 120 秒至 24 小时内完成，请检查时钟与响应时效');
+    previous = now;
+    return now;
+  };
+}
 
 type Row = Record<string, unknown>;
 function check(valid: unknown, message = 'CrossEx 返回数据缺失或异常，无法确认结果'): asserts valid {
@@ -73,6 +95,9 @@ function koru(row: Row, uid: string | undefined): Venue | undefined {
   return venue;
 }
 
+const EXECUTION_FIELDS = ['executed_amount', 'executed_avg_price', 'last_executed_qty',
+  'last_executed_amount', 'last_executed_price', 'fee'];
+
 function parseOrder(row: Row, venue: Venue): Order {
   const { state, side, reduce_only } = row;
   const text = row.text ?? row.client_order_id;
@@ -87,10 +112,15 @@ function parseOrder(row: Row, venue: Venue): Order {
   check(cmp(filled, qty) <= 0 && (state !== 'FILLED' || qty === filled));
   check((state !== 'FAIL' && state !== 'REJECT') || filled === '0');
   check(state !== 'PARTIALLY_FILLED' || (filled !== '0' && filled !== qty));
-  // Never settle a zero fill while the same report contains positive execution evidence.
-  if (row.executed_amount != null) check((amount(row.executed_amount, 'nonnegative') === '0') === (filled === '0'));
-  if (row.last_executed_qty != null) check(cmp(amount(row.last_executed_qty, 'nonnegative'), filled) <= 0);
-  if (average === null && row.executed_avg_price != null) check(amount(row.executed_avg_price) === '0');
+  // A zero fill cannot override conflicting or unreadable execution evidence in the same report.
+  if (filled === '0') {
+    for (const key of EXECUTION_FIELDS) {
+      if (Object.hasOwn(row, key)) check(amount(row[key]) === '0');
+    }
+  } else {
+    if (row.executed_amount != null) amount(row.executed_amount, 'positive');
+    if (row.last_executed_qty != null) check(cmp(amount(row.last_executed_qty, 'nonnegative'), filled) <= 0);
+  }
   return {
     venue, side, text, id: id(row.order_id), qty, filled, average,
     price: amount(row.price, 'nonnegative'), reduceOnly: reduce_only === 'true',
@@ -101,8 +131,12 @@ function parseOrder(row: Row, venue: Venue): Order {
 function parseTrade(row: Row, venue: Venue): Trade {
   const { side } = row;
   check(side === 'BUY' || side === 'SELL');
+  const text = row.text ?? row.client_order_id;
+  if (text != null) check(typeof text === 'string' && /^[A-Za-z0-9_-]{0,128}$/.test(text) &&
+    (row.client_order_id == null || row.client_order_id === text));
   return {
     id: id(row.transaction_id), venue, side, qty: amount(row.qty, 'positive'),
+    ...(text ? { text } : {}), ...(row.order_id == null ? {} : { orderId: id(row.order_id) }),
     price: amount(row.price, 'positive'), at: timestamp(row.create_time),
   };
 }
@@ -200,17 +234,47 @@ function matchOrder(raw: unknown, intent: Intent, uid?: string, orderId?: string
   return order;
 }
 
+function orderSignal(data: unknown): boolean {
+  return isRecord(data) && (data.label === 'TRADE_ORDER_DUPLICATE_ERROR' ||
+    ['order_id', 'text', 'client_order_id', 'state', 'executed_qty', 'transaction_id', ...EXECUTION_FIELDS]
+      .some(k => Object.hasOwn(data, k)));
+}
+
+// history_trades supports symbol/time filters, but not text. Every row must independently
+// and unambiguously identify a different order. A full page cannot prove completeness.
+function excludeTrades(data: unknown, intent: Intent, uid: string, from: number, to: number) {
+  check(Array.isArray(data), 'CrossEx 成交历史不完整');
+  const seen = new Set<string>();
+  try {
+    for (const row of data) {
+      check(isRecord(row) && koru(row, uid) === intent.venue && row.user_id === uid);
+      check(typeof row.text === 'string' && /^[a-z0-9_-]{1,63}$/.test(row.text) && row.text !== intent.text);
+      check(row.client_order_id == null || row.client_order_id === row.text);
+      id(row.order_id);
+      const trade = parseTrade(row, intent.venue);
+      check(trade.at >= from && trade.at <= to && !seen.has(trade.id));
+      seen.add(trade.id);
+    }
+  } catch { throw new OrderEvidence(); }
+  check(data.length < HISTORY_LIMIT, 'CrossEx 成交历史已满一页，无法排除截断');
+}
+
 export function createClient(credentials: Credentials, fetchImpl: typeof fetch = fetch, beforeSubmit?: () => void,
   expectedUid?: string): CrossExClient {
   const { key, secret } = validateCredentials(credentials);
   let uid = expectedUid;
-  async function request(path: string, query = '', payload?: Row): Promise<HttpReply> {
+  async function request(path: string, query = '', payload?: Row): Promise<HttpReply & { headers: Headers }> {
     const method = payload ? 'POST' : 'GET';
     const body = payload ? JSON.stringify(payload) : undefined;
     const timestamp = String(Math.floor(Date.now() / 1000));
     const signed = gateAuthHeaders({ apiKey: key, apiSecret: secret }, { method, path: PREFIX + path, query, body, timestamp });
     try {
-      return await exchange(fetchImpl, 6000, {
+      let headers!: Headers;
+      const reply = await exchange(async (url, init) => {
+        const response = await fetchImpl(url, init);
+        headers = response.headers;
+        return response;
+      }, 6000, {
         url: HOST + PREFIX + path + (query ? '?' + query : ''), method, body,
         headers: { ...signed, Accept: 'application/json', 'Content-Type': 'application/json' },
       }, {
@@ -223,6 +287,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
           }
         } : undefined,
       });
+      return { ...reply, headers };
     } catch (error) {
       if (payload && error instanceof VenueError && error.kind === 'not-sent') {
         throw new OrderRejected('CrossEx 发送前检查未通过，请求未发出');
@@ -240,6 +305,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
   async function post(path: 'orders' | 'positions/leverage', payload: Row) {
     const reply = await request(path, '', payload);
     const error = reply.data;
+    if (path === 'orders' && reply.status !== 200 && reply.status !== 202 && orderSignal(error)) throw new OrderEvidence();
     if ([400, 401, 403, 422].includes(reply.status) && isRecord(error) && !('order_id' in error) &&
         typeof error.label === 'string') {
       if (DENIED.has(error.label)) throw new OrderRejected('CrossEx 拒绝授权，请检查密钥、交易权限与时间');
@@ -248,6 +314,37 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         : 'CrossEx 拒绝调整杠杆，请核对风险档位和可用保证金');
     }
     return dataOf(reply, true);
+  }
+
+  async function detail(key: string) {
+    const reply = await request('orders/' + key);
+    const { status, data } = reply;
+    if (status === 200) return reply;
+    if (orderSignal(data)) throw new OrderEvidence();
+    if ([400, 404, 422].includes(status) && isRecord(data) && data.label === 'TRADE_ORDER_NOT_FOUND_ERROR' &&
+        Object.keys(data).every(key => key === 'label' || key === 'message' || key === 'detail')) return null;
+    throw new Error('CrossEx 未能明确核实委托状态');
+  }
+
+  async function historyRows(path: 'history_orders' | 'history_trades', query: string) {
+    const reply = await request(path, query);
+    if (orderSignal(reply.data) || (reply.status !== 200 && Array.isArray(reply.data) && reply.data.length)) {
+      throw new OrderEvidence();
+    }
+    const data = dataOf(reply);
+    // Some API v4 responses add pagination headers. A short body must not overrule contrary metadata.
+    if (Array.isArray(data)) {
+      const total = reply.headers.get('x-pagination-total');
+      const limit = reply.headers.get('x-pagination-limit');
+      const offset = reply.headers.get('x-pagination-offset');
+      if ((total !== null && total !== String(data.length)) || (offset !== null && offset !== '0') ||
+          (limit !== null && (!/^[1-9]\d*$/.test(limit) || Number(limit) <= data.length)) ||
+          reply.headers.has('content-range')) {
+        if (data.length || (path === 'history_orders' && Number(total) > 0)) throw new OrderEvidence();
+        throw new Error('CrossEx 历史分页信息与返回结果不符');
+      }
+    }
+    return data;
   }
   async function readLeverage() {
     const symbols = VENUES.map(symbol);
@@ -289,19 +386,43 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         symbol: symbol(venue), text, side, qty, price, type: 'LIMIT', time_in_force: 'FOK',
         position_side: 'NONE', reduce_only: String(reduceOnly),
       });
-      check(isRecord(result) && result.text === text);
-      return id(result.order_id);
+      try {
+        check(isRecord(result) && result.text === text);
+        return id(result.order_id);
+      } catch { throw new OrderEvidence(); }
     },
     async lookup(intent, orderId) {
       validIntent(intent);
-      const { status, data } = await request('orders/' + (orderId == null ? intent.text : id(orderId)));
-      if ([400, 404, 422].includes(status) && isRecord(data) && data.label === 'TRADE_ORDER_NOT_FOUND_ERROR') {
+      const reply = await detail(orderId == null ? intent.text : id(orderId));
+      let data = reply?.data;
+      if (!reply) {
         // Gate can stop resolving a completed order by text. Only positive, unique evidence counts.
         const query = 'text=' + intent.text + (orderId == null ? '' : '&order_id=' + orderId);
-        const [row] = rows(await get('history_orders', query), 1);
-        return row ? matchOrder(row, intent, uid, orderId) : null;
+        const history = await historyRows('history_orders', query);
+        check(Array.isArray(history));
+        if (history.length === 0) return null;
+        if (history.length !== 1) throw new OrderEvidence();
+        data = history[0];
       }
-      return matchOrder(dataOf({ status, data }), intent, uid, orderId);
+      try { return matchOrder(data, intent, uid, orderId); }
+      catch { throw new OrderEvidence(); }
+    },
+    async proveMissing(intent, sentAt) {
+      validIntent(intent);
+      const user = id(uid);
+      const clock = proofClock(sentAt);
+      clock();
+      if (await detail(intent.text)) throw new OrderEvidence();
+      // Gate signatures tolerate 60s of skew. Pad both sides of the FOK send by 120s.
+      const from = sentAt - PROOF_GUARD_MS, to = sentAt + PROOF_GUARD_MS;
+      const page = 'page=1&limit=' + HISTORY_LIMIT + '&from=' + from;
+      const orders = await historyRows('history_orders', page + '&to=' + clock() + '&text=' + intent.text);
+      check(Array.isArray(orders), 'CrossEx 委托历史不完整');
+      if (orders.length) throw new OrderEvidence();
+      clock();
+      const trades = await historyRows('history_trades', page + '&to=' + to + '&symbol=' + symbol(intent.venue));
+      excludeTrades(trades, intent, user, from, to);
+      clock();
     },
     async setLeverage(venue, leverage) {
       if (!VENUES.includes(venue) || typeof leverage !== 'string' || !/^[1-9]\d{0,2}$/.test(leverage)) {

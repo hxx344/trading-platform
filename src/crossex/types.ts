@@ -20,7 +20,10 @@ export interface Order extends Intent {
   average: string | null;
   at: number;
 }
-export interface Trade { id: string; venue: Venue; side: 'BUY' | 'SELL'; qty: string; price: string; at: number }
+export interface Trade {
+  id: string; venue: Venue; side: 'BUY' | 'SELL'; qty: string; price: string; at: number;
+  text?: string; orderId?: string;
+}
 export interface Account {
   uid: string;
   at: number;
@@ -37,6 +40,7 @@ export interface CrossExClient {
   history(): Promise<{orders: Order[]; trades: Trade[]}>;
   place(intent: Intent): Promise<string>;
   lookup(intent: Intent, orderId?: string | null): Promise<Order | null>;
+  proveMissing(intent: Intent, sentAt: number): Promise<void>;
   setLeverage(venue: Venue, leverage: string): Promise<void>;
 }
 export interface Plan {
@@ -77,6 +81,11 @@ export interface Job {
 export interface State {
   now: number;
   configured: boolean;
+  bindingVersion: string;
+  pendingLeverage: { venue: Venue; target: string; requestedAt: number; requestId: string } | null;
+  absentAfter: number | null;
+  pendingFill: string;
+  pendingId: string | null;
   market: Market;
   account: Account | null;
   accountError: string | null;
@@ -88,4 +97,4 @@ export interface State {
   notice: string | null;
 }
 export interface Receipt { message: string; jobId?: string }
-export type Control = 'pause' | 'resume' | 'stop' | 'reconcile' | 'handoff';
+export type Control = 'pause' | 'resume' | 'stop' | 'reconcile' | 'handoff' | 'archive-missing';

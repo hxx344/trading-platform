@@ -17,6 +17,7 @@ export interface Pricing {
   open: Trade | null; close: Trade | null;
   gate: Margin | null; short: Margin | null;
   orderIM: string | null; positionIM: string | null; positionMM: string | null;
+  requiredMargin: string | null;
   roundTripFee: string | null; roundTripPnl: string | null; dividendPnl: string | null;
 }
 
@@ -133,6 +134,25 @@ function limits(result: Pricing, plan: Plan, buy: Fill, sell: Fill, buyTick: str
 function tierAt(tiers: Tier[], notional: Decimal): number {
   return tiers.findIndex(t => notional.gte(t.min) && notional.lte(t.max));
 }
+const orderIM = (value: Decimal, leverage: Decimal) => value.div(leverage).plus(value.times(reserve).times(2));
+const positionIM = (value: Decimal, leverage: Decimal) => value.div(leverage).plus(value.times(reserve));
+const positionMM = (value: Decimal, tier: Tier) =>
+  value.times(tier.maintenance).minus(tier.deduction).plus(value.times(reserve));
+
+// 两腿会先后从挂单变成持仓。各自先取峰值，防止已成交腿的余额占用挤掉对冲腿。
+// 已有仓位按同一标记价扣回，跨档时只扣原档实际占用，不按最终档平均分摊速算额。
+function requiredForLeg(q: Quote, limit: Decimal, shares: Decimal, held: Decimal, leverage: Decimal,
+  tiers: Tier[], feeBps: string): Decimal | null {
+  const mark = shares.times(q.mark!), prior = held.times(q.mark!), total = prior.plus(mark);
+  const previous = tiers[tierAt(tiers, prior)], current = tiers[tierAt(tiers, total)];
+  if (!previous || !current) return null;
+  const additionalMM = positionMM(total, current).minus(positionMM(prior, previous));
+  const order = shares.times(limit);
+  const fee = order.times(D.max(reserve, new D(feeBps).div(10000)));
+  const loss = D.max(0, q.venue === 'GATE' ? order.minus(mark) : mark.minus(order));
+  return D.max(orderIM(order, leverage), D.max(positionIM(mark, leverage), additionalMM).plus(fee)).plus(loss);
+}
+
 function margin(q: Quote, limit: string | null, plan: Plan, account: Account | null,
   remaining: Decimal, errors: string[]): Margin | null {
   if (!q.rule || !q.mark) return null;
@@ -163,9 +183,9 @@ function margin(q: Quote, limit: string | null, plan: Plan, account: Account | n
   const orderValue = limit && shares.times(limit);
   return {
     notional: value.toFixed(), tier: index + 1, maxLeverage: tier.leverage, leverage,
-    orderIM: !opening ? '0' : orderValue ? orderValue.div(multiple).plus(orderValue.times(reserve).times(2)).toFixed() : null,
-    positionIM: value.div(multiple).plus(value.times(reserve)).toFixed(),
-    positionMM: value.times(tier.maintenance).minus(tier.deduction).plus(value.times(reserve)).toFixed(),
+    orderIM: !opening ? '0' : orderValue ? orderIM(orderValue, multiple).toFixed() : null,
+    positionIM: positionIM(value, multiple).toFixed(),
+    positionMM: positionMM(value, tier).toFixed(),
   };
 }
 
@@ -178,11 +198,17 @@ function checkMargin(result: Pricing, market: Market, plan: Plan, account: Accou
   if (gate.orderIM === null || short.orderIM === null) return;
   result.orderIM = new D(gate.orderIM).plus(short.orderIM).toFixed();
   if (plan.action === 'close') return;
-  // 已成交部分已经占用现场可用额，不重复扣。按最差开仓价额外考虑即时浮亏。
-  const loss = D.max(0, new D(result.gateLimit!).minus(market.gate.mark!))
-    .plus(D.max(0, new D(market.short.mark!).minus(result.shortLimit!))).times(remaining);
+  const held = new D(plan.qty).minus(remaining);
+  const needed = (q: Quote, limit: string, leg: Margin) =>
+    requiredForLeg(q, new D(limit), remaining, held, new D(leg.leverage), account?.risks[q.venue] ?? q.rule!.tiers, plan.feeBps);
+  const longNeed = needed(market.gate, result.gateLimit!, gate), shortNeed = needed(market.short, result.shortLimit!, short);
+  if (!longNeed || !shortNeed) {
+    result.errors.push('无法核实已有仓位或计划仓位的保证金档位');
+    return;
+  }
   const budget = new D(account ? account.available : plan.capital);
-  const required = D.max(result.orderIM, result.positionIM, result.positionMM).times(remaining).div(plan.qty).plus(loss);
+  const required = longNeed.plus(shortNeed);
+  result.requiredMargin = required.toFixed();
   if (budget.lt(required)) result.errors.push('可用保证金不足（含剩余计划和最坏成交浮亏）');
 }
 
@@ -193,7 +219,7 @@ export function pricePlan(market: Market, plan: Plan, now: number, account: Acco
   const result: Pricing = {
     errors, waitForSpread: false, expiresAt: Math.min(expires(gate, opening), expires(short, opening), account ? account.at + 6000 : Infinity),
     next: '0', batches: null, step: null, gateLimit: null, shortLimit: null, worstBps: null, open: null, close: null,
-    gate: null, short: null, orderIM: null, positionIM: null, positionMM: null,
+    gate: null, short: null, orderIM: null, positionIM: null, positionMM: null, requiredMargin: opening ? null : '0',
     roundTripFee: null, roundTripPnl: null, dividendPnl: new D(plan.dividend).times(plan.qty).toFixed(),
   };
   if (gate.venue !== 'GATE' || short.venue !== plan.short) errors.push('行情与委托组合不一致');
@@ -218,6 +244,13 @@ export function pricePlan(market: Market, plan: Plan, now: number, account: Acco
   const minSell = up(new D(sell.bid!).times(new D(1).minus(slip)), sell.rule!.tick);
   const qty = batchSize(result, plan, remaining, gate.rule, short.rule, new D(gate.ask), minSell);
   if (!qty) return result;
+  if (!opening && account) {
+    const min = D.max(gate.rule.min, short.rule.min);
+    const left = [new D(account.positions.GATE), new D(account.positions[plan.short]).neg()].map(held => held.minus(remaining));
+    if (left.some(n => n.gt(0) && (n.lt(min) || !n.mod(result.step!).isZero()))) {
+      errors.push('部分平仓后余量不足最小委托量或不符合共同步长，请调整股数或全部平仓');
+    }
+  }
   const gateBuy = fill(gate.asks, qty), gateSell = fill(gate.bids, qty);
   const shortSell = fill(short.bids, qty), shortBuy = fill(short.asks, qty);
   result.open = trade(gateBuy, shortSell, true, qty, plan.feeBps);
@@ -265,10 +298,9 @@ export function checkHedge(market: Market, plan: Plan, now: number, qty: string,
       errors.push('对冲腿风险档位或杠杆已变化');
     }
     if (account) {
-      const order = shares.times(limit), mark = shares.times(q.mark);
-      const required = D.max(order.div(multiple).plus(order.times(reserve).times(2)),
-        mark.div(multiple).plus(mark.times(reserve))).plus(D.max(0, mark.minus(order)));
-      if (new D(account.available).lt(required)) errors.push('对冲腿可用保证金不足');
+      const required = requiredForLeg(q, limit, shares, held, multiple, tiers, plan.feeBps);
+      if (!required) errors.push('无法核实对冲腿保证金档位');
+      else if (new D(account.available).lt(required)) errors.push('对冲腿可用保证金不足');
     }
   }
   return errors;

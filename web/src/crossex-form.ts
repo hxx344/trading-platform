@@ -4,6 +4,36 @@ import Decimal from '../../src/vendor/decimal.mjs';
 
 export const VENUE: Record<Venue, string> = { GATE: 'Gate', BINANCE: 'Binance', OKX: 'OKX' };
 export const STATE_PATH = (short: ShortVenue) => '/api/crossex/state?short=' + short;
+
+// Exact matches only. A proxy's response may contain reflected input. Keep only our own hint
+// until submitDomainTrade resolves this specific original as rejected.
+const refusalHints = new Map([
+  ['账户连接版本已变化，请刷新后重新确认', '连接已更新，请刷新并重新确认账户。'],
+  ['仅可更换同一 UID 的凭据', '请使用当前 UID 的密钥。'],
+  ['专用账户须无 KORU 持仓', '请先核对专用账户中的 KORU 持仓。'],
+  ['KORU 仍有挂单，请先核对', '请先核对 KORU 挂单。'],
+  ['实际持仓与本模块成交不符，禁止操作外部仓位', '实际持仓与本模块记录不一致，请先核对。'],
+  ['账户或剩余股数已变化，请重新核对', '账户或剩余股数已变，请重新核对。'],
+  ['当前杠杆已变化，请重新核对', '当前杠杆已变，请核对最新倍数。'],
+  ['实际杠杆已变化，请重新核对', '杠杆读数已变，请重新核对。'],
+  ['无有效档位或目标杠杆超过首档上限', '请检查当前风险档位和首档杠杆上限。'],
+  ['预览失效，请重新核对账户和计划', '预览已失效，请重新预览。'],
+  ['等待当前批次完成', '请等待当前批次完成再核对。'],
+  ['成交或任务刚有变化，请等待至少 10 秒再交接', '请在最后一次任务变化 10 秒后再交接。'],
+  ['尚未核实三个合约全部平仓', '请核实三个合约是否已全部平仓。'],
+  ['无法完整证明原委托未创建，请保留原号并继续核对', '委托查无证据不足，请继续核对原号。'],
+  ['委托结果未确认，请按原编号核对，未重发', '委托结果仍未确认，请继续核对原号。'],
+]);
+export function refusalHint(status: number, code: string | undefined, text: string) {
+  return status === 409 && code === 'precondition_failed' ? refusalHints.get(text) : undefined;
+}
+
+export function confirmedRefusal(requestId: string, hint: string | undefined, error: unknown) {
+  // resolveOriginal emits this exact message only for a rejected receipt. Any other outcome
+  // (including a missing or mismatched receipt) must retain the domain's recovery prompt.
+  return hint && error instanceof Error && error.message === '原请求 ' + requestId + ' 已被拒绝，未派发。'
+    ? error.message + hint : null;
+}
 export type Draft = Omit<Plan, 'intervalSec'> & {
   unit: 'quantity' | 'amount';
   amount: string;
@@ -32,6 +62,33 @@ export function ownershipError(state: State, plan: Plan) {
   }
   if (plan.action === 'close' && new Decimal(plan.qty).gt(availableToClose(state, plan.short) || '0')) return '超出本模块可平股数';
   return null;
+}
+
+export function canSettleLeverage(state: State, now: number) {
+  const { pendingLeverage, account } = state;
+  return !!pendingLeverage && !!account && account.at >= pendingLeverage.requestedAt + 120000 &&
+    !state.accountError && now >= account.at && now < account.at + 6000 && account.openOrders.length === 0 &&
+    (Object.keys(VENUE) as Venue[]).every(v => new Decimal(account.positions[v]).isZero()) &&
+    !!account.leverage[pendingLeverage.venue];
+}
+
+export function canArchiveMissing(state: State, now: number) {
+  const { job, account, absentAfter } = state;
+  return job?.status === 'review' && !!job.pending && Number.isFinite(absentAfter) && absentAfter !== null &&
+    !state.pendingId && state.pendingFill === '0' && now >= absentAfter && now < absentAfter - 120000 + 86400000 &&
+    !!account && !state.accountError && now >= account.at && now < account.at + 6000 && account.openOrders.length === 0 &&
+    (Object.keys(VENUE) as Venue[]).every(v => new Decimal(account.positions[v]).isZero());
+}
+
+export function resumeScope(state: State, now: number) {
+  const { job, account } = state;
+  if (!job || job.status !== 'paused' || job.pending || !account?.uid || state.accountError ||
+      !Number.isSafeInteger(account.at) || now < account.at || now >= account.at + 6000 ||
+      account.openOrders.length) return null;
+  if (job.plan.action === 'open' && (state.pendingLeverage || account.openBlocked)) return null;
+  const remaining = new Decimal(job.plan.qty).minus(job.done);
+  if (!remaining.gt(0) || ownershipError(state, { ...job.plan, qty: remaining.toFixed() })) return null;
+  return { uid: account.uid, remaining: remaining.toFixed() };
 }
 
 export function toClose(state: Pick<State, 'owned'>, short: ShortVenue): Partial<Draft> {

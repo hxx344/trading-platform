@@ -5,7 +5,7 @@ import type { TradeRequestStatusReader } from '../trade-request.ts';
 import { parseShort } from './guards.ts';
 import type { CrossExService, Operation } from './service.ts';
 
-const operations: Operation[] = ['setup', 'leverage', 'start', 'control'];
+const operations: Operation[] = ['setup', 'leverage', 'settle-leverage', 'start', 'control'];
 const path = (operation: Operation) => `/api/crossex/${operation}` as const;
 
 export function crossExTradeRequests(service?: CrossExService): TradeRequestStatusReader {
@@ -45,6 +45,13 @@ export function crossExModule(service?: CrossExService): ExecutorModule {
             if (error instanceof ContractError) throw error;
             throw new ContractError(409, 'preview_failed', '无法核实 CrossEx 账户或市场数据，请检查页面状态');
           }
+        },
+      },
+      {
+        method: 'POST', path: '/api/crossex/seal',
+        async handle(request) {
+          const { service, subject } = session(request);
+          return { status: 200, body: service.seal(await request.readJson(), subject) };
         },
       },
       ...operations.map(operation => ({

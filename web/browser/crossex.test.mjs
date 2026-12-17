@@ -30,13 +30,14 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
   const positions = { GATE: '0', BINANCE: '0', OKX: '0' };
   const leverage = { GATE: '25', BINANCE: '20', OKX: '12' };
   const orders = [];
-  let service, stale = false, skipHedge = false;
+  let service, stale = false, skipHedge = false, accountOffline = false;
   const site = await serve(t, h => {
     service = openCrossEx({
       dir: h.dir, assertWriter() {}, holdLocks: async () => ({ release() {} }),
       market: { read: async short => ({ gate: quote('GATE', Date.now()), short: quote(short, Date.now() - (stale ? 8000 : 0)) }) },
       clientFactory: (_credentials, _fetch, guard) => ({
         async account() {
+          if (accountOffline) throw new Error('offline');
           return { at: Date.now(), uid: '31415', available: '100000', equity: '100000',
             leverage: { ...leverage }, positions: { ...positions }, risks: {}, openOrders: [], openBlocked: null };
         },
@@ -90,6 +91,10 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
   await click('验证并连接');
   await confirm('确认连接');
   await page.getByText('Gate CrossEx · UID 31415').waitFor();
+  await page.getByLabel('目标倍数').fill('50');
+  await click('修改杠杆');
+  await confirm('确认修改杠杆');
+  await page.getByText(/请检查当前风险档位和首档杠杆上限/).waitFor();
   await page.getByLabel('目标倍数').fill('21');
   await click('修改杠杆');
   await confirm('确认修改杠杆');
@@ -103,23 +108,37 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
   assert.equal(orders.length, 0);
   await page.getByLabel('最低价差', { exact: false }).fill('-30');
   assert.equal(await button('确认实盘计划').count(), 0);
-  // The server accepts the original but the response is lost. Recovery must only read the receipt.
+  // Hold the accepted start until a newer pause succeeds, then drop the old response.
   let starts = 0;
+  const held = Promise.withResolvers();
   await page.route('**/api/trade-requests/v1/write/crossex/start', async route => {
     starts++;
     if (starts > 1) return route.continue();
     const reply = await route.fetch();
     assert.equal(reply.status(), 200);
+    await held.promise;
     await route.abort();
   });
-  await start('开仓');
-  assert.equal(starts, 1);
-  await service.tick();
-  await refresh();
+  try {
+    await start('开仓');
+    assert.equal(starts, 1);
+    assert.ok(await button('停止任务').isEnabled());
+    await service.tick();
+    await click('暂停');
+    await confirm('确认暂停');
+    await page.locator('.cx-progress').getByText('已暂停', { exact: true }).waitFor();
+  } finally { held.resolve(); }
   await page.getByText(/已配对 1000 \/ 2000 股/).waitFor();
-  await click('暂停');
-  await confirm('确认暂停');
+  accountOffline = true;
+  await refresh();
+  await page.getByText(/未核实前不能继续执行/).waitFor();
+  assert.ok(await button('继续执行').isDisabled());
+  assert.ok(await button('停止任务').isEnabled());
+  assert.equal(await page.getByText(/已按原号/).count(), 0);
+  accountOffline = false;
+  await refresh();
   await click('继续执行');
+  await page.getByRole('dialog').getByText(/账户 31415 · 每腿剩余 1000 股/).waitFor();
   await confirm('确认继续实盘');
   await page.locator('.cx-progress').getByText('执行中').waitFor();
   await service.tick();
@@ -158,4 +177,146 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
   await click('近期成交');
   await layout(page, '390-review');
   assert.equal(await page.evaluate(() => JSON.stringify([sessionStorage, localStorage]).includes('fixture-secret')), false);
+});
+
+test('CrossEx 连接换版、原号封存、未决杠杆及查无委托的独立确认', async t => {
+  const browser = await launchBrowser();
+  let now = Date.now(), service, sent = 0, changed = 0, partial = false, gatePosition = '0';
+  const site = await serve(t, h => {
+    service = openCrossEx({
+      dir: h.dir, assertWriter() {}, holdLocks: async () => ({ release() {} }),
+      now: () => now, pause: async ms => { now += ms; },
+      market: { read: async short => ({ gate: quote('GATE', now), short: quote(short, now) }) },
+      clientFactory: () => ({
+        async account() {
+          return { at: now, uid: '123', available: '100000', equity: '100000',
+            leverage: { GATE: '25', BINANCE: '20', OKX: '12' }, positions: { GATE: gatePosition, BINANCE: '0', OKX: '0' },
+            risks: {}, openOrders: [], openBlocked: null };
+        },
+        async history() { return { orders: [], trades: [] }; },
+        async setLeverage() { changed++; throw new Error('lost reply'); },
+        async place(intent) {
+          sent++;
+          if (!partial) throw new Error('lost reply');
+          if (intent.venue === 'GATE') gatePosition = intent.qty;
+          return String(sent);
+        },
+        async lookup(intent, id) {
+          if (!partial) return null;
+          return { ...intent, id, filled: intent.venue === 'GATE' ? intent.qty : '120',
+            average: intent.price, terminal: intent.venue === 'GATE', status: 'OPEN', at: now };
+        },
+        async proveMissing() {},
+      }),
+    });
+    t.after(() => service.close());
+    return {
+      shell: () => ({ modules: { crossExKoru: true }, monitor: null }),
+      moduleHttp: registerModuleHttp([crossExModule(service).http]),
+      tradeRequests: { crossex: crossExTradeRequests(service) },
+    };
+  });
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, mobile);
+  const button = name => page.getByRole('button', { name, exact: true });
+  const click = name => button(name).click();
+  const confirm = name => page.getByRole('dialog').getByRole('button', { name, exact: true }).click();
+  const refresh = () => page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  const key = 'tp:pending-trade:v1:/:crossex';
+  const current = () => page.evaluate(key => sessionStorage.getItem(key), key);
+  await page.goto(site.origin + '/#/crossex');
+  await click('连接账户');
+  await page.evaluate(() => sessionStorage.setItem('tp:pending-trade:v1:/:cex-wick', 'keep'));
+  const fill = async () => {
+    await page.getByLabel('Gate API Key').fill('fixture-key');
+    await page.getByLabel('Gate API Secret').fill('fixture-secret');
+  };
+  await fill();
+  let original;
+  await page.route('**/api/trade-requests/v1/write/crossex/setup', route => {
+    original = route.request().postDataJSON();
+    return route.abort();
+  }, { times: 1 });
+  await click('验证并连接');
+  await confirm('确认连接');
+  const seal = '封存未到达的原号';
+  await click(seal);
+  await confirm('取消');
+  await page.route('**/api/crossex/seal', route => route.fulfill({ json: { state: 'unknown' } }), { times: 1 });
+  await click(seal);
+  await confirm('确认核查并封存');
+  await page.getByText(/无法确认封存结果/).waitFor();
+  assert.equal(JSON.parse(await current())[0].requestId, original.requestId);
+  await click(seal);
+  await confirm('确认核查并封存');
+  await page.getByText(/已封存原号/).waitFor();
+  assert.equal(await current(), null);
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('tp:pending-trade:v1:/:cex-wick')), 'keep');
+  const late = await page.request.post(site.origin + '/api/trade-requests/v1/write/crossex/setup', {
+    headers: { 'x-pa-executor': '1' }, data: original,
+  });
+  assert.equal(late.status(), 409);
+  await fill();
+  await click('验证并连接');
+  await confirm('确认连接');
+  await page.getByText('Gate CrossEx · UID 123').waitFor();
+
+  // A concurrent same-UID credential rotation must also discard stale drafts and invalidate an open confirmation.
+  const rotate = async requestId => service.command('setup', {
+    confirm: true, requestId, bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'new', secret: requestId },
+  }, 'second-session');
+  await page.getByText(/更换密钥 ·/).click();
+  await fill();
+  await rotate('rotate-1');
+  await refresh();
+  await page.locator('.cx-setup details:not([open])').waitFor();
+  assert.equal(await page.getByLabel('Gate API Secret').inputValue(), '');
+  await click('移除连接');
+  await rotate('rotate-2');
+  await page.waitForResponse(res => res.url().includes('/api/crossex/state?') && res.ok());
+  await confirm('确认移除');
+  await page.getByText(/账户状态已变化/).waitFor();
+  assert.equal((await service.state('BINANCE')).configured, true);
+
+  await page.getByLabel('目标倍数').fill('21');
+  await click('修改杠杆');
+  await confirm('确认修改杠杆');
+  await button('核实未决杠杆').waitFor();
+  for (const name of ['移除连接', '修改杠杆', '预览实盘开仓', '核实未决杠杆']) assert.ok(await button(name).isDisabled());
+  await page.getByText(/更换密钥 ·/).click();
+  assert.ok(await button('验证并更换').isEnabled());
+  now += 120001;
+  await refresh();
+  await click('核实未决杠杆');
+  await confirm('确认按现场杠杆结清');
+  await button('核实未决杠杆').waitFor({ state: 'hidden' });
+  assert.equal(changed, 1);
+  await click('预览实盘开仓');
+  await click('确认实盘计划');
+  await confirm('确认发送实盘委托');
+  await page.locator('.cx-progress').getByText('执行中').waitFor();
+  await service.tick();
+  await refresh();
+  await button('归档查无委托').waitFor();
+  assert.ok(await button('归档查无委托').isDisabled());
+  now += 120001;
+  await refresh();
+  await click('归档查无委托');
+  await confirm('确认从未创建并归档');
+  await page.locator('.cx-progress').getByText('已停止', { exact: true }).waitFor();
+  assert.equal(sent, 1);
+  await layout(page, '390-archive');
+  partial = true;
+  await click('预览实盘开仓');
+  await click('确认实盘计划');
+  await confirm('确认发送实盘委托');
+  await page.locator('.cx-progress').getByText('执行中').waitFor();
+  await service.tick();
+  await refresh();
+  await page.getByText(/已知成交下限 120 股.*净敞口待核/).waitFor();
+  await page.getByText(/订单号 3/).waitFor();
+  assert.equal(await page.getByText(/头残腿/).count(), 0);
+  assert.equal(await button('已在外部全平').count(), 0);
+  assert.equal(await button('归档查无委托').count(), 0);
 });

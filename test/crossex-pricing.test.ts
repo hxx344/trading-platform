@@ -88,6 +88,7 @@ test('等股 50 万 + 50 万，挂单预留两次、持仓一次、第二档扣�
   assert.equal(p.orderIM, '46500');
   assert.equal(p.positionIM, '45750');
   assert.equal(p.positionMM, '17000');
+  assert.equal(p.requiredMargin, '46500');
   assert.equal(p.short?.tier, 2);
   assert.equal(market.short.rule?.defaultLeverage, '5');
   assert.equal(p.short?.maxLeverage, '20');
@@ -116,6 +117,7 @@ test('共同步长取最小公倍数，金额和深度均不向上舍入；拆�
   const p = pricePlan(market, split, now, null);
   assert.equal(p.open, null);
   assert.equal(p.roundTripPnl, null);
+  assert.equal(p.requiredMargin, null);
   assert.ok(p.errors.length);
   market.short.rule!.maxLimit = '2.99';
   assert.match(pricePlan(market, split, now, null).errors.join(), /单笔/);
@@ -246,4 +248,70 @@ test('Gate 已成交，空腿 20× 变为 5× 须停；后续批次才会跨档�
   assert.deepEqual(hedge(), []);
   market.short.mark = '10.1';
   assert.match(hedge().join(), /保证金不足/);
+});
+
+test('保证金逐腿取峰值，Gate 成交后预留空腿建仓费和浮亏，预览与临发共用精确边界', async () => {
+  const { account, feed, now } = source();
+  const market = await feed.read('BINANCE', true);
+  const input = { ...plan, qty: '1000', feeBps: '7.5', spreadBps: '-500' };
+  market.short.bid = market.short.bids[0][0] = '9.8';
+  account.available = '1120';
+  const p = pricePlan(market, input, now, account);
+  assert.equal(p.orderIM, '919.7');
+  assert.equal(p.positionIM, '915');
+  // Gate 415，空腿 max(504.7, 507.5 + 7.35) + 200。
+  assert.equal(p.requiredMargin, '1129.85');
+  assert.match(p.errors.join(), /保证金不足/);
+  assert.equal(pricePlan(market, { ...input, feeBps: '0' }, now, account).requiredMargin, '1129.85');
+  assert.equal(pricePlan(market, { ...input, feeBps: '10' }, now, account).requiredMargin, '1134.8');
+  account.available = '1129.849999999999999999';
+  assert.match(pricePlan(market, input, now, account).errors.join(), /保证金不足/);
+  account.available = '1129.85';
+  assert.deepEqual(pricePlan(market, input, now, account).errors, []);
+  account.positions.GATE = '1000';
+  account.available = '714.85';
+  const hedge = () => checkHedge(market, input, now, p.next, p.shortLimit!, account);
+  assert.deepEqual(hedge(), []);
+  account.available = '714.849999999999999999';
+  assert.match(hedge().join(), /保证金不足/);
+});
+
+test('已有空仓本批升档，按累计 MM 扣旧档实际占用计算剩余需求', async () => {
+  const { account, feed, now } = source();
+  const market = await feed.read('BINANCE', true);
+  account.positions.GATE = '24500';
+  account.positions.BINANCE = '-24500';
+  account.risks.BINANCE = parseTiers([shortTiers[0], tier(2, 250000, 1000000, '0.10', 20000, 20)]);
+  const input = { ...plan, qty: '25500' };
+  const estimate = () => pricePlan(market, input, now, account, '24500');
+  // 旧仓 MM 5083.75，升档后 MM 5691.25，另预留成交费 7.5，空腿共需 615。
+  account.available = '1029.9999';
+  assert.match(estimate().errors.join(), /保证金不足/);
+  account.available = '1030';
+  assert.equal(estimate().requiredMargin, '1030');
+  assert.deepEqual(estimate().errors, []);
+  account.positions.GATE = '25500';
+  account.available = '614.9999';
+  assert.match(checkHedge(market, input, now, '1000', '10', account).join(), /保证金不足/);
+  account.available = '615';
+  assert.deepEqual(checkHedge(market, input, now, '1000', '10', account), []);
+});
+
+test('部分平仓以实际剩余股数检查两腿最小量，分时进度只扣未完成部分，清仓可放行', async () => {
+  const { account, feed, now } = source();
+  const market = await feed.read('BINANCE', true);
+  market.short.rule!.min = '3';
+  account.positions.GATE = '9';
+  account.positions.BINANCE = '-9';
+  const close = { ...plan, action: 'close' as const, spreadBps: '-50', qty: '8', slice: '4' };
+  assert.match(pricePlan(market, close, now, account).errors.join(), /部分平仓后余量/);
+  const all = pricePlan(market, { ...close, qty: '9' }, now, account);
+  assert.deepEqual(all.errors, []);
+  assert.equal(all.requiredMargin, '0');
+  assert.equal(all.next, '3');
+  assert.deepEqual(pricePlan(market, { ...close, qty: '6' }, now, account).errors, []);
+  account.positions.GATE = '6';
+  account.positions.BINANCE = '-6';
+  assert.deepEqual(pricePlan(market, { ...close, qty: '6' }, now, account, '3').errors, []);
+  assert.match(pricePlan(market, close, now, account, '4').errors.join(), /部分平仓后余量/);
 });

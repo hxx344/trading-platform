@@ -8,7 +8,7 @@ import type { TradeRequestResolution } from '../../src/trade-request.ts';
 type Domain = Parameters<typeof pendingTradeRequests>[0];
 const operations: Record<string, string> = {
   start: '启动', pause: '暂停', resume: '继续', cancel: '结束',
-  control: '任务控制', setup: '账户配置', leverage: '设置杠杆',
+  control: '任务控制', setup: '账户配置', leverage: '设置杠杆', 'settle-leverage': '核实杠杆',
   'task-start': '执行组合', 'task-stop': '停止组合', 'auto-open': '定时开仓开关',
   'rfq-create': '发起询价', 'rfq-execute': '执行报价', 'rfq-cancel': '取消询价',
   stop: '停止挂单', cleanup: '清理遗留委托', 'recovery-discard': '结束恢复跟踪',
@@ -24,7 +24,11 @@ const operations: Record<string, string> = {
 
 type Check = PendingDomainRequest & { resolution?: TradeRequestResolution };
 
-export function DomainTradeRecovery({ domain, onAcknowledged }: { domain: Domain; onAcknowledged?: () => void }) {
+export function DomainTradeRecovery({ domain, onAcknowledged, onSeal }: {
+  domain: Domain;
+  onAcknowledged?: () => void;
+  onSeal?: (operation: string, requestId: string) => void;
+}) {
   const [revision, setRevision] = useState(0);
   const [checks, setChecks] = useState<Check[]>(() => parsePendingTradeRequests(pendingTradeRequests(domain)));
   useEffect(() => watchPendingTradeRequests(domain, () => setRevision(value => value + 1)), [domain]);
@@ -54,6 +58,8 @@ export function DomainTradeRecovery({ domain, onAcknowledged }: { domain: Domain
           if (acknowledgeTradeRequest(domain, requestId)) onAcknowledged?.();
         }}>已核对</button>
         : <button type="button" className="button secondary" onClick={() => setRevision(value => value + 1)}>查询原回执</button>}
+      {domain === 'crossex' && onSeal && (resolution?.state === 'unavailable' || resolution?.state === 'unknown') &&
+        <button type="button" className="button danger" onClick={() => onSeal(operation, requestId)}>封存未到达的原号</button>}
     </p>)}
   </div>;
 }

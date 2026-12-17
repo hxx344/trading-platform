@@ -14,6 +14,7 @@ import { createFundingArchive, type FundingArchive } from './funding-archive.ts'
 import { CANDLE_STALE_MS, QUOTE_STALE_MS, type LoopContext } from './anthropic.ts';
 import { BinanceCooldown, OIL_CANDLE_WINDOW_MS } from './market-contract.ts';
 import { createMarketReaders, type MarketReaders } from './market-readers.ts';
+import type { BinanceFundingGuard } from './binance-funding-guard.ts';
 import { afterCandleRange, candleCheckOverdue, candleCoverage, nextCandleRange, type CandleCoverage } from './candle-coverage.ts';
 export { parseOilQuote } from './market-readers.ts';
 import type { MonitorStore } from './store.ts';
@@ -47,10 +48,10 @@ export function oilError(error: unknown): string {
 const iso = (ms: number | null): string | null => ms === null ? null : new Date(ms).toISOString();
 const detail = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 200);
 
-export function createOilMonitor({ store, gate, fetchImpl = fetch, now = Date.now, readers = createMarketReaders({ fetchImpl, now, gate }), archive = createFundingArchive(store, now), log = line => process.stderr.write(`${line}\n`) }: {
+export function createOilMonitor({ store, gate, fundingGuard, fetchImpl = fetch, now = Date.now, readers = createMarketReaders({ fetchImpl, now, gate, ...(fundingGuard ? { fundingGuard } : {}) }), archive = createFundingArchive(store, now), log = line => process.stderr.write(`${line}\n`) }: {
   store: MonitorStore; archive?: FundingArchive;
   /** The Binance cooldown, shared with the Anthropic monitor: both read Binance from the same address. */
-  gate: BinanceGate; readers?: MarketReaders;
+  gate: BinanceGate; fundingGuard?: BinanceFundingGuard; readers?: MarketReaders;
   fetchImpl?: OilFetcher; now?: () => number; log?: (line: string) => void;
 }) {
   const stopping = new AbortController();
@@ -158,6 +159,7 @@ export function createOilMonitor({ store, gate, fetchImpl = fetch, now = Date.no
         candleSave.failed('monitor.sqlite 写入失败', detail(error)); return;
       }
       if (projection && candles && !changed.length && projection.data.length === candles.data.length) projection.data = candles.data;
+      if (projection !== candles) windows.clear();
       resumeAt = cursor; progress = nextCoverage; candleRows = next; candles = projection;
       candlesRestored = cursor !== null;
       replaceCandles = false; start = end; candleError = null;
@@ -211,7 +213,7 @@ export function createOilMonitor({ store, gate, fetchImpl = fetch, now = Date.no
       return [every(OIL_QUOTE_REFRESH_MS, '报价', refreshQuote), every(OIL_CANDLE_REFRESH_MS, ' K 线', refreshCandles), every(FUNDING_REFRESH_MS, '资金费', funding.refresh)];
     },
     /** Cuts the requests in flight short; the loops then end at their next stop check. */
-    stop(): void { stopping.abort(); },
+    stop(): void { stopping.abort(); windows.clear(); },
   };
 }
 export type OilMonitor = ReturnType<typeof createOilMonitor>;

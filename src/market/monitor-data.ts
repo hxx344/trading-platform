@@ -9,6 +9,7 @@ import { createMarketReaders } from '../monitor/market-readers.ts';
 import { OIL_CANDLE_WINDOW_MS, marketRead } from '../monitor/market-contract.ts';
 import { createExchangeReader } from '../monitor/exchanges.ts';
 import { createSharedMarketReads } from '../monitor/shared-reads.ts';
+import { createBinanceFundingGuard } from '../monitor/binance-funding-guard.ts';
 import { perpetualQualityEnv } from '../monitor/quality-config.ts';
 import { createVariationalFetch } from '../monitor/variational-transport.ts';
 import type { PerpetualOptions } from '../monitor/perpetual.ts';
@@ -46,17 +47,19 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
   perpetual: options = {}, variationalFetch = createVariationalFetch(), env = process.env,
 }: { fetchImpl?: AnthropicFetcher; now?: () => number; log?: (line: string) => void; WebSocketImpl?: typeof WebSocket;
   perpetual?: PerpetualOptions; variationalFetch?: VariationalFetcher; env?: Record<string, string | undefined> } = {}): Required<MarketOperations> & { fundingFeed: FundingRankingFeed; screenerFunding: ExternalFundingSource } {
-  const gate = createBinanceGate(), common = { now, ...(fetchImpl ? { fetchImpl } : {}) };
+  const gate = createBinanceGate(), fundingGuard = createBinanceFundingGuard({ now }), common = { now, ...(fetchImpl ? { fetchImpl } : {}) };
   const chain = createChainArbMarket({ now, fetchImpl, WebSocketImpl });
-  const feed = createPerpetualFeed({ ...common, log, ...options });
+  const feedFetch = fundingGuard.wrapFetch(options.fetchImpl ?? fetchImpl ?? fetch, { priority: 'high', mode: 'response' });
+  const feed = createPerpetualFeed({ ...common, log, ...options, fetchImpl: feedFetch });
   const stopped = new AbortController(), subscriptions = new Set<() => void>();
   // The cards, the comparison and the collector live in this process, so they share what they would each read (monitor/shared-reads.ts).
-  const shared = createSharedMarketReads({ ...common, gate, quote: feed.quote, signal: stopped.signal });
-  const readers = createMarketReaders({ ...common, gate, shared, lifetime: stopped.signal });
-  const exchanges = createExchangeReader({ ...common, log, gate, shared, oilQuote: () => null, hynixQuote: () => null, ...(WebSocketImpl ? { WebSocketImpl } : {}) });
+  const shared = createSharedMarketReads({ ...common, gate, fundingGuard, quote: feed.quote, signal: stopped.signal });
+  const readers = createMarketReaders({ ...common, gate, fundingGuard, shared, lifetime: stopped.signal });
+  const exchanges = createExchangeReader({ ...common, log, gate, fundingGuard, shared, oilQuote: () => null, hynixQuote: () => null, ...(WebSocketImpl ? { WebSocketImpl } : {}) });
   const source = (fetcher = fetchImpl) => ({ clock: now, ...(fetcher ? { fetchImpl: fetcher } : {}) });
   const metric = createPerpetualMetricsReader(source(options.metrics?.fetchImpl));
-  const funding = createPerpetualFundingReader({ ...source(options.fundingHistory?.fetchImpl), requestSpacingMs: 350 });
+  const fundingFetch = fundingGuard.wrapFetch(options.fundingHistory?.fetchImpl ?? fetchImpl ?? fetch, { priority: 'background', mode: 'response' });
+  const funding = createPerpetualFundingReader({ clock: now, fetchImpl: fundingFetch, requestSpacingMs: 350 });
   const price = createPerpetualPriceReader({ ...source(options.priceHistory?.fetchImpl), requestSpacingMs: 350 });
   const aux = options.quality;
   const fundamentals = aux?.fundamentals ?? createFundamentalsClient({ ...source(aux?.fetchImpl), ...perpetualQualityEnv(env, log) });
@@ -224,8 +227,8 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
       if (!execution) execution = createPerpetualExecutionService({ ...source(), getQuote: feed.quote, getMarket: feed.market, ...options.execution });
       const patchMode = op === 'monitor.perpetual.quotePatches';
       const sentQuotes = patchMode ? new Map<string, PerpetualQuote>() : null;
-      const sentFunding = new Map<string, number | null>();
-      const sentBookTimes = patchMode ? new Map<string, [number, number] | null>() : null;
+      const sentFunding = patchMode ? new Map<string, number>() : null;
+      const sentBookTimes = patchMode ? new Map<string, [number, number]>() : null;
       const sameBookTime = (a: [number, number] | null | undefined, b: [number, number] | null): boolean =>
         a === b || (a !== null && a !== undefined && b !== null && a[0] === b[0] && a[1] === b[1]);
       const release = feed.subscribe(event => {
@@ -236,7 +239,7 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
         }
         if (event.type === 'reset') {
           sentQuotes!.clear();
-          sentBookTimes!.clear(); sentFunding.clear();
+          sentBookTimes!.clear(); sentFunding!.clear();
           emit(event);
           return;
         }
@@ -251,17 +254,18 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
           const fundingTime = event.fundingTimes?.[i] ?? null;
           const key = `${quote.exchange}:${quote.symbol}`;
           const prevQuote = sentQuotes!.get(key);
-          const prevBookTime = sentBookTimes!.get(key);
+          const prevBookTime = sentBookTimes!.get(key) ?? null;
+          const prevFundingTime = sentFunding!.get(key) ?? null;
           const diff = diffIpcPerpetualQuote(prevQuote, quote);
-          if (!diff.hasChanges && prevQuote !== undefined && sameBookTime(prevBookTime, bookTime) && sentFunding.get(key) === fundingTime) continue;
+          if (!diff.hasChanges && prevQuote !== undefined && sameBookTime(prevBookTime, bookTime) && prevFundingTime === fundingTime) continue;
           sentQuotes!.set(key, quote);
-          sentBookTimes!.set(key, bookTime);
-          sentFunding.set(key, fundingTime);
+          if (bookTime === null) sentBookTimes!.delete(key); else sentBookTimes!.set(key, bookTime);
+          if (fundingTime === null) sentFunding!.delete(key); else sentFunding!.set(key, fundingTime);
           patches.push([key, diff.set, diff.unset, bookTime, fundingTime]);
         }
         for (const key of event.removed) {
           sentQuotes!.delete(key);
-          sentBookTimes!.delete(key); sentFunding.delete(key);
+          sentBookTimes!.delete(key); sentFunding!.delete(key);
         }
         if (patches.length > 0 || event.removed.length > 0) {
           emit({ type: 'quotePatches', patches, removed: event.removed });
@@ -269,7 +273,7 @@ export function createMonitorData({ fetchImpl, now = Date.now, log = (line: stri
       });
       function end() {
         signal.removeEventListener('abort', end); subscriptions.delete(end); release();
-        sentQuotes?.clear(); sentBookTimes?.clear(); sentFunding.clear();
+        sentQuotes?.clear(); sentBookTimes?.clear(); sentFunding?.clear();
         if (!subscriptions.size) { execution?.stop(); execution = null; metric.stop(); }
       }
       subscriptions.add(end); signal.addEventListener('abort', end, { once: true });

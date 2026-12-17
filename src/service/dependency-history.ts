@@ -97,7 +97,7 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
   const startedAt = now();
   const pendingRestart = new Map<string, string[]>();
   try {
-    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=${BUSY_TIMEOUT_MS}; PRAGMA cache_size=-256; PRAGMA temp_store=FILE;
+    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=${BUSY_TIMEOUT_MS}; PRAGMA cache_size=-256; PRAGMA temp_store=FILE; PRAGMA journal_size_limit=4194304;
       CREATE TABLE IF NOT EXISTS dependency_runs (run_id TEXT PRIMARY KEY, started_at INTEGER NOT NULL, last_seen_at INTEGER, stopped_at INTEGER);
       CREATE INDEX IF NOT EXISTS dependency_runs_started ON dependency_runs(started_at);
       CREATE TABLE IF NOT EXISTS dependency_events (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, dep_key TEXT NOT NULL, title TEXT NOT NULL, subject TEXT NOT NULL,
@@ -292,7 +292,7 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
     const runs = stmt('SELECT run_id, started_at, last_seen_at, stopped_at FROM dependency_runs ORDER BY rowid').all() as unknown as RunRow[];
     const nextStart = new Map<string, number | null>(runs.map((run, index) => [run.run_id, runs[index + 1]?.started_at ?? null]));
     const runOf = new Map(runs.map(run => [run.run_id, run]));
-    const noticeRows = page.length ? db.prepare(`SELECT event_id AS eventId, kind, queued_at AS queuedAt, outbox_id AS outboxId FROM dependency_notices
+    const noticeRows = page.length ? stmt(`SELECT event_id AS eventId, kind, queued_at AS queuedAt, outbox_id AS outboxId FROM dependency_notices
       WHERE event_id IN (${page.map(() => '?').join(',')}) ORDER BY queued_at`).all(...page.map(row => row.id)) as unknown as NoticeRow[] : [];
     // Not yet written (the file failing): shown from memory so the page is not behind the watch.
     for (const n of notices) if (page.some(row => row.id === n.eventId) && !noticeRows.some(row => row.eventId === n.eventId && row.kind === n.kind && row.queuedAt === n.queuedAt)) noticeRows.push(n);
@@ -350,7 +350,7 @@ export function openDependencyHistory({ file, now = Date.now, log = line => proc
       if (closed) return;
       const at = now();
       recorder.flush(at);
-      try { db.prepare('UPDATE dependency_runs SET stopped_at = ? WHERE run_id = ?').run(at, runId); } catch { /* the next start still marks the gap */ }
+      try { stmt('UPDATE dependency_runs SET stopped_at = ? WHERE run_id = ?').run(at, runId); } catch { /* the next start still marks the gap */ }
       closed = true;
       stmtCache.clear();
       db.close();

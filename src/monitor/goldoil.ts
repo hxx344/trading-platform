@@ -157,6 +157,7 @@ export function createGoldOilMonitor({ store, gate, fetchImpl = fetch, now = Dat
       }
       const projection = goldOilSnapshot(next, stamp, listing);
       if (projection && history && !changed.length && projection.data.length === history.data.length) projection.data = history.data;
+      if (projection !== history) windows.clear();
       resumeAt = cursor; progress = nextCoverage; rows = next; history = projection; listedAt = listing;
       candlesRestored = cursor !== null;
       replaceCandles = false; start = end; candleError = null;
@@ -206,7 +207,7 @@ export function createGoldOilMonitor({ store, gate, fetchImpl = fetch, now = Dat
       return [every(GOLDOIL_QUOTE_REFRESH_MS, '报价', refreshQuote), every(GOLDOIL_CANDLE_REFRESH_MS, ' K 线', refreshCandles)];
     },
     /** Cuts the requests in flight short; the loops then end at their next stop check. */
-    stop(): void { stopping.abort(); },
+    stop(): void { stopping.abort(); windows.clear(); },
   };
 }
 export type GoldOilMonitor = ReturnType<typeof createGoldOilMonitor>;

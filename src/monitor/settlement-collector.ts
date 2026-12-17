@@ -84,7 +84,7 @@ function newEntry(market: PerpetualMarket, now: number): Entry {
 }
 
 // 最近 9 天作为机会榜的共同输入。只有复盘、趋势和明细需要展开整月。
-export function createSettlementCollector({ clock, store, cache, reader, quotes, getMarket, cacheLimit = 500 }: Options) {
+export function createSettlementCollector({ clock, store, cache, reader, quotes, getMarket, cacheLimit = 128 }: Options) {
   const entries = new Map<string, Entry>(), restore = new Set<Entry>(), full = new Map<Entry, PerpetualFundingLeg>();
   const listings = new Map<string, number>();
   const busy = new Set<string>(), until = store.cooldowns(), spacing = new Map<string, number>();
@@ -364,8 +364,9 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
     const failures = Math.min(Number.MAX_SAFE_INTEGER, s[lane].failures + 1);
     next[lane] = { at: now + Math.min(300_000, 60_000 * 2 ** Math.min(3, failures - 1)), failures,
       ...failureKind(error), target: lane === 'repair' ? e.hole?.from : item.range.to };
-    if (reason?.status === 429 || reason?.status === 418) {
-      const retry = Number.isFinite(reason.retryAfterMs) ? Math.max(60_000, Math.min(900_000, reason.retryAfterMs!)) : 60_000;
+    if (reason?.status === 429 || reason?.status === 418 || reason?.status === 403) {
+      const floor = reason.status === 403 ? 300_000 : 60_000;
+      const retry = Number.isFinite(reason.retryAfterMs) ? Math.max(floor, Math.min(900_000, reason.retryAfterMs!)) : floor;
       next.cooldown = Math.max(until.get(e.host) ?? 0, now + retry);
       until.set(e.host, next.cooldown);
     }
@@ -682,6 +683,10 @@ export function createSettlementCollector({ clock, store, cache, reader, quotes,
       running = false;
       clearInterval(timer);
       clear();
+      listings.clear();
+      spacing.clear();
+      hostLast.clear();
+      turns.clear();
       samples.clear();
       pendingSince.clear();
       await Promise.allSettled([...jobs]);

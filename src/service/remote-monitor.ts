@@ -91,8 +91,10 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
   const metrics: RemotePerpetual['metrics'] = Object.assign(async (market: PerpetualMarket, { signal, readerState }: { signal: AbortSignal; readerState?: unknown }) => {
     const batch = await read<MetricBatch>('perpetual.metrics', { exchange: market.exchange, symbol: market.symbol, identity: perpetualMetricsIdentity(market), readerState }, signal);
     retries.set(market.exchange, batch.retryAt);
+    const at = clock();
+    if (retries.size > 32) for (const [exchange, retryAt] of retries) if (retryAt <= at) retries.delete(exchange);
     for (const [key, expires] of batch.cached) cached.set(key, expires);
-    if (cached.size > 800) for (const [key, expires] of cached) if (expires <= clock() || cached.size > 800) cached.delete(key);
+    if (cached.size > 800) for (const [key, expires] of cached) if (expires <= at || cached.size > 800) cached.delete(key);
     return unwrapMarketRead(batch.reading);
   }, {
     retryAt: (market: PerpetualMarket) => retries.get(market.exchange) ?? 0,
@@ -111,6 +113,10 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
   funding.bitgetPage = (market, range, cursor, options) =>
     read<BitgetFundingPage>('perpetual.fundingPage', { ...historyContract(market, 'funding'), range, cursor }, options?.signal);
   const assets = new Map<string, FundamentalRow>();
+  const pruneExpiredAssets = () => {
+    const at = clock();
+    for (const [base, row] of assets) if (row.expiresAt <= at) assets.delete(base);
+  };
   const perpetual: RemotePerpetual = {
     epoch: () => client.epoch(),
     subscribe(receive, down) {
@@ -185,16 +191,17 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
                   return;
                 }
                 if (event.type === 'quotePatches') {
-                  const quotes: PerpetualQuote[] = [];
-                  const fundingTimes: (number | null)[] = [];
-                  const bookTimes: ([number, number] | null)[] = [];
-                  for (let i = 0; i < event.patches.length; i++) {
+                  const count = event.patches.length;
+                  const quotes = new Array<PerpetualQuote>(count);
+                  const fundingTimes = new Array<number | null>(count);
+                  const bookTimes = new Array<[number, number] | null>(count);
+                  for (let i = 0; i < count; i++) {
                     const [key, set, unset, bookTime, fundingTime] = event.patches[i]!;
                     const next = applyIpcPerpetualQuote(hydratedQuotes.get(key), set, unset);
                     hydratedQuotes.set(key, next);
-                    quotes.push(next);
-                    bookTimes.push(bookTime);
-                    fundingTimes.push(fundingTime ?? null);
+                    quotes[i] = next;
+                    bookTimes[i] = bookTime;
+                    fundingTimes[i] = fundingTime ?? null;
                   }
                   for (const key of event.removed) hydratedQuotes.delete(key);
                   receive({ type: 'quotes', quotes, removed: event.removed, bookTimes, fundingTimes });
@@ -206,6 +213,8 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
                 if (life.signal.aborted || myToken !== streamToken) return;
                 hydratedQuotes.clear();
                 cached.clear();
+                retries.clear();
+                pruneExpiredAssets();
                 clearInner();
                 down();
                 if (connecting) { downDuringOpen = true; return; }
@@ -238,6 +247,7 @@ export function createRemoteMonitor(client: MarketClient, clock: () => number = 
         life.abort();
         clearInner();
         hydratedQuotes.clear();
+        pruneExpiredAssets();
       };
     },
     execution(getQuote) {

@@ -215,6 +215,7 @@ export function createAnthropicMonitor({ store, gate = createBinanceGate(), fetc
     }
     candleSave.recovered();
     if (next && candles && !changed.length && next.data.length === candles.data.length) next.data = candles.data;
+    if (next !== candles) windows.clear();
     candles = next; progress = nextProgress; legErrors = errors; candlesRestored = false; candleError = null; replaceCandles = false;
   }
 
@@ -260,7 +261,7 @@ export function createAnthropicMonitor({ store, gate = createBinanceGate(), fetc
       return [every(ANTHROPIC_QUOTE_REFRESH_MS, '报价', refreshQuote), every(ANTHROPIC_CANDLE_REFRESH_MS, 'K 线', refreshCandles)];
     },
     /** Cuts the requests in flight short; the loops then end at their next stop check. */
-    stop(): void { stopping.abort(); },
+    stop(): void { stopping.abort(); windows.clear(); },
   };
 }
 export type AnthropicMonitor = ReturnType<typeof createAnthropicMonitor>;

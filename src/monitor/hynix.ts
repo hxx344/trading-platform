@@ -256,7 +256,7 @@ export function createHynixMonitor({ store, gate, fetchImpl = fetch, now = Date.
       return [every(HYNIX_QUOTE_REFRESH_MS, '报价', refreshQuote), every(HYNIX_CANDLE_REFRESH_MS, ' K 线', refreshCandles), every(FUNDING_REFRESH_MS, '资金费', funding.refresh)];
     },
     /** Cuts the requests in flight short; the loops then end at their next stop check. */
-    stop(): void { stopping.abort(); },
+    stop(): void { stopping.abort(); windows.clear(); },
   };
 }
 export type HynixMonitor = ReturnType<typeof createHynixMonitor>;

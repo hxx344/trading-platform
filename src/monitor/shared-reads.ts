@@ -1,7 +1,7 @@
 // Reads the public market service's monitor readers have in common. The oil card, the Anthropic card and the multi-exchange
 // comparison each read for themselves, and the spread collector already receives Binance marks over its sockets; inside one
 // process these overlap. Here:
-// - Binance fundingInfo is read once per 15 s for whoever asks (the oil card and the comparison's Binance row);
+// - Binance fundingInfo is read once per 60 s for whoever asks (the oil card and the comparison's Binance row);
 // - Hyperliquid's xyz metaAndAssetCtxs reply is kept with its receipt time, and each caller says how old a reply it accepts
 //   (the comparison 5 s, the Anthropic card 2 s because it dates its quote by the time it asked);
 // - Binance marks come from the collector's `!markPrice@arr` rows when both the mark and its funding fields arrived in the
@@ -11,15 +11,16 @@
 import type { BinanceGate } from '../vendor/anthropic-market.mjs';
 import type { PerpetualQuote } from '../vendor/perpetual-stream.mjs';
 import { boundedReply, BinanceCooldown } from './market-contract.ts';
+import { createBinanceFundingGuard, isBinanceFundingUrl, type BinanceFundingGuard } from './binance-funding-guard.ts';
 import { anySignal } from '../any-signal.mjs';
 
 export const HYPERLIQUID_INFO = 'https://api.hyperliquid.xyz/info';
 export const XYZ_CONTEXTS_BODY = JSON.stringify({ type: 'metaAndAssetCtxs', dex: 'xyz' });
-export const FUNDING_INFO_TTL_MS = 15_000, COLLECTED_MARK_MAX_AGE_MS = 6_000;
+export const FUNDING_INFO_TTL_MS = 60_000, COLLECTED_MARK_MAX_AGE_MS = 6_000;
 const REQUEST_TIMEOUT_MS = 10_000;
 
 export interface SharedMarketReads {
-  /** The Binance fundingInfo list, read at most 15 s ago. */
+  /** The Binance fundingInfo list, read at most 60 s ago. */
   fundingInfo(): Promise<unknown[]>;
   /** Hyperliquid xyz metaAndAssetCtxs, received at most `maxAgeMs` ago. A refused read rejects with the HTTP `status`. */
   xyzContexts(maxAgeMs: number): Promise<{ reply: unknown; receivedAt: number }>;
@@ -27,15 +28,19 @@ export interface SharedMarketReads {
   binanceMarks(symbols: readonly string[]): unknown[] | null;
 }
 
-export function createSharedMarketReads({ fetchImpl = fetch, now = Date.now, gate, quote, signal }: {
+export function createSharedMarketReads({ fetchImpl = fetch, now = Date.now, gate, fundingGuard = createBinanceFundingGuard({ now }), quote, signal }: {
   fetchImpl?: (url: string, init: RequestInit) => Promise<Response>; now?: () => number; gate: BinanceGate;
+  fundingGuard?: BinanceFundingGuard;
   quote: (exchange: string, symbol: string) => PerpetualQuote | undefined; signal: AbortSignal;
 }): SharedMarketReads {
   const kept = new Map<string, { value: unknown; at: number }>(), pending = new Map<string, Promise<unknown>>();
   async function request(url: string, init: RequestInit = {}): Promise<unknown> {
     const binance = new URL(url).hostname === 'fapi.binance.com';
     if (binance && now() < gate.until) throw new BinanceCooldown(gate.status);
+    const binanceFunding = binance && isBinanceFundingUrl(url);
+    if (binanceFunding) fundingGuard.beforeRequest('high');
     const response = boundedReply(await fetchImpl(url, { ...init, cache: 'no-store', signal: anySignal([signal], REQUEST_TIMEOUT_MS) }));
+    if (binanceFunding) fundingGuard.noteResponse(response, now());
     if (binance && (response.status === 429 || response.status === 418)) {
       gate.until = Math.max(gate.until, now() + (response.status === 418 ? 120_000 : 60_000)); gate.status = response.status;
     }

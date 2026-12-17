@@ -31,6 +31,7 @@ import { createVariationalSession, type VariationalSession } from '../monitor/va
 import { createVariationalFetch } from '../monitor/variational-transport.ts';
 import type { VariationalFetcher } from '../vendor/variational-market.mjs';
 import { createBinanceGate, type AnthropicFetcher } from '../vendor/anthropic-market.mjs';
+import { createBinanceFundingGuard } from '../monitor/binance-funding-guard.ts';
 import type { Exchange } from '../vendor/exchange-comparison.mjs';
 import { monitorMarkets, type MonitorConfig, type MonitorMarket } from './monitor-config.ts';
 
@@ -85,7 +86,7 @@ export function openMonitor(config: MonitorConfig, dir: string, { fetchImpl, now
     const archive = createFundingArchive(store, now);
     const base = { store, archive, ...(remote ? { readers: remote.rounds } : {}), ...(fetchImpl ? { fetchImpl } : {}), ...(now ? { now } : {}), ...(log ? { log } : {}) };
     // One Binance cooldown for everything that reads Binance from the same address (the Hynix quote and candles since M-2h too).
-    const gate = createBinanceGate(), options = { ...base, gate };
+    const gate = createBinanceGate(), fundingGuard = createBinanceFundingGuard({ ...(now ? { now } : {}) }), options = { ...base, gate, fundingGuard };
     const oil = config.oil ? createOilMonitor(options) : null, hynix = config.hynix ? createHynixMonitor(options) : null;
     const goldoil = config.goldoil ? createGoldOilMonitor(options) : null;
     const varFetch = oil ? variationalFetch ?? createVariationalFetch() : undefined;
@@ -93,7 +94,7 @@ export function openMonitor(config: MonitorConfig, dir: string, { fetchImpl, now
     const variational = oil ? (variationalSession ?? (varFetch ? createVariationalSession({ dir, fetcher: varFetch, ...(now ? { now } : {}), ...(log ? { log } : {}) }) : null)) : null;
     const exchanges = oil || hynix ? createExchangeReader({
       ...(remote && marketClient ? { remote: remote.comparison, epoch: () => marketClient.epoch() } : {}),
-      gate, archive, quoteStore: store, controlRevision: market => control.enabled(market) ? control.view(market).revision : null,
+      gate, fundingGuard, archive, quoteStore: store, controlRevision: market => control.enabled(market) ? control.view(market).revision : null,
       oilQuote: () => oil?.quote() ?? null, hynixQuote: () => hynix?.hyperliquidQuote() ?? null,
       ...(variational && varFetch ? { variationalSession: variational, variationalFetch: varFetch } : {}),
       ...(fetchImpl ? { fetchImpl } : {}), ...(now ? { now } : {}), ...(log ? { log } : {}), ...(WebSocketImpl ? { WebSocketImpl } : {}),
@@ -142,7 +143,7 @@ export function openMonitor(config: MonitorConfig, dir: string, { fetchImpl, now
       }
     }
     try {
-      const perpetual = config.perpetual ? createPerpetualMonitor({ ...(fetchImpl ? { fetchImpl } : {}), ...(now ? { now } : {}), ...(log ? { log } : {}), cache: perpetualCache, settlements, settlementError,
+      const perpetual = config.perpetual ? createPerpetualMonitor({ ...(fetchImpl ? { fetchImpl } : {}), ...(now ? { now } : {}), ...(log ? { log } : {}), fundingGuard, cache: perpetualCache, settlements, settlementError,
         ...(perpetualCache ? {} : { cacheUnavailable: `缓存库 ${PERPETUAL_CACHE_FILE} 打不开，市场指标、历史资金费、成交价历史与质量样本只存内存，重启后重新采集。` }),
         alerts: { store: opportunityStore, unavailableReason: opportunityUnavailable, notifications: alertHooks?.sendOpportunity ? {
           configured: () => Boolean(alertHooks.robot()), send: alertHooks.sendOpportunity,

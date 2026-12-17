@@ -26,7 +26,8 @@ import type { HyperliquidHynixQuote } from '../vendor/hynix-market.mjs';
 import type { HyperliquidHynixQuoteView } from './hynix.ts';
 import type { OilQuoteView } from './oil.ts';
 import { boundedReply, BinanceCooldown } from './market-contract.ts';
-import type { SharedMarketReads } from './shared-reads.ts';
+import { createBinanceFundingGuard, type BinanceFundingGuard } from './binance-funding-guard.ts';
+import { FUNDING_INFO_TTL_MS, type SharedMarketReads } from './shared-reads.ts';
 import {
   VARIATIONAL_STATS, parseVariationalOilQuote, readVariationalAuthenticatedMarks, readVariationalPublicFunding, withVariationalFunding,
   type VariationalFetcher, type VariationalPublicFunding,
@@ -72,9 +73,9 @@ export function exchangeError(error: unknown): string {
 // JSON parse errors quote the reply, so only their name is logged.
 const detail = (error: unknown): string => error instanceof SyntaxError ? error.name : (error instanceof Error ? error.message : String(error)).slice(0, 200);
 
-export function createExchangeReader({ gate, oilQuote, hynixQuote, variationalSession, variationalFetch, remote, shared: common, quoteStore, controlRevision, epoch, fetchImpl = fetch, now = Date.now, archive = createFundingArchive(undefined, now), WebSocketImpl, log = line => process.stderr.write(`${line}\n`) }: {
+export function createExchangeReader({ gate, fundingGuard, oilQuote, hynixQuote, variationalSession, variationalFetch, remote, shared: common, quoteStore, controlRevision, epoch, fetchImpl = fetch, now = Date.now, archive = createFundingArchive(undefined, now), WebSocketImpl, log = line => process.stderr.write(`${line}\n`) }: {
   /** The Binance cooldown shared with the collectors: everything reads Binance from the same address. */
-  gate: BinanceGate; remote?: RemoteComparison; archive?: FundingArchive;
+  gate: BinanceGate; fundingGuard?: BinanceFundingGuard; remote?: RemoteComparison; archive?: FundingArchive;
   /** Supplied by the executor only. The market service has no monitor database. */
   quoteStore?: Pick<MonitorStore, 'readState' | 'writeState'>;
   controlRevision?: (market: SpreadMarket) => number | null; epoch?: () => string | null;
@@ -88,10 +89,18 @@ export function createExchangeReader({ gate, oilQuote, hynixQuote, variationalSe
   fetchImpl?: ExchangeFetcher; now?: () => number; WebSocketImpl?: typeof WebSocket; log?: (line: string) => void;
 }) {
   const stopping = new AbortController();
-  const cache = new Map<string, { value: unknown; until: number; at: number; scope: string }>();
+  const binanceFunding = fundingGuard ?? createBinanceFundingGuard({ now });
+  const cache = new Map<string, { value: unknown; until: number; retainUntil: number; at: number; scope: string }>();
   const pending = new Map<string, { done: Promise<unknown>; scope: string }>();
 
-  async function request(url: string, init: RequestInit = {}): Promise<unknown> {
+  function pruneCache(at: number): void {
+    if (cache.size <= 32) return;
+    for (const [key, entry] of cache) {
+      if (at >= entry.retainUntil || at < entry.at) cache.delete(key);
+    }
+  }
+
+  const guardedFetch = binanceFunding.wrapFetch(async (url, init) => {
     const binance = new URL(url).hostname === 'fapi.binance.com';
     if (binance && now() < gate.until) throw new BinanceCooldown(gate.status);
     const signal = anySignal([stopping.signal, init.signal], REQUEST_TIMEOUT_MS);
@@ -99,11 +108,16 @@ export function createExchangeReader({ gate, oilQuote, hynixQuote, variationalSe
     if (binance && (response.status === 429 || response.status === 418)) {
       gate.until = Math.max(gate.until, now() + (response.status === 418 ? 120_000 : 60_000)); gate.status = response.status;
     }
+    return response;
+  }, { priority: 'high', mode: 'throw' });
+
+  async function request(url: string, init: RequestInit = {}): Promise<unknown> {
+    const response = await guardedFetch(url, init);
     if (!response.ok) { void response.body?.cancel().catch(() => undefined); throw new Error(`Exchange market HTTP ${response.status}`); }
     return response.json();
   }
   /** One value per key for `ttl`; concurrent callers share the request in flight; a failure is not kept. */
-  function shared<T>(key: string, ttl: number, load: () => Promise<T>, scope = ''): Promise<T> {
+  function shared<T>(key: string, ttl: number, load: () => Promise<T>, scope = '', retainMs = ttl): Promise<T> {
     const previous = cache.get(key);
     if (previous?.scope === scope && now() >= previous.at && now() < previous.until) return Promise.resolve(previous.value as T);
     const busy = pending.get(key);
@@ -111,7 +125,8 @@ export function createExchangeReader({ gate, oilQuote, hynixQuote, variationalSe
     const operation = Promise.resolve().then(load).then(value => {
       if (pending.get(key)?.done === operation && !stopping.signal.aborted) {
         const at = now();
-        cache.set(key, { value, until: at + ttl, at, scope });
+        cache.set(key, { value, until: at + ttl, retainUntil: at + Math.max(ttl, retainMs), at, scope });
+        pruneCache(at);
       }
       return value;
     }).finally(() => { if (pending.get(key)?.done === operation) pending.delete(key); });
@@ -120,7 +135,7 @@ export function createExchangeReader({ gate, oilQuote, hynixQuote, variationalSe
   }
   /** Catalogs: an expired one refreshes in the background, and is used meanwhile while no older than CATALOG_RETAIN_MS. */
   function retained<T>(key: string, load: () => Promise<T>): Promise<T> {
-    const previous = cache.get(key), refresh = shared(key, CATALOG_TTL_MS, load);
+    const previous = cache.get(key), refresh = shared(key, CATALOG_TTL_MS, load, '', CATALOG_RETAIN_MS);
     if (!previous || now() >= previous.at + CATALOG_RETAIN_MS) return refresh;
     refresh.catch(() => undefined);
     return Promise.resolve(previous.value as T);
@@ -237,7 +252,7 @@ export function createExchangeReader({ gate, oilQuote, hynixQuote, variationalSe
           if (!quote) throw new ExchangeReadError('尚未取得原油报价，后台正在采集');
           return binanceOilExchangeQuote(quote, quote.status === 'snapshot');
         }
-        const fundingInfo = optional(common ? common.fundingInfo() : shared('binance/funding', FUNDING_TTL_MS, async () => { const reply = await request('https://fapi.binance.com/fapi/v1/fundingInfo'); if (!Array.isArray(reply)) throw new Error('Invalid fundingInfo'); return reply as unknown[]; }));
+        const fundingInfo = optional(common ? common.fundingInfo() : shared('binance/funding', FUNDING_INFO_TTL_MS, async () => { const reply = await request('https://fapi.binance.com/fapi/v1/fundingInfo'); if (!Array.isArray(reply)) throw new Error('Invalid fundingInfo'); return reply as unknown[]; }));
         // Marks the spread collector received moments ago stand in for the two premiumIndex reads; otherwise read them.
         const rows = common?.binanceMarks([contracts.left, contracts.right]);
         if (rows) { try { return parseBinanceQuote(market, rows, await fundingInfo, now()); } catch { /* read premiumIndex instead */ } }
@@ -288,7 +303,7 @@ export function createExchangeReader({ gate, oilQuote, hynixQuote, variationalSe
   }
 
   const lighterMarkets = () => retained('lighter/markets', async () => parseLighterOilMarkets(await request(`${LIGHTER_ORIGIN}/api/v1/orderBookDetails`))) as Promise<LighterMarket[]>;
-  const primary = createMarketReaders({ gate, fetchImpl, now });
+  const primary = createMarketReaders({ gate, fundingGuard: binanceFunding, fetchImpl, now });
   const rawFunding: ReadFundingLeg = (market, exchange, side, range, signal) => {
     if (remote) return remote.history(market, exchange, side, range, signal);
     if (market === 'oil' && exchange === 'binance') return primary.oilFunding(side, range, signal);
@@ -364,11 +379,19 @@ export function createExchangeReader({ gate, oilQuote, hynixQuote, variationalSe
   type HistoryEntry = { value: ExchangeFundingHistory; until: number; failure: unknown };
   const histories = new Map<string, HistoryEntry>(), historyPending = new Map<string, Promise<HistoryEntry>>();
   const historyFailures = new Map<string, { until: number; error: unknown }>();
+  function pruneHistoryCaches(at: number): void {
+    for (const [k, v] of historyFailures) if (at >= v.until) historyFailures.delete(k);
+    if (histories.size > 16) {
+      for (const [k, v] of histories) if (at >= v.until) histories.delete(k);
+    }
+  }
   function readHistory(market: SpreadMarket, exchange: Exchange, key: string): Promise<HistoryEntry> {
+    const at = now();
+    pruneHistoryCaches(at);
     const previous = histories.get(key);
-    if (previous && now() < previous.until) return Promise.resolve(previous);
+    if (previous && at < previous.until) return Promise.resolve(previous);
     const held = previous ? undefined : historyFailures.get(key);
-    if (held && now() < held.until) return Promise.reject(held.error);
+    if (held && at < held.until) return Promise.reject(held.error);
     let operation = historyPending.get(key);
     if (!operation) {
       const deadline = anySignal([stopping.signal], FUNDING_HISTORY_DEADLINE_MS);
@@ -486,7 +509,15 @@ export function createExchangeReader({ gate, oilQuote, hynixQuote, variationalSe
       return entry.value;
     },
     /** Ends the requests in flight (at stopping). */
-    stop(): void { stopping.abort(); },
+    stop(): void {
+      stopping.abort();
+      cache.clear();
+      pending.clear();
+      histories.clear();
+      historyPending.clear();
+      historyFailures.clear();
+      lastFailure.clear();
+    },
   };
 }
 export type ExchangeReader = ReturnType<typeof createExchangeReader>;

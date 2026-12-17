@@ -10,6 +10,7 @@ import type { FundingHistoryRange } from '../vendor/exchange-funding-history.mjs
 import type { FundingSide } from './funding-archive.ts';
 
 import { boundedReply, BinanceCooldown, OIL_CANDLE_WINDOW_MS } from './market-contract.ts';
+import { createBinanceFundingGuard, type BinanceFundingGuard } from './binance-funding-guard.ts';
 import { GOLDOIL_CANDLE_MS, GOLDOIL_SYMBOLS, goldOilKlinePage, goldOilListing, pairGoldOilRows, parseGoldOilQuote, type GoldOilCandleRow, type GoldOilQuote } from './goldoil-market.ts';
 import { HYPERLIQUID_INFO, XYZ_CONTEXTS_BODY, type SharedMarketReads } from './shared-reads.ts';
 import { anySignal } from '../any-signal.mjs';
@@ -66,8 +67,10 @@ export function parseOilQuote(brentTicker: unknown, wtiTicker: unknown, fundingI
   return validateMarket({ source: 'Binance', currency: 'USDT', fetchedAt: new Date(Math.min(...sources)).toISOString(), brent, wti });
 }
 
-export function createMarketReaders({ fetchImpl = fetch, now = Date.now, gate = createBinanceGate(), shared, lifetime }: {
+export function createMarketReaders({ fetchImpl = fetch, now = Date.now, gate = createBinanceGate(), fundingGuard = createBinanceFundingGuard({ now }), shared, lifetime }: {
   fetchImpl?: AnthropicFetcher; now?: () => number; gate?: BinanceGate;
+  /** Dedicated Binance funding WAF & budget guard (/fapi/v1/fundingRate & /fapi/v1/fundingInfo). */
+  fundingGuard?: BinanceFundingGuard;
   /** The market service's reads in common with the comparison and the collector (./shared-reads.ts); absent, every read is its own. */
   shared?: SharedMarketReads;
   /** Stops the shared gold/oil catalog read when its owner closes. Individual callers cancel only their wait. */
@@ -89,14 +92,16 @@ export function createMarketReaders({ fetchImpl = fetch, now = Date.now, gate = 
   };
   const oilFetcher = (signal: AbortSignal): AnthropicFetcher => {
     const read = fetcher(signal);
-    return async (url, init) => {
+    const base: AnthropicFetcher = async (url, init) => {
       if (now() < gate.until) throw new BinanceCooldown(gate.status);
       const response = await read(url, init);
       if (response.status === 429 || response.status === 418) {
         gate.until = Math.max(gate.until, now() + (response.status === 418 ? 120_000 : 60_000)); gate.status = response.status;
       }
+      if (!response.ok) void response.body?.cancel().catch(() => undefined);
       return response;
     };
+    return fundingGuard.wrapFetch(base, { priority: 'high', mode: 'throw' });
   };
   async function oilQuote(signal: AbortSignal): Promise<OilMarket> {
     const options = { fetcher: oilFetcher(signal), timeout: 10_000 };

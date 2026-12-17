@@ -38,6 +38,10 @@ export function createServiceLog({ file, now = Date.now }: { file: string; now?:
   const pending: { text: string; at: number; level: LogLevel }[] = [];
   const expired = db.prepare('DELETE FROM lines WHERE at < ?');
   const excess = db.prepare('DELETE FROM lines WHERE level = ? AND id <= (SELECT id FROM lines WHERE level = ? ORDER BY id DESC LIMIT 1 OFFSET ?)');
+  const selectAll = db.prepare('SELECT id, at, level, text FROM lines ORDER BY id DESC LIMIT ?');
+  const selectAllBefore = db.prepare('SELECT id, at, level, text FROM lines WHERE id < ? ORDER BY id DESC LIMIT ?');
+  const selectProblems = db.prepare("SELECT id, at, level, text FROM lines WHERE level IN ('alert', 'problem') ORDER BY id DESC LIMIT ?");
+  const selectProblemsBefore = db.prepare("SELECT id, at, level, text FROM lines WHERE id < ? AND level IN ('alert', 'problem') ORDER BY id DESC LIMIT ?");
   let timer: NodeJS.Timeout | undefined;
 
   function flush(forcePrune = false): void {
@@ -101,9 +105,9 @@ export function createServiceLog({ file, now = Date.now }: { file: string; now?:
     page({ filter = 'all', before = null, limit = 100 }: { filter?: LogFilter; before?: number | null; limit?: number }): { items: LogRow[]; next: string | null; pendingWrites?: number } {
       try { flush(); } catch { /* Reads stay available while the journal copy cannot write. */ }
       const size = Math.max(1, Math.min(PAGE_MAX, Math.floor(limit)));
-      const where = [...(before === null ? [] : ['id < ?']), ...(filter === 'problems' ? ["level IN ('alert', 'problem')"] : [])];
-      const rows = db.prepare(`SELECT id, at, level, text FROM lines ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`)
-        .all(...(before === null ? [] : [before]), size + 1) as { id: number; at: number; level: LogLevel; text: string }[];
+      const rows = (before === null
+        ? (filter === 'problems' ? selectProblems : selectAll).all(size + 1)
+        : (filter === 'problems' ? selectProblemsBefore : selectAllBefore).all(before, size + 1)) as { id: number; at: number; level: LogLevel; text: string }[];
       const items = rows.slice(0, size).map(row => ({ id: String(row.id), at: row.at, level: row.level, text: row.text }));
       return { items, next: rows.length > size ? items.at(-1)!.id : null, ...(pending.length ? { pendingWrites: pending.length } : {}) };
     },

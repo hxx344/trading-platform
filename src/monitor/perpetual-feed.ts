@@ -2,6 +2,7 @@
 // Subscribers receive a baseline and bounded incremental batches. Receipt in another process never timestamps a book.
 import { EXCHANGES, createSubscriptions, discoverMarkets, getControlResponse, parseMessage, type PerpetualRequestOptions, type PerpetualSpec, type PerpetualVenue } from '../vendor/perpetual-exchanges.mjs';
 import { carryBybitFunding, fundingRateSourceAt, MAX_FUTURE_MS, mergePerpetualQuote, perpetualPriceIdentity, withMarketMetadata, type PerpetualExchange, type PerpetualMarket, type PerpetualQuote, type PerpetualUpdate } from '../vendor/perpetual-stream.mjs';
+import { createHash } from 'node:crypto';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { anySignal } from '../any-signal.mjs';
 import { LowLatencyWebSocket } from '../live/low-latency-ws.ts';
@@ -61,14 +62,32 @@ export type FeedEvent =
 export type SubscribeFeed = (receive: (event: FeedEvent) => void, down: () => void) => () => void;
 
 const BATCH_SIZE = 256;
+const SWEEP_INTERVAL_MS = 30_000;
+const DISCOVERY_STAGGER_MS = 2_000;
 const reason = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 200);
+
+function catalogSignature(markets: readonly PerpetualMarket[]): string {
+  const sorted = [...markets].sort((left, right) => (left.symbol < right.symbol ? -1 : left.symbol > right.symbol ? 1 : 0));
+  const hash = createHash('sha256');
+  for (const market of sorted) {
+    const clean: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(market)) {
+      if (!CATALOG_FIELDS.has(key)) clean[key] = value;
+    }
+    hash.update(JSON.stringify(clean));
+    hash.update('\n');
+  }
+  return hash.digest('hex');
+}
 
 export function createPerpetualFeed({
   exchanges = EXCHANGES, discover = discoverMarkets, subscriptions = createSubscriptions, parse = parseMessage, control = getControlResponse,
   fetchImpl, WebSocketImpl = LowLatencyWebSocket as unknown as PerpetualSocketFactory, now: clock = Date.now, log = line => process.stderr.write(`${line}\n`),
-  retryMs = 5_000, discoveryIntervalMs = PERPETUAL_DISCOVERY_MS, observationIntervalMs = PERPETUAL_OBSERVATION_MS,
+  staleAfterMs = 30_000, retryMs = 5_000, discoveryIntervalMs = PERPETUAL_DISCOVERY_MS, observationIntervalMs = PERPETUAL_OBSERVATION_MS,
   watchdogIntervalMs = 10_000, quoteTimeoutMs = 45_000,
 }: PerpetualFeedOptions = {}) {
+  const bookSideTtlMs = Math.max(staleAfterMs * 4, 120_000);
+  const deadQuoteTtlMs = Math.max(staleAfterMs * 20, 600_000);
   // A sparse update can clear or replace the next batch's funding observation before
   // publication. The current batch must retain its own connection until it is retired.
   const committedFunding = new Map<string, FundingObservation>();
@@ -82,25 +101,40 @@ export function createPerpetualFeed({
   let running = false;
   let connectionId = 0;
   let observationTimer: ReturnType<typeof setInterval> | undefined, refreshTimer: ReturnType<typeof setInterval> | undefined;
+  let flushHandle: ReturnType<typeof setImmediate> | undefined;
+  let venuesDirty = true;
+  let lastSweepAt = 0;
 
   const delay = monitorEventLoopDelay({ resolution: 20 });
   let sampledAt = performance.now(), cpu = process.cpuUsage(), messages = 0, health: FeedHealth | undefined;
-  function sampleHealth(): void {
+  function sampleHealth(): boolean {
     const at = performance.now(), elapsed = at - sampledAt;
-    if (!running || elapsed < 5000) return;
+    if (!running || elapsed < 5000) return false;
     const usage = process.cpuUsage(cpu);
     health = { sampledAt: clock(), cpuPercent: (usage.user + usage.system) / (elapsed * 10),
       eventLoopP99Ms: delay.percentile(99) / 1e6, messagesPerSecond: Math.round(messages * 1000 / elapsed), rssMb: process.memoryUsage.rss() / 1048576 };
     sampledAt = at; cpu = process.cpuUsage(); messages = 0; delay.reset();
+    return true;
   }
   function publish(event: FeedEvent): void { for (const listener of listeners) listener(event); }
-  function publishVenues(emit: (event: FeedEvent) => void = publish): void {
-    const online = new Set([...connections].filter(connection => connection.socket?.readyState === 1).map(connection => connection.exchange));
-    sampleHealth();
-    emit({ type: 'venues', ...(health ? { health } : {}), connections: connections.size, venues: [...states.values()].map(state => ({
-      id: state.id, name: state.name, kind: state.kind, marketCount: state.marketCount, lastMessageAt: state.lastMessageAt,
-      error: state.error || state.snapshotError || null, reconnects: state.reconnects, sourceLagMs: state.sourceLagMs, sourceLagObservedAt: state.sourceLagObservedAt, rejectedFuture: state.rejectedFuture, lastProtocolError: state.lastProtocolError, online: online.has(state.id),
-    })) });
+  function onlineExchanges(): Set<string> {
+    const online = new Set<string>();
+    for (const connection of connections) if (connection.socket?.readyState === 1) online.add(connection.exchange);
+    return online;
+  }
+  function publishVenues(emit: (event: FeedEvent) => void = publish, force = true): void {
+    const healthUpdated = sampleHealth();
+    if (!force && !venuesDirty && !healthUpdated) return;
+    if (emit === publish) venuesDirty = false;
+    const online = onlineExchanges();
+    const venues: FeedVenue[] = [];
+    for (const state of states.values()) {
+      venues.push({
+        id: state.id, name: state.name, kind: state.kind, marketCount: state.marketCount, lastMessageAt: state.lastMessageAt,
+        error: state.error || state.snapshotError || null, reconnects: state.reconnects, sourceLagMs: state.sourceLagMs, sourceLagObservedAt: state.sourceLagObservedAt, rejectedFuture: state.rejectedFuture, lastProtocolError: state.lastProtocolError, online: online.has(state.id),
+      });
+    }
+    emit({ type: 'venues', ...(health ? { health } : {}), connections: connections.size, venues });
   }
   function publishMarkets(exchange: string, values: PerpetualMarket[], emit: (event: FeedEvent) => void): void {
     for (let index = 0; index < values.length; index += BATCH_SIZE) {
@@ -118,11 +152,18 @@ export function createPerpetualFeed({
       if (quote) {
         updated.push(quote);
         const observation = committedFunding.get(key);
-        active ??= new Set([...connections].filter(c => !c.closed && c.socket?.readyState === 1).map(c => c.id));
-        fundingTimes.push(observation && observation.sourceAt !== null && active.has(observation.connectionId)
-          && observation.sourceAt === fundingRateSourceAt(quote) && observation.sourceAt <= observation.receivedAt + 1_000
-          && quote.fundingAt === Math.min(observation.sourceAt, observation.receivedAt)
-          && quote.fundingRate === observation.rate ? observation.sourceAt : null);
+        if (observation && observation.sourceAt !== null) {
+          if (!active) {
+            active = new Set<number>();
+            for (const c of connections) if (!c.closed && c.socket?.readyState === 1) active.add(c.id);
+          }
+          fundingTimes.push(active.has(observation.connectionId)
+            && observation.sourceAt === fundingRateSourceAt(quote) && observation.sourceAt <= observation.receivedAt + 1_000
+            && quote.fundingAt === Math.min(observation.sourceAt, observation.receivedAt)
+            && quote.fundingRate === observation.rate ? observation.sourceAt : null);
+        } else {
+          fundingTimes.push(null);
+        }
         const owner = sides.get(key);
         const bid = owner?.bid, ask = owner?.ask;
         // Display timestamps may use local receipt for sources without a clock. Only original exchange times qualify for execution.
@@ -135,21 +176,95 @@ export function createPerpetualFeed({
   }
   const venue = (exchange: string): VenueState => states.get(exchange)!;
   function changedQuote(key: string, quote: PerpetualQuote): void { quotes.set(key, quote); dirty.add(key); }
+  function evictQuote(key: string, exchange: string, symbol: string): void {
+    quotes.delete(key);
+    pendingQuotes.delete(key);
+    pendingCatalogRevs.delete(key);
+    committedFunding.delete(key);
+    sides.delete(key);
+    states.get(exchange)?.funding.delete(symbol);
+    dirty.add(key);
+  }
+  function cancelFlush(): void {
+    if (flushHandle !== undefined) {
+      clearImmediate(flushHandle);
+      flushHandle = undefined;
+    }
+  }
+  function drainDirty(syncAll: boolean): void {
+    if (syncAll) {
+      cancelFlush();
+      if (dirty.size) { publishQuotes(dirty, publish); dirty.clear(); }
+      return;
+    }
+    if (!dirty.size) return;
+    if (dirty.size <= BATCH_SIZE) {
+      publishQuotes(dirty, publish);
+      dirty.clear();
+      return;
+    }
+    // 生产大批量脏报价按每批 256 条切分到后续 event loop 回合，避免单次 observe 同步序列化数千条报价拉高 p99。
+    const chunk: string[] = [];
+    for (const key of dirty) {
+      chunk.push(key);
+      dirty.delete(key);
+      if (chunk.length >= BATCH_SIZE) break;
+    }
+    publishQuotes(chunk, publish);
+    if (dirty.size > 0 && flushHandle === undefined) {
+      flushHandle = setImmediate(() => {
+        flushHandle = undefined;
+        if (running) drainDirty(false);
+      });
+      flushHandle.unref?.();
+    }
+  }
+  function sweepStale(now: number): void {
+    if (now >= lastSweepAt && now - lastSweepAt < SWEEP_INTERVAL_MS) return;
+    lastSweepAt = now;
+    const online = onlineExchanges();
+    for (const [key, quote] of quotes) {
+      if (quote.delistingAt != null && quote.delistingAt <= now) {
+        evictQuote(key, quote.exchange, quote.symbol);
+        continue;
+      }
+      if (online.has(quote.exchange)) {
+        const latest = Math.max(quote.bidAskAt ?? -Infinity, quote.markAt ?? -Infinity, quote.fundingAt ?? -Infinity);
+        const activity = Number.isFinite(latest) ? latest : quote.receivedAt;
+        if (Number.isFinite(activity) && now - activity >= deadQuoteTtlMs) {
+          evictQuote(key, quote.exchange, quote.symbol);
+          continue;
+        }
+      }
+      const owner = sides.get(key);
+      if (owner) {
+        let pruned = false;
+        if (owner.bid && now - owner.bid.at > bookSideTtlMs) { delete owner.bid; pruned = true; }
+        if (owner.ask && now - owner.ask.at > bookSideTtlMs) { delete owner.ask; pruned = true; }
+        if (pruned) {
+          if (!owner.bid && !owner.ask) sides.delete(key);
+          dirty.add(key);
+        }
+      }
+    }
+  }
   function observe(): void {
+    const now = clock();
     // Directory metadata may change after receipt but before this commit; skip re-applying when catalogRev is unchanged.
     for (const [key, quote] of pendingQuotes) {
       const st = states.get(quote.exchange);
       const committed = st && pendingCatalogRevs.get(key) === st.catalogRev
         ? quote
-        : withMarketMetadata(quote, st?.markets?.get(quote.symbol), clock());
+        : withMarketMetadata(quote, st?.markets?.get(quote.symbol), now);
       const observation = st?.funding.get(quote.symbol);
       if (observation) committedFunding.set(key, observation);
       else committedFunding.delete(key);
       changedQuote(key, committed);
     }
     pendingQuotes.clear(); pendingCatalogRevs.clear();
-    publishQuotes(dirty, publish); dirty.clear();
-    publishVenues();
+    sweepStale(now);
+    drainDirty(observationIntervalMs <= 0);
+    publishVenues(publish, false);
   }
   const later = (fn: () => void, ms: number): ReturnType<typeof setTimeout> => {
     const timer = setTimeout(() => { timers.delete(timer); if (running) fn(); }, ms);
@@ -166,14 +281,19 @@ export function createPerpetualFeed({
     const context = structuredClone(spec.context ?? {});
     const pollHost = new URL(spec.url).host;
     let pollCursor = 0;
+    const polledAt = new Map<string, number>();
     if (spec.poll && !pollBudgets.has(pollHost)) pollBudgets.set(pollHost, { startedAt: clock(), sent: 0, nextAt: 0, blockedUntil: 0, failures: 0 });
-    const clear = () => { for (const timer of connection.timers) { clearTimeout(timer); clearInterval(timer); timers.delete(timer); } connections.delete(connection); };
+    const clear = () => { for (const timer of connection.timers) { clearTimeout(timer); clearInterval(timer); timers.delete(timer); } connections.delete(connection); polledAt.clear(); };
     const scheduleTask = (fn: () => void, ms: number) => { const timer = later(() => { connection.timers.delete(timer); if (!connection.closed) fn(); }, ms); connection.timers.add(timer); return timer; };
     connection.dispose = () => {
       connection.closed = true; clear(); connection.snapshotController?.abort();
       try { connection.socket?.close(); } catch { /* already closed */ }
       if (!running) return;
+      venuesDirty = true;
       const lost = new Set<string>();
+      for (const [symbol, saved] of state.funding) {
+        if (saved.connectionId === connection.id) state.funding.delete(symbol);
+      }
       for (const [key, saved] of committedFunding) {
         if (saved.connectionId === connection.id) {
           committedFunding.delete(key);
@@ -187,22 +307,24 @@ export function createPerpetualFeed({
         if (!owner.bid && !owner.ask) sides.delete(key);
         lost.add(key);
       }
+      for (const key of lost) dirty.delete(key);
       publishQuotes(lost, publish);
     };
     const fail = (message: string) => {
       if (connection.closed) return;
-      state.error = message; state.reconnects++; connection.dispose(); publishVenues();
+      state.error = message; state.reconnects++; venuesDirty = true; connection.dispose(); publishVenues();
       if (running) later(() => connect(exchange, spec, attempt + 1), Math.min(60_000, retryMs * 2 ** Math.min(attempt, 4)) + Math.floor(Math.random() * retryMs / 4));
     };
     const acceptUpdates = (updates: PerpetualUpdate[], now: number, transport: 'ws' | 'rest' = 'ws') => {
       for (const update of updates) {
         if (update.exchange !== exchange) continue;
         if (Number.isFinite(update.sourceTime)) {
-          state.sourceLagMs = now - update.sourceTime!; state.sourceLagObservedAt = now;
+          state.sourceLagMs = now - update.sourceTime!; state.sourceLagObservedAt = now; venuesDirty = true;
           if (state.sourceLagMs < -MAX_FUTURE_MS) { state.rejectedFuture++; state.error = '行情时间领先服务器，请检查服务器时钟。'; }
         }
         const key = `${exchange}:${update.symbol}`, previous = pendingQuotes.get(key) ?? quotes.get(key);
         const market = state.markets?.get(update.symbol);
+        if (market?.delistingAt != null && market.delistingAt <= now) continue;
         const next = mergePerpetualQuote(previous, transport === 'rest' ? { ...update, transport } : update, now, market?.fundingIntervalHours);
         if (next && next !== previous) {
           const source = Number.isSafeInteger(update.sourceTime) && update.sourceTime! > 0 ? update.sourceTime! : null;
@@ -213,21 +335,24 @@ export function createPerpetualFeed({
           else if (next.fundingAt !== previous?.fundingAt || next.fundingRate !== previous?.fundingRate || fundingSource !== fundingRateSourceAt(previous)) {
             state.funding.set(update.symbol, { rate: next.fundingRate, connectionId: connection.id, sourceAt: fundingSource, receivedAt: now, transport });
           }
-          let owner = sides.get(key);
-          if (!owner) { owner = {}; sides.set(key, owner); }
-          if (update.bid != null && update.bid === next.bid && next.bidAt === stamped) {
-            if (owner.bid) { owner.bid.connection = connection; owner.bid.at = stamped; owner.bid.source = source; }
-            else owner.bid = { connection, at: stamped, source };
+          if (update.bid != null || update.ask != null) {
+            let owner = sides.get(key);
+            if (update.bid != null && update.bid === next.bid && next.bidAt === stamped) {
+              if (!owner) { owner = {}; sides.set(key, owner); }
+              if (owner.bid) { owner.bid.connection = connection; owner.bid.at = stamped; owner.bid.source = source; }
+              else owner.bid = { connection, at: stamped, source };
+            }
+            if (update.ask != null && update.ask === next.ask && next.askAt === stamped) {
+              if (!owner) { owner = {}; sides.set(key, owner); }
+              if (owner.ask) { owner.ask.connection = connection; owner.ask.at = stamped; owner.ask.source = source; }
+              else owner.ask = { connection, at: stamped, source };
+            }
+            if (owner && !owner.bid && !owner.ask) sides.delete(key);
           }
-          if (update.ask != null && update.ask === next.ask && next.askAt === stamped) {
-            if (owner.ask) { owner.ask.connection = connection; owner.ask.at = stamped; owner.ask.source = source; }
-            else owner.ask = { connection, at: stamped, source };
-          }
-          if (!owner.bid && !owner.ask) sides.delete(key);
           pendingQuotes.set(key, withMarketMetadata(next, market, now));
           pendingCatalogRevs.set(key, state.catalogRev);
           if (transport === 'ws') connection.lastQuoteAt = now;
-          state.lastMessageAt = now; state.error = null; attempt = 0;
+          state.lastMessageAt = now; state.error = null; attempt = 0; venuesDirty = true;
           if (observationIntervalMs <= 0) observe();
         }
       }
@@ -236,34 +361,64 @@ export function createPerpetualFeed({
       const controller = new AbortController(); connection.snapshotController = controller;
       try {
         const updates = await spec.snapshot!({ signal: anySignal([controller.signal], SNAPSHOT_TIMEOUT_MS), now: clock(), ...(fetchImpl ? { fetchImpl } : {}) });
-        if (running && !connection.closed) { acceptUpdates(updates, clock(), 'rest'); state.snapshotError = null; }
-      } catch { if (running && !connection.closed) state.snapshotError = '盘口补充快照暂不可用，正在重试。'; }
+        if (running && !connection.closed) { acceptUpdates(updates, clock(), 'rest'); if (state.snapshotError !== null) { state.snapshotError = null; venuesDirty = true; } }
+      } catch { if (running && !connection.closed) { state.snapshotError = '盘口补充快照暂不可用，正在重试。'; venuesDirty = true; } }
       finally { if (running && !connection.closed) scheduleTask(() => { void requestSnapshot(); }, spec.snapshotIntervalMs ?? 10_000); }
     };
     const poll = () => {
       const plan = spec.poll!, started = clock(), messages = plan.messages, budget = pollBudgets.get(pollHost)!;
       if (budget.blockedUntil > started) { scheduleTask(poll, budget.blockedUntil - started); return; }
       let remaining = messages.length;
+      const pollCooldownMs = Math.min(plan.intervalMs ?? 30_000, staleAfterMs);
       const next = () => {
         const now = clock();
         if (budget.blockedUntil > now) { scheduleTask(poll, budget.blockedUntil - now); return; }
         if (plan.maxPerMinute && budget.nextAt > now) { scheduleTask(next, budget.nextAt - now); return; }
         if (now < budget.startedAt || now - budget.startedAt >= 60_000) { budget.startedAt = now; budget.sent = 0; }
         if (plan.maxPerMinute && budget.sent >= plan.maxPerMinute) { scheduleTask(poll, Math.max(100, budget.startedAt + 60_000 - now)); return; }
-        while (remaining > 0) {
-          const message = messages[pollCursor++ % messages.length]!; remaining--;
-          const symbol = message.request?.payload?.coin, quote = pendingQuotes.get(`${exchange}:${symbol}`) ?? quotes.get(`${exchange}:${symbol}`);
-          // A book still fresh from the stream needs no auxiliary read.
-          if (plan.staleBookAfterMs && quote && (quote.bid ?? 0) > 0 && (quote.ask ?? 0) >= quote.bid! && Number.isFinite(quote.bidAskAt)
-            && quote.bidAskAt! >= now - plan.staleBookAfterMs && quote.bidAskAt! <= now + MAX_FUTURE_MS) continue;
+        let picked: number | null = null;
+        if (plan.staleBookAfterMs) {
+          // 优先补救缺失盘口，再补 >staleAfterMs 的过期盘口（最老优先），最后补 >staleBookAfterMs 的老化盘口；刚补过的空盘口短冷却避免饿死其他合约。
+          let bestTier = Infinity, bestAge = Infinity;
+          for (let offset = 0; offset < messages.length; offset++) {
+            const idx = (pollCursor + offset) % messages.length;
+            const message = messages[idx]!;
+            const symbol = message.request?.payload?.coin;
+            const quote = symbol ? (pendingQuotes.get(`${exchange}:${symbol}`) ?? quotes.get(`${exchange}:${symbol}`)) : undefined;
+            const hasBook = !!(quote && (quote.bid ?? 0) > 0 && (quote.ask ?? 0) >= quote.bid! && Number.isFinite(quote.bidAskAt) && quote.bidAskAt! <= now + MAX_FUTURE_MS);
+            if (hasBook && quote!.bidAskAt! >= now - plan.staleBookAfterMs) continue;
+            const lastPoll = symbol ? polledAt.get(symbol) : undefined;
+            if (lastPoll !== undefined && now >= lastPoll && now - lastPoll < pollCooldownMs) continue;
+            const tier = !hasBook ? 0 : quote!.bidAskAt! < now - staleAfterMs ? 1 : 2;
+            const age = hasBook ? quote!.bidAskAt! : offset;
+            if (tier < bestTier || (tier === bestTier && age < bestAge)) {
+              bestTier = tier;
+              bestAge = age;
+              picked = idx;
+              if (tier === 0 && offset === 0) break;
+            }
+          }
+          if (picked === null) { remaining = 0; }
+          else { pollCursor = (picked + 1) % messages.length; remaining--; }
+        } else if (remaining > 0) {
+          picked = pollCursor++ % messages.length;
+          remaining--;
+        }
+        if (picked !== null) {
+          const message = messages[picked]!;
+          const symbol = message.request?.payload?.coin;
           try {
             send(connection, message); budget.sent++;
+            if (symbol && plan.staleBookAfterMs) polledAt.set(symbol, now);
             if (plan.maxPerMinute) budget.nextAt = now + Math.ceil(60_000 / plan.maxPerMinute);
           } catch { fail('WebSocket 快照请求失败，正在重连。'); return; }
-          break;
         }
-        if (remaining > 0) scheduleTask(next, plan.sendIntervalMs ?? 100);
-        else scheduleTask(poll, Math.max(plan.sendIntervalMs ?? 100, (plan.intervalMs ?? 10_000) - (clock() - started)));
+        if (remaining > 0) {
+          const wait = plan.maxPerMinute ? Math.max(plan.sendIntervalMs ?? 100, budget.nextAt - now) : (plan.sendIntervalMs ?? 100);
+          scheduleTask(next, wait);
+        } else {
+          scheduleTask(poll, Math.max(plan.sendIntervalMs ?? 100, (plan.intervalMs ?? 10_000) - (clock() - started)));
+        }
       };
       if (messages.length) next();
     };
@@ -358,27 +513,27 @@ export function createPerpetualFeed({
           return old && confirmedListing(old.listedAt, clock()) && !confirmedListing(market.listedAt, clock()) && perpetualPriceIdentity(old) === perpetualPriceIdentity(market)
             ? { ...market, listedAt: old.listedAt } : market;
         });
+        const now = clock();
         const identities = new Map(markets.map(market => [market.symbol, market]));
-        const relisted = (market: PerpetualMarket) => listingChanged(confirmedListing(previous?.get(market.symbol)?.listedAt, clock()), confirmedListing(market.listedAt, clock()));
-        const signature = JSON.stringify([...markets].sort((left, right) => (left.symbol < right.symbol ? -1 : left.symbol > right.symbol ? 1 : 0)), (key, value) => CATALOG_FIELDS.has(key) ? undefined : value);
+        const relisted = (market: PerpetualMarket) => listingChanged(confirmedListing(previous?.get(market.symbol)?.listedAt, now), confirmedListing(market.listedAt, now));
+        const signature = catalogSignature(markets);
         const newGeneration = signature !== state.signature;
         state.markets = identities;
         state.catalogRev++;
+        venuesDirty = true;
         publishMarkets(exchange, markets, publish);
         for (const [key, quote] of quotes) {
           if (quote.exchange !== exchange) continue;
           const market = identities.get(quote.symbol);
-          if (newGeneration && (!market || quote.base !== market.base || quote.quoteCurrency !== market.quoteCurrency
+          if (!market || (market.delistingAt != null && market.delistingAt <= now) || (newGeneration && (quote.base !== market.base || quote.quoteCurrency !== market.quoteCurrency
             || (quote.multiplier ?? 1) !== (market.multiplier ?? 1) || (market.contractUnit && market.contractUnit !== quote.contractUnit)
             || (market.comparable === false && quote.comparable !== false)
-            || quote.historyIdentity !== perpetualPriceIdentity(market) || relisted(market))) {
-            quotes.delete(key); committedFunding.delete(key); sides.delete(key); dirty.add(key);
+            || quote.historyIdentity !== perpetualPriceIdentity(market) || relisted(market)))) {
+            evictQuote(key, exchange, quote.symbol);
             continue;
           }
-          if (market) {
-            const current = withMarketMetadata(quote, market, clock());
-            if (current !== quote) changedQuote(key, current);
-          }
+          const current = withMarketMetadata(quote, market, now);
+          if (current !== quote) changedQuote(key, current);
         }
         if (!newGeneration) { if (observationIntervalMs <= 0) observe(); return; }
         for (const [key, quote] of pendingQuotes) {
@@ -420,7 +575,8 @@ export function createPerpetualFeed({
   }
 
   function stop(): void {
-    running = false; delay.disable(); health = undefined;
+    running = false; delay.disable(); health = undefined; venuesDirty = true; lastSweepAt = 0;
+    cancelFlush();
     clearInterval(observationTimer); clearInterval(refreshTimer);
     for (const timer of timers) clearTimeout(timer);
     timers.clear();
@@ -431,18 +587,24 @@ export function createPerpetualFeed({
     states = fresh();
   }
   return {
-    online: (exchange: string) => [...connections].some(item => item.exchange === exchange && item.socket?.readyState === 1),
+    online(exchange: string): boolean {
+      for (const item of connections) if (item.exchange === exchange && item.socket?.readyState === 1) return true;
+      return false;
+    },
     quote: (exchange: string, symbol: string) => quotes.get(`${exchange}:${symbol}`),
     market: (exchange: string, symbol: string) => states.get(exchange)?.markets?.get(symbol),
     /** Committed public funding quotes from online venues, matching the monitor's live feed. */
     liveFundingQuotes(): PerpetualQuote[] {
-      const online = new Set([...connections].filter(item => item.socket?.readyState === 1).map(item => item.exchange));
-      return [...quotes.values()].filter(quote => online.has(quote.exchange));
+      const online = onlineExchanges();
+      const out: PerpetualQuote[] = [];
+      for (const quote of quotes.values()) if (online.has(quote.exchange)) out.push(quote);
+      return out;
     },
     fundingView() {
-      const open = [...connections].filter(item => item.socket?.readyState === 1);
-      const online = new Set(open.map(item => item.exchange));
-      const active = new Set(open.map(item => item.id));
+      const online = new Set<string>(), active = new Set<number>();
+      for (const item of connections) {
+        if (item.socket?.readyState === 1) { online.add(item.exchange); active.add(item.id); }
+      }
       return Array.from(states.values(), state => ({
         id: state.id, name: state.name, online: online.has(state.id), failed: state.error !== null,
         contracts: Array.from(state.markets?.values() ?? [], market => {
@@ -460,12 +622,23 @@ export function createPerpetualFeed({
       emit({ type: 'reset' });
       for (const state of states.values()) if (state.markets) publishMarkets(state.id, [...state.markets.values()], emit);
       publishQuotes(quotes.keys(), emit);
-      publishVenues(emit);
+      publishVenues(emit, true);
       if (!running) {
         running = true; cpu = process.cpuUsage(); sampledAt = performance.now(); messages = 0; delay.reset(); delay.enable();
         if (observationIntervalMs > 0) { observationTimer = setInterval(observe, observationIntervalMs); observationTimer.unref?.(); }
         for (const id of states.keys()) void refresh(id);
-        refreshTimer = setInterval(() => { for (const id of states.keys()) void refresh(id); }, discoveryIntervalMs);
+        refreshTimer = setInterval(() => {
+          if (states.size > 1 && discoveryIntervalMs >= 60_000) {
+            let idx = 0;
+            for (const id of states.keys()) {
+              const offset = idx++ * DISCOVERY_STAGGER_MS;
+              if (offset === 0) void refresh(id);
+              else later(() => { void refresh(id); }, offset);
+            }
+          } else {
+            for (const id of states.keys()) void refresh(id);
+          }
+        }, discoveryIntervalMs);
         refreshTimer.unref?.();
       }
       return () => { if (listeners.delete(emit) && !listeners.size) stop(); };

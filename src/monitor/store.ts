@@ -26,7 +26,7 @@ export interface CandleWrite<Row = AnthropicCandleRow> {
 export function createMonitorStore({ file, now = Date.now }: { file: string; now?: () => number }) {
   const db = new DatabaseSync(file);
   try {
-    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000; PRAGMA cache_size=-512; PRAGMA temp_store=FILE;
+    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000; PRAGMA cache_size=-512; PRAGMA temp_store=FILE; PRAGMA journal_size_limit=4194304;
     CREATE TABLE IF NOT EXISTS anthropic_candles (time INTEGER PRIMARY KEY, binance REAL, xyz REAL, io REAL, rh REAL);
     CREATE TABLE IF NOT EXISTS oil_candles (time INTEGER PRIMARY KEY, brent REAL, wti REAL);
     CREATE TABLE IF NOT EXISTS goldoil_candles (time INTEGER PRIMARY KEY, xau REAL, wti REAL, brent REAL);
@@ -57,6 +57,20 @@ export function createMonitorStore({ file, now = Date.now }: { file: string; now
   const pruneHynixFunding = db.prepare('DELETE FROM hynix_funding WHERE time < ?');
   const upsertState = db.prepare(`INSERT INTO monitor_state(key, json, updated_at) VALUES (?, ?, ?)
     ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at`);
+  const selectState = db.prepare('SELECT json, updated_at FROM monitor_state WHERE key = ?');
+  const deleteState = db.prepare('DELETE FROM monitor_state WHERE key = ?');
+  const selectFundingFacts = db.prepare('SELECT time, rate, special FROM funding_facts WHERE series=? ORDER BY time');
+  const selectFundingReads = db.prepare('SELECT start AS "from", end AS "to", checked_at AS checkedAt FROM funding_reads WHERE series=? ORDER BY start');
+  const insertFundingFact = db.prepare('INSERT INTO funding_facts(series, time, rate, special) VALUES (?, ?, ?, ?)');
+  const deleteFundingRead = db.prepare('DELETE FROM funding_reads WHERE series=? AND start=?');
+  const insertFundingRead = db.prepare('INSERT INTO funding_reads(series, start, end, checked_at) VALUES (?, ?, ?, ?)');
+  const pruneFundingFacts = db.prepare('DELETE FROM funding_facts WHERE series=? AND time<?');
+  const selectCandles = db.prepare('SELECT time, binance, xyz, io, rh FROM anthropic_candles ORDER BY time');
+  const selectOilCandles = db.prepare('SELECT time, brent, wti FROM oil_candles ORDER BY time');
+  const selectGoldOilCandles = db.prepare('SELECT time, xau, wti, brent FROM goldoil_candles ORDER BY time');
+  const selectHynixCandles = db.prepare('SELECT time, adr, ordinary FROM hynix_candles ORDER BY time');
+  const selectOilFunding = db.prepare('SELECT time, brent, wti FROM oil_funding ORDER BY time');
+  const selectHynixFunding = db.prepare('SELECT time, adr, ordinary FROM hynix_funding ORDER BY time');
 
   function writeState(key: string, value: unknown): void { upsertState.run(key, JSON.stringify(value), now()); }
   /** One transaction: the rows, the retention cut and the round's state. Returns how many rows the cut removed. */
@@ -74,57 +88,54 @@ export function createMonitorStore({ file, now = Date.now }: { file: string; now
 
   return {
     loadFundingFacts(series: string): { records: FundingFact[]; proofs: FundingProof[] } {
-      const rows = db.prepare('SELECT time, rate, special FROM funding_facts WHERE series=? ORDER BY time').all(series) as unknown as { time: number; rate: number; special: number }[];
-      const proofs = db.prepare('SELECT start AS "from", end AS "to", checked_at AS checkedAt FROM funding_reads WHERE series=? ORDER BY start').all(series) as unknown as FundingProof[];
+      const rows = selectFundingFacts.all(series) as unknown as { time: number; rate: number; special: number }[];
+      const proofs = selectFundingReads.all(series) as unknown as FundingProof[];
       return { records: rows.map(({ time, rate, special }) => ({ time, rate, ...(special ? { special: true } : {}) })), proofs };
     },
     writeFundingFacts(series: string, added: FundingFact[], cutoff: number, removed: FundingProof[], confirmed: FundingProof[]): void {
-      const insert = db.prepare('INSERT INTO funding_facts(series, time, rate, special) VALUES (?, ?, ?, ?)');
-      const remove = db.prepare('DELETE FROM funding_reads WHERE series=? AND start=?');
-      const confirm = db.prepare('INSERT INTO funding_reads(series, start, end, checked_at) VALUES (?, ?, ?, ?)');
       db.exec('BEGIN IMMEDIATE');
       try {
-        for (const row of added) insert.run(series, row.time, row.rate, Number(Boolean(row.special)));
-        for (const range of removed) remove.run(series, range.from);
-        for (const range of confirmed) confirm.run(series, range.from, range.to, range.checkedAt);
-        db.prepare('DELETE FROM funding_facts WHERE series=? AND time<?').run(series, cutoff);
+        for (const row of added) insertFundingFact.run(series, row.time, row.rate, Number(Boolean(row.special)));
+        for (const range of removed) deleteFundingRead.run(series, range.from);
+        for (const range of confirmed) insertFundingRead.run(series, range.from, range.to, range.checkedAt);
+        pruneFundingFacts.run(series, cutoff);
         db.exec('COMMIT');
       } catch (error) { db.exec('ROLLBACK'); throw error; }
     },
     /** Every stored candle row, oldest first. */
     candles(): AnthropicCandleRow[] {
-      return db.prepare('SELECT time, binance, xyz, io, rh FROM anthropic_candles ORDER BY time').all() as unknown as AnthropicCandleRow[];
+      return selectCandles.all() as unknown as AnthropicCandleRow[];
     },
     /** One transaction: the rows, the retention cut and the round's state. Returns how many rows the cut removed. */
     writeCandles: (write: CandleWrite): number => writeRows('anthropic_candles', row => upsertCandle.run(row.time, row.binance, row.xyz, row.io, row.rh), pruneCandles, write),
     /** Every stored oil row (Brent and WTI closes), oldest first. */
     oilCandles(): OilCandleRow[] {
-      return db.prepare('SELECT time, brent, wti FROM oil_candles ORDER BY time').all() as unknown as OilCandleRow[];
+      return selectOilCandles.all() as unknown as OilCandleRow[];
     },
     writeOilCandles: (write: CandleWrite<OilCandleRow>): number => writeRows('oil_candles', row => upsertOil.run(row.time, row.brent, row.wti), pruneOil, write),
     /** M-2f: every stored gold/oil row (XAU, WTI and Brent 15-minute mark closes, null where a leg had no bar), oldest first. */
     goldOilCandles(): GoldOilCandleRow[] {
-      return db.prepare('SELECT time, xau, wti, brent FROM goldoil_candles ORDER BY time').all() as unknown as GoldOilCandleRow[];
+      return selectGoldOilCandles.all() as unknown as GoldOilCandleRow[];
     },
     writeGoldOilCandles: (write: CandleWrite<GoldOilCandleRow>): number => writeRows('goldoil_candles', row => upsertGoldOil.run(row.time, row.xau, row.wti, row.brent), pruneGoldOil, write),
     /** Every stored Hynix hour (ADR and ordinary-share closes), oldest first. */
     hynixCandles(): HynixCandleRow[] {
-      return db.prepare('SELECT time, adr, ordinary FROM hynix_candles ORDER BY time').all() as unknown as HynixCandleRow[];
+      return selectHynixCandles.all() as unknown as HynixCandleRow[];
     },
     writeHynixCandles: (write: CandleWrite<HynixCandleRow>): number => writeRows('hynix_candles', row => upsertHynix.run(row.time, row.adr, row.ordinary), pruneHynix, write),
     /** Every stored oil settlement (each leg's settled rate, null when that leg had none), oldest first. */
     oilFunding(): OilFundingRow[] {
-      return db.prepare('SELECT time, brent, wti FROM oil_funding ORDER BY time').all() as unknown as OilFundingRow[];
+      return selectOilFunding.all() as unknown as OilFundingRow[];
     },
     writeOilFunding: (write: CandleWrite<OilFundingRow>): number => writeRows('oil_funding', row => upsertOilFunding.run(row.time, row.brent, row.wti), pruneOilFunding, write),
     /** Every stored Hynix settlement hour, oldest first. */
     hynixFunding(): HynixFundingRow[] {
-      return db.prepare('SELECT time, adr, ordinary FROM hynix_funding ORDER BY time').all() as unknown as HynixFundingRow[];
+      return selectHynixFunding.all() as unknown as HynixFundingRow[];
     },
     writeHynixFunding: (write: CandleWrite<HynixFundingRow>): number => writeRows('hynix_funding', row => upsertHynixFunding.run(row.time, row.adr, row.ordinary), pruneHynixFunding, write),
     /** null when the key was never written; a value that no longer parses throws. */
     readState(key: string): { value: unknown; updatedAt: number } | null {
-      const row = db.prepare('SELECT json, updated_at FROM monitor_state WHERE key = ?').get(key) as { json: string; updated_at: number } | undefined;
+      const row = selectState.get(key) as { json: string; updated_at: number } | undefined;
       return row ? { value: JSON.parse(row.json) as unknown, updatedAt: row.updated_at } : null;
     },
     writeState,
@@ -133,7 +144,7 @@ export function createMonitorStore({ file, now = Date.now }: { file: string; now
       db.exec('BEGIN IMMEDIATE');
       try {
         for (const [key, value] of writes) writeState(key, value);
-        for (const key of removes) db.prepare('DELETE FROM monitor_state WHERE key = ?').run(key);
+        for (const key of removes) deleteState.run(key);
         db.exec('COMMIT');
       } catch (error) { db.exec('ROLLBACK'); throw error; }
     },

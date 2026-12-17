@@ -12,7 +12,8 @@ async function readInput(req: IncomingMessage): Promise<unknown> {
     if (bytes > INPUT_LIMIT) throw new MarketError('行情请求过大', 413);
     pieces.push(chunk);
   }
-  try { return JSON.parse(Buffer.concat(pieces, bytes).toString('utf8')); } catch { throw new MarketError('行情请求格式无效', 400); }
+  const raw = pieces.length === 1 ? pieces[0]!.toString('utf8') : Buffer.concat(pieces, bytes).toString('utf8');
+  try { return JSON.parse(raw); } catch { throw new MarketError('行情请求格式无效', 400); }
 }
 
 function json(res: ServerResponse, status: number, value: unknown): void {
@@ -70,9 +71,9 @@ export function createMarketServer(groups: Readonly<Record<string, MarketOperati
       let sequence = 0;
       const write = (bytes: string) => {
         if (signal.aborted) return;
-        const size = Buffer.byteLength(bytes);
-        if (size > FRAME_LIMIT + 1 || res.writableLength + size > OUTPUT_LIMIT) { res.destroy(); finish(); return; }
-        res.write(bytes);
+        const buf = Buffer.from(bytes, 'utf8');
+        if (buf.length > FRAME_LIMIT + 1 || res.writableLength + buf.length > OUTPUT_LIMIT) { res.destroy(); finish(); return; }
+        res.write(buf);
       };
       res.writeHead(200, { 'content-type': 'application/x-ndjson', 'cache-control': 'no-store' });
       res.flushHeaders();

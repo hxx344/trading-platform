@@ -148,7 +148,12 @@ function publishDirectory(read: VarScreenerFeed['directory'], emit: Emit): () =>
     previousBases = bases;
     for (const row of rows) previousRows.set(row.listing.symbol, row);
   }, DIRECTORY_INTERVAL_MS).unref();
-  return () => clearInterval(timer);
+  return () => {
+    clearInterval(timer);
+    previousRows.clear();
+    previousSnapshot = undefined;
+    previousBases = undefined;
+  };
 }
 
 export function createVarScreenerOperations(dir?: string, options: VarScreenerOptions = {}): MarketOperations {

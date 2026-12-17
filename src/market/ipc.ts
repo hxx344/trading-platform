@@ -39,7 +39,8 @@ async function payload(res: IncomingMessage): Promise<unknown> {
     chunks.push(chunk);
   }
   if (!res.complete) throw new MarketError('行情服务应答不完整');
-  const result = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  const raw = chunks.length === 1 ? chunks[0]!.toString('utf8') : Buffer.concat(chunks, bytes).toString('utf8');
+  const result = JSON.parse(raw);
   if (res.statusCode !== 200) throw new MarketError(typeof result?.message === 'string' ? result.message.slice(0, 240) : '行情请求失败', res.statusCode ?? 503);
   return result;
 }
@@ -61,10 +62,14 @@ async function frames(res: IncomingMessage, data: (value: unknown) => void): Pro
       const part = block.subarray(start, end < 0 ? block.length : end);
       bytes += part.length;
       if (bytes > FRAME_LIMIT) throw new MarketError('行情帧过大');
-      if (part.length) pieces.push(part);
+      if (part.length) {
+        // 跨块半帧若仅占读缓冲的一小段，拷贝出独立小切片以免长期钉住整块 64KB 读缓冲。
+        pieces.push(end < 0 && part.length * 2 < block.length ? Buffer.from(part) : part);
+      }
       if (end < 0) break;
       if (bytes) {
-        const frame: unknown = JSON.parse(Buffer.concat(pieces, bytes).toString('utf8'));
+        const raw = pieces.length === 1 ? pieces[0]!.toString('utf8') : Buffer.concat(pieces, bytes).toString('utf8');
+        const frame: unknown = JSON.parse(raw);
         if (!Array.isArray(frame) || frame.length !== 2 || frame[0] !== ++sequence) throw new MarketError('行情帧序号不连续');
         data(frame[1]);
       }
@@ -177,12 +182,15 @@ export function createMarketClient(socketPath: string): MarketClient & { close()
       const offline = () => { if (online) { online = false; callbacks.down(); } };
       void follow(signal, async () => {
         const lease = await connection(signal);
-        const res = await open(socketPath, MARKET_PATH + 'stream/' + op, body, anySignal([signal, lease.life.signal]));
+        const streamAbort = raceAbort([signal, lease.life.signal]);
         try {
-          if (res.statusCode !== 200 || instanceOf(res) !== lease.instance || active !== lease) throw new MarketError('行情订阅未就绪');
-          online = true;
-          await frames(res, value => { if (active === lease && !signal.aborted) callbacks.data(value); });
-        } finally { res.destroy(); }
+          const res = await open(socketPath, MARKET_PATH + 'stream/' + op, body, streamAbort.signal);
+          try {
+            if (res.statusCode !== 200 || instanceOf(res) !== lease.instance || active !== lease) throw new MarketError('行情订阅未就绪');
+            online = true;
+            await frames(res, value => { if (active === lease && !signal.aborted) callbacks.data(value); });
+          } finally { res.destroy(); }
+        } finally { streamAbort.dispose(); }
       }, offline);
       return () => { local.abort(); };
     },

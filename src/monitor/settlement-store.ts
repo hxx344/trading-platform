@@ -72,7 +72,7 @@ export function openSettlementStore(file: string) {
   const db = new DatabaseSync(file);
   try {
     db.exec(`PRAGMA busy_timeout=25; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
-      PRAGMA cache_size=-4096; PRAGMA journal_size_limit=8388608;
+      PRAGMA cache_size=-2048; PRAGMA temp_store=FILE; PRAGMA journal_size_limit=4194304;
       CREATE TABLE IF NOT EXISTS settlement_contracts (
         id INTEGER PRIMARY KEY, identity TEXT NOT NULL, listed INTEGER NOT NULL,
         checkpoint TEXT NOT NULL, UNIQUE(identity,listed)
@@ -101,6 +101,7 @@ export function openSettlementStore(file: string) {
     const initial = JSON.stringify(blankCheckpoint());
     const save = db.prepare('UPDATE settlement_contracts SET checkpoint=? WHERE id=?');
     const cooldown = db.prepare('INSERT INTO settlement_hosts VALUES(?,?) ON CONFLICT(host) DO UPDATE SET retry=MAX(retry,excluded.retry)');
+    const selectHosts = db.prepare('SELECT host,retry FROM settlement_hosts');
     const one = db.prepare('SELECT rate FROM settlements WHERE contract=? AND time=?');
     const insert = db.prepare('INSERT INTO settlements VALUES(?,?,?) ON CONFLICT(contract,time) DO NOTHING');
     const bounds = db.prepare('SELECT time,rate FROM settlements WHERE contract=? AND time BETWEEN ? AND ? ORDER BY time LIMIT 2001');
@@ -156,7 +157,7 @@ export function openSettlementStore(file: string) {
     }
     return {
       close: () => db.close(),
-      cooldowns: () => new Map(db.prepare('SELECT host,retry FROM settlement_hosts').all().map(r => [String(r.host), Number(r.retry)])),
+      cooldowns: () => new Map(selectHosts.all().map(r => [String(r.host), Number(r.retry)])),
       records, repair,
       gapCount: (id: number) => Number(countHoles.get(id)!.n),
       gaps: (id: number, limit: number, offset: number) => listHoles.all(id, limit, offset).map(row => ({

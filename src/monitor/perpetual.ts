@@ -39,6 +39,7 @@ import { STREAM_OBSERVATION_MS, MARKET_CATALOG_MS, MARKET_METRICS_POLL_MS, AUXIL
 import { EXCHANGES } from '../vendor/perpetual-venues.mjs';
 import { createPerpetualFeed, type FeedEvent, type FeedHealth, type FeedVenue, type PerpetualFeedOptions } from './perpetual-feed.ts';
 export { PERPETUAL_DISCOVERY_MS, PERPETUAL_OBSERVATION_MS, type PerpetualSocketFactory } from './perpetual-feed.ts';
+import { createBinanceFundingGuard, type BinanceFundingGuard } from './binance-funding-guard.ts';
 import { createPerpetualExecutionService, type PerpetualExecutionOptions, type PerpetualExecutionService } from '../vendor/perpetual-depth.mjs';
 import { createPerpetualMarketMetricsService, type PerpetualContractMetricsStore } from '../vendor/perpetual-market-metrics-service.mjs';
 import { createPerpetualFundingHistoryService, type PerpetualFundingHistoryStore } from '../vendor/perpetual-funding-history-service.mjs';
@@ -87,6 +88,8 @@ export interface PerpetualOptions extends PerpetualFeedOptions {
   metrics?: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response>; intervalMs?: number };
   /** M-5b2: the settled-funding history reads' venues (tests and the local preview stand in for them). */
   fundingHistory?: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response> };
+  /** Shared Binance funding WAF & budget guard in local (non-remote) mode. */
+  fundingGuard?: BinanceFundingGuard;
   settlements?: SettlementStore;
   settlementError?: string;
   /** M-5c: the hourly trade-close reads' venues (tests and the local preview stand in for them). */
@@ -133,10 +136,11 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   const {
     exchanges = EXCHANGES, now: clock = Date.now, log = line => process.stderr.write(`${line}\n`),
     staleAfterMs = PERPETUAL_STALE_MS, broadcastIntervalMs = STREAM_OBSERVATION_MS, fetchImpl, execution: executionOptions,
-    metrics: metricsOptions, fundingHistory: fundingOptions, priceHistory: priceOptions, quality: qualityOptions, cache = null, cacheUnavailable,
+    metrics: metricsOptions, fundingHistory: fundingOptions, fundingGuard: providedFundingGuard, priceHistory: priceOptions, quality: qualityOptions, cache = null, cacheUnavailable,
     paper: paperOptions, remote,
   } = options;
-  const feed = remote ? null : createPerpetualFeed(options);
+  const localFundingGuard = remote ? null : (providedFundingGuard ?? createBinanceFundingGuard({ now: clock }));
+  const feed = remote ? null : createPerpetualFeed({ ...options, fetchImpl: localFundingGuard!.wrapFetch(fetchImpl ?? fetch, { priority: 'high', mode: 'response' }) });
   const quotes = new Map<string, PerpetualQuote>(), publishedQuotes = new Map<string, PerpetualQuote>(), publishDirty = new Set<string>();
   const clients = new Map<ModuleSse, { needsSnapshot: boolean; detach(): void }>();
   const fresh = () => new Map<string, FeedVenue>(exchanges.map(({ id, name, kind }) => [id, { id, name, kind, marketCount: 0, lastMessageAt: null, error: null, reconnects: 0, lastProtocolError: null, online: false }]));
@@ -147,7 +151,11 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
   const fundingTimes = new Map<string, number>();
   const bookTimes = new Map<string, [number, number]>();
   const getMarket = (exchange: string, symbol: string) => catalogs.get(exchange)?.get(symbol);
-  const connected = () => new Set([...states.values()].filter(state => state.online).map(state => state.id));
+  const connected = () => {
+    const out = new Set<string>();
+    for (const state of states.values()) if (state.online) out.add(state.id);
+    return out;
+  };
   const venueLive = (id: string) => feed ? feed.online(id) : !!feedEpoch && remote?.epoch() === feedEpoch && states.get(id)?.online === true;
   let feedHealth: FeedHealth | undefined, lastPublishMs: number | null = null, visitedQuotes: number | null = null;
   let healthEventId = 0;
@@ -223,7 +231,10 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
     ...(metricsOptions?.intervalMs ? { intervalMs: metricsOptions.intervalMs } : {}),
   });
   const fundingFetch = fundingOptions?.fetchImpl ?? fetchImpl;
-  const fundingReader = remote?.funding ?? createPerpetualFundingReader({ clock, requestSpacingMs: 350, ...(fundingFetch ? { fetchImpl: fundingFetch } : {}) });
+  const guardedFundingFetch = localFundingGuard
+    ? localFundingGuard.wrapFetch(fundingFetch ?? fetch, { priority: 'background', mode: 'response' })
+    : fundingFetch;
+  const fundingReader = remote?.funding ?? createPerpetualFundingReader({ clock, requestSpacingMs: 350, ...(guardedFundingFetch ? { fetchImpl: guardedFundingFetch } : {}) });
   const archive = options.settlements ? createSettlementCollector({
     store: options.settlements, cache, reader: fundingReader, clock, quotes, getMarket,
   }) : undefined;
@@ -499,9 +510,18 @@ export function createPerpetualMonitor(options: PerpetualOptions = {}) {
         if (book && now - at! <= staleAfterMs) { freshCount++; freshVenues.add(quote.exchange); }
         if ((book && now - at! <= staleAfterMs) || (mark && now - quote.markAt! <= staleAfterMs)) onlineVenues.add(quote.exchange);
       }
-      const missing = [...states.values()].filter(state => !freshVenues.has(state.id)).map(state => state.name);
-      const times = [...states.values()].map(state => state.lastMessageAt);
-      const updatedAt = times.length && times.every(at => Number.isFinite(at) && at! > 0 && at! <= now + MAX_FUTURE_MS) ? Math.min(...times as number[]) : null;
+      const missing: string[] = [];
+      let minLastMessageAt = Infinity, allValidTimes = states.size > 0;
+      for (const state of states.values()) {
+        if (!freshVenues.has(state.id)) missing.push(state.name);
+        const at = state.lastMessageAt;
+        if (Number.isFinite(at) && at! > 0 && at! <= now + MAX_FUTURE_MS) {
+          if (at! < minLastMessageAt) minLastMessageAt = at!;
+        } else {
+          allValidTimes = false;
+        }
+      }
+      const updatedAt = allValidTimes ? minLastMessageAt : null;
       return {
         schemaVersion: 1, monitorId: 'perpetual', available: true, running, staleAfterMs,
         status: onlineVenues.size === states.size && onlineVenues.size > 0 ? 'live' : onlineVenues.size ? 'partial' : quotes.size ? 'snapshot' : running ? 'connecting' : 'unavailable',

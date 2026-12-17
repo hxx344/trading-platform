@@ -1237,7 +1237,7 @@ Anthropic 的每条腿用自己最后持久化的收盘记录决定回补起点�
 
 2026-12-06 补验了两个生命周期。单次原油读取取消时，会立即结束对共享 `fundingInfo` 的等待，其他读者仍可取到结果。行情服务关闭时中止共享请求及金油 `exchangeInfo` 读取。资产账本的公共报价独立使用 12 秒超时，超过 2 MiB 会取消正文并重新读取下一份有效响应。[行情共享测试](../test/monitor-shared-reads.test.ts)、[资产共享测试](../test/asset-shared-reads.test.ts)
 
-- **Binance 资金费周期表**（`fundingInfo`）：原油卡片和海力士对比行共用一份，15 秒内不重复请求，同时到达的读取合并为一次。读取失败不保留，下一次读取重新请求。
+- **Binance 资金费周期表**（`fundingInfo`）：原油卡片和海力士对比行共用一份，60 秒内不重复请求（v0.306.0 起由 15 秒延长至 60 秒以节省共享资金费桶配额），同时到达的读取合并为一次。普通读取失败（如 500）不保留，下一次读取重新请求；触发 HTTP 403 时进入独立资金费 WAF 冷却期（见文末）。
 - **Hyperliquid xyz 合约上下文**（`metaAndAssetCtxs`）：Anthropic 卡片和两个市场的对比行共用同一份应答及其收到时刻。各读取方自己声明能接受多旧的应答：Anthropic 卡片 2 秒，对比行 5 秒（与原来的缓存时长相同）。被交易所拒绝时，各读取方照原来的路径失败。
 - **Binance 标记价与资金费**（代替 `premiumIndex`）：原油卡片和海力士对比行先看合约监控采集器有没有这个合约的推送。只有同时满足下面的条件才使用推送，否则照旧读 `premiumIndex`：不在 Binance 429/418 冷却内；合约乘数为 1；标记价的来源时刻在 6 秒内且不晚于本机时间；资金费率和下次结算时刻齐全，并且与标记价来自同一次推送。两条腿必须都满足，不混用推送和 REST。合约监控没有开启时没有推送，行为与 v0.67.0 相同。
 
@@ -1362,3 +1362,19 @@ Bitget 只有 BTC、ETH、SOL 三个合约走 WebSocket，其余合约靠每 5 �
   - `market` 新增 `monitor.perpetual.capabilities`（返回 `{ quotePatches: 1 }`）与 `monitor.perpetual.quotePatches` 流，同时完整保留 `monitor.perpetual.quotes` 全量流。每个 `quotePatches` 订阅者独立维护已发报价与 `bookTimes` 基线，经 `diffIpcPerpetualQuote` / `applyIpcPerpetualQuote` 仅传输变化字段、被移除的可选字段（`unset`）、下架键（`removed`）及单连接断线导致的 `bookTimes -> null` 失效，跨进程字节体积下降约 `74%`。
   - `createRemoteMonitor` 在每个 IPC 连接 `epoch` 建流前探测一次 `capabilities`：连旧版 `v0.242.0` 及以前 `market`（返回未知操作错误）或热回滚重启后自动回退订阅 `monitor.perpetual.quotes`，实现新旧守护进程任意先后重启零中断。
 - **审查与回滚**：详见 [审查记录](reviews/2026-12-09-platform-cpu-optimization.md)。零配置、零 SQLite 结构与 systemd 变更，回滚直接执行 `sudo bash install.sh --version v0.242.0`。
+
+## Binance 资金费 HTTP 403 防护与永续行情盘口清理/事件循环降延迟（R2，回滚基线 `v0.306.0`）
+
+针对线上 `v0.306.0` 运行态暴露的两个问题做 R2 止血与性能治理，不改动交易执行、配置项、对外 API 协议及 SQLite 结构版本号：
+
+1. **原油与全市场 Binance 资金费 HTTP 403 WAF 根因修复（[binance-funding-guard.ts](../src/monitor/binance-funding-guard.ts)、[market-readers.ts](../src/monitor/market-readers.ts)、[shared-reads.ts](../src/monitor/shared-reads.ts)、[exchanges.ts](../src/monitor/exchanges.ts)、[settlement-collector.ts](../src/monitor/settlement-collector.ts)、[monitor-data.ts](../src/market/monitor-data.ts)）**：
+   - **根因**：Binance USDS-M 永续 `GET /fapi/v1/fundingRate` 与 `GET /fapi/v1/fundingInfo` 共用独立 IP 限流桶：`limit <= 200` 为 `500 次/5 分钟`，`limit > 200` 骤降至 `100 次/5 分钟` 并触发滚动 5 分钟 WAF HTTP 403。`settlement-collector` 后台高频以 `limit=1000` 扫描全市场约 600 个 Binance 合约且遇 403 不触发整主机冷却，叠加 `oilQuote` 每 10 秒重试未冷却的 `fundingInfo`（原 15 秒 TTL），导致 403 窗口持续被续期，`monitor.oil.fundingError` 持续报 `Binance HTTP 403`。
+   - **修复**：
+     - 全进程共享 `createBinanceFundingGuard`：所有发往 `fapi.binance.com/fapi/v1/fundingRate` 且 `limit > 200` 的请求自动收口至 `limit=200`；若首页恰好返回 200 条则按 `startTime = lastFundingTime + 1` 无损续页凑齐原请求页长，任一续页失败或游标停滞即 fail-closed 报错（不返回残页，遵守 L093）。
+     - 独立于全局 429/418 `gate` 的资金费 403 WAF 冷却（最低 300 秒、按 `Retry-After` 限幅至 900 秒）：冷却期内拒绝资金费与 `fundingInfo` 出网请求（不阻塞 `premiumIndex` 报价与 `klines` K 线），并在非 2xx 应答立即取消未读响应体。
+     - 5 分钟滚动请求预算：后台归档（`perpetual-funding-reader`）上限 `300 次/5 分钟`（触顶本地退避 429），全进程总上限 `460 次/5 分钟`，为原油资金费与 `fundingInfo` 预留 `200 次/5 分钟` 余量。
+     - `shared-reads.ts` 将 `FUNDING_INFO_TTL_MS` 由 15 秒延长至 60 秒；`settlement-collector.ts` 遇 HTTP 403 立即将整主机冷却至少 300 秒并持久化至 `settlement_hosts`。
+2. **永续行情过期/缺失盘口优先补查与清理、`market` 事件循环降延迟（[perpetual-feed.ts](../src/monitor/perpetual-feed.ts)、[perpetual.ts](../src/monitor/perpetual.ts)、[server.ts](../src/market/server.ts)、[ipc.ts](../src/market/ipc.ts)、[monitor-data.ts](../src/market/monitor-data.ts)）**：
+   - **盘口补查与清理**：Hyperliquid / Entropy 共享 `poll()` 改为按「缺失盘口 → 过期盘口（最老优先）→ 老化盘口」分级调度并对刚查过的空盘口设短冷却，避免空盘口饿死过期盘口并消除 `maxPerMinute` 双定时器唤醒；`observe()` 定期清理已过 `delistingAt` 的下架合约、在线场所超过 10 分钟完全无盘口/标记价/资金费更新的死报价与超期 `sides` 证明（保留仍有新鲜标记价或资金费的合约，兼容资金费套利口径）；`connection.dispose()` 同步清理 `state.funding` 避免旧连接费率观测复活；`refresh()` 无论是否换代均剔除不在目录或已过下架时间的旧报价。
+   - **事件循环 p99 减负**：`observe()` 大批量脏报价（>256 条）在常规周期按每批 256 条经 `setImmediate` 分片发布，避免单回合同步 diff + `JSON.stringify` 数千条报价拉高 p99；`venues` 仅在状态变更或 5 秒健康采样更新时推送；合约目录签名改用无 replacer 浅过滤 + SHA-256（64 字节摘要替代数 MB 字符串），5 分钟多所发现错峰 2 秒启动；热路径消除 `sides` 无效对象创建及 `[...connections]` 中间数组分配。
+- **影响面与回滚**：改动范围限于只读行情监控、资金费归档调度与本地缓存，无配置项与数据库迁移，可随时直接回滚至 `v0.306.0`（`sudo bash install.sh --version v0.306.0`）。回归测试见 [oil-funding-guard-and-mem.test.ts](../test/oil-funding-guard-and-mem.test.ts)。

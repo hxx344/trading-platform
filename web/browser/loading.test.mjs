@@ -10,9 +10,9 @@ import { buildInfo, instrument, loadingSite, network } from './loading-fixture.m
 let browser;
 before(async () => { browser = await launchBrowser(); });
 after(() => browser?.close());
-// The default page is 运行状态 (#/status): its status, metrics trend and dependency timeline, besides the shell's reads.
-const homeApis = ['/api/dependencies/history?range=24h&limit=50', '/api/host', '/api/metrics/history?range=24h', '/api/read-token', '/api/shell', '/api/status', '/api/update'];
-const entryAsset = /^(?:index|vendor-react|vendor-icons|rolldown-runtime|api|request-ids)-[\w-]+\.(?:js|css)$/;
+// The default page is 总览驾驶舱 (#/overview): its overview snapshot, besides the shell's reads.
+const homeApis = ['/api/host', '/api/read-token', '/api/risk/overview', '/api/shell', '/api/update'];
+const entryAsset = /^(?:index|OverviewPage|overview-model|vendor-react|vendor-icons|rolldown-runtime|api|request-ids)-[\w-]+\.(?:js|css)$/;
 const pathname = url => new URL(url).pathname + new URL(url).search;
 const unique = list => [...new Set(list)].sort();
 // Starts at the first API request. The shortest regular home poll is 2 s.
@@ -115,7 +115,7 @@ function statusRates(statuses) {
   return { statuses, total, unchanged204, notModified304, unchanged204Rate: unchanged204 / total, notModified304Rate: notModified304 / total };
 }
 
-test('#68 匿名访问、快讯轮询 200/204、回到默认页（运行状态）不读 /api/state、坏分块后重新载入', async t => {
+test('#68 匿名访问、快讯轮询 200/204、回到默认页（总览驾驶舱）不读 /api/state、坏分块后重新载入', async t => {
   const site = await loadingSite(t, 'nonempty');
   const page = await openPage(t, browser, site);
   await instrument(page);
@@ -178,9 +178,10 @@ test('#68 匿名访问、快讯轮询 200/204、回到默认页（运行状态�
   assert.deepEqual(statuses, [204, 200, 204], '快讯观察窗口内的全部应答');
   assert.ok(!requests.some(path => path.startsWith('/api/state')));
   assert.deepEqual(unique(requests.filter(path => path.startsWith('/api/'))), ['/api/host', '/api/news', '/api/read-token', '/api/shell', '/api/update']);
+  await page.clock.resume();
   await hash(page, '/');
-  await page.locator('[data-status-health]').waitFor();
-  assert.ok(requests.includes('/api/status'));
+  await page.locator('[data-overview-cockpit]').waitFor();
+  assert.ok(requests.includes('/api/risk/overview'));
   assert.ok(!requests.some(path => path.startsWith('/api/state')));
 });
 

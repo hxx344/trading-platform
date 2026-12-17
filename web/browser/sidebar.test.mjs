@@ -69,13 +69,13 @@ async function openSidebarPage(t, size, { withTokenNotice = false } = {}) {
     job: null,
   }));
   await page.goto(site.origin + '/#/logs');
-  await page.locator('aside.sidebar nav .nav-item').nth(27).waitFor({ state: 'attached' });
+  await page.locator('aside.sidebar nav .nav-item').nth(29).waitFor({ state: 'attached' });
   if (withTokenNotice) await page.locator('aside.sidebar [data-read-token-nav]').waitFor({ state: 'attached' });
   return page;
 }
 
 describe('sidebar two-column layout', { concurrency: 2 }, () => {
-  test('桌面 1280×800：29 项全量模块分两列展示、无文字截断、右列激活条不越界，折叠切换回单列图标栏', async t => {
+  test('桌面 1280×800：30 项全量模块分两列展示、无文字截断、右列激活条不越界，折叠切换回单列图标栏', async t => {
     const page = await openSidebarPage(t, viewport, { withTokenNotice: true });
 
     assert.equal(await page.locator('.workspace-rail .rail-item:visible').count(), 8);
@@ -129,9 +129,9 @@ describe('sidebar two-column layout', { concurrency: 2 }, () => {
     assert.equal(desktop.workspaceLeft, 264, '工作区应紧接 264px 侧栏');
     assert.equal(desktop.pageOverflow, 0, '1280 视口下整页不应横向溢出');
     assert.equal(desktop.navOverflowX, 0, '侧栏导航内部不应横向溢出');
-    assert.equal(desktop.totalItems, 29, '应渲染全部 29 个菜单项');
+    assert.equal(desktop.totalItems, 30, '应渲染全部 30 个菜单项');
     assert.equal(desktop.inlineStyles, 0, '侧栏不应包含内联 style=');
-    assert.ok(desktop.navScrollHeight <= desktop.navClientHeight, `1280×800 下全量 29 项两列应无需滚动：scrollHeight=${desktop.navScrollHeight}, clientHeight=${desktop.navClientHeight}`);
+    assert.ok(desktop.navScrollHeight <= desktop.navClientHeight, `1280×800 下全量 30 项两列应无需滚动：scrollHeight=${desktop.navScrollHeight}, clientHeight=${desktop.navClientHeight}`);
 
     // 验证多条目工作区呈两列排布（如交易中心 8 项、系统 5 项）
     assert.deepEqual(desktop.groups.find(g => g.label === '研究室')?.items.map(item => item.text), ['XYZ–IO 迭代']);
@@ -201,7 +201,7 @@ describe('sidebar two-column layout', { concurrency: 2 }, () => {
     assert.ok(await trading.evaluate(el => document.activeElement === el));
     await page.getByRole('button', { name: '打开全部模块' }).click();
     const nav = page.locator('.module-drawer');
-    assert.equal(await nav.locator('.nav-item:visible').count(), 29);
+    assert.equal(await nav.locator('.nav-item:visible').count(), 30);
     await nav.locator('[href="#/status"]').click();
     await page.locator('[data-status-health]').waitFor();
     const tabs = page.locator('.open-pages');
@@ -313,7 +313,7 @@ describe('sidebar two-column layout', { concurrency: 2 }, () => {
     assert.equal(await mPage.locator('.sidebar.open nav .nav-item:visible').count(), 8);
     assert.equal(await mPage.locator('.sidebar-toggle:visible').count(), 0);
     await mPage.getByRole('button', { name: '全部模块', exact: true }).click();
-    assert.equal(await mPage.locator('.sidebar.open nav .nav-item:visible').count(), 29);
+    assert.equal(await mPage.locator('.sidebar.open nav .nav-item:visible').count(), 30);
 
     // 窄桌面 800×600：常驻两列侧栏且出现纵向滚动条时，整页与导航项均不横向溢出或截断
     const narrowPage = await openSidebarPage(t, { width: 800, height: 600 });

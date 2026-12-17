@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createReadTokens } from '../../src/read-token.ts';
+import { cockpitHttp } from '../../src/service/cockpit-http.ts';
 import { newsHttp } from '../../src/service/news.ts';
 import { registerModuleHttp } from '../../src/module-routes.ts';
 import { loadWebApp } from '../../src/web-assets.ts';
@@ -24,10 +25,106 @@ export function buildInfo(browser) {
 }
 
 /**
- * The default page (运行状态, #/status, since the ASTER pairs were retired, docs/pair-removal.md) reads /api/status and the
- * dependency timeline. A fixed answer for each, with rows (`nonempty`) or without, so the first screen always has
- * content to time: the fixture server has no service status of its own.
+ * The default page (总览驾驶舱, #/overview) reads /api/risk/overview; #/status reads /api/status and the
+ * dependency timeline. Fixed answers for both (`nonempty` or `empty`), so the first screen always has content to time.
  */
+export function homeOverview(dataset, now = Date.UTC(2026, 10, 13, 8, 15)) {
+  const rows = dataset === 'nonempty';
+  return {
+    generatedAt: now,
+    overallLevel: 'normal',
+    asset: {
+      available: rows,
+      imported: rows,
+      dataKind: rows ? 'personal' : null,
+      totalUsd: rows ? 250_000 : null,
+      adjustedUsd: rows ? 248_500 : null,
+      dailyChangeUsd: rows ? 1_420 : null,
+      dailyChangePct: rows ? 0.57 : null,
+      dailyChangeDate: rows ? '2026-11-13' : null,
+      stale: false,
+      missingValues: 0,
+      partial: false,
+      lastSyncAt: rows ? new Date(now - 30_000).toISOString() : null,
+      staleReason: null,
+      error: null,
+    },
+    strategySummary: {
+      totalEnabled: rows ? 2 : 0,
+      running: rows ? 1 : 0,
+      paused: 0,
+      stopped: 0,
+      error: 0,
+      attention: 0,
+      idle: rows ? 1 : 0,
+      attentionTotal: 0,
+      pendingTotal: 0,
+    },
+    strategies: rows ? [
+      { key: 'native-spread', label: '原生跨所套利', href: '#/native-spread', enabled: true, state: 'running', level: 'normal', activeCount: 1, attentionCount: 0, pendingCount: 0, summary: '规则启用 1 · 活跃归属 1', canKillSwitch: true },
+      { key: 'cex-wick', label: 'CEX 接针', href: '#/cex-wick', enabled: true, state: 'idle', level: 'normal', activeCount: 0, attentionCount: 0, pendingCount: 0, summary: '无活跃挂单', canKillSwitch: true },
+    ] : [],
+    risk: {
+      level: 'normal',
+      totalGrossNotionalUsd: rows ? 20_000 : 0,
+      totalNetDeltaUsd: 0,
+      symbolExposures: rows ? [{
+        symbol: 'BTC',
+        longNotionalUsd: 10_000,
+        shortNotionalUsd: 10_000,
+        netDeltaUsd: 0,
+        grossNotionalUsd: 20_000,
+        hedgeRatioPct: 100,
+        sources: ['native-spread'],
+        level: 'normal',
+      }] : [],
+      venueMargins: rows ? [{
+        venue: 'binance',
+        source: 'native-spread',
+        equityUsd: 100_000,
+        availableUsd: 85_000,
+        initialMarginUsd: 5_000,
+        maintMarginUsd: 1_500,
+        marginUsagePct: 5,
+        maintMarginRatePct: 1.5,
+        marginGuarded: false,
+        level: 'normal',
+        stale: false,
+        error: null,
+      }] : [],
+      defiHealth: [],
+      dataQuality: { partial: false, missingSources: [], note: null },
+    },
+    alerts: { available: true, unackedCounts: { total: 0, p0: 0, p1: 0 }, recentUnacked: [], quietActive: false, quietUntil: null },
+    l205: { available: true, updatedAt: now, failClosed: false, degradedProviderCount: 0, providerCount: 0, claimCount: 0, conflictCount: 0, quotaCount: 0, activeReservationCount: 0, conflicts: [] },
+    killSwitch: { available: true, inProgress: false, lastEvent: null, recentEvents: [], storeError: null },
+  };
+}
+
+export function homeCockpitHttp(dataset, now = Date.UTC(2026, 10, 13, 8, 15), measure = (_name, read) => read) {
+  const overview = homeOverview(dataset, now);
+  return cockpitHttp({
+    overview: measure('overview', async () => overview),
+    killSwitch: async () => ({
+      id: 'ks-fixture-1',
+      requestId: 'fixture-ks',
+      sessionHash: 'fixture',
+      reason: 'fixture',
+      targetModules: null,
+      status: 'completed',
+      allConfirmedStopped: true,
+      startedAt: now,
+      finishedAt: now,
+      summary: { total: 0, paused: 0, cancelled: 0, idle: 0, failed: 0, unknown: 0 },
+      modules: [],
+      alertSent: true,
+      persisted: true,
+      persistError: null,
+    }),
+    killSwitchHistory: () => ({ items: [], storeError: null }),
+  });
+}
+
 export function homeViews(dataset, now = Date.UTC(2026, 10, 13, 8, 15)) {
   const rows = dataset === 'nonempty';
   const loops = rows ? [{ name: '两腿任务', lastOkAt: now - 2_000, failures: 0, lastError: null, lastErrorAt: null }] : [];
@@ -64,7 +161,7 @@ export function homeViews(dataset, now = Date.UTC(2026, 10, 13, 8, 15)) {
   return { status: () => status, dependencyHistory: () => dependencies, metricsHistory: () => metrics };
 }
 
-/** Marks `home-content` once the default page shows the service's status (not its loading or error panel). */
+/** Marks `home-content` once the default page shows the overview cockpit (or status health when opened on #/status). */
 export function instrument(page) {
   return page.addInitScript(() => {
     window.reactCommits = 0;
@@ -73,7 +170,7 @@ export function instrument(page) {
       onCommitFiberRoot() { window.reactCommits++; }, onCommitFiberUnmount() {}, onPostCommitFiberRoot() {},
     };
     new MutationObserver((_, observer) => {
-      if (!document.querySelector('[data-status-health]')) return;
+      if (!document.querySelector('[data-overview-cockpit], [data-status-health]')) return;
       performance.mark('home-content'); observer.disconnect();
     }).observe(document, { subtree: true, childList: true, characterData: true });
   });
@@ -100,7 +197,10 @@ export async function loadingSite(t, dataset, { publicToken = false } = {}) {
     }
     const home = homeViews(dataset, now);
     return { readTokens, views: { status: measure('status', home.status), dependencyHistory: measure('dependencies', home.dependencyHistory), metricsHistory: measure('metrics', home.metricsHistory) },
-      moduleHttp: registerModuleHttp([newsHttp(() => ({ flash: measure('news', () => news), moves: measure('moves', () => moves) }))]),
+      moduleHttp: registerModuleHttp([
+        homeCockpitHttp(dataset, now, measure),
+        newsHttp(() => ({ flash: measure('news', () => news), moves: measure('moves', () => moves) })),
+      ]),
       shell: () => ({ modules: { news: true }, monitor: {} }),
     };
   });

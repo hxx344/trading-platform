@@ -1,7 +1,7 @@
 import {
   Activity, ArrowLeftRight, BellRing, CalendarClock, ChevronRight, Coins, Compass, Cpu, Crosshair, FileText,
-  FlaskConical, KeyRound, Landmark, Layers, LayoutGrid, Link2, Lock, Menu, Newspaper, PanelLeftClose,
-  PanelLeftOpen, Percent, Plus, Scale, ScrollText, Server, Settings2, ShieldCheck, Sigma,
+  FlaskConical, Gauge, KeyRound, Landmark, Layers, LayoutGrid, Link2, Lock, Menu, Newspaper, OctagonAlert,
+  PanelLeftClose, PanelLeftOpen, Percent, Plus, Scale, ScrollText, Server, Settings2, ShieldCheck, Sigma,
   SlidersHorizontal, Wallet, Waves, X, Zap, type LucideIcon,
 } from 'lucide-react';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -9,10 +9,10 @@ import type { Route } from './route.ts';
 import { UpdateStatus } from './UpdateStatus.tsx';
 import { navEntries, tabHref, workspaceGroups, workspaceLabels, type NavEntry, type WorkspaceId } from './workspace-nav.ts';
 
-const ICONS: Record<NavEntry, LucideIcon> = { 'native-spread': ArrowLeftRight, crossex: Layers, 'native-accounts': KeyRound, asset: Wallet, positions: Layers, 'daily-report': FileText, monitor: Activity, news: Newspaper, 'var-screener': SlidersHorizontal, 'token-regime': Compass, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, varlighter: Waves, 'cex-wick': Crosshair, 'exdiv-arb': CalendarClock, fundingbook: Percent, 'funding-arb': Scale, options: Sigma, mev: Zap, 'chain-arb': Link2, apyx: Landmark, 'cap-yt': Coins, 'xyz-lab': FlaskConical, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, crowdsec: ShieldCheck, audit: Lock, settings: Settings2 };
+const ICONS: Record<NavEntry, LucideIcon> = { overview: Gauge, 'native-spread': ArrowLeftRight, crossex: Layers, 'native-accounts': KeyRound, asset: Wallet, positions: Layers, 'daily-report': FileText, monitor: Activity, news: Newspaper, 'var-screener': SlidersHorizontal, 'token-regime': Compass, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, varlighter: Waves, 'cex-wick': Crosshair, 'exdiv-arb': CalendarClock, fundingbook: Percent, 'funding-arb': Scale, options: Sigma, mev: Zap, 'chain-arb': Link2, apyx: Landmark, 'cap-yt': Coins, 'xyz-lab': FlaskConical, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, crowdsec: ShieldCheck, audit: Lock, settings: Settings2 };
 
 const RAIL: Record<WorkspaceId, [string, LucideIcon]> = {
-  overview: ['资产', Wallet], market: ['行情', Activity], trading: ['交易', ArrowLeftRight],
+  overview: ['总览', Gauge], market: ['行情', Activity], trading: ['交易', ArrowLeftRight],
   strategy: ['策略', SlidersHorizontal], options: ['期权', Sigma], onchain: ['链上', Link2],
   research: ['研究室', FlaskConical], system: ['系统', Settings2],
 };
@@ -78,6 +78,7 @@ type Props = DockProps & {
   onExpired: () => void; tokenNotice: string | null;
   /** A pending AI proposal that differs from the options holdings (GET /api/options/ai/notice), or null. */
   optionsNotice?: string | null;
+  onOpenKillSwitch?: () => void;
   statusBar: ReactNode; children: ReactNode;
 };
 type MenuSection = WorkspaceId | 'all';
@@ -172,10 +173,11 @@ const TerminalSidebar = memo(function TerminalSidebar({
 });
 
 const TerminalMobileQuick = memo(function TerminalMobileQuick({
-  route, available, activeSection, tokenNotice, optionsNotice, show,
+  route, available, activeSection, tokenNotice, optionsNotice, onOpenKillSwitch, show,
 }: {
   route: Route; available: ReadonlySet<NavEntry>; activeSection: MenuSection | null;
   tokenNotice: string | null; optionsNotice: string | null;
+  onOpenKillSwitch?: () => void;
   show: (section: MenuSection, trigger: HTMLElement) => void;
 }) {
   const current = navEntries[route.page];
@@ -185,16 +187,16 @@ const TerminalMobileQuick = memo(function TerminalMobileQuick({
     return <a href={navEntries[page].href} aria-current={route.page === page ? 'page' : undefined}><Icon size={20} aria-hidden="true" />{name}</a>;
   };
   return <nav className="mobile-quick" aria-label="快捷导航">
+    {shortLink('overview', '总览')}
     {shortLink('asset', '资产')}
     {shortLink('monitor', '行情')}
     <button type="button" aria-expanded={activeSection === 'trading'} className={current.workspace === 'trading' ? 'active' : ''} onClick={e => show('trading', e.currentTarget)}><ArrowLeftRight size={20} />交易</button>
-    {shortLink('positions', '持仓')}
-    {!available.has('asset') && shortLink('status', '状态')}
+    {onOpenKillSwitch && <button type="button" className="mobile-kill-switch" data-kill-switch-trigger="mobile" aria-label="全局急停" onClick={onOpenKillSwitch}><OctagonAlert size={19} aria-hidden="true" />急停</button>}
     <button type="button" aria-expanded={activeSection === 'all'} onClick={e => show('all', e.currentTarget)}><LayoutGrid size={19} aria-hidden="true" />更多{(tokenNotice || optionsNotice) && <span className="nav-dot" role="img" aria-label={[tokenNotice, optionsNotice].filter(Boolean).join(' · ') || '有待处理提示'} />}</button>
   </nav>;
 });
 
-export function TerminalShell({ route, available, tokenNotice, optionsNotice = null, onExpired, statusBar, children }: Props) {
+export function TerminalShell({ route, available, tokenNotice, optionsNotice = null, onExpired, onOpenKillSwitch, statusBar, children }: Props) {
   const groups = useMemo(() => workspaceGroups(available), [available]);
   const [compact, setCompact] = useState(compactByDefault);
   const [menu, setMenu] = useState<MenuSection | null>(null);
@@ -250,13 +252,14 @@ export function TerminalShell({ route, available, tokenNotice, optionsNotice = n
         {compact && <button type="button" aria-label="打开全部模块" title="打开全部模块" className="icon-button module-launcher"
           aria-expanded={activeSection === 'all'} onClick={e => show('all', e.currentTarget)}><Plus size={18} /></button>}
         <a className="icon-button alert-shortcut" href="#/feishu-alerts" title="飞书告警" aria-label="飞书告警"><BellRing size={17} /></a>
+        {onOpenKillSwitch && <button type="button" className="kill-switch-top" data-kill-switch-trigger="topbar" aria-label="全局急停" title="一键全局急停（暂停全部自动策略并撤销在途挂单）" onClick={onOpenKillSwitch}><OctagonAlert size={15} aria-hidden="true" /><span>急停</span></button>}
         <div className="topbar-right">{statusBar}<span className="desk-context">{workspaceLabels[current.workspace]}<ChevronRight size={13} />{current.text}</span></div>
       </header>
       {children}
     </div>
     <TerminalMobileQuick
       route={route} available={available} activeSection={activeSection}
-      tokenNotice={tokenNotice} optionsNotice={optionsNotice} show={show}
+      tokenNotice={tokenNotice} optionsNotice={optionsNotice} onOpenKillSwitch={onOpenKillSwitch} show={show}
     />
   </div>;
 }

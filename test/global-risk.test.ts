@@ -1,0 +1,770 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { once } from 'node:events';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import { ContractError } from '../src/contracts.ts';
+import { registerModuleHttp } from '../src/module-routes.ts';
+import { createReadTokens } from '../src/read-token.ts';
+import { cockpitHttp } from '../src/service/cockpit-http.ts';
+import { openCockpit } from '../src/service/cockpit-wiring.ts';
+import { collectGlobalRiskOverview } from '../src/service/global-risk.ts';
+import {
+  createKillSwitchController,
+  KILL_SWITCH_CONFIRM_PHRASE,
+  KillSwitchUnknownError,
+  RISK_CONTROL_DB_FILE,
+  type KillSwitchTarget,
+} from '../src/service/kill-switch.ts';
+import { createExecutorServer } from './executor-http-fixture.ts';
+import { createHarness } from './harness.ts';
+import {
+  buildKillSwitchBody,
+  effectiveL205,
+  effectiveOverallLevel,
+  formatHealthFactor,
+  formatSignedUsd,
+  formatUsd,
+  isConfirmPhraseReady,
+  parseExternalL205,
+  unresolvedKillSwitchModules,
+} from '../web/src/overview-model.ts';
+
+function makeTempDir(): { dir: string; cleanup: () => void } {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-global-risk-'));
+  return { dir, cleanup: () => { rmSync(dir, { recursive: true, force: true }); } };
+}
+
+test('全局急停：参数校验拒绝非法短语/编号/模块，零副作用', async t => {
+  const tmp = makeTempDir();
+  let called = 0;
+  const controller = createKillSwitchController({
+    dir: tmp.dir,
+    targets: [{
+      module: 'oil-rules',
+      label: '原油自动规则',
+      enabled: () => true,
+      execute: async () => {
+        called += 1;
+        return { status: 'paused', pausedCount: 1, message: '已暂停 1 条' };
+      },
+    }],
+    log() {},
+  });
+  t.after(() => { controller.close(); tmp.cleanup(); });
+
+  await assert.rejects(
+    controller.trigger({ confirmPhrase: 'emergency-stop', requestId: 'req-bad-phrase-1' }, 'sess-1'),
+    err => err instanceof ContractError && err.status === 400 && err.code === 'confirm_required',
+  );
+  await assert.rejects(
+    controller.trigger({ confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE, requestId: 'bad id!' }, 'sess-1'),
+    err => err instanceof ContractError && err.status === 400 && err.code === 'invalid_request_id',
+  );
+  await assert.rejects(
+    controller.trigger({
+      confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
+      requestId: 'req-bad-reason-1',
+      reason: 'bad\u0007reason',
+    }, 'sess-1'),
+    err => err instanceof ContractError && err.status === 400 && err.code === 'invalid_reason',
+  );
+  await assert.rejects(
+    controller.trigger({
+      confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
+      requestId: 'req-unknown-mod-1',
+      modules: ['non-existent-mod'],
+    }, 'sess-1'),
+    err => err instanceof ContractError && err.status === 400 && err.code === 'invalid_modules',
+  );
+  assert.equal(called, 0, '参数校验未通过时严禁调用任何下游停止动作');
+});
+
+test('全局急停：并发同 requestId 单飞去重、完成后幂等回放与载荷篡改 409', async t => {
+  const tmp = makeTempDir();
+  let calls = 0;
+  let resolveGate = () => {};
+  const gate = new Promise<void>(resolve => { resolveGate = resolve; });
+  const alertTexts: string[] = [];
+
+  const controller = createKillSwitchController({
+    dir: tmp.dir,
+    targets: [{
+      module: 'native-spread',
+      label: '原生跨所套利',
+      enabled: () => true,
+      execute: async ctx => {
+        calls += 1;
+        assert.match(ctx.deriveUuid('leg-1'), /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+        assert.ok(ctx.deriveExecutionRequestId('leg-1').startsWith('exec-v1-'));
+        await gate;
+        return { status: 'paused', pausedCount: 2, message: '已暂停 2 条跨所规则' };
+      },
+    }],
+    alert: {
+      notify(text) {
+        alertTexts.push(text);
+        return 1;
+      },
+    },
+    log() {},
+  });
+  t.after(() => { controller.close(); tmp.cleanup(); });
+
+  const reqId = 'ks-idem-concurrent-001';
+  const p1 = controller.trigger({ confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE, requestId: reqId, reason: '风控演练' }, 'sess-a');
+  const p2 = controller.trigger({ confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE, requestId: reqId, reason: '风控演练' }, 'sess-a');
+  // 等待目标进入在途态
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(controller.snapshot().inProgress, true);
+  resolveGate();
+
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(calls, 1, '并发相同 requestId 必须单飞只执行一次');
+  assert.equal(r1.id, r2.id);
+  assert.equal(r1.allConfirmedStopped, true);
+  assert.equal(r1.status, 'completed');
+  assert.equal(r2.replayed, true);
+  assert.equal(alertTexts.length, 1, 'P0 告警只发送一次');
+
+  // 完成后重放相同 requestId + 相同载荷 -> 返回历史记录不重复执行
+  const r3 = await controller.trigger({ confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE, requestId: reqId, reason: '风控演练' }, 'sess-b');
+  assert.equal(calls, 1);
+  assert.equal(r3.id, r1.id);
+  assert.equal(r3.replayed, true);
+
+  // 同 requestId 改 reason 或 modules -> 409 request_reused
+  await assert.rejects(
+    controller.trigger({ confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE, requestId: reqId, reason: '改成别的理由' }, 'sess-a'),
+    err => err instanceof ContractError && err.status === 409 && err.code === 'request_reused',
+  );
+  await assert.rejects(
+    controller.trigger({ confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE, requestId: reqId, reason: '风控演练', modules: ['native-spread'] }, 'sess-a'),
+    err => err instanceof ContractError && err.status === 409 && err.code === 'request_reused',
+  );
+});
+
+test('全局急停：部分模块失败、超时与未知结果绝不谎报完成，脱敏落盘并支持按模块定点重试', async t => {
+  const tmp = makeTempDir();
+  const dir = tmp.dir;
+  let failOnce = true;
+  let hangOnce = true;
+  const alerts: string[] = [];
+
+  const targets: KillSwitchTarget[] = [
+    {
+      module: 'oil-rules',
+      label: '原油自动规则',
+      enabled: () => true,
+      execute: async () => ({ status: 'paused', pausedCount: 3, message: '已暂停 3 条规则' }),
+    },
+    {
+      module: 'executor-jobs',
+      label: '双腿执行任务',
+      enabled: () => true,
+      execute: async () => ({ status: 'cancelled', cancelledCount: 2, message: '已中止 2 个任务' }),
+    },
+    {
+      module: 'mev',
+      label: 'MEV 套利',
+      enabled: () => false,
+      execute: async () => ({ status: 'idle', message: '未启用' }),
+    },
+    {
+      module: 'cex-wick',
+      label: 'CEX 接针',
+      enabled: () => true,
+      execute: async () => {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error('upstream rejected Bearer sk_secret_token_99999999');
+        }
+        return { status: 'cancelled', pausedCount: 1, cancelledCount: 4, message: '重试撤单成功' };
+      },
+    },
+    {
+      module: 'crossex',
+      label: 'CrossEx',
+      enabled: () => true,
+      execute: async () => {
+        throw new KillSwitchUnknownError('撤单请求发出后连接中断');
+      },
+    },
+    {
+      module: 'dex',
+      label: 'DEX 价差',
+      enabled: () => true,
+      execute: async ctx => {
+        if (hangOnce) {
+          hangOnce = false;
+          await new Promise<void>(resolve => {
+            ctx.signal.addEventListener('abort', () => {
+              setTimeout(resolve, 40);
+            }, { once: true });
+          });
+          return { status: 'paused', message: '晚到的成功' };
+        }
+        return { status: 'paused', pausedCount: 1, message: '重试已暂停' };
+      },
+    },
+  ];
+
+  const controller = createKillSwitchController({
+    dir,
+    targets,
+    moduleTimeoutMs: 80,
+    alert: { notify(text) { alerts.push(text); return 1; } },
+    log() {},
+  });
+  t.after(() => { controller.close(); tmp.cleanup(); });
+
+  const first = await controller.trigger({
+    confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
+    requestId: 'ks-partial-timeout-001',
+    reason: '市场闪崩止损',
+  }, 'sess-ops-1');
+
+  assert.equal(first.allConfirmedStopped, false, '任一模块失败或超时严禁回报全部确认停止');
+  assert.equal(first.status, 'partial');
+  assert.equal(first.persisted, true);
+  assert.equal(first.alertSent, true);
+  assert.equal(first.summary.paused, 1);
+  assert.equal(first.summary.cancelled, 1);
+  assert.equal(first.summary.idle, 1);
+  assert.equal(first.summary.failed, 1);
+  assert.equal(first.summary.unknown, 2);
+
+  const wickRes = first.modules.find(m => m.module === 'cex-wick');
+  const crossexRes = first.modules.find(m => m.module === 'crossex');
+  const dexRes = first.modules.find(m => m.module === 'dex');
+  assert.equal(wickRes?.status, 'failed');
+  assert.ok(!wickRes?.error?.includes('sk_secret_token_99999999'), '错误信息必须脱敏，严禁泄漏令牌');
+  assert.equal(crossexRes?.status, 'unknown');
+  assert.equal(dexRes?.status, 'unknown');
+  assert.match(dexRes?.error ?? '', /超时/);
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0]!, /存在未确认停止模块/);
+  assert.ok(!alerts[0]!.includes('sk_secret_token_99999999'));
+
+  // 校验独立 SQLite 库 PRAGMA 配置与记录落盘
+  const db = new DatabaseSync(join(dir, RISK_CONTROL_DB_FILE));
+  try {
+    const mode = db.prepare('PRAGMA journal_mode').get() as { journal_mode?: string };
+    assert.equal(mode.journal_mode?.toLowerCase(), 'wal');
+    const row = db.prepare('SELECT status, request_id FROM kill_switch_events WHERE request_id = ?')
+      .get('ks-partial-timeout-001') as { status?: string; request_id?: string } | undefined;
+    assert.equal(row?.status, 'partial');
+  } finally {
+    db.close();
+  }
+
+  // 定点重试失败与超时的两个模块
+  const retry = await controller.trigger({
+    confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
+    requestId: 'ks-partial-retry-002',
+    reason: '定点重试未确认模块',
+    modules: ['cex-wick', 'dex'],
+  }, 'sess-ops-1');
+  assert.equal(retry.allConfirmedStopped, true);
+  assert.equal(retry.status, 'completed');
+  assert.deepEqual(retry.targetModules, ['cex-wick', 'dex']);
+  assert.equal(retry.modules.length, 2);
+  assert.equal(controller.history(10).items.length, 2);
+});
+
+test('全局急停：进程重启自动收口遗留 in_progress 记录为 unknown', async t => {
+  const tmp = makeTempDir();
+  const dir = tmp.dir;
+  const c1 = createKillSwitchController({ dir, targets: [], log() {} });
+  c1.close();
+
+  const db = new DatabaseSync(join(dir, RISK_CONTROL_DB_FILE));
+  try {
+    db.prepare(`INSERT INTO kill_switch_events(
+      id, request_id, payload_hash, session_id_hash, reason, target_modules_json,
+      status, started_at, finished_at, summary_json, modules_json, alert_sent
+    ) VALUES (?, ?, ?, ?, ?, NULL, 'in_progress', ?, NULL, ?, ?, 0)`).run(
+      'ks-crashed-1',
+      'ks-crashed-req-1',
+      'hash-1',
+      'sess-hash',
+      '崩前急停',
+      Date.now() - 5_000,
+      JSON.stringify({ total: 1, paused: 0, cancelled: 0, idle: 0, failed: 0, unknown: 1 }),
+      JSON.stringify([{
+        module: 'cex-wick', label: 'CEX 接针', enabled: true, status: 'unknown',
+        pausedCount: 0, cancelledCount: 0, durationMs: 0, message: '执行中', error: null,
+      }]),
+    );
+  } finally {
+    db.close();
+  }
+
+  const c2 = createKillSwitchController({ dir, targets: [], log() {} });
+  t.after(() => { c2.close(); tmp.cleanup(); });
+  const snap = c2.snapshot();
+  assert.equal(snap.inProgress, false);
+  assert.equal(snap.lastEvent?.id, 'ks-crashed-1');
+  assert.equal(snap.lastEvent?.status, 'unknown');
+  assert.equal(snap.lastEvent?.allConfirmedStopped, false);
+  assert.ok(snap.lastEvent?.finishedAt !== null);
+});
+
+test('全局风险总览：0 外网请求、跨策略多空轧差/去重、保证金与 DeFi 健康因子、L205 与缺省降级', async () => {
+  const now = Date.UTC(2026, 11, 17, 12, 0, 0);
+  let cachedPositionsCalls = 0;
+
+  const overview = await collectGlobalRiskOverview({
+    now: () => now,
+    asset: {
+      ledger: async () => ({
+        imported: true,
+        ledger: {
+          dataKind: 'personal',
+          connections: {
+            bn: { configured: true, lastSync: new Date(now - 60_000).toISOString(), error: null },
+          },
+        },
+        summary: {
+          valuation: { total: 320_000, missingValues: 0, partial: false },
+          measures: { held: 320_000, adjusted: 318_000 },
+        },
+      }),
+      dailyChanges: async () => ({
+        days: [
+          { date: '2026-12-17', change: 3_000, previousAdjusted: 315_000 },
+        ],
+      }),
+      cachedPositions: async () => {
+        cachedPositionsCalls += 1;
+        return {
+          exchanges: [
+            {
+              id: 'binance',
+              accounts: [{
+                configured: true,
+                scopes: [{
+                  status: 'live',
+                  positions: [
+                    // BTC long on binance 已由 native-spread 上报，应去重不重复累加
+                    { symbol: 'BTCUSDT', side: 'long', notional: 15_000 },
+                  ],
+                }],
+              }],
+            },
+            {
+              id: 'okx',
+              accounts: [{
+                configured: true,
+                scopes: [{
+                  status: 'live',
+                  positions: [
+                    // ETH 未在策略中上报，净多 60,000（>=25,000 -> warn）
+                    { symbol: 'ETHUSDT', side: 'long', notional: 60_000 },
+                    // SOL 净多 120,000（>=100,000 -> danger）
+                    { symbol: 'SOLUSDT', side: 'long', notional: 120_000 },
+                  ],
+                }],
+              }],
+            },
+          ],
+        };
+      },
+    },
+    nativeState: () => ({
+      rules: [{ id: 'r1', phase: 'active' }],
+      jobs: [],
+      portfolio: {
+        summary: { complete: true, balanceComplete: true },
+        pairs: [{
+          symbol: 'BTCUSDT',
+          longVenue: 'binance',
+          shortVenue: 'okx',
+          long: { venue: 'binance', matchedNotional: 15_000 },
+          short: { venue: 'okx', matchedNotional: 10_000 },
+        }],
+        unmatched: [],
+        accounts: [
+          {
+            venue: 'binance',
+            balance: {
+              receivedAt: now - 5_000,
+              data: {
+                equity: 100_000,
+                available: 12_000,
+                initialMargin: 88_000,
+                maintMargin: 62_000,
+              },
+            },
+            positions: {},
+          },
+        ],
+      },
+    }),
+    cexWickState: () => ({
+      status: 'running',
+      mode: 'live',
+      marginGuarded: true,
+      positions: [
+        { symbol: 'BTCUSDT', venue: 'gate', side: 'short', notionalUsd: 5_000 },
+      ],
+      attentionPositions: [],
+      venues: { gate: { activeOrders: 2 }, bitget: { activeOrders: 1 } },
+    }),
+    apyx: {
+      view: () => ({}),
+      execState: () => ({
+        status: 'running',
+        mode: 'live',
+        activePositions: [{ buyNotionalUsd: 12_000, hedgedNotionalUsd: 12_000 }],
+        activeOrders: [],
+      }),
+      flashLoopState: () => ({
+        status: 'running',
+        activePositions: [{ collateralNotionalUsd: 200_000, debtUsd: 170_000, hedgedNotionalUsd: 0 }],
+        wallet: {
+          onchain: {
+            checkedAt: now - 5_000,
+            positionState: { ltvBps: 8500, healthFactor1e4: 10_750 },
+            vaultState: { lltv: '915000000000000000' },
+          },
+        },
+        anchor: { currentLtvPct: 85, projectedLtvPct: 86.5, oracleSkewDetected: false },
+        config: { emergencyDeLoopLtvPct: 80, targetSafeLtvPct: 70 },
+      }),
+    },
+    alerts: {
+      unacked: () => ({
+        counts: { total: 2, p0: 1, p1: 1 },
+        items: [
+          { id: 101, createdAt: now - 10_000, severity: 'P0', category: 'margin', title: 'Binance 保证金守卫', text: '维持保证金率达到 62%' },
+        ],
+      }),
+      policyView: () => ({ quiet: { active: false, until: null } }),
+    },
+    readL205: () => ({
+      updatedAt: now - 2_000,
+      failClosed: true,
+      providers: [
+        { module: 'native-spread', status: 'ok', claimCount: 2 },
+        { module: 'cex-wick', status: 'degraded', claimCount: 0, error: 'timeout' },
+      ],
+      claims: [{ module: 'native-spread', venue: 'binance', accountMasked: 'bn***01', symbol: 'BTCUSDT', kind: 'position', reason: 'active' }],
+      conflicts: [{
+        kind: 'overlap',
+        venue: 'binance',
+        accountMasked: 'bn***01',
+        symbol: 'BTCUSDT',
+        modules: ['native-spread', 'cex-wick'],
+        reason: '同账户标的占用重叠',
+      }],
+      quotas: [],
+      activeReservationCount: 1,
+    }),
+    oilState: () => { throw new Error('oil snapshot corrupted'); },
+  });
+
+  assert.equal(cachedPositionsCalls, 1, '仅通过本地 cachedPositions 读取持仓');
+  assert.equal(overview.overallLevel, 'danger');
+  assert.equal(overview.asset.available, true);
+  assert.equal(overview.asset.totalUsd, 320_000);
+  assert.equal(overview.asset.dailyChangeUsd, 3_000);
+
+  // BTC: native-spread (+15000 - 10000) + cex-wick (-5000) => 净 Delta = 0（资产缓存 BTC 已去重）
+  const btc = overview.risk.symbolExposures.find(s => s.symbol === 'BTC');
+  assert.ok(btc, '应聚合 BTC 跨策略敞口');
+  assert.equal(btc.longNotionalUsd, 15_000);
+  assert.equal(btc.shortNotionalUsd, 15_000);
+  assert.equal(btc.netDeltaUsd, 0);
+  assert.equal(btc.hedgeRatioPct, 100);
+
+  // ETH: 仅来自资产缓存 -> 净多 60,000 -> warn；SOL: 净多 120,000 -> danger
+  const eth = overview.risk.symbolExposures.find(s => s.symbol === 'ETH');
+  assert.ok(eth, '应纳入未与策略重叠的资产持仓 ETH');
+  assert.equal(eth.netDeltaUsd, 60_000);
+  assert.equal(eth.level, 'warn');
+  const sol = overview.risk.symbolExposures.find(s => s.symbol === 'SOL');
+  assert.ok(sol, '应纳入超大单边敞口 SOL');
+  assert.equal(sol.netDeltaUsd, 120_000);
+  assert.equal(sol.level, 'danger');
+
+  // 保证金高水位 -> danger
+  const bnMargin = overview.risk.venueMargins.find(m => m.venue === 'binance');
+  assert.ok(bnMargin);
+  assert.equal(bnMargin.maintMarginRatePct, 62);
+  assert.equal(bnMargin.level, 'danger');
+
+  // DeFi Morpho 健康因子 1.075 -> danger
+  const morpho = overview.risk.defiHealth.find(d => d.protocol.includes('Morpho'));
+  assert.ok(morpho, '应聚合 Apyx Morpho 健康因子');
+  assert.equal(morpho.healthFactor, 1.075);
+  assert.equal(morpho.level, 'danger');
+
+  // L205 冲突与 failClosed 对齐 #43
+  assert.equal(overview.l205.available, true);
+  assert.equal(overview.l205.failClosed, true);
+  assert.equal(overview.l205.conflictCount, 1);
+  assert.equal(overview.l205.degradedProviderCount, 1);
+  assert.equal(overview.l205.conflicts[0]?.accountMasked, 'bn***01');
+
+  // 故障子源隔离：oilState 抛错记为 error 且标记 partial，不阻塞其他模块
+  const oilStrat = overview.strategies.find(s => s.key === 'oil');
+  assert.equal(oilStrat?.state, 'error');
+  assert.equal(overview.risk.dataQuality.partial, true);
+  assert.ok(overview.risk.dataQuality.missingSources.some(s => s.includes('原油')));
+});
+
+test('全局风险总览：L205 缺席与零启用策略平滑降级不报错', async () => {
+  const overview = await collectGlobalRiskOverview({
+    now: () => Date.UTC(2026, 11, 17, 12, 0, 0),
+  });
+  assert.equal(overview.l205.available, false);
+  assert.equal(overview.l205.conflictCount, 0);
+  assert.equal(overview.asset.available, false);
+  assert.equal(overview.strategySummary.totalEnabled, 0);
+  assert.equal(overview.overallLevel, 'normal');
+});
+
+test('HTTP 鉴权与 R3 边界：只读令牌全 403、缺 CSRF 头 403、登录会话完整闭环', async t => {
+  const harness = createHarness();
+  const readTokens = createReadTokens({ dir: harness.dir, log() {} });
+  const publicTok = readTokens.generate({ name: 'ro-pub', scopes: ['public'] }).token;
+  const systemTok = readTokens.generate({ name: 'ro-sys', scopes: ['system'] }).token;
+  const portfolioTok = readTokens.generate({ name: 'ro-port', scopes: ['portfolio'] }).token;
+
+  let stopCalled = 0;
+  const ks = createKillSwitchController({
+    dir: harness.dir,
+    targets: [{
+      module: 'oil-rules',
+      label: '原油自动规则',
+      enabled: () => true,
+      execute: async () => {
+        stopCalled += 1;
+        return { status: 'paused', pausedCount: 1, message: '已暂停 1 条' };
+      },
+    }],
+    log() {},
+  });
+
+  const accessToken = 'cockpit-http-test-token';
+  const server = createExecutorServer({
+    executor: harness.ex,
+    accessToken,
+    readTokens,
+    moduleHttp: registerModuleHttp([cockpitHttp({
+      overview: async () => collectGlobalRiskOverview({
+        killSwitchSnapshot: limit => ks.snapshot(limit),
+      }),
+      killSwitch: (input, sessionId) => ks.trigger(input, sessionId),
+      killSwitchHistory: limit => ks.history(limit),
+    })]),
+    log() {},
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    const closed = once(server, 'close');
+    server.close();
+    server.closeAllConnections();
+    await closed;
+    ks.close();
+    harness.dispose();
+  });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const origin = `http://127.0.0.1:${addr.port}`;
+
+  // 1. 匿名访问一律 401
+  assert.equal((await fetch(`${origin}/api/risk/overview`)).status, 401);
+  assert.equal((await fetch(`${origin}/api/risk/kill-switch/history`)).status, 401);
+  assert.equal((await fetch(`${origin}/api/risk/kill-switch`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-pa-executor': '1' },
+    body: JSON.stringify({ confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE, requestId: 'anon-req-001' }),
+  })).status, 401);
+
+  // 2. 所有 scope 的只读令牌访问 /api/risk/* 一律 403
+  for (const tok of [publicTok, systemTok, portfolioTok]) {
+    const h = { authorization: `Bearer ${tok}` };
+    assert.equal((await fetch(`${origin}/api/risk/overview`, { headers: h })).status, 403);
+    assert.equal((await fetch(`${origin}/api/risk/kill-switch/history`, { headers: h })).status, 403);
+    assert.equal((await fetch(`${origin}/api/risk/kill-switch`, {
+      method: 'POST',
+      headers: { ...h, 'content-type': 'application/json', 'x-pa-executor': '1' },
+      body: JSON.stringify({ confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE, requestId: 'ro-req-00001' }),
+    })).status, 403);
+  }
+  assert.equal(stopCalled, 0, '只读令牌与匿名请求绝不能触发急停');
+
+  // 3. 登录会话 Cookie
+  const loginRes = await fetch(`${origin}/login?token=${accessToken}`, { redirect: 'manual' });
+  assert.ok([302, 303].includes(loginRes.status));
+  const rawCookie = loginRes.headers.get('set-cookie');
+  assert.ok(rawCookie);
+  const cookie = rawCookie.split(';')[0]!;
+
+  // 4. 登录会话读取总览（带非法 query 返回 400）
+  assert.equal((await fetch(`${origin}/api/risk/overview?foo=1`, { headers: { cookie } })).status, 400);
+  const ovRes = await fetch(`${origin}/api/risk/overview`, { headers: { cookie } });
+  assert.equal(ovRes.status, 200);
+  const ovJson = await ovRes.json() as { overallLevel?: string; killSwitch?: { available?: boolean } };
+  assert.equal(ovJson.overallLevel, 'normal');
+  assert.equal(ovJson.killSwitch?.available, true);
+
+  // 5. POST /api/risk/kill-switch 缺 x-pa-executor: 1 -> 403
+  const noCsrf = await fetch(`${origin}/api/risk/kill-switch`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE, requestId: 'sess-no-csrf-01' }),
+  });
+  assert.equal(noCsrf.status, 403);
+  assert.equal(stopCalled, 0);
+
+  // 6. 登录会话 + x-pa-executor: 1 成功执行并落盘历史
+  const ksRes = await fetch(`${origin}/api/risk/kill-switch`, {
+    method: 'POST',
+    headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
+    body: JSON.stringify({
+      confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
+      requestId: 'sess-valid-ks-01',
+      reason: 'HTTP 联调验证',
+    }),
+  });
+  assert.equal(ksRes.status, 200);
+  const ksJson = await ksRes.json() as { allConfirmedStopped?: boolean; status?: string };
+  assert.equal(ksJson.allConfirmedStopped, true);
+  assert.equal(ksJson.status, 'completed');
+  assert.equal(stopCalled, 1);
+
+  const histRes = await fetch(`${origin}/api/risk/kill-switch/history?limit=5`, { headers: { cookie } });
+  assert.equal(histRes.status, 200);
+  const histJson = await histRes.json() as { items?: Array<{ requestId: string }> };
+  assert.equal(histJson.items?.[0]?.requestId, 'sess-valid-ks-01');
+});
+
+test('前端总览纯模型：确认短语、重试目标提取、L205 兼容解析与格式化', () => {
+  assert.equal(isConfirmPhraseReady('EMERGENCY-STOP'), true);
+  assert.equal(isConfirmPhraseReady(' EMERGENCY-STOP '), true);
+  assert.equal(isConfirmPhraseReady('emergency-stop'), false);
+  assert.equal(isConfirmPhraseReady(''), false);
+
+  assert.deepEqual(
+    buildKillSwitchBody({ confirmPhrase: ' EMERGENCY-STOP ', requestId: 'req-12345678', reason: '  异常行情  ' }),
+    { confirmPhrase: 'EMERGENCY-STOP', requestId: 'req-12345678', reason: '异常行情' },
+  );
+  assert.deepEqual(
+    buildKillSwitchBody({ confirmPhrase: 'EMERGENCY-STOP', requestId: 'req-12345678', reason: '', modules: ['dex', 'cex-wick'] }),
+    { confirmPhrase: 'EMERGENCY-STOP', requestId: 'req-12345678', modules: ['dex', 'cex-wick'] },
+  );
+
+  assert.deepEqual(
+    unresolvedKillSwitchModules({
+      id: '1', requestId: 'r1', sessionHash: 's', reason: 'test', targetModules: null,
+      status: 'partial', allConfirmedStopped: false, startedAt: 1, finishedAt: 2,
+      summary: { total: 3, paused: 1, cancelled: 0, idle: 0, failed: 1, unknown: 1 },
+      modules: [
+        { module: 'oil-rules', label: '原油', enabled: true, status: 'paused', pausedCount: 1, cancelledCount: 0, durationMs: 10, message: 'ok', error: null },
+        { module: 'cex-wick', label: '接针', enabled: true, status: 'failed', pausedCount: 0, cancelledCount: 0, durationMs: 12, message: 'fail', error: 'err' },
+        { module: 'dex', label: 'DEX', enabled: true, status: 'unknown', pausedCount: 0, cancelledCount: 0, durationMs: 8000, message: 'timeout', error: 'timeout' },
+      ],
+      alertSent: true, persisted: true, persistError: null,
+    }),
+    ['cex-wick', 'dex'],
+  );
+
+  const parsedL205 = parseExternalL205({
+    updatedAt: 1_700_000_000_000,
+    failClosed: false,
+    providers: [{ module: 'cex-wick', status: 'ok', claimCount: 1 }, { module: 'apyx', status: 'degraded', claimCount: 0 }],
+    claims: [{ module: 'cex-wick', venue: 'binance', accountMasked: 'bn***88', symbol: 'ETHUSDT', kind: 'position', reason: 'hedge' }],
+    conflicts: [{ kind: 'quota_exceeded', venue: 'binance', accountMasked: 'bn***88', symbol: 'ETHUSDT', modules: ['cex-wick', 'native-spread'], reason: '超配额' }],
+    quotas: [{ venue: 'binance' }],
+    activeReservationCount: 2,
+  });
+  assert.ok(parsedL205);
+  assert.equal(parsedL205.available, true);
+  assert.equal(parsedL205.conflictCount, 1);
+  assert.equal(parsedL205.degradedProviderCount, 1);
+  assert.equal(parsedL205.conflicts[0]?.kind, 'quota_exceeded');
+  assert.equal(parseExternalL205({ bad: true }), null);
+
+  const baseOverview = {
+    generatedAt: 1,
+    overallLevel: 'normal' as const,
+    asset: { available: false, imported: false, dataKind: null, totalUsd: null, adjustedUsd: null, dailyChangeUsd: null, dailyChangePct: null, dailyChangeDate: null, stale: false, missingValues: 0, partial: false, lastSyncAt: null, staleReason: null, error: null },
+    strategySummary: { totalEnabled: 0, running: 0, paused: 0, stopped: 0, error: 0, attention: 0, pendingTotal: 0, attentionTotal: 0, idle: 0 },
+    strategies: [],
+    risk: { level: 'normal' as const, totalGrossNotionalUsd: 0, totalNetDeltaUsd: 0, symbolExposures: [], venueMargins: [], defiHealth: [], dataQuality: { partial: false, missingSources: [], note: null } },
+    alerts: { available: false, unackedCounts: { total: 0, p0: 0, p1: 0 }, recentUnacked: [], quietActive: false, quietUntil: null },
+    l205: { available: false, updatedAt: null, failClosed: false, degradedProviderCount: 0, providerCount: 0, claimCount: 0, conflictCount: 0, quotaCount: 0, activeReservationCount: 0, conflicts: [] },
+    killSwitch: { available: true, inProgress: false, lastEvent: null, recentEvents: [], storeError: null },
+  };
+  const mergedL205 = effectiveL205(baseOverview, parsedL205);
+  assert.equal(mergedL205.conflictCount, 1);
+  assert.equal(effectiveOverallLevel(baseOverview, mergedL205), 'danger');
+
+  assert.equal(formatUsd(123456.7), '$123,456.7');
+  assert.equal(formatSignedUsd(-420.5), '-$420.5');
+  assert.equal(formatHealthFactor(1.2345), '1.23');
+  assert.equal(formatHealthFactor(null), '—');
+});
+
+test('cockpit-wiring：DEX IPC 急停在未配置子引擎时不误发写请求，开启态精准调用 maker/stop 与 live/arb 停机', async t => {
+  const tmp = makeTempDir();
+  const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+  let active = false;
+  const runtime = openCockpit({
+    dir: tmp.dir,
+    log() {},
+    dexForward: {
+      page: async req => {
+        calls.push({ method: req.method, path: req.path, ...(req.body !== undefined ? { body: req.body } : {}) });
+        if (req.method === 'GET' && req.path === 'report-summary') {
+          return {
+            status: 200,
+            body: active
+              ? { live: { settings: { on: true } }, scalp: null, arb: { config: { enabled: true }, liveOn: true } }
+              : { live: null, scalp: null, arb: { config: { enabled: false }, liveOn: false } },
+          };
+        }
+        if (req.method === 'GET' && req.path === 'maker') {
+          return {
+            status: 200,
+            body: active
+              ? { sessionId: 'mk-123456', mode: 'live', config: { on: true, mode: 'live' } }
+              : { sessionId: 'mk-idle', mode: 'paper', config: { on: false, mode: 'paper' } },
+          };
+        }
+        return { status: 200, body: { ok: true } };
+      },
+    },
+  });
+  t.after(() => { runtime.close(); tmp.cleanup(); });
+
+  // 1. 未配置 live/scalp 且 arb/maker 关闭 -> idle，0 POST 写请求
+  const idleRes = await runtime.views.killSwitch({
+    confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
+    requestId: 'dex-wiring-idle-01',
+    modules: ['dex'],
+  }, 'sess-dex');
+  assert.equal(idleRes.allConfirmedStopped, true);
+  assert.equal(idleRes.modules[0]?.status, 'idle');
+  assert.equal(calls.filter(c => c.method === 'POST').length, 0);
+
+  // 2. live + arb + maker 开启 -> 只向开启项发送 POST，且 maker 使用 { sessionId, mode } 调 maker/stop
+  calls.length = 0;
+  active = true;
+  const stopRes = await runtime.views.killSwitch({
+    confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
+    requestId: 'dex-wiring-stop-02',
+    modules: ['dex'],
+  }, 'sess-dex');
+  assert.equal(stopRes.allConfirmedStopped, true);
+  assert.equal(stopRes.modules[0]?.status, 'cancelled');
+  const posts = calls.filter(c => c.method === 'POST');
+  assert.deepEqual(posts.map(p => p.path).sort(), ['arb/config', 'live/settings', 'maker/stop']);
+  assert.deepEqual(posts.find(p => p.path === 'maker/stop')?.body, { sessionId: 'mk-123456', mode: 'live' });
+});

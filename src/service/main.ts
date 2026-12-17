@@ -139,6 +139,7 @@ import { createDailyReportService } from '../daily-report/service.ts';
 import { DAILY_REPORT_DATABASE, openDailyReportStore } from '../daily-report/store.ts';
 import { dailyReportModule } from '../daily-report/module.ts';
 import { buildDailyReportCollectors } from './daily-report-wiring.ts';
+import { openCockpit } from './cockpit-wiring.ts';
 import type { FlashView, NewsOptions } from '../news/feed.ts';
 import type { VarScreenerOptions } from '../var-screener/feed.ts';
 
@@ -1251,6 +1252,30 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
   const dailyReportStore = openDailyReportStore(join(dir, DAILY_REPORT_DATABASE), { log: moduleLog });
   let runtimeStatusReader: () => Record<string, unknown> = statusView;
   let crossEx: ReturnType<typeof openCrossEx> | undefined;
+  const cockpit = openCockpit({
+    dir,
+    log: moduleLog,
+    alert: { notify: text => notifier.notify(text, 'service-fault', { bypassPolicy: true }), flush: () => notifier.flush() },
+    asset: asset ? { ledger: () => asset.ledger(), dailyChanges: () => asset.dailyChanges(), cachedPositions: () => asset.cachedPositions!() } : null,
+    executor,
+    ...(oilViewSet ? { oilState: () => oilViewSet.state() } : {}),
+    oilRules: oilRules ?? null,
+    ...(hynixViewSet ? { hynixState: () => hynixViewSet.state() } : {}),
+    ...(goldoilViewSet ? { goldoilState: () => goldoilViewSet.state() } : {}),
+    cexWick: { state: () => cexWick.views.state(), emergencyCancel: (body, sid) => cexWick.views.emergencyCancel(body, sid) },
+    apyx: apyx ? { view: () => apyx.views.view({ touch: false }), exec: apyx.views.exec, execError: () => apyx.views.execError ?? null, flashLoop: apyx.views.flashLoop, flashLoopError: () => apyx.views.flashLoopError ?? null } : null,
+    crossEx: () => crossEx,
+    exdivArb: exdivArb ? { degradedReason: () => exdivArb.degradedReason, engine: exdivArb.engine } : null,
+    options: options ? { running: () => Boolean(options.running()), views: options.views } : null,
+    mev: { state: () => mev.views.state(), stop: (body, sid) => mev.views.stop(body, sid) },
+    fundingbookState: () => fundingbook.views.state(),
+    dexForward: dex?.forward ?? null,
+    ...(monitor ? { monitorStatus: () => monitorStatus(monitor!) } : {}),
+    ...(capYt ? { capYtView: () => capYt.views.view({ touch: false }) } : {}),
+    ...(fundingArb ? { fundingArbState: () => fundingArb.views.state({ pageSize: 20 }, { touch: false }) } : {}),
+    ...(tokenRegime ? { tokenRegimeState: () => tokenRegime.views.state({ touch: false }) } : {}),
+    alerts: { unacked: limit => alertPolicy.listUnacked({ limit }), policyView: () => alertPolicy.view() },
+  });
   const dailyReport = createDailyReportService({
     store: dailyReportStore,
     dir,
@@ -1447,11 +1472,12 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
       dailyReport: declareExecutorModule('executor', {
         http: 'dailyReport', run: 'required', beginStop: 'required',
       }, dailyReportModule(dailyReport, moduleLog)),
+      cockpit: declareExecutorModule('executor', { http: 'cockpit' }, cockpit.module),
     } satisfies ServiceModuleManifest;
     boundModules = assembleExecutorModules(moduleManifest, SERVICE_MODULE_KEYS);
   }
   catch (error) {
-    for (const close of [() => security.close(), () => crossEx?.close(), () => dailyReport.close(), () => obs.close(), () => dependencyHistory?.close(), () => optionsIv?.close(), () => mev.shutdown(), () => fundingbook.close(), () => apyx?.drain(), () => capYt?.close(), () => tokenRegime?.close(), () => fundingArb?.close(), () => cexWick?.drain(), () => exdivArb?.drain(), closeBeforeRuntime]) {
+    for (const close of [() => cockpit.close(), () => security.close(), () => crossEx?.close(), () => dailyReport.close(), () => obs.close(), () => dependencyHistory?.close(), () => optionsIv?.close(), () => mev.shutdown(), () => fundingbook.close(), () => apyx?.drain(), () => capYt?.close(), () => tokenRegime?.close(), () => fundingArb?.close(), () => cexWick?.drain(), () => exdivArb?.drain(), closeBeforeRuntime]) {
       try { await close(); }
       catch (cause) { moduleLog(`执行模块装配失败后清理出错：${cause instanceof Error ? cause.message : String(cause)}`); }
     }
@@ -1606,6 +1632,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
         { label: 'tokenRegime.close', run: () => tokenRegime?.close() },
         { label: 'fundingArb.close', run: () => fundingArb?.close() },
         { label: 'dailyReport.close', run: () => dailyReport.close() },
+        { label: 'cockpit.close', run: () => cockpit.close() },
         {
           label: 'notifier.flush',
           run: () => Promise.race([

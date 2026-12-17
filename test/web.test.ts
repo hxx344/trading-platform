@@ -229,34 +229,35 @@ test('页面请求层：网络错误、超时与读响应体时中断都不带�
   } finally { globalThis.fetch = original; }
 });
 
-test('页面地址：#/status 与 #/settings 分别打开运行状态与设置；已下线的配对地址 #/pair/<配对> 与其他未知地址都回到运行状态', async () => {
+test('页面地址：#/overview、#/status 与 #/settings 分别打开总览驾驶舱、运行状态与设置；已下线的配对地址 #/pair/<配对> 与其他未知地址都回到总览驾驶舱', async () => {
   const { parseRoute } = await import('../web/src/route-parse.ts');
-  assert.deepEqual(parseRoute(''), { page: 'status' });
-  assert.deepEqual(parseRoute('#/'), { page: 'status' });
+  assert.deepEqual(parseRoute(''), { page: 'overview' });
+  assert.deepEqual(parseRoute('#/'), { page: 'overview' });
+  assert.deepEqual(parseRoute('#/overview'), { page: 'overview' });
   assert.deepEqual(parseRoute('#/status'), { page: 'status' });
   assert.deepEqual(parseRoute('#/logs'), { page: 'logs' });
   assert.deepEqual(parseRoute('#/settings'), { page: 'settings' });
-  assert.deepEqual(parseRoute('#/settings/x'), { page: 'status' });
+  assert.deepEqual(parseRoute('#/settings/x'), { page: 'overview' });
   assert.deepEqual(parseRoute('#/oil'), { page: 'oil' });
-  assert.deepEqual(parseRoute('#/oil/x'), { page: 'status' });
+  assert.deepEqual(parseRoute('#/oil/x'), { page: 'overview' });
   assert.deepEqual(parseRoute('#/hynix'), { page: 'hynix' });
   assert.deepEqual(parseRoute('#/monitor'), { page: 'monitor' });
-  assert.deepEqual(parseRoute('#/monitor/x'), { page: 'status' });
+  assert.deepEqual(parseRoute('#/monitor/x'), { page: 'overview' });
   assert.deepEqual(parseRoute('#/asset'), { page: 'asset' });
-  assert.deepEqual(parseRoute('#/asset/x'), { page: 'status' });
+  assert.deepEqual(parseRoute('#/asset/x'), { page: 'overview' });
   assert.deepEqual(parseRoute('#/positions'), { page: 'positions' });
-  assert.deepEqual(parseRoute('#/positions/x'), { page: 'status' });
+  assert.deepEqual(parseRoute('#/positions/x'), { page: 'overview' });
   assert.deepEqual(parseRoute('#/options'), { page: 'options', tab: 'desk' });
   assert.deepEqual(parseRoute('#/options/positions'), { page: 'options', tab: 'positions' });
   assert.deepEqual(parseRoute('#/options/orders'), { page: 'options', tab: 'orders' });
   assert.deepEqual(parseRoute('#/options/performance'), { page: 'options', tab: 'performance' });
   assert.deepEqual(parseRoute('#/options/rfq'), { page: 'options', tab: 'rfq' });
   assert.deepEqual(parseRoute('#/options/iv'), { page: 'options', tab: 'iv' });
-  assert.deepEqual(parseRoute('#/options/x'), { page: 'status' });
+  assert.deepEqual(parseRoute('#/options/x'), { page: 'overview' });
   assert.deepEqual(parseRoute('#/crossex'), { page: 'crossex' });
-  for (const hash of ['#/crossex/trade', '#/crossex/settings']) assert.deepEqual(parseRoute(hash), { page: 'status' }, hash);
-  for (const hash of ['#/pair', '#/pair/', '#/pair/p_1-a', '#/pair/%E0%A4%A']) assert.deepEqual(parseRoute(hash), { page: 'status' }, hash);
-  assert.deepEqual(parseRoute('#/other'), { page: 'status' });
+  for (const hash of ['#/crossex/trade', '#/crossex/settings']) assert.deepEqual(parseRoute(hash), { page: 'overview' }, hash);
+  for (const hash of ['#/pair', '#/pair/', '#/pair/p_1-a', '#/pair/%E0%A4%A']) assert.deepEqual(parseRoute(hash), { page: 'overview' }, hash);
+  assert.deepEqual(parseRoute('#/other'), { page: 'overview' });
 });
 
 test('历史列表合并：滑出最新页的记录保留；加载过更早页后最新页与已显示的没有交集且后面还有记录时，从最新页重新开始', async () => {

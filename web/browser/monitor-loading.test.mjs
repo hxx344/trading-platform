@@ -10,7 +10,7 @@ import { fakePerpetualVenues } from '../../test/perpetual-fake.ts';
 import { chainArbFixture, testGateLedger } from '../../test/chain-arb-fake.ts';
 import { fakeNews } from '../../test/news-fake.ts';
 import { hash, launchBrowser, mobile, openPage, serve } from './fixture.mjs';
-import { buildInfo, homeViews, instrument, network } from './loading-fixture.mjs';
+import { buildInfo, homeCockpitHttp, homeViews, instrument, network } from './loading-fixture.mjs';
 
 const labels = { anthropic: 'Anthropic', oil: '原油', goldoil: '金油比', hynix: '海力士', perpetual: '合约价差', moves: '异动行情' };
 let browser;
@@ -75,7 +75,7 @@ test('#68 六个行情页签分别测首次和再次进入；异动 200/204 都�
         return view;
       };
       return { views: { ...homeViews(dataset), monitor: { ...read, state: timed('state', read.state), quote: timed('quote', read.quote), candles: timed('candles', read.candles) } },
-        moduleHttp: registerModuleHttp([newsHttp(() => ({ flash: news.flash, moves: timed('moves', news.moves) }))]) };
+        moduleHttp: registerModuleHttp([homeCockpitHttp(dataset), newsHttp(() => ({ flash: news.flash, moves: timed('moves', news.moves) }))]) };
     });
     const page = await openPage(t, browser, site);
     await instrument(page);

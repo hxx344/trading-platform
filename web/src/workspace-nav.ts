@@ -14,10 +14,12 @@ export const workspaceLabels: Record<WorkspaceId, string> = {
   options: '期权', onchain: '链上', research: '研究室', system: '系统',
 };
 
-export type NavEntry = 'native-spread' | 'crossex' | 'native-accounts' | 'asset' | 'positions' | 'daily-report' | 'monitor' | 'news' | 'var-screener' | 'token-regime' | 'oil' | 'hynix' | 'goldoil' | 'varlighter' | 'cex-wick' | 'exdiv-arb' | 'fundingbook' | 'funding-arb' | 'mev' | 'chain-arb' | 'apyx' | 'cap-yt' | 'options' | 'xyz-lab' | 'status' | 'logs' | 'crowdsec' | 'audit' | 'feishu-alerts' | 'settings';
+export type NavEntry = 'overview' | 'native-spread' | 'crossex' | 'native-accounts' | 'asset' | 'positions' | 'daily-report' | 'monitor' | 'news' | 'var-screener' | 'token-regime' | 'oil' | 'hynix' | 'goldoil' | 'varlighter' | 'cex-wick' | 'exdiv-arb' | 'fundingbook' | 'funding-arb' | 'mev' | 'chain-arb' | 'apyx' | 'cap-yt' | 'options' | 'xyz-lab' | 'status' | 'logs' | 'crowdsec' | 'audit' | 'feishu-alerts' | 'settings';
 
 /** Every entry of the side navigation, in its order inside the workspace. A new page is registered here. */
 export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string; href: string }> = {
+  // 全平台总览驾驶舱（docs/global-risk.md）：默认首页，汇总资产净值、策略健康度、跨策略敞口/保证金与一键全局急停；总是显示。
+  overview: { workspace: 'overview', text: '总览驾驶舱', href: '#/overview' },
   asset: { workspace: 'overview', text: '资产', href: '#/asset' },
   // 持仓页（A-5）：资产账本已连接账户的持仓，只读；与资产页同条件显示。
   positions: { workspace: 'overview', text: '持仓', href: '#/positions' },
@@ -67,7 +69,7 @@ export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string
 };
 
 /** The entry a route belongs to: every page is its own entry (every options tab sits under 期权). The default page for
- * `#/` and unknown addresses is 运行状态 (route-parse.ts), since the ASTER pairs were retired (docs/pair-removal.md). */
+ * `#/` and unknown addresses is 总览驾驶舱 (route-parse.ts). */
 export function entryOf(route: Route): NavEntry {
   return route.page;
 }

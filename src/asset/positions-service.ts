@@ -458,6 +458,10 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
   }
   return {
     read,
+    /** Pure cached/local positions snapshot without triggering any external exchange refresh. */
+    readCached(database: DatabaseSource, unseal: Unseal): Promise<HubPositions> {
+      return readSnapshot(database, unseal, { triggerRefresh: false });
+    },
     /** Share the live reads, but cap how long the ledger waits and leave cycle reads in the background. */
     async refreshForSnapshot(database: DatabaseSource, unseal: Unseal): Promise<void> {
       const pending = new Set<Promise<void>>();

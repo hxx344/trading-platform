@@ -1,0 +1,688 @@
+// 全平台总览驾驶舱与一键全局急停的执行服务接线层（docs/global-risk.md）：
+// - 集中封装所有策略模块的只读快照采集器与急停执行目标，使 src/service/main.ts 仅需极简数行调用
+// - 遵守四进程隔离：仅经 DexForward IPC 访问 DEX 价差，严禁导入 src/varlighter/**
+import { DexOutcomeUnknown } from '../dex/ipc.ts';
+import type { ExecutorModule } from '../executor-module.ts';
+import type { DexForward } from './dex.ts';
+import { cockpitHttp, type CockpitHttpViews } from './cockpit-http.ts';
+import { collectGlobalRiskOverview, type GlobalRiskCollectors } from './global-risk.ts';
+import {
+  createKillSwitchController,
+  KillSwitchUnknownError,
+  type KillSwitchAlertHook,
+  type KillSwitchController,
+  type KillSwitchModuleContext,
+  type KillSwitchModuleOutcome,
+  type KillSwitchTarget,
+} from './kill-switch.ts';
+
+type JsonObj = Record<string, unknown>;
+const isObj = (v: unknown): v is JsonObj => v !== null && typeof v === 'object' && !Array.isArray(v);
+const strOrNull = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null);
+const numOrNull = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+
+export interface CockpitWiringInput {
+  dir: string;
+  now?: () => number;
+  log?: (line: string) => void;
+  moduleTimeoutMs?: number;
+  alert?: KillSwitchAlertHook;
+  asset?: GlobalRiskCollectors['asset'];
+  executor?: {
+    unfinished(): string[];
+    requestStop(jobId: string, requestId: string, session: string): unknown;
+    nativeConfigured(): boolean;
+    nativeState(): unknown;
+    stopNative(id: string, request: { requestId: string; session: string }): unknown;
+  } | null;
+  oilState?: () => unknown;
+  oilRules?: {
+    view(): unknown;
+    act(id: string, action: string, body: unknown, session?: string): unknown;
+  } | null;
+  hynixState?: () => unknown;
+  goldoilState?: () => unknown;
+  cexWick?: {
+    state(): unknown;
+    emergencyCancel(input: { requestId: string; expectedSessionId?: string; reason?: string }, sessionId: string): Promise<unknown>;
+  } | null;
+  apyx?: {
+    view(): unknown;
+    exec?: {
+      stateView(options?: { touch?: boolean }): unknown;
+      emergencyCancel(input: { requestId: string; expectedSessionId?: unknown }, subject: string): Promise<unknown>;
+    };
+    execError?: () => string | null;
+    flashLoop?: {
+      stateView(): unknown;
+      stop(input: { requestId: string; expectedSessionId: unknown }, subject: string): Promise<unknown>;
+      cancelAutoResume(): Promise<unknown>;
+    };
+    flashLoopError?: () => string | null;
+  } | null;
+  crossEx?: () => {
+    readonlyState(): unknown;
+    command(operation: 'control', body: unknown, subject: string): Promise<unknown>;
+  } | undefined;
+  exdivArb?: {
+    degradedReason(): string | null;
+    engine?: {
+      stateView(options?: { readonly?: boolean }): unknown;
+      saveAutoRule(raw: unknown, requestId: string, subject: string): unknown;
+      saveKoruRebalanceConfig(raw: unknown, requestId: string, subject: string): unknown;
+    };
+  } | null;
+  options?: {
+    running(): boolean;
+    views: {
+      state(): unknown;
+      rfq(): unknown;
+      autoOpen(body: unknown, subject?: string): unknown;
+      stop(taskId: string, body: unknown, subject?: string): unknown;
+      rfqCancel(body: unknown, subject?: string): Promise<unknown>;
+    };
+  } | null;
+  mev?: {
+    state(): unknown;
+    stop(body?: unknown, subject?: string): unknown | Promise<unknown>;
+  } | null;
+  fundingbookState?: () => unknown;
+  dexForward?: DexForward | null;
+  monitorStatus?: () => unknown;
+  capYtView?: () => unknown;
+  fundingArbState?: () => unknown;
+  tokenRegimeState?: () => unknown;
+  alerts?: GlobalRiskCollectors['alerts'];
+  readL205?: (() => unknown) | null;
+}
+
+export interface CockpitRuntime {
+  controller: KillSwitchController;
+  views: CockpitHttpViews;
+  module: ExecutorModule;
+  close(): void;
+}
+
+function errMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
+  const targets: KillSwitchTarget[] = [];
+
+  // 1. 原油 / 海力士自动规则
+  targets.push({
+    module: 'oil-rules',
+    label: '原油/海力士自动规则',
+    enabled: () => Boolean(input.oilRules),
+    async execute(ctx: KillSwitchModuleContext): Promise<KillSwitchModuleOutcome> {
+      const rules = input.oilRules!;
+      const view = rules.view();
+      if (!isObj(view) || view.available === false) {
+        return {
+          status: 'failed',
+          message: '原油/海力士自动规则库不可用，无法确认停用',
+          error: isObj(view) ? (strOrNull(view.error) ?? 'rules_unavailable') : 'rules_unavailable',
+        };
+      }
+      const list = Array.isArray(view.rules) ? view.rules.filter(isObj) : [];
+      let paused = 0;
+      const errors: string[] = [];
+      for (const r of list) {
+        const id = strOrNull(r.id);
+        const revision = numOrNull(r.revision);
+        if (!id || revision === null) continue;
+        const live = isObj(r.live) ? r.live : null;
+        try {
+          if (r.mode === 'live' && live?.enabled === true) {
+            rules.act(id, 'disable', { revision, requestId: ctx.deriveExecutionRequestId(`oil-rule:${id}`) }, ctx.sessionId);
+            paused += 1;
+          } else if (r.mode === 'observe' && r.observing === true) {
+            rules.act(id, 'stop', { revision }, ctx.sessionId);
+            paused += 1;
+          }
+        } catch (error) {
+          errors.push(`${id.slice(0, 8)}: ${errMessage(error)}`);
+        }
+      }
+      if (errors.length > 0) {
+        return { status: 'failed', pausedCount: paused, message: `部分规则停用失败（已停 ${paused}，失败 ${errors.length}）`, error: errors.join('；') };
+      }
+      return paused > 0
+        ? { status: 'paused', pausedCount: paused, message: `已停用 ${paused} 条自动规则` }
+        : { status: 'idle', message: '无运行中的原油/海力士自动规则' };
+    },
+  });
+
+  // 2. 原生跨所套利自动规则
+  targets.push({
+    module: 'native-spread',
+    label: '原生跨所自动规则',
+    enabled: () => Boolean(input.executor && input.executor.nativeConfigured()),
+    async execute(ctx): Promise<KillSwitchModuleOutcome> {
+      const exec = input.executor!;
+      const state = exec.nativeState();
+      const rules = isObj(state) && Array.isArray(state.rules) ? state.rules.filter(isObj) : [];
+      const active = rules.filter(r => typeof r.id === 'string' && typeof r.phase === 'string' && r.phase !== 'ended');
+      if (active.length === 0) return { status: 'idle', message: '无运行中的原生跨所规则' };
+      let paused = 0;
+      const errors: string[] = [];
+      for (const r of active) {
+        const id = r.id as string;
+        try {
+          exec.stopNative(id, { requestId: ctx.deriveExecutionRequestId(`native:${id}`), session: ctx.sessionId });
+          paused += 1;
+        } catch (error) {
+          errors.push(`${id.slice(0, 8)}: ${errMessage(error)}`);
+        }
+      }
+      if (errors.length > 0) {
+        return { status: 'failed', pausedCount: paused, message: `部分原生规则停止失败（已停 ${paused}，失败 ${errors.length}）`, error: errors.join('；') };
+      }
+      return { status: 'paused', pausedCount: paused, message: `已停止 ${paused} 条原生跨所规则` };
+    },
+  });
+
+  // 3. 双腿执行器在途任务
+  targets.push({
+    module: 'executor-jobs',
+    label: '双腿执行在途任务',
+    enabled: () => Boolean(input.executor),
+    async execute(ctx): Promise<KillSwitchModuleOutcome> {
+      const exec = input.executor!;
+      const unfinished = exec.unfinished();
+      if (unfinished.length === 0) return { status: 'idle', message: '无未结束的执行任务' };
+      let cancelled = 0;
+      const errors: string[] = [];
+      for (const jobId of unfinished) {
+        try {
+          exec.requestStop(jobId, ctx.deriveExecutionRequestId(`job:${jobId}`), ctx.sessionId);
+          cancelled += 1;
+        } catch (error) {
+          errors.push(`${jobId.slice(0, 8)}: ${errMessage(error)}`);
+        }
+      }
+      if (errors.length > 0) {
+        return { status: 'failed', cancelledCount: cancelled, message: `部分在途任务停止失败（已请求停止 ${cancelled}，失败 ${errors.length}）`, error: errors.join('；') };
+      }
+      return { status: 'cancelled', cancelledCount: cancelled, message: `已对 ${cancelled} 个在途任务发出停止/撤单指令` };
+    },
+  });
+
+  // 4. CEX 接针（暂停新挂单 + 撤销全部挂单与 Maker 平仓单）
+  targets.push({
+    module: 'cex-wick',
+    label: 'CEX 接针',
+    enabled: () => Boolean(input.cexWick),
+    async execute(ctx): Promise<KillSwitchModuleOutcome> {
+      const cw = input.cexWick!;
+      const raw = cw.state();
+      if (!isObj(raw)) return { status: 'failed', message: '无法读取 CEX 接针状态', error: 'invalid_state' };
+      const setup = isObj(raw.setup) ? raw.setup : null;
+      const status = strOrNull(raw.status);
+      if (!status) {
+        if (!setup || setup.stage === 'none') return { status: 'idle', message: '未配置 CEX 接针账户' };
+        return {
+          status: 'failed',
+          message: 'CEX 接针处于初始化或降级状态，无法确认撤单',
+          error: strOrNull(setup.error) ?? `stage=${strOrNull(setup.stage) ?? 'unknown'}`,
+        };
+      }
+      const venues = isObj(raw.venues) ? raw.venues : null;
+      let activeOrders = 0;
+      if (venues) {
+        for (const v of Object.values(venues)) {
+          if (isObj(v)) activeOrders += numOrNull(v.activeOrders) ?? 0;
+        }
+      }
+      if (status !== 'running' && status !== 'paused' && activeOrders === 0) {
+        return { status: 'idle', message: `接针已处于 ${status} 且无挂单` };
+      }
+      try {
+        await cw.emergencyCancel(
+          { requestId: ctx.deriveUuid('emergency'), ...(ctx.reason ? { reason: ctx.reason } : {}) },
+          ctx.sessionId,
+        );
+        return {
+          status: activeOrders > 0 ? 'cancelled' : 'paused',
+          pausedCount: 1,
+          cancelledCount: activeOrders,
+          message: activeOrders > 0 ? `已暂停接针并撤回 ${activeOrders} 笔挂单` : '已暂停接针开新单',
+        };
+      } catch (error) {
+        return {
+          status: 'failed',
+          pausedCount: 1,
+          message: '已尝试急停 CEX 接针，但撤单未全部确认，请立即核对两所挂单',
+          error: errMessage(error),
+        };
+      }
+    },
+  });
+
+  // 5. Apyx 脱锚执行（冻结新开仓 + 紧急撤销在途 CoW 买单 + 中止自动恢复）
+  targets.push({
+    module: 'apyx-exec',
+    label: 'Apyx 脱锚执行',
+    enabled: () => Boolean(input.apyx && (input.apyx.exec || input.apyx.execError?.())),
+    async execute(ctx): Promise<KillSwitchModuleOutcome> {
+      const exec = input.apyx?.exec;
+      if (!exec) {
+        return {
+          status: 'failed',
+          message: 'Apyx CoW 执行引擎不可用，无法确认链上买单状态',
+          error: input.apyx?.execError?.() ?? 'exec_unavailable',
+        };
+      }
+      const before = exec.stateView({ touch: false });
+      const status = isObj(before) ? strOrNull(before.status) : null;
+      const activeOrders = isObj(before) && Array.isArray(before.activeOrders) ? before.activeOrders.length : 0;
+      const autoResume = isObj(before) && isObj(before.autoResume) ? strOrNull(before.autoResume.state) : null;
+      const autoPending = autoResume === 'pending' || autoResume === 'retrying';
+      if (status !== 'running' && status !== 'paused' && activeOrders === 0 && !autoPending) {
+        return { status: 'idle', message: `CoW 执行处于 ${status ?? 'stopped'} 且无在途买单` };
+      }
+      await exec.emergencyCancel({ requestId: ctx.deriveUuid('emergency') }, ctx.sessionId);
+      const after = exec.stateView({ touch: false });
+      const afterStatus = isObj(after) ? strOrNull(after.status) : null;
+      const afterOrders = isObj(after) && Array.isArray(after.activeOrders) ? after.activeOrders.length : 0;
+      if (afterStatus !== 'halted') {
+        return { status: 'failed', message: `急停后状态仍为 ${afterStatus ?? 'unknown'}，请人工核对`, error: 'not_halted' };
+      }
+      if (afterOrders > 0) {
+        return {
+          status: 'failed',
+          pausedCount: 1,
+          cancelledCount: Math.max(0, activeOrders - afterOrders),
+          message: `已熔断新开仓，但仍有 ${afterOrders} 笔在途 CoW 买单未撤清，请立即核对`,
+          error: `remaining_orders=${afterOrders}`,
+        };
+      }
+      return {
+        status: activeOrders > 0 ? 'cancelled' : 'paused',
+        pausedCount: 1,
+        cancelledCount: activeOrders,
+        message: activeOrders > 0 ? `已熔断并撤销 ${activeOrders} 笔在途 CoW 买单` : '已熔断 Apyx 脱锚执行并中止自动恢复',
+      };
+    },
+  });
+
+  // 6. Apyx 循环贷（停止会话 + 关闭区块监听 + 中止自动恢复）
+  targets.push({
+    module: 'apyx-flash-loop',
+    label: 'Apyx 循环贷',
+    enabled: () => Boolean(input.apyx && (input.apyx.flashLoop || input.apyx.flashLoopError?.())),
+    async execute(ctx): Promise<KillSwitchModuleOutcome> {
+      const fl = input.apyx?.flashLoop;
+      if (!fl) {
+        return {
+          status: 'failed',
+          message: 'Apyx 循环贷引擎不可用，无法确认已停止',
+          error: input.apyx?.flashLoopError?.() ?? 'flash_loop_unavailable',
+        };
+      }
+      const before = fl.stateView();
+      const status = isObj(before) ? strOrNull(before.status) : null;
+      const sessionId = isObj(before) ? strOrNull(before.sessionId) : null;
+      const autoResume = isObj(before) && isObj(before.autoResume) ? strOrNull(before.autoResume.state) : null;
+      const autoPending = autoResume === 'pending' || autoResume === 'retrying';
+      if (status === 'running' || status === 'paused') {
+        if (!sessionId) {
+          return { status: 'failed', message: '循环贷处于活动态但缺少会话编号，无法确认停止', error: 'missing_session_id' };
+        }
+        await fl.stop({ requestId: ctx.deriveUuid('stop'), expectedSessionId: sessionId }, ctx.sessionId);
+        return { status: 'paused', pausedCount: 1, message: '已停止 Apyx 循环贷会话并关闭链上监听' };
+      }
+      if (autoPending) {
+        await fl.cancelAutoResume();
+        return { status: 'paused', pausedCount: 1, message: '已中止 Apyx 循环贷自动恢复' };
+      }
+      return { status: 'idle', message: `循环贷已处于 ${status ?? 'stopped'}` };
+    },
+  });
+
+  // 7. CrossEx 跨所全仓
+  targets.push({
+    module: 'crossex',
+    label: 'CrossEx 跨所全仓',
+    enabled: () => Boolean(input.crossEx?.()),
+    async execute(ctx): Promise<KillSwitchModuleOutcome> {
+      const svc = input.crossEx!()!;
+      const raw = svc.readonlyState();
+      if (!isObj(raw)) return { status: 'failed', message: '无法读取 CrossEx 状态', error: 'invalid_state' };
+      if (raw.ledgerBlocked === true) {
+        return { status: 'failed', message: 'CrossEx 账本阻塞，无法确认停止', error: 'ledger_blocked' };
+      }
+      const job = isObj(raw.job) ? raw.job : null;
+      const jobId = job ? strOrNull(job.id) : null;
+      const jobStatus = job ? strOrNull(job.status) : null;
+      if (!jobId || (jobStatus !== 'running' && jobStatus !== 'paused')) {
+        return { status: 'idle', message: '无运行中的 CrossEx 执行计划' };
+      }
+      await svc.command('control', { requestId: ctx.deriveUuid('stop'), jobId, action: 'stop' }, ctx.sessionId);
+      return { status: 'cancelled', pausedCount: 1, cancelledCount: 1, message: '已停止 CrossEx 计划并中止 RPI 挂单（在途批次仍须核对）' };
+    },
+  });
+
+  // 8. 除息套利（关闭全部自动规则与 KORU 自动调仓）
+  targets.push({
+    module: 'exdiv-arb',
+    label: '除息套利',
+    enabled: () => Boolean(input.exdivArb),
+    async execute(ctx): Promise<KillSwitchModuleOutcome> {
+      const exdiv = input.exdivArb!;
+      const degraded = exdiv.degradedReason();
+      if (degraded || !exdiv.engine) {
+        return { status: 'failed', message: '除息套利引擎降级不可用', error: degraded ?? 'engine_unavailable' };
+      }
+      const raw = exdiv.engine.stateView({ readonly: true });
+      if (!isObj(raw)) return { status: 'failed', message: '无法读取除息套利状态', error: 'invalid_state' };
+      const autoRules = Array.isArray(raw.autoRules) ? raw.autoRules.filter(isObj) : [];
+      const enabledRules = autoRules.filter(r => r.enabled === true);
+      const rebCfg = isObj(raw.koruRebalance) && isObj(raw.koruRebalance.config) ? raw.koruRebalance.config : null;
+      const rebEnabled = rebCfg?.enabled === true;
+      const recentJobs = Array.isArray(raw.recentJobs) ? raw.recentJobs.filter(isObj) : [];
+      const inFlightJobs = recentJobs.filter(j => j.status === 'running' || j.status === 'pending').length;
+
+      let paused = 0;
+      const errors: string[] = [];
+      for (const rule of enabledRules) {
+        const eventId = strOrNull(rule.eventId) ?? 'rule';
+        try {
+          exdiv.engine.saveAutoRule({ ...rule, enabled: false }, ctx.deriveUuid(`rule:${eventId}`), ctx.sessionId);
+          paused += 1;
+        } catch (error) {
+          errors.push(`规则 ${eventId}: ${errMessage(error)}`);
+        }
+      }
+      if (rebEnabled && rebCfg) {
+        try {
+          exdiv.engine.saveKoruRebalanceConfig(
+            { expectedRevision: rebCfg.revision, config: { enabled: false } },
+            ctx.deriveUuid('koru-reb'),
+            ctx.sessionId,
+          );
+          paused += 1;
+        } catch (error) {
+          errors.push(`KORU自动调仓: ${errMessage(error)}`);
+        }
+      }
+      if (errors.length > 0) {
+        return { status: 'failed', pausedCount: paused, message: `除息套利部分关闭失败（已关 ${paused}，失败 ${errors.length}）`, error: errors.join('；') };
+      }
+      if (inFlightJobs > 0) {
+        return {
+          status: 'unknown',
+          pausedCount: paused,
+          message: `已关闭 ${paused} 项自动规则，但存在 ${inFlightJobs} 个在途任务无法同步撤单，请核对除息持仓`,
+          error: `in_flight_jobs=${inFlightJobs}`,
+        };
+      }
+      return paused > 0
+        ? { status: 'paused', pausedCount: paused, message: `已关闭 ${paused} 项除息自动规则/调仓` }
+        : { status: 'idle', message: '无运行中的除息自动规则' };
+    },
+  });
+
+  // 9. Bybit 期权（关闭定时自动开仓 + 停止活动任务 + 撤销活动 RFQ）
+  targets.push({
+    module: 'options',
+    label: 'Bybit 期权',
+    enabled: () => Boolean(input.options),
+    async execute(ctx): Promise<KillSwitchModuleOutcome> {
+      const opt = input.options!;
+      if (!opt.running()) {
+        return { status: 'failed', message: '期权引擎未启动（后台重试中），无法确认停止', error: 'options_not_running' };
+      }
+      const state = opt.views.state();
+      const rfqView = opt.views.rfq();
+      let paused = 0;
+      let cancelled = 0;
+      const errors: string[] = [];
+
+      if (isObj(state) && isObj(state.schedule) && state.schedule.enabled === true) {
+        try {
+          await Promise.resolve(opt.views.autoOpen({ enabled: false, requestId: ctx.deriveUuid('auto-open') }, ctx.sessionId));
+          paused += 1;
+        } catch (error) {
+          errors.push(`关闭定时开仓失败: ${errMessage(error)}`);
+        }
+      }
+      const tasks = isObj(state) && isObj(state.tasks) ? Object.values(state.tasks).filter(isObj) : [];
+      for (const task of tasks) {
+        const taskId = strOrNull(task.id);
+        const st = strOrNull(task.status);
+        if (!taskId || !st || !['accepted', 'running', 'recovering', 'recovery_needed'].includes(st)) continue;
+        try {
+          await Promise.resolve(opt.views.stop(taskId, { requestId: ctx.deriveUuid(`task:${taskId}`) }, ctx.sessionId));
+          cancelled += 1;
+        } catch (error) {
+          errors.push(`停单 ${taskId}: ${errMessage(error)}`);
+        }
+      }
+      const activeRfq = isObj(rfqView) && isObj(rfqView.active) ? rfqView.active
+        : isObj(rfqView) && isObj(rfqView.current) ? rfqView.current : null;
+      const rfqId = activeRfq && activeRfq.status !== 'cancelled' && activeRfq.status !== 'filled' && activeRfq.status !== 'expired'
+        ? strOrNull(activeRfq.rfqId) : null;
+      if (rfqId) {
+        try {
+          await opt.views.rfqCancel({ rfqId, requestId: ctx.deriveUuid(`rfq:${rfqId}`) }, ctx.sessionId);
+          cancelled += 1;
+        } catch (error) {
+          errors.push(`撤 RFQ ${rfqId}: ${errMessage(error)}`);
+        }
+      }
+      if (errors.length > 0) {
+        return { status: 'failed', pausedCount: paused, cancelledCount: cancelled, message: '期权急停存在失败项', error: errors.join('；') };
+      }
+      if (cancelled > 0) return { status: 'cancelled', pausedCount: paused, cancelledCount: cancelled, message: `已停止 ${cancelled} 项活动期权任务/询价${paused ? '并关闭自动开仓' : ''}` };
+      if (paused > 0) return { status: 'paused', pausedCount: paused, message: '已关闭期权定时自动开仓' };
+      return { status: 'idle', message: '无运行中的期权任务与定时开仓' };
+    },
+  });
+
+  // 10. MEV 套利
+  targets.push({
+    module: 'mev',
+    label: 'MEV 套利',
+    enabled: () => Boolean(input.mev),
+    async execute(ctx): Promise<KillSwitchModuleOutcome> {
+      const mev = input.mev!;
+      const raw = mev.state();
+      if (!isObj(raw) || typeof raw.mode !== 'string') {
+        return { status: 'idle', message: 'MEV 未配置或未就绪' };
+      }
+      if (raw.mode !== 'live') {
+        return { status: 'idle', message: 'MEV 当前已处于观察模式' };
+      }
+      try {
+        const liveSession = strOrNull(raw.liveSession);
+        await Promise.resolve(mev.stop(
+          liveSession ? { requestId: ctx.deriveUuid('stop'), liveSession } : undefined,
+          ctx.sessionId,
+        ));
+        return { status: 'paused', pausedCount: 1, message: 'MEV 已从实盘切回观察模式' };
+      } catch (error) {
+        if (error instanceof Error && error.name === 'MevWorkerOutcomeUnknown') {
+          throw new KillSwitchUnknownError(`MEV 远端节点停机应答丢失：${error.message}`);
+        }
+        return { status: 'failed', message: 'MEV 停止实盘失败，请核对 MEV 状态', error: errMessage(error) };
+      }
+    },
+  });
+
+  // 11. DEX 价差（IPC 转发，若启用）
+  targets.push({
+    module: 'dex',
+    label: 'DEX 价差',
+    enabled: () => Boolean(input.dexForward),
+    async execute(ctx): Promise<KillSwitchModuleOutcome> {
+      const forward = input.dexForward!;
+      let paused = 0;
+      let cancelled = 0;
+      const errors: string[] = [];
+      let hadUnknown = false;
+
+      const callDex = async (method: 'GET' | 'POST', path: string, body?: unknown) => {
+        try {
+          return await forward.page({
+            method,
+            path,
+            query: [],
+            ...(body !== undefined ? { body } : {}),
+            ...(method === 'GET' ? { noFetch: true } : {}),
+          }, ctx.signal);
+        } catch (error) {
+          if (error instanceof DexOutcomeUnknown || ctx.signal.aborted) {
+            hadUnknown = true;
+            errors.push(`${path}: 应答丢失或超时`);
+            return null;
+          }
+          errors.push(`${path}: ${errMessage(error)}`);
+          return null;
+        }
+      };
+
+      const [summaryRes, makerRes] = await Promise.all([
+        callDex('GET', 'report-summary'),
+        callDex('GET', 'maker'),
+      ]);
+
+      const summaryBody = summaryRes?.status === 200 && isObj(summaryRes.body) ? summaryRes.body : null;
+      const liveBody = summaryBody && isObj(summaryBody.live) ? summaryBody.live : null;
+      const scalpBody = summaryBody && isObj(summaryBody.scalp) ? summaryBody.scalp : null;
+      const arbBody = summaryBody && isObj(summaryBody.arb) ? summaryBody.arb : null;
+      const makerBody = makerRes?.status === 200 && isObj(makerRes.body) ? makerRes.body : null;
+
+      // 如果连只读状态都读不到，尝试直接发减险关停指令（fail-closed：不猜它是空闲）；
+      // 若 report-summary 返回 200 且 live/scalp 为 null，表示对应子引擎未配置，不得误发写请求。
+      const summaryMissing = !summaryBody;
+      const liveOn = summaryMissing || Boolean(liveBody && isObj(liveBody.settings) && liveBody.settings.on === true);
+      const scalpOn = summaryMissing || Boolean(scalpBody && isObj(scalpBody.config) && scalpBody.config.on === true);
+      const arbOn = summaryMissing || Boolean(
+        arbBody && ((isObj(arbBody.config) && (arbBody.config.enabled === true || arbBody.config.on === true)) || arbBody.liveOn === true),
+      );
+      const makerMissing = !makerBody;
+      const makerOn = Boolean(makerBody && isObj(makerBody.config) && makerBody.config.on === true);
+      const makerSessionId = makerBody ? strOrNull(makerBody.sessionId) : null;
+      const makerMode = makerBody ? (strOrNull(makerBody.mode) ?? (isObj(makerBody.config) ? strOrNull(makerBody.config.mode) : null)) : null;
+
+      const ops: Promise<void>[] = [];
+      if (liveOn) {
+        ops.push((async () => {
+          const r = await callDex('POST', 'live/settings', { on: false });
+          if (r && r.status === 200) paused += 1;
+          else if (r) errors.push(`live/settings HTTP ${r.status}`);
+        })());
+      }
+      if (scalpOn) {
+        ops.push((async () => {
+          const r = await callDex('POST', 'scalp/config', { on: false });
+          if (r && r.status === 200) paused += 1;
+          else if (r) errors.push(`scalp/config HTTP ${r.status}`);
+        })());
+      }
+      if (arbOn) {
+        ops.push((async () => {
+          const r = await callDex('POST', 'arb/config', { enabled: false });
+          if (r && r.status === 200) paused += 1;
+          else if (r) errors.push(`arb/config HTTP ${r.status}`);
+        })());
+      }
+      if (makerOn && makerSessionId && makerMode) {
+        ops.push((async () => {
+          const r = await callDex('POST', 'maker/stop', { sessionId: makerSessionId, mode: makerMode });
+          if (r && r.status === 200) cancelled += 1;
+          else if (r) errors.push(`maker/stop HTTP ${r.status}`);
+        })());
+      } else if (makerOn || makerMissing) {
+        ops.push((async () => {
+          const r = await callDex('POST', 'maker/config', { on: false });
+          if (r && r.status === 200) paused += 1;
+          else if (r) errors.push(`maker/config HTTP ${r.status}`);
+        })());
+      }
+
+      if (ops.length === 0 && errors.length === 0) {
+        return { status: 'idle', message: 'DEX 价差各策略均未开启实盘' };
+      }
+      await Promise.all(ops);
+
+      if (hadUnknown) {
+        throw new KillSwitchUnknownError(errors.join('；') || 'DEX 价差急停应答丢失，状态未知');
+      }
+      if (errors.length > 0) {
+        return { status: 'failed', pausedCount: paused, cancelledCount: cancelled, message: 'DEX 价差部分策略关停失败', error: errors.join('；') };
+      }
+      return cancelled > 0
+        ? { status: 'cancelled', pausedCount: paused, cancelledCount: cancelled, message: `已关停 DEX 策略 ${paused} 项并停止挂单会话` }
+        : { status: 'paused', pausedCount: paused, message: `已关停 DEX 价差 ${paused} 项实盘/自动策略` };
+    },
+  });
+
+  return targets;
+}
+
+export function openCockpit(input: CockpitWiringInput): CockpitRuntime {
+  const controller = createKillSwitchController({
+    dir: input.dir,
+    targets: buildKillSwitchTargets(input),
+    moduleTimeoutMs: input.moduleTimeoutMs,
+    now: input.now,
+    alert: input.alert,
+    log: input.log,
+  });
+
+  const collectors: GlobalRiskCollectors = {
+    now: input.now,
+    asset: input.asset,
+    oilState: input.oilState,
+    oilRules: input.oilRules ? () => input.oilRules!.view() : undefined,
+    hynixState: input.hynixState,
+    goldoilState: input.goldoilState,
+    nativeState: input.executor && input.executor.nativeConfigured() ? () => input.executor!.nativeState() : undefined,
+    cexWickState: input.cexWick ? () => input.cexWick!.state() : undefined,
+    apyx: input.apyx ? {
+      view: () => input.apyx!.view(),
+      ...(input.apyx.exec ? { execState: () => input.apyx!.exec!.stateView({ touch: false }) } : {}),
+      ...(input.apyx.execError ? { execError: input.apyx.execError } : {}),
+      ...(input.apyx.flashLoop ? { flashLoopState: () => input.apyx!.flashLoop!.stateView() } : {}),
+      ...(input.apyx.flashLoopError ? { flashLoopError: input.apyx.flashLoopError } : {}),
+    } : null,
+    crossExState: input.crossEx ? () => input.crossEx!()?.readonlyState() ?? null : undefined,
+    exdivArb: input.exdivArb ? {
+      state: () => input.exdivArb!.engine?.stateView({ readonly: true }) ?? null,
+      degradedReason: () => input.exdivArb!.degradedReason(),
+    } : null,
+    options: input.options ? {
+      running: () => input.options!.running(),
+      state: () => input.options!.views.state(),
+    } : null,
+    mevState: input.mev ? () => input.mev!.state() : undefined,
+    fundingbookState: input.fundingbookState,
+    dexRead: input.dexForward ? async signal => {
+      const reply = await input.dexForward!.page({ method: 'GET', path: 'report-summary', query: [], noFetch: true }, signal);
+      return reply.status === 200 ? reply.body : null;
+    } : null,
+    monitorStatus: input.monitorStatus,
+    capYtView: input.capYtView,
+    fundingArbState: input.fundingArbState,
+    tokenRegimeState: input.tokenRegimeState,
+    alerts: input.alerts,
+    readL205: input.readL205,
+    killSwitchSnapshot: limit => controller.snapshot(limit),
+  };
+
+  const views: CockpitHttpViews = {
+    overview: signal => collectGlobalRiskOverview(collectors, signal),
+    killSwitch: (triggerInput, sessionId) => controller.trigger(triggerInput, sessionId),
+    killSwitchHistory: limit => controller.history(limit),
+  };
+
+  return {
+    controller,
+    views,
+    module: { http: cockpitHttp(views) },
+    close: () => controller.close(),
+  };
+}

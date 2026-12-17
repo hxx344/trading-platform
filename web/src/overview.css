@@ -1,0 +1,90 @@
+/* 全平台总览驾驶舱独立懒加载样式表（仅在进入 #/overview 时加载，0 内联 style=，全用全局设计令牌）。 */
+.ov-page{display:flex;flex-direction:column;gap:var(--space-lg);min-width:0}
+.ov-header{display:flex;align-items:flex-start;justify-content:space-between;gap:var(--space-md);flex-wrap:wrap}
+.ov-title-group{display:flex;flex-direction:column;gap:4px;min-width:0}
+.ov-title-row{display:flex;align-items:center;gap:var(--space-sm);flex-wrap:wrap}
+.ov-title-row h1{font-size:1.25rem;font-weight:650;color:var(--text-primary)}
+.ov-subtitle{color:var(--text-tertiary);font-size:.75rem;line-height:1.5}
+.ov-actions{display:flex;align-items:center;gap:var(--space-sm);flex-wrap:wrap}
+
+/* 统一风险水位与状态徽章 */
+.ov-pill{display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:var(--radius-pill);font-size:.71875rem;font-weight:600;line-height:1.5;border:1px solid var(--surface-5);background:var(--surface-3);color:var(--text-secondary);white-space:nowrap}
+.ov-pill.normal,.ov-pill.running,.ov-pill.paused-ok,.ov-pill.completed{background:var(--emerald-soft);border-color:var(--emerald-border);color:var(--emerald)}
+.ov-pill.warn,.ov-pill.paused,.ov-pill.partial{background:var(--warning-soft);border-color:var(--warning-border);color:var(--warning)}
+.ov-pill.danger,.ov-pill.error,.ov-pill.attention,.ov-pill.failed,.ov-pill.unknown{background:var(--error-soft);border-color:var(--error-border);color:var(--error)}
+.ov-pill.idle,.ov-pill.stopped{background:var(--surface-3);border-color:var(--surface-5);color:var(--text-tertiary)}
+
+/* 顶部 KPI 总览卡片网格 */
+.ov-kpi-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--space-md)}
+.ov-kpi{display:flex;flex-direction:column;gap:6px;padding:14px 16px;border:1px solid var(--surface-4);border-radius:var(--radius-md);background:var(--surface-2);box-shadow:var(--panel-highlight);min-width:0}
+.ov-kpi.warn{border-color:var(--warning-border)}
+.ov-kpi.danger{border-color:var(--error-border)}
+.ov-kpi-head{display:flex;align-items:center;justify-content:space-between;gap:var(--space-xs);color:var(--text-tertiary);font-size:.75rem}
+.ov-kpi-head-label{display:inline-flex;align-items:center;gap:6px;min-width:0}
+.ov-kpi-value{font-family:var(--font-mono);font-size:1.375rem;font-weight:650;color:var(--text-primary);line-height:1.25;overflow-wrap:anywhere}
+.ov-kpi-meta{display:flex;align-items:center;gap:var(--space-sm);flex-wrap:wrap;font-size:.75rem;color:var(--text-secondary);line-height:1.5}
+.ov-kpi-meta .up{color:var(--emerald);font-family:var(--font-mono)}
+.ov-kpi-meta .down{color:var(--error);font-family:var(--font-mono)}
+.ov-kpi-meta .warn-text{color:var(--warning)}
+.ov-kpi-meta .err-text{color:var(--error)}
+.ov-kpi-link{color:var(--accent);font-size:.71875rem;font-weight:500}
+.ov-kpi-link:hover{text-decoration:underline}
+
+/* 策略健康度矩阵 */
+.ov-strategy-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(235px,1fr));gap:var(--space-sm);padding:var(--space-md) 14px}
+.ov-strategy-card{display:flex;flex-direction:column;gap:6px;padding:11px 12px;border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-1);min-width:0;transition:border-color .15s ease,background-color .15s ease}
+.ov-strategy-card:hover{border-color:var(--surface-6);background:var(--surface-3)}
+.ov-strategy-card.danger{border-color:var(--error-border)}
+.ov-strategy-card.warn{border-color:var(--warning-border)}
+.ov-strategy-top{display:flex;align-items:center;justify-content:space-between;gap:var(--space-xs)}
+.ov-strategy-name{font-size:.8125rem;font-weight:600;color:var(--text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ov-strategy-summary{font-size:.71875rem;color:var(--text-secondary);line-height:1.5;overflow-wrap:anywhere}
+.ov-strategy-counts{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:.6875rem;color:var(--text-tertiary);font-family:var(--font-mono)}
+.ov-strategy-counts .err-count{color:var(--error);font-weight:600}
+.ov-strategy-counts .warn-count{color:var(--warning);font-weight:600}
+
+/* 双栏与风险聚合区 */
+.ov-two-col{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--space-lg);min-width:0}
+.ov-panel-meta{display:flex;align-items:center;gap:var(--space-sm);flex-wrap:wrap;font-size:.71875rem;color:var(--text-tertiary)}
+.ov-source-tags{display:flex;flex-wrap:wrap;gap:4px}
+.ov-source-tag{display:inline-block;padding:1px 6px;border-radius:var(--radius-sm);background:var(--surface-3);color:var(--text-secondary);font-size:.6875rem;font-family:var(--font-mono)}
+
+/* DeFi 健康因子卡片 */
+.ov-defi-list{display:flex;flex-direction:column;gap:var(--space-sm);padding:var(--space-md) 14px}
+.ov-defi-item{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-1)}
+.ov-defi-item.warn{border-color:var(--warning-border)}
+.ov-defi-item.danger{border-color:var(--error-border)}
+.ov-defi-head{display:flex;align-items:center;justify-content:space-between;gap:var(--space-sm);flex-wrap:wrap}
+.ov-defi-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--space-sm);font-size:.75rem}
+.ov-defi-metric{display:flex;flex-direction:column;gap:2px}
+.ov-defi-metric span:first-child{font-size:.6875rem;color:var(--text-tertiary)}
+.ov-defi-metric span:last-child{font-family:var(--font-mono);color:var(--text-primary);font-weight:600}
+
+/* 告警、L205 与急停历史列表 */
+.ov-alert-list,.ov-ks-list,.ov-l205-list{display:flex;flex-direction:column;gap:var(--space-sm);padding:var(--space-md) 14px}
+.ov-alert-row,.ov-l205-row{display:flex;flex-direction:column;gap:4px;padding:9px 11px;border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-1)}
+.ov-alert-row.p0,.ov-l205-row{border-color:var(--error-border)}
+.ov-alert-row.p1{border-color:var(--warning-border)}
+.ov-alert-head{display:flex;align-items:center;justify-content:space-between;gap:var(--space-sm);flex-wrap:wrap}
+.ov-alert-title{font-size:.78125rem;font-weight:600;color:var(--text-primary);overflow-wrap:anywhere}
+.ov-alert-text{font-size:.71875rem;color:var(--text-secondary);line-height:1.5;overflow-wrap:anywhere}
+.ov-ks-event{border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-1);padding:9px 11px}
+.ov-ks-event.unresolved{border-color:var(--error-border)}
+.ov-ks-event summary{display:flex;align-items:center;justify-content:space-between;gap:var(--space-sm);flex-wrap:wrap;font-size:.75rem;color:var(--text-primary);list-style:none}
+.ov-ks-event summary::-webkit-details-marker{display:none}
+.ov-ks-event-meta{font-size:.71875rem;color:var(--text-tertiary);margin-top:4px;overflow-wrap:anywhere}
+.ov-ks-modules{margin-top:8px;display:flex;flex-direction:column;gap:4px;border-top:1px solid var(--surface-4);padding-top:8px}
+.ov-ks-mod-row{display:flex;align-items:center;justify-content:space-between;gap:var(--space-sm);font-size:.71875rem;flex-wrap:wrap}
+.ov-ks-mod-err{color:var(--error);font-size:.6875rem;overflow-wrap:anywhere}
+
+/* 窄屏与移动适配 */
+table.data.ov-risk-table{min-width:520px}
+@media(max-width:1100px){
+  .ov-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .ov-two-col{grid-template-columns:1fr}
+}
+@media(max-width:640px){
+  .ov-kpi-grid{grid-template-columns:1fr}
+  .ov-strategy-grid{grid-template-columns:1fr}
+  .ov-defi-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+}

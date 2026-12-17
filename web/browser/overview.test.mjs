@@ -1,0 +1,507 @@
+// 全平台总览驾驶舱与一键全局急停双视口（1280×800 / 390×844）浏览器验收。
+import assert from 'node:assert/strict';
+import { after, before, describe, test } from 'node:test';
+import { registerModuleHttp } from '../../src/module-routes.ts';
+import { cockpitHttp } from '../../src/service/cockpit-http.ts';
+import { createKillSwitchController, KillSwitchUnknownError } from '../../src/service/kill-switch.ts';
+import { launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
+import { homeViews } from './loading-fixture.mjs';
+
+let browser;
+before(async () => { browser = await launchBrowser(); });
+after(() => browser?.close());
+
+function buildCockpitOverview(now, ksSnapshot, { embeddedL205 = true } = {}) {
+  return {
+    generatedAt: now,
+    overallLevel: 'danger',
+    asset: {
+      available: true,
+      imported: true,
+      dataKind: 'personal',
+      totalUsd: 412_850,
+      adjustedUsd: 410_200,
+      dailyChangeUsd: 4_280.5,
+      dailyChangePct: 1.05,
+      dailyChangeDate: '2026-12-17',
+      stale: false,
+      missingValues: 0,
+      partial: false,
+      lastSyncAt: new Date(now - 45_000).toISOString(),
+      staleReason: null,
+      error: null,
+    },
+    strategySummary: {
+      totalEnabled: 5,
+      running: 3,
+      paused: 1,
+      stopped: 0,
+      error: 0,
+      attention: 1,
+      idle: 0,
+      attentionTotal: 1,
+      pendingTotal: 2,
+    },
+    strategies: [
+      {
+        key: 'native-spread',
+        label: '原生跨所套利',
+        href: '#/native-spread',
+        enabled: true,
+        state: 'running',
+        level: 'normal',
+        activeCount: 3,
+        attentionCount: 0,
+        pendingCount: 1,
+        summary: '活跃规则 2，配对持仓 1，未决任务 1',
+        canKillSwitch: true,
+      },
+      {
+        key: 'cex-wick',
+        label: 'CEX 接针',
+        href: '#/cex-wick',
+        enabled: true,
+        state: 'attention',
+        level: 'danger',
+        activeCount: 4,
+        attentionCount: 1,
+        pendingCount: 0,
+        summary: 'Gate + Bitget 挂单中，1 笔待人工核查残腿',
+        canKillSwitch: true,
+      },
+      {
+        key: 'apyx',
+        label: 'Apyx 循环贷',
+        href: '#/apyx/flash-loop',
+        enabled: true,
+        state: 'running',
+        level: 'danger',
+        activeCount: 1,
+        attentionCount: 0,
+        pendingCount: 0,
+        summary: 'Morpho LTV 85.2% · 健康因子 1.09',
+        canKillSwitch: true,
+      },
+      {
+        key: 'oil',
+        label: '原油双腿',
+        href: '#/oil',
+        enabled: true,
+        state: 'paused',
+        level: 'warn',
+        activeCount: 0,
+        attentionCount: 0,
+        pendingCount: 1,
+        summary: '自动规则已暂停，待收口任务 1',
+        canKillSwitch: true,
+      },
+      {
+        key: 'varlighter',
+        label: 'DEX 价差',
+        href: '#/varlighter',
+        enabled: true,
+        state: 'running',
+        level: 'normal',
+        activeCount: 2,
+        attentionCount: 0,
+        pendingCount: 0,
+        summary: 'Var / Lighter 价差监听正常',
+        canKillSwitch: true,
+      },
+    ],
+    risk: {
+      level: 'danger',
+      totalGrossNotionalUsd: 162_000,
+      totalNetDeltaUsd: 52_000,
+      symbolExposures: [
+        {
+          symbol: 'ETH',
+          longNotionalUsd: 52_000,
+          shortNotionalUsd: 0,
+          netDeltaUsd: 52_000,
+          grossNotionalUsd: 52_000,
+          hedgeRatioPct: 0,
+          sources: ['asset'],
+          level: 'danger',
+        },
+        {
+          symbol: 'BTC',
+          longNotionalUsd: 45_000,
+          shortNotionalUsd: 45_000,
+          netDeltaUsd: 0,
+          grossNotionalUsd: 90_000,
+          hedgeRatioPct: 100,
+          sources: ['native-spread', 'cex-wick'],
+          level: 'normal',
+        },
+        {
+          symbol: 'STRC',
+          longNotionalUsd: 10_000,
+          shortNotionalUsd: 10_000,
+          netDeltaUsd: 0,
+          grossNotionalUsd: 20_000,
+          hedgeRatioPct: 100,
+          sources: ['apyx'],
+          level: 'normal',
+        },
+      ],
+      venueMargins: [
+        {
+          venue: 'binance',
+          source: 'native-spread',
+          equityUsd: 120_000,
+          availableUsd: 28_000,
+          initialMarginUsd: 92_000,
+          maintMarginUsd: 75_000,
+          marginUsagePct: 76.67,
+          maintMarginRatePct: 62.5,
+          marginGuarded: true,
+          level: 'danger',
+          stale: false,
+          error: null,
+        },
+        {
+          venue: 'okx',
+          source: 'native-spread',
+          equityUsd: 88_000,
+          availableUsd: 71_800,
+          initialMarginUsd: 16_200,
+          maintMarginUsd: 6_400,
+          marginUsagePct: 18.4,
+          maintMarginRatePct: 7.27,
+          marginGuarded: false,
+          level: 'normal',
+          stale: false,
+          error: null,
+        },
+      ],
+      defiHealth: [
+        {
+          protocol: 'Apyx Morpho',
+          market: 'apyUSD / USDC',
+          collateralUsd: 210_000,
+          debtUsd: 178_920,
+          currentLtvPct: 85.2,
+          projectedLtvPct: 86.1,
+          lltvPct: 91.5,
+          healthFactor: 1.09,
+          oracleSkew: false,
+          level: 'danger',
+          stale: false,
+          note: '接近预警降杠杆线，请留意净值波动',
+        },
+      ],
+      dataQuality: { partial: false, missingSources: [], note: null },
+    },
+    alerts: {
+      available: true,
+      unackedCounts: { total: 2, p0: 1, p1: 1 },
+      recentUnacked: [
+        {
+          id: 901,
+          createdAt: now - 12_000,
+          severity: 'P0',
+          category: 'margin',
+          title: 'Binance 保证金守卫已触发',
+          text: '维持保证金率达到 62.5%，已限制新增开仓',
+        },
+        {
+          id: 902,
+          createdAt: now - 180_000,
+          severity: 'P1',
+          category: 'cex-wick',
+          title: 'Gate 接针存在 1 笔待人工残腿',
+          text: 'WIFUSDT 对冲腿部分未成交，请尽快核对',
+        },
+      ],
+      quietActive: false,
+      quietUntil: null,
+    },
+    l205: embeddedL205
+      ? {
+          available: true,
+          updatedAt: now - 5_000,
+          failClosed: false,
+          degradedProviderCount: 0,
+          providerCount: 3,
+          claimCount: 4,
+          conflictCount: 1,
+          quotaCount: 2,
+          activeReservationCount: 1,
+          conflicts: [{
+            kind: 'overlap',
+            venue: 'binance',
+            accountMasked: 'bn***01',
+            symbol: 'BTCUSDT',
+            modules: ['native-spread', 'cex-wick'],
+            reason: '同账户同标的占用重叠',
+          }],
+        }
+      : {
+          available: false,
+          updatedAt: null,
+          failClosed: false,
+          degradedProviderCount: 0,
+          providerCount: 0,
+          claimCount: 0,
+          conflictCount: 0,
+          quotaCount: 0,
+          activeReservationCount: 0,
+          conflicts: [],
+        },
+    killSwitch: ksSnapshot,
+  };
+}
+
+async function assertCleanLayout(page, label) {
+  const metrics = await page.evaluate(() => ({
+    overflowX: document.documentElement.scrollWidth - window.innerWidth,
+    inlineStyles: document.querySelectorAll('[style]').length,
+  }));
+  assert.equal(metrics.overflowX, 0, `${label} 不应出现横向溢出（overflowX=${metrics.overflowX}）`);
+  assert.equal(metrics.inlineStyles, 0, `${label} 不应包含内联 style= 属性（inlineStyles=${metrics.inlineStyles}）`);
+}
+
+describe('overview cockpit and global kill-switch', { concurrency: 1 }, () => {
+  for (const [label, size] of [['desktop-1280', viewport], ['mobile-390', mobile]]) {
+    test(`${label}：默认首页总览驾驶舱、一键全局急停部分失败与重试闭环、运行状态页 intact`, async t => {
+      const now = Date.UTC(2026, 11, 17, 14, 30, 0);
+      let failWickOnce = true;
+      let unknownDexOnce = true;
+      const ksRequests = [];
+
+      const site = await serve(t, h => {
+        const ks = createKillSwitchController({
+          dir: h.dir,
+          now: () => now,
+          targets: [
+            {
+              module: 'oil-rules',
+              label: '原油/海力士自动规则',
+              enabled: () => true,
+              execute: async () => ({ status: 'paused', pausedCount: 2, message: '已暂停 2 条自动规则' }),
+            },
+            {
+              module: 'native-spread',
+              label: '原生跨所套利',
+              enabled: () => true,
+              execute: async () => ({ status: 'cancelled', pausedCount: 2, cancelledCount: 1, message: '已暂停规则并中止 1 个任务' }),
+            },
+            {
+              module: 'cex-wick',
+              label: 'CEX 接针',
+              enabled: () => true,
+              execute: async () => {
+                if (failWickOnce) {
+                  failWickOnce = false;
+                  throw new Error('Gate 撤单接口返回 503');
+                }
+                return { status: 'cancelled', pausedCount: 1, cancelledCount: 3, message: '重试已暂停并撤销 3 笔接针挂单' };
+              },
+            },
+            {
+              module: 'dex',
+              label: 'DEX 价差',
+              enabled: () => true,
+              execute: async () => {
+                if (unknownDexOnce) {
+                  unknownDexOnce = false;
+                  throw new KillSwitchUnknownError('DEX 进程应答超时，停止状态未知');
+                }
+                return { status: 'paused', pausedCount: 1, message: '重试已确认暂停 DEX 策略' };
+              },
+            },
+            {
+              module: 'mev',
+              label: 'MEV 套利',
+              enabled: () => false,
+              execute: async () => ({ status: 'idle', message: '模块未启用' }),
+            },
+          ],
+          alert: { notify: () => 1 },
+          log() {},
+        });
+        t.after(() => ks.close());
+
+        const statusViews = homeViews('nonempty', now);
+        return {
+          views: { status: statusViews.status, dependencyHistory: statusViews.dependencyHistory },
+          shell: () => ({ modules: { asset: true, oil: true, cexWick: true, nativeSpread: true, apyx: true, varlighter: true }, monitor: { perpetual: { enabled: true, revision: 1 } } }),
+          moduleHttp: registerModuleHttp([cockpitHttp({
+            overview: async () => buildCockpitOverview(now, ks.snapshot(10), { embeddedL205: true }),
+            killSwitch: async (input, sessionId) => {
+              ksRequests.push(input);
+              return ks.trigger(input, sessionId);
+            },
+            killSwitchHistory: limit => ks.history(limit),
+          })]),
+        };
+      });
+
+      const page = await openPage(t, browser, site, size);
+      await page.route('**/api/host', route => route.fulfill({
+        status: 200,
+        json: {
+          generatedAt: now,
+          cpu: { usagePercent: 24, cores: 8, loadAverage: [] },
+          memory: { totalBytes: 16 * 2 ** 30, availableBytes: 10 * 2 ** 30, usedBytes: 6 * 2 ** 30, usedPercent: 37.5, swap: null },
+          disks: [{ id: 'data', label: '数据盘', usedPercent: 42 }],
+          uptimeSeconds: 86_400,
+          process: { rssBytes: 120 * 2 ** 20, heapUsedBytes: 64 * 2 ** 20, uptimeSeconds: 7200, loopDelayMs: 1.2 },
+          connections: [{ id: 'market', label: '行情服务', state: 'ok', detail: '已连接' }],
+        },
+      }));
+      await page.route('**/api/read-token', route => route.fulfill({ status: 200, json: { tokens: [], max: 5, error: null } }));
+      await page.route('**/api/update', route => route.fulfill({
+        status: 200,
+        json: { available: false, attention: false, checkedAt: new Date(now).toISOString(), current: { version: '0.308.0' }, latest: { version: '0.308.0' }, job: null },
+      }));
+      const consoleErrors = [];
+      page.on('console', msg => {
+        if (msg.type() === 'error') consoleErrors.push(msg.text());
+      });
+
+      // 1. 默认首页直接落到 #/overview 总览驾驶舱
+      await page.goto(site.origin + '/');
+      const cockpit = page.locator('[data-overview-cockpit]');
+      await cockpit.waitFor();
+      await cockpit.getByText('$412,850').waitFor();
+      await cockpit.getByText('Binance 保证金守卫已触发').waitFor();
+      await cockpit.getByText('Apyx Morpho').waitFor();
+      await cockpit.getByText('bn***01').waitFor();
+      await assertCleanLayout(page, `${label}:overview`);
+
+      // 保存 1280 全窗总览驾驶舱截图
+      if (label === 'desktop-1280' && process.env.TP_OVERVIEW_SHOT) {
+        await page.screenshot({ path: process.env.TP_OVERVIEW_SHOT, fullPage: false });
+      }
+
+      // 2. 点击对应视口的一键急停入口（桌面顶栏 / 手机底部 mobile-quick）
+      const triggerSel = size.width <= 760
+        ? '[data-kill-switch-trigger="mobile"]'
+        : '[data-kill-switch-trigger="topbar"]';
+      const trigger = page.locator(triggerSel);
+      await trigger.waitFor({ state: 'visible' });
+      await trigger.click();
+
+      const dialog = page.locator('[data-kill-switch-dialog]');
+      await dialog.waitFor({ state: 'visible' });
+      const submitBtn = dialog.locator('[data-ks-submit]');
+      const confirmInput = dialog.locator('[data-ks-confirm-input]');
+
+      // 未输入或输入小写时必须禁用提交
+      assert.equal(await submitBtn.isDisabled(), true, '未输入确认短语时提交按钮必须禁用');
+      await confirmInput.fill('emergency-stop');
+      assert.equal(await submitBtn.isDisabled(), true, '小写确认短语不得激活提交');
+
+      // 输入准确短语 EMERGENCY-STOP 并提交
+      await dialog.locator('#ks-reason').fill('演练盘口剧烈波动急停');
+      await confirmInput.fill('EMERGENCY-STOP');
+      assert.equal(await submitBtn.isDisabled(), false, '输入 EMERGENCY-STOP 后提交按钮应激活');
+      await submitBtn.click();
+
+      // 3. 首轮部分失败 + 未知结果：严禁谎报成功，必须标红并展示定点重试按钮
+      await dialog.locator('[data-ks-result]').waitFor();
+      await dialog.getByText('存在未确认停止的模块！').waitFor();
+      await dialog.locator('[data-ks-module-row="cex-wick"][data-ks-module-status="failed"]').waitFor();
+      await dialog.locator('[data-ks-module-row="dex"][data-ks-module-status="unknown"]').waitFor();
+      await dialog.locator('[data-ks-module-row="oil-rules"][data-ks-module-status="paused"]').waitFor();
+      await assertCleanLayout(page, `${label}:kill-switch-partial`);
+
+      // 保存 1280 一键全局急停弹窗截图（展示 EMERGENCY-STOP 与逐模块失败/未知/重试状态）
+      if (label === 'desktop-1280' && process.env.TP_KILL_SWITCH_SHOT) {
+        await page.screenshot({ path: process.env.TP_KILL_SWITCH_SHOT, fullPage: false });
+      }
+
+      // 4. 点击“重试失败/未知模块（2）” -> 定点重试成功后变为绿色确认
+      const retryBtn = dialog.locator('[data-ks-retry-failed]');
+      await retryBtn.waitFor({ state: 'visible' });
+      await retryBtn.click();
+      await dialog.getByText(/全部目标模块已确认停止或处于空闲/).waitFor();
+      assert.equal(ksRequests.length, 2);
+      assert.deepEqual(ksRequests[1].modules, ['cex-wick', 'dex']);
+      assert.notEqual(ksRequests[0].requestId, ksRequests[1].requestId);
+
+      // 关闭弹窗并确认总览历史刷新出本次急停记录
+      await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+      await dialog.waitFor({ state: 'hidden' });
+      await cockpit.getByText('演练盘口剧烈波动急停').first().waitFor();
+      await assertCleanLayout(page, `${label}:after-close`);
+
+      // 5. 原有 #/status 运行状态页保持完整可用
+      await page.goto(site.origin + '/#/status');
+      await page.locator('[data-status-health]').waitFor();
+
+      assert.deepEqual(consoleErrors, [], `${label} 不应出现任何 console.error：${consoleErrors.join('; ')}`);
+    });
+  }
+
+  test('L205 外部接口平滑降级（404 仅探测一次不刷屏）与独立 /api/risk/l205 兼容展示', async t => {
+    const now = Date.UTC(2026, 11, 17, 14, 30, 0);
+    const site = await serve(t, () => {
+      const statusViews = homeViews('nonempty', now);
+      return {
+        views: { status: statusViews.status, dependencyHistory: statusViews.dependencyHistory },
+        moduleHttp: registerModuleHttp([cockpitHttp({
+          overview: async () => buildCockpitOverview(now, {
+            available: true, inProgress: false, lastEvent: null, recentEvents: [], storeError: null,
+          }, { embeddedL205: false }),
+          killSwitch: async () => { throw new Error('unused'); },
+          killSwitchHistory: () => ({ items: [], storeError: null }),
+        })]),
+      };
+    });
+
+    // 场景 A：/api/risk/l205 缺席（404）-> 平滑降级且不重复请求
+    {
+      const page = await openPage(t, browser, site, viewport);
+      let l205Probes = 0;
+      await page.route('**/api/risk/l205', route => {
+        l205Probes += 1;
+        return route.fulfill({ status: 404, json: { code: 'not_found', message: 'not mounted' } });
+      });
+      await page.goto(site.origin + '/#/overview');
+      const cockpit = page.locator('[data-overview-cockpit]');
+      await cockpit.waitFor();
+      await cockpit.locator('[data-overview-l205]').getByText(/L205 仲裁未接入/).waitFor();
+      // 点击手动刷新不应重复探测已确认缺席的 /api/risk/l205
+      await cockpit.getByRole('button', { name: '立即刷新' }).click();
+      await page.waitForTimeout(150);
+      assert.equal(l205Probes, 1, 'L205 缺席 404 后不得反复轮询刷屏');
+    }
+
+    // 场景 B：/api/risk/l205 外部独立可用（对齐 #43 契约）-> 自动合并展示冲突
+    {
+      const page = await openPage(t, browser, site, viewport);
+      await page.route('**/api/host', route => route.fulfill({
+        status: 200,
+        json: { generatedAt: now, cpu: { usagePercent: 18, cores: 8, loadAverage: [] }, memory: { totalBytes: 16 * 2 ** 30, availableBytes: 10 * 2 ** 30, usedBytes: 6 * 2 ** 30, usedPercent: 37.5, swap: null }, disks: [], uptimeSeconds: 1000, process: { rssBytes: 100, heapUsedBytes: 50, uptimeSeconds: 100, loopDelayMs: 1 }, connections: [] },
+      }));
+      await page.route('**/api/read-token', route => route.fulfill({ status: 200, json: { tokens: [], max: 5, error: null } }));
+      await page.route('**/api/update', route => route.fulfill({ status: 200, json: { available: false, attention: false, checkedAt: new Date(now).toISOString(), current: { version: '0.308.0' }, latest: { version: '0.308.0' }, job: null } }));
+      const consoleErrors = [];
+      page.on('console', msg => { if (msg.type() === 'error') consoleErrors.push(msg.text()); });
+      await page.route('**/api/risk/l205', route => route.fulfill({
+        status: 200,
+        json: {
+          updatedAt: now,
+          failClosed: true,
+          storeAvailable: true,
+          storeError: null,
+          providers: [{ module: 'cex-wick', status: 'ok', claimCount: 2 }],
+          claims: [{ module: 'cex-wick', venue: 'binance', accountMasked: 'bn***77', symbol: 'ETHUSDT', kind: 'position', reason: 'hedge' }],
+          conflicts: [{ kind: 'quota_exceeded', venue: 'binance', accountMasked: 'bn***77', symbol: 'ETHUSDT', modules: ['cex-wick', 'native-spread'], reason: '共享账号保证金配额超限' }],
+          quotas: [{ venue: 'binance' }],
+          activeReservationCount: 2,
+        },
+      }));
+      await page.goto(site.origin + '/#/overview');
+      const cockpit = page.locator('[data-overview-cockpit]');
+      await cockpit.waitFor();
+      await cockpit.getByText('共享账号保证金配额超限').waitFor();
+      await cockpit.getByText('bn***77').waitFor();
+      await cockpit.getByText('Fail-Closed').waitFor();
+      assert.deepEqual(consoleErrors, [], '外部 L205 可用时 0 控制台报错');
+    }
+  });
+});

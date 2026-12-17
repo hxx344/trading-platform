@@ -5,7 +5,7 @@ import { cexWickHttp, cexWickTradeRequests } from '../../src/cex-wick/http.ts';
 import { DEFAULT_WICK_CONFIG, normalizeWickConfig } from '../../src/cex-wick/types.ts';
 import { registerModuleHttp } from '../../src/module-routes.ts';
 import { hidden, json, lateReply, launchBrowser, mobile, nextRequest, openPage, serve, viewport } from './fixture.mjs';
-import { homeViews } from './loading-fixture.mjs';
+import { homeCockpitHttp, homeViews } from './loading-fixture.mjs';
 
 let browser;
 before(async () => { browser = await launchBrowser(); });
@@ -461,7 +461,7 @@ describe('cex-wick browser', { concurrency: 2 }, () => {
     const mock = createMockCexWickViews({ configured: true });
     const statusViews = homeViews('nonempty');
     const site = await serve(t, () => ({
-      moduleHttp: registerModuleHttp([cexWickHttp(mock.views)]),
+      moduleHttp: registerModuleHttp([cexWickHttp(mock.views), homeCockpitHttp('nonempty')]),
       tradeRequests: { 'cex-wick': cexWickTradeRequests(mock.views) },
       shell: () => ({ modules: { cexWick: true, oil: true }, monitor: null }),
       views: {
@@ -627,9 +627,9 @@ describe('cex-wick browser', { concurrency: 2 }, () => {
         assert.equal(await rows.count(), 0, '重新展开不恢复上次样本');
       }
 
-      // 旧 #/aster-wick 路由必须无报错回落到默认运行状态页
+      // 旧 #/aster-wick 路由必须无报错回落到默认总览驾驶舱页
       await page.goto(`${site.origin}/#/aster-wick`);
-      await page.locator('[data-status-health]').waitFor();
+      await page.locator('[data-overview-cockpit]').waitFor();
     }
   });
 
@@ -637,7 +637,7 @@ describe('cex-wick browser', { concurrency: 2 }, () => {
     const mock = createMockCexWickViews({ configured: false });
     const statusViews = homeViews('nonempty');
     const site = await serve(t, () => ({
-      moduleHttp: registerModuleHttp([cexWickHttp(mock.views)]),
+      moduleHttp: registerModuleHttp([cexWickHttp(mock.views), homeCockpitHttp('nonempty')]),
       tradeRequests: { 'cex-wick': cexWickTradeRequests(mock.views) },
       shell: () => ({ modules: { cexWick: true, oil: true }, monitor: null }),
       views: {
@@ -676,7 +676,7 @@ describe('cex-wick browser', { concurrency: 2 }, () => {
     });
     const statusViews = homeViews('nonempty');
     const site = await serve(t, () => ({
-      moduleHttp: registerModuleHttp([cexWickHttp(mock.views)]),
+      moduleHttp: registerModuleHttp([cexWickHttp(mock.views), homeCockpitHttp('nonempty')]),
       tradeRequests: { 'cex-wick': cexWickTradeRequests(mock.views) },
       shell: () => ({ modules: { cexWick: true, oil: true }, monitor: null }),
       views: {

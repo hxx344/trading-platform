@@ -151,6 +151,8 @@ export interface AssetStore extends OkxDirectorySource, GateDepositSource, Binan
    * fills). Before the import every account is unconfigured. A failure throws (the HTTP layer answers 503).
    */
   positions(options?: PositionsReadOptions): Promise<HubPositions>;
+  /** 纯本地/内存只读持仓快照，绝不触发任何外部交易所刷新请求。 */
+  cachedPositions?(): Promise<HubPositions>;
   /** 仅供进程内公开行情调度。只读已有的有效持仓缓存，不打开账本或访问账户。 */
   cachedFundingContracts(): ReadonlySet<string>;
   fills(market: FillMarket): Promise<HubFills>;
@@ -516,6 +518,7 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
       return cashFlows();
     },
     async positions(options?: PositionsReadOptions) { return positionsService.read(await source(), vault.unseal, options); },
+    async cachedPositions() { return positionsService.readCached(await source(), vault.unseal); },
     cachedFundingContracts() {
       const keys = new Set<string>();
       if (!handle || identity() !== opened) return keys;

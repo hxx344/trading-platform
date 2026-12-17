@@ -4,7 +4,6 @@ import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo,
 import { shellMarkets, type MarketScope, type MonitorScopes, type ShellView } from '../../src/shell-view.ts';
 import { AppDialogHost } from './AppDialog.tsx';
 import { LazyBoundary } from './LazyBoundary.tsx';
-import { StatusPage as StatusPageView } from './StatusPage.tsx';
 import { useRoute } from './route.ts';
 import { HostStatusBadge } from './HostStatusBadge.tsx';
 import { ConnectionStatus } from './ConnectionStatus.tsx';
@@ -25,11 +24,13 @@ import { breadcrumbOf, entryOf, type NavEntry } from './workspace-nav.ts';
 const REFRESH_MS = 2_000;
 const READ_TIMEOUT_MS = 10_000;
 
-// The default page (#/, an empty hash and unknown addresses) is 运行状态 (route-parse.ts); it is in the entry bundle so
-// its first status read is not held behind a chunk download, as the pair workspace was before the pairs were retired.
+// The default page (#/, an empty hash and unknown addresses) is 总览驾驶舱 (#/overview, route-parse.ts); both
+// OverviewPage and KillSwitchDialog are lazy-loaded along with their standalone CSS so index.css stays minimal.
 // The shell read below refreshes App every two seconds, and un-memoized pages with it. Trading desks
 // rely on that 2s tick for live countdowns/previews; pure display/status/settings pages are memoized
 // (their props stay stable, and any local time-dependent text uses server timestamps or its own timer).
+const OverviewPage = lazy(() => import('./OverviewPage.tsx').then(m => ({ default: memo(m.OverviewPage) })));
+const KillSwitchDialog = lazy(() => import('./KillSwitchDialog.tsx').then(m => ({ default: m.KillSwitchDialog })));
 const AssetPage = lazy(() => import('./AssetPage.tsx').then(m => ({ default: m.AssetPage })));
 const AssetPositions = lazy(() => import('./AssetPositions.tsx').then(m => ({ default: memo(m.AssetPositions) })));
 const MonitorPage = lazy(() => import('./MonitorPage.tsx').then(m => ({ default: m.MonitorPage })));
@@ -59,7 +60,7 @@ const LogsPage = lazy(() => import('./LogsPage.tsx').then(m => ({ default: memo(
 const FeishuAlertsPage = lazy(() => import('./FeishuAlertsPage.tsx').then(m => ({ default: memo(m.FeishuAlertsPage) })));
 const SettingsPage = lazy(() => import('./SettingsPage.tsx').then(m => ({ default: memo(m.SettingsPage) })));
 const DailyReportPage = lazy(() => import('./DailyReportPage.tsx').then(m => ({ default: memo(m.DailyReportPage) })));
-const StatusPage = memo(StatusPageView);
+const StatusPage = lazy(() => import('./StatusPage.tsx').then(m => ({ default: memo(m.StatusPage) })));
 
 function isStale(read: ResourceSnapshot<unknown>) {
   const old = read.receivedAt !== null && Date.now() - read.receivedAt > 2 * REFRESH_MS + READ_TIMEOUT_MS;
@@ -77,11 +78,18 @@ const RETAINED_MODULES = [
   { key: 'tokenRegime', disabledMessage: '本服务未启用币种阶段研判模块', invalidate: invalidateTokenRegimeDisplay },
 ] as const;
 
-const ALWAYS: readonly NavEntry[] = ['daily-report', 'native-accounts', 'chain-arb', 'xyz-lab', 'status', 'logs', 'crowdsec', 'audit', 'feishu-alerts', 'settings'];
+const ALWAYS: readonly NavEntry[] = ['overview', 'daily-report', 'native-accounts', 'chain-arb', 'xyz-lab', 'status', 'logs', 'crowdsec', 'audit', 'feishu-alerts', 'settings'];
 export function App() {
   const route = useRoute();
   const [expired, setExpired] = useState(false);
+  const [killSwitchOpen, setKillSwitchOpen] = useState(false);
+  const [overviewRefreshNonce, setOverviewRefreshNonce] = useState(0);
   const onExpired = useCallback(() => setExpired(true), []);
+  const openKillSwitch = useCallback(() => setKillSwitchOpen(true), []);
+  const closeKillSwitch = useCallback(() => setKillSwitchOpen(false), []);
+  const handleKillSwitchDone = useCallback(() => {
+    setOverviewRefreshNonce(prev => prev + 1);
+  }, []);
   const shell = useLiveResource<ShellView>('/api/shell', { intervalMs: REFRESH_MS, timeoutMs: READ_TIMEOUT_MS, onExpired });
   const { data: state, status, error, receivedAt, refresh } = shell;
 
@@ -183,6 +191,7 @@ export function App() {
 
   function pageContent() {
     switch (route.page) {
+      case 'overview': return <OverviewPage onExpired={onExpired} onOpenKillSwitch={openKillSwitch} refreshNonce={overviewRefreshNonce} />;
       case 'settings': return <SettingsPage onChanged={changed} onExpired={onExpired} />;
       case 'daily-report': return <DailyReportPage onExpired={onExpired} />;
       case 'xyz-lab': return <XyzLabPage onExpired={onExpired} />;
@@ -218,7 +227,7 @@ export function App() {
     }
   }
 
-  return <TerminalShell route={route} available={available} tokenNotice={tokenNotice} optionsNotice={optionsNotice} onExpired={onExpired} statusBar={<>
+  return <TerminalShell route={route} available={available} tokenNotice={tokenNotice} optionsNotice={optionsNotice} onExpired={onExpired} onOpenKillSwitch={openKillSwitch} statusBar={<>
       <details className={`connection-status service-status ${serviceTone}`} id="status">
         <summary aria-label={`交易服务状态：${serviceLabel}`}>
           <i className="service-dot" aria-hidden="true" />
@@ -254,5 +263,6 @@ export function App() {
         </div>
       </main>
       <AppDialogHost />
+      {killSwitchOpen ? <Suspense fallback={null}><KillSwitchDialog open={killSwitchOpen} onClose={closeKillSwitch} onCompleted={handleKillSwitchDone} onExpired={onExpired} /></Suspense> : null}
   </TerminalShell>;
 }

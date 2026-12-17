@@ -12,7 +12,7 @@ import { registerModuleHttp } from '../../src/module-routes.ts';
 import { fakeVarScreener } from '../../test/var-screener-fake.ts';
 import { fakePublicFetch } from '../../test/native-public-market-fake.ts';
 import { hash, launchBrowser, openPage, serve } from './fixture.mjs';
-import { buildInfo, homeViews, instrument, network } from './loading-fixture.mjs';
+import { buildInfo, homeCockpitHttp, homeViews, instrument, network } from './loading-fixture.mjs';
 
 let browser;
 before(async () => { browser = await launchBrowser(); });
@@ -122,7 +122,7 @@ test('#68 Var/Lighter 空库与 210 配对 14 天；实际总览、后台历史�
         viewMs.push(performance.now() - start);
         assert.equal(body.rows.length, count);
         return { status: 200, body };
-      } } } };
+      } } }, moduleHttp: registerModuleHttp([homeCockpitHttp('empty')]) };
     });
     store = openVarLighterStore(file);
     const size = history(file, symbols);
@@ -198,7 +198,7 @@ test('#68 筛选 600 标的、原生详情往返与离页后 120 秒按需休眠
       const start = performance.now(), result = await details(...args);
       assert.ok([result.long, result.short].some(leg => leg.ask && leg.bid), 'synthetic depth reaches the real comparison');
       detailsMs.push(performance.now() - start); return result;
-    } } }, moduleHttp: registerModuleHttp([varScreenerHttp(() => views)]) };
+    } } }, moduleHttp: registerModuleHttp([homeCockpitHttp('empty'), varScreenerHttp(() => views)]) };
   }, { nativeSpread: true });
   const { page, requests, runs } = await visits(t, site, async ({ page, measure }) => {
     const row = page.locator('[data-ticker] .var-native-jump').first();

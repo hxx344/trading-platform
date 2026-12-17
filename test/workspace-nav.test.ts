@@ -7,25 +7,25 @@ import { breadcrumbOf, entryOf, navEntries, tabHref, workspaceGroups, type NavEn
 
 test('every address keeps its entry and gets the workspace of the plan', () => {
   const cases: [string, NavEntry, string][] = [
-    // The ASTER pairs were retired (docs/pair-removal.md): the default page and every unknown address is 运行状态.
-    ['', 'status', '系统'], ['#/', 'status', '系统'], ['#/pair/xau', 'status', '系统'], ['#/pair/', 'status', '系统'],
+    // 默认首页为全平台总览驾驶舱 (#/overview)：#/, 空地址与未知地址（含已下线的 ASTER 配对与 aster-wick）均落于此。
+    ['', 'overview', '总览与资产'], ['#/', 'overview', '总览与资产'], ['#/overview', 'overview', '总览与资产'], ['#/pair/xau', 'overview', '总览与资产'], ['#/pair/', 'overview', '总览与资产'],
     ['#/asset', 'asset', '总览与资产'], ['#/positions', 'positions', '总览与资产'], ['#/daily-report', 'daily-report', '总览与资产'], ['#/monitor', 'monitor', '市场与机会'], ['#/token-regime', 'token-regime', '市场与机会'], ['#/token-regime/ondo', 'token-regime', '市场与机会'], ['#/oil', 'oil', '交易中心'], ['#/hynix', 'hynix', '交易中心'], ['#/goldoil', 'goldoil', '交易中心'],
     ['#/native-spread', 'native-spread', '交易中心'], ['#/native-spread/BTCUSDT/binance/okx', 'native-spread', '交易中心'], ['#/native-spread/BTCUSDT/binance/rh-lighter', 'native-spread', '交易中心'], ['#/native-spread/KAITOUSDT/binance/variational', 'native-spread', '交易中心'],
-    ['#/native-accounts', 'native-accounts', '交易中心'], ['#/native-accounts/okx', 'native-accounts', '交易中心'], ['#/native-accounts/rh-lighter', 'native-accounts', '交易中心'], ['#/native-accounts/unknown', 'status', '系统'],
+    ['#/native-accounts', 'native-accounts', '交易中心'], ['#/native-accounts/okx', 'native-accounts', '交易中心'], ['#/native-accounts/rh-lighter', 'native-accounts', '交易中心'], ['#/native-accounts/unknown', 'overview', '总览与资产'],
     ['#/varlighter', 'varlighter', '交易中心'], ['#/varlighter/detail/var:AAPL|rh:AAPL', 'varlighter', '交易中心'], ['#/varlighter/paper', 'varlighter', '交易中心'], ['#/varlighter/ready', 'varlighter', '交易中心'],
-    ['#/cex-wick', 'cex-wick', '交易中心'], ['#/cex-wick/universe', 'cex-wick', '交易中心'], ['#/cex-wick/settings', 'cex-wick', '交易中心'], ['#/cex-wick/history', 'cex-wick', '交易中心'], ['#/cex-wick/unknown', 'status', '系统'],
-    // 已下线的 #/aster-wick 与未知地址一样回落到运行状态。
-    ['#/aster-wick', 'status', '系统'], ['#/aster-wick/settings', 'status', '系统'],
-    ['#/crossex', 'crossex', '交易中心'], ['#/exdiv-arb', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/desk', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/positions', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/settings', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/unknown', 'status', '系统'],
-    ['#/mev', 'mev', '链上'], ['#/mev/opportunities', 'mev', '链上'], ['#/mev/transactions', 'mev', '链上'], ['#/mev/pools', 'mev', '链上'], ['#/mev/settings', 'mev', '链上'], ['#/mev/deploy', 'mev', '链上'], ['#/mev/unknown', 'status', '系统'],
+    ['#/cex-wick', 'cex-wick', '交易中心'], ['#/cex-wick/universe', 'cex-wick', '交易中心'], ['#/cex-wick/settings', 'cex-wick', '交易中心'], ['#/cex-wick/history', 'cex-wick', '交易中心'], ['#/cex-wick/unknown', 'overview', '总览与资产'],
+    // 已下线的 #/aster-wick 与未知地址一样回落到总览驾驶舱。
+    ['#/aster-wick', 'overview', '总览与资产'], ['#/aster-wick/settings', 'overview', '总览与资产'],
+    ['#/crossex', 'crossex', '交易中心'], ['#/exdiv-arb', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/desk', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/positions', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/settings', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/unknown', 'overview', '总览与资产'],
+    ['#/mev', 'mev', '链上'], ['#/mev/opportunities', 'mev', '链上'], ['#/mev/transactions', 'mev', '链上'], ['#/mev/pools', 'mev', '链上'], ['#/mev/settings', 'mev', '链上'], ['#/mev/deploy', 'mev', '链上'], ['#/mev/unknown', 'overview', '总览与资产'],
     ['#/chain-arb', 'chain-arb', '链上'],
     ['#/apyx', 'apyx', '链上'],
     ['#/cap-yt', 'cap-yt', '链上'],
-    ['#/fundingbook', 'fundingbook', '策略与风险'], ['#/fundingbook/plan', 'fundingbook', '策略与风险'], ['#/fundingbook/paper', 'fundingbook', '策略与风险'], ['#/fundingbook/settings', 'fundingbook', '策略与风险'], ['#/fundingbook/unknown', 'status', '系统'],
-    ['#/funding-arb', 'funding-arb', '策略与风险'], ['#/funding-arb/crypto/CAP', 'funding-arb', '策略与风险'], ['#/funding-arb/equity/AAPL', 'funding-arb', '策略与风险'], ['#/funding-arb/invalid/CAP', 'status', '系统'],
+    ['#/fundingbook', 'fundingbook', '策略与风险'], ['#/fundingbook/plan', 'fundingbook', '策略与风险'], ['#/fundingbook/paper', 'fundingbook', '策略与风险'], ['#/fundingbook/settings', 'fundingbook', '策略与风险'], ['#/fundingbook/unknown', 'overview', '总览与资产'],
+    ['#/funding-arb', 'funding-arb', '策略与风险'], ['#/funding-arb/crypto/CAP', 'funding-arb', '策略与风险'], ['#/funding-arb/equity/AAPL', 'funding-arb', '策略与风险'], ['#/funding-arb/invalid/CAP', 'overview', '总览与资产'],
     ['#/options', 'options', '期权'], ['#/options/rfq', 'options', '期权'], ['#/options/performance', 'options', '期权'], ['#/options/iv', 'options', '期权'],
     ['#/xyz-lab', 'xyz-lab', '研究室'],
-    ['#/status', 'status', '系统'], ['#/logs', 'logs', '系统'], ['#/crowdsec', 'crowdsec', '系统'], ['#/audit', 'audit', '系统'], ['#/feishu-alerts', 'feishu-alerts', '系统'], ['#/settings', 'settings', '系统'], ['#/unknown', 'status', '系统'],
+    ['#/status', 'status', '系统'], ['#/logs', 'logs', '系统'], ['#/crowdsec', 'crowdsec', '系统'], ['#/audit', 'audit', '系统'], ['#/feishu-alerts', 'feishu-alerts', '系统'], ['#/settings', 'settings', '系统'], ['#/unknown', 'overview', '总览与资产'],
   ];
   for (const [hash, entry, workspace] of cases) {
     const route = parseRoute(hash);
@@ -44,7 +44,7 @@ test('groups follow the plan order and leave out workspaces without an entry', (
   assert.deepEqual(all.find(group => group.id === 'research')!.entries, ['xyz-lab']);
   assert.deepEqual(all.find(group => group.id === 'onchain')!.entries, ['mev', 'chain-arb', 'apyx', 'cap-yt']);
   assert.deepEqual(all.find(group => group.id === 'strategy')!.entries, ['fundingbook', 'funding-arb'], '策略与风险包含资金费组合与跨所资金费套利监控');
-  assert.deepEqual(all[0]!.entries, ['asset', 'positions', 'daily-report'], '持仓在资产之后，AI 每日汇报在持仓之后');
+  assert.deepEqual(all[0]!.entries, ['overview', 'asset', 'positions', 'daily-report'], '总览驾驶舱在总览与资产首位，随后依次为资产、持仓与 AI 每日汇报');
   assert.deepEqual(all.at(-1)!.entries, ['status', 'logs', 'crowdsec', 'audit', 'feishu-alerts', 'settings']);
   assert.deepEqual(all.find(group => group.id === 'trading')!.entries, ['oil', 'hynix', 'goldoil', 'native-spread', 'crossex', 'native-accounts', 'varlighter', 'cex-wick', 'exdiv-arb'], '海力士在原油之后，金油之后是原生跨所、CrossEx 与交易账户，随后是 DEX 价差、CEX 接针与除息套利');
   assert.deepEqual(all.map(group => group.id), ['overview', 'market', 'trading', 'strategy', 'options', 'onchain', 'research', 'system']);

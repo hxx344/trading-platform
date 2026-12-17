@@ -1,13 +1,13 @@
-// The page's views live in the address hash (#/status, #/logs, #/crowdsec, #/xyz-lab, #/feishu-alerts, #/settings, #/daily-report, #/oil, #/hynix, #/goldoil, #/options[/positions|/orders|/performance|/rfq|/iv|/ai], #/monitor, #/asset, #/positions, #/news, #/varlighter[/ready|/settings|/arb|/maker|/order-bench|/accounts], #/mev[/opportunities|/transactions|/pools|/settings|/deploy], #/fundingbook[/plan|/paper|/settings]), so a reload or a shared
-// link opens the same view. The default page is 运行状态: `#/`, an empty hash and any unknown address (including the
-// retired ASTER pairs' `#/pair/<id>`, docs/pair-removal.md) open #/status. Kept free of the DOM so the server-side tests can import it.
+// The page's views live in the address hash (#/overview, #/status, #/logs, #/crowdsec, #/xyz-lab, #/feishu-alerts, #/settings, #/daily-report, #/oil, #/hynix, #/goldoil, #/options[/positions|/orders|/performance|/rfq|/iv|/ai], #/monitor, #/asset, #/positions, #/news, #/varlighter[/ready|/settings|/arb|/maker|/order-bench|/accounts], #/mev[/opportunities|/transactions|/pools|/settings|/deploy], #/fundingbook[/plan|/paper|/settings]), so a reload or a shared
+// link opens the same view. The default page is 总览驾驶舱: `#/`, an empty hash and any unknown address (including the
+// retired ASTER pairs' `#/pair/<id>`, docs/pair-removal.md) open #/overview. Kept free of the DOM so the server-side tests can import it.
 import { VENUES, type Venue } from '../../src/core/venues.ts';
 import type { NativePair } from '../../src/native-contracts.ts';
 import type { CexWickTab } from './cex-wick-form.ts';
 import type { ApyxTab } from './apyx-exec-form.ts';
 import type { ExDivTab } from './exdiv-arb-form.ts';
 import { nativePair } from './native-pair-route.ts';
-export type Route = { page: 'native-spread'; pair: NativePair | null } | { page: 'native-accounts'; venue: Venue | null } | { page: 'status' } | { page: 'logs' } | { page: 'crowdsec' } | { page: 'audit' } | { page: 'xyz-lab' } | { page: 'feishu-alerts' } | { page: 'settings' } | { page: 'daily-report' } | { page: 'oil' } | { page: 'hynix' } | { page: 'goldoil' } | { page: 'options'; tab: 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv' | 'ai' } | { page: 'monitor' } | { page: 'asset' } | { page: 'positions' } | { page: 'news' } | { page: 'var-screener' } | { page: 'token-regime'; tokenId: string | null } | { page: 'varlighter'; tab: VarLighterTab } | { page: 'mev'; tab: MevTab } | { page: 'chain-arb' } | { page: 'apyx'; tab: ApyxTab } | { page: 'cap-yt' } | { page: 'fundingbook'; tab: FundingBookTab } | { page: 'funding-arb'; assetKey: string | null } | { page: 'crossex' } | { page: 'cex-wick'; tab: CexWickTab } | { page: 'exdiv-arb'; tab: ExDivTab };
+export type Route = { page: 'overview' } | { page: 'native-spread'; pair: NativePair | null } | { page: 'native-accounts'; venue: Venue | null } | { page: 'status' } | { page: 'logs' } | { page: 'crowdsec' } | { page: 'audit' } | { page: 'xyz-lab' } | { page: 'feishu-alerts' } | { page: 'settings' } | { page: 'daily-report' } | { page: 'oil' } | { page: 'hynix' } | { page: 'goldoil' } | { page: 'options'; tab: 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv' | 'ai' } | { page: 'monitor' } | { page: 'asset' } | { page: 'positions' } | { page: 'news' } | { page: 'var-screener' } | { page: 'token-regime'; tokenId: string | null } | { page: 'varlighter'; tab: VarLighterTab } | { page: 'mev'; tab: MevTab } | { page: 'chain-arb' } | { page: 'apyx'; tab: ApyxTab } | { page: 'cap-yt' } | { page: 'fundingbook'; tab: FundingBookTab } | { page: 'funding-arb'; assetKey: string | null } | { page: 'crossex' } | { page: 'cex-wick'; tab: CexWickTab } | { page: 'exdiv-arb'; tab: ExDivTab };
 const CEX_WICK_ROUTE_TABS: readonly CexWickTab[] = ['universe', 'settings', 'history'];
 const EXDIV_ROUTE_TABS: readonly ExDivTab[] = ['desk', 'positions', 'settings'];
 const APYX_ROUTE_TABS: readonly ApyxTab[] = ['trade', 'wallet', 'history', 'flash-loop'];
@@ -18,6 +18,7 @@ const MEV_TABS: readonly MevTab[] = ['opportunities', 'transactions', 'pools', '
 export type VarLighterTab = 'overview' | 'ready' | 'settings' | 'arb' | 'maker' | 'order-bench' | 'accounts';
 
 export function parseRoute(hash: string): Route {
+  if (hash === '#/overview' || hash === '#/overview/') return { page: 'overview' };
   if (hash === '#/status') return { page: 'status' };
   if (hash === '#/xyz-lab') return { page: 'xyz-lab' };
   if (hash === '#/crowdsec') return { page: 'crowdsec' };
@@ -79,5 +80,5 @@ export function parseRoute(hash: string): Route {
   const fundingArbMatch = /^#\/funding-arb\/(crypto|equity)\/([A-Za-z0-9._-]{1,32})$/.exec(hash);
   if (fundingArbMatch) return { page: 'funding-arb', assetKey: `${fundingArbMatch[1]!.toLowerCase()}:${fundingArbMatch[2]!.toUpperCase()}` };
   if (hash.startsWith('#/mev/')) { const tab = MEV_TABS.find(item => hash === `#/mev/${item}`); if (tab) return { page: 'mev', tab }; }
-  return { page: 'status' };
+  return { page: 'overview' };
 }

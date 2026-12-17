@@ -825,7 +825,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     assertWriter();
     const at = now();
     for (const quote of books) checkBook(quote, at, budgets.sendQuoteMaxAgeMs);
-    if (!sameQuoteWindow(books, budgets.pairQuoteWindowMs)) reject('quote_window', '两腿盘口不在同一时间窗', 409);
+    if (!sameQuoteWindow(books, budgets.pairQuoteWindowMs)) reject('quote_window', `两腿盘口不在同一时间窗${quoteWindowDetail(books)}`, 409);
     const oldest = Math.min(...books.map(quote => Math.min(quote.sourceTime ?? quote.receivedAt, quote.receivedAt)));
     // checkQuoteFresh accepts the last whole millisecond; rule deadlines are exclusive.
     return { at, validUntil: oldest + Math.floor(budgets.sendQuoteMaxAgeMs) + 1 };

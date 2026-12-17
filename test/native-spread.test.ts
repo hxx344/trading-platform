@@ -790,6 +790,24 @@ test('Var 首份询价超过半个同窗时先补询再读 CEX，给 CEX 读取�
   assert.deepEqual(preview.legs.map(leg => leg.quote.receivedAt).sort((a, b) => a - b), [startedAt + waitedMs, startedAt + waitedMs + cexReadMs]);
 }));
 
+test('Var 询价来源时间滞后超过半个同窗时也补询，跨窗拒绝附带时间差', t => variationalPairFixture(async (h, variational) => {
+  let lagMs = quoteWindowMs / 2 + 1;
+  const quote = variational.quote.bind(variational);
+  const rfq = t.mock.method(variational, 'quote', async (...args: Parameters<typeof quote>) => {
+    const book = await quote(...args);
+    return { ...book, sourceTime: book.receivedAt - lagMs };
+  });
+  await h.ex.nativePreview(mixedPairTicket, SESSION);
+  assert.equal(rfq.mock.callCount(), 2);
+
+  lagMs = quoteWindowMs / 2;
+  await h.ex.nativePreview(mixedPairTicket, SESSION);
+  assert.equal(rfq.mock.callCount(), 3, '恰好半个同窗时沿用首份询价');
+
+  lagMs = quoteWindowMs + 1;
+  await assert.rejects(h.ex.nativePreview(mixedPairTicket, SESSION), { code: 'quote_window', message: new RegExp(`接收相差 0 毫秒，来源相差 ${lagMs} 毫秒`) });
+}));
+
 test('Var 冷目录和两轮 RFQ 合计超过 30 秒仍可预览，活动委托先于持仓读取', t => fixture(async h => {
   const now = () => h.clock.now;
   const wallet = '0x111122223333444455556666777788889999aaaa';

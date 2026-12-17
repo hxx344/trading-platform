@@ -1,9 +1,9 @@
 import type { Account, Plan, ShortVenue, State, Venue } from '../../src/crossex/types.ts';
-import { leverageCheck, pricePlan, qtyForAmount } from '../../src/crossex/pricing.ts';
+import { computePricing, evaluatePricing, leverageCheck, qtyForAmount, type PricingBase } from '../../src/crossex/pricing.ts';
 import Decimal from '../../src/vendor/decimal.mjs';
 
 export const VENUE: Record<Venue, string> = { GATE: 'Gate', BINANCE: 'Binance', OKX: 'OKX' };
-export const STATE_PATH = (short: ShortVenue) => '/api/crossex/state?short=' + short;
+export const STATE_PATH = (short: ShortVenue, history = true) => '/api/crossex/state?short=' + short + (history ? '' : '&history=0');
 
 // Exact matches only. A proxy's response may contain reflected input. Keep only our own hint
 // until submitDomainTrade resolves this specific original as rejected.
@@ -119,14 +119,39 @@ export function canArchiveMissing(state: State, now: number) {
 }
 
 /** Only a synchronized, reconciled pair can describe the next batch of this exact job. */
-export function remainingMargin(state: State, now: number) {
+export function computeRemainingMargin(state: State): { qty: string; base: PricingBase } | null {
   const { job, account, market } = state;
   if (!job || job.plan.action !== 'open' || !['running', 'paused'].includes(job.status) ||
       job.pending || !account || state.accountError || market.short.venue !== job.plan.short ||
       ownershipError(state, job.plan)) return null;
-  const pricing = pricePlan(market, job.plan, now, account, job.done);
+  return {
+    qty: new Decimal(job.plan.qty).minus(job.done).toFixed(),
+    base: computePricing(market, job.plan, account, job.done),
+  };
+}
+
+export function checkRemainingMargin(
+  computed: { qty: string; base: PricingBase } | null,
+  state: State,
+  now: number,
+): { qty: string; margin: string } | null {
+  if (!computed || !state.account) return null;
+  const pricing = evaluatePricing(computed.base, state.market, state.account, now);
   if (pricing.expiresAt <= now || (pricing.errors.length && !pricing.waitForSpread) || !pricing.requiredMargin) return null;
-  return { qty: new Decimal(job.plan.qty).minus(job.done).toFixed(), margin: pricing.requiredMargin };
+  return { qty: computed.qty, margin: pricing.requiredMargin };
+}
+
+export function remainingMargin(state: State, now: number) {
+  return checkRemainingMargin(computeRemainingMargin(state), state, now);
+}
+
+const CREDENTIAL_PATTERN = /^[\x21-\x7e]{1,256}$/;
+
+export function credentialsInputError(key: string, secret: string): string | null {
+  const k = key.trim(), s = secret.trim();
+  if (!k || !s) return '请填写 Gate API Key 和 Secret';
+  if (!CREDENTIAL_PATTERN.test(k) || !CREDENTIAL_PATTERN.test(s)) return 'CrossEx API 密钥仅支持可见 ASCII 字符，长度 1 至 256';
+  return null;
 }
 
 export function resumeScope(state: State, now: number) {

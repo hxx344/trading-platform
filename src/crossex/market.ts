@@ -24,7 +24,12 @@ export interface Quote {
   error: string | null;
 }
 export interface Market { gate: Quote; short: Quote }
-export interface MarketFeed { read(short: ShortVenue, fresh: boolean): Promise<Market> }
+export interface QuoteReadOptions { fresh?: boolean; capacity?: boolean; funding?: boolean }
+export interface MarketFeed {
+  read(short: ShortVenue, fresh: boolean): Promise<Market>;
+  readQuote?(venue: Venue, opts?: QuoteReadOptions): Promise<Quote>;
+  readRule?(venue: Venue, fresh: boolean): Promise<{ rule: Rule | null; ruleAt: number }>;
+}
 
 const D = Decimal.clone({ precision: 96 });
 const GATE = 'https://api.gateio.ws/api/v4';
@@ -126,7 +131,11 @@ async function get(fetchImpl: typeof fetch, url: string): Promise<Result | null>
       reviver: (_key, value, context) => typeof value === 'number' ? context?.source ?? value : value,
     });
     const date = Date.parse(res.headers.get('date') ?? '');
-    return { data, at: Number.isFinite(date) ? Math.min(date, start) : start };
+    const rawAge = res.headers.get('age')?.trim() ?? '';
+    const parsedAge = /^\d+$/.test(rawAge) ? Number(rawAge) : 0;
+    const ageMs = parsedAge > 0 ? Math.min(parsedAge, 2_147_483_648) * 1000 : 0;
+    const localAt = start - ageMs;
+    return { data, at: Number.isFinite(date) ? Math.min(date + 999 - ageMs, localAt) : localAt };
   } catch {
     return null;
   }
@@ -159,33 +168,89 @@ function readMark(q: Quote, res: Result | null, funding: Result | null): void {
   q.markAt = q.venue === 'GATE' ? res.at : timestamp(q.venue === 'BINANCE' ? info.time : info.ts);
   q.mark = decimal(q.venue === 'GATE' ? info.mark_price : q.venue === 'BINANCE' ? info.markPrice : info.markPx);
   // 结算切换期不可把空字符串或上一期费率显示成下一期的 0；此项不参与保护价。
+  if (q.venue !== 'OKX' || funding) {
+    try {
+      const f = q.venue === 'OKX' ? okxRow(funding!.data) : info;
+      const next = q.venue === 'GATE' ? timestamp(f.funding_next_apply, true)
+        : timestamp(q.venue === 'BINANCE' ? f.nextFundingTime : f.fundingTime);
+      const rate = decimal(q.venue === 'GATE' ? f.funding_rate : q.venue === 'BINANCE' ? f.lastFundingRate : f.fundingRate, 'signed');
+      const at = q.venue === 'OKX' ? timestamp(f.ts) : q.markAt;
+      const now = Date.now();
+      if (at <= now + 1000 && now - at < 120_000 && next > now) {
+        q.nextFunding = next;
+        q.funding = rate;
+      }
+    } catch { /* 未取得费率时显示缺失 */ }
+  }
+}
+
+function parseRule(venue: Venue, catalog: Result | null, tiers: Result | null, meta?: Result | null): { rule: Rule | null; ruleAt: number } {
   try {
-    const f = q.venue === 'OKX' ? okxRow(funding?.data) : info;
-    const next = q.venue === 'GATE' ? timestamp(f.funding_next_apply, true)
-      : timestamp(q.venue === 'BINANCE' ? f.nextFundingTime : f.fundingTime);
-    const rate = decimal(q.venue === 'GATE' ? f.funding_rate : q.venue === 'BINANCE' ? f.lastFundingRate : f.fundingRate, 'signed');
-    const at = q.venue === 'OKX' ? timestamp(f.ts) : q.markAt;
-    const now = Date.now();
-    if (at <= now + 1000 && now - at < 120_000 && next > now) {
-      q.nextFunding = next;
-      q.funding = rate;
-    }
-  } catch { /* 未取得费率时显示缺失 */ }
+    requireData(catalog && tiers);
+    return {
+      rule: ruleOf(venue, catalog.data, tiers.data),
+      ruleAt: Math.min(catalog.at, tiers.at, meta?.at ?? Infinity),
+    };
+  } catch {
+    return { rule: null, ruleAt: 0 };
+  }
 }
 
 export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
   // 只有两个固定组合。页面并发读取合并；临发复核不复用页面规则、行情、容量或其在途请求。
   const cache = new Map<string, { until: number; result: Promise<Result | null> }>();
   function load(url: string, ttl: number): Promise<Result | null> {
-    if (!ttl) return get(fetchImpl, url);
+    if (ttl <= 0) return get(fetchImpl, url);
     const hit = cache.get(url);
     if (hit && hit.until > Date.now()) return hit.result;
     const entry = { until: Infinity, result: get(fetchImpl, url) };
     cache.set(url, entry);
     void entry.result.then(res => {
-      entry.until = res ? res.at + ttl : Date.now() + 500;
+      entry.until = res ? Date.now() + ttl : Date.now() + 500;
     });
     return entry.result;
+  }
+  async function quote(
+    venue: Venue,
+    contracts: Promise<Result | null>,
+    risks: Promise<Result | null>,
+    capacity: Promise<Result | null> | null,
+    ttl: number,
+    ruleTtl: number,
+    wantFunding: boolean,
+  ): Promise<Quote> {
+    const gate = venue === 'GATE', okx = venue === 'OKX';
+    const [catalog, tiers, cap, book, mark, meta, funding] = await Promise.all([
+      contracts, risks, capacity,
+      load(gate ? `${GATE}/futures/usdt/order_book?contract=KORU_USDT&limit=100`
+        : okx ? `${OKX}/market/books?instId=KORU-USDT-SWAP&sz=100` : `${BN}/depth?symbol=KORUUSDT&limit=100`, ttl),
+      load(gate ? `${GATE}/futures/usdt/contracts/KORU_USDT`
+        : okx ? `${OKX}/public/mark-price?instType=SWAP&instId=KORU-USDT-SWAP` : `${BN}/premiumIndex?symbol=KORUUSDT`, ttl),
+      okx ? load(`${OKX}/public/instruments?instType=SWAP&instId=KORU-USDT-SWAP`, ruleTtl) : null,
+      okx && wantFunding ? load(`${OKX}/public/funding-rate?instId=KORU-USDT-SWAP`, ttl) : null,
+    ]);
+    const q: Quote = {
+      venue, at: 0, bids: [], asks: [], bid: null, ask: null, mark: null, markAt: 0, funding: null, nextFunding: null,
+      rule: null, ruleAt: 0, capacity: null, capacityAt: cap?.at ?? 0, capacityError: null, error: null,
+    };
+    const errors: string[] = [];
+    const parsed = parseRule(venue, catalog, tiers, meta);
+    if (parsed.rule) {
+      q.rule = parsed.rule;
+      q.ruleAt = parsed.ruleAt;
+    } else {
+      errors.push('全仓合约规则或风险档位不可用');
+    }
+    if (capacity !== null) {
+      try { q.capacity = capacityOf(venue, cap?.data); }
+      catch { q.capacityError = '开仓容量不可用'; }
+    }
+    try { readBook(q, book?.data, gate ? mark?.data : meta?.data); }
+    catch { errors.push('盘口或合约乘数不可用'); }
+    try { readMark(q, mark, funding); }
+    catch { errors.push('标记价不可用'); }
+    q.error = errors.join('、') || null;
+    return q;
   }
   return {
     async read(short, fresh) {
@@ -194,38 +259,27 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       const contracts = load(`${GATE}/crossex/rule/symbols?symbols=${symbols}`, ruleTtl);
       const risks = load(`${GATE}/crossex/rule/risk_limits?symbols=${symbols}`, ruleTtl);
       const capacity = load(`${GATE}/crossex/rule/open_capacity`, ttl);
-      async function quote(venue: Venue): Promise<Quote> {
-        const gate = venue === 'GATE', okx = venue === 'OKX';
-        const [catalog, tiers, cap, book, mark, meta, funding] = await Promise.all([
-          contracts, risks, capacity,
-          load(gate ? `${GATE}/futures/usdt/order_book?contract=KORU_USDT&limit=100`
-            : okx ? `${OKX}/market/books?instId=KORU-USDT-SWAP&sz=100` : `${BN}/depth?symbol=KORUUSDT&limit=100`, ttl),
-          load(gate ? `${GATE}/futures/usdt/contracts/KORU_USDT`
-            : okx ? `${OKX}/public/mark-price?instType=SWAP&instId=KORU-USDT-SWAP` : `${BN}/premiumIndex?symbol=KORUUSDT`, ttl),
-          okx ? load(`${OKX}/public/instruments?instType=SWAP&instId=KORU-USDT-SWAP`, ruleTtl) : null,
-          okx ? load(`${OKX}/public/funding-rate?instId=KORU-USDT-SWAP`, ttl) : null,
-        ]);
-        const q: Quote = {
-          venue, at: 0, bids: [], asks: [], bid: null, ask: null, mark: null, markAt: 0, funding: null, nextFunding: null,
-          rule: null, ruleAt: 0, capacity: null, capacityAt: cap?.at ?? 0, capacityError: null, error: null,
-        };
-        const errors: string[] = [];
-        try {
-          requireData(catalog && tiers);
-          q.rule = ruleOf(venue, catalog.data, tiers.data);
-          q.ruleAt = Math.min(catalog.at, tiers.at, meta?.at ?? Infinity);
-        } catch { errors.push('全仓合约规则或风险档位不可用'); }
-        try { q.capacity = capacityOf(venue, cap?.data); }
-        catch { q.capacityError = '开仓容量不可用'; }
-        try { readBook(q, book?.data, gate ? mark?.data : meta?.data); }
-        catch { errors.push('盘口或合约乘数不可用'); }
-        try { readMark(q, mark, funding); }
-        catch { errors.push('标记价不可用'); }
-        q.error = errors.join('、') || null;
-        return q;
-      }
-      const [gate, other] = await Promise.all([quote('GATE'), quote(short)]);
+      const [gate, other] = await Promise.all([
+        quote('GATE', contracts, risks, capacity, ttl, ruleTtl, true),
+        quote(short, contracts, risks, capacity, ttl, ruleTtl, true),
+      ]);
       return { gate, short: other };
+    },
+    async readQuote(venue, { fresh = false, capacity: wantCapacity = true, funding = true } = {}) {
+      const ttl = fresh ? 0 : 1000;
+      const ruleTtl = fresh ? 0 : 15_000;
+      const contracts = load(`${GATE}/crossex/rule/symbols?symbols=${symbols}`, ruleTtl);
+      const risks = load(`${GATE}/crossex/rule/risk_limits?symbols=${symbols}`, ruleTtl);
+      const cap = wantCapacity ? load(`${GATE}/crossex/rule/open_capacity`, ttl) : null;
+      return quote(venue, contracts, risks, cap, ttl, ruleTtl, funding);
+    },
+    async readRule(venue, fresh) {
+      const ruleTtl = fresh ? 0 : 15_000;
+      const [catalog, tiers] = await Promise.all([
+        load(`${GATE}/crossex/rule/symbols?symbols=${symbols}`, ruleTtl),
+        load(`${GATE}/crossex/rule/risk_limits?symbols=${symbols}`, ruleTtl),
+      ]);
+      return parseRule(venue, catalog, tiers);
     },
   };
 }

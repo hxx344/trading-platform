@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Control, Credentials, Job, Preview, Receipt, State, Venue } from '../../src/crossex/types.ts';
-import { pricePlan } from '../../src/crossex/pricing.ts';
+import { computePricing, evaluatePricing } from '../../src/crossex/pricing.ts';
 import { api, ApiError, writeTradeRequest } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import {
@@ -18,9 +18,9 @@ import type { CalloutTone } from './StateViews.tsx';
 type Operation = 'setup' | 'leverage' | 'settle-leverage' | 'start' | 'control';
 type Banner = { tone: CalloutTone; text: string; untilRevisionChanges?: number };
 const errorText = (e: unknown) => e instanceof Error ? e.message : '请求失败，请核对服务状态';
-const active = (job: Job | null | undefined) => !!job && ['running', 'paused', 'review'].includes(job.status);
+const active = (job: Job | null | undefined) => !!job && (['running', 'paused', 'review'].includes(job.status) || !!job.pending);
 
-export function useCrossEx(onExpired: () => void, retired: boolean) {
+export function useCrossEx(onExpired: () => void, retired: boolean, showHistory = false) {
   const [draft, updateDraft] = useState(DEFAULT_DRAFT);
   const [banner, setBanner] = useState<Banner | null>(null);
   const [writing, setWriting] = useState(false);
@@ -30,18 +30,36 @@ export function useCrossEx(onExpired: () => void, retired: boolean) {
   const stopLock = useRef(false);
   const revision = useRef(0);
   const dialog = useDialogGuard();
-  const path = STATE_PATH(draft.short);
+  const retained = useRef<{ data: State; receivedAt: number | null } | null>(null);
+  const [lastBusyOrReview, setLastBusyOrReview] = useState(false);
+  const wantHistory = showHistory || lastBusyOrReview;
+  const path = STATE_PATH(draft.short, wantHistory);
   const resource = useLiveResource<State>(path, { onExpired, intervalMs: 2000, timeoutMs: 15000, clearOnError: readAccessDenied });
-  const { data: state, receivedAt, refresh, status } = resource;
+  const { refresh, status } = resource;
+  const accessDenied = readAccessDenied(resource.error);
+  const clearCache = retired || accessDenied || status === 'offline' || status === 'paused' || (!resource.data && status !== 'loading');
+  if (clearCache) retained.current = null;
+  else if (resource.data) retained.current = { data: resource.data, receivedAt: resource.receivedAt };
+  const fallback = !clearCache && !resource.data && status === 'loading' ? retained.current : null;
+  const state = accessDenied ? null : (resource.data ?? fallback?.data ?? null);
+  const receivedAt = accessDenied ? null : (resource.data ? resource.receivedAt : (fallback?.receivedAt ?? null));
   const clock = useCoarseNow(1000, receivedAt);
   const serverNow = (at = Date.now()) => state && receivedAt ? state.now + Math.max(0, at - receivedAt) : at;
   const now = serverNow(clock);
+  const stale = !receivedAt || clock - receivedAt > 12000;
   const account = state?.account ?? null;
   const job = state?.job;
   const accountId = account?.uid;
   const busyJob = active(job);
+  const needBusyHistory = busyJob && state?.historyLoaded === false && !state.historyError;
+  useEffect(() => {
+    setLastBusyOrReview(current => (!busyJob ? false : current || needBusyHistory));
+  }, [busyJob, needBusyHistory]);
+  const switchingShort = Boolean(state && state.market.short.venue !== draft.short);
+  const loadingHistory = Boolean(!resource.data && fallback && fallback.data.market.short.venue === draft.short);
+  const switching = switchingShort || loadingHistory;
   const sessionScope = state?.sessionScope;
-  const unavailable = retired || status !== 'ready' || !receivedAt || clock - receivedAt > 12000 || !validSessionScope(sessionScope);
+  const unavailable = retired || status !== 'ready' || stale || !validSessionScope(sessionScope);
   const [preview, setPreview] = useState<Preview | null>(null);
   const previousScope = useRef(sessionScope);
   useLayoutEffect(() => {
@@ -51,7 +69,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean) {
     setBanner(null);
     setPreview(null);
   }, [sessionScope]);
-  useEffect(() => { setPreview(null); }, [accountId, state?.bindingVersion, state?.pendingLeverage?.requestId, job?.id, unavailable]);
+  useEffect(() => { setPreview(null); }, [accountId, state?.bindingVersion, state?.pendingLeverage?.requestId, job?.id]);
+  useEffect(() => { if (unavailable && (!loadingHistory || stale)) setPreview(null); }, [unavailable, loadingHistory, stale]);
 
   function edit(patch: Partial<Draft>) {
     if (lock.current || stopLock.current) return;
@@ -61,22 +80,34 @@ export function useCrossEx(onExpired: () => void, retired: boolean) {
 
   // A changing mark must not resize a plan that is already waiting for confirmation.
   const livePreview = preview?.account.uid === accountId && preview?.plan.short === draft.short ? preview : null;
-  const estimate = useMemo(() => {
+  const baseEstimate = useMemo(() => {
     if (!state) return null;
     try {
       const plan = livePreview?.plan ?? toPlan(draft, state.market, account);
-      const pricing = pricePlan(state.market, plan, now, account);
-      return { plan, pricing, error: ownershipError(state, plan) };
-    } catch (error) { return { plan: null, pricing: null, error: errorText(error) }; }
-  }, [draft, state, account, livePreview, now]);
+      const base = computePricing(state.market, plan, account);
+      return { plan, base, error: ownershipError(state, plan) };
+    } catch (error) { return { plan: null, base: null, error: errorText(error) }; }
+  }, [draft, state, account, livePreview]);
+  const estimate = useMemo(() => {
+    if (!baseEstimate || !state) return null;
+    if (!baseEstimate.plan || !baseEstimate.base) return { plan: null, pricing: null, error: baseEstimate.error };
+    return {
+      plan: baseEstimate.plan,
+      pricing: evaluatePricing(baseEstimate.base, state.market, account, now),
+      error: baseEstimate.error,
+    };
+  }, [baseEstimate, state, account, now]);
 
-  const deny = unavailable ? '等待服务刷新'
-    : !state?.configured ? '连接专用账户后可预览实盘'
-      : !account || state.accountError ? '等待有效的账户快照'
-        : busyJob ? '已有任务，请在上方查看进度'
-          : draft.action === 'open' && state.pendingLeverage ? '未核实杠杆，请先处理上次调整'
-          : draft.action === 'open' && account.openBlocked ? account.openBlocked
-            : estimate?.error ?? (estimate?.pricing?.waitForSpread ? null : estimate?.pricing?.errors[0]) ?? null;
+  const deny = retired ? '等待服务刷新'
+    : switchingShort ? '正在切换空腿盘口'
+      : loadingHistory ? '正在读取账户记录'
+        : unavailable ? '等待服务刷新'
+          : !state?.configured ? '连接专用账户后可预览实盘'
+            : !account || state.accountError ? '等待有效的账户快照'
+              : busyJob ? '已有任务，请在上方查看进度'
+                : draft.action === 'open' && state.pendingLeverage ? '未核实杠杆，请先处理上次调整'
+                  : draft.action === 'open' && account.openBlocked ? account.openBlocked
+                    : estimate?.error ?? (estimate?.pricing?.waitForSpread ? null : estimate?.pricing?.errors[0]) ?? null;
   const latest = useRef({ state, deny, preview: livePreview, unavailable, now, serverNow });
   latest.current = { state, deny, preview: livePreview, unavailable, now, serverNow };
 
@@ -158,7 +189,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean) {
     ].join('\n');
     if (!await dialog.confirm(message, { title: '确认实盘' + (plan.action === 'open' ? '开仓' : '平仓'), confirmLabel: '确认发送实盘委托', tone: 'danger' })) return;
     const current = latest.current;
-    if (current.preview?.previewId !== previewId || current.deny || expiresAt <= now + Math.max(0, Date.now() - clock)) {
+    if (current.preview?.previewId !== previewId || current.deny || expiresAt <= current.serverNow()) {
       setPreview(null);
       throw new Error('预览已失效或行情条件变化，请重新核对');
     }
@@ -181,27 +212,32 @@ export function useCrossEx(onExpired: () => void, retired: boolean) {
     await write('setup', { credentials, bindingVersion });
   });
 
-  const leverage = (venue: Venue, value: string) => perform(async () => {
-    if (!state || !account || unavailable) return;
-    const { request, error, detail } = leverageDraft(state, venue, value, serverNow());
-    if (!request) throw new Error(error ?? '请核对最新账户和杠杆');
-    const question = [
-      'CrossEx 账户 ' + request.uid + ' · ' + VENUE[venue] + ' KORU/USDT',
-      '实仓 ' + request.expectedPosition + ' 股，杠杆从 ' + request.expectedLeverage + '× 调至 ' + value + '×。',
-      detail, '当前可用保证金 ' + num(account.available, 4) + ' USDT。',
-      '只修改该合约的交易所杠杆，不改变持仓股数。实际保证金以交易所回读为准。',
-    ].filter(Boolean).join('\n');
-    if (!await dialog.confirm(question, { title: '修改实盘杠杆', confirmLabel: '确认修改杠杆', tone: 'danger' })) return;
-    const current = latest.current;
-    const fresh = current.state && leverageDraft(current.state, venue, value, current.serverNow());
-    if (current.unavailable || current.state?.bindingVersion !== state.bindingVersion ||
-        fresh?.request?.uid !== request.uid || fresh.request.revision !== request.revision ||
-        fresh.request.positionVersion !== request.positionVersion ||
-        fresh.request.expectedPosition !== request.expectedPosition || fresh.request.expectedLeverage !== request.expectedLeverage) {
-      throw new Error(fresh?.error ?? '账户、任务、持仓或杠杆已变化，请重新确认');
-    }
-    await write('leverage', request);
-  });
+  const leverage = async (venue: Venue, value: string): Promise<boolean> => {
+    let submitted = false;
+    await perform(async () => {
+      if (!state || !account || unavailable) return;
+      const { request, error, detail } = leverageDraft(state, venue, value, serverNow());
+      if (!request) throw new Error(error ?? '请核对最新账户和杠杆');
+      const question = [
+        'CrossEx 账户 ' + request.uid + ' · ' + VENUE[venue] + ' KORU/USDT',
+        '实仓 ' + request.expectedPosition + ' 股，杠杆从 ' + request.expectedLeverage + '× 调至 ' + value + '×。',
+        detail, '当前可用保证金 ' + num(account.available, 4) + ' USDT。',
+        '只修改该合约的交易所杠杆，不改变持仓股数。实际保证金以交易所回读为准。',
+      ].filter(Boolean).join('\n');
+      if (!await dialog.confirm(question, { title: '修改实盘杠杆', confirmLabel: '确认修改杠杆', tone: 'danger' })) return;
+      const current = latest.current;
+      const fresh = current.state && leverageDraft(current.state, venue, value, current.serverNow());
+      if (current.unavailable || current.state?.bindingVersion !== state.bindingVersion ||
+          fresh?.request?.uid !== request.uid || fresh.request.revision !== request.revision ||
+          fresh.request.positionVersion !== request.positionVersion ||
+          fresh.request.expectedPosition !== request.expectedPosition || fresh.request.expectedLeverage !== request.expectedLeverage) {
+        throw new Error(fresh?.error ?? '账户、任务、持仓或杠杆已变化，请重新确认');
+      }
+      await write('leverage', request);
+      submitted = true;
+    });
+    return submitted;
+  };
 
   const settleLeverage = () => perform(async () => {
     const pending = state?.pendingLeverage;
@@ -296,7 +332,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean) {
 
   return {
     draft, edit, estimate, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
-    state, resource, busy, stopBusy: halting || retired, busyJob, unavailable, now, deny, setup, leverage, settleLeverage, control, seal,
+    state, resource, busy, stopBusy: halting || retired, busyJob, unavailable, switching, switchingShort, loadingHistory, stale, now, deny, setup, leverage, settleLeverage, control, seal,
     banner: banner?.untilRevisionChanges === undefined || banner.untilRevisionChanges === state?.revision ? banner : null,
   };
 }

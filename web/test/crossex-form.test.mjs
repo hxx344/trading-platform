@@ -1,8 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { evaluatePricing } from '../../src/crossex/pricing.ts';
 import {
-  availableToClose, canArchiveMissing, canSettleLeverage, confirmedRefusal, DEFAULT_DRAFT, leverageDraft, ownershipError,
-  refusalHint, resumeScope, summary, toClose, toPlan,
+  availableToClose, canArchiveMissing, canSettleLeverage, checkRemainingMargin, computeRemainingMargin,
+  confirmedRefusal, credentialsInputError, DEFAULT_DRAFT, leverageDraft, ownershipError, refusalHint, remainingMargin,
+  resumeScope, STATE_PATH, summary, toClose, toPlan,
 } from '../src/crossex-form.ts';
 
 const market = {
@@ -122,5 +124,87 @@ test('恢复计划按实际剩余等股数量确认，账号不可用、旧读�
   for (const change of [{ revision: undefined }, { revision: -1 }, { account: null }, { accountError: 'offline' }, { account: { ...account, at: now - 6000 } },
     { job: { ...job, pending: {} } }, { owned: { ...owned, GATE: '1' } }]) {
     assert.equal(resumeScope({ ...state, ...change }, now), null);
+  }
+});
+
+test('STATE_PATH 按需附带 history=0 参数', () => {
+  assert.equal(STATE_PATH('BINANCE'), '/api/crossex/state?short=BINANCE');
+  assert.equal(STATE_PATH('OKX', true), '/api/crossex/state?short=OKX');
+  assert.equal(STATE_PATH('BINANCE', false), '/api/crossex/state?short=BINANCE&history=0');
+  assert.equal(STATE_PATH('OKX', false), '/api/crossex/state?short=OKX&history=0');
+});
+
+test('拆分剩余保证金计算与时效校验，结果与 remainingMargin 一致并随时间过期', () => {
+  const now = 1800000000000;
+  const quote = venue => {
+    const gate = venue === 'GATE', bid = gate ? '9.99' : '10.01', ask = gate ? '10' : '10.02';
+    return {
+      venue, at: now, bid, ask, mark: '10', markAt: now, funding: '0.0001', nextFunding: now + 600000,
+      bids: [[bid, '100000']], asks: [[ask, '100000']], ruleAt: now, capacity: null, capacityAt: now,
+      error: null, capacityError: null, rule: {
+        min: '0.1', step: '0.1', minNotional: '5', tick: '0.001', maxLimit: '100000', maxMarket: '40000',
+        defaultLeverage: '5', tiers: [{ min: '0', max: '1000000', maintenance: '0.01', deduction: '0', leverage: gate ? '25' : '20' }],
+      },
+    };
+  };
+  const owned = { GATE: '1000', BINANCE: '-1000', OKX: '0' };
+  const plan = {
+    ...DEFAULT_DRAFT, action: 'open', short: 'BINANCE', qty: '2000', slice: '1000', intervalSec: 60,
+    spreadBps: '-30', gateLeverage: '21', shortLeverage: '20',
+  };
+  const state = {
+    market: { gate: quote('GATE'), short: quote('BINANCE') },
+    account: {
+      uid: '31415', at: now, available: '100000', equity: '100000',
+      leverage: { GATE: '21', BINANCE: '20', OKX: '12' }, positions: owned, risks: {}, openOrders: [], openBlocked: null,
+    },
+    accountError: null,
+    owned,
+    job: { status: 'paused', plan, done: '1000', pending: null },
+  };
+  const computed = computeRemainingMargin(state);
+  assert.ok(computed);
+  assert.equal(computed.qty, '1000');
+  const checked = checkRemainingMargin(computed, state, now);
+  assert.deepEqual(checked, remainingMargin(state, now));
+  assert.equal(checked.qty, '1000');
+  assert.ok(Number(checked.margin) > 0);
+  assert.deepEqual(checkRemainingMargin(computed, state, now + 5999), checked);
+  assert.equal(checkRemainingMargin(computed, state, now + 6000), null);
+  assert.equal(checkRemainingMargin(null, state, now), null);
+  const waitState = { ...state, job: { ...state.job, plan: { ...plan, spreadBps: '100' } } };
+  const computedWait = computeRemainingMargin(waitState);
+  assert.ok(computedWait);
+  assert.equal(evaluatePricing(computedWait.base, waitState.market, waitState.account, now).waitForSpread, true);
+  const checkedWait = checkRemainingMargin(computedWait, waitState, now);
+  assert.deepEqual(checkedWait, remainingMargin(waitState, now));
+  assert.ok(checkedWait && Number(checkedWait.margin) > 0);
+  assert.deepEqual(checkRemainingMargin(computedWait, waitState, now + 5999), checkedWait);
+  assert.equal(evaluatePricing(computedWait.base, waitState.market, waitState.account, now + 6000).waitForSpread, false);
+  assert.equal(checkRemainingMargin(computedWait, waitState, now + 6000), null);
+  for (const patch of [
+    { job: null },
+    { job: { ...state.job, status: 'stopped' } },
+    { job: { ...state.job, pending: { text: 'pending' } } },
+    { job: { ...state.job, plan: { ...plan, action: 'close' } } },
+    { account: null },
+    { accountError: '断源' },
+    { market: { ...state.market, short: quote('OKX') } },
+    { owned: { ...owned, GATE: '900' } },
+  ]) {
+    assert.equal(computeRemainingMargin({ ...state, ...patch }), null);
+  }
+});
+
+test('credentialsInputError 校验空白、非可见 ASCII 及超长密钥', () => {
+  assert.equal(credentialsInputError('fixture-key', 'fixture-secret'), null);
+  assert.equal(credentialsInputError('  key_1!~  ', '\tsecret-2\n'), null);
+  assert.equal(credentialsInputError('a', 'b'.repeat(256)), null);
+  for (const [key, secret] of [
+    ['', 'secret'], ['key', ''], ['   ', 'secret'], ['key', '\t\n '],
+    ['bad key', 'secret'], ['key', 'bad secret'], ['中文', 'secret'], ['key', 'secret\x7f'],
+    ['key', 'secret\x00'], ['a'.repeat(257), 'secret'], ['key', 'b'.repeat(257)],
+  ]) {
+    assert.ok(credentialsInputError(key, secret));
   }
 });

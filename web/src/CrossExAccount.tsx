@@ -1,9 +1,9 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import type { Job, Order, State, Venue } from '../../src/crossex/types.ts';
 import Decimal from '../../src/vendor/decimal.mjs';
 import {
-  availableToClose, canArchiveMissing, canSettleLeverage, leverageBarrier, leverageDraft,
-  num, remainingMargin, resumeScope, summary, toClose, VENUE,
+  availableToClose, canArchiveMissing, canSettleLeverage, checkRemainingMargin, computeRemainingMargin,
+  credentialsInputError, leverageBarrier, leverageDraft, num, resumeScope, summary, toClose, VENUE,
 } from './crossex-form.ts';
 import { Callout, TableEmpty } from './StateViews.tsx';
 import { stamp } from './labels.ts';
@@ -19,7 +19,8 @@ export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: S
   const { plan, status, pending } = job;
   const locked = vm.unavailable || vm.busy;
   const review = status === 'review';
-  const remaining = vm.unavailable ? null : remainingMargin(state, vm.now);
+  const computedRemaining = useMemo(() => computeRemainingMargin(state), [state]);
+  const remaining = vm.unavailable ? null : checkRemainingMargin(computedRemaining, state, vm.now);
   const residual = new Decimal(state.owned.GATE).plus(state.owned[plan.short]);
   const canClose = !vm.busyJob && availableToClose(state, plan.short);
   function fillClose() {
@@ -81,16 +82,28 @@ function OrderRows({ rows }: { rows: Order[] }) {
 }
 
 function CredentialsForm({ vm, version }: { vm: CrossExVM; version: string }) {
-  return <form autoComplete="off" className="cx-config" onSubmit={event => {
-    event.preventDefault();
-    const fields = new FormData(event.currentTarget);
-    event.currentTarget.reset();
-    void vm.setup({ key: String(fields.get('key') ?? '').trim(), secret: String(fields.get('secret') ?? '').trim() }, version);
-  }}>
-    <label>Gate API Key<input name="key" required type="password" maxLength={256} autoComplete="new-password" /></label>
-    <label>Gate API Secret<input name="secret" required type="password" maxLength={256} autoComplete="new-password" /></label>
-    <button type="submit" className="button primary" disabled={vm.busy || vm.unavailable || vm.state?.job?.status === 'running'}>{vm.state?.configured ? '验证并更换' : '验证并连接'}</button>
-  </form>;
+  const [inputError, setInputError] = useState<string | null>(null);
+  return <>
+    <form noValidate autoComplete="off" className="cx-config" onSubmit={event => {
+      event.preventDefault();
+      const fields = new FormData(event.currentTarget);
+      const key = String(fields.get('key') ?? '').trim();
+      const secret = String(fields.get('secret') ?? '').trim();
+      const error = credentialsInputError(key, secret);
+      if (error) {
+        setInputError(error);
+        return;
+      }
+      setInputError(null);
+      event.currentTarget.reset();
+      void vm.setup({ key, secret }, version);
+    }}>
+      <label>Gate API Key<input name="key" required type="password" maxLength={256} autoComplete="new-password" onChange={() => setInputError(null)} /></label>
+      <label>Gate API Secret<input name="secret" required type="password" maxLength={256} autoComplete="new-password" onChange={() => setInputError(null)} /></label>
+      <button type="submit" className="button primary" disabled={vm.busy || vm.unavailable || vm.state?.job?.status === 'running'}>{vm.state?.configured ? '验证并更换' : '验证并连接'}</button>
+    </form>
+    {inputError && <p className="err" role="alert">{inputError}</p>}
+  </>;
 }
 
 export function PendingLeverage({ vm, state }: { vm: CrossExVM; state: State }) {
@@ -138,16 +151,16 @@ export function Account({ vm, state }: { vm: CrossExVM; state: State }) {
         <div className="cx-positions">
           {VENUES.map(v => <Metric key={v} name={VENUE[v] + ' · ' + account.leverage[v] + '× · 实仓 / 本模块（股）'} value={account.positions[v] + ' / ' + state.owned[v]} />)}
         </div>
-        <form className="cx-config" onSubmit={event => {
+        <form className="cx-config" onSubmit={async event => {
           event.preventDefault();
           if (blocked || !change.request) return;
-          void vm.leverage(venue, value);
-          setValue('');
+          const submittedValue = value;
+          if (await vm.leverage(venue, submittedValue)) setValue(cur => cur === submittedValue ? '' : cur);
         }}>
-          <label>调整实盘杠杆<select value={venue} onChange={e => { setVenue(e.target.value as Venue); setValue(''); }}>
+          <label>调整实盘杠杆<select disabled={vm.busy} value={venue} onChange={e => { setVenue(e.target.value as Venue); setValue(''); }}>
             {VENUES.map(v => <option key={v} value={v}>{VENUE[v]} KORU / USDT</option>)}
           </select></label>
-          <label>目标倍数<input required inputMode="numeric" value={value} onChange={e => setValue(e.target.value)} maxLength={3} /></label>
+          <label>目标倍数<input disabled={vm.busy} required inputMode="numeric" value={value} onChange={e => setValue(e.target.value)} maxLength={3} /></label>
           <button className="button secondary" disabled={!!blocked || !change.request}>修改杠杆</button>
         </form>
         <div className="cx-line" role="status">
@@ -163,22 +176,34 @@ export function Account({ vm, state }: { vm: CrossExVM; state: State }) {
   </section>;
 }
 
-export function History({ state }: { state: State }) {
+export function History({ state, open, onToggle }: { state: State; open: boolean; onToggle: (open: boolean) => void }) {
   const [tab, setTab] = useState<'open' | 'orders' | 'trades'>('open');
   const labels = { open: '当前挂单', orders: '近期委托', trades: '近期成交' };
-  return <section className="panel cx-history">
-    <div className="panel-heading">
+  const openCount = state.account ? String(state.account.openOrders.length) : '—';
+  const unloaded = state.historyLoaded === false;
+  const rowsEmpty = tab === 'orders' ? !state.orders.length : !state.trades.length;
+  return <details className="panel cx-history" open={open} onToggle={e => onToggle(e.currentTarget.open)}>
+    <summary className="panel-heading">
       <h2>账户记录 · KORU</h2>
+      <small className={state.historyError ? 'err' : 'muted'}>
+        {state.historyError ? `当前挂单 ${openCount} · 委托 — · 成交 — · 历史读取失败`
+          : unloaded ? `当前挂单 ${openCount} · ${open ? '正在加载近期记录…' : '展开后加载最近 100 条委托与成交'}`
+            : `当前挂单 ${openCount} · 委托 ${state.orders.length} · 成交 ${state.trades.length}`}
+      </small>
+    </summary>
+    <div className="panel-body">
       <div className="cx-seg">{(['open', 'orders', 'trades'] as const).map(key =>
         <button key={key} aria-pressed={tab === key} onClick={() => setTab(key)}>{labels[key]}</button>)}</div>
+      {state.historyError && <Callout tone="error">{state.historyError}</Callout>}
+      {tab === 'open' ? state.account ? <OrderRows rows={state.account.openOrders} /> : <TableEmpty>挂单读取失败</TableEmpty>
+        : state.historyError && rowsEmpty ? <TableEmpty>历史记录读取失败，请刷新重试</TableEmpty>
+          : !state.historyError && unloaded ? <TableEmpty>{open ? '正在加载最近 100 条委托与成交…' : '展开后加载最近 100 条委托与成交'}</TableEmpty>
+            : tab === 'orders' ? <OrderRows rows={state.orders} />
+              : state.trades.length ? <div className="table-wrap"><table className="data">
+                <thead><tr><th>时间</th><th>场所</th><th>方向</th><th>成交股数</th><th>成交价格</th><th>成交号</th></tr></thead>
+                <tbody>{state.trades.map(row => <tr key={row.venue + row.id}><td>{stamp(row.at)}</td><td>{VENUE[row.venue]}</td>
+                  <td>{side[row.side]}</td><td>{row.qty}</td><td>{row.price}</td><td>{row.id}</td></tr>)}</tbody>
+              </table></div> : <TableEmpty>暂无成交记录</TableEmpty>}
     </div>
-    {state.historyError && <div className="panel-body"><Callout tone="warning">{state.historyError}</Callout></div>}
-    {tab === 'open' ? state.account ? <OrderRows rows={state.account.openOrders} /> : <TableEmpty>挂单读取失败</TableEmpty>
-      : state.historyError ? null : tab === 'orders' ? <OrderRows rows={state.orders} />
-        : state.trades.length ? <div className="table-wrap"><table className="data">
-          <thead><tr><th>时间</th><th>场所</th><th>方向</th><th>成交股数</th><th>成交价格</th><th>成交号</th></tr></thead>
-          <tbody>{state.trades.map(row => <tr key={row.venue + row.id}><td>{stamp(row.at)}</td><td>{VENUE[row.venue]}</td>
-            <td>{side[row.side]}</td><td>{row.qty}</td><td>{row.price}</td><td>{row.id}</td></tr>)}</tbody>
-        </table></div> : <TableEmpty>暂无成交记录</TableEmpty>}
-  </section>;
+  </details>;
 }

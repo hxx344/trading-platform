@@ -28,7 +28,11 @@ function merge(book: Book, rows: readonly Observation[], readDelta = 0) {
   const ambiguous = !old.pendingId && ids.size > 1;
   if (ambiguous) disputed = true;
   for (const row of rows) {
-    if (old.pendingId && row.orderId && row.orderId !== old.pendingId) continue;
+    if (old.pendingId && row.orderId && row.orderId !== old.pendingId) {
+      disputed = true;
+      if (row.positive || (row.filled && new D(row.filled).gt(0))) positive = true;
+      continue;
+    }
     if (row.conflict) disputed = true;
     if (row.positive || (row.filled && new D(row.filled).gt(0))) positive = true;
     if (ambiguous) continue;
@@ -160,9 +164,11 @@ export function privateReads(book: Book) {
         if (initialId) return target.record(seen);
         // Until all aliases are resolved, persist one hold per overlapping read.
         // An interruption must not turn a partial batch into weaker evidence.
+        const idConflict = new Set(seen.flatMap(row => row.orderId ?? [])).size > 1
+          || Boolean(target.orderId && seen.some(row => row.orderId && row.orderId !== target.orderId));
         const add = !marked && seen.some(row => row.orderId || row.positive || row.at);
         marked ||= add;
-        merge(book, [{ positive: seen.some(row => row.positive), conflict: seen.some(row => row.conflict) }], add ? 1 : 0);
+        merge(book, [{ positive: seen.some(row => row.positive), conflict: idConflict || seen.some(row => row.conflict) }], add ? 1 : 0);
       },
     };
     function finish() {

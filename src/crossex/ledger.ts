@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, unlinkSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { ContractError } from '../contracts.ts';
@@ -39,128 +39,224 @@ export interface Command { requestId: string; operation: string; subject: string
 interface Decision extends Command { at: number; receipt: Receipt | null; rejection: string | null }
 export const conflict = (message: string) => new ContractError(409, 'precondition_failed', message);
 
-export function openLedger(dir: string, assertWriter: () => void) {
+type Stmt = ReturnType<DatabaseSync['prepare']>;
+interface PreparedStatements {
+  selectCmd: Stmt;
+  insertCmd: Stmt;
+  updateCmdReject: Stmt;
+  updateLedger: Stmt;
+  insertExec: Stmt;
+  pruneCmds: Stmt;
+  pruneExecs: Stmt;
+}
+
+export function openLedger(dir: string, assertWriter: () => void, onBlock?: () => void) {
   assertWriter();
-  const db = new DatabaseSync(join(dir, 'crossex-koru.sqlite'));
-  try {
-    db.exec(`
-      PRAGMA synchronous = FULL;
-      CREATE TABLE IF NOT EXISTS ledger (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, payload TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS commands (requestId TEXT PRIMARY KEY, operation TEXT, subject TEXT, hash TEXT, at INTEGER, receipt TEXT, rejection TEXT);
-      CREATE TABLE IF NOT EXISTS executions (text TEXT PRIMARY KEY, jobId TEXT, payload TEXT NOT NULL);
-    `);
-    const initial: Ledger = {
-      binding: null, bindingVersion: randomUUID(), leverage: null, notice: null, owned: flat(), job: null,
-      inBatch: false, pendingAt: null, ...emptyEvidence(),
-    };
-    db.prepare('INSERT OR IGNORE INTO ledger VALUES(1,0,?)').run(JSON.stringify(initial));
-    const row = db.prepare('SELECT revision,payload FROM ledger WHERE id=1').get()!;
-    let revision = Number(row.revision);
-    let state = JSON.parse(String(row.payload)) as Ledger;
-    let unsaved: PendingEvidence | undefined;
-    const marker = (text: string) => join(dir, 'crossex-koru-' + digest(text) + '.hold');
-    function decision(requestId: string): Decision | null {
-      const row = db.prepare('SELECT * FROM commands WHERE requestId=?').get(requestId);
-      return row ? { ...row, receipt: row.receipt ? JSON.parse(String(row.receipt)) : null } as Decision : null;
-    }
-    function status(operation: string, requestId: string, subject: string): TradeRequestResolution {
-      const record = decision(requestId);
-      if (!record || record.subject !== digest(subject) || operation !== record.operation) return { state: 'unknown' };
-      if (record.rejection) return { state: 'rejected', code: 'precondition_failed' };
-      return {
-        state: 'accepted',
-        receipt: { acceptedAt: record.at, reference: { kind: 'crossex', id: record.receipt?.jobId ?? requestId } },
-        result: { state: 'available', value: record.receipt },
-      };
-    }
-    function replay(cmd: Command): Receipt | null {
-      const row = decision(cmd.requestId);
-      if (!row) return null;
-      if (row.operation !== cmd.operation || row.subject !== cmd.subject || (row.hash !== cmd.hash && row.hash !== 'sealed')) {
-        throw new ContractError(409, 'request_reused', '请求编号已被其他操作使用');
-      }
-      if (row.rejection) throw conflict(row.rejection);
-      return row.receipt;
-    }
-    // An explicit rejection never touches the active job, account revision or concurrent preview.
-    function refuse(cmd: Command, reason: string, at: number) {
-      assertWriter();
-      db.prepare('INSERT INTO commands VALUES(?,?,?,?,?,NULL,?)').run(
-        cmd.requestId, cmd.operation, cmd.subject, cmd.hash, at, reason,
-      );
-    }
-    // No state escapes an unsuccessful commit. The revision also fences a replaced writer's stale snapshot.
-    function commit(change: (draft: Ledger) => void, result?: Decision, order?: Order) {
-      const draft = structuredClone(state);
-      change(draft);
-      assertWriter();
-      db.exec('BEGIN IMMEDIATE');
-      try {
-        if (db.prepare('UPDATE ledger SET payload=?, revision=revision+1 WHERE id=1 AND revision=?')
-          .run(JSON.stringify(draft), revision).changes !== 1) throw conflict('执行账本已由其他实例接手');
-        if (result) db.prepare('INSERT INTO commands VALUES(?,?,?,?,?,?,?)').run(
-          result.requestId, result.operation, result.subject, result.hash, result.at,
-          result.receipt ? JSON.stringify(result.receipt) : null, result.rejection,
-        );
-        if (order) db.prepare('INSERT INTO executions VALUES(?,?,?)').run(order.text, draft.job!.id, JSON.stringify(order));
-        db.exec('COMMIT');
-        state = draft;
-        revision++;
-      } catch (error) {
-        db.exec('ROLLBACK');
-        throw error;
-      }
-    }
-    function update(change: (draft: Ledger) => void, result?: Decision, order?: Order) {
-      if (unsaved) throw conflict('委托证据尚未落盘，暂停变更');
-      commit(change, result, order);
-    }
-    // Never let a failed observation be followed by a successful settlement or handoff.
-    // The marker contains no account data. A crash before recovery makes this one intent
-    // unverifiable. A crash before dispatch, with no evidence, has no such marker.
-    function saveEvidence(next: PendingEvidence) {
-      const text = state.job!.pending!.text;
-      try { update(draft => Object.assign(draft, next)); }
-      catch (error) {
-        unsaved = next;
-        try {
-          assertWriter();
-          writeFileSync(marker(text), '', { flag: 'wx', mode: 0o600, flush: true });
-        } catch { /* A previous failed write may already have fenced this intent. */ }
-        throw error;
-      }
-    }
-    function recover(change: (draft: Ledger) => void) {
-      const text = state.job?.pending?.text;
-      commit(draft => {
-        if (unsaved) Object.assign(draft, unsaved);
-        change(draft);
-      });
-      if (unsaved && text) {
-        try { unlinkSync(marker(text)); } catch { /* Surviving markers fail closed on restart. */ }
-      }
-      unsaved = undefined;
-    }
-    if (state.job?.pending) {
-      let interrupted = false;
-      try { lstatSync(marker(state.job.pending.text)); interrupted = true; }
-      catch (error) { interrupted = (error as NodeJS.ErrnoException).code !== 'ENOENT'; }
-      if (interrupted || state.pendingReads > 0 || !state.pendingTrades) update(draft => {
-        draft.pendingTrades ??= {};
-        draft.pendingReads = 0;
-        draft.pendingConflict = draft.orderEvidence = true;
-      });
-    }
-    if (!state.bindingVersion) update(draft => { draft.bindingVersion = randomUUID(); });
-    return {
-      get state() { return state; }, get revision() { return revision; },
-      get evidence() { return unsaved ?? state; }, get blocked() { return !!unsaved; },
-      saveEvidence, recover,
-      replay, status, decision, refuse, update, close: () => db.close(),
-    };
-  } catch (error) {
-    db.close();
-    throw error;
+  const dbPath = join(dir, 'crossex-koru.sqlite');
+  let revision = 0;
+  let state: Ledger = {
+    binding: null, bindingVersion: randomUUID(), leverage: null, notice: null, owned: flat(), job: null,
+    inBatch: false, pendingAt: null, ...emptyEvidence(),
+  };
+  let unsaved: PendingEvidence | undefined;
+  let closed = false;
+  let commits = 0;
+  let db: DatabaseSync | null = null;
+  let stmts: PreparedStatements | null = null;
+  const marker = (text: string) => join(dir, 'crossex-koru-' + digest(text) + '.hold');
+
+  function assertOpen() {
+    if (closed) throw new Error('执行账本已关闭');
   }
+  function close() {
+    if (closed) return;
+    closed = true;
+    const handle = db;
+    db = null;
+    stmts = null;
+    handle?.close();
+  }
+  function ensureDb(): { db: DatabaseSync; stmts: PreparedStatements } {
+    assertOpen();
+    if (db && stmts) return { db, stmts };
+    const handle = new DatabaseSync(dbPath);
+    try {
+      handle.exec(`
+        PRAGMA busy_timeout = 0;
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = FULL;
+        CREATE TABLE IF NOT EXISTS ledger (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, payload TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS commands (requestId TEXT PRIMARY KEY, operation TEXT, subject TEXT, hash TEXT, at INTEGER, receipt TEXT, rejection TEXT);
+        CREATE TABLE IF NOT EXISTS executions (text TEXT PRIMARY KEY, jobId TEXT, payload TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS idx_executions_jobId ON executions(jobId);
+      `);
+      handle.prepare('INSERT OR IGNORE INTO ledger VALUES(1,0,?)').run(JSON.stringify(state));
+      const prepared: PreparedStatements = {
+        selectCmd: handle.prepare('SELECT * FROM commands WHERE requestId=?'),
+        insertCmd: handle.prepare('INSERT INTO commands VALUES(?,?,?,?,?,?,?)'),
+        updateCmdReject: handle.prepare('UPDATE commands SET receipt=NULL, rejection=? WHERE requestId=?'),
+        updateLedger: handle.prepare('UPDATE ledger SET payload=?, revision=revision+1 WHERE id=1 AND revision=?'),
+        insertExec: handle.prepare('INSERT INTO executions VALUES(?,?,?)'),
+        pruneCmds: handle.prepare(`
+          DELETE FROM commands WHERE requestId IS NOT ? AND requestId IS NOT ? AND rowid NOT IN (
+            SELECT rowid FROM commands ORDER BY rowid DESC LIMIT 500
+          )
+        `),
+        pruneExecs: handle.prepare(`
+          DELETE FROM executions WHERE jobId IS NOT ? AND rowid NOT IN (
+            SELECT rowid FROM executions ORDER BY rowid DESC LIMIT 1000
+          )
+        `),
+      };
+      db = handle;
+      stmts = prepared;
+      return { db, stmts };
+    } catch (error) {
+      try { handle.close(); } catch { /* ignore */ }
+      db = null;
+      stmts = null;
+      throw error;
+    }
+  }
+  function decision(requestId: string): Decision | null {
+    assertOpen();
+    if (!stmts) return null;
+    const row = stmts.selectCmd.get(requestId);
+    return row ? { ...row, receipt: row.receipt ? JSON.parse(String(row.receipt)) : null } as Decision : null;
+  }
+  function status(operation: string, requestId: string, subject: string): TradeRequestResolution {
+    const record = decision(requestId);
+    if (!record || record.subject !== digest(subject) || operation !== record.operation) return { state: 'unknown' };
+    if (record.rejection) return { state: 'rejected', code: 'precondition_failed' };
+    return {
+      state: 'accepted',
+      receipt: { acceptedAt: record.at, reference: { kind: 'crossex', id: record.receipt?.jobId ?? requestId } },
+      result: { state: 'available', value: record.receipt },
+    };
+  }
+  function replay(cmd: Command): Receipt | null {
+    const row = decision(cmd.requestId);
+    if (!row) return null;
+    if (row.operation !== cmd.operation || row.subject !== cmd.subject || (row.hash !== cmd.hash && row.hash !== 'sealed')) {
+      throw new ContractError(409, 'request_reused', '请求编号已被其他操作使用');
+    }
+    if (row.rejection) throw conflict(row.rejection);
+    return row.receipt;
+  }
+  // An explicit rejection never touches the active job, account revision or concurrent preview.
+  function refuse(cmd: Command, reason: string, at: number) {
+    assertOpen();
+    assertWriter();
+    const { stmts: s } = ensureDb();
+    s.insertCmd.run(cmd.requestId, cmd.operation, cmd.subject, cmd.hash, at, null, reason);
+  }
+  // No state escapes an unsuccessful commit. The revision also fences a replaced writer's stale snapshot.
+  function commit(
+    change: (draft: Ledger) => void,
+    result?: Decision,
+    order?: Order,
+    reject?: { requestId: string; rejection: string },
+  ) {
+    assertOpen();
+    const draft = structuredClone(state);
+    change(draft);
+    assertWriter();
+    const { db: handle, stmts: s } = ensureDb();
+    handle.exec('BEGIN IMMEDIATE');
+    try {
+      if (s.updateLedger.run(JSON.stringify(draft), revision).changes !== 1) throw conflict('执行账本已由其他实例接手');
+      if (result) s.insertCmd.run(
+        result.requestId, result.operation, result.subject, result.hash, result.at,
+        result.receipt ? JSON.stringify(result.receipt) : null, result.rejection,
+      );
+      if (reject && s.updateCmdReject.run(reject.rejection, reject.requestId).changes !== 1) {
+        throw conflict('未找到待更新的命令记录');
+      }
+      if (order) s.insertExec.run(order.text, draft.job!.id, JSON.stringify(order));
+      if ((commits + 1) % 64 === 0) {
+        s.pruneCmds.run(draft.leverage?.requestId ?? null, result?.requestId ?? reject?.requestId ?? null);
+        s.pruneExecs.run(draft.job?.id ?? null);
+      }
+      handle.exec('COMMIT');
+      state = draft;
+      revision++;
+      commits++;
+    } catch (error) {
+      try { if (handle.isTransaction) handle.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw error;
+    }
+  }
+  function update(change: (draft: Ledger) => void, result?: Decision, order?: Order) {
+    assertOpen();
+    if (unsaved) throw conflict('委托证据尚未落盘，暂停变更');
+    commit(change, result, order);
+  }
+  function rejectAccepted(requestId: string, rejection: string, change: (draft: Ledger) => void) {
+    assertOpen();
+    if (unsaved) throw conflict('委托证据尚未落盘，暂停变更');
+    commit(change, undefined, undefined, { requestId, rejection });
+  }
+  // Never let a failed observation be followed by a successful settlement or handoff.
+  // The marker contains no account data. A crash before recovery makes this one intent
+  // unverifiable. A crash before dispatch, with no evidence, has no such marker.
+  function saveEvidence(next: PendingEvidence) {
+    const text = state.job!.pending!.text;
+    try { update(draft => Object.assign(draft, next)); }
+    catch (error) {
+      const firstBlock = !unsaved;
+      unsaved = next;
+      try {
+        assertWriter();
+        writeFileSync(marker(text), '', { flag: 'wx', mode: 0o600, flush: true });
+      } catch { /* A previous failed write may already have fenced this intent. */ }
+      if (firstBlock) onBlock?.();
+      throw error;
+    }
+  }
+  function recover(change: (draft: Ledger) => void) {
+    const text = state.job?.pending?.text;
+    commit(draft => {
+      if (unsaved) Object.assign(draft, unsaved);
+      change(draft);
+    });
+    if (unsaved && text) {
+      try { unlinkSync(marker(text)); } catch { /* Surviving markers fail closed on restart. */ }
+    }
+    unsaved = undefined;
+  }
+  if (existsSync(dbPath)) {
+    try {
+      const { db: handle } = ensureDb();
+      const row = handle.prepare('SELECT revision,payload FROM ledger WHERE id=1').get()!;
+      revision = Number(row.revision);
+      state = JSON.parse(String(row.payload)) as Ledger;
+      if (state.job?.pending) {
+        let interrupted = false;
+        try { lstatSync(marker(state.job.pending.text)); interrupted = true; }
+        catch (error) { interrupted = (error as NodeJS.ErrnoException).code !== 'ENOENT'; }
+        if (interrupted || state.pendingReads > 0 || !state.pendingTrades) {
+          const text = state.job.pending.text;
+          update(draft => {
+            draft.pendingTrades ??= {};
+            draft.pendingReads = 0;
+            draft.pendingConflict = draft.orderEvidence = true;
+          });
+          if (interrupted) {
+            try { unlinkSync(marker(text)); } catch { /* ignore */ }
+          }
+        }
+      }
+      if (!state.bindingVersion) update(draft => { draft.bindingVersion = randomUUID(); });
+    } catch (error) {
+      close();
+      throw error;
+    }
+  }
+  return {
+    get state() { return state; }, get revision() { return revision; },
+    get evidence() { return unsaved ?? state; }, get blocked() { return !!unsaved; },
+    saveEvidence, recover, rejectAccepted,
+    replay, status, decision, refuse, update, close,
+  };
 }
 export type Book = ReturnType<typeof openLedger>;

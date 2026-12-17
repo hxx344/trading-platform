@@ -64,8 +64,8 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
       {live && <div className="cx-line"><span>可用 <b>{num(state.account?.available, 2)} USDT</b></span>
         <span>当前杠杆 <b>{state.account?.leverage.GATE}× / {state.account?.leverage[draft.short]}×</b></span></div>}
       {!vm.busyJob && p?.waitForSpread && <Callout tone="warning">价差未达。启动后按间隔复查，满 24 小时仍未达时暂停。</Callout>}
-      {!vm.busyJob && (estimate?.error || errors.length > 0) && <Callout tone="warning">{estimate?.error || errors.join(' · ')}</Callout>}
-      {deny && !errors.includes(deny) && deny !== estimate?.error && <small className="muted">{deny}</small>}
+      {!vm.busyJob && !vm.switchingShort && (estimate?.error || errors.length > 0) && <Callout tone="warning">{estimate?.error || errors.join(' · ')}</Callout>}
+      {deny && !errors.includes(deny) && (vm.switchingShort || deny !== estimate?.error) && <small className="muted">{deny}</small>}
       {preview ? <div className="cx-preview">
         <b>实盘预览 · {remaining > 0 ? '剩余 ' + remaining + ' 秒' : '已失效，请重新预览'}</b>
         <p className="cx-pre">{summary(preview.plan)}</p>
@@ -84,7 +84,8 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
 }
 
 export function CrossExPage({ onExpired, retired }: { onExpired: () => void; retired: boolean }) {
-  const vm = useCrossEx(onExpired, retired);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const vm = useCrossEx(onExpired, retired, historyOpen);
   const [settings, setSettings] = useState(false);
   const { state, busy, resource: { status, error, refresh }, banner, now } = vm;
   if (!state) {
@@ -98,6 +99,8 @@ export function CrossExPage({ onExpired, retired }: { onExpired: () => void; ret
     <header className="cx-header">
       <div className="toolbar"><h1>KORU / USDT</h1><span>Gate CrossEx · 等股对冲</span></div>
       <div className="toolbar">
+        {vm.switchingShort ? <small className="cx-warn" role="status">切换中…</small>
+          : vm.loadingHistory ? <small className="cx-warn" role="status">读取记录…</small> : null}
         <small>快照 {clock(state.now)}</small>
         <button className="button secondary" disabled={busy} onClick={() => void refresh()}><RefreshCw size={14} aria-hidden="true" />刷新</button>
         <button className="button secondary" aria-expanded={settings} onClick={() => setSettings(!settings)}>
@@ -107,7 +110,7 @@ export function CrossExPage({ onExpired, retired }: { onExpired: () => void; ret
     </header>
     <DomainTradeRecovery key={state.sessionScope} domain="crossex" sessionScope={state.sessionScope}
       onAcknowledged={() => void refresh()} onSeal={busy || vm.unavailable ? undefined : vm.seal} />
-    {vm.unavailable && <Callout tone="error">{error?.message ?? '连接中断或数据过期'}。以下为上次读数，暂不能启动新任务。</Callout>}
+    {vm.unavailable && (!vm.switching || !!error || vm.stale) && <Callout tone="error">{error?.message ?? '连接中断或数据过期'}。以下为上次读数，暂不能启动新任务。</Callout>}
     {banner && <Callout tone={banner.tone}>{banner.text}</Callout>}
     {state.notice && <Callout tone="warning">{state.notice}</Callout>}
     {state.accountError && <Callout tone="error">{state.accountError}</Callout>}
@@ -120,6 +123,6 @@ export function CrossExPage({ onExpired, retired }: { onExpired: () => void; ret
       <Risk market={state.market} pricing={pricing} now={now} live={!!state.account} busyJob={vm.busyJob} />
       <Dividend pricing={pricing} />
     </div>
-    {state.configured && <History state={state} />}
+    {state.configured && <History state={state} open={historyOpen} onToggle={setHistoryOpen} />}
   </div>;
 }

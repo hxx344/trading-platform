@@ -6,7 +6,9 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { createClient, OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
 import { readCredentials, saveCredentials, validateCredentials } from '../src/crossex/credentials.ts';
-import type { EvidenceWatch, Intent, Observation } from '../src/crossex/types.ts';
+import { privateReads } from '../src/crossex/evidence.ts';
+import { emptyEvidence, type Book, type PendingEvidence } from '../src/crossex/ledger.ts';
+import type { EvidenceWatch, Intent, Observation, ReadBatch } from '../src/crossex/types.ts';
 
 const creds = { key: 'test-key', secret: 'test-secret' };
 const intent: Intent = {
@@ -157,6 +159,14 @@ test('CrossEx 持仓上限与身份只认非零实仓，换仓可检测，乱序
   assert.equal(reordered.positionVersion, before.positionVersion);
   assert.equal(reordered.positionMaxLeverage?.GATE, null);
   assert.deepEqual(reordered.positions, before.positions);
+  for (const blank of ['', null]) {
+    const missing = await read([{ ...long, max_leverage: blank }, short]);
+    assert.equal(missing.positionMaxLeverage, undefined);
+    assert.equal(missing.positionVersion, before.positionVersion);
+    const sibling = await read([{ ...long, max_leverage: blank }, { ...short, max_leverage: '15' }]);
+    assert.deepEqual(sibling.positionMaxLeverage, { BINANCE: '15' });
+    assert.equal(Object.hasOwn(sibling.positionMaxLeverage!, 'GATE'), false);
+  }
   assert.notEqual((await read([{ ...long, position_id: 'new-id' }, short])).positionVersion, before.positionVersion);
   assert.notEqual((await read([long, { ...short, create_time: stamp }])).positionVersion, before.positionVersion);
   const empty = await read([{ ...long, position_qty: '0' }]);
@@ -319,16 +329,26 @@ test('CrossEx rejects unrelated identities and only vetoes archival for a confli
     (error: Error) => error instanceof OrderEvidence && error.unrelated);
   assert.deepEqual(seen, []);
   for (const mismatch of [
-    { symbol: okx }, { side: 'SELL' }, { price: '7' }, { qty: '0.2' }, { order_id: '88' },
+    { symbol: okx }, { side: 'SELL' }, { price: '7' }, { qty: '0.2' }, { time_in_force: 'IOC' },
     { text: 'other' }, { client_order_id: 'other' }, { exchange_type: 'BINANCE' }, { reduce_only: 'true' },
   ]) {
     await assert.rejects(missingFixture({ [path]: { ...order, ...mismatch } }).client.lookup(intent, order.order_id, watch),
       (error: Error) => error instanceof OrderEvidence && !error.unrelated);
     assert.deepEqual(seen.splice(0), [{}]);
   }
+  await assert.rejects(missingFixture({ [path]: { ...order, order_id: '88' } }).client.lookup(intent, order.order_id, watch),
+    (error: Error) => error instanceof OrderEvidence && !error.unrelated);
+  assert.deepEqual(seen.splice(0), [{ conflict: true, positive: true }]);
+  const zeroSecond = { ...order, order_id: '88', state: 'CANCELLED', executed_qty: '0', executed_avg_price: '' };
+  await assert.rejects(missingFixture({ [path]: zeroSecond }).client.lookup(intent, order.order_id, watch),
+    (error: Error) => error instanceof OrderEvidence && !error.unrelated);
+  assert.deepEqual(seen.splice(0), [{ conflict: true }]);
+  await assert.rejects(missingFixture({ orders: { order_id: '88', text: intent.text } }).client.place(intent, watch),
+    (error: Error) => error instanceof OrderEvidence && !error.unrelated);
+  assert.deepEqual(seen.splice(0), [{ conflict: true }]);
   const early = tracker();
   await assert.rejects(missingFixture({ [path]: { ...order, order_id: '88' } }).client.lookup(intent, order.order_id, early.watch), OrderEvidence);
-  assert.deepEqual(early.seen, [{}]);
+  assert.deepEqual(early.seen, [{ conflict: true, positive: true }]);
 });
 
 test('CrossEx captures all trade observations, including duplicate IDs, before sibling and list validation', async () => {
@@ -388,19 +408,156 @@ test('CrossEx replacement credentials require matching UID before accepting anon
   assert.equal(seen.splice(0)[0].orderId, order.order_id);
 });
 
-test('CrossEx rejects zero fills contradicted by a last execution or unreadable amounts in detail and history', async () => {
+test('CrossEx accepts empty or null optional live fields while rejecting invalid or contradictory execution amounts', async () => {
   const cancelled = {
     ...order, state: 'CANCELLED', executed_qty: '0', executed_amount: '0.000', executed_avg_price: '0',
     last_executed_qty: '0', last_executed_amount: '0', last_executed_price: '0.00', fee: '0',
   };
   assert.equal((await missingFixture({ [detailPath]: cancelled }).client.lookup(intent))?.filled, '0');
+  const execFields = ['executed_amount', 'executed_avg_price', 'last_executed_qty', 'last_executed_amount', 'last_executed_price', 'fee'] as const;
+  for (const blank of ['', null]) {
+    const emptyExec = Object.fromEntries(execFields.map(k => [k, blank]));
+    const { watch, seen } = tracker();
+    const fromDetail = await missingFixture({ [detailPath]: { ...cancelled, ...emptyExec } }).client.lookup(intent, null, watch);
+    assert.equal(fromDetail?.filled, '0');
+    assert.equal(fromDetail?.average, null);
+    assert.equal(seen.splice(0)[0]?.positive, undefined);
+    const fromHistory = await missingFixture({ history_orders: [{ ...cancelled, ...emptyExec }] }).client.lookup(intent);
+    assert.equal(fromHistory?.filled, '0');
+  }
   for (const key of ['last_executed_amount', 'last_executed_price', 'fee']) {
-    for (const value of ['0.000000000000000001', '-1', '', 'invalid', 0, null]) {
+    for (const value of ['0.000000000000000001', '-1', 'invalid', 0]) {
       const row = { ...cancelled, [key]: value };
       await assert.rejects(missingFixture({ [detailPath]: row }).client.lookup(intent), OrderEvidence);
       await assert.rejects(missingFixture({ history_orders: [row] }).client.lookup(intent), OrderEvidence);
     }
   }
+  for (const blank of ['', null]) {
+    const filledOrder = await missingFixture({
+      [detailPath]: { ...order, executed_amount: blank, last_executed_qty: blank },
+    }).client.lookup(intent);
+    assert.equal(filledOrder?.filled, '0.1');
+  }
+  await assert.rejects(missingFixture({ [detailPath]: { ...order, executed_amount: '0' } }).client.lookup(intent), OrderEvidence);
+  await assert.rejects(missingFixture({ [detailPath]: { ...order, last_executed_qty: '0.2' } }).client.lookup(intent), OrderEvidence);
+  const acc1 = await fixture({
+    accounts: { ...account, account_mode: '' },
+    positions: [{ ...position, margin_mode: '', isolated_margin: '', leverage: '' }],
+  }).client.account();
+  assert.equal(acc1.positions.GATE, '100.3');
+  const acc2 = await fixture({
+    accounts: { ...account, exchange_type: '' },
+    positions: [{ ...position, position_qty: '0', position_value: '' }],
+  }).client.account();
+  assert.equal(acc2.positions.GATE, '0');
+  await assert.rejects(fixture({ accounts: { ...account, account_mode: '', exchange_type: '' } }).client.account());
+});
+
+test('CrossEx candidateAccount uses ReadBatch capture without throwing OrderEvidence and always closes openOrdersDone', async () => {
+  const captured: Array<{ data: unknown; trade: boolean }> = [];
+  let doneCount = 0;
+  const batch: ReadBatch = {
+    uid: '19',
+    record() {},
+    capture(data, trade) { captured.push({ data, trade }); },
+    openOrdersDone() { doneCount++; },
+  };
+  const conflictingOpen = { ...open, client_order_id: intent.text, order_id: '88' };
+  const snap = await fixture({ open_orders: [conflictingOpen] }).client.account(batch);
+  assert.equal(snap.uid, '19');
+  assert.equal(doneCount, 1);
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].trade, false);
+  assert.deepEqual(captured[0].data, [JSON.parse(JSON.stringify(conflictingOpen))]);
+
+  // Verify real privateReads ReadBatch records conflict from conflicting open order without blocking key rotation
+  let evidence: PendingEvidence = { ...emptyEvidence(), pendingId: order.order_id };
+  const book = {
+    get state() { return { binding: { uid: '19', fingerprint: 'fp' }, job: { id: 'j1', pending: intent } }; },
+    get evidence() { return evidence; },
+    blocked: false,
+    saveEvidence(next: PendingEvidence) { evidence = next; },
+  } as unknown as Book;
+  const reads = privateReads(book);
+  const read = reads.begin()!;
+  const rotated = await fixture({ open_orders: [conflictingOpen] }).client.account(read.watch);
+  assert.equal(rotated.uid, '19');
+  assert.equal(evidence.pendingConflict, true);
+  assert.equal(evidence.pendingId, order.order_id);
+  read.historyDone();
+  await reads.settle(intent.text, () => 'settled');
+
+  captured.length = 0;
+  doneCount = 0;
+  await assert.rejects(fixture({ accounts: { ...account, user_id: '20' }, open_orders: [conflictingOpen] }).client.account(batch));
+  assert.equal(doneCount, 1);
+  assert.equal(captured.length, 0);
+
+  doneCount = 0;
+  await assert.rejects(fixture({ accounts: new Error('down'), open_orders: new Error('down') }).client.account(batch));
+  assert.equal(doneCount, 1);
+});
+
+test('CrossEx ReadBatch persists pendingConflict on second matching order_id both with initialId and mid-batch binding', () => {
+  const makeBook = (initialPendingId: string | null) => {
+    let evidence: PendingEvidence = { ...emptyEvidence(), pendingId: initialPendingId };
+    const book = {
+      get state() { return { binding: { uid: '19', fingerprint: 'fp' }, job: { id: 'j1', pending: intent } }; },
+      get evidence() { return evidence; },
+      blocked: false,
+      saveEvidence(next: PendingEvidence) { evidence = next; },
+    } as unknown as Book;
+    return { book, getEvidence: () => evidence };
+  };
+
+  // Case 1: initialId already set before batch starts
+  const b1 = makeBook(order.order_id);
+  const r1 = privateReads(b1.book).begin()!;
+  r1.watch.capture([{ ...order, order_id: '88' }], false);
+  assert.equal(b1.getEvidence().pendingId, order.order_id);
+  assert.equal(b1.getEvidence().pendingFill, '0');
+  assert.equal(b1.getEvidence().pendingConflict, true);
+  assert.equal(b1.getEvidence().pendingPositive, true);
+  r1.watch.openOrdersDone();
+  r1.historyDone();
+  assert.equal(b1.getEvidence().pendingConflict, true);
+  assert.equal(b1.getEvidence().pendingId, order.order_id);
+
+  // Case 2: !initialId, pendingId committed mid-batch, then second order_id arrives in capture()
+  const b2 = makeBook(null);
+  const r2 = privateReads(b2.book).begin()!;
+  b2.book.saveEvidence({ ...b2.getEvidence(), pendingId: order.order_id, pendingFill: '0.04', orderEvidence: true });
+  r2.watch.capture([{ ...order, order_id: '88', executed_qty: '0', state: 'CANCELLED', executed_avg_price: '' }], false);
+  assert.equal(b2.getEvidence().pendingConflict, true);
+  assert.equal(b2.getEvidence().pendingId, order.order_id);
+  assert.equal(b2.getEvidence().pendingFill, '0.04');
+  r2.watch.openOrdersDone();
+  r2.historyDone();
+  assert.equal(b2.getEvidence().pendingConflict, true);
+  assert.equal(b2.getEvidence().pendingReads, 0);
+  assert.equal(b2.getEvidence().pendingId, order.order_id);
+  assert.equal(b2.getEvidence().pendingFill, '0.04');
+});
+
+test('CrossEx narrows history timeout to 4000ms while keeping account at 6000ms', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const never = new Promise<Response>(() => {});
+  const client = createClient(creds, () => never);
+  let histDone = false;
+  const histPromise = client.history().catch(() => { histDone = true; });
+  let accDone = false;
+  const accPromise = client.account().catch(() => { accDone = true; });
+  t.mock.timers.tick(3999);
+  await Promise.resolve();
+  assert.equal(histDone, false);
+  assert.equal(accDone, false);
+  t.mock.timers.tick(1);
+  await histPromise;
+  assert.equal(histDone, true);
+  assert.equal(accDone, false);
+  t.mock.timers.tick(2000);
+  await accPromise;
+  assert.equal(accDone, true);
 });
 
 test('CrossEx absence requires an explicit detail miss, exact order history and a bounded complete trade window', async t => {

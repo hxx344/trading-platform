@@ -271,6 +271,13 @@ test('回退到 v0.302.1 前识别 CrossEx 新开关与专用连接，不接管�
   assert.match(item(revoked, 'crossex-koru-page').steps.join(' '), /交接/);
   const old = report('v0.303.0', 'v0.302.1', facts({ dataFiles: { ...emptyFiles(), 'crossex.sqlite': true } }));
   assert.equal(item(old, 'crossex-koru-page').verdict, 'compatible');
+  assert.ok(ROLLBACK_KNOWN_RELEASES.includes('v0.303.1'));
+  assert.ok(ROLLBACK_KNOWN_RELEASES.includes('v0.304.0'));
+  assert.equal(ROLLBACK_KNOWN_RELEASES_THROUGH, 'v0.304.0');
+  const patchBack = report('v0.304.1', 'v0.304.0', facts({ config: { crossExKoru: false }, dataFiles: { ...emptyFiles(), 'crossex-koru.sqlite': true } }));
+  assert.equal(patchBack.items.some(row => row.id.startsWith('crossex-koru-')), false);
+  const back303 = report('v0.304.1', 'v0.303.1', facts({ config: { crossExKoru: false }, dataFiles: { ...emptyFiles(), 'crossex-koru.sqlite': true } }));
+  assert.equal(back303.items.some(row => row.id.startsWith('crossex-koru-')), false);
 });
 
 test('回退预览：v0.205.0 回到 v0.204.0 时仍有 Hyperliquid 账户文件即阻断', () => {

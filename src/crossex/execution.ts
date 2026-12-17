@@ -3,10 +3,13 @@ import { ContractError } from '../contracts.ts';
 import { OrderEvidence, OrderRejected } from './client.ts';
 import { D, isFlat, matched, requireCurrent, requireLeverageReady, requireOwned, requirePlan } from './guards.ts';
 import { rememberEvidence, validateReport, watchEvidence, type privateReads } from './evidence.ts';
-import { conflict, emptyEvidence, flat, type Book, type Ledger } from './ledger.ts';
+import { conflict, emptyEvidence, flat, venues, type Book, type Ledger } from './ledger.ts';
 import type { MarketFeed } from './market.ts';
 import { checkHedge, pricePlan } from './pricing.ts';
-import type { CrossExClient, Intent, Job, Order } from './types.ts';
+import type { Account, CrossExClient, Intent, Job, Order, Venue } from './types.ts';
+
+const samePositions = (a: Record<Venue, string>, b: Record<Venue, string>) =>
+  venues.every(v => new D(a[v]).eq(b[v]));
 
 export interface Runtime {
   book: Book;
@@ -89,7 +92,11 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent) {
     if (error instanceof OrderRejected) {
       await runtime.reads.settle(intent.text, () => {
         if (book.state.orderEvidence || book.state.pendingId) throw conflict('委托拒绝与已见证据不符，保留原号');
-        book.update(s => { s.job!.pending = null; s.pendingAt = null; });
+        book.update(s => {
+          s.job!.pending = null;
+          s.pendingAt = null;
+          if (intent.venue === 'GATE' && matched(s.owned, s.job!.plan.short)) s.inBatch = false;
+        });
       });
       throw conflict(error.message);
     }
@@ -99,13 +106,18 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent) {
     }
     // A disconnected POST may already have filled. Its original text is durable.
   }
-  if (book.blocked || book.state.job?.pending?.text !== intent.text ||
-      (id && watch.orderId && watch.orderId !== id)) throw conflict('受理号与已见委托不符，保留原号');
+  if (book.blocked || book.state.job?.pending?.text !== intent.text) {
+    throw conflict('受理号与已见委托不符，保留原号');
+  }
+  if (id && watch.orderId && watch.orderId !== id) {
+    watch.record([{ conflict: true }]);
+    throw conflict('受理号与已见委托不符，保留原号');
+  }
   if (id) watch.record([{ orderId: id }]);
   return resolvePending(runtime, client);
 }
 
-export async function reconcile(runtime: Runtime) {
+export async function verifyReconcile(runtime: Runtime): Promise<(s: Ledger) => void> {
   const { book, now } = runtime;
   const client = runtime.client();
   if (book.state.job?.pending) await resolvePending(runtime, client);
@@ -115,13 +127,17 @@ export async function reconcile(runtime: Runtime) {
   if (account.uid !== book.state.binding?.uid) throw conflict('账户身份不符');
   requireOwned(book.state, account, now());
   if (!matched(book.state.owned, book.state.job!.plan.short)) throw conflict('存在残腿，请在 CrossEx 核实并人工处理至空仓后再交接');
-  book.update(s => {
+  return (s: Ledger) => {
     s.inBatch = false;
     if (s.job!.status === 'review') {
       const complete = new D(s.job!.done).eq(s.job!.plan.qty);
       transition(s, complete ? 'completed' : 'paused', '两腿与委托已核实，未追加委托', now());
     }
-  });
+  };
+}
+
+export async function reconcile(runtime: Runtime) {
+  runtime.book.update(await verifyReconcile(runtime));
 }
 
 const SETTLEMENT_DELAY = 120_000;
@@ -237,6 +253,35 @@ export async function verifyHandoff({ book, now, client, pause }: Runtime) {
   };
 }
 
+async function waitOwned(
+  runtime: Runtime,
+  before: Record<Venue, string>,
+  initialAccount: Account,
+  delays: readonly number[],
+  deadline: number,
+  refreshFresh?: () => Promise<void>,
+): Promise<Account> {
+  const { book, client, now, pause } = runtime;
+  let account = initialAccount;
+  let waited = false;
+  for (const delay of delays) {
+    const current = now();
+    const binding = book.state.binding;
+    if (!binding || account.uid !== binding.uid || account.openOrders.length > 0
+      || current - account.at < 0 || current - account.at >= 6000
+      || !samePositions(account.positions, before)
+      || samePositions(account.positions, book.state.owned)) {
+      break;
+    }
+    if (current + delay > deadline) break;
+    await pause(delay);
+    waited = true;
+    account = await client().account();
+  }
+  if (waited && samePositions(account.positions, book.state.owned)) await refreshFresh?.();
+  return account;
+}
+
 export async function executeBatch(runtime: Runtime) {
   const { book, market, client, now } = runtime;
   const job = book.state.job!;
@@ -262,6 +307,7 @@ export async function executeBatch(runtime: Runtime) {
     if (price.errors.length || !price.gateLimit || !price.shortLimit) throw conflict(price.errors[0] ?? '本批未取得保护价');
     const started = now(), qty = price.next;
     const text = () => 'koru-' + randomUUID();
+    const beforeGate = { ...book.state.owned };
     const gate = await submit(runtime, client(() => {
       requireWindow();
       requirePlan(book.state, account, plan, now(), job.done);
@@ -277,7 +323,15 @@ export async function executeBatch(runtime: Runtime) {
     if (!new D(gate.filled).eq(qty)) throw conflict('Gate 全成或撤单异常部分成交，请核对残腿');
 
     // No new batches after pause/stop. Finish only the exact hedge of this confirmed Gate fill.
-    const [fresh, updated] = await Promise.all([market.read(plan.short, true), client().account()]);
+    const readShort = () => market.readQuote
+      ? market.readQuote(plan.short, { fresh: true, capacity: !closing, funding: false })
+      : market.read(plan.short, true);
+    const freshAt = now();
+    let [fresh, updated] = await Promise.all([readShort(), client().account()]);
+    updated = await waitOwned(
+      runtime, beforeGate, updated, [250, 500, 750, 1000], started + 8500,
+      async () => { if (now() - freshAt > 2000) fresh = await readShort(); },
+    );
     const guardHedge = () => {
       requireOwned(book.state, updated, now());
       if (now() - started >= 10_000 || now() < started) throw conflict('首腿成交后已超过即时对冲窗口');
@@ -288,10 +342,14 @@ export async function executeBatch(runtime: Runtime) {
       }
     };
     guardHedge();
+    const beforeHedge = { ...book.state.owned };
     const hedge = await submit(runtime, client(guardHedge),
       { venue: plan.short, side: closing ? 'BUY' : 'SELL', qty, price: price.shortLimit, reduceOnly: closing, text: text() });
     if (!new D(hedge.filled).eq(qty)) throw conflict('对冲腿未足额成交，请核对残腿');
-    requireOwned(book.state, await client().account(), now());
+    const postHedge = await waitOwned(
+      runtime, beforeHedge, await client().account(), [250, 500, 750], now() + 3000,
+    );
+    requireOwned(book.state, postHedge, now());
     book.update(s => {
       s.inBatch = false;
       if (new D(s.job!.done).eq(plan.qty)) transition(s, 'completed', '计划已完成，两腿成交与持仓已核对', now());

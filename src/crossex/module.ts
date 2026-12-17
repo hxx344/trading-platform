@@ -32,7 +32,11 @@ export function crossExModule(service?: CrossExService): ExecutorModule {
         async handle(request) {
           const { service, subject } = session(request);
           const short = parseShort(request.url.searchParams.get('short') ?? 'BINANCE');
-          return { status: 200, body: await service.state(short, subject) };
+          const rawHistory = request.url.searchParams.get('history');
+          if (rawHistory !== null && rawHistory !== '0' && rawHistory !== '1') {
+            throw new ContractError(400, 'invalid_param', 'history 仅支持 0 或 1');
+          }
+          return { status: 200, body: await service.state(short, subject, { history: rawHistory !== '0' }) };
         },
       },
       {

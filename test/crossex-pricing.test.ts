@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { createMarket, parseTiers, type Market } from '../src/crossex/market.ts';
-import { checkHedge, leverageCheck, pricePlan, qtyForAmount } from '../src/crossex/pricing.ts';
+import { checkHedge, computePricing, evaluatePricing, leverageCheck, pricePlan, qtyForAmount } from '../src/crossex/pricing.ts';
 import type { Account, Plan } from '../src/crossex/types.ts';
 
 const gate = 'GATE_FUTURE_KORU_USDT', binance = 'BINANCE_FUTURE_KORU_USDT', okx = 'OKX_FUTURE_KORU_USDT';
@@ -17,7 +17,7 @@ const tier = (tier: number, min: number, max: number, rate: string, deduction: n
 const gateTiers = [tier(1, 0, 1000000, '0.01', 0, 25)];
 const shortTiers = [tier(1, 0, 250000, '0.02', 0, 20), tier(2, 250000, 1000000, '0.025', 1250, 20)];
 
-function source() {
+function source(extra?: { headers?: (key: string) => Record<string, string> | undefined; onFetch?: (key: string) => void | Promise<void> }) {
   const now = Date.now(), next = (Math.floor(now / 1000) + 3600) * 1000;
   const ok = (data: unknown) => ({ code: '0', data: [data] });
   const payloads: Record<string, unknown> = {
@@ -48,8 +48,10 @@ function source() {
     assert.equal(init?.method ?? 'GET', 'GET');
     assert.ok(init?.signal);
     if (key === 'symbols' || key === 'risk_limits') assert.equal(url.searchParams.get('symbols'), [gate, binance, okx].join(','));
+    await extra?.onFetch?.(key);
     const payload = payloads[key];
-    return typeof payload === 'string' ? new Response(payload) : Response.json(payload);
+    const headers = extra?.headers?.(key);
+    return typeof payload === 'string' ? new Response(payload, { headers }) : Response.json(payload, { headers });
   });
   const account: Account = {
     uid: '1', at: now, equity: '100000', initialMargin: '0', available: '100000', positions: { GATE: '0', BINANCE: '0', OKX: '0' },
@@ -379,4 +381,290 @@ test('部分平仓以实际剩余股数检查两腿最小量，分时进度只�
   account.positions.BINANCE = '-6';
   assert.deepEqual(pricePlan(market, { ...close, qty: '6' }, now, account, '3').errors, []);
   assert.match(pricePlan(market, close, now, account, '4').errors.join(), /部分平仓后余量/);
+});
+
+test('HTTP Date 整秒截断不误判过期且 1 秒去重缓存生效，Age 头真实反映过期且 fresh 绕过缓存', async () => {
+  const realNow = Date.now;
+  let clock = 1_700_000_000_950;
+  Date.now = () => clock;
+  try {
+    let headerDate: string | null = new Date(1_700_000_000_000).toUTCString();
+    let capacityAge: string | null = null;
+    let responseClock = 1_700_000_001_050;
+    const { feed, calls, payloads } = source({
+      async onFetch() {
+        await Promise.resolve();
+        clock = responseClock;
+      },
+      headers(key) {
+        const h: Record<string, string> = {};
+        if (headerDate !== null) h.date = headerDate;
+        if (key === 'open_capacity' && capacityAge !== null) h.age = capacityAge;
+        return h;
+      },
+    });
+    const first = await feed.read('BINANCE', false);
+    assert.equal(first.gate.capacityAt, 1_700_000_000_950);
+    assert.equal(first.short.capacityAt, 1_700_000_000_950);
+    assert.deepEqual(pricePlan(first, plan, 1_700_000_006_949, null).errors, []);
+    assert.match(pricePlan(first, plan, 1_700_000_006_950, null).errors.join(), /开仓容量过期/);
+
+    clock = 1_700_000_001_500;
+    const countAfterFirst = calls.length;
+    const cached = await feed.read('BINANCE', false);
+    assert.equal(calls.length, countAfterFirst);
+    assert.equal(cached.gate.capacityAt, 1_700_000_000_950);
+
+    capacityAge = '2';
+    responseClock = 1_700_000_001_550;
+    const freshSnap = await feed.read('BINANCE', true);
+    assert.ok(calls.length > countAfterFirst);
+    assert.equal(freshSnap.gate.capacityAt, 1_699_999_998_999);
+    const countAfterFresh = calls.length;
+    clock = 1_700_000_001_800;
+    const stillCached = await feed.read('BINANCE', false);
+    assert.equal(calls.length, countAfterFresh);
+    assert.equal(stillCached.gate.capacityAt, 1_700_000_000_950);
+
+    clock = 1_700_000_002_100;
+    responseClock = 1_700_000_002_150;
+    headerDate = new Date(1_700_000_002_000).toUTCString();
+    capacityAge = '6';
+    (payloads.order_book as { update: number }).update = clock / 1000;
+    (payloads.depth as { T: number }).T = clock;
+    (payloads.premiumIndex as { time: number }).time = clock;
+    const aged = await feed.read('BINANCE', false);
+    assert.equal(aged.gate.capacityAt, 1_699_999_996_100);
+    assert.match(pricePlan(aged, plan, 1_700_000_003_000, null).errors.join(), /开仓容量过期/);
+
+    clock = 1_700_000_004_000;
+    responseClock = 1_700_000_004_050;
+    capacityAge = 'invalid';
+    headerDate = null;
+    const noDate = await feed.read('BINANCE', true);
+    assert.equal(noDate.gate.capacityAt, 1_700_000_004_000);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('缺失 Date 或服务端时钟领先时，Age 仍受本机 start - ageMs 约束并触发容量过期', async () => {
+  const realNow = Date.now;
+  let clock = 1_700_000_010_000;
+  Date.now = () => clock;
+  try {
+    let headerDate: string | null = null;
+    let capacityAge: string | null = '8';
+    let responseClock = clock + 50;
+    const { feed, payloads } = source({
+      async onFetch() {
+        await Promise.resolve();
+        clock = responseClock;
+      },
+      headers(key) {
+        const h: Record<string, string> = {};
+        if (headerDate !== null) h.date = headerDate;
+        if (key === 'open_capacity' && capacityAge !== null) h.age = capacityAge;
+        return h;
+      },
+    });
+
+    const startNoDate = clock;
+    const missingDate = await feed.read('BINANCE', true);
+    assert.equal(missingDate.gate.capacityAt, startNoDate - 8000);
+    assert.equal(missingDate.short.capacityAt, startNoDate - 8000);
+    assert.deepEqual(
+      pricePlan(missingDate, plan, startNoDate, null).errors,
+      ['GATE 开仓容量过期', 'BINANCE 开仓容量过期'],
+    );
+
+    const startFast = 1_700_000_012_000;
+    clock = startFast;
+    responseClock = startFast + 50;
+    (payloads.order_book as { update: number }).update = startFast / 1000;
+    (payloads.depth as { T: number }).T = startFast;
+    (payloads.premiumIndex as { time: number }).time = startFast;
+    headerDate = new Date(startFast + 6000).toUTCString();
+    capacityAge = '6';
+    const fastServer = await feed.read('BINANCE', true);
+    assert.equal(fastServer.gate.capacityAt, startFast - 6000);
+    assert.equal(fastServer.short.capacityAt, startFast - 6000);
+    assert.deepEqual(pricePlan(fastServer, plan, startFast - 1, null).errors, []);
+    assert.deepEqual(
+      pricePlan(fastServer, plan, startFast, null).errors,
+      ['GATE 开仓容量过期', 'BINANCE 开仓容量过期'],
+    );
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('readQuote 按需跳过容量与 OKX 资金费，readRule 仅请求合约规则与风险档位', async () => {
+  const { feed, calls, payloads } = source();
+  const okxQuote = await feed.readQuote!('OKX', { fresh: true, capacity: false, funding: false });
+  assert.deepEqual([...calls].sort(), ['books', 'instruments', 'mark-price', 'risk_limits', 'symbols']);
+  assert.equal(okxQuote.venue, 'OKX');
+  assert.equal(okxQuote.error, null);
+  assert.equal(okxQuote.capacity, null);
+  assert.equal(okxQuote.capacityAt, 0);
+  assert.equal(okxQuote.capacityError, null);
+  assert.equal(okxQuote.funding, null);
+  assert.equal(okxQuote.nextFunding, null);
+  assert.equal(okxQuote.bid, '10');
+  assert.equal(okxQuote.mark, '10');
+  assert.equal(okxQuote.rule?.step, '0.01');
+
+  calls.length = 0;
+  const bnQuote = await feed.readQuote!('BINANCE', { fresh: true, capacity: false, funding: false });
+  assert.deepEqual([...calls].sort(), ['depth', 'premiumIndex', 'risk_limits', 'symbols']);
+  assert.equal(bnQuote.capacity, null);
+  assert.equal(bnQuote.capacityAt, 0);
+  assert.equal(bnQuote.capacityError, null);
+  assert.equal(bnQuote.error, null);
+
+  calls.length = 0;
+  const gateQuote = await feed.readQuote!('GATE', { fresh: true, capacity: true, funding: false });
+  assert.deepEqual([...calls].sort(), ['KORU_USDT', 'open_capacity', 'order_book', 'risk_limits', 'symbols']);
+  assert.ok(gateQuote.capacityAt > 0);
+  assert.equal(gateQuote.capacityError, null);
+  assert.equal(gateQuote.error, null);
+
+  calls.length = 0;
+  const okxRule = await feed.readRule!('OKX', true);
+  assert.deepEqual([...calls].sort(), ['risk_limits', 'symbols']);
+  assert.equal(okxRule.rule?.step, '0.01');
+  assert.equal(okxRule.rule?.tiers.length, 2);
+  assert.ok(okxRule.ruleAt > 0);
+
+  calls.length = 0;
+  payloads.risk_limits = 'broken';
+  const brokenRule = await feed.readRule!('BINANCE', true);
+  assert.deepEqual([...calls].sort(), ['risk_limits', 'symbols']);
+  assert.deepEqual(brokenRule, { rule: null, ruleAt: 0 });
+});
+
+test('evaluatePricing(computePricing(...)) 与 pricePlan 逐字段和错误顺序完全等价', async () => {
+  const { feed, now, account } = source();
+  const market = await feed.read('BINANCE', true);
+  const base = computePricing(market, plan, account);
+  assert.deepEqual(base.staticErrors, []);
+  assert.equal(base.belowSpread, false);
+  assert.equal(base.opening, true);
+  for (const t of [now - 1001, now, now + 5999, now + 6000, now + 12000, now + 30000]) {
+    assert.deepEqual(evaluatePricing(base, market, account, t), pricePlan(market, plan, t, account));
+  }
+  assert.deepEqual(base.staticErrors, []);
+
+  // belowSpread：新鲜时 waitForSpread=true，过期后翻转 false，再回查新鲜仍为 true（无状态污染）
+  const spreadMarket: Market = {
+    gate: { ...market.gate, asks: [['10', '900'], ['10.01', '100']] },
+    short: { ...market.short, bid: '10.01', bids: [['10.01', '500'], ['10', '500']], ask: '10.02', asks: [['10.02', '1000']] },
+  };
+  const spreadPlan: Plan = { ...plan, slippageBps: '20' };
+  const spreadBase = computePricing(spreadMarket, spreadPlan, null);
+  assert.equal(spreadBase.belowSpread, true);
+  assert.deepEqual(spreadBase.staticErrors, []);
+  assert.deepEqual(evaluatePricing(spreadBase, spreadMarket, null, now), pricePlan(spreadMarket, spreadPlan, now, null));
+  assert.equal(evaluatePricing(spreadBase, spreadMarket, null, now).waitForSpread, true);
+  assert.deepEqual(evaluatePricing(spreadBase, spreadMarket, null, now + 6000), pricePlan(spreadMarket, spreadPlan, now + 6000, null));
+  assert.equal(evaluatePricing(spreadBase, spreadMarket, null, now + 6000).waitForSpread, false);
+  assert.equal(evaluatePricing(spreadBase, spreadMarket, null, now).waitForSpread, true);
+
+  // 混合静态、时间与尾部价差错误：核对错误精确顺序与克隆回退路径
+  const mixedMarket: Market = {
+    gate: { ...spreadMarket.gate, error: '门户降级', at: now - 2500 },
+    short: { ...spreadMarket.short, venue: 'OKX', capacityError: '容量异常' },
+  };
+  const mixedAccount: Account = {
+    ...account,
+    available: '10',
+    openBlocked: '已限制开仓',
+    leverage: { ...account.leverage, BINANCE: '5' },
+    openOrders: [{
+      id: 'o1', venue: 'GATE', side: 'BUY', qty: '1', price: '10', reduceOnly: false, text: 't1',
+      status: 'open', terminal: false, filled: '0', average: null, at: now,
+    }],
+  };
+  const mixedBase = computePricing(mixedMarket, spreadPlan, mixedAccount);
+  assert.ok(!mixedBase.staticErrors.includes('账户现场已过期'));
+  assert.ok(!mixedBase.staticErrors.includes('最坏成交价差低于最低价差'));
+  for (const t of [now, now + 6000, now + 30000]) {
+    const expected = pricePlan(mixedMarket, spreadPlan, t, mixedAccount);
+    assert.deepEqual(evaluatePricing(mixedBase, mixedMarket, mixedAccount, t), expected);
+    assert.deepEqual(evaluatePricing({ ...mixedBase }, mixedMarket, mixedAccount, t), expected);
+  }
+
+  // 平仓早退与余量检查分支同样等价
+  const closePlan: Plan = { ...plan, action: 'close', spreadBps: '-50', qty: '8', slice: '4' };
+  const closeMarket: Market = { ...market, short: { ...market.short, rule: { ...market.short.rule!, min: '3' } } };
+  const closeAccount: Account = { ...account, positions: { GATE: '9', BINANCE: '-9', OKX: '0' } };
+  const closeBase = computePricing(closeMarket, closePlan, closeAccount);
+  for (const t of [now, now + 6000]) {
+    assert.deepEqual(evaluatePricing(closeBase, closeMarket, closeAccount, t), pricePlan(closeMarket, closePlan, t, closeAccount));
+  }
+  const missingRule: Market = { ...market, short: { ...market.short, rule: null } };
+  const missingBase = computePricing(missingRule, plan, account);
+  assert.deepEqual(evaluatePricing(missingBase, missingRule, account, now + 6000), pricePlan(missingRule, plan, now + 6000, account));
+});
+
+test('checkHedge 直接传入单个 Quote 与传入 Market 结果一致', async () => {
+  const { feed, now, account } = source();
+  const market = await feed.read('BINANCE', true);
+  const shortOpen = await feed.readQuote!('BINANCE', { fresh: true, capacity: true, funding: false });
+  assert.deepEqual(checkHedge(shortOpen, plan, now, '1000', '10', account), []);
+  assert.deepEqual(checkHedge(shortOpen, plan, now, '1000', '10', account), checkHedge(market, plan, now, '1000', '10', account));
+
+  shortOpen.bids = [['10', '999.99'], ['9.999', '0.01']];
+  market.short.bids = [['10', '999.99'], ['9.999', '0.01']];
+  assert.deepEqual(checkHedge(shortOpen, plan, now, '1000', '10', account), checkHedge(market, plan, now, '1000', '10', account));
+  assert.match(checkHedge(shortOpen, plan, now, '1000', '10', account).join(), /原保护价/);
+
+  shortOpen.at = now - 6000;
+  market.short.at = now - 6000;
+  assert.deepEqual(checkHedge(shortOpen, plan, now, '1000', '10', account), checkHedge(market, plan, now, '1000', '10', account));
+
+  const shortClose = await feed.readQuote!('BINANCE', { fresh: true, capacity: false, funding: false });
+  assert.equal(shortClose.capacityAt, 0);
+  const closePlan: Plan = { ...plan, action: 'close', spreadBps: '-25' };
+  assert.deepEqual(checkHedge(shortClose, closePlan, now, '1000', '10.01'), []);
+});
+
+test('leverageCheck 直接传入单个 Quote 与传入 Market 结果一致且不依赖容量和资金费', async () => {
+  const { feed, calls, now, account } = source();
+  const market = await feed.read('BINANCE', true);
+  account.positions = { GATE: '151.8', BINANCE: '-151.8', OKX: '0' };
+  account.available = '227.699999999999999999999999999999999999';
+
+  calls.length = 0;
+  const bnQuote = await feed.readQuote!('BINANCE', { fresh: true, capacity: false, funding: false });
+  assert.equal(bnQuote.capacityAt, 0);
+  assert.equal(calls.includes('open_capacity'), false);
+  assert.deepEqual(
+    leverageCheck(bnQuote, account, 'BINANCE', '5', now),
+    leverageCheck(market, account, 'BINANCE', '5', now),
+  );
+  account.available = '227.7';
+  assert.deepEqual(
+    leverageCheck(bnQuote, account, 'BINANCE', '5', now),
+    leverageCheck(market, account, 'BINANCE', '5', now),
+  );
+  assert.equal(leverageCheck(bnQuote, account, 'BINANCE', '5', now).error, null);
+
+  calls.length = 0;
+  const gateQuote = await feed.readQuote!('GATE', { fresh: true, capacity: false, funding: false });
+  assert.equal(gateQuote.capacityAt, 0);
+  assert.equal(calls.includes('open_capacity'), false);
+  assert.deepEqual(
+    leverageCheck(gateQuote, account, 'GATE', '5', now),
+    leverageCheck(market, account, 'GATE', '5', now),
+  );
+
+  calls.length = 0;
+  const okxQuote = await feed.readQuote!('OKX', { fresh: true, capacity: false, funding: false });
+  assert.equal(okxQuote.capacityAt, 0);
+  assert.equal(okxQuote.funding, null);
+  assert.equal(calls.includes('open_capacity'), false);
+  assert.equal(calls.includes('funding-rate'), false);
+  assert.match(leverageCheck(okxQuote, account, 'BINANCE', '5', now).error!, /切换/);
+  assert.deepEqual(leverageCheck(okxQuote, account, 'OKX', '20', now), { error: null, maxLeverage: '20', additionalIM: '0' });
 });

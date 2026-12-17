@@ -114,6 +114,7 @@ export interface State {
   account: Account | null;
   accountError: string | null;
   historyError: string | null;
+  historyLoaded?: boolean;
   orders: Order[];
   trades: Trade[];
   owned: Record<Venue, string>;

@@ -20,6 +20,12 @@ export interface Pricing {
   requiredMargin: string | null;
   roundTripFee: string | null; roundTripPnl: string | null; dividendPnl: string | null;
 }
+export interface PricingBase {
+  pricing: Pricing;
+  belowSpread: boolean;
+  opening: boolean;
+  staticErrors: string[];
+}
 
 const D = Decimal.clone({ precision: 120 });
 const reserve = new D('0.00075');
@@ -43,6 +49,15 @@ export function qtyForAmount({ gate, short }: Market, amount: string): string | 
 
 function stale(at: number, now: number, ttl: number) {
   return !Number.isSafeInteger(at) || at <= 0 || at > now + 1000 || now >= at + ttl;
+}
+function quoteStaticErrors(q: Quote, opening: boolean): string[] {
+  const issues: string[] = [];
+  if (q.error) issues.push(q.error);
+  if (!q.bid || !q.ask) issues.push('盘口缺失或过期');
+  if (!q.rule) issues.push('规则缺失或过期');
+  if (!q.mark) issues.push('标记价缺失或过期');
+  if (opening && q.capacityError) issues.push(q.capacityError);
+  return issues.map(s => q.venue + ' ' + s);
 }
 function quoteErrors(q: Quote, now: number, opening: boolean): string[] {
   const issues: string[] = [];
@@ -139,11 +154,11 @@ const positionIM = (value: Decimal, leverage: Decimal) => value.div(leverage).pl
 const positionMM = (value: Decimal, tier: Tier) =>
   value.times(tier.maintenance).minus(tier.deduction).plus(value.times(reserve));
 
-export function leverageCheck(market: Market, account: Account, venue: Venue, target: string, now: number): {
+export function leverageCheck(market: Market | Quote, account: Account, venue: Venue, target: string, now: number): {
   error: string | null; maxLeverage: string | null; additionalIM: string | null;
 } {
   const deny = (error: string, maxLeverage: string | null = null) => ({ error, maxLeverage, additionalIM: null });
-  const quote = venue === 'GATE' ? market.gate : market.short;
+  const quote = 'short' in market ? (venue === 'GATE' ? market.gate : market.short) : market;
   if (quote.venue !== venue) return deny('请先切换到目标合约对应的空腿行情');
   if (account.at > now || stale(account.at, now, 6000)) return deny('账户现场已过期，请重新核对');
   if (!quote.rule || stale(quote.ruleAt, now, 30_000)) return deny('合约规则或风险档位缺失或过期');
@@ -244,43 +259,53 @@ function checkMargin(result: Pricing, market: Market, plan: Plan, account: Accou
   if (budget.lt(required)) result.errors.push('可用保证金不足（含剩余计划和最坏成交浮亏）');
 }
 
-export function pricePlan(market: Market, plan: Plan, now: number, account: Account | null, done = '0'): Pricing {
+const baseSegments = new WeakMap<PricingBase, { venueMismatch: boolean; post: string[] }>();
+
+export function computePricing(market: Market, plan: Plan, account: Account | null, done = '0'): PricingBase {
   const { gate, short } = market;
   const opening = plan.action === 'open';
-  const errors = [...quoteErrors(gate, now, opening), ...quoteErrors(short, now, opening)];
+  const post: string[] = [];
   const result: Pricing = {
-    errors, waitForSpread: false, expiresAt: Math.min(expires(gate, opening), expires(short, opening), account ? account.at + 6000 : Infinity),
+    errors: post, waitForSpread: false, expiresAt: Math.min(expires(gate, opening), expires(short, opening), account ? account.at + 6000 : Infinity),
     next: '0', batches: null, step: null, gateLimit: null, shortLimit: null, worstBps: null, open: null, close: null,
     gate: null, short: null, orderIM: null, positionIM: null, positionMM: null, requiredMargin: opening ? null : '0',
     roundTripFee: null, roundTripPnl: null, dividendPnl: new D(plan.dividend).times(plan.qty).toFixed(),
   };
-  if (gate.venue !== 'GATE' || short.venue !== plan.short) errors.push('行情与委托组合不一致');
-  if (Math.abs(gate.at - short.at) > 2000) errors.push('两腿盘口时间差超过 2 秒');
+  const venueMismatch = gate.venue !== 'GATE' || short.venue !== plan.short;
+  const finish = (belowSpread: boolean): PricingBase => {
+    const pre: string[] = [];
+    if (venueMismatch) pre.push('行情与委托组合不一致');
+    if (Math.abs(gate.at - short.at) > 2000) pre.push('两腿盘口时间差超过 2 秒');
+    const staticErrors = [...quoteStaticErrors(gate, opening), ...quoteStaticErrors(short, opening), ...pre, ...post];
+    result.errors = [...staticErrors];
+    const base: PricingBase = { pricing: result, belowSpread, opening, staticErrors };
+    baseSegments.set(base, { venueMismatch, post });
+    return base;
+  };
   const remaining = new D(plan.qty).minus(done);
   if (account) {
-    if (stale(account.at, now, 6000)) errors.push('账户现场已过期');
-    if (account.openOrders.length) errors.push('仍有未完成委托');
+    if (account.openOrders.length) post.push('仍有未完成委托');
     const long = new D(account.positions.GATE), hedge = new D(account.positions[plan.short]).neg();
     if (opening) {
-      if (account.openBlocked) errors.push(account.openBlocked);
-      if (!long.eq(done) || !hedge.eq(done)) errors.push('实际持仓与本次建仓进度不一致');
+      if (account.openBlocked) post.push(account.openBlocked);
+      if (!long.eq(done) || !hedge.eq(done)) post.push('实际持仓与本次建仓进度不一致');
       if (!new D(plan.gateLeverage).eq(account.leverage.GATE) || !new D(plan.shortLeverage).eq(account.leverage[plan.short])) {
-        errors.push('实际杠杆已变化');
+        post.push('实际杠杆已变化');
       }
-    } else if (long.lt(remaining) || hedge.lt(remaining)) errors.push('超出可平仓位');
+    } else if (long.lt(remaining) || hedge.lt(remaining)) post.push('超出可平仓位');
   }
-  if (!gate.rule || !short.rule || !gate.ask || !gate.bid || !short.ask || !short.bid) return result;
+  if (!gate.rule || !short.rule || !gate.ask || !gate.bid || !short.ask || !short.bid) return finish(false);
   const [buy, sell] = opening ? [gate, short] : [short, gate];
   const slip = new D(plan.slippageBps).div(10000);
   const maxBuy = down(new D(buy.ask!).times(slip.plus(1)), buy.rule!.tick);
   const minSell = up(new D(sell.bid!).times(new D(1).minus(slip)), sell.rule!.tick);
   const qty = batchSize(result, plan, remaining, gate.rule, short.rule, new D(gate.ask), minSell);
-  if (!qty) return result;
+  if (!qty) return finish(false);
   if (!opening && account) {
     const min = D.max(gate.rule.min, short.rule.min);
     const left = [new D(account.positions.GATE), new D(account.positions[plan.short]).neg()].map(held => held.minus(remaining));
     if (left.some(n => n.gt(0) && (n.lt(min) || !n.mod(result.step!).isZero()))) {
-      errors.push('部分平仓后余量不足最小委托量或不符合共同步长，请调整股数或全部平仓');
+      post.push('部分平仓后余量不足最小委托量或不符合共同步长，请调整股数或全部平仓');
     }
   }
   const gateBuy = fill(gate.asks, qty), gateSell = fill(gate.bids, qty);
@@ -293,19 +318,44 @@ export function pricePlan(market: Market, plan: Plan, now: number, account: Acco
   }
   const [buyer, seller] = opening ? [gateBuy, shortSell] : [shortBuy, gateSell];
   let below = false;
-  if (!buyer || !seller) errors.push('所选方向盘口深度不足以覆盖整批');
+  if (!buyer || !seller) post.push('所选方向盘口深度不足以覆盖整批');
   else below = limits(result, plan, buyer, seller, buy.rule!.tick, sell.rule!.tick, maxBuy, minSell);
   checkMargin(result, market, plan, account, remaining);
-  if (below) {
-    result.waitForSpread = errors.length === 0;
+  return finish(below);
+}
+
+export function evaluatePricing(base: PricingBase, market: Market, account: Account | null, now: number): Pricing {
+  const { gate, short } = market;
+  const errors = [...quoteErrors(gate, now, base.opening), ...quoteErrors(short, now, base.opening)];
+  const seg = baseSegments.get(base);
+  if (seg) {
+    if (seg.venueMismatch) errors.push('行情与委托组合不一致');
+    if (Math.abs(gate.at - short.at) > 2000) errors.push('两腿盘口时间差超过 2 秒');
+    if (account && stale(account.at, now, 6000)) errors.push('账户现场已过期');
+    errors.push(...seg.post);
+  } else {
+    let index = quoteStaticErrors(gate, base.opening).length + quoteStaticErrors(short, base.opening).length;
+    if (base.staticErrors[index] === '行情与委托组合不一致') errors.push(base.staticErrors[index++]!);
+    if (base.staticErrors[index] === '两腿盘口时间差超过 2 秒') index++;
+    if (Math.abs(gate.at - short.at) > 2000) errors.push('两腿盘口时间差超过 2 秒');
+    if (account && stale(account.at, now, 6000)) errors.push('账户现场已过期');
+    errors.push(...base.staticErrors.slice(index));
+  }
+  let waitForSpread = false;
+  if (base.belowSpread) {
+    waitForSpread = errors.length === 0;
     errors.push('最坏成交价差低于最低价差');
   }
-  return result;
+  return { ...base.pricing, errors, waitForSpread };
+}
+
+export function pricePlan(market: Market, plan: Plan, now: number, account: Account | null, done = '0'): Pricing {
+  return evaluatePricing(computePricing(market, plan, account, done), market, account, now);
 }
 
 // 首腿已全成时，不重新分配两腿价差余量，也不因 Gate 盘口变化重新定价。
-export function checkHedge(market: Market, plan: Plan, now: number, qty: string, shortLimit: string, account?: Account): string[] {
-  const q = market.short;
+export function checkHedge(market: Market | Quote, plan: Plan, now: number, qty: string, shortLimit: string, account?: Account): string[] {
+  const q = 'short' in market ? market.short : market;
   const opening = plan.action === 'open';
   const errors = quoteErrors(q, now, opening);
   if (q.venue !== plan.short) errors.push('对冲场所不匹配');

@@ -7,7 +7,7 @@ import type { CexWickTab } from './cex-wick-form.ts';
 import type { ApyxTab } from './apyx-exec-form.ts';
 import type { ExDivTab } from './exdiv-arb-form.ts';
 import { nativePair } from './native-pair-route.ts';
-export type Route = { page: 'overview' } | { page: 'native-spread'; pair: NativePair | null } | { page: 'native-accounts'; venue: Venue | null } | { page: 'status' } | { page: 'logs' } | { page: 'crowdsec' } | { page: 'audit' } | { page: 'xyz-lab' } | { page: 'feishu-alerts' } | { page: 'settings' } | { page: 'daily-report' } | { page: 'oil' } | { page: 'hynix' } | { page: 'goldoil' } | { page: 'options'; tab: 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv' | 'ai' } | { page: 'monitor' } | { page: 'asset' } | { page: 'positions' } | { page: 'news' } | { page: 'var-screener' } | { page: 'token-regime'; tokenId: string | null } | { page: 'varlighter'; tab: VarLighterTab } | { page: 'mev'; tab: MevTab } | { page: 'chain-arb' } | { page: 'apyx'; tab: ApyxTab } | { page: 'cap-yt' } | { page: 'fundingbook'; tab: FundingBookTab } | { page: 'funding-arb'; assetKey: string | null } | { page: 'crossex' } | { page: 'cex-wick'; tab: CexWickTab } | { page: 'exdiv-arb'; tab: ExDivTab };
+export type Route = { page: 'overview' } | { page: 'native-spread'; pair: NativePair | null } | { page: 'native-accounts'; venue: Venue | null } | { page: 'status' } | { page: 'logs' } | { page: 'crowdsec' } | { page: 'audit' } | { page: 'xyz-lab' } | { page: 'replay' } | { page: 'feishu-alerts' } | { page: 'settings' } | { page: 'daily-report' } | { page: 'oil' } | { page: 'hynix' } | { page: 'goldoil' } | { page: 'options'; tab: 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv' | 'ai' } | { page: 'monitor' } | { page: 'asset' } | { page: 'positions' } | { page: 'news' } | { page: 'var-screener' } | { page: 'token-regime'; tokenId: string | null } | { page: 'varlighter'; tab: VarLighterTab } | { page: 'mev'; tab: MevTab } | { page: 'chain-arb' } | { page: 'apyx'; tab: ApyxTab } | { page: 'cap-yt' } | { page: 'fundingbook'; tab: FundingBookTab } | { page: 'funding-arb'; assetKey: string | null } | { page: 'crossex' } | { page: 'cex-wick'; tab: CexWickTab } | { page: 'exdiv-arb'; tab: ExDivTab };
 const CEX_WICK_ROUTE_TABS: readonly CexWickTab[] = ['universe', 'settings', 'history'];
 const EXDIV_ROUTE_TABS: readonly ExDivTab[] = ['desk', 'positions', 'settings'];
 const APYX_ROUTE_TABS: readonly ApyxTab[] = ['trade', 'wallet', 'history', 'flash-loop'];
@@ -21,6 +21,7 @@ export function parseRoute(hash: string): Route {
   if (hash === '#/overview' || hash === '#/overview/') return { page: 'overview' };
   if (hash === '#/status') return { page: 'status' };
   if (hash === '#/xyz-lab') return { page: 'xyz-lab' };
+  if (hash === '#/replay' || hash === '#/replay/') return { page: 'replay' };
   if (hash === '#/crowdsec') return { page: 'crowdsec' };
   if (hash === '#/audit') return { page: 'audit' };
   if (hash === '#/logs') return { page: 'logs' };

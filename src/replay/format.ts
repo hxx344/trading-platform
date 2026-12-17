@@ -1,0 +1,469 @@
+// Unified versioned recording format `tp-rec-v1` (NDJSON / .jsonl and .jsonl.gz)
+// with lossless adapters for legacy DEX sample/tick JSONL files and L214 watermark recovery.
+import { createHash } from 'node:crypto';
+import { gunzipSync, gzipSync } from 'node:zlib';
+import { cmp, decimal, DecimalError } from '../decimal.ts';
+import {
+  REPLAY_FORMAT_VERSION,
+  type ReplayDepthLevel,
+  type ReplayEvent,
+  type ReplayInstrumentSpec,
+  type ReplayLegWatermark,
+  type ReplayMeta,
+  type ReplayParsedDataset,
+  type ReplaySourceFormat,
+} from './types.ts';
+
+/** Hard ceiling for decompressed payload to guard against gzip bombs. */
+export const MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024;
+/** Hard ceiling on parsed events from a single file read. */
+export const MAX_PARSED_EVENTS = 200_000;
+
+const IDENT_RE = /^[A-Za-z0-9._:-]{1,48}$/;
+const DEFAULT_INSTRUMENT_STEP = {
+  priceStep: '0.01',
+  qtyStep: '0.001',
+  minQty: '0.001',
+  minNotional: '5',
+  contractMultiplier: '1',
+  quoteCurrency: 'USDT',
+} as const;
+
+export function legMapKey(venue: string, symbol: string): string {
+  return `${venue}:${symbol}`;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isFiniteSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function parseDecimalStr(value: unknown, sign: 'any' | 'positive' | 'nonnegative'): string | null {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return null;
+    try { return decimal(String(value), sign); } catch { return null; }
+  }
+  if (typeof value !== 'string' || !value.trim()) return null;
+  try { return decimal(value.trim(), sign); } catch (err) {
+    if (err instanceof DecimalError) return null;
+    return null;
+  }
+}
+
+function parseIdent(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return IDENT_RE.test(trimmed) ? trimmed : null;
+}
+
+function parseInstrument(raw: unknown): ReplayInstrumentSpec | null {
+  if (!isRecord(raw)) return null;
+  const venue = parseIdent(raw.venue);
+  const symbol = parseIdent(raw.symbol);
+  const priceStep = parseDecimalStr(raw.priceStep, 'positive');
+  const qtyStep = parseDecimalStr(raw.qtyStep, 'positive');
+  const minQty = parseDecimalStr(raw.minQty, 'positive');
+  const minNotional = parseDecimalStr(raw.minNotional, 'nonnegative');
+  if (!venue || !symbol || !priceStep || !qtyStep || !minQty || !minNotional) return null;
+  const mult = raw.contractMultiplier === undefined ? '1' : parseDecimalStr(raw.contractMultiplier, 'positive');
+  if (!mult) return null;
+  const quoteCurrency = typeof raw.quoteCurrency === 'string' && raw.quoteCurrency.trim().length <= 16
+    ? raw.quoteCurrency.trim()
+    : 'USDT';
+  return { venue, symbol, priceStep, qtyStep, minQty, minNotional, contractMultiplier: mult, quoteCurrency };
+}
+
+function parseMeta(raw: unknown): ReplayMeta | null {
+  if (!isRecord(raw) || raw.type !== 'meta' || raw.format !== REPLAY_FORMAT_VERSION) return null;
+  const datasetId = parseIdent(raw.datasetId);
+  const title = typeof raw.title === 'string' && raw.title.trim().length > 0 && raw.title.trim().length <= 120
+    ? raw.title.trim()
+    : null;
+  if (!datasetId || !title || !isFiniteSafeInt(raw.createdAt)) return null;
+  if (!Array.isArray(raw.instruments) || raw.instruments.length > 64) return null;
+  const instruments: ReplayInstrumentSpec[] = [];
+  for (const item of raw.instruments) {
+    const parsed = parseInstrument(item);
+    if (!parsed) return null;
+    instruments.push(parsed);
+  }
+  const description = typeof raw.description === 'string' ? raw.description.slice(0, 300) : undefined;
+  const tags = Array.isArray(raw.tags)
+    ? raw.tags.filter((t): t is string => typeof t === 'string' && t.length > 0 && t.length <= 32).slice(0, 16)
+    : undefined;
+  return {
+    type: 'meta',
+    format: REPLAY_FORMAT_VERSION,
+    datasetId,
+    title,
+    ...(description ? { description } : {}),
+    createdAt: raw.createdAt,
+    instruments,
+    ...(tags && tags.length ? { tags } : {}),
+  };
+}
+
+function parseDepthLevels(raw: unknown): ReplayDepthLevel[] | null {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 50) return null;
+  const levels: ReplayDepthLevel[] = [];
+  for (const item of raw) {
+    if (Array.isArray(item) && item.length >= 2) {
+      const price = parseDecimalStr(item[0], 'positive');
+      const qty = parseDecimalStr(item[1], 'positive');
+      if (!price || !qty) return null;
+      levels.push({ price, qty });
+    } else if (isRecord(item)) {
+      const price = parseDecimalStr(item.price, 'positive');
+      const qty = parseDecimalStr(item.qty, 'positive');
+      if (!price || !qty) return null;
+      levels.push({ price, qty });
+    } else {
+      return null;
+    }
+  }
+  return levels;
+}
+
+export function parseReplayEvent(raw: unknown): ReplayEvent | null {
+  if (!isRecord(raw)) return null;
+  const type = raw.type;
+  if (type !== 'quote' && type !== 'depth' && type !== 'funding' && type !== 'mark' && type !== 'gap') return null;
+  const venue = parseIdent(raw.venue);
+  const symbol = parseIdent(raw.symbol);
+  if (!venue || !symbol || !isFiniteSafeInt(raw.sourceTs) || !isFiniteSafeInt(raw.recvTs) || !isFiniteSafeInt(raw.seq)) {
+    return null;
+  }
+  const base = { venue, symbol, sourceTs: raw.sourceTs, recvTs: raw.recvTs, seq: raw.seq };
+  if (type === 'quote') {
+    const bid = parseDecimalStr(raw.bid, 'positive');
+    const ask = parseDecimalStr(raw.ask, 'positive');
+    if (!bid || !ask) return null;
+    const bidQty = raw.bidQty === undefined ? undefined : parseDecimalStr(raw.bidQty, 'positive');
+    const askQty = raw.askQty === undefined ? undefined : parseDecimalStr(raw.askQty, 'positive');
+    if ((raw.bidQty !== undefined && !bidQty) || (raw.askQty !== undefined && !askQty)) return null;
+    return { type: 'quote', ...base, bid, ask, ...(bidQty ? { bidQty } : {}), ...(askQty ? { askQty } : {}) };
+  }
+  if (type === 'depth') {
+    const bids = parseDepthLevels(raw.bids);
+    const asks = parseDepthLevels(raw.asks);
+    if (!bids || !asks) return null;
+    return { type: 'depth', ...base, bids, asks };
+  }
+  if (type === 'funding') {
+    const rate = parseDecimalStr(raw.rate, 'any');
+    const intervalHours = typeof raw.intervalHours === 'number' && Number.isFinite(raw.intervalHours) && raw.intervalHours > 0 && raw.intervalHours <= 24
+      ? raw.intervalHours
+      : null;
+    if (!rate || intervalHours === null) return null;
+    const nextFundingTs = raw.nextFundingTs === undefined ? undefined : (isFiniteSafeInt(raw.nextFundingTs) ? raw.nextFundingTs : null);
+    if (nextFundingTs === null) return null;
+    return { type: 'funding', ...base, rate, intervalHours, ...(nextFundingTs !== undefined ? { nextFundingTs } : {}) };
+  }
+  if (type === 'mark') {
+    const markPrice = parseDecimalStr(raw.markPrice, 'positive');
+    if (!markPrice) return null;
+    const indexPrice = raw.indexPrice === undefined ? undefined : parseDecimalStr(raw.indexPrice, 'positive');
+    if (raw.indexPrice !== undefined && !indexPrice) return null;
+    return { type: 'mark', ...base, markPrice, ...(indexPrice ? { indexPrice } : {}) };
+  }
+  const reason = typeof raw.reason === 'string' && raw.reason.trim() ? raw.reason.trim().slice(0, 120) : 'restart';
+  return { type: 'gap', ...base, reason };
+}
+
+/** Lossless adapter for legacy DEX sample rows (`tools/varlighter/pull.ts` format 2: `{ t, symbol, a, b }`). */
+function adaptDexSampleRow(raw: unknown, nextSeq: (key: string) => number): ReplayEvent[] | null {
+  if (!isRecord(raw) || !isFiniteSafeInt(raw.t) || typeof raw.symbol !== 'string') return null;
+  const parts = raw.symbol.split('|');
+  if (parts.length !== 2) return null;
+  const parseLegToken = (token: string): { venue: string; symbol: string } | null => {
+    const cleaned = token.split('@', 1)[0] ?? '';
+    const idx = cleaned.indexOf(':');
+    if (idx <= 0 || idx === cleaned.length - 1) return null;
+    const venue = parseIdent(cleaned.slice(0, idx));
+    const sym = parseIdent(cleaned.slice(idx + 1));
+    return venue && sym ? { venue, symbol: sym } : null;
+  };
+  const legA = parseLegToken(parts[0]!);
+  const legB = parseLegToken(parts[1]!);
+  if (!legA || !legB || !isRecord(raw.a) || !isRecord(raw.b)) return null;
+
+  const out: ReplayEvent[] = [];
+  const emitLeg = (leg: { venue: string; symbol: string }, sideObj: Record<string, unknown>, t: number) => {
+    const bid = parseDecimalStr(sideObj.bid ?? sideObj.bid1k, 'positive');
+    const ask = parseDecimalStr(sideObj.ask ?? sideObj.ask1k, 'positive');
+    const mark = parseDecimalStr(sideObj.mark, 'positive');
+    const recvTs = isFiniteSafeInt(sideObj.at) ? sideObj.at : t;
+    const key = legMapKey(leg.venue, leg.symbol);
+    if (bid && ask) {
+      out.push({ type: 'quote', venue: leg.venue, symbol: leg.symbol, sourceTs: t, recvTs, seq: nextSeq(key), bid, ask });
+    }
+    if (mark) {
+      out.push({ type: 'mark', venue: leg.venue, symbol: leg.symbol, sourceTs: t, recvTs, seq: nextSeq(key), markPrice: mark });
+    }
+  };
+  emitLeg(legA, raw.a, raw.t);
+  emitLeg(legB, raw.b, raw.t);
+  return out.length > 0 ? out : null;
+}
+
+/** Lossless adapter for legacy DEX tick array rows `[t, bid, ask, bidQty?, askQty?, src?]`. */
+function adaptDexTickRow(
+  raw: unknown,
+  fallbackLeg: { venue: string; symbol: string },
+  nextSeq: (key: string) => number,
+): ReplayEvent | null {
+  if (!Array.isArray(raw) || raw.length < 3 || raw.length > 6) return null;
+  const recvTs = isFiniteSafeInt(raw[0]) ? raw[0] : null;
+  const bid = parseDecimalStr(raw[1], 'positive');
+  const ask = parseDecimalStr(raw[2], 'positive');
+  if (recvTs === null || !bid || !ask) return null;
+  const bidQty = raw.length >= 4 && raw[3] !== null && raw[3] !== undefined ? parseDecimalStr(raw[3], 'positive') : undefined;
+  const askQty = raw.length >= 5 && raw[4] !== null && raw[4] !== undefined ? parseDecimalStr(raw[4], 'positive') : undefined;
+  const sourceTs = raw.length >= 6 && isFiniteSafeInt(raw[5]) ? raw[5] : recvTs;
+  if ((raw.length >= 4 && raw[3] != null && !bidQty) || (raw.length >= 5 && raw[4] != null && !askQty)) return null;
+  const key = legMapKey(fallbackLeg.venue, fallbackLeg.symbol);
+  return {
+    type: 'quote',
+    venue: fallbackLeg.venue,
+    symbol: fallbackLeg.symbol,
+    sourceTs,
+    recvTs,
+    seq: nextSeq(key),
+    bid,
+    ask,
+    ...(bidQty ? { bidQty } : {}),
+    ...(askQty ? { askQty } : {}),
+  };
+}
+
+export function serializeRecording(meta: ReplayMeta, events: readonly ReplayEvent[], gzip = false): Buffer {
+  const lines = [JSON.stringify(meta), ...events.map(ev => JSON.stringify(ev))];
+  const payload = Buffer.from(`${lines.join('\n')}\n`, 'utf8');
+  return gzip ? gzipSync(payload, { level: 6 }) : payload;
+}
+
+export function isGzipBuffer(buf: Uint8Array): boolean {
+  return buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
+}
+
+export function decodeRecordingBuffer(raw: Buffer, maxBytes = MAX_DECOMPRESSED_BYTES): string {
+  if (isGzipBuffer(raw)) {
+    const plain = gunzipSync(raw, { maxOutputLength: maxBytes });
+    return plain.toString('utf8');
+  }
+  if (raw.byteLength > maxBytes) {
+    throw new Error(`录制文件超过大小上限（${Math.round(maxBytes / (1024 * 1024))} MiB）`);
+  }
+  return raw.toString('utf8');
+}
+
+export interface ParseRecordingOptions {
+  datasetId?: string;
+  title?: string;
+  fallbackLeg?: { venue: string; symbol: string };
+  maxEvents?: number;
+}
+
+/**
+ * Parses a `tp-rec-v1` NDJSON string (or adapts legacy DEX sample/tick NDJSON) while enforcing L214
+ * per-leg monotonic sourceTs/seq checks and skipping corrupt lines cleanly.
+ */
+export function parseRecordingText(text: string, options: ParseRecordingOptions = {}): ReplayParsedDataset {
+  const maxEvents = options.maxEvents ?? MAX_PARSED_EVENTS;
+  const lines = text.split(/\r?\n/);
+  let meta: ReplayMeta | null = null;
+  let sourceFormat: ReplaySourceFormat = 'tp-rec-v1';
+  const events: ReplayEvent[] = [];
+  let malformedLines = 0;
+  let duplicateDropped = 0;
+  let outOfOrderDropped = 0;
+
+  const watermarks = new Map<string, ReplayLegWatermark>();
+  const syntheticSeq = new Map<string, number>();
+  const nextSeq = (key: string): number => {
+    const v = (syntheticSeq.get(key) ?? 0) + 1;
+    syntheticSeq.set(key, v);
+    return v;
+  };
+  const inferredInstruments = new Map<string, ReplayInstrumentSpec>();
+  const fallbackLeg = options.fallbackLeg ?? { venue: 'dex', symbol: 'UNKNOWN' };
+
+  const acceptEvent = (ev: ReplayEvent, checkL214: boolean) => {
+    if (events.length >= maxEvents) return;
+    const key = legMapKey(ev.venue, ev.symbol);
+    if (!inferredInstruments.has(key)) {
+      inferredInstruments.set(key, { venue: ev.venue, symbol: ev.symbol, ...DEFAULT_INSTRUMENT_STEP });
+    }
+    if (checkL214) {
+      const prev = watermarks.get(key);
+      if (prev) {
+        if (ev.type === 'gap') {
+          // A gap marker explicitly records a discontinuity; keep sequence monotonic.
+          if (ev.seq <= prev.lastSeq) {
+            duplicateDropped++;
+            return;
+          }
+          watermarks.set(key, {
+            lastSourceTs: Math.max(prev.lastSourceTs, ev.sourceTs),
+            lastRecvTs: Math.max(prev.lastRecvTs, ev.recvTs),
+            lastSeq: ev.seq,
+          });
+          events.push(ev);
+          return;
+        }
+        if (ev.seq <= prev.lastSeq) {
+          duplicateDropped++;
+          return;
+        }
+        if (ev.sourceTs < prev.lastSourceTs) {
+          outOfOrderDropped++;
+          return;
+        }
+      }
+      watermarks.set(key, { lastSourceTs: ev.sourceTs, lastRecvTs: ev.recvTs, lastSeq: ev.seq });
+    }
+    events.push(ev);
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      malformedLines++;
+      continue;
+    }
+
+    if (!meta) {
+      const candidateMeta = parseMeta(parsed);
+      if (candidateMeta) {
+        meta = candidateMeta;
+        for (const inst of candidateMeta.instruments) {
+          inferredInstruments.set(legMapKey(inst.venue, inst.symbol), inst);
+        }
+        continue;
+      }
+    }
+
+    const nativeEvent = parseReplayEvent(parsed);
+    if (nativeEvent) {
+      acceptEvent(nativeEvent, true);
+      continue;
+    }
+
+    const dexSample = adaptDexSampleRow(parsed, nextSeq);
+    if (dexSample) {
+      if (!meta) sourceFormat = 'dex-sample';
+      for (const ev of dexSample) acceptEvent(ev, true);
+      continue;
+    }
+
+    const dexTick = adaptDexTickRow(parsed, fallbackLeg, nextSeq);
+    if (dexTick) {
+      if (!meta) sourceFormat = 'dex-tick';
+      acceptEvent(dexTick, true);
+      continue;
+    }
+
+    malformedLines++;
+  }
+
+  // Deterministic global ordering by (recvTs, sourceTs, seq, venue, symbol, type).
+  events.sort((a, b) =>
+    a.recvTs - b.recvTs
+    || a.sourceTs - b.sourceTs
+    || a.seq - b.seq
+    || (a.venue < b.venue ? -1 : a.venue > b.venue ? 1 : 0)
+    || (a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : 0)
+    || (a.type < b.type ? -1 : a.type > b.type ? 1 : 0));
+
+  const finalMeta: ReplayMeta = meta ?? {
+    type: 'meta',
+    format: REPLAY_FORMAT_VERSION,
+    datasetId: options.datasetId ?? 'recording',
+    title: options.title ?? options.datasetId ?? '本地录制行情',
+    createdAt: events[0]?.recvTs ?? 0,
+    instruments: [...inferredInstruments.values()],
+  };
+
+  if (finalMeta.instruments.length === 0 && inferredInstruments.size > 0) {
+    finalMeta.instruments = [...inferredInstruments.values()];
+  }
+
+  return {
+    meta: finalMeta,
+    events,
+    malformedLines,
+    duplicateDropped,
+    outOfOrderDropped,
+    sourceFormat,
+  };
+}
+
+export function parseRecordingBuffer(raw: Buffer, options: ParseRecordingOptions = {}): ReplayParsedDataset {
+  const text = decodeRecordingBuffer(raw);
+  return parseRecordingText(text, options);
+}
+
+/** Extracts per-leg L214 watermarks from an existing recording text so restart continuation never regresses. */
+export function extractWatermarks(text: string): Map<string, ReplayLegWatermark> {
+  const map = new Map<string, ReplayLegWatermark>();
+  for (const rawLine of text.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    let parsed: unknown;
+    try { parsed = JSON.parse(trimmed); } catch { continue; }
+    const ev = parseReplayEvent(parsed);
+    if (!ev) continue;
+    const key = legMapKey(ev.venue, ev.symbol);
+    const prev = map.get(key);
+    if (!prev) {
+      map.set(key, { lastSourceTs: ev.sourceTs, lastRecvTs: ev.recvTs, lastSeq: ev.seq });
+    } else {
+      map.set(key, {
+        lastSourceTs: Math.max(prev.lastSourceTs, ev.sourceTs),
+        lastRecvTs: Math.max(prev.lastRecvTs, ev.recvTs),
+        lastSeq: Math.max(prev.lastSeq, ev.seq),
+      });
+    }
+  }
+  return map;
+}
+
+/** Deterministic SHA-256 fingerprint over normalized events + strategy + parameters for reproducibility checks. */
+export function computeReplayInputHash(input: {
+  datasetId: string;
+  strategy: string;
+  execution: unknown;
+  strategyParams: unknown;
+  events: readonly ReplayEvent[];
+}): string {
+  const hash = createHash('sha256');
+  hash.update(JSON.stringify({
+    v: REPLAY_FORMAT_VERSION,
+    datasetId: input.datasetId,
+    strategy: input.strategy,
+    execution: input.execution,
+    strategyParams: input.strategyParams,
+    count: input.events.length,
+  }));
+  for (const ev of input.events) {
+    hash.update('\n');
+    hash.update(JSON.stringify(ev));
+  }
+  return hash.digest('hex');
+}
+
+/** Checks whether a book top is strictly non-crossed (`bid < ask`). */
+export function isValidBookTop(bid: string, ask: string): boolean {
+  try {
+    return cmp(bid, '0') > 0 && cmp(ask, '0') > 0 && cmp(bid, ask) < 0;
+  } catch {
+    return false;
+  }
+}

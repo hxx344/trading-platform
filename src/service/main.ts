@@ -140,6 +140,7 @@ import { DAILY_REPORT_DATABASE, openDailyReportStore } from '../daily-report/sto
 import { dailyReportModule } from '../daily-report/module.ts';
 import { buildDailyReportCollectors } from './daily-report-wiring.ts';
 import { openCockpit } from './cockpit-wiring.ts';
+import { openReplaySim } from '../replay/wiring.ts';
 import type { FlashView, NewsOptions } from '../news/feed.ts';
 import type { VarScreenerOptions } from '../var-screener/feed.ts';
 
@@ -1235,6 +1236,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
     alerts: { unacked: limit => alertPolicy.listUnacked({ limit }), policyView: () => alertPolicy.view() },
     readL205: () => l205.httpViews.snapshot(),
   });
+  const replaySim = openReplaySim({ dir, log: moduleLog });
   const dailyReport = createDailyReportService({
     store: dailyReportStore,
     dir,
@@ -1432,11 +1434,12 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
         http: 'dailyReport', run: 'required', beginStop: 'required',
       }, dailyReportModule(dailyReport, moduleLog)),
       cockpit: declareExecutorModule('executor', { http: 'cockpit' }, cockpit.module),
+      replay: declareExecutorModule('executor', { http: 'replay' }, replaySim.module),
     } satisfies ServiceModuleManifest;
     boundModules = assembleExecutorModules(moduleManifest, SERVICE_MODULE_KEYS);
   }
   catch (error) {
-    for (const close of [() => cockpit.close(), () => security.close(), () => crossEx?.close(), () => dailyReport.close(), () => obs.close(), () => dependencyHistory?.close(), () => optionsIv?.close(), () => mev.shutdown(), () => fundingbook.close(), () => apyx?.drain(), () => capYt?.close(), () => tokenRegime?.close(), () => fundingArb?.close(), () => cexWick?.drain(), () => exdivArb?.drain(), closeBeforeRuntime]) {
+    for (const close of [() => replaySim.close(), () => cockpit.close(), () => security.close(), () => crossEx?.close(), () => dailyReport.close(), () => obs.close(), () => dependencyHistory?.close(), () => optionsIv?.close(), () => mev.shutdown(), () => fundingbook.close(), () => apyx?.drain(), () => capYt?.close(), () => tokenRegime?.close(), () => fundingArb?.close(), () => cexWick?.drain(), () => exdivArb?.drain(), closeBeforeRuntime]) {
       try { await close(); }
       catch (cause) { moduleLog(`执行模块装配失败后清理出错：${cause instanceof Error ? cause.message : String(cause)}`); }
     }
@@ -1593,6 +1596,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
         { label: 'fundingArb.close', run: () => fundingArb?.close() },
         { label: 'dailyReport.close', run: () => dailyReport.close() },
         { label: 'cockpit.close', run: () => cockpit.close() },
+        { label: 'replaySim.close', run: () => replaySim.close() },
         {
           label: 'notifier.flush',
           run: () => Promise.race([

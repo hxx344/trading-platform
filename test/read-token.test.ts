@@ -115,6 +115,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
       ...['apyx', 'asset', 'cap-yt', 'cex-wick', 'dex', 'exdiv-arb', 'funding-arb', 'fundingbook', 'mev', 'monitor', 'token-regime'].map(module => `../src/${module}/http.ts`),
       '../src/service/funding-ranking.ts', '../src/service/news.ts', '../src/service/var-screener.ts', '../src/service/observer-http.ts',
       '../src/daily-report/http.ts',
+      '../src/replay/http.ts',
       '../src/security/http.ts',
     ];
     const source = sources.map(path => readFileSync(new URL(path, import.meta.url), 'utf8')).join('\n');
@@ -135,7 +136,8 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
       '/api/funding-arb/state', '/api/funding-arb/detail', '/api/funding-arb/backfill', '/api/funding-arb/alerts',
       '/api/token-regime/state', '/api/token-regime/detail', '/api/token-regime/search', '/api/token-regime/alerts',
       '/api/crowdsec',
-      '/api/daily-report', '/api/daily-report/reports/0123456789abcdef'];
+      '/api/daily-report', '/api/daily-report/reports/0123456789abcdef',
+      '/api/replay/datasets', '/api/replay/run', '/api/replay/runs', '/api/replay/runs/0123456789abcdef', '/api/replay/runs/0123456789abcdef/export'];
     assert.ok(literals.length > 30, `路由里的路径字面量：${literals.length}`);
     for (const path of [...literals, ...dynamic]) {
       if (path === '/api/read-token/self') continue;   // the token's own route, below

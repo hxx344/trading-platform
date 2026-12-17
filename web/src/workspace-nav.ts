@@ -14,7 +14,7 @@ export const workspaceLabels: Record<WorkspaceId, string> = {
   options: '期权', onchain: '链上', research: '研究室', system: '系统',
 };
 
-export type NavEntry = 'overview' | 'native-spread' | 'crossex' | 'native-accounts' | 'asset' | 'positions' | 'daily-report' | 'monitor' | 'news' | 'var-screener' | 'token-regime' | 'oil' | 'hynix' | 'goldoil' | 'varlighter' | 'cex-wick' | 'exdiv-arb' | 'fundingbook' | 'funding-arb' | 'mev' | 'chain-arb' | 'apyx' | 'cap-yt' | 'options' | 'xyz-lab' | 'status' | 'logs' | 'crowdsec' | 'audit' | 'feishu-alerts' | 'settings';
+export type NavEntry = 'overview' | 'native-spread' | 'crossex' | 'native-accounts' | 'asset' | 'positions' | 'daily-report' | 'monitor' | 'news' | 'var-screener' | 'token-regime' | 'oil' | 'hynix' | 'goldoil' | 'varlighter' | 'cex-wick' | 'exdiv-arb' | 'fundingbook' | 'funding-arb' | 'mev' | 'chain-arb' | 'apyx' | 'cap-yt' | 'options' | 'xyz-lab' | 'replay' | 'status' | 'logs' | 'crowdsec' | 'audit' | 'feishu-alerts' | 'settings';
 
 /** Every entry of the side navigation, in its order inside the workspace. A new page is registered here. */
 export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string; href: string }> = {
@@ -59,6 +59,8 @@ export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string
   // Cap Pendle YT-stcUSD 监控（docs/cap-yt.md）：复用资产 EVM 钱包与交易所 CAP 空单，命令行入口默认启用。
   'cap-yt': { workspace: 'onchain', text: 'Cap YT', href: '#/cap-yt' },
   'xyz-lab': { workspace: 'research', text: 'XYZ–IO 迭代', href: '#/xyz-lab' },
+  // 离线行情回放与多策略模拟（docs/replay-sim.md）：纯离线确定性回放，总是显示。
+  replay: { workspace: 'research', text: '历史回放', href: '#/replay' },
   status: { workspace: 'system', text: '运行状态', href: '#/status' },
   logs: { workspace: 'system', text: '日志', href: '#/logs' },
   crowdsec: { workspace: 'system', text: '拦截统计', href: '#/crowdsec' },

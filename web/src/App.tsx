@@ -55,6 +55,7 @@ const ApyxPage = lazy(() => import('./ApyxPage.tsx').then(m => ({ default: memo(
 const CapYtPage = lazy(() => import('./CapYtPage.tsx').then(m => ({ default: memo(m.CapYtPage) })));
 const OptionsPage = lazy(() => import('./OptionsPage.tsx').then(m => ({ default: m.OptionsPage })));
 const XyzLabPage = lazy(() => import('./XyzLabPage.tsx').then(m => ({ default: memo(m.XyzLabPage) })));
+const ReplayPage = lazy(() => import('./ReplayPage.tsx').then(m => ({ default: memo(m.ReplayPage) })));
 const CrowdSecPage = lazy(() => import('./CrowdSecPage.tsx').then(m => ({ default: memo(m.CrowdSecPage) })));
 const AuditLogPage = lazy(() => import('./AuditLogPage.tsx').then(m => ({ default: memo(m.AuditLogPage) })));
 const LogsPage = lazy(() => import('./LogsPage.tsx').then(m => ({ default: memo(m.LogsPage) })));
@@ -79,7 +80,7 @@ const RETAINED_MODULES = [
   { key: 'tokenRegime', disabledMessage: '本服务未启用币种阶段研判模块', invalidate: invalidateTokenRegimeDisplay },
 ] as const;
 
-const ALWAYS: readonly NavEntry[] = ['overview', 'daily-report', 'native-accounts', 'chain-arb', 'xyz-lab', 'status', 'logs', 'crowdsec', 'audit', 'feishu-alerts', 'settings'];
+const ALWAYS: readonly NavEntry[] = ['overview', 'daily-report', 'native-accounts', 'chain-arb', 'xyz-lab', 'replay', 'status', 'logs', 'crowdsec', 'audit', 'feishu-alerts', 'settings'];
 
 type StepUpModalComponent = ComponentType<{ readonly prompt: ActiveStepUpPrompt }>;
 const STEP_UP_LOAD_ERROR = '二次校验弹窗加载失败，可能是服务刚升级或网络中断，请刷新页面后重试';
@@ -237,7 +238,7 @@ export function App() {
   const changed = useCallback(() => { void refresh(); }, [refresh]);
   const stale = isStale(shell);
   const failed = status === 'error' || status === 'offline';
-  const aster = ['daily-report', 'xyz-lab', 'status', 'logs', 'crowdsec', 'audit', 'feishu-alerts', 'settings', 'news', 'var-screener', 'token-regime', 'funding-arb', 'apyx', 'cap-yt'].includes(route.page);
+  const aster = ['daily-report', 'xyz-lab', 'replay', 'status', 'logs', 'crowdsec', 'audit', 'feishu-alerts', 'settings', 'news', 'var-screener', 'token-regime', 'funding-arb', 'apyx', 'cap-yt'].includes(route.page);
   const serviceTone = failed || state?.retired ? 'danger' : stale ? 'amber' : state ? 'mint' : '';
   const serviceLabel = status === 'offline' ? '网络离线' : status === 'error' ? '连接异常' : state?.retired ? '已失去写入权' : stale ? (status === 'paused' ? '已暂停' : '数据陈旧') : state ? '服务正常' : '连接中';
 
@@ -247,6 +248,7 @@ export function App() {
       case 'settings': return <SettingsPage onChanged={changed} onExpired={onExpired} />;
       case 'daily-report': return <DailyReportPage onExpired={onExpired} />;
       case 'xyz-lab': return <XyzLabPage onExpired={onExpired} />;
+      case 'replay': return <ReplayPage onExpired={onExpired} />;
       case 'crowdsec': return <CrowdSecPage onExpired={onExpired} />;
       case 'audit': return <AuditLogPage onExpired={onExpired} />;
       case 'logs': return <LogsPage onExpired={onExpired} />;

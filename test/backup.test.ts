@@ -114,6 +114,34 @@ test('静态结构：新增与修改的 deploy 脚本严格 LF 换行、开启�
   assert.match(restoreSh, /--confirm-restore/);
   assert.match(restoreSh, /PRAGMA integrity_check/);
   assert.match(restoreSh, /PRAGMA trusted_schema = OFF/);
+  assert.match(restoreSh, /usage\(\) \{ sed -n '2,31p'/);
+  assert.match(backupSh, /work_base="\$\{WORK_TMPDIR:-\$\{TMPDIR:-\/tmp\}\}"/);
+  assert.match(backupSh, /TP_BACKUP_RSYNC_KNOWN_HOSTS/);
+
+  // P1-2: PLATFORM_UNITS, print_guide, and docs/backup.md all cover helper .service & crowdsec units
+  const doc = readUnix('docs/backup.md');
+  assert.doesNotMatch(doc, /写入\s*`?\/root\/\.ssh\/known_hosts`?/);
+  assert.match(doc, /不要.*\/root\/\.ssh\/known_hosts/);
+  assert.match(doc, /TP_BACKUP_RSYNC_KNOWN_HOSTS/);
+  for (const unit of [
+    'trading-platform-backup.timer',
+    'trading-platform-backup.service',
+    'trading-platform-crowdsec.timer',
+    'trading-platform-crowdsec.service',
+    'trading-platform-update.path',
+    'trading-platform-update.service',
+    'trading-platform-import.path',
+    'trading-platform-import.service',
+    'trading-platform-control.service',
+    'trading-platform-dex.service',
+    'trading-platform-market.service',
+    'trading-platform.service',
+  ]) {
+    const varForm = unit.replace(/^trading-platform/, '$SERVICE');
+    assert.ok(restoreSh.includes(varForm), `restore.sh PLATFORM_UNITS 缺少 ${unit}`);
+    assert.ok(restoreSh.includes(unit), `restore.sh print_guide 缺少 ${unit}`);
+    assert.ok(doc.includes(unit), `docs/backup.md 恢复停服清单缺少 ${unit}`);
+  }
 
   // Hardened systemd service & daily randomized timer
   const svc = readUnix('deploy/trading-platform-backup.service');
@@ -171,7 +199,6 @@ test('静态结构：新增与修改的 deploy 脚本严格 LF 换行、开启�
   }
 
   // R3 documentation completeness & rollback baseline v0.306.0
-  const doc = readUnix('docs/backup.md');
   assert.match(doc, /R3/);
   assert.match(doc, /v0\.306\.0/);
   assert.match(doc, /用户可见行为/);
@@ -182,6 +209,7 @@ test('静态结构：新增与修改的 deploy 脚本严格 LF 换行、开启�
   assert.match(doc, /L201/);
   assert.match(doc, /L207/);
   assert.match(doc, /L211/);
+  assert.match(doc, /crossex-koru-.*\.hold/);
 });
 
 test('Bash 语法检查：所有相关 deploy/*.sh 通过 bash -n', t => {
@@ -234,6 +262,9 @@ test('核心快照与演练闭环：在线 WAL 一致性备份、L207 排除、�
   writeFileSync(join(confDir, 'environment'), 'HTTPS_PROXY=http://127.0.0.1:7890\n');
   writeFileSync(join(dexConfDir, 'keys.env'), 'TP_DEX_KEYS=fixture-dex\n');
   writeFileSync(join(dataDir, 'asset-credential.key'), 'asset-key-material\n');
+  // P0-2 (L063): 0-byte CrossEx pending-evidence hold marker must survive backup -> drill -> apply
+  const holdName = 'crossex-koru-deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567.hold';
+  writeFileSync(join(dataDir, holdName), '');
   writeFileSync(join(dexStateDir, 'live-keys.json'), '{"venue":"lighter"}\n');
   // L207 revocable credentials that must be excluded
   writeFileSync(join(dataDir, 'read-token.json'), '{"tokens":[{"id":"revoked"}]}\n');
@@ -301,7 +332,7 @@ conn.close()
   };
   assert.deepEqual(
     dataScan.entries.map(e => `${e.name}:${e.kind}`),
-    ['asset-credential.key:secret', 'executor-live.sqlite:sqlite'],
+    ['asset-credential.key:secret', `${holdName}:state`, 'executor-live.sqlite:sqlite'],
   );
   assert.deepEqual(dataScan.excluded, ['.read-token-start-pending', 'access-url', 'http-session', 'read-token.json']);
 
@@ -399,6 +430,8 @@ conn.close()
   assert.equal(report.status, 'passed');
   assert.equal(report.restoredCount, entries.length);
   assert.equal(existsSync(join(drillDir, 'data', 'asset-credential.key')), true);
+  assert.equal(existsSync(join(drillDir, 'data', holdName)), true);
+  assert.equal(readFileSync(join(drillDir, 'data', holdName)).length, 0);
   assert.equal(existsSync(join(drillDir, 'data', 'read-token.json')), false);
 
   // Confirm drilled SQLite actually contains the uncheckpointed WAL rows
@@ -632,8 +665,8 @@ test('配置白名单解析器（load_backup_conf）：解析合法键值、拒�
     });
   };
 
-  // Valid config with comments, CRLF, and quoted values
-  const ok = runConf('# comment\r\nTP_BACKUP_KEEP = "21"\r\nTP_BACKUP_REMOTE_MODE=\'rclone\'\nTP_BACKUP_REMOTE_DEST=offsite:bucket/tp\nTP_BACKUP_EXCLUDE_DBS=ticks.sqlite\n');
+  // Valid config with comments, CRLF, and quoted values including TP_BACKUP_RSYNC_KNOWN_HOSTS
+  const ok = runConf('# comment\r\nTP_BACKUP_KEEP = "21"\r\nTP_BACKUP_REMOTE_MODE=\'rclone\'\nTP_BACKUP_REMOTE_DEST=offsite:bucket/tp\nTP_BACKUP_EXCLUDE_DBS=ticks.sqlite\nTP_BACKUP_RSYNC_KNOWN_HOSTS=/etc/trading-platform-backup/known_hosts\n');
   assert.equal(ok.status, 0, ok.stderr);
   assert.equal(ok.stdout.trim(), '/var/backups/trading-platform|21|rclone|offsite:bucket/tp|ticks.sqlite');
 
@@ -652,4 +685,336 @@ test('配置白名单解析器（load_backup_conf）：解析合法键值、拒�
   const cmdSubst = runConf('TP_BACKUP_REMOTE_DEST=$(echo SHOULD_NOT_RUN)\n');
   assert.equal(cmdSubst.status, 0, cmdSubst.stderr);
   assert.equal(cmdSubst.stdout.trim(), '/var/backups/trading-platform|14|off|$(echo SHOULD_NOT_RUN)|');
+});
+
+test('L201 受控恢复引擎（restore_helper.py）：现场流式备份、原子替换、旁路与 L207 清理及符号链接拒绝', t => {
+  const py = findPython();
+  if (!py) {
+    t.skip('当前环境缺少支持 sqlite3.backup 的 Python');
+    return;
+  }
+  const root = makeSandbox(t);
+  const helperRestore = join(root, 'restore_helper.py');
+  writeFileSync(helperRestore, RESTORE_PY, 'utf8');
+
+  const liveDir = join(root, 'live-data');
+  const snapDir = join(root, 'pre-restore-data');
+  const srcPayload = join(root, 'payload');
+  mkdirSync(liveDir);
+  mkdirSync(srcPayload);
+
+  // Seed live dir with DB + stale WAL/SHM + all 4 L207 revocable files
+  writeFileSync(join(liveDir, 'executor-live.sqlite'), 'old-db-bytes');
+  writeFileSync(join(liveDir, 'executor-live.sqlite-wal'), 'stale-wal');
+  writeFileSync(join(liveDir, 'executor-live.sqlite-shm'), 'stale-shm');
+  writeFileSync(join(liveDir, 'read-token.json'), '{"tokens":[]}');
+  writeFileSync(join(liveDir, 'http-session'), 'sess');
+  writeFileSync(join(liveDir, 'access-url'), 'http://127.0.0.1:4720/?k=1');
+  writeFileSync(join(liveDir, '.read-token-start-pending'), '');
+
+  // 1. Live snapshot via pipe (export-live-dir -> receive-live-dir)
+  const exp = spawnSync(py, ['-I', '-B', helperRestore, 'export-live-dir', liveDir, 'any', '0'], { maxBuffer: 16 * 1024 * 1024 });
+  assert.equal(exp.status, 0, exp.stderr.toString('utf8'));
+  const rec = spawnSync(py, ['-I', '-B', helperRestore, 'receive-live-dir', snapDir], { input: exp.stdout, encoding: 'utf8' });
+  assert.equal(rec.status, 0, rec.stderr);
+  assert.equal(readFileSync(join(snapDir, 'executor-live.sqlite-wal'), 'utf8'), 'stale-wal');
+  assert.equal(readFileSync(join(snapDir, 'access-url'), 'utf8'), 'http://127.0.0.1:4720/?k=1');
+
+  // 2. Atomic install-file replaces DB & cleans stale -wal / -shm, and preserves 0-byte .hold
+  const newDbSrc = join(srcPayload, 'executor-live.sqlite');
+  writeFileSync(newDbSrc, 'restored-db-bytes');
+  const streamDb = spawnSync(py, ['-I', '-B', helperRestore, 'stream-verified-file', newDbSrc]);
+  assert.equal(streamDb.status, 0);
+  const instDb = spawnSync(py, ['-I', '-B', helperRestore, 'install-file', liveDir, 'executor-live.sqlite', '1', 'any', '0'], {
+    input: streamDb.stdout,
+    encoding: 'utf8',
+  });
+  assert.equal(instDb.status, 0, instDb.stderr);
+  assert.equal(readFileSync(join(liveDir, 'executor-live.sqlite'), 'utf8'), 'restored-db-bytes');
+  assert.equal(existsSync(join(liveDir, 'executor-live.sqlite-wal')), false);
+  assert.equal(existsSync(join(liveDir, 'executor-live.sqlite-shm')), false);
+
+  const holdName = 'crossex-koru-0123456789abcdef.hold';
+  const holdSrc = join(srcPayload, holdName);
+  writeFileSync(holdSrc, '');
+  const streamHold = spawnSync(py, ['-I', '-B', helperRestore, 'stream-verified-file', holdSrc]);
+  assert.equal(streamHold.status, 0);
+  const instHold = spawnSync(py, ['-I', '-B', helperRestore, 'install-file', liveDir, holdName, '0', 'any', '0'], {
+    input: streamHold.stdout,
+    encoding: 'utf8',
+  });
+  assert.equal(instHold.status, 0, instHold.stderr);
+  assert.equal(existsSync(join(liveDir, holdName)), true);
+
+  // 3. clean-revocable removes all 4 L207 files (including access-url)
+  const cleaned = spawnSync(py, ['-I', '-B', helperRestore, 'clean-revocable', liveDir, 'any'], { encoding: 'utf8' });
+  assert.equal(cleaned.status, 0, cleaned.stderr);
+  for (const rev of ['read-token.json', 'http-session', 'access-url', '.read-token-start-pending']) {
+    assert.equal(existsSync(join(liveDir, rev)), false, `应清理 L207 文件 ${rev}`);
+  }
+
+  // 4. Failure paths (L201): symlink planted in liveDir rejected by export-live-dir, install-file, and clean-revocable
+  const outsideDir = join(root, 'outside');
+  mkdirSync(outsideDir);
+  const symName = 'target.json';
+  symlinkSync(outsideDir, join(liveDir, symName), process.platform === 'win32' ? 'junction' : 'dir');
+  const expBad = spawnSync(py, ['-I', '-B', helperRestore, 'export-live-dir', liveDir, 'any', '0'], { encoding: 'utf8' });
+  assert.notEqual(expBad.status, 0);
+  assert.match(expBad.stderr, /符号链接/);
+
+  const instBad = spawnSync(py, ['-I', '-B', helperRestore, 'install-file', liveDir, symName, '0', 'any', '0'], {
+    input: streamHold.stdout,
+    encoding: 'utf8',
+  });
+  assert.notEqual(instBad.status, 0);
+  assert.match(instBad.stderr, /符号链接|非普通文件/);
+  rmSync(join(liveDir, symName));
+
+  symlinkSync(outsideDir, join(liveDir, 'read-token.json'), process.platform === 'win32' ? 'junction' : 'dir');
+  const cleanBad = spawnSync(py, ['-I', '-B', helperRestore, 'clean-revocable', liveDir, 'any'], { encoding: 'utf8' });
+  assert.notEqual(cleanBad.status, 0);
+  assert.match(cleanBad.stderr, /符号链接|非普通文件/);
+});
+
+test('P1-4 自定义 secretsFile 属主隔离：服务账户 config.json 禁止收编 root 属主文件，保留名被忽略', t => {
+  const py = findPython();
+  if (!py) {
+    t.skip('当前环境缺少支持 sqlite3.backup 的 Python');
+    return;
+  }
+  const root = makeSandbox(t);
+  const helperBackup = join(root, 'backup_helper.py');
+  writeFileSync(helperBackup, BACKUP_PY, 'utf8');
+  const confDir = join(root, 'conf');
+  mkdirSync(confDir);
+  writeFileSync(join(confDir, 'config.json'), JSON.stringify({ secretsFile: join(confDir, 'root-owned.json') }) + '\n');
+  writeFileSync(join(confDir, 'root-owned.json'), '{"k":"v"}\n');
+
+  // Exercise exact POSIX UID boundary logic via deterministic monkeypatch of os.lstat/os.fstat in backup_helper
+  const harness = `
+import importlib.util, os, stat, sys
+spec = importlib.util.spec_from_file_location("bh", sys.argv[1])
+bh = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bh)
+conf_dir = sys.argv[2]
+real_lstat, real_fstat, real_open = os.lstat, os.fstat, os.open
+fd_map = {}
+class FakeStat:
+    def __init__(self, base, uid, mode=None):
+        self.st_mode = mode if mode is not None else base.st_mode
+        self.st_uid = uid
+        self.st_nlink = 1
+        self.st_dev = base.st_dev
+        self.st_ino = base.st_ino
+        self.st_size = base.st_size
+def uid_for(path):
+    bn = os.path.basename(os.path.normpath(path))
+    if os.path.normpath(path) == os.path.normpath(conf_dir):
+        return 0, stat.S_IFDIR | 0o750
+    if bn == "config.json":
+        return 999, stat.S_IFREG | 0o600
+    if bn == "root-owned.json":
+        return 0, stat.S_IFREG | 0o600
+    return 999, stat.S_IFREG | 0o600
+def fake_lstat(p):
+    uid, mode = uid_for(p)
+    return FakeStat(real_lstat(p), uid, mode)
+def fake_open(p, flags, *a, **kw):
+    fd = real_open(p, flags, *a, **kw)
+    fd_map[fd] = p
+    return fd
+def fake_fstat(fd):
+    p = fd_map.get(fd)
+    if p is None:
+        return real_fstat(fd)
+    uid, mode = uid_for(p)
+    return FakeStat(real_fstat(fd), uid, mode)
+bh.is_posix = lambda: True
+os.lstat, os.open, os.fstat = fake_lstat, fake_open, fake_fstat
+bh.cmd_scan_group([conf_dir, "conf", "0,999", ""])
+`;
+  const rejected = spawnSync(py, ['-I', '-B', '-X', 'utf8', '-c', harness, helperBackup, confDir], { encoding: 'utf8' });
+  assert.notEqual(rejected.status, 0, '服务账户 config.json 指向 root 属主自定义密钥必须被拒');
+  assert.match(rejected.stderr, /文件属主不符/);
+
+  // Same setup when custom secretsFile IS owned by service UID (999) succeeds
+  writeFileSync(join(confDir, 'config.json'), JSON.stringify({ secretsFile: join(confDir, 'service-owned.json') }) + '\n');
+  writeFileSync(join(confDir, 'service-owned.json'), '{"k":"v"}\n');
+  const accepted = spawnSync(py, ['-I', '-B', '-X', 'utf8', '-c', harness, helperBackup, confDir], { encoding: 'utf8' });
+  assert.equal(accepted.status, 0, accepted.stderr);
+  const parsed = JSON.parse(accepted.stdout) as { entries: Array<{ name: string; ownerRole: string }> };
+  assert.deepEqual(parsed.entries.map(e => `${e.name}:${e.ownerRole}`), ['config.json:service', 'service-owned.json:service']);
+});
+
+test('P1-1 rsync SSH 同步参数与 P1-3 install.sh 组合升级/回滚/自定义配置目录保留', t => {
+  const bash = nativeBash();
+  if (!bash) {
+    t.skip('当前环境缺少原生 bash');
+    return;
+  }
+  const root = makeSandbox(t);
+  const shellPath = (p: string) => p.replaceAll('\\', '/');
+
+  // 1. Test sync_remote rsync SSH branch in deploy/backup.sh (with and without SSH key, plus bad known_hosts rejection)
+  const backupSrc = readUnix('deploy/backup.sh');
+  const syncStart = backupSrc.indexOf('sync_remote() {');
+  const syncEnd = backupSrc.indexOf('\nif [[ "$REMOTE_MODE" != off ]]; then', syncStart);
+  assert.ok(syncStart > 0 && syncEnd > syncStart);
+  const syncFn = backupSrc.slice(syncStart, syncEnd);
+
+  const runSync = (mode: string, dest: string, sshKey: string, knownHosts: string, khOk: boolean) => {
+    const script = [
+      'set -euo pipefail',
+      'log() { :; }',
+      'timeout() { shift 2; "$@"; }',
+      'rsync() { printf "RSYNC:%s\\n" "$*"; }',
+      'check_private_root_file() { return 0; }',
+      `check_trusted_root_file() { return ${khOk ? 0 : 1}; }`,
+      `REMOTE_MODE=${JSON.stringify(mode)} REMOTE_DEST=${JSON.stringify(dest)} RSYNC_SSH_KEY=${JSON.stringify(sshKey)} RSYNC_KNOWN_HOSTS=${JSON.stringify(knownHosts)} REMOTE_TIMEOUT=60`,
+      'final_archive=/tmp/a.tar.gz final_sha=/tmp/a.tar.gz.sha256 RCLONE_CONFIG=/tmp/r.conf',
+      syncFn,
+      'sync_remote',
+    ].join('\n') + '\n';
+    return spawnSync(bash, ['--noprofile', '--norc', '-s'], { input: script, encoding: 'utf8' });
+  };
+
+  // Without SSH key, remote host:path still forces BatchMode + StrictHostKeyChecking + UserKnownHostsFile
+  const noKey = runSync('rsync', 'backup@host:/srv/bk', '', '/etc/trading-platform-backup/known_hosts', true);
+  assert.equal(noKey.status, 0, noKey.stderr);
+  assert.match(noKey.stdout, /UserKnownHostsFile=\/etc\/trading-platform-backup\/known_hosts/);
+  assert.match(noKey.stdout, /BatchMode=yes/);
+  assert.match(noKey.stdout, /StrictHostKeyChecking=yes/);
+
+  // With SSH key, passes -i <key> AND UserKnownHostsFile
+  const withKey = runSync('rsync', 'backup@host:/srv/bk', '/etc/trading-platform-backup/id_ed25519', '/etc/trading-platform-backup/known_hosts', true);
+  assert.equal(withKey.status, 0, withKey.stderr);
+  assert.match(withKey.stdout, /-i \/etc\/trading-platform-backup\/id_ed25519/);
+  assert.match(withKey.stdout, /UserKnownHostsFile=\/etc\/trading-platform-backup\/known_hosts/);
+
+  // Invalid / untrusted known_hosts fails closed
+  const badKh = runSync('rsync', 'backup@host:/srv/bk', '', '/etc/trading-platform-backup/known_hosts', false);
+  assert.notEqual(badKh.status, 0);
+
+  // 2. Test install.sh keep_installed monotonic rule (P1-3 #1)
+  const installSrc = readUnix('deploy/install.sh');
+  const keepStart = installSrc.indexOf('keep_installed=0');
+  const keepEnd = installSrc.indexOf('\nif ((keep_installed)); then', keepStart);
+  assert.ok(keepStart > 0 && keepEnd > keepStart);
+  const keepBlock = installSrc.slice(keepStart, keepEnd);
+
+  const relHasBackup = join(root, 'rel-has-backup');
+  const relOld = join(root, 'rel-old');
+  mkdirSync(join(relHasBackup, 'deploy'), { recursive: true });
+  mkdirSync(join(relOld, 'src', 'service'), { recursive: true });
+  writeFileSync(join(relHasBackup, 'deploy', 'backup.sh'), '');
+  writeFileSync(join(relHasBackup, 'deploy', 'trading-platform-backup.service'), '');
+  writeFileSync(join(relHasBackup, 'deploy', 'trading-platform-backup.timer'), '');
+
+  const evalKeep = (installedRoot: string, flags: Record<string, number>) => {
+    const vars = {
+      set_password: 0, token_revocation_pending: 0, watch_change: 0, mev_change: 0, set_mev: 0,
+      set_mev_remote: 0, dex_keys_change: 0, set_dex_keys: 0, backup_change: 0, enable_backup: 0,
+      import_workbench: 0, ...flags,
+    };
+    const assigns = Object.entries(vars).map(([k, v]) => `${k}=${v}`).join(' ');
+    const script = [
+      'set -euo pipefail',
+      `SERVICE=trading-platform version='' package_dir='' installed_sha=${'a'.repeat(64)}`,
+      `APP_DIR=${JSON.stringify(shellPath(root))} installed_root=${JSON.stringify(shellPath(installedRoot))}`,
+      assigns,
+      keepBlock,
+      'printf "%s\\n" "$keep_installed"',
+    ].join('\n') + '\n';
+    const r = spawnSync(bash, ['--noprofile', '--norc', '-s'], { input: script, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return Number(r.stdout.trim());
+  };
+
+  assert.equal(evalKeep(relHasBackup, { backup_change: 1, enable_backup: 1 }), 1, '已含备份组件时 --enable-backup 沿用现版');
+  assert.equal(evalKeep(relOld, { backup_change: 1, enable_backup: 1 }), 0, '旧版缺备份组件时 --enable-backup 触发升级');
+  assert.equal(evalKeep(relOld, { backup_change: 1 }), 1, '单独 --disable-backup 沿用现版');
+  assert.equal(evalKeep(relHasBackup, { mev_change: 1, set_mev: 1, backup_change: 1, enable_backup: 1 }), 0, '--set-mev 缺模块 + --enable-backup 不得覆盖强制升级');
+  assert.equal(evalKeep(relHasBackup, { dex_keys_change: 1, set_dex_keys: 1, backup_change: 1 }), 0, '--set-dex-keys 缺模块 + --disable-backup 不得覆盖强制升级');
+  assert.equal(evalKeep(relHasBackup, { import_workbench: 1, backup_change: 1, enable_backup: 1 }), 0, '--import-workbench + --enable-backup 不得跳过升级');
+
+  // 3. Test install.sh reconcile_backup rollback isolation & BACKUP_CONF_DIR preservation (P1-3 #2 & #3)
+  const recStart = installSrc.indexOf('reconcile_backup() {');
+  const recEnd = installSrc.indexOf('\nactivate_candidate() {', recStart);
+  const pathFnStart = installSrc.indexOf('installed_unit_path() {');
+  const pathFnEnd = installSrc.indexOf('\nconfirm_page_directories() {', pathFnStart);
+  assert.ok(recStart > 0 && recEnd > recStart && pathFnStart > 0 && pathFnEnd > pathFnStart);
+  const recFn = installSrc.slice(recStart, recEnd);
+  const pathFn = installSrc.slice(pathFnStart, pathFnEnd);
+
+  const unitDir = join(root, 'units');
+  const workDir = join(root, 'work');
+  const prevTarget = join(root, 'prev-rel');
+  const customBkPosix = '/var/backups/tp-test-custom';
+  const customConfPosix = '/etc/tp-test-custom-conf';
+  const defaultBkPosix = '/var/backups/tp-test-default';
+  const defaultConfPosix = '/etc/tp-test-default-conf';
+  mkdirSync(unitDir); mkdirSync(workDir);
+  mkdirSync(join(prevTarget, 'deploy'), { recursive: true });
+  writeFileSync(join(prevTarget, 'deploy', 'backup.sh'), '#!/usr/bin/env bash\n');
+  writeFileSync(join(prevTarget, 'deploy', 'trading-platform-backup.service'), readUnix('deploy/trading-platform-backup.service'));
+  writeFileSync(join(prevTarget, 'deploy', 'trading-platform-backup.timer'), readUnix('deploy/trading-platform-backup.timer'));
+  // Existing managed unit points to customBkPosix and customConfPosix
+  const existingSvc = readUnix('deploy/trading-platform-backup.service')
+    .replaceAll('@APP_DIR@', '/opt/tp-test-app')
+    .replaceAll('@CONF_DIR@', '/etc/tp-test-conf')
+    .replaceAll('@DEX_CONF_DIR@', '/etc/tp-test-dex')
+    .replaceAll('@DATA_DIR@', '/var/lib/tp-test-data')
+    .replaceAll('@IMPORT_DIR@', '/var/lib/tp-test-import')
+    .replaceAll('@UPDATE_DIR@', '/var/lib/tp-test-update')
+    .replaceAll('@BACKUP_DIR@', customBkPosix)
+    .replaceAll('@BACKUP_CONF_DIR@', customConfPosix);
+  writeFileSync(join(unitDir, 'trading-platform-backup.service'), existingSvc);
+  writeFileSync(join(unitDir, 'trading-platform-backup.timer'), readUnix('deploy/trading-platform-backup.timer'));
+
+  const runReconcile = (mode: 'rollback' | 'apply', extraVars: string) => {
+    const script = [
+      'set -euo pipefail',
+      'SERVICE=trading-platform TEST_MODE=1',
+      `UNIT_DIR=${JSON.stringify(shellPath(unitDir))} work_dir=${JSON.stringify(shellPath(workDir))}`,
+      'APP_DIR=/opt/tp-test-app CONF_DIR=/etc/tp-test-conf DEX_CONF_DIR=/etc/tp-test-dex',
+      'DATA_DIR=/var/lib/tp-test-data IMPORT_DIR=/var/lib/tp-test-import UPDATE_DIR=/var/lib/tp-test-update',
+      `BACKUP_DIR=${defaultBkPosix} BACKUP_CONF_DIR=${defaultConfPosix}`,
+      extraVars,
+      'changes=() skipped=() keep_called=0',
+      'log() { :; }',
+      'is_unit_masked() { return 1; }',
+      'mode_denies_other_writers() { return 0; }',
+      'owned_backup_unit() { [[ -f "$1" ]] && grep -Fxq "# Managed by trading-platform: automated backup v1" "$1"; }',
+      'validate_backup_paths() { return 0; }',
+      'ensure_private_backup_dir() { return 0; }',
+      'update_backup_keep_conf() { keep_called=1; }',
+      'put_file() { cp "$1" "$2"; }',
+      'render_to() { sed -e "s|@APP_DIR@|$APP_DIR|g" -e "s|@CONF_DIR@|$CONF_DIR|g" -e "s|@DEX_CONF_DIR@|$DEX_CONF_DIR|g" -e "s|@DATA_DIR@|$DATA_DIR|g" -e "s|@IMPORT_DIR@|$IMPORT_DIR|g" -e "s|@UPDATE_DIR@|$UPDATE_DIR|g" -e "s|@BACKUP_DIR@|$BACKUP_DIR|g" -e "s|@BACKUP_CONF_DIR@|$BACKUP_CONF_DIR|g" "$1" >"$2"; }',
+      pathFn,
+      recFn,
+      `reconcile_backup ${JSON.stringify(shellPath(prevTarget))} ${mode}`,
+      'printf "%s|%s|%s|%s\\n" "$BACKUP_DIR" "$BACKUP_CONF_DIR" "$keep_called" "$(test -f "$UNIT_DIR/trading-platform-backup.timer" && echo kept || echo gone)"',
+    ].join('\n') + '\n';
+    return spawnSync(bash, ['--noprofile', '--norc', '-s'], {
+      input: script,
+      encoding: 'utf8',
+      env: { ...process.env, MSYS2_ARG_CONV_EXCL: '*' },
+    });
+  };
+
+  // Rollback invocation when failed command passed --disable-backup & --backup-keep 99 must preserve existing units & custom dirs
+  const rb = runReconcile(
+    'rollback',
+    'enable_backup=0 disable_backup=1 backup_keep_arg=99 backup_dir_explicit=1 backup_conf_explicit=1',
+  );
+  assert.equal(rb.status, 0, rb.stderr);
+  assert.equal(rb.stdout.trim(), `${customBkPosix}|${customConfPosix}|0|kept`);
+
+  // Routine upgrade without explicit backup overrides also preserves custom BACKUP_DIR and BACKUP_CONF_DIR
+  const upg = runReconcile(
+    'apply',
+    'enable_backup=0 disable_backup=0 backup_keep_arg="" backup_dir_explicit=0 backup_conf_explicit=0',
+  );
+  assert.equal(upg.status, 0, upg.stderr);
+  assert.equal(upg.stdout.trim(), `${customBkPosix}|${customConfPosix}|0|kept`);
 });

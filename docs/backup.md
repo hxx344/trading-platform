@@ -32,9 +32,9 @@
   - `deploy/test-install.sh`：`copy_source_tree` 同步复制上述 4 个新部署文件，并在第 1 部分校验它们已打入发布包，不破坏既有 8 组场景。
 - **不触碰的范围**：不修改 `src/`、`web/`、`tools/`、业务 SQLite 表结构、交易执行状态机、`config.json` / `secrets.json` 格式或 HTTP 鉴权接口。
 - **安全边界（L063 / L201 / L207 / L211）**：
-  - **L063（WAL 一致性与原始服务可用性）**：对 `/var/lib/trading-platform*` 目录内的每个 SQLite 库，以对应目录属主身份（`setpriv` 降权到 `trading-platform` / `trading-platform-dex` / `trading-platform-market`）打开并调用 `sqlite3.Connection.backup(dst, pages=256, sleep=0.05)`（启用 `PRAGMA query_only=ON` 与 `busy_timeout=30000`），绝不以 `root` 直接打开服务账户目录中的 SQLite，防止产生 `root` 属主的 `-shm`/`-wal` 旁路文件破坏运行中服务；读取前拒绝非预期属主或链接形态的 `-wal`/`-shm`/`-journal`。同时保留 `asset-credential.key` 及各策略账户凭据文件，确保恢复后资产账本与策略状态可正常解密。
-  - **L201（root 不按路径读写服务可写目录）**：`root` 仅对服务数据目录做 `lstat` 归属核验，所有读取均降权至对应服务账户在私有临时目录完成快照后经管道流回 `root` 私有的 `0700` 暂存目录；拒绝任何符号链接、硬链接（`nlink != 1`）、非普通文件及目录遍历。
-  - **L207（吊销凭据防复活）**：显式排除 `read-token.json`、`http-session`、`access-url` 与 `.read-token-start-pending`，避免从历史备份恢复时复活已吊销的只读接口令牌或旧登录会话；受控恢复（`--apply`）落盘时同步清理生产数据目录内残余的 `read-token.json` 与 `http-session`。
+  - **L063（WAL 一致性与原始服务可用性）**：对 `/var/lib/trading-platform*` 目录内的每个 SQLite 库，以对应目录属主身份（`setpriv`/`runuser` 降权到 `trading-platform` / `trading-platform-dex` / `trading-platform-market`）打开并调用 `sqlite3.Connection.backup(dst, pages=256, sleep=0.05)`（启用 `PRAGMA query_only=ON` 与 `busy_timeout=30000`），绝不以 `root` 直接打开服务账户目录中的 SQLite，防止产生 `root` 属主的 `-shm`/`-wal` 旁路文件破坏运行中服务；读取前拒绝非预期属主或链接形态的 `-wal`/`-shm`/`-journal`。同时保留 `asset-credential.key`、各策略账户凭据文件及 CrossEx 账本未决证据闭锁标记 `crossex-koru-<sha256>.hold`，确保恢复后资产账本可正常解密且不丢失 fail-closed 围栏。
+  - **L201（root 不按路径读写服务可写目录）**：备份与受控恢复（`restore.sh --apply`）对服务可写目录（`DATA_DIR`/`DEX_STATE`/`MARKET_STATE`）均降权至目录属主，通过 `dir_fd` + `O_NOFOLLOW` + `O_CREAT|O_EXCL` + `fchmod(0600)` + `fsync` + `os.replace` 完成现场快照、原子恢复、旁路清理与 L207 清理，root 仅经管道收发字节，绝不按路径读写服务可写目录；`CONF_DIR`/`DEX_CONF_DIR` 同样使用 `dir_fd` + `O_NOFOLLOW` + `fchmod`/`fchown` 原子落盘，且非 root 属主的 `config.json` 不得借自定义 `secretsFile` 收编 root 属主文件。
+  - **L207（吊销凭据防复活）**：显式排除 `read-token.json`、`http-session`、`access-url` 与 `.read-token-start-pending`，避免从历史备份恢复时复活已吊销的只读接口令牌或旧登录会话；受控恢复（`--apply`）落盘时降权同步清理生产数据目录内上述全部 4 个残余文件。
   - **L211（凭据不进环境变量与命令行）**：`backup.conf` 由严格白名单键值解析器读取（禁止 `source`/`eval`）；可选 `rclone` / `rsync` 仅接受 `0600 root:root` 单链接凭据/私钥文件路径，绝不经 systemd `EnvironmentFile`、命令行参数或日志传递或打印任何密钥。默认 systemd 单元开启 `PrivateNetwork=yes` 阻断联网。
 
 ### 1.3 失败表现与回滚（基线 `v0.306.0`）
@@ -69,7 +69,7 @@
 | 主配置目录 | `/etc/trading-platform` | `config.json`、`secrets.json`、`login-password`、`environment`，以及 `config.json` 中 `secretsFile` 指向且位于该目录内的自定义密钥普通文件 | `*.example.json`、`*.tmp`、隐藏文件；若 `secretsFile` 指向配置目录外，仅在清单记录告警，不以 root 越界读取 |
 | DEX 账户目录 | `/etc/trading-platform-dex` | `keys.env`（存在时） | 其他非托管文件 |
 | 备份配置目录 | `/etc/trading-platform-backup` | 不进入归档（避免把远端同步凭据打包再上传至远端） | 单独线下保管 `backup.conf` / `rclone.conf` / SSH 私钥 |
-| 主数据目录 | `/var/lib/trading-platform` | 全部活动 `*.sqlite`（通过 SQLite Online Backup API 生成单文件快照）、`asset-credential.key`、策略账户/凭据/状态 `*.json`（如 `*-account.json`、`*-credentials.json`、`live-keys.json`、`apyx-vault-setup.json`、`monitor-variational-session.json`、`opportunity-alerts.json`、`alert-fallback.json` 等） | **L207 显式排除**：`read-token.json`、`http-session`、`access-url`、`.read-token-start-pending`；**瞬态文件排除**：`*-wal`、`*-shm`、`*-journal`、`*.tmp`、`.partial-*`、`before-import-*.sqlite`、`*.bak-*` |
+| 主数据目录 | `/var/lib/trading-platform` | 全部活动 `*.sqlite`（通过 SQLite Online Backup API 生成单文件快照）、`asset-credential.key`、CrossEx 未决证据闭锁标记 `*.hold`（`crossex-koru-<sha256>.hold`）、策略账户/凭据/状态 `*.json`（如 `*-account.json`、`*-credentials.json`、`live-keys.json`、`apyx-vault-setup.json`、`monitor-variational-session.json`、`opportunity-alerts.json`、`alert-fallback.json` 等） | **L207 显式排除**：`read-token.json`、`http-session`、`access-url`、`.read-token-start-pending`；**瞬态文件排除**：`*-wal`、`*-shm`、`*-journal`、`*.tmp`、`.partial-*`、`before-import-*.sqlite`、`*.bak-*` |
 | DEX 状态目录 | `/var/lib/trading-platform-dex` | 全部活动 `*.sqlite`（如 `varlighter.sqlite`、`lead.sqlite`、`ticks.sqlite`）及 `*.json`（如 `live-keys.json`） | 同上瞬态与备份旁路文件；可通过 `TP_BACKUP_EXCLUDE_DBS` 按精确文件名排除超大录制库 |
 | 行情状态目录 | `/var/lib/trading-platform-market` | 全部活动 `*.sqlite` 及策略状态文件（`*.json`、`var-screener-retry-at`） | 同上瞬态与备份旁路文件 |
 | 交接队列目录 | `/var/lib/trading-platform-import`、`/var/lib/trading-platform-update` | 均不纳入（一次性 IPC 交接队列） | 全部排除 |
@@ -140,6 +140,8 @@ sudo bash install.sh --disable-backup
 ```ini
 # 基础参数
 TP_BACKUP_KEEP=14
+# 可选：当 /tmp 为小容量 tmpfs 时，指定大磁盘暂存目录（systemd 下需同步在 drop-in 的 ReadWritePaths 放行）
+# TP_BACKUP_WORK_TMPDIR=/var/tmp
 # 可选：按精确文件名排除超大逐笔录制库（逗号分隔）
 # TP_BACKUP_EXCLUDE_DBS=ticks.sqlite,cex-wick-recording.sqlite
 
@@ -148,18 +150,19 @@ TP_BACKUP_REMOTE_MODE=off
 # TP_BACKUP_REMOTE_DEST=offsite-crypt:trading-platform-backups
 # TP_BACKUP_RCLONE_CONFIG=/etc/trading-platform-backup/rclone.conf
 # TP_BACKUP_RSYNC_SSH_KEY=/etc/trading-platform-backup/rsync_id_ed25519
+# TP_BACKUP_RSYNC_KNOWN_HOSTS=/etc/trading-platform-backup/known_hosts
 # TP_BACKUP_REMOTE_TIMEOUT=300
 ```
 
 > [!IMPORTANT]
-> 默认 `trading-platform-backup.service` 开启了 `PrivateNetwork=yes` 与 `RestrictAddressFamilies=AF_UNIX`，在 `TP_BACKUP_REMOTE_MODE=off` 时彻底阻断出站网络。
+> 默认 `trading-platform-backup.service` 开启了 `PrivateNetwork=yes`、`RestrictAddressFamilies=AF_UNIX` 与 `ProtectHome=yes`，在 `TP_BACKUP_REMOTE_MODE=off` 时彻底阻断出站网络且隔离 `/root`。
 > 开启 `rclone` 或 `rsync` 异地同步前，须执行 `sudo systemctl edit trading-platform-backup.service` 添加 drop-in 放开网络，并确保 `rclone.conf` 或 SSH 私钥权限为 `0600 root:root`：
 > ```ini
 > [Service]
 > PrivateNetwork=no
 > RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 > ```
-> 若使用 `rsync` over SSH，须提前将目标主机公钥写入 `/root/.ssh/known_hosts`（脚本强制 `BatchMode=yes` 与 `StrictHostKeyChecking=yes`）。
+> 若使用 `rsync` over SSH，**不要**把公钥放在 `/root/.ssh/known_hosts`（单元开启了 `ProtectHome=yes`，沙箱内不可见），须将目标主机公钥写入 `TP_BACKUP_RSYNC_KNOWN_HOSTS`（默认 `/etc/trading-platform-backup/known_hosts`，`0600 root:root`，例如 `sudo ssh-keyscan -H <远端主机> | sudo tee /etc/trading-platform-backup/known_hosts >/dev/null && sudo chmod 600 /etc/trading-platform-backup/known_hosts`）；脚本对全部 SSH 同步统一强制 `BatchMode=yes`、`StrictHostKeyChecking=yes` 与 `UserKnownHostsFile=<该路径>`。
 
 ### 4.3 定期恢复演练（推荐每周执行，零生产影响）
 
@@ -188,11 +191,16 @@ sudo rm -rf /tmp/tp-drill-20261218
 sudo bash /opt/trading-platform/current/deploy/restore.sh --dry-run \
   /var/backups/trading-platform/tp-backup-YYYYMMDDTHHMMSSZ.tar.gz
 
-# 2. 停止全部平台服务与定时/触发单元（确认无主进程残留）
+# 2. 停止全部平台服务、定时器与特权助手（确认无主进程残留）
 sudo systemctl stop \
   trading-platform-backup.timer \
+  trading-platform-backup.service \
+  trading-platform-crowdsec.timer \
+  trading-platform-crowdsec.service \
   trading-platform-update.path \
+  trading-platform-update.service \
   trading-platform-import.path \
+  trading-platform-import.service \
   trading-platform-control.service \
   trading-platform-dex.service \
   trading-platform-market.service \

@@ -35,7 +35,9 @@ umask 077
 SERVICE=trading-platform
 SERVICE_USER=${TP_SERVICE_USER:-trading-platform}
 DEX_USER=${TP_DEX_USER:-trading-platform-dex}
+DEX_IPC_GROUP=${TP_DEX_IPC_GROUP:-trading-platform-dex-ipc}
 MARKET_USER=${TP_MARKET_USER:-trading-platform-market}
+MARKET_IPC_GROUP=${TP_MARKET_IPC_GROUP:-trading-platform-market-ipc}
 APP_DIR=${TP_APP_DIR:-/opt/trading-platform}
 CONF_DIR=${TP_CONF_DIR:-/etc/trading-platform}
 DEX_CONF_DIR=${TP_DEX_CONF_DIR:-/etc/trading-platform-dex}
@@ -56,7 +58,7 @@ STOP_SERVICES=0
 
 log() { printf '[tp-restore] %s\n' "$*" 2>/dev/null || true; }
 fail() { printf '[tp-restore] 恢复/演练失败：%s\n' "$*" >&2; exit 1; }
-usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 print_guide() {
   cat <<'GUIDE'
@@ -69,11 +71,16 @@ print_guide() {
    sudo bash /opt/trading-platform/current/deploy/restore.sh \
      --drill /tmp/tp-drill-check /var/backups/trading-platform/<归档>.tar.gz
    核对 /tmp/tp-drill-check/drill-report.json 后清理 /tmp/tp-drill-check。
-3. 停止全部平台服务并确认无残留进程：
+3. 停止全部平台服务、定时器与特权助手并确认无残留进程：
    sudo systemctl stop \
      trading-platform-backup.timer \
+     trading-platform-backup.service \
+     trading-platform-crowdsec.timer \
+     trading-platform-crowdsec.service \
      trading-platform-update.path \
+     trading-platform-update.service \
      trading-platform-import.path \
+     trading-platform-import.service \
      trading-platform-control.service \
      trading-platform-dex.service \
      trading-platform-market.service \
@@ -172,6 +179,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import sqlite3
 import stat
 import sys
@@ -197,6 +205,10 @@ def is_posix():
     return os.name == "posix"
 
 
+def is_symlink_or_reparse(st):
+    return stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) != 0
+
+
 def open_regular_nofollow(path):
     flags = os.O_RDONLY
     if hasattr(os, "O_BINARY"):
@@ -206,7 +218,7 @@ def open_regular_nofollow(path):
     if hasattr(os, "O_NONBLOCK"):
         flags |= os.O_NONBLOCK
     st_before = os.lstat(path)
-    if stat.S_ISLNK(st_before.st_mode):
+    if is_symlink_or_reparse(st_before):
         raise RuntimeError(f"拒绝符号链接：{path}")
     if not stat.S_ISREG(st_before.st_mode):
         raise RuntimeError(f"拒绝非普通文件：{path}")
@@ -599,6 +611,351 @@ def cmd_verify_sqlite(args):
     print(json.dumps(res, ensure_ascii=False))
 
 
+def parse_uid_set(spec):
+    if spec == "any" or not spec:
+        return None
+    return frozenset(int(x) for x in spec.split(",") if x)
+
+
+def open_dir_nofollow(dir_path, expected_uid=None, deny_other_writers=False):
+    st_before = os.lstat(dir_path)
+    if is_symlink_or_reparse(st_before) or not stat.S_ISDIR(st_before.st_mode):
+        raise RuntimeError(f"目录不能是符号链接且须为普通目录：{dir_path}")
+    if is_posix():
+        flags = os.O_RDONLY
+        if hasattr(os, "O_DIRECTORY"):
+            flags |= os.O_DIRECTORY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        dir_fd = os.open(dir_path, flags)
+        try:
+            st_after = os.fstat(dir_fd)
+            if not stat.S_ISDIR(st_after.st_mode) or st_after.st_dev != st_before.st_dev or st_after.st_ino != st_before.st_ino:
+                raise RuntimeError(f"目录在打开期间发生变化：{dir_path}")
+            if expected_uid is not None and st_after.st_uid != expected_uid:
+                raise RuntimeError(f"目录属主不符（期望 uid={expected_uid}，实际 uid={st_after.st_uid}）：{dir_path}")
+            if deny_other_writers and (stat.S_IMODE(st_after.st_mode) & 0o022) != 0:
+                raise RuntimeError(f"受保护目录不允许组或其他人可写：{dir_path}")
+            return dir_fd
+        except Exception:
+            os.close(dir_fd)
+            raise
+    return None
+
+
+def _lstat_at(dir_path, name, dir_fd):
+    if dir_fd is not None:
+        return os.lstat(name, dir_fd=dir_fd)
+    return os.lstat(os.path.join(dir_path, name))
+
+
+def _open_at(dir_path, name, flags, mode, dir_fd):
+    if dir_fd is not None:
+        return os.open(name, flags, mode, dir_fd=dir_fd)
+    return os.open(os.path.join(dir_path, name), flags, mode)
+
+
+def _unlink_at(dir_path, name, dir_fd):
+    if dir_fd is not None:
+        os.unlink(name, dir_fd=dir_fd)
+    else:
+        os.unlink(os.path.join(dir_path, name))
+
+
+def _replace_at(dir_path, src_name, dst_name, dir_fd):
+    if dir_fd is not None:
+        os.replace(src_name, dst_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    else:
+        os.replace(os.path.join(dir_path, src_name), os.path.join(dir_path, dst_name))
+
+
+def cmd_export_live_dir(args):
+    src_dir, uid_spec, deny_writers_raw = args[0:3]
+    expected_uids = parse_uid_set(uid_spec)
+    deny_writers = deny_writers_raw == "1"
+    dir_uid = (0 if (deny_writers and expected_uids and 0 in expected_uids) else (min(expected_uids) if expected_uids else None))
+    dir_fd = open_dir_nofollow(src_dir, expected_uid=dir_uid, deny_other_writers=deny_writers)
+    out = sys.stdout.buffer
+    try:
+        names = sorted(os.listdir(dir_fd if dir_fd is not None else src_dir))
+        for name in names:
+            if name in (".", "..") or "/" in name or "\\" in name or "\x00" in name:
+                continue
+            st_before = _lstat_at(src_dir, name, dir_fd)
+            if is_symlink_or_reparse(st_before):
+                raise RuntimeError(f"生产目录内存在符号链接，已拒绝继续：{os.path.join(src_dir, name)}")
+            if stat.S_ISDIR(st_before.st_mode):
+                continue
+            if not stat.S_ISREG(st_before.st_mode):
+                raise RuntimeError(f"生产目录内存在非普通文件，已拒绝继续：{os.path.join(src_dir, name)}")
+            if is_posix() and st_before.st_nlink != 1:
+                raise RuntimeError(f"生产目录内存在多硬链接文件，已拒绝继续：{os.path.join(src_dir, name)}")
+            if is_posix() and expected_uids is not None and st_before.st_uid not in expected_uids:
+                raise RuntimeError(f"生产目录内文件属主异常（uid={st_before.st_uid}）：{os.path.join(src_dir, name)}")
+            flags = os.O_RDONLY
+            if hasattr(os, "O_BINARY"):
+                flags |= os.O_BINARY
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            if hasattr(os, "O_NONBLOCK"):
+                flags |= os.O_NONBLOCK
+            fd = _open_at(src_dir, name, flags, 0, dir_fd)
+            try:
+                st_after = os.fstat(fd)
+                if not stat.S_ISREG(st_after.st_mode):
+                    raise RuntimeError(f"打开后核验不是普通文件：{name}")
+                if is_posix() and (
+                    st_after.st_dev != st_before.st_dev
+                    or st_after.st_ino != st_before.st_ino
+                    or st_after.st_nlink != 1
+                ):
+                    raise RuntimeError(f"文件在现场备份期间发生变化：{name}")
+                if is_posix() and expected_uids is not None and st_after.st_uid not in expected_uids:
+                    raise RuntimeError(f"打开后核验文件属主异常：{name}")
+                hasher = hashlib.sha256()
+                size = 0
+                while True:
+                    chunk = os.read(fd, CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+                    size += len(chunk)
+                header = {"name": name, "size": size, "sha256": hasher.hexdigest()}
+                out.write((json.dumps(header, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+                os.lseek(fd, 0, os.SEEK_SET)
+                remaining = size
+                while remaining > 0:
+                    chunk = os.read(fd, min(CHUNK_SIZE, remaining))
+                    if not chunk:
+                        raise RuntimeError(f"读取生产文件提前结束：{name}")
+                    out.write(chunk)
+                    remaining -= len(chunk)
+            finally:
+                os.close(fd)
+        out.write(b'{"eof":true}\n')
+        out.flush()
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
+
+
+def cmd_receive_live_dir(args):
+    dst_dir = args[0]
+    os.makedirs(dst_dir, mode=0o700, exist_ok=True)
+    if is_posix():
+        os.chmod(dst_dir, 0o700)
+    dir_fd = open_dir_nofollow(dst_dir)
+    inp = sys.stdin.buffer
+    count = 0
+    try:
+        while True:
+            line = inp.readline(65536)
+            if not line or not line.endswith(b"\n"):
+                raise RuntimeError("现场备份流未正常结束（缺少 eof 标记）")
+            meta = json.loads(line.decode("utf-8"))
+            if meta.get("eof") is True:
+                break
+            name = meta.get("name")
+            expected_size = meta.get("size")
+            expected_sha = meta.get("sha256")
+            if (
+                not isinstance(name, str)
+                or not name
+                or name in (".", "..")
+                or "/" in name
+                or "\\" in name
+                or "\x00" in name
+            ):
+                raise RuntimeError(f"现场备份流含非法文件名：{name!r}")
+            if not isinstance(expected_size, int) or expected_size < 0:
+                raise RuntimeError(f"现场备份流大小无效：{name}")
+            if not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+                raise RuntimeError(f"现场备份流摘要无效：{name}")
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if hasattr(os, "O_BINARY"):
+                flags |= os.O_BINARY
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = _open_at(dst_dir, name, flags, 0o600, dir_fd)
+            try:
+                if is_posix():
+                    os.fchmod(fd, 0o600)
+                hasher = hashlib.sha256()
+                written = 0
+                while written < expected_size:
+                    chunk = inp.read(min(CHUNK_SIZE, expected_size - written))
+                    if not chunk:
+                        raise RuntimeError(f"现场备份流提前截断：{name}")
+                    hasher.update(chunk)
+                    view = memoryview(chunk)
+                    while view:
+                        n = os.write(fd, view)
+                        view = view[n:]
+                    written += len(chunk)
+                if hasher.hexdigest() != expected_sha:
+                    raise RuntimeError(f"现场备份流 SHA-256 校验不一致：{name}")
+                os.fsync(fd)
+            except Exception:
+                os.close(fd)
+                try:
+                    _unlink_at(dst_dir, name, dir_fd)
+                except OSError:
+                    pass
+                raise
+            os.close(fd)
+            count += 1
+        if dir_fd is not None:
+            os.fsync(dir_fd)
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
+    print(json.dumps({"saved": count}))
+
+
+def cmd_stream_verified_file(args):
+    src_path = args[0]
+    fd, _ = open_regular_nofollow(src_path)
+    out = sys.stdout.buffer
+    try:
+        hasher = hashlib.sha256()
+        size = 0
+        while True:
+            chunk = os.read(fd, CHUNK_SIZE)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            size += len(chunk)
+        header = {"size": size, "sha256": hasher.hexdigest()}
+        out.write((json.dumps(header, separators=(",", ":")) + "\n").encode("utf-8"))
+        os.lseek(fd, 0, os.SEEK_SET)
+        remaining = size
+        while remaining > 0:
+            chunk = os.read(fd, min(CHUNK_SIZE, remaining))
+            if not chunk:
+                raise RuntimeError(f"读取待恢复文件提前结束：{src_path}")
+            out.write(chunk)
+            remaining -= len(chunk)
+        out.flush()
+    finally:
+        os.close(fd)
+
+
+def cmd_install_file(args):
+    dest_dir, filename, is_sqlite_raw, dir_uid_spec, deny_writers_raw = args[0:5]
+    target_uid = int(args[5]) if len(args) > 5 and args[5] != "" else None
+    target_gid = int(args[6]) if len(args) > 6 and args[6] != "" else None
+    if not SAFE_FILENAME_RE.match(filename):
+        raise RuntimeError(f"待恢复文件名不合规：{filename}")
+    is_sqlite = is_sqlite_raw == "1"
+    expected_dir_uid = None if dir_uid_spec in ("any", "") else int(dir_uid_spec)
+    deny_writers = deny_writers_raw == "1"
+
+    dir_fd = open_dir_nofollow(dest_dir, expected_uid=expected_dir_uid, deny_other_writers=deny_writers)
+    inp = sys.stdin.buffer
+    tmp_name = f".tp-restore.{secrets.token_hex(8)}.tmp"
+    created_tmp = False
+    try:
+        try:
+            st_target = _lstat_at(dest_dir, filename, dir_fd)
+            if is_symlink_or_reparse(st_target) or not stat.S_ISREG(st_target.st_mode):
+                raise RuntimeError(f"目标路径是符号链接或非普通文件，已拒绝覆盖：{os.path.join(dest_dir, filename)}")
+        except FileNotFoundError:
+            pass
+
+        header_line = inp.readline(65536)
+        if not header_line or not header_line.endswith(b"\n"):
+            raise RuntimeError("恢复文件流缺少完整元数据头")
+        meta = json.loads(header_line.decode("utf-8"))
+        expected_size = meta.get("size")
+        expected_sha = meta.get("sha256")
+        if not isinstance(expected_size, int) or expected_size < 0:
+            raise RuntimeError("恢复文件流大小无效")
+        if not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+            raise RuntimeError("恢复文件流摘要无效")
+
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_BINARY"):
+            flags |= os.O_BINARY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = _open_at(dest_dir, tmp_name, flags, 0o600, dir_fd)
+        created_tmp = True
+        try:
+            if is_posix():
+                os.fchmod(fd, 0o600)
+                if target_uid is not None and target_gid is not None:
+                    os.fchown(fd, target_uid, target_gid)
+            hasher = hashlib.sha256()
+            written = 0
+            while written < expected_size:
+                chunk = inp.read(min(CHUNK_SIZE, expected_size - written))
+                if not chunk:
+                    raise RuntimeError(f"恢复文件流提前结束：{filename}")
+                hasher.update(chunk)
+                view = memoryview(chunk)
+                while view:
+                    n = os.write(fd, view)
+                    view = view[n:]
+                written += len(chunk)
+            if inp.read(1):
+                raise RuntimeError(f"恢复文件流包含多余尾部字节：{filename}")
+            if hasher.hexdigest() != expected_sha:
+                raise RuntimeError(f"恢复文件流 SHA-256 校验不一致：{filename}")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+        if is_sqlite:
+            for suffix in ("-wal", "-shm", "-journal"):
+                side_name = filename + suffix
+                try:
+                    st_side = _lstat_at(dest_dir, side_name, dir_fd)
+                except FileNotFoundError:
+                    continue
+                if is_symlink_or_reparse(st_side) or not stat.S_ISREG(st_side.st_mode):
+                    raise RuntimeError(f"发现异常 SQLite 旁路文件，已拒绝清理：{os.path.join(dest_dir, side_name)}")
+                _unlink_at(dest_dir, side_name, dir_fd)
+
+        _replace_at(dest_dir, tmp_name, filename, dir_fd)
+        created_tmp = False
+        if dir_fd is not None:
+            os.fsync(dir_fd)
+    except Exception:
+        if created_tmp:
+            try:
+                _unlink_at(dest_dir, tmp_name, dir_fd)
+            except OSError:
+                pass
+        raise
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
+    print(json.dumps({"installed": filename, "size": expected_size, "sha256": expected_sha}))
+
+
+def cmd_clean_revocable(args):
+    data_dir, dir_uid_spec = args[0:2]
+    expected_dir_uid = None if dir_uid_spec in ("any", "") else int(dir_uid_spec)
+    dir_fd = open_dir_nofollow(data_dir, expected_uid=expected_dir_uid, deny_other_writers=False)
+    removed = []
+    try:
+        for name in sorted(EXCLUDED_REVOCABLE):
+            try:
+                st_item = _lstat_at(data_dir, name, dir_fd)
+            except FileNotFoundError:
+                continue
+            if is_symlink_or_reparse(st_item) or not stat.S_ISREG(st_item.st_mode):
+                raise RuntimeError(f"可吊销凭据路径为符号链接或非普通文件，已拒绝清理：{os.path.join(data_dir, name)}")
+            _unlink_at(data_dir, name, dir_fd)
+            removed.append(name)
+        if dir_fd is not None:
+            os.fsync(dir_fd)
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
+    print(json.dumps({"removed": removed}))
+
+
 def main():
     if len(sys.argv) < 2:
         raise RuntimeError("缺少子命令")
@@ -610,6 +967,16 @@ def main():
         cmd_materialize_drill(rest)
     elif cmd == "verify-sqlite":
         cmd_verify_sqlite(rest)
+    elif cmd == "export-live-dir":
+        cmd_export_live_dir(rest)
+    elif cmd == "receive-live-dir":
+        cmd_receive_live_dir(rest)
+    elif cmd == "stream-verified-file":
+        cmd_stream_verified_file(rest)
+    elif cmd == "install-file":
+        cmd_install_file(rest)
+    elif cmd == "clean-revocable":
+        cmd_clean_revocable(rest)
     else:
         raise RuntimeError(f"未知子命令：{cmd}")
 
@@ -682,8 +1049,12 @@ fi
 PLATFORM_UNITS=(
   "$SERVICE-backup.timer"
   "$SERVICE-backup.service"
+  "$SERVICE-crowdsec.timer"
+  "$SERVICE-crowdsec.service"
   "$SERVICE-update.path"
+  "$SERVICE-update.service"
   "$SERVICE-import.path"
+  "$SERVICE-import.service"
   "$SERVICE-control.service"
   "$SERVICE-dex.service"
   "$SERVICE-market.service"
@@ -729,43 +1100,102 @@ check_no_overlap_with_prod "$PRE_RESTORE_DIR" '恢复前现场备份目录'
 [[ ! -e "$PRE_RESTORE_DIR" ]] || fail "恢复前现场备份目录已存在，请指定新目录：$PRE_RESTORE_DIR"
 install -d -m 700 -- "$PRE_RESTORE_DIR" || fail "无法创建恢复前现场备份目录：$PRE_RESTORE_DIR"
 
+resolve_uid() {
+  if [[ "$TEST_MODE" == 1 ]]; then
+    id -u
+  elif id -u "$1" >/dev/null 2>&1; then
+    id -u "$1"
+  else
+    printf ''
+  fi
+}
+
+resolve_gid() {
+  if [[ "$TEST_MODE" == 1 ]]; then
+    id -g
+  elif id -g "$1" >/dev/null 2>&1; then
+    id -g "$1"
+  else
+    printf ''
+  fi
+}
+
+service_uid=$(resolve_uid "$SERVICE_USER")
+service_gid=$(resolve_gid "$SERVICE_USER")
+dex_uid=$(resolve_uid "$DEX_USER")
+dex_gid=$(resolve_gid "$DEX_USER")
+market_uid=$(resolve_uid "$MARKET_USER")
+market_gid=$(resolve_gid "$MARKET_USER")
+
+# Runs restore_helper.py as the given service account without exposing root-private work_dir.
+# Pass stdin_mode=pipe when the caller pipes payload data on stdin (uses python -c),
+# or stdin_mode=file when stdin is unused (redirects helper_py onto fd 0).
+run_py_as_owner() {
+  local owner_user=$1 owner_uid=$2 owner_gid=$3 stdin_mode=$4
+  shift 4
+  if [[ "$TEST_MODE" == 1 ]]; then
+    if [[ "$stdin_mode" == pipe ]]; then
+      (cd / && env -i PATH="$PATH" "$PYTHON_BIN" -I -B "$helper_py" "$@")
+    else
+      (cd / && env -i PATH="$PATH" "$PYTHON_BIN" -I -B - "$@" <"$helper_py")
+    fi
+    return
+  fi
+  if [[ "$stdin_mode" == pipe ]]; then
+    local py_src
+    py_src=$(cat "$helper_py")
+    if command -v setpriv >/dev/null; then
+      (cd / && env -i PATH="$CLEAN_PATH" setpriv --reuid="$owner_uid" --regid="$owner_gid" --clear-groups --no-new-privs -- "$PYTHON_BIN" -I -B -c "$py_src" "$@")
+    else
+      (cd / && env -i PATH="$CLEAN_PATH" runuser -u "$owner_user" -- "$PYTHON_BIN" -I -B -c "$py_src" "$@")
+    fi
+  else
+    if command -v setpriv >/dev/null; then
+      (cd / && env -i PATH="$CLEAN_PATH" setpriv --reuid="$owner_uid" --regid="$owner_gid" --clear-groups --no-new-privs -- "$PYTHON_BIN" -I -B - "$@" <"$helper_py")
+    else
+      (cd / && env -i PATH="$CLEAN_PATH" runuser -u "$owner_user" -- "$PYTHON_BIN" -I -B - "$@" <"$helper_py")
+    fi
+  fi
+}
+
 snapshot_live_dir() {
-  local group=$1 src=$2 dst f base
+  local group=$1 src=$2 owner_user=$3 owner_uid=$4 owner_gid=$5 dst uid_spec deny_writers=0
   dst="$PRE_RESTORE_DIR/$group"
   [[ -e "$src" || -L "$src" ]] || return 0
   [[ ! -L "$src" && -d "$src" ]] || fail "生产目录不能是符号链接：$src"
-  install -d -m 700 -- "$dst" || fail "无法创建现场子目录：$dst"
-  shopt -s nullglob dotglob
-  for f in "$src"/*; do
-    base=$(basename -- "$f")
-    [[ "$base" != '.' && "$base" != '..' ]] || continue
-    [[ ! -L "$f" ]] || fail "生产目录内存在符号链接，已拒绝覆盖：$f"
-    [[ -f "$f" ]] || continue
-    [[ "$(stat -c %h -- "$f")" == 1 ]] || fail "生产目录内存在多硬链接文件，已拒绝覆盖：$f"
-    install -m 600 -- "$f" "$dst/$base" || fail "备份当前生产文件失败：$f"
-    sync "$dst/$base" || fail "同步现场文件失败：$dst/$base"
-  done
-  shopt -u nullglob dotglob
-  sync "$dst" || fail "同步现场目录失败：$dst"
+  if [[ "$group" == conf ]]; then
+    deny_writers=1
+    if [[ "$TEST_MODE" == 1 ]]; then uid_spec=$(id -u); else uid_spec="0${service_uid:+,$service_uid}"; fi
+    run_py export-live-dir "$src" "$uid_spec" "$deny_writers" | run_py receive-live-dir "$dst" >/dev/null || \
+      fail "备份当前生产配置现场失败：$src"
+  elif [[ "$group" == dex-conf ]]; then
+    deny_writers=1
+    if [[ "$TEST_MODE" == 1 ]]; then uid_spec=$(id -u); else uid_spec='0'; fi
+    run_py export-live-dir "$src" "$uid_spec" "$deny_writers" | run_py receive-live-dir "$dst" >/dev/null || \
+      fail "备份当前 DEX 配置现场失败：$src"
+  else
+    [[ -n "$owner_uid" && -n "$owner_gid" ]] || fail "生产目录 $src 存在，但对应的系统账户 $owner_user 不存在"
+    uid_spec=$owner_uid
+    run_py_as_owner "$owner_user" "$owner_uid" "$owner_gid" file export-live-dir "$src" "$uid_spec" 0 \
+      | run_py receive-live-dir "$dst" >/dev/null || fail "备份当前生产数据现场失败：$src"
+  fi
 }
 
-snapshot_live_dir conf "$CONF_DIR"
-snapshot_live_dir dex-conf "$DEX_CONF_DIR"
-snapshot_live_dir data "$DATA_DIR"
-snapshot_live_dir dex-state "$DEX_STATE"
-snapshot_live_dir market-state "$MARKET_STATE"
+snapshot_live_dir conf "$CONF_DIR" root 0 0
+snapshot_live_dir dex-conf "$DEX_CONF_DIR" root 0 0
+snapshot_live_dir data "$DATA_DIR" "$SERVICE_USER" "$service_uid" "$service_gid"
+snapshot_live_dir dex-state "$DEX_STATE" "$DEX_USER" "$dex_uid" "$dex_gid"
+snapshot_live_dir market-state "$MARKET_STATE" "$MARKET_USER" "$market_uid" "$market_gid"
 sync "$PRE_RESTORE_DIR" || fail "同步恢复前现场目录失败：$PRE_RESTORE_DIR"
 log "已保留恢复前生产现场：$PRE_RESTORE_DIR"
 
 ensure_prod_dir() {
-  local dir=$1 mode=$2 owner=$3 group=$4
+  local dir=$1 mode=$2 owner=$3 group=$4 expected_uid=''
   [[ ! -L "$dir" ]] || fail "目标生产目录不能是符号链接：$dir"
   if [[ -d "$dir" ]]; then
     if [[ "$TEST_MODE" != 1 ]]; then
-      chown -h "$owner:$group" "$dir" || fail "无法还原目录属主：$dir"
-    fi
-    if [[ "$dir" != "$DEX_CONF_DIR" ]]; then
-      chmod "$mode" "$dir" || fail "无法还原目录权限：$dir"
+      expected_uid=$(id -u "$owner") || fail "缺少系统账户：$owner"
+      [[ "$(stat -c %u -- "$dir")" == "$expected_uid" ]] || fail "已有目标生产目录 $dir 属主不是 $owner，已拒绝接管（现场保留在 $PRE_RESTORE_DIR）"
     fi
     return 0
   fi
@@ -788,23 +1218,34 @@ with open(sys.argv[2], "w", encoding="utf-8") as fh:
         fh.write(f"{e['path']}\t{e['group']}\t{e['name']}\t{e['kind']}\t{e['ownerRole']}\t{tables}\n")
 PY
 
-role_owner() {
+role_uid_gid() {
   case "$1" in
-    root) printf 'root:root' ;;
-    service) printf '%s:%s' "$SERVICE_USER" "$SERVICE_USER" ;;
-    dex) printf '%s:%s' "$DEX_USER" "$DEX_USER" ;;
-    market) printf '%s:%s' "$MARKET_USER" "$MARKET_USER" ;;
+    root) printf '0\t0' ;;
+    service) [[ -n "$service_uid" && -n "$service_gid" ]] || fail "缺少系统账户：$SERVICE_USER"; printf '%s\t%s' "$service_uid" "$service_gid" ;;
+    dex) [[ -n "$dex_uid" && -n "$dex_gid" ]] || fail "缺少系统账户：$DEX_USER"; printf '%s\t%s' "$dex_uid" "$dex_gid" ;;
+    market) [[ -n "$market_uid" && -n "$market_gid" ]] || fail "缺少系统账户：$MARKET_USER"; printf '%s\t%s' "$market_uid" "$market_gid" ;;
     *) fail "未知文件归属角色：$1" ;;
   esac
 }
 
 group_target_dir() {
+  local grp
   case "$1" in
     conf) ensure_prod_dir "$CONF_DIR" 750 root "$SERVICE_USER"; printf '%s' "$CONF_DIR" ;;
     dex-conf) ensure_prod_dir "$DEX_CONF_DIR" 755 root root; printf '%s' "$DEX_CONF_DIR" ;;
     data) ensure_prod_dir "$DATA_DIR" 700 "$SERVICE_USER" "$SERVICE_USER"; printf '%s' "$DATA_DIR" ;;
-    dex-state) ensure_prod_dir "$DEX_STATE" 700 "$DEX_USER" "$DEX_USER"; printf '%s' "$DEX_STATE" ;;
-    market-state) ensure_prod_dir "$MARKET_STATE" 700 "$MARKET_USER" "$MARKET_USER"; printf '%s' "$MARKET_STATE" ;;
+    dex-state)
+      grp=$DEX_USER
+      if [[ "$TEST_MODE" != 1 ]] && getent group "$DEX_IPC_GROUP" >/dev/null 2>&1; then grp=$DEX_IPC_GROUP; fi
+      ensure_prod_dir "$DEX_STATE" 700 "$DEX_USER" "$grp"
+      printf '%s' "$DEX_STATE"
+      ;;
+    market-state)
+      grp=$MARKET_USER
+      if [[ "$TEST_MODE" != 1 ]] && getent group "$MARKET_IPC_GROUP" >/dev/null 2>&1; then grp=$MARKET_IPC_GROUP; fi
+      ensure_prod_dir "$MARKET_STATE" 700 "$MARKET_USER" "$grp"
+      printf '%s' "$MARKET_STATE"
+      ;;
     *) fail "未知目标分组：$1" ;;
   esac
 }
@@ -813,21 +1254,16 @@ verify_restored_sqlite() {
   local owner_role=$1 db_path=$2 expected_tables=$3 user uid gid
   if [[ "$TEST_MODE" == 1 ]]; then
     run_py verify-sqlite "$db_path" "$expected_tables" >/dev/null
-    return $?
+    return
   fi
   case "$owner_role" in
-    service) user=$SERVICE_USER ;;
-    dex) user=$DEX_USER ;;
-    market) user=$MARKET_USER ;;
-    *) user=root ;;
+    service) user=$SERVICE_USER uid=$service_uid gid=$service_gid ;;
+    dex) user=$DEX_USER uid=$dex_uid gid=$dex_gid ;;
+    market) user=$MARKET_USER uid=$market_uid gid=$market_gid ;;
+    *) user=root uid=0 gid=0 ;;
   esac
-  uid=$(id -u "$user") || return 1
-  gid=$(id -g "$user") || return 1
-  if command -v setpriv >/dev/null; then
-    (cd / && env -i PATH="$CLEAN_PATH" setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- "$PYTHON_BIN" -I -B - verify-sqlite "$db_path" "$expected_tables" <"$helper_py") >/dev/null
-  else
-    (cd / && env -i PATH="$CLEAN_PATH" runuser -u "$user" -- "$PYTHON_BIN" -I -B - verify-sqlite "$db_path" "$expected_tables" <"$helper_py") >/dev/null
-  fi
+  [[ -n "$uid" && -n "$gid" ]] || return 1
+  run_py_as_owner "$user" "$uid" "$gid" file verify-sqlite "$db_path" "$expected_tables" >/dev/null
 }
 
 restored_sqlite_list="$work_dir/restored-sqlites.tsv"
@@ -838,55 +1274,45 @@ while IFS=$'\t' read -r rel group name kind owner_role table_count; do
   [[ -n "$rel" ]] || continue
   dest_dir=$(group_target_dir "$group")
   src_file="$bundle_dir/$rel"
-  dest_file="$dest_dir/$name"
-  [[ ! -L "$dest_file" ]] || fail "目标路径是符号链接，已停止覆盖：$dest_file（现场保留在 $PRE_RESTORE_DIR）"
+  is_sqlite=0
+  if [[ "$kind" == sqlite ]]; then is_sqlite=1; fi
 
-  tmp_dest=$(mktemp "$dest_dir/.tp-restore.XXXXXXXX") || fail "无法在 $dest_dir 创建临时文件（现场保留在 $PRE_RESTORE_DIR）"
-  if ! cp -- "$src_file" "$tmp_dest" || ! chmod 600 "$tmp_dest"; then
-    rm -f -- "$tmp_dest" 2>/dev/null || true
-    fail "写入临时文件失败：$dest_file（现场保留在 $PRE_RESTORE_DIR）"
-  fi
-  if [[ "$TEST_MODE" != 1 ]]; then
-    owner_spec=$(role_owner "$owner_role")
-    if ! chown -h "$owner_spec" "$tmp_dest"; then
-      rm -f -- "$tmp_dest" 2>/dev/null || true
-      fail "还原属主失败：$dest_file（现场保留在 $PRE_RESTORE_DIR）"
+  if [[ "$group" == conf || "$group" == dex-conf ]]; then
+    dir_uid_arg='0'
+    t_uid=''
+    t_gid=''
+    if [[ "$TEST_MODE" == 1 ]]; then
+      dir_uid_arg=$(id -u)
+    else
+      t_pair=$(role_uid_gid "$owner_role") || fail "缺少系统账户：$owner_role（现场保留在 $PRE_RESTORE_DIR）"
+      IFS=$'\t' read -r t_uid t_gid <<<"$t_pair"
     fi
+    run_py stream-verified-file "$src_file" \
+      | run_py install-file "$dest_dir" "$name" "$is_sqlite" "$dir_uid_arg" 1 "$t_uid" "$t_gid" >/dev/null || \
+      fail "原子恢复配置文件失败：$dest_dir/$name（现场保留在 $PRE_RESTORE_DIR）"
+  else
+    case "$group" in
+      data) g_user=$SERVICE_USER g_uid=$service_uid g_gid=$service_gid ;;
+      dex-state) g_user=$DEX_USER g_uid=$dex_uid g_gid=$dex_gid ;;
+      market-state) g_user=$MARKET_USER g_uid=$market_uid g_gid=$market_gid ;;
+      *) fail "未知数据分组：$group" ;;
+    esac
+    [[ -n "$g_uid" && -n "$g_gid" ]] || fail "缺少系统账户：$g_user（现场保留在 $PRE_RESTORE_DIR）"
+    run_py stream-verified-file "$src_file" \
+      | run_py_as_owner "$g_user" "$g_uid" "$g_gid" pipe install-file "$dest_dir" "$name" "$is_sqlite" "$g_uid" 0 >/dev/null || \
+      fail "原子恢复数据文件失败：$dest_dir/$name（现场保留在 $PRE_RESTORE_DIR）"
   fi
-  # Remove stale SQLite sidecars (-wal / -shm / -journal) BEFORE replacing the main DB so old WAL frames never replay
-  if [[ "$kind" == sqlite ]]; then
-    for suffix in -wal -shm -journal; do
-      sidecar="$dest_file$suffix"
-      if [[ -e "$sidecar" || -L "$sidecar" ]]; then
-        [[ ! -L "$sidecar" && -f "$sidecar" ]] || {
-          rm -f -- "$tmp_dest" 2>/dev/null || true
-          fail "发现异常 SQLite 旁路文件：$sidecar（现场保留在 $PRE_RESTORE_DIR）"
-        }
-        rm -f -- "$sidecar" || {
-          rm -f -- "$tmp_dest" 2>/dev/null || true
-          fail "清理陈旧旁路文件失败：$sidecar"
-        }
-      fi
-    done
-  fi
-  if ! sync "$tmp_dest" || ! mv -Tf -- "$tmp_dest" "$dest_file"; then
-    rm -f -- "$tmp_dest" 2>/dev/null || true
-    fail "原子替换生产文件失败：$dest_file（现场保留在 $PRE_RESTORE_DIR）"
-  fi
-  if [[ "$kind" == sqlite ]]; then
-    printf '%s\t%s\t%s\n' "$owner_role" "$dest_file" "$table_count" >>"$restored_sqlite_list"
+  if ((is_sqlite)); then
+    printf '%s\t%s\t%s\n' "$owner_role" "$dest_dir/$name" "$table_count" >>"$restored_sqlite_list"
   fi
   touched_dirs+=("$dest_dir")
 done <"$apply_entries_tsv"
 
-# L207 safeguard: clear stale revocable session and read-only token files on production restore
+# L207 safeguard: clear all 4 stale revocable session/token files as SERVICE_USER (dir_fd + O_NOFOLLOW)
 if [[ -d "$DATA_DIR" && ! -L "$DATA_DIR" ]]; then
-  for revocable in read-token.json http-session .read-token-start-pending; do
-    rpath="$DATA_DIR/$revocable"
-    if [[ -f "$rpath" && ! -L "$rpath" ]]; then
-      rm -f -- "$rpath" || fail "清理旧会话/令牌文件失败：$rpath"
-    fi
-  done
+  [[ -n "$service_uid" && -n "$service_gid" ]] || fail "缺少系统账户：$SERVICE_USER"
+  run_py_as_owner "$SERVICE_USER" "$service_uid" "$service_gid" file clean-revocable "$DATA_DIR" "$service_uid" >/dev/null || \
+    fail "清理旧会话/令牌文件失败：$DATA_DIR（现场保留在 $PRE_RESTORE_DIR）"
   touched_dirs+=("$DATA_DIR")
 fi
 

@@ -55,6 +55,8 @@ printf 'scrypt:fixture-hash\n' >"$conf_dir/login-password"
 printf 'HTTPS_PROXY=http://127.0.0.1:7890\n' >"$conf_dir/environment"
 printf 'TP_DEX_KEYS=fixture-dex-key\n' >"$dex_conf_dir/keys.env"
 printf 'asset-master-key-bytes\n' >"$data_dir/asset-credential.key"
+hold_name='crossex-koru-deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567.hold'
+: >"$data_dir/$hold_name"
 printf '{"venue":"lighter"}\n' >"$dex_state/live-keys.json"
 printf '{"rank":1}\n' >"$market_state/funding-ranking.json"
 # L207 revocable files that MUST NOT enter the backup archive
@@ -144,7 +146,7 @@ drill_dir="$tmp/drill-1"
 run_restore --drill "$drill_dir" "$archive1" && status=0 || status=$?
 check '--drill 隔离演练通过且生成 600 演练报告' '[[ $status -eq 0 && "$(stat -c %a "$drill_dir")" == 700 && "$(stat -c %a "$drill_dir/drill-report.json")" == 600 && "$(stat -c %a "$drill_dir/data/executor-live.sqlite")" == 600 ]]'
 check '--drill 恢复的 executor-live.sqlite 完整包含未 checkpoint 的 WAL 记录' 'python3 -I -B -c "import sqlite3, sys; rows = sqlite3.connect(sys.argv[1]).execute(\"SELECT id, symbol, qty FROM orders ORDER BY id\").fetchall(); assert rows == [(101, \"CL-USDT\", 42), (102, \"XAU-USDT\", 88)], rows" "$drill_dir/data/executor-live.sqlite"'
-check '--drill 保留资产凭据密钥与 DEX 密钥且排除 L207 可吊销令牌/会话' '[[ -f "$drill_dir/data/asset-credential.key" && -f "$drill_dir/dex-conf/keys.env" && -f "$drill_dir/dex-state/live-keys.json" && ! -e "$drill_dir/data/read-token.json" && ! -e "$drill_dir/data/http-session" && ! -e "$drill_dir/data/access-url" && ! -e "$drill_dir/data/.read-token-start-pending" ]]'
+check '--drill 保留资产凭据密钥、CrossEx .hold 闭锁标记与 DEX 密钥且排除 L207 可吊销令牌/会话' '[[ -f "$drill_dir/data/asset-credential.key" && -f "$drill_dir/data/$hold_name" && -f "$drill_dir/dex-conf/keys.env" && -f "$drill_dir/dex-state/live-keys.json" && ! -e "$drill_dir/data/read-token.json" && ! -e "$drill_dir/data/http-session" && ! -e "$drill_dir/data/access-url" && ! -e "$drill_dir/data/.read-token-start-pending" ]]'
 
 run_restore --drill "$drill_dir" "$archive1" && status=0 || status=$?
 check '--drill 拒绝写入非空目标目录' '[[ $status -ne 0 ]] && grep -q "非空" "$tmp/out"'
@@ -258,14 +260,48 @@ chmod 644 "$rclone_conf"
 PATH="$stub_bin:$PATH" run_backup --config "$remote_conf" --stamp 20261218T050000Z && status=0 || status=$?
 check '异地凭据权限过宽时以退出码 3 失败并保留已落盘的本地归档' '[[ $status -eq 3 && -f "$backup_dir/tp-backup-20261218T050000Z.tar.gz" && -f "$backup_dir/tp-backup-20261218T050000Z.tar.gz.sha256" ]]'
 
-# 7. Controlled production restore (--apply) with pre-restore snapshot & stale WAL / L207 cleanup
-archive_latest="$backup_dir/tp-backup-20261218T050000Z.tar.gz"
+# 6b. rsync over SSH passes UserKnownHostsFile / BatchMode / StrictHostKeyChecking without touching /root/.ssh
+cat >"$stub_bin/rsync" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >"${TP_TEST_RSYNC_LOG:?}"
+SH
+chmod 700 "$stub_bin/rsync"
+known_hosts="$tmp/known_hosts"
+printf 'backup.example.invalid ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITEST\n' >"$known_hosts"
+chmod 600 "$known_hosts"
+rsync_conf="$tmp/rsync.conf"
+cat >"$rsync_conf" <<EOF
+TP_BACKUP_KEEP=5
+TP_BACKUP_REMOTE_MODE=rsync
+TP_BACKUP_REMOTE_DEST=backup@backup.example.invalid:/srv/tp-backups
+TP_BACKUP_RSYNC_KNOWN_HOSTS=$known_hosts
+EOF
+chmod 600 "$rsync_conf"
+rsync_log="$tmp/rsync-args.log"
+TP_TEST_RSYNC_LOG="$rsync_log" PATH="$stub_bin:$PATH" run_backup --config "$rsync_conf" --stamp 20261218T053000Z && status=0 || status=$?
+check 'rsync 远端同步（即使未配私钥）统一强制 BatchMode、StrictHostKeyChecking 与独立 known_hosts' '[[ $status -eq 0 && -f "$rsync_log" ]] && grep -Fq "BatchMode=yes" "$rsync_log" && grep -Fq "StrictHostKeyChecking=yes" "$rsync_log" && grep -Fq "UserKnownHostsFile=$known_hosts" "$rsync_log"'
+
+chmod 666 "$known_hosts"
+TP_TEST_RSYNC_LOG="$rsync_log" PATH="$stub_bin:$PATH" run_backup --config "$rsync_conf" --stamp 20261218T054000Z && status=0 || status=$?
+check 'known_hosts 组/他人可写时 rsync 钩子以退出码 3 失败并保留本地归档' '[[ $status -eq 3 && -f "$backup_dir/tp-backup-20261218T054000Z.tar.gz" ]]'
+
+# 7. Controlled production restore (--apply) with pre-restore snapshot, symlink rejection, & stale WAL / L207 cleanup
+archive_latest="$backup_dir/tp-backup-20261218T054000Z.tar.gz"
 run_restore --apply "$archive_latest" && status=0 || status=$?
 check '--apply 未带 --confirm-restore 时拒绝覆盖生产目录' '[[ $status -eq 2 ]] && grep -q -- "--confirm-restore" "$tmp/out"'
 
-# Mutate production DB (with WAL) and config + plant stale read-token.json
+# Symlink planted in production data dir must fail closed before replacing production files
+ln -s "$conf_dir/config.json" "$data_dir/planted-link"
+run_restore --apply "$archive_latest" --confirm-restore --pre-restore-dir "$tmp/pre-sym-reject" && status=0 || status=$?
+rm -f "$data_dir/planted-link"
+check '--apply 检测到生产目录存在符号链接时拒绝继续（L201）' '[[ $status -ne 0 ]] && grep -q "符号链接" "$tmp/out"'
+
+# Mutate production DB (with WAL) and config + plant stale read-token.json & access-url + delete .hold
 printf '{"mutated":true}\n' >"$conf_dir/config.json"
 printf '{"tokens":[{"id":"stale-token"}]}\n' >"$data_dir/read-token.json"
+printf 'http://127.0.0.1:4720/?token=stale\n' >"$data_dir/access-url"
+rm -f "$data_dir/$hold_name"
 python3 -I -B - "$data_dir/executor-live.sqlite" <<'PY'
 import sqlite3, sys
 c = sqlite3.connect(sys.argv[1])
@@ -278,7 +314,7 @@ c.commit()
 PY
 pre_dir="$tmp/pre-restore-snap"
 run_restore --apply "$archive_latest" --confirm-restore --pre-restore-dir "$pre_dir" && status=0 || status=$?
-check '--apply --confirm-restore 成功恢复生产文件并保留恢复前现场与清理旧 WAL/L207 令牌' '[[ $status -eq 0 && -d "$pre_dir" && "$(stat -c %a "$pre_dir")" == 700 && -f "$pre_dir/conf/config.json" && ! -e "$data_dir/executor-live.sqlite-wal" && ! -e "$data_dir/read-token.json" && "$(stat -c %a "$data_dir/executor-live.sqlite")" == 600 ]] && grep -q "\"mutated\":true" "$pre_dir/conf/config.json" && grep -q "\"port\":4720" "$conf_dir/config.json"'
+check '--apply --confirm-restore 成功恢复生产文件与 .hold、保留现场并清理旧 WAL 与全部 4 个 L207 凭据文件' '[[ $status -eq 0 && -d "$pre_dir" && "$(stat -c %a "$pre_dir")" == 700 && -f "$pre_dir/conf/config.json" && -f "$data_dir/$hold_name" && ! -e "$data_dir/executor-live.sqlite-wal" && ! -e "$data_dir/read-token.json" && ! -e "$data_dir/http-session" && ! -e "$data_dir/access-url" && ! -e "$data_dir/.read-token-start-pending" && "$(stat -c %a "$data_dir/executor-live.sqlite")" == 600 ]] && grep -q "\"mutated\":true" "$pre_dir/conf/config.json" && grep -q "\"port\":4720" "$conf_dir/config.json"'
 check '正式恢复后生产 executor-live.sqlite 回到备份前真实订单行' 'python3 -I -B -c "import sqlite3, sys; rows = sqlite3.connect(sys.argv[1]).execute(\"SELECT id, symbol, qty FROM orders ORDER BY id\").fetchall(); assert rows == [(101, \"CL-USDT\", 42), (102, \"XAU-USDT\", 88)], rows" "$data_dir/executor-live.sqlite"'
 
 # 8. install.sh --enable-backup / --disable-backup idempotency (TP_TEST_MODE=1)
@@ -318,10 +354,21 @@ if [[ -f "$root/web/dist/index.html" && -f "$root/src/core/lighter-signer/lighte
   run_inst --enable-backup --backup-keep 7 && status=0 || status=$?
   check '重复执行 --enable-backup 无变化' '[[ $status -eq 0 ]] && grep -q "无变化" "$tmp/out"'
 
+  # Routine re-run without TP_BACKUP_DIR / TP_BACKUP_CONF_DIR preserves custom backup paths from managed unit
+  TP_TEST_MODE=1 TP_NODE_BIN="$(command -v node)" \
+    TP_APP_DIR="$inst_tmp/opt" TP_CONF_DIR="$inst_tmp/etc" TP_DATA_DIR="$inst_tmp/var" \
+    TP_UNIT_FILE="$inst_tmp/units/trading-platform.service" TP_IMPORT_DIR="$inst_tmp/import" \
+    TP_UPDATE_DIR="$inst_tmp/update" TP_DEX_CONF_DIR="$inst_tmp/etc-dex" \
+    bash "$inst_tmp/pkg/install.sh" --package "$inst_tmp/pkg" >"$tmp/out" 2>&1 && status=0 || status=$?
+  check '常规重装未传 TP_BACKUP_* 时自动沿用已装单元的自定义备份目录与配置目录' '[[ $status -eq 0 ]] && grep -Fq -- "--backup-dir $inst_tmp/backups" "$inst_tmp/units/trading-platform-backup.service" && grep -Fq -- "--optional-config $inst_tmp/etc-backup/backup.conf" "$inst_tmp/units/trading-platform-backup.service"'
+
   printf 'archive-placeholder\n' >"$inst_tmp/backups/tp-backup-20261218T000000Z.tar.gz"
   chmod 600 "$inst_tmp/backups/tp-backup-20261218T000000Z.tar.gz"
   run_inst --disable-backup && status=0 || status=$?
   check 'install.sh --disable-backup 撤下定时单元且保留已有历史归档' '[[ $status -eq 0 && ! -e "$inst_tmp/units/trading-platform-backup.timer" && ! -e "$inst_tmp/units/trading-platform-backup.service" && -f "$inst_tmp/backups/tp-backup-20261218T000000Z.tar.gz" ]]'
+
+  run_inst --package "$inst_tmp/pkg" && status=0 || status=$?
+  check '--disable-backup 后常规重装保持停用，不因残留 backup.conf 自动重开' '[[ $status -eq 0 && ! -e "$inst_tmp/units/trading-platform-backup.timer" && -f "$inst_tmp/etc-backup/backup.conf" ]]'
 fi
 
 if ((failures > 0)); then

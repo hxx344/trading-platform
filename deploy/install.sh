@@ -108,6 +108,8 @@ if [[ "$TEST_MODE" == 1 && -z "${TP_BACKUP_DIR:-}" ]]; then BACKUP_DIR="$APP_DIR
 if [[ "$TEST_MODE" == 1 && -z "${TP_BACKUP_CONF_DIR:-}" ]]; then BACKUP_CONF_DIR="$CONF_DIR-backup"; fi
 backup_dir_explicit=0
 if [[ -n "${TP_BACKUP_DIR:-}" ]]; then backup_dir_explicit=1; fi
+backup_conf_explicit=0
+if [[ -n "${TP_BACKUP_CONF_DIR:-}" ]]; then backup_conf_explicit=1; fi
 UNIT_DIR=$(dirname "$UNIT_FILE")
 IMPORT_UNITS=("$SERVICE-import.path" "$SERVICE-import.service")
 # Each root helper watches its service account's private handoff, the trading import queue and the control update queue.
@@ -791,21 +793,14 @@ fi
 installed_sha=$(cat "$installed_root/.package-sha256" 2>/dev/null || true)
 keep_installed=0
 if [[ -z "$version$package_dir" && "$installed_sha" =~ ^[a-f0-9]{64}$ ]]; then
-  if ((set_password || token_revocation_pending)) || { ((watch_change)) && [[ -f "$APP_DIR/current/src/service/watch-config.ts" ]]; } ||
-     { ((mev_change)) && [[ -f "$APP_DIR/current/src/service/mev-setup.ts" ]]; }; then keep_installed=1; fi
-  # Turning the module on needs a release that has it: an installed one from before it existed takes the latest.
+  if ((set_password || token_revocation_pending || watch_change || mev_change || dex_keys_change || backup_change)); then keep_installed=1; fi
+  # Monotonic downgrade: any requested feature missing from the installed release (or an import) forces an upgrade.
+  if ((import_workbench)); then keep_installed=0; fi
+  if ((watch_change)) && [[ ! -f "$APP_DIR/current/src/service/watch-config.ts" ]]; then keep_installed=0; fi
   if ((set_mev)) && [[ ! -f "$APP_DIR/current/src/service/mev-setup.ts" ]]; then keep_installed=0; fi
   if ((set_mev_remote)) && ! grep -q -- '--worker-url' "$APP_DIR/current/src/service/mev-setup.ts" 2>/dev/null; then keep_installed=0; fi
-  # Turning it off never changes the release: on one from before the module there is nothing to remove.
-  if ((unset_mev)); then keep_installed=1; fi
-  # The venue accounts follow the same rule: keep the installed release when it can hold them, removal never moves it.
-  if ((set_dex_keys)); then if [[ -f "$installed_root/src/dex/keys-setup.ts" ]]; then keep_installed=1; else keep_installed=0; fi; fi
-  if ((unset_dex_keys)); then keep_installed=1; fi
-  if ((enable_backup)); then
-    if [[ -f "$installed_root/deploy/backup.sh" && -f "$installed_root/deploy/$SERVICE-backup.service" && -f "$installed_root/deploy/$SERVICE-backup.timer" ]]; then keep_installed=1
-    else keep_installed=0; fi
-  fi
-  if ((disable_backup)); then keep_installed=1; fi
+  if ((set_dex_keys)) && [[ ! -f "$installed_root/src/dex/keys-setup.ts" ]]; then keep_installed=0; fi
+  if ((enable_backup)) && [[ ! -f "$installed_root/deploy/backup.sh" || ! -f "$installed_root/deploy/$SERVICE-backup.service" || ! -f "$installed_root/deploy/$SERVICE-backup.timer" ]]; then keep_installed=0; fi
 fi
 if ((keep_installed)); then
   expected=$installed_sha
@@ -2453,15 +2448,25 @@ JS
   return 1
 }
 reconcile_backup() {
-  local target=$1 backup_unit="$SERVICE-backup" unit modified=0 fragment
-  local managed_present=0 has_assets=0 expected_uid=0 existing_backup_dir=''
+  local target=$1 reconcile_mode=${2:-apply} backup_unit="$SERVICE-backup" unit modified=0 fragment
+  local managed_present=0 has_assets=0 expected_uid=0 existing_backup_dir='' existing_backup_conf=''
+  local req_enable=$enable_backup req_disable=$disable_backup req_keep=$backup_keep_arg
+  local req_dir_explicit=$backup_dir_explicit req_conf_explicit=$backup_conf_explicit
+  if [[ "$reconcile_mode" == rollback ]]; then
+    # Automatic rollback after a failed candidate must not apply the failed command's backup toggle/overrides.
+    req_enable=0
+    req_disable=0
+    req_keep=''
+    req_dir_explicit=0
+    req_conf_explicit=0
+  fi
   [[ "$TEST_MODE" != 1 ]] || expected_uid=$(id -u)
   for unit in "$backup_unit.service" "$backup_unit.timer"; do
     if is_unit_masked "$unit"; then
       if [[ "$TEST_MODE" != 1 ]] && systemctl is-active --quiet "$unit" 2>/dev/null; then
         steady systemctl stop "$unit" || true
       fi
-      if ((enable_backup || disable_backup)) || [[ -e "$UNIT_DIR/$unit" || -L "$UNIT_DIR/$unit" ]]; then
+      if ((req_enable || req_disable)) || [[ -e "$UNIT_DIR/$unit" || -L "$UNIT_DIR/$unit" ]]; then
         skipped+=("自动备份（$unit 已被屏蔽，保留 mask）")
       fi
       return 0
@@ -2471,7 +2476,7 @@ reconcile_backup() {
     if [[ "$TEST_MODE" != 1 ]]; then
       fragment=$(systemctl show -p FragmentPath --value "$unit" 2>/dev/null || true)
       if [[ -n "$fragment" && "$fragment" != "$UNIT_DIR/$unit" ]]; then
-        if ((enable_backup || disable_backup)); then skipped+=("自动备份（保留已有同名单元 $unit）"); fi
+        if ((req_enable || req_disable)); then skipped+=("自动备份（保留已有同名单元 $unit）"); fi
         return 0
       fi
     fi
@@ -2479,18 +2484,18 @@ reconcile_backup() {
       if owned_backup_unit "$UNIT_DIR/$unit"; then
         managed_present=1
       else
-        if ((enable_backup || disable_backup)); then skipped+=("自动备份（保留已有同名单元 $unit）"); fi
+        if ((req_enable || req_disable)); then skipped+=("自动备份（保留已有同名单元 $unit）"); fi
         return 0
       fi
     fi
   done
-  if ((!enable_backup && !disable_backup && !managed_present)); then
+  if ((!req_enable && !req_disable && !managed_present)); then
     return 0
   fi
   if [[ -f "$target/deploy/backup.sh" && -f "$target/deploy/$backup_unit.service" && -f "$target/deploy/$backup_unit.timer" ]]; then
     has_assets=1
   fi
-  if ((disable_backup || !has_assets)); then
+  if ((req_disable || !has_assets)); then
     if ((managed_present)); then
       if [[ "$TEST_MODE" != 1 ]]; then
         if [[ -e "$UNIT_DIR/$backup_unit.timer" ]]; then steady systemctl disable --now --quiet "$backup_unit.timer" || return 1; fi
@@ -2499,18 +2504,24 @@ reconcile_backup() {
       rm -f -- "$UNIT_DIR/$backup_unit.timer" "$UNIT_DIR/$backup_unit.service" || return 1
       if [[ "$TEST_MODE" != 1 ]]; then steady systemctl daemon-reload || return 1; fi
       changes+=('已停用并撤下自动备份定时单元（已有备份归档已保留）')
-    elif ((disable_backup)); then
+    elif ((req_disable)); then
       skipped+=('自动备份（本来就未启用）')
     fi
     return 0
   fi
-  if ((!backup_dir_explicit)) && owned_backup_unit "$UNIT_DIR/$backup_unit.service"; then
-    existing_backup_dir=$(installed_unit_path "$UNIT_DIR/$backup_unit.service" --backup-dir 2>/dev/null || true)
-    if [[ -n "$existing_backup_dir" ]]; then BACKUP_DIR=$existing_backup_dir; fi
+  if owned_backup_unit "$UNIT_DIR/$backup_unit.service"; then
+    if ((!req_dir_explicit)); then
+      existing_backup_dir=$(installed_unit_path "$UNIT_DIR/$backup_unit.service" --backup-dir 2>/dev/null || true)
+      if [[ -n "$existing_backup_dir" ]]; then BACKUP_DIR=$existing_backup_dir; fi
+    fi
+    if ((!req_conf_explicit)); then
+      existing_backup_conf=$(installed_unit_path "$UNIT_DIR/$backup_unit.service" --optional-config /backup.conf 2>/dev/null || true)
+      if [[ -n "$existing_backup_conf" ]]; then BACKUP_CONF_DIR=$existing_backup_conf; fi
+    fi
   fi
   validate_backup_paths || return 1
   ensure_private_backup_dir "$BACKUP_DIR" || return 1
-  if [[ -n "$backup_keep_arg" ]]; then
+  if [[ -n "$req_keep" ]]; then
     update_backup_keep_conf || return 1
   fi
   for unit in "$backup_unit.service" "$backup_unit.timer"; do
@@ -2567,7 +2578,7 @@ else
       finish_password_revocation
       save_record "$fallback" || fail '已切回上一版，但无法保存部署状态。'
       reconcile_crowdsec "$previous_dir" || log '拦截统计单元恢复失败，请重跑安装器'
-      reconcile_backup "$previous_dir" || log '自动备份单元恢复失败，请重跑安装器'
+      reconcile_backup "$previous_dir" rollback || log '自动备份单元恢复失败，请重跑安装器'
       if [[ "$TEST_MODE" != 1 ]]; then ensure_import_path "$previous_dir"; fi
       if [[ "$(read_value "$fallback/dex-mode")" == external ]]; then
         fail "新版本 $new_version 启动失败，已回退到 $previous_version，平台 DEX 保持待机；请核实外部原型状态后重新执行安装"

@@ -54,6 +54,7 @@ REMOTE_MODE=${TP_BACKUP_REMOTE_MODE:-off}
 REMOTE_DEST=${TP_BACKUP_REMOTE_DEST:-}
 RCLONE_CONFIG=${TP_BACKUP_RCLONE_CONFIG:-/etc/trading-platform-backup/rclone.conf}
 RSYNC_SSH_KEY=${TP_BACKUP_RSYNC_SSH_KEY:-}
+RSYNC_KNOWN_HOSTS=${TP_BACKUP_RSYNC_KNOWN_HOSTS:-/etc/trading-platform-backup/known_hosts}
 REMOTE_TIMEOUT=${TP_BACKUP_REMOTE_TIMEOUT:-300}
 WORK_TMPDIR=${TP_BACKUP_WORK_TMPDIR:-}
 TEST_MODE=${TP_TEST_MODE:-0}
@@ -132,6 +133,23 @@ check_private_root_file() {
   fi
 }
 
+check_trusted_root_file() {
+  local file=$1 label=$2 expected_uid
+  expected_uid=$(id -u)
+  if [[ -L "$file" || ! -f "$file" ]]; then
+    printf '[tp-backup] %s 须为普通文件且不能是符号链接：%s\n' "$label" "$file" >&2
+    return 1
+  fi
+  if [[ "$(stat -c '%u:%h' -- "$file")" != "$expected_uid:1" ]]; then
+    printf '[tp-backup] %s 须由当前管理账户所有且只有一个硬链接：%s\n' "$label" "$file" >&2
+    return 1
+  fi
+  if ! mode_denies_other_writers "$file"; then
+    printf '[tp-backup] %s 不允许组和其他人可写：%s\n' "$label" "$file" >&2
+    return 1
+  fi
+}
+
 load_backup_conf() {
   local conf=$1 line key val
   if [[ ! -e "$conf" && ! -L "$conf" ]]; then
@@ -162,6 +180,7 @@ load_backup_conf() {
       TP_BACKUP_REMOTE_DEST) REMOTE_DEST=$val ;;
       TP_BACKUP_RCLONE_CONFIG) RCLONE_CONFIG=$val ;;
       TP_BACKUP_RSYNC_SSH_KEY) RSYNC_SSH_KEY=$val ;;
+      TP_BACKUP_RSYNC_KNOWN_HOSTS) RSYNC_KNOWN_HOSTS=$val ;;
       TP_BACKUP_REMOTE_TIMEOUT) REMOTE_TIMEOUT=$val ;;
       TP_BACKUP_WORK_TMPDIR) WORK_TMPDIR=$val ;;
       *) fail "备份配置文件包含不支持的配置项：$key" ;;
@@ -232,7 +251,8 @@ flock -n 9 || fail '另一个备份进程正在运行，本次已退出'
 
 archive_tmp=''
 sha_tmp=''
-work_dir=$(mktemp -d "${TMPDIR:-/tmp}/tp-backup-work.XXXXXXXX") || fail '无法创建私有暂存目录'
+work_base="${WORK_TMPDIR:-${TMPDIR:-/tmp}}"
+work_dir=$(mktemp -d "$work_base/tp-backup-work.XXXXXXXX") || fail "无法在 $work_base 创建私有暂存目录"
 chmod 700 "$work_dir" || fail '无法设置暂存目录权限'
 cleanup() {
   trap '' INT TERM HUP
@@ -422,8 +442,11 @@ def cmd_scan_group(args):
                 wanted[fixed] = (kind, role)
 
         cfg_path = os.path.join(src_dir, "config.json")
+        cfg_uid = None
+        custom_secrets = set()
         if "config.json" in wanted:
-            fd, _ = open_regular_nofollow(cfg_path, expected_uids=expected_uids, max_bytes=MAX_CONFIG_BYTES)
+            fd, st_cfg = open_regular_nofollow(cfg_path, expected_uids=expected_uids, max_bytes=MAX_CONFIG_BYTES)
+            cfg_uid = st_cfg.st_uid
             try:
                 raw = os.read(fd, MAX_CONFIG_BYTES + 1)
             finally:
@@ -442,12 +465,14 @@ def cmd_scan_group(args):
                     sec_name = os.path.basename(norm_sec)
                     if (
                         sec_name not in wanted
+                        and sec_name not in ("config.json", "secrets.json", "login-password", "environment")
                         and SAFE_FILENAME_RE.match(sec_name)
                         and not sec_name.endswith(".example.json")
                     ):
                         full_sec = os.path.join(src_dir, sec_name)
                         if os.path.exists(full_sec) or os.path.islink(full_sec):
                             wanted[sec_name] = ("secret", "service")
+                            custom_secrets.add(sec_name)
                 else:
                     warnings.append(
                         "config.json 中的 secretsFile 位于配置目录之外，出于安全边界未自动纳入备份，请管理员单独备份该文件"
@@ -456,13 +481,17 @@ def cmd_scan_group(args):
         for name in sorted(wanted):
             kind, role = wanted[name]
             full = os.path.join(src_dir, name)
-            file_uids = (
-                frozenset({0})
-                if (role == "root" and expected_uids is not None and 0 in expected_uids)
-                else expected_uids
-            )
-            fd, _ = open_regular_nofollow(full, expected_uids=file_uids, max_bytes=MAX_CONFIG_BYTES)
+            if role == "root" and expected_uids is not None and 0 in expected_uids:
+                file_uids = frozenset({0})
+            elif name in custom_secrets and expected_uids is not None and cfg_uid is not None and cfg_uid != 0:
+                # L201 / install.sh:1129: service-owned config.json must never nominate a root-owned file as secretsFile
+                file_uids = frozenset({cfg_uid})
+            else:
+                file_uids = expected_uids
+            fd, st_entry = open_regular_nofollow(full, expected_uids=file_uids, max_bytes=MAX_CONFIG_BYTES)
             os.close(fd)
+            if name in custom_secrets and is_posix() and expected_uids is not None and cfg_uid == 0 and st_entry.st_uid == 0:
+                role = "root"
             entries.append({"name": name, "kind": kind, "ownerRole": role})
 
     elif group == "dex-conf":
@@ -489,7 +518,7 @@ def cmd_scan_group(args):
                     continue
                 verify_sqlite_sidecars(full, expected_uids)
                 entries.append({"name": name, "kind": "sqlite", "ownerRole": owner_role})
-            elif name.endswith((".key", ".json")) or name in (
+            elif name.endswith((".key", ".json", ".hold")) or name in (
                 "var-screener-retry-at",
                 "var-screener-retry-at-handoff",
             ):
@@ -526,7 +555,10 @@ def cmd_snapshot_sqlite(args):
     fd_check, _ = open_regular_nofollow(src_path, expected_uids=expected_uids)
     os.close(fd_check)
 
-    tmp_base = work_tmpdir or tempfile.gettempdir()
+    if work_tmpdir and os.path.isdir(work_tmpdir) and not os.path.islink(work_tmpdir) and os.access(work_tmpdir, os.W_OK | os.X_OK):
+        tmp_base = work_tmpdir
+    else:
+        tmp_base = tempfile.gettempdir()
     ensure_free_space(tmp_base, total_size)
     snap_dir = tempfile.mkdtemp(prefix="tp-snap-", dir=tmp_base)
     try:
@@ -720,6 +752,7 @@ def cmd_pack_archive(args):
         raise RuntimeError(f"打包目录无效：{bundle_dir}")
 
     rel_files = []
+    total_payload_bytes = 0
     for root, dirs, files in os.walk(bundle_dir):
         dirs.sort()
         files.sort()
@@ -736,6 +769,9 @@ def cmd_pack_archive(args):
                 raise RuntimeError(f"暂存目录包含非法文件：{p}")
             rel = os.path.relpath(p, bundle_dir).replace(os.sep, "/")
             rel_files.append((rel, p))
+            total_payload_bytes += st.st_size
+
+    ensure_free_space(os.path.dirname(os.path.abspath(out_archive_tmp)), total_payload_bytes)
 
     rel_files.sort(key=lambda item: item[0])
     sums_lines = [f"{sha256_file(p)}  {rel}\n" for rel, p in rel_files]
@@ -1018,8 +1054,16 @@ PARSE_SCAN_PY
           | run_as_root_py receive-stream "$dst_path"
       ) || fail "SQLite 在线快照失败：$src_dir/$name"
     elif [[ "$group" == conf || "$group" == dex-conf ]]; then
+      local stream_uids=$uid_spec
+      if [[ "$TEST_MODE" != 1 ]]; then
+        if [[ "$owner_role" == root ]]; then
+          stream_uids='0'
+        elif [[ "$group" == conf && "$name" != config.json && "$name" != secrets.json && "$name" != login-password && -n "$service_uid" ]]; then
+          stream_uids=$service_uid
+        fi
+      fi
       meta_json=$(
-        run_as_root_py stream-file "$src_dir/$name" "$uid_spec" 1048576 \
+        run_as_root_py stream-file "$src_dir/$name" "$stream_uids" 1048576 \
           | run_as_root_py receive-stream "$dst_path"
       ) || fail "读取配置文件失败：$src_dir/$name"
     else
@@ -1168,12 +1212,24 @@ sync_remote() {
       ;;
     rsync)
       command -v rsync >/dev/null || { printf '[tp-backup] 异地同步失败：缺少 rsync 命令\n' >&2; return 1; }
-      if [[ -n "$RSYNC_SSH_KEY" ]]; then
-        [[ "$RSYNC_SSH_KEY" =~ ^/[A-Za-z0-9._/+-]+$ ]] || { printf '[tp-backup] 异地同步失败：SSH 私钥路径含非法字符\n' >&2; return 1; }
-        check_private_root_file "$RSYNC_SSH_KEY" 'rsync SSH 私钥' || return 1
+      local use_ssh=0 ssh_cmd=''
+      if [[ -n "$RSYNC_SSH_KEY" ]] || [[ "$REMOTE_DEST" == *:* && "$REMOTE_DEST" != *::* ]]; then
+        use_ssh=1
+      fi
+      if ((use_ssh)); then
+        [[ -n "$RSYNC_KNOWN_HOSTS" && "$RSYNC_KNOWN_HOSTS" =~ ^/[A-Za-z0-9._/+-]+$ ]] || {
+          printf '[tp-backup] 异地同步失败：TP_BACKUP_RSYNC_KNOWN_HOSTS 须为规范绝对路径\n' >&2
+          return 1
+        }
+        check_trusted_root_file "$RSYNC_KNOWN_HOSTS" 'rsync known_hosts 文件' || return 1
+        ssh_cmd="ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RSYNC_KNOWN_HOSTS"
+        if [[ -n "$RSYNC_SSH_KEY" ]]; then
+          [[ "$RSYNC_SSH_KEY" =~ ^/[A-Za-z0-9._/+-]+$ ]] || { printf '[tp-backup] 异地同步失败：SSH 私钥路径含非法字符\n' >&2; return 1; }
+          check_private_root_file "$RSYNC_SSH_KEY" 'rsync SSH 私钥' || return 1
+          ssh_cmd="ssh -i $RSYNC_SSH_KEY -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RSYNC_KNOWN_HOSTS"
+        fi
         timeout --kill-after=10 "$REMOTE_TIMEOUT" rsync -a --chmod=F600 --timeout=60 \
-          -e "ssh -i $RSYNC_SSH_KEY -o BatchMode=yes -o StrictHostKeyChecking=yes" \
-          -- "$final_archive" "$final_sha" "$REMOTE_DEST" || return 1
+          -e "$ssh_cmd" -- "$final_archive" "$final_sha" "$REMOTE_DEST" || return 1
       else
         timeout --kill-after=10 "$REMOTE_TIMEOUT" rsync -a --chmod=F600 --timeout=60 \
           -- "$final_archive" "$final_sha" "$REMOTE_DEST" || return 1

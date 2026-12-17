@@ -3,7 +3,8 @@
 // so rolling back to v0.307.1 is completely lossless. Never returns absolute paths, hostnames, PIDs, or credentials.
 import { readdir, stat } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import type { StatementSync } from 'node:sqlite';
+import { openManagedSqlite } from '../core/sqlite-base.ts';
 import type { HostStatus } from '../host-status.ts';
 import type { PerpetualStatusView } from '../monitor/perpetual.ts';
 import { redactDiagnostic } from '../redact-diagnostic.ts';
@@ -731,14 +732,10 @@ export function openMetricsHistory({
   now?: () => number;
   log?: (line: string) => void;
 }) {
-  const db = new DatabaseSync(file);
-  try {
-    db.exec(`PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = NORMAL;
-      PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};
-      PRAGMA journal_size_limit = 4194304;
-      PRAGMA cache_size = -512;
-      PRAGMA temp_store = FILE;
+  const managed = openManagedSqlite(file, {
+    busyTimeoutMs: BUSY_TIMEOUT_MS,
+    cacheSize: -512,
+    initSql: `
       CREATE TABLE IF NOT EXISTS metrics_samples (
         ts INTEGER PRIMARY KEY,
         cpu_pct REAL,
@@ -764,11 +761,9 @@ export function openMetricsHistory({
         ws_total_venues INTEGER,
         sqlite_total_bytes INTEGER NOT NULL DEFAULT 0,
         sqlite_top_json TEXT
-      );`);
-  } catch (error) {
-    db.close();
-    throw error;
-  }
+      );`,
+  });
+  const db = managed.db;
 
   const upsertStmt: StatementSync = db.prepare(`INSERT INTO metrics_samples (
       ts, cpu_pct, mem_used_pct, mem_avail_bytes, disk_used_pct,
@@ -833,8 +828,7 @@ export function openMetricsHistory({
     const restJson = Object.keys(cleanRest).length ? JSON.stringify(cleanRest) : null;
     const topJson = safeTop.length ? JSON.stringify(safeTop) : null;
     try {
-      db.exec('BEGIN IMMEDIATE');
-      try {
+      managed.withImmediateTransaction(() => {
         upsertStmt.run(
           ts,
           numOrNull(sample.cpuPct),
@@ -862,11 +856,7 @@ export function openMetricsHistory({
           topJson,
         );
         if (ts < prunedAt || ts - prunedAt >= PRUNE_EVERY_MS) prune(ts);
-        db.exec('COMMIT');
-      } catch (error) {
-        if (db.isTransaction) try { db.exec('ROLLBACK'); } catch { /* ignore */ }
-        throw error;
-      }
+      });
       if (failingSince !== null) {
         log('时序指标历史库已恢复写入');
         failingSince = null;
@@ -969,18 +959,18 @@ export function openMetricsHistory({
     query,
     prune,
     pragmas() {
-      const readVal = (sql: string, key: string) => (db.prepare(sql).get() as Record<string, unknown> | undefined)?.[key];
+      const summary = managed.pragmaSummary();
       return {
-        journalMode: String(readVal('PRAGMA journal_mode', 'journal_mode') ?? '').toLowerCase(),
-        journalSizeLimit: Number(readVal('PRAGMA journal_size_limit', 'journal_size_limit') ?? -1),
-        cacheSize: Number(readVal('PRAGMA cache_size', 'cache_size') ?? 0),
-        tempStore: Number(readVal('PRAGMA temp_store', 'temp_store') ?? 0),
+        journalMode: summary.journalMode,
+        journalSizeLimit: summary.journalSizeLimitBytes,
+        cacheSize: summary.cacheSize,
+        tempStore: summary.tempStore,
       };
     },
     close(): void {
       if (closed) return;
       closed = true;
-      db.close();
+      managed.close();
     },
   };
 }

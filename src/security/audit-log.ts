@@ -4,6 +4,7 @@
 // - 支持多维筛选查询、游标分页与防公式注入的 CSV / JSON 导出。
 import { createHash } from 'node:crypto';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import { withImmediateTransaction } from '../core/sqlite-base.ts';
 import { redactDiagnostic } from '../redact-diagnostic.ts';
 import type {
   AuditChainVerification,
@@ -411,8 +412,7 @@ export function createAuditLogStore(
       const sessionIdHash = hashAuditSessionId(input.sessionId);
       const ip = redactAuditText(input.ip || '未知地址', 64);
 
-      db.exec('BEGIN IMMEDIATE');
-      try {
+      const committed = withImmediateTransaction(db, () => {
         const tail = selectTail.get();
         const nextSeq = tail ? Number(tail.seq) + 1 : 1;
         const prevHash = tail ? String(tail.entry_hash) : AUDIT_GENESIS_HASH;
@@ -434,32 +434,6 @@ export function createAuditLogStore(
           nextSeq, ts, sessionIdHash, ip, method, path, action, target,
           summaryRedacted, outcome, statusCode, prevHash, entryHash,
         );
-        db.exec('COMMIT');
-        if (
-          cachedVerify?.result.ok
-          && cachedVerify.lastSeq === (nextSeq === 1 ? null : nextSeq - 1)
-          && (cachedVerify.headHash ?? AUDIT_GENESIS_HASH) === prevHash
-        ) {
-          const nextChecked = cachedVerify.totalEntries + 1;
-          cachedVerify = {
-            totalEntries: nextChecked,
-            lastSeq: nextSeq,
-            headHash: entryHash,
-            result: {
-              ok: true,
-              checkedCount: nextChecked,
-              firstSeq: cachedVerify.result.firstSeq ?? nextSeq,
-              lastSeq: nextSeq,
-              headHash: entryHash,
-              brokenAtSeq: null,
-              reason: null,
-              // 保留最近一次全量 verifyChain() 的时间戳，确保持续写入不会无限延后定期全量复核。
-              verifiedAt: cachedVerify.result.verifiedAt,
-            },
-          };
-        } else {
-          cachedVerify = null;
-        }
         return {
           seq: nextSeq,
           ts,
@@ -475,10 +449,33 @@ export function createAuditLogStore(
           prevHash,
           entryHash,
         };
-      } catch (error) {
-        try { db.exec('ROLLBACK'); } catch { /* ignore */ }
-        throw error;
+      });
+      if (
+        cachedVerify?.result.ok
+        && cachedVerify.lastSeq === (committed.seq === 1 ? null : committed.seq - 1)
+        && (cachedVerify.headHash ?? AUDIT_GENESIS_HASH) === committed.prevHash
+      ) {
+        const nextChecked = cachedVerify.totalEntries + 1;
+        cachedVerify = {
+          totalEntries: nextChecked,
+          lastSeq: committed.seq,
+          headHash: committed.entryHash,
+          result: {
+            ok: true,
+            checkedCount: nextChecked,
+            firstSeq: cachedVerify.result.firstSeq ?? committed.seq,
+            lastSeq: committed.seq,
+            headHash: committed.entryHash,
+            brokenAtSeq: null,
+            reason: null,
+            // 保留最近一次全量 verifyChain() 的时间戳，确保持续写入不会无限延后定期全量复核。
+            verifiedAt: cachedVerify.result.verifiedAt,
+          },
+        };
+      } else {
+        cachedVerify = null;
       }
+      return committed;
     },
 
     verifyChain,

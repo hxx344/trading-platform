@@ -2,6 +2,7 @@
 // Binance 官方对这两个接口共享独立 IP 限流桶：limit <= 200 为 500 次/5 分钟，limit > 200 骤降至 100 次/5 分钟，
 // 超限后触发 WAF HTTP 403 且持续请求会延长封禁窗口。
 // 本防护与全局 429/418 gate 隔离：403 仅冷却资金费端点，不影响 premiumIndex / klines 等价格与 K 线读取。
+import { createBlockedResponse, createHttpGuard } from '../core/http-guard.ts';
 import { boundedReply, BinanceCooldown } from './market-contract.ts';
 
 /** Binance /fapi/v1/fundingRate 处于 500/5min 桶内的最大单页条数（>200 会落入 100/5min 严格限流）。 */
@@ -20,6 +21,8 @@ export const BINANCE_FUNDING_TOTAL_BUDGET = 460;
 const BINANCE_HOST = 'fapi.binance.com';
 const FUNDING_RATE_PATH = '/fapi/v1/fundingRate';
 const FUNDING_INFO_PATH = '/fapi/v1/fundingInfo';
+const BINANCE_FUNDING_SCOPE = 'fapi.binance.com:/fapi/v1/funding';
+const MIN_QUOTA_WAIT_MS = 5_000;
 
 export type BinanceFundingPriority = 'high' | 'background';
 export type BinanceFundingBlockedMode = 'throw' | 'response';
@@ -49,23 +52,6 @@ export function isBinanceFundingUrl(raw: string): boolean {
   }
 }
 
-function parseRetryAfterMs(header: string | null, at: number): number | null {
-  if (!header) return null;
-  const trimmed = header.trim();
-  if (!trimmed) return null;
-  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
-    const seconds = Number(trimmed);
-    return Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds * 1_000) : null;
-  }
-  const dateMs = Date.parse(trimmed);
-  return Number.isFinite(dateMs) && dateMs > at ? dateMs - at : null;
-}
-
-function blockedResponse(status: number, waitMs: number): Response {
-  const seconds = Math.max(1, Math.ceil(waitMs / 1_000));
-  return new Response(null, { status, headers: { 'retry-after': String(seconds) } });
-}
-
 export function createBinanceFundingGuard({
   now = Date.now,
   safeLimit = BINANCE_FUNDING_SAFE_LIMIT,
@@ -75,60 +61,38 @@ export function createBinanceFundingGuard({
   backgroundBudget = BINANCE_FUNDING_BACKGROUND_BUDGET,
   totalBudget = BINANCE_FUNDING_TOTAL_BUDGET,
 }: BinanceFundingGuardOptions = {}) {
-  let cooldownUntil = 0;
-  const timestamps: number[] = [];
-  let head = 0;
-
-  function pruneWindow(at: number): void {
-    if (head < timestamps.length && timestamps[timestamps.length - 1]! > at) {
-      timestamps.length = 0;
-      head = 0;
-      return;
-    }
-    while (head < timestamps.length && at - timestamps[head]! >= windowMs) head++;
-    if (head > 64 && head * 2 >= timestamps.length) {
-      timestamps.splice(0, head);
-      head = 0;
-    }
-  }
-
-  function windowCount(at: number): number {
-    pruneWindow(at);
-    return timestamps.length - head;
-  }
+  const guard = createHttpGuard({
+    now,
+    windowMs,
+    minQuotaWaitMs: MIN_QUOTA_WAIT_MS,
+    maxCooldownMs,
+    cooldownStatuses: [403],
+    cooldownByStatus: { 403: cooldown403Ms },
+    backoffFactor: 1,
+    cooldownJitterRatio: 0,
+  });
 
   function cooldownRemainingMs(at = now()): number {
-    if (cooldownUntil <= at) return 0;
-    if (cooldownUntil - at > maxCooldownMs) cooldownUntil = at + maxCooldownMs;
-    return cooldownUntil - at;
-  }
-
-  function budgetWaitMs(at: number, priority: BinanceFundingPriority): number {
-    pruneWindow(at);
-    const cap = priority === 'background' ? backgroundBudget : totalBudget;
-    if (timestamps.length - head < cap) return 0;
-    const oldest = timestamps[head]!;
-    return Math.max(5_000, Math.min(windowMs, oldest + windowMs - at));
+    return guard.cooldownRemainingMs(BINANCE_FUNDING_SCOPE, at);
   }
 
   function blockReason(at: number, priority: BinanceFundingPriority): { status: 403 | 429; waitMs: number } | null {
-    const cd = cooldownRemainingMs(at);
-    if (cd > 0) return { status: 403, waitMs: cd };
-    const wait = budgetWaitMs(at, priority);
-    if (wait > 0) return { status: 429, waitMs: wait };
-    return null;
+    const cap = priority === 'background' ? backgroundBudget : totalBudget;
+    const blocked = guard.checkBlocked(BINANCE_FUNDING_SCOPE, { cap, at });
+    if (!blocked) return null;
+    return {
+      status: blocked.status === 403 ? 403 : 429,
+      waitMs: blocked.waitMs,
+    };
   }
 
   function recordRequest(at = now()): void {
-    pruneWindow(at);
-    timestamps.push(at);
+    guard.recordRequest(BINANCE_FUNDING_SCOPE, at);
   }
 
   function noteResponse(response: Response, at = now()): void {
     if (response.status !== 403) return;
-    const retryAfter = parseRetryAfterMs(response.headers.get('retry-after'), at);
-    const wait = Math.max(cooldown403Ms, Math.min(maxCooldownMs, retryAfter ?? cooldown403Ms));
-    cooldownUntil = Math.max(cooldownUntil, at + wait);
+    guard.noteResponse(BINANCE_FUNDING_SCOPE, response, at);
   }
 
   function wrapFetch(fetchImpl: FetchLike, { priority = 'high', mode = 'response' }: BinanceFundingWrapOptions = {}): FetchLike {
@@ -141,7 +105,7 @@ export function createBinanceFundingGuard({
 
       const failBlocked = (blocked: { status: 403 | 429; waitMs: number }): Response => {
         if (mode === 'throw') throw new BinanceCooldown(blocked.status);
-        return blockedResponse(blocked.status, blocked.waitMs);
+        return createBlockedResponse(blocked.status, blocked.waitMs);
       };
 
       const rawLimit = parsed.pathname === FUNDING_RATE_PATH ? Number(parsed.searchParams.get('limit')) : NaN;
@@ -216,9 +180,9 @@ export function createBinanceFundingGuard({
   }
 
   return {
-    get cooldownUntil(): number { return cooldownUntil; },
+    get cooldownUntil(): number { return guard.cooldownUntil(BINANCE_FUNDING_SCOPE); },
     cooldownRemainingMs,
-    windowCount: () => windowCount(now()),
+    windowCount: () => guard.windowCount(BINANCE_FUNDING_SCOPE, now()),
     /** 在共享请求路径（如 shared-reads / exchanges）调用前检查冷却与预算；命中的话直接抛出 BinanceCooldown。 */
     beforeRequest(priority: BinanceFundingPriority = 'high'): void {
       const at = now();

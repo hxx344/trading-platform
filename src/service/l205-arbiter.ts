@@ -10,7 +10,8 @@
 // 4) 输出面向 GET /api/risk/l205 的全量脱敏视图，严禁泄露凭据、完整 UID 或明文私钥。
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import { openManagedSqlite, type ManagedSqlite } from '../core/sqlite-base.ts';
 import { ContractError, exactKeys } from '../contracts.ts';
 import { redactDiagnostic } from '../redact-diagnostic.ts';
 
@@ -576,6 +577,7 @@ export class L205Arbiter {
   private readonly now: () => number;
   private readonly log: (line: string) => void;
   private readonly providers = new Map<L205DomainKey, L205ClaimProvider>();
+  private managed: ManagedSqlite | null = null;
   private db: DatabaseSync | null = null;
   private stmts: QuotaStoreStatements | null = null;
   private storeError: string | null = null;
@@ -585,57 +587,55 @@ export class L205Arbiter {
     this.now = options.now ?? Date.now;
     this.log = options.log ?? (() => undefined);
     const filePath = options.dbPath ?? (options.dir ? join(options.dir, L205_ARBITER_DB_FILE) : ':memory:');
+    let managed: ManagedSqlite | null = null;
     try {
-      const db = new DatabaseSync(filePath);
-      db.exec(`
-        PRAGMA journal_mode=WAL;
-        PRAGMA synchronous=NORMAL;
-        PRAGMA busy_timeout=${BUSY_TIMEOUT_MS};
-        PRAGMA cache_size=-256;
-        PRAGMA temp_store=FILE;
-        PRAGMA journal_size_limit=4194304;
-        CREATE TABLE IF NOT EXISTS l205_quotas (
-          scope_key TEXT PRIMARY KEY,
-          scope_id TEXT NOT NULL UNIQUE,
-          scope_kind TEXT NOT NULL,
-          module_key TEXT NOT NULL,
-          venue TEXT NOT NULL,
-          account_key TEXT NOT NULL,
-          max_notional_usd REAL NOT NULL,
-          updated_at INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS l205_reservations (
-          reservation_id TEXT PRIMARY KEY,
-          group_id TEXT NOT NULL DEFAULT '',
-          scope_key TEXT NOT NULL,
-          module_key TEXT NOT NULL,
-          venue TEXT NOT NULL,
-          account_key TEXT NOT NULL,
-          symbol TEXT NOT NULL,
-          notional_usd REAL NOT NULL,
-          module_notional_usd REAL NOT NULL DEFAULT 0,
-          created_at INTEGER NOT NULL,
-          expires_at INTEGER NOT NULL,
-          reason TEXT NOT NULL DEFAULT ''
-        );
-        CREATE INDEX IF NOT EXISTS l205_reservations_module ON l205_reservations(module_key, expires_at);
-        CREATE INDEX IF NOT EXISTS l205_reservations_account ON l205_reservations(account_key, expires_at);
-        CREATE INDEX IF NOT EXISTS l205_reservations_expires ON l205_reservations(expires_at);
-      `);
+      managed = openManagedSqlite(filePath, {
+        busyTimeoutMs: BUSY_TIMEOUT_MS,
+        cacheSize: -256,
+        initSql: `
+          CREATE TABLE IF NOT EXISTS l205_quotas (
+            scope_key TEXT PRIMARY KEY,
+            scope_id TEXT NOT NULL UNIQUE,
+            scope_kind TEXT NOT NULL,
+            module_key TEXT NOT NULL,
+            venue TEXT NOT NULL,
+            account_key TEXT NOT NULL,
+            max_notional_usd REAL NOT NULL,
+            updated_at INTEGER NOT NULL
+          );
+          CREATE TABLE IF NOT EXISTS l205_reservations (
+            reservation_id TEXT PRIMARY KEY,
+            group_id TEXT NOT NULL DEFAULT '',
+            scope_key TEXT NOT NULL,
+            module_key TEXT NOT NULL,
+            venue TEXT NOT NULL,
+            account_key TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            notional_usd REAL NOT NULL,
+            module_notional_usd REAL NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            reason TEXT NOT NULL DEFAULT ''
+          );
+          CREATE INDEX IF NOT EXISTS l205_reservations_module ON l205_reservations(module_key, expires_at);
+          CREATE INDEX IF NOT EXISTS l205_reservations_account ON l205_reservations(account_key, expires_at);
+          CREATE INDEX IF NOT EXISTS l205_reservations_expires ON l205_reservations(expires_at);
+        `,
+      });
+      const db = managed.db;
       // 兼容升级已存在旧表结构（补充 group_id 与 module_notional_usd，幂等无损）
-      const cols = new Set(
-        (db.prepare('PRAGMA table_info(l205_reservations)').all() as Record<string, unknown>[])
-          .map(c => (typeof c.name === 'string' ? c.name : '')),
-      );
-      if (!cols.has('group_id')) {
-        db.exec("ALTER TABLE l205_reservations ADD COLUMN group_id TEXT NOT NULL DEFAULT ''");
+      const addedCols = managed.ensureColumns('l205_reservations', [
+        { name: 'group_id', definition: "TEXT NOT NULL DEFAULT ''" },
+        { name: 'module_notional_usd', definition: 'REAL NOT NULL DEFAULT 0' },
+      ]);
+      if (addedCols.includes('group_id')) {
         db.exec("UPDATE l205_reservations SET group_id = reservation_id WHERE group_id = ''");
       }
-      if (!cols.has('module_notional_usd')) {
-        db.exec('ALTER TABLE l205_reservations ADD COLUMN module_notional_usd REAL NOT NULL DEFAULT 0');
+      if (addedCols.includes('module_notional_usd')) {
         db.exec('UPDATE l205_reservations SET module_notional_usd = notional_usd WHERE module_notional_usd = 0');
       }
       db.exec('CREATE INDEX IF NOT EXISTS l205_reservations_group ON l205_reservations(group_id)');
+      this.managed = managed;
       this.db = db;
       this.stmts = {
         purgeExpired: db.prepare('DELETE FROM l205_reservations WHERE expires_at <= ?'),
@@ -666,6 +666,10 @@ export class L205Arbiter {
         countActiveReservations: db.prepare('SELECT COUNT(DISTINCT group_id) AS cnt FROM l205_reservations WHERE expires_at > ?'),
       };
     } catch (error) {
+      managed?.close();
+      this.managed = null;
+      this.db = null;
+      this.stmts = null;
       this.storeError = sanitizeL205Reason(error);
       this.log(`l205-arbiter: 无法打开 ${L205_ARBITER_DB_FILE}（配额仲裁进入 fail-closed）：${this.storeError}`);
     }
@@ -925,15 +929,15 @@ export class L205Arbiter {
     };
   }
 
-  private requireStore(): { db: DatabaseSync; stmts: QuotaStoreStatements } {
-    if (this.closed || !this.db || !this.stmts) {
+  private requireStore(): { managed: ManagedSqlite; db: DatabaseSync; stmts: QuotaStoreStatements } {
+    if (this.closed || !this.managed || !this.db || !this.stmts) {
       throw new ContractError(
         503,
         'l205_store_unavailable',
         `L205 配额库不可用（fail-closed）：${this.storeError ?? '已关闭'}`,
       );
     }
-    return { db: this.db, stmts: this.stmts };
+    return { managed: this.managed, db: this.db, stmts: this.stmts };
   }
 
   private readScopeUsage(
@@ -1417,7 +1421,7 @@ export class L205Arbiter {
         reason: `L205 配额预留 TTL 须在 1 ms 至 ${MAX_QUOTA_TTL_MS} ms 之间`,
       };
     }
-    if (this.closed || !this.db || !this.stmts) {
+    if (this.closed || !this.managed || !this.db || !this.stmts) {
       return {
         ok: false,
         code: 'l205_store_unavailable',
@@ -1432,7 +1436,7 @@ export class L205Arbiter {
       };
     }
 
-    const db = this.db;
+    const managed = this.managed;
     const stmts = this.stmts;
     const at = this.now();
     const expiresAt = at + Math.ceil(ttlMs);
@@ -1445,8 +1449,7 @@ export class L205Arbiter {
       : [{ venue: '*', accountKey: '*', symbol: '*', notionalUsd: 0 }];
 
     try {
-      db.exec('BEGIN IMMEDIATE');
-      try {
+      return managed.withImmediateTransaction((tx): L205QuotaReserveResult => {
         stmts.purgeExpired.run(at);
         const check = this.checkCapsForOrderInCurrentTxn(
           stmts,
@@ -1457,7 +1460,7 @@ export class L205Arbiter {
           excludeId,
         );
         if (!check.ok) {
-          db.exec('ROLLBACK');
+          tx.rollback();
           return {
             ok: false,
             code: 'l205_quota_exceeded',
@@ -1494,7 +1497,6 @@ export class L205Arbiter {
             safeReason,
           );
         }
-        db.exec('COMMIT');
         return {
           ok: true,
           reservationId: groupId,
@@ -1502,10 +1504,7 @@ export class L205Arbiter {
           remainingNotionalUsd: check.remainingNotionalUsd,
           appliedScopeId: check.appliedScopeId,
         };
-      } catch (inner) {
-        try { db.exec('ROLLBACK'); } catch { /* rollback best effort */ }
-        throw inner;
-      }
+      });
     } catch (error) {
       return {
         ok: false,
@@ -1556,7 +1555,7 @@ export class L205Arbiter {
   }
 
   setQuota(input: L205SetQuotaInput): L205QuotaMutationResult {
-    const { db, stmts } = this.requireStore();
+    const { managed, stmts } = this.requireStore();
     const at = this.now();
 
     if (input.maxNotionalUsd !== null) {
@@ -1589,13 +1588,11 @@ export class L205Arbiter {
         throw new ContractError(404, 'quota_not_found', '未找到对应的配额项，请提供 module 或 venue + accountKey 创建');
       }
       const existing = decodeQuotaRow(existingRaw);
-      db.exec('BEGIN IMMEDIATE');
-      try {
+      const cleared = managed.withImmediateTransaction(() => {
         stmts.purgeExpired.run(at);
         if (input.maxNotionalUsd === null) {
           stmts.deleteQuotaById.run(existing.scopeId);
-          db.exec('COMMIT');
-          return { updatedAt: at, cleared: true, quota: null, quotas: this.getQuotas() };
+          return true;
         }
         stmts.upsertQuota.run(
           existing.scopeKey,
@@ -1607,18 +1604,18 @@ export class L205Arbiter {
           input.maxNotionalUsd,
           at,
         );
-        db.exec('COMMIT');
-        const updatedRaw = stmts.getQuotaByKey.get(existing.scopeKey) as Record<string, unknown>;
-        return {
-          updatedAt: at,
-          cleared: false,
-          quota: this.toQuotaView(stmts, decodeQuotaRow(updatedRaw), at),
-          quotas: this.getQuotas(),
-        };
-      } catch (error) {
-        try { db.exec('ROLLBACK'); } catch { /* ignore */ }
-        throw error;
+        return false;
+      });
+      if (cleared) {
+        return { updatedAt: at, cleared: true, quota: null, quotas: this.getQuotas() };
       }
+      const updatedRaw = stmts.getQuotaByKey.get(existing.scopeKey) as Record<string, unknown>;
+      return {
+        updatedAt: at,
+        cleared: false,
+        quota: this.toQuotaView(stmts, decodeQuotaRow(updatedRaw), at),
+        quotas: this.getQuotas(),
+      };
     }
 
     let moduleKey: L205ModuleKey | '*' = '*';
@@ -1663,18 +1660,11 @@ export class L205Arbiter {
     }
 
     const descriptor = buildScopeDescriptor(moduleKey, venue, accountKey);
-    db.exec('BEGIN IMMEDIATE');
-    try {
+    const deleteResult = managed.withImmediateTransaction(() => {
       stmts.purgeExpired.run(at);
       if (input.maxNotionalUsd === null) {
         const res = stmts.deleteQuotaByKey.run(descriptor.scopeKey);
-        db.exec('COMMIT');
-        return {
-          updatedAt: at,
-          cleared: Number(res.changes) > 0,
-          quota: null,
-          quotas: this.getQuotas(),
-        };
+        return { deleted: true as const, cleared: Number(res.changes) > 0 };
       }
       stmts.upsertQuota.run(
         descriptor.scopeKey,
@@ -1686,18 +1676,23 @@ export class L205Arbiter {
         input.maxNotionalUsd,
         at,
       );
-      db.exec('COMMIT');
-      const savedRaw = stmts.getQuotaByKey.get(descriptor.scopeKey) as Record<string, unknown>;
+      return { deleted: false as const, cleared: false };
+    });
+    if (deleteResult.deleted) {
       return {
         updatedAt: at,
-        cleared: false,
-        quota: this.toQuotaView(stmts, decodeQuotaRow(savedRaw), at),
+        cleared: deleteResult.cleared,
+        quota: null,
         quotas: this.getQuotas(),
       };
-    } catch (error) {
-      try { db.exec('ROLLBACK'); } catch { /* ignore */ }
-      throw error;
     }
+    const savedRaw = stmts.getQuotaByKey.get(descriptor.scopeKey) as Record<string, unknown>;
+    return {
+      updatedAt: at,
+      cleared: false,
+      quota: this.toQuotaView(stmts, decodeQuotaRow(savedRaw), at),
+      quotas: this.getQuotas(),
+    };
   }
 
   /** 受控 HTTP 入口 `POST /api/risk/l205/quotas` 解析与校验。 */
@@ -1852,10 +1847,11 @@ export class L205Arbiter {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    const db = this.db;
+    const managed = this.managed;
+    this.managed = null;
     this.db = null;
     this.stmts = null;
-    try { db?.close(); } catch { /* best effort */ }
+    managed?.close();
   }
 }
 

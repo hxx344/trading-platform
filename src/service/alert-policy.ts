@@ -6,7 +6,8 @@
 // - 飞书限流（code 11233 / HTTP 429）退避与主通道健康计数
 // - notify.sqlite 只加不改增量表：alert_policy_config / alert_runtime_state / alert_history（Ack 闭环）
 import { createHash } from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
+import { openManagedSqlite, type ManagedSqlite } from '../core/sqlite-base.ts';
 import { ContractError, exactKeys } from '../contracts.ts';
 import { redactDiagnostic } from '../redact-diagnostic.ts';
 import { alertCategoryMeta, type AlertCategory } from './feishu-alerts.ts';
@@ -374,14 +375,17 @@ export interface AlertPolicyOptions {
 }
 
 export function openAlertPolicy(file: string, { now = Date.now, log = line => process.stderr.write(`${line}\n`), onChange }: AlertPolicyOptions = {}) {
+  let managed: ManagedSqlite | null = null;
   let db: DatabaseSync | null = null;
   let error: string | null = null;
   let config: AlertPolicyConfig = { ...DEFAULT_ALERT_POLICY_CONFIG };
   let updatedAt: number | null = null;
 
   try {
-    db = new DatabaseSync(file);
-    db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000; PRAGMA cache_size=-256; PRAGMA temp_store=FILE;
+    managed = openManagedSqlite(file, {
+      busyTimeoutMs: 2_000,
+      cacheSize: -256,
+      initSql: `
       CREATE TABLE IF NOT EXISTS alert_policy_config (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         json TEXT NOT NULL,
@@ -409,14 +413,17 @@ export function openAlertPolicy(file: string, { now = Date.now, log = line => pr
         ack_note TEXT
       );
       CREATE INDEX IF NOT EXISTS alert_history_created ON alert_history(created_at DESC);
-      CREATE INDEX IF NOT EXISTS alert_history_unacked ON alert_history(ack_required, acked_at, id DESC);`);
+      CREATE INDEX IF NOT EXISTS alert_history_unacked ON alert_history(ack_required, acked_at, id DESC);`,
+    });
+    db = managed.db;
     const row = db.prepare('SELECT json, updated_at AS updatedAt FROM alert_policy_config WHERE id = 1').get() as { json: string; updatedAt: number } | undefined;
     if (row) {
       config = loadStoredConfig(row.json);
       updatedAt = row.updatedAt;
     }
   } catch (failure) {
-    try { db?.close(); } catch { /* ignore */ }
+    try { managed?.close(); } catch { /* ignore */ }
+    managed = null;
     db = null;
     error = `告警策略库无法打开，已降级为放行全部告警：${failure instanceof Error ? redactDiagnostic(failure.message).slice(0, 200) : String(failure)}`;
     log(error);
@@ -835,16 +842,11 @@ export function openAlertPolicy(file: string, { now = Date.now, log = line => pr
         throw new ContractError(400, 'alert_ack', 'ids 须为 1–100 个正整数');
       }
       const update = db.prepare('UPDATE alert_history SET acked_at = ?, acked_by = ?, ack_note = ? WHERE id = ? AND acked_at IS NULL');
-      db.exec('BEGIN IMMEDIATE');
-      try {
+      managed!.withImmediateTransaction(() => {
         for (const id of input.ids as number[]) {
           acked += Number(update.run(at, actor, note, id).changes);
         }
-        db.exec('COMMIT');
-      } catch (cause) {
-        db.exec('ROLLBACK');
-        throw cause;
-      }
+      });
     }
     if (acked > 0) log(`告警确认：已确认 ${acked} 条告警（操作会话 ${actor}${note ? `，备注：${note}` : ''}）`);
     const next = listUnacked({ limit: 50 });
@@ -887,7 +889,7 @@ export function openAlertPolicy(file: string, { now = Date.now, log = line => pr
     unackedCounts,
     ack,
     pruneHistory,
-    close: (): void => { try { db?.close(); } catch { /* best effort */ } db = null; },
+    close: (): void => { managed?.close(); managed = null; db = null; },
   };
 }
 

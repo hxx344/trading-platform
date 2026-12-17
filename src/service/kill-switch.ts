@@ -6,7 +6,8 @@
 // - 触发后立即发 P0 飞书/备用通道告警（bypassPolicy: true）
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import { openManagedSqlite, type ManagedSqlite } from '../core/sqlite-base.ts';
 import { ContractError } from '../contracts.ts';
 import { redactDiagnostic } from '../redact-diagnostic.ts';
 import { EXECUTION_REQUEST_ID_PREFIX, validTradeRequestId } from '../trade-request.ts';
@@ -272,6 +273,7 @@ export function createKillSwitchController(options: KillSwitchOptions): KillSwit
   const targets = [...options.targets];
   const targetByKey = new Map<string, KillSwitchTarget>(targets.map(t => [t.module, t]));
 
+  let managed: ManagedSqlite | null = null;
   let db: DatabaseSync | null = null;
   let storeError: string | null = null;
   let closed = false;
@@ -287,12 +289,9 @@ export function createKillSwitchController(options: KillSwitchOptions): KillSwit
 
   try {
     const file = join(options.dir, RISK_CONTROL_DB_FILE);
-    db = new DatabaseSync(file);
-    db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = NORMAL;
-      PRAGMA busy_timeout = 5000;
-      PRAGMA journal_size_limit = 4194304;
+    managed = openManagedSqlite(file, {
+      busyTimeoutMs: 5_000,
+      initSql: `
       CREATE TABLE IF NOT EXISTS kill_switch_events (
         id TEXT PRIMARY KEY,
         request_id TEXT NOT NULL UNIQUE,
@@ -308,36 +307,41 @@ export function createKillSwitchController(options: KillSwitchOptions): KillSwit
         alert_sent INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS idx_kill_switch_started ON kill_switch_events(started_at DESC);
-    `);
+      `,
+    });
+    db = managed.db;
     // 启动收敛：上次急停若在进程崩溃时中断，不得永久停在 in_progress，一律诚实标为 unknown。
     const staleRows = stmt("SELECT id, modules_json FROM kill_switch_events WHERE status = 'in_progress'").all();
     if (staleRows.length > 0) {
       const recoveredAt = now();
       const note = '上次急停执行期间进程中断，实际停止状态未知，请以新请求核对并重新执行';
-      for (const raw of staleRows) {
-        if (!raw || typeof raw !== 'object' || typeof (raw as { id?: unknown }).id !== 'string') continue;
-        const id = (raw as { id: string }).id;
-        const unknownModule: KillSwitchModuleResult = {
-          module: 'system',
-          label: '急停协调器',
-          enabled: true,
-          status: 'unknown',
-          pausedCount: 0,
-          cancelledCount: 0,
-          durationMs: 0,
-          message: note,
-          error: note,
-        };
-        const summary = summarizeModules([unknownModule]);
-        stmt("UPDATE kill_switch_events SET status = 'unknown', finished_at = ?, summary_json = ?, modules_json = ? WHERE id = ? AND status = 'in_progress'")
-          .run(recoveredAt, JSON.stringify(summary), JSON.stringify([unknownModule]), id);
-      }
+      managed.withImmediateTransaction(() => {
+        for (const raw of staleRows) {
+          if (!raw || typeof raw !== 'object' || typeof (raw as { id?: unknown }).id !== 'string') continue;
+          const id = (raw as { id: string }).id;
+          const unknownModule: KillSwitchModuleResult = {
+            module: 'system',
+            label: '急停协调器',
+            enabled: true,
+            status: 'unknown',
+            pausedCount: 0,
+            cancelledCount: 0,
+            durationMs: 0,
+            message: note,
+            error: note,
+          };
+          const summary = summarizeModules([unknownModule]);
+          stmt("UPDATE kill_switch_events SET status = 'unknown', finished_at = ?, summary_json = ?, modules_json = ? WHERE id = ? AND status = 'in_progress'")
+            .run(recoveredAt, JSON.stringify(summary), JSON.stringify([unknownModule]), id);
+        }
+      });
       log(`全局急停：启动收敛 ${staleRows.length} 条上次未决的 in_progress 记录为 unknown`);
     }
   } catch (error) {
     storeError = cleanText(error, 180) || '无法打开 risk-control.sqlite';
     log(`全局急停：状态库打开失败（急停仍可执行但无法持久化）：${storeError}`);
-    try { db?.close(); } catch { /* ignore */ }
+    managed?.close();
+    managed = null;
     db = null;
   }
 
@@ -767,7 +771,8 @@ export function createKillSwitchController(options: KillSwitchOptions): KillSwit
       if (closed) return;
       closed = true;
       stmts.clear();
-      try { db?.close(); } catch { /* ignore */ }
+      managed?.close();
+      managed = null;
       db = null;
     },
   };

@@ -97,6 +97,7 @@ export interface ReplayParsedDataset {
   duplicateDropped: number;
   outOfOrderDropped: number;
   sourceFormat: ReplaySourceFormat;
+  truncated: boolean;
 }
 
 export interface ReplayExecutionParams {

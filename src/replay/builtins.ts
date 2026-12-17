@@ -1,5 +1,6 @@
 // Deterministic in-memory benchmark datasets (`tp-rec-v1`) so users can run replay simulations
 // immediately without recording live market data first.
+import { decimal } from '../decimal.ts';
 import {
   DEFAULT_EXECUTION_PARAMS,
   REPLAY_FORMAT_VERSION,
@@ -23,7 +24,7 @@ export interface BuiltinDatasetBundle {
 const FIXED_BASE_TS = Date.UTC(2026, 11, 15, 8, 0, 0); // 2026-12-15T08:00:00Z
 
 function fmt(value: number, decimals: number): string {
-  return value.toFixed(decimals);
+  return decimal(value.toFixed(decimals), 'nonnegative');
 }
 
 function makeBookLevels(mid: number, halfSpread: number, tick: number, decimals: number, baseQty: number, qtyDecimals: number): {
@@ -55,7 +56,7 @@ function buildOilBzClDataset(): BuiltinDatasetBundle {
     format: REPLAY_FORMAT_VERSION,
     datasetId,
     title: '原油 BZ-CL 价差均值回归（内置基准）',
-    description: 'Binance BZUSDT/CLUSDT 1 小时确定性基准行情（含 5 档深度、标记价、资金费、3 轮完整价差回归周期及 1 处陈旧盘口保护窗口）。',
+    description: 'Binance BZUSDT/CLUSDT 9 分钟确定性基准行情（含 5 档深度、标记价、资金费、多轮完整价差回归周期及 1 处陈旧盘口保护窗口）。',
     createdAt: FIXED_BASE_TS,
     instruments,
     tags: ['builtin', 'oil', 'dual-leg'],
@@ -75,8 +76,12 @@ function buildOilBzClDataset(): BuiltinDatasetBundle {
     if (i >= 112 && i <= 115) spread += 0.35;
     const bzMid = clMid + spread;
 
-    // Inject a deliberate stale-quote test window on step 70 (BZ sourceTs lags by 9s > 5s maxQuoteAgeMs).
-    const bzSourceTs = i === 70 ? ts - 9_000 : ts - 15;
+    // Inject a deliberate L214-monotonic stale-quote window on steps 70-71:
+    // BZ sourceTs freezes at step 69's timestamp (never regresses), creating a 3.0s skew at step 70
+    // and a 6.015s stale quote (> 5s default maxQuoteAgeMs) at step 71.
+    const bzSourceTs = (i === 70 || i === 71)
+      ? (FIXED_BASE_TS + 69 * 3_000) - 15
+      : ts - 15;
     const clSourceTs = ts - 12;
     const thinBook = i === 113;
     const bzBook = makeBookLevels(bzMid, 0.02, 0.01, 2, thinBook ? 2.5 : 40, 2);
@@ -198,6 +203,7 @@ function buildOilBzClDataset(): BuiltinDatasetBundle {
     duplicateDropped: 0,
     outOfOrderDropped: 0,
     sourceFormat: 'tp-rec-v1',
+    truncated: false,
   };
 
   const info: ReplayDatasetInfo = {
@@ -230,7 +236,7 @@ function buildBtcCrossExchangeDataset(): BuiltinDatasetBundle {
     format: REPLAY_FORMAT_VERSION,
     datasetId,
     title: 'BTC 跨所合约价差（Binance ↔ OKX 内置基准）',
-    description: 'Binance 与 OKX BTCUSDT 永续合约跨所基差行情（含不同步长 0.001/0.005 对齐、对冲延迟窗口、2.5s 跨窗偏移保护及 1 次止损场景）。',
+    description: 'Binance 与 OKX BTCUSDT 永续合约跨所基差行情（含不同步长 0.001/0.005 对齐、对冲延迟窗口、2.0s 跨窗偏移保护及 1 次止损场景）。',
     createdAt: FIXED_BASE_TS,
     instruments,
     tags: ['builtin', 'native-spread', 'btc'],
@@ -253,8 +259,11 @@ function buildBtcCrossExchangeDataset(): BuiltinDatasetBundle {
     }
     const okxMid = binMid * (1 + basisBps / 10_000);
 
-    // Deliberate 2.5s cross-leg skew at step 42 (exceeds 1500ms default maxWindowSkewMs -> window_skew rejection).
-    const okxSkewMs = i === 42 ? 2_400 : 20;
+    // Deliberate L214-monotonic 2.01s cross-leg skew at step 42:
+    // OKX sourceTs holds step 41's timestamp (never regresses) while Binance advances by 2s (> 1500ms default maxWindowSkewMs).
+    const okxSourceTs = i === 42
+      ? (FIXED_BASE_TS + 41 * 2_000) - 20
+      : ts - 20;
     const binBook = makeBookLevels(binMid, 0.8, 0.1, 1, 0.6, 3);
     const okxBook = makeBookLevels(okxMid, 1.0, 0.1, 1, 0.5, 3);
 
@@ -284,7 +293,7 @@ function buildBtcCrossExchangeDataset(): BuiltinDatasetBundle {
       type: 'quote',
       venue: 'okx',
       symbol: 'BTCUSDT',
-      sourceTs: ts - okxSkewMs,
+      sourceTs: okxSourceTs,
       recvTs: ts + 15,
       seq: ++seqOkx,
       bid: okxBook.bid,
@@ -296,7 +305,7 @@ function buildBtcCrossExchangeDataset(): BuiltinDatasetBundle {
       type: 'depth',
       venue: 'okx',
       symbol: 'BTCUSDT',
-      sourceTs: ts - okxSkewMs,
+      sourceTs: okxSourceTs,
       recvTs: ts + 15,
       seq: ++seqOkx,
       bids: okxBook.bids,
@@ -350,6 +359,7 @@ function buildBtcCrossExchangeDataset(): BuiltinDatasetBundle {
     duplicateDropped: 0,
     outOfOrderDropped: 0,
     sourceFormat: 'tp-rec-v1',
+    truncated: false,
   };
 
   const info: ReplayDatasetInfo = {

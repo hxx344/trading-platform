@@ -3,7 +3,7 @@
 // SQLite store, session-only HTTP routes, CSV export safety, CLI, and web model.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { test } from 'node:test';
@@ -12,7 +12,7 @@ import { registerModuleHttp } from '../src/module-routes.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { getBuiltinDataset } from '../src/replay/builtins.ts';
 import { listReplayDatasets, loadReplayDataset, recordingsDirOf } from '../src/replay/datasets.ts';
-import { runReplaySimulation } from '../src/replay/engine.ts';
+import { MAX_REPORT_TRADES, runReplaySimulation } from '../src/replay/engine.ts';
 import {
   extractWatermarks,
   parseRecordingBuffer,
@@ -37,6 +37,7 @@ import {
   buildEquityPlotModel,
   buildRunRequest,
   createDraftFromDataset,
+  formatReplayPrice,
 } from '../web/src/replay-model.ts';
 import { createHarness } from './harness.ts';
 import { closeServer, listenServer, loginCookie } from './helpers/http-server.ts';
@@ -93,29 +94,63 @@ test('tp-rec-v1 格式序列化/反序列化（.jsonl 与 .jsonl.gz）、坏行�
   assert.equal(parsedMixed.outOfOrderDropped, 1);
   assert.equal(parsedMixed.events.length, 2);
 
-  // Lossless adapters for legacy DEX sample rows and tick array rows
+  // Lossless adapters for real flat DEX Sample rows (src/varlighter/model.ts) and tick array rows (src/varlighter/views.ts)
   const dexSampleText = [
     JSON.stringify({
-      format: 2,
       symbol: 'var:AAPL|rh:AAPL',
       t: baseTs,
-      a: { bid: '220.1', ask: '220.2', mark: '220.15', at: baseTs + 10 },
-      b: { bid: '220.0', ask: '220.1', mark: '220.05', at: baseTs + 12 },
+      receivedAt: baseTs + 120,
+      regime: 'rth',
+      ratio: 1,
+      aAt: baseTs - 30,
+      aBid0: 220.1,
+      aAsk0: 220.2,
+      aBid1k: 220.08,
+      aAsk1k: 220.22,
+      aMark: 220.15,
+      aIndex: 220.14,
+      aFunding: 0.000012,
+      bAt: baseTs + 10,
+      bBid0: null,
+      bAsk0: null,
+      bBid1k: 220.0,
+      bAsk1k: 220.1,
+      bMark: 220.05,
+      bIndex: null,
+      bFunding: -0.000008,
     }),
   ].join('\n');
   const parsedDexSample = parseRecordingText(dexSampleText);
   assert.equal(parsedDexSample.sourceFormat, 'dex-sample');
-  assert.equal(parsedDexSample.events.length, 4, '应拆出两腿各 1 条 quote + 1 条 mark');
+  assert.equal(parsedDexSample.malformedLines, 0);
+  assert.equal(parsedDexSample.events.length, 6, '应拆出两腿各 quote + mark + funding 共 6 条事件');
+  const rhQuote = parsedDexSample.events.find(e => e.type === 'quote' && e.venue === 'rh');
+  assert.ok(rhQuote && rhQuote.type === 'quote');
+  assert.equal(rhQuote.bid, '220', 'bBid0 为 null 时应回退到 bBid1k');
+  assert.equal(rhQuote.ask, '220.1', 'bAsk0 为 null 时应回退到 bAsk1k');
+  assert.equal(rhQuote.sourceTs, baseTs + 10);
+  assert.equal(rhQuote.recvTs, baseTs + 120);
+  const varMark = parsedDexSample.events.find(e => e.type === 'mark' && e.venue === 'var');
+  assert.ok(varMark && varMark.type === 'mark' && varMark.indexPrice === '220.14');
+  const varFunding = parsedDexSample.events.find(e => e.type === 'funding' && e.venue === 'var');
+  assert.ok(varFunding && varFunding.type === 'funding' && varFunding.intervalHours === 1);
 
   const dexTickText = [
     JSON.stringify([baseTs + 10, '96000.1', '96000.5', '1.2', '0.8', baseTs]),
-    JSON.stringify([baseTs + 20, '96001.0', '96001.5', '1.0', '1.1', baseTs + 15]),
+    JSON.stringify([baseTs + 15, null, null]),
+    JSON.stringify([baseTs + 18, null, null, null, null, baseTs + 17]),
+    JSON.stringify([baseTs + 20, '96001.0', '96001.5', '1.0', '1.1', baseTs + 19]),
   ].join('\n');
   const parsedDexTick = parseRecordingText(dexTickText, { fallbackLeg: { venue: 'binance', symbol: 'BTCUSDT' } });
   assert.equal(parsedDexTick.sourceFormat, 'dex-tick');
-  assert.equal(parsedDexTick.events.length, 2);
+  assert.equal(parsedDexTick.malformedLines, 0, '[t, null, null] 断点行不得记为坏行');
+  assert.equal(parsedDexTick.events.length, 4);
   assert.equal(parsedDexTick.events[0]!.sourceTs, baseTs);
   assert.equal(parsedDexTick.events[0]!.recvTs, baseTs + 10);
+  assert.equal(parsedDexTick.events[1]!.type, 'gap');
+  assert.equal(parsedDexTick.events[1]!.type === 'gap' ? parsedDexTick.events[1]!.reason : '', 'book_unavailable');
+  assert.equal(parsedDexTick.events[2]!.type, 'gap');
+  assert.equal(parsedDexTick.events[2]!.sourceTs, baseTs + 17);
 });
 
 test('有界录制器：原子写入、L214 重启续写断点、配额限制与异常静默降级不抛错', () => {
@@ -278,7 +313,7 @@ test('L100/L208/L227 拒单边界（过期、跨窗、步长、深度不足、�
     { type: 'quote', venue: 'binance', symbol: 'ETHUSDT', sourceTs: baseTs + 15_000, recvTs: baseTs + 15_000, seq: 4, bid: '2000.0', ask: '2000.5', askQty: '0.4999' },
     { type: 'quote', venue: 'okx', symbol: 'ETHUSDT', sourceTs: baseTs + 15_000, recvTs: baseTs + 15_000, seq: 4, bid: '2010.0', ask: '2010.5', bidQty: '10' },
   ];
-  const dataset = { meta, events, malformedLines: 0, duplicateDropped: 0, outOfOrderDropped: 0, sourceFormat: 'tp-rec-v1' as const };
+  const dataset = { meta, events, malformedLines: 0, duplicateDropped: 0, outOfOrderDropped: 0, sourceFormat: 'tp-rec-v1' as const, truncated: false };
   const params: NativeSpreadStrategyParams = {
     symbol: 'ETHUSDT',
     longVenue: 'binance',
@@ -626,4 +661,418 @@ test('离线 CLI scripts/replay-sim.mjs 与前端纯模型 replay-model.ts 验�
   } finally {
     removeTempDir(dir);
   }
+});
+
+test('P1-2 列表轻量头扫描、maxEvents 早停截断与大文件不造假事件数', () => {
+  const baseTs = 1_765_000_000_000;
+  // 1. parseRecordingText must stop immediately at maxEvents and not parse trailing lines
+  const lines = [JSON.stringify(sampleMeta('trunc-test'))];
+  for (let i = 0; i < 10; i++) {
+    lines.push(JSON.stringify({
+      type: 'quote',
+      venue: 'binance',
+      symbol: 'BZUSDT',
+      sourceTs: baseTs + i * 1000,
+      recvTs: baseTs + i * 1000,
+      seq: i + 1,
+      bid: '74.10',
+      ask: '74.12',
+    }));
+  }
+  lines.push('{corrupt-line-after-limit');
+  const partial = parseRecordingText(lines.join('\n'), { maxEvents: 3 });
+  assert.equal(partial.events.length, 3);
+  assert.equal(partial.truncated, true);
+  assert.equal(partial.malformedLines, 0, '达到 maxEvents 后必须立即 break，不再解析后续行');
+
+  // 2. listReplayDatasets on a >10,000-event local .jsonl file must return eventCount=null & endTs=null (never fake 10000)
+  const dir = makeTempDir('tp-replay-biglist-');
+  try {
+    const recDir = recordingsDirOf(dir);
+    mkdirSync(recDir, { recursive: true });
+    const bigLines = [JSON.stringify(sampleMeta('large-plain'))];
+    for (let i = 0; i < 12_000; i++) {
+      bigLines.push(JSON.stringify({
+        type: 'quote',
+        venue: 'binance',
+        symbol: 'BZUSDT',
+        sourceTs: baseTs + i * 1000,
+        recvTs: baseTs + i * 1000,
+        seq: i + 1,
+        bid: '74.10',
+        ask: '74.12',
+      }));
+    }
+    const bigPath = join(recDir, 'large-plain.jsonl');
+    writeFileSync(bigPath, `${bigLines.join('\n')}\n`, 'utf8');
+
+    const listed1 = listReplayDatasets(dir);
+    const found = listed1.datasets.find(d => d.id === 'large-plain.jsonl');
+    assert.ok(found, '大文件必须出现在列表');
+    assert.equal(found.title, 'Sample Recording');
+    assert.equal(found.eventCount, null, '未扫完全文时 eventCount 必须为 null 而非假截断数');
+    assert.equal(found.endTs, null, '未扫完全文时 endTs 必须为 null');
+    assert.equal(found.startTs, baseTs);
+
+    // Repeat call hits (mtimeMs, ctimeMs, size) metadata cache cleanly
+    const listed2 = listReplayDatasets(dir);
+    assert.deepEqual(listed2.datasets.find(d => d.id === 'large-plain.jsonl'), found);
+
+    // Full load still parses all 12,000 events accurately
+    const loaded = loadReplayDataset(dir, 'large-plain.jsonl');
+    assert.equal(loaded.parsed.truncated, false);
+    assert.equal(loaded.parsed.events.length, 12_000);
+    assert.equal(loaded.info.eventCount, 12_000);
+    assert.equal(loaded.info.endTs, baseTs + 11_999 * 1000);
+  } finally {
+    removeTempDir(dir);
+  }
+});
+
+test('P1-3/P1-4 旧深度不得覆盖更新一档报价，且内置基准经序列化往返 100% 等价', async () => {
+  const baseTs = 1_765_000_000_000;
+  // 1. Stale L2 depth (2s older than newer L1 quote, still within 5s maxQuoteAgeMs) must NOT override fresher L1 quote
+  const meta: ReplayMeta = {
+    type: 'meta',
+    format: REPLAY_FORMAT_VERSION,
+    datasetId: 'depth-freshness',
+    title: 'Depth Freshness Check',
+    createdAt: baseTs,
+    instruments: [
+      { venue: 'binance', symbol: 'BTCUSDT', priceStep: '0.1', qtyStep: '0.01', minQty: '0.01', minNotional: '5' },
+      { venue: 'okx', symbol: 'BTCUSDT', priceStep: '0.1', qtyStep: '0.01', minQty: '0.01', minNotional: '5' },
+    ],
+  };
+  const events: ReplayEvent[] = [
+    // t=0: both legs at 1000 (spread 0 bps -> no trade), both have L2 depth at 1000/1001
+    { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: baseTs, recvTs: baseTs, seq: 1, bid: '1000.0', ask: '1001.0', bidQty: '10', askQty: '10' },
+    { type: 'depth', venue: 'binance', symbol: 'BTCUSDT', sourceTs: baseTs, recvTs: baseTs, seq: 2, bids: [{ price: '1000.0', qty: '10' }], asks: [{ price: '1001.0', qty: '10' }] },
+    { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: baseTs, recvTs: baseTs, seq: 1, bid: '1000.0', ask: '1001.0', bidQty: '10', askQty: '10' },
+    { type: 'depth', venue: 'okx', symbol: 'BTCUSDT', sourceTs: baseTs, recvTs: baseTs, seq: 2, bids: [{ price: '1000.0', qty: '10' }], asks: [{ price: '1001.0', qty: '10' }] },
+    // t=2000 (within 5000ms maxQuoteAgeMs): quotes jump to 1100/1101 & 1110/1111 with NO depth update yet
+    { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: baseTs + 2_000, recvTs: baseTs + 2_000, seq: 3, bid: '1100.0', ask: '1101.0', bidQty: '10', askQty: '10' },
+    { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: baseTs + 2_000, recvTs: baseTs + 2_000, seq: 3, bid: '1110.0', ask: '1111.0', bidQty: '10', askQty: '10' },
+  ];
+  const nsParams: NativeSpreadStrategyParams = {
+    symbol: 'BTCUSDT',
+    longVenue: 'binance',
+    shortVenue: 'okx',
+    openSpreadBps: 50,
+    closeSpreadBps: 5,
+    stopLossBps: 0,
+    orderNotionalUsd: 1_100,
+    maxPositionNotionalUsd: 2_200,
+    hedgeDelayMs: 0,
+    minHoldMs: 0,
+    cooldownMs: 0,
+    sustainedMs: 0,
+    maxBatches: 1,
+  };
+  const depthReport = await runReplaySimulation({
+    dataset: { meta, events, malformedLines: 0, duplicateDropped: 0, outOfOrderDropped: 0, sourceFormat: 'tp-rec-v1', truncated: false },
+    strategy: createReplayStrategy('native-spread', nsParams),
+    execution: { ...DEFAULT_EXECUTION_PARAMS, latencyMs: 0, slippageBps: 0 },
+    strategyParams: nsParams,
+  });
+  assert.equal(depthReport.trades.length, 1);
+  assert.equal(Number(depthReport.trades[0]!.legA.openPrice), 1101, '买入腿必须按更新的一档 1101 成交，不得回退 2 秒前旧深度 1001');
+  assert.equal(Number(depthReport.trades[0]!.legB.openPrice), 1110, '卖出腿必须按更新的一档 1110 成交，不得回退 2 秒前旧深度 1000');
+
+  // 2. Builtin datasets must survive serializeRecording -> parseRecordingBuffer with zero drops and identical inputHash/stats
+  for (const builtinId of ['builtin:oil-bz-cl-reversion', 'builtin:btc-cross-exchange']) {
+    const bundle = getBuiltinDataset(builtinId)!;
+    const raw = serializeRecording(bundle.parsed.meta, bundle.parsed.events, true);
+    const roundTripped = parseRecordingBuffer(raw);
+    assert.equal(roundTripped.malformedLines, 0, `${builtinId} 往返坏行必须为 0`);
+    assert.equal(roundTripped.duplicateDropped, 0, `${builtinId} 往返重复必须为 0`);
+    assert.equal(roundTripped.outOfOrderDropped, 0, `${builtinId} 往返乱序必须为 0`);
+    assert.equal(roundTripped.truncated, false);
+    assert.equal(roundTripped.events.length, bundle.parsed.events.length, `${builtinId} 往返事件数必须完全一致`);
+
+    const directRun = await runReplaySimulation({
+      dataset: bundle.parsed,
+      strategy: createReplayStrategy(bundle.info.recommendedStrategy, bundle.info.defaultParams),
+      execution: bundle.info.defaultExecution,
+      strategyParams: bundle.info.defaultParams,
+      runId: 'direct',
+      createdAt: baseTs,
+    });
+    const rtRun = await runReplaySimulation({
+      dataset: roundTripped,
+      strategy: createReplayStrategy(bundle.info.recommendedStrategy, bundle.info.defaultParams),
+      execution: bundle.info.defaultExecution,
+      strategyParams: bundle.info.defaultParams,
+      runId: 'direct',
+      createdAt: baseTs,
+    });
+    assert.equal(rtRun.inputHash, directRun.inputHash, `${builtinId} 落盘往返 inputHash 必须全等`);
+    assert.deepEqual(rtRun.stats, directRun.stats, `${builtinId} 落盘往返统计必须全等`);
+  }
+});
+
+test('P1-5/P2-1 录制器时钟回拨单调钳制、配额拒写保留重启 gap 与悬空符号链接拒绝', () => {
+  const dir = makeTempDir('tp-replay-rec-edge-');
+  try {
+    const recDir = join(dir, 'recordings');
+    const baseTs = 1_765_000_000_000;
+
+    // 1. Wall-clock rollback on restart resume: recvTs < prev.lastRecvTs must be clamped so order stays prev -> gap -> resumed
+    const r1 = createBoundedRecorder({
+      dir: recDir,
+      fileName: 'clock.jsonl',
+      meta: { datasetId: 'clock', title: 'Clock Rollback', createdAt: baseTs, instruments: sampleMeta().instruments },
+    });
+    assert.equal(r1.record({ type: 'quote', venue: 'binance', symbol: 'BZUSDT', sourceTs: baseTs + 5_000, recvTs: baseTs + 5_000, bid: '74.10', ask: '74.12' }), true);
+    assert.equal(r1.close(), true);
+
+    const r2 = createBoundedRecorder({
+      dir: recDir,
+      fileName: 'clock.jsonl',
+      meta: { datasetId: 'clock', title: 'Clock Rollback', createdAt: baseTs, instruments: sampleMeta().instruments },
+      now: () => baseTs + 2_000,
+    });
+    assert.equal(r2.record({ type: 'quote', venue: 'binance', symbol: 'BZUSDT', sourceTs: baseTs + 6_000, recvTs: baseTs + 2_000, bid: '74.30', ask: '74.32' }), true);
+    assert.equal(r2.close(), true);
+
+    const parsedClock = parseRecordingBuffer(readFileSync(join(recDir, 'clock.jsonl')));
+    assert.deepEqual(parsedClock.events.map(e => e.type), ['quote', 'gap', 'quote'], '时钟回拨下解析顺序仍须为 旧行情 -> gap -> 新行情');
+    assert.ok(parsedClock.events[1]!.recvTs >= parsedClock.events[0]!.recvTs);
+    assert.ok(parsedClock.events[2]!.recvTs >= parsedClock.events[1]!.recvTs);
+    assert.equal(parsedClock.events[2]!.type === 'quote' ? parsedClock.events[2]!.bid : '', '74.3');
+
+    // 2. Quota rejection on first resumed event must NOT drop resumedLegs before a subsequent fitting event
+    const r3 = createBoundedRecorder({
+      dir: recDir,
+      fileName: 'quota-gap.jsonl',
+      meta: { datasetId: 'quota-gap', title: 'Quota Gap', createdAt: baseTs, instruments: sampleMeta().instruments },
+      maxFileBytes: 1024,
+      maxTotalBytes: 256 * 1024,
+    });
+    assert.equal(r3.record({ type: 'quote', venue: 'binance', symbol: 'BZUSDT', sourceTs: baseTs, recvTs: baseTs, bid: '74.10', ask: '74.12' }), true);
+    assert.equal(r3.close(), true);
+
+    const r4 = createBoundedRecorder({
+      dir: recDir,
+      fileName: 'quota-gap.jsonl',
+      meta: { datasetId: 'quota-gap', title: 'Quota Gap', createdAt: baseTs, instruments: sampleMeta().instruments },
+      maxFileBytes: 1024,
+      maxTotalBytes: 256 * 1024,
+      now: () => baseTs + 1_000,
+    });
+    // Oversized 20-level depth fails the 1024B file cap
+    const hugeLevels = Array.from({ length: 20 }, (_, i) => ({ price: (74 + i * 0.01).toFixed(2), qty: '10.00' }));
+    assert.equal(r4.record({ type: 'depth', venue: 'binance', symbol: 'BZUSDT', sourceTs: baseTs + 1_000, recvTs: baseTs + 1_000, bids: hugeLevels, asks: hugeLevels }), false);
+    assert.equal(r4.stats().droppedQuota, 1);
+    // Subsequent compact quote fits and MUST still carry the restart_resume gap marker
+    assert.equal(r4.record({ type: 'quote', venue: 'binance', symbol: 'BZUSDT', sourceTs: baseTs + 2_000, recvTs: baseTs + 2_000, bid: '74.20', ask: '74.22' }), true);
+    assert.equal(r4.close(), true);
+    const parsedQuotaGap = parseRecordingBuffer(readFileSync(join(recDir, 'quota-gap.jsonl')));
+    assert.deepEqual(parsedQuotaGap.events.map(e => e.type), ['quote', 'gap', 'quote'], '配额拒写后重试仍须保留重启 gap 标记');
+
+    // 3. P2-1: Dangling symlink/junction as recordings directory must be rejected (not treated as missing)
+    const danglingDataDir = makeTempDir('tp-replay-dangling-');
+    const vanishedTarget = makeTempDir('tp-replay-vanished-');
+    try {
+      const danglingRecDir = recordingsDirOf(danglingDataDir);
+      symlinkSync(vanishedTarget, danglingRecDir, process.platform === 'win32' ? 'junction' : 'dir');
+      rmSync(vanishedTarget, { recursive: true, force: true });
+
+      const listRes = listReplayDatasets(danglingDataDir);
+      assert.ok(listRes.recordingsError, '悬空符号链接目录须返回 recordingsError 告警');
+      assert.throws(() => loadReplayDataset(danglingDataDir, 'any.jsonl'), /符号链接/);
+
+      const recDangling = createBoundedRecorder({
+        dir: danglingRecDir,
+        fileName: 'blocked.jsonl',
+        meta: { datasetId: 'blocked', title: 'Blocked', createdAt: baseTs, instruments: [] },
+      });
+      assert.ok(recDangling.stats().degradedReason?.includes('符号链接'), '悬空符号链接目录须触发录制器安全降级');
+      assert.equal(recDangling.record({ type: 'quote', venue: 'binance', symbol: 'BZUSDT', sourceTs: baseTs, recvTs: baseTs, bid: '74.10', ask: '74.12' }), false);
+    } finally {
+      removeTempDir(danglingDataDir);
+      removeTempDir(vanishedTarget);
+    }
+  } finally {
+    removeTempDir(dir);
+  }
+});
+
+test('P1-6/P2-2/P2-3 合约乘数核算、流末 gap 估值、期末价差口径、超 2000 笔全量统计与低价精度', async () => {
+  const baseTs = 1_765_000_000_000;
+
+  // 1. contractMultiplier: 10x multiplier must scale qty (1/10 contracts) while keeping notional, fee, and PnL accurate
+  const makeMultRun = async (multA: string, multB: string, stepA = '0.01', stepB = '0.01', minQtyA = '0.01', minQtyB = '0.01') => {
+    const meta: ReplayMeta = {
+      type: 'meta',
+      format: REPLAY_FORMAT_VERSION,
+      datasetId: 'mult-test',
+      title: 'Multiplier Check',
+      createdAt: baseTs,
+      instruments: [
+        { venue: 'binance', symbol: 'BTCUSDT', priceStep: '0.1', qtyStep: stepA, minQty: minQtyA, minNotional: '5', contractMultiplier: multA },
+        { venue: 'okx', symbol: 'BTCUSDT', priceStep: '0.1', qtyStep: stepB, minQty: minQtyB, minNotional: '5', contractMultiplier: multB },
+      ],
+    };
+    const events: ReplayEvent[] = [
+      { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: baseTs, recvTs: baseTs, seq: 1, bid: '1000.0', ask: '1000.5' },
+      { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: baseTs, recvTs: baseTs, seq: 1, bid: '1010.0', ask: '1010.5' },
+      { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: baseTs + 2_000, recvTs: baseTs + 2_000, seq: 2, bid: '1005.0', ask: '1005.5' },
+      { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: baseTs + 2_000, recvTs: baseTs + 2_000, seq: 2, bid: '1005.0', ask: '1005.5' },
+    ];
+    const params: NativeSpreadStrategyParams = {
+      symbol: 'BTCUSDT',
+      longVenue: 'binance',
+      shortVenue: 'okx',
+      openSpreadBps: 50,
+      closeSpreadBps: 10,
+      stopLossBps: 0,
+      orderNotionalUsd: 10_000,
+      maxPositionNotionalUsd: 20_000,
+      hedgeDelayMs: 0,
+      minHoldMs: 0,
+      cooldownMs: 0,
+      sustainedMs: 0,
+      maxBatches: 1,
+    };
+    return runReplaySimulation({
+      dataset: { meta, events, malformedLines: 0, duplicateDropped: 0, outOfOrderDropped: 0, sourceFormat: 'tp-rec-v1', truncated: false },
+      strategy: createReplayStrategy('native-spread', params),
+      execution: { ...DEFAULT_EXECUTION_PARAMS, latencyMs: 0, slippageBps: 0, takerFeeBps: 5 },
+      strategyParams: params,
+    });
+  };
+  const runM1 = await makeMultRun('1', '1');
+  const runM10 = await makeMultRun('10', '10');
+  assert.equal(runM1.trades.length, 1);
+  assert.equal(runM10.trades.length, 1);
+  assert.ok(Math.abs(Number(runM10.trades[0]!.legA.qty) * 10 - Number(runM1.trades[0]!.legA.qty)) < 0.1, '10x 乘数合约张数应约为 1/10');
+  assert.ok(Math.abs(runM10.stats.grossPnlUsd - runM1.stats.grossPnlUsd) < 2, '10x 乘数折算毛利须与 1x 同名义口径一致');
+  assert.ok(Math.abs(runM10.stats.feeUsd - runM1.stats.feeUsd) < 0.2, '10x 乘数手续费须按乘数计提');
+  // All winning trade without loss -> profitFactor must be null (no magic 999)
+  assert.equal(runM1.stats.profitFactor, null, '无亏损交易时 profitFactor 必须为 null，不得输出魔数 999');
+
+  // Asymmetric contractMultiplier (Binance 1 vs OKX 0.01 ct) equal-underlying alignment
+  const runAsym = await makeMultRun('1', '0.01', '0.01', '1', '0.01', '1');
+  assert.equal(runAsym.trades.length, 1);
+  assert.ok(Math.abs(Number(runAsym.trades[0]!.legA.qty) * 1 - Number(runAsym.trades[0]!.legB.qty) * 0.01) < 1e-9, '异乘数跨所两腿底层敞口必须精确相等');
+
+  // 2. Stream ending with `gap` must still mark-to-market close open positions (never drop position/fees) AND use bps exitSpread for native-spread
+  const gapEndMeta: ReplayMeta = {
+    type: 'meta',
+    format: REPLAY_FORMAT_VERSION,
+    datasetId: 'gap-end',
+    title: 'Gap End',
+    createdAt: baseTs,
+    instruments: [
+      { venue: 'binance', symbol: 'BTCUSDT', priceStep: '0.1', qtyStep: '0.01', minQty: '0.01', minNotional: '5' },
+      { venue: 'okx', symbol: 'BTCUSDT', priceStep: '0.1', qtyStep: '0.01', minQty: '0.01', minNotional: '5' },
+    ],
+  };
+  const gapEndEvents: ReplayEvent[] = [
+    { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: baseTs, recvTs: baseTs, seq: 1, bid: '1000.0', ask: '1001.0' },
+    { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: baseTs, recvTs: baseTs, seq: 1, bid: '1010.0', ask: '1011.0' },
+    { type: 'gap', venue: 'binance', symbol: 'BTCUSDT', sourceTs: baseTs + 1_000, recvTs: baseTs + 1_000, seq: 2, reason: 'book_unavailable' },
+    { type: 'gap', venue: 'okx', symbol: 'BTCUSDT', sourceTs: baseTs + 1_000, recvTs: baseTs + 1_000, seq: 2, reason: 'book_unavailable' },
+  ];
+  const gapNsParams: NativeSpreadStrategyParams = {
+    symbol: 'BTCUSDT',
+    longVenue: 'binance',
+    shortVenue: 'okx',
+    openSpreadBps: 50,
+    closeSpreadBps: 2,
+    stopLossBps: 0,
+    orderNotionalUsd: 2_000,
+    maxPositionNotionalUsd: 4_000,
+    hedgeDelayMs: 0,
+    minHoldMs: 60_000,
+    cooldownMs: 0,
+    sustainedMs: 0,
+    maxBatches: 1,
+  };
+  const gapEndReport = await runReplaySimulation({
+    dataset: { meta: gapEndMeta, events: gapEndEvents, malformedLines: 0, duplicateDropped: 0, outOfOrderDropped: 0, sourceFormat: 'tp-rec-v1', truncated: false },
+    strategy: createReplayStrategy('native-spread', gapNsParams),
+    execution: { ...DEFAULT_EXECUTION_PARAMS, latencyMs: 0, slippageBps: 0, takerFeeBps: 5 },
+    strategyParams: gapNsParams,
+  });
+  assert.equal(gapEndReport.stats.tradeCount, 1, '流末含 gap 仍须结清未平仓位，不得静默丢仓');
+  assert.ok(gapEndReport.stats.feeUsd > 0, '流末 gap 结清不得丢弃开平仓手续费');
+  assert.equal(gapEndReport.trades[0]!.exitReason, 'end-of-stream');
+  // closeA = longBid = 1000, closeB = shortAsk = 1011 -> closeSpreadBps = (1011 - 1000)/1000 * 10000 = 110 bps
+  assert.ok(Math.abs(gapEndReport.trades[0]!.exitSpread - 110) < 0.01, `native-spread 期末 exitSpread 须为 bps 口径（实测 ${gapEndReport.trades[0]!.exitSpread}）`);
+
+  // Dual-leg bps mode end-of-stream exitSpread must also be in bps
+  const dualBpsParams: DualLegStrategyParams = {
+    legA: { venue: 'binance', symbol: 'BTCUSDT' },
+    legB: { venue: 'okx', symbol: 'BTCUSDT' },
+    spreadMode: 'bps',
+    direction: 'long-spread',
+    anchorSpread: 0,
+    openThreshold: -50,
+    closeThreshold: 0,
+    orderNotionalUsd: 2_000,
+    maxPositionNotionalUsd: 4_000,
+    minHoldMs: 60_000,
+    cooldownMs: 0,
+    stopLossBps: 0,
+    useMakerLead: false,
+  };
+  const dualBpsGapReport = await runReplaySimulation({
+    dataset: { meta: gapEndMeta, events: gapEndEvents, malformedLines: 0, duplicateDropped: 0, outOfOrderDropped: 0, sourceFormat: 'tp-rec-v1', truncated: false },
+    strategy: createReplayStrategy('dual-leg', dualBpsParams),
+    execution: { ...DEFAULT_EXECUTION_PARAMS, latencyMs: 0, slippageBps: 0, takerFeeBps: 5 },
+    strategyParams: dualBpsParams,
+  });
+  assert.equal(dualBpsGapReport.stats.tradeCount, 1);
+  // long-spread closes sell A @ 1000, buy B @ 1011 -> (1000 - 1011) / 1011 * 10000 = -108.8032 bps
+  assert.ok(Math.abs(dualBpsGapReport.trades[0]!.exitSpread - (-108.8032)) < 0.01, `dual-leg(bps) 期末 exitSpread 须为 bps 口径（实测 ${dualBpsGapReport.trades[0]!.exitSpread}）`);
+
+  // 3. P2-2: > MAX_REPORT_TRADES (2000) closed trades must accumulate full stats without truncation
+  const totalCycles = MAX_REPORT_TRADES + 10;
+  const manyEvents: ReplayEvent[] = [];
+  let seqA = 0;
+  let seqB = 0;
+  for (let i = 0; i < totalCycles; i++) {
+    const tOpen = baseTs + i * 2_000;
+    const tClose = tOpen + 1_000;
+    manyEvents.push(
+      { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: tOpen, recvTs: tOpen, seq: ++seqA, bid: '1000.0', ask: '1000.1' },
+      { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: tOpen, recvTs: tOpen, seq: ++seqB, bid: '1010.0', ask: '1010.1' },
+      { type: 'quote', venue: 'binance', symbol: 'BTCUSDT', sourceTs: tClose, recvTs: tClose, seq: ++seqA, bid: '1005.0', ask: '1005.1' },
+      { type: 'quote', venue: 'okx', symbol: 'BTCUSDT', sourceTs: tClose, recvTs: tClose, seq: ++seqB, bid: '1005.0', ask: '1005.1' },
+    );
+  }
+  const manyParams: NativeSpreadStrategyParams = {
+    symbol: 'BTCUSDT',
+    longVenue: 'binance',
+    shortVenue: 'okx',
+    openSpreadBps: 50,
+    closeSpreadBps: 5,
+    stopLossBps: 0,
+    orderNotionalUsd: 1_000,
+    maxPositionNotionalUsd: 2_000,
+    hedgeDelayMs: 0,
+    minHoldMs: 0,
+    cooldownMs: 0,
+    sustainedMs: 0,
+    maxBatches: 1,
+  };
+  const manyReport = await runReplaySimulation({
+    dataset: { meta: gapEndMeta, events: manyEvents, malformedLines: 0, duplicateDropped: 0, outOfOrderDropped: 0, sourceFormat: 'tp-rec-v1', truncated: false },
+    strategy: createReplayStrategy('native-spread', manyParams),
+    execution: { ...DEFAULT_EXECUTION_PARAMS, latencyMs: 0, slippageBps: 0, takerFeeBps: 1 },
+    strategyParams: manyParams,
+  });
+  assert.equal(manyReport.trades.length, MAX_REPORT_TRADES, '明细列表截断在 MAX_REPORT_TRADES');
+  assert.equal(manyReport.stats.tradeCount, totalCycles, 'tradeCount 必须按全量闭环成交计数');
+  assert.equal(manyReport.stats.winCount, totalCycles, 'winCount 必须按全量闭环成交计数');
+  assert.equal(manyReport.stats.profitFactor, null, '全胜场景 profitFactor 必须为 null');
+  assert.equal(manyReport.stats.avgHoldMs, 1_000);
+
+  // 4. P2-3: formatReplayPrice dynamic precision for micro-cap and standard prices
+  assert.equal(formatReplayPrice('0.00045200'), '0.000452');
+  assert.equal(formatReplayPrice('0.00001234'), '0.00001234');
+  assert.equal(formatReplayPrice('0.12340'), '0.1234');
+  assert.equal(formatReplayPrice('73.700000'), '73.70');
+  assert.equal(formatReplayPrice('96200.500000'), '96200.50');
 });

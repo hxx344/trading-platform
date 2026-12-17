@@ -173,11 +173,13 @@ export function parseReplayEvent(raw: unknown): ReplayEvent | null {
   return { type: 'gap', ...base, reason };
 }
 
-/** Lossless adapter for legacy DEX sample rows (`tools/varlighter/pull.ts` format 2: `{ t, symbol, a, b }`). */
+/**
+ * Lossless adapter for real DEX sample rows (`tools/varlighter/pull.ts` format 2 / `src/varlighter/model.ts` `Sample`):
+ * flat fields `aBid0`/`aAsk0` (falling back to `aBid1k`/`aAsk1k`), `aAt`/`bAt`, `receivedAt`, `aMark`/`bMark`,
+ * `aIndex`/`bIndex`, `aFunding`/`bFunding` (hourly decimal).
+ */
 function adaptDexSampleRow(raw: unknown, nextSeq: (key: string) => number): ReplayEvent[] | null {
   if (!isRecord(raw) || !isFiniteSafeInt(raw.t) || typeof raw.symbol !== 'string') return null;
-  const parts = raw.symbol.split('|');
-  if (parts.length !== 2) return null;
   const parseLegToken = (token: string): { venue: string; symbol: string } | null => {
     const cleaned = token.split('@', 1)[0] ?? '';
     const idx = cleaned.indexOf(':');
@@ -186,30 +188,76 @@ function adaptDexSampleRow(raw: unknown, nextSeq: (key: string) => number): Repl
     const sym = parseIdent(cleaned.slice(idx + 1));
     return venue && sym ? { venue, symbol: sym } : null;
   };
-  const legA = parseLegToken(parts[0]!);
-  const legB = parseLegToken(parts[1]!);
-  if (!legA || !legB || !isRecord(raw.a) || !isRecord(raw.b)) return null;
+  const parts = raw.symbol.split('|');
+  let legA: { venue: string; symbol: string } | null = null;
+  let legB: { venue: string; symbol: string } | null = null;
+  if (parts.length === 2) {
+    legA = parseLegToken(parts[0]!);
+    legB = parseLegToken(parts[1]!);
+  } else if (parts.length === 1) {
+    const legacy = /^(rh|lighter):([A-Za-z0-9._-]{1,24})$/.exec(parts[0]!);
+    if (legacy) {
+      legA = { venue: 'var', symbol: legacy[2]! };
+      legB = { venue: legacy[1]!, symbol: legacy[2]! };
+    }
+  }
+  if (!legA || !legB) return null;
 
+  const sampleT = raw.t;
+  const sampleReceivedAt = isFiniteSafeInt(raw.receivedAt) ? raw.receivedAt : null;
   const out: ReplayEvent[] = [];
-  const emitLeg = (leg: { venue: string; symbol: string }, sideObj: Record<string, unknown>, t: number) => {
-    const bid = parseDecimalStr(sideObj.bid ?? sideObj.bid1k, 'positive');
-    const ask = parseDecimalStr(sideObj.ask ?? sideObj.ask1k, 'positive');
-    const mark = parseDecimalStr(sideObj.mark, 'positive');
-    const recvTs = isFiniteSafeInt(sideObj.at) ? sideObj.at : t;
+
+  const emitSide = (leg: { venue: string; symbol: string }, prefix: 'a' | 'b') => {
+    const bid = parseDecimalStr(raw[`${prefix}Bid0`], 'positive') ?? parseDecimalStr(raw[`${prefix}Bid1k`], 'positive');
+    const ask = parseDecimalStr(raw[`${prefix}Ask0`], 'positive') ?? parseDecimalStr(raw[`${prefix}Ask1k`], 'positive');
+    const mark = parseDecimalStr(raw[`${prefix}Mark`], 'positive');
+    const index = parseDecimalStr(raw[`${prefix}Index`], 'positive');
+    const funding = parseDecimalStr(raw[`${prefix}Funding`], 'any');
+    const sideAt = raw[`${prefix}At`];
+    const sideRxAt = raw[`${prefix}RxAt`];
+    const sourceTs = isFiniteSafeInt(sideAt) ? sideAt : sampleT;
+    const recvTs = isFiniteSafeInt(sideRxAt)
+      ? sideRxAt
+      : (sampleReceivedAt ?? Math.max(sampleT, sourceTs));
     const key = legMapKey(leg.venue, leg.symbol);
     if (bid && ask) {
-      out.push({ type: 'quote', venue: leg.venue, symbol: leg.symbol, sourceTs: t, recvTs, seq: nextSeq(key), bid, ask });
+      out.push({ type: 'quote', venue: leg.venue, symbol: leg.symbol, sourceTs, recvTs, seq: nextSeq(key), bid, ask });
     }
     if (mark) {
-      out.push({ type: 'mark', venue: leg.venue, symbol: leg.symbol, sourceTs: t, recvTs, seq: nextSeq(key), markPrice: mark });
+      out.push({
+        type: 'mark',
+        venue: leg.venue,
+        symbol: leg.symbol,
+        sourceTs,
+        recvTs,
+        seq: nextSeq(key),
+        markPrice: mark,
+        ...(index ? { indexPrice: index } : {}),
+      });
+    }
+    if (funding !== null) {
+      out.push({
+        type: 'funding',
+        venue: leg.venue,
+        symbol: leg.symbol,
+        sourceTs,
+        recvTs,
+        seq: nextSeq(key),
+        rate: funding,
+        intervalHours: 1,
+      });
     }
   };
-  emitLeg(legA, raw.a, raw.t);
-  emitLeg(legB, raw.b, raw.t);
+
+  emitSide(legA, 'a');
+  emitSide(legB, 'b');
   return out.length > 0 ? out : null;
 }
 
-/** Lossless adapter for legacy DEX tick array rows `[t, bid, ask, bidQty?, askQty?, src?]`. */
+/**
+ * Lossless adapter for legacy DEX tick array rows `[t, bid, ask, bidQty?, askQty?, src?]`
+ * (`src/varlighter/views.ts` `TickViewRow`): `[t, null, null, ...]` is mapped to a `gap` discontinuity event.
+ */
 function adaptDexTickRow(
   raw: unknown,
   fallbackLeg: { venue: string; symbol: string },
@@ -217,14 +265,30 @@ function adaptDexTickRow(
 ): ReplayEvent | null {
   if (!Array.isArray(raw) || raw.length < 3 || raw.length > 6) return null;
   const recvTs = isFiniteSafeInt(raw[0]) ? raw[0] : null;
+  if (recvTs === null) return null;
+  let sourceTs = recvTs;
+  if (raw.length >= 6 && raw[5] !== null && raw[5] !== undefined) {
+    if (!isFiniteSafeInt(raw[5])) return null;
+    sourceTs = raw[5];
+  }
+  const key = legMapKey(fallbackLeg.venue, fallbackLeg.symbol);
+  if (raw[1] === null && raw[2] === null) {
+    return {
+      type: 'gap',
+      venue: fallbackLeg.venue,
+      symbol: fallbackLeg.symbol,
+      sourceTs,
+      recvTs,
+      seq: nextSeq(key),
+      reason: 'book_unavailable',
+    };
+  }
   const bid = parseDecimalStr(raw[1], 'positive');
   const ask = parseDecimalStr(raw[2], 'positive');
-  if (recvTs === null || !bid || !ask) return null;
+  if (!bid || !ask) return null;
   const bidQty = raw.length >= 4 && raw[3] !== null && raw[3] !== undefined ? parseDecimalStr(raw[3], 'positive') : undefined;
   const askQty = raw.length >= 5 && raw[4] !== null && raw[4] !== undefined ? parseDecimalStr(raw[4], 'positive') : undefined;
-  const sourceTs = raw.length >= 6 && isFiniteSafeInt(raw[5]) ? raw[5] : recvTs;
   if ((raw.length >= 4 && raw[3] != null && !bidQty) || (raw.length >= 5 && raw[4] != null && !askQty)) return null;
-  const key = legMapKey(fallbackLeg.venue, fallbackLeg.symbol);
   return {
     type: 'quote',
     venue: fallbackLeg.venue,
@@ -265,6 +329,7 @@ export interface ParseRecordingOptions {
   title?: string;
   fallbackLeg?: { venue: string; symbol: string };
   maxEvents?: number;
+  maxDecompressedBytes?: number;
 }
 
 /**
@@ -280,6 +345,7 @@ export function parseRecordingText(text: string, options: ParseRecordingOptions 
   let malformedLines = 0;
   let duplicateDropped = 0;
   let outOfOrderDropped = 0;
+  let truncated = false;
 
   const watermarks = new Map<string, ReplayLegWatermark>();
   const syntheticSeq = new Map<string, number>();
@@ -291,8 +357,11 @@ export function parseRecordingText(text: string, options: ParseRecordingOptions 
   const inferredInstruments = new Map<string, ReplayInstrumentSpec>();
   const fallbackLeg = options.fallbackLeg ?? { venue: 'dex', symbol: 'UNKNOWN' };
 
-  const acceptEvent = (ev: ReplayEvent, checkL214: boolean) => {
-    if (events.length >= maxEvents) return;
+  const acceptEvent = (ev: ReplayEvent, checkL214: boolean): boolean => {
+    if (events.length >= maxEvents) {
+      truncated = true;
+      return false;
+    }
     const key = legMapKey(ev.venue, ev.symbol);
     if (!inferredInstruments.has(key)) {
       inferredInstruments.set(key, { venue: ev.venue, symbol: ev.symbol, ...DEFAULT_INSTRUMENT_STEP });
@@ -304,7 +373,7 @@ export function parseRecordingText(text: string, options: ParseRecordingOptions 
           // A gap marker explicitly records a discontinuity; keep sequence monotonic.
           if (ev.seq <= prev.lastSeq) {
             duplicateDropped++;
-            return;
+            return true;
           }
           watermarks.set(key, {
             lastSourceTs: Math.max(prev.lastSourceTs, ev.sourceTs),
@@ -312,25 +381,30 @@ export function parseRecordingText(text: string, options: ParseRecordingOptions 
             lastSeq: ev.seq,
           });
           events.push(ev);
-          return;
+          return true;
         }
         if (ev.seq <= prev.lastSeq) {
           duplicateDropped++;
-          return;
+          return true;
         }
         if (ev.sourceTs < prev.lastSourceTs) {
           outOfOrderDropped++;
-          return;
+          return true;
         }
       }
       watermarks.set(key, { lastSourceTs: ev.sourceTs, lastRecvTs: ev.recvTs, lastSeq: ev.seq });
     }
     events.push(ev);
+    return true;
   };
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
     if (!trimmed) continue;
+    if (events.length >= maxEvents) {
+      truncated = true;
+      break;
+    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(trimmed);
@@ -359,7 +433,10 @@ export function parseRecordingText(text: string, options: ParseRecordingOptions 
     const dexSample = adaptDexSampleRow(parsed, nextSeq);
     if (dexSample) {
       if (!meta) sourceFormat = 'dex-sample';
-      for (const ev of dexSample) acceptEvent(ev, true);
+      for (const ev of dexSample) {
+        if (!acceptEvent(ev, true)) break;
+      }
+      if (truncated) break;
       continue;
     }
 
@@ -402,11 +479,12 @@ export function parseRecordingText(text: string, options: ParseRecordingOptions 
     duplicateDropped,
     outOfOrderDropped,
     sourceFormat,
+    truncated,
   };
 }
 
 export function parseRecordingBuffer(raw: Buffer, options: ParseRecordingOptions = {}): ReplayParsedDataset {
-  const text = decodeRecordingBuffer(raw);
+  const text = decodeRecordingBuffer(raw, options.maxDecompressedBytes ?? MAX_DECOMPRESSED_BYTES);
   return parseRecordingText(text, options);
 }
 

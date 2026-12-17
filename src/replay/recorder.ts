@@ -66,7 +66,15 @@ export interface BoundedRecorder {
 }
 
 function assertSafeDir(dir: string): string {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // L201/L207: check lstat before mkdirSync so dangling symlinks are rejected explicitly.
+  const preStat = lstatSync(dir, { throwIfNoEntry: false });
+  if (preStat) {
+    if (preStat.isSymbolicLink() || !preStat.isDirectory()) {
+      throw new Error('录制目录不能是符号链接或非目录文件');
+    }
+  } else {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
   const lst = lstatSync(dir);
   if (!lst.isDirectory() || lst.isSymbolicLink()) {
     throw new Error('录制目录不能是符号链接或非目录文件');
@@ -203,28 +211,28 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
         seq = prev.lastSeq + 1;
       }
 
-      // L214: emit an explicit restart gap marker before the first resumed event of a leg.
+      // L214: keep per-leg recvTs monotonic across wall-clock rollbacks and emit a restart gap before the first resumed event.
       const pendingLines: string[] = [];
       let nextSeq = seq;
-      if (resumedLegs.has(key) && input.type !== 'gap') {
+      const shouldEmitResumeGap = resumedLegs.has(key) && input.type !== 'gap';
+      const effectiveRecvTs = Math.max(prev?.lastRecvTs ?? 0, input.recvTs);
+      if (shouldEmitResumeGap) {
         const gapSeq = prev ? prev.lastSeq + 1 : 1;
         const gapTs = Math.max(prev?.lastSourceTs ?? 0, Math.min(input.sourceTs, now()));
-        const gapRecv = Math.max(prev?.lastRecvTs ?? 0, input.recvTs);
         const gapEvent: ReplayEvent = {
           type: 'gap',
           venue: input.venue,
           symbol: input.symbol,
           sourceTs: gapTs,
-          recvTs: gapRecv,
+          recvTs: effectiveRecvTs,
           seq: gapSeq,
           reason: 'restart_resume',
         };
         pendingLines.push(JSON.stringify(gapEvent));
         nextSeq = Math.max(seq, gapSeq + 1);
-        resumedLegs.delete(key);
       }
 
-      const fullEvent: ReplayEvent = { ...input, seq: nextSeq } as ReplayEvent;
+      const fullEvent: ReplayEvent = { ...input, recvTs: effectiveRecvTs, seq: nextSeq } as ReplayEvent;
       pendingLines.push(JSON.stringify(fullEvent));
 
       // Quick O(1) uncompressed budget pre-check before growing buffer.
@@ -242,6 +250,9 @@ export function createBoundedRecorder(options: BoundedRecorderOptions): BoundedR
       }
 
       lines.push(...pendingLines);
+      if (shouldEmitResumeGap || input.type === 'gap') {
+        resumedLegs.delete(key);
+      }
       plainBytes = estimatedPlainBytes;
       watermarks.set(key, {
         lastSourceTs: Math.max(prev?.lastSourceTs ?? 0, fullEvent.sourceTs),

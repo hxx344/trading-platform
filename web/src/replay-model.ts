@@ -334,6 +334,17 @@ export function buildRunRequest(draft: ReplayFormDraft): { ok: true; payload: Re
   };
 }
 
+export function formatReplayPrice(raw: string | number): string {
+  const num = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(num)) return String(raw);
+  const abs = Math.abs(num);
+  if (abs === 0) return '0';
+  if (abs >= 1_000) return num.toFixed(2);
+  if (abs >= 1) return num.toFixed(4).replace(/(\.\d{2,}?)0+$/, '$1');
+  if (abs >= 0.01) return num.toFixed(5).replace(/0+$/, '').replace(/\.$/, '');
+  return num.toFixed(8).replace(/0+$/, '').replace(/\.$/, '');
+}
+
 export function formatSignedUsd(value: number): string {
   const prefix = value > 0 ? '+' : value < 0 ? '-' : '';
   return `${prefix}$${Math.abs(value).toFixed(2)}`;

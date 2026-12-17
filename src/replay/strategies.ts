@@ -4,6 +4,7 @@
 import { ContractError } from '../contracts.ts';
 import {
   checkTwoLegWindow,
+  contractMultiplierOf,
   type LegMarketSnapshot,
   type OpenSimPosition,
   type ReplayStrategyInstance,
@@ -201,8 +202,10 @@ function positionUnrealizedBps(pos: OpenSimPosition, legA: LegMarketSnapshot, le
   const closeB = Number(pos.legB.side === 'buy' ? legB.quote.bid : legB.quote.ask);
   const openA = Number(pos.legA.openPrice);
   const openB = Number(pos.legB.openPrice);
-  const pnlA = (pos.legA.side === 'buy' ? closeA - openA : openA - closeA) * Number(pos.legA.qty);
-  const pnlB = (pos.legB.side === 'buy' ? closeB - openB : openB - closeB) * Number(pos.legB.qty);
+  const multA = contractMultiplierOf(legA.spec);
+  const multB = contractMultiplierOf(legB.spec);
+  const pnlA = (pos.legA.side === 'buy' ? closeA - openA : openA - closeA) * Number(pos.legA.qty) * multA;
+  const pnlB = (pos.legB.side === 'buy' ? closeB - openB : openB - closeB) * Number(pos.legB.qty) * multB;
   return ((pnlA + pnlB) / pos.notionalUsd) * 10_000;
 }
 
@@ -233,6 +236,12 @@ export function createDualLegStrategy(params: DualLegStrategyParams): ReplayStra
 
   return {
     id: 'dual-leg',
+    computeExitSpread(closeA: number, closeB: number): number {
+      if (params.spreadMode === 'bps') {
+        return closeB > 0 ? ((closeA - closeB) / closeB) * 10_000 : 0;
+      }
+      return closeA - closeB;
+    },
     onEvent(event: ReplayEvent, ctx: StrategyContext): StrategyIntent | null {
       if (event.type !== 'quote' && event.type !== 'depth') return null;
       const relevant = (event.venue === params.legA.venue && event.symbol === params.legA.symbol)
@@ -377,6 +386,9 @@ export function createNativeSpreadStrategy(params: NativeSpreadStrategyParams): 
 
   return {
     id: 'native-spread',
+    computeExitSpread(closeA: number, closeB: number): number {
+      return closeA > 0 ? ((closeB - closeA) / closeA) * 10_000 : 0;
+    },
     onEvent(event: ReplayEvent, ctx: StrategyContext): StrategyIntent | null {
       if (event.type !== 'quote' && event.type !== 'depth') return null;
       const relevant = event.symbol === params.symbol

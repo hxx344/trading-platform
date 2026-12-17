@@ -27,8 +27,13 @@ export const DEFAULT_MAX_RUN_ELAPSED_MS = 10_000;
 export const DEFAULT_MAX_HEAP_DELTA_BYTES = 128 * 1024 * 1024;
 export const YIELD_SLICE_EVENTS = 500;
 const MAX_EQUITY_POINTS = 300;
-const MAX_REPORT_TRADES = 2_000;
+export const MAX_REPORT_TRADES = 2_000;
 const SCALE = 10n ** 18n;
+
+export function contractMultiplierOf(spec: ReplayInstrumentSpec): number {
+  const n = Number(spec.contractMultiplier ?? '1');
+  return Number.isFinite(n) && n > 0 ? n : 1;
+}
 
 export interface LegMarketSnapshot {
   venue: string;
@@ -116,6 +121,7 @@ export interface StrategyContext {
 export interface ReplayStrategyInstance {
   readonly id: ReplayStrategyId;
   onEvent(event: ReplayEvent, ctx: StrategyContext): StrategyIntent | null;
+  computeExitSpread?(closeA: number, closeB: number, pos: OpenSimPosition): number;
 }
 
 export interface ReplayEngineLimits {
@@ -194,6 +200,25 @@ function roundMetric(v: number, digits = 4): number {
   return Math.round(v * m) / m;
 }
 
+function formatPriceDecimal(price: number): string {
+  return Math.abs(price) > 0 && Math.abs(price) < 0.01 ? price.toFixed(8) : price.toFixed(6);
+}
+
+function computeDefaultExitSpread(
+  strategyId: ReplayStrategyId,
+  strategyParams: ReplayStrategyParams,
+  closeA: number,
+  closeB: number,
+): number {
+  if (strategyId === 'native-spread') {
+    return closeA > 0 ? ((closeB - closeA) / closeA) * 10_000 : 0;
+  }
+  if ('spreadMode' in strategyParams && strategyParams.spreadMode === 'bps') {
+    return closeB > 0 ? ((closeA - closeB) / closeB) * 10_000 : 0;
+  }
+  return closeA - closeB;
+}
+
 /** Validates two-leg freshness, crossed books, and cross-window skew (L100). */
 export function checkTwoLegWindow(
   legA: LegMarketSnapshot | null,
@@ -217,7 +242,7 @@ export function checkTwoLegWindow(
   return null;
 }
 
-/** Computes exact decimal quantities aligned to exchange step sizes and L227 batch remainder rules. */
+/** Computes exact decimal quantities aligned to exchange step sizes, contract multipliers, and L227 batch remainder rules. */
 function computeAlignedQuantities(
   legA: LegMarketSnapshot,
   legB: LegMarketSnapshot,
@@ -233,8 +258,12 @@ function computeAlignedQuantities(
   const minQtyB = units(legB.spec.minQty);
   const minNotionalA = Number(legA.spec.minNotional);
   const minNotionalB = Number(legB.spec.minNotional);
+  const multUnitsA = units(legA.spec.contractMultiplier ?? '1');
+  const multUnitsB = units(legB.spec.contractMultiplier ?? '1');
+  const multA = contractMultiplierOf(legA.spec);
+  const multB = contractMultiplierOf(legB.spec);
 
-  if (stepA <= 0n || stepB <= 0n || priceA <= 0 || priceB <= 0 || orderNotionalUsd <= 0) {
+  if (stepA <= 0n || stepB <= 0n || multUnitsA <= 0n || multUnitsB <= 0n || priceA <= 0 || priceB <= 0 || orderNotionalUsd <= 0) {
     return { ok: false, reason: 'step_size' };
   }
 
@@ -242,43 +271,81 @@ function computeAlignedQuantities(
   let qtyB: bigint;
 
   if (equalQty) {
-    const commonStep = lcmBigInt(stepA, stepB);
-    if (!commonStep) return { ok: false, reason: 'step_size' };
-    const refPrice = Math.max(priceA, priceB);
-    const rawQty = units((orderNotionalUsd / refPrice).toFixed(12));
-    const aligned = rawQty - (rawQty % commonStep);
-    if (aligned <= 0n) return { ok: false, reason: 'step_size' };
-    if (aligned < minQtyA || aligned < minQtyB) return { ok: false, reason: 'min_qty' };
+    if (multUnitsA === multUnitsB) {
+      const commonStep = lcmBigInt(stepA, stepB);
+      if (!commonStep) return { ok: false, reason: 'step_size' };
+      const refUnitNotional = Math.max(priceA * multA, priceB * multB);
+      const rawQty = units((orderNotionalUsd / refUnitNotional).toFixed(12));
+      const aligned = rawQty - (rawQty % commonStep);
+      if (aligned <= 0n) return { ok: false, reason: 'step_size' };
+      if (aligned < minQtyA || aligned < minQtyB) return { ok: false, reason: 'min_qty' };
 
-    // L227: multi-batch orders must leave >= minQty for every batch including the final remainder.
-    if (batches > 1) {
-      const b = BigInt(batches);
-      const minCommon = minQtyA > minQtyB ? minQtyA : minQtyB;
-      const perBatchRaw = aligned / b;
-      const perBatch = perBatchRaw - (perBatchRaw % commonStep);
-      const remainder = aligned - perBatch * (b - 1n);
-      if (perBatch < minCommon || remainder < minCommon) {
-        return { ok: false, reason: 'batch_remainder' };
+      // L227: multi-batch orders must leave >= minQty for every batch including the final remainder.
+      if (batches > 1) {
+        const b = BigInt(batches);
+        const minCommon = minQtyA > minQtyB ? minQtyA : minQtyB;
+        const perBatchRaw = aligned / b;
+        const perBatch = perBatchRaw - (perBatchRaw % commonStep);
+        const remainder = aligned - perBatch * (b - 1n);
+        if (perBatch < minCommon || remainder < minCommon) {
+          return { ok: false, reason: 'batch_remainder' };
+        }
+        const batchNotionalA = Number(fromUnits(perBatch)) * priceA * multA;
+        const batchNotionalB = Number(fromUnits(perBatch)) * priceB * multB;
+        if (batchNotionalA < minNotionalA || batchNotionalB < minNotionalB) {
+          return { ok: false, reason: 'batch_remainder' };
+        }
       }
-      const batchNotionalA = Number(fromUnits(perBatch)) * priceA;
-      const batchNotionalB = Number(fromUnits(perBatch)) * priceB;
-      if (batchNotionalA < minNotionalA || batchNotionalB < minNotionalB) {
-        return { ok: false, reason: 'batch_remainder' };
+      qtyA = aligned;
+      qtyB = aligned;
+    } else {
+      // Align equal underlying exposure (`qtyA * multA === qtyB * multB`) when contract multipliers differ.
+      const prodA = stepA * multUnitsA;
+      const prodB = stepB * multUnitsB;
+      if (prodA % SCALE !== 0n || prodB % SCALE !== 0n) return { ok: false, reason: 'step_size' };
+      const uStepA = prodA / SCALE;
+      const uStepB = prodB / SCALE;
+      const commonUnderlying = lcmBigInt(uStepA, uStepB);
+      if (!commonUnderlying) return { ok: false, reason: 'step_size' };
+      const refPrice = Math.max(priceA, priceB);
+      const rawUnderlying = units((orderNotionalUsd / refPrice).toFixed(12));
+      const alignedUnderlying = rawUnderlying - (rawUnderlying % commonUnderlying);
+      if (alignedUnderlying <= 0n) return { ok: false, reason: 'step_size' };
+      qtyA = (alignedUnderlying * SCALE) / multUnitsA;
+      qtyB = (alignedUnderlying * SCALE) / multUnitsB;
+      if (qtyA <= 0n || qtyB <= 0n) return { ok: false, reason: 'step_size' };
+      if (qtyA < minQtyA || qtyB < minQtyB) return { ok: false, reason: 'min_qty' };
+
+      if (batches > 1) {
+        const b = BigInt(batches);
+        const perBatchURaw = alignedUnderlying / b;
+        const perBatchU = perBatchURaw - (perBatchURaw % commonUnderlying);
+        const remU = alignedUnderlying - perBatchU * (b - 1n);
+        const perBatchA = (perBatchU * SCALE) / multUnitsA;
+        const remA = (remU * SCALE) / multUnitsA;
+        const perBatchB = (perBatchU * SCALE) / multUnitsB;
+        const remB = (remU * SCALE) / multUnitsB;
+        if (perBatchA < minQtyA || remA < minQtyA || perBatchB < minQtyB || remB < minQtyB) {
+          return { ok: false, reason: 'batch_remainder' };
+        }
+        const batchNotionalA = Number(fromUnits(perBatchA)) * priceA * multA;
+        const batchNotionalB = Number(fromUnits(perBatchB)) * priceB * multB;
+        if (batchNotionalA < minNotionalA || batchNotionalB < minNotionalB) {
+          return { ok: false, reason: 'batch_remainder' };
+        }
       }
     }
-    qtyA = aligned;
-    qtyB = aligned;
   } else {
-    const rawA = units((orderNotionalUsd / priceA).toFixed(12));
-    const rawB = units((orderNotionalUsd / priceB).toFixed(12));
+    const rawA = units((orderNotionalUsd / (priceA * multA)).toFixed(12));
+    const rawB = units((orderNotionalUsd / (priceB * multB)).toFixed(12));
     qtyA = rawA - (rawA % stepA);
     qtyB = rawB - (rawB % stepB);
     if (qtyA <= 0n || qtyB <= 0n) return { ok: false, reason: 'step_size' };
     if (qtyA < minQtyA || qtyB < minQtyB) return { ok: false, reason: 'min_qty' };
   }
 
-  const notionalA = Number(fromUnits(qtyA)) * priceA;
-  const notionalB = Number(fromUnits(qtyB)) * priceB;
+  const notionalA = Number(fromUnits(qtyA)) * priceA * multA;
+  const notionalB = Number(fromUnits(qtyB)) * priceB * multB;
   if (notionalA < minNotionalA || notionalB < minNotionalB) {
     return { ok: false, reason: 'min_notional' };
   }
@@ -302,7 +369,10 @@ function simulateLegFill(
   }
 
   let basePrice: number;
+  // L100: never let an older L2 depth snapshot override a newer L1 quote.
   const hasFreshDepth = leg.depth !== null
+    && leg.depth.recvTs >= leg.quote.recvTs
+    && leg.depth.sourceTs >= leg.quote.sourceTs
     && quoteAgeMs(nowTs, leg.depth.sourceTs, leg.depth.recvTs) <= execution.maxQuoteAgeMs;
 
   if (hasFreshDepth && leg.depth) {
@@ -332,11 +402,12 @@ function simulateLegFill(
   const slipFactor = execution.slippageBps / 10_000;
   const fillPrice = side === 'buy' ? basePrice * (1 + slipFactor) : basePrice * (1 - slipFactor);
   const qtyNum = Number(fromUnits(qtyUnits));
+  const mult = contractMultiplierOf(leg.spec);
   const feeBps = maker ? execution.makerFeeBps : execution.takerFeeBps;
-  const feeUsd = Math.abs(fillPrice * qtyNum) * (feeBps / 10_000);
+  const feeUsd = Math.abs(fillPrice * qtyNum * mult) * (feeBps / 10_000);
   // Adverse slippage relative to the L1 trigger price at signal time (nonnegative cost or price improvement).
   const adverseDelta = side === 'buy' ? (fillPrice - triggerPrice) : (triggerPrice - fillPrice);
-  const slippageUsd = adverseDelta * qtyNum;
+  const slippageUsd = adverseDelta * qtyNum * mult;
 
   return { ok: true, fillPrice, feeUsd, slippageUsd };
 }
@@ -368,16 +439,6 @@ function downsampleEquityCurve(points: readonly ReplayEquityPoint[], maxPoints: 
   }
   out.push(points.at(-1)!);
   return out;
-}
-
-function computeSharpe(trades: readonly ReplayTrade[], initialCapitalUsd: number): number {
-  if (trades.length < 2 || initialCapitalUsd <= 0) return 0;
-  const returns = trades.map(t => t.netPnlUsd / initialCapitalUsd);
-  const mean = returns.reduce((s, r) => s + r, 0) / returns.length;
-  const variance = returns.reduce((s, r) => s + (r - mean) ** 2, 0) / (returns.length - 1);
-  const std = Math.sqrt(variance);
-  if (!Number.isFinite(std) || std === 0) return 0;
-  return roundMetric((mean / std) * Math.sqrt(trades.length), 3);
 }
 
 export async function runReplaySimulation(options: RunReplayOptions): Promise<ReplayReport> {
@@ -439,6 +500,7 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
     return snap;
   };
 
+  const lastKnownQuotes = new Map<string, { bid: string; ask: string }>();
   const rejectionsByReason: Record<string, number> = {};
   let totalRejections = 0;
   const recordRejection = (reason: ReplayRejectionReason) => {
@@ -453,6 +515,15 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
 
   let nextPosId = 1;
   let nextTradeId = 1;
+  let closedTradeCount = 0;
+  let winCount = 0;
+  let lossCount = 0;
+  let grossWinsUsd = 0;
+  let grossLossesUsd = 0;
+  let totalHoldMs = 0;
+  // Online Welford mean & M2 over all closed trades (not truncated by MAX_REPORT_TRADES).
+  let retMean = 0;
+  let retM2 = 0;
   let realizedPnlUsd = 0;
   let totalGrossPnlUsd = 0;
   let totalFeeUsd = 0;
@@ -463,18 +534,44 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
   let lastTradeCloseTs: number | null = null;
   let lastSimTs: number | null = null;
 
+  const recordClosedTradeStats = (netPnlUsd: number, holdMs: number) => {
+    const roundedNet = roundMoney(netPnlUsd);
+    closedTradeCount++;
+    totalHoldMs += holdMs;
+    if (roundedNet > 0) {
+      winCount++;
+      grossWinsUsd += roundedNet;
+    } else if (roundedNet < 0) {
+      lossCount++;
+      grossLossesUsd += Math.abs(roundedNet);
+    }
+    if (execution.initialCapitalUsd > 0) {
+      const r = roundedNet / execution.initialCapitalUsd;
+      const delta = r - retMean;
+      retMean += delta / closedTradeCount;
+      const delta2 = r - retMean;
+      retM2 += delta * delta2;
+    }
+  };
+
   const computeUnrealizedPnl = (): number => {
     let u = 0;
     for (const pos of positions) {
-      const a = legs.get(legMapKey(pos.legA.venue, pos.legA.symbol));
-      const b = legs.get(legMapKey(pos.legB.venue, pos.legB.symbol));
-      if (!a?.quote || !b?.quote) continue;
-      const markA = Number(pos.legA.side === 'buy' ? a.quote.bid : a.quote.ask);
-      const markB = Number(pos.legB.side === 'buy' ? b.quote.bid : b.quote.ask);
+      const keyA = legMapKey(pos.legA.venue, pos.legA.symbol);
+      const keyB = legMapKey(pos.legB.venue, pos.legB.symbol);
+      const a = legs.get(keyA);
+      const b = legs.get(keyB);
+      const qA = a?.quote ?? lastKnownQuotes.get(keyA);
+      const qB = b?.quote ?? lastKnownQuotes.get(keyB);
+      if (!qA || !qB) continue;
+      const multA = a ? contractMultiplierOf(a.spec) : 1;
+      const multB = b ? contractMultiplierOf(b.spec) : 1;
+      const markA = Number(pos.legA.side === 'buy' ? qA.bid : qA.ask);
+      const markB = Number(pos.legB.side === 'buy' ? qB.bid : qB.ask);
       const qtyA = Number(pos.legA.qty);
       const qtyB = Number(pos.legB.qty);
-      const pnlA = (pos.legA.side === 'buy' ? markA - Number(pos.legA.openPrice) : Number(pos.legA.openPrice) - markA) * qtyA;
-      const pnlB = (pos.legB.side === 'buy' ? markB - Number(pos.legB.openPrice) : Number(pos.legB.openPrice) - markB) * qtyB;
+      const pnlA = (pos.legA.side === 'buy' ? markA - Number(pos.legA.openPrice) : Number(pos.legA.openPrice) - markA) * qtyA * multA;
+      const pnlB = (pos.legB.side === 'buy' ? markB - Number(pos.legB.openPrice) : Number(pos.legB.openPrice) - markB) * qtyB * multB;
       u += pnlA + pnlB;
     }
     return u;
@@ -552,8 +649,13 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
         const qtyANum = Number(qtyAStr);
         const qtyBNum = Number(qtyBStr);
 
+        const legASnap = legs.get(legMapKey(item.legA.venue, item.legA.symbol));
+        const legBSnap = legs.get(legMapKey(item.legB.venue, item.legB.symbol));
+        const multA = legASnap ? contractMultiplierOf(legASnap.spec) : 1;
+        const multB = legBSnap ? contractMultiplierOf(legBSnap.spec) : 1;
+
         if (item.kind === 'open') {
-          const notionalUsd = (item.legA.filledPrice * qtyANum + item.legB.filledPrice * qtyBNum) / 2;
+          const notionalUsd = (item.legA.filledPrice * qtyANum * multA + item.legB.filledPrice * qtyBNum * multB) / 2;
           const pos: OpenSimPosition = {
             id: nextPosId++,
             direction: item.direction,
@@ -563,16 +665,16 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
               symbol: item.legA.symbol,
               side: item.legA.side,
               qty: qtyAStr,
-              openPrice: item.legA.filledPrice.toFixed(6),
-              triggerPrice: item.legA.triggerPrice.toFixed(6),
+              openPrice: formatPriceDecimal(item.legA.filledPrice),
+              triggerPrice: formatPriceDecimal(item.legA.triggerPrice),
             },
             legB: {
               venue: item.legB.venue,
               symbol: item.legB.symbol,
               side: item.legB.side,
               qty: qtyBStr,
-              openPrice: item.legB.filledPrice.toFixed(6),
-              triggerPrice: item.legB.triggerPrice.toFixed(6),
+              openPrice: formatPriceDecimal(item.legB.filledPrice),
+              triggerPrice: formatPriceDecimal(item.legB.triggerPrice),
             },
             notionalUsd,
             openFeeUsd: item.legA.feeUsd + item.legB.feeUsd,
@@ -588,23 +690,25 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
             const openB = Number(pos.legB.openPrice);
             const closeA = item.legA.filledPrice;
             const closeB = item.legB.filledPrice;
-            const pnlA = (pos.legA.side === 'buy' ? closeA - openA : openA - closeA) * qtyANum;
-            const pnlB = (pos.legB.side === 'buy' ? closeB - openB : openB - closeB) * qtyBNum;
+            const pnlA = (pos.legA.side === 'buy' ? closeA - openA : openA - closeA) * qtyANum * multA;
+            const pnlB = (pos.legB.side === 'buy' ? closeB - openB : openB - closeB) * qtyBNum * multB;
             const grossPnlUsd = pnlA + pnlB;
             const feeUsd = pos.openFeeUsd + item.legA.feeUsd + item.legB.feeUsd;
             const slippageUsd = pos.openSlippageUsd + item.legA.slippageUsd + item.legB.slippageUsd;
             const netPnlUsd = grossPnlUsd - feeUsd;
+            const holdMs = Math.max(0, execTs - pos.openTs);
             realizedPnlUsd += netPnlUsd;
             totalGrossPnlUsd += grossPnlUsd;
             totalFeeUsd += feeUsd;
             totalSlippageUsd += slippageUsd;
             lastTradeCloseTs = execTs;
+            recordClosedTradeStats(netPnlUsd, holdMs);
             if (trades.length < MAX_REPORT_TRADES) {
               trades.push({
                 id: nextTradeId++,
                 openTs: pos.openTs,
                 closeTs: execTs,
-                holdMs: Math.max(0, execTs - pos.openTs),
+                holdMs,
                 direction: pos.direction,
                 legA: {
                   venue: pos.legA.venue,
@@ -612,7 +716,7 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
                   side: pos.legA.side,
                   qty: pos.legA.qty,
                   openPrice: pos.legA.openPrice,
-                  closePrice: closeA.toFixed(6),
+                  closePrice: formatPriceDecimal(closeA),
                 },
                 legB: {
                   venue: pos.legB.venue,
@@ -620,7 +724,7 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
                   side: pos.legB.side,
                   qty: pos.legB.qty,
                   openPrice: pos.legB.openPrice,
-                  closePrice: closeB.toFixed(6),
+                  closePrice: formatPriceDecimal(closeB),
                 },
                 notionalUsd: roundMoney(pos.notionalUsd),
                 grossPnlUsd: roundMoney(grossPnlUsd),
@@ -654,6 +758,9 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
         recvTs: ev.recvTs,
         seq: ev.seq,
       };
+      if (isValidBookTop(ev.bid, ev.ask)) {
+        lastKnownQuotes.set(legMapKey(ev.venue, ev.symbol), { bid: ev.bid, ask: ev.ask });
+      }
     } else if (ev.type === 'depth') {
       leg.depth = {
         bids: ev.bids,
@@ -867,45 +974,56 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
   }
 
   // Mark-to-market close any remaining open positions at end-of-stream so report metrics are closed-book.
+  // Uses lastKnownQuotes as valuation fallback when the stream ends on a `gap` so open positions/fees are never dropped.
   if (lastSimTs !== null && positions.length > 0) {
     const remaining = [...positions];
     positions.length = 0;
     for (const pos of remaining) {
-      const a = legs.get(legMapKey(pos.legA.venue, pos.legA.symbol));
-      const b = legs.get(legMapKey(pos.legB.venue, pos.legB.symbol));
-      if (!a?.quote || !b?.quote) continue;
+      const keyA = legMapKey(pos.legA.venue, pos.legA.symbol);
+      const keyB = legMapKey(pos.legB.venue, pos.legB.symbol);
+      const a = legs.get(keyA);
+      const b = legs.get(keyB);
+      const qA = a?.quote ?? lastKnownQuotes.get(keyA) ?? { bid: pos.legA.openPrice, ask: pos.legA.openPrice };
+      const qB = b?.quote ?? lastKnownQuotes.get(keyB) ?? { bid: pos.legB.openPrice, ask: pos.legB.openPrice };
+      const multA = a ? contractMultiplierOf(a.spec) : 1;
+      const multB = b ? contractMultiplierOf(b.spec) : 1;
       const closeSideA: 'buy' | 'sell' = pos.legA.side === 'buy' ? 'sell' : 'buy';
       const closeSideB: 'buy' | 'sell' = pos.legB.side === 'buy' ? 'sell' : 'buy';
-      const closeA = Number(closeSideA === 'buy' ? a.quote.ask : a.quote.bid);
-      const closeB = Number(closeSideB === 'buy' ? b.quote.ask : b.quote.bid);
+      const closeA = Number(closeSideA === 'buy' ? qA.ask : qA.bid);
+      const closeB = Number(closeSideB === 'buy' ? qB.ask : qB.bid);
       const qtyANum = Number(pos.legA.qty);
       const qtyBNum = Number(pos.legB.qty);
-      const pnlA = (pos.legA.side === 'buy' ? closeA - Number(pos.legA.openPrice) : Number(pos.legA.openPrice) - closeA) * qtyANum;
-      const pnlB = (pos.legB.side === 'buy' ? closeB - Number(pos.legB.openPrice) : Number(pos.legB.openPrice) - closeB) * qtyBNum;
+      const pnlA = (pos.legA.side === 'buy' ? closeA - Number(pos.legA.openPrice) : Number(pos.legA.openPrice) - closeA) * qtyANum * multA;
+      const pnlB = (pos.legB.side === 'buy' ? closeB - Number(pos.legB.openPrice) : Number(pos.legB.openPrice) - closeB) * qtyBNum * multB;
       const grossPnlUsd = pnlA + pnlB;
-      const closeFee = (closeA * qtyANum + closeB * qtyBNum) * (execution.takerFeeBps / 10_000);
+      const closeFee = (closeA * qtyANum * multA + closeB * qtyBNum * multB) * (execution.takerFeeBps / 10_000);
       const feeUsd = pos.openFeeUsd + closeFee;
       const netPnlUsd = grossPnlUsd - feeUsd;
+      const holdMs = Math.max(0, lastSimTs - pos.openTs);
+      const exitSpreadVal = strategy.computeExitSpread
+        ? strategy.computeExitSpread(closeA, closeB, pos)
+        : computeDefaultExitSpread(strategy.id, strategyParams, closeA, closeB);
       realizedPnlUsd += netPnlUsd;
       totalGrossPnlUsd += grossPnlUsd;
       totalFeeUsd += feeUsd;
       totalSlippageUsd += pos.openSlippageUsd;
+      recordClosedTradeStats(netPnlUsd, holdMs);
       if (trades.length < MAX_REPORT_TRADES) {
         trades.push({
           id: nextTradeId++,
           openTs: pos.openTs,
           closeTs: lastSimTs,
-          holdMs: Math.max(0, lastSimTs - pos.openTs),
+          holdMs,
           direction: pos.direction,
-          legA: { ...pos.legA, closePrice: closeA.toFixed(6) },
-          legB: { ...pos.legB, closePrice: closeB.toFixed(6) },
+          legA: { ...pos.legA, closePrice: formatPriceDecimal(closeA) },
+          legB: { ...pos.legB, closePrice: formatPriceDecimal(closeB) },
           notionalUsd: roundMoney(pos.notionalUsd),
           grossPnlUsd: roundMoney(grossPnlUsd),
           feeUsd: roundMoney(feeUsd),
           slippageUsd: roundMoney(pos.openSlippageUsd),
           netPnlUsd: roundMoney(netPnlUsd),
           entrySpread: roundMetric(pos.entrySpread, 4),
-          exitSpread: roundMetric(closeA - closeB, 4),
+          exitSpread: roundMetric(exitSpreadVal, 4),
           exitReason: 'end-of-stream',
         });
       }
@@ -915,15 +1033,17 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
     snapshotEquity(lastSimTs);
   }
 
-  const winCount = trades.filter(t => t.netPnlUsd > 0).length;
-  const lossCount = trades.filter(t => t.netPnlUsd < 0).length;
-  const winRate = trades.length > 0 ? roundMetric((winCount / trades.length) * 100, 2) : 0;
-  const grossWins = trades.filter(t => t.netPnlUsd > 0).reduce((s, t) => s + t.netPnlUsd, 0);
-  const grossLosses = Math.abs(trades.filter(t => t.netPnlUsd < 0).reduce((s, t) => s + t.netPnlUsd, 0));
-  const profitFactor = grossLosses > 0 ? roundMetric(grossWins / grossLosses, 3) : (grossWins > 0 ? 999 : null);
-  const avgHoldMs = trades.length > 0
-    ? Math.round(trades.reduce((s, t) => s + t.holdMs, 0) / trades.length)
-    : 0;
+  const winRate = closedTradeCount > 0 ? roundMetric((winCount / closedTradeCount) * 100, 2) : 0;
+  const profitFactor = grossLossesUsd > 0 ? roundMetric(grossWinsUsd / grossLossesUsd, 3) : null;
+  const avgHoldMs = closedTradeCount > 0 ? Math.round(totalHoldMs / closedTradeCount) : 0;
+  let sharpeRatio = 0;
+  if (closedTradeCount >= 2 && execution.initialCapitalUsd > 0) {
+    const variance = retM2 / (closedTradeCount - 1);
+    const std = Math.sqrt(Math.max(0, variance));
+    if (Number.isFinite(std) && std > 0) {
+      sharpeRatio = roundMetric((retMean / std) * Math.sqrt(closedTradeCount), 3);
+    }
+  }
   const netPnlUsd = roundMoney(realizedPnlUsd);
   const returnPct = execution.initialCapitalUsd > 0
     ? roundMetric((netPnlUsd / execution.initialCapitalUsd) * 100, 3)
@@ -950,7 +1070,7 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
       outOfOrderDropped: dataset.outOfOrderDropped,
       startTs: events[0]?.recvTs ?? null,
       endTs: lastSimTs,
-      tradeCount: trades.length,
+      tradeCount: closedTradeCount,
       winCount,
       lossCount,
       winRate,
@@ -961,7 +1081,7 @@ export async function runReplaySimulation(options: RunReplayOptions): Promise<Re
       returnPct,
       maxDrawdownUsd: roundMoney(maxDrawdownUsd),
       maxDrawdownPct: roundMetric(maxDrawdownPct, 3),
-      sharpeRatio: computeSharpe(trades, execution.initialCapitalUsd),
+      sharpeRatio,
       profitFactor,
       avgHoldMs,
       totalRejections,

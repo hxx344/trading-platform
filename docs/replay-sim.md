@@ -32,13 +32,13 @@
   - `mark`：标记价与指数价（`markPrice`、可选 `indexPrice`）；
   - `gap`：重启或断流断点标记（`reason`），在回放中主动清空受影响腿的陈旧盘口缓存。
 - **L214 续写语义**：每条事件严格区分 `sourceTs`（交易所来源时间）、`recvTs`（本机接收时间）与单腿递增 `seq`。解析与录制均按 `(venue, symbol)` 维护高水位，拒绝回退 `sourceTs` 与重复 `seq`；损坏行容错跳过并计入 `malformedLines`。
-- **旧录制无损适配**：内置解析器可直接无损读取平台既有 DEX 样本 JSONL（`tools/varlighter/pull.ts` 的 `format: 2` 配对样本行）与逐笔一档 JSONL（`[t, bid, ask, bidQty?, askQty?, src?]` 数组行）。
+- **旧录制无损适配**：内置解析器可直接无损读取平台既有 DEX 样本 JSONL（`tools/varlighter/pull.ts` 落盘的 `src/varlighter/model.ts` `Sample` 扁平字段 `aBid0`/`aAsk0` 回退 `aBid1k`/`aAsk1k`，映射 `aAt`/`bAt`/`receivedAt`/`aMark`/`bMark`/`aIndex`/`bIndex`/`aFunding`/`bFunding`）与逐笔一档 JSONL（`[t, bid, ask, bidQty?, askQty?, src?]` 数组行，其中 `[t, null, null, ...]` 映射为 `gap(book_unavailable)` 事件）。
 
 ### 2.2 有界录制器（`src/replay/recorder.ts`）
 
 - 目标目录严格限定于 `<dataDir>/recordings/`，每次刷盘复核目录与目标文件的 `lstat`/`realpath`（L201/L207），拒绝符号链接与路径穿越。
 - 单文件大小上限（默认 16 MiB）与目录总配额上限（默认 128 MiB）；超限按配额丢弃并计数，绝不写满磁盘。
-- 重启续写先读取旧文件每腿末行高水位并在首条续录前插入 `gap` 标记（L214）。
+- 重启续写先读取旧文件每腿末行高水位并在首条续录前插入 `gap` 标记（L214）；单腿 `recvTs` 跨时钟回拨保持单调不减，且仅在配额预检通过并确认入队后才清除待补 `gap` 状态。
 - 刷盘采用同目录 `flag: 'wx'` 临时文件 + 原子 `renameSync`；任何 I/O 错误仅记录降级原因并递增丢弃计数，**绝不向调用方主循环抛错**。
 
 ---
@@ -53,7 +53,7 @@
   - 单腿新鲜度按 `nowTs - Math.min(sourceTs, recvTs) <= maxQuoteAgeMs` 判定（`stale_quote`）；
   - 双腿同窗偏移按 `max(|recvA - recvB|, |sourceA - sourceB|) <= maxWindowSkewMs` 判定（`window_skew`）；
   - 使用 `src/decimal.ts` 定点 bigint 计算双腿共同步长（LCM）、`floorToStep`、最小数量（`min_qty`）、最小名义额（`min_notional`）以及多批分单的余单保留（`batch_remainder`，L227）。
-- **深度吃单与费用**：若存在有效 L2 `depth` 盘口，按十进制逐档吃单计算 VWAP（深度不足整笔数量立即拒单 `insufficient_depth`），再叠加 `slippageBps` 附加滑点；无 L2 时回退至一档加滑点并校验一档挂单量。手续费按各腿 Maker/Taker 分别计提。
+- **深度吃单、合约乘数与费用**：若存在有效且不早于当前一档报价的 L2 `depth` 盘口（`depth.recvTs >= quote.recvTs && depth.sourceTs >= quote.sourceTs`），按十进制逐档吃单计算 VWAP（深度不足整笔数量立即拒单 `insufficient_depth`），再叠加 `slippageBps` 附加滑点；无更新 L2 时回退至一档加滑点并校验一档挂单量。数量对齐、名义额、手续费、滑点、未实现及已实现盈亏均统一计入 `contractMultiplier`。期末结清（`end-of-stream`）在流末遇 `gap` 时按最后有效报价估值并保持当前策略价差口径（`bps` 或绝对价差）；全部统计指标基于全量闭环成交累积（不受明细表 `2,000` 条上限截断），无亏损成交时 `profitFactor` 返回 `null`。
 
 ### 3.2 防主进程阻塞与 DoS 护栏
 
@@ -76,7 +76,7 @@
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `GET` | `/api/replay/datasets` | 列出内置基准场景与 `<dataDir>/recordings` 合法文件（仅返回相对名与元信息，绝不泄露绝对路径） |
+| `GET` | `/api/replay/datasets` | 列出内置基准场景与 `<dataDir>/recordings` 合法文件（按 `(mtimeMs, ctimeMs, size)` 缓存摘要，大文件仅做轻量头扫描与总字节预算，未全扫时 `eventCount`/`endTs` 返回 `null`，绝不泄露绝对路径） |
 | `POST` | `/api/replay/run` | 运行离线回放并持久化 `ReplayReport`（参数校验 + 并发/耗时/事件硬限） |
 | `GET` | `/api/replay/runs?limit=30` | 列出历史回放摘要（`limit` 1–100） |
 | `GET` | `/api/replay/runs/:id` | 获取单次完整 `ReplayReport`（含成交、拒单统计与降采样权益曲线） |

@@ -1,11 +1,13 @@
 // 除息套利页（#/exdiv-arb，docs/exdiv-arb.md）本地替身预览：零外网、零真实密钥，预置路径 A/B/C 实时行情与双腿模拟执行。
 //   pnpm build:web; node scripts/dev-exdiv-arb.ts [--port 4742]
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { createExecutor } from '../src/executor.ts';
 import { exdivArbHttp, exdivArbTradeRequests } from '../src/exdiv-arb/http.ts';
+import { openExDivStore } from '../src/exdiv-arb/store.ts';
 import { runExecutor } from '../src/runtime.ts';
 import { openExDivArb } from '../src/service/exdiv-arb.ts';
 import { createSimulatedVenues } from '../src/simulation.ts';
@@ -79,10 +81,100 @@ function makeDepth(mid: number) {
   return { bids, asks };
 }
 
+// 离线替身模拟的 Binance 实盘持仓与可用保证金（与下方预置 live KORU/EWY 样本持仓一致）
+const mockPositions = new Map<string, number>([
+  ['KORUUSDT', -1000],
+  ['EWYUSDT', 135],
+]);
+let mockAvailableBalance = 25_000;
+let mockOrderSeq = 10_000;
+const mockOrders = new Map<string, Record<string, unknown>>();
+
 const fakeFetch: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-  const json = (data: unknown) => new Response(JSON.stringify(data), { status: 200, headers: { 'content-type': 'application/json' } });
+  const parsedUrl = new URL(url);
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
 
+  if (parsedUrl.pathname === '/api/v3/account') {
+    return json({ uid: 1000001 });
+  }
+  if (parsedUrl.pathname === '/fapi/v1/time') {
+    return json({ serverTime: Date.now() });
+  }
+  if (parsedUrl.pathname === '/fapi/v1/accountConfig') {
+    return json({ dualSidePosition: false });
+  }
+  if (parsedUrl.pathname === '/fapi/v3/account') {
+    return json({
+      totalMarginBalance: '50000',
+      availableBalance: String(mockAvailableBalance),
+      totalWalletBalance: '50000',
+      totalUnrealizedProfit: '0',
+      totalInitialMargin: '2500',
+      totalMaintMargin: '250',
+      multiAssetsMargin: false,
+      assets: [],
+    });
+  }
+  if (parsedUrl.pathname === '/fapi/v1/openOrders' || parsedUrl.pathname === '/fapi/v1/openAlgoOrders') {
+    return json([]);
+  }
+  if (parsedUrl.pathname === '/fapi/v3/positionRisk') {
+    const reqSym = parsedUrl.searchParams.get('symbol');
+    const symbols = reqSym ? [reqSym] : [...mockPositions.keys()];
+    return json(symbols.map(sym => {
+      const qty = mockPositions.get(sym) ?? 0;
+      const mid = BN_PRICES[sym]?.mid ?? 10;
+      return {
+        symbol: sym,
+        marginAsset: 'USDT',
+        positionSide: 'BOTH',
+        positionAmt: String(qty),
+        entryPrice: String(mid),
+        markPrice: String(mid),
+        unRealizedProfit: '0',
+        leverage: '5',
+        liquidationPrice: '0',
+        updateTime: Date.now(),
+      };
+    }));
+  }
+  if (parsedUrl.pathname === '/fapi/v1/order') {
+    if (method === 'POST') {
+      const sym = parsedUrl.searchParams.get('symbol') ?? 'EWYUSDT';
+      const side = parsedUrl.searchParams.get('side') ?? 'BUY';
+      const qty = parsedUrl.searchParams.get('quantity') ?? '0';
+      const price = parsedUrl.searchParams.get('price') ?? String(BN_PRICES[sym]?.mid ?? 10);
+      const clientOrderId = parsedUrl.searchParams.get('newClientOrderId') ?? `dev-${++mockOrderSeq}`;
+      const reduceOnly = parsedUrl.searchParams.get('reduceOnly') === 'true';
+      const fillPrice = String(BN_PRICES[sym]?.mid ?? Number(price));
+      const delta = side === 'BUY' ? Number(qty) : -Number(qty);
+      mockPositions.set(sym, Number(((mockPositions.get(sym) ?? 0) + delta).toFixed(4)));
+      const report = {
+        orderId: ++mockOrderSeq,
+        clientOrderId,
+        symbol: sym,
+        side,
+        type: 'LIMIT',
+        timeInForce: parsedUrl.searchParams.get('timeInForce') ?? 'IOC',
+        price,
+        origQty: qty,
+        executedQty: qty,
+        avgPrice: fillPrice,
+        positionSide: 'BOTH',
+        reduceOnly,
+        status: 'FILLED',
+        updateTime: Date.now(),
+      };
+      mockOrders.set(`${sym}:${clientOrderId}`, report);
+      return json(report);
+    }
+    const sym = parsedUrl.searchParams.get('symbol') ?? '';
+    const cid = parsedUrl.searchParams.get('origClientOrderId') ?? '';
+    const found = mockOrders.get(`${sym}:${cid}`);
+    return found ? json(found) : json({ code: -2013, msg: 'Order does not exist.' }, 400);
+  }
   if (url.includes('/fapi/v1/exchangeInfo')) {
     return json({
       symbols: Object.entries(BN_PRICES).map(([symbol, info]) => ({
@@ -164,6 +256,48 @@ const store = openStore(join(dir, 'executor.sqlite'));
 const { binance, bybit } = createSimulatedVenues(Date.now);
 const executor = createExecutor({ store, connectors: [binance, bybit] });
 if (!executor.acquire()) throw new Error('写入租约被占用');
+// 预置一笔 live KORU/EWY 样例持仓（与 mockPositions 及 demo-oil-bn 账户键保持一致），方便离线浏览器直接验收 EWY 单腿调仓预览与配置
+{
+  const seedStore = openExDivStore(dir);
+  const now = Date.now();
+  const demoBnKey = createHash('sha256')
+    .update(JSON.stringify(['oil', 'demo-oil-bn', 'standard', 'mainnet', 'demo-oil-api-key-123456']))
+    .digest('hex')
+    .slice(0, 32);
+  seedStore.saveAccountKey('binance', demoBnKey);
+  seedStore.upsertPosition({
+    id: 'exp-deadbeef0001',
+    revision: 1,
+    eventId: 'seed-a-koru-ewy-2026-12-29',
+    eventName: 'KORU 3x 多韩国 / EWY 对冲',
+    path: 'A',
+    mode: 'live',
+    status: 'open',
+    leg1Venue: 'binance',
+    leg1Symbol: 'KORUUSDT',
+    leg1Side: 'short',
+    leg1Qty: '1000',
+    leg1EntryPrice: 5.8,
+    leg1ClosePrice: null,
+    leg2Venue: 'binance',
+    leg2Symbol: 'EWYUSDT',
+    leg2Side: 'long',
+    leg2Qty: '135',
+    leg2EntryPrice: 120.8,
+    leg2ClosePrice: null,
+    notionalLeg1Usd: 5840,
+    initialLeg2NotionalUsd: 17520,
+    mergedSlices: 1,
+    estimatedPnlUsd: 320,
+    realizedPnlUsd: null,
+    attentionReason: null,
+    openedAt: now - 3_600_000,
+    closedAt: null,
+    updatedAt: now - 3_600_000,
+  });
+  seedStore.close();
+}
+
 const exdivArb = openExDivArb({
   dataDir: dir,
   oilBinanceBinding: { venue: 'binance', environment: 'mainnet', accountId: 'demo-oil-bn', accountMode: 'standard', credentialVersion: 1 },
@@ -175,13 +309,13 @@ const exdivArb = openExDivArb({
 if (!exdivArb.engine) throw new Error(`除息套利本地预览初始化失败：${exdivArb.degradedReason ?? 'unknown'}`);
 const engine = exdivArb.engine;
 
-// 初始化切换到 shadow 模式并预拉一次离线替身行情与 KORU.csv 快照，方便浏览器直接预览与下单验证
+// 初始化切换到 live 模式并预拉一次离线替身行情与 KORU.csv 快照，方便浏览器直接验收 EWY 实盘调仓与设置面板
 const initCtrl = new AbortController();
 await engine.refreshQuotes(initCtrl.signal);
 await engine.refreshKoruHoldings(initCtrl.signal);
 engine.saveSettings({
   expectedRevision: 1,
-  settings: { mode: 'shadow' },
+  settings: { mode: 'live' },
 }, 'dev-init-settings-0000-000000000001', 'dev-bootstrap');
 
 const runtime = runExecutor({

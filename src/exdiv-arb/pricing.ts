@@ -226,11 +226,17 @@ export function computeEventPricing(
     : (div1Rate + ratio * div2Rate) * 10_000;
   const grossDividendTotalBp = grossDividendLeg1Bp / (1 + ratio);
 
-  // 2. 建仓基差成本（仅 Path C 显式存在跨所同标的价差：买 BN ask 相对卖 HL bid 的溢价）
-  // 若假设平仓时基差回归至 0，则当前 (bnMid - hlMid)/hlMid 为建仓基差成本（半价差在滑点中计算）
+  // 2. 建仓基差成本：
+  // - Path C：跨所同标的价差，买 BN 相对卖 HL 的溢价 (leg2Price - leg1Price) / leg1Price；
+  // - Path A：做空豁免杠杆 ETF 相对币安指数价的永续贴水成本 max(0, (indexPrice - leg1Price) / leg1Price)，升水不虚增收益，缺 indexPrice 保持 0。
+  const leg1IndexPrice = typeof leg1Q.indexPrice === 'number' && Number.isFinite(leg1Q.indexPrice) && leg1Q.indexPrice > 0
+    ? leg1Q.indexPrice
+    : null;
   const entryBasisBp = event.path === 'C' && leg1Price > 0
     ? ((leg2Price - leg1Price) / leg1Price) * 10_000
-    : 0;
+    : event.path === 'A' && leg1IndexPrice !== null && leg1Price > 0
+      ? Math.max(0, ((leg1IndexPrice - leg1Price) / leg1Price) * 10_000)
+      : 0;
   if (event.path === 'C' && entryBasisBp > WIDE_BASIS_BP) {
     warnings.push('hl_basis_wide');
   }

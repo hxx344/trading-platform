@@ -7,11 +7,27 @@ import {
   computeNyCutoffUtcMs, nyLocalToUtcMs, previousNyseTradingDay,
 } from './calendar.ts';
 import type {
-  ExDivAutoRule, ExDivEvent, ExDivJob, ExDivJobLeg, ExDivPosition, ExDivSettings, ExDivVenue,
+  ExDivAutoRule, ExDivEvent, ExDivJob, ExDivJobLeg, ExDivPath, ExDivPosition, ExDivSettings,
+  ExDivSide, ExDivVenue, KoruRebalanceConfig, KoruRebalanceState,
 } from './types.ts';
 
 export const EXDIV_DB_FILE = 'exdiv-arb.sqlite';
 export const EXDIV_SCHEMA_VERSION = 1;
+export const KORU_REBALANCE_CONFIG_META_KEY = 'koru_rebalance_config';
+export const KORU_REBALANCE_STATE_META_KEY = 'koru_rebalance_state';
+
+export interface ExDivMergeMatch {
+  eventId: string;
+  mode: 'shadow' | 'live';
+  path: ExDivPath;
+  leg1Venue: ExDivVenue;
+  leg1Symbol: string;
+  leg1Side: ExDivSide;
+  leg2Venue: ExDivVenue;
+  leg2Symbol: string;
+  leg2Side: ExDivSide;
+  shadowDividend?: { settlement: number; usd: number };
+}
 
 export interface TradeRequestRecord {
   requestId: string;
@@ -45,6 +61,40 @@ export function defaultExDivSettings(nowMs: number = Date.now()): ExDivSettings 
   };
 }
 
+export function defaultKoruRebalanceConfig(nowMs: number = Date.now()): KoruRebalanceConfig {
+  return {
+    enabled: false,
+    windowStartBeforeCloseMin: 30,
+    windowEndBeforeCloseMin: 5,
+    minDriftPct: 2,
+    minDeltaUsd: 50,
+    forceDeltaUsd: 500,
+    maxOrderNotionalUsd: 2_000,
+    maxSlicesPerRound: 5,
+    maxEwyNotionalUsd: 0,
+    maxEwyMultiplierOfBase: 1.5,
+    minAvailableMarginUsd: 1_000,
+    pauseAddAboveDiscountRealizedPct: 85,
+    pauseAddAboveDailyFundingBp: 75,
+    positionMismatchTolerancePct: 2,
+    revision: 0,
+    updatedAt: nowMs,
+  };
+}
+
+export function defaultKoruRebalanceState(): KoruRebalanceState {
+  return {
+    lastAutoNyDate: null,
+    zeroFillAttempts: null,
+    lastBlockedCheck: null,
+    lastAutoOutcome: null,
+    lastAutoJobId: null,
+    lastAutoAt: null,
+    lastAutoMessage: null,
+    lastPositionCheck: null,
+  };
+}
+
 export interface ExDivStore {
   readonly db: DatabaseSync;
   transaction<T>(fn: () => T): T;
@@ -52,6 +102,10 @@ export interface ExDivStore {
   saveSettings(next: ExDivSettings): ExDivSettings;
   getMeta(key: string): string | null;
   setMeta(key: string, value: string): void;
+  getKoruRebalanceConfig(): KoruRebalanceConfig;
+  saveKoruRebalanceConfig(next: KoruRebalanceConfig): KoruRebalanceConfig;
+  getKoruRebalanceState(): KoruRebalanceState;
+  saveKoruRebalanceState(next: KoruRebalanceState): KoruRebalanceState;
   getAccountKey(venue: ExDivVenue): string | null;
   saveAccountKey(venue: ExDivVenue, key: string): void;
   listEvents(): ExDivEvent[];
@@ -65,10 +119,12 @@ export interface ExDivStore {
   deleteAutoRuleByEvent(eventId: string): boolean;
   listPositions(limit?: number): ExDivPosition[];
   listActivePositions(): ExDivPosition[];
+  findOpenPositionForMerge(match: ExDivMergeMatch): ExDivPosition | null;
   getPosition(id: string): ExDivPosition | null;
   upsertPosition(pos: ExDivPosition): void;
   listJobs(limit?: number): ExDivJob[];
   listInFlightJobs(): ExDivJob[];
+  lastCompletedOpenAt(eventId: string, mode: 'shadow' | 'live'): number | null;
   findLatestJobForPosition(positionId: string): ExDivJob | null;
   getJob(id: string): ExDivJob | null;
   upsertJob(job: ExDivJob): void;
@@ -295,6 +351,99 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
     return new Set(readSettings().exemptSymbols);
   }
 
+  function parseKoruRebalanceConfig(raw: string | null): KoruRebalanceConfig {
+    const def = defaultKoruRebalanceConfig(now());
+    if (!raw) return def;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return def;
+      const obj = parsed as Partial<KoruRebalanceConfig>;
+      const num = (v: unknown, fallback: number, min: number, max: number): number =>
+        typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max ? v : fallback;
+      const startMin = Math.round(num(obj.windowStartBeforeCloseMin, def.windowStartBeforeCloseMin, 5, 60));
+      const endMin = Math.round(num(obj.windowEndBeforeCloseMin, def.windowEndBeforeCloseMin, 1, 30));
+      const validWindow = startMin > endMin;
+      return {
+        enabled: typeof obj.enabled === 'boolean' ? obj.enabled : def.enabled,
+        windowStartBeforeCloseMin: validWindow ? startMin : def.windowStartBeforeCloseMin,
+        windowEndBeforeCloseMin: validWindow ? endMin : def.windowEndBeforeCloseMin,
+        minDriftPct: num(obj.minDriftPct, def.minDriftPct, 0.5, 20),
+        minDeltaUsd: num(obj.minDeltaUsd, def.minDeltaUsd, 10, 10_000),
+        forceDeltaUsd: num(obj.forceDeltaUsd, def.forceDeltaUsd, 50, 100_000),
+        maxOrderNotionalUsd: num(obj.maxOrderNotionalUsd, def.maxOrderNotionalUsd, 20, 50_000),
+        maxSlicesPerRound: Math.round(num(obj.maxSlicesPerRound, def.maxSlicesPerRound, 1, 20)),
+        maxEwyNotionalUsd: num(obj.maxEwyNotionalUsd, def.maxEwyNotionalUsd, 0, 2_000_000),
+        maxEwyMultiplierOfBase: num(obj.maxEwyMultiplierOfBase, def.maxEwyMultiplierOfBase, 1.0, 3.0),
+        minAvailableMarginUsd: num(obj.minAvailableMarginUsd, def.minAvailableMarginUsd, 0, 1_000_000),
+        pauseAddAboveDiscountRealizedPct: num(obj.pauseAddAboveDiscountRealizedPct, def.pauseAddAboveDiscountRealizedPct, 0, 100),
+        pauseAddAboveDailyFundingBp: num(obj.pauseAddAboveDailyFundingBp, def.pauseAddAboveDailyFundingBp, 0, 500),
+        positionMismatchTolerancePct: num(obj.positionMismatchTolerancePct, def.positionMismatchTolerancePct, 0.1, 10),
+        revision: typeof obj.revision === 'number' && Number.isSafeInteger(obj.revision) && obj.revision >= 0 ? obj.revision : def.revision,
+        updatedAt: typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) ? obj.updatedAt : def.updatedAt,
+      };
+    } catch {
+      return def;
+    }
+  }
+
+  function parseKoruRebalanceState(raw: string | null): KoruRebalanceState {
+    const def = defaultKoruRebalanceState();
+    if (!raw) return def;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return def;
+      const obj = parsed as Partial<KoruRebalanceState>;
+      const zfa = obj.zeroFillAttempts;
+      const validZfa = zfa && typeof zfa === 'object'
+        && typeof zfa.nyDate === 'string'
+        && typeof zfa.count === 'number' && Number.isFinite(zfa.count) && zfa.count >= 0
+        && typeof zfa.lastAt === 'number' && Number.isFinite(zfa.lastAt)
+        ? { nyDate: zfa.nyDate, count: Math.floor(zfa.count), lastAt: zfa.lastAt }
+        : null;
+      const lbc = obj.lastBlockedCheck;
+      const validLbc = lbc && typeof lbc === 'object'
+        && typeof lbc.nyDate === 'string'
+        && typeof lbc.outcome === 'string'
+        && typeof lbc.at === 'number' && Number.isFinite(lbc.at)
+        && typeof lbc.configRevision === 'number' && Number.isFinite(lbc.configRevision)
+        ? { nyDate: lbc.nyDate, outcome: lbc.outcome, at: lbc.at, configRevision: lbc.configRevision }
+        : null;
+      const lpc = obj.lastPositionCheck;
+      const validLpc = lpc && typeof lpc === 'object'
+        && typeof lpc.checkedAt === 'number' && Number.isFinite(lpc.checkedAt)
+        && typeof lpc.ok === 'boolean'
+        && typeof lpc.localKoruShortQty === 'number' && Number.isFinite(lpc.localKoruShortQty)
+        && typeof lpc.remoteKoruShortQty === 'number' && Number.isFinite(lpc.remoteKoruShortQty)
+        && typeof lpc.localEwyLongQty === 'number' && Number.isFinite(lpc.localEwyLongQty)
+        && typeof lpc.remoteEwyLongQty === 'number' && Number.isFinite(lpc.remoteEwyLongQty)
+        ? {
+          checkedAt: lpc.checkedAt,
+          ok: lpc.ok,
+          localKoruShortQty: lpc.localKoruShortQty,
+          remoteKoruShortQty: lpc.remoteKoruShortQty,
+          localEwyLongQty: lpc.localEwyLongQty,
+          remoteEwyLongQty: lpc.remoteEwyLongQty,
+          availableMarginUsd: typeof lpc.availableMarginUsd === 'number' && Number.isFinite(lpc.availableMarginUsd)
+            ? lpc.availableMarginUsd
+            : null,
+          reason: typeof lpc.reason === 'string' ? lpc.reason : null,
+        }
+        : null;
+      return {
+        lastAutoNyDate: typeof obj.lastAutoNyDate === 'string' ? obj.lastAutoNyDate : null,
+        zeroFillAttempts: validZfa,
+        lastBlockedCheck: validLbc,
+        lastAutoOutcome: typeof obj.lastAutoOutcome === 'string' ? (obj.lastAutoOutcome as KoruRebalanceState['lastAutoOutcome']) : null,
+        lastAutoJobId: typeof obj.lastAutoJobId === 'string' ? obj.lastAutoJobId : null,
+        lastAutoAt: typeof obj.lastAutoAt === 'number' && Number.isFinite(obj.lastAutoAt) ? obj.lastAutoAt : null,
+        lastAutoMessage: typeof obj.lastAutoMessage === 'string' ? obj.lastAutoMessage : null,
+        lastPositionCheck: validLpc,
+      };
+    } catch {
+      return def;
+    }
+  }
+
   return {
     db,
     transaction,
@@ -315,6 +464,28 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
     },
     setMeta(key, value) {
       db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(key, value);
+    },
+    getKoruRebalanceConfig() {
+      const row = db.prepare('SELECT value FROM meta WHERE key = ?').get(KORU_REBALANCE_CONFIG_META_KEY) as { value?: unknown } | undefined;
+      return parseKoruRebalanceConfig(typeof row?.value === 'string' ? row.value : null);
+    },
+    saveKoruRebalanceConfig(next) {
+      db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(
+        KORU_REBALANCE_CONFIG_META_KEY,
+        JSON.stringify(next),
+      );
+      return next;
+    },
+    getKoruRebalanceState() {
+      const row = db.prepare('SELECT value FROM meta WHERE key = ?').get(KORU_REBALANCE_STATE_META_KEY) as { value?: unknown } | undefined;
+      return parseKoruRebalanceState(typeof row?.value === 'string' ? row.value : null);
+    },
+    saveKoruRebalanceState(next) {
+      db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(
+        KORU_REBALANCE_STATE_META_KEY,
+        JSON.stringify(next),
+      );
+      return next;
     },
     getAccountKey(venue) {
       const row = db.prepare('SELECT value FROM meta WHERE key = ?').get(`active-account:${venue}`);
@@ -392,6 +563,23 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
       const rows = db.prepare("SELECT json FROM positions WHERE status IN ('open', 'closing', 'attention') ORDER BY updated_at DESC").all() as { json: string }[];
       return rows.map(r => JSON.parse(r.json) as ExDivPosition);
     },
+    findOpenPositionForMerge(match) {
+      const rows = db.prepare(
+        "SELECT json FROM positions WHERE event_id = ? AND mode = ? AND status = 'open' ORDER BY opened_at ASC, id ASC",
+      ).all(match.eventId, match.mode) as { json: string }[];
+      for (const row of rows) {
+        const pos = JSON.parse(row.json) as ExDivPosition;
+        if (pos.path !== match.path) continue;
+        if (pos.leg1Venue !== match.leg1Venue || pos.leg1Symbol !== match.leg1Symbol || pos.leg1Side !== match.leg1Side) continue;
+        if (pos.leg2Venue !== match.leg2Venue || pos.leg2Symbol !== match.leg2Symbol || pos.leg2Side !== match.leg2Side) continue;
+        const a = pos.shadowDividend;
+        const b = match.shadowDividend;
+        const sameShadowDiv = (!a && !b) || (!!a && !!b && a.settlement === b.settlement && a.usd === b.usd);
+        if (!sameShadowDiv) continue;
+        return pos;
+      }
+      return null;
+    },
     getPosition(id) {
       const row = db.prepare('SELECT json FROM positions WHERE id = ?').get(id) as { json: string } | undefined;
       return row ? (JSON.parse(row.json) as ExDivPosition) : null;
@@ -420,6 +608,12 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
         const job = JSON.parse(r.json) as ExDivJob;
         return { ...job, legs: legsByJob.get(r.id) ?? job.legs ?? [] };
       });
+    },
+    lastCompletedOpenAt(eventId, mode) {
+      const row = db.prepare(
+        "SELECT MAX(updated_at) AS ts FROM jobs WHERE event_id = ? AND mode = ? AND action = 'open' AND status = 'completed'",
+      ).get(eventId, mode) as { ts?: unknown } | undefined;
+      return typeof row?.ts === 'number' && Number.isFinite(row.ts) ? row.ts : null;
     },
     findLatestJobForPosition(positionId) {
       const row = db.prepare("SELECT id, json FROM jobs WHERE position_id = ? ORDER BY status IN ('attention', 'running', 'pending') DESC, created_at DESC, rowid DESC LIMIT 1").get(positionId) as { id: string; json: string } | undefined;

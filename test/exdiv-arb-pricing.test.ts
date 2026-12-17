@@ -20,6 +20,7 @@ function makeLegQuote(overrides: Partial<ExDivLegQuote> & { symbol: string; mid:
     ask,
     mid: overrides.mid,
     markPrice: overrides.markPrice ?? overrides.mid,
+    ...(overrides.indexPrice !== undefined ? { indexPrice: overrides.indexPrice } : {}),
     fundingRate: overrides.fundingRate ?? 0,
     fundingIntervalHours: overrides.fundingIntervalHours ?? 8,
     nextFundingTimeMs: null,
@@ -326,4 +327,42 @@ test('资本利得上下限仅作情景，币安金额、标的和豁免分别�
     assert.equal(binanceDividendWindow(watch), undefined);
     assert.match(openBlockReason(watch, t)!, /仅观察/);
   }
+});
+
+test('路径 A 净收益扣减现货/指数贴水基差，升水不虚增收益，缺 indexPrice 保持兼容', () => {
+  const seeds = buildSeedEvents(1_000_000);
+  const koru = { ...seeds.find(e => e.id === 'seed-a-koru-ewy-2026-12-29')!, leg1: { ...seeds.find(e => e.id === 'seed-a-koru-ewy-2026-12-29')!.leg1, dividendUsd: 0.4 } };
+  const nowMs = koru.cutoffUtcMs - 3 * 3_600_000;
+  const opts = {
+    nowMs, notionalLeg1Usd: 1000, binanceTakerFeeBp: 4, hlTakerFeeBp: 4.5, maxQuoteAgeMs: 25_000, exitHoldMinutes: 15,
+  };
+
+  // 1. 缺 indexPrice：保持 entryBasisBp = 0 向后兼容
+  const qNoIndex: ExDivEventQuote = {
+    eventId: koru.id, fetchedAt: nowMs, stale: false, error: null,
+    leg1: makeLegQuote({ symbol: 'KORUUSDT', mid: 5.8, receivedAt: nowMs }),
+    leg2: makeLegQuote({ symbol: 'EWYUSDT', mid: 120.8, receivedAt: nowMs }),
+  };
+  const pNoIndex = computeEventPricing(koru, qNoIndex, opts);
+  assert.equal(pNoIndex.entryBasisBp, 0);
+
+  // 2. 永续相对指数贴水（indexPrice 6.00 > mid 5.80）：entryBasisBp = (6.00 - 5.80) / 5.80 * 10000 ≈ 344.83 bp，且净收益精确扣减该基差
+  const qDiscount: ExDivEventQuote = {
+    ...qNoIndex,
+    leg1: makeLegQuote({ symbol: 'KORUUSDT', mid: 5.8, indexPrice: 6.0, receivedAt: nowMs }),
+    leg2: makeLegQuote({ symbol: 'EWYUSDT', mid: 120.8, indexPrice: 120.8, receivedAt: nowMs }),
+  };
+  const pDiscount = computeEventPricing(koru, qDiscount, opts);
+  const expectedBasis = Number((((6.0 - 5.8) / 5.8) * 10_000).toFixed(2));
+  assert.equal(pDiscount.entryBasisBp, expectedBasis);
+  assert.ok(Math.abs((pNoIndex.netYieldLeg1Bp - pDiscount.netYieldLeg1Bp) - expectedBasis) < 0.05);
+
+  // 3. 永续相对指数升水（indexPrice 5.70 < mid 5.80）：entryBasisBp 钳制为 0，不虚增净收益
+  const qPremium: ExDivEventQuote = {
+    ...qNoIndex,
+    leg1: makeLegQuote({ symbol: 'KORUUSDT', mid: 5.8, indexPrice: 5.7, receivedAt: nowMs }),
+  };
+  const pPremium = computeEventPricing(koru, qPremium, opts);
+  assert.equal(pPremium.entryBasisBp, 0);
+  assert.equal(pPremium.netYieldLeg1Bp, pNoIndex.netYieldLeg1Bp);
 });

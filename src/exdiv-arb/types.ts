@@ -187,6 +187,8 @@ export interface ExDivAutoRule {
   maxNegFundingBp: number;
   /** 单批建仓 Leg 1 名义金额（USD）。 */
   sliceNotionalUsd: number;
+  /** 同事件分批建仓冷却秒数（0..86400，缺省 0 表示不限制；仅按成功完成的开仓计冷却）。 */
+  sliceCooldownSeconds?: number;
   /** 该事件总目标 Leg 1 名义金额（USD）。 */
   maxTotalNotionalUsd: number;
   /** 除息切价后延迟多少分钟自动平仓（默认 15 分钟）。 */
@@ -261,7 +263,7 @@ export interface ExDivJob {
   requestId: string;
   eventId: string;
   positionId: string | null;
-  action: 'open' | 'close';
+  action: 'open' | 'close' | 'rebalance';
   mode: 'shadow' | 'live';
   source: 'manual' | 'auto';
   status: ExDivJobStatus;
@@ -269,6 +271,17 @@ export interface ExDivJob {
   message: string | null;
   /** 平仓任务受理时该仓的剩余量，核单按此基数扣累计成交，避免重复扣减。 */
   closeStart?: { leg1Qty: string; leg2Qty: string };
+  /** 仅 EWY 单腿调仓任务受理时的起始基线，核单/结算/恢复均按此基数重算以确保幂等。 */
+  rebalanceStart?: {
+    positionId: string;
+    side: ExDivSide;
+    ewyQtyBefore: string;
+    ewyEntryPriceBefore: number;
+    realizedPnlBefore: number;
+    targetDeltaQty: string;
+    nyDate: string;
+    cappedAtUsd?: number | null;
+  };
   legs: ExDivJobLeg[];
   createdAt: number;
   updatedAt: number;
@@ -276,7 +289,7 @@ export interface ExDivJob {
 
 export interface ExDivPosition {
   id: string;
-  /** 每次受理平仓递增，旧库缺省为 0。同一毫秒内零成交退回 open 也会作废旧预览。 */
+  /** 每次受理平仓/调仓或合仓递增，旧库缺省为 0。同一毫秒内零成交退回 open 也会作废旧预览。 */
   revision?: number;
   eventId: string;
   eventName: string;
@@ -296,6 +309,10 @@ export interface ExDivPosition {
   leg2EntryPrice: number;
   leg2ClosePrice: number | null;
   notionalLeg1Usd: number;
+  /** 建仓与合仓累计的初始 Leg 2 名义金额（调仓不改，旧库缺省回退 notionalLeg1Usd * 3）。 */
+  initialLeg2NotionalUsd?: number;
+  /** 合入该主仓位的成功开仓批次数（旧库缺省视为 1）。 */
+  mergedSlices?: number;
   estimatedPnlUsd: number | null;
   realizedPnlUsd: number | null;
   attentionReason: string | null;
@@ -464,6 +481,108 @@ export interface KoruMonitorView {
   computedAt: number;
 }
 
+export type KoruRebalanceOutcome =
+  | 'completed'
+  | 'partial_capped'
+  | 'partial_stopped'
+  | 'blocked_cap'
+  | 'blocked_margin'
+  | 'blocked_discount'
+  | 'blocked_funding'
+  | 'blocked_mismatch'
+  | 'blocked_l205'
+  | 'blocked_multi_pos'
+  | 'attention'
+  | 'failed'
+  | 'skipped_hold'
+  | 'skipped_index';
+
+export interface KoruRebalanceConfig {
+  enabled: boolean;
+  /** 收盘前多少分钟开启窗口（5..60，必须严格大于 windowEndBeforeCloseMin）。 */
+  windowStartBeforeCloseMin: number;
+  /** 收盘前多少分钟关闭窗口（1..30）。 */
+  windowEndBeforeCloseMin: number;
+  /** 死区：最小敞口偏离百分比（0.5..20）。 */
+  minDriftPct: number;
+  /** 死区：最小调仓金额 USD（10..10000）。 */
+  minDeltaUsd: number;
+  /** 强触发：绝对偏离金额达到该阈值即突破比例死区（50..100000）。 */
+  forceDeltaUsd: number;
+  /** 单笔拆单名义上限 USD（20..50000）。 */
+  maxOrderNotionalUsd: number;
+  /** 单轮最多拆单笔数（1..20）。 */
+  maxSlicesPerRound: number;
+  /** EWY 名义绝对上限 USD（0..2000000，0 表示仅按初始倍数封顶）。 */
+  maxEwyNotionalUsd: number;
+  /** EWY 名义相对初始基准的最大倍数（1.0..3.0）。 */
+  maxEwyMultiplierOfBase: number;
+  /** 币安账户可用保证金底线 USD（0..1000000）。 */
+  minAvailableMarginUsd: number;
+  /** 贴水兑现进度达到该百分比时自动暂停加多（0..100，0=关闭）。 */
+  pauseAddAboveDiscountRealizedPct: number;
+  /** 日化合成资金费成本达到该 bp 时自动暂停加多（0..500，0=关闭）。 */
+  pauseAddAboveDailyFundingBp: number;
+  /** 发单前实仓交叉核对容差百分比（0.1..10）。 */
+  positionMismatchTolerancePct: number;
+  revision: number;
+  updatedAt: number;
+}
+
+export interface KoruPositionCheck {
+  checkedAt: number;
+  ok: boolean;
+  localKoruShortQty: number;
+  remoteKoruShortQty: number;
+  localEwyLongQty: number;
+  remoteEwyLongQty: number;
+  availableMarginUsd: number | null;
+  reason: string | null;
+}
+
+export interface KoruRebalanceState {
+  lastAutoNyDate: string | null;
+  zeroFillAttempts: { nyDate: string; count: number; lastAt: number } | null;
+  lastBlockedCheck?: { nyDate: string; outcome: string; at: number; configRevision: number } | null;
+  lastAutoOutcome: KoruRebalanceOutcome | null;
+  lastAutoJobId: string | null;
+  lastAutoAt: number | null;
+  lastAutoMessage: string | null;
+  lastPositionCheck: KoruPositionCheck | null;
+}
+
+export interface ExDivRebalancePreview {
+  previewId: string;
+  eventId: string;
+  positionId: string;
+  mode: 'live';
+  nyDate: string;
+  side: ExDivSide;
+  reduceOnly: boolean;
+  koruIndexPrice: number;
+  ewyIndexPrice: number;
+  localKoruShortQty: number;
+  remoteKoruShortQty: number;
+  localEwyLongQty: number;
+  remoteEwyLongQty: number;
+  targetEwyNotionalUsd: number;
+  currentEwyNotionalUsd: number;
+  rawDeltaUsd: number;
+  plannedDeltaUsd: number;
+  plannedQty: string;
+  cappedAtUsd: number | null;
+  effectiveCapUsd: number | null;
+  availableMarginUsd: number | null;
+  estimatedSlices: number;
+  maxOrderNotionalUsd: number;
+  limitPrice: string;
+  referencePrice: number;
+  driftPct: number;
+  warnings: string[];
+  createdAt: number;
+  expiresAt: number;
+}
+
 export interface ExDivStateView {
   now: number;
   settings: ExDivSettings;
@@ -477,8 +596,13 @@ export interface ExDivStateView {
   attentionCount: number;
   lastRefreshAt: number | null;
   lastRefreshError: string | null;
-  /** KORU 实物穿透只读监控视图（绝不自动驱动实盘开仓）。 */
+  /** KORU 实物穿透监控视图（绝不自动驱动实盘开仓）。 */
   koruMonitor?: KoruMonitorView;
+  /** KORU/EWY 仅 EWY 侧实盘调仓配置与运行态。 */
+  koruRebalance?: {
+    config: KoruRebalanceConfig;
+    state: KoruRebalanceState;
+  };
 }
 
 export function sanitizeErrorText(raw: unknown, maxLen = 240): string {

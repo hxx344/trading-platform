@@ -1,7 +1,8 @@
 // 除息套利页纯函数表单校验、格式化与排序逻辑（无 DOM 依赖，便于 web/test 离线单测）。
 import type {
-  ExDivAutoRule, ExDivBinanceSource, ExDivEventInput, ExDivEventRowView, ExDivMode, ExDivPath,
+  ExDivAutoRule, ExDivBinanceSource, ExDivEventInput, ExDivEventRowView, ExDivJob, ExDivMode, ExDivPath,
   ExDivSettings, ExDivSide, ExDivWarningCode, KoruMarketMetrics, KoruMonitorView, KoruRebalanceAdvice,
+  KoruRebalanceConfig, KoruRebalanceOutcome,
 } from '../../src/exdiv-arb/types.ts';
 
 export type ExDivTab = 'opportunities' | 'desk' | 'positions' | 'settings';
@@ -35,6 +36,33 @@ export const WARNING_LABELS: Record<ExDivWarningCode, string> = {
   cross_settlement_usdc_usdt: 'USDC/USDT 跨保证金',
   negative_net_yield: '净收益为负',
 };
+
+export function jobActionLabel(action: ExDivJob['action']): string {
+  if (action === 'open') return '开仓';
+  if (action === 'close') return '平仓';
+  return 'EWY 调仓';
+}
+
+const KORU_REBALANCE_OUTCOME_LABELS: Record<KoruRebalanceOutcome, string> = {
+  completed: '已完成',
+  partial_capped: '已成交（触顶截断）',
+  partial_stopped: '部分成交已停',
+  blocked_cap: '拦截：触及名义上限',
+  blocked_margin: '拦截：保证金不足',
+  blocked_discount: '拦截：贴水已充分兑现',
+  blocked_funding: '拦截：资金费超限',
+  blocked_mismatch: '拦截：实仓核对不一致',
+  blocked_l205: '拦截：L205 合约冲突',
+  blocked_multi_pos: '拦截：存在多笔持仓',
+  attention: '需人工核对',
+  failed: '零成交未完成',
+  skipped_hold: '死区内跳过',
+  skipped_index: '缺少指数价',
+};
+
+export function koruRebalanceOutcomeLabel(outcome: KoruRebalanceOutcome | null | undefined): string {
+  return outcome ? (KORU_REBALANCE_OUTCOME_LABELS[outcome] ?? outcome) : '暂无记录';
+}
 
 export function formatCountdown(msToCutoff: number): string {
   const abs = Math.abs(msToCutoff);
@@ -355,6 +383,7 @@ export interface AutoRuleDraft {
   maxNegFundingBp: string;
   sliceNotionalUsd: string;
   maxTotalNotionalUsd: string;
+  sliceCooldownSeconds: string;
   exitAfterCutoffMinutes: string;
   confirmUnverifiedExemption: boolean;
 }
@@ -370,12 +399,13 @@ export interface ValidatedAutoRulePayload {
   maxNegFundingBp: number;
   sliceNotionalUsd: number;
   maxTotalNotionalUsd: number;
+  sliceCooldownSeconds: number;
   exitAfterCutoffMinutes: number;
   confirmUnverifiedExemption: boolean;
 }
 
 export function validateAutoRuleDraft(
-  draft: AutoRuleDraft,
+  draft: Omit<AutoRuleDraft, 'sliceCooldownSeconds'> & { sliceCooldownSeconds?: string },
   opts: { maxSingleNotionalUsd: number; unverifiedExemption: boolean; minLeadMs?: number },
 ): { ok: true; payload: ValidatedAutoRulePayload } | { ok: false; error: string } {
   if (!draft.eventId.trim()) return { ok: false, error: '请先选择除息事件' };
@@ -395,6 +425,12 @@ export function validateAutoRuleDraft(
   if (!slice.ok) return slice;
   const maxTotal = parseStrictFinite(draft.maxTotalNotionalUsd, slice.value, opts.maxSingleNotionalUsd * 10, '总目标名义金额（USD）');
   if (!maxTotal.ok) return maxTotal;
+  const rawCooldown = draft.sliceCooldownSeconds === undefined ? '0' : draft.sliceCooldownSeconds;
+  const cooldown = rawCooldown.trim() === ''
+    ? { ok: true as const, value: 0 }
+    : parseStrictFinite(rawCooldown, 0, 86_400, '分批冷却（秒）');
+  if (!cooldown.ok) return cooldown;
+  if (!Number.isInteger(cooldown.value)) return { ok: false, error: '分批冷却（秒）须为整数' };
   const exitMin = parseStrictFinite(draft.exitAfterCutoffMinutes, 1, 1440, '除息后平仓延迟（分钟）');
   if (!exitMin.ok) return exitMin;
   if (draft.enabled && draft.mode === 'live' && opts.unverifiedExemption && !draft.confirmUnverifiedExemption) {
@@ -413,6 +449,7 @@ export function validateAutoRuleDraft(
       maxNegFundingBp: maxNegFund.value,
       sliceNotionalUsd: slice.value,
       maxTotalNotionalUsd: maxTotal.value,
+      sliceCooldownSeconds: cooldown.value,
       exitAfterCutoffMinutes: exitMin.value,
       confirmUnverifiedExemption: draft.confirmUnverifiedExemption,
     },
@@ -522,6 +559,7 @@ export function autoRuleToDraft(rule: ExDivAutoRule | null, eventId: string, set
       maxNegFundingBp: String(rule.maxNegFundingBp),
       sliceNotionalUsd: String(rule.sliceNotionalUsd),
       maxTotalNotionalUsd: String(rule.maxTotalNotionalUsd),
+      sliceCooldownSeconds: String(rule.sliceCooldownSeconds ?? 0),
       exitAfterCutoffMinutes: String(rule.exitAfterCutoffMinutes),
       confirmUnverifiedExemption: rule.enabled && rule.mode === 'live'
         && !!expectedEntryTerms && rule.entryTerms === expectedEntryTerms && rule.confirmUnverifiedExemption,
@@ -539,7 +577,103 @@ export function autoRuleToDraft(rule: ExDivAutoRule | null, eventId: string, set
     maxNegFundingBp: '50',
     sliceNotionalUsd: String(defUsd),
     maxTotalNotionalUsd: String(defUsd * 3),
+    sliceCooldownSeconds: '0',
     exitAfterCutoffMinutes: String(settings?.defaultExitHoldMinutes ?? 15),
     confirmUnverifiedExemption: false,
+  };
+}
+
+export interface KoruRebalanceConfigDraft {
+  revision: number;
+  enabled: boolean;
+  windowStartBeforeCloseMin: string;
+  windowEndBeforeCloseMin: string;
+  minDriftPct: string;
+  minDeltaUsd: string;
+  forceDeltaUsd: string;
+  maxOrderNotionalUsd: string;
+  maxSlicesPerRound: string;
+  maxEwyNotionalUsd: string;
+  maxEwyMultiplierOfBase: string;
+  minAvailableMarginUsd: string;
+  pauseAddAboveDiscountRealizedPct: string;
+  pauseAddAboveDailyFundingBp: string;
+  positionMismatchTolerancePct: string;
+}
+
+export function koruRebalanceConfigToDraft(config: KoruRebalanceConfig): KoruRebalanceConfigDraft {
+  return {
+    revision: config.revision,
+    enabled: config.enabled,
+    windowStartBeforeCloseMin: String(config.windowStartBeforeCloseMin),
+    windowEndBeforeCloseMin: String(config.windowEndBeforeCloseMin),
+    minDriftPct: String(config.minDriftPct),
+    minDeltaUsd: String(config.minDeltaUsd),
+    forceDeltaUsd: String(config.forceDeltaUsd),
+    maxOrderNotionalUsd: String(config.maxOrderNotionalUsd),
+    maxSlicesPerRound: String(config.maxSlicesPerRound),
+    maxEwyNotionalUsd: String(config.maxEwyNotionalUsd),
+    maxEwyMultiplierOfBase: String(config.maxEwyMultiplierOfBase),
+    minAvailableMarginUsd: String(config.minAvailableMarginUsd),
+    pauseAddAboveDiscountRealizedPct: String(config.pauseAddAboveDiscountRealizedPct),
+    pauseAddAboveDailyFundingBp: String(config.pauseAddAboveDailyFundingBp),
+    positionMismatchTolerancePct: String(config.positionMismatchTolerancePct),
+  };
+}
+
+export function validateKoruRebalanceConfigDraft(draft: KoruRebalanceConfigDraft): {
+  ok: true;
+  payload: Omit<KoruRebalanceConfig, 'revision' | 'updatedAt'>;
+} | { ok: false; error: string } {
+  const windowStart = parseStrictFinite(draft.windowStartBeforeCloseMin, 5, 60, '收盘前窗口开始（分钟）');
+  if (!windowStart.ok) return windowStart;
+  if (!Number.isInteger(windowStart.value)) return { ok: false, error: '收盘前窗口开始（分钟）须为整数' };
+  const windowEnd = parseStrictFinite(draft.windowEndBeforeCloseMin, 1, 30, '收盘前窗口结束（分钟）');
+  if (!windowEnd.ok) return windowEnd;
+  if (!Number.isInteger(windowEnd.value)) return { ok: false, error: '收盘前窗口结束（分钟）须为整数' };
+  if (windowStart.value <= windowEnd.value) {
+    return { ok: false, error: '收盘前窗口开始分钟必须严格大于结束分钟' };
+  }
+  const minDriftPct = parseStrictFinite(draft.minDriftPct, 0.5, 20, '最小偏离比例（%）');
+  if (!minDriftPct.ok) return minDriftPct;
+  const minDeltaUsd = parseStrictFinite(draft.minDeltaUsd, 10, 10_000, '最小调仓金额（USD）');
+  if (!minDeltaUsd.ok) return minDeltaUsd;
+  const forceDeltaUsd = parseStrictFinite(draft.forceDeltaUsd, 50, 100_000, '强制调仓金额（USD）');
+  if (!forceDeltaUsd.ok) return forceDeltaUsd;
+  const maxOrderNotionalUsd = parseStrictFinite(draft.maxOrderNotionalUsd, 20, 50_000, '单笔拆单上限（USD）');
+  if (!maxOrderNotionalUsd.ok) return maxOrderNotionalUsd;
+  const maxSlices = parseStrictFinite(draft.maxSlicesPerRound, 1, 20, '单轮最大拆单数');
+  if (!maxSlices.ok) return maxSlices;
+  if (!Number.isInteger(maxSlices.value)) return { ok: false, error: '单轮最大拆单数须为整数' };
+  const maxEwyNotionalUsd = parseStrictFinite(draft.maxEwyNotionalUsd, 0, 2_000_000, 'EWY 绝对名义上限（USD）');
+  if (!maxEwyNotionalUsd.ok) return maxEwyNotionalUsd;
+  const maxEwyMultiplierOfBase = parseStrictFinite(draft.maxEwyMultiplierOfBase, 1.0, 3.0, 'EWY 初始基准倍数上限');
+  if (!maxEwyMultiplierOfBase.ok) return maxEwyMultiplierOfBase;
+  const minAvailableMarginUsd = parseStrictFinite(draft.minAvailableMarginUsd, 0, 1_000_000, '可用保证金底线（USD）');
+  if (!minAvailableMarginUsd.ok) return minAvailableMarginUsd;
+  const pauseAddAboveDiscountRealizedPct = parseStrictFinite(draft.pauseAddAboveDiscountRealizedPct, 0, 100, '贴水兑现暂停加多阈值（%）');
+  if (!pauseAddAboveDiscountRealizedPct.ok) return pauseAddAboveDiscountRealizedPct;
+  const pauseAddAboveDailyFundingBp = parseStrictFinite(draft.pauseAddAboveDailyFundingBp, 0, 500, '日化合成资金费暂停加多阈值（bp）');
+  if (!pauseAddAboveDailyFundingBp.ok) return pauseAddAboveDailyFundingBp;
+  const positionMismatchTolerancePct = parseStrictFinite(draft.positionMismatchTolerancePct, 0.1, 10, '实仓核对容差（%）');
+  if (!positionMismatchTolerancePct.ok) return positionMismatchTolerancePct;
+  return {
+    ok: true,
+    payload: {
+      enabled: draft.enabled,
+      windowStartBeforeCloseMin: windowStart.value,
+      windowEndBeforeCloseMin: windowEnd.value,
+      minDriftPct: minDriftPct.value,
+      minDeltaUsd: minDeltaUsd.value,
+      forceDeltaUsd: forceDeltaUsd.value,
+      maxOrderNotionalUsd: maxOrderNotionalUsd.value,
+      maxSlicesPerRound: maxSlices.value,
+      maxEwyNotionalUsd: maxEwyNotionalUsd.value,
+      maxEwyMultiplierOfBase: maxEwyMultiplierOfBase.value,
+      minAvailableMarginUsd: minAvailableMarginUsd.value,
+      pauseAddAboveDiscountRealizedPct: pauseAddAboveDiscountRealizedPct.value,
+      pauseAddAboveDailyFundingBp: pauseAddAboveDailyFundingBp.value,
+      positionMismatchTolerancePct: positionMismatchTolerancePct.value,
+    },
   };
 }

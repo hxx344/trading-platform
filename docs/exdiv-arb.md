@@ -6,6 +6,30 @@
 
 ---
 
+## KORU/EWY 仅 EWY 侧实盘自动调仓与开仓口径修正（R3，回滚版本 v0.300.0）
+
+- **要改变的用户可见行为**：
+  - **仅 EWY 侧实盘自动/手动单腿调仓**：面向 `KORUUSDT` 空单 + `EWYUSDT` 多单的 `live` 实盘持仓（不做 `shadow` 调仓分支），新增美股收盘前窗口自动调仓（默认关闭，须在机会榜「KORU 实物穿透监控」面板保存开启，自动适配 `12/24` 等 `13:00 ET` 提前收盘，休市日与过 `2026-12-29` 切价不运行，按美东日期 `nyDate` 每天最多自动完成一轮）与手动「预览 → 确认」一键单腿调仓入口。
+  - **严格指数价与非对称护栏（减险放行、加仓设闸）**：目标仓位严格以双腿新鲜币安 `indexPrice` 核算 `3 × Q_KORU × P_idx,KORU - Q_EWY × P_idx,EWY`（缺新鲜指数价 fail-closed 拒单，绝不回退 `mid`/`markPrice`）；死区内跳过。跌市减多 `EWYUSDT`（`reduceOnly: true`）永远放行；涨市加多 `EWYUSDT` 受三道硬护栏限制（EWY 名义/初始倍数上限、币安可用保证金底线、可选高贴水兑现/高日化合成资金费暂停），触顶仅停加多并推飞书高优告警（不标仓位 `attention`，也不锁死当日 `nyDate`，待人工补保证金或调高上限后同窗口可继续执行）。
+  - **发单前实仓交叉核对与异常恢复**：发单前强制读取币安真实 `positionRisk` 与 `openOrders` 并与本地账本交叉核对；超容差、存在远端挂单或反向仓时零发单、立即标 `attention`、保留 L205 锁并推 `exdiv-arb-fault`。补齐实盘 `attention` 恢复闭环：`reconcilePosition` 在无未决任务时重查币安实仓，回归容差内自动回 `open`；新增受控入口 `POST /api/exdiv-arb/positions/:id/sync-remote`，人工确认且确认无未决任务/挂单后按币安实仓对齐 `leg1Qty`/`leg2Qty` 并恢复 `open`。
+  - **开仓口径修正与合仓**：路径 A 净收益计入 `leg1` 相对 `indexPrice` 贴水成本 `entryBasisBp = max(0, (indexPrice - mid) / mid * 10000)`；路径 A 开仓预览与实盘二腿对冲在双腿有新鲜 `indexPrice` 时严格按 `1 : ratio` 指数价名义对齐；自动规则新增分批建仓冷却 `sliceCooldownSeconds`；同 `(eventId, mode)` 成功完成的开仓自动合入单条活跃 `open` 主仓位（精确十进制累加数量、加权均价、记录 `initialLeg2NotionalUsd`、递增 `revision` 作废旧预览，逐笔审计保留于 `jobs`/`job_legs`；开仓转 `attention` 仍独立隔离）。
+- **影响面与涉及文件**：
+  - 后端核心：`src/exdiv-arb/{types,store,pricing,market-feed,koru-monitor,executor,scheduler,http}.ts`（零 DDL 变更，保持 `EXDIV_SCHEMA_VERSION = 1`，新增配置/运行态落盘至 `meta` 表 `koru_rebalance_config`、`koru_rebalance_state` 及既有 JSON 扩展字段）。
+  - 服务接线：`src/service/main.ts`（将 `exdivArb.drain()` 前移至 `notifier.flush()` 之前，保证停机期告警发出）、`src/service/feishu-alerts.ts`（补充告警说明文案）。
+  - 前端与替身：`web/src/{api.ts,DomainTradeRecovery.tsx,exdiv-arb-form.ts,ExDivArbPage.tsx,styles.css}`、`scripts/dev-exdiv-arb.ts`。
+  - 测试与文档：`test/exdiv-arb-{pricing,koru-monitor,executor,rebalance}.test.ts`、`web/test/{api,exdiv-arb-form}.test.mjs`、`docs/exdiv-arb.md`、`docs/frontend.md`。
+  - 明确不改：`executor-live.sqlite`、`src/live/binance.ts`、`src/exdiv-arb/hl-xyz-client.ts`、`deploy/install.sh` 及其他交易模块。
+- **失败路径与回滚至 `v0.300.0`**：
+  - 缺新鲜 `indexPrice` / 盘口过期 / 实仓接口失败 → fail-closed 拒单。
+  - 多笔拆单 IOC 途中任一笔超时/5xx/`uncertain` → 立即停发后续拆单，使用独立超时按原 `clientOrderId` 有界核单；仍未知则按 `rebalanceStart` + 已确认成交幂等记账、标 `attention`、保 L205 锁、锁当日 `lastAutoNyDate` 并发 `exdiv-arb-fault`。重启 `recoverInFlight` 对未决 `rebalance` 任务同样只查不发转 `attention`。
+  - 旧库已存在多条活跃 live `KORU/EWY` `open` 仓位时，调仓 fail-closed 拒绝（`multiple_open_positions`）不标 `attention`，待先平仓归并；新开仓合入最老主仓。
+  - **回滚步骤**：页面关闭 KORU 自动调仓开关，核清在途调仓任务与 `attention` 仓位，直接执行 `sudo bash install.sh --version v0.300.0`；`EXDIV_SCHEMA_VERSION` 保持 `1`，旧版忽略新增 `meta` 键与扩展字段，无需迁移库结构或配置。
+- **明确不做**：
+  - 不做 `shadow` 模式的自动/手动 EWY 调仓；
+  - 不自动减空或止盈 `KORUUSDT`（触及加多护栏时仅停加多并发飞书提醒，交由人工决定）；
+  - 不自动修改币安杠杆倍数、保证金模式或划转资金；
+  - 不在启动时强行合并旧库既有的多条历史 `open` 仓位行。
+
 ## KORU 实物穿透监控与飞书提醒（R2，回滚版本 v0.293.0）
 
 - **行为与边界**：新增只读模块 `src/exdiv-arb/koru-monitor.ts`，周期性拉取 Direxion 官方 `KORU.csv`（限 `256 KiB`、拦截非 CSV/HTML、仅累加实物 `EWY` 排除 `EWY SWAP` 腿），结合 2026-12-14 锁定股息池（`2,832,553 × $16.081677 ≈ $4,555.22 万`，基线流通股 `111,298,482`）与币安 `KORUUSDT`/`EWYUSDT` 盘口及指数价，实时计算份额稀释率、毛/保守穿透每股估值（扣 `60–100 bp` 费率与净投资赤字；优先币安新鲜指数价，缺席回退 CSV 隐含净值）、永续贴水与兑现进度、合成 `空 1x KORU + 多 3x EWY` 单期/日化净资金费成本，以及美股收盘前（常规 `16:00 ET`、平安夜等提前收盘日 `13:00 ET`）按双腿新鲜币安 `indexPrice` 核算的 `EWY` 调仓建议（缺新鲜指数价时返回 `index_unavailable`，绝不回退 `mid`/`markPrice`）。**严守纯观察边界**：估算结果绝不写回 `events.leg1.dividendUsd` 或自动触发实盘开仓；内置种子 `seed-a-koru-ewy-2026-12-29`（`seeded_v4` 补入，不修改任何既有事件）保持 `leg1.dividendUsd = 0`，待 12/28 官宣后人工录入。

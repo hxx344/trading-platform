@@ -13,6 +13,7 @@ import {
   type KoruMonitorView,
   type KoruPenetrationValuation,
   type KoruRebalanceAdvice,
+  type KoruRebalanceConfig,
 } from './types.ts';
 
 export const KORU_HOLDINGS_CSV_URL = 'https://www.direxion.com/holdings/KORU.csv';
@@ -496,6 +497,7 @@ export interface ComputeKoruMonitorViewParams {
   positions: readonly ExDivPosition[];
   maxQuoteAgeMs: number;
   nowMs: number;
+  rebalanceConfig?: KoruRebalanceConfig;
 }
 
 function validPositive(v: number | null | undefined): number | null {
@@ -513,6 +515,7 @@ export function computeKoruMonitorView(params: ComputeKoruMonitorViewParams): Ko
     positions,
     maxQuoteAgeMs,
     nowMs,
+    rebalanceConfig,
   } = params;
 
   const cutoffUtcMs = computeNyCutoffUtcMs(KORU_EX_DATE);
@@ -618,10 +621,15 @@ export function computeKoruMonitorView(params: ComputeKoruMonitorViewParams): Ko
 
   // 3. 美股收盘窗口与双腿新鲜指数价 EWY 调仓建议（严禁使用合约 mid/markPrice 替代）
   const closeInfo = nyseMarketCloseInfo(nowMs);
+  const windowStartMin = rebalanceConfig?.windowStartBeforeCloseMin ?? KORU_ALERT_THRESHOLDS.rebalanceWindowStartBeforeCloseMin;
+  const windowEndMin = rebalanceConfig?.windowEndBeforeCloseMin ?? KORU_ALERT_THRESHOLDS.rebalanceWindowEndBeforeCloseMin;
+  const minDeltaUsd = rebalanceConfig?.minDeltaUsd ?? KORU_ALERT_THRESHOLDS.rebalanceMinUsd;
+  const minDriftPct = rebalanceConfig?.minDriftPct ?? KORU_ALERT_THRESHOLDS.rebalanceMinDriftPct;
+  const forceDeltaUsd = rebalanceConfig?.forceDeltaUsd ?? KORU_ALERT_THRESHOLDS.rebalanceForceUsd;
   const inCloseWindow = closeInfo.isTradingDay
     && closeInfo.closeUtcMs !== null
-    && nowMs >= closeInfo.closeUtcMs - KORU_ALERT_THRESHOLDS.rebalanceWindowStartBeforeCloseMin * 60_000
-    && nowMs <= closeInfo.closeUtcMs - KORU_ALERT_THRESHOLDS.rebalanceWindowEndBeforeCloseMin * 60_000;
+    && nowMs >= closeInfo.closeUtcMs - windowStartMin * 60_000
+    && nowMs <= closeInfo.closeUtcMs - windowEndMin * 60_000;
 
   const matchingOpen = positions.filter(p =>
     p.status === 'open'
@@ -684,9 +692,9 @@ export function computeKoruMonitorView(params: ComputeKoruMonitorViewParams): Ko
     const rawDeltaShares = rawDeltaUsd / ewyIndexPrice;
     const rawDriftPct = rawTarget > 0 ? (rawDeltaUsd / rawTarget) * 100 : 0;
     const needRebalance =
-      (Math.abs(rawDeltaUsd) >= KORU_ALERT_THRESHOLDS.rebalanceMinUsd
-        && Math.abs(rawDriftPct) >= KORU_ALERT_THRESHOLDS.rebalanceMinDriftPct)
-      || Math.abs(rawDeltaUsd) >= KORU_ALERT_THRESHOLDS.rebalanceForceUsd;
+      (Math.abs(rawDeltaUsd) >= minDeltaUsd
+        && Math.abs(rawDriftPct) >= minDriftPct)
+      || Math.abs(rawDeltaUsd) >= forceDeltaUsd;
     const action: KoruRebalanceAdvice['action'] = needRebalance
       ? (rawDeltaUsd > 0 ? 'add_long_ewy' : 'reduce_long_ewy')
       : 'hold';

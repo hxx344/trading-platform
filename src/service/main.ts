@@ -1475,10 +1475,11 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
       if (lateLeaseLoss) {
         try { notifier.notify(`【停止期间写入租约失效】${lateLeaseLoss}`, 'service-fault'); } catch { /* best effort */ }
       }
-      // 先排空 Apyx 买单与在途 STRC 对冲，确保停机撤单/故障告警赶在 notifier.flush() 前发出且数据库仍打开；
+      // 先排空 Apyx 与除息套利在途委托，确保停机撤单/故障告警赶在 notifier.flush() 前发出且数据库仍打开；
       // 全部停机清理步骤独立异常隔离，防止任一模块抛错跳过后续模块关闭与锁释放。
       await runIsolatedShutdownSteps([
         { label: 'apyx.drain', run: () => apyx?.drain() },
+        { label: 'exdivArb.drain', run: () => exdivArb?.drain() },
         { label: 'capYt.close', run: () => capYt?.close() },
         { label: 'tokenRegime.close', run: () => tokenRegime?.close() },
         { label: 'fundingArb.close', run: () => fundingArb?.close() },
@@ -1504,7 +1505,6 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
         { label: 'hynixBalance.close', run: () => hynixBalance?.close() },
         { label: 'optionsIv.close', run: () => optionsIv?.close() },
         { label: 'cexWick.drain', run: () => cexWick?.drain() },
-        { label: 'exdivArb.drain', run: () => exdivArb?.drain() },
         { label: 'stopOptions', run: () => stopOptions() },
         { label: 'releaseOil', run: () => releaseOil() },
         { label: 'closeLogs', run: () => closeLogs() },

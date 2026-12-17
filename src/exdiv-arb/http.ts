@@ -11,6 +11,7 @@ const eventDeletePath = /^\/api\/exdiv-arb\/events\/([a-z0-9][a-z0-9_-]{1,63})\/
 const autoRuleDeletePath = /^\/api\/exdiv-arb\/auto-rules\/([a-z0-9][a-z0-9_-]{1,63})\/delete$/;
 const positionReconcilePath = /^\/api\/exdiv-arb\/positions\/(exp-[0-9a-f-]{6,36})\/reconcile$/;
 const positionDismissPath = /^\/api\/exdiv-arb\/positions\/(exp-[0-9a-f-]{6,36})\/dismiss$/;
+const positionSyncRemotePath = /^\/api\/exdiv-arb\/positions\/(exp-[0-9a-f-]{6,36})\/sync-remote$/;
 const MAX_JSON_BYTES = 32 * 1024;
 
 const ok = (body: unknown): ModuleJsonReply => ({ status: 200, body });
@@ -32,7 +33,7 @@ function requireRequestId(raw: unknown): string {
 
 export function exdivArbTradeRequests(engine: ExDivEngine | undefined): TradeRequestStatusReader {
   return {
-    operations: ['settings', 'auto-rule', 'open', 'close', 'reconcile', 'dismiss'],
+    operations: ['settings', 'auto-rule', 'open', 'close', 'reconcile', 'dismiss', 'koru-rebalance-config', 'rebalance', 'sync-remote'],
     writePaths: [
       `${basePath}/settings`,
       `${basePath}/auto-rules`,
@@ -40,6 +41,9 @@ export function exdivArbTradeRequests(engine: ExDivEngine | undefined): TradeReq
       `${basePath}/close`,
       positionReconcilePath,
       positionDismissPath,
+      `${basePath}/koru-rebalance/config`,
+      `${basePath}/rebalance`,
+      positionSyncRemotePath,
     ],
     read({ operation, requestId }, { subject }) {
       if (!engine) return { state: 'unavailable' };
@@ -111,6 +115,22 @@ export function exdivArbHttp(engine: ExDivEngine | undefined, degradedReason: st
         const body = await request.readJson({ maxBytes: MAX_JSON_BYTES });
         return ok(await active.previewClose(body, request.signal));
       }),
+      route('POST', `${basePath}/preview/rebalance`, async (active, request) => {
+        const body = await request.readJson({ maxBytes: MAX_JSON_BYTES });
+        return ok(await active.previewRebalance(body, request.signal));
+      }),
+      route('POST', `${basePath}/koru-rebalance/config`, async (active, request) => {
+        const sessionId = requireSession(request);
+        const body = exactKeys(await request.readJson({ maxBytes: MAX_JSON_BYTES }), ['requestId', 'expectedRevision', 'config']);
+        const requestId = requireRequestId(body.requestId);
+        return ok(active.saveKoruRebalanceConfig({ expectedRevision: body.expectedRevision, config: body.config }, requestId, sessionId));
+      }),
+      route('POST', `${basePath}/rebalance`, async (active, request) => {
+        const sessionId = requireSession(request);
+        const body = await request.readJson({ maxBytes: MAX_JSON_BYTES });
+        const requestId = requireRequestId((body as { requestId?: unknown })?.requestId);
+        return ok(await active.executeRebalance(body, requestId, sessionId, request.signal));
+      }),
       route('POST', `${basePath}/open`, async (active, request) => {
         const sessionId = requireSession(request);
         const body = await request.readJson({ maxBytes: MAX_JSON_BYTES });
@@ -135,6 +155,12 @@ export function exdivArbHttp(engine: ExDivEngine | undefined, degradedReason: st
         const requestId = requireRequestId(body.requestId);
         const note = typeof body.note === 'string' ? sanitizeErrorText(body.note, 120) : undefined;
         return ok(active.dismissPosition(request.params[0]!, requestId, sessionId, note));
+      }),
+      route('POST', positionSyncRemotePath, async (active, request) => {
+        const sessionId = requireSession(request);
+        const body = exactKeys(await request.readJson({ maxBytes: MAX_JSON_BYTES }), ['requestId']);
+        const requestId = requireRequestId(body.requestId);
+        return ok(await active.syncPositionFromRemote(request.params[0]!, requestId, sessionId, request.signal));
       }),
       route('POST', `${basePath}/accounts/binance`, async (active, request) => {
         const body = await request.readJson({ maxBytes: MAX_JSON_BYTES });

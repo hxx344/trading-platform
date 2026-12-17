@@ -1405,7 +1405,7 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 - **本地预览**：`pnpm build:web; node scripts/dev-exdiv-arb.ts [--port 4742]`（零外网离线替身，预置路径 A/B/C 实时行情与 Shadow 模拟盘）。
 - **浏览器验收**（2026-12-10，离线替身 `scripts/dev-exdiv-arb.ts`）：`1280×800` 与 `390×844` 双视口覆盖 4 个页签（路径筛选、自定义事件新增入榜、Shadow 20 秒双腿开仓预览与建仓、自动规则保存、持仓平仓预览与平仓结清、账户来源与风控设置保存修订号递增），核验 0 控制台/CSP/`pageerror` 报错、0 内联 `[style]`、无横向溢出且首轮发现的 `a.button.primary` 文字对比度问题已修复复核通过。
 - **回滚**：`sudo bash install.sh --version v0.256.0`（不修改 `config.json`、`secrets.json` 与 `executor-live.sqlite`；独立库 `exdiv-arb.sqlite` 与 600 凭据文件留存磁盘且旧版不读）。
-- **KORU 实物穿透只读监控卡（R2，回滚版本 v0.293.0）**：在「机会榜与日历」页签顶部新增只读「KORU 实物穿透监控（2026-12-29）」面板（复用既有 `/api/exdiv-arb/state` 的可选 `koruMonitor` 字段，不新增路由、不增前端轮询、不放宽 CSP），4 格响应式指标（`1040px` 转 2 列、`640px` 转 1 列，样式收敛在 `styles.css` `.exdiv-koru-*`，零内联 `style=`）展示 Direxion `KORU.csv` 流通份额与较 12/14 稀释率、毛/保守穿透每股估值、币安盘口贴水兑现与合成资金费，以及美股收盘前双腿指数价 `EWY` 调仓建议；纯格式化逻辑位于 `web/src/exdiv-arb-form.ts`（`web/test/exdiv-arb-form.test.mjs`），离线替身 `scripts/dev-exdiv-arb.ts` 预置 `KORU.csv` 与 `KORUUSDT`/`EWYUSDT` `indexPrice` 样本。详见 [exdiv-arb.md](exdiv-arb.md)。
+- **KORU 实物穿透监控与 EWY 实盘单腿调仓（R3，回滚版本 v0.295.0）**：在「机会榜与日历」页签顶部的「KORU 实物穿透监控（2026-12-29）」卡片中展示 4 格响应式指标（`1040px` 转 2 列、`640px` 转 1 列，样式收敛在 `styles.css` `.exdiv-koru-*`，零内联 `style=`）与自动调仓状态条（开/关、今日结果、实仓交叉核对摘要）；提供「预览 EWY 调仓」（仅实盘模式单笔持仓可用，20 秒过期倒计时确认框展示双腿指数价、本地/币安实仓、可用保证金、拆单计划与护栏截断/警示）与折叠式「自动调仓设置」（含 `expectedRevision` 冲突重载保护）；「双腿预览与自动规则」页签补充「分批冷却（秒）」字段；「持仓、任务与核对」页签执行流水区分「EWY 调仓」并为无未决异常任务的实盘待核对持仓提供「按币安实仓同步并恢复」操作。离线替身 `scripts/dev-exdiv-arb.ts` 预置 `KORU.csv`、币安实仓/余额替身与 live KORU/EWY 样例持仓。详见 [exdiv-arb.md](exdiv-arb.md)。
 
 ## CEX 接针页（`#/cex-wick`，v0.259.0，R3，回滚版本 v0.258.2）
 

@@ -13,7 +13,7 @@ import {
 import { createExDivMarketFeed } from '../src/exdiv-arb/market-feed.ts';
 import { createExDivScheduler } from '../src/exdiv-arb/scheduler.ts';
 import type { ExDivEngine } from '../src/exdiv-arb/executor.ts';
-import type { ExDivLegQuote, ExDivPosition, KoruHoldingsSnapshot } from '../src/exdiv-arb/types.ts';
+import type { ExDivLegQuote, ExDivPosition, KoruHoldingsSnapshot, KoruRebalanceConfig } from '../src/exdiv-arb/types.ts';
 
 const SAMPLE_CSV = [
   '\uFEFFAccount,KORU',
@@ -833,4 +833,97 @@ test('内置种子事件包含 KORU 观察事件且 leg1.dividendUsd 严格为 0
   assert.equal(koru.leg2.openSide, 'long');
   assert.equal(koru.leg2.notionalRatio, 3);
   assert.equal(koru.exemptionStatus, 'verified');
+});
+
+test('computeKoruMonitorView 传入 rebalanceConfig 覆写收盘窗口与死区阈值', () => {
+  // 2026-12-16 15:10 ET = 20:10 UTC（距 16:00 ET 收盘 50 分钟：默认 45m..2m 窗外，自定义 55m..10m 窗内）
+  const nowMs = Date.UTC(2026, 11, 16, 20, 10, 0);
+  const pos: ExDivPosition = {
+    id: 'exp-koru-cfg-1',
+    eventId: KORU_EVENT_ID,
+    eventName: 'KORU 3x 多韩国 / EWY 对冲',
+    path: 'A',
+    mode: 'live',
+    status: 'open',
+    leg1Venue: 'binance',
+    leg1Symbol: 'KORUUSDT',
+    leg1Side: 'short',
+    leg1Qty: '1000',
+    leg1EntryPrice: 5.8,
+    leg1ClosePrice: null,
+    leg2Venue: 'binance',
+    leg2Symbol: 'EWYUSDT',
+    leg2Side: 'long',
+    leg2Qty: '147.5', // 147.5 * 120 = 17,700 vs target 1000 * 6 * 3 = 18,000 → delta = +$300, drift = +1.67%
+    leg2EntryPrice: 120,
+    leg2ClosePrice: null,
+    notionalLeg1Usd: 6000,
+    estimatedPnlUsd: 0,
+    realizedPnlUsd: null,
+    attentionReason: null,
+    openedAt: nowMs - 3_600_000,
+    closedAt: null,
+    updatedAt: nowMs - 3_600_000,
+  };
+  const common = {
+    holdings: null,
+    holdingsStale: true,
+    lastAttemptAt: null,
+    lastError: null,
+    koruQuote: makeQuote({ symbol: 'KORUUSDT', mid: 5.9, indexPrice: 6.0, receivedAt: nowMs - 1_000 }),
+    ewyQuote: makeQuote({ symbol: 'EWYUSDT', mid: 120.0, indexPrice: 120.0, receivedAt: nowMs - 1_000 }),
+    positions: [pos],
+    maxQuoteAgeMs: 25_000,
+    nowMs,
+  };
+
+  // 默认阈值（窗口 45..2m，minDriftPct=2%，forceDeltaUsd=500）：距收盘 50m 在窗外，且死区内 hold
+  const defView = computeKoruMonitorView(common);
+  assert.equal(defView.rebalance.inCloseWindow, false);
+  assert.equal(defView.rebalance.action, 'hold');
+
+  // 自定义配置（窗口 55..10m，minDriftPct=1%，minDeltaUsd=50，forceDeltaUsd=500）：窗内且触发 add_long_ewy
+  const customCfg: KoruRebalanceConfig = {
+    enabled: true,
+    windowStartBeforeCloseMin: 55,
+    windowEndBeforeCloseMin: 10,
+    minDriftPct: 1,
+    minDeltaUsd: 50,
+    forceDeltaUsd: 500,
+    maxOrderNotionalUsd: 2_000,
+    maxSlicesPerRound: 5,
+    maxEwyNotionalUsd: 0,
+    maxEwyMultiplierOfBase: 1.5,
+    minAvailableMarginUsd: 1_000,
+    pauseAddAboveDiscountRealizedPct: 85,
+    pauseAddAboveDailyFundingBp: 75,
+    positionMismatchTolerancePct: 2,
+    revision: 1,
+    updatedAt: nowMs,
+  };
+  const customView = computeKoruMonitorView({ ...common, rebalanceConfig: customCfg });
+  assert.equal(customView.rebalance.inCloseWindow, true);
+  assert.equal(customView.rebalance.action, 'add_long_ewy');
+
+  // 默认自动调仓窗口（30..5m）覆写观察常量（45..2m）：距收盘 40m 时默认常量为 true，传入 30..5m 配置为 false
+  const at40Min = Date.UTC(2026, 11, 16, 20, 20, 0);
+  const at40Common = {
+    ...common,
+    nowMs: at40Min,
+    koruQuote: makeQuote({ symbol: 'KORUUSDT', mid: 5.9, indexPrice: 6.0, receivedAt: at40Min - 1_000 }),
+    ewyQuote: makeQuote({ symbol: 'EWYUSDT', mid: 120.0, indexPrice: 120.0, receivedAt: at40Min - 1_000 }),
+  };
+  assert.equal(computeKoruMonitorView(at40Common).rebalance.inCloseWindow, true);
+  assert.equal(
+    computeKoruMonitorView({ ...at40Common, rebalanceConfig: { ...customCfg, windowStartBeforeCloseMin: 30, windowEndBeforeCloseMin: 5 } }).rebalance.inCloseWindow,
+    false,
+  );
+
+  // 提高 minDeltaUsd 至 400（高于 delta $300）：即使 drift 1.67% > 1% 也保持 hold
+  const highMinView = computeKoruMonitorView({ ...common, rebalanceConfig: { ...customCfg, minDeltaUsd: 400 } });
+  assert.equal(highMinView.rebalance.action, 'hold');
+
+  // 触发 forceDeltaUsd 突破 minDriftPct（minDriftPct=10%, forceDeltaUsd=250 < $300）
+  const forceView = computeKoruMonitorView({ ...common, rebalanceConfig: { ...customCfg, minDriftPct: 10, forceDeltaUsd: 250 } });
+  assert.equal(forceView.rebalance.action, 'add_long_ewy');
 });

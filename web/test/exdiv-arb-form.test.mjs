@@ -4,8 +4,9 @@ import {
   autoRuleToDraft, defaultEventDraft, filterAndSortEvents, formatBp, formatBpAsPct,
   formatBpOptional, formatCountdown, formatCutoffUtc8, formatFundingFlow, formatFundingNet,
   formatIntegerShares, formatKoruCloseStatus, formatKoruFreshness, formatKoruFundingSummary,
-  formatKoruRebalanceSummary, formatSignedPct, formatUsd4, settingsToDraft, validateAutoRuleDraft,
-  validateEventDraft, validateSettingsDraft,
+  formatKoruRebalanceSummary, formatSignedPct, formatUsd4, jobActionLabel,
+  koruRebalanceConfigToDraft, koruRebalanceOutcomeLabel, settingsToDraft, validateAutoRuleDraft,
+  validateEventDraft, validateKoruRebalanceConfigDraft, validateSettingsDraft,
 } from '../src/exdiv-arb-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
 import { breadcrumbOf, navEntries } from '../src/workspace-nav.ts';
@@ -240,4 +241,48 @@ test('KORU 实物穿透监控纯格式化函数覆盖估值、鲜度、资金费
     }).headline,
     '建议减多 EWY $600.00（-5.00 股）',
   );
+});
+
+test('分批冷却、KORU 自动调仓配置校验与 jobActionLabel/outcome 标签准确', () => {
+  assert.equal(jobActionLabel('open'), '开仓');
+  assert.equal(jobActionLabel('close'), '平仓');
+  assert.equal(jobActionLabel('rebalance'), 'EWY 调仓');
+  assert.equal(koruRebalanceOutcomeLabel('partial_capped'), '已成交（触顶截断）');
+  assert.equal(koruRebalanceOutcomeLabel('blocked_mismatch'), '拦截：实仓核对不一致');
+  assert.equal(koruRebalanceOutcomeLabel(null), '暂无记录');
+
+  const baseRule = autoRuleToDraft(null, 'seed-a-koru-ewy-2026-12-29', undefined, 'terms');
+  assert.equal(baseRule.sliceCooldownSeconds, '0');
+  const okRule = validateAutoRuleDraft({ ...baseRule, sliceCooldownSeconds: '600' }, { maxSingleNotionalUsd: 2000, unverifiedExemption: false });
+  assert.equal(okRule.ok, true);
+  if (okRule.ok) assert.equal(okRule.payload.sliceCooldownSeconds, 600);
+  assert.equal(validateAutoRuleDraft({ ...baseRule, sliceCooldownSeconds: '-1' }, { maxSingleNotionalUsd: 2000, unverifiedExemption: false }).ok, false);
+  assert.equal(validateAutoRuleDraft({ ...baseRule, sliceCooldownSeconds: '12.5' }, { maxSingleNotionalUsd: 2000, unverifiedExemption: false }).ok, false);
+  assert.equal(validateAutoRuleDraft({ ...baseRule, sliceCooldownSeconds: '90000' }, { maxSingleNotionalUsd: 2000, unverifiedExemption: false }).ok, false);
+
+  const cfgDraft = koruRebalanceConfigToDraft({
+    enabled: false,
+    windowStartBeforeCloseMin: 30,
+    windowEndBeforeCloseMin: 5,
+    minDriftPct: 2,
+    minDeltaUsd: 50,
+    forceDeltaUsd: 500,
+    maxOrderNotionalUsd: 2000,
+    maxSlicesPerRound: 5,
+    maxEwyNotionalUsd: 0,
+    maxEwyMultiplierOfBase: 1.5,
+    minAvailableMarginUsd: 1000,
+    pauseAddAboveDiscountRealizedPct: 85,
+    pauseAddAboveDailyFundingBp: 75,
+    positionMismatchTolerancePct: 2,
+    revision: 0,
+    updatedAt: 0,
+  });
+  const okCfg = validateKoruRebalanceConfigDraft(cfgDraft);
+  assert.equal(okCfg.ok, true);
+  assert.equal(validateKoruRebalanceConfigDraft({ ...cfgDraft, windowStartBeforeCloseMin: '10', windowEndBeforeCloseMin: '10' }).ok, false);
+  assert.equal(validateKoruRebalanceConfigDraft({ ...cfgDraft, windowStartBeforeCloseMin: '30.5' }).ok, false);
+  assert.equal(validateKoruRebalanceConfigDraft({ ...cfgDraft, maxSlicesPerRound: '21' }).ok, false);
+  assert.equal(validateKoruRebalanceConfigDraft({ ...cfgDraft, maxEwyMultiplierOfBase: '3.5' }).ok, false);
+  assert.equal(validateKoruRebalanceConfigDraft({ ...cfgDraft, positionMismatchTolerancePct: '0.05' }).ok, false);
 });

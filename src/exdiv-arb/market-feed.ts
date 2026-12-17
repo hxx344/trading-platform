@@ -40,6 +40,7 @@ export interface ExDivMarketFeed {
     extraBinanceSymbols?: readonly string[],
   ): Promise<Map<string, ExDivEventQuote>>;
   fetchEventQuote(event: ExDivEvent, signal: AbortSignal): Promise<ExDivEventQuote>;
+  fetchBinanceQuote?(symbol: string, signal: AbortSignal): Promise<ExDivLegQuote>;
   getCachedQuote(eventId: string): ExDivEventQuote | null;
   getCachedBinanceQuote?(symbol: string): ExDivLegQuote | null;
   resolveHlXyzAsset(coin: string, signal: AbortSignal): Promise<{ assetId: number; szDecimals: number }>;
@@ -354,6 +355,10 @@ export function createExDivMarketFeed(options: ExDivMarketFeedOptions = {}): ExD
     async fetchEventQuote(event, signal) {
       const map = await refreshEvents([{ ...event, enabled: true }], signal);
       return map.get(event.id) ?? { eventId: event.id, leg1: null, leg2: null, fetchedAt: now(), stale: true, error: '行情抓取失败' };
+    },
+    async fetchBinanceQuote(symbol, signal) {
+      const cat = await loadBinanceCatalog(signal);
+      return await fetchBinanceLegQuote(symbol, cat, signal);
     },
     getCachedQuote: eventId => quoteCache.get(eventId) ?? null,
     getCachedBinanceQuote: symbol => bnSymbolCache.get(symbol) ?? null,

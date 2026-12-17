@@ -18,6 +18,7 @@ const operations: Record<string, string> = {
   'fl-trigger': '循环贷手动开仓', 'fl-deloop': '循环贷单块平仓', 'fl-emergency-pause': '循环贷金库锁定',
   'fl-dismiss': '循环贷核实归档', 'fl-reset-reverts': '重置回滚熔断',
   settings: '除息风控设置', 'auto-rule': '保存自动规则', open: '双腿开仓', close: '双腿平仓', reconcile: '查单核对',
+  'koru-rebalance-config': 'KORU 调仓设置', rebalance: 'EWY 单腿调仓', 'sync-remote': '按实仓同步恢复',
 };
 
 type Check = PendingDomainRequest & { resolution?: TradeRequestResolution };

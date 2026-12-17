@@ -1840,3 +1840,202 @@ test('KORU 实物穿透监控抓取 CSV 后绝不改写 leg1.dividendUsd，previ
     store2.close();
   }
 });
+
+test('路径 A 开仓按双腿指数价配比计算预览与实盘二腿对冲量，缺 indexPrice 回退 mid 口径', async t => {
+  const h = liveHarness(t);
+  const pathAEvent = h.engine.upsertEvent({
+    id: 'test-path-a-idx',
+    path: 'A',
+    name: '路径A指数配比',
+    exDate: '2026-12-29',
+    leg1Symbol: 'KORUUSDT',
+    leg1DividendUsd: 0.6,
+    leg2Symbol: 'EWYUSDT',
+    leg2OpenSide: 'long',
+    hedgeRatio: 3,
+  });
+
+  let useIndex = true;
+  const origFetch = h.feed.fetchEventQuote.bind(h.feed);
+  h.feed.fetchEventQuote = async (event, sig) => {
+    const q = await origFetch(event, sig);
+    if (event.id !== pathAEvent.id) return q;
+    return {
+      ...q,
+      leg1: {
+        ...q.leg1!,
+        bid: 5.0, ask: 5.01, mid: 5.0, markPrice: 5.0,
+        ...(useIndex ? { indexPrice: 6.0 } : {}),
+        bids: [{ price: 5.0, size: 10_000 }], asks: [{ price: 5.01, size: 10_000 }],
+      },
+      leg2: {
+        ...q.leg2!,
+        bid: 119.98, ask: 120.0, mid: 120.0, markPrice: 120.0,
+        ...(useIndex ? { indexPrice: 120.0 } : {}),
+        bids: [{ price: 119.98, size: 5_000 }], asks: [{ price: 120.0, size: 5_000 }],
+      },
+    };
+  };
+
+  // 1. 双腿均有 indexPrice：leg1Qty = 500 / 5 = 100，按指数价配比 leg2Qty = (100 * 6 * 3) / 120 = 15（若按 mid 为 12.5）
+  const prvIdx = await h.engine.previewOpen({ eventId: pathAEvent.id, notionalLeg1Usd: 500, mode: 'live' }, signal);
+  assert.equal(prvIdx.leg1.quantity, '100');
+  assert.equal(prvIdx.leg2.quantity, '15');
+
+  // 2. 实盘首腿部分成交 60 股：二腿对冲量按 (60 * 6 * 3) / 120 = 9 股（而非按 mid 的 7.5 股）
+  const origFill = h.api.fill;
+  h.api.fill = async p => {
+    if (p.symbol === 'KORUUSDT') {
+      return { status: 'partial', filledQty: '60', avgPrice: '5.0', remoteOrderId: 'r-koru-1', error: null };
+    }
+    return { status: 'filled', filledQty: p.quantity, avgPrice: '120.0', remoteOrderId: 'r-ewy-1', error: null };
+  };
+  const opened = await h.engine.executeOpen(
+    { requestId: 'req-idx-open-1', previewId: prvIdx.previewId, confirmUnverifiedExemption: true },
+    'req-idx-open-1', 's1', signal,
+  ) as { position: ExDivPosition; job: ExDivJob };
+  assert.equal(opened.job.status, 'completed');
+  assert.equal(opened.position.leg1Qty, '60');
+  assert.equal(opened.position.leg2Qty, '9');
+  assert.equal(opened.position.initialLeg2NotionalUsd, 1080); // 9 * 120
+  h.api.fill = origFill;
+
+  // 3. 缺少 indexPrice 回退 mid 配比：leg2Qty = (100 * 5 * 3) / 120 = 12.5
+  useIndex = false;
+  const prvFallback = await h.engine.previewOpen({ eventId: pathAEvent.id, notionalLeg1Usd: 500, mode: 'live' }, signal);
+  assert.equal(prvFallback.leg1.quantity, '100');
+  assert.equal(prvFallback.leg2.quantity, '12.5');
+});
+
+test('自动规则分批冷却（sliceCooldownSeconds）双重生效，且全零成交失败不触发冷却', async t => {
+  const h = liveHarness(t);
+  const t0 = Date.UTC(2026, 11, 28, 23, 0, 0);
+  h.setClock(t0);
+  h.engine.saveAutoRule({
+    eventId: liveEvent.id,
+    enabled: true,
+    mode: 'live',
+    confirmUnverifiedExemption: true,
+    expectedEntryTerms: autoEntryTerms(h.store.getEvent(liveEvent.id)!),
+    sliceNotionalUsd: 250,
+    maxTotalNotionalUsd: 750,
+    sliceCooldownSeconds: 300,
+    minNetYieldBp: 0,
+  }, 'rule-cooldown', 's1');
+  await h.engine.refreshQuotes(signal);
+
+  // 第 1 拍：首腿被拒零成交（failed）→ 不应计入冷却
+  const origFill = h.api.fill;
+  let rejectLeg1 = true;
+  h.api.fill = async p => {
+    if (rejectLeg1 && p.symbol === 'AAAUSDT') {
+      return { status: 'rejected', filledQty: '0', avgPrice: null, remoteOrderId: null, error: 'ioc zero fill' };
+    }
+    return origFill(p);
+  };
+  await h.engine.evaluateAutoRules(signal);
+  assert.equal(h.store.listJobs().length, 1);
+  assert.equal(h.store.listJobs()[0]!.status, 'failed');
+  assert.equal(h.store.listActivePositions().length, 0);
+
+  // 第 2 拍（仅过 10 秒 < 300 秒冷却）：零成交不计冷却，立即允许再次发单并成功建仓
+  rejectLeg1 = false;
+  h.setClock(t0 + 10_000);
+  await h.engine.refreshQuotes(signal);
+  await h.engine.evaluateAutoRules(signal);
+  assert.equal(h.store.listActivePositions().length, 1);
+  assert.equal(h.store.listActivePositions()[0]!.leg1Qty, '10');
+  const placedAfterFirst = h.placed.length;
+
+  // 第 3 拍（过 120 秒 < 300 秒冷却）：严格拦截，不发新单
+  h.setClock(t0 + 130_000);
+  await h.engine.refreshQuotes(signal);
+  await h.engine.evaluateAutoRules(signal);
+  assert.equal(h.placed.length, placedAfterFirst);
+  assert.match(h.store.getAutoRuleByEvent(liveEvent.id)!.lastAction ?? '', /冷却/);
+
+  // 第 4 拍（过 310 秒 >= 300 秒冷却）：冷却结束，发第 2 批并合入主仓
+  h.setClock(t0 + 320_000);
+  await h.engine.refreshQuotes(signal);
+  await h.engine.evaluateAutoRules(signal);
+  assert.equal(h.placed.length, placedAfterFirst + 2);
+  assert.equal(h.store.listActivePositions().length, 1);
+  assert.equal(h.store.listActivePositions()[0]!.leg1Qty, '20');
+  assert.equal(h.store.listActivePositions()[0]!.mergedSlices, 2);
+});
+
+test('同事件成功开仓原子合仓（递增 revision 作废旧平仓预览）、对冲失败独立隔离及旧库多仓兼容', async t => {
+  const h = liveHarness(t);
+  let fillPrices = { l1: '25', l2: '25' };
+  let failLeg2 = false;
+  h.api.fill = async p => {
+    if (failLeg2 && p.symbol === 'BBBUSDT') {
+      return { status: 'rejected', filledQty: '0', avgPrice: null, remoteOrderId: null, error: 'hedge rejected' };
+    }
+    return {
+      status: 'filled',
+      filledQty: p.quantity,
+      avgPrice: p.symbol === 'AAAUSDT' ? fillPrices.l1 : fillPrices.l2,
+      remoteOrderId: 'r-' + p.clientOrderId,
+      error: null,
+    };
+  };
+
+  // 第 1 批开仓：10 @ 25 / 10 @ 25
+  const p1 = await h.open();
+  assert.equal(p1.leg1Qty, '10');
+  assert.equal(p1.leg2Qty, '10');
+  assert.equal(p1.mergedSlices, 1);
+  assert.equal(p1.initialLeg2NotionalUsd, 250);
+  const revBefore = p1.revision ?? 0;
+
+  // 生成平仓预览（基于合仓前 revision）
+  const staleClose = await h.engine.previewClose({ positionId: p1.id }, signal);
+
+  // 第 2 批开仓：leg1 10 @ 20（名义 $200）→ leg2 按实际成交名义额对冲 200/25 = 8 股 @ 30
+  // 合入 p1：数量 20 / 18，加权均价 22.5 / (10*25 + 8*30)/18 = 27.222222，initialLeg2NotionalUsd = 490，revision 递增
+  fillPrices = { l1: '20', l2: '30' };
+  const pMerged = await h.open();
+  assert.equal(pMerged.id, p1.id);
+  assert.equal(pMerged.leg1Qty, '20');
+  assert.equal(pMerged.leg2Qty, '18');
+  assert.equal(pMerged.leg1EntryPrice, 22.5);
+  assert.ok(Math.abs(pMerged.leg2EntryPrice - (10 * 25 + 8 * 30) / 18) < 1e-6);
+  assert.equal(pMerged.mergedSlices, 2);
+  assert.equal(pMerged.initialLeg2NotionalUsd, 490);
+  assert.equal(pMerged.revision, revBefore + 1);
+  assert.equal(h.store.listActivePositions().length, 1);
+
+  // 合仓前生成的平仓预览必须因 position_changed 失效
+  await assert.rejects(
+    h.close(staleClose.previewId, 'close-stale-after-merge'),
+    { code: 'position_changed' },
+  );
+
+  // 旧库多仓兼容：人工写入第 2 条同事件 open 持仓（openedAt 更晚），第 3 批开仓只合入最早的 p1，不动 legacyRow
+  const legacyRow: ExDivPosition = {
+    ...p1,
+    id: 'exp-legacy-second',
+    leg1Qty: '5',
+    leg2Qty: '5',
+    openedAt: p1.openedAt + 60_000,
+    updatedAt: p1.openedAt + 60_000,
+  };
+  h.store.upsertPosition(legacyRow);
+  fillPrices = { l1: '25', l2: '25' };
+  const pAfterLegacy = await h.open();
+  assert.equal(pAfterLegacy.id, p1.id);
+  assert.equal(pAfterLegacy.leg1Qty, '30');
+  assert.equal(pAfterLegacy.mergedSlices, 3);
+  assert.equal(h.store.getPosition(legacyRow.id)?.leg1Qty, '5');
+
+  // 对冲失败转 attention 绝不合入已有 open 主仓，必须独立落仓位隔离
+  failLeg2 = true;
+  const pAttn = await h.open();
+  assert.notEqual(pAttn.id, p1.id);
+  assert.equal(pAttn.status, 'attention');
+  const mainStillOpen = h.store.getPosition(p1.id)!;
+  assert.equal(mainStillOpen.status, 'open');
+  assert.equal(mainStillOpen.leg1Qty, '30');
+  assert.equal(mainStillOpen.mergedSlices, 3);
+});

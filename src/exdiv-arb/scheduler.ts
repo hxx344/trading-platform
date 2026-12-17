@@ -41,8 +41,13 @@ export function createExDivScheduler(options: ExDivSchedulerOptions) {
         await options.engine.refreshQuotes(signal);
         if (!ctx.stopped() && !signal.aborted) {
           await options.engine.evaluateAutoRules(signal);
-          options.engine.evaluateOpportunityAlerts();
-          options.engine.evaluateKoruAlerts?.();
+          if (!ctx.stopped() && !signal.aborted) {
+            await options.engine.evaluateKoruAutoRebalance?.(signal);
+          }
+          if (!ctx.stopped() && !signal.aborted) {
+            options.engine.evaluateOpportunityAlerts();
+            options.engine.evaluateKoruAlerts?.();
+          }
         }
       } catch (err) {
         if (!ctx.stopped() && !signal.aborted) {

@@ -768,6 +768,28 @@ test('Var 冷合约目录与按量询价并发，同窗首份询价可直接用�
   assert.deepEqual(preview.legs.map(leg => leg.quote.receivedAt), Array(2).fill(startedAt + blockingMs));
 }));
 
+test('Var 首份询价超过半个同窗时先补询再读 CEX，给 CEX 读取留出余量', t => variationalPairFixture(async (h, variational) => {
+  const waitedMs = 1_000, cexReadMs = 600;
+  assert.ok(waitedMs <= quoteWindowMs && waitedMs + cexReadMs > quoteWindowMs);
+  const rfq = t.mock.method(variational, 'quote');
+  const instrument = variational.instrument.bind(variational);
+  t.mock.method(variational, 'instrument', async (...args: Parameters<typeof instrument>) => {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(rfq.mock.callCount(), 1);
+    h.advance(waitedMs);
+    return instrument(...args);
+  });
+  const quote = h.binance.quote.bind(h.binance);
+  t.mock.method(h.binance, 'quote', async (...args: Parameters<typeof quote>) => {
+    h.advance(cexReadMs);
+    return quote(...args);
+  });
+  const startedAt = h.clock.now;
+  const preview = await h.ex.nativePreview(mixedPairTicket, SESSION);
+  assert.equal(rfq.mock.callCount(), 2);
+  assert.deepEqual(preview.legs.map(leg => leg.quote.receivedAt).sort((a, b) => a - b), [startedAt + waitedMs, startedAt + waitedMs + cexReadMs]);
+}));
+
 test('Var 冷目录和两轮 RFQ 合计超过 30 秒仍可预览，活动委托先于持仓读取', t => fixture(async h => {
   const now = () => h.clock.now;
   const wallet = '0x111122223333444455556666777788889999aaaa';

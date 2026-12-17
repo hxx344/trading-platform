@@ -71,7 +71,6 @@ export const DEFAULT_LEG_BUDGETS: Readonly<LegBudgets> = Object.freeze({
 export class WriterLostError extends ContractError { constructor(message: string) { super(503, 'writer_lost', message); } }
 
 type WriterLeaseRow = { owner: string; generation: number; expires_at: number };
-type QuoteRead = { quote: Quote; completedAt: number };
 type SendEvidence = { books: readonly Quote[]; accountsValidUntil?: number; recovery?: true };
 
 /** Match the Beijing time shown to the operator, including milliseconds at the expiry boundary. */
@@ -281,10 +280,19 @@ const isOrphanStrategy = (op: Operation): boolean => op.kind === 'strategy' && o
 const outsideAck = (op: Operation, createdAt: number, ackAt: number, skewMs: number): boolean => createdAt < op.preparedAt - skewMs || createdAt > ackAt + skewMs;
 
 /** Compare original venue times as well as receipt times when determining the two-leg price window. */
-function sameQuoteWindow(books: readonly Quote[], window: number): boolean {
+function quoteSpreads(books: readonly Quote[]): { received: number; source: number } {
   const received = books.map(book => book.receivedAt);
   const source = books.map(book => book.sourceTime ?? book.receivedAt);
-  return Math.max(...received) - Math.min(...received) <= window && Math.max(...source) - Math.min(...source) <= window;
+  return { received: Math.max(...received) - Math.min(...received), source: Math.max(...source) - Math.min(...source) };
+}
+function sameQuoteWindow(books: readonly Quote[], window: number): boolean {
+  const { received, source } = quoteSpreads(books);
+  return received <= window && source <= window;
+}
+/** The measured gaps, so a recurring refusal shows which side lags. */
+function quoteWindowDetail(books: readonly Quote[]): string {
+  const { received, source } = quoteSpreads(books);
+  return `（接收相差 ${Math.round(received)} 毫秒，来源相差 ${Math.round(source)} 毫秒）`;
 }
 
 export interface CoreExecutorOptions {
@@ -822,23 +830,25 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     // checkQuoteFresh accepts the last whole millisecond; rule deadlines are exclusive.
     return { at, validUntil: oldest + Math.floor(budgets.sendQuoteMaxAgeMs) + 1 };
   }
-  async function readVariationalQuote<T extends { venue: Venue }>(item: T, read: (request: T) => Promise<Quote>): Promise<QuoteRead | null> {
-    if (item.venue !== 'variational') return null;
-    return { quote: await read(item), completedAt: now() };
+  async function readVariationalQuote<T extends { venue: Venue }>(item: T, read: (request: T) => Promise<Quote>): Promise<Quote | null> {
+    return item.venue === 'variational' ? read(item) : null;
   }
 
-  /** If unrelated reads delayed an early RFQ, sample it once more before sampling the CEX books. */
+  /**
+   * If unrelated reads delayed an early RFQ, sample it once more before sampling the CEX books. The early RFQ is kept only
+   * while its oldest timestamp is within half the pair window, leaving the other half for the CEX read that follows it.
+   */
   async function readPairQuotes<T extends { venue: Venue; symbol: string; quantity?: string | null }>(
     requests: readonly T[], read: (request: T) => Promise<Quote> = item => readQuote(item.venue, item.symbol, item.quantity ?? undefined),
-    initial: readonly (QuoteRead | null)[] = [],
+    initial: readonly (Quote | null)[] = [],
   ): Promise<Quote[]> {
     if (!requests.some(item => item.venue === 'variational')) return Promise.all(requests.map(read));
     const at = now();
     const varQuotes = await Promise.all(requests.map((item, index) => {
       if (item.venue !== 'variational') return null;
-      const result = initial[index];
-      const waited = result ? at - result.completedAt : Infinity;
-      return result && waited >= 0 && waited <= budgets.pairQuoteWindowMs ? result.quote : read(item);
+      const early = initial[index];
+      const age = early ? at - Math.min(early.sourceTime ?? early.receivedAt, early.receivedAt) : Infinity;
+      return early && age >= 0 && age <= budgets.pairQuoteWindowMs / 2 ? early : read(item);
     }));
     return Promise.all(requests.map((item, index) => varQuotes[index] ?? read(item)));
   }
@@ -985,7 +995,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const at = now();
     const quoteEvidence = [reads[0]!.quote, reads[1]!.quote] as const;
     for (const quote of quoteEvidence) checkBook(quote, at, budgets.previewQuoteMaxAgeMs);
-    if (!sameQuoteWindow(quoteEvidence, budgets.pairQuoteWindowMs)) reject('quote_window', `两腿盘口时间相差超过 ${budgets.pairQuoteWindowMs} 毫秒，请重新预览`, 409);
+    if (!sameQuoteWindow(quoteEvidence, budgets.pairQuoteWindowMs)) reject('quote_window', `两腿盘口时间相差超过 ${budgets.pairQuoteWindowMs} 毫秒${quoteWindowDetail(quoteEvidence)}，请重新预览`, 409);
     const slippageBps = intent.maxSlippageBps ?? budgets.maxSlippageBps;
     const legs = intent.legs.map((leg, index) => {
       const { binding, instrument, quote, snapshot } = reads[index];
@@ -1092,7 +1102,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       contractSize: read.instrument.contractSize,
     })));
     for (const { quote } of reads) checkBook(quote, at, budgets.previewQuoteMaxAgeMs);
-    if (!sameQuoteWindow(reads.map(read => read.quote), budgets.pairQuoteWindowMs)) reject('quote_window', `两腿盘口时间相差超过 ${budgets.pairQuoteWindowMs} 毫秒，请重新预览`, 409);
+    if (!sameQuoteWindow(reads.map(read => read.quote), budgets.pairQuoteWindowMs)) reject('quote_window', `两腿盘口时间相差超过 ${budgets.pairQuoteWindowMs} 毫秒${quoteWindowDetail(reads.map(read => read.quote))}，请重新预览`, 409);
     const [first, second] = reads;
     const selection = rebalance.select(venue, method, [
       rebalanceRead(first.symbol, first.instrument, first.quote, first.snapshot),
@@ -1454,7 +1464,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     if (hasVar) checkDeadline();
     // A stale or broken book is a refusal; only two fresh books read too far apart are retried, like a failed read.
     for (const { quote } of checks) checkBook(quote, at, budgets.sendQuoteMaxAgeMs);
-    if (!sameQuoteWindow(checks.map(check => check.quote), budgets.pairQuoteWindowMs)) reject('quote_window', `两腿盘口时间相差超过 ${budgets.pairQuoteWindowMs} 毫秒，暂不发送`, 409);
+    if (!sameQuoteWindow(checks.map(check => check.quote), budgets.pairQuoteWindowMs)) reject('quote_window', `两腿盘口时间相差超过 ${budgets.pairQuoteWindowMs} 毫秒${quoteWindowDetail(checks.map(check => check.quote))}，暂不发送`, 409);
     // This job's own orders may still show in a snapshot read just after they ended.
     const own = opsOf(job.id);
     for (const { leg, quote, snapshot } of checks) {

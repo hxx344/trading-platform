@@ -1,6 +1,6 @@
-// 跨所资金费套利监控（fundingArb）HTTP 路由（docs/funding-arb.md 第 7 节）。
-// 安全红线：全部 /api/funding-arb/* 路由仅限已登录网页会话（request.access === 'session'），
-// 不加入 src/read-token.ts READ_TOKEN_ROUTES，只读令牌一律返回 403 read_only。
+// 跨所资金费套利监控（fundingArb）HTTP 路由（docs/funding-arb.md 第 7 节、docs/mcp.md）。
+// - GET /api/funding-arb/{state,detail,backfill} 允许 public 只读令牌访问（touch: false / noFetch: true，0 外网请求；非 portfolio 隐藏私有自选与自选追踪；backfill 剥离重试写令牌）；
+// - /api/funding-arb/alerts*、自选变更与全部写操作仅限已登录网页会话（只读令牌返回 403 read_only）。
 import { ContractError, exactKeys } from '../contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest } from '../module-routes.ts';
 import { readTokenFundingArbBackfillView, readTokenFundingArbDetailView, readTokenFundingArbStateView } from '../read-token.ts';

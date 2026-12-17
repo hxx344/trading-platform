@@ -1,4 +1,4 @@
-// HTTP routes for cex-wick (session-only control, read-token whitelist strictly limited to telemetry & history).
+// HTTP routes for cex-wick (portfolio read-token whitelist strictly limited to sanitized state, history & telemetry; session-only control & order evidence).
 import { ContractError, exactKeys, parsePage, type PageCursor } from '../contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest, ModuleRoute } from '../module-routes.ts';
 import { readTokenCexWickStateView } from '../read-token.ts';

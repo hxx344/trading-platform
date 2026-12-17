@@ -1000,6 +1000,7 @@ const MODULE_STATE_VIEWS = [
 const MODULE_ID_RE = /^[a-zA-Z0-9:_-]{1,64}$/;
 const MODULE_VENUE_RE = /^[a-z0-9_-]{1,24}$/;
 const MODULE_SEARCH_RE = /^[^\s/?#&]{1,64}$/;
+const FUNDING_ARB_SORTS = ['netDesc', 'gapDesc', 'histGapDesc', 'paybackAsc', 'stabilityDesc', 'openSpreadDesc'] as const;
 
 export const TOOLS: readonly Tool[] = [
   {
@@ -1130,6 +1131,7 @@ export const TOOLS: readonly Tool[] = [
       hours: { type: 'integer', minimum: 1, maximum: 168 },
       limit: { type: 'integer', minimum: 1, maximum: 200 },
       page: { type: 'integer', minimum: 1, maximum: 10_000 },
+      gapPage: { type: 'integer', minimum: 1, maximum: 10_000 },
     }, ['module']),
     run: async (args, get, scopes) => {
       const module = pick(args, 'module', MODULE_STATE_MODULES, 'options');
@@ -1154,6 +1156,9 @@ export const TOOLS: readonly Tool[] = [
       }
       if (args.roundId !== undefined && (module !== 'fundingbook' || view !== 'round')) {
         throw new ToolInputError('roundId 只适用于 fundingbook 的 view=round');
+      }
+      if (args.gapPage !== undefined && (module !== 'funding_arb' || view !== 'backfill')) {
+        throw new ToolInputError('gapPage 只适用于 funding_arb 的 view=backfill');
       }
       if (view === 'performance' && module !== 'options') {
         throw new ToolInputError('view=performance 只适用于 options');
@@ -1250,8 +1255,7 @@ export const TOOLS: readonly Tool[] = [
             qs.set('venue', args.venue);
           }
           if (args.sort !== undefined) {
-            if (typeof args.sort !== 'string' || !MODULE_VENUE_RE.test(args.sort)) throw new ToolInputError('sort 格式无效');
-            qs.set('sort', args.sort);
+            qs.set('sort', pick(args, 'sort', FUNDING_ARB_SORTS, 'netDesc'));
           }
           qs.set('pageSize', String(int(args, 'limit', 10, 200, 25)));
           if (args.page !== undefined) qs.set('page', String(int(args, 'page', 1, 10_000, 1)));
@@ -1285,15 +1289,27 @@ export const TOOLS: readonly Tool[] = [
         // backfill
         const filter = pick(args, 'filter', ['failed', 'gaps', 'short', 'limited', 'recheck', 'new', 'limit', 'missing', 'stale', 'unknown'] as const, 'failed');
         const qs = new URLSearchParams({ filter });
+        const page = args.page !== undefined ? int(args, 'page', 1, 10_000, 1) : undefined;
+        let venue: string | undefined;
         if (args.venue !== undefined) {
           if (typeof args.venue !== 'string' || !MODULE_VENUE_RE.test(args.venue)) throw new ToolInputError('venue 格式无效');
-          qs.set('venue', args.venue);
+          venue = args.venue;
+          qs.set('venue', venue);
         }
-        if (args.symbol !== undefined) {
-          if (typeof args.symbol !== 'string' || !MODULE_SEARCH_RE.test(args.symbol.trim())) throw new ToolInputError('symbol 格式无效');
+        const wantsGapDetail = args.symbol !== undefined || args.gapPage !== undefined;
+        if (wantsGapDetail) {
+          if (typeof args.symbol !== 'string' || !MODULE_SEARCH_RE.test(args.symbol.trim())) {
+            throw new ToolInputError('funding_arb backfill 指定 gapPage 时须同时提供有效合约 symbol');
+          }
+          if (!venue || venue === 'all' || filter !== 'gaps' || (page !== undefined && page !== 1)) {
+            throw new ToolInputError('funding_arb backfill 查单合约缺口须同时指定 venue（非 all）、filter=gaps，且 page 须为 1');
+          }
           qs.set('symbol', args.symbol.trim());
+          qs.set('gapPage', String(int(args, 'gapPage', 1, 10_000, 1)));
+          qs.set('page', '1');
+        } else if (page !== undefined) {
+          qs.set('page', String(page));
         }
-        if (args.page !== undefined) qs.set('page', String(int(args, 'page', 1, 10_000, 1)));
         const raw = await optional(get, `/api/funding-arb/backfill?${qs.toString()}`);
         if (isPlainObject(raw) && Array.isArray(raw.items)) {
           const { items, ...rest } = raw;

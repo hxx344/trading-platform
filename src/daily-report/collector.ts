@@ -961,13 +961,14 @@ function buildExecutionReview(strategies: Record<string, Record<string, unknown>
     const scalpStats = isObj(scalp?.stats) ? scalp.stats : null;
     const scalpSlip = parseNum(scalpStats?.slippageMeanBps);
     const fillRate = parseNum(scalpStats?.fillRate);
-    if ((scalpSlip !== null && scalpSlip >= 5) || (fillRate !== null && fillRate < 0.5 && (parseNum(scalpStats?.trades) ?? 0) >= 5)) {
+    const scalpOrders = parseNum(scalpStats?.ordersSent) ?? parseNum(scalpStats?.historyTrades) ?? 0;
+    if ((scalpSlip !== null && scalpSlip >= 5) || (fillRate !== null && fillRate < 0.5 && scalpOrders >= 5)) {
       push({
         module: 'dex',
         label: 'DEX 剥头皮',
         kind: 'slippage',
         severity: 'medium',
-        count: parseNum(scalpStats?.trades) ?? 1,
+        count: scalpOrders > 0 ? scalpOrders : 1,
         summary: `剥头皮平均滑点 ${scalpSlip !== null ? `${round(scalpSlip, 2)} bps` : '--'}，成交率 ${fillRate !== null ? `${round(fillRate * 100, 1)}%` : '--'}`,
       });
     }

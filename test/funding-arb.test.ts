@@ -447,18 +447,69 @@ test('HTTP 安全红线与按需已结算核验：401/403 只读令牌/CSRF/exac
 
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
+  // 预先保存一条带私有备注与告警开关的自选对，验证 public-only 令牌零跨范围泄露，且 state/detail 均 0 外网请求
+  const seededWatch = feed.saveWatchlist({
+    assetKey: 'crypto:CAP',
+    longVenue: 'bybit',
+    shortVenue: 'binance',
+    note: 'PRIVATE-WATCH-NOTE-SECRET',
+    alertEnabled: true,
+    minGapAnnPct: 10,
+  });
+  const seededWatchId = seededWatch.watchlist[0]!.record.id;
+  const callsBeforeRead = legFundingCalls;
+
   // 1) 未登录 401
   assert.equal((await fetch(`${base}/api/funding-arb/state`)).status, 401);
 
-  // 2) public 与全范围只读令牌可读 /api/funding-arb/state（0 外网，public 省略 watchlist），但告警与写路由仍 403
+  // 2) public 与全范围只读令牌可读 /api/funding-arb/{state,detail}（0 外网，public 严格隔离全部私有自选字段与 watch 追踪组），告警与写路由仍 403
   const pubState = await fetch(`${base}/api/funding-arb/state`, { headers: { authorization: `Bearer ${pubTok}` } });
   assert.equal(pubState.status, 200);
-  const pubStateJson = await pubState.json() as Record<string, unknown>;
+  const pubStateText = await pubState.text();
+  assert.equal(pubStateText.includes('PRIVATE-WATCH-NOTE-SECRET'), false, 'public 令牌不得看到自选备注');
+  const pubStateJson = JSON.parse(pubStateText) as {
+    kpi: Record<string, unknown>;
+    rows: Record<string, unknown>[];
+    tracking?: { stats: { group: string }[] } | null;
+    watchlist?: unknown;
+    watchlistCount?: unknown;
+  };
   assert.equal('watchlist' in pubStateJson, false, 'public 令牌不应看到自选列表');
+  assert.equal('watchlistCount' in pubStateJson, false, 'public 令牌不应看到顶层 watchlistCount');
+  assert.equal('watchlistCount' in pubStateJson.kpi, false, 'public 令牌不应看到 kpi.watchlistCount');
+  assert.equal('watchlistAlertCount' in pubStateJson.kpi, false, 'public 令牌不应看到 kpi.watchlistAlertCount');
+  assert.equal(pubStateJson.rows.some(r => 'watchedId' in r), false, 'public 令牌行内不应包含 watchedId');
+  assert.equal((pubStateJson.tracking?.stats ?? []).some(s => s.group === 'watch'), false, 'public 令牌不得包含 watch 分组追踪统计');
+
+  const detailUrl = `${base}/api/funding-arb/detail?assetKey=crypto:CAP&longVenue=bybit&shortVenue=binance`;
+  const pubDetail = await fetch(detailUrl, { headers: { authorization: `Bearer ${pubTok}` } });
+  assert.equal(pubDetail.status, 200);
+  const pubDetailText = await pubDetail.text();
+  assert.equal(pubDetailText.includes('PRIVATE-WATCH-NOTE-SECRET'), false);
+  const pubDetailJson = JSON.parse(pubDetailText) as {
+    selectedPair: Record<string, unknown> | null;
+    watchlistMatches?: unknown;
+    watchlistMatchCount?: unknown;
+  };
+  assert.equal('watchlistMatches' in pubDetailJson, false, 'public 令牌 detail 不得包含 watchlistMatches');
+  assert.equal('watchlistMatchCount' in pubDetailJson, false, 'public 令牌 detail 不得包含 watchlistMatchCount');
+  assert.equal(pubDetailJson.selectedPair !== null && 'watchedId' in pubDetailJson.selectedPair, false, 'public 令牌 detail selectedPair 不得包含 watchedId');
+  assert.equal(legFundingCalls, callsBeforeRead, '只读令牌 state/detail 须保持 noFetch=true（0 外部拉取）');
+
   const fullState = await fetch(`${base}/api/funding-arb/state`, { headers: { authorization: `Bearer ${fullTok}` } });
   assert.equal(fullState.status, 200);
-  const fullStateJson = await fullState.json() as Record<string, unknown>;
+  const fullStateText = await fullState.text();
+  assert.equal(fullStateText.includes('PRIVATE-WATCH-NOTE-SECRET'), false, 'portfolio 令牌同样剥离自由文本 note');
+  const fullStateJson = JSON.parse(fullStateText) as Record<string, unknown>;
   assert.equal(Array.isArray(fullStateJson.watchlist), true, '带 portfolio 令牌可见脱敏自选列表');
+  const fullDetail = await fetch(detailUrl, { headers: { authorization: `Bearer ${fullTok}` } });
+  assert.equal(fullDetail.status, 200);
+  const fullDetailJson = await fullDetail.json() as { watchlistMatchCount: number; watchlistMatches: unknown[] };
+  assert.equal(fullDetailJson.watchlistMatchCount, 1);
+  assert.equal(fullDetailJson.watchlistMatches.length, 1);
+  assert.equal(legFundingCalls, callsBeforeRead, '全范围只读令牌 detail 同样须 0 外部拉取');
+  // 清理预置自选，避免干扰后续 step 5 正常新增同一对的 writeEpoch 断言
+  feed.deleteWatchlist(seededWatchId);
   for (const tok of [pubTok, fullTok]) {
     const r = await fetch(`${base}/api/funding-arb/alerts`, { headers: { authorization: `Bearer ${tok}` } });
     assert.equal(r.status, 403);

@@ -1,6 +1,7 @@
-// Apyx 独立监控与 CoW Swap 实盘执行 HTTP 路由（docs/apyx.md）。
-// - GET /api/apyx、GET /api/apyx/history 允许公开只读令牌访问（且令牌访问不唤醒 30s 活跃轮询）；
-// - POST /api/apyx/refresh、/api/apyx/alerts* 及全部 /api/apyx/exec/* 仅允许已登录页面会话（写操作带 x-pa-executor: 1），只读令牌一律返回 403。
+// Apyx 独立监控、CoW Swap 实盘执行与循环贷 HTTP 路由（docs/apyx.md、docs/mcp.md）。
+// - GET /api/apyx、GET /api/apyx/history 允许 public 只读令牌访问（touch: false，0 外网请求）；
+// - GET /api/apyx/exec/state、GET /api/apyx/flash-loop/state 允许 portfolio 只读令牌访问（经白名单投影与脱敏，0 外网请求）；
+// - 其余历史明细（exec/history、flash-loop/history）、告警与全部写操作仅限已登录页面会话（只读令牌返回 403）。
 import { ContractError, exactKeys, parsePage } from '../contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest, ModuleRoute } from '../module-routes.ts';
 import { readTokenApyxExecView, readTokenApyxFlashLoopView } from '../read-token.ts';

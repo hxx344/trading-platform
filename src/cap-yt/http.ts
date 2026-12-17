@@ -1,6 +1,6 @@
-// Cap Pendle YT-stcUSD HTTP 路由（docs/cap-yt.md）。
-// 安全红线：因返回个人 EVM 钱包 YT 仓位、奖励及对冲状态，全部 /api/cap-yt* 路由仅限已登录网页会话，
-// 不加入只读接口令牌白名单，且每条路由均显式拒绝 read-token 访问（返回 403 read_only）。
+// Cap Pendle YT-stcUSD HTTP 路由（docs/cap-yt.md、docs/mcp.md）。
+// - GET /api/cap-yt、GET /api/cap-yt/history 允许 portfolio 只读令牌访问（touch: false / noFetch: true，0 外网请求，钱包原名与地址经白名单投影与脱敏）；
+// - /api/cap-yt/alerts* 与全部写路由仅限已登录网页会话（只读令牌一律返回 403 read_only）。
 import { ContractError, exactKeys } from '../contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest } from '../module-routes.ts';
 import { readTokenCapYtHistoryView, readTokenCapYtView } from '../read-token.ts';

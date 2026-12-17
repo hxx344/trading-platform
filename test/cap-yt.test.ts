@@ -700,16 +700,17 @@ test('capYtHttp 安全边界：GET 仅 portfolio 令牌脱敏可读（0 外网�
     const h = createHarness();
     bindAccounts(h.ex);
     const now = Date.UTC(2026, 10, 21, 0, 0, 0);
+    let externalFetchCalls = 0;
     const feed = createCapYtFeed({
       dir,
       now: () => now,
       clients: {
-        async fetchOnchainYt() { return { endpointLabel: 'mock', totalSupply: 15_000_000, balances: new Map([[W1_ADDR, 100_000]]) }; },
-        async fetchCapCampaign() { return { asOf: new Date(now).toISOString(), startMs: CAP_YT_CAMPAIGN.startMs, maturityMs: CAP_YT_CAMPAIGN.maturityMs, capTotal: 15_000_000, ytTotal: 15_000_000, holders: 200, cumulativeCapAllocated: 1_000_000 }; },
-        async fetchCapAccount() { return { asOf: new Date(now).toISOString(), ytBalance: 100_000, ytTotal: 15_000_000, allocatedShare: 100_000 / 15_000_000, cumulativeCapAllocated: 12_000 }; },
-        async fetchCapTimeseries() { return []; },
-        async fetchPendleMarket() { return { ytPriceUsd: 0.044, ptPriceUsd: 0.956, syPriceUsd: 1, impliedApy: 0.12, underlyingApy: 0.07, liquidityUsd: 2_000_000, volume24hUsd: 200_000, totalTvlUsd: 15_000_000 }; },
-        async fetchCapPriceAndFunding() { return { capPriceUsd: 0.04, capPriceSource: 'Gate', capPriceAt: now, funding: [], errors: [] }; },
+        async fetchOnchainYt() { externalFetchCalls += 1; return { endpointLabel: 'mock', totalSupply: 15_000_000, balances: new Map([[W1_ADDR, 100_000]]) }; },
+        async fetchCapCampaign() { externalFetchCalls += 1; return { asOf: new Date(now).toISOString(), startMs: CAP_YT_CAMPAIGN.startMs, maturityMs: CAP_YT_CAMPAIGN.maturityMs, capTotal: 15_000_000, ytTotal: 15_000_000, holders: 200, cumulativeCapAllocated: 1_000_000 }; },
+        async fetchCapAccount() { externalFetchCalls += 1; return { asOf: new Date(now).toISOString(), ytBalance: 100_000, ytTotal: 15_000_000, allocatedShare: 100_000 / 15_000_000, cumulativeCapAllocated: 12_000 }; },
+        async fetchCapTimeseries() { externalFetchCalls += 1; return []; },
+        async fetchPendleMarket() { externalFetchCalls += 1; return { ytPriceUsd: 0.044, ptPriceUsd: 0.956, syPriceUsd: 1, impliedApy: 0.12, underlyingApy: 0.07, liquidityUsd: 2_000_000, volume24hUsd: 200_000, totalTvlUsd: 15_000_000 }; },
+        async fetchCapPriceAndFunding() { externalFetchCalls += 1; return { capPriceUsd: 0.04, capPriceSource: 'Gate', capPriceAt: now, funding: [], errors: [] }; },
       },
       readEvmWallets: async () => ({
         imported: true,
@@ -765,6 +766,7 @@ test('capYtHttp 安全边界：GET 仅 portfolio 令牌脱敏可读（0 外网�
       });
       assert.equal(genRes.status, 200);
       const { token: readTok } = await genRes.json() as { token: string };
+      const callsBeforeReadToken = externalFetchCalls;
       const roSnapRes = await fetch(base + '/api/cap-yt', { headers: { authorization: `Bearer ${readTok}` } });
       assert.equal(roSnapRes.status, 200);
       const roSnapText = await roSnapRes.text();
@@ -772,8 +774,10 @@ test('capYtHttp 安全边界：GET 仅 portfolio 令牌脱敏可读（0 外网�
       assert.equal(roSnapText.includes('钱包A'), false, '只读令牌响应不得包含钱包自定义名');
       assert.equal(roSnapText.includes(W1_ID), false, '只读令牌响应不得包含原始 walletId');
       assert.match(roSnapText, /acct-[0-9a-f]{8}/);
-      const roHistRes = await fetch(base + '/api/cap-yt/history?range=7d', { headers: { authorization: `Bearer ${readTok}` } });
+      // 冷缓存下调 GET /api/cap-yt/history（campaignTimeseries 从未拉取）也必须严格 noFetch=true（0 外网请求）
+      const roHistRes = await fetch(base + '/api/cap-yt/history?range=30d', { headers: { authorization: `Bearer ${readTok}` } });
       assert.equal(roHistRes.status, 200);
+      assert.equal(externalFetchCalls, callsBeforeReadToken, '只读令牌访问 /api/cap-yt 与冷缓存 /api/cap-yt/history 须严格 0 外网请求');
       for (const [method, path, body] of [
         ['POST', '/api/cap-yt/refresh', {}],
         ['POST', '/api/cap-yt/cost-basis', { walletId: W1_ID, costUsd: 100 }],

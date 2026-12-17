@@ -1,6 +1,6 @@
-// 币种阶段与见顶见底研判（tokenRegime）HTTP 路由（docs/token-regime.md 第 7.2 节）。
-// 安全红线：一期全部 /api/token-regime/* 路由仅限已登录网页会话（request.access === 'session'），
-// 不加入 src/read-token.ts READ_TOKEN_ROUTES，只读令牌一律返回 403 read_only。
+// 币种阶段与见顶见底研判（tokenRegime）HTTP 路由（docs/token-regime.md 第 7.2 节、docs/mcp.md）。
+// - GET /api/token-regime/{state,detail} 允许 public 只读令牌访问（touch: false，0 外网请求，经白名单短地址投影防别名表污染）；
+// - /api/token-regime/search（联网）、/api/token-regime/alerts* 与全部写操作仅限已登录网页会话（只读令牌返回 403 read_only）。
 import { ContractError, exactKeys } from '../contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest } from '../module-routes.ts';
 import { readTokenTokenRegimeDetailView, readTokenTokenRegimeStateView } from '../read-token.ts';

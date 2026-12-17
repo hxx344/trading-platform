@@ -1394,8 +1394,23 @@ test('全模块补齐接线与确定性摘要：6 个新模块采集、残腿/�
         venues: [{ id: 'binance', ok: true }, { id: 'bybit', ok: true }],
         kpi: { multiVenueAssets: 95, totalCandidatePairs: 320, highStabilityPairs: 14, strongGapPairs: 6, bestNetAnn: 0.58, bestPairLabel: 'SOL binance/bybit', watchlistCount: 3 },
         storageAvailable: true, storageError: null,
-        rows: [{ symbol: 'SOL', longVenue: 'binance', shortVenue: 'bybit', netAnn: 0.58, stability: { grade: 'high' }, economics: { paybackDays: 1.5 } }],
+        rows: [
+          { symbol: 'SOL', longVenue: 'binance', shortVenue: 'bybit', netAnn: 0.58, stability: { grade: 'high' }, cost: { paybackDays: 1.5 }, economics: { paybackHours: 36 } },
+          { symbol: 'ARB', longVenue: 'binance', shortVenue: 'okx', netAnn: 0.42, stability: { grade: 'medium' }, cost: { paybackDays: null }, economics: { paybackHours: 48 } },
+        ],
       }),
+    },
+    dexForward: async req => {
+      if (req.path === 'scalp') {
+        return {
+          status: 200,
+          body: {
+            config: { on: true }, halt: null, paused: {}, positions: [], todayNetUsd: -12, totals: { trades: 12, wins: 3, netUsd: -12 },
+            stats: { historyTrades: 12, activePositions: 0, all: { orders: { sent: 12, filled: 4, fillRate: 0.3333 }, slippageBps: { n: 4, mean: 1.8 } } },
+          },
+        };
+      }
+      return { status: 404, body: null };
     },
     tokenRegime: {
       state: () => ({
@@ -1442,11 +1457,18 @@ test('全模块补齐接线与确定性摘要：6 个新模块采集、残腿/�
     assert.ok(collected.payload.strategies[id], `strategy ${id} should be populated`);
   }
 
-  // Deterministic summaries populated
-  assert.ok((collected.facts.executionReview?.length ?? 0) >= 4, '应提取 CrossEx/ExDiv/CexWick 异常复盘项');
+  // Deterministic summaries populated (including real cost.paybackDays + paybackHours/24 fallback & DEX scalp fillRate via ordersSent)
+  const faProj = collected.payload.strategies.fundingArb as { topPairs: { symbol: string; paybackDays: number | null }[] };
+  assert.equal(faProj.topPairs[0]?.paybackDays, 1.5, 'fundingArb topPairs 须读真实 cost.paybackDays');
+  assert.equal(faProj.topPairs[1]?.paybackDays, 2, 'cost.paybackDays 为空时回退 economics.paybackHours / 24');
+
+  assert.ok((collected.facts.executionReview?.length ?? 0) >= 5, '应提取 CrossEx/ExDiv/CexWick/DEX 异常复盘项');
   assert.ok(collected.facts.executionReview!.some(i => i.module === 'crossEx' && i.kind === 'residual_leg'));
   assert.ok(collected.facts.executionReview!.some(i => i.module === 'exdivArb' && i.kind === 'residual_leg'));
   assert.ok(collected.facts.executionReview!.some(i => i.module === 'cexWick' && i.kind === 'slippage'));
+  const dexScalpReview = collected.facts.executionReview!.find(i => i.module === 'dex' && i.kind === 'slippage');
+  assert.ok(dexScalpReview, 'DEX 剥头皮低成交率须按 ordersSent/historyTrades 触发复盘');
+  assert.equal(dexScalpReview.count, 12);
   assert.ok(collected.facts.pnlAttribution!.some(r => r.module === 'exdivArb' && r.realizedUsd === 120));
   assert.ok(collected.facts.pnlAttribution!.some(r => r.module === 'capYt' && r.netUsd === 750));
   assert.ok(collected.facts.pnlAttribution!.some(r => r.module === 'cexWick' && r.netUsd === 88.5));

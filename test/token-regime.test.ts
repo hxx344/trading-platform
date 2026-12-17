@@ -1,14 +1,14 @@
 // 币种阶段与见顶见底研判（tokenRegime）核心单元测试：
 // 覆盖 6 阶段状态机 + 防抖 + 0 延迟高危派发例外、同集合按币 OI 防缺腿误报、CEX 内部归集剔除、
-// L214 续录保护、Blockscout 401/429 冷却降级 RPC Multicall3、SQLite 损坏降级、会话鉴权与只读令牌 403。
+// L214 续录保护、Blockscout 401/429 冷却降级 RPC Multicall3、SQLite 损坏降级、会话鉴权与只读令牌读写边界。
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { encodeAddress, encodeCall, encodeUint256 } from '../src/apyx/abi.ts';
 import { ContractError } from '../src/contracts.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
-import { createReadTokens, READ_SCOPES } from '../src/read-token.ts';
+import { createReadTokens, READ_SCOPES, READ_TOKEN_FILE } from '../src/read-token.ts';
 import { createTokenRegimeClients } from '../src/token-regime/clients.ts';
 import { BUILTIN_CEX_SEEDS, TOKEN_REGIME_DB_FILE, validBlockscoutUrl } from '../src/token-regime/contracts.ts';
 import { createTokenRegimeFeed } from '../src/token-regime/feed.ts';
@@ -557,19 +557,20 @@ test('HTTP 会话鉴权铁律：网页会话 200，只读令牌一律 403 read_o
   await withTempDir('tp-tr-http-', async dir => {
     const now = Date.UTC(2026, 11, 11, 12, 0, 0);
     const store = createTokenRegimeStore({ dir });
+    let externalCalls = 0;
     const feed = createTokenRegimeFeed({
       dir,
       store,
       now: () => now,
       clients: {
-        fetchBulkPerpMarkets: async () => ({ rows: [], venueStatus: {} }),
-        fetchBinanceOpenInterestBatch: async () => new Map(),
-        fetchTokenPerpHistory: async () => [],
-        scanErc20Transfers: async () => ({ ok: true, events: [], lastBlock: 1, lastBlockHash: null, reorgDetected: false, truncated: false, endpointLabel: 'mock', error: null }),
-        fetchHolders: async () => ({ ok: true, sourceMode: 'rpc_multicall3', totalSupply: null, holders: [], error: null, blockscoutCooldownUntil: null }),
-        fetchDexScreenerBatch: async () => ({ byAddress: new Map(), error: null }),
-        fetchLlamaValuation: async () => ({ ok: true, tvlUsd: null, fdvUsd: null, mcapUsd: null, source: 'mock', error: null }),
-        searchCandidates: async q => ({ query: q, contracts: [], protocols: [], errors: [] }),
+        fetchBulkPerpMarkets: async () => { externalCalls += 1; return { rows: [], venueStatus: {} }; },
+        fetchBinanceOpenInterestBatch: async () => { externalCalls += 1; return new Map(); },
+        fetchTokenPerpHistory: async () => { externalCalls += 1; return []; },
+        scanErc20Transfers: async () => { externalCalls += 1; return { ok: true, events: [], lastBlock: 1, lastBlockHash: null, reorgDetected: false, truncated: false, endpointLabel: 'mock', error: null }; },
+        fetchHolders: async () => { externalCalls += 1; return { ok: true, sourceMode: 'rpc_multicall3', totalSupply: null, holders: [], error: null, blockscoutCooldownUntil: null }; },
+        fetchDexScreenerBatch: async () => { externalCalls += 1; return { byAddress: new Map(), error: null }; },
+        fetchLlamaValuation: async () => { externalCalls += 1; return { ok: true, tvlUsd: null, fdvUsd: null, mcapUsd: null, source: 'mock', error: null }; },
+        searchCandidates: async q => { externalCalls += 1; return { query: q, contracts: [], protocols: [], errors: [] }; },
         getCooldownSnapshot: () => ({}),
         close: async () => {},
       },
@@ -627,6 +628,7 @@ test('HTTP 会话鉴权铁律：网页会话 200，只读令牌一律 403 read_o
         body: JSON.stringify({
           id: 'cap',
           symbol: 'CAP',
+          notes: 'PRIVATE-USER-NOTE-TOKEN-REGIME',
           chains: [{ chainId: 1, tokenAddress: '0x99991c6aabba5a096f24f250b73580f5179b9999', decimals: 18 }],
         }),
       });
@@ -657,6 +659,24 @@ test('HTTP 会话鉴权铁律：网页会话 200，只读令牌一律 403 read_o
         toLabel: BUILTIN_CEX_SEEDS[0]!.label,
         exchangeName: 'Binance',
       }]);
+      readTokens.flush();
+      const aliasesBefore = (JSON.parse(readFileSync(join(dir, READ_TOKEN_FILE), 'utf8')) as { aliases: unknown[] }).aliases.length;
+      const callsBeforeRo = externalCalls;
+      const roState2 = await fetch(`${base}/api/token-regime/state`, { headers: { authorization: `Bearer ${bearer}` } });
+      assert.equal(roState2.status, 200);
+      const roState2Text = await roState2.text();
+      assert.doesNotMatch(roState2Text, /0x[0-9a-fA-F]{40,}/, 'state 公开地址须短格式不留 40+ 十六进制');
+      assert.equal(roState2Text.includes('PRIVATE-USER-NOTE-TOKEN-REGIME'), false);
+
+      const roDetail = await fetch(`${base}/api/token-regime/detail?id=cap&range=7d&interval=1h`, { headers: { authorization: `Bearer ${bearer}` } });
+      assert.equal(roDetail.status, 200);
+      const roDetailText = await roDetail.text();
+      assert.doesNotMatch(roDetailText, /0x[0-9a-fA-F]{40,}/, 'detail 公开链上地址与哈希须短格式不留 40+ 十六进制');
+      assert.equal(roDetailText.includes('PRIVATE-USER-NOTE-TOKEN-REGIME'), false);
+      assert.equal(externalCalls, callsBeforeRo, '只读令牌 state/detail 须严格 0 外网请求');
+      readTokens.flush();
+      const aliasesAfter = (JSON.parse(readFileSync(join(dir, READ_TOKEN_FILE), 'utf8')) as { aliases: unknown[] }).aliases.length;
+      assert.equal(aliasesAfter, aliasesBefore, '公开链上数据不得写入共享 read-token.json 别名表');
       let detail = await (await fetch(`${base}/api/token-regime/detail?id=cap`, { headers: { cookie } })).json() as { onchain: { cexNetInflow24hUsd: number; internalRebalanceCount24h: number } };
       assert.equal(detail.onchain.cexNetInflow24hUsd, 80_000);
       assert.equal(detail.onchain.internalRebalanceCount24h, 0);

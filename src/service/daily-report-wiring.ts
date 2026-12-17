@@ -828,14 +828,21 @@ function projectFundingArb(raw: unknown): Record<string, unknown> | null {
     watchlistCount: kpi ? numOrNull(kpi.watchlistCount) : (Array.isArray(raw.watchlist) ? raw.watchlist.length : 0),
     storageAvailable: boolOrNull(raw.storageAvailable),
     storageError: faultText(raw.storageError),
-    topPairs: rows.slice(0, 5).map(r => ({
-      symbol: strOrNull(r.symbol),
-      longVenue: strOrNull(r.longVenue),
-      shortVenue: strOrNull(r.shortVenue),
-      netAnn: numOrNull(r.netAnn),
-      grade: isObj(r.stability) ? strOrNull(r.stability.grade) : null,
-      paybackDays: isObj(r.economics) ? numOrNull(r.economics.paybackDays) : null,
-    })),
+    topPairs: rows.slice(0, 5).map(r => {
+      const cost = isObj(r.cost) ? r.cost : null;
+      const econ = isObj(r.economics) ? r.economics : null;
+      const econHours = econ ? numOrNull(econ.paybackHours) : null;
+      const paybackDays = (cost ? numOrNull(cost.paybackDays) : null)
+        ?? (econHours !== null ? Math.round((econHours / 24) * 100) / 100 : null);
+      return {
+        symbol: strOrNull(r.symbol),
+        longVenue: strOrNull(r.longVenue),
+        shortVenue: strOrNull(r.shortVenue),
+        netAnn: numOrNull(r.netAnn),
+        grade: isObj(r.stability) ? strOrNull(r.stability.grade) : null,
+        paybackDays,
+      };
+    }),
   };
 }
 

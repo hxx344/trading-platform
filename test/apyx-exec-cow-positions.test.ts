@@ -1527,6 +1527,52 @@ test('HTTP 契约、只读令牌 403 边界、编号交易回执幂等与 4xx re
     log: () => {},
   });
 
+  let flashNetworkCalls = 0;
+  const mockFlashLoop = {
+    stateView: () => ({
+      status: 'running' as const,
+      mode: 'live' as const,
+      sessionId: 'fl-sess-1',
+      revision: 3,
+      haltReason: null,
+      lastError: null,
+      lastBlockNumber: 21_000_000,
+      lastTickAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_000,
+      config: {
+        enabled: true, marketKey: 'apyusd-usdc' as const, minDiscountPct: 2, maxDiscountPct: 20,
+        targetExitCrRatioPct: 98, equityPerTradeUsdc: 500, maxTotalDebtUsdc: 5000,
+        targetSafeLtvPct: 70, offHoursMaxSafeLtvPct: 60, emergencyDeLoopLtvPct: 80,
+        submitMode: 'bundle' as const, enableBinanceHedge: true, hedgeRatio: 0.8, mevShareEnabled: false,
+        rpcUrls: ['https://secret-fl-rpc.internal/key-abc'],
+        builderEndpoints: ['https://secret-builder.internal/relay-xyz'],
+      },
+      watcher: { state: 'ws_connected' as const, wsConfigured: true, wsConnected: true, fallbackPolling: false, lastBlockNumber: 21_000_000, lastBlockAt: 1_700_000_000_000, lastSource: 'ws' as const, reconnectAttempts: 0, lastError: null },
+      wallet: {
+        configured: true, vaultAddress: TEST_ADDR, operatorAddress: OTHER_ADDR, expectedOwner: TEST_ADDR,
+        marketId: `0x${'ab'.repeat(32)}`, rpcHost: 'fl-private.rpc.internal', wsRpcHost: 'ws-private.rpc.internal',
+        flashbotsIdentityAddress: OTHER_ADDR,
+        onchain: {
+          chainId: 1, blockNumber: 21_000_000, blockTimestamp: 1_700_000_000, baseFeePerGasWei: '1000000000',
+          operatorAddress: OTHER_ADDR, operatorNonce: 4, operatorEthWei: '100000000000000000',
+          vaultAddress: TEST_ADDR, expectedCodeHash: `0x${'cd'.repeat(32)}`, codeHashActual: `0x${'cd'.repeat(32)}`,
+          codeVerified: true, codeHashMismatch: false, codeMissing: false, stateReadUnauthorized: false,
+          marketMatches: true, operatorMatches: true, ownerSeparationOk: true, paraswapAllowed: true, pendleAllowed: true,
+          adapterAddress: TEST_ADDR, vaultEthWei: '0', apxBalance: '0', vaultRate18: '1000000000000000000',
+          cappedCr1e8: '100000000', cappedCrUpdatedAtMs: 1_700_000_000_000,
+          vaultState: { owner: TEST_ADDR, pendingOwner: OTHER_ADDR, operator: OTHER_ADDR, paused: false, morpho: TEST_ADDR, marketId: `0x${'ab'.repeat(32)}`, loanToken: TEST_ADDR, collateralToken: OTHER_ADDR, loanDecimals: 6, collateralDecimals: 18, lltv: '860000000000000000', remainingEquityBudget: '5000' },
+          positionState: null, checkedAt: 1_700_000_000_000, error: null,
+        },
+        pendingFinalityTxCount: 0, lastError: null,
+      },
+      binance: { configured: true, account: 'bn-fl-secret-999', symbol: 'STRCUSDT', externalConflict: null },
+      morpho: null, anchor: null, stats: {}, blockers: [], activePositions: [],
+      recentTxs: [{ txHash: `0x${'ef'.repeat(32)}`, kind: 'open' as const, status: 'confirmed' as const, blockNumber: 21_000_000, error: null, createdAt: 1, updatedAt: 1 }],
+      unlocks: [],
+    }),
+    historyView: () => { flashNetworkCalls += 1; return { items: [], next: null }; },
+  };
+
   const server = createExecutorServer({
     executor: harness.ex,
     accessToken: 'apyx-exec-login',
@@ -1536,6 +1582,7 @@ test('HTTP 契约、只读令牌 403 边界、编号交易回执幂等与 4xx re
       history: range => ({ range, from: 0, to: 1, generatedAt: 1, storage: snap.storage, reference: APYX_REFERENCE, samples: [], oracleRounds: [] }),
       refresh: async () => ({ refreshed: true, cooldownRemainingMs: 0, snapshot: snap }),
       exec: engine,
+      flashLoop: mockFlashLoop as never,
     })]),
     tradeRequests: { apyx: apyxTradeRequests(engine) },
   });
@@ -1548,21 +1595,35 @@ test('HTTP 契约、只读令牌 403 边界、编号交易回执幂等与 4xx re
   });
 
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  // public 只读令牌访问 /api/apyx 允许，访问 /api/apyx/exec/state 拒绝 403 token_scope，访问 /api/apyx/exec/history 拒绝 403 read_only
+  // public 只读令牌访问 /api/apyx 允许，访问 /api/apyx/exec/state 与 /api/apyx/flash-loop/state 拒绝 403 token_scope，访问 history 拒绝 403 read_only
   assert.equal((await fetch(`${base}/api/apyx`, { headers: { authorization: `Bearer ${token}` } })).status, 200);
-  const roExec = await fetch(`${base}/api/apyx/exec/state`, { headers: { authorization: `Bearer ${token}` } });
-  assert.equal(roExec.status, 403);
-  assert.equal((await roExec.json() as { code: string }).code, 'token_scope');
-  const roHist = await fetch(`${base}/api/apyx/exec/history`, { headers: { authorization: `Bearer ${token}` } });
-  assert.equal(roHist.status, 403);
-  assert.equal((await roHist.json() as { code: string }).code, 'read_only');
+  for (const scopedPath of ['/api/apyx/exec/state', '/api/apyx/flash-loop/state']) {
+    const res = await fetch(`${base}${scopedPath}`, { headers: { authorization: `Bearer ${token}` } });
+    assert.equal(res.status, 403, scopedPath);
+    assert.equal((await res.json() as { code: string }).code, 'token_scope', scopedPath);
+  }
+  for (const deniedHist of ['/api/apyx/exec/history', '/api/apyx/flash-loop/history']) {
+    const res = await fetch(`${base}${deniedHist}`, { headers: { authorization: `Bearer ${token}` } });
+    assert.equal(res.status, 403, deniedHist);
+    assert.equal((await res.json() as { code: string }).code, 'read_only', deniedHist);
+  }
 
-  // portfolio 只读令牌可读取 /api/apyx/exec/state 脱敏摘要（无裸 42 位地址）
+  // portfolio 只读令牌可读取 /api/apyx/exec/state 与 /api/apyx/flash-loop/state 脱敏摘要（无裸 42 位地址、无自定义 RPC/builder、0 外网请求），history 仍 403
   const portTok = readTokens.generate({ name: 'apyx-port', scopes: ['portfolio'] }).token;
   const roPortExec = await fetch(`${base}/api/apyx/exec/state`, { headers: { authorization: `Bearer ${portTok}` } });
   assert.equal(roPortExec.status, 200);
   const roPortText = await roPortExec.text();
   assert.doesNotMatch(roPortText, /0x[0-9a-fA-F]{40}/, '只读摘要不得包含裸以太坊地址');
+
+  const roPortFl = await fetch(`${base}/api/apyx/flash-loop/state`, { headers: { authorization: `Bearer ${portTok}` } });
+  assert.equal(roPortFl.status, 200);
+  const roFlText = await roPortFl.text();
+  assert.doesNotMatch(roFlText, /0x[0-9a-fA-F]{40}/, 'flash-loop 只读摘要不得包含裸地址或哈希');
+  for (const secret of ['secret-fl-rpc.internal', 'secret-builder.internal', 'fl-private.rpc.internal', 'ws-private.rpc.internal', 'bn-fl-secret-999', 'expectedCodeHash', 'codeHashActual', 'adapterAddress']) {
+    assert.equal(roFlText.includes(secret), false, `flash-loop 只读摘要不得泄露 ${secret}`);
+  }
+  assert.equal(flashNetworkCalls, 0);
+  assert.equal((await fetch(`${base}/api/apyx/flash-loop/history`, { headers: { authorization: `Bearer ${portTok}` } })).status, 403);
 
   // 登录会话
   const loginRes = await fetch(`${base}/login?token=apyx-exec-login`, { redirect: 'manual' });

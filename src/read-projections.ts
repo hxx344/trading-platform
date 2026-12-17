@@ -14,6 +14,16 @@ import type { BackfillDetails, FundingArbDetailView, FundingArbStateView } from 
 import type { CrowdSecView } from './service/crowdsec.ts';
 import type { TokenRegimeDetailView, TokenRegimeStateView, WatchedTokenSummaryView } from './token-regime/types.ts';
 
+function shortHex(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^0x[0-9a-fA-F]{12,}$/.test(trimmed)) {
+    return `${trimmed.slice(0, 6)}…${trimmed.slice(-4)}`;
+  }
+  return trimmed.slice(0, 16);
+}
+
 /** Read-only projection for GET /api/crowdsec (system scope). Attacker IPs are aliased by `address` in `createRedactor`. */
 export function readTokenCrowdSecView(view: CrowdSecView): unknown {
   const snap = view.snapshot;
@@ -438,9 +448,23 @@ export function readTokenCapYtHistoryView(view: CapYtHistoryView): unknown {
 
 /**
  * Read-only projection for GET /api/funding-arb/state (public scope, 0 network calls).
- * Omits user watchlist items for tokens without `portfolio` scope, and always strips free-text user `note`.
+ * For tokens without `portfolio` scope, strips ALL private watchlist presence/counts/IDs and `group === 'watch'` tracking stats.
+ * Always strips free-text user `note`.
  */
 export function readTokenFundingArbStateView(view: FundingArbStateView, includePortfolio: boolean): unknown {
+  const kpi = includePortfolio ? view.kpi : (() => {
+    const { watchlistCount: _wc, watchlistAlertCount: _wac, ...publicKpi } = view.kpi;
+    return publicKpi;
+  })();
+  const rows = includePortfolio
+    ? view.rows
+    : view.rows.map(({ watchedId: _omitWatched, ...publicRow }) => publicRow);
+  const tracking = !view.tracking || includePortfolio
+    ? view.tracking
+    : {
+        ...view.tracking,
+        stats: view.tracking.stats.filter(stat => stat.group !== 'watch'),
+      };
   return {
     generatedAt: view.generatedAt,
     capturedAt: view.capturedAt,
@@ -448,15 +472,15 @@ export function readTokenFundingArbStateView(view: FundingArbStateView, includeP
     varSource: view.varSource,
     venues: view.venues,
     historyMeta: view.historyMeta,
-    kpi: view.kpi,
+    kpi,
     query: view.query,
     totalFiltered: view.totalFiltered,
     totalPages: view.totalPages,
-    rows: view.rows,
+    rows,
     backfill: view.backfill,
-    tracking: view.tracking,
-    watchlistCount: view.watchlist.length,
+    tracking,
     ...(includePortfolio ? {
+      watchlistCount: view.watchlist.length,
       watchlist: view.watchlist.map(w => ({
         record: {
           id: w.record.id,
@@ -483,6 +507,12 @@ export function readTokenFundingArbStateView(view: FundingArbStateView, includeP
 
 /** Read-only projection for GET /api/funding-arb/detail (public scope, 0 network calls). */
 export function readTokenFundingArbDetailView(view: FundingArbDetailView, includePortfolio: boolean): unknown {
+  const selectedPair = !view.selectedPair || includePortfolio
+    ? view.selectedPair
+    : (() => {
+        const { watchedId: _omitWatched, ...publicPair } = view.selectedPair;
+        return publicPair;
+      })();
   return {
     generatedAt: view.generatedAt,
     capturedAt: view.capturedAt,
@@ -495,14 +525,14 @@ export function readTokenFundingArbDetailView(view: FundingArbDetailView, includ
     varTier: view.varTier,
     paybackBasis: view.paybackBasis,
     legs: view.legs,
-    selectedPair: view.selectedPair,
+    selectedPair,
     betterLeg: view.betterLeg,
     history: view.history,
     settled: view.settled,
     depth: view.depth,
     tracking: view.tracking,
-    watchlistMatchCount: view.watchlistMatches.length,
     ...(includePortfolio ? {
+      watchlistMatchCount: view.watchlistMatches.length,
       watchlistMatches: view.watchlistMatches.map(m => ({
         id: m.id,
         assetKey: m.assetKey,
@@ -551,13 +581,14 @@ export function readTokenFundingArbBackfillView(view: BackfillDetails): unknown 
 }
 
 function projectWatchedTokenSummary(token: WatchedTokenSummaryView): Record<string, unknown> {
-  // Drop user-entered `notes` and custom `chains[].blockscoutBaseUrl` (potential private endpoints).
+  // Drop user-entered `notes` and custom `chains[].blockscoutBaseUrl`; shorten public contract addresses so
+  // public polling never floods the shared `read-token.json` alias table (`MAX_ALIASES = 5000`).
   const { notes: _omitNotes, chains, ...rest } = token;
   return {
     ...rest,
     chains: chains.map(c => ({
       chainId: c.chainId,
-      tokenAddress: c.tokenAddress,
+      tokenShort: shortHex(c.tokenAddress),
       decimals: c.decimals,
     })),
   };
@@ -578,8 +609,14 @@ export function readTokenTokenRegimeStateView(view: TokenRegimeStateView): unkno
   };
 }
 
-/** Read-only projection for GET /api/token-regime/detail (public scope, 0 network calls). */
+/**
+ * Read-only projection for GET /api/token-regime/detail (public scope, 0 network calls).
+ * Public on-chain contract/holder/transfer/pool addresses & txHashes use `shortHex` under non-identifier keys
+ * so repeated public reads never pollute the shared `read-token.json` alias table (`MAX_ALIASES = 5000`).
+ * User-entered `valuation.unlocks[].recipientAddress` remains redacted via `createRedactor`.
+ */
 export function readTokenTokenRegimeDetailView(view: TokenRegimeDetailView): unknown {
+  const latestVal = view.valuation.latest;
   return {
     generatedAt: view.generatedAt,
     token: projectWatchedTokenSummary(view.token),
@@ -600,20 +637,21 @@ export function readTokenTokenRegimeDetailView(view: TokenRegimeDetailView): unk
         top20Pct: h.top20Pct,
         totalSupply: h.totalSupply,
         holders: h.holders.slice(0, 20).map(e => ({
-          address: e.address,
+          holderShort: shortHex(e.address),
           balanceTokens: e.balanceTokens,
           sharePct: e.sharePct,
           tagType: e.tagType,
           exchangeName: e.exchangeName,
         })),
       })),
-      transfers: view.onchain.transfers.map(t => ({
+      transfersTotal: view.onchain.transfers.length,
+      transfers: view.onchain.transfers.slice(0, 60).map(t => ({
         chainId: t.chainId,
-        txHash: t.txHash,
+        txShort: shortHex(t.txHash),
         blockNumber: t.blockNumber,
         timestamp: t.timestamp,
-        fromAddress: t.fromAddress,
-        toAddress: t.toAddress,
+        fromShort: shortHex(t.fromAddress),
+        toShort: shortHex(t.toAddress),
         amountTokens: t.amountTokens,
         usdValue: t.usdValue,
         flowType: t.flowType,
@@ -628,7 +666,7 @@ export function readTokenTokenRegimeDetailView(view: TokenRegimeDetailView): unk
       tagCount: view.onchain.tags.length,
       cursors: view.onchain.cursors.map(c => ({
         chainId: c.chainId,
-        tokenAddress: c.tokenAddress,
+        tokenShort: shortHex(c.tokenAddress),
         lastBlock: c.lastBlock,
         coveredFrom: c.coveredFrom,
         coveredTo: c.coveredTo,
@@ -637,9 +675,54 @@ export function readTokenTokenRegimeDetailView(view: TokenRegimeDetailView): unk
         lastError: c.lastError,
       })),
     },
-    dex: view.dex,
+    dex: view.dex === null ? null : {
+      bucketAt: view.dex.bucketAt,
+      sampledAt: view.dex.sampledAt,
+      liquidityUsd: view.dex.liquidityUsd,
+      volumeM5: view.dex.volumeM5,
+      volumeH1: view.dex.volumeH1,
+      volumeH6: view.dex.volumeH6,
+      volumeH24: view.dex.volumeH24,
+      buysM5: view.dex.buysM5,
+      sellsM5: view.dex.sellsM5,
+      buysH1: view.dex.buysH1,
+      sellsH1: view.dex.sellsH1,
+      buysH24: view.dex.buysH24,
+      sellsH24: view.dex.sellsH24,
+      sellShareH1: view.dex.sellShareH1,
+      buySellRatioH1: view.dex.buySellRatioH1,
+      turnoverToLiqH1: view.dex.turnoverToLiqH1,
+      pools: view.dex.pools.slice(0, 12).map(p => ({
+        dexId: p.dexId,
+        chainId: p.chainId,
+        pairShort: shortHex(p.pairAddress),
+        tokenShort: shortHex(p.tokenAddress),
+        quoteSymbol: p.quoteSymbol,
+        priceUsd: p.priceUsd,
+        liquidityUsd: p.liquidityUsd,
+        volumeH1: p.volumeH1,
+        volumeH24: p.volumeH24,
+        fdvUsd: p.fdvUsd,
+      })),
+    },
     valuation: {
-      latest: view.valuation.latest,
+      latest: latestVal === null ? null : {
+        bucketAt: latestVal.bucketAt,
+        sampledAt: latestVal.sampledAt,
+        tvlUsd: latestVal.tvlUsd,
+        fdvUsd: latestVal.fdvUsd,
+        mcapUsd: latestVal.mcapUsd,
+        tvlFdvRatio: latestVal.tvlFdvRatio,
+        source: latestVal.source,
+        ...(latestVal.fdvPool ? {
+          fdvPool: {
+            chainId: latestVal.fdvPool.chainId,
+            tokenShort: shortHex(latestVal.fdvPool.tokenAddress),
+            pairShort: shortHex(latestVal.fdvPool.pairAddress),
+            sampledAt: latestVal.fdvPool.sampledAt,
+          },
+        } : {}),
+      },
       unlocks: view.valuation.unlocks.map(u => ({
         id: u.id,
         tokenId: u.tokenId,
@@ -859,7 +942,52 @@ export function readTokenApyxFlashLoopView(view: FlashLoopStateView): unknown {
       rpcHost: view.wallet.rpcHost,
       wsRpcHost: view.wallet.wsRpcHost,
       flashbotsIdentityAddress: view.wallet.flashbotsIdentityAddress,
-      onchain: view.wallet.onchain,
+      onchain: view.wallet.onchain ? {
+        chainId: view.wallet.onchain.chainId,
+        blockNumber: view.wallet.onchain.blockNumber,
+        blockTimestamp: view.wallet.onchain.blockTimestamp,
+        baseFeePerGasWei: view.wallet.onchain.baseFeePerGasWei,
+        operatorNonce: view.wallet.onchain.operatorNonce,
+        operatorEthWei: view.wallet.onchain.operatorEthWei,
+        codeVerified: view.wallet.onchain.codeVerified,
+        codeHashMismatch: view.wallet.onchain.codeHashMismatch,
+        codeMissing: view.wallet.onchain.codeMissing,
+        stateReadUnauthorized: view.wallet.onchain.stateReadUnauthorized,
+        marketMatches: view.wallet.onchain.marketMatches,
+        ...(view.wallet.onchain.marketKey !== undefined ? { marketKey: view.wallet.onchain.marketKey } : {}),
+        operatorMatches: view.wallet.onchain.operatorMatches,
+        ownerSeparationOk: view.wallet.onchain.ownerSeparationOk,
+        paraswapAllowed: view.wallet.onchain.paraswapAllowed,
+        pendleAllowed: view.wallet.onchain.pendleAllowed,
+        ...(view.wallet.onchain.curveNgAllowed !== undefined ? { curveNgAllowed: view.wallet.onchain.curveNgAllowed } : {}),
+        ...(view.wallet.onchain.adapterAllowed !== undefined ? { adapterAllowed: view.wallet.onchain.adapterAllowed } : {}),
+        vaultEthWei: view.wallet.onchain.vaultEthWei,
+        apxBalance: view.wallet.onchain.apxBalance,
+        vaultRate18: view.wallet.onchain.vaultRate18,
+        cappedCr1e8: view.wallet.onchain.cappedCr1e8,
+        cappedCrUpdatedAtMs: view.wallet.onchain.cappedCrUpdatedAtMs,
+        ...(view.wallet.onchain.inlineBorrowApyPct !== undefined ? { inlineBorrowApyPct: view.wallet.onchain.inlineBorrowApyPct } : {}),
+        vaultState: view.wallet.onchain.vaultState ? {
+          paused: view.wallet.onchain.vaultState.paused,
+          loanDecimals: view.wallet.onchain.vaultState.loanDecimals,
+          collateralDecimals: view.wallet.onchain.vaultState.collateralDecimals,
+          lltv: view.wallet.onchain.vaultState.lltv,
+          remainingEquityBudget: view.wallet.onchain.vaultState.remainingEquityBudget,
+        } : null,
+        positionState: view.wallet.onchain.positionState ? {
+          collateral: view.wallet.onchain.positionState.collateral,
+          borrowShares: view.wallet.onchain.positionState.borrowShares,
+          debt: view.wallet.onchain.positionState.debt,
+          oraclePrice: view.wallet.onchain.positionState.oraclePrice,
+          ltvBps: view.wallet.onchain.positionState.ltvBps,
+          healthFactor1e4: view.wallet.onchain.positionState.healthFactor1e4,
+          loanBalance: view.wallet.onchain.positionState.loanBalance,
+          collateralBalance: view.wallet.onchain.positionState.collateralBalance,
+          morphoAvailableLoan: view.wallet.onchain.positionState.morphoAvailableLoan,
+        } : null,
+        checkedAt: view.wallet.onchain.checkedAt,
+        error: view.wallet.onchain.error,
+      } : null,
       pendingFinalityTxCount: view.wallet.pendingFinalityTxCount ?? 0,
       lastError: view.wallet.lastError,
     },

@@ -9,7 +9,7 @@ import { closeServer, listenServer, loginCookie } from './helpers/http-server.ts
 import { makeTempDir, removeTempDir, withTempDir } from './helpers/temp-dir.ts';
 import { CONTROL_HEADER, EXECUTION_HEADER, LEGACY_UPDATE_HEADER } from '../src/http-public.ts';
 import { LoginThrottle } from '../src/login-password.ts';
-import { READ_SCOPES, READ_TOKEN_BULK_PER_MINUTE, READ_TOKEN_BULK_ROUTES, READ_TOKEN_CONCURRENT, READ_TOKEN_FILE, READ_TOKEN_MAX, READ_TOKEN_PER_MINUTE, READ_TOKEN_ROUTES, READ_TOKEN_TOTAL_CONCURRENT, READ_TOKEN_TTL_MS, createReadTokens, readTokenAllows, readTokenApyxExecView, readTokenApyxFlashLoopView, readTokenAssetPositionsView, readTokenCapYtView, readTokenCexWickStateView, readTokenCrossExStateView, readTokenCrowdSecView, readTokenExDivStateView, readTokenFundingArbBackfillView, readTokenHostView, readTokenScope, readTokenSystemStatus, readTokenTokenRegimeDetailView, type ReadScope } from '../src/read-token.ts';
+import { READ_SCOPES, READ_TOKEN_BULK_PER_MINUTE, READ_TOKEN_BULK_ROUTES, READ_TOKEN_CONCURRENT, READ_TOKEN_FILE, READ_TOKEN_MAX, READ_TOKEN_PER_MINUTE, READ_TOKEN_ROUTES, READ_TOKEN_TOTAL_CONCURRENT, READ_TOKEN_TTL_MS, createReadTokens, readTokenAllows, readTokenApyxExecView, readTokenApyxFlashLoopView, readTokenAssetPositionsView, readTokenCapYtView, readTokenCexWickStateView, readTokenCrossExStateView, readTokenCrowdSecView, readTokenExDivStateView, readTokenFundingArbBackfillView, readTokenFundingArbDetailView, readTokenFundingArbStateView, readTokenHostView, readTokenScope, readTokenSystemStatus, readTokenTokenRegimeDetailView, type ReadScope } from '../src/read-token.ts';
 import { ASSET_DB_FILE, openAssetDb } from '../src/asset/db.ts';
 import { CREDENTIAL_KEY_FILE } from '../src/asset/credentials.ts';
 import { createAssetStore } from '../src/asset/store.ts';
@@ -1841,8 +1841,48 @@ test('只读令牌：全模块新增白名单投影（CrowdSec/CrossEx/ExDiv/Cap
     extra: PRIVATE_SECRET,
   } as never), ['RETRY-MUTATION-TOKEN-999']);
 
-  // 6) Token-regime detail: custom endpointLabel & holder labels/addresses redacted
-  CHECK('token-regime-detail', readTokenTokenRegimeDetailView({
+  // 5b) Funding-arb state & detail: public-only omits all watchlist presence/counts/IDs & watch-group tracking
+  const publicFundingState = readTokenFundingArbStateView({
+    generatedAt: 1, capturedAt: 1, monitorSource: 'live', varSource: 'live',
+    venues: [], historyMeta: null,
+    kpi: { activePairs: 1, highStabilityPairs: 1, watchlistCount: 3, watchlistAlertCount: 2 },
+    query: {}, totalFiltered: 1, totalPages: 1,
+    rows: [{ assetKey: 'BTC', symbol: 'BTCUSDT', watchedId: 'w-secret-1' }],
+    backfill: null,
+    tracking: { stats: [{ group: 'top10', count: 5 }, { group: 'watch', count: 3 }] },
+    watchlist: [{ record: { id: 'w-secret-1', assetKey: 'BTC', longVenue: 'binance', shortVenue: 'bybit', alertEnabled: true, minGapAnnPct: 10, openSpreadTargetBps: null, closeSpreadTargetBps: null, note: 'SECRET-FA-NOTE', createdAt: 1, updatedAt: 1 }, status: 'ok', statusNote: null, opportunity: null, betterLeg: null }],
+    storageAvailable: true, storageError: null,
+    extra: PRIVATE_SECRET,
+  } as never, false);
+  CHECK('funding-arb-state-public', publicFundingState, ['w-secret-1', 'SECRET-FA-NOTE', 'watchlistCount', 'watchlistAlertCount', 'watchedId', '"group":"watch"']);
+
+  const portfolioFundingState = readTokenFundingArbStateView({
+    generatedAt: 1, capturedAt: 1, monitorSource: 'live', varSource: 'live',
+    venues: [], historyMeta: null,
+    kpi: { activePairs: 1, highStabilityPairs: 1, watchlistCount: 1, watchlistAlertCount: 1 },
+    query: {}, totalFiltered: 1, totalPages: 1,
+    rows: [{ assetKey: 'BTC', symbol: 'BTCUSDT', watchedId: 'w-1' }],
+    backfill: null,
+    tracking: { stats: [{ group: 'watch', count: 1 }] },
+    watchlist: [{ record: { id: 'w-1', assetKey: 'BTC', longVenue: 'binance', shortVenue: 'bybit', alertEnabled: true, minGapAnnPct: 10, openSpreadTargetBps: null, closeSpreadTargetBps: null, note: 'SECRET-FA-NOTE', createdAt: 1, updatedAt: 1 }, status: 'ok', statusNote: null, opportunity: null, betterLeg: null }],
+    storageAvailable: true, storageError: null,
+    extra: PRIVATE_SECRET,
+  } as never, true);
+  CHECK('funding-arb-state-portfolio', portfolioFundingState, ['SECRET-FA-NOTE']);
+  assert.equal((portfolioFundingState as { watchlistCount?: number }).watchlistCount, 1);
+
+  const publicFundingDetail = readTokenFundingArbDetailView({
+    generatedAt: 1, capturedAt: 1, assetKey: 'BTC', symbol: 'BTCUSDT', category: 'major',
+    hours: 24, window: '24h', execMode: 'taker', varTier: 'default', paybackBasis: 'open',
+    legs: [], selectedPair: { assetKey: 'BTC', watchedId: 'w-secret-2' }, betterLeg: null,
+    history: null, settled: null, depth: null, tracking: null,
+    watchlistMatches: [{ id: 'w-secret-2', assetKey: 'BTC', longVenue: 'binance', shortVenue: 'bybit', alertEnabled: true, minGapAnnPct: 10, note: 'SECRET-DETAIL-NOTE' }],
+    extra: PRIVATE_SECRET,
+  } as never, false);
+  CHECK('funding-arb-detail-public', publicFundingDetail, ['w-secret-2', 'SECRET-DETAIL-NOTE', 'watchedId', 'watchlistMatchCount', 'watchlistMatches']);
+
+  // 6) Token-regime detail: custom endpointLabel & holder labels/addresses redacted; dex/valuation whitelisted; 0 public alias pollution
+  const tokenRegimeDetailInput = {
     generatedAt: 1,
     token: { tokenId: 't1', symbol: 'TOK', name: 'Tok', enabled: true, chains: [{ chainId: 'eth', tokenAddress: ADDRESS, decimals: 18, source: 'manual' }], regime: 'neutral', candidateRegime: 'neutral', pendingCount: 0, regimeSince: null, primaryEvidence: '', evidences: [], price: 1, change24hPct: 0, fundingRate8h: 0, fundingAnnualizedPct: 0, oiCoinTotal: 0, oiSharedVenues: [], oiChange24hPct: 0, flowCoverage: 'none', cexNetInflow1hUsd: 0, cexInflow1hUsd: 0, cexOutflow1hUsd: 0, internalRebalanceCount24h: 0, cexNetInflow24hUsd: 0, cexInflow24hUsd: 0, cexOutflow24hUsd: 0, dexSellShareH1: null, dexBuySellRatioH1: null, tvlUsd: null, fdvUsd: null, tvlFdvRatio: null, upcomingRealUnlock7dTokens: 0, upcomingRealUnlock7dPct: null, updatedAt: 1 },
     range: '7d', interval: '1h', series: [], oiVenues: [], regimeHistory: [], perpQuotes: [], perpVenueCoverage: [],
@@ -1853,10 +1893,36 @@ test('只读令牌：全模块新增白名单投影（CrowdSec/CrossEx/ExDiv/Cap
       tags: [{ chainId: 'eth', address: ADDRESS, tokenId: 't1', tagType: 'whale', label: 'PRIVATE-MANUAL-TAG', exchangeName: null, source: 'manual', updatedAt: 1 }],
       cursors: [{ chainId: 'eth', tokenAddress: ADDRESS, lastBlock: 10, coveredFrom: 1, coveredTo: 10, truncated: false, endpointLabel: 'https://private-rpc.local/secret-key', lastScanAt: 1, lastError: null }],
     },
-    dex: null,
-    valuation: { latest: null, unlocks: [{ id: 'u1', tokenId: 't1', unlockAt: 2, amountTokens: 10, pctCirculating: 1, category: 'team', pressureClass: 'real', recipientAddress: ADDRESS, note: 'PRIVATE-UNLOCK-NOTE', updatedAt: 1 }], realUnlock7dTokens: 0, realUnlock30dTokens: 0, realUnlock7dPct: null, realUnlock30dPct: null, nominalUnlock7dTokens: 0, nominalUnlock30dTokens: 0 },
+    dex: {
+      bucketAt: 1, sampledAt: 1, liquidityUsd: 100000, volumeM5: 100, volumeH1: 500, volumeH6: 1000, volumeH24: 5000,
+      buysM5: 1, sellsM5: 1, buysH1: 5, sellsH1: 4, buysH24: 50, sellsH24: 40,
+      sellShareH1: 0.44, buySellRatioH1: 1.25, turnoverToLiqH1: 0.005,
+      pools: [{ dexId: 'uniswap', chainId: 'eth', pairAddress: ADDRESS, tokenAddress: ADDRESS_UPPER, quoteSymbol: 'USDC', priceUsd: 1, liquidityUsd: 100000, volumeH1: 500, volumeH24: 5000, fdvUsd: 1000000, extra: PRIVATE_SECRET }],
+      extra: PRIVATE_SECRET,
+    },
+    valuation: {
+      latest: {
+        bucketAt: 1, sampledAt: 1, tvlUsd: 200000, fdvUsd: 1000000, mcapUsd: 500000, tvlFdvRatio: 0.2, source: 'defillama',
+        fdvPool: { chainId: 'eth', tokenAddress: ADDRESS, pairAddress: ADDRESS_UPPER, sampledAt: 1, extra: PRIVATE_SECRET },
+        extra: PRIVATE_SECRET,
+      },
+      unlocks: [{ id: 'u1', tokenId: 't1', unlockAt: 2, amountTokens: 10, pctCirculating: 1, category: 'team', pressureClass: 'real', recipientAddress: ADDRESS, note: 'PRIVATE-UNLOCK-NOTE', updatedAt: 1 }],
+      realUnlock7dTokens: 0, realUnlock30dTokens: 0, realUnlock7dPct: null, realUnlock30dPct: null, nominalUnlock7dTokens: 0, nominalUnlock30dTokens: 0,
+    },
     extra: PRIVATE_SECRET,
-  } as never), ['PRIVATE-WHALE-TAG', 'PRIVATE-FROM', 'PRIVATE-TO', 'PRIVATE-MANUAL-TAG', 'https://private-rpc.local/secret-key', 'PRIVATE-UNLOCK-NOTE']);
+  };
+  CHECK('token-regime-detail', readTokenTokenRegimeDetailView(tokenRegimeDetailInput as never), ['PRIVATE-WHALE-TAG', 'PRIVATE-FROM', 'PRIVATE-TO', 'PRIVATE-MANUAL-TAG', 'https://private-rpc.local/secret-key', 'PRIVATE-UNLOCK-NOTE']);
+  // Verify public on-chain entities (holders/transfers/chains/cursors/dex pools/fdvPool) record 0 aliases in read-token.json
+  const publicAliases: Array<[string, string]> = [];
+  const publicAliasRedactor = createRedactor(Buffer.alloc(32, 0x5a), (alias, orig) => { publicAliases.push([alias, orig]); });
+  const publicProjectedDetail = readTokenTokenRegimeDetailView({
+    ...tokenRegimeDetailInput,
+    valuation: { ...tokenRegimeDetailInput.valuation, unlocks: [] },
+  } as never);
+  const publicMaskedDetail = JSON.stringify(publicAliasRedactor(publicProjectedDetail));
+  assert.doesNotMatch(publicMaskedDetail, HEX_RUN, 'token-regime-detail 公开链上实体不得残留完整 40+ hex');
+  assert.equal(publicAliases.length, 0, `token-regime-detail 公开链上实体不得写入全局别名表，实际写入: ${JSON.stringify(publicAliases)}`);
+  assert.equal(publicMaskedDetail.includes('0xab12…ab12'), true, '应保留可读短哈希/短地址');
 
   // 7) Apyx exec & flash-loop: custom rpcUrls/builderEndpoints stripped, addresses/orderUid/txHash/rpcHost masked
   CHECK('apyx-exec', readTokenApyxExecView({
@@ -1878,13 +1944,27 @@ test('只读令牌：全模块新增白名单投影（CrowdSec/CrossEx/ExDiv/Cap
     status: 'running', mode: 'live', revision: 1, haltReason: null, lastError: null, lastBlockNumber: 100, lastTickAt: 1, updatedAt: 1,
     config: { enabled: true, marketKey: 'apyusd-usdc', minDiscountPct: 2, maxDiscountPct: 20, targetExitCrRatioPct: 98, equityPerTradeUsdc: 500, maxTotalDebtUsdc: 5000, targetSafeLtvPct: 70, offHoursMaxSafeLtvPct: 60, emergencyDeLoopLtvPct: 80, submitMode: 'bundle', enableBinanceHedge: true, hedgeRatio: 0.8, mevShareEnabled: false, rpcUrls: ['https://secret-eth-rpc.internal/v2/mykey'], builderEndpoints: ['https://secret-builder.internal/relay'] },
     watcher: { state: 'ws_connected', wsConfigured: true, wsConnected: true, fallbackPolling: false, lastBlockNumber: 100, lastBlockAt: 1, lastSource: 'ws', reconnectAttempts: 0, lastError: null },
-    wallet: { configured: true, vaultAddress: ADDRESS, operatorAddress: ADDRESS_UPPER, expectedOwner: ADDRESS, marketId: HASH, rpcHost: 'eth-private.rpc.internal', wsRpcHost: 'ws-private.rpc.internal', flashbotsIdentityAddress: ADDRESS, onchain: null, pendingFinalityTxCount: 0, lastError: null },
+    wallet: {
+      configured: true, vaultAddress: ADDRESS, operatorAddress: ADDRESS_UPPER, expectedOwner: ADDRESS, marketId: HASH,
+      rpcHost: 'eth-private.rpc.internal', wsRpcHost: 'ws-private.rpc.internal', flashbotsIdentityAddress: ADDRESS,
+      onchain: {
+        chainId: 1, blockNumber: 100, blockTimestamp: 1, baseFeePerGasWei: '1000', operatorAddress: ADDRESS_UPPER, operatorNonce: 5, operatorEthWei: '100',
+        vaultAddress: ADDRESS, expectedCodeHash: HASH, codeHashActual: HASH, codeVerified: true, codeHashMismatch: false, codeMissing: false,
+        stateReadUnauthorized: false, marketMatches: true, marketKey: 'apyusd-usdc', operatorMatches: true, ownerSeparationOk: true,
+        paraswapAllowed: true, pendleAllowed: true, curveNgAllowed: true, adapterAllowed: true, adapterAddress: ADDRESS,
+        vaultEthWei: '0', apxBalance: '0', vaultRate18: '1000000000000000000', cappedCr1e8: '100000000', cappedCrUpdatedAtMs: 1, inlineBorrowApyPct: 5,
+        vaultState: { owner: ADDRESS, pendingOwner: ADDRESS_UPPER, operator: ADDRESS_UPPER, morpho: ADDRESS, marketId: HASH, loanToken: ADDRESS, collateralToken: ADDRESS, paused: false, loanDecimals: 6, collateralDecimals: 18, lltv: '860000000000000000', remainingEquityBudget: '1000', extra: PRIVATE_SECRET },
+        positionState: { collateral: '100', borrowShares: '50', debt: '50', oraclePrice: '1', ltvBps: 5000, healthFactor1e4: 17200, loanBalance: '0', collateralBalance: '0', morphoAvailableLoan: '1000', extra: PRIVATE_SECRET },
+        checkedAt: 1, error: null, extra: PRIVATE_SECRET,
+      },
+      pendingFinalityTxCount: 0, lastError: null,
+    },
     binance: { configured: true, account: 'bn-fl-888', symbol: 'STRCUSDT', externalConflict: null },
     morpho: null, anchor: null, stats: {}, blockers: [], activePositions: [],
     recentTxs: [{ txHash: HASH, kind: 'open', status: 'confirmed', blockNumber: 100, error: null, createdAt: 1, updatedAt: 1 }],
     unlocks: [],
     extra: PRIVATE_SECRET,
-  } as never), ['secret-eth-rpc.internal', 'secret-builder.internal', 'eth-private.rpc.internal', 'ws-private.rpc.internal', 'bn-fl-888']);
+  } as never), ['secret-eth-rpc.internal', 'secret-builder.internal', 'eth-private.rpc.internal', 'ws-private.rpc.internal', 'bn-fl-888', 'expectedCodeHash', 'codeHashActual', 'adapterAddress', 'pendingOwner']);
 
   // 8) CexWick state: confirmToken & raw venue accountName/accountId masked/stripped
   CHECK('cex-wick-state', readTokenCexWickStateView({

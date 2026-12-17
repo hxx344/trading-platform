@@ -1095,6 +1095,34 @@ test('持续写故障后以原号核对，查无不当零，后续查单不得�
   assert.equal(job.status, 'running');
   assert.equal(job.legs[0].status, 'submitted');
   assert.equal(h.placed.length, 1);
+
+  // 只读令牌访问 GET /api/exdiv-arb/state 时：即使存在 interrupted 未决任务，也不触发 recoverInFlight 写库且 0 外网请求
+  h.store.upsertJobLeg = original.upsertJobLeg;
+  h.store.upsertPosition = original.upsertPosition;
+  let roDbWrites = 0;
+  const origUpsertJob = h.store.upsertJob.bind(h.store);
+  const origUpsertPos = h.store.upsertPosition.bind(h.store);
+  h.store.upsertJob = j => { roDbWrites += 1; origUpsertJob(j); };
+  h.store.upsertPosition = p => { roDbWrites += 1; origUpsertPos(p); };
+  const placedBeforeRo = h.placed.length;
+  const http = exdivArbHttp(h.engine);
+  const stateRoute = http.routes.find(r => r.path === '/api/exdiv-arb/state')!;
+  const roReply = await stateRoute.handle({
+    access: 'read-token',
+    url: new URL('http://127.0.0.1/api/exdiv-arb/state'),
+    method: 'GET',
+    params: [],
+    signal,
+    readJson: async () => ({}),
+    guardReply: () => {},
+  });
+  assert.ok('status' in roReply && roReply.status === 200);
+  assert.equal(roDbWrites, 0, '只读令牌访问 /api/exdiv-arb/state 须跳过 recoverInFlight（0 库写入）');
+  assert.equal(h.placed.length, placedBeforeRo, '只读令牌访问不得触发外部交易请求');
+  assert.equal(h.store.getJob(job.id)?.status, 'running', '只读访问不得改写库中未决任务状态');
+  h.store.upsertJob = origUpsertJob;
+  h.store.upsertPosition = origUpsertPos;
+
   h.restart();
   const posId = h.store.getJob(job.id)!.positionId!;
   const queries: string[] = [];

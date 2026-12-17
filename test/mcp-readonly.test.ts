@@ -645,7 +645,7 @@ function snapshotPlatform(clock: { now: number }) {
         generatedAt: clock.now, stale: false, staleAfterMs: 90_000,
         protocol: { cappedCr: 1.0, estimatedLiveCr: 0.992 },
         ratios: { apxToCr: 0.988, apxToCrDiscountPct: -1.2, apyToOfficialNavDiscountPct: -0.8 },
-        strc: { priceUsd: 95.5 },
+        strc: { markPrice: 95.5 },
       };
     }
     throw new Error(`unexpected ${path}`);
@@ -688,6 +688,7 @@ test('MCP snapshot：每行带单位、取值时间、是否过期与状态，�
   assert.equal(rowOf(snap, 'funding_arb', 'best.net_ann')?.value, 0.65);
   assert.equal(rowOf(snap, 'token_regime', 'watchlist.high_risk_or_squeeze')?.value, 2);
   assert.equal(rowOf(snap, 'apyx', 'cr.capped')?.value, 1);
+  assert.equal(rowOf(snap, 'apyx', 'strc.price')?.value, 95.5);
   // compact=true 省略 label 与默认字段（同组 asOf / stale:false / status:ok），体积缩减逾 50%
   const compactText = (await call(p.get, 'snapshot', { compact: true }, async () => ['public', 'system'])).result!.content[0]!.text;
   const compactSnap = JSON.parse(compactText) as Snapshot;
@@ -2100,9 +2101,11 @@ test('MCP module_state 全模块补齐：CrossEx/ExDiv/CapYT/FundingArb/TokenReg
     [{ module: 'exdiv_arb' }, '/api/exdiv-arb/state'],
     [{ module: 'cap_yt', view: 'state' }, '/api/cap-yt'],
     [{ module: 'cap_yt', view: 'history', range: '30d' }, '/api/cap-yt/history?range=30d'],
-    [{ module: 'funding_arb', view: 'state', limit: 30 }, '/api/funding-arb/state?pageSize=30'],
+    [{ module: 'funding_arb', view: 'state', limit: 30, sort: 'netDesc' }, '/api/funding-arb/state?sort=netDesc&pageSize=30'],
+    [{ module: 'funding_arb', view: 'state', limit: 25, sort: 'openSpreadDesc' }, '/api/funding-arb/state?sort=openSpreadDesc&pageSize=25'],
     [{ module: 'funding_arb', view: 'detail', id: 'crypto:BTC', longVenue: 'binance', shortVenue: 'bybit' }, '/api/funding-arb/detail?assetKey=crypto%3ABTC&longVenue=binance&shortVenue=bybit'],
     [{ module: 'funding_arb', view: 'backfill' }, '/api/funding-arb/backfill?filter=failed'],
+    [{ module: 'funding_arb', view: 'backfill', filter: 'gaps', venue: 'binance', symbol: 'CAPUSDT', gapPage: 2 }, '/api/funding-arb/backfill?filter=gaps&venue=binance&symbol=CAPUSDT&gapPage=2&page=1'],
     [{ module: 'token_regime', view: 'state' }, '/api/token-regime/state'],
     [{ module: 'token_regime', view: 'detail', id: 'tok_btc', range: '7d', interval: '1h' }, '/api/token-regime/detail?id=tok_btc&range=7d&interval=1h'],
     [{ module: 'crowdsec' }, '/api/crowdsec'],
@@ -2121,5 +2124,22 @@ test('MCP module_state 全模块补齐：CrossEx/ExDiv/CapYT/FundingArb/TokenReg
     assert.ok(Buffer.byteLength(text, 'utf8') <= 92 * 1024, `${JSON.stringify(args)} 超过 92 KiB：${Buffer.byteLength(text, 'utf8')}`);
     assert.equal(text.includes('…[已截断'), false, `${JSON.stringify(args)} 应由结构裁剪控制体积，不触发硬截断`);
     assert.ok(seen.includes(expectedPath), `期望请求 ${expectedPath}，实际：${seen.join(', ')}`);
+  }
+
+  // funding_arb sort 全 6 个驼峰枚举放行、非法值拒绝；backfill 单合约缺口组合参数对齐后端 parseBackfillQuery 契约
+  for (const sort of ['netDesc', 'gapDesc', 'histGapDesc', 'paybackAsc', 'stabilityDesc', 'openSpreadDesc'] as const) {
+    const okSort = await call(fakeGet, 'module_state', { module: 'funding_arb', view: 'state', sort }, async () => ['public']);
+    assert.equal(okSort.result?.isError, undefined, `合法 sort=${sort} 应放行`);
+  }
+  assert.equal((await call(fakeGet, 'module_state', { module: 'funding_arb', view: 'state', sort: 'badSort' }, async () => ['public'])).result?.isError, true);
+  for (const badBackfill of [
+    { module: 'funding_arb', view: 'backfill', symbol: 'CAPUSDT' },
+    { module: 'funding_arb', view: 'backfill', filter: 'failed', venue: 'binance', symbol: 'CAPUSDT' },
+    { module: 'funding_arb', view: 'backfill', filter: 'gaps', venue: 'all', symbol: 'CAPUSDT', gapPage: 1 },
+    { module: 'funding_arb', view: 'backfill', filter: 'gaps', venue: 'binance', symbol: 'CAPUSDT', gapPage: 1, page: 2 },
+    { module: 'funding_arb', view: 'backfill', filter: 'gaps', venue: 'binance', gapPage: 2 },
+  ]) {
+    const rej = await call(fakeGet, 'module_state', badBackfill, async () => ['public']);
+    assert.equal(rej.result?.isError, true, `非法 backfill 组合应拒绝：${JSON.stringify(badBackfill)}`);
   }
 });

@@ -1,5 +1,6 @@
-// 除息套利 HTTP 路由与编号交易回执读取器（/api/exdiv-arb/*；docs/exdiv-arb.md）。
-// 仅对网页会话开放（只读令牌返回 403，覆盖全部读写及凭据路由，与 aster-wick 保持一致的 R3 安全边界）。
+// 除息套利 HTTP 路由与编号交易回执读取器（/api/exdiv-arb/*；docs/exdiv-arb.md、docs/mcp.md）。
+// - GET /api/exdiv-arb/state 允许 portfolio 只读令牌访问（stateView({ readonly: true }) 跳过写恢复，0 外网请求、0 库写入，经白名单投影脱敏）；
+// - 其余读路由与全部写/凭据路由仅限已登录网页会话（只读令牌返回 403）。
 import { ContractError, exactKeys } from '../contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest, ModuleRoute } from '../module-routes.ts';
 import { readTokenExDivStateView } from '../read-token.ts';

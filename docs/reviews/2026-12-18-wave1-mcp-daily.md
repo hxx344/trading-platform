@@ -1,6 +1,6 @@
 # Wave 1：只读 MCP 与 AI 每日汇报全模块补齐（mcp-daily）
 
-2026-12-18，R3。真实回滚基线：`v0.307.1`（主工作树已对齐最新 `origin/main` `c0fd899f`；原研发分叉基线为 `v0.306.0` / `4541b008`）。本批 SQLite 零表结构变更（只读采集与记忆预算裁剪），v1/v2 日报存档完全向下兼容，回滚至 `v0.307.1` 无损。详见 [docs/mcp.md](../mcp.md) 与 [docs/daily-report.md](../daily-report.md)。
+2026-12-18，R3。最终发布回滚基线：`v0.308.0`（变基对齐最新 `origin/main` `bbd38340`；首次集成基线为 `v0.307.1` / `c0fd899f`，原研发分叉基线为 `v0.306.0` / `4541b008`）。本批 SQLite 零表结构变更（只读采集与记忆预算裁剪），v1/v2 日报存档完全向下兼容，回滚至 `v0.308.0` 无损。详见 [docs/mcp.md](../mcp.md) 与 [docs/daily-report.md](../daily-report.md)。
 
 ## 范围与方法
 

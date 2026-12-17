@@ -15,7 +15,6 @@ import { makeTempDir, removeTempDir } from './helpers/temp-dir.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 import { FREE_FAILURES, hashPassword, parsePasswordHash } from '../src/login-password.ts';
 import { createReadTokens, READ_SCOPES } from '../src/read-token.ts';
-import { registerModuleHttp } from '../src/module-routes.ts';
 import { createSecurityRuntime } from '../src/service/security-wiring.ts';
 import {
   buildOtpauthUri,
@@ -1086,26 +1085,15 @@ test('L205 配额写入口 POST /api/risk/l205/quotas 纳管高危二次校验�
     accessToken: ACCESS_TOKEN,
     password: PASSWORD_HASH,
     security: security.bridge,
-    moduleHttp: registerModuleHttp([{
-      key: 'l205-quotas-stub',
-      enabled: () => true,
-      routes: [
-        {
-          method: 'GET',
-          path: '/api/risk/l205/quotas',
-          handle: () => ({ status: 200, body: { quotas: [] } }),
+    views: {
+      l205: {
+        snapshot: () => ({ quotas: [] }),
+        updateQuota: payload => {
+          quotaWrites += 1;
+          return { ok: true, saved: payload };
         },
-        {
-          method: 'POST',
-          path: '/api/risk/l205/quotas',
-          handle: async req => {
-            const payload = await req.readJson();
-            quotaWrites += 1;
-            return { status: 200, body: { ok: true, saved: payload } };
-          },
-        },
-      ],
-    }]),
+      },
+    },
     log() {},
   });
   const { base } = await listenServer(server);
@@ -1123,8 +1111,8 @@ test('L205 配额写入口 POST /api/risk/l205/quotas 纳管高危二次校验�
     const { secretBase32 } = await setupRes.json() as { secretBase32: string };
     assert.equal((await postJson('/api/security/totp/confirm', { code: generateTotp(secretBase32, now) })).status, 200);
 
-    // GET /api/risk/l205/quotas remains unblocked.
-    assert.equal((await fetch(`${base}/api/risk/l205/quotas`, { headers: { cookie } })).status, 200);
+    // GET /api/risk/l205 remains unblocked.
+    assert.equal((await fetch(`${base}/api/risk/l205`, { headers: { cookie } })).status, 200);
 
     // POST /api/risk/l205/quotas without x-pa-stepup-token MUST be blocked with 403 step_up_required (risk_quota).
     const blocked = await postJson('/api/risk/l205/quotas', { venue: 'binance', maxMarginPct: 60 });

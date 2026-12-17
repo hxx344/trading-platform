@@ -1,17 +1,10 @@
 /* 复制自 project-aggregation 工作台 modules/greeks/app/static/style.css（提交 2f0593d）：只保留期权页用到的规则，规则内容不改；
    每条选择器前加 .options-desk 限定范围，:root 与 body 的规则作用在 .options-desk 上（docs/frontend.md《期权页》）。 */
-.options-desk { color-scheme: dark; --bg: var(--surface-0); --surface: var(--surface-2); --surface-raised: var(--surface-3); --line: var(--surface-4); --line-soft: var(--surface-4); --text: var(--text-primary); --muted: var(--text-secondary); --quiet: var(--text-tertiary); --accent-hover: var(--accent-dim); --emerald-soft: rgba(45, 190, 135, .13); --emerald-border: rgba(45, 190, 135, .32); --error-soft: rgba(242, 98, 107, .13); --error-border: rgba(242, 98, 107, .35); --warning-soft: rgba(240, 176, 63, .13); --warning-border: rgba(240, 176, 63, .32); --radius: var(--radius-md); --font: var(--font-sans); --mono: var(--font-mono); font-family: var(--font); font-size: 13px; font-synthesis: none; color: var(--text); background: transparent; line-height: 1.5; -webkit-font-smoothing: antialiased; }
-.options-desk, .options-desk * { box-sizing: border-box; }
-.options-desk { margin: 0; background: var(--bg); }
-.options-desk button, .options-desk input, .options-desk select { font: inherit; }
-.options-desk button, .options-desk a, .options-desk input, .options-desk select { -webkit-tap-highlight-color: transparent; }
-.options-desk a { color: inherit; text-decoration: none; }
-.options-desk button { cursor: pointer; }
+.options-desk { color-scheme: dark; --bg: var(--surface-0); --surface: var(--surface-2); --surface-raised: var(--surface-3); --line: var(--surface-4); --line-soft: var(--surface-4); --text: var(--text-primary); --muted: var(--text-secondary); --quiet: var(--text-tertiary); --accent-hover: var(--accent-dim); --radius: var(--radius-md); --font: var(--font-sans); --mono: var(--font-mono); font-family: var(--font); font-size: 13px; font-synthesis: none; color: var(--text); background: var(--bg); margin: 0; line-height: 1.5; -webkit-font-smoothing: antialiased; }
 .options-desk svg { display: block; }
 .options-desk :focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
 .options-desk ::selection { color: var(--text); background: var(--accent-subtle); }
 .options-desk [hidden] { display: none !important; }
-.options-desk, .options-desk * { scrollbar-width: thin; scrollbar-color: var(--surface-6) transparent; }
 .options-desk .text-divider { color: var(--surface-6); margin: 0 10px; }
 .options-desk .status-chip { padding: 4px 10px; border: 1px solid var(--surface-5); background: var(--surface-raised); color: var(--accent); border-radius: 5px; font: 11px var(--mono); letter-spacing: .03em; white-space: nowrap; }
 .options-desk .status-chip[data-mode="live"] { color: var(--warning); border-color: var(--warning-border); background: var(--warning-soft); }
@@ -65,8 +58,7 @@
 .options-desk .order-phase[data-tone="error"] { color: var(--negative); }
 .options-desk .order-phase[data-tone="filled"] { color: var(--positive); }
 .options-desk .order-phase[data-tone="ended"] { color: var(--muted); }
-.options-desk .order-exchange-status { display: block; font-size: 9px; line-height: 1.8; margin-top: 5px; }
-.options-desk .order-exchange-status { color: var(--quiet); }
+.options-desk .order-exchange-status { display: block; font-size: 9px; line-height: 1.8; margin-top: 5px; color: var(--quiet); }
 .options-desk .orders-note { margin: 14px 0 0; color: var(--quiet); font-size: 10px; line-height: 1.8; }
 @media (max-width: 760px) {
   .options-desk .orders-panel { margin-top: 18px; }
@@ -346,7 +338,7 @@
 .options-desk #planNetLabel { display: block; font-size: 12px; margin-bottom: 8px; }
 .options-desk #planNetLimit { color: var(--text); background: var(--bg); border: 1px solid var(--surface-5); border-radius: 6px; min-height: 44px; width: 100%; padding: 8px 12px; font-variant-numeric: tabular-nums; }
 .options-desk .trade-dialog .confirm { min-height: 44px; }
-.options-desk button, .options-desk summary { touch-action: manipulation; }
+.options-desk summary { touch-action: manipulation; }
 @media(max-width: 760px) {
   .options-desk .shell { padding-top: 20px; }
   .options-desk .execution-card { padding: 14px; }
@@ -581,10 +573,8 @@
   .options-desk .rfq-panel { margin-top: 18px; }.options-desk .rfq-controls { flex-wrap: wrap; }.options-desk .rfq-controls p { width: 100%; margin-bottom: 10px; font-size: 11px; }.options-desk .rfq-controls .button { flex: 1; }.options-desk .rfq-meta { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }.options-desk .rfq-meta>span { min-width: 0; }.options-desk .rfq-meta b { display: block; margin: 4px 0 0; font-size: 9px; }.options-desk .rfq-quote { padding: 14px; }.options-desk .rfq-quote>div:first-child { flex-direction: column; gap: 6px; }.options-desk .rfq-quote-values { gap: 14px; font-size: 11px; }.options-desk .rfq-execute { width: 100%; }.options-desk .rfq-leg-row { grid-template-columns: 1fr 1fr; gap: 6px; font-size: 10px; }.options-desk .rfq-leg-row strong { grid-column: 1/-1; }
 }
 .options-desk #rfqConfirmSummary { font-size: 12px; line-height: 1.8; }
-.options-desk .rfq-panel { margin-top: 14px; }
-.options-desk .rfq-quote { border-radius: 6px; }
-.options-desk .rfq-quote { padding: 14px; }
 .options-desk .rfq-panel { margin-top: 0; }
+.options-desk .rfq-quote { border-radius: 6px; padding: 14px; }
 
 /* 从 styles.css 迁入的期权覆盖与自定义组合规则（置于末尾以维持权重，docs/frontend.md）。 */
 /* The options page (OptionsPage.tsx): what the copied workbench Greeks styles (options.css) leave to the page itself. The
@@ -611,7 +601,6 @@
 /* The workbench drops its legs table into the two-column .legs grid meant for the old leg cards, so the table squeezes
    into half a cell and runs under the payoff chart; here the table takes the whole column and scrolls when narrow. */
 .options-desk .strategy-body .legs{display:block;min-width:0;overflow-x:auto}
-.options-desk .muted{line-height:inherit}
 .options-desk .panel:not(.kpi-panel){overflow:visible}
 .options-desk .subnav .count{margin-left:0}
 .options-desk .button{line-height:inherit;white-space:normal}

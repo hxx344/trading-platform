@@ -185,8 +185,11 @@
 .oil-page .ns-order-text{white-space:pre-line;overflow-wrap:anywhere}
 .oil-page .ns-rule-body{display:grid;gap:6px;padding:0 14px 14px;font-size:13px;line-height:1.65;overflow-wrap:anywhere}
 .oil-page .ns-rule-body>.button{justify-self:start}
-.oil-page .ns-ladder-summary{color:var(--text-secondary);font-size:13px;line-height:1.8;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.oil-page .ns-ladder-summary{min-width:0;max-width:100%;color:var(--text-secondary);font-size:13px;line-height:1.8;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.oil-page .ns-ladder-summary .table-wrap{margin-top:6px;max-width:680px;min-width:0}
 .oil-page .ns-ladder-summary table{width:100%;max-width:680px;table-layout:fixed;border-collapse:collapse;font-size:12px;margin-top:6px}
+.oil-page .ns-ladder-summary .table-wrap>table{margin-top:0;min-width:420px}
 .oil-page .ns-ladder-summary :is(th,td){padding:5px 3px;text-align:right;border-bottom:1px solid var(--surface-4)}
+.oil-page .ns-ladder-summary .table-wrap>table :is(th,td){padding:5px 6px}
 .oil-page .ns-ladder-summary th{background:var(--surface-3);font-weight:500}
 .oil-page .ns-ladder-summary td{color:var(--text-primary)}

@@ -17,7 +17,7 @@
 .aster-desk .var-screener-seg button.active,.aster-desk .var-screener-presets button.active{background:var(--accent-subtle);border-color:var(--accent);color:var(--accent);font-weight:600}
 .aster-desk .var-screener-toggles{display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px}
 .aster-desk .var-screener-panel .var-screener-check{display:inline-flex;align-items:center;gap:6px;margin:0;font-size:.75rem;color:var(--text-secondary);cursor:pointer}
-.aster-desk .var-screener-panel .var-screener-check input{width:auto;height:auto !important;min-height:0;margin:0}
+.aster-desk .var-screener-panel .var-screener-check input{width:auto;height:auto;min-height:0;margin:0}
 .aster-desk .var-screener-reset{margin-left:auto}
 .aster-desk .var-screener-panel>.table-wrap{margin:0}
 .aster-desk .var-screener-table th button.var-screener-th-btn{border:0;background:none;padding:0;font:inherit;color:inherit;cursor:pointer;white-space:nowrap}

@@ -1,5 +1,5 @@
 /* 顶栏状态胶囊与紧凑刷新按钮。 */
-.app-shell > .workspace > .topbar > .topbar-right{display:flex;align-items:center;gap:8px;margin-left:auto;flex-shrink:0}
+.app-shell > .workspace > .topbar > .topbar-right{display:flex;align-items:center;gap:var(--space-sm);margin-left:auto;flex-shrink:0}
 .app-shell > .workspace > .topbar > .topbar-right .connection-status{position:relative;color:var(--text-secondary);font-size:.75rem;flex-shrink:0}
 .app-shell > .workspace > .topbar > .topbar-right .connection-status summary{display:flex;align-items:center;gap:6px;min-height:28px;padding:3px 10px;border:1px solid var(--surface-4);border-radius:var(--radius-pill);cursor:pointer;list-style:none;white-space:nowrap;background:var(--surface-1);transition:background-color .15s ease,border-color .15s ease}
 .app-shell > .workspace > .topbar > .topbar-right .connection-status summary::-webkit-details-marker{display:none}
@@ -9,18 +9,24 @@
 .app-shell > .workspace > .topbar > .topbar-right .connection-good{color:var(--emerald)}
 .app-shell > .workspace > .topbar > .topbar-right .connection-fair,.app-shell > .workspace > .topbar > .topbar-right .connection-slow{color:var(--warning)}
 .app-shell > .workspace > .topbar > .topbar-right .connection-unreachable,.app-shell > .workspace > .topbar > .topbar-right .connection-offline{color:var(--error)}
-.app-shell > .workspace > .topbar > .topbar-right .connection-details{position:absolute;right:0;top:calc(100% + 8px);width:min(320px,calc(100vw - 32px));padding:14px;background:var(--surface-2);border:1px solid var(--surface-5);border-radius:var(--radius-md);box-shadow:var(--shadow-lg),var(--panel-highlight);z-index:15;color:var(--text-secondary);white-space:normal;line-height:1.7}
+.app-shell > .workspace > .topbar > .topbar-right .connection-details{position:absolute;right:0;top:calc(100% + var(--space-sm));width:min(320px,calc(100vw - 32px));max-height:calc(100dvh - 80px);overflow:auto;overflow-wrap:anywhere;padding:14px;background:var(--surface-2);border:1px solid var(--surface-5);border-radius:var(--radius-md);box-shadow:var(--shadow-lg),var(--panel-highlight);z-index:15;color:var(--text-secondary);white-space:normal;line-height:1.7}
 .app-shell > .workspace > .topbar > .topbar-right .connection-details strong{color:var(--text-primary);font-size:.8125rem}
 .app-shell > .workspace > .topbar > .topbar-right .connection-details p{margin-top:6px}
-.app-shell > .workspace > .topbar > .topbar-right .connection-details small{display:block;margin-top:8px;color:var(--text-tertiary);font-size:.6875rem}
+.app-shell > .workspace > .topbar > .topbar-right .connection-details small{display:block;margin-top:var(--space-sm);color:var(--text-tertiary);font-size:.6875rem}
 .app-shell > .workspace > .topbar > .topbar-right .connection-details .connection-problem{color:var(--error)}
-.app-shell > .workspace > .topbar > .topbar-right .host-status summary{gap:8px}
-.app-shell > .workspace > .topbar > .topbar-right .host-metric{display:inline-flex;align-items:baseline;gap:4px;font-variant-numeric:tabular-nums;color:var(--text-primary)}
+.app-shell > .workspace > .topbar > .topbar-right .connection-details .connection-section{display:block;margin-top:10px}
+.app-shell > .workspace > .topbar > .topbar-right .connection-links-list{margin:var(--space-xs) 0 0;padding:0;list-style:none}
+.app-shell > .workspace > .topbar > .topbar-right .connection-links-list li{margin-top:var(--space-xs);overflow-wrap:anywhere}
+.app-shell > .workspace > .topbar > .topbar-right .connection-links{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;border-radius:var(--radius-pill);font-size:.6875rem;font-weight:700;color:var(--surface-0)}
+.app-shell > .workspace > .topbar > .topbar-right .connection-links.warn{background:var(--warning)}
+.app-shell > .workspace > .topbar > .topbar-right .connection-links.alert{background:var(--error)}
+.app-shell > .workspace > .topbar > .topbar-right .host-status summary{gap:var(--space-sm)}
+.app-shell > .workspace > .topbar > .topbar-right .host-metric{display:inline-flex;align-items:baseline;gap:var(--space-xs);font-variant-numeric:tabular-nums;color:var(--text-primary)}
 .app-shell > .workspace > .topbar > .topbar-right .host-key{color:var(--text-tertiary)}
 .app-shell > .workspace > .topbar > .topbar-right .host-metric.warn,.app-shell > .workspace > .topbar > .topbar-right .host-worst.warn{color:var(--warning)}
 .app-shell > .workspace > .topbar > .topbar-right .host-metric.alert,.app-shell > .workspace > .topbar > .topbar-right .host-worst.alert,.app-shell > .workspace > .topbar > .topbar-right .host-status.alert>summary{color:var(--error)}
 .app-shell > .workspace > .topbar > .topbar-right .host-worst{display:none;font-family:var(--font-mono);font-variant-numeric:tabular-nums}
-.app-shell > .workspace > .topbar > .topbar-right .host-open{margin-top:8px;padding:0;border:0;background:none;color:var(--accent);font-size:.75rem;cursor:pointer}
+.app-shell > .workspace > .topbar > .topbar-right .host-open{display:inline-block;margin-top:var(--space-sm);padding:0;border:0;background:none;color:var(--accent);font-size:.75rem;cursor:pointer}
 .app-shell > .workspace > .topbar > .topbar-right .host-open:hover{text-decoration:underline}
 .app-shell > .workspace > .topbar > .topbar-right .service-dot{width:6px;height:6px;border-radius:var(--radius-circle);background:var(--text-tertiary);flex-shrink:0}
 .app-shell > .workspace > .topbar > .topbar-right .service-status.mint .service-dot{background:var(--emerald)}
@@ -31,20 +37,11 @@
 .app-shell > .workspace > .topbar > .topbar-right .service-clock{font-family:var(--font-mono);color:var(--text-tertiary);font-variant-numeric:tabular-nums}
 .app-shell > .workspace > .topbar > .topbar-right .topbar-refresh{border-color:var(--surface-4);background:var(--surface-1)}
 @media(max-width:1100px){.app-shell > .workspace > .topbar > .topbar-right .connection-label,.app-shell > .workspace > .topbar > .topbar-right .service-clock{display:none}}
-@media(max-width:760px){
-  .app-shell > .workspace > .topbar > .topbar-right{gap:4px;position:relative}
-  .app-shell > .workspace > .topbar > .topbar-right .connection-status{position:static}
-  .app-shell > .workspace > .topbar > .topbar-right .connection-status summary{padding-inline:8px;gap:5px}
-  .app-shell > .workspace > .topbar > .topbar-right .host-metric{display:none}
-  .app-shell > .workspace > .topbar > .topbar-right .host-worst{display:inline}
-}
-
 /* 桌面把连接和采样时间留在底边，顶边只承载导航。手机显示紧凑状态。 */
-.app-shell>.workspace>.topbar>.topbar-right .connection-details{max-height:calc(100dvh - 80px);overflow:auto;overflow-wrap:anywhere}
 @media(min-width:761px){
   .app-shell>.workspace>.topbar>.topbar-right{position:fixed;inset:auto 0 0 var(--rail);height:var(--status-height);padding:0 var(--desk-pad);border-top:1px solid var(--surface-4);background:var(--surface-1);gap:var(--space-xs)}
   .app-shell>.workspace>.topbar>.topbar-right .connection-status summary{min-height:26px;border-color:transparent;background:transparent;border-radius:var(--radius-sm)}
-  .app-shell>.workspace>.topbar>.topbar-right .connection-details{top:auto;bottom:calc(100% + 8px);left:0;right:auto}
+  .app-shell>.workspace>.topbar>.topbar-right .connection-details{top:auto;bottom:calc(100% + var(--space-sm));left:0;right:auto}
   .app-shell>.workspace>.topbar>.topbar-right .topbar-refresh{height:26px;width:28px;background:none;border-color:transparent}
 }
 @media(min-width:761px) and (max-width:1140px){
@@ -54,9 +51,12 @@
   .app-shell>.workspace>.topbar>.topbar-right .connection-status:not(.service-status,.host-status) .connection-details{left:auto;right:0}
 }
 @media(max-width:760px){
-  .app-shell>.workspace>.topbar>.topbar-right .connection-status summary{padding-inline:5px;border-radius:var(--radius-sm);border-color:transparent}
-  .app-shell>.workspace>.topbar>.topbar-right .connection-status summary:hover{background:var(--surface-3)}
-  .app-shell>.workspace>.topbar>.topbar-right .connection-latency{display:none}
+  .app-shell > .workspace > .topbar > .topbar-right{gap:var(--space-xs);position:relative}
+  .app-shell > .workspace > .topbar > .topbar-right .connection-status{position:static}
+  .app-shell > .workspace > .topbar > .topbar-right .connection-status summary{padding-inline:5px;gap:5px;border-radius:var(--radius-sm);border-color:transparent}
+  .app-shell > .workspace > .topbar > .topbar-right .connection-status summary:hover{background:var(--surface-3)}
+  .app-shell > .workspace > .topbar > .topbar-right .connection-latency,.app-shell > .workspace > .topbar > .topbar-right .host-metric{display:none}
+  .app-shell > .workspace > .topbar > .topbar-right .host-worst{display:inline}
 }
 @media(max-width:440px){
   .app-shell>.workspace>.topbar>.topbar-right .service-status.mint summary>span{display:none}

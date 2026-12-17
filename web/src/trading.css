@@ -16,7 +16,7 @@
 .trading-status.stale,.trading-status.loading{background:var(--warning-soft);color:var(--warning)}
 .trading-status.error{background:var(--error-soft);color:var(--error)}
 .trading-muted{color:var(--text-tertiary);font-size:12px}
-.trading-warning{color:var(--warning)!important}
+.trading-page .trading-warning,.trading-page .trading-pnl .trading-caption.trading-warning,.trading-warning{color:var(--warning)}
 .trading-positive{color:var(--emerald);font-weight:600}
 .trading-negative{color:var(--error);font-weight:600}
 .trading-position-scroll{overflow-x:auto;overscroll-behavior-x:contain}
@@ -55,7 +55,7 @@
   .trading-position-table thead{display:none}
   .trading-position-table tr{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px 18px;padding:17px 16px;border-top:1px solid var(--surface-4)}
   .trading-position-table .trading-leg-start>th,.trading-position-table .trading-leg-start>td{border:0}
-  .trading-position-table th,.trading-position-table td{display:block;padding:0!important;font-size:13px;text-align:left;min-width:0;overflow-wrap:anywhere}
+  .trading-position-table th,.trading-position-table td,.trading-position-table th:first-child,.trading-position-table td:last-child{display:block;padding:0;font-size:13px;text-align:left;min-width:0;overflow-wrap:anywhere}
   .trading-position-table th:first-child{grid-column:1/-1;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
   .trading-leg-name>strong{font-size:14px}
   .trading-leg-name>span:not(.trading-status){display:inline;margin:0;font-size:12px}
@@ -101,11 +101,11 @@
 .execution-sync{display:flex;gap:8px;align-items:flex-start;padding:8px 16px;border-block:1px solid var(--surface-4);color:var(--execution-muted);background:var(--surface-3);font-size:11px;line-height:1.8}
 .execution-sync svg{flex-shrink:0;margin-top:3px}
 .execution-sync.stale{background:var(--warning-soft);color:var(--execution-alert)}
-.execution-message{display:flex;align-items:flex-start;gap:8px;margin:12px 16px!important;padding:11px 13px;border-radius:var(--radius-md);background:var(--accent-subtle);color:var(--accent);font-size:12px;line-height:1.8;overflow-wrap:anywhere}
+.trading-page .execution-message,.execution-message{display:flex;align-items:flex-start;gap:8px;margin:12px 16px;padding:11px 13px;border-radius:var(--radius-md);background:var(--accent-subtle);color:var(--accent);font-size:12px;line-height:1.8;overflow-wrap:anywhere}
 .execution-message.warning{background:var(--warning-soft);color:var(--execution-alert)}
 .execution-message svg{flex-shrink:0;margin-top:3px}
 .execution-help{font-size:12px;color:var(--execution-muted);line-height:1.8;overflow-wrap:anywhere}
-.execution-warning{color:var(--execution-alert)!important;font-size:12px;line-height:1.8}
+.trading-page .execution-warning,.spread-table .execution-warning.spread-error,.execution-warning{color:var(--execution-alert);font-size:12px;line-height:1.8}
 .execution-badge{display:inline-flex;align-items:center;padding:3px 7px;border-radius:var(--radius-sm);white-space:nowrap;background:var(--surface-3);color:var(--execution-muted);font-size:11px;font-weight:500}
 .execution-badge.connected,.execution-badge.completed{color:var(--emerald);background:var(--emerald-soft)}
 .execution-badge.running{color:var(--execution-accent);background:var(--accent-subtle)}
@@ -215,7 +215,7 @@
 @media(max-width:760px){
   .execution-sync{padding:11px 18px}
   .execution-builder{padding:18px}
-  .execution-message{margin-inline:18px!important}
+  .trading-page .execution-message,.execution-message{margin-inline:18px}
   .execution-presets{gap:7px}
   .execution-presets button{padding:11px 9px;font-size:13px}
   .execution-presets button small{font-size:10px}
@@ -335,7 +335,7 @@
 .trading-pagination>div{display:flex;gap:8px}
 .trading-pagination .button{font-size:12px;padding:7px 12px}
 .trading-ledger-empty{padding:18px 16px 24px;font-size:13px;color:var(--text-tertiary);text-align:center;line-height:1.8}
-.trading-window-loading{font-size:12px;color:var(--warning);margin:0 16px 12px!important}
+.trading-page .trading-window-loading,.trading-window-loading{font-size:12px;color:var(--warning);margin:0 16px 12px}
 .trading-pnl>.trading-caption{padding:0 16px 12px}
 .trading-pnl .trading-caption{font-size:12px;color:var(--text-tertiary);line-height:1.7}
 .trading-pnl-chart{padding:0 16px}

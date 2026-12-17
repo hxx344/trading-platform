@@ -778,6 +778,12 @@
 }
 .aster-desk .funding-arb-outcomes > :nth-child(3n+1) { text-align: left; }
 .aster-desk .funding-arb-outcomes > :nth-child(-n+3) { font-size: .6875rem; color: var(--text-tertiary); }
+.aster-desk .funding-arb-projection .table-wrap {
+  margin-block: var(--space-sm);
+  max-width: 100%;
+  min-width: 0;
+}
+.aster-desk .table-wrap > .funding-arb-comparison { margin-block: 0; }
 .aster-desk .funding-arb-comparison {
   width: 100%;
   table-layout: fixed;
@@ -841,6 +847,8 @@
   .aster-desk .funding-arb-returns { min-width: 0; max-width: none; }
   .aster-desk .funding-arb-comparison { font-size: .75rem; }
   .aster-desk .funding-arb-comparison :is(th,td) { padding-inline: 2px; }
+  .aster-desk .table-wrap > .funding-arb-comparison { min-width: 420px; }
+  .aster-desk .table-wrap > .funding-arb-comparison :is(th,td) { padding-inline: var(--space-xs); }
   .aster-desk .funding-arb-market tbody td:first-child strong { font-size: 1rem; }
   .aster-desk .funding-arb-market tbody td:nth-child(4)::before { content: "实时净年化"; }
   .aster-desk .funding-arb-market tbody td:nth-child(5)::before { content: "历史费差与稳定度"; }

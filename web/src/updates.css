@@ -16,11 +16,11 @@
 .app-shell > .sidebar .nav-item.update-nav{min-height:44px}
 .app-shell > .sidebar .update-nav.available>svg:first-child{color:var(--accent)}
 @media(min-width:761px){
-  .app-shell.sidebar-collapsed > .sidebar .nav-item.update-nav{min-height:36px;justify-content:center;padding:6px 0}
+  .app-shell.sidebar-collapsed > .sidebar .nav-item.update-nav{min-height:var(--control-height-lg);justify-content:center;padding:6px 0}
   .app-shell.sidebar-collapsed > .sidebar .nav-item.update-nav>span,
   .app-shell.sidebar-collapsed > .sidebar .nav-item.update-nav>svg:last-child{display:none}
   .app-shell.sidebar-collapsed > .sidebar .nav-item.update-nav.available::after,
   .app-shell.sidebar-collapsed > .sidebar .nav-item.update-nav.attention::after{content:"";position:absolute;top:7px;right:10px;width:6px;height:6px;border-radius:var(--radius-circle);background:var(--accent)}
   .app-shell.sidebar-collapsed > .sidebar .nav-item.update-nav.attention::after{background:var(--warning)}
 }
-.update-dialog-fallback{position:fixed;right:16px;bottom:16px;z-index:30;max-width:460px}
+.update-dialog-fallback{position:fixed;right:var(--space-lg);bottom:var(--space-lg);z-index:30;max-width:460px}

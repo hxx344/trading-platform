@@ -12,9 +12,6 @@
   --secondary: var(--surface-3);
   --muted: var(--secondary);
   --accent-foreground: var(--primary);
-  --purple: #c4a2f5;
-  --purple-surface: rgba(196, 162, 245, 0.13);
-  --shadow-color: #00000066;
   --radius: var(--radius-md);
 }
 
@@ -42,7 +39,7 @@
 .asset-desk .holdings [data-slot=table-head] { background: var(--secondary); color: var(--muted-foreground); font-size: .75rem; font-weight: 500; height: 34px; padding: 7px 16px }
 .asset-desk .holdings [data-slot=table-cell] { padding: 8px 16px; font-size: .8125rem }
 .asset-desk .holdings [data-slot=table-row] { border-color: var(--border) }
-.asset-desk .numeric { text-align: right !important; font-variant-numeric: tabular-nums }
+.asset-desk .numeric, .asset-desk [data-slot=table-head].numeric { text-align: right; font-variant-numeric: tabular-nums }
 .asset-desk [data-slot=table-cell].numeric { font-family: var(--font-number) }
 .asset-desk .asset-name { font-weight: 600 }
 .asset-desk .asset-value { font-weight: 600 }
@@ -124,8 +121,8 @@
 .asset-desk .strip-item { padding-left: 12px; border-left: 1px solid var(--input); overflow-wrap: anywhere }
 .asset-desk .strip-item.error { color: var(--error) }
 .asset-desk .page { max-width: none; padding: var(--space-sm) 0 }
-.asset-desk .notice { display: flex; align-items: flex-start; gap: 10px; padding: 9px 12px; font-size: 12px; line-height: 1.6; color: #f3cb7c }
-.asset-desk .notice.info { border-color: rgba(110, 168, 254, .28); background: rgba(110, 168, 254, .13); color: #a9c8ff }
+.asset-desk .notice { display: flex; align-items: flex-start; gap: 10px; padding: 9px 12px; font-size: 12px; line-height: 1.6; color: var(--warning) }
+.asset-desk .notice.info { border-color: var(--info-border); background: var(--info-soft); color: var(--info) }
 .asset-desk .notice > svg { flex: none; margin-top: 2px }
 .asset-desk .import-notice { align-items: center }
 .asset-desk .import-notice > div { flex: 1; min-width: 0 }
@@ -146,7 +143,7 @@
 .asset-desk .kpi-value .cur { margin-right: 3px; font-family: var(--font-ui); font-size: 12px; font-weight: 500; color: var(--subtle-foreground) }
 .asset-desk .kpi-sub { margin-top: 2px; font-size: 11px; line-height: 1.45; color: var(--subtle-foreground) }
 .asset-desk .kpi-sub .text-button { margin: 0; min-height: 20px; gap: 3px; font-size: 12px }
-.asset-desk .old { display: inline-block; margin-left: 5px; padding: 0 3px; border: 1px solid rgba(240, 176, 63, .45); border-radius: 3px; font-family: var(--font-ui); font-size: 10px; font-weight: 500; line-height: 14px; letter-spacing: 0; color: var(--warning); vertical-align: 3px }
+.asset-desk .old { display: inline-block; margin-left: 5px; padding: 0 3px; border: 1px solid var(--warning-border); border-radius: 3px; font-family: var(--font-ui); font-size: 10px; font-weight: 500; line-height: 14px; letter-spacing: 0; color: var(--warning); vertical-align: 3px }
 .asset-desk .warn-text { color: var(--warning) }
 .asset-desk .overview-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(320px, 1fr); gap: var(--space-sm); align-items: start }
 .asset-desk .overview-charts { align-items: stretch; margin-bottom: var(--space-sm) }
@@ -473,6 +470,7 @@
 .asset-desk .tile text { fill: var(--text-primary); font-size: 14px; font-weight: 650; text-anchor: middle }
 .asset-desk .tile.large text { font-size: 19px }
 .asset-desk .asset-composition .text-button { margin-left: auto }
+.asset-desk .asset-composition > .table-wrap { margin: 0; flex: 1; min-width: 0; max-width: 100% }
 .asset-desk .allocation-list { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: .8125rem; flex: 1 }
 .asset-desk .allocation-list :is(th, td) { padding: var(--space-sm); text-align: right; overflow-wrap: anywhere }
 .asset-desk .allocation-list th { font-weight: 500 }
@@ -485,6 +483,9 @@
 .asset-desk .allocation-list td:nth-child(2) { font-weight: 650; font-size: .875rem }
 .asset-desk .allocation-list small { display: block; font-size: .75rem; font-weight: 400; color: var(--text-secondary) }
 .asset-desk .allocation-list small.warn-text { color: var(--warning) }
+@media (max-width: 600px) {
+  .asset-desk .table-wrap > table.allocation-list { min-width: 400px }
+}
 @media (min-width: 601px) and (max-width: 900px) {
   .asset-desk .allocation-map > svg { max-height: 270px }
 }

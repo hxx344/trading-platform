@@ -60,7 +60,7 @@ import {
 import { clearWickRuntimeState, openWickLedgerReader, openWickStore } from '../cex-wick/store.ts';
 import { sanitizeErrorText, type VenueSourceKind, type WickCommandRecord, type WickMode } from '../cex-wick/types.ts';
 import { WICK_WORKER_KIND, type LoopDelayMs, type WickWorkerRead, type WickWorkerWrite } from '../cex-wick/worker-protocol.ts';
-import { WickClaimArbiter, type WickHeldSymbolsByVenue, type WickPlatformL205Arbiter } from './cex-wick-claims.ts';
+import { WickClaimArbiter, type WickHeldSymbolsByVenue, type WickPlatformL205Arbiter, type WickQuotaBudgetSpec } from './cex-wick-claims.ts';
 import type { CexWickServiceConfig } from './cex-wick-config.ts';
 import { WickEngineThread, spawnWickWorker, type SpawnWickWorker, type WickWorkerExit } from './cex-wick-thread.ts';
 
@@ -297,6 +297,106 @@ export function openCexWick(
     return out;
   };
 
+  let liveQuotaReservationId: string | null = null;
+  const LIVE_QUOTA_TTL_MS = 120_000;
+
+  const releaseLiveQuotaReservation = (): void => {
+    const id = liveQuotaReservationId;
+    if (!id) return;
+    liveQuotaReservationId = null;
+    try { source.platformL205Arbiter?.releaseQuota?.(id); } catch { /* best effort */ }
+  };
+
+  const currentWickRuntimeState = (): Pick<WickStateView, 'mode' | 'status' | 'config'> | null => {
+    if (engine) return engine.stateView();
+    if (threadHandle?.mirror) return threadHandle.mirror.state;
+    return null;
+  };
+
+  const buildLiveQuotaSpec = (overrideConfig?: unknown): WickQuotaBudgetSpec | null => {
+    const state = currentWickRuntimeState();
+    const baseCfg = state?.config;
+    const rawObj = overrideConfig && typeof overrideConfig === 'object' && !Array.isArray(overrideConfig)
+      ? (overrideConfig as Record<string, unknown>)
+      : null;
+    const rawTotal = rawObj && typeof rawObj.maxTotalNotionalUsd === 'number' && Number.isFinite(rawObj.maxTotalNotionalUsd) && rawObj.maxTotalNotionalUsd > 0
+      ? rawObj.maxTotalNotionalUsd
+      : (baseCfg?.maxTotalNotionalUsd ?? 40_000);
+    const moduleNotionalUsd = Number.isFinite(rawTotal) && rawTotal > 0 ? rawTotal : 40_000;
+    const rawVenues = rawObj && rawObj.venues && typeof rawObj.venues === 'object' && !Array.isArray(rawObj.venues)
+      ? (rawObj.venues as Record<string, Record<string, unknown>>)
+      : null;
+    const venueBudget = (venue: 'gate' | 'bitget'): { enabled: boolean; notionalUsd: number } => {
+      const ov = rawVenues?.[venue];
+      const baseVenue = baseCfg?.venues[venue];
+      const enabled = typeof ov?.enabled === 'boolean' ? ov.enabled : (baseVenue?.enabled ?? true);
+      const maxV = typeof ov?.maxTotalNotionalUsd === 'number' && Number.isFinite(ov.maxTotalNotionalUsd) && ov.maxTotalNotionalUsd > 0
+        ? ov.maxTotalNotionalUsd
+        : (baseVenue?.maxTotalNotionalUsd ?? moduleNotionalUsd);
+      return { enabled, notionalUsd: Math.min(moduleNotionalUsd, maxV) };
+    };
+    const keys = activeAccountKeys();
+    const legs: { venue: string; accountKey: string; symbol: string; notionalUsd: number }[] = [];
+    if (keys.binance || activeUsesOil()) {
+      legs.push({ venue: 'binance', accountKey: keys.binance ?? '*', symbol: '*', notionalUsd: moduleNotionalUsd });
+    }
+    const gateCfg = venueBudget('gate');
+    if (keys.gate && gateCfg.enabled) {
+      legs.push({ venue: 'gate', accountKey: keys.gate, symbol: '*', notionalUsd: gateCfg.notionalUsd });
+    }
+    const bitgetCfg = venueBudget('bitget');
+    if (keys.bitget && bitgetCfg.enabled) {
+      legs.push({ venue: 'bitget', accountKey: keys.bitget, symbol: '*', notionalUsd: bitgetCfg.notionalUsd });
+    }
+    if (legs.length === 0) {
+      legs.push({ venue: 'binance', accountKey: '*', symbol: '*', notionalUsd: moduleNotionalUsd });
+    }
+    return {
+      moduleNotionalUsd,
+      legs,
+      ...(liveQuotaReservationId ? { excludeReservationId: liveQuotaReservationId } : {}),
+    };
+  };
+
+  const reserveOrUpdateLiveQuota = (overrideConfig?: unknown): string | null => {
+    const platform = source.platformL205Arbiter;
+    if (!platform?.reserveOrderQuota) return null;
+    const spec = buildLiveQuotaSpec(overrideConfig);
+    if (!spec) return null;
+    const res = platform.reserveOrderQuota({
+      module: 'cex-wick',
+      moduleNotionalUsd: spec.moduleNotionalUsd,
+      legs: spec.legs,
+      ttlMs: LIVE_QUOTA_TTL_MS,
+      reason: 'CEX 接针实盘名义预算',
+      ...(liveQuotaReservationId ? { replaceReservationId: liveQuotaReservationId } : {}),
+    });
+    if (!res.ok) {
+      throw new ContractError(res.code === 'l205_store_unavailable' ? 503 : 409, res.code, res.reason);
+    }
+    liveQuotaReservationId = res.reservationId;
+    return res.reservationId;
+  };
+
+  const syncLiveQuotaHeartbeat = (): void => {
+    const platform = source.platformL205Arbiter;
+    if (!platform) return;
+    const st = currentWickRuntimeState();
+    const liveRunning = Boolean(activeIdentity && st && st.mode === 'live' && st.status === 'running');
+    if (!liveRunning) {
+      releaseLiveQuotaReservation();
+      return;
+    }
+    if (liveQuotaReservationId) {
+      const extended = platform.extendQuota?.(liveQuotaReservationId, LIVE_QUOTA_TTL_MS);
+      if (extended === false) {
+        try { reserveOrUpdateLiveQuota(); } catch { /* 过期重续失败时由新 claim 校验 fail-closed 拦截 */ }
+      }
+      return;
+    }
+    try { reserveOrUpdateLiveQuota(); } catch { /* auto-resume 超限时由新 claim 校验拦截 */ }
+  };
+
   const arbiter = new WickClaimArbiter({
     readLocal: () => {
       const oilKey = source.oilBinanceBinding ? accountKey(source.oilBinanceBinding) : '';
@@ -320,13 +420,13 @@ export function openCexWick(
       platformGate: activeUsesPlatformGate(),
       platformBitget: activeUsesPlatformBitget(),
     }),
-    ...(source.platformL205Arbiter ? { platformArbiter: source.platformL205Arbiter, accountKeys: activeAccountKeys } : {}),
+    ...(source.platformL205Arbiter ? { platformArbiter: source.platformL205Arbiter, accountKeys: activeAccountKeys, quotaBudget: () => buildLiveQuotaSpec() } : {}),
     log: hooks.log,
     alert: text => hooks.notify('cex-wick-fault', text),
   });
 
   const needsArbiter = (id: ResolvedIdentity): boolean =>
-    id.binanceSource === 'oil' || id.gate?.source === 'platform' || id.bitget?.source === 'platform';
+    id.binanceSource === 'oil' || id.gate?.source === 'platform' || id.bitget?.source === 'platform' || Boolean(source.platformL205Arbiter);
 
   const shrinkClaimsToLedger = (preserveVenues?: ReadonlySet<CatchVenueId>): boolean => {
     try {
@@ -1297,23 +1397,66 @@ export function openCexWick(
     recordingSessions: (limit, signal) => recording().recordingSessions(limit, signal),
     recordingExport: (query, signal) => recording().recordingExport(query, signal),
     positionOrders: (positionId, query) => read(e => e.positionOrdersView(positionId, query), 'positionOrders', [positionId, query]),
-    saveConfig: (input, sessionId) => write(e => e.saveConfig(input, sessionId), 'saveConfig', [input, sessionId]),
-    start: (input, sessionId) => {
+    saveConfig: async (input, sessionId) => {
+      const st = currentWickRuntimeState();
+      const isLiveRunning = Boolean(activeIdentity && st && st.mode === 'live' && st.status === 'running');
+      if (isLiveRunning && source.platformL205Arbiter?.checkOrderQuota) {
+        const spec = buildLiveQuotaSpec(input.config);
+        if (spec) {
+          const q = source.platformL205Arbiter.checkOrderQuota({
+            module: 'cex-wick',
+            moduleNotionalUsd: spec.moduleNotionalUsd,
+            legs: spec.legs,
+            ...(spec.excludeReservationId ? { excludeReservationId: spec.excludeReservationId } : {}),
+          });
+          if (!q.ok) {
+            throw new ContractError(q.code === 'l205_store_unavailable' ? 503 : 409, q.code, q.reason);
+          }
+        }
+      }
+      const result = await write(e => e.saveConfig(input, sessionId), 'saveConfig', [input, sessionId]);
+      if (isLiveRunning || liveQuotaReservationId !== null) {
+        try { reserveOrUpdateLiveQuota(); } catch { /* 保存后同步预算失败将在后续 claim 校验阻断 */ }
+      }
+      return result;
+    },
+    start: async (input, sessionId) => {
       if (!activeIdentity) {
         if (input.mode === 'live') {
-          return Promise.reject(new ContractError(409, 'live_credentials_required', '当前为免 API 观察模式，请先在本页接入 Gate / Bitget 与 Binance 实盘账户凭据后再启动实盘'));
+          throw new ContractError(409, 'live_credentials_required', '当前为免 API 观察模式，请先在本页接入 Gate / Bitget 与 Binance 实盘账户凭据后再启动实盘');
         }
         if (!observeMode) {
-          return Promise.reject(new ContractError(503, 'unavailable', error ? `CEX 接针模块不可用：${error}` : 'CEX 接针未就绪，请先检查账户配置'));
+          throw new ContractError(503, 'unavailable', error ? `CEX 接针模块不可用：${error}` : 'CEX 接针未就绪，请先检查账户配置');
         }
       } else if (!isCredentialsIntact()) {
-        return Promise.reject(new ContractError(409, 'credentials_missing', '磁盘上的 CEX 接针凭据文件或复用平台 Bitget 账户已失效或变更，请重新确认配置后再启动'));
+        throw new ContractError(409, 'credentials_missing', '磁盘上的 CEX 接针凭据文件或复用平台 Bitget 账户已失效或变更，请重新确认配置后再启动');
       }
-      return write(e => e.start(input, sessionId), 'start', [input, sessionId]);
+      const hadPrev = liveQuotaReservationId !== null;
+      if (input.mode === 'live' && activeIdentity && source.platformL205Arbiter) {
+        reserveOrUpdateLiveQuota();
+      }
+      try {
+        return await write(e => e.start(input, sessionId), 'start', [input, sessionId]);
+      } catch (err) {
+        if (!hadPrev) releaseLiveQuotaReservation();
+        throw err;
+      }
     },
-    pause: (input, sessionId) => write(e => e.pause(input, sessionId), 'pause', [input, sessionId]),
-    stop: (input, sessionId) => write(e => e.stop(input, sessionId), 'stop', [input, sessionId]),
-    emergencyCancel: (input, sessionId) => write(e => e.emergencyCancel(input, sessionId), 'emergencyCancel', [input, sessionId]),
+    pause: async (input, sessionId) => {
+      const res = await write(e => e.pause(input, sessionId), 'pause', [input, sessionId]);
+      releaseLiveQuotaReservation();
+      return res;
+    },
+    stop: async (input, sessionId) => {
+      const res = await write(e => e.stop(input, sessionId), 'stop', [input, sessionId]);
+      releaseLiveQuotaReservation();
+      return res;
+    },
+    emergencyCancel: async (input, sessionId) => {
+      const res = await write(e => e.emergencyCancel(input, sessionId), 'emergencyCancel', [input, sessionId]);
+      releaseLiveQuotaReservation();
+      return res;
+    },
     forceUnwindPosition: (input, sessionId) => write(e => e.forceUnwindPosition(input, sessionId), 'forceUnwindPosition', [input, sessionId]),
     dismissPosition: (input, sessionId) => write(e => e.dismissPosition(input, sessionId), 'dismissPosition', [input, sessionId]),
     setup,
@@ -1381,9 +1524,13 @@ export function openCexWick(
       }
       engine = created;
       stage = 'ready';
+      syncLiveQuotaHeartbeat();
       await created.runLoop({
         stopped: genStopped,
-        pause: ms => pauseWithSignal(ms, abort.signal, ctx),
+        pause: async ms => {
+          syncLiveQuotaHeartbeat();
+          await pauseWithSignal(ms, abort.signal, ctx);
+        },
         notReady: ctx.notReady,
       });
     } catch (cause) {
@@ -1397,6 +1544,7 @@ export function openCexWick(
         } catch { /* ignore */ }
       }
     } finally {
+      releaseLiveQuotaReservation();
       abort.abort();
       if (genAbort === abort) genAbort = null;
       if (engine === created) engine = null;
@@ -1493,6 +1641,7 @@ export function openCexWick(
       thread = started;
       currentThread = started;
       while (!started.hasExited && !genStopped()) {
+        syncLiveQuotaHeartbeat();
         await Promise.race([started.exited, pauseWithSignal(1_000, abort.signal, ctx)]);
       }
     } catch (cause) {
@@ -1506,6 +1655,7 @@ export function openCexWick(
         } catch { /* ignore */ }
       }
     } finally {
+      releaseLiveQuotaReservation();
       abort.abort();
       if (genAbort === abort) genAbort = null;
       if (thread) {
@@ -1815,6 +1965,7 @@ export function openCexWick(
   }
 
   function beginStop(): void {
+    releaseLiveQuotaReservation();
     markStopping();
     genAbort?.abort();
     engine?.beginStop();

@@ -1697,8 +1697,14 @@ export class ApyxExecEngine {
           }
           // P1-7：异步预检前同步登记进程级 L205 占号锁，消除 CoW 与循环贷并发启动 TOCTOU 竞态
           const acctKey = hedgeAccountKey(this.binanceBinding);
+          const activationQuotaUsd = this.configState.config.maxTotalUsdc * this.configState.config.hedgeRatio;
           if (this.l205Coordinator && acctKey) {
-            const claim = this.l205Coordinator.beginActivation('cow', acctKey, this.l205ExternalChecks());
+            const claim = this.l205Coordinator.beginActivation(
+              'cow',
+              acctKey,
+              this.l205ExternalChecks(),
+              Number.isFinite(activationQuotaUsd) && activationQuotaUsd > 0 ? activationQuotaUsd : null,
+            );
             if (!claim.ok) {
               this.l205BlockedReason = claim.reason;
               throw new ContractError(409, 'l205_blocked', claim.reason);
@@ -1736,7 +1742,14 @@ export class ApyxExecEngine {
           // L091/L207：全部异步预检完成后、提交切态前最后同步复核磁盘钱包未被吊销并晋升同步占号锁
           this.verifyDiskWalletForLive();
           if (this.l205Coordinator && liveClaimToken && liveClaimAccountKey) {
-            const committed = this.l205Coordinator.commitActivation('cow', liveClaimAccountKey, liveClaimToken, this.l205ExternalChecks());
+            const commitQuotaUsd = this.configState.config.maxTotalUsdc * this.configState.config.hedgeRatio;
+            const committed = this.l205Coordinator.commitActivation(
+              'cow',
+              liveClaimAccountKey,
+              liveClaimToken,
+              this.l205ExternalChecks(),
+              Number.isFinite(commitQuotaUsd) && commitQuotaUsd > 0 ? commitQuotaUsd : null,
+            );
             if (!committed.ok) {
               this.l205BlockedReason = committed.reason;
               throw new ContractError(409, 'l205_blocked', committed.reason);
@@ -3927,8 +3940,14 @@ export class ApyxExecEngine {
 
             // P1-7：自动恢复异步预检前同步登记进程级 L205 占号锁，消除并发 tryAutoResume/start TOCTOU
             const resumeKey = hedgeAccountKey(this.binanceBinding);
+            const resumeQuotaUsd = this.configState.config.maxTotalUsdc * this.configState.config.hedgeRatio;
             if (this.l205Coordinator && resumeKey) {
-              const claim = this.l205Coordinator.beginActivation('cow', resumeKey, this.l205ExternalChecks());
+              const claim = this.l205Coordinator.beginActivation(
+                'cow',
+                resumeKey,
+                this.l205ExternalChecks(),
+                Number.isFinite(resumeQuotaUsd) && resumeQuotaUsd > 0 ? resumeQuotaUsd : null,
+              );
               if (!claim.ok) {
                 this.l205BlockedReason = claim.reason;
                 failDeterministic(claim.reason);
@@ -4165,7 +4184,14 @@ export class ApyxExecEngine {
               return;
             }
             if (this.l205Coordinator && resumeClaimToken && resumeClaimAccountKey) {
-              const committed = this.l205Coordinator.commitActivation('cow', resumeClaimAccountKey, resumeClaimToken, this.l205ExternalChecks());
+              const commitResumeUsd = this.configState.config.maxTotalUsdc * this.configState.config.hedgeRatio;
+              const committed = this.l205Coordinator.commitActivation(
+                'cow',
+                resumeClaimAccountKey,
+                resumeClaimToken,
+                this.l205ExternalChecks(),
+                Number.isFinite(commitResumeUsd) && commitResumeUsd > 0 ? commitResumeUsd : null,
+              );
               if (!committed.ok) {
                 this.l205BlockedReason = committed.reason;
                 failDeterministic(committed.reason);
@@ -5855,6 +5881,16 @@ export class ApyxExecEngine {
       if (!this.lastMarginPreflightResult.ok) {
         this.blockReason = this.lastMarginPreflightResult.reason ?? 'Binance 账户可用保证金或强平距离不足，暂停挂新买单';
         return true;
+      }
+      if (this.l205Coordinator) {
+        const quota = this.l205Coordinator.checkOpenQuota({
+          accountKey: hedgeAccountKey(this.binanceBinding),
+          notionalUsd: Number.isFinite(targetNotional) && targetNotional > 0 ? targetNotional : null,
+        });
+        if (!quota.ok) {
+          this.blockReason = quota.reason;
+          return true;
+        }
       }
     }
     return false;
@@ -8297,10 +8333,25 @@ export class ApyxExecEngine {
         break;
       }
       if (this.configState.config !== cfg || this.hedger.activeInFlightCount() > 0 || this.hedger.executionVersion() !== hedgeVersion) break;
+      let releaseL205Quota: (() => void) | undefined;
+      if (this.l205Coordinator) {
+        const orderNotionalUsd = cowUsdc * Math.max(effectiveHedgeRatio, 1);
+        const quota = this.l205Coordinator.reserveOpenQuota({
+          accountKey: hedgeAccountKey(this.binanceBinding),
+          notionalUsd: Number.isFinite(orderNotionalUsd) && orderNotionalUsd > 0 ? orderNotionalUsd : cowUsdc,
+          reason: `apyx cow buy tier ${idx}`,
+        });
+        if (!quota.ok) {
+          this.blockReason = quota.reason;
+          continue;
+        }
+        releaseL205Quota = quota.release;
+      }
       let diskWallet: ApyxWalletFile;
       try {
         diskWallet = this.requireActiveWalletOnDisk();
       } catch (err) {
+        try { releaseL205Quota?.(); } catch { /* best effort */ }
         await this.triggerHalt(sanitizeExecError(err));
         break;
       }
@@ -8337,6 +8388,7 @@ export class ApyxExecEngine {
             validTo,
           }, opKey, stepNowSec);
       } catch (err) {
+        try { releaseL205Quota?.(); } catch { /* best effort */ }
         const msg = sanitizeExecError(err);
         const displayTier = baseAsset === 'apyUSD' ? idx - APY_COW_TIER_INDEX_OFFSET + 1 : idx + 1;
         this.log(`CoW ${baseAsset} 第 ${displayTier} 档签名失败（已跳过本档，不影响其他档位与 Kyber 通道）：${msg}`);
@@ -8381,7 +8433,10 @@ export class ApyxExecEngine {
         vaultEpoch: signed.vaultEpoch !== null ? signed.vaultEpoch.toString() : null,
       };
       // UID 取决于完整签名条款及秒级 validTo，重启或同秒重挂可能再次得到相同 UID。
-      if (!this.store.insertCowOrder(rec)) continue;
+      if (!this.store.insertCowOrder(rec)) {
+        try { releaseL205Quota?.(); } catch { /* best effort */ }
+        continue;
+      }
 
       let cowFreezeReason: string | null = null;
       let vaultRejected = false;
@@ -8433,6 +8488,7 @@ export class ApyxExecEngine {
         }
       })().finally(() => {
         this.inFlightOrderSubmits.delete(submitWork);
+        try { releaseL205Quota?.(); } catch { /* best effort */ }
       });
       this.inFlightOrderSubmits.add(submitWork);
       await submitWork;

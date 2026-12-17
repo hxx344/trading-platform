@@ -26,7 +26,7 @@ export function createAcceptance<View>({
   draining: () => boolean;
   accountMatches: (leg: PlannedLeg) => boolean;
   requireRebalanceAuthority: (venue: Venue, accountKey: string, held?: readonly RebalanceHeldLeg[]) => void;
-  checkPlanNotional: (plan: Preview, action: Action) => void;
+  checkPlanNotional: (plan: Preview, action: Action, jobId: string) => void;
   checkPairOwnership: (plan: Preview, session: string) => void;
   jobFields: PairJobRecords['jobFields'];
   readJob: (id: string) => Job;
@@ -96,9 +96,9 @@ export function createAcceptance<View>({
       ]);
     }
     const action = plan.rebalance ? REBALANCE_ACTION[plan.rebalance.method] : plan.intent.action;
-    // Inside the write transaction, so two confirms cannot both fit under the running total.
-    checkPlanNotional(plan, action);
     const id = group?.jobId ?? randomUUID();
+    // Inside the write transaction, so two confirms cannot both fit under the running total.
+    checkPlanNotional(plan, action, id);
     const fields = jobFields(plan);
     const insert = db.prepare('INSERT INTO jobs(id, status, final, version, created_at, updated_at, json) VALUES (?, ?, 0, 1, ?, ?, ?)');
     // Validate any caller-provided acceptance time after the reads, just before writing the job.

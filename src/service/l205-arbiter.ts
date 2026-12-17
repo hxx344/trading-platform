@@ -69,7 +69,7 @@ const USD_PERP_NORMALIZE_VENUES = new Set([
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const HEX_PRIVKEY_RE = /\b0x[0-9a-fA-F]{64}\b|\b[0-9a-fA-F]{64}\b/g;
 const EVM_ADDRESS_RE = /\b0x[0-9a-fA-F]{40}\b/g;
-const SECRET_KV_RE = /\b(api[_-]?key|api[_-]?secret|secret|passphrase|private[_-]?key|token|authorization|bearer|uid|user[_-]?id)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,，；;)]+)/gi;
+const SECRET_KV_RE = /["']?\b(api[_-]?key|api[_-]?secret|secret(?:[_-]?base32)?|totp[_-]?secret|passphrase|private[_-]?key|step[_-]?up[_-]?token|token|authorization|bearer|uid|user[_-]?id)\b["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,，；;}\])]+)/gi;
 const BEARER_RE = /\bBearer\s+[^\s,，；;)]+/gi;
 const ACCOUNT_KEY_IN_TEXT_RE = /\b([a-z][a-z0-9-]{1,20}):(mainnet|simulated):([A-Za-z0-9_-]{4,64})\b/g;
 
@@ -115,6 +115,8 @@ export interface L205ClaimProvider {
   readonly module: L205DomainKey;
   /** 本提供方一并覆盖的子模块（请求方命中自身覆盖集时不自阻断，如 oil 覆盖 hynix/goldoil）。 */
   readonly coversModules?: readonly L205ModuleKey[];
+  /** 可选：本提供方可能涉及的账户范围，用于 L084 平仓路径区分“共享账户异常”与“无关模块故障”。 */
+  readonly scopedAccounts?: () => readonly L205AffectedAccount[];
   read(): L205ProviderReading;
 }
 
@@ -213,6 +215,29 @@ export interface L205ReserveQuotaInput {
   readonly notionalUsd: number;
   readonly ttlMs?: number;
   readonly reason?: string;
+}
+
+export interface L205OrderQuotaLeg {
+  readonly venue: string;
+  readonly accountKey: string;
+  readonly symbol: string;
+  readonly notionalUsd: number;
+}
+
+export interface L205CheckOrderQuotaInput {
+  readonly module: L205ModuleKey;
+  /** 计入策略级 module:<module> 上限的名义额；双腿/多腿对冲单传入单边名义额以避免随腿数重复累加。 */
+  readonly moduleNotionalUsd?: number;
+  readonly legs: readonly L205OrderQuotaLeg[];
+  /** 校验时排除已持有的同组预留编号（如重验会话预算或调整预算时避免自重计）。 */
+  readonly excludeReservationId?: string;
+}
+
+export interface L205ReserveOrderQuotaInput extends L205CheckOrderQuotaInput {
+  readonly ttlMs?: number;
+  readonly reason?: string;
+  /** 在同一 BEGIN IMMEDIATE 事务中原子替换的旧预留编号（替换失败则原预留保持不变）。 */
+  readonly replaceReservationId?: string;
 }
 
 export type L205QuotaReserveResult =
@@ -448,6 +473,7 @@ interface EvaluatedProvider {
   readonly status: L205ProviderStatus;
   readonly error: string | null;
   readonly affectedAccounts: readonly L205AffectedAccount[];
+  readonly scopedAccounts: readonly L205AffectedAccount[];
   readonly claims: readonly NormalizedClaimEntry[];
 }
 
@@ -501,11 +527,19 @@ function buildScopeDescriptor(moduleKey: L205ModuleKey | '*', venue: string, acc
 
 function decodeQuotaRow(row: Record<string, unknown>): QuotaRow {
   const rawModule = rowStr(row, 'module_key');
-  const moduleKey: L205ModuleKey | '*' = rawModule === '*'
-    ? '*'
-    : (isL205ModuleKey(rawModule) ? rawModule : 'oil');
+  if (rawModule !== '*' && !isL205ModuleKey(rawModule)) {
+    throw new Error(`配额记录包含非法模块键（fail-closed）`);
+  }
+  const moduleKey: L205ModuleKey | '*' = rawModule;
   const rawKind = rowStr(row, 'scope_kind');
-  const scopeKind: L205QuotaScopeKind = rawKind === 'account' || rawKind === 'module_account' ? rawKind : 'module';
+  if (rawKind !== 'module' && rawKind !== 'account' && rawKind !== 'module_account') {
+    throw new Error(`配额记录包含非法作用域类型（fail-closed）`);
+  }
+  const scopeKind: L205QuotaScopeKind = rawKind;
+  const maxNotionalUsd = rowNum(row, 'max_notional_usd');
+  if (!Number.isFinite(maxNotionalUsd) || maxNotionalUsd <= 0) {
+    throw new Error(`配额记录包含非法金额上限（fail-closed）`);
+  }
   return {
     scopeKey: rowStr(row, 'scope_key'),
     scopeId: rowStr(row, 'scope_id'),
@@ -513,7 +547,7 @@ function decodeQuotaRow(row: Record<string, unknown>): QuotaRow {
     moduleKey,
     venue: rowStr(row, 'venue'),
     accountKey: rowStr(row, 'account_key'),
-    maxNotionalUsd: rowNum(row, 'max_notional_usd'),
+    maxNotionalUsd,
     updatedAt: rowNum(row, 'updated_at'),
   };
 }
@@ -528,9 +562,13 @@ interface QuotaStoreStatements {
   listQuotas: StatementSync;
   insertReservation: StatementSync;
   deleteReservation: StatementSync;
+  extendReservation: StatementSync;
   sumByModule: StatementSync;
   sumByAccount: StatementSync;
   sumByModuleAccount: StatementSync;
+  sumByModuleExcl: StatementSync;
+  sumByAccountExcl: StatementSync;
+  sumByModuleAccountExcl: StatementSync;
   countActiveReservations: StatementSync;
 }
 
@@ -568,12 +606,14 @@ export class L205Arbiter {
         );
         CREATE TABLE IF NOT EXISTS l205_reservations (
           reservation_id TEXT PRIMARY KEY,
+          group_id TEXT NOT NULL DEFAULT '',
           scope_key TEXT NOT NULL,
           module_key TEXT NOT NULL,
           venue TEXT NOT NULL,
           account_key TEXT NOT NULL,
           symbol TEXT NOT NULL,
           notional_usd REAL NOT NULL,
+          module_notional_usd REAL NOT NULL DEFAULT 0,
           created_at INTEGER NOT NULL,
           expires_at INTEGER NOT NULL,
           reason TEXT NOT NULL DEFAULT ''
@@ -582,6 +622,20 @@ export class L205Arbiter {
         CREATE INDEX IF NOT EXISTS l205_reservations_account ON l205_reservations(account_key, expires_at);
         CREATE INDEX IF NOT EXISTS l205_reservations_expires ON l205_reservations(expires_at);
       `);
+      // 兼容升级已存在旧表结构（补充 group_id 与 module_notional_usd，幂等无损）
+      const cols = new Set(
+        (db.prepare('PRAGMA table_info(l205_reservations)').all() as Record<string, unknown>[])
+          .map(c => (typeof c.name === 'string' ? c.name : '')),
+      );
+      if (!cols.has('group_id')) {
+        db.exec("ALTER TABLE l205_reservations ADD COLUMN group_id TEXT NOT NULL DEFAULT ''");
+        db.exec("UPDATE l205_reservations SET group_id = reservation_id WHERE group_id = ''");
+      }
+      if (!cols.has('module_notional_usd')) {
+        db.exec('ALTER TABLE l205_reservations ADD COLUMN module_notional_usd REAL NOT NULL DEFAULT 0');
+        db.exec('UPDATE l205_reservations SET module_notional_usd = notional_usd WHERE module_notional_usd = 0');
+      }
+      db.exec('CREATE INDEX IF NOT EXISTS l205_reservations_group ON l205_reservations(group_id)');
       this.db = db;
       this.stmts = {
         purgeExpired: db.prepare('DELETE FROM l205_reservations WHERE expires_at <= ?'),
@@ -598,14 +652,18 @@ export class L205Arbiter {
         getQuotaById: db.prepare('SELECT scope_key, scope_id, scope_kind, module_key, venue, account_key, max_notional_usd, updated_at FROM l205_quotas WHERE scope_id = ?'),
         listQuotas: db.prepare('SELECT scope_key, scope_id, scope_kind, module_key, venue, account_key, max_notional_usd, updated_at FROM l205_quotas ORDER BY scope_kind, module_key, scope_id'),
         insertReservation: db.prepare(`
-          INSERT INTO l205_reservations (reservation_id, scope_key, module_key, venue, account_key, symbol, notional_usd, created_at, expires_at, reason)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO l205_reservations (reservation_id, group_id, scope_key, module_key, venue, account_key, symbol, notional_usd, module_notional_usd, created_at, expires_at, reason)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `),
-        deleteReservation: db.prepare('DELETE FROM l205_reservations WHERE reservation_id = ?'),
-        sumByModule: db.prepare('SELECT COALESCE(SUM(notional_usd), 0) AS total, COUNT(*) AS cnt FROM l205_reservations WHERE module_key = ? AND expires_at > ?'),
-        sumByAccount: db.prepare('SELECT COALESCE(SUM(notional_usd), 0) AS total, COUNT(*) AS cnt FROM l205_reservations WHERE account_key = ? AND expires_at > ?'),
-        sumByModuleAccount: db.prepare('SELECT COALESCE(SUM(notional_usd), 0) AS total, COUNT(*) AS cnt FROM l205_reservations WHERE module_key = ? AND account_key = ? AND expires_at > ?'),
-        countActiveReservations: db.prepare('SELECT COUNT(*) AS cnt FROM l205_reservations WHERE expires_at > ?'),
+        deleteReservation: db.prepare('DELETE FROM l205_reservations WHERE reservation_id = ? OR group_id = ?'),
+        extendReservation: db.prepare('UPDATE l205_reservations SET expires_at = ? WHERE (reservation_id = ? OR group_id = ?) AND expires_at > ?'),
+        sumByModule: db.prepare('SELECT COALESCE(SUM(module_notional_usd), 0) AS total, COUNT(DISTINCT group_id) AS cnt FROM l205_reservations WHERE module_key = ? AND expires_at > ?'),
+        sumByAccount: db.prepare('SELECT COALESCE(SUM(notional_usd), 0) AS total, COUNT(DISTINCT group_id) AS cnt FROM l205_reservations WHERE account_key = ? AND expires_at > ?'),
+        sumByModuleAccount: db.prepare('SELECT COALESCE(SUM(notional_usd), 0) AS total, COUNT(DISTINCT group_id) AS cnt FROM l205_reservations WHERE module_key = ? AND account_key = ? AND expires_at > ?'),
+        sumByModuleExcl: db.prepare('SELECT COALESCE(SUM(module_notional_usd), 0) AS total, COUNT(DISTINCT group_id) AS cnt FROM l205_reservations WHERE module_key = ? AND expires_at > ? AND group_id != ? AND reservation_id != ?'),
+        sumByAccountExcl: db.prepare('SELECT COALESCE(SUM(notional_usd), 0) AS total, COUNT(DISTINCT group_id) AS cnt FROM l205_reservations WHERE account_key = ? AND expires_at > ? AND group_id != ? AND reservation_id != ?'),
+        sumByModuleAccountExcl: db.prepare('SELECT COALESCE(SUM(notional_usd), 0) AS total, COUNT(DISTINCT group_id) AS cnt FROM l205_reservations WHERE module_key = ? AND account_key = ? AND expires_at > ? AND group_id != ? AND reservation_id != ?'),
+        countActiveReservations: db.prepare('SELECT COUNT(DISTINCT group_id) AS cnt FROM l205_reservations WHERE expires_at > ?'),
       };
     } catch (error) {
       this.storeError = sanitizeL205Reason(error);
@@ -626,10 +684,24 @@ export class L205Arbiter {
     return [...this.providers.keys()];
   }
 
+  private readScopedAccounts(provider: L205ClaimProvider): L205AffectedAccount[] {
+    if (!provider.scopedAccounts) return [];
+    try {
+      return (provider.scopedAccounts() ?? []).map(item => {
+        const v = normalizeL205Venue(item.venue);
+        const a = normalizeL205AccountKey(v, item.accountKey);
+        return { venue: v, accountKey: a };
+      });
+    } catch {
+      return [];
+    }
+  }
+
   private evaluateProviders(): EvaluatedProvider[] {
     const evaluated: EvaluatedProvider[] = [];
     for (const provider of this.providers.values()) {
       const covers = new Set<L205ModuleKey>([provider.module, ...(provider.coversModules ?? [])]);
+      const scopedAccounts = this.readScopedAccounts(provider);
       try {
         const reading = provider.read();
         if (!reading || (reading.status !== 'ok' && reading.status !== 'degraded' && reading.status !== 'unknown') || !Array.isArray(reading.claims)) {
@@ -639,6 +711,7 @@ export class L205Arbiter {
             status: 'error',
             error: `L205 提供方 ${provider.module} 返回结构无效（fail-closed）`,
             affectedAccounts: [],
+            scopedAccounts,
             claims: [],
           });
           continue;
@@ -684,6 +757,7 @@ export class L205Arbiter {
           status: reading.status,
           error: reading.error ? sanitizeL205Reason(reading.error) : null,
           affectedAccounts,
+          scopedAccounts,
           claims,
         });
       } catch (cause) {
@@ -693,6 +767,7 @@ export class L205Arbiter {
           status: 'error',
           error: `L205 提供方 ${provider.module} 读取失败（fail-closed）：${sanitizeL205Reason(cause)}`,
           affectedAccounts: [],
+          scopedAccounts,
           claims: [],
         });
       }
@@ -700,9 +775,25 @@ export class L205Arbiter {
     return evaluated;
   }
 
-  private providerAffectsTarget(provider: EvaluatedProvider, venue: string, accountKey: string): boolean {
-    if (provider.status === 'error') return true;
+  private providerAffectsTarget(
+    provider: EvaluatedProvider,
+    venue: string,
+    accountKey: string,
+    action: 'open' | 'close' = 'open',
+  ): boolean {
     if (provider.status === 'ok') return false;
+    if (action === 'close') {
+      // L084：平仓减险仅在故障提供方明确共享同一目标账户时拦截，绝不被无关模块的全局故障阻断
+      const scopes = provider.affectedAccounts.length > 0
+        ? provider.affectedAccounts
+        : provider.scopedAccounts;
+      return scopes.some(scope =>
+        (scope.venue !== '*' || scope.accountKey !== '*')
+        && matchesWildcard(scope.venue, venue)
+        && matchesWildcard(scope.accountKey, accountKey),
+      );
+    }
+    if (provider.status === 'error') return true;
     if (provider.affectedAccounts.length === 0) return true;
     return provider.affectedAccounts.some(scope =>
       matchesWildcard(scope.venue, venue) && matchesWildcard(scope.accountKey, accountKey),
@@ -711,7 +802,8 @@ export class L205Arbiter {
 
   /**
    * 确定性标的冲突仲裁（fail-closed）：
-   * - 任一其他已注册提供方读取抛错，或对目标账户处于 degraded/unknown 态时直接拒单；
+   * - 开仓（默认）：任一其他已注册提供方读取抛错，或对目标账户处于 degraded/unknown 态时直接拒单；
+   * - 平仓（action='close'，L084）：仍拦截同账户实际占标与明确共享该账户的异常提供方，但不被无关模块的全局故障阻断；
    * - 任一其他提供方在归一化键 `(venue, accountKey, symbol)`（含通配 `'*'`）存在占用时直接拒单。
    */
   checkSymbolConflict(
@@ -719,7 +811,9 @@ export class L205Arbiter {
     venue: string,
     accountKey: string,
     symbol: string,
+    options?: { action?: 'open' | 'close' },
   ): L205ConflictCheckResult {
+    const action = options?.action ?? 'open';
     const req = buildL205Key(venue, accountKey, symbol);
     if (!req.symbol) {
       return {
@@ -735,7 +829,7 @@ export class L205Arbiter {
     // 先查故障 / 未知态（fail-closed 优先级最高）
     for (const provider of evaluated) {
       if (provider.covers.has(requesterModule)) continue;
-      if (this.providerAffectsTarget(provider, req.venue, req.accountKey)) {
+      if (this.providerAffectsTarget(provider, req.venue, req.accountKey, action)) {
         const kind: L205ClaimKind | 'error' = provider.status === 'degraded'
           ? 'degraded'
           : provider.status === 'unknown'
@@ -751,10 +845,13 @@ export class L205Arbiter {
         };
       }
     }
-    // 再查精确及通配占用声明
+    // 再查精确及通配占用声明（平仓路径对无具体账户定位的全局通配降级声明不误杀，仍严查具体占标）
     for (const provider of evaluated) {
       if (provider.covers.has(requesterModule)) continue;
       for (const claim of provider.claims) {
+        if (action === 'close' && claim.venue === '*' && claim.accountKey === '*' && claim.symbol === '*') {
+          continue;
+        }
         if (matchesScope(claim, req)) {
           const isUnknown = claim.kind === 'unknown' || claim.kind === 'degraded';
           return {
@@ -839,9 +936,22 @@ export class L205Arbiter {
     return { db: this.db, stmts: this.stmts };
   }
 
-  private readScopeUsage(stmts: QuotaStoreStatements, quota: QuotaRow, at: number): { used: number; count: number } {
+  private readScopeUsage(
+    stmts: QuotaStoreStatements,
+    quota: QuotaRow,
+    at: number,
+    excludeReservationId?: string,
+  ): { used: number; count: number } {
     let raw: Record<string, unknown> | undefined;
-    if (quota.scopeKind === 'module') {
+    if (excludeReservationId) {
+      if (quota.scopeKind === 'module') {
+        raw = stmts.sumByModuleExcl.get(quota.moduleKey, at, excludeReservationId, excludeReservationId) as Record<string, unknown> | undefined;
+      } else if (quota.scopeKind === 'account') {
+        raw = stmts.sumByAccountExcl.get(quota.accountKey, at, excludeReservationId, excludeReservationId) as Record<string, unknown> | undefined;
+      } else {
+        raw = stmts.sumByModuleAccountExcl.get(quota.moduleKey, quota.accountKey, at, excludeReservationId, excludeReservationId) as Record<string, unknown> | undefined;
+      }
+    } else if (quota.scopeKind === 'module') {
       raw = stmts.sumByModule.get(quota.moduleKey, at) as Record<string, unknown> | undefined;
     } else if (quota.scopeKind === 'account') {
       raw = stmts.sumByAccount.get(quota.accountKey, at) as Record<string, unknown> | undefined;
@@ -884,12 +994,13 @@ export class L205Arbiter {
     return caps;
   }
 
-  private checkCapsInCurrentTxn(
+  private checkCapsForOrderInCurrentTxn(
     stmts: QuotaStoreStatements,
     module: L205ModuleKey,
-    accountKey: string,
-    notionalUsd: number,
+    moduleNotionalUsd: number,
+    legs: readonly { venue: string; accountKey: string; symbol: string; notionalUsd: number }[],
     at: number,
+    excludeReservationId?: string,
   ):
     | { ok: true; remainingNotionalUsd: number | null; appliedScopeId: string | null }
     | {
@@ -899,16 +1010,16 @@ export class L205Arbiter {
         accountMasked: string;
         maxNotionalUsd: number;
         usedNotionalUsd: number;
+        requestedNotionalUsd: number;
         remainingNotionalUsd: number;
         reason: string;
       } {
-    const caps = this.applicableCaps(stmts, module, accountKey);
     let tightestRemaining: number | null = null;
     let tightestScopeId: string | null = null;
-    for (const cap of caps) {
-      const { used } = this.readScopeUsage(stmts, cap, at);
+    const checkOneCap = (cap: QuotaRow, requestedUsd: number) => {
+      const { used } = this.readScopeUsage(stmts, cap, at, excludeReservationId);
       const remaining = Math.max(0, cap.maxNotionalUsd - used);
-      if (used + notionalUsd > cap.maxNotionalUsd + EPSILON_USD) {
+      if (used + requestedUsd > cap.maxNotionalUsd + EPSILON_USD) {
         const maskedAcc = maskL205AccountKey(cap.accountKey);
         const scopeLabel = cap.scopeKind === 'module'
           ? `策略 ${cap.moduleKey}`
@@ -916,22 +1027,47 @@ export class L205Arbiter {
             ? `账户 ${maskedAcc}`
             : `策略 ${cap.moduleKey} @ ${maskedAcc}`;
         return {
-          ok: false,
+          ok: false as const,
           scopeId: cap.scopeId,
           module: cap.moduleKey,
           accountMasked: maskedAcc,
           maxNotionalUsd: roundUsd(cap.maxNotionalUsd),
           usedNotionalUsd: roundUsd(used),
+          requestedNotionalUsd: roundUsd(requestedUsd),
           remainingNotionalUsd: roundUsd(remaining),
-          reason: `L205 名义配额不足（${scopeLabel}）：上限 $${fmtUsd(cap.maxNotionalUsd)}，已占用 $${fmtUsd(used)}，剩余 $${fmtUsd(remaining)}，本次申请 $${fmtUsd(notionalUsd)}`,
+          reason: `L205 名义配额不足（${scopeLabel}）：上限 $${fmtUsd(cap.maxNotionalUsd)}，已占用 $${fmtUsd(used)}，剩余 $${fmtUsd(remaining)}，本次申请 $${fmtUsd(requestedUsd)}`,
         };
       }
-      const remainingAfter = Math.max(0, cap.maxNotionalUsd - used - notionalUsd);
+      const remainingAfter = Math.max(0, cap.maxNotionalUsd - used - requestedUsd);
       if (tightestRemaining === null || remainingAfter < tightestRemaining) {
         tightestRemaining = roundUsd(remainingAfter);
         tightestScopeId = cap.scopeId;
       }
+      return null;
+    };
+
+    // 1) 策略级上限只按单笔策略名义额计一次（双腿/四腿对冲不再按腿数倍增）
+    const modRow = stmts.getQuotaByKey.get(`module:${module}`) as Record<string, unknown> | undefined;
+    if (modRow) {
+      const failure = checkOneCap(decodeQuotaRow(modRow), moduleNotionalUsd);
+      if (failure) return failure;
     }
+
+    // 2) 各账户级与「策略 + 账户」级上限按每个唯一账户的实际挂腿名义额合计校验
+    const byAccount = new Map<string, number>();
+    for (const leg of legs) {
+      if (leg.accountKey === '*') continue;
+      byAccount.set(leg.accountKey, (byAccount.get(leg.accountKey) ?? 0) + leg.notionalUsd);
+    }
+    for (const [acc, accNotional] of byAccount) {
+      for (const scopeKey of [`account:${acc}`, `module_account:${module}:${acc}`]) {
+        const row = stmts.getQuotaByKey.get(scopeKey) as Record<string, unknown> | undefined;
+        if (!row) continue;
+        const failure = checkOneCap(decodeQuotaRow(row), accNotional);
+        if (failure) return failure;
+      }
+    }
+
     return {
       ok: true,
       remainingNotionalUsd: tightestRemaining,
@@ -939,13 +1075,49 @@ export class L205Arbiter {
     };
   }
 
-  /** 只读检查名义配额（不扣减预留槽位，适合预览阶段）。 */
+  /** 只读检查配额库是否可用（fail-closed：用于无明确名义额但需拦截坏库的入口）。 */
+  checkStoreHealth(): { ok: true } | { ok: false; code: 'l205_store_unavailable'; reason: string } {
+    if (this.closed || !this.db || !this.stmts) {
+      return {
+        ok: false,
+        code: 'l205_store_unavailable',
+        reason: `L205 配额库不可用（fail-closed）：${this.storeError ?? '已关闭'}`,
+      };
+    }
+    try {
+      this.stmts.countActiveReservations.get(this.now());
+      return { ok: true };
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'l205_store_unavailable',
+        reason: `L205 配额读取失败（fail-closed）：${sanitizeL205Reason(error)}`,
+      };
+    }
+  }
+
+  /** 只读检查单腿名义配额（不扣减预留槽位，适合预览阶段）。 */
   checkQuotaAvailable(input: {
     module: L205ModuleKey;
     venue: string;
     accountKey: string;
     notionalUsd: number;
+    excludeReservationId?: string;
   }): L205QuotaCheckResult {
+    return this.checkOrderQuota({
+      module: input.module,
+      moduleNotionalUsd: input.notionalUsd,
+      legs: [{ venue: input.venue, accountKey: input.accountKey, symbol: '*', notionalUsd: input.notionalUsd }],
+      ...(input.excludeReservationId ? { excludeReservationId: input.excludeReservationId } : {}),
+    });
+  }
+
+  /**
+   * 订单级（单腿或多腿）配额只读检查：
+   * - `module:<module>` 按 `moduleNotionalUsd` 计一次（双腿对冲传单边名义额，绝不 2× 双扣）；
+   * - `account:<acc>` 与 `module_account:<module>:<acc>` 按每账户实际腿名义额合计校验。
+   */
+  checkOrderQuota(input: L205CheckOrderQuotaInput): L205QuotaCheckResult {
     if (!isL205ModuleKey(input.module)) {
       return {
         ok: false,
@@ -955,44 +1127,74 @@ export class L205Arbiter {
         accountMasked: '*',
         maxNotionalUsd: null,
         usedNotionalUsd: null,
-        requestedNotionalUsd: input.notionalUsd,
+        requestedNotionalUsd: input.moduleNotionalUsd ?? 0,
         remainingNotionalUsd: null,
         reason: 'L205 配额检查模块键非法',
       };
     }
-    if (typeof input.notionalUsd !== 'number' || !Number.isFinite(input.notionalUsd) || input.notionalUsd <= 0) {
+    const normalizedLegs: { venue: string; accountKey: string; symbol: string; notionalUsd: number }[] = [];
+    let legSum = 0;
+    for (const leg of input.legs) {
+      if (typeof leg.notionalUsd !== 'number' || !Number.isFinite(leg.notionalUsd) || leg.notionalUsd <= 0 || leg.notionalUsd > MAX_QUOTA_NOTIONAL_USD) {
+        return {
+          ok: false,
+          code: 'invalid_input',
+          scopeId: null,
+          module: input.module,
+          accountMasked: maskL205AccountKey(normalizeL205AccountKey(leg.venue, leg.accountKey)),
+          maxNotionalUsd: null,
+          usedNotionalUsd: null,
+          requestedNotionalUsd: leg.notionalUsd,
+          remainingNotionalUsd: null,
+          reason: 'L205 配额检查名义金额须为正有限数',
+        };
+      }
+      const v = normalizeL205Venue(leg.venue);
+      const acc = normalizeL205AccountKey(v, leg.accountKey);
+      const sym = normalizeL205Symbol(leg.symbol, v) || '*';
+      normalizedLegs.push({ venue: v, accountKey: acc, symbol: sym, notionalUsd: leg.notionalUsd });
+      legSum += leg.notionalUsd;
+    }
+    const moduleNotionalUsd = input.moduleNotionalUsd ?? legSum;
+    if (typeof moduleNotionalUsd !== 'number' || !Number.isFinite(moduleNotionalUsd) || moduleNotionalUsd <= 0 || moduleNotionalUsd > MAX_QUOTA_NOTIONAL_USD) {
       return {
         ok: false,
         code: 'invalid_input',
         scopeId: null,
         module: input.module,
-        accountMasked: maskL205AccountKey(normalizeL205AccountKey(input.venue, input.accountKey)),
+        accountMasked: normalizedLegs[0] ? maskL205AccountKey(normalizedLegs[0].accountKey) : '*',
         maxNotionalUsd: null,
         usedNotionalUsd: null,
-        requestedNotionalUsd: input.notionalUsd,
+        requestedNotionalUsd: moduleNotionalUsd,
         remainingNotionalUsd: null,
-        reason: 'L205 配额检查名义金额须为正有限数',
+        reason: 'L205 配额检查策略名义金额须为正有限数',
       };
     }
-    const v = normalizeL205Venue(input.venue);
-    const acc = normalizeL205AccountKey(v, input.accountKey);
+    const firstAcc = normalizedLegs[0]?.accountKey ?? '*';
     if (this.closed || !this.db || !this.stmts) {
       return {
         ok: false,
         code: 'l205_store_unavailable',
         scopeId: null,
         module: input.module,
-        accountMasked: maskL205AccountKey(acc),
+        accountMasked: maskL205AccountKey(firstAcc),
         maxNotionalUsd: null,
         usedNotionalUsd: null,
-        requestedNotionalUsd: input.notionalUsd,
+        requestedNotionalUsd: moduleNotionalUsd,
         remainingNotionalUsd: null,
         reason: `L205 配额库不可用（fail-closed）：${this.storeError ?? '已关闭'}`,
       };
     }
     const at = this.now();
     try {
-      const check = this.checkCapsInCurrentTxn(this.stmts, input.module, acc, input.notionalUsd, at);
+      const check = this.checkCapsForOrderInCurrentTxn(
+        this.stmts,
+        input.module,
+        moduleNotionalUsd,
+        normalizedLegs,
+        at,
+        input.excludeReservationId,
+      );
       if (!check.ok) {
         return {
           ok: false,
@@ -1002,7 +1204,7 @@ export class L205Arbiter {
           accountMasked: check.accountMasked,
           maxNotionalUsd: check.maxNotionalUsd,
           usedNotionalUsd: check.usedNotionalUsd,
-          requestedNotionalUsd: roundUsd(input.notionalUsd),
+          requestedNotionalUsd: check.requestedNotionalUsd,
           remainingNotionalUsd: check.remainingNotionalUsd,
           reason: check.reason,
         };
@@ -1018,17 +1220,17 @@ export class L205Arbiter {
         code: 'l205_store_unavailable',
         scopeId: null,
         module: input.module,
-        accountMasked: maskL205AccountKey(acc),
+        accountMasked: maskL205AccountKey(firstAcc),
         maxNotionalUsd: null,
         usedNotionalUsd: null,
-        requestedNotionalUsd: input.notionalUsd,
+        requestedNotionalUsd: moduleNotionalUsd,
         remainingNotionalUsd: null,
         reason: `L205 配额读取失败（fail-closed）：${sanitizeL205Reason(error)}`,
       };
     }
   }
 
-  /** 多腿开仓预览累计配额只读校验，与 confirm 阶段的逐腿预留口径严格一致。 */
+  /** 多腿开仓预览累计配额只读校验（独立腿各自累加，适合资金费组合等多单独立调仓）。 */
   checkQuotasBatch(
     items: readonly { module: L205ModuleKey; venue: string; accountKey: string; notionalUsd: number }[],
   ): L205QuotaCheckResult {
@@ -1123,10 +1325,30 @@ export class L205Arbiter {
   }
 
   /**
-   * 同步原子预留配额槽位（BEGIN IMMEDIATE 串行防并发超扣 + TTL 过期自动回收）。
-   * 未配置任何对应上限时默认放行并登记活跃预留，保证后续新设上限可感知在途占用。
+   * 同步原子预留单腿配额槽位（BEGIN IMMEDIATE 串行防并发超扣 + TTL 过期自动回收）。
    */
   reserveQuota(input: L205ReserveQuotaInput): L205QuotaReserveResult {
+    return this.reserveOrderQuota({
+      module: input.module,
+      moduleNotionalUsd: input.notionalUsd,
+      legs: [{
+        venue: input.venue,
+        accountKey: input.accountKey,
+        symbol: input.symbol,
+        notionalUsd: input.notionalUsd,
+      }],
+      ...(input.ttlMs !== undefined ? { ttlMs: input.ttlMs } : {}),
+      ...(input.reason !== undefined ? { reason: input.reason } : {}),
+    });
+  }
+
+  /**
+   * 同步原子预留单腿或多腿配额槽位：
+   * - 在单次 BEGIN IMMEDIATE 事务中清理过期预留、按策略级一次计额 + 各账户分别计额核验全部上限；
+   * - 任一档位超限即 ROLLBACK，绝无部分预留泄漏；
+   * - 所有腿共享同一 group_id，调用 releaseQuota(reservationId) 一次性释放整笔任务预留。
+   */
+  reserveOrderQuota(input: L205ReserveOrderQuotaInput): L205QuotaReserveResult {
     if (!isL205ModuleKey(input.module)) {
       return {
         ok: false,
@@ -1136,26 +1358,48 @@ export class L205Arbiter {
         accountMasked: '*',
         maxNotionalUsd: null,
         usedNotionalUsd: null,
-        requestedNotionalUsd: input.notionalUsd,
+        requestedNotionalUsd: input.moduleNotionalUsd ?? 0,
         remainingNotionalUsd: null,
         reason: 'L205 配额预留模块键非法',
       };
     }
-    const v = normalizeL205Venue(input.venue);
-    const acc = normalizeL205AccountKey(v, input.accountKey);
-    const sym = normalizeL205Symbol(input.symbol, v) || '*';
-    if (typeof input.notionalUsd !== 'number' || !Number.isFinite(input.notionalUsd) || input.notionalUsd <= 0 || input.notionalUsd > MAX_QUOTA_NOTIONAL_USD) {
+    const normalizedLegs: { venue: string; accountKey: string; symbol: string; notionalUsd: number }[] = [];
+    let legSum = 0;
+    for (const leg of input.legs) {
+      const v = normalizeL205Venue(leg.venue);
+      const acc = normalizeL205AccountKey(v, leg.accountKey);
+      const sym = normalizeL205Symbol(leg.symbol, v) || '*';
+      if (typeof leg.notionalUsd !== 'number' || !Number.isFinite(leg.notionalUsd) || leg.notionalUsd <= 0 || leg.notionalUsd > MAX_QUOTA_NOTIONAL_USD) {
+        return {
+          ok: false,
+          code: 'invalid_input',
+          scopeId: null,
+          module: input.module,
+          accountMasked: maskL205AccountKey(acc),
+          maxNotionalUsd: null,
+          usedNotionalUsd: null,
+          requestedNotionalUsd: leg.notionalUsd,
+          remainingNotionalUsd: null,
+          reason: 'L205 配额预留名义金额须为正有限数',
+        };
+      }
+      normalizedLegs.push({ venue: v, accountKey: acc, symbol: sym, notionalUsd: leg.notionalUsd });
+      legSum += leg.notionalUsd;
+    }
+    const moduleNotionalUsd = input.moduleNotionalUsd ?? legSum;
+    const firstAcc = normalizedLegs[0]?.accountKey ?? '*';
+    if (typeof moduleNotionalUsd !== 'number' || !Number.isFinite(moduleNotionalUsd) || moduleNotionalUsd <= 0 || moduleNotionalUsd > MAX_QUOTA_NOTIONAL_USD) {
       return {
         ok: false,
         code: 'invalid_input',
         scopeId: null,
         module: input.module,
-        accountMasked: maskL205AccountKey(acc),
+        accountMasked: maskL205AccountKey(firstAcc),
         maxNotionalUsd: null,
         usedNotionalUsd: null,
-        requestedNotionalUsd: input.notionalUsd,
+        requestedNotionalUsd: moduleNotionalUsd,
         remainingNotionalUsd: null,
-        reason: 'L205 配额预留名义金额须为正有限数',
+        reason: 'L205 配额预留策略名义金额须为正有限数',
       };
     }
     const ttlMs = input.ttlMs ?? DEFAULT_QUOTA_TTL_MS;
@@ -1165,10 +1409,10 @@ export class L205Arbiter {
         code: 'invalid_input',
         scopeId: null,
         module: input.module,
-        accountMasked: maskL205AccountKey(acc),
+        accountMasked: maskL205AccountKey(firstAcc),
         maxNotionalUsd: null,
         usedNotionalUsd: null,
-        requestedNotionalUsd: input.notionalUsd,
+        requestedNotionalUsd: moduleNotionalUsd,
         remainingNotionalUsd: null,
         reason: `L205 配额预留 TTL 须在 1 ms 至 ${MAX_QUOTA_TTL_MS} ms 之间`,
       };
@@ -1179,10 +1423,10 @@ export class L205Arbiter {
         code: 'l205_store_unavailable',
         scopeId: null,
         module: input.module,
-        accountMasked: maskL205AccountKey(acc),
+        accountMasked: maskL205AccountKey(firstAcc),
         maxNotionalUsd: null,
         usedNotionalUsd: null,
-        requestedNotionalUsd: input.notionalUsd,
+        requestedNotionalUsd: moduleNotionalUsd,
         remainingNotionalUsd: null,
         reason: `L205 配额库不可用（fail-closed）：${this.storeError ?? '已关闭'}`,
       };
@@ -1192,15 +1436,26 @@ export class L205Arbiter {
     const stmts = this.stmts;
     const at = this.now();
     const expiresAt = at + Math.ceil(ttlMs);
-    const reservationId = randomUUID();
-    const scopeKey = acc === '*' ? `module:${input.module}` : `module_account:${input.module}:${acc}`;
+    const groupId = randomUUID();
     const safeReason = sanitizeL205Reason(input.reason ?? '', 120);
+    const excludeId = input.replaceReservationId ?? input.excludeReservationId;
+
+    const rowsToInsert = normalizedLegs.length > 0
+      ? normalizedLegs
+      : [{ venue: '*', accountKey: '*', symbol: '*', notionalUsd: 0 }];
 
     try {
       db.exec('BEGIN IMMEDIATE');
       try {
         stmts.purgeExpired.run(at);
-        const check = this.checkCapsInCurrentTxn(stmts, input.module, acc, input.notionalUsd, at);
+        const check = this.checkCapsForOrderInCurrentTxn(
+          stmts,
+          input.module,
+          moduleNotionalUsd,
+          normalizedLegs,
+          at,
+          excludeId,
+        );
         if (!check.ok) {
           db.exec('ROLLBACK');
           return {
@@ -1211,27 +1466,38 @@ export class L205Arbiter {
             accountMasked: check.accountMasked,
             maxNotionalUsd: check.maxNotionalUsd,
             usedNotionalUsd: check.usedNotionalUsd,
-            requestedNotionalUsd: roundUsd(input.notionalUsd),
+            requestedNotionalUsd: check.requestedNotionalUsd,
             remainingNotionalUsd: check.remainingNotionalUsd,
             reason: check.reason,
           };
         }
-        stmts.insertReservation.run(
-          reservationId,
-          scopeKey,
-          input.module,
-          v,
-          acc,
-          sym,
-          input.notionalUsd,
-          at,
-          expiresAt,
-          safeReason,
-        );
+        if (input.replaceReservationId) {
+          stmts.deleteReservation.run(input.replaceReservationId, input.replaceReservationId);
+        }
+        for (let i = 0; i < rowsToInsert.length; i++) {
+          const row = rowsToInsert[i]!;
+          const rowId = i === 0 ? groupId : `${groupId}#${i}`;
+          const scopeKey = row.accountKey === '*' ? `module:${input.module}` : `module_account:${input.module}:${row.accountKey}`;
+          const rowModuleUsd = i === 0 ? moduleNotionalUsd : 0;
+          stmts.insertReservation.run(
+            rowId,
+            groupId,
+            scopeKey,
+            input.module,
+            row.venue,
+            row.accountKey,
+            row.symbol,
+            row.notionalUsd,
+            rowModuleUsd,
+            at,
+            expiresAt,
+            safeReason,
+          );
+        }
         db.exec('COMMIT');
         return {
           ok: true,
-          reservationId,
+          reservationId: groupId,
           expiresAt,
           remainingNotionalUsd: check.remainingNotionalUsd,
           appliedScopeId: check.appliedScopeId,
@@ -1246,10 +1512,10 @@ export class L205Arbiter {
         code: 'l205_store_unavailable',
         scopeId: null,
         module: input.module,
-        accountMasked: maskL205AccountKey(acc),
+        accountMasked: maskL205AccountKey(firstAcc),
         maxNotionalUsd: null,
         usedNotionalUsd: null,
-        requestedNotionalUsd: input.notionalUsd,
+        requestedNotionalUsd: moduleNotionalUsd,
         remainingNotionalUsd: null,
         reason: `L205 配额写入失败（fail-closed）：${sanitizeL205Reason(error)}`,
       };
@@ -1259,10 +1525,22 @@ export class L205Arbiter {
   releaseQuota(reservationId: string): boolean {
     if (!reservationId || this.closed || !this.stmts) return false;
     try {
-      const result = this.stmts.deleteReservation.run(reservationId);
+      const result = this.stmts.deleteReservation.run(reservationId, reservationId);
       return Number(result.changes) > 0;
     } catch (error) {
       this.log(`l205-arbiter: 释放预留 ${reservationId.slice(0, 8)} 失败：${sanitizeL205Reason(error)}`);
+      return false;
+    }
+  }
+
+  extendQuota(reservationId: string, ttlMs = DEFAULT_QUOTA_TTL_MS): boolean {
+    if (!reservationId || this.closed || !this.stmts) return false;
+    if (typeof ttlMs !== 'number' || !Number.isFinite(ttlMs) || ttlMs < 1 || ttlMs > MAX_QUOTA_TTL_MS) return false;
+    try {
+      const at = this.now();
+      const result = this.stmts.extendReservation.run(at + Math.ceil(ttlMs), reservationId, reservationId, at);
+      return Number(result.changes) > 0;
+    } catch {
       return false;
     }
   }

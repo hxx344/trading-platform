@@ -189,6 +189,7 @@ export interface OptionsL205OrderCheck {
   readonly action: 'open' | 'close';
   readonly notionalUsd: number | null;
   readonly reserve: boolean;
+  readonly ttlMs?: number;
 }
 export interface OptionsL205Claim {
   readonly venue: 'bybit';
@@ -337,6 +338,13 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   const state = restore(store.load(), uid);
   const plans = new Map<string, SavedPlan>();
   const workers = new Map<string, Promise<void>>();
+  const taskL205Releases = new Map<string, () => void>();
+  const releaseTaskL205Quota = (taskId: string): void => {
+    const release = taskL205Releases.get(taskId);
+    if (!release) return;
+    taskL205Releases.delete(taskId);
+    try { release(); } catch { /* best effort */ }
+  };
   const wakers = new Map<string, Set<() => void>>();
   let positions: { rows: Position[]; at: number } | null = null;
   let positionsError: string | null = null;
@@ -1235,21 +1243,35 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         } } : {}),
       };
       if (taker) takerPreflight(task);
+      let releaseL205Quota: (() => void) | undefined;
       if (plan.operation === 'open' && plan.hedge && checkL205Order) {
-        checkL205Order({
+        const releaseFn = checkL205Order({
           venue: 'bybit',
           accountId: uid,
           symbol: plan.hedge.symbol,
           action: 'open',
           notionalUsd: plan.hedge.notionalUsd !== null && Number.isFinite(plan.hedge.notionalUsd) && plan.hedge.notionalUsd > 0 ? plan.hedge.notionalUsd : null,
-          reserve: false,
+          reserve: true,
+          ttlMs: Math.max(60_000, settings.orderTimeoutMs + 60_000),
         });
+        if (typeof releaseFn === 'function') releaseL205Quota = releaseFn;
       }
-      state.tasks[id] = task;
-      if (plan.operation === 'open' && (!hasAnyTracked() || state.pmBaseline === null)) state.pmBaseline = openingBaseline;
-      // The week is used in the same write that admits the task: a restart never opens twice in one week.
-      if (scheduled) Object.assign(state.schedule, { lastOpenWeek: isoWeek(accepted), lastError: null });
-      save(editor && (() => editor.record({ kind: 'options-task', id }, taskResponse(task), accepted)));
+      const prevBaseline = state.pmBaseline;
+      const prevSchedule = scheduled ? { ...state.schedule } : null;
+      try {
+        state.tasks[id] = task;
+        if (plan.operation === 'open' && (!hasAnyTracked() || state.pmBaseline === null)) state.pmBaseline = openingBaseline;
+        // The week is used in the same write that admits the task: a restart never opens twice in one week.
+        if (scheduled) Object.assign(state.schedule, { lastOpenWeek: isoWeek(accepted), lastError: null });
+        save(editor && (() => editor.record({ kind: 'options-task', id }, taskResponse(task), accepted)));
+        if (releaseL205Quota) taskL205Releases.set(id, releaseL205Quota);
+      } catch (error) {
+        delete state.tasks[id];
+        state.pmBaseline = prevBaseline;
+        if (prevSchedule) Object.assign(state.schedule, prevSchedule);
+        try { releaseL205Quota?.(); } catch { /* best effort */ }
+        throw error;
+      }
       try { onTaskAccepted?.(task); } catch (error) { log(`期权任务已受理回调失败：${describe(error)}`); }
       announce(task);
       const worker = locked(() => runTask(id)).finally(() => workers.delete(id));
@@ -2032,7 +2054,6 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   async function runHedge(task: Task): Promise<void> {
     const hedge = task.hedge;
     if (!hedge || hedge.status !== 'pending') return;
-    let releaseL205Quota: (() => void) | undefined;
     try {
       if (task.stopRequested || shutdown) { touchHedge(task, { status: 'skipped', message: '任务已停止，未下 BTC 永续单' }); return; }
       const entries = Object.values(state.journal).filter(entry => entry.taskId === task.id);
@@ -2051,16 +2072,15 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       if (price === null) { touchHedge(task, { ...read, status: 'skipped', message: 'BTCUSDT 永续没有可用的对手价，未下单' }); return; }
       checkStop(task);
       if (checkL205Order) {
-        const notional = Number(sizing.orderQty) * Number(price);
-        const releaseFn = checkL205Order({
+        // 已成交期权的减险对冲：保留同账户 BTCUSDT 标的 L205 冲突核对，绝不受开仓配额拒单（L084/L227）
+        checkL205Order({
           venue: 'bybit',
           accountId: uid,
           symbol: hedge.symbol,
-          action: 'open',
-          notionalUsd: Number.isFinite(notional) && notional > 0 ? notional : null,
-          reserve: true,
+          action: 'close',
+          notionalUsd: null,
+          reserve: false,
         });
-        if (typeof releaseFn === 'function') releaseL205Quota = releaseFn;
       }
       touchHedge(task, { ...read, orderQty: sizing.orderQty, price, status: 'sending', message: sizing.note, note: sizing.note, createdAt: now(), reconciliation: restoreHedgeEvidence(hedge) }); // Durable before it can exist.
       log(`期权任务 ${task.id}：期权成交 ${optionQty}，BTC 永续 ${hedge.side} ${sizing.orderQty}（目标 ${sizing.targetQty}，已持有 ${held}），IOC 限价 ${price}`);
@@ -2082,10 +2102,6 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       log(`期权任务 ${task.id} 的 BTC 永续步骤中断：${describe(error)}`);
       // Still pending: nothing was sent. Otherwise an order may exist and reconciliation keeps reading it.
       if (hedge.status === 'pending') try { touchHedge(task, { status: 'skipped', message: `未下 BTC 永续单：${describe(error)}` }); } catch (failure) { log(`期权任务 ${task.id} 的 BTC 永续状态无法保存：${describe(failure)}`); }
-    } finally {
-      if (releaseL205Quota && !hedgeOpen(hedge)) {
-        try { releaseL205Quota(); } catch { /* best effort */ }
-      }
     }
   }
 
@@ -2286,7 +2302,10 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     if (error) task.error = error;
     save();
     announce(task);
-    if (!isActive(task.status)) try { onTaskFinished?.(task); } catch (failure) { log(`期权任务结束回调失败：${describe(failure)}`); }
+    if (!isActive(task.status)) {
+      releaseTaskL205Quota(id);
+      try { onTaskFinished?.(task); } catch (failure) { log(`期权任务结束回调失败：${describe(failure)}`); }
+    }
   }
 
   /** One Feishu message per task and status: accepted, needs a human, and each end state. */
@@ -2636,6 +2655,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     shutdown = true;
     for (const task of Object.values(state.tasks)) if (isActive(task.status) && workers.has(task.id)) stopTask(task.id);
     await Promise.allSettled([...workers.values(), tail]);
+    for (const taskId of [...taskL205Releases.keys()]) releaseTaskL205Quota(taskId);
   }
 
   // ---- views -----------------------------------------------------------------------------------------------------

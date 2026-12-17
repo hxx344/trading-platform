@@ -202,7 +202,7 @@ function nativeVenueMarket(market: VenueMarketSource): NativeVenueMarket {
 }
 
 /** Builds the connectors and the executor on an open store and takes the writer lease. */
-export async function wireService(config: ServiceConfig, secrets: ServiceSecrets, store: ReturnType<typeof openStore>, { fetchImpl, now = Date.now, log = (line: string) => process.stderr.write(`${line}\n`), leaseWaitMs = LEASE_WAIT_MS, oil, getOilRules, variationalConnector, hyperliquidConnector, venueConnectors = [], enableNativeSpreads, syncVariationalAccount, syncHyperliquidAccount, syncVenueAccounts, configuredExternalVenues, checkExternalNativeConflict, checkExternalConflict, fundingQuote }: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response>; now?: () => number; log?: (line: string) => void; leaseWaitMs?: number; oil?: OilRuntime; getOilRules?: () => OilRulesRuntime | undefined; variationalConnector?: VenueConnector; hyperliquidConnector?: VenueConnector; venueConnectors?: readonly VenueConnector[]; enableNativeSpreads?: boolean; syncVariationalAccount?: (executor: Executor) => void; syncHyperliquidAccount?: (executor: Executor) => void; syncVenueAccounts?: (executor: Executor) => void; configuredExternalVenues?: () => readonly Venue[]; fundingQuote?: FundingQuoteReader; checkExternalNativeConflict?: (symbol: string, venues: readonly Venue[]) => void; checkExternalConflict?: (request: ExternalConflictCheck) => void } = {}): Promise<ServiceWiring> {
+export async function wireService(config: ServiceConfig, secrets: ServiceSecrets, store: ReturnType<typeof openStore>, { fetchImpl, now = Date.now, log = (line: string) => process.stderr.write(`${line}\n`), leaseWaitMs = LEASE_WAIT_MS, oil, getOilRules, variationalConnector, hyperliquidConnector, venueConnectors = [], enableNativeSpreads, syncVariationalAccount, syncHyperliquidAccount, syncVenueAccounts, configuredExternalVenues, checkExternalNativeConflict, checkExternalConflict, fundingQuote }: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response>; now?: () => number; log?: (line: string) => void; leaseWaitMs?: number; oil?: OilRuntime; getOilRules?: () => OilRulesRuntime | undefined; variationalConnector?: VenueConnector; hyperliquidConnector?: VenueConnector; venueConnectors?: readonly VenueConnector[]; enableNativeSpreads?: boolean; syncVariationalAccount?: (executor: Executor) => void; syncHyperliquidAccount?: (executor: Executor) => void; syncVenueAccounts?: (executor: Executor) => void; configuredExternalVenues?: () => readonly Venue[]; fundingQuote?: FundingQuoteReader; checkExternalNativeConflict?: (symbol: string, venues: readonly Venue[], action?: 'open' | 'close') => void; checkExternalConflict?: (request: ExternalConflictCheck) => (() => void) | void } = {}): Promise<ServiceWiring> {
   const budget = new RequestBudget({ ...config.budget, now });
   const client = new AsterClient({ budget, ...(fetchImpl ? { fetchImpl } : {}) });
   // With oil or Variational / screener, enable native spreads and register available connectors.
@@ -1046,6 +1046,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
         ...(oilBinanceKey ? { readLocalL205: () => readLocalVenueL205(store.db, oilBinanceKey, 'binance') } : {}),
         peerBusySymbols: l205.apyxPeerBusySymbols,
         platformConflictCheck: l205.apyxPlatformConflictCheck,
+        platformQuotaCheck: l205.apyxPlatformQuotaCheck,
         ...apyxOptions,
       }, {
         log: line => process.stderr.write(`${line}\n`),
@@ -1164,6 +1165,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
       ...(apyxRef?.walletAddresses() ?? []),
     ],
     externalOilConflicts: l205.exdivExternalOilConflicts,
+    checkL205Quota: l205.exdivQuotaCheck,
     log: line => process.stderr.write(`${line}\n`),
     notify: (category, text) => notifier.notify(text, category),
     ...exdivArbOptions,

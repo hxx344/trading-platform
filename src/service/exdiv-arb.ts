@@ -7,7 +7,7 @@ import { createBinanceConnector } from '../live/binance.ts';
 import type { FetchLike } from '../live/http.ts';
 import type { LiveCredentials } from '../live/values.ts';
 import { createExDivAccounts } from '../exdiv-arb/accounts.ts';
-import { createExDivEngine, type ExDivBinanceAdapter, type ExDivEngine } from '../exdiv-arb/executor.ts';
+import { createExDivEngine, type ExDivBinanceAdapter, type ExDivEngine, type ExDivL205QuotaCheck } from '../exdiv-arb/executor.ts';
 import { createHlXyzClient } from '../exdiv-arb/hl-xyz-client.ts';
 import { createExDivMarketFeed } from '../exdiv-arb/market-feed.ts';
 import { createExDivScheduler } from '../exdiv-arb/scheduler.ts';
@@ -26,7 +26,9 @@ export interface ExDivArbServiceOptions {
   now?: () => number;
   intervalMs?: number;
   otherWallets?: () => readonly string[];
-  externalOilConflicts?: (symbols: readonly string[]) => string[];
+  externalOilConflicts?: (symbols: readonly string[], action?: 'open' | 'close') => string[];
+  /** 平台级 L205 跨策略名义配额仲裁（仅拦截实盘开仓，平仓豁免）。 */
+  checkL205Quota?: (input: ExDivL205QuotaCheck) => (() => void) | void;
   /** 是否在复用 oil Binance 实盘开仓前执行远端 Binance 持仓与挂单 L205 检查（默认 true；离线预览可设 false）。 */
   checkRemoteBinanceL205?: boolean;
   notify?: (category: 'exdiv-arb-fault' | 'exdiv-arb-progress', text: string) => void;
@@ -159,6 +161,7 @@ export function openExDivArb(options: ExDivArbServiceOptions): ExDivArbManager {
     ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
     now,
     ...(options.externalOilConflicts ? { externalOilConflicts: options.externalOilConflicts } : {}),
+    ...(options.checkL205Quota ? { checkL205Quota: options.checkL205Quota } : {}),
     ...(remoteOilConflicts ? { remoteOilConflicts } : {}),
     ...(options.notify ? { notify: options.notify } : {}),
     log,

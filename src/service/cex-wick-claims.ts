@@ -17,11 +17,30 @@ import {
 } from '../cex-wick/claims.ts';
 import { venueSymbolKey, type CatchVenueId, type VenueSymbolKey } from '../cex-wick/venues/types.ts';
 import { sanitizeErrorText } from '../cex-wick/types.ts';
-import type { L205BusySymbolsResult, L205ConflictCheckResult } from './l205-arbiter.ts';
+import type {
+  L205BusySymbolsResult,
+  L205CheckOrderQuotaInput,
+  L205ConflictCheckResult,
+  L205OrderQuotaLeg,
+  L205QuotaCheckResult,
+  L205QuotaReserveResult,
+  L205ReserveOrderQuotaInput,
+} from './l205-arbiter.ts';
 
 export interface WickPlatformL205Arbiter {
   checkSymbolConflict(requesterModule: 'cex-wick', venue: string, accountKey: string, symbol: string): L205ConflictCheckResult;
   listBusySymbols(requesterModule: 'cex-wick', venue: string, accountKey?: string): L205BusySymbolsResult;
+  checkOrderQuota?(input: L205CheckOrderQuotaInput): L205QuotaCheckResult;
+  reserveOrderQuota?(input: L205ReserveOrderQuotaInput): L205QuotaReserveResult;
+  releaseQuota?(reservationId: string): boolean;
+  extendQuota?(reservationId: string, ttlMs?: number): boolean;
+  checkStoreHealth?(): { ok: true } | { ok: false; code: 'l205_store_unavailable'; reason: string };
+}
+
+export interface WickQuotaBudgetSpec {
+  readonly moduleNotionalUsd: number;
+  readonly legs: readonly L205OrderQuotaLeg[];
+  readonly excludeReservationId?: string;
 }
 
 export interface WickClaimLocalByVenue {
@@ -35,6 +54,7 @@ export interface WickClaimArbiterDeps {
   scope?: () => { oilBinance: boolean; platformGate: boolean; platformBitget: boolean };
   platformArbiter?: WickPlatformL205Arbiter;
   accountKeys?: () => { binance?: string; gate?: string; bitget?: string };
+  quotaBudget?: () => WickQuotaBudgetSpec | null;
   log(line: string): void;
   alert(text: string): void;
 }
@@ -160,6 +180,26 @@ export class WickClaimArbiter {
       this.deps.log(`cex-wick: ${message}`);
       return { granted: [], denied: unique.map(key => ({ key, reason: message })) };
     }
+    const checkNewClaimQuota = (): string | null => {
+      const platform = this.deps.platformArbiter;
+      if (!platform) return null;
+      const budget = this.deps.quotaBudget?.() ?? null;
+      if (budget && platform.checkOrderQuota) {
+        const res = platform.checkOrderQuota({
+          module: 'cex-wick',
+          moduleNotionalUsd: budget.moduleNotionalUsd,
+          legs: budget.legs,
+          ...(budget.excludeReservationId ? { excludeReservationId: budget.excludeReservationId } : {}),
+        });
+        return res.ok ? null : res.reason;
+      }
+      if (platform.checkStoreHealth) {
+        const health = platform.checkStoreHealth();
+        return health.ok ? null : health.reason;
+      }
+      return null;
+    };
+
     const granted: VenueSymbolKey[] = [];
     const denied: WickClaimDenial[] = [];
     for (const key of unique) {
@@ -171,7 +211,7 @@ export class WickClaimArbiter {
       if (!parsed) continue;
       let conflict: string | null;
       try {
-        conflict = this.lookupLocal(local, parsed.venue, parsed.symbol);
+        conflict = this.lookupLocal(local, parsed.venue, parsed.symbol) ?? checkNewClaimQuota();
       } catch (cause) {
         const message = `同账户占用核对失败（L205 fail-closed）：${sanitizeErrorText(cause, 160)}`;
         this.deps.log(`cex-wick: ${message}`);

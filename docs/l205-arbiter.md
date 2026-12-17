@@ -7,8 +7,8 @@
 ### 1.1 用户可见行为变化
 
 - **跨策略标的占用统一仲裁**：原先分散在 `src/service/main.ts`、`src/service/cex-wick-claims.ts`、`src/apyx/l205-coordinator.ts` 中的点对点互锁收敛到平台级 `L205Arbiter`，并补齐 **`crossex`**、**`options`**、**`fundingbook`** 与 **`oil`/`hynix`/`goldoil`** 双腿执行器双向互锁，全部 8 类执行域在同一 `(venue, accountKey, symbol)` 上自动互斥。
-- **Fail-Closed 故障阻断**：任一已注册 L205 提供方读取抛错、状态库降级、账户锁缺失或初始化未核实时，默认拒绝同账户（或全局）新开仓/发单请求，返回明确冲突来源与脱敏原因，不静默放行。
-- **跨策略名义配额仲裁**：新增单策略、账户级或「策略 + 账户」三档名义配额上限（`maxNotionalUsd`）。默认不配置任何上限时**不额外拦截已有策略**；配置后在开仓前同步预留并防并发超扣，超限时明确拒单并给出剩余额度。减险/平仓单（`close` / `reduce`）不受开仓配额阻断（守 L084）。
+- **Fail-Closed 故障阻断与 L084 平仓保护**：开仓路径下任一已注册 L205 提供方读取抛错、状态库降级、畸形合约锁、账户锁缺失或初始化未核实时，默认拒绝同账户（或全局）新开仓/发单请求，返回明确冲突来源与脱敏原因，不静默放行；减险平仓（`action='close'`）与已成交期权的永续对冲仍核查同账户实际占标与明确共享该账户的异常状态，但绝不被无关模块的全局故障或开仓配额阻断（守 L084 / L227）。
+- **跨策略名义配额仲裁（8 域全覆盖）**：新增单策略、账户级或「策略 + 账户」三档名义配额上限（`maxNotionalUsd`）。默认不配置任何上限时**不额外拦截已有策略**；配置后覆盖全部 8 类执行域（含 `oil`/`hynix`/`goldoil`、`native-spread`、`cex-wick`、`apyx`、`exdiv-arb`、`crossex`、`options`、`fundingbook`），在预览/开仓前同步预留并防并发超扣（跨所双腿对冲按策略级计一次单边名义、各账户分腿计各自实际名义，绝不 2× 双扣），事务回滚或任务终态时主动释放预留。减险/平仓单（`close` / `reduce`）不受开仓配额阻断（守 L084）。
 - **受控只读与配额接口**：新增 `GET /api/risk/l205`（全字段脱敏，供页面总览与驾驶舱读取）与 `POST /api/risk/l205/quotas`（设置/清除名义配额上限），均仅对登录页面会话开放，只读 API 令牌一律返回 `403 read_only`。
 
 ### 1.2 影响面
@@ -25,7 +25,8 @@
   - `src/crossex/service.ts`、`src/crossex/execution.ts`：新增纯本地只读 `l205Claims()` 与开仓前 `checkL205` 钩子（不动 RPI 挂单/撤单/IOC 对冲/恢复状态机）。
   - `src/options/engine.ts`、`src/service/options.ts`：新增纯本地只读 `l205Claims()` 与开仓/永续对冲前 `checkL205Order` 钩子。
   - `src/fundingbook/engine.ts`、`src/service/fundingbook.ts`：新增纯本地只读 `l205Claims()` 与 `round()` 落盘前 `checkL205Order` 钩子。
-  - `src/legs/executor.ts`、`src/executor.ts`：新增可选 `checkExternalConflict` 钩子覆盖 `oil`/`hynix`/`goldoil` 预览与确认阶段，不新增任何跨层依赖（通过 `test/architecture.test.ts`）。
+  - `src/legs/executor.ts`、`src/legs/acceptance.ts`、`src/executor.ts`、`src/native-spread/executor-runtime.ts`、`src/native-spread/execution-module.ts`：新增可选 `checkExternalConflict` 钩子覆盖 `oil`/`hynix`/`goldoil`/`native` 预览（含名义配额只读校验）与确认阶段（写事务失败/四腿第 2 组失败自动回滚预留，终态/人工确认释放预留），`native` 冲突检查透传 `action` 守 L084，不新增跨层依赖（通过 `test/architecture.test.ts`）。
+  - `src/exdiv-arb/executor.ts`、`src/service/exdiv-arb.ts`、`src/apyx/exec-engine.ts`、`src/apyx/flash-loop-engine.ts`：补齐实盘开仓名义配额与坏库 fail-closed 拦截（平仓/减杠杆/对冲豁免）。
 - **独立数据库**：`<data-dir>/l205-arbiter.sqlite`（`CREATE TABLE IF NOT EXISTS`，WAL + `journal_size_limit=4194304`），不修改 `executor-live.sqlite` 或其他任何既有业务库表结构。
 - **未触碰目录/文件**：`web/`、`deploy/`、`src/security/`、`src/sessions.ts`、`src/login-password.ts`、`src/service/global-risk.ts`、`src/service/kill-switch.ts`、`src/service/service-log.ts`、`src/service/metrics-history.ts`。
 
@@ -70,14 +71,14 @@
 
 | 执行域 | 提供方键 | 占用声明来源 | 发单前仲裁点 | 异常 / 未决 fail-closed | 原有 L205 语义保留 |
 | --- | --- | --- | --- | --- | --- |
-| 原油 / 海力士 / 金油 | `oil`（覆盖 `oil`/`hynix`/`goldoil`） | `executor-live.sqlite` 非 native `locks`、`oil-rules.sqlite` 活跃/持仓/待核实规则 | `legs/executor.ts` `planPair`、`previewRebalance`、`confirm`/`confirmFourLeg` | `oil-rules` 不可用时对 oil 账户 fail-closed | 保留 `locks`、`checkHynixRebalance` 与四腿确认原子事务 |
-| 原生跨所 | `native-spread` | `executor-live.sqlite` `native` 锁、`native_spread_rules (ended=0)` | `prepareNative`、`startNative`、`checkManualOwnership`、`confirm` 配额 | 规则 JSON 损坏或缺少 `symbol` 时抛错触发全局 fail-closed | 保留 `cex_wick_starting` / `cex_wick_busy` / `apyx_busy` / `exdiv_arb_busy` 409 错误码 |
-| CEX 接针 | `cex-wick` | `WickClaimArbiter` 持仓/挂单占用 + `busySymbols()`（Binance/Gate/Bitget） | `WickClaimArbiter.decide` / `lookupLocal` / `localBlocked` / `localSnapshot` | `isStartingOrUnverified()` 时对复用/活跃账户 `status='unknown'` fail-closed | 保留 Gate+Bitget 共享 oil Binance 引用计数、`ready` 重叠告警与 `shrinkTo(preserveVenues)` |
-| Apyx（STRC/Morpho） | `apyx` | `ApyxManager.l205Status()`（CoW + Flash-Loop `busySymbols` 与绑定账户） | `ApyxL205Coordinator.checkExternalConflict`（覆盖 `beginActivation`/`commitActivation`/`evaluateAccountSnapshot`/`verifyAccount`） | CoW 或 Flash-Loop 降级/账本离线时对绑定 Binance 账户 `status='degraded'` fail-closed | 保留双引擎共享 STRCUSDT 子账本、按账户串行对冲队列与 `computeSafeCloseShortCap` |
-| 除息套利 | `exdiv-arb` | `ExDivArbManager.busySymbols()`（复用 oil Binance 的活跃持仓/在途任务/待核异常） | `exdivExternalOilConflicts`（`ExDivEngine` 实盘开仓前 L205 校验） | `exdiv-arb.sqlite` 降级时对共享 oil Binance `status='degraded'` fail-closed | 保留远端 Binance 持仓/挂单核查与 HL-XYZ 签名器隔离 |
+| 原油 / 海力士 / 金油 | `oil`（覆盖 `oil`/`hynix`/`goldoil`） | `executor-live.sqlite` 非 native `locks`（按前 3 冒号解析保留 HIP-3 `XYZ:NVDA`）、`oil-rules.sqlite` 活跃/持仓/待核实规则 | `legs/executor.ts` `planPair`/`previewRebalance`/`previewFourLeg` 预览配额与 `confirm`/`confirmFourLeg` 事务预留（失败回滚、终态释放） | `oil-rules` 不可用或 `locks` 含畸形锁行时 fail-closed | 保留 `locks`、`checkHynixRebalance` 与四腿确认原子事务；平仓不受无关模块故障与开仓配额阻断 |
+| 原生跨所 | `native-spread` | `executor-live.sqlite` `native` 锁（完整保留 `hl-xyz` 含冒号标的）、`native_spread_rules (ended=0)` | `prepareNative`、`startNative`、`checkManualOwnership`（透传 `action`）、预览/确认配额预留 | 规则 JSON 损坏、缺少 `symbol` 或 `locks` 畸形时触发 fail-closed | 保留 `cex_wick_starting` / `cex_wick_busy` / `apyx_busy` / `exdiv_arb_busy` 409 错误码与 L084 平仓豁免 |
+| CEX 接针 | `cex-wick` | `WickClaimArbiter` 持仓/挂单占用 + `busySymbols()`（Binance/Gate/Bitget） | 实盘 `start`/`saveConfig` 按会话总预算 `maxTotalNotionalUsd` 原子预留配额并心跳续期（因单笔远档挂单在 worker 线程内高速改价，采用会话级预算预留 + `WickClaimArbiter.decide` 新标复核上限与坏库 fail-closed）；已占标回平豁免 | `isStartingOrUnverified()` 时对复用/活跃账户 `status='unknown'` fail-closed；坏库时拒绝新标占用 | 保留 Gate+Bitget 共享 oil Binance 引用计数、`ready` 重叠告警与 `shrinkTo(preserveVenues)` |
+| Apyx（STRC/Morpho） | `apyx` | `ApyxManager.l205Status()`（CoW + Flash-Loop `busySymbols` 与绑定账户） | `ApyxL205Coordinator` 激活校验（`beginActivation`/`commitActivation`）+ CoW 买单梯队预检与下单预留 + Flash-Loop 开仓预检与广播前原子预留（卖单/还款/减杠杆/平空豁免） | CoW 或 Flash-Loop 降级/账本离线或配额库不可用时 fail-closed | 保留双引擎共享 STRCUSDT 子账本、按账户串行对冲队列与 `computeSafeCloseShortCap` |
+| 除息套利 | `exdiv-arb` | `ExDivArbManager.busySymbols()`（复用 oil Binance 的活跃持仓/在途任务/待核异常） | `exdivExternalOilConflicts`（透传 `action`）+ `exdivQuotaCheck` 实盘开仓预览只读校验与确认事务预留（事务失败回滚、执行结束释放；平仓豁免） | `exdiv-arb.sqlite` 或配额库降级时对共享 oil Binance fail-closed | 保留远端 Binance 持仓/挂单核查与 HL-XYZ 签名器隔离 |
 | CrossEx | `crossex` | `CrossExService.l205Claims()`（Gate/CrossEx 同 UID `KORUUSDT` 持仓/任务/挂单/杠杆） | `command('start')`、`command('control','resume')`、`executeBatch` 开仓前（FOK & RPI） | 账本不可写或同 UID 账户锁缺失时对 `gate` & `gate-crossex` fail-closed | 不阻断平仓与已成首腿的即时对冲，不动 RPI 撤单与恢复状态机 |
-| 期权 | `options` | `OptionsEngine.l205Claims()`（Bybit `BTCUSDT` 永续对冲及活跃期权任务） | `startTask`（带永续对冲的开仓任务）、`runHedge`（发永续 IOC 前） | 已配置但尚未启动成功或对账异常且有未决永续对冲时对 Bybit UID fail-closed | 永续对冲被拒时按 `pending -> skipped` 优雅收敛，不破坏期权腿结清 |
-| 资金费组合 | `fundingbook` | `FundingBookEngine.l205Claims()`（多所多账户活跃仓位与 `solving` 在途求解） | `round()` 最终 `commitRound` 前（最后一次 `await` 之后同步核对） | 账本/参数处于恢复阻断或库打开失败时 `status='degraded'` fail-closed | 冲突或配额不足时抛出 `FundingBookError(409, 'l205_conflict')` 并保留原账本不落盘 |
+| 期权 | `options` | `OptionsEngine.l205Claims()`（Bybit `BTCUSDT` 永续对冲及活跃期权任务） | `startTask` 受理开仓前原子预留配额（任务结束释放）；已成交后 `runHedge` 仅做同账户 `BTCUSDT` L205 占标检查，免受开仓配额阻断（L084/L227） | 已配置但尚未启动成功或对账异常且有未决永续对冲时对 Bybit UID fail-closed | 已成交期权不会被开仓配额打断导致裸露 Delta 敞口，不破坏期权腿结清 |
+| 资金费组合 | `fundingbook` | `FundingBookEngine.l205Claims()`（多所多账户活跃仓位与 `solving` 在途求解） | `round()` 最终 `commitRound` 前（最后一次 `await` 之后同步核对并单事务原子预留） | 账本/参数处于恢复阻断或库打开失败时 `status='degraded'` fail-closed | 冲突或配额不足时抛出 `FundingBookError(409, 'l205_conflict')` 并保留原账本不落盘 |
 
 ---
 
@@ -86,14 +87,14 @@
 - SQLite 配置：`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA journal_size_limit=4194304;`
 - 表结构（均为 `CREATE TABLE IF NOT EXISTS`）：
   - `l205_quotas(scope_key PRIMARY KEY, scope_id UNIQUE, scope_kind, module_key, venue, account_key, max_notional_usd, updated_at)`
-  - `l205_reservations(reservation_id PRIMARY KEY, scope_key, module_key, venue, account_key, symbol, notional_usd, created_at, expires_at, reason)`
-- **三档作用域**：
-  1. 策略级：`module:<module>`
-  2. 账户级（跨策略共享）：`account:<normalizedAccountKey>`
-  3. 策略 + 账户级：`module_account:<module>:<normalizedAccountKey>`
+  - `l205_reservations(reservation_id PRIMARY KEY, group_id, scope_key, module_key, venue, account_key, symbol, notional_usd, module_notional_usd, created_at, expires_at, reason)`
+- **三档作用域与多腿去重口径**：
+  1. 策略级：`module:<module>`（按 `SUM(module_notional_usd)` 统计；跨所双腿/套利单只在首行记录单边 `module_notional_usd`，绝不因多腿而 2× 重复累加）
+  2. 账户级（跨策略共享）：`account:<normalizedAccountKey>`（按每账户实际挂腿 `SUM(notional_usd)` 统计）
+  3. 策略 + 账户级：`module_account:<module>:<normalizedAccountKey>`（按该策略在该账户实际挂腿 `SUM(notional_usd)` 统计）
 - **防并发超扣与防孤儿锁**：
-  - `reserveQuota` 在单次同步 `BEGIN IMMEDIATE ... COMMIT` 事务内完成：清理过期预留（`expires_at <= now`）→ 汇总全部适用档位的活跃预留总额 → 任一档位超限即 `ROLLBACK` 并返回 `{ ok: false, code: 'l205_quota_exceeded', remainingNotionalUsd, reason }` → 通过则原子写入带 TTL 的预留记录。
-  - `releaseQuota(reservationId)` 显式释放槽位；若进程崩溃或未决，TTL 到期后自动回收，避免永久孤儿锁。
+  - `reserveQuota` / `reserveOrderQuota` 在单次同步 `BEGIN IMMEDIATE ... COMMIT` 事务内完成：清理过期预留（`expires_at <= now`）→ 汇总全部适用档位的活跃预留总额 → 任一档位超限即 `ROLLBACK` 并返回 `{ ok: false, code: 'l205_quota_exceeded', remainingNotionalUsd, reason }` → 通过则原子写入共享 `group_id` 且带 TTL 的预留记录。
+  - `releaseQuota(reservationId)` 按 `group_id` 一次性释放整笔任务预留；事务回滚或任务终态时主动释放，若进程崩溃或未决，TTL 到期后自动回收，避免永久孤儿锁。
 
 ---
 

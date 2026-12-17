@@ -1,4 +1,4 @@
-import type { Venue } from '../contracts.ts';
+import type { Action, Venue } from '../contracts.ts';
 import type { ExecutionEntryBinding, ExecutionEntryContext, ExecutionEntryModule } from '../execution-entry-contracts.ts';
 import type { TradeRequestStatusReader } from '../trade-request.ts';
 import { createNativeExecution } from './executor-runtime.ts';
@@ -9,7 +9,7 @@ export interface NativeExecutionOptions {
   /** The process that owns native-spread accounts lends its rule journal to the execution entry. */
   nativeRules?: typeof createNativeRules;
   /** Optional L205 reverse collision guard (e.g. cex-wick sharing the same Binance / Bitget account). */
-  checkExternalNativeConflict?: (symbol: string, venues: readonly Venue[]) => void;
+  checkExternalNativeConflict?: (symbol: string, venues: readonly Venue[], action?: Action) => void;
 }
 
 export function createNativeExecutionModule({ store, connectors, environment }: ExecutionEntryContext, { nativeRules, checkExternalNativeConflict }: NativeExecutionOptions) {

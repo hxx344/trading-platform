@@ -3,8 +3,10 @@
 // 统一接入 L205Arbiter，保持 main.ts 极简接线并 100% 保留原有细粒度 L205 语义与错误码兼容。
 import type { DatabaseSync } from 'node:sqlite';
 import { APYX_HEDGE_SYMBOL } from '../apyx/contracts.ts';
-import { accountKey, ContractError, HYNIX_SYMBOLS, OIL_SYMBOLS, type AccountBinding, type Venue } from '../contracts.ts';
+import type { ApyxL205QuotaCheckInput, ApyxL205QuotaCheckResult } from '../apyx/l205-coordinator.ts';
+import { accountKey, ContractError, HYNIX_SYMBOLS, OIL_SYMBOLS, type AccountBinding, type Action, type Venue } from '../contracts.ts';
 import type { CrossExL205CheckInput, CrossExService } from '../crossex/service.ts';
+import type { ExDivL205QuotaCheck } from '../exdiv-arb/executor.ts';
 import type { FundingBookL205OrderCheck } from '../fundingbook/engine.ts';
 import type { ExternalConflictCheck } from '../legs/executor.ts';
 import type { OptionsL205OrderCheck } from '../options/engine.ts';
@@ -50,12 +52,14 @@ export interface L205Wiring {
     snapshot(): unknown;
     updateQuota(body: unknown): unknown;
   };
-  readonly checkExternalNativeConflict: (symbol: string, venues: readonly Venue[]) => void;
-  readonly checkExternalExecutorConflict: (request: ExternalConflictCheck) => void;
+  readonly checkExternalNativeConflict: (symbol: string, venues: readonly Venue[], action?: Action) => void;
+  readonly checkExternalExecutorConflict: (request: ExternalConflictCheck) => (() => void) | void;
   readonly apyxPlatformConflictCheck: (accKey: string, symbol: string) => string | null;
+  readonly apyxPlatformQuotaCheck: (input: ApyxL205QuotaCheckInput) => ApyxL205QuotaCheckResult;
   readonly apyxPeerBusySymbols: () => ReadonlySet<string>;
   readonly cexWickPeerBusySymbols: () => ReadonlySet<string>;
-  readonly exdivExternalOilConflicts: (symbols: readonly string[]) => string[];
+  readonly exdivExternalOilConflicts: (symbols: readonly string[], action?: 'open' | 'close') => string[];
+  readonly exdivQuotaCheck: (input: ExDivL205QuotaCheck) => (() => void) | void;
   readonly crossExCheck: (input: CrossExL205CheckInput) => (() => void) | void;
   readonly optionsCheck: (input: OptionsL205OrderCheck) => (() => void) | void;
   readonly fundingBookCheck: (orders: readonly FundingBookL205OrderCheck[]) => (() => void) | void;
@@ -73,17 +77,25 @@ interface ParsedLockResource {
   symbol: string;
 }
 
+/**
+ * 严格按前 3 个冒号拆分合约锁 `${venue}:${environment}:${accountId}:${symbol}`，
+ * 完整保留含冒号的 HIP-3 标的（如 `hl-xyz:mainnet:0x...:XYZ:NVDA`）。
+ */
 function parseLockResource(resource: string): ParsedLockResource | null {
-  const idx = resource.lastIndexOf(':');
-  if (idx <= 0) return null;
-  const prefix = resource.slice(0, idx).trim();
-  const symbol = resource.slice(idx + 1).trim();
-  if (!prefix || !symbol) return null;
-  const venue = normalizeL205Venue(prefix.split(':')[0] ?? '*');
+  const match = /^([^:]+):([^:]+):([^:]+):(.+)$/.exec(resource.trim());
+  if (!match) return null;
+  const rawVenue = match[1]!.trim();
+  const rawEnv = match[2]!.trim().toLowerCase();
+  const rawAccountId = match[3]!.trim();
+  const rawSymbol = match[4]!.trim();
+  if (!rawVenue || !rawEnv || !rawAccountId || !rawSymbol) return null;
+  const venue = normalizeL205Venue(rawVenue);
+  const symbol = normalizeL205Symbol(rawSymbol, venue);
+  if (!symbol) return null;
   return {
     venue,
-    accountKey: normalizeL205AccountKey(venue, prefix),
-    symbol: normalizeL205Symbol(symbol, venue),
+    accountKey: normalizeL205AccountKey(venue, `${rawVenue}:${rawEnv}:${rawAccountId}`),
+    symbol,
   };
 }
 
@@ -114,13 +126,14 @@ function readLockRows(db: DatabaseSync): LockJobRow[] {
   }));
 }
 
-function readMainnetAccountKeys(db: DatabaseSync): Map<string, string> {
+function readAccountKeys(db: DatabaseSync): Map<string, string> {
   const map = new Map<string, string>();
   if (!hasTable(db, 'accounts')) return map;
-  const rows = db.prepare('SELECT venue, account_key FROM accounts WHERE environment = ?').all('mainnet') as Record<string, unknown>[];
+  const rows = db.prepare("SELECT venue, account_key FROM accounts ORDER BY CASE WHEN environment = 'mainnet' THEN 0 ELSE 1 END").all() as Record<string, unknown>[];
   for (const row of rows) {
     if (typeof row.venue === 'string' && typeof row.account_key === 'string') {
-      map.set(normalizeL205Venue(row.venue), row.account_key);
+      const venue = normalizeL205Venue(row.venue);
+      if (!map.has(venue)) map.set(venue, row.account_key);
     }
   }
   return map;
@@ -174,7 +187,7 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     }
     const db = sources.executorDb();
     if (db) {
-      const mapped = readMainnetAccountKeys(db).get(normVenue);
+      const mapped = readAccountKeys(db).get(normVenue);
       if (mapped) return mapped;
     }
     return '*';
@@ -184,7 +197,7 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     const normVenue = normalizeL205Venue(venue);
     const db = sources.executorDb();
     if (db) {
-      const mapped = readMainnetAccountKeys(db).get(normVenue);
+      const mapped = readAccountKeys(db).get(normVenue);
       if (mapped) return mapped;
     }
     const oilAcc = oilAccountKeyForVenue(normVenue);
@@ -210,16 +223,39 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
   arbiter.registerProvider({
     module: 'oil',
     coversModules: ['oil', 'hynix', 'goldoil'],
+    scopedAccounts(): L205AffectedAccount[] {
+      const out: L205AffectedAccount[] = [];
+      for (const acc of sources.oil()?.config.accounts ?? []) {
+        out.push({ venue: acc.venue, accountKey: accountKey(acc) });
+      }
+      const oilBin = sources.oilBinanceBinding();
+      if (oilBin && !out.some(a => a.venue === 'binance')) {
+        out.push({ venue: 'binance', accountKey: accountKey(oilBin) });
+      }
+      return out;
+    },
     read(): L205ProviderReading {
       const claims: L205Claim[] = [];
+      let malformedLockReason: string | null = null;
       const db = sources.executorDb();
       if (db) {
         for (const row of readLockRows(db)) {
-          const parsed = parseLockResource(row.resource);
-          if (!parsed) continue;
           const market = parseJobMarket(row.jobJson);
           if (market === 'native') continue;
           const subModule: L205ModuleKey = market ?? 'oil';
+          const parsed = parseLockResource(row.resource);
+          if (!parsed) {
+            malformedLockReason = '执行器 locks 表存在无法解析的畸形合约锁（L205 fail-closed）';
+            claims.push({
+              module: subModule,
+              venue: '*',
+              accountKey: '*',
+              symbol: '*',
+              kind: 'degraded',
+              reason: malformedLockReason,
+            });
+            continue;
+          }
           claims.push({
             module: subModule,
             venue: parsed.venue,
@@ -240,8 +276,8 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
           }));
           return {
             status: 'degraded',
-            error: view.error ?? '原油/海力士自动规则库不可用（L205 fail-closed）',
-            affectedAccounts: affected,
+            error: malformedLockReason ?? view.error ?? '原油/海力士自动规则库不可用（L205 fail-closed）',
+            affectedAccounts: malformedLockReason ? [] : affected,
             claims,
           };
         }
@@ -264,6 +300,9 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
           }
         }
       }
+      if (malformedLockReason) {
+        return { status: 'degraded', error: malformedLockReason, claims };
+      }
       return { status: 'ok', claims };
     },
   });
@@ -271,16 +310,36 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
   // 2. native-spread 执行域提供方
   arbiter.registerProvider({
     module: 'native-spread',
+    scopedAccounts(): L205AffectedAccount[] {
+      const db = sources.executorDb();
+      if (!db) return [];
+      const out: L205AffectedAccount[] = [];
+      for (const [venue, accKey] of readAccountKeys(db)) {
+        out.push({ venue, accountKey: accKey });
+      }
+      return out;
+    },
     read(): L205ProviderReading {
       const claims: L205Claim[] = [];
+      let malformedLockReason: string | null = null;
       const db = sources.executorDb();
       if (!db) return { status: 'ok', claims };
-      const accountsByVenue = readMainnetAccountKeys(db);
+      const accountsByVenue = readAccountKeys(db);
       for (const row of readLockRows(db)) {
-        const parsed = parseLockResource(row.resource);
-        if (!parsed) continue;
         const market = parseJobMarket(row.jobJson);
         if (market !== 'native') continue;
+        const parsed = parseLockResource(row.resource);
+        if (!parsed) {
+          malformedLockReason = '原生跨所 locks 表存在无法解析的畸形合约锁（L205 fail-closed）';
+          claims.push({
+            venue: '*',
+            accountKey: '*',
+            symbol: '*',
+            kind: 'degraded',
+            reason: malformedLockReason,
+          });
+          continue;
+        }
         claims.push({
           venue: parsed.venue,
           accountKey: parsed.accountKey,
@@ -309,6 +368,9 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
           }
         }
       }
+      if (malformedLockReason) {
+        return { status: 'degraded', error: malformedLockReason, claims };
+      }
       return { status: 'ok', claims };
     },
   });
@@ -316,6 +378,20 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
   // 3. cex-wick 执行域提供方
   arbiter.registerProvider({
     module: 'cex-wick',
+    scopedAccounts(): L205AffectedAccount[] {
+      const wick = sources.cexWick();
+      if (!wick) return [];
+      const keys = wick.accountKeys();
+      const oilBin = sources.oilBinanceBinding();
+      const out: L205AffectedAccount[] = [];
+      const binAcc = keys.binance ?? (wick.usesOilBinance() && oilBin ? accountKey(oilBin) : undefined);
+      const gateAcc = keys.gate ?? (wick.usesPlatformGate() ? sources.platformGateAccountKey?.() : undefined);
+      const bgAcc = keys.bitget ?? (wick.usesPlatformBitget() ? sources.platformBitgetAccountKey?.() : undefined);
+      if (binAcc) out.push({ venue: 'binance', accountKey: binAcc });
+      if (gateAcc) out.push({ venue: 'gate', accountKey: gateAcc });
+      if (bgAcc) out.push({ venue: 'bitget', accountKey: bgAcc });
+      return out;
+    },
     read(): L205ProviderReading {
       const wick = sources.cexWick();
       if (!wick) return { status: 'ok', claims: [] };
@@ -386,6 +462,16 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
   // 4. apyx（STRC / Morpho）执行域提供方
   arbiter.registerProvider({
     module: 'apyx',
+    scopedAccounts(): L205AffectedAccount[] {
+      const apyx = sources.apyx();
+      if (!apyx) return [];
+      const oilBin = sources.oilBinanceBinding();
+      try {
+        const keys = apyx.l205Status().accountKeys;
+        if (keys.length > 0) return keys.map(k => ({ venue: 'binance', accountKey: k }));
+      } catch { /* fallback to oilBinanceBinding */ }
+      return oilBin ? [{ venue: 'binance', accountKey: accountKey(oilBin) }] : [];
+    },
     read(): L205ProviderReading {
       const apyx = sources.apyx();
       if (!apyx) return { status: 'ok', claims: [] };
@@ -434,6 +520,12 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
   // 5. exdiv-arb 执行域提供方
   arbiter.registerProvider({
     module: 'exdiv-arb',
+    scopedAccounts(): L205AffectedAccount[] {
+      const exdiv = sources.exdivArb();
+      if (!exdiv) return [];
+      const oilBin = sources.oilBinanceBinding();
+      return exdiv.usesOilBinance() && oilBin ? [{ venue: 'binance', accountKey: accountKey(oilBin) }] : [];
+    },
     read(): L205ProviderReading {
       const exdiv = sources.exdivArb();
       if (!exdiv) return { status: 'ok', claims: [] };
@@ -469,6 +561,20 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
   // 6. crossex（Gate / CrossEx 同 UID & KORU 标的占用）提供方
   arbiter.registerProvider({
     module: 'crossex',
+    scopedAccounts(): L205AffectedAccount[] {
+      const crossEx = sources.crossEx();
+      if (!crossEx) return [];
+      try {
+        const snap = crossEx.l205Claims();
+        if (!snap.configured || !snap.uid) return [];
+        return [
+          { venue: 'gate', accountKey: normalizeL205AccountKey('gate', snap.uid) },
+          { venue: 'gate-crossex', accountKey: normalizeL205AccountKey('gate-crossex', snap.uid) },
+        ];
+      } catch {
+        return [];
+      }
+    },
     read(): L205ProviderReading {
       const crossEx = sources.crossEx();
       if (!crossEx) return { status: 'ok', claims: [] };
@@ -500,6 +606,11 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
   // 7. options（Bybit 永续对冲 & 活跃期权占用）提供方
   arbiter.registerProvider({
     module: 'options',
+    scopedAccounts(): L205AffectedAccount[] {
+      const supervisor = sources.options();
+      if (!supervisor) return [];
+      return [{ venue: 'bybit', accountKey: normalizeL205AccountKey('bybit', supervisor.accountId) }];
+    },
     read(): L205ProviderReading {
       const supervisor = sources.options();
       if (!supervisor) return { status: 'ok', claims: [] };
@@ -537,6 +648,19 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
   // 8. fundingbook（多所多账户活跃仓位/在途占用）提供方
   arbiter.registerProvider({
     module: 'fundingbook',
+    scopedAccounts(): L205AffectedAccount[] {
+      const fb = sources.fundingbook();
+      if (!fb) return [];
+      try {
+        const snap = fb.l205Claims();
+        return snap.accounts.map(account => ({
+          venue: account.venue,
+          accountKey: resolveFundingAccountKey(account.id, account.venue),
+        }));
+      } catch {
+        return [];
+      }
+    },
     read(): L205ProviderReading {
       const fb = sources.fundingbook();
       if (!fb) return { status: 'ok', claims: [] };
@@ -566,11 +690,11 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
 
   // ---- 对外冲突检查与配额仲裁钩子 ----
 
-  const checkExternalNativeConflict = (symbol: string, venues: readonly Venue[]): void => {
+  const checkExternalNativeConflict = (symbol: string, venues: readonly Venue[], action: Action = 'open'): void => {
     const normalized = normalizeL205Symbol(symbol);
     for (const venue of venues) {
       const accKey = resolveVenueAccountKey(venue);
-      const check = arbiter.checkSymbolConflict('native-spread', venue, accKey, normalized);
+      const check = arbiter.checkSymbolConflict('native-spread', venue, accKey, normalized, { action });
       if (check.ok) continue;
       if (check.blockerModule === 'cex-wick') {
         if (check.failClosed) {
@@ -588,12 +712,12 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     }
   };
 
-  const checkExternalExecutorConflict = (request: ExternalConflictCheck): void => {
+  const checkExternalExecutorConflict = (request: ExternalConflictCheck): (() => void) | void => {
     const requesterModule: L205ModuleKey = request.market === 'native' ? 'native-spread' : request.market;
     // native 路径的标的冲突已由 checkExternalNativeConflict 保留专属错误码；oil/hynix/goldoil 在此统一拦截。
     if (request.market !== 'native') {
       for (const leg of request.legs) {
-        const check = arbiter.checkSymbolConflict(requesterModule, leg.venue, leg.accountKey, leg.symbol);
+        const check = arbiter.checkSymbolConflict(requesterModule, leg.venue, leg.accountKey, leg.symbol, { action: request.action });
         if (!check.ok) {
           throw new ContractError(409, 'l205_conflict', check.reason ?? `${leg.symbol} 存在跨策略 L205 冲突`);
         }
@@ -603,51 +727,77 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     if (request.action !== 'open' || request.notionalUsd === null || !Number.isFinite(request.notionalUsd) || request.notionalUsd <= 0) {
       return;
     }
-    const uniqueLegs: { venue: Venue; accountKey: string; symbol: string }[] = [];
-    const seen = new Set<string>();
+    // 按 (venue, accountKey) 去重，单笔套利策略级 module:<module> 只计一次单边名义额，避免跨所双腿 2× 重复累加
+    const uniqueLegs: { venue: Venue; accountKey: string; symbol: string; notionalUsd: number }[] = [];
+    const seenIdx = new Map<string, number>();
     for (const leg of request.legs) {
       const k = `${leg.venue}|${leg.accountKey}`;
-      if (seen.has(k)) continue;
-      seen.add(k);
-      uniqueLegs.push(leg);
-    }
-    const batchItems = uniqueLegs.map(leg => ({
-      module: requesterModule,
-      venue: leg.venue,
-      accountKey: leg.accountKey,
-      notionalUsd: request.notionalUsd!,
-    }));
-    const batchCheck = arbiter.checkQuotasBatch(batchItems);
-    if (!batchCheck.ok) {
-      throw new ContractError(409, batchCheck.code, batchCheck.reason);
+      const legUsd = leg.notionalUsd !== undefined && Number.isFinite(leg.notionalUsd) && leg.notionalUsd > 0
+        ? leg.notionalUsd
+        : request.notionalUsd;
+      const existing = seenIdx.get(k);
+      if (existing !== undefined) {
+        if (leg.notionalUsd !== undefined && leg.notionalUsd !== request.notionalUsd) {
+          // 四腿预览若两笔同所子计划落在同账户，累加对应账户实际承担额（避免单计划两腿重复累加）
+          continue;
+        }
+        continue;
+      }
+      seenIdx.set(k, uniqueLegs.length);
+      uniqueLegs.push({ venue: leg.venue, accountKey: leg.accountKey, symbol: leg.symbol, notionalUsd: legUsd });
     }
     if (request.stage === 'confirm') {
-      const reserved: string[] = [];
-      try {
-        for (const leg of uniqueLegs) {
-          const r = arbiter.reserveQuota({
-            module: requesterModule,
-            venue: leg.venue,
-            accountKey: leg.accountKey,
-            symbol: leg.symbol,
-            notionalUsd: request.notionalUsd,
-            reason: `${requesterModule} confirm`,
-          });
-          if (!r.ok) {
-            throw new ContractError(409, r.code, r.reason);
-          }
-          reserved.push(r.reservationId);
-        }
-      } catch (error) {
-        for (const id of reserved) arbiter.releaseQuota(id);
-        throw error;
+      const r = arbiter.reserveOrderQuota({
+        module: requesterModule,
+        moduleNotionalUsd: request.notionalUsd,
+        legs: uniqueLegs,
+        reason: `${requesterModule} confirm`,
+      });
+      if (!r.ok) {
+        throw new ContractError(r.code === 'l205_store_unavailable' ? 503 : 409, r.code, r.reason);
       }
+      return () => { arbiter.releaseQuota(r.reservationId); };
+    }
+    const check = arbiter.checkOrderQuota({
+      module: requesterModule,
+      moduleNotionalUsd: request.notionalUsd,
+      legs: uniqueLegs,
+    });
+    if (!check.ok) {
+      throw new ContractError(check.code === 'l205_store_unavailable' ? 503 : 409, check.code, check.reason);
     }
   };
 
   const apyxPlatformConflictCheck = (accKey: string, symbol: string): string | null => {
     const check = arbiter.checkSymbolConflict('apyx', 'binance', accKey, symbol);
     return check.ok ? null : (check.reason ?? `L205 冲突：${symbol} 被其他模块占用`);
+  };
+
+  const apyxPlatformQuotaCheck = (input: ApyxL205QuotaCheckInput): ApyxL205QuotaCheckResult => {
+    if (input.notionalUsd === null || !Number.isFinite(input.notionalUsd) || input.notionalUsd <= 0) {
+      const health = arbiter.checkStoreHealth();
+      return health.ok ? { ok: true } : { ok: false, reason: health.reason };
+    }
+    if (input.reserve) {
+      const res = arbiter.reserveQuota({
+        module: 'apyx',
+        venue: 'binance',
+        accountKey: input.accountKey,
+        symbol: input.symbol,
+        notionalUsd: input.notionalUsd,
+        ...(input.ttlMs !== undefined ? { ttlMs: input.ttlMs } : {}),
+        reason: input.reason ?? 'Apyx 实盘开仓',
+      });
+      if (!res.ok) return { ok: false, reason: res.reason };
+      return { ok: true, release: () => { arbiter.releaseQuota(res.reservationId); } };
+    }
+    const check = arbiter.checkQuotaAvailable({
+      module: 'apyx',
+      venue: 'binance',
+      accountKey: input.accountKey,
+      notionalUsd: input.notionalUsd,
+    });
+    return check.ok ? { ok: true } : { ok: false, reason: check.reason };
   };
 
   const apyxPeerBusySymbols = (): ReadonlySet<string> => {
@@ -673,12 +823,12 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     return new Set<string>(res.symbols.keys());
   };
 
-  const exdivExternalOilConflicts = (symbols: readonly string[]): string[] => {
+  const exdivExternalOilConflicts = (symbols: readonly string[], action: 'open' | 'close' = 'open'): string[] => {
     const oilBin = sources.oilBinanceBinding();
     const binKey = oilBin ? accountKey(oilBin) : '*';
     const conflicts: string[] = [];
     for (const sym of symbols) {
-      const check = arbiter.checkSymbolConflict('exdiv-arb', 'binance', binKey, sym);
+      const check = arbiter.checkSymbolConflict('exdiv-arb', 'binance', binKey, sym, { action });
       if (!check.ok && check.reason) {
         conflicts.push(check.reason);
       }
@@ -686,11 +836,38 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     return [...new Set(conflicts)];
   };
 
+  const exdivQuotaCheck = (input: ExDivL205QuotaCheck): (() => void) | void => {
+    if (input.action !== 'open' || !Number.isFinite(input.moduleNotionalUsd) || input.moduleNotionalUsd <= 0) {
+      return;
+    }
+    const validLegs = input.legs.filter(l => Number.isFinite(l.notionalUsd) && l.notionalUsd > 0);
+    if (input.stage === 'confirm') {
+      const res = arbiter.reserveOrderQuota({
+        module: 'exdiv-arb',
+        moduleNotionalUsd: input.moduleNotionalUsd,
+        legs: validLegs,
+        reason: '除息套利实盘开仓',
+      });
+      if (!res.ok) {
+        throw new ContractError(res.code === 'l205_store_unavailable' ? 503 : 409, res.code, res.reason);
+      }
+      return () => { arbiter.releaseQuota(res.reservationId); };
+    }
+    const check = arbiter.checkOrderQuota({
+      module: 'exdiv-arb',
+      moduleNotionalUsd: input.moduleNotionalUsd,
+      legs: validLegs,
+    });
+    if (!check.ok) {
+      throw new ContractError(check.code === 'l205_store_unavailable' ? 503 : 409, check.code, check.reason);
+    }
+  };
+
   const crossExCheck = (input: CrossExL205CheckInput): (() => void) | void => {
     const gateAcc = normalizeL205AccountKey('gate', input.uid || '*');
     const crossAcc = normalizeL205AccountKey('gate-crossex', input.uid || '*');
     for (const [venue, acc] of [['gate', gateAcc], ['gate-crossex', crossAcc]] as const) {
-      const check = arbiter.checkSymbolConflict('crossex', venue, acc, input.symbol);
+      const check = arbiter.checkSymbolConflict('crossex', venue, acc, input.symbol, { action: input.action });
       if (!check.ok) {
         throw new ContractError(409, 'l205_conflict', check.reason ?? `CrossEx ${input.symbol} 存在跨策略 L205 冲突`);
       }
@@ -707,7 +884,7 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
         notionalUsd: input.notionalUsd,
         reason: 'CrossEx 开仓批次',
       });
-      if (!r.ok) throw new ContractError(409, r.code, r.reason);
+      if (!r.ok) throw new ContractError(r.code === 'l205_store_unavailable' ? 503 : 409, r.code, r.reason);
       return () => { arbiter.releaseQuota(r.reservationId); };
     }
     const q = arbiter.checkQuotaAvailable({
@@ -716,12 +893,12 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
       accountKey: gateAcc,
       notionalUsd: input.notionalUsd,
     });
-    if (!q.ok) throw new ContractError(409, q.code, q.reason);
+    if (!q.ok) throw new ContractError(q.code === 'l205_store_unavailable' ? 503 : 409, q.code, q.reason);
   };
 
   const optionsCheck = (input: OptionsL205OrderCheck): (() => void) | void => {
     const bybitAcc = normalizeL205AccountKey('bybit', input.accountId || '*');
-    const check = arbiter.checkSymbolConflict('options', 'bybit', bybitAcc, input.symbol);
+    const check = arbiter.checkSymbolConflict('options', 'bybit', bybitAcc, input.symbol, { action: input.action });
     if (!check.ok) {
       throw new ContractError(409, 'l205_conflict', check.reason ?? `期权 ${input.symbol} 存在跨策略 L205 冲突`);
     }
@@ -735,9 +912,10 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
         accountKey: bybitAcc,
         symbol: input.symbol,
         notionalUsd: input.notionalUsd,
+        ...(input.ttlMs !== undefined ? { ttlMs: input.ttlMs } : {}),
         reason: '期权永续对冲',
       });
-      if (!r.ok) throw new ContractError(409, r.code, r.reason);
+      if (!r.ok) throw new ContractError(r.code === 'l205_store_unavailable' ? 503 : 409, r.code, r.reason);
       return () => { arbiter.releaseQuota(r.reservationId); };
     }
     const q = arbiter.checkQuotaAvailable({
@@ -746,41 +924,31 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
       accountKey: bybitAcc,
       notionalUsd: input.notionalUsd,
     });
-    if (!q.ok) throw new ContractError(409, q.code, q.reason);
+    if (!q.ok) throw new ContractError(q.code === 'l205_store_unavailable' ? 503 : 409, q.code, q.reason);
   };
 
   const fundingBookCheck = (orders: readonly FundingBookL205OrderCheck[]): (() => void) | void => {
     for (const order of orders) {
       const acc = resolveFundingAccountKey(order.accountId, order.venue);
-      const check = arbiter.checkSymbolConflict('fundingbook', order.venue, acc, order.symbol);
+      const check = arbiter.checkSymbolConflict('fundingbook', order.venue, acc, order.symbol, { action: order.action });
       if (!check.ok) {
         throw new ContractError(409, 'l205_conflict', check.reason ?? `资金费组合 ${order.symbol} 存在跨策略 L205 冲突`);
       }
     }
     const openOrders = orders.filter(o => o.action === 'open' && Number.isFinite(o.notionalUsd) && o.notionalUsd > 0);
     if (openOrders.length === 0) return;
-    const reserved: string[] = [];
-    try {
-      for (const order of openOrders) {
-        const acc = resolveFundingAccountKey(order.accountId, order.venue);
-        const r = arbiter.reserveQuota({
-          module: 'fundingbook',
-          venue: order.venue,
-          accountKey: acc,
-          symbol: order.symbol,
-          notionalUsd: order.notionalUsd,
-          reason: `资金费组合调仓 ${order.accountId}`,
-        });
-        if (!r.ok) throw new ContractError(409, r.code, r.reason);
-        reserved.push(r.reservationId);
-      }
-    } catch (error) {
-      for (const id of reserved) arbiter.releaseQuota(id);
-      throw error;
-    }
-    return () => {
-      for (const id of reserved) arbiter.releaseQuota(id);
-    };
+    const res = arbiter.reserveOrderQuota({
+      module: 'fundingbook',
+      legs: openOrders.map(order => ({
+        venue: order.venue,
+        accountKey: resolveFundingAccountKey(order.accountId, order.venue),
+        symbol: order.symbol,
+        notionalUsd: order.notionalUsd,
+      })),
+      reason: '资金费组合调仓',
+    });
+    if (!res.ok) throw new ContractError(res.code === 'l205_store_unavailable' ? 503 : 409, res.code, res.reason);
+    return () => { arbiter.releaseQuota(res.reservationId); };
   };
 
   return {
@@ -792,9 +960,11 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     checkExternalNativeConflict,
     checkExternalExecutorConflict,
     apyxPlatformConflictCheck,
+    apyxPlatformQuotaCheck,
     apyxPeerBusySymbols,
     cexWickPeerBusySymbols,
     exdivExternalOilConflicts,
+    exdivQuotaCheck,
     crossExCheck,
     optionsCheck,
     fundingBookCheck,

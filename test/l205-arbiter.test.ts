@@ -6,6 +6,7 @@
 // 5. 并发配额预留防超扣、三档配额上限、TTL 过期自动释放、重启持久化与 WAL/journal_size_limit 校验；
 // 6. 受控 HTTP 接口 GET /api/risk/l205 与 POST /api/risk/l205/quotas 鉴权、CSRF、参数校验、只读令牌 403 与零明文脱敏。
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -26,6 +27,7 @@ import { openOptionsStore } from '../src/options/store.ts';
 import { DEFAULT_ESTIMATES } from '../src/options/strategy.ts';
 import { createReadTokens } from '../src/read-token.ts';
 import { WickClaimArbiter } from '../src/service/cex-wick-claims.ts';
+import { createSimulatedVenues, SIM_BINDINGS } from '../src/simulation.ts';
 import {
   accountRefOf,
   buildL205Key,
@@ -1301,15 +1303,485 @@ test('发单前钩子深度验证：CrossEx executeBatch 冲突暂停零发单�
   });
 });
 
-test('sanitizeL205Reason：剥离私钥、URL、Bearer、密钥字段与明文 UID', () => {
+test('sanitizeL205Reason：剥离私钥、URL、Bearer、密钥字段（含 JSON 引号键）与明文 UID', () => {
   const sanitized = sanitizeL205Reason(
-    `https://secret.example/x?a=1 apiKey=abc12345 uid=99887766 binance:mainnet:10008899 0x${'ef'.repeat(32)}`,
+    `https://secret.example/x?a=1 apiKey=abc12345 uid=99887766 binance:mainnet:10008899 0x${'ef'.repeat(32)} {"apiKey":"jsonSec99","uid":"77665544","secretBase32":"JBSWY3DPEHPK3PXP","totpSecret":"TOTP9988"}`,
   );
   assert.ok(!sanitized.includes('secret.example'));
   assert.ok(!sanitized.includes('abc12345'));
   assert.ok(!sanitized.includes('99887766'));
   assert.ok(!sanitized.includes('10008899'));
+  assert.ok(!sanitized.includes('jsonSec99'));
+  assert.ok(!sanitized.includes('77665544'));
+  assert.ok(!sanitized.includes('JBSWY3DPEHPK3PXP'));
+  assert.ok(!sanitized.includes('TOTP9988'));
   assert.ok(!sanitized.includes('ef'.repeat(32)));
   assert.match(sanitized, /binance:mainnet:\*\*\*8899/);
   assert.match(sanitized, /\[REDACTED_KEY\]/);
+});
+
+test('P0-1 & P2-2：hl-xyz 含冒号 HIP-3 锁精准解析与畸形锁 fail-closed + simulated 账户解析与损坏配额行 fail-closed', async () => {
+  await withTempDir(dir => {
+    const execDb = makeExecutorDb();
+    const hlAddr = '0x111122223333444455556666777788889999aaaa';
+    const hlOther = '0xaaaa22223333444455556666777788889999bbbb';
+    execDb.prepare('INSERT INTO accounts(account_key, venue, environment, account_id) VALUES (?, ?, ?, ?)').run(`hl-xyz:simulated:${hlAddr}`, 'hl-xyz', 'simulated', hlAddr);
+    execDb.prepare('INSERT INTO jobs(id, status, json) VALUES (?, ?, ?)').run('job-hl-1', 'running', JSON.stringify({ market: 'native' }));
+    execDb.prepare('INSERT INTO locks(resource, job_id) VALUES (?, ?)').run(`hl-xyz:mainnet:${hlAddr}:XYZ:NVDA`, 'job-hl-1');
+
+    const wired = wireL205Arbiter({
+      executorDb: () => execDb,
+      oil: () => undefined,
+      oilRules: () => undefined,
+      oilBinanceBinding: () => undefined,
+      cexWick: () => undefined,
+      apyx: () => undefined,
+      exdivArb: () => undefined,
+      crossEx: () => undefined,
+      options: () => undefined,
+      fundingbook: () => undefined,
+    }, { dir });
+
+    try {
+      // 1) 精确命中含冒号标的 XYZ:NVDA 与同账户（绝不被错切为 NVDAUSDT / 畸形账户键）
+      const hit = wired.arbiter.checkSymbolConflict('fundingbook', 'hl-xyz', `hl-xyz:mainnet:${hlAddr}`, 'XYZ:NVDA');
+      assert.equal(hit.ok, false);
+      assert.equal(hit.blockerModule, 'native-spread');
+
+      // 同账户不同 HIP-3 标的放行；不同账户同标的放行
+      assert.equal(wired.arbiter.checkSymbolConflict('fundingbook', 'hl-xyz', `hl-xyz:mainnet:${hlAddr}`, 'XYZ:TSLA').ok, true);
+      assert.equal(wired.arbiter.checkSymbolConflict('fundingbook', 'hl-xyz', `hl-xyz:mainnet:${hlOther}`, 'XYZ:NVDA').ok, true);
+
+      // P2-2: simulated 环境账户也能被解析用于 native 冲突检查（不回退为通配）
+      const simClaim = wired.arbiter.snapshot().claims.find(c => c.venue === 'hl-xyz' && c.symbol === 'XYZ:NVDA');
+      assert.ok(simClaim, '快照应保留原始 HIP-3 标的 XYZ:NVDA');
+      assert.match(simClaim.accountMasked, /hl-xyz:mainnet:0x1111\.\.\.aaaa/);
+
+      // 2) 畸形 locks 行不得静默跳过，必须 fail-closed 拦截开仓
+      execDb.prepare('INSERT INTO locks(resource, job_id) VALUES (?, ?)').run('malformed-lock-no-colons', 'orphan-job-id');
+      const malformedHit = wired.arbiter.checkSymbolConflict('fundingbook', 'binance', 'binance:mainnet:1001', 'BTCUSDT');
+      assert.equal(malformedHit.ok, false);
+      assert.equal(malformedHit.failClosed, true);
+      assert.equal(malformedHit.blockerModule, 'oil');
+
+      // 3) P2-2: 损坏的配额行（非法 module_key）必须 fail-closed，不得静默回退 'oil'
+      const rawDb = new DatabaseSync(join(dir, L205_ARBITER_DB_FILE));
+      try {
+        rawDb.prepare(`
+          INSERT INTO l205_quotas (scope_key, scope_id, scope_kind, module_key, venue, account_key, max_notional_usd, updated_at)
+          VALUES ('module:oil', 'module:oil', 'module', 'bogus_corrupt_mod', '*', '*', 5000, 1)
+        `).run();
+      } finally {
+        rawDb.close();
+      }
+      const corruptQuotaCheck = wired.arbiter.checkQuotaAvailable({
+        module: 'oil',
+        venue: 'binance',
+        accountKey: 'binance:mainnet:1001',
+        notionalUsd: 100,
+      });
+      assert.equal(corruptQuotaCheck.ok, false);
+      assert.equal(corruptQuotaCheck.code, 'l205_store_unavailable');
+      const snap = wired.arbiter.snapshot();
+      assert.equal(snap.storeAvailable, false);
+      assert.equal(snap.failClosed, true);
+    } finally {
+      wired.close();
+      execDb.close();
+    }
+  });
+});
+
+test('P0-2 & P1-2：双腿配额不 2x 双扣、预览配额校验、四腿第 2 组失败回滚预留、终态释放与无关故障不阻断平仓', async () => {
+  await withTempDir(async dir => {
+    const execFile = join(dir, 'executor.sqlite');
+    const store = openStore(execFile);
+    let clockMs = Date.UTC(2026, 10, 12, 1, 0, 0);
+    const now = () => clockMs;
+    const { binance, bybit } = createSimulatedVenues(now);
+    const binanceBinding = SIM_BINDINGS.find(b => b.venue === 'binance')!;
+    const bybitBinding = SIM_BINDINGS.find(b => b.venue === 'bybit')!;
+    const bnAcc = accountKey(binanceBinding);
+    const byAcc = accountKey(bybitBinding);
+
+    let throwFundingBook = false;
+    let wickStartingOnOilBin = false;
+    const wired = wireL205Arbiter({
+      executorDb: () => store.db,
+      oil: () => undefined,
+      oilRules: () => undefined,
+      oilBinanceBinding: () => binanceBinding,
+      cexWick: () => (wickStartingOnOilBin ? {
+        usesOilBinance: () => true,
+        usesPlatformBitget: () => false,
+        usesPlatformGate: () => false,
+        isStartingOrUnverified: () => true,
+        isStartingOrDegraded: () => true,
+        busySymbols: () => ({ binance: new Set(), gate: new Set(), bitget: new Set() }),
+        accountKeys: () => ({ binance: bnAcc }),
+      } as never : undefined),
+      apyx: () => undefined,
+      exdivArb: () => undefined,
+      crossEx: () => undefined,
+      options: () => undefined,
+      fundingbook: () => ({
+        l205Claims() {
+          if (throwFundingBook) throw new Error('fundingbook unexpected fault');
+          return { degraded: false, degradedReason: null, accounts: [{ id: 'fb-okx', venue: 'okx' }], claims: [] };
+        },
+      } as never),
+    }, { dir, now });
+
+    const ex = createExecutor({
+      store,
+      connectors: [binance, bybit],
+      now,
+      budgets: { callTimeoutMs: 50 },
+      checkExternalConflict: wired.checkExternalExecutorConflict,
+    });
+
+    try {
+      ex.acquire();
+      for (const binding of SIM_BINDINGS) ex.registerAccount(binding);
+      // 1) P0-2(a): 跨所双腿 $6,000 单边名义在策略上限 $8,000、每账户上限 $6,000 下必须放行且只计 $6,000（不 2× 为 $12,000）
+      wired.arbiter.setQuota({ module: 'oil', maxNotionalUsd: 8_000 });
+      wired.arbiter.setQuota({ venue: 'binance', accountKey: bnAcc, maxNotionalUsd: 6_000 });
+      wired.arbiter.setQuota({ venue: 'bybit', accountKey: byAcc, maxNotionalUsd: 6_000 });
+      const releaseCross = wired.checkExternalExecutorConflict({
+        market: 'oil',
+        action: 'open',
+        stage: 'confirm',
+        legs: [
+          { venue: 'binance', accountKey: bnAcc, symbol: 'CLUSDT' },
+          { venue: 'bybit', accountKey: byAcc, symbol: 'CLUSDT' },
+        ],
+        notionalUsd: 6_000,
+      });
+      assert.equal(typeof releaseCross, 'function');
+      const snapAfterCross = wired.arbiter.snapshot();
+      const oilCap = snapAfterCross.quotas.find(q => q.scopeId === 'module:oil');
+      assert.equal(oilCap?.usedNotionalUsd, 6_000, '策略级 module:oil 须按单边计一次 $6,000 而非 $12,000');
+      assert.equal(snapAfterCross.activeReservationCount, 1);
+      releaseCross!();
+      assert.equal(wired.arbiter.snapshot().activeReservationCount, 0);
+
+      // 2) P1-2: 真实执行器预览阶段即拦截超配额开仓（不等到 confirm）
+      wired.arbiter.setQuota({ module: 'oil', maxNotionalUsd: 10 });
+      const pairOpenIntent = {
+        market: 'oil' as const,
+        preset: 'cross-exchange' as const,
+        symbol: 'CLUSDT' as const,
+        action: 'open' as const,
+        timeoutMs: 60_000,
+        legs: [
+          { venue: 'binance' as const, side: 'long' as const, quantity: '1', orderType: 'market' as const },
+          { venue: 'bybit' as const, side: 'short' as const, quantity: '1', orderType: 'market' as const },
+        ],
+      };
+      await assert.rejects(
+        () => ex.preview(pairOpenIntent, 'test-session-0001'),
+        (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'l205_quota_exceeded',
+      );
+
+      // 3) P0-2(b): 四腿确认第 2 组失败时，第 1 组配额预留必须立即回滚清零
+      wired.arbiter.setQuota({ module: 'oil', maxNotionalUsd: 50_000 });
+      wired.arbiter.setQuota({ venue: 'binance', accountKey: bnAcc, maxNotionalUsd: 50_000 });
+      wired.arbiter.setQuota({ venue: 'bybit', accountKey: byAcc, maxNotionalUsd: 50_000 });
+      const fourIntent = {
+        market: 'oil' as const,
+        preset: 'four-leg' as const,
+        action: 'open' as const,
+        timeoutMs: 60_000,
+        legs: [
+          { venue: 'binance' as const, symbol: 'BZUSDT', side: 'short' as const, barrels: '1', orderType: 'market' as const },
+          { venue: 'binance' as const, symbol: 'CLUSDT', side: 'long' as const, barrels: '1', orderType: 'market' as const },
+          { venue: 'bybit' as const, symbol: 'BZUSDT', side: 'long' as const, barrels: '1', orderType: 'market' as const },
+          { venue: 'bybit' as const, symbol: 'CLUSDT', side: 'short' as const, barrels: '1', orderType: 'market' as const },
+        ],
+      };
+      const fourPreview = await ex.previewFourLeg(fourIntent, 'test-session-0001');
+      // 模拟确认前第 2 组（Bybit）合约已被锁定 -> confirmFourLeg 第 1 组已预留、第 2 组抛 symbol_locked -> 整笔回滚
+      store.db.prepare('INSERT INTO jobs(id, status, final, version, created_at, updated_at, json) VALUES (?, ?, 0, 1, ?, ?, ?)').run(
+        'blocking-job-bybit', 'running', clockMs, clockMs, JSON.stringify({ id: 'blocking-job-bybit', market: 'oil' }),
+      );
+      store.db.prepare('INSERT INTO locks(resource, job_id) VALUES (?, ?)').run(`${byAcc}:BZUSDT`, 'blocking-job-bybit');
+      assert.throws(
+        () => ex.confirmFourLeg({ previewId: fourPreview.id, requestId: randomUUID(), confirmLive: true }, 'test-session-0001'),
+        (err: unknown) => err instanceof ContractError && err.code === 'symbol_locked',
+      );
+      assert.equal(wired.arbiter.snapshot().activeReservationCount, 0, '四腿第 2 组失败后第 1 组配额预留必须立即回滚');
+      store.db.prepare('DELETE FROM locks WHERE job_id = ?').run('blocking-job-bybit');
+      store.db.prepare('DELETE FROM jobs WHERE id = ?').run('blocking-job-bybit');
+
+      // 4) P0-2(b): 正常双腿确认后预留计数为 1，任务终态后自动释放清零
+      const pairPreview = await ex.preview(pairOpenIntent, 'test-session-0001');
+      const confirmed = ex.confirm({ previewId: pairPreview.id, requestId: randomUUID(), confirmLive: true }, 'test-session-0001');
+      assert.equal(wired.arbiter.snapshot().activeReservationCount, 1, '确认成功后应持有 1 笔在途预留');
+      for (let i = 0; i < 20 && !['completed', 'failed', 'stopped', 'attention'].includes(ex.jobView(confirmed.job.id).status); i++) {
+        await ex.tick();
+        clockMs += 1_000;
+        ex.acquire();
+      }
+      assert.equal(ex.jobView(confirmed.job.id).status, 'completed');
+      assert.equal(wired.arbiter.snapshot().activeReservationCount, 0, '任务终态完成后应主动释放预留');
+
+      // 5) P0-2(c): 无关 provider（fundingbook）抛错 -> 阻断 open，但绝不阻断 oil / native-spread 平仓（L084）
+      throwFundingBook = true;
+      assert.throws(
+        () => wired.checkExternalExecutorConflict({
+          market: 'oil',
+          action: 'open',
+          stage: 'preview',
+          legs: [{ venue: 'binance', accountKey: bnAcc, symbol: 'CLUSDT' }],
+          notionalUsd: 100,
+        }),
+        (err: unknown) => err instanceof ContractError && err.code === 'l205_conflict',
+      );
+      assert.doesNotThrow(() => wired.checkExternalExecutorConflict({
+        market: 'oil',
+        action: 'close',
+        stage: 'confirm',
+        legs: [{ venue: 'binance', accountKey: bnAcc, symbol: 'CLUSDT' }],
+        notionalUsd: 50_000,
+      }));
+      assert.throws(
+        () => wired.checkExternalNativeConflict('BTCUSDT', ['binance', 'bybit'], 'open'),
+        (err: unknown) => err instanceof ContractError && err.code === 'l205_conflict',
+      );
+      assert.doesNotThrow(() => wired.checkExternalNativeConflict('BTCUSDT', ['binance', 'bybit'], 'close'));
+
+      // 但明确共享同一 Binance 账户的 cex-wick 处于未核实态时，仍阻断该共享账户操作并保留 cex_wick_starting
+      throwFundingBook = false;
+      wickStartingOnOilBin = true;
+      assert.throws(
+        () => wired.checkExternalNativeConflict('BTCUSDT', ['binance'], 'close'),
+        (err: unknown) => err instanceof ContractError && err.code === 'cex_wick_starting',
+      );
+    } finally {
+      ex.close();
+      wired.close();
+      store.close();
+    }
+  });
+});
+
+test('P0-3：cex-wick / apyx / exdiv-arb 三大实盘域完整接入名义配额仲裁与配额库 fail-closed', async () => {
+  await withTempDir(dir => {
+    const execDb = makeExecutorDb();
+    const oilBinance: AccountBinding = {
+      venue: 'binance',
+      environment: 'mainnet',
+      accountId: '10008899',
+      accountMode: 'portfolio-margin',
+      credentialVersion: 1,
+    };
+    const bnAcc = accountKey(oilBinance);
+    const wired = wireL205Arbiter({
+      executorDb: () => execDb,
+      oil: () => undefined,
+      oilRules: () => undefined,
+      oilBinanceBinding: () => oilBinance,
+      cexWick: () => undefined,
+      apyx: () => undefined,
+      exdivArb: () => undefined,
+      crossEx: () => undefined,
+      options: () => undefined,
+      fundingbook: () => undefined,
+    }, { dir });
+
+    try {
+      // 共享 Binance 账户上限 $10,000，供 cex-wick / apyx / exdiv-arb / oil 联合约束
+      wired.arbiter.setQuota({ venue: 'binance', accountKey: bnAcc, maxNotionalUsd: 10_000 });
+      wired.arbiter.setQuota({ module: 'exdiv-arb', maxNotionalUsd: 4_000 });
+      wired.arbiter.setQuota({ module: 'apyx', maxNotionalUsd: 5_000 });
+      wired.arbiter.setQuota({ module: 'cex-wick', maxNotionalUsd: 6_000 });
+
+      // 1) exdiv-arb：超限拒单（preview & confirm），合限预留并计入共享 Binance 额度，平仓豁免
+      assert.throws(
+        () => wired.exdivQuotaCheck({
+          action: 'open',
+          stage: 'preview',
+          moduleNotionalUsd: 5_000,
+          legs: [{ venue: 'binance', accountKey: bnAcc, symbol: 'KORUUSDT', notionalUsd: 5_000 }],
+        }),
+        (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'l205_quota_exceeded',
+      );
+      const releaseExdiv = wired.exdivQuotaCheck({
+        action: 'open',
+        stage: 'confirm',
+        moduleNotionalUsd: 3_000,
+        legs: [{ venue: 'binance', accountKey: bnAcc, symbol: 'KORUUSDT', notionalUsd: 3_000 }],
+      });
+      assert.equal(typeof releaseExdiv, 'function');
+      // 平仓不受开仓配额阻断
+      assert.doesNotThrow(() => wired.exdivQuotaCheck({
+        action: 'close',
+        stage: 'confirm',
+        moduleNotionalUsd: 50_000,
+        legs: [{ venue: 'binance', accountKey: bnAcc, symbol: 'KORUUSDT', notionalUsd: 50_000 }],
+      }));
+
+      // 2) apyx：经 ApyxL205Coordinator 激活与开仓预留均受 module:apyx 与共享 Binance 账户上限联合约束
+      const apyxCoord = createApyxL205Coordinator({
+        platformConflictCheck: wired.apyxPlatformConflictCheck,
+        platformQuotaCheck: wired.apyxPlatformQuotaCheck,
+      });
+      const actFail = apyxCoord.beginActivation('cow', `${bnAcc}:portfolio-margin`, undefined, 6_000);
+      assert.equal(actFail.ok, false, '超出 module:apyx=$5,000 时激活必须被拒');
+      const actOk = apyxCoord.beginActivation('cow', `${bnAcc}:portfolio-margin`, undefined, 4_000);
+      assert.equal(actOk.ok, true);
+      if (actOk.ok) apyxCoord.releaseActivation('cow', actOk.token);
+
+      const apyxRes = apyxCoord.reserveOpenQuota({
+        accountKey: `${bnAcc}:portfolio-margin`,
+        notionalUsd: 4_000,
+        reason: 'apyx cow buy',
+      });
+      assert.equal(apyxRes.ok, true);
+
+      // 此时共享 Binance 已占用 exdiv $3,000 + apyx $4,000 = $7,000，剩余 $3,000
+      // 3) cex-wick：通过 WickClaimArbiter 校验新标预算超限（$4,000 > 剩余 $3,000）必须拒单
+      let wickBudgetUsd = 4_000;
+      const wickArbiter = new WickClaimArbiter({
+        readLocal: () => ({ binance: new Map(), gate: new Map(), bitget: new Map() }),
+        scope: () => ({ oilBinance: true, platformGate: false, platformBitget: false }),
+        platformArbiter: wired.arbiter,
+        accountKeys: () => ({ binance: bnAcc, gate: 'gate:mainnet:7777' }),
+        quotaBudget: () => ({
+          moduleNotionalUsd: wickBudgetUsd,
+          legs: [{ venue: 'binance', accountKey: bnAcc, symbol: '*', notionalUsd: wickBudgetUsd }],
+        }),
+        log: () => undefined,
+        alert: () => undefined,
+      });
+      const deniedWick = wickArbiter.decide(['gate:ETHUSDT'], 'scan');
+      assert.equal(deniedWick.granted.length, 0);
+      assert.equal(deniedWick.denied.length, 1);
+      assert.match(deniedWick.denied[0]!.reason, /名义配额不足/);
+
+      // 下调预算至 $2,500 -> 获批；随后运维中途压低上限 -> 已占 ETHUSDT 仍放行（L084 回平），新标 SOLUSDT 被拒
+      wickBudgetUsd = 2_500;
+      const grantedWick = wickArbiter.decide(['gate:ETHUSDT'], 'scan');
+      assert.deepEqual(grantedWick.granted, ['gate:ETHUSDT']);
+      wired.arbiter.setQuota({ module: 'cex-wick', maxNotionalUsd: 1_000 });
+      const midSession = wickArbiter.decide(['gate:ETHUSDT', 'gate:SOLUSDT'], 'scan');
+      assert.deepEqual(midSession.granted, ['gate:ETHUSDT']);
+      assert.equal(midSession.denied.length, 1);
+      assert.equal(midSession.denied[0]!.key, 'gate:SOLUSDT');
+
+      // 释放 apyx & exdiv 预留后，关闭配额库模拟损坏降级 -> 三域全部 fail-closed
+      if (apyxRes.ok) apyxRes.release?.();
+      releaseExdiv!();
+      wired.arbiter.close();
+
+      assert.throws(
+        () => wired.exdivQuotaCheck({
+          action: 'open',
+          stage: 'preview',
+          moduleNotionalUsd: 100,
+          legs: [{ venue: 'binance', accountKey: bnAcc, symbol: 'KORUUSDT', notionalUsd: 100 }],
+        }),
+        (err: unknown) => err instanceof ContractError && err.status === 503 && err.code === 'l205_store_unavailable',
+      );
+      const apyxBroken = apyxCoord.beginActivation('cow', `${bnAcc}:portfolio-margin`);
+      assert.equal(apyxBroken.ok, false, '配额库不可用时 Apyx 激活必须 fail-closed');
+      const wickBroken = wickArbiter.decide(['gate:XRPUSDT'], 'scan');
+      assert.equal(wickBroken.granted.length, 0);
+      assert.equal(wickBroken.denied.length, 1);
+      assert.match(wickBroken.denied[0]!.reason, /配额库不可用/);
+    } finally {
+      wired.close();
+      execDb.close();
+    }
+  });
+});
+
+test('P1-1：期权 startTask 预留配额、已成交后 runHedge 永续对冲免受开仓配额阻断（L084/L227）且终态释放', async () => {
+  await withTempDir(async dir => {
+    const execDb = makeExecutorDb();
+    const wired = wireL205Arbiter({
+      executorDb: () => execDb,
+      oil: () => undefined,
+      oilRules: () => undefined,
+      oilBinanceBinding: () => undefined,
+      cexWick: () => undefined,
+      apyx: () => undefined,
+      exdivArb: () => undefined,
+      crossEx: () => undefined,
+      options: () => undefined,
+      fundingbook: () => undefined,
+    }, { dir });
+
+    let t = FRIDAY - 60_000;
+    const fake = new FakeOptions(() => t);
+    fake.permissions = { ContractTrade: ['Order', 'Position'], Derivatives: [], Wallet: [], Spot: [], Options: ['OptionsTrade'] };
+    fake.dailyClose = 90_000;
+    let perpCreated = 0;
+    let loweredOnce = false;
+    const wrappedClient = createOptionsClient({
+      credentials: { apiKey: 'opt-key', apiSecret: 'opt-sec' },
+      fetchImpl: async (url, init) => {
+        const u = String(url);
+        if (!loweredOnce && u.includes('/v5/order/create') && typeof init?.body === 'string' && init.body.includes('option')) {
+          loweredOnce = true;
+          // 期权受理后、成交后 runHedge 执行前把开仓配额压低到 $10，模拟价格上涨或他策略占满配额
+          wired.arbiter.setQuota({ module: 'options', maxNotionalUsd: 10 });
+        }
+        if (u.includes('/v5/order/create') && typeof init?.body === 'string' && init.body.includes('linear')) {
+          perpCreated++;
+        }
+        return fake.fetch(url, init);
+      },
+    });
+    const optStore = openOptionsStore(join(dir, 'options-p11.sqlite'));
+    const optMarket = createOptionMarket(wrappedClient, { now: () => t });
+    const optEngine = createOptionsEngine({
+      client: wrappedClient,
+      market: optMarket,
+      store: optStore,
+      uid: OPTIONS_UID,
+      now: () => t,
+      sleep: () => new Promise(resolve => setTimeout(resolve, 2)),
+      pollMs: 15,
+      sampleMs: 30,
+      checkL205Order: wired.optionsCheck,
+      settings: {
+        maxRiskUsd: 50_000,
+        maxMarginUsd: 50_000,
+        legQty: '1',
+        strategyMode: 'trend_m50',
+        orderTimeoutMs: 5_000,
+        estimates: DEFAULT_ESTIMATES,
+      },
+    });
+
+    try {
+      await optMarket.refresh();
+      await optEngine.trendTick();
+      // 允许受理开仓任务（预估永续对冲约 $50,000）
+      wired.arbiter.setQuota({ module: 'options', maxNotionalUsd: 100_000 });
+      const plan = await optEngine.createPlan({ operation: 'open', mode: 'trend_m50', hedgeRatioPct: 50 });
+      assert.ok(plan.hedge, 'M50 计划应包含 BTCUSDT 永续对冲');
+      const started = await optEngine.startTask({ planId: plan.planId, requestId: 'opt-p11-req-1', confirmLive: true });
+      assert.equal(wired.arbiter.snapshot().activeReservationCount, 1, 'startTask 受理时必须原子预留配额');
+
+      // 等待期权成交并执行 runHedge 完结
+      for (let i = 0; i < 60; i++) {
+        const st = optEngine.state().tasks[started.taskId];
+        if (st && ['completed', 'partial', 'stopped', 'failed'].includes(st.status)) break;
+        await new Promise(resolve => setTimeout(resolve, 15));
+      }
+      const finalTask = optEngine.state().tasks[started.taskId]!;
+      assert.equal(finalTask.status, 'completed');
+      assert.equal(loweredOnce, true);
+      assert.equal(perpCreated, 1, '已成交期权的 runHedge 永续对冲绝不能被开仓配额阻断');
+      assert.notEqual(finalTask.hedge?.status, 'skipped', '永续对冲不得降级为 skipped 留下裸露 Delta');
+      assert.equal(wired.arbiter.snapshot().activeReservationCount, 0, '期权任务终态后必须释放 startTask 预留的配额');
+    } finally {
+      await optEngine.close();
+      optStore.close();
+      wired.close();
+      execDb.close();
+    }
+  });
 });

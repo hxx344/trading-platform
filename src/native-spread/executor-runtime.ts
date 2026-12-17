@@ -1,4 +1,4 @@
-import { exactKeys, reject, text, UUID, VENUES, type AccountBinding, type Environment, type Quote, type Venue } from '../contracts.ts';
+import { exactKeys, reject, text, UUID, VENUES, type AccountBinding, type Action, type Environment, type Quote, type Venue } from '../contracts.ts';
 import { anySignal } from '../any-signal.mjs';
 import type { VenueConnector } from '../connector.ts';
 import { createNativePortfolio, emptyNativePortfolioView, type NativePortfolioAccountsSnapshot } from '../dual-leg/native-portfolio.ts';
@@ -22,7 +22,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
   executor: Pick<Core['executor'], 'assertWriter' | 'budgets' | 'confirmedJob' | 'generation' | 'jobView' | 'publicPreview' | 'retired'>;
   pairExecution: Core['pairExecution'];
   createNativeRules?: typeof CreateNativeRules;
-  checkExternalNativeConflict?: (symbol: string, venues: readonly Venue[]) => void;
+  checkExternalNativeConflict?: (symbol: string, venues: readonly Venue[], action?: Action) => void;
 }) {
   const { assertWriter, confirmedJob, jobView, publicPreview } = executor;
   const { now, currentPreview, confirmInTransaction, planPair, storePreview, readPairQuotes, checkPairBooks } = pairExecution;
@@ -40,7 +40,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     signal?.throwIfAborted();
     assertWriter();
     if (pairExecution.draining) reject('shutting_down', '服务正在停止', 503);
-    checkExternalNativeConflict?.(ticket.symbol, [ticket.longVenue, ticket.shortVenue]);
+    checkExternalNativeConflict?.(ticket.symbol, [ticket.longVenue, ticket.shortVenue], ticket.action);
     requireNative().guard(ticket, session);
     if (!pairExecution.venueAvailable(ticket.longVenue) || !pairExecution.venueAvailable(ticket.shortVenue)) {
       reject('account_missing', '请先配置并连接两家交易所的执行账户', 409);
@@ -94,7 +94,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       pair.plan.nativeOpenCap = budget.cap;
       if (budget.floor) pair.plan.nativeOpenFloor = budget.floor;
     }
-    checkExternalNativeConflict?.(ticket.symbol, [ticket.longVenue, ticket.shortVenue]);
+    checkExternalNativeConflict?.(ticket.symbol, [ticket.longVenue, ticket.shortVenue], ticket.action);
     requireNative().guard(ticket, session);
     storePreview(pair.plan, session);
     return pair;
@@ -143,7 +143,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     return requireNative().start(input, session, id => {
       const plan = currentPreview(id, session);
       if (plan.rebalance || plan.intent.market !== 'native' || !plan.intent.native?.automation) return reject('native_preview', '请先预览自动规则', 409);
-      checkExternalNativeConflict?.(plan.intent.native.symbol, [plan.intent.native.longVenue, plan.intent.native.shortVenue]);
+      checkExternalNativeConflict?.(plan.intent.native.symbol, [plan.intent.native.longVenue, plan.intent.native.shortVenue], plan.intent.action);
       pairExecution.checkPreviewLegs(plan.legs);
       return plan as PairPreview;
     });
@@ -255,7 +255,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       const ticket = plan.intent.native;
       if (!ticket) return;
       if (ticket.automation) reject('native_preview', '自动规则预览只能用于启动规则', 409);
-      checkExternalNativeConflict?.(ticket.symbol, [ticket.longVenue, ticket.shortVenue]);
+      checkExternalNativeConflict?.(ticket.symbol, [ticket.longVenue, ticket.shortVenue], ticket.action);
       requireNative().guard(ticket, session);
     },
     accountChanged() { nativePortfolioDirty = true; },

@@ -299,7 +299,7 @@ export interface ExternalConflictCheck {
   readonly market: Market;
   readonly action: Action;
   readonly stage: 'preview' | 'confirm';
-  readonly legs: readonly { venue: Venue; accountKey: string; symbol: string }[];
+  readonly legs: readonly { venue: Venue; accountKey: string; symbol: string; notionalUsd?: number }[];
   readonly notionalUsd: number | null;
 }
 
@@ -315,7 +315,7 @@ export interface CoreExecutorOptions {
    */
   notionalLimits?: NotionalLimits;
   /** Optional platform-level L205 conflict & quota guard invoked at preview and inside confirm transactions. */
-  checkExternalConflict?: (request: ExternalConflictCheck) => void;
+  checkExternalConflict?: (request: ExternalConflictCheck) => (() => void) | void;
 }
 
 const exposure = (quantity: string, instrument: Instrument): string => mul(quantity, instrument.contractSize);
@@ -481,7 +481,38 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     if (!held) throw new WriterLostError('执行器尚未取得写入租约');
     if (!checkHeldLease(readWriter(), now())) throw new WriterLostError('执行器写入租约已失效或被接管，本实例停止写入');
   }
-  const write = <T>(operation: () => T): T => store.tx(() => { assertWriter(); return operation(); });
+  const externalQuotaReleases = new Map<string, (() => void)[]>();
+  let pendingQuotaReleases: { jobId: string; release: () => void }[] | null = null;
+  function attachExternalQuotaRelease(jobId: string, release: () => void): void {
+    const list = externalQuotaReleases.get(jobId) ?? [];
+    list.push(release);
+    externalQuotaReleases.set(jobId, list);
+  }
+  function releaseExternalQuota(jobId: string): void {
+    const list = externalQuotaReleases.get(jobId);
+    if (!list) return;
+    externalQuotaReleases.delete(jobId);
+    for (const release of list) { try { release(); } catch { /* best effort */ } }
+  }
+  const write = <T>(operation: () => T): T => {
+    const outer = pendingQuotaReleases;
+    const local: { jobId: string; release: () => void }[] = [];
+    pendingQuotaReleases = local;
+    try {
+      const result = store.tx(() => { assertWriter(); return operation(); });
+      if (outer) {
+        outer.push(...local);
+      } else {
+        for (const entry of local) attachExternalQuotaRelease(entry.jobId, entry.release);
+      }
+      return result;
+    } catch (error) {
+      for (const entry of local) { try { entry.release(); } catch { /* best effort */ } }
+      throw error;
+    } finally {
+      pendingQuotaReleases = outer;
+    }
+  };
 
   /** Takes or renews the single-writer lease. A lapsed lease is never revived by the same instance. */
   function acquire(): boolean {
@@ -571,7 +602,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     if (endCode) job.endCode = endCode;
     saveJob(job);
     // An unhedged or unverified exposure must not let a new job trade the same symbol on that account.
-    if (status !== 'attention') db.prepare('DELETE FROM locks WHERE job_id = ?').run(job.id);
+    if (status !== 'attention') {
+      db.prepare('DELETE FROM locks WHERE job_id = ?').run(job.id);
+      releaseExternalQuota(job.id);
+    }
     event(job.id, 'job-finished', { status, reason });
     if (job.group && isPair(job)) {
       const venue = VENUE_NAMES[job.legs[0].venue];
@@ -1052,6 +1086,14 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const bounded = intent.legs.some(leg => leg.priceBound !== undefined);
     const notional = jobNotional(legs);
     checkNotional(notional, intent.action);
+    const previewNotionalNum = Number(notional);
+    checkExternalConflict?.({
+      market: intent.market,
+      action: intent.action,
+      stage: 'preview',
+      legs: legs.map(leg => ({ venue: leg.venue, accountKey: leg.accountKey, symbol: leg.symbol })),
+      notionalUsd: Number.isFinite(previewNotionalNum) && previewNotionalNum > 0 ? previewNotionalNum : null,
+    });
     policy.checkPreview?.(intent, { legs, notional });
     const capNote = !limits ? null
       : `名义金额按价格保护界限计 ${notional} USDT；单笔上限 ${limits.perJob} USDT，累计开仓上限 ${limits.totalOpen} USDT（确认时按当时累计再核一次，超限拒绝；对冲腿市价成交可能高于此估算）。`;
@@ -1152,6 +1194,14 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const legs: [PlannedLeg] = [leg];
     const notional = jobNotional(legs);
     checkNotional(notional, action);
+    const rebalanceNotionalNum = Number(notional);
+    checkExternalConflict?.({
+      market: 'hynix',
+      action,
+      stage: 'preview',
+      legs: rebalance.symbols.map(symbol => ({ venue, accountKey: account.account_key, symbol })),
+      notionalUsd: Number.isFinite(rebalanceNotionalNum) && rebalanceNotionalNum > 0 ? rebalanceNotionalNum : null,
+    });
     const cents = (value: string): string => value.replace(/(\.\d{2})\d+$/, '$1');
     const sideName = (side: PositionSide | null): string => side === 'long' ? '多头' : side === 'short' ? '空头' : '无';
     const capNote = !limits ? null
@@ -1181,17 +1231,21 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         && venues.get(leg.venue)?.matchesBinding?.(bindingOf(row)) !== false;
     },
     requireRebalanceAuthority,
-    checkPlanNotional: (plan, action) => {
+    checkPlanNotional: (plan, action, jobId) => {
       const notionalStr = jobNotional(plan.legs);
       checkNotional(notionalStr, action);
       const notionalNum = Number(notionalStr);
-      checkExternalConflict?.({
+      const release = checkExternalConflict?.({
         market: plan.rebalance ? 'hynix' : plan.intent.market,
         action,
         stage: 'confirm',
         legs: plan.legs.map(leg => ({ venue: leg.venue, accountKey: leg.accountKey, symbol: leg.symbol })),
         notionalUsd: Number.isFinite(notionalNum) && notionalNum > 0 ? notionalNum : null,
       });
+      if (typeof release === 'function') {
+        if (pendingQuotaReleases) pendingQuotaReleases.push({ jobId, release });
+        else attachExternalQuotaRelease(jobId, release);
+      }
     },
     checkPairOwnership(plan, session) {
       if (!plan.rebalance) pairs[plan.intent.market].checkManualOwnership?.(plan, session);
@@ -1226,6 +1280,26 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     }
     const parts = settled.map(item => (item as PromiseFulfilledResult<PairPlan>).value.plan) as [PairPreview, PairPreview];
     if (parts[0].barrels !== parts[1].barrels) reject('unbalanced', `两个交易所每腿桶数不相等：${parts[0].barrels} 与 ${parts[1].barrels}`);
+    const totalNotionalStr = add(parts[0].notional, parts[1].notional);
+    const totalNotionalNum = Number(totalNotionalStr);
+    if (intent.action === 'open' && Number.isFinite(totalNotionalNum) && totalNotionalNum > 0) {
+      checkExternalConflict?.({
+        market: intent.market,
+        action: intent.action,
+        stage: 'preview',
+        legs: parts.flatMap(part => {
+          const partUsd = Number(part.notional);
+          const legUsd = Number.isFinite(partUsd) && partUsd > 0 ? partUsd : undefined;
+          return part.legs.map(leg => ({
+            venue: leg.venue,
+            accountKey: leg.accountKey,
+            symbol: leg.symbol,
+            ...(legUsd !== undefined ? { notionalUsd: legUsd } : {}),
+          }));
+        }),
+        notionalUsd: totalNotionalNum,
+      });
+    }
     const venues = parts.map(part => VENUE_NAMES[part.legs[0].venue]);
     const batchCounts = parts.map(part => part.batches?.length ?? 1);
     const value: FourLegPreview = {
@@ -1278,6 +1352,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       recordCommand(db, { requestId, kind, digest: payload, session, target: jobId, acceptedAt: now() });
       job.acknowledgedAt = now(); saveJob(job);
       db.prepare('DELETE FROM locks WHERE job_id = ?').run(jobId);
+      releaseExternalQuota(jobId);
       event(jobId, 'attention-acknowledged', { requestId });
       return jobView(jobId);
     });
@@ -2719,6 +2794,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     close() {
       if (closed) return;
       closed = true;
+      for (const jobId of [...externalQuotaReleases.keys()]) releaseExternalQuota(jobId);
       lifecycle.close();
       ledgerExtension.close();
       if (held && !retired) {

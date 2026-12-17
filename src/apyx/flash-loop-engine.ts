@@ -7075,6 +7075,7 @@ export class ApyxFlashLoopEngine {
       };
       checkOpeningWindow(cfg.blockDeadlineOffset, this.deriveMarketContext(params.snap));
 
+      let openQuotaNotionalUsd = (Number(finalEquityRaw + finalFlashRaw) / (10 ** loanDec)) * loanTokenPriceUsd;
       if (enableHedge) {
         if ((!this.l205Coordinator && this.peerBusySymbols?.().has(APYX_HEDGE_SYMBOL)) || this.l205BlockedReason) {
           throw new ContractError(409, 'l205_blocked', this.l205BlockedReason ?? 'L205 隔离阻断');
@@ -7100,6 +7101,19 @@ export class ApyxFlashLoopEngine {
         const marginCheck = await this.hedger.checkOpenMarginPreflight(chk.notionalUsd, signal);
         if (!marginCheck.ok) {
           throw new ContractError(409, 'insufficient_hedge_margin', marginCheck.reason ?? 'Binance 账户保证金或强平距离不足，暂停开仓');
+        }
+        if (Number.isFinite(chk.notionalUsd) && chk.notionalUsd > 0) {
+          openQuotaNotionalUsd = Math.max(openQuotaNotionalUsd, chk.notionalUsd);
+        }
+      }
+      if (this.l205Coordinator) {
+        const preQuota = this.l205Coordinator.checkOpenQuota({
+          accountKey: enableHedge ? boundBinanceAccountKey : null,
+          notionalUsd: Number.isFinite(openQuotaNotionalUsd) && openQuotaNotionalUsd > 0 ? openQuotaNotionalUsd : null,
+        });
+        if (!preQuota.ok) {
+          this.lastError = preQuota.reason;
+          throw new ContractError(409, 'l205_quota_exceeded', preQuota.reason);
         }
       }
 
@@ -7329,101 +7343,118 @@ export class ApyxFlashLoopEngine {
         updatedAt: nowMs,
       };
 
-      // L095 / L212：先同步落库 inflight，落库失败绝不发往 Builder/RPC
-      this.store.tx(() => {
-        this.store.insertTx(txRec);
-      });
-      markDispatched?.();
-
-      let submitRes: SubmitFlashLoopTxResult;
-      if (mevShareHint) {
-        const mevRes = await submitMevShareBackrunBundle({
-          targetTxHash: mevShareHint.hash,
-          backrunRawTx: signed.raw,
-          backrunTxHash: signed.hash,
-          targetBlockNumber: targetBlock,
-          maxBlockNumber: Math.min(targetBlock + 5, Number(deadlineBlock)),
-          identityPrivateKey: flashLoopIdentityPrivateKey(liveWallet),
-          fetchImpl: this.fetchImpl,
-          signal,
-          now: this.now,
+      // L095 / L212：先同步核对并预留平台级 L205 配额，再落库 inflight，落库失败绝不发往 Builder/RPC
+      let releaseL205Quota: (() => void) | undefined;
+      if (this.l205Coordinator && Number.isFinite(openQuotaNotionalUsd) && openQuotaNotionalUsd > 0) {
+        const quota = this.l205Coordinator.reserveOpenQuota({
+          accountKey: enableHedge ? boundBinanceAccountKey : null,
+          notionalUsd: openQuotaNotionalUsd,
+          reason: 'apyx flash-loop open',
         });
-        submitRes = {
-          ok: mevRes.ok,
-          outcome: mevRes.ok ? 'accepted' : (mevRes.notSent || mevRes.disposition === 'rejected' ? 'rejected' : 'unknown'),
-          submitMode: 'bundle',
-          txHash: signed.hash,
-          nonce: signed.nonce,
-          targetBlockNumber: targetBlock,
-          acceptedCount: mevRes.ok ? 1 : 0,
-          attemptedCount: mevRes.notSent ? 0 : 1,
-          notSent: mevRes.notSent,
-          hasUnknownOutcome: mevRes.disposition === 'unknown',
-          allDeterministicRejected: mevRes.notSent || mevRes.disposition === 'rejected',
-          results: [{
-            endpointLabel: `mev-share:${mevRes.endpointLabel}`,
-            method: 'mev_sendBundle',
+        if (!quota.ok) {
+          this.lastError = quota.reason;
+          throw new ContractError(409, 'l205_quota_exceeded', quota.reason);
+        }
+        releaseL205Quota = quota.release;
+      }
+      try {
+        this.store.tx(() => {
+          this.store.insertTx(txRec);
+        });
+        markDispatched?.();
+
+        let submitRes: SubmitFlashLoopTxResult;
+        if (mevShareHint) {
+          const mevRes = await submitMevShareBackrunBundle({
+            targetTxHash: mevShareHint.hash,
+            backrunRawTx: signed.raw,
+            backrunTxHash: signed.hash,
             targetBlockNumber: targetBlock,
-            accepted: mevRes.ok,
-            disposition: mevRes.disposition,
-            httpStatus: mevRes.httpStatus,
-            bundleHash: mevRes.bundleHash,
+            maxBlockNumber: Math.min(targetBlock + 5, Number(deadlineBlock)),
+            identityPrivateKey: flashLoopIdentityPrivateKey(liveWallet),
+            fetchImpl: this.fetchImpl,
+            signal,
+            now: this.now,
+          });
+          submitRes = {
+            ok: mevRes.ok,
+            outcome: mevRes.ok ? 'accepted' : (mevRes.notSent || mevRes.disposition === 'rejected' ? 'rejected' : 'unknown'),
+            submitMode: 'bundle',
             txHash: signed.hash,
-            latencyMs: mevRes.latencyMs,
+            nonce: signed.nonce,
+            targetBlockNumber: targetBlock,
+            acceptedCount: mevRes.ok ? 1 : 0,
+            attemptedCount: mevRes.notSent ? 0 : 1,
+            notSent: mevRes.notSent,
+            hasUnknownOutcome: mevRes.disposition === 'unknown',
+            allDeterministicRejected: mevRes.notSent || mevRes.disposition === 'rejected',
+            results: [{
+              endpointLabel: `mev-share:${mevRes.endpointLabel}`,
+              method: 'mev_sendBundle',
+              targetBlockNumber: targetBlock,
+              accepted: mevRes.ok,
+              disposition: mevRes.disposition,
+              httpStatus: mevRes.httpStatus,
+              bundleHash: mevRes.bundleHash,
+              txHash: signed.hash,
+              latencyMs: mevRes.latencyMs,
+              error: mevRes.error,
+            }],
             error: mevRes.error,
-          }],
-          error: mevRes.error,
-        };
-      } else {
-        submitRes = await submitFlashLoopTransaction({
-          rawTx: signed.raw,
-          txHash: signed.hash,
-          nonce: signed.nonce,
-          targetBlockNumber: targetBlock,
-          submitMode: cfg.submitMode,
-          builderEndpoints: cfg.builderEndpoints,
-          identityPrivateKey: flashLoopIdentityPrivateKey(liveWallet),
-          fallbackRpc: cfg.submitMode === 'public_rpc' ? liveRpc : undefined,
-          blockSpan: bundleSpan,
-          fetchImpl: this.fetchImpl,
-          signal,
-          now: this.now,
-        });
-      }
+          };
+        } else {
+          submitRes = await submitFlashLoopTransaction({
+            rawTx: signed.raw,
+            txHash: signed.hash,
+            nonce: signed.nonce,
+            targetBlockNumber: targetBlock,
+            submitMode: cfg.submitMode,
+            builderEndpoints: cfg.builderEndpoints,
+            identityPrivateKey: flashLoopIdentityPrivateKey(liveWallet),
+            fallbackRpc: cfg.submitMode === 'public_rpc' ? liveRpc : undefined,
+            blockSpan: bundleSpan,
+            fetchImpl: this.fetchImpl,
+            signal,
+            now: this.now,
+          });
+        }
 
-      const outcome = this.recordSubmitOutcome({
-        txRec,
-        submitRes,
-        rejectedErrorFallback: '所有提交通道均确定性拒绝（未滑落公开内存池）',
-        unknownErrorFallback: '部分提交通道超时或返回不确定状态，已保留在途状态等待链上权威对账',
-        revertDeloopTargets: false,
-      });
-      if (outcome.rejected) {
-        this.lastError = outcome.finalTx.error;
-        this.log(`开仓交易 ${signed.hash.slice(0, 12)} 投递被全部通道拒绝（严守不滑落公开池）：${outcome.finalTx.error}`);
-        throw new ContractError(502, 'builder_rejected', outcome.finalTx.error ?? '私有通道全部拒绝');
-      }
-      if (outcome.alreadySettled) {
+        const outcome = this.recordSubmitOutcome({
+          txRec,
+          submitRes,
+          rejectedErrorFallback: '所有提交通道均确定性拒绝（未滑落公开内存池）',
+          unknownErrorFallback: '部分提交通道超时或返回不确定状态，已保留在途状态等待链上权威对账',
+          revertDeloopTargets: false,
+        });
+        if (outcome.rejected) {
+          this.lastError = outcome.finalTx.error;
+          this.log(`开仓交易 ${signed.hash.slice(0, 12)} 投递被全部通道拒绝（严守不滑落公开池）：${outcome.finalTx.error}`);
+          throw new ContractError(502, 'builder_rejected', outcome.finalTx.error ?? '私有通道全部拒绝');
+        }
+        if (outcome.alreadySettled) {
+          this.lastExecAt = this.now();
+          this.lastError = null;
+          this.log(`开仓交易 ${signed.hash.slice(0, 12)} 在投递返回前已由链上对账结清为 ${outcome.finalTx.status}，仅补记通道摘要（L089）`);
+          return { tx: outcome.finalTx, position: outcome.finalTx.positionId ? this.store.getPosition(outcome.finalTx.positionId) : null };
+        }
+        if (!submitRes.ok) {
+          this.lastExecAt = this.now();
+          this.lastError = outcome.finalTx.error;
+          this.log(`开仓交易 ${signed.hash.slice(0, 12)} 投递结果不确定（保留 inflight 等链上权威对账）：${outcome.finalTx.error}`);
+          this.onAlert?.('apyx-fault', `【Apyx 循环贷开仓投递结果不确定】交易 ${signed.hash.slice(0, 12)} 已保留在途并等待链上回执/Nonce 结清：${outcome.finalTx.error}`);
+          return { tx: outcome.finalTx, position: null };
+        }
+
         this.lastExecAt = this.now();
         this.lastError = null;
-        this.log(`开仓交易 ${signed.hash.slice(0, 12)} 在投递返回前已由链上对账结清为 ${outcome.finalTx.status}，仅补记通道摘要（L089）`);
-        return { tx: outcome.finalTx, position: outcome.finalTx.positionId ? this.store.getPosition(outcome.finalTx.positionId) : null };
-      }
-      if (!submitRes.ok) {
-        this.lastExecAt = this.now();
-        this.lastError = outcome.finalTx.error;
-        this.log(`开仓交易 ${signed.hash.slice(0, 12)} 投递结果不确定（保留 inflight 等链上权威对账）：${outcome.finalTx.error}`);
-        this.onAlert?.('apyx-fault', `【Apyx 循环贷开仓投递结果不确定】交易 ${signed.hash.slice(0, 12)} 已保留在途并等待链上回执/Nonce 结清：${outcome.finalTx.error}`);
+        this.onAlert?.(
+          'apyx-progress',
+          `【Apyx 循环贷${mevShareHint ? 'MEV-Share Backrun ' : ''}开仓已投递】目标块 #${targetBlock}，路由 ${selected.routerMode}，自有 ${txRec.equityUsdc} / 借入 ${txRec.debtDeltaUsdc} ${marketMeta.loanSymbol}，已受理通道 ${submitRes.acceptedCount}/${submitRes.attemptedCount}`,
+        );
         return { tx: outcome.finalTx, position: null };
+      } finally {
+        try { releaseL205Quota?.(); } catch { /* best effort */ }
       }
-
-      this.lastExecAt = this.now();
-      this.lastError = null;
-      this.onAlert?.(
-        'apyx-progress',
-        `【Apyx 循环贷${mevShareHint ? 'MEV-Share Backrun ' : ''}开仓已投递】目标块 #${targetBlock}，路由 ${selected.routerMode}，自有 ${txRec.equityUsdc} / 借入 ${txRec.debtDeltaUsdc} ${marketMeta.loanSymbol}，已受理通道 ${submitRes.acceptedCount}/${submitRes.attemptedCount}`,
-      );
-      return { tx: outcome.finalTx, position: null };
     });
   }
 

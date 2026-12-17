@@ -14,7 +14,7 @@ import { sanitizeFlashLoopError } from '../apyx/flash-loop-types.ts';
 import { flashLoopOperatorAddress, flashLoopVaultAddress, readFlashLoopWallet } from '../apyx/flash-loop-wallet.ts';
 import { closeSharedKeepAlivePool } from '../apyx/http-pool.ts';
 import type { ApyxViews } from '../apyx/http.ts';
-import { createApyxL205Coordinator, type ApyxL205Coordinator } from '../apyx/l205-coordinator.ts';
+import { createApyxL205Coordinator, type ApyxL205Coordinator, type ApyxL205QuotaCheckInput, type ApyxL205QuotaCheckResult } from '../apyx/l205-coordinator.ts';
 import { readApyxWallet, walletOperatorAddress, walletTradingAddress } from '../apyx/wallet.ts';
 
 const ETH_QUOTE_VENUE_PRIORITY = new Map<string, number>([
@@ -85,6 +85,8 @@ export interface ApyxServiceOptions extends Omit<ApyxFeedOptions, 'dir' | 'log' 
   peerBusySymbols?: () => ReadonlySet<string>;
   /** 平台级 L205 仲裁器查询钩子（覆盖全 8 域与 fail-closed）。 */
   platformConflictCheck?: (accountKey: string, symbol: string) => string | null;
+  /** 平台级 L205 名义配额仲裁钩子（开仓校验/预留与坏库 fail-closed；平仓豁免）。 */
+  platformQuotaCheck?: (input: ApyxL205QuotaCheckInput) => ApyxL205QuotaCheckResult;
   execOverrides?: Partial<Pick<
     ApyxExecEngineDeps,
     'cowClient' | 'createRpcClient' | 'fetchImpl' | 'sleep' | 'cancelGraceMs' | 'autoResumeMaxAttempts' | 'autoResumeMaxWaitMs' | 'autoResumeBackoffMs'
@@ -149,6 +151,7 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
     readLocalL205,
     peerBusySymbols,
     platformConflictCheck,
+    platformQuotaCheck,
     execOverrides,
     flashLoopOverrides,
     ...feedOpts
@@ -164,6 +167,7 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
     readLocalL205,
     externalPeerBusySymbols: peerBusySymbols,
     platformConflictCheck,
+    platformQuotaCheck,
   });
 
   const effectiveGetEthPriceUsd: (() => number | null) | undefined = flashLoopOverrides?.getEthPriceUsd

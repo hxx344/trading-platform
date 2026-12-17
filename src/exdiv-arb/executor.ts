@@ -2,7 +2,7 @@
 // 覆盖监控、Shadow 模拟盘、手动双腿实盘（Preview → Confirm → 幂等提交）、自动规则建仓/平仓，
 // 严格遵循 L039/L084/L093/L095/L205/L212（写前落盘、按 Leg 1 实际成交比例对冲、不确定态不盲目重发、异常态保留 L205 锁）。
 import { createHash, randomUUID } from 'node:crypto';
-import { ContractError, exactKeys, positionOf, type AccountBinding, type AccountSnapshot } from '../contracts.ts';
+import { accountKey, ContractError, exactKeys, positionOf, type AccountBinding, type AccountSnapshot } from '../contracts.ts';
 import { add, cmp, floorToStep, fromUnits, min, sub, units } from '../decimal.ts';
 import { VenueError, type AccountBalanceSnapshot, type OrderRequest, type VenueConnector } from '../connector.ts';
 import { createBinanceConnector } from '../live/binance.ts';
@@ -240,6 +240,20 @@ export interface ExDivBinanceAdapter {
   }): Promise<AccountBalanceSnapshot | null>;
 }
 
+export interface ExDivL205QuotaLeg {
+  readonly venue: 'binance' | 'hl-xyz';
+  readonly accountKey: string;
+  readonly symbol: string;
+  readonly notionalUsd: number;
+}
+
+export interface ExDivL205QuotaCheck {
+  readonly action: 'open' | 'close';
+  readonly stage: 'preview' | 'confirm';
+  readonly moduleNotionalUsd: number;
+  readonly legs: readonly ExDivL205QuotaLeg[];
+}
+
 export interface ExDivEngineOptions {
   store: ExDivStore;
   feed: ExDivMarketFeed;
@@ -252,7 +266,9 @@ export interface ExDivEngineOptions {
   /** 首腿发出后各阶段的时限（毫秒），测试可注入。 */
   settleTimeoutMs?: number;
   /** 本地外部冲突检查（使用 oil 共享 Binance 账户时调用，返回冲突说明数组）。 */
-  externalOilConflicts?: (symbols: readonly string[]) => string[];
+  externalOilConflicts?: (symbols: readonly string[], action?: 'open' | 'close') => string[];
+  /** 平台级 L205 跨策略名义配额仲裁（实盘开仓预览只读校验、确认原子预留并返回释放回调；平仓豁免）。 */
+  checkL205Quota?: (input: ExDivL205QuotaCheck) => (() => void) | void;
   /** 远端 Binance L205 冲突检查（检查账户远端持仓与挂单，排除本模块自有在持合约；读取失败时返回阻塞原因 fail-closed）。 */
   remoteOilConflicts?: (symbols: readonly string[], ownLiveSymbols: ReadonlySet<string>, signal: AbortSignal) => Promise<string[]>;
   notify?: (category: 'exdiv-arb-fault' | 'exdiv-arb-progress', text: string) => void;
@@ -1269,13 +1285,29 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     }
   }
 
-  function checkSharedBinance(event: ExDivEvent): string[] {
+  function checkSharedBinance(event: ExDivEvent, action: 'open' | 'close' = 'open'): string[] {
     const symbols = [event.leg1, event.leg2].filter(l => l.venue === 'binance').map(l => l.symbol);
-    const conflicts = options.externalOilConflicts?.(symbols) ?? [];
+    const conflicts = options.externalOilConflicts?.(symbols, action) ?? [];
     if (conflicts.length) {
       throw new ContractError(409, 'l205_conflict', `共享 Binance 账户冲突（L205 隔离）：${conflicts.join('；')}`);
     }
     return symbols;
+  }
+
+  function buildLiveQuotaLegs(event: ExDivEvent, leg1NotionalUsd: number, leg2NotionalUsd: number): ExDivL205QuotaLeg[] {
+    const bn = resolveBn();
+    const hl = resolveXyz();
+    const bnAcc = bn ? accountKey(bn.binding) : '*';
+    const hlAcc = hl ? `hl-xyz:mainnet:${(hl.credentials.master ?? hl.credentials.address).toLowerCase()}` : '*';
+    const toLeg = (spec: ExDivEvent['leg1'], notionalUsd: number): ExDivL205QuotaLeg => (
+      spec.venue === 'hyperliquid-xyz'
+        ? { venue: 'hl-xyz', accountKey: hlAcc, symbol: spec.symbol, notionalUsd }
+        : { venue: 'binance', accountKey: bnAcc, symbol: spec.symbol, notionalUsd }
+    );
+    return [
+      toLeg(event.leg1, leg1NotionalUsd),
+      toLeg(event.leg2, leg2NotionalUsd),
+    ];
   }
 
   async function checkLivePrerequisites(event: ExDivEvent, mode: 'shadow' | 'live', action: 'open' | 'close', signal: AbortSignal) {
@@ -1284,7 +1316,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     if (mode !== 'live') return keys;
     const settings = store.getSettings();
     if (settings.binanceSource === 'oil') {
-      const bnSyms = checkSharedBinance(event);
+      const bnSyms = checkSharedBinance(event, action);
       // 仅实盘开仓做远端 Binance 持仓/挂单核查（平仓减险不因远端自有持仓被拦截，L084/L205）
       if (action === 'open' && options.remoteOilConflicts && bnSyms.length > 0) {
         const remoteConflicts = await options.remoteOilConflicts(bnSyms, ownLiveBinanceSymbols(), signal);
@@ -1419,6 +1451,14 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       }
       if (quote.leg2.minNotional && leg2ActualNotional < quote.leg2.minNotional) {
         throw new ContractError(400, 'below_min_notional', `${event.leg2.symbol} 低于最小名义金额 $${quote.leg2.minNotional}`);
+      }
+      if (mode === 'live' && options.checkL205Quota) {
+        options.checkL205Quota({
+          action: 'open',
+          stage: 'preview',
+          moduleNotionalUsd: Math.max(leg1ActualNotional, leg2ActualNotional),
+          legs: buildLiveQuotaLegs(event, leg1ActualNotional, leg2ActualNotional),
+        });
       }
     }
 
@@ -1698,84 +1738,105 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     };
 
     // 远端检查后，在同一写事务内核对未决风险、账户、持仓版本及额度，并锁定原请求号。
-    const { job, existingPos } = store.transaction(() => {
-      if (store.getTradeRequestAnySubject(requestId)) {
-        throw new ContractError(409, 'request_reused', '该请求编号已被其他操作占用，请刷新后重试');
-      }
-      const current = store.getEvent(event.id);
-      if (!current) throw new ContractError(404, 'event_not_found', '除息事件不存在');
-      const settings = store.getSettings();
-      if (now() >= preview.expiresAt) throw new ContractError(409, 'preview_expired', '预览已过期，请重新预览');
-      if (operation === 'open') {
-        if (tradingTerms(current) !== tradingTerms(event) || current.updatedAt !== event.updatedAt) {
-          throw new ContractError(409, 'event_changed', '除息事件已修改，请重新预览');
+    let releaseL205Quota: (() => void) | undefined;
+    let job: ExDivJob;
+    let existingPos: ExDivPosition | null;
+    try {
+      const txOut = store.transaction(() => {
+        if (store.getTradeRequestAnySubject(requestId)) {
+          throw new ContractError(409, 'request_reused', '该请求编号已被其他操作占用，请刷新后重试');
         }
-        checkOpenWindow(current, now());
-        if (store.listActivePositions().some(p => p.mode === preview.mode && p.eventId === event.id
-          && tradingTerms(exitEvent(current, p)) !== tradingTerms(current))) {
-          throw new ContractError(409, 'event_changed', '该事件与历史持仓的交易腿不一致，请先核实原持仓');
-        }
-        if (preview.mode === 'live' && (preview.requiresUnverifiedConfirm || current.exemptionStatus === 'unverified')
-          && !confirmUnverifiedExemption) {
-          throw new ContractError(400, 'unverified_exemption_required', '该标的不在当前 Binance 豁免名单中，请勾选确认后再提交实盘委托');
-        }
-      }
-      if (operation === 'open' && settings.revision !== checked.settingsRevision) {
-        throw new ContractError(409, 'settings_changed', '开仓设置已变更，请重新预览');
-      }
-      checkUnsettled(event, preview.mode);
-      const keys = liveAccountKeys(event, preview.mode);
-      if (hashPayload(keys) !== hashPayload(checked.accounts)) throw accountMismatch();
-      for (const venue of Object.keys(keys) as ExDivVenue[]) {
-        if (store.getAccountKey(venue) !== keys[venue]) store.saveAccountKey(venue, keys[venue]!);
-      }
-
-      const existingPos = preview.positionId ? store.getPosition(preview.positionId) : null;
-      if (operation === 'close') {
-        if (!existingPos || existingPos.status !== 'open') {
-          throw new ContractError(409, 'position_not_open', '该持仓已不在可平仓状态');
-        }
-        if (hashPayload(existingPos) !== checked.positionHash) {
-          throw new ContractError(409, 'position_changed', '持仓版本、交易身份或剩余数量已变更，请重新预览');
-        }
-        existingPos.revision = (existingPos.revision ?? 0) + 1;
-      }
-      if (autoRule) {
-        const active = store.getAutoRuleByEvent(event.id);
-        if (!current.enabled || !active?.enabled || active.id !== autoRule.id || active.updatedAt !== autoRule.updatedAt
-          || active.mode !== preview.mode || settings.mode === 'monitor') {
-          throw new ContractError(409, 'rule_changed', '自动规则已变更或停用，本次不发单');
-        }
+        const current = store.getEvent(event.id);
+        if (!current) throw new ContractError(404, 'event_not_found', '除息事件不存在');
+        const settings = store.getSettings();
+        if (now() >= preview.expiresAt) throw new ContractError(409, 'preview_expired', '预览已过期，请重新预览');
         if (operation === 'open') {
-          const entry = autoEntryCheck(current, checked.autoQuote ?? null, active, settings, now(), preview.notionalLeg1Usd);
-          if (entry.problem !== null) throw new ContractError(409, 'entry_changed', `暂缓开仓：${entry.problem}`);
-          const waitSec = cooldownRemainingSec(event.id, preview.mode, active.sliceCooldownSeconds, now());
-          if (waitSec > 0) {
-            throw new ContractError(409, 'cooldown_active', `分批建仓冷却中（还剩 ${waitSec}s），本次不发单`);
+          if (tradingTerms(current) !== tradingTerms(event) || current.updatedAt !== event.updatedAt) {
+            throw new ContractError(409, 'event_changed', '除息事件已修改，请重新预览');
           }
-          preview.pricing = entry.pricing;
-          const used = store.listActivePositions().filter(p => p.eventId === event.id && p.mode === preview.mode)
-            .reduce((sum, p) => sum + p.notionalLeg1Usd, 0);
-          if (Math.round((used + preview.notionalLeg1Usd) * 100) > Math.round(active.maxTotalNotionalUsd * 100)) {
-            throw new ContractError(409, 'target_exceeded', '自动规则剩余额度不足，本次不发单');
+          checkOpenWindow(current, now());
+          if (store.listActivePositions().some(p => p.mode === preview.mode && p.eventId === event.id
+            && tradingTerms(exitEvent(current, p)) !== tradingTerms(current))) {
+            throw new ContractError(409, 'event_changed', '该事件与历史持仓的交易腿不一致，请先核实原持仓');
+          }
+          if (preview.mode === 'live' && (preview.requiresUnverifiedConfirm || current.exemptionStatus === 'unverified')
+            && !confirmUnverifiedExemption) {
+            throw new ContractError(400, 'unverified_exemption_required', '该标的不在当前 Binance 豁免名单中，请勾选确认后再提交实盘委托');
           }
         }
+        if (operation === 'open' && settings.revision !== checked.settingsRevision) {
+          throw new ContractError(409, 'settings_changed', '开仓设置已变更，请重新预览');
+        }
+        checkUnsettled(event, preview.mode);
+        const keys = liveAccountKeys(event, preview.mode);
+        if (hashPayload(keys) !== hashPayload(checked.accounts)) throw accountMismatch();
+        for (const venue of Object.keys(keys) as ExDivVenue[]) {
+          if (store.getAccountKey(venue) !== keys[venue]) store.saveAccountKey(venue, keys[venue]!);
+        }
+
+        const loadedPos = preview.positionId ? store.getPosition(preview.positionId) : null;
+        if (operation === 'close') {
+          if (!loadedPos || loadedPos.status !== 'open') {
+            throw new ContractError(409, 'position_not_open', '该持仓已不在可平仓状态');
+          }
+          if (hashPayload(loadedPos) !== checked.positionHash) {
+            throw new ContractError(409, 'position_changed', '持仓版本、交易身份或剩余数量已变更，请重新预览');
+          }
+          loadedPos.revision = (loadedPos.revision ?? 0) + 1;
+        }
+        if (autoRule) {
+          const active = store.getAutoRuleByEvent(event.id);
+          if (!current.enabled || !active?.enabled || active.id !== autoRule.id || active.updatedAt !== autoRule.updatedAt
+            || active.mode !== preview.mode || settings.mode === 'monitor') {
+            throw new ContractError(409, 'rule_changed', '自动规则已变更或停用，本次不发单');
+          }
+          if (operation === 'open') {
+            const entry = autoEntryCheck(current, checked.autoQuote ?? null, active, settings, now(), preview.notionalLeg1Usd);
+            if (entry.problem !== null) throw new ContractError(409, 'entry_changed', `暂缓开仓：${entry.problem}`);
+            const waitSec = cooldownRemainingSec(event.id, preview.mode, active.sliceCooldownSeconds, now());
+            if (waitSec > 0) {
+              throw new ContractError(409, 'cooldown_active', `分批建仓冷却中（还剩 ${waitSec}s），本次不发单`);
+            }
+            preview.pricing = entry.pricing;
+            const used = store.listActivePositions().filter(p => p.eventId === event.id && p.mode === preview.mode)
+              .reduce((sum, p) => sum + p.notionalLeg1Usd, 0);
+            if (Math.round((used + preview.notionalLeg1Usd) * 100) > Math.round(active.maxTotalNotionalUsd * 100)) {
+              throw new ContractError(409, 'target_exceeded', '自动规则剩余额度不足，本次不发单');
+            }
+          }
+        }
+        // 远端查询让出过执行权，本地互斥检查与写入意图之间不得再异步等待。
+        if (preview.mode === 'live' && settings.binanceSource === 'oil') checkSharedBinance(event, operation);
+        if (operation === 'open' && preview.mode === 'live' && options.checkL205Quota) {
+          const releaseFn = options.checkL205Quota({
+            action: 'open',
+            stage: 'confirm',
+            moduleNotionalUsd: Math.max(preview.leg1.notionalUsd, preview.leg2.notionalUsd),
+            legs: buildLiveQuotaLegs(event, preview.leg1.notionalUsd, preview.leg2.notionalUsd),
+          });
+          if (typeof releaseFn === 'function') releaseL205Quota = releaseFn;
+        }
+        const createdJob: ExDivJob = {
+          id: jobId, requestId, eventId: event.id, positionId: loadedPos?.id ?? null,
+          action: operation, mode: preview.mode, source: autoRule ? 'auto' : 'manual', status: 'running',
+          notionalLeg1Usd: preview.notionalLeg1Usd, message: null, legs: [leg1, leg2], createdAt, updatedAt: createdAt,
+          ...(operation === 'open' && checked.leg2IndexPrice !== undefined ? { openLeg2IndexPrice: checked.leg2IndexPrice } : {}),
+          ...(loadedPos ? { closeStart: { leg1Qty: loadedPos.leg1Qty, leg2Qty: loadedPos.leg2Qty } } : {}),
+        };
+        store.upsertJob(createdJob);
+        const closing = loadedPos ? { ...loadedPos, status: 'closing' as const, updatedAt: createdAt } : null;
+        if (closing) store.upsertPosition(closing);
+        recordAccepted(requestId, subject, operation, 'job', createdJob.id, { job: createdJob, position: closing }, pHash);
+        return { job: createdJob, existingPos: loadedPos };
+      });
+      job = txOut.job;
+      existingPos = txOut.existingPos;
+    } catch (err) {
+      if (releaseL205Quota) {
+        try { releaseL205Quota(); } catch { /* best effort */ }
       }
-      // 远端查询让出过执行权，本地互斥检查与写入意图之间不得再异步等待。
-      if (preview.mode === 'live' && settings.binanceSource === 'oil') checkSharedBinance(event);
-      const job: ExDivJob = {
-        id: jobId, requestId, eventId: event.id, positionId: existingPos?.id ?? null,
-        action: operation, mode: preview.mode, source: autoRule ? 'auto' : 'manual', status: 'running',
-        notionalLeg1Usd: preview.notionalLeg1Usd, message: null, legs: [leg1, leg2], createdAt, updatedAt: createdAt,
-        ...(operation === 'open' && checked.leg2IndexPrice !== undefined ? { openLeg2IndexPrice: checked.leg2IndexPrice } : {}),
-        ...(existingPos ? { closeStart: { leg1Qty: existingPos.leg1Qty, leg2Qty: existingPos.leg2Qty } } : {}),
-      };
-      store.upsertJob(job);
-      const closing = existingPos ? { ...existingPos, status: 'closing' as const, updatedAt: createdAt } : null;
-      if (closing) store.upsertPosition(closing);
-      recordAccepted(requestId, subject, operation, 'job', job.id, { job, position: closing }, pHash);
-      return { job, existingPos };
-    });
+      throw err;
+    }
 
     try {
       // === Shadow 模式：零网络、本地按盘口模拟成交 ===
@@ -2072,6 +2133,10 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         log(`除息套利任务 ${job.id} 暂未恢复：${sanitizeErrorText(recoveryError)}`);
       }
       throw err;
+    } finally {
+      if (releaseL205Quota) {
+        try { releaseL205Quota(); } catch { /* best effort */ }
+      }
     }
   }
 

@@ -170,6 +170,20 @@ export type ApyxL205CommitResult =
   | { ok: true }
   | { ok: false; reason: string };
 
+export interface ApyxL205QuotaCheckInput {
+  readonly accountKey: string;
+  readonly symbol: string;
+  /** 开仓预计对冲名义额（USD）；传入 null 时仅校验配额库可用性（fail-closed）。 */
+  readonly notionalUsd: number | null;
+  readonly reserve: boolean;
+  readonly ttlMs?: number;
+  readonly reason?: string;
+}
+
+export type ApyxL205QuotaCheckResult =
+  | { readonly ok: true; readonly release?: () => void }
+  | { readonly ok: false; readonly reason: string };
+
 export interface ApyxL205CoordinatorOptions {
   /**
    * 是否允许 CoW 与 Flash-Loop 在同一 Binance 账户共享 STRCUSDT 子账本并 24×7 并发实盘（默认 true，Phase 1 S5）。
@@ -182,6 +196,8 @@ export interface ApyxL205CoordinatorOptions {
   externalPeerBusySymbols?: () => ReadonlySet<string>;
   /** 平台级 L205 仲裁器查询钩子（统一覆盖全部 8 域及 fail-closed）。 */
   platformConflictCheck?: (accountKey: string, symbol: string) => string | null;
+  /** 平台级 L205 名义配额仲裁钩子（开仓校验/原子预留与坏库 fail-closed；平仓减杠杆豁免）。 */
+  platformQuotaCheck?: (input: ApyxL205QuotaCheckInput) => ApyxL205QuotaCheckResult;
 }
 
 const ENGINE_LABELS: Record<ApyxL205EngineId, string> = {
@@ -226,6 +242,7 @@ export class ApyxL205Coordinator {
   private readonly readLocalL205?: () => ReadonlyMap<string, string>;
   private readonly externalPeerBusySymbols?: () => ReadonlySet<string>;
   private readonly platformConflictCheck?: (accountKey: string, symbol: string) => string | null;
+  private readonly platformQuotaCheck?: (input: ApyxL205QuotaCheckInput) => ApyxL205QuotaCheckResult;
 
   private readonly participants = new Map<ApyxL205EngineId, ApyxL205Participant>();
   private readonly degradedErrors = new Map<ApyxL205EngineId, string>();
@@ -246,6 +263,7 @@ export class ApyxL205Coordinator {
     this.readLocalL205 = options.readLocalL205;
     this.externalPeerBusySymbols = options.externalPeerBusySymbols;
     this.platformConflictCheck = options.platformConflictCheck;
+    this.platformQuotaCheck = options.platformQuotaCheck;
   }
 
   registerParticipant(participant: ApyxL205Participant): () => void {
@@ -310,6 +328,51 @@ export class ApyxL205Coordinator {
       }
     }
     return null;
+  }
+
+  /** 同步核验平台级 L205 开仓名义配额与配额库可用性（不扣减槽位，平仓/减杠杆豁免）。 */
+  checkOpenQuota(input: { accountKey?: string | null; symbol?: string; notionalUsd: number | null }): { ok: true } | { ok: false; reason: string } {
+    if (!this.platformQuotaCheck) return { ok: true };
+    const resolvedKey = input.accountKey
+      ?? [...this.participants.values()].map(p => p.accountKey()).find((k): k is string => Boolean(k))
+      ?? '*';
+    try {
+      const res = this.platformQuotaCheck({
+        accountKey: resolvedKey,
+        symbol: input.symbol ?? APYX_HEDGE_SYMBOL,
+        notionalUsd: input.notionalUsd,
+        reserve: false,
+      });
+      return res.ok ? { ok: true } : { ok: false, reason: res.reason };
+    } catch (error) {
+      return { ok: false, reason: `L205 平台配额核对失败（fail-closed）：${sanitizeExecError(error)}` };
+    }
+  }
+
+  /** 同步原子预留平台级 L205 开仓名义配额槽位（提交开仓前调用，结束后须调用返回的 release）。 */
+  reserveOpenQuota(input: {
+    accountKey?: string | null;
+    symbol?: string;
+    notionalUsd: number;
+    ttlMs?: number;
+    reason?: string;
+  }): ApyxL205QuotaCheckResult {
+    if (!this.platformQuotaCheck) return { ok: true };
+    const resolvedKey = input.accountKey
+      ?? [...this.participants.values()].map(p => p.accountKey()).find((k): k is string => Boolean(k))
+      ?? '*';
+    try {
+      return this.platformQuotaCheck({
+        accountKey: resolvedKey,
+        symbol: input.symbol ?? APYX_HEDGE_SYMBOL,
+        notionalUsd: input.notionalUsd,
+        reserve: true,
+        ...(input.ttlMs !== undefined ? { ttlMs: input.ttlMs } : {}),
+        ...(input.reason !== undefined ? { reason: input.reason } : {}),
+      });
+    } catch (error) {
+      return { ok: false, reason: `L205 平台配额预留失败（fail-closed）：${sanitizeExecError(error)}` };
+    }
   }
 
   /** 同步核验进程外部（locks / native-spread / cex-wick / 平台级 L205 仲裁器等非 Apyx 模块）是否占用 STRCUSDT。 */
@@ -392,11 +455,14 @@ export class ApyxL205Coordinator {
     engineId: ApyxL205EngineId,
     accountKey: string,
     extra?: ApyxL205ExternalChecks,
+    openNotionalUsd?: number | null,
   ): ApyxL205ActivationResult {
     const degraded = this.degradedReason(engineId, accountKey);
     if (degraded) return { ok: false, reason: degraded };
     const ext = this.checkExternalConflict(extra, accountKey);
     if (ext) return { ok: false, reason: ext };
+    const quota = this.checkOpenQuota({ accountKey, notionalUsd: openNotionalUsd ?? null });
+    if (!quota.ok) return { ok: false, reason: quota.reason };
     if (!this.allowConcurrentSameAccount) {
       const peerReason = this.peerClaimReason(engineId, accountKey);
       if (peerReason) return { ok: false, reason: peerReason };
@@ -418,6 +484,7 @@ export class ApyxL205Coordinator {
     accountKey: string,
     token: symbol,
     extra?: ApyxL205ExternalChecks,
+    openNotionalUsd?: number | null,
   ): ApyxL205CommitResult {
     const pending = this.pendingClaims.get(engineId);
     if (!pending || pending.token !== token || pending.accountKey !== accountKey) {
@@ -432,6 +499,11 @@ export class ApyxL205Coordinator {
     if (ext) {
       this.pendingClaims.delete(engineId);
       return { ok: false, reason: ext };
+    }
+    const quota = this.checkOpenQuota({ accountKey, notionalUsd: openNotionalUsd ?? null });
+    if (!quota.ok) {
+      this.pendingClaims.delete(engineId);
+      return { ok: false, reason: quota.reason };
     }
     if (!this.allowConcurrentSameAccount) {
       const peerReason = this.peerClaimReason(engineId, accountKey);

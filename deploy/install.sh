@@ -47,6 +47,11 @@
 #                                             脚本化时加 --dex-keys-stdin，从标准输入读三或四行。这一版只读账户的保证金与持仓，不下单；
 #                                             沿用当前已装版本、不联网升级（已装版本不带这项时先升级到最新版），随后只重启 DEX 价差服务
 #   sudo bash install.sh --unset-dex-keys     去掉场所账户并重启 DEX 价差服务；不换版本、不联网
+#   sudo bash install.sh --enable-backup [--backup-dir <目录>] [--backup-keep <份数>]
+#                                             启用每日自动灾备备份定时器（trading-platform-backup.timer，docs/backup.md）：
+#                                             在线一致性快照全部 SQLite 与配置密钥（0600/0700）并生成 SHA-256 清单；
+#                                             默认按需启用，不改动未启用的既有部署；沿用当前已装版本、不联网升级
+#   sudo bash install.sh --disable-backup     停用并撤下自动备份定时单元（保留已有备份归档）；不换版本、不联网
 #
 # 页面总在 127.0.0.1 监听（用 SSH 隧道打开）；在 config.json 写 "host": "<本机 Tailscale IP>" 后也在该地址监听，直接打开。
 # 删除 /etc/trading-platform/login-password 再执行本脚本即取消密码，只能用数据目录 access-url 里的链接登录。
@@ -97,6 +102,12 @@ WATCH_SENDER=${TP_WATCH_SENDER:-/etc/main-watch/sender}
 IMPORT_DIR=${TP_IMPORT_DIR:-/var/lib/trading-platform-import}
 UPDATE_DIR=${TP_UPDATE_DIR:-/var/lib/trading-platform-update}
 if [[ "$TEST_MODE" == 1 && -z "${TP_UPDATE_DIR:-}" ]]; then UPDATE_DIR="$IMPORT_DIR-updates"; fi
+BACKUP_DIR=${TP_BACKUP_DIR:-/var/backups/trading-platform}
+BACKUP_CONF_DIR=${TP_BACKUP_CONF_DIR:-/etc/trading-platform-backup}
+if [[ "$TEST_MODE" == 1 && -z "${TP_BACKUP_DIR:-}" ]]; then BACKUP_DIR="$APP_DIR-backups"; fi
+if [[ "$TEST_MODE" == 1 && -z "${TP_BACKUP_CONF_DIR:-}" ]]; then BACKUP_CONF_DIR="$CONF_DIR-backup"; fi
+backup_dir_explicit=0
+if [[ -n "${TP_BACKUP_DIR:-}" ]]; then backup_dir_explicit=1; fi
 UNIT_DIR=$(dirname "$UNIT_FILE")
 IMPORT_UNITS=("$SERVICE-import.path" "$SERVICE-import.service")
 # Each root helper watches its service account's private handoff, the trading import queue and the control update queue.
@@ -304,7 +315,7 @@ restore_import() {
   printf '恢复%s前的配置失败：%s。恢复目录已保留在 %s，请以 root 核对原件与清单后恢复。\n' "$backup_what" "$(join "${failed[@]}")" "$backup_dir" >&2
   return 1
 }
-usage() { sed -n '2,55p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,62p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 # TP_PAGE_UPGRADE_GUARD=1
 # A verified installer with this capability enforces --upgrade-from under .install.lock.
@@ -342,6 +353,10 @@ mev_executor=''
 mev_owner=''
 mev_worker_url=''
 mev_worker_id=''
+enable_backup=0
+disable_backup=0
+backup_dir_arg=''
+backup_keep_arg=''
 while (($#)); do
   case "$1" in
     --import-workbench) import_workbench=1; shift ;;
@@ -374,6 +389,10 @@ while (($#)); do
     --mev-owner) [[ $# -ge 2 && -n "$2" ]] || usage 2; mev_owner=$2; shift 2 ;;
     --mev-worker-url) [[ $# -ge 2 && -n "$2" ]] || usage 2; mev_worker_url=$2; shift 2 ;;
     --mev-worker-id) [[ $# -ge 2 && -n "$2" ]] || usage 2; mev_worker_id=$2; shift 2 ;;
+    --enable-backup) enable_backup=1; shift ;;
+    --disable-backup) disable_backup=1; shift ;;
+    --backup-dir) [[ $# -ge 2 && -n "$2" ]] || usage 2; backup_dir_arg=$2; shift 2 ;;
+    --backup-keep) [[ $# -ge 2 && -n "$2" ]] || usage 2; backup_keep_arg=$2; shift 2 ;;
     --version|--latest-version) [[ $# -ge 2 && -n "$2" ]] || usage 2; version=$2; explicit_version=0; if [[ $1 == --version ]]; then explicit_version=1; fi; shift 2 ;;
     --upgrade-from) [[ $# -ge 2 && -n "$2" ]] || usage 2; upgrade_from=$2; shift 2 ;;
     --package) [[ $# -ge 2 && -n "$2" ]] || usage 2; package_dir=$2; shift 2 ;;
@@ -427,6 +446,15 @@ if ((set_dex_keys || unset_dex_keys)); then dex_keys_change=1; fi
 ((set_dex_keys || !dex_keys_stdin)) || fail '--dex-keys-stdin 须和 --set-dex-keys 一起使用'
 ((!dex_keys_stdin || (!password_stdin && !mev_stdin && !mev_token_stdin))) || fail '--dex-keys-stdin 与 --password-stdin、--mev-stdin、--mev-token-stdin 都读标准输入，请分开执行'
 ((!set_dex_keys || !(set_mev || set_mev_remote) || dex_keys_stdin || mev_stdin || mev_token_stdin)) || fail '--set-dex-keys 与 --set-mev / --set-mev-remote 都要在终端里逐项询问，请分两次执行'
+backup_change=0
+if ((enable_backup || disable_backup)); then backup_change=1; fi
+((!enable_backup || !disable_backup)) || fail '--enable-backup 与 --disable-backup 只能用一个'
+((enable_backup)) || [[ -z "$backup_dir_arg$backup_keep_arg" ]] || fail '--backup-dir 与 --backup-keep 须和 --enable-backup 一起使用'
+[[ -z "$backup_keep_arg" || "$backup_keep_arg" =~ ^[1-9][0-9]*$ ]] || fail '--backup-keep 须为正整数'
+if [[ -n "$backup_dir_arg" ]]; then
+  BACKUP_DIR=$backup_dir_arg
+  backup_dir_explicit=1
+fi
 
 [[ "$(uname -s)" == Linux ]] || fail '只支持 Linux。'
 if [[ "$TEST_MODE" != 1 ]]; then
@@ -625,6 +653,44 @@ owned_observer_unit() {
   [[ -f "$1" && ! -L "$1" && $(stat -c '%u %a %h' -- "$1") == '0 644 1' ]] &&
     grep -Fxq '# Managed by trading-platform: CrowdSec observer v1' "$1"
 }
+owned_backup_unit() {
+  local expected_uid=0
+  [[ "$TEST_MODE" != 1 ]] || expected_uid=$(id -u)
+  [[ -f "$1" && ! -L "$1" && $(stat -c '%u %a %h' -- "$1") == "$expected_uid 644 1" ]] &&
+    grep -Fxq '# Managed by trading-platform: automated backup v1' "$1"
+}
+mode_is_private() {
+  local mode
+  mode=$(stat -c %a -- "$1") || return 1
+  [[ "$mode" =~ ^[0-7]{1,4}$ ]] || return 1
+  (( (8#$mode & 0077) == 0 ))
+}
+validate_backup_paths() {
+  local dir dir_real protected protected_real
+  local -a protected_list=("$APP_DIR" "$CONF_DIR" "$DEX_CONF_DIR" "$DATA_DIR" "$DEX_STATE" "$MARKET_STATE" "$IMPORT_DIR" "$UPDATE_DIR" "$observer_dir")
+  if [[ "$TEST_MODE" != 1 ]]; then
+    protected_list+=("$UNIT_DIR" /etc/systemd/system)
+  fi
+  for dir in "$BACKUP_DIR" "$BACKUP_CONF_DIR"; do
+    [[ "$dir" =~ ^/[[:alnum:]_./+-]+$ && "$dir" != / && "$dir" != *//* && "$dir/" != */./* && "$dir/" != */../* ]] || {
+      log "自动备份目录须为规范绝对路径且不含特殊字符：$dir"; return 1;
+    }
+    [[ ! -L "$dir" ]] || { log "自动备份目录不能是符号链接：$dir"; return 1; }
+    dir_real=$(realpath -m -- "$dir") || return 1
+    for protected in "${protected_list[@]}"; do
+      protected_real=$(realpath -m -- "$protected") || return 1
+      if [[ "$dir_real" == "$protected_real" || "$dir_real" == "$protected_real/"* || "$protected_real" == "$dir_real/"* ]]; then
+        log "自动备份目录 $dir 不得与平台目录 $protected 重叠"; return 1
+      fi
+    done
+  done
+  local b_real c_real
+  b_real=$(realpath -m -- "$BACKUP_DIR") || return 1
+  c_real=$(realpath -m -- "$BACKUP_CONF_DIR") || return 1
+  if [[ "$b_real" == "$c_real" || "$b_real" == "$c_real/"* || "$c_real" == "$b_real/"* ]]; then
+    log "备份归档目录 $BACKUP_DIR 与备份配置目录 $BACKUP_CONF_DIR 不得重叠"; return 1
+  fi
+}
 # systemd may adjust the state directory's ownership at startup. Reserve its path
 # before provisioning another component's directory or a root helper handoff.
 [[ ! -L "$MARKET_STATE" ]] || fail '行情状态目录不能是符号链接。'
@@ -735,6 +801,11 @@ if [[ -z "$version$package_dir" && "$installed_sha" =~ ^[a-f0-9]{64}$ ]]; then
   # The venue accounts follow the same rule: keep the installed release when it can hold them, removal never moves it.
   if ((set_dex_keys)); then if [[ -f "$installed_root/src/dex/keys-setup.ts" ]]; then keep_installed=1; else keep_installed=0; fi; fi
   if ((unset_dex_keys)); then keep_installed=1; fi
+  if ((enable_backup)); then
+    if [[ -f "$installed_root/deploy/backup.sh" && -f "$installed_root/deploy/$SERVICE-backup.service" && -f "$installed_root/deploy/$SERVICE-backup.timer" ]]; then keep_installed=1
+    else keep_installed=0; fi
+  fi
+  if ((disable_backup)); then keep_installed=1; fi
 fi
 if ((keep_installed)); then
   expected=$installed_sha
@@ -846,6 +917,11 @@ if [[ -e "$release_dir/src/dex" || -e "$release_dir/deploy/$DEX.service" || -e "
   [[ "$split" == 1 && -f "$release_dir/src/dex/main.ts" && -f "$release_dir/src/dex/probe.ts" && -f "$release_dir/src/dex/move-db.ts" &&
      -f "$release_dir/deploy/$DEX.service" && "$(read_value "$release_dir/.dex-sha256")" =~ ^[0-9a-f]{64}$ ]] ||
     fail 'DEX 价差组件程序包不完整，未切换版本。'
+fi
+if ((enable_backup)); then
+  [[ -f "$release_dir/deploy/backup.sh" && -f "$release_dir/deploy/$SERVICE-backup.service" && -f "$release_dir/deploy/$SERVICE-backup.timer" ]] ||
+    fail "版本 $new_version 不含自动备份组件，请用最新版本启用"
+  validate_backup_paths || fail '自动备份目录参数无效，未切换版本。'
 fi
 
 # ---- 2. Node.js -------------------------------------------------------------------
@@ -1459,7 +1535,8 @@ FLOCK_BIN=$(command -v flock)
 render_to() {
   [[ -f "$1" ]] && sed -e "s|@NODE@|$NODE_BIN|g" -e "s|@APP_DIR@|$APP_DIR|g" -e "s|@CONF_DIR@|$CONF_DIR|g" -e "s|@DATA_DIR@|$DATA_DIR|g" \
     -e "s|@IMPORT_DIR@|$IMPORT_DIR|g" -e "s|@UPDATE_DIR@|$UPDATE_DIR|g" -e "s|@CONTROL_UID@|$CONTROL_UID|g" -e "s|@CONTROL_GID@|$CONTROL_GID|g" \
-    -e "s|@FLOCK@|$FLOCK_BIN|g" -e "s|@WORKBENCH_ENV@|$WORKBENCH_ENV|g" -e "s|@DEX_CONF_DIR@|$DEX_CONF_DIR|g" "$1" >"$2" && [[ -s "$2" ]]
+    -e "s|@FLOCK@|$FLOCK_BIN|g" -e "s|@WORKBENCH_ENV@|$WORKBENCH_ENV|g" -e "s|@DEX_CONF_DIR@|$DEX_CONF_DIR|g" \
+    -e "s|@BACKUP_DIR@|$BACKUP_DIR|g" -e "s|@BACKUP_CONF_DIR@|$BACKUP_CONF_DIR|g" "$1" >"$2" && [[ -s "$2" ]]
 }
 # Build both forward and rollback records against the configuration that will actually remain on disk. The fixed
 # code pins survive page releases; public listen settings and the expected runtime config must match the same files.
@@ -2312,6 +2389,150 @@ reconcile_crowdsec() {
     changes+=('CrowdSec 拦截统计定时采集')
   else skipped+=('拦截统计采集（运行正常）'); fi
 }
+# Optional daily disaster-recovery backup timer (docs/backup.md). Opt-in via --enable-backup or existing backup.conf /
+# managed units, so existing deployments and tests stay untouched until opted in.
+ensure_private_backup_dir() {
+  local dir=$1 expected_uid=0 parent
+  [[ "$TEST_MODE" != 1 ]] || expected_uid=$(id -u)
+  [[ ! -L "$dir" ]] || { log "自动备份目录不能是符号链接：$dir"; return 1; }
+  if [[ -e "$dir" ]]; then
+    if [[ ! -d "$dir" || "$(stat -c %u -- "$dir")" != "$expected_uid" ]] || ! mode_is_private "$dir"; then
+      log "已有自动备份目录 $dir 的类型、属主或权限不符（须 0700 且归属当前管理账户）"
+      return 1
+    fi
+    return 0
+  fi
+  parent=$(dirname -- "$dir")
+  [[ -d "$parent" && ! -L "$parent" ]] || { log "自动备份目录的父目录不存在或为符号链接：$parent"; return 1; }
+  if [[ "$TEST_MODE" != 1 ]]; then
+    if [[ "$(stat -c %u -- "$parent")" != 0 ]] || ! mode_denies_other_writers "$parent"; then
+      log "自动备份目录的父目录 $parent 须由 root 所有且组和其他人不可写"
+      return 1
+    fi
+  fi
+  as_root_dir "$dir" 700 || return 1
+}
+update_backup_keep_conf() {
+  local conf="$BACKUP_CONF_DIR/backup.conf" expected_uid=0 tmp_conf
+  [[ "$TEST_MODE" != 1 ]] || expected_uid=$(id -u)
+  ensure_private_backup_dir "$BACKUP_CONF_DIR" || return 1
+  if [[ -e "$conf" || -L "$conf" ]]; then
+    if [[ ! -f "$conf" || -L "$conf" || "$(stat -c '%u:%h' -- "$conf")" != "$expected_uid:1" ]] || ! mode_is_private "$conf"; then
+      log "已有备份配置文件 $conf 须为单链接普通文件且权限为 0600"
+      return 1
+    fi
+  fi
+  tmp_conf=$(mktemp "$BACKUP_CONF_DIR/.backup.conf.XXXXXXXX") || return 1
+  chmod 600 "$tmp_conf" || { rm -f -- "$tmp_conf"; return 1; }
+  if ! "$NODE_BIN" --input-type=module - "$conf" "$tmp_conf" "$backup_keep_arg" <<'JS'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+const [src, dst, keep] = process.argv.slice(2);
+const lines = existsSync(src) ? readFileSync(src, 'utf8').replace(/\r\n/g, '\n').split('\n') : ['# 统一交易平台自动备份配置（0600 root:root）'];
+if (lines.length && lines[lines.length - 1] === '') lines.pop();
+let replaced = false;
+const next = lines.map(line => {
+  if (/^\s*TP_BACKUP_KEEP\s*=/.test(line)) { replaced = true; return `TP_BACKUP_KEEP=${keep}`; }
+  return line;
+});
+if (!replaced) next.push(`TP_BACKUP_KEEP=${keep}`);
+writeFileSync(dst, next.join('\n') + '\n', { mode: 0o600 });
+JS
+  then
+    rm -f -- "$tmp_conf"
+    return 1
+  fi
+  if [[ -f "$conf" ]] && cmp -s -- "$tmp_conf" "$conf"; then
+    rm -f -- "$tmp_conf"
+    return 0
+  fi
+  if sync "$tmp_conf" && mv -Tf -- "$tmp_conf" "$conf" && sync "$BACKUP_CONF_DIR"; then
+    changes+=("自动备份保留份数（TP_BACKUP_KEEP=$backup_keep_arg）")
+    return 0
+  fi
+  rm -f -- "$tmp_conf" 2>/dev/null || true
+  return 1
+}
+reconcile_backup() {
+  local target=$1 backup_unit="$SERVICE-backup" unit modified=0 fragment
+  local managed_present=0 has_assets=0 expected_uid=0 existing_backup_dir=''
+  [[ "$TEST_MODE" != 1 ]] || expected_uid=$(id -u)
+  for unit in "$backup_unit.service" "$backup_unit.timer"; do
+    if is_unit_masked "$unit"; then
+      if [[ "$TEST_MODE" != 1 ]] && systemctl is-active --quiet "$unit" 2>/dev/null; then
+        steady systemctl stop "$unit" || true
+      fi
+      if ((enable_backup || disable_backup)) || [[ -e "$UNIT_DIR/$unit" || -L "$UNIT_DIR/$unit" ]]; then
+        skipped+=("自动备份（$unit 已被屏蔽，保留 mask）")
+      fi
+      return 0
+    fi
+  done
+  for unit in "$backup_unit.service" "$backup_unit.timer"; do
+    if [[ "$TEST_MODE" != 1 ]]; then
+      fragment=$(systemctl show -p FragmentPath --value "$unit" 2>/dev/null || true)
+      if [[ -n "$fragment" && "$fragment" != "$UNIT_DIR/$unit" ]]; then
+        if ((enable_backup || disable_backup)); then skipped+=("自动备份（保留已有同名单元 $unit）"); fi
+        return 0
+      fi
+    fi
+    if [[ -e "$UNIT_DIR/$unit" || -L "$UNIT_DIR/$unit" ]]; then
+      if owned_backup_unit "$UNIT_DIR/$unit"; then
+        managed_present=1
+      else
+        if ((enable_backup || disable_backup)); then skipped+=("自动备份（保留已有同名单元 $unit）"); fi
+        return 0
+      fi
+    fi
+  done
+  if ((!enable_backup && !disable_backup && !managed_present)); then
+    return 0
+  fi
+  if [[ -f "$target/deploy/backup.sh" && -f "$target/deploy/$backup_unit.service" && -f "$target/deploy/$backup_unit.timer" ]]; then
+    has_assets=1
+  fi
+  if ((disable_backup || !has_assets)); then
+    if ((managed_present)); then
+      if [[ "$TEST_MODE" != 1 ]]; then
+        if [[ -e "$UNIT_DIR/$backup_unit.timer" ]]; then steady systemctl disable --now --quiet "$backup_unit.timer" || return 1; fi
+        if [[ -e "$UNIT_DIR/$backup_unit.service" ]]; then steady systemctl stop "$backup_unit.service" 2>/dev/null || true; fi
+      fi
+      rm -f -- "$UNIT_DIR/$backup_unit.timer" "$UNIT_DIR/$backup_unit.service" || return 1
+      if [[ "$TEST_MODE" != 1 ]]; then steady systemctl daemon-reload || return 1; fi
+      changes+=('已停用并撤下自动备份定时单元（已有备份归档已保留）')
+    elif ((disable_backup)); then
+      skipped+=('自动备份（本来就未启用）')
+    fi
+    return 0
+  fi
+  if ((!backup_dir_explicit)) && owned_backup_unit "$UNIT_DIR/$backup_unit.service"; then
+    existing_backup_dir=$(installed_unit_path "$UNIT_DIR/$backup_unit.service" --backup-dir 2>/dev/null || true)
+    if [[ -n "$existing_backup_dir" ]]; then BACKUP_DIR=$existing_backup_dir; fi
+  fi
+  validate_backup_paths || return 1
+  ensure_private_backup_dir "$BACKUP_DIR" || return 1
+  if [[ -n "$backup_keep_arg" ]]; then
+    update_backup_keep_conf || return 1
+  fi
+  for unit in "$backup_unit.service" "$backup_unit.timer"; do
+    render_to "$target/deploy/$unit" "$work_dir/$unit" || return 1
+    if ! cmp -s "$work_dir/$unit" "$UNIT_DIR/$unit" || [[ -L "$UNIT_DIR/$unit" || $(stat -c '%u %a %h' "$UNIT_DIR/$unit") != "$expected_uid 644 1" ]]; then
+      put_file "$work_dir/$unit" "$UNIT_DIR/$unit" 644 || return 1
+      modified=1
+    elif [[ "$TEST_MODE" != 1 && $(systemctl show -p NeedDaemonReload --value "$unit") == yes ]]; then
+      modified=1
+    fi
+  done
+  if [[ "$TEST_MODE" == 1 ]]; then
+    if ((modified)); then changes+=('自动备份定时单元'); else skipped+=('自动备份定时单元（未变化）'); fi
+    return 0
+  fi
+  if ((modified)); then steady systemctl daemon-reload || return 1; fi
+  enable_service "$backup_unit.timer" || return 1
+  if ((modified)) || ! systemctl is-active --quiet "$backup_unit.timer"; then
+    steady systemctl restart "$backup_unit.timer" || return 1
+    changes+=('每日自动备份定时器')
+  else skipped+=('自动备份定时器（运行正常）'); fi
+}
 activate_candidate() {
   resume_password_writer=0 # activate and its fallback now own recovery
   apply_dex_keys && activate "$candidate" "$STATE" || return 1
@@ -2346,6 +2567,7 @@ else
       finish_password_revocation
       save_record "$fallback" || fail '已切回上一版，但无法保存部署状态。'
       reconcile_crowdsec "$previous_dir" || log '拦截统计单元恢复失败，请重跑安装器'
+      reconcile_backup "$previous_dir" || log '自动备份单元恢复失败，请重跑安装器'
       if [[ "$TEST_MODE" != 1 ]]; then ensure_import_path "$previous_dir"; fi
       if [[ "$(read_value "$fallback/dex-mode")" == external ]]; then
         fail "新版本 $new_version 启动失败，已回退到 $previous_version，平台 DEX 保持待机；请核实外部原型状态后重新执行安装"
@@ -2365,6 +2587,11 @@ else
 fi
 if [[ "$TEST_MODE" != 1 || ${TP_TEST_ARM:-0} == 1 ]]; then ensure_import_path "$release_dir"; fi
 reconcile_crowdsec "$release_dir" || log '拦截统计单元更新失败，交易服务不受影响，请重跑安装器'
+if ((backup_change)); then
+  reconcile_backup "$release_dir" || fail '自动备份配置失败，交易服务不受影响，请检查参数与目录权限后重试'
+else
+  reconcile_backup "$release_dir" || log '自动备份单元更新失败，交易服务不受影响，请重跑安装器'
+fi
 trap 'exit 130' INT TERM HUP
 trap - PIPE
 if ((interrupted)); then log '已收到停止信号；服务已正常运行，安装已完成。'; fi

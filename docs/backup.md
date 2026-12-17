@@ -1,0 +1,223 @@
+# 自动化灾备备份与恢复演练
+
+2026-12-18，R3（高风险部署与凭据边界）。回滚基线版本为 `v0.306.0`。
+
+本方案为单机部署的统一交易平台提供幂等、安全、支持 WAL 在线一致性的定时全量备份，以及隔离目录一键恢复演练和受控生产恢复流程。
+
+## 1. R3 变更前对齐（四项）
+
+### 1.1 用户可见行为
+
+- **安装器按需启用与关闭**：`deploy/install.sh` 新增 `--enable-backup`（可选配合 `--backup-dir <目录>`、`--backup-keep <份数>`）与 `--disable-backup`。未显式启用且服务器上不存在托管备份单元时，常规升级与重装保持原行为不变，不自动创建备份目录或开启定时器；执行 `--disable-backup` 撤下托管单元后，已有归档与 `backup.conf` 保留，后续常规升级不会自动重新开启。
+- **每日定时备份**：启用后安装 `trading-platform-backup.service` 与 `trading-platform-backup.timer`（默认每日 `03:15` 触发，附带最长 `30m` 随机抖动与 `Persistent=true`）。也可随时手工执行 `sudo bash /opt/trading-platform/current/deploy/backup.sh`。
+- **备份产物**：在 `BACKUP_DIR`（默认 `/var/backups/trading-platform`，`0700 root:root`）原子生成 `tp-backup-YYYYMMDDTHHMMSSZ.tar.gz`（`0600`）及其外部校验文件 `tp-backup-YYYYMMDDTHHMMSSZ.tar.gz.sha256`（`0600`）。归档内含 `manifest.json`、`SHA256SUMS` 以及全部 SQLite 在线一致性快照、配置、密钥与策略状态文件。
+- **本地轮换与可选异地同步**：新备份校验落盘后再按保留份数（默认 `14` 份）清理最旧的托管备份文件；可通过 `/etc/trading-platform-backup/backup.conf`（`0600 root:root`）可选开启 `rclone` 或 `rsync` 异地同步钩子（默认关闭 `off`）。
+- **一键恢复演练与受控恢复**：`deploy/restore.sh` 提供：
+  - `--dry-run <归档>`：校验外部与内部 SHA-256、归档结构与全部 SQLite 完整性（`PRAGMA integrity_check`），打印受控恢复步骤，不改动任何生产目录。
+  - `--drill <隔离目录> <归档>`：完整校验后解压恢复到独立隔离目录（拒绝与生产目录重叠），逐库运行 `PRAGMA integrity_check` 并核对表数量，输出 `drill-report.json`（`0600`），不动生产目录。
+  - `--apply <归档> --confirm-restore`：仅在确认全部平台服务已停止（或显式附带 `--stop-services`）且先完成现场恢复前快照（`pre-restore-YYYYMMDDTHHMMSSZ`）后，原子替换生产文件、清理陈旧 `-wal`/`-shm`/`-journal` 旁路文件并还原严格属主与权限（`0600`/`0700`/`0750`）。
+
+### 1.2 影响面
+
+- **新增文件**：
+  - `deploy/backup.sh`：在线安全备份脚本（含嵌入式 Python `sqlite3.Connection.backup()` 快照引擎与 SHA-256 清单生成）。
+  - `deploy/restore.sh`：校验、演练与受控恢复脚本（含嵌入式 Python 归档安全核验与 SQLite 完整性检验引擎）。
+  - `deploy/trading-platform-backup.service`、`deploy/trading-platform-backup.timer`：带 systemd 安全加固的定时备份单元。
+  - `deploy/test-backup.sh`：Linux 端到端验收脚本。
+  - `test/backup.test.ts`：Windows 原生与 Linux 均可运行的单元测试（由 `scripts/test.ts` 的 `test/*.test.ts` 自动发现）。
+  - `docs/backup.md`：本方案与运维手册。
+- **改动文件**：
+  - `deploy/package.sh`：将 `backup.sh`、`restore.sh`、`trading-platform-backup.service`、`trading-platform-backup.timer` 打入 `trading-platform.tar.gz` 的 `deploy/` 目录；顶层 `SHA256SUMS` 保持原有 5 个发布文件不变。
+  - `deploy/install.sh`：新增 `--enable-backup`、`--disable-backup`、`--backup-dir`、`--backup-keep` 与 `reconcile_backup`；路径与目录冲突校验覆盖备份目录。
+  - `deploy/test-install.sh`：`copy_source_tree` 同步复制上述 4 个新部署文件，并在第 1 部分校验它们已打入发布包，不破坏既有 8 组场景。
+- **不触碰的范围**：不修改 `src/`、`web/`、`tools/`、业务 SQLite 表结构、交易执行状态机、`config.json` / `secrets.json` 格式或 HTTP 鉴权接口。
+- **安全边界（L063 / L201 / L207 / L211）**：
+  - **L063（WAL 一致性与原始服务可用性）**：对 `/var/lib/trading-platform*` 目录内的每个 SQLite 库，以对应目录属主身份（`setpriv` 降权到 `trading-platform` / `trading-platform-dex` / `trading-platform-market`）打开并调用 `sqlite3.Connection.backup(dst, pages=256, sleep=0.05)`（启用 `PRAGMA query_only=ON` 与 `busy_timeout=30000`），绝不以 `root` 直接打开服务账户目录中的 SQLite，防止产生 `root` 属主的 `-shm`/`-wal` 旁路文件破坏运行中服务；读取前拒绝非预期属主或链接形态的 `-wal`/`-shm`/`-journal`。同时保留 `asset-credential.key` 及各策略账户凭据文件，确保恢复后资产账本与策略状态可正常解密。
+  - **L201（root 不按路径读写服务可写目录）**：`root` 仅对服务数据目录做 `lstat` 归属核验，所有读取均降权至对应服务账户在私有临时目录完成快照后经管道流回 `root` 私有的 `0700` 暂存目录；拒绝任何符号链接、硬链接（`nlink != 1`）、非普通文件及目录遍历。
+  - **L207（吊销凭据防复活）**：显式排除 `read-token.json`、`http-session`、`access-url` 与 `.read-token-start-pending`，避免从历史备份恢复时复活已吊销的只读接口令牌或旧登录会话；受控恢复（`--apply`）落盘时同步清理生产数据目录内残余的 `read-token.json` 与 `http-session`。
+  - **L211（凭据不进环境变量与命令行）**：`backup.conf` 由严格白名单键值解析器读取（禁止 `source`/`eval`）；可选 `rclone` / `rsync` 仅接受 `0600 root:root` 单链接凭据/私钥文件路径，绝不经 systemd `EnvironmentFile`、命令行参数或日志传递或打印任何密钥。默认 systemd 单元开启 `PrivateNetwork=yes` 阻断联网。
+
+### 1.3 失败表现与回滚（基线 `v0.306.0`）
+
+- **备份执行失败**：
+  - 在线快照、校验或打包任一步失败时立即中止退出，临时工作目录由 `EXIT` trap 清理；不生成半成品归档，**不删除任何已有历史备份**，正在运行的交易、控制、行情与 DEX 服务不受影响。
+  - 若开启了异地同步钩子且远端同步失败，已落盘并通过本地校验的归档仍保留在 `BACKUP_DIR`，脚本打印脱敏错误并以退出码 `3` 退出，由 systemd / 运维巡检感知。
+- **演练失败（`--dry-run` / `--drill`）**：
+  - 外部 `.sha256` 缺失或不匹配、归档含符号链接/硬链接/越界路径、内部 `SHA256SUMS` 漏项或篡改、存在 L207 禁止文件或任一 SQLite `PRAGMA integrity_check` 非 `ok` 时立即以非零退出；绝不触碰生产目录。
+- **受控恢复失败（`--apply`）**：
+  - 归档校验或服务停止检查未通过前，生产目录零改动。
+  - 正式写入前先在 `pre-restore-YYYYMMDDTHHMMSSZ`（`0700 root:root`）保留完整生产现场副本；若替换过程中发生磁盘满等 I/O 异常，打印现场副本路径并中止，管理员可由该目录直接还原。
+- **版本回滚到 `v0.306.0`**：
+  - 使用本版（或更新版）安装器执行：`sudo bash install.sh --version v0.306.0`（如部署使用了自定义 `TP_*` 目录变量，须按原环境变量传入）。
+  - 安装器检测到目标版本 `v0.306.0` 不包含 `deploy/backup.sh` 时，会自动停用并移除托管的 `trading-platform-backup.timer` 与 `trading-platform-backup.service`（已手工 `systemctl mask` 的单元保留屏蔽状态），**保留 `BACKUP_DIR` 中已有归档与 `/etc/trading-platform-backup/backup.conf`**。
+  - 也可在不降级程序的情况下单独停用：`sudo bash install.sh --disable-backup`。
+
+### 1.4 本期不做（单独登记）
+
+- **备份归档客户端加密（如 `age` / `gpg`）**：本期通过本机 `0700`/`0600` root 独占权限和远端传输加密（SSH/TLS 或远端存储服务端加密/rclone crypt）保护；如需本地归档静态加密，后续另立 R3 需求规划密钥托管与离线恢复流程。
+- **Web 控制台触发备份或下载归档**：归档包含全量交易私钥与资产凭据，本期严禁通过控制面 HTTP 或只读令牌暴露任何备份读取/触发入口。
+- **自动停服回滚与跨主机一键重建**：受控恢复需管理员在服务器终端显式确认 `--confirm-restore`，避免误操作中断线上持仓与在途订单。
+- **增量/块级去重备份**：本期采用全量一致性快照 + 本地保留轮换，简化恢复演练与灾难重建依赖。
+- **实时飞书告警推送集成**：本期由 systemd 日志（`journalctl -u trading-platform-backup.service`）及退出码暴露状态；后续可在独立需求中接入失败通知钩子。
+
+---
+
+## 2. 备份范围与排除清单
+
+| 目录来源 | 默认路径 | 纳入内容 | 排除内容与说明 |
+| --- | --- | --- | --- |
+| 主配置目录 | `/etc/trading-platform` | `config.json`、`secrets.json`、`login-password`、`environment`，以及 `config.json` 中 `secretsFile` 指向且位于该目录内的自定义密钥普通文件 | `*.example.json`、`*.tmp`、隐藏文件；若 `secretsFile` 指向配置目录外，仅在清单记录告警，不以 root 越界读取 |
+| DEX 账户目录 | `/etc/trading-platform-dex` | `keys.env`（存在时） | 其他非托管文件 |
+| 备份配置目录 | `/etc/trading-platform-backup` | 不进入归档（避免把远端同步凭据打包再上传至远端） | 单独线下保管 `backup.conf` / `rclone.conf` / SSH 私钥 |
+| 主数据目录 | `/var/lib/trading-platform` | 全部活动 `*.sqlite`（通过 SQLite Online Backup API 生成单文件快照）、`asset-credential.key`、策略账户/凭据/状态 `*.json`（如 `*-account.json`、`*-credentials.json`、`live-keys.json`、`apyx-vault-setup.json`、`monitor-variational-session.json`、`opportunity-alerts.json`、`alert-fallback.json` 等） | **L207 显式排除**：`read-token.json`、`http-session`、`access-url`、`.read-token-start-pending`；**瞬态文件排除**：`*-wal`、`*-shm`、`*-journal`、`*.tmp`、`.partial-*`、`before-import-*.sqlite`、`*.bak-*` |
+| DEX 状态目录 | `/var/lib/trading-platform-dex` | 全部活动 `*.sqlite`（如 `varlighter.sqlite`、`lead.sqlite`、`ticks.sqlite`）及 `*.json`（如 `live-keys.json`） | 同上瞬态与备份旁路文件；可通过 `TP_BACKUP_EXCLUDE_DBS` 按精确文件名排除超大录制库 |
+| 行情状态目录 | `/var/lib/trading-platform-market` | 全部活动 `*.sqlite` 及策略状态文件（`*.json`、`var-screener-retry-at`） | 同上瞬态与备份旁路文件 |
+| 交接队列目录 | `/var/lib/trading-platform-import`、`/var/lib/trading-platform-update` | 均不纳入（一次性 IPC 交接队列） | 全部排除 |
+
+## 3. 归档格式与校验链
+
+单次备份在 `BACKUP_DIR` 内产出两个同前缀文件（均 `0600 root:root`）：
+
+- `tp-backup-YYYYMMDDTHHMMSSZ.tar.gz`
+- `tp-backup-YYYYMMDDTHHMMSSZ.tar.gz.sha256`
+
+归档内部目录结构（均以 `tp-backup-YYYYMMDDTHHMMSSZ/` 为唯一顶层目录，仅允许普通文件与目录，零符号链接/硬链接）：
+
+```text
+tp-backup-20261218T031500Z/
+├── manifest.json
+├── SHA256SUMS
+├── conf/
+│   ├── config.json
+│   ├── secrets.json
+│   ├── login-password
+│   └── environment
+├── dex-conf/
+│   └── keys.env
+├── data/
+│   ├── executor-live.sqlite
+│   ├── asset.sqlite
+│   ├── asset-credential.key
+│   └── ...
+├── dex-state/
+│   ├── varlighter.sqlite
+│   └── live-keys.json
+└── market-state/
+    └── ...
+```
+
+双层完整性校验：
+1. **外层校验**：`tp-backup-*.tar.gz.sha256` 校验整个压缩归档字节，防止磁盘静默损坏或传输截断。
+2. **内层校验**：`SHA256SUMS` 覆盖 `manifest.json` 及全部载荷文件；`manifest.json` 逐项记录 `path`、`group`、`name`、`kind`、`size`、`sha256`、`mode`、`ownerRole`、`sqliteIntegrity`、`tableCount`。演练与恢复时必须全部匹配，少文件、多文件或哈希不符均直接拒绝。
+
+## 4. 运维操作手册
+
+### 4.1 启用与停用每日自动备份
+
+```bash
+# 启用每日自动备份（默认目录 /var/backups/trading-platform，默认保留 14 份；沿用当前已装版本不联网）
+sudo bash install.sh --enable-backup
+
+# 自定义备份目录与保留份数
+sudo bash install.sh --enable-backup --backup-dir /var/backups/trading-platform --backup-keep 30
+
+# 查看定时器状态与下一次触发时间
+systemctl status trading-platform-backup.timer
+systemctl list-timers trading-platform-backup.timer
+
+# 手工立即触发一次备份并查看日志
+sudo systemctl start trading-platform-backup.service
+sudo journalctl -u trading-platform-backup.service -n 50 --no-pager
+
+# 停用自动备份（保留 /var/backups/trading-platform 下已有历史归档）
+sudo bash install.sh --disable-backup
+```
+
+### 4.2 可选异地同步配置（默认关闭）
+
+编辑 `/etc/trading-platform-backup/backup.conf`（必须保持 `0600 root:root`，单硬链接，非符号链接）：
+
+```ini
+# 基础参数
+TP_BACKUP_KEEP=14
+# 可选：按精确文件名排除超大逐笔录制库（逗号分隔）
+# TP_BACKUP_EXCLUDE_DBS=ticks.sqlite,cex-wick-recording.sqlite
+
+# 异地同步模式：off（默认）| rclone | rsync
+TP_BACKUP_REMOTE_MODE=off
+# TP_BACKUP_REMOTE_DEST=offsite-crypt:trading-platform-backups
+# TP_BACKUP_RCLONE_CONFIG=/etc/trading-platform-backup/rclone.conf
+# TP_BACKUP_RSYNC_SSH_KEY=/etc/trading-platform-backup/rsync_id_ed25519
+# TP_BACKUP_REMOTE_TIMEOUT=300
+```
+
+> [!IMPORTANT]
+> 默认 `trading-platform-backup.service` 开启了 `PrivateNetwork=yes` 与 `RestrictAddressFamilies=AF_UNIX`，在 `TP_BACKUP_REMOTE_MODE=off` 时彻底阻断出站网络。
+> 开启 `rclone` 或 `rsync` 异地同步前，须执行 `sudo systemctl edit trading-platform-backup.service` 添加 drop-in 放开网络，并确保 `rclone.conf` 或 SSH 私钥权限为 `0600 root:root`：
+> ```ini
+> [Service]
+> PrivateNetwork=no
+> RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+> ```
+> 若使用 `rsync` over SSH，须提前将目标主机公钥写入 `/root/.ssh/known_hosts`（脚本强制 `BatchMode=yes` 与 `StrictHostKeyChecking=yes`）。
+
+### 4.3 定期恢复演练（推荐每周执行，零生产影响）
+
+```bash
+# 1. 只读快速核验（校验外/内 SHA-256、归档安全与全部 SQLite 完整性，自动清理临时目录）
+sudo bash /opt/trading-platform/current/deploy/restore.sh --dry-run \
+  /var/backups/trading-platform/tp-backup-20261218T031500Z.tar.gz
+
+# 2. 隔离目录完整恢复演练（生成恢复后的目录树与 drill-report.json，不动任何生产路径）
+sudo bash /opt/trading-platform/current/deploy/restore.sh \
+  --drill /tmp/tp-drill-20261218 \
+  /var/backups/trading-platform/tp-backup-20261218T031500Z.tar.gz
+
+# 检查演练报告后清理演练目录（含解密后的配置与库，演练完务必删除）
+sudo cat /tmp/tp-drill-20261218/drill-report.json
+sudo rm -rf /tmp/tp-drill-20261218
+```
+
+### 4.4 生产灾难恢复（受控流程）
+
+> [!CAUTION]
+> 正式恢复会覆盖配置、密钥与交易执行库。恢复旧快照前，**务必先在各交易所核对当前真实持仓与挂单**，避免用较早的本地状态库覆盖最近已成交的仓位记录。
+
+```bash
+# 1. 先做只读演练确认目标归档完好
+sudo bash /opt/trading-platform/current/deploy/restore.sh --dry-run \
+  /var/backups/trading-platform/tp-backup-YYYYMMDDTHHMMSSZ.tar.gz
+
+# 2. 停止全部平台服务与定时/触发单元（确认无主进程残留）
+sudo systemctl stop \
+  trading-platform-backup.timer \
+  trading-platform-update.path \
+  trading-platform-import.path \
+  trading-platform-control.service \
+  trading-platform-dex.service \
+  trading-platform-market.service \
+  trading-platform.service
+
+# 3. 执行受控恢复（自动先备份当前生产现场到 pre-restore-<时间戳>，再原子替换并还原权限）
+sudo bash /opt/trading-platform/current/deploy/restore.sh \
+  --apply /var/backups/trading-platform/tp-backup-YYYYMMDDTHHMMSSZ.tar.gz \
+  --confirm-restore
+
+# 4. 用执行账户核验配置语法，再通过安装器或 systemctl 启动服务
+sudo runuser -u trading-platform -- /opt/trading-platform/runtime/node-v24.15.0-linux-x64/bin/node \
+  /opt/trading-platform/current/src/service/main.ts \
+  --config /etc/trading-platform/config.json --check-config
+
+# 若安装了标准发布包，直接重跑安装器即可校验配置并按序恢复全部服务
+sudo bash /opt/trading-platform/current/deploy/install.sh --version v0.306.0
+# （或使用对应备份时的平台版本）
+```
+
+## 5. 验证覆盖
+
+- **Windows / Linux 跨平台单测（`test/backup.test.ts`）**：
+  - 静态核验脚本 LF 换行、`set -euo pipefail`、systemd 单元加固项、`package.sh` / `install.sh` / `test-install.sh` 联动一致性。
+  - 直接提取并实跑 `backup.sh` 与 `restore.sh` 内嵌 Python 引擎：验证 WAL 未 checkpoint 写锁场景下的在线一致性备份、L207 排除 `read-token.json`/`http-session`/`access-url`、保留 `asset-credential.key`、符号链接/硬链接拒绝、tar 内符号链接与路径穿越拒绝、外层与内层 SHA-256 篡改拒绝、损坏 SQLite 拒绝、`--drill` 完整性检查与表计数核对、本地保留份数轮换。
+- **Linux 端到端验收（`deploy/test-backup.sh`）**：
+  - 在独立临时沙箱（`TP_TEST_MODE=1`）运行完整 `backup.sh`、`restore.sh` 与 `install.sh --enable-backup` / `--disable-backup`，实测并发 WAL 写入在线备份、`0600`/`0700` 权限、外部/内部校验和篡改拒绝、符号链接与硬链接拒绝、保留份数轮换、`rclone`/`rsync` 替身钩子无密钥泄露、`--dry-run`、`--drill` 隔离演练及 `--apply --confirm-restore` 现场备份与旧 `-wal` 清理。
+- **未在本机（Windows）运行**：真实 Linux `systemd` 定时器激活、非 root `setpriv` 多账户跨 UID 切换与 `shellcheck deploy/*.sh`（待 Linux CI 验收）。

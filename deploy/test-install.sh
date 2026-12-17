@@ -75,7 +75,7 @@ copy_source_tree() {
   node -e 'const fs=require("fs"),file=process.argv[1],pkg=JSON.parse(fs.readFileSync(file)); pkg.version=process.argv[2]; fs.writeFileSync(file,JSON.stringify(pkg));' "$dest/package.json" "${tag#v}"
   mkdir -p "$dest/web" && cp -R "$root/web/dist" "$dest/web/"
   mkdir -p "$dest/scripts" && cp "$root/scripts/variational-balance.py" "$root/scripts/variational-request.py" "$root/scripts/import-workbook.py" "$root/scripts/apyx-rollback-config.ts" "$dest/scripts/"
-  cp "$root/deploy/"{package.sh,component-digests.mjs,install.sh,install-watch.sh,install-mev-worker.sh,trading-platform-crowdsec.service,trading-platform-crowdsec.timer,trading-platform.service,trading-platform-control.service,trading-platform-market.service,trading-platform-dex.service,trading-platform-mev-worker.service,trading-platform-import.service,trading-platform-import.path,trading-platform-update.service,trading-platform-update.path,config.example.json,secrets.example.json} "$dest/deploy/"
+  cp "$root/deploy/"{package.sh,component-digests.mjs,install.sh,install-watch.sh,install-mev-worker.sh,backup.sh,restore.sh,trading-platform-backup.service,trading-platform-backup.timer,trading-platform-crowdsec.service,trading-platform-crowdsec.timer,trading-platform.service,trading-platform-control.service,trading-platform-market.service,trading-platform-dex.service,trading-platform-mev-worker.service,trading-platform-import.service,trading-platform-import.path,trading-platform-update.service,trading-platform-update.path,config.example.json,secrets.example.json} "$dest/deploy/"
   ci_pin_fixture_key "$dest/deploy/"{install.sh,install-watch.sh,install-mev-worker.sh} "$dest/src/service/update-helper.ts"
 }
 
@@ -87,6 +87,7 @@ bash "$tmp/src-a/deploy/package.sh" "$tmp/a2" >/dev/null
 check '同一源码打出的包校验和相同' 'cmp -s "$tmp/a/SHA256SUMS" "$tmp/a2/SHA256SUMS"'
 tar -tzf "$tmp/a/trading-platform.tar.gz" >"$tmp/a.list"
 check '发布包含 CrowdSec 只读采集器和定时单元' '[[ $(grep -Exc "trading-platform/(src/service/crowdsec-collector\.ts|deploy/trading-platform-crowdsec\.(service|timer))" "$tmp/a.list") == 3 ]]'
+check '发布包含自动备份恢复脚本与定时单元' '[[ $(grep -Exc "trading-platform/deploy/(backup\.sh|restore\.sh|trading-platform-backup\.(service|timer))" "$tmp/a.list") == 4 ]]'
 check '发布包含构建好的页面' 'grep -q "/web/dist/index.html$" "$tmp/a.list" && grep -q "/web/dist/assets/.*\.js$" "$tmp/a.list"'
 check '发布包含 Var 请求脚本（行情监控 M-3d）' 'grep -q "/scripts/variational-request.py$" "$tmp/a.list"'
 check '发布包含行情服务、探针、单元和独立组件摘要' '[[ $(grep -Exc "trading-platform/(src/market/(main|probe)\.ts|deploy/trading-platform-market\.service|\.market-sha256)" "$tmp/a.list") == 4 ]]'

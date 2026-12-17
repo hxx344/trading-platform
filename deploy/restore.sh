@@ -1,0 +1,906 @@
+#!/usr/bin/env bash
+# 统一交易平台：灾备校验、隔离恢复演练与受控生产恢复（R3，docs/backup.md）。
+#
+# 模式（三选一，另提供 --guide）：
+#   --dry-run <归档.tar.gz>
+#       只读演练校验：核验外层 .sha256、安全检查归档成员（拒绝符号链接/硬链接/路径穿越）、
+#       核验内层 SHA256SUMS 与 manifest.json 一致性、拒绝 L207 可吊销会话文件、对每个 SQLite
+#       库执行 PRAGMA integrity_check 并核对表数，打印正式恢复指引，绝不触碰生产目录。
+#   --drill <隔离目录> <归档.tar.gz>
+#       一键隔离恢复演练：完成上述全部校验后，将文件恢复到独立的隔离目录（强制 0700/0600，
+#       拒绝与任何生产目录重叠），在恢复后的目录上再次逐库运行 PRAGMA integrity_check 并写出
+#       drill-report.json，绝不触碰生产目录与运行中服务。
+#   --apply <归档.tar.gz> --confirm-restore [--stop-services] [--pre-restore-dir <目录>]
+#       受控生产恢复：先完成全部归档与 SQLite 完整性核验，再确认平台所有服务已停止（或显式加
+#       --stop-services 停止并核实 MainPID=0），将当前生产现场备份至 pre-restore-<时间戳>（0700），
+#       原子替换文件、清理旧 -wal/-shm/-journal 与可吊销会话文件（L207）、还原严格属主与权限，
+#       并降权复验每个恢复后的 SQLite 库。
+#   --guide
+#       打印正式生产恢复检查清单与命令指引。
+#
+# 可选目录覆盖参数：
+#   --archive <归档.tar.gz>     显式指定归档路径（也可直接作位置参数传入）
+#   --sha256-file <文件>        显式指定外层校验文件（默认 <归档>.sha256）
+#   --conf-dir <目录>           主配置目录（默认 /etc/trading-platform）
+#   --dex-conf-dir <目录>       DEX 账户目录（默认 /etc/trading-platform-dex）
+#   --data-dir <目录>           主数据目录（默认 /var/lib/trading-platform）
+#   --dex-state-dir <目录>      DEX 状态目录（默认 /var/lib/trading-platform-dex）
+#   --market-state-dir <目录>   行情状态目录（默认 /var/lib/trading-platform-market）
+#   --app-dir <目录>            程序目录（默认 /opt/trading-platform）
+#   --test-mode                 测试模式（不要求 root、不执行 chown/systemctl）
+#   -h, --help                  显示本帮助
+set -euo pipefail
+umask 077
+
+SERVICE=trading-platform
+SERVICE_USER=${TP_SERVICE_USER:-trading-platform}
+DEX_USER=${TP_DEX_USER:-trading-platform-dex}
+MARKET_USER=${TP_MARKET_USER:-trading-platform-market}
+APP_DIR=${TP_APP_DIR:-/opt/trading-platform}
+CONF_DIR=${TP_CONF_DIR:-/etc/trading-platform}
+DEX_CONF_DIR=${TP_DEX_CONF_DIR:-/etc/trading-platform-dex}
+DATA_DIR=${TP_DATA_DIR:-/var/lib/trading-platform}
+DEX_STATE=${TP_DEX_STATE:-/var/lib/trading-platform-dex}
+MARKET_STATE=${TP_MARKET_STATE:-/var/lib/trading-platform-market}
+IMPORT_DIR=${TP_IMPORT_DIR:-/var/lib/trading-platform-import}
+UPDATE_DIR=${TP_UPDATE_DIR:-/var/lib/trading-platform-update}
+TEST_MODE=${TP_TEST_MODE:-0}
+
+MODE=''
+ARCHIVE=''
+SHA_FILE=''
+DRILL_DIR=''
+PRE_RESTORE_DIR=''
+CONFIRM_RESTORE=0
+STOP_SERVICES=0
+
+log() { printf '[tp-restore] %s\n' "$*" 2>/dev/null || true; }
+fail() { printf '[tp-restore] 恢复/演练失败：%s\n' "$*" >&2; exit 1; }
+usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+print_guide() {
+  cat <<'GUIDE'
+====================================================================
+统一交易平台：受控生产恢复指引（docs/backup.md）
+====================================================================
+1. 核对真实持仓：正式恢复会回退本地交易执行库；动手前请先在各交易所
+   核对当前真实持仓与未结挂单，避免用旧快照覆盖最新成交记录。
+2. 先做隔离演练（不动生产）：
+   sudo bash /opt/trading-platform/current/deploy/restore.sh \
+     --drill /tmp/tp-drill-check /var/backups/trading-platform/<归档>.tar.gz
+   核对 /tmp/tp-drill-check/drill-report.json 后清理 /tmp/tp-drill-check。
+3. 停止全部平台服务并确认无残留进程：
+   sudo systemctl stop \
+     trading-platform-backup.timer \
+     trading-platform-update.path \
+     trading-platform-import.path \
+     trading-platform-control.service \
+     trading-platform-dex.service \
+     trading-platform-market.service \
+     trading-platform.service
+4. 执行受控恢复（会自动先备份当前生产现场到 pre-restore-<时间戳>）：
+   sudo bash /opt/trading-platform/current/deploy/restore.sh \
+     --apply /var/backups/trading-platform/<归档>.tar.gz --confirm-restore
+5. 核验配置并重新拉起服务：
+   按备份时对应平台版本重新执行安装器（或按序启动各 systemd 服务），
+   核对 /api/ready 及页面状态正常后再恢复自动策略。
+====================================================================
+GUIDE
+}
+
+set_mode() {
+  [[ -z "$MODE" ]] || fail '--dry-run、--drill、--apply 与 --guide 只能选择一种模式'
+  MODE=$1
+}
+
+while (($#)); do
+  case "$1" in
+    --dry-run) set_mode dry-run; shift ;;
+    --drill) set_mode drill; [[ $# -ge 2 && -n "$2" ]] || usage 2; DRILL_DIR=$2; shift 2 ;;
+    --apply) set_mode apply; shift ;;
+    --guide) set_mode guide; shift ;;
+    --archive) [[ $# -ge 2 && -n "$2" ]] || usage 2; ARCHIVE=$2; shift 2 ;;
+    --sha256-file) [[ $# -ge 2 && -n "$2" ]] || usage 2; SHA_FILE=$2; shift 2 ;;
+    --confirm-restore) CONFIRM_RESTORE=1; shift ;;
+    --stop-services) STOP_SERVICES=1; shift ;;
+    --pre-restore-dir) [[ $# -ge 2 && -n "$2" ]] || usage 2; PRE_RESTORE_DIR=$2; shift 2 ;;
+    --conf-dir) [[ $# -ge 2 && -n "$2" ]] || usage 2; CONF_DIR=$2; shift 2 ;;
+    --dex-conf-dir) [[ $# -ge 2 && -n "$2" ]] || usage 2; DEX_CONF_DIR=$2; shift 2 ;;
+    --data-dir) [[ $# -ge 2 && -n "$2" ]] || usage 2; DATA_DIR=$2; shift 2 ;;
+    --dex-state-dir) [[ $# -ge 2 && -n "$2" ]] || usage 2; DEX_STATE=$2; shift 2 ;;
+    --market-state-dir) [[ $# -ge 2 && -n "$2" ]] || usage 2; MARKET_STATE=$2; shift 2 ;;
+    --app-dir) [[ $# -ge 2 && -n "$2" ]] || usage 2; APP_DIR=$2; shift 2 ;;
+    --test-mode) TEST_MODE=1; shift ;;
+    -h|--help) usage 0 ;;
+    -*) printf '未知参数：%s\n' "$1" >&2; usage 2 ;;
+    *)
+      if [[ -z "$ARCHIVE" ]]; then
+        ARCHIVE=$1
+        shift
+      else
+        printf '多余的位置参数：%s\n' "$1" >&2
+        usage 2
+      fi
+      ;;
+  esac
+done
+
+if [[ "$MODE" == guide ]]; then
+  print_guide
+  exit 0
+fi
+
+[[ -n "$MODE" ]] || { printf '请指定模式：--dry-run、--drill <目录>、--apply 或 --guide\n' >&2; usage 2; }
+[[ -n "$ARCHIVE" ]] || { printf '请指定要校验或恢复的备份归档（.tar.gz）\n' >&2; usage 2; }
+
+[[ "$(uname -s)" == Linux ]] || fail '只支持在 Linux 上直接运行 restore.sh'
+
+if [[ "$MODE" == apply ]]; then
+  if ((CONFIRM_RESTORE == 0)); then
+    print_guide >&2
+    printf '[tp-restore] 已拒绝正式恢复：必须显式传入 --confirm-restore 确认覆盖生产目录。\n' >&2
+    exit 2
+  fi
+  if [[ "$TEST_MODE" != 1 && $EUID -ne 0 ]]; then
+    fail '正式恢复需要 root 运行：sudo bash deploy/restore.sh --apply <归档> --confirm-restore'
+  fi
+fi
+
+for cmd in python3 stat realpath install sync; do
+  command -v "$cmd" >/dev/null || fail "缺少依赖命令：$cmd"
+done
+PYTHON_BIN=$(command -v python3)
+CLEAN_PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+if [[ -z "$SHA_FILE" ]]; then
+  SHA_FILE="$ARCHIVE.sha256"
+fi
+
+work_dir=$(mktemp -d "${TMPDIR:-/tmp}/tp-restore-work.XXXXXXXX") || fail '无法创建私有临时目录'
+chmod 700 "$work_dir" || fail '无法设置临时目录权限'
+cleanup() {
+  trap '' INT TERM HUP
+  rm -rf -- "$work_dir" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+helper_py="$work_dir/restore_helper.py"
+install -m 600 /dev/null "$helper_py"
+cat >"$helper_py" <<'TP_RESTORE_PY'
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import stat
+import sys
+import tarfile
+import urllib.parse
+
+EXCLUDED_REVOCABLE = frozenset({
+    "read-token.json",
+    "http-session",
+    "access-url",
+    ".read-token-start-pending",
+})
+ALLOWED_GROUPS = frozenset({"conf", "dex-conf", "data", "dex-state", "market-state"})
+BACKUP_ID_RE = re.compile(r"^tp-backup-[0-9]{8}T[0-9]{6}Z$")
+SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+SHA_LINE_RE = re.compile(r"^([0-9a-f]{64})  ([^\r\n]+)$")
+MAX_MEMBERS = 512
+MAX_TOTAL_UNCOMPRESSED = 32 * 1024 * 1024 * 1024
+CHUNK_SIZE = 1024 * 1024
+
+
+def is_posix():
+    return os.name == "posix"
+
+
+def open_regular_nofollow(path):
+    flags = os.O_RDONLY
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    st_before = os.lstat(path)
+    if stat.S_ISLNK(st_before.st_mode):
+        raise RuntimeError(f"拒绝符号链接：{path}")
+    if not stat.S_ISREG(st_before.st_mode):
+        raise RuntimeError(f"拒绝非普通文件：{path}")
+    if is_posix() and st_before.st_nlink != 1:
+        raise RuntimeError(f"拒绝多硬链接文件：{path}")
+    fd = os.open(path, flags)
+    try:
+        st_after = os.fstat(fd)
+        if not stat.S_ISREG(st_after.st_mode):
+            raise RuntimeError(f"打开后核验不是普通文件：{path}")
+        if is_posix() and (
+            st_after.st_dev != st_before.st_dev
+            or st_after.st_ino != st_before.st_ino
+            or st_after.st_nlink != 1
+        ):
+            raise RuntimeError(f"文件在核验期间被替换或含硬链接：{path}")
+        return fd, st_after
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def sha256_file_nofollow(path):
+    fd, st = open_regular_nofollow(path)
+    hasher = hashlib.sha256()
+    total = 0
+    try:
+        while True:
+            chunk = os.read(fd, CHUNK_SIZE)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            total += len(chunk)
+    finally:
+        os.close(fd)
+    return hasher.hexdigest(), total
+
+
+def verify_outer_sha256(archive_path, sha_path):
+    if not os.path.exists(sha_path) and not os.path.islink(sha_path):
+        raise RuntimeError(f"缺少外层校验文件：{sha_path}")
+    fd, st = open_regular_nofollow(sha_path)
+    try:
+        if st.st_size > 4096:
+            raise RuntimeError(f"外层校验文件过大：{sha_path}")
+        raw = os.read(fd, 4097)
+    finally:
+        os.close(fd)
+    if b"\x00" in raw:
+        raise RuntimeError(f"外层校验文件含非法 NUL 字节：{sha_path}")
+    lines = [ln for ln in raw.decode("utf-8").splitlines() if ln.strip()]
+    if len(lines) != 1:
+        raise RuntimeError(f"外层校验文件须恰好包含 1 行摘要：{sha_path}")
+    match = SHA_LINE_RE.match(lines[0])
+    if not match:
+        raise RuntimeError(f"外层校验文件格式无效：{sha_path}")
+    expected_sha, expected_name = match.group(1), match.group(2)
+    actual_name = os.path.basename(archive_path)
+    if expected_name != actual_name:
+        raise RuntimeError(f"外层校验文件名不匹配（期望 {expected_name}，实际 {actual_name}）")
+    actual_sha, archive_size = sha256_file_nofollow(archive_path)
+    if actual_sha != expected_sha:
+        raise RuntimeError(
+            f"外层 SHA-256 校验失败（归档已损坏或被篡改）：期望 {expected_sha[:16]}...，实际 {actual_sha[:16]}..."
+        )
+    return actual_sha, archive_size
+
+
+def check_member_relpath(raw_name):
+    if not raw_name or "\x00" in raw_name or "\\" in raw_name:
+        raise RuntimeError(f"归档成员路径含非法字符：{raw_name!r}")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_name):
+        raise RuntimeError(f"归档成员路径含控制字符：{raw_name!r}")
+    if raw_name.startswith("/") or re.match(r"^[A-Za-z]:", raw_name):
+        raise RuntimeError(f"拒绝绝对路径归档成员：{raw_name}")
+    parts = [p for p in raw_name.split("/") if p != ""]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise RuntimeError(f"拒绝路径穿越归档成员：{raw_name}")
+    return parts
+
+
+def sqlite_ro_uri(path):
+    abs_path = os.path.abspath(path)
+    if os.name == "nt":
+        uri_path = "/" + urllib.parse.quote(abs_path.replace("\\", "/"), safe="/:")
+    else:
+        uri_path = urllib.parse.quote(abs_path, safe="/")
+    return f"file:{uri_path}?mode=ro"
+
+
+def verify_sqlite_db(db_path, expected_tables=None):
+    fd, _ = open_regular_nofollow(db_path)
+    os.close(fd)
+    conn = sqlite3.connect(sqlite_ro_uri(db_path), uri=True, timeout=30.0)
+    try:
+        conn.execute("PRAGMA trusted_schema = OFF")
+        conn.execute("PRAGMA query_only = ON")
+        rows = conn.execute("PRAGMA integrity_check").fetchall()
+        if rows != [("ok",)]:
+            raise RuntimeError(f"SQLite 完整性校验失败：{db_path} -> {rows[:3]}")
+        table_count = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchone()[0]
+        )
+        if expected_tables is not None and table_count != expected_tables:
+            raise RuntimeError(
+                f"SQLite 表数量与清单不一致：{db_path}（清单 {expected_tables}，实际 {table_count}）"
+            )
+        return {"path": db_path, "integrity": "ok", "tableCount": table_count}
+    finally:
+        conn.close()
+
+
+def write_file_strict(dst_path, data_iter):
+    parent = os.path.dirname(dst_path)
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    if is_posix():
+        os.chmod(parent, 0o700)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(dst_path, flags, 0o600)
+    hasher = hashlib.sha256()
+    total = 0
+    try:
+        if is_posix():
+            os.fchmod(fd, 0o600)
+        for chunk in data_iter:
+            hasher.update(chunk)
+            view = memoryview(chunk)
+            while view:
+                n = os.write(fd, view)
+                view = view[n:]
+            total += len(chunk)
+        os.fsync(fd)
+    except Exception:
+        os.close(fd)
+        try:
+            os.unlink(dst_path)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    return hasher.hexdigest(), total
+
+
+def cmd_verify_and_extract(args):
+    archive_path, sha_path, extract_root = args
+    outer_sha, archive_size = verify_outer_sha256(archive_path, sha_path)
+
+    os.makedirs(extract_root, mode=0o700, exist_ok=True)
+    if is_posix():
+        os.chmod(extract_root, 0o700)
+
+    extracted = {}
+    root_name = None
+    total_size = 0
+    seen_paths = set()
+
+    with tarfile.open(archive_path, mode="r:gz") as tf:
+        members = tf.getmembers()
+        if not members:
+            raise RuntimeError("归档为空")
+        if len(members) > MAX_MEMBERS:
+            raise RuntimeError(f"归档成员数超过上限（{len(members)} > {MAX_MEMBERS}）")
+
+        for member in members:
+            if member.issym() or member.islnk() or member.ischr() or member.isblk() or member.isfifo() or member.isdev():
+                raise RuntimeError(f"拒绝归档内的符号链接、硬链接或特殊设备文件：{member.name}")
+            if not (member.isdir() or member.isreg()):
+                raise RuntimeError(f"拒绝未知归档成员类型：{member.name}")
+
+            parts = check_member_relpath(member.name)
+            norm = "/".join(parts)
+            if norm in seen_paths:
+                raise RuntimeError(f"归档含重复路径：{norm}")
+            seen_paths.add(norm)
+
+            if root_name is None:
+                if not BACKUP_ID_RE.match(parts[0]):
+                    raise RuntimeError(f"归档顶层目录名无效：{parts[0]}")
+                root_name = parts[0]
+            elif parts[0] != root_name:
+                raise RuntimeError(f"归档包含多个顶层目录：{parts[0]} != {root_name}")
+
+            if member.isdir():
+                if len(parts) == 1:
+                    continue
+                if len(parts) == 2 and parts[1] in ALLOWED_GROUPS:
+                    continue
+                raise RuntimeError(f"归档包含未允许的子目录：{norm}")
+
+            # Regular file checks
+            if len(parts) == 2:
+                if parts[1] not in ("manifest.json", "SHA256SUMS"):
+                    raise RuntimeError(f"归档顶层包含未允许的文件：{norm}")
+                rel = parts[1]
+            elif len(parts) == 3:
+                group, fname = parts[1], parts[2]
+                if group not in ALLOWED_GROUPS:
+                    raise RuntimeError(f"归档包含未知分组目录：{group}")
+                if fname in EXCLUDED_REVOCABLE:
+                    raise RuntimeError(f"拒绝包含 L207 禁止恢复的可吊销会话/令牌文件：{norm}")
+                if not SAFE_FILENAME_RE.match(fname):
+                    raise RuntimeError(f"归档文件名不符合安全命名规范：{norm}")
+                rel = f"{group}/{fname}"
+            else:
+                raise RuntimeError(f"归档目录层级超出允许范围：{norm}")
+
+            if member.size < 0:
+                raise RuntimeError(f"归档成员大小异常：{norm}")
+            total_size += member.size
+            if total_size > MAX_TOTAL_UNCOMPRESSED:
+                raise RuntimeError("归档解压总大小超过安全上限")
+
+            src_fh = tf.extractfile(member)
+            if src_fh is None:
+                raise RuntimeError(f"无法读取归档成员内容：{norm}")
+            dst_path = os.path.join(extract_root, root_name, *rel.split("/"))
+
+            def _chunks(fh):
+                while True:
+                    buf = fh.read(CHUNK_SIZE)
+                    if not buf:
+                        break
+                    yield buf
+
+            digest, written = write_file_strict(dst_path, _chunks(src_fh))
+            src_fh.close()
+            if written != member.size:
+                raise RuntimeError(f"归档成员写入字节数不符：{norm}")
+            extracted[rel] = {"path": dst_path, "sha256": digest, "size": written}
+
+    if root_name is None:
+        raise RuntimeError("归档缺少有效顶层目录")
+    if "SHA256SUMS" not in extracted or "manifest.json" not in extracted:
+        raise RuntimeError("归档缺少 SHA256SUMS 或 manifest.json")
+
+    # Verify inner SHA256SUMS covers 100% of extracted files (except SHA256SUMS itself)
+    with open(extracted["SHA256SUMS"]["path"], "rb") as fh:
+        sums_raw = fh.read()
+    if b"\x00" in sums_raw:
+        raise RuntimeError("内层 SHA256SUMS 含非法 NUL 字节")
+    expected_sums = {}
+    for line in sums_raw.decode("utf-8").splitlines():
+        if not line.strip():
+            continue
+        m = SHA_LINE_RE.match(line)
+        if not m:
+            raise RuntimeError(f"内层 SHA256SUMS 格式无效：{line}")
+        digest, rel = m.group(1), m.group(2)
+        if rel in expected_sums:
+            raise RuntimeError(f"内层 SHA256SUMS 存在重复条目：{rel}")
+        expected_sums[rel] = digest
+
+    actual_files = {k: v for k, v in extracted.items() if k != "SHA256SUMS"}
+    if set(expected_sums.keys()) != set(actual_files.keys()):
+        missing = sorted(set(expected_sums.keys()) - set(actual_files.keys()))
+        extra = sorted(set(actual_files.keys()) - set(expected_sums.keys()))
+        raise RuntimeError(f"内层 SHA256SUMS 与归档文件集合不匹配（缺失：{missing}，多余：{extra}）")
+    for rel, expected_digest in expected_sums.items():
+        if actual_files[rel]["sha256"] != expected_digest:
+            raise RuntimeError(f"内层 SHA-256 校验失败（文件被篡改）：{rel}")
+
+    # Verify manifest.json 1-to-1 consistency with payload files
+    with open(extracted["manifest.json"]["path"], "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+    if not isinstance(manifest, dict) or manifest.get("schemaVersion") != 1:
+        raise RuntimeError("manifest.json schemaVersion 不受支持")
+    if manifest.get("backupId") != root_name:
+        raise RuntimeError(f"manifest.json backupId 与归档目录名不一致：{manifest.get('backupId')} != {root_name}")
+    entries = manifest.get("entries")
+    if not isinstance(entries, list) or not entries:
+        raise RuntimeError("manifest.json entries 为空或格式无效")
+
+    payload_files = {k: v for k, v in actual_files.items() if k != "manifest.json"}
+    manifest_map = {}
+    for entry in entries:
+        rel = entry.get("path")
+        if not isinstance(rel, str) or rel in manifest_map:
+            raise RuntimeError(f"manifest.json 条目 path 无效或重复：{rel!r}")
+        if rel not in payload_files:
+            raise RuntimeError(f"manifest.json 记录的文件在归档中缺失：{rel}")
+        if entry.get("sha256") != payload_files[rel]["sha256"] or entry.get("size") != payload_files[rel]["size"]:
+            raise RuntimeError(f"manifest.json 元数据与文件实际大小或摘要不符：{rel}")
+        manifest_map[rel] = entry
+
+    if set(manifest_map.keys()) != set(payload_files.keys()):
+        extra = sorted(set(payload_files.keys()) - set(manifest_map.keys()))
+        raise RuntimeError(f"归档包含未登记在 manifest.json 中的文件：{extra}")
+
+    # Validate JSON config files and SQLite integrity
+    sqlite_checks = []
+    for rel in sorted(manifest_map):
+        entry = manifest_map[rel]
+        full = payload_files[rel]["path"]
+        if rel in ("conf/config.json", "conf/secrets.json"):
+            try:
+                with open(full, "r", encoding="utf-8") as fh:
+                    parsed = json.load(fh)
+            except Exception as exc:
+                raise RuntimeError(f"{rel} 不是合法 JSON：{exc}") from exc
+            if not isinstance(parsed, dict):
+                raise RuntimeError(f"{rel} 顶层必须是 JSON 对象")
+        if entry.get("kind") == "sqlite" or rel.endswith(".sqlite"):
+            expected_tables = entry.get("tableCount") if isinstance(entry.get("tableCount"), int) else None
+            res = verify_sqlite_db(full, expected_tables=expected_tables)
+            sqlite_checks.append(
+                {"path": rel, "integrity": res["integrity"], "tableCount": res["tableCount"]}
+            )
+
+    summary = {
+        "backupId": root_name,
+        "createdAt": manifest.get("createdAt", ""),
+        "platformVersion": manifest.get("platformVersion", "unknown"),
+        "outerSha256": outer_sha,
+        "archiveSize": archive_size,
+        "bundleDir": os.path.join(extract_root, root_name),
+        "entryCount": len(entries),
+        "sqliteChecks": sqlite_checks,
+        "warnings": manifest.get("warnings", []),
+    }
+    print(json.dumps(summary, ensure_ascii=False))
+
+
+def cmd_materialize_drill(args):
+    bundle_dir, drill_dir = args
+    if os.path.islink(drill_dir):
+        raise RuntimeError(f"演练目标目录不能是符号链接：{drill_dir}")
+    if os.path.exists(drill_dir):
+        if not os.path.isdir(drill_dir):
+            raise RuntimeError(f"演练目标路径已存在且不是目录：{drill_dir}")
+        if os.listdir(drill_dir):
+            raise RuntimeError(f"演练目标目录非空，拒绝覆盖：{drill_dir}")
+        if is_posix():
+            os.chmod(drill_dir, 0o700)
+    else:
+        os.makedirs(drill_dir, mode=0o700, exist_ok=False)
+        if is_posix():
+            os.chmod(drill_dir, 0o700)
+
+    with open(os.path.join(bundle_dir, "manifest.json"), "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+    restored_files = []
+    sqlite_results = []
+
+    for meta_name in ("manifest.json", "SHA256SUMS"):
+        src = os.path.join(bundle_dir, meta_name)
+        dst = os.path.join(drill_dir, meta_name)
+        with open(src, "rb") as fh:
+            write_file_strict(dst, iter(lambda: fh.read(CHUNK_SIZE), b""))
+
+    for entry in sorted(manifest["entries"], key=lambda e: e["path"]):
+        rel = entry["path"]
+        src = os.path.join(bundle_dir, *rel.split("/"))
+        dst = os.path.join(drill_dir, *rel.split("/"))
+        with open(src, "rb") as fh:
+            digest, written = write_file_strict(dst, iter(lambda: fh.read(CHUNK_SIZE), b""))
+        if digest != entry["sha256"] or written != entry["size"]:
+            raise RuntimeError(f"演练落盘核验失败：{rel}")
+        restored_files.append(rel)
+        if entry.get("kind") == "sqlite" or rel.endswith(".sqlite"):
+            expected_tables = entry.get("tableCount") if isinstance(entry.get("tableCount"), int) else None
+            check = verify_sqlite_db(dst, expected_tables=expected_tables)
+            sqlite_results.append(
+                {"path": rel, "integrity": check["integrity"], "tableCount": check["tableCount"]}
+            )
+
+    report = {
+        "status": "passed",
+        "backupId": manifest["backupId"],
+        "createdAt": manifest.get("createdAt", ""),
+        "platformVersion": manifest.get("platformVersion", "unknown"),
+        "drillDir": os.path.abspath(drill_dir),
+        "restoredCount": len(restored_files),
+        "sqliteChecks": sqlite_results,
+    }
+    report_bytes = (json.dumps(report, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    write_file_strict(os.path.join(drill_dir, "drill-report.json"), [report_bytes])
+    print(json.dumps(report, ensure_ascii=False))
+
+
+def cmd_verify_sqlite(args):
+    db_path = args[0]
+    expected_tables = int(args[1]) if len(args) > 1 and args[1] != "" else None
+    res = verify_sqlite_db(db_path, expected_tables=expected_tables)
+    print(json.dumps(res, ensure_ascii=False))
+
+
+def main():
+    if len(sys.argv) < 2:
+        raise RuntimeError("缺少子命令")
+    cmd = sys.argv[1]
+    rest = sys.argv[2:]
+    if cmd == "verify-and-extract":
+        cmd_verify_and_extract(rest)
+    elif cmd == "materialize-drill":
+        cmd_materialize_drill(rest)
+    elif cmd == "verify-sqlite":
+        cmd_verify_sqlite(rest)
+    else:
+        raise RuntimeError(f"未知子命令：{cmd}")
+
+
+if __name__ == "__main__":
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8")
+    try:
+        main()
+    except Exception as exc:
+        sys.stderr.write(f"[tp-restore-py] {exc}\n")
+        sys.exit(1)
+TP_RESTORE_PY
+
+run_py() {
+  (cd / && env -i PATH="$CLEAN_PATH" "$PYTHON_BIN" -I -B "$helper_py" "$@")
+}
+
+check_no_overlap_with_prod() {
+  local target=$1 label=$2 target_real protected protected_real
+  [[ "$target" == /* && "$target" != / && "$target" != *//* && "$target/" != */./* && "$target/" != */../* ]] || \
+    fail "${label}须为规范绝对路径且不能为根目录：$target"
+  [[ ! -L "$target" ]] || fail "${label}不能是符号链接：$target"
+  target_real=$(realpath -m -- "$target") || fail "无法解析${label}：$target"
+  for protected in "$APP_DIR" "$CONF_DIR" "$DEX_CONF_DIR" "$DATA_DIR" "$DEX_STATE" "$MARKET_STATE" "$IMPORT_DIR" "$UPDATE_DIR" /etc /var/lib /opt /usr; do
+    protected_real=$(realpath -m -- "$protected") || fail "无法解析受保护目录：$protected"
+    if [[ "$target_real" == "$protected_real" || "$protected_real" == "$target_real/"* ]]; then
+      fail "${label} $target 不得与生产或系统目录 $protected 重叠"
+    fi
+    if [[ "$protected" != /etc && "$protected" != /var/lib && "$protected" != /opt && "$protected" != /usr && "$target_real" == "$protected_real/"* ]]; then
+      fail "${label} $target 不得位于生产目录 $protected 内部"
+    fi
+  done
+}
+
+# Step 1 (all modes): verify outer SHA-256, safe tar structure, inner SHA256SUMS, manifest, and SQLite integrity
+extract_dir="$work_dir/verified"
+verify_json=$(run_py verify-and-extract "$ARCHIVE" "$SHA_FILE" "$extract_dir") || fail '归档校验或 SQLite 完整性检查未通过'
+verify_json_file="$work_dir/verify.json"
+install -m 600 /dev/null "$verify_json_file"
+printf '%s\n' "$verify_json" >"$verify_json_file"
+
+IFS=$'\t' read -r backup_id entry_count sqlite_count bundle_dir < <("$PYTHON_BIN" -I -B - "$verify_json_file" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    d = json.load(fh)
+print(f"{d['backupId']}\t{d['entryCount']}\t{len(d['sqliteChecks'])}\t{d['bundleDir']}")
+PY
+)
+
+if [[ "$MODE" == dry-run ]]; then
+  log "校验通过（dry-run，未触碰任何生产目录）：$backup_id（共 $entry_count 项，已通过 $sqlite_count 个 SQLite 完整性校验）"
+  printf '%s\n' "$verify_json"
+  print_guide
+  exit 0
+fi
+
+if [[ "$MODE" == drill ]]; then
+  check_no_overlap_with_prod "$DRILL_DIR" '隔离演练目录'
+  drill_json=$(run_py materialize-drill "$bundle_dir" "$DRILL_DIR") || fail "隔离恢复演练落盘失败：$DRILL_DIR"
+  sync "$DRILL_DIR" || true
+  log "隔离恢复演练通过（未触碰任何生产目录）：$DRILL_DIR（报告：$DRILL_DIR/drill-report.json）"
+  printf '%s\n' "$drill_json"
+  exit 0
+fi
+
+# ---- Controlled Production Restore (--apply --confirm-restore) ----
+PLATFORM_UNITS=(
+  "$SERVICE-backup.timer"
+  "$SERVICE-backup.service"
+  "$SERVICE-update.path"
+  "$SERVICE-import.path"
+  "$SERVICE-control.service"
+  "$SERVICE-dex.service"
+  "$SERVICE-market.service"
+  "$SERVICE.service"
+)
+
+ensure_services_stopped() {
+  [[ "$TEST_MODE" != 1 ]] || return 0
+  command -v systemctl >/dev/null || fail '缺少 systemctl，无法核实平台服务是否已停止'
+  local unit load active pid running=()
+  for unit in "${PLATFORM_UNITS[@]}"; do
+    load=$(systemctl show -p LoadState --value "$unit" 2>/dev/null || true)
+    [[ "$load" == loaded ]] || continue
+    active=$(systemctl show -p ActiveState --value "$unit" 2>/dev/null || true)
+    pid=$(systemctl show -p MainPID --value "$unit" 2>/dev/null || echo 0)
+    if [[ "$active" != inactive && "$active" != failed ]] || [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+      if ((STOP_SERVICES)); then
+        log "正在停止 $unit ..."
+        systemctl stop "$unit" || fail "停止 $unit 失败，已中止正式恢复"
+        active=$(systemctl show -p ActiveState --value "$unit" 2>/dev/null || true)
+        pid=$(systemctl show -p MainPID --value "$unit" 2>/dev/null || echo 0)
+        if [[ ( "$active" != inactive && "$active" != failed ) || "$pid" =~ ^[1-9][0-9]*$ ]]; then
+          fail "未能确认 $unit 已完全停止（ActiveState=${active:-未知}，MainPID=${pid:-未知}）"
+        fi
+      else
+        running+=("$unit($active,pid=$pid)")
+      fi
+    fi
+  done
+  if ((${#running[@]} > 0)); then
+    fail "检测到仍有平台服务运行：${running[*]}。请先停服或显式追加 --stop-services 后重试。"
+  fi
+}
+
+ensure_services_stopped
+
+# Pre-restore live snapshot (0700 root:root) before modifying any production file
+if [[ -z "$PRE_RESTORE_DIR" ]]; then
+  archive_dir=$(dirname -- "$(realpath -m -- "$ARCHIVE")")
+  PRE_RESTORE_DIR="$archive_dir/pre-restore-$(date -u +%Y%m%dT%H%M%SZ)"
+fi
+check_no_overlap_with_prod "$PRE_RESTORE_DIR" '恢复前现场备份目录'
+[[ ! -e "$PRE_RESTORE_DIR" ]] || fail "恢复前现场备份目录已存在，请指定新目录：$PRE_RESTORE_DIR"
+install -d -m 700 -- "$PRE_RESTORE_DIR" || fail "无法创建恢复前现场备份目录：$PRE_RESTORE_DIR"
+
+snapshot_live_dir() {
+  local group=$1 src=$2 dst f base
+  dst="$PRE_RESTORE_DIR/$group"
+  [[ -e "$src" || -L "$src" ]] || return 0
+  [[ ! -L "$src" && -d "$src" ]] || fail "生产目录不能是符号链接：$src"
+  install -d -m 700 -- "$dst" || fail "无法创建现场子目录：$dst"
+  shopt -s nullglob dotglob
+  for f in "$src"/*; do
+    base=$(basename -- "$f")
+    [[ "$base" != '.' && "$base" != '..' ]] || continue
+    [[ ! -L "$f" ]] || fail "生产目录内存在符号链接，已拒绝覆盖：$f"
+    [[ -f "$f" ]] || continue
+    [[ "$(stat -c %h -- "$f")" == 1 ]] || fail "生产目录内存在多硬链接文件，已拒绝覆盖：$f"
+    install -m 600 -- "$f" "$dst/$base" || fail "备份当前生产文件失败：$f"
+    sync "$dst/$base" || fail "同步现场文件失败：$dst/$base"
+  done
+  shopt -u nullglob dotglob
+  sync "$dst" || fail "同步现场目录失败：$dst"
+}
+
+snapshot_live_dir conf "$CONF_DIR"
+snapshot_live_dir dex-conf "$DEX_CONF_DIR"
+snapshot_live_dir data "$DATA_DIR"
+snapshot_live_dir dex-state "$DEX_STATE"
+snapshot_live_dir market-state "$MARKET_STATE"
+sync "$PRE_RESTORE_DIR" || fail "同步恢复前现场目录失败：$PRE_RESTORE_DIR"
+log "已保留恢复前生产现场：$PRE_RESTORE_DIR"
+
+ensure_prod_dir() {
+  local dir=$1 mode=$2 owner=$3 group=$4
+  [[ ! -L "$dir" ]] || fail "目标生产目录不能是符号链接：$dir"
+  if [[ -d "$dir" ]]; then
+    if [[ "$TEST_MODE" != 1 ]]; then
+      chown -h "$owner:$group" "$dir" || fail "无法还原目录属主：$dir"
+    fi
+    if [[ "$dir" != "$DEX_CONF_DIR" ]]; then
+      chmod "$mode" "$dir" || fail "无法还原目录权限：$dir"
+    fi
+    return 0
+  fi
+  if [[ "$TEST_MODE" == 1 ]]; then
+    install -d -m "$mode" -- "$dir" || fail "无法准备目录：$dir"
+  else
+    install -d -m "$mode" -o "$owner" -g "$group" -- "$dir" || fail "无法准备目录：$dir"
+  fi
+}
+
+apply_entries_tsv="$work_dir/apply-entries.tsv"
+install -m 600 /dev/null "$apply_entries_tsv"
+"$PYTHON_BIN" -I -B - "$bundle_dir/manifest.json" "$apply_entries_tsv" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    manifest = json.load(fh)
+with open(sys.argv[2], "w", encoding="utf-8") as fh:
+    for e in sorted(manifest["entries"], key=lambda x: x["path"]):
+        tables = "" if e.get("tableCount") is None else str(e["tableCount"])
+        fh.write(f"{e['path']}\t{e['group']}\t{e['name']}\t{e['kind']}\t{e['ownerRole']}\t{tables}\n")
+PY
+
+role_owner() {
+  case "$1" in
+    root) printf 'root:root' ;;
+    service) printf '%s:%s' "$SERVICE_USER" "$SERVICE_USER" ;;
+    dex) printf '%s:%s' "$DEX_USER" "$DEX_USER" ;;
+    market) printf '%s:%s' "$MARKET_USER" "$MARKET_USER" ;;
+    *) fail "未知文件归属角色：$1" ;;
+  esac
+}
+
+group_target_dir() {
+  case "$1" in
+    conf) ensure_prod_dir "$CONF_DIR" 750 root "$SERVICE_USER"; printf '%s' "$CONF_DIR" ;;
+    dex-conf) ensure_prod_dir "$DEX_CONF_DIR" 755 root root; printf '%s' "$DEX_CONF_DIR" ;;
+    data) ensure_prod_dir "$DATA_DIR" 700 "$SERVICE_USER" "$SERVICE_USER"; printf '%s' "$DATA_DIR" ;;
+    dex-state) ensure_prod_dir "$DEX_STATE" 700 "$DEX_USER" "$DEX_USER"; printf '%s' "$DEX_STATE" ;;
+    market-state) ensure_prod_dir "$MARKET_STATE" 700 "$MARKET_USER" "$MARKET_USER"; printf '%s' "$MARKET_STATE" ;;
+    *) fail "未知目标分组：$1" ;;
+  esac
+}
+
+verify_restored_sqlite() {
+  local owner_role=$1 db_path=$2 expected_tables=$3 user uid gid
+  if [[ "$TEST_MODE" == 1 ]]; then
+    run_py verify-sqlite "$db_path" "$expected_tables" >/dev/null
+    return $?
+  fi
+  case "$owner_role" in
+    service) user=$SERVICE_USER ;;
+    dex) user=$DEX_USER ;;
+    market) user=$MARKET_USER ;;
+    *) user=root ;;
+  esac
+  uid=$(id -u "$user") || return 1
+  gid=$(id -g "$user") || return 1
+  if command -v setpriv >/dev/null; then
+    (cd / && env -i PATH="$CLEAN_PATH" setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- "$PYTHON_BIN" -I -B - verify-sqlite "$db_path" "$expected_tables" <"$helper_py") >/dev/null
+  else
+    (cd / && env -i PATH="$CLEAN_PATH" runuser -u "$user" -- "$PYTHON_BIN" -I -B - verify-sqlite "$db_path" "$expected_tables" <"$helper_py") >/dev/null
+  fi
+}
+
+restored_sqlite_list="$work_dir/restored-sqlites.tsv"
+install -m 600 /dev/null "$restored_sqlite_list"
+touched_dirs=()
+
+while IFS=$'\t' read -r rel group name kind owner_role table_count; do
+  [[ -n "$rel" ]] || continue
+  dest_dir=$(group_target_dir "$group")
+  src_file="$bundle_dir/$rel"
+  dest_file="$dest_dir/$name"
+  [[ ! -L "$dest_file" ]] || fail "目标路径是符号链接，已停止覆盖：$dest_file（现场保留在 $PRE_RESTORE_DIR）"
+
+  tmp_dest=$(mktemp "$dest_dir/.tp-restore.XXXXXXXX") || fail "无法在 $dest_dir 创建临时文件（现场保留在 $PRE_RESTORE_DIR）"
+  if ! cp -- "$src_file" "$tmp_dest" || ! chmod 600 "$tmp_dest"; then
+    rm -f -- "$tmp_dest" 2>/dev/null || true
+    fail "写入临时文件失败：$dest_file（现场保留在 $PRE_RESTORE_DIR）"
+  fi
+  if [[ "$TEST_MODE" != 1 ]]; then
+    owner_spec=$(role_owner "$owner_role")
+    if ! chown -h "$owner_spec" "$tmp_dest"; then
+      rm -f -- "$tmp_dest" 2>/dev/null || true
+      fail "还原属主失败：$dest_file（现场保留在 $PRE_RESTORE_DIR）"
+    fi
+  fi
+  # Remove stale SQLite sidecars (-wal / -shm / -journal) BEFORE replacing the main DB so old WAL frames never replay
+  if [[ "$kind" == sqlite ]]; then
+    for suffix in -wal -shm -journal; do
+      sidecar="$dest_file$suffix"
+      if [[ -e "$sidecar" || -L "$sidecar" ]]; then
+        [[ ! -L "$sidecar" && -f "$sidecar" ]] || {
+          rm -f -- "$tmp_dest" 2>/dev/null || true
+          fail "发现异常 SQLite 旁路文件：$sidecar（现场保留在 $PRE_RESTORE_DIR）"
+        }
+        rm -f -- "$sidecar" || {
+          rm -f -- "$tmp_dest" 2>/dev/null || true
+          fail "清理陈旧旁路文件失败：$sidecar"
+        }
+      fi
+    done
+  fi
+  if ! sync "$tmp_dest" || ! mv -Tf -- "$tmp_dest" "$dest_file"; then
+    rm -f -- "$tmp_dest" 2>/dev/null || true
+    fail "原子替换生产文件失败：$dest_file（现场保留在 $PRE_RESTORE_DIR）"
+  fi
+  if [[ "$kind" == sqlite ]]; then
+    printf '%s\t%s\t%s\n' "$owner_role" "$dest_file" "$table_count" >>"$restored_sqlite_list"
+  fi
+  touched_dirs+=("$dest_dir")
+done <"$apply_entries_tsv"
+
+# L207 safeguard: clear stale revocable session and read-only token files on production restore
+if [[ -d "$DATA_DIR" && ! -L "$DATA_DIR" ]]; then
+  for revocable in read-token.json http-session .read-token-start-pending; do
+    rpath="$DATA_DIR/$revocable"
+    if [[ -f "$rpath" && ! -L "$rpath" ]]; then
+      rm -f -- "$rpath" || fail "清理旧会话/令牌文件失败：$rpath"
+    fi
+  done
+  touched_dirs+=("$DATA_DIR")
+fi
+
+for dir in "${touched_dirs[@]}"; do
+  sync "$dir" || fail "同步目录失败：$dir"
+done
+
+# Post-restore SQLite integrity verification under each directory's owner UID
+while IFS=$'\t' read -r owner_role db_path table_count; do
+  [[ -n "$db_path" ]] || continue
+  verify_restored_sqlite "$owner_role" "$db_path" "$table_count" || \
+    fail "恢复后 SQLite 复验未通过：$db_path（恢复前现场保留在 $PRE_RESTORE_DIR）"
+done <"$restored_sqlite_list"
+
+log "受控生产恢复完成：$backup_id（共恢复 $entry_count 项，已复验 $sqlite_count 个 SQLite 库）"
+log "恢复前生产现场已保留于：$PRE_RESTORE_DIR"
+log "下一步：请核对配置后通过安装器或 systemctl 重新启动平台服务并检查 /api/ready。"

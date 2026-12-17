@@ -1,0 +1,46 @@
+# Managed by trading-platform: automated backup v1
+# Installed by deploy/install.sh (--enable-backup); triggered by trading-platform-backup.timer (docs/backup.md).
+# Runs as root only to orchestrate backup archive creation in @BACKUP_DIR@; reads service data directories by
+# dropping privileges to each directory's service UID (L063 / L201).
+# Default unit blocks outbound network (PrivateNetwork=yes). To enable rclone/rsync remote sync, configure
+# /etc/trading-platform-backup/backup.conf (0600 root:root) and add a drop-in via `systemctl edit`:
+#   [Service]
+#   PrivateNetwork=no
+#   RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+[Unit]
+Description=统一交易平台自动化灾备备份
+ConditionPathExists=@APP_DIR@/current/deploy/backup.sh
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+ExecStart=/usr/bin/env bash @APP_DIR@/current/deploy/backup.sh --app-dir @APP_DIR@ --conf-dir @CONF_DIR@ --dex-conf-dir @DEX_CONF_DIR@ --data-dir @DATA_DIR@ --backup-dir @BACKUP_DIR@ --optional-config @BACKUP_CONF_DIR@/backup.conf
+TimeoutStartSec=900
+TimeoutStopSec=30
+Nice=15
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_DAC_READ_SEARCH
+AmbientCapabilities=
+ReadWritePaths=@BACKUP_DIR@ @DATA_DIR@ -/var/lib/trading-platform-dex -/var/lib/trading-platform-market
+InaccessiblePaths=-@IMPORT_DIR@ -@UPDATE_DIR@ -/run/trading-platform -/run/trading-platform-dex -/run/trading-platform-market

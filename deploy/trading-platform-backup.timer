@@ -1,0 +1,12 @@
+# Managed by trading-platform: automated backup v1
+[Unit]
+Description=统一交易平台每日自动备份定时器
+
+[Timer]
+OnCalendar=*-*-* 03:15:00
+RandomizedDelaySec=30m
+Persistent=true
+AccuracySec=1m
+
+[Install]
+WantedBy=timers.target

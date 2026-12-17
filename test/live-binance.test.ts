@@ -218,6 +218,9 @@ test('Binance 连接器：只有清单内的拒绝码算明确拒绝；其余错
   const cases: [string, (call: Call) => Response | Promise<Response>, string, 'price_moved'?][] = [
     ['超出价格上限', () => json({ code: -4016 }, 400), 'rejected', 'price_moved'],
     ['低于价格下限', () => json({ code: -4024 }, 400), 'rejected', 'price_moved'],
+    ['价格码带交易所订单号', () => json({ code: -4016, orderId: 123 }, 400), 'uncertain'],
+    ['价格码带成交', () => json({ code: -4016, executedQty: '1' }, 400), 'uncertain'],
+    ['价格码带另一客户单号', () => json({ code: -4024, clientOrderId: 'other' }, 400), 'uncertain'],
     ['价格精度错误', () => json({ code: -4014 }, 400), 'rejected'],
     ['5xx 带价格码', () => json({ code: -4016 }, 502), 'uncertain'],
     ['保证金不足', () => json({ code: -2019, msg: 'Margin is insufficient.' }, 400), 'rejected'],
@@ -334,6 +337,17 @@ test('#218 Binance 校时期间凭据被移除或同 Key 的密钥变更，查�
       assert.equal(venue.count('GET /fapi/v1/time'), 1);
       assert.equal(venue.count(route), 1);
     }
+  }
+});
+
+test('Binance 零成交 IOC 区分正常到期与自成交保护', async () => {
+  const { venue, connector } = setup(), request = order();
+  await connector.place(binding(), request, send());
+  const row = venue.orders.get(request.clientOrderId)!;
+  for (const [status, reasonCode] of [['EXPIRED', undefined], ['EXPIRED_IN_MATCH', 'non_ioc']] as const) {
+    Object.assign(row, { status, executedQty: '0', avgPrice: '0' });
+    const report = parseOrderReport(await connector.query(binding(), request, { signal: signal() }), request);
+    assert.deepEqual([report.status, report.reasonCode], ['expired', reasonCode], status);
   }
 });
 

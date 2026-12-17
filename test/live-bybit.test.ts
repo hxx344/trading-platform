@@ -121,6 +121,10 @@ test('Bybit 连接器：只有明确拒绝码才算已拒绝；5xx、未知码�
   const cases: [Response, string, 'price_moved'?][] = [
     [fail(110003, 'Order price exceeds the allowable range'), 'rejected', 'price_moved'],
     [fail(110003, 'Order price exceeds the allowable range', 503), 'uncertain'],
+    [json({ retCode: 110003, result: { orderLinkId: order().clientOrderId, orderId: '' } }), 'rejected', 'price_moved'],
+    [json({ retCode: 110003, result: { orderLinkId: 'other' } }), 'uncertain'],
+    [json({ retCode: 110003, result: { orderId: '123' } }), 'uncertain'],
+    [json({ retCode: 110003, result: { cumExecQty: '1' } }), 'uncertain'],
     [fail(110007, 'ab not enough for new order'), 'rejected'],
     [fail(10001, 'params error'), 'rejected'],
     [fail(110072, 'OrderLinkedID is duplicate'), 'uncertain'],
@@ -193,6 +197,20 @@ test('Bybit 连接器：时间戳被拒（10002）后同步时钟重发一次；
   let calls = 0;
   await assert.rejects(guarded.connector.place(binding(), order(), send(() => { if (++calls > 1) throw new Error('租约已丢失'); })), kind('rejected'));
   assert.equal(guarded.venue.count('POST /v5/order/create'), 1);
+});
+
+test('Bybit 零成交 IOC 区分未撮合、人工撤单与系统风控', async () => {
+  const { venue, connector } = setup(), request = order();
+  await connector.place(binding(), request, send());
+  const row = venue.orders[0];
+  for (const [cancelType, rejectReason, reasonCode] of [
+    ['UNKNOWN', 'EC_NoImmediateQtyToFill', undefined], ['UNKNOWN', 'EC_BySelfMatch', 'non_ioc'],
+    ['CancelByUser', 'EC_NoError', 'non_ioc'], ['CancelByReduceOnly', 'EC_NoError', 'non_ioc'],
+  ] as const) {
+    Object.assign(row, { orderStatus: 'Cancelled', cumExecQty: '0', avgPrice: '', cancelType, rejectReason });
+    const report = parseOrderReport(await connector.query(binding(), request, { signal: signal() }), request);
+    assert.deepEqual([report.status, report.reasonCode], ['canceled', reasonCode], cancelType);
+  }
 });
 
 test('Bybit 连接器：查单先查实时再查历史，查无返回 null，多笔同号读取失败；撤单回执后读委托，读不到时结果未知', async () => {

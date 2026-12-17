@@ -38,6 +38,12 @@ const MAX_STRATEGY_WINDOW_MS = 366 * 86_400_000;
 const MAX_REMEMBERED_STRATEGIES = 1_000;
 const ORDER_LINK_ID = /^[A-Za-z0-9_-]{1,36}$/;
 const ORDER_TERMINAL: Record<string, OrderStatus> = { Filled: 'filled', Cancelled: 'canceled', PartiallyFilledCanceled: 'canceled', Deactivated: 'canceled', Rejected: 'rejected' };
+/** V5 合约的明确撤单原因。未知值和 EC_NoImmediateQtyToFill 不据此推断。 */
+const NON_IOC_CANCEL_TYPES = new Set([
+  'CancelByUser', 'CancelByReduceOnly', 'CancelByPrepareLiq', 'CancelAllBeforeLiq', 'CancelByPrepareAdl', 'CancelAllBeforeAdl',
+  'CancelByAdmin', 'CancelBySettle', 'CancelByTpSlTsClear', 'CancelBySmp', 'CancelByDCP',
+  'CancelByOCOTpCanceledBySlTriggered', 'CancelByOCOSlCanceledByTpTriggered',
+]);
 const ORDER_PENDING: Record<string, OrderStatus> = { Created: 'acknowledged', New: 'new', PartiallyFilled: 'partially-filled' };
 function bybitNativeAssetClass(symbol: string, row: Record<string, unknown>): 'crypto' | 'equity' | null {
   const base = symbol.slice(0, -4);
@@ -97,6 +103,13 @@ function classify(reply: HttpReply): Failure | null {
   if (reply.status >= 500 || code === undefined) return { kind: 'unknown', message };
   if (code === TIMESTAMP_CODE) return { kind: 'timestamp', message };
   return { kind: KNOWN_REJECTIONS.has(code) ? 'rejected' : 'unknown', message, code };
+}
+function isPriceRefusal(data: unknown, orderLinkId: unknown): boolean {
+  if (!isRecord(data) || !Object.keys(data).every(key => ['retCode', 'retMsg', 'time', 'retExtInfo', 'result'].includes(key))) return false;
+  if (data.retExtInfo != null && (!isRecord(data.retExtInfo) || Object.keys(data.retExtInfo).length)) return false;
+  // 拒单通常返回空 result。允许回显本次客户订单号，不能同时包含受理或成交证据。
+  return data.result == null || (isRecord(data.result) && Object.entries(data.result).every(([key, value]) =>
+    (key === 'orderId' && value === '') || (key === 'orderLinkId' && (value === '' || value === orderLinkId))));
 }
 const sideText = (side: 'buy' | 'sell'): string => side === 'buy' ? 'Buy' : 'Sell';
 const sideOf = (value: unknown): 'buy' | 'sell' => value === 'Buy' ? 'buy' : value === 'Sell' ? 'sell' : (() => { throw new ShapeError('方向无效'); })();
@@ -183,6 +196,7 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
         continue;
       }
       if (mutation && path === '/v5/order/create' && failure.kind === 'rejected' && failure.code === 110003) {
+        if (!isPriceRefusal(reply.data, params.orderLinkId)) throw new VenueError('uncertain', 'Bybit 价格拒单回报与委托信息冲突');
         throw new VenueError('rejected', failure.message, { reasonCode: 'price_moved' });
       }
       throw new VenueError(mutation ? (failure.kind === 'unknown' ? 'uncertain' : 'rejected') : 'read-failed', failure.message);
@@ -290,9 +304,12 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
       if (status === 'filled' && cmp(filledQuantity, quantity) !== 0) throw new ShapeError('全部成交的委托成交数量不足');
       const averagePrice = isZero(filledQuantity) ? null : optionalPrice(row.avgPrice, '成交均价');
       if (!isZero(filledQuantity) && averagePrice === null) throw new ShapeError('有成交但没有成交均价');
+      const nonIoc = (typeof row.cancelType === 'string' && NON_IOC_CANCEL_TYPES.has(row.cancelType))
+        || row.rejectReason === 'EC_BySelfMatch' || row.rejectReason === 'EC_StopBySelfMatch' || row.rejectReason === 'EC_CancelByMMP';
       return {
         clientOrderId: request.clientOrderId, remoteId: id, symbol: request.symbol, side: request.side, quantity, filledQuantity, averagePrice,
         status, terminal: Object.hasOwn(ORDER_TERMINAL, statusText), updatedAt: millis(row.updatedTime ?? row.createdTime, '委托更新时间'),
+        ...(status === 'canceled' && isZero(filledQuantity) && nonIoc ? { reasonCode: 'non_ioc' as const } : {}),
       };
     } catch (error) {
       if (error instanceof ShapeError) throw new VenueError(kind, `Bybit 委托回报无法使用：${error.message}`);

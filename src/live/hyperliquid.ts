@@ -156,7 +156,9 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
   /** 动作应答里的状态列表；明确拒绝抛 rejected，读不懂抛 uncertain。 */
   function statusesOf(reply: HttpReply, type: 'order' | 'cancel', what: string): unknown[] {
     const body = isRecord(reply.data) ? reply.data : null;
-    if (body?.status === 'err') throw new VenueError('rejected', `${profile.label} 拒绝${what}：${scrub(body.response)}`);
+    if (reply.status === 200 && body?.status === 'err' && typeof body.response === 'string' && body.response.trim()) {
+      throw new VenueError('rejected', `${profile.label} 拒绝${what}：${scrub(body.response)}`);
+    }
     const response = body?.status === 'ok' && isRecord(body.response) ? body.response : null, data = response && isRecord(response.data) ? response.data : null;
     if (reply.status === 200 && response?.type === type && data && Array.isArray(data.statuses) && data.statuses.length === 1) return data.statuses;
     // 400、422（格式）、429（限流）是交易所明确没有受理；其余读不懂的应答（含中间层的 408、499、5xx）结果未知。
@@ -220,7 +222,8 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
       else if (state === 'filled') throw new ShapeError('全部成交的委托仍有剩余数量');
       else status = isZero(filledQuantity) && /Rejected$|^rejected$/.test(state) ? 'rejected' : 'canceled';
       return { clientOrderId: request.clientOrderId, remoteId: id, symbol: request.symbol, side: request.side, quantity, filledQuantity, averagePrice: fills.averagePrice, status, terminal, updatedAt,
-        ...(status === 'rejected' && state === 'iocCancelRejected' ? { reasonCode: 'price_moved' as const } : {}) };
+        ...(status === 'rejected' && state === 'iocCancelRejected' ? { reasonCode: 'price_moved' as const }
+          : status === 'canceled' && state !== 'canceled' && isZero(filledQuantity) ? { reasonCode: 'non_ioc' as const } : {}) };
     } catch (error) {
       if (error instanceof ShapeError) throw new VenueError(kind, `${profile.label} 委托回报无法使用：${error.message}`);
       if (error instanceof VenueError && error.kind === 'read-failed' && kind === 'uncertain' && error.constructor === VenueError) throw new VenueError('uncertain', error.message);
@@ -338,19 +341,22 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
       const status = statusesOf(await send(binding, key, action, { signal, beforeSend }), 'order', '委托')[0];
       const base = { clientOrderId: request.clientOrderId, symbol: request.symbol, side: request.side, quantity: request.quantity };
       try {
-        if (isRecord(status) && typeof status.error === 'string') {
+        if (!isRecord(status) || Object.keys(status).length !== 1) throw new ShapeError('委托应答缺失或包含冲突状态');
+        if (typeof status.error === 'string') {
           const miss = 'Order could not immediately match against any resting orders.';
-          const priceMoved = Object.keys(status).length === 1 && (status.error === miss || status.error === `${miss} asset=${contract.asset}`);
+          const asset = /\basset=(\d+)\b/.exec(status.error);
+          if (!status.error.trim() || (asset && asset[1] !== String(contract.asset))) throw new ShapeError('拒单原因缺失或合约不一致');
+          const priceMoved = status.error === miss || status.error === `${miss} asset=${contract.asset}`;
           throw new VenueError('rejected', `${profile.label} 拒绝委托：${scrub(status.error)}`, priceMoved ? { reasonCode: 'price_moved' } : undefined);
         }
-        if (isRecord(status) && isRecord(status.filled)) {
+        if (isRecord(status.filled)) {
           const remoteId = identifier(status.filled.oid, '交易所订单号'), filled = amount(status.filled.totalSz, '成交数量', 'nonnegative');
           if (cmp(filled, request.quantity) > 0) throw new ShapeError('成交数量超过委托数量');
           // 全部成交的应答直接采信；部分成交只记受理，成交量由查单与逐笔成交确认。
           if (cmp(filled, request.quantity) === 0) return { ...base, remoteId, filledQuantity: filled, averagePrice: amount(status.filled.avgPx, '成交均价'), status: 'filled', terminal: true, updatedAt: now() };
           return { ...base, remoteId, filledQuantity: '0', averagePrice: null, status: 'acknowledged', terminal: false, updatedAt: now() };
         }
-        if (isRecord(status) && isRecord(status.resting)) return { ...base, remoteId: identifier(status.resting.oid, '交易所订单号'), filledQuantity: '0', averagePrice: null, status: 'acknowledged', terminal: false, updatedAt: now() };
+        if (isRecord(status.resting)) return { ...base, remoteId: identifier(status.resting.oid, '交易所订单号'), filledQuantity: '0', averagePrice: null, status: 'acknowledged', terminal: false, updatedAt: now() };
         throw new ShapeError('委托状态无法识别');
       } catch (error) {
         if (error instanceof ShapeError) throw new VenueError('uncertain', `${profile.label} 委托应答无法使用：${error.message}`);

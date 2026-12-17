@@ -172,9 +172,15 @@ function classify(reply: ParsedReply): Outcome {
 const failureText = (reply: ParsedReply): string =>
   `HTTP ${reply.status}${reply.label ? ` ${reply.label}` : ''}${reply.message ? `：${reply.message}` : ''}`;
 
-function writeFailure(reply: ParsedReply, outcome: Outcome, what: '委托' | '撤单'): VenueError {
+function writeFailure(reply: ParsedReply, outcome: Outcome, order?: { contract: string; text: string }): VenueError {
+  const what = order ? '委托' : '撤单';
   const definite = outcome === 'denied' || outcome === 'timestamp' || outcome === 'rejected';
-  const priceMoved = what === '委托' && outcome === 'rejected' && reply.label !== null && PRICE_REJECTIONS.has(reply.label);
+  const priceMoved = order && outcome === 'rejected' && reply.label !== null && PRICE_REJECTIONS.has(reply.label);
+  if (priceMoved && (!isRecord(reply.data) || !Object.entries(reply.data).every(([key, value]) =>
+    key === 'label' || ((key === 'message' || key === 'detail') && typeof value === 'string')
+    || (key === 'text' && value === order.text) || (key === 'contract' && value === order.contract)))) {
+    return new VenueError('uncertain', 'Gate 价格拒单回报与委托信息冲突');
+  }
   return new VenueError(definite ? 'rejected' : 'uncertain', `Gate ${definite ? '拒绝' : '未确认'}${what}（${failureText(reply)}）`,
     priceMoved ? { reasonCode: 'price_moved' } : undefined);
 }
@@ -487,6 +493,7 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
         averagePrice,
         status,
         terminal,
+        ...(status === 'canceled' && filledContracts === 0n && finishAs !== '' ? { reasonCode: 'non_ioc' as const } : {}),
         updatedAt: gateOrderTimeMs(row, '委托更新时间'),
       };
     } catch (error) {
@@ -716,7 +723,7 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
         signal,
         guard(binding, key, beforeSend),
       );
-      if (outcome !== 'ok') throw writeFailure(reply, outcome, '委托');
+      if (outcome !== 'ok') throw writeFailure(reply, outcome, body);
 
       let orderId: string;
       try {
@@ -782,7 +789,7 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
       if (outcome === 'nothing-to-cancel' || outcome === 'not-found') {
         refused = failureText(reply);
       } else if (outcome !== 'ok') {
-        throw writeFailure(reply, outcome, '撤单');
+        throw writeFailure(reply, outcome);
       } else {
         const data = isRecord(reply.data) ? reply.data : null;
         if (

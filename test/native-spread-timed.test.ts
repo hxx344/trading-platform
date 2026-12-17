@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
-import { VenueError } from '../src/connector.ts';
+import { VenueError, type VenueConnector } from '../src/connector.ts';
 import { parseNativeTicket } from '../src/native-contracts.ts';
 import { timedVarBound } from '../src/native-spread/timed.ts';
+import { createNativeRules } from '../src/native-spread/rules.ts';
 import { SIM_ACCOUNTS } from '../src/simulation.ts';
 import { bindAccounts, createHarness, SESSION, settle, type Harness } from './harness.ts';
 
@@ -30,8 +31,8 @@ function seed(h: Harness, long = '0.02', short = '0.03') {
   h.binance.setPosition(SIM_ACCOUNTS.binance, symbol, 'long', long);
   h.bybit.setPosition(SIM_ACCOUNTS.bybit, symbol, 'short', short);
 }
-async function fixture(run: (h: Harness) => Promise<void>) {
-  const h = createHarness({ nativeSpread: true });
+async function fixture(run: (h: Harness) => Promise<void>, monotonicNow?: () => number) {
+  const h = createHarness({ nativeSpread: (db, hooks) => createNativeRules(db, { ...hooks, monotonicNow: monotonicNow ?? hooks.now }) });
   try { bindAccounts(h.ex); await run(h); } finally { h.ex.close(); h.dispose(); }
 }
 function restart(h: Harness) {
@@ -174,6 +175,21 @@ for (const action of ['open', 'close'] as const) {
   }));
 }
 
+test('服务器向前校时不能缩短分时批次间隔', async () => {
+  let elapsed = 0;
+  await fixture(async h => {
+    await start(h, 'open');
+    await reconcile(h, await accept(h, 'open'));
+    h.advance(17_000);
+    elapsed = 5_000;
+    await h.ex.tickNative();
+    progress(h, 'waiting', '0.004', 1, 1);
+    h.advance(10_000);
+    elapsed = 15_000;
+    await accept(h, 'open');
+  }, () => elapsed);
+});
+
 test('首腿已成交但只收到含价格关键词的未知结果，重启后查无仍等原单，核实后只补对冲', () => fixture(async h => {
   await start(h, 'open');
   const id = await accept(h, 'open');
@@ -219,6 +235,59 @@ test('首腿回包丢失，按原号查到明确的 IOC 价格拒单才恢复等
   h.advance(15_000);
   await reconcile(h, await accept(h, 'open'));
   progress(h, 'waiting', '0.004', 1, 2);
+}));
+
+test('领单通过首轮守卫后、真正发出之前行情连接切换，确认未发才等新盘口', () => fixture(async h => {
+  await start(h, 'open');
+  const id = await accept(h, 'open');
+  const place = h.binance.place.bind(h.binance);
+  const peer: VenueConnector = h.bybit;
+  h.binance.place = async (...args) => {
+    h.binance.place = place;
+    peer.quoteCurrent = () => false;
+    try { return await place(...args); } finally { delete peer.quoteCurrent; }
+  };
+  await reconcile(h, id, 'failed');
+  assert.equal(h.ex.jobView(id).endCode, 'native_quote');
+  assert.equal(h.binance.arrived.place, 0);
+  progress(h, 'waiting', '0', 0, 1);
+  h.advance(15_000);
+  await reconcile(h, await accept(h, 'open'));
+  progress(h, 'waiting', '0.004', 1, 2);
+}));
+
+test('明确非 IOC 的零成交撤单需人工核对', () => fixture(async h => {
+  await start(h, 'open');
+  const id = await accept(h, 'open');
+  h.binance.place = async (_account, request, opts) => {
+    opts.beforeSend();
+    return { clientOrderId: request.clientOrderId, remoteId: 'risk-1', symbol, side: request.side,
+      quantity: request.quantity, filledQuantity: '0', averagePrice: null, status: 'expired',
+      terminal: true, reasonCode: 'non_ioc', updatedAt: h.clock.now };
+  };
+  await reconcile(h, id, 'failed');
+  assert.equal(h.ex.jobView(id).endCode, 'native_non_ioc');
+  h.advance(60_000);
+  await h.ex.tickNative();
+  progress(h, 'review', '0', 0, 1);
+  assert.equal(h.bybit.calls.place, 0);
+}));
+
+test('分时平仓恢复时缺少原任务，转人工仍保留方向、原因、原号和参数', () => fixture(async h => {
+  seed(h);
+  quote(h, 'close', true);
+  const { previewId } = await start(h, 'close');
+  await accept(h, 'close');
+  const missing = randomUUID();
+  h.store.db.prepare("UPDATE native_spread_rules SET json=json_set(json,'$.pending.jobId',?,'$.timedPlan.continuing.jobId',?) WHERE id=?").run(missing, missing, previewId);
+  restart(h);
+  await h.ex.tickNative();
+  progress(h, 'review', '0.009', 0, 1);
+  assert.match(rule(h).note, /账本缺少/);
+  const stopped = h.ex.stopNative(previewId);
+  assert.deepEqual([stopped.phase, stopped.jobId, stopped.ticket.action, stopped.ticket.automation.timed?.totalQuantity],
+    ['ended', missing, 'close', '0.009']);
+  assert.equal(rule(h).ticket.action, 'close');
 }));
 
 test('分时开仓临发断流不下单，恢复后若请求丢失，须等原单查无且账户无痕迹再继续', () => fixture(async h => {

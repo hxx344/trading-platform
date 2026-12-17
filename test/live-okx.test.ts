@@ -240,9 +240,29 @@ test('OKX 连接器：只挂单发 post_only；会立即成交被交易所撤销
   await assert.rejects(connector.place(binding(), order({ type: 'market', limitPrice: null, timeInForce: 'gtx' }), send()), kind('not-sent'));
 });
 
+test('OKX 零成交 IOC 区分未撮合、限价保护与人为或风控撤单', async () => {
+  const { venue, connector } = setup(fake => { fake.fill = 'rest'; });
+  await connector.place(binding(), order(), send());
+  const row = venue.orders.get(NATIVE)!;
+  for (const [cancelSource, reasonCode] of [
+    ['14', undefined], ['15', undefined], ['', undefined], ['1', 'non_ioc'], ['3', 'non_ioc'], ['32', 'non_ioc'],
+  ] as const) {
+    Object.assign(row, { state: 'canceled', cancelSource });
+    const report = await connector.query(binding(), order(), { signal: signal() });
+    assert.deepEqual([report?.status, report?.reasonCode], ['canceled', reasonCode], cancelSource);
+  }
+});
+
 test('OKX 连接器：50011 限频与清单内拒绝码按已拒绝且不重发；5xx、未知码、坏回执、断线与超时按结果未知；守卫拒绝按未发送', async () => {
   for (const [reply, expected, reasonCode] of [
     [() => failWrite('51006'), 'rejected', 'price_moved'], [() => fail('51006'), 'rejected', 'price_moved'],
+    [() => json({ code: '1', data: [{ sCode: '51006', clOrdId: NATIVE, ordId: '' }] }), 'rejected', 'price_moved'],
+    [() => json({ code: '1', data: [{ sCode: '51006', clOrdId: 'other', ordId: '123' }] }), 'uncertain'],
+    [() => json({ code: '1', data: [{ sCode: '51006', clOrdId: 'other' }] }), 'uncertain'],
+    [() => json({ code: '1', data: [{ sCode: '51006', clOrdId: NATIVE, ordId: '123' }] }), 'uncertain'],
+    [() => json({ code: '1', data: [{ sCode: '51006', accFillSz: '1' }] }), 'uncertain'],
+    [() => json({ code: '2', data: [{ sCode: '51006' }] }), 'uncertain'],
+    [() => json({ code: '51006', data: [{ sCode: '0', ordId: '123' }] }), 'uncertain'],
     [() => failWrite('51006', 'price limit', 502), 'uncertain'],
     [() => failWrite('50011', 'Too Many Requests', 429), 'rejected'], [() => fail('50011', 'Too Many Requests', 429), 'rejected'], [() => failWrite('51008', 'Insufficient balance'), 'rejected'],
     [() => failWrite('51016', 'Duplicated clOrdId'), 'uncertain'], [() => fail('50001', 'Service temporarily unavailable', 503), 'uncertain'], [() => failWrite('51008', 'x', 502), 'uncertain'],

@@ -49,12 +49,12 @@ async function layout(page, label, target = page.locator('.ns-ticket')) {
   }
 }
 
-test('原生分时开仓、停止和持仓带入分时平仓，首批未达标可启动，进度按方向显示', async t => {
+test('原生分时开仓应答丢失按原号核对，停止后带入分时平仓，首批未达标可启动且进度按方向显示', async t => {
   const browser = await launchBrowser();
   t.after(() => browser.close());
   const site = await serve(t, () => ({ shell: () => ({ modules: { nativeSpread: true }, monitor: {} }) }));
   const page = await openPage(t, browser, site, viewport);
-  const writes = [], previews = [], rules = [];
+  const writes = [], previews = [], rules = [], lookups = [];
   let plan, quantity = '0';
   await page.route('**/api/native-spread/state', route => json(route, {
     venues, rules, portfolio: portfolio(quantity, rules), jobs: [], transport: 'simulated', error: null,
@@ -91,7 +91,19 @@ test('原生分时开仓、停止和持仓带入分时平仓，首批未达标�
       nextAt: close ? Date.now() + 60_000 : undefined, note: close ? '等待批次间隔' : '价差未达标，继续等待',
       observation: { action: ticket.action, percent: '0.1', at: Date.now() },
     });
+    // The opening plan is already recorded when the connection drops.
+    if (!close) return route.abort('connectionreset');
     return json(route, { rule: rules[0] });
+  });
+  await page.route('**/api/trade-requests/v1/status?*', route => {
+    const request = route.request();
+    const key = Object.fromEntries(new URL(request.url()).searchParams);
+    lookups.push({ method: request.method(), ...key });
+    const status = { version: 1, ...key };
+    if (lookups.length === 1) return json(route, { ...status, state: 'unknown' });
+    return json(route, { ...status, state: 'accepted',
+      receipt: { acceptedAt: Date.now(), reference: { kind: 'native-rule', id: rules[0].id } },
+      result: { state: 'available', value: rules[0] } });
   });
 
   await page.goto(site.origin + '/#/native-spread/BTCUSDT/binance/bybit');
@@ -120,6 +132,19 @@ test('原生分时开仓、停止和持仓带入分时平仓，首批未达标�
   await dialog.getByText(/开完即结束/).waitFor();
   assert.equal(writes.length, 0);
   await button('确定发送').click();
+  const ticket = page.locator('.ns-ticket');
+  await ticket.getByText(/当前登录无法确认原请求，已保留原编号/).waitFor();
+  const requestId = writes[0][1].requestId;
+  const lookup = { method: 'GET', domain: 'execution', operation: 'native-start', requestId };
+  assert.deepEqual(lookups, [lookup]);
+  await ticket.getByText('请求编号 ' + requestId).waitFor();
+  assert.equal(await ticket.locator('button[type="submit"]').count(), 0, '未核实前不允许再次预览');
+  await button('核对上次确认').click();
+  await ticket.getByText('已核实受理 ' + plan.id).waitFor();
+  assert.deepEqual(lookups, [lookup, lookup]);
+  assert.equal(writes.length, 1, '核对原号不会重新启动计划');
+  assert.equal(previews.length, 1);
+  assert.equal(await button('预览双腿委托').isEnabled(), true);
   const opening = page.locator('.execution-job').filter({ hasText: '分时开仓' });
   await opening.getByText(/价差未达标，继续等待/).waitFor();
   assert.match(await opening.innerText(), /已开 0.03 \/ 0.09 BTC · 剩余 0.06 BTC · 已成交 1 批/);

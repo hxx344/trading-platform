@@ -68,6 +68,10 @@ const ORDER_TERMINAL: Record<string, OrderStatus> = { filled: 'filled', canceled
 const ORDER_WORKING: Record<string, OrderStatus> = { live: 'new', partially_filled: 'partially-filled' };
 /** cancelSource 31: the venue canceled a post-only order because it would have taken liquidity (it never rested). */
 const POST_ONLY_TAKER_CANCEL = '31';
+/** 明确的人为、风控及仓位等撤单。14 是 IOC 未全成，15、27、43 等是价格保护。 */
+const NON_IOC_CANCEL_SOURCES = new Set([
+  '1', '2', '3', '4', '6', '7', '9', '10', '17', '20', '21', '22', '23', '32', '33', '36', '37', '38', '39', '44', '46',
+]);
 /** Bill types (workbench trades/funding): 8 funding, 2 trade, 5 liquidation, 9 ADL, 14 block trade carry PnL; 6 is an isolated margin move. */
 const FUNDING_BILL = '8', MARGIN_BILL = '6', TRADE_BILLS = new Set(['2', '5', '9', '14']);
 
@@ -106,6 +110,16 @@ function classify(reply: HttpReply): Failure | null {
   if (effective === TIMESTAMP_CODE) return { kind: 'timestamp', message };
   if (effective === NOT_FOUND_CODE) return { kind: 'not-found', message };
   return { kind: KNOWN_REJECTIONS.has(effective) ? 'rejected' : 'unknown', message, code: effective };
+}
+function isPriceRefusal(data: unknown, clOrdId: unknown): boolean {
+  if (!isRecord(data) || !Object.keys(data).every(key => ['code', 'msg', 'inTime', 'outTime', 'data'].includes(key))) return false;
+  const rows = data.data;
+  if (data.code === '51006') return rows == null || (Array.isArray(rows) && rows.length === 0);
+  // 单笔全拒为 code=1。部分成功、非本单或同时返回受理编号的结果均需查原单。
+  if (data.code !== '1' || !Array.isArray(rows) || rows.length !== 1 || !isRecord(rows[0])) return false;
+  return rows[0].sCode === '51006' && Object.entries(rows[0]).every(([key, value]) =>
+    (key === 'clOrdId' && (value === '' || value === clOrdId)) || (key === 'ordId' && value === '')
+    || (['sCode', 'sMsg', 'tag', 'ts', 'subCode'].includes(key) && typeof value === 'string'));
 }
 const sideOf = (value: unknown): 'buy' | 'sell' => value === 'buy' || value === 'sell' ? value : (() => { throw new ShapeError('方向无效'); })();
 /** The position a one-way order acts on follows from its side and reduceOnly. */
@@ -242,6 +256,7 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
       }
       if (failure.kind === 'not-found' && !mutation) return null;
       if (mutation && path === '/api/v5/trade/order' && failure.kind === 'rejected' && failure.code === '51006') {
+        if (!isPriceRefusal(reply.data, params.clOrdId)) throw new VenueError('uncertain', 'OKX 价格拒单回报与委托信息冲突');
         throw new VenueError('rejected', failure.message, { reasonCode: 'price_moved' });
       }
       throw new VenueError(mutation ? (failure.kind === 'rejected' || failure.kind === 'timestamp' ? 'rejected' : 'uncertain') : 'read-failed', failure.message);
@@ -333,11 +348,13 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
       if (status === 'filled' && cmp(filledQuantity, quantity) !== 0) throw new ShapeError('全部成交的委托成交数量不足');
       // A post-only order the venue canceled for taking liquidity never rested: expired, as on Binance. Any other cancel stays canceled.
       if (status === 'canceled' && row.ordType === 'post_only' && isZero(filledQuantity) && row.cancelSource === POST_ONLY_TAKER_CANCEL) status = 'expired';
+      const nonIoc = state === 'mmp_canceled' || (typeof row.cancelSource === 'string' && NON_IOC_CANCEL_SOURCES.has(row.cancelSource));
       const averagePrice = isZero(filledQuantity) ? null : optionalPrice(row.avgPx, '成交均价');
       if (!isZero(filledQuantity) && averagePrice === null) throw new ShapeError('有成交但没有成交均价');
       return {
         clientOrderId: request.clientOrderId, remoteId: id, symbol: request.symbol, side: request.side, quantity, filledQuantity, averagePrice,
         status, terminal: Object.hasOwn(ORDER_TERMINAL, state), updatedAt: millis(row.uTime || row.cTime, '委托更新时间'),
+        ...(status === 'canceled' && isZero(filledQuantity) && nonIoc ? { reasonCode: 'non_ioc' as const } : {}),
       };
     } catch (error) {
       if (error instanceof ShapeError) throw new VenueError(kind, `OKX 委托回报无法使用：${error.message}`);

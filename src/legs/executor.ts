@@ -167,7 +167,7 @@ interface JobBase {
    * Why a job that filled nothing ended, when a caller may act on it: 'price_moved' (a book past its bound before the first
    * lead was sent) or 'lead_unfilled' (the protected market lead's IOC expired unfilled). Absent otherwise and in older rows.
    */
-  endCode?: 'price_moved' | 'lead_unfilled' | 'native_budget' | 'native_price_rejected' | 'native_quote' | 'native_not_created';
+  endCode?: 'price_moved' | 'lead_unfilled' | 'native_budget' | 'native_price_rejected' | 'native_quote' | 'native_not_created' | 'native_non_ioc';
   createdAt: number;
   deadlineAt: number;
   previewId: string;
@@ -237,7 +237,7 @@ export interface Operation {
   filledQuantity: string;
   averagePrice: string | null;
   venueStatus: OrderReport['status'] | null;
-  reasonCode?: 'price_moved';
+  reasonCode?: VenueError['reasonCode'] | OrderReport['reasonCode'];
   /** Set by a venue report of a working order or strategy. Older open rows require another read. */
   verifiedWorking?: true;
   preparedAt: number;
@@ -1607,7 +1607,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       recordPrepared: () => event(job.id, 'operation-prepared', { op: op.id, leg: index, quantity: request.quantity }),
     });
     let report: OrderReport | null = null, strategyId: string | null = null, failure: unknown = null;
+    // Connectors wrap guard errors. Preserve a quote failure only if they confirm no write was sent.
+    let quoteUnavailable = false;
     const beforeSend = () => {
+      quoteUnavailable = false;
       assertWriter();
       if (draining && index === 0) throw new VenueError('not-sent', '服务正在停止，不再发出新的首腿委托');
       const current = readJob(job.id);
@@ -1631,7 +1634,11 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
             }
           }
         }
-        catch (error) { throw new VenueError('not-sent', error instanceof Error ? error.message : '盘口已失效'); }
+        catch (error) {
+          quoteUnavailable = index === 0 && current.market === 'native' && error instanceof ContractError &&
+            pairs.native.orders?.leadEndCode(error.code) === 'native_quote';
+          throw new VenueError('not-sent', error instanceof Error ? error.message : '盘口已失效');
+        }
       }
     };
     const place = () => placePrepared(leg, binding, request, {
@@ -1655,7 +1662,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       if (report) applyReport(current, report);
       else if (answer && 'report' in answer) applyStrategy(current, answer.report);
       else if (answer && 'unread' in answer) Object.assign(current, { state: 'open', remoteId: strategyId, strategyStatus: null, identityVerifiedAt: null, lastCheckedAt: now(), note: answer.unread });
-      else if (failure instanceof VenueError && failure.kind === 'not-sent') Object.assign(current, { state: 'not-sent', note: failure.message.slice(0, 200), ...(failure.reasonCode ? { reasonCode: failure.reasonCode } : {}) });
+      else if (failure instanceof VenueError && failure.kind === 'not-sent') {
+        const reasonCode = quoteUnavailable ? 'quote_unavailable' : failure.reasonCode;
+        Object.assign(current, { state: 'not-sent', note: failure.message.slice(0, 200), ...(reasonCode ? { reasonCode } : {}) });
+      }
       else if (failure instanceof VenueError && failure.kind === 'rejected') Object.assign(current, {
         state: 'rejected', note: failure.message.slice(0, 200), ...(failure.reasonCode ? { reasonCode: failure.reasonCode } : {}),
       });
@@ -2449,10 +2459,13 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       const stopped = stopRequested(job.id) || !!job.peerHalt;
       const nativeIoc = job.market === 'native' && job.legs[0].orderType === 'market' && leadsOf.length === 1 && !refused && lead && isZero(lead.filledQuantity);
       const nativeCode = nativeIoc && lead.state === 'rejected' && lead.reasonCode === 'price_moved' ? 'native_price_rejected'
+        : nativeIoc && lead.state === 'not-sent' && lead.reasonCode === 'quote_unavailable' ? 'native_quote'
+        : nativeIoc && lead.state === 'canceled' && lead.reasonCode === 'non_ioc' ? 'native_non_ioc'
         : nativeIoc && lead.state === 'not-created' ? 'native_not_created' : undefined;
       const refusal = lead?.state === 'not-sent' ? lead.note : nativeIoc && lead.state === 'rejected'
-        ? nativeCode === 'native_price_rejected' ? '交易所因价格或 IOC 未成交拒单' : '交易所拒绝，未确认是价格原因' : undefined;
-      finish(job, stopped ? 'stopped' : 'failed', `首腿未成交（${note ?? refusal ?? lead?.state ?? '未发送'}），未发送对冲腿`, !stopped ? (expired ? 'lead_unfilled' : priceMoved ? 'price_moved' : nativeCode) : undefined);
+        ? nativeCode === 'native_price_rejected' ? '交易所因价格或 IOC 未成交拒单' : '交易所拒绝，未确认是价格原因'
+        : nativeCode === 'native_non_ioc' ? '交易所因非 IOC 原因撤单，请核对' : undefined;
+      finish(job, stopped ? 'stopped' : 'failed', `首腿未成交（${note ?? refusal ?? lead?.state ?? '未发送'}），未发送对冲腿`, stopped ? undefined : nativeCode ?? (expired ? 'lead_unfilled' : priceMoved ? 'price_moved' : undefined));
       return;
     }
     const pairExposure = pairs[marketOfJob(job)].exposure;
@@ -2581,9 +2594,11 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const job = readJob(id), ops = opsOf(id);
     const events = (db.prepare('SELECT type, at, json FROM events WHERE job_id = ? ORDER BY seq DESC LIMIT 40').all(id) as { type: string; at: number; json: string }[]).reverse().map(row => ({ type: row.type, at: row.at, ...JSON.parse(row.json) }));
     const groupLegs = isPair(job) && job.group ? fillLegs(job, ops) : null;
+    const latePriceReject = job.market === 'native' && job.status === 'attention' && ops.length === 1 && ops[0]!.leg === 0 &&
+      ops[0]!.state === 'rejected' && ops[0]!.reasonCode === 'price_moved' && isZero(ops[0]!.filledQuantity);
     const reason = job.legs.some(legacyGate)
       ? ['旧版 Gate 任务，历史配平结果未核实，请按交易所实际成交复核', job.reason].filter(Boolean).join('。')
-      : job.reason;
+      : latePriceReject ? [job.reason, '原单后续已核实为价格保护拒单，首腿零成交。已转人工，不自动重发'].filter(Boolean).join('。') : job.reason;
     return {
       id: job.id, endCode: job.endCode ?? null, market: marketOfJob(job), preset: !isPair(job) ? 'rebalance' as const : job.legs[0].venue === job.legs[1].venue ? 'same-exchange' as const : 'cross-exchange' as const,
       rebalance: job.rebalance ? { method: job.rebalance.method } : null, group: job.group ?? null, peerHalt: job.peerHalt ?? null, leadSkipped: job.leadSkipped ? groupLegs?.[0].skipped ?? skippedOf(job) : null, leadDeviation: job.leadDeviation ?? null, action: job.action, status: job.status, reason, stopRequested: stopRequested(id), createdAt: job.createdAt, deadlineAt: job.deadlineAt, holdNewSends: job.holdNewSends,

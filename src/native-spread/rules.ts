@@ -82,6 +82,8 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
   };
   const save = (rule: Rule) => hooks.fence(() => update(rule));
   const monotonicNow = hooks.monotonicNow ?? (() => performance.now());
+  // nextAt survives a restart. A forward wall-clock step must not shorten a running interval.
+  const timedDeadlines = new Map<string, number>();
   const observations = new Map<string, { percent: string; at: number; action: Action }>();
   const openChecks = new Map<string, { key: string; check: ReturnType<Strategy['create']> }>();
   const sources = new Map<string, SourceState>();
@@ -146,6 +148,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     });
   }
   function end(rule: Rule) {
+    timedDeadlines.delete(rule.id);
     const reviewNote = rule.phase === 'review' ? rule.note : '';
     rule.phase = 'ended'; observations.delete(rule.id); openChecks.delete(rule.id); sources.delete(rule.id);
     // Stop does not read exchange accounts. The user may have changed a leg since the last fill.
@@ -181,6 +184,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       } : undefined);
   }
   function review(rule: Rule, reason: string) {
+    timedDeadlines.delete(rule.id);
     openChecks.delete(rule.id); sources.delete(rule.id);
     rule.phase = 'review'; rule.positionVerified = false; rule.stopping = false; rule.note = reason;
     save(rule);
@@ -207,6 +211,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     }
     const empty = job.status === 'failed' && cmp(long.filledBarrels, '0') === 0
       && (['price_moved', 'lead_unfilled', 'native_budget'].includes(job.endCode ?? '')
+        || (!timed && job.endCode === 'native_non_ioc')
         || (!!timed && ['native_price_rejected', 'native_not_created', 'native_quote'].includes(job.endCode ?? '')));
     if (!empty) {
       if (job.status !== 'completed' || cmp(long.filledBarrels, '0') <= 0) {
@@ -238,6 +243,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
         try { timedQuantity(timed, rule.timedGrid!, left); }
         catch { review(rule, '分时余量无法按两所最小数量和每批上限继续拆分，请核对'); return; }
         rule.nextAt = hooks.now() + timed.intervalSec * 1000;
+        timedDeadlines.set(rule.id, monotonicNow() + timed.intervalSec * 1000);
         const reason = job.endCode === 'native_price_rejected' ? '交易所价格或 IOC 拒单'
           : job.endCode === 'native_not_created' ? '原单已核实未创建'
           : job.endCode === 'price_moved' ? '盘口越过保护价，未发送'
@@ -353,7 +359,12 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     if (inFlight(rule.phase)) { reconcile(rule); return; }
     if (rule.phase === 'review') return;
     const spec = rule.ticket.automation, ladder = spec.ladder, timed = spec.timed;
-    if (timed && hooks.now() < rule.nextAt!) return;
+    if (timed && rule.nextAt) {
+      const at = monotonicNow(), remaining = rule.nextAt - hooks.now();
+      const deadline = timedDeadlines.get(rule.id) ?? at + Math.min(timed.intervalSec * 1000, Math.max(0, remaining));
+      timedDeadlines.set(rule.id, deadline);
+      if (at < deadline) return;
+    }
     const observeOpen = strategy.needsContinuity && (rule.phase === 'waiting' || (!!ladder && !rule.closeOnly));
     // Variational 的询价与 Hyperliquid、Aster、Bitget 的盘口都是逐次 REST 读取，按同一间隔节流。
     if ([rule.ticket.longVenue, rule.ticket.shortVenue].some(venue => !isCexVenue(venue))) {
@@ -531,6 +542,10 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
         if (latest.phase === 'ended' || latest.closeOnly !== rule.closeOnly) continue;
         const note = error instanceof Error ? error.message.slice(0, 200) : '规则核验失败';
         if (error instanceof ContractError && error.code === 'job_missing') {
+          if (latest.ticket.automation.timed && latest.pending) {
+            latest.lastJob = latest.pending.jobId;
+            latest.pending = null;
+          }
           review(latest, '执行账本缺少已受理任务，请核对两家交易所及恢复的账本');
           continue;
         }

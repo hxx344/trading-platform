@@ -61,7 +61,8 @@ async function variationalPairFixture(run: (h: Harness, variational: SimulatedVe
     variational.listInstrument({ ...h.binance.instruments.get(symbol)!, settleAsset: 'USDC' }, { bid: '99010', ask: '99011' });
     variational.openAccount(accountId, { [symbol]: 'one-way' });
     h.ex.close();
-    h.ex = createExecutor({ store: h.store, connectors: [h.binance, h.bybit, variational], now, nativeRules: createNativeRules });
+    h.ex = createExecutor({ store: h.store, connectors: [h.binance, h.bybit, variational], now,
+      nativeRules: (db, hooks) => createNativeRules(db, { ...hooks, monotonicNow: now }) });
     assert.equal(h.ex.acquire(), true);
     h.ex.registerAccount({ venue: 'variational', environment: 'simulated', accountId, accountMode: 'one-way', credentialVersion: 1 });
     await run(h, variational);
@@ -1842,7 +1843,7 @@ test('Variational 原生连接器：首腿与对冲开平、动态币种、未�
   const bnConn = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: fakeBn.fetch, now: () => now });
   const connect = () => createVariationalConnector({ session, fetcher: varFetch as never, statsFetch, now: () => now });
   let varConn = connect();
-  const start = () => createExecutor({ store, environment: 'mainnet', nativeRules: createNativeRules, connectors: [bnConn, varConn], now: () => now, budgets: { callTimeoutMs: 500 } });
+  const start = () => createExecutor({ store, environment: 'mainnet', nativeRules: (db, hooks) => createNativeRules(db, { ...hooks, monotonicNow: () => now }), connectors: [bnConn, varConn], now: () => now, budgets: { callTimeoutMs: 500 } });
   let ex = start();
   const advance = (ms: number) => { now += ms; fakeBn.clock = now; ex.acquire(); };
 
@@ -2155,9 +2156,10 @@ test('Variational 原生连接器：首腿与对冲开平、动态币种、未�
       const held = await settle({ ex, advance } as Harness, jobId, { ticks: 120, stepMs: 1_000 });
       assert.deepEqual([held.status, held.locked, held.legs[0].operation?.state, fakeBn.orders.size], ['attention', true, 'open', hedgeBefore]);
       assert.match(held.reason ?? '', /不支持撤单/);
-      Object.assign(row, { status: 'rejected', updated_at: new Date(now).toISOString() });
+      Object.assign(row, { status: 'rejected', reject_reason: 'Max slippage exceeded', updated_at: new Date(now).toISOString() });
       for (let i = 0; i < 10 && ex.jobView(jobId).legs[0].operation?.state === 'open'; i++) { await ex.tick(); advance(1_000); }
       const job = ex.jobView(jobId);
+      assert.match(job.reason ?? '', /已核实为价格保护拒单，首腿零成交/);
       assert.deepEqual([job.status, job.locked, job.legs[0].operation?.state, job.legs[0].filledQuantity, job.legs[1].operation, marketCalls, fakeBn.orders.size],
         ['attention', true, 'rejected', '0', null, before + 1, hedgeBefore]);
       await ex.acknowledge(jobId, randomUUID(), SESSION);

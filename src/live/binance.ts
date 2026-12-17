@@ -6,7 +6,7 @@ import { binanceSignedQuery } from '../vendor/binance.mjs';
 import { VENUE_EXECUTION_SYMBOLS, VENUE_READ_SYMBOLS, accountKey, isBookSymbol, isOrderSymbol, type AccountBinding, type AccountSnapshot, type Instrument, type OpenOrder, type Position } from '../contracts.ts';
 import { VenueError, checkOrderOwner, nativePositionAssetClass, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type LedgerEntry, type LedgerKind, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type OrderRequest, type OrderStatus, type PlaceOptions, type PnlPosition, type PnlSnapshot, type SendOptions, type VenueConnector } from '../connector.ts';
 import { add, cmp, isZero, mul, sub } from '../decimal.ts';
-import { exchange, type FetchLike, type HttpReply } from './http.ts';
+import { exchange, isRecord, type FetchLike, type HttpReply } from './http.ts';
 import { PreflightError, binanceIpProblem, binancePermissionProblem } from './permissions.ts';
 import { ShapeError, amount, cacheBounded, checkedOrderId, describe, hedgeClose, identifier, list, millis, optionalCash, optionalMillis, optionalPositiveCash, optionalPrice, record, validCredentials, type LiveCredentials } from './values.ts';
 
@@ -196,6 +196,12 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
       }
       if (failure.kind === 'not-found' && !mutation) return null;
       if (endpoint.method === 'POST' && failure.kind === 'rejected' && (failure.code === -4016 || failure.code === -4024)) {
+        // 只认拒单应答。夹带订单号、成交信息或其他订单的标识时，仍须按原号核对。
+        if (!isRecord(reply.data) || !Object.entries(reply.data).every(([key, value]) =>
+          key === 'code' || (key === 'msg' && typeof value === 'string')
+          || (key === 'clientOrderId' && value === params.newClientOrderId) || (key === 'symbol' && value === params.symbol))) {
+          throw new VenueError('uncertain', 'Binance 价格拒单回报与委托信息冲突');
+        }
         throw new VenueError('rejected', failure.message, { reasonCode: 'price_moved' });
       }
       throw new VenueError(mutation ? (failure.kind === 'rejected' || failure.kind === 'timestamp' ? 'rejected' : 'uncertain') : 'read-failed', failure.message);
@@ -249,6 +255,8 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
       return {
         clientOrderId: request.clientOrderId, remoteId: id, symbol: request.symbol, side, quantity, filledQuantity, averagePrice,
         status, terminal: Object.hasOwn(TERMINAL, row.status as string), updatedAt: millis(row.updateTime ?? row.time, '委托更新时间'),
+        // EXPIRED_IN_MATCH 是自成交保护，普通 IOC 到期为 EXPIRED。
+        ...(row.status === 'EXPIRED_IN_MATCH' && isZero(filledQuantity) ? { reasonCode: 'non_ioc' as const } : {}),
       };
     } catch (error) {
       if (error instanceof ShapeError) throw new VenueError(kind, `Binance 委托回报无法使用：${error.message}`);

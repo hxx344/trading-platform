@@ -795,6 +795,8 @@ test('Gate 下单应答分类：400/422 明确拒单标签为 rejected；429/5xx
     ['429', async () => jsonReply(429, { label: 'TOO_MANY_REQUESTS', message: 'slow down' })],
     ['500', async () => jsonReply(500, { label: 'INTERNAL', message: 'err' })],
     ['502 价格标签', async () => jsonReply(502, { label: 'IOC_NOT_FILL' })],
+    ['价格标签带委托', async () => jsonReply(400, { label: 'IOC_NOT_FILL', id: '123', left: 12 })],
+    ['价格标签带另一客户单号', async () => jsonReply(422, { label: 'PRICE_EXCEED_LIMIT', text: 't-other' })],
     ['html-502', async () => textReply(502, '<html>bad gateway</html>')],
     ['unknown-400', async () => jsonReply(400, { label: 'UNCLASSIFIED_NEW_LABEL', message: 'mystery' })],
     ['duplicate', async () => jsonReply(400, { label: 'DUPLICATE_ORDER', message: 'dup' })],
@@ -830,6 +832,7 @@ test('Gate 下单应答分类：400/422 明确拒单标签为 rejected；429/5xx
 
 test('Gate 查单与多页成交核对：404 ORDER_NOT_FOUND 返回 null，满页多读一页确认结束，L093 张数不一致报 read-failed', async () => {
   const encoded = encodeGateClientOrderId('pa1-0123456789abcdef01234567-0');
+  let zeroFillReason = 'ioc';
   let scenario: 'not-found' | 'html-404' | 'two-pages' | 'exact-100' | 'over-20-pages' | 'mismatch-l093' | 'owner-conflict' | 'expired-zero' = 'not-found';
   const tradeOffsets: number[] = [];
 
@@ -863,7 +866,7 @@ test('Gate 查单与多页成交核对：404 ORDER_NOT_FOUND 返回 null，满�
           tif: 'ioc',
           is_reduce_only: false,
           status: 'finished',
-          finish_as: 'ioc',
+          finish_as: zeroFillReason,
           text: encoded,
           create_time_ms: NOW,
         });
@@ -975,6 +978,11 @@ test('Gate 查单与多页成交核对：404 ORDER_NOT_FOUND 返回 null，满�
   assert.equal(rExp.terminal, true);
   assert.equal(rExp.filledQuantity, '0');
   assert.equal(rExp.averagePrice, null);
+  assert.equal(rExp.reasonCode, undefined);
+  for (zeroFillReason of ['stp', 'reduce_only', 'liquidated', 'auto_deleveraged', 'position_closed', 'reduce_out', 'cancelled', '']) {
+    const report = parseOrderReport(await connector.query(binding(), orderReq(), { signal: signal(), remoteId: '889' }), orderReq(), '889');
+    assert.deepEqual([report.status, report.reasonCode], ['canceled', zeroFillReason ? 'non_ioc' : undefined], zeroFillReason);
+  }
 });
 
 test('Gate 撤单：已结束或 404 时再查单确认终态，仍在挂按 rejected，查不到按 uncertain', async () => {

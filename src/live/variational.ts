@@ -531,7 +531,9 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     }
     const text = err?.variational && err.message ? err.message : `Variational ${verb}失败：${describe(error)}`;
     session.report(creds.revision, 'unavailable', text);
-    throw new VenueError(mutation ? 'uncertain' : 'read-failed', text);
+    const quoteUnavailable = !mutation && verb === '询价' && err?.variational && !err.blocked &&
+      (err.httpStatus === undefined || err.httpStatus === 408 || err.httpStatus === 429 || err.httpStatus >= 500);
+    throw new VenueError(mutation ? 'uncertain' : 'read-failed', text, quoteUnavailable ? { reasonCode: 'quote_unavailable' } : undefined);
   }
 
   async function requireCreds(mutation: boolean, binding?: AccountBinding, signal?: AbortSignal): Promise<VariationalTradingCredentials & { address: string }> {
@@ -732,7 +734,7 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     const sourceTime = timestampMs(value.timestamp, 'Variational 报价时间');
     const receivedAt = now();
     if (sourceTime < receivedAt - QUOTE_FRESH_MAX_AGE_MS || sourceTime > receivedAt + FUTURE_TOLERANCE_MS) {
-      throw new ShapeError('Variational 询价时间无效或已过期');
+      throw new VenueError('read-failed', 'Variational 询价时间无效或已过期', { reasonCode: 'quote_unavailable' });
     }
     const quoteId = typeof value.quote_id === 'string' && value.quote_id.length > 0 && value.quote_id.length <= 128
       ? value.quote_id
@@ -1425,7 +1427,8 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
       try {
         quoted = await askIndicative(creds, base!, request.quantity, spec, signal, allowCryptoFallback);
       } catch (error) {
-        if (error instanceof VenueError) throw new VenueError('not-sent', error.message);
+        if (error instanceof VenueError) throw new VenueError('not-sent', error.message,
+          error.reasonCode === 'quote_unavailable' ? { reasonCode: 'quote_unavailable' } : undefined);
         throw new VenueError('not-sent', `Variational 发送前询价失败：${describe(error)}`);
       }
       if (!isMultiple(request.quantity, quoted.limits.quantityStep)) {

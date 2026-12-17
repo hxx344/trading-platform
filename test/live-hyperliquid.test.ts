@@ -227,14 +227,16 @@ test('Hyperliquid 下单应答分类：明确拒绝是 rejected，读不懂、�
     ['整体 err', () => json({ status: 'err', response: 'User or API Wallet 0x1234567890abcdef1234567890abcdef12345678 does not exist.' }), 'rejected', /0x…/],
     ['本合约 IOC 未成交', statusReply({ error: unmatched(1) }), 'rejected', /immediately match/, 'price_moved'],
     ['单笔 IOC 未成交', statusReply({ error: 'Order could not immediately match against any resting orders.' }), 'rejected', /immediately match/, 'price_moved'],
-    ['其他合约 IOC 未成交', statusReply({ error: unmatched(0) }), 'rejected'],
+    ['其他合约 IOC 未成交', statusReply({ error: unmatched(0) }), 'uncertain'],
     ['未成交说明带有额外信息', statusReply({ error: `${unmatched(1)} unknown` }), 'rejected'],
-    ['同时存在挂单信息', statusReply({ error: unmatched(1), resting: { oid: 1 } }), 'rejected'],
+    ['同时存在挂单信息', statusReply({ error: unmatched(1), resting: { oid: 1 } }), 'uncertain'],
+    ['同时存在成交信息', statusReply({ error: unmatched(1), filled: { oid: 1, totalSz: '0.5', avgPx: '3000' } }), 'uncertain'],
     ['HTTP 429 纯文本', () => text('rate limited', 429), 'rejected', /HTTP 429/],
     ['HTTP 422 纯文本', () => text('Failed to deserialize the JSON body', 422), 'rejected'],
     ['HTTP 400 JSON', () => json({ error: 'bad' }, 400), 'rejected'],
     ['HTTP 500', () => text('upstream', 500), 'uncertain'],
     ['HTTP 502 JSON', () => json({ status: 'ok' }, 502), 'uncertain'],
+    ['HTTP 502 拒单文本', () => json({ status: 'err', response: unmatched(1) }, 502), 'uncertain'],
     ['200 但结构不对', () => json({ status: 'ok', response: { type: 'cancel', data: { statuses: ['success'] } } }), 'uncertain'],
     ['200 但两条状态', () => json({ status: 'ok', response: { type: 'order', data: { statuses: [{ resting: { oid: 1 } }, { resting: { oid: 2 } }] } } }), 'uncertain'],
     ['200 纯文本', () => text('ok', 200), 'uncertain'],
@@ -359,6 +361,9 @@ test('Hyperliquid 查单：只有 unknownOid 才算查无；成交量须与逐�
   const miss = setup();
   miss.venue.addOrder(3, {}, 'iocCancelRejected', '0.5');
   assert.deepEqual(await miss.connector.query(binding(), order(), { signal: signal() }).then(row => [row!.status, row!.terminal, row!.reasonCode]), ['rejected', true, 'price_moved']);
+  const risk = setup();
+  risk.venue.addOrder(4, {}, 'marginCanceled', '0.5');
+  assert.deepEqual(await risk.connector.query(binding(), order(), { signal: signal() }).then(row => [row!.status, row!.reasonCode]), ['canceled', 'non_ioc']);
   // 读取失败与凭据缺失都是 read-failed，不是查无。
   rejected.venue.queueInfo('orderStatus', () => json({ error: 'x' }, 500));
   await assert.rejects(rejected.connector.query(binding(), order(), { signal: signal() }), kind('read-failed'));

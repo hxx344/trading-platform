@@ -16,7 +16,7 @@ const request: OrderRequest = {
   quantity: '2', type: 'limit', limitPrice: '100.5', timeInForce: 'ioc', reduceOnly: false,
 };
 
-async function fixture(t: TestContext, replies?: { refusal?: Response; receipt?: Record<string, unknown>; history?: Record<string, unknown>; quantityStep?: string }) {
+async function fixture(t: TestContext, replies?: { quoteFailure?: Response; refusal?: Response; receipt?: Record<string, unknown>; history?: Record<string, unknown>; quantityStep?: string }) {
   const dir = await mkdtemp(join(tmpdir(), 'tp-var-send-'));
   let now = Date.UTC(2026, 11, 4);
   const token = fakeVariationalToken(now + 3_600_000, 'initial', wallet);
@@ -33,6 +33,7 @@ async function fixture(t: TestContext, replies?: { refusal?: Response; receipt?:
       return Response.json({ token: cookie.slice('vr-token='.length), address: wallet });
     }
     if (path === '/api/quotes/indicative') {
+      if (replies?.quoteFailure) return replies.quoteFailure;
       const body = JSON.parse(String(init.body)) as { instrument: unknown; qty: string };
       const quoteId = `quote-${quotes.length + 1}`;
       quotes.push({ id: quoteId, cookie, quantity: body.qty });
@@ -104,6 +105,17 @@ test('Variational 仅明确滑点拒单带价格标记，其他拒单和网关�
     await assert.rejects(h.place(), (error: { kind?: string; reasonCode?: string }) =>
       error.kind === kind && error.reasonCode === reason);
     assert.equal(h.orders.length, 1);
+  }
+  const conflict = await fixture(t, { refusal: Response.json({ message: 'Max slippage exceeded', rfq_id: 'abc', filled_qty: '1' }, { status: 422 }) });
+  await assert.rejects(conflict.place(), { kind: 'uncertain' });
+});
+
+test('Variational 临发询价 502 确认未发，鉴权错误不可按断流继续', async t => {
+  for (const status of [502, 401]) {
+    const h = await fixture(t, { quoteFailure: Response.json({}, { status, headers: { 'x-omni-auth': 'r' } }) });
+    await assert.rejects(h.place(), (error: { kind?: string; reasonCode?: string }) =>
+      error.kind === 'not-sent' && error.reasonCode === (status === 502 ? 'quote_unavailable' : undefined));
+    assert.equal(h.orders.length, 0);
   }
 });
 

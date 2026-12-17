@@ -15,8 +15,8 @@ import { cmp } from './decimal.ts';
 export type VenueErrorKind = 'not-sent' | 'rejected' | 'uncertain' | 'read-failed';
 export class VenueError extends Error {
   readonly kind: VenueErrorKind;
-  readonly reasonCode?: 'price_moved';
-  constructor(kind: VenueErrorKind, message: string, options?: { reasonCode?: 'price_moved' }) {
+  readonly reasonCode?: 'price_moved' | 'quote_unavailable';
+  constructor(kind: VenueErrorKind, message: string, options?: { reasonCode?: VenueError['reasonCode'] }) {
     super(message);
     this.kind = kind;
     if (options?.reasonCode) this.reasonCode = options.reasonCode;
@@ -92,8 +92,8 @@ export interface OrderReport {
   filledQuantity: string;
   averagePrice: string | null;
   status: OrderStatus;
-  /** Only for a definitive zero-fill rejection, including a later query of the original order. */
-  reasonCode?: 'price_moved';
+  /** Definitive zero-fill rejections or explicit non-IOC cancellation reasons only. */
+  reasonCode?: 'price_moved' | 'non_ioc';
   terminal: boolean;
   updatedAt: number;
 }
@@ -123,10 +123,9 @@ export function parseOrderReport(value: unknown, request: Pick<OrderRequest, 'cl
   if (report.status === 'fill-observed' && (expectedRemoteId === null || !report.varOrderIdentity || report.filledQuantity === '0')) reject('report_fill', '待核对的成交下限需要已归属的原号和正成交量', 502);
   if (report.terminal !== ['filled', 'canceled', 'rejected', 'expired'].includes(report.status)) reject('report_terminal', '委托终态与状态不一致', 502);
   if (raw.reasonCode !== undefined) {
-    if (raw.reasonCode !== 'price_moved' || report.status !== 'rejected' || report.filledQuantity !== '0') {
-      reject('report_shape', '价格拒绝标记与委托状态或成交量不符', 502);
-    }
-    report.reasonCode = 'price_moved';
+    if (raw.reasonCode === 'price_moved' && report.status === 'rejected' && report.filledQuantity === '0') report.reasonCode = raw.reasonCode;
+    else if (raw.reasonCode === 'non_ioc' && (report.status === 'canceled' || report.status === 'expired') && report.filledQuantity === '0') report.reasonCode = raw.reasonCode;
+    else reject('report_shape', '拒绝或撤单原因标记与委托状态或成交量不符', 502);
   }
   if ((report.averagePrice === null) !== (cmp(report.filledQuantity, '0') === 0)) reject('report_price', '成交均价与成交数量不一致', 502);
   return report;

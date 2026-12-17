@@ -37,8 +37,8 @@
   - 提供方返回 `status: 'degraded' | 'unknown'` 且声明 `affectedAccounts` → 对受影响 `(venue, accountKey)` 严格 fail-closed，不误伤无关场所；未声明 `affectedAccounts` 时按全局 fail-closed 处理。
 - **`l205-arbiter.sqlite` 异常**：
   - 打开或写入失败不阻断服务启动，但配额仲裁进入 fail-closed：`reserveQuota` / `checkQuotaAvailable` 返回 `l205_store_unavailable`，`POST /api/risk/l205/quotas` 返回 `503`，`GET /api/risk/l205` 标记 `storeAvailable: false, failClosed: true`。
-- **回滚基线**：**`v0.307.1`**。
-  - 由于不修改任何既有 SQLite 表结构或 `config.json` 格式，回退至 `v0.307.1` 时旧版完全忽略 `<data-dir>/l205-arbiter.sqlite`，无需数据迁移或手工改配置，回滚无损。
+- **回滚基线**：**`v0.310.0`**。
+  - 由于不修改任何既有 SQLite 表结构或 `config.json` 格式，回退至 `v0.310.0` 时旧版完全忽略 `<data-dir>/l205-arbiter.sqlite`，无需数据迁移或手工改配置，回滚无损。
 
 ### 1.4 本次不做而单独登记的事项
 

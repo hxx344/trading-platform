@@ -53,6 +53,8 @@ jobs:
         with:
           path: ${{ runner.temp }}/tsc
           key: tsc-buildinfo-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'tsconfig.json', 'web/tsconfig.json') }}-${{ github.sha }}
+      - name: TypeScript 静态质量门禁
+        run: npm run lint:ts
       - name: 专项离线核验（原生回退、MEV 恢复、DEX 询价）
         timeout-minutes: 5
         run: |

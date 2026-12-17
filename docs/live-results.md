@@ -2,6 +2,84 @@
 
 用户在服务器上运行后导出的结果（只读导出数据库、飞书发件箱与服务日志），这里只记结论；原始导出不入库，账户号与地址不写入本文件。时间为北京时间。
 
+## 活跃待实测分级总览表（v0.306.0 治理视图）
+
+截至 `v0.306.0`，本文件下方共留存 **63 项**历史与活跃待实测条目：其中 **54 项为活跃待实测**，**9 项为已下线归档项（不再执行）**。为避免高风险实盘验证与纯只读/实网观测混杂，按风险与资金边界分为三档：
+
+- **P0（24 项｜实盘资金/下单/授权/对冲）**：涉及真实资金下单、链上授权、双腿对冲、nonce/滑点保护或 L205 同账户隔离；离线替身已覆盖协议与失败路径，**必须等用户显式实盘授权后按最小资金/最小张数分批验收**。
+- **P1（12 项｜私有账户只读/凭据鉴权/零成交探针/返佣对账）**：涉及真实账户私有只读接口、凭据续期、只读令牌脱敏、账本去重、双周返佣对账或远价零成交测速；**不产生主动建仓敞口**，可在用户接入真实只读/专用凭据后优先销项。
+- **P2（18 项｜生产实网行情/逐笔录制/长跑遥测/模拟盘观测）**：纯公开行情流、代理连通性、磁盘增长、事件循环延迟或模拟盘参数校准；**无需实盘资金授权**，升级生产服务器后经页面与只读 MCP 直接观测即可回填消项。
+
+> 另注：`docs/plan.md` 第 6 节登记的 CrossEx KORU、以及 `docs/exdiv-arb.md`、`docs/mev.md` 等模块文档内的未建档实盘核验项，后续实测时按同套 P0/P1/P2 口径追加至本文件并更新下表。
+
+| # | 级别 | 待实测条目（对应下文小节） | 所属模块 | 替身/自动化覆盖 | 为何需等线上/用户授权 | 建议最小资金验收步骤 |
+| --- | :---: | --- | --- | --- | --- | --- |
+| 1 | **P0** | OKX 执行（O5，`oil.md` 第 10 节） | 原油/海力士（`oil`） | 已覆盖（`test/live-okx*.test.ts`） | 真实 OKX `clOrdId` 查单、51603 保留期、PostOnly 拒单与 50011 限频无法离线复现 | 最小 1 张 `CL/BZ` 开平各 1 笔，核对查单、撤单延迟与 `bills-archive` |
+| 2 | **P1** | 只读 MCP（`mcp.md` 第 5 节，v0.69.0） | 只读 MCP（`mcp`） | 已覆盖（`test/mcp-readonly.test.ts`、`test/read-token.test.ts`） | 需真实线上数据核对 512 KiB 体量、跨机 Tailscale 访问与零明文泄露 | **0 资金**：签发短期令牌经 Tailscale 调全量只读工具核对脱敏与体积后吊销 |
+| 3 | **P0** | 对冲腿本地追价（O8，`oil.md` 第 13 节，v0.65.0） | 原油（`oil`） | 已覆盖（`test/oil-chase.test.ts`） | 需真实盘口核实 PostOnly 追价成交率与 10s 超时 IOC 补齐及 `openOrders` 表现 | Binance/OKX 最小 1 桶开平 1 笔选“本地追价”，核对 2s 改价与超时补齐 |
+| 4 | **P2** | 行情监控金油比（M-2f，`monitor.md`，v0.74.0） | 行情监控（`monitor`） | 已覆盖（`test/monitor-goldoil.test.ts`） | 开发机访问 Binance 451，需服务器实网确认 `exchangeInfo`/K 线缺口与飞书告警 | **0 资金**：部署后在 `#/monitor` 金油比页核对三腿合约、15s 对齐并测 1 档阈值告警 |
+| 5 | **P0** | 期权 M50 均线择边（`options.md`，v0.99.0） | 期权（`options`） | 已覆盖（`test/options-m50.test.ts`、`web/browser/m50.test.mjs`） | 需真实 Bybit 账户核实非周日期权限价单受理、保证金偏差与换边减仓 | 先 0 资金核对 08:15 UTC MA50 信号，再以最小张数卖 1 笔并测 1 次 reduceOnly 平仓 |
+| 6 | **P0** | M50 同时开 BTC 永续（`options.md`，v0.137.0） | 期权（`options`） | 已覆盖（`test/options-m50.test.ts`、`test/options-hedge.test.ts`） | 需核实真实 Bybit 统一账户权限字段与期权+BTC 永续 IOC 同步成交及差额补仓 | 先查只读 `query-api` 与 `BTCUSDT` 规格，再以最小仓位执行 1 笔带永续开仓 |
+| 7 | **P1** | DEX 价差场所账户只读（`dexspread.md` §12.13，v0.101.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-accounts.test.ts`、`test/dex-keys.test.ts`） | 需真实持仓态核对 HL `unifiedAccount` 与 Lighter RH USDG 资金口径及密钥热撤 | **0 下单**：`--set-dex-keys` 录入后对照三所官网核验余额/持仓，再测移除降级 |
+| 8 | **P0** | DEX 价差实盘下单（`dexspread.md` §13，v0.102.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-live.test.ts`、`test/dex-orders.test.ts`、`test/dex-lighter-signer.test.ts`） | 真实 WASM 签名、`sendTx` nonce、`cloid` 查单、低于最小额只减仓与单腿回补须实盘核验 | 在 `#/varlighter/ready` 设最小额（`$20–$50`）跑 1 笔双腿开平并核对签名器摘要 |
+| 9 | **P1** | DEX 价差账户资产与历史（`dexspread.md` §14，v0.108.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-accounts.test.ts`、`test/dex-entropy-cost.test.ts`） | 需真实成交样本核实 Lighter 费用单位、`pnl` 口径、`positionFunding` 正负号与限流余量 | **0 新增资金**：小额实盘产生首笔成交后在 `#/varlighter/accounts` 逐笔对照官网 |
+| 10 | **P1** | DEX 价差账户并入资产账本（`asset.md`，v0.110.0） | 资产账本（`asset`） | 已覆盖（`test/asset-dex-spread.test.ts`、`test/asset-sources-lighter-account.test.ts`） | 需真实主网/RH/HL 账户验证 `total_asset_value` 折算与同地址跨模块去重不双算 | **0 下单**：接入凭据后于 `#/asset` 点「刷新资产」核对总权益与零明文地址残留 |
+| 11 | **P0** | Lighter 私有 WS 与实盘执行优化（`dexspread.md` §19，v0.113.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-live*.test.ts`、`test/read-token-dex.test.ts`） | 需真实 Lighter 私有订单流、1× 紧平衡缩量、2 bps A 腿窄滑点与并发只减平仓验证 | 设 `1×` 最小额开平 2–3 笔，核对 WS 终态延迟、1500ms 回退与 MCP 脱敏 |
+| 12 | **P2** | DEX 价差一档改取盘口与下单路径去阻塞（`dexspread.md` §20，v0.114.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-spread-hotpath.test.ts`、`test/lighter-book-top.test.ts`） | 需生产行情流长跑观测盘口重订频次、事件循环延迟与每小时清理对确认 P90 影响 | **0 新增资金**：结合观察或既有运行，对比 `/api/host` 延迟与 `#/varlighter/ready` 执行质量 |
+| 13 | **P0** | DEX 价差执行质量（`dexspread.md` §23，v0.118.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-live.test.ts`、`test/dex-orders.test.ts`） | 先发 Entropy 腿、第二腿等待/经济边界放宽与回归平仓保利须由真实成交滑点评估 | `lighter\|entropy` 或 `rh\|entropy` 最小额跑 5–10 笔，核对 `single_leg` 率与净盈亏 |
+| 14 | **P2** | DEX 价差开仓刹车与新鲜度（`dexspread.md` §24，v0.119.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-live.test.ts`、`test/varlighter.test.ts`） | 需真实安静/高波市场校准 15s 报价年龄、300ms 静默与 60s 100bp 波幅暂停阈值 | **0 新增资金**：经 `skipStats` 观察真实市场拦截占比后再决定是否微调阈值 |
+| 15 | **P2** | DEX 价差对冲腿静默期满复判（`dexspread.md` §25，v0.121.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-spread-hotpath.test.ts`、`test/dex-live.test.ts`） | 需真实行情统计 `scheduled/traded/gone/blocked` 分布以评估 300ms 复判收益与负载 | **0 新增资金**：经只读 MCP `varlighter(view="state"\|"live")` 观测 `sources.push.recheck` |
+| 16 | **P1** | 只读 MCP 领先接口与下单测速（`dexspread.md` §26，v0.122.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-order-bench.test.ts`、`test/dex-lead.test.ts`、`test/read-token-dex.test.ts`） | 远价 `far_ioc` 测速需真实主网签名，对比 HL 统一/标准模式延时与 Lighter 零成交撤单 | **零成交探针**：在 `#/varlighter/order-bench` 跑 5 笔 300bp 偏离 `far_ioc` 并查 MCP 体量与脱敏 |
+| 17 | **P2** | Lighter 一档加订 ticker（`dexspread.md` §28，v0.125.0） | DEX 价差（`varlighter`） | 已覆盖（`test/lighter-book-top.test.ts`、`test/dex-lead.test.ts`） | 需生产服务器实网核对 ticker 领先毫秒数、时钟对齐及推送增多后的 `onTop` 负载 | **0 资金**：部署后经只读 MCP `varlighter` 对照延迟与事件循环指标 |
+| 18 | **P0** | DEX 价差阶段 1 快速下单通道（`dexspread.md` §29，v0.126.0/126.1） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-fast-pipeline.test.ts`、`test/dex-low-latency-ws.test.ts`） | Entropy WS 已测 10/10；Lighter WS `sendtx` 修正 `tx_info` 对象后待实网复测 | RH/主网 `NVDA` 跑 3–5 笔远价 IOC 核实 `wsSendHits/wsSendFallbacks` 并观测长跑 RSS/WAL |
+| 19 | **P2** | DEX 价差实盘逐笔一档录制（`dexspread.md` §30，v0.127.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-ticks.test.ts`、`test/dex-tick-retention.test.ts`） | 需服务器美股盘中实跑核对每日行数、7 天库体积离 20 GiB 距离与 `dropped=0` | **0 资金**：开启录制 24h 后经 MCP `view=state/ticks/signals` 核对写入与磁盘增速 |
+| 20 | **P2** | 逐笔录制的 Binance 合约参考腿（`dexspread.md` §36，v0.139.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-binance-ticks.test.ts`、`test/dex-reference-contract.test.ts`） | 开发机连不上 Binance，需服务器代理环境验证 `fapi`/`fstream` 连通、5% 核价与占库比 | **0 资金**：开启 Binance 参考腿后查 `sources.record.binance` 连通状态与 `view=ticks(leg=binance)` |
+| 21 | **P2** | 逐笔录制开关与 Var 腿分钟轮询落库（`dexspread.md` §46，v0.158.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-ticks.test.ts` + 浏览器预览） | 需服务器带真实 Var 登录态验证 60s 落库、开关重启持久与分场所即刻断连 | **0 资金**：在 `#/varlighter` 切换总开关与 Var/Binance 子开关，重启 DEX 服务后查 `view=ticks` |
+| 22 | **P2** | 逐笔录制按币种名单（`dexspread.md` §50，v0.164.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-ticks.test.ts` + 浏览器预览） | 需生产多币环境验证升级迁移名单、Lighter 名额满载降级 `stats` 与不拖慢实盘 | **0 资金**：核对升级后 `settings.symbols`，增删 1 个非实盘币验证 `tick`/`stats` 切换 |
+| 23 | **P2** | 逐笔录制的 Arcus 参考腿（`dexspread.md` §48，v0.161.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-arcus-ticks.test.ts` + 公开报文探测） | 需生产代理环境验证 `api.arcus.xyz` 长连、`K` 前缀核价与磁盘共享限额占比 | **0 资金**：单独开关 Arcus 参考腿，经 `view=state` 与 `view=ticks(leg=arcus)` 观察 24h |
+| 24 | **P2** | DEX 价差止损持续确认（`dexspread.md` §31，v0.133.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-live.test.ts`、`test/dex-spread-hotpath.test.ts`） | 需工作日真实行情统计插针过滤率与确认多亏基点，以决定 1000ms 时限是否调整 | **0 新增资金**：随运行经 `sources.push.stopConfirm` 核对工作日样本与滑点 |
+| 25 | **P0** | XYZ 场所接入与自适应套利（`dexspread.md` §37，v0.141.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-arb-adaptive.test.ts`、`test/dex-l2-arb.test.ts`、`test/dex-hyperliquid.test.ts`） | 涉及真实 HL `xyz\|entropy` 并发 IOC、代理核对、`growthMode` 费率与共享保证金去重 | 最小额（`$20–$50`）在 `xyz\|entropy` 开平 1 轮，核对 `growthMode` 日志与回滚演练 |
+| 26 | **P0** | XYZ 新增：Hyperliquid 同所批量下单与并发 IOC 不追单（v0.145.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-l2-arb.test.ts`、`test/dex-live-net-close.test.ts`） | 需真实 `/exchange` 验证 `placeBatch` 同块相邻 `oid` 率与 `parallelHedgeLimit` 回补滑点 | `xyz\|entropy` 最小额开平 3–5 笔，核对 `placeBatch` 返回与单腿净损益 |
+| 27 | **P0** | XYZ 新增：并发 IOC 实时深度动态缩量与 50 bps 漂移护盾（v0.147.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-arb-adaptive.test.ts`、`test/dex-l2-arb.test.ts`） | 需在薄盘口美股（`MU` 等）核实自动缩量降单腿率与 50 bps 下双边滑点与回归全成率 | 薄盘口标的小额实盘 5 笔，对照日志缩量记录与回归平仓一次全成率 |
+| 28 | **P0** | XYZ 新增：同连行情 `src` 门禁、同钱包 `placeBatch` 与 72h 中轴（§77，v0.252.1） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-feed-latency.test.ts`、`test/dex-l2-arb.test.ts`、`test/dex-rolling-inventory.test.ts`） | 需生产网络核对共享 WS `deliveryLagMs`、同钱包 `placeBatch` 并发及单片减仓零成交退回 | 先 0 资金观测跨开收盘 72h 中轴与延迟，再最小额测同钱包 `placeBatch` 与减仓 |
+| 29 | **P0** | XYZ 新增：`xyz↔entropy` 高飞行延迟与美股开盘高波防御（§79，v0.255.1） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-l2-net-flip.test.ts`、`test/dex-l2-arb.test.ts`） | 需厚盘与高滑点标的同场实盘验证分层抬轨、`4–10 bps` 迁移与 22:30 5s 波幅门禁 | 升级后先核对迁移键与开盘拦截日志，再小额同场对照 `NVDA`/`SNDK` 抬轨与 `l2FlipBlocked` |
+| 30 | **P0** | 原生跨所套利核心与金额梯度（`native-spread.md`，v0.144.0/v0.271.0） | 原生跨所（`native-spread`） | 已覆盖（`test/native-spread*.test.ts`） | 涉及 Binance/Bybit/OKX/Var 真实首次开平、梯度询价、部分成交对冲、断线恢复与跨币结算 | 主流 USDT 对以最小额（`$20–$50`）跑手动开平 + 2 档梯度各 1 轮，核对对账与恢复 |
+| 31 | **P1** | 原生跨所新增：相关套利仓位与执行账户资产只读核对（v0.152.0） | 原生跨所（`native-spread`） | 已覆盖（`test/native-spread-details.test.ts`、`test/asset-sources-*.test.ts`） | 需四所真实账户验证 PM/联合保证金、Bybit 翻页、OKX `ctVal` 及 Var CF 过墙与 401 清槽 | **0 下单**：在 `#/native-spread` 连接四所只读快照对照各所官网权益/持仓 |
+| 32 | **P0** | 原生跨所新增：Aster 与 Bitget 场所（`native-spread.md`，v0.207.0） | 原生跨所（`native-spread`） | 已覆盖（`test/live-aster.test.ts`、`test/live-bitget.test.ts`、`test/native-spread-venues.test.ts`） | 需真实 Aster/Bitget 账户核对模式拒收、IOC/市价回执、查无码与跨模块账户互斥 | 先在 `#/native-accounts` 测只读绑定与冲突拦截，再用最小单量开平 1 笔并核对结算倒计时 |
+| 33 | **P0** | 原生跨所新增：Hyperliquid 场所（`native-spread.md`，v0.205.0） | 原生跨所（`native-spread`） | 已覆盖（`test/live-hyperliquid.test.ts`、`test/native-spread-hyperliquid.test.ts`） | 需专用 HL 子账户验证 `vaultAddress` 下单、`cloid` 查单、HIP-3 `io:` 保证金与 5% 保护价 | 专用子账户转入小额 USDC（`$50`），最小量跑 1 笔对 CEX 开平与移除回退预览 |
+| 34 | **P0** | 原生跨所新增：1:1 股票与 ETF 永续原生跨所交易（v0.153.0） | 原生跨所（`native-spread`） | 已覆盖（`test/native-spread-venues.test.ts` + 公开目录核对） | 需实盘确认 Var `perpetual_rwa_future` 认证询价、OKX `ctVal` 折算与美股休市拒单行为 | 美股开盘时段选 1 只高流动性标的最小股数开平 1 笔，休市时段测安全拒绝 |
+| 35 | **P1** | Variational `vr-ll-token` 自动续期（M-3d-3，`monitor.md`，v0.148.0） | 行情监控（`monitor`） | 已覆盖（`test/monitor-variational.test.ts`） | 需生产服务器经 Python 桥实测 `POST /api/auth/refresh` 过 Cloudflare 与滑动续期 | **0 资金**：页面录入真实 `vr-token`/`vr-ll-token` 对，连续观察 2 小时日志无 403 |
+| 36 | **P0** | Entropy 单边剥头皮实盘（`dexspread.md` §45，v0.157.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-scalp-live.test.ts`、`test/dex-scalp.test.ts`） | 需实盘验证全链路滑点、2× IOC 反手部分成交对账、`409 pair_busy` 互斥与日亏 `halt` | 设最小单笔额与低日亏上限开启单币剥头皮，观察 3–5 笔并演练 1 次 `DISMISS` |
+| 37 | **P0** | 剥头皮新增：独立账户 `entropy_scalp` 与 Binance 美股领先源（§49，v0.162.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-scalp-live.test.ts`、`test/dex-binance-scalp-feed.test.ts`、`test/dex-entropy-cost.test.ts`） | 需全新独立钱包验证非统一模式 fail-closed、跨账户隔离、500bp 护栏与分账户返佣 | 独立钱包小额入金切非统一模式，先核对 `#/varlighter/accounts` 去重再跑 2 笔小单 |
+| 38 | **P0** | 剥头皮新增：使用 Hyperliquid 子账户（§51，v0.165.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-hyperliquid.test.ts`、`test/dex-scalp-live.test.ts`） | 需主账户建子账户后验证 `vaultAddress` HTTP/WS 下单及共用 API 钱包零 nonce 冲突 | 录入子账户设小额限额，同时触发双腿与剥头皮各 1 笔确认无 nonce 拒单 |
+| 39 | **P0** | 剥头皮新增：反手未成交后不再等待 1 秒（§52，v0.166.1） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-scalp-live.test.ts`） | 需实盘确认连续 IOC 没对上时按地址限流余量、连续拒单暂停边界与 `iocMiss` 文案 | 随小额剥头皮实盘观察 `flip` 重试间隔与限流计数，触限即回退间隔 |
+| 40 | **P2** | 剥头皮新增：订单延时拆分与发单前后盘口记录（§53，v0.167.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-scalp-stats.test.ts`） | 需实盘攒满样本后量测 `GET /api/varlighter/scalp` 耗时、200 笔写盘与 MCP 裁剪 | **0 新增资金**：复用既有剥头皮样本，核对 `quotes`/`sendToMatchMs` 与 `prepMs` P90 |
+| 41 | **P2** | 剥头皮新增：延时观测（§55，v0.169.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-feed-latency.test.ts`） | 需生产网络在盘中与休市实测 Binance `bookTicker` `T`、校时 RTT 与 `pingRttMs` | **0 资金**：盘中/休市各读一次 `leadFeed.lag` 与 `entropyExec.pingRttMs` 并对照 `prepMs` |
+| 42 | **P2** | 剥头皮新增：Binance 领先流多路竞速、无压缩直连与延时拆分（§56，v0.171.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-binance-scalp-feed.test.ts`、`test/dex-low-latency-ws.test.ts`） | 需服务器实网验证 3 路直连、`dedupDropped` 递增、08:00 UTC 尖峰拆分与按需断连 | **0 资金**：开关总开关核对 `connections=3→0`，08:00 UTC 读 `exchangeQueueMs`/`wireAdjustedMs` |
+| 43 | **P2** | 剥头皮新增：全链路下单与链路延时按时间范围查询（§57，v0.172.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-scalp-telemetry.test.ts`） | 需长跑 7–14 天实测 `hours=168/336` 主线程耗时、`varlighter.sqlite` 盘容与首日回填 | **0 资金**：升级首日核对 `#/varlighter/scalp` 覆盖提示，7 天后测长周期查询耗时 |
+| 44 | **P1** | 剥头皮新增：3 项执行偏差修复与 Entropy T3 返佣拆账（§59，v0.175.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-scalp-live.test.ts`、`test/dex-entropy-cost.test.ts`） | 需实网核实 3s 提前 ping 降跳过率与双周 HYPE 实领 80% 返佣拆账口径 | **0 新增资金**：双周结算后在 `#/varlighter/ready` 逐笔对账实领 HYPE 与 `skipStats` |
+| 45 | **P1** | 剥头皮新增：Entropy 130% 返佣口径与负净费率（§60，v0.176.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-entropy-cost.test.ts`、`test/dex-scalp-profit.test.ts`） | 需双周自返 80%+推荐人链下全返 50% 到账对账及高频日返前现金支出观察 | **0 新增资金**：到账后核对 130% 返佣率并对比 `todayNetUsd` 与 `todayNetBeforeRebateUsd` |
+| 46 | **P1** | 剥头皮新增：返佣对账凭证（#142，`varlighter.md` §14） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-rebate-ledger.test.ts`） | 需首期真实到账录入核销（2%/$0.01 容差）并验证 `coveredFromMs` 覆盖起点语义 | **0 新增资金**：到账后在 `#/varlighter/ready` 录入真实期次/交易哈希核验「已核对」 |
+| 47 | **P0** | Apyx CoW Swap 实盘执行与 Binance `STRCUSDT` 自动对冲（`apyx.md` §6，v0.185.0） | Apyx（`apyx`） | 已覆盖（`test/apyx-exec*.test.ts`、`test/apyx-cow-eip712.test.ts`、`test/apyx-l205-hedger.test.ts`、`test/apyx-wallet-finality.test.ts`） | 涉及以太坊主网真实热钱包/金库授权、CoW EIP-712 挂撤、链上回执核验与 Binance `STRCUSDT` 对冲及 L205 | 独立小额钱包先测 1 次小额授权+0 撤销，再以 `-15%` 折价 `$500` 观摩 2 轮挂撤，最后小额闭环 1 笔 |
+| 48 | **P2** | 逐笔录制的交易所时间（`dexspread.md` §63，v0.187.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-ticks.test.ts` + 周六 14m 实测） | 已有周六清淡 14m 样本，仍缺工作日美股活跃时段 `t − src` 重测与补行/关键帧核实 | **0 资金**：工作日美股盘中抽查 `/api/varlighter/ticks` 分位与日磁盘增量 |
+| 49 | **P2** | 逐笔录制交易所时间：仍待实测——未成交单上链时刻与交易所口径回测（§64/§65，v0.190.0/192.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-scalp-chain.test.ts`、`test/dex-ticks.test.ts`） | 需线上被拒 IOC 单验证 `coverage.miss` 查单留存期、补查停顿与按 `src` 重放成交率校准 | **0 新增资金**：产生新实盘单后查 `summary.chain` 并在页面对 NVDA 跑 2 种撮合取价回测 |
+| 50 | **P1** | Entropy 远价 ALO 挂撤测速与预测挂单即时撤单（`dexspread.md` §26.6/§66.11，v0.230.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-order-bench.test.ts`、`test/dex-maker-paper.test.ts` + 浏览器验收） | `far_alo_cancel` 需主网私有签名挂撤（300bp 零成交意向），顺核模拟盘撤单与 MCP `oid` 脱敏 | **零成交探针**：在 `#/varlighter/order-bench` 跑 3–5 笔 300bp/300ms ALO 挂撤并核对 MCP `acct-*` |
+| 51 | **P1** | EVM 钱包 Zerion 免费档（`asset.md`，v0.247.0） | 资产账本（`asset`） | 已覆盖（`test/asset-sources-zerion.test.ts`、`test/asset-evm-wallets.test.ts` + 浏览器验收） | 需真实免费 Key 验证每日 2000 次与高级请求 25% 限额、无效 Key 401 及多链 DeFi 估值 | **0 资金**：先测无效 Key 拒收，再配免费 Key 抽样 1 个含 DeFi 借贷的地址核对净值与响应头 |
+| 52 | **P2** | 预测挂单利润放大优化（`dexspread.md` §66.12，v0.250.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-maker-signal.test.ts`、`test/dex-maker-paper.test.ts`） | 纯模拟盘策略，需在生产实时行情流连续观察 2–4h 核对锁归属、平仓留利与打穿率 | **0 资金**：升级后经 `varlighter(view="maker"\|"maker_telemetry")` 观察 2–4 小时并回填 |
+| 53 | **P0** | CEX 接针（Gate + Bitget -> Binance，`cex-wick.md`，v0.259.0） | CEX 接针（`cex-wick`） | 已覆盖（`test/cex-wick*.test.ts` + `scripts/dev-cex-wick.ts`） | 涉及 Gate/Bitget 私有 WS 推流、Day-1 模拟盘费率校准、平台 Bitget 复用 L205 与三所实盘 | 先开 24h 免实单模拟盘校准；授权后再以单档 `$50–$100`、总名义 `$500` 实盘并测急停全撤 |
+| 54 | **P0** | 原生跨所接入 Gate / Lighter / Lighter RH / Hyperliquid XYZ（`native-spread.md`，v0.268.0） | 原生跨所（`native-spread`） | 已覆盖（`test/live-gate.test.ts`、`test/live-lighter.test.ts`、`test/live-hyperliquid.test.ts`、`test/native-spread-venues.test.ts`） | 涉及四所真实账户保存核验、`quanto_multiplier`/WASM 签名、48-bit 查单、地址互斥与一键带入 | 先在 `#/native-accounts` 完成四所绑定与互斥拦截，再各用最小单量跑 1 笔开平与机会表带入 |
+
+### 已下线归档待实测项（9 项，记录保留、不再执行）
+
+以下 9 项对应模块已整体下线，下方原始小节仅作历史与回滚参照，不再计入活跃待实测：
+
+| 归档类别 | 原待实测条目（下方小节） | 下线版本与替代 |
+| --- | --- | --- |
+| ASTER 双边挂单平仓（3 项） | `v0.131.0` GTX 拆单、`v0.132.0` WS 盘口+HIDDEN 隐藏单、`v0.135.0` 100ms 合并流与防毒流 | `v0.244.0` 随 ASTER 配对整体下线（[pair-removal.md](pair-removal.md)、[archive/aster-unwind.md](archive/aster-unwind.md)） |
+| Aster 接针（6 项） | `v0.180.0–v0.246.0` 主清单、`v0.239.0` 原生改单、`v0.240.0` Binance 3 路竞速、`v0.241.0` 工作线程、`v0.245.0` 预算铺网与杠杆降档、`v0.246.0` 复用原油 L205 裁决 | `v0.259.0` 整体下线并由「CEX 接针」替代（[archive/aster-wick.md](archive/aster-wick.md)、[cex-wick.md](cex-wick.md)） |
+
+---
+
 ## 2026-11-13 第一次实盘（v0.4.x → v0.9.0）
 
 导出时刻 2026-11-13 20:12，服务版本 0.9.0。期间服务启动 14 次（升级与导入），每次都正常退出、正常启动；页面导入 5 次（配对与原油执行账户各经 root 导入助手完成）。

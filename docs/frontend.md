@@ -86,38 +86,41 @@
 
 ## 页面一览
 
-左侧栏按工作区分组（《导航按工作区组织》），工作区与顺序照工作台统一平台方案第 2 节；没有入口的工作区不显示（目前研究室还没有页面）。
+左侧栏按工作区分组（《导航按工作区组织》），工作区与页面顺序与 `web/src/workspace-nav.ts` 保持完全一致，共 **8 个工作区、29 个页面入口**（当前服务没有可用入口的工作区不显示）。
 
 | 工作区 | 页面 | 地址 | 何时显示 | 本文小节 |
 | --- | --- | --- | --- | --- |
-| 总览与资产 | 资产 | `#/asset` | 已配置资产账本，账本读取失败时也显示 | 《资产页》《资产页写入》《资产页同步与交易所连接》《资产页：Variational 复用共享会话表单（v0.163.1，R3，回滚版本 v0.162.1）》 |
-| 总览与资产 | 持仓 | `#/positions` | 同资产 | 《持仓页与成交标记（Asset A-5）》 |
-| 总览与资产 | AI 每日汇报 | `#/daily-report` | 总是显示 | 《AI 每日汇报页（`#/daily-report`，R3，回滚版本 v0.207.0）》 |
-| 市场与机会 | 行情监控 | `#/monitor` | 服务已接入行情监控 | 《行情监控页》及其后 M-2a 至 M-3c 各节、《持仓页与成交标记（Asset A-5）》；「异动行情」页签见《EQN 快讯与异动行情》 |
-| 市场与机会 | 快讯 | `#/news` | 已启用快讯，后台启动期间也显示 | 《EQN 快讯与异动行情》，做法见 [news.md](news.md) |
-| 市场与机会 | Var 标的筛选 | `#/var-screener` | 已启用 Var 标的筛选（默认开启，`"varScreener": false` 关闭） | 《Var 标的筛选页》，做法见 [var-screener.md](var-screener.md) |
-| 市场与机会 | 币种阶段研判 | `#/token-regime`（单币详情 `#/token-regime/<id>`） | 命令行入口默认启用（`shell.modules.tokenRegime` 为真时显示） | 《币种阶段与见顶见底研判页（`#/token-regime`，R2，回滚版本 v0.266.0）》，做法见 [token-regime.md](token-regime.md) |
-| 交易中心 | 原油 | `#/oil` | 服务已接入原油执行 | 《原油页样式》《原油自动规则区块》《原油盈亏与资金费》，页面内容见 [oil.md](oil.md) 第 3 节 |
-| 交易中心 | 海力士 | `#/hynix` | 同原油，两者共用执行账户 | 《海力士页》，页面内容见 [hynix.md](hynix.md) 第 3 节 |
-| 交易中心 | 金油 | `#/goldoil` | 同原油，三者共用执行账户 | 《金油页（G1，v0.74.0）》，页面内容见 [goldoil.md](goldoil.md) 第 3 节 |
-| 交易中心 | 原生跨所套利 | `#/native-spread` | 总是显示（或服务已接入原生跨所） | 《原生跨所套利：页面重排为交易工作区》《交易账户独立模块与原生跨所页精简》，做法见 [native-spread.md](native-spread.md) |
+| 总览与资产 | 资产 | `#/asset` | 已配置资产账本（`modules.asset`），账本读取失败时也显示 | 《资产页》《资产页写入》《资产页同步与交易所连接》《资产页：Variational 复用共享会话表单（v0.163.1，R3，回滚版本 v0.162.1）》 |
+| 总览与资产 | 持仓 | `#/positions` | 同资产（`modules.asset`） | 《持仓页与成交标记（Asset A-5）》 |
+| 总览与资产 | AI 每日汇报 | `#/daily-report` | 总是显示 | 《AI 每日汇报页（`#/daily-report`，R3，回滚版本 v0.210.0）》，做法见 [daily-report.md](daily-report.md) |
+| 市场与机会 | 行情监控 | `#/monitor` | 服务已接入行情监控（`state.monitor !== null`） | 《行情监控页》及其后 M-2a 至 M-3c 各节、《持仓页与成交标记（Asset A-5）》；「异动行情」页签见《EQN 快讯与异动行情》 |
+| 市场与机会 | 快讯 | `#/news` | 已启用快讯（`modules.news`，默认开启，`"news": false` 关闭），后台启动期间也显示 | 《EQN 快讯与异动行情》，做法见 [news.md](news.md) |
+| 市场与机会 | Var 标的筛选 | `#/var-screener` | 已启用 Var 标的筛选（`modules.varScreener`，默认开启，`"varScreener": false` 关闭） | 《Var 标的筛选页》，做法见 [var-screener.md](var-screener.md) |
+| 市场与机会 | 币种阶段研判 | `#/token-regime`（单币详情 `#/token-regime/<id>`） | 命令行入口默认启用（`modules.tokenRegime` 为真时显示） | 《币种阶段与见顶见底研判页（`#/token-regime`，R2，回滚版本 v0.266.0）》，做法见 [token-regime.md](token-regime.md) |
+| 交易中心 | 原油 | `#/oil` | 服务已接入原油执行（`modules.oil`） | 《原油页样式》《原油自动规则区块》《原油盈亏与资金费》，页面内容见 [oil.md](oil.md) 第 3 节 |
+| 交易中心 | 海力士 | `#/hynix` | 同原油（`modules.oil`），两者共用执行账户 | 《海力士页》，页面内容见 [hynix.md](hynix.md) 第 3 节 |
+| 交易中心 | 金油 | `#/goldoil` | 同原油（`modules.oil`），三者共用执行账户 | 《金油页（G1，v0.74.0）》，页面内容见 [goldoil.md](goldoil.md) 第 3 节 |
+| 交易中心 | 原生跨所套利 | `#/native-spread`（直达配对 `#/native-spread/<SYMBOL>/<long>/<short>`） | 接入原生跨所、原油、Var 标的筛选或合约价差监控任一时显示 | 《原生跨所套利：页面重排为交易工作区》《交易账户独立模块与原生跨所页精简》，做法见 [native-spread.md](native-spread.md) |
+| 交易中心 | CrossEx | `#/crossex` | 服务开启 CrossEx（`modules.crossExKoru`，默认开启，可在模块开关停用） | 《CrossEx 分时等股对冲（R3，回滚 v0.302.1）》，做法见 [crossex.md](crossex.md) |
 | 交易中心 | 交易账户 | `#/native-accounts`（聚焦单所 `#/native-accounts/<venue>`） | 总是显示 | 《交易账户独立模块与原生跨所页精简（`#/native-accounts`，v0.269.0，R3，回滚版本 v0.268.0）》 |
-| 交易中心 | 除息套利 | `#/exdiv-arb`，子页 `#/exdiv-arb/desk`、`#/exdiv-arb/positions`、`#/exdiv-arb/settings` | 总是显示（常驻只读监控，实盘需显式切换并录入/复用账户） | 《除息套利页（`#/exdiv-arb`，R3，回滚版本 v0.255.0）》，内容见 [exdiv-arb.md](exdiv-arb.md) |
-| 交易中心 | DEX 价差（原 Var/Lighter 价差） | `#/varlighter`，子页 `#/varlighter/ready`（实盘）、`#/varlighter/settings`（设置）、`#/varlighter/arb`（自适应套利）、`#/varlighter/maker`（预测挂单）、`#/varlighter/order-bench`（下单测速）、`#/varlighter/accounts`（资产，v0.249.0）；v0.237.0 起其余旧子页地址回到总览 | 服务开启了该模块（默认开启，`"varLighter": false` 关闭） | 《DEX 价差页》（以最上面三条「v0.249.0 资产」「v0.238.0 恢复」「v0.237.0 精简」为准，下面各条是历史做法），内容见 [varlighter.md](varlighter.md) 第 10 节、[dexspread.md](dexspread.md) 第 10–49 节 |
-| 交易中心 | CEX 接针（`v0.259.0` 替换原 Aster 接针；`v0.261.0` 默认免 API 观察模式） | `#/cex-wick`，子页 `#/cex-wick/universe`（选币与挂单网）、`#/cex-wick/settings`（参数与风控）、`#/cex-wick/history`（历史与录制）；原 `#/aster-wick` 回落运行状态 | 总是显示（未配置账户时默认进入免 API 观察模式，可随时在页面接入实盘账户；仅凭据损坏或存在未结清实盘账本时展示接入/恢复向导） | 《CEX 接针页（`#/cex-wick`，v0.259.0，R3，回滚版本 v0.258.2）》 |
-| 策略与风险 | 资金费组合 | `#/fundingbook`，子页 `#/fundingbook/plan`、`#/fundingbook/paper`、`#/fundingbook/settings` | 总是显示（默认未启用，在本页设置里打开） | 《资金费组合页》，内容见 [fundingbook.md](fundingbook.md) |
-| 策略与风险 | 资金费套利 | `#/funding-arb`（单币详情 `#/funding-arb/<crypto\|equity>/<SYMBOL>`） | 命令行入口默认启用（`shell.modules.fundingArb` 为真时显示） | 《跨所资金费套利监控页（`#/funding-arb`，R2，回滚版本 v0.287.1）》，做法见 [funding-arb.md](funding-arb.md) |
-| 期权 | 期权 | `#/options`，子页 `#/options/positions`、`#/options/orders`、`#/options/performance`、`#/options/rfq`、`#/options/ai`、`#/options/iv` | 已配置期权（后台重试期间也显示）或启用 Deribit IV 监控 | 《期权页》 |
-| 链上 | MEV 套利 | `#/mev`，子页 `#/mev/opportunities`、`#/mev/transactions`、`#/mev/pools`、`#/mev/settings`、`#/mev/deploy` | 总是显示（v0.86.0 起；还没启用时是启用向导） | 《MEV 套利页》《MEV 套利页：以太坊主网 V2》，做法见 [mev.md](mev.md) |
-| 链上 | 链上折价套利 | `#/chain-arb` | 总是显示，未配置时可进入设置，监控关闭时可进入合约价差开关 | 《链上折价套利》，测算见 [chain-arb.md](chain-arb.md) |
-| 链上 | Apyx 监控 | `#/apyx`（及 `/trade`、`/wallet`、`/history`） | 命令行入口默认启用（`shell.modules.apyx` 为真时显示） | 《Apyx 独立监控与 CoW Swap 实盘执行页（v0.185.0，R3，回滚版本 v0.184.1）》，做法见 [apyx.md](apyx.md) |
-| 链上 | Cap YT | `#/cap-yt` | 命令行入口默认启用（`shell.modules.capYt` 为真时显示） | 《Cap Pendle YT-stcUSD 监控页（R3，回滚版本 v0.254.1）》，做法见 [cap-yt.md](cap-yt.md) |
-| 系统 | 运行状态（默认页：`#/`、空地址和未知地址，含已下线的 `#/pair/<配对>`，都打开它） | `#/status` | 总是 | F2、《日志页与定时摘要状态》、《ASTER 配对下线（v0.244.0）》 |
-| 系统 | 日志 | `#/logs` | 总是 | 《日志页与定时摘要状态》 |
-| 系统 | 拦截统计 | `#/crowdsec` | 总是 | [CrowdSec 拦截统计](crowdsec.md)（v0.273.0），常驻只读入口。v0.275.0 增加可筛选的封禁快照与告警，沿用本页样式与工作台对照结论，回滚至 v0.274.0 |
-| 系统 | 飞书告警 | `#/feishu-alerts` | 总是 | 《飞书告警页》，做法见 [feishu-alerts.md](feishu-alerts.md) |
-| 系统 | 设置 | `#/settings` | 总是 | F3、《定时摘要间隔在设置页修改》、《导入面板：行情监控与资产账本》、《设置页：模块开关》 |
-| 系统 | 系统更新（侧栏顶部固定按钮 + 对话框，不是页面） | 无 | `GET /api/update` 不是 404 | 《系统更新（v0.51.0）》，做法见 [update.md](update.md) |
+| 交易中心 | DEX 价差 | `#/varlighter`，子页 `#/varlighter/ready`（实盘）、`#/varlighter/settings`（设置）、`#/varlighter/arb`（自适应套利）、`#/varlighter/maker`（预测挂单）、`#/varlighter/order-bench`（下单测速）、`#/varlighter/accounts`（资产，v0.249.0）；v0.237.0 起其余旧子页地址回到总览 | 服务开启该模块（`modules.varlighter`，默认开启，`"varLighter": false` 或 `"external"` 关闭） | 《DEX 价差页》（以最上面三条「v0.249.0 资产」「v0.238.0 恢复」「v0.237.0 精简」为准，下面各条是历史做法），内容见 [varlighter.md](varlighter.md) 第 10 节、[dexspread.md](dexspread.md) 第 10–49 节 |
+| 交易中心 | CEX 接针 | `#/cex-wick`，子页 `#/cex-wick/universe`（选币与挂单网）、`#/cex-wick/settings`（参数与风控）、`#/cex-wick/history`（历史与录制）；原 `#/aster-wick` 回落运行状态 | 启用 CEX 接针（`modules.cexWick`，默认开启；未配置账户时进入免 API 观察模式，仅凭据损坏或存在未结清实盘账本时展示接入/恢复向导） | 《CEX 接针页（`#/cex-wick`，v0.259.0，R3，回滚版本 v0.258.2）》，内容见 [cex-wick.md](cex-wick.md) |
+| 交易中心 | 除息套利 | `#/exdiv-arb`，子页 `#/exdiv-arb/desk`、`#/exdiv-arb/positions`、`#/exdiv-arb/settings` | 启用除息套利（`modules.exdivArb`，默认开启；常驻只读监控，实盘需显式切换并录入/复用账户） | 《除息套利页（`#/exdiv-arb`，R3，回滚版本 v0.256.0）》，内容见 [exdiv-arb.md](exdiv-arb.md) |
+| 策略与风险 | 资金费组合 | `#/fundingbook`，子页 `#/fundingbook/plan`、`#/fundingbook/paper`、`#/fundingbook/settings` | 启用资金费组合（`modules.fundingbook`，默认显示入口但策略关闭，在本页设置里打开） | 《资金费组合页》，内容见 [fundingbook.md](fundingbook.md) |
+| 策略与风险 | 资金费套利 | `#/funding-arb`（单币详情 `#/funding-arb/<crypto\|equity>/<SYMBOL>`） | 命令行入口默认启用（`modules.fundingArb` 为真时显示） | 《跨所资金费套利监控页（`#/funding-arb`，R2，回滚版本 v0.287.1）》，做法见 [funding-arb.md](funding-arb.md) |
+| 期权 | 期权 | `#/options`，子页 `#/options/positions`、`#/options/orders`、`#/options/performance`、`#/options/rfq`、`#/options/ai`、`#/options/iv` | 已配置期权（`modules.options`，后台重试期间也显示）或启用 Deribit IV 监控（`modules.optionsIv`） | 《期权页》，做法见 [options.md](options.md) |
+| 链上 | MEV 套利 | `#/mev`，子页 `#/mev/opportunities`、`#/mev/transactions`、`#/mev/pools`、`#/mev/settings`、`#/mev/deploy` | 启用 MEV 入口（`modules.mev`，v0.86.0 起默认显示；未启用时是启用向导） | 《MEV 套利页》《MEV 套利页：以太坊主网 PBS、二期订单流与远端节点 Worker 双平面》，做法见 [mev.md](mev.md) |
+| 链上 | 链上折价套利 | `#/chain-arb` | 总是显示（未配置时可进入设置，监控关闭时可进入合约价差开关） | 《链上折价套利》，测算见 [chain-arb.md](chain-arb.md) |
+| 链上 | Apyx 监控 | `#/apyx`，子页 `#/apyx/trade`、`#/apyx/wallet`、`#/apyx/history`、`#/apyx/flash-loop` | 命令行入口默认启用（`modules.apyx` 为真时显示） | 《Apyx 独立监控与 CoW Swap 实盘执行页》《Apyx apyUSD 单块循环贷页签》，做法见 [apyx.md](apyx.md) |
+| 链上 | Cap YT | `#/cap-yt` | 命令行入口默认启用（`modules.capYt` 为真时显示） | 《Cap Pendle YT-stcUSD 监控页（`#/cap-yt`，R3，回滚版本 v0.254.1）》，做法见 [cap-yt.md](cap-yt.md) |
+| 研究室 | XYZ–IO 迭代 | `#/xyz-lab` | 总是显示（只读本机独立原型 `127.0.0.1:18744/18745` 摘要，不向只读令牌开放） | 《XYZ–IO 迭代》《XYZ–IO 迭代进展与内容》《XYZ–IO 实盘执行器只读面板》《XYZ–IO r23 执行质量指标与 24/7 影子模拟对照》 |
+| 系统 | 运行状态 | `#/status`（默认页：`#/`、空地址与未知地址，含已下线的 `#/pair/<配对>`、`#/aster-wick`，均落于此） | 总是显示 | F2、《日志页与定时摘要状态》、《ASTER 配对下线（v0.244.0）》 |
+| 系统 | 日志 | `#/logs` | 总是显示 | 《日志页与定时摘要状态》 |
+| 系统 | 拦截统计 | `#/crowdsec` | 总是显示 | [CrowdSec 拦截统计](crowdsec.md)（v0.273.0），常驻只读入口；v0.275.0 增加可筛选的封禁快照与告警，回滚至 v0.274.0 |
+| 系统 | 飞书告警 | `#/feishu-alerts` | 总是显示 | 《飞书告警页》，做法见 [feishu-alerts.md](feishu-alerts.md) |
+| 系统 | 设置 | `#/settings` | 总是显示 | F3、《定时摘要间隔在设置页修改》、《导入面板：行情监控与资产账本》、《设置页：模块开关》 |
+
+> **非页面固定入口**：左侧栏顶部另设「系统更新」按钮（点击懒加载弹窗，非路由页面；`GET /api/update` 返回非 404 时显示，见《系统更新（v0.51.0）》与 [update.md](update.md)）。
 
 下面各节按接入批次记录当时的做法；后一批改掉前一批的地方以后一批为准（例如 F4 把总览与配对详情合并成配对组，A-2 去掉了 A-1 的只读提示，v0.244.0 把配对组整个去掉）。
 

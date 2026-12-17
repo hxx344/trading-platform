@@ -1271,8 +1271,16 @@ test('CrossEx 已有归属配对持仓继续开仓、等待价差、切异空腿
   await page.locator('.cx-ticket').getByText(/价差未达。启动后按间隔复查/).waitFor();
   assert.ok(await button('预览实盘开仓').isEnabled());
 
-  // 调低最低价差后预览、确认并执行第二轮开仓，累计到每腿 3000 股并显示起仓股数
+  // 调低最低价差后预览，跨标签页写操作触发 revision 变更后自动清空旧预览，重新预览确认并执行第二轮开仓
   await page.getByLabel('最低价差', { exact: false }).fill('-30');
+  await button('预览实盘开仓').click();
+  await page.locator('.cx-preview').getByText('当前持仓 2000 股，本次开仓 1000 股，完成后每腿合计 3000 股。').waitFor();
+  const beforeBump = await service.state('BINANCE');
+  await send('leverage', {
+    uid: '31415', venue: 'OKX', leverage: '10', expectedLeverage: '12', expectedPosition: '0', revision: beforeBump.revision,
+  }, 'add-open-cross-tab-rev');
+  await refresh();
+  await page.locator('.cx-preview').waitFor({ state: 'hidden' });
   await button('预览实盘开仓').click();
   await page.locator('.cx-preview').getByText('当前持仓 2000 股，本次开仓 1000 股，完成后每腿合计 3000 股。').waitFor();
   await button('确认实盘计划').click();

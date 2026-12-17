@@ -70,7 +70,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     setBanner(null);
     setPreview(null);
   }, [sessionScope]);
-  useEffect(() => { setPreview(null); }, [accountId, state?.bindingVersion, state?.pendingLeverage?.requestId, job?.id]);
+  useEffect(() => { setPreview(null); }, [accountId, state?.bindingVersion, state?.pendingLeverage?.requestId, job?.id, state?.revision]);
   useEffect(() => { if (unavailable && (!loadingHistory || stale)) setPreview(null); }, [unavailable, loadingHistory, stale]);
 
   function edit(patch: Partial<Draft>) {

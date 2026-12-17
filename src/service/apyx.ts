@@ -83,6 +83,8 @@ export interface ApyxServiceOptions extends Omit<ApyxFeedOptions, 'dir' | 'log' 
   otherWallets?: () => readonly string[];
   readLocalL205?: () => ReadonlyMap<string, string>;
   peerBusySymbols?: () => ReadonlySet<string>;
+  /** 平台级 L205 仲裁器查询钩子（覆盖全 8 域与 fail-closed）。 */
+  platformConflictCheck?: (accountKey: string, symbol: string) => string | null;
   execOverrides?: Partial<Pick<
     ApyxExecEngineDeps,
     'cowClient' | 'createRpcClient' | 'fetchImpl' | 'sleep' | 'cancelGraceMs' | 'autoResumeMaxAttempts' | 'autoResumeMaxWaitMs' | 'autoResumeBackoffMs'
@@ -101,12 +103,19 @@ interface Hooks {
   monitorSendTest?: (text: string, card?: FeishuCard) => Promise<void>;
 }
 
+export interface ApyxL205Status {
+  readonly degradedReason: string | null;
+  readonly accountKeys: readonly string[];
+  readonly busySymbols: ReadonlySet<string>;
+}
+
 export interface ApyxManager {
   views: ApyxViews;
   exec?: ApyxExecEngine;
   flashLoop?: ApyxFlashLoopEngine;
   busy(): string[];
   busySymbols(): ReadonlySet<string>;
+  l205Status(): ApyxL205Status;
   walletAddress(): string | null;
   tradingAddress(): string | null;
   walletAddresses(): string[];
@@ -139,6 +148,7 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
     otherWallets,
     readLocalL205,
     peerBusySymbols,
+    platformConflictCheck,
     execOverrides,
     flashLoopOverrides,
     ...feedOpts
@@ -153,6 +163,7 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
     allowConcurrentSameAccount,
     readLocalL205,
     externalPeerBusySymbols: peerBusySymbols,
+    platformConflictCheck,
   });
 
   const effectiveGetEthPriceUsd: (() => number | null) | undefined = flashLoopOverrides?.getEthPriceUsd
@@ -340,6 +351,17 @@ export function openApyx(dir: string, options: ApyxServiceOptions, hooks: Hooks)
       return reasons;
     },
     busySymbols: () => mergeSymbolSets(coordinator.busySymbols(), execBusySymbols(), flashLoopBusySymbols()),
+    l205Status: () => {
+      const keys = new Set<string>();
+      if (binanceBinding) keys.add(`${binanceBinding.venue}:${binanceBinding.environment}:${binanceBinding.accountId}`);
+      if (flashLoopBinanceBinding) keys.add(`${flashLoopBinanceBinding.venue}:${flashLoopBinanceBinding.environment}:${flashLoopBinanceBinding.accountId}`);
+      const degraded = coordinator.degradedReason() ?? execError ?? flashLoopError ?? null;
+      return {
+        degradedReason: degraded,
+        accountKeys: [...keys],
+        busySymbols: mergeSymbolSets(coordinator.busySymbols(), execBusySymbols(), flashLoopBusySymbols()),
+      };
+    },
     walletAddress: () => exec ? exec.walletAddress() : null,
     tradingAddress: () => exec ? exec.tradingAddress() : null,
     walletAddresses: () => [...new Set([...execWalletList(), ...flashLoopWalletList()])],

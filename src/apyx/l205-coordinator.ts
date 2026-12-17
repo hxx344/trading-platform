@@ -180,6 +180,8 @@ export interface ApyxL205CoordinatorOptions {
   readLocalL205?: () => ReadonlyMap<string, string>;
   /** 进程外部（非 Apyx 模块，如 cex-wick）忙碌标的集合。 */
   externalPeerBusySymbols?: () => ReadonlySet<string>;
+  /** 平台级 L205 仲裁器查询钩子（统一覆盖全部 8 域及 fail-closed）。 */
+  platformConflictCheck?: (accountKey: string, symbol: string) => string | null;
 }
 
 const ENGINE_LABELS: Record<ApyxL205EngineId, string> = {
@@ -223,6 +225,7 @@ export class ApyxL205Coordinator {
   readonly allowConcurrentSameAccount: boolean;
   private readonly readLocalL205?: () => ReadonlyMap<string, string>;
   private readonly externalPeerBusySymbols?: () => ReadonlySet<string>;
+  private readonly platformConflictCheck?: (accountKey: string, symbol: string) => string | null;
 
   private readonly participants = new Map<ApyxL205EngineId, ApyxL205Participant>();
   private readonly degradedErrors = new Map<ApyxL205EngineId, string>();
@@ -242,6 +245,7 @@ export class ApyxL205Coordinator {
     this.allowConcurrentSameAccount = options.allowConcurrentSameAccount ?? true;
     this.readLocalL205 = options.readLocalL205;
     this.externalPeerBusySymbols = options.externalPeerBusySymbols;
+    this.platformConflictCheck = options.platformConflictCheck;
   }
 
   registerParticipant(participant: ApyxL205Participant): () => void {
@@ -308,8 +312,8 @@ export class ApyxL205Coordinator {
     return null;
   }
 
-  /** 同步核验进程外部（locks / native-spread / cex-wick 等非 Apyx 模块）是否占用 STRCUSDT。 */
-  checkExternalConflict(extra?: ApyxL205ExternalChecks): string | null {
+  /** 同步核验进程外部（locks / native-spread / cex-wick / 平台级 L205 仲裁器等非 Apyx 模块）是否占用 STRCUSDT。 */
+  checkExternalConflict(extra?: ApyxL205ExternalChecks, accountKey?: string): string | null {
     const checkLocal = (fn?: () => ReadonlyMap<string, string>): string | null => {
       if (!fn) return null;
       const map = fn();
@@ -320,6 +324,17 @@ export class ApyxL205Coordinator {
     if (localHit) return localHit;
     if (this.externalPeerBusySymbols?.().has(APYX_HEDGE_SYMBOL) || extra?.peerBusySymbols?.().has(APYX_HEDGE_SYMBOL)) {
       return `L205 冲突：${APYX_HEDGE_SYMBOL} 正在被其他模块占用`;
+    }
+    if (this.platformConflictCheck) {
+      const resolvedKey = accountKey
+        ?? [...this.participants.values()].map(p => p.accountKey()).find((k): k is string => Boolean(k))
+        ?? '*';
+      try {
+        const hit = this.platformConflictCheck(resolvedKey, APYX_HEDGE_SYMBOL);
+        if (hit) return hit;
+      } catch (error) {
+        return `L205 平台仲裁核对失败（fail-closed）：${sanitizeExecError(error)}`;
+      }
     }
     return null;
   }
@@ -380,7 +395,7 @@ export class ApyxL205Coordinator {
   ): ApyxL205ActivationResult {
     const degraded = this.degradedReason(engineId, accountKey);
     if (degraded) return { ok: false, reason: degraded };
-    const ext = this.checkExternalConflict(extra);
+    const ext = this.checkExternalConflict(extra, accountKey);
     if (ext) return { ok: false, reason: ext };
     if (!this.allowConcurrentSameAccount) {
       const peerReason = this.peerClaimReason(engineId, accountKey);
@@ -413,7 +428,7 @@ export class ApyxL205Coordinator {
       this.pendingClaims.delete(engineId);
       return { ok: false, reason: degraded };
     }
-    const ext = this.checkExternalConflict(extra);
+    const ext = this.checkExternalConflict(extra, accountKey);
     if (ext) {
       this.pendingClaims.delete(engineId);
       return { ok: false, reason: ext };
@@ -636,7 +651,7 @@ export class ApyxL205Coordinator {
     if (degraded) {
       return makeBlockedResult(accountKey, 'degraded', degraded, { accountSnapshot: snapshot });
     }
-    const ext = this.checkExternalConflict(extraExternal);
+    const ext = this.checkExternalConflict(extraExternal, accountKey);
     if (ext) {
       return makeBlockedResult(accountKey, 'external_conflict', ext, { accountSnapshot: snapshot });
     }
@@ -903,7 +918,7 @@ export class ApyxL205Coordinator {
 
     const degraded = this.degradedReason(params.engineId, key);
     if (degraded) return makeBlockedResult(key, 'degraded', degraded);
-    const ext = this.checkExternalConflict(params.extraExternal);
+    const ext = this.checkExternalConflict(params.extraExternal, key);
     if (ext) return makeBlockedResult(key, 'external_conflict', ext);
     if (!this.allowConcurrentSameAccount) {
       const peerReason = this.peerClaimReason(params.engineId, key);

@@ -21,7 +21,7 @@ import { AI_TICK_MS, createOptionsAiService, type OptionsAiService } from '../op
 import { OPTIONS_AI_DATABASE, openOptionsAiStore } from '../options/ai-store.ts';
 import { createOptionsClient, type OptionsClient } from '../options/client.ts';
 import { HEDGE_MAX_PCT, HEDGE_MIN_PCT, validHedgeRatio } from '../options/hedge.ts';
-import { SCHEDULE_TICK_MS, createOptionsEngine, type CustomHedgeInput, type EngineOptions, type OptionsEngine, type Task } from '../options/engine.ts';
+import { SCHEDULE_TICK_MS, createOptionsEngine, type CustomHedgeInput, type EngineOptions, type OptionsEngine, type OptionsL205OrderCheck, type Task } from '../options/engine.ts';
 import { MARKET_REFRESH_MS, createOptionMarket, type OptionMarket } from '../options/market.ts';
 import { openOptionsStore, type OptionsStore } from '../options/store.ts';
 import { CUSTOM_MAX_LEGS, DEFAULT_ESTIMATES, OPTION_SYMBOL_RE, STRATEGY_MODES, type CustomLegInput, type Side, type StrategyMode, type TaskStrategyMode } from '../options/strategy.ts';
@@ -135,10 +135,10 @@ export function reopenUnfilledProposals(engine: Pick<OptionsEngine, 'state'>, ai
   for (const task of Object.values(engine.state().tasks)) if (endedUnfilled(task)) ai.reopenUnfilled(task.id);
 }
 
-export function createEngineFor(runtime: OptionsRuntime, { notify, log, now = Date.now, sleep, onTaskAccepted, onTaskFinished, recheckCustomProposal }: { notify: (text: string) => void; log: (line: string) => void; now?: () => number; sleep?: (ms: number) => Promise<void>; onTaskAccepted?: (task: Task) => void; onTaskFinished?: (task: Task) => void; recheckCustomProposal?: (proposalId: string) => { customLimits?: { maxRiskUsd?: number; maxMarginUsd?: number; allowNakedShort?: boolean } } }): OptionsEngine {
+export function createEngineFor(runtime: OptionsRuntime, { notify, log, now = Date.now, sleep, onTaskAccepted, onTaskFinished, recheckCustomProposal, checkL205Order }: { notify: (text: string) => void; log: (line: string) => void; now?: () => number; sleep?: (ms: number) => Promise<void>; onTaskAccepted?: (task: Task) => void; onTaskFinished?: (task: Task) => void; recheckCustomProposal?: (proposalId: string) => { customLimits?: { maxRiskUsd?: number; maxMarginUsd?: number; allowNakedShort?: boolean } }; checkL205Order?: (input: OptionsL205OrderCheck) => (() => void) | void }): OptionsEngine {
   const { config } = runtime;
   return createOptionsEngine({
-    client: runtime.client, market: runtime.market, store: runtime.store, uid: config.accountId, now, log, notify, ...(sleep ? { sleep } : {}), ...(onTaskAccepted ? { onTaskAccepted } : {}), ...(onTaskFinished ? { onTaskFinished } : {}), ...(recheckCustomProposal ? { recheckCustomProposal } : {}),
+    client: runtime.client, market: runtime.market, store: runtime.store, uid: config.accountId, now, log, notify, ...(sleep ? { sleep } : {}), ...(onTaskAccepted ? { onTaskAccepted } : {}), ...(onTaskFinished ? { onTaskFinished } : {}), ...(recheckCustomProposal ? { recheckCustomProposal } : {}), ...(checkL205Order ? { checkL205Order } : {}),
     settings: {
       maxRiskUsd: config.limits.maxRiskUsd, maxMarginUsd: config.limits.maxMarginUsd, legQty: config.legQty, strategyMode: config.strategyMode,
       orderTimeoutMs: config.orderTimeoutSeconds * 1000, estimates: { ...DEFAULT_ESTIMATES, feeRate: config.feeRate, marginBufferPct: config.marginBufferPct, marginMode: config.marginMode },
@@ -396,6 +396,8 @@ export function optionsLoops(runtime: OptionsRuntime, engine: OptionsEngine, con
 }
 
 export interface OptionsSupervisor {
+  /** Configured Bybit UID (available even before preflight succeeds, for fail-closed L205 scoping). */
+  readonly accountId: string;
   /** One start attempt (the first at service start, then the retries); never throws. */
   start(): Promise<void>;
   running(): { runtime: OptionsRuntime; engine: OptionsEngine } | undefined;
@@ -426,7 +428,7 @@ export function optionsSwitchBlockers(options: Pick<OptionsSupervisor, 'running'
  * the config parser should have refused (no bybitOptions key).
  */
 export function createOptionsSupervisor(config: OptionsConfig, credentials: LiveCredentials | undefined, dir: string,
-  { retryMs = OPTIONS_RETRY_MS, fetchImpl, preflightTimeoutMs, now, marketClient, aiRunner, readNewsFlash }: { marketClient?: MarketClient; retryMs?: number; fetchImpl?: FetchLike; preflightTimeoutMs?: number; now?: () => number; aiRunner?: AiRunner; readNewsFlash?: () => Promise<FlashView | null> } = {},
+  { retryMs = OPTIONS_RETRY_MS, fetchImpl, preflightTimeoutMs, now, marketClient, aiRunner, readNewsFlash, checkL205Order }: { marketClient?: MarketClient; retryMs?: number; fetchImpl?: FetchLike; preflightTimeoutMs?: number; now?: () => number; aiRunner?: AiRunner; readNewsFlash?: () => Promise<FlashView | null>; checkL205Order?: (input: OptionsL205OrderCheck) => (() => void) | void } = {},
   { notify, log }: { notify: (text: string) => void; log: (line: string) => void }): OptionsSupervisor {
   if (!credentials) throw new Error('配置了 options，但密钥文件里没有 bybitOptions');
   const aborter = new AbortController(), startedAt = Date.now(), every = retryMs >= 1000 ? `每 ${Math.round(retryMs / 1000)} 秒重试` : `每 ${retryMs} 毫秒重试`;
@@ -445,7 +447,7 @@ export function createOptionsSupervisor(config: OptionsConfig, credentials: Live
         try {
           if (aborter.signal.aborted) throw new OptionsStartError('unreachable', '服务正在停止');
           try {
-            engine = createEngineFor(runtime, { notify, log, ...(now ? { now } : {}), ...optionsAiHooks(() => aiRef) });
+            engine = createEngineFor(runtime, { notify, log, ...(now ? { now } : {}), ...optionsAiHooks(() => aiRef), ...(checkL205Order ? { checkL205Order } : {}) });
           } catch (error) { throw new OptionsStartError('state', describe(error)); }
           aiStore = openOptionsAiStore(join(dir, OPTIONS_AI_DATABASE), { defaultQty: config.legQty, log });
           aiRef = createOptionsAiService({
@@ -486,6 +488,7 @@ export function createOptionsSupervisor(config: OptionsConfig, credentials: Live
     throw new ContractError(503, 'options_unavailable', `期权未启动：${problem ? OPTIONS_START_REASONS[problem.reason] : '正在启动'}（${every}）；其他模块照常运行`);
   };
   return {
+    accountId: config.accountId,
     start,
     running: () => running && { runtime: running.runtime, engine: running.engine },
     problem: () => problem,

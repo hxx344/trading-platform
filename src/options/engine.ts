@@ -182,6 +182,27 @@ export interface EngineSettings {
   /** The workbench's allow_market_fallback: an opening leg's timed-out remainder gets one bounded IOC. Off by default. */
   marketFallback?: boolean;
 }
+export interface OptionsL205OrderCheck {
+  readonly venue: 'bybit';
+  readonly accountId: string;
+  readonly symbol: string;
+  readonly action: 'open' | 'close';
+  readonly notionalUsd: number | null;
+  readonly reserve: boolean;
+}
+export interface OptionsL205Claim {
+  readonly venue: 'bybit';
+  readonly accountId: string;
+  readonly symbol: string;
+  readonly kind: 'inflight' | 'position' | 'unknown';
+  readonly reason: string;
+}
+export interface OptionsL205Snapshot {
+  readonly uid: string;
+  readonly degraded: boolean;
+  readonly degradedReason: string | null;
+  readonly claims: OptionsL205Claim[];
+}
 export interface EngineOptions {
   client: OptionsClient; market: OptionMarket; store: OptionsStore; uid: string; settings: EngineSettings;
   now?: () => number; log?: (line: string) => void; notify?: (text: string) => void;
@@ -190,6 +211,8 @@ export interface EngineOptions {
   onTaskFinished?: (task: Task) => void;
   /** Re-validates an ai_custom proposal status and returns latest AI risk limits right before live admission (L091). */
   recheckCustomProposal?: (proposalId: string) => { customLimits?: CustomRiskLimits };
+  /** 可选平台级 L205 发单前仲裁检查钩子（覆盖永续对冲占用与跨策略配额）。 */
+  checkL205Order?: (input: OptionsL205OrderCheck) => (() => void) | void;
   sleep?: (ms: number) => Promise<void>; pollMs?: number; sampleMs?: number; newId?: () => string;
   /** How long after its create an order with no id that Bybit does not know settles as not submitted (reconcileOrder). */
   missingSettleMs?: number;
@@ -310,7 +333,7 @@ function restore(raw: unknown, uid: string): OptionsState {
   return value as OptionsState;
 }
 
-export function createOptionsEngine({ client, market, store, uid, settings, now = Date.now, log = () => undefined, notify = () => undefined, onTaskAccepted, onTaskFinished, recheckCustomProposal, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), pollMs = POLL_MS, sampleMs = SAMPLE_MS, newId = () => crypto.randomUUID().replaceAll('-', ''), missingSettleMs = MISSING_SETTLE_MS }: EngineOptions) {
+export function createOptionsEngine({ client, market, store, uid, settings, now = Date.now, log = () => undefined, notify = () => undefined, onTaskAccepted, onTaskFinished, recheckCustomProposal, checkL205Order, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), pollMs = POLL_MS, sampleMs = SAMPLE_MS, newId = () => crypto.randomUUID().replaceAll('-', ''), missingSettleMs = MISSING_SETTLE_MS }: EngineOptions) {
   const state = restore(store.load(), uid);
   const plans = new Map<string, SavedPlan>();
   const workers = new Map<string, Promise<void>>();
@@ -1212,6 +1235,16 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         } } : {}),
       };
       if (taker) takerPreflight(task);
+      if (plan.operation === 'open' && plan.hedge && checkL205Order) {
+        checkL205Order({
+          venue: 'bybit',
+          accountId: uid,
+          symbol: plan.hedge.symbol,
+          action: 'open',
+          notionalUsd: plan.hedge.notionalUsd !== null && Number.isFinite(plan.hedge.notionalUsd) && plan.hedge.notionalUsd > 0 ? plan.hedge.notionalUsd : null,
+          reserve: false,
+        });
+      }
       state.tasks[id] = task;
       if (plan.operation === 'open' && (!hasAnyTracked() || state.pmBaseline === null)) state.pmBaseline = openingBaseline;
       // The week is used in the same write that admits the task: a restart never opens twice in one week.
@@ -1999,6 +2032,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   async function runHedge(task: Task): Promise<void> {
     const hedge = task.hedge;
     if (!hedge || hedge.status !== 'pending') return;
+    let releaseL205Quota: (() => void) | undefined;
     try {
       if (task.stopRequested || shutdown) { touchHedge(task, { status: 'skipped', message: '任务已停止，未下 BTC 永续单' }); return; }
       const entries = Object.values(state.journal).filter(entry => entry.taskId === task.id);
@@ -2016,6 +2050,18 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       const price = hedgePrice(ticker, hedge.side, instrument.tick);
       if (price === null) { touchHedge(task, { ...read, status: 'skipped', message: 'BTCUSDT 永续没有可用的对手价，未下单' }); return; }
       checkStop(task);
+      if (checkL205Order) {
+        const notional = Number(sizing.orderQty) * Number(price);
+        const releaseFn = checkL205Order({
+          venue: 'bybit',
+          accountId: uid,
+          symbol: hedge.symbol,
+          action: 'open',
+          notionalUsd: Number.isFinite(notional) && notional > 0 ? notional : null,
+          reserve: true,
+        });
+        if (typeof releaseFn === 'function') releaseL205Quota = releaseFn;
+      }
       touchHedge(task, { ...read, orderQty: sizing.orderQty, price, status: 'sending', message: sizing.note, note: sizing.note, createdAt: now(), reconciliation: restoreHedgeEvidence(hedge) }); // Durable before it can exist.
       log(`期权任务 ${task.id}：期权成交 ${optionQty}，BTC 永续 ${hedge.side} ${sizing.orderQty}（目标 ${sizing.targetQty}，已持有 ${held}），IOC 限价 ${price}`);
       try {
@@ -2036,6 +2082,10 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       log(`期权任务 ${task.id} 的 BTC 永续步骤中断：${describe(error)}`);
       // Still pending: nothing was sent. Otherwise an order may exist and reconciliation keeps reading it.
       if (hedge.status === 'pending') try { touchHedge(task, { status: 'skipped', message: `未下 BTC 永续单：${describe(error)}` }); } catch (failure) { log(`期权任务 ${task.id} 的 BTC 永续状态无法保存：${describe(failure)}`); }
+    } finally {
+      if (releaseL205Quota && !hedgeOpen(hedge)) {
+        try { releaseL205Quota(); } catch { /* best effort */ }
+      }
     }
   }
 
@@ -2874,7 +2924,55 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     return { ...accepted, result: task ? { state: 'available' as const, value: taskResponse(task) } : { state: 'unavailable' as const } };
   }
 
-  return { createPlan, startTask, stopTask, createRfq, executeQuote, cancelRfq, rfqTick, reconcileOnce, refreshHealth, autoOpenTick, trendTick, setAutoOpen, performanceTick, close, marketView, previewView, customPreview, stateView, aiStateView, trackedGroupsView, performanceView, rfqView, state: () => state, requests: store.requests, tradeRequestStatus,
+  /** 纯本地同步只读 L205 占用声明（Bybit 永续对冲及活跃期权合约，供平台级 L205 仲裁器查询）。 */
+  function l205Claims(): OptionsL205Snapshot {
+    const claims: OptionsL205Claim[] = [];
+    const seen = new Set<string>();
+    const addClaim = (symbol: string, kind: OptionsL205Claim['kind'], reason: string) => {
+      const key = `${symbol}|${kind}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      claims.push({ venue: 'bybit', accountId: state.uid, symbol, kind, reason });
+    };
+    let hasOpenHedge = false;
+    for (const task of Object.values(state.tasks)) {
+      if (task.hedge) {
+        if (hedgeOpen(task.hedge)) {
+          hasOpenHedge = true;
+          const isUnknown = task.hedge.status === 'unknown';
+          addClaim(
+            task.hedge.symbol,
+            isUnknown ? 'unknown' : 'inflight',
+            isUnknown ? `期权任务 ${task.id} 存在状态未知的 ${task.hedge.symbol} 永续对冲单` : `期权任务 ${task.id} 正在执行 ${task.hedge.symbol} 永续对冲`,
+          );
+        } else if (!isZero(task.hedge.filledQty) && task.strategyStatus === 'open') {
+          addClaim(
+            task.hedge.symbol,
+            'position',
+            `期权持仓 ${task.id} 伴随 ${task.hedge.symbol} 永续对冲仓位（${task.hedge.side} ${task.hedge.filledQty}）`,
+          );
+        }
+      }
+      if (task.status === 'accepted' || task.status === 'running' || task.status === 'recovery_needed') {
+        for (const legSymbol of Object.keys(task.legs)) {
+          addClaim(
+            legSymbol,
+            task.status === 'recovery_needed' ? 'unknown' : 'inflight',
+            `期权任务 ${task.id} 处于 ${STATUS_NAMES[task.status]} 状态`,
+          );
+        }
+      }
+    }
+    const degraded = Boolean(reconciliation.error && hasOpenHedge);
+    return {
+      uid: state.uid,
+      degraded,
+      degradedReason: degraded ? `期权对账异常且存在未决永续对冲单（${reconciliation.error}）` : null,
+      claims,
+    };
+  }
+
+  return { createPlan, startTask, stopTask, createRfq, executeQuote, cancelRfq, rfqTick, reconcileOnce, refreshHealth, autoOpenTick, trendTick, setAutoOpen, performanceTick, close, marketView, previewView, customPreview, stateView, aiStateView, trackedGroupsView, performanceView, rfqView, l205Claims, state: () => state, requests: store.requests, tradeRequestStatus,
     replayRfqCancel, hasRfqCancelRequest: (id: string) => store.hasRfqEvidence(cancelRequestKey(id)) };
 }
 export type OptionsEngine = ReturnType<typeof createOptionsEngine>;

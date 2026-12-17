@@ -39,6 +39,7 @@ const CORE_OPTION_KEYS = Object.keys({
   connectors: true,
   now: true,
   notionalLimits: true,
+  checkExternalConflict: true,
 } satisfies Record<keyof ForwardedCoreOptions, true>) as (keyof ForwardedCoreOptions)[];
 
 type BoundApi<Module, Hook extends 'bind' | 'bindHistory'> =

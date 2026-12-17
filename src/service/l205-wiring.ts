@@ -1,0 +1,803 @@
+// 平台级 L205 仲裁器 8 域装配层（docs/l205-arbiter.md）。
+// 将 oil/hynix/goldoil、native-spread、cex-wick、apyx、exdiv-arb、crossex、options、fundingbook
+// 统一接入 L205Arbiter，保持 main.ts 极简接线并 100% 保留原有细粒度 L205 语义与错误码兼容。
+import type { DatabaseSync } from 'node:sqlite';
+import { APYX_HEDGE_SYMBOL } from '../apyx/contracts.ts';
+import { accountKey, ContractError, HYNIX_SYMBOLS, OIL_SYMBOLS, type AccountBinding, type Venue } from '../contracts.ts';
+import type { CrossExL205CheckInput, CrossExService } from '../crossex/service.ts';
+import type { FundingBookL205OrderCheck } from '../fundingbook/engine.ts';
+import type { ExternalConflictCheck } from '../legs/executor.ts';
+import type { OptionsL205OrderCheck } from '../options/engine.ts';
+import type { ApyxManager } from './apyx.ts';
+import type { CexWickManager } from './cex-wick.ts';
+import type { ExDivArbManager } from './exdiv-arb.ts';
+import type { FundingBookManager } from './fundingbook.ts';
+import {
+  createL205Arbiter,
+  L205Arbiter,
+  normalizeL205AccountKey,
+  normalizeL205Symbol,
+  normalizeL205Venue,
+  type L205AffectedAccount,
+  type L205ArbiterOptions,
+  type L205Claim,
+  type L205ModuleKey,
+  type L205ProviderReading,
+} from './l205-arbiter.ts';
+import type { OilRulesRuntime, OilRuntime } from './oil.ts';
+import type { OptionsSupervisor } from './options.ts';
+
+export interface L205WiringSources {
+  readonly executorDb: () => DatabaseSync | undefined;
+  readonly oil: () => OilRuntime | undefined;
+  readonly oilRules: () => OilRulesRuntime | undefined;
+  readonly oilBinanceBinding: () => AccountBinding | undefined;
+  readonly platformBitgetAccountKey?: () => string | undefined;
+  readonly platformGateAccountKey?: () => string | undefined;
+  readonly cexWick: () => CexWickManager | undefined;
+  readonly apyx: () => ApyxManager | undefined;
+  readonly exdivArb: () => ExDivArbManager | undefined;
+  readonly crossEx: () => CrossExService | undefined;
+  readonly options: () => OptionsSupervisor | undefined;
+  readonly fundingbook: () => FundingBookManager | undefined;
+  /** 可选映射：将 fundingbook 账户名映射至真实交易所 accountKey（未映射时保留 <venue>:mainnet:<id>）。 */
+  readonly resolveFundingBookAccountKey?: (accountId: string, venue: string) => string | undefined;
+}
+
+export interface L205Wiring {
+  readonly arbiter: L205Arbiter;
+  readonly httpViews: {
+    snapshot(): unknown;
+    updateQuota(body: unknown): unknown;
+  };
+  readonly checkExternalNativeConflict: (symbol: string, venues: readonly Venue[]) => void;
+  readonly checkExternalExecutorConflict: (request: ExternalConflictCheck) => void;
+  readonly apyxPlatformConflictCheck: (accKey: string, symbol: string) => string | null;
+  readonly apyxPeerBusySymbols: () => ReadonlySet<string>;
+  readonly cexWickPeerBusySymbols: () => ReadonlySet<string>;
+  readonly exdivExternalOilConflicts: (symbols: readonly string[]) => string[];
+  readonly crossExCheck: (input: CrossExL205CheckInput) => (() => void) | void;
+  readonly optionsCheck: (input: OptionsL205OrderCheck) => (() => void) | void;
+  readonly fundingBookCheck: (orders: readonly FundingBookL205OrderCheck[]) => (() => void) | void;
+  close(): void;
+}
+
+interface LockJobRow {
+  resource: string;
+  jobJson: string | null;
+}
+
+interface ParsedLockResource {
+  venue: string;
+  accountKey: string;
+  symbol: string;
+}
+
+function parseLockResource(resource: string): ParsedLockResource | null {
+  const idx = resource.lastIndexOf(':');
+  if (idx <= 0) return null;
+  const prefix = resource.slice(0, idx).trim();
+  const symbol = resource.slice(idx + 1).trim();
+  if (!prefix || !symbol) return null;
+  const venue = normalizeL205Venue(prefix.split(':')[0] ?? '*');
+  return {
+    venue,
+    accountKey: normalizeL205AccountKey(venue, prefix),
+    symbol: normalizeL205Symbol(symbol, venue),
+  };
+}
+
+function parseJobMarket(jobJson: string | null): 'oil' | 'hynix' | 'goldoil' | 'native' | null {
+  if (!jobJson) return null;
+  const parsed = JSON.parse(jobJson) as { market?: unknown };
+  if (parsed.market === 'oil' || parsed.market === 'hynix' || parsed.market === 'goldoil' || parsed.market === 'native') {
+    return parsed.market;
+  }
+  return null;
+}
+
+function hasTable(db: DatabaseSync, tableName: string): boolean {
+  const row = db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name=?").get(tableName) as { ok?: number } | undefined;
+  return Boolean(row?.ok);
+}
+
+function readLockRows(db: DatabaseSync): LockJobRow[] {
+  if (!hasTable(db, 'locks')) return [];
+  const withJobs = hasTable(db, 'jobs');
+  const sql = withJobs
+    ? 'SELECT l.resource AS resource, j.json AS jobJson FROM locks l LEFT JOIN jobs j ON j.id = l.job_id'
+    : 'SELECT resource AS resource, NULL AS jobJson FROM locks';
+  const rows = db.prepare(sql).all() as Record<string, unknown>[];
+  return rows.map(row => ({
+    resource: typeof row.resource === 'string' ? row.resource : '',
+    jobJson: typeof row.jobJson === 'string' ? row.jobJson : null,
+  }));
+}
+
+function readMainnetAccountKeys(db: DatabaseSync): Map<string, string> {
+  const map = new Map<string, string>();
+  if (!hasTable(db, 'accounts')) return map;
+  const rows = db.prepare('SELECT venue, account_key FROM accounts WHERE environment = ?').all('mainnet') as Record<string, unknown>[];
+  for (const row of rows) {
+    if (typeof row.venue === 'string' && typeof row.account_key === 'string') {
+      map.set(normalizeL205Venue(row.venue), row.account_key);
+    }
+  }
+  return map;
+}
+
+interface ParsedNativeRule {
+  symbol: string;
+  venues: readonly string[] | 'all';
+}
+
+function parseNativeRuleRow(json: string): ParsedNativeRule {
+  const parsed = JSON.parse(json) as {
+    ticket?: { symbol?: unknown; longVenue?: unknown; shortVenue?: unknown };
+    pair?: { symbol?: unknown; longVenue?: unknown; shortVenue?: unknown };
+    symbol?: unknown;
+  };
+  const source = parsed.ticket ?? parsed.pair;
+  const venues: readonly string[] | 'all' = source
+    ? [source.longVenue, source.shortVenue].filter((v): v is string => typeof v === 'string' && v.trim().length > 0).map(normalizeL205Venue)
+    : 'all';
+  const rawSym = typeof source?.symbol === 'string'
+    ? source.symbol.trim().toUpperCase()
+    : typeof parsed.symbol === 'string'
+      ? parsed.symbol.trim().toUpperCase()
+      : '';
+  if (!rawSym) {
+    throw new Error('native_spread_rules 存在缺少 symbol 的活动规则（L205 fail-closed）');
+  }
+  return { symbol: normalizeL205Symbol(rawSym), venues };
+}
+
+interface OilRulesViewShape {
+  available?: boolean;
+  error?: string;
+  rules?: readonly {
+    config?: { market?: string; venue?: string };
+    live?: { enabled?: boolean; phase?: string; held?: unknown; pending?: unknown; job?: unknown } | null;
+  }[];
+}
+
+export function wireL205Arbiter(sources: L205WiringSources, options: L205ArbiterOptions = {}): L205Wiring {
+  const arbiter = createL205Arbiter(options);
+
+  const oilAccountKeyForVenue = (venue: string): string => {
+    const normVenue = normalizeL205Venue(venue);
+    const oilBinding = sources.oil()?.config.accounts.find(a => normalizeL205Venue(a.venue) === normVenue);
+    if (oilBinding) return accountKey(oilBinding);
+    if (normVenue === 'binance') {
+      const bn = sources.oilBinanceBinding();
+      if (bn) return accountKey(bn);
+    }
+    const db = sources.executorDb();
+    if (db) {
+      const mapped = readMainnetAccountKeys(db).get(normVenue);
+      if (mapped) return mapped;
+    }
+    return '*';
+  };
+
+  const resolveVenueAccountKey = (venue: string): string => {
+    const normVenue = normalizeL205Venue(venue);
+    const db = sources.executorDb();
+    if (db) {
+      const mapped = readMainnetAccountKeys(db).get(normVenue);
+      if (mapped) return mapped;
+    }
+    const oilAcc = oilAccountKeyForVenue(normVenue);
+    if (oilAcc !== '*') return oilAcc;
+    if (normVenue === 'bitget') {
+      const platBg = sources.platformBitgetAccountKey?.();
+      if (platBg) return platBg;
+    }
+    if (normVenue === 'gate') {
+      const platGate = sources.platformGateAccountKey?.();
+      if (platGate) return platGate;
+    }
+    return '*';
+  };
+
+  const resolveFundingAccountKey = (accountId: string, venue: string): string => {
+    const custom = sources.resolveFundingBookAccountKey?.(accountId, venue);
+    if (custom) return normalizeL205AccountKey(venue, custom);
+    return normalizeL205AccountKey(venue, accountId);
+  };
+
+  // 1. oil / hynix / goldoil 执行域提供方
+  arbiter.registerProvider({
+    module: 'oil',
+    coversModules: ['oil', 'hynix', 'goldoil'],
+    read(): L205ProviderReading {
+      const claims: L205Claim[] = [];
+      const db = sources.executorDb();
+      if (db) {
+        for (const row of readLockRows(db)) {
+          const parsed = parseLockResource(row.resource);
+          if (!parsed) continue;
+          const market = parseJobMarket(row.jobJson);
+          if (market === 'native') continue;
+          const subModule: L205ModuleKey = market ?? 'oil';
+          claims.push({
+            module: subModule,
+            venue: parsed.venue,
+            accountKey: parsed.accountKey,
+            symbol: parsed.symbol,
+            kind: 'lock',
+            reason: '执行器合约锁占用（含原油/海力士/金油在途或待人工处理任务）',
+          });
+        }
+      }
+      const oilRules = sources.oilRules();
+      if (oilRules) {
+        const view = oilRules.view() as OilRulesViewShape;
+        if (view.available === false) {
+          const affected: L205AffectedAccount[] = (sources.oil()?.config.accounts ?? []).map(acc => ({
+            venue: acc.venue,
+            accountKey: accountKey(acc),
+          }));
+          return {
+            status: 'degraded',
+            error: view.error ?? '原油/海力士自动规则库不可用（L205 fail-closed）',
+            affectedAccounts: affected,
+            claims,
+          };
+        }
+        for (const rule of view.rules ?? []) {
+          const live = rule.live;
+          if (!live || !(live.enabled || live.held || live.pending || live.job || live.phase === 'review')) continue;
+          const venue = rule.config?.venue ? normalizeL205Venue(rule.config.venue) : '*';
+          const accKey = venue === '*' ? '*' : oilAccountKeyForVenue(venue);
+          const subModule: L205ModuleKey = rule.config?.market === 'hynix' ? 'hynix' : 'oil';
+          const symbols = subModule === 'hynix' ? HYNIX_SYMBOLS : OIL_SYMBOLS;
+          for (const sym of symbols) {
+            claims.push({
+              module: subModule,
+              venue,
+              accountKey: accKey,
+              symbol: sym,
+              kind: 'rule',
+              reason: `${subModule === 'hynix' ? '海力士' : '原油'}实盘自动规则启用或持有未结仓位/待核对任务（L205 隔离）`,
+            });
+          }
+        }
+      }
+      return { status: 'ok', claims };
+    },
+  });
+
+  // 2. native-spread 执行域提供方
+  arbiter.registerProvider({
+    module: 'native-spread',
+    read(): L205ProviderReading {
+      const claims: L205Claim[] = [];
+      const db = sources.executorDb();
+      if (!db) return { status: 'ok', claims };
+      const accountsByVenue = readMainnetAccountKeys(db);
+      for (const row of readLockRows(db)) {
+        const parsed = parseLockResource(row.resource);
+        if (!parsed) continue;
+        const market = parseJobMarket(row.jobJson);
+        if (market !== 'native') continue;
+        claims.push({
+          venue: parsed.venue,
+          accountKey: parsed.accountKey,
+          symbol: parsed.symbol,
+          kind: 'lock',
+          reason: '原生跨所执行任务合约锁占用（L205 隔离）',
+        });
+      }
+      if (hasTable(db, 'native_spread_rules')) {
+        const rows = db.prepare('SELECT json FROM native_spread_rules WHERE ended = 0').all() as Record<string, unknown>[];
+        for (const row of rows) {
+          if (typeof row.json !== 'string') {
+            throw new Error('native_spread_rules 含非字符串记录（L205 fail-closed）');
+          }
+          const rule = parseNativeRuleRow(row.json);
+          const venues = rule.venues === 'all' ? ['*'] : rule.venues;
+          for (const venue of venues) {
+            const accKey = venue === '*' ? '*' : (accountsByVenue.get(venue) ?? oilAccountKeyForVenue(venue));
+            claims.push({
+              venue,
+              accountKey: accKey,
+              symbol: rule.symbol,
+              kind: 'rule',
+              reason: `原生跨所套利活动规则占用（同 ${venue} 账户 L205 隔离）`,
+            });
+          }
+        }
+      }
+      return { status: 'ok', claims };
+    },
+  });
+
+  // 3. cex-wick 执行域提供方
+  arbiter.registerProvider({
+    module: 'cex-wick',
+    read(): L205ProviderReading {
+      const wick = sources.cexWick();
+      if (!wick) return { status: 'ok', claims: [] };
+      const keys = wick.accountKeys();
+      const oilBin = sources.oilBinanceBinding();
+      const oilBinKey = oilBin ? accountKey(oilBin) : undefined;
+      const platBgKey = sources.platformBitgetAccountKey?.();
+      const platGateKey = sources.platformGateAccountKey?.();
+
+      const binAcc = keys.binance ?? (wick.usesOilBinance() ? oilBinKey : undefined);
+      const gateAcc = keys.gate ?? (wick.usesPlatformGate() ? platGateKey : undefined);
+      const bgAcc = keys.bitget ?? (wick.usesPlatformBitget() ? platBgKey : undefined);
+
+      const busy = wick.busySymbols();
+      const claims: L205Claim[] = [];
+      if (wick.usesOilBinance() || binAcc) {
+        for (const sym of busy.binance) {
+          claims.push({
+            venue: 'binance',
+            accountKey: binAcc ?? '*',
+            symbol: sym,
+            kind: 'order',
+            reason: `${normalizeL205Symbol(sym, 'binance')} 正在「CEX 接针」中使用同一 Binance 账户挂单或持仓（L205 隔离）`,
+          });
+        }
+      }
+      if (wick.usesPlatformGate() || gateAcc) {
+        for (const sym of busy.gate) {
+          claims.push({
+            venue: 'gate',
+            accountKey: gateAcc ?? '*',
+            symbol: sym,
+            kind: 'order',
+            reason: `${normalizeL205Symbol(sym, 'gate')} 正在「CEX 接针」中使用同一 Gate 账户挂单或持仓（L205 隔离）`,
+          });
+        }
+      }
+      if (wick.usesPlatformBitget() || bgAcc) {
+        for (const sym of busy.bitget) {
+          claims.push({
+            venue: 'bitget',
+            accountKey: bgAcc ?? '*',
+            symbol: sym,
+            kind: 'order',
+            reason: `${normalizeL205Symbol(sym, 'bitget')} 正在「CEX 接针」中使用同一 Bitget 账户挂单或持仓（L205 隔离）`,
+          });
+        }
+      }
+
+      if (wick.isStartingOrUnverified()) {
+        const affected: L205AffectedAccount[] = [];
+        if (wick.usesOilBinance() || binAcc) affected.push({ venue: 'binance', accountKey: binAcc ?? '*' });
+        if (wick.usesPlatformBitget() || bgAcc) affected.push({ venue: 'bitget', accountKey: bgAcc ?? '*' });
+        if (wick.usesPlatformGate() || gateAcc) affected.push({ venue: 'gate', accountKey: gateAcc ?? '*' });
+        if (affected.length > 0) {
+          return {
+            status: 'unknown',
+            error: 'CEX 接针正在初始化或异常降级后尚未核实同账户实盘占用（L205 隔离），请检查 CEX 接针状态后重试',
+            affectedAccounts: affected,
+            claims,
+          };
+        }
+      }
+      return { status: 'ok', claims };
+    },
+  });
+
+  // 4. apyx（STRC / Morpho）执行域提供方
+  arbiter.registerProvider({
+    module: 'apyx',
+    read(): L205ProviderReading {
+      const apyx = sources.apyx();
+      if (!apyx) return { status: 'ok', claims: [] };
+      const status = apyx.l205Status();
+      const oilBin = sources.oilBinanceBinding();
+      const boundKeys = status.accountKeys.length > 0
+        ? status.accountKeys
+        : (oilBin ? [accountKey(oilBin)] : []);
+      const claims: L205Claim[] = [];
+      for (const sym of status.busySymbols) {
+        if (boundKeys.length === 0) {
+          claims.push({
+            venue: 'binance',
+            accountKey: '*',
+            symbol: sym,
+            kind: 'position',
+            reason: `${normalizeL205Symbol(sym, 'binance')} 正在「Apyx 脱锚执行」中使用 Binance 账户对冲或挂单（L205 隔离）`,
+          });
+        } else {
+          for (const accKey of boundKeys) {
+            claims.push({
+              venue: 'binance',
+              accountKey: accKey,
+              symbol: sym,
+              kind: 'position',
+              reason: `${normalizeL205Symbol(sym, 'binance')} 正在「Apyx 脱锚执行」中使用同一 Binance 账户对冲或挂单（L205 隔离）`,
+            });
+          }
+        }
+      }
+      if (status.degradedReason) {
+        const affected: L205AffectedAccount[] = boundKeys.length > 0
+          ? boundKeys.map(k => ({ venue: 'binance', accountKey: k }))
+          : [{ venue: 'binance', accountKey: '*' }];
+        return {
+          status: 'degraded',
+          error: status.degradedReason,
+          affectedAccounts: affected,
+          claims,
+        };
+      }
+      return { status: 'ok', claims };
+    },
+  });
+
+  // 5. exdiv-arb 执行域提供方
+  arbiter.registerProvider({
+    module: 'exdiv-arb',
+    read(): L205ProviderReading {
+      const exdiv = sources.exdivArb();
+      if (!exdiv) return { status: 'ok', claims: [] };
+      const oilBin = sources.oilBinanceBinding();
+      const oilBinKey = oilBin ? accountKey(oilBin) : '*';
+      if (exdiv.degradedReason !== null) {
+        const affected: L205AffectedAccount[] = exdiv.usesOilBinance()
+          ? [{ venue: 'binance', accountKey: oilBinKey }]
+          : [{ venue: 'hl-xyz', accountKey: '*' }];
+        return {
+          status: 'degraded',
+          error: `除息套利状态库不可用（fail-closed）：${exdiv.degradedReason}`,
+          affectedAccounts: affected,
+          claims: [],
+        };
+      }
+      const claims: L205Claim[] = [];
+      if (exdiv.usesOilBinance()) {
+        for (const sym of exdiv.busySymbols()) {
+          claims.push({
+            venue: 'binance',
+            accountKey: oilBinKey,
+            symbol: sym,
+            kind: 'position',
+            reason: `${normalizeL205Symbol(sym, 'binance')} 正在「除息套利」中使用同一 Binance 账户持仓或待核对异常（L205 隔离）`,
+          });
+        }
+      }
+      return { status: 'ok', claims };
+    },
+  });
+
+  // 6. crossex（Gate / CrossEx 同 UID & KORU 标的占用）提供方
+  arbiter.registerProvider({
+    module: 'crossex',
+    read(): L205ProviderReading {
+      const crossEx = sources.crossEx();
+      if (!crossEx) return { status: 'ok', claims: [] };
+      const snap = crossEx.l205Claims();
+      if (!snap.configured || !snap.uid) return { status: 'ok', claims: [] };
+      const gateKey = normalizeL205AccountKey('gate', snap.uid);
+      const crossExKey = normalizeL205AccountKey('gate-crossex', snap.uid);
+      if (snap.blocked || snap.lockMissing) {
+        return {
+          status: snap.blocked ? 'degraded' : 'unknown',
+          error: snap.reason ?? 'CrossEx 账本或账户锁状态异常（L205 fail-closed）',
+          affectedAccounts: [
+            { venue: 'gate', accountKey: gateKey },
+            { venue: 'gate-crossex', accountKey: crossExKey },
+          ],
+          claims: [],
+        };
+      }
+      if (!snap.busy) return { status: 'ok', claims: [] };
+      const reason = snap.reason ?? 'CrossEx 持有 KORUUSDT 仓位或进行中任务（L205 隔离）';
+      const claims: L205Claim[] = [
+        { venue: 'gate', accountKey: gateKey, symbol: snap.symbol, kind: 'position', reason },
+        { venue: 'gate-crossex', accountKey: crossExKey, symbol: snap.symbol, kind: 'position', reason },
+      ];
+      return { status: 'ok', claims };
+    },
+  });
+
+  // 7. options（Bybit 永续对冲 & 活跃期权占用）提供方
+  arbiter.registerProvider({
+    module: 'options',
+    read(): L205ProviderReading {
+      const supervisor = sources.options();
+      if (!supervisor) return { status: 'ok', claims: [] };
+      const bybitAcc = normalizeL205AccountKey('bybit', supervisor.accountId);
+      const running = supervisor.running();
+      if (!running) {
+        return {
+          status: 'unknown',
+          error: '期权模块尚未启动成功，无法核实 Bybit 永续对冲占用（L205 fail-closed）',
+          affectedAccounts: [{ venue: 'bybit', accountKey: bybitAcc }],
+          claims: [],
+        };
+      }
+      const snap = running.engine.l205Claims();
+      const accKey = normalizeL205AccountKey('bybit', snap.uid);
+      const claims: L205Claim[] = snap.claims.map(item => ({
+        venue: item.venue,
+        accountKey: accKey,
+        symbol: item.symbol,
+        kind: item.kind,
+        reason: item.reason,
+      }));
+      if (snap.degraded) {
+        return {
+          status: 'degraded',
+          error: snap.degradedReason ?? '期权对账异常且存在未决永续对冲（L205 fail-closed）',
+          affectedAccounts: [{ venue: 'bybit', accountKey: accKey }],
+          claims,
+        };
+      }
+      return { status: 'ok', claims };
+    },
+  });
+
+  // 8. fundingbook（多所多账户活跃仓位/在途占用）提供方
+  arbiter.registerProvider({
+    module: 'fundingbook',
+    read(): L205ProviderReading {
+      const fb = sources.fundingbook();
+      if (!fb) return { status: 'ok', claims: [] };
+      const snap = fb.l205Claims();
+      if (snap.degraded) {
+        const affected: L205AffectedAccount[] = snap.accounts.map(account => ({
+          venue: account.venue,
+          accountKey: resolveFundingAccountKey(account.id, account.venue),
+        }));
+        return {
+          status: 'degraded',
+          error: snap.degradedReason ?? '资金费组合账本异常（L205 fail-closed）',
+          affectedAccounts: affected,
+          claims: [],
+        };
+      }
+      const claims: L205Claim[] = snap.claims.map(item => ({
+        venue: item.venue,
+        accountKey: resolveFundingAccountKey(item.accountId, item.venue),
+        symbol: item.symbol,
+        kind: item.kind,
+        reason: item.reason,
+      }));
+      return { status: 'ok', claims };
+    },
+  });
+
+  // ---- 对外冲突检查与配额仲裁钩子 ----
+
+  const checkExternalNativeConflict = (symbol: string, venues: readonly Venue[]): void => {
+    const normalized = normalizeL205Symbol(symbol);
+    for (const venue of venues) {
+      const accKey = resolveVenueAccountKey(venue);
+      const check = arbiter.checkSymbolConflict('native-spread', venue, accKey, normalized);
+      if (check.ok) continue;
+      if (check.blockerModule === 'cex-wick') {
+        if (check.failClosed) {
+          throw new ContractError(409, 'cex_wick_starting', check.reason ?? 'CEX 接针状态未核实（L205 隔离）');
+        }
+        throw new ContractError(409, 'cex_wick_busy', check.reason ?? `${normalized} 正在被 CEX 接针占用（L205 隔离）`);
+      }
+      if (check.blockerModule === 'apyx') {
+        throw new ContractError(409, 'apyx_busy', check.reason ?? `${normalized} 正在被 Apyx 占用（L205 隔离）`);
+      }
+      if (check.blockerModule === 'exdiv-arb') {
+        throw new ContractError(409, 'exdiv_arb_busy', check.reason ?? `${normalized} 正在被除息套利占用（L205 隔离）`);
+      }
+      throw new ContractError(409, 'l205_conflict', check.reason ?? `${normalized} 存在跨策略 L205 冲突`);
+    }
+  };
+
+  const checkExternalExecutorConflict = (request: ExternalConflictCheck): void => {
+    const requesterModule: L205ModuleKey = request.market === 'native' ? 'native-spread' : request.market;
+    // native 路径的标的冲突已由 checkExternalNativeConflict 保留专属错误码；oil/hynix/goldoil 在此统一拦截。
+    if (request.market !== 'native') {
+      for (const leg of request.legs) {
+        const check = arbiter.checkSymbolConflict(requesterModule, leg.venue, leg.accountKey, leg.symbol);
+        if (!check.ok) {
+          throw new ContractError(409, 'l205_conflict', check.reason ?? `${leg.symbol} 存在跨策略 L205 冲突`);
+        }
+      }
+    }
+    // 仅开仓检查名义配额（L084：减险平仓绝不受开仓配额阻断）
+    if (request.action !== 'open' || request.notionalUsd === null || !Number.isFinite(request.notionalUsd) || request.notionalUsd <= 0) {
+      return;
+    }
+    const uniqueLegs: { venue: Venue; accountKey: string; symbol: string }[] = [];
+    const seen = new Set<string>();
+    for (const leg of request.legs) {
+      const k = `${leg.venue}|${leg.accountKey}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      uniqueLegs.push(leg);
+    }
+    const batchItems = uniqueLegs.map(leg => ({
+      module: requesterModule,
+      venue: leg.venue,
+      accountKey: leg.accountKey,
+      notionalUsd: request.notionalUsd!,
+    }));
+    const batchCheck = arbiter.checkQuotasBatch(batchItems);
+    if (!batchCheck.ok) {
+      throw new ContractError(409, batchCheck.code, batchCheck.reason);
+    }
+    if (request.stage === 'confirm') {
+      const reserved: string[] = [];
+      try {
+        for (const leg of uniqueLegs) {
+          const r = arbiter.reserveQuota({
+            module: requesterModule,
+            venue: leg.venue,
+            accountKey: leg.accountKey,
+            symbol: leg.symbol,
+            notionalUsd: request.notionalUsd,
+            reason: `${requesterModule} confirm`,
+          });
+          if (!r.ok) {
+            throw new ContractError(409, r.code, r.reason);
+          }
+          reserved.push(r.reservationId);
+        }
+      } catch (error) {
+        for (const id of reserved) arbiter.releaseQuota(id);
+        throw error;
+      }
+    }
+  };
+
+  const apyxPlatformConflictCheck = (accKey: string, symbol: string): string | null => {
+    const check = arbiter.checkSymbolConflict('apyx', 'binance', accKey, symbol);
+    return check.ok ? null : (check.reason ?? `L205 冲突：${symbol} 被其他模块占用`);
+  };
+
+  const apyxPeerBusySymbols = (): ReadonlySet<string> => {
+    const oilBin = sources.oilBinanceBinding();
+    const binKey = oilBin ? accountKey(oilBin) : '*';
+    const res = arbiter.listBusySymbols('apyx', 'binance', binKey);
+    const busy = new Set<string>(res.symbols.keys());
+    if (res.failClosed) busy.add(APYX_HEDGE_SYMBOL);
+    const wick = sources.cexWick();
+    if (wick?.usesOilBinance() && wick.isStartingOrDegraded()) {
+      busy.add(APYX_HEDGE_SYMBOL);
+    }
+    return busy;
+  };
+
+  const cexWickPeerBusySymbols = (): ReadonlySet<string> => {
+    const oilBin = sources.oilBinanceBinding();
+    const binKey = oilBin ? accountKey(oilBin) : '*';
+    const res = arbiter.listBusySymbols('cex-wick', 'binance', binKey);
+    if (res.failClosed) {
+      throw new Error(res.failClosedReason ?? '平台 L205 仲裁器 Binance 状态未核实（fail-closed）');
+    }
+    return new Set<string>(res.symbols.keys());
+  };
+
+  const exdivExternalOilConflicts = (symbols: readonly string[]): string[] => {
+    const oilBin = sources.oilBinanceBinding();
+    const binKey = oilBin ? accountKey(oilBin) : '*';
+    const conflicts: string[] = [];
+    for (const sym of symbols) {
+      const check = arbiter.checkSymbolConflict('exdiv-arb', 'binance', binKey, sym);
+      if (!check.ok && check.reason) {
+        conflicts.push(check.reason);
+      }
+    }
+    return [...new Set(conflicts)];
+  };
+
+  const crossExCheck = (input: CrossExL205CheckInput): (() => void) | void => {
+    const gateAcc = normalizeL205AccountKey('gate', input.uid || '*');
+    const crossAcc = normalizeL205AccountKey('gate-crossex', input.uid || '*');
+    for (const [venue, acc] of [['gate', gateAcc], ['gate-crossex', crossAcc]] as const) {
+      const check = arbiter.checkSymbolConflict('crossex', venue, acc, input.symbol);
+      if (!check.ok) {
+        throw new ContractError(409, 'l205_conflict', check.reason ?? `CrossEx ${input.symbol} 存在跨策略 L205 冲突`);
+      }
+    }
+    if (input.action !== 'open' || input.notionalUsd === null || !Number.isFinite(input.notionalUsd) || input.notionalUsd <= 0) {
+      return;
+    }
+    if (input.reserve) {
+      const r = arbiter.reserveQuota({
+        module: 'crossex',
+        venue: 'gate',
+        accountKey: gateAcc,
+        symbol: input.symbol,
+        notionalUsd: input.notionalUsd,
+        reason: 'CrossEx 开仓批次',
+      });
+      if (!r.ok) throw new ContractError(409, r.code, r.reason);
+      return () => { arbiter.releaseQuota(r.reservationId); };
+    }
+    const q = arbiter.checkQuotaAvailable({
+      module: 'crossex',
+      venue: 'gate',
+      accountKey: gateAcc,
+      notionalUsd: input.notionalUsd,
+    });
+    if (!q.ok) throw new ContractError(409, q.code, q.reason);
+  };
+
+  const optionsCheck = (input: OptionsL205OrderCheck): (() => void) | void => {
+    const bybitAcc = normalizeL205AccountKey('bybit', input.accountId || '*');
+    const check = arbiter.checkSymbolConflict('options', 'bybit', bybitAcc, input.symbol);
+    if (!check.ok) {
+      throw new ContractError(409, 'l205_conflict', check.reason ?? `期权 ${input.symbol} 存在跨策略 L205 冲突`);
+    }
+    if (input.action !== 'open' || input.notionalUsd === null || !Number.isFinite(input.notionalUsd) || input.notionalUsd <= 0) {
+      return;
+    }
+    if (input.reserve) {
+      const r = arbiter.reserveQuota({
+        module: 'options',
+        venue: 'bybit',
+        accountKey: bybitAcc,
+        symbol: input.symbol,
+        notionalUsd: input.notionalUsd,
+        reason: '期权永续对冲',
+      });
+      if (!r.ok) throw new ContractError(409, r.code, r.reason);
+      return () => { arbiter.releaseQuota(r.reservationId); };
+    }
+    const q = arbiter.checkQuotaAvailable({
+      module: 'options',
+      venue: 'bybit',
+      accountKey: bybitAcc,
+      notionalUsd: input.notionalUsd,
+    });
+    if (!q.ok) throw new ContractError(409, q.code, q.reason);
+  };
+
+  const fundingBookCheck = (orders: readonly FundingBookL205OrderCheck[]): (() => void) | void => {
+    for (const order of orders) {
+      const acc = resolveFundingAccountKey(order.accountId, order.venue);
+      const check = arbiter.checkSymbolConflict('fundingbook', order.venue, acc, order.symbol);
+      if (!check.ok) {
+        throw new ContractError(409, 'l205_conflict', check.reason ?? `资金费组合 ${order.symbol} 存在跨策略 L205 冲突`);
+      }
+    }
+    const openOrders = orders.filter(o => o.action === 'open' && Number.isFinite(o.notionalUsd) && o.notionalUsd > 0);
+    if (openOrders.length === 0) return;
+    const reserved: string[] = [];
+    try {
+      for (const order of openOrders) {
+        const acc = resolveFundingAccountKey(order.accountId, order.venue);
+        const r = arbiter.reserveQuota({
+          module: 'fundingbook',
+          venue: order.venue,
+          accountKey: acc,
+          symbol: order.symbol,
+          notionalUsd: order.notionalUsd,
+          reason: `资金费组合调仓 ${order.accountId}`,
+        });
+        if (!r.ok) throw new ContractError(409, r.code, r.reason);
+        reserved.push(r.reservationId);
+      }
+    } catch (error) {
+      for (const id of reserved) arbiter.releaseQuota(id);
+      throw error;
+    }
+    return () => {
+      for (const id of reserved) arbiter.releaseQuota(id);
+    };
+  };
+
+  return {
+    arbiter,
+    httpViews: {
+      snapshot: () => arbiter.snapshot(),
+      updateQuota: body => arbiter.updateQuotaFromHttp(body),
+    },
+    checkExternalNativeConflict,
+    checkExternalExecutorConflict,
+    apyxPlatformConflictCheck,
+    apyxPeerBusySymbols,
+    cexWickPeerBusySymbols,
+    exdivExternalOilConflicts,
+    crossExCheck,
+    optionsCheck,
+    fundingBookCheck,
+    close: () => arbiter.close(),
+  };
+}

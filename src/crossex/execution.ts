@@ -22,6 +22,8 @@ export interface Runtime {
   cancelMaker: (intent: Intent, orderId: string) => Promise<void>;
   stopping: () => boolean;
   stopMaker?: () => void;
+  /** 可选平台级 L205 发单前仲裁检查钩子（仅开仓批次触发，返回可选配额释放回调）。 */
+  checkL205BeforeOpen?: (plan: Job['plan'], notionalUsd: number | null) => (() => void) | void;
 }
 
 export function transition(state: Ledger, status: Job['status'], message: string, now: number) {
@@ -297,6 +299,7 @@ export async function executeBatch(runtime: Runtime) {
       throw conflict('本次确认已满 24 小时或时钟异常，已暂停。继续执行须重新确认');
     }
   };
+  let releaseL205Quota: (() => void) | undefined;
   try {
     requireWindow();
     if (book.state.inBatch || job.pending) throw conflict('上批尚未结清');
@@ -311,6 +314,11 @@ export async function executeBatch(runtime: Runtime) {
       return;
     }
     if (price.errors.length || !price.gateLimit || !price.shortLimit) throw conflict(price.errors[0] ?? '本批未取得保护价');
+    if (!closing && runtime.checkL205BeforeOpen) {
+      const est = Number(new D(price.next).times(price.gateLimit).toFixed(2));
+      const releaseFn = runtime.checkL205BeforeOpen(plan, Number.isFinite(est) && est > 0 ? est : null);
+      if (typeof releaseFn === 'function') releaseL205Quota = releaseFn;
+    }
     if (plan.mode === 'rpi') {
       const outcome = await executeRpi(runtime, price, () => {
         requireWindow();
@@ -381,5 +389,9 @@ export async function executeBatch(runtime: Runtime) {
     const reason = error instanceof ContractError ? error.message : '账户、盘口或委托暂时无法核实';
     if (book.state.inBatch) book.update(s => transition(s, 'review', reason + '。请核对实际持仓和未决委托', now()));
     else if (sameJob()) book.update(s => transition(s, 'paused', reason, now()));
+  } finally {
+    if (releaseL205Quota && !book.state.inBatch) {
+      try { releaseL205Quota(); } catch { /* best effort */ }
+    }
   }
 }

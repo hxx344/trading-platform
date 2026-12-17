@@ -10,7 +10,7 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { openStore } from '../store.ts';
-import { createExecutor, type Executor } from '../executor.ts';
+import { createExecutor, type Executor, type ExternalConflictCheck } from '../executor.ts';
 import { DATABASE_FILES, assertDedicatedDataDir, claimDataDirEnvironment } from '../data-dir.ts';
 import { openSessionStore, sessionEpoch } from '../sessions.ts';
 import { AsterClient, RequestBudget } from '../aster/client.ts';
@@ -85,7 +85,6 @@ import { ASSET_DB_FILE } from '../asset/db.ts';
 import { assetModule } from '../asset/module.ts';
 import { monitorModules } from '../monitor/module.ts';
 import { fundingBookModule } from '../fundingbook/module.ts';
-import { APYX_HEDGE_SYMBOL } from '../apyx/contracts.ts';
 import { apyxModule } from '../apyx/module.ts';
 import { crossExModule } from '../crossex/module.ts';
 import { openCrossEx } from '../crossex/service.ts';
@@ -128,7 +127,8 @@ import { HEALTH_TICK_MS, createHealthWatch, type HealthWatch } from './health-wa
 import { DEPENDENCY_HISTORY_FILE, historyOpenError, openDependencyHistory, unavailableHistory, type DependencyHistory } from './dependency-history.ts';
 import { createObservabilityWiring } from './obs-wiring.ts';
 import { openMev, type MevOptions } from './mev.ts';
-import { openFundingBook, perpetualSource } from './fundingbook.ts';
+import { openFundingBook, perpetualSource, type FundingBookManager } from './fundingbook.ts';
+import { wireL205Arbiter } from './l205-wiring.ts';
 import { openApyx, resolveLiveEthPriceUsd, type ApyxServiceOptions } from './apyx.ts';
 import { openCapYt, type CapYtServiceOptions } from './cap-yt.ts';
 import { openTokenRegime, type TokenRegimeServiceOptions } from './token-regime.ts';
@@ -202,7 +202,7 @@ function nativeVenueMarket(market: VenueMarketSource): NativeVenueMarket {
 }
 
 /** Builds the connectors and the executor on an open store and takes the writer lease. */
-export async function wireService(config: ServiceConfig, secrets: ServiceSecrets, store: ReturnType<typeof openStore>, { fetchImpl, now = Date.now, log = (line: string) => process.stderr.write(`${line}\n`), leaseWaitMs = LEASE_WAIT_MS, oil, getOilRules, variationalConnector, hyperliquidConnector, venueConnectors = [], enableNativeSpreads, syncVariationalAccount, syncHyperliquidAccount, syncVenueAccounts, configuredExternalVenues, checkExternalNativeConflict, fundingQuote }: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response>; now?: () => number; log?: (line: string) => void; leaseWaitMs?: number; oil?: OilRuntime; getOilRules?: () => OilRulesRuntime | undefined; variationalConnector?: VenueConnector; hyperliquidConnector?: VenueConnector; venueConnectors?: readonly VenueConnector[]; enableNativeSpreads?: boolean; syncVariationalAccount?: (executor: Executor) => void; syncHyperliquidAccount?: (executor: Executor) => void; syncVenueAccounts?: (executor: Executor) => void; configuredExternalVenues?: () => readonly Venue[]; fundingQuote?: FundingQuoteReader; checkExternalNativeConflict?: (symbol: string, venues: readonly Venue[]) => void } = {}): Promise<ServiceWiring> {
+export async function wireService(config: ServiceConfig, secrets: ServiceSecrets, store: ReturnType<typeof openStore>, { fetchImpl, now = Date.now, log = (line: string) => process.stderr.write(`${line}\n`), leaseWaitMs = LEASE_WAIT_MS, oil, getOilRules, variationalConnector, hyperliquidConnector, venueConnectors = [], enableNativeSpreads, syncVariationalAccount, syncHyperliquidAccount, syncVenueAccounts, configuredExternalVenues, checkExternalNativeConflict, checkExternalConflict, fundingQuote }: { fetchImpl?: (url: string, init: RequestInit) => Promise<Response>; now?: () => number; log?: (line: string) => void; leaseWaitMs?: number; oil?: OilRuntime; getOilRules?: () => OilRulesRuntime | undefined; variationalConnector?: VenueConnector; hyperliquidConnector?: VenueConnector; venueConnectors?: readonly VenueConnector[]; enableNativeSpreads?: boolean; syncVariationalAccount?: (executor: Executor) => void; syncHyperliquidAccount?: (executor: Executor) => void; syncVenueAccounts?: (executor: Executor) => void; configuredExternalVenues?: () => readonly Venue[]; fundingQuote?: FundingQuoteReader; checkExternalNativeConflict?: (symbol: string, venues: readonly Venue[]) => void; checkExternalConflict?: (request: ExternalConflictCheck) => void } = {}): Promise<ServiceWiring> {
   const budget = new RequestBudget({ ...config.budget, now });
   const client = new AsterClient({ budget, ...(fetchImpl ? { fetchImpl } : {}) });
   // With oil or Variational / screener, enable native spreads and register available connectors.
@@ -214,6 +214,7 @@ export async function wireService(config: ServiceConfig, secrets: ServiceSecrets
       ...hooks, funding: pair => fundingQuote ? fundingSignal(pair, fundingQuote, now()) : null,
     }) } : {}),
     ...(checkExternalNativeConflict ? { checkExternalNativeConflict } : {}),
+    ...(checkExternalConflict ? { checkExternalConflict } : {}),
     checkHynixRebalance(venue, key, held) {
       const rules = getOilRules?.();
       if (!rules) throw new ContractError(503, 'rules_unavailable', '无法核对海力士规则持仓，暂不能手动调平');
@@ -435,6 +436,35 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
   let readNewsFlash: (() => Promise<FlashView | null>) | null = null;
   const newsEnabled = config.news !== false && newsOptions !== undefined;
   let options: OptionsSupervisor | undefined;
+  let storeRef: ReturnType<typeof openStore> | undefined;
+  let oilRules: OilRulesRuntime | undefined;
+  let cexWick: CexWickManager | undefined;
+  let apyxRef: ReturnType<typeof openApyx> | undefined;
+  let crossExRef: ReturnType<typeof openCrossEx> | undefined;
+  let exdivArb: ExDivArbManager | undefined;
+  let fundingbookRef: FundingBookManager | undefined;
+  let bitgetAccountRef: ReturnType<typeof createBitgetAccount> | undefined;
+  let gateAccountRef: ReturnType<typeof createGateAccount> | undefined;
+  const l205 = wireL205Arbiter({
+    executorDb: () => storeRef?.db,
+    oil: () => oil,
+    oilRules: () => oilRules,
+    oilBinanceBinding: () => oil?.config.accounts.find(a => a.venue === 'binance'),
+    platformBitgetAccountKey: () => {
+      const creds = bitgetAccountRef?.credentials();
+      return creds ? `bitget:mainnet:${creds.userId}` : undefined;
+    },
+    platformGateAccountKey: () => {
+      const uid = gateAccountRef?.activeIdentities()[0]?.userId;
+      return uid ? `gate:mainnet:${uid}` : undefined;
+    },
+    cexWick: () => cexWick,
+    apyx: () => apyxRef,
+    exdivArb: () => exdivArb,
+    crossEx: () => crossExRef,
+    options: () => options,
+    fundingbook: () => fundingbookRef,
+  }, { dir, log: line => process.stderr.write(`${line}\n`) });
   try {
     options = config.options ? createOptionsSupervisor(config.options, secrets.bybitOptions, dir,
       {
@@ -443,18 +473,20 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
         ...(optionsPreflightMs === undefined ? {} : { preflightTimeoutMs: optionsPreflightMs }),
         ...(optionsRetryMs === undefined ? {} : { retryMs: optionsRetryMs }),
         aiRunner: gatedOptionsAiRunner,
+        checkL205Order: l205.optionsCheck,
         ...(newsEnabled ? { readNewsFlash: () => readNewsFlash ? readNewsFlash() : Promise.resolve(null) } : {}),
       },
       { notify: text => { if (optionsNotify) optionsNotify(text); else optionsEarly.push(text); }, log: line => process.stderr.write(`${line}\n`) }) : undefined;
     await options?.start();
-  } catch (error) { oil?.locks.release(); throw error; }
+  } catch (error) { l205.close(); oil?.locks.release(); throw error; }
   const stopOptions = (): Promise<void> => options ? options.stop() : Promise.resolve();
   const releaseOil = () => {
+    l205.close();
     oil?.locks.release();
     return Promise.allSettled([stopOptions()]);
   };
   let store: ReturnType<typeof openStore>;
-  try { store = openStore(join(dir, DATABASE_FILES.mainnet)); } catch (error) { releaseOil(); throw error; }
+  try { store = openStore(join(dir, DATABASE_FILES.mainnet)); storeRef = store; } catch (error) { releaseOil(); throw error; }
   let monitor: MonitorRuntime | null = null, monitorError: string | null = null;
   let observation: ReturnType<typeof prepareObserverModules>;
   try {
@@ -516,15 +548,10 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
     },
   });
   let wiring: ServiceWiring;
-  let oilRules: OilRulesRuntime | undefined;
-  let cexWick: CexWickManager | undefined;
-  let apyxRef: ReturnType<typeof openApyx> | undefined;
   // The asset ledger is opened before the Cap YT module; it reads the accrued $CAP through this once that module is up.
   let capYtRef: ReturnType<typeof openCapYt> | undefined;
   let tokenRegimeRef: ReturnType<typeof openTokenRegime> | undefined;
   let fundingArbRef: ReturnType<typeof openFundingArb> | undefined;
-  let crossExRef: ReturnType<typeof openCrossEx> | undefined;
-  let exdivArb: ExDivArbManager | undefined;
   let hlXyzAccountRef: ReturnType<typeof createHlXyzAccount> | undefined;
   // Hyperliquid 下单账户（docs/native-spread.md《Hyperliquid 场所》）：私钥只在执行进程的数据目录与内存里。
   const hyperliquidMarket = createHyperliquidMarket(hyperliquidFetch ? { fetchImpl: hyperliquidFetch } : {});
@@ -650,6 +677,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
       cexWick?.notifyPlatformBitgetChanged();
     },
   });
+  bitgetAccountRef = bitgetAccount;
   const bitgetConnector = createBitgetConnector({ credentials: bitgetAccount.credentials, market: bitgetMarket, ...(bitgetFetch ? { fetchImpl: bitgetFetch } : {}) });
   // Gate 经典 USDT 永续账户：与「CEX 接针」严格互斥（不共享同一 Gate UID 或 API Key）。
   const gateMarket = createGateMarket(gateFetch ? { fetchImpl: gateFetch } : {});
@@ -673,6 +701,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
       return null;
     },
   });
+  gateAccountRef = gateAccount;
   const gateConnector = createGateConnector({ credentials: gateAccount.credentials, market: gateMarket, ...(gateFetch ? { fetchImpl: gateFetch } : {}) });
   // Lighter 主网（USDC）与 Lighter RH（USDG）独立账户与连接器（签名器下沉至 src/core/lighter-signer.ts）。
   const lighterMarket = createLighterMarket({ venue: 'lighter', ...(lighterFetch ? { fetchImpl: lighterFetch } : {}) });
@@ -765,42 +794,8 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
         rhLighterAccount.syncTradingAccount();
         hlXyzAccount.syncTradingAccount();
       },
-      checkExternalNativeConflict: (symbol: string, venues: readonly Venue[]) => {
-        const sym = symbol.trim().toUpperCase();
-        const normalized = sym.endsWith('USDT') ? sym : `${sym}USDT`;
-        if (venues.includes('binance')) {
-          if (cexWick?.usesOilBinance()) {
-            if (cexWick.isStartingOrUnverified()) {
-              throw new ContractError(409, 'cex_wick_starting', 'CEX 接针正在初始化或异常降级后尚未核实同账户实盘占用（L205 隔离），请检查 CEX 接针状态后重试');
-            }
-            const busy = cexWick.busySymbols().binance;
-            if (busy.has(sym) || busy.has(normalized)) {
-              throw new ContractError(409, 'cex_wick_busy', `${normalized} 正在「CEX 接针」中使用同一 Binance 账户挂单或持仓（L205 隔离），请先在 CEX 接针页暂停或平仓`);
-            }
-          }
-          if (apyxRef) {
-            const apyxBusy = apyxRef.busySymbols();
-            if (apyxBusy.has(sym) || apyxBusy.has(normalized)) {
-              throw new ContractError(409, 'apyx_busy', `${normalized} 正在「Apyx 脱锚执行」中使用同一 Binance 账户对冲或挂单（L205 隔离），请先在 Apyx 页面停止实盘并平仓`);
-            }
-          }
-        }
-        if (venues.includes('bitget') && cexWick?.usesPlatformBitget()) {
-          if (cexWick.isStartingOrUnverified()) {
-            throw new ContractError(409, 'cex_wick_starting', 'CEX 接针正在初始化或异常降级后尚未核实复用 Bitget 账户占用（L205 隔离），请检查 CEX 接针状态后重试');
-          }
-          const busy = cexWick.busySymbols().bitget;
-          if (busy.has(sym) || busy.has(normalized)) {
-            throw new ContractError(409, 'cex_wick_busy', `${normalized} 正在「CEX 接针」中使用同一平台 Bitget 账户挂单或持仓（L205 隔离），请先在 CEX 接针页暂停或平仓`);
-          }
-        }
-        if (exdivArb?.usesOilBinance()) {
-          const exdivBusy = exdivArb.busySymbols();
-          if (exdivBusy.has(sym) || exdivBusy.has(normalized)) {
-            throw new ContractError(409, 'exdiv_arb_busy', `${normalized} 正在「除息套利」中使用同一 Binance 账户持仓或待核对异常（L205 隔离），请先在除息套利页平仓或解除异常`);
-          }
-        }
-      },
+      checkExternalNativeConflict: l205.checkExternalNativeConflict,
+      checkExternalConflict: l205.checkExternalExecutorConflict,
     });
   }
   catch (error) { store.close(); releaseOil(); throw error; }
@@ -1007,7 +1002,8 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
     ],
   }, dir, mevOptions ?? {}, { log: line => process.stderr.write(`${line}\n`), notify: (key, text) => notifier.notifyOnce(key, text, mevCategory(text)) });
   // 资金费组合（docs/fundingbook.md）：默认不启用；启用后只读公开行情、记模拟盘。打不开库只停用本模块。
-  const fundingbook = openFundingBook(dir, perpetualSource(() => monitor?.perpetual), {}, { log: line => process.stderr.write(`${line}\n`) });
+  const fundingbook = openFundingBook(dir, perpetualSource(() => monitor?.perpetual), { checkL205Order: l205.fundingBookCheck }, { log: line => process.stderr.write(`${line}\n`) });
+  fundingbookRef = fundingbook;
   // Deribit 期权 IV 监控（docs/options.md）与 Apyx 监控飞书告警共用行情告警机器人（feishuMonitor 优先，回落主告警机器人 feishu）。
   const monitorRobot = secrets.feishuMonitor && monitorOutbox
     ? {
@@ -1048,17 +1044,8 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
         ...(oilBinanceConnector && oilBinanceBinding ? { binance: oilBinanceConnector, binanceBinding: oilBinanceBinding } : {}),
         otherWallets: () => [...asterWallets, ...(mev.operatorAddress() ? [mev.operatorAddress()!] : []), ...(exdivArb?.hlSignerAddresses() ?? [])],
         ...(oilBinanceKey ? { readLocalL205: () => readLocalVenueL205(store.db, oilBinanceKey, 'binance') } : {}),
-        peerBusySymbols: () => {
-          const busy = new Set<string>();
-          if (cexWick?.usesOilBinance()) {
-            for (const s of cexWick.busySymbols().binance) busy.add(s);
-            if (cexWick.isStartingOrDegraded()) busy.add(APYX_HEDGE_SYMBOL);
-          }
-          if (exdivArb?.usesOilBinance()) {
-            for (const s of exdivArb.busySymbols()) busy.add(s);
-          }
-          return busy;
-        },
+        peerBusySymbols: l205.apyxPeerBusySymbols,
+        platformConflictCheck: l205.apyxPlatformConflictCheck,
         ...apyxOptions,
       }, {
         log: line => process.stderr.write(`${line}\n`),
@@ -1152,13 +1139,8 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
     bitgetMarket,
     otherBinanceApiKeys: () => (oilBinanceCredentials ? [oilBinanceCredentials.apiKey] : []),
     otherGateIdentities: () => gateAccount.activeIdentities(),
-    peerBusySymbols: () => {
-      const busy = new Set<string>(apyx ? apyx.busySymbols() : []);
-      if (exdivArb?.usesOilBinance()) {
-        for (const s of exdivArb.busySymbols()) busy.add(s);
-      }
-      return busy;
-    },
+    peerBusySymbols: l205.cexWickPeerBusySymbols,
+    platformL205Arbiter: l205.arbiter,
     executorDb: store.db,
   }, dir, {
     ...(oilFetch ?? fetchImpl ? { fetchImpl: oilFetch ?? fetchImpl } : {}),
@@ -1181,33 +1163,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
       ...(mev.operatorAddress() ? [mev.operatorAddress()!] : []),
       ...(apyxRef?.walletAddresses() ?? []),
     ],
-    externalOilConflicts: symbols => {
-      const conflicts: string[] = [];
-      if (oilBinanceKey) {
-        const local = readLocalVenueL205(store.db, oilBinanceKey, 'binance');
-        for (const sym of symbols) {
-          const reason = local.get(sym);
-          if (reason) conflicts.push(`${sym} 正在被执行器/原生跨所占用（${reason}）`);
-        }
-      }
-      if (cexWick?.usesOilBinance()) {
-        if (cexWick.isStartingOrUnverified()) {
-          conflicts.push('CEX 接针正在初始化或状态未核实');
-        } else {
-          const wickBusy = cexWick.busySymbols().binance;
-          for (const sym of symbols) {
-            if (wickBusy.has(sym)) conflicts.push(`${sym} 正在被 CEX 接针占用`);
-          }
-        }
-      }
-      if (apyxRef) {
-        const apyxBusy = apyxRef.busySymbols();
-        for (const sym of symbols) {
-          if (apyxBusy.has(sym)) conflicts.push(`${sym} 正在被 Apyx 脱锚执行占用`);
-        }
-      }
-      return conflicts;
-    },
+    externalOilConflicts: l205.exdivExternalOilConflicts,
     log: line => process.stderr.write(`${line}\n`),
     notify: (category, text) => notifier.notify(text, category),
     ...exdivArbOptions,
@@ -1347,7 +1303,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
       monitor, marketClient ? signal => readFundingRankingSnapshot(marketClient, signal) : undefined,
     );
     const when = (active: unknown) => active ? 'required' : 'absent';
-    if (config.crossExKoru !== false) crossEx = openCrossEx({ dir, assertWriter: executor.assertWriter });
+    if (config.crossExKoru !== false) crossEx = openCrossEx({ dir, assertWriter: executor.assertWriter, checkL205: l205.crossExCheck });
     crossExRef = crossEx;
     const crossExLifecycle = when(crossEx);
     const newsLifecycle = when(config.news !== false && newsOptions);
@@ -1537,6 +1493,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
           return answer.status === 200 ? answer.body : null;
         } } : {}) }),
       ...(updates ? { update: updates } : {}),
+      l205: l205.httpViews,
     },
     ...(importDir ? { imports: { submit: (body: unknown) => { guardModuleSwitch(body, modules ?? [], boundModules.probes); return submitImportRequest(importDir, body); }, latest: () => readImportResult(importDir),
       ...(socketPath !== undefined ? { legacyUpdate: () => legacyUpdateJob(importDir) } : {}) } } : {}),

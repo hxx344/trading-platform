@@ -12,7 +12,7 @@ import { conflict, digest, openLedger, venues, type Command, type Ledger } from 
 import { createMarket, type MarketFeed } from './market.ts';
 import { leverageCheck, pricePlan } from './pricing.ts';
 import { recoverRpi } from './rpi.ts';
-import type { Account, Credentials, Preview, Receipt, ShortVenue, State } from './types.ts';
+import type { Account, Credentials, Preview, Receipt, ShortVenue, State, Venue } from './types.ts';
 
 const fingerprint = ({ key, secret }: Credentials) => digest(JSON.stringify([key, secret]));
 const sessionScope = (subject: string) => digest('crossex:page:' + subject);
@@ -23,6 +23,24 @@ const options = {
   'settle-leverage': ['pendingRequestId', 'uid', 'observed'], start: ['previewId'], control: ['jobId', 'action'],
 };
 export type Operation = keyof typeof options;
+export interface CrossExL205CheckInput {
+  readonly action: 'open' | 'close';
+  readonly uid: string;
+  readonly venues: readonly Venue[];
+  readonly symbol: 'KORUUSDT';
+  readonly notionalUsd: number | null;
+  readonly reserve: boolean;
+}
+export interface CrossExL205Snapshot {
+  readonly configured: boolean;
+  readonly uid: string | null;
+  readonly blocked: boolean;
+  readonly lockMissing: boolean;
+  readonly busy: boolean;
+  readonly venues: readonly Venue[];
+  readonly symbol: 'KORUUSDT';
+  readonly reason: string | null;
+}
 export interface ServiceOptions {
   dir: string;
   assertWriter: () => void;
@@ -31,6 +49,8 @@ export interface ServiceOptions {
   clientFactory?: typeof createClient;
   holdLocks?: typeof holdAccountLocks;
   pause?: Runtime['pause'];
+  /** 可选平台级 L205 发单前仲裁检查钩子（只读冲突核对 + 可选配额预留）。 */
+  checkL205?: (input: CrossExL205CheckInput) => (() => void) | void;
 }
 export interface CrossExLocalSnapshot {
   readonly now: number;
@@ -55,7 +75,7 @@ export interface CrossExLocalSnapshot {
   readonly notice: string | null;
 }
 
-export function openCrossEx({ dir, assertWriter, now = Date.now, market = createMarket(), clientFactory = createClient, holdLocks = holdAccountLocks, pause }: ServiceOptions) {
+export function openCrossEx({ dir, assertWriter, now = Date.now, market = createMarket(), clientFactory = createClient, holdLocks = holdAccountLocks, pause, checkL205 }: ServiceOptions) {
   let wakeup: (() => void) | undefined;
   function wake() {
     wakeup?.();
@@ -118,11 +138,17 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       guard();
     }, book.state.binding!.uid);
   }
+  const guardL205Open = (short: ShortVenue, notionalUsd: number | null, reserve: boolean): (() => void) | void => {
+    if (!checkL205) return;
+    const uid = book.state.binding?.uid ?? held?.uid ?? '';
+    return checkL205({ action: 'open', uid, venues: ['GATE', short], symbol: 'KORUUSDT', notionalUsd, reserve });
+  };
   const reads = privateReads(book);
   const runtime: Runtime = {
     book, market, client, now, reads,
     pause: pause ?? (ms => context ? context.pause(ms) : new Promise(resolve => setTimeout(resolve, ms))),
     stopping: () => stopping || Boolean(context?.stopped()),
+    ...(checkL205 ? { checkL205BeforeOpen: (plan, notionalUsd) => guardL205Open(plan.short, notionalUsd, true) } : {}),
     // During drain only this exact cancellation is authorized. The writer and account lock
     // are still required, even after a disk failure or the stop signal.
     async cancelMaker(intent, orderId) {
@@ -409,6 +435,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           }
           if (body.revision !== book.revision) throw conflict('暂停后任务已变化，请重新确认继续执行');
           requirePlan(s, account, job.plan, now(), job.done, job.startOwned ?? '0');
+          if (job.plan.action === 'open') guardL205Open(job.plan.short, null, false);
         }
         const status = resume ? 'running' : action === 'pause' ? 'paused' : 'stopped';
         const message = resume ? '已恢复，将重新检查两腿' : (action === 'pause' ? '已暂停' : '已停止') + '，在途批次仍须核对';
@@ -458,8 +485,14 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         if (s.leverage && item.view.plan.action !== 'close') throw conflict('杠杆变更结果待核对，暂不能开仓');
         confirmMode(item.view.plan.mode);
         connected();
-        if (item.view.plan.action === 'open' && (!matched(s.owned, item.view.plan.short) || !new D(s.owned.GATE).eq(item.view.account.positions.GATE))) {
-          throw conflict('持仓状态已变化，请重新预览');
+        if (item.view.plan.action === 'open') {
+          if (!matched(s.owned, item.view.plan.short) || !new D(s.owned.GATE).eq(item.view.account.positions.GATE)) {
+            throw conflict('持仓状态已变化，请重新预览');
+          }
+          const est = item.view.pricing.gateLimit
+            ? Number(new D(item.view.plan.slice).times(item.view.pricing.gateLimit).toFixed(2))
+            : null;
+          guardL205Open(item.view.plan.short, est !== null && Number.isFinite(est) && est > 0 ? est : null, false);
         }
         const jobId = randomUUID(), at = now();
         return accept({ message: '已受理，将在每批发送前重新核对', jobId }, draft => {
@@ -652,8 +685,42 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       notice: isBlocked ? '执行账本暂不可写，已拦截所有新委托，恢复后须人工核对' : s.notice,
     };
   }
+  /** 纯本地同步只读 L205 占用声明（供平台级 L205 仲裁器查询，0 外网请求）。 */
+  function l205Claims(): CrossExL205Snapshot {
+    const s = book.state;
+    const isBlocked = blocked();
+    const uid = s.binding?.uid ?? null;
+    const lockMissing = Boolean(uid) && (!held || held.uid !== uid);
+    const hasBusy = isBlocked || working || Boolean(commanding) || active(s) || Boolean(s.leverage) || !isFlat(s.owned);
+    const activeVenues = new Set<Venue>();
+    if (hasBusy && uid) {
+      activeVenues.add('GATE');
+      for (const venue of venues) {
+        if (!new D(s.owned[venue]).isZero()) activeVenues.add(venue);
+      }
+      if (s.job?.plan.short) activeVenues.add(s.job.plan.short);
+      if (s.leverage?.venue) activeVenues.add(s.leverage.venue);
+    }
+    const reasonText = isBlocked
+      ? 'CrossEx 执行账本不可写，无法确认 KORUUSDT 持仓与在途委托（fail-closed）'
+      : lockMissing
+        ? 'CrossEx 未取得本机同 UID 账户锁，状态未核实（fail-closed）'
+        : hasBusy
+          ? 'CrossEx 持有 KORUUSDT 仓位、进行中任务或待核实杠杆操作（L205 隔离）'
+          : null;
+    return {
+      configured: Boolean(uid),
+      uid,
+      blocked: isBlocked,
+      lockMissing,
+      busy: hasBusy,
+      venues: [...activeVenues],
+      symbol: 'KORUUSDT',
+      reason: reasonText,
+    };
+  }
   return {
-    state, readonlyState, preview, command, status, seal, tick,
+    state, readonlyState, l205Claims, preview, command, status, seal, tick,
     busy: () => blocked() || working || commanding || active(book.state) || book.state.leverage || !isFlat(book.state.owned)
       ? ['CrossEx 有计划、未核实操作或持仓'] : [],
     async run(ctx: RunContext) {

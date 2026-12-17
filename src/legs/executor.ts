@@ -295,6 +295,14 @@ function quoteWindowDetail(books: readonly Quote[]): string {
   return `（接收相差 ${Math.round(received)} 毫秒，来源相差 ${Math.round(source)} 毫秒）`;
 }
 
+export interface ExternalConflictCheck {
+  readonly market: Market;
+  readonly action: Action;
+  readonly stage: 'preview' | 'confirm';
+  readonly legs: readonly { venue: Venue; accountKey: string; symbol: string }[];
+  readonly notionalUsd: number | null;
+}
+
 export interface CoreExecutorOptions {
   store: Store;
   connectors: readonly VenueConnector[];
@@ -306,6 +314,8 @@ export interface CoreExecutorOptions {
    * accepted. The live canary sets them; the service runs without, and then no job is bounded by notional.
    */
   notionalLimits?: NotionalLimits;
+  /** Optional platform-level L205 conflict & quota guard invoked at preview and inside confirm transactions. */
+  checkExternalConflict?: (request: ExternalConflictCheck) => void;
 }
 
 const exposure = (quantity: string, instrument: Instrument): string => mul(quantity, instrument.contractSize);
@@ -391,7 +401,7 @@ interface LedgerExtension<Pruned, PublicApi> {
 }
 
 export function createExecutorCore<Pruned extends Record<string, number>, PublicApi>(
-  { store, connectors, environment = 'simulated', now = Date.now, budgets, notionalLimits }: CoreExecutorOptions,
+  { store, connectors, environment = 'simulated', now = Date.now, budgets, notionalLimits, checkExternalConflict }: CoreExecutorOptions,
   policies: {
     pairs: PairExecutionPolicies;
     rebalance: RebalancePolicy;
@@ -959,6 +969,13 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     for (const leg of intent.legs) if (leg.orderType === 'chase') chaseConnector(leg.venue);
     for (const leg of intent.legs) if (leg.orderType === 'local-chase' && connectorFor(leg.venue).capabilities.postOnly !== true) reject('chase_unsupported', `${VENUE_NAMES[leg.venue]} 连接器不支持只挂单，不能本地追价`, 409);
     intent.legs.forEach((leg, index) => { if (db.prepare('SELECT 1 FROM locks WHERE resource = ?').get(`${accounts[index].account_key}:${leg.symbol}`)) reject('symbol_locked', '所选合约已有未结束任务', 409); });
+    checkExternalConflict?.({
+      market: intent.market,
+      action: intent.action,
+      stage: 'preview',
+      legs: intent.legs.map((leg, index) => ({ venue: leg.venue, accountKey: accounts[index]!.account_key, symbol: leg.symbol })),
+      notionalUsd: null,
+    });
     const policy = pairs[intent.market];
     const quoteQuantity = policy.quoteQuantity?.(intent);
     const readPlanQuote = (leg: PairIntent['legs'][number]) => {
@@ -1087,6 +1104,13 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const cap = connectorFor(venue).capabilities;
     if (cap.clientOrderId !== false && cap.maxClientOrderIdLength < CLIENT_ORDER_ID_LENGTH) reject('client_order_id', `${venueName} 客户订单号长度上限不足`, 409);
     for (const symbol of rebalance.symbols) if (db.prepare('SELECT 1 FROM locks WHERE resource = ?').get(`${account.account_key}:${symbol}`)) reject('symbol_locked', `${venueName} ${symbol} 已有未结束任务，调平须两个合约都空闲`, 409);
+    checkExternalConflict?.({
+      market: 'hynix',
+      action: REBALANCE_ACTION[method],
+      stage: 'preview',
+      legs: rebalance.symbols.map(symbol => ({ venue, accountKey: account.account_key, symbol })),
+      notionalUsd: null,
+    });
     requireRebalanceAuthority(venue, account.account_key);
     const binding = bindingOf(account);
     const readLeg = async (symbol: string) => {
@@ -1157,7 +1181,18 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         && venues.get(leg.venue)?.matchesBinding?.(bindingOf(row)) !== false;
     },
     requireRebalanceAuthority,
-    checkPlanNotional: (plan, action) => checkNotional(jobNotional(plan.legs), action),
+    checkPlanNotional: (plan, action) => {
+      const notionalStr = jobNotional(plan.legs);
+      checkNotional(notionalStr, action);
+      const notionalNum = Number(notionalStr);
+      checkExternalConflict?.({
+        market: plan.rebalance ? 'hynix' : plan.intent.market,
+        action,
+        stage: 'confirm',
+        legs: plan.legs.map(leg => ({ venue: leg.venue, accountKey: leg.accountKey, symbol: leg.symbol })),
+        notionalUsd: Number.isFinite(notionalNum) && notionalNum > 0 ? notionalNum : null,
+      });
+    },
     checkPairOwnership(plan, session) {
       if (!plan.rebalance) pairs[plan.intent.market].checkManualOwnership?.(plan, session);
     },

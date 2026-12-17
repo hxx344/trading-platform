@@ -36,6 +36,28 @@ export class FundingBookError extends Error {
   readonly status: number; readonly code: string;
   constructor(status: number, code: string, message: string) { super(message); this.name = 'FundingBookError'; this.status = status; this.code = code; }
 }
+export interface FundingBookL205OrderCheck {
+  readonly accountId: string;
+  readonly venue: string;
+  readonly symbol: string;
+  readonly action: 'open' | 'close';
+  readonly notionalUsd: number;
+}
+export interface FundingBookL205Claim {
+  readonly venue: string;
+  readonly accountId: string;
+  readonly symbol: string;
+  readonly kind: 'position' | 'inflight';
+  readonly reason: string;
+}
+export interface FundingBookL205Snapshot {
+  readonly enabled: boolean;
+  readonly solving: boolean;
+  readonly degraded: boolean;
+  readonly degradedReason: string | null;
+  readonly accounts: readonly { id: string; venue: string }[];
+  readonly claims: FundingBookL205Claim[];
+}
 export interface EngineOptions {
   store: FundingBookStore;
   source: () => MarketSource | null;
@@ -43,6 +65,8 @@ export interface EngineOptions {
   log?: (line: string) => void;
   /** 一次采集最多用多久；测试里调小。 */
   collectBudgetMs?: number;
+  /** 可选平台级 L205 发单/调仓前仲裁检查钩子（返回可选配额释放回调）。 */
+  checkL205Order?: (orders: readonly FundingBookL205OrderCheck[]) => (() => void) | void;
 }
 interface LoopContext { stopped(): boolean; pause(ms: number): Promise<void> }
 
@@ -623,11 +647,35 @@ export function createFundingBookEngine(options: EngineOptions) {
       applied: current.paperAuto, accounts: roundAccounts, bases: roundBases, steps,
     };
     if (!market.running() || inputs !== historySources(index(market))) return;
-    const id = store.commitRound(working, at, summary, detail);
-    book = working; lastRound = withId(id, detail); rounds = listRounds();
-    viewSources = historySources(index(market)); // 平仓后，下一轮可能无需再采集已移出的标的。
-    roundError = null; nextRoundAt = at + current.roundMinutes * 60_000;
-    markUpdated(at);
+    let releaseL205Quota: (() => void) | undefined;
+    const orderSteps = steps.filter(step => step.kind === 'order');
+    if (orderSteps.length > 0 && options.checkL205Order) {
+      const venueByAccount = new Map(accounts.map(account => [account.id, account.venue]));
+      const checks: FundingBookL205OrderCheck[] = orderSteps.map(step => ({
+        accountId: step.account,
+        venue: venueByAccount.get(step.account) ?? '',
+        symbol: step.symbol ?? step.base ?? '',
+        action: step.reduce || step.close ? 'close' : 'open',
+        notionalUsd: Math.abs(step.notional),
+      }));
+      try {
+        const releaseFn = options.checkL205Order(checks);
+        if (typeof releaseFn === 'function') releaseL205Quota = releaseFn;
+      } catch (error) {
+        throw new FundingBookError(409, 'l205_conflict', errorText(error));
+      }
+    }
+    try {
+      const id = store.commitRound(working, at, summary, detail);
+      book = working; lastRound = withId(id, detail); rounds = listRounds();
+      viewSources = historySources(index(market)); // 平仓后，下一轮可能无需再采集已移出的标的。
+      roundError = null; nextRoundAt = at + current.roundMinutes * 60_000;
+      markUpdated(at);
+    } finally {
+      if (releaseL205Quota) {
+        try { releaseL205Quota(); } catch { /* best effort */ }
+      }
+    }
   }
 
   function bookView(pick: QuoteLookup | null): BookView | null {
@@ -719,8 +767,56 @@ export function createFundingBookEngine(options: EngineOptions) {
     },
   };
 
+  /** 纯本地同步只读 L205 占用声明（多所多账户活跃持仓与在途求解占用，0 外网请求）。 */
+  function l205Claims(): FundingBookL205Snapshot {
+    const problem = recoveryError();
+    const claims: FundingBookL205Claim[] = [];
+    const seen = new Set<string>();
+    const pushClaim = (claim: FundingBookL205Claim) => {
+      const key = `${claim.venue}|${claim.accountId}|${claim.symbol}|${claim.kind}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      claims.push(claim);
+    };
+    for (const account of settings.accounts) {
+      const paperAccount = book?.accounts[account.id];
+      if (paperAccount) {
+        for (const [base, pos] of Object.entries(paperAccount.positions)) {
+          if (pos.qty === 0) continue;
+          pushClaim({
+            venue: account.venue,
+            accountId: account.id,
+            symbol: pos.symbol || base,
+            kind: 'position',
+            reason: `资金费组合账户 ${account.id} 持有 ${pos.symbol || base} 活跃仓位（qty=${pos.qty}）`,
+          });
+        }
+      }
+      if (solving && settings.enabled) {
+        for (const base of riskBases()) {
+          pushClaim({
+            venue: account.venue,
+            accountId: account.id,
+            symbol: base,
+            kind: 'inflight',
+            reason: `资金费组合正在求解/执行 ${account.id} 的 ${base} 调仓`,
+          });
+        }
+      }
+    }
+    return {
+      enabled: settings.enabled,
+      solving,
+      degraded: problem !== null,
+      degradedReason: problem,
+      accounts: settings.accounts.map(account => ({ id: account.id, venue: account.venue })),
+      claims,
+    };
+  }
+
   return {
     views,
+    l205Claims,
     /** 停服：中止在途的读取，循环在下一个检查点退出。 */
     quiesce(): void { closed = true; inflight?.abort(new Error('服务正在停止')); },
     async loop(context: LoopContext): Promise<void> {

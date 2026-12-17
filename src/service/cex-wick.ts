@@ -60,7 +60,7 @@ import {
 import { clearWickRuntimeState, openWickLedgerReader, openWickStore } from '../cex-wick/store.ts';
 import { sanitizeErrorText, type VenueSourceKind, type WickCommandRecord, type WickMode } from '../cex-wick/types.ts';
 import { WICK_WORKER_KIND, type LoopDelayMs, type WickWorkerRead, type WickWorkerWrite } from '../cex-wick/worker-protocol.ts';
-import { WickClaimArbiter, type WickHeldSymbolsByVenue } from './cex-wick-claims.ts';
+import { WickClaimArbiter, type WickHeldSymbolsByVenue, type WickPlatformL205Arbiter } from './cex-wick-claims.ts';
 import type { CexWickServiceConfig } from './cex-wick-config.ts';
 import { WickEngineThread, spawnWickWorker, type SpawnWickWorker, type WickWorkerExit } from './cex-wick-thread.ts';
 
@@ -81,6 +81,8 @@ export interface CexWickSource {
   otherGateIdentities?: () => readonly { apiKey?: string; userId?: string }[];
   /** Peer modules sharing the oil Binance account (e.g. Apyx STRCUSDT hedger). */
   peerBusySymbols?: () => ReadonlySet<string>;
+  /** Platform-wide L205 arbiter unifying all 8 execution domains. */
+  platformL205Arbiter?: WickPlatformL205Arbiter;
   executorDb: DatabaseSync;
 }
 
@@ -157,6 +159,8 @@ export interface CexWickManager {
   notifyPlatformBitgetChanged(): void;
   /** Read-only Gate identities currently held or being saved by cex-wick (for strict mutual exclusion with native-spread). */
   gateIdentities(): readonly { apiKey?: string; userId?: string }[];
+  /** Current normalized account keys held or targeted by cex-wick (for platform L205 arbiter). */
+  accountKeys(): { binance?: string; gate?: string; bitget?: string };
 }
 
 function pauseWithSignal(ms: number, signal: AbortSignal, ctx?: Pick<RunContext, 'pause'>): Promise<void> {
@@ -272,6 +276,27 @@ export function openCexWick(
     };
   };
 
+  const activeAccountKeys = (): { binance?: string; gate?: string; bitget?: string } => {
+    const out: { binance?: string; gate?: string; bitget?: string } = {};
+    if (activeIdentity) {
+      out.binance = accountKey(activeIdentity.binanceBinding);
+      if (activeIdentity.gate) out.gate = `gate:mainnet:${activeIdentity.gate.accountId}`;
+      if (activeIdentity.bitget) out.bitget = `bitget:mainnet:${activeIdentity.bitget.accountId}`;
+    } else {
+      if (activeUsesOil() && source.oilBinanceBinding) {
+        out.binance = accountKey(source.oilBinanceBinding);
+      }
+      if (activeUsesPlatformBitget()) {
+        const bgBinding = platformBitgetBinding();
+        if (bgBinding) out.bitget = accountKey(bgBinding);
+      }
+      if (pendingGateIdentity?.userId) {
+        out.gate = `gate:mainnet:${pendingGateIdentity.userId}`;
+      }
+    }
+    return out;
+  };
+
   const arbiter = new WickClaimArbiter({
     readLocal: () => {
       const oilKey = source.oilBinanceBinding ? accountKey(source.oilBinanceBinding) : '';
@@ -282,7 +307,7 @@ export function openCexWick(
         for (const symbol of source.peerBusySymbols?.() ?? []) {
           const key = symbol.trim().toUpperCase();
           if (!binance.has(key)) {
-            binance.set(key, '同 Binance 账户的其他实盘模块（Apyx）正在对冲或挂单（L205 隔离）');
+            binance.set(key, '同 Binance 账户的其他实盘模块正在对冲或挂单（L205 隔离）');
           }
         }
       }
@@ -295,6 +320,7 @@ export function openCexWick(
       platformGate: activeUsesPlatformGate(),
       platformBitget: activeUsesPlatformBitget(),
     }),
+    ...(source.platformL205Arbiter ? { platformArbiter: source.platformL205Arbiter, accountKeys: activeAccountKeys } : {}),
     log: hooks.log,
     alert: text => hooks.notify('cex-wick-fault', text),
   });
@@ -1945,5 +1971,6 @@ export function openCexWick(
       } catch { /* ignore unreadable disk credentials */ }
       return list;
     },
+    accountKeys: activeAccountKeys,
   };
 }

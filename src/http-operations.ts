@@ -52,6 +52,11 @@ export interface OperationsViews {
   dependencyHistory?(query: { key: string | null; range: string | null; from: number | null; to: number | null; before: string | null; limit: number }): unknown;
   /** Read-only target-version compatibility report; page sessions only, never a read-only token. */
   rollbackPreview?(target: string, signal: AbortSignal): unknown | Promise<unknown>;
+  /** Platform-wide L205 arbiter snapshot and quota settings; page sessions only, never a read-only token. */
+  l205?: {
+    snapshot(): unknown;
+    updateQuota(body: unknown): unknown;
+  };
 }
 
 const ok = (body: unknown): ModuleJsonReply => ({ status: 200, body });
@@ -381,6 +386,16 @@ export function operationsHttp(views: OperationsViews | undefined): ModuleHttp {
         if (!views?.summary) return missing('本服务没有定时运行摘要');
         exactKeys(await request.readJson(), []);
         return ok(views.summary.sendNow());
+      } },
+      // 平台级 L205 账户/标的占用与配额仲裁接口：仅页面登录会话开放，只读令牌一律 403。
+      { method: 'GET', path: '/api/risk/l205', handle({ access, url }) {
+        if (access !== 'session') return { status: 403, body: { code: 'read_only', message: 'L205 仲裁状态仅对登录的页面会话开放' } };
+        if (url.search) return { status: 400, body: { code: 'invalid_query', message: '不接受查询参数' } };
+        return views?.l205 ? ok(views.l205.snapshot()) : missing('本服务没有 L205 仲裁器');
+      } },
+      { method: 'POST', path: '/api/risk/l205/quotas', async handle(request) {
+        if (request.access !== 'session') return { status: 403, body: { code: 'read_only', message: 'L205 配额管理仅对登录的页面会话开放' } };
+        return views?.l205 ? ok(views.l205.updateQuota(await request.readJson())) : missing('本服务没有 L205 仲裁器');
       } },
     ],
   };

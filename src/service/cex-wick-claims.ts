@@ -17,6 +17,12 @@ import {
 } from '../cex-wick/claims.ts';
 import { venueSymbolKey, type CatchVenueId, type VenueSymbolKey } from '../cex-wick/venues/types.ts';
 import { sanitizeErrorText } from '../cex-wick/types.ts';
+import type { L205BusySymbolsResult, L205ConflictCheckResult } from './l205-arbiter.ts';
+
+export interface WickPlatformL205Arbiter {
+  checkSymbolConflict(requesterModule: 'cex-wick', venue: string, accountKey: string, symbol: string): L205ConflictCheckResult;
+  listBusySymbols(requesterModule: 'cex-wick', venue: string, accountKey?: string): L205BusySymbolsResult;
+}
 
 export interface WickClaimLocalByVenue {
   binance: ReadonlyMap<string, string>;
@@ -27,6 +33,8 @@ export interface WickClaimLocalByVenue {
 export interface WickClaimArbiterDeps {
   readLocal(): WickClaimLocalByVenue;
   scope?: () => { oilBinance: boolean; platformGate: boolean; platformBitget: boolean };
+  platformArbiter?: WickPlatformL205Arbiter;
+  accountKeys?: () => { binance?: string; gate?: string; bitget?: string };
   log(line: string): void;
   alert(text: string): void;
 }
@@ -102,7 +110,44 @@ export class WickClaimArbiter {
       const bitgetReason = findBlockedReason(local.bitget, symbol);
       if (bitgetReason) return bitgetReason;
     }
+    if (this.deps.platformArbiter) {
+      const keys = this.deps.accountKeys?.() ?? {};
+      if (scope.oilBinance || keys.binance) {
+        const binCheck = this.deps.platformArbiter.checkSymbolConflict('cex-wick', 'binance', keys.binance ?? '*', symbol);
+        if (!binCheck.ok) return binCheck.reason ?? '同账户 Binance 标的 L205 冲突（fail-closed）';
+      }
+      const venueAcc = venue === 'gate' ? keys.gate : keys.bitget;
+      const shouldCheckVenue = (venue === 'gate' && scope.platformGate)
+        || (venue === 'bitget' && scope.platformBitget)
+        || Boolean(venueAcc);
+      if (shouldCheckVenue) {
+        const venueCheck = this.deps.platformArbiter.checkSymbolConflict('cex-wick', venue, venueAcc ?? '*', symbol);
+        if (!venueCheck.ok) return venueCheck.reason ?? `同账户 ${venue} 标的 L205 冲突（fail-closed）`;
+      }
+    }
     return null;
+  }
+
+  private mergePlatformInto(
+    target: { binance: Map<string, string>; gate: Map<string, string>; bitget: Map<string, string> },
+    scope: { oilBinance: boolean; platformGate: boolean; platformBitget: boolean },
+  ): void {
+    const platform = this.deps.platformArbiter;
+    if (!platform) return;
+    const keys = this.deps.accountKeys?.() ?? {};
+    const mergeVenue = (venue: WickClaimVenue, accountKey: string | undefined, enabled: boolean) => {
+      if (!enabled && !accountKey) return;
+      const res = platform.listBusySymbols('cex-wick', venue, accountKey ?? '*');
+      if (res.failClosed) {
+        throw new Error(res.failClosedReason ?? `平台 L205 仲裁器 ${venue} 状态未知（fail-closed）`);
+      }
+      for (const [sym, reason] of res.symbols) {
+        if (!target[venue].has(sym)) target[venue].set(sym, reason);
+      }
+    };
+    mergeVenue('binance', keys.binance, scope.oilBinance);
+    mergeVenue('gate', keys.gate, scope.platformGate);
+    mergeVenue('bitget', keys.bitget, scope.platformBitget);
   }
 
   decide(keys: readonly VenueSymbolKey[], reason: WickClaimReason): WickClaimResult {
@@ -124,7 +169,15 @@ export class WickClaimArbiter {
       }
       const parsed = splitVenueKey(key);
       if (!parsed) continue;
-      const conflict = this.lookupLocal(local, parsed.venue, parsed.symbol);
+      let conflict: string | null;
+      try {
+        conflict = this.lookupLocal(local, parsed.venue, parsed.symbol);
+      } catch (cause) {
+        const message = `同账户占用核对失败（L205 fail-closed）：${sanitizeErrorText(cause, 160)}`;
+        this.deps.log(`cex-wick: ${message}`);
+        denied.push({ key, reason: message });
+        continue;
+      }
       if (conflict) {
         denied.push({ key, reason: conflict });
       } else {
@@ -183,12 +236,14 @@ export class WickClaimArbiter {
 
   localBlocked(): WickLocalBlockedSnapshot {
     const local = this.deps.readLocal();
+    const scope = this.deps.scope?.() ?? { oilBinance: true, platformGate: true, platformBitget: true };
     const binance = new Map(local.binance);
     const gate = new Map(local.gate);
     const bitget = new Map(local.bitget);
+    this.mergePlatformInto({ binance, gate, bitget }, scope);
     return {
       byVenue: { binance, gate, bitget } as Record<WickClaimVenue, Map<string, string>>,
-      reasonFor: (venue, symbol) => this.lookupLocal(local, venue, symbol),
+      reasonFor: (venue, symbol) => this.lookupLocal({ binance, gate, bitget }, venue, symbol),
     };
   }
 
@@ -196,11 +251,15 @@ export class WickClaimArbiter {
     try {
       const local = this.deps.readLocal();
       const scope = this.deps.scope?.() ?? { oilBinance: true, platformGate: true, platformBitget: true };
+      const binance = new Map(scope.oilBinance ? local.binance : []);
+      const gate = new Map(scope.platformGate ? local.gate : []);
+      const bitget = new Map(scope.platformBitget ? local.bitget : []);
+      this.mergePlatformInto({ binance, gate, bitget }, scope);
       return {
         blocked: {
-          binance: scope.oilBinance ? [...local.binance.entries()] : [],
-          gate: scope.platformGate ? [...local.gate.entries()] : [],
-          bitget: scope.platformBitget ? [...local.bitget.entries()] : [],
+          binance: [...binance.entries()],
+          gate: [...gate.entries()],
+          bitget: [...bitget.entries()],
         },
         error: null,
       };

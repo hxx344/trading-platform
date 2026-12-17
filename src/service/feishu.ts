@@ -514,8 +514,24 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
     else runPostCommit([action]);
   };
 
-  /** The queued message's id, or null without a robot (the text is only logged then). */
-  const insert = (text: string, at: number, repeatKey: string | null = null, category?: AlertCategory, card: FeishuCard | null = null, bypassPolicy = false): number | null => {
+  interface InsertOutcome {
+    /** True when either queued to the robot outbox OR intentionally suppressed by switch/quiet/storm/restart policy while a robot exists. */
+    accepted: boolean;
+    outboxId: number | null;
+    suppressed: boolean;
+  }
+
+  /** The queued message's outcome (outbox id is null without a robot or when intentionally suppressed by switch/policy). */
+  const insertDetailed = (
+    text: string,
+    at: number,
+    repeatKey: string | null = null,
+    category?: AlertCategory,
+    card: FeishuCard | null = null,
+    options: { bypassPolicy?: boolean; internalNotice?: boolean } = {},
+  ): InsertOutcome => {
+    const bypassPolicy = Boolean(options.bypassPolicy);
+    const internalNotice = Boolean(options.internalNotice);
     text = redactDiagnostic(text);
     const severity = resolveAlertSeverity(text, category);
     const title = parseAlertText(text).title;
@@ -523,24 +539,24 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
     if (category && alertEnabled && !alertEnabled(category)) {
       log(`告警：${text}（「${alertCategoryName(category)}」的飞书通知已关闭，未发送）`);
       if (policy) enqueuePostCommit({ record: { at, severity, category, title, text, status: 'muted_switch', ackRequired: false } });
-      return null;
+      return { accepted: feishu !== null, outboxId: null, suppressed: true };
     }
     if (policy && !bypassPolicy) {
       const decision = policy.evaluate({ text, category, at });
       if (decision.action === 'coalesce_restart') {
         log(`告警：${text}（重启合并窗口内，将合并发送）`);
         enqueuePostCommit({ record: { at, severity: decision.severity, category, title: decision.title, text, status: 'coalesced_restart', ackRequired: false } });
-        return null;
+        return { accepted: feishu !== null, outboxId: null, suppressed: true };
       }
       if (decision.action === 'mute_quiet') {
         log(`告警：${text}（维护静默窗生效，仅记日志未发送）`);
         enqueuePostCommit({ record: { at, severity: decision.severity, category, title: decision.title, text, status: 'muted_quiet', ackRequired: decision.severity === 'P0' || decision.severity === 'P1' } });
-        return null;
+        return { accepted: feishu !== null, outboxId: null, suppressed: true };
       }
       if (decision.action === 'fold_storm') {
         log(`告警：${text}（触发告警风暴折叠，已累计折叠 ${decision.foldedCount ?? 1} 条）`);
         enqueuePostCommit({ record: { at, severity: decision.severity, category, title: decision.title, text, status: 'folded_storm', foldedCount: decision.foldedCount ?? 1, ackRequired: false } });
-        return null;
+        return { accepted: feishu !== null, outboxId: null, suppressed: true };
       }
     }
     let cardJson: string | null = null;
@@ -567,10 +583,10 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
         text,
         status: feishu ? 'queued' : 'logged_only',
         outboxId: id,
-        ackRequired: !bypassPolicy && (severity === 'P0' || severity === 'P1'),
+        ackRequired: !internalNotice && (severity === 'P0' || severity === 'P1'),
       };
     }
-    if (fallback && !bypassPolicy) {
+    if (fallback && !internalNotice) {
       const health = primaryHealthSnapshot(at);
       const check = fallback.shouldDispatch({
         severity,
@@ -583,8 +599,16 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
       }
     }
     if (action.record || action.fallback) enqueuePostCommit(action);
-    return id;
+    return { accepted: id !== null, outboxId: id, suppressed: false };
   };
+  const insert = (
+    text: string,
+    at: number,
+    repeatKey: string | null = null,
+    category?: AlertCategory,
+    card: FeishuCard | null = null,
+    options: { bypassPolicy?: boolean; internalNotice?: boolean } = {},
+  ): number | null => insertDetailed(text, at, repeatKey, category, card, options).outboxId;
   /** False when the same ongoing problem was already posted within REPEAT_MS. */
   const fresh = (key: string, at: number): boolean => {
     const last = stmt('SELECT at FROM repeats WHERE key = ?').get(key) as { at: number } | undefined;
@@ -616,12 +640,19 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
    * Queues a message that does not come from the event log (start, stop, lost lease, market alerts); its outbox id, null
    * without a robot or when its category is switched off. Messages with a setting of their own name no category.
    */
-  function notify(text: string, category?: AlertCategory, options?: { bypassPolicy?: boolean }): number | null {
-    return txWithSideEffects(() => insert(text, now(), null, category, null, Boolean(options?.bypassPolicy)));
+  function notify(text: string, category?: AlertCategory, options?: { bypassPolicy?: boolean; internalNotice?: boolean }): number | null {
+    return txWithSideEffects(() => insert(text, now(), null, category, null, options));
   }
   /** Queues a pre-built Feishu Card 2.0 alert while keeping a concise human-readable `text` for logs, status page and rollback. */
-  function notifyCard(text: string, card: FeishuCard, category?: AlertCategory, options?: { bypassPolicy?: boolean }): number | null {
-    return txWithSideEffects(() => insert(text, now(), null, category, card, Boolean(options?.bypassPolicy)));
+  function notifyCard(text: string, card: FeishuCard, category?: AlertCategory, options?: { bypassPolicy?: boolean; internalNotice?: boolean }): number | null {
+    return txWithSideEffects(() => insert(text, now(), null, category, card, options));
+  }
+  /** 供带独立冷却/游标的监控模块使用：区分「策略或开关有意抑制（accepted=true）」与「无机器人（accepted=false）」。 */
+  function enqueue(
+    text: string,
+    options: { card?: FeishuCard; category?: AlertCategory; bypassPolicy?: boolean; internalNotice?: boolean } = {},
+  ): InsertOutcome {
+    return txWithSideEffects(() => insertDetailed(text, now(), null, options.category, options.card ?? null, options));
   }
   function notifyRepeating(key: string, text: string): void {
     const guarded = key.startsWith('chain-arb-deposit:') || key.startsWith('chain-arb:');
@@ -652,7 +683,7 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
         if (digests.length > 0) {
           txWithSideEffects(() => {
             for (const digest of digests) {
-              insert(digest.text, at, null, digest.category, null, true);
+              insert(digest.text, at, null, digest.category, null, { bypassPolicy: true });
             }
           });
         }
@@ -826,7 +857,7 @@ export function createNotifier({ file, events, latestSeq, job, feishu, alertEnab
   }
 
   return {
-    poll, notify, notifyCard, notifyOnce, notifyRepeating, flush,
+    poll, notify, notifyCard, enqueue, notifyOnce, notifyRepeating, flush,
     pending: (): number => (stmt('SELECT COUNT(*) AS n FROM outbox WHERE sent_at IS NULL').get() as { n: number }).n,
     /** For the status page: the outbox's counts, its last delivery and failure, and its newest messages. */
     status() {

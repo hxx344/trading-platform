@@ -270,14 +270,41 @@ test('新补齐模块分组与归类函数：CrossEx、Cap YT、资金费套利�
   assert.equal(crossexCategory('【CrossEx 未知新标题】x'), 'crossex-fault');
 
   assert.equal(capYtCategory('【Cap YT 监控 · 指标恢复】Pendle Implied APY 回落至上限下方'), 'cap-yt-progress');
+  assert.equal(capYtCategory('【Cap YT 监控 · Morpho 池存款回落 (USDC)】总存款回落至 $50K'), 'cap-yt-progress');
+  assert.equal(capYtCategory('【Cap YT 监控 · Pendle Implied APY 回升至下限上方】已回升'), 'cap-yt-progress');
+  assert.equal(
+    capYtCategory('【Cap YT 监控 · 自定义恢复】已回落', { schema: '2.0', header: { template: 'green', title: { tag: 'plain_text', content: 'Cap YT 监控 · Morpho 池存款回落 (USDC)' } }, body: { elements: [] } }),
+    'cap-yt-progress',
+  );
   assert.equal(capYtCategory('【Cap YT 监控 · 风险告警】5 分钟累计大额买 PT'), 'cap-yt-fault');
   assert.equal(capYtCategory('【Cap YT 监控 · 仍未恢复】异常'), 'cap-yt-fault');
+  assert.equal(
+    capYtCategory('【Cap YT 监控 · 仍未恢复】异常', { schema: '2.0', header: { template: 'green', title: { tag: 'plain_text', content: '仍未恢复' } }, body: { elements: [] } }),
+    'cap-yt-fault',
+  );
 
   assert.equal(fundingArbCategory('【跨所资金费套利机会】BTC 多 Binance / 空 Bybit'), 'funding-arb-progress');
   assert.equal(fundingArbCategory('【资金费套利机会汇总（本轮另发现 3 组）】x'), 'funding-arb-progress');
   assert.equal(fundingArbCategory('【自选资费提醒 · ETH】反转'), 'funding-arb-fault');
 
   assert.equal(tokenRegimeCategory('[BTC] 阶段切换：震荡蓄势 → 趋势拉升'), 'token-regime-progress');
+  assert.equal(
+    tokenRegimeCategory('震荡蓄势 → 趋势拉升（前阶段驻留 4.2h）。• 持仓增加', {
+      schema: '2.0',
+      header: { template: 'turquoise', title: { tag: 'plain_text', content: '[BTC] 阶段切换：震荡蓄势 → 趋势拉升' } },
+      body: { elements: [] },
+    }),
+    'token-regime-progress',
+  );
+  assert.equal(tokenRegimeCategory('震荡蓄势 → 趋势拉升（前阶段驻留 4.2h）。• 持仓增加'), 'token-regime-progress');
+  assert.equal(
+    tokenRegimeCategory('趋势拉升 → 高位派发（前阶段驻留 6.0h）。• 净充所增加', {
+      schema: '2.0',
+      header: { template: 'red', title: { tag: 'plain_text', content: '[BTC] 阶段切换：趋势拉升 → 高位派发' } },
+      body: { elements: [] },
+    }),
+    'token-regime-fault',
+  );
   assert.equal(tokenRegimeCategory('[BTC] 阶段切换：趋势拉升 → 见顶派发'), 'token-regime-fault');
   assert.equal(tokenRegimeCategory('【做市商充所】[ETH] 大额充所 $2.5M'), 'token-regime-fault');
   assert.equal(tokenRegimeCategory('[SOL] 1h 按币 OI 骤降 22.0%'), 'token-regime-fault');

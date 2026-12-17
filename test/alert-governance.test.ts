@@ -314,10 +314,13 @@ test('备用通道安全边界（R3）：L207 磁盘身份核验与外部删档�
   }
   assert.equal(validateFallbackWebhookUrl(SAMPLE_WEBHOOK_URL).hostname, 'hooks.slack.com');
 
-  // 2) 私网 / 回环 / CGNAT(Tailscale) / 元数据 / IPv6 ULA / IPv4-mapped IPv6 拦截
+  // 2) 私网 / 回环 / CGNAT(Tailscale) / 元数据 / IPv6 ULA / IPv4-mapped / IPv4-compatible / 6to4 / 站点本地 / NAT64 拦截
   for (const blocked of [
     '127.0.0.1', '10.0.0.5', '172.16.0.1', '192.168.1.10', '100.64.0.9', '169.254.169.254', '0.0.0.0', '224.0.0.1',
-    '::1', '::', 'fc00::1', 'fd12:3456::1', 'fe80::1', '::ffff:127.0.0.1', '::ffff:169.254.169.254', '::ffff:10.0.0.1', '64:ff9b::10.0.0.1',
+    '::1', '::', '::127.0.0.1', '::169.254.169.254', '::0a00:0001',
+    'fc00::1', 'fd12:3456::1', 'fe80::1', 'fec0::1',
+    '::ffff:127.0.0.1', '::ffff:169.254.169.254', '::ffff:10.0.0.1',
+    '64:ff9b::10.0.0.1', '64:ff9b:1::1', '2002:7f00:0001::1',
   ]) {
     assert.equal(isBlockedIpAddress(blocked), true, `应拦截非公网地址 ${blocked}`);
   }
@@ -388,11 +391,18 @@ test('备用通道安全边界（R3）：L207 磁盘身份核验与外部删档�
     const rawOnDisk = readFileSync(join(dir, ALERT_FALLBACK_FILE), 'utf8');
     assert.ok(!rawOnDisk.includes(SAMPLE_TG_TOKEN) && !rawOnDisk.includes('SuperSecretSlackPathToken999'));
 
-    // 6) L207：损坏文件 fail-closed，且支持 remove({ channel: 'all' }) 安全清除恢复
-    writeFileSync(join(dir, ALERT_FALLBACK_FILE), '{broken-json', { mode: 0o600 });
+    // 6) L207：损坏文件（即使含原始密钥/Token 片段）fail-closed 且绝不泄露任何密钥片段，并支持 remove({ channel: 'all' }) 安全清除恢复
+    const rawCorruptWithSecrets = `{"telegram":{"botToken":${SAMPLE_TG_TOKEN}},"webhook":{"url":${SAMPLE_WEBHOOK_URL},"secret":${SAMPLE_WEBHOOK_SECRET}}`;
+    writeFileSync(join(dir, ALERT_FALLBACK_FILE), rawCorruptWithSecrets, { mode: 0o600 });
     const broken = fallback.view();
     assert.equal(broken.available, false);
-    assert.throws(() => fallback.save({ failureThreshold: 2 }), ContractError);
+    assert.equal(broken.error, '备用告警通道配置文件不是合法 JSON，已拒绝加载');
+    assert.ok(!JSON.stringify(broken).includes(SAMPLE_TG_TOKEN) && !JSON.stringify(broken).includes(SAMPLE_WEBHOOK_SECRET) && !JSON.stringify(broken).includes('SuperSecretSlackPathToken999'));
+    assert.throws(() => fallback.save({ failureThreshold: 2 }), (err: unknown) => {
+      assert.ok(err instanceof ContractError && err.status === 409);
+      assert.ok(!err.message.includes(SAMPLE_TG_TOKEN) && !err.message.includes(SAMPLE_WEBHOOK_SECRET));
+      return true;
+    });
     const recovered = fallback.remove({ channel: 'all' });
     assert.equal(recovered.available, true);
 
@@ -603,4 +613,150 @@ test('HTTP 会话专属鉴权矩阵：只读令牌 403、未登录 401、缺 x-p
   assert.equal(consoleRes.status, 200);
   const consoleText = await consoleRes.text();
   assert.ok(!consoleText.includes(SAMPLE_TG_TOKEN) && !consoleText.includes('SuperSecretSlackPathToken999') && !consoleText.includes(SAMPLE_WEBHOOK_SECRET));
+});
+
+test('备用通道脱敏回归（P0）：Webhook 路径/查询参数子串与并发删档期间报错均彻底脱敏', async () => {
+  const dir = temp();
+  let clock = Date.UTC(2026, 11, 18, 9, 0, 0);
+  const logs: string[] = [];
+  const whUrlWithQuery = 'https://oapi.dingtalk.com/robot/send?access_token=DingSecretQueryToken777888&sign=ExtraSecret999';
+  let onFetch: (() => void) | null = null;
+  let errToThrow: Error | null = null;
+  const fallback = openAlertFallback(dir, {
+    now: () => clock,
+    lookupHost: PUBLIC_DNS,
+    log: line => logs.push(line),
+    fetchImpl: async () => {
+      onFetch?.();
+      if (errToThrow) throw errToThrow;
+      return Response.json({ ok: true });
+    },
+  });
+  try {
+    fallback.save({
+      telegram: { enabled: true, botToken: SAMPLE_TG_TOKEN, chatId: SAMPLE_TG_CHAT },
+      webhook: { enabled: true, url: whUrlWithQuery, secret: SAMPLE_WEBHOOK_SECRET },
+    });
+    // 1) 报错仅包含 Webhook 相对路径/query 片段与裸 Telegram token，且发送期间并发删除配置文件！
+    onFetch = () => { unlinkSync(join(dir, ALERT_FALLBACK_FILE)); };
+    errToThrow = new Error(
+      `upstream 500 at /robot/send?access_token=DingSecretQueryToken777888 token=${SAMPLE_TG_TOKEN} sig=${SAMPLE_WEBHOOK_SECRET}`,
+    );
+    await assert.rejects(() => fallback.test({ channel: 'webhook' }), (err: unknown) => {
+      assert.ok(err instanceof ContractError && err.status === 502);
+      assert.ok(!err.message.includes('DingSecretQueryToken777888'), 'Webhook 查询密钥片段不得出现在报错中');
+      assert.ok(!err.message.includes('ExtraSecret999'), 'Webhook 额外 query 密钥不得出现在报错中');
+      assert.ok(!err.message.includes(SAMPLE_TG_TOKEN), '裸 Telegram Token 不得出现在报错中');
+      assert.ok(!err.message.includes(SAMPLE_WEBHOOK_SECRET), '签名密钥不得出现在报错中');
+      return true;
+    });
+    const combined = JSON.stringify(fallback.view()) + '\n' + logs.join('\n');
+    assert.ok(!combined.includes('DingSecretQueryToken777888'));
+    assert.ok(!combined.includes(SAMPLE_TG_TOKEN));
+    assert.ok(!combined.includes(SAMPLE_WEBHOOK_SECRET));
+  } finally {
+    fallback.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('治理回归（P1/P2）：enqueue 抑制语义、P0 bypassPolicy 保留 Ack+兜底、静默窗优先于重启合并与冷启动边界', async () => {
+  const dir = temp();
+  const file = join(dir, 'notify.sqlite');
+  let clock = Date.UTC(2026, 11, 18, 10, 0, 0);
+  const postedCards: string[] = [];
+  const fallbackBodies: string[] = [];
+  const off = new Set(['cap-yt-fault']);
+
+  const policy = openAlertPolicy(file, { now: () => clock, log: () => {} });
+  const fallback = openAlertFallback(dir, {
+    now: () => clock,
+    lookupHost: PUBLIC_DNS,
+    log: () => {},
+    fetchImpl: async (_url, init) => {
+      fallbackBodies.push(String(init.body ?? ''));
+      return Response.json({ ok: true });
+    },
+  });
+  fallback.save({
+    triggerOnP0: true,
+    triggerOnPrimaryFailure: true,
+    telegram: { enabled: true, botToken: SAMPLE_TG_TOKEN, chatId: SAMPLE_TG_CHAT },
+  });
+  const notifier = createNotifier({
+    file,
+    feishu: FAKE_FEISHU,
+    alertEnabled: c => !off.has(c),
+    policy,
+    fallback,
+    now: () => clock,
+    fetchImpl: async (_url, init) => {
+      postedCards.push(extractCardTexts(JSON.parse(String(init.body)) as Record<string, unknown>));
+      return Response.json({ code: 0 });
+    },
+    events: () => [],
+    latestSeq: () => 0,
+    log: () => {},
+  });
+  const noRobot = createNotifier({
+    file: join(dir, 'notify-norobot.sqlite'),
+    feishu: null,
+    alertEnabled: c => !off.has(c),
+    events: () => [],
+    latestSeq: () => 0,
+    log: () => {},
+  });
+  try {
+    // 1) P1-4: 默认 restartSuppressStop=true，分进程常规 SIGTERM（isUpdateRestart=false）也抑制独立停服实现 4->1
+    assert.equal(policy.config().restartSuppressStop, true);
+    assert.equal(policy.recordGracefulStop({ at: clock, isUpdateRestart: false }).sendStopAlert, false);
+    // 手动关闭 restartSuppressStop 后：普通 SIGTERM 发送停服，升级重启（isUpdateRestart=true）仍抑制停服
+    policy.save({ restartSuppressStop: false });
+    assert.equal(policy.recordGracefulStop({ at: clock + 1_000, isUpdateRestart: false }).sendStopAlert, true);
+    assert.equal(policy.recordGracefulStop({ at: clock + 2_000, isUpdateRestart: true }).sendStopAlert, false);
+
+    // 2) P2-2: 冷启动（距上次优雅停服超过 120s）绝不误报 suppressedStop 或虚拟合并 1 条
+    const coalescedBeforeCold = policy.view(clock).stats.restartCoalescedTotal;
+    clock += 300_000;
+    policy.beginStartup({ at: clock, hadCrash: false });
+    assert.equal(policy.view(clock).stats.restartCoalescedTotal, coalescedBeforeCold);
+    assert.deepEqual(policy.drainPendingDigests(clock + 60_000, false), [], '冷启动无启动消息时不得发出空重启摘要');
+
+    // 3) P2-1: 静默窗开启期间重启 -> 维护静默优先于重启合并，P2 启动与重启摘要绝不泄露到飞书
+    policy.save({ quietMinutes: 30, quietAllowP0: false, quietReason: '停机维护' });
+    policy.recordGracefulStop({ at: clock, isUpdateRestart: true });
+    clock += 3_000;
+    policy.beginStartup({ at: clock, hadCrash: false });
+    const quietStart = notifier.enqueue('【服务启动】交易服务已启动', { category: 'service-lifecycle' });
+    assert.deepEqual(quietStart, { accepted: true, outboxId: null, suppressed: true }, '静默抑制须返回 accepted=true 避免监控模块重试风暴');
+    clock += 50_000;
+    await notifier.flush();
+    assert.equal(postedCards.length, 0, '静默期内不得发送 P2 重启摘要');
+
+    // 4) P1-3: P0【服务异常停止】使用 { bypassPolicy: true } 在 quietAllowP0=false 下仍穿透静默、入队 Ack、且触发备用通道；
+    //    而 { bypassPolicy: true, internalNotice: true } 审计通知不入 Ack 也不触发备用通道！
+    const auditId = notifier.notify('【飞书告警策略】已更新静默窗', undefined, { bypassPolicy: true, internalNotice: true });
+    assert.equal(typeof auditId, 'number');
+    assert.equal(policy.listUnacked({ limit: 10 }).counts.total, 0);
+    assert.equal(fallbackBodies.length, 0);
+
+    const stopFaultId = notifier.notify('【服务异常停止】写入租约已失去', 'service-fault', { bypassPolicy: true });
+    assert.equal(typeof stopFaultId, 'number');
+    await notifier.flush();
+    assert.equal(policy.listUnacked({ limit: 10 }).counts.p0, 1, 'P0 服务异常停止必须进入未确认 Ack 列表');
+    assert.equal(fallbackBodies.length, 1, 'P0 服务异常停止必须触发备用通道兜底');
+    assert.match(fallbackBodies[0]!, /服务异常停止/);
+
+    // 5) P1-1: enqueue 在类别关闭时对有机器人返回 accepted=true, suppressed=true；无机器人返回 accepted=false
+    const switchedOff = notifier.enqueue('【Cap YT 监控 · 风险告警】5 分钟大额买 PT', { category: 'cap-yt-fault' });
+    assert.deepEqual(switchedOff, { accepted: true, outboxId: null, suppressed: true });
+    const noRobotRes = noRobot.enqueue('【Cap YT 监控 · 风险告警】5 分钟大额买 PT', { category: 'cap-yt-fault' });
+    assert.deepEqual(noRobotRes, { accepted: false, outboxId: null, suppressed: true });
+  } finally {
+    noRobot.close();
+    notifier.close();
+    fallback.close();
+    policy.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

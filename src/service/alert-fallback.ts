@@ -183,8 +183,8 @@ export function isBlockedIpAddress(address: string): boolean {
   if (family === 6) {
     const groups = expandIpv6Groups(trimmed);
     if (!groups) return true;
-    const allZeroExceptLast = groups.slice(0, 7).every(g => g === 0);
-    if (allZeroExceptLast && (groups[7] === 0 || groups[7] === 1)) return true; // :: and ::1
+    // ::/96 覆盖 ::、::1 及已废弃的 IPv4-compatible IPv6（如 ::127.0.0.1、::169.254.169.254）
+    if (groups.slice(0, 6).every(g => g === 0)) return true;
     // IPv4-mapped ::ffff:0:0/96 or IPv4-translated 64:ff9b::/96
     const isMappedV4 = groups.slice(0, 5).every(g => g === 0) && groups[5] === 0xffff;
     const isNat64 = groups[0] === 0x0064 && groups[1] === 0xff9b && groups.slice(2, 6).every(g => g === 0);
@@ -198,8 +198,11 @@ export function isBlockedIpAddress(address: string): boolean {
       return isBlockedIpv4(octets);
     }
     const g0 = groups[0]!;
+    if (g0 === 0x0064 && groups[1] === 0xff9b && groups[2] === 0x0001) return true; // 64:ff9b:1::/48 local-use translation
+    if (g0 === 0x2002) return true;            // 2002::/16 6to4
     if ((g0 & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
     if ((g0 & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((g0 & 0xffc0) === 0xfec0) return true; // fec0::/10 deprecated site-local
     if ((g0 & 0xff00) === 0xff00) return true; // ff00::/8 multicast
     if (g0 === 0x0100 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0) return true; // 100::/64 discard
     if (g0 === 0x2001 && groups[1] === 0x0db8) return true; // 2001:db8::/32 documentation
@@ -269,12 +272,38 @@ export function maskWebhookUrl(rawUrl: string): string {
   }
 }
 
+function collectWebhookSecrets(wh: StoredWebhook | null | undefined): string[] {
+  if (!wh) return [];
+  const out: string[] = [wh.url];
+  if (wh.secret) out.push(wh.secret);
+  try {
+    const parsed = new URL(wh.url);
+    if (parsed.pathname && parsed.pathname.length > 1) {
+      out.push(parsed.pathname);
+      for (const seg of parsed.pathname.split('/')) {
+        if (seg.length >= 6 && !/^(?:services|open-apis|webhooks|robot|cgi-bin|webhook)$/.test(seg)) {
+          out.push(seg);
+        }
+      }
+    }
+    if (parsed.search && parsed.search.length > 1) {
+      out.push(parsed.search);
+      for (const [, val] of parsed.searchParams) {
+        if (val.length >= 6) out.push(val);
+      }
+    }
+  } catch { /* ignore */ }
+  return out;
+}
+
 function sanitizeSecretsInText(text: string, secrets: readonly (string | null | undefined)[]): string {
   let out = text;
-  for (const secret of secrets) {
-    if (secret && secret.length >= 4) out = out.split(secret).join('[已脱敏]');
+  const unique = [...new Set(secrets.filter((s): s is string => typeof s === 'string' && s.length >= 4))].sort((a, b) => b.length - a.length);
+  for (const secret of unique) {
+    out = out.split(secret).join('[已脱敏]');
   }
   out = out.replace(/bot\d{5,16}:[A-Za-z0-9_-]{8,}/gi, 'bot[已脱敏]');
+  out = out.replace(/\b\d{5,16}:[A-Za-z0-9_-]{20,100}\b/g, '[已脱敏]');
   return redactDiagnostic(out).slice(0, 200);
 }
 
@@ -424,8 +453,12 @@ export function openAlertFallback(dir: string, {
     diskIdentity = null;
   }
 
-  function currentSecrets(): (string | null | undefined)[] {
-    return [stored?.telegram?.botToken, stored?.webhook?.url, stored?.webhook?.secret];
+  function secretsOf(cfg: StoredFallbackConfig | null): string[] {
+    if (!cfg) return [];
+    return [
+      ...(cfg.telegram ? [cfg.telegram.botToken] : []),
+      ...collectWebhookSecrets(cfg.webhook),
+    ];
   }
 
   /** L207：每次读、写、测试、移除、兜底发送前统一核验磁盘文件身份、符号链接与权限。 */
@@ -489,13 +522,23 @@ export function openAlertFallback(dir: string, {
         loadError = `备用告警通道配置文件超过 ${MAX_FALLBACK_FILE_BYTES} 字节上限`;
         return;
       }
-      const parsed = parseStoredConfig(JSON.parse(buf.toString('utf8', 0, length)));
+      let rawJson: unknown;
+      try {
+        rawJson = JSON.parse(buf.toString('utf8', 0, length));
+      } catch {
+        // 严禁把 V8 SyntaxError.message 暴露给日志或前端（损坏点附近可能携带原始密钥碎片）。
+        clearMemory();
+        loadError = '备用告警通道配置文件不是合法 JSON，已拒绝加载';
+        return;
+      }
+      const parsed = parseStoredConfig(rawJson);
       stored = parsed;
       diskIdentity = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
       loadError = null;
     } catch (failure) {
       clearMemory();
-      loadError = `备用告警通道配置文件格式无效：${failure instanceof Error ? sanitizeSecretsInText(failure.message, []) : '解析失败'}`;
+      const safeMsg = failure instanceof ContractError ? failure.message : failure instanceof Error ? sanitizeSecretsInText(failure.message, []) : '配置校验失败';
+      loadError = `备用告警通道配置文件格式无效：${safeMsg}`;
     } finally {
       closeSync(fd);
     }
@@ -771,6 +814,7 @@ export function openAlertFallback(dir: string, {
       reason: input.reason,
       at: input.at,
     });
+    const whSecrets = collectWebhookSecrets(wh);
     const reqSignal = input.signal ? anySignal([input.signal], FALLBACK_TIMEOUT_MS) : AbortSignal.timeout(FALLBACK_TIMEOUT_MS);
     let response: Response;
     try {
@@ -782,7 +826,7 @@ export function openAlertFallback(dir: string, {
         signal: reqSignal,
       });
     } catch (failure) {
-      throw new Error(sanitizeSecretsInText(failure instanceof Error ? failure.message : String(failure), [wh.url, wh.secret]));
+      throw new Error(sanitizeSecretsInText(failure instanceof Error ? failure.message : String(failure), whSecrets));
     }
     const raw = await readBoundedText(response, MAX_RESPONSE_BYTES).catch(() => '');
     if (!response.ok) {
@@ -796,7 +840,7 @@ export function openAlertFallback(dir: string, {
       const biz = parsed.code ?? parsed.StatusCode ?? parsed.errcode;
       if (biz !== undefined && biz !== 0) {
         const msg = typeof parsed.msg === 'string' ? parsed.msg : typeof parsed.errmsg === 'string' ? parsed.errmsg : '';
-        throw new Error(`备用 Webhook（${host}）返回业务码 ${String(biz)}${msg ? ` ${sanitizeSecretsInText(msg, [wh.url, wh.secret]).slice(0, 80)}` : ''}`);
+        throw new Error(`备用 Webhook（${host}）返回业务码 ${String(biz)}${msg ? ` ${sanitizeSecretsInText(msg, whSecrets).slice(0, 80)}` : ''}`);
       }
     }
   }
@@ -813,6 +857,7 @@ export function openAlertFallback(dir: string, {
       const waitSec = Math.ceil((TEST_COOLDOWN_MS - (at - lastTestAt)) / 1000);
       throw new ContractError(429, 'fallback_test_cooldown', `测试过于频繁，请 ${waitSec} 秒后再试`);
     }
+    const snapshotSecrets = secretsOf(stored);
     if (channel === 'telegram') {
       const tg = stored?.telegram;
       if (!tg) throw new ContractError(400, 'fallback_not_configured', '尚未配置 Telegram 备用通道');
@@ -830,7 +875,7 @@ export function openAlertFallback(dir: string, {
         log('备用告警通道测试成功：Telegram');
         return { ok: true, channel, at: tgLastSentAt, fallback: view() };
       } catch (failure) {
-        const msg = sanitizeSecretsInText(failure instanceof Error ? failure.message : String(failure), currentSecrets());
+        const msg = sanitizeSecretsInText(failure instanceof Error ? failure.message : String(failure), snapshotSecrets);
         tgLastError = msg;
         log(`备用告警通道测试失败（Telegram）：${msg}`);
         throw new ContractError(502, 'fallback_send_failed', `Telegram 测试发送失败：${msg}`);
@@ -853,7 +898,7 @@ export function openAlertFallback(dir: string, {
       log(`备用告警通道测试成功：Webhook（${maskWebhookUrl(wh.url)}）`);
       return { ok: true, channel, at: whLastSentAt, fallback: view() };
     } catch (failure) {
-      const msg = sanitizeSecretsInText(failure instanceof Error ? failure.message : String(failure), currentSecrets());
+      const msg = sanitizeSecretsInText(failure instanceof Error ? failure.message : String(failure), snapshotSecrets);
       whLastError = msg;
       log(`备用告警通道测试失败（Webhook）：${msg}`);
       throw new ContractError(502, 'fallback_send_failed', `Webhook 测试发送失败：${msg}`);
@@ -894,7 +939,7 @@ export function openAlertFallback(dir: string, {
     if (!stored || loadError) return { delivered: false, channels: [] };
     const cfg = stored;
     const at = input.at ?? now();
-    const secrets = currentSecrets();
+    const secrets = secretsOf(cfg);
     const deliveredChannels: ('telegram' | 'webhook')[] = [];
 
     const tasks: Promise<void>[] = [];

@@ -12,13 +12,13 @@ v0.244.0 起 ASTER 配对下线（[pair-removal.md](pair-removal.md)），「AST
 
 1. **用户可见行为变更**：
    - **补齐近期新模块告警分组与开关**：新增 `CrossEx 跨所全仓`（`crossex`）、`Cap YT 监控`（`cap-yt`）、`跨所资金费套利`（`funding-arb`）、`币种阶段研判`（`token-regime`）、`资金费组合`（`fundingbook`）、`拦截统计（CrowdSec）`（`crowdsec`）六个分组共 12 类开关，并将 `capYt`、`fundingArb`、`tokenRegime` 的通知回调接入类别开关校验。
-   - **重启窗口合并与风暴折叠**：正常更新/重启时在可配置窗口（默认 45 秒）内将 `【服务启动】` 与 Apyx CoW / 循环贷、CEX 接针等自动恢复进度合并为单条重启摘要（在线更新触发的正常停服同步抑制独立停服刷屏）；故障、崩溃与自动恢复拦截等 P0/P1 告警绝不延迟或折叠吞没。同签名高频重复告警超过阈值（默认 60 秒 5 条）后自动折叠并周期输出折叠汇总。
+   - **重启窗口合并与风暴折叠**：正常更新/重启时在可配置窗口（默认 45 秒）内将 `【服务启动】` 与 Apyx CoW / 循环贷、CEX 接针等自动恢复进度合并为单条重启摘要；默认开启常规停止信号（SIGTERM）独立停服抑制，并同时在分进程与单进程下只读探测 `install.sh` 的 `.restarting-executor` 与 `executor`/`current` 切版信号，实现生产重启 4→1 合并（异常停服、崩溃与自动恢复拦截等 P0/P1 告警绝不延迟或折叠吞没，长时人工停机由副服务器 `main-watch` 兜底感知）。同签名高频重复告警超过阈值（默认 60 秒 5 条）后自动折叠并周期输出折叠汇总；维护静默窗优先于重启/风暴常规摘要，静默期内不泄露 P2 重启摘要。
    - **定时摘要防限流下限与退避**：页面与服务端将定时摘要非零间隔下限收紧至 `15` 分钟（`0` 仍为关闭，避免 10 分钟高频触发飞书 `code 11233` 群限流）；旧库或 `config.json` 中低于 15 分钟的存量间隔启动时平滑按 15 分钟执行并写日志，不拒绝启动。飞书返回 HTTP 429 / 业务码 `11232` / `11233` 时，主通道与定时摘要均按指数退避冷却，且主通道在同轮多批发送间保持最小节拍间隔。
    - **P0/P1/P2 分级、维护静默窗与 Ack 闭环**：每条告警按标题与类别划分为 `P0`（资金与安全阻断）、`P1`（重要风险/异常）、`P2`（常规进度/恢复/机会）；支持一次性维护窗（如 30 分钟 / 2 小时 / 自定义截止时刻）及每日 UTC+8 免打扰时段，可配置静默期是否放行 P0；P0/P1 告警记录入 `notify.sqlite` 的 `alert_history` 表，在页面提供未确认列表、单条/批量/全部确认（Ack）及备注。
    - **备用告警通道（Telegram Bot / 自定义 HTTPS Webhook）**：凭据存入数据目录独立 `0o600` 文件 `alert-fallback.json`（遵守 L207 磁盘身份核验与符号链接拒绝）；自定义 Webhook 强制仅允许 `https://`（443 端口、禁止 IP 字面量与内网域名）、域名白名单、发送前 DNS 公网 IP 校验（拦截回环/RFC1918/Tailscale CGNAT/云元数据/IPv6 ULA）及 `redirect: 'error'`；仅在主通道连续失败/限流、未配主机器人或 P0 级告警时兜底；所有日志、错误与页面响应严格脱敏，绝不回显 Token、Webhook 完整路径或签名密钥。
 2. **影响面**：
    - 后端：`src/service/feishu-alerts.ts`、`src/service/feishu.ts`、`src/service/feishu-card.ts`、`src/service/summary.ts`、新增 `src/service/alert-policy.ts` 与 `src/service/alert-fallback.ts`、`src/http-operations.ts`、`src/service/main.ts`（仅最小告警接线与重启合并钩子）。不修改主库 `executor-live.sqlite`、不修改交易执行状态机、不修改 `src/read-token.ts` 与 `src/read-redact.ts`。
-   - 前端：`web/src/FeishuAlertsPage.tsx`、`web/src/feishu-alerts-form.ts`、`web/src/SettingsPage.tsx`（定时摘要下限提示与校验同步为 15 分钟）、`web/src/styles.css`。零内联样式，严格满足既有生产 CSP。
+   - 前端：`web/src/FeishuAlertsPage.tsx`、`web/src/feishu-alerts-form.ts`、`web/src/SettingsPage.tsx`（定时摘要下限提示与校验同步为 15 分钟）、`web/src/feishu-alerts.css`（独立懒加载，不增加首屏 `index.css` 体积）。零内联样式，严格满足既有生产 CSP。
    - 接口安全边界：`GET /api/feishu-alerts` 保持原有只读开关视图结构不变（兼容既有 `system` 范围只读令牌）；新增 `/api/feishu-alerts/console`、`/policy`、`/unacked`、`/ack`、`/fallback`、`/fallback/test`、`/fallback/remove` 全部为**登录会话专属接口**（不在 `READ_TOKEN_ROUTES` 且处理器内显式校验 `access === 'session'`，只读令牌一律 403；全部写操作由 `src/http.ts` 强制校验会话 Cookie + `x-pa-executor: 1` + `application/json`）。
 3. **失败与回滚**：
    - `notify.sqlite` 仅使用 `CREATE TABLE IF NOT EXISTS` 新增 `alert_policy_config`、`alert_runtime_state`、`alert_history` 三张独立表，不修改任何旧表结构或旧行。策略库打开失败时降级放行全部告警，保存返回 503。
@@ -30,7 +30,7 @@ v0.244.0 起 ASTER 配对下线（[pair-removal.md](pair-removal.md)），「AST
 ## 1 范围
 
 - 管的是经主通知器（`src/service/feishu.ts`，发件箱 `notify.sqlite`，机器人 `secrets.json` 的 `feishu`）发出、此前没有任何开关或阈值的消息，各类别见第 3 节（以 `src/service/feishu-alerts.ts` 为准）。
-- 不管已有设置的消息，它们不带类别，开关对它们无效：行情阈值告警（行情监控页的告警设置）、合约机会告警、链上折价提醒（扫描设置）、期权 IV 阈值告警（期权 IV 页内设置）、Apyx 行情与砸盘阈值告警（Apyx 监控页内设置）、Cap YT 监控告警（Cap YT 页内设置）、定时运行摘要（设置页的间隔，0 为关闭）、行情告警的连接测试、副服务器巡检 main-watch（副服务器自己的配置）。修改开关时发的【飞书告警设置】通知也不带类别。
+- 不管已有设置的消息，它们不带类别，开关对它们无效：行情阈值告警（行情监控页的告警设置）、合约机会告警、链上折价提醒（扫描设置）、期权 IV 阈值告警（期权 IV 页内设置）、Apyx 行情与砸盘阈值告警（Apyx 监控页内设置）、定时运行摘要（设置页的间隔，0 为关闭）、行情告警的连接测试、副服务器巡检 main-watch（副服务器自己的配置）。修改开关或策略时发的【飞书告警设置】/【飞书告警策略】审计通知也不带类别。Cap YT、跨所资金费套利与币种阶段研判已接入本页类别开关总控（模块内阈值与本页分类开关同时生效；被本页开关或策略主动抑制时 `monitorRobot.queue` 返回已受理，确保模块游标与冷却正常推进，不陷入重复补发循环）。
 - 只做开关。各告警的持续时长、重复间隔仍是代码常量；海力士两腿失衡的阈值与后台检测总开关仍在海力士页修改（在「飞书告警」页关闭仅停发飞书、仍写日志；在海力士页关闭失衡告警则同时停止后台检测与告警日志）。
 
 ## 2 用户可见行为
@@ -85,7 +85,7 @@ v0.244.0 起 ASTER 配对下线（[pair-removal.md](pair-removal.md)），「AST
 
 - 类别表、归类函数与设置库在 `src/service/feishu-alerts.ts`。
 - 统一卡片格式（v0.208.0，R2，回滚版本 `v0.207.0`）：所有经 `src/service/feishu.ts` 出站队列（`notify.sqlite` / `notify-monitor.sqlite`）及 `src/service/main.ts` 直发/测试钩子发出的飞书通知统一渲染为飞书 Card JSON 2.0（`src/service/feishu-card.ts`，零 `node:*` 依赖）：按严重红、告警橙、机会青、恢复绿、通知/测试蓝自动着色，标题与时间戳上移至卡片页眉，行情阈值/链上折价/永续机会/期权 IV/保证金等消息结构化分块并弱化底栏；`outbox` 新增可空列 `card_json` 供定制卡片（如 Apyx 监控）单独发卡，同时始终保留脱敏可读的 `outbox.text` 供日志、「运行状态」页与回滚到 `v0.207.0` 时无损降级发送；畸形或超 16 KB 卡片载荷自动回落通用卡片格式不阻塞出站。
-- 通知器的 `notify(text, category?)`、`notifyCard(text, card, category?)`、`notifyOnce(key, text, category?)` 多一个可选的类别；事件日志转出的消息由 `describeEvent` 给出类别（`EVENT_CATEGORIES`，任务按品种与状态另判；已下线配对的划转与 ADL 事件类型不再登记，旧日志行不再生成消息）。入队前（`insert`）判断开关：关闭的只写日志、返回 null。去重键（`once`、`repeats`）、事件游标与各模块自己的告警状态照常推进，所以关闭期间不积压，重新开启后不补发，也不会只发恢复不发异常之外的错乱。
+- 通知器的 `notify(text, category?, opts?)`、`notifyCard(text, card, category?, opts?)`、`enqueue(text, opts?)`、`notifyOnce(key, text, category?)` 支持类别与治理策略选项（`bypassPolicy` 跳过静默/风暴/重启抑制但对 P0 仍保留 Ack 与备用通道兜底；`internalNotice` 仅用于设置/策略审计通知，不进 Ack 与备用通道）；事件日志转出的消息由 `describeEvent` 给出类别（`EVENT_CATEGORIES`，任务按品种与状态另判；已下线配对的划转与 ADL 事件类型不再登记，旧日志行不再生成消息）。入队前（`insert`）判断开关与治理策略：被开关、静默窗、风暴折叠或重启合并主动抑制时写日志并推进去重/事件游标，且 `enqueue(...).accepted` 返回 `true`（仅未配置机器人时为 `false`），确保 `capYt`、`fundingArb`、`tokenRegime` 等监控模块的游标、历史与冷却正常推进，不因主动关闭而循环重试。
 - 各模块的发送回调在 `src/service/main.ts` 接线时带上类别。期权、依赖巡检、MEV 各自只有一个回调，接线处按消息标题归类（`optionsCategory` 等），不改模块内部。
 - 设置存在数据目录 `notify.sqlite` 的新表 `alert_switches(category, enabled, updated_at)`，用单独的连接；只有改过的类别有行。旧版本不读这张表；新版本留下的未知类别行保留并忽略。
 - 值班治理引擎（`src/service/alert-policy.ts`）：在 `notify.sqlite` 中采用只加不改的 `CREATE TABLE IF NOT EXISTS` 新增 `alert_policy_config`、`alert_runtime_state`、`alert_history` 三张表；`feishu.ts` 在 `txWithSideEffects` 事务提交后统一落盘告警历史与触发备用通道，避免跨连接写锁冲突。`summary.ts` 将非零定时摘要下限收紧为 `MIN_SUMMARY_MINUTES = 15`，兼容旧库/旧配置低于 15 分钟时平滑按 15 分钟运行，遇到 HTTP 429 或飞书 `code 11232 / 11233` 按 5→10→20→30 分钟指数退避。

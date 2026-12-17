@@ -92,7 +92,9 @@ export const DEFAULT_ALERT_POLICY_CONFIG: Readonly<AlertPolicyConfig> = Object.f
   stormThreshold: DEFAULT_STORM_THRESHOLD,
   restartCoalesceEnabled: true,
   restartWindowSec: DEFAULT_RESTART_WINDOW_SEC,
-  restartSuppressStop: false,
+  // 生产分离部署（控制面/执行面解耦）与常规 systemctl restart 默认抑制独立停服刷屏，实现重启 4->1 合并；
+  // 真实异常停服与崩溃走 service-fault (P0) 绝不抑制，手工长停由副服 main-watch 巡检告警兜底。
+  restartSuppressStop: true,
 });
 
 export interface QuietStatus {
@@ -531,14 +533,15 @@ export function openAlertPolicy(file: string, { now = Date.now, log = line => pr
     }
     const isNormalRestart = !hadCrash && lastStop !== null && at >= lastStop.at && at - lastStop.at <= RESTART_GAP_MAX_MS;
     if (config.restartCoalesceEnabled && !hadCrash) {
+      const stopWasSuppressed = isNormalRestart && Boolean(lastStop?.isUpdateRestart || config.restartSuppressStop);
       restartWindow = {
         startedAt: at,
         endsAt: at + config.restartWindowSec * 1000,
         isNormalRestart,
-        suppressedStop: Boolean(lastStop?.isUpdateRestart || (isNormalRestart && config.restartSuppressStop)),
+        suppressedStop: stopWasSuppressed,
         startupLine: null,
         resumedModules: [],
-        coalescedCount: lastStop && (lastStop.isUpdateRestart || config.restartSuppressStop) ? 1 : 0,
+        coalescedCount: stopWasSuppressed ? 1 : 0,
       };
     } else {
       restartWindow = null;
@@ -551,7 +554,14 @@ export function openAlertPolicy(file: string, { now = Date.now, log = line => pr
     const severity = resolveAlertSeverity(input.text, input.category);
     const title = parsed.title;
 
-    // 1) 重启窗口合并：仅在非故障 P2 生命周期与自动恢复进度上生效，P0/P1 故障绝不延迟。
+    // 1) 维护/免打扰静默窗优先于重启合并，避免静默期结束重启窗口时 P2 摘要穿透静默窗；P0 可按配置穿透。
+    const quiet = evaluateQuietWindow(config, at);
+    if (quiet.active && !(severity === 'P0' && quiet.allowP0)) {
+      quietMutedTotal += 1;
+      return { action: 'mute_quiet', severity, title, quietMode: quiet.mode };
+    }
+
+    // 2) 重启窗口合并：仅在非故障 P2 生命周期与自动恢复进度上生效，P0/P1 故障绝不延迟。
     if (config.restartCoalesceEnabled && restartWindow && at < restartWindow.endsAt && severity === 'P2') {
       const isNormalStart = input.category === 'service-lifecycle' && title === '服务启动' && restartWindow.isNormalRestart;
       const isAutoResume = isAutoResumeProgress(title, input.category);
@@ -565,13 +575,6 @@ export function openAlertPolicy(file: string, { now = Date.now, log = line => pr
         restartCoalescedTotal += 1;
         return { action: 'coalesce_restart', severity, title };
       }
-    }
-
-    // 2) 维护/免打扰静默窗：可配置 P0 穿透，其余级别静默但保留日志与历史。
-    const quiet = evaluateQuietWindow(config, at);
-    if (quiet.active && !(severity === 'P0' && quiet.allowP0)) {
-      quietMutedTotal += 1;
-      return { action: 'mute_quiet', severity, title, quietMode: quiet.mode };
     }
 
     // 3) 告警风暴折叠：按 (category, title) 滑动窗口计数；超出阈值后折叠并周期汇总。
@@ -618,6 +621,7 @@ export function openAlertPolicy(file: string, { now = Date.now, log = line => pr
 
   function drainPendingDigests(at = now(), force = false): PendingDigest[] {
     const digests: PendingDigest[] = [];
+    const quiet = evaluateQuietWindow(config, at);
     if (restartWindow && (force || at >= restartWindow.endsAt)) {
       const current = restartWindow;
       restartWindow = null;
@@ -628,24 +632,39 @@ export function openAlertPolicy(file: string, { now = Date.now, log = line => pr
         const suffix = current.suppressedStop
           ? `（本次更新/重启共合并 ${current.coalescedCount} 条停服、启动与自动恢复通知）`
           : `（重启窗口合并 ${current.coalescedCount} 条启动与自动恢复通知）`;
-        digests.push({
-          kind: 'restart_digest',
-          text: `【服务已完成重启】${parts.join('；')}${suffix}`,
-          category: 'service-lifecycle',
-          severity: 'P2',
-        });
+        const text = `【服务已完成重启】${parts.join('；')}${suffix}`;
+        if (quiet.active) {
+          quietMutedTotal += 1;
+          log(`告警：${text}（维护静默窗生效，重启摘要仅记日志未发送）`);
+          recordAlert({ at, severity: 'P2', category: 'service-lifecycle', title: '服务已完成重启', text, status: 'muted_quiet', ackRequired: false });
+        } else {
+          digests.push({
+            kind: 'restart_digest',
+            text,
+            category: 'service-lifecycle',
+            severity: 'P2',
+          });
+        }
       }
     }
     const windowMs = config.stormWindowSec * 1000;
     for (const [key, bucket] of stormBuckets) {
       if (bucket.suppressedCount > 0 && (force || at - bucket.firstSuppressedAt >= windowMs)) {
         const snippet = redactDiagnostic(bucket.lastText).replace(/\s+/g, ' ').slice(0, 220);
-        digests.push({
-          kind: 'storm_digest',
-          text: `【告警风暴折叠】「${bucket.title}」在近 ${config.stormWindowSec} 秒内高频触发，已折叠 ${bucket.suppressedCount} 条重复告警；最新一条：${snippet}`,
-          ...(bucket.category ? { category: bucket.category } : {}),
-          severity: bucket.severity === 'P0' ? 'P0' : 'P1',
-        });
+        const digestSeverity: AlertSeverity = bucket.severity === 'P0' ? 'P0' : 'P1';
+        const text = `【告警风暴折叠】「${bucket.title}」在近 ${config.stormWindowSec} 秒内高频触发，已折叠 ${bucket.suppressedCount} 条重复告警；最新一条：${snippet}`;
+        if (quiet.active && !(digestSeverity === 'P0' && quiet.allowP0)) {
+          quietMutedTotal += 1;
+          log(`告警：${text}（维护静默窗生效，风暴汇总仅记日志未发送）`);
+          recordAlert({ at, severity: digestSeverity, category: bucket.category ?? null, title: '告警风暴折叠', text, status: 'muted_quiet', foldedCount: bucket.suppressedCount, ackRequired: true });
+        } else {
+          digests.push({
+            kind: 'storm_digest',
+            text,
+            ...(bucket.category ? { category: bucket.category } : {}),
+            severity: digestSeverity,
+          });
+        }
         bucket.suppressedCount = 0;
         bucket.firstSuppressedAt = 0;
       }

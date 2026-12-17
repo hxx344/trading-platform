@@ -476,7 +476,8 @@ for (const stage of ['运行中', '停止收尾中'] as const) {
     const alerts = sent.filter(line => line.includes('写入租约已失去'));
     assert.equal(alerts.length, 1);
     assert.ok(alerts[0]!.startsWith(stage === '停止收尾中' ? '【停止期间写入租约失效】' : '【服务异常停止】'));
-    assert.equal(sent.filter(line => line.startsWith('【服务停止】')).length, stage === '停止收尾中' ? 1 : 0);
+    // 默认开启常规 SIGTERM 独立停服抑制以实现重启 4->1 合并；正常停服仍写日志，停止期间的 P0 租约失效照常推送。
+    assert.equal(sent.filter(line => line.startsWith('【服务停止】')).length, 0);
     assert.match(alerts[0]!, /其他实例已接管.*持有者已变化.*上次成功续租 \d{4}-.*本实例租约到期 \d{4}-.*检测时库内租约到期 \d{4}-.*北京时间/);
     assert.ok(!alerts[0]!.includes(successor));
     const logs = new DatabaseSync(join(dir, 'logs.sqlite'), { readOnly: true });
@@ -484,6 +485,9 @@ for (const stage of ['运行中', '停止收尾中'] as const) {
       const text = logs.prepare("SELECT text FROM lines WHERE text LIKE '写入租约已失去%'").get()?.text;
       assert.ok(typeof text === 'string' && alerts[0]!.includes(text));
       assert.ok(logs.prepare('SELECT 1 FROM lines WHERE text = ?').get(`告警：${alerts[0]}`));
+      if (stage === '停止收尾中') {
+        assert.ok(logs.prepare("SELECT 1 FROM lines WHERE text LIKE '告警：【服务停止】%'").get(), '常规停服仍须留痕到日志库');
+      }
     } finally { logs.close(); }
   });
 }

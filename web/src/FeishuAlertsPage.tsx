@@ -328,6 +328,8 @@ export function FeishuAlertsPage({ onExpired }: { onExpired: () => void }) {
 
   const stale = status === 'error' || status === 'offline';
   const consoleMissing = consoleRes.error instanceof ApiError && consoleRes.error.status === 404;
+  const consoleStale = !consoleMissing && (consoleRes.status === 'error' || consoleRes.status === 'offline');
+  const writeBlocked = busy !== null || stale || consoleStale;
   const consoleData = consoleRes.data;
   const { muted, critical } = mutedCount(data);
 
@@ -351,6 +353,7 @@ export function FeishuAlertsPage({ onExpired }: { onExpired: () => void }) {
     {!data.robot ? <Callout tone="warning">未配置飞书主机器人（密钥文件没有 feishu），主通道告警只写入日志；如已启用备用通道，P0 或故障告警仍可经备用通道兜底送达。</Callout> : null}
     {!data.available ? <Callout tone="error" role="alert">{data.error ?? '飞书告警设置不可用'}</Callout> : null}
     {stale ? <Callout tone="warning">刷新失败：{error?.message ?? '网络离线'}（显示的是上次结果，写操作暂不可用）</Callout> : null}
+    {consoleStale ? <Callout tone="warning"><span data-feishu-console-stale>值班控制台刷新失败：{consoleRes.error?.message ?? '网络离线'}（显示的是上次结果，策略、确认与备用通道写操作暂不可用）</span></Callout> : null}
     {policy?.quiet.active ? <Callout tone="warning" role="status">
       <div className="alert-callout-row">
         <span>
@@ -358,7 +361,7 @@ export function FeishuAlertsPage({ onExpired }: { onExpired: () => void }) {
           {policy.quiet.reason ? ` · 原因：${policy.quiet.reason}` : ''}
         </span>
         {policy.quiet.mode === 'temporary' ? (
-          <button type="button" className="button secondary" disabled={busy !== null} onClick={() => void handleQuietPreset(0)}>立即结束静默</button>
+          <button type="button" className="button secondary" disabled={writeBlocked} onClick={() => void handleQuietPreset(0)}>立即结束静默</button>
         ) : null}
       </div>
     </Callout> : null}
@@ -393,7 +396,7 @@ export function FeishuAlertsPage({ onExpired }: { onExpired: () => void }) {
                 maxLength={120}
                 placeholder="例：已人工核对仓位与对冲状态"
                 value={ackNote}
-                disabled={busy !== null}
+                disabled={writeBlocked}
                 onChange={event => setAckNote(event.target.value)}
               />
             </label>
@@ -401,7 +404,7 @@ export function FeishuAlertsPage({ onExpired }: { onExpired: () => void }) {
               type="button"
               className="button secondary"
               data-feishu-ack-all
-              disabled={busy !== null || consoleData.unackedCounts.total === 0}
+              disabled={writeBlocked || consoleData.unackedCounts.total === 0}
               onClick={() => void handleAck('all')}
             >
               全部确认
@@ -441,7 +444,7 @@ export function FeishuAlertsPage({ onExpired }: { onExpired: () => void }) {
                           type="button"
                           className="button primary"
                           data-ack-btn={item.id}
-                          disabled={busy !== null}
+                          disabled={writeBlocked}
                           onClick={() => void handleAck('single', item.id)}
                         >
                           确认
@@ -504,80 +507,80 @@ export function FeishuAlertsPage({ onExpired }: { onExpired: () => void }) {
             {!policy.available ? <Callout tone="error" role="alert">{policy.error ?? '告警策略库不可用'}</Callout> : null}
             <div className="alert-preset-bar">
               <span className="muted">临时维护静默：</span>
-              <button type="button" className="button secondary" data-quiet-preset="30" disabled={busy !== null || !policy.available} onClick={() => void handleQuietPreset(30)}>静默 30 分钟</button>
-              <button type="button" className="button secondary" data-quiet-preset="120" disabled={busy !== null || !policy.available} onClick={() => void handleQuietPreset(120)}>静默 2 小时</button>
-              <button type="button" className="button secondary" data-quiet-preset="480" disabled={busy !== null || !policy.available} onClick={() => void handleQuietPreset(480)}>静默 8 小时</button>
-              <button type="button" className="button secondary" data-quiet-preset="0" disabled={busy !== null || !policy.available || !policy.config.quietUntil} onClick={() => void handleQuietPreset(0)}>解除临时静默</button>
+              <button type="button" className="button secondary" data-quiet-preset="30" disabled={writeBlocked || !policy.available} onClick={() => void handleQuietPreset(30)}>静默 30 分钟</button>
+              <button type="button" className="button secondary" data-quiet-preset="120" disabled={writeBlocked || !policy.available} onClick={() => void handleQuietPreset(120)}>静默 2 小时</button>
+              <button type="button" className="button secondary" data-quiet-preset="480" disabled={writeBlocked || !policy.available} onClick={() => void handleQuietPreset(480)}>静默 8 小时</button>
+              <button type="button" className="button secondary" data-quiet-preset="0" disabled={writeBlocked || !policy.available || !policy.config.quietUntil} onClick={() => void handleQuietPreset(0)}>解除临时静默</button>
             </div>
             <form className="form-stack" onSubmit={event => { event.preventDefault(); void handleSavePolicy(); }}>
               <div className="alert-policy-grid">
                 <label className="alert-field" htmlFor="alert-daily-start">
                   <span>每日免打扰开始（UTC+8）</span>
                   <input id="alert-daily-start" data-slot="input" type="text" placeholder="23:00" value={currentPolicyDraft.dailyQuietStart}
-                    disabled={busy !== null || !policy.available}
+                    disabled={writeBlocked || !policy.available}
                     onChange={e => setPolicyDraft({ ...currentPolicyDraft, dailyQuietStart: e.target.value })} />
                 </label>
                 <label className="alert-field" htmlFor="alert-daily-end">
                   <span>每日免打扰结束（UTC+8）</span>
                   <input id="alert-daily-end" data-slot="input" type="text" placeholder="07:30" value={currentPolicyDraft.dailyQuietEnd}
-                    disabled={busy !== null || !policy.available}
+                    disabled={writeBlocked || !policy.available}
                     onChange={e => setPolicyDraft({ ...currentPolicyDraft, dailyQuietEnd: e.target.value })} />
                 </label>
                 <label className="alert-field" htmlFor="alert-quiet-reason">
                   <span>静默原因（可选）</span>
                   <input id="alert-quiet-reason" data-slot="input" type="text" maxLength={80} placeholder="例：版本发布与参数调整" value={currentPolicyDraft.quietReason}
-                    disabled={busy !== null || !policy.available}
+                    disabled={writeBlocked || !policy.available}
                     onChange={e => setPolicyDraft({ ...currentPolicyDraft, quietReason: e.target.value })} />
                 </label>
                 <label className="alert-field" htmlFor="alert-storm-window">
                   <span>风暴折叠窗口（秒，10–600）</span>
                   <input id="alert-storm-window" data-slot="input" type="text" inputMode="numeric" value={currentPolicyDraft.stormWindowSec}
-                    disabled={busy !== null || !policy.available}
+                    disabled={writeBlocked || !policy.available}
                     onChange={e => setPolicyDraft({ ...currentPolicyDraft, stormWindowSec: e.target.value })} />
                 </label>
                 <label className="alert-field" htmlFor="alert-storm-threshold">
                   <span>同签名放行上限（条，2–50）</span>
                   <input id="alert-storm-threshold" data-slot="input" type="text" inputMode="numeric" value={currentPolicyDraft.stormThreshold}
-                    disabled={busy !== null || !policy.available}
+                    disabled={writeBlocked || !policy.available}
                     onChange={e => setPolicyDraft({ ...currentPolicyDraft, stormThreshold: e.target.value })} />
                 </label>
                 <label className="alert-field" htmlFor="alert-restart-window">
                   <span>重启合并窗口（秒，10–180）</span>
                   <input id="alert-restart-window" data-slot="input" type="text" inputMode="numeric" value={currentPolicyDraft.restartWindowSec}
-                    disabled={busy !== null || !policy.available}
+                    disabled={writeBlocked || !policy.available}
                     onChange={e => setPolicyDraft({ ...currentPolicyDraft, restartWindowSec: e.target.value })} />
                 </label>
               </div>
               <div className="alert-check-group">
                 <label className="alert-check-row" htmlFor="alert-daily-enabled">
                   <input id="alert-daily-enabled" type="checkbox" role="switch" data-slot="switch" checked={currentPolicyDraft.dailyQuietEnabled}
-                    disabled={busy !== null || !policy.available}
+                    disabled={writeBlocked || !policy.available}
                     onChange={e => setPolicyDraft({ ...currentPolicyDraft, dailyQuietEnabled: e.target.checked })} />
                   <span>启用每日 UTC+8 免打扰时段</span>
                 </label>
                 <label className="alert-check-row" htmlFor="alert-quiet-allow-p0">
                   <input id="alert-quiet-allow-p0" type="checkbox" role="switch" data-slot="switch" checked={currentPolicyDraft.quietAllowP0}
-                    disabled={busy !== null || !policy.available}
+                    disabled={writeBlocked || !policy.available}
                     onChange={e => setPolicyDraft({ ...currentPolicyDraft, quietAllowP0: e.target.checked })} />
                   <span>静默期间仍放行 P0 资金与安全紧急告警（推荐开启）</span>
                 </label>
                 <label className="alert-check-row" htmlFor="alert-restart-coalesce">
                   <input id="alert-restart-coalesce" type="checkbox" role="switch" data-slot="switch" checked={currentPolicyDraft.restartCoalesceEnabled}
-                    disabled={busy !== null || !policy.available}
+                    disabled={writeBlocked || !policy.available}
                     onChange={e => setPolicyDraft({ ...currentPolicyDraft, restartCoalesceEnabled: e.target.checked })} />
                   <span>合并正常重启的启动与 Apyx / CEX 自动恢复通知（故障与恢复拦截绝不延迟）</span>
                 </label>
                 <label className="alert-check-row" htmlFor="alert-restart-suppress-stop">
                   <input id="alert-restart-suppress-stop" type="checkbox" role="switch" data-slot="switch" checked={currentPolicyDraft.restartSuppressStop}
-                    disabled={busy !== null || !policy.available}
+                    disabled={writeBlocked || !policy.available}
                     onChange={e => setPolicyDraft({ ...currentPolicyDraft, restartSuppressStop: e.target.checked })} />
-                  <span>常规停止信号（SIGTERM）同样抑制独立停服推送（在线更新重启默认已自动抑制）</span>
+                  <span>常规停止信号（SIGTERM）抑制独立停服推送（默认开启实现重启 4→1；关闭后仅在升级重启时抑制）</span>
                 </label>
               </div>
               <p className="muted">定时运行摘要已设置安全下限 {policy.minSummaryMinutes} 分钟（设置页修改），并与主通道共用飞书限流（code 11233）退避保护。</p>
               {policyMsg ? <Callout tone={policyMsg.tone === 'ok' ? 'success' : 'error'} role={policyMsg.tone === 'ok' ? 'status' : 'alert'}><span data-feishu-policy-message>{policyMsg.text}</span></Callout> : null}
               <div className="form-actions">
-                <button type="submit" className="button primary" data-policy-save disabled={busy !== null || !policy.available || policyDraft === null}>保存策略</button>
+                <button type="submit" className="button primary" data-policy-save disabled={writeBlocked || !policy.available || policyDraft === null}>保存策略</button>
                 {policyDraft !== null ? <button type="button" className="button secondary" disabled={busy !== null} onClick={() => { setPolicyDraft(null); setPolicyMsg(null); }}>撤销修改</button> : null}
               </div>
             </form>
@@ -597,23 +600,23 @@ export function FeishuAlertsPage({ onExpired }: { onExpired: () => void }) {
             <div className="alert-trigger-bar">
               <label className="alert-check-row" htmlFor="fallback-trigger-p0">
                 <input id="fallback-trigger-p0" type="checkbox" role="switch" data-slot="switch" checked={currentTriggerDraft.triggerOnP0}
-                  disabled={busy !== null || !fallback.available}
+                  disabled={writeBlocked || !fallback.available}
                   onChange={e => setTriggerDraft({ ...currentTriggerDraft, triggerOnP0: e.target.checked })} />
                 <span>P0 紧急告警同步发往备用通道</span>
               </label>
               <label className="alert-check-row" htmlFor="fallback-trigger-fail">
                 <input id="fallback-trigger-fail" type="checkbox" role="switch" data-slot="switch" checked={currentTriggerDraft.triggerOnPrimaryFailure}
-                  disabled={busy !== null || !fallback.available}
+                  disabled={writeBlocked || !fallback.available}
                   onChange={e => setTriggerDraft({ ...currentTriggerDraft, triggerOnPrimaryFailure: e.target.checked })} />
                 <span>飞书连续失败或触发限流时兜底</span>
               </label>
               <label className="alert-inline-num" htmlFor="fallback-fail-threshold">
                 <span>连续失败阈值</span>
                 <input id="fallback-fail-threshold" data-slot="input" type="text" inputMode="numeric" value={currentTriggerDraft.failureThreshold}
-                  disabled={busy !== null || !fallback.available}
+                  disabled={writeBlocked || !fallback.available}
                   onChange={e => setTriggerDraft({ ...currentTriggerDraft, failureThreshold: e.target.value })} />
               </label>
-              <button type="button" className="button secondary" disabled={busy !== null || !fallback.available || triggerDraft === null} onClick={() => void handleSaveFallbackTrigger()}>保存触发规则</button>
+              <button type="button" className="button secondary" disabled={writeBlocked || !fallback.available || triggerDraft === null} onClick={() => void handleSaveFallbackTrigger()}>保存触发规则</button>
             </div>
 
             <div className="alert-channel-grid">
@@ -635,7 +638,7 @@ export function FeishuAlertsPage({ onExpired }: { onExpired: () => void }) {
                 ) : <p className="muted">固定直连 api.telegram.org，不受内网探测风险影响。</p>}
                 <label className="alert-check-row" htmlFor="fallback-tg-enabled">
                   <input id="fallback-tg-enabled" type="checkbox" role="switch" data-slot="switch" checked={currentTgEnabled}
-                    disabled={busy !== null || !fallback.available}
+                    disabled={writeBlocked || !fallback.available}
                     onChange={e => setTgEnabled(e.target.checked)} />
                   <span>启用 Telegram 兜底</span>
                 </label>
@@ -643,20 +646,20 @@ export function FeishuAlertsPage({ onExpired }: { onExpired: () => void }) {
                   <span>Bot Token{fallback.telegram.configured ? '（留空保持原值）' : ''}</span>
                   <input id="fallback-tg-token" data-slot="input" type="password" autoComplete="off"
                     placeholder={fallback.telegram.configured ? '已配置，留空不修改' : '123456789:ABCdef...'}
-                    value={tgToken} disabled={busy !== null || !fallback.available}
+                    value={tgToken} disabled={writeBlocked || !fallback.available}
                     onChange={e => setTgToken(e.target.value)} />
                 </label>
                 <label className="alert-field" htmlFor="fallback-tg-chat">
                   <span>Chat ID{fallback.telegram.configured ? '（留空保持原值）' : ''}</span>
                   <input id="fallback-tg-chat" data-slot="input" type="text" autoComplete="off"
                     placeholder={fallback.telegram.configured ? (fallback.telegram.chatIdMasked ?? '留空不修改') : '-1001234567890 或 @channel'}
-                    value={tgChatId} disabled={busy !== null || !fallback.available}
+                    value={tgChatId} disabled={writeBlocked || !fallback.available}
                     onChange={e => setTgChatId(e.target.value)} />
                 </label>
                 <div className="form-actions">
-                  <button type="button" className="button primary" data-fallback-tg-save disabled={busy !== null || !fallback.available} onClick={() => void handleSaveTelegram()}>保存 Telegram</button>
-                  <button type="button" className="button secondary" data-fallback-tg-test disabled={busy !== null || !fallback.available || !fallback.telegram.configured} onClick={() => void handleTestFallback('telegram')}>发送测试</button>
-                  {fallback.telegram.configured ? <button type="button" className="button danger" data-fallback-tg-remove disabled={busy !== null} onClick={() => void handleRemoveFallback('telegram')}>移除</button> : null}
+                  <button type="button" className="button primary" data-fallback-tg-save disabled={writeBlocked || !fallback.available} onClick={() => void handleSaveTelegram()}>保存 Telegram</button>
+                  <button type="button" className="button secondary" data-fallback-tg-test disabled={writeBlocked || !fallback.available || !fallback.telegram.configured} onClick={() => void handleTestFallback('telegram')}>发送测试</button>
+                  {fallback.telegram.configured ? <button type="button" className="button danger" data-fallback-tg-remove disabled={writeBlocked} onClick={() => void handleRemoveFallback('telegram')}>移除</button> : null}
                 </div>
               </div>
 
@@ -678,7 +681,7 @@ export function FeishuAlertsPage({ onExpired }: { onExpired: () => void }) {
                 ) : <p className="muted">仅允许防 SSRF 白名单内的 HTTPS 443 端点，禁止重定向与内网 IP 解析。</p>}
                 <label className="alert-check-row" htmlFor="fallback-wh-enabled">
                   <input id="fallback-wh-enabled" type="checkbox" role="switch" data-slot="switch" checked={currentWhEnabled}
-                    disabled={busy !== null || !fallback.available}
+                    disabled={writeBlocked || !fallback.available}
                     onChange={e => setWhEnabled(e.target.checked)} />
                   <span>启用 Webhook 兜底</span>
                 </label>
@@ -686,29 +689,29 @@ export function FeishuAlertsPage({ onExpired }: { onExpired: () => void }) {
                   <span>HTTPS Webhook 地址{fallback.webhook.configured ? '（留空保持原值）' : ''}</span>
                   <input id="fallback-wh-url" data-slot="input" type="password" autoComplete="off"
                     placeholder={fallback.webhook.configured ? (fallback.webhook.urlMasked ?? '留空不修改') : 'https://hooks.slack.com/services/...'}
-                    value={whUrl} disabled={busy !== null || !fallback.available}
+                    value={whUrl} disabled={writeBlocked || !fallback.available}
                     onChange={e => setWhUrl(e.target.value)} />
                 </label>
                 <label className="alert-field" htmlFor="fallback-wh-secret">
                   <span>签名密钥（可选，留空保持原值）</span>
                   <input id="fallback-wh-secret" data-slot="input" type="password" autoComplete="off"
                     placeholder={fallback.webhook.hasSecret ? '已配置，填写新值将覆盖' : '可选，8–256 位 ASCII'}
-                    value={whSecret} disabled={busy !== null || !fallback.available || whClearSecret}
+                    value={whSecret} disabled={writeBlocked || !fallback.available || whClearSecret}
                     onChange={e => setWhSecret(e.target.value)} />
                 </label>
                 {fallback.webhook.hasSecret ? (
                   <label className="alert-check-row" htmlFor="fallback-wh-clear-secret">
                     <input id="fallback-wh-clear-secret" type="checkbox" checked={whClearSecret}
-                      disabled={busy !== null || !fallback.available}
+                      disabled={writeBlocked || !fallback.available}
                       onChange={e => { setWhClearSecret(e.target.checked); if (e.target.checked) setWhSecret(''); }} />
                     <span>保存时清除已有签名密钥</span>
                   </label>
                 ) : null}
                 <p className="muted">白名单域名：{fallback.allowedWebhookHosts.join('、')}</p>
                 <div className="form-actions">
-                  <button type="button" className="button primary" data-fallback-wh-save disabled={busy !== null || !fallback.available} onClick={() => void handleSaveWebhook()}>保存 Webhook</button>
-                  <button type="button" className="button secondary" data-fallback-wh-test disabled={busy !== null || !fallback.available || !fallback.webhook.configured} onClick={() => void handleTestFallback('webhook')}>发送测试</button>
-                  {fallback.webhook.configured ? <button type="button" className="button danger" data-fallback-wh-remove disabled={busy !== null} onClick={() => void handleRemoveFallback('webhook')}>移除</button> : null}
+                  <button type="button" className="button primary" data-fallback-wh-save disabled={writeBlocked || !fallback.available} onClick={() => void handleSaveWebhook()}>保存 Webhook</button>
+                  <button type="button" className="button secondary" data-fallback-wh-test disabled={writeBlocked || !fallback.available || !fallback.webhook.configured} onClick={() => void handleTestFallback('webhook')}>发送测试</button>
+                  {fallback.webhook.configured ? <button type="button" className="button danger" data-fallback-wh-remove disabled={writeBlocked} onClick={() => void handleRemoveFallback('webhook')}>移除</button> : null}
                 </div>
               </div>
             </div>

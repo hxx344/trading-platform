@@ -3,6 +3,7 @@
 // live in notify.sqlite beside the outbox (a table older versions never read), on a connection of their own.
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError, exactKeys } from '../contracts.ts';
+import type { FeishuCard } from './feishu-card.ts';
 
 export type AlertGroup =
   | 'system'
@@ -100,20 +101,44 @@ export const mevCategory = (text: string): AlertCategory =>
  *  not sent or left open by a closing asks for a manual step and stays with the faults. */
 export const optionsCategory = (text: string): AlertCategory =>
   /^期权\S*任务 \S+ (?:已确认：|结束：已完成(?:；BTC 永续（[^）]*）：\S+ \S+ \S+ 已成交(?:，均价 \S+)?)?$)|^期权询价开仓已成交|^期权 M50（[^）]*）：指数 |^期权 AI 提案：|^【期权已启动】/.test(text) ? 'options-progress' : 'options-fault';
+function readCardHeaderMeta(card?: FeishuCard): { title: string; template: string } {
+  if (!card || typeof card !== 'object') return { title: '', template: '' };
+  const header = (card as { header?: unknown }).header;
+  if (!header || typeof header !== 'object') return { title: '', template: '' };
+  const template = typeof (header as { template?: unknown }).template === 'string' ? (header as { template: string }).template : '';
+  const titleObj = (header as { title?: unknown }).title;
+  const title = titleObj && typeof titleObj === 'object' && typeof (titleObj as { content?: unknown }).content === 'string'
+    ? (titleObj as { content: string }).content
+    : '';
+  return { title, template };
+}
+
 /** CrossEx 跨所全仓：仅确认/完成/正常停止/恢复归进度，未知标题一律归异常。 */
 export const crossexCategory = (text: string): AlertCategory =>
   /^【CrossEx[^】]*(?:已确认|已完成|任务完成|已停止|(?<!仍未)恢复|进度)】/.test(text) ? 'crossex-progress' : 'crossex-fault';
-/** Cap YT 监控：仅恢复/回落正常通知归进度，越线/异动/故障归异常。 */
-export const capYtCategory = (text: string): AlertCategory =>
-  /^【Cap YT 监控[^】]*(?:(?<!仍未)恢复|已回落|回升至下限上方|回落至上限下方)】/.test(text) ? 'cap-yt-progress' : 'cap-yt-fault';
+/** Cap YT 监控：恢复类绿卡或标题含回落/恢复（非“仍未恢复”）归进度，越线/异动/故障归异常。 */
+export const capYtCategory = (text: string, card?: FeishuCard): AlertCategory => {
+  const { template, title } = readCardHeaderMeta(card);
+  const combinedTitle = `${title} ${text}`;
+  if (/仍未恢复|未恢复/.test(combinedTitle)) return 'cap-yt-fault';
+  if (template === 'green') return 'cap-yt-progress';
+  return /^【Cap YT[^】]*(?:(?<!仍未)恢复|回落|回升至下限上方)[^】]*】/.test(text) ? 'cap-yt-progress' : 'cap-yt-fault';
+};
 /** 跨所资金费套利：机会播报与汇总归进度，自选/持仓资费异动与故障归异常。 */
 export const fundingArbCategory = (text: string): AlertCategory =>
   /^【(?:跨所资金费套利机会|资金费套利机会汇总|跨所资金费套利[^】]*(?<!仍未)恢复)/.test(text) ? 'funding-arb-progress' : 'funding-arb-fault';
-/** 币种阶段研判：仅非高危阶段切换与恢复归进度，大额充所/OI骤降/费率坍塌/见顶派发归异常。 */
-export const tokenRegimeCategory = (text: string): AlertCategory => {
+/** 币种阶段研判：同时核对卡片标题与纯文本正文；仅非高危阶段切换与恢复归进度，大额充所/OI骤降/费率坍塌/派发见顶归异常。 */
+export const tokenRegimeCategory = (text: string, card?: FeishuCard): AlertCategory => {
   const cleaned = text.trim();
-  if (/^【[^】]*(?:大额充所|净充所|OI\s*骤降|坍塌|异常|告警|见顶|派发|崩盘)/.test(cleaned)) return 'token-regime-fault';
+  const { title: cardTitle, template } = readCardHeaderMeta(card);
+  const highRiskRe = /大额充所|净充所|OI\s*骤降|坍塌|异常|告警|见顶|筑顶|派发|崩盘|高危|尾部风险|仍未恢复/;
+  if (template === 'red') return 'token-regime-fault';
+  if (cardTitle && highRiskRe.test(cardTitle)) return 'token-regime-fault';
+  if (/^【[^】]*(?:大额充所|净充所|OI\s*骤降|坍塌|异常|告警|见顶|筑顶|派发|崩盘)/.test(cleaned)) return 'token-regime-fault';
+  // 真实 token-regime 卡片标题形如 "[BTC] 阶段切换：震荡蓄势 → 趋势拉升"，正文形如 "震荡蓄势 → 趋势拉升（前阶段驻留 4.2h）。..."
+  if (cardTitle && /\[[^\]]+\]\s*阶段切换：/.test(cardTitle)) return 'token-regime-progress';
   if (/^(?:【[^】]*】\s*)?\[[^\]]+\]\s*阶段切换：.*→\s*(?!.*(?:见顶|筑顶|派发|崩盘|高危|尾部风险))/.test(cleaned)) return 'token-regime-progress';
+  if (/^[^\n【\[]+→\s*(?!.*(?:见顶|筑顶|派发|崩盘|高危|尾部风险))[^\n]*（前阶段驻留 /.test(cleaned)) return 'token-regime-progress';
   if (/^【币种阶段研判[^】]*(?:(?<!仍未)恢复|入池)】/.test(cleaned)) return 'token-regime-progress';
   return 'token-regime-fault';
 };

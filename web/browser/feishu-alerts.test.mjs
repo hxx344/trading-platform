@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
+import { ContractError } from '../../src/contracts.ts';
 import { openAlertFallback } from '../../src/service/alert-fallback.ts';
 import { openAlertPolicy } from '../../src/service/alert-policy.ts';
 import { ALERT_GROUPS, openAlertSettings } from '../../src/service/feishu-alerts.ts';
@@ -56,12 +57,14 @@ for (const size of [viewport, mobile]) test('飞书告警与值班治理页：12
     rmSync(dir, { recursive: true, force: true });
   });
 
+  let failConsole = false;
   const site = await serve(t, () => ({
     views: {
       feishuAlerts: {
         view: () => settings.view(),
         save: body => settings.save(body),
         console: () => {
+          if (failConsole) throw new ContractError(503, 'console_unavailable', '模拟值班控制台暂不可用');
           const u = policy.listUnacked({ limit: 50 });
           return {
             policy: policy.view(),
@@ -166,4 +169,13 @@ for (const size of [viewport, mobile]) test('飞书告警与值班治理页：12
 
   assert.deepEqual(alertApiFailures, [], '飞书告警相关接口零失败');
   assert.deepEqual(consoleErrors, [], '零控制台报错');
+
+  // 9) P2-4 回归：控制台刷新失败（503，而开关 /api/feishu-alerts 仍正常）后显示 stale 提示，并禁用所有策略/Ack/备用通道写按钮
+  failConsole = true;
+  // 紧跟步骤 8 的 10 秒冷却触发 429 并带动 consoleRes.refresh() 立刻重读 /api/feishu-alerts/console -> 503
+  await root.locator('[data-fallback-tg-test]').click();
+  await root.locator('[data-feishu-console-stale]').waitFor();
+  assert.equal(await root.locator('[data-quiet-preset="30"]').isDisabled(), true, 'consoleStale 时静默预设按钮须禁用');
+  assert.equal(await root.locator('[data-fallback-tg-save]').isDisabled(), true, 'consoleStale 时备用通道保存按钮须禁用');
+  assert.equal(await root.locator('[data-ack-btn]').first().isDisabled(), true, 'consoleStale 时 Ack 按钮须禁用');
 });

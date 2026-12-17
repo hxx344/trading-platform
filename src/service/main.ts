@@ -5,8 +5,8 @@ import { readFundingRankingSnapshot } from '../market/funding-ranking-client.ts'
 // The ASTER pairs (margin-balance transfers, ADL, bilateral unwind) are retired (docs/pair-removal.md): their config,
 // keys and tables are left as they are for a rollback, and nothing here reads or writes them.
 import { networkInterfaces } from 'node:os';
-import { existsSync, mkdirSync } from 'node:fs';
-import { dirname, isAbsolute, join } from 'node:path';
+import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { openStore } from '../store.ts';
@@ -828,9 +828,9 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
     ...(dex ? ['dex' as const] : []),
   ]);
   const alertSettings = openAlertSettings(join(dir, 'notify.sqlite'), { robot: secrets.feishu !== null, groups: alertGroups,
-    onChange: text => { if (notifierRef) notifierRef.notify(text, undefined, { bypassPolicy: true }); else process.stderr.write(`${text}\n`); } });
+    onChange: text => { if (notifierRef) notifierRef.notify(text, undefined, { bypassPolicy: true, internalNotice: true }); else process.stderr.write(`${text}\n`); } });
   const alertPolicy = openAlertPolicy(join(dir, 'notify.sqlite'), {
-    onChange: text => { if (notifierRef) notifierRef.notify(text, undefined, { bypassPolicy: true }); else process.stderr.write(`${text}\n`); },
+    onChange: text => { if (notifierRef) notifierRef.notify(text, undefined, { bypassPolicy: true, internalNotice: true }); else process.stderr.write(`${text}\n`); },
   });
   const alertFallback = openAlertFallback(dir, { ...(notifyFetch ? { fetchImpl: notifyFetch } : {}) });
   let notifier: Notifier;
@@ -1004,13 +1004,13 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
     ? {
         name: '行情告警机器人',
         secret: secrets.feishuMonitor,
-        queue: (text: string, card?: FeishuCard, category?: AlertCategory) => (card ? monitorOutbox!.notifyCard(text, card, category) : monitorOutbox!.notify(text, category)) !== null,
+        queue: (text: string, card?: FeishuCard, category?: AlertCategory) => monitorOutbox!.enqueue(text, { card, category }).accepted,
       }
     : secrets.feishu
       ? {
           name: '主告警机器人',
           secret: secrets.feishu,
-          queue: (text: string, card?: FeishuCard, category?: AlertCategory) => (card ? notifier.notifyCard(text, card, category) : notifier.notify(text, category)) !== null,
+          queue: (text: string, card?: FeishuCard, category?: AlertCategory) => notifier.enqueue(text, { card, category }).accepted,
         }
       : null;
   const optionsIv = optionsIvOptions ? createOptionsIvService({
@@ -1078,7 +1078,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
       }, {
         log: line => process.stderr.write(`${line}\n`),
         monitorRobotName: monitorRobot?.name ?? null,
-        monitorNotify: monitorRobot ? (text, card) => monitorRobot.queue(text, card, capYtCategory(text)) : undefined,
+        monitorNotify: monitorRobot ? (text, card) => monitorRobot.queue(text, card, capYtCategory(text, card)) : undefined,
         monitorSendTest: monitorRobot
           ? (text, card) => sendFeishu(
               monitorRobot.secret,
@@ -1097,7 +1097,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
       }, {
         log: line => process.stderr.write(`${line}\n`),
         monitorRobotName: monitorRobot?.name ?? null,
-        monitorNotify: monitorRobot ? (text, card) => monitorRobot.queue(text, card, tokenRegimeCategory(text)) : undefined,
+        monitorNotify: monitorRobot ? (text, card) => monitorRobot.queue(text, card, tokenRegimeCategory(text, card)) : undefined,
         monitorSendTest: monitorRobot
           ? (text, card) => sendFeishu(
               monitorRobot.secret,
@@ -1535,15 +1535,10 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
       const text = reason === 'signal' ? '【服务停止】收到停止信号，正常退出' : `【服务异常停止】${detail || reason}。请查看服务日志和运行状态`;
       try { notifier.poll(); } catch { /* A failed event read must not suppress the stop alert. */ }
       if (reason === 'signal') {
-        let isUpdateRestart = false;
-        try {
-          const updateState = updates?.status();
-          const phase = updateState?.job?.phase;
-          isUpdateRestart = Boolean((updateState?.pending && !updateState.pending.stale) || (phase && !['done', 'failed'].includes(phase)));
-        } catch { /* best effort */ }
+        const isUpdateRestart = detectInstallRestartSignal(updates);
         const { sendStopAlert } = alertPolicy.recordGracefulStop({ isUpdateRestart });
         if (sendStopAlert) {
-          try { notifier.notify(text, 'service-lifecycle', { bypassPolicy: true }); } catch { /* best effort */ }
+          try { notifier.notify(text, 'service-lifecycle', { bypassPolicy: true, internalNotice: true }); } catch { /* best effort */ }
         } else {
           process.stderr.write(`告警：${text}（重启合并窗口已抑制独立停服推送）\n`);
         }
@@ -1559,7 +1554,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
       // Events from the drain (an order left unknown, say) go out now rather than at the next start.
       try { notifier.poll(); } catch { /* best effort */ }
       if (lateLeaseLoss) {
-        try { notifier.notify(`【停止期间写入租约失效】${lateLeaseLoss}`, 'service-fault'); } catch { /* best effort */ }
+        try { notifier.notify(`【停止期间写入租约失效】${lateLeaseLoss}`, 'service-fault', { bypassPolicy: true }); } catch { /* best effort */ }
       }
       // 先并发排空 Apyx 与除息套利在途委托，避免双模块停机串行耗时逼近 TimeoutStopSec=30，
       // 确保停机撤单/故障告警赶在 notifier.flush() 前发出且数据库仍打开；全部停机清理步骤独立异常隔离。
@@ -1615,6 +1610,30 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
       ]);
     },
   });
+}
+
+/** 只读探测是否处于单进程在线更新或分进程 install.sh 切版重启中（不写盘、异常时保守返回 false）。 */
+function detectInstallRestartSignal(updates: { status(): { pending: { stale?: boolean } | null; job: { phase?: string } | null } } | undefined): boolean {
+  try {
+    const updateState = updates?.status();
+    const phase = updateState?.job?.phase;
+    if ((updateState?.pending && !updateState.pending.stale) || (phase && !['done', 'failed'].includes(phase))) {
+      return true;
+    }
+  } catch { /* best effort */ }
+  try {
+    const runningRoot = realpathSync(join(dirname(fileURLToPath(import.meta.url)), '../..'));
+    const parent = dirname(runningRoot);
+    if (basename(parent) === 'releases') {
+      const appDir = dirname(parent);
+      if (existsSync(join(appDir, '.restarting-executor'))) return true;
+      for (const linkName of ['executor', 'current']) {
+        const linkPath = join(appDir, linkName);
+        if (existsSync(linkPath) && realpathSync(linkPath) !== runningRoot) return true;
+      }
+    }
+  } catch { /* best effort */ }
+  return false;
 }
 
 async function main(): Promise<void> {

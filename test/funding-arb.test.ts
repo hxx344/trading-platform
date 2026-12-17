@@ -664,6 +664,7 @@ function pairFeed(getLegs: () => PerpetualFundingLeg[]) {
   let ts = START;
   let running = true;
   let identity = 'bybit:CAPUSDT';
+  const nextAt = (step: number) => START + HOUR + Math.max(0, Math.floor((ts - START - HOUR) / step) + 1) * step;
   const feed = createFundingArbFeed({
     now: () => ts, asyncHydrate: false, enableExternalFallback: false,
     perpetual: () => ({
@@ -671,7 +672,8 @@ function pairFeed(getLegs: () => PerpetualFundingLeg[]) {
       liveQuotes: () => ['binance', 'bybit'].map(exchange => makeQuote({
         exchange, symbol: 'CAPUSDT', base: 'CAP', historyIdentity: exchange === 'bybit' ? identity : 'binance:CAPUSDT',
         fundingRate: exchange === 'binance' ? 0.0008 : 0.00001, fundingIntervalHours: exchange === 'binance' ? 8 : 1,
-        nextFundingAt: ts + HOUR, fundingAt: ts - 1_000, bidAskAt: ts - 1_000,
+        // 下次结算从 START + 1h 起按各自周期滚动；页面读取会现取快照，不能让 8 小时周期每小时漂移。
+        nextFundingAt: nextAt(exchange === 'binance' ? 8 * HOUR : HOUR), fundingAt: ts - 1_000, bidAskAt: ts - 1_000,
         takerFeeRate: 0.00055, takerFeeAt: ts - 1_000, takerFeeSource: 'bybit-standard',
       })),
       async fundingHistory() {

@@ -45,18 +45,36 @@
 
 登录后的 `GET /api/shell` 每 2 秒返回服务连接状态、已接入模块和行情开关代次。各页面只订阅自己的业务数据（v0.244.0 之前配对组另读 `/api/state?jobs=0`）。进入监控页才读取监控配置。导航摘要发现市场关闭或重新开启时撤销该市场的旧行情；页面核对当前市场的开关和代次后才展示报价。其他市场切换开关时，正在编辑的告警配置保留。快讯与异动行情的可用性共用摘要。令牌到期提示和在线更新沿用各自的读取周期，更新进行中继续在后台跟进。回退可使用 v0.72.1，加载优化无需迁移数据或配置。
 
-**入口脚本、样式与更新弹窗瘦身（2026-12-17，R2，回滚版本 v0.300.0）**
+**入口脚本、样式与更新弹窗瘦身（2026-12-17，R2，回滚版本 v0.302.0）**
 
 - 将路由与导航依赖的请求编号校验、`VENUES` 与 `isNativeSymbol` 规则下沉至轻量共享模块（`src/trade-request.ts`、`src/core/venues.ts`、`src/live/native-symbol-rules.ts`、`web/src/native-pair-route.ts`），从首屏 `index` 剥离 `native-spread-form`、`contracts` 与 `perpetual-equities` 静态表（`index.js` 解压 `179,423 B -> 107,681 B`）。
 - 按模块把 `web/src/styles.css` 中的专用样式拆入对应页面/组件样式表，仅保留布局壳、设计令牌、`table.data`、`.visually-hidden` 与跨模块共用的系统页规则（入口 CSS 解压 `192,601 B -> 51,162 B`，gzip `28,971 B -> 9,895 B`）；多所共有或带局部覆盖关系的样式按原有层叠顺序在组件末端或父级之后导入。
 - 系统更新弹窗正文（`UpdateDialog.tsx` 与 `updates-dialog.css`）改在点击打开时经 `Suspense` + `LazyBoundary` 懒加载，导航栏仅保留轮询与状态摘要。
-- 生产构建入口总字节由 `583,535 B`（gzip `154,951 B`）降至 `370,354 B`（gzip `112,928 B`），且不增加额外首屏 HTTP 分块；回退仅需按原升级流程切回 v0.300.0，无需迁移配置或数据。
+- 生产构建入口总字节由 `583,535 B`（gzip `154,951 B`）降至 `371,669 B`（gzip `113,402 B`），且不增加额外首屏 HTTP 分块；回退仅需按原升级流程切回 v0.302.0，无需迁移配置或数据。
 
-**渲染隔离与按需挂载（2026-12-17，R2，回滚版本 v0.300.0）**
+**渲染隔离与按需挂载（2026-12-17，R2，回滚版本 v0.302.0）**
 
 - 首页外壳的 `available` 与令牌提示、`TerminalShell` 的工作区分组、侧栏导航与已开标签栏均按稳定字段 `useMemo` 与 `memo` 隔离，不再跟随 2 秒 `/api/shell` 状态轮询整树重渲染。
-- `ExDivArbPage` 1 秒预览倒计时下沉到独立的 `ExDivOpenPreviewBox`/`ExDivClosePreviewBox` 子组件并用可见性感知 `useCoarseNow(1_000)` 驱动；`MonitorExchanges`、`FourLegMetrics`、`OptionsPage` 确认弹窗与 `OptionsRfq` 报价弹窗的自定义 `setInterval` 统一改用 `startCoarseClock` / `useCoarseNow`，标签页隐藏即停并同步校验截至时间。
-- 重算路径（`OptionsPage` 盘口曲线/收益图/任务卡片、`AssetPage` 资产筛选与 `originalById` 映射、`AssetComposition` 分块图、`MonitorRelated` 与 `ChainArbScan` 派生计算、`FundingArbPage` / `FundingArbReturns` 排行行与 `NewsList`）加上 `useMemo` / `memo` 与模块级 `Intl` 格式化器缓存；`NativeSpreadPage` 账户持仓明细、`trading-shared` 历史任务列表与 `CexWickPage` 已排除合约列表（展开后默认限前 100 条可一键切换全部）改为 `<details>` 展开后再挂载内部大表，不改变各交易页原有的倒计时、陈旧标记与提交前过期检查。
+- `ExDivArbPage` 1 秒预览倒计时下沉到独立的 `ExDivOpenPreviewBox`/`ExDivClosePreviewBox`/`ExDivRebalancePreviewBox` 子组件并用可见性感知 `useCoarseNow(1_000)` 驱动（保留本地时差修正 `localExpiresAt`）；`MonitorExchanges`、`FourLegMetrics`、`OptionsPage` 确认弹窗与 `OptionsRfq` 报价弹窗的自定义 `setInterval` 统一改用 `startCoarseClock` / `useCoarseNow`，标签页隐藏即停并同步校验截至时间。
+- 重算路径（`OptionsPage` 盘口曲线/收益图/任务卡片、`AssetPage` 资产筛选与 `originalById` 映射、`AssetComposition` 分块图、`MonitorRelated` 与 `ChainArbScan` 派生计算、`FundingArbPage` / `FundingArbReturns` 排行行与 `NewsList`）加上 `useMemo` / `memo` 与模块级 `Intl` 格式化器缓存；`NativeSpreadPage` 账户持仓明细、`trading-shared` 历史任务列表（均受控 `open` 同步）与 `CexWickPage` 已排除合约列表（展开后默认限前 100 条可一键切换全部）改为 `<details>` 展开后再挂载内部大表，不改变各交易页原有的倒计时、陈旧标记与提交前过期检查。
+
+**交互安全、键稳定性、无障碍与精度修复（2026-12-17，R2，回滚版本 v0.302.0）**
+
+- 列表稳定键：为 `NativeLadder` 梯度、`FundingBookPage` 账户网格与 `ApyxTradeTab` 规则列表引入内部 `clientKey`，仅用于列表行调和，在表单纯函数（`native-spread-form.ts`、`fundingbook-form.ts`、`apyx-exec-form.ts`）校验与提交前统一剥离并核对脏状态等价性。
+- 同步防重入与请求号持久化：`ExDivArbPage`（含 KORU/EWY 调仓与按实仓同步恢复）、`TokenRegimePage`、`SettingsPage`、`OilRules` 对异步提交补充同步 `useRef` 锁与按钮禁用态；`PerpetualExit` 改为 `newRequestId`（未知结果保留原编号，确认完成或 4xx 拒绝后清理）；补充 `NativeSpreadPage`、`FundingArbPortfolio`、`AssetConnections` 按钮显式 `type`。
+- 键盘可访问性与窄屏表格：`VarLighterMaker`、`VarLighterOrderBench` 与 `MonitorPerpetual` 为可点击表格行补充按钮交互与 `closest` 防误触（`MonitorPerpetual` 并显式区分负差/期内标注）；`VarLighterMaker`、`CexWickPage` 补全控件标签关联；`VarScreenerPage` 与 `TerminalShell` 状态指示圆点补充 `role="img"` 与 `aria-label`；`FundingArbReturns`（`.funding-arb-comparison`）、`AssetComposition`（`.allocation-list`）与 `NativeLadderSummary`（`.ns-ladder-summary`）套入 `.table-wrap` 容器。
+- 十进制半入（half-up）精度：`apyx-exec-form.ts` 修复 `0.5` 单位正数半入舍入（如 `1.005 -> 1.01`）并新增 `web/test/apyx-exec-form.test.mjs`。
+
+**样式令牌收敛与移动端表格治理（2026-12-17，R1，回滚版本 v0.302.0）**
+
+- 清理 `styles.css`（收口至 154 行）、`shell.css`、`topbar-status.css`、`funding-arb.css`、`native-spread.css`、`options-iv.css`、`var-screener.css`，按第 3 条一并登记沿用工作台样式文件的改动：`asset.css`（对照 `modules/asset/app/globals.css`）、`aster.css`（对照 `modules/aster/dashboard/app/globals.css`）、`monitor.css`（对照 `modules/monitor/app/{design-tokens,globals,variational-session}.css`）、`options.css`（对照 `modules/greeks/app/static/style.css`）、`perpetual.css`（对照 `modules/monitor/app/{perpetual,perpetual-scanner}.css`）、`trading.css`（对照 `src/{trading,trading-execution}.css`）、`updates.css`（对照 `src/updates.css`）。
+- 统一收敛硬编码颜色至语义令牌（69 处→41 处）、清理除 `[hidden]` 与 `prefers-reduced-motion` 之外的全部 `!important`（39 处→7 处，分布于 `monitor.css`、`options.css`、`perpetual.css`）、消除跨文件重复选择器，并在 `asset.css`（`.allocation-list` `min-width: 400px`）、`funding-arb.css` 与 `native-spread.css`（`min-width: 420px`）补充移动端 `.table-wrap` 最小宽度约束。
+
+**大型页面模块化拆分与公用逻辑去重（2026-12-17，R2，回滚版本 v0.302.0）**
+
+- 公用去重与死代码清理（随 批次 3 提交同步落盘）：移除 `StateViews.tsx` 未使用 `LoadingFallback` 与 `number-format.ts` 未使用 `formatPercent`，收敛仅内部使用符号的导出；合并 `trade-request-client.ts` 与 `domain-trade-requests.ts` 的 `readTradeRequest` 共用逻辑（保留 12 秒领域超时）；`PerpetualChart.tsx` 缓存模块级 `Intl.NumberFormat`；`VarLighterPage.tsx` 复用 `labels.ts` `clock`。
+- 五大交易页拆分：`CexWickPage.tsx`（收口至 229 行）拆出 `web/src/cex-wick/` 共享块与 `OverviewTab`/`UniverseTab`/`SettingsTab`/`HistoryTab` 4 个 `lazy()` 路由页签分块（首屏状态返回前预取当前路由页签分块）；`TokenRegimePage.tsx`（508 行）、`ExDivArbPage.tsx`（含 KORU/EWY 调仓工作流）、`OptionsPage.tsx`（713 行）与 `MonitorPerpetual.tsx`（759 行）分别拆为 `web/src/{token-regime,exdiv-arb,options,monitor-perpetual}/` 静态子模块，保持原有 `lazy()` / 动态引用隔离与 `OptionsRfq` 非 `memo` 约定，最终产物共 172 份（低于 192 上限）。
+- 延后项（R3）：Apyx 循环贷与代理金库重构（`ApyxLoopVaultPanel.tsx`、`ApyxFlashLoopTab.tsx`、`apyx-flash-loop-form.ts` 拆分与 `ApyxVaultOwnerPanel.tsx` 只读核验竞态保护）按 R3 边界与会话拆分约定延后至独立高风险会话处理，本次未改动。
 
 ## 监控数据的页面切换
 
@@ -1418,7 +1436,7 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 - **本地预览**：`pnpm build:web; node scripts/dev-exdiv-arb.ts [--port 4742]`（零外网离线替身，预置路径 A/B/C 实时行情与 Shadow 模拟盘）。
 - **浏览器验收**（2026-12-10，离线替身 `scripts/dev-exdiv-arb.ts`）：`1280×800` 与 `390×844` 双视口覆盖 4 个页签（路径筛选、自定义事件新增入榜、Shadow 20 秒双腿开仓预览与建仓、自动规则保存、持仓平仓预览与平仓结清、账户来源与风控设置保存修订号递增），核验 0 控制台/CSP/`pageerror` 报错、0 内联 `[style]`、无横向溢出且首轮发现的 `a.button.primary` 文字对比度问题已修复复核通过。
 - **回滚**：`sudo bash install.sh --version v0.256.0`（不修改 `config.json`、`secrets.json` 与 `executor-live.sqlite`；独立库 `exdiv-arb.sqlite` 与 600 凭据文件留存磁盘且旧版不读）。
-- **KORU 实物穿透监控与 EWY 实盘单腿调仓（R3，回滚版本 v0.301.0）**：在「机会榜与日历」页签顶部的「KORU 实物穿透监控（2026-12-29）」卡片中展示 4 格响应式指标（`1040px` 转 2 列、`640px` 转 1 列，样式收敛在 `styles.css` `.exdiv-koru-*`，零内联 `style=`）与自动调仓状态条（开/关、今日结果、实仓交叉核对摘要）；提供「预览 EWY 调仓」（仅实盘模式单笔持仓可用，20 秒本地倒计时确认框展示双腿指数价、本地/币安实仓、可用保证金、拆单计划与护栏截断/警示，预览 30s / 提交 60s 独立超时并在设置、配置或持仓修订变化及失败时自动作废）与折叠式「自动调仓设置」（含 L089 `commit` 单调修订防倒灌、保存期编辑保护与 `expectedRevision` 冲突重载）；「双腿预览与自动规则」页签补充「分批冷却（秒）」字段；「持仓、任务与核对」页签执行流水标题为「最近执行流水」且合并全部在途/异常任务，区分「EWY 调仓」，并为无未决异常任务的实盘待核对持仓提供「按币安实仓同步并恢复」操作。离线替身 `scripts/dev-exdiv-arb.ts` 预置 `KORU.csv`、币安实仓/余额替身与 live KORU/EWY 样例持仓。详见 [exdiv-arb.md](exdiv-arb.md)。
+- **KORU 实物穿透监控与 EWY 实盘单腿调仓（R3，回滚版本 v0.301.0）**：在「机会榜与日历」页签顶部的「KORU 实物穿透监控（2026-12-29）」卡片中展示 4 格响应式指标（`1040px` 转 2 列、`640px` 转 1 列，样式收敛在 `exdiv-arb.css` `.exdiv-koru-*`，零内联 `style=`）与自动调仓状态条（开/关、今日结果、实仓交叉核对摘要）；提供「预览 EWY 调仓」（仅实盘模式单笔持仓可用，20 秒本地倒计时确认框展示双腿指数价、本地/币安实仓、可用保证金、拆单计划与护栏截断/警示，预览 30s / 提交 60s 独立超时并在设置、配置或持仓修订变化及失败时自动作废）与折叠式「自动调仓设置」（含 L089 `commit` 单调修订防倒灌、保存期编辑保护与 `expectedRevision` 冲突重载）；「双腿预览与自动规则」页签补充「分批冷却（秒）」字段；「持仓、任务与核对」页签执行流水标题为「最近执行流水」且合并全部在途/异常任务，区分「EWY 调仓」，并为无未决异常任务的实盘待核对持仓提供「按币安实仓同步并恢复」操作。离线替身 `scripts/dev-exdiv-arb.ts` 预置 `KORU.csv`、币安实仓/余额替身与 live KORU/EWY 样例持仓。详见 [exdiv-arb.md](exdiv-arb.md)。
 
 ## CEX 接针页（`#/cex-wick`，v0.259.0，R3，回滚版本 v0.258.2）
 

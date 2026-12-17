@@ -407,7 +407,7 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, stale, now, for
         </div>
       </> : null}
 
-      {legs.length ? <details className="native-raw-details" onToggle={e => setDetailsOpen(e.currentTarget.open)}>
+      {legs.length ? <details className="native-raw-details" open={detailsOpen} onToggle={e => setDetailsOpen(e.currentTarget.open)}>
         <summary><ChevronDown size={15} aria-hidden="true" /><span>各账户持仓明细（{legs.length} 条 · OKX 张数已按合约面值换算）</span></summary>
         {detailsOpen ? <div className="trading-position-scroll">
           <table className="trading-position-table native-table-wide" aria-label="各账户持仓明细">

@@ -1,0 +1,86 @@
+import type {
+  ExDivEvent, ExDivEventRowView, ExDivMode, ExDivPosition, ExDivPreview, ExDivRebalancePreview,
+} from '../../../src/exdiv-arb/types.ts';
+import { type EventDraft, formatBp, formatCutoffUtc8 } from '../exdiv-arb-form.ts';
+
+export type LocalExDivPreview = ExDivPreview & { localExpiresAt: number };
+export type LocalRebalancePreview = ExDivRebalancePreview & {
+  localExpiresAt: number;
+  settingsRevision: number;
+  configRevision: number;
+  positionRevision: number;
+};
+
+export type ExDivBanner = { tone: 'info' | 'success' | 'warning' | 'error'; text: string };
+
+export function dividendLabel(event: ExDivEvent): string {
+  if (event.path === 'A' && !event.leg1.dividendUsd) return '本期分红待核';
+  if (event.path !== 'C') {
+    return `每股 $${event.leg1.dividendUsd}` + (event.leg2.dividendUsd ? ` / $${event.leg2.dividendUsd}` : '');
+  }
+  const reference = event.capitalGainHighUsd !== undefined
+    ? `11/10 资本利得估算 $${event.leg1.dividendUsd}–${event.capitalGainHighUsd.toFixed(2)}，不含普通股息`
+    : event.leg2.symbol === 'URNMUSDT' && event.exDate === '2026-12-17' && event.leg1.dividendUsd === 0
+      ? '10/31 发行方估算 $0' : `每股参考 $${event.leg1.dividendUsd}`;
+  return event.binanceDividendUsd === undefined ? reference : `币安公告已录 $${event.binanceDividendUsd}/股 · ${reference}`;
+}
+
+export function DividendWindow({ row }: { row: ExDivEventRowView }) {
+  const w = row.pricing.binanceWindow;
+  if (!w) return null;
+  const time = (ms: number) => formatCutoffUtc8(ms).slice(11, 16);
+  const deadline = time(w.entryDeadline) + ':' + String(new Date(w.entryDeadline).getUTCSeconds()).padStart(2, '0');
+  return (
+    <span className="muted">
+      {time(w.hourlyFrom)}–{time(w.settlement)} 每小时<br />
+      {deadline} 停止新开<br />
+      {time(w.reduceOnlyFrom)}–{time(w.settlement + 60_000)} 只减仓
+    </span>
+  );
+}
+
+export function yieldLabel({ event, pricing }: ExDivEventRowView): string {
+  if (pricing.warnings.includes('quote_missing') || pricing.warnings.includes('quote_stale')) return '—';
+  if (event.path === 'A' && !event.leg1.dividendUsd) return '待公告';
+  const low = formatBp(pricing.netYieldLeg1Bp);
+  const high = pricing.netYieldHighBp === undefined ? '' : ` 至 ${formatBp(pricing.netYieldHighBp)}`;
+  return event.path === 'C' && event.binanceDividendUsd === undefined ? `情景 ${low}${high}` : low;
+}
+
+export function modeLabel(mode: ExDivMode): string {
+  return mode === 'live' ? '实盘' : mode === 'shadow' ? 'Shadow 模拟盘' : '仅监控';
+}
+
+export function positionStatusLabel(status: ExDivPosition['status']): string {
+  if (status === 'open') return '持仓中';
+  if (status === 'closing') return '平仓中';
+  if (status === 'attention') return '待人工核对';
+  return '已平仓';
+}
+
+export function jobStatusLabel(status: string): string {
+  if (status === 'completed') return '已完成';
+  if (status === 'attention') return '需人工核对';
+  if (status === 'failed') return '未成交/失败';
+  if (status === 'running') return '执行中';
+  return '排队中';
+}
+
+export function eventToDraft(evt: ExDivEvent): EventDraft {
+  return {
+    id: evt.id,
+    path: evt.path,
+    name: evt.name,
+    issuer: evt.issuer,
+    exDate: evt.exDate,
+    leg1Symbol: evt.leg1.symbol,
+    leg1DividendUsd: String(evt.leg1.dividendUsd),
+    binanceDividendUsd: evt.binanceDividendUsd === undefined ? '' : String(evt.binanceDividendUsd),
+    leg2Symbol: evt.leg2.symbol,
+    leg2OpenSide: evt.leg2.openSide,
+    leg2DividendUsd: String(evt.leg2.dividendUsd),
+    hedgeRatio: String(evt.leg2.notionalRatio),
+    notes: evt.notes,
+    enabled: evt.enabled,
+  };
+}

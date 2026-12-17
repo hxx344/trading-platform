@@ -1,0 +1,88 @@
+import { Bell } from 'lucide-react';
+import type { PerpetualFxSnapshot } from '../../../src/vendor/perpetual-fx.ts';
+import type { PerpetualFilters } from '../../../src/vendor/perpetual-spreads.ts';
+import { RelatedPositions } from '../MonitorRelated.tsx';
+import type { CompiledScannerRanges } from '../perpetual-scanner-filters.ts';
+import type { ScannerSort } from '../perpetual-scanner-sort.ts';
+import { SCANNER_COLUMNS } from '../perpetual-scanner.ts';
+import { stamp } from './PerpetualShared.tsx';
+
+export interface PerpetualStatusNoticesProps {
+  expired: boolean;
+  error: string | null | undefined;
+  dataStatus: string | undefined;
+  dataGeneratedAt: number | undefined;
+  dataStorageError: string | null | undefined;
+  statusText: string;
+  transportText: string;
+  totalItems: number;
+  view: 'rank' | 'quotes';
+  groupsPresent: boolean;
+  liveExchanges: number;
+  exchangesLength: number;
+  contextBases: string[];
+  onExpired: () => void;
+  toolsOpen: boolean;
+  alertsOpen: boolean;
+  onOpenAlerts: () => void;
+  ranges: CompiledScannerRanges;
+  categoryRankingLength: number;
+  rankingLength: number;
+  rangePending: number;
+  rangeMissing: number;
+  scannerError: string | null | undefined;
+  scannerLoading: boolean;
+  scannerProgressDeferred: number;
+  scannerProgressPending: number;
+  varModeActive: boolean;
+  hasSpreadRangeInput: boolean;
+  onClearSpreadRange: () => void;
+  problem: string;
+  equityReviews: readonly string[];
+  effectiveScannerSort: ScannerSort | null;
+  sortNeedsFx: boolean;
+  needsScannerData: boolean;
+  fx: PerpetualFxSnapshot | null;
+  fxError: string;
+  filters: PerpetualFilters;
+  fundingHistoryError: string | null | undefined;
+  marketMetricsError: string | null | undefined;
+  now: number;
+}
+
+export function PerpetualStatusNotices(props: PerpetualStatusNoticesProps) {
+  const {
+    expired, error, dataStatus, dataGeneratedAt, dataStorageError,
+    statusText, transportText, totalItems, view, groupsPresent, liveExchanges, exchangesLength,
+    contextBases, onExpired, toolsOpen, alertsOpen, onOpenAlerts,
+    ranges, categoryRankingLength, rankingLength, rangePending, rangeMissing,
+    scannerError, scannerLoading, scannerProgressDeferred, scannerProgressPending,
+    varModeActive, hasSpreadRangeInput, onClearSpreadRange,
+    problem, equityReviews, effectiveScannerSort, sortNeedsFx, needsScannerData,
+    fx, fxError, filters, fundingHistoryError, marketMetricsError, now,
+  } = props;
+
+  return <>
+    <div className="scanner-status"><div className={`perp-connection ${expired || error || dataStatus === 'unavailable' ? 'is-warning' : ''}`} role="status"><i aria-hidden="true"/>{statusText}<span>{transportText}</span></div><span>{totalItems} {view === 'rank' ? groupsPresent ? '币种' : '组合' : '报价'} · {liveExchanges} / {exchangesLength} 平台在线 · 更新 {stamp(dataGeneratedAt)} 北京时间</span><span className="scanner-direction-key"><i className="positive">多</i> 做多腿在上 <i className="negative">空</i> 做空腿在下</span></div>
+    <RelatedPositions market="perpetual" symbols={contextBases} onExpired={onExpired} extra={<button type="button" className="detail-side-action" aria-expanded={toolsOpen && alertsOpen} aria-controls="perpetual-alert-region" onClick={onOpenAlerts}><Bell size={13} aria-hidden="true"/>提醒设置</button>}/>
+    {view === 'rank' && ranges.active.length > 0 ? <div className="scanner-filter-progress" role="status" aria-label="全量筛选状态">
+      {!ranges.valid ? <span className="scanner-filter-pending">请修正无效范围</span> : <><span>筛选范围：全部 {categoryRankingLength} 个候选组合</span><span>匹配 {rankingLength}</span>{rangePending > 0 ? <span className="scanner-filter-pending">{!ranges.needsMetrics && ranges.historyHours.length === 1 && ranges.historyHours[0] === 720 ? '30天历史待补齐' : '待采集'} {rangePending}{scannerLoading ? ' · 自动补齐中' : ''}</span> : null}{rangeMissing > 0 ? <span>缺失或过期 {rangeMissing}</span> : null}{scannerProgressDeferred > 0 ? <span>部分数据稍后重试</span> : null}</>}
+      {varModeActive && hasSpreadRangeInput ? <span className="scanner-var-spread-note">开仓价差范围正排除 Variational 组合（无实时盘口）<button type="button" onClick={onClearSpreadRange}>清除开仓价差范围</button></span> : null}
+    </div> : null}
+    {problem ? <div className="perp-notice" role="status">{problem}</div> : null}
+    {view === 'rank' && equityReviews.length > 0 ? <details className="perp-notice">
+      <summary>每股报价口径待复核 · {equityReviews.length} 个组合暂停排名（类别与多空方向筛选前）</summary>
+      <ul>{equityReviews.slice(0, 50).map(reason => <li key={reason}>{reason}</li>)}</ul>
+      {equityReviews.length > 50 ? <p>当前列出前 50 项，可按股票代码筛选。</p> : null}
+    </details> : null}
+    {view === 'rank' && effectiveScannerSort ? <div className="scanner-filter-progress" role="status" aria-label="全量排序状态"><span>排序：{SCANNER_COLUMNS.find(column => column.id === effectiveScannerSort.column)?.label}{effectiveScannerSort.leg ? ` · ${effectiveScannerSort.leg === 'long' ? '多腿' : '空腿'}` : ''} · {effectiveScannerSort.direction === 'desc' ? '从高到低' : '从低到高'}</span><span>{effectiveScannerSort.column === 'fundingStability' ? '按 Var 稳定度排序，常规 11 所与无历史项置后' : `${sortNeedsFx ? '按 USDT 等值比较，显示保留原币；' : ''}缺失或过期置后`}</span>{needsScannerData && scannerProgressPending > 0 ? <span className="scanner-filter-pending">排序数据待采集 {scannerProgressPending}{scannerLoading ? ' · 自动补齐中' : ''}</span> : null}</div> : null}
+    {dataStorageError ? <div className="perp-notice" role="status">快照保存异常：{dataStorageError}</div> : null}
+    {view === 'rank' && scannerError ? <p className="perp-quality-notice" role="status">{scannerError}</p> : null}
+    {view === 'rank' && ranges.needsFx && fxError && !filters.crossCurrency ? <p className="perp-quality-notice" role="status">金额筛选所需汇率暂不可用，缺失汇率的组合暂不匹配。</p> : null}
+    {view === 'rank' && sortNeedsFx && fxError && !filters.crossCurrency ? <p className="perp-quality-notice" role="status">排序所需汇率暂不可用，缺失汇率的组合排在末尾。</p> : null}
+    {view === 'rank' && fundingHistoryError ? <p className="perp-quality-notice" role="status">{fundingHistoryError}</p> : null}
+    {view === 'rank' && marketMetricsError ? <p className="perp-quality-notice" role="status">{marketMetricsError}</p> : null}
+    {filters.crossCurrency ? <p className="perp-currency-warning">{fxError || (fx ? `汇率快照 ${stamp(fx.generatedAt)} · 仅纳入有新鲜买卖汇率的组合；USD 等缺失汇率不假定等于 1。换汇手续费另计。` : '正在读取现货汇率，缺失汇率的跨币组合暂不参与排名。')}</p> : null}
+    {filters.crossCurrency && fx ? <details className="perp-fx-details"><summary>查看每条汇率的来源时间与买卖价</summary><div>{['USDC', 'USD1', 'USDG', 'USD'].map(currency => { const rate = fx.rates[currency]; return <p key={currency}><strong>{currency} / USDT</strong> · {rate ? <>买 {rate.bid.toFixed(6)} / 卖 {rate.ask.toFixed(6)} · 源时间 {stamp(rate.at)}{now - rate.at > fx.staleAfterMs ? ' · 已过期' : ''}</> : '未纳入'}{fx.reasons?.[currency] ? <span> · {fx.reasons[currency]}</span> : null}</p>; })}</div></details> : null}
+  </>;
+}

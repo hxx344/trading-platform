@@ -1,0 +1,130 @@
+import { ChevronDown, Search, SlidersHorizontal, Star, X } from 'lucide-react';
+import type { PerpetualFilters } from '../../../src/vendor/perpetual-spreads.ts';
+import type { PerpetualExchange } from '../../../src/vendor/perpetual-types.ts';
+import { ScannerRangeFilters } from '../PerpetualScannerFilters.tsx';
+import type { CompiledScannerRanges, ScannerRangeId, ScannerRangeInputs } from '../perpetual-scanner-filters.ts';
+import { ScannerMenu } from '../perpetual-scanner-parts.tsx';
+import {
+  defaultScannerPreferences, SCANNER_CATEGORIES, SCANNER_COLUMNS,
+  type ScannerCategoryId, type ScannerColumnId, type ScannerPreferences,
+} from '../perpetual-scanner.ts';
+import type { VarFundingPreferences } from '../perpetual-variational.ts';
+import { FUNDING_HISTORY_WINDOWS } from '../var-screener.ts';
+import { exchangeLabels, stamp, VAR_STABILITY_FILTERS } from './PerpetualShared.tsx';
+
+export interface PerpetualToolbarProps {
+  view: 'rank' | 'quotes';
+  fundingSort: boolean;
+  varScreenerAvailable: boolean;
+  varPrefs: VarFundingPreferences;
+  varModeActive: boolean;
+  exchanges: readonly PerpetualExchange[];
+  selected: ReadonlySet<string> | null;
+  expired: boolean;
+  filters: PerpetualFilters;
+  filtersOpen: boolean;
+  ranges: CompiledScannerRanges;
+  rangeInputs: ScannerRangeInputs;
+  scanner: ScannerPreferences;
+  categorySet: ReadonlySet<ScannerCategoryId>;
+  favoritesSize: number;
+  favoritePairsSize: number;
+  varScreenerError: string | null;
+  varScreenerLoaded: boolean;
+  varSynthesisStale: boolean;
+  varMatchedSymbols: number;
+  varRowCount: number;
+  activeVarRestAt: number | null;
+  varStatsUnsupported: boolean;
+  varStatsError: boolean;
+  varStatsDataError: string | null;
+  onChangeOpportunityMode: (funding: boolean) => void;
+  onChangeView: (next: 'rank' | 'quotes') => void;
+  onToggleIncludeVariational: () => void;
+  onUpdateFilters: (update: Partial<PerpetualFilters>) => void;
+  onToggleExchange: (id: string) => void;
+  onToggleFiltersOpen: () => void;
+  onResetColumns: () => void;
+  onToggleColumn: (id: ScannerColumnId) => void;
+  onToggleRwa: (checked: boolean) => void;
+  onToggleCategory: (id: ScannerCategoryId) => void;
+  onResetCategories: () => void;
+  onToggleGrouping: () => void;
+  onUpdateRange: (id: ScannerRangeId, bound: 'min' | 'max', value: string) => void;
+  onClearRanges: () => void;
+  onCloseRanges: () => void;
+  onUpdateVarPrefs: (patch: Partial<VarFundingPreferences>) => void;
+}
+
+export function PerpetualToolbar(props: PerpetualToolbarProps) {
+  const {
+    view, fundingSort, varScreenerAvailable, varPrefs, varModeActive,
+    exchanges, selected, expired, filters, filtersOpen, ranges, rangeInputs,
+    scanner, categorySet, favoritesSize, favoritePairsSize,
+    varScreenerError, varScreenerLoaded, varSynthesisStale, varMatchedSymbols, varRowCount,
+    activeVarRestAt, varStatsUnsupported, varStatsError, varStatsDataError,
+    onChangeOpportunityMode, onChangeView, onToggleIncludeVariational, onUpdateFilters,
+    onToggleExchange, onToggleFiltersOpen, onResetColumns, onToggleColumn, onToggleRwa,
+    onToggleCategory, onResetCategories, onToggleGrouping, onUpdateRange, onClearRanges,
+    onCloseRanges, onUpdateVarPrefs,
+  } = props;
+  const hasColumn = (id: ScannerColumnId) => scanner.columns.includes(id);
+
+  return <>
+    <div className="scanner-toolbar">
+      <div className="perp-view-tabs" role="group" aria-label="行情视图">
+        <button type="button" aria-pressed={view === 'rank' && !fundingSort} onClick={() => onChangeOpportunityMode(false)}>价格套利</button>
+        <button type="button" aria-pressed={view === 'rank' && fundingSort} onClick={() => onChangeOpportunityMode(true)}>资金费套利</button>
+        <button type="button" aria-pressed={view === 'quotes'} onClick={() => onChangeView('quotes')}>全部报价</button>
+      </div>
+      {view === 'rank' && fundingSort && varScreenerAvailable ? <button type="button" className={`perp-tool-button ${varPrefs.includeVariational ? 'is-selected' : ''}`} aria-pressed={varPrefs.includeVariational} data-var-funding-toggle="" title="将 Variational 永续资金费与 15 分钟桶稳定度并入资金费机会表（不计算实时开仓价差）" onClick={onToggleIncludeVariational}>含 Variational</button> : null}
+      <ScannerMenu label={`交易所（${exchanges.filter(exchange => !selected || selected.has(exchange.id)).length} / ${exchanges.length}）`} className="scanner-exchange-menu">
+        <div className="scanner-menu-actions"><button type="button" onClick={() => onUpdateFilters({ exchanges: null })}>全选</button><button type="button" onClick={() => onUpdateFilters({ exchanges: [] })}>清空</button></div>
+        {exchanges.map(exchange => <label key={exchange.id}><input type="checkbox" checked={!selected || selected.has(exchange.id)} onChange={() => onToggleExchange(exchange.id)}/><span>{exchange.name}</span><small className={exchange.status === 'live' && !expired ? 'positive' : ''}>{expired ? '快照过期' : exchangeLabels[exchange.status]}</small></label>)}
+        {!exchanges.length ? <p>正在读取交易所…</p> : null}
+      </ScannerMenu>
+      <label className="perp-search"><Search size={14} aria-hidden="true"/><input aria-label="搜索币种" placeholder="筛选币种…" value={filters.search} maxLength={40} onChange={event => onUpdateFilters({ search: event.target.value.toUpperCase() })}/>{filters.search ? <button type="button" aria-label="清空搜索" onClick={() => onUpdateFilters({ search: '' })}><X size={13}/></button> : null}</label>
+      <button id="perpetual-filter-toggle" type="button" className={`perp-tool-button ${filtersOpen || ranges.active.length ? 'is-selected' : ''}`} aria-expanded={filtersOpen} aria-controls="perpetual-filters" onClick={onToggleFiltersOpen}><SlidersHorizontal size={14}/>筛选{ranges.active.length ? <span>{ranges.active.length}</span> : null}<ChevronDown size={12}/></button>
+      {view === 'rank' ? <ScannerMenu label={`显示列（${scanner.columns.length} / ${SCANNER_COLUMNS.length}）`}>
+        <div className="scanner-menu-actions"><button type="button" onClick={onResetColumns}>恢复默认列</button></div>
+        {SCANNER_COLUMNS.map(column => <label key={column.id}><input type="checkbox" checked={hasColumn(column.id)} onChange={() => onToggleColumn(column.id)}/>{column.label}</label>)}
+      </ScannerMenu> : null}
+      <label className="scanner-asset-toggle"><input type="checkbox" checked={['equity', 'commodity', 'forex', 'index'].every(id => scanner.categories.includes(id as ScannerCategoryId))} onChange={event => onToggleRwa(event.target.checked)}/>RWA</label>
+      <label className="scanner-asset-toggle"><input type="checkbox" checked={categorySet.has('crypto')} onChange={() => onToggleCategory('crypto')}/>加密</label>
+      <ScannerMenu label={`类别（${scanner.categories.length} / ${SCANNER_CATEGORIES.length}）`}>
+        <div className="scanner-menu-actions"><button type="button" onClick={onResetCategories}>全部类别</button></div>
+        {SCANNER_CATEGORIES.map(category => <label key={category.id}><input type="checkbox" checked={categorySet.has(category.id)} onChange={() => onToggleCategory(category.id)}/>{category.label}</label>)}
+        <p>按交易所已核验分类；未知或两腿分类不一致归入未分类。</p>
+      </ScannerMenu>
+      <button type="button" className={`perp-tool-button ${filters.favoritesOnly ? 'is-selected' : ''}`} aria-pressed={filters.favoritesOnly} onClick={() => onUpdateFilters({ favoritesOnly: !filters.favoritesOnly })}><Star size={14}/>自选<span>{favoritePairsSize}{favoritesSize ? ` + ${favoritesSize} 币` : ''}</span></button>
+      {view === 'rank' ? <button type="button" className={`perp-tool-button ${scanner.groupByBase ? 'is-selected' : ''}`} aria-pressed={scanner.groupByBase} title="每个币种只显示当前排序下最靠前的组合，其余组合点击币种旁的数量展开" onClick={onToggleGrouping}>按币种聚合</button> : null}
+    </div>
+    {filtersOpen ? <ScannerRangeFilters inputs={rangeInputs} compiled={ranges} onChange={onUpdateRange} onClear={onClearRanges} onClose={onCloseRanges}/> : null}
+    {varModeActive ? <div className="scanner-var-bar" data-scanner-var-bar="" role="region" aria-label="Variational 资金费与稳定度筛选">
+      <div className="scanner-var-group">
+        <span>稳定度窗口</span>
+        <div className="scanner-var-seg" role="group" aria-label="Variational 稳定度窗口">
+          {FUNDING_HISTORY_WINDOWS.map(w => <button key={w} type="button" className={varPrefs.stabilityWindow === w ? 'is-active' : ''} aria-pressed={varPrefs.stabilityWindow === w} onClick={() => onUpdateVarPrefs({ stabilityWindow: w })}>{w}</button>)}
+        </div>
+      </div>
+      <div className="scanner-var-group">
+        <span>Var 稳定度</span>
+        <div className="scanner-var-seg" role="group" aria-label="Variational 稳定度筛选">
+          {VAR_STABILITY_FILTERS.map(item => <button key={item.id} type="button" className={varPrefs.stabilityFilter === item.id ? 'is-active' : ''} aria-pressed={varPrefs.stabilityFilter === item.id} onClick={() => onUpdateVarPrefs({ stabilityFilter: item.id })}>{item.label}</button>)}
+        </div>
+      </div>
+      <button type="button" className={`perp-tool-button scanner-var-only ${varPrefs.onlyVariational ? 'is-selected' : ''}`} aria-pressed={varPrefs.onlyVariational} onClick={() => onUpdateVarPrefs({ onlyVariational: !varPrefs.onlyVariational })}>仅看含 Var</button>
+      <div className="scanner-var-meta" role="status">
+        {varScreenerError ? <span className="scanner-var-warn">Variational 数据暂不可用：{varScreenerError}</span>
+          : !varScreenerLoaded ? <span>正在加载 Variational 资金费…</span>
+          : varSynthesisStale ? <span className="scanner-var-warn">Variational 统计已过期，暂停纳入排名</span>
+          : <span>Var 已匹配 {varMatchedSymbols} 标的（{varRowCount} 组合） · 更新 {stamp(activeVarRestAt)}</span>}
+        {varStatsUnsupported ? <span className="scanner-var-warn"> · 行情服务暂不支持历史稳定度</span>
+          : varStatsError ? <span className="scanner-var-warn"> · 稳定度读取失败</span>
+          : varStatsDataError ? <span className="scanner-var-warn"> · {varStatsDataError}</span>
+          : null}
+      </div>
+    </div> : null}
+  </>;
+}
+export { defaultScannerPreferences };

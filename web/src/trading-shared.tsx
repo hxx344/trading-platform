@@ -376,7 +376,7 @@ export const JobsSection = memo(function JobsSection({ jobs, stale, tracked, onU
       {view(trackedEntry!)}
     </section> : null}
     {active.length ? <section className="execution-jobs" id="oilActiveJobs" aria-labelledby="oil-active-title"><h3 id="oil-active-title">执行进度</h3>{active.map(view)}</section> : null}
-    {past.length ? <details className="execution-history" id="oilHistory" onToggle={e => setPastOpen(e.currentTarget.open)}><summary>已结束的任务（最近 {past.length} 个）</summary>{pastOpen ? <div>{past.map(view)}</div> : null}</details> : null}
+    {past.length ? <details className="execution-history" id="oilHistory" open={pastOpen} onToggle={e => setPastOpen(e.currentTarget.open)}><summary>已结束的任务（最近 {past.length} 个）</summary>{pastOpen ? <div>{past.map(view)}</div> : null}</details> : null}
   </>;
 });
 

@@ -1,0 +1,133 @@
+import type { ReactNode } from 'react';
+import type { CapitalAssumptions } from '../../../src/vendor/capital-metrics.mjs';
+import type { PerpetualFundingHistoryReport } from '../../../src/vendor/perpetual-funding-history.ts';
+import type { PerpetualMarketMetricsLeg } from '../../../src/vendor/perpetual-market-metrics.ts';
+import type { OpportunityQuality, PairQualityHistory } from '../../../src/vendor/perpetual-quality.ts';
+import { scannerDataHistoryForPair, type PerpetualScannerDataReport } from '../../../src/vendor/perpetual-scanner-data.ts';
+import type { PerpetualFilters, PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
+import type { PerpetualExchange } from '../../../src/vendor/perpetual-types.ts';
+import { NativeSpreadImportButton, type NativeSpreadImportOptions } from '../NativeSpreadImportButton.tsx';
+import { ScannerFundingRate, ScannerHistory, ScannerLeg, ScannerMarketMetric, scannerPercent, scannerPolarity } from '../perpetual-scanner-parts.tsx';
+import { formatBreakEvenHours, formatRunDuration, fundingStabilityView, SCANNER_CATEGORIES, scannerPairCategory, type ScannerColumnId } from '../perpetual-scanner.ts';
+import { VARIATIONAL_EXCHANGE_ID, type VarFundingPreferences, type VarPairMeta } from '../perpetual-variational.ts';
+import { formatBps, formatFunding, formatPayback, stabilityGradeLabel } from '../var-screener.ts';
+import { finite, percent, price, QualityCell, QuoteAge, stamp, type DetailTab, type ScannerRowBreakEven, type ScannerRowCapital, type ScannerRowRoc } from './PerpetualShared.tsx';
+
+export interface BuildScannerCellsArgs {
+  row: PerpetualSpread;
+  rowKey: string;
+  pairLabel: string;
+  isVar: boolean;
+  varMeta: VarPairMeta | undefined;
+  varNativeMeta: {
+    varItem: VarPairMeta['varItem'];
+    varSide: VarPairMeta['varSide'];
+    extVenue: VarPairMeta['extVenue'];
+    extSymbol: VarPairMeta['extSymbol'];
+    extQuote: VarPairMeta['extQuote'];
+    restAt: number | null;
+    restStaleAfterMs: number;
+  } | undefined;
+  nativeImportOptions: NativeSpreadImportOptions;
+  readNow: () => number;
+  now: number;
+  paused: boolean;
+  staleAfterMs: number;
+  allVenues: Map<string, PerpetualExchange>;
+  filters: PerpetualFilters;
+  netSort: boolean;
+  quality: OpportunityQuality | null;
+  history: PairQualityHistory | undefined;
+  fundingSpread: number | null;
+  annualized: number | null;
+  rowCapital: ScannerRowCapital;
+  rowRoc: ScannerRowRoc;
+  breakEven: ScannerRowBreakEven;
+  capitalAssumptions: CapitalAssumptions;
+  principal: number;
+  varPrefs: VarFundingPreferences;
+  varStatsUnsupported: boolean;
+  effectivePageMetrics: Record<string, PerpetualMarketMetricsLeg> | undefined;
+  fundingHistoryReport: PerpetualFundingHistoryReport | null;
+  scannerHistoryHours: readonly number[];
+  scannerData: PerpetualScannerDataReport | null;
+  onInspect: (row: PerpetualSpread, toggle?: boolean, tab?: DetailTab) => void;
+  onOpenChart: (row: PerpetualSpread) => void;
+}
+
+export function buildScannerRowCells(args: BuildScannerCellsArgs): Record<ScannerColumnId | 'tradeEntry', ReactNode> {
+  const {
+    row, pairLabel, isVar, varMeta, varNativeMeta, nativeImportOptions, readNow, now, paused,
+    staleAfterMs, allVenues, filters, netSort, quality, history, fundingSpread, annualized,
+    rowCapital, rowRoc, breakEven, capitalAssumptions, principal, varPrefs, varStatsUnsupported,
+    effectivePageMetrics, fundingHistoryReport, scannerHistoryHours, scannerData,
+    onInspect, onOpenChart,
+  } = args;
+
+  const primarySpread = isVar ? null : netSort ? row.netSpreadPercent ?? null : row.spreadPercent;
+  const historicalDeviation = history && !row.crossCurrency && filters.priceMode === 'book' && history.spread.samples >= 30 && history.spread.coverage >= .5 && history.spread.lastAt && now - history.spread.lastAt <= 180_000 && finite(history.spread.mean) ? (row.spreadPercent - history.spread.mean) * 100 : null;
+  const category = scannerPairCategory(row);
+  const categoryLabel = SCANNER_CATEGORIES.find(item => item.id === category)?.label ?? '未分类';
+  const profit = rowRoc.rocPercent === null ? null : principal * rowRoc.rocPercent / 100;
+  const stability = isVar ? null : fundingStabilityView(history?.funding, now);
+  const historyPair = { base: row.base, longKey: `${row.long.exchange}:${row.long.symbol}`, shortKey: `${row.short.exchange}:${row.short.symbol}`, longListedAt: row.long.listedAt, shortListedAt: row.short.listedAt };
+  const longMetric = effectivePageMetrics?.[historyPair.longKey];
+  const shortMetric = effectivePageMetrics?.[historyPair.shortKey];
+  const varStab = varMeta?.stability ?? null;
+
+  return {
+    tradeEntry: <div className="scanner-trade-entries"><NativeSpreadImportButton row={row} pairLabel={pairLabel} options={nativeImportOptions} readNow={readNow} varMeta={varNativeMeta}/></div>,
+    type: <span className="scanner-type-tag" title={categoryLabel} aria-label={categoryLabel}>{category === 'crypto' ? 'C' : category === 'unknown' ? '?' : 'R'}</span>,
+    pair: <button type="button" className="scanner-pair scanner-chart-link" aria-label={isVar ? `展开 Variational 资金费历史与稳定度：${pairLabel}` : `创建价差图表：${pairLabel}`} onClick={() => isVar ? onInspect(row, true, 'execution') : onOpenChart(row)}><ScannerLeg quote={row.long} name={allVenues.get(row.long.exchange)?.name ?? row.long.exchange} side="long" now={now}/><ScannerLeg quote={row.short} name={allVenues.get(row.short.exchange)?.name ?? row.short.exchange} side="short" now={now}/></button>,
+    funding: <><ScannerFundingRate quote={row.long} now={now} inferredInterval={Boolean(varMeta && varMeta.varSide === 'long' && varMeta.fundingIntervalInferred)}/><ScannerFundingRate quote={row.short} now={now} inferredInterval={Boolean(varMeta && varMeta.varSide === 'short' && varMeta.fundingIntervalInferred)}/></>,
+    fundingSpread: <span className={scannerPolarity(fundingSpread)}>{scannerPercent(fundingSpread === null ? null : fundingSpread * 100)}</span>,
+    annualized: <span className={scannerPolarity(annualized)} title="当前 8h 资金费差 × 3 × 365；按单腿等名义本金简单外推，未扣费用，不复利">{scannerPercent(annualized, 1)}</span>,
+    volume: <ScannerMarketMetric long={longMetric} short={shortMetric} metricName="volume24h" now={now}/>,
+    openInterest: <ScannerMarketMetric long={longMetric} short={shortMetric} metricName="openInterest" now={now}/>,
+    quote: isVar
+      ? <div className="scanner-stack">
+          <div title={row.long.exchange === VARIATIONAL_EXCHANGE_ID ? `Variational 参考标记价；点差 Base ${formatBps(varMeta!.varItem.spreadBaseBps)} / 1k ${formatBps(varMeta!.varItem.spread1kBps)} / 100k ${formatBps(varMeta!.varItem.spread100kBps)}` : String(row.buyPrice)}>
+            {price(row.buyPrice)} <small>{row.long.quoteCurrency}{row.long.exchange === VARIATIONAL_EXCHANGE_ID ? ' · 标记' : ''}</small>
+          </div>
+          <div title={row.short.exchange === VARIATIONAL_EXCHANGE_ID ? `Variational 参考标记价；点差 Base ${formatBps(varMeta!.varItem.spreadBaseBps)} / 1k ${formatBps(varMeta!.varItem.spread1kBps)} / 100k ${formatBps(varMeta!.varItem.spread100kBps)}` : String(row.sellPrice)}>
+            {price(row.sellPrice)} <small>{row.short.quoteCurrency}{row.short.exchange === VARIATIONAL_EXCHANGE_ID ? ' · 标记' : ''}</small>
+          </div>
+        </div>
+      : <div className="scanner-stack"><div title={String(row.buyPrice)}>{price(row.buyPrice)} <small>{row.long.quoteCurrency}</small></div><div title={String(row.sellPrice)}>{price(row.sellPrice)} <small>{row.short.quoteCurrency}</small></div>{now - row.updatedAt > staleAfterMs ? <small className="scanner-stale">报价已过期</small> : null}</div>,
+    spread: isVar
+      ? <div title="Variational 公开统计为 30–60 秒缓存，不参与实时开仓价差计算"><strong>—</strong><small className="secondary">{varMeta!.varSpread1kBps !== null ? `Var 1k ${formatBps(varMeta!.varSpread1kBps)}` : '无实时盘口'}</small></div>
+      : <div className={scannerPolarity(primarySpread)} title={historicalDeviation === null ? undefined : `较 1h 均值 ${historicalDeviation.toFixed(1)} bp`}><strong>{percent(primarySpread)}</strong>{filters.priceMode === 'book' && <small className="secondary">{netSort ? '毛' : '净'} {percent(netSort ? row.spreadPercent : row.netSpreadPercent ?? null)}</small>}</div>,
+    capital: <span title={rowCapital.capitalPercent === null ? rowCapital.reason : `按多腿 ${capitalAssumptions.longLeverage}x、空腿 ${capitalAssumptions.shortLeverage}x、缓冲 ${capitalAssumptions.marginBufferPercent}% 估算；资本占做多腿名义 ${rowCapital.capitalPercent.toFixed(1)}%`}>{rowCapital.capitalPercent === null ? '—' : `${rowCapital.capitalPercent.toFixed(1)}%`}</span>,
+    roc: rowRoc.rocPercent === null ? <span title={rowCapital.reason || rowRoc.reason}>—</span> : <div className={scannerPolarity(rowRoc.rocPercent)} title={`ROC =（净价差 + ${capitalAssumptions.holdingHours}h 资金费）÷ 所需资本；按同数量双腿名义金额加权，连续外推当前费率，假设退出价差归零。${rowRoc.reason}`}><strong>{scannerPercent(rowRoc.rocPercent, 2)}</strong><small className="secondary">{rowRoc.fundingAvailable ? `资金费年化 ${scannerPercent(rowRoc.fundingRocAnnualizedPercent, 1)}` : '资金费缺失或过期 · 仅价差'}</small></div>,
+    fundingStability: isVar
+      ? varStab
+        ? <div className="scanner-var-stab-cell" title={`Var 自采 15 分钟桶（${varPrefs.stabilityWindow}）：${varStab.samples} 桶 / ${varStab.spanHours.toFixed(1)}h；本方向历史年化均差 ${formatFunding(varMeta!.orientedMeanDiffAnn)}；同向率 ${varStab.sameDirPct !== null ? `${varStab.sameDirPct.toFixed(1)}%` : '—'}；翻转 ${varStab.flips} 次`}>
+            <div className="scanner-var-stab-top">
+              <span className={`scanner-var-stab-badge ${varMeta!.reversedAgainstRow ? 'reversed' : varStab.grade}`}>
+                {varMeta!.reversedAgainstRow ? '历史反向' : stabilityGradeLabel(varStab.grade)}
+              </span>
+              {varMeta!.flipped && !varMeta!.reversedAgainstRow ? <span className="scanner-var-stab-badge flipped">已反转</span> : null}
+              <strong className={scannerPolarity(varMeta!.orientedMeanDiff8hPct)}>{scannerPercent(varMeta!.orientedMeanDiff8hPct)}</strong>
+            </div>
+            <small className="secondary">
+              {varStab.sufficient
+                ? `年化 ${formatFunding(varMeta!.orientedMeanDiffAnn)} · 同向 ${varStab.sameDirPct !== null ? `${varStab.sameDirPct.toFixed(0)}%` : '—'} · 翻 ${varStab.flips}`
+                : `${varStab.samples} 桶 / ${varStab.spanHours.toFixed(1)}h`}
+            </small>
+          </div>
+        : <span title={varStatsUnsupported ? '当前行情服务暂不支持 Var 历史资金费统计' : '暂无 15 分钟桶历史采样'}>—</span>
+      : stability ? <div className={scannerPolarity(stability.mean)} title={`近 24h 每 5 分钟采样 ${stability.samples} 个，覆盖 ${Math.round(stability.coverage * 100)}%。数值为按 8h 折算的空腿减多腿预估费率均值与最高值，不是已结算收益；连续为正指最近一段未中断的正费差采样${stability.positiveRunCapped ? '，已达到已保留历史的起点，实际可能更长' : ''}。`}><strong>{scannerPercent(stability.mean)}</strong><small className="secondary">高 {scannerPercent(stability.max)}{stability.positiveRunMs === null ? '' : stability.positiveRunMs === 0 ? ' · 当前非正' : ` · 连续为正 ${stability.positiveRunCapped ? '≥' : ''}${formatRunDuration(stability.positiveRunMs)}`}</small></div>
+      : <span title={row.crossCurrency ? '跨计价币组合暂无同口径费差历史' : '需近 24h 至少 12 个真实 5 分钟样本且最新样本在 10 分钟内；历史积累中或读取暂停时显示 —'}>—</span>,
+    breakEven: isVar
+      ? <div className={varMeta!.payback?.hours !== null && varMeta!.payback?.hours !== undefined && Number.isFinite(varMeta!.payback.hours) ? 'positive' : ''} title={varMeta!.payback ? `Var 点差回本（外所吃单口径）：总成本 ${formatBps(varMeta!.payback.totalCostBps)}${varMeta!.payback.missingNote ? ` · ${varMeta!.payback.missingNote}` : ''}` : '仅对当前实时净收资金费的方向估算点差回本'}>
+          <strong>{varMeta!.payback ? formatPayback(varMeta!.payback, 'current') : '—'}</strong>
+          <small className="secondary">{varMeta!.payback ? `Var 点差回本${varMeta!.payback.missingNote ? ` · ${varMeta!.payback.missingNote}` : ''}` : '无正费差'}</small>
+        </div>
+      : <div className={(breakEven.status === 'covered' && (profit === null || profit >= 0)) || (breakEven.status === 'hours' && breakEven.hours! <= capitalAssumptions.holdingHours) ? 'positive' : breakEven.status === 'never' ? 'negative' : ''} title={`回本时间 = −净价差 ÷ 每 8h 资金费 × 8，与 ROC 同一情景：已扣双腿 taker 往返费与滑点预算，假设退出价差归零、当前费率连续外推；资金费按同数量双腿名义加权。收益 = 本金 ${principal.toLocaleString('zh-CN')} USDT × ${capitalAssumptions.holdingHours}h ROC。${breakEven.reason ? ` ${breakEven.reason}` : ''}`}><strong>{breakEven.status === 'covered' ? '已覆盖成本' : breakEven.status === 'hours' ? `${formatBreakEvenHours(breakEven.hours!)} 回本${breakEven.hours! <= capitalAssumptions.holdingHours ? '（期内）' : ''}` : breakEven.status === 'never' ? '不回本' : '—'}</strong><small className={`secondary ${scannerPolarity(profit)}`}>{profit === null ? '收益 —' : `${profit > 0 ? '+' : profit < 0 ? '−' : ''}${Math.abs(profit).toLocaleString('zh-CN', { maximumFractionDigits: Math.abs(profit) < 100 ? 2 : 0 })} U / ${capitalAssumptions.holdingHours}h${rowRoc.fundingAvailable ? '' : ' · 仅价差'}`}</small></div>,
+    history24h: isVar ? <div className="scanner-history" data-history-hours={24} title="Variational 无公开已结算资金费接口，请展开查看 15 分钟自采历史曲线"><strong>—</strong><small>不支持</small></div> : <ScannerHistory long={fundingHistoryReport?.legs[historyPair.longKey]} short={fundingHistoryReport?.legs[historyPair.shortKey]} total={scannerHistoryHours.includes(24) ? scannerDataHistoryForPair(scannerData, historyPair, 24) ?? null : undefined} now={now}/>,
+    history7d: isVar ? <div className="scanner-history" data-history-hours={168} title="Variational 无公开已结算资金费接口，请展开查看 15 分钟自采历史曲线"><strong>—</strong><small>不支持</small></div> : <ScannerHistory long={fundingHistoryReport?.legs[historyPair.longKey]} short={fundingHistoryReport?.legs[historyPair.shortKey]} total={scannerHistoryHours.includes(168) ? scannerDataHistoryForPair(scannerData, historyPair, 168) ?? null : undefined} now={now} hours={168}/>,
+    history30d: isVar ? <div className="scanner-history" data-history-hours={720} title="Variational 无公开已结算资金费接口，请展开查看 15 分钟自采历史曲线"><strong>—</strong><small>不支持</small></div> : <ScannerHistory long={fundingHistoryReport?.legs[historyPair.longKey]} short={fundingHistoryReport?.legs[historyPair.shortKey]} total={scannerHistoryHours.includes(720) ? scannerDataHistoryForPair(scannerData, historyPair, 720) ?? null : undefined} now={now} hours={720}/>,
+    time: <div className="scanner-time"><time dateTime={new Date(row.updatedAt).toISOString()}>{stamp(row.updatedAt)}</time><small><QuoteAge at={row.updatedAt} readNow={readNow}/>{paused ? (!isVar && now - row.updatedAt > staleAfterMs ? ' · 已过期' : ' · 已暂停') : ''}</small></div>,
+    quality: isVar ? <span className="scanner-var-unsupported" title="Variational 无实时盘口 WS，不参与盘口质量评分">—</span> : <QualityCell quality={quality!} pairLabel={pairLabel} onInspect={() => onInspect(row, false, 'quality')}/>,
+  };
+}

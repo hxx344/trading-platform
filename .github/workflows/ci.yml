@@ -122,6 +122,9 @@ jobs:
           exit "$rc"
       - if: matrix.part == 'all'
         run: bash deploy/test-install.sh
+      - name: 灾备备份与恢复演练验收
+        if: matrix.part == '8' || matrix.part == 'all'
+        run: bash deploy/test-backup.sh
 
   platform-plan:
     runs-on: ubuntu-24.04

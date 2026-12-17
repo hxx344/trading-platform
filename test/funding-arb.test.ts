@@ -684,20 +684,21 @@ function pairFeed(getLegs: () => PerpetualFundingLeg[]) {
 
 test('后台盘口不依赖页面，列表与详情共用同一档位，Var 不用 1k 档代替其他档位的历史', async t => {
   let clock = START;
+  let frozen: number | null = null;
   const feed = createFundingArbFeed({
     now: () => clock, asyncHydrate: false, enableExternalFallback: false,
     perpetual: () => ({
       running: () => true,
       liveQuotes: () => [makeQuote({
         exchange: 'lighter', symbol: 'CAP', quoteCurrency: 'USDC', fundingRate: -0.0001,
-        fundingIntervalHours: 1, nextFundingAt: clock + HOUR / 2, fundingAt: clock, bidAskAt: clock,
+        fundingIntervalHours: 1, nextFundingAt: clock + HOUR / 2, fundingAt: clock, bidAskAt: frozen ?? clock,
         bid: 0.9998, ask: 1.0002,
       })],
     }),
     varDirectory: () => {
       const detail = makeVarDetail({ nextFundingAt: clock + HOUR / 2 });
-      detail.quotes!.updatedAt = clock;
-      return { fetchedAt: clock, rows: [detail] };
+      detail.quotes!.updatedAt = frozen ?? clock;
+      return { fetchedAt: frozen ?? clock, rows: [detail] };
     },
   });
   t.after(() => feed.close());
@@ -716,7 +717,12 @@ test('后台盘口不依赖页面，列表与详情共用同一档位，Var 不�
   assert.notEqual(large.basis?.entryBps, row.basis?.entryBps);
   assert.equal(large.basis?.mean.netUsd, null);
   assert.match(large.basis!.history.note!, /1k/);
+  // 页面读取时现取盘口：盘口本身停更才算过期，与后台采样是否刚跑过无关。
   clock += 61_000;
+  const live = feed.stateView(query).rows[0];
+  assert.notEqual(live.basis?.zero.spreadUsd, null);
+  frozen = clock - 61_000;
+  clock += 5_001;
   const stale = feed.stateView(query).rows[0];
   assert.equal(stale.basis?.zero.spreadUsd, null);
   assert.equal(stale.basis?.mean.netUsd, null);

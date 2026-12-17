@@ -14,6 +14,7 @@ import {
   type FeishuCard,
   type FeishuCardTemplate,
 } from '../service/feishu-card.ts';
+import { DEFAULT_FUNDING_ARB_ECONOMICS } from './economics.ts';
 import type { StoredAlertHistoryRow, StoredAlertRuleState } from './store.ts';
 import {
   FUNDING_ARB_BASIS_LABEL,
@@ -93,7 +94,13 @@ export const MAX_OPP_CARDS_PER_CYCLE = 3;
 const OPP_REARM_RATIO = 0.8;
 const WATCH_NARROW_REARM_PP = 0.05;
 const WATCH_FLIP_THRESHOLD = 0.02;
-const WATCH_FLIP_CONFIRM_CYCLES = 2;
+/** 收窄与反转须持续这么久、至少两次观测才触发，过滤单点毛刺；手动刷新不再能凑满确认。 */
+export const WATCH_CONFIRM_MS = 3 * 60_000;
+/** 两次观测相隔超过此值（缺数、停采）就从头确认。 */
+const WATCH_CONFIRM_GAP_MS = 90_000;
+/** 全市场机会的收益门槛按页面默认情景测算。 */
+export const OPP_PROFIT_NOTIONAL = DEFAULT_FUNDING_ARB_ECONOMICS.notional;
+export const OPP_PROFIT_HOLDING_HOURS = DEFAULT_FUNDING_ARB_ECONOMICS.holdingHours;
 const BETTER_LEG_REARM_RATIO = 0.6;
 const SPREAD_REARM_BPS = 5;
 
@@ -335,6 +342,10 @@ export function buildOpportunityCard(row: FundingArbOpportunityRow, window: Fund
         cardText(`做多腿：${longName}（${row.longSymbol}）年化 ${fmtSignedPct(row.longAnn)}`, 'normal', 'default'),
         cardText(`做空腿：${shortName}（${row.shortSymbol}）年化 ${fmtSignedPct(row.shortAnn)}`, 'normal', 'default'),
         cardText(`实时基差：开仓 ${fmtBps(row.book.openSpreadBps)} ｜ 平仓 ${fmtBps(row.book.closeSpreadBps)}`, 'notation', 'grey'),
+        ...(row.economics.netUsd !== null
+          ? [cardText(`按单腿 ${row.economics.notional} U 持有 ${row.economics.holdingHours} 小时测算，扣费净收益约 ${row.economics.netUsd.toFixed(2)} U`, 'notation', 'grey')]
+          : []),
+        ...(liquidityText(row) ? [cardText(liquidityText(row)!, 'notation', 'grey')] : []),
         cardText(
           stab?.source === 'settled'
             ? '稳定度按交易所已结算费率跨周期对齐计算，实盘请先核对盘口深度与账户费率。'
@@ -450,6 +461,8 @@ export function buildFundingArbTestCard(robotName: string | null, now: number): 
 
 export interface EvaluatedAlertAction {
   kind: FundingArbAlertKind;
+  /** 本次触发所解除武装的规则。发送失败时调用方不提交这些规则的状态。 */
+  ruleKeys: string[];
   severity: FundingArbAlertSeverity;
   assetKey: string;
   symbol: string;
@@ -463,6 +476,8 @@ export interface EvaluatedAlertAction {
 export interface EvaluateAlertsInput {
   now: number;
   config: FundingArbAlertConfig;
+  /** watch 只评估自选规则，供两轮采样之间的快速评估；缺省为全部。 */
+  scope?: 'all' | 'watch';
   snapshot: FundingArbMarketSnapshot;
   allPairs: readonly FundingArbOpportunityRow[];
   watchlistEvals: readonly WatchlistPairEvalView[];
@@ -482,16 +497,55 @@ function getState(states: ReadonlyMap<string, StoredAlertRuleState>, ruleKey: st
   return { ruleKey, armed: true, lastTriggeredAt: null, lastValue: null, meta: null, updatedAt: 0 };
 }
 
-function parseFlipCount(meta: string | null): number {
-  if (!meta) return 0;
+interface Confirmation { since: number; lastAt: number; count: number }
+
+function parseConfirmation(meta: string | null): Confirmation | null {
+  if (!meta) return null;
   try {
-    const parsed = JSON.parse(meta) as { flipCount?: unknown };
-    return typeof parsed.flipCount === 'number' && Number.isInteger(parsed.flipCount) && parsed.flipCount >= 0
-      ? parsed.flipCount
-      : 0;
+    const { since, lastAt, count, flipCount } = JSON.parse(meta) as Record<string, unknown>;
+    const n = typeof count === 'number' ? count : flipCount;
+    if (typeof since !== 'number' || typeof lastAt !== 'number' || typeof n !== 'number'
+      || !Number.isFinite(since) || !Number.isFinite(lastAt) || !Number.isInteger(n) || n < 1 || since > lastAt) return null;
+    return { since, lastAt, count: n };
   } catch {
-    return 0;
+    return null;
   }
+}
+
+function advanceConfirmation(prev: Confirmation | null, now: number): Confirmation {
+  if (!prev || now < prev.lastAt || now - prev.lastAt > WATCH_CONFIRM_GAP_MS) return { since: now, lastAt: now, count: 1 };
+  // 同一快照被复用时不算新观测。
+  if (now === prev.lastAt) return prev;
+  return { since: prev.since, lastAt: now, count: Math.min(prev.count + 1, 10_000) };
+}
+
+const confirmed = (c: Confirmation, now: number) => c.count >= 2 && now - c.since >= WATCH_CONFIRM_MS;
+
+// 旧版本只读 flipCount，回退后按旧规则继续计数。
+const confirmationMeta = (c: Confirmation | null, flip = false) => c === null ? null
+  : JSON.stringify(flip ? { flipCount: c.count, since: c.since, lastAt: c.lastAt } : { count: c.count, since: c.since, lastAt: c.lastAt });
+
+/** 默认情景（单腿 1000 U、持有 72 小时）的持有期净收益为正，且身份、计价币与深度没有被证伪。 */
+export function opportunityProfitable(row: FundingArbOpportunityRow): boolean {
+  const e = row.economics;
+  return e.identityVerified && !row.book.crossCurrency && e.netUsd !== null && e.netUsd > 0
+    && e.notional === OPP_PROFIT_NOTIONAL && e.holdingHours === OPP_PROFIT_HOLDING_HOURS
+    && e.depthStatus !== 'insufficient' && e.depthStatus !== 'stale';
+}
+
+const fmtUsdCompact = (usd: number | null | undefined): string => {
+  if (usd === null || usd === undefined || !Number.isFinite(usd)) return '—';
+  if (usd >= 1e9) return `${(usd / 1e9).toFixed(2)}B`;
+  if (usd >= 1e6) return `${(usd / 1e6).toFixed(2)}M`;
+  if (usd >= 1e3) return `${(usd / 1e3).toFixed(1)}K`;
+  return usd.toFixed(0);
+};
+
+function liquidityText(row: FundingArbOpportunityRow): string | null {
+  const l = row.liquidity;
+  if (!l || (l.longVolume24hUsd === null && l.shortVolume24hUsd === null)) return null;
+  return `24h 成交量：多腿 ≈${fmtUsdCompact(l.longVolume24hUsd)} U ｜ 空腿 ≈${fmtUsdCompact(l.shortVolume24hUsd)} U`
+    + `；持仓量：多腿 ≈${fmtUsdCompact(l.longOpenInterestUsd)} U ｜ 空腿 ≈${fmtUsdCompact(l.shortOpenInterestUsd)} U`;
 }
 
 function cooldownOk(lastTriggeredAt: number | null, cooldownMs: number, now: number): boolean {
@@ -559,6 +613,7 @@ function previousLift(input: EvaluateAlertsInput, row: FundingArbOpportunityRow,
  */
 export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAlertsOutput {
   const { now, config, snapshot, allPairs, watchlistEvals, states, lookupStability, lookupSettled } = input;
+  const watchOnly = input.scope === 'watch';
   if (!config.enabled) return { actions: [], stateUpdates: [] };
 
   const actions: EvaluatedAlertAction[] = [];
@@ -566,7 +621,7 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
   const setUpdate = (next: StoredAlertRuleState) => { stateUpdates.set(next.ruleKey, next); };
 
   // 1) 全市场新稳定机会发现
-  if (config.oppEnabled) {
+  if (config.oppEnabled && !watchOnly) {
     const minGapDec = config.oppMinGapAnnPct / 100;
     const rearmDec = minGapDec * OPP_REARM_RATIO;
     const cooldownMs = config.oppCooldownMinutes * 60_000;
@@ -601,7 +656,8 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
         && !stab.directionFlipped
         && row.historyMeanAnn >= minGapDec
         && row.netAnn >= minGapDec
-        && paybackOk,
+        && paybackOk
+        && opportunityProfitable(row),
       );
 
       if (hits) {
@@ -628,6 +684,7 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
         const { text, card } = buildOpportunityCard(row, config.oppWindow, now);
         actions.push({
           kind: 'new_stable_opportunity',
+          ruleKeys: [ruleKey],
           severity: 'opportunity',
           assetKey: row.assetKey,
           symbol: row.symbol,
@@ -647,6 +704,7 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
         const first = overflowRows[0]!;
         actions.push({
           kind: 'new_stable_opportunity',
+          ruleKeys: overflow.map(item => item.ruleKey),
           severity: 'opportunity',
           assetKey: first.assetKey,
           symbol: `${first.symbol} 等 ${overflowRows.length} 组`,
@@ -676,92 +734,85 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
 
     const row = item.opportunity;
 
-    // 2a) 费差收窄
+    // 2a) 费差收窄（持续 3 分钟、至少两次观测确认）
     if (config.watchGapNarrowEnabled) {
       const thPct = rec.minGapAnnPct ?? config.watchGapNarrowPct;
       const thDec = thPct / 100;
       const ruleKey = `watch:narrow:${rec.id}`;
       const st = getState(states, ruleKey);
       if (row.netAnn < thDec) {
-        if (st.armed && cooldownOk(st.lastTriggeredAt, watchCooldownMs, now)) {
-          const headline = `净资金费差已收窄至 ${fmtSignedPct(row.netAnn)}（低于阈值 ${thPct.toFixed(1)}%）`;
-          const detailLines = [
-            `做多 ${venueDisplayName(row.longVenue)} ${fmtSignedPct(row.longAnn)} ｜ 做空 ${venueDisplayName(row.shortVenue)} ${fmtSignedPct(row.shortAnn)}`,
-            historyText(row, config.oppWindow),
-            ...(rec.note ? [`备注：${rec.note}`] : []),
-          ];
-          const { text, card } = buildWatchlistAlertCard({ kind: 'watch_gap_narrow', severity: 'warning', row, headline, detailLines, now });
-          actions.push({
-            kind: 'watch_gap_narrow',
-            severity: 'warning',
-            assetKey: rec.assetKey,
-            symbol: rec.symbol,
-            longVenue: rec.longVenue,
-            shortVenue: rec.shortVenue,
-            message: `${rec.symbol} ${headline}`,
-            text,
-            card,
-          });
-          setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: row.netAnn, updatedAt: now });
+        if (st.armed) {
+          const c = advanceConfirmation(parseConfirmation(st.meta), now);
+          if (confirmed(c, now) && cooldownOk(st.lastTriggeredAt, watchCooldownMs, now)) {
+            const minutes = Math.floor((now - c.since) / 60_000);
+            const headline = `净资金费差已收窄至 ${fmtSignedPct(row.netAnn)}（低于阈值 ${thPct.toFixed(1)}%，已持续 ${minutes} 分钟）`;
+            const detailLines = [
+              `做多 ${venueDisplayName(row.longVenue)} ${fmtSignedPct(row.longAnn)} ｜ 做空 ${venueDisplayName(row.shortVenue)} ${fmtSignedPct(row.shortAnn)}`,
+              historyText(row, config.oppWindow),
+              ...(rec.note ? [`备注：${rec.note}`] : []),
+            ];
+            const { text, card } = buildWatchlistAlertCard({ kind: 'watch_gap_narrow', severity: 'warning', row, headline, detailLines, now });
+            actions.push({
+              kind: 'watch_gap_narrow',
+              ruleKeys: [ruleKey],
+              severity: 'warning',
+              assetKey: rec.assetKey,
+              symbol: rec.symbol,
+              longVenue: rec.longVenue,
+              shortVenue: rec.shortVenue,
+              message: `${rec.symbol} ${headline}`,
+              text,
+              card,
+            });
+            setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: row.netAnn, meta: null, updatedAt: now });
+          } else {
+            setUpdate({ ...st, lastValue: row.netAnn, meta: confirmationMeta(c), updatedAt: now });
+          }
         }
       } else if (!st.armed && row.netAnn >= thDec + WATCH_NARROW_REARM_PP) {
-        setUpdate({ ...st, armed: true, lastValue: row.netAnn, updatedAt: now });
+        setUpdate({ ...st, armed: true, lastValue: row.netAnn, meta: null, updatedAt: now });
+      } else if (st.armed && st.meta !== null) {
+        setUpdate({ ...st, lastValue: row.netAnn, meta: null, updatedAt: now });
       }
     }
 
-    // 2b) 方向反转（连续 2 轮确认 <= -2%，回升 >= +2% 重武装）
+    // 2b) 方向反转（<= -2% 持续 3 分钟、至少两次观测确认，回升 >= +2% 重武装）
     if (config.watchFlipEnabled) {
       const ruleKey = `watch:flip:${rec.id}`;
       const st = getState(states, ruleKey);
-      const prevCount = parseFlipCount(st.meta);
       if (row.netAnn <= -WATCH_FLIP_THRESHOLD) {
-        const nextCount = prevCount + 1;
-        if (st.armed && nextCount >= WATCH_FLIP_CONFIRM_CYCLES && cooldownOk(st.lastTriggeredAt, watchCooldownMs, now)) {
-          const headline = `资金费差已连续 ${nextCount} 轮反向倒挂（当前 ${fmtSignedPct(row.netAnn)}）`;
-          const detailLines = [
-            `原方向（多 ${venueDisplayName(row.longVenue)} / 空 ${venueDisplayName(row.shortVenue)}）现转为净付资金费`,
-            `做多腿 ${fmtSignedPct(row.longAnn)} ｜ 做空腿 ${fmtSignedPct(row.shortAnn)}`,
-            ...(rec.note ? [`备注：${rec.note}`] : []),
-          ];
-          const { text, card } = buildWatchlistAlertCard({ kind: 'watch_direction_flip', severity: 'critical', row, headline, detailLines, now });
-          actions.push({
-            kind: 'watch_direction_flip',
-            severity: 'critical',
-            assetKey: rec.assetKey,
-            symbol: rec.symbol,
-            longVenue: rec.longVenue,
-            shortVenue: rec.shortVenue,
-            message: `${rec.symbol} ${headline}`,
-            text,
-            card,
-          });
-          setUpdate({
-            ...st,
-            armed: false,
-            lastTriggeredAt: now,
-            lastValue: row.netAnn,
-            meta: JSON.stringify({ flipCount: nextCount }),
-            updatedAt: now,
-          });
-        } else if (nextCount !== prevCount) {
-          setUpdate({
-            ...st,
-            lastValue: row.netAnn,
-            meta: JSON.stringify({ flipCount: nextCount }),
-            updatedAt: now,
-          });
+        if (st.armed) {
+          const c = advanceConfirmation(parseConfirmation(st.meta), now);
+          if (confirmed(c, now) && cooldownOk(st.lastTriggeredAt, watchCooldownMs, now)) {
+            const minutes = Math.floor((now - c.since) / 60_000);
+            const headline = `资金费差已持续 ${minutes} 分钟反向倒挂（当前 ${fmtSignedPct(row.netAnn)}）`;
+            const detailLines = [
+              `原方向（多 ${venueDisplayName(row.longVenue)} / 空 ${venueDisplayName(row.shortVenue)}）现转为净付资金费`,
+              `做多腿 ${fmtSignedPct(row.longAnn)} ｜ 做空腿 ${fmtSignedPct(row.shortAnn)}`,
+              ...(rec.note ? [`备注：${rec.note}`] : []),
+            ];
+            const { text, card } = buildWatchlistAlertCard({ kind: 'watch_direction_flip', severity: 'critical', row, headline, detailLines, now });
+            actions.push({
+              kind: 'watch_direction_flip',
+              ruleKeys: [ruleKey],
+              severity: 'critical',
+              assetKey: rec.assetKey,
+              symbol: rec.symbol,
+              longVenue: rec.longVenue,
+              shortVenue: rec.shortVenue,
+              message: `${rec.symbol} ${headline}`,
+              text,
+              card,
+            });
+            setUpdate({ ...st, armed: false, lastTriggeredAt: now, lastValue: row.netAnn, meta: null, updatedAt: now });
+          } else {
+            setUpdate({ ...st, lastValue: row.netAnn, meta: confirmationMeta(c, true), updatedAt: now });
+          }
         }
-      } else {
-        const shouldRearm = !st.armed && row.netAnn >= WATCH_FLIP_THRESHOLD;
-        if (shouldRearm || prevCount !== 0) {
-          setUpdate({
-            ...st,
-            armed: shouldRearm ? true : st.armed,
-            lastValue: row.netAnn,
-            meta: JSON.stringify({ flipCount: 0 }),
-            updatedAt: now,
-          });
-        }
+      } else if (!st.armed && row.netAnn >= WATCH_FLIP_THRESHOLD) {
+        setUpdate({ ...st, armed: true, lastValue: row.netAnn, meta: null, updatedAt: now });
+      } else if (st.armed && st.meta !== null) {
+        setUpdate({ ...st, lastValue: row.netAnn, meta: null, updatedAt: now });
       }
     }
 
@@ -815,6 +866,7 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
             });
             actions.push({
               kind: 'watch_better_leg',
+              ruleKeys: [ruleKey],
               severity: 'opportunity',
               assetKey: rec.assetKey,
               symbol: rec.symbol,
@@ -855,6 +907,7 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
             const { text, card } = buildWatchlistAlertCard({ kind: 'watch_open_spread', severity: 'opportunity', row, headline, detailLines, now });
             actions.push({
               kind: 'watch_open_spread',
+              ruleKeys: [ruleKey],
               severity: 'opportunity',
               assetKey: rec.assetKey,
               symbol: rec.symbol,
@@ -886,6 +939,7 @@ export function evaluateFundingArbAlerts(input: EvaluateAlertsInput): EvaluateAl
             const { text, card } = buildWatchlistAlertCard({ kind: 'watch_close_spread', severity: 'info', row, headline, detailLines, now });
             actions.push({
               kind: 'watch_close_spread',
+              ruleKeys: [ruleKey],
               severity: 'info',
               assetKey: rec.assetKey,
               symbol: rec.symbol,

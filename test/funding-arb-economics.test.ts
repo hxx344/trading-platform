@@ -187,7 +187,15 @@ test('复用公开深度按等量撮合，往返深度冲击只扣新增滑点�
   assert.equal(view({ ...full, notional: 1001 }).feasible, false);
   assert.equal(view({ ...full, long: { ...full.long!, symbol: 'OTHER' } }).feasible, false);
   assert.equal(view({ ...full, short: { ...full.short!, sourceTime: now - 6000 } }).depthStatus, 'stale');
-  assert.equal(view({ ...full, short: { ...full.short!, receivedAt: now - 10_001 } }).depthStatus, 'stale');
+  // 到龄只退回待核，等下一次复核；超前的时间仍视为来源异常。
+  const aged = view({ ...full, short: { ...full.short!, receivedAt: now - 10_001 } });
+  assert.equal(aged.depthStatus, 'pending');
+  assert.equal(aged.depthAt, full.generatedAt);
+  assert.equal(view({ ...full, generatedAt: now - 10_001 }).depthStatus, 'pending');
+  assert.equal(view({ ...full, short: { ...full.short!, receivedAt: now + 5001 } }).depthStatus, 'stale');
+  assert.equal(view({ ...full, generatedAt: Number.NaN }).depthStatus, 'stale');
+  assert.equal(checked.identityVerified, true);
+  assert.equal(buildOpportunityRow({ ...long, historyIdentity: null }, short, 2, { ...query, lookupSettled }).economics.identityVerified, false);
   assert.equal(buildOpportunityRow(long, short, 2, {
     ...query, lookupSettled, lookupDepth: () => full, execMode: 'maker',
   }).economics.status, 'observe');

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { DEFAULT_FUNDING_ARB_ALERT_CONFIG } from '../../src/funding-arb/alerts.ts';
-import { FUNDING_ARB_STEP_MS } from '../../src/funding-arb/types.ts';
+import { DEFAULT_FUNDING_ARB_QUERY, FUNDING_ARB_STEP_MS } from '../../src/funding-arb/types.ts';
 import {
   alertConfigDraftDirty,
   buildFundingArbDetailPath,
@@ -21,8 +21,12 @@ import {
   fundingArbDetailHash,
   fundingArbNativeHref,
   fundingArbXTick,
+  FUNDING_ARB_PREFS_KEY,
+  loadFundingArbPrefs,
   parseAlertConfigDraft,
+  parseFundingArbPrefs,
   parseWatchlistDraft,
+  saveFundingArbPrefs,
   stabilityGradeLabel,
   stabilityGradeTone,
 } from '../src/funding-arb-form.ts';
@@ -331,4 +335,31 @@ test('展示格式化纯函数边界行为', () => {
   assert.equal(fmtCountdown(10_000, 10_000), '即将结算');
   assert.equal(stabilityGradeLabel('high'), '高稳定');
   assert.equal(stabilityGradeTone('high'), 'ok');
+});
+
+test('机会榜参数在本机记忆：不记搜索与页码，坏值回落默认，存储不可用时不抛错', () => {
+  const data = new Map();
+  const storage = { getItem: k => data.get(k) ?? null, setItem: (k, v) => { data.set(k, v); } };
+  const query = { ...DEFAULT_FUNDING_ARB_QUERY, window: '7d', sort: 'paybackAsc', notional: 5000, holdingHours: 168, minGapAnnPct: 20, search: 'CAP', page: 3 };
+  saveFundingArbPrefs(query, storage);
+  const saved = JSON.parse(data.get(FUNDING_ARB_PREFS_KEY));
+  assert.equal('search' in saved || 'page' in saved, false);
+  const loaded = loadFundingArbPrefs(storage);
+  assert.equal(loaded.window, '7d');
+  assert.equal(loaded.notional, 5000);
+  assert.equal(loaded.holdingHours, 168);
+  assert.equal(loaded.minGapAnnPct, 20);
+  assert.equal(loaded.page, 1);
+  assert.equal(loaded.search, '');
+
+  const bad = parseFundingArbPrefs({ window: '1y', venue: 'nowhere', notional: -1, pageSize: 7.5, minGapAnnPct: 'x', sort: 'drop table' });
+  assert.deepEqual(bad, { ...DEFAULT_FUNDING_ARB_QUERY, page: 1, search: '' });
+  assert.deepEqual(parseFundingArbPrefs([1, 2]), { ...DEFAULT_FUNDING_ARB_QUERY });
+
+  data.set(FUNDING_ARB_PREFS_KEY, '{not json');
+  assert.deepEqual(loadFundingArbPrefs(storage), { ...DEFAULT_FUNDING_ARB_QUERY });
+  const broken = { getItem: () => { throw new Error('SecurityError'); }, setItem: () => { throw new Error('QuotaExceededError'); } };
+  assert.deepEqual(loadFundingArbPrefs(broken), { ...DEFAULT_FUNDING_ARB_QUERY });
+  assert.doesNotThrow(() => saveFundingArbPrefs(query, broken));
+  assert.deepEqual(loadFundingArbPrefs(null), { ...DEFAULT_FUNDING_ARB_QUERY });
 });

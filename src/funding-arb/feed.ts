@@ -11,6 +11,7 @@ import { projectBasis } from './basis.ts';
 import type { PerpetualFundingProgress } from '../vendor/perpetual-funding-history-service.mjs';
 import { createSettledHistory, SETTLED_POLL_MS } from './settled.ts';
 import { createArbDepth, type DepthReader } from './depth.ts';
+import { createArbLiquidity, type LiquidityReader } from './liquidity.ts';
 import { legIdentity, watchMatches } from './tracking.ts';
 import { createExternalFundingCollector } from '../var-screener/external-funding.ts';
 import type { VarListingDetail } from '../var-screener/feed.ts';
@@ -66,8 +67,16 @@ import {
 
 export const FUNDING_ARB_SAMPLE_MS = 60_000;
 export const FUNDING_ARB_REFRESH_COOLDOWN_MS = 10_000;
+/** 页面读取时快照的最长寿命。落盘与全市场机会告警仍按采样周期。 */
+export const FUNDING_ARB_VIEW_SNAPSHOT_MS = 5_000;
+/** 自选告警的评估周期。 */
+export const FUNDING_ARB_WATCH_ALERT_MS = 5_000;
+/** 告警进不了发送队列时，同一规则记一次失败历史的最短间隔。 */
+export const FUNDING_ARB_ALERT_FAILURE_LOG_MS = 10 * 60_000;
+/** 每次读取最多为当页前几行登记流动性指标。 */
+const LIQUIDITY_PAGE_ROWS = 15;
 
-export interface FundingArbPerpetualReader extends DepthReader {
+export interface FundingArbPerpetualReader extends DepthReader, LiquidityReader {
   running(): boolean;
   liveQuotes(): readonly FundingArbRawPerpetualQuote[];
   fundingProgress?: () => PerpetualFundingProgress | null;
@@ -190,7 +199,11 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
 
   const stopController = new AbortController();
   let latestSnapshot: FundingArbMarketSnapshot | null = null;
+  let lastVarScreener: VarScreenerView | null = null;
+  let sampleSeq = 0;
   let writeEpoch = 0;
+  let pairCache: { key: string; snapshot: FundingArbMarketSnapshot; result: ReturnType<typeof buildAllCandidatePairs> } | null = null;
+  const alertFailureLoggedAt = new Map<string, number>();
   let lastRefreshAt = 0;
   let inflightRefresh: Promise<FundingArbRefreshResult> | null = null;
   let lastTestAlertAt = 0;
@@ -208,6 +221,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
 
   const history = createSettledHistory(() => options.perpetual?.(), now, stopController.signal, { onWake: wakeLoop });
   const depth = createArbDepth(() => options.perpetual?.(), now, stopController.signal);
+  const liquidity = createArbLiquidity(() => options.perpetual?.(), now, stopController.signal);
 
   function currentAlertConfig(): FundingArbAlertConfig {
     return decodeStoredAlertConfig(store.getAlertConfigRow().configJson);
@@ -233,6 +247,18 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     history.sync(snapshot, store.listWatchlist());
     latestSnapshot = snapshot;
     return snapshot;
+  }
+
+  /** 页面和自选告警用的快照：超过 5 秒就从内存行情重取，不等下一轮采样。 */
+  function viewSnapshot(): FundingArbMarketSnapshot {
+    const current = latestSnapshot;
+    const ts = now();
+    if (current && ts >= current.capturedAt && ts - current.capturedAt < FUNDING_ARB_VIEW_SNAPSHOT_MS) return current;
+    return captureSyncSnapshot(lastVarScreener);
+  }
+
+  function attachLiquidity(row: FundingArbOpportunityRow, long: FundingArbVenueLeg, short: FundingArbVenueLeg, notional: number) {
+    row.liquidity = liquidity.pair(long, short, notional);
   }
 
   function persistSnapshotBuckets(snapshot: FundingArbMarketSnapshot): number {
@@ -305,6 +331,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
         lookupSettledStatus,
         watchedId: record.id,
       });
+      attachLiquidity(opportunity, longLeg, shortLeg, optionsEval.notional ?? DEFAULT_FUNDING_ARB_QUERY.notional);
 
       const status: WatchlistPairEvalView['status'] = opportunity.anyClosed ? 'closed' : 'ok';
       const statusNote = opportunity.anyClosed ? '存在休市腿，暂不触发新机会或异动重武装' : null;
@@ -324,7 +351,16 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     });
   }
 
-  function runAlertEvaluation(snapshot: FundingArbMarketSnapshot): void {
+  function watchAlertsActive(): boolean {
+    const config = currentAlertConfig();
+    return config.enabled && store.listWatchlist().some(record => record.alertEnabled);
+  }
+
+  /**
+   * scope 为 watch 时只评估自选规则（5 秒一轮），all 时另含全市场机会（随 60 秒采样）。
+   * 没能进入发送队列的告警不提交其触发状态，规则保持武装，下轮重试；失败历史按规则限频。
+   */
+  function runAlertEvaluation(snapshot: FundingArbMarketSnapshot, scope: 'all' | 'watch' = 'all'): void {
     const config = currentAlertConfig();
     if (!config.enabled) return;
     const ts = snapshot.capturedAt;
@@ -333,22 +369,37 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
 
     const lookupSettled = history.lookup(ts);
     const lookupSettledStatus = history.status(ts);
-    const watchlistRecords = matchingWatches(snapshot);
-    const watchlistMap = new Map<string, string>();
-    for (const r of watchlistRecords) {
-      watchlistMap.set(`${r.assetKey}\0${r.longVenue}\0${r.shortVenue}`, r.id);
+    let allPairs: FundingArbOpportunityRow[] = [];
+    if (scope === 'all' && config.oppEnabled) {
+      const watchlistMap = new Map<string, string>();
+      for (const r of matchingWatches(snapshot)) {
+        watchlistMap.set(`${r.assetKey}\0${r.longVenue}\0${r.shortVenue}`, r.id);
+      }
+      allPairs = buildAllCandidatePairs(snapshot, {
+        ...DEFAULT_FUNDING_ARB_QUERY,
+        window: config.oppWindow,
+        execMode: 'taker',
+        varTier: '1k',
+        paybackBasis: 'hist',
+        now: ts,
+        lookupStability,
+        lookupSettled,
+        lookupSettledStatus,
+        watchlistMap,
+      }).allPairs;
+      // 只给接近门槛的少数组合补流动性：卡片展示已有读数，并登记下一轮读取。
+      const minGap = config.oppMinGapAnnPct / 100;
+      const near: FundingArbVenueLeg[] = [];
+      for (const row of allPairs) {
+        if (row.netAnn < minGap || row.historyMeanAnn === null || row.historyMeanAnn < minGap) continue;
+        const legs = snapshot.byAsset.get(row.assetKey);
+        const a = legs?.find(l => l.venue === row.longVenue), b = legs?.find(l => l.venue === row.shortVenue);
+        if (!a || !b) continue;
+        attachLiquidity(row, a, b, DEFAULT_FUNDING_ARB_QUERY.notional);
+        if (near.length < 20) near.push(a, b);
+      }
+      liquidity.request(near);
     }
-
-    const { allPairs } = buildAllCandidatePairs(snapshot, {
-      window: config.oppWindow,
-      execMode: 'taker',
-      varTier: '1k',
-      paybackBasis: 'hist',
-      lookupStability,
-      lookupSettled,
-      lookupSettledStatus,
-      watchlistMap,
-    });
     const watchlistEvals = evaluateWatchlist(
       snapshot,
       { window: config.oppWindow, execMode: 'taker', varTier: '1k', paybackBasis: 'hist' },
@@ -358,6 +409,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     const { actions, stateUpdates } = evaluateFundingArbAlerts({
       now: ts,
       config,
+      scope,
       snapshot,
       allPairs,
       watchlistEvals,
@@ -366,10 +418,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       lookupSettled,
     });
 
-    for (const update of stateUpdates) {
-      store.upsertAlertState(update);
-    }
-
+    const undelivered = new Set<string>();
     for (const action of actions) {
       let delivered: 'sent' | 'no_robot' | 'failed' = 'no_robot';
       if (options.alertNotify) {
@@ -378,6 +427,15 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
         } catch {
           delivered = 'failed';
         }
+      }
+      if (delivered === 'failed') {
+        for (const key of action.ruleKeys) undelivered.add(key);
+        const logKey = action.ruleKeys[0] ?? action.kind;
+        const loggedAt = alertFailureLoggedAt.get(logKey);
+        if (loggedAt !== undefined && ts - loggedAt < FUNDING_ARB_ALERT_FAILURE_LOG_MS) continue;
+        alertFailureLoggedAt.set(logKey, ts);
+      } else {
+        for (const key of action.ruleKeys) alertFailureLoggedAt.delete(key);
       }
       store.appendAlertHistory(
         {
@@ -393,6 +451,9 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
         },
         FUNDING_ARB_ALERT_HISTORY_MAX,
       );
+    }
+    for (const update of stateUpdates) {
+      if (!undelivered.has(update.ruleKey)) store.upsertAlertState(update);
     }
   }
 
@@ -411,6 +472,8 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
         varScreenerFallback = null;
       }
     }
+    lastVarScreener = varScreenerFallback;
+    const seq = ++sampleSeq;
     // 仅在采样时查看账本已有的持仓提示。账本不可用仍按自选、复盘及机会推进。
     if (perp?.fundingPriority && perp.running() && !stopController.signal.aborted) {
       let held: ReadonlySet<string> | undefined;
@@ -420,7 +483,8 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     const snapshot = captureSyncSnapshot(varScreenerFallback);
     persistSnapshotBuckets(snapshot);
     await history.poll();
-    if (latestSnapshot === snapshot && !stopController.signal.aborted && !signal?.aborted) {
+    // 页面读取会在等待期间换新快照，只有更新的一轮采样才让本轮让位。
+    if (seq === sampleSeq && !stopController.signal.aborted && !signal?.aborted) {
       runAlertEvaluation(snapshot);
       const ts = snapshot.capturedAt;
       void store.track(snapshot, () => buildAllCandidatePairs(snapshot, {
@@ -455,7 +519,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     if (viewOpts?.touch && !options.perpetual?.()?.running() && enableFallback) {
       fallbackCollector.touch();
     }
-    const snapshot = latestSnapshot ?? captureSyncSnapshot();
+    const snapshot = viewSnapshot();
 
     const watchlistRecords = matchingWatches(snapshot);
     const watchlistMap = new Map<string, string>();
@@ -468,35 +532,57 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
 
     const lookupSettled = history.lookup(ts);
     const lookupSettledStatus = history.status(ts);
-    const { allPairs, multiVenueAssets } = buildAllCandidatePairs(snapshot, {
+    // 筛选、排序与分页不影响逐对结果。同一快照、测算参数、自选和深度读数下复用上次的全市场配对；
+    // 快照最长 5 秒就换新，已结算状态因此最多晚 5 秒反映。
+    const pairKey = JSON.stringify([
+      query.window, query.execMode, query.varTier, query.paybackBasis,
+      query.notional, query.holdingHours, query.leverage, query.bufferPct, query.slippageBps,
+      writeEpoch, depth.version(), store.meta().latestBucketAt,
+    ]);
+    const cached = pairCache?.snapshot === snapshot && pairCache.key === pairKey ? pairCache.result : null;
+    const built = cached ?? buildAllCandidatePairs(snapshot, {
       ...query, now: ts, lookupDepth: depth.lookup,
       lookupStability,
       lookupSettled,
       lookupSettledStatus,
       watchlistMap,
     });
+    if (!cached) pairCache = { key: pairKey, snapshot, result: built };
+    const { allPairs, multiVenueAssets } = built;
 
     const { totalFiltered, totalPages, rows } = filterAndPaginateOpportunities(allPairs, query);
     if (viewOpts?.touch) history.prioritize(rows, query.window);
-    let requested = 0, probed = false;
-    for (const row of rows) {
+    // 每次读取最多复核 4 组：前两行，加上排在前面的待核行（含到龄退回待核的行）。
+    let topProbes = 0, pendingProbes = 0;
+    const liquidityLegs: FundingArbVenueLeg[] = [];
+    for (const [index, row] of rows.entries()) {
       const legs = snapshot.byAsset.get(row.assetKey);
       const a = legs?.find(leg => leg.venue === row.longVenue), b = legs?.find(leg => leg.venue === row.shortVenue);
       if (!a || !b) continue;
       attachReturns(row, a, b, query.window, query.varTier, ts);
-      if (viewOpts?.touch && (requested < 2 || (!probed && row.economics.depthStatus === 'pending')) && query.execMode === 'taker'
-        && !row.anyClosed && row.cost.complete && !row.book.crossCurrency && !row.stability?.directionFlipped) {
-        if (a.venue === 'variational' || b.venue === 'variational') continue;
-        requested++;
-        if (row.economics.depthStatus === 'pending') probed = true;
-        void depth.inspect(a, b, query.notional);
-      }
+      attachLiquidity(row, a, b, query.notional);
+      if (index < LIQUIDITY_PAGE_ROWS) liquidityLegs.push(a, b);
+      if (!viewOpts?.touch || query.execMode !== 'taker' || row.anyClosed || !row.cost.complete || row.book.crossCurrency
+        || row.stability?.directionFlipped || a.venue === 'variational' || b.venue === 'variational') continue;
+      const top = topProbes < 2;
+      if (!top && (pendingProbes >= 2 || row.economics.depthStatus !== 'pending')) continue;
+      if (top) topProbes++;
+      else pendingProbes++;
+      void depth.inspect(a, b, query.notional);
     }
     const watchlist = evaluateWatchlist(
       snapshot,
       query,
       ts,
     );
+    if (viewOpts?.touch) {
+      for (const item of watchlist) {
+        const legs = snapshot.byAsset.get(item.record.assetKey);
+        const a = legs?.find(l => l.venue === item.record.longVenue), b = legs?.find(l => l.venue === item.record.shortVenue);
+        if (a && b) liquidityLegs.push(a, b);
+      }
+      liquidity.request(liquidityLegs);
+    }
 
     // 计算 KPI 汇总（全市场维度，不受分页影响）
     let highStabilityPairs = 0;
@@ -505,7 +591,8 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     for (const pair of allPairs) {
       if (pair.stability?.grade === 'high' && !pair.stability.directionFlipped) highStabilityPairs++;
       if (!pair.anyClosed && pair.netAnn >= 0.30) strongGapPairs++;
-      if (!pair.anyClosed && (!bestRow || pair.netAnn > bestRow.netAnn)) bestRow = pair;
+      // 「仅观察」的组合可能缺费用、身份或结算信息，不拿来当最高净年化。
+      if (!pair.anyClosed && pair.economics.status !== 'observe' && (!bestRow || pair.netAnn > bestRow.netAnn)) bestRow = pair;
     }
 
     const kpi: FundingArbKpiSummary = {
@@ -576,8 +663,9 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       if (detailOpts.touch && !options.perpetual?.()?.running() && enableFallback) {
         fallbackCollector.touch();
       }
-      const snapshot = latestSnapshot ?? captureSyncSnapshot();
+      const snapshot = viewSnapshot();
       const assetLegs = snapshot.byAsset.get(parsed.assetKey) ?? [];
+      if (detailOpts.touch) liquidity.request(assetLegs);
 
       const legs: FundingArbVenueMatrixRow[] = assetLegs
         .map(leg => ({
@@ -598,8 +686,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
           spread100kBps: leg.spread100kBps,
           takerFeeBps: leg.takerFeeBps,
           marketStatus: leg.marketStatus,
-          volume24hUsd: leg.volume24hUsd,
-          openInterestUsd: leg.openInterestUsd,
+          ...liquidity.leg(leg),
           fundingAt: leg.fundingAt,
           bidAskAt: leg.bidAskAt,
           scaled: leg.scaled,
@@ -680,7 +767,10 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
           })
         : null;
 
-      if (selectedPair && longLeg && shortLeg) attachReturns(selectedPair, longLeg, shortLeg, window, varTier, settledTs);
+      if (selectedPair && longLeg && shortLeg) {
+        attachReturns(selectedPair, longLeg, shortLeg, window, varTier, settledTs);
+        attachLiquidity(selectedPair, longLeg, shortLeg, notional);
+      }
       const betterLeg = longLeg && shortLeg
         ? evaluateBetterLegRecommendation(longLeg, shortLeg, assetLegs, {
             window,
@@ -729,7 +819,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
       const ts = now();
       const remaining = FUNDING_ARB_REFRESH_COOLDOWN_MS - (ts - lastRefreshAt);
       if (lastRefreshAt > 0 && remaining > 0) {
-        const snap = latestSnapshot ?? captureSyncSnapshot();
+        const snap = viewSnapshot();
         let multi = 0;
         for (const legs of snap.byAsset.values()) if (legs.length >= 2) multi++;
         return {
@@ -764,7 +854,7 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     },
 
     saveWatchlist(input: SaveWatchlistPairInput): FundingArbStateView {
-      store.saveWatchlist(input, now(), latestSnapshot ?? captureSyncSnapshot());
+      store.saveWatchlist(input, now(), viewSnapshot());
       writeEpoch++;
       history.setWatchlist(store.listWatchlist());
       return buildStateView();
@@ -773,6 +863,8 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
     deleteWatchlist(id: string): FundingArbStateView {
       const removed = store.deleteWatchlist(id);
       if (!removed) throw new ContractError(404, 'not_found', '待删除的自选对不存在');
+      // 自选 id 不复用，留下的触发与迟滞状态再无用处。
+      store.deleteAlertStates(['narrow', 'flip', 'better', 'open', 'close'].map(kind => `watch:${kind}:${id}`));
       writeEpoch++;
       history.setWatchlist(store.listWatchlist());
       return buildStateView();
@@ -880,18 +972,28 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
         // L049：扣除本轮执行耗时，避免采样漂移
         const elapsed = Math.max(0, now() - startedAt);
         const delay = Math.max(1_000, sampleIntervalMs - elapsed);
-        // 两轮采样之间只查看合约历史服务的本地缓存，不重复采样、不重复评估告警。
+        // 两轮采样之间查看合约历史服务的本地缓存，并按 5 秒评估自选告警，不重复落盘或扫描全市场机会。
         const deadline = now() + delay;
         let remaining = delay;
+        let nextWatchAt = now() + FUNDING_ARB_WATCH_ALERT_MS;
         while (!isStopped() && remaining > 0) {
           const before = now();
           const pollGap = history.nextPollDelay(before);
-          const step = Math.min(remaining, Math.max(1, pollGap));
+          const watchGap = Math.max(1, nextWatchAt - before);
+          const step = Math.min(remaining, Math.max(1, Math.min(pollGap, watchGap)));
           const woken = await waitWakeable(step);
           if (isStopped()) break;
           const after = now();
           if (after >= deadline) break;
           if (!woken && step === remaining) break;
+          if (after >= nextWatchAt) {
+            nextWatchAt = after + FUNDING_ARB_WATCH_ALERT_MS;
+            try {
+              if (watchAlertsActive()) runAlertEvaluation(viewSnapshot(), 'watch');
+            } catch (error) {
+              log(`跨所资金费自选告警评估异常：${error instanceof Error ? error.message : String(error)}`);
+            }
+          }
           await history.poll();
           const elapsedWait = Math.max(0, after - before);
           remaining = woken

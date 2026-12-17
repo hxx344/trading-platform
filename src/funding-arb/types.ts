@@ -270,10 +270,21 @@ export interface FundingArbBookSpread {
   note: string | null;
 }
 
+/** 两腿 24h 成交量与持仓量（稳定币计价按美元量级）。只对当页前列、自选与详情读取，其余行不附带。 */
+export interface FundingArbPairLiquidity {
+  longVolume24hUsd: number | null;
+  shortVolume24hUsd: number | null;
+  longOpenInterestUsd: number | null;
+  shortOpenInterestUsd: number | null;
+  /** 单腿目标金额占较小一腿 24h 成交量的百分比，任一腿缺数时为 null。 */
+  notionalPctOfVolume: number | null;
+}
+
 export interface FundingArbOpportunityRow {
   /** 仅在分页后和详情补齐。 */
   basis?: FundingArbBasisProjection;
   trend?: Record<6 | 24 | 72 | 168 | 720, number | null>;
+  liquidity?: FundingArbPairLiquidity;
   assetKey: string;
   symbol: string;
   category: FundingArbCategory;

@@ -82,6 +82,16 @@
         "4742"
       ],
       "port": 4742
+    },
+    {
+      "name": "funding-arb-preview",
+      "runtimeExecutable": "node",
+      "runtimeArgs": [
+        "scripts/dev-funding-arb.ts",
+        "--port",
+        "4745"
+      ],
+      "port": 4745
     }
   ]
 }

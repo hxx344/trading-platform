@@ -31,6 +31,14 @@ const SNAP_TOLERANCE_MS = 5 * 60_000;
 const keyOf = (leg: FundingArbVenueLeg) => `${leg.venue}:${leg.contractSymbol}`;
 const legTag = (assetKey: string, venue: string) => `${assetKey}\0${venue}`;
 const supported = (leg: FundingArbVenueLeg) => Boolean(VENUE_META_MAP.get(leg.venue)?.settledSupported);
+// 页面读取会在两轮采样之间换新快照。同一合约代次的新旧腿对象视为同一条腿，结算时刻平移仍由 sync 重新登记。
+function sameLeg(entry: FundingArbVenueLeg, leg: FundingArbVenueLeg): boolean {
+  return entry === leg || (entry.assetKey === leg.assetKey && entry.venue === leg.venue
+    && entry.contractSymbol === leg.contractSymbol && entry.quoteCurrency === leg.quoteCurrency
+    && entry.scaled === leg.scaled && entry.monitorBase === leg.monitorBase
+    && entry.historyIdentity === leg.historyIdentity && (entry.listedAt ?? null) === (leg.listedAt ?? null)
+    && sameSchedule(entry, leg));
+}
 
 interface Entry {
   key: string;
@@ -568,7 +576,7 @@ export function createSettledHistory(
 
   function records(leg: FundingArbVenueLeg, ts: number): PerpetualFundingLeg | undefined {
     const entry = entries.get(keyOf(leg)), perp = source();
-    if (stop.aborted || entry?.leg !== leg || entry.batchError || !perp?.running()) return;
+    if (stop.aborted || !entry || !sameLeg(entry.leg, leg) || entry.batchError || !perp?.running()) return;
     const data = readData(perp, entry, true);
     if (!data?.coverage
       || data.status !== 'ready' || data.error || !matches(leg, data) || !isFresh(data, ts)
@@ -606,7 +614,7 @@ export function createSettledHistory(
     };
     return (long, short, window, through) => {
       const a = entries.get(keyOf(long)), b = entries.get(keyOf(short));
-      if (a?.leg !== long || b?.leg !== short) return null;
+      if (!a || !b || !sameLeg(a.leg, long) || !sameLeg(b.leg, short)) return null;
       const hours = FUNDING_ARB_WINDOW_RULES[window].hours;
       const da = read(a), db = read(b);
       const t = total(da, db, hours, ts, through);
@@ -632,7 +640,7 @@ export function createSettledHistory(
       }
       if (!running || !perp) return 'unavailable';
       const a = entries.get(keyOf(long)), b = entries.get(keyOf(short));
-      if (a?.leg !== long || b?.leg !== short) return 'unavailable';
+      if (!a || !b || !sameLeg(a.leg, long) || !sameLeg(b.leg, short)) return 'unavailable';
       const da = readData(perp, a), db = readData(perp, b);
       if (!perp?.fundingHistory && (!da || !db)) return 'unavailable';
       if (da?.status === 'unsupported' || db?.status === 'unsupported') return 'unsupported';
@@ -908,8 +916,8 @@ export function createSettledHistory(
     }
     const ts = now();
     const running = !!perp?.running() && !stop.aborted;
-    const left = running && perp && a?.leg === long ? readData(perp, a) : undefined;
-    const right = running && perp && b?.leg === short ? readData(perp, b) : undefined;
+    const left = running && perp && a && sameLeg(a.leg, long) ? readData(perp, a) : undefined;
+    const right = running && perp && b && sameLeg(b.leg, short) ? readData(perp, b) : undefined;
     // 异常腿可能保留很早的 coverage，不能据此截掉另一腿最近的有效结算。
     const end = left?.status === 'ready' && right?.status === 'ready' && left.coverage && right.coverage
       && isFresh(left, ts) && isFresh(right, ts) ? Math.min(left.coverage.to, right.coverage.to) : null;

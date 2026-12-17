@@ -15,6 +15,15 @@ import {
   DEFAULT_FUNDING_ARB_QUERY,
   FUNDING_ARB_STEP_MS,
   FUNDING_ARB_VENUES,
+  isFundingArbCategory,
+  isFundingArbExecMode,
+  isFundingArbPaybackBasis,
+  isFundingArbSortKey,
+  isFundingArbStabilityFilter,
+  isFundingArbVarTier,
+  isFundingArbVenueId,
+  isFundingArbViewMode,
+  isFundingArbWindow,
   parseAssetKey,
   round2,
   venueDisplayName,
@@ -123,6 +132,54 @@ export function buildFundingArbDetailPath(options: Partial<FundingArbEconomicsPa
   params.set('varTier', options.varTier ?? '1k');
   params.set('paybackBasis', options.paybackBasis ?? 'hist');
   return `${FUNDING_ARB_DETAIL_PATH}?${params.toString()}`;
+}
+
+/** 本机记住的机会榜参数。搜索词与页码不记，按页面上一次的选择恢复。 */
+export const FUNDING_ARB_PREFS_KEY = 'tp.fundingArb.query.v1';
+
+function prefsStorage(): Storage | null {
+  try { return typeof localStorage === 'undefined' ? null : localStorage; }
+  catch { return null; }
+}
+
+export function parseFundingArbPrefs(raw: unknown): FundingArbStateQuery {
+  const base: FundingArbStateQuery = { ...DEFAULT_FUNDING_ARB_QUERY };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base;
+  const v = raw as Record<string, unknown>;
+  const numberIn = (x: unknown, lo: number, hi: number) => typeof x === 'number' && Number.isFinite(x) && x >= lo && x <= hi;
+  return {
+    ...base,
+    ...scenarioValues(v as Partial<FundingArbEconomicsParams>),
+    viewMode: isFundingArbViewMode(v.viewMode) ? v.viewMode : base.viewMode,
+    window: isFundingArbWindow(v.window) ? v.window : base.window,
+    execMode: isFundingArbExecMode(v.execMode) ? v.execMode : base.execMode,
+    varTier: isFundingArbVarTier(v.varTier) ? v.varTier : base.varTier,
+    paybackBasis: isFundingArbPaybackBasis(v.paybackBasis) ? v.paybackBasis : base.paybackBasis,
+    category: v.category === 'all' || isFundingArbCategory(v.category) ? v.category : base.category,
+    venue: v.venue === 'all' || isFundingArbVenueId(v.venue) ? v.venue : base.venue,
+    stability: isFundingArbStabilityFilter(v.stability) ? v.stability : base.stability,
+    minGapAnnPct: numberIn(v.minGapAnnPct, -500, 1000) ? v.minGapAnnPct as number : null,
+    maxPaybackDays: numberIn(v.maxPaybackDays, 0, 365) ? v.maxPaybackDays as number : null,
+    sort: isFundingArbSortKey(v.sort) ? v.sort : base.sort,
+    pageSize: Number.isInteger(v.pageSize) && numberIn(v.pageSize, 10, 200) ? v.pageSize as number : base.pageSize,
+    page: 1,
+    search: '',
+  };
+}
+
+export function loadFundingArbPrefs(storage: Storage | null = prefsStorage()): FundingArbStateQuery {
+  try {
+    const text = storage?.getItem(FUNDING_ARB_PREFS_KEY);
+    return parseFundingArbPrefs(text ? JSON.parse(text) : null);
+  } catch {
+    return { ...DEFAULT_FUNDING_ARB_QUERY };
+  }
+}
+
+export function saveFundingArbPrefs(query: FundingArbStateQuery, storage: Storage | null = prefsStorage()): void {
+  const { page: _page, search: _search, ...kept } = query;
+  try { storage?.setItem(FUNDING_ARB_PREFS_KEY, JSON.stringify(kept)); }
+  catch { /* 隐私模式或配额已满时只在本次会话内生效 */ }
 }
 
 // ============ 原生跨所套利跳转判定（与 web/src/native-spread-form.ts 保持一致） ============

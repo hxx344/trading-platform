@@ -295,7 +295,7 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
                 disabled={storageBlocked}
                 onChange={e => setDraft({ ...form, oppMaxPaybackDays: e.target.value })}
               />
-              <small>范围 0.1–60 天，仅对成本完整组合生效</small>
+              <small>范围 0.1–60 天，仅对成本完整组合生效；另须按单腿 1000 U、持有 72 小时测算扣费净收益为正</small>
             </div>
 
             <div className="funding-arb-form-item">
@@ -389,7 +389,7 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
                 disabled={storageBlocked}
                 onChange={e => setDraft({ ...form, watchGapNarrowPct: e.target.value })}
               />
-              <small>默认净年化低于此值触发（单条自选可单独覆盖）</small>
+              <small>默认净年化低于此值并持续 3 分钟后触发（单条自选可单独覆盖），每 5 秒评估</small>
             </div>
 
             <div className="funding-arb-form-item">
@@ -402,7 +402,7 @@ export function FundingArbAlertsPanel({ onExpired, onClose }: Props) {
                 />
                 方向反转紧急告警
               </label>
-              <small>连续 2 轮净年化 ≤ -2% 确认倒挂后推送，恢复至 ≥ +2% 重武装</small>
+              <small>净年化 ≤ -2% 持续 3 分钟确认倒挂后推送，恢复至 ≥ +2% 重武装</small>
             </div>
 
             <div className="funding-arb-form-item">

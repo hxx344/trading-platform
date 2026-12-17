@@ -195,6 +195,23 @@ const perpReader: FundingArbPerpetualReader = {
   async legFunding(exchange, symbol, range) {
     return settledRecords(exchange, symbol, range);
   },
+  // 两腿 24h 量与持仓量的离线替身：按合约名给出确定的读数，FLIP 成交量很小，用来展示金额占比提示。
+  async marketMetrics(input) {
+    const { pairs } = input as { pairs: { longKey: string; shortKey: string }[] };
+    const at = Date.now();
+    const legs: Record<string, unknown> = {};
+    for (const key of new Set(pairs.flatMap(pair => [pair.longKey, pair.shortKey]))) {
+      const [exchange, symbol] = key.split(':') as [string, string];
+      const seed = [...key].reduce((n, c) => n * 31 + c.charCodeAt(0) >>> 0, 7) % 900 + 100;
+      const volume = symbol.startsWith('FLIP') ? 40_000 : seed * 100_000;
+      const metric = (value: number) => ({ value, currency: 'USDT', observedAt: at, source: 'offline', error: '' });
+      legs[key] = {
+        key, exchange, symbol, identity: key, status: 'ready', fetchedAt: at,
+        volume24h: metric(volume), openInterest: metric(volume / 3),
+      };
+    }
+    return { schemaVersion: 1, generatedAt: at, legs } as never;
+  },
 };
 
 const feed = createFundingArbFeed({
@@ -236,8 +253,13 @@ const running = await runExecutor({
   log: line => process.stderr.write(`${line}\n`),
 });
 
-const accessUrl = readFileSync(join(dir, 'access-url'), 'utf8').trim();
-process.stdout.write(`离线预览已启动：\n${accessUrl}#/funding-arb\n`);
+// 登录链接文件在服务就绪后才写入，稍等片刻再读。
+let accessUrl = '';
+for (let i = 0; i < 100 && !accessUrl; i++) {
+  try { accessUrl = readFileSync(join(dir, 'access-url'), 'utf8').trim().split('\n').at(-1)!; }
+  catch { await new Promise(resolve => setTimeout(resolve, 50)); }
+}
+process.stdout.write(accessUrl ? `离线预览已启动：\n${accessUrl}#/funding-arb\n` : '未能读到登录链接\n');
 
 const stop = async () => {
   feed.close();

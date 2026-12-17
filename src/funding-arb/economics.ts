@@ -30,6 +30,8 @@ export interface FundingArbEconomics extends FundingArbEconomicsParams {
   status: 'verified' | 'estimated' | 'observe';
   kind: 'carry' | 'carryBasis' | 'spike' | null;
   feasible: boolean;
+  /** 双腿为同一标的的不同场所，且都有已核实的合约身份。 */
+  identityVerified: boolean;
   /** 可进入下一轮深度核验的基础组合。无历史时可以估算实时情景，但仍列为观察。 */
   screenable: boolean;
   reasons: string[];
@@ -75,8 +77,12 @@ function inspectDepth(
   if (data.notional !== notional || data.notionalCurrency !== 'USDT') return unverified('insufficient');
   const age = Math.min(data.staleAfterMs, 10_000);
   const at = data.generatedAt;
-  if (!finite(at) || depthEstimateExpired(data, now)) return unverified('stale', finite(at) ? at : null);
+  if (!finite(at)) return unverified('stale');
   const { long: a, short: b } = data;
+  const times = [at, a?.sourceTime, b?.sourceTime, a?.receivedAt, b?.receivedAt].filter(finite);
+  // 超前的时间说明来源不可信。只是到龄的结果退回待核，等下一次复核，不把已证实的深度当成失败。
+  if (times.some(t => t > now + 5000)) return unverified('stale', at);
+  if (depthEstimateExpired(data, now) || times.some(t => now - t > age)) return unverified('pending', at);
   const matches = (book: PerpetualDepthLeg, leg: FundingArbVenueLeg) =>
     book.exchange === leg.venue && book.symbol === leg.contractSymbol && book.quoteCurrency === leg.quoteCurrency;
   if (!a || !b || !matches(a, long) || !matches(b, short)) {
@@ -207,8 +213,9 @@ export function computeFundingArbEconomics(
   const { netUsd } = projection;
   const reasons: string[] = [];
   if (long.marketStatus !== 'open' || short.marketStatus !== 'open') reasons.push('市场休市或状态未确认');
-  if (long.assetKey !== short.assetKey || long.venue === short.venue
-    || long.historyIdentity === null || short.historyIdentity === null) reasons.push('双腿合约身份未核实');
+  const identityVerified = long.assetKey === short.assetKey && long.venue !== short.venue
+    && long.historyIdentity !== null && short.historyIdentity !== null;
+  if (!identityVerified) reasons.push('双腿合约身份未核实');
   if (netAnn <= 0 || stability?.directionFlipped || (histAnn !== undefined && histAnn <= 0)) {
     reasons.push('当前或历史费差非正，或方向已反转');
   }
@@ -224,7 +231,7 @@ export function computeFundingArbEconomics(
     reasons.push('盘口已过期');
   }
   if (!a || !b) reasons.push('下次结算时间、周期或本期费率未确认');
-  if (depth.depthStatus === 'stale') reasons.push('深度报价过期或时间错位');
+  if (depth.depthStatus === 'stale') reasons.push('深度报价时间错位或超前');
   if (depth.depthStatus === 'insufficient') reasons.push('目标金额深度不足或合约未核实');
   if (depth.depthStatus === 'unsupported') reasons.push('Variational 分档报价未核实目标金额深度');
   const screenable = reasons.length === 0;
@@ -248,7 +255,7 @@ export function computeFundingArbEconomics(
   const netAt = (hours: number) => netUsd === null || hours === holdingHours
     ? netUsd : forecast(a, b, notional, costUsd, hours).netUsd;
   return {
-    notional, holdingHours, leverage, bufferPct, slippageBps, status, kind, feasible, screenable, reasons,
+    notional, holdingHours, leverage, bufferPct, slippageBps, status, kind, feasible, identityVerified, screenable, reasons,
     depthAt: depth.depthAt, depthStatus: depth.depthStatus, depthSlipBps: depth.depthSlipBps,
     depthCapacityUsd: depth.depthCapacityUsd,
     longPayments: projection.longPayments, shortPayments: projection.shortPayments,

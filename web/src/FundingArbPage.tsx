@@ -67,7 +67,9 @@ import {
   fundingArbDetailHash,
   fundingArbNativeHref,
   fundingArbXTick,
+  loadFundingArbPrefs,
   parseWatchlistDraft,
+  saveFundingArbPrefs,
   scenarioValues,
   stabilityGradeLabel,
   stabilityGradeTone,
@@ -282,6 +284,23 @@ function WatchlistEditor({
   );
 }
 
+/** 两腿 24h 成交量与持仓量。只有当页前列、自选与详情会读取，其余行留空。 */
+function LiquidityLine({ row }: { row: FundingArbOpportunityRow }) {
+  const l = row.liquidity;
+  if (!l || [l.longVolume24hUsd, l.shortVolume24hUsd, l.longOpenInterestUsd, l.shortOpenInterestUsd].every(v => v === null)) return null;
+  const thin = l.notionalPctOfVolume !== null && l.notionalPctOfVolume > 1;
+  return (
+    <>
+      <span className="funding-arb-cell-sub">
+        24h 量 {fmtCompactUsd(l.longVolume24hUsd)} / {fmtCompactUsd(l.shortVolume24hUsd)} · OI {fmtCompactUsd(l.longOpenInterestUsd)} / {fmtCompactUsd(l.shortOpenInterestUsd)}
+      </span>
+      {thin ? (
+        <span className="funding-arb-cell-sub funding-arb-warn">金额占较小一腿 24h 量 {l.notionalPctOfVolume!.toFixed(1)}%</span>
+      ) : null}
+    </>
+  );
+}
+
 function WatchlistCard({
   item,
   historyWindow,
@@ -413,6 +432,7 @@ function WatchlistCard({
           {opp ? <span>{paybackLabel(opp)}</span> : null}
         </div>
       </div>
+      {opp ? <div className="funding-arb-cell-stack"><LiquidityLine row={opp} /></div> : null}
 
       {betterLeg ? (
         <div className="funding-arb-better-banner">
@@ -1019,11 +1039,12 @@ function FundingArbDetailViewPanel({
 }
 
 export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) {
-  const [query, setQuery] = useState<FundingArbStateQuery>(DEFAULT_FUNDING_ARB_QUERY);
+  const [query, setQuery] = useState<FundingArbStateQuery>(() => loadFundingArbPrefs());
   const [showFilters, setShowFilters] = useState(() => !window.matchMedia('(max-width: 720px)').matches);
   const [section, setSection] = useState<'market' | 'watch' | 'portfolio' | 'report'>('market');
-  const [minGapInput, setMinGapInput] = useState('');
-  const [maxPaybackInput, setMaxPaybackInput] = useState('');
+  const [minGapInput, setMinGapInput] = useState(() => query.minGapAnnPct === null ? '' : String(query.minGapAnnPct));
+  const [maxPaybackInput, setMaxPaybackInput] = useState(() => query.maxPaybackDays === null ? '' : String(query.maxPaybackDays));
+  useEffect(() => { saveFundingArbPrefs(query); }, [query]);
   const [searchInput, setSearchInput] = useState('');
 
   const [showHealth, setShowHealth] = useState(false);
@@ -1321,7 +1342,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
             {dollars(best?.economics.netUsd)}
           </span>
           <span className="funding-arb-kpi-sub">
-            {best ? `${best.symbol} · 多 ${venueLabel(best.longVenue)} / 空 ${venueLabel(best.shortVenue)}` : '暂无可测算组合'}
+            {best ? `${best.symbol} · 多 ${venueLabel(best.longVenue)} / 空 ${venueLabel(best.shortVenue)}` : '本页暂无已核实组合（观察行不计入）'}
           </span>
         </div>
         <div className="funding-arb-kpi-card">
@@ -1628,6 +1649,7 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
                           <span className="funding-arb-cell-sub">
                             多 {fmtCountdown(row.longNextFundingAt, now)} · 空 {fmtCountdown(row.shortNextFundingAt, now)}
                           </span>
+                          <LiquidityLine row={row} />
                         </div>
                       </td>
                       <td className="funding-arb-net"><ReturnCell row={row} now={now} stale={stale}/></td>

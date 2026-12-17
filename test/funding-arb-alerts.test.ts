@@ -418,7 +418,7 @@ test('全市场新稳定机会：80% 迟滞重武装、L228 休市/过期不触�
   for (const a of resBurst.actions) assertPurePlainTextCard(a.card);
 });
 
-test('自选 4 类规则：费差收窄 +5pp 重武装、方向反转连续 2 轮确认、更优腿与开平盘口 5bp 重武装', () => {
+test('自选 4 类规则：收窄与反转持续 3 分钟确认、+5pp / +2% 重武装、更优腿与开平盘口 5bp 重武装', () => {
   const t0 = 1_760_000_000_000;
   const config: FundingArbAlertConfig = {
     ...DEFAULT_FUNDING_ARB_ALERT_CONFIG,
@@ -508,13 +508,29 @@ test('自选 4 类规则：费差收窄 +5pp 重武装、方向反转连续 2 �
     lookupStability: (_a, lv) => (lv === 'lighter' ? makeHighStability(0.40) : null),
   });
   const kinds1 = new Set(out1.actions.map(a => a.kind));
-  assert.ok(kinds1.has('watch_gap_narrow'), '低于自选 20% 触发收窄');
+  assert.equal(kinds1.has('watch_gap_narrow'), false, '收窄首次观测只开始计时');
   assert.ok(kinds1.has('watch_open_spread'), '开仓盘口 >= 15bp 触发');
   assert.ok(kinds1.has('watch_better_leg'), '更优腿提升达标触发');
-  assert.equal(kinds1.has('watch_direction_flip'), false, '方向反转第 1 轮不得误报，需连续 2 轮确认');
+  assert.equal(kinds1.has('watch_direction_flip'), false, '方向反转首次观测不得误报');
+  for (const a of out1.actions) assert.equal(a.ruleKeys.length, 1);
   applyUpdates(states, out1.stateUpdates);
+  assert.equal(states.get('watch:narrow:w-cap')?.armed, true);
 
-  // 2) 第 2 轮：仍是 -5%（连续第 2 轮确认触发反转）且盘口切换到平仓有利 +15 bp（>= 10 bp）
+  // 1b) 60 秒后仍低于阈值，但未满 3 分钟，继续计时。
+  const confirm = (at: number) => evaluateFundingArbAlerts({
+    now: at, config, snapshot: makeSnapshot(at, new Map([['crypto:CAP', round1.assetLegs]])),
+    allPairs: [], watchlistEvals: [round1.evalView], states, lookupStability: () => null,
+  });
+  const early = confirm(t0 + 60_000);
+  assert.equal(early.actions.some(a => a.kind === 'watch_gap_narrow' || a.kind === 'watch_direction_flip'), false);
+  applyUpdates(states, early.stateUpdates);
+  // 1c) 满 3 分钟，收窄与反转同时确认触发。
+  const late = confirm(t0 + 180_000);
+  assert.match(late.actions.find(a => a.kind === 'watch_gap_narrow')!.message, /已持续 3 分钟/);
+  assert.match(late.actions.find(a => a.kind === 'watch_direction_flip')!.message, /已持续 3 分钟反向倒挂/);
+  applyUpdates(states, late.stateUpdates);
+
+  // 2) 盘口切换到平仓有利 +15 bp（>= 10 bp）
   const round2 = makeWatchEval({
     longAnn: 0.15,
     shortAnn: 0.10, // net = -5%
@@ -524,15 +540,15 @@ test('自选 4 类规则：费差收窄 +5pp 重武装、方向反转连续 2 �
     shortAsk: 1.0005,
   });
   const out2 = evaluateFundingArbAlerts({
-    now: t0 + 60_000,
+    now: t0 + 240_000,
     config,
-    snapshot: makeSnapshot(t0 + 60_000, new Map([['crypto:CAP', round2.assetLegs]])),
+    snapshot: makeSnapshot(t0 + 240_000, new Map([['crypto:CAP', round2.assetLegs]])),
     allPairs: [],
     watchlistEvals: [round2.evalView],
     states,
     lookupStability: () => null,
   });
-  assert.ok(out2.actions.some(a => a.kind === 'watch_direction_flip'), '连续第 2 轮 <= -2% 确认触发方向反转');
+  assert.equal(out2.actions.some(a => a.kind === 'watch_direction_flip'), false, '已触发的反转不重复');
   assert.ok(out2.actions.some(a => a.kind === 'watch_close_spread'), '平仓盘口 >= 10bp 触发');
   for (const a of out2.actions) assertPurePlainTextCard(a.card);
   applyUpdates(states, out2.stateUpdates);
@@ -576,6 +592,10 @@ test('自选 4 类规则：费差收窄 +5pp 重武装、方向反转连续 2 �
       allPairs: [], watchlistEvals: [{ ...watch.evalView, opportunity }], states: betterStates, lookupSettled, lookupStability,
     });
   };
+  betterStates.set('watch:narrow:w-cap', {
+    ruleKey: 'watch:narrow:w-cap', armed: true, lastTriggeredAt: null, lastValue: 0.10,
+    meta: JSON.stringify({ count: 1, since: t0 - 180_000, lastAt: t0 - 60_000 }), updatedAt: t0 - 60_000,
+  });
   const triggered = evaluateWatch(0.70);
   assert.match(triggered.actions.find(a => a.kind === 'watch_gap_narrow')!.text, /已结算均值 \+40\.0%/);
   assert.match(triggered.actions.find(a => a.kind === 'watch_better_leg')!.text, /已结算均值，净年化提升 \+30\.0%/);
@@ -785,4 +805,166 @@ test('冷启动已结算稳定度可触发新机会与更优腿告警，且换�
   assert.equal(rec.liftAnn, 0.15);
   assert.equal(rec.targetGrade, 'high');
   assert.equal(rec.targetStabilitySource, 'settled');
+});
+
+test('收窄与反转确认：断档超过 90 秒从头计时，同一快照不重复计数，兼容旧版 flipCount', () => {
+  const t0 = 1_760_000_000_000;
+  const config: FundingArbAlertConfig = {
+    ...DEFAULT_FUNDING_ARB_ALERT_CONFIG, enabled: true, oppEnabled: false,
+    watchGapNarrowEnabled: false, watchFlipEnabled: true, watchBetterLegEnabled: false, watchSpreadEnabled: false,
+  };
+  const l = makeLeg('CAP', 'bybit', 0.15);
+  const s = makeLeg('CAP', 'binance', 0.10);
+  const record: WatchlistPairRecord = {
+    id: 'w', assetKey: l.assetKey, symbol: 'CAP', category: 'crypto', longVenue: 'bybit', shortVenue: 'binance',
+    note: '', alertEnabled: true, minGapAnnPct: null, openSpreadTargetBps: null, closeSpreadTargetBps: null,
+    createdAt: t0, updatedAt: t0,
+  };
+  const evalView: WatchlistPairEvalView = {
+    record, status: 'ok', statusNote: null, betterLeg: null, opportunity: buildOpportunityRow(l, s, 2, historyOptions),
+  };
+  const states = new Map<string, StoredAlertRuleState>();
+  const run = (now: number) => {
+    const out = evaluateFundingArbAlerts({
+      now, config, scope: 'watch', snapshot: makeSnapshot(now, new Map([[l.assetKey, [l, s]]])),
+      allPairs: [], watchlistEvals: [evalView], states, lookupStability: () => null,
+    });
+    applyUpdates(states, out.stateUpdates);
+    return out.actions.filter(a => a.kind === 'watch_direction_flip');
+  };
+  assert.equal(run(t0).length, 0);
+  assert.equal(run(t0).length, 0, '同一时刻重复评估');
+  assert.equal(JSON.parse(states.get('watch:flip:w')!.meta!).flipCount, 1, '旧版本仍能读到计数');
+  // 断档 2 分钟后从头计时，再满 3 分钟才触发。
+  assert.equal(run(t0 + 120_000).length, 0);
+  assert.equal(run(t0 + 180_000).length, 0);
+  assert.equal(run(t0 + 240_000).length, 0);
+  assert.equal(run(t0 + 300_000).length, 1);
+  assert.equal(states.get('watch:flip:w')?.armed, false);
+  assert.equal(states.get('watch:flip:w')?.meta, null);
+
+  // 旧版本写下的 flipCount（无起点）不能直接凑满确认。
+  const legacy = new Map<string, StoredAlertRuleState>([['watch:flip:w', {
+    ruleKey: 'watch:flip:w', armed: true, lastTriggeredAt: null, lastValue: -0.05, meta: JSON.stringify({ flipCount: 1 }), updatedAt: t0,
+  }]]);
+  const legacyOut = evaluateFundingArbAlerts({
+    now: t0 + 60_000, config, snapshot: makeSnapshot(t0, new Map([[l.assetKey, [l, s]]])),
+    allPairs: [], watchlistEvals: [evalView], states: legacy, lookupStability: () => null,
+  });
+  assert.equal(legacyOut.actions.length, 0);
+  assert.equal(JSON.parse(legacyOut.stateUpdates[0]!.meta!).since, t0 + 60_000);
+
+  // 回到 -2% 与 +2% 之间：武装中的计时清零。
+  states.clear();
+  run(t0);
+  const neutral: WatchlistPairEvalView = {
+    ...evalView, opportunity: buildOpportunityRow(l, makeLeg('CAP', 'binance', 0.15), 2, historyOptions),
+  };
+  const out = evaluateFundingArbAlerts({
+    now: t0 + 30_000, config, snapshot: makeSnapshot(t0, new Map()), allPairs: [], watchlistEvals: [neutral], states, lookupStability: () => null,
+  });
+  assert.equal(out.stateUpdates[0]?.meta, null);
+  assert.equal(out.stateUpdates[0]?.armed, true);
+});
+
+test('全市场机会须默认情景扣费净收益为正、身份已核实，仅评估自选时跳过全市场规则', () => {
+  const now = 1_760_000_000_000;
+  const config: FundingArbAlertConfig = { ...DEFAULT_FUNDING_ARB_ALERT_CONFIG, enabled: true, oppEnabled: true, oppMaxPaybackDays: null, oppMinGapAnnPct: 30 };
+  const build = (gap: number, overrides: Partial<FundingArbVenueLeg> = {}, scenario = {}) => buildOpportunityRow(
+    makeLeg('CAP', 'bybit', 0.10, overrides), makeLeg('CAP', 'binance', 0.10 + gap, overrides), 2,
+    { ...historyOptions, lookupStability: () => makeHighStability(gap), ...scenario },
+  );
+  const evaluate = (row: FundingArbOpportunityRow, scope?: 'all' | 'watch') => evaluateFundingArbAlerts({
+    now, config, scope, snapshot: makeSnapshot(now, new Map()), allPairs: [row], watchlistEvals: [],
+    states: new Map(), lookupStability: () => row.stability,
+  });
+  const good = build(0.60);
+  assert.ok(good.economics.netUsd! > 0);
+  const hit = evaluate(good);
+  assert.equal(hit.actions.length, 1);
+  assert.deepEqual(hit.actions[0]!.ruleKeys, ['opp:crypto:CAP:bybit:binance']);
+  assert.match(hit.actions[0]!.text, /扣费净收益约/);
+  assert.equal(evaluate(good, 'watch').actions.length, 0);
+  // 往返成本吃掉 72 小时资金费：年化达标也不推送。
+  const costly = build(0.35, { takerFeeBps: 60 });
+  assert.ok(costly.netAnn >= 0.30 && costly.economics.netUsd! <= 0);
+  assert.equal(evaluate(costly).actions.length, 0);
+  // 合约身份明确未核实。
+  assert.equal(evaluate(build(0.60, { historyIdentity: null })).actions.length, 0);
+  // 非默认情景测出的净额不作门槛依据。
+  assert.equal(evaluate(build(0.60, {}, { notional: 5000 })).actions.length, 0);
+});
+
+test('合并摘要带上全部被合并组合的规则键', () => {
+  const now = 1_760_000_000_000;
+  const rows = ['A1', 'A2', 'A3', 'A4', 'A5'].map((sym, i) => buildOpportunityRow(
+    makeLeg(sym, 'bybit', 0.10), makeLeg(sym, 'binance', 0.80 - i * 0.05), 2,
+    { ...historyOptions, lookupStability: () => makeHighStability(0.70) },
+  ));
+  const out = evaluateFundingArbAlerts({
+    now, config: { ...DEFAULT_FUNDING_ARB_ALERT_CONFIG, enabled: true, oppMaxPaybackDays: null },
+    snapshot: makeSnapshot(now, new Map()), allPairs: rows, watchlistEvals: [], states: new Map(), lookupStability: () => null,
+  });
+  assert.equal(out.actions.length, MAX_OPP_CARDS_PER_CYCLE);
+  assert.equal(out.actions.at(-1)!.ruleKeys.length, 5 - (MAX_OPP_CARDS_PER_CYCLE - 1));
+  assert.equal(new Set(out.actions.flatMap(a => a.ruleKeys)).size, 5);
+});
+
+test('飞书未受理的告警保持武装并在下一轮重发，失败日志限频；删除自选同时清掉其告警状态', async t => {
+  const dir = makeTempDir();
+  let feedRef: { close(): void } | null = null;
+  t.after(() => { feedRef?.close(); rmSync(dir, { recursive: true, force: true }); });
+  let clock = Date.UTC(2026, 11, 15, 12, 0, 0);
+  const b0 = fundingArbBucketFloor(clock);
+  const seed = openFundingArbStore({ dir, now: () => clock, asyncHydrate: false, log: () => {} });
+  const bybit = legIdentity(makeLeg('CAP', 'bybit', 0.10));
+  const binance = legIdentity(makeLeg('CAP', 'binance', 0.80));
+  for (let i = 96; i >= 0; i--) {
+    seed.recordBuckets([
+      { assetKey: 'crypto:CAP', venue: 'bybit', identity: bybit, annRate: 0.10, rate: 0.10 / 1095, intervalH: 8, spreadBps: 3, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
+      { assetKey: 'crypto:CAP', venue: 'binance', identity: binance, annRate: 0.80, rate: 0.80 / 1095, intervalH: 8, spreadBps: 3, spread1kBps: null, spread100kBps: null, takerFeeBps: 5 },
+    ], b0 - i * FUNDING_ARB_STEP_MS);
+  }
+  seed.close();
+  const quotes = (): FundingArbRawPerpetualQuote[] => [
+    { exchange: 'bybit', symbol: 'CAPUSDT', base: 'CAP', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.10 / 1095, fundingIntervalHours: 8, fundingAt: clock - 1_000, bid: 1.0, ask: 1.0003, mark: 1.00015, bidAskAt: clock - 1_000, markAt: clock - 1_000, takerFeeRate: 0.00055, takerFeeAt: clock - 1_000, takerFeeSource: 'bybit-standard' },
+    { exchange: 'binance', symbol: 'CAPUSDT', base: 'CAP', quoteCurrency: 'USDT', assetClass: 'crypto', fundingRate: 0.80 / 1095, fundingIntervalHours: 8, fundingAt: clock - 1_000, bid: 1.0, ask: 1.0003, mark: 1.00015, bidAskAt: clock - 1_000, markAt: clock - 1_000 },
+  ];
+  let accept = false;
+  let attempts = 0;
+  const feed = createFundingArbFeed({
+    dir, now: () => clock, asyncHydrate: false, perpetual: () => ({ running: () => true, liveQuotes: quotes }),
+    enableExternalFallback: false, alertRobotName: '测试机器人',
+    alertNotify: () => { attempts++; return accept; },
+    log: () => {},
+  });
+  feedRef = feed;
+  feed.saveAlerts({ expectedRevision: 0, config: { ...DEFAULT_FUNDING_ARB_ALERT_CONFIG, enabled: true, oppEnabled: true, oppMinGapAnnPct: 30 } });
+
+  await feed.sampleOnce();
+  assert.equal(attempts, 1);
+  assert.equal(feed.alertsView().history[0]?.delivered, 'failed');
+  clock += 60_000;
+  await feed.sampleOnce();
+  assert.equal(attempts, 2, '未受理时保持武装，下一轮重发');
+  assert.equal(feed.alertsView().history.length, 1, '10 分钟内重复失败只记一次');
+  accept = true;
+  clock += 60_000;
+  await feed.sampleOnce();
+  assert.equal(attempts, 3);
+  assert.equal(feed.alertsView().history[0]?.delivered, 'sent');
+  clock += 60_000;
+  await feed.sampleOnce();
+  assert.equal(attempts, 3, '送达后解除武装');
+});
+
+test('删除告警状态只清指定规则', t => {
+  const dir = makeTempDir();
+  const store = openFundingArbStore({ dir, now: () => 1, asyncHydrate: false, log: () => {} });
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  for (const ruleKey of ['watch:flip:a', 'watch:narrow:a', 'watch:flip:b']) {
+    store.upsertAlertState({ ruleKey, armed: false, lastTriggeredAt: 1, lastValue: 0, meta: null, updatedAt: 1 });
+  }
+  assert.equal(store.deleteAlertStates(['watch:flip:a', 'watch:narrow:a', 'watch:open:a']), 2);
+  assert.deepEqual([...store.getAlertStates().keys()], ['watch:flip:b']);
 });

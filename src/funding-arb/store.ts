@@ -341,6 +341,8 @@ export interface FundingArbStore {
   saveAlertConfigRow(configJson: string, expectedRevision: number, now: number): StoredAlertConfigRow;
   getAlertStates(): Map<string, StoredAlertRuleState>;
   upsertAlertState(state: StoredAlertRuleState): void;
+  /** 删除给定规则键的告警状态，返回实际删除的条数。 */
+  deleteAlertStates(ruleKeys: readonly string[]): number;
   appendAlertHistory(entry: Omit<StoredAlertHistoryRow, 'id'>, keepLimit: number): StoredAlertHistoryRow | null;
   listAlertHistory(limit: number): StoredAlertHistoryRow[];
   close(): void;
@@ -1325,6 +1327,22 @@ export function openFundingArbStore({
         }
       }
       alertStatesCache.set(state.ruleKey, { ...state });
+    },
+
+    deleteAlertStates(ruleKeys: readonly string[]): number {
+      const present = ruleKeys.filter(key => alertStatesCache.has(key));
+      if (present.length === 0) return 0;
+      if (dbPath && !db && !openFailed) ensureDb(false);
+      if (db) {
+        try {
+          const del = db.prepare('DELETE FROM alert_state WHERE rule_key = ?');
+          for (const key of present) del.run(key);
+        } catch (error) {
+          dropDb('告警状态删除失败，已降级为内存模式', error);
+        }
+      }
+      for (const key of present) alertStatesCache.delete(key);
+      return present.length;
     },
 
     appendAlertHistory(entry: Omit<StoredAlertHistoryRow, 'id'>, keepLimit: number): StoredAlertHistoryRow | null {

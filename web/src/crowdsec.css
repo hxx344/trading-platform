@@ -1,0 +1,87 @@
+/* 系统 · CrowdSec 拦截统计 */
+.aster-desk .cs-page{gap:var(--space-md);font-variant-numeric:tabular-nums}
+.cs-page .wb-heading,.cs-controls,.cs-meta,.cs-summary span,.cs-share{display:flex;align-items:center;gap:var(--space-sm)}
+.cs-page .wb-heading,.cs-controls,.cs-meta{flex-wrap:wrap}
+.cs-controls select{background:var(--surface-2);color:var(--text-primary);border:1px solid var(--border);border-radius:var(--radius-sm);min-height:var(--control-height)}
+.cs-meta{justify-content:space-between;font-size:.75rem;padding:var(--space-sm) var(--space-lg);color:var(--text-secondary);border-top:1px solid var(--border)}
+.cs-times{padding:0;border:0}
+.cs-summary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--space-md)}
+.cs-summary>div{display:grid;align-content:start;gap:var(--space-xs);background:var(--surface-2);border:1px solid var(--surface-4);border-radius:var(--radius-md);padding:var(--space-md) var(--space-lg);overflow-wrap:anywhere}
+.cs-summary span,.cs-summary small,.cs-row small{color:var(--text-secondary);font-size:.75rem}
+.cs-summary strong{font-size:1.375rem;letter-spacing:-.02em}
+.cs-summary svg,.cs-summary>div:first-child strong{color:var(--accent)}
+.cs-chart{height:13rem;padding:var(--space-md) var(--space-lg) var(--space-sm)}
+.cs-row{display:grid;grid-template-columns:1fr 1.65fr repeat(3,1fr);align-items:center;text-align:right;gap:var(--space-lg);padding:var(--space-md) var(--space-lg);border-top:1px solid var(--border);overflow-wrap:anywhere}
+.cs-columns{font-size:.75rem;color:var(--text-secondary);padding-block:var(--space-sm);border:0}
+.cs-row>:first-child,.cs-row>:nth-child(2){text-align:left}
+.cs-share{display:grid;grid-template-columns:minmax(0,1fr) 5ch;text-align:right;font-size:.75rem;justify-items:end}
+.cs-share svg{width:100%;height:.375rem;border-radius:var(--radius-sm)}
+.cs-row small{display:none}
+@media(max-width:900px){
+  .cs-summary{grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--space-sm)}
+  .cs-summary>div,.cs-row,.cs-meta:not(.cs-times){padding:var(--space-md)}
+  .cs-summary strong{font-size:1.125rem}
+  .cs-row{grid-template-columns:repeat(3,minmax(0,1fr));text-align:left;gap:var(--space-sm)}
+  .cs-row small{display:block}
+  .cs-columns{display:none}
+  .cs-share{grid-column:span 2}
+  .cs-times{font-size:.6875rem;gap:var(--space-xs) var(--space-md)}
+  .cs-page .button{min-height:2.5rem}
+}
+/* 拦截统计 · 逐条封禁与告警 */
+.cs-unavailable,.cs-tabs,.cs-search,.cs-tabs button{display:flex;align-items:center;gap:var(--space-sm)}
+.cs-unavailable{flex-wrap:wrap;color:var(--text-secondary);font-size:.8125rem;padding:var(--space-lg)}
+.cs-events .panel-heading{justify-content:flex-start;gap:var(--space-lg)}
+.cs-tabs{gap:2px;background:var(--surface-1);padding:3px;border:1px solid var(--surface-4);border-radius:var(--radius-md)}
+.cs-tabs button{font:inherit;font-size:.75rem;font-weight:500;border:0;background:transparent;cursor:pointer;color:var(--text-secondary);border-radius:var(--radius-sm);padding:6px 10px}
+.cs-tabs button[aria-pressed=true]{color:var(--accent);background:var(--accent-subtle)}
+.cs-tabs button:hover{color:var(--text-primary)}
+.cs-search{height:36px;margin-left:auto;color:var(--text-tertiary);padding:0 10px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface-1)}
+.cs-search:focus-within{border-color:var(--accent)}
+.cs-search input{background:transparent;color:var(--text-primary);font-size:.75rem;border:0;outline:none;width:13rem;min-width:0;min-height:32px;padding:0}
+.cs-hint,.cs-empty{font-size:.75rem;color:var(--text-secondary);line-height:1.65;padding:var(--space-md) var(--space-lg)}
+.cs-hint b{color:var(--warning)}
+.cs-empty{padding-block:var(--space-xl);text-align:center}
+.cs-grid{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1.7fr) minmax(0,.55fr) minmax(0,1.15fr) minmax(0,1.5fr) 16px;gap:var(--space-md);align-items:center;padding:var(--space-md) var(--space-lg);overflow-wrap:anywhere}
+.cs-head{color:var(--text-secondary);background:var(--surface-3);font-size:.75rem;padding-block:var(--space-sm)}
+.cs-event{border-top:1px solid var(--surface-4);font-size:.8125rem}
+.cs-event summary{cursor:pointer;list-style:none;line-height:1.5}
+.cs-event summary::-webkit-details-marker{display:none}
+.cs-event summary:hover,.cs-event[open] summary{background:var(--surface-3)}
+.cs-event summary:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.cs-event summary>svg{color:var(--text-tertiary)}
+.cs-event[open] summary>svg{transform:rotate(180deg)}
+.cs-event small{display:block;color:var(--text-secondary);font-size:.75rem;margin-top:2px}
+.cs-event b{font-weight:600}
+.cs-address b{font-family:var(--mono,monospace);color:var(--accent)}
+.cs-event .cs-count small,.cs-event .cs-created small{display:none}
+.cs-active{color:var(--warning)}
+.cs-extra{padding:var(--space-md) var(--space-lg);line-height:1.6;background:var(--surface-1)}
+.cs-extra p{margin:0 0 var(--space-md);color:var(--text-primary)}
+.cs-extra dl{display:flex;gap:var(--space-md) var(--space-xl);flex-wrap:wrap;margin:0;font-size:.75rem}
+.cs-extra dt{color:var(--text-secondary)}
+.cs-extra dd{margin:0;overflow-wrap:anywhere}
+@media(max-width:960px){
+  .cs-events .panel-heading{gap:var(--space-sm)}
+  .cs-grid{grid-template-columns:minmax(0,1.1fr) minmax(0,1fr) 16px;gap:var(--space-sm);padding:var(--space-md)}
+  .cs-head{display:none}
+  .cs-address{grid-area:1/1}
+  .cs-until{grid-area:1/2;text-align:right}
+  .cs-reason{grid-area:2/1/3/3}
+  .cs-count{grid-area:3/2;text-align:right}
+  .cs-created{grid-area:3/1}
+  .cs-event summary>svg{grid-area:1/3}
+  .cs-event .cs-count small,.cs-event .cs-created small{display:inline}
+  .cs-event .cs-created,.cs-event .cs-count{font-size:.75rem}
+  .cs-extra dl{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  .cs-extra dl>div:first-child{grid-column:1/-1}
+}
+@media(max-width:640px){
+  .cs-events .panel-heading{padding:var(--space-md)}
+  .cs-events h2,.cs-tabs,.cs-search{width:100%}
+  .cs-search{height:40px}
+  .cs-tabs button{flex:1;justify-content:center;min-height:36px;padding:4px}
+  .cs-search input{flex:1;min-height:38px;font-size:.875rem}
+  .cs-hint,.cs-extra{padding:var(--space-md)}
+  .cs-event .cs-created small{display:block;margin:0}
+}

@@ -25,6 +25,11 @@ export const TRADE_REQUEST_DOMAINS = ['execution', 'oil-rules', 'cex-wick', 'apy
 export type TradeRequestDomain = typeof TRADE_REQUEST_DOMAINS[number];
 
 export const EXECUTION_REQUEST_ID_PREFIX = 'exec-v1-';
+export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const isVersionedExecutionRequestId = (value: unknown): value is string =>
+  typeof value === 'string' && value.startsWith(EXECUTION_REQUEST_ID_PREFIX) && UUID.test(value.slice(EXECUTION_REQUEST_ID_PREFIX.length));
+export const isExecutionRequestId = (value: unknown): value is string =>
+  (typeof value === 'string' && UUID.test(value)) || isVersionedExecutionRequestId(value);
 export const usesExecutionRequestIds = (domain: TradeRequestDomain | undefined): boolean =>
   domain === 'execution' || domain === 'oil-rules';
 

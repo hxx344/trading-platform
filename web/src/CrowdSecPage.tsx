@@ -1,3 +1,4 @@
+import './crowdsec.css';
 import { useEffect, useState, type ReactNode } from 'react';
 import { Activity, ArrowDownToLine, ListFilter, RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react';
 import type { CrowdSecFirewall, CrowdSecSnapshot, CrowdSecView, DropCounts } from '../../src/service/crowdsec.ts';

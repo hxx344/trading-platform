@@ -8,6 +8,9 @@ import { normalizedFunding8h, quoteIsFresh, quotePrice, type PerpetualSpread } f
 import type { PerpetualPriceMode, PerpetualQuote } from '../../src/vendor/perpetual-types.ts';
 import type { ExternalVenueFunding, VarScreenerItem, VarStatsListing } from '../../src/var-screener/model.ts';
 
+import { nativePair, nativeSpreadHref } from './native-pair-route.ts';
+
+export { nativePair, nativeSpreadHref };
 export const VENUE_SETTLE: Record<Venue, SettleAsset> = VENUE_SETTLE_ASSET;
 
 export interface NativeSpreadImportOptions {
@@ -55,12 +58,6 @@ function matchesVenueCurrency(
   return true;
 }
 
-export function nativePair(symbol: string, longVenue: string, shortVenue: string): NativePair | null {
-  return isNativeSymbol(symbol) && venue(longVenue) && venue(shortVenue) && longVenue !== shortVenue ? { symbol, longVenue, shortVenue } : null;
-}
-export function nativeSpreadHref(pair: NativePair): string {
-  return `#/native-spread/${pair.symbol}/${pair.longVenue}/${pair.shortVenue}`;
-}
 export function nativeOpportunity(row: Pick<PerpetualSpread, 'base' | 'long' | 'short'>): string | null {
   const longClass = row.long.assetClass ?? 'crypto';
   const shortClass = row.short.assetClass ?? 'crypto';

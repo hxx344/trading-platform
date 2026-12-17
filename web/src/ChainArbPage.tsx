@@ -1,3 +1,4 @@
+import './chain-arb.css';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import type { ArbResult, ChainArbInput, ChainArbView } from '../../src/chain-arb/model.ts';
 import { CHAIN_ARB_MAX_IMPACT_BPS, VENUE_NAMES } from '../../src/chain-arb/model.ts';

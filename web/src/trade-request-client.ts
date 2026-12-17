@@ -1,6 +1,6 @@
-import { UUID, isVersionedExecutionRequestId } from '../../src/contracts.ts';
 import {
-  TRADE_REQUEST_DOMAINS, TRADE_REQUEST_STATUS_PATH, TRADE_REQUEST_VERSION, tradeRequestIdForDomain, tradeRequestResolution, usesExecutionRequestIds,
+  isVersionedExecutionRequestId, TRADE_REQUEST_DOMAINS, TRADE_REQUEST_STATUS_PATH, TRADE_REQUEST_VERSION,
+  tradeRequestIdForDomain, tradeRequestResolution, usesExecutionRequestIds, UUID,
   type TradeRequestDomain, type TradeRequestRejectionCode, type TradeRequestResolution,
 } from '../../src/trade-request.ts';
 import { api } from './api.ts';

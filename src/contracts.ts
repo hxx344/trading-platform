@@ -1,10 +1,11 @@
 // Contracts the executor accepts at its boundaries. Every value that crosses a
 // process, venue or storage boundary goes through one of these checks; the
 // TypeScript types alone are not trusted (plan 5.2).
+import { CEX_VENUES, VENUES, VENUE_SETTLE_ASSET, type CexVenue, type SettleAsset, type Venue } from './core/venues.ts';
 import { decimal, cmp } from './decimal.ts';
 import { isNativeSymbol, NATIVE_SYMBOLS } from './live/native-symbols.ts';
 import type { NativeTicket } from './native-contracts.ts';
-import { EXECUTION_REQUEST_ID_PREFIX } from './trade-request.ts';
+import { isExecutionRequestId, isVersionedExecutionRequestId, UUID } from './trade-request.ts';
 
 export class ContractError extends Error {
   readonly status: number;
@@ -13,19 +14,10 @@ export class ContractError extends Error {
 }
 export const reject = (code: string, message: string, status = 400): never => { throw new ContractError(status, code, message); };
 
-export const CEX_VENUES = ['binance', 'bybit', 'okx'] as const;
-export type CexVenue = typeof CEX_VENUES[number];
-export const VENUES = ['binance', 'bybit', 'okx', 'variational', 'hyperliquid', 'aster', 'bitget', 'gate', 'lighter', 'rh-lighter', 'hl-xyz'] as const;
-export type Venue = typeof VENUES[number];
+export { CEX_VENUES, VENUES, VENUE_SETTLE_ASSET, type CexVenue, type SettleAsset, type Venue };
 export const VENUE_NAMES: Record<Venue, string> = {
   binance: 'Binance', bybit: 'Bybit', okx: 'OKX', variational: 'Variational', hyperliquid: 'Hyperliquid',
   aster: 'Aster', bitget: 'Bitget', gate: 'Gate', lighter: 'Lighter', 'rh-lighter': 'Lighter RH', 'hl-xyz': 'Hyperliquid XYZ',
-};
-export type SettleAsset = 'USDT' | 'USDC' | 'USDG';
-/** The asset each venue's linear perpetuals settle in. Venues outside CEX_VENUES only serve native spreads. */
-export const VENUE_SETTLE_ASSET: Record<Venue, SettleAsset> = {
-  binance: 'USDT', bybit: 'USDT', okx: 'USDT', variational: 'USDC', hyperliquid: 'USDC',
-  aster: 'USDT', bitget: 'USDT', gate: 'USDT', lighter: 'USDC', 'rh-lighter': 'USDG', 'hl-xyz': 'USDC',
 };
 /** Venues outside this list have no dedicated oil / hynix / gold contract tables: they only serve native spreads. */
 export const isCexVenue = (venue: Venue): venue is CexVenue => (CEX_VENUES as readonly string[]).includes(venue);
@@ -104,11 +96,7 @@ export function integer(value: unknown, minimum: number, maximum: number, name: 
 export function decimalField(value: unknown, name: string, sign: 'positive' | 'nonnegative' | 'any' = 'positive'): string {
   try { return decimal(value, sign); } catch { return reject('invalid_decimal', `${name}必须是${sign === 'positive' ? '正的' : sign === 'nonnegative' ? '非负的' : ''}十进制字符串`); }
 }
-export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-export const isVersionedExecutionRequestId = (value: unknown): value is string =>
-  typeof value === 'string' && value.startsWith(EXECUTION_REQUEST_ID_PREFIX) && UUID.test(value.slice(EXECUTION_REQUEST_ID_PREFIX.length));
-export const isExecutionRequestId = (value: unknown): value is string =>
-  (typeof value === 'string' && UUID.test(value)) || isVersionedExecutionRequestId(value);
+export { UUID, isVersionedExecutionRequestId, isExecutionRequestId };
 
 /**
  * An account is the venue's real principal; a credential version is only a

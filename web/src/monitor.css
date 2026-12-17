@@ -536,3 +536,25 @@
 .monitor-desk .goldoil-chart-heading .range-control{flex:none}
 .monitor-desk .goldoil-chart-heading .range-control button{white-space:nowrap}
 @media(max-width:700px){.monitor-desk .goldoil-chart-heading{flex-wrap:wrap;align-items:flex-start}.monitor-desk .goldoil-price-chart{height:140px;padding-left:5px;padding-right:0}.monitor-desk .goldoil-plot-label{padding:4px 16px 0}}
+
+/* 从 styles.css 迁入的监控页扩展规则（入口瘦身，docs/frontend.md）。 */
+.monitor-desk .indicator-check[data-indicator="sma"]{color:var(--warning)}
+.monitor-desk .indicator-check[data-indicator="bands"]{color:var(--chart-5)}
+.monitor-desk .indicator-check[data-indicator="zscore"]{color:var(--chart-2)}
+.monitor-desk .indicator-toggle.selected .indicator-check{border-color:currentColor}
+/* The monitor page's run switch (MonitorPage.tsx, M-3c): the workbench puts .hub-monitor-controls in its hub's side card;
+   here it sits on the right of the market tab row, so it drops that card's margin and top rule. */
+.monitor-desk .hub-nav-row .hub-monitor-controls{margin:0;border-top:0;min-height:44px}
+.monitor-desk .monitor-main>.hub-control-notice{margin:0 0 12px}
+/* The monitor page's breakpoints count the whole window; beside the 264px side navigation the detail toolbar's refresh area
+   needs to shrink into the rest of the row and wrap inside (as monitor.css lets it below 700px) up to 964px, or it runs past
+   the edge. The toolbar itself does not wrap (monitor.css keeps .detail-toolbar nowrap inside .site-shell). */
+@media(min-width:761px) and (max-width:964px){.monitor-desk .site-shell .refresh-area{flex:1 1 auto;flex-wrap:wrap;justify-content:flex-end}}
+/* Var token 自动续期表单扩展（MonitorVariationalSession.tsx，M-3d-3） */
+.monitor-desk .variational-session-stack{display:grid;gap:12px}
+.monitor-desk .variational-session-field input{width:100%;height:44px;padding:10px 12px;border:1px solid var(--border);border-radius:5px;background:var(--card);color:var(--foreground);font:inherit;min-width:0;box-sizing:border-box}
+.monitor-desk .variational-session-actions{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.monitor-desk .variational-session-actions button{flex:none;min-height:44px;border:1px solid var(--primary);border-radius:5px;padding:9px 14px;background:var(--primary);color:var(--primary-foreground);font-size:12px}
+.monitor-desk .variational-session-actions .variational-session-reload{border-color:var(--border);background:var(--card);color:var(--foreground)}
+.monitor-desk .variational-session-actions button:disabled{cursor:default}
+@media(max-width:780px){.monitor-desk .variational-session-field input{font-size:16px}.monitor-desk .variational-session-actions button{flex:1 1 auto}}

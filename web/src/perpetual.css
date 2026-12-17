@@ -1150,3 +1150,14 @@
   .perp-scanner .scanner-split .scanner-pair .scanner-venue-mark { display: none; }
   .perp-scanner .scanner-split .scanner-pair .scanner-symbol { display: none; }
 }
+
+/* 从 styles.css 迁入的合约价差窄屏导航规则（入口瘦身，docs/frontend.md）。 */
+/* 本服务：合约价差工作区的窄屏导航。 */
+@media (max-width:700px) {
+  .perpetual-panel > .perp-workspace-nav {
+    flex-wrap: wrap;
+    width: 100%;
+    min-width: 0;
+    row-gap: 0;
+  }
+}

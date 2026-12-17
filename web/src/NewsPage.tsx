@@ -1,3 +1,4 @@
+import './news.css';
 import { useDeferredValue, useState } from 'react';
 import { NewsList } from './NewsList.tsx';
 import { StatePanel, TableEmpty } from './StateViews.tsx';

@@ -1,3 +1,5 @@
+import './crowdsec.css';
+import './xyz-lab.css';
 import { useState } from 'react';
 import { Activity, ChevronDown, ClipboardCheck, FlaskConical, RefreshCw, Server, Zap } from 'lucide-react';
 import type {

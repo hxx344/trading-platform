@@ -384,3 +384,39 @@
 @media(max-width:430px){
   .trading-funding-coverage>div>span:not(.trading-status){flex-basis:100%;margin-top:1px}
 }
+
+/* 从 styles.css 迁入的交易页与四腿规则（入口瘦身，docs/frontend.md）。 */
+.trading-pnl-legend i[data-series="totalPnl"]{background:var(--accent)}
+.trading-pnl-legend i[data-series="unrealizedPnl"]{background:var(--text-secondary)}
+/* 原油、海力士与设置页共用的字段网格，来自 trading.css 同一工作台版本。 */
+.execution-review-settings{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin:0;padding:14px 0;border-block:1px solid var(--execution-border)}
+.execution-review-settings dt{font-size:11px;color:var(--execution-muted);letter-spacing:.02em}
+.execution-review-settings dd{font-family:var(--font-mono);font-size:.8125rem;font-variant-numeric:tabular-nums;margin:5px 0 0;color:var(--text-primary)}
+@media(max-width:1080px){
+  .execution-review-settings{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+/* The oil page: what the copied workbench trading styles (trading.css) leave to the page itself. */
+.execution-presets.oil-presets button:disabled{opacity:.55;cursor:not-allowed}
+.oil-ok{color:var(--emerald);font-size:12px;line-height:1.8}
+.oil-review-message{margin-bottom:10px}
+.oil-tracking-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px}
+.oil-tracking-heading h3{font-size:14px;color:var(--text-primary)}
+.oil-leg-role{font-size:11px;color:var(--execution-muted)}
+.oil-direction-name{flex-basis:100%;font-size:13px;font-weight:600;color:var(--text-primary)}
+.oil-danger{color:var(--error)}
+.execution-panel .execution-job>footer{flex-wrap:wrap}
+@media(max-width:760px){.oil-page .spread-table caption{display:block;width:auto}}
+/* Four legs (docs/oil.md 11): the three presets keep trading.css's three columns, as the workbench's 同所两腿 / 四腿组合 /
+   跨所两腿 row (project-aggregation 7745181 src/trading-execution.css .execution-presets). The workbench shows a four-leg run
+   as one job card; here it is two jobs, so a group frame holds them, its header and notes taking .execution-job>header's
+   type sizes (trading.css, from trading-execution.css 1d06abd). */
+/* Before a four-leg direction is picked: project-aggregation 7745181 src/trading-execution.css .execution-choose-direction. */
+.execution-choose-direction{padding:17px 0 22px;font-size:13px;color:var(--execution-muted);line-height:1.8}
+.execution-job-group{border:1px solid var(--execution-border);border-radius:var(--radius-md);padding:0 10px 2px;margin-bottom:12px;background:var(--surface-1)}
+.execution-job-group>header{padding:11px 4px 9px}
+.execution-job-group>header h3{display:flex;align-items:center;flex-wrap:wrap;gap:9px;font-size:14px;color:var(--text-primary)}
+.execution-job-group>header p{margin-top:5px;font-size:11px;color:var(--execution-muted);line-height:1.7}
+.execution-job-group-notes{margin:0 4px 10px;padding-left:18px;font-size:12px;line-height:1.8;color:var(--text-secondary)}
+.execution-job-group-notes.warning{color:var(--execution-alert)}
+.spread-markets.oil-spread-markets{grid-template-columns:minmax(0,1fr)}
+.oil-page .execution-leg-input .execution-market-note{max-width:440px}

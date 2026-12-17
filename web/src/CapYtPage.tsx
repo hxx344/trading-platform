@@ -2,6 +2,7 @@
 // - 复用资产模块 EVM 钱包地址（页面仅显示名称与末 4 位，严禁暴露完整 42 位地址）；
 // - 展示我的 YT 仓位、官方已累计 $CAP、到期稀释测算、自动+手动 CAP 空单对冲与多所资金费率、全网合格 YT 曲线；
 // - 零内联 style=、零 <script>，遵循页面严格 CSP。
+import './cap-yt.css';
 import { RefreshCw } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CapYtHistoryRange, CapYtHistoryView, CapYtRefreshResult, CapYtSnapshotView, CapYtSourceHealth } from '../../src/cap-yt/model.ts';

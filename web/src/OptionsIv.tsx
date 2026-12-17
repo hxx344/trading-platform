@@ -1,5 +1,6 @@
 // Deribit IV monitor tab (#/options/iv) inside .options-desk (docs/options.md, docs/frontend.md).
 // Zero inline styles (CSP strict); charts reuse SvgPlot; alert edits stay protected across polls (L089).
+import './options-iv.css';
 import { useEffect, useId, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import type { PaneRefreshRef } from './options-types.ts';
 import { api, ApiError } from './api.ts';

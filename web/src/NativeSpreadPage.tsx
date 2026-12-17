@@ -8,6 +8,7 @@ import { api, ApiError, writeTradeRequest } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { Choice, JobsSection } from './trading-shared.tsx';
 import './trading.css';
+import './native-spread.css';
 import type { OilJob } from './oil-types.ts';
 import { errorText, type OrderConfirmMessage } from './order-confirm.ts';
 import { readTradeRequest, tradeAcceptanceText, tradeRejectionText, TradeRequestRejected, tradeRequests } from './trade-request-client.ts';

@@ -132,9 +132,14 @@ test('#68 匿名访问、快讯轮询 200/204、回到默认页（运行状态�
   site.news.connection.state = 'retrying';
   site.news.connection.since = start + 58_000;
   page.on('request', req => requests.push(pathname(req.url())));
-  await page.route(/\/assets\/NewsPage-[\w-]+\.js$/, route => route.abort(), { times: 1 });
+  const newsChunkPattern = /\/assets\/NewsPage-[\w-]+\.js$/;
+  const abortNewsChunk = route => route.abort();
+  await page.route(newsChunkPattern, abortNewsChunk);
   await page.goto(site.origin + '/#/news');
-  await page.getByRole('button', { name: '刷新页面', exact: true }).click();
+  const reloadButton = page.getByRole('button', { name: '刷新页面', exact: true });
+  await reloadButton.waitFor();
+  await page.unroute(newsChunkPattern, abortNewsChunk);
+  await reloadButton.click();
   await page.getByText('固定快讯样本').waitFor();
   // Let React finish the lazy reload before freezing its timers for the six-second polling window.
   const isNews = message => pathname(message.url()) === '/api/news';

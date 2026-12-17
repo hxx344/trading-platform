@@ -3,7 +3,7 @@
 // It only decides where an entry sits: the addresses and the data each page reads stay as they were.
 // Kept free of the DOM so the server-side tests can import it.
 import { parseRoute, type Route } from './route-parse.ts';
-import { nativeSpreadHref } from './native-spread-form.ts';
+import { nativeSpreadHref } from './native-pair-route.ts';
 
 export type WorkspaceId = 'overview' | 'market' | 'trading' | 'strategy' | 'options' | 'onchain' | 'research' | 'system';
 

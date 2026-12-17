@@ -1,6 +1,7 @@
 // 除息套利前端工作区（#/exdiv-arb，docs/exdiv-arb.md）。
 // 覆盖路径 A/B/C 机会榜与日历、双腿预览与手动/自动执行、持仓与异常核对、账户与风控设置。
 // 严格零内联样式与脚本（满足 CSP），编号写请求经 submitDomainTrade / writeTradeRequest 发送。
+import './exdiv-arb.css';
 import {
   AlertTriangle, ArrowLeftRight, CalendarClock, CheckCircle2, Plus, RefreshCw,
   ShieldAlert, SlidersHorizontal, Trash2, Wallet,

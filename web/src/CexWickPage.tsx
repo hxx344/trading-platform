@@ -1,5 +1,6 @@
 // CEX 接针（Gate + Bitget -> Binance 同步对冲）交易页（#/cex-wick，docs/cex-wick.md、docs/frontend.md）.
 import './varlighter/varlighter.css';
+import './cex-wick.css';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CexWickSetupView } from '../../src/cex-wick/setup.ts';
 import type { CexWickThreadView } from '../../src/cex-wick/http.ts';

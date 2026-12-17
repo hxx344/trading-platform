@@ -13,6 +13,7 @@ import {
   type CexAccountsView, type CexManagedAccount, type NativeAccountVenue, type VenueAccountView,
 } from './native-venue-account.ts';
 import './trading.css';
+import './native-spread.css';
 
 const VenueAccountForm = lazy(() => import('./NativeVenueAccount.tsx').then(m => ({ default: m.VenueAccountForm })));
 const HyperliquidAccountForm = lazy(() => import('./NativeHyperliquidAccount.tsx').then(m => ({ default: m.HyperliquidAccountForm })));

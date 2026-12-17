@@ -3,6 +3,7 @@
 // - CoW 执行与对冲（#/apyx/trade）：以太坊主网 apxUSD/USDC 动态限价单 + Binance STRCUSDT 自动对冲；
 // - 热钱包与授权（#/apyx/wallet）：专用主网热钱包、自定义 RPC 与 GPv2VaultRelayer 有界授权；
 // - 成交记录（#/apyx/history）：已平仓交易与 STRC 对冲明细复合分页。
+import './apyx.css';
 import { ChevronDown, RefreshCw } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ApyxExecStateView } from '../../src/apyx/exec-engine.ts';

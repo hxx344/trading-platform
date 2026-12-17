@@ -1,3 +1,4 @@
+import './var-screener.css';
 import { Fragment, lazy, memo, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import type { AssetCategory, ContractType } from '../../src/var-screener/model.ts';
 import { ApiError, api } from './api.ts';

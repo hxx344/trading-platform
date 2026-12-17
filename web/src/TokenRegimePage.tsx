@@ -2,6 +2,7 @@
 // - 零内联 style=、零 <script>、零外域 <img>，严格遵守生产 CSP；
 // - 四大区块：页头+KPI+健康胶囊、区域一全市场初筛雷达、区域二深度观察池总览与人工核验添加、
 //   区域三单币四维详情+三联同步 SvgPlot/createHoverStore() 叠图复盘+2×2 四维明细卡片、区域四飞书告警。
+import './token-regime.css';
 import { ChevronDown, Plus, RefreshCw, Search, Tag, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {

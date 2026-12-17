@@ -2,6 +2,7 @@
 // nearestTimeIndex 内联，横轴标签可传入格式（默认仍为月/日）。
 import { memo, useId, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { bandPath, clampedBandY, dotsPath, inPlotDomain, linePath, plotValue, type PlotCurve } from "./svg-plot-geometry.ts";
+import "./svg-plot.css";
 
 type Row = { time: number };
 export type PlotLayer =

@@ -1,6 +1,8 @@
 import type { ReactNode } from 'react';
 import type { Quote, Market } from '../../src/crossex/market.ts';
-import type { Pricing } from '../../src/crossex/pricing.ts';
+import { compareDepth, type Pricing } from '../../src/crossex/pricing.ts';
+import type { ShortVenue } from '../../src/crossex/types.ts';
+import { displayBook, useCrossExBooks } from './use-crossex-books.ts';
 import { clock, stamp } from './labels.ts';
 import { num, VENUE } from './crossex-form.ts';
 import { Callout } from './StateViews.tsx';
@@ -10,51 +12,98 @@ export function Metric({ name, value, tone }: { name: string; value: ReactNode; 
 }
 
 function QuoteCard({ quote, now, long }: { quote: Quote; now: number; long: boolean }) {
-  const expired = !quote.at || now - quote.at >= 6000 || !quote.markAt || now - quote.markAt >= 12000;
+  const expired = !quote.markAt || quote.markAt > now + 1000 || now - quote.markAt >= 12000;
   const funding = quote.funding !== null && quote.nextFunding !== null && quote.nextFunding > now && !expired;
   return <section className="cx-quote">
     <div className="cx-line">
       <h3 className={long ? 'cx-up' : 'cx-down'}>{VENUE[quote.venue]} · {long ? '多' : '空'}</h3>
-      <small className={expired || quote.error ? 'cx-warn' : 'muted'}>{!quote.at ? '未连接' : (expired ? '陈旧 ' : '') + clock(quote.at)}</small>
-    </div>
-    <div className="cx-book">
-      <Metric name="买一" value={num(quote.bid, 6)} />
-      <Metric name="卖一" value={num(quote.ask, 6)} />
-      <Metric name="标记价" value={num(quote.mark, 6)} />
+      <small className={expired ? 'cx-warn' : 'muted'}>标记价 {num(quote.mark, 6)} · {expired ? '已过期' : clock(quote.markAt)}</small>
     </div>
     <div className="cx-line">
       <span>资金费率 <b>{funding ? num(Number(quote.funding) * 100, 6) + '%' : '—'}</b></span>
       <span>下次 {funding ? stamp(quote.nextFunding) : '—'}</span>
     </div>
-    {quote.error && <p className="err">{quote.error}</p>}
+    {quote.error && <p className="err">状态快照 · {quote.error}</p>}
   </section>;
 }
 
-export function Quotes({ market, pricing, now }: { market: Market; pricing: Pricing | null; now: number }) {
-  const valid = pricing && now < pricing.expiresAt && Math.abs(market.gate.at - market.short.at) <= 2000;
+function top(level?: [string, string]) {
+  return level ? <><b>{num(level[0], 6)}</b><small>{num(level[1], 8)} 股</small></> : '—';
+}
+
+function bookTime(at?: number) {
+  if (!at) return '—';
+  const date = new Date(at);
+  return date.toTimeString().slice(0, 8) + '.' + String(date.getMilliseconds()).padStart(3, '0');
+}
+
+export function Quotes({ market, pricing, now, short, feeBps, retired }: {
+  market: Market; pricing: Pricing | null; now: number; short: ShortVenue; feeBps?: string; retired: boolean;
+}) {
+  const switching = short !== market.short.venue;
+  const { frame, time, status } = useCrossExBooks(short, now, !retired);
+  const gate = displayBook(frame?.gate ?? null, market.gate, time);
+  const rpi = displayBook(frame?.rpi ?? null, null, time);
+  const hedge = displayBook(frame?.hedge ?? null, switching ? null : market.short, time);
+  const expired = pricing && time >= pricing.expiresAt;
+  const next = !switching && !expired && feeBps && pricing ? pricing.next : '0';
+  const { ordinary, reference, short: other, regular, inclusive, fee, pnl } =
+    compareDepth(gate.book, rpi.book, hedge.book, next, feeBps ?? '0');
+  const columns = [
+    { name: 'Gate 普通', feed: gate, depth: ordinary, limit: 100 },
+    { name: 'Gate 含 RPI', feed: rpi, depth: reference, limit: 100 },
+    { name: VENUE[short], feed: hedge, depth: other, limit: hedge.source === 'WS' ? short === 'BINANCE' ? 20 : 5 : 100 },
+  ];
+  const skew = regular.skew || inclusive.skew;
+  const gateSkew = gate.book && rpi.book && Math.abs(gate.book.at - rpi.book.at) > 2000;
+  const value = (v?: string | null) => num(v, 2);
+  const spread = (v?: string) => v ? value(v) + ' bp' : '—';
   return <section className="panel cx-quotes">
-    <div className="panel-heading"><h2>双腿盘口</h2><small className="muted">USDT / 股 · 交易所原生深度 · 本地时间</small></div>
-    <div className="cx-two">
-      <QuoteCard quote={market.gate} now={now} long />
-      <QuoteCard quote={market.short} now={now} long={false} />
-    </div>
-    <div className="cx-metrics cx-summary">
-      <Metric name="开仓价差 · bp" value={num(valid ? pricing.open?.spreadBps : null, 2)} />
-      <Metric name="平仓价差 · bp" value={num(valid ? pricing.close?.spreadBps : null, 2)} />
-      <Metric name="往返费用 · USDT" value={num(valid ? pricing.roundTripFee : null, 2)} />
-      <Metric name="即开即平净额 · USDT" value={num(valid ? pricing.roundTripPnl : null, 2)} />
+    <div className="panel-heading"><h2>双腿盘口</h2>
+      <small className={status ? 'cx-warn' : 'muted'}>{status && '推送' + status + ' · '}USDT / 股 · 本地时间</small>
     </div>
     <div className="panel-body">
-      <div className="cx-line"><b>本批 {num(pricing?.next, 8)} 股 · 深度均价</b><span>价差 =（卖价 − 买价）÷ 买价</span></div>
-      <table className="cx-compare">
-        <thead><tr><th>方向</th><th>Gate</th><th>{VENUE[market.short.venue]}</th><th>手续费</th></tr></thead>
+      <div className="cx-line"><b>本批 {next === '0' ? '—' : num(next, 8)} 股</b>
+        <span>开仓买 Gate、卖 {VENUE[short]}，平仓反向</span></div>
+      <table className="cx-compare cx-depth" aria-label="Gate 普通与含 RPI 盘口对照">
+        <thead><tr><th scope="col">原生深度</th>{columns.map(({ name, feed, limit }) =>
+          <th key={name} scope="col"><b>{name}</b>
+            <small className={feed.source === 'WS' ? 'muted' : 'cx-warn'}>{feed.source}{feed.source === 'WS' && ' · ' + limit + ' 档'}</small>
+            <small>{bookTime(feed.at)}</small>
+          </th>)}</tr></thead>
         <tbody>
-          <tr><th>开仓</th><td>买 {num(valid ? pricing.open?.gateVwap : null, 6)}</td><td>卖 {num(valid ? pricing.open?.shortVwap : null, 6)}</td><td>{num(valid ? pricing.open?.fee : null, 2)}</td></tr>
-          <tr><th>平仓</th><td>卖 {num(valid ? pricing.close?.gateVwap : null, 6)}</td><td>买 {num(valid ? pricing.close?.shortVwap : null, 6)}</td><td>{num(valid ? pricing.close?.fee : null, 2)}</td></tr>
+          <tr><th scope="row">买一</th>{columns.map(({ name, feed }) => <td key={name}>{top(feed.book?.bids[0])}</td>)}</tr>
+          <tr><th scope="row">卖一</th>{columns.map(({ name, feed }) => <td key={name}>{top(feed.book?.asks[0])}</td>)}</tr>
+          <tr><th scope="row">点差 · bp</th>{columns.map(({ name, depth }) => <td key={name}>{value(depth?.width)}</td>)}</tr>
+          {(['buyVwap', 'sellVwap'] as const).map(side =>
+            <tr key={side}><th scope="row">{side === 'buyVwap' ? '买入' : '卖出'}均价</th>
+              {columns.map(({ name, depth }) => <td key={name}>
+                {depth && next !== '0' && !depth[side] ? <span className="cx-warn">深度不足</span> : num(depth?.[side], 6)}
+              </td>)}
+            </tr>)}
+          {(['open', 'close'] as const).map(side =>
+            <tr key={side} className="cx-pair"><th scope="row">{side === 'open' ? '开仓' : '平仓'}价差</th>
+              <td><b>{spread(regular[side]?.spreadBps)}</b></td><td>{spread(inclusive[side]?.spreadBps)}</td>
+              <td className="muted">{side === 'open' ? '卖出开空' : '买入平空'}</td>
+            </tr>)}
         </tbody>
       </table>
-      <small className="muted">以上按一批模拟，净额已扣手续费，不含股息差及资金费。深度不足或报价过期时显示「—」。</small>
+      {(skew || gateSkew) && <small className="cx-warn">{skew ? '两腿相差超过 2 秒，已隐藏对应价差。' : ''}{gateSkew ? '两套 Gate 盘口相差超过 2 秒。' : ''}</small>}
+      {expired && <small className="cx-warn">本批试算快照已过期，等待状态刷新。</small>}
+      <small className="muted">含 RPI 为完整盘口，已含普通量，仅供参考。CrossEx 实盘按普通盘复核。</small>
     </div>
+    <div className="cx-line cx-fee-title"><b>普通盘 · 本批费用与净额</b><span>USDT</span></div>
+    <div className="cx-metrics cx-summary">
+      <Metric name="开仓手续费" value={value(regular.open?.fee)} />
+      <Metric name="平仓手续费" value={value(regular.close?.fee)} />
+      <Metric name="往返费用" value={value(fee)} />
+      <Metric name="即开即平净额" value={value(pnl)} />
+    </div>
+    <div className="cx-two">
+      <QuoteCard quote={market.gate} now={time} long />
+      {!switching && <QuoteCard quote={market.short} now={time} long={false} />}
+    </div>
+    <div className="panel-body"><small className="muted">点差按中间价计算，开平价差 =（卖出均价 − 买入均价）÷ 买入均价。净额已扣手续费，不含股息差及资金费。</small></div>
   </section>;
 }
 

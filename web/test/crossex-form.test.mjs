@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluatePricing } from '../../src/crossex/pricing.ts';
+import { compareDepth, evaluatePricing } from '../../src/crossex/pricing.ts';
+import { displayBook } from '../src/use-crossex-books.ts';
 import {
   availableToClose, canArchiveMissing, canSettleLeverage, checkRemainingMargin, computeRemainingMargin,
   confirmedRefusal, credentialsInputError, DEFAULT_DRAFT, leverageDraft, ownershipError, refusalHint, remainingMargin,
@@ -11,6 +12,37 @@ const market = {
   gate: { venue: 'GATE', mark: '10', rule: { step: '0.1' } },
   short: { venue: 'BINANCE', mark: '10.01', rule: { step: '0.01' } },
 };
+
+test('两套整盘不相加，各自与同一空腿按本批取价，差一最小单位不报均价或费用', () => {
+  const gate = { at: 10000, bids: [['9', '2']], asks: [['10', '1'], ['11', '1']] };
+  const hedge = { at: 10000, bids: [['12', '2']], asks: [['13', '2']] };
+  const rpi = { at: 10000, bids: [['9.5', '2']], asks: [['10', '1.999999999999999999']] };
+  const view = compareDepth(gate, rpi, hedge, '2', '10');
+  assert.equal(view.ordinary.buyVwap, '10.500000000000');
+  assert.equal(view.ordinary.width, '1052.63157895');
+  assert.equal(view.regular.open.spreadBps, '1428.57142857');
+  assert.equal(view.regular.close.spreadBps, '-3076.92307692');
+  assert.equal(view.inclusive.open, null);
+  assert.equal(view.inclusive.close.spreadBps, '-2692.30769231');
+  assert.equal(view.fee, '0.089');
+  assert.equal(view.pnl, '-5.089');
+  const skewed = compareDepth({ ...gate, at: 7999 }, rpi, hedge, '2', '10');
+  assert.equal(skewed.regular.close, null);
+  assert.equal(skewed.fee, undefined);
+  assert.equal(skewed.pnl, null);
+  assert.equal(skewed.inclusive.close.shortVwap, '13.000000000000');
+  assert.equal(compareDepth(null, null, hedge, '0', '10').short.sellVwap, undefined);
+});
+
+test('推送不续期，普通盘只能回退到独立且新鲜的 REST，含 RPI 无替代', () => {
+  const book = { at: 10000, bids: [['9', '2']], asks: [['10', '2']] };
+  const rest = { ...book, at: 11000 };
+  assert.equal(displayBook(book, rest, 15999).source, 'WS');
+  assert.equal(displayBook(book, rest, 16000).book, rest);
+  assert.equal(displayBook(book, null, 16000).book, null);
+  assert.equal(displayBook(book, rest, 17000).book, null);
+  assert.equal(displayBook(book, rest, 8999).book, null);
+});
 
 test('按较高标记价折算，切换单笔后不沿用分时参数，实盘不套用情景杠杆', () => {
   const draft = { ...DEFAULT_DRAFT, amount: '100', timed: false, intervalSec: '', slice: '' };

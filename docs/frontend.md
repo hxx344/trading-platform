@@ -1513,4 +1513,6 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 
 ## CrossEx 分时等股对冲（R3，回滚 v0.302.1）
 
+双盘口增补（回滚 v0.304.1）沿用原页面表格与主题。桌面与手机都按普通 Gate、含 RPI Gate、所选空腿三列同时显示本批对照。仅盘口组件接收同源 SSE，后端按需订阅交易所公共 WS，页面隐藏、切腿、切页断开旧流。状态与账户保留两秒轮询，实盘参数、预览与确认均不读推送。来源、回退和时效见 [CrossEx 双盘口](crossex.md)。
+
 对照工作台 project_aggregation@7745181 的 modules/crossex/src/TradingTerminal.tsx 和 PositionsPanel.tsx。工作台没有 KORU 分时页面，未复制旧执行面或样式。交易中心的 #/crossex 使用平台的交易面板与主题令牌，独立懒加载 CrossExPage.tsx 和 crossex.css。桌面并排展示双腿报价、保证金、分时委托与任务，手机按单列阅读。按批量比较开平深度均价，按总量估算 IM/MM，旧行情有时间提示并禁用预览。use-live-resource 负责两秒轮询，表单转换在 crossex-form.ts，确认编号和断线回执走平台交易请求。构建后用 node --test web/browser/crossex.test.mjs 验收 1280 与 390。配置、单写者边界与回滚详见 [CrossEx](crossex.md)。

@@ -118,7 +118,8 @@ export function CrossExPage({ onExpired, retired }: { onExpired: () => void; ret
     {state.job && <Progress vm={vm} job={state.job} state={state} />}
     {settings && <Account key={state.sessionScope + ':' + state.bindingVersion} vm={vm} state={state} />}
     <div className="cx-grid">
-      <Quotes market={state.market} pricing={pricing} now={now} />
+      <Quotes key={state.sessionScope + vm.draft.short} market={state.market} pricing={pricing} now={now}
+        short={vm.draft.short} feeBps={vm.estimate?.plan?.feeBps} retired={retired} />
       <Ticket vm={vm} state={state} />
       <Risk market={state.market} pricing={pricing} now={now} live={!!state.account} busyJob={vm.busyJob} />
       <Dividend pricing={pricing} />

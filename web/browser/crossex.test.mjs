@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { crossExModule, crossExTradeRequests } from '../../src/crossex/module.ts';
 import { openCrossEx } from '../../src/crossex/service.ts';
 import { registerModuleHttp } from '../../src/module-routes.ts';
-import { launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
+import { hidden, launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
 
 function quote(venue, at) {
   const gate = venue === 'GATE', bid = gate ? '9.99' : '10.01', ask = gate ? '10' : '10.02';
@@ -17,6 +17,24 @@ function quote(venue, at) {
   };
 }
 
+// Exercise the real authenticated SSE transport without opening any exchange connection.
+function mockBooks() {
+  const streams = new Map();
+  return {
+    start(short, stream) {
+      streams.set(stream, short);
+      stream.signal.addEventListener('abort', () => streams.delete(stream), { once: true });
+      stream.write(': ready\n\n');
+    },
+    push(short, snapshot) {
+      const listeners = [...streams].filter(([, venue]) => venue === short);
+      assert.ok(listeners.length, 'expected active ' + short + ' book subscription');
+      for (const [stream] of listeners) stream.write('data: ' + JSON.stringify({ now: Date.now(), short, ...snapshot }) + '\n\n');
+    },
+    stop() { for (const stream of streams.keys()) stream.end(); },
+  };
+}
+
 async function layout(page, label) {
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0, label);
   assert.equal(await page.locator('.cx-desk [style]').count(), 0);
@@ -26,6 +44,7 @@ async function layout(page, label) {
 }
 
 async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' }) {
+  const books = mockBooks();
   const positions = { GATE: '0', BINANCE: '0', OKX: '0' };
   const orders = [], changes = [];
   const flags = { stale: false, skipHedge: false, accountOffline: false, available: '100000', initialMargin: '0', historyReads: 0 };
@@ -66,12 +85,88 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
     t.after(() => service.close());
     return {
       shell: () => ({ modules: { crossExKoru: true }, monitor: null }),
-      moduleHttp: registerModuleHttp([crossExModule(service).http]),
+      moduleHttp: registerModuleHttp([crossExModule(service, books).http]),
       tradeRequests: { crossex: crossExTradeRequests(service) },
     };
   });
-  return { site, service, positions, orders, changes, flags };
+  return { site, service, positions, orders, changes, flags, books };
 }
+
+test('CrossEx 双盘口独立推送、同批深度、断源回退与切腿，实时行情不放行过期预览', async t => {
+  const { site, service, flags, books } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true, requestId: 'books-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site);
+  const subscribed = short => page.waitForResponse(r => r.url().includes('/api/crossex/books?short=' + short) && r.ok());
+  const button = name => page.getByRole('button', { name, exact: true });
+  const panel = page.locator('.cx-quotes');
+  const cell = (label, column) => panel.locator('.cx-depth tbody tr').filter({ hasText: label }).locator('td').nth(column);
+  const book = (bid, ask) => ({ at: Date.now(), bids: [[bid, '200']], asks: [[ask, '200']] });
+  const snapshot = () => ({
+    gate: { ...book('9.98', '10'), asks: [['10', '75.9'], ['10.02', '75.9']] },
+    rpi: book('9.995', '10'), hedge: book('10.03', '10.04'),
+  });
+  await Promise.all([subscribed('BINANCE'), page.goto(site.origin + '/#/crossex')]);
+  await page.getByLabel('每批上限').fill('151.8');
+  const hold = Promise.withResolvers();
+  const statePath = '**/api/crossex/state?short=BINANCE*';
+  await page.route(statePath, async route => { await hold.promise; await route.continue(); });
+  try {
+    books.push('BINANCE', snapshot());
+    await cell('买一', 1).filter({ hasText: '9.995' }).waitFor();
+    assert.match(await panel.innerText(), /WS/);
+    assert.match(await cell('卖一', 0).innerText(), /75\.9/);
+    assert.match(await cell('卖一', 1).innerText(), /200/);
+    assert.match(await cell('买入均价', 0).innerText(), /10\.01/);
+    assert.match(await cell('开仓价差', 0).innerText(), /19\.98/);
+    assert.match(await cell('开仓价差', 1).innerText(), /30/);
+    assert.match(await cell('平仓价差', 1).innerText(), /-44\.82/);
+    assert.ok(await button('预览实盘开仓').isEnabled());
+    await layout(page, '1280-books');
+    await page.setViewportSize(mobile);
+    await layout(page, '390-books');
+    books.push('BINANCE', { gate: book('10.01', '10.04'), rpi: book('10.015', '10.02'), hedge: book('10.05', '10.06') });
+    await cell('买一', 2).filter({ hasText: '10.05' }).waitFor();
+    assert.match(await cell('买入均价', 0).innerText(), /10\.04/);
+    assert.match(await cell('开仓价差', 1).innerText(), /29\.94/);
+    books.push('BINANCE', { gate: null, rpi: null, hedge: null });
+    await cell('买一', 1).filter({ hasText: '—' }).waitFor();
+    assert.match(await panel.innerText(), /REST/);
+    assert.match(await cell('买一', 0).innerText(), /9\.99/);
+    assert.match(await cell('开仓价差', 1).innerText(), /—/);
+  } finally {
+    hold.resolve();
+    await page.unroute(statePath);
+  }
+
+  flags.stale = true;
+  await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  await page.locator('.cx-ticket').getByText(/盘口缺失或过期/).first().waitFor();
+  books.push('BINANCE', snapshot());
+  await cell('买一', 1).filter({ hasText: '9.995' }).waitFor();
+  assert.ok(await button('预览实盘开仓').isDisabled());
+  flags.stale = false;
+  await Promise.all([subscribed('OKX'), button('OKX').click()]);
+  await page.locator('.cx-quote').getByText('OKX · 空').waitFor();
+  assert.match(await cell('买一', 1).innerText(), /—/);
+  assert.doesNotMatch(await cell('买一', 2).innerText(), /10\.03/);
+  books.push('OKX', { ...snapshot(), hedge: book('10.09', '10.10') });
+  await cell('买一', 2).filter({ hasText: '10.09' }).waitFor();
+  assert.match(await cell('开仓价差', 1).innerText(), /90/);
+  books.stop();
+  await panel.getByText(/推送重连中/).waitFor();
+  assert.match(await cell('买一', 1).innerText(), /—/);
+  await Promise.all([subscribed('OKX'), panel.getByText(/推送重连中/).waitFor({ state: 'hidden' })]);
+  books.push('OKX', snapshot());
+  await cell('买一', 1).filter({ hasText: '9.995' }).waitFor();
+  await hidden(page, true);
+  await cell('买一', 1).filter({ hasText: '—' }).waitFor();
+  await Promise.all([subscribed('OKX'), hidden(page, false)]);
+});
 
 test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、残腿核对和陈旧保护，1280 / 390', async t => {
   const browser = await launchBrowser();
@@ -426,7 +521,7 @@ test('CrossEx 连接换版、原号封存、未决杠杆及查无委托的独立
     t.after(() => service.close());
     return {
       shell: () => ({ modules: { crossExKoru: true }, monitor: null }),
-      moduleHttp: registerModuleHttp([crossExModule(service).http]),
+      moduleHttp: registerModuleHttp([crossExModule(service, mockBooks()).http]),
       tradeRequests: { crossex: crossExTradeRequests(service) },
     };
   });
@@ -621,7 +716,7 @@ test('CrossEx 历史失败与在途态、展开保预览、确认窗过期与切
     t.after(() => service.close());
     return {
       shell: () => ({ modules: { crossExKoru: true }, monitor: null }),
-      moduleHttp: registerModuleHttp([crossExModule(service).http]),
+      moduleHttp: registerModuleHttp([crossExModule(service, mockBooks()).http]),
       tradeRequests: { crossex: crossExTradeRequests(service) },
     };
   });

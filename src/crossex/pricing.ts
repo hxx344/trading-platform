@@ -1,6 +1,6 @@
 // 仅做十进制计算，页面和执行进程共用。委托保护与数量判断都不依赖格式化后的展示值。
 import Decimal from '../vendor/decimal.mjs';
-import type { Market, Quote, Rule, Tier } from './market.ts';
+import type { Book, Market, Quote, Rule, Tier } from './market.ts';
 import type { Account, Plan, Venue } from './types.ts';
 
 export interface Trade {
@@ -90,6 +90,37 @@ function trade(gate: Fill | null, short: Fill | null, opening: boolean, qty: Dec
     gateVwap: gate.value.div(qty).toFixed(12), shortVwap: short.value.div(qty).toFixed(12),
     spreadBps: bps(sell, buy), gross: sell.minus(buy).toFixed(),
     fee: sell.plus(buy).times(feeBps).div(10000).toFixed(),
+  };
+}
+
+// 只读对照沿用整批逐档取价与费用公式。只接受已确定的本批量，不推算批次或限价。
+export function compareDepth(gate: Book | null, rpi: Book | null, hedge: Book | null, next: string, feeBps: string) {
+  const qty = new D(next);
+  function depth(book: Book | null) {
+    if (!book) return null;
+    const buy = qty.gt(0) ? fill(book.asks, qty) : null;
+    const sell = qty.gt(0) ? fill(book.bids, qty) : null;
+    const ask = new D(book.asks[0][0]), bid = new D(book.bids[0][0]);
+    return {
+      buy, sell, buyVwap: buy?.value.div(qty).toFixed(12), sellVwap: sell?.value.div(qty).toFixed(12),
+      width: ask.minus(bid).times(20000).div(ask.plus(bid)).toFixed(8),
+    };
+  }
+  const ordinary = depth(gate), reference = depth(rpi), short = depth(hedge);
+  function pair(book: Book | null, long: ReturnType<typeof depth>) {
+    const skew = !!book && !!hedge && Math.abs(book.at - hedge.at) > 2000;
+    if (!long || !short || skew) return { skew, open: null, close: null };
+    return {
+      skew, open: trade(long.buy, short.sell, true, qty, feeBps),
+      close: trade(long.sell, short.buy, false, qty, feeBps),
+    };
+  }
+  const regular = pair(gate, ordinary);
+  const { open, close } = regular;
+  const fee = open && close ? new D(open.fee).plus(close.fee) : null;
+  return {
+    ordinary, reference, short, regular, inclusive: pair(rpi, reference),
+    fee: fee?.toFixed(), pnl: fee && open && close ? new D(open.gross).plus(close.gross).minus(fee).toFixed() : null,
   };
 }
 

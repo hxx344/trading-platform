@@ -1,5 +1,29 @@
 # CrossEx · KORU 等股对冲
 
+## 双盘口实时对照（2026-12-18，R3，回滚 v0.304.1）
+
+- **行为**　在交易中心的 CrossEx 页面同时展示 Gate 普通深度、含 RPI 的完整深度和所选空腿的普通深度。按同一草稿或预览本批股数显示买卖一档与数量、点差、双向均价和开平价差，保留普通盘费用与净额。含 RPI 盘仅作参考，两盘数量不相加。
+- **影响面**　后端按需共享交易所公共 WebSocket，登录会话经同源 SSE 读取。React 仅在盘口区刷新，沿用现有表格、主题与手机布局，不增加持久化选项。账户和状态仍按原周期读取。行情流不接入预览、委托、临发复核、保证金、风控、授权或持仓逻辑。
+- **失败与回滚**　源数据过期、断线、乘数不明或深度不足时停止相关计算，普通盘只允许明确标注的新鲜 REST 回退，含 RPI 缺失留空。切腿不拼接旧盘。退回 v0.304.1 无配置或数据迁移，按既有流程先核清在途与未决。
+- **文件与范围**　`src/crossex/` 公共行情解析、订阅与模块路由，相关路由契约，`web/src/` CrossEx 盘口、样式和只读计算，定向测试、浏览器替身及文档。工作台 project_aggregation@7745181 无对应双盘口。未接入 RPI 下单，未验证特定账户的撮合权限。
+
+### CrossEx 能否主动吃 RPI
+
+[Gate 公告](https://www.gate.com/zh/announcements/article/102876)及[原生 API 支持范围](https://www.gate.com/docs/developers/apiv4/zh_CN/)列出经典账户、统一单币种与跨币种账户。原生永续单笔限价 FOK 可传 `rpi_taker_access=true`，默认关闭，开启后整笔初始等待 20 毫秒，不锁定价格或数量。[CrossEx REST 下单](https://www.gate.com/docs/developers/crossex/zh_CN/)与[CrossEx WS 下单](https://www.gate.com/docs/developers/crossex/ws/zh_CN/)均未列出这个吃单参数。`time_in_force=RPI` 与 FOK 是分开的选项，[KORU 规则](https://api.gateio.ws/api/v4/crossex/rule/symbols?symbols=GATE_FUTURE_KORU_USDT)的 `support_rpi=true` 指支持 RPI 下单，费率字段也不能证明主动吃单资格。当前程序经 CrossEx 发送普通限价 FOK，不能把 RPI 深度计作可成交量。只核对公开资料与行情，未通过实单推断内部路由。
+
+2026-12-18 00:39:12.423（北京时间），[Gate 永续 WS](https://www.gate.com/docs/developers/futures/ws/en/#rpi-order-book-notification) 两个频道的 KORU_USDT 同一更新号 `2001278021`，按当时每张 0.1 股换算如下。这是公开快照样本，不能证明成交。
+
+| Gate 盘口 | 卖一（USDT × 股） | 买 151.8 股均价 | 卖 151.8 股均价 |
+| --- | ---: | ---: | ---: |
+| 普通 | 6.715 × 17.8 | 6.716636 | 6.709818 |
+| 含 RPI | 6.714 × 1,489.4 | 6.714000 | 6.712117 |
+
+### 页面行情来源与时效
+
+仅在有页面订阅时连接 [Gate](https://www.gate.com/docs/developers/futures/ws/en/) 的 `futures.order_book` 与 `futures.rpi_order_book` 各 100 档，以及 [Binance](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/public) 的 `koruusdt@depth20@100ms` 或 [OKX](https://www.okx.com/docs-v5/en/#order-book-trading-market-data-ws-order-book-channel) 的 `books5`。只用全量帧，取源时间 `t`、`T`、`ts`，Gate 与 OKX 另取公开合约规格换算张数。Gate 若切换为小数张，未协商小数协议的 WS 自动停用该盘口。只显示可见档位，单向不足整批时不以部分数量推算。点差按买卖一档之差除以中间价，开平价差仍按卖出与买入的整批均价计算。
+
+`GET /api/crossex/books?short=BINANCE|OKX` 限登录页面，最多 32 个读者，按组合每秒最多推送 5 次。普通盘断源时独立回退到状态快照的普通 REST 深度，含 RPI 不回退。超过当前时间 1 秒或已满 6 秒的盘口不可用，两腿相差超过 2 秒不报该组价差。两套 Gate 盘异步到达，各列标注本地源时刻，不能把相邻帧的差额都归因于 RPI。比较共用 `pricing.next` 和同一份空腿，试算过期时仍显示实时档位，暂停整批计算。账户、任务、规则、标记价、资金费与实盘所需 REST 复核保持原流程。
+
 ## 逐腿带仓调整杠杆（2026-12-17，R3，回滚 v0.303.1）
 
 - 行为。允许专户在无活动任务、在途或未决委托、挂单及残腿时逐腿手动调杠杆。三腿实仓须与账本一致，确认对应账户、账本版本、目标合约、带符号股数和原倍数。按该腿实际持仓与新鲜标记价计算名义额，优先使用账户专属档，降杠杆需有足够可用保证金覆盖新增持仓 IM。变更后重读实际倍数、账户初始保证金和可用额。

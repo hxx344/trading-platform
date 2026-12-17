@@ -11,10 +11,16 @@ export interface Rule {
   maxLimit: string; maxMarket: string; defaultLeverage: string; tiers: Tier[];
 }
 type Level = [price: string, shares: string];
-export interface Quote {
-  venue: Venue;
+export interface Book {
   at: number;
   bids: Level[]; asks: Level[];
+}
+export interface BookFrame {
+  now: number; short: ShortVenue;
+  gate: Book | null; rpi: Book | null; hedge: Book | null;
+}
+export interface Quote extends Book {
+  venue: Venue;
   bid: string | null; ask: string | null;
   mark: string | null; markAt: number;
   funding: string | null; nextFunding: number | null;
@@ -141,23 +147,42 @@ async function get(fetchImpl: typeof fetch, url: string): Promise<Result | null>
   }
 }
 
-function readBook(q: Quote, raw: unknown, meta: unknown): void {
-  const book = q.venue === 'OKX' ? okxRow(raw, true) : row(raw);
-  let multiplier = '1';
-  if (q.venue === 'GATE') {
+function contractMultiplier(venue: Venue, meta: unknown): string {
+  if (venue === 'GATE') {
     const info = row(meta);
     requireData(info.name === 'KORU_USDT' && info.type === 'direct' && info.status === 'trading' && info.in_delisting === false);
-    multiplier = decimal(info.quanto_multiplier);
-  } else if (q.venue === 'OKX') {
+    return decimal(info.quanto_multiplier);
+  } else if (venue === 'OKX') {
     const info = okxRow(meta);
     requireData(info.ctType === 'linear' && info.ctValCcy === 'KORU' && info.state === 'live'
       && (!info.ctMult || decimal(info.ctMult) === '1'));
-    multiplier = decimal(info.ctVal);
+    return decimal(info.ctVal);
   }
+  return '1';
+}
+
+// 页面行情独立读取公开合约规格，不占用执行器的缓存或在途请求。
+export async function loadBookMultiplier(venue: 'GATE' | 'OKX', fetchImpl: typeof fetch) {
+  const meta = await get(fetchImpl, venue === 'GATE' ? `${GATE}/futures/usdt/contracts/KORU_USDT`
+    : `${OKX}/public/instruments?instType=SWAP&instId=KORU-USDT-SWAP`);
+  requireData(meta);
+  // 原生 WebSocket 未协商 Gate 小数张协议，若合约切换规格不可继续按整数张展示。
+  if (venue === 'GATE') requireData(row(meta.data).enable_decimal === false);
+  return { value: contractMultiplier(venue, meta.data), at: meta.at };
+}
+
+export function bookDepth(rawBids: unknown, rawAsks: unknown, multiplier: string) {
+  const bids = levels(rawBids, multiplier, true), asks = levels(rawAsks, multiplier, false);
+  requireData(new D(bids[0][0]).lt(asks[0][0]));
+  return { bids, asks };
+}
+
+function readBook(q: Quote, raw: unknown, meta: unknown): void {
+  const book = q.venue === 'OKX' ? okxRow(raw, true) : row(raw);
+  const multiplier = contractMultiplier(q.venue, meta);
   // update 与 T 才是行情源时刻，current / E 或收到 HTTP 响应的时刻都不能给旧深度续期。
   const at = q.venue === 'GATE' ? timestamp(book.update, true) : timestamp(q.venue === 'BINANCE' ? book.T : book.ts);
-  const bids = levels(book.bids, multiplier, true), asks = levels(book.asks, multiplier, false);
-  requireData(new D(bids[0][0]).lt(asks[0][0]));
+  const { bids, asks } = bookDepth(book.bids, book.asks, multiplier);
   Object.assign(q, { at, bids, asks, bid: bids[0][0], ask: asks[0][0] });
 }
 function readMark(q: Quote, res: Result | null, funding: Result | null): void {

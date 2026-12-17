@@ -3,6 +3,7 @@ import type { ExecutorModule } from '../executor-module.ts';
 import type { ModuleHttp, ModuleRequest } from '../module-routes.ts';
 import type { TradeRequestStatusReader } from '../trade-request.ts';
 import { parseShort } from './guards.ts';
+import { createBookStream } from './books.ts';
 import type { CrossExService, Operation } from './service.ts';
 
 const operations: Operation[] = ['setup', 'leverage', 'settle-leverage', 'start', 'control'];
@@ -18,7 +19,7 @@ export function crossExTradeRequests(service?: CrossExService): TradeRequestStat
   };
 }
 
-export function crossExModule(service?: CrossExService): ExecutorModule {
+export function crossExModule(service?: CrossExService, books = createBookStream()): ExecutorModule {
   function session(request: ModuleRequest) {
     if (request.access !== 'session') throw new ContractError(403, 'read_only', '仅限已登录的页面会话');
     if (!service) throw new ContractError(404, 'not_configured', 'CrossEx 已关闭');
@@ -27,6 +28,14 @@ export function crossExModule(service?: CrossExService): ExecutorModule {
   const http: ModuleHttp = {
     key: 'crossExKoru', enabled: () => Boolean(service),
     routes: [
+      {
+        method: 'GET', path: '/api/crossex/books',
+        handle(request) {
+          session(request);
+          const short = parseShort(request.url.searchParams.get('short'));
+          return { kind: 'sse', start: stream => books.start(short, stream) };
+        },
+      },
       {
         method: 'GET', path: '/api/crossex/state', timeoutMs: 20_000,
         async handle(request) {
@@ -71,6 +80,6 @@ export function crossExModule(service?: CrossExService): ExecutorModule {
   return {
     http, shell: { key: 'crossExKoru', enabled: () => Boolean(service) || undefined },
     configKey: 'crossExKoru', switchKey: 'crossExKoru',
-    ...(service && { run: service.run, beginStop: service.beginStop, busy: service.busy }),
+    ...(service && { run: service.run, beginStop() { service.beginStop(); books.stop(); }, busy: service.busy }),
   };
 }

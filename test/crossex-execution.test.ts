@@ -24,14 +24,14 @@ const subject = 'fixture-session';
 async function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'tp-crossex-'));
   const a: Account = {
-    uid: '42', at: 0, available: '100000', equity: '100000', positions: flat(), openOrders: [], risks: {},
+    uid: '42', at: 0, available: '100000', equity: '100000', initialMargin: '0', positions: flat(), openOrders: [], risks: {},
     leverage: { GATE: '25', BINANCE: '20', OKX: '12' }, openBlocked: null,
   };
   const orders: Order[] = [];
   const flags = {
     now: Date.now(), unknown: false, missing: false, externalLock: false, locked: false, setCalls: 0, setting: 'ok',
     seen: 0, delayed: false, rejectHedge: false, gateFill: '', shortBid: '10.01', stale: false, expired: false,
-    accountAge: 0, onAccount: undefined as (() => Promise<void>) | undefined,
+    accountAge: 0, markAge: 0, dispatchDelay: 0, onAccount: undefined as (() => Promise<void>) | undefined,
     onPause: undefined as ((ms: number) => void) | undefined,
     onPlace: undefined as (() => Promise<void>) | undefined,
     absent: false, hideHistory: false, proofCount: 0, readFailed: false,
@@ -47,7 +47,7 @@ async function fixture(t: TestContext) {
     const bid = venue === 'GATE' ? '9.99' : flags.shortBid, ask = venue === 'GATE' ? '10' : '10.02';
     return {
       venue, at: flags.now - (flags.stale ? 9000 : 0), bid, ask, bids: [[bid, '10000']], asks: [[ask, '10000']],
-      mark: '10', markAt: flags.now, capacity: null, capacityAt: flags.now, capacityError: null,
+      mark: '10', markAt: flags.now - flags.markAge, capacity: null, capacityAt: flags.now, capacityError: null,
       funding: '0', nextFunding: flags.now + 90000, ruleAt: flags.now, error: null,
       rule: { min: '0.1', minNotional: '5', step: '0.1', maxLimit: '50000', maxMarket: '1000', tick: '0.001',
         defaultLeverage: '5', tiers: [{ min: '0', max: '999999', leverage: '25', maintenance: '0.01', deduction: '0' }] },
@@ -104,7 +104,9 @@ async function fixture(t: TestContext) {
         flags.onProof?.(watch);
       },
       async setLeverage(venue, leverage) {
-        guard!();
+        flags.now += flags.dispatchDelay;
+        try { guard!(); }
+        catch { throw new OrderRejected('发送前检查未通过'); }
         flags.setCalls++;
         if (flags.setting === 'reject') throw new OrderRejected('拒绝调整');
         if (flags.setting === 'lost') throw new Error('lost');
@@ -317,6 +319,189 @@ test('CrossEx 杠杆只能逐腿修改，拒绝与结果未知区分，原号重
   await f.tick();
   assert.equal(f.orders.length, 2);
   await assert.rejects(f.send('leverage', config), /当前任务/);
+});
+
+const heldPair = { GATE: '151.8', BINANCE: '-151.8', OKX: '0' };
+const openPair = { qty: '151.8', slice: '151.8', gateLeverage: '5', shortLeverage: '5' };
+async function holding(t: TestContext) {
+  const f = await fixture(t);
+  f.a.leverage = { GATE: '5', BINANCE: '5', OKX: '5' };
+  await f.start(openPair);
+  await f.tick();
+  const state = await f.read();
+  assert.deepEqual(state.owned, heldPair);
+  assert.equal(state.job?.status, 'completed');
+  f.a.available = '502.69';
+  const change = { uid: '42', venue: 'BINANCE', expectedPosition: '-151.8', revision: state.revision, expectedLeverage: '5', leverage: '20' };
+  return { f, change };
+}
+
+test('CrossEx 配对持仓只调 Binance 5→20 倍，写后回读，不动其他腿、订单或归属，调低需补足增量 IM', async t => {
+  const { f, change } = await holding(t);
+  await assert.rejects(f.setup(null), /归属持仓/);
+  const before = f.flags.seen;
+  f.flags.onAccount = async () => {
+    if (f.flags.setCalls === 1) {
+      f.a.initialMargin = '381.777';
+      f.a.available = '730.39';
+    }
+  };
+  const receipt = await f.send('leverage', change, 'raise');
+  assert.match(receipt.message, /BINANCE.*已核实为 20 倍/);
+  assert.equal(f.flags.seen - before, 2);
+  f.flags.onAccount = undefined;
+  await f.send('leverage', change, 'raise');
+  assert.equal(f.flags.setCalls, 1);
+  const state = await f.read();
+  assert.equal(state.pendingLeverage, null);
+  assert.equal(state.leverageBlocked, null);
+  assert.deepEqual(state.account?.leverage, { GATE: '5', BINANCE: '20', OKX: '5' });
+  assert.equal(state.account?.initialMargin, '381.777');
+  assert.equal(state.account?.available, '730.39');
+  assert.deepEqual(state.account?.positions, heldPair);
+  assert.deepEqual(state.owned, heldPair);
+  const lower = { ...change, revision: state.revision, expectedLeverage: '20', leverage: '5' };
+  f.a.available = '227.69';
+  await assert.rejects(f.send('leverage', lower), /可用保证金不足/);
+  assert.equal(f.flags.setCalls, 1);
+  f.a.available = '227.7';
+  await f.send('leverage', lower);
+  assert.equal(f.flags.setCalls, 2);
+  assert.equal(f.a.leverage.BINANCE, '5');
+  assert.equal(f.orders.length, 2);
+});
+
+test('CrossEx 带仓拒绝旧页面、账户与持仓不符、挂单、旧倍数、专属档超限和过期；临发重验标记价', async t => {
+  const { f, change } = await holding(t);
+  await assert.rejects(f.send('leverage', { ...change, revision: undefined, expectedPosition: undefined }), /重新确认杠杆/);
+  await assert.rejects(f.send('leverage', { ...change, expectedPosition: '151.8' }), /重新确认杠杆/);
+  await assert.rejects(f.send('leverage', { ...change, uid: '43' }), /身份/);
+  await assert.rejects(f.send('leverage', { ...change, expectedLeverage: '6' }), /当前杠杆/);
+  f.a.positions.OKX = '0.1';
+  assert.match((await f.read()).leverageBlocked!, /实际持仓/);
+  await assert.rejects(f.send('leverage', change), /外部仓位/);
+  f.a.positions.OKX = '0';
+  f.a.openOrders = [{ ...f.orders[0], status: 'OPEN', terminal: false, filled: '0' }];
+  await assert.rejects(f.send('leverage', change), /挂单/);
+  f.a.openOrders = [];
+  f.a.risks.BINANCE = [
+    { min: '0', max: '1500', leverage: '25', maintenance: '0.01', deduction: '0' },
+    { min: '1500', max: '5000', leverage: '10', maintenance: '0.02', deduction: '15' },
+  ];
+  await assert.rejects(f.send('leverage', change), /风险档位上限/);
+  f.a.risks = {};
+  f.flags.accountAge = 6000;
+  await assert.rejects(f.send('leverage', change), /账户现场已过期/);
+  f.flags.accountAge = 0;
+  f.flags.markAge = 12000;
+  await assert.rejects(f.send('leverage', change), /标记价/);
+  f.flags.markAge = 11999;
+  f.flags.dispatchDelay = 1;
+  const refused = await f.send('leverage', change);
+  assert.match(refused.message, /发送前检查/);
+  assert.equal(f.flags.setCalls, 0);
+  assert.equal((await f.read()).pendingLeverage, null);
+  f.flags.markAge = 0;
+  f.flags.setting = 'reject';
+  await f.send('leverage', { ...change, revision: (await f.read()).revision });
+  assert.equal((await f.read()).pendingLeverage, null);
+  assert.equal(f.flags.setCalls, 1);
+  assert.equal(f.a.leverage.BINANCE, '5');
+});
+
+test('CrossEx 调杠杆禁止执行中、暂停和待核对，平后再开同量同倍数也不得沿用旧确认', async t => {
+  const { f, change } = await holding(t);
+  await f.start({ ...openPair, action: 'close' });
+  await assert.rejects(f.send('leverage', change), /当前任务/);
+  await f.control('pause');
+  await assert.rejects(f.send('leverage', change), /当前任务/);
+  await f.control('resume');
+  await f.tick();
+  f.a.available = '100000';
+  await f.start(openPair);
+  await f.tick();
+  const current = await f.read();
+  assert.deepEqual(current.owned, heldPair);
+  await assert.rejects(f.send('leverage', change), /重新确认杠杆/);
+  await f.start({ ...openPair, action: 'close' });
+  f.flags.rejectHedge = true;
+  await f.tick();
+  const review = await f.read();
+  assert.equal(review.job?.status, 'review');
+  assert.match(review.leverageBlocked!, /残腿/);
+  await assert.rejects(f.send('leverage', { ...change, revision: review.revision }), /当前任务/);
+  assert.equal(f.flags.setCalls, 0);
+});
+
+test('CrossEx 带仓杠杆回执丢失跨重启只回读，实际倍数变动不挡只减平仓，未决不允许加仓和解绑', async t => {
+  const { f, change } = await holding(t);
+  f.flags.setting = 'lost';
+  await f.send('leverage', change, 'original');
+  f.restart();
+  await f.tick();
+  await f.send('leverage', change, 'original');
+  await assert.rejects(f.send('leverage', change), /杠杆变更/);
+  await assert.rejects(f.setup(null), /杠杆变更/);
+  f.a.leverage.BINANCE = '10';
+  f.a.available = '-1';
+  f.a.openBlocked = '禁止开仓';
+  const preview = await f.service.preview({ ...plan, ...openPair, action: 'close' }, subject);
+  assert.equal(preview.plan.shortLeverage, '10');
+  await f.send('start', { previewId: preview.previewId });
+  f.a.leverage.BINANCE = '20';
+  await f.tick(30_000);
+  assert.equal(f.orders.length, 4);
+  assert.ok(f.orders.slice(2).every(o => o.reduceOnly));
+  const closed = await f.read();
+  assert.deepEqual(closed.owned, flat());
+  assert.equal(closed.pendingLeverage?.requestId, 'original');
+  await assert.rejects(f.start(), /杠杆变更/);
+  await assert.rejects(f.setup(null), /杠杆变更/);
+  await f.tick();
+  assert.equal((await f.read()).pendingLeverage, null);
+  assert.equal(f.flags.setCalls, 1);
+});
+
+test('CrossEx 带仓未决自动核实要求同仓同 UID，非目标结果仅在等待期后双读一致才可结清', async t => {
+  for (const auto of [true, false]) {
+    const { f, change } = await holding(t);
+    f.flags.setting = 'lost';
+    await f.send('leverage', change, 'pending');
+    f.restart();
+    f.a.leverage.BINANCE = '20';
+    f.a.uid = 'other';
+    await f.tick();
+    f.a.uid = '42';
+    f.a.positions.GATE = '0';
+    await f.tick(30_000);
+    assert.equal((await f.read()).pendingLeverage?.requestId, 'pending');
+    f.a.positions.GATE = '151.8';
+    if (auto) await f.tick(30_000);
+    else {
+      f.a.leverage.BINANCE = '5';
+      const settle = { uid: '42', pendingRequestId: 'pending', observed: '5', revision: (await f.read()).revision };
+      f.flags.now += 89_999;
+      await assert.rejects(f.send('settle-leverage', settle), /120 秒/);
+      f.flags.now++;
+      await assert.rejects(f.send('settle-leverage', { ...settle, revision: change.revision }), /重新确认杠杆/);
+      for (const change of ['仓位', '倍数']) {
+        f.flags.onPause = () => {
+          if (change === '仓位') f.a.positions.OKX = '-1';
+          else f.a.leverage.BINANCE = '6';
+        };
+        await assert.rejects(f.send('settle-leverage', settle), /实际持仓|实际杠杆/);
+        f.a.positions.OKX = '0';
+        f.a.leverage.BINANCE = '5';
+        assert.equal((await f.read()).pendingLeverage?.requestId, 'pending');
+      }
+      f.flags.onPause = undefined;
+      await f.send('settle-leverage', settle);
+    }
+    const state = await f.read();
+    assert.equal(state.pendingLeverage, null);
+    assert.deepEqual(state.owned, heldPair);
+    assert.equal(f.flags.setCalls, 1);
+  }
 });
 
 test('CrossEx 换钥与解绑须匹配读到的连接版本，旧页和迟到请求不能覆盖同 UID 新密钥或其他账户', async t => {

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
 import { OrderEvidence, OrderRejected } from './client.ts';
-import { D, isFlat, matched, requireCurrent, requireOwned, requirePlan } from './guards.ts';
+import { D, isFlat, matched, requireCurrent, requireLeverageReady, requireOwned, requirePlan } from './guards.ts';
 import { rememberEvidence, validateReport, watchEvidence, type privateReads } from './evidence.ts';
 import { conflict, emptyEvidence, flat, type Book, type Ledger } from './ledger.ts';
 import type { MarketFeed } from './market.ts';
@@ -187,16 +187,21 @@ export async function verifyMissing({ book, now, client, pause }: Runtime, text:
 export async function verifyLeverage({ book, now, client, pause }: Runtime, input: Record<string, unknown>) {
   const { leverage, binding, owned } = book.state;
   if (!leverage || !binding || input.pendingRequestId !== leverage.requestId || input.uid !== binding.uid ||
-    !Number.isSafeInteger(leverage.requestedAt) || now() - leverage.requestedAt < SETTLEMENT_DELAY || !isFlat(owned)) {
+    !Number.isSafeInteger(leverage.requestedAt) || now() - leverage.requestedAt < SETTLEMENT_DELAY) {
     throw conflict('杠杆原号或账户不符，或尚未过 120 秒核实等待期');
+  }
+  const revision = book.revision;
+  if (input.revision !== revision && !(input.revision === undefined && isFlat(owned))) {
+    throw conflict('账户、任务或持仓已变化，请重新确认杠杆');
   }
   const { venue, requestedAt, requestId } = leverage;
   const observed = input.observed;
   if (typeof observed !== 'string' || !/^[1-9]\d{0,2}$/.test(observed)) throw conflict('请先核对实际杠杆');
   const verify = async () => {
     const account = await client().account();
-    requireOwned(book.state, account, now());
-    if (account.at < requestedAt + SETTLEMENT_DELAY || !new D(account.leverage[venue]).eq(observed)) {
+    requireLeverageReady(book.state, account, now());
+    if (book.revision !== revision || book.state.leverage?.requestId !== requestId ||
+        account.at < requestedAt + SETTLEMENT_DELAY || !new D(account.leverage[venue]).eq(observed)) {
       throw conflict('实际杠杆已变化，请重新核对');
     }
     return account.at;

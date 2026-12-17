@@ -25,30 +25,34 @@ async function layout(page, label) {
   }
 }
 
-test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、残腿核对和陈旧保护，1280 / 390', async t => {
-  const browser = await launchBrowser();
+async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' }) {
   const positions = { GATE: '0', BINANCE: '0', OKX: '0' };
-  const leverage = { GATE: '25', BINANCE: '20', OKX: '12' };
-  const orders = [];
-  let service, stale = false, skipHedge = false, accountOffline = false;
+  const orders = [], changes = [];
+  const flags = { stale: false, skipHedge: false, accountOffline: false, available: '100000', initialMargin: '0' };
+  let service;
   const site = await serve(t, h => {
     service = openCrossEx({
       dir: h.dir, assertWriter() {}, holdLocks: async () => ({ release() {} }),
-      market: { read: async short => ({ gate: quote('GATE', Date.now()), short: quote(short, Date.now() - (stale ? 8000 : 0)) }) },
+      market: { read: async short => ({ gate: quote('GATE', Date.now()), short: quote(short, Date.now() - (flags.stale ? 8000 : 0)) }) },
       clientFactory: (_credentials, _fetch, guard) => ({
         async account() {
-          if (accountOffline) throw new Error('offline');
-          return { at: Date.now(), uid: '31415', available: '100000', equity: '100000',
+          if (flags.accountOffline) throw new Error('offline');
+          return { at: Date.now(), uid: '31415', available: flags.available, initialMargin: flags.initialMargin, equity: '100000',
             leverage: { ...leverage }, positions: { ...positions }, risks: {}, openOrders: [], openBlocked: null };
         },
         async history() {
           return { orders, trades: orders.filter(o => o.filled !== '0').map(o => ({ ...o, qty: o.filled })) };
         },
-        async setLeverage(venue, next) { guard(); leverage[venue] = next; },
+        async setLeverage(venue, next) {
+          guard();
+          changes.push([venue, next]);
+          leverage[venue] = next;
+          flags.afterChange?.();
+        },
         async place(intent) {
           guard();
           const id = String(orders.length + 1);
-          const filled = skipHedge && intent.venue !== 'GATE' ? '0' : intent.qty;
+          const filled = flags.skipHedge && intent.venue !== 'GATE' ? '0' : intent.qty;
           positions[intent.venue] = String(Number(positions[intent.venue]) + Number(filled) * (intent.side === 'BUY' ? 1 : -1));
           orders.push({ ...intent, id, filled, average: filled === '0' ? null : intent.price, at: Date.now(),
             status: filled === '0' ? 'CANCELLED' : 'FILLED', terminal: true });
@@ -64,6 +68,12 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
       tradeRequests: { crossex: crossExTradeRequests(service) },
     };
   });
+  return { site, service, positions, orders, changes, flags };
+}
+
+test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、残腿核对和陈旧保护，1280 / 390', async t => {
+  const browser = await launchBrowser();
+  const { site, service, positions, orders, flags } = await tradingSite(t);
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
   const button = name => page.getByRole('button', { name, exact: true });
@@ -93,9 +103,15 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
   await confirm('确认连接');
   await page.getByText('Gate CrossEx · UID 31415').waitFor();
   await page.getByLabel('目标倍数').fill('50');
+  await page.getByText(/目标杠杆超过当前风险档位上限/).waitFor();
+  assert.ok(await button('修改杠杆').isDisabled());
+  // The unselected, empty short uses its own server-side tier and the verified refusal hint.
+  await page.getByLabel('调整实盘杠杆').selectOption('OKX');
+  await page.getByLabel('目标倍数').fill('50');
   await click('修改杠杆');
   await confirm('确认修改杠杆');
-  await page.getByText(/请检查当前风险档位和首档杠杆上限/).waitFor();
+  await page.getByText(/已被拒绝.*目标杠杆超过当前风险档位上限/).waitFor();
+  await page.getByLabel('调整实盘杠杆').selectOption('GATE');
   await page.getByLabel('目标倍数').fill('21');
   await click('修改杠杆');
   await confirm('确认修改杠杆');
@@ -133,14 +149,14 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
   // Remaining margin is based on the live job, independent of the editable 2,000-share draft.
   await page.getByText(/本任务剩余 1000 股，含缓冲所需保证金 1,016\.68 USDT/).waitFor();
   assert.equal(await page.getByText(/草稿开仓估算|实际持仓与本次建仓进度不一致/).count(), 0);
-  accountOffline = true;
+  flags.accountOffline = true;
   await refresh();
   await page.getByText(/未核实前不能继续执行/).waitFor();
   assert.equal(await page.getByText(/本任务剩余/).count(), 0);
   assert.ok(await button('继续执行').isDisabled());
   assert.ok(await button('停止任务').isEnabled());
   assert.equal(await page.getByText(/已按原号/).count(), 0);
-  accountOffline = false;
+  flags.accountOffline = false;
   await refresh();
   await click('继续执行');
   await page.getByRole('dialog').getByText(/账户 31415 · 每腿剩余 1000 股/).waitFor();
@@ -175,16 +191,16 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
   assert.ok(orders.slice(4).every(o => o.reduceOnly));
   assert.equal(positions.GATE, '1000');
   await click('填入平仓计划');
-  stale = true;
+  flags.stale = true;
   await refresh();
   await page.getByText(/盘口缺失或过期/).first().waitFor();
   assert.ok(await button('预览实盘平仓').isDisabled());
-  stale = false;
+  flags.stale = false;
   await refresh();
   await click('单次');
   await page.getByLabel('最低价差', { exact: false }).fill('-60');
   await start('平仓');
-  skipHedge = true;
+  flags.skipHedge = true;
   await service.tick();
   await refresh();
   await page.getByText(/空头残腿 1000 股/).waitFor();
@@ -197,6 +213,70 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
   assert.equal(await page.evaluate(() => JSON.stringify([sessionStorage, localStorage]).includes('fixture-secret')), false);
 });
 
+test('CrossEx 带仓只调 Binance 5× 到 20×，旧确认不派发，低保证金禁止下调，1280 / 390', async t => {
+  const leverage = { GATE: '5', BINANCE: '5', OKX: '5' };
+  const { site, service, positions, orders, changes, flags } = await tradingSite(t, leverage);
+  const send = (op, data) => service.command(op, { requestId: 'seed-' + op, confirm: true, ...data }, 'fixture');
+  const snapshot = () => service.state('BINANCE');
+  await send('setup', { credentials: { key: 'fixture-key', secret: 'fixture-secret' }, bindingVersion: (await snapshot()).bindingVersion });
+  const { previewId } = await service.preview({
+    action: 'open', short: 'BINANCE', qty: '151.8', slice: '151.8', intervalSec: 15, slippageBps: '5',
+    spreadBps: '-50', capital: '100000', gateLeverage: '5', shortLeverage: '5', feeBps: '5', dividend: '0',
+  }, 'fixture');
+  await send('start', { previewId });
+  await service.tick();
+  flags.available = '502.69';
+  flags.initialMargin = '609.477';
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  await page.goto(site.origin + '/#/crossex');
+  const button = name => page.getByRole('button', { name, exact: true });
+  await button('账户与杠杆').click();
+  await page.getByLabel('调整实盘杠杆').selectOption('BINANCE');
+  const target = page.getByLabel('目标倍数');
+  const change = button('修改杠杆');
+  await target.fill('1');
+  await page.getByText(/可用保证金不足以降低杠杆/).waitFor();
+  assert.ok(await change.isDisabled());
+  assert.ok(await button('移除连接').isDisabled());
+  await target.fill('20');
+  await layout(page, '1280-leverage');
+  await change.click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByText(/实仓 -151\.8 股.*5× 调至 20×/).waitFor();
+  // Reconcile the same job at the same size. The dialog must still expire on a new revision.
+  const { job } = await snapshot();
+  await send('control', { jobId: job.id, action: 'reconcile' });
+  const revision = (await snapshot()).revision;
+  flags.initialMargin = '609.49';
+  await page.locator('.cx-setup').getByText('609.49 USDT').waitFor();
+  await button('确认修改杠杆').click();
+  await page.getByText(/账户、任务、持仓或杠杆已变化/).waitFor();
+  assert.deepEqual(changes, []);
+  await page.setViewportSize(mobile);
+  await target.fill('20');
+  await layout(page, '390-leverage');
+  await change.click();
+  await dialog.getByText(/502\.69 USDT/).waitFor();
+  const sent = page.waitForRequest(request => request.url().endsWith('/write/crossex/leverage'));
+  flags.afterChange = () => {
+    flags.initialMargin = '381.777';
+    flags.available = '730.39';
+  };
+  await button('确认修改杠杆').click();
+  const body = (await sent).postDataJSON();
+  assert.equal(body.revision, revision);
+  assert.equal(body.expectedPosition, '-151.8');
+  await page.locator('.cx-setup').getByText(/Binance · 20×/).waitFor();
+  await page.locator('.cx-setup').getByText('381.78 USDT').waitFor();
+  assert.deepEqual(changes, [['BINANCE', '20']]);
+  assert.deepEqual(leverage, { GATE: '5', BINANCE: '20', OKX: '5' });
+  assert.deepEqual(positions, { GATE: '151.8', BINANCE: '-151.8', OKX: '0' });
+  assert.deepEqual((await snapshot()).owned, positions);
+  assert.equal(orders.length, 2);
+});
+
 test('CrossEx 连接换版、原号封存、未决杠杆及查无委托的独立确认', async t => {
   const browser = await launchBrowser();
   let now = Date.now(), service, sent = 0, changed = 0, partial = false, gatePosition = '0';
@@ -207,7 +287,7 @@ test('CrossEx 连接换版、原号封存、未决杠杆及查无委托的独立
       market: { read: async short => ({ gate: quote('GATE', now), short: quote(short, now) }) },
       clientFactory: () => ({
         async account() {
-          return { at: now, uid: '123', available: '100000', equity: '100000',
+          return { at: now, uid: '123', available: '100000', initialMargin: '0', equity: '100000',
             leverage: { GATE: '25', BINANCE: '20', OKX: '12' }, positions: { GATE: gatePosition, BINANCE: '0', OKX: '0' },
             risks: {}, openOrders: [], openBlocked: null };
         },

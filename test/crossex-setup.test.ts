@@ -36,7 +36,7 @@ function fixture(t: TestContext) {
       async account() {
         flags.onAccount?.();
         return {
-          uid: flags.uid, at: Date.now(), available: '100000', equity: '100000', positions: flat(), openOrders: [], risks: {},
+          uid: flags.uid, at: Date.now(), available: '100000', equity: '100000', initialMargin: '0', positions: flat(), openOrders: [], risks: {},
           leverage: { GATE: '25', BINANCE: '20', OKX: '12' }, openBlocked: null,
         };
       },

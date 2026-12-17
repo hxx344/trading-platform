@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  availableToClose, canArchiveMissing, canSettleLeverage, confirmedRefusal, DEFAULT_DRAFT, ownershipError,
+  availableToClose, canArchiveMissing, canSettleLeverage, confirmedRefusal, DEFAULT_DRAFT, leverageDraft, ownershipError,
   refusalHint, resumeScope, summary, toClose, toPlan,
 } from '../src/crossex-form.ts';
 
@@ -62,18 +62,48 @@ test('平仓使用本模块等股数量，残腿和外部持仓均不可用作�
   }
 });
 
-test('人工核实未决杠杆与委托须有新鲜现场，空仓单独核对，24 小时后不能归档', () => {
+test('杠杆确认绑定账本版本和该腿有符号股数，检查专属上限和降杠杆增量，不借用其他空腿行情', () => {
   const now = 1800000000000;
-  const account = { at: now, openOrders: [], positions: { GATE: '0', BINANCE: '0', OKX: '0' }, leverage: { GATE: '21' } };
-  const state = { account, absentAfter: now, pendingFill: '0', pendingLeverage: { requestedAt: now - 120000, venue: 'GATE', target: '25' },
+  const owned = { GATE: '151.8', BINANCE: '-151.8', OKX: '0' };
+  const tiers = [{ min: '0', max: '10000', leverage: '25' }];
+  const short = { venue: 'BINANCE', mark: '10', markAt: now, ruleAt: now, rule: { tiers } };
+  const account = { uid: '42', at: now, available: '502.69', openOrders: [], positions: owned,
+    leverage: { GATE: '5', BINANCE: '5', OKX: '5' }, risks: { BINANCE: [{ ...tiers[0], leverage: '20' }] } };
+  const state = { revision: 9, owned, leverageBlocked: null, market: { ...market, short }, account };
+  const draft = (target, patch = {}) => leverageDraft({ ...state, ...patch }, 'BINANCE', target, now);
+  assert.deepEqual(draft('20').request, {
+    venue: 'BINANCE', leverage: '20', uid: '42', expectedLeverage: '5', expectedPosition: '-151.8', revision: 9,
+  });
+  assert.match(draft('21').error, /风险档位/);
+  assert.match(draft('1').detail, /1214\.4 USDT/);
+  assert.match(draft('1').error, /可用保证金不足/);
+  assert.ok(draft('2').request);
+  assert.match(draft('20', { market: { ...market, short: { ...short, venue: 'OKX' } } }).error, /切换/);
+  assert.equal(leverageDraft(state, 'OKX', '12', now).request.expectedPosition, '0');
+  for (const patch of [
+    { pendingLeverage: {} }, { leverageBlocked: '请先处理残腿' }, { leverageBlocked: undefined },
+    { revision: undefined }, { account: { ...account, at: now - 6000 } }, { accountError: 'offline' },
+  ]) assert.equal(draft('20', patch).request, null);
+  for (const target of ['0', '5', '1e1', '1.2', '21', '1000']) assert.equal(draft(target).request, null);
+});
+
+test('人工核实未决杠杆允许已核对的持仓，查无委托仍须空仓，24 小时后不能归档', () => {
+  const now = 1800000000000;
+  const account = { uid: '42', at: now, openOrders: [], positions: { GATE: '0', BINANCE: '0', OKX: '0' }, leverage: { GATE: '21' } };
+  const state = { account, absentAfter: now, pendingFill: '0', leverageBlocked: '请先核清在途批次、未决委托和残腿',
     job: { status: 'review', pending: { text: 'test' } } };
+  const settle = { account, revision: 7, leverageBlocked: null, pendingLeverage: { requestedAt: now - 120000, venue: 'GATE', target: '25' } };
+  const held = { ...account, positions: { GATE: '5', BINANCE: '-5', OKX: '0' } };
   assert.ok(canArchiveMissing(state, now));
-  assert.ok(canSettleLeverage(state, now));
+  assert.equal(canArchiveMissing({ ...state, account: held }, now), false);
+  assert.ok(canSettleLeverage(settle, now));
+  assert.ok(canSettleLeverage({ ...settle, account: held }, now));
+  assert.equal(canSettleLeverage({ ...settle, ...state }, now), false);
   for (const patch of [{ account: null }, { accountError: '断源' }, { account: { ...account, at: now - 6000 } }]) {
-    assert.equal(canSettleLeverage({ ...state, ...patch }, now), false);
+    assert.equal(canSettleLeverage({ ...settle, ...patch }, now), false);
     assert.equal(canArchiveMissing({ ...state, ...patch }, now), false);
   }
-  assert.equal(canSettleLeverage({ ...state, pendingLeverage: { ...state.pendingLeverage, requestedAt: now - 119999 } }, now), false);
+  assert.equal(canSettleLeverage({ ...settle, pendingLeverage: { ...settle.pendingLeverage, requestedAt: now - 119999 } }, now), false);
   for (const patch of [
     { absentAfter: null }, { absentAfter: now + 1 }, { absentAfter: now - 86400000 + 120000 },
     { account: { ...account, openOrders: [{}] } }, { account: { ...account, positions: { ...account.positions, OKX: '-0.1' } } },

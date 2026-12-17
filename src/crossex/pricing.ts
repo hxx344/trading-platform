@@ -1,7 +1,7 @@
 // 仅做十进制计算，页面和执行进程共用。委托保护与数量判断都不依赖格式化后的展示值。
 import Decimal from '../vendor/decimal.mjs';
 import type { Market, Quote, Rule, Tier } from './market.ts';
-import type { Account, Plan } from './types.ts';
+import type { Account, Plan, Venue } from './types.ts';
 
 export interface Trade {
   gateVwap: string; shortVwap: string; spreadBps: string; gross: string; fee: string;
@@ -138,6 +138,35 @@ const orderIM = (value: Decimal, leverage: Decimal) => value.div(leverage).plus(
 const positionIM = (value: Decimal, leverage: Decimal) => value.div(leverage).plus(value.times(reserve));
 const positionMM = (value: Decimal, tier: Tier) =>
   value.times(tier.maintenance).minus(tier.deduction).plus(value.times(reserve));
+
+export function leverageCheck(market: Market, account: Account, venue: Venue, target: string, now: number): {
+  error: string | null; maxLeverage: string | null; additionalIM: string | null;
+} {
+  const deny = (error: string, maxLeverage: string | null = null) => ({ error, maxLeverage, additionalIM: null });
+  const quote = venue === 'GATE' ? market.gate : market.short;
+  if (quote.venue !== venue) return deny('请先切换到目标合约对应的空腿行情');
+  if (account.at > now || stale(account.at, now, 6000)) return deny('账户现场已过期，请重新核对');
+  if (!quote.rule || stale(quote.ruleAt, now, 30_000)) return deny('合约规则或风险档位缺失或过期');
+  const shares = new D(account.positions[venue]).abs();
+  let value = new D(0);
+  if (!shares.isZero()) {
+    if (account.openBlocked) return deny('账户保证金率不足，暂不能带仓调整杠杆');
+    if (!quote.mark || !new D(quote.mark).gt(0) || stale(quote.markAt, now, 12_000)) return deny('标记价缺失或过期');
+    value = shares.times(quote.mark);
+  }
+  const tiers = account.risks[venue] ?? quote.rule.tiers;
+  const maxLeverage = tiers[tierAt(tiers, value)]?.leverage;
+  if (!maxLeverage) return deny('实际持仓超出风险档位');
+  if (!/^[1-9]\d{0,2}$/.test(target)) return deny('目标杠杆须为 1 至 999 的整数', maxLeverage);
+  if (!/^[1-9]\d{0,2}$/.test(account.leverage[venue])) return deny('当前杠杆无效，请重新核对', maxLeverage);
+  const current = new D(account.leverage[venue]), next = new D(target);
+  if (next.gt(maxLeverage)) return deny('目标杠杆超过当前风险档位上限', maxLeverage);
+  if (value.isZero() || next.gte(current)) return { error: null, maxLeverage, additionalIM: '0' };
+  // 同一标记价下两次持仓 IM 的费率项抵消。交叉相乘比较，避免循环小数取整影响临界值。
+  const numerator = value.times(current.minus(next)), denominator = current.times(next);
+  const error = new D(account.available).times(denominator).lt(numerator) ? '可用保证金不足以降低杠杆' : null;
+  return { error, maxLeverage, additionalIM: numerator.div(denominator).toFixed() };
+}
 
 // 两腿会先后从挂单变成持仓。各自先取峰值，防止已成交腿的余额占用挤掉对冲腿。
 // 已有仓位按同一标记价扣回，跨档时只扣原档实际占用，不按最终档平均分摊速算额。

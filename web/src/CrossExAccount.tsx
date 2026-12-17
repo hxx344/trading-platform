@@ -1,7 +1,10 @@
 import { useState } from 'react';
 import type { Job, Order, State, Venue } from '../../src/crossex/types.ts';
 import Decimal from '../../src/vendor/decimal.mjs';
-import { availableToClose, canArchiveMissing, canSettleLeverage, num, remainingMargin, resumeScope, summary, toClose, VENUE } from './crossex-form.ts';
+import {
+  availableToClose, canArchiveMissing, canSettleLeverage, leverageBarrier, leverageDraft,
+  num, remainingMargin, resumeScope, summary, toClose, VENUE,
+} from './crossex-form.ts';
 import { Callout, TableEmpty } from './StateViews.tsx';
 import { stamp } from './labels.ts';
 import { Metric } from './CrossExMarket.tsx';
@@ -94,9 +97,9 @@ export function PendingLeverage({ vm, state }: { vm: CrossExVM; state: State }) 
   const pending = state.pendingLeverage;
   if (!pending) return null;
   return <Callout tone="warning">
-    <p>{VENUE[pending.venue]} 杠杆待核实，目标 {pending.target}×，当前 {state.account?.leverage[pending.venue] ?? '—'}×。暂不能开仓、移除连接或再次调整。可更换同一账户的密钥。</p>
+    <p>{VENUE[pending.venue]} 杠杆待核实，目标 {pending.target}×，当前 {state.account?.leverage[pending.venue] ?? '—'}×。暂不能开仓、移除连接或再次调整。可只减平仓或更换同一账户的密钥。</p>
     <div className="toolbar">
-      <span>{stamp(pending.requestedAt + 120000)} 起可在 CrossEx 核实后手动结清。</span>
+      <span>{leverageBarrier(state, vm.now) ?? stamp(pending.requestedAt + 120000) + ' 起可在 CrossEx 核实后手动结清。'}</span>
       <button className="button danger" disabled={vm.busy || vm.unavailable || !canSettleLeverage(state, vm.now)}
         onClick={() => void vm.settleLeverage()}>核实未决杠杆</button>
     </div>
@@ -109,8 +112,10 @@ export function Account({ vm, state }: { vm: CrossExVM; state: State }) {
   const { account } = state;
   // The parent mounts a fresh editor on each binding revision, including same-UID key rotation.
   const [version] = useState(state.bindingVersion);
-  const locked = vm.busyJob || vm.busy || vm.unavailable || hasOwned(state) || !!state.pendingLeverage;
+  const removeLocked = vm.busyJob || vm.busy || vm.unavailable || hasOwned(state) || !!state.pendingLeverage;
   const exposure = account && (account.openOrders.length > 0 || VENUES.some(v => !new Decimal(account.positions[v]).isZero()));
+  const change = leverageDraft(state, venue, value, vm.now);
+  const blocked = vm.unavailable ? '等待服务刷新' : vm.busy ? '正在处理操作，请稍候' : change.error;
   if (!state.configured) return <section className="panel cx-setup">
     <div className="panel-heading"><h2>连接专用 Gate CrossEx 账户</h2></div>
     <div className="panel-body">
@@ -120,16 +125,22 @@ export function Account({ vm, state }: { vm: CrossExVM; state: State }) {
   </section>;
   return <section className="panel cx-setup">
     <div className="panel-heading"><h2>Gate CrossEx · UID {account?.uid ?? '待核实'}</h2>
-      <button className="button secondary" disabled={locked || !!exposure} onClick={() => void vm.setup(null, version)}>移除连接</button>
+      <button className="button secondary" disabled={removeLocked || !!exposure} onClick={() => void vm.setup(null, version)}>移除连接</button>
     </div>
     <div className="panel-body">
       {account && <>
-        <div className="cx-line"><span>账户净值 <b>{num(account.equity, 2)} USDT</b></span><span>可用保证金 <b>{num(account.available, 2)} USDT</b></span><span>读取于 {stamp(account.at)}</span></div>
+        <div className="cx-line">
+          <span>账户净值 <b>{num(account.equity, 2)} USDT</b></span>
+          <span>初始保证金 <b>{num(account.initialMargin, 2)} USDT</b></span>
+          <span>可用保证金 <b>{num(account.available, 2)} USDT</b></span>
+          <span>读取于 {stamp(account.at)}</span>
+        </div>
         <div className="cx-positions">
           {VENUES.map(v => <Metric key={v} name={VENUE[v] + ' · ' + account.leverage[v] + '× · 实仓 / 本模块（股）'} value={account.positions[v] + ' / ' + state.owned[v]} />)}
         </div>
         <form className="cx-config" onSubmit={event => {
           event.preventDefault();
+          if (blocked || !change.request) return;
           void vm.leverage(venue, value);
           setValue('');
         }}>
@@ -137,9 +148,12 @@ export function Account({ vm, state }: { vm: CrossExVM; state: State }) {
             {VENUES.map(v => <option key={v} value={v}>{VENUE[v]} KORU / USDT</option>)}
           </select></label>
           <label>目标倍数<input required inputMode="numeric" value={value} onChange={e => setValue(e.target.value)} maxLength={3} /></label>
-          <button className="button secondary" disabled={locked || !!exposure || !/^[1-9]\d{0,2}$/.test(value) || value === account.leverage[venue]}>修改杠杆</button>
+          <button className="button secondary" disabled={!!blocked || !change.request}>修改杠杆</button>
         </form>
-        <small className="muted">无任务、无挂单且三腿均为空仓时可逐腿修改。正数为多仓，负数为空仓。</small>
+        <div className="cx-line" role="status">
+          {change.detail && <span>{change.detail}</span>}
+          <span className={blocked && value ? 'cx-warn' : 'muted'}>{blocked || '只调整所选合约，不改变持仓股数。'}</span>
+        </div>
       </>}
       <details>
         <summary>更换密钥 · 只允许同一 UID 重新验证，原任务和归属不变</summary>

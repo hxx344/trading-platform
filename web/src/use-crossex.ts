@@ -10,8 +10,8 @@ import {
 import { readAccessDenied } from './live-resource.ts';
 import { useCoarseNow, useLiveResource } from './use-live-resource.ts';
 import {
-  canArchiveMissing, canSettleLeverage, confirmedRefusal, DEFAULT_DRAFT, type Draft, ownershipError,
-  refusalHint, resumeScope, STATE_PATH, summary, toPlan, VENUE,
+  canArchiveMissing, canSettleLeverage, confirmedRefusal, DEFAULT_DRAFT, type Draft, leverageDraft,
+  num, ownershipError, refusalHint, resumeScope, STATE_PATH, summary, toPlan, VENUE,
 } from './crossex-form.ts';
 import type { CalloutTone } from './StateViews.tsx';
 
@@ -34,7 +34,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean) {
   const resource = useLiveResource<State>(path, { onExpired, intervalMs: 2000, timeoutMs: 15000, clearOnError: readAccessDenied });
   const { data: state, receivedAt, refresh, status } = resource;
   const clock = useCoarseNow(1000, receivedAt);
-  const now = state && receivedAt ? state.now + Math.max(0, clock - receivedAt) : clock;
+  const serverNow = (at = Date.now()) => state && receivedAt ? state.now + Math.max(0, at - receivedAt) : at;
+  const now = serverNow(clock);
   const account = state?.account ?? null;
   const job = state?.job;
   const accountId = account?.uid;
@@ -76,8 +77,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean) {
           : draft.action === 'open' && state.pendingLeverage ? '未核实杠杆，请先处理上次调整'
           : draft.action === 'open' && account.openBlocked ? account.openBlocked
             : estimate?.error ?? (estimate?.pricing?.waitForSpread ? null : estimate?.pricing?.errors[0]) ?? null;
-  const latest = useRef({ state, deny, preview: livePreview, unavailable, now });
-  latest.current = { state, deny, preview: livePreview, unavailable, now };
+  const latest = useRef({ state, deny, preview: livePreview, unavailable, now, serverNow });
+  latest.current = { state, deny, preview: livePreview, unavailable, now, serverNow };
 
   // A delayed start/resume response must not block a known job's pause/stop or repaint its newer receipt.
   async function perform(work: () => Promise<void>, stopping = false) {
@@ -179,31 +180,42 @@ export function useCrossEx(onExpired: () => void, retired: boolean) {
   });
 
   const leverage = (venue: Venue, value: string) => perform(async () => {
-    if (!account || busyJob || unavailable || state?.pendingLeverage || !/^[1-9]\d{0,2}$/.test(value)) return;
-    const question = '将 CrossEx 账户 ' + account.uid + ' 的 ' + VENUE[venue] + ' KORU/USDT 杠杆从 ' +
-      account.leverage[venue] + '× 调至 ' + value + '×。此操作修改交易所设置，只影响当前合约。';
+    if (!state || !account || unavailable) return;
+    const { request, error, detail } = leverageDraft(state, venue, value, serverNow());
+    if (!request) throw new Error(error ?? '请核对最新账户和杠杆');
+    const question = [
+      'CrossEx 账户 ' + request.uid + ' · ' + VENUE[venue] + ' KORU/USDT',
+      '实仓 ' + request.expectedPosition + ' 股，杠杆从 ' + request.expectedLeverage + '× 调至 ' + value + '×。',
+      detail, '当前可用保证金 ' + num(account.available, 4) + ' USDT。',
+      '只修改该合约的交易所杠杆，不改变持仓股数。实际保证金以交易所回读为准。',
+    ].filter(Boolean).join('\n');
     if (!await dialog.confirm(question, { title: '修改实盘杠杆', confirmLabel: '确认修改杠杆', tone: 'danger' })) return;
-    if (latest.current.unavailable || latest.current.state?.account?.uid !== account.uid ||
-        latest.current.state.pendingLeverage || latest.current.state.bindingVersion !== state?.bindingVersion ||
-        latest.current.state.account.leverage[venue] !== account.leverage[venue]) throw new Error('账户或杠杆已变化，请重新核对');
-    await write('leverage', { venue, leverage: value, uid: account.uid, expectedLeverage: account.leverage[venue] });
+    const current = latest.current;
+    const fresh = current.state && leverageDraft(current.state, venue, value, current.serverNow());
+    if (current.unavailable || current.state?.bindingVersion !== state.bindingVersion ||
+        fresh?.request?.uid !== request.uid || fresh.request.revision !== request.revision ||
+        fresh.request.expectedPosition !== request.expectedPosition || fresh.request.expectedLeverage !== request.expectedLeverage) {
+      throw new Error(fresh?.error ?? '账户、任务、持仓或杠杆已变化，请重新确认');
+    }
+    await write('leverage', request);
   });
 
   const settleLeverage = () => perform(async () => {
     const pending = state?.pendingLeverage;
-    if (unavailable || !pending || !account || !canSettleLeverage(state, now)) return;
+    if (unavailable || !pending || !account || !canSettleLeverage(state, serverNow())) return;
     const { venue, target, requestId } = pending;
     const observed = account.leverage[venue];
-    const prompt = '账户 ' + account.uid + ' 的 ' + VENUE[venue] + ' KORU/USDT 目标 ' + target + '×，当前读数 ' +
+    const prompt = '账户 ' + account.uid + ' 的 ' + VENUE[venue] + ' KORU/USDT 实仓 ' + account.positions[venue] + ' 股，目标 ' + target + '×，当前读数 ' +
       observed + '×。\n仅在已到 CrossEx 核实最终杠杆，确认原请求不再执行后继续。将按现场结果结清原号，不再修改杠杆。\n原号 ' + requestId;
     if (!await dialog.confirm(prompt, { title: '核实未决杠杆', confirmLabel: '确认按现场杠杆结清', tone: 'danger' })) return;
     const current = latest.current;
-    if (current.unavailable || current.state?.bindingVersion !== state.bindingVersion ||
+    if (current.unavailable || current.state?.bindingVersion !== state.bindingVersion || current.state.revision !== state.revision ||
         current.state.pendingLeverage?.requestId !== requestId || current.state.account?.uid !== account.uid ||
-        current.state.account.leverage[venue] !== observed || !canSettleLeverage(current.state, current.now)) {
-      throw new Error('账户或实际杠杆已变化，请重新核对');
+        current.state.account.positions[venue] !== account.positions[venue] ||
+        current.state.account.leverage[venue] !== observed || !canSettleLeverage(current.state, current.serverNow())) {
+      throw new Error('账户、任务、持仓或实际杠杆已变化，请重新核对');
     }
-    await write('settle-leverage', { pendingRequestId: requestId, uid: account.uid, observed });
+    await write('settle-leverage', { pendingRequestId: requestId, uid: account.uid, observed, revision: state.revision });
   });
 
   const seal = (operation: string, requestId: string) => perform(async () => {

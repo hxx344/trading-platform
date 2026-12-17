@@ -177,7 +177,7 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
   const imRate = amount(account.initial_margin_rate);
   const mmRate = amount(account.maintenance_margin_rate);
   const result: Account = {
-    at, uid: user, equity: amount(account.margin_balance), available: amount(account.available_margin),
+    at, uid: user, equity: amount(account.margin_balance), initialMargin: initial, available: amount(account.available_margin),
     leverage: {
       GATE: amount(leverage[symbol('GATE')], 'positive'),
       BINANCE: amount(leverage[symbol('BINANCE')], 'positive'),

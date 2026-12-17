@@ -1,5 +1,5 @@
 import type { Account, Plan, ShortVenue, State, Venue } from '../../src/crossex/types.ts';
-import { pricePlan, qtyForAmount } from '../../src/crossex/pricing.ts';
+import { leverageCheck, pricePlan, qtyForAmount } from '../../src/crossex/pricing.ts';
 import Decimal from '../../src/vendor/decimal.mjs';
 
 export const VENUE: Record<Venue, string> = { GATE: 'Gate', BINANCE: 'Binance', OKX: 'OKX' };
@@ -17,7 +17,6 @@ const refusalHints = new Map([
   ['暂停后任务已变化，请重新确认继续执行', '暂停后任务已更新，请核实最新进度再继续。'],
   ['当前杠杆已变化，请重新核对', '当前杠杆已变，请核对最新倍数。'],
   ['实际杠杆已变化，请重新核对', '杠杆读数已变，请重新核对。'],
-  ['无有效档位或目标杠杆超过首档上限', '请检查当前风险档位和首档杠杆上限。'],
   ['预览失效，请重新核对账户和计划', '预览已失效，请重新预览。'],
   ['等待当前批次完成', '请等待当前批次完成再核对。'],
   ['成交或任务刚有变化，请等待至少 10 秒再交接', '请在最后一次任务变化 10 秒后再交接。'],
@@ -25,6 +24,11 @@ const refusalHints = new Map([
   ['无法完整证明原委托未创建，请保留原号并继续核对', '委托查无证据不足，请继续核对原号。'],
   ['委托结果未确认，请按原编号核对，未重发', '委托结果仍未确认，请继续核对原号。'],
 ]);
+for (const message of [
+  '账户、任务或持仓已变化，请重新确认杠杆', '请先切换到目标合约对应的空腿行情', '账户现场已过期，请重新核对',
+  '合约规则或风险档位缺失或过期', '标记价缺失或过期', '账户保证金率不足，暂不能带仓调整杠杆', '实际持仓超出风险档位',
+  '目标杠杆须为 1 至 999 的整数', '当前杠杆无效，请重新核对', '目标杠杆超过当前风险档位上限', '可用保证金不足以降低杠杆',
+]) refusalHints.set(message, message + '。');
 export function refusalHint(status: number, code: string | undefined, text: string) {
   return status === 409 && code === 'precondition_failed' ? refusalHints.get(text) : undefined;
 }
@@ -65,11 +69,41 @@ export function ownershipError(state: State, plan: Plan) {
   return null;
 }
 
+export function leverageBarrier(state: State, now: number) {
+  const { account, leverageBlocked, revision } = state;
+  // The executor checks ownership, residuals and outstanding jobs/orders on this exact revision.
+  if (leverageBlocked !== null || !Number.isSafeInteger(revision) || revision < 0) {
+    return leverageBlocked || '尚未核实账户和任务，请刷新';
+  }
+  if (!account?.uid || state.accountError) return '等待有效的账户快照';
+  if (!Number.isSafeInteger(account.at) || now < account.at || now >= account.at + 6000) return '账户现场已过期，请重新核对';
+  return null;
+}
+
+export function leverageDraft(state: State, venue: Venue, target: string, now: number) {
+  const { account, market, revision } = state;
+  const blocked = state.pendingLeverage ? '请先核实上次杠杆调整' : leverageBarrier(state, now);
+  if (!account || blocked) return { error: blocked, detail: '', request: null };
+  const expectedPosition = account.positions[venue], expectedLeverage = account.leverage[venue];
+  // A flat, unselected short has no quote on this page. Keep its original server-side tier check.
+  const offscreen = venue !== 'GATE' && venue !== market.short.venue && new Decimal(expectedPosition).isZero();
+  const check = offscreen
+    ? { error: /^[1-9]\d{0,2}$/.test(target) ? null : '目标杠杆须为 1 至 999 的整数', maxLeverage: null, additionalIM: null }
+    : leverageCheck(market, account, venue, target, now);
+  const error = check.error ?? (expectedLeverage === target ? '目标倍数与当前杠杆相同' : null);
+  const detail = [
+    offscreen ? '空仓，提交时核对首档上限' : check.maxLeverage && '当前档位上限 ' + check.maxLeverage + '×',
+    check.additionalIM && check.additionalIM !== '0' &&
+      '预计新增初始保证金 ' + new Decimal(check.additionalIM).toDecimalPlaces(4, Decimal.ROUND_CEIL).toFixed() + ' USDT',
+  ].filter(Boolean).join(' · ');
+  const request = error ? null : { venue, leverage: target, uid: account.uid, expectedLeverage, expectedPosition, revision };
+  return { error, detail, request };
+}
+
 export function canSettleLeverage(state: State, now: number) {
   const { pendingLeverage, account } = state;
-  return !!pendingLeverage && !!account && account.at >= pendingLeverage.requestedAt + 120000 &&
-    !state.accountError && now >= account.at && now < account.at + 6000 && account.openOrders.length === 0 &&
-    (Object.keys(VENUE) as Venue[]).every(v => new Decimal(account.positions[v]).isZero()) &&
+  return !!pendingLeverage && !!account && !leverageBarrier(state, now) &&
+    account.at >= pendingLeverage.requestedAt + 120000 &&
     !!account.leverage[pendingLeverage.venue];
 }
 

@@ -4,13 +4,14 @@ import { conflict, venues, type Ledger } from './ledger.ts';
 import type { Account, Plan, ShortVenue, Venue } from './types.ts';
 
 export const D = Decimal.clone({ precision: 64 });
+export const active = (s: Ledger) => s.inBatch || !!s.job?.pending || ['running', 'review', 'paused'].includes(s.job?.status ?? '');
 export const isFlat = (positions: Record<Venue, string>) => venues.every(venue => new D(positions[venue]).isZero());
 export const matched = (positions: Record<Venue, string>, short: ShortVenue) =>
   new D(positions.GATE).gte(0) && new D(positions.GATE).neg().eq(positions[short])
   && new D(positions[short === 'OKX' ? 'BINANCE' : 'OKX']).isZero();
 
 export function requireCurrent(account: Account, now: number) {
-  if (now - account.at < 0 || now - account.at >= 6000) throw conflict('账户现场已过期，请重新核对');
+  if (!Number.isSafeInteger(account.at) || now - account.at < 0 || now - account.at >= 6000) throw conflict('账户现场已过期，请重新核对');
   if (account.openOrders.length) throw conflict('KORU 仍有挂单，请先核对');
 }
 export function requireOwned(state: Ledger, account: Account, now: number) {
@@ -20,6 +21,17 @@ export function requireOwned(state: Ledger, account: Account, now: number) {
     throw conflict('实际持仓与本模块成交不符，禁止操作外部仓位');
   }
 }
+
+// 调整与核实都须看到专户的完整配对或空仓。只减平仓可改变配对数量，不能沿用调整前的数量。
+export function requireLeverageReady(state: Ledger, account: Account, now: number) {
+  if (state.inBatch || state.job?.pending) throw conflict('请先核清在途批次、未决委托和残腿');
+  if (active(state)) throw conflict('请先完成或停止当前任务，待核对任务须先核实');
+  requireOwned(state, account, now);
+  if (!isFlat(state.owned) && (!state.job || !matched(state.owned, state.job.plan.short))) {
+    throw conflict('两腿持仓不匹配，请先处理残腿');
+  }
+}
+
 export function requirePlan(state: Ledger, account: Account, plan: Plan, now: number, done = '0') {
   requireOwned(state, account, now);
   if (!matched(state.owned, plan.short)) throw conflict('两腿持仓不匹配，请核对空腿场所及残腿');

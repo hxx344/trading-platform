@@ -28,6 +28,7 @@ export interface Account {
   uid: string;
   at: number;
   equity: string;
+  initialMargin: string;
   available: string;
   leverage: Record<Venue, string>;
   positions: Record<Venue, string>;
@@ -100,6 +101,7 @@ export interface State {
   revision: number;
   configured: boolean;
   bindingVersion: string;
+  leverageBlocked: string | null;
   pendingLeverage: { venue: Venue; target: string; requestedAt: number; requestId: string } | null;
   absentAfter: number | null;
   pendingFill: string;

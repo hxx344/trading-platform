@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { createMarket, parseTiers, type Market } from '../src/crossex/market.ts';
-import { checkHedge, pricePlan, qtyForAmount } from '../src/crossex/pricing.ts';
+import { checkHedge, leverageCheck, pricePlan, qtyForAmount } from '../src/crossex/pricing.ts';
 import type { Account, Plan } from '../src/crossex/types.ts';
 
 const gate = 'GATE_FUTURE_KORU_USDT', binance = 'BINANCE_FUTURE_KORU_USDT', okx = 'OKX_FUTURE_KORU_USDT';
@@ -52,7 +52,7 @@ function source() {
     return typeof payload === 'string' ? new Response(payload) : Response.json(payload);
   });
   const account: Account = {
-    uid: '1', at: now, equity: '100000', available: '100000', positions: { GATE: '0', BINANCE: '0', OKX: '0' },
+    uid: '1', at: now, equity: '100000', initialMargin: '0', available: '100000', positions: { GATE: '0', BINANCE: '0', OKX: '0' },
     leverage: { GATE: '25', BINANCE: '20', OKX: '12' }, openBlocked: null, openOrders: [], risks: {},
   };
   return { now, next, feed, calls, payloads, account };
@@ -212,6 +212,63 @@ test('实盘按累计仓位档位、私有杠杆、已成交后的剩余额度�
   assert.match(preview().errors.join(), /实际杠杆/);
   account.openBlocked = '已禁止';
   assert.match(preview().errors.join(), /已禁止/);
+});
+
+test('调杠杆按目标腿标记名义额取专属档，超过边界一个最小单位立即换档，超出末档不退回公开档', async () => {
+  const { account, now, feed } = source();
+  const market = await feed.read('BINANCE', true);
+  account.positions = { GATE: '151.8', BINANCE: '-151.8', OKX: '0' };
+  account.leverage.BINANCE = '5';
+  account.available = '502.69';
+  account.risks.BINANCE = parseTiers([tier(1, 0, 1518, '0.01', 0, 20), tier(2, 1518, 2000, '0.02', 0, 10)]);
+  const check = (target = '20') => leverageCheck(market, account, 'BINANCE', target, now);
+  assert.deepEqual(check(), { error: null, maxLeverage: '20', additionalIM: '0' });
+  market.short.mark = '10.000000000000000000000001';
+  assert.match(check().error!, /风险档位上限/);
+  assert.deepEqual(check('10'), { error: null, maxLeverage: '10', additionalIM: '0' });
+  market.short.mark = '14';
+  assert.match(check('10').error!, /超出风险档位/);
+  delete account.risks.BINANCE;
+  assert.equal(check().error, null);
+  account.openBlocked = '禁止开仓';
+  assert.match(check().error!, /保证金率/);
+});
+
+test('降低杠杆只检查该腿新增持仓 IM，精确到可用保证金末位', async () => {
+  const { account, now, feed } = source();
+  const market = await feed.read('BINANCE', true);
+  account.positions = { GATE: '151.8', BINANCE: '-151.8', OKX: '0' };
+  account.available = '227.699999999999999999999999999999999999';
+  const check = () => leverageCheck(market, account, 'BINANCE', '5', now);
+  assert.match(check().error!, /可用保证金不足/);
+  assert.equal(check().additionalIM, '227.7');
+  account.available = '227.7';
+  assert.equal(check().error, null);
+  assert.match(leverageCheck(market, account, 'GATE', '5', now).error!, /可用保证金不足/);
+});
+
+test('调整杠杆只用所选合约新鲜规则和实仓标记价，空仓首档不依赖盘口与标记价', async () => {
+  const { account, now, feed } = source();
+  const market = await feed.read('OKX', true);
+  const check = (target = '5') => leverageCheck(market, account, 'OKX', target, now);
+  assert.match(leverageCheck(market, account, 'BINANCE', '5', now).error!, /切换/);
+  for (const bad of ['0', '01', '2.5', '1e1', '1000']) assert.match(check(bad).error!, /整数/);
+  market.short.mark = null;
+  market.short.bid = null;
+  account.available = '-1';
+  assert.deepEqual(check(), { error: null, maxLeverage: '20', additionalIM: '0' });
+  assert.match(check('21').error!, /风险档位上限/);
+  account.positions = { GATE: '1', BINANCE: '0', OKX: '-1' };
+  assert.match(check().error!, /标记价/);
+  market.short.mark = '10';
+  market.short.markAt = now - 12000;
+  assert.match(check().error!, /标记价/);
+  market.short.markAt = now;
+  market.short.ruleAt = now - 30000;
+  assert.match(check().error!, /规则/);
+  market.short.ruleAt = now;
+  account.at = now - 6000;
+  assert.match(check().error!, /账户现场已过期/);
 });
 
 test('首腿成交后只校验对冲腿原保护价，不随新行情放宽；换场所或盘口回退均拒绝', async () => {

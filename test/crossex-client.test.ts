@@ -129,6 +129,7 @@ test('CrossEx reads all three actual leverages, signed positions, specific tiers
   const snapshot = await client.account();
   assert.equal(snapshot.uid, '19');
   assert.equal(snapshot.equity, '100000');
+  assert.equal(snapshot.initialMargin, '44000');
   assert.equal(snapshot.available, '56000');
   assert.equal(snapshot.openBlocked, null);
   assert.deepEqual(snapshot.positions, { GATE: '100.3', OKX: '0', BINANCE: '-100.3' });

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { classify, createClient, evidenceRows, OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
 import { readCredentials, saveCredentials, validateCredentials } from '../src/crossex/credentials.ts';
-import { capturePush, privateReads, watchEvidence } from '../src/crossex/evidence.ts';
+import { capturePush, privateReads, validateReport, watchEvidence } from '../src/crossex/evidence.ts';
 import { emptyEvidence, type Book, type PendingEvidence } from '../src/crossex/ledger.ts';
 import type { EvidenceWatch, Intent, Observation, ReadBatch } from '../src/crossex/types.ts';
 
@@ -887,6 +887,24 @@ test('RPI 页面先后于 ACK 或在 ACK 前结束，同号异原号、同原号
     assert.equal(book.evidence.pendingConflict, true);
     batch.finish();
     assert.equal(book.evidence.pendingIdentityConflict, true);
+  }
+});
+
+test('匹配原号时区分显式无效订单号和缺号，先后于 ACK 的无效号均阻止撤单及零成交结清', () => {
+  for (const early of [true, false]) for (const orderId of [999, '000999', '', undefined]) {
+    const invalid = Boolean(orderId);
+    const book = rpiBook();
+    const batch = privateReads(book).begin()!;
+    if (!early) capturePush(book, ack, false);
+    batch.watch.capture([{ ...ack, order_id: orderId }], false);
+    batch.finish();
+    if (early) capturePush(book, ack, false);
+    assert.equal(book.evidence.pendingIdentityConflict, invalid);
+    const settle = () => validateReport(book, {
+      ...maker, id: ack.order_id, at: Number(stamp), filled: '0', average: null, terminal: true, status: 'CANCELLED',
+    });
+    if (invalid) assert.throws(settle, /委托身份/);
+    else assert.doesNotThrow(settle);
   }
 });
 

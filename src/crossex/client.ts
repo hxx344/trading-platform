@@ -428,14 +428,15 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
       conflict = true;
       continue;
     }
-    const idConflict = Boolean(known && !absent(row.order_id) && row.order_id !== known);
+    const fact = observation(row, trade);
+    // A malformed explicit ID on the matching text is not a missing ID. Reject
+    // it before binding too, when there may be no later copy of this row.
+    const idConflict = !absent(row.order_id) && (known ? row.order_id !== known : incremental(intent.tif) && !fact.orderId);
     if (idConflict) {
-      const fact = observation(row, trade);
       seen.push({ conflict: true, ...(incremental(intent.tif) ? { identityConflict: true } : {}), ...(fact.positive ? { positive: true } : {}) });
       conflict = true;
       continue;
     }
-    const fact = observation(row, trade);
     const prices = trade ? [row.price] : [row.executed_avg_price, row.last_executed_price];
     if ((fact.filled && cmp(fact.filled, intent.qty) > 0) || prices.some(value => {
       if (absent(value)) return false;

@@ -337,7 +337,7 @@ test('路径 A 净收益扣减现货/指数贴水基差，升水不虚增收益�
     nowMs, notionalLeg1Usd: 1000, binanceTakerFeeBp: 4, hlTakerFeeBp: 4.5, maxQuoteAgeMs: 25_000, exitHoldMinutes: 15,
   };
 
-  // 1. 缺 indexPrice：保持 entryBasisBp = 0 向后兼容
+  // 1. 缺 indexPrice：保持 entryBasisBp = 0、notionalLeg2Usd = 3000 向后兼容
   const qNoIndex: ExDivEventQuote = {
     eventId: koru.id, fetchedAt: nowMs, stale: false, error: null,
     leg1: makeLegQuote({ symbol: 'KORUUSDT', mid: 5.8, receivedAt: nowMs }),
@@ -345,8 +345,9 @@ test('路径 A 净收益扣减现货/指数贴水基差，升水不虚增收益�
   };
   const pNoIndex = computeEventPricing(koru, qNoIndex, opts);
   assert.equal(pNoIndex.entryBasisBp, 0);
+  assert.equal(pNoIndex.notionalLeg2Usd, 3000);
 
-  // 2. 永续相对指数贴水（indexPrice 6.00 > mid 5.80）：entryBasisBp = (6.00 - 5.80) / 5.80 * 10000 ≈ 344.83 bp，且净收益精确扣减该基差
+  // 2. 永续相对指数贴水（indexPrice 6.00 > mid 5.80）：entryBasisBp ≈ 344.83 bp，二腿有效比例按指数价放大
   const qDiscount: ExDivEventQuote = {
     ...qNoIndex,
     leg1: makeLegQuote({ symbol: 'KORUUSDT', mid: 5.8, indexPrice: 6.0, receivedAt: nowMs }),
@@ -354,15 +355,73 @@ test('路径 A 净收益扣减现货/指数贴水基差，升水不虚增收益�
   };
   const pDiscount = computeEventPricing(koru, qDiscount, opts);
   const expectedBasis = Number((((6.0 - 5.8) / 5.8) * 10_000).toFixed(2));
+  const effRatioDiscount = 3 * (6.0 / 5.8);
   assert.equal(pDiscount.entryBasisBp, expectedBasis);
-  assert.ok(Math.abs((pNoIndex.netYieldLeg1Bp - pDiscount.netYieldLeg1Bp) - expectedBasis) < 0.05);
+  assert.equal(pDiscount.notionalLeg2Usd, Math.round(1000 * effRatioDiscount * 100) / 100);
+  assert.equal(pDiscount.feeCostLeg1Bp, Number((2 * 4 * (1 + effRatioDiscount)).toFixed(2)));
+  assert.ok(pDiscount.feeCostLeg1Bp > pNoIndex.feeCostLeg1Bp);
+  assert.ok(
+    Math.abs(
+      pDiscount.netYieldLeg1Bp
+      - (pDiscount.grossDividendLeg1Bp - pDiscount.feeCostLeg1Bp - pDiscount.slippageCostLeg1Bp - pDiscount.fundingCostLeg1Bp - pDiscount.entryBasisBp),
+    ) < 0.05,
+  );
 
-  // 3. 永续相对指数升水（indexPrice 5.70 < mid 5.80）：entryBasisBp 钳制为 0，不虚增净收益
+  // 3. 永续相对指数升水（indexPrice 5.70 < mid 5.80）：entryBasisBp 钳制为 0，不产生负贴水虚增；二腿有效名义按指数价同比微缩
   const qPremium: ExDivEventQuote = {
     ...qNoIndex,
     leg1: makeLegQuote({ symbol: 'KORUUSDT', mid: 5.8, indexPrice: 5.7, receivedAt: nowMs }),
   };
   const pPremium = computeEventPricing(koru, qPremium, opts);
+  const effRatioPremium = 3 * (5.7 / 5.8);
   assert.equal(pPremium.entryBasisBp, 0);
-  assert.equal(pPremium.netYieldLeg1Bp, pNoIndex.netYieldLeg1Bp);
+  assert.equal(pPremium.notionalLeg2Usd, Math.round(1000 * effRatioPremium * 100) / 100);
+  assert.equal(pPremium.feeCostLeg1Bp, Number((2 * 4 * (1 + effRatioPremium)).toFixed(2)));
+});
+
+test('B-P2-3: 路径 A 深贴水下按双腿指数价换算二腿有效比例、手续费、滑点、资金费与基差', () => {
+  const seeds = buildSeedEvents(1_000_000);
+  const koruBase = seeds.find(e => e.id === 'seed-a-koru-ewy-2026-12-29')!;
+  const koru = { ...koruBase, leg1: { ...koruBase.leg1, dividendUsd: 0.6 } };
+  const nowMs = koru.cutoffUtcMs - 24 * 3_600_000;
+  const opts = {
+    nowMs, notionalLeg1Usd: 1000, binanceTakerFeeBp: 4, hlTakerFeeBp: 4.5, maxQuoteAgeMs: 25_000, exitHoldMinutes: 15,
+  };
+
+  // 无 indexPrice 对照组
+  const qBase: ExDivEventQuote = {
+    eventId: koru.id, fetchedAt: nowMs, stale: false, error: null,
+    leg1: makeLegQuote({ symbol: 'KORUUSDT', mid: 5.0, fundingRate: 0, receivedAt: nowMs }),
+    leg2: makeLegQuote({ symbol: 'EWYUSDT', mid: 122.0, fundingRate: 0.0005, receivedAt: nowMs }),
+  };
+  const pBase = computeEventPricing(koru, qBase, opts);
+  assert.equal(pBase.notionalLeg2Usd, 3000);
+  assert.equal(pBase.totalNotionalUsd, 4000);
+  assert.equal(pBase.feeCostLeg1Bp, 32);
+
+  // 深贴水：KORU mid=5.0 / index=6.0（贴水 2000 bp），EWY mid=122.0 / index=120.0
+  // effectiveRatio = 3 * (6.0 / 5.0) * (122.0 / 120.0) = 3.66
+  const qDeep: ExDivEventQuote = {
+    ...qBase,
+    leg1: makeLegQuote({ symbol: 'KORUUSDT', mid: 5.0, indexPrice: 6.0, fundingRate: 0, receivedAt: nowMs }),
+    leg2: makeLegQuote({ symbol: 'EWYUSDT', mid: 122.0, indexPrice: 120.0, fundingRate: 0.0005, receivedAt: nowMs }),
+  };
+  const pDeep = computeEventPricing(koru, qDeep, opts);
+  const effRatio = 3 * (6.0 / 5.0) * (122.0 / 120.0);
+  assert.equal(pDeep.notionalLeg2Usd, Math.round(1000 * effRatio * 100) / 100);
+  assert.equal(pDeep.totalNotionalUsd, Math.round(1000 * (1 + effRatio) * 100) / 100);
+  assert.equal(pDeep.entryBasisBp, 2000);
+  assert.equal(pDeep.feeCostLeg1Bp, Number((2 * 4 * (1 + effRatio)).toFixed(2)));
+  assert.ok(pDeep.slippageCostLeg1Bp > pBase.slippageCostLeg1Bp);
+  // 资金费：仅二腿有正资金费（多单付费），按 effectiveRatio / ratio = 3.66 / 3 精确放大
+  assert.ok(Math.abs(pDeep.fundingCostLeg1Bp - pBase.fundingCostLeg1Bp * (effRatio / 3)) < 0.05);
+
+  // 缺 leg2.indexPrice 时降级使用 ratio * (leg1.indexPrice / leg1Price) = 3.6
+  const qLeg1IndexOnly: ExDivEventQuote = {
+    ...qBase,
+    leg1: makeLegQuote({ symbol: 'KORUUSDT', mid: 5.0, indexPrice: 6.0, fundingRate: 0, receivedAt: nowMs }),
+  };
+  const pLeg1Only = computeEventPricing(koru, qLeg1IndexOnly, opts);
+  assert.equal(pLeg1Only.notionalLeg2Usd, 3600);
+  assert.equal(pLeg1Only.feeCostLeg1Bp, Number((2 * 4 * (1 + 3.6)).toFixed(2)));
 });

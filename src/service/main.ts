@@ -1475,11 +1475,26 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
       if (lateLeaseLoss) {
         try { notifier.notify(`【停止期间写入租约失效】${lateLeaseLoss}`, 'service-fault'); } catch { /* best effort */ }
       }
-      // 先排空 Apyx 与除息套利在途委托，确保停机撤单/故障告警赶在 notifier.flush() 前发出且数据库仍打开；
-      // 全部停机清理步骤独立异常隔离，防止任一模块抛错跳过后续模块关闭与锁释放。
+      // 先并发排空 Apyx 与除息套利在途委托，避免双模块停机串行耗时逼近 TimeoutStopSec=30，
+      // 确保停机撤单/故障告警赶在 notifier.flush() 前发出且数据库仍打开；全部停机清理步骤独立异常隔离。
       await runIsolatedShutdownSteps([
-        { label: 'apyx.drain', run: () => apyx?.drain() },
-        { label: 'exdivArb.drain', run: () => exdivArb?.drain() },
+        {
+          label: 'apyx.drain + exdivArb.drain',
+          run: async () => {
+            const drains: ReadonlyArray<{ label: string; run: () => unknown }> = [
+              { label: 'apyx.drain', run: () => apyx?.drain() },
+              { label: 'exdivArb.drain', run: () => exdivArb?.drain() },
+            ];
+            const settled = await Promise.allSettled(drains.map(d => Promise.resolve().then(() => d.run())));
+            for (let i = 0; i < settled.length; i++) {
+              const res = settled[i]!;
+              if (res.status === 'rejected') {
+                const msg = res.reason instanceof Error ? res.reason.message : String(res.reason);
+                process.stderr.write(`停机清理 ${drains[i]!.label} 失败：${msg}\n`);
+              }
+            }
+          },
+        },
         { label: 'capYt.close', run: () => capYt?.close() },
         { label: 'tokenRegime.close', run: () => tokenRegime?.close() },
         { label: 'fundingArb.close', run: () => fundingArb?.close() },

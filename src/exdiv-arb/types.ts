@@ -269,6 +269,8 @@ export interface ExDivJob {
   status: ExDivJobStatus;
   notionalLeg1Usd: number;
   message: string | null;
+  /** 开仓任务受理时预览记录的二腿指数价（如路径 A EWYUSDT），供核单恢复合仓还原 initialLeg2NotionalUsd。 */
+  openLeg2IndexPrice?: number;
   /** 平仓任务受理时该仓的剩余量，核单按此基数扣累计成交，避免重复扣减。 */
   closeStart?: { leg1Qty: string; leg2Qty: string };
   /** 仅 EWY 单腿调仓任务受理时的起始基线，核单/结算/恢复均按此基数重算以确保幂等。 */

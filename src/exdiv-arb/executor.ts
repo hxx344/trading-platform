@@ -58,6 +58,7 @@ interface CheckedRebalancePreview {
   event: ExDivEvent;
   settingsRevision: number;
   configRevision: number;
+  quoteValidUntil: number;
   positionHash: string;
   accounts: Partial<Record<ExDivVenue, string>>;
   ewyQuote: ExDivLegQuote;
@@ -485,6 +486,41 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     });
   }
 
+  function mergeOpenPositionIntoPrimary(primary: ExDivPosition, incoming: ExDivPosition, evtRatio: number): ExDivPosition {
+    const mergedLeg1Qty = add(primary.leg1Qty, incoming.leg1Qty);
+    const mergedLeg2Qty = add(primary.leg2Qty, incoming.leg2Qty);
+    const q1Old = Number(primary.leg1Qty);
+    const q1Add = Number(incoming.leg1Qty);
+    const q1Total = Number(mergedLeg1Qty);
+    const q2Old = Number(primary.leg2Qty);
+    const q2Add = Number(incoming.leg2Qty);
+    const q2Total = Number(mergedLeg2Qty);
+    const leg1EntryPrice = q1Total > 0
+      ? (q1Old * primary.leg1EntryPrice + q1Add * incoming.leg1EntryPrice) / q1Total
+      : incoming.leg1EntryPrice;
+    const leg2EntryPrice = q2Total > 0
+      ? (q2Old * primary.leg2EntryPrice + q2Add * incoming.leg2EntryPrice) / q2Total
+      : incoming.leg2EntryPrice;
+    const baseInitLeg2 = primary.initialLeg2NotionalUsd ?? round2(primary.notionalLeg1Usd * evtRatio);
+    const addInitLeg2 = incoming.initialLeg2NotionalUsd ?? round2(q2Add * incoming.leg2EntryPrice);
+    const estimatedPnlUsd = primary.estimatedPnlUsd !== null || incoming.estimatedPnlUsd !== null
+      ? round2((primary.estimatedPnlUsd ?? 0) + (incoming.estimatedPnlUsd ?? 0))
+      : null;
+    return {
+      ...primary,
+      revision: (primary.revision ?? 0) + 1,
+      leg1Qty: mergedLeg1Qty,
+      leg1EntryPrice,
+      leg2Qty: mergedLeg2Qty,
+      leg2EntryPrice,
+      notionalLeg1Usd: round2(q1Total * leg1EntryPrice),
+      initialLeg2NotionalUsd: round2(baseInitLeg2 + addInitLeg2),
+      mergedSlices: (primary.mergedSlices ?? 1) + 1,
+      estimatedPnlUsd,
+      updatedAt: incoming.updatedAt,
+    };
+  }
+
   function finishJob(job: ExDivJob, position: ExDivPosition | null): ExDivPosition | null {
     let finalPos = position;
     let finalJob = job;
@@ -501,41 +537,11 @@ export function createExDivEngine(options: ExDivEngineOptions) {
           leg2Symbol: position.leg2Symbol,
           leg2Side: position.leg2Side,
           shadowDividend: position.shadowDividend,
+          excludePositionId: position.id,
         });
         if (existing) {
-          const mergedLeg1Qty = add(existing.leg1Qty, position.leg1Qty);
-          const mergedLeg2Qty = add(existing.leg2Qty, position.leg2Qty);
-          const q1Old = Number(existing.leg1Qty);
-          const q1Add = Number(position.leg1Qty);
-          const q1Total = Number(mergedLeg1Qty);
-          const q2Old = Number(existing.leg2Qty);
-          const q2Add = Number(position.leg2Qty);
-          const q2Total = Number(mergedLeg2Qty);
-          const leg1EntryPrice = q1Total > 0
-            ? (q1Old * existing.leg1EntryPrice + q1Add * position.leg1EntryPrice) / q1Total
-            : position.leg1EntryPrice;
-          const leg2EntryPrice = q2Total > 0
-            ? (q2Old * existing.leg2EntryPrice + q2Add * position.leg2EntryPrice) / q2Total
-            : position.leg2EntryPrice;
           const evtRatio = store.getEvent(existing.eventId)?.leg2.notionalRatio ?? 3;
-          const baseInitLeg2 = existing.initialLeg2NotionalUsd ?? round2(existing.notionalLeg1Usd * evtRatio);
-          const addInitLeg2 = position.initialLeg2NotionalUsd ?? round2(q2Add * position.leg2EntryPrice);
-          const estimatedPnlUsd = existing.estimatedPnlUsd !== null || position.estimatedPnlUsd !== null
-            ? round2((existing.estimatedPnlUsd ?? 0) + (position.estimatedPnlUsd ?? 0))
-            : null;
-          finalPos = {
-            ...existing,
-            revision: (existing.revision ?? 0) + 1,
-            leg1Qty: mergedLeg1Qty,
-            leg1EntryPrice,
-            leg2Qty: mergedLeg2Qty,
-            leg2EntryPrice,
-            notionalLeg1Usd: round2(q1Total * leg1EntryPrice),
-            initialLeg2NotionalUsd: round2(baseInitLeg2 + addInitLeg2),
-            mergedSlices: (existing.mergedSlices ?? 1) + 1,
-            estimatedPnlUsd,
-            updatedAt: position.updatedAt,
-          };
+          finalPos = mergeOpenPositionIntoPrimary(existing, position, evtRatio);
           finalJob = { ...job, positionId: existing.id };
         }
       }
@@ -757,6 +763,71 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     return store.getSettings().binanceSource === 'oil';
   }
 
+  type ExclusiveBinanceConflict = {
+    code: 'shared_binance_symbol' | 'external_conflict';
+    reason: string;
+  };
+
+  /**
+   * 校验目标实盘仓位的 Binance 合约在全账户内唯一归属，防止共享币安合约（如路径 A + 路径 C 共用 EWYUSDT、
+   * 多笔路径 B 同合约、在途任务或外部 oil 占用）导致按全账户实仓同步/恢复/调仓出现双计、误复活或误标 attention。
+   */
+  function checkExclusiveBinancePosition(pos: ExDivPosition): ExclusiveBinanceConflict | null {
+    const bnSymbols = new Set<string>();
+    if (pos.leg1Venue === 'binance') bnSymbols.add(pos.leg1Symbol);
+    if (pos.leg2Venue === 'binance') bnSymbols.add(pos.leg2Symbol);
+    if (bnSymbols.size === 0) return null;
+
+    const overlapsPos = (p: ExDivPosition) =>
+      (p.leg1Venue === 'binance' && bnSymbols.has(p.leg1Symbol))
+      || (p.leg2Venue === 'binance' && bnSymbols.has(p.leg2Symbol));
+
+    const otherActive = store.listActivePositions().filter(p => p.mode === 'live' && p.id !== pos.id && overlapsPos(p));
+    if (otherActive.length > 0) {
+      const syms = new Set<string>();
+      for (const p of otherActive) {
+        if (p.leg1Venue === 'binance' && bnSymbols.has(p.leg1Symbol)) syms.add(p.leg1Symbol);
+        if (p.leg2Venue === 'binance' && bnSymbols.has(p.leg2Symbol)) syms.add(p.leg2Symbol);
+      }
+      return {
+        code: 'shared_binance_symbol',
+        reason: `存在其他占用同一币安合约（${[...syms].join('/')}）的活跃实盘仓位（共 ${otherActive.length} 笔），全账户实仓无法唯一归属该仓位`,
+      };
+    }
+
+    const inFlightOverlap = store.listInFlightJobs().filter(j => {
+      if (j.mode !== 'live') return false;
+      if (j.legs.some(l => l.venue === 'binance' && bnSymbols.has(l.symbol))) return true;
+      if (j.positionId) {
+        const jp = store.getPosition(j.positionId);
+        if (jp && overlapsPos(jp)) return true;
+      }
+      const je = store.getEvent(j.eventId);
+      if (je && ((je.leg1.venue === 'binance' && bnSymbols.has(je.leg1.symbol))
+        || (je.leg2.venue === 'binance' && bnSymbols.has(je.leg2.symbol)))) {
+        return true;
+      }
+      return false;
+    });
+    if (inFlightOverlap.length > 0) {
+      return {
+        code: 'shared_binance_symbol',
+        reason: `存在 ${inFlightOverlap.length} 笔占用同一币安合约（${[...bnSymbols].join('/')}）的在途或未决实盘任务，全账户实仓无法唯一归属该仓位`,
+      };
+    }
+
+    if (usesOilBinance()) {
+      const ext = options.externalOilConflicts?.([...bnSymbols]) ?? [];
+      if (ext.length > 0) {
+        return {
+          code: 'external_conflict',
+          reason: `共享 Binance 账户冲突（L205 隔离）：${ext.join('；')}`,
+        };
+      }
+    }
+    return null;
+  }
+
   function idempotentReplay(requestId: string, subject: string, operation: string, payloadHash?: string): unknown | null {
     const existing = store.getTradeRequestAnySubject(requestId);
     if (!existing) return null;
@@ -813,7 +884,8 @@ export function createExDivEngine(options: ExDivEngineOptions) {
   }
 
   function recordIfDeterministicContractError(requestId: string, subject: string, operation: string, payloadHash: string | null, err: unknown): void {
-    if (err instanceof ContractError && err.status >= 400 && err.status < 500 && err.code !== 'request_reused') {
+    if (err instanceof ContractError && err.status >= 400 && err.status < 500
+      && err.code !== 'request_reused' && err.code !== 'position_busy') {
       recordRejected(requestId, subject, operation, mapRejectionCode(err), err.message, payloadHash);
     }
   }
@@ -858,13 +930,17 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     const positions = store.listPositions(100);
     const activePositions = store.listActivePositions();
     const attentionCount = positions.filter(p => p.status === 'attention').length;
+    const recentJobsMap = new Map<string, ExDivJob>();
+    for (const j of store.listJobs(40)) recentJobsMap.set(j.id, j);
+    for (const j of store.listInFlightJobs()) recentJobsMap.set(j.id, j);
+    const recentJobs = [...recentJobsMap.values()].sort((a, b) => (b.updatedAt - a.updatedAt) || (b.createdAt - a.createdAt));
     return {
       now: t,
       settings,
       accounts: accounts.view(settings.binanceSource),
       events: computeRows(),
       positions,
-      recentJobs: store.listJobs(40),
+      recentJobs,
       busySymbols: [...busyBinanceSymbols()].sort(),
       attentionCount,
       lastRefreshAt,
@@ -1408,6 +1484,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     clientOrderId: string;
     signal: AbortSignal;
     opening?: OpeningCheck;
+    extraBeforeSend?: () => string | null;
   }): Promise<LegFillOutcome> {
     // 只有新开仓首腿受截止限制。首腿已有成交时仍须继续核单并对冲。
     const reject = (error: string): LegFillOutcome => ({
@@ -1438,13 +1515,14 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       }
       return null;
     };
+    const combinedBlockReason = (): string | null => openingBlockReason() ?? params.extraBeforeSend?.() ?? null;
     if (params.venue === 'binance') {
       const resolved = resolveBn();
       if (!resolved) {
         return { status: 'rejected', filledQty: '0', avgPrice: null, remoteOrderId: null, error: 'Binance 账户凭据不可用' };
       }
       if (resolved.key !== store.getAccountKey('binance')) throw accountMismatch();
-      const reason = openingBlockReason();
+      const reason = combinedBlockReason();
       if (reason) return reject(reason);
       const { credentialVersion } = resolved.binding;
       const { apiSecret } = resolved.credentials;
@@ -1465,7 +1543,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
             || current.binding.credentialVersion !== credentialVersion || current.credentials.apiSecret !== apiSecret) {
             throw accountMismatch();
           }
-          const blocked = openingBlockReason();
+          const blocked = combinedBlockReason();
           if (blocked) throw new Error(blocked);
         },
       });
@@ -1476,7 +1554,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       return { status: 'rejected', filledQty: '0', avgPrice: null, remoteOrderId: null, error: 'Hyperliquid xyz 凭据不可用或已过期' };
     }
     if (hlKey.key !== store.getAccountKey('hyperliquid-xyz')) throw accountMismatch();
-    const reason = openingBlockReason();
+    const reason = combinedBlockReason();
     if (reason) return reject(reason);
     const res = await hlClient.placeIocOrder({
       key: hlKey.credentials,
@@ -1689,6 +1767,7 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         id: jobId, requestId, eventId: event.id, positionId: existingPos?.id ?? null,
         action: operation, mode: preview.mode, source: autoRule ? 'auto' : 'manual', status: 'running',
         notionalLeg1Usd: preview.notionalLeg1Usd, message: null, legs: [leg1, leg2], createdAt, updatedAt: createdAt,
+        ...(operation === 'open' && checked.leg2IndexPrice !== undefined ? { openLeg2IndexPrice: checked.leg2IndexPrice } : {}),
         ...(existingPos ? { closeStart: { leg1Qty: existingPos.leg1Qty, leg2Qty: existingPos.leg2Qty } } : {}),
       };
       store.upsertJob(job);
@@ -1963,12 +2042,16 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         } else {
           // BP0-5: 双腿均有剩余时严禁标 closed 或释放 L205 锁；扣减剩余数量保持 open 等待继续平仓
           completionLabel = `双腿部分平仓（剩余 ${leg1.symbol} ${rem1Text} / ${activeLeg2.symbol} ${rem2Text}，保持持仓与 L205 锁）`;
+          const scaledInitLeg2 = p.initialLeg2NotionalUsd !== undefined && Number(p.leg1Qty) > 0
+            ? round2(p.initialLeg2NotionalUsd * (Number(rem1Text) / Number(p.leg1Qty)))
+            : p.initialLeg2NotionalUsd;
           position = {
             ...p,
             status: 'open',
             leg1Qty: rem1Text,
             leg2Qty: rem2Text,
             notionalLeg1Usd: Math.round(Number(rem1Text) * p.leg1EntryPrice * 100) / 100,
+            ...(scaledInitLeg2 !== undefined ? { initialLeg2NotionalUsd: scaledInitLeg2 } : {}),
             realizedPnlUsd: Math.round(((p.realizedPnlUsd ?? 0) + partRealized) * 100) / 100,
             updatedAt: t,
           };
@@ -2086,6 +2169,23 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     const { pos, tolPct, leg1StepSize, leg2StepSize, signal } = params;
     const local1 = Number(pos.leg1Qty);
     const local2 = Number(pos.leg2Qty);
+    if (!(Number.isFinite(local1) && local1 > 0 && Number.isFinite(local2) && local2 > 0)) {
+      const reason = `本地持仓双腿数量无效（${pos.leg1Symbol}=${pos.leg1Qty}，${pos.leg2Symbol}=${pos.leg2Qty}），拒绝按全账户实仓匹配`;
+      return {
+        ok: false,
+        kind: 'mismatch',
+        reason,
+        check: {
+          checkedAt: now(), ok: false,
+          localKoruShortQty: Number.isFinite(local1) ? local1 : 0,
+          remoteKoruShortQty: 0,
+          localEwyLongQty: Number.isFinite(local2) ? local2 : 0,
+          remoteEwyLongQty: 0,
+          availableMarginUsd: null,
+          reason,
+        },
+      };
+    }
     const resolved = resolveBn();
     if (!resolved) {
       const reason = 'Binance 账户凭据不可用，无法执行发单前实仓核对';
@@ -2191,20 +2291,35 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     };
   }
 
-  function markMismatchAttention(pos: ExDivPosition, check: KoruPositionCheck, reason: string, t: number): ExDivPosition {
+  function markMismatchAttention(
+    pos: ExDivPosition,
+    expectedPositionHash: string,
+    check: KoruPositionCheck,
+    reason: string,
+    t: number,
+  ): { position: ExDivPosition; marked: boolean } {
     let updatedPos = pos;
+    let marked = false;
     store.transaction(() => {
       const latest = store.getPosition(pos.id);
-      if (latest && latest.status === 'open') {
-        updatedPos = {
-          ...latest,
-          revision: (latest.revision ?? 0) + 1,
-          status: 'attention',
-          attentionReason: reason,
-          updatedAt: t,
-        };
-        store.upsertPosition(updatedPos);
+      if (!latest || latest.status !== 'open' || hashPayload(latest) !== expectedPositionHash) {
+        if (latest) updatedPos = latest;
+        return;
       }
+      // 并发期间若已有重叠在途实盘任务或其他共享币安合约实盘仓位，视为陈旧快照，静默放弃绝不误标 attention
+      if (checkExclusiveBinancePosition(latest)
+        || store.listInFlightJobs().some(j => j.mode === 'live' && j.positionId === latest.id)) {
+        updatedPos = latest;
+        return;
+      }
+      updatedPos = {
+        ...latest,
+        revision: (latest.revision ?? 0) + 1,
+        status: 'attention',
+        attentionReason: reason,
+        updatedAt: t,
+      };
+      store.upsertPosition(updatedPos);
       const prevState = store.getKoruRebalanceState();
       store.saveKoruRebalanceState({
         ...prevState,
@@ -2213,9 +2328,12 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         lastAutoMessage: reason,
         lastPositionCheck: check,
       });
+      marked = true;
     });
-    notify('exdiv-arb-fault', `【KORU/EWY 调仓实仓核对异常，已零发单停机并锁定】${reason}；请在核清币安持仓/挂单后执行「核单」或「按币安实仓同步并恢复」。`);
-    return updatedPos;
+    if (marked) {
+      notify('exdiv-arb-fault', `【KORU/EWY 调仓实仓核对异常，已零发单停机并锁定】${reason}；请在核清币安持仓/挂单后执行「核单」或「按币安实仓同步并恢复」。`);
+    }
+    return { position: updatedPos, marked };
   }
 
   function resolveKoruPositionEvent(pos: ExDivPosition): ExDivEvent {
@@ -2240,10 +2358,14 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     };
   }
 
-  function findSingleLiveKoruPosition(requestedId?: string): { pos: ExDivPosition; multiError: boolean } | null {
+  function findSingleLiveKoruPosition(requestedId?: string): {
+    pos: ExDivPosition;
+    multiError: boolean;
+    conflict: ExclusiveBinanceConflict | null;
+  } | null {
     const liveOpen = store.listActivePositions().filter(isKoruEwyLiveOpen);
     if (liveOpen.length > 1) {
-      return { pos: liveOpen[0]!, multiError: true };
+      return { pos: liveOpen[0]!, multiError: true, conflict: null };
     }
     if (requestedId) {
       const target = store.getPosition(requestedId);
@@ -2251,10 +2373,11 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       if (!isKoruEwyLiveOpen(target)) {
         throw new ContractError(409, 'invalid_rebalance_position', '仅支持处于 open 状态的实盘 KORUUSDT 空 / EWYUSDT 多组合仓位发起单腿调仓');
       }
-      return { pos: target, multiError: false };
+      return { pos: target, multiError: false, conflict: checkExclusiveBinancePosition(target) };
     }
     if (liveOpen.length === 0) return null;
-    return { pos: liveOpen[0]!, multiError: false };
+    const only = liveOpen[0]!;
+    return { pos: only, multiError: false, conflict: checkExclusiveBinancePosition(only) };
   }
 
   async function readAvailableMarginForAdd(signal: AbortSignal): Promise<number | null> {
@@ -2281,10 +2404,11 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     reduceOnly: boolean;
     targetDeltaQty: string;
     cappedAtUsd: number | null;
-    effectiveCapUsd: number | null;
     koruIndexPrice: number;
     ewyIndexPrice: number;
     initialEwyQuote: ExDivLegQuote;
+    quoteValidUntil: number;
+    previewExpiresAt?: number;
     positionCheck: KoruPositionCheck;
     requestId: string;
     subject: string;
@@ -2297,12 +2421,11 @@ export function createExDivEngine(options: ExDivEngineOptions) {
   }): Promise<{ job: ExDivJob; position: ExDivPosition; outcome: KoruRebalanceOutcome }> {
     const {
       source, pos, event, nyDate, side, reduceOnly, targetDeltaQty, cappedAtUsd,
-      koruIndexPrice, ewyIndexPrice, initialEwyQuote, positionCheck,
+      koruIndexPrice, ewyIndexPrice, initialEwyQuote, quoteValidUntil, previewExpiresAt, positionCheck,
       requestId, subject, payloadHash, expectedAccounts, expectedPositionHash,
       expectedSettingsRevision, expectedConfigRevision, signal,
     } = params;
 
-    const createdAt = now();
     const jobId = `exj-${randomUUID().slice(0, 12)}`;
 
     // 同步准入事务（全部远端核对完成之后执行，L205/L229）
@@ -2310,10 +2433,20 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       if (store.getTradeRequestAnySubject(requestId)) {
         throw new ContractError(409, 'request_reused', '该请求编号已被其他操作占用，请刷新后重试');
       }
+      const createdAt = now();
+      if (previewExpiresAt !== undefined && createdAt >= previewExpiresAt) {
+        throw new ContractError(409, 'preview_expired', '调仓预览已过期，请重新预览');
+      }
+      if (createdAt > quoteValidUntil) {
+        throw new ContractError(409, 'quote_stale', '双腿盘口行情已过期，请重新预览');
+      }
       const curSettings = store.getSettings();
       const curConfig = store.getKoruRebalanceConfig();
       if (curSettings.mode !== 'live') {
         throw new ContractError(409, 'mode_not_live', '当前模块运行模式不是「实盘」');
+      }
+      if (source === 'auto' && !curConfig.enabled) {
+        throw new ContractError(409, 'auto_disabled', 'KORU 自动调仓开关已关闭');
       }
       if (curSettings.revision !== expectedSettingsRevision) {
         throw new ContractError(409, 'settings_changed', '除息套利设置已变更，请重新预览');
@@ -2331,6 +2464,14 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       }
       if (hashPayload(latestPos) !== expectedPositionHash) {
         throw new ContractError(409, 'position_changed', '持仓版本或数量已变更，请重新预览');
+      }
+      const exclusiveConflict = checkExclusiveBinancePosition(latestPos);
+      if (exclusiveConflict) {
+        throw new ContractError(
+          409,
+          exclusiveConflict.code === 'external_conflict' ? 'external_conflict' : 'multiple_open_positions',
+          exclusiveConflict.reason,
+        );
       }
       checkUnsettled(event, 'live');
       const keys = liveAccountKeys(event, 'live');
@@ -2380,6 +2521,29 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     });
 
     const rebalanceStart = job.rebalanceStart!;
+    const rebalanceSliceBlockReason = (slice: number, sliceQuoteValidUntil: number): string | null => {
+      if (signal.aborted) return '收到停机或取消信号，停止后续拆单';
+      const curSettings = store.getSettings();
+      const curConfig = store.getKoruRebalanceConfig();
+      if (curSettings.mode !== 'live') {
+        return `模块已切出实盘模式（当前 ${curSettings.mode}），停止后续拆单`;
+      }
+      if (source === 'auto' && !curConfig.enabled) {
+        return 'KORU 自动调仓开关已关闭，停止后续拆单';
+      }
+      if (!reduceOnly && (curSettings.revision !== expectedSettingsRevision || curConfig.revision !== expectedConfigRevision)) {
+        return '调仓期间设置或自动调仓配置版本已变更，停止后续加多拆单';
+      }
+      const at = now();
+      if (slice === 1 && previewExpiresAt !== undefined && at >= previewExpiresAt) {
+        return '调仓预览已过期，停止发单';
+      }
+      if (at > sliceQuoteValidUntil) {
+        return `第 ${slice} 笔 EWYUSDT 盘口行情已过期，停止后续拆单`;
+      }
+      return null;
+    };
+
     try {
       let filledSoFar = '0';
       let currentEwyQuote = initialEwyQuote;
@@ -2391,9 +2555,17 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         const remainingQty = cmp(targetDeltaQty, filledSoFar) > 0 ? sub(targetDeltaQty, filledSoFar) : '0';
         if (units(remainingQty) <= 0n) break;
 
-        if (slice > 1) {
-          if (signal.aborted) {
-            stoppedReason = '收到停机或取消信号，停止后续拆单';
+        let sliceQuoteValidUntil = quoteValidUntil;
+        if (slice === 1) {
+          const preBlock = rebalanceSliceBlockReason(1, sliceQuoteValidUntil);
+          if (preBlock) {
+            stoppedReason = preBlock;
+            break;
+          }
+        } else {
+          const preRefreshBlock = rebalanceSliceBlockReason(slice, Number.POSITIVE_INFINITY);
+          if (preRefreshBlock) {
+            stoppedReason = preRefreshBlock;
             break;
           }
           try {
@@ -2410,7 +2582,9 @@ export function createExDivEngine(options: ExDivEngineOptions) {
             stoppedReason = `第 ${slice} 笔刷新 EWYUSDT 盘口失败（${sanitizeErrorText(err)}），停止后续拆单`;
             break;
           }
-          if (now() - currentEwyQuote.receivedAt > settings.maxQuoteAgeMs || !(currentEwyQuote.bid > 0) || !(currentEwyQuote.ask > 0)) {
+          const curSettings = store.getSettings();
+          sliceQuoteValidUntil = currentEwyQuote.receivedAt + curSettings.maxQuoteAgeMs;
+          if (now() > sliceQuoteValidUntil || !(currentEwyQuote.bid > 0) || !(currentEwyQuote.ask > 0)) {
             stoppedReason = `第 ${slice} 笔 EWYUSDT 盘口已过期或缺失，停止后续拆单`;
             break;
           }
@@ -2424,6 +2598,11 @@ export function createExDivEngine(options: ExDivEngineOptions) {
                 : `第 ${slice} 笔发单前可用保证金 $${avail.toFixed(2)} 低于底线 $${config.minAvailableMarginUsd}，停止后续拆单`;
               break;
             }
+          }
+          const postRefreshBlock = rebalanceSliceBlockReason(slice, sliceQuoteValidUntil);
+          if (postRefreshBlock) {
+            stoppedReason = postRefreshBlock;
+            break;
           }
         }
 
@@ -2481,7 +2660,12 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         job.legs.push(leg);
         store.upsertJobLeg(leg);
 
-        const result = await submitOneLeg({ ...leg, quantity: leg.requestedQty, signal });
+        const result = await submitOneLeg({
+          ...leg,
+          quantity: leg.requestedQty,
+          signal,
+          extraBeforeSend: () => rebalanceSliceBlockReason(slice, sliceQuoteValidUntil),
+        });
         let st = applyReport(leg, result);
         if (st === 'uncertain') {
           st = applyReport(leg, await queryLegStatus(leg, job.createdAt, AbortSignal.timeout(settleTimeoutMs)));
@@ -2535,9 +2719,12 @@ export function createExDivEngine(options: ExDivEngineOptions) {
 
       if (units(totalFilledQty) > 0n) {
         const fullyFilled = cmp(totalFilledQty, targetDeltaQty) >= 0;
+        if (!fullyFilled && stoppedReason === null) {
+          stoppedReason = `已达单轮最大拆单上限（${config.maxSlicesPerRound} 笔），停止后续拆单`;
+        }
         const outcome: KoruRebalanceOutcome = cappedAtUsd !== null
           ? 'partial_capped'
-          : (!fullyFilled && (stoppedReason !== null || marginStopped))
+          : !fullyFilled
             ? 'partial_stopped'
             : 'completed';
         const targetAfter = 3 * Number(settledPos.leg1Qty) * koruIndexPrice;
@@ -2639,6 +2826,13 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     }
     if (found.multiError) {
       throw new ContractError(409, 'multiple_open_positions', '存在多条活跃实盘 KORU/EWY 仓位，按 fail-closed 拒绝单腿调仓，请先平仓归并');
+    }
+    if (found.conflict) {
+      throw new ContractError(
+        409,
+        found.conflict.code === 'external_conflict' ? 'external_conflict' : 'multiple_open_positions',
+        found.conflict.reason,
+      );
     }
     const pos = found.pos;
     const event = resolveKoruPositionEvent(pos);
@@ -2801,11 +2995,13 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       createdAt,
       expiresAt: createdAt + PREVIEW_TTL_MS,
     };
+    const quoteValidUntil = Math.min(koruQ.receivedAt, ewyQ.receivedAt) + settings.maxQuoteAgeMs;
     rebalancePreviews.set(preview.previewId, {
       preview,
       event,
       settingsRevision: settings.revision,
       configRevision: config.revision,
+      quoteValidUntil,
       positionHash: hashPayload(pos),
       accounts: keys,
       ewyQuote: ewyQ,
@@ -2839,8 +3035,12 @@ export function createExDivEngine(options: ExDivEngineOptions) {
       rebalancePreviews.delete(previewId);
 
       const run = trackExecuting((async () => {
-        if (now() >= checked.preview.expiresAt) {
+        const entryAt = now();
+        if (entryAt >= checked.preview.expiresAt) {
           throw new ContractError(409, 'preview_expired', '调仓预览已过期，请重新预览');
+        }
+        if (entryAt > checked.quoteValidUntil) {
+          throw new ContractError(409, 'quote_stale', '双腿盘口行情已过期，请重新预览');
         }
         const settings = store.getSettings();
         const config = store.getKoruRebalanceConfig();
@@ -2859,6 +3059,14 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         }
         if (hashPayload(pos) !== checked.positionHash) {
           throw new ContractError(409, 'position_changed', '持仓版本或数量已变更，请重新预览');
+        }
+        const exclusiveConflict = checkExclusiveBinancePosition(pos);
+        if (exclusiveConflict) {
+          throw new ContractError(
+            409,
+            exclusiveConflict.code === 'external_conflict' ? 'external_conflict' : 'multiple_open_positions',
+            exclusiveConflict.reason,
+          );
         }
         checkUnsettled(checked.event, 'live');
         const keys = liveAccountKeys(checked.event, 'live');
@@ -2879,8 +3087,19 @@ export function createExDivEngine(options: ExDivEngineOptions) {
             store.saveKoruRebalanceState({ ...prevState, lastPositionCheck: remoteCheck.check });
             throw new ContractError(503, 'remote_position_unavailable', remoteCheck.reason);
           }
-          markMismatchAttention(pos, remoteCheck.check, remoteCheck.reason, now());
+          const markedRes = markMismatchAttention(pos, checked.positionHash, remoteCheck.check, remoteCheck.reason, now());
+          if (!markedRes.marked) {
+            throw new ContractError(409, 'position_changed', '实仓核对期间持仓或任务状态已变更，请刷新后重试');
+          }
           throw new ContractError(409, 'position_mismatch', remoteCheck.reason);
+        }
+
+        const postCheckAt = now();
+        if (postCheckAt >= checked.preview.expiresAt) {
+          throw new ContractError(409, 'preview_expired', '调仓预览已过期，请重新预览');
+        }
+        if (postCheckAt > checked.quoteValidUntil) {
+          throw new ContractError(409, 'quote_stale', '双腿盘口行情已过期，请重新预览');
         }
 
         let availMargin = checked.positionCheck.availableMarginUsd;
@@ -2906,10 +3125,11 @@ export function createExDivEngine(options: ExDivEngineOptions) {
           reduceOnly: checked.preview.reduceOnly,
           targetDeltaQty: checked.preview.plannedQty,
           cappedAtUsd: checked.preview.cappedAtUsd,
-          effectiveCapUsd: checked.preview.effectiveCapUsd,
           koruIndexPrice: checked.preview.koruIndexPrice,
           ewyIndexPrice: checked.preview.ewyIndexPrice,
           initialEwyQuote: checked.ewyQuote,
+          quoteValidUntil: checked.quoteValidUntil,
+          previewExpiresAt: checked.preview.expiresAt,
           positionCheck: { ...remoteCheck.check, availableMarginUsd: availMargin },
           requestId,
           subject,
@@ -2993,25 +3213,23 @@ export function createExDivEngine(options: ExDivEngineOptions) {
         }
 
         const pos = liveOpen[0]!;
+        const exclusiveConflict = checkExclusiveBinancePosition(pos);
+        if (exclusiveConflict) {
+          const outcome: KoruRebalanceOutcome = exclusiveConflict.code === 'external_conflict' ? 'blocked_l205' : 'blocked_multi_pos';
+          store.saveKoruRebalanceState({
+            ...state,
+            lastAutoOutcome: outcome,
+            lastAutoAt: t,
+            lastAutoMessage: exclusiveConflict.reason,
+            lastBlockedCheck: { nyDate, outcome, at: t, configRevision: config.revision },
+          });
+          return { outcome, message: exclusiveConflict.reason };
+        }
         const event = resolveKoruPositionEvent(pos);
         try {
           checkUnsettled(event, 'live');
         } catch {
           return { outcome: 'skipped', message: 'unsettled_busy' };
-        }
-        if (settings.binanceSource === 'oil') {
-          const conflicts = options.externalOilConflicts?.(['KORUUSDT', 'EWYUSDT']) ?? [];
-          if (conflicts.length > 0) {
-            const msg = `共享 Binance 账户冲突（L205 隔离）：${conflicts.join('；')}`;
-            store.saveKoruRebalanceState({
-              ...state,
-              lastAutoOutcome: 'blocked_l205',
-              lastAutoAt: t,
-              lastAutoMessage: msg,
-              lastBlockedCheck: { nyDate, outcome: 'blocked_l205', at: t, configRevision: config.revision },
-            });
-            return { outcome: 'blocked_l205', message: msg };
-          }
         }
 
         let keys: Partial<Record<ExDivVenue, string>>;
@@ -3060,7 +3278,9 @@ export function createExDivEngine(options: ExDivEngineOptions) {
           return { outcome: 'skipped_hold', message: msg };
         }
 
-        // 发单前强制币安实仓交叉核对
+        // 发单前强制币安实仓交叉核对（先记录仓位哈希防并发修改误标 attention）
+        const expectedPosHash = hashPayload(pos);
+        const quoteValidUntil = Math.min(koruQ.receivedAt, ewyQ.receivedAt) + settings.maxQuoteAgeMs;
         const remoteCheck = await checkBinanceRemotePosition({
           pos,
           tolPct: config.positionMismatchTolerancePct,
@@ -3078,8 +3298,11 @@ export function createExDivEngine(options: ExDivEngineOptions) {
             });
             return { outcome: 'skipped', message: remoteCheck.reason };
           }
-          const attPos = markMismatchAttention(pos, remoteCheck.check, remoteCheck.reason, now());
-          return { outcome: 'blocked_mismatch', position: attPos, message: remoteCheck.reason };
+          const markedRes = markMismatchAttention(pos, expectedPosHash, remoteCheck.check, remoteCheck.reason, now());
+          if (!markedRes.marked) {
+            return { outcome: 'skipped', message: 'position_changed_during_check' };
+          }
+          return { outcome: 'blocked_mismatch', position: markedRes.position, message: remoteCheck.reason };
         }
 
         const isAdd = rawDeltaUsd > 0;
@@ -3194,30 +3417,58 @@ export function createExDivEngine(options: ExDivEngineOptions) {
           }
         }
 
-        const res = await runRebalanceSlices({
-          source: 'auto',
-          pos,
-          event,
-          nyDate,
-          side,
-          reduceOnly,
-          targetDeltaQty,
-          cappedAtUsd,
-          effectiveCapUsd,
-          koruIndexPrice: koruIdx,
-          ewyIndexPrice: ewyIdx,
-          initialEwyQuote: ewyQ,
-          positionCheck: { ...remoteCheck.check, availableMarginUsd },
-          requestId: randomUUID(),
-          subject: 'auto-rebalance',
-          payloadHash: null,
-          expectedAccounts: keys,
-          expectedPositionHash: hashPayload(pos),
-          expectedSettingsRevision: settings.revision,
-          expectedConfigRevision: config.revision,
-          signal,
-        });
-        return { outcome: res.outcome, job: res.job, position: res.position, message: res.job.message ?? undefined };
+        try {
+          const res = await runRebalanceSlices({
+            source: 'auto',
+            pos,
+            event,
+            nyDate,
+            side,
+            reduceOnly,
+            targetDeltaQty,
+            cappedAtUsd,
+            koruIndexPrice: koruIdx,
+            ewyIndexPrice: ewyIdx,
+            initialEwyQuote: ewyQ,
+            quoteValidUntil,
+            positionCheck: { ...remoteCheck.check, availableMarginUsd },
+            requestId: randomUUID(),
+            subject: 'auto-rebalance',
+            payloadHash: null,
+            expectedAccounts: keys,
+            expectedPositionHash: expectedPosHash,
+            expectedSettingsRevision: settings.revision,
+            expectedConfigRevision: config.revision,
+            signal,
+          });
+          return { outcome: res.outcome, job: res.job, position: res.position, message: res.job.message ?? undefined };
+        } catch (err) {
+          if (err instanceof ContractError) {
+            const ct = now();
+            if (err.code === 'quote_stale' || err.code === 'preview_expired') {
+              store.saveKoruRebalanceState({
+                ...store.getKoruRebalanceState(),
+                lastAutoOutcome: 'skipped_index',
+                lastAutoAt: ct,
+                lastAutoMessage: err.message,
+              });
+              return { outcome: 'skipped_index', message: err.message };
+            }
+            if (err.code === 'external_conflict' || err.code === 'multiple_open_positions' || err.code === 'shared_binance_symbol') {
+              const outcome: KoruRebalanceOutcome = err.code === 'external_conflict' ? 'blocked_l205' : 'blocked_multi_pos';
+              store.saveKoruRebalanceState({
+                ...store.getKoruRebalanceState(),
+                lastAutoOutcome: outcome,
+                lastAutoAt: ct,
+                lastAutoMessage: err.message,
+                lastBlockedCheck: { nyDate, outcome, at: ct, configRevision: config.revision },
+              });
+              return { outcome, message: err.message };
+            }
+            return { outcome: 'skipped', message: err.message };
+          }
+          throw err;
+        }
       })());
     } finally {
       autoRebalanceRunning = false;
@@ -3226,330 +3477,468 @@ export function createExDivEngine(options: ExDivEngineOptions) {
 
   async function syncPositionFromRemote(positionId: string, requestId: string, subject: string, signal: AbortSignal): Promise<ExDivPosition> {
     const pHash = hashPayload({ positionId });
+    const pending = pendingConfirmations.get(requestId);
+    if (pending) {
+      if (pending.subject !== subject || pending.hash !== pHash || pending.action !== 'sync-remote') {
+        throw new ContractError(409, 'request_reused', '该请求编号已被其他操作占用，请刷新后重试');
+      }
+      return pending.result as Promise<ExDivPosition>;
+    }
     const replayed = idempotentReplay(requestId, subject, 'sync-remote', pHash);
     if (replayed) return replayed as ExDivPosition;
 
     try {
-      const pos = store.getPosition(positionId);
-      if (!pos) throw new ContractError(404, 'position_not_found', '持仓不存在');
-      if (pos.mode !== 'live') {
-        throw new ContractError(409, 'not_live', '只有实盘持仓支持按币安实仓同步恢复');
-      }
-      if (pos.status !== 'attention') {
-        throw new ContractError(409, 'not_attention', '只有处于「待人工核对」状态的持仓才能按实仓同步恢复');
-      }
-      if (pos.leg1Venue !== 'binance' || pos.leg2Venue !== 'binance') {
-        throw new ContractError(409, 'unsupported_venue', '仅双腿均为 Binance 的实盘持仓支持按币安实仓同步恢复');
-      }
-      if (busyPositions.has(positionId)) {
-        throw new ContractError(409, 'position_busy', '该持仓正在核单或处理中，请稍候');
-      }
-      if (store.listInFlightJobs().some(j => j.positionId === positionId)) {
-        throw new ContractError(409, 'unsettled_job', '该持仓仍存在未决或异常任务，请先点击「核单」收口后再同步实仓');
-      }
-      const resolved = resolveBn();
-      if (!resolved) {
-        throw new ContractError(409, 'binance_not_ready', 'Binance 账户凭据不可用');
-      }
-      const storedKey = store.getAccountKey('binance');
-      if (storedKey !== null && resolved.key !== storedKey) throw accountMismatch();
-      if (!binance.readAccountSnapshot) {
-        throw new ContractError(503, 'remote_position_unavailable', 'Binance 实仓查询适配未就绪');
-      }
-
-      busyPositions.add(positionId);
-      try {
-        const snapshot = await binance.readAccountSnapshot({
-          binding: resolved.binding,
-          credentials: resolved.credentials,
-          symbols: [pos.leg1Symbol, pos.leg2Symbol],
-          signal,
-        });
-        const activeOrders = snapshot.openOrders.filter(o => o.symbol === pos.leg1Symbol || o.symbol === pos.leg2Symbol);
-        if (activeOrders.length > 0) {
-          throw new ContractError(409, 'remote_open_orders', `币安远端仍有 ${activeOrders.length} 笔活动挂单，请先撤单后再同步`);
+      const run = (async (): Promise<ExDivPosition> => {
+        const pos = store.getPosition(positionId);
+        if (!pos) throw new ContractError(404, 'position_not_found', '持仓不存在');
+        if (pos.mode !== 'live') {
+          throw new ContractError(409, 'not_live', '只有实盘持仓支持按币安实仓同步恢复');
         }
-        const rev1 = positionOf(snapshot, pos.leg1Symbol, oppositeSide(pos.leg1Side));
-        const rev2 = positionOf(snapshot, pos.leg2Symbol, oppositeSide(pos.leg2Side));
-        if (units(rev1) > 0n || units(rev2) > 0n) {
-          throw new ContractError(409, 'remote_reverse_position', `币安远端存在反向持仓（${pos.leg1Symbol} ${rev1} / ${pos.leg2Symbol} ${rev2}），拒绝同步`);
+        if (pos.status !== 'attention') {
+          throw new ContractError(409, 'not_attention', '只有处于「待人工核对」状态的持仓才能按实仓同步恢复');
         }
-        const remote1 = positionOf(snapshot, pos.leg1Symbol, pos.leg1Side);
-        const remote2 = positionOf(snapshot, pos.leg2Symbol, pos.leg2Side);
-        if (units(remote1) <= 0n || units(remote2) <= 0n) {
-          throw new ContractError(409, 'remote_position_missing', `币安远端缺少有效双腿持仓（${pos.leg1Symbol}=${remote1}, ${pos.leg2Symbol}=${remote2}），若已清仓请使用「解除异常」`);
+        if (pos.leg1Venue !== 'binance' || pos.leg2Venue !== 'binance') {
+          throw new ContractError(409, 'unsupported_venue', '仅双腿均为 Binance 的实盘持仓支持按币安实仓同步恢复');
+        }
+        if (busyPositions.has(positionId)) {
+          throw new ContractError(409, 'position_busy', '该持仓正在核单或处理中，请稍候');
+        }
+        if (store.listInFlightJobs().some(j => j.positionId === positionId)) {
+          throw new ContractError(409, 'unsettled_job', '该持仓仍存在未决或异常任务，请先点击「核单」收口后再同步实仓');
+        }
+        const exclusiveConflict = checkExclusiveBinancePosition(pos);
+        if (exclusiveConflict) {
+          throw new ContractError(409, exclusiveConflict.code, exclusiveConflict.reason);
+        }
+        const resolved = resolveBn();
+        if (!resolved) {
+          throw new ContractError(409, 'binance_not_ready', 'Binance 账户凭据不可用');
+        }
+        const storedKey = store.getAccountKey('binance');
+        if (storedKey !== null && resolved.key !== storedKey) throw accountMismatch();
+        if (!binance.readAccountSnapshot) {
+          throw new ContractError(503, 'remote_position_unavailable', 'Binance 实仓查询适配未就绪');
         }
 
-        const synced = store.transaction(() => {
-          const latest = store.getPosition(positionId);
-          if (!latest || latest.status !== 'attention') {
-            throw new ContractError(409, 'not_attention', '持仓状态已变化，不再处于待人工核对状态');
+        busyPositions.add(positionId);
+        try {
+          const snapshot = await binance.readAccountSnapshot({
+            binding: resolved.binding,
+            credentials: resolved.credentials,
+            symbols: [pos.leg1Symbol, pos.leg2Symbol],
+            signal,
+          });
+          const activeOrders = snapshot.openOrders.filter(o => o.symbol === pos.leg1Symbol || o.symbol === pos.leg2Symbol);
+          if (activeOrders.length > 0) {
+            throw new ContractError(409, 'remote_open_orders', `币安远端仍有 ${activeOrders.length} 笔活动挂单，请先撤单后再同步`);
           }
-          if (store.listInFlightJobs().some(j => j.positionId === positionId)) {
-            throw new ContractError(409, 'unsettled_job', '该持仓存在未决任务，请先核单');
+          const rev1 = positionOf(snapshot, pos.leg1Symbol, oppositeSide(pos.leg1Side));
+          const rev2 = positionOf(snapshot, pos.leg2Symbol, oppositeSide(pos.leg2Side));
+          if (units(rev1) > 0n || units(rev2) > 0n) {
+            throw new ContractError(409, 'remote_reverse_position', `币安远端存在反向持仓（${pos.leg1Symbol} ${rev1} / ${pos.leg2Symbol} ${rev2}），拒绝同步`);
           }
-          const latestBn = resolveBn();
-          if (!latestBn || (store.getAccountKey('binance') !== null && latestBn.key !== store.getAccountKey('binance'))) {
-            throw accountMismatch();
+          const remote1 = positionOf(snapshot, pos.leg1Symbol, pos.leg1Side);
+          const remote2 = positionOf(snapshot, pos.leg2Symbol, pos.leg2Side);
+          if (units(remote1) <= 0n || units(remote2) <= 0n) {
+            throw new ContractError(409, 'remote_position_missing', `币安远端缺少有效双腿持仓（${pos.leg1Symbol}=${remote1}, ${pos.leg2Symbol}=${remote2}），若已清仓请使用「解除异常」`);
           }
-          const t = now();
-          const next: ExDivPosition = {
-            ...latest,
-            status: 'open',
-            leg1Qty: remote1,
-            leg2Qty: remote2,
-            notionalLeg1Usd: round2(Number(remote1) * latest.leg1EntryPrice),
-            revision: (latest.revision ?? 0) + 1,
-            attentionReason: null,
-            updatedAt: t,
-          };
-          store.upsertPosition(next);
-          if (latest.leg1Symbol === 'KORUUSDT' && latest.leg2Symbol === 'EWYUSDT') {
-            const prevState = store.getKoruRebalanceState();
-            store.saveKoruRebalanceState({
-              ...prevState,
-              lastPositionCheck: {
-                checkedAt: t,
-                ok: true,
-                localKoruShortQty: Number(remote1),
-                remoteKoruShortQty: Number(remote1),
-                localEwyLongQty: Number(remote2),
-                remoteEwyLongQty: Number(remote2),
-                availableMarginUsd: prevState.lastPositionCheck?.availableMarginUsd ?? null,
-                reason: '已按币安实仓同步并恢复 open',
-              },
-            });
-          }
-          recordAccepted(requestId, subject, 'sync-remote', 'position', next.id, next, pHash);
-          return next;
-        });
-        return synced;
-      } finally {
-        busyPositions.delete(positionId);
-      }
+
+          return store.transaction(() => {
+            if (store.getTradeRequestAnySubject(requestId)) {
+              throw new ContractError(409, 'request_reused', '该请求编号已被其他操作占用，请刷新后重试');
+            }
+            const latest = store.getPosition(positionId);
+            if (!latest || latest.status !== 'attention') {
+              throw new ContractError(409, 'not_attention', '持仓状态已变化，不再处于待人工核对状态');
+            }
+            if (store.listInFlightJobs().some(j => j.positionId === positionId)) {
+              throw new ContractError(409, 'unsettled_job', '该持仓存在未决任务，请先核单');
+            }
+            const txConflict = checkExclusiveBinancePosition(latest);
+            if (txConflict) {
+              throw new ContractError(409, txConflict.code, txConflict.reason);
+            }
+            const latestBn = resolveBn();
+            if (!latestBn || (store.getAccountKey('binance') !== null && latestBn.key !== store.getAccountKey('binance'))) {
+              throw accountMismatch();
+            }
+            const t = now();
+            const oldLeg1Num = Number(latest.leg1Qty);
+            const leg1Changed = cmp(remote1, latest.leg1Qty) !== 0;
+            const nextInitialLeg2NotionalUsd = leg1Changed
+              ? (latest.initialLeg2NotionalUsd !== undefined && oldLeg1Num > 0
+                  ? round2(latest.initialLeg2NotionalUsd * (Number(remote1) / oldLeg1Num))
+                  : round2(Number(remote2) * latest.leg2EntryPrice))
+              : latest.initialLeg2NotionalUsd;
+            const next: ExDivPosition = {
+              ...latest,
+              status: 'open',
+              leg1Qty: remote1,
+              leg2Qty: remote2,
+              notionalLeg1Usd: round2(Number(remote1) * latest.leg1EntryPrice),
+              ...(nextInitialLeg2NotionalUsd !== undefined ? { initialLeg2NotionalUsd: nextInitialLeg2NotionalUsd } : {}),
+              revision: (latest.revision ?? 0) + 1,
+              attentionReason: null,
+              updatedAt: t,
+            };
+            store.upsertPosition(next);
+            if (latest.leg1Symbol === 'KORUUSDT' && latest.leg2Symbol === 'EWYUSDT') {
+              const prevState = store.getKoruRebalanceState();
+              store.saveKoruRebalanceState({
+                ...prevState,
+                lastPositionCheck: {
+                  checkedAt: t,
+                  ok: true,
+                  localKoruShortQty: Number(remote1),
+                  remoteKoruShortQty: Number(remote1),
+                  localEwyLongQty: Number(remote2),
+                  remoteEwyLongQty: Number(remote2),
+                  availableMarginUsd: prevState.lastPositionCheck?.availableMarginUsd ?? null,
+                  reason: '已按币安实仓同步并恢复 open',
+                },
+              });
+            }
+            recordAccepted(requestId, subject, 'sync-remote', 'position', next.id, next, pHash);
+            return next;
+          });
+        } finally {
+          busyPositions.delete(positionId);
+        }
+      })();
+      pendingConfirmations.set(requestId, { subject, hash: pHash, action: 'sync-remote', result: run });
+      return await run;
     } catch (err) {
       recordIfDeterministicContractError(requestId, subject, 'sync-remote', pHash, err);
       throw err;
+    } finally {
+      pendingConfirmations.delete(requestId);
     }
   }
 
   async function reconcilePosition(positionId: string, requestId: string, subject: string, signal: AbortSignal): Promise<ExDivPosition> {
     const pHash = hashPayload({ positionId });
+    const pending = pendingConfirmations.get(requestId);
+    if (pending) {
+      if (pending.subject !== subject || pending.hash !== pHash || pending.action !== 'reconcile') {
+        throw new ContractError(409, 'request_reused', '该请求编号已被其他操作占用，请刷新后重试');
+      }
+      return pending.result as Promise<ExDivPosition>;
+    }
     const replayed = idempotentReplay(requestId, subject, 'reconcile', pHash);
     if (replayed) return replayed as ExDivPosition;
 
     try {
-      const pos = store.getPosition(positionId);
-      if (!pos) throw new ContractError(404, 'position_not_found', '持仓不存在');
-      if (pos.status !== 'attention') {
-        throw new ContractError(409, 'not_attention', '当前持仓不处于待核对异常状态，无需查单核对');
-      }
-      if (busyPositions.has(positionId)) {
-        throw new ContractError(409, 'position_busy', '该持仓正在核单或解除中，请稍候');
-      }
-      busyPositions.add(positionId);
-      try {
-        const relatedJob = store.findLatestJobForPosition(positionId);
-        if (!relatedJob || (relatedJob.status !== 'attention' && relatedJob.status !== 'running' && relatedJob.status !== 'pending')) {
-          // 无未决异常任务（如实仓核对失配标 attention）：重查币安实仓，若已恢复容差内且无挂单则自动回 open
-          if (pos.mode === 'live' && pos.leg1Venue === 'binance' && pos.leg2Venue === 'binance' && binance.readAccountSnapshot) {
-            const cfg = store.getKoruRebalanceConfig();
-            const q1 = feed.getCachedBinanceQuote?.(pos.leg1Symbol) ?? null;
-            const q2 = feed.getCachedBinanceQuote?.(pos.leg2Symbol) ?? null;
-            const remoteCheck = await checkBinanceRemotePosition({
-              pos,
-              tolPct: cfg.positionMismatchTolerancePct,
-              leg1StepSize: q1?.stepSize ?? '0.01',
-              leg2StepSize: q2?.stepSize ?? '0.01',
-              signal,
+      const run = (async (): Promise<ExDivPosition> => {
+        const pos = store.getPosition(positionId);
+        if (!pos) throw new ContractError(404, 'position_not_found', '持仓不存在');
+        if (pos.status !== 'attention') {
+          throw new ContractError(409, 'not_attention', '当前持仓不处于待核对异常状态，无需查单核对');
+        }
+        if (busyPositions.has(positionId)) {
+          throw new ContractError(409, 'position_busy', '该持仓正在核单或解除中，请稍候');
+        }
+        busyPositions.add(positionId);
+        try {
+          const relatedJob = store.findLatestJobForPosition(positionId);
+          if (!relatedJob || (relatedJob.status !== 'attention' && relatedJob.status !== 'running' && relatedJob.status !== 'pending')) {
+            // 无未决异常任务（如实仓核对失配标 attention）：重查币安实仓，若已恢复容差内且无挂单且币安合约唯一归属则自动回 open
+            if (pos.mode === 'live' && pos.leg1Venue === 'binance' && pos.leg2Venue === 'binance' && binance.readAccountSnapshot) {
+              const preConflict = checkExclusiveBinancePosition(pos);
+              if (preConflict) {
+                return store.transaction(() => {
+                  if (store.getTradeRequestAnySubject(requestId)) {
+                    throw new ContractError(409, 'request_reused', '该请求编号已被其他操作占用，请刷新后重试');
+                  }
+                  const latestPos = store.getPosition(positionId);
+                  if (!latestPos || latestPos.status !== 'attention') {
+                    const out = latestPos ?? pos;
+                    recordAccepted(requestId, subject, 'reconcile', 'position', out.id, out, pHash);
+                    return out;
+                  }
+                  const kept: ExDivPosition = {
+                    ...latestPos,
+                    attentionReason: `无法按币安实仓自动恢复：${preConflict.reason}；请先平仓/核清冲突合约或人工处置`,
+                    updatedAt: now(),
+                  };
+                  store.upsertPosition(kept);
+                  recordAccepted(requestId, subject, 'reconcile', 'position', kept.id, kept, pHash);
+                  return kept;
+                });
+              }
+              const cfg = store.getKoruRebalanceConfig();
+              const q1 = feed.getCachedBinanceQuote?.(pos.leg1Symbol) ?? null;
+              const q2 = feed.getCachedBinanceQuote?.(pos.leg2Symbol) ?? null;
+              const remoteCheck = await checkBinanceRemotePosition({
+                pos,
+                tolPct: cfg.positionMismatchTolerancePct,
+                leg1StepSize: q1?.stepSize ?? '0.01',
+                leg2StepSize: q2?.stepSize ?? '0.01',
+                signal,
+              });
+              return store.transaction(() => {
+                if (store.getTradeRequestAnySubject(requestId)) {
+                  throw new ContractError(409, 'request_reused', '该请求编号已被其他操作占用，请刷新后重试');
+                }
+                const latestPos = store.getPosition(positionId);
+                if (!latestPos || latestPos.status !== 'attention') {
+                  const out = latestPos ?? pos;
+                  recordAccepted(requestId, subject, 'reconcile', 'position', out.id, out, pHash);
+                  return out;
+                }
+                const t = now();
+                const isKoruPos = latestPos.leg1Symbol === 'KORUUSDT' && latestPos.leg2Symbol === 'EWYUSDT';
+                const txConflict = checkExclusiveBinancePosition(latestPos);
+                if (txConflict) {
+                  const kept: ExDivPosition = {
+                    ...latestPos,
+                    attentionReason: `无法按币安实仓自动恢复：${txConflict.reason}；请先平仓/核清冲突合约或人工处置`,
+                    updatedAt: t,
+                  };
+                  store.upsertPosition(kept);
+                  recordAccepted(requestId, subject, 'reconcile', 'position', kept.id, kept, pHash);
+                  return kept;
+                }
+                if (remoteCheck.ok) {
+                  const restored: ExDivPosition = {
+                    ...latestPos,
+                    status: 'open',
+                    attentionReason: null,
+                    revision: (latestPos.revision ?? 0) + 1,
+                    updatedAt: t,
+                  };
+                  store.upsertPosition(restored);
+                  if (isKoruPos) {
+                    const prevState = store.getKoruRebalanceState();
+                    store.saveKoruRebalanceState({ ...prevState, lastPositionCheck: remoteCheck.check });
+                  }
+                  recordAccepted(requestId, subject, 'reconcile', 'position', restored.id, restored, pHash);
+                  return restored;
+                }
+                if (isKoruPos) {
+                  const prevState = store.getKoruRebalanceState();
+                  store.saveKoruRebalanceState({ ...prevState, lastPositionCheck: remoteCheck.check });
+                }
+                recordAccepted(requestId, subject, 'reconcile', 'position', latestPos.id, latestPos, pHash);
+                return latestPos;
+              });
+            }
+            return store.transaction(() => {
+              if (store.getTradeRequestAnySubject(requestId)) {
+                throw new ContractError(409, 'request_reused', '该请求编号已被其他操作占用，请刷新后重试');
+              }
+              const latestPos = store.getPosition(positionId) ?? pos;
+              recordAccepted(requestId, subject, 'reconcile', 'position', latestPos.id, latestPos, pHash);
+              return latestPos;
             });
+          }
+
+          for (const leg of relatedJob.legs) {
+            if (leg.status === 'uncertain' || leg.status === 'submitted') {
+              applyReport(leg, await queryLegStatus(leg, relatedJob.createdAt, signal));
+            }
+          }
+
+          return store.transaction(() => {
+            if (store.getTradeRequestAnySubject(requestId)) {
+              throw new ContractError(409, 'request_reused', '该请求编号已被其他操作占用，请刷新后重试');
+            }
+            // L091: 异步查单返回后在事务内重新读取最新持仓状态，防止覆盖并发的人工解除
             const latestPos = store.getPosition(positionId);
             if (!latestPos || latestPos.status !== 'attention') {
               const out = latestPos ?? pos;
               recordAccepted(requestId, subject, 'reconcile', 'position', out.id, out, pHash);
               return out;
             }
+
             const t = now();
-            const isKoruPos = latestPos.leg1Symbol === 'KORUUSDT' && latestPos.leg2Symbol === 'EWYUSDT';
-            if (remoteCheck.ok) {
-              const restored: ExDivPosition = {
-                ...latestPos,
-                status: 'open',
-                attentionReason: null,
-                revision: (latestPos.revision ?? 0) + 1,
-                updatedAt: t,
-              };
-              store.transaction(() => {
-                store.upsertPosition(restored);
-                if (isKoruPos) {
-                  const prevState = store.getKoruRebalanceState();
-                  store.saveKoruRebalanceState({ ...prevState, lastPositionCheck: remoteCheck.check });
+            if (relatedJob.action === 'rebalance') {
+              const start = relatedJob.rebalanceStart;
+              if (!start || start.positionId !== latestPos.id
+                || relatedJob.eventId !== latestPos.eventId || relatedJob.mode !== latestPos.mode
+                || relatedJob.legs.some(leg => leg.legIndex !== 2 || leg.venue !== latestPos.leg2Venue || leg.symbol !== latestPos.leg2Symbol || leg.side !== start.side)) {
+                throw new ContractError(409, 'position_changed', '原调仓任务与持仓归属不一致，请人工核对');
+              }
+              const { position: appliedPos, totalFilledQty } = applyRebalanceFills(latestPos, start, relatedJob.legs, t, { bumpRevision: true });
+              const allTerminal = relatedJob.legs.every(l => l.status !== 'uncertain' && l.status !== 'submitted' && l.status !== 'pending');
+              let updatedPos: ExDivPosition;
+              if (allTerminal && units(appliedPos.leg2Qty) > 0n) {
+                relatedJob.status = units(totalFilledQty) > 0n ? 'completed' : 'failed';
+                relatedJob.message = units(totalFilledQty) > 0n
+                  ? `经查单核实 EWY 调仓累计成交 ${totalFilledQty} 股，已恢复持仓`
+                  : '经查单核实 EWY 调仓未成交，已恢复持仓';
+                updatedPos = { ...appliedPos, status: 'open', attentionReason: null, updatedAt: t };
+              } else {
+                const uncertainCount = relatedJob.legs.filter(l => l.status === 'uncertain' || l.status === 'submitted').length;
+                updatedPos = {
+                  ...appliedPos,
+                  status: 'attention',
+                  attentionReason: allTerminal
+                    ? '核单后 EWY 剩余持仓为 0，请核对交易所实仓后人工处置'
+                    : `EWY 调仓核单仍有 ${uncertainCount} 笔未决（累计已确认成交 ${totalFilledQty} 股），请稍后重试核单或人工处置`,
+                  updatedAt: t,
+                };
+              }
+              relatedJob.updatedAt = t;
+              store.upsertPosition(updatedPos);
+              store.upsertJob(relatedJob);
+              recordAccepted(requestId, subject, 'reconcile', 'position', updatedPos.id, updatedPos, pHash);
+              return updatedPos;
+            }
+
+            const l1 = relatedJob.legs.find(l => l.legIndex === 1);
+            const l2 = [...relatedJob.legs].reverse().find(l => l.legIndex === 2);
+            const closing = relatedJob.action === 'close';
+            if (relatedJob.eventId !== latestPos.eventId || relatedJob.mode !== latestPos.mode
+              || relatedJob.legs.some(leg => {
+                const first = leg.legIndex === 1;
+                const openSide = first ? latestPos.leg1Side : latestPos.leg2Side;
+                return leg.venue !== (first ? latestPos.leg1Venue : latestPos.leg2Venue)
+                  || leg.symbol !== (first ? latestPos.leg1Symbol : latestPos.leg2Symbol)
+                  || leg.reduceOnly !== closing || (closing ? leg.side === openSide : leg.side !== openSide);
+              })) {
+              throw new ContractError(409, 'position_changed', '原任务与持仓归属不一致，请人工核对');
+            }
+            let updatedPos: ExDivPosition = { ...latestPos, ...remainingAfterClose(relatedJob, l1, l2), updatedAt: t };
+            const l1FilledNum = l1 ? Number(l1.filledQty) : 0;
+            const l2FilledNum = l2 ? Number(l2.filledQty) : 0;
+            const l1PriceNum = l1?.avgPrice ? Number(l1.avgPrice) : null;
+            const l2PriceNum = l2?.avgPrice ? Number(l2.avgPrice) : null;
+            const start = relatedJob.closeStart ?? latestPos;
+            const fullExit = l1 && l2 && cmp(start.leg1Qty, l1.filledQty) === 0 && cmp(start.leg2Qty, l2.filledQty) === 0;
+            const partialExit = relatedJob.closeStart && l1?.status === 'partial'
+              && units(updatedPos.leg1Qty) > 0n && units(updatedPos.leg2Qty) > 0n;
+            if (l1 && l2 && (l1.status === 'filled' || l1.status === 'partial') && l2.status === 'filled'
+              && (!closing || fullExit || partialExit)) {
+              relatedJob.status = 'completed';
+              relatedJob.message = '经查单核实两腿均已成交';
+              if (relatedJob.action === 'open') {
+                const p1 = l1PriceNum ?? updatedPos.leg1EntryPrice;
+                const p2 = l2PriceNum ?? updatedPos.leg2EntryPrice;
+                const addedInitialLeg2 = round2(l2FilledNum * (relatedJob.openLeg2IndexPrice ?? p2));
+                const resolvedOpenPos: ExDivPosition = {
+                  ...updatedPos,
+                  status: 'open',
+                  leg1Qty: l1.filledQty,
+                  leg2Qty: l2.filledQty,
+                  leg1EntryPrice: p1,
+                  leg2EntryPrice: p2,
+                  notionalLeg1Usd: round2(l1FilledNum * p1),
+                  initialLeg2NotionalUsd: addedInitialLeg2,
+                  mergedSlices: 1,
+                  revision: (latestPos.revision ?? 0) + 1,
+                  attentionReason: null,
+                  updatedAt: t,
+                };
+                const primary = store.findOpenPositionForMerge({
+                  eventId: latestPos.eventId,
+                  mode: latestPos.mode,
+                  path: latestPos.path,
+                  leg1Venue: latestPos.leg1Venue,
+                  leg1Symbol: latestPos.leg1Symbol,
+                  leg1Side: latestPos.leg1Side,
+                  leg2Venue: latestPos.leg2Venue,
+                  leg2Symbol: latestPos.leg2Symbol,
+                  leg2Side: latestPos.leg2Side,
+                  shadowDividend: latestPos.shadowDividend,
+                  excludePositionId: latestPos.id,
+                });
+                if (primary) {
+                  const evtRatio = store.getEvent(primary.eventId)?.leg2.notionalRatio ?? 3;
+                  const mergedPrimary = mergeOpenPositionIntoPrimary(primary, resolvedOpenPos, evtRatio);
+                  const closedTempPos: ExDivPosition = {
+                    ...latestPos,
+                    status: 'closed',
+                    leg1Qty: '0',
+                    leg2Qty: '0',
+                    notionalLeg1Usd: 0,
+                    attentionReason: null,
+                    closedAt: t,
+                    updatedAt: t,
+                    revision: (latestPos.revision ?? 0) + 1,
+                  };
+                  relatedJob.positionId = mergedPrimary.id;
+                  relatedJob.updatedAt = t;
+                  store.upsertPosition(mergedPrimary);
+                  store.upsertPosition(closedTempPos);
+                  store.upsertJob(relatedJob);
+                  recordAccepted(requestId, subject, 'reconcile', 'position', mergedPrimary.id, mergedPrimary, pHash);
+                  return mergedPrimary;
                 }
-              });
-              recordAccepted(requestId, subject, 'reconcile', 'position', restored.id, restored, pHash);
-              return restored;
+                relatedJob.updatedAt = t;
+                store.upsertPosition(resolvedOpenPos);
+                store.upsertJob(relatedJob);
+                recordAccepted(requestId, subject, 'reconcile', 'position', resolvedOpenPos.id, resolvedOpenPos, pHash);
+                return resolvedOpenPos;
+              } else {
+                const c1 = l1PriceNum ?? updatedPos.leg1EntryPrice;
+                const c2 = l2PriceNum ?? updatedPos.leg2EntryPrice;
+                const s1 = updatedPos.leg1Side === 'long' ? 1 : -1;
+                const s2 = updatedPos.leg2Side === 'long' ? 1 : -1;
+                const realized = Math.round((
+                  (updatedPos.realizedPnlUsd ?? 0)
+                  + s1 * (c1 - updatedPos.leg1EntryPrice) * l1FilledNum
+                  + s2 * (c2 - updatedPos.leg2EntryPrice) * l2FilledNum
+                ) * 100) / 100;
+                const preLeg1Num = Number(start.leg1Qty);
+                const scaledInitLeg2 = !fullExit && updatedPos.initialLeg2NotionalUsd !== undefined && preLeg1Num > 0
+                  ? round2(updatedPos.initialLeg2NotionalUsd * (Number(updatedPos.leg1Qty) / preLeg1Num))
+                  : updatedPos.initialLeg2NotionalUsd;
+                updatedPos = {
+                  ...updatedPos,
+                  ...(fullExit ? {
+                    status: 'closed' as const,
+                    leg1ClosePrice: c1, leg2ClosePrice: c2, closedAt: t,
+                  } : {
+                    status: 'open' as const,
+                    notionalLeg1Usd: Math.round(Number(updatedPos.leg1Qty) * updatedPos.leg1EntryPrice * 100) / 100,
+                    ...(scaledInitLeg2 !== undefined ? { initialLeg2NotionalUsd: scaledInitLeg2 } : {}),
+                  }),
+                  realizedPnlUsd: realized,
+                  attentionReason: null,
+                };
+              }
+            } else if (l1 && (l1.status === 'canceled' || l1.status === 'rejected') && l1FilledNum === 0
+              && l2FilledNum === 0 && (!l2 || l2.status === 'pending' || l2.status === 'canceled' || l2.status === 'rejected')) {
+              relatedJob.status = 'failed';
+              relatedJob.message = '经查单核实两腿均未成交，已解除异常锁定';
+              updatedPos = {
+                ...updatedPos,
+                status: relatedJob.action === 'open' ? 'closed' : 'open',
+                attentionReason: null,
+                ...(relatedJob.action === 'open' ? { closedAt: t, realizedPnlUsd: 0 } : {}),
+              };
+            } else {
+              // 同步已核实的部分/单腿成交数量与均价，避免页面展示 0 掩盖真实裸露敞口（BP1-5）
+              if (relatedJob.action === 'open') {
+                if (l1 && l1FilledNum > 0) {
+                  updatedPos.leg1Qty = l1.filledQty;
+                  if (l1PriceNum !== null) updatedPos.leg1EntryPrice = l1PriceNum;
+                  updatedPos.notionalLeg1Usd = Math.round(l1FilledNum * updatedPos.leg1EntryPrice * 100) / 100;
+                }
+                if (l2 && l2FilledNum > 0) {
+                  updatedPos.leg2Qty = l2.filledQty;
+                  if (l2PriceNum !== null) updatedPos.leg2EntryPrice = l2PriceNum;
+                }
+              }
+              updatedPos.attentionReason = `最新查单结果：Leg1=${l1?.status ?? 'unknown'}(${l1?.filledQty ?? '0'})，Leg2=${l2?.status ?? 'unknown'}(${l2?.filledQty ?? '0'})；若已在交易所手工平仓/补对冲，请点击「解除异常」`;
             }
-            if (isKoruPos) {
-              const prevState = store.getKoruRebalanceState();
-              store.saveKoruRebalanceState({ ...prevState, lastPositionCheck: remoteCheck.check });
-            }
-            recordAccepted(requestId, subject, 'reconcile', 'position', latestPos.id, latestPos, pHash);
-            return latestPos;
-          }
-          recordAccepted(requestId, subject, 'reconcile', 'position', pos.id, pos, pHash);
-          return pos;
-        }
-
-        for (const leg of relatedJob.legs) {
-          if (leg.status === 'uncertain' || leg.status === 'submitted') {
-            applyReport(leg, await queryLegStatus(leg, relatedJob.createdAt, signal));
-          }
-        }
-
-        // L091: 异步查单返回后重新读取最新持仓状态，防止覆盖并发的人工解除
-        const latestPos = store.getPosition(positionId);
-        if (!latestPos || latestPos.status !== 'attention') {
-          const out = latestPos ?? pos;
-          recordAccepted(requestId, subject, 'reconcile', 'position', out.id, out, pHash);
-          return out;
-        }
-
-        const t = now();
-        if (relatedJob.action === 'rebalance') {
-          const start = relatedJob.rebalanceStart;
-          if (!start || start.positionId !== latestPos.id
-            || relatedJob.eventId !== latestPos.eventId || relatedJob.mode !== latestPos.mode
-            || relatedJob.legs.some(leg => leg.legIndex !== 2 || leg.venue !== latestPos.leg2Venue || leg.symbol !== latestPos.leg2Symbol || leg.side !== start.side)) {
-            throw new ContractError(409, 'position_changed', '原调仓任务与持仓归属不一致，请人工核对');
-          }
-          const { position: appliedPos, totalFilledQty } = applyRebalanceFills(latestPos, start, relatedJob.legs, t, { bumpRevision: true });
-          const allTerminal = relatedJob.legs.every(l => l.status !== 'uncertain' && l.status !== 'submitted' && l.status !== 'pending');
-          let updatedPos: ExDivPosition;
-          if (allTerminal && units(appliedPos.leg2Qty) > 0n) {
-            relatedJob.status = units(totalFilledQty) > 0n ? 'completed' : 'failed';
-            relatedJob.message = units(totalFilledQty) > 0n
-              ? `经查单核实 EWY 调仓累计成交 ${totalFilledQty} 股，已恢复持仓`
-              : '经查单核实 EWY 调仓未成交，已恢复持仓';
-            updatedPos = { ...appliedPos, status: 'open', attentionReason: null, updatedAt: t };
-          } else {
-            const uncertainCount = relatedJob.legs.filter(l => l.status === 'uncertain' || l.status === 'submitted').length;
-            updatedPos = {
-              ...appliedPos,
-              status: 'attention',
-              attentionReason: allTerminal
-                ? '核单后 EWY 剩余持仓为 0，请核对交易所实仓后人工处置'
-                : `EWY 调仓核单仍有 ${uncertainCount} 笔未决（累计已确认成交 ${totalFilledQty} 股），请稍后重试核单或人工处置`,
-              updatedAt: t,
-            };
-          }
-          relatedJob.updatedAt = t;
-          store.transaction(() => {
+            relatedJob.updatedAt = t;
             store.upsertPosition(updatedPos);
             store.upsertJob(relatedJob);
+            recordAccepted(requestId, subject, 'reconcile', 'position', updatedPos.id, updatedPos, pHash);
+            return updatedPos;
           });
-          recordAccepted(requestId, subject, 'reconcile', 'position', updatedPos.id, updatedPos, pHash);
-          return updatedPos;
+        } finally {
+          busyPositions.delete(positionId);
         }
-        const l1 = relatedJob.legs.find(l => l.legIndex === 1);
-        const l2 = [...relatedJob.legs].reverse().find(l => l.legIndex === 2);
-        const closing = relatedJob.action === 'close';
-        if (relatedJob.eventId !== latestPos.eventId || relatedJob.mode !== latestPos.mode
-          || relatedJob.legs.some(leg => {
-            const first = leg.legIndex === 1;
-            const openSide = first ? latestPos.leg1Side : latestPos.leg2Side;
-            return leg.venue !== (first ? latestPos.leg1Venue : latestPos.leg2Venue)
-              || leg.symbol !== (first ? latestPos.leg1Symbol : latestPos.leg2Symbol)
-              || leg.reduceOnly !== closing || (closing ? leg.side === openSide : leg.side !== openSide);
-          })) {
-          throw new ContractError(409, 'position_changed', '原任务与持仓归属不一致，请人工核对');
-        }
-        let updatedPos: ExDivPosition = { ...latestPos, ...remainingAfterClose(relatedJob, l1, l2), updatedAt: t };
-        const l1FilledNum = l1 ? Number(l1.filledQty) : 0;
-        const l2FilledNum = l2 ? Number(l2.filledQty) : 0;
-        const l1PriceNum = l1?.avgPrice ? Number(l1.avgPrice) : null;
-        const l2PriceNum = l2?.avgPrice ? Number(l2.avgPrice) : null;
-        const start = relatedJob.closeStart ?? latestPos;
-        const fullExit = l1 && l2 && cmp(start.leg1Qty, l1.filledQty) === 0 && cmp(start.leg2Qty, l2.filledQty) === 0;
-        const partialExit = relatedJob.closeStart && l1?.status === 'partial'
-          && units(updatedPos.leg1Qty) > 0n && units(updatedPos.leg2Qty) > 0n;
-        if (l1 && l2 && (l1.status === 'filled' || l1.status === 'partial') && l2.status === 'filled'
-          && (!closing || fullExit || partialExit)) {
-          relatedJob.status = 'completed';
-          relatedJob.message = '经查单核实两腿均已成交';
-          if (relatedJob.action === 'open') {
-            const p1 = l1PriceNum ?? updatedPos.leg1EntryPrice;
-            const p2 = l2PriceNum ?? updatedPos.leg2EntryPrice;
-            updatedPos = {
-              ...updatedPos,
-              status: 'open',
-              leg1Qty: l1.filledQty,
-              leg2Qty: l2.filledQty,
-              leg1EntryPrice: p1,
-              leg2EntryPrice: p2,
-              notionalLeg1Usd: Math.round(l1FilledNum * p1 * 100) / 100,
-              attentionReason: null,
-            };
-          } else {
-            const c1 = l1PriceNum ?? updatedPos.leg1EntryPrice;
-            const c2 = l2PriceNum ?? updatedPos.leg2EntryPrice;
-            const s1 = updatedPos.leg1Side === 'long' ? 1 : -1;
-            const s2 = updatedPos.leg2Side === 'long' ? 1 : -1;
-            const realized = Math.round((
-              (updatedPos.realizedPnlUsd ?? 0)
-              + s1 * (c1 - updatedPos.leg1EntryPrice) * l1FilledNum
-              + s2 * (c2 - updatedPos.leg2EntryPrice) * l2FilledNum
-            ) * 100) / 100;
-            updatedPos = {
-              ...updatedPos,
-              ...(fullExit ? {
-                status: 'closed' as const,
-                leg1ClosePrice: c1, leg2ClosePrice: c2, closedAt: t,
-              } : {
-                status: 'open' as const,
-                notionalLeg1Usd: Math.round(Number(updatedPos.leg1Qty) * updatedPos.leg1EntryPrice * 100) / 100,
-              }),
-              realizedPnlUsd: realized,
-              attentionReason: null,
-            };
-          }
-        } else if (l1 && (l1.status === 'canceled' || l1.status === 'rejected') && l1FilledNum === 0
-          && l2FilledNum === 0 && (!l2 || l2.status === 'pending' || l2.status === 'canceled' || l2.status === 'rejected')) {
-          relatedJob.status = 'failed';
-          relatedJob.message = '经查单核实两腿均未成交，已解除异常锁定';
-          updatedPos = {
-            ...updatedPos,
-            status: relatedJob.action === 'open' ? 'closed' : 'open',
-            attentionReason: null,
-            ...(relatedJob.action === 'open' ? { closedAt: t, realizedPnlUsd: 0 } : {}),
-          };
-        } else {
-          // 同步已核实的部分/单腿成交数量与均价，避免页面展示 0 掩盖真实裸露敞口（BP1-5）
-          if (relatedJob.action === 'open') {
-            if (l1 && l1FilledNum > 0) {
-              updatedPos.leg1Qty = l1.filledQty;
-              if (l1PriceNum !== null) updatedPos.leg1EntryPrice = l1PriceNum;
-              updatedPos.notionalLeg1Usd = Math.round(l1FilledNum * updatedPos.leg1EntryPrice * 100) / 100;
-            }
-            if (l2 && l2FilledNum > 0) {
-              updatedPos.leg2Qty = l2.filledQty;
-              if (l2PriceNum !== null) updatedPos.leg2EntryPrice = l2PriceNum;
-            }
-          }
-          updatedPos.attentionReason = `最新查单结果：Leg1=${l1?.status ?? 'unknown'}(${l1?.filledQty ?? '0'})，Leg2=${l2?.status ?? 'unknown'}(${l2?.filledQty ?? '0'})；若已在交易所手工平仓/补对冲，请点击「解除异常」`;
-        }
-        relatedJob.updatedAt = t;
-        store.transaction(() => {
-          store.upsertPosition(updatedPos);
-          store.upsertJob(relatedJob);
-        });
-        recordAccepted(requestId, subject, 'reconcile', 'position', updatedPos.id, updatedPos, pHash);
-        return updatedPos;
-      } finally {
-        busyPositions.delete(positionId);
-      }
+      })();
+      pendingConfirmations.set(requestId, { subject, hash: pHash, action: 'reconcile', result: run });
+      return await run;
     } catch (err) {
       recordIfDeterministicContractError(requestId, subject, 'reconcile', pHash, err);
       throw err;
+    } finally {
+      pendingConfirmations.delete(requestId);
     }
   }
 

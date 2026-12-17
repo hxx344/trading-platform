@@ -218,20 +218,31 @@ export function computeEventPricing(
   // Path C: 特殊费率 -D/M 乘以多仓标记名义额，现金流为 D×币安持仓数量。未录入时仅供情景测算。
   const leg1Price = leg1Q.mid > 0 ? leg1Q.mid : leg1Q.markPrice;
   const leg2Price = leg2Q.mid > 0 ? leg2Q.mid : leg2Q.markPrice;
+  const leg1IndexPrice = typeof leg1Q.indexPrice === 'number' && Number.isFinite(leg1Q.indexPrice) && leg1Q.indexPrice > 0
+    ? leg1Q.indexPrice
+    : null;
+  const leg2IndexPrice = typeof leg2Q.indexPrice === 'number' && Number.isFinite(leg2Q.indexPrice) && leg2Q.indexPrice > 0
+    ? leg2Q.indexPrice
+    : null;
+  // 路径 A 按指数价对齐二腿名义比例，深贴水时反映真实 EWY 委托名义与对应手续费/滑点/资金费成本；缺 indexPrice 回退名义比例
+  const effectiveRatio = event.path === 'A' && leg1IndexPrice !== null && leg1Price > 0
+    ? (leg2IndexPrice !== null && leg2Price > 0
+        ? ratio * (leg1IndexPrice / leg1Price) * (leg2Price / leg2IndexPrice)
+        : ratio * (leg1IndexPrice / leg1Price))
+    : ratio;
+  const effectiveNotionalLeg2Usd = round2(notionalLeg1Usd * effectiveRatio);
+  const effectiveTotalNotionalUsd = round2(notionalLeg1Usd + effectiveNotionalLeg2Usd);
   const div1Rate = leg1Price > 0 ? event.leg1.dividendUsd / leg1Price : 0;
   const div2Rate = event.path === 'B' && leg2Price > 0 ? event.leg2.dividendUsd / leg2Price : 0;
   const bnBpPerDollar = binanceWindow && !missedEntry && !earlyExit && leg2Price > 0 ? ratio * 10_000 / leg2Price : 0;
   const grossDividendLeg1Bp = event.path === 'C'
     ? (event.binanceDividendUsd ?? event.leg1.dividendUsd) * bnBpPerDollar
     : (div1Rate + ratio * div2Rate) * 10_000;
-  const grossDividendTotalBp = grossDividendLeg1Bp / (1 + ratio);
+  const grossDividendTotalBp = grossDividendLeg1Bp / (1 + effectiveRatio);
 
   // 2. 建仓基差成本：
   // - Path C：跨所同标的价差，买 BN 相对卖 HL 的溢价 (leg2Price - leg1Price) / leg1Price；
   // - Path A：做空豁免杠杆 ETF 相对币安指数价的永续贴水成本 max(0, (indexPrice - leg1Price) / leg1Price)，升水不虚增收益，缺 indexPrice 保持 0。
-  const leg1IndexPrice = typeof leg1Q.indexPrice === 'number' && Number.isFinite(leg1Q.indexPrice) && leg1Q.indexPrice > 0
-    ? leg1Q.indexPrice
-    : null;
   const entryBasisBp = event.path === 'C' && leg1Price > 0
     ? ((leg2Price - leg1Price) / leg1Price) * 10_000
     : event.path === 'A' && leg1IndexPrice !== null && leg1Price > 0
@@ -244,12 +255,12 @@ export function computeEventPricing(
   // 3. 双边手续费（开+平 = 2x，按 Leg 1 名义归集）
   const leg1FeeBp = event.leg1.venue === 'hyperliquid-xyz' ? hlTakerFeeBp : binanceTakerFeeBp;
   const leg2FeeBp = event.leg2.venue === 'hyperliquid-xyz' ? hlTakerFeeBp : binanceTakerFeeBp;
-  const feeCostLeg1Bp = 2 * (leg1FeeBp + ratio * leg2FeeBp);
+  const feeCostLeg1Bp = 2 * (leg1FeeBp + effectiveRatio * leg2FeeBp);
 
   // 4. 双边滑点与价差冲击（开仓按当前盘口，平仓保守按同档估算）
   const open1 = legOneWayImpactBp(leg1Q, event.leg1.openSide, notionalLeg1Usd);
-  const open2 = legOneWayImpactBp(leg2Q, event.leg2.openSide, notionalLeg2Usd);
-  const slippageCostLeg1Bp = 2 * (open1.bp + ratio * open2.bp);
+  const open2 = legOneWayImpactBp(leg2Q, event.leg2.openSide, effectiveNotionalLeg2Usd);
+  const slippageCostLeg1Bp = 2 * (open1.bp + effectiveRatio * open2.bp);
 
   const lowVol = (leg1Q.volume24hUsd !== null && leg1Q.volume24hUsd < MIN_LIQUIDITY_24H_USD)
     || (leg2Q.volume24hUsd !== null && leg2Q.volume24hUsd < MIN_LIQUIDITY_24H_USD);
@@ -274,14 +285,14 @@ export function computeEventPricing(
     event.leg1.venue === 'hyperliquid-xyz' ? hlSettle1 : bnSettle1,
   );
   const leg2FundingRateCost = legFundingCostRate(event.leg2.openSide, leg2Q.fundingRate, bnSettle2);
-  const fundingCostLeg1Bp = (leg1FundingRateCost + ratio * leg2FundingRateCost) * 10_000;
+  const fundingCostLeg1Bp = (leg1FundingRateCost + effectiveRatio * leg2FundingRateCost) * 10_000;
 
   const totalCostBp = entryBasisBp + feeCostLeg1Bp + slippageCostLeg1Bp + fundingCostLeg1Bp;
   const netYieldLeg1Bp = grossDividendLeg1Bp - totalCostBp;
   const breakEvenDividendUsd = bnBpPerDollar > 0 ? Math.max(0, totalCostBp / bnBpPerDollar) : undefined;
   const netYieldHighBp = bnBpPerDollar > 0 && event.binanceDividendUsd === undefined && event.capitalGainHighUsd !== undefined
     ? round2(event.capitalGainHighUsd * bnBpPerDollar - totalCostBp) : undefined;
-  const netYieldTotalBp = netYieldLeg1Bp / (1 + ratio);
+  const netYieldTotalBp = netYieldLeg1Bp / (1 + effectiveRatio);
   const expectedPnlUsd = (notionalLeg1Usd * netYieldLeg1Bp) / 10_000;
 
   if (netYieldLeg1Bp <= 0) {
@@ -295,8 +306,8 @@ export function computeEventPricing(
     breakEvenDividendUsd,
     netYieldHighBp,
     notionalLeg1Usd: round2(notionalLeg1Usd),
-    notionalLeg2Usd,
-    totalNotionalUsd,
+    notionalLeg2Usd: effectiveNotionalLeg2Usd,
+    totalNotionalUsd: effectiveTotalNotionalUsd,
     grossDividendLeg1Bp: round2(grossDividendLeg1Bp),
     grossDividendTotalBp: round2(grossDividendTotalBp),
     entryBasisBp: round2(entryBasisBp),

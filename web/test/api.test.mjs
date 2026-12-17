@@ -164,3 +164,28 @@ test('api：版本化四腿确认须有组和两笔不同的任务，旧确认�
   }
   await withFetch(async () => Response.json(valid), async () => assert.deepEqual(await writeTradeRequest(path, body), valid));
 });
+
+test('F-P2-3: 除息套利调仓、配置与远端实仓同步路由归类为写操作，超时严格报结果未知', async () => {
+  const writePaths = [
+    '/api/exdiv-arb/rebalance',
+    '/api/exdiv-arb/koru-rebalance/config',
+    '/api/exdiv-arb/positions/exp-deadbeef0001/sync-remote',
+  ];
+
+  for (const path of writePaths) {
+    await withFetch((_input, init) => new Promise((_resolve, reject) => {
+      init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+    }), async () => {
+      await assert.rejects(
+        api(path, { body: { sample: true }, timeoutMs: 5 }),
+        error => !(error instanceof ApiError) && error.name === 'TimeoutError' && /请求超时，结果未知/.test(error.message),
+        `${path} api timeout must be write-unknown`,
+      );
+      await assert.rejects(
+        writeTradeRequest(path, { requestId: '12345678-0000-0000-0000-123456789abc', sample: true }, { timeoutMs: 5 }),
+        error => !(error instanceof ApiError) && error.name === 'TimeoutError' && /请求超时，结果未知/.test(error.message),
+        `${path} writeTradeRequest timeout must be write-unknown`,
+      );
+    });
+  }
+});

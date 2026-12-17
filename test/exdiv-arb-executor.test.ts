@@ -2039,3 +2039,220 @@ test('同事件成功开仓原子合仓（递增 revision 作废旧平仓预览�
   assert.equal(mainStillOpen.leg1Qty, '30');
   assert.equal(mainStillOpen.mergedSlices, 3);
 });
+
+test('B-P1-1: reconcilePosition 核实第 2 批 open 异常单两腿成交后自动合仓并按 openLeg2IndexPrice 累加 initialLeg2NotionalUsd', async t => {
+  const h = liveHarness(t);
+  const pathAEvent = h.engine.upsertEvent({
+    id: 'test-patha-merge-rec',
+    path: 'A',
+    name: 'PathA 合并核单',
+    exDate: '2026-12-29',
+    leg1Symbol: 'AAAUSDT',
+    leg2Symbol: 'BBBUSDT',
+    leg1DividendUsd: 2,
+    hedgeRatio: 1,
+  });
+
+  // 给 leg1/leg2 注入显式 indexPrice（leg2 indexPrice=24，故意区别于成交价 26，以验证使用 openLeg2IndexPrice）
+  const origFetch = h.feed.fetchEventQuote;
+  h.feed.fetchEventQuote = async (event, sig) => {
+    const q = await origFetch(event, sig);
+    if (event.id === pathAEvent.id && q.leg1 && q.leg2) {
+      q.leg1.indexPrice = 25;
+      q.leg2.indexPrice = 24;
+    }
+    return q;
+  };
+
+  let uncertainLeg2 = false;
+  h.api.fill = async p => {
+    if (uncertainLeg2 && p.symbol === 'BBBUSDT') {
+      return { status: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: null, error: 'timeout' };
+    }
+    return {
+      status: 'filled',
+      filledQty: p.quantity,
+      avgPrice: p.symbol === 'BBBUSDT' ? '26' : '25',
+      remoteOrderId: 'r-' + p.clientOrderId,
+      error: null,
+    };
+  };
+
+  // 第 1 批正常开仓：建立主仓 p1
+  const p1 = await h.open(pathAEvent.id);
+  assert.equal(p1.status, 'open');
+  assert.equal(p1.mergedSlices, 1);
+  const expectedBatchInitial = Math.round(Number(p1.leg2Qty) * 24 * 100) / 100;
+  assert.equal(p1.initialLeg2NotionalUsd, expectedBatchInitial);
+
+  // 第 2 批开仓 leg2 变 uncertain → 生成独立临时 attention 仓 pTemp 及保存 openLeg2IndexPrice=24 的任务
+  uncertainLeg2 = true;
+  const pTemp = await h.open(pathAEvent.id);
+  assert.notEqual(pTemp.id, p1.id);
+  assert.equal(pTemp.status, 'attention');
+  const batch2Job = h.store.listJobs().find(j => j.positionId === pTemp.id)!;
+  assert.equal(batch2Job.openLeg2IndexPrice, 24);
+  const batch2Leg2Req = batch2Job.legs.find(l => l.legIndex === 2)!.requestedQty;
+
+  // 核单返回 leg2 完整成交（成交均价 26，但 initialLeg2NotionalUsd 必须按 openLeg2IndexPrice=24 累加）
+  h.api.query = async () => ({
+    status: 'filled',
+    filledQty: batch2Leg2Req,
+    avgPrice: '26',
+    remoteOrderId: 'r-rec-l2',
+    error: null,
+  });
+  const merged = await h.engine.reconcilePosition(pTemp.id, 'rec-open-merge-1', 's1', signal);
+  assert.equal(merged.id, p1.id);
+  assert.equal(merged.status, 'open');
+  assert.equal(merged.mergedSlices, 2);
+  assert.equal(Number(merged.leg1Qty), Number(p1.leg1Qty) * 2);
+  assert.equal(Number(merged.leg2Qty), Math.round((Number(p1.leg2Qty) + Number(batch2Leg2Req)) * 100) / 100);
+  const expectedMergedInitial = Math.round((expectedBatchInitial + Number(batch2Leg2Req) * 24) * 100) / 100;
+  assert.equal(merged.initialLeg2NotionalUsd, expectedMergedInitial);
+
+  // 临时仓已关闭清零，关联任务指向主仓，活跃仓位仅剩 1 条
+  const closedTemp = h.store.getPosition(pTemp.id)!;
+  assert.equal(closedTemp.status, 'closed');
+  assert.equal(closedTemp.leg1Qty, '0');
+  assert.equal(closedTemp.leg2Qty, '0');
+  assert.equal(closedTemp.notionalLeg1Usd, 0);
+  assert.equal(closedTemp.attentionReason, null);
+  assert.equal(h.store.getJob(batch2Job.id)?.positionId, p1.id);
+  assert.equal(h.store.getJob(batch2Job.id)?.status, 'completed');
+  assert.equal(h.store.listActivePositions().length, 1);
+
+  // 无已有主仓时：单批 open 异常单核单完成后应补全 initialLeg2NotionalUsd 与 mergedSlices=1
+  const hSingle = liveHarness(t);
+  const singleEv = hSingle.engine.upsertEvent({
+    id: 'test-patha-single-rec',
+    path: 'A',
+    name: 'PathA 单批核单',
+    exDate: '2026-12-29',
+    leg1Symbol: 'AAAUSDT',
+    leg2Symbol: 'BBBUSDT',
+    leg1DividendUsd: 2,
+    hedgeRatio: 1,
+  });
+  const origSingleFetch = hSingle.feed.fetchEventQuote;
+  hSingle.feed.fetchEventQuote = async (ev, sig) => {
+    const q = await origSingleFetch(ev, sig);
+    if (ev.id === singleEv.id && q.leg1 && q.leg2) {
+      q.leg1.indexPrice = 25;
+      q.leg2.indexPrice = 24;
+    }
+    return q;
+  };
+  hSingle.api.fill = async p => p.symbol === 'BBBUSDT'
+    ? { status: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: null, error: 'timeout' }
+    : { status: 'filled', filledQty: p.quantity, avgPrice: '25', remoteOrderId: 'r-' + p.clientOrderId, error: null };
+  const pSingleAttn = await hSingle.open(singleEv.id);
+  const singleJob = hSingle.store.listJobs().find(j => j.positionId === pSingleAttn.id)!;
+  const singleL2Qty = singleJob.legs.find(l => l.legIndex === 2)!.requestedQty;
+  hSingle.api.query = async () => ({ status: 'filled', filledQty: singleL2Qty, avgPrice: '26', remoteOrderId: 'r-single-l2', error: null });
+  const pSingleOpen = await hSingle.engine.reconcilePosition(pSingleAttn.id, 'rec-single-open', 's1', signal);
+  assert.equal(pSingleOpen.id, pSingleAttn.id);
+  assert.equal(pSingleOpen.status, 'open');
+  assert.equal(pSingleOpen.mergedSlices, 1);
+  assert.equal(pSingleOpen.initialLeg2NotionalUsd, Math.round(Number(singleL2Qty) * 24 * 100) / 100);
+});
+
+test('B-P2-1: 实盘直接部分平仓与 reconcilePosition 部分平仓均等比缩放 initialLeg2NotionalUsd', async t => {
+  const h = liveHarness(t);
+  const origFill = h.api.fill;
+  h.api.fill = async p => ({ ...await origFill(p), avgPrice: '25' });
+
+  // 开仓：leg1=10, leg2=10, initialLeg2NotionalUsd=250
+  const p1 = await h.open();
+  assert.equal(p1.leg1Qty, '10');
+  assert.equal(p1.initialLeg2NotionalUsd, 250);
+
+  // 1. 直接部分平仓 50%（leg1 成交 5 / leg2 成交 5）→ initialLeg2NotionalUsd 等比缩为 125
+  const prvClose1 = await h.engine.previewClose({ positionId: p1.id }, signal);
+  h.api.fill = async p => p.symbol === 'AAAUSDT'
+    ? { status: 'partial', filledQty: '5', avgPrice: '25', remoteOrderId: 'r-c1', error: null }
+    : { status: 'filled', filledQty: p.quantity, avgPrice: '25', remoteOrderId: 'r-c2', error: null };
+  const afterDirectPartial = await h.close(prvClose1.previewId, 'close-partial-direct');
+  assert.equal(afterDirectPartial.position.status, 'open');
+  assert.equal(afterDirectPartial.position.leg1Qty, '5');
+  assert.equal(afterDirectPartial.position.initialLeg2NotionalUsd, 125);
+
+  // 2. reconcilePosition 部分平仓：再平 2 股（leg1 partial 2，leg2 uncertain → 核单确认 2 股）→ initialLeg2NotionalUsd = 125 * (3/5) = 75
+  const prvClose2 = await h.engine.previewClose({ positionId: p1.id }, signal);
+  h.api.fill = async p => p.symbol === 'AAAUSDT'
+    ? { status: 'partial', filledQty: '2', avgPrice: '25', remoteOrderId: 'r-c3', error: null }
+    : { status: 'uncertain', filledQty: '0', avgPrice: null, remoteOrderId: null, error: 'timeout' };
+  const attnPartial = await h.close(prvClose2.previewId, 'close-partial-uncertain');
+  assert.equal(attnPartial.position.status, 'attention');
+  h.api.query = async () => ({ status: 'filled', filledQty: '2', avgPrice: '25', remoteOrderId: 'r-c4', error: null });
+  const afterRecPartial = await h.engine.reconcilePosition(p1.id, 'rec-partial-close', 's1', signal);
+  assert.equal(afterRecPartial.status, 'open');
+  assert.equal(afterRecPartial.leg1Qty, '3');
+  assert.equal(afterRecPartial.initialLeg2NotionalUsd, 75);
+});
+
+test('B-P2-5 & F-P2-1: shadow 模式不同 shadowDividend 不合仓，且 stateView().recentJobs 超过 40 条历史任务仍保留在途/异常任务', async t => {
+  const h = liveHarness(t);
+
+  // 1. 路径 C shadow 模式不同 shadowDividend（1.0 vs 2.0）不得合并为同一仓位
+  const e1 = h.engine.upsertEvent({ ...crossEvent, binanceDividendUsd: 1.0 });
+  h.setClock(e1.cutoffUtcMs - 3_600_000);
+  const prv1 = await h.engine.previewOpen({ eventId: e1.id, mode: 'shadow', notionalLeg1Usd: 250 }, signal);
+  const res1 = await h.engine.executeOpen({ requestId: 'sh-div-1', previewId: prv1.previewId }, 'sh-div-1', 's1', signal) as { position: ExDivPosition };
+  assert.equal(res1.position.shadowDividend?.usd, 1.0);
+
+  h.engine.upsertEvent({ ...crossEvent, binanceDividendUsd: 2.0 });
+  const prv2 = await h.engine.previewOpen({ eventId: e1.id, mode: 'shadow', notionalLeg1Usd: 250 }, signal);
+  const res2 = await h.engine.executeOpen({ requestId: 'sh-div-2', previewId: prv2.previewId }, 'sh-div-2', 's1', signal) as { position: ExDivPosition };
+  assert.equal(res2.position.shadowDividend?.usd, 2.0);
+  assert.notEqual(res1.position.id, res2.position.id);
+  assert.equal(h.store.listActivePositions().filter(p => p.eventId === e1.id).length, 2);
+
+  // 2. 超过 40 条更新的 completed 历史任务后，更早的 attention / running 任务仍保留在 stateView().recentJobs 中
+  const tBase = e1.cutoffUtcMs - 3_600_000;
+  const oldAttnJob: ExDivJob = {
+    id: 'exj-old-attn',
+    requestId: 'req-old-attn',
+    eventId: liveEvent.id,
+    positionId: 'exp-old-attn',
+    action: 'open',
+    mode: 'live',
+    source: 'manual',
+    status: 'attention',
+    notionalLeg1Usd: 250,
+    message: 'older attention',
+    createdAt: tBase - 200_000,
+    updatedAt: tBase - 200_000,
+    legs: [],
+  };
+  const oldRunJob: ExDivJob = {
+    ...oldAttnJob,
+    id: 'exj-old-run',
+    requestId: 'req-old-run',
+    status: 'running',
+    message: 'older running',
+    createdAt: tBase - 190_000,
+    updatedAt: tBase - 190_000,
+  };
+  h.store.upsertJob(oldAttnJob);
+  h.store.upsertJob(oldRunJob);
+  for (let i = 0; i < 45; i++) {
+    h.store.upsertJob({
+      ...oldAttnJob,
+      id: `exj-hist-${i}`,
+      requestId: `req-hist-${i}`,
+      status: 'completed',
+      message: `hist ${i}`,
+      createdAt: tBase - 100_000 + i * 1000,
+      updatedAt: tBase - 100_000 + i * 1000,
+    });
+  }
+  const recent = h.engine.stateView().recentJobs;
+  const recentIds = recent.map(j => j.id);
+  assert.ok(recentIds.includes('exj-old-attn'), 'recentJobs must keep older attention job beyond 40 history rows');
+  assert.ok(recentIds.includes('exj-old-run'), 'recentJobs must keep older running job beyond 40 history rows');
+  assert.equal(new Set(recentIds).size, recentIds.length, 'recentJobs must not contain duplicates');
+  for (let i = 1; i < recent.length; i++) {
+    assert.ok(recent[i - 1]!.updatedAt >= recent[i]!.updatedAt, 'recentJobs must be sorted by updatedAt desc');
+  }
+});

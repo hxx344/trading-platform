@@ -286,3 +286,85 @@ test('分批冷却、KORU 自动调仓配置校验与 jobActionLabel/outcome 标
   assert.equal(validateKoruRebalanceConfigDraft({ ...cfgDraft, maxEwyMultiplierOfBase: '3.5' }).ok, false);
   assert.equal(validateKoruRebalanceConfigDraft({ ...cfgDraft, positionMismatchTolerancePct: '0.05' }).ok, false);
 });
+
+test('F-P2-3: validateKoruRebalanceConfigDraft 全字段边界/空串/NaN/非整数 与 sliceCooldownSeconds 边界覆盖', () => {
+  const minValid = {
+    enabled: true,
+    windowStartBeforeCloseMin: '5',
+    windowEndBeforeCloseMin: '1',
+    minDriftPct: '0.5',
+    minDeltaUsd: '10',
+    forceDeltaUsd: '50',
+    maxOrderNotionalUsd: '20',
+    maxSlicesPerRound: '1',
+    maxEwyNotionalUsd: '0',
+    maxEwyMultiplierOfBase: '1',
+    minAvailableMarginUsd: '0',
+    pauseAddAboveDiscountRealizedPct: '0',
+    pauseAddAboveDailyFundingBp: '0',
+    positionMismatchTolerancePct: '0.1',
+  };
+  const maxValid = {
+    enabled: false,
+    windowStartBeforeCloseMin: '60',
+    windowEndBeforeCloseMin: '30',
+    minDriftPct: '20',
+    minDeltaUsd: '10000',
+    forceDeltaUsd: '100000',
+    maxOrderNotionalUsd: '50000',
+    maxSlicesPerRound: '20',
+    maxEwyNotionalUsd: '2000000',
+    maxEwyMultiplierOfBase: '3',
+    minAvailableMarginUsd: '1000000',
+    pauseAddAboveDiscountRealizedPct: '100',
+    pauseAddAboveDailyFundingBp: '500',
+    positionMismatchTolerancePct: '10',
+  };
+  assert.equal(validateKoruRebalanceConfigDraft(minValid).ok, true);
+  assert.equal(validateKoruRebalanceConfigDraft(maxValid).ok, true);
+
+  // 全部 13 个数值字段的下界越界、上界越界、空串、NaN、非数字文本
+  const fieldCases = [
+    ['windowStartBeforeCloseMin', '4', '61', '15.5'],
+    ['windowEndBeforeCloseMin', '0', '31', '2.5'],
+    ['minDriftPct', '0.49', '20.01', null],
+    ['minDeltaUsd', '9.99', '10000.01', null],
+    ['forceDeltaUsd', '49.99', '100000.01', null],
+    ['maxOrderNotionalUsd', '19.99', '50000.01', null],
+    ['maxSlicesPerRound', '0', '21', '3.5'],
+    ['maxEwyNotionalUsd', '-0.01', '2000000.01', null],
+    ['maxEwyMultiplierOfBase', '0.99', '3.01', null],
+    ['minAvailableMarginUsd', '-1', '1000000.01', null],
+    ['pauseAddAboveDiscountRealizedPct', '-0.1', '100.1', null],
+    ['pauseAddAboveDailyFundingBp', '-1', '500.1', null],
+    ['positionMismatchTolerancePct', '0.09', '10.01', null],
+  ];
+  const baseValid = { ...minValid, windowStartBeforeCloseMin: '30', windowEndBeforeCloseMin: '5' };
+  for (const [field, low, high, nonInt] of fieldCases) {
+    for (const badVal of [low, high, '', '   ', 'NaN', 'Infinity', 'abc', ...(nonInt ? [nonInt] : [])]) {
+      assert.equal(
+        validateKoruRebalanceConfigDraft({ ...baseValid, [field]: badVal }).ok,
+        false,
+        `${field}=${JSON.stringify(badVal)} should fail`,
+      );
+    }
+  }
+  assert.equal(validateKoruRebalanceConfigDraft({ ...baseValid, windowStartBeforeCloseMin: '15', windowEndBeforeCloseMin: '15' }).ok, false);
+  assert.equal(validateKoruRebalanceConfigDraft({ ...baseValid, windowStartBeforeCloseMin: '10', windowEndBeforeCloseMin: '20' }).ok, false);
+
+  // validateAutoRuleDraft sliceCooldownSeconds 边界（空串默认 0，上限 86400）
+  const baseRule = autoRuleToDraft(null, 'seed-a-koru-ewy-2026-12-29', undefined, 'terms');
+  const ruleOpts = { maxSingleNotionalUsd: 2000, unverifiedExemption: false };
+  const emptyCd = validateAutoRuleDraft({ ...baseRule, sliceCooldownSeconds: '' }, ruleOpts);
+  assert.equal(emptyCd.ok, true);
+  if (emptyCd.ok) assert.equal(emptyCd.payload.sliceCooldownSeconds, 0);
+  const spaceCd = validateAutoRuleDraft({ ...baseRule, sliceCooldownSeconds: '   ' }, ruleOpts);
+  assert.equal(spaceCd.ok, true);
+  if (spaceCd.ok) assert.equal(spaceCd.payload.sliceCooldownSeconds, 0);
+  const maxCd = validateAutoRuleDraft({ ...baseRule, sliceCooldownSeconds: '86400' }, ruleOpts);
+  assert.equal(maxCd.ok, true);
+  if (maxCd.ok) assert.equal(maxCd.payload.sliceCooldownSeconds, 86400);
+  for (const badCd of ['-1', '86401', 'NaN', '10.5', '60s']) {
+    assert.equal(validateAutoRuleDraft({ ...baseRule, sliceCooldownSeconds: badCd }, ruleOpts).ok, false, `cooldown=${badCd}`);
+  }
+});

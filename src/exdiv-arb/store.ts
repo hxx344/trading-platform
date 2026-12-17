@@ -27,6 +27,8 @@ export interface ExDivMergeMatch {
   leg2Symbol: string;
   leg2Side: ExDivSide;
   shadowDividend?: { settlement: number; usd: number };
+  /** 排除指定持仓 ID（如核单恢复合仓时排除临时待核对仓位自身）。 */
+  excludePositionId?: string;
 }
 
 export interface TradeRequestRecord {
@@ -569,6 +571,7 @@ export function openExDivStore(dataDir: string, now: () => number = Date.now): E
       ).all(match.eventId, match.mode) as { json: string }[];
       for (const row of rows) {
         const pos = JSON.parse(row.json) as ExDivPosition;
+        if (match.excludePositionId && pos.id === match.excludePositionId) continue;
         if (pos.path !== match.path) continue;
         if (pos.leg1Venue !== match.leg1Venue || pos.leg1Symbol !== match.leg1Symbol || pos.leg1Side !== match.leg1Side) continue;
         if (pos.leg2Venue !== match.leg2Venue || pos.leg2Symbol !== match.leg2Symbol || pos.leg2Side !== match.leg2Side) continue;

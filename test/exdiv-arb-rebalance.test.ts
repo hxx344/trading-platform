@@ -204,6 +204,8 @@ function makeRebalanceHarness(t: TestContext, initNowMs = Date.UTC(2026, 11, 16,
     ewyLongQty: 140,
     ewyShortQty: 0,
     openOrders: [] as AccountSnapshot['openOrders'],
+    extraPositions: [] as AccountSnapshot['positions'],
+    onSnapshot: null as null | ((symbols: readonly string[]) => void | Promise<void>),
     availableMarginUsd: 25_000 as number | null,
     snapshotError: null as Error | null,
     balanceError: null as Error | null,
@@ -244,6 +246,7 @@ function makeRebalanceHarness(t: TestContext, initNowMs = Date.UTC(2026, 11, 16,
       return await api.query(p);
     },
     async readAccountSnapshot({ symbols }) {
+      if (remoteState.onSnapshot) await remoteState.onSnapshot(symbols);
       if (remoteState.snapshotError) throw remoteState.snapshotError;
       const positions: AccountSnapshot['positions'] = [];
       if (symbols.includes('KORUUSDT')) {
@@ -253,6 +256,9 @@ function makeRebalanceHarness(t: TestContext, initNowMs = Date.UTC(2026, 11, 16,
       if (symbols.includes('EWYUSDT')) {
         if (remoteState.ewyLongQty > 0) positions.push({ symbol: 'EWYUSDT', side: 'long', quantity: String(remoteState.ewyLongQty) });
         if (remoteState.ewyShortQty > 0) positions.push({ symbol: 'EWYUSDT', side: 'short', quantity: String(remoteState.ewyShortQty) });
+      }
+      for (const extra of remoteState.extraPositions) {
+        if (symbols.includes(extra.symbol)) positions.push(extra);
       }
       return {
         venue: 'binance',
@@ -1028,4 +1034,551 @@ test('手动调仓幂等重放、预览过期/持仓变更失效、只读令牌 
       `read-token must be 403 on ${path}`,
     );
   }
+});
+
+test('B-P0-1: 共享币安合约（路径 C EWYUSDT、双路径 B TMF/TBT、跨仓在途任务、外部 oil）与 local<=0 严格阻断实仓核对与调仓', async t => {
+  const h = makeRebalanceHarness(t);
+  const koruPos = h.seedPosition({ id: 'exp-koru-shared-1', leg1Qty: '1000', leg2Qty: '140' });
+  h.remoteState.koruShortQty = 1000;
+  h.remoteState.ewyLongQty = 140;
+  h.updateConfig({ enabled: true });
+
+  // 先生成一份有效调仓预览，稍后并发插入路径 C EWYUSDT 持仓验证 executeRebalance 拒绝且不误标 attention
+  const prvBeforePathC = await h.engine.previewRebalance({}, signal);
+
+  // 1. 路径 A KORU/EWY 与路径 C xyz:EWY/EWYUSDT 同账户并发持仓
+  const pathCPos: ExDivPosition = {
+    ...koruPos,
+    id: 'exp-pathc-ewy-1',
+    eventId: 'seed-c-ewy-2026-12-15',
+    eventName: 'EWY 跨所',
+    path: 'C',
+    leg1Venue: 'hyperliquid-xyz',
+    leg1Symbol: 'xyz:EWY',
+    leg1Qty: '10',
+    leg2Venue: 'binance',
+    leg2Symbol: 'EWYUSDT',
+    leg2Qty: '10',
+  };
+  h.store.upsertPosition(pathCPos);
+
+  await assert.rejects(
+    h.engine.previewRebalance({}, signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'multiple_open_positions',
+  );
+  await assert.rejects(
+    h.engine.executeRebalance({ requestId: 'req-exec-pathc', previewId: prvBeforePathC.previewId }, 'req-exec-pathc', 's1', signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'multiple_open_positions',
+  );
+  const autoPathC = await h.engine.evaluateKoruAutoRebalance(signal);
+  assert.equal(autoPathC.outcome, 'blocked_multi_pos');
+  assert.equal(h.store.getPosition(koruPos.id)?.status, 'open');
+  assert.equal(h.alerts.some(a => a.category === 'exdiv-arb-fault'), false);
+  assert.equal(h.placed.length, 0);
+
+  // 将 KORU 标记为 attention：syncPositionFromRemote 与 reconcilePosition 无任务分支均必须拒绝全账户核仓
+  h.store.upsertPosition({ ...koruPos, status: 'attention', attentionReason: '待核实' });
+  await assert.rejects(
+    h.engine.syncPositionFromRemote(koruPos.id, 'sync-pathc-conflict', 's1', signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'shared_binance_symbol',
+  );
+  const recPathC = await h.engine.reconcilePosition(koruPos.id, 'rec-pathc-conflict', 's1', signal);
+  assert.equal(recPathC.status, 'attention');
+  assert.match(recPathC.attentionReason ?? '', /EWYUSDT/);
+
+  // 移除路径 C 仓位，恢复 KORU 为 open
+  h.store.upsertPosition({ ...pathCPos, status: 'closed', closedAt: Date.now() });
+  h.store.upsertPosition({ ...koruPos, status: 'open', attentionReason: null });
+
+  // 2. 同合约两笔路径 B TMF/TBT 仓位共享币安合约：syncPositionFromRemote 409 且 reconcilePosition 不恢复 open
+  const tmf1: ExDivPosition = {
+    ...koruPos,
+    id: 'exp-tmf-1',
+    eventId: 'seed-b-tbt-tmf-tbt-2026-12-23',
+    eventName: 'TBT/TMF',
+    path: 'B',
+    status: 'attention',
+    attentionReason: '待核',
+    leg1Symbol: 'TMFUSDT',
+    leg2Symbol: 'TBTUSDT',
+    leg1Qty: '20',
+    leg2Qty: '20',
+  };
+  const tmf2: ExDivPosition = { ...tmf1, id: 'exp-tmf-2', status: 'open', attentionReason: null };
+  h.store.upsertPosition(tmf1);
+  h.store.upsertPosition(tmf2);
+  h.remoteState.extraPositions = [
+    { symbol: 'TMFUSDT', side: 'short', quantity: '20' },
+    { symbol: 'TBTUSDT', side: 'long', quantity: '20' },
+  ];
+  await assert.rejects(
+    h.engine.syncPositionFromRemote(tmf1.id, 'sync-tmf-shared', 's1', signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'shared_binance_symbol',
+  );
+  const recTmf = await h.engine.reconcilePosition(tmf1.id, 'rec-tmf-shared', 's1', signal);
+  assert.equal(recTmf.status, 'attention');
+  assert.match(recTmf.attentionReason ?? '', /TMFUSDT|TBTUSDT/);
+  h.store.upsertPosition({ ...tmf1, status: 'closed' });
+  h.store.upsertPosition({ ...tmf2, status: 'closed' });
+
+  // 3. 跨 positionId（positionId: null）的实盘在途任务占用 EWYUSDT（推进时钟 61s 避开 60s 阻断节流）
+  h.advanceClock(61_000);
+  const orphanJob: ExDivJob = {
+    id: 'exj-orphan-ewy',
+    requestId: 'req-orphan-ewy',
+    eventId: 'seed-c-ewy-2026-12-15',
+    positionId: null,
+    action: 'open',
+    mode: 'live',
+    source: 'manual',
+    status: 'running',
+    notionalLeg1Usd: 500,
+    message: null,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    legs: [{
+      id: 'exj-orphan-ewy-2',
+      jobId: 'exj-orphan-ewy',
+      legIndex: 2,
+      venue: 'binance',
+      symbol: 'EWYUSDT',
+      side: 'long',
+      reduceOnly: false,
+      clientOrderId: 'xd-orphan-ewy-2',
+      remoteOrderId: null,
+      requestedQty: '5',
+      filledQty: '0',
+      limitPrice: '120',
+      avgPrice: null,
+      feeUsd: null,
+      status: 'submitted',
+      error: null,
+      updatedAt: Date.now(),
+    }],
+  };
+  h.store.upsertJob(orphanJob);
+  h.store.upsertJobLeg(orphanJob.legs[0]!);
+
+  await assert.rejects(
+    h.engine.previewRebalance({}, signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'multiple_open_positions',
+  );
+  const autoOrphan = await h.engine.evaluateKoruAutoRebalance(signal);
+  assert.equal(autoOrphan.outcome, 'blocked_multi_pos');
+  assert.equal(h.store.getPosition(koruPos.id)?.status, 'open');
+
+  h.store.upsertPosition({ ...koruPos, status: 'attention', attentionReason: '待核' });
+  await assert.rejects(
+    h.engine.syncPositionFromRemote(koruPos.id, 'sync-orphan-job', 's1', signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'shared_binance_symbol',
+  );
+  const recOrphan = await h.engine.reconcilePosition(koruPos.id, 'rec-orphan-job', 's1', signal);
+  assert.equal(recOrphan.status, 'attention');
+  assert.match(recOrphan.attentionReason ?? '', /未决实盘任务/);
+
+  // 关闭在途任务，恢复 KORU 为 open
+  h.store.upsertJob({ ...orphanJob, status: 'failed' });
+  h.store.upsertPosition({ ...koruPos, status: 'open', attentionReason: null });
+
+  // 4. 外部 oil 冲突拦截（绝不误标 attention，推进时钟 61s 避开 60s 阻断节流）
+  h.advanceClock(61_000);
+  h.remoteState.externalConflicts = ['EWYUSDT 正被 oil 模块占用'];
+  await assert.rejects(
+    h.engine.previewRebalance({}, signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'external_conflict',
+  );
+  const autoOil = await h.engine.evaluateKoruAutoRebalance(signal);
+  assert.equal(autoOil.outcome, 'blocked_l205');
+  assert.equal(h.store.getPosition(koruPos.id)?.status, 'open');
+  assert.equal(h.alerts.some(a => a.category === 'exdiv-arb-fault'), false);
+
+  h.store.upsertPosition({ ...koruPos, status: 'attention', attentionReason: '待核' });
+  await assert.rejects(
+    h.engine.syncPositionFromRemote(koruPos.id, 'sync-oil-conflict', 's1', signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'external_conflict',
+  );
+  const recOil = await h.engine.reconcilePosition(koruPos.id, 'rec-oil-conflict', 's1', signal);
+  assert.equal(recOil.status, 'attention');
+  assert.match(recOil.attentionReason ?? '', /oil/);
+  h.remoteState.externalConflicts = [];
+
+  // 5. checkBinanceRemotePosition 严格拒绝 local1 <= 0 或 local2 <= 0（绝不复活已归零持仓）
+  h.remoteState.koruShortQty = 0;
+  h.remoteState.ewyLongQty = 0;
+  h.store.upsertPosition({ ...koruPos, status: 'attention', leg1Qty: '0', leg2Qty: '0', attentionReason: '已归零待核' });
+  const recZero = await h.engine.reconcilePosition(koruPos.id, 'rec-zero-local', 's1', signal);
+  assert.equal(recZero.status, 'attention');
+  assert.equal(h.store.getKoruRebalanceState().lastPositionCheck?.ok, false);
+  assert.match(h.store.getKoruRebalanceState().lastPositionCheck?.reason ?? '', /本地持仓双腿数量无效/);
+
+  h.remoteState.koruShortQty = 1000;
+  h.store.upsertPosition({ ...koruPos, status: 'attention', leg1Qty: '1000', leg2Qty: '0', attentionReason: '二腿归零' });
+  const recZeroLeg2 = await h.engine.reconcilePosition(koruPos.id, 'rec-zero-leg2', 's1', signal);
+  assert.equal(recZeroLeg2.status, 'attention');
+  assert.equal(h.store.getKoruRebalanceState().lastPositionCheck?.ok, false);
+  assert.match(h.store.getKoruRebalanceState().lastPositionCheck?.reason ?? '', /本地持仓双腿数量无效/);
+});
+
+test('B-P1-2: 调仓首笔行情新鲜度 quoteValidUntil 与预览过期 previewExpiresAt 严格 fail-closed 复核', async t => {
+  const h = makeRebalanceHarness(t);
+  h.seedPosition({ leg1Qty: '1000', leg2Qty: '140' });
+  h.remoteState.koruShortQty = 1000;
+  h.remoteState.ewyLongQty = 140;
+  h.updateConfig({ enabled: true });
+
+  // 1. maxQuoteAgeMs (5000ms) < PREVIEW_TTL_MS (20000ms)：过 6000ms 预览未到期但盘口已过期 → quote_stale
+  h.engine.saveSettings(
+    { expectedRevision: h.store.getSettings().revision, settings: { maxQuoteAgeMs: 5_000 } },
+    'set-short-quote-age', 's1',
+  );
+  const prv1 = await h.engine.previewRebalance({}, signal);
+  h.advanceClock(6_000);
+  await assert.rejects(
+    h.engine.executeRebalance({ requestId: 'req-stale-1', previewId: prv1.previewId }, 'req-stale-1', 's1', signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'quote_stale',
+  );
+  assert.equal(h.placed.length, 0);
+
+  // 2. 异步查仓 readAccountSnapshot 耗时越过 quoteValidUntil → executeRebalance 拒绝发单
+  const prv2 = await h.engine.previewRebalance({}, signal);
+  h.remoteState.onSnapshot = () => { h.advanceClock(6_000); };
+  await assert.rejects(
+    h.engine.executeRebalance({ requestId: 'req-stale-snap', previewId: prv2.previewId }, 'req-stale-snap', 's1', signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'quote_stale',
+  );
+  assert.equal(h.placed.length, 0);
+  h.remoteState.onSnapshot = null;
+
+  // 3. 异步查仓耗时越过 previewExpiresAt（但 maxQuoteAgeMs 更长）→ preview_expired
+  h.engine.saveSettings(
+    { expectedRevision: h.store.getSettings().revision, settings: { maxQuoteAgeMs: 60_000 } },
+    'set-long-quote-age', 's1',
+  );
+  const prv3 = await h.engine.previewRebalance({}, signal);
+  h.remoteState.onSnapshot = () => { h.advanceClock(25_000); };
+  await assert.rejects(
+    h.engine.executeRebalance({ requestId: 'req-exp-snap', previewId: prv3.previewId }, 'req-exp-snap', 's1', signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'preview_expired',
+  );
+  assert.equal(h.placed.length, 0);
+  h.remoteState.onSnapshot = null;
+
+  // 4. 自动调仓查仓耗时越过 quoteValidUntil → 记 skipped_index 且零发单
+  h.engine.saveSettings(
+    { expectedRevision: h.store.getSettings().revision, settings: { maxQuoteAgeMs: 5_000 } },
+    'set-short-auto-age', 's1',
+  );
+  h.remoteState.onSnapshot = () => { h.advanceClock(6_000); };
+  const autoRes = await h.engine.evaluateKoruAutoRebalance(signal);
+  assert.equal(autoRes.outcome, 'skipped_index');
+  assert.equal(h.placed.length, 0);
+  h.remoteState.onSnapshot = null;
+});
+
+test('B-P1-3 & B-P2-2: 多笔拆单逐笔复核实盘模式/开关/配置版本/取消信号与跑满 maxSlicesPerRound 状态归类', async t => {
+  // target = 3 * 1000 * 6 = 18000, current = 125 * 120 = 15000 → delta = 3000 (25 股)
+  // maxOrderNotionalUsd = 1000 → 每笔约 8.32 股，需要 4 笔拆单
+
+  // 1. 自动加多第 1 笔期间关闭 config.enabled → 停发第 2 笔并按 partial_stopped 收口
+  {
+    const h = makeRebalanceHarness(t);
+    h.seedPosition({ leg1Qty: '1000', leg2Qty: '125', initialLeg2NotionalUsd: 18_000 });
+    h.remoteState.koruShortQty = 1000;
+    h.remoteState.ewyLongQty = 125;
+    h.updateConfig({ enabled: true, maxOrderNotionalUsd: 1000, maxSlicesPerRound: 5 });
+    const origPlace = h.api.place;
+    h.api.place = async p => {
+      const res = await origPlace(p);
+      if (h.placed.length === 1) h.updateConfig({ enabled: false });
+      return res;
+    };
+    const res = await h.engine.evaluateKoruAutoRebalance(signal);
+    assert.equal(h.placed.length, 1);
+    assert.equal(res.outcome, 'partial_stopped');
+    assert.equal(h.store.getKoruRebalanceState().lastAutoOutcome, 'partial_stopped');
+  }
+
+  // 2. 手动加多第 1 笔期间切回 monitor → 停发第 2 笔并按 partial_stopped 收口
+  {
+    const h = makeRebalanceHarness(t);
+    h.seedPosition({ leg1Qty: '1000', leg2Qty: '125', initialLeg2NotionalUsd: 18_000 });
+    h.remoteState.koruShortQty = 1000;
+    h.remoteState.ewyLongQty = 125;
+    h.updateConfig({ maxOrderNotionalUsd: 1000, maxSlicesPerRound: 5 });
+    const prv = await h.engine.previewRebalance({}, signal);
+    const origPlace = h.api.place;
+    h.api.place = async p => {
+      const res = await origPlace(p);
+      if (h.placed.length === 1) {
+        h.engine.saveSettings({ expectedRevision: h.store.getSettings().revision, settings: { mode: 'monitor' } }, 'to-mon', 's1');
+      }
+      return res;
+    };
+    const res = await h.engine.executeRebalance({ requestId: 'req-mon-mid', previewId: prv.previewId }, 'req-mon-mid', 's1', signal) as { job: ExDivJob; position: ExDivPosition };
+    assert.equal(h.placed.length, 1);
+    assert.equal(res.job.status, 'completed');
+    assert.ok(Number(res.position.leg2Qty) > 125 && Number(res.position.leg2Qty) < 150);
+    assert.match(res.job.message ?? '', /切出实盘模式/);
+  }
+
+  // 3. 手动加多第 1 笔期间修改 config.revision → 停发第 2 笔；但减多 reduceOnly 按 L084 不受配置修订中断
+  {
+    const h = makeRebalanceHarness(t);
+    h.seedPosition({ leg1Qty: '1000', leg2Qty: '125', initialLeg2NotionalUsd: 18_000 });
+    h.remoteState.koruShortQty = 1000;
+    h.remoteState.ewyLongQty = 125;
+    h.updateConfig({ maxOrderNotionalUsd: 1000, maxSlicesPerRound: 5 });
+    const prvAdd = await h.engine.previewRebalance({}, signal);
+    const origPlace = h.api.place;
+    h.api.place = async p => {
+      const res = await origPlace(p);
+      if (h.placed.length === 1) h.updateConfig({ minDeltaUsd: 80 });
+      return res;
+    };
+    const resAdd = await h.engine.executeRebalance({ requestId: 'req-cfg-add', previewId: prvAdd.previewId }, 'req-cfg-add', 's1', signal) as { job: ExDivJob; position: ExDivPosition };
+    assert.equal(h.placed.length, 1);
+    assert.equal(resAdd.job.status, 'completed');
+    assert.ok(Number(resAdd.position.leg2Qty) < 150);
+    assert.match(resAdd.job.message ?? '', /配置版本已变更/);
+
+    // 减多 reduceOnly（current 175 * 120 = 21000 > target 18000，delta = -25 股）：修改 config.revision 后仍须继续拆单完成
+    const hRed = makeRebalanceHarness(t);
+    hRed.seedPosition({ leg1Qty: '1000', leg2Qty: '175', initialLeg2NotionalUsd: 18_000 });
+    hRed.remoteState.koruShortQty = 1000;
+    hRed.remoteState.ewyLongQty = 175;
+    hRed.updateConfig({ maxOrderNotionalUsd: 1000, maxSlicesPerRound: 5 });
+    const prvRed = await hRed.engine.previewRebalance({}, signal);
+    assert.equal(prvRed.reduceOnly, true);
+    const origRedPlace = hRed.api.place;
+    hRed.api.place = async p => {
+      const res = await origRedPlace(p);
+      if (hRed.placed.length === 1) hRed.updateConfig({ minDeltaUsd: 90 });
+      return res;
+    };
+    const resRed = await hRed.engine.executeRebalance({ requestId: 'req-cfg-red', previewId: prvRed.previewId }, 'req-cfg-red', 's1', signal) as { job: ExDivJob; position: ExDivPosition };
+    assert.ok(hRed.placed.length > 1);
+    assert.equal(resRed.job.status, 'completed');
+    assert.equal(resRed.position.leg2Qty, '150');
+  }
+
+  // 4. 第 1 笔期间触发 signal.abort() → 停发第 2 笔并按 partial_stopped 收口
+  {
+    const h = makeRebalanceHarness(t);
+    h.seedPosition({ leg1Qty: '1000', leg2Qty: '125', initialLeg2NotionalUsd: 18_000 });
+    h.remoteState.koruShortQty = 1000;
+    h.remoteState.ewyLongQty = 125;
+    h.updateConfig({ enabled: true, maxOrderNotionalUsd: 1000, maxSlicesPerRound: 5 });
+    const ac = new AbortController();
+    const origPlace = h.api.place;
+    h.api.place = async p => {
+      const res = await origPlace(p);
+      if (h.placed.length === 1) ac.abort();
+      return res;
+    };
+    const res = await h.engine.evaluateKoruAutoRebalance(ac.signal);
+    assert.equal(h.placed.length, 1);
+    assert.equal(res.outcome, 'partial_stopped');
+    assert.match(res.job?.message ?? '', /取消信号/);
+  }
+
+  // 5. B-P2-2: 自然跑满 maxSlicesPerRound=2 仍有余量 → 自动记 partial_stopped 且摘要标明触达单轮最大拆单上限
+  {
+    const h = makeRebalanceHarness(t);
+    h.seedPosition({ leg1Qty: '1000', leg2Qty: '125', initialLeg2NotionalUsd: 18_000 });
+    h.remoteState.koruShortQty = 1000;
+    h.remoteState.ewyLongQty = 125;
+    h.updateConfig({ enabled: true, maxOrderNotionalUsd: 1000, maxSlicesPerRound: 2 });
+    const res = await h.engine.evaluateKoruAutoRebalance(signal);
+    assert.equal(h.placed.length, 2);
+    assert.equal(res.job?.status, 'completed');
+    assert.equal(res.outcome, 'partial_stopped');
+    assert.equal(h.store.getKoruRebalanceState().lastAutoOutcome, 'partial_stopped');
+    assert.match(res.job?.message ?? '', /已达单轮最大拆单上限（2 笔）/);
+  }
+});
+
+test('B-P1-4: 异步查仓期间持仓 revision 变更或出现并发在途任务时 markMismatchAttention 不得覆盖新仓位', async t => {
+  // 1. executeRebalance 查仓返回失配，但查仓期间 pos.revision 并发推进 → 绝不标 attention，不发故障告警
+  {
+    const h = makeRebalanceHarness(t);
+    const pos = h.seedPosition({ leg1Qty: '1000', leg2Qty: '140' });
+    h.remoteState.koruShortQty = 1000;
+    h.remoteState.ewyLongQty = 140;
+    const prv = await h.engine.previewRebalance({}, signal);
+
+    // 预览后远端变为失配，且查仓期间并发更新 pos.revision
+    h.remoteState.ewyLongQty = 100;
+    h.remoteState.onSnapshot = () => {
+      const latest = h.store.getPosition(pos.id)!;
+      h.store.upsertPosition({ ...latest, revision: (latest.revision ?? 0) + 1, leg2Qty: '100' });
+    };
+    await assert.rejects(
+      h.engine.executeRebalance({ requestId: 'req-mismatch-race', previewId: prv.previewId }, 'req-mismatch-race', 's1', signal),
+      (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'position_changed',
+    );
+    const after = h.store.getPosition(pos.id)!;
+    assert.equal(after.status, 'open');
+    assert.equal(after.leg2Qty, '100');
+    assert.equal(after.revision, (pos.revision ?? 0) + 1);
+    assert.equal(h.alerts.some(a => a.category === 'exdiv-arb-fault'), false);
+  }
+
+  // 2. evaluateKoruAutoRebalance 查仓返回失配，但查仓期间启动并发在途任务 → 跳过且绝不标 attention
+  {
+    const h = makeRebalanceHarness(t);
+    const pos = h.seedPosition({ leg1Qty: '1000', leg2Qty: '140' });
+    h.updateConfig({ enabled: true });
+    h.remoteState.koruShortQty = 1000;
+    h.remoteState.ewyLongQty = 100; // mismatch
+    h.remoteState.onSnapshot = () => {
+      h.store.upsertJob({
+        id: 'exj-concurrent-close',
+        requestId: 'req-conc-close',
+        eventId: pos.eventId,
+        positionId: pos.id,
+        action: 'close',
+        mode: 'live',
+        source: 'manual',
+        status: 'running',
+        notionalLeg1Usd: pos.notionalLeg1Usd,
+        message: null,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        legs: [],
+      });
+    };
+    const res = await h.engine.evaluateKoruAutoRebalance(signal);
+    assert.equal(res.outcome, 'skipped');
+    assert.equal(res.message, 'position_changed_during_check');
+    assert.equal(h.store.getPosition(pos.id)?.status, 'open');
+    assert.equal(h.alerts.some(a => a.category === 'exdiv-arb-fault'), false);
+  }
+});
+
+test('B-P1-5 & B-P2-1: syncPositionFromRemote/reconcilePosition 并发 pendingConfirmations、position_busy 不毒化回执与 initialLeg2NotionalUsd 缩放', async t => {
+  const h = makeRebalanceHarness(t);
+  const pos = h.seedPosition({ id: 'exp-sync-conc', status: 'attention', attentionReason: '待同步', leg1Qty: '1000', leg2Qty: '150', initialLeg2NotionalUsd: 18_000 });
+  h.remoteState.koruShortQty = 500;
+  h.remoteState.ewyLongQty = 75;
+
+  // 1. syncPositionFromRemote 同 requestId 并发复用在途 Promise，异 requestId 遇 position_busy 且不落盘永久 rejected
+  let snapshotCalls = 0;
+  let enteredSnapshot = false;
+  let releaseSnapshot!: () => void;
+  const gate = new Promise<void>(resolve => { releaseSnapshot = resolve; });
+  h.remoteState.onSnapshot = async () => {
+    snapshotCalls++;
+    enteredSnapshot = true;
+    await gate;
+  };
+
+  const pA = h.engine.syncPositionFromRemote(pos.id, 'sync-same-1', 's1', signal);
+  while (!enteredSnapshot) await new Promise(resolve => setImmediate(resolve));
+  const pB = h.engine.syncPositionFromRemote(pos.id, 'sync-same-1', 's1', signal);
+  await assert.rejects(
+    h.engine.syncPositionFromRemote(pos.id, 'sync-busy-other', 's1', signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'position_busy',
+  );
+  // position_busy 严禁写为永久 rejected
+  assert.equal(h.store.getTradeRequestAnySubject('sync-busy-other'), null);
+  // 同 requestId 异参数在途拒绝 409 request_reused
+  await assert.rejects(
+    h.engine.syncPositionFromRemote('exp-other-id', 'sync-same-1', 's1', signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'request_reused',
+  );
+
+  releaseSnapshot();
+  const [resA, resB] = await Promise.all([pA, pB]);
+  assert.equal(snapshotCalls, 1);
+  assert.deepEqual(resA, resB);
+  assert.equal(resA.status, 'open');
+  assert.equal(resA.leg1Qty, '500');
+  assert.equal(resA.leg2Qty, '75');
+  // B-P2-1: leg1 从 1000 缩至 500 → initialLeg2NotionalUsd 等比从 18000 缩至 9000
+  assert.equal(resA.initialLeg2NotionalUsd, 9000);
+
+  // 解锁后使用刚才触发 position_busy 的原 requestId 重试，命中真实状态校验 not_attention（证明未被毒化）
+  h.remoteState.onSnapshot = null;
+  await assert.rejects(
+    h.engine.syncPositionFromRemote(pos.id, 'sync-busy-other', 's1', signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'not_attention',
+  );
+
+  // B-P2-1: leg1 不变仅 leg2 变化时，syncPositionFromRemote 保持原 initialLeg2NotionalUsd 基线不变
+  h.store.upsertPosition({ ...resA, status: 'attention', attentionReason: '仅 EWY 变动' });
+  h.remoteState.ewyLongQty = 80;
+  const resLeg2Only = await h.engine.syncPositionFromRemote(pos.id, 'sync-leg2-only', 's1', signal);
+  assert.equal(resLeg2Only.leg2Qty, '80');
+  assert.equal(resLeg2Only.initialLeg2NotionalUsd, 9000);
+
+  // 2. reconcilePosition 同 requestId 并发复用在途 Promise，异 requestId 遇 position_busy 不毒化回执
+  h.store.upsertPosition({ ...resLeg2Only, status: 'attention', attentionReason: '核对测试' });
+  let recSnapCalls = 0;
+  let recEntered = false;
+  let releaseRec!: () => void;
+  const recGate = new Promise<void>(resolve => { releaseRec = resolve; });
+  h.remoteState.onSnapshot = async () => {
+    recSnapCalls++;
+    recEntered = true;
+    await recGate;
+  };
+  const rA = h.engine.reconcilePosition(pos.id, 'rec-same-1', 's1', signal);
+  while (!recEntered) await new Promise(resolve => setImmediate(resolve));
+  const rB = h.engine.reconcilePosition(pos.id, 'rec-same-1', 's1', signal);
+  await assert.rejects(
+    h.engine.reconcilePosition(pos.id, 'rec-busy-other', 's1', signal),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'position_busy',
+  );
+  assert.equal(h.store.getTradeRequestAnySubject('rec-busy-other'), null);
+  releaseRec();
+  const [recResA, recResB] = await Promise.all([rA, rB]);
+  assert.equal(recSnapCalls, 1);
+  assert.deepEqual(recResA, recResB);
+  assert.equal(recResA.status, 'open');
+  h.remoteState.onSnapshot = null;
+});
+
+test('B-P2-5: saveKoruRebalanceConfig 范围校验、窗口约束、revision_conflict 与幂等重放', async t => {
+  const h = makeRebalanceHarness(t);
+  const rev0 = h.store.getKoruRebalanceConfig().revision;
+
+  // 非法范围 / 非整数 / NaN → 400 invalid_rebalance_config
+  const badConfigs: Array<Partial<KoruRebalanceConfig>> = [
+    { windowStartBeforeCloseMin: 4 },
+    { windowStartBeforeCloseMin: 61 },
+    { windowStartBeforeCloseMin: 15.5 },
+    { windowEndBeforeCloseMin: 0 },
+    { windowEndBeforeCloseMin: 31 },
+    { windowStartBeforeCloseMin: 10, windowEndBeforeCloseMin: 10 },
+    { windowStartBeforeCloseMin: 8, windowEndBeforeCloseMin: 12 },
+    { minDriftPct: 0.1 },
+    { maxSlicesPerRound: 25 },
+    { maxEwyMultiplierOfBase: 3.5 },
+    { positionMismatchTolerancePct: 20 },
+    { minDeltaUsd: Number.NaN },
+  ];
+  for (let i = 0; i < badConfigs.length; i++) {
+    assert.throws(
+      () => h.engine.saveKoruRebalanceConfig({ expectedRevision: rev0, config: badConfigs[i] }, `bad-cfg-${i}`, 's1'),
+      (err: unknown) => err instanceof ContractError && err.status === 400 && err.code === 'invalid_rebalance_config',
+      `bad config #${i}`,
+    );
+  }
+
+  // revision_conflict
+  assert.throws(
+    () => h.engine.saveKoruRebalanceConfig({ expectedRevision: rev0 + 99, config: { enabled: true } }, 'rev-conflict', 's1'),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'revision_conflict',
+  );
+
+  // 正常保存 + 同 requestId 幂等重放 + 异 payload 409 request_reused
+  const payload = { expectedRevision: rev0, config: { enabled: true, minDriftPct: 3 } };
+  const saved1 = h.engine.saveKoruRebalanceConfig(payload, 'cfg-idem-1', 's1');
+  const saved2 = h.engine.saveKoruRebalanceConfig(payload, 'cfg-idem-1', 's1');
+  assert.equal(saved1.revision, rev0 + 1);
+  assert.deepEqual(saved2, saved1);
+  assert.throws(
+    () => h.engine.saveKoruRebalanceConfig({ expectedRevision: rev0, config: { enabled: false } }, 'cfg-idem-1', 's1'),
+    (err: unknown) => err instanceof ContractError && err.status === 409 && err.code === 'request_reused',
+  );
 });

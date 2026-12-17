@@ -83,6 +83,14 @@ function jobStatusLabel(status: string): string {
   return '排队中';
 }
 
+type LocalExDivPreview = ExDivPreview & { localExpiresAt: number };
+type LocalRebalancePreview = ExDivRebalancePreview & {
+  localExpiresAt: number;
+  settingsRevision: number;
+  configRevision: number;
+  positionRevision: number;
+};
+
 interface KoruMonitorCardProps {
   monitor: KoruMonitorView;
   mode: ExDivMode;
@@ -94,7 +102,7 @@ interface KoruMonitorCardProps {
   onChangeConfigDraft: (updater: (prev: KoruRebalanceConfigDraft) => KoruRebalanceConfigDraft) => void;
   onReloadLatestConfig: () => void;
   onSaveConfig: () => void;
-  rebalancePreview: ExDivRebalancePreview | null;
+  rebalancePreview: LocalRebalancePreview | null;
   onPreviewRebalance: () => void;
   onSubmitRebalance: () => void;
   onCancelRebalancePreview: () => void;
@@ -236,7 +244,7 @@ function KoruMonitorCard({
 
       {showConfig && configDraft && rebConfig ? (
         <div className="exdiv-koru-config">
-          {configDirty && rebConfig.revision !== configDraft.revision ? (
+          {configDirty && rebConfig.revision > configDraft.revision ? (
             <Callout tone="warning">
               自动调仓配置已在其他窗口更新为 v{rebConfig.revision}（当前草稿基于 v{configDraft.revision}）。保存将被拒绝以避免覆盖他处修改。{' '}
               <button type="button" className="button secondary exdiv-btn-sm" onClick={onReloadLatestConfig}>
@@ -310,10 +318,10 @@ function KoruMonitorCard({
             <button
               type="button"
               className="button primary exdiv-btn-sm"
-              disabled={busyKey !== null || pollBlocked || (configDirty && rebConfig.revision !== configDraft.revision)}
+              disabled={busyKey !== null || pollBlocked || (configDirty && rebConfig.revision > configDraft.revision)}
               onClick={onSaveConfig}
             >
-              保存自动调仓设置（v{rebConfig.revision}）
+              保存自动调仓设置（基于 v{configDraft.revision}）
             </button>
             <button type="button" className="button secondary exdiv-btn-sm" onClick={onToggleConfig}>
               收起
@@ -323,7 +331,7 @@ function KoruMonitorCard({
       ) : null}
 
       {rebalancePreview ? (() => {
-        const remainSec = Math.max(0, Math.ceil((rebalancePreview.expiresAt - nowMs) / 1000));
+        const remainSec = Math.max(0, Math.ceil((rebalancePreview.localExpiresAt - nowMs) / 1000));
         const expired = remainSec <= 0;
         return (
           <div className="exdiv-koru-preview">
@@ -399,7 +407,9 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
     timeoutMs: 10_000,
     onExpired,
   });
-  const { data: state, status, error, refresh } = resource;
+  const { data: state, status, error, refresh, commit } = resource;
+  const stateRef = useRef<ExDivStateView | null>(null);
+  stateRef.current = state;
   const pollBlocked = status === 'error' || status === 'offline' || Boolean(error);
 
   const [banner, setBanner] = useState<{ tone: 'info' | 'success' | 'warning' | 'error'; text: string } | null>(null);
@@ -417,14 +427,18 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
   const [showRebalanceConfig, setShowRebalanceConfig] = useState(false);
   const [rebalanceConfigDraft, setRebalanceConfigDraft] = useState<KoruRebalanceConfigDraft | null>(null);
   const [rebalanceConfigDirty, setRebalanceConfigDirty] = useState(false);
-  const [rebalancePreview, setRebalancePreview] = useState<ExDivRebalancePreview | null>(null);
+  const rebalanceDraftSeqRef = useRef(0);
+  const [rebalancePreview, setRebalancePreview] = useState<LocalRebalancePreview | null>(null);
   const rebalancePreviewSeqRef = useRef(0);
+  const submitRebalanceLockRef = useRef(false);
+  const saveRebalanceCfgLockRef = useRef(false);
+  const syncRemoteLockRef = useRef(false);
 
   // Tab 2: Desk (Preview + Manual Open + Auto Rule) state
   const [selectedEventId, setSelectedEventId] = useState<string>('');
   const [openNotional, setOpenNotional] = useState<string>('500');
   const [openMode, setOpenMode] = useState<'shadow' | 'live'>('shadow');
-  const [openPreview, setOpenPreview] = useState<ExDivPreview | null>(null);
+  const [openPreview, setOpenPreview] = useState<LocalExDivPreview | null>(null);
   const [confirmUnverified, setConfirmUnverified] = useState(false);
   const openPreviewSeqRef = useRef(0);
 
@@ -433,12 +447,18 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
   const lastRuleEventIdRef = useRef<string>('');
 
   // Tab 3: Close Preview state
-  const [closePreview, setClosePreview] = useState<ExDivPreview | null>(null);
+  const [closePreview, setClosePreview] = useState<LocalExDivPreview | null>(null);
   const closePreviewSeqRef = useRef(0);
 
   // Tab 4: Settings & Accounts forms
   const [settingsDraft, setSettingsDraft] = useState<SettingsDraft | null>(null);
   const [settingsDirty, setSettingsDirty] = useState(false);
+  const settingsDraftSeqRef = useRef(0);
+  const updateSettingsDraft = (updater: (prev: SettingsDraft) => SettingsDraft) => {
+    settingsDraftSeqRef.current += 1;
+    setSettingsDirty(true);
+    setSettingsDraft(prev => (prev ? updater(prev) : prev));
+  };
   const [bnApiKey, setBnApiKey] = useState('');
   const [bnApiSecret, setBnApiSecret] = useState('');
   const [bnAccountMode, setBnAccountMode] = useState<'standard' | 'portfolio-margin'>('standard');
@@ -459,15 +479,18 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
     }
   }, [tab]);
 
-  // 预览存在时每秒更新倒计时，用于过期按钮禁点（FP1-2）
+  // 仅在存在未过期预览时按秒更新倒计时，全部过期后自动停掉定时器（FP1-2 / F-P3-2）
+  const hasActivePreview =
+    (openPreview !== null && openPreview.localExpiresAt > nowMs)
+    || (closePreview !== null && closePreview.localExpiresAt > nowMs)
+    || (rebalancePreview !== null && rebalancePreview.localExpiresAt > nowMs);
   useEffect(() => {
-    if (!openPreview && !closePreview && !rebalancePreview) return;
-    setNowMs(Date.now());
+    if (!hasActivePreview) return;
     const id = window.setInterval(() => setNowMs(Date.now()), 1_000);
     return () => window.clearInterval(id);
-  }, [openPreview, closePreview, rebalancePreview]);
+  }, [hasActivePreview]);
 
-  // Sync selected event (including reset when deleted) & settings draft (FP1-1 / FP2-2)
+  // Sync selected event (including reset when deleted) & settings draft (L089 单调修订防旧轮询倒灌)
   useEffect(() => {
     if (!state) return;
     const stillExists = selectedEventId && state.events.some(r => r.event.id === selectedEventId);
@@ -486,7 +509,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
     if (!settingsDraft) {
       setSettingsDraft(settingsToDraft(state.settings));
       setSettingsDirty(false);
-    } else if (!settingsDirty && state.settings.revision !== settingsDraft.revision) {
+    } else if (!settingsDirty && state.settings.revision > settingsDraft.revision) {
       setSettingsDraft(settingsToDraft(state.settings));
     }
     const remoteRebCfg = state.koruRebalance?.config;
@@ -494,7 +517,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
       if (!rebalanceConfigDraft) {
         setRebalanceConfigDraft(koruRebalanceConfigToDraft(remoteRebCfg));
         setRebalanceConfigDirty(false);
-      } else if (!rebalanceConfigDirty && remoteRebCfg.revision !== rebalanceConfigDraft.revision) {
+      } else if (!rebalanceConfigDirty && remoteRebCfg.revision > rebalanceConfigDraft.revision) {
         setRebalanceConfigDraft(koruRebalanceConfigToDraft(remoteRebCfg));
       }
     }
@@ -538,11 +561,16 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
     }
   }, [closePreview, state]);
 
-  // EWY 调仓预览对应持仓不再为 open 或脱离实盘模式时自动清空
+  // EWY 调仓预览在持仓状态、实盘模式或任一设置/配置/持仓修订变化时立即作废
   useEffect(() => {
     if (!rebalancePreview || !state) return;
     const target = state.positions.find(p => p.id === rebalancePreview.positionId);
-    if (!target || target.status !== 'open' || state.settings.mode !== 'live') {
+    const cfgRev = state.koruRebalance?.config.revision;
+    const posRev = target?.revision ?? 0;
+    if (!target || target.status !== 'open' || state.settings.mode !== 'live'
+      || state.settings.revision !== rebalancePreview.settingsRevision
+      || (cfgRev !== undefined && cfgRev !== rebalancePreview.configRevision)
+      || posRev !== rebalancePreview.positionRevision) {
       rebalancePreviewSeqRef.current += 1;
       setRebalancePreview(null);
     }
@@ -645,8 +673,9 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
         body: { eventId: selectedEventId, notionalLeg1Usd: notional, mode: openMode },
       });
       if (seq !== openPreviewSeqRef.current || !isAlive()) return;
-      setOpenPreview(preview);
-      setNowMs(Date.now());
+      const localNow = Date.now();
+      setOpenPreview({ ...preview, localExpiresAt: localNow + Math.max(0, preview.expiresAt - preview.createdAt) });
+      setNowMs(localNow);
     } catch (err) {
       if (seq !== openPreviewSeqRef.current || !isAlive()) return;
       handleError(err, '生成双腿开仓预览失败');
@@ -658,7 +687,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
   const onSubmitOpen = async () => {
     const activePreview = openPreview;
     if (!activePreview) return;
-    if (activePreview.expiresAt <= Date.now()) {
+    if (activePreview.localExpiresAt <= Date.now()) {
       setBanner({ tone: 'warning', text: '该开仓预览已过期，请重新生成预览后再提交' });
       return;
     }
@@ -677,7 +706,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
         },
       );
       if (!ok || !isAlive() || seqAtStart !== openPreviewSeqRef.current) return;
-      if (activePreview.expiresAt <= Date.now()) {
+      if (activePreview.localExpiresAt <= Date.now()) {
         setBanner({ tone: 'warning', text: '确认期间预览已过期，请重新生成预览' });
         return;
       }
@@ -781,8 +810,9 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
     try {
       const prv = await api<ExDivPreview>('/api/exdiv-arb/preview/close', { body: { positionId: pos.id } });
       if (seq !== closePreviewSeqRef.current || !isAlive()) return;
-      setClosePreview(prv);
-      setNowMs(Date.now());
+      const localNow = Date.now();
+      setClosePreview({ ...prv, localExpiresAt: localNow + Math.max(0, prv.expiresAt - prv.createdAt) });
+      setNowMs(localNow);
     } catch (err) {
       if (seq !== closePreviewSeqRef.current || !isAlive()) return;
       handleError(err, '生成平仓预览失败');
@@ -794,7 +824,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
   const onSubmitClose = async () => {
     const activePreview = closePreview;
     if (!activePreview) return;
-    if (activePreview.expiresAt <= Date.now()) {
+    if (activePreview.localExpiresAt <= Date.now()) {
       setBanner({ tone: 'warning', text: '该平仓预览已过期，请重新生成平仓预览' });
       return;
     }
@@ -810,7 +840,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
         },
       );
       if (!ok || !isAlive() || seqAtStart !== closePreviewSeqRef.current) return;
-      if (activePreview.expiresAt <= Date.now()) {
+      if (activePreview.localExpiresAt <= Date.now()) {
         setBanner({ tone: 'warning', text: '确认期间平仓预览已过期，请重新生成预览' });
         return;
       }
@@ -903,18 +933,21 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
   };
 
   const onSyncRemote = async (pos: ExDivPosition) => {
-    const ok = await confirm(
-      `确认按币安当前实仓数量同步本地「${pos.eventName}」持仓并恢复为持仓中？仅在无活动挂单、无反向仓且无未决任务时放行。`,
-      {
-        title: '按币安实仓同步并恢复持仓',
-        confirmLabel: '确认同步恢复',
-        tone: 'danger',
-      },
-    );
-    if (!ok || !isAlive()) return;
-    setBusyKey(`sync-${pos.id}`);
-    setBanner(null);
+    if (syncRemoteLockRef.current) return;
+    syncRemoteLockRef.current = true;
+    const syncBusyKey = `sync-${pos.id}`;
+    setBusyKey(syncBusyKey);
     try {
+      const ok = await confirm(
+        `确认按币安当前实仓数量同步本地「${pos.eventName}」持仓并恢复为持仓中？仅在无活动挂单、无反向仓且无未决任务时放行。`,
+        {
+          title: '按币安实仓同步并恢复持仓',
+          confirmLabel: '确认同步恢复',
+          tone: 'danger',
+        },
+      );
+      if (!ok || !isAlive()) return;
+      setBanner(null);
       const res = await submitDomainTrade<ExDivPosition>(
         'exdiv-arb',
         'sync-remote',
@@ -929,13 +962,16 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
           : `已按币安实仓同步「${pos.eventName}」数量并恢复为持仓中`,
       });
     } catch (err) {
+      void refresh();
       handleError(err, '按币安实仓同步失败');
     } finally {
-      setBusyKey(null);
+      syncRemoteLockRef.current = false;
+      if (isAlive()) setBusyKey(curr => (curr === syncBusyKey ? null : curr));
     }
   };
 
   const onSaveKoruRebalanceConfig = async () => {
+    if (saveRebalanceCfgLockRef.current) return;
     if (!state?.koruRebalance || !rebalanceConfigDraft) return;
     const checked = validateKoruRebalanceConfigDraft(rebalanceConfigDraft);
     if (!checked.ok) {
@@ -943,20 +979,22 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
       return;
     }
     const expectedRevision = rebalanceConfigDraft.revision;
-    if (checked.payload.enabled && !state.koruRebalance.config.enabled) {
-      const ok = await confirm(
-        '启用后，美股交易日收盘前窗口内将按双腿币安指数价自动向 Binance 发送真实资金 EWYUSDT 单腿 IOC 调仓委托（跌市减多放行、涨市加多受上限/保证金/贴水/资金费护栏约束）。确认开启？',
-        {
-          title: '启用 EWY 实盘自动调仓',
-          confirmLabel: '确认开启自动调仓',
-          tone: 'danger',
-        },
-      );
-      if (!ok || !isAlive()) return;
-    }
+    const seqAtSave = rebalanceDraftSeqRef.current;
+    saveRebalanceCfgLockRef.current = true;
     setBusyKey('save-koru-rebalance-cfg');
-    setBanner(null);
     try {
+      if (checked.payload.enabled && !state.koruRebalance.config.enabled) {
+        const ok = await confirm(
+          '启用后，美股交易日收盘前窗口内将按双腿币安指数价自动向 Binance 发送真实资金 EWYUSDT 单腿 IOC 调仓委托（跌市减多放行、涨市加多受上限/保证金/贴水/资金费护栏约束）。确认开启？',
+          {
+            title: '启用 EWY 实盘自动调仓',
+            confirmLabel: '确认开启自动调仓',
+            tone: 'danger',
+          },
+        );
+        if (!ok || !isAlive()) return;
+      }
+      setBanner(null);
       const res = await submitDomainTrade<KoruRebalanceConfig>(
         'exdiv-arb',
         'koru-rebalance-config',
@@ -968,19 +1006,31 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
         { accepts: r => typeof r?.revision === 'number' },
       );
       if (res.state === 'submitted') {
-        setRebalanceConfigDraft(koruRebalanceConfigToDraft(res.value));
-        setRebalanceConfigDirty(false);
-        await refresh();
+        const curState = stateRef.current ?? state;
+        if (curState.koruRebalance) {
+          commit({ ...curState, koruRebalance: { ...curState.koruRebalance, config: res.value } });
+        }
+        if (rebalanceDraftSeqRef.current === seqAtSave) {
+          setRebalanceConfigDraft(koruRebalanceConfigToDraft(res.value));
+          setRebalanceConfigDirty(false);
+        } else {
+          setRebalanceConfigDraft(prev => (prev ? { ...prev, revision: res.value.revision } : koruRebalanceConfigToDraft(res.value)));
+        }
+        void refresh();
         setBanner({ tone: 'success', text: `已保存 KORU/EWY 自动调仓设置（v${res.value.revision}）` });
       } else if (res.state === 'recovered') {
-        setRebalanceConfigDirty(false);
-        await refresh();
+        if (rebalanceDraftSeqRef.current === seqAtSave) {
+          setRebalanceConfigDirty(false);
+        }
+        void refresh();
         setBanner({ tone: 'info', text: `已按原请求号 ${res.requestId} 核实调仓配置保存` });
       }
     } catch (err) {
+      void refresh();
       handleError(err, '保存自动调仓设置失败');
     } finally {
-      setBusyKey(null);
+      saveRebalanceCfgLockRef.current = false;
+      if (isAlive()) setBusyKey(curr => (curr === 'save-koru-rebalance-cfg' ? null : curr));
     }
   };
 
@@ -990,10 +1040,19 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
     setBanner(null);
     setRebalancePreview(null);
     try {
-      const prv = await api<ExDivRebalancePreview>('/api/exdiv-arb/preview/rebalance', { body: {} });
+      const prv = await api<ExDivRebalancePreview>('/api/exdiv-arb/preview/rebalance', { body: {}, timeoutMs: 30_000 });
       if (seq !== rebalancePreviewSeqRef.current || !isAlive()) return;
-      setRebalancePreview(prv);
-      setNowMs(Date.now());
+      const localNow = Date.now();
+      const curState = stateRef.current;
+      const targetPos = curState?.positions.find(p => p.id === prv.positionId);
+      setRebalancePreview({
+        ...prv,
+        localExpiresAt: localNow + Math.max(0, prv.expiresAt - prv.createdAt),
+        settingsRevision: curState?.settings.revision ?? 0,
+        configRevision: curState?.koruRebalance?.config.revision ?? 0,
+        positionRevision: targetPos?.revision ?? 0,
+      });
+      setNowMs(localNow);
     } catch (err) {
       if (seq !== rebalancePreviewSeqRef.current || !isAlive()) return;
       handleError(err, '生成 EWY 单腿调仓预览失败');
@@ -1003,37 +1062,40 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
   };
 
   const onSubmitRebalance = async () => {
+    if (submitRebalanceLockRef.current) return;
     const activePreview = rebalancePreview;
     if (!activePreview) return;
-    if (activePreview.expiresAt <= Date.now()) {
+    if (activePreview.localExpiresAt <= Date.now()) {
       setBanner({ tone: 'warning', text: '该 EWY 调仓预览已过期，请重新生成后再提交' });
       return;
     }
     const seqAtStart = rebalancePreviewSeqRef.current;
-    const dirLabel = activePreview.side === 'long' ? '买入加多' : '卖出减多';
-    const ok = await confirm(
-      `即将发送真实资金单腿 IOC 委托：${dirLabel} EWYUSDT ${activePreview.plannedQty} 股（约 $${Math.abs(activePreview.plannedDeltaUsd).toFixed(2)}，预计 ${activePreview.estimatedSlices} 笔${activePreview.reduceOnly ? '，reduceOnly' : ''}）。KORU 空单保持不变。`,
-      {
-        title: '确认提交 EWY 实盘单腿调仓',
-        confirmLabel: '确认实盘调仓',
-        tone: 'danger',
-      },
-    );
-    if (!ok || !isAlive() || seqAtStart !== rebalancePreviewSeqRef.current) return;
-    if (activePreview.expiresAt <= Date.now()) {
-      setBanner({ tone: 'warning', text: '确认期间调仓预览已过期，请重新生成' });
-      return;
-    }
+    submitRebalanceLockRef.current = true;
     setBusyKey('submit-rebalance');
-    setBanner(null);
     try {
+      const dirLabel = activePreview.side === 'long' ? '买入加多' : '卖出减多';
+      const ok = await confirm(
+        `即将发送真实资金单腿 IOC 委托：${dirLabel} EWYUSDT ${activePreview.plannedQty} 股（约 $${Math.abs(activePreview.plannedDeltaUsd).toFixed(2)}，预计 ${activePreview.estimatedSlices} 笔${activePreview.reduceOnly ? '，reduceOnly' : ''}）。KORU 空单保持不变。`,
+        {
+          title: '确认提交 EWY 实盘单腿调仓',
+          confirmLabel: '确认实盘调仓',
+          tone: 'danger',
+        },
+      );
+      if (!ok || !isAlive() || seqAtStart !== rebalancePreviewSeqRef.current) return;
+      if (activePreview.localExpiresAt <= Date.now()) {
+        setBanner({ tone: 'warning', text: '确认期间调仓预览已过期，请重新生成' });
+        return;
+      }
+      rebalancePreviewSeqRef.current += 1;
+      setBanner(null);
       const res = await submitDomainTrade<{ job: { id: string; status: string; message: string | null } }>(
         'exdiv-arb',
         'rebalance',
         requestId => writeTradeRequest('/api/exdiv-arb/rebalance', {
           requestId,
           previewId: activePreview.previewId,
-        }),
+        }, { timeoutMs: 60_000 }),
         { accepts: r => Boolean(r?.job?.id) },
       );
       setRebalancePreview(null);
@@ -1048,9 +1110,13 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
         setBanner({ tone: 'info', text: `已按原请求号 ${res.requestId} 核实 EWY 调仓受理，请在持仓与任务页签查看结果` });
       }
     } catch (err) {
+      rebalancePreviewSeqRef.current += 1;
+      setRebalancePreview(null);
+      void refresh();
       handleError(err, '提交 EWY 实盘调仓失败');
     } finally {
-      setBusyKey(null);
+      submitRebalanceLockRef.current = false;
+      if (isAlive()) setBusyKey(curr => (curr === 'submit-rebalance' ? null : curr));
     }
   };
 
@@ -1062,6 +1128,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
       return;
     }
     const expectedRevision = settingsDraft.revision;
+    const seqAtSave = settingsDraftSeqRef.current;
     if (checked.payload.mode === 'live' && state.settings.mode !== 'live') {
       const ok = await confirm(
         '切换为「实盘」后，页面手动实盘确认与已启用的实盘自动规则将向交易所发送真实资金委托。确认开启？',
@@ -1087,16 +1154,25 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
         { accepts: r => typeof r?.revision === 'number' },
       );
       if (res.state === 'submitted') {
-        setSettingsDraft(settingsToDraft(res.value));
-        setSettingsDirty(false);
-        await refresh();
+        const curState = stateRef.current ?? state;
+        commit({ ...curState, settings: res.value });
+        if (settingsDraftSeqRef.current === seqAtSave) {
+          setSettingsDraft(settingsToDraft(res.value));
+          setSettingsDirty(false);
+        } else {
+          setSettingsDraft(prev => (prev ? { ...prev, revision: res.value.revision } : settingsToDraft(res.value)));
+        }
+        void refresh();
         setBanner({ tone: 'success', text: `已保存除息套利运行与风控设置（v${res.value.revision}）` });
       } else if (res.state === 'recovered') {
-        setSettingsDirty(false);
-        await refresh();
+        if (settingsDraftSeqRef.current === seqAtSave) {
+          setSettingsDirty(false);
+        }
+        void refresh();
         setBanner({ tone: 'info', text: `已按原请求号 ${res.requestId} 核实设置保存，已同步最新配置` });
       }
     } catch (err) {
+      void refresh();
       handleError(err, '保存设置失败');
     } finally {
       setBusyKey(null);
@@ -1264,11 +1340,13 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
               showConfig={showRebalanceConfig}
               onToggleConfig={() => setShowRebalanceConfig(v => !v)}
               onChangeConfigDraft={updater => {
+                rebalanceDraftSeqRef.current += 1;
                 setRebalanceConfigDirty(true);
                 setRebalanceConfigDraft(prev => (prev ? updater(prev) : prev));
               }}
               onReloadLatestConfig={() => {
                 if (state.koruRebalance?.config) {
+                  rebalanceDraftSeqRef.current += 1;
                   setRebalanceConfigDraft(koruRebalanceConfigToDraft(state.koruRebalance.config));
                   setRebalanceConfigDirty(false);
                 }
@@ -1612,7 +1690,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
               </div>
 
               {openPreview ? (() => {
-                const openRemainSec = Math.max(0, Math.ceil((openPreview.expiresAt - nowMs) / 1000));
+                const openRemainSec = Math.max(0, Math.ceil((openPreview.localExpiresAt - nowMs) / 1000));
                 const openExpired = openRemainSec <= 0;
                 return (
                 <div className="exdiv-preview-box">
@@ -1770,7 +1848,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
       {tab === 'positions' ? (
         <div className="exdiv-stack">
           {closePreview ? (() => {
-            const closeRemainSec = Math.max(0, Math.ceil((closePreview.expiresAt - nowMs) / 1000));
+            const closeRemainSec = Math.max(0, Math.ceil((closePreview.localExpiresAt - nowMs) / 1000));
             const closeExpired = closeRemainSec <= 0;
             const targetPos = state.positions.find(p => p.id === closePreview.positionId);
             return (
@@ -1891,7 +1969,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
 
           <section className="panel">
             <div className="panel-heading">
-              <h2>最近双腿执行流水（{state.recentJobs.length}）</h2>
+              <h2>最近执行流水（{state.recentJobs.length}）</h2>
             </div>
             <div className="exdiv-table-wrap">
               {state.recentJobs.length === 0 ? (
@@ -1902,7 +1980,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                     <tr>
                       <th>任务</th>
                       <th>状态与说明</th>
-                      <th>双腿明细（clientOrderId / 成交）</th>
+                      <th>委托明细（clientOrderId / 成交）</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1943,13 +2021,14 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
               <h2><SlidersHorizontal size={15} aria-hidden="true" /> 运行模式、Binance 来源与风控参数</h2>
             </div>
             <div className="exdiv-card-body">
-              {settingsDirty && state.settings.revision !== settingsDraft.revision ? (
+              {settingsDirty && state.settings.revision > settingsDraft.revision ? (
                 <Callout tone="warning">
                   配置已在其他窗口更新为 v{state.settings.revision}（当前草稿基于 v{settingsDraft.revision}）。保存将被拒绝以避免覆盖他处修改。{' '}
                   <button
                     type="button"
                     className="button secondary exdiv-btn-sm"
                     onClick={() => {
+                      settingsDraftSeqRef.current += 1;
                       setSettingsDraft(settingsToDraft(state.settings));
                       setSettingsDirty(false);
                     }}
@@ -1963,7 +2042,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                   <span>模块运行模式</span>
                   <select
                     value={settingsDraft.mode}
-                    onChange={e => { setSettingsDirty(true); setSettingsDraft(s => s ? { ...s, mode: e.target.value as ExDivMode } : s); }}
+                    onChange={e => updateSettingsDraft(s => ({ ...s, mode: e.target.value as ExDivMode }))}
                   >
                     <option value="monitor">仅监控与测算</option>
                     <option value="shadow">Shadow 模拟盘</option>
@@ -1974,7 +2053,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                   <span>Binance 账户来源</span>
                   <select
                     value={settingsDraft.binanceSource}
-                    onChange={e => { setSettingsDirty(true); setSettingsDraft(s => s ? { ...s, binanceSource: e.target.value as ExDivBinanceSource } : s); }}
+                    onChange={e => updateSettingsDraft(s => ({ ...s, binanceSource: e.target.value as ExDivBinanceSource }))}
                   >
                     <option value="oil">复用主服务 oil Binance（带 L205 隔离）</option>
                     <option value="dedicated">使用本模块独立 Binance 子账号</option>
@@ -1982,41 +2061,41 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                 </label>
                 <label className="exdiv-field">
                   <span>榜单默认 Leg 1 名义（USD）</span>
-                  <input value={settingsDraft.defaultNotionalUsd} onChange={e => { setSettingsDirty(true); setSettingsDraft(s => s ? { ...s, defaultNotionalUsd: e.target.value } : s); }} />
+                  <input value={settingsDraft.defaultNotionalUsd} onChange={e => updateSettingsDraft(s => ({ ...s, defaultNotionalUsd: e.target.value }))} />
                 </label>
                 <label className="exdiv-field">
                   <span>单次最大 Leg 1 名义（USD）</span>
-                  <input value={settingsDraft.maxSingleNotionalUsd} onChange={e => { setSettingsDirty(true); setSettingsDraft(s => s ? { ...s, maxSingleNotionalUsd: e.target.value } : s); }} />
+                  <input value={settingsDraft.maxSingleNotionalUsd} onChange={e => updateSettingsDraft(s => ({ ...s, maxSingleNotionalUsd: e.target.value }))} />
                 </label>
                 <label className="exdiv-field">
                   <span>实盘最大滑点保护（bp）</span>
-                  <input value={settingsDraft.maxSlippageBp} onChange={e => { setSettingsDirty(true); setSettingsDraft(s => s ? { ...s, maxSlippageBp: e.target.value } : s); }} />
+                  <input value={settingsDraft.maxSlippageBp} onChange={e => updateSettingsDraft(s => ({ ...s, maxSlippageBp: e.target.value }))} />
                 </label>
                 <label className="exdiv-field">
                   <span>盘口新鲜度上限（ms）</span>
-                  <input value={settingsDraft.maxQuoteAgeMs} onChange={e => { setSettingsDirty(true); setSettingsDraft(s => s ? { ...s, maxQuoteAgeMs: e.target.value } : s); }} />
+                  <input value={settingsDraft.maxQuoteAgeMs} onChange={e => updateSettingsDraft(s => ({ ...s, maxQuoteAgeMs: e.target.value }))} />
                 </label>
                 <label className="exdiv-field">
                   <span>Binance Taker 费率（bp）</span>
-                  <input value={settingsDraft.binanceTakerFeeBp} onChange={e => { setSettingsDirty(true); setSettingsDraft(s => s ? { ...s, binanceTakerFeeBp: e.target.value } : s); }} />
+                  <input value={settingsDraft.binanceTakerFeeBp} onChange={e => updateSettingsDraft(s => ({ ...s, binanceTakerFeeBp: e.target.value }))} />
                 </label>
                 <label className="exdiv-field">
                   <span>Hyperliquid Taker 费率（bp）</span>
-                  <input value={settingsDraft.hlTakerFeeBp} onChange={e => { setSettingsDirty(true); setSettingsDraft(s => s ? { ...s, hlTakerFeeBp: e.target.value } : s); }} />
+                  <input value={settingsDraft.hlTakerFeeBp} onChange={e => updateSettingsDraft(s => ({ ...s, hlTakerFeeBp: e.target.value }))} />
                 </label>
                 <label className="exdiv-field">
                   <span>飞书机会告警阈值（bp）</span>
-                  <input value={settingsDraft.alertMinNetYieldBp} onChange={e => { setSettingsDirty(true); setSettingsDraft(s => s ? { ...s, alertMinNetYieldBp: e.target.value } : s); }} />
+                  <input value={settingsDraft.alertMinNetYieldBp} onChange={e => updateSettingsDraft(s => ({ ...s, alertMinNetYieldBp: e.target.value }))} />
                 </label>
                 <label className="exdiv-field">
                   <span>除息后默认持有（分钟）</span>
-                  <input value={settingsDraft.defaultExitHoldMinutes} onChange={e => { setSettingsDirty(true); setSettingsDraft(s => s ? { ...s, defaultExitHoldMinutes: e.target.value } : s); }} />
+                  <input value={settingsDraft.defaultExitHoldMinutes} onChange={e => updateSettingsDraft(s => ({ ...s, defaultExitHoldMinutes: e.target.value }))} />
                 </label>
                 <label className="exdiv-check-inline">
                   <input
                     type="checkbox"
                     checked={settingsDraft.alertOpportunityEnabled}
-                    onChange={e => { setSettingsDirty(true); setSettingsDraft(s => s ? { ...s, alertOpportunityEnabled: e.target.checked } : s); }}
+                    onChange={e => updateSettingsDraft(s => ({ ...s, alertOpportunityEnabled: e.target.checked }))}
                   />
                   启用飞书高净收益机会提醒（4h 去重）
                 </label>
@@ -2025,7 +2104,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                   <input
                     value={settingsDraft.exemptSymbols}
                     placeholder="SOXSUSDT, SOXLUSDT, …"
-                    onChange={e => { setSettingsDirty(true); setSettingsDraft(s => s ? { ...s, exemptSymbols: e.target.value } : s); }}
+                    onChange={e => updateSettingsDraft(s => ({ ...s, exemptSymbols: e.target.value }))}
                   />
                   <span className="muted">路径 A/B 按此名单判定豁免，路径 C 的币安腿在名单内时禁止新开。只加入币安确认豁免的合约。</span>
                 </label>

@@ -433,11 +433,16 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
   const marketOpps = activeOutput ? activeOutput.marketAndNews.opportunities.filter(s => s.trim().length > 0) : [];
   const marketNews = activeOutput ? activeOutput.marketAndNews.newsHighlights.filter(s => s.trim().length > 0) : [];
   const quietReport = Boolean(activeOutput && isDailyReportQuiet(activeOutput));
+  const executionReview = activeReport?.facts.executionReview ?? [];
+  const pnlAttribution = activeReport?.facts.pnlAttribution ?? [];
+  const strategyOverview = activeReport?.facts.strategyOverview ?? [];
+  const hasOverviewWarning = strategyOverview.some(item => item.status === 'warning' || item.status === 'degraded');
   const hasAnyMainBody = Boolean(
     execSummaryText
     || nwSummaryText
     || yesterdayText
     || sortedActions.length > 0
+    || executionReview.length > 0
     || showSystemInMain
     || partitionedStrategies.primary.length > 0
     || showMarketSection
@@ -696,6 +701,25 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
             </div>
           ) : null}
 
+          {executionReview.length > 0 ? (
+            <div className="dr-section-block" data-dr-execution-review>
+              <h4>异常成交 / 滑点 / 残腿复盘（{executionReview.length}）</h4>
+              <div className="dr-action-list">
+                {executionReview.map((item, idx) => (
+                  <div key={`${item.module}-${item.kind}-${idx}`} className="dr-action-card">
+                    <span className={`dr-pill ${item.severity === 'high' ? 'err' : 'warn'}`}>
+                      {item.severity === 'high' ? '高优' : '关注'}
+                    </span>
+                    <div className="dr-action-content">
+                      <strong>{item.label}（{item.count}）</strong>
+                      <p>{item.summary}</p>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
+
           {showSystemInMain ? (
             <div className="dr-text-box">
               <div className="dr-box-head">
@@ -735,6 +759,42 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
             </div>
           ) : null}
 
+          {pnlAttribution.length > 0 ? (
+            <div className="dr-section-block" data-dr-pnl-attribution>
+              <h4>分策略可用盈亏归因（各策略原口径）</h4>
+              <div className="dr-table-wrap">
+                <table className="dr-table">
+                  <thead>
+                    <tr>
+                      <th>策略</th>
+                      <th>统计口径</th>
+                      <th className="r">净盈亏（USD）</th>
+                      <th className="r">已实现</th>
+                      <th className="r">浮盈</th>
+                      <th className="r">资金费</th>
+                      <th>说明</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {pnlAttribution.map((row, idx) => (
+                      <tr key={`${row.module}-${idx}`}>
+                        <td>{row.label}</td>
+                        <td>{row.window}</td>
+                        <td className={`r mono ${row.netUsd !== null ? (row.netUsd > 0 ? 'profit' : row.netUsd < 0 ? 'loss' : '') : ''}`}>
+                          {formatUsd(row.netUsd, true)}
+                        </td>
+                        <td className="r mono">{formatUsd(row.realizedUsd, true)}</td>
+                        <td className="r mono">{formatUsd(row.unrealizedUsd, true)}</td>
+                        <td className="r mono">{formatUsd(row.fundingUsd, true)}</td>
+                        <td className="dr-msg-cell">{row.note ?? '--'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          ) : null}
+
           {showMarketSection ? (
             <div className="dr-text-box">
               <h4>{dailyMarketHeading(activeReport.output.marketAndNews)}</h4>
@@ -753,6 +813,25 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
           ) : null}
 
           {riskNoteText ? <p className="dr-risk-note">风险提示：{riskNoteText}</p> : null}
+
+          {strategyOverview.length > 0 ? (
+            <details className="dr-sub-details" open={hasOverviewWarning} data-dr-strategy-overview>
+              <summary>跨策略状态概览（{strategyOverview.length} 个已启用模块）</summary>
+              <div className="dr-strategy-grid">
+                {strategyOverview.map(item => (
+                  <div key={item.id} className="dr-text-box">
+                    <div className="dr-box-head">
+                      <h4>{item.label}</h4>
+                      <span className={`dr-pill ${item.status === 'ok' ? 'ok' : item.status === 'warning' ? 'warn' : item.status === 'degraded' ? 'err' : ''}`}>
+                        {item.status === 'ok' ? '运行中' : item.status === 'warning' ? '需关注' : item.status === 'degraded' ? '降级' : '空闲'}
+                      </span>
+                    </div>
+                    <p>{item.summary}</p>
+                  </div>
+                ))}
+              </div>
+            </details>
+          ) : null}
 
           {foldedRoutineCount > 0 ? (
             <details className="dr-sub-details">

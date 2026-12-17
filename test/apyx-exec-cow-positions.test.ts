@@ -1548,11 +1548,21 @@ test('HTTP 契约、只读令牌 403 边界、编号交易回执幂等与 4xx re
   });
 
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  // 只读令牌访问 /api/apyx 允许，访问 /api/apyx/exec/* 必须 403 read_only
+  // public 只读令牌访问 /api/apyx 允许，访问 /api/apyx/exec/state 拒绝 403 token_scope，访问 /api/apyx/exec/history 拒绝 403 read_only
   assert.equal((await fetch(`${base}/api/apyx`, { headers: { authorization: `Bearer ${token}` } })).status, 200);
   const roExec = await fetch(`${base}/api/apyx/exec/state`, { headers: { authorization: `Bearer ${token}` } });
   assert.equal(roExec.status, 403);
-  assert.equal((await roExec.json() as { code: string }).code, 'read_only');
+  assert.equal((await roExec.json() as { code: string }).code, 'token_scope');
+  const roHist = await fetch(`${base}/api/apyx/exec/history`, { headers: { authorization: `Bearer ${token}` } });
+  assert.equal(roHist.status, 403);
+  assert.equal((await roHist.json() as { code: string }).code, 'read_only');
+
+  // portfolio 只读令牌可读取 /api/apyx/exec/state 脱敏摘要（无裸 42 位地址）
+  const portTok = readTokens.generate({ name: 'apyx-port', scopes: ['portfolio'] }).token;
+  const roPortExec = await fetch(`${base}/api/apyx/exec/state`, { headers: { authorization: `Bearer ${portTok}` } });
+  assert.equal(roPortExec.status, 200);
+  const roPortText = await roPortExec.text();
+  assert.doesNotMatch(roPortText, /0x[0-9a-fA-F]{40}/, '只读摘要不得包含裸以太坊地址');
 
   // 登录会话
   const loginRes = await fetch(`${base}/login?token=apyx-exec-login`, { redirect: 'manual' });

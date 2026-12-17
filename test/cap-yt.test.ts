@@ -691,9 +691,10 @@ test('openCapYt.capRewards：给资产账本的累计 $CAP 仅在最近一次 Ca
   });
 });
 
-test('capYtHttp 安全边界：只读令牌全路由拒绝 403，会话读写校验严格且拦截 42 位地址', async () => {
-  assert.equal(readTokenAllows(new URL('http://127.0.0.1/api/cap-yt')), false);
-  assert.equal(readTokenAllows(new URL('http://127.0.0.1/api/cap-yt/history?range=7d')), false);
+test('capYtHttp 安全边界：GET 仅 portfolio 令牌脱敏可读（0 外网、无地址与原名泄露），告警与写入一律 403', async () => {
+  assert.equal(readTokenAllows(new URL('http://127.0.0.1/api/cap-yt')), true);
+  assert.equal(readTokenAllows(new URL('http://127.0.0.1/api/cap-yt/history?range=7d')), true);
+  assert.equal(readTokenAllows(new URL('http://127.0.0.1/api/cap-yt/alerts')), false);
 
   await withTempDir('tp-cap-yt-http-', async dir => {
     const h = createHarness();
@@ -726,7 +727,7 @@ test('capYtHttp 安全边界：只读令牌全路由拒绝 403，会话读写校
       readTokens: tokens,
       moduleHttp: registerModuleHttp([capYtHttp({
         view: opts => feed.view(opts),
-        history: (range, sig) => feed.history(range, sig),
+        history: (range, sig, opts) => feed.history(range, sig, opts),
         refresh: sig => feed.refreshNow(sig),
         saveCostBasis: (walletId, costUsd) => feed.saveCostBasis(walletId, costUsd),
         saveManualHedge: input => feed.saveManualHedge(input),
@@ -744,7 +745,19 @@ test('capYtHttp 安全边界：只读令牌全路由拒绝 403，会话读写校
       // 未登录一律 401
       assert.equal((await fetch(base + '/api/cap-yt')).status, 401);
 
-      // 只读令牌全路由拒绝 403
+      // 仅 public 范围的只读令牌访问 GET /api/cap-yt* 拒绝 403 token_scope
+      const pubGen = await fetch(base + '/api/read-token/generate', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ name: 'pub-only', scopes: ['public'] }),
+      });
+      const { token: pubTok } = await pubGen.json() as { token: string };
+      for (const path of ['/api/cap-yt', '/api/cap-yt/history?range=7d']) {
+        const res = await fetch(base + path, { headers: { authorization: `Bearer ${pubTok}` } });
+        assert.equal(res.status, 403, `public 令牌访问 ${path} 须 403`);
+      }
+
+      // portfolio 令牌访问 GET /api/cap-yt 与 history 返回脱敏投影 200（无 42 位地址、无钱包自定义名/原 UUID），告警与写路由仍 403
       const genRes = await fetch(base + '/api/read-token/generate', {
         method: 'POST',
         headers,
@@ -752,9 +765,16 @@ test('capYtHttp 安全边界：只读令牌全路由拒绝 403，会话读写校
       });
       assert.equal(genRes.status, 200);
       const { token: readTok } = await genRes.json() as { token: string };
+      const roSnapRes = await fetch(base + '/api/cap-yt', { headers: { authorization: `Bearer ${readTok}` } });
+      assert.equal(roSnapRes.status, 200);
+      const roSnapText = await roSnapRes.text();
+      assert.equal(ETH_ADDR_RE.test(roSnapText), false, '只读令牌响应不得包含 42 位地址');
+      assert.equal(roSnapText.includes('钱包A'), false, '只读令牌响应不得包含钱包自定义名');
+      assert.equal(roSnapText.includes(W1_ID), false, '只读令牌响应不得包含原始 walletId');
+      assert.match(roSnapText, /acct-[0-9a-f]{8}/);
+      const roHistRes = await fetch(base + '/api/cap-yt/history?range=7d', { headers: { authorization: `Bearer ${readTok}` } });
+      assert.equal(roHistRes.status, 200);
       for (const [method, path, body] of [
-        ['GET', '/api/cap-yt', undefined],
-        ['GET', '/api/cap-yt/history?range=7d', undefined],
         ['POST', '/api/cap-yt/refresh', {}],
         ['POST', '/api/cap-yt/cost-basis', { walletId: W1_ID, costUsd: 100 }],
         ['POST', '/api/cap-yt/hedges/save', { venue: 'Gate', qty: 10, entryPriceUsd: null, note: '' }],

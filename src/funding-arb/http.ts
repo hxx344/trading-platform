@@ -3,6 +3,7 @@
 // 不加入 src/read-token.ts READ_TOKEN_ROUTES，只读令牌一律返回 403 read_only。
 import { ContractError, exactKeys } from '../contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest } from '../module-routes.ts';
+import { readTokenFundingArbBackfillView, readTokenFundingArbDetailView, readTokenFundingArbStateView } from '../read-token.ts';
 import type { FundingArbAlertsView } from './alerts.ts';
 import type { FundingArbDetailOptions, FundingArbFeed } from './feed.ts';
 import type { SaveWatchlistPairInput } from './store.ts';
@@ -307,9 +308,12 @@ export function fundingArbHttp(views: FundingArbViews | undefined): ModuleHttp {
         method: 'GET',
         path: '/api/funding-arb/backfill',
         handle(request) {
-          requireSession(request);
           if (!views) return missing();
-          return archiveReply(() => views.fundingIssues(parseBackfillQuery(request.url.searchParams)));
+          const query = parseBackfillQuery(request.url.searchParams);
+          return archiveReply(() => {
+            const raw = views.fundingIssues(query);
+            return request.access === 'read-token' ? readTokenFundingArbBackfillView(raw) : raw;
+          });
         },
       },
       {
@@ -327,9 +331,13 @@ export function fundingArbHttp(views: FundingArbViews | undefined): ModuleHttp {
         method: 'GET',
         path: '/api/funding-arb/state',
         handle(request) {
-          requireSession(request);
           if (!views) return missing();
           const query = parseStateQuery(request.url.searchParams);
+          if (request.access === 'read-token') {
+            const view = views.state(query, { touch: false });
+            const includePortfolio = Boolean(request.scopes?.includes('portfolio'));
+            return { status: 200, body: readTokenFundingArbStateView(view, includePortfolio) };
+          }
           return { status: 200, body: views.state(query, { touch: true }) };
         },
       },
@@ -338,7 +346,6 @@ export function fundingArbHttp(views: FundingArbViews | undefined): ModuleHttp {
         path: '/api/funding-arb/detail',
         timeoutMs: 15_000,
         async handle(request) {
-          requireSession(request);
           if (!views) return missing();
           const params = request.url.searchParams;
           const rawKey = (params.get('assetKey') ?? '').trim();
@@ -377,6 +384,7 @@ export function fundingArbHttp(views: FundingArbViews | undefined): ModuleHttp {
           const paybackBasis = params.get('paybackBasis') ?? 'hist';
           if (!isFundingArbPaybackBasis(paybackBasis)) return { status: 400, body: { code: 'invalid_input', message: 'paybackBasis 无效' } };
 
+          const isToken = request.access === 'read-token';
           const view = await views.detail(parsedKey.assetKey, {
             ...parseEconomics(params),
             longVenue,
@@ -386,8 +394,13 @@ export function fundingArbHttp(views: FundingArbViews | undefined): ModuleHttp {
             varTier,
             paybackBasis,
             signal: request.signal,
-            touch: true,
+            touch: !isToken,
+            ...(isToken ? { noFetch: true } : {}),
           });
+          if (isToken) {
+            const includePortfolio = Boolean(request.scopes?.includes('portfolio'));
+            return { status: 200, body: readTokenFundingArbDetailView(view, includePortfolio) };
+          }
           return { status: 200, body: view };
         },
       },

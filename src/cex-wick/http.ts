@@ -1,6 +1,7 @@
 // HTTP routes for cex-wick (session-only control, read-token whitelist strictly limited to telemetry & history).
 import { ContractError, exactKeys, parsePage, type PageCursor } from '../contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest, ModuleRoute } from '../module-routes.ts';
+import { readTokenCexWickStateView } from '../read-token.ts';
 import { validTradeRequestId, type TradeRequestResolution, type TradeRequestStatusReader } from '../trade-request.ts';
 import type { LoopDelayMs } from './worker-protocol.ts';
 import type { WickEngine, WickStateView } from './engine.ts';
@@ -150,7 +151,10 @@ export function cexWickHttp(target: CexWickHttpTarget | undefined): ModuleHttp {
     key: 'cexWick',
     enabled: () => Boolean(target),
     routes: [
-      route('GET', `${basePath}/state`, active => ok(isViews(active) ? active.state() : active.stateView())),
+      route('GET', `${basePath}/state`, (active, request) => {
+        const raw = isViews(active) ? active.state() : active.stateView();
+        return ok(request.access === 'read-token' ? readTokenCexWickStateView(raw) : raw);
+      }, { allowReadToken: true }),
       route('GET', `${basePath}/universe`, async active => ok(isViews(active) ? await active.universe() : active.universeView())),
       route('GET', `${basePath}/history`, async (active, { url: { searchParams } }) => {
         const page = parsePage(searchParams.get('before'), searchParams.get('limit'), 100, 30);

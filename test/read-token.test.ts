@@ -9,7 +9,7 @@ import { closeServer, listenServer, loginCookie } from './helpers/http-server.ts
 import { makeTempDir, removeTempDir, withTempDir } from './helpers/temp-dir.ts';
 import { CONTROL_HEADER, EXECUTION_HEADER, LEGACY_UPDATE_HEADER } from '../src/http-public.ts';
 import { LoginThrottle } from '../src/login-password.ts';
-import { READ_SCOPES, READ_TOKEN_BULK_PER_MINUTE, READ_TOKEN_BULK_ROUTES, READ_TOKEN_CONCURRENT, READ_TOKEN_FILE, READ_TOKEN_MAX, READ_TOKEN_PER_MINUTE, READ_TOKEN_ROUTES, READ_TOKEN_TOTAL_CONCURRENT, READ_TOKEN_TTL_MS, createReadTokens, readTokenAllows, readTokenAssetPositionsView, readTokenHostView, readTokenScope, readTokenSystemStatus, type ReadScope } from '../src/read-token.ts';
+import { READ_SCOPES, READ_TOKEN_BULK_PER_MINUTE, READ_TOKEN_BULK_ROUTES, READ_TOKEN_CONCURRENT, READ_TOKEN_FILE, READ_TOKEN_MAX, READ_TOKEN_PER_MINUTE, READ_TOKEN_ROUTES, READ_TOKEN_TOTAL_CONCURRENT, READ_TOKEN_TTL_MS, createReadTokens, readTokenAllows, readTokenApyxExecView, readTokenApyxFlashLoopView, readTokenAssetPositionsView, readTokenCapYtView, readTokenCexWickStateView, readTokenCrossExStateView, readTokenCrowdSecView, readTokenExDivStateView, readTokenFundingArbBackfillView, readTokenHostView, readTokenScope, readTokenSystemStatus, readTokenTokenRegimeDetailView, type ReadScope } from '../src/read-token.ts';
 import { ASSET_DB_FILE, openAssetDb } from '../src/asset/db.ts';
 import { CREDENTIAL_KEY_FILE } from '../src/asset/credentials.ts';
 import { createAssetStore } from '../src/asset/store.ts';
@@ -111,7 +111,8 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
       '../src/http.ts', '../src/http-execution.ts', '../src/http-operations.ts', '../src/http-settings.ts',
       ...['goldoil', 'hynix', 'native-spread', 'oil', 'options'].map(module => `../src/${module}/module-http.ts`),
       '../src/options/iv-http.ts',
-      ...['apyx', 'asset', 'cex-wick', 'dex', 'fundingbook', 'mev', 'monitor'].map(module => `../src/${module}/http.ts`),
+      '../src/crossex/module.ts',
+      ...['apyx', 'asset', 'cap-yt', 'cex-wick', 'dex', 'exdiv-arb', 'funding-arb', 'fundingbook', 'mev', 'monitor', 'token-regime'].map(module => `../src/${module}/http.ts`),
       '../src/service/funding-ranking.ts', '../src/service/news.ts', '../src/service/var-screener.ts', '../src/service/observer-http.ts',
       '../src/daily-report/http.ts',
     ];
@@ -126,7 +127,13 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
       '/api/asset/positions', '/api/asset/fills', '/api/observe', '/api/import', '/api/read-token', '/', '/assets/index.js', '/login', '/api/ready', '/api/unknown',
       '/api/varlighter/backtest', '/api/varlighter/settings', '/api/varlighter/paper', '/api/varlighter/live/close', '/api/monitor/oil/alerts/x', '/api/monitor/variational/quote',
       '/api/cex-wick/state', '/api/cex-wick/universe', '/api/cex-wick/history', '/api/cex-wick/telemetry',
-      '/api/apyx/exec/state', '/api/apyx/exec/history',
+      '/api/apyx/exec/state', '/api/apyx/exec/history', '/api/apyx/flash-loop/state', '/api/apyx/flash-loop/history',
+      '/api/crossex/state', '/api/crossex/books',
+      '/api/exdiv-arb/state', '/api/exdiv-arb/events',
+      '/api/cap-yt', '/api/cap-yt/history', '/api/cap-yt/alerts',
+      '/api/funding-arb/state', '/api/funding-arb/detail', '/api/funding-arb/backfill', '/api/funding-arb/alerts',
+      '/api/token-regime/state', '/api/token-regime/detail', '/api/token-regime/search', '/api/token-regime/alerts',
+      '/api/crowdsec',
       '/api/daily-report', '/api/daily-report/reports/0123456789abcdef'];
     assert.ok(literals.length > 30, `路由里的路径字面量：${literals.length}`);
     for (const path of [...literals, ...dynamic]) {
@@ -204,6 +211,31 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     assert.equal(readTokenAllows(new URL('/api/monitor/perpetual/chain-arb', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/asset/state', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/crossex/state?opportunities=0&history=0', 'http://x')), false);
+    assert.equal(readTokenScope(new URL('/api/crossex/state', 'http://x')), 'portfolio');
+    assert.equal(readTokenAllows(new URL('/api/crossex/books', 'http://x')), false);
+    assert.equal(readTokenScope(new URL('/api/exdiv-arb/state', 'http://x')), 'portfolio');
+    assert.equal(readTokenAllows(new URL('/api/exdiv-arb/state?foo=1', 'http://x')), false);
+    assert.equal(readTokenScope(new URL('/api/cap-yt', 'http://x')), 'portfolio');
+    assert.equal(readTokenScope(new URL('/api/cap-yt/history?range=30d', 'http://x')), 'portfolio');
+    assert.equal(readTokenAllows(new URL('/api/cap-yt/alerts', 'http://x')), false);
+    assert.equal(readTokenScope(new URL('/api/funding-arb/state?window=7d&page=1&pageSize=20', 'http://x')), 'public');
+    assert.equal(readTokenScope(new URL('/api/funding-arb/detail?assetKey=crypto:BTC&longVenue=binance&shortVenue=bybit', 'http://x')), 'public');
+    assert.equal(readTokenScope(new URL('/api/funding-arb/backfill', 'http://x')), 'public');
+    assert.equal(readTokenAllows(new URL('/api/funding-arb/alerts', 'http://x')), false);
+    assert.equal(readTokenScope(new URL('/api/token-regime/state', 'http://x')), 'public');
+    assert.equal(readTokenScope(new URL('/api/token-regime/detail?id=tok1&range=7d&interval=1h', 'http://x')), 'public');
+    assert.equal(readTokenAllows(new URL('/api/token-regime/detail?tokenId=tok1', 'http://x')), false);
+    assert.equal(readTokenAllows(new URL('/api/token-regime/search?q=BTC', 'http://x')), false);
+    assert.equal(readTokenAllows(new URL('/api/token-regime/alerts', 'http://x')), false);
+    assert.equal(readTokenScope(new URL('/api/crowdsec', 'http://x')), 'system');
+    assert.equal(readTokenScope(new URL('/api/apyx/exec/state', 'http://x')), 'portfolio');
+    assert.equal(readTokenScope(new URL('/api/apyx/flash-loop/state', 'http://x')), 'portfolio');
+    assert.equal(readTokenAllows(new URL('/api/apyx/exec/history', 'http://x')), false);
+    assert.equal(readTokenAllows(new URL('/api/apyx/flash-loop/history', 'http://x')), false);
+    assert.equal(readTokenScope(new URL('/api/cex-wick/state', 'http://x')), 'portfolio');
+    assert.equal(readTokenAllows(new URL('/api/cex-wick/universe', 'http://x')), false);
+    assert.equal(readTokenAllows(new URL('/api/daily-report', 'http://x')), false);
+    assert.equal(readTokenAllows(new URL('/api/daily-report/reports/0123456789abcdef', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/monitor/perpetual/crossex-settings', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/varlighter/live', 'http://x')), true);
     assert.equal(readTokenAllows(new URL('/api/varlighter/scalp', 'http://x')), true);
@@ -1683,3 +1715,193 @@ test('只读令牌：拆分模式旧更新交接（CONTROL_HEADER=1）即使 >=4
     h.dispose();
   }
 }));
+
+test('只读令牌：全模块新增白名单投影（CrowdSec/CrossEx/ExDiv/CapYT/FundingArb/TokenRegime/Apyx/CexWick）彻底剥离未知字段、敏感原值、确认令牌与私有引用', () => {
+  const redactor = createRedactor(Buffer.alloc(32, 0x5a));
+  const PRIVATE_SECRET = 'SECRET-UNEXPECTED-TOKEN-XYZ';
+  const CHECK = (name: string, projected: unknown, forbidden: readonly string[]) => {
+    const masked = JSON.stringify(redactor(projected));
+    assert.doesNotMatch(masked, HEX_RUN, `${name}: 不得残留 40+ 位十六进制地址或哈希`);
+    assert.equal(masked.includes(PRIVATE_SECRET), false, `${name}: 未知敏感字段不得透传`);
+    for (const raw of forbidden) {
+      assert.equal(masked.includes(raw), false, `${name}: 原值 ${raw} 不得泄露`);
+    }
+  };
+
+  // 1) CrowdSec: raw attacker IPs masked; unknown field dropped
+  CHECK('crowdsec', readTokenCrowdSecView({
+    now: 1_700_000_000_000,
+    state: 'ok',
+    snapshot: {
+      version: 1,
+      sampledAt: 1_700_000_000_000,
+      sshAlerts: 2,
+      lastAlert: 1_699_999_000_000,
+      firewalls: [{
+        id: 1, lastPull: 1_699_999_990_000, firstReport: 1_699_900_000_000, lastReport: 1_700_000_000_000, reports: 1,
+        processed: { packets: 10, bytes: 100 }, sources: [{ origin: 'CAPI', active: 5, packets: 2, bytes: 20 }],
+        hours: Array.from({ length: 24 }, () => ({ packets: 1, bytes: 10 })),
+      }],
+      activity: {
+        moreBans: false, moreAlerts: false,
+        bans: [{
+          decisionId: 1, alertId: 2, address: '198.51.100.77', origin: 'crowdsec',
+          country: 'US', asn: 64500, network: 'Net', scenario: 'crowdsecurity/ssh-bf',
+          events: 4, at: 1_699_999_000_000, until: 1_700_010_000_000, start: null, end: null,
+        }],
+        alerts: [{
+          alertId: 2, address: '2001:db8::99/64', country: 'US', asn: 64500, network: 'Net',
+          scenario: 'crowdsecurity/ssh-bf', events: 4, at: 1_699_999_000_000, start: null, end: null, banUntil: null,
+        }],
+      },
+      extra: PRIVATE_SECRET,
+    } as never,
+  }), ['198.51.100.77', '2001:db8::99/64']);
+
+  // 2) CrossEx: UID & pendingId & client order refs masked; fingerprint dropped
+  CHECK('crossex', readTokenCrossExStateView({
+    now: 1, revision: 2, configured: true, bindingVersion: 'v1', accountUid: 'uid-998877',
+    ledgerBlocked: false, working: false, commanding: false, inBatch: false, leverageBlocked: null,
+    pendingLeverage: null, absentAfter: null, pendingId: 'gate-ord-555', pendingFill: '0',
+    pendingPositive: false, pendingConflict: false, pendingTrades: ['trade-9911'],
+    owned: { GATE: '0', BINANCE: '0', OKX: '0' },
+    job: {
+      id: 'j1', status: 'done', message: null, done: 1, batches: 1,
+      plan: { action: 'open', short: 'GATE', qty: '10', batches: 1, batchQty: '10', limit: '50' },
+      pending: { text: 't-clord-7788', leg: 'short', venue: 'GATE', symbol: 'KORU', side: 'sell', qty: '10', limit: '50', reduceOnly: false, at: 1, orderId: 'ex-ord-7788' },
+      lastOrders: [{ id: 'ex-ord-1122', text: 't-clord-1122', venue: 'GATE', symbol: 'KORU', side: 'sell', qty: '10', filled: '10', avg: '50', status: 'filled', at: 1 }],
+    } as never,
+    notice: null,
+    fingerprint: PRIVATE_SECRET,
+  } as never), ['uid-998877', 'gate-ord-555', 'trade-9911', 't-clord-7788', 'ex-ord-7788', 'ex-ord-1122', 't-clord-1122']);
+
+  // 3) ExDiv: raw labels/masks dropped, order IDs masked
+  CHECK('exdiv', readTokenExDivStateView({
+    now: 1,
+    settings: {
+      mode: 'live', binanceSource: 'dedicated', defaultNotionalUsd: 500, maxSingleNotionalUsd: 2000,
+      maxSlippageBp: 30, maxQuoteAgeMs: 10000, binanceTakerFeeBp: 4, hlTakerFeeBp: 4.5,
+      alertMinNetYieldBp: 40, alertOpportunityEnabled: false, defaultExitHoldMinutes: 15,
+      exemptSymbols: ['KORUUSDT'], revision: 1, updatedAt: 1,
+    },
+    accounts: {
+      binanceSource: 'dedicated', oilBinanceAvailable: true, oilBinanceLabel: 'SECRET-OIL-LABEL',
+      dedicatedBinance: { configured: true, status: 'ready', sourceLabel: 'SECRET-BN-LABEL', maskedId: '***7788', extraMasked: '***9900', validUntil: null, updatedAt: null, error: null },
+      hyperliquidXyz: { configured: true, status: 'ready', sourceLabel: 'SECRET-HL-LABEL', maskedId: ADDRESS, extraMasked: null, validUntil: null, updatedAt: null, error: null },
+      activeBinanceReady: true, activeHlReady: true,
+    },
+    events: [],
+    positions: [],
+    recentJobs: [{
+      id: 'ej1', requestId: 'req1', eventId: 'ev1', positionId: null, action: 'open', mode: 'live', source: 'manual',
+      status: 'completed', notionalLeg1Usd: 500, message: null, createdAt: 1, updatedAt: 1,
+      legs: [{
+        id: 'l1', jobId: 'ej1', legIndex: 1, venue: 'binance', symbol: 'KORUUSDT', side: 'short', reduceOnly: false,
+        clientOrderId: 'exdiv-cl-4455', remoteOrderId: 'bn-ord-8899', requestedQty: '10', filledQty: '10',
+        limitPrice: '50', avgPrice: '50', feeUsd: 0.2, status: 'filled', error: null, updatedAt: 1,
+      }],
+    }],
+    busySymbols: [], attentionCount: 0, lastRefreshAt: 1, lastRefreshError: null,
+    extra: PRIVATE_SECRET,
+  } as never), ['SECRET-OIL-LABEL', 'SECRET-BN-LABEL', 'SECRET-HL-LABEL', '***7788', '***9900', 'exdiv-cl-4455', 'bn-ord-8899']);
+
+  // 4) Cap YT: wallet names/labels/addresses & hedge accountName masked/dropped
+  CHECK('cap-yt', readTokenCapYtView({
+    generatedAt: 1, stale: false, staleAfterMs: 60000,
+    assetStatus: { enabled: true, imported: true, evmWalletCount: 1, positionsStatus: 'ok', positionsError: null },
+    campaign: { asOf: '2026-12-08', startAt: 1, maturityAt: 2, daysElapsed: 1, daysLeft: 10, totalDays: 11, basePoolCap: 1000, expandedPoolCap: 2000, expansionThresholdYt: 100, currentPoolCap: 1000, ytTotal: 50, onchainTotalSupply: 50, ytEligibleRatioPct: 100, holders: 10, cumulativeCapAllocated: 100, remainingCapPool: 900, dailyEmissionCap: 10, progressToExpansionPct: 50, capPerMillionYtPerDay: 1 },
+    market: { ytPriceUsd: 0.1, ptPriceUsd: 0.9, syPriceUsd: 1, impliedApyPct: 10, underlyingApyPct: 5, liquidityUsd: 1000, volume24hUsd: 500, totalTvlUsd: 2000, capPriceUsd: 0.5, capPriceSource: 'binance' },
+    position: { totalOnchainYt: 10, totalEligibleYt: 10, totalEffectiveYt: 10, totalCostUsd: 1, basisUsd: 1, basisMode: 'cost', currentValueUsd: 1, expectedYieldUsd: 0.2, netBurnUsd: 0.8, accruedCap: 5, expectedRemainingCap: 5, expectedTotalCap: 10, expectedCapValueUsd: 5, netPnlUsd: 4, roiPct: 400, breakevenCapPriceUsd: 0.1, dailyAccrualCapNow: 1, dailyAccrualUsdNow: 0.5, liveAccrualCapPerDay: 1 },
+    hedge: {
+      autoShortCap: 5, manualShortCap: 0, totalHedgedCap: 5, weightedEntryPriceUsd: 0.5, hedgedNotionalUsd: 2.5,
+      hedgedUnrealizedPnlUsd: 0, coverageAccruedPct: 100, coverageExpectedPct: 50, netUnhedgedCap: 5, lockedCapValueUsd: 2.5,
+      positions: [{ id: 'h1', source: 'asset', venue: 'binance', accountName: 'MY-PRIVATE-BN-NAME', symbol: 'CAPUSDT', qty: 5, entryPriceUsd: 0.5, markPriceUsd: 0.5, notionalUsd: 2.5, unrealizedPnlUsd: 0, note: 'MY-PRIVATE-NOTE', updatedAt: 1 }],
+    },
+    wallets: [{
+      walletId: ADDRESS, name: 'MY-COLD-WALLET', label: '0xab12…ab12', unreadable: false,
+      onchainYt: 10, eligibleYt: 10, effectiveYt: 10, pendingEligibility: false, accruedCap: 5, allocatedSharePct: 1,
+      asOf: '2026-12-08', costUsd: 1, currentValueUsd: 1, expectedYieldUsd: 0.2, expectedRemainingCap: 5, expectedTotalCap: 10, error: null,
+    }],
+    scenarios: [], funding: [], morpho: { marketCount: 0, activeMarketCount: 0, totalSupplyUsd: null, totalBorrowUsd: null, markets: [] },
+    alertsSummary: { enabled: false, robotAvailable: false, activeRuleCount: 0, scanOk: true, lastAlertAt: null },
+    sources: { rpc: { ok: true, at: 1, error: null }, cap: { ok: true, at: 1, error: null }, pendle: { ok: true, at: 1, error: null }, price: { ok: true, at: 1, error: null }, funding: { ok: true, at: 1, error: null }, positions: { ok: true, at: 1, error: null }, asset: { ok: true, at: 1, error: null }, morpho: { ok: true, at: 1, error: null } },
+    storage: { degraded: false, error: null },
+    contracts: {} as never,
+    extra: PRIVATE_SECRET,
+  } as never), ['MY-PRIVATE-BN-NAME', 'MY-PRIVATE-NOTE', 'MY-COLD-WALLET']);
+
+  // 5) Funding-arb backfill: retry mutation token stripped
+  CHECK('funding-arb-backfill', readTokenFundingArbBackfillView({
+    at: 1, total: 1, page: 1, pages: 1,
+    items: [{
+      venue: 'binance', symbol: 'BTCUSDT', base: 'BTC', listedAt: null, from: 1, to: 2, limited: false,
+      failures: [{ stage: 'fetch', reason: 'timeout', count: 2, nextAt: 10, queued: false, token: 'RETRY-MUTATION-TOKEN-999' }],
+      gaps: [], gapTotal: 0, gapPage: 1, gapPages: 1, active: true,
+    }],
+    extra: PRIVATE_SECRET,
+  } as never), ['RETRY-MUTATION-TOKEN-999']);
+
+  // 6) Token-regime detail: custom endpointLabel & holder labels/addresses redacted
+  CHECK('token-regime-detail', readTokenTokenRegimeDetailView({
+    generatedAt: 1,
+    token: { tokenId: 't1', symbol: 'TOK', name: 'Tok', enabled: true, chains: [{ chainId: 'eth', tokenAddress: ADDRESS, decimals: 18, source: 'manual' }], regime: 'neutral', candidateRegime: 'neutral', pendingCount: 0, regimeSince: null, primaryEvidence: '', evidences: [], price: 1, change24hPct: 0, fundingRate8h: 0, fundingAnnualizedPct: 0, oiCoinTotal: 0, oiSharedVenues: [], oiChange24hPct: 0, flowCoverage: 'none', cexNetInflow1hUsd: 0, cexInflow1hUsd: 0, cexOutflow1hUsd: 0, internalRebalanceCount24h: 0, cexNetInflow24hUsd: 0, cexInflow24hUsd: 0, cexOutflow24hUsd: 0, dexSellShareH1: null, dexBuySellRatioH1: null, tvlUsd: null, fdvUsd: null, tvlFdvRatio: null, upcomingRealUnlock7dTokens: 0, upcomingRealUnlock7dPct: null, updatedAt: 1 },
+    range: '7d', interval: '1h', series: [], oiVenues: [], regimeHistory: [], perpQuotes: [], perpVenueCoverage: [],
+    onchain: {
+      holders: [{ tokenId: 't1', chainId: 'eth', capturedAt: 1, sourceMode: 'blockscout_v2', top10Pct: 50, top20Pct: 70, totalSupply: 1000, holders: [{ address: ADDRESS, shortAddress: '0xab12..ab12', balanceTokens: 100, sharePct: 10, tagType: 'whale', label: 'PRIVATE-WHALE-TAG', exchangeName: null, tagSource: 'manual' }] }],
+      transfers: [{ chainId: 'eth', tokenId: 't1', tokenAddress: ADDRESS, txHash: HASH, logIndex: 0, blockNumber: 10, timestamp: 1, fromAddress: ADDRESS, toAddress: ADDRESS_UPPER, amountTokens: 10, usdValue: 10, flowType: 'peer_transfer', fromTagType: null, fromLabel: 'PRIVATE-FROM', toTagType: null, toLabel: 'PRIVATE-TO', exchangeName: null }],
+      internalRebalanceCount24h: 0, cexInflow1hUsd: 0, cexOutflow1hUsd: 0, cexNetInflow1hUsd: 0, cexNetInflow24hUsd: 0,
+      tags: [{ chainId: 'eth', address: ADDRESS, tokenId: 't1', tagType: 'whale', label: 'PRIVATE-MANUAL-TAG', exchangeName: null, source: 'manual', updatedAt: 1 }],
+      cursors: [{ chainId: 'eth', tokenAddress: ADDRESS, lastBlock: 10, coveredFrom: 1, coveredTo: 10, truncated: false, endpointLabel: 'https://private-rpc.local/secret-key', lastScanAt: 1, lastError: null }],
+    },
+    dex: null,
+    valuation: { latest: null, unlocks: [{ id: 'u1', tokenId: 't1', unlockAt: 2, amountTokens: 10, pctCirculating: 1, category: 'team', pressureClass: 'real', recipientAddress: ADDRESS, note: 'PRIVATE-UNLOCK-NOTE', updatedAt: 1 }], realUnlock7dTokens: 0, realUnlock30dTokens: 0, realUnlock7dPct: null, realUnlock30dPct: null, nominalUnlock7dTokens: 0, nominalUnlock30dTokens: 0 },
+    extra: PRIVATE_SECRET,
+  } as never), ['PRIVATE-WHALE-TAG', 'PRIVATE-FROM', 'PRIVATE-TO', 'PRIVATE-MANUAL-TAG', 'https://private-rpc.local/secret-key', 'PRIVATE-UNLOCK-NOTE']);
+
+  // 7) Apyx exec & flash-loop: custom rpcUrls/builderEndpoints stripped, addresses/orderUid/txHash/rpcHost masked
+  CHECK('apyx-exec', readTokenApyxExecView({
+    available: true, mode: 'live', status: 'running', bootRecovered: true, bootRecoveryError: null, haltReason: null, blockReason: null,
+    configRevision: 1, configUpdatedAt: 1,
+    config: { maxTotalUsdc: 3000, hedgeRatio: 0.8, exitTargetRatio: 0.975, maxDailyLossUsd: 500, kyberEnabled: false, kyberSharePct: 0, apyUsdEnabled: false, tiers: [], apyUsdTiers: [] },
+    anchor: { ok: true, anchorCr: 1, cappedCr: 1, liveEstimatedCr: 1, strcAdjusted: false, reason: null },
+    summary: { openPositionCount: 0, attentionPositionCount: 0, todayRealizedPnlUsd: 0 },
+    liveReady: true, liveBlockers: [],
+    wallet: { configured: true, mode: 'vault', address: ADDRESS, tradingAddress: ADDRESS, operatorAddress: ADDRESS_UPPER, vaultAddress: ADDRESS, expectedOwner: ADDRESS_UPPER, approveSupported: false, rpcHost: 'eth-private.rpc.internal', customRpc: true, error: null, onchainError: null, onchain: null, vault: null, pendingApproves: [], pendingVaultTxs: [] },
+    binance: { configured: true, accountId: 'bn-acc-999', accountMode: 'hedge', symbol: 'STRCUSDT', book: null, l205BlockedReason: null },
+    activeOrders: [{ orderUid: '0x' + 'ef'.repeat(56), mode: 'live', side: 'buy_apx', status: 'open', sellAmountRaw: '100', buyAmountRaw: '100', executedSellRaw: '0', executedBuyRaw: '0', limitPriceUsd: 0.9, discountPct: 10, validTo: 100, createdAt: 1, updatedAt: 1, error: null }],
+    activePositions: [],
+    updatedAt: 1,
+    extra: PRIVATE_SECRET,
+  } as never), ['eth-private.rpc.internal', 'bn-acc-999']);
+
+  CHECK('apyx-flash-loop', readTokenApyxFlashLoopView({
+    status: 'running', mode: 'live', revision: 1, haltReason: null, lastError: null, lastBlockNumber: 100, lastTickAt: 1, updatedAt: 1,
+    config: { enabled: true, marketKey: 'apyusd-usdc', minDiscountPct: 2, maxDiscountPct: 20, targetExitCrRatioPct: 98, equityPerTradeUsdc: 500, maxTotalDebtUsdc: 5000, targetSafeLtvPct: 70, offHoursMaxSafeLtvPct: 60, emergencyDeLoopLtvPct: 80, submitMode: 'bundle', enableBinanceHedge: true, hedgeRatio: 0.8, mevShareEnabled: false, rpcUrls: ['https://secret-eth-rpc.internal/v2/mykey'], builderEndpoints: ['https://secret-builder.internal/relay'] },
+    watcher: { state: 'ws_connected', wsConfigured: true, wsConnected: true, fallbackPolling: false, lastBlockNumber: 100, lastBlockAt: 1, lastSource: 'ws', reconnectAttempts: 0, lastError: null },
+    wallet: { configured: true, vaultAddress: ADDRESS, operatorAddress: ADDRESS_UPPER, expectedOwner: ADDRESS, marketId: HASH, rpcHost: 'eth-private.rpc.internal', wsRpcHost: 'ws-private.rpc.internal', flashbotsIdentityAddress: ADDRESS, onchain: null, pendingFinalityTxCount: 0, lastError: null },
+    binance: { configured: true, account: 'bn-fl-888', symbol: 'STRCUSDT', externalConflict: null },
+    morpho: null, anchor: null, stats: {}, blockers: [], activePositions: [],
+    recentTxs: [{ txHash: HASH, kind: 'open', status: 'confirmed', blockNumber: 100, error: null, createdAt: 1, updatedAt: 1 }],
+    unlocks: [],
+    extra: PRIVATE_SECRET,
+  } as never), ['secret-eth-rpc.internal', 'secret-builder.internal', 'eth-private.rpc.internal', 'ws-private.rpc.internal', 'bn-fl-888']);
+
+  // 8) CexWick state: confirmToken & raw venue accountName/accountId masked/stripped
+  CHECK('cex-wick-state', readTokenCexWickStateView({
+    observeOnly: false, mode: 'live', status: 'running', configRevision: 1, haltReason: null, pauseReason: null,
+    wsOutageGuarded: false, marginGuarded: false,
+    account: { gateSource: 'dedicated', bitgetSource: 'platform', binanceSource: 'oil', gateAccountName: 'PRIV-GATE-NAME', bitgetAccountName: 'PRIV-BG-NAME' },
+    venues: {
+      gate: { venue: 'gate', configured: true, liveReady: true, enabled: true, accountId: 'gate-uid-777', accountName: 'PRIV-GATE-ACCT', source: 'dedicated', availableUsd: 1000, marginUsd: 100, freeRatio: 0.9, balanceUpdatedAt: 1, streamHealthy: true, wsOutageGuarded: false, marginGuarded: false, publicFeedHealth: {}, privateStreamHealth: {}, activeOrders: 0, activeOrderNotionalUsd: 0, openPositions: 0, dailyStats: {}, budgetSummary: {}, pausedReason: null },
+      bitget: { venue: 'bitget', configured: true, liveReady: true, enabled: true, accountId: 'bg-uid-888', accountName: 'PRIV-BG-ACCT', source: 'platform', availableUsd: 1000, marginUsd: 100, freeRatio: 0.9, balanceUpdatedAt: 1, streamHealthy: true, wsOutageGuarded: false, marginGuarded: false, publicFeedHealth: {}, privateStreamHealth: {}, activeOrders: 0, activeOrderNotionalUsd: 0, openPositions: 0, dailyStats: {}, budgetSummary: {}, pausedReason: null },
+    },
+    setup: {
+      stage: 'ready', managed: true, observeOnly: false, liveReady: true, confirmToken: 'CONFIRM-TOKEN-SECRET-999',
+      gate: { configured: true, source: 'dedicated', accountId: 'gate-uid-777', masked: '***777' },
+      bitget: { configured: true, source: 'platform', accountId: 'bg-uid-888', masked: '***888' },
+      binanceSource: 'oil', binanceAccountMode: 'hedge', engineHalted: false, error: null, updatedAt: 1,
+    },
+    positions: [], attentionPositions: [], activeQuotes: [], updatedAt: 1,
+    extra: PRIVATE_SECRET,
+  } as never), ['CONFIRM-TOKEN-SECRET-999', 'PRIV-GATE-NAME', 'PRIV-BG-NAME', 'PRIV-GATE-ACCT', 'PRIV-BG-ACCT', 'gate-uid-777', 'bg-uid-888', '***777', '***888']);
+});

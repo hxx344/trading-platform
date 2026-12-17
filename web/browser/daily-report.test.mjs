@@ -198,7 +198,16 @@ function createFixtureDailyReport(t) {
           }],
         }),
       },
-      dex: async () => ({ live: { on: true, positions: [{ id: 'p1', symbol: 'NVDA', singleLeg: true }] } }),
+      dex: async () => (step === 0
+        ? { live: { on: true, todayNetUsd: 180, positions: [{ id: 'p1', symbol: 'NVDA', singleLeg: true }] } }
+        : { live: { on: true, positions: [] } }),
+      crossEx: () => (step === 0
+        ? { configured: true, status: 'review', residualShares: 1.5, inBatch: false, pendingConflict: false, ledgerBlocked: false, job: { status: 'review', message: '本地残腿 1.5 股待核对', failedOrders: 0, partialOrders: 0 } }
+        : { configured: true, status: 'idle', residualShares: 0, inBatch: false, pendingConflict: false, ledgerBlocked: false, job: null }),
+      exdivArb: () => (step === 0
+        ? { degradedReason: null, activePositionCount: 1, attentionCount: 0, realizedPnlUsd: 120, estimatedPnlUsd: 45, lastRefreshError: null, abnormalJobCount: 0 }
+        : { degradedReason: null, activePositionCount: 0, attentionCount: 0, realizedPnlUsd: null, estimatedPnlUsd: null, lastRefreshError: null, abnormalJobCount: 0 }),
+      crowdsec: async () => ({ state: 'ok', firewallRunning: true, activeBans: 18, sshAlerts24h: 3, droppedPackets: 240 }),
     },
   });
 
@@ -247,12 +256,15 @@ for (const size of [viewport, mobile]) {
     await root.getByText('Bybit 期权').waitFor({ state: 'visible' });
     await assertCleanLayout(page, `legacy-v1-${size.width}`);
 
-    // 2) Run #1 -> v2 event day (actions first, abnormal system, notable strategy, opportunities-only heading, tracked memory)
+    // 2) Run #1 -> v2 event day (actions first, execution review, abnormal system, notable strategy, pnl attribution, strategy overview, opportunities-only heading, tracked memory)
     await root.getByRole('button', { name: '立即生成' }).click();
     await headline.filter({ hasText: '总净值 +1,850 USD，DEX 价差出现 1 笔待处理单腿' }).waitFor();
     await root.getByText('待处理 1 项').waitFor();
     await root.getByText('今日待办（1）').waitFor();
     await root.getByText('核查 DEX 价差单腿仓位').waitFor();
+    await root.locator('[data-dr-execution-review]').getByText('CrossEx KORU').waitFor();
+    await root.locator('[data-dr-pnl-attribution]').getByText('除息套利').waitFor();
+    await root.locator('[data-dr-strategy-overview]').getByText('CrowdSec 拦截统计').waitFor();
     await root.getByText('系统异常与告警').waitFor();
     await root.getByText('重点策略变动').waitFor();
     await root.getByRole('heading', { name: '交易机会', exact: true }).waitFor();
@@ -262,7 +274,7 @@ for (const size of [viewport, mobile]) {
     // Open archive & memory details and check structured baseline + tracked items
     await root.getByText('历史日报归档、昨日记忆与运行日志').click();
     await root.getByText('结构化指标基线：2026-12-08').waitFor();
-    await root.getByText(/首次 12-08 · 持续 1 天/).waitFor();
+    await root.getByText(/首次 12-08 · 持续 1 天/).first().waitFor();
     await assertCleanLayout(page, `v2-event-${size.width}`);
 
     // 3) Run #2 -> v2 quiet day (empty blocks omitted cleanly, single quiet pill + subtle bar)

@@ -1242,6 +1242,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
   const goldoilViewSet = oil ? goldoilViews(oil, executor) : undefined;
   const dailyReportStore = openDailyReportStore(join(dir, DAILY_REPORT_DATABASE), { log: moduleLog });
   let runtimeStatusReader: () => Record<string, unknown> = statusView;
+  let crossEx: ReturnType<typeof openCrossEx> | undefined;
   const dailyReport = createDailyReportService({
     store: dailyReportStore,
     dir,
@@ -1275,7 +1276,19 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
         ai: () => options!.views.ai(),
       } : null,
       optionsIv: optionsIv ? { view: (currency, window) => optionsIv.views.view(currency, window) } : null,
-      cexWick: { state: () => cexWick.views.state() },
+      cexWick: {
+        state: () => cexWick.views.state(),
+        telemetry: () => cexWick.views.telemetry(24),
+      },
+      crossEx: { state: () => crossEx?.readonlyState() ?? null },
+      exdivArb: exdivArb ? {
+        state: () => exdivArb!.engine?.stateView({ readonly: true }) ?? null,
+        degradedReason: () => exdivArb!.degradedReason,
+      } : null,
+      capYt: capYt ? { view: () => capYt.views.view({ touch: false }) } : null,
+      fundingArb: fundingArb ? { state: () => fundingArb.views.state({ pageSize: 20 }, { touch: false }) } : null,
+      tokenRegime: tokenRegime ? { state: () => tokenRegime.views.state({ touch: false }) } : null,
+      crowdsec: () => readCrowdSec(),
       dexForward: dex ? (req, sig) => dex.forward.page(req, sig) : null,
       mev: { state: () => mev.views.state() },
       apyx: apyx ? {
@@ -1295,7 +1308,6 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
       newsFlash: newsFlashReader ?? null,
     }),
   });
-  let crossEx: ReturnType<typeof openCrossEx> | undefined;
   let boundModules: ReturnType<typeof assembleExecutorModules>;
   try {
     const { monitor: monitorModule, fundingRanking } = monitorModules(

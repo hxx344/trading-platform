@@ -205,3 +205,46 @@ test('飞书卡片 2.0 v2 极简增量模式：平静日留空省略常规噪音
     assert.equal(serialized.includes('"tag":"table"'), false);
   }
 });
+
+test('飞书卡片 2.0：展示异常成交/残腿复盘与分策略盈亏参考，遵守 17.4KB 预算且静默日免打扰、向后兼容 v1/v2 旧存档', () => {
+  const rec = sampleRecord(15);
+  rec.facts.executionReview = [
+    { module: 'crossEx', label: 'CrossEx KORU', kind: 'residual_leg', severity: 'high', count: 1, summary: '本地残腿 1.5 股待核对' },
+    { module: 'cexWick', label: 'CEX 接针', kind: 'slippage', severity: 'medium', count: 3, summary: '近 24h 平均滑点 22.5 bps' },
+  ];
+  rec.facts.pnlAttribution = [
+    { module: 'exdivArb', label: '除息套利', window: '已实现+估算浮盈', realizedUsd: 120, unrealizedUsd: 45, fundingUsd: null, netUsd: 165 },
+    { module: 'capYt', label: 'Cap YT-stcUSD', window: '到期估算', realizedUsd: null, unrealizedUsd: -40, fundingUsd: null, netUsd: 750, note: '估算 ROI 12.5%' },
+  ];
+  const card = dailyReportCard(rec);
+  const text = JSON.stringify(card);
+  assert.ok(Buffer.byteLength(text, 'utf8') <= MAX_DAILY_CARD_BYTES);
+  assert.ok(text.includes('异常成交与残腿复盘'));
+  assert.ok(text.includes('CrossEx KORU'));
+  assert.ok(text.includes('分策略盈亏参考'));
+  assert.ok(text.includes('除息套利'));
+  assert.equal(text.includes('"tag":"markdown"'), false);
+  assert.equal(text.includes('"tag":"collapsible_panel"'), false);
+  assert.equal(text.includes('"tag":"table"'), false);
+
+  // Quiet v2 day without executionReview keeps PnL block quiet too
+  const quiet = sampleRecord(0);
+  quiet.facts.pnlAttribution = rec.facts.pnlAttribution;
+  quiet.output = {
+    reportDate: '2026-12-08',
+    formatVersion: 2,
+    overallStatus: 'healthy',
+    headline: '平静日测试',
+    executiveSummary: '',
+    netWorthSummary: '',
+    yesterdayComparison: '',
+    systemHealth: { status: 'healthy', summary: '', highlights: [] },
+    strategySections: [],
+    marketAndNews: { summary: '', opportunities: [], newsHighlights: [] },
+    actionItems: [],
+    riskNotes: '',
+  };
+  const quietText = JSON.stringify(dailyReportCard(quiet));
+  assert.equal(quietText.includes('异常成交与残腿复盘'), false);
+  assert.equal(quietText.includes('分策略盈亏参考'), false);
+});

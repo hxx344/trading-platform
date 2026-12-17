@@ -10,6 +10,21 @@ import { join } from 'node:path';
 import { createRedactor, type Redactor } from './read-redact.ts';
 import type { HubPositions } from './asset/positions-types.ts';
 import type { UpdateView } from './service/update-types.ts';
+export {
+  readTokenApyxExecView,
+  readTokenApyxFlashLoopView,
+  readTokenCapYtHistoryView,
+  readTokenCapYtView,
+  readTokenCexWickStateView,
+  readTokenCrossExStateView,
+  readTokenCrowdSecView,
+  readTokenExDivStateView,
+  readTokenFundingArbBackfillView,
+  readTokenFundingArbDetailView,
+  readTokenFundingArbStateView,
+  readTokenTokenRegimeDetailView,
+  readTokenTokenRegimeStateView,
+} from './read-projections.ts';
 
 export const READ_TOKEN_FILE = 'read-token.json';
 export const READ_TOKEN_START_PENDING = '.read-token-start-pending';
@@ -450,8 +465,44 @@ export const READ_TOKEN_ROUTES: readonly { path: string | RegExp; scope: ReadSco
   // 令牌读取不唤醒 30s 活跃轮询（touch: false），仅读公开链上与行情缓存；POST /api/apyx/refresh 不在白名单内。
   { path: '/api/apyx', scope: 'public', query: [] },
   { path: '/api/apyx/history', scope: 'public', query: ['range'] },
+  // Apyx 执行端只读摘要（portfolio 范围，0 外网请求，经显式白名单投影隐藏私钥/RPC/原始委托号）。
+  { path: '/api/apyx/exec/state', scope: 'portfolio', query: [] },
+  { path: '/api/apyx/flash-loop/state', scope: 'portfolio', query: [] },
+  // CEX 接针实时状态只读摘要、历史与遥测（portfolio 范围，0 外网请求，显式剔除 confirmToken 与账户原名）。
+  { path: '/api/cex-wick/state', scope: 'portfolio', query: [] },
   { path: '/api/cex-wick/history', scope: 'portfolio', query: ['before', 'limit', 'mode', 'venue'] },
   { path: '/api/cex-wick/telemetry', scope: 'portfolio', query: ['hours', 'mode'] },
+  // CrossEx KORU 本地状态只读摘要（portfolio 范围，仅读本地账本，0 外网请求；SSE 与全部 POST 仍 403）。
+  { path: '/api/crossex/state', scope: 'portfolio', query: [] },
+  // 除息套利本地只读状态（portfolio 范围，跳过写恢复，0 外网请求、0 库写入；全部 POST 仍 403）。
+  { path: '/api/exdiv-arb/state', scope: 'portfolio', query: [] },
+  // Cap Pendle YT-stcUSD 个人仓位与本地历史缓存（portfolio 范围，touch: false / noFetch: true，0 外网请求）。
+  { path: '/api/cap-yt', scope: 'portfolio', query: [] },
+  { path: '/api/cap-yt/history', scope: 'portfolio', query: ['range'] },
+  // 跨所资金费套利公开行情、详情与归档回补（public 范围，touch: false / noFetch: true，0 外网请求；非 portfolio 令牌隐藏自选）。
+  {
+    path: '/api/funding-arb/state',
+    scope: 'public',
+    query: [
+      'viewMode', 'window', 'execMode', 'varTier', 'paybackBasis', 'category', 'venue',
+      'stability', 'minGap', 'maxPaybackDays', 'search', 'sort', 'page', 'pageSize',
+      'notional', 'holdingHours', 'leverage', 'bufferPct', 'slippageBps',
+    ],
+  },
+  {
+    path: '/api/funding-arb/detail',
+    scope: 'public',
+    query: [
+      'assetKey', 'longVenue', 'shortVenue', 'hours', 'execMode', 'varTier', 'paybackBasis',
+      'notional', 'holdingHours', 'leverage', 'bufferPct', 'slippageBps',
+    ],
+  },
+  { path: '/api/funding-arb/backfill', scope: 'public', query: ['venue', 'filter', 'symbol', 'gapPage', 'page'] },
+  // 币种阶段与见顶见底研判（public 范围，touch: false，0 外网请求；/api/token-regime/search 需外网故继续 403）。
+  { path: '/api/token-regime/state', scope: 'public', query: [] },
+  { path: '/api/token-regime/detail', scope: 'public', query: ['id', 'range', 'interval'] },
+  // CrowdSec 本机只读拦截统计（system 范围，仅读本机统计文件，0 外网请求；攻击源 IP 经 address 规则打码）。
+  { path: '/api/crowdsec', scope: 'system', query: [] },
   // docs/mcp.md 9：资产账本仅开放实时持仓只读查询（受 TTL、3 路并发与只读权限校验约束）；其余 /api/asset/* 仍 403。
   { path: '/api/asset/positions', scope: 'portfolio', query: ['schemaVersion', 'exchange', 'wait'] },
 ];

@@ -923,8 +923,8 @@ export function createExDivEngine(options: ExDivEngineOptions) {
     });
   }
 
-  function stateView(): ExDivStateView {
-    recoverInFlight(false);
+  function stateView(options?: { readonly?: boolean }): ExDivStateView {
+    if (!options?.readonly) recoverInFlight(false);
     const t = now();
     const settings = store.getSettings();
     const positions = store.listPositions(100);

@@ -3,6 +3,7 @@
 // 不加入 src/read-token.ts READ_TOKEN_ROUTES，只读令牌一律返回 403 read_only。
 import { ContractError, exactKeys } from '../contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest } from '../module-routes.ts';
+import { readTokenTokenRegimeDetailView, readTokenTokenRegimeStateView } from '../read-token.ts';
 import type { TokenRegimeAlertsView } from './alerts.ts';
 import {
   isSupportedChainId,
@@ -288,8 +289,10 @@ export function tokenRegimeHttp(views: TokenRegimeViews | undefined): ModuleHttp
         method: 'GET',
         path: '/api/token-regime/state',
         handle(request) {
-          requireSession(request);
           if (!views) return missing();
+          if (request.access === 'read-token') {
+            return { status: 200, body: readTokenTokenRegimeStateView(views.state({ touch: false })) };
+          }
           return { status: 200, body: views.state({ touch: true }) };
         },
       },
@@ -297,7 +300,6 @@ export function tokenRegimeHttp(views: TokenRegimeViews | undefined): ModuleHttp
         method: 'GET',
         path: '/api/token-regime/detail',
         handle(request) {
-          requireSession(request);
           if (!views) return missing();
           const id = request.url.searchParams.get('id')?.trim() ?? '';
           if (!id || !ID_RE.test(id)) {
@@ -310,6 +312,9 @@ export function tokenRegimeHttp(views: TokenRegimeViews | undefined): ModuleHttp
           const rawInterval = request.url.searchParams.get('interval') ?? '1h';
           if (!validPerpInterval(rawInterval)) {
             return { status: 400, body: { code: 'invalid_interval', message: '无效的粒度，支持 5m、15m、1h、4h' } };
+          }
+          if (request.access === 'read-token') {
+            return { status: 200, body: readTokenTokenRegimeDetailView(views.detail(id, rawRange, rawInterval, { touch: false })) };
           }
           return { status: 200, body: views.detail(id, rawRange, rawInterval, { touch: true }) };
         },

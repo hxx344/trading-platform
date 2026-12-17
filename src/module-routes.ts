@@ -1,3 +1,5 @@
+import type { ReadScope } from './read-token.ts';
+
 /** Transport shared by the HTTP host and statically mounted modules. */
 const methods = ['GET', 'POST', 'PUT'] as const;
 export type ModuleMethod = typeof methods[number];
@@ -14,8 +16,8 @@ export type ModuleRequest = {
   /** Recheck live state before the host sends the response. Return a refusal if it changed. */
   guardReply(check: () => ModuleJsonReply | undefined): void;
 } & (
-  | { readonly access: 'session'; readonly sessionId: string }
-  | { readonly access: 'read-token'; readonly sessionId?: never }
+  | { readonly access: 'session'; readonly sessionId: string; readonly scopes?: never }
+  | { readonly access: 'read-token'; readonly sessionId?: never; readonly scopes?: readonly ReadScope[] }
 );
 
 export interface ModuleJsonReply {

@@ -218,13 +218,47 @@ test('拦截统计首报前无计数，忽略其他组件，拒绝异常或冲�
   assert.throws(read);
 });
 
-test('拦截统计 GET 仅登录会话可用，拒绝未登录及全部范围只读令牌', async t => {
+test('拦截统计 GET 仅允许登录会话或带 system 范围只读令牌（IP 打码），拒绝未登录与非 system 令牌', async t => {
   const dir = temporary(t);
   const harness = createHarness();
   let reads = 0;
+  const sampleView = {
+    now,
+    state: 'ok' as const,
+    snapshot: {
+      version: 1 as const,
+      sampledAt: now,
+      sshAlerts: 3,
+      lastAlert: now - 1000,
+      firewalls: [{
+        id: 1,
+        lastPull: now - 5000,
+        firstReport: now - 3600_000,
+        lastReport: now,
+        reports: 2,
+        processed: { packets: 100, bytes: 6400 },
+        sources: [{ origin: 'CAPI' as const, active: 1, packets: 12, bytes: 768 }],
+        hours: Array.from({ length: 24 }, (_, i) => i === 23 ? { packets: 12, bytes: 768 } : { packets: null, bytes: null }),
+      }],
+      activity: {
+        moreBans: false,
+        moreAlerts: false,
+        bans: [{
+          decisionId: 8, alertId: 1, address: '203.0.113.9', origin: 'crowdsec' as const,
+          country: 'US', asn: 64500, network: 'Example Network', scenario: 'crowdsecurity/ssh-bf',
+          events: 5, at: now - 1000, until: now + 14_399_000, start: now - 17_000, end: now - 2000,
+        }],
+        alerts: [{
+          alertId: 1, address: '203.0.113.9', country: 'US', asn: 64500, network: 'Example Network',
+          scenario: 'crowdsecurity/ssh-bf', events: 5, at: now - 1000, start: now - 17_000, end: now - 2000,
+          banUntil: now + 14_399_000,
+        }],
+      },
+    },
+  };
   const server = createExecutorServer({ executor: harness.ex, accessToken: 'test-crowdsec', log() {},
     readTokens: createReadTokens({ dir, log() {} }),
-    views: { crowdsec: async () => { reads++; return { now, state: 'missing', snapshot: null }; } } });
+    views: { crowdsec: async () => { reads++; return sampleView; } } });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(async () => { await new Promise<void>(resolve => server.close(() => resolve())); harness.dispose(); });
@@ -233,11 +267,25 @@ test('拦截统计 GET 仅登录会话可用，拒绝未登录及全部范围只
   assert.equal((await fetch(path)).status, 401);
   const login = await fetch(base + '/login?token=test-crowdsec', { redirect: 'manual' });
   const cookie = login.headers.get('set-cookie')!.split(';')[0]!;
-  const result = await fetch(base + '/api/read-token/generate', { method: 'POST', headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
-    body: JSON.stringify({ name: 'mcp', scopes: READ_SCOPES }) });
-  const { token } = await result.json() as { token: string };
-  assert.equal((await fetch(path, { headers: { authorization: 'Bearer ' + token } })).status, 403);
+  const postHeaders = { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' };
+  const nonSysRes = await fetch(base + '/api/read-token/generate', { method: 'POST', headers: postHeaders,
+    body: JSON.stringify({ name: 'pub-port', scopes: ['public', 'portfolio'] }) });
+  const { token: nonSysToken } = await nonSysRes.json() as { token: string };
+  const denied = await fetch(path, { headers: { authorization: 'Bearer ' + nonSysToken } });
+  assert.equal(denied.status, 403);
+  assert.equal((await denied.json() as { code: string }).code, 'token_scope');
   assert.equal(reads, 0);
-  assert.deepEqual(await (await fetch(path, { headers: { cookie } })).json(), { now, state: 'missing', snapshot: null });
+
+  const sysRes = await fetch(base + '/api/read-token/generate', { method: 'POST', headers: postHeaders,
+    body: JSON.stringify({ name: 'mcp', scopes: READ_SCOPES }) });
+  const { token: sysToken } = await sysRes.json() as { token: string };
+  const okTok = await fetch(path, { headers: { authorization: 'Bearer ' + sysToken } });
+  assert.equal(okTok.status, 200);
+  const maskedText = await okTok.text();
+  assert.equal(maskedText.includes('203.0.113.9'), false, '只读令牌应答不得泄露攻击源原始 IP');
+  assert.match(maskedText, /acct-[0-9a-f]{8}/);
   assert.equal(reads, 1);
+
+  assert.deepEqual(await (await fetch(path, { headers: { cookie } })).json(), sampleView);
+  assert.equal(reads, 2);
 });

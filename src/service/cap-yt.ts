@@ -35,7 +35,7 @@ export function openCapYt(dir: string, options: CapYtServiceOptions, hooks: CapY
   return {
     views: {
       view: opts => feed.view(opts),
-      history: (range, signal) => feed.history(range, signal),
+      history: (range, signal, opts) => feed.history(range, signal, opts),
       refresh: signal => feed.refreshNow(signal),
       saveCostBasis: (walletId, costUsd) => feed.saveCostBasis(walletId, costUsd),
       saveManualHedge: input => feed.saveManualHedge(input),

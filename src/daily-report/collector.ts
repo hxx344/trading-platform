@@ -10,8 +10,11 @@ import {
   type DailyNetWorthFact,
   type DailyNetWorthSourceFact,
   type DailyNetWorthTrendPoint,
+  type DailyReportExecutionReviewItem,
   type DailyReportFacts,
   type DailyReportSourceStatus,
+  type DailyReportStrategyOverviewItem,
+  type DailyReportStrategyPnlItem,
 } from './schema.ts';
 
 const SOURCE_TIMEOUT_MS = 3_000;
@@ -46,7 +49,13 @@ export interface DailyReportCollectors {
   };
   dualLeg?: () => unknown;
   options?: () => unknown;
-  cexWick?: () => unknown;
+  cexWick?: () => Promise<unknown> | unknown;
+  crossEx?: () => unknown;
+  exdivArb?: () => unknown;
+  capYt?: () => unknown;
+  fundingArb?: () => unknown;
+  tokenRegime?: () => unknown;
+  crowdsec?: () => Promise<unknown> | unknown;
   dex?: (signal: AbortSignal) => Promise<unknown>;
   mev?: () => unknown;
   apyx?: () => unknown;
@@ -806,6 +815,503 @@ function boundJson(value: unknown, maxBytes = 6_000): Record<string, unknown> | 
   return trimmed;
 }
 
+function sumNullable(values: readonly (number | null)[]): number | null {
+  let hasAny = false;
+  let total = 0;
+  for (const v of values) {
+    if (v !== null && Number.isFinite(v)) {
+      hasAny = true;
+      total += v;
+    }
+  }
+  return hasAny ? round(total, 2) : null;
+}
+
+/** Deterministically summarizes abnormal fills, elevated slippage, and residual/attention legs across all modules. */
+function buildExecutionReview(strategies: Record<string, Record<string, unknown>>): DailyReportExecutionReviewItem[] {
+  const items: DailyReportExecutionReviewItem[] = [];
+  const push = (item: DailyReportExecutionReviewItem) => {
+    if (items.length >= 16) return;
+    items.push({ ...item, summary: cleanLine(item.summary, 140) });
+  };
+
+  // Dual-leg & native spread
+  const dual = isObj(strategies.dualLeg) ? strategies.dualLeg : null;
+  if (dual) {
+    for (const [subKey, subLabel] of [['oil', '原油双腿'], ['hynix', '海力士双腿'], ['goldoil', '金油双腿']] as const) {
+      const sub = isObj(dual[subKey]) ? dual[subKey] as Json : null;
+      const jobs = sub && isObj(sub.jobs) ? sub.jobs : null;
+      const attn = (parseNum(jobs?.attention) ?? 0) + (parseNum(jobs?.failed) ?? 0);
+      if (attn > 0) {
+        push({ module: subKey, label: subLabel, kind: 'abnormal_fill', severity: 'high', count: attn, summary: `近期任务含 ${parseNum(jobs?.attention) ?? 0} 笔待核对、${parseNum(jobs?.failed) ?? 0} 笔失败` });
+      }
+    }
+    const hynix = isObj(dual.hynix) ? dual.hynix : null;
+    const hynixBal = hynix && isObj(hynix.balance) ? hynix.balance : null;
+    const unpaired = Array.isArray(hynixBal?.venues)
+      ? hynixBal.venues.filter(v => isObj(v) && v.status === 'unpaired')
+      : [];
+    if (unpaired.length > 0) {
+      push({ module: 'hynix', label: '海力士双腿', kind: 'residual_leg', severity: 'high', count: unpaired.length, summary: `${unpaired.length} 个场所存在未配对单腿持仓` });
+    }
+    const native = isObj(dual.native) ? dual.native : null;
+    const nativePf = native && isObj(native.portfolio) ? native.portfolio : null;
+    const unmatched = parseNum(nativePf?.unmatchedCount) ?? 0;
+    if (unmatched > 0) {
+      push({ module: 'native', label: '原生跨所', kind: 'residual_leg', severity: 'high', count: unmatched, summary: `存在 ${unmatched} 条未匹配单腿持仓` });
+    }
+    const reviewRules = parseNum(native?.reviewRuleCount) ?? 0;
+    if (reviewRules > 0) {
+      push({ module: 'native', label: '原生跨所', kind: 'attention', severity: 'high', count: reviewRules, summary: `${reviewRules} 条自动规则待人工核对` });
+    }
+  }
+
+  // CrossEx KORU
+  const cx = isObj(strategies.crossEx) ? strategies.crossEx : null;
+  if (cx) {
+    const job = isObj(cx.job) ? cx.job : null;
+    const residual = parseNum(cx.residualShares) ?? 0;
+    if (cx.status === 'review' || cx.pendingConflict === true) {
+      push({
+        module: 'crossEx',
+        label: 'CrossEx KORU',
+        kind: 'residual_leg',
+        severity: 'high',
+        count: 1,
+        summary: cx.pendingConflict === true
+          ? '存在未决委托证据冲突，请核对委托与残腿'
+          : `任务处于待核对（${typeof job?.message === 'string' && job.message ? job.message : '请核对委托与残腿'}）`,
+      });
+    } else if (Math.abs(residual) > 1e-6 && cx.inBatch === false) {
+      push({
+        module: 'crossEx',
+        label: 'CrossEx KORU',
+        kind: 'residual_leg',
+        severity: 'medium',
+        count: 1,
+        summary: `当前本地记账存在净残腿 ${round(residual, 4)} 股`,
+      });
+    }
+    const badOrders = (parseNum(job?.failedOrders) ?? 0) + (parseNum(job?.partialOrders) ?? 0);
+    if (badOrders > 0) {
+      push({
+        module: 'crossEx',
+        label: 'CrossEx KORU',
+        kind: 'abnormal_fill',
+        severity: 'medium',
+        count: badOrders,
+        summary: `最近批次含 ${parseNum(job?.failedOrders) ?? 0} 笔失败/拒单、${parseNum(job?.partialOrders) ?? 0} 笔部分成交`,
+      });
+    }
+  }
+
+  // ExDiv Arb
+  const exdiv = isObj(strategies.exdivArb) ? strategies.exdivArb : null;
+  if (exdiv) {
+    const attn = parseNum(exdiv.attentionCount) ?? 0;
+    if (attn > 0) {
+      push({ module: 'exdivArb', label: '除息套利', kind: 'residual_leg', severity: 'high', count: attn, summary: `${attn} 笔仓位处于待人工核对（可能存在残腿或未结委托）` });
+    }
+    const badJobs = parseNum(exdiv.abnormalJobCount) ?? 0;
+    if (badJobs > 0) {
+      push({ module: 'exdivArb', label: '除息套利', kind: 'abnormal_fill', severity: 'medium', count: badJobs, summary: `近期双腿/调仓任务含 ${badJobs} 笔失败或异常` });
+    }
+  }
+
+  // CEX Wick
+  const wick = isObj(strategies.cexWick) ? strategies.cexWick : null;
+  if (wick) {
+    const attn = parseNum(wick.attentionPositionCount) ?? 0;
+    if (attn > 0) {
+      push({ module: 'cexWick', label: 'CEX 接针', kind: 'residual_leg', severity: 'high', count: attn, summary: `${attn} 笔接针仓位待核对（需检查对冲残腿）` });
+    }
+    const tel = isObj(wick.telemetry) ? wick.telemetry : null;
+    const slip = parseNum(tel?.avgSlipBps);
+    const adv = parseNum(tel?.avgAdverseSelectionBps);
+    if ((slip !== null && Math.abs(slip) >= 15) || (adv !== null && adv >= 20)) {
+      push({
+        module: 'cexWick',
+        label: 'CEX 接针',
+        kind: 'slippage',
+        severity: 'medium',
+        count: parseNum(tel?.hedgeCount) ?? 1,
+        summary: `近 24h 平均滑点 ${slip !== null ? `${round(slip, 1)} bps` : '--'}，逆向选择 ${adv !== null ? `${round(adv, 1)} bps` : '--'}`,
+      });
+    }
+    if (typeof wick.haltReason === 'string' && wick.haltReason) {
+      push({ module: 'cexWick', label: 'CEX 接针', kind: 'halt', severity: 'high', count: 1, summary: `已停机：${wick.haltReason}` });
+    }
+  }
+
+  // DEX spread
+  const dex = isObj(strategies.dex) ? strategies.dex : null;
+  if (dex) {
+    const state = isObj(dex.state) ? dex.state : null;
+    const live = isObj(dex.live) ? dex.live : null;
+    const scalp = isObj(dex.scalp) ? dex.scalp : null;
+    const livePositions = Array.isArray(live?.positions) ? live.positions.filter(isObj) : [];
+    const singleLegs = livePositions.filter(p => p.singleLeg === true).length;
+    if (singleLegs > 0) {
+      push({ module: 'dex', label: 'DEX 价差', kind: 'residual_leg', severity: 'high', count: singleLegs, summary: `DEX 实盘存在 ${singleLegs} 笔单腿敞口` });
+    }
+    const orphans = parseNum(state?.orphanCount) ?? 0;
+    if (orphans > 0) {
+      push({ module: 'dex', label: 'DEX 价差', kind: 'residual_leg', severity: 'high', count: orphans, summary: `检测到 ${orphans} 笔孤儿仓位` });
+    }
+    const scalpStats = isObj(scalp?.stats) ? scalp.stats : null;
+    const scalpSlip = parseNum(scalpStats?.slippageMeanBps);
+    const fillRate = parseNum(scalpStats?.fillRate);
+    if ((scalpSlip !== null && scalpSlip >= 5) || (fillRate !== null && fillRate < 0.5 && (parseNum(scalpStats?.trades) ?? 0) >= 5)) {
+      push({
+        module: 'dex',
+        label: 'DEX 剥头皮',
+        kind: 'slippage',
+        severity: 'medium',
+        count: parseNum(scalpStats?.trades) ?? 1,
+        summary: `剥头皮平均滑点 ${scalpSlip !== null ? `${round(scalpSlip, 2)} bps` : '--'}，成交率 ${fillRate !== null ? `${round(fillRate * 100, 1)}%` : '--'}`,
+      });
+    }
+  }
+
+  // Apyx exec & flash-loop
+  const apyx = isObj(strategies.apyx) ? strategies.apyx : null;
+  if (apyx) {
+    const exec = isObj(apyx.exec) ? apyx.exec : null;
+    const execSummary = isObj(exec?.summary) ? exec.summary : null;
+    const attn = parseNum(execSummary?.attentionPositionCount) ?? 0;
+    if (attn > 0) {
+      push({ module: 'apyx', label: 'Apyx CoW 执行', kind: 'residual_leg', severity: 'high', count: attn, summary: `${attn} 笔 Apyx 仓位待人工核对（请核查 STRC 对冲腿）` });
+    }
+    if (typeof exec?.haltReason === 'string' && exec.haltReason) {
+      push({ module: 'apyx', label: 'Apyx CoW 执行', kind: 'halt', severity: 'high', count: 1, summary: `已停机：${exec.haltReason}` });
+    }
+    const fl = isObj(apyx.flashLoop) ? apyx.flashLoop : null;
+    if (typeof fl?.haltReason === 'string' && fl.haltReason) {
+      push({ module: 'apyx', label: 'Apyx 循环贷', kind: 'halt', severity: 'high', count: 1, summary: `已停机：${fl.haltReason}` });
+    }
+  }
+
+  // MEV reverts
+  const mev = isObj(strategies.mev) ? strategies.mev : null;
+  if (mev) {
+    const today = isObj(mev.today) ? mev.today : null;
+    const rev = parseNum(today?.reverted) ?? 0;
+    const consec = parseNum(mev.consecutiveReverts) ?? 0;
+    if (consec >= 3 || rev >= 5) {
+      push({ module: 'mev', label: 'MEV 套利', kind: 'revert', severity: consec >= 3 ? 'high' : 'medium', count: Math.max(rev, consec), summary: `今日回滚 ${rev} 次，连续回滚 ${consec} 次` });
+    }
+  }
+
+  return items;
+}
+
+/** Deterministically collects per-strategy available PnL attribution without mixing timeframes or fabricating zeros. */
+function buildPnlAttribution(strategies: Record<string, Record<string, unknown>>): DailyReportStrategyPnlItem[] {
+  const rows: DailyReportStrategyPnlItem[] = [];
+
+  const dual = isObj(strategies.dualLeg) ? strategies.dualLeg : null;
+  if (dual) {
+    const oilPnl = isObj(dual.pnl) && dual.pnl.available !== false && isObj(dual.pnl.totals) ? dual.pnl.totals : null;
+    if (oilPnl) {
+      const realized = round(parseNum(oilPnl.realized), 2);
+      const funding = round(parseNum(oilPnl.funding), 2);
+      const fee = round(parseNum(oilPnl.fee), 2);
+      const net = round(parseNum(oilPnl.net) ?? sumNullable([realized, funding, fee]), 2);
+      if (net !== null || realized !== null || funding !== null) {
+        rows.push({
+          module: 'oil',
+          label: '原油双腿',
+          window: typeof dual.pnl === 'object' && dual.pnl !== null && typeof (dual.pnl as Json).range === 'string' ? `近 ${(dual.pnl as Json).range}` : '7d',
+          realizedUsd: realized,
+          unrealizedUsd: null,
+          fundingUsd: funding,
+          netUsd: net,
+          note: fee !== null ? `含手续费 ${fee.toFixed(2)} USD` : null,
+        });
+      }
+    }
+    const native = isObj(dual.native) ? dual.native : null;
+    const nativePf = isObj(native?.portfolio) ? native.portfolio : null;
+    const pairs = Array.isArray(nativePf?.pairs) ? nativePf.pairs.filter(isObj) : [];
+    const nativeUnreal = pairs.length > 0 ? sumNullable(pairs.map(p => parseNum(p.unrealizedPnl))) : null;
+    if (nativeUnreal !== null) {
+      rows.push({
+        module: 'native',
+        label: '原生跨所',
+        window: '在持浮盈',
+        realizedUsd: null,
+        unrealizedUsd: nativeUnreal,
+        fundingUsd: null,
+        netUsd: nativeUnreal,
+        note: `${pairs.length} 个活跃配对`,
+      });
+    }
+  }
+
+  const exdiv = isObj(strategies.exdivArb) ? strategies.exdivArb : null;
+  if (exdiv) {
+    const realized = round(parseNum(exdiv.realizedPnlUsd), 2);
+    const est = round(parseNum(exdiv.estimatedPnlUsd), 2);
+    const net = sumNullable([realized, est]);
+    if (net !== null) {
+      rows.push({
+        module: 'exdivArb',
+        label: '除息套利',
+        window: '已实现+估算浮盈',
+        realizedUsd: realized,
+        unrealizedUsd: est,
+        fundingUsd: null,
+        netUsd: net,
+      });
+    }
+  }
+
+  const capYt = isObj(strategies.capYt) ? strategies.capYt : null;
+  if (capYt) {
+    const net = round(parseNum(capYt.netPnlUsd), 2);
+    const hedgeUnreal = isObj(capYt.hedge) ? round(parseNum(capYt.hedge.hedgedUnrealizedPnlUsd), 2) : null;
+    if (net !== null || hedgeUnreal !== null) {
+      const roi = round(parseNum(capYt.roiPct), 2);
+      rows.push({
+        module: 'capYt',
+        label: 'Cap YT-stcUSD',
+        window: '到期估算/对冲浮盈',
+        realizedUsd: null,
+        unrealizedUsd: hedgeUnreal,
+        fundingUsd: null,
+        netUsd: net,
+        note: roi !== null ? `估算 ROI ${roi}%` : null,
+      });
+    }
+  }
+
+  const wick = isObj(strategies.cexWick) ? strategies.cexWick : null;
+  if (wick) {
+    const todayStats = isObj(wick.todayStats) ? wick.todayStats : null;
+    const live = (isObj(todayStats?.live) ? todayStats.live : null) ?? (isObj(wick.liveTodayStats) ? wick.liveTodayStats : null);
+    const liveNet = round(parseNum(live?.netPnlUsd), 2);
+    if (liveNet !== null && ((parseNum(live?.trades) ?? 0) > 0 || Math.abs(liveNet) > 0)) {
+      rows.push({
+        module: 'cexWick',
+        label: 'CEX 接针（实盘）',
+        window: '当日',
+        realizedUsd: liveNet,
+        unrealizedUsd: null,
+        fundingUsd: null,
+        netUsd: liveNet,
+        note: `${parseNum(live?.trades) ?? 0} 笔`,
+      });
+    }
+  }
+
+  const dex = isObj(strategies.dex) ? strategies.dex : null;
+  if (dex) {
+    const live = isObj(dex.live) ? dex.live : null;
+    const liveToday = round(parseNum(live?.todayNetUsd), 2);
+    if (liveToday !== null) {
+      rows.push({
+        module: 'dex_live',
+        label: 'DEX 价差实盘',
+        window: '当日',
+        realizedUsd: liveToday,
+        unrealizedUsd: null,
+        fundingUsd: null,
+        netUsd: liveToday,
+      });
+    }
+    const scalp = isObj(dex.scalp) ? dex.scalp : null;
+    const scalpToday = round(parseNum(scalp?.todayNetUsd), 2);
+    if (scalpToday !== null) {
+      rows.push({
+        module: 'dex_scalp',
+        label: 'DEX 剥头皮',
+        window: '当日',
+        realizedUsd: scalpToday,
+        unrealizedUsd: null,
+        fundingUsd: null,
+        netUsd: scalpToday,
+      });
+    }
+  }
+
+  const mev = isObj(strategies.mev) ? strategies.mev : null;
+  if (mev) {
+    const today = isObj(mev.today) ? mev.today : null;
+    const profits = Array.isArray(today?.profits) ? today.profits.filter(isObj) : [];
+    const profitUsd = profits.length > 0 ? sumNullable(profits.map(p => parseNum(p.usd))) : null;
+    if (profitUsd !== null) {
+      rows.push({
+        module: 'mev',
+        label: 'MEV 套利',
+        window: '当日毛利',
+        realizedUsd: profitUsd,
+        unrealizedUsd: null,
+        fundingUsd: null,
+        netUsd: profitUsd,
+        note: `成功 ${parseNum(today?.success) ?? 0} 笔`,
+      });
+    }
+  }
+
+  const apyx = isObj(strategies.apyx) ? strategies.apyx : null;
+  if (apyx) {
+    const execSum = isObj(apyx.exec) && isObj(apyx.exec.summary) ? apyx.exec.summary : null;
+    const todayPnl = round(parseNum(execSum?.todayRealizedPnlUsd), 2);
+    if (todayPnl !== null) {
+      rows.push({
+        module: 'apyx_exec',
+        label: 'Apyx CoW 执行',
+        window: '当日已实现',
+        realizedUsd: todayPnl,
+        unrealizedUsd: null,
+        fundingUsd: null,
+        netUsd: todayPnl,
+      });
+    }
+  }
+
+  const fb = isObj(strategies.fundingbook) ? strategies.fundingbook : null;
+  if (fb && isObj(fb.book)) {
+    const realized = round(parseNum(fb.book.realized), 2);
+    const funding = round(parseNum(fb.book.funding), 2);
+    const fees = round(parseNum(fb.book.fees), 2);
+    const net = sumNullable([realized, funding, fees]);
+    if (net !== null) {
+      rows.push({
+        module: 'fundingbook',
+        label: '资金费组合（模拟盘）',
+        window: '累计',
+        realizedUsd: realized,
+        unrealizedUsd: null,
+        fundingUsd: funding,
+        netUsd: net,
+        note: fees !== null ? `含费用 ${fees.toFixed(2)} USD` : null,
+      });
+    }
+  }
+
+  return rows;
+}
+
+/** Deterministically builds a compact cross-strategy status overview across all enabled modules. */
+function buildStrategyOverview(
+  sources: readonly DailyReportSourceStatus[],
+  strategies: Record<string, Record<string, unknown>>,
+  review: readonly DailyReportExecutionReviewItem[],
+): DailyReportStrategyOverviewItem[] {
+  const reviewCountByModule = new Map<string, number>();
+  for (const r of review) {
+    const key = r.module === 'oil' || r.module === 'hynix' || r.module === 'goldoil' || r.module === 'native'
+      ? 'dualLeg'
+      : r.module;
+    reviewCountByModule.set(key, (reviewCountByModule.get(key) ?? 0) + r.count);
+  }
+
+  const out: DailyReportStrategyOverviewItem[] = [];
+  for (const src of sources) {
+    if (src.status === 'disabled') continue;
+    if (src.id === 'asset' || src.id === 'system' || src.id === 'news' || src.id === 'market') continue;
+    const data = strategies[src.id];
+    const attn = reviewCountByModule.get(src.id) ?? 0;
+    if (src.status === 'unavailable' || src.status === 'degraded' || !data) {
+      out.push({
+        id: src.id,
+        label: src.label,
+        status: 'degraded',
+        activeCount: null,
+        attentionCount: attn,
+        summary: src.note ?? (src.status === 'unavailable' ? '采集不可用' : '状态降级'),
+      });
+      continue;
+    }
+
+    let activeCount: number | null = null;
+    let summary = '运行平稳';
+    let hasWarning = attn > 0;
+
+    if (src.id === 'dualLeg') {
+      const oilHeld = parseNum((isObj(data.oil) && isObj(data.oil.positions) ? data.oil.positions.heldCount : null)) ?? 0;
+      const hynixHeld = parseNum((isObj(data.hynix) && isObj(data.hynix.positions) ? data.hynix.positions.heldCount : null)) ?? 0;
+      const goldHeld = parseNum((isObj(data.goldoil) && isObj(data.goldoil.positions) ? data.goldoil.positions.heldCount : null)) ?? 0;
+      const nativePairs = parseNum((isObj(data.native) && isObj(data.native.portfolio) ? data.native.portfolio.pairCount : null)) ?? 0;
+      activeCount = oilHeld + hynixHeld + goldHeld + nativePairs;
+      summary = `原油 ${oilHeld} / 海力士 ${hynixHeld} / 金油 ${goldHeld} / 原生跨所 ${nativePairs}`;
+    } else if (src.id === 'options') {
+      const bybitState = isObj(data.bybit) && isObj(data.bybit.state) ? data.bybit.state : null;
+      activeCount = parseNum(bybitState?.positionCount);
+      summary = activeCount !== null ? `在持期权 ${activeCount} 条` : '仅 IV 监控运行';
+      if (isObj(data.bybit) && data.bybit.running === false) { hasWarning = true; summary = '期权引擎未启动'; }
+    } else if (src.id === 'cexWick') {
+      activeCount = parseNum(data.openPositionCount) ?? 0;
+      summary = `${String(data.mode ?? '--')}/${String(data.status ?? '--')}，在持 ${activeCount} 笔`;
+      if (data.haltReason || data.marginGuarded || data.wsOutageGuarded) hasWarning = true;
+    } else if (src.id === 'crossEx') {
+      const st = String(data.status ?? 'idle');
+      const res = parseNum(data.residualShares) ?? 0;
+      activeCount = st === 'running' || st === 'paused' || st === 'review' ? 1 : 0;
+      summary = `状态 ${st}，本地残腿 ${round(res, 4)} 股`;
+      if (st === 'review' || data.pendingConflict === true || data.ledgerBlocked === true || data.leverageBlocked) hasWarning = true;
+    } else if (src.id === 'exdivArb') {
+      activeCount = parseNum(data.activePositionCount) ?? 0;
+      const exAttn = parseNum(data.attentionCount) ?? 0;
+      summary = `在持 ${activeCount} 笔，待核对 ${exAttn} 笔`;
+      if (exAttn > 0 || data.lastRefreshError) hasWarning = true;
+    } else if (src.id === 'capYt') {
+      activeCount = parseNum(data.walletCount) ?? 0;
+      const cov = isObj(data.hedge) ? round(parseNum(data.hedge.coverageAccruedPct), 1) : null;
+      summary = `${activeCount} 钱包，累计 CAP ${round(parseNum(data.accruedCap), 1) ?? '--'}，对冲覆盖 ${cov !== null ? `${cov}%` : '--'}`;
+      if (data.stale === true || data.storageError) hasWarning = true;
+    } else if (src.id === 'fundingArb') {
+      activeCount = parseNum(data.strongGapPairs) ?? 0;
+      const best = parseNum(data.bestNetAnn);
+      summary = `${parseNum(data.onlineVenues) ?? '--'}/${parseNum(data.totalVenues) ?? '--'} 所在线，强费差 ${activeCount} 对${best !== null ? `，最优 ${(best * 100).toFixed(1)}%` : ''}`;
+      if (data.storageError) hasWarning = true;
+    } else if (src.id === 'tokenRegime') {
+      activeCount = parseNum(data.watchedCount) ?? 0;
+      const risk = parseNum(data.highRiskOrSqueezeCount) ?? 0;
+      summary = `观察 ${activeCount} 币，派发/轧空预警 ${risk} 币，24h 告警 ${parseNum(data.alerts24hCount) ?? 0} 次`;
+      if (data.storageError || data.samplingEnabled === false) hasWarning = true;
+    } else if (src.id === 'crowdsec') {
+      activeCount = parseNum(data.activeBans) ?? 0;
+      summary = `状态 ${String(data.state ?? '--')}，封禁 ${activeCount}，24h SSH 告警 ${parseNum(data.sshAlerts24h) ?? 0}`;
+      if (data.state !== 'ok') hasWarning = true;
+    } else if (src.id === 'dex') {
+      const livePos = parseNum(isObj(data.live) ? data.live.positionCount : null)
+        ?? (isObj(data.live) && Array.isArray(data.live.positions) ? data.live.positions.length : 0);
+      const scalpPos = parseNum(isObj(data.scalp) ? data.scalp.positionCount : null)
+        ?? (isObj(data.scalp) && Array.isArray(data.scalp.positions) ? data.scalp.positions.length : 0);
+      activeCount = livePos + scalpPos;
+      summary = `实盘 ${livePos} 仓，剥头皮 ${scalpPos} 仓`;
+      if ((isObj(data.live) && data.live.halt) || (isObj(data.scalp) && data.scalp.halt)) hasWarning = true;
+    } else if (src.id === 'mev') {
+      activeCount = parseNum(isObj(data.today) ? data.today.success : null) ?? 0;
+      summary = `模式 ${String(data.mode ?? '--')}，今日成功 ${activeCount} 笔`;
+      if (data.haltReason || data.fault || data.lagging === true) hasWarning = true;
+    } else if (src.id === 'apyx') {
+      const open = parseNum(isObj(data.exec) && isObj(data.exec.summary) ? data.exec.summary.openPositionCount : null) ?? 0;
+      const flPos = parseNum(isObj(data.flashLoop) ? data.flashLoop.activePositionCount : null) ?? 0;
+      activeCount = open + flPos;
+      const disc = isObj(data.monitor) && isObj(data.monitor.ratios) ? round(parseNum(data.monitor.ratios.apxToCrDiscountPct), 2) : null;
+      summary = `折价 ${disc !== null ? `${disc}%` : '--'}，CoW ${open} 仓 / 循环贷 ${flPos} 仓`;
+      if ((isObj(data.exec) && data.exec.haltReason) || (isObj(data.flashLoop) && data.flashLoop.haltReason)) hasWarning = true;
+    } else if (src.id === 'fundingbook') {
+      activeCount = parseNum(isObj(data.book) ? data.book.positionCount : null) ?? 0;
+      summary = `模拟盘 ${activeCount} 仓`;
+      if (data.roundError) hasWarning = true;
+    }
+
+    out.push({
+      id: src.id,
+      label: src.label,
+      status: hasWarning ? 'warning' : activeCount === 0 ? 'idle' : 'ok',
+      activeCount,
+      attentionCount: attn,
+      summary: cleanLine(summary, 120),
+    });
+  }
+  return out;
+}
+
 /** Collects read-only platform snapshots across all enabled modules and applies double redaction. */
 export async function collectDailyReportContext(
   collectors: DailyReportCollectors,
@@ -831,6 +1337,12 @@ export async function collectDailyReportContext(
     dualLegResult,
     optionsResult,
     cexWickResult,
+    crossExResult,
+    exdivArbResult,
+    capYtResult,
+    fundingArbResult,
+    tokenRegimeResult,
+    crowdsecResult,
     dexResult,
     mevResult,
     apyxResult,
@@ -865,6 +1377,12 @@ export async function collectDailyReportContext(
     collectors.dualLeg ? runBounded(() => collectors.dualLeg!(), totalSignal) : Promise.resolve(null),
     collectors.options ? runBounded(() => collectors.options!(), totalSignal) : Promise.resolve(null),
     collectors.cexWick ? runBounded(() => collectors.cexWick!(), totalSignal) : Promise.resolve(null),
+    collectors.crossEx ? runBounded(() => collectors.crossEx!(), totalSignal) : Promise.resolve(null),
+    collectors.exdivArb ? runBounded(() => collectors.exdivArb!(), totalSignal) : Promise.resolve(null),
+    collectors.capYt ? runBounded(() => collectors.capYt!(), totalSignal) : Promise.resolve(null),
+    collectors.fundingArb ? runBounded(() => collectors.fundingArb!(), totalSignal) : Promise.resolve(null),
+    collectors.tokenRegime ? runBounded(() => collectors.tokenRegime!(), totalSignal) : Promise.resolve(null),
+    collectors.crowdsec ? runBounded(() => collectors.crowdsec!(), totalSignal) : Promise.resolve(null),
     collectors.dex ? runBounded(sig => collectors.dex!(sig), totalSignal, DEX_TIMEOUT_MS) : Promise.resolve(null),
     collectors.mev ? runBounded(() => collectors.mev!(), totalSignal) : Promise.resolve(null),
     collectors.apyx ? runBounded(() => collectors.apyx!(), totalSignal) : Promise.resolve(null),
@@ -930,11 +1448,17 @@ export async function collectDailyReportContext(
     recordSource('system', '系统与健康状态', compact.degraded ? 'degraded' : 'ok', compact.note);
   }
 
-  // 3. Strategy modules
+  // 3. Strategy & monitor modules
   const strategyEntries: readonly [string, string, typeof dualLegResult, string?][] = [
     ['dualLeg', '双腿与原生跨所（原油/海力士/金油）', dualLegResult],
     ['options', '期权与 IV 监控', optionsResult],
     ['cexWick', 'CEX 接针', cexWickResult],
+    ['crossEx', 'CrossEx KORU', crossExResult, '/api/crossex/state'],
+    ['exdivArb', '除息套利', exdivArbResult],
+    ['capYt', 'Cap Pendle YT-stcUSD', capYtResult],
+    ['fundingArb', '跨所资金费套利', fundingArbResult],
+    ['tokenRegime', '币种阶段研判', tokenRegimeResult],
+    ['crowdsec', 'CrowdSec 拦截统计', crowdsecResult],
     ['dex', 'DEX 价差（实盘/剥头皮/套利）', dexResult, '/api/varlighter/state'],
     ['mev', 'MEV 套利', mevResult],
     ['apyx', 'Apyx 监控与执行', apyxResult],
@@ -991,6 +1515,9 @@ export async function collectDailyReportContext(
   // Redact all source notes too so raw addresses, UIDs, or 64-hex hashes in error messages never leak or trip assertNoSecretLeak.
   const maskedSources = redactor(sources, '/api/varlighter/sources') as DailyReportSourceStatus[];
   const enabledSources = maskedSources.filter(s => s.status !== 'disabled');
+  const executionReview = redactor(buildExecutionReview(strategies), '/api/varlighter/review') as DailyReportExecutionReviewItem[];
+  const pnlAttribution = redactor(buildPnlAttribution(strategies), '/api/varlighter/pnl') as DailyReportStrategyPnlItem[];
+  const strategyOverview = redactor(buildStrategyOverview(maskedSources, strategies, executionReview), '/api/varlighter/overview') as DailyReportStrategyOverviewItem[];
   const facts: DailyReportFacts = {
     collectedAt: now,
     reportDate,
@@ -1004,6 +1531,9 @@ export async function collectDailyReportContext(
     problemLogCount24h,
     dependencyIncidentsOpen,
     sources: maskedSources,
+    ...(strategyOverview.length > 0 ? { strategyOverview } : {}),
+    ...(pnlAttribution.length > 0 ? { pnlAttribution } : {}),
+    ...(executionReview.length > 0 ? { executionReview } : {}),
   };
 
   return {

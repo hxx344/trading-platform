@@ -107,6 +107,35 @@ export interface DailyReportSourceStatus {
   note: string | null;
 }
 
+export interface DailyReportStrategyOverviewItem {
+  id: string;
+  label: string;
+  status: 'ok' | 'warning' | 'degraded' | 'idle';
+  activeCount: number | null;
+  attentionCount: number;
+  summary: string;
+}
+
+export interface DailyReportStrategyPnlItem {
+  module: string;
+  label: string;
+  window: string;
+  realizedUsd: number | null;
+  unrealizedUsd: number | null;
+  fundingUsd: number | null;
+  netUsd: number | null;
+  note?: string | null;
+}
+
+export interface DailyReportExecutionReviewItem {
+  module: string;
+  label: string;
+  kind: 'residual_leg' | 'abnormal_fill' | 'slippage' | 'attention' | 'revert' | 'halt';
+  severity: 'high' | 'medium';
+  count: number;
+  summary: string;
+}
+
 export interface DailyReportFacts {
   collectedAt: number;
   reportDate: string;
@@ -120,6 +149,10 @@ export interface DailyReportFacts {
   problemLogCount24h: number;
   dependencyIncidentsOpen: number;
   sources: DailyReportSourceStatus[];
+  /** Optional deterministic rollups added in v0.307+; omitted on archived v1/v2 records. */
+  strategyOverview?: DailyReportStrategyOverviewItem[];
+  pnlAttribution?: DailyReportStrategyPnlItem[];
+  executionReview?: DailyReportExecutionReviewItem[];
 }
 
 export interface DailyReportStrategySection {
@@ -300,6 +333,44 @@ export interface DailyReportMetricsSnapshot {
     varTopSymbol: string | null;
     chainArbTopNetBps: number | null;
     chainArbTopSymbol: string | null;
+  };
+  crossEx?: {
+    configured: boolean;
+    status: string | null;
+    residualShares: number | null;
+    pendingConflict: boolean | null;
+    ledgerBlocked: boolean | null;
+  };
+  exdivArb?: {
+    activePositions: number | null;
+    attentionCount: number | null;
+    realizedPnlUsd: number | null;
+    estimatedPnlUsd: number | null;
+  };
+  capYt?: {
+    effectiveYt: number | null;
+    accruedCap: number | null;
+    coverageAccruedPct: number | null;
+    netPnlUsd: number | null;
+    roiPct: number | null;
+  };
+  fundingArb?: {
+    multiVenueAssets: number | null;
+    highStabilityPairs: number | null;
+    strongGapPairs: number | null;
+    bestNetAnn: number | null;
+  };
+  tokenRegime?: {
+    radarCandidates: number | null;
+    watchedCount: number | null;
+    highRiskOrSqueezeCount: number | null;
+    alerts24hCount: number | null;
+  };
+  crowdsec?: {
+    state: string | null;
+    activeBans: number | null;
+    sshAlerts24h: number | null;
+    droppedPackets: number | null;
   };
 }
 

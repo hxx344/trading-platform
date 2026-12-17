@@ -129,6 +129,8 @@ export interface FundingArbDetailOptions extends Partial<FundingArbEconomicsPara
   paybackBasis?: FundingArbPaybackBasis;
   signal?: AbortSignal;
   touch?: boolean;
+  /** True for read-only tokens: never trigger external settled-funding, depth, or liquidity fetches. */
+  noFetch?: boolean;
 }
 
 export interface FundingArbFeed {
@@ -737,8 +739,8 @@ export function createFundingArbFeed(options: FundingArbFeedOptions = {}): Fundi
 
       const notional = detailOpts.notional ?? DEFAULT_FUNDING_ARB_QUERY.notional;
       const [settled] = await Promise.all([
-        longLeg && shortLeg ? history.detail(longLeg, shortLeg, detailOpts.signal) : null,
-        detailOpts.touch && longLeg && shortLeg ? depth.inspect(longLeg, shortLeg, notional) : undefined,
+        longLeg && shortLeg ? history.detail(longLeg, shortLeg, detailOpts.signal, detailOpts.noFetch ? { noFetch: true } : undefined) : null,
+        detailOpts.touch && !detailOpts.noFetch && longLeg && shortLeg ? depth.inspect(longLeg, shortLeg, notional) : undefined,
       ]);
       if (latestSnapshot !== snapshot && [longLeg, shortLeg].some(leg => leg
         && !latestSnapshot?.byAsset.get(leg.assetKey)?.some(next => legIdentity(leg) === legIdentity(next)))) {

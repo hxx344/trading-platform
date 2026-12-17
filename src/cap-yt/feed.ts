@@ -71,7 +71,7 @@ export interface CapYtFeedOptions {
 
 export interface CapYtFeed {
   view(options?: { touch?: boolean }): CapYtSnapshotView;
-  history(range: CapYtHistoryRange, signal?: AbortSignal): Promise<CapYtHistoryView>;
+  history(range: CapYtHistoryRange, signal?: AbortSignal, options?: { noFetch?: boolean }): Promise<CapYtHistoryView>;
   refreshNow(signal?: AbortSignal): Promise<CapYtRefreshResult>;
   pollOnce(signal?: AbortSignal, options?: { forceMorpho?: boolean }): Promise<CapYtSnapshotView>;
   saveCostBasis(walletId: string, costUsd: number | null): CapYtSnapshotView;
@@ -653,8 +653,10 @@ export function createCapYtFeed(options: CapYtFeedOptions = {}): CapYtFeed {
       }
       return liveSnapshot();
     },
-    async history(range, signal) {
-      const ts = await loadTimeseries(range, signal);
+    async history(range, signal, historyOpts) {
+      const ts = historyOpts?.noFetch
+        ? (timeseriesCache.get(range) ?? { fetchedAt: collected.collectedAt, points: [] })
+        : await loadTimeseries(range, signal);
       // 官方序列只到最近的整点/日线点，末尾补一个“当前”点（合格 YT 取最新整点快照，累计已发按释放速率外推到现在）。
       const live = liveSnapshot();
       const lastPoint = ts.points[ts.points.length - 1];

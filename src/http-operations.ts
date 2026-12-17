@@ -1,5 +1,6 @@
 import { exactKeys } from './contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest } from './module-routes.ts';
+import { readTokenCrowdSecView } from './read-token.ts';
 
 export interface OperationsViews {
   crowdsec?(): Promise<import('./service/crowdsec.ts').CrowdSecView>;
@@ -80,8 +81,9 @@ export function operationsHttp(views: OperationsViews | undefined): ModuleHttp {
       { method: 'GET', path: '/api/logs', handle: logs('all') },
       { method: 'GET', path: '/api/logs/problems', handle: logs('problems') },
       { method: 'GET', path: '/api/crowdsec', async handle({ access }) {
-        if (access !== 'session') return { status: 403, body: { code: 'read_only', message: '拦截统计仅向登录页面开放' } };
-        return views?.crowdsec ? ok(await views.crowdsec()) : missing('本服务没有拦截统计');
+        if (!views?.crowdsec) return missing('本服务没有拦截统计');
+        const view = await views.crowdsec();
+        return ok(access === 'read-token' ? readTokenCrowdSecView(view) : view);
       } },
       { method: 'GET', path: '/api/xyz-lab', async handle({ access, url }) {
         if (access !== 'session') return { status: 403, body: { code: 'read_only', message: '研究进度仅向登录页面开放' } };

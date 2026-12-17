@@ -3,6 +3,7 @@
 // 不加入只读接口令牌白名单，且每条路由均显式拒绝 read-token 访问（返回 403 read_only）。
 import { ContractError, exactKeys } from '../contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest } from '../module-routes.ts';
+import { readTokenCapYtHistoryView, readTokenCapYtView } from '../read-token.ts';
 import type { CapYtAlertsView } from './alerts.ts';
 import { sanitizeCapYtError } from './contracts.ts';
 import type { CapYtRefreshResult } from './feed.ts';
@@ -10,7 +11,7 @@ import { validCapYtHistoryRange, type CapYtHistoryRange, type CapYtHistoryView, 
 
 export interface CapYtViews {
   view(options?: { touch?: boolean }): CapYtSnapshotView;
-  history(range: CapYtHistoryRange, signal?: AbortSignal): Promise<CapYtHistoryView>;
+  history(range: CapYtHistoryRange, signal?: AbortSignal, options?: { noFetch?: boolean }): Promise<CapYtHistoryView>;
   refresh(signal?: AbortSignal): Promise<CapYtRefreshResult>;
   saveCostBasis(walletId: string, costUsd: number | null): CapYtSnapshotView;
   saveManualHedge(input: { id?: string; venue: string; qty: number; entryPriceUsd: number | null; note: string }): CapYtSnapshotView;
@@ -129,8 +130,10 @@ export function capYtHttp(views: CapYtViews | undefined): ModuleHttp {
         method: 'GET',
         path: '/api/cap-yt',
         handle(request) {
-          requireSession(request);
           if (!views) return missing();
+          if (request.access === 'read-token') {
+            return { status: 200, body: readTokenCapYtView(views.view({ touch: false })) };
+          }
           return { status: 200, body: views.view({ touch: true }) };
         },
       },
@@ -138,7 +141,6 @@ export function capYtHttp(views: CapYtViews | undefined): ModuleHttp {
         method: 'GET',
         path: '/api/cap-yt/history',
         async handle(request) {
-          requireSession(request);
           if (!views) return missing();
           const all = request.url.searchParams.getAll('range');
           if (all.length > 1) {
@@ -149,6 +151,10 @@ export function capYtHttp(views: CapYtViews | undefined): ModuleHttp {
             return { status: 400, body: { code: 'invalid_range', message: '无效的时间区间，支持 7d、30d、all' } };
           }
           const range: CapYtHistoryRange = raw === '' ? 'all' : raw;
+          if (request.access === 'read-token') {
+            const hist = await views.history(range, request.signal, { noFetch: true });
+            return { status: 200, body: readTokenCapYtHistoryView(hist) };
+          }
           return { status: 200, body: await views.history(range, request.signal) };
         },
       },

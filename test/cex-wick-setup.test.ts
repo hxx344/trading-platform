@@ -367,14 +367,18 @@ test('cexWickHttp allows read-only token ONLY on telemetry & history and rejects
       ...(access === 'session' ? { access: 'session' as const, sessionId: 'sess-1' } : { access: 'read-token' as const }),
     });
 
-    // Allowed on read-token: history & telemetry
+    // Allowed on read-token: state (projected summary), history & telemetry
+    const roStateRes = await reg.match('GET', '/api/cex-wick/state')!.handle(makeReq('/api/cex-wick/state', 'read-token'));
+    assert.equal('status' in roStateRes && roStateRes.status, 200);
+    const roStateBody = 'body' in roStateRes ? JSON.stringify(roStateRes.body) : '';
+    assert.equal(roStateBody.includes('confirmToken'), false, '只读投影不得包含 confirmToken');
     const histRes = await reg.match('GET', '/api/cex-wick/history')!.handle(makeReq('/api/cex-wick/history?venue=gate&mode=shadow', 'read-token'));
     assert.equal('status' in histRes && histRes.status, 200);
     const telRes = await reg.match('GET', '/api/cex-wick/telemetry')!.handle(makeReq('/api/cex-wick/telemetry?hours=12&mode=shadow', 'read-token'));
     assert.equal('status' in telRes && telRes.status, 200);
 
-    // Denied on read-token: state, universe, recording, config
-    for (const deniedPath of ['/api/cex-wick/state', '/api/cex-wick/universe', '/api/cex-wick/recording/summary']) {
+    // Denied on read-token: universe, recording, config
+    for (const deniedPath of ['/api/cex-wick/universe', '/api/cex-wick/recording/summary']) {
       await assert.rejects(
         async () => reg.match('GET', deniedPath)!.handle(makeReq(deniedPath, 'read-token')),
         err => err instanceof ContractError && err.status === 403 && err.code === 'read_only',

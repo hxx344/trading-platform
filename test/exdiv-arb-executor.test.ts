@@ -182,14 +182,27 @@ test('Shadow 模拟盘开仓、平仓与幂等重放，以及只读令牌 403 �
   const statusRes = await reader.read({ domain: 'exdiv-arb', operation: 'open', requestId: reqId }, { subject: 'sess-1', signal: new AbortController().signal });
   assert.equal(statusRes.state, 'accepted');
 
-  // 只读令牌访问 GET /api/exdiv-arb/state 返回 403
+  // 只读令牌访问 GET /api/exdiv-arb/state 返回脱敏投影 200，访问 POST 返回 403
   const http = exdivArbHttp(engine);
   const stateRoute = http.routes.find(r => r.path === '/api/exdiv-arb/state')!;
+  const roState = await stateRoute.handle({
+    access: 'read-token',
+    url: new URL('http://127.0.0.1/api/exdiv-arb/state'),
+    method: 'GET',
+    params: [],
+    signal: new AbortController().signal,
+    readJson: async () => ({}),
+    guardReply: () => {},
+  });
+  assert.ok('status' in roState && roState.status === 200);
+  const roText = JSON.stringify('body' in roState ? roState.body : {});
+  assert.equal(roText.includes('oilBinanceLabel'), false);
+  const openRoute = http.routes.find(r => r.path === '/api/exdiv-arb/open')!;
   await assert.rejects(
-    () => Promise.resolve(stateRoute.handle({
+    () => Promise.resolve(openRoute.handle({
       access: 'read-token',
-      url: new URL('http://127.0.0.1/api/exdiv-arb/state'),
-      method: 'GET',
+      url: new URL('http://127.0.0.1/api/exdiv-arb/open'),
+      method: 'POST',
       params: [],
       signal: new AbortController().signal,
       readJson: async () => ({}),

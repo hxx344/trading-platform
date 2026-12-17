@@ -450,9 +450,17 @@ test('HTTP 安全红线与按需已结算核验：401/403 只读令牌/CSRF/exac
   // 1) 未登录 401
   assert.equal((await fetch(`${base}/api/funding-arb/state`)).status, 401);
 
-  // 2) 只读令牌（无论 public 还是全范围只读）全部返回 403 read_only
+  // 2) public 与全范围只读令牌可读 /api/funding-arb/state（0 外网，public 省略 watchlist），但告警与写路由仍 403
+  const pubState = await fetch(`${base}/api/funding-arb/state`, { headers: { authorization: `Bearer ${pubTok}` } });
+  assert.equal(pubState.status, 200);
+  const pubStateJson = await pubState.json() as Record<string, unknown>;
+  assert.equal('watchlist' in pubStateJson, false, 'public 令牌不应看到自选列表');
+  const fullState = await fetch(`${base}/api/funding-arb/state`, { headers: { authorization: `Bearer ${fullTok}` } });
+  assert.equal(fullState.status, 200);
+  const fullStateJson = await fullState.json() as Record<string, unknown>;
+  assert.equal(Array.isArray(fullStateJson.watchlist), true, '带 portfolio 令牌可见脱敏自选列表');
   for (const tok of [pubTok, fullTok]) {
-    const r = await fetch(`${base}/api/funding-arb/state`, { headers: { authorization: `Bearer ${tok}` } });
+    const r = await fetch(`${base}/api/funding-arb/alerts`, { headers: { authorization: `Bearer ${tok}` } });
     assert.equal(r.status, 403);
     const body = await r.json() as { code: string };
     assert.equal(body.code, 'read_only');
@@ -470,7 +478,10 @@ test('HTTP 安全红线与按需已结算核验：401/403 只读令牌/CSRF/exac
   assert.equal((await postRetry(retry, { 'x-pa-executor': '1' })).status, 401);
   for (const tok of [pubTok, fullTok]) {
     const headers = { authorization: `Bearer ${tok}`, 'x-pa-executor': '1' };
-    assert.equal((await fetch(archive + '?filter=failed', { headers })).status, 403);
+    const bf = await fetch(archive + '?filter=failed', { headers });
+    assert.equal(bf.status, 200);
+    const bfText = await bf.text();
+    assert.equal(bfText.includes('"token":'), false, '只读 backfill 不得返回重试写操作 token');
     assert.equal((await postRetry(retry, headers)).status, 403);
   }
   assert.equal((await postRetry(retry, { cookie })).status, 403);

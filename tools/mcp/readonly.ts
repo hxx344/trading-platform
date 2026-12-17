@@ -752,6 +752,118 @@ function projectVarLighterState(raw: unknown, activeOnly: boolean): unknown {
   return fitArrayBudget(base, 'rows', selected, BUDGET_BYTES);
 }
 
+function projectExDivState(raw: unknown): unknown {
+  if (!isPlainObject(raw)) return raw;
+  if (Buffer.byteLength(JSON.stringify(raw)) <= BUDGET_BYTES) return raw;
+  const { recentJobs, events, ...rest } = raw;
+  let out: Record<string, unknown> = { ...rest };
+  if (Array.isArray(events)) {
+    out = fitArrayBudget(out, 'events', events, Math.floor(BUDGET_BYTES * 0.65));
+  }
+  if (Array.isArray(recentJobs)) {
+    return fitArrayBudget(out, 'recentJobs', recentJobs, BUDGET_BYTES);
+  }
+  return out;
+}
+
+function projectFundingArbState(raw: unknown): unknown {
+  if (!isPlainObject(raw)) return raw;
+  if (Buffer.byteLength(JSON.stringify(raw)) <= BUDGET_BYTES) return raw;
+  const { rows, watchlist, ...rest } = raw;
+  let out: Record<string, unknown> = { ...rest };
+  if (Array.isArray(watchlist)) {
+    out = fitArrayBudget(out, 'watchlist', watchlist, Math.floor(BUDGET_BYTES * 0.3));
+  }
+  if (Array.isArray(rows)) {
+    return fitArrayBudget(out, 'rows', rows, BUDGET_BYTES);
+  }
+  return out;
+}
+
+function projectFundingArbDetail(raw: unknown): unknown {
+  if (!isPlainObject(raw) || Buffer.byteLength(JSON.stringify(raw)) <= BUDGET_BYTES) return raw;
+  if (isPlainObject(raw.history) && Array.isArray(raw.history.points)) {
+    const pts = raw.history.points as unknown[];
+    const { points: _orig, ...histRest } = raw.history;
+    const sampled = downsampleEvenly(pts, 120);
+    const fitted = fitArrayBudget({ ...raw, history: histRest }, 'points', sampled, BUDGET_BYTES, { fromEnd: true });
+    const { points: kept, ...topRest } = fitted;
+    return { ...topRest, history: { ...histRest, pointsTotal: pts.length, points: kept } };
+  }
+  return raw;
+}
+
+function projectTokenRegimeState(raw: unknown): unknown {
+  if (!isPlainObject(raw) || Buffer.byteLength(JSON.stringify(raw)) <= BUDGET_BYTES) return raw;
+  const { radar, watchlist, ...rest } = raw;
+  let out: Record<string, unknown> = { ...rest };
+  if (Array.isArray(watchlist)) {
+    const watchBudget = Array.isArray(radar) ? Math.floor(BUDGET_BYTES * 0.55) : BUDGET_BYTES;
+    out = fitArrayBudget(out, 'watchlist', watchlist, watchBudget);
+  }
+  if (Array.isArray(radar)) {
+    return fitArrayBudget(out, 'radar', radar, BUDGET_BYTES);
+  }
+  return out;
+}
+
+function projectTokenRegimeDetail(raw: unknown): unknown {
+  if (!isPlainObject(raw) || Buffer.byteLength(JSON.stringify(raw)) <= BUDGET_BYTES) return raw;
+  const { series: origSeries, onchain: origOnchain, ...topRest } = raw;
+  let next: Record<string, unknown> = { ...topRest };
+  if (isPlainObject(origOnchain)) {
+    const { transfers: origTransfers, holders: origHolders, ...ocRest } = origOnchain as Record<string, unknown>;
+    let oc: Record<string, unknown> = { ...ocRest };
+    const onchainBudget = Math.floor(BUDGET_BYTES * 0.45);
+    if (Array.isArray(origHolders)) {
+      oc = fitArrayBudget(oc, 'holders', origHolders.slice(0, 30), Math.floor(onchainBudget * 0.45));
+    }
+    if (Array.isArray(origTransfers)) {
+      oc = fitArrayBudget(oc, 'transfers', origTransfers.slice(0, 40), onchainBudget);
+    }
+    next.onchain = oc;
+  }
+  if (Array.isArray(origSeries)) {
+    const list = origSeries as unknown[];
+    const sampled = downsampleEvenly(list, 150);
+    return fitArrayBudget({ ...next, seriesTotal: list.length }, 'series', sampled, BUDGET_BYTES, { fromEnd: true });
+  }
+  return next;
+}
+
+function projectDualSeriesHistory(raw: unknown, primaryKey: string, secondaryKey: string): unknown {
+  if (!isPlainObject(raw) || Buffer.byteLength(JSON.stringify(raw)) <= BUDGET_BYTES) return raw;
+  const origPrimary = raw[primaryKey];
+  const origSecondary = raw[secondaryKey];
+  const base: Record<string, unknown> = { ...raw };
+  delete base[primaryKey];
+  delete base[secondaryKey];
+  let out: Record<string, unknown> = base;
+  if (Array.isArray(origSecondary)) {
+    const sampled = downsampleEvenly(origSecondary, 120);
+    const secBudget = Array.isArray(origPrimary) ? Math.floor(BUDGET_BYTES * 0.45) : BUDGET_BYTES;
+    out = fitArrayBudget({ ...out, [`${secondaryKey}Total`]: origSecondary.length }, secondaryKey, sampled, secBudget, { fromEnd: true });
+  }
+  if (Array.isArray(origPrimary)) {
+    const sampled = downsampleEvenly(origPrimary, 160);
+    return fitArrayBudget({ ...out, [`${primaryKey}Total`]: origPrimary.length }, primaryKey, sampled, BUDGET_BYTES, { fromEnd: true });
+  }
+  return out;
+}
+
+function projectCexWickState(raw: unknown): unknown {
+  if (!isPlainObject(raw) || Buffer.byteLength(JSON.stringify(raw)) <= BUDGET_BYTES) return raw;
+  const { activeQuotes, positions, ...rest } = raw;
+  let out: Record<string, unknown> = { ...rest };
+  if (Array.isArray(positions)) {
+    out = fitArrayBudget(out, 'positions', positions, Math.floor(BUDGET_BYTES * 0.65));
+  }
+  if (Array.isArray(activeQuotes)) {
+    return fitArrayBudget(out, 'activeQuotes', activeQuotes, BUDGET_BYTES);
+  }
+  return out;
+}
+
 function projectMevState(raw: unknown): unknown {
   if (!isPlainObject(raw)) return raw;
   if (Buffer.byteLength(JSON.stringify(raw)) <= BUDGET_BYTES) return raw;
@@ -877,6 +989,18 @@ const PERPETUAL_VIEW_SCOPE: Record<typeof PERPETUAL_VIEWS[number], Scope> = {
   chain_arb: 'portfolio',
 };
 
+const MODULE_STATE_MODULES = [
+  'options', 'native_spread', 'fundingbook', 'mev',
+  'crossex', 'exdiv_arb', 'cap_yt', 'funding_arb', 'token_regime', 'crowdsec', 'apyx', 'cex_wick',
+] as const;
+const MODULE_STATE_VIEWS = [
+  'state', 'performance', 'rfq', 'market', 'iv', 'symbols', 'round',
+  'history', 'detail', 'backfill', 'exec', 'flash_loop', 'telemetry',
+] as const;
+const MODULE_ID_RE = /^[a-zA-Z0-9:_-]{1,64}$/;
+const MODULE_VENUE_RE = /^[a-z0-9_-]{1,24}$/;
+const MODULE_SEARCH_RE = /^[^\s/?#&]{1,64}$/;
+
 export const TOOLS: readonly Tool[] = [
   {
     name: 'platform_status', scope: ['system', 'portfolio'],
@@ -982,22 +1106,43 @@ export const TOOLS: readonly Tool[] = [
     },
   },
   {
-    name: 'module_state', scope: ['public', 'portfolio'],
+    name: 'module_state', scope: ['public', 'system', 'portfolio'],
     annotations: READONLY_ANNOTATIONS,
-    outputHint: '请改看单轮 roundId',
-    description: `各独立模块状态：options（state|performance|rfq|market|iv；iv 属 public 范围，可传 currency=BTC|ETH 与 ivWindow=7d|30d|90d|365d；market 可传 expiry 13 位毫秒时间戳）、native_spread（state|symbols）、fundingbook（state|round+roundId）、mev（state，自动预算裁剪）。${SHORT_NOTE}`,
+    outputHint: '请缩小 limit/page/range 或查单项 detail/roundId',
+    description: `各独立模块只读状态：options(state|performance|rfq|market|iv)、native_spread(state|symbols)、fundingbook(state|round)、mev(state)、crossex(state)、exdiv_arb(state)、cap_yt(state|history)、funding_arb(state|detail|backfill，public)、token_regime(state|detail，public)、crowdsec(state，system)、apyx(state|history 属 public；exec|flash_loop 属 portfolio)、cex_wick(state|history|telemetry)。${SHORT_NOTE}`,
     inputSchema: schema({
-      module: { type: 'string', enum: ['options', 'native_spread', 'fundingbook', 'mev'] },
-      view: { type: 'string', enum: ['state', 'performance', 'rfq', 'market', 'iv', 'symbols', 'round'] },
+      module: { type: 'string', enum: [...MODULE_STATE_MODULES] },
+      view: { type: 'string', enum: [...MODULE_STATE_VIEWS] },
       expiry: { type: 'string', pattern: EXPIRY_PATTERN.source },
       currency: { type: 'string', enum: ['BTC', 'ETH'] },
       ivWindow: { type: 'string', enum: ['7d', '30d', '90d', '365d'] },
       roundId: { type: 'integer', minimum: 1, maximum: 1_000_000_000 },
+      id: { type: 'string' },
+      symbol: { type: 'string' },
+      range: { type: 'string' },
+      interval: { type: 'string', enum: ['5m', '15m', '1h', '4h'] },
+      venue: { type: 'string' },
+      longVenue: { type: 'string' },
+      shortVenue: { type: 'string' },
+      mode: { type: 'string', enum: ['all', 'live', 'shadow'] },
+      filter: { type: 'string' },
+      sort: { type: 'string' },
+      hours: { type: 'integer', minimum: 1, maximum: 168 },
+      limit: { type: 'integer', minimum: 1, maximum: 200 },
+      page: { type: 'integer', minimum: 1, maximum: 10_000 },
     }, ['module']),
     run: async (args, get, scopes) => {
-      const module = pick(args, 'module', ['options', 'native_spread', 'fundingbook', 'mev'] as const, 'options');
-      const view = pick(args, 'view', ['state', 'performance', 'rfq', 'market', 'iv', 'symbols', 'round'] as const, 'state');
-      requireScope(scopes, module === 'options' && view === 'iv' ? 'public' : 'portfolio', `module_state(${module}:${view})`);
+      const module = pick(args, 'module', MODULE_STATE_MODULES, 'options');
+      const view = pick(args, 'view', MODULE_STATE_VIEWS, 'state');
+      const requiredScope: Scope = module === 'crowdsec'
+        ? 'system'
+        : module === 'funding_arb'
+          || module === 'token_regime'
+          || (module === 'options' && view === 'iv')
+          || (module === 'apyx' && (view === 'state' || view === 'history'))
+          ? 'public'
+          : 'portfolio';
+      requireScope(scopes, requiredScope, `module_state(${module}:${view})`);
       if (args.expiry !== undefined && (module !== 'options' || view !== 'market')) {
         throw new ToolInputError('expiry 只适用于 options 的 view=market');
       }
@@ -1072,9 +1217,134 @@ export const TOOLS: readonly Tool[] = [
         }
         return projectFundingBookState(await optional(get, '/api/fundingbook/state'));
       }
-      // mev
-      if (view !== 'state') throw new ToolInputError('mev 只支持 view=state');
-      return projectMevState(await optional(get, '/api/mev/state'));
+      if (module === 'mev') {
+        if (view !== 'state') throw new ToolInputError('mev 只支持 view=state');
+        return projectMevState(await optional(get, '/api/mev/state'));
+      }
+      if (module === 'crossex') {
+        if (view !== 'state') throw new ToolInputError('crossex 只支持 view=state');
+        return optional(get, '/api/crossex/state');
+      }
+      if (module === 'exdiv_arb') {
+        if (view !== 'state') throw new ToolInputError('exdiv_arb 只支持 view=state');
+        return projectExDivState(await optional(get, '/api/exdiv-arb/state'));
+      }
+      if (module === 'cap_yt') {
+        if (view !== 'state' && view !== 'history') throw new ToolInputError('cap_yt 的 view 须为 state 或 history');
+        if (view === 'state') return optional(get, '/api/cap-yt');
+        const range = pick(args, 'range', ['7d', '30d', 'all'] as const, '7d');
+        return projectDualSeriesHistory(await optional(get, `/api/cap-yt/history?range=${range}`), 'campaignPoints', 'localSamples');
+      }
+      if (module === 'funding_arb') {
+        if (view !== 'state' && view !== 'detail' && view !== 'backfill') {
+          throw new ToolInputError('funding_arb 的 view 须为 state、detail 或 backfill');
+        }
+        if (view === 'state') {
+          const qs = new URLSearchParams();
+          if (args.symbol !== undefined) {
+            if (typeof args.symbol !== 'string' || !MODULE_SEARCH_RE.test(args.symbol.trim())) throw new ToolInputError('symbol 须为 1–64 位不含空格的检索词');
+            qs.set('search', args.symbol.trim());
+          }
+          if (args.venue !== undefined) {
+            if (typeof args.venue !== 'string' || !MODULE_VENUE_RE.test(args.venue)) throw new ToolInputError('venue 格式无效');
+            qs.set('venue', args.venue);
+          }
+          if (args.sort !== undefined) {
+            if (typeof args.sort !== 'string' || !MODULE_VENUE_RE.test(args.sort)) throw new ToolInputError('sort 格式无效');
+            qs.set('sort', args.sort);
+          }
+          qs.set('pageSize', String(int(args, 'limit', 10, 200, 25)));
+          if (args.page !== undefined) qs.set('page', String(int(args, 'page', 1, 10_000, 1)));
+          return projectFundingArbState(await optional(get, `/api/funding-arb/state?${qs.toString()}`));
+        }
+        if (view === 'detail') {
+          const rawKey = typeof args.id === 'string' && args.id.trim()
+            ? args.id.trim()
+            : typeof args.symbol === 'string' && args.symbol.trim()
+              ? (args.symbol.includes(':') ? args.symbol.trim() : `crypto:${args.symbol.trim().toUpperCase()}`)
+              : '';
+          if (!rawKey || !MODULE_ID_RE.test(rawKey) || !rawKey.includes(':')) {
+            throw new ToolInputError('funding_arb view=detail 需要 id（如 crypto:BTC 或 equity:AAPL）或 symbol');
+          }
+          const qs = new URLSearchParams({ assetKey: rawKey });
+          if (args.longVenue !== undefined) {
+            if (typeof args.longVenue !== 'string' || !MODULE_VENUE_RE.test(args.longVenue)) throw new ToolInputError('longVenue 格式无效');
+            qs.set('longVenue', args.longVenue);
+          }
+          if (args.shortVenue !== undefined) {
+            if (typeof args.shortVenue !== 'string' || !MODULE_VENUE_RE.test(args.shortVenue)) throw new ToolInputError('shortVenue 格式无效');
+            qs.set('shortVenue', args.shortVenue);
+          }
+          if (args.hours !== undefined) {
+            const h = int(args, 'hours', 24, 168, 72);
+            if (h !== 24 && h !== 72 && h !== 168) throw new ToolInputError('funding_arb detail 的 hours 须为 24、72 或 168');
+            qs.set('hours', String(h));
+          }
+          return projectFundingArbDetail(await optional(get, `/api/funding-arb/detail?${qs.toString()}`));
+        }
+        // backfill
+        const filter = pick(args, 'filter', ['failed', 'gaps', 'short', 'limited', 'recheck', 'new', 'limit', 'missing', 'stale', 'unknown'] as const, 'failed');
+        const qs = new URLSearchParams({ filter });
+        if (args.venue !== undefined) {
+          if (typeof args.venue !== 'string' || !MODULE_VENUE_RE.test(args.venue)) throw new ToolInputError('venue 格式无效');
+          qs.set('venue', args.venue);
+        }
+        if (args.symbol !== undefined) {
+          if (typeof args.symbol !== 'string' || !MODULE_SEARCH_RE.test(args.symbol.trim())) throw new ToolInputError('symbol 格式无效');
+          qs.set('symbol', args.symbol.trim());
+        }
+        if (args.page !== undefined) qs.set('page', String(int(args, 'page', 1, 10_000, 1)));
+        const raw = await optional(get, `/api/funding-arb/backfill?${qs.toString()}`);
+        if (isPlainObject(raw) && Array.isArray(raw.items)) {
+          const { items, ...rest } = raw;
+          return fitArrayBudget(rest, 'items', items, BUDGET_BYTES);
+        }
+        return raw;
+      }
+      if (module === 'token_regime') {
+        if (view !== 'state' && view !== 'detail') throw new ToolInputError('token_regime 的 view 须为 state 或 detail');
+        if (view === 'state') return projectTokenRegimeState(await optional(get, '/api/token-regime/state'));
+        const id = typeof args.id === 'string' && args.id.trim() ? args.id.trim() : '';
+        if (!id || !/^[a-zA-Z0-9_-]{1,64}$/.test(id)) throw new ToolInputError('token_regime view=detail 需要有效的观察币 id');
+        const range = pick(args, 'range', ['24h', '3d', '7d', '30d'] as const, '7d');
+        const interval = pick(args, 'interval', ['5m', '15m', '1h', '4h'] as const, '1h');
+        return projectTokenRegimeDetail(await optional(get, `/api/token-regime/detail?id=${encodeURIComponent(id)}&range=${range}&interval=${interval}`));
+      }
+      if (module === 'crowdsec') {
+        if (view !== 'state') throw new ToolInputError('crowdsec 只支持 view=state');
+        return optional(get, '/api/crowdsec');
+      }
+      if (module === 'apyx') {
+        if (view !== 'state' && view !== 'history' && view !== 'exec' && view !== 'flash_loop') {
+          throw new ToolInputError('apyx 的 view 须为 state、history、exec 或 flash_loop');
+        }
+        if (view === 'state') return optional(get, '/api/apyx');
+        if (view === 'history') {
+          const range = pick(args, 'range', ['24h', '7d', '30d', '90d', 'all'] as const, '7d');
+          return projectDualSeriesHistory(await optional(get, `/api/apyx/history?range=${range}`), 'samples', 'oracleRounds');
+        }
+        if (view === 'exec') return optional(get, '/api/apyx/exec/state');
+        return optional(get, '/api/apyx/flash-loop/state');
+      }
+      // cex_wick
+      if (view !== 'state' && view !== 'history' && view !== 'telemetry') {
+        throw new ToolInputError('cex_wick 的 view 须为 state、history 或 telemetry');
+      }
+      if (view === 'state') return projectCexWickState(await optional(get, '/api/cex-wick/state'));
+      if (view === 'history') {
+        const qs = new URLSearchParams({ limit: String(int(args, 'limit', 1, 100, 30)) });
+        if (args.mode !== undefined) qs.set('mode', pick(args, 'mode', ['all', 'live', 'shadow'] as const, 'all'));
+        if (args.venue !== undefined) qs.set('venue', pick(args, 'venue', ['all', 'gate', 'bitget'] as const, 'all'));
+        const raw = await optional(get, `/api/cex-wick/history?${qs.toString()}`);
+        if (isPlainObject(raw) && Array.isArray(raw.items)) {
+          const { items, ...rest } = raw;
+          return fitArrayBudget(rest, 'items', items, BUDGET_BYTES);
+        }
+        return raw;
+      }
+      const hours = int(args, 'hours', 1, 168, 24);
+      const mode = pick(args, 'mode', ['all', 'live', 'shadow'] as const, 'all');
+      return optional(get, `/api/cex-wick/telemetry?hours=${hours}&mode=${mode}`);
     },
   },
   {

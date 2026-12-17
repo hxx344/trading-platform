@@ -3,6 +3,7 @@
 // - POST /api/apyx/refresh、/api/apyx/alerts* 及全部 /api/apyx/exec/* 仅允许已登录页面会话（写操作带 x-pa-executor: 1），只读令牌一律返回 403。
 import { ContractError, exactKeys, parsePage } from '../contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest, ModuleRoute } from '../module-routes.ts';
+import { readTokenApyxExecView, readTokenApyxFlashLoopView } from '../read-token.ts';
 import { validTradeRequestId, type TradeRequestStatusReader } from '../trade-request.ts';
 import type { ApyxAlertsView } from './alerts.ts';
 import type { ApyxExecEngine } from './exec-engine.ts';
@@ -310,8 +311,24 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
         },
       },
 
-      // ---- CoW 执行与对冲（仅网页登录会话） ----
-      execRoute('GET', `${EXEC_BASE}/state`, exec => ok(exec.stateView({ touch: true }))),
+      // ---- CoW 执行与对冲（GET state 向 portfolio 只读令牌提供脱敏摘要，其余仅网页登录会话） ----
+      {
+        method: 'GET',
+        path: `${EXEC_BASE}/state`,
+        handle(request: ModuleRequest) {
+          if (!apyx) return missing();
+          if (!apyx.exec) {
+            return {
+              status: 503,
+              body: { code: 'exec_unavailable', message: apyx.execError ?? 'Apyx CoW 执行引擎当前不可用（监控数据仍可正常查看）' },
+            };
+          }
+          if (request.access === 'read-token') {
+            return ok(readTokenApyxExecView(apyx.exec.stateView({ touch: false })));
+          }
+          return ok(apyx.exec.stateView({ touch: true }));
+        },
+      },
       execRoute('GET', `${EXEC_BASE}/history`, (exec, { url: { searchParams } }) => {
         const page = parsePage(searchParams.get('before'), searchParams.get('limit'), 100, 30);
         return ok(exec.historyView({
@@ -498,8 +515,24 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
         }, sessionId));
       }, 45_000),
 
-      // ---- apyUSD 单块原子循环贷（仅网页登录会话） ----
-      flRoute('GET', `${FL_BASE}/state`, fl => ok(fl.stateView())),
+      // ---- apyUSD 单块原子循环贷（GET state 向 portfolio 只读令牌提供脱敏摘要，其余仅网页登录会话） ----
+      {
+        method: 'GET',
+        path: `${FL_BASE}/state`,
+        handle(request: ModuleRequest) {
+          if (!apyx) return missing();
+          if (!apyx.flashLoop) {
+            return {
+              status: 503,
+              body: { code: 'flash_loop_unavailable', message: apyx.flashLoopError ?? 'Apyx apyUSD 循环贷执行引擎当前不可用（监控与 CoW 执行仍可正常查看）' },
+            };
+          }
+          if (request.access === 'read-token') {
+            return ok(readTokenApyxFlashLoopView(apyx.flashLoop.stateView()));
+          }
+          return ok(apyx.flashLoop.stateView());
+        },
+      },
       flRoute('GET', `${FL_BASE}/history`, (fl, { url: { searchParams } }) => {
         const page = parsePage(searchParams.get('before') || null, searchParams.get('limit') || null, 100, 30);
         return ok(fl.historyView({

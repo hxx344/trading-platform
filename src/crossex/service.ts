@@ -32,6 +32,29 @@ export interface ServiceOptions {
   holdLocks?: typeof holdAccountLocks;
   pause?: Runtime['pause'];
 }
+export interface CrossExLocalSnapshot {
+  readonly now: number;
+  readonly revision: number;
+  readonly configured: boolean;
+  readonly bindingVersion: string;
+  readonly accountUid: string | null;
+  readonly ledgerBlocked: boolean;
+  readonly working: boolean;
+  readonly commanding: boolean;
+  readonly inBatch: boolean;
+  readonly leverageBlocked: string | null;
+  readonly pendingLeverage: State['pendingLeverage'];
+  readonly absentAfter: number | null;
+  readonly pendingId: string | null;
+  readonly pendingFill: string;
+  readonly pendingPositive: boolean;
+  readonly pendingConflict: boolean;
+  readonly pendingTrades: readonly string[];
+  readonly owned: State['owned'];
+  readonly job: State['job'];
+  readonly notice: string | null;
+}
+
 export function openCrossEx({ dir, assertWriter, now = Date.now, market = createMarket(), clientFactory = createClient, holdLocks = holdAccountLocks, pause }: ServiceOptions) {
   let wakeup: (() => void) | undefined;
   function wake() {
@@ -588,8 +611,43 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     }
     return delay;
   }
+  /** Pure synchronous local state snapshot for read-only tokens and daily reports (0 external HTTP calls). */
+  function readonlyState(): CrossExLocalSnapshot {
+    const s = book.state, evidence = book.evidence;
+    const isBlocked = blocked();
+    const lockMissing = Boolean(s.binding) && (!held || held.uid !== s.binding!.uid);
+    const leverageBlocked = isBlocked
+      ? '执行账本暂不可写'
+      : lockMissing
+        ? '未取得本机 CrossEx 账户锁'
+        : s.leverage
+          ? `存在待核实杠杆变更（${s.leverage.venue} -> ${s.leverage.target}x）`
+          : null;
+    return {
+      now: now(),
+      revision: book.revision,
+      configured: Boolean(s.binding),
+      bindingVersion: s.bindingVersion,
+      accountUid: s.binding?.uid ?? null,
+      ledgerBlocked: isBlocked,
+      working,
+      commanding: Boolean(commanding),
+      inBatch: s.inBatch,
+      leverageBlocked,
+      pendingLeverage: s.leverage,
+      absentAfter: isBlocked ? null : absentAfter(s),
+      pendingId: evidence.pendingId,
+      pendingFill: evidence.pendingFill,
+      pendingPositive: evidence.pendingPositive,
+      pendingConflict: evidence.pendingConflict,
+      pendingTrades: Object.keys(evidence.pendingTrades),
+      owned: s.owned,
+      job: s.job,
+      notice: isBlocked ? '执行账本暂不可写，已拦截所有新委托，恢复后须人工核对' : s.notice,
+    };
+  }
   return {
-    state, preview, command, status, seal, tick,
+    state, readonlyState, preview, command, status, seal, tick,
     busy: () => blocked() || working || commanding || active(book.state) || book.state.leverage || !isFlat(book.state.owned)
       ? ['CrossEx 有计划、未核实操作或持仓'] : [],
     async run(ctx: RunContext) {

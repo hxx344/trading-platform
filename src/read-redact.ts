@@ -12,15 +12,17 @@ export type AliasKind = 'acct' | 'addr' | 'tx';
  * the read-only routes (docs/mcp.md 3.1); a field added later that identifies an account belongs here too.
  */
 export const IDENTIFIER_FIELDS: ReadonlySet<string> = new Set([
-  // Wallets and signers (ASTER, on-chain, MEV executor contract).
-  'user', 'users', 'signer', 'signers', 'address', 'addresses', 'wallet', 'walletaddress', 'owner', 'trader', 'accountaddress', 'executor',
-  // Exchange accounts: ids, uids (Gate `user_id`), the ***last4 forms (`account`, `mainAccountId`).
+  // Wallets and signers (ASTER, on-chain, MEV executor contract, Apyx vault/operator, TokenRegime).
+  'user', 'users', 'signer', 'signers', 'address', 'addresses', 'wallet', 'walletid', 'walletaddress', 'owner', 'trader', 'accountaddress', 'executor',
+  'vaultaddress', 'operatoraddress', 'tradingaddress', 'expectedowner', 'flashbotsidentityaddress', 'recipientaddress', 'fromaddress', 'toaddress',
+  // Exchange accounts: ids, uids (Gate `user_id`), the ***last4 forms (`account`, `mainAccountId`), custom account names/masks.
   // An object under one of these names is walked like any other.
-  'account', 'accountid', 'accountids', 'accountuid', 'accountindex', 'mainaccountid', 'subaccount', 'subaccountid', 'subaccountids', 'subuid', 'uid', 'userid', 'masteruid', 'email',
-  // DEX fills and pending probes can contain a 16-byte client order reference and an account fingerprint.
-  'cloid', 'accounthash',
+  'account', 'accountid', 'accountids', 'accountuid', 'accountindex', 'accountname', 'mainaccountid', 'subaccount', 'subaccountid', 'subaccountids', 'subuid', 'uid', 'userid', 'masteruid', 'email',
+  'maskedid', 'extramasked', 'oilbinancelabel',
+  // DEX fills and pending probes can contain a 16-byte client order reference and an account/credential fingerprint.
+  'cloid', 'accounthash', 'fingerprint', 'confirmtoken',
   // Parts of credentials and where the setup is reached: API key ids and suffixes (Gate, `hint`), monitor login, RPC host, URLs.
-  'apikey', 'apikeyid', 'keysuffix', 'apikeysuffix', 'hint', 'monitorusername', 'monitorurl', 'rpchost', 'url',
+  'apikey', 'apikeyid', 'keysuffix', 'apikeysuffix', 'hint', 'monitorusername', 'monitorurl', 'rpchost', 'wsrpchost', 'blockscoutbaseurl', 'url',
 ]);
 
 const fieldKey = (name: string): string => name.toLowerCase().replace(/[_-]/g, '');
@@ -35,6 +37,11 @@ const CLOID_TEXT = /0x[0-9a-f]{32}(?![0-9a-f])/gi;
 const DEX_CLIENT_NUMBERS = new Set(['clientid', 'firstclientid', 'lastclientid', 'knownhighwater', 'clientorderindex', 'clientorderindexes']);
 // Bybit uses the same client reference in task.links, order.link and fill.orderLinkId. News links stay public.
 const OPTION_ORDER_FIELDS = new Set(['link', 'links', 'orderlinkid', 'orderid', 'execid', 'conflictingorderid', 'conflictingexecutionid']);
+// Exchange / client order & on-chain tx reference fields across modules (L215): masked uniformly across records.
+const ORDER_REF_FIELDS = new Set([
+  'orderid', 'clientorderid', 'remoteorderid', 'exchangeorderid', 'orderuid', 'orderhash', 'binanceorderid',
+  'hedgeorderid', 'entryorderid', 'exitorderid', 'pendingid', 'pendingtrades', 'txhash', 'approvetxhash',
+]);
 // Order-bench and scalp diagnostics also reach service logs and queued notifications outside the DEX routes.
 const CLIENT_NUMBER_TEXT = /(自编号[\s:：=#]*|待核对起号\s+|未决单\s*#|clientId\s*[:=]\s*|orderbench:(?:pending|save):)(\d+)\b/gi;
 const MASKED_ID = /\*{3}[0-9A-Za-z]{1,8}\b/g;
@@ -54,8 +61,8 @@ export interface Redactor {
 }
 
 const cleanDiagnostic = (textValue: string): string => redactClientAddresses(redactDiagnostic(textValue));
-const DIAGNOSTIC_FIELD = /^(?:text|line|message|[a-z]*error|[a-z]*reason|detail|stack|[a-z]*problem|note|[a-z]*halt|[a-z]*fault|blocker|status)$/i;
-const DIAGNOSTIC_LIST_FIELD = /^(?:[a-z]*reasons|[a-z]*errors|[a-z]*problems|messages|notes|blockers)$/i;
+const DIAGNOSTIC_FIELD = /^(?:text|line|[a-z0-9]*message|[a-z0-9]*error|[a-z0-9]*reason|detail|stack|[a-z0-9]*problem|note|[a-z0-9]*halt|[a-z0-9]*fault|blocker|[a-z0-9]*blocked|entryblock|[a-z0-9]*notice|externalconflict|status)$/i;
+const DIAGNOSTIC_LIST_FIELD = /^(?:[a-z0-9]*reasons|[a-z0-9]*errors|[a-z0-9]*problems|messages|notes|[a-z0-9]*blockers)$/i;
 // Fixed slot/filter literals on `account` in `/api/varlighter/entropy-cost` are static role enums, not user identifiers.
 const SCALP_ACCOUNT_ENUMS: ReadonlySet<string> = new Set(['all', 'entropy', 'entropy_scalp']);
 
@@ -110,7 +117,7 @@ export function createRedactor(key: Buffer, seen: (alias: string, original: stri
     for (const [name, field] of Object.entries(value)) {
       const key = text(name, dex);
       // Only diagnostics contain transport details. Structured data such as a news link retains its API contract.
-      const isDiag = typeof field === 'string' && DIAGNOSTIC_FIELD.test(name);
+      const isDiag = typeof field === 'string' && (DIAGNOSTIC_FIELD.test(name) || DIAGNOSTIC_LIST_FIELD.test(container));
       const isDiagList = Array.isArray(field) && DIAGNOSTIC_LIST_FIELD.test(name);
       const cleaned = isDiag
         ? cleanDiagnostic(field)
@@ -119,6 +126,7 @@ export function createRedactor(key: Buffer, seen: (alias: string, original: stri
           : field;
       if ((dex && DEX_CLIENT_NUMBERS.has(fieldKey(name)))
         || (optionsHistory && OPTION_ORDER_FIELDS.has(fieldKey(name)))
+        || ORDER_REF_FIELDS.has(fieldKey(name))
         || (path === '/api/varlighter/entropy-cost' && container === 'fills' && (name === 'tid' || name === 'oid'))
         || (path === '/api/varlighter/order-bench' && container === 'probes' && name === 'oid')) {
         out[key] = whole(field, name, path, true);

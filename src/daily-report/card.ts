@@ -207,6 +207,20 @@ export function dailyReportCard(record: DailyReportRecord, now = record.createdA
     optionalBlocks.push(sysEls);
   }
 
+  // 2.5) Deterministic abnormal fills / slippage / residual-leg review (when present)
+  const execReview = record.facts.executionReview ?? [];
+  if (execReview.length > 0) {
+    optionalBlocks.push([
+      cardDivider(),
+      cardText(`异常成交与残腿复盘（${execReview.length}）`, 'heading', 'orange'),
+      ...execReview.slice(0, 6).map(item => cardText(
+        `[${item.severity === 'high' ? '高优' : '关注'}] ${clean(item.label, 32)}：${clean(item.summary, 140)}`,
+        'notation',
+        item.severity === 'high' ? 'red' : 'orange',
+      )),
+    ]);
+  }
+
   // 3) Strategy highlights: abnormal first; v2 only includes notable modules, v1 healthy modules compressed to 1-line rows
   const sortedStrategies = [...out.strategySections]
     .sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status]);
@@ -235,6 +249,29 @@ export function dailyReportCard(record: DailyReportRecord, now = record.createdA
       ];
       optionalBlocks.push(block);
     }
+  }
+
+  // 3.5) Per-strategy available PnL attribution rollup (omitted on silent v2 quiet days)
+  const pnlRows = record.facts.pnlAttribution ?? [];
+  const showPnlBlock = pnlRows.length > 0 && (
+    !isV2
+    || out.overallStatus !== 'healthy'
+    || actionCount > 0
+    || abnormalStrategies.length > 0
+    || healthyStrategies.length > 0
+    || (record.facts.executionReview?.length ?? 0) > 0
+    || Boolean(clean(out.executiveSummary ?? '', 1))
+  );
+  if (showPnlBlock) {
+    optionalBlocks.push([
+      cardDivider(),
+      cardText('分策略盈亏参考（各策略原口径）', 'heading', 'grey'),
+      ...pnlRows.slice(0, 6).map(r => {
+        const val = r.netUsd !== null ? `${fmtUsd(r.netUsd, true)} USD` : '待同步';
+        const extra = r.note ? ` · ${clean(r.note, 48)}` : '';
+        return cardText(`· ${clean(r.label, 24)}（${clean(r.window, 20)}）：${val}${extra}`, 'notation', 'grey');
+      }),
+    ]);
   }
 
   // 4) Opportunities & high-relevance news (omitted completely when empty)

@@ -8,9 +8,13 @@ export type SnapshotScope = 'system' | 'public';
 export const SNAPSHOT_GROUPS = [
   { id: 'system.host', scope: 'system', about: '服务器：CPU、负载、内存/交换区、磁盘、开机时长' },
   { id: 'system.runtime', scope: 'system', about: '交易服务：运行时长、WAL/写等待、循环健康、进程与连线、事件循环延迟、告警数' },
+  { id: 'system.crowdsec', scope: 'system', about: 'CrowdSec 拦截统计：防火墙运行态、当前封禁数、24h SSH 告警与丢弃包/字节' },
   { id: 'market.monitor', scope: 'public', about: '监控报价：原油、金油比、海力士溢价、Anthropic 各所价格与费率' },
   { id: 'market.var_screener', scope: 'public', about: 'Var 标的筛选：平台 TVL/OI/成交额、开市/匹配/稳态数、极值点差/费差/回本与历史桶' },
   { id: 'market.perpetual', scope: 'public', about: '合约价差监控：在线交易所/盘口数、资金费排行覆盖与最高年化费率' },
+  { id: 'market.funding_arb', scope: 'public', about: '跨所资金费套利：在线场所、多所标的/候选对、高稳/强费差数与最优净年化' },
+  { id: 'market.token_regime', scope: 'public', about: '币种阶段研判：采样开关、初筛候选、观察币与高风险/轧空数、24h 告警' },
+  { id: 'market.apyx', scope: 'public', about: 'Apyx 监控：链上与实时理论 CR、apxUSD/apyUSD 折价与 STRC 标记价' },
 ] as const satisfies readonly { id: string; scope: SnapshotScope; about: string }[];
 export type SnapshotGroupId = typeof SNAPSHOT_GROUPS[number]['id'];
 export const SNAPSHOT_GROUP_IDS: readonly SnapshotGroupId[] = SNAPSHOT_GROUPS.map(group => group.id);
@@ -34,6 +38,7 @@ const QUOTE_TTL_MS = 120_000;
 const MAX_LOOPS = 50;
 export const QUOTE_MARKETS = ['oil', 'goldoil', 'hynix', 'anthropic'] as const;
 export const VAR_SCREENER_SNAPSHOT_PATH = '/api/var-screener/screen?limit=0&onlyOpen=1&hideStale=0';
+export const FUNDING_ARB_SNAPSHOT_PATH = '/api/funding-arb/state?pageSize=10';
 
 type Json = Record<string, unknown>;
 const object = (value: unknown): Json | null => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Json : null;
@@ -256,6 +261,90 @@ function fundingRankingRows(ranking: Json, now: number): SnapshotRow[] {
   return out.list;
 }
 
+function crowdsecRows(view: Json, now: number): SnapshotRow[] {
+  const state = typeof view.state === 'string' ? view.state : 'unknown';
+  const snap = object(view.snapshot);
+  const asOf = at(snap?.sampledAt) ?? at(view.now);
+  const out = rows(now, asOf, 10 * 60_000, state !== 'ok');
+  const firewalls = Array.isArray(snap?.firewalls) ? snap.firewalls.map(object).filter((f): f is Json => f !== null) : [];
+  const sum = (vals: (number | null)[]) => {
+    const ok = vals.filter((n): n is number => n !== null);
+    return ok.length > 0 ? ok.reduce((a, b) => a + b, 0) : null;
+  };
+  const pullOk = firewalls.length === 0
+    ? null
+    : firewalls.every(f => {
+        const lp = num(f.lastPull);
+        return lp !== null && now - lp <= 180_000;
+      });
+  const activeBans = sum(firewalls.flatMap(f =>
+    Array.isArray(f.sources) ? f.sources.map(s => num(object(s)?.active)) : [],
+  ));
+  const droppedPackets = sum(firewalls.flatMap(f =>
+    Array.isArray(f.hours) ? f.hours.map(h => num(object(h)?.packets)) : [],
+  ));
+  const droppedBytes = sum(firewalls.flatMap(f =>
+    Array.isArray(f.hours) ? f.hours.map(h => num(object(h)?.bytes)) : [],
+  ));
+  const activity = object(snap?.activity);
+  out.add('crowdsec', 'firewall.running', 'CrowdSec 防火墙拉取正常（1 为是）', pullOk === null ? null : (pullOk ? 1 : 0), 'bool', pullOk === true ? 'ok' : pullOk === false ? 'warn' : 'unknown');
+  out.add('crowdsec', 'firewall.active_bans', '当前封禁条目数', activeBans, 'count');
+  out.add('crowdsec', 'firewall.dropped_packets', '近 24h 拦截数据包数', droppedPackets, 'count');
+  out.add('crowdsec', 'firewall.dropped_bytes', '近 24h 拦截字节数', droppedBytes, 'bytes');
+  out.add('crowdsec', 'alerts.ssh_24h', '近 24h SSH 告警数', num(snap?.sshAlerts), 'count');
+  out.add('crowdsec', 'activity.local_bans', '本机活跃封禁决策数', Array.isArray(activity?.bans) ? activity.bans.length : null, 'count');
+  out.add('crowdsec', 'activity.alerts_24h', '近 24h 本地告警明细数', Array.isArray(activity?.alerts) ? activity.alerts.length : null, 'count');
+  return out.list;
+}
+
+function fundingArbRows(view: Json, now: number): SnapshotRow[] {
+  const asOf = at(view.capturedAt) ?? at(view.generatedAt);
+  const venues = Array.isArray(view.venues) ? view.venues : [];
+  const onlineVenues = venues.filter(v => object(v)?.ok === true).length;
+  const kpi = object(view.kpi);
+  const out = rows(now, asOf, 3 * 60_000, view.capturedAt === null);
+  const entity = 'funding_arb';
+  out.add(entity, 'venues.online', '资金费套利在线场所数', venues.length > 0 ? onlineVenues : null, 'count', venues.length > 0 && onlineVenues < venues.length ? 'warn' : undefined);
+  out.add(entity, 'venues.total', '资金费套利场所总数', venues.length > 0 ? venues.length : null, 'count');
+  out.add(entity, 'assets.multi_venue', '多所覆盖标的数', num(kpi?.multiVenueAssets), 'count');
+  out.add(entity, 'pairs.total', '候选套利对总数', num(kpi?.totalCandidatePairs), 'count');
+  out.add(entity, 'pairs.high_stability', '高稳定度套利对数', num(kpi?.highStabilityPairs), 'count');
+  out.add(entity, 'pairs.strong_gap', '强费差套利对数（≥30% 年化）', num(kpi?.strongGapPairs), 'count');
+  out.add(entity, 'best.net_ann', '当前最优净年化费差', round(num(kpi?.bestNetAnn), 4), 'ratio');
+  return out.list;
+}
+
+function tokenRegimeRows(view: Json, now: number): SnapshotRow[] {
+  const asOf = at(view.generatedAt);
+  const kpis = object(view.kpis);
+  const enabled = view.samplingEnabled;
+  const out = rows(now, asOf, 5 * 60_000, enabled === false);
+  const entity = 'token_regime';
+  out.add(entity, 'sampling.enabled', '币种阶段采样已开启（1 为是）', typeof enabled === 'boolean' ? (enabled ? 1 : 0) : null, 'bool', enabled === true ? 'ok' : enabled === false ? 'warn' : 'unknown');
+  out.add(entity, 'radar.candidates', '初筛雷达候选数', num(kpis?.radarCandidateCount), 'count');
+  out.add(entity, 'watchlist.count', '观察币数量', num(kpis?.watchedCount), 'count');
+  const riskCount = num(kpis?.highRiskOrSqueezeCount);
+  out.add(entity, 'watchlist.high_risk_or_squeeze', '派发预警或轧空吸筹币数', riskCount, 'count', riskCount !== null && riskCount > 0 ? 'warn' : undefined);
+  out.add(entity, 'alerts.24h', '近 24h 阶段异动告警数', num(kpis?.alerts24hCount), 'count');
+  return out.list;
+}
+
+function apyxRows(view: Json, now: number): SnapshotRow[] {
+  const ttl = num(view.staleAfterMs) ?? QUOTE_TTL_MS;
+  const out = rows(now, at(view.generatedAt), ttl, view.stale === true);
+  const protocol = object(view.protocol);
+  const ratios = object(view.ratios);
+  const strc = object(view.strc);
+  const entity = 'apyx';
+  out.add(entity, 'cr.capped', '链上 Capped CR', round(num(protocol?.cappedCr), 6), 'ratio');
+  out.add(entity, 'cr.estimated_live', '全天候实时理论 CR', round(num(protocol?.estimatedLiveCr), 6), 'ratio');
+  out.add(entity, 'apx.to_cr', 'apxUSD / Capped CR', round(num(ratios?.apxToCr), 6), 'ratio');
+  out.add(entity, 'apx.to_cr_discount', 'apxUSD 相对 CR 折价', round(num(ratios?.apxToCrDiscountPct), 3), '%');
+  out.add(entity, 'apy.to_official_nav_discount', 'apyUSD 相对官方净值折价', round(num(ratios?.apyToOfficialNavDiscountPct), 3), '%');
+  out.add(entity, 'strc.price', 'STRC 永续标记价', round(num(strc?.markPrice), 4), 'USD');
+  return out.list;
+}
+
 const latest = (list: readonly SnapshotRow[]): string | null => list.reduce<string | null>((best, row) => row.asOf !== undefined && row.asOf !== null && (best === null || row.asOf > best) ? row.asOf : best, null);
 /** ok with every source read, partial with some, unavailable with none; `message` gives each source that was missing. */
 const group = (id: SnapshotGroupId, scope: SnapshotScope, list: SnapshotRow[], missing: readonly string[], compact = false): SnapshotGroup => {
@@ -325,6 +414,42 @@ export function createSnapshot(read: Read, now: () => number = Date.now) {
           else list.push(...build(value, now()));
         }
         return group(id, scope, list, missing, compact);
+      }
+      if (id === 'system.crowdsec') {
+        const answer = await source('/api/crowdsec');
+        const value = answer.ok ? object(answer.value) : null;
+        return !answer.ok
+          ? group(id, scope, [], [answer.message], compact)
+          : !value
+            ? group(id, scope, [], ['/api/crowdsec 的应答不是对象'], compact)
+            : group(id, scope, crowdsecRows(value, now()), [], compact);
+      }
+      if (id === 'market.funding_arb') {
+        const answer = await source(FUNDING_ARB_SNAPSHOT_PATH);
+        const value = answer.ok ? object(answer.value) : null;
+        return !answer.ok
+          ? group(id, scope, [], [answer.message], compact)
+          : !value
+            ? group(id, scope, [], ['/api/funding-arb/state 的应答不是对象'], compact)
+            : group(id, scope, fundingArbRows(value, now()), [], compact);
+      }
+      if (id === 'market.token_regime') {
+        const answer = await source('/api/token-regime/state');
+        const value = answer.ok ? object(answer.value) : null;
+        return !answer.ok
+          ? group(id, scope, [], [answer.message], compact)
+          : !value
+            ? group(id, scope, [], ['/api/token-regime/state 的应答不是对象'], compact)
+            : group(id, scope, tokenRegimeRows(value, now()), [], compact);
+      }
+      if (id === 'market.apyx') {
+        const answer = await source('/api/apyx');
+        const value = answer.ok ? object(answer.value) : null;
+        return !answer.ok
+          ? group(id, scope, [], [answer.message], compact)
+          : !value
+            ? group(id, scope, [], ['/api/apyx 的应答不是对象'], compact)
+            : group(id, scope, apyxRows(value, now()), [], compact);
       }
       if (id === 'market.monitor') {
         const answers = await Promise.all(QUOTE_MARKETS.map(async market => [market, await source(`/api/monitor/${market}/quote`)] as const));

@@ -303,6 +303,69 @@ export function extractMetricsSnapshot(collected: CollectedDailyContext): DailyR
     };
   }
 
+  const crossEx = isObj(strategies.crossEx) ? strategies.crossEx : null;
+  if (crossEx) {
+    snapshot.crossEx = {
+      configured: crossEx.configured === true,
+      status: str(crossEx.status),
+      residualShares: round(num(crossEx.residualShares), 4),
+      pendingConflict: typeof crossEx.pendingConflict === 'boolean' ? crossEx.pendingConflict : null,
+      ledgerBlocked: typeof crossEx.ledgerBlocked === 'boolean' ? crossEx.ledgerBlocked : null,
+    };
+  }
+
+  const exdivArb = isObj(strategies.exdivArb) ? strategies.exdivArb : null;
+  if (exdivArb) {
+    snapshot.exdivArb = {
+      activePositions: num(exdivArb.activePositionCount),
+      attentionCount: num(exdivArb.attentionCount),
+      realizedPnlUsd: round(num(exdivArb.realizedPnlUsd), 2),
+      estimatedPnlUsd: round(num(exdivArb.estimatedPnlUsd), 2),
+    };
+  }
+
+  const capYt = isObj(strategies.capYt) ? strategies.capYt : null;
+  if (capYt) {
+    const hedge = isObj(capYt.hedge) ? capYt.hedge : null;
+    snapshot.capYt = {
+      effectiveYt: round(num(capYt.totalEffectiveYt), 2),
+      accruedCap: round(num(capYt.accruedCap), 2),
+      coverageAccruedPct: hedge ? round(num(hedge.coverageAccruedPct), 1) : null,
+      netPnlUsd: round(num(capYt.netPnlUsd), 2),
+      roiPct: round(num(capYt.roiPct), 2),
+    };
+  }
+
+  const fundingArb = isObj(strategies.fundingArb) ? strategies.fundingArb : null;
+  if (fundingArb) {
+    snapshot.fundingArb = {
+      multiVenueAssets: num(fundingArb.multiVenueAssets),
+      highStabilityPairs: num(fundingArb.highStabilityPairs),
+      strongGapPairs: num(fundingArb.strongGapPairs),
+      bestNetAnn: round(num(fundingArb.bestNetAnn), 4),
+    };
+  }
+
+  const tokenRegime = isObj(strategies.tokenRegime) ? strategies.tokenRegime : null;
+  if (tokenRegime) {
+    snapshot.tokenRegime = {
+      radarCandidates: num(tokenRegime.radarCandidateCount),
+      watchedCount: num(tokenRegime.watchedCount),
+      highRiskOrSqueezeCount: num(tokenRegime.highRiskOrSqueezeCount),
+      alerts24hCount: num(tokenRegime.alerts24hCount),
+    };
+  }
+
+  const crowdsec = isObj(strategies.crowdsec) ? strategies.crowdsec : null;
+  if (crowdsec) {
+    snapshot.crowdsec = {
+      state: str(crowdsec.state),
+      activeBans: num(crowdsec.activeBans),
+      sshAlerts24h: num(crowdsec.sshAlerts24h),
+      droppedPackets: num(crowdsec.droppedPackets),
+    };
+  }
+
   return snapshot;
 }
 
@@ -492,6 +555,11 @@ function scanIssues(collected: CollectedDailyContext) {
     clear('cexWick', 'cexWick:margin_guard', cexWick.marginGuarded === false);
     clear('cexWick', 'cexWick:ws_guard', cexWick.wsOutageGuarded === false);
     clear('cexWick', 'cexWick:setup_err', cexWick.setupError === null && !str(cexWick.error));
+    const wickAttn = num(cexWick.attentionPositionCount);
+    clear('cexWick', 'cexWick:attention', wickAttn === 0);
+    if (wickAttn !== null && wickAttn > 0) {
+      push({ key: 'cexWick:attention', title: 'CEX 接针存在待核对异常仓位', severity: 'high', metric: `${wickAttn} 笔`, magnitude: wickAttn });
+    }
     if (cexWick.marginGuarded === true) push({ key: 'cexWick:margin_guard', title: 'CEX 接针触发保证金守卫', severity: 'high', metric: 'marginGuarded', magnitude: 1 });
     if (cexWick.wsOutageGuarded === true) push({ key: 'cexWick:ws_guard', title: 'CEX 接针触发 WS 断流守卫', severity: 'high', metric: 'wsOutageGuarded', magnitude: 1 });
     if (str(cexWick.setupError) || str(cexWick.error)) {
@@ -559,6 +627,82 @@ function scanIssues(collected: CollectedDailyContext) {
   const fb = isObj(strategies.fundingbook) ? strategies.fundingbook : null;
   timedFault('fundingbook', 'fundingbook:round_err', '资金费组合求解异常', 'medium', fb?.roundError,
     fb?.running === true ? num(fb.lastRoundAt) : null);
+
+  // CrossEx KORU (§8 positive recovery evidence)
+  const crossEx = isObj(strategies.crossEx) ? strategies.crossEx : null;
+  if (crossEx) {
+    const st = str(crossEx.status);
+    clear('crossEx', 'crossex:review', st !== null && st !== 'review');
+    if (st === 'review') {
+      push({ key: 'crossex:review', title: 'CrossEx KORU 任务待人工核对', severity: 'high', metric: 'review', magnitude: 1 });
+    }
+    clear('crossEx', 'crossex:conflict', crossEx.pendingConflict === false);
+    if (crossEx.pendingConflict === true) {
+      push({ key: 'crossex:conflict', title: 'CrossEx KORU 存在未决委托冲突', severity: 'high', metric: 'pendingConflict', magnitude: 1 });
+    }
+    clear('crossEx', 'crossex:ledger_blocked', crossEx.ledgerBlocked === false);
+    if (crossEx.ledgerBlocked === true) {
+      push({ key: 'crossex:ledger_blocked', title: 'CrossEx KORU 执行账本受阻', severity: 'high', metric: 'ledgerBlocked', magnitude: 1 });
+    }
+    textFault('crossEx', 'crossex:leverage_blocked', 'CrossEx KORU 杠杆或账户锁受阻', 'medium', crossEx.leverageBlocked);
+  }
+
+  // ExDiv Arb (§8 positive recovery evidence)
+  const exdiv = isObj(strategies.exdivArb) ? strategies.exdivArb : null;
+  if (exdiv) {
+    textFault('exdivArb', 'exdiv:degraded', '除息套利状态库降级', 'high', exdiv.degradedReason);
+    const exAttn = num(exdiv.attentionCount);
+    clear('exdivArb', 'exdiv:attention', exdiv.degradedReason === null && exAttn === 0);
+    if (exAttn !== null && exAttn > 0) {
+      push({ key: 'exdiv:attention', title: '除息套利存在待人工核对仓位', severity: 'high', metric: `${exAttn} 笔`, magnitude: exAttn });
+    }
+    textFault('exdivArb', 'exdiv:refresh_err', '除息套利行情刷新异常', 'medium', exdiv.lastRefreshError, exdiv.degradedReason === null);
+    const reb = isObj(exdiv.koruRebalance) ? exdiv.koruRebalance : null;
+    const rebOutcome = str(reb?.lastAutoOutcome);
+    clear('exdivArb', 'exdiv:rebalance_attention', exdiv.degradedReason === null && reb !== null && rebOutcome !== 'attention' && rebOutcome !== 'failed');
+    if (rebOutcome === 'attention' || rebOutcome === 'failed') {
+      push({ key: 'exdiv:rebalance_attention', title: 'KORU 调仓最近一次执行异常', severity: 'high', metric: rebOutcome, magnitude: 1 });
+    }
+  }
+
+  // Cap YT-stcUSD (§8 positive recovery evidence)
+  const capYt = isObj(strategies.capYt) ? strategies.capYt : null;
+  if (capYt) {
+    clear('capYt', 'cap_yt:stale', capYt.stale === false);
+    if (capYt.stale === true) {
+      push({ key: 'cap_yt:stale', title: 'Cap YT 监控快照已陈旧', severity: 'medium', metric: 'stale', magnitude: 1 });
+    }
+    textFault('capYt', 'cap_yt:storage_err', 'Cap YT 本地存储异常', 'medium', capYt.storageError);
+  }
+
+  // Funding Arb (§8 positive recovery evidence)
+  const fundingArb = isObj(strategies.fundingArb) ? strategies.fundingArb : null;
+  if (fundingArb) {
+    textFault('fundingArb', 'funding_arb:storage_err', '跨所资金费套利存储异常', 'medium', fundingArb.storageError, fundingArb.storageAvailable !== false);
+  }
+
+  // Token Regime (§8 positive recovery evidence)
+  const tokenRegime = isObj(strategies.tokenRegime) ? strategies.tokenRegime : null;
+  if (tokenRegime) {
+    textFault('tokenRegime', 'token_regime:storage_err', '币种阶段研判存储异常', 'medium', tokenRegime.storageError, tokenRegime.storageAvailable !== false);
+  }
+
+  // CrowdSec (§8 positive recovery evidence)
+  const crowdsec = isObj(strategies.crowdsec) ? strategies.crowdsec : null;
+  if (crowdsec) {
+    const csState = str(crowdsec.state);
+    clear('crowdsec', 'crowdsec:stale', csState === 'ok');
+    clear('crowdsec', 'crowdsec:error', csState === 'ok');
+    if (csState === 'stale') {
+      push({ key: 'crowdsec:stale', title: 'CrowdSec 拦截统计已陈旧', severity: 'medium', metric: 'stale', magnitude: 1 });
+    } else if (csState === 'invalid' || csState === 'error') {
+      push({ key: 'crowdsec:error', title: 'CrowdSec 拦截统计读取异常', severity: 'medium', metric: csState, magnitude: 1 });
+    }
+    clear('crowdsec', 'crowdsec:firewall_down', csState === 'ok' && crowdsec.firewallRunning === true);
+    if (csState === 'ok' && crowdsec.firewallRunning === false) {
+      push({ key: 'crowdsec:firewall_down', title: 'CrowdSec 防火墙拦截器未运行', severity: 'high', metric: 'stopped', magnitude: 1 });
+    }
+  }
 
   return { issues, canResolve, successTimes };
 }
@@ -700,6 +844,30 @@ export function computeDailyDelta(collected: CollectedDailyContext, memory: Dail
       addDelta('资金费组合预期年化', baseline.fundingbook.expectedApr, currentSnapshot.fundingbook.expectedApr, 0.03,
         (p, c, d) => `${(p * 100).toFixed(1)}% → ${(c * 100).toFixed(1)}% (${fmtSigned(d * 100, 1)}%)`);
     }
+    if (baseline.exdivArb && currentSnapshot.exdivArb) {
+      addDelta('除息套利在持仓位', baseline.exdivArb.activePositions, currentSnapshot.exdivArb.activePositions, 1,
+        (p, c, d) => `${p} → ${c} (${d > 0 ? `+${d}` : d})`);
+      addDelta('除息套利已实现盈亏', baseline.exdivArb.realizedPnlUsd, currentSnapshot.exdivArb.realizedPnlUsd, 20,
+        (p, c, d) => `${p.toFixed(2)} → ${c.toFixed(2)} USD (${fmtUsdSigned(d)})`);
+    }
+    if (baseline.capYt && currentSnapshot.capYt) {
+      addDelta('Cap YT 对冲覆盖率', baseline.capYt.coverageAccruedPct, currentSnapshot.capYt.coverageAccruedPct, 5,
+        (p, c, d) => `${p.toFixed(1)}% → ${c.toFixed(1)}% (${fmtSigned(d, 1)}%)`);
+      addDelta('Cap YT 估算净盈亏', baseline.capYt.netPnlUsd, currentSnapshot.capYt.netPnlUsd, 50,
+        (p, c, d) => `${p.toFixed(2)} → ${c.toFixed(2)} USD (${fmtUsdSigned(d)})`);
+    }
+    if (baseline.fundingArb && currentSnapshot.fundingArb) {
+      addDelta('跨所资金费强费差对数', baseline.fundingArb.strongGapPairs, currentSnapshot.fundingArb.strongGapPairs, 2,
+        (p, c, d) => `${p} → ${c} (${d > 0 ? `+${d}` : d})`);
+    }
+    if (baseline.tokenRegime && currentSnapshot.tokenRegime) {
+      addDelta('币种阶段预警/轧空数', baseline.tokenRegime.highRiskOrSqueezeCount, currentSnapshot.tokenRegime.highRiskOrSqueezeCount, 1,
+        (p, c, d) => `${p} → ${c} (${d > 0 ? `+${d}` : d})`);
+    }
+    if (baseline.crowdsec && currentSnapshot.crowdsec) {
+      addDelta('CrowdSec 24h SSH 告警', baseline.crowdsec.sshAlerts24h, currentSnapshot.crowdsec.sshAlerts24h, 20,
+        (p, c, d) => `${p} → ${c} (${d > 0 ? `+${d}` : d})`);
+    }
   }
 
   // Same-day strategy PnL highlights even when no baseline exists yet (or within-day realized activity)
@@ -773,6 +941,17 @@ export function computeDailyDelta(collected: CollectedDailyContext, memory: Dail
     .filter((s): s is string => Boolean(s));
   if (reachedSymbols.length > 0) {
     opportunitySignals.push(`DEX 价差达标待关注：${reachedSymbols.slice(0, 3).join('、')}`);
+  }
+  if (currentSnapshot.fundingArb?.bestNetAnn !== null && currentSnapshot.fundingArb?.bestNetAnn !== undefined && currentSnapshot.fundingArb.bestNetAnn >= 0.30) {
+    const faRaw = isObj(collected.payload.strategies.fundingArb) ? collected.payload.strategies.fundingArb : null;
+    const label = str(faRaw?.bestPairLabel);
+    opportunitySignals.push(`跨所资金费套利最优净年化 ${(currentSnapshot.fundingArb.bestNetAnn * 100).toFixed(1)}%${label ? `（${label}）` : ''}，强费差 ${currentSnapshot.fundingArb.strongGapPairs ?? 0} 对`);
+  }
+  if (currentSnapshot.tokenRegime?.highRiskOrSqueezeCount !== null && currentSnapshot.tokenRegime?.highRiskOrSqueezeCount !== undefined && currentSnapshot.tokenRegime.highRiskOrSqueezeCount > 0) {
+    const trRaw = isObj(collected.payload.strategies.tokenRegime) ? collected.payload.strategies.tokenRegime : null;
+    const sigs = Array.isArray(trRaw?.topSignals) ? trRaw.topSignals.filter(isObj) : [];
+    const syms = sigs.map(s => `${str(s.symbol) ?? '?'}(${str(s.regime) ?? '?'})`).slice(0, 3);
+    opportunitySignals.push(`币种阶段研判高风险/轧空信号 ${currentSnapshot.tokenRegime.highRiskOrSqueezeCount} 币${syms.length ? `：${syms.join('、')}` : ''}`);
   }
 
   // Anti-nagging issue transitions

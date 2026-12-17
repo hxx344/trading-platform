@@ -946,9 +946,21 @@ test('CrossEx 原号摘要不依赖字段顺序，旧杠杆和旧恢复确认均
   assert.equal(f.orders.length, 0);
 });
 
-test('CrossEx 全部路由仅限页面会话，实盘操作须经版本化交易入口，关闭模块不挂服务', async t => {
+test('CrossEx 仅 GET /api/crossex/state 向只读令牌提供纯本地投影（0 外网），其余路由限页面会话，实盘须经版本化交易入口', async t => {
   const f = await fixture(t);
   for (const route of crossExModule(f.service).http!.routes) {
+    if (route.method === 'GET' && route.path === '/api/crossex/state') {
+      const reply = await route.handle({
+        access: 'read-token', method: 'GET', url: new URL('http://localhost/api/crossex/state'),
+        signal: new AbortController().signal, guardReply() {}, params: [], readJson: async () => ({}),
+      });
+      assert.ok('status' in reply && reply.status === 200);
+      const body = reply.body as Record<string, unknown>;
+      assert.equal(body.localOnly, true);
+      assert.equal('sessionScope' in body, false);
+      assert.equal('fingerprint' in body, false);
+      continue;
+    }
     await assert.rejects(async () => route.handle({ access: 'read-token' } as ModuleRequest), /仅限/);
     if (route.path === '/api/crossex/seal') {
       const reply = await route.handle({

@@ -1326,3 +1326,148 @@ test('提示词注入确定性多日变动与防复读追踪段：平静日与�
   assert.ok(built.prompt.includes('核对费率档位'));
   assert.ok(built.prompt.includes(`<<<END_UNTRUSTED_EXTERNAL_DATA_${built.nonce}>>>`));
 });
+
+test('全模块补齐接线与确定性摘要：6 个新模块采集、残腿/滑点复盘、分策略盈亏归因与跨策略概览严格双重脱敏', async () => {
+  const secretAddr = '0x1234567890abcdef1234567890abcdef12345678';
+  const wired = buildDailyReportCollectors({
+    host: async () => ({ cpu: { usagePercent: 18 }, memory: { usedPercent: 40 }, disks: [], process: { rssBytes: 1e8, loopDelayMs: { p99: 6 } }, connections: [] }),
+    status: () => ({ health: { walBytes: 2048, loops: [] }, dependencies: { incidents: [] }, feishu: { pending: 0, failed: 0, lastError: null } }),
+    cexWick: {
+      state: () => ({
+        observeOnly: false,
+        status: 'running',
+        mode: 'live',
+        haltReason: null,
+        pauseReason: null,
+        marginGuarded: false,
+        wsOutageGuarded: false,
+        positions: [{ id: 'p1', venue: 'gate', symbol: 'ALTUSDT' }],
+        attentionPositions: [{ id: 'p2', venue: 'bitget', symbol: 'MEMEUSDT', mode: 'live', status: 'attention', residualQty: '12', attentionReason: `对冲残腿 ${secretAddr}` }],
+        venues: {
+          gate: { configured: true, liveReady: true, enabled: true, accountName: 'SECRET-GATE-ACCT', accountId: 'gate-uid-123', streamHealthy: true, wsOutageGuarded: false, marginGuarded: false, activeOrders: 2, openPositions: 1, availableUsd: 5000, freeRatio: 0.8, pausedReason: null },
+        },
+        todayStats: { live: { trades: 4, netPnlUsd: 88.5 }, shadow: { trades: 1, netPnlUsd: 5 } },
+        setup: { stage: 'ready', observeOnly: false, liveReady: true, confirmToken: 'SECRET-CONFIRM-XYZ', error: null },
+      }),
+      telemetry: () => ({ hours: 24, hedgeCount: 4, avgSlipBps: 22.5, avgAdverseSelectionBps: 12.1, p90RoundTripMs: 420, gtxRejectCount: 1, wsOutageCount: 0 }),
+    },
+    crossEx: {
+      state: () => ({
+        now: NOW, revision: 3, configured: true, bindingVersion: 'v1', accountUid: 'cx-uid-999',
+        ledgerBlocked: false, working: false, commanding: false, inBatch: false, leverageBlocked: null,
+        pendingLeverage: null, absentAfter: null, pendingId: 'cx-ord-123', pendingFill: '0',
+        pendingPositive: false, pendingConflict: false, pendingTrades: [],
+        owned: { GATE: '1.5', BINANCE: '0', OKX: '0' },
+        job: { id: 'j1', status: 'review', message: `残腿待核对 ${secretAddr}`, done: 2, batches: 3, plan: { action: 'open', short: 'GATE', qty: '10' }, lastOrders: [{ id: 'ord-raw-1', text: 't-raw-1', status: 'rejected', qty: '5', filled: '0' }] },
+        notice: null,
+      }),
+    },
+    exdivArb: {
+      state: () => ({
+        now: NOW,
+        accounts: { activeBinanceReady: true, activeHlReady: true, oilBinanceLabel: 'SECRET-OIL-LABEL' },
+        events: [{ event: { id: 'e1', name: 'KORU 除息', path: 'A', exDate: '2026-12-29', exemptionStatus: 'verified', enabled: true }, pricing: { netYieldLeg1Bp: 85 }, openPositionCount: 1 }],
+        positions: [{ id: 'ep1', eventName: 'KORU 除息', path: 'A', mode: 'live', status: 'attention', leg1Symbol: 'KORUUSDT', leg2Symbol: 'EWYUSDT', realizedPnlUsd: 120, estimatedPnlUsd: 45, attentionReason: '单腿未平' }],
+        recentJobs: [{ id: 'ej1', action: 'open', mode: 'live', status: 'failed', message: 'IOC 拒单' }],
+        busySymbols: ['KORUUSDT'],
+        attentionCount: 1,
+        lastRefreshError: null,
+        koruRebalance: { config: { enabled: true }, state: { lastAutoOutcome: 'completed', lastAutoMessage: '正常' } },
+      }),
+    },
+    capYt: {
+      view: () => ({
+        stale: false,
+        assetStatus: { enabled: true },
+        campaign: { daysLeft: 18 },
+        market: { ytPriceUsd: 0.12, capPriceUsd: 0.45, impliedApyPct: 18.5 },
+        position: { totalEffectiveYt: 50_000, totalCostUsd: 6000, accruedCap: 8000, expectedTotalCap: 15_000, netPnlUsd: 750, roiPct: 12.5 },
+        hedge: { totalHedgedCap: 6000, coverageAccruedPct: 75, coverageExpectedPct: 40, netUnhedgedCap: 2000, hedgedUnrealizedPnlUsd: -40 },
+        wallets: [{ walletId: secretAddr, name: 'SECRET-WALLET-NAME' }],
+        storage: { degraded: false, error: null },
+        sources: { rpc: { ok: true, error: null } },
+      }),
+    },
+    fundingArb: {
+      state: () => ({
+        capturedAt: NOW, monitorSource: 'perpetual',
+        venues: [{ id: 'binance', ok: true }, { id: 'bybit', ok: true }],
+        kpi: { multiVenueAssets: 95, totalCandidatePairs: 320, highStabilityPairs: 14, strongGapPairs: 6, bestNetAnn: 0.58, bestPairLabel: 'SOL binance/bybit', watchlistCount: 3 },
+        storageAvailable: true, storageError: null,
+        rows: [{ symbol: 'SOL', longVenue: 'binance', shortVenue: 'bybit', netAnn: 0.58, stability: { grade: 'high' }, economics: { paybackDays: 1.5 } }],
+      }),
+    },
+    tokenRegime: {
+      state: () => ({
+        samplingEnabled: true, storageAvailable: true, storageError: null, perpSourceMode: 'monitor_perpetual',
+        kpis: { radarCandidateCount: 24, watchedCount: 4, highRiskOrSqueezeCount: 2, alerts24hCount: 5 },
+        watchlist: [
+          { symbol: 'HYPE', regime: 'distribution_warning', primaryEvidence: '高费率+CEX 净流入', change24hPct: 12.5, fundingAnnualizedPct: 65, cexNetInflow24hUsd: 2_500_000 },
+        ],
+      }),
+    },
+    crowdsec: async () => ({
+      now: NOW,
+      state: 'ok',
+      snapshot: {
+        version: 1,
+        sampledAt: NOW,
+        sshAlerts: 11,
+        lastAlert: NOW - 60_000,
+        firewalls: [{
+          id: 1, lastPull: NOW - 10_000, firstReport: NOW - 3_600_000, lastReport: NOW, reports: 4,
+          processed: { packets: 5000, bytes: 320_000 },
+          sources: [{ origin: 'CAPI', active: 42, packets: 310, bytes: 18_000 }],
+          hours: Array.from({ length: 24 }, (_, i) => i === 23 ? { packets: 310, bytes: 18_000 } : { packets: null, bytes: null }),
+        }],
+        activity: {
+          moreBans: false, moreAlerts: false,
+          bans: [{ decisionId: 1, address: '203.0.113.55', origin: 'crowdsec', scenario: 'crowdsecurity/ssh-bf', at: NOW - 1000, until: NOW + 10000 }],
+          alerts: [{ alertId: 1, address: '203.0.113.55', scenario: 'crowdsecurity/ssh-bf', events: 9, at: NOW - 1000 }],
+        },
+      },
+    }),
+  });
+
+  const collected = await collectDailyReportContext(wired, {
+    includeNews: false,
+    includeOpportunities: false,
+    now: NOW,
+    signal: new AbortController().signal,
+  });
+
+  // All 6 new modules collected cleanly
+  for (const id of ['crossEx', 'exdivArb', 'capYt', 'fundingArb', 'tokenRegime', 'crowdsec']) {
+    assert.equal(collected.facts.sources.find(s => s.id === id)?.status, 'ok', `source ${id} should be ok`);
+    assert.ok(collected.payload.strategies[id], `strategy ${id} should be populated`);
+  }
+
+  // Deterministic summaries populated
+  assert.ok((collected.facts.executionReview?.length ?? 0) >= 4, '应提取 CrossEx/ExDiv/CexWick 异常复盘项');
+  assert.ok(collected.facts.executionReview!.some(i => i.module === 'crossEx' && i.kind === 'residual_leg'));
+  assert.ok(collected.facts.executionReview!.some(i => i.module === 'exdivArb' && i.kind === 'residual_leg'));
+  assert.ok(collected.facts.executionReview!.some(i => i.module === 'cexWick' && i.kind === 'slippage'));
+  assert.ok(collected.facts.pnlAttribution!.some(r => r.module === 'exdivArb' && r.realizedUsd === 120));
+  assert.ok(collected.facts.pnlAttribution!.some(r => r.module === 'capYt' && r.netUsd === 750));
+  assert.ok(collected.facts.pnlAttribution!.some(r => r.module === 'cexWick' && r.netUsd === 88.5));
+  assert.ok(collected.facts.strategyOverview!.some(s => s.id === 'crowdsec' && s.activeCount === 42));
+  assert.ok(collected.facts.strategyOverview!.some(s => s.id === 'tokenRegime' && s.activeCount === 4));
+
+  // Prompt injects all 3 deterministic summary sections and leaks zero raw secrets/addresses/IPs
+  const built = buildDailyReportPrompt({
+    collected,
+    memory: emptyDailyReportMemory(),
+    settings: DEFAULT_DAILY_REPORT_SETTINGS,
+    now: NOW,
+  });
+  assert.ok(built.promptBytes <= HARD_PROMPT_BYTES);
+  assert.ok(built.prompt.includes('## 异常成交 / 滑点 / 残腿复盘（服务端确定性汇总）'));
+  assert.ok(built.prompt.includes('## 分策略可用盈亏归因（服务端汇总'));
+  assert.ok(built.prompt.includes('## 跨策略状态概览（服务端汇总）'));
+  assert.equal(built.prompt.includes('已下线模块（如 `ASTER 配对`）'), true);
+
+  const combined = JSON.stringify(collected) + built.prompt;
+  for (const leak of [secretAddr, 'SECRET-GATE-ACCT', 'SECRET-CONFIRM-XYZ', 'SECRET-OIL-LABEL', 'SECRET-WALLET-NAME', 'gate-uid-123', 'cx-uid-999', 'cx-ord-123', 'ord-raw-1', '203.0.113.55']) {
+    assert.equal(combined.includes(leak), false, `绝不能泄露原值 ${leak}`);
+  }
+});

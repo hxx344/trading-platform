@@ -432,3 +432,25 @@ R3：扩展只读令牌白名单、补充打码字段、调整限流与新增条
 - **MCP 客户端（`tools/mcp/`）**：
   - `platformGet` 内置自适应并发信号量（默认 2，读到 `/self.limits.concurrent` 后自动升至 4）、同路径在途 Promise 去重、有界 LRU `ETag` 缓存（上限 64 条 / 8 MiB，遇 401 立即清空）。
   - 全部多端点工具（`platform_status`、`aster_pair`、`oil_hynix`、`monitor`、`market_quotes`、`var_screener`、`snapshot`）并行拉取；所有列表/曲线视图接入 90 KiB 预算裁剪保证输出完整合法 JSON；`tools/list` 补充只读 `annotations` 并将总 schema 体积大幅压缩。
+
+## 11 全模块只读 MCP 补齐与脱敏投影（2026-12-18，R3，回滚版本 `v0.306.0`）
+
+将 `v0.306.0` 之后新增的 6 个业务模块与 Apyx 执行端、CEX 接针实时状态纳入只读令牌与本机 MCP 覆盖，定级 **R3**（扩展只读令牌白名单、新增服务端显式脱敏投影与 `createRedactor` 标识符/委托编号规则）。
+
+### 11.1 变更前对齐（R3 四项）
+
+- **用户可见行为**：
+  - `READ_TOKEN_ROUTES` 新增 13 条只读 GET 路由，全部保证 **0 外网请求**、**0 数据库写入**，并经显式白名单投影 + `createRedactor` 双重脱敏：
+    - `system` 范围：`GET /api/crowdsec`（本机只读拦截统计；攻击源 IP 经 `address` 规则打码为 `acct-*`）。
+    - `public` 范围：`GET /api/funding-arb/state`、`GET /api/funding-arb/detail`（`touch: false, noFetch: true`，非 `portfolio` 令牌隐藏自选列表且始终剔除自由文本备注）、`GET /api/funding-arb/backfill`（剔除重试写操作 `token`）、`GET /api/token-regime/state`、`GET /api/token-regime/detail`（`touch: false`，剔除用户备注与自定义 `blockscoutBaseUrl`，链上地址/交易哈希统一打码）。
+    - `portfolio` 范围：`GET /api/crossex/state`（仅调用纯本地 `readonlyState()`，0 交易所请求，剔除凭据指纹与 `sessionScope`，映射账户 UID 与委托编号）、`GET /api/exdiv-arb/state`（`stateView({ readonly: true })` 跳过写恢复，0 外网/0 写库，隐藏原账户标签并打码委托号）、`GET /api/cap-yt`、`GET /api/cap-yt/history`（`touch: false` / `noFetch: true`，映射钱包编号为 `accountId`、剔除自定义钱包名与对冲账户原名/备注及静态合约地址）、`GET /api/apyx/exec/state`、`GET /api/apyx/flash-loop/state`（`touch: false`，剔除私有 RPC/Builder 列表，打码金库/操作员地址与委托/交易哈希）、`GET /api/cex-wick/state`（显式剔除 `setup.confirmToken`、账户原名与掩码原值）。
+  - 本机 MCP `tools/mcp/readonly.ts` 保持 15 个精简工具、`tools/list` 保持轻量化与只读 `annotations`：`module_state` 扩展支持 `crossex`、`exdiv_arb`、`cap_yt`、`funding_arb`、`token_regime`、`crowdsec`、`apyx`、`cex_wick`，并按模块/视图严格核验 `public`/`system`/`portfolio` 范围及 90 KiB 预算裁剪；`tools/mcp/snapshot.ts` 新增 `system.crowdsec`、`market.funding_arb`、`market.token_regime`、`market.apyx` 四组。
+  - 设置页「只读接口令牌」范围说明（`web/src/read-token-form.ts`、`web/src/ReadTokenSettings.tsx`）同步更新，明确重申 `/api/daily-report*` 与除 `positions` 外的 `/api/asset/*` 仍拒绝只读令牌。
+- **影响面**：
+  - 后端：`src/read-token.ts`、`src/read-projections.ts`、`src/read-redact.ts`、`src/module-routes.ts`、`src/http.ts`、`src/http-operations.ts`、`src/crossex/{service,module}.ts`、`src/exdiv-arb/{executor,http}.ts`、`src/cap-yt/{feed,http}.ts`、`src/service/cap-yt.ts`、`src/funding-arb/{settled,feed,http}.ts`、`src/token-regime/http.ts`、`src/apyx/http.ts`、`src/cex-wick/http.ts`。
+  - MCP 与页面：`tools/mcp/{readonly,snapshot}.ts`、`web/src/read-token-form.ts`、`web/src/ReadTokenSettings.tsx`。
+  - 不改 SQLite 表结构、`read-token.json` 格式（仍为 `version: 2`）及网页登录会话接口的返回结构。
+- **失败表现与回滚**：
+  - 任一新增白名单路由的脱敏或 0 外网约束由 `test/read-token.test.ts` 与各模块单测逐路由锁死；若需紧急止损可在设置页立即吊销令牌，或回退至 **`v0.306.0`**（零配置与数据库迁移，旧版立即恢复 403，本机检出旧版 `tools/mcp/` 即可同步回退）。
+- **本期不做**：
+  - 严禁向只读令牌开放 `/api/daily-report*`、除 `/api/asset/positions` 外的全部 `/api/asset/*`、`/api/token-regime/search`（触发外网）、`/api/crossex/books`（SSE）、`/api/apyx/exec/history`、`/api/apyx/flash-loop/history`、`/api/cex-wick/positions/*/orders`、各类告警配置/测试路由及一切 `POST`/`PUT` 接口。

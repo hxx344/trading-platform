@@ -59,7 +59,25 @@ export interface DailyReportWiringInput {
   } | null;
   cexWick?: {
     state(): unknown;
+    telemetry?: () => Promise<unknown> | unknown;
   } | null;
+  crossEx?: {
+    state(): unknown;
+  } | null;
+  exdivArb?: {
+    state(): unknown;
+    degradedReason?: () => string | null;
+  } | null;
+  capYt?: {
+    view(): unknown;
+  } | null;
+  fundingArb?: {
+    state(): unknown;
+  } | null;
+  tokenRegime?: {
+    state(): unknown;
+  } | null;
+  crowdsec?: (() => Promise<unknown> | unknown) | null;
   dexForward?: ((request: DexPageRequest, signal?: AbortSignal) => Promise<{ status: number; body: unknown }>) | null;
   mev?: {
     state(): unknown;
@@ -612,6 +630,292 @@ function projectVarScreener(raw: unknown): Record<string, unknown> | null {
   };
 }
 
+function projectCrossEx(raw: unknown): Record<string, unknown> | null {
+  if (!isObj(raw)) return null;
+  if (raw.configured !== true && !isObj(raw.job)) return null;
+  const owned = isObj(raw.owned) ? raw.owned : null;
+  const gate = numOrNull(owned?.GATE) ?? 0;
+  const binance = numOrNull(owned?.BINANCE) ?? 0;
+  const okx = numOrNull(owned?.OKX) ?? 0;
+  const residualShares = Math.round((gate + binance + okx) * 1e6) / 1e6;
+  const job = isObj(raw.job) ? raw.job : null;
+  const plan = job && isObj(job.plan) ? job.plan : null;
+  const lastOrders = job && Array.isArray(job.lastOrders) ? job.lastOrders.filter(isObj) : [];
+  let failedOrders = 0;
+  let partialOrders = 0;
+  for (const o of lastOrders) {
+    const st = String(o.status ?? '').toLowerCase();
+    const filled = numOrNull(o.filled) ?? 0;
+    const qty = numOrNull(o.qty) ?? 0;
+    if (st === 'rejected' || st === 'failed' || st === 'expired' || (st === 'canceled' && filled === 0)) failedOrders += 1;
+    else if (qty > 0 && filled > 0 && filled < qty * 0.999) partialOrders += 1;
+  }
+  return {
+    configured: raw.configured === true,
+    working: boolOrNull(raw.working),
+    inBatch: boolOrNull(raw.inBatch),
+    ledgerBlocked: boolOrNull(raw.ledgerBlocked),
+    leverageBlocked: faultText(raw.leverageBlocked),
+    pendingConflict: boolOrNull(raw.pendingConflict),
+    pendingPositive: boolOrNull(raw.pendingPositive),
+    pendingFill: strOrNull(raw.pendingFill),
+    owned: owned ? { GATE: gate, BINANCE: binance, OKX: okx } : null,
+    residualShares,
+    status: job ? strOrNull(job.status) : 'idle',
+    job: job ? {
+      status: strOrNull(job.status),
+      action: plan ? strOrNull(plan.action) : null,
+      short: plan ? strOrNull(plan.short) : null,
+      qty: plan ? numOrNull(plan.qty) : null,
+      done: numOrNull(job.done),
+      batches: numOrNull(job.batches),
+      message: cleanText(job.message),
+      orderCount: lastOrders.length,
+      failedOrders,
+      partialOrders,
+    } : null,
+    notice: faultText(raw.notice),
+  };
+}
+
+function projectExDivArb(raw: unknown, degradedReason: string | null): Record<string, unknown> | null {
+  if (degradedReason) {
+    return {
+      _degraded: true,
+      degradedReason: cleanText(degradedReason),
+      note: cleanText(degradedReason),
+    };
+  }
+  if (!isObj(raw)) return null;
+  const positions = Array.isArray(raw.positions) ? raw.positions.filter(isObj) : [];
+  const activePositions = positions.filter(p => p.status === 'open' || p.status === 'attention');
+  const attentionPositions = positions.filter(p => p.status === 'attention');
+  const jobs = Array.isArray(raw.recentJobs) ? raw.recentJobs.filter(isObj) : [];
+  const abnormalJobs = jobs.filter(j => j.status === 'attention' || j.status === 'failed');
+  let realizedPnlUsd: number | null = null;
+  let estimatedPnlUsd: number | null = null;
+  for (const p of positions) {
+    const r = numOrNull(p.realizedPnlUsd);
+    if (r !== null) realizedPnlUsd = (realizedPnlUsd ?? 0) + r;
+    if (p.status === 'open' || p.status === 'attention') {
+      const e = numOrNull(p.estimatedPnlUsd);
+      if (e !== null) estimatedPnlUsd = (estimatedPnlUsd ?? 0) + e;
+    }
+  }
+  const events = Array.isArray(raw.events) ? raw.events.filter(isObj) : [];
+  const upcomingEvents = events
+    .filter(row => isObj(row.event) && row.event.enabled !== false)
+    .slice(0, 5)
+    .map(row => {
+      const ev = row.event as Json;
+      const pr = isObj(row.pricing) ? row.pricing : null;
+      return {
+        id: strOrNull(ev.id),
+        name: cleanText(ev.name, 48),
+        path: strOrNull(ev.path),
+        exDate: strOrNull(ev.exDate),
+        exemptionStatus: strOrNull(ev.exemptionStatus),
+        netYieldLeg1Bp: pr ? numOrNull(pr.netYieldLeg1Bp) : null,
+        openPositionCount: numOrNull(row.openPositionCount) ?? 0,
+      };
+    });
+  const reb = isObj(raw.koruRebalance) ? raw.koruRebalance : null;
+  const rebCfg = reb && isObj(reb.config) ? reb.config : null;
+  const rebSt = reb && isObj(reb.state) ? reb.state : null;
+  const accounts = isObj(raw.accounts) ? raw.accounts : null;
+  return {
+    degradedReason: null,
+    activeBinanceReady: accounts ? boolOrNull(accounts.activeBinanceReady) : null,
+    activeHlReady: accounts ? boolOrNull(accounts.activeHlReady) : null,
+    activePositionCount: activePositions.length,
+    attentionCount: numOrNull(raw.attentionCount) ?? attentionPositions.length,
+    busySymbolCount: Array.isArray(raw.busySymbols) ? raw.busySymbols.length : 0,
+    lastRefreshError: faultText(raw.lastRefreshError),
+    realizedPnlUsd: realizedPnlUsd !== null ? Math.round(realizedPnlUsd * 100) / 100 : null,
+    estimatedPnlUsd: estimatedPnlUsd !== null ? Math.round(estimatedPnlUsd * 100) / 100 : null,
+    attentionPositions: attentionPositions.slice(0, 5).map(p => ({
+      eventName: cleanText(p.eventName, 48),
+      path: strOrNull(p.path),
+      mode: strOrNull(p.mode),
+      leg1Symbol: strOrNull(p.leg1Symbol),
+      leg2Symbol: strOrNull(p.leg2Symbol),
+      attentionReason: cleanText(p.attentionReason, 120),
+    })),
+    abnormalJobCount: abnormalJobs.length,
+    abnormalJobs: abnormalJobs.slice(0, 5).map(j => ({
+      action: strOrNull(j.action),
+      mode: strOrNull(j.mode),
+      status: strOrNull(j.status),
+      message: cleanText(j.message, 120),
+    })),
+    upcomingEvents,
+    koruRebalance: reb ? {
+      enabled: rebCfg ? boolOrNull(rebCfg.enabled) : null,
+      lastAutoOutcome: rebSt ? strOrNull(rebSt.lastAutoOutcome) : null,
+      lastAutoMessage: rebSt ? cleanText(rebSt.lastAutoMessage, 120) : null,
+    } : null,
+  };
+}
+
+function projectCapYt(raw: unknown): Record<string, unknown> | null {
+  if (!isObj(raw)) return null;
+  const assetStatus = isObj(raw.assetStatus) ? raw.assetStatus : null;
+  const pos = isObj(raw.position) ? raw.position : null;
+  const hedge = isObj(raw.hedge) ? raw.hedge : null;
+  const market = isObj(raw.market) ? raw.market : null;
+  const campaign = isObj(raw.campaign) ? raw.campaign : null;
+  const storage = isObj(raw.storage) ? raw.storage : null;
+  const sources = isObj(raw.sources) ? raw.sources : null;
+  const wallets = Array.isArray(raw.wallets) ? raw.wallets.filter(isObj) : [];
+  // Skip completely empty unconfigured state (0 wallets and 0 effective YT and 0 hedges and no storage error)
+  const totalYt = numOrNull(pos?.totalEffectiveYt) ?? 0;
+  const totalHedged = numOrNull(hedge?.totalHedgedCap) ?? 0;
+  const storageErr = storage ? faultText(storage.error) : null;
+  if (wallets.length === 0 && totalYt === 0 && totalHedged === 0 && !storageErr && assetStatus?.enabled === false) {
+    return null;
+  }
+  const sourceErrors: string[] = [];
+  if (sources) {
+    for (const [k, v] of Object.entries(sources)) {
+      if (isObj(v) && v.ok === false && strOrNull(v.error)) {
+        sourceErrors.push(`${k}: ${cleanText(v.error, 80)}`);
+      }
+    }
+  }
+  return {
+    stale: boolOrNull(raw.stale),
+    walletCount: wallets.length,
+    daysLeft: campaign ? numOrNull(campaign.daysLeft) : null,
+    ytPriceUsd: market ? numOrNull(market.ytPriceUsd) : null,
+    capPriceUsd: market ? numOrNull(market.capPriceUsd) : null,
+    impliedApyPct: market ? numOrNull(market.impliedApyPct) : null,
+    totalEffectiveYt: pos ? numOrNull(pos.totalEffectiveYt) : null,
+    totalCostUsd: pos ? numOrNull(pos.totalCostUsd) : null,
+    accruedCap: pos ? numOrNull(pos.accruedCap) : null,
+    expectedTotalCap: pos ? numOrNull(pos.expectedTotalCap) : null,
+    netPnlUsd: pos ? numOrNull(pos.netPnlUsd) : null,
+    roiPct: pos ? numOrNull(pos.roiPct) : null,
+    hedge: hedge ? {
+      totalHedgedCap: numOrNull(hedge.totalHedgedCap),
+      coverageAccruedPct: numOrNull(hedge.coverageAccruedPct),
+      coverageExpectedPct: numOrNull(hedge.coverageExpectedPct),
+      netUnhedgedCap: numOrNull(hedge.netUnhedgedCap),
+      hedgedUnrealizedPnlUsd: numOrNull(hedge.hedgedUnrealizedPnlUsd),
+    } : null,
+    storageDegraded: storage ? boolOrNull(storage.degraded) : null,
+    storageError: storageErr,
+    sourceErrors: sourceErrors.slice(0, 5),
+  };
+}
+
+function projectFundingArb(raw: unknown): Record<string, unknown> | null {
+  if (!isObj(raw)) return null;
+  const venues = Array.isArray(raw.venues) ? raw.venues.filter(isObj) : [];
+  const onlineVenues = venues.filter(v => v.ok === true).length;
+  const kpi = isObj(raw.kpi) ? raw.kpi : null;
+  const rows = Array.isArray(raw.rows) ? raw.rows.filter(isObj) : [];
+  return {
+    capturedAt: numOrNull(raw.capturedAt),
+    monitorSource: strOrNull(raw.monitorSource),
+    onlineVenues,
+    totalVenues: venues.length,
+    multiVenueAssets: kpi ? numOrNull(kpi.multiVenueAssets) : null,
+    totalCandidatePairs: kpi ? numOrNull(kpi.totalCandidatePairs) : null,
+    highStabilityPairs: kpi ? numOrNull(kpi.highStabilityPairs) : null,
+    strongGapPairs: kpi ? numOrNull(kpi.strongGapPairs) : null,
+    bestNetAnn: kpi ? numOrNull(kpi.bestNetAnn) : null,
+    bestPairLabel: kpi ? cleanText(kpi.bestPairLabel, 64) : null,
+    watchlistCount: kpi ? numOrNull(kpi.watchlistCount) : (Array.isArray(raw.watchlist) ? raw.watchlist.length : 0),
+    storageAvailable: boolOrNull(raw.storageAvailable),
+    storageError: faultText(raw.storageError),
+    topPairs: rows.slice(0, 5).map(r => ({
+      symbol: strOrNull(r.symbol),
+      longVenue: strOrNull(r.longVenue),
+      shortVenue: strOrNull(r.shortVenue),
+      netAnn: numOrNull(r.netAnn),
+      grade: isObj(r.stability) ? strOrNull(r.stability.grade) : null,
+      paybackDays: isObj(r.economics) ? numOrNull(r.economics.paybackDays) : null,
+    })),
+  };
+}
+
+function projectTokenRegime(raw: unknown): Record<string, unknown> | null {
+  if (!isObj(raw)) return null;
+  const kpis = isObj(raw.kpis) ? raw.kpis : null;
+  const watchlist = Array.isArray(raw.watchlist) ? raw.watchlist.filter(isObj) : [];
+  const stageCounts: Record<string, number> = {};
+  const topSignals: Record<string, unknown>[] = [];
+  for (const w of watchlist) {
+    const stage = strOrNull(w.regime) ?? 'unknown';
+    stageCounts[stage] = (stageCounts[stage] ?? 0) + 1;
+    if ((stage === 'distribution_warning' || stage === 'accumulation_squeeze' || stage === 'euphoria_top') && topSignals.length < 5) {
+      topSignals.push({
+        symbol: strOrNull(w.symbol),
+        regime: stage,
+        primaryEvidence: cleanText(w.primaryEvidence, 100),
+        change24hPct: numOrNull(w.change24hPct),
+        fundingAnnualizedPct: numOrNull(w.fundingAnnualizedPct),
+        cexNetInflow24hUsd: numOrNull(w.cexNetInflow24hUsd),
+      });
+    }
+  }
+  return {
+    samplingEnabled: boolOrNull(raw.samplingEnabled),
+    storageAvailable: boolOrNull(raw.storageAvailable),
+    storageError: faultText(raw.storageError),
+    perpSourceMode: strOrNull(raw.perpSourceMode),
+    radarCandidateCount: kpis ? numOrNull(kpis.radarCandidateCount) : null,
+    watchedCount: kpis ? numOrNull(kpis.watchedCount) : watchlist.length,
+    highRiskOrSqueezeCount: kpis ? numOrNull(kpis.highRiskOrSqueezeCount) : null,
+    alerts24hCount: kpis ? numOrNull(kpis.alerts24hCount) : null,
+    stageCounts,
+    topSignals,
+  };
+}
+
+function projectCrowdSec(raw: unknown): Record<string, unknown> | null {
+  if (!isObj(raw)) return null;
+  const state = strOrNull(raw.state);
+  if (state === 'missing') return null;
+  const nowMs = numOrNull(raw.now) ?? Date.now();
+  const snap = isObj(raw.snapshot) ? raw.snapshot : null;
+  const firewalls = snap && Array.isArray(snap.firewalls) ? snap.firewalls.filter(isObj) : [];
+  const sumNums = (vals: (number | null)[]): number | null => {
+    const ok = vals.filter((n): n is number => n !== null);
+    return ok.length > 0 ? ok.reduce((a, b) => a + b, 0) : null;
+  };
+  const activeBans = sumNums(firewalls.flatMap(f =>
+    Array.isArray(f.sources) ? f.sources.filter(isObj).map(s => numOrNull(s.active)) : [],
+  ));
+  const droppedPackets = sumNums(firewalls.flatMap(f =>
+    Array.isArray(f.hours) ? f.hours.filter(isObj).map(h => numOrNull(h.packets)) : [],
+  ));
+  const droppedBytes = sumNums(firewalls.flatMap(f =>
+    Array.isArray(f.hours) ? f.hours.filter(isObj).map(h => numOrNull(h.bytes)) : [],
+  ));
+  const firewallRunning = firewalls.length === 0
+    ? null
+    : firewalls.every(f => {
+        const lp = numOrNull(f.lastPull);
+        return lp !== null && nowMs - lp <= 180_000;
+      });
+  const activity = snap && isObj(snap.activity) ? snap.activity : null;
+  return {
+    state,
+    sampledAt: snap ? numOrNull(snap.sampledAt) : null,
+    firewallCount: firewalls.length,
+    firewallRunning,
+    activeBans,
+    droppedPackets,
+    droppedBytes,
+    sshAlerts24h: snap ? numOrNull(snap.sshAlerts) : null,
+    lastAlertAt: snap ? numOrNull(snap.lastAlert) : null,
+    localBans: activity && Array.isArray(activity.bans) ? activity.bans.length : null,
+    recentAlerts: activity && Array.isArray(activity.alerts) ? activity.alerts.length : null,
+    ...(state === 'invalid' || state === 'error' ? { _degraded: true, error: `CrowdSec 统计文件状态异常（${state}）` } : {}),
+  };
+}
+
 /** Builds DailyReportCollectors from live executor-side module handles. */
 export function buildDailyReportCollectors(input: DailyReportWiringInput): DailyReportCollectors {
   const collectors: DailyReportCollectors = {
@@ -753,7 +1057,7 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
   }
 
   if (input.cexWick) {
-    collectors.cexWick = () => {
+    collectors.cexWick = async () => {
       const state = safeCall(() => input.cexWick!.state());
       if (!isObj(state)) return null;
       const setup = isObj(state.setup) ? state.setup : null;
@@ -774,6 +1078,44 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
         const recoveryKind = isObj(state.recoveryNotice) ? strOrNull(state.recoveryNotice.kind) : null;
         if (shadowTrades === 0 && liveTrades === 0 && recoveryKind !== 'blocked') return null;
       }
+      const positions = Array.isArray(state.positions) ? state.positions.filter(isObj) : [];
+      const attentionPositions = Array.isArray(state.attentionPositions) ? state.attentionPositions.filter(isObj) : [];
+      let telemetrySummary: Record<string, unknown> | null = null;
+      if (input.cexWick!.telemetry) {
+        try {
+          const tel = await Promise.resolve(input.cexWick!.telemetry());
+          if (isObj(tel)) {
+            telemetrySummary = {
+              hours: numOrNull(tel.hours),
+              hedgeCount: numOrNull(tel.hedgeCount),
+              avgSlipBps: numOrNull(tel.avgSlipBps),
+              avgAdverseSelectionBps: numOrNull(tel.avgAdverseSelectionBps),
+              p90RoundTripMs: numOrNull(tel.p90RoundTripMs),
+              gtxRejectCount: numOrNull(tel.gtxRejectCount),
+              wsOutageCount: numOrNull(tel.wsOutageCount),
+            };
+          }
+        } catch { /* non-fatal */ }
+      }
+      const rawVenues = isObj(state.venues) ? state.venues : null;
+      const venuesProjected = rawVenues ? Object.fromEntries(
+        Object.entries(rawVenues).slice(0, 4).map(([k, v]) => [
+          k,
+          isObj(v) ? {
+            configured: boolOrNull(v.configured),
+            liveReady: boolOrNull(v.liveReady),
+            enabled: boolOrNull(v.enabled),
+            streamHealthy: boolOrNull(v.streamHealthy),
+            wsOutageGuarded: boolOrNull(v.wsOutageGuarded),
+            marginGuarded: boolOrNull(v.marginGuarded),
+            activeOrders: numOrNull(v.activeOrders),
+            openPositions: numOrNull(v.openPositions),
+            availableUsd: numOrNull(v.availableUsd),
+            freeRatio: numOrNull(v.freeRatio),
+            pausedReason: cleanText(v.pausedReason, 100),
+          } : null,
+        ]),
+      ) : null;
       return {
         status: state.status,
         mode: strOrNull(state.mode),
@@ -781,13 +1123,51 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
         pauseReason: faultText(state.pauseReason),
         marginGuarded: boolOrNull(state.marginGuarded),
         wsOutageGuarded: boolOrNull(state.wsOutageGuarded),
-        venues: isObj(state.venues) ? state.venues : null,
+        openPositionCount: positions.length,
+        attentionPositionCount: attentionPositions.length,
+        attentionPositions: attentionPositions.slice(0, 5).map(p => ({
+          venue: strOrNull(p.venue),
+          symbol: strOrNull(p.symbol),
+          mode: strOrNull(p.mode),
+          status: strOrNull(p.status),
+          residualQty: strOrNull(p.residualQty),
+          attentionReason: cleanText(p.attentionReason, 120),
+        })),
+        venues: venuesProjected,
         exposure: isObj(state.exposure) ? state.exposure : null,
         todayStats: isObj(state.todayStats) ? state.todayStats : null,
         liveTodayStats: isObj(state.liveTodayStats) ? state.liveTodayStats : null,
+        ...(telemetrySummary ? { telemetry: telemetrySummary } : {}),
         setupError,
       };
     };
+  }
+
+  if (input.crossEx) {
+    collectors.crossEx = () => projectCrossEx(safeCall(() => input.crossEx!.state()));
+  }
+
+  if (input.exdivArb) {
+    collectors.exdivArb = () => projectExDivArb(
+      safeCall(() => input.exdivArb!.state()),
+      safeCall(input.exdivArb!.degradedReason) ?? null,
+    );
+  }
+
+  if (input.capYt) {
+    collectors.capYt = () => projectCapYt(safeCall(() => input.capYt!.view()));
+  }
+
+  if (input.fundingArb) {
+    collectors.fundingArb = () => projectFundingArb(safeCall(() => input.fundingArb!.state()));
+  }
+
+  if (input.tokenRegime) {
+    collectors.tokenRegime = () => projectTokenRegime(safeCall(() => input.tokenRegime!.state()));
+  }
+
+  if (input.crowdsec) {
+    collectors.crowdsec = async () => projectCrowdSec(await Promise.resolve(input.crowdsec!()));
   }
 
   if (input.dexForward) {

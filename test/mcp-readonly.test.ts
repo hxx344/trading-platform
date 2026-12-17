@@ -26,7 +26,7 @@ import { importLedger } from '../src/asset/import.ts';
 import { position as makeAssetPosition } from '../src/asset/positions-values.ts';
 import { OWNER, writeWorkbenchLedger } from './asset-fixture.ts';
 import { OUTPUT_MAX_BYTES, PlatformError, TOOLS, handle, loadSettings, platformGet, projectArbView, projectAssetPositionsView, projectLiveView, projectMakerTelemetryView, projectMakerView, projectScalpProfitView, projectScalpTelemetryView, projectScalpView, serve, snapshotFor, tokenScopes, toolText, type Get } from '../tools/mcp/readonly.ts';
-import { SNAPSHOT_CACHE_MS, VAR_SCREENER_SNAPSHOT_PATH, createSnapshot, type Snapshot } from '../tools/mcp/snapshot.ts';
+import { FUNDING_ARB_SNAPSHOT_PATH, SNAPSHOT_CACHE_MS, VAR_SCREENER_SNAPSHOT_PATH, createSnapshot, type Snapshot } from '../tools/mcp/snapshot.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 
 const ADDRESS = `0x${'cd34'.repeat(10)}`;
@@ -472,13 +472,13 @@ test('MCP：只列出令牌范围内的工具，范围外的调用写明缺哪�
     const scopes = tokenScopes(get);
     assert.deepEqual(await scopes(), ['system']);
     const listed = await handle({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, get, scopes) as { result: { tools: { name: string }[] } };
-    assert.deepEqual(listed.result.tools.map(tool => tool.name), ['platform_status', 'perpetual_monitor', 'host_status', 'snapshot', 'update_status']);
-    // snapshot keeps to the token's groups. This platform has no /api/host: system.host says why, and system.runtime
+    assert.deepEqual(listed.result.tools.map(tool => tool.name), ['platform_status', 'module_state', 'perpetual_monitor', 'host_status', 'snapshot', 'update_status']);
+    // snapshot keeps to the token's groups. This platform has no /api/host or /api/crowdsec: system.host & system.crowdsec say why, and system.runtime
     // still has the rows of the real /api/status a system token reads (its projection), without its text.
     const snap = await call(get, 'snapshot', {}, scopes);
     assert.equal(snap.result?.isError, undefined, snap.result?.content[0]?.text);
     const groups = (JSON.parse(snap.result!.content[0]!.text) as { groups: { id: string; status: string; message: string }[] }).groups;
-    assert.deepEqual(groups.map(group => [group.id, group.status]), [['system.host', 'unavailable'], ['system.runtime', 'partial']]);
+    assert.deepEqual(groups.map(group => [group.id, group.status]), [['system.host', 'unavailable'], ['system.runtime', 'partial'], ['system.crowdsec', 'unavailable']]);
     assert.match(groups[0]!.message, /404/);
     assert.match(groups[1]!.message, /\/api\/host.*404/);
     assert.doesNotMatch(snap.result!.content[0]!.text, new RegExp(`${ADDRESS}|wallet|addr-`, 'i'));
@@ -610,6 +610,44 @@ function snapshotPlatform(clock: { now: number }) {
     if (path === '/api/monitor/perpetual/funding-ranking') {
       return { status: 'live', generatedAt: clock.now, coverage: { venues: 8, onlineVenues: 8, contracts: 1200, eligible: 1180, missing: 10, stale: 10 }, rows: [{ annualizedRate: -0.42 }, { annualizedRate: 0.25 }] };
     }
+    if (path === '/api/crowdsec') {
+      return {
+        now: clock.now, state: 'ok',
+        snapshot: {
+          version: 1, sampledAt: clock.now, sshAlerts: 4, lastAlert: clock.now - 10_000,
+          firewalls: [{
+            id: 1, lastPull: clock.now - 5_000, firstReport: clock.now - 3_600_000, lastReport: clock.now, reports: 3,
+            processed: { packets: 1000, bytes: 64_000 },
+            sources: [{ origin: 'CAPI', active: 25, packets: 120, bytes: 8192 }],
+            hours: Array.from({ length: 24 }, (_, i) => i === 23 ? { packets: 120, bytes: 8192 } : { packets: null, bytes: null }),
+          }],
+          activity: { bans: [{ decisionId: 1 }], alerts: [{ alertId: 1 }], moreBans: false, moreAlerts: false },
+        },
+      };
+    }
+    if (path === FUNDING_ARB_SNAPSHOT_PATH) {
+      return {
+        generatedAt: clock.now, capturedAt: clock.now,
+        venues: [{ id: 'binance', ok: true }, { id: 'bybit', ok: true }],
+        kpi: { multiVenueAssets: 120, totalCandidatePairs: 450, highStabilityPairs: 18, strongGapPairs: 9, bestNetAnn: 0.65 },
+        rows: [],
+      };
+    }
+    if (path === '/api/token-regime/state') {
+      return {
+        generatedAt: clock.now, samplingEnabled: true,
+        kpis: { radarCandidateCount: 30, watchedCount: 6, highRiskOrSqueezeCount: 2, alerts24hCount: 3 },
+        radar: [], watchlist: [],
+      };
+    }
+    if (path === '/api/apyx') {
+      return {
+        generatedAt: clock.now, stale: false, staleAfterMs: 90_000,
+        protocol: { cappedCr: 1.0, estimatedLiveCr: 0.992 },
+        ratios: { apxToCr: 0.988, apxToCrDiscountPct: -1.2, apyToOfficialNavDiscountPct: -0.8 },
+        strc: { priceUsd: 95.5 },
+      };
+    }
     throw new Error(`unexpected ${path}`);
   };
   return { get, reads, fail };
@@ -626,9 +664,13 @@ test('MCP snapshot：每行带单位、取值时间、是否过期与状态，�
   assert.deepEqual(snap.groups.map(group => [group.id, group.scope, group.status]), [
     ['system.host', 'system', 'ok'],
     ['system.runtime', 'system', 'ok'],
+    ['system.crowdsec', 'system', 'ok'],
     ['market.monitor', 'public', 'ok'],
     ['market.var_screener', 'public', 'ok'],
     ['market.perpetual', 'public', 'ok'],
+    ['market.funding_arb', 'public', 'ok'],
+    ['market.token_regime', 'public', 'ok'],
+    ['market.apyx', 'public', 'ok'],
   ]);
   assert.equal(snap.rateLimited, false);
   for (const row of snap.groups.flatMap(group => group.rows)) {
@@ -640,6 +682,12 @@ test('MCP snapshot：每行带单位、取值时间、是否过期与状态，�
   assert.equal(rowOf(snap, 'var_screener', 'history.buckets')?.value, 42);
   assert.equal(rowOf(snap, 'monitor:perpetual', 'exchanges.live')?.value, 8);
   assert.equal(rowOf(snap, 'monitor:perpetual', 'funding_ranking.top_abs_apr')?.value, 0.42);
+  assert.equal(rowOf(snap, 'crowdsec', 'firewall.active_bans')?.value, 25);
+  assert.equal(rowOf(snap, 'crowdsec', 'alerts.ssh_24h')?.value, 4);
+  assert.equal(rowOf(snap, 'funding_arb', 'pairs.strong_gap')?.value, 9);
+  assert.equal(rowOf(snap, 'funding_arb', 'best.net_ann')?.value, 0.65);
+  assert.equal(rowOf(snap, 'token_regime', 'watchlist.high_risk_or_squeeze')?.value, 2);
+  assert.equal(rowOf(snap, 'apyx', 'cr.capped')?.value, 1);
   // compact=true 省略 label 与默认字段（同组 asOf / stale:false / status:ok），体积缩减逾 50%
   const compactText = (await call(p.get, 'snapshot', { compact: true }, async () => ['public', 'system'])).result!.content[0]!.text;
   const compactSnap = JSON.parse(compactText) as Snapshot;
@@ -760,9 +808,9 @@ test('MCP snapshot：按令牌范围筛选分组；groups 校验；旧版平台�
     const answer = await call(p.get, 'snapshot', args, async () => scopes);
     return answer.result!.isError ? answer.result!.content[0]!.text : (JSON.parse(answer.result!.content[0]!.text) as Snapshot).groups.map(group => group.id);
   };
-  assert.deepEqual(await groupsOf({}, ['public']), ['market.monitor', 'market.var_screener', 'market.perpetual']);
-  assert.deepEqual(await groupsOf({}, ['system', 'portfolio']), ['system.host', 'system.runtime']);
-  assert.deepEqual(await groupsOf({}, null), ['system.host', 'system.runtime', 'market.monitor', 'market.var_screener', 'market.perpetual']);
+  assert.deepEqual(await groupsOf({}, ['public']), ['market.monitor', 'market.var_screener', 'market.perpetual', 'market.funding_arb', 'market.token_regime', 'market.apyx']);
+  assert.deepEqual(await groupsOf({}, ['system', 'portfolio']), ['system.host', 'system.runtime', 'system.crowdsec']);
+  assert.deepEqual(await groupsOf({}, null), ['system.host', 'system.runtime', 'system.crowdsec', 'market.monitor', 'market.var_screener', 'market.perpetual', 'market.funding_arb', 'market.token_regime', 'market.apyx']);
   assert.deepEqual(await groupsOf({ groups: ['market.monitor', 'system.host'] }, null), ['system.host', 'market.monitor']);
   assert.match(String(await groupsOf({ groups: ['system.host'] }, ['public'])), /没有 system 范围/);
   for (const groups of [[], ['system.host', 'system.host'], ['nope'], 'system.host', [1]]) {
@@ -1781,10 +1829,10 @@ test('MCP：perpetual_monitor、扩展后的既有工具按真实后端契约校
   assert.equal(deniedPortfolioIv.result?.isError, true);
   assert.match(deniedPortfolioIv.result!.content[0]!.text, /没有 public 范围/);
 
-  // 契约校验：options(market) expiry 须为 13 位毫秒时间戳（拒绝日期字符串防静默回退）；已移除的 crossex 枚举应被拒绝
+  // 契约校验：options(market) expiry 须为 13 位毫秒时间戳（拒绝日期字符串防静默回退）；已移除视图与未开放模块应被拒绝
   assert.match((await call(fakeGet, 'module_state', { module: 'options', view: 'market', expiry: '2026-12-25' })).result!.content[0]!.text, /13 位毫秒时间戳/);
   for (const [name, args] of [
-    ['module_state', { module: 'crossex' }],
+    ['module_state', { module: 'daily_report' }],
     ['perpetual_monitor', { view: 'opportunities' }],
     ['perpetual_monitor', { view: 'crossex_settings' }],
   ] as const) {
@@ -1959,4 +2007,119 @@ test('MCP 传输加速：platformGet 支持在途去重、有界并发信号量�
   lruLastInm = 'sentinel';
   await lruGet('/item/0');
   assert.equal(lruLastInm, null, '超过 64 条上限后最旧的 ETag 已淘汰');
+});
+
+test('MCP module_state 全模块补齐：CrossEx/ExDiv/CapYT/FundingArb/TokenRegime/CrowdSec/Apyx(exec/flash_loop)/CexWick(state) 范围校验与 90 KiB 裁剪', async () => {
+  const seen: string[] = [];
+  const pad = 'P'.repeat(2500);
+  const fakeGet: Get = async path => {
+    seen.push(path);
+    if (path === '/api/crossex/state') return { localOnly: true, configured: true, owned: { GATE: '0', BINANCE: '0', OKX: '0' } };
+    if (path === '/api/exdiv-arb/state') {
+      return {
+        now: 1, attentionCount: 0,
+        events: Array.from({ length: 60 }, (_, i) => ({ event: { id: `ev-${i}`, name: `E${i}`, pad } })),
+        positions: Array.from({ length: 20 }, (_, i) => ({ id: `pos-${i}`, status: 'open' })),
+        recentJobs: Array.from({ length: 40 }, (_, i) => ({ id: `job-${i}`, pad })),
+      };
+    }
+    if (path === '/api/cap-yt') return { stale: false, wallets: [], position: { totalEffectiveYt: 100 } };
+    if (path.startsWith('/api/cap-yt/history')) {
+      return {
+        range: '30d',
+        campaignPoints: Array.from({ length: 60 }, (_, i) => ({ at: i, pad })),
+        localSamples: Array.from({ length: 60 }, (_, i) => ({ at: i, pad })),
+      };
+    }
+    if (path.startsWith('/api/funding-arb/state')) {
+      return {
+        capturedAt: 1, kpi: { strongGapPairs: 5 },
+        rows: Array.from({ length: 80 }, (_, i) => ({ symbol: `SYM${i}`, pad })),
+      };
+    }
+    if (path.startsWith('/api/funding-arb/detail')) {
+      return {
+        assetKey: 'crypto:BTC',
+        history: { points: Array.from({ length: 80 }, (_, i) => ({ at: i, pad })) },
+      };
+    }
+    if (path.startsWith('/api/funding-arb/backfill')) return { summary: { running: false }, items: [{ key: 'k1' }] };
+    if (path === '/api/token-regime/state') {
+      return {
+        generatedAt: 1, samplingEnabled: true,
+        radar: Array.from({ length: 80 }, (_, i) => ({ symbol: `R${i}`, pad })),
+        watchlist: Array.from({ length: 40 }, (_, i) => ({ symbol: `W${i}`, pad })),
+      };
+    }
+    if (path.startsWith('/api/token-regime/detail')) {
+      return {
+        generatedAt: 1,
+        series: Array.from({ length: 80 }, (_, i) => ({ time: i, pad })),
+        onchain: { transfers: Array.from({ length: 40 }, (_, i) => ({ txHash: `tx-${i}`, pad })) },
+      };
+    }
+    if (path === '/api/crowdsec') return { now: 1, state: 'ok', snapshot: { version: 1, sampledAt: 1, sshAlerts: 0, lastAlert: null, firewalls: [] } };
+    if (path === '/api/apyx') return { stale: false, protocol: { cappedCr: 1 } };
+    if (path.startsWith('/api/apyx/history')) {
+      return {
+        range: '7d',
+        samples: Array.from({ length: 60 }, (_, i) => ({ at: i, pad })),
+        oracleRounds: Array.from({ length: 60 }, (_, i) => ({ at: i, pad })),
+      };
+    }
+    if (path === '/api/apyx/exec/state') return { available: true, status: 'running', activeOrders: [], activePositions: [] };
+    if (path === '/api/apyx/flash-loop/state') return { status: 'running', activePositions: [] };
+    if (path === '/api/cex-wick/state') {
+      return {
+        status: 'running', mode: 'live',
+        activeQuotes: Array.from({ length: 80 }, (_, i) => ({ symbol: `Q${i}`, pad })),
+        positions: [{ id: 'p1' }],
+      };
+    }
+    if (path.startsWith('/api/cex-wick/history')) return { items: [{ id: 'h1' }], next: null };
+    if (path.startsWith('/api/cex-wick/telemetry')) return { hours: 24, hedgeCount: 2 };
+    throw new Error(`unexpected path: ${path}`);
+  };
+
+  // Scope checks: public-only denied on crowdsec (system) & crossex/apyx exec/cex_wick (portfolio)
+  assert.match((await call(fakeGet, 'module_state', { module: 'crowdsec' }, async () => ['public'])).result!.content[0]!.text, /没有 system 范围/);
+  assert.match((await call(fakeGet, 'module_state', { module: 'crossex' }, async () => ['public'])).result!.content[0]!.text, /没有 portfolio 范围/);
+  assert.match((await call(fakeGet, 'module_state', { module: 'exdiv_arb' }, async () => ['public'])).result!.content[0]!.text, /没有 portfolio 范围/);
+  assert.match((await call(fakeGet, 'module_state', { module: 'cap_yt' }, async () => ['public'])).result!.content[0]!.text, /没有 portfolio 范围/);
+  assert.match((await call(fakeGet, 'module_state', { module: 'apyx', view: 'exec' }, async () => ['public'])).result!.content[0]!.text, /没有 portfolio 范围/);
+  assert.match((await call(fakeGet, 'module_state', { module: 'apyx', view: 'flash_loop' }, async () => ['public'])).result!.content[0]!.text, /没有 portfolio 范围/);
+  assert.match((await call(fakeGet, 'module_state', { module: 'cex_wick', view: 'state' }, async () => ['public'])).result!.content[0]!.text, /没有 portfolio 范围/);
+  // System-only allowed on crowdsec, denied on public funding_arb / token_regime
+  assert.equal((await call(fakeGet, 'module_state', { module: 'crowdsec' }, async () => ['system'])).result?.isError, undefined);
+  assert.match((await call(fakeGet, 'module_state', { module: 'funding_arb' }, async () => ['system'])).result!.content[0]!.text, /没有 public 范围/);
+  assert.match((await call(fakeGet, 'module_state', { module: 'token_regime' }, async () => ['system'])).result!.content[0]!.text, /没有 public 范围/);
+
+  // All new modules/views succeed under full scope and stay strictly within 90 KiB budget
+  const calls: readonly [Record<string, unknown>, string][] = [
+    [{ module: 'crossex' }, '/api/crossex/state'],
+    [{ module: 'exdiv_arb' }, '/api/exdiv-arb/state'],
+    [{ module: 'cap_yt', view: 'state' }, '/api/cap-yt'],
+    [{ module: 'cap_yt', view: 'history', range: '30d' }, '/api/cap-yt/history?range=30d'],
+    [{ module: 'funding_arb', view: 'state', limit: 30 }, '/api/funding-arb/state?pageSize=30'],
+    [{ module: 'funding_arb', view: 'detail', id: 'crypto:BTC', longVenue: 'binance', shortVenue: 'bybit' }, '/api/funding-arb/detail?assetKey=crypto%3ABTC&longVenue=binance&shortVenue=bybit'],
+    [{ module: 'funding_arb', view: 'backfill' }, '/api/funding-arb/backfill?filter=failed'],
+    [{ module: 'token_regime', view: 'state' }, '/api/token-regime/state'],
+    [{ module: 'token_regime', view: 'detail', id: 'tok_btc', range: '7d', interval: '1h' }, '/api/token-regime/detail?id=tok_btc&range=7d&interval=1h'],
+    [{ module: 'crowdsec' }, '/api/crowdsec'],
+    [{ module: 'apyx', view: 'state' }, '/api/apyx'],
+    [{ module: 'apyx', view: 'history', range: '7d' }, '/api/apyx/history?range=7d'],
+    [{ module: 'apyx', view: 'exec' }, '/api/apyx/exec/state'],
+    [{ module: 'apyx', view: 'flash_loop' }, '/api/apyx/flash-loop/state'],
+    [{ module: 'cex_wick', view: 'state' }, '/api/cex-wick/state'],
+    [{ module: 'cex_wick', view: 'history', limit: 10 }, '/api/cex-wick/history?limit=10'],
+    [{ module: 'cex_wick', view: 'telemetry', hours: 24 }, '/api/cex-wick/telemetry?hours=24&mode=all'],
+  ];
+  for (const [args, expectedPath] of calls) {
+    const ans = await call(fakeGet, 'module_state', args, async () => ['public', 'system', 'portfolio']);
+    assert.equal(ans.result?.isError, undefined, `${JSON.stringify(args)}: ${ans.result?.content[0]?.text}`);
+    const text = ans.result!.content[0]!.text;
+    assert.ok(Buffer.byteLength(text, 'utf8') <= 92 * 1024, `${JSON.stringify(args)} 超过 92 KiB：${Buffer.byteLength(text, 'utf8')}`);
+    assert.equal(text.includes('…[已截断'), false, `${JSON.stringify(args)} 应由结构裁剪控制体积，不触发硬截断`);
+    assert.ok(seen.includes(expectedPath), `期望请求 ${expectedPath}，实际：${seen.join(', ')}`);
+  }
 });

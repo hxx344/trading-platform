@@ -895,11 +895,16 @@ export function createSettledHistory(
     };
   }
 
-  async function detail(long: FundingArbVenueLeg, short: FundingArbVenueLeg, signal?: AbortSignal): Promise<FundingArbSettledSummaryView> {
+  async function detail(
+    long: FundingArbVenueLeg,
+    short: FundingArbVenueLeg,
+    signal?: AbortSignal,
+    options?: { noFetch?: boolean },
+  ): Promise<FundingArbSettledSummaryView> {
     const perp = source();
     const a = entries.get(keyOf(long)), b = entries.get(keyOf(short));
     let failed = false;
-    if (perp?.running() && !perp.fundingArchive && !stop.aborted) {
+    if (!options?.noFetch && perp?.running() && !perp.fundingArchive && !stop.aborted) {
       const batch: Pick<Job, 'a' | 'b'>[] = [];
       const singles: Entry[] = [];
       for (const entry of [a, b]) {

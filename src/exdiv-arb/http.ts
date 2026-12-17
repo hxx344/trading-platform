@@ -2,6 +2,7 @@
 // 仅对网页会话开放（只读令牌返回 403，覆盖全部读写及凭据路由，与 aster-wick 保持一致的 R3 安全边界）。
 import { ContractError, exactKeys } from '../contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest, ModuleRoute } from '../module-routes.ts';
+import { readTokenExDivStateView } from '../read-token.ts';
 import { validTradeRequestId, type TradeRequestStatusReader } from '../trade-request.ts';
 import type { ExDivEngine } from './executor.ts';
 import { sanitizeErrorText } from './types.ts';
@@ -68,11 +69,12 @@ export function exdivArbHttp(engine: ExDivEngine | undefined, degradedReason: st
     method: ModuleRoute['method'],
     path: ModuleRoute['path'],
     handle: (active: ExDivEngine, request: ModuleRequest) => ModuleJsonReply | Promise<ModuleJsonReply>,
+    options: { allowReadToken?: boolean } = {},
   ): ModuleRoute => ({
     method,
     path,
     async handle(request) {
-      requireSession(request);
+      if (!options.allowReadToken) requireSession(request);
       if (!engine) {
         if (degradedReason) {
           return { status: 503, body: { code: 'exdiv_degraded', message: `除息套利模块降级不可用：${degradedReason}` } };
@@ -87,7 +89,11 @@ export function exdivArbHttp(engine: ExDivEngine | undefined, degradedReason: st
     key: 'exdivArb',
     enabled: () => engine !== undefined || degradedReason !== null,
     routes: [
-      route('GET', `${basePath}/state`, active => ok(active.stateView())),
+      route('GET', `${basePath}/state`, (active, request) => ok(
+        request.access === 'read-token'
+          ? readTokenExDivStateView(active.stateView({ readonly: true }))
+          : active.stateView(),
+      ), { allowReadToken: true }),
       route('POST', `${basePath}/refresh`, async (active, request) => ok(await active.refreshQuotes(request.signal))),
       route('POST', `${basePath}/settings`, async (active, request) => {
         const sessionId = requireSession(request);

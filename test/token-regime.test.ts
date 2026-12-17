@@ -606,14 +606,16 @@ test('HTTP 会话鉴权铁律：网页会话 200，只读令牌一律 403 read_o
       const okRes = await fetch(`${base}/api/token-regime/state`, { headers: { cookie } });
       assert.equal(okRes.status, 200);
 
-      // 生成只读令牌，验证全部 /api/token-regime/* 均返回 403
+      // 生成只读令牌：state/detail 返回 200 脱敏视图（0 外网），alerts 与联网 search 仍返回 403
       const genRes = await fetch(`${base}/api/read-token/generate`, {
         method: 'POST',
         headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' },
         body: JSON.stringify({ name: 'readonly-test', scopes: [...READ_SCOPES] }),
       });
       const { token: bearer } = await genRes.json() as { token: string };
-      for (const path of ['/api/token-regime/state', '/api/token-regime/detail?id=cap', '/api/token-regime/alerts', '/api/token-regime/search?q=CAP']) {
+      const roState = await fetch(`${base}/api/token-regime/state`, { headers: { authorization: `Bearer ${bearer}` } });
+      assert.equal(roState.status, 200);
+      for (const path of ['/api/token-regime/alerts', '/api/token-regime/search?q=CAP']) {
         const deny = await fetch(`${base}${path}`, { headers: { authorization: `Bearer ${bearer}` } });
         assert.equal(deny.status, 403, `只读令牌访问 ${path} 必须 403`);
       }

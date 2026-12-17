@@ -99,3 +99,22 @@
 - DEX 明确不可用的子视图即使带有缓存值也不采信。系统连线检测中、循环尚无成功记录时保留待核实项。期权对账、期权持仓和资金费求解的记忆 JSON 增加可选最后观测时间 `lastSeenAt`（毫秒），成功时间须晚于上次故障，资金费采集还须处于运行中。旧记忆只有日期时，须在该日结束后读到新的成功记录。
 - 缺少恢复证据时可能多保留一条待核实记录。回滚至 `v0.287.0` 无需迁移配置、数据库或历史日报。
 - 不改交易执行、授权、定时任务或 AI 输出格式，不追溯重建旧版已删的异常。
+
+## 9 全模块接入与异常成交/残腿/分策略盈亏汇总（2026-12-18，R3，回滚版本 `v0.306.0`）
+
+补齐 AI 每日汇报对 `v0.306.0` 新增 6 个模块的只读采集覆盖，并新增服务端确定性「异常成交 / 滑点 / 残腿复盘」「分策略可用盈亏归因」「跨策略状态概览」，定级 **R3**（涉及跨模块只读接线与双重脱敏边界）。
+
+### 9.1 变更前对齐（R3 四项）
+
+- **用户可见行为**：
+  - 采集器新增 `crossEx`（纯本地 `readonlyState()`，0 交易所请求）、`exdivArb`（`stateView({ readonly: true })`，0 写库/0 外网）、`capYt`（`touch: false`）、`fundingArb`（`touch: false`）、`tokenRegime`（`touch: false`）、`crowdsec`（本机只读文件，不传原始攻击源 IP）6 个采集源，并为 `cexWick` 补充近 24 小时滑点/逆向选择遥测摘要。
+  - `facts` 新增三个**可选**确定性汇总字段（向后完全兼容旧版 v1/v2 归档与 `v0.306.0` 回滚）：`executionReview`（聚合双腿、CrossEx、除息套利、CEX 接针、DEX、Apyx、MEV 的残腿/单腿、异常成交、滑点偏高、回滚与停机）、`pnlAttribution`（按各策略原始统计口径展示可用已实现/浮盈/资金费/净额，绝不混用时间窗或编造零值）、`strategyOverview`（全部已启用策略与监控模块的统一状态概览）。
+  - `prompt.ts` 修正旧文案（移除已过时的「已下线模块（如 CrossEx）」措辞改为 `ASTER 配对`），注入上述三块确定性汇总并继续执行 `createRedactor` + `assertNoSecretLeak` 双重脱敏；飞书卡片 2.0 渲染异常复盘与非静默日的分策略盈亏参考（严格遵守 `17,400` 字节上限与安全原语）；网页 `#/daily-report` 展示新增摘要区块（零内联样式，支持 1280/390 双视口，旧版归档自动隐藏空区块）。
+- **影响面**：
+  - `src/daily-report/{schema,store,collector,delta,prompt,card}.ts`、`src/service/daily-report-wiring.ts`、`src/service/main.ts`（仅 `buildDailyReportCollectors` 接线，不改告警或其他模块逻辑）、`web/src/{daily-report-types.ts,DailyReportPage.tsx}`。
+  - 不改 `daily-report.sqlite` 表结构、不开放 `/api/daily-report*` 给只读令牌、不改 `dr_memory` 8 KiB 上限（`store.ts` 已在 `SNAPSHOT_ALLOWED_KEYS` 与 Tier 5 `dropOrder` 中纳入 6 个新子块）。
+- **失败表现与回滚**：
+  - 6 个新增采集源均遵守单源 3 秒 / 全局 8 秒有界超时与第 8 节跨日恢复证据纪律（仅明确健康读数才结案 `crossex:*`、`exdiv:*`、`cap_yt:*`、`funding_arb:*`、`token_regime:*`、`crowdsec:*`、`cexWick:attention`）。任一模块不可用或降级仅标记该源并保留既有追踪证据，绝不阻断日报生成或拖垮主服务。
+  - **回滚版本**：**`v0.306.0`**（零配置/数据库迁移，历史 v1/v2 与新版归档/记忆均可无损读取）。
+- **本期不做**：
+  - 不改变 `DAILY_REPORT_JSON_SCHEMA` 必需字段契约，不把日报接口开放给只读令牌，不新增外部行情联网请求。

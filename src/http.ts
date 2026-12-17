@@ -557,13 +557,14 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       cancel();
       if (streaming) response.destroy();
     }, moduleRoute.timeoutMs).unref();
-    const token = tokenAnswers.has(response);
+    const tokenAnswer = tokenAnswers.get(response);
+    const token = tokenAnswer !== undefined;
     let parsed: Promise<unknown> | undefined;
     try {
       const context: ModuleRequest = {
         url, method, params: moduleRoute.params, signal: controller.signal,
         ...(numberedDomain ? { numberedTradeWrite: true as const } : {}),
-        ...(token ? { access: 'read-token' } : { access: 'session', sessionId: sessionId(request) }),
+        ...(tokenAnswer ? { access: 'read-token', scopes: tokenAnswer.scopes } : { access: 'session', sessionId: sessionId(request) }),
         readJson: options => parsed ??= readJson(request, options?.maxBytes, options?.tooLarge).then(body => {
           const requestId = (body as { requestId?: unknown } | null)?.requestId;
           if (numberedDomain) {

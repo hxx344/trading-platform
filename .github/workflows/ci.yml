@@ -97,20 +97,25 @@ jobs:
         if: matrix.part != 'all'
         env:
           PARTS: ${{ matrix.part }}
+        # A part takes 25–50 s. A hung part ends at its own limit and still prints its log, instead of holding the job
+        # until timeout-minutes cancels it with the log still in a temp file.
         run: |
           IFS=+ read -ra parts <<< "$PARTS"
           pids=()
           for part in "${parts[@]}"; do
-            bash deploy/test-install.sh "$part" >"$RUNNER_TEMP/install-$part.log" 2>&1 &
+            timeout -k 10s 240s bash deploy/test-install.sh "$part" >"$RUNNER_TEMP/install-$part.log" 2>&1 &
             pids+=("$!")
           done
           rc=0
           for i in "${!parts[@]}"; do
             part=${parts[i]}
-            wait "${pids[i]}" || rc=1
+            code=0
+            wait "${pids[i]}" || code=$?
             echo "::group::install ($part)"
             cat "$RUNNER_TEMP/install-$part.log"
             echo '::endgroup::'
+            if (( code == 124 || code == 137 )); then echo "::error::install ($part) 超过 240 秒未结束，已中止（日志见上）"; fi
+            (( code == 0 )) || rc=1
           done
           exit "$rc"
       - if: matrix.part == 'all'

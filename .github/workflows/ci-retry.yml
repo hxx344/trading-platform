@@ -1,0 +1,65 @@
+name: ci-retry
+on:
+  workflow_run:
+    workflows: ["ci"]
+    types: [completed]
+# Reruns only ever create a new attempt of an existing run; both jobs act on attempt 1 only, so nothing loops.
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: ci-retry-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+jobs:
+  # A failed first attempt of a main push or a manual run reruns its failed jobs once (a hung part, a runner hiccup).
+  # A real failure fails again on attempt 2 and stays failed. Cancelled runs are left alone.
+  rerun-ci:
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt == 1 &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: 自动重跑失败任务（每次运行一次）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { echo '无效的运行编号' >&2; exit 1; }
+          gh run rerun "$RUN_ID" --failed
+          echo "已自动重跑 ci 运行 $RUN_ID 的失败任务" >>"$GITHUB_STEP_SUMMARY"
+  # release.yml fails as soon as it sees attempt 1 fail. Once a later attempt of that main push passes, rerun the failed
+  # jobs of the first release attempt on the same commit, as the release doc asks; wait-ci still gates publishing.
+  rerun-release:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.run_attempt > 1 &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: 重跑同一提交上失败的发布运行
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo '无效的提交' >&2; exit 1; }
+          query="repos/$GH_REPO/actions/workflows/release.yml/runs?head_sha=$SHA&event=push&per_page=20"
+          filter='.workflow_runs[] | select(.run_attempt == 1) | "\(.id) \(.status) \(.conclusion)"'
+          for _ in $(seq 12); do
+            runs=$(gh api "$query" --jq "$filter")
+            [[ -n $runs ]] || { echo '该提交没有发布运行'; exit 0; }
+            grep -qv ' completed ' <<<"$runs" || break
+            sleep 10
+          done
+          while read -r id status conclusion; do
+            [[ $id =~ ^[0-9]+$ && $status == completed && $conclusion == failure ]] || continue
+            gh run rerun "$id" --failed
+            echo "已重跑发布运行 $id 的失败任务" >>"$GITHUB_STEP_SUMMARY"
+          done <<<"$runs"

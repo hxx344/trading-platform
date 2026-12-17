@@ -73,7 +73,8 @@ gh run list --workflow ci.yml --branch <当前分支> --limit 1 --json databaseI
 - 分支相对主线没改到安装、单元及进程边界（`ci.yml` 里 `platform-plan` 的路径表）时，这次运行跳过真实 systemd 验收，主线推送按同一张表也会跳过。
 - 这次运行里通过的真实 systemd 验收，主线在发布提交上会直接复用，不用为此在发布提交上再跑一次。条件是发布提交只改 `package.json` 的版本号，且 runner 的 Ubuntu 发行版、CPU 架构和 systemd 上游版本与那次运行相同；不满足时主线会重跑九组。
 - 改了安装脚本或部署激活：按 AGENTS.md《检查》改用 `gh workflow run ci.yml --ref <分支> -f install_full=true`。
-- 失败：偶发（网络、runner）就 `gh run rerun <id> --failed`；代码问题就修复、提交，回到第 4 步。修复属于新逻辑时按 code-review.md 重新定级和复核。
+- 失败：第一次尝试失败会由 `ci-retry.yml` 自动重跑失败任务一次，等那次重跑的结果；重跑仍失败就是代码问题，修复、提交，回到第 4 步。修复属于新逻辑时按 code-review.md 重新定级和复核。
+- 卡住：某个任务耗时超过平时 3 倍且没有自己的限时（安装测试每部分 240 秒会自行失败并触发自动重跑），`gh run cancel <id>` 后 `gh run rerun <id> --failed`，只做一次；再次卡住就按代码问题排查。
 
 ## 6. 发布提交与标签
 
@@ -117,7 +118,7 @@ gh run list --workflow release.yml --limit 3 --json databaseId,url,headBranch,st
 
 推送后主线 CI 需要一点时间登记，读不到就稍后再读一次，不要连续查询。找到 `headBranch` 为 `v<版本>` 的发布运行后，用 `gh run watch <id> --exit-status` 在后台等它结束。发布运行里的 `ci` 任务由 `scripts/wait-ci.ts` 等主线 CI 的结果。
 
-- 主线 CI 偶发失败：`gh run rerun <ci 运行> --failed`，通过后 `gh run rerun <发布运行> --failed`。
+- 主线 CI 偶发失败：`ci-retry.yml` 会自动重跑失败任务一次，通过后再自动重跑该提交发布运行里失败的任务，等发布运行的第 2 次尝试结束即可。自动重跑后仍失败、或几分钟内没有出现新的尝试时，再手动 `gh run rerun <ci 运行> --failed`，通过后 `gh run rerun <发布运行> --failed`。
 - 标签指向的提交没有主线运行：`gh workflow run ci.yml --ref v<版本>` 补验，通过后重跑发布运行里失败的任务。
 - 代码问题：在 main 上修复，用新版本号重新走本流程。已推送的标签不删不移。
 

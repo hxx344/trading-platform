@@ -29,7 +29,7 @@ const rootFile = (rel: string) => readFileSync(fileURLToPath(new URL(`../${rel}`
 
 test('发布权限隔离，所有安装入口与签名作业共用同一公钥，首次安装指令固定引导器摘要', () => {
   const release = rootFile('.github/workflows/release.yml');
-  for (const file of ['.github/workflows/ci.yml', '.github/workflows/release.yml', '.github/workflows/ci-perf-guard.yml', '.github/actions/setup/action.yml']) {
+  for (const file of ['.github/workflows/ci.yml', '.github/workflows/release.yml', '.github/workflows/ci-perf-guard.yml', '.github/workflows/ci-retry.yml', '.github/actions/setup/action.yml']) {
     for (const [, action] of rootFile(file).matchAll(/^[ -]*uses:\s*(\S+)/gm)) {
       if (!action.startsWith('./')) assert.match(action, /@[a-f0-9]{40}$/, file);
     }
@@ -184,6 +184,29 @@ test('CI 工作流静态防退化守卫：无注入、无默认重型触发、�
   assert.equal(drift.staleCount, 0, `scripts/test-durations.json 不应包含已删除文件（${drift.staleCount} 个）`);
   assert.ok(drift.missingUnitCount / unitFiles.length <= 0.15,
     `scripts/test-durations.json 缺失过多测试文件（${drift.missingUnitCount}/${unitFiles.length}），请运行 node scripts/ci-perf-audit.mjs --sync-durations`);
+});
+
+test('安装分组按部分限时并保留日志，CI 自动重跑只处理同仓库首次失败，发布只在主线重跑通过后补跑', () => {
+  const installBlock = /\n  install:[\s\S]*?(?=\n  platform-plan:)/.exec(rootFile('.github/workflows/ci.yml'))?.[0] ?? '';
+  assert.match(installBlock, /timeout -k \d+s \d+s bash deploy\/test-install\.sh "\$part" >"\$RUNNER_TEMP\/install-\$part\.log" 2>&1 &/);
+  assert.match(installBlock, /wait "\$\{pids\[i\]\}" \|\| code=\$\?\s+echo "::group::install \(\$part\)"\s+cat "\$RUNNER_TEMP\/install-\$part\.log"/, '超时或失败都要先打印该部分的日志');
+
+  const retry = rootFile('.github/workflows/ci-retry.yml');
+  assert.match(retry, /workflow_run:\s+workflows: \["ci"\]\s+types: \[completed\]/);
+  assert.match(retry, /actions: write/);
+  assert.doesNotMatch(retry, /contents: write|uses:|secrets\.|pull_request/);
+  const [, rerunCi = '', rerunRelease = ''] = retry.split(/\n  (?:rerun-ci|rerun-release):\n/);
+  for (const job of [rerunCi, rerunRelease]) assert.match(job, /head_repository\.full_name == github\.repository/);
+  assert.match(rerunCi, /conclusion == 'failure' &&\s+github\.event\.workflow_run\.run_attempt == 1 &&/, '只重跑第一次失败，不处理取消');
+  assert.match(rerunCi, /event == 'push' \|\| github\.event\.workflow_run\.event == 'workflow_dispatch'/);
+  assert.match(rerunCi, /gh run rerun "\$RUN_ID" --failed/);
+  assert.match(rerunRelease, /conclusion == 'success' &&\s+github\.event\.workflow_run\.run_attempt > 1 &&/);
+  assert.match(rerunRelease, /event == 'push' &&\s+github\.event\.workflow_run\.head_branch == 'main'/);
+  assert.match(rerunRelease, /select\(\.run_attempt == 1\)/, '只补跑发布的第一次运行');
+  assert.match(rerunRelease, /conclusion == failure \]\] \|\| continue\s+gh run rerun "\$id" --failed/);
+  const runBlocks = [...retry.matchAll(/\n {8}run:\s*\|\n((?: {10}.*\n|\n)*)/g)].map(m => m[1]);
+  assert.equal(runBlocks.length, 2);
+  for (const block of runBlocks) assert.doesNotMatch(block, /\$\{\{/, 'ci-retry.yml 的 shell run 块须经 env 传值');
 });
 
 test('浏览器调度按每片可用进程分配长任务，单并发与双并发均无遗漏或重复', () => {

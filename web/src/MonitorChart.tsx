@@ -14,7 +14,9 @@ import type { FillMarket } from '../../src/asset/fills-types.ts';
 // range, not the tab); the indicator toggles are remembered per market in this browser, as the workbench does.
 // Oil and Hynix also pass the asset ledger's fills (A-5): the trade markers on the chart and the trade panel under it, as in
 // spread-chart.tsx at 7745181 (TradeMark, TradePanel, plotted markers widening the axis and the time range); Anthropic has none.
-export const date = (t: number | string, full = false) => new Intl.DateTimeFormat('zh-CN', { timeZone: 'UTC', month: '2-digit', day: '2-digit', ...(full ? { year: 'numeric' } : {}) }).format(new Date(t));
+const shortDateFmt = new Intl.DateTimeFormat('zh-CN', { timeZone: 'UTC', month: '2-digit', day: '2-digit' });
+const fullDateFmt = new Intl.DateTimeFormat('zh-CN', { timeZone: 'UTC', year: 'numeric', month: '2-digit', day: '2-digit' });
+export const date = (t: number | string, full = false) => (full ? fullDateFmt : shortDateFmt).format(new Date(t));
 export const stamp = (t: number | string) => `${date(t, true)} ${new Date(t).toISOString().slice(11, 16)} UTC`;
 
 const options = [

@@ -1,4 +1,4 @@
-import { Fragment, useMemo, useState } from 'react';
+import { Fragment, memo, useMemo, useState } from 'react';
 import type { FundingArbDetailView, FundingArbEconomicsParams, FundingArbOpportunityRow, FundingArbStateView } from '../../src/funding-arb/types.ts';
 import type { FundingArbTrackingDetail } from '../../src/funding-arb/tracking.ts';
 import { fmtAnnPct, fmtBps, fmtDateTime, fmtInterval, fmtPctDirect, fmtPrice, fundingArbXTick, scenarioFields, scenarioValues, venueLabel } from './funding-arb-form.ts';
@@ -34,14 +34,14 @@ export function ScenarioControls({ value, apply }: { value: FundingArbEconomicsP
   </form>;
 }
 
-export function DraftButton({ row, stale }: { row: FundingArbOpportunityRow; stale: boolean }) {
+export const DraftButton = memo(function DraftButton({ row, stale }: { row: FundingArbOpportunityRow; stale: boolean }) {
   const draft = fundingDraftFor(row);
   if (!draft) return null;
   return <button type="button" className="funding-arb-mini-btn" disabled={stale} onClick={() => {
     const current = fundingDraftFor(row);
     if (current) { stageFundingDraft(current); location.hash = current.href; }
   }}>自动规则草稿</button>;
-}
+});
 
 const assumptions = [['unchanged', '维持当前'], ['zero', '回归零'], ['mean', '历史均值']] as const;
 const basisText = (bps: number | null | undefined) => bps == null ? '—' : `${bps > 0 ? '+' : ''}${bps.toFixed(2)} bp`;
@@ -85,7 +85,7 @@ function returnView(row: FundingArbOpportunityRow, now: number, stale: boolean) 
   };
 }
 
-export function ReturnCell({ row, now, stale }: { row: FundingArbOpportunityRow; now: number; stale: boolean }) {
+export const ReturnCell = memo(function ReturnCell({ row, now, stale }: { row: FundingArbOpportunityRow; now: number; stale: boolean }) {
   const e = row.economics;
   const { cases, note, history, status, expired } = returnView(row, now, stale);
   if (!row.basis) return <span>基差不变 {dollars(e.netUsd)} · 暂无情景数据</span>;
@@ -104,7 +104,7 @@ export function ReturnCell({ row, now, stale }: { row: FundingArbOpportunityRow;
     </span>
     {e.status === 'observe' && row.cost.execMode !== 'maker' && !row.basis.note && <span className="funding-arb-cell-sub">{e.reasons[0]}</span>}
   </div>;
-}
+});
 
 export function Trend({ row }: { row: FundingArbOpportunityRow }) {
   return <div className="funding-arb-trend" aria-label="已结算年化趋势">{windows.map(([hours,label]) =>

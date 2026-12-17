@@ -11,7 +11,7 @@ import { api, ApiError } from './api.ts';
 import { LazyBoundary } from './LazyBoundary.tsx';
 import { newRequestId } from './request-ids.ts';
 import { StatePanel } from './StateViews.tsx';
-import { useLiveResource } from './use-live-resource.ts';
+import { useCoarseNow, useLiveResource } from './use-live-resource.ts';
 import { readFailure } from './live-resource.ts';
 import { AssetChange, AssetPerformance, AssetTrend, selectedTrend, type AssetRange } from './AssetTrend.tsx';
 import { AssetComposition } from './AssetComposition.tsx';
@@ -65,6 +65,7 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
   const state = useLiveResource<AssetState>(ASSET_STATE_PATH, { intervalMs: REFRESH_MS, timeoutMs: ASSET_READ_TIMEOUT_MS, onExpired });
   const imported = state.data?.imported === true;
   const ledger = useLiveResource<AssetLedgerView>('/api/asset/ledger', { intervalMs: REFRESH_MS, timeoutMs: ASSET_READ_TIMEOUT_MS, enabled: imported, onExpired });
+  const now = useCoarseNow(REFRESH_MS, ledger.receivedAt);
   const history = useLiveResource<AssetHistoryView>('/api/asset/history', { intervalMs: REFRESH_MS, timeoutMs: ASSET_READ_TIMEOUT_MS, enabled: imported && view !== 'withdrawals', onExpired });
   // Either read can finish first after another tab replaces example data. Check both responses.
   const generation = ledger.data?.generation ?? '';
@@ -178,11 +179,11 @@ export function AssetPage({ onExpired }: { onExpired: () => void }) {
       {!data?.ledger || !data.summary ? (ledgerError ? <StatePanel kind="error" title="读取资产明细失败" detail={ledgerError} /> : <StatePanel kind="loading" title="加载中…" />)
         : <Fragment key={generation + '/' + data.ledger.dataKind}>
           {view !== 'overview' ? example : null}
-          {view === 'overview' ? <Overview data={data as LoadedLedger} history={matched} chart={matched ? <AssetTrend trend={trend} range={range} onRange={setRange} onHistory={goHistory} />
+          {view === 'overview' ? <Overview data={data as LoadedLedger} now={now} history={matched} chart={matched ? <AssetTrend trend={trend} range={range} onRange={setRange} onHistory={goHistory} />
               : historyError ? <StatePanel kind="error" title="读取资产变化失败" detail={historyError} /> : <StatePanel kind="loading" title="读取资产变化…" />} version={version} example={example} writer={writer} onWithdrawals={goWithdrawals} onConnect={connect} onExpired={onExpired} />
             : view === 'history' ? <History key={matched?.generation ?? 'waiting'} history={matched} error={historyError} onMismatch={onWritten} />
             : view === 'withdrawals' ? <Withdrawals key={withdrawalView?.generation ?? 'waiting'} view={withdrawalView} today={data.today} error={readFailure(withdrawals) ?? (withdrawals.data && !withdrawalView ? '账本已变更，等待匹配的出金记录。' : null)} writer={writer} />
-            : <LazyBoundary key="asset-connections" what="交易所连接管理" className="notice"><Suspense fallback={<StatePanel kind="loading" title="加载交易所连接…" />}><ConnectionsView connections={data.ledger.connections} accounts={data.ledger.asterAccounts} evmWallets={data.evmWallets} now={Date.now()} writer={writer} opened={connecting} onOpen={setConnecting} onExpired={onExpired} onVarSessionChanged={onVarSessionChanged} /></Suspense></LazyBoundary>}
+            : <LazyBoundary key="asset-connections" what="交易所连接管理" className="notice"><Suspense fallback={<StatePanel kind="loading" title="加载交易所连接…" />}><ConnectionsView connections={data.ledger.connections} accounts={data.ledger.asterAccounts} evmWallets={data.evmWallets} now={now} writer={writer} opened={connecting} onOpen={setConnecting} onExpired={onExpired} onVarSessionChanged={onVarSessionChanged} /></Suspense></LazyBoundary>}
           <footer className="page-footer">{VIEW_DESCRIPTIONS[view]} · {data.ledger.dataKind === 'example' ? '示例账本 · 尚未导入原表' : '源自《资产统计.xlsx》'} · 起始持仓 {data.ledger.baselineDate} · 自 {data.ledger.startedAt} 开始更新</footer>
         </Fragment>}
     </div>
@@ -335,25 +336,28 @@ function CultivationBar({ cny, partial }: { cny: number; partial: boolean }) {
   </section>;
 }
 
-function Overview({ data, history, chart, version, example, writer, onWithdrawals, onConnect, onExpired }: { data: LoadedLedger; history: AssetHistoryView | null; chart: ReactNode; version: string; example: ReactNode; writer: Writer; onWithdrawals: () => void; onConnect: (exchange: CardExchange | 'aster') => void; onExpired: () => void }) {
+function Overview({ data, now, history, chart, version, example, writer, onWithdrawals, onConnect, onExpired }: { data: LoadedLedger; now: number; history: AssetHistoryView | null; chart: ReactNode; version: string; example: ReactNode; writer: Writer; onWithdrawals: () => void; onConnect: (exchange: CardExchange | 'aster') => void; onExpired: () => void }) {
   const [filter, setFilter] = useState<Filter>('all');
   const [editing, setEditing] = useState<string | null>(null), [fxOpen, setFxOpen] = useState(false);
   // The original row: the table shows recorded withdrawals merged in, the edit changes what the ledger stores.
   const edited = editing ? data.ledger.assets.find(row => row.id === editing) ?? null : null;
-  const edit = (asset: Asset) => {
+  const edit = useCallback((asset: Asset) => {
     if (!data.ledger.assets.some(row => row.id === asset.id)) { onWithdrawals(); return; }
     writer.clear(); setFxOpen(false); setEditing(asset.id);
-  };
+  }, [data.ledger.assets, onWithdrawals, writer]);
   const { ledger, summary } = data, { measures, valuation } = summary;
-  const now = Date.now(), fx = fxView(ledger.fxStatus, now);
+  const fx = useMemo(() => fxView(ledger.fxStatus, now), [ledger.fxStatus, now]);
   const pending = Object.entries(ledger.connections).filter(([name, item]) => name !== 'bitget' && !item.configured).length;
-  const rows = data.rows.filter(asset => filter === 'all' || (filter === 'manual' ? asset.mode === 'manual' : asset.mode !== 'manual'));
+  const rows = useMemo(
+    () => data.rows.filter(asset => filter === 'all' || (filter === 'manual' ? asset.mode === 'manual' : asset.mode !== 'manual')),
+    [data.rows, filter],
+  );
   const details = useRef<HTMLElement>(null);
-  const openDetails = () => {
+  const openDetails = useCallback(() => {
     setFilter('all');
     details.current?.focus({ preventScroll: true });
     details.current?.scrollIntoView({ block: 'start' });
-  };
+  }, []);
   return <>
     {example}
     <div className="overview-grid overview-charts">
@@ -397,14 +401,18 @@ function Overview({ data, history, chart, version, example, writer, onWithdrawal
 }
 
 /** The workbench's renderTable: `current` is the live ledger (marks, status, detail); a recorded period shows the bare rows. */
-function AssetTable({ assets, current, now, data, busy = false, onEdit }: { assets: Asset[]; current: boolean; now: number; data?: LoadedLedger; busy?: boolean; onEdit?: (asset: Asset) => void }) {
+const AssetTable = memo(function AssetTable({ assets, current, now, data, busy = false, onEdit }: { assets: Asset[]; current: boolean; now: number; data?: LoadedLedger; busy?: boolean; onEdit?: (asset: Asset) => void }) {
   const [detail, setDetail] = useState<string | null>(null);
+  const originalById = useMemo(
+    () => new Map((data?.ledger.assets ?? []).map(row => [row.id, row])),
+    [data],
+  );
   const columns = current ? 7 : 5;
   return <div data-slot="table-container"><table data-slot="table">
     <thead data-slot="table-header"><tr data-slot="table-row"><th data-slot="table-head">项目 / 资产</th><th data-slot="table-head">类型</th><th data-slot="table-head" className="numeric">数量</th><th data-slot="table-head" className="numeric">单价 / USD</th><th data-slot="table-head" className="numeric">估值 / USD</th>{current ? <><th data-slot="table-head">数据来源 / 更新时间</th><th data-slot="table-head" className="numeric">操作</th></> : null}</tr></thead>
     <tbody data-slot="table-body">{assets.map(a => {
       const label = current ? badge(a, now) : '', stale = current && staleRow(a, label), open = detail === a.id && !!a.details;
-      const original = data?.ledger.assets.find(row => row.id === a.id);
+      const original = originalById.get(a.id);
       return <Fragment key={a.id}>
         <tr data-slot="table-row" className={stale ? 'stale-row' : undefined}>
           <td data-slot="table-cell"><div className="asset-cell">{current && isExchangeMode(a.mode) ? <span className={'exchange-mark ' + a.mode} aria-hidden="true">{EXCHANGE_NAMES[a.mode][0]}</span> : null}<div><strong className="asset-name">{a.project}</strong>
@@ -426,7 +434,7 @@ function AssetTable({ assets, current, now, data, busy = false, onEdit }: { asse
       </Fragment>;
     })}</tbody>
   </table></div>;
-}
+});
 
 function AccountDetail({ asset }: { asset: Asset }) {
   const [account, amount] = detailHeads(asset.mode);

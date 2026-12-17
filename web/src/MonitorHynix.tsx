@@ -10,7 +10,8 @@ import { DualLegMonitorPanel } from './MonitorOil.tsx';
 // the hub, where its top bar is hidden; the exchange comparison (M-2c) sits under the chart, the settled funding (M-2d)
 // under it, sharing the chart's range.
 const QUOTE_PATH = '/api/monitor/hynix/quote';
-const money = (v: number | undefined) => v === undefined ? '—' : new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(v);
+const usdFormat = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const money = (v: number | undefined) => v === undefined ? '—' : usdFormat.format(v);
 const percent = (v: number | undefined) => v === undefined ? '—' : `${v > 0 ? '+' : ''}${v.toFixed(2)}%`;
 const signedMoney = (v: number | undefined) => v === undefined ? '—' : `${v > 0 ? '+' : v < 0 ? '−' : ''}${money(Math.abs(v))}`;
 const hynixStat = (point: Point) => point.premium;

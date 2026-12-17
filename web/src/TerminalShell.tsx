@@ -4,7 +4,7 @@ import {
   PanelLeftOpen, Percent, Plus, Scale, ScrollText, Server, Settings2, ShieldCheck, Sigma,
   SlidersHorizontal, Wallet, Waves, X, Zap, type LucideIcon,
 } from 'lucide-react';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { Route } from './route.ts';
 import { UpdateStatus } from './UpdateStatus.tsx';
 import { navEntries, tabHref, workspaceGroups, workspaceLabels, type NavEntry, type WorkspaceId } from './workspace-nav.ts';
@@ -26,7 +26,7 @@ type DockProps = { route: Route; available: ReadonlySet<NavEntry> };
 type PageTab = { page: NavEntry; href: string };
 
 /** One shortcut per module, including the last visited subroute. Never render inactive desks. */
-function OpenPages({ route, available }: DockProps) {
+const OpenPages = memo(function OpenPages({ route, available }: DockProps) {
   const { page } = route;
   const href = tabHref(route);
   const [tabs, setTabs] = useState<PageTab[]>(() => [{ page, href }]);
@@ -72,7 +72,7 @@ function OpenPages({ route, available }: DockProps) {
       </div>;
     })}
   </nav>;
-}
+});
 
 type Props = DockProps & {
   onExpired: () => void; tokenNotice: string | null;
@@ -82,32 +82,17 @@ type Props = DockProps & {
 };
 type MenuSection = WorkspaceId | 'all';
 
-export function TerminalShell({ route, available, tokenNotice, optionsNotice = null, onExpired, statusBar, children }: Props) {
-  const groups = workspaceGroups(available);
-  const [compact, setCompact] = useState(compactByDefault);
-  const [menu, setMenu] = useState<MenuSection | null>(null);
+const TerminalSidebar = memo(function TerminalSidebar({
+  groups, route, compact, activeSection, tokenNotice, optionsNotice, onExpired,
+  toggleSidebar, closeMenu, show, setMenu,
+}: {
+  groups: ReturnType<typeof workspaceGroups>; route: Route; compact: boolean; activeSection: MenuSection | null;
+  tokenNotice: string | null; optionsNotice: string | null; onExpired: () => void;
+  toggleSidebar: () => void; closeMenu: () => void; show: (section: MenuSection, trigger: HTMLElement) => void;
+  setMenu: (section: MenuSection | null) => void;
+}) {
   const sidebar = useRef<HTMLElement>(null);
-  const opener = useRef<HTMLElement | null>(null);
   const current = navEntries[route.page];
-  const closeMenu = useCallback(() => {
-    setMenu(null);
-    opener.current?.focus({ preventScroll: true });
-    opener.current = null;
-  }, []);
-  function toggleSidebar() {
-    setMenu(null);
-    setCompact(!compact);
-    try { localStorage.setItem(SIDEBAR_KEY, compact ? '0' : '1'); } catch { /* unavailable storage */ }
-  }
-  function show(section: MenuSection, trigger: HTMLElement) {
-    if (menu === section) { closeMenu(); return; }
-    opener.current = trigger;
-    setMenu(section);
-  }
-  const activeSection = menu && (menu === 'all' || groups.some(group => group.id === menu)) ? menu : null;
-  useEffect(() => {
-    if (menu && !activeSection) closeMenu();
-  }, [menu, activeSection, closeMenu]);
   useEffect(() => {
     if (!activeSection) return;
     const drawer = matchMedia(MOBILE);
@@ -133,64 +118,124 @@ export function TerminalShell({ route, available, tokenNotice, optionsNotice = n
       window.removeEventListener('hashchange', closeMenu);
     };
   }, [activeSection, closeMenu]);
+  return <aside ref={sidebar} className={`sidebar${activeSection ? ' open' : ''}`}>
+    <div className="sidebar-head">
+      <button type="button" className="sidebar-toggle" aria-label={compact ? '展开侧栏' : '收起侧栏'} title={compact ? '展开侧栏' : '收起侧栏'} onClick={toggleSidebar}>
+        <BrandMark />{compact ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
+      </button>
+      <strong>统一交易平台</strong>
+      <button className="close-drawer" type="button" onClick={closeMenu} aria-label="收起导航"><X size={20} /></button>
+    </div>
+    <div className="workspace-rail" role="navigation" aria-label="工作区">
+      {groups.map(group => {
+        const [sectionName, SectionIcon] = RAIL[group.id];
+        const single = group.entries.length === 1 ? group.entries[0] : null;
+        const Icon = single ? ICONS[single] : SectionIcon;
+        const label = single === 'daily-report' ? '日报' : single === 'news' ? '快讯'
+          : single === 'var-screener' ? '筛选' : single === 'token-regime' ? '研判' : sectionName;
+        const contents = <><Icon size={21} aria-hidden="true" />{label}{(group.id === 'system' && tokenNotice || group.id === 'options' && optionsNotice) && <span className="nav-dot" data-nav-dot={group.id} />}</>;
+        const hint = group.id === 'options' && optionsNotice ? ' · ' + optionsNotice : '';
+        const cls = current.workspace === group.id ? 'rail-item active' : 'rail-item';
+        return single ? <a key={group.id} className={cls} href={navEntries[single].href} title={navEntries[single].text + hint}
+          aria-label={navEntries[single].text + hint} aria-current={route.page === single ? 'page' : undefined} onClick={closeMenu}>{contents}</a>
+          : <button type="button" className={cls} key={group.id} title={group.label + hint} aria-label={group.label + hint} aria-expanded={activeSection === group.id}
+            aria-controls="module-list" onClick={e => show(group.id, e.currentTarget)}>{contents}</button>;
+      })}
+    </div>
+    <div className="module-drawer" id="module-list">
+      {activeSection && <div className="drawer-heading">
+        <strong>{activeSection === 'all' ? '全部模块' : workspaceLabels[activeSection]}</strong>
+        <button type="button" onClick={closeMenu} aria-label="收起模块列表"><X size={16} /></button>
+      </div>}
+      <nav aria-label="主导航">
+        {groups.filter(group => !activeSection || activeSection === 'all' || activeSection === group.id).map(group =>
+          <div className="nav-group" role="group" aria-label={group.label} key={group.id}>
+            <div className="nav-label" aria-hidden="true">{group.label}</div>
+            {group.entries.map(entry => {
+              const Icon = ICONS[entry], active = entry === route.page;
+              const notice = entry === 'settings' ? tokenNotice : entry === 'options' ? optionsNotice : null;
+              return <a key={entry} href={navEntries[entry].href} title={navEntries[entry].text} className={`nav-item${active ? ' active' : ''}`}
+                aria-current={active ? 'page' : undefined} onClick={activeSection ? closeMenu : undefined}>
+                <Icon size={16} aria-hidden="true" />
+                <span className="nav-text">{navEntries[entry].text}{notice && <small className="nav-notice" {...(entry === 'settings' ? { 'data-read-token-nav': true } : { 'data-options-ai-nav': true })}>{notice}</small>}</span>
+              </a>;
+            })}
+          </div>)}
+      </nav>
+      {activeSection && activeSection !== 'all' && <button type="button" className="all-modules" onClick={() => setMenu('all')}>
+        <LayoutGrid size={16} />全部模块<ChevronRight size={15} />
+      </button>}
+    </div>
+    <div className="sidebar-update"><UpdateStatus onExpired={onExpired} onOpen={activeSection ? closeMenu : undefined} /></div>
+  </aside>;
+});
 
+const TerminalMobileQuick = memo(function TerminalMobileQuick({
+  route, available, activeSection, tokenNotice, optionsNotice, show,
+}: {
+  route: Route; available: ReadonlySet<NavEntry>; activeSection: MenuSection | null;
+  tokenNotice: string | null; optionsNotice: string | null;
+  show: (section: MenuSection, trigger: HTMLElement) => void;
+}) {
+  const current = navEntries[route.page];
   const shortLink = (page: NavEntry, name: string) => {
     if (!available.has(page)) return null;
     const Icon = ICONS[page];
     return <a href={navEntries[page].href} aria-current={route.page === page ? 'page' : undefined}><Icon size={20} aria-hidden="true" />{name}</a>;
   };
+  return <nav className="mobile-quick" aria-label="快捷导航">
+    {shortLink('asset', '资产')}
+    {shortLink('monitor', '行情')}
+    <button type="button" aria-expanded={activeSection === 'trading'} className={current.workspace === 'trading' ? 'active' : ''} onClick={e => show('trading', e.currentTarget)}><ArrowLeftRight size={20} />交易</button>
+    {shortLink('positions', '持仓')}
+    {!available.has('asset') && shortLink('status', '状态')}
+    <button type="button" aria-expanded={activeSection === 'all'} onClick={e => show('all', e.currentTarget)}><LayoutGrid size={19} />更多{(tokenNotice || optionsNotice) && <span className="nav-dot" />}</button>
+  </nav>;
+});
+
+export function TerminalShell({ route, available, tokenNotice, optionsNotice = null, onExpired, statusBar, children }: Props) {
+  const groups = useMemo(() => workspaceGroups(available), [available]);
+  const [compact, setCompact] = useState(compactByDefault);
+  const [menu, setMenu] = useState<MenuSection | null>(null);
+  const opener = useRef<HTMLElement | null>(null);
+  const menuRef = useRef<MenuSection | null>(null);
+  menuRef.current = menu;
+  const current = navEntries[route.page];
+  const closeMenu = useCallback(() => {
+    setMenu(null);
+    opener.current?.focus({ preventScroll: true });
+    opener.current = null;
+  }, []);
+  const toggleSidebar = useCallback(() => {
+    setMenu(null);
+    setCompact(prev => {
+      const next = !prev;
+      try { localStorage.setItem(SIDEBAR_KEY, next ? '1' : '0'); } catch { /* unavailable storage */ }
+      return next;
+    });
+  }, []);
+  const show = useCallback((section: MenuSection, trigger: HTMLElement) => {
+    if (menuRef.current === section) {
+      setMenu(null);
+      opener.current?.focus({ preventScroll: true });
+      opener.current = null;
+      return;
+    }
+    opener.current = trigger;
+    setMenu(section);
+  }, []);
+  const activeSection = menu && (menu === 'all' || groups.some(group => group.id === menu)) ? menu : null;
+  useEffect(() => {
+    if (menu && !activeSection) closeMenu();
+  }, [menu, activeSection, closeMenu]);
+
   return <div className={`app-shell${compact ? ' sidebar-collapsed' : ''}`}>
     {activeSection && <button className="nav-backdrop" type="button" tabIndex={-1} aria-label="关闭导航" onClick={closeMenu} />}
-    <aside ref={sidebar} className={`sidebar${activeSection ? ' open' : ''}`}>
-      <div className="sidebar-head">
-        <button type="button" className="sidebar-toggle" aria-label={compact ? '展开侧栏' : '收起侧栏'} title={compact ? '展开侧栏' : '收起侧栏'} onClick={toggleSidebar}>
-          <BrandMark />{compact ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
-        </button>
-        <strong>统一交易平台</strong>
-        <button className="close-drawer" type="button" onClick={closeMenu} aria-label="收起导航"><X size={20} /></button>
-      </div>
-      <div className="workspace-rail" role="navigation" aria-label="工作区">
-        {groups.map(group => {
-          const [sectionName, SectionIcon] = RAIL[group.id];
-          const single = group.entries.length === 1 ? group.entries[0] : null;
-          const Icon = single ? ICONS[single] : SectionIcon;
-          const label = single === 'daily-report' ? '日报' : single === 'news' ? '快讯'
-            : single === 'var-screener' ? '筛选' : single === 'token-regime' ? '研判' : sectionName;
-          const contents = <><Icon size={21} aria-hidden="true" />{label}{(group.id === 'system' && tokenNotice || group.id === 'options' && optionsNotice) && <span className="nav-dot" data-nav-dot={group.id} />}</>;
-          const hint = group.id === 'options' && optionsNotice ? ' · ' + optionsNotice : '';
-          const cls = current.workspace === group.id ? 'rail-item active' : 'rail-item';
-          return single ? <a key={group.id} className={cls} href={navEntries[single].href} title={navEntries[single].text + hint}
-            aria-label={navEntries[single].text + hint} aria-current={route.page === single ? 'page' : undefined} onClick={closeMenu}>{contents}</a>
-            : <button type="button" className={cls} key={group.id} title={group.label + hint} aria-label={group.label + hint} aria-expanded={activeSection === group.id}
-              aria-controls="module-list" onClick={e => show(group.id, e.currentTarget)}>{contents}</button>;
-        })}
-      </div>
-      <div className="module-drawer" id="module-list">
-        {activeSection && <div className="drawer-heading">
-          <strong>{activeSection === 'all' ? '全部模块' : workspaceLabels[activeSection]}</strong>
-          <button type="button" onClick={closeMenu} aria-label="收起模块列表"><X size={16} /></button>
-        </div>}
-        <nav aria-label="主导航">
-          {groups.filter(group => !activeSection || activeSection === 'all' || activeSection === group.id).map(group =>
-            <div className="nav-group" role="group" aria-label={group.label} key={group.id}>
-              <div className="nav-label" aria-hidden="true">{group.label}</div>
-              {group.entries.map(entry => {
-                const Icon = ICONS[entry], active = entry === route.page;
-                const notice = entry === 'settings' ? tokenNotice : entry === 'options' ? optionsNotice : null;
-                return <a key={entry} href={navEntries[entry].href} title={navEntries[entry].text} className={`nav-item${active ? ' active' : ''}`}
-                  aria-current={active ? 'page' : undefined} onClick={activeSection ? closeMenu : undefined}>
-                  <Icon size={16} aria-hidden="true" />
-                  <span className="nav-text">{navEntries[entry].text}{notice && <small className="nav-notice" {...(entry === 'settings' ? { 'data-read-token-nav': true } : { 'data-options-ai-nav': true })}>{notice}</small>}</span>
-                </a>;
-              })}
-            </div>)}
-        </nav>
-        {activeSection && activeSection !== 'all' && <button type="button" className="all-modules" onClick={() => setMenu('all')}>
-          <LayoutGrid size={16} />全部模块<ChevronRight size={15} />
-        </button>}
-      </div>
-      <div className="sidebar-update"><UpdateStatus onExpired={onExpired} onOpen={activeSection ? closeMenu : undefined} /></div>
-    </aside>
+    <TerminalSidebar
+      groups={groups} route={route} compact={compact} activeSection={activeSection}
+      tokenNotice={tokenNotice} optionsNotice={optionsNotice} onExpired={onExpired}
+      toggleSidebar={toggleSidebar} closeMenu={closeMenu} show={show} setMenu={setMenu}
+    />
     <div className="workspace">
       <header className="topbar">
         <div className="breadcrumb">
@@ -208,14 +253,10 @@ export function TerminalShell({ route, available, tokenNotice, optionsNotice = n
       </header>
       {children}
     </div>
-    <nav className="mobile-quick" aria-label="快捷导航">
-      {shortLink('asset', '资产')}
-      {shortLink('monitor', '行情')}
-      <button type="button" aria-expanded={activeSection === 'trading'} className={current.workspace === 'trading' ? 'active' : ''} onClick={e => show('trading', e.currentTarget)}><ArrowLeftRight size={20} />交易</button>
-      {shortLink('positions', '持仓')}
-      {!available.has('asset') && shortLink('status', '状态')}
-      <button type="button" aria-expanded={activeSection === 'all'} onClick={e => show('all', e.currentTarget)}><LayoutGrid size={19} />更多{(tokenNotice || optionsNotice) && <span className="nav-dot" />}</button>
-    </nav>
+    <TerminalMobileQuick
+      route={route} available={available} activeSection={activeSection}
+      tokenNotice={tokenNotice} optionsNotice={optionsNotice} show={show}
+    />
   </div>;
 }
 

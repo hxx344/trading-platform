@@ -8,7 +8,7 @@ import {
 import type { DeskStrategyMode, PaneRefreshRef, RfqAccepted, RfqQuote, RfqStatus, RfqView } from './options-types.ts';
 import { tradeRequestWritePath } from '../../src/trade-request.ts';
 import { confirmedDomainTrade, hasPendingDomainTrade, scopedStopQuestion, submitDomainTrade } from './domain-trade-requests.ts';
-import { useLiveResource } from './use-live-resource.ts';
+import { startCoarseClock, useLiveResource } from './use-live-resource.ts';
 
 // 组合询价 (G2c) follows the workbench Greeks page's RFQ tab (modules/greeks/app/static/index.html and app.js renderRfq,
 // 2f0593d): status, create and cancel, the RFQ's id, type, expiry and quote count, then each market maker's quote
@@ -76,8 +76,7 @@ function ExecuteDialog({ selected, view, offset, changed, blocked, error, sendin
   }, [selected]);
   useEffect(() => {
     if (!selected) return;
-    const timer = setInterval(() => setTick(value => value + 1), 1_000);
-    return () => clearInterval(timer);
+    return startCoarseClock(1_000, () => setTick(value => value + 1));
   }, [selected]);
   const quote = selected?.quote;
   const left = quote ? quoteSecondsLeft(quote, Date.now() + offset) : 0;

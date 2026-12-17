@@ -1,3 +1,4 @@
+import { memo, useMemo } from 'react';
 import { ChevronRight } from 'lucide-react';
 import { knownAssetValue } from '../../src/asset/asset-values.ts';
 import type { Asset } from '../../src/asset/types.ts';
@@ -49,9 +50,11 @@ function tiles(holdings: Holding[], total: number) {
   });
 }
 
-export function AssetComposition({ assets, now, onDetails }: { assets: Asset[]; now: number; onDetails: () => void }) {
-  const { holdings, total, missing, stale, negative } = composition(assets, now);
-  const items = tiles(holdings, total);
+export const AssetComposition = memo(function AssetComposition({ assets, now, onDetails }: { assets: Asset[]; now: number; onDetails: () => void }) {
+  const { items, missing, stale, negative } = useMemo(() => {
+    const comp = composition(assets, now);
+    return { ...comp, items: tiles(comp.holdings, comp.total) };
+  }, [assets, now]);
   return <section className="panel asset-composition" aria-label="持仓构成">
     <div className="panel-h"><h2>持仓构成</h2><span className="panel-h-right">{negative < 0 ? '仅正估值' : '实际持有'} · 不含出金</span></div>
     {missing || stale || negative < 0 ? <p className="allocation-note warn-text">
@@ -81,4 +84,4 @@ export function AssetComposition({ assets, now, onDetails }: { assets: Asset[]; 
       </tr>)}</tbody>
     </table> : null}
   </section>;
-}
+});

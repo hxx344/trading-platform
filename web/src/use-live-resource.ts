@@ -168,16 +168,8 @@ export function attachCoarseClock(
   };
 }
 
-/** Coarse local clock for memoized pages so time-based staleness updates without riding the 2s shell poll. */
-export function useCoarseNow(intervalMs: number, syncAt?: number | null): number {
-  const [now, setNow] = useState(() => Date.now());
-  const prevSync = useRef(syncAt);
-  useEffect(() => {
-    if (prevSync.current === syncAt) return;
-    prevSync.current = syncAt;
-    if (syncAt !== undefined && syncAt !== null) setNow(Date.now());
-  }, [syncAt]);
-  useEffect(() => attachCoarseClock(intervalMs, setNow, {
+export function startCoarseClock(intervalMs: number, onTick: (now: number) => void): () => void {
+  return attachCoarseClock(intervalMs, onTick, {
     now: () => Date.now(),
     hidden: () => typeof document !== 'undefined' && document.hidden,
     setTimer: (callback, ms) => setInterval(callback, ms),
@@ -190,7 +182,19 @@ export function useCoarseNow(intervalMs: number, syncAt?: number | null): number
         window.removeEventListener('pageshow', onPageshow);
       };
     },
-  }), [intervalMs]);
+  });
+}
+
+/** Coarse local clock for memoized pages so time-based staleness updates without riding the 2s shell poll. */
+export function useCoarseNow(intervalMs: number, syncAt?: number | null): number {
+  const [now, setNow] = useState(() => Date.now());
+  const prevSync = useRef(syncAt);
+  useEffect(() => {
+    if (prevSync.current === syncAt) return;
+    prevSync.current = syncAt;
+    if (syncAt !== undefined && syncAt !== null) setNow(Date.now());
+  }, [syncAt]);
+  useEffect(() => startCoarseClock(intervalMs, setNow), [intervalMs]);
   return now;
 }
 

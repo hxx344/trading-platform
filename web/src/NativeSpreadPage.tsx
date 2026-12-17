@@ -1,5 +1,5 @@
 import { ArrowLeftRight, ChevronDown, CircleAlert, KeyRound, RefreshCw } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { VENUES, VENUE_NAMES, type Venue } from '../../src/contracts.ts';
 import { NATIVE_PORTFOLIO_READ_MS, spreadPercent, type NativePair, type NativeTicket } from '../../src/native-contracts.ts';
 import type { NativeAccountPortfolioView, NativePortfolioView, NativeSpreadPositionPair } from '../../src/dual-leg/native-portfolio.ts';
@@ -80,7 +80,7 @@ function orderText(ticket: NativeTicket) {
     + (rule ? `${nativeFundingSummary(rule)}，最多 ${rule.rounds} 轮。发出首腿前按两所报价核对每腿开仓上限 ${rule.maxLegUsdt} U。首腿成交后的市价对冲可能超过此额度。` : ticket.action === 'open' ? '两腿开仓。' : '两腿只减仓。');
 }
 
-function OverviewStrip({ portfolio }: { portfolio: NativePortfolioView }) {
+const OverviewStrip = memo(function OverviewStrip({ portfolio }: { portfolio: NativePortfolioView }) {
   const { summary } = portfolio;
   const currencySummary = summary.byCurrency.map(item =>
     `${balanceCurrencyLabel(item.currency)} 权益 ${formatNativeMoney(item.equity)}${item.available !== null ? ` · 可用 ${formatNativeMoney(item.available)}` : ''}`
@@ -117,9 +117,9 @@ function OverviewStrip({ portfolio }: { portfolio: NativePortfolioView }) {
         </div>
       </div>
   </section>;
-}
+});
 
-function AssetsPanel({ portfolio, stale, now }: { portfolio: NativePortfolioView; stale: boolean; now: number }) {
+const AssetsPanel = memo(function AssetsPanel({ portfolio, stale, now }: { portfolio: NativePortfolioView; stale: boolean; now: number }) {
   const maxAgeMs = 2 * portfolio.readEveryMs + portfolio.timeoutMs;
   const { accounts } = portfolio;
   return <section className="trading-panel native-portfolio-panel" aria-labelledby="native-assets-title">
@@ -200,19 +200,23 @@ function AssetsPanel({ portfolio, stale, now }: { portfolio: NativePortfolioView
     </> : <p className="trading-footnote">尚未绑定原生执行账户。<a href="#/settings">设置 → 从工作台导入 → 原油执行账户</a>，或在上方配置 Variational 会话、Hyperliquid（含 XYZ）、Aster、Bitget、Gate、Lighter 或 Lighter RH 账户</p>}
     <p className="trading-footnote">资产包含同账户下所有合约的共享保证金（如原油、海力士、金油及人工持仓）。OKX、Bybit 与 Binance 联合/组合保证金总权益按 USD 估值，Binance 普通单币与 Aster、Bitget、Gate 按 USDT，Variational、Hyperliquid（主盘与股票盘合计）、Hyperliquid XYZ 与 Lighter 按 USDC，Lighter RH 按 USDG，互不混加。</p>
   </section>;
-}
+});
 
-function PositionsPanel({ portfolio, stale, now, formLocked, onPrefillClose, onExpired }: {
+const PositionsPanel = memo(function PositionsPanel({ portfolio, stale, now, formLocked, onPrefillClose, onExpired }: {
   portfolio: NativePortfolioView; stale: boolean; now: number; formLocked: boolean;
   onPrefillClose: (pair: NativeSpreadPositionPair) => void; onExpired: () => void;
 }) {
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const maxAgeMs = 2 * portfolio.readEveryMs + portfolio.timeoutMs;
   const { accounts, pairs, legs, unmatched, summary } = portfolio;
   const fundingPath = nativeFundingPath(pairs);
   const funding = useLiveResource<NativeSpreadFunding>(fundingPath ?? '/api/native-spread/funding', {
     intervalMs: 30_000, timeoutMs: 20_000, enabled: fundingPath !== null, onExpired,
   });
-  const fundingByKey = new Map<string, NativePairFunding>((funding.data?.pairs ?? []).map(item => [`${item.symbol}:${item.longVenue}:${item.shortVenue}`, item]));
+  const fundingByKey = useMemo(
+    () => new Map<string, NativePairFunding>((funding.data?.pairs ?? []).map(item => [`${item.symbol}:${item.longVenue}:${item.shortVenue}`, item])),
+    [funding.data],
+  );
   const accountCoverage = (account: NativeAccountPortfolioView) => {
     const read = nativeReadState(account.positions, stale, now, maxAgeMs);
     return <div key={`${account.venue}:${account.accountId}`}>
@@ -403,9 +407,9 @@ function PositionsPanel({ portfolio, stale, now, formLocked, onPrefillClose, onE
         </div>
       </> : null}
 
-      {legs.length ? <details className="native-raw-details">
+      {legs.length ? <details className="native-raw-details" onToggle={e => setDetailsOpen(e.currentTarget.open)}>
         <summary><ChevronDown size={15} aria-hidden="true" /><span>各账户持仓明细（{legs.length} 条 · OKX 张数已按合约面值换算）</span></summary>
-        <div className="trading-position-scroll">
+        {detailsOpen ? <div className="trading-position-scroll">
           <table className="trading-position-table native-table-wide" aria-label="各账户持仓明细">
             <thead>
               <tr>
@@ -468,11 +472,11 @@ function PositionsPanel({ portfolio, stale, now, formLocked, onPrefillClose, onE
               </tr>;
             })}</tbody>
           </table>
-        </div>
+        </div> : null}
       </details> : <p className="trading-footnote">{summary.complete ? '当前无加密或股票/ETF 永续持仓（原油 CL/BZ 与金油 XAU 持仓请在对应专页查看）。' : '正在读取持仓或部分账户读取失败，暂不能确认空仓。'}</p>}
     </> : <p className="trading-footnote">没有绑定原生执行账户。</p>}
   </section>;
-}
+});
 
 function Ticket({
   form,
@@ -837,14 +841,22 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
   });
   const dialog = useDialogGuard();
   const refresh = desk.refresh;
+  const staleStatus = !desk.data || !!desk.error || desk.status === 'offline' || desk.status === 'paused';
   const accepted = useCallback((id: string | null) => {
     if (id === null) setForm(prev => resetNativeRepeat(prev.openStrategy === 'sustained-30s' ? { ...prev, openStrategy: 'immediate' } : prev));
     track(id);
     void refresh();
   }, [refresh]);
 
+  const fundingMode = Boolean(form.funding);
+  const triggerClosePrefill = useCallback((target: NativeSpreadPositionPair) => {
+    if (formLocked || fundingMode || staleStatus) return;
+    setFormSynced(prev => prefillNativeClose(prev, target));
+    setPrefillNonce(n => n + 1);
+  }, [formLocked, fundingMode, staleStatus, setFormSynced]);
+
   if (!desk.data) return <StatePanel kind={desk.error ? 'error' : 'loading'} title={desk.error?.message ?? '正在读取原生执行账户…'} />;
-  const state = desk.data, stale = !!desk.error || desk.status === 'offline' || desk.status === 'paused';
+  const state = desk.data, stale = staleStatus;
   const portfolio = state.portfolio ?? emptyPortfolio;
   const now = portfolio.now;
   const pastJob = tracked && !listed && historical.data?.id === tracked && historical.data.market === 'native' ? historical.data : null;
@@ -865,11 +877,6 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
       if (dialog.isAlive()) setRefreshing(false);
     }
   }
-  const triggerClosePrefill = (target: NativeSpreadPositionPair) => {
-    if (formLocked || form.funding || stale) return;
-    setFormSynced(prev => prefillNativeClose(prev, target));
-    setPrefillNonce(n => n + 1);
-  };
 
   async function stop(rule: RuleView, closeOnly = false) {
     const label = closeOnly ? '只平不开' : '停止规则';

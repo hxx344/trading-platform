@@ -7,7 +7,7 @@ import {
 import { supportsFundingHistory } from '../../src/vendor/exchange-funding-history.mjs';
 import { FundingHistoryPanel, utc, type FundingHistorySelection } from './MonitorFundingHistory.tsx';
 import { VariationalSessionForm } from './MonitorVariationalSession.tsx';
-import { useLiveResource } from './use-live-resource.ts';
+import { useCoarseNow, useLiveResource } from './use-live-resource.ts';
 import { displayExchangeQuote, exchangeQuoteRetention } from './monitor-display.ts';
 import type { VenueSpreads } from './monitor-related.ts';
 
@@ -30,7 +30,7 @@ const settlement = (leg: ExchangeLeg) => leg.nextFundingAt ? `${utc(leg.nextFund
 const readable = (error: Error | null, kept: boolean) => !error ? '' : /[一-鿿]/.test(error.message) ? error.message : kept ? '本轮更新失败，保留上次数据' : '读取失败，稍后自动重试';
 
 export const ExchangeComparison = memo(function ExchangeComparison({ market, onExpired, onSpreads }: { market: SpreadMarket; onExpired: () => void; onSpreads?: (spreads: VenueSpreads) => void }) {
-  const [now, setNow] = useState(() => Date.now());
+  const now = useCoarseNow(5_000);
   const [states, setStates] = useState<Partial<Record<Exchange, RowState>>>({});
   const [refreshing, setRefreshing] = useState(false);
   const refreshers = useRef(new Map<Exchange, () => Promise<void>>());
@@ -46,7 +46,6 @@ export const ExchangeComparison = memo(function ExchangeComparison({ market, onE
     historyTrigger.current?.focus({ preventScroll: true });
     historyTrigger.current?.scrollIntoView({ block: 'nearest', behavior: 'auto' });
   };
-  useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 5000); return () => clearInterval(timer); }, []);
   const report = useCallback((exchange: Exchange, state: RowState) => setStates(previous => ({ ...previous, [exchange]: state })), []);
   const register = useCallback((exchange: Exchange, refresh: (() => Promise<void>) | null) => { if (refresh) refreshers.current.set(exchange, refresh); else refreshers.current.delete(exchange); }, []);
   const refresh = () => {

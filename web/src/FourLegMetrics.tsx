@@ -1,11 +1,11 @@
 // The four-leg funding and spread lines on the oil page (docs/oil.md 14.1). Funding reads the monitor's per-venue oil quotes,
 // the same path, timeout and check as the monitor's exchange comparison, so both pages share one read when open together.
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback } from 'react';
 import { EXCHANGE_REFRESH_MS, supportsExchange, validateExchangeQuote, type Exchange, type ExchangeQuote } from '../../src/vendor/exchange-comparison.mjs';
 import { ApiError } from './api.ts';
 import { fourLegFunding, fourLegSpread, type FourLegFunding, type FundingLeg, type FundingRead, type SpreadLeg } from './four-leg-metrics.ts';
 import { displayExchangeQuote, exchangeQuoteRetention } from './monitor-display.ts';
-import { useLiveResource } from './use-live-resource.ts';
+import { useCoarseNow, useLiveResource } from './use-live-resource.ts';
 import { venueName } from './trading-shared.tsx';
 
 const READ_TIMEOUT_MS = 20_000;
@@ -30,8 +30,7 @@ function useFundingRead(venue: string, onExpired: () => void): FundingRead {
 function useFunding(legs: readonly FundingLeg[], onExpired: () => void): FourLegFunding {
   const first = legs[0]?.venue ?? '', second = legs.find(leg => leg.venue !== first)?.venue ?? first;
   const a = useFundingRead(first, onExpired), b = useFundingRead(second, onExpired);
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 5_000); return () => clearInterval(timer); }, []);
+  const now = useCoarseNow(5_000);
   return fourLegFunding(legs, venue => venue === first ? a : venue === second ? b : { quote: null, error: '' }, venueName, now);
 }
 

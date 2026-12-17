@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { memo, useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { CHAIN_ARB_MAX_IMPACT_BPS, VENUE_NAMES, type ChainArbVenue } from '../../src/chain-arb/model.ts';
 import { ALL_SCAN_VENUES, type BackgroundView } from '../../src/chain-arb/background-model.ts';
 import type { ScanRow, ScanView } from '../../src/chain-arb/scan-model.ts';
@@ -22,7 +22,7 @@ type Review = (form: ScanForm, row: ScanRow) => void;
 type Rate = 'spotFeeBps' | 'perpFeeBps';
 const rateLabels = { spotFeeBps: '现货单次费率（bp）', perpFeeBps: '永续单次费率（bp）' };
 
-function ScanTable({ rows, history, review }: { rows: VerifiedScanRow[]; history?: boolean; review: (row: ScanRow) => void }) {
+const ScanTable = memo(function ScanTable({ rows, history, review }: { rows: VerifiedScanRow[]; history?: boolean; review: (row: ScanRow) => void }) {
   return <div className="table-wrap"><table className="data chain-arb-ranking" aria-label={history ? '最近采样' : '有效机会'}>
     <thead><tr><th>币种 / 网络</th><th>交易所 / 路线</th><th aria-sort={history ? undefined : 'descending'}>预计净收益</th><th>模拟损耗</th>
       <th>买入 / 交易所均价（USDT）</th><th>链上 Gas（USDT）</th><th aria-sort={history ? 'descending' : undefined}>报价时间</th></tr></thead>
@@ -36,7 +36,7 @@ function ScanTable({ rows, history, review }: { rows: VerifiedScanRow[]; history
       <td className="num">{price.format(row.gasUsdt)}</td><td className="num">{clock(row.at)}</td>
     </tr>)}</tbody>
   </table></div>;
-}
+});
 
 export function LedgerConnectionHelp({ venues, assetEnabled }: { venues: ChainArbVenue[]; assetEnabled: boolean }) {
   if (!venues.length) return null;
@@ -120,13 +120,22 @@ export function ChainArbScan({ assetEnabled, onReview, onExpired }: { assetEnabl
   const [draft, setDraft] = useState<{ revision: number; form: BackgroundDraft } | null>(null);
   const [error, setError] = useState(''), [saving, setSaving] = useState(false), [saved, setSaved] = useState(false);
   const failure = readFailure(read), view = read.data?.view;
-  const { live, history, nextDeadline } = backgroundBands(read.data, !!failure || read.status === 'paused', performance.now());
-  const [, tick] = useState(0);
+  const pausedOrFailed = !!failure || read.status === 'paused';
+  const [bandTick, tick] = useState(0);
+  const { live, history, nextDeadline } = useMemo(
+    () => backgroundBands(read.data, pausedOrFailed, performance.now()),
+    [read.data, pausedOrFailed, bandTick],
+  );
   useEffect(() => {
     if (!Number.isFinite(nextDeadline)) return;
     const timer = setTimeout(() => tick(n => n + 1), Math.max(0, Math.ceil(nextDeadline - performance.now())));
     return () => clearTimeout(timer);
   }, [nextDeadline]);
+  const settingsRef = view?.settings;
+  const review = useCallback(
+    (row: ScanRow) => { if (settingsRef) onReview(venueScanForm(settingsRef, row.venue ?? 'gate'), row); },
+    [onReview, settingsRef],
+  );
   if (!view) return <StatePanel kind={failure ? 'error' : 'loading'} title={failure ? '无法读取后台扫描' : '正在读取后台扫描…'} detail={failure ?? undefined} />;
   const current = view, form = draft?.form ?? backgroundDraft(current.settings);
   const conflict = draft !== null && draft.revision !== current.revision;
@@ -154,7 +163,6 @@ export function ChainArbScan({ assetEnabled, onReview, onExpired }: { assetEnabl
       else await read.refresh();
     } finally { setSaving(false); }
   }
-  const review = (row: ScanRow) => onReview(venueScanForm(current.settings, row.venue ?? 'gate'), row);
   return <>
     <ScanSettings view={current} assetEnabled={assetEnabled} form={form} saving={saving} edit={edit} changed={draft !== null} conflict={conflict} saved={saved}
       apply={apply} reset={() => { setDraft(null); setError(''); setSaved(false); }} error={error} />

@@ -1,6 +1,6 @@
 import './options.css';
 import { m50SignalDay } from '../../src/options/m50-day.ts';
-import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { LazyBoundary } from './LazyBoundary.tsx';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
@@ -12,7 +12,7 @@ import { isCustomMode, type ChainRow, type CustomPreview, type CustomPreviewView
 import { tradeRequestWritePath } from '../../src/trade-request.ts';
 import { confirmedDomainTrade, hasPendingDomainTrade, scopedStopQuestion, submitDomainTrade } from './domain-trade-requests.ts';
 import { DomainTradeRecovery } from './DomainTradeRecovery.tsx';
-import { useLiveResource } from './use-live-resource.ts';
+import { startCoarseClock, useCoarseNow, useLiveResource } from './use-live-resource.ts';
 import type { PerformanceChoice } from './OptionsPerformance.tsx';
 import { useOptionsAiNotice } from './options-ai-resource.ts';
 
@@ -51,7 +51,16 @@ const GREEK_TEXT: Record<GreekName, (value: number) => string> = {
   gamma: value => value !== 0 && Math.abs(value) < 0.001 ? `${value > 0 ? '+' : ''}${value.toExponential(2)}` : fixed(value, 6),
   vega: value => fixed(value, 2), theta: value => fixed(value, 2),
 };
-const number = (value: number | null | undefined, digits = 2): string => value === null || value === undefined || !Number.isFinite(value) ? '--' : value.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+const usNumberFormats = new Map<number, Intl.NumberFormat>();
+const formatUs = (value: number, digits = 0): string => {
+  let fmt = usNumberFormats.get(digits);
+  if (!fmt) {
+    fmt = new Intl.NumberFormat('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+    usNumberFormats.set(digits, fmt);
+  }
+  return fmt.format(value);
+};
+const number = (value: number | null | undefined, digits = 2): string => value === null || value === undefined || !Number.isFinite(value) ? '--' : formatUs(value, digits);
 const marginLabel = (value: string | null | undefined): string => ({ REGULAR_MARGIN: '常规保证金', PORTFOLIO_MARGIN: '组合保证金', ISOLATED_MARGIN: '逐仓保证金' } as Record<string, string>)[value ?? ''] ?? value ?? 'UTA';
 
 /** A bar whose length is set by an SVG attribute: the page's CSP allows no style attributes. */
@@ -129,24 +138,39 @@ function ChainPanel({ market, marketStatus, marketReadError, expiries, viewingEx
   const [full, setFull] = useState(false);
   const rows = market?.rows ?? [];
   const customLegFull = manualCustom && customLegs.length >= 4;
-  const legSummary = manualCustom
-    ? {
-      text: customLegs.length ? `已选 ${customLegs.length}/4 腿 · BUY ${customLegs.filter(leg => leg.side === 'Buy').length} · SELL ${customLegs.filter(leg => leg.side === 'Sell').length}` : '自定义组合 · 点「买/卖」加腿',
-      sameExpiry: true,
-      otherExpiry: false,
-    }
-    : chainLegSummary(preview?.legs ?? [], preview?.expiry ?? null, viewingExpiry);
+  const legSummary = useMemo(
+    () => (manualCustom
+      ? {
+        text: customLegs.length ? `已选 ${customLegs.length}/4 腿 · BUY ${customLegs.filter(leg => leg.side === 'Buy').length} · SELL ${customLegs.filter(leg => leg.side === 'Sell').length}` : '自定义组合 · 点「买/卖」加腿',
+        sameExpiry: true,
+        otherExpiry: false,
+      }
+      : chainLegSummary(preview?.legs ?? [], preview?.expiry ?? null, viewingExpiry)),
+    [manualCustom, customLegs, preview?.legs, preview?.expiry, viewingExpiry],
+  );
   const otherExpiry = !manualCustom && viewingExpiry !== null && ((preview !== null && preview.expiry !== viewingExpiry) || (preview === null && recommendedExpiry !== null && recommendedExpiry !== viewingExpiry));
-  const activeLegs = manualCustom
-    ? new Map(customLegs.filter(leg => leg.expiry === null || leg.expiry === viewingExpiry || rows.some(row => row.symbol === leg.symbol)).map(leg => [leg.symbol, leg.side] as const))
-    : otherExpiry ? new Map<string, 'Buy' | 'Sell'>() : new Map((preview?.legs ?? []).map(leg => [leg.symbol, leg.side] as const));
-  const referenceStrikes = manualCustom
-    ? customLegs.filter(leg => leg.expiry !== viewingExpiry && leg.strike !== null).map(leg => leg.strike!)
-    : legSummary.otherExpiry && preview ? preview.legs.map(leg => leg.strike) : [];
-  const strikeRefs = manualCustom
-    ? chainStrikeRefs(customLegs.filter(leg => leg.expiry !== viewingExpiry && leg.strike !== null).map(leg => ({ side: leg.side, optionType: leg.optionType, strike: leg.strike! })))
-    : legSummary.otherExpiry && preview ? chainStrikeRefs(preview.legs) : new Map<number, string>();
-  const lines = chainLines(rows, market?.index ?? null, [...activeLegs.keys()], referenceStrikes);
+  const activeLegs = useMemo(
+    () => (manualCustom
+      ? new Map(customLegs.filter(leg => leg.expiry === null || leg.expiry === viewingExpiry || rows.some(row => row.symbol === leg.symbol)).map(leg => [leg.symbol, leg.side] as const))
+      : otherExpiry ? new Map<string, 'Buy' | 'Sell'>() : new Map((preview?.legs ?? []).map(leg => [leg.symbol, leg.side] as const))),
+    [manualCustom, customLegs, viewingExpiry, rows, otherExpiry, preview?.legs],
+  );
+  const referenceStrikes = useMemo(
+    () => (manualCustom
+      ? customLegs.filter(leg => leg.expiry !== viewingExpiry && leg.strike !== null).map(leg => leg.strike!)
+      : legSummary.otherExpiry && preview ? preview.legs.map(leg => leg.strike) : []),
+    [manualCustom, customLegs, viewingExpiry, legSummary.otherExpiry, preview],
+  );
+  const strikeRefs = useMemo(
+    () => (manualCustom
+      ? chainStrikeRefs(customLegs.filter(leg => leg.expiry !== viewingExpiry && leg.strike !== null).map(leg => ({ side: leg.side, optionType: leg.optionType, strike: leg.strike! })))
+      : legSummary.otherExpiry && preview ? chainStrikeRefs(preview.legs) : new Map<number, string>()),
+    [manualCustom, customLegs, viewingExpiry, legSummary.otherExpiry, preview],
+  );
+  const lines = useMemo(
+    () => chainLines(rows, market?.index ?? null, [...activeLegs.keys()], referenceStrikes),
+    [rows, market?.index, activeLegs, referenceStrikes],
+  );
   const n = (row: ChainRow, key: 'volume' | 'openInterest' | 'bidSize' | 'askSize' | 'bid' | 'ask' | 'mark') => number(row[key]);
   const selectValue = viewingExpiry !== null && expiries.includes(viewingExpiry) ? String(viewingExpiry) : expiries.length ? String(expiries[0]!) : '';
   const marketError = market?.error ?? marketReadError;
@@ -205,7 +229,7 @@ function ChainPanel({ market, marketStatus, marketReadError, expiries, viewingEx
           const rowClass = [line.atm ? 'atm' : '', line.selected ? 'selected' : '', line.reference ? 'ref-strike' : ''].filter(Boolean).join(' ') || undefined;
           return <tr key={line.strike} className={rowClass}>
             {quoteCell(line.call, row => n(row, 'volume'))}{quoteCell(line.call, row => n(row, 'openInterest'))}{deltaCell(line.call, 'call')}{quoteCell(line.call, row => n(row, 'bidSize'))}{quoteCell(line.call, row => n(row, 'bid'), 'bid')}{quoteCell(line.call, row => n(row, 'mark'), 'mark')}{quoteCell(line.call, row => n(row, 'ask'), 'ask')}{quoteCell(line.call, row => n(row, 'askSize'))}{legCell(line.call, activeLegs, manualCustom, customLegFull, onQuickToggleLeg)}
-            <td className="strike"><span>{line.strike.toLocaleString('en-US')}</span>{refLabel ? <small className="strike-ref-tag" title={manualCustom ? '已选其他到期日参考行权价' : `策略(${utcDate(preview?.expiry)})参考行权价`}>{manualCustom ? `他期 ${refLabel}` : `策略 ${refLabel}`}</small> : null}</td>
+            <td className="strike"><span>{formatUs(line.strike, 0)}</span>{refLabel ? <small className="strike-ref-tag" title={manualCustom ? '已选其他到期日参考行权价' : `策略(${utcDate(preview?.expiry)})参考行权价`}>{manualCustom ? `他期 ${refLabel}` : `策略 ${refLabel}`}</small> : null}</td>
             {legCell(line.put, activeLegs, manualCustom, customLegFull, onQuickToggleLeg)}{quoteCell(line.put, row => n(row, 'askSize'))}{quoteCell(line.put, row => n(row, 'ask'), 'ask')}{quoteCell(line.put, row => n(row, 'mark'), 'mark')}{quoteCell(line.put, row => n(row, 'bid'), 'bid')}{quoteCell(line.put, row => n(row, 'bidSize'))}{deltaCell(line.put, 'put')}{quoteCell(line.put, row => n(row, 'openInterest'))}{quoteCell(line.put, row => n(row, 'volume'))}
           </tr>;
         }) : <tr><td className="empty-cell" colSpan={19}>{emptyText}</td></tr>}</tbody>
@@ -229,7 +253,7 @@ function ChainPanel({ market, marketStatus, marketReadError, expiries, viewingEx
 
 function PayoffChart({ preview }: { preview: { netCreditUsd: number; legs: readonly { symbol: string; side: Side; optionType: OptionType; strike: number; qty: string }[]; index: number | null; unboundedLoss: boolean } }) {
   const clip = useId();
-  const curve = payoffCurve(preview);
+  const curve = useMemo(() => payoffCurve(preview), [preview]);
   if (!curve) return null;
   const width = 600, height = 220, left = 48, right = 15, top = preview.unboundedLoss ? 40 : 18, bottom = 28;
   const pad = Math.max(50, (curve.max - curve.min) * 0.12), yMin = curve.min - pad, yMax = curve.max + pad;
@@ -239,12 +263,12 @@ function PayoffChart({ preview }: { preview: { netCreditUsd: number; legs: reado
   const zero = y(0), spot = preview.index;
   return <svg className="payoff-svg" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`到期盈亏曲线，非当前持仓浮动盈亏${preview.unboundedLoss ? '。无保护腿，亏损无上限；绘图区仅展示有限价格范围' : ''}`}>
     <defs><clipPath id={clip}><polygon points={`${line} ${x(curve.high).toFixed(1)},${zero.toFixed(1)} ${x(curve.low).toFixed(1)},${zero.toFixed(1)}`} /></clipPath></defs>
-    {[0, 1, 2, 3, 4].map(step => { const pnl = yMin + (yMax - yMin) * step / 4; return <g key={step}><line className="grid" x1={left} x2={width - right} y1={y(pnl)} y2={y(pnl)} /><text className="axis" x={5} y={y(pnl) + 3}>{`${pnl >= 0 ? '+' : ''}${Math.round(pnl).toLocaleString('en-US')}`}</text></g>; })}
+    {[0, 1, 2, 3, 4].map(step => { const pnl = yMin + (yMax - yMin) * step / 4; return <g key={step}><line className="grid" x1={left} x2={width - right} y1={y(pnl)} y2={y(pnl)} /><text className="axis" x={5} y={y(pnl) + 3}>{`${pnl >= 0 ? '+' : ''}${formatUs(Math.round(pnl), 0)}`}</text></g>; })}
     <g clipPath={`url(#${clip})`}><rect className="profit-fill" x={left} y={top} width={width - left - right} height={Math.max(0, zero - top)} /><rect className="loss-fill" x={left} y={zero} width={width - left - right} height={Math.max(0, height - bottom - zero)} /></g>
     <line className="zero" x1={left} x2={width - right} y1={zero} y2={zero} />
     <polyline className="curve" points={line} />
-    {preview.legs.map(leg => <g key={leg.symbol}><line className="strike" x1={x(leg.strike)} x2={x(leg.strike)} y1={top} y2={height - bottom} /><text className="strike-label" x={x(leg.strike)} y={height - 9}>{Math.round(leg.strike).toLocaleString('en-US')}</text></g>)}
-    {spot !== null && spot >= curve.low && spot <= curve.high ? <g><line className="spot" x1={x(spot)} x2={x(spot)} y1={top} y2={height - bottom} /><text className="spot-label" x={x(spot)} y={11}>BTC {Math.round(spot).toLocaleString('en-US')}</text></g> : null}
+    {preview.legs.map(leg => <g key={leg.symbol}><line className="strike" x1={x(leg.strike)} x2={x(leg.strike)} y1={top} y2={height - bottom} /><text className="strike-label" x={x(leg.strike)} y={height - 9}>{formatUs(Math.round(leg.strike), 0)}</text></g>)}
+    {spot !== null && spot >= curve.low && spot <= curve.high ? <g><line className="spot" x1={x(spot)} x2={x(spot)} y1={top} y2={height - bottom} /><text className="spot-label" x={x(spot)} y={11}>BTC {formatUs(Math.round(spot), 0)}</text></g> : null}
   </svg>;
 }
 
@@ -267,9 +291,19 @@ function StrategyPanel({
   warnings: readonly string[];
   problem: string | null;
 }) {
+  const customStats = useMemo(() => {
+    if (!customPreview || customPreview.crossExpiry) return { curve: null, current: null };
+    return {
+      curve: payoffCurve(customPreview),
+      current: customPreview.index !== null ? payoffAt(customPreview.index, customPreview) : null,
+    };
+  }, [customPreview]);
+  const presetStats = useMemo(() => ({
+    curve: preview ? payoffCurve(preview) : null,
+    current: preview && preview.index !== null ? payoffAt(preview.index, preview) : null,
+  }), [preview]);
   if (strategy === 'manual_custom') {
-    const curve = customPreview && !customPreview.crossExpiry ? payoffCurve(customPreview) : null;
-    const current = customPreview && !customPreview.crossExpiry && customPreview.index !== null ? payoffAt(customPreview.index, customPreview) : null;
+    const { curve, current } = customStats;
     const expiryLabel = customPreview
       ? customPreview.crossExpiry
         ? `跨到期日 ${utcDate(customPreview.expiry)} ~ ${utcDate(customPreview.maxExpiry)}`
@@ -305,7 +339,7 @@ function StrategyPanel({
             <div className="payoff-stat"><span>现价对应到期盈亏</span><strong className={current !== null && current >= 0 ? 'profit' : 'loss'}>{money(current)}</strong></div>
             <div className="payoff-stat"><span>最大收益</span><strong className="profit">{customPreview.maxProfitUsd === null ? '无上限' : money(customPreview.maxProfitUsd)}</strong></div>
             <div className="payoff-stat"><span>保守最大亏损</span><strong className="loss">{customPreview.unboundedLoss ? '无上限' : money(customPreview.maxLossUsd)}</strong></div>
-            <div className="payoff-stat"><span>盈亏平衡</span><strong>{curve?.breakevens.length ? curve.breakevens.map(point => Math.round(point).toLocaleString('en-US')).join(' / ') : '--'}</strong></div>
+            <div className="payoff-stat"><span>盈亏平衡</span><strong>{curve?.breakevens.length ? curve.breakevens.map(point => formatUs(Math.round(point), 0)).join(' / ') : '--'}</strong></div>
           </> : <>
             <div className="payoff-stat"><span>净权利金（按标记）</span><strong className={customPreview.netCreditUsd >= 0 ? 'profit' : 'loss'}>{signedMoney(customPreview.netCreditUsd)}</strong></div>
             <div className="payoff-stat"><span>预估成交净额（含费）</span><strong className={customPreview.estimatedNetUsd >= 0 ? 'profit' : 'loss'}>{signedMoney(customPreview.estimatedNetUsd)}</strong></div>
@@ -318,8 +352,7 @@ function StrategyPanel({
       </> : <div className="strategy-empty">{problem ?? '请从右方编辑区导入策略 JSON、手动添加腿，或在上方期权链点击「买 / 卖」加腿'}</div>}
     </Panel>;
   }
-  const curve = preview ? payoffCurve(preview) : null;
-  const current = preview && preview.index !== null ? payoffAt(preview.index, preview) : null;
+  const { curve, current } = presetStats;
   return <Panel className="strategy-panel" title="组合结构" detail={<span className="muted">{preview?.mode === 'trend_m50' ? `均线择边 · 卖出 ${preview.legs[0]?.optionType ?? ''}` : preview?.mode === 'short_strangle' ? '双侧卖出 · 无保护腿' : '双侧卖出 · 远端保护'}{preview?.expiry ? ` · 到期 ${utcDate(preview.expiry)}` : ''}</span>} right="到期盈亏曲线按当前报价估算 · USD">
     {preview ? <>
       <div className="strategy-body">
@@ -378,17 +411,23 @@ function HealthPanel({ state }: { state: OptionsState | null }) {
   </section>;
 }
 
+function ActiveElapsed({ acceptedAt }: { acceptedAt: number }) {
+  const now = useCoarseNow(1_000);
+  const elapsed = Math.max(0, Math.floor((now - acceptedAt) / 1000));
+  return <span>耗时 {Math.floor(elapsed / 60)}分 {elapsed % 60}秒</span>;
+}
+
 function TaskCard({ task, state, stopping, onStop }: { task: Task; state: OptionsState; stopping: boolean; onStop: (task: Task) => void }) {
-  const summary = taskSummary(task, state.orders, state.executions);
+  const summary = useMemo(() => taskSummary(task, state.orders, state.executions), [task, state.orders, state.executions]);
   const active = isActive(task);
-  const elapsed = Math.max(0, Math.floor(((task.finishedAt ?? Date.now()) - task.acceptedAt) / 1000));
+  const finishedElapsed = task.finishedAt !== null ? Math.max(0, Math.floor((task.finishedAt - task.acceptedAt) / 1000)) : null;
   const amount = (value: number) => summary.amountsComplete ? signedMoney(value, summary.currency ?? 'USDT') : '待核对';
   const stopped = task.stopRequested || task.status === 'stopping';
   const unknown = summary.legs.some(leg => leg.unknown);
   const message = task.error ?? (task.netBlocked ? '净价限制已触发，未成交委托已停止。' : task.riskBlocked ? '组合风险超出上限，未成交委托已停止。' : null);
   return <article className="execution-card" data-active={String(active)}>
     <div className="execution-card-head"><div><h3>{task.scheduled ? <span className="lock-badge scheduled-tag">定时</span> : null}{task.aiProposalId ? <span className="lock-badge scheduled-tag" title={`来自 AI 提案 ${task.aiProposalId}`}>AI 提案</span> : null}{task.execution === 'taker' ? <span className="lock-badge scheduled-tag" title="确认时选了对手价立即成交：每腿一张 IOC">对手价</span> : null}{task.rfq ? <span className="lock-badge scheduled-tag" title={`询价 ${task.rfq.rfqId} · 报价 ${task.rfq.quoteId}`}>询价 · {task.rfq.deskCode || '做市商'}</span> : null}{task.type === 'close' ? '平仓组合' : '开仓组合'} · {strategyName(task.mode)}</h3><span className="execution-status">{STATUS_TEXT[task.status]}{unknown ? ' · 成交待核对' : ''}</span></div>
-      <span>耗时 {Math.floor(elapsed / 60)}分 {elapsed % 60}秒</span>
+      {finishedElapsed === null ? <ActiveElapsed acceptedAt={task.acceptedAt} /> : <span>耗时 {Math.floor(finishedElapsed / 60)}分 {finishedElapsed % 60}秒</span>}
       {active ? <button type="button" className="button stop-execution" disabled={stopped || stopping} onClick={() => onStop(task)}>{stopped ? '已请求停止 · 等待终态' : stopping ? '停止请求待核对…' : '停止执行'}</button> : null}</div>
     <div className="execution-progress"><span>{summary.ratio === null ? `共 ${summary.totalLegs} 腿` : `完成 ${summary.completedLegs} / ${summary.totalLegs} 腿`}</span><span>{summary.ratio === null ? '进度待核对' : `${Math.round(summary.ratio * 100)}%`}</span><progress max={1} value={summary.ratio ?? undefined} aria-label="组合成交进度" /></div>
     <div className="execution-amounts"><div><span>累计成交净额（未扣费）</span><strong>{amount(summary.gross)}</strong></div><div><span>手续费</span><strong>{amount(-summary.fee)}</strong></div><div><span>累计成交净额（含费）</span><strong>{amount(summary.net)}</strong></div></div>
@@ -440,8 +479,7 @@ function PlanDialog({ plan, error, sending, pending, fallback, trackedGroupCount
     setConfirmedPlanId(null);
     setDeadline(Date.now() + Math.max(0, plan.expiresAt - plan.createdAt));
     setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1_000);
-    return () => clearInterval(timer);
+    return startCoarseClock(1_000, setNow);
   }, [plan]);
   const closing = plan?.operation === 'close';
   const left = plan ? Math.max(0, Math.ceil((deadline - now) / 1000)) : 0;
@@ -457,7 +495,7 @@ function PlanDialog({ plan, error, sending, pending, fallback, trackedGroupCount
       <div className="dialog-head"><div><div className="kicker">确认固定交易方案</div><h2 id="planTitle">{closing ? '核对平仓方案' : '核对开仓方案'}</h2></div><button className="link-button" type="button" onClick={onClose}>关闭</button></div>
       <p className="plan-environment">主网实盘 · {closing ? (plan.closeGroupId ? `平仓组合 #${plan.closeGroupId}（${strategyName(plan.mode)}）· 实际剩余数量` : '跟踪持仓的实际剩余数量') : strategyName(plan.mode)}{plan.proposalId ? ` · 提案 #${plan.proposalId}` : ''}{plan.crossExpiry ? ' · 跨到期日' : ''}{!closing && isCustomMode(plan.mode) && trackedGroupCount > 0 ? ` · 新增并发持仓（当前已有 ${trackedGroupCount} 组）` : ''}</p>
       <p className="plan-expiry" role="timer" aria-live="off">{left > 0 ? `方案 ${left} 秒后过期，过期后须重新核对` : pending ? '方案已过期；上次提交结果未知，仍可点确认用同一请求编号核对' : '方案已过期，请关闭后重新核对'}</p>
-      <div className="plan-legs">{plan.legs.map(leg => <div className="plan-leg" key={leg.symbol}><strong>{leg.symbol}</strong><span className={`order-side ${leg.side === 'Buy' ? 'buy' : 'sell'}`}>{leg.side === 'Buy' ? '买入' : '卖出'}</span><span>数量 {quantityText(leg.qty)} BTC</span><small>到期 {utcTime(leg.expiry)} UTC · 行权价 {leg.strike.toLocaleString('en-US')} · {leg.optionType}</small><small>{takerOn ? '对手价' : '参考价'} {number(figures!.price(leg.symbol, leg.referencePrice))} USD</small></div>)}{plan.hedge ? (() => { const lines = hedgePlanLines(plan.hedge); return <div className="plan-leg plan-hedge"><strong>{plan.hedge.symbol} 永续</strong><span className={`order-side${Number(plan.hedge.orderQty) > 0 ? plan.hedge.side === 'Buy' ? ' buy' : ' sell' : ''}`}>{lines.order}</span><small>{lines.detail}</small>{lines.note ? <small className="loss">{lines.note}</small> : null}</div>; })() : null}</div>
+      <div className="plan-legs">{plan.legs.map(leg => <div className="plan-leg" key={leg.symbol}><strong>{leg.symbol}</strong><span className={`order-side ${leg.side === 'Buy' ? 'buy' : 'sell'}`}>{leg.side === 'Buy' ? '买入' : '卖出'}</span><span>数量 {quantityText(leg.qty)} BTC</span><small>到期 {utcTime(leg.expiry)} UTC · 行权价 {formatUs(leg.strike, 0)} · {leg.optionType}</small><small>{takerOn ? '对手价' : '参考价'} {number(figures!.price(leg.symbol, leg.referencePrice))} USD</small></div>)}{plan.hedge ? (() => { const lines = hedgePlanLines(plan.hedge); return <div className="plan-leg plan-hedge"><strong>{plan.hedge.symbol} 永续</strong><span className={`order-side${Number(plan.hedge.orderQty) > 0 ? plan.hedge.side === 'Buy' ? ' buy' : ' sell' : ''}`}>{lines.order}</span><small>{lines.detail}</small>{lines.note ? <small className="loss">{lines.note}</small> : null}</div>; })() : null}</div>
       <div className="plan-amounts"><div><span>预估成交净额（未扣费）</span><strong>{signedMoney(figures!.grossUsd)}</strong></div><div><span>预估手续费</span><strong>{money(figures!.feeUsd)}</strong></div><div><span>预估成交净额（含费）</span><strong>{signedMoney(figures!.netUsd)}</strong></div><div><span>预估保证金{takerOn ? '（按被动价）' : ''}</span><strong>{money(plan.estimatedMarginUsd)}</strong></div>{!closing && isCustomMode(plan.mode) ? <div><span>保守最大亏损{takerOn ? '（按被动价）' : ''}</span><strong className="loss">{plan.unboundedLoss ? '无上限' : money(plan.maxLossUsd ?? null)}</strong></div> : null}</div>
       {takerAvailable(plan) ? <label className="confirm plan-taker"><input id="planTaker" type="checkbox" checked={takerOn} disabled={pending || sending} onChange={event => chooseTaker(event.target.checked)} /><span>对手价立即成交：每腿只发一张 IOC 限价单（买入按卖一、卖出按买一），不挂单等待；没成交的部分自动撤销、不补单。</span></label> : null}
       <label id="planNetLabel" htmlFor="planNetLimit">{closing ? '最多接受的平仓净支出（含预估手续费）· USD' : '最低接受的开仓净收入（扣预估手续费，负数表示最多净支出）· USD'}</label>
@@ -1177,9 +1215,9 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
                                 }}
                               >
                                 {!availableStrikes.length || leg.strike === null || !availableStrikes.includes(leg.strike)
-                                  ? <option value="">{leg.strike ? leg.strike.toLocaleString('en-US') : '行权价'}</option>
+                                  ? <option value="">{leg.strike ? formatUs(leg.strike, 0) : '行权价'}</option>
                                   : null}
-                                {availableStrikes.map(strike => <option key={strike} value={String(strike)}>{strike.toLocaleString('en-US')}</option>)}
+                                {availableStrikes.map(strike => <option key={strike} value={String(strike)}>{formatUs(strike, 0)}</option>)}
                               </select>
                             </div>
                           </div>;

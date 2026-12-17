@@ -1,5 +1,5 @@
 import { ArrowRightLeft, ChevronDown, Clock3, LoaderCircle, RefreshCw, Square } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api, writeTradeRequest } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { clock, label, stamp } from './labels.ts';
@@ -62,10 +62,10 @@ const READ_STATE: Record<ReadState, string> = { live: '实时', stale: '已过�
 function ReadStatus({ state }: { state: ReadState }) { return <span className={`trading-status ${state}`}><i aria-hidden="true" />{READ_STATE[state]}</span>; }
 
 /** The sync line under a panel heading: how often it refreshes, or why the shown result is old. */
-export function SyncLine({ stale, text, every, at }: { stale: boolean; text: string | null; every: string; at: number | null }) {
+export const SyncLine = memo(function SyncLine({ stale, text, every, at }: { stale: boolean; text: string | null; every: string; at: number | null }) {
   return <div className={`execution-sync${stale ? ' stale' : ''}`} role={stale ? 'status' : undefined}><Clock3 size={14} aria-hidden="true" />
     <span>{text ?? (at === null ? '正在读取…' : `前台${every}更新。最近取得：${clock(at)}（北京时间）`)}</span></div>;
-}
+});
 
 /** The workbench segmented choice: one pressed button per option. */
 export function Choice<T extends string>({ label: name, value, options, onChange, id }: { label: string; value: T; options: readonly (readonly [T, string])[]; onChange: (value: T) => void; id?: string }) {
@@ -79,7 +79,7 @@ export function Choice<T extends string>({ label: name, value, options, onChange
 export interface PositionsKind { name: string; symbols: readonly string[]; contract: (symbol: string) => string; id: string; note?: string }
 
 /** Account positions and open order counts for a dual-leg trading market. */
-export function PositionsPanel({ state, stale, kind }: { state: Pick<OilState, 'positions'>; stale: boolean; kind: PositionsKind }) {
+export const PositionsPanel = memo(function PositionsPanel({ state, stale, kind }: { state: Pick<OilState, 'positions'>; stale: boolean; kind: PositionsKind }) {
   const view = state.positions;
   const readState = (account: OilPositionAccount): ReadState => {
     if (account.failedAt !== null && (account.receivedAt === null || account.failedAt > account.receivedAt)) return 'error';
@@ -105,7 +105,7 @@ export function PositionsPanel({ state, stale, kind }: { state: Pick<OilState, '
     </table></div> : <p className="trading-footnote">没有配置{kind.name}执行账户。</p>}
     {stale ? <p className="trading-footnote trading-warning">执行状态未能刷新，显示的是上次读取的结果。</p> : null}
   </section>;
-}
+});
 
 /** The intent fields a four-leg preview card reads, oil or hynix. */
 interface FourLegIntentView { action: 'open' | 'close'; timeoutMs: number; maxSlippageBps?: number; batches?: { count: number; intervalMs: number } }
@@ -289,7 +289,8 @@ function JobCard({ job, busy, strategyId, onStrategyId, onAction }: { job: OilJo
 const needsWatch = (job: OilJob): boolean => { const actions = jobActions(job); return ACTIVE_STATUSES.includes(job.status) || actions.strategy || actions.acknowledge; };
 
 /** Active and historical dual/four-leg execution job list with recovery and action guards. */
-export function JobsSection({ jobs, stale, tracked, onUntrack, onChanged }: { jobs: OilJob[]; stale: boolean; tracked: string | null; onUntrack: () => void; onChanged: () => void }) {
+export const JobsSection = memo(function JobsSection({ jobs, stale, tracked, onUntrack, onChanged }: { jobs: OilJob[]; stale: boolean; tracked: string | null; onUntrack: () => void; onChanged: () => void }) {
+  const [pastOpen, setPastOpen] = useState(false);
   const dialog = useDialogGuard();
   const trackingRef = useRef<HTMLElement>(null);
   const [strategyIds, setStrategyIds] = useState<Record<string, string>>({});
@@ -375,9 +376,9 @@ export function JobsSection({ jobs, stale, tracked, onUntrack, onChanged }: { jo
       {view(trackedEntry!)}
     </section> : null}
     {active.length ? <section className="execution-jobs" id="oilActiveJobs" aria-labelledby="oil-active-title"><h3 id="oil-active-title">执行进度</h3>{active.map(view)}</section> : null}
-    {past.length ? <details className="execution-history" id="oilHistory"><summary>已结束的任务（最近 {past.length} 个）</summary><div>{past.map(view)}</div></details> : null}
+    {past.length ? <details className="execution-history" id="oilHistory" onToggle={e => setPastOpen(e.currentTarget.open)}><summary>已结束的任务（最近 {past.length} 个）</summary>{pastOpen ? <div>{past.map(view)}</div> : null}</details> : null}
   </>;
-}
+});
 
 /** Shared market view fields for dual-leg spread/premium/ratio trading pages. */
 export interface DualLegMarketBase {
@@ -808,7 +809,10 @@ export function DualLegTradingPage<S extends OilState, M>({
   useEffect(() => { setActive(!!jobs?.some(job => ACTIVE_STATUSES.includes(job.status))); }, [jobs]);
   const refreshMs = active ? ACTIVE_MS : IDLE_MS;
   const { stale, text } = staleness(state, refreshMs);
-  const accepted = (job: OilJob): void => { setTracked(job.id); setActive(true); void state.refresh(); };
+  const refreshState = state.refresh;
+  const refresh = useCallback(() => { void refreshState(); }, [refreshState]);
+  const untrack = useCallback(() => setTracked(null), []);
+  const accepted = useCallback((job: OilJob): void => { setTracked(job.id); setActive(true); void refreshState(); }, [refreshState]);
   if (state.error && statusOf(state.error) === 404) return <StatePanel kind="empty" title={emptyTitle} detail={emptyDetail} />;
   return <div className={pageClassName}>
     <header className="wb-heading"><div><h1>{pageTitle}</h1><p>{pageSubtitle}</p></div></header>
@@ -816,15 +820,15 @@ export function DualLegTradingPage<S extends OilState, M>({
       {renderMarket(market)}
       {state.data ? <PositionsPanel state={state.data} stale={stale} kind={positionsKind} /> : null}
     </div>
-    {state.data && renderBetween ? renderBetween(state.data, stale, state.receivedAt, () => { void state.refresh(); }, accepted) : null}
+    {state.data && renderBetween ? renderBetween(state.data, stale, state.receivedAt, refresh, accepted) : null}
     {!state.data ? (state.status === 'error' || state.status === 'offline'
       ? <StatePanel kind="error" title={errorTitle} detail={state.error?.message ?? '网络离线'} />
       : <StatePanel kind="loading" title="加载中…" />)
       : <section className="trading-panel execution-panel" aria-labelledby={`${idPrefix}-execution-title`}>
         <header className="trading-panel-heading"><div><h2 id={`${idPrefix}-execution-title`}>{executionTitle}</h2><p>{executionSubtitle}</p></div>
-          <button className="button secondary" type="button" onClick={() => void state.refresh()}><RefreshCw size={15} aria-hidden="true" />刷新执行状态</button></header>
+          <button className="button secondary" type="button" onClick={refresh}><RefreshCw size={15} aria-hidden="true" />刷新执行状态</button></header>
         <SyncLine stale={stale} text={text} every={`每 ${refreshMs / 1000} 秒`} at={state.receivedAt} />
-        <JobsSection jobs={state.data.jobs} stale={stale} tracked={tracked} onUntrack={() => setTracked(null)} onChanged={() => { void state.refresh(); }} />
+        <JobsSection jobs={state.data.jobs} stale={stale} tracked={tracked} onUntrack={untrack} onChanged={refresh} />
         {renderOrderForm(state.data, accepted)}
       </section>}
     {state.data && renderAfter ? renderAfter(state.data) : null}

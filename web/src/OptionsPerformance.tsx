@@ -18,7 +18,15 @@ import type { PerformanceGroup, PerformancePoint, PerformanceSeriesPoint, Perfor
 
 const READ_MS = 30_000;
 const READ_TIMEOUT_MS = 10_000;
-const number = (value: number, digits: number): string => value.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+const usNumberFormats = new Map<number, Intl.NumberFormat>();
+const number = (value: number, digits: number): string => {
+  let fmt = usNumberFormats.get(digits);
+  if (!fmt) {
+    fmt = new Intl.NumberFormat('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+    usNumberFormats.set(digits, fmt);
+  }
+  return fmt.format(value);
+};
 const amount = (value: number | null | undefined): string => value === null || value === undefined ? '--' : money(value);
 const tone = (value: number | null | undefined): string => value === null || value === undefined ? '' : value >= 0 ? 'profit' : 'loss';
 

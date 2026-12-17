@@ -13,7 +13,7 @@ import {
   Star,
   Trash2,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   FundingArbCategory,
   FundingArbDetailView,
@@ -1038,6 +1038,145 @@ function FundingArbDetailViewPanel({
   );
 }
 
+const FundingArbOpportunityTableRow = memo(function FundingArbOpportunityTableRow({
+  row, hasNativeSpread, storageAvailable, now, stale, onOpenDetail, onWatchRow,
+}: {
+  row: FundingArbOpportunityRow;
+  hasNativeSpread: boolean;
+  storageAvailable: boolean;
+  now: number;
+  stale: boolean;
+  onOpenDetail: (assetKey: string, longVenue: FundingArbVenueId, shortVenue: FundingArbVenueId) => void;
+  onWatchRow: (row: FundingArbOpportunityRow) => void;
+}) {
+  const nativeHref = hasNativeSpread ? fundingArbNativeHref(row) : null;
+  return (
+    <tr>
+      <td>
+        <div className="funding-arb-cell-stack">
+          <div className="funding-arb-pair-label">
+            <a
+              href={fundingArbDetailHash(row.assetKey)}
+              onClick={() => onOpenDetail(row.assetKey, row.longVenue, row.shortVenue)}
+            >
+              <strong>{row.symbol}</strong>
+            </a>
+            <span className="funding-arb-badge">
+              {row.category === 'equity' ? '股票' : '加密'}
+            </span>
+            {row.anyClosed ? <span className="funding-arb-badge warn">休市</span> : null}
+            {(row.longScaled || row.shortScaled) ? <span className="funding-arb-badge warn">倍率</span> : null}
+          </div>
+          <span className="funding-arb-cell-sub">{row.venueCount} 家在线</span>
+        </div>
+      </td>
+      <td>
+        <div className="funding-arb-cell-stack">
+          <span>
+            多 <strong>{venueLabel(row.longVenue)}</strong> ({fmtAnnPct(row.longAnn)})
+          </span>
+          <span>
+            空 <strong>{venueLabel(row.shortVenue)}</strong> ({fmtAnnPct(row.shortAnn)})
+          </span>
+          <span className="funding-arb-cell-sub">
+            周期 {fmtInterval(row.longIntervalHours)} / {fmtInterval(row.shortIntervalHours)}
+          </span>
+          <span className="funding-arb-cell-sub">
+            多 {fmtCountdown(row.longNextFundingAt, now)} · 空 {fmtCountdown(row.shortNextFundingAt, now)}
+          </span>
+          <LiquidityLine row={row} />
+        </div>
+      </td>
+      <td className="funding-arb-net"><ReturnCell row={row} now={now} stale={stale}/></td>
+      <td className="num">
+        <div className="funding-arb-cell-stack">
+          <strong className={row.netAnn >= 0 ? 'funding-arb-pos' : 'funding-arb-neg'}>
+            {fmtAnnPct(row.netAnn)}
+          </strong>
+          <span className="funding-arb-cell-sub">
+            8h {fmtPctDirect(row.rate8hPct, true, 4)} · 日 {fmtBps(row.dailyBps, true)}
+          </span>
+        </div>
+      </td>
+      <td>
+        <div className="funding-arb-cell-stack">
+          <div className="funding-arb-pair-label">
+            <span className="mono">{fmtAnnPct(row.historyMeanAnn)}</span>
+            {row.historySource === null && row.settledStatus === 'pending' ? (
+              <span className="funding-arb-badge info">{historySourceLabel(row)}</span>
+            ) : (
+              <span className="funding-arb-cell-sub">{historySourceLabel(row)}</span>
+            )}
+            {row.historyAsOf != null ? (
+              <span className="funding-arb-cell-sub">截至 {fmtDateTime(row.historyAsOf)}</span>
+            ) : null}
+          </div>
+          <div className="funding-arb-pair-label">
+            <span className={`funding-arb-badge ${stabilityGradeTone(row.stability?.grade)}`}>
+              {stabilityLabel(row)}
+            </span>
+            {row.stability ? (
+              <span className="funding-arb-cell-sub">
+                同向 {row.stability.sameDirPct !== null ? `${row.stability.sameDirPct.toFixed(0)}%` : '—'}
+                {' · '}翻转 {row.stability.flips} · {stabilityCountText(row)}
+              </span>
+            ) : null}
+            {row.stability?.directionFlipped ? (
+              <span className="funding-arb-badge err">已反转</span>
+            ) : null}
+            {row.stability?.shortSample && <span className="funding-arb-badge warn">短样本</span>}
+          </div>
+          <Trend row={row} />
+        </div>
+      </td>
+      <td className="num">
+        <div className="funding-arb-cell-stack">
+          <span>开 {fmtBps(row.book.openSpreadBps, true)}</span>
+          <span>平 {fmtBps(row.book.closeSpreadBps, true)}</span>
+          {row.book.crossCurrency ? (
+            <span className="funding-arb-cell-sub funding-arb-warn">跨计价币</span>
+          ) : row.book.ratioGuarded ? (
+            <span className="funding-arb-cell-sub funding-arb-neg">比价异常</span>
+          ) : null}
+        </div>
+      </td>
+      <td className="num">
+        <div className="funding-arb-cell-stack">
+          <span>{fmtBps(row.cost.roundTripBps, false)}</span>
+          <span className="funding-arb-cell-sub">
+            回本 {fmtDays(row.cost.paybackDays)}
+            {row.cost.complete ? '' : ' (未齐)'}
+          </span>
+          <span className="funding-arb-cell-sub">{paybackLabel(row)}</span>
+        </div>
+      </td>
+      <td>
+        <div className="funding-arb-row-actions">
+          <a
+            className="funding-arb-mini-btn accent"
+            href={fundingArbDetailHash(row.assetKey)}
+            onClick={() => onOpenDetail(row.assetKey, row.longVenue, row.shortVenue)}
+          >
+            详情
+          </a>
+          <button
+            type="button"
+            className={`funding-arb-mini-btn${row.watchedId ? ' active' : ''}`}
+            disabled={!storageAvailable}
+            onClick={() => onWatchRow(row)}
+          >
+            {row.watchedId ? '已自选' : '+ 自选'}
+          </button>
+          {nativeHref ? (
+            <a className="funding-arb-mini-btn" href={nativeHref}>原生套利</a>
+          ) : null}
+          {hasNativeSpread && <DraftButton row={row} stale={stale} />}
+        </div>
+      </td>
+    </tr>
+  );
+});
+
 export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) {
   const [query, setQuery] = useState<FundingArbStateQuery>(() => loadFundingArbPrefs());
   const [showFilters, setShowFilters] = useState(() => !window.matchMedia('(max-width: 720px)').matches);
@@ -1197,6 +1336,26 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
     setPendingLegs({ assetKey: targetAssetKey, longVenue, shortVenue, query });
   }, [query]);
 
+  const data = stateRes.data;
+  const watchlistRef = useRef<FundingArbStateView['watchlist']>([]);
+  watchlistRef.current = data?.watchlist ?? [];
+  const handleWatchRow = useCallback((row: FundingArbOpportunityRow) => {
+    setWlError(null);
+    const existing = row.watchedId
+      ? watchlistRef.current.find(w => w.record.id === row.watchedId)?.record
+      : null;
+    setSection('watch');
+    setWlDraft(existing ? draftFromWatchlistRecord(existing) : draftFromOpportunity(row));
+  }, []);
+  const onlineVenues = useMemo(() => (data ? data.venues.filter(v => v.ok).length : 0), [data]);
+  const stale = !data || !!stateRes.error || !data.capturedAt || now - data.capturedAt > 90_000;
+  const best = useMemo(() => {
+    if (!data) return undefined;
+    return data.rows
+      .filter(r => !stale && !estimateExpired(r, now) && r.economics.status !== 'observe' && r.economics.netUsd !== null)
+      .sort((a, b) => b.economics.netUsd! - a.economics.netUsd!)[0];
+  }, [data, stale, now]);
+
   if (assetKey !== null) {
     return (
       <FundingArbDetailViewPanel
@@ -1208,7 +1367,6 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
     );
   }
 
-  const data = stateRes.data;
   if (!data && stateRes.status === 'loading') {
     return <StatePanel kind="loading" title="正在加载跨所资金费套利监控…" />;
   }
@@ -1219,11 +1377,6 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
       </StatePanel>
     );
   }
-
-  const onlineVenues = data.venues.filter(v => v.ok).length;
-  const stale = !!stateRes.error || !data.capturedAt || now - data.capturedAt > 90_000;
-  const best = data.rows.filter(r => !stale && !estimateExpired(r, now) && r.economics.status !== 'observe' && r.economics.netUsd !== null)
-    .sort((a,b) => b.economics.netUsd! - a.economics.netUsd!)[0];
   const healthTone = onlineVenues >= 8 ? 'ok' : onlineVenues >= 2 ? 'warn' : 'err';
 
   return (
@@ -1612,142 +1765,18 @@ export function FundingArbPage({ assetKey, hasNativeSpread, onExpired }: Props) 
                 </tr>
               </thead>
               <tbody>
-                {data.rows.map((row: FundingArbOpportunityRow) => {
-                  const nativeHref = hasNativeSpread ? fundingArbNativeHref(row) : null;
-                  const rowKey = `${row.assetKey}:${row.longVenue}:${row.shortVenue}`;
-                  return (
-                    <tr key={rowKey}>
-                      <td>
-                        <div className="funding-arb-cell-stack">
-                          <div className="funding-arb-pair-label">
-                            <a
-                              href={fundingArbDetailHash(row.assetKey)}
-                              onClick={() => openDetailWithLegs(row.assetKey, row.longVenue, row.shortVenue)}
-                            >
-                              <strong>{row.symbol}</strong>
-                            </a>
-                            <span className="funding-arb-badge">
-                              {row.category === 'equity' ? '股票' : '加密'}
-                            </span>
-                            {row.anyClosed ? <span className="funding-arb-badge warn">休市</span> : null}
-                            {(row.longScaled || row.shortScaled) ? <span className="funding-arb-badge warn">倍率</span> : null}
-                          </div>
-                          <span className="funding-arb-cell-sub">{row.venueCount} 家在线</span>
-                        </div>
-                      </td>
-                      <td>
-                        <div className="funding-arb-cell-stack">
-                          <span>
-                            多 <strong>{venueLabel(row.longVenue)}</strong> ({fmtAnnPct(row.longAnn)})
-                          </span>
-                          <span>
-                            空 <strong>{venueLabel(row.shortVenue)}</strong> ({fmtAnnPct(row.shortAnn)})
-                          </span>
-                          <span className="funding-arb-cell-sub">
-                            周期 {fmtInterval(row.longIntervalHours)} / {fmtInterval(row.shortIntervalHours)}
-                          </span>
-                          <span className="funding-arb-cell-sub">
-                            多 {fmtCountdown(row.longNextFundingAt, now)} · 空 {fmtCountdown(row.shortNextFundingAt, now)}
-                          </span>
-                          <LiquidityLine row={row} />
-                        </div>
-                      </td>
-                      <td className="funding-arb-net"><ReturnCell row={row} now={now} stale={stale}/></td>
-                      <td className="num">
-                        <div className="funding-arb-cell-stack">
-                          <strong className={row.netAnn >= 0 ? 'funding-arb-pos' : 'funding-arb-neg'}>
-                            {fmtAnnPct(row.netAnn)}
-                          </strong>
-                          <span className="funding-arb-cell-sub">
-                            8h {fmtPctDirect(row.rate8hPct, true, 4)} · 日 {fmtBps(row.dailyBps, true)}
-                          </span>
-                        </div>
-                      </td>
-                      <td>
-                        <div className="funding-arb-cell-stack">
-                          <div className="funding-arb-pair-label">
-                            <span className="mono">{fmtAnnPct(row.historyMeanAnn)}</span>
-                            {row.historySource === null && row.settledStatus === 'pending' ? (
-                              <span className="funding-arb-badge info">{historySourceLabel(row)}</span>
-                            ) : (
-                              <span className="funding-arb-cell-sub">{historySourceLabel(row)}</span>
-                            )}
-                            {row.historyAsOf != null ? (
-                              <span className="funding-arb-cell-sub">截至 {fmtDateTime(row.historyAsOf)}</span>
-                            ) : null}
-                          </div>
-                          <div className="funding-arb-pair-label">
-                            <span className={`funding-arb-badge ${stabilityGradeTone(row.stability?.grade)}`}>
-                              {stabilityLabel(row)}
-                            </span>
-                            {row.stability ? (
-                              <span className="funding-arb-cell-sub">
-                                同向 {row.stability.sameDirPct !== null ? `${row.stability.sameDirPct.toFixed(0)}%` : '—'}
-                                {' · '}翻转 {row.stability.flips} · {stabilityCountText(row)}
-                              </span>
-                            ) : null}
-                            {row.stability?.directionFlipped ? (
-                              <span className="funding-arb-badge err">已反转</span>
-                            ) : null}
-                            {row.stability?.shortSample && <span className="funding-arb-badge warn">短样本</span>}
-                          </div>
-                          <Trend row={row} />
-                        </div>
-                      </td>
-                      <td className="num">
-                        <div className="funding-arb-cell-stack">
-                          <span>开 {fmtBps(row.book.openSpreadBps, true)}</span>
-                          <span>平 {fmtBps(row.book.closeSpreadBps, true)}</span>
-                          {row.book.crossCurrency ? (
-                            <span className="funding-arb-cell-sub funding-arb-warn">跨计价币</span>
-                          ) : row.book.ratioGuarded ? (
-                            <span className="funding-arb-cell-sub funding-arb-neg">比价异常</span>
-                          ) : null}
-                        </div>
-                      </td>
-                      <td className="num">
-                        <div className="funding-arb-cell-stack">
-                          <span>{fmtBps(row.cost.roundTripBps, false)}</span>
-                          <span className="funding-arb-cell-sub">
-                            回本 {fmtDays(row.cost.paybackDays)}
-                            {row.cost.complete ? '' : ' (未齐)'}
-                          </span>
-                          <span className="funding-arb-cell-sub">{paybackLabel(row)}</span>
-                        </div>
-                      </td>
-                      <td>
-                        <div className="funding-arb-row-actions">
-                          <a
-                            className="funding-arb-mini-btn accent"
-                            href={fundingArbDetailHash(row.assetKey)}
-                            onClick={() => openDetailWithLegs(row.assetKey, row.longVenue, row.shortVenue)}
-                          >
-                            详情
-                          </a>
-                          <button
-                            type="button"
-                            className={`funding-arb-mini-btn${row.watchedId ? ' active' : ''}`}
-                            disabled={!data.storageAvailable}
-                            onClick={() => {
-                              setWlError(null);
-                              const existing = row.watchedId
-                                ? data.watchlist.find(w => w.record.id === row.watchedId)?.record
-                                : null;
-                              setSection('watch');
-                              setWlDraft(existing ? draftFromWatchlistRecord(existing) : draftFromOpportunity(row));
-                            }}
-                          >
-                            {row.watchedId ? '已自选' : '+ 自选'}
-                          </button>
-                          {nativeHref ? (
-                            <a className="funding-arb-mini-btn" href={nativeHref}>原生套利</a>
-                          ) : null}
-                          {hasNativeSpread && <DraftButton row={row} stale={stale} />}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
+                {data.rows.map((row: FundingArbOpportunityRow) => (
+                  <FundingArbOpportunityTableRow
+                    key={`${row.assetKey}:${row.longVenue}:${row.shortVenue}`}
+                    row={row}
+                    hasNativeSpread={hasNativeSpread}
+                    storageAvailable={data.storageAvailable}
+                    now={now}
+                    stale={stale}
+                    onOpenDetail={openDetailWithLegs}
+                    onWatchRow={handleWatchRow}
+                  />
+                ))}
               </tbody>
             </table>
           </div>

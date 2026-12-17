@@ -9,10 +9,10 @@
 //   的 oilSpreads / hynixSpreads 相同；对比表还没读到的交易所显示 —；
 // - 面板放在详情页右侧栏（DetailLayout，照工作台 monitor-hub.tsx 的 .monitor-detail 两栏）；工作台侧栏里的告警摘要
 //   （monitor-detail-side.tsx）本服务没有，告警设置仍在主栏。
-import { useEffect, useState, type ReactNode } from 'react';
+import { memo, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { ArrowUpRight, ChevronDown, Link2 } from 'lucide-react';
 import { ApiError } from './api.ts';
-import { useLiveResource } from './use-live-resource.ts';
+import { useCoarseNow, useLiveResource } from './use-live-resource.ts';
 import { readFailure } from './live-resource.ts';
 import { RELATED_SYMBOLS, pairedMarket, positionItems, relatedSpreadPairs, type RelatedMarket, type RealizedStatus, type RelatedItem, type SpreadPair, type UnpairedReason, type VenueSpreads } from './monitor-related.ts';
 import type { FillMarket } from '../../src/asset/fills-types.ts';
@@ -119,14 +119,14 @@ function PairDetail({ pair, market }: { pair: Extract<SpreadPair, { status: 'pai
   </>;
 }
 
-function PositionRows({ items }: { items: RelatedItem[] }) {
+const PositionRows = memo(function PositionRows({ items }: { items: RelatedItem[] }) {
   return <ul className="related-positions-list">{items.map(item => <li key={item.key} data-stale={item.stale}>
     <div className="related-position-head"><span className="related-position-source">{item.source} · {item.exchange}</span>{item.stale ? <span className="detail-stale-tag" title={item.updatedAt ? `数据时间 ${clock(item.updatedAt)}` : '数据时间未知'}>旧</span> : null}</div>
     <div className="related-position-main"><strong>{item.symbol}</strong><span className={item.side === 'long' ? 'positive' : 'negative'}>{item.side === 'long' ? '多' : '空'}</span><span>{item.quantity} {item.quantityUnit}</span></div>
     <dl><MoneyCell label="未实现盈亏" value={finite(item.unrealizedPnl)} currency={item.pnlCurrency} /><div><dt>入场价</dt><dd>{priceText(item.entryPrice)}</dd></div></dl>
     <CycleSummary item={item} />
   </li>)}</ul>;
-}
+});
 
 /** The detail page's two columns (the workbench hub's .monitor-detail): the market's panel and, on the right, `side`. */
 export function DetailLayout({ side, children }: { side: ReactNode; children: ReactNode }) {
@@ -137,9 +137,13 @@ export function RelatedPositions({ market, spreads, symbols, extra, onExpired }:
   const [stripOpen, setStripOpen] = useState(false);
   const [followUp, setFollowUp] = useState(false);
   const live = useLiveResource<HubPositions>(RELATED_PATH, { intervalMs: followUp ? POSITIONS_FOLLOW_UP_MS : POSITIONS_REFRESH_MS, timeoutMs: POSITIONS_TIMEOUT_MS, onExpired });
+  const now = useCoarseNow(POSITIONS_REFRESH_MS, live.receivedAt);
   const missing = live.error instanceof ApiError && live.error.status === 404;
   const failed = readFailure(live) !== null;
-  const snapshot = live.data ? { generatedAt: live.data.generatedAt, ...positionItems(live.data, market === 'perpetual' ? symbols ?? [] : RELATED_SYMBOLS[market], Date.now()) } : null;
+  const snapshot = useMemo(
+    () => (live.data ? { generatedAt: live.data.generatedAt, ...positionItems(live.data, market === 'perpetual' ? symbols ?? [] : RELATED_SYMBOLS[market], now) } : null),
+    [live.data, market, symbols, now],
+  );
   const shown = snapshot?.items ?? [];
   // A leg whose current-round statistics are still being read is read again sooner (the workbench's positionsFollowUp).
   const loadingCycle = shown.some(item => item.cycle?.status === 'loading');
@@ -148,7 +152,10 @@ export function RelatedPositions({ market, spreads, symbols, extra, onExpired }:
   const sourcesIncomplete = snapshot?.sourcesIncomplete === true;
   const range = snapshot?.truncated ? `仅显示前 ${snapshot.itemLimit} 条（${sourcesIncomplete ? '已读取部分中共' : '共'} ${snapshot.matchedCount} 条匹配）` : '';
   const pairMarket = market !== 'perpetual' && pairedMarket(market) ? market : null;
-  const pairs = pairMarket ? relatedSpreadPairs(pairMarket, shown, spreads, incomplete) : [];
+  const pairs = useMemo(
+    () => (pairMarket ? relatedSpreadPairs(pairMarket, shown, spreads, incomplete) : []),
+    [pairMarket, shown, spreads, incomplete],
+  );
   const status = missing ? 'missing' : snapshot ? (failed ? 'retained' : 'ok') : failed ? 'unavailable' : 'loading';
   const message = status === 'missing' ? '本服务没有配置资产账本，在「设置」页从工作台导入后显示关联持仓'
     : status === 'loading' ? '加载中…'

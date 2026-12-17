@@ -963,6 +963,8 @@ function UniverseTab({
 }) {
   const [venueFilter, setVenueFilter] = useState<CatchVenueId | 'all'>('all');
   const [query, setQuery] = useState('');
+  const [excludedOpen, setExcludedOpen] = useState(false);
+  const [excludedShowAll, setExcludedShowAll] = useState(false);
   const res = useLiveResource<UniverseSnapshot>(UNIVERSE_PATH, { intervalMs: 10_000, timeoutMs: 10_000, onExpired });
   const refreshUniverse = res.refresh;
   const prevReloadKeyRef = useRef(reloadKey);
@@ -1094,35 +1096,44 @@ function UniverseTab({
         </section>
 
         <section className="panel">
-          <details className="cw-disclosure">
+          <details className="cw-disclosure" onToggle={e => setExcludedOpen(e.currentTarget.open)}>
             <summary className="section-head">
               <span>已排除合约清单（{excludedRows.length}）</span>
               <span className="cw-disclosure-cue">点击展开查看过滤明细</span>
             </summary>
-            {excludedRows.length === 0 ? (
+            {excludedOpen ? (excludedRows.length === 0 ? (
               <TableEmpty>无排除记录</TableEmpty>
-            ) : <div className="table-wrap">
-              <table className="data cw-table">
-                <thead>
-                  <tr>
-                    <th>场所</th>
-                    <th>合约</th>
-                    <th>分类</th>
-                    <th>排除原因</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {excludedRows.map((item, idx) => (
-                    <tr key={`${item.venue}:${item.symbol}:${idx}`}>
-                      <td>{item.venue === 'shared' ? '共享' : catchVenueLabel(item.venue)}</td>
-                      <td className="cw-mono">{item.symbol}</td>
-                      <td><Badge>{item.category}</Badge></td>
-                      <td>{item.reason}</td>
+            ) : <>
+              <div className="table-wrap">
+                <table className="data cw-table">
+                  <thead>
+                    <tr>
+                      <th>场所</th>
+                      <th>合约</th>
+                      <th>分类</th>
+                      <th>排除原因</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>}
+                  </thead>
+                  <tbody>
+                    {(excludedShowAll ? excludedRows : excludedRows.slice(0, 100)).map((item, idx) => (
+                      <tr key={`${item.venue}:${item.symbol}:${idx}`}>
+                        <td>{item.venue === 'shared' ? '共享' : catchVenueLabel(item.venue)}</td>
+                        <td className="cw-mono">{item.symbol}</td>
+                        <td><Badge>{item.category}</Badge></td>
+                        <td>{item.reason}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {excludedRows.length > 100 && (
+                <div className="cw-toolbar">
+                  <button type="button" className="button secondary" onClick={() => setExcludedShowAll(v => !v)}>
+                    {excludedShowAll ? '仅看前 100 条' : `显示全部 ${excludedRows.length} 条`}
+                  </button>
+                </div>
+              )}
+            </>) : null}
           </details>
         </section>
       </>

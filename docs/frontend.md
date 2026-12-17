@@ -52,6 +52,12 @@
 - 系统更新弹窗正文（`UpdateDialog.tsx` 与 `updates-dialog.css`）改在点击打开时经 `Suspense` + `LazyBoundary` 懒加载，导航栏仅保留轮询与状态摘要。
 - 生产构建入口总字节由 `583,535 B`（gzip `154,951 B`）降至 `370,354 B`（gzip `112,928 B`），且不增加额外首屏 HTTP 分块；回退仅需按原升级流程切回 v0.300.0，无需迁移配置或数据。
 
+**渲染隔离与按需挂载（2026-12-17，R2，回滚版本 v0.300.0）**
+
+- 首页外壳的 `available` 与令牌提示、`TerminalShell` 的工作区分组、侧栏导航与已开标签栏均按稳定字段 `useMemo` 与 `memo` 隔离，不再跟随 2 秒 `/api/shell` 状态轮询整树重渲染。
+- `ExDivArbPage` 1 秒预览倒计时下沉到独立的 `ExDivOpenPreviewBox`/`ExDivClosePreviewBox` 子组件并用可见性感知 `useCoarseNow(1_000)` 驱动；`MonitorExchanges`、`FourLegMetrics`、`OptionsPage` 确认弹窗与 `OptionsRfq` 报价弹窗的自定义 `setInterval` 统一改用 `startCoarseClock` / `useCoarseNow`，标签页隐藏即停并同步校验截至时间。
+- 重算路径（`OptionsPage` 盘口曲线/收益图/任务卡片、`AssetPage` 资产筛选与 `originalById` 映射、`AssetComposition` 分块图、`MonitorRelated` 与 `ChainArbScan` 派生计算、`FundingArbPage` / `FundingArbReturns` 排行行与 `NewsList`）加上 `useMemo` / `memo` 与模块级 `Intl` 格式化器缓存；`NativeSpreadPage` 账户持仓明细、`trading-shared` 历史任务列表与 `CexWickPage` 已排除合约列表（展开后默认限前 100 条可一键切换全部）改为 `<details>` 展开后再挂载内部大表，不改变各交易页原有的倒计时、陈旧标记与提交前过期检查。
+
 ## 监控数据的页面切换
 
 三个市场的主报价、原油和海力士的公开交易所对比、已结算资金费及单所结算历史可以在当前页面会话内复用。复用只到原轮询期限，报价还要满足采集器或交易所的有效期，单所结算记录按两条腿各自的采集时间判断。切回后显示上次报价或结算快照的来源时间。历史到期后先显示快照，同时重新读取。切走即停轮询和在途读取，最多保留 32 份展示数据，超过 30 分钟的历史重新加载。手动刷新立即联系服务端。

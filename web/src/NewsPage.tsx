@@ -1,5 +1,5 @@
 import './news.css';
-import { useDeferredValue, useState } from 'react';
+import { useDeferredValue, useMemo, useState } from 'react';
 import { NewsList } from './NewsList.tsx';
 import { StatePanel, TableEmpty } from './StateViews.tsx';
 import { clock } from './labels.ts';
@@ -18,7 +18,7 @@ export function NewsPage({ onExpired }: { onExpired: () => void }) {
   const { data, status, error, receivedAt } = live;
   const now = receivedAt ?? Date.now();
   const connection = data ? connectionText(data, now) : null;
-  const shown = data ? data.items.filter(item => matchesQuery(item, deferred)) : [];
+  const shown = useMemo(() => (data ? data.items.filter(item => matchesQuery(item, deferred)) : []), [data, deferred]);
   const problem = data ? restProblem(data) : null;
   return <section className="panel" aria-label="EQN 快讯" data-news>
     <div className="section-head">

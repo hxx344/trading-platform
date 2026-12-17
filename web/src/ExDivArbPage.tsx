@@ -27,7 +27,7 @@ import {
   type AutoRuleDraft, type EventDraft, type ExDivTab, type KoruRebalanceConfigDraft, type SettingsDraft,
 } from './exdiv-arb-form.ts';
 import { Callout, StatePanel, TableEmpty } from './StateViews.tsx';
-import { useLiveResource } from './use-live-resource.ts';
+import { useCoarseNow, useLiveResource } from './use-live-resource.ts';
 
 const REFRESH_MS = 5_000;
 
@@ -107,15 +107,90 @@ interface KoruMonitorCardProps {
   onPreviewRebalance: () => void;
   onSubmitRebalance: () => void;
   onCancelRebalancePreview: () => void;
-  nowMs: number;
   busyKey: string | null;
   pollBlocked: boolean;
+}
+
+function ExDivRebalancePreviewBox({
+  preview, busyKey, pollBlocked, onSubmitRebalance, onCancelRebalancePreview,
+}: {
+  preview: LocalRebalancePreview;
+  busyKey: string | null;
+  pollBlocked: boolean;
+  onSubmitRebalance: () => void;
+  onCancelRebalancePreview: () => void;
+}) {
+  const nowMs = useCoarseNow(1_000);
+  const remainSec = Math.max(0, Math.ceil((preview.localExpiresAt - nowMs) / 1000));
+  const expired = remainSec <= 0;
+  return (
+    <div className="exdiv-koru-preview">
+      <div className="exdiv-preview-box">
+        <h3>
+          EWY 单腿实盘调仓预览（{preview.side === 'long' ? '加多' : '减多'} EWYUSDT · {expired ? '已过期，请重新生成' : `剩余 ${remainSec} 秒`}）
+        </h3>
+        <div className="exdiv-leg-pair">
+          <div className="exdiv-leg-card">
+            <div className="muted">双腿指数价与实仓交叉核对（{preview.nyDate}）</div>
+            <div className="exdiv-mono-sub">
+              KORU 指数价 ${preview.koruIndexPrice.toFixed(4)} · EWY 指数价 ${preview.ewyIndexPrice.toFixed(4)}
+            </div>
+            <div className="exdiv-mono-sub">
+              KORU 空单：本地 {preview.localKoruShortQty} / 币安 {preview.remoteKoruShortQty}
+            </div>
+            <div className="exdiv-mono-sub">
+              EWY 多单：本地 {preview.localEwyLongQty} / 币安 {preview.remoteEwyLongQty}
+            </div>
+            <div className="exdiv-mono-sub">
+              可用保证金：{preview.availableMarginUsd !== null ? `$${preview.availableMarginUsd.toFixed(2)}` : '未读取（减多放行）'}
+            </div>
+          </div>
+          <div className="exdiv-leg-card">
+            <div className="muted">单腿拆单计划（仅操作 EWYUSDT）</div>
+            <strong>
+              {preview.side === 'long' ? '买入加多' : '卖出减多'} EWYUSDT {preview.plannedQty} 股
+              （约 ${Math.abs(preview.plannedDeltaUsd).toFixed(2)}{preview.reduceOnly ? ' · reduceOnly' : ''}）
+            </strong>
+            <div className="exdiv-mono-sub">
+              预计 {preview.estimatedSlices} 笔 IOC · 单笔上限 ${preview.maxOrderNotionalUsd} · 保护限价 {preview.limitPrice}
+            </div>
+            <div className="exdiv-mono-sub">
+              目标 EWY ${preview.targetEwyNotionalUsd.toFixed(2)} / 当前 ${preview.currentEwyNotionalUsd.toFixed(2)}（偏离 {formatSignedPct(preview.driftPct)}）
+            </div>
+            {preview.cappedAtUsd !== null ? (
+              <div className="exdiv-unverified-note">
+                已按名义上限截断：封顶 ${preview.cappedAtUsd.toFixed(2)}（原偏离 ${Math.abs(preview.rawDeltaUsd).toFixed(2)}）
+              </div>
+            ) : null}
+          </div>
+        </div>
+        {preview.warnings.length > 0 ? (
+          <Callout tone="warning">
+            {preview.warnings.join('；')}
+          </Callout>
+        ) : null}
+        <div className="exdiv-form-actions">
+          <button
+            type="button"
+            className="button danger"
+            disabled={busyKey !== null || pollBlocked || expired}
+            onClick={onSubmitRebalance}
+          >
+            <CheckCircle2 size={14} aria-hidden="true" /> 确认提交 EWY 实盘调仓
+          </button>
+          <button type="button" className="button secondary" onClick={onCancelRebalancePreview}>
+            放弃预览
+          </button>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 function KoruMonitorCard({
   monitor, mode, koruRebalance, configDraft, configDirty, showConfig, onToggleConfig,
   onChangeConfigDraft, onReloadLatestConfig, onSaveConfig, rebalancePreview,
-  onPreviewRebalance, onSubmitRebalance, onCancelRebalancePreview, nowMs, busyKey, pollBlocked,
+  onPreviewRebalance, onSubmitRebalance, onCancelRebalancePreview, busyKey, pollBlocked,
 }: KoruMonitorCardProps) {
   const { holdings, valuation, market, rebalance } = monitor;
   const freshness = formatKoruFreshness(monitor);
@@ -331,72 +406,109 @@ function KoruMonitorCard({
         </div>
       ) : null}
 
-      {rebalancePreview ? (() => {
-        const remainSec = Math.max(0, Math.ceil((rebalancePreview.localExpiresAt - nowMs) / 1000));
-        const expired = remainSec <= 0;
-        return (
-          <div className="exdiv-koru-preview">
-            <div className="exdiv-preview-box">
-              <h3>
-                EWY 单腿实盘调仓预览（{rebalancePreview.side === 'long' ? '加多' : '减多'} EWYUSDT · {expired ? '已过期，请重新生成' : `剩余 ${remainSec} 秒`}）
-              </h3>
-              <div className="exdiv-leg-pair">
-                <div className="exdiv-leg-card">
-                  <div className="muted">双腿指数价与实仓交叉核对（{rebalancePreview.nyDate}）</div>
-                  <div className="exdiv-mono-sub">
-                    KORU 指数价 ${rebalancePreview.koruIndexPrice.toFixed(4)} · EWY 指数价 ${rebalancePreview.ewyIndexPrice.toFixed(4)}
-                  </div>
-                  <div className="exdiv-mono-sub">
-                    KORU 空单：本地 {rebalancePreview.localKoruShortQty} / 币安 {rebalancePreview.remoteKoruShortQty}
-                  </div>
-                  <div className="exdiv-mono-sub">
-                    EWY 多单：本地 {rebalancePreview.localEwyLongQty} / 币安 {rebalancePreview.remoteEwyLongQty}
-                  </div>
-                  <div className="exdiv-mono-sub">
-                    可用保证金：{rebalancePreview.availableMarginUsd !== null ? `$${rebalancePreview.availableMarginUsd.toFixed(2)}` : '未读取（减多放行）'}
-                  </div>
-                </div>
-                <div className="exdiv-leg-card">
-                  <div className="muted">单腿拆单计划（仅操作 EWYUSDT）</div>
-                  <strong>
-                    {rebalancePreview.side === 'long' ? '买入加多' : '卖出减多'} EWYUSDT {rebalancePreview.plannedQty} 股
-                    （约 ${Math.abs(rebalancePreview.plannedDeltaUsd).toFixed(2)}{rebalancePreview.reduceOnly ? ' · reduceOnly' : ''}）
-                  </strong>
-                  <div className="exdiv-mono-sub">
-                    预计 {rebalancePreview.estimatedSlices} 笔 IOC · 单笔上限 ${rebalancePreview.maxOrderNotionalUsd} · 保护限价 {rebalancePreview.limitPrice}
-                  </div>
-                  <div className="exdiv-mono-sub">
-                    目标 EWY ${rebalancePreview.targetEwyNotionalUsd.toFixed(2)} / 当前 ${rebalancePreview.currentEwyNotionalUsd.toFixed(2)}（偏离 {formatSignedPct(rebalancePreview.driftPct)}）
-                  </div>
-                  {rebalancePreview.cappedAtUsd !== null ? (
-                    <div className="exdiv-unverified-note">
-                      已按名义上限截断：封顶 ${rebalancePreview.cappedAtUsd.toFixed(2)}（原偏离 ${Math.abs(rebalancePreview.rawDeltaUsd).toFixed(2)}）
-                    </div>
-                  ) : null}
-                </div>
-              </div>
-              {rebalancePreview.warnings.length > 0 ? (
-                <Callout tone="warning">
-                  {rebalancePreview.warnings.join('；')}
-                </Callout>
-              ) : null}
-              <div className="exdiv-form-actions">
-                <button
-                  type="button"
-                  className="button danger"
-                  disabled={busyKey !== null || pollBlocked || expired}
-                  onClick={onSubmitRebalance}
-                >
-                  <CheckCircle2 size={14} aria-hidden="true" /> 确认提交 EWY 实盘调仓
-                </button>
-                <button type="button" className="button secondary" onClick={onCancelRebalancePreview}>
-                  放弃预览
-                </button>
-              </div>
-            </div>
+      {rebalancePreview ? (
+        <ExDivRebalancePreviewBox
+          key={rebalancePreview.previewId}
+          preview={rebalancePreview}
+          busyKey={busyKey}
+          pollBlocked={pollBlocked}
+          onSubmitRebalance={onSubmitRebalance}
+          onCancelRebalancePreview={onCancelRebalancePreview}
+        />
+      ) : null}
+    </section>
+  );
+}
+
+function ExDivOpenPreviewBox({
+  preview, busy, pollBlocked, openBlocked, confirmUnverified,
+  onConfirmUnverifiedChange, onSubmit, onCancel,
+}: {
+  preview: LocalExDivPreview; busy: boolean; pollBlocked: boolean; openBlocked: boolean; confirmUnverified: boolean;
+  onConfirmUnverifiedChange: (checked: boolean) => void; onSubmit: () => void; onCancel: () => void;
+}) {
+  const nowMs = useCoarseNow(1_000);
+  const remainSec = Math.max(0, Math.ceil((preview.localExpiresAt - nowMs) / 1000));
+  const expired = remainSec <= 0;
+  return (
+    <div className="exdiv-preview-box">
+      <h3>
+        预览结果（{expired ? '已过期，请重新生成' : `剩余 ${remainSec} 秒`} · {preview.mode === 'live' ? '实盘' : 'Shadow'}）
+      </h3>
+      <div className="exdiv-leg-pair">
+        <div className="exdiv-leg-card">
+          <div className="muted">Leg 1（先执行）· {preview.leg1.venue}</div>
+          <strong>{preview.leg1.side === 'short' ? '做空' : '做多'} {preview.leg1.symbol}</strong>
+          <div className="exdiv-mono-sub">数量 {preview.leg1.quantity} · 保护限价 {preview.leg1.limitPrice} · 名义 ${preview.leg1.notionalUsd}</div>
+        </div>
+        <div className="exdiv-leg-card">
+          <div className="muted">Leg 2（按 Leg1 实际成交比例对冲）· {preview.leg2.venue}</div>
+          <strong>{preview.leg2.side === 'short' ? '做空' : '做多'} {preview.leg2.symbol}</strong>
+          <div className="exdiv-mono-sub">数量 {preview.leg2.quantity} · 保护限价 {preview.leg2.limitPrice} · 名义 ${preview.leg2.notionalUsd}</div>
+        </div>
+      </div>
+      <div className="exdiv-mono-sub">
+        预计净收益：{formatBp(preview.pricing.netYieldLeg1Bp)}（约 {formatUsd(preview.pricing.expectedPnlUsd)} · 立刻开仓{formatFundingNet(preview.pricing.fundingCostLeg1Bp)} bp / {preview.leg1.venue === 'hyperliquid-xyz' ? `HL ${preview.pricing.hlFundingSettlements}期/BN ${preview.pricing.binanceFundingSettlements}期` : `${preview.pricing.binanceFundingSettlements}期`}）
+      </div>
+      {preview.exemptionWarning ? <Callout tone="warning">{preview.exemptionWarning}</Callout> : null}
+      {preview.crossSettlementWarning ? <Callout tone="info">{preview.crossSettlementWarning}</Callout> : null}
+      {preview.requiresUnverifiedConfirm ? (
+        <label className="exdiv-check-inline exdiv-danger-check">
+          <input type="checkbox" checked={confirmUnverified} onChange={e => onConfirmUnverifiedChange(e.target.checked)} />
+          我已人工核实 Binance 对该合约的分红豁免规则，自愿承担非豁免扣款风险
+        </label>
+      ) : null}
+      <div className="exdiv-form-actions">
+        <button
+          type="button"
+          className={preview.mode === 'live' ? 'button danger' : 'button primary'}
+          disabled={busy || pollBlocked || expired || openBlocked}
+          onClick={onSubmit}
+        >
+          <CheckCircle2 size={14} aria-hidden="true" /> 确认提交{preview.mode === 'live' ? '实盘' : '模拟盘'}双腿委托
+        </button>
+        <button type="button" className="button secondary" onClick={onCancel}>放弃预览</button>
+      </div>
+    </div>
+  );
+}
+
+function ExDivClosePreviewBox({
+  preview, eventName, busy, pollBlocked, onSubmit, onCancel,
+}: {
+  preview: LocalExDivPreview; eventName: string; busy: boolean; pollBlocked: boolean;
+  onSubmit: () => void; onCancel: () => void;
+}) {
+  const nowMs = useCoarseNow(1_000);
+  const remainSec = Math.max(0, Math.ceil((preview.localExpiresAt - nowMs) / 1000));
+  const expired = remainSec <= 0;
+  return (
+    <section className="panel exdiv-preview-panel">
+      <div className="panel-heading">
+        <h2>
+          双腿平仓预览 · {eventName}（{preview.positionId ?? ''} · {preview.mode === 'live' ? '实盘' : 'Shadow'} · {expired ? '已过期，请重新生成' : `剩余 ${remainSec} 秒`}）
+        </h2>
+      </div>
+      <div className="exdiv-card-body">
+        <div className="exdiv-leg-pair">
+          <div className="exdiv-leg-card">
+            <div className="muted">平仓 Leg 1 · {preview.leg1.venue}</div>
+            <strong>{preview.leg1.side === 'short' ? '卖出' : '买入'} {preview.leg1.symbol} {preview.leg1.quantity}</strong>
+            <div className="exdiv-mono-sub">保护限价 {preview.leg1.limitPrice}（reduceOnly）</div>
           </div>
-        );
-      })() : null}
+          <div className="exdiv-leg-card">
+            <div className="muted">平仓 Leg 2 · {preview.leg2.venue}</div>
+            <strong>{preview.leg2.side === 'short' ? '卖出' : '买入'} {preview.leg2.symbol} {preview.leg2.quantity}</strong>
+            <div className="exdiv-mono-sub">保护限价 {preview.leg2.limitPrice}（reduceOnly）</div>
+          </div>
+        </div>
+        <div className="exdiv-form-actions">
+          <button type="button" className={preview.mode === 'live' ? 'button danger' : 'button primary'} disabled={busy || pollBlocked || expired} onClick={onSubmit}>
+            确认双腿平仓
+          </button>
+          <button type="button" className="button secondary" onClick={onCancel}>取消</button>
+        </div>
+      </div>
     </section>
   );
 }
@@ -415,7 +527,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
 
   const [banner, setBanner] = useState<{ tone: 'info' | 'success' | 'warning' | 'error'; text: string } | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const openDeadlineNow = useCoarseNow(5_000, resource.receivedAt);
 
   // Tab 1: Opportunities & Calendar state
   const [pathFilter, setPathFilter] = useState<'ALL' | ExDivPath>('ALL');
@@ -480,17 +592,6 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
     }
   }, [tab]);
 
-  // 仅在存在未过期预览时按秒更新倒计时，全部过期后自动停掉定时器（FP1-2 / F-P3-2）
-  const hasActivePreview =
-    (openPreview !== null && openPreview.localExpiresAt > nowMs)
-    || (closePreview !== null && closePreview.localExpiresAt > nowMs)
-    || (rebalancePreview !== null && rebalancePreview.localExpiresAt > nowMs);
-  useEffect(() => {
-    if (!hasActivePreview) return;
-    const id = window.setInterval(() => setNowMs(Date.now()), 1_000);
-    return () => window.clearInterval(id);
-  }, [hasActivePreview]);
-
   // Sync selected event (including reset when deleted) & settings draft (L089 单调修订防旧轮询倒灌)
   useEffect(() => {
     if (!state) return;
@@ -530,7 +631,7 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
   );
 
   const openBlocked = !!selectedRow && (!!selectedRow.pricing.entryBlock
-    || nowMs >= (selectedRow.pricing.binanceWindow?.entryDeadline ?? selectedRow.event.cutoffUtcMs));
+    || openDeadlineNow >= (selectedRow.pricing.binanceWindow?.entryDeadline ?? selectedRow.event.cutoffUtcMs));
 
   // 开仓预览随事件/金额/模式变更立即失效，避免旧预览串单（FP1-2）
   useEffect(() => {
@@ -659,6 +760,13 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
 
   const onPreviewOpen = async () => {
     if (!selectedEventId) return;
+    if (selectedRow) {
+      const deadline = selectedRow.pricing.binanceWindow?.entryDeadline ?? selectedRow.event.cutoffUtcMs;
+      if (selectedRow.pricing.entryBlock || Date.now() >= deadline) {
+        setBanner({ tone: 'warning', text: '当前已过建仓截止时间或暂不可建仓，请刷新状态后再试' });
+        return;
+      }
+    }
     const notional = Number(openNotional.trim());
     if (!openNotional.trim() || !Number.isFinite(notional) || notional < 10) {
       setBanner({ tone: 'warning', text: '请输入有效的 Leg 1 名义金额（至少 10 USD）' });
@@ -676,7 +784,6 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
       if (seq !== openPreviewSeqRef.current || !isAlive()) return;
       const localNow = Date.now();
       setOpenPreview({ ...preview, localExpiresAt: localNow + Math.max(0, preview.expiresAt - preview.createdAt) });
-      setNowMs(localNow);
     } catch (err) {
       if (seq !== openPreviewSeqRef.current || !isAlive()) return;
       handleError(err, '生成双腿开仓预览失败');
@@ -813,7 +920,6 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
       if (seq !== closePreviewSeqRef.current || !isAlive()) return;
       const localNow = Date.now();
       setClosePreview({ ...prv, localExpiresAt: localNow + Math.max(0, prv.expiresAt - prv.createdAt) });
-      setNowMs(localNow);
     } catch (err) {
       if (seq !== closePreviewSeqRef.current || !isAlive()) return;
       handleError(err, '生成平仓预览失败');
@@ -1053,7 +1159,6 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
         configRevision: curState?.koruRebalance?.config.revision ?? 0,
         positionRevision: targetPos?.revision ?? 0,
       });
-      setNowMs(localNow);
     } catch (err) {
       if (seq !== rebalancePreviewSeqRef.current || !isAlive()) return;
       handleError(err, '生成 EWY 单腿调仓预览失败');
@@ -1360,7 +1465,6 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                 rebalancePreviewSeqRef.current += 1;
                 setRebalancePreview(null);
               }}
-              nowMs={nowMs}
               busyKey={busyKey}
               pollBlocked={pollBlocked}
             />
@@ -1690,51 +1794,19 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
                 </button>
               </div>
 
-              {openPreview ? (() => {
-                const openRemainSec = Math.max(0, Math.ceil((openPreview.localExpiresAt - nowMs) / 1000));
-                const openExpired = openRemainSec <= 0;
-                return (
-                <div className="exdiv-preview-box">
-                  <h3>
-                    预览结果（{openExpired ? '已过期，请重新生成' : `剩余 ${openRemainSec} 秒`} · {openPreview.mode === 'live' ? '实盘' : 'Shadow'}）
-                  </h3>
-                  <div className="exdiv-leg-pair">
-                    <div className="exdiv-leg-card">
-                      <div className="muted">Leg 1（先执行）· {openPreview.leg1.venue}</div>
-                      <strong>{openPreview.leg1.side === 'short' ? '做空' : '做多'} {openPreview.leg1.symbol}</strong>
-                      <div className="exdiv-mono-sub">数量 {openPreview.leg1.quantity} · 保护限价 {openPreview.leg1.limitPrice} · 名义 ${openPreview.leg1.notionalUsd}</div>
-                    </div>
-                    <div className="exdiv-leg-card">
-                      <div className="muted">Leg 2（按 Leg1 实际成交比例对冲）· {openPreview.leg2.venue}</div>
-                      <strong>{openPreview.leg2.side === 'short' ? '做空' : '做多'} {openPreview.leg2.symbol}</strong>
-                      <div className="exdiv-mono-sub">数量 {openPreview.leg2.quantity} · 保护限价 {openPreview.leg2.limitPrice} · 名义 ${openPreview.leg2.notionalUsd}</div>
-                    </div>
-                  </div>
-                  <div className="exdiv-mono-sub">
-                    预计净收益：{formatBp(openPreview.pricing.netYieldLeg1Bp)}（约 {formatUsd(openPreview.pricing.expectedPnlUsd)} · 立刻开仓{formatFundingNet(openPreview.pricing.fundingCostLeg1Bp)} bp / {openPreview.leg1.venue === 'hyperliquid-xyz' ? `HL ${openPreview.pricing.hlFundingSettlements}期/BN ${openPreview.pricing.binanceFundingSettlements}期` : `${openPreview.pricing.binanceFundingSettlements}期`}）
-                  </div>
-                  {openPreview.exemptionWarning ? <Callout tone="warning">{openPreview.exemptionWarning}</Callout> : null}
-                  {openPreview.crossSettlementWarning ? <Callout tone="info">{openPreview.crossSettlementWarning}</Callout> : null}
-                  {openPreview.requiresUnverifiedConfirm ? (
-                    <label className="exdiv-check-inline exdiv-danger-check">
-                      <input type="checkbox" checked={confirmUnverified} onChange={e => setConfirmUnverified(e.target.checked)} />
-                      我已人工核实 Binance 对该合约的分红豁免规则，自愿承担非豁免扣款风险
-                    </label>
-                  ) : null}
-                  <div className="exdiv-form-actions">
-                    <button
-                      type="button"
-                      className={openPreview.mode === 'live' ? 'button danger' : 'button primary'}
-                      disabled={busyKey !== null || pollBlocked || openExpired || openBlocked}
-                      onClick={() => void onSubmitOpen()}
-                    >
-                      <CheckCircle2 size={14} aria-hidden="true" /> 确认提交{openPreview.mode === 'live' ? '实盘' : '模拟盘'}双腿委托
-                    </button>
-                    <button type="button" className="button secondary" onClick={() => setOpenPreview(null)}>放弃预览</button>
-                  </div>
-                </div>
-                );
-              })() : null}
+              {openPreview ? (
+                <ExDivOpenPreviewBox
+                  key={openPreview.previewId}
+                  preview={openPreview}
+                  busy={busyKey !== null}
+                  pollBlocked={pollBlocked}
+                  openBlocked={openBlocked}
+                  confirmUnverified={confirmUnverified}
+                  onConfirmUnverifiedChange={setConfirmUnverified}
+                  onSubmit={() => void onSubmitOpen()}
+                  onCancel={() => setOpenPreview(null)}
+                />
+              ) : null}
             </div>
           </section>
 
@@ -1848,40 +1920,17 @@ export function ExDivArbPage({ tab, onExpired }: { tab: ExDivTab; onExpired: () 
       {/* === Tab 3: 持仓、任务与异常核对 === */}
       {tab === 'positions' ? (
         <div className="exdiv-stack">
-          {closePreview ? (() => {
-            const closeRemainSec = Math.max(0, Math.ceil((closePreview.localExpiresAt - nowMs) / 1000));
-            const closeExpired = closeRemainSec <= 0;
-            const targetPos = state.positions.find(p => p.id === closePreview.positionId);
-            return (
-            <section className="panel exdiv-preview-panel">
-              <div className="panel-heading">
-                <h2>
-                  双腿平仓预览 · {targetPos?.eventName ?? closePreview.eventId}（{closePreview.positionId ?? ''} · {closePreview.mode === 'live' ? '实盘' : 'Shadow'} · {closeExpired ? '已过期，请重新生成' : `剩余 ${closeRemainSec} 秒`}）
-                </h2>
-              </div>
-              <div className="exdiv-card-body">
-                <div className="exdiv-leg-pair">
-                  <div className="exdiv-leg-card">
-                    <div className="muted">平仓 Leg 1 · {closePreview.leg1.venue}</div>
-                    <strong>{closePreview.leg1.side === 'short' ? '卖出' : '买入'} {closePreview.leg1.symbol} {closePreview.leg1.quantity}</strong>
-                    <div className="exdiv-mono-sub">保护限价 {closePreview.leg1.limitPrice}（reduceOnly）</div>
-                  </div>
-                  <div className="exdiv-leg-card">
-                    <div className="muted">平仓 Leg 2 · {closePreview.leg2.venue}</div>
-                    <strong>{closePreview.leg2.side === 'short' ? '卖出' : '买入'} {closePreview.leg2.symbol} {closePreview.leg2.quantity}</strong>
-                    <div className="exdiv-mono-sub">保护限价 {closePreview.leg2.limitPrice}（reduceOnly）</div>
-                  </div>
-                </div>
-                <div className="exdiv-form-actions">
-                  <button type="button" className={closePreview.mode === 'live' ? 'button danger' : 'button primary'} disabled={busyKey !== null || pollBlocked || closeExpired} onClick={() => void onSubmitClose()}>
-                    确认双腿平仓
-                  </button>
-                  <button type="button" className="button secondary" onClick={() => setClosePreview(null)}>取消</button>
-                </div>
-              </div>
-            </section>
-            );
-          })() : null}
+          {closePreview ? (
+            <ExDivClosePreviewBox
+              key={closePreview.previewId}
+              preview={closePreview}
+              eventName={state.positions.find(p => p.id === closePreview.positionId)?.eventName ?? closePreview.eventId}
+              busy={busyKey !== null}
+              pollBlocked={pollBlocked}
+              onSubmit={() => void onSubmitClose()}
+              onCancel={() => setClosePreview(null)}
+            />
+          ) : null}
 
           <section className="panel">
             <div className="panel-heading">

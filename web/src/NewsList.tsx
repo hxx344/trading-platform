@@ -1,10 +1,11 @@
+import { memo } from 'react';
 import { stamp } from './labels.ts';
 import { headline, newsTime, type NewsItem } from './news.ts';
 
 // 快讯页与行情监控「异动行情」页签共用的列表（docs/news.md）。工作台没有快讯页面，按日志页的面板与筛选拼，
 // 列表样式在 styles.css《本服务》的快讯一节，只用两处页面都有的令牌。上游文本全部按纯文本显示，链接只有 https。
 
-export function NewsList({ items, now, tag, onCoin }: {
+export const NewsList = memo(function NewsList({ items, now, tag, onCoin }: {
   items: readonly NewsItem[]; now: number;
   /** 每条前面的频道标签（异动行情用）；不给就不显示。 */
   tag?: (item: NewsItem) => string;
@@ -32,4 +33,4 @@ export function NewsList({ items, now, tag, onCoin }: {
       </div>
     </li>)}
   </ol>;
-}
+});

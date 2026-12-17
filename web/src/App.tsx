@@ -1,6 +1,6 @@
 import { RefreshCw } from 'lucide-react';
 import { TerminalShell } from './TerminalShell.tsx';
-import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { shellMarkets, type MarketScope, type MonitorScopes, type ShellView } from '../../src/shell-view.ts';
 import { AppDialogHost } from './AppDialog.tsx';
 import { LazyBoundary } from './LazyBoundary.tsx';
@@ -15,7 +15,7 @@ import { Callout, StatePanel } from './StateViews.tsx';
 import { clock } from './labels.ts';
 import {
   invalidateApyxDisplay, invalidateFundingArbDisplay, invalidateFundingBookDisplay, invalidateMonitorDisplay, invalidateNewsDisplay,
-  invalidateOptionsIvDisplay, invalidateTokenRegimeDisplay, invalidateVarScreenerDisplay, revalidateMonitorState, useLiveResource,
+  invalidateOptionsIvDisplay, invalidateTokenRegimeDisplay, invalidateVarScreenerDisplay, revalidateMonitorState, useCoarseNow, useLiveResource,
 } from './use-live-resource.ts';
 import { readAccessDenied, type ResourceSnapshot } from './live-resource.ts';
 import { ApiError } from './api.ts';
@@ -134,28 +134,40 @@ export function App() {
   }, [observeMonitor, refresh]);
 
   const readToken = useLiveResource<ReadTokenView>(READ_TOKEN_PATH, { intervalMs: READ_TOKEN_REFRESH_MS, onExpired });
-  const tokenNotice = navNotice(readToken.data, Date.now());
+  const tokenNow = useCoarseNow(60_000, readToken.receivedAt);
+  const tokenNotice = useMemo(() => navNotice(readToken.data, tokenNow), [readToken.data, tokenNow]);
   // Only with the Bybit options desk mounted: an IV-only service has no proposals and would answer 404.
   const optionsAi = useOptionsAiNotice(Boolean(state?.modules.options), onExpired);
   const optionsNotice = optionsAiNoticeText(optionsAi.data);
-  const available = new Set<NavEntry>(ALWAYS);
-  if (state) {
-    for (const entry of ['oil', 'options', 'asset', 'news', 'varlighter', 'mev', 'fundingbook'] as const) {
-      if (state.modules[entry]) available.add(entry);
+  const modules = state?.modules;
+  const hasMonitor = state ? state.monitor !== null : false;
+  const hasPerpetualMonitor = Boolean(state?.monitor?.perpetual);
+  const available = useMemo(() => {
+    const next = new Set<NavEntry>(ALWAYS);
+    if (modules) {
+      for (const entry of ['oil', 'options', 'asset', 'news', 'varlighter', 'mev', 'fundingbook'] as const) {
+        if (modules[entry]) next.add(entry);
+      }
+      if (modules.optionsIv) next.add('options');
+      if (modules.varScreener) next.add('var-screener');
+      if (modules.tokenRegime) next.add('token-regime');
+      if (modules.cexWick) next.add('cex-wick');
+      if (modules.exdivArb) next.add('exdiv-arb');
+      if (modules.apyx) next.add('apyx');
+      if (modules.capYt) next.add('cap-yt');
+      if (modules.fundingArb) next.add('funding-arb');
+      if (modules.oil) { next.add('hynix'); next.add('goldoil'); }
+      if (modules.asset) next.add('positions');
+      if (modules.nativeSpread || modules.oil || modules.varScreener || hasPerpetualMonitor) next.add('native-spread');
+      if (hasMonitor) next.add('monitor');
     }
-    if (state.modules.optionsIv) available.add('options');
-    if (state.modules.varScreener) available.add('var-screener');
-    if (state.modules.tokenRegime) available.add('token-regime');
-    if (state.modules.cexWick) available.add('cex-wick');
-    if (state.modules.exdivArb) available.add('exdiv-arb');
-    if (state.modules.apyx) available.add('apyx');
-    if (state.modules.capYt) available.add('cap-yt');
-    if (state.modules.fundingArb) available.add('funding-arb');
-    if (state.modules.oil) { available.add('hynix'); available.add('goldoil'); }
-    if (state.modules.asset) available.add('positions');
-    if (state.modules.nativeSpread || state.modules.oil || state.modules.varScreener || state.monitor?.perpetual) available.add('native-spread');
-    if (state.monitor !== null) available.add('monitor');
-  }
+    return next;
+  }, [
+    Boolean(modules), modules?.oil, modules?.options, modules?.asset, modules?.news, modules?.varlighter,
+    modules?.mev, modules?.fundingbook, modules?.optionsIv, modules?.varScreener, modules?.tokenRegime,
+    modules?.cexWick, modules?.exdivArb, modules?.apyx, modules?.capYt, modules?.fundingArb, modules?.nativeSpread,
+    hasPerpetualMonitor, hasMonitor,
+  ]);
   const current = entryOf(route), crumb = breadcrumbOf(route);
 
   useEffect(() => { if (status === 'ready') setExpired(false); }, [status]);

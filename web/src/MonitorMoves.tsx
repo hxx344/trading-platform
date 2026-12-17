@@ -1,5 +1,5 @@
 import './news.css';
-import { useDeferredValue, useState } from 'react';
+import { useCallback, useDeferredValue, useMemo, useState } from 'react';
 import { NewsList } from './NewsList.tsx';
 import { StatePanel } from './StateViews.tsx';
 import { clock } from './labels.ts';
@@ -18,8 +18,14 @@ export function MovesPanel({ onExpired }: { onExpired: () => void }) {
   const [query, setQuery] = useState('');
   const deferred = useDeferredValue(query);
   const { data, status, error, receivedAt } = live;
+  const items = data?.items;
+  const channels = data?.channels;
+  const shown = useMemo(
+    () => (items ? items.filter(item => inChannel(item, channel) && matchesQuery(item, deferred)) : []),
+    [items, channel, deferred],
+  );
+  const tag = useCallback((item: Parameters<typeof channelName>[0]) => channelName(item, channels ?? []), [channels]);
   if (!data) return status === 'error' || status === 'offline' ? <StatePanel kind="error" title="读取异动行情失败" detail={error?.message ?? '网络离线'} /> : <StatePanel kind="loading" title="加载中…" />;
-  const shown = data.items.filter(item => inChannel(item, channel) && matchesQuery(item, deferred));
   const problem = movesProblem(data);
   const now = receivedAt ?? Date.now();
   return <div className="moves-desk" data-moves>
@@ -38,7 +44,7 @@ export function MovesPanel({ onExpired }: { onExpired: () => void }) {
         </div>
         <input type="search" data-slot="input" value={query} onChange={event => setQuery(event.target.value)} placeholder="币种或关键词" aria-label="筛选异动" />
       </div>
-      {shown.length ? <NewsList items={shown} now={now} tag={item => channelName(item, data.channels)} onCoin={setQuery} />
+      {shown.length ? <NewsList items={shown} now={now} tag={tag} onCoin={setQuery} />
         : <p className="empty-table">{data.loading ? '正在读取异动行情…' : data.items.length ? '没有符合筛选的异动' : '暂无异动'}</p>}
       <p className="moves-note">内容由 eqn.news 程序监测自动生成，不是本服务的报价；以交易所实时行情为准，不构成投资建议。</p>
     </section>

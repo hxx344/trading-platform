@@ -1,5 +1,5 @@
 import './security-audit.css';
-import { memo, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { KeyRound, Lock, RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react';
 import type {
   KeyRotationKind,
@@ -12,15 +12,18 @@ import { api } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import { stamp } from './labels.ts';
 import { Callout } from './StateViews.tsx';
+import {
+  clearStepUpToken,
+  getStepUpToken,
+  setStepUpToken,
+  subscribeStepUpToken,
+} from './step-up-client.ts';
 import { useCoarseNow, useLiveResource } from './use-live-resource.ts';
 import {
-  clearCachedStepUp,
-  getCachedStepUp,
   KEY_ROTATION_PATH,
   keyKindLabel,
   rotationStatus,
   SECURITY_STATUS_PATH,
-  setCachedStepUp,
   stepUpMethodLabel,
   stepUpRemainingText,
   validateCycleDaysInput,
@@ -46,10 +49,15 @@ export const SecuritySettingsPanel = memo(function SecuritySettingsPanel({ onExp
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  // Step-up interactive verification state
+  // Step-up interactive verification state (backed by global memory-only step-up-client.ts)
   const [stepUpMode, setStepUpMode] = useState<'totp' | 'password'>('totp');
   const [stepUpInput, setStepUpInput] = useState('');
-  const [localStepUp, setLocalStepUp] = useState(() => getCachedStepUp());
+  const [localStepUp, setLocalStepUp] = useState(() => getStepUpToken());
+
+  useEffect(() => {
+    setLocalStepUp(getStepUpToken());
+    return subscribeStepUpToken(setLocalStepUp);
+  }, []);
 
   // Key rotation defaults & manual add state
   const [apiDaysDraft, setApiDaysDraft] = useState<string | null>(null);
@@ -63,7 +71,7 @@ export const SecuritySettingsPanel = memo(function SecuritySettingsPanel({ onExp
   const kr = rotationRes.data;
   if (!sec && statusRes.status === 'error') return null;
 
-  const activeToken = localStepUp && now < localStepUp.expiresAt ? localStepUp : getCachedStepUp(now);
+  const activeToken = localStepUp && now < localStepUp.expiresAt ? localStepUp : getStepUpToken(now);
   const effectiveExpiresAt = activeToken?.expiresAt ?? sec?.stepUp.sessionStepUpExpiresAt ?? null;
   const effectiveMethod = activeToken?.method ?? sec?.stepUp.sessionStepUpMethod ?? null;
   const remainingText = stepUpRemainingText(effectiveExpiresAt, now);
@@ -112,6 +120,7 @@ export const SecuritySettingsPanel = memo(function SecuritySettingsPanel({ onExp
     }
     const res = await api<{ enabled: true; recoveryCodes: string[] }>('/api/security/totp/confirm', { body: { code } });
     if (!dialog.isAlive()) return;
+    clearStepUpToken();
     setSetup(null);
     setConfirmCode('');
     setRecoveryCodes(res.recoveryCodes);
@@ -128,55 +137,38 @@ export const SecuritySettingsPanel = memo(function SecuritySettingsPanel({ onExp
     const body = useTotp ? { code: raw } : { password: stepUpInput };
     const issued = await api<{ token: string; expiresAt: number; method: StepUpMethod }>('/api/security/step-up', { body });
     if (!dialog.isAlive()) return;
-    setCachedStepUp(issued.token, issued.expiresAt, issued.method);
-    setLocalStepUp({ token: issued.token, expiresAt: issued.expiresAt, method: issued.method });
+    setStepUpToken(issued.token, issued.expiresAt, issued.method);
     setStepUpInput('');
     setMessage({ tone: 'ok', text: `二次校验已通过（${stepUpMethodLabel(issued.method)}），5 分钟内可执行高危操作。` });
   });
 
   const disableTotp = () => void runAction(async () => {
-    const token = getCachedStepUp()?.token;
-    if (!token) {
-      setMessage({ tone: 'err', text: '关闭 2FA 属于高危操作：请先在右侧「高危二次校验」输入 6 位 TOTP 验证码或恢复码完成验证。' });
-      return;
-    }
     if (!await dialog.confirm('确定关闭 TOTP 两步验证？关闭后将移除 totp.json，登录恢复为单密码模式。', {
       title: '关闭两步验证', confirmLabel: '确认关闭', tone: 'danger',
     })) return;
     if (!dialog.isAlive()) return;
-    await api('/api/security/totp/disable', { body: {}, stepUpToken: token });
+    await api('/api/security/totp/disable', { body: {} });
     if (!dialog.isAlive()) return;
-    clearCachedStepUp();
-    setLocalStepUp(null);
+    clearStepUpToken();
     setRecoveryCodes(null);
     setMessage({ tone: 'ok', text: '两步验证已关闭。' });
   });
 
   const regenerateRecovery = () => void runAction(async () => {
-    const token = getCachedStepUp()?.token;
-    if (!token) {
-      setMessage({ tone: 'err', text: '重置恢复码属于高危操作：请先输入 6 位 TOTP 验证码或恢复码完成二次校验。' });
-      return;
-    }
     if (!await dialog.confirm('重新生成 8 个一次性恢复码后，旧恢复码将全部立即作废。确定继续？', {
       title: '重置恢复码', confirmLabel: '确认重置', tone: 'danger',
     })) return;
     if (!dialog.isAlive()) return;
-    const res = await api<{ recoveryCodes: string[] }>('/api/security/totp/regenerate-recovery', { body: {}, stepUpToken: token });
+    const res = await api<{ recoveryCodes: string[] }>('/api/security/totp/regenerate-recovery', { body: {} });
     if (!dialog.isAlive()) return;
+    clearStepUpToken();
     setRecoveryCodes(res.recoveryCodes);
     setMessage({ tone: 'ok', text: '已重置 8 个恢复码，请立即离线保存。' });
   });
 
   const toggleRequireWithout2fa = (next: boolean) => void runAction(async () => {
-    const token = getCachedStepUp()?.token;
-    if (sec?.stepUp.active && !token) {
-      setMessage({ tone: 'err', text: '修改已启用的二次校验策略须先在下方完成一次二次校验。' });
-      return;
-    }
     await api('/api/security/settings', {
       body: { requireStepUpWithout2fa: next },
-      ...(token ? { stepUpToken: token } : {}),
     });
     if (!dialog.isAlive()) return;
     setMessage({ tone: 'ok', text: next ? '已开启未启用 2FA 时的登录密码二次校验。' : '已关闭未启用 2FA 时的密码二次校验。' });

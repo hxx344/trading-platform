@@ -1,0 +1,27 @@
+/* 全局高危写操作二次校验弹窗独立懒加载样式表（仅命中 403 step_up_required 时按需加载，0 内联 style=）。 */
+.stepup-dialog{width:min(480px,calc(100vw - 24px))}
+.stepup-dialog-body{display:flex;flex-direction:column;gap:var(--space-md)}
+.stepup-context{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border:1px solid var(--warning-border);border-radius:var(--radius-sm);background:var(--warning-soft)}
+.stepup-context-head{display:flex;align-items:center;justify-content:space-between;gap:var(--space-sm);flex-wrap:wrap}
+.stepup-context-title{font-size:.75rem;font-weight:600;color:var(--warning)}
+.stepup-pending-badge{display:inline-flex;align-items:center;padding:1px 8px;border-radius:var(--radius-pill);font-size:.6875rem;font-weight:600;border:1px solid var(--accent-border);background:var(--accent-subtle);color:var(--accent);white-space:nowrap}
+.stepup-tags{display:flex;flex-wrap:wrap;gap:6px;margin:0;padding:0;list-style:none}
+.stepup-tags li{font-size:.75rem;font-weight:600;padding:2px 9px;border-radius:var(--radius-pill);border:1px solid var(--surface-5);background:var(--surface-2);color:var(--text-primary)}
+.stepup-context-msg{margin:0;font-size:.75rem;line-height:1.6;color:var(--text-secondary);overflow-wrap:anywhere}
+.stepup-mode-switch{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;padding:3px;border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-1)}
+.stepup-mode-btn{min-height:var(--control-height);padding:4px 10px;border:1px solid transparent;border-radius:var(--radius-sm);background:transparent;color:var(--text-secondary);font-size:.75rem;font-weight:500;text-align:center;transition:background-color .15s ease,border-color .15s ease,color .15s ease}
+.stepup-mode-btn:hover:not(:disabled){color:var(--text-primary);background:var(--surface-2)}
+.stepup-mode-btn.active{background:var(--surface-3);border-color:var(--accent-border);color:var(--accent);font-weight:600}
+.stepup-form{display:flex;flex-direction:column;gap:var(--space-md)}
+.stepup-field{display:flex;flex-direction:column;gap:5px;font-size:.75rem;color:var(--text-secondary)}
+.stepup-field label{font-weight:600;color:var(--text-primary)}
+.stepup-field input{height:var(--control-height-lg);padding:6px 10px;border:1px solid var(--surface-5);border-radius:var(--radius-sm);background:var(--surface-0);color:var(--text-primary);font-family:var(--font-mono);font-size:.875rem;letter-spacing:.04em;width:100%;min-width:0}
+.stepup-field input:focus{border-color:var(--accent);outline:none;box-shadow:0 0 0 2px var(--accent-subtle)}
+.stepup-note{margin:0;font-size:.6875rem;line-height:1.55;color:var(--text-tertiary)}
+.stepup-countdown{font-family:var(--font-mono);font-weight:600;color:var(--warning)}
+.stepup-foot{display:flex;align-items:center;justify-content:flex-end;gap:var(--space-sm);flex-wrap:wrap}
+@media(max-width:460px){
+  .stepup-mode-switch{grid-template-columns:1fr}
+  .stepup-foot{justify-content:stretch}
+  .stepup-foot .button{flex:1 1 auto}
+}

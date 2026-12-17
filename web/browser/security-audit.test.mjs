@@ -1,12 +1,16 @@
-// 安全加固（2FA 设置、高危二次校验、密钥轮换提醒）与不可篡改操作审计页双视口浏览器验收（1280 & 390）。
+// 安全加固（2FA 设置、高危二次校验、全局 Step-Up 弹窗桥接、密钥轮换提醒）与不可篡改操作审计页双视口浏览器验收（1280 & 390）。
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { hashPassword, parsePasswordHash } from '../../src/login-password.ts';
+import { registerModuleHttp } from '../../src/module-routes.ts';
+import { cockpitHttp } from '../../src/service/cockpit-http.ts';
+import { createKillSwitchController } from '../../src/service/kill-switch.ts';
 import { createSecurityRuntime } from '../../src/service/security-wiring.ts';
 import { generateTotp } from '../../src/security/totp.ts';
+import { TOTP_FILE } from '../../src/security/types.ts';
 import { launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
 
 const PASSWORD = 'browser-sec-audit-pass-99';
@@ -147,5 +151,209 @@ for (const size of [viewport, mobile]) {
     runtime.database.db.prepare("UPDATE audit_log SET summary_redacted = 'tampered-by-test' WHERE seq = 1").run();
     await auditPage.locator('[data-audit-verify]').click();
     await auditPage.locator('[data-audit-chain-status]').getByText(/哈希链完整性异常：序号 #1/).waitFor();
+  });
+
+  test(`全局 Step-Up 弹窗桥接（急停 2FA 原号重放、取消保留 requestId 与 totp_file_invalid fail-closed） ${size.width}`, async t => {
+    let clockMs = Date.UTC(2026, 11, 18, 6, 0, 0);
+    const secDir = mkdtempSync(join(tmpdir(), 'tp-stepup-browser-'));
+    const runtime = createSecurityRuntime({
+      dir: secDir,
+      password: PASSWORD_HASH,
+      now: () => clockMs,
+      log() {},
+    });
+    t.after(() => {
+      runtime.close();
+      rmSync(secDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    });
+
+    // Enable 2FA ahead of time with deterministic TOTP secret.
+    const pendingSetup = runtime.totp.beginSetup('browser-seed');
+    const secretBase32 = pendingSetup.secretBase32;
+    await runtime.totp.confirmSetup('browser-seed', generateTotp(secretBase32, clockMs));
+    clockMs += 30_000;
+
+    const overviewPayload = ksSnapshot => ({
+      generatedAt: clockMs,
+      overallLevel: 'warn',
+      asset: {
+        available: true, imported: true, dataKind: 'personal',
+        totalUsd: 385_400, adjustedUsd: 385_400,
+        dailyChangeUsd: 2_150, dailyChangePct: 0.56, dailyChangeDate: '2026-12-18',
+        stale: false, missingValues: 0, partial: false,
+        lastSyncAt: new Date(clockMs - 15_000).toISOString(), staleReason: null, error: null,
+      },
+      strategySummary: { totalEnabled: 2, running: 2, paused: 0, stopped: 0, error: 0, attention: 0, idle: 0, attentionTotal: 0, pendingTotal: 0 },
+      strategies: [
+        { key: 'native-spread', label: '原生跨所套利', href: '#/native-spread', enabled: true, state: 'running', level: 'normal', activeCount: 2, attentionCount: 0, pendingCount: 0, summary: '活跃规则 2，持仓正常', canKillSwitch: true },
+        { key: 'cex-wick', label: 'CEX 接针', href: '#/cex-wick', enabled: true, state: 'running', level: 'warn', activeCount: 3, attentionCount: 0, pendingCount: 0, summary: 'Gate + Bitget 挂单运行中', canKillSwitch: true },
+      ],
+      risk: {
+        level: 'normal', totalGrossNotionalUsd: 80_000, totalNetDeltaUsd: 0,
+        symbolExposures: [{ symbol: 'BTC', longNotionalUsd: 40_000, shortNotionalUsd: 40_000, netDeltaUsd: 0, grossNotionalUsd: 80_000, hedgeRatioPct: 100, sources: ['native-spread'], level: 'normal' }],
+        venueMargins: [{ venue: 'binance', source: 'native-spread', equityUsd: 100_000, availableUsd: 72_000, initialMarginUsd: 28_000, maintMarginUsd: 12_000, marginUsagePct: 28, maintMarginRatePct: 12, marginGuarded: false, level: 'normal', stale: false, error: null }],
+        defiHealth: [],
+        dataQuality: { partial: false, missingSources: [], note: null },
+      },
+      alerts: { available: true, unackedCounts: { total: 0, p0: 0, p1: 0 }, recentUnacked: [], quietActive: false, quietUntil: null },
+      l205: { available: false, updatedAt: null, failClosed: false, degradedProviderCount: 0, providerCount: 0, claimCount: 0, conflictCount: 0, quotaCount: 0, activeReservationCount: 0, conflicts: [] },
+      killSwitch: ksSnapshot,
+    });
+
+    const ksBackendCalls = [];
+    const site = await serve(t, h => {
+      const ks = createKillSwitchController({
+        dir: h.dir,
+        now: () => clockMs,
+        targets: [
+          {
+            module: 'native-spread',
+            label: '原生跨所套利',
+            enabled: () => true,
+            execute: async () => ({ status: 'paused', pausedCount: 2, message: '已暂停 2 条跨所自动规则' }),
+          },
+          {
+            module: 'cex-wick',
+            label: 'CEX 接针',
+            enabled: () => true,
+            execute: async () => ({ status: 'cancelled', pausedCount: 1, cancelledCount: 3, message: '已撤销 3 笔接针挂单' }),
+          },
+        ],
+        alert: { notify: () => 1 },
+        log() {},
+      });
+      t.after(() => ks.close());
+      return {
+        password: PASSWORD_HASH,
+        security: runtime.bridge,
+        moduleHttp: registerModuleHttp([cockpitHttp({
+          overview: async () => overviewPayload(ks.snapshot(10)),
+          killSwitch: async (input, sessionId) => {
+            ksBackendCalls.push(input);
+            return ks.trigger(input, sessionId);
+          },
+          killSwitchHistory: limit => ks.history(limit),
+        })]),
+      };
+    });
+
+    const page = await openPage(t, browser, site, size);
+    const ksNetworkLog = [];
+    page.on('response', async res => {
+      if (new URL(res.url()).pathname !== '/api/risk/kill-switch') return;
+      const req = res.request();
+      const body = req.postDataJSON();
+      ksNetworkLog.push({
+        method: req.method(),
+        requestId: body?.requestId ?? null,
+        stepUpHeader: req.headers()['x-pa-stepup-token'] ?? null,
+        status: res.status(),
+      });
+    });
+
+    await page.goto(site.origin + '/#/overview');
+    await page.locator('[data-overview-cockpit]').waitFor();
+
+    const triggerSel = size.width <= 760
+      ? '[data-kill-switch-trigger="mobile"]'
+      : '[data-kill-switch-trigger="topbar"]';
+    await page.locator(triggerSel).click();
+    const ksDialog = page.locator('[data-kill-switch-dialog]');
+    await ksDialog.waitFor({ state: 'visible' });
+    await ksDialog.locator('[data-ks-confirm-input]').fill('EMERGENCY-STOP');
+
+    // 1. Submit kill-switch without step-up token -> 403 step_up_required -> StepUpModal pops up over KillSwitchDialog.
+    await ksDialog.locator('[data-ks-submit]').click();
+    const stepUpModal = page.locator('[data-stepup-modal]');
+    await stepUpModal.waitFor({ state: 'visible' });
+    await stepUpModal.getByText('急停 / 紧急撤单 / 紧急暂停').first().waitFor();
+
+    const modalLayout = await page.evaluate(() => ({
+      overflowX: document.documentElement.scrollWidth - window.innerWidth,
+      inlineStyles: document.querySelectorAll('[style]').length,
+    }));
+    assert.equal(modalLayout.overflowX, 0, `StepUpModal ${size.width} 不应横向溢出`);
+    assert.equal(modalLayout.inlineStyles, 0, `StepUpModal ${size.width} 不允许内联 style=`);
+
+    if (size.width === viewport.width && process.env.TP_STEPUP_SHOT_DIR) {
+      await page.screenshot({ path: join(process.env.TP_STEPUP_SHOT_DIR, 'stepup-modal-1280.png'), fullPage: false });
+    }
+
+    // 2. Click Cancel on StepUpModal -> clean abort, NO second kill-switch request, original requestId retained.
+    await stepUpModal.locator('[data-stepup-modal-cancel]').click();
+    await stepUpModal.waitFor({ state: 'hidden' });
+    await ksDialog.getByText(/已取消高危操作二次校验/).waitFor();
+    await page.waitForTimeout(150);
+    assert.equal(ksNetworkLog.length, 1, '取消二次校验后不得发出第二次急停请求');
+    assert.equal(ksNetworkLog[0].status, 403);
+    assert.equal(ksNetworkLog[0].stepUpHeader, null);
+    assert.equal(ksBackendCalls.length, 0);
+    const originalRequestId = ksNetworkLog[0].requestId;
+    assert.ok(typeof originalRequestId === 'string' && originalRequestId.length >= 16);
+
+    // 3. Re-submit kill-switch -> MUST reuse the EXACT SAME requestId -> opens StepUpModal again.
+    await ksDialog.locator('[data-ks-submit]').click();
+    await stepUpModal.waitFor({ state: 'visible' });
+
+    // Wrong TOTP code returns 401 step_up_failed: shows inline modal error and MUST NOT falsely expire session.
+    const validTotp = generateTotp(secretBase32, clockMs);
+    const wrongCode = validTotp === '000000' ? '111111' : '000000';
+    await stepUpModal.locator('[data-stepup-modal-input]').fill(wrongCode);
+    await stepUpModal.locator('[data-stepup-modal-submit]').click();
+    await stepUpModal.locator('[data-stepup-modal-error]').getByText(/无效/).waitFor();
+    assert.equal(await page.getByText(/会话已失效，请刷新页面重新登录/).count(), 0, 'TOTP 输入错误不应误判会话失效');
+
+    // Esc closes StepUpModal cleanly without firing a second kill-switch request, still preserving requestId.
+    await page.keyboard.press('Escape');
+    await stepUpModal.waitFor({ state: 'hidden' });
+    assert.equal(ksNetworkLog.length, 2);
+
+    // Re-submit once more (same originalRequestId!) and complete with valid TOTP -> automatic replay succeeds (200)!
+    await ksDialog.locator('[data-ks-submit]').click();
+    await stepUpModal.waitFor({ state: 'visible' });
+    await stepUpModal.locator('[data-stepup-modal-input]').fill(validTotp);
+    await stepUpModal.locator('[data-stepup-modal-submit]').click();
+    await stepUpModal.waitFor({ state: 'hidden' });
+    await ksDialog.getByText(/全部目标模块已确认停止或处于空闲/).waitFor();
+
+    assert.equal(ksNetworkLog.length, 4, '应依次发生：首次 403、取消后重试 403、Esc 后重试 403、验证通过自动重放 200');
+    assert.equal(ksNetworkLog[1].requestId, originalRequestId, '取消后再次提交必须保留原 requestId');
+    assert.equal(ksNetworkLog[1].status, 403);
+    assert.equal(ksNetworkLog[2].requestId, originalRequestId, 'Esc 关闭后再次提交必须保留原 requestId');
+    assert.equal(ksNetworkLog[2].status, 403);
+    assert.equal(ksNetworkLog[3].requestId, originalRequestId, 'Step-Up 自动重放必须严格保留完全相同的 requestId');
+    assert.equal(ksNetworkLog[3].method, 'POST');
+    assert.ok(typeof ksNetworkLog[3].stepUpHeader === 'string' && ksNetworkLog[3].stepUpHeader.startsWith('tps_'), '自动重放必须携带有效 x-pa-stepup-token');
+    assert.equal(ksNetworkLog[3].status, 200);
+    assert.equal(ksBackendCalls.length, 1);
+    assert.equal(ksBackendCalls[0].requestId, originalRequestId);
+
+    // Token MUST stay strictly in JS memory (never written to localStorage, sessionStorage, or cookies).
+    const storageLeak = await page.evaluate(() => {
+      const localVals = Object.values({ ...localStorage }).join(' ');
+      const sessionVals = Object.values({ ...sessionStorage }).join(' ');
+      return localVals.includes('tps_') || sessionVals.includes('tps_') || document.cookie.includes('tps_');
+    });
+    assert.equal(storageLeak, false, 'x-pa-stepup-token 严禁写入 localStorage / sessionStorage / cookie');
+
+    // 4. Corrupt totp.json on disk & test fail-closed: both real empty-methods 403 AND explicit totp_file_invalid MUST NOT loop StepUpModal!
+    writeFileSync(join(secDir, TOTP_FILE), '{corrupted_totp_json', { mode: 0o600 });
+    const countBeforeCorrupt = ksNetworkLog.length;
+    await ksDialog.locator('[data-ks-submit]').click();
+    await ksDialog.getByText(/totp\.json 状态异常/).waitFor();
+    await page.waitForTimeout(150);
+    assert.equal(await stepUpModal.count(), 0, 'totp.json 异常（空 methods fail-closed）不得弹出 StepUpModal');
+    assert.equal(ksNetworkLog.length, countBeforeCorrupt + 1, 'fail-closed 不得循环重放');
+
+    // Explicit code: 'totp_file_invalid' response -> direct fail-closed error, zero modal popup.
+    await page.route('**/api/risk/kill-switch', route => route.fulfill({
+      status: 500,
+      json: { code: 'totp_file_invalid', message: 'totp.json 状态异常（权限过宽，需 0600）' },
+    }), { times: 1 });
+    await ksDialog.locator('[data-ks-submit]').click();
+    await ksDialog.getByText(/权限过宽，需 0600/).waitFor();
+    await page.waitForTimeout(150);
+    assert.equal(await stepUpModal.count(), 0, '收到 totp_file_invalid 绝不弹出或循环弹窗');
+    assert.equal(ksNetworkLog.length, countBeforeCorrupt + 2);
   });
 }

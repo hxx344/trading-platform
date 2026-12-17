@@ -16,9 +16,10 @@
 2. **持久化防爆破**：
    - 登录密码、2FA 验证码与高危二次校验失败计数及退避锁定持久化至独立库 `<dataDir>/security-audit.sqlite`（`login_throttle` 表），服务重启后不丢失未到期的锁定状态。
    - 保留既有按来源 IP（IPv6 归并 `/64`，IPv4-mapped 归并 IPv4）与全局退避语义，以及 `access-url` 立即解除锁定能力。
-3. **高危写操作后端分级二次校验（Step-Up）**：
-   - 开启 2FA 后，后端对高危写接口（开实盘/确认实盘下单、调杠杆、人工强平、急停、钱包/私钥与交易所凭据导入及移除、授权/部署金库、关闭 2FA/重置恢复码、修改备用告警通道）强制校验请求头 `x-pa-stepup-token`（含版本化写入口 `/api/trade-requests/v1/write/*` 规范化拦截）。
+3. **高危写操作后端分级二次校验与前端全局弹窗闭环（Step-Up）**：
+   - 开启 2FA 后，后端对高危写接口（开实盘/确认实盘下单、调杠杆、人工强平、急停、修改跨策略 L205 保证金配额 `POST /api/risk/l205/quotas`、钱包/私钥与交易所凭据导入及移除、授权/部署金库、关闭 2FA/重置恢复码、修改备用告警通道）强制校验请求头 `x-pa-stepup-token`（含版本化写入口 `/api/trade-requests/v1/write/*` 规范化拦截）。
    - 该令牌通过 `POST /api/security/step-up` 验证一次 TOTP 码 / 恢复码或当前登录密码签发，有效期 5 分钟，严格绑定当前登录会话并在登出/关闭 2FA 时吊销；关闭 2FA 与重置恢复码要求由 TOTP 或恢复码签发的二次校验令牌。
+   - 前端提供全局零存储内存令牌客户端与按需懒加载验证弹窗（`web/src/step-up-client.ts`、`web/src/StepUpModal.tsx`、`web/src/step-up-modal.css`）：`web/src/api.ts` 对非 GET `/api/` 写请求自动附带内存有效令牌；命中 `403 step_up_required` 时单飞唤起全局弹窗（并发请求仅弹一窗），验证成功后严格保留完全相同的 `method`/`body`/`requestId`/`headers`/`signal` 自动原号重放（单次调用最多重放 1 次，遵守 L229 幂等红线）；用户取消时抛出不带 HTTP 状态码的 `StepUpCancelledError` 保留原 `requestId` 且不重发；遇 `totp_file_invalid` 或空 `methods` 等 fail-closed 响应直接报错，绝不循环弹窗；收到 `401`、登出或关闭/重置 2FA 时立即清空内存令牌。
    - 未开启 2FA 时默认平滑放行；可在设置页勾选「未开启 2FA 时也要求登录密码二次校验」（需已配置登录密码，防止无密码环境自锁）。
 4. **不可篡改操作审计流水与「操作审计」页（`#/audit`）**：
    - 所有 `/api/*` 写操作（`POST`/`PUT`/`DELETE`/`PATCH`）及登录认证事件自动落盘至 `security-audit.sqlite` 的只追加表 `audit_log`，逐行计算 `prev_hash → entry_hash` SHA-256 哈希链（涵盖 `seq` 与全字段），落库前强制清洗密码、API Key、私钥、Webhook、Token、`otpauth://` 与 URL 凭据。
@@ -45,11 +46,13 @@
   - `src/service/main.ts`：启动安全运行时、传入 `runExecutor`、在现有后台循环定时检查轮换提醒、在 `onStopped` 隔离关闭。
   - `src/service/feishu-alerts.ts`：新增 `key-rotation` 系统告警类别，支持页面开关治理。
 - **前端新增与登记**：
-  - `web/src/security-audit.css`（懒加载独立 CSS，`index.css` / `styles.css` / `shell.css` 0 增量，0 内联 `style=`）。
-  - `web/src/security-audit-form.ts`（无 DOM 依赖纯逻辑与格式化/筛选/导出辅助）。
-  - `web/src/SecuritySettingsPanel.tsx`（嵌入 `web/src/SettingsPage.tsx`）。
+  - `web/src/security-audit.css`、`web/src/step-up-modal.css`（均为懒加载独立 CSS，`index.css` / `styles.css` / `shell.css` 0 增量，0 内联 `style=`）。
+  - `web/src/step-up-client.ts`（仅 JS 内存短期令牌、单飞弹窗协调器、fail-closed 挑战解析与 `StepUpCancelledError`）。
+  - `web/src/StepUpModal.tsx`（懒加载全局二次校验弹窗，支持 6 位 TOTP/恢复码与登录密码切换、限流倒计时、取消/Esc 关闭与顶层 `<dialog>` 堆叠）。
+  - `web/src/security-audit-form.ts`（无 DOM 依赖纯逻辑与格式化/筛选/导出辅助，共享 `step-up-client.ts` 内存令牌）。
+  - `web/src/SecuritySettingsPanel.tsx`（嵌入 `web/src/SettingsPage.tsx`，复用共享内存令牌并在开启/关闭/重置恢复码时清空旧令牌）。
   - `web/src/AuditLogPage.tsx`（`#/audit` 懒加载页面）。
-  - `web/src/route-parse.ts`、`web/src/workspace-nav.ts`、`web/src/App.tsx`、`web/src/TerminalShell.tsx`、`web/src/api.ts`（极简路由登记与可选 `stepUpToken` 请求头透传）。
+  - `web/src/route-parse.ts`、`web/src/workspace-nav.ts`、`web/src/App.tsx`（挂载懒加载 `StepUpModalHost`）、`web/src/TerminalShell.tsx`、`web/src/api.ts`（自动附带内存 `x-pa-stepup-token`、`403 step_up_required` 单飞弹窗原号重放与 `401`/登出清理）。
 - **测试与文档**：
   - `test/security-audit.test.ts`、`web/browser/security-audit.test.mjs`、`test/workspace-nav.test.ts`、`test/read-token.test.ts`、`docs/security-audit.md`。
 
@@ -72,7 +75,7 @@
 
 - 不修改 `deploy/` 安装脚本、`systemd` 单元或 root 提权助手。
 - 不实现浏览器内联二维码第三方库渲染（页面展示 Base32 手动录入密钥、标准 `otpauth://` URI 与一键复制，零外部依赖、满足严格生产 CSP）。
-- 不为业务页逐个改造高危操作弹窗（后续可基于统一 `403 step_up_required` 响应码与 `web/src/api.ts` `stepUpToken` 支持渐进增强；设置页已内置高危二次校验签发与关闭 2FA 联动验证）。
+- 业务页无需逐个改造高危操作弹窗：已通过 `web/src/api.ts` + `web/src/step-up-client.ts` + 懒加载 `web/src/StepUpModal.tsx` 实现全局前端 Step-Up 弹窗与保留原 `method`/`body`/`requestId`/`headers`/`signal` 的原号重放闭环（含 `#/overview` 一键急停 `POST /api/risk/kill-switch`、平台 L205 配额写入 `POST /api/risk/l205/quotas` 及全部高危写入口；令牌仅存 JS 内存，严禁落盘，取消保留原 `requestId`，`totp_file_invalid` 与空 `methods` 严格 fail-closed 不弹窗循环）。
 - 不向只读令牌（MCP）开放任何 `/api/security/*` 接口（只读令牌访问一律 `403`）。
 
 ---

@@ -1,5 +1,5 @@
 // 高危写操作后端分级二次校验（Step-Up Auth，docs/security-audit.md）：
-// - 开启 2FA 后对八大类高危写接口强制要求 x-pa-stepup-token（同时覆盖 /api/trade-requests/v1/write/* 规范路径）；
+// - 开启 2FA 后对九大类高危写接口强制要求 x-pa-stepup-token（同时覆盖 /api/trade-requests/v1/write/* 规范路径）；
 // - 令牌通过 POST /api/security/step-up 验证 TOTP/恢复码或当前登录密码签发，5 分钟有效、严格绑定当前会话；
 // - 未开启 2FA 时默认平滑兼容，可在设置页显式开启「未开 2FA 时要求密码二次校验」（需已设置登录密码防自锁）。
 import { createHash, randomBytes } from 'node:crypto';
@@ -26,6 +26,7 @@ export const HIGH_RISK_CATEGORIES: readonly { id: string; label: string }[] = [
   { id: 'leverage', label: '调整杠杆' },
   { id: 'force_unwind', label: '人工强平 / 平仓减险' },
   { id: 'emergency_stop', label: '急停 / 紧急撤单 / 紧急暂停' },
+  { id: 'risk_quota', label: '修改跨策略账户保证金配额（L205）' },
   { id: 'wallet_credential', label: '钱包、私钥或交易所凭据导入与移除' },
   { id: 'vault_deploy_approve', label: '金库授权与部署' },
   { id: 'security_policy', label: '关闭 2FA、重置恢复码或修改二次校验策略' },
@@ -193,6 +194,11 @@ const HIGH_RISK_RULES: readonly HighRiskRule[] = [
     match: p => EXACT_EMERGENCY_STOP.has(p)
       || /^\/api\/jobs\/[0-9a-f-]{36}\/stop$/i.test(p)
       || /^\/api\/(?:risk\/)?kill-switch(?:\/|$)/.test(p),
+  },
+  {
+    id: 'risk_quota',
+    label: '修改跨策略账户保证金配额（L205）',
+    match: p => /^\/api\/risk\/l205\/quotas(?:\/|$)/.test(p),
   },
   {
     id: 'live_start',

@@ -5,6 +5,11 @@ import type {
   KeyRotationKind,
   StepUpMethod,
 } from '../../src/security/types.ts';
+import {
+  clearStepUpToken,
+  getStepUpToken,
+  setStepUpToken,
+} from './step-up-client.ts';
 
 export const SECURITY_STATUS_PATH = '/api/security/status';
 export const KEY_ROTATION_PATH = '/api/security/key-rotation';
@@ -140,22 +145,15 @@ export function validateCycleDaysInput(raw: string, label: string): { value: num
   return { value: n };
 }
 
-// 仅驻留页面内存的短时 Step-Up 令牌缓存（绝不落盘至 localStorage / sessionStorage）。
-let cachedStepUp: { token: string; expiresAt: number; method: StepUpMethod } | null = null;
-
+// 复用全局 step-up-client.ts 内存令牌（严禁落盘至 localStorage / sessionStorage / cookie）。
 export function getCachedStepUp(nowMs = Date.now()): { token: string; expiresAt: number; method: StepUpMethod } | null {
-  if (!cachedStepUp) return null;
-  if (nowMs >= cachedStepUp.expiresAt) {
-    cachedStepUp = null;
-    return null;
-  }
-  return cachedStepUp;
+  return getStepUpToken(nowMs);
 }
 
 export function setCachedStepUp(token: string, expiresAt: number, method: StepUpMethod): void {
-  cachedStepUp = { token, expiresAt, method };
+  setStepUpToken(token, expiresAt, method);
 }
 
 export function clearCachedStepUp(): void {
-  cachedStepUp = null;
+  clearStepUpToken();
 }

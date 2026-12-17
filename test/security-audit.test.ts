@@ -15,6 +15,7 @@ import { makeTempDir, removeTempDir } from './helpers/temp-dir.ts';
 import { bindAccounts, createHarness } from './harness.ts';
 import { FREE_FAILURES, hashPassword, parsePasswordHash } from '../src/login-password.ts';
 import { createReadTokens, READ_SCOPES } from '../src/read-token.ts';
+import { registerModuleHttp } from '../src/module-routes.ts';
 import { createSecurityRuntime } from '../src/service/security-wiring.ts';
 import {
   buildOtpauthUri,
@@ -41,6 +42,14 @@ import {
   shortHash,
   validateCycleDaysInput,
 } from '../web/src/security-audit-form.ts';
+import {
+  createStepUpClient,
+  methodSatisfies,
+  parseStepUpChallenge,
+  parseStepUpLockSeconds,
+  StepUpCancelledError,
+} from '../web/src/step-up-client.ts';
+import { RequestIds } from '../web/src/request-ids.ts';
 
 const PASSWORD = 'correct-horse-battery-99';
 const ACCESS_TOKEN = 'sec-audit-access-token-0001';
@@ -310,10 +319,15 @@ test('高危写接口分类器：覆盖全部 8 类高危路径与版本化写�
     '/api/feishu-alerts/fallback',
     '/api/feishu-alerts/fallback/remove',
     '/api/native-spread/okx-account',
+    '/api/risk/kill-switch',
+    '/api/risk/l205/quotas',
+    '/api/trade-requests/v1/write/risk/l205/quotas',
   ];
   for (const path of highRiskPaths) {
     assert.ok(classifyHighRiskWrite('POST', path) !== null, `应当识别为高危写接口：${path}`);
   }
+  assert.equal(classifyHighRiskWrite('POST', '/api/risk/l205/quotas')?.category, 'risk_quota');
+  assert.equal(classifyHighRiskWrite('GET', '/api/risk/l205/quotas'), null, 'GET 读取 L205 配额不触发高危二次校验');
   assert.equal(classifyHighRiskWrite('GET', '/api/confirm'), null, 'GET 不触发高危二次校验');
   assert.equal(classifyHighRiskWrite('POST', '/api/preview'), null, '只读预览不触发高危二次校验');
   assert.equal(classifyHighRiskWrite('POST', '/api/security/step-up'), null, '签发接口自身不被 step-up 拦截');
@@ -1057,4 +1071,162 @@ test('P2-1 & P2-2: 审计链短缓存定时过期（不被高频写入无限延�
     h.dispose();
     removeTempDir(dir);
   }
+});
+
+test('L205 配额写入口 POST /api/risk/l205/quotas 纳管高危二次校验（拦截与放行）', async () => {
+  const dir = makeDir('tp-sec-l205-');
+  const h = createHarness();
+  bindAccounts(h.ex);
+  let now = 1_700_400_000_000;
+  let quotaWrites = 0;
+  const security = createSecurityRuntime({ dir, password: PASSWORD_HASH, now: () => now, log() {} });
+  const server = createExecutorServer({
+    executor: h.ex,
+    accessToken: ACCESS_TOKEN,
+    password: PASSWORD_HASH,
+    security: security.bridge,
+    moduleHttp: registerModuleHttp([{
+      key: 'l205-quotas-stub',
+      enabled: () => true,
+      routes: [
+        {
+          method: 'GET',
+          path: '/api/risk/l205/quotas',
+          handle: () => ({ status: 200, body: { quotas: [] } }),
+        },
+        {
+          method: 'POST',
+          path: '/api/risk/l205/quotas',
+          handle: async req => {
+            const payload = await req.readJson();
+            quotaWrites += 1;
+            return { status: 200, body: { ok: true, saved: payload } };
+          },
+        },
+      ],
+    }]),
+    log() {},
+  });
+  const { base } = await listenServer(server);
+  try {
+    const cookie = await loginCookie(base, ACCESS_TOKEN);
+    const postJson = (path: string, body: unknown = {}, extra: Record<string, string> = {}) =>
+      fetch(`${base}${path}`, {
+        method: 'POST',
+        headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1', ...extra },
+        body: JSON.stringify(body),
+      });
+
+    // Enable 2FA first.
+    const setupRes = await postJson('/api/security/totp/setup');
+    const { secretBase32 } = await setupRes.json() as { secretBase32: string };
+    assert.equal((await postJson('/api/security/totp/confirm', { code: generateTotp(secretBase32, now) })).status, 200);
+
+    // GET /api/risk/l205/quotas remains unblocked.
+    assert.equal((await fetch(`${base}/api/risk/l205/quotas`, { headers: { cookie } })).status, 200);
+
+    // POST /api/risk/l205/quotas without x-pa-stepup-token MUST be blocked with 403 step_up_required (risk_quota).
+    const blocked = await postJson('/api/risk/l205/quotas', { venue: 'binance', maxMarginPct: 60 });
+    assert.equal(blocked.status, 403);
+    const blockedBody = await blocked.json() as { code: string; category: string; methods: string[] };
+    assert.equal(blockedBody.code, 'step_up_required');
+    assert.equal(blockedBody.category, 'risk_quota');
+    assert.ok(blockedBody.methods.includes('totp'));
+    assert.equal(quotaWrites, 0, '未通过二次校验前不得执行配额写入处理器');
+
+    // Issue TOTP step-up token and replay POST /api/risk/l205/quotas -> 200 allowed.
+    now += 30_000;
+    const stepUpRes = await postJson('/api/security/step-up', { code: generateTotp(secretBase32, now) });
+    assert.equal(stepUpRes.status, 200);
+    const { token } = await stepUpRes.json() as { token: string };
+    const allowed = await postJson('/api/risk/l205/quotas', { venue: 'binance', maxMarginPct: 60 }, { [STEP_UP_HEADER]: token });
+    assert.equal(allowed.status, 200);
+    assert.equal(quotaWrites, 1);
+  } finally {
+    await closeServer(server);
+    security.close();
+    h.dispose();
+    removeTempDir(dir);
+  }
+});
+
+test('前端 step-up-client 单飞协调、方法收窄、取消保留 requestId 与 fail-closed 挑战解析', async () => {
+  let now = 1_000;
+  const client = createStepUpClient({ now: () => now, hasDocument: () => true });
+  const prompts: Array<ReturnType<typeof Object> | null> = [];
+  let latestPrompt: { id: number; labels: readonly string[]; methods: readonly ('totp' | 'password')[]; pendingCount: number } | null = null;
+  const detach = client.attachStepUpHost(prompt => {
+    prompts.push(prompt);
+    latestPrompt = prompt;
+  });
+
+  // 1. Fail-closed empty methods -> unrecoverable (prevents modal loop on totp.json corruption).
+  assert.deepEqual(
+    parseStepUpChallenge({ code: 'step_up_required', methods: [], message: 'totp.json 状态异常' }, 'fallback'),
+    { kind: 'unrecoverable' },
+  );
+  const parsedOk = parseStepUpChallenge(
+    { code: 'step_up_required', category: 'emergency_stop', label: '急停', methods: ['totp', 'password'], message: '请校验' },
+    'fallback',
+  );
+  assert.equal(parsedOk.kind, 'challenge');
+  assert.deepEqual(parsedOk.challenge.methods, ['totp', 'password']);
+  assert.equal(parseStepUpLockSeconds('二次校验失败次数过多，请 45 秒后再试', 429), 45);
+  assert.equal(parseStepUpLockSeconds('验证码无效，已锁定 30 秒', 401), 30);
+  assert.equal(parseStepUpLockSeconds('其他错误', 429), 30);
+  assert.equal(methodSatisfies('recovery', ['totp']), true);
+  assert.equal(methodSatisfies('password', ['totp']), false);
+
+  // 2. Concurrent high-risk writes share ONE modal flight, merge labels, and narrow methods to ['totp'].
+  const p1 = client.requestStepUp({ category: 'emergency_stop', label: '急停', methods: ['totp', 'password'], message: '急停需验证' });
+  const firstId = latestPrompt!.id;
+  const p2 = client.requestStepUp({ category: 'security_policy', label: '关闭 2FA', methods: ['totp'], message: '关闭 2FA 需 TOTP' });
+  assert.equal(latestPrompt!.id, firstId, '并发请求必须复用同一单飞弹窗');
+  assert.equal(latestPrompt!.pendingCount, 2);
+  assert.deepEqual(latestPrompt!.labels, ['急停', '关闭 2FA']);
+  assert.deepEqual(latestPrompt!.methods, ['totp']);
+
+  client.completeStepUp({ token: 'tps_single_flight_ok', expiresAt: 5_000, method: 'totp' });
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(r1.token, 'tps_single_flight_ok');
+  assert.equal(r2.token, 'tps_single_flight_ok');
+  assert.equal(latestPrompt, null);
+  assert.equal(client.getStepUpToken(4_999)?.token, 'tps_single_flight_ok');
+  assert.equal(client.getStepUpToken(5_000), null, '到期后自动清空内存令牌');
+
+  // 3. User cancel throws StepUpCancelledError (no numeric status) -> RequestIds keeps original requestId (L229).
+  const ids = new RequestIds(() => 'req-fixed-id-1');
+  const seenIds: string[] = [];
+  const cancelledRun = ids.run('ks', 'fp', async requestId => {
+    seenIds.push(requestId);
+    const pending = client.requestStepUp({ category: 'emergency_stop', label: '急停', methods: ['totp'] });
+    client.cancelStepUp();
+    return pending;
+  });
+  await assert.rejects(cancelledRun, (err: unknown) => err instanceof StepUpCancelledError && err.code === 'step_up_cancelled');
+  assert.equal(ids.idFor('ks', 'fp'), 'req-fixed-id-1', '取消二次校验后必须保留原 requestId');
+  assert.deepEqual(seenIds, ['req-fixed-id-1']);
+
+  // 4. Per-waiter AbortSignal cancels only that waiter and closes modal when last waiter aborts.
+  const ac1 = new AbortController();
+  const ac2 = new AbortController();
+  const w1 = client.requestStepUp({ methods: ['totp'] }, ac1.signal);
+  const w2 = client.requestStepUp({ methods: ['totp'] }, ac2.signal);
+  assert.equal(latestPrompt!.pendingCount, 2);
+  ac1.abort(new Error('caller1-aborted'));
+  await assert.rejects(w1, /caller1-aborted/);
+  assert.equal(latestPrompt!.pendingCount, 1);
+  ac2.abort(new Error('caller2-aborted'));
+  await assert.rejects(w2, /caller2-aborted/);
+  assert.equal(latestPrompt, null);
+
+  // 5. Session invalidation clears cached token and rejects any open flight.
+  client.setStepUpToken('tps_live', 10_000, 'password');
+  const w3 = client.requestStepUp({ methods: ['totp'] });
+  client.invalidateStepUpSession(new Error('session-expired'));
+  await assert.rejects(w3, /session-expired/);
+  assert.equal(client.getStepUpToken(1_500), null);
+  assert.equal(latestPrompt, null);
+  assert.ok(prompts.length > 0);
+  detach();
 });

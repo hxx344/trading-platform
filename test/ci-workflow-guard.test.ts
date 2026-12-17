@@ -190,6 +190,7 @@ test('安装分组按部分限时并保留日志，CI 自动重跑只处理同�
   const installBlock = /\n  install:[\s\S]*?(?=\n  platform-plan:)/.exec(rootFile('.github/workflows/ci.yml'))?.[0] ?? '';
   assert.match(installBlock, /timeout -k \d+s \d+s bash deploy\/test-install\.sh "\$part" >"\$RUNNER_TEMP\/install-\$part\.log" 2>&1 &/);
   assert.match(installBlock, /wait "\$\{pids\[i\]\}" \|\| code=\$\?\s+echo "::group::install \(\$part\)"\s+cat "\$RUNNER_TEMP\/install-\$part\.log"/, '超时或失败都要先打印该部分的日志');
+  assert.match(installBlock, /\(\( code == 0 \)\) \|\| rc=1\s+done\s+exit "\$rc"/, '任一部分失败或超时，步骤必须失败');
 
   const retry = rootFile('.github/workflows/ci-retry.yml');
   assert.match(retry, /workflow_run:\s+workflows: \["ci"\]\s+types: \[completed\]/);
@@ -198,11 +199,12 @@ test('安装分组按部分限时并保留日志，CI 自动重跑只处理同�
   const [, rerunCi = '', rerunRelease = ''] = retry.split(/\n  (?:rerun-ci|rerun-release):\n/);
   for (const job of [rerunCi, rerunRelease]) assert.match(job, /head_repository\.full_name == github\.repository/);
   assert.match(rerunCi, /conclusion == 'failure' &&\s+github\.event\.workflow_run\.run_attempt == 1 &&/, '只重跑第一次失败，不处理取消');
-  assert.match(rerunCi, /event == 'push' \|\| github\.event\.workflow_run\.event == 'workflow_dispatch'/);
+  assert.match(rerunCi, /\(github\.event\.workflow_run\.event == 'push' && github\.event\.workflow_run\.head_branch == 'main'\) \|\| github\.event\.workflow_run\.event == 'workflow_dispatch'/);
   assert.match(rerunCi, /gh run rerun "\$RUN_ID" --failed/);
   assert.match(rerunRelease, /conclusion == 'success' &&\s+github\.event\.workflow_run\.run_attempt > 1 &&/);
   assert.match(rerunRelease, /event == 'push' &&\s+github\.event\.workflow_run\.head_branch == 'main'/);
   assert.match(rerunRelease, /select\(\.run_attempt == 1\)/, '只补跑发布的第一次运行');
+  assert.match(rerunRelease, /if grep -qv ' completed ' <<<"\$runs"; then\s+echo '::warning::/, '等不到发布结束时必须留下警告');
   assert.match(rerunRelease, /conclusion == failure \]\] \|\| continue\s+gh run rerun "\$id" --failed/);
   const runBlocks = [...retry.matchAll(/\n {8}run:\s*\|\n((?: {10}.*\n|\n)*)/g)].map(m => m[1]);
   assert.equal(runBlocks.length, 2);

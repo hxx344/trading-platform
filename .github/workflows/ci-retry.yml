@@ -18,7 +18,7 @@ jobs:
       github.event.workflow_run.conclusion == 'failure' &&
       github.event.workflow_run.run_attempt == 1 &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
-      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')
+      ((github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main') || github.event.workflow_run.event == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -41,7 +41,7 @@ jobs:
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_branch == 'main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - name: 重跑同一提交上失败的发布运行
         env:
@@ -52,12 +52,17 @@ jobs:
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo '无效的提交' >&2; exit 1; }
           query="repos/$GH_REPO/actions/workflows/release.yml/runs?head_sha=$SHA&event=push&per_page=20"
           filter='.workflow_runs[] | select(.run_attempt == 1) | "\(.id) \(.status) \(.conclusion)"'
-          for _ in $(seq 12); do
+          # The release build may still be running when a quick ci rerun passes; wait up to about 4 minutes for it.
+          for attempt in $(seq 24); do
             runs=$(gh api "$query" --jq "$filter")
             [[ -n $runs ]] || { echo '该提交没有发布运行'; exit 0; }
             grep -qv ' completed ' <<<"$runs" || break
-            sleep 10
+            if (( attempt < 24 )); then sleep 10; fi
           done
+          if grep -qv ' completed ' <<<"$runs"; then
+            echo '::warning::发布运行约 4 分钟内仍未结束，未自动重跑，请按发布流程手动处理'
+            echo "发布运行仍未结束，未自动重跑：$runs" >>"$GITHUB_STEP_SUMMARY"
+          fi
           while read -r id status conclusion; do
             [[ $id =~ ^[0-9]+$ && $status == completed && $conclusion == failure ]] || continue
             gh run rerun "$id" --failed

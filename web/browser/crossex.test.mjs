@@ -445,7 +445,7 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
   await page.getByText(/已配对 1000 \/ 2000 股/).waitFor();
   // Remaining margin is based on the live job, independent of the editable 2,000-share draft.
   await page.getByText(/本任务剩余 1000 股，含缓冲所需保证金 1,016\.68 USDT/).waitFor();
-  assert.equal(await page.getByText(/草稿开仓估算|实际持仓与本次建仓进度不一致/).count(), 0);
+  assert.equal(await page.getByText(/草稿开仓估算|实际持仓与本次开仓进度不一致/).count(), 0);
   for (const name of ['继续执行', '已在外部全平']) assert.ok(await button(name).isEnabled());
   const pausedOkxGate = Promise.withResolvers();
   await page.route('**/api/crossex/state?short=OKX*', async route => {
@@ -1229,4 +1229,69 @@ test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、
   const emptyOrderText = await page.locator('.cx-history').innerText();
   assert.match(emptyOrderText, /历史委托已达单页 100 条上限/);
   assert.match(emptyOrderText, /暂无委托记录/);
+});
+
+test('CrossEx 已有归属配对持仓继续开仓、等待价差、切异空腿拦截与合并档位提示，1280 / 390', { timeout: 30000 }, async t => {
+  const { site, service, positions } = await tradingSite(t);
+  const send = (op, data, id) => service.command(op, { requestId: id, confirm: true, ...data }, 'add-open');
+  await send('setup', {
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+    bindingVersion: (await service.state('BINANCE')).bindingVersion,
+  }, 'add-open-setup');
+  const initial = await service.preview({
+    action: 'open', short: 'BINANCE', qty: '2000', slice: '2000', intervalSec: 60,
+    spreadBps: '-30', slippageBps: '10', capital: '100000', gateLeverage: '25', shortLeverage: '20', feeBps: '7.5', dividend: '0',
+  }, 'add-open');
+  await send('start', { previewId: initial.previewId }, 'add-open-initial');
+  await service.tick();
+  assert.deepEqual(positions, { GATE: '2000', BINANCE: '-2000', OKX: '0' });
+
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  await page.goto(site.origin + '/#/crossex');
+  const button = name => page.getByRole('button', { name, exact: true });
+  const refresh = async () => {
+    const next = page.waitForResponse(r => r.url().includes('/api/crossex/state?') && r.ok());
+    await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+    await next;
+  };
+
+  // 统一展示「开仓」与含已有持仓的合并档位提示
+  await page.locator('.cx-progress').getByText(/开仓 · Gate \/ Binance · 双 FOK/).waitFor();
+  assert.equal(await page.locator('.cx-progress').getByText(/建仓/).count(), 0);
+  await page.locator('.cx-risk').getByText(/含已有 2,000 股 · 两腿相加 · USDT/).waitFor();
+  await page.locator('.cx-risk').getByText(/按已有持仓与本次开仓合并计算/).waitFor();
+
+  // 已有配对持仓且价差低于最低价差时，仍允许进入等待价差预览
+  await button('按股数').click();
+  await page.getByLabel('每腿总股数', { exact: false }).fill('1000');
+  await button('单次').click();
+  await page.getByLabel('最低价差', { exact: false }).fill('50');
+  await page.locator('.cx-ticket').getByText(/价差未达。启动后按间隔复查/).waitFor();
+  assert.ok(await button('预览实盘开仓').isEnabled());
+
+  // 调低最低价差后预览、确认并执行第二轮开仓，累计到每腿 3000 股并显示起仓股数
+  await page.getByLabel('最低价差', { exact: false }).fill('-30');
+  await button('预览实盘开仓').click();
+  await page.locator('.cx-preview').getByText('当前持仓 2000 股，本次开仓 1000 股，完成后每腿合计 3000 股。').waitFor();
+  await button('确认实盘计划').click();
+  await page.getByRole('dialog').getByText(/当前持仓 2000 股，完成后每腿合计 3000 股。/).waitFor();
+  await page.getByRole('dialog').getByRole('button', { name: '确认发送实盘委托', exact: true }).click();
+  await page.locator('.cx-progress').getByText('执行中', { exact: true }).waitFor();
+  await service.tick();
+  await refresh();
+  await page.locator('.cx-progress').getByText(/已配对 1000 \/ 1000 股（起仓 2000 股）/).waitFor();
+  assert.deepEqual(positions, { GATE: '3000', BINANCE: '-3000', OKX: '0' });
+  await page.locator('.cx-risk').getByText(/含已有 3,000 股 · 两腿相加 · USDT/).waitFor();
+
+  // 切换至异空腿 OKX 时，清晰提示并禁用开仓预览
+  await button('OKX').click();
+  await page.locator('.cx-quote').getByText('OKX · 空').waitFor();
+  await page.locator('.cx-ticket').getByText('当前持有 Binance 空腿持仓，请切回 Binance 或先平仓').waitFor();
+  assert.ok(await button('预览实盘开仓').isDisabled());
+
+  await layout(page, '1280-add-open');
+  await page.setViewportSize(mobile);
+  await layout(page, '390-add-open');
 });

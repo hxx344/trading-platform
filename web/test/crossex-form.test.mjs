@@ -5,7 +5,7 @@ import { displayBook } from '../src/use-crossex-books.ts';
 import {
   availableToClose, canArchiveMissing, canSettleLeverage, checkRemainingMargin, computeRemainingMargin,
   confirmedRefusal, confirmMode, costTone, costUnavailableText, credentialsInputError, DEFAULT_DRAFT, formatDecimal,
-  formatFee, formatFeeSummary, leverageDraft, ownershipError, previewLimits, refusalHint, remainingMargin,
+  formatFee, formatFeeSummary, leverageDraft, matchedBase, ownershipError, previewLimits, refusalHint, remainingMargin,
   resumeScope, spreadTone, STATE_PATH, summary, toClose, toPlan,
 } from '../src/crossex-form.ts';
 
@@ -325,4 +325,78 @@ test('成交历史手续费、极小额、分币种汇总与差价损失格式�
   assert.equal(costTone('0'), undefined);
   assert.equal(spreadTone('15'), 'up');
   assert.equal(spreadTone('-15'), 'down');
+});
+
+test('已有归属配对持仓继续开仓：matchedBase、ownershipError、带起仓的剩余保证金与恢复校验及 409 提示', () => {
+  const now = 1800000000000;
+  const bnOwned = { GATE: '2000', BINANCE: '-2000', OKX: '0' };
+  const okxOwned = { GATE: '100', BINANCE: '0', OKX: '-100' };
+  assert.equal(matchedBase({ GATE: '0', BINANCE: '0', OKX: '0' }, 'BINANCE'), '0');
+  assert.equal(matchedBase(bnOwned, 'BINANCE'), '2000');
+  assert.equal(matchedBase(bnOwned, 'OKX'), null);
+  assert.equal(matchedBase({ GATE: '2000', BINANCE: '-1999', OKX: '0' }, 'BINANCE'), null);
+
+  const openBn = toPlan({ ...DEFAULT_DRAFT, unit: 'quantity', qty: '1000', slice: '500' }, market, null);
+  assert.equal(ownershipError({ account: { positions: bnOwned }, owned: bnOwned }, openBn), null);
+  assert.equal(
+    ownershipError({ account: { positions: okxOwned }, owned: okxOwned }, openBn),
+    '当前持有 OKX 空腿持仓，请切回 OKX 或先平仓',
+  );
+  assert.equal(
+    ownershipError({ account: { positions: bnOwned }, owned: bnOwned }, { ...openBn, short: 'OKX' }),
+    '当前持有 Binance 空腿持仓，请切回 Binance 或先平仓',
+  );
+  const residual = { GATE: '2000', BINANCE: '-1500', OKX: '0' };
+  assert.equal(ownershipError({ account: { positions: residual }, owned: residual }, openBn), '两腿持仓不匹配，请核对空腿场所及残腿');
+  assert.equal(
+    ownershipError({ account: { positions: { GATE: '2001', BINANCE: '-2000', OKX: '0' } }, owned: bnOwned }, openBn),
+    '实仓与本模块持仓不符，请先核对',
+  );
+
+  // startOwned > 0 时的剩余保证金与恢复范围校验
+  const quote = venue => {
+    const gate = venue === 'GATE', bid = gate ? '9.99' : '10.01', ask = gate ? '10' : '10.02';
+    return {
+      venue, at: now, bid, ask, mark: '10', markAt: now, funding: '0.0001', nextFunding: now + 600000,
+      bids: [[bid, '100000']], asks: [[ask, '100000']], ruleAt: now, capacity: null, capacityAt: now,
+      error: null, capacityError: null, rule: {
+        min: '0.1', step: '0.1', minNotional: '5', tick: '0.001', maxLimit: '100000', maxMarket: '40000',
+        defaultLeverage: '5', tiers: [{ min: '0', max: '1000000', maintenance: '0.01', deduction: '0', leverage: gate ? '25' : '20' }],
+      },
+    };
+  };
+  const midOwned = { GATE: '2400', BINANCE: '-2400', OKX: '0' };
+  const plan = {
+    ...DEFAULT_DRAFT, action: 'open', short: 'BINANCE', qty: '1000', slice: '500', intervalSec: 60,
+    spreadBps: '-30', gateLeverage: '25', shortLeverage: '20',
+  };
+  const state = {
+    revision: 12,
+    market: { gate: quote('GATE'), short: quote('BINANCE') },
+    account: {
+      uid: '31415', at: now, available: '100000', equity: '100000',
+      leverage: { GATE: '25', BINANCE: '20', OKX: '12' }, positions: midOwned, risks: {}, openOrders: [], openBlocked: null,
+    },
+    accountError: null,
+    owned: midOwned,
+    job: { status: 'paused', plan, done: '400', startOwned: '2000', pending: null },
+  };
+  const computed = computeRemainingMargin(state);
+  assert.ok(computed);
+  assert.equal(computed.qty, '600');
+  const checked = checkRemainingMargin(computed, state, now);
+  assert.deepEqual(checked, remainingMargin(state, now));
+  assert.ok(checked && Number(checked.margin) > 0);
+  assert.deepEqual(resumeScope(state, now), { uid: '31415', remaining: '600', revision: 12 });
+  assert.equal(resumeScope({ ...state, owned: { GATE: '400', BINANCE: '-400', OKX: '0' }, account: { ...state.account, positions: { GATE: '400', BINANCE: '-400', OKX: '0' } } }, now), null);
+  assert.equal(resumeScope({ ...state, job: { ...state.job, startOwned: '-1' } }, now), null);
+  assert.equal(checkRemainingMargin(computeRemainingMargin({ ...state, job: { ...state.job, startOwned: '1900' } }), state, now), null);
+
+  for (const text of [
+    '两腿持仓不匹配，请核对空腿场所及残腿',
+    '实际持仓与本次开仓进度不一致',
+    '持仓状态已变化，请重新预览',
+  ]) {
+    assert.ok(refusalHint(409, 'precondition_failed', text));
+  }
 });

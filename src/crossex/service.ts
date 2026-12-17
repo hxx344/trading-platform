@@ -7,7 +7,7 @@ import { createClient, OrderRejected } from './client.ts';
 import { readCredentials, saveCredentials, validateCredentials } from './credentials.ts';
 import { absentAfter, executeBatch, markRestart, reconcile, transition, verifyHandoff, verifyMissing, verifyLeverage, verifyReconcile, type Runtime } from './execution.ts';
 import { privateReads, rememberEvidence } from './evidence.ts';
-import { active, D, isFlat, parsePlan, requireCurrent, requireLeverageReady, requirePlan } from './guards.ts';
+import { active, D, isFlat, matched, parsePlan, requireCurrent, requireLeverageReady, requirePlan } from './guards.ts';
 import { conflict, digest, openLedger, venues, type Command, type Ledger } from './ledger.ts';
 import { createMarket, type MarketFeed } from './market.ts';
 import { leverageCheck, pricePlan } from './pricing.ts';
@@ -263,7 +263,8 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       plan.gateLeverage = account.leverage.GATE;
       plan.shortLeverage = account.leverage[plan.short];
     }
-    const pricing = pricePlan(quotes, plan, now(), account);
+    const base = plan.action === 'open' ? book.state.owned.GATE : '0';
+    const pricing = pricePlan(quotes, plan, now(), account, '0', base);
     if (pricing.errors.length && !pricing.waitForSpread) throw conflict(pricing.errors.join('；'));
     const view: Preview = { plan, pricing, account, previewId: randomUUID(), expiresAt: now() + 30_000 };
     for (const [id, item] of previews) if (item.subject === subject || item.view.expiresAt <= now()) previews.delete(id);
@@ -407,7 +408,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
             throw conflict('账户或剩余股数已变化，请重新核对');
           }
           if (body.revision !== book.revision) throw conflict('暂停后任务已变化，请重新确认继续执行');
-          requirePlan(s, account, job.plan, now(), job.done);
+          requirePlan(s, account, job.plan, now(), job.done, job.startOwned ?? '0');
         }
         const status = resume ? 'running' : action === 'pause' ? 'paused' : 'stopped';
         const message = resume ? '已恢复，将重新检查两腿' : (action === 'pause' ? '已暂停' : '已停止') + '，在途批次仍须核对';
@@ -457,11 +458,16 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         if (s.leverage && item.view.plan.action !== 'close') throw conflict('杠杆变更结果待核对，暂不能开仓');
         confirmMode(item.view.plan.mode);
         connected();
+        if (item.view.plan.action === 'open' && (!matched(s.owned, item.view.plan.short) || !new D(s.owned.GATE).eq(item.view.account.positions.GATE))) {
+          throw conflict('持仓状态已变化，请重新预览');
+        }
         const jobId = randomUUID(), at = now();
         return accept({ message: '已受理，将在每批发送前重新核对', jobId }, draft => {
+          const startOwned = item.view.plan.action === 'open' && !new D(draft.owned.GATE).isZero()
+            ? draft.owned.GATE : undefined;
           draft.job = {
             id: jobId, plan: item.view.plan, status: 'running', message: '等待首批检查',
-            done: '0', batches: 0, nextAt: at, createdAt: at, validUntil: at + 86_400_000, updatedAt: at, pending: null, lastOrders: [],
+            done: '0', ...(startOwned ? { startOwned } : {}), batches: 0, nextAt: at, createdAt: at, validUntil: at + 86_400_000, updatedAt: at, pending: null, lastOrders: [],
           };
         });
       }

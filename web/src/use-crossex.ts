@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Control, Credentials, Job, Preview, Receipt, State, Venue } from '../../src/crossex/types.ts';
 import { computePricing, evaluatePricing } from '../../src/crossex/pricing.ts';
+import Decimal from '../../src/vendor/decimal.mjs';
 import { api, ApiError, writeTradeRequest } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
 import {
@@ -11,7 +12,7 @@ import { readAccessDenied } from './live-resource.ts';
 import { useCoarseNow, useLiveResource } from './use-live-resource.ts';
 import {
   canArchiveMissing, canSettleLeverage, confirmedRefusal, confirmMode, DEFAULT_DRAFT, type Draft, leverageDraft,
-  num, ownershipError, previewLimits, refusalHint, resumeScope, STATE_PATH, summary, toPlan, VENUE,
+  matchedBase, num, ownershipError, previewLimits, refusalHint, resumeScope, STATE_PATH, summary, toPlan, VENUE,
 } from './crossex-form.ts';
 import type { CalloutTone } from './StateViews.tsx';
 
@@ -81,14 +82,18 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   // A changing mark must not resize a plan that is already waiting for confirmation.
   const livePreview = preview?.account.uid === accountId && preview?.plan.short === draft.short &&
     preview.plan.action === draft.action && (preview.plan.mode ?? 'fok') === draft.mode ? preview : null;
+  const draftBase = !account || draft.action !== 'open' ? '0'
+    : livePreview ? livePreview.account.positions.GATE
+      : (matchedBase(state!.owned, draft.short) ?? '0');
+  const existingQty = !new Decimal(draftBase).isZero() ? draftBase : null;
   const baseEstimate = useMemo(() => {
     if (!state) return null;
     try {
       const plan = livePreview?.plan ?? toPlan(draft, state.market, account);
-      const base = computePricing(state.market, plan, account);
+      const base = computePricing(state.market, plan, account, '0', draftBase);
       return { plan, base, error: ownershipError(state, plan) };
     } catch (error) { return { plan: null, base: null, error: errorText(error) }; }
-  }, [draft, state, account, livePreview]);
+  }, [draft, state, account, livePreview, draftBase]);
   const estimate = useMemo(() => {
     if (!baseEstimate || !state) return null;
     if (!baseEstimate.plan || !baseEstimate.base) return { plan: null, pricing: null, error: baseEstimate.error };
@@ -185,9 +190,11 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   const start = () => perform(async () => {
     if (!livePreview || deny) return;
     const { previewId, plan, expiresAt } = livePreview;
+    const base = plan.action === 'open' ? new Decimal(livePreview.account.positions.GATE) : new Decimal(0);
     const message = [
       'CrossEx 账户 ' + livePreview.account.uid + ' · KORU/USDT',
       summary(plan),
+      ...(base.gt(0) ? ['当前持仓 ' + base.toFixed() + ' 股，完成后每腿合计 ' + base.plus(plan.qty).toFixed() + ' 股。'] : []),
       previewLimits(livePreview),
       plan.mode === 'rpi'
         ? '改价先撤余单并核实，可能多次挂单和对冲。IOC 未足额成交或零头不足起订时，可能留下单腿敞口。'
@@ -340,7 +347,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   }, action === 'pause' || action === 'stop');
 
   return {
-    draft, edit, estimate, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
+    draft, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,
     state, resource, busy, stopBusy: halting || retired, busyJob, unavailable, switching, switchingShort, loadingHistory, stale, now, deny, setup, leverage, settleLeverage, control, seal,
     banner: banner?.untilRevisionChanges === undefined || banner.untilRevisionChanges === state?.revision ? banner : null,
   };

@@ -54,7 +54,7 @@ export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: S
   }
   return <section className="panel cx-progress">
     <div className="panel-heading">
-      <h2>{plan.action === 'open' ? '建仓' : '只减平仓'} · Gate / {VENUE[plan.short]} · {rpi ? 'RPI + IOC' : '双 FOK'} <span className={review ? 'err' : 'cx-warn'}>{STATUS[status]}</span></h2>
+      <h2>{plan.action === 'open' ? '开仓' : '只减平仓'} · Gate / {VENUE[plan.short]} · {rpi ? 'RPI + IOC' : '双 FOK'} <span className={review ? 'err' : 'cx-warn'}>{STATUS[status]}</span></h2>
       <div className="toolbar">
         {status === 'running' && <button className="button secondary" disabled={vm.stopBusy} onClick={() => void vm.control('pause')}>暂停</button>}
         {status === 'paused' && <button className="button primary" disabled={locked || !resumeScope(state, vm.now)} onClick={() => void vm.control('resume')}>继续执行</button>}
@@ -65,7 +65,7 @@ export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: S
       </div>
     </div>
     <div className="panel-body">
-      <div className="cx-line"><b>已配对 {job.done} / {plan.qty} 股 · {rpi ? 'Gate 已结成交单 ' + job.batches + ' 笔' : job.batches + ' 批'}</b>
+      <div className="cx-line"><b>已配对 {job.done} / {plan.qty} 股{plan.action === 'open' && job.startOwned && !new Decimal(job.startOwned).isZero() ? '（起仓 ' + job.startOwned + ' 股）' : ''} · {rpi ? 'Gate 已结成交单 ' + job.batches + ' 笔' : job.batches + ' 批'}</b>
         <span>每批最多 {plan.slice} 股 · 间隔 {plan.intervalSec} 秒 · 最低价差 {plan.spreadBps} bp · 滑点 {plan.slippageBps} bp</span>
         {status === 'running' && <span>{!unsettled && job.nextAt ? '下次检查 ' + stamp(job.nextAt) + ' · ' : ''}有效至 {stamp(job.validUntil)}</span>}
       </div>

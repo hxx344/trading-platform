@@ -32,11 +32,16 @@ export function requireLeverageReady(state: Ledger, account: Account, now: numbe
   }
 }
 
-export function requirePlan(state: Ledger, account: Account, plan: Plan, now: number, done = '0') {
+export function requirePlan(state: Ledger, account: Account, plan: Plan, now: number, done = '0', base?: string) {
   requireOwned(state, account, now);
   if (!matched(state.owned, plan.short)) throw conflict('两腿持仓不匹配，请核对空腿场所及残腿');
   if (plan.action === 'open') {
-    if (!new D(state.owned.GATE).eq(done)) throw conflict('建仓必须从空仓开始，不允许叠加其他仓位');
+    if (base !== undefined) {
+      const prior = new D(base);
+      if (!prior.isFinite() || prior.lt(0) || !new D(state.owned.GATE).eq(prior.plus(done))) {
+        throw conflict('实际持仓与本次开仓进度不一致');
+      }
+    }
     if (state.leverage) throw conflict('杠杆变更结果待核对');
     if (account.openBlocked) throw conflict(account.openBlocked);
     if (!new D(plan.gateLeverage).eq(account.leverage.GATE) || !new D(plan.shortLeverage).eq(account.leverage[plan.short])) {

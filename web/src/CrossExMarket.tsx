@@ -114,7 +114,9 @@ function capacity(quote: Quote, now: number) {
   return quote.capacity === null ? '未列低容量' : num(quote.capacity, 2);
 }
 
-export function Risk({ market, pricing, now, live, busyJob }: { market: Market; pricing: Pricing | null; now: number; live: boolean; busyJob: boolean }) {
+export function Risk({ market, pricing, now, live, busyJob, existingQty }: {
+  market: Market; pricing: Pricing | null; now: number; live: boolean; busyJob: boolean; existingQty?: string | null;
+}) {
   const { gate, short } = market;
   const risk = (q: Quote) => q.venue === 'GATE' ? pricing?.gate : pricing?.short;
   const leverage = (value?: string) => value ? value + '×' : '—';
@@ -131,7 +133,7 @@ export function Risk({ market, pricing, now, live, busyJob }: { market: Market; 
     ['最低金额 / 价格步长', q => num(q.rule?.minNotional) + ' / ' + num(q.rule?.tick, 8)],
   ];
   return <section className="panel cx-risk">
-    <div className="panel-heading"><h2>全仓保证金与限额</h2><small className="muted">草稿总量 · 两腿相加 · USDT</small></div>
+    <div className="panel-heading"><h2>全仓保证金与限额</h2><small className="muted">{existingQty ? '含已有 ' + num(existingQty, 8) + ' 股 · 两腿相加 · USDT' : '草稿总量 · 两腿相加 · USDT'}</small></div>
     <div className="cx-metrics">
       <Metric name="挂单初始 IM" value={num(pricing?.orderIM, 2)} />
       <Metric name="持仓初始 IM" value={num(pricing?.positionIM, 2)} />
@@ -140,13 +142,13 @@ export function Risk({ market, pricing, now, live, busyJob }: { market: Market; 
     </div>
     <div className="panel-body">
       {pricing && now >= pricing.expiresAt && <Callout tone="warning">行情、账户或规则已过期，等待下一次刷新。</Callout>}
-      {busyJob ? <small className="muted">按委托草稿总量试算。任务进度单独核对，未决时不估算剩余保证金。</small>
+      {busyJob ? <small className="muted">{existingQty ? '按已有持仓与委托草稿总量试算' : '按委托草稿总量试算'}。任务进度单独核对，未决时不估算剩余保证金。</small>
         : <div className="cx-line"><span>草稿开仓估算（含缓冲）</span><b>{num(pricing?.requiredMargin, 2)} USDT</b></div>}
       <table className="cx-compare">
         <thead><tr><th>CrossEx 规则</th><th>Gate 多</th><th>{VENUE[short.venue]} 空</th></tr></thead>
         <tbody>{rows.map(([label, show]) => <tr key={label}><th>{label}</th><td>{show(gate)}</td><td>{show(short)}</td></tr>)}</tbody>
       </table>
-      <small className="muted">未列低容量仅表示未触及平台披露阈值。开仓按限价预留每腿 0.075% × 2，持仓按标记价另加 0.075%，维持保证金扣除速算额。实际手续费另计。</small>
+      <small className="muted">未列低容量仅表示未触及平台披露阈值。开仓按限价预留每腿 0.075% × 2，持仓按标记价另加 0.075%，维持保证金扣除速算额。实际手续费另计。{existingQty ? '名义价值、档位与持仓 IM/MM 按已有持仓与本次开仓合并计算；挂单 IM 与开仓估算仅计本次新增。' : ''}</small>
     </div>
   </section>;
 }

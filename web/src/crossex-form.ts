@@ -14,6 +14,9 @@ const refusalHints = new Map([
   ['专用账户须无 KORU 持仓', '请先核对专用账户中的 KORU 持仓。'],
   ['KORU 仍有挂单，请先核对', '请先核对 KORU 挂单。'],
   ['实际持仓与本模块成交不符，禁止操作外部仓位', '实际持仓与本模块记录不一致，请先核对。'],
+  ['两腿持仓不匹配，请核对空腿场所及残腿', '两腿持仓不匹配，请核对空腿场所或先处理残腿。'],
+  ['实际持仓与本次开仓进度不一致', '实际持仓与本次开仓进度不一致，请刷新核对。'],
+  ['持仓状态已变化，请重新预览', '持仓状态已变化，请重新预览。'],
   ['账户或剩余股数已变化，请重新核对', '账户或剩余股数已变，请重新核对。'],
   ['暂停后任务已变化，请重新确认继续执行', '暂停后任务已更新，请核实最新进度再继续。'],
   ['当前杠杆已变化，请重新核对', '当前杠杆已变，请核对最新倍数。'],
@@ -55,11 +58,16 @@ export const DEFAULT_DRAFT: Draft = {
   capital: '100000', gateLeverage: '25', shortLeverage: '20', feeBps: '7.5', dividend: '0',
 };
 
+export function matchedBase(owned: State['owned'], short: ShortVenue): string | null {
+  const long = new Decimal(owned.GATE);
+  const hedge = new Decimal(owned[short]).negated();
+  const other = new Decimal(owned[short === 'BINANCE' ? 'OKX' : 'BINANCE']);
+  return long.gte(0) && hedge.eq(long) && other.isZero() ? long.toFixed() : null;
+}
+
 export function availableToClose(state: Pick<State, 'owned'>, short: ShortVenue) {
-  const long = new Decimal(state.owned.GATE);
-  const hedge = new Decimal(state.owned[short]).negated();
-  return long.gt(0) && hedge.eq(long) && new Decimal(state.owned[short === 'BINANCE' ? 'OKX' : 'BINANCE']).isZero()
-    ? long.toFixed() : '';
+  const base = matchedBase(state.owned, short);
+  return base && new Decimal(base).gt(0) ? base : '';
 }
 
 export function ownershipError(state: State, plan: Plan) {
@@ -68,7 +76,16 @@ export function ownershipError(state: State, plan: Plan) {
   for (const venue of Object.keys(VENUE) as Venue[]) {
     if (!new Decimal(account.positions[venue]).eq(owned[venue])) return '实仓与本模块持仓不符，请先核对';
   }
-  if (plan.action === 'close' && new Decimal(plan.qty).gt(availableToClose(state, plan.short) || '0')) return '超出本模块可平股数';
+  const base = matchedBase(owned, plan.short);
+  if (plan.action === 'open') {
+    if (base !== null) return null;
+    const other: ShortVenue = plan.short === 'BINANCE' ? 'OKX' : 'BINANCE';
+    if (availableToClose(state, other)) {
+      return '当前持有 ' + VENUE[other] + ' 空腿持仓，请切回 ' + VENUE[other] + ' 或先平仓';
+    }
+    return '两腿持仓不匹配，请核对空腿场所及残腿';
+  }
+  if (!base || new Decimal(plan.qty).gt(base)) return '超出本模块可平股数';
   return null;
 }
 
@@ -129,7 +146,7 @@ export function computeRemainingMargin(state: State): { qty: string; base: Prici
       ownershipError(state, job.plan)) return null;
   return {
     qty: new Decimal(job.plan.qty).minus(job.done).toFixed(),
-    base: computePricing(market, job.plan, account, job.done),
+    base: computePricing(market, job.plan, account, job.done, job.startOwned ?? '0'),
   };
 }
 
@@ -163,7 +180,11 @@ export function resumeScope(state: State, now: number) {
       !Number.isSafeInteger(state.revision) || state.revision < 0 ||
       !Number.isSafeInteger(account.at) || now < account.at || now >= account.at + 6000 ||
       account.openOrders.length) return null;
-  if (job.plan.action === 'open' && (state.pendingLeverage || account.openBlocked)) return null;
+  if (job.plan.action === 'open') {
+    if (state.pendingLeverage || account.openBlocked) return null;
+    const base = new Decimal(job.startOwned ?? '0');
+    if (base.lt(0) || !new Decimal(state.owned.GATE).eq(base.plus(job.done))) return null;
+  }
   const remaining = new Decimal(job.plan.qty).minus(job.done);
   if (!remaining.gt(0) || ownershipError(state, { ...job.plan, qty: remaining.toFixed() })) return null;
   return { uid: account.uid, remaining: remaining.toFixed(), revision: state.revision, ...confirmMode(job.plan) };

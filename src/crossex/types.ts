@@ -105,6 +105,7 @@ export interface Job {
   status: 'running' | 'paused' | 'review' | 'completed' | 'stopped';
   message: string;
   done: string;
+  startOwned?: string;
   batches: number;
   nextAt: number | null;
   createdAt: number;

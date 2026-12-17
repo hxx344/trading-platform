@@ -564,3 +564,68 @@ for (const leg of ['RPI', 'IOC', 'foreign']) {
     }
   });
 }
+
+test('已有归属配对持仓发起 RPI 继续开仓：1s 跟踪、增量对冲、跨重启恢复及合并跨档自动撤单', async t => {
+  const f = await fixture(t);
+  // 1. 首次空仓 RPI 开仓 10 股完成
+  await f.start({ qty: '10', slice: '10' });
+  f.flags.placing = o => { if (o.tif === 'RPI') f.fill(o, '10'); };
+  const first = await f.tick();
+  assert.equal(first.job!.status, 'completed');
+  assert.equal(first.job!.startOwned, undefined);
+  assert.deepEqual(first.owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
+
+  // 2. 在已有 10 股基础上继续 RPI 开仓 10 股（每批 5 股），先经过 1s trackRpi 再分两次成交对冲
+  await f.start({ qty: '10', slice: '5' });
+  assert.equal((await f.state()).job!.startOwned, '10');
+  let sleeps = 0;
+  f.flags.placing = () => {};
+  f.flags.onSleep = async () => {
+    sleeps++;
+    if (sleeps === 2) f.fill(f.maker(), '2');
+    else if (sleeps === 3) f.fill(f.maker(), '5');
+  };
+  const batch1 = await f.tick();
+  assert.ok(sleeps >= 3);
+  assert.equal(batch1.job!.status, 'running');
+  assert.equal(batch1.job!.done, '5');
+  assert.equal(batch1.job!.startOwned, '10');
+  assert.deepEqual(batch1.owned, { GATE: '15', BINANCE: '-15', OKX: '0' });
+
+  // 3. 第二批撤单仅受理且 IOC 未知，跨重启恢复后准确落账至 done=7、owned=17
+  f.flags.onSleep = async () => {};
+  f.flags.placing = o => { if (o.tif === 'RPI') f.fill(o, '2'); };
+  f.flags.ackOnly = f.flags.iocUnknown = true;
+  const pending = await f.tick(3000);
+  assert.equal(pending.job!.status, 'review');
+  assert.equal(pending.job!.startOwned, '10');
+  f.restart();
+  f.flags.ackOnly = f.flags.iocUnknown = false;
+  const recovered = await f.tick();
+  assert.equal(recovered.job!.status, 'paused');
+  assert.equal(recovered.job!.done, '7');
+  assert.equal(recovered.job!.startOwned, '10');
+  assert.deepEqual(recovered.owned, { GATE: '17', BINANCE: '-17', OKX: '0' });
+
+  // 4. 恢复剩余 3 股，挂单期间合并仓位（20 股 = 200 USDT）触发 Gate 风险档位收紧，1s trackRpi 自动撤单
+  await f.control('resume', { uid: '42', remaining: '3', revision: recovered.revision, mode: 'rpi' });
+  const beforeOrders = f.orders.length;
+  f.flags.placing = () => {};
+  let trackSleeps = 0;
+  f.flags.onSleep = async () => {
+    trackSleeps++;
+    if (trackSleeps === 1) {
+      f.a.risks.GATE = [
+        { min: '0', max: '150', leverage: '10', maintenance: '0.01', deduction: '0' },
+        { min: '150', max: '999999', leverage: '5', maintenance: '0.02', deduction: '1.5' },
+      ];
+    }
+  };
+  const withdrawn = await f.tick(3000);
+  assert.equal(withdrawn.job!.status, 'running');
+  assert.equal(withdrawn.job!.done, '7');
+  assert.equal(f.orders.length, beforeOrders + 1);
+  assert.equal(f.maker().terminal, true);
+  assert.equal(f.maker().filled, '0');
+  assert.deepEqual(withdrawn.owned, { GATE: '17', BINANCE: '-17', OKX: '0' });
+});

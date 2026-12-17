@@ -841,3 +841,100 @@ test('leverageCheck 直接传入单个 Quote 与传入 Market 结果一致且不
   assert.match(leverageCheck(okxQuote, account, 'BINANCE', '5', now).error!, /切换/);
   assert.deepEqual(leverageCheck(okxQuote, account, 'OKX', '20', now), { error: null, maxLeverage: '20', additionalIM: '0' });
 });
+
+test('已有归属配对持仓继续开仓：合并档位与持仓保证金、仅增量挂单与容量、跨档增量精确等价且保留 waitForSpread', async () => {
+  const { feed, now, account } = source();
+  const market = await feed.read('BINANCE', true);
+  account.positions = { GATE: '24500', BINANCE: '-24500', OKX: '0' };
+  const addPlan: Plan = { ...plan, qty: '1000', slice: '1000' };
+  const contPlan: Plan = { ...plan, qty: '25500', slice: '1000' };
+  const pAdd = pricePlan(market, addPlan, now, account, '0', '24500');
+  const pCont = pricePlan(market, contPlan, now, account, '24500', '0');
+  assert.deepEqual(pAdd.errors, []);
+  assert.deepEqual(pCont.errors, []);
+  assert.equal(pAdd.gate!.notional, '255000');
+  assert.equal(pAdd.short!.notional, '255000');
+  assert.equal(pAdd.short!.tier, 2);
+  assert.equal(pAdd.positionIM, pCont.positionIM);
+  assert.equal(pAdd.positionMM, pCont.positionMM);
+  assert.equal(pAdd.requiredMargin, pCont.requiredMargin);
+  assert.ok(Number(pAdd.orderIM) < Number(pCont.orderIM));
+
+  // 开仓容量只核对本次新增剩余名义额，不重复扣已有持仓
+  market.short.capacity = '10050';
+  assert.deepEqual(pricePlan(market, addPlan, now, account, '0', '24500').errors, []);
+  market.short.capacity = '9999';
+  assert.match(pricePlan(market, addPlan, now, account, '0', '24500').errors.join(), /剩余开仓容量不足/);
+  market.short.capacity = null;
+
+  // 在已有持仓基础上执行中途（base + done）与 computePricing/evaluatePricing 完全等价
+  const midPlan: Plan = { ...plan, qty: '5500', slice: '1000' };
+  const midBase = computePricing(market, midPlan, account, '4500', '20000');
+  const midEvaluated = evaluatePricing(midBase, market, account, now);
+  const midDirect = pricePlan(market, midPlan, now, account, '4500', '20000');
+  assert.deepEqual(midEvaluated, midDirect);
+  assert.deepEqual(midDirect.errors, []);
+  assert.equal(midDirect.requiredMargin, pAdd.requiredMargin);
+
+  // 已有持仓且价差低于最低价差时 waitForSpread 保持 true
+  const waitPlan: Plan = { ...addPlan, spreadBps: '50' };
+  const waitBase = computePricing(market, waitPlan, account, '0', '24500');
+  const waitEval = evaluatePricing(waitBase, market, account, now);
+  assert.deepEqual(waitEval, pricePlan(market, waitPlan, now, account, '0', '24500'));
+  assert.equal(waitEval.waitForSpread, true);
+  assert.deepEqual(waitEval.errors, ['最坏成交价差低于最低价差']);
+
+  // 合并后跨档且当前杠杆超过新档位上限时拒绝
+  account.risks.BINANCE = parseTiers([shortTiers[0], tier(2, 250000, 1000000, '0.025', 1250, 10)]);
+  assert.match(pricePlan(market, addPlan, now, account, '0', '24500').errors.join(), /风险档位/);
+  delete account.risks.BINANCE;
+
+  // 持仓专属上限 positionMaxLeverage 低于当前杠杆或无效时，pricePlan 与 checkHedge 均拦截
+  account.positionMaxLeverage = { BINANCE: '10' };
+  const capped = pricePlan(market, addPlan, now, account, '0', '24500');
+  assert.equal(capped.short!.maxLeverage, '10');
+  assert.match(capped.errors.join(), /风险档位/);
+  assert.match(checkHedge(market.short, addPlan, now, '1000', '10', account).join(), /对冲腿风险档位或杠杆已变化/);
+  account.positionMaxLeverage = { BINANCE: null };
+  assert.match(pricePlan(market, addPlan, now, account, '0', '24500').errors.join(), /持仓杠杆上限无效/);
+  assert.match(checkHedge(market.short, addPlan, now, '1000', '10', account).join(), /对冲腿风险档位或杠杆已变化/);
+  delete account.positionMaxLeverage;
+
+  // 第三场所非零、base 与持仓不符或负 base 均报错且关闭 waitForSpread
+  for (const [pos, base] of [
+    [{ GATE: '24500', BINANCE: '-24500', OKX: '-1' }, '24500'],
+    [{ GATE: '24500', BINANCE: '-24500', OKX: '0' }, '24000'],
+    [{ GATE: '24500', BINANCE: '-24500', OKX: '0' }, '-1'],
+  ] as const) {
+    const bad = pricePlan(market, waitPlan, now, { ...account, positions: { ...pos } }, '0', base);
+    assert.match(bad.errors.join(), /实际持仓与本次开仓进度不一致/);
+    assert.equal(bad.waitForSpread, false);
+  }
+});
+
+test('trackRpi 在已有归属配对持仓上继续开仓校验起仓基准、总量上限、异腿与持仓杠杆上限', async () => {
+  const { feed, now, account } = source();
+  const market = await feed.read('BINANCE', true);
+  market.gate.rule!.supportRpi = true;
+  market.gate.bid = market.gate.bids[0][0] = '10';
+  market.gate.ask = market.gate.asks[0][0] = '10.01';
+  account.leverage = { GATE: '10', BINANCE: '10', OKX: '10' };
+  account.positions = { GATE: '2000', BINANCE: '-2000', OKX: '0' };
+  const req: Plan = { ...maker, qty: '100', slice: '50', spreadBps: '0', slippageBps: '20', gateLeverage: '10', shortLeverage: '10' };
+  const p = pricePlan(market, req, now, account, '0', '2000');
+  assert.deepEqual(p.errors, []);
+  const track = (acct = account, remaining = '50', base = '2000') =>
+    trackRpi(market, req, now, acct, p.gateLimit!, p.shortLimit!, remaining, base);
+  assert.equal(track(), true);
+  // 挂单部分成交 20 股尚未对冲：held=2020, covered=2000, unhedged=20, outstanding=30, held+outstanding=2050<=2100
+  assert.equal(track({ ...account, positions: { GATE: '2020', BINANCE: '-2000', OKX: '0' } }), true);
+  // 超出 base + plan.qty (2100) 拒绝
+  assert.equal(track({ ...account, positions: { GATE: '2080', BINANCE: '-2080', OKX: '0' } }, '30'), false);
+  // covered < base、第三腿非零、负 base 均拒绝
+  assert.equal(track({ ...account, positions: { GATE: '2000', BINANCE: '-1999', OKX: '0' } }), false);
+  assert.equal(track({ ...account, positions: { GATE: '2000', BINANCE: '-2000', OKX: '-1' } }), false);
+  assert.equal(track(account, '50', '-1'), false);
+  // 已有持仓专属杠杆上限收紧时，Gate 或 Binance 均拦截
+  assert.equal(track({ ...account, positionMaxLeverage: { GATE: '5' } }), false);
+  assert.equal(track({ ...account, positionMaxLeverage: { BINANCE: '5' } }), false);
+});

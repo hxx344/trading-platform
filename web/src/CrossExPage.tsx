@@ -2,6 +2,7 @@ import './crossex.css';
 import { useState } from 'react';
 import { KeyRound, RefreshCw } from 'lucide-react';
 import { RPI_DUST_MS, RPI_TTL_MS, type ShortVenue, type State } from '../../src/crossex/types.ts';
+import Decimal from '../../src/vendor/decimal.mjs';
 import { Account, History, PendingLeverage, Progress } from './CrossExAccount.tsx';
 import { Dividend, Quotes, Risk } from './CrossExMarket.tsx';
 import { availableToClose, type Draft, num, previewLimits, summary, toClose, VENUE } from './crossex-form.ts';
@@ -77,6 +78,7 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
       {preview ? <div className="cx-preview">
         <b>实盘预览 · {remaining > 0 ? '剩余 ' + remaining + ' 秒' : '已失效，请重新预览'}</b>
         <p className="cx-pre">{summary(preview.plan)}</p>
+        {opening && vm.existingQty && <p>当前持仓 {vm.existingQty} 股，本次开仓 {preview.plan.qty} 股，完成后每腿合计 {new Decimal(vm.existingQty).plus(preview.plan.qty).toFixed()} 股。</p>}
         <p>{previewLimits(preview)}</p>
         {rpi && <p>每次重新挂单前按最新盘口定价。单批最多可能有 {preview.plan.slice} 股尚未对冲，IOC 部分成交或零头不足起订时可能留下残腿。</p>}
         <p>可用保证金 {num(preview.account.available, 2)}，挂单 IM {num(preview.pricing.orderIM, 2)} USDT。</p>
@@ -130,7 +132,7 @@ export function CrossExPage({ onExpired, retired }: { onExpired: () => void; ret
       <Quotes key={state.sessionScope} market={state.market} pricing={pricing} now={now} preview={vm.preview}
         short={vm.draft.short} feeBps={vm.estimate?.plan?.feeBps} retired={retired} />
       <Ticket vm={vm} state={state} />
-      <Risk market={state.market} pricing={pricing} now={now} live={!!state.account} busyJob={vm.busyJob} />
+      <Risk market={state.market} pricing={pricing} now={now} live={!!state.account} busyJob={vm.busyJob} existingQty={vm.existingQty} />
       <Dividend pricing={pricing} />
     </div>
     {state.configured && <History state={state} open={historyOpen} onToggle={setHistoryOpen} />}

@@ -303,8 +303,9 @@ export async function executeBatch(runtime: Runtime) {
     const [snapshot, account] = await Promise.all([market.read(plan.short, true), client().account()]);
     if (!sameJob()) return;
     requireWindow();
-    requirePlan(book.state, account, plan, now(), job.done);
-    const price = pricePlan(snapshot, plan, now(), account, job.done);
+    const base = job.startOwned ?? '0';
+    requirePlan(book.state, account, plan, now(), job.done, base);
+    const price = pricePlan(snapshot, plan, now(), account, job.done, base);
     if (price.waitForSpread) {
       book.update(s => transition(s, 'running', '等待最低价差，下次按间隔复查', now()));
       return;
@@ -313,7 +314,7 @@ export async function executeBatch(runtime: Runtime) {
     if (plan.mode === 'rpi') {
       const outcome = await executeRpi(runtime, price, () => {
         requireWindow();
-        requirePlan(book.state, account, plan, now(), job.done);
+        requirePlan(book.state, account, plan, now(), job.done, base);
         if (!sameJob() || now() >= price.expiresAt) throw conflict('RPI 发送条件失效');
       });
       book.update(s => {
@@ -330,7 +331,7 @@ export async function executeBatch(runtime: Runtime) {
     const beforeGate = { ...book.state.owned };
     const gate = await submit(runtime, client(() => {
       requireWindow();
-      requirePlan(book.state, account, plan, now(), job.done);
+      requirePlan(book.state, account, plan, now(), job.done, base);
       if (!sameJob() || now() >= price.expiresAt) throw conflict('首腿发送条件失效');
     }), { venue: 'GATE', side: closing ? 'SELL' : 'BUY', qty, price: price.gateLimit, reduceOnly: closing, text: text() });
     if (new D(gate.filled).isZero()) {

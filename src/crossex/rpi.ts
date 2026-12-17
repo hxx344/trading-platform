@@ -336,7 +336,7 @@ export async function executeRpi(rt: Runtime, price: Pricing, guard: () => void)
         requireOwned(book.state, a, now());
         if (withdrawing) continue;
         const remaining = new D(maker.qty).minus(book.state.job!.makerFilled!).plus(gap(book.state));
-        if (!trackRpi(m, plan, now(), a, maker.price, limit, remaining.toFixed())) {
+        if (!trackRpi(m, plan, now(), a, maker.price, limit, remaining.toFixed(), job.startOwned ?? '0')) {
           withdraw();
           continue;
         }

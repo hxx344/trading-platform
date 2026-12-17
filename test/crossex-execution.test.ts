@@ -2629,3 +2629,142 @@ test('CrossEx state 透传历史截断标记，并在未加载、失败、并发
   assert.equal(outerErr.tradesTruncated, false);
   assert.match(outerErr.historyError!, /账户锁/);
 });
+
+test('CrossEx 已有归属配对持仓继续开仓、等待价差、重启恢复、部分平仓与带仓调杠杆后再开仓全平', async t => {
+  const f = await fixture(t);
+  // 1. 空仓首次开仓 30 股
+  await f.start({ qty: '30', slice: '15' });
+  await f.tick();
+  await f.tick(15000);
+  const firstDone = await f.read();
+  assert.equal(firstDone.job?.status, 'completed');
+  assert.equal(firstDone.job?.startOwned, undefined);
+  assert.deepEqual(firstDone.owned, { GATE: '30', BINANCE: '-30', OKX: '0' });
+
+  // 2. 不平仓直接发起第二轮分时开仓 30 股，先等待价差，价差达标后执行首批、暂停重启恢复至完成
+  await f.start({ qty: '30', slice: '15', spreadBps: '50' });
+  const waiting = await f.read();
+  assert.equal(waiting.job?.startOwned, '30');
+  await f.tick();
+  assert.equal(f.orders.length, 4);
+  assert.match((await f.read()).job!.message, /价差/);
+
+  f.flags.shortBid = '10.1';
+  await f.tick(15000);
+  const mid = await f.read();
+  assert.equal(mid.job?.done, '15');
+  assert.equal(mid.job?.startOwned, '30');
+  assert.deepEqual(mid.owned, { GATE: '45', BINANCE: '-45', OKX: '0' });
+
+  await f.control('pause');
+  f.restart();
+  assert.equal((await f.read()).job?.status, 'paused');
+  assert.equal((await f.read()).job?.startOwned, '30');
+  await f.control('resume');
+  await f.tick(15000);
+  const secondDone = await f.read();
+  assert.equal(secondDone.job?.status, 'completed');
+  assert.equal(secondDone.job?.done, '30');
+  assert.equal(secondDone.job?.startOwned, '30');
+  assert.deepEqual(secondDone.owned, { GATE: '60', BINANCE: '-60', OKX: '0' });
+
+  // 3. 部分平仓 20 股
+  await f.start({ action: 'close', qty: '20', slice: '20', spreadBps: '-150' });
+  await f.tick();
+  const partialClose = await f.read();
+  assert.equal(partialClose.job?.status, 'completed');
+  assert.equal(partialClose.job?.startOwned, undefined);
+  assert.deepEqual(partialClose.owned, { GATE: '40', BINANCE: '-40', OKX: '0' });
+
+  // 4. 带仓调 Binance 杠杆 20× -> 10×，按新杠杆继续开仓 20 股，再全部平仓
+  await f.send('leverage', {
+    uid: '42', venue: 'BINANCE', leverage: '10', expectedLeverage: '20', expectedPosition: '-40', revision: partialClose.revision,
+  }, 'lev-add-open');
+  assert.equal(f.a.leverage.BINANCE, '10');
+  await f.start({ qty: '20', slice: '20', shortLeverage: '10', spreadBps: '-50' });
+  await f.tick();
+  const thirdDone = await f.read();
+  assert.equal(thirdDone.job?.status, 'completed');
+  assert.equal(thirdDone.job?.startOwned, '40');
+  assert.deepEqual(thirdDone.owned, { GATE: '60', BINANCE: '-60', OKX: '0' });
+
+  await f.start({ action: 'close', qty: '60', slice: '60', shortLeverage: '10', spreadBps: '-150' });
+  await f.tick();
+  assert.deepEqual((await f.read()).owned, flat());
+  assert.deepEqual(f.service.busy(), []);
+});
+
+test('CrossEx 已有持仓继续开仓拦截异空腿、外部仓、未决杠杆与残腿，查无归档仍须全空，旧版无 startOwned 任务可恢复', async t => {
+  const f = await fixture(t);
+  await f.start({ qty: '15', slice: '15' });
+  await f.tick();
+  assert.deepEqual((await f.read()).owned, { GATE: '15', BINANCE: '-15', OKX: '0' });
+
+  // 异空腿 OKX 开仓被拦截
+  await assert.rejects(f.service.preview({ ...plan, short: 'OKX', shortLeverage: '12', qty: '15', slice: '15' }, subject), /两腿持仓不匹配/);
+
+  // 外部仓位被拦截
+  f.a.positions.GATE = '16';
+  await assert.rejects(f.service.preview({ ...plan, qty: '15', slice: '15' }, subject), /外部仓位/);
+  f.a.positions.GATE = '15';
+
+  // 未决杠杆期间禁止继续开仓，但仍允许只减平仓预览
+  const beforeLev = await f.read();
+  f.flags.setting = 'lost';
+  await f.send('leverage', {
+    uid: '42', venue: 'BINANCE', leverage: '10', expectedLeverage: '20', expectedPosition: '-15', revision: beforeLev.revision,
+  }, 'pend-lev');
+  await assert.rejects(f.service.preview({ ...plan, qty: '15', slice: '15' }, subject), /杠杆变更结果待核对/);
+  const closePreview = await f.service.preview({ ...plan, action: 'close', qty: '15', slice: '15' }, subject);
+  assert.equal(closePreview.plan.action, 'close');
+  f.flags.now += 120_000;
+  const settledState = await f.read();
+  await f.send('settle-leverage', {
+    pendingRequestId: 'pend-lev', uid: '42', observed: '20', revision: settledState.revision,
+  }, 'settle-pend-lev');
+
+  // 持有已有仓位时加开出现未决委托（即使查无创建记录），因非全空仓仍禁止 archive-missing
+  const fAbsent = await fixture(t);
+  await fAbsent.start({ qty: '15', slice: '15' });
+  await fAbsent.tick();
+  await fAbsent.start({ qty: '15', slice: '15' });
+  fAbsent.flags.absent = true;
+  await fAbsent.tick();
+  const absentRev = await fAbsent.read();
+  assert.equal(absentRev.job?.status, 'review');
+  assert.ok(absentRev.job?.pending);
+  fAbsent.flags.now += 120_000;
+  await assert.rejects(
+    fAbsent.send('control', { jobId: absentRev.job!.id, action: 'archive-missing', pendingText: absentRev.job!.pending!.text }),
+    /全部空仓/,
+  );
+
+  // 继续开仓时对冲腿拒单留下残腿：进入 review，禁止再开仓
+  await f.start({ qty: '15', slice: '15' });
+  f.flags.rejectHedge = true;
+  await f.tick();
+  const rev = await f.read();
+  assert.equal(rev.job?.status, 'review');
+  assert.deepEqual(rev.owned, { GATE: '30', BINANCE: '-15', OKX: '0' });
+  await assert.rejects(f.service.preview({ ...plan, qty: '15', slice: '15' }, subject), /当前任务/);
+
+  // 旧版账本无 startOwned 字段的暂停开仓任务跨重启可按默认 0 恢复完成
+  const legacy = await fixture(t);
+  await legacy.start({ qty: '30', slice: '15' });
+  await legacy.tick();
+  await legacy.control('pause');
+  legacy.service.close();
+  const db = new DatabaseSync(join(legacy.dir, 'crossex-koru.sqlite'));
+  try {
+    const saved = JSON.parse(String(db.prepare('SELECT payload FROM ledger WHERE id=1').get()!.payload));
+    delete saved.job.startOwned;
+    db.prepare('UPDATE ledger SET payload=? WHERE id=1').run(JSON.stringify(saved));
+  } finally { db.close(); }
+  legacy.restart();
+  assert.equal((await legacy.read()).job?.startOwned, undefined);
+  await legacy.control('resume');
+  await legacy.tick(15000);
+  const doneLegacy = await legacy.read();
+  assert.equal(doneLegacy.job?.status, 'completed');
+  assert.deepEqual(doneLegacy.owned, { GATE: '30', BINANCE: '-30', OKX: '0' });
+});

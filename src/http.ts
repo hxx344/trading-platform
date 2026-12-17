@@ -593,7 +593,13 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       // Without a token it is the password form (or the access-url notice when no password is set).
       if (token === null || !sameSecret(token, accessToken)) {
         if (token !== null) {
-          security?.audit?.record({ sessionId: null, ip: clientAddress(request), method: 'GET', path: '/login', action: 'auth.login_access_url_failed', target: 'login', summary: 'access-url 登录令牌无效', outcome: 'denied', statusCode: 401 });
+          const address = clientAddress(request), key = throttleAddress(address);
+          const wait = loginWaitMs(key);
+          if (wait > 0) {
+            return loginPage(response, 429, `尝试次数过多，请 ${Math.max(1, Math.ceil(wait / 1000))} 秒后再试`);
+          }
+          recordLoginFailure(key);
+          security?.audit?.record({ sessionId: null, ip: address, method: 'GET', path: '/login', action: 'auth.login_access_url_failed', target: 'login', summary: 'access-url 登录令牌无效', outcome: 'denied', statusCode: 401 });
         }
         return loginPage(response, token === null && password ? 200 : 401, token === null ? '' : '登录链接无效或已过期');
       }

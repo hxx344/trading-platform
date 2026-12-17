@@ -188,8 +188,14 @@ export function createKeyRotationTracker(
     }
   }
 
-  function refreshDiscovery(): void {
+  let lastDiscoveryAt = -Infinity;
+  const DISCOVER_TTL_MS = 10_000;
+
+  function refreshDiscovery(force = false): void {
     if (!discover) return;
+    const at = now();
+    if (!force && at - lastDiscoveryAt < DISCOVER_TTL_MS && at >= lastDiscoveryAt) return;
+    lastDiscoveryAt = at;
     try {
       syncDiscovered(discover());
     } catch {
@@ -249,7 +255,7 @@ export function createKeyRotationTracker(
     view,
 
     markRotated({ id, cycleDays, note, rotatedAt }) {
-      refreshDiscovery();
+      refreshDiscovery(true);
       if (typeof id !== 'string' || !id.trim()) {
         throw new ContractError(400, 'invalid_id', '缺少有效的凭据条目编号');
       }
@@ -311,7 +317,7 @@ export function createKeyRotationTracker(
     },
 
     dueReminders(send?: (text: string) => void): string[] {
-      refreshDiscovery();
+      refreshDiscovery(true);
       const at = now();
       const rows = selectAll.all().map(mapRotationRow);
       const texts: string[] = [];

@@ -47,6 +47,23 @@ const EXACT_LIVE_START = new Set<string>([
   '/api/options/tasks',
   '/api/options/auto-open',
   '/api/options/rfq/execute',
+  // Var/Lighter DEX 实盘配置与启动（src/dex/trade-commands.ts：commands/v1/* 与直连兼容路径）
+  '/api/varlighter/commands/v1/live-settings',
+  '/api/varlighter/live/settings',
+  '/api/varlighter/commands/v1/live-resume',
+  '/api/varlighter/live/resume',
+  '/api/varlighter/commands/v1/scalp-config',
+  '/api/varlighter/scalp/config',
+  '/api/varlighter/commands/v1/scalp-resume',
+  '/api/varlighter/scalp/resume',
+  '/api/varlighter/commands/v1/maker-config',
+  '/api/varlighter/maker/config',
+  '/api/varlighter/commands/v1/arb-config',
+  '/api/varlighter/arb/config',
+  '/api/varlighter/commands/v1/pair-mode',
+  '/api/varlighter/pair-mode',
+  '/api/varlighter/commands/v1/order-bench-start',
+  '/api/varlighter/order-bench/start',
 ]);
 
 const EXACT_LEVERAGE = new Set<string>([
@@ -57,6 +74,10 @@ const EXACT_LEVERAGE = new Set<string>([
 const EXACT_FORCE_UNWIND = new Set<string>([
   '/api/apyx/flash-loop/deloop',
   '/api/exdiv-arb/close',
+  '/api/varlighter/commands/v1/live-close',
+  '/api/varlighter/live/close',
+  '/api/varlighter/commands/v1/scalp-close',
+  '/api/varlighter/scalp/close',
 ]);
 
 const EXACT_EMERGENCY_STOP = new Set<string>([
@@ -69,6 +90,10 @@ const EXACT_EMERGENCY_STOP = new Set<string>([
   '/api/apyx/flash-loop/vault/emergency-pause',
   '/api/mev/live/stop',
   '/api/crossex/control',
+  '/api/varlighter/commands/v1/maker-stop',
+  '/api/varlighter/maker/stop',
+  '/api/varlighter/commands/v1/order-bench-stop',
+  '/api/varlighter/order-bench/stop',
 ]);
 
 const EXACT_WALLET_CREDENTIAL = new Set<string>([
@@ -89,12 +114,17 @@ const EXACT_WALLET_CREDENTIAL = new Set<string>([
   '/api/exdiv-arb/accounts/hl/reset',
   '/api/native-spread/var-session',
   '/api/native-spread/var-session/remove',
+  // 资产账本真实交易所凭据与钱包管理路径（src/asset/http.ts）
   '/api/asset/connections',
-  '/api/asset/disconnect',
-  '/api/asset/evm-key',
-  '/api/asset/evm-key/delete',
-  '/api/asset/aster-account',
-  '/api/asset/aster-account/delete',
+  '/api/asset/connections/delete',
+  '/api/asset/aster-accounts/add',
+  '/api/asset/aster-accounts/edit',
+  '/api/asset/aster-accounts/delete',
+  '/api/asset/evm-wallets/key',
+  '/api/asset/evm-wallets/key/delete',
+  '/api/asset/evm-wallets/add',
+  '/api/asset/evm-wallets/edit',
+  '/api/asset/evm-wallets/delete',
   '/api/asset/variational/session',
   '/api/asset/variational/session/remove',
   '/api/import',
@@ -168,7 +198,8 @@ const HIGH_RISK_RULES: readonly HighRiskRule[] = [
     id: 'live_start',
     label: '开实盘 / 确认实盘下单',
     match: p => EXACT_LIVE_START.has(p)
-      || /^\/api\/varlighter\/(?:commands\/)?(?:live|scalp|maker|arb)[/-](?:start|enable)$/.test(p),
+      || /^\/api\/varlighter\/(?:commands\/(?:v1\/)?)?(?:live|scalp|maker|arb)[/-](?:start|enable)$/.test(p)
+      || /^\/api\/oil\/rules\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/(?:live|start|enable)$/i.test(p),
   },
 ];
 
@@ -280,7 +311,7 @@ export function createStepUpManager({
   }
 
   function isActive(): boolean {
-    return totp.isEnabled() || readRequireWithout2fa();
+    return totp.isEnabled() || totp.loadError() !== null || readRequireWithout2fa();
   }
 
   function latestForSession(sessionId: string): ActiveStepUpToken | null {
@@ -297,7 +328,7 @@ export function createStepUpManager({
     const latest = latestForSession(sessionId);
     const requireWithout2fa = readRequireWithout2fa();
     return {
-      active: totp.isEnabled() || requireWithout2fa,
+      active: totp.isEnabled() || totp.loadError() !== null || requireWithout2fa,
       requireWithout2fa,
       hasPassword: hasLoginPassword(),
       sessionStepUpExpiresAt: latest?.expiresAt ?? null,
@@ -312,6 +343,10 @@ export function createStepUpManager({
     isActive,
 
     setRequireWithout2fa(enabled: boolean): StepUpStatusView {
+      const totpErr = totp.loadError();
+      if (totpErr !== null) {
+        throw new ContractError(500, 'totp_file_invalid', `totp.json 状态异常（${totpErr}），暂禁止修改二次校验策略`);
+      }
       if (enabled && !totp.isEnabled() && !hasLoginPassword()) {
         throw new ContractError(400, 'step_up_no_factor', '当前未设置登录密码且未开启 2FA，请先设置登录密码或启用 2FA 后再开启高危二次校验');
       }
@@ -323,6 +358,11 @@ export function createStepUpManager({
       const waitMs = throttle.stepUpWaitMs(ipKey);
       if (waitMs > 0) {
         throw new ContractError(429, 'step_up_locked', `二次校验失败次数过多，请 ${Math.max(1, Math.ceil(waitMs / 1000))} 秒后再试`);
+      }
+
+      const totpErr = totp.loadError();
+      if (totpErr !== null) {
+        throw new ContractError(500, 'totp_file_invalid', `totp.json 状态异常（${totpErr}），请先在服务器核查文件权限或移除损坏文件`);
       }
 
       const hasCode = typeof code === 'string' && code.trim().length > 0;
@@ -381,6 +421,17 @@ export function createStepUpManager({
     checkWrite({ method, path, sessionId, token }) {
       const matched = classifyHighRiskWrite(method, path);
       if (!matched) return { ok: true as const };
+      // Fail-closed（D4）：totp.json 存在但损坏/权限过宽/为符号链接时，拒绝放行任何高危写接口（含关闭 2FA）。
+      const totpErr = totp.loadError();
+      if (totpErr !== null) {
+        return {
+          ok: false as const,
+          category: matched.category,
+          label: matched.label,
+          methods: [] as const,
+          message: `高危操作「${matched.label}」已被拒绝：totp.json 状态异常（${totpErr}），请先在服务器核查文件权限或移除损坏文件`,
+        };
+      }
       if (!isActive()) return { ok: true as const };
 
       pruneExpired();

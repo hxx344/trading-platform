@@ -56,8 +56,9 @@
 ### 1.3 失败模式与回滚方案
 
 - **磁盘凭据异常（L207）**：
-  - `totp.json` 被外部删除时，下次任意读写/校验立即感知并清空内存状态，2FA 立即失效，绝不写回旧密钥。
-  - `totp.json` 为符号链接、非普通文件、权限宽于 `0600` 或 JSON 损坏时，拒绝静默放行密码登录，返回明确错误提示；管理员仍可通过本机 `access-url` 登录或删档恢复。
+  - `totp.json` 被外部删除时，下次任意读写/校验立即感知并清空内存状态，2FA 立即失效，绝不写回旧密钥（含 `confirmSetup`、`regenerateRecoveryCodes`、`verify` 异步 scrypt 完成后的落盘前重验）。
+  - `totp.json` 为符号链接、非普通文件、权限宽于 `0600` 或 JSON 损坏时，密码登录、已登录会话的高危写接口（含 `totp/disable` 与 `settings`）及二次校验签发全部 fail-closed 拒绝放行（`403 step_up_required` / `500 totp_file_invalid`）；管理员可通过本机 `access-url` 登录并在服务器核查权限或删档恢复。
+  - 未认证的错误 `GET /login?token=...` 请求同样受持久化防爆破限速保护，锁定后直接返回 `429` 且不再追加审计日志，防止审计表被外部洪泛；有效 `access-url` 始终可解除锁定。
 - **审计/限速库不可写**：
   - `security-audit.sqlite` 打开启用 `WAL`、`synchronous=FULL`、`busy_timeout=5000`、`journal_size_limit=4194304`。写入失败时记录错误日志，不静默伪造哈希链。
 - **不锁死现有部署**：

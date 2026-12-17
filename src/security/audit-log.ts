@@ -20,7 +20,11 @@ export const AUDIT_DEFAULT_QUERY_LIMIT = 50;
 export const AUDIT_MAX_EXPORT_LIMIT = 2_000;
 export const AUDIT_DEFAULT_EXPORT_LIMIT = 1_000;
 
-const SENSITIVE_KV_RE = /\b(password|passwd|secret|api[_-]?key|api[_-]?secret|passphrase|private[_-]?key|operatorPrivateKey|flashbotsIdentityKey|bot[_-]?token|control[_-]?token|access[_-]?token|webhook(?:Url)?|rpc[_-]?urls?|ws[_-]?rpc[_-]?url|send[_-]?rpc[_-]?url|totp|recovery[_-]?codes?|mnemonic|cookie|authorization|x-pa-stepup-token)\b(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&}]+)/gi;
+const SENSITIVE_KEY_NAMES = 'password|passwd|secret(?:Base32)?|api[_-]?key|api[_-]?secret|passphrase|private[_-]?key|operatorPrivateKey|flashbotsIdentityKey|bot[_-]?token|control[_-]?token|access[_-]?token|step[_-]?up[_-]?token|webhook(?:Url)?|rpc[_-]?urls?|ws[_-]?rpc[_-]?url|send[_-]?rpc[_-]?url|totp(?:Secret|Code)?|recovery[_-]?codes?|mnemonic|cookie|authorization|x-pa-stepup-token';
+const SENSITIVE_KV_RE = new RegExp(
+  `(["']?)(${SENSITIVE_KEY_NAMES})\\1(\\s*[:=]\\s*)(?:\\[[^\\]]*\\]|"(?:\\\\.|[^"])*"|'(?:\\\\.|[^'])*'|[^\\s,;&}]+)`,
+  'gi',
+);
 
 export function hashAuditSessionId(sessionId: string | null | undefined): string {
   if (!sessionId) return 'anonymous';
@@ -38,7 +42,7 @@ export function redactAuditText(raw: string, maxLen = 360): string {
   out = out.replace(/\bbot\d{5,16}:[A-Za-z0-9_-]{8,}/gi, 'bot[REDACTED]');
   out = out.replace(/\b\d{5,16}:[A-Za-z0-9_-]{20,100}\b/g, '[REDACTED_BOT_TOKEN]');
   out = out.replace(/\b0x[0-9a-fA-F]{64}\b/g, '[REDACTED_HEX64]');
-  out = out.replace(SENSITIVE_KV_RE, '$1$2[REDACTED]');
+  out = out.replace(SENSITIVE_KV_RE, '$1$2$1$3[REDACTED]');
   out = redactDiagnostic(out);
   out = out.trim();
   if (out.length > maxLen) out = `${out.slice(0, Math.max(0, maxLen - 1))}…`;
@@ -170,6 +174,8 @@ export interface AppendAuditInput {
 export interface AuditLogStore {
   append(input: AppendAuditInput): AuditLogEntry;
   verifyChain(): AuditChainVerification;
+  /** 供高频状态轮询使用的短缓存链校验（链头变化或过期时自动回退全量 verifyChain）。 */
+  cachedChainStatus(maxAgeMs?: number): AuditChainVerification;
   query(params?: AuditQueryParams): AuditQueryResult;
   exportEntries(params: AuditQueryParams, format: 'json' | 'csv'): AuditExportResult;
   head(): { totalEntries: number; lastSeq: number | null; lastTs: number | null; headHash: string | null };
@@ -252,6 +258,8 @@ export function createAuditLogStore(
     };
   }
 
+  let cachedVerify: { totalEntries: number; lastSeq: number | null; headHash: string | null; result: AuditChainVerification } | null = null;
+
   function verifyChain(): AuditChainVerification {
     const verifiedAt = now();
     let expectedSeq = 1;
@@ -262,66 +270,91 @@ export function createAuditLogStore(
     let headHash: string | null = null;
 
     for (const raw of selectAllAsc.iterate()) {
-      const entry = mapAuditRow(raw);
       checkedCount += 1;
-      if (firstSeq === null) firstSeq = entry.seq;
-      if (entry.seq !== expectedSeq) {
-        return {
+      const rawSeq = Number(raw.seq);
+      const rawTs = Number(raw.ts);
+      const rawStatus = Number(raw.status_code);
+      const rawOutcome = String(raw.outcome ?? '');
+      const rawPrevHash = String(raw.prev_hash ?? '');
+      const rawEntryHash = String(raw.entry_hash ?? '');
+      if (firstSeq === null) firstSeq = rawSeq;
+      if (!Number.isSafeInteger(rawSeq) || rawSeq !== expectedSeq) {
+        const result: AuditChainVerification = {
           ok: false,
           checkedCount,
           firstSeq,
-          lastSeq: entry.seq,
-          headHash: entry.entryHash,
-          brokenAtSeq: entry.seq,
-          reason: `序号不连续：期望 #${expectedSeq}，实际 #${entry.seq}（疑似删行或篡改序号）`,
+          lastSeq: rawSeq,
+          headHash: rawEntryHash,
+          brokenAtSeq: rawSeq,
+          reason: `序号不连续：期望 #${expectedSeq}，实际 #${rawSeq}（疑似删行或篡改序号）`,
           verifiedAt,
         };
+        cachedVerify = null;
+        return result;
       }
-      if (entry.prevHash !== expectedPrev) {
-        return {
+      if (rawOutcome !== 'ok' && rawOutcome !== 'denied' && rawOutcome !== 'error') {
+        const result: AuditChainVerification = {
           ok: false,
           checkedCount,
           firstSeq,
-          lastSeq: entry.seq,
-          headHash: entry.entryHash,
-          brokenAtSeq: entry.seq,
-          reason: `第 #${entry.seq} 条 prev_hash 与前序链头不匹配`,
+          lastSeq: rawSeq,
+          headHash: rawEntryHash,
+          brokenAtSeq: rawSeq,
+          reason: `第 #${rawSeq} 条 outcome 字段非法（疑似记录已被篡改）`,
           verifiedAt,
         };
+        cachedVerify = null;
+        return result;
+      }
+      if (rawPrevHash !== expectedPrev) {
+        const result: AuditChainVerification = {
+          ok: false,
+          checkedCount,
+          firstSeq,
+          lastSeq: rawSeq,
+          headHash: rawEntryHash,
+          brokenAtSeq: rawSeq,
+          reason: `第 #${rawSeq} 条 prev_hash 与前序链头不匹配`,
+          verifiedAt,
+        };
+        cachedVerify = null;
+        return result;
       }
       const recomputed = computeAuditEntryHash({
-        seq: entry.seq,
-        ts: entry.ts,
-        sessionIdHash: entry.sessionIdHash,
-        ip: entry.ip,
-        method: entry.method,
-        path: entry.path,
-        action: entry.action,
-        target: entry.target,
-        summaryRedacted: entry.summaryRedacted,
-        outcome: entry.outcome,
-        statusCode: entry.statusCode,
-        prevHash: entry.prevHash,
+        seq: rawSeq,
+        ts: rawTs,
+        sessionIdHash: String(raw.session_id_hash ?? ''),
+        ip: String(raw.ip ?? ''),
+        method: String(raw.method ?? ''),
+        path: String(raw.path ?? ''),
+        action: String(raw.action ?? ''),
+        target: String(raw.target ?? ''),
+        summaryRedacted: String(raw.summary_redacted ?? ''),
+        outcome: rawOutcome,
+        statusCode: rawStatus,
+        prevHash: rawPrevHash,
       });
-      if (recomputed !== entry.entryHash) {
-        return {
+      if (recomputed !== rawEntryHash) {
+        const result: AuditChainVerification = {
           ok: false,
           checkedCount,
           firstSeq,
-          lastSeq: entry.seq,
-          headHash: entry.entryHash,
-          brokenAtSeq: entry.seq,
-          reason: `第 #${entry.seq} 条 entry_hash 校验失败（记录内容已被篡改）`,
+          lastSeq: rawSeq,
+          headHash: rawEntryHash,
+          brokenAtSeq: rawSeq,
+          reason: `第 #${rawSeq} 条 entry_hash 校验失败（记录内容已被篡改）`,
           verifiedAt,
         };
+        cachedVerify = null;
+        return result;
       }
       expectedSeq += 1;
-      expectedPrev = entry.entryHash;
-      lastSeq = entry.seq;
-      headHash = entry.entryHash;
+      expectedPrev = rawEntryHash;
+      lastSeq = rawSeq;
+      headHash = rawEntryHash;
     }
 
-    return {
+    const result: AuditChainVerification = {
       ok: true,
       checkedCount,
       firstSeq,
@@ -331,6 +364,34 @@ export function createAuditLogStore(
       reason: null,
       verifiedAt,
     };
+    cachedVerify = { totalEntries: checkedCount, lastSeq, headHash, result };
+    return result;
+  }
+
+  function readHead() {
+    const totalEntries = Number(selectCount.get()?.cnt ?? 0);
+    const tail = selectTail.get();
+    return {
+      totalEntries,
+      lastSeq: tail ? Number(tail.seq) : null,
+      lastTs: tail ? Number(tail.ts) : null,
+      headHash: tail ? String(tail.entry_hash) : null,
+    };
+  }
+
+  function cachedChainStatus(maxAgeMs = 30_000): AuditChainVerification {
+    const age = cachedVerify ? now() - cachedVerify.result.verifiedAt : Infinity;
+    if (cachedVerify && cachedVerify.result.ok && age >= 0 && age < maxAgeMs) {
+      const cur = readHead();
+      if (
+        cur.totalEntries === cachedVerify.totalEntries
+        && cur.lastSeq === cachedVerify.lastSeq
+        && cur.headHash === cachedVerify.headHash
+      ) {
+        return cachedVerify.result;
+      }
+    }
+    return verifyChain();
   }
 
   return {
@@ -374,6 +435,31 @@ export function createAuditLogStore(
           summaryRedacted, outcome, statusCode, prevHash, entryHash,
         );
         db.exec('COMMIT');
+        if (
+          cachedVerify?.result.ok
+          && cachedVerify.lastSeq === (nextSeq === 1 ? null : nextSeq - 1)
+          && (cachedVerify.headHash ?? AUDIT_GENESIS_HASH) === prevHash
+        ) {
+          const nextChecked = cachedVerify.totalEntries + 1;
+          cachedVerify = {
+            totalEntries: nextChecked,
+            lastSeq: nextSeq,
+            headHash: entryHash,
+            result: {
+              ok: true,
+              checkedCount: nextChecked,
+              firstSeq: cachedVerify.result.firstSeq ?? nextSeq,
+              lastSeq: nextSeq,
+              headHash: entryHash,
+              brokenAtSeq: null,
+              reason: null,
+              // 保留最近一次全量 verifyChain() 的时间戳，确保持续写入不会无限延后定期全量复核。
+              verifiedAt: cachedVerify.result.verifiedAt,
+            },
+          };
+        } else {
+          cachedVerify = null;
+        }
         return {
           seq: nextSeq,
           ts,
@@ -396,6 +482,7 @@ export function createAuditLogStore(
     },
 
     verifyChain,
+    cachedChainStatus,
 
     query(params: AuditQueryParams = {}): AuditQueryResult {
       const limit = Math.max(1, Math.min(AUDIT_MAX_QUERY_LIMIT, Math.floor(params.limit ?? AUDIT_DEFAULT_QUERY_LIMIT)));
@@ -480,15 +567,6 @@ export function createAuditLogStore(
       };
     },
 
-    head() {
-      const totalEntries = Number(selectCount.get()?.cnt ?? 0);
-      const tail = selectTail.get();
-      return {
-        totalEntries,
-        lastSeq: tail ? Number(tail.seq) : null,
-        lastTs: tail ? Number(tail.ts) : null,
-        headHash: tail ? String(tail.entry_hash) : null,
-      };
-    },
+    head: readHead,
   };
 }

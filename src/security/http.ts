@@ -94,7 +94,7 @@ export function securityHttp({ totp, throttle, audit, stepUp, keyRotation, clien
       throttle: { ...throttle.summary(), persistent: true },
       audit: {
         ...head,
-        chain: audit.verifyChain(),
+        chain: audit.cachedChainStatus(30_000),
       },
       keyRotation: kr.summary,
     };

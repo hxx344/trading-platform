@@ -582,15 +582,33 @@ export function openTotpManager({
         }
         throw new ContractError(400, 'totp_invalid_code', '6 位验证码无效，请核对验证器时间后重试');
       }
+      const draftSecret = draft.secretBase32;
+      const draftIssuer = draft.issuer;
+      const draftAccount = draft.accountName;
+      const draftCreatedAt = draft.createdAt;
       const { plain, entries } = await buildRecoveryEntries();
+      // L207：异步 scrypt 完成后落盘前必须重验磁盘状态与待绑定会话，防止并发或外部写入覆盖。
+      syncFromDisk();
+      prunePending();
+      if (loadError) {
+        throw new ContractError(500, 'totp_file_invalid', `现有 totp.json 异常（${loadError}）`);
+      }
+      if (stored?.enabled) {
+        throw new ContractError(409, 'totp_already_enabled', '两步验证已开启');
+      }
+      const liveDraft = pending.get(sessionId);
+      if (!liveDraft || liveDraft.secretBase32 !== draftSecret || now() >= liveDraft.expiresAt) {
+        pending.delete(sessionId);
+        throw new ContractError(409, 'totp_setup_expired', '绑定会话已变更或过期，请重新生成 TOTP 密钥');
+      }
       const at = now();
       const next: StoredTotpConfig = {
         version: 1,
         enabled: true,
-        secretBase32: draft.secretBase32,
-        issuer: draft.issuer,
-        accountName: draft.accountName,
-        createdAt: draft.createdAt,
+        secretBase32: draftSecret,
+        issuer: draftIssuer,
+        accountName: draftAccount,
+        createdAt: draftCreatedAt,
         enabledAt: at,
         lastAcceptedStep: check.matchedStep,
         recoveryCodes: entries,
@@ -618,6 +636,7 @@ export function openTotpManager({
         if (!check.ok || check.matchedStep === null) return { ok: false as const, reason: 'invalid' as const };
         // Re-check disk before persisting anti-replay step (L207).
         syncFromDisk();
+        if (loadError) return { ok: false as const, reason: 'load_error' as const };
         if (!stored || !stored.enabled) return { ok: false as const, reason: 'disabled' as const };
         if (stored.lastAcceptedStep !== null && check.matchedStep <= stored.lastAcceptedStep) {
           return { ok: false as const, reason: 'replayed' as const };
@@ -632,19 +651,20 @@ export function openTotpManager({
 
       const recNorm = normalizeRecoveryInput(code);
       if (/^[A-Z2-9]{8}$/.test(recNorm)) {
-        let matchedIdx = -1;
-        for (let i = 0; i < stored.recoveryCodes.length; i++) {
-          const entry = stored.recoveryCodes[i]!;
+        const codesSnapshot = stored.recoveryCodes;
+        let matchedId: string | null = null;
+        for (let i = 0; i < codesSnapshot.length; i++) {
+          const entry = codesSnapshot[i]!;
           if (entry.usedAt !== null) continue;
           if (await verifyRecoveryHash(recNorm, entry.hash)) {
-            matchedIdx = i;
+            matchedId = entry.id;
             break;
           }
         }
-        if (matchedIdx < 0) return { ok: false as const, reason: 'invalid' as const };
+        if (matchedId === null) return { ok: false as const, reason: 'invalid' as const };
         // Re-verify disk state right before consuming recovery code (L207).
-        const matchedId = stored.recoveryCodes[matchedIdx]!.id;
         syncFromDisk();
+        if (loadError) return { ok: false as const, reason: 'load_error' as const };
         if (!stored || !stored.enabled) return { ok: false as const, reason: 'disabled' as const };
         const liveIdx = stored.recoveryCodes.findIndex(item => item.id === matchedId && item.usedAt === null);
         if (liveIdx < 0) return { ok: false as const, reason: 'invalid' as const };
@@ -679,7 +699,17 @@ export function openTotpManager({
       syncFromDisk();
       if (loadError) throw new ContractError(500, 'totp_file_invalid', `totp.json 异常：${loadError}`);
       if (!stored || !stored.enabled) throw new ContractError(400, 'totp_not_enabled', '两步验证尚未开启');
+      const priorSecret = stored.secretBase32;
       const { plain, entries } = await buildRecoveryEntries();
+      // L207：异步生成恢复码哈希后落盘前必须重验磁盘状态，绝不把已删除或已并发关闭的旧凭据写回磁盘。
+      syncFromDisk();
+      if (loadError) throw new ContractError(500, 'totp_file_invalid', `totp.json 异常：${loadError}`);
+      if (!stored || !stored.enabled) {
+        throw new ContractError(409, 'totp_not_enabled', '两步验证已关闭或 totp.json 已被移除，已中止写回恢复码');
+      }
+      if (stored.secretBase32 !== priorSecret) {
+        throw new ContractError(409, 'totp_changed', 'totp.json 在操作期间发生变更，请重试');
+      }
       writeAtomic({ ...stored, recoveryCodes: entries });
       log('已重新生成 8 枚一次性恢复码（旧恢复码已全部作废）');
       return { recoveryCodes: plain, remaining: entries.length };

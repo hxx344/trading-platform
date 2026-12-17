@@ -728,3 +728,333 @@ test('standalone createKeyRotationTracker 与 standalone createAuditLogStore 兼
     removeTempDir(dir);
   }
 });
+
+test('P0-1: TOTP 异步 scrypt 窗口 L207 并发与外部删档保护（绝不复活 totp.json 或写坏文件）', async () => {
+  const dir = makeDir('tp-sec-p01-');
+  try {
+    let now = 1_700_100_000_000;
+    const mgr = openTotpManager({ dir, now: () => now, log() {} });
+    const totpPath = join(dir, TOTP_FILE);
+
+    // 1. regenerateRecoveryCodes 异步窗口内外部删档 -> 409 拒写，且绝不把 totp.json 写回磁盘。
+    const s1 = mgr.beginSetup('sess-a');
+    await mgr.confirmSetup('sess-a', generateTotp(s1.secretBase32, now));
+    assert.equal(existsSync(totpPath), true);
+    const regenWhileDeleted = mgr.regenerateRecoveryCodes();
+    rmSync(totpPath, { force: true });
+    await assert.rejects(regenWhileDeleted, (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /已关闭|已被移除/);
+      return true;
+    });
+    assert.equal(existsSync(totpPath), false, '异步窗口删档后不得复活 totp.json');
+
+    // 2. regenerateRecoveryCodes 与并发 disable() 竞态 -> 409 拒写且磁盘保持已删除状态。
+    now += 30_000;
+    const s2 = mgr.beginSetup('sess-b');
+    const c2 = await mgr.confirmSetup('sess-b', generateTotp(s2.secretBase32, now));
+    const regenWhileDisabled = mgr.regenerateRecoveryCodes();
+    mgr.disable();
+    await assert.rejects(regenWhileDisabled, /已关闭|已被移除/);
+    assert.equal(existsSync(totpPath), false, '并发关闭后不得写回无字段半成品 JSON');
+
+    // 3. regenerateRecoveryCodes 异步窗口内密钥被并发轮换 -> 409 totp_changed。
+    now += 30_000;
+    const s3 = mgr.beginSetup('sess-c');
+    await mgr.confirmSetup('sess-c', generateTotp(s3.secretBase32, now));
+    const parsed3 = JSON.parse(readFileSync(totpPath, 'utf8')) as Record<string, unknown>;
+    const regenWhileRotated = mgr.regenerateRecoveryCodes();
+    const otherSecret = encodeBase32(Buffer.from('98765432109876543210', 'ascii'));
+    writeFileSync(totpPath, JSON.stringify({ ...parsed3, secretBase32: otherSecret }), { mode: 0o600 });
+    await assert.rejects(regenWhileRotated, /发生变更/);
+
+    // 4. verify(recoveryCode) 异步 scrypt 窗口内并发 disable() -> 返回 disabled 且不复活 totp.json。
+    mgr.disable();
+    now += 30_000;
+    const s4 = mgr.beginSetup('sess-d');
+    const c4 = await mgr.confirmSetup('sess-d', generateTotp(s4.secretBase32, now));
+    const verifyWhileDisabled = mgr.verify(c4.recoveryCodes[0]!);
+    mgr.disable();
+    assert.deepEqual(await verifyWhileDisabled, { ok: false, reason: 'disabled' });
+    assert.equal(existsSync(totpPath), false);
+    assert.equal(c2.recoveryCodes.length, 8);
+
+    // 5. confirmSetup 异步 scrypt 窗口内待绑定会话被旋转 -> 409 拒写且不落盘。
+    now += 30_000;
+    const s5 = mgr.beginSetup('sess-e');
+    const confirmWhileRotated = mgr.confirmSetup('sess-e', generateTotp(s5.secretBase32, now));
+    mgr.beginSetup('sess-e');
+    await assert.rejects(confirmWhileRotated, /已变更|已过期/);
+    assert.equal(existsSync(totpPath), false);
+
+    // 6. confirmSetup 异步 scrypt 窗口内外部写入损坏 totp.json -> 500 拒写且不覆盖磁盘文件。
+    now += 30_000;
+    const s6 = mgr.beginSetup('sess-f');
+    const confirmWhileCorrupted = mgr.confirmSetup('sess-f', generateTotp(s6.secretBase32, now));
+    writeFileSync(totpPath, '{corrupt', { mode: 0o600 });
+    await assert.rejects(confirmWhileCorrupted, /totp\.json 异常/);
+    assert.equal(readFileSync(totpPath, 'utf8'), '{corrupt');
+  } finally {
+    removeTempDir(dir);
+  }
+});
+
+test('P0-2: totp.json 异常时已登录会话高危写、关闭 2FA 与 step-up 签发全量 fail-closed', async () => {
+  const dir = makeDir('tp-sec-p02-');
+  const h = createHarness();
+  bindAccounts(h.ex);
+  let now = 1_700_200_000_000;
+  let fallbackSaved = 0;
+  const security = createSecurityRuntime({ dir, password: PASSWORD_HASH, now: () => now, log() {} });
+  const server = createExecutorServer({
+    executor: h.ex,
+    accessToken: ACCESS_TOKEN,
+    password: PASSWORD_HASH,
+    security: security.bridge,
+    views: {
+      feishuAlerts: {
+        view: () => ({ groups: [] }),
+        save: () => ({ ok: true }),
+        saveFallback: () => { fallbackSaved += 1; return { saved: true }; },
+      },
+    },
+    log() {},
+  });
+  const { base } = await listenServer(server);
+  try {
+    const cookie = await loginCookie(base, ACCESS_TOKEN);
+    const postJson = (path: string, body: unknown = {}, extra: Record<string, string> = {}) =>
+      fetch(`${base}${path}`, {
+        method: 'POST',
+        headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1', ...extra },
+        body: JSON.stringify(body),
+      });
+
+    // Enable 2FA and mint a valid TOTP step-up token first.
+    const setupRes = await postJson('/api/security/totp/setup');
+    const { secretBase32 } = await setupRes.json() as { secretBase32: string };
+    assert.equal((await postJson('/api/security/totp/confirm', { code: generateTotp(secretBase32, now) })).status, 200);
+    now += 30_000;
+    const stepUpRes = await postJson('/api/security/step-up', { code: generateTotp(secretBase32, now) });
+    assert.equal(stepUpRes.status, 200);
+    const { token: validToken } = await stepUpRes.json() as { token: string };
+
+    // Corrupt totp.json on disk while session + step-up token are already alive.
+    const totpPath = join(dir, TOTP_FILE);
+    writeFileSync(totpPath, '{corrupted_json', { mode: 0o600 });
+
+    // Status exposes loadError and keeps stepUp.active = true (fail-closed).
+    const statusRes = await fetch(`${base}/api/security/status`, { headers: { cookie } });
+    assert.equal(statusRes.status, 200);
+    const statusBody = await statusRes.json() as { totp: { enabled: boolean; loadError: string | null }; stepUp: { active: boolean } };
+    assert.equal(statusBody.totp.enabled, false);
+    assert.ok(statusBody.totp.loadError !== null);
+    assert.equal(statusBody.stepUp.active, true);
+
+    // High-risk writes MUST be rejected even with a previously valid step-up token.
+    const blockedFallback = await postJson('/api/feishu-alerts/fallback', { triggerOnP0: true }, { [STEP_UP_HEADER]: validToken });
+    assert.equal(blockedFallback.status, 403);
+    const fallbackErr = await blockedFallback.json() as { code: string; message: string };
+    assert.equal(fallbackErr.code, 'step_up_required');
+    assert.match(fallbackErr.message, /totp\.json/);
+    assert.equal(fallbackSaved, 0);
+
+    const blockedDisable = await postJson('/api/security/totp/disable', {}, { [STEP_UP_HEADER]: validToken });
+    assert.equal(blockedDisable.status, 403);
+    assert.equal(((await blockedDisable.json()) as { code: string }).code, 'step_up_required');
+
+    const blockedSettings = await postJson('/api/security/settings', { requireStepUpWithout2fa: false }, { [STEP_UP_HEADER]: validToken });
+    assert.equal(blockedSettings.status, 403);
+    assert.equal(((await blockedSettings.json()) as { code: string }).code, 'step_up_required');
+
+    // Step-up issuance MUST also fail-closed with 500 totp_file_invalid (both password & TOTP).
+    const issueWithPass = await postJson('/api/security/step-up', { password: PASSWORD });
+    assert.equal(issueWithPass.status, 500);
+    assert.equal(((await issueWithPass.json()) as { code: string }).code, 'totp_file_invalid');
+
+    // Operator removes corrupt totp.json -> fail-closed lifts cleanly.
+    rmSync(totpPath, { force: true });
+    const recoveredStatus = await (await fetch(`${base}/api/security/status`, { headers: { cookie } })).json() as {
+      totp: { loadError: string | null };
+      stepUp: { active: boolean };
+    };
+    assert.equal(recoveredStatus.totp.loadError, null);
+    assert.equal(recoveredStatus.stepUp.active, false);
+    assert.equal((await postJson('/api/feishu-alerts/fallback', { triggerOnP0: true })).status, 200);
+    assert.equal(fallbackSaved, 1);
+  } finally {
+    await closeServer(server);
+    security.close();
+    h.dispose();
+    removeTempDir(dir);
+  }
+});
+
+test('P0-3: 高危写接口精确匹配资产账本、Var/Lighter commands/v1/* 与原油规则真实路径', () => {
+  const realHighRiskPaths = [
+    // Asset real paths (src/asset/http.ts)
+    '/api/asset/connections',
+    '/api/asset/connections/delete',
+    '/api/asset/aster-accounts/add',
+    '/api/asset/aster-accounts/edit',
+    '/api/asset/aster-accounts/delete',
+    '/api/asset/evm-wallets/key',
+    '/api/asset/evm-wallets/key/delete',
+    '/api/asset/evm-wallets/add',
+    '/api/asset/evm-wallets/edit',
+    '/api/asset/evm-wallets/delete',
+    // Var/Lighter DEX real command & legacy paths (src/dex/trade-commands.ts)
+    '/api/varlighter/commands/v1/live-settings',
+    '/api/varlighter/live/settings',
+    '/api/varlighter/commands/v1/live-close',
+    '/api/varlighter/live/close',
+    '/api/varlighter/commands/v1/live-resume',
+    '/api/varlighter/commands/v1/scalp-config',
+    '/api/varlighter/commands/v1/scalp-close',
+    '/api/varlighter/commands/v1/scalp-resume',
+    '/api/varlighter/commands/v1/maker-config',
+    '/api/varlighter/commands/v1/maker-stop',
+    '/api/varlighter/maker/stop',
+    '/api/varlighter/commands/v1/arb-config',
+    '/api/varlighter/commands/v1/pair-mode',
+    '/api/varlighter/commands/v1/order-bench-start',
+    '/api/varlighter/commands/v1/order-bench-stop',
+    // Oil rules real paths (src/oil/module-http.ts) + versioned write wrapper
+    '/api/oil/rules/11111111-1111-4111-8111-111111111111/live',
+    '/api/oil/rules/11111111-1111-4111-8111-111111111111/start',
+    '/api/oil/rules/11111111-1111-4111-8111-111111111111/enable',
+    '/api/trade-requests/v1/write/oil/rules/11111111-1111-4111-8111-111111111111/live',
+    '/api/trade-requests/v1/write/varlighter/commands/v1/live-close',
+  ];
+  for (const path of realHighRiskPaths) {
+    assert.ok(classifyHighRiskWrite('POST', path) !== null, `应当识别真实高危路径：${path}`);
+  }
+  // Removed bogus paths & non-high-risk routes must NOT match.
+  for (const nonMatch of [
+    '/api/asset/disconnect',
+    '/api/asset/evm-key',
+    '/api/asset/aster-account',
+    '/api/asset/sync',
+    '/api/asset/evm-wallets/refresh',
+    '/api/oil/rules/11111111-1111-4111-8111-111111111111/observe',
+  ]) {
+    assert.equal(classifyHighRiskWrite('POST', nonMatch), null, `不应误匹配路径：${nonMatch}`);
+  }
+});
+
+test('P1-1: 审计链 outcome 非法值篡改检出与 JSON 引号形态/secretBase32 全量脱敏', () => {
+  const dir = makeDir('tp-sec-p11-');
+  try {
+    const secDb = openSecurityDatabase(dir);
+    const audit = createAuditLogStore(secDb.db);
+    const errRow = audit.append({
+      sessionId: 'sess-p11',
+      ip: '127.0.0.1',
+      method: 'POST',
+      path: '/api/confirm',
+      summary: '上游返回错误',
+      outcome: 'error',
+      statusCode: 500,
+    });
+    assert.equal(audit.verifyChain().ok, true);
+
+    // Tamper outcome from 'error' -> 'forged': verifyChain MUST NOT normalize it back to 'error'!
+    secDb.db.prepare("UPDATE audit_log SET outcome = 'forged' WHERE seq = ?").run(errRow.seq);
+    const tampered = audit.verifyChain();
+    assert.equal(tampered.ok, false);
+    assert.equal(tampered.brokenAtSeq, errRow.seq);
+    assert.match(tampered.reason ?? '', /outcome|非法|篡改/);
+
+    // Redact JSON quoted keys, arrays, secretBase32, step_up_token.
+    const rawJson = JSON.stringify({
+      password: 'json-pass-999',
+      apiKey: 'json-apikey-888',
+      apiSecret: 'json-apisecret-777',
+      secretBase32: 'JBSWY3DPEHPK3PXP',
+      totpSecret: 'MZXW6YTBOI222222',
+      recoveryCodes: ['ABCD-EFGH', 'JKLM-NPQR'],
+    });
+    const scrubbed = redactAuditText(`${rawJson} secretBase32=NBSWY3DPFQQHO33SNRSCC step_up_token=raw-step-val-555`, 600);
+    for (const secret of [
+      'json-pass-999',
+      'json-apikey-888',
+      'json-apisecret-777',
+      'JBSWY3DPEHPK3PXP',
+      'MZXW6YTBOI222222',
+      'ABCD-EFGH',
+      'JKLM-NPQR',
+      'NBSWY3DPFQQHO33SNRSCC',
+      'raw-step-val-555',
+    ]) {
+      assert.ok(!scrubbed.includes(secret), `JSON/键值对脱敏泄露敏感原值：${secret} -> ${scrubbed}`);
+    }
+    secDb.close();
+  } finally {
+    removeTempDir(dir);
+  }
+});
+
+test('P2-1 & P2-2: 审计链短缓存定时过期（不被高频写入无限延后）与错 access-url 限速防审计洪泛', async () => {
+  const dir = makeDir('tp-sec-p2-');
+  const h = createHarness();
+  bindAccounts(h.ex);
+  let now = 1_700_300_000_000;
+  const security = createSecurityRuntime({ dir, password: PASSWORD_HASH, now: () => now, log() {} });
+  const server = createExecutorServer({
+    executor: h.ex,
+    accessToken: ACCESS_TOKEN,
+    password: PASSWORD_HASH,
+    security: security.bridge,
+    log() {},
+  });
+  const { base } = await listenServer(server);
+  try {
+    // P2-1: cachedChainStatus stays fast within 30s, but continuous appends MUST NOT delay 30s full re-verify.
+    security.audit.append({ sessionId: null, ip: '127.0.0.1', method: 'POST', path: '/api/ping', summary: 'e1', statusCode: 200 });
+    const initial = security.audit.cachedChainStatus(30_000);
+    assert.equal(initial.ok, true);
+    assert.equal(initial.verifiedAt, now);
+
+    // Out-of-band SQLite tamper on row #1, then append new rows within 30s window.
+    now += 10_000;
+    const rawDb = new DatabaseSync(join(dir, 'security-audit.sqlite'));
+    try {
+      rawDb.prepare("UPDATE audit_log SET summary_redacted = 'silent-tamper' WHERE seq = 1").run();
+    } finally {
+      rawDb.close();
+    }
+    security.audit.append({ sessionId: null, ip: '127.0.0.1', method: 'POST', path: '/api/ping', summary: 'e2', statusCode: 200 });
+    const cachedWithinTtl = security.audit.cachedChainStatus(30_000);
+    assert.equal(cachedWithinTtl.ok, true, '30s 缓存窗口内状态查询不重复全表扫描');
+    assert.equal(cachedWithinTtl.verifiedAt, 1_700_300_000_000, '增量追加不得刷新最近全量核验时间');
+
+    // Advance past 30s from original verifyChain -> cachedChainStatus MUST expire and detect tampering!
+    now += 25_000;
+    const expiredCheck = security.audit.cachedChainStatus(30_000);
+    assert.equal(expiredCheck.ok, false);
+    assert.equal(expiredCheck.brokenAtSeq, 1);
+
+    // P2-2: Repeated wrong GET /login?token= hits 429 and stops appending audit entries while locked.
+    for (let i = 0; i < FREE_FAILURES; i++) {
+      const r = await fetch(`${base}/login?token=wrong-${i}`, { redirect: 'manual' });
+      assert.equal(r.status, 401);
+    }
+    const countBeforeLock = security.audit.head().totalEntries;
+    for (let i = 0; i < 4; i++) {
+      const r = await fetch(`${base}/login?token=flood-${i}`, { redirect: 'manual' });
+      assert.equal(r.status, 429, '连续错误 access-url 应触发 429 退避锁定');
+    }
+    assert.equal(security.audit.head().totalEntries, countBeforeLock, '429 锁定期间不得被错链接洪泛审计表');
+
+    // Valid access-url still unlocks immediately and restores normal 401 on subsequent bad tokens.
+    const unlock = await fetch(`${base}/login?token=${ACCESS_TOKEN}`, { redirect: 'manual' });
+    assert.equal(unlock.status, 303);
+    const afterUnlock = await fetch(`${base}/login?token=still-wrong`, { redirect: 'manual' });
+    assert.equal(afterUnlock.status, 401);
+  } finally {
+    await closeServer(server);
+    security.close();
+    h.dispose();
+    removeTempDir(dir);
+  }
+});

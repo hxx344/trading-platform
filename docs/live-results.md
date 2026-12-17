@@ -344,6 +344,8 @@ v0.271.0 的金额梯度已完成模拟验证。实盘仍待核实不同委托�
 
 待核实 Binance、Bybit、OKX 与 Variational 原生账户上的首次开平仓、部分成交后的实际对冲与断线恢复；针对 Variational 新增场所，另需实测 OLP 市价开平仓与实际成交滑点（含 `< 1 bp` `slipHeadroom` 拒绝发单路径）、运行中 `vr-token`/`vr-ll-token` 后台刷新与同钱包更新衔接、`cancelable: false` 场所超时转人工核对流程、以及 Variational（USDC）对三所（USDT）跨币结算保证金与实际收益口径。交易规则与操作入口见 [原生跨所套利](native-spread.md)。
 
+已实测（2026-12-18，v0.307.1）：Variational 市价平仓单的保护价只比买一低约 0.1%。查单先回 `pending`，超过 60 秒仍无终态，任务转人工；Omni 页面最终显示 Rejected，原因为 “Max slippage exceeded”，零成交，两所仓位未变。期间平台读到的 `pending` 行没有任何累计成交字段（报「缺少可核对的累计成交数量」），与 12-07 实测的全额成交行一致。v0.307.2 起查单读到无累计字段的 `rejected` 按零成交结清：在 60 秒收尾等待期内读到时任务自动以首腿未成交结束；像这次 `pending` 超过等待期的，仍先转人工，拒单到达后委托显示零成交，人工确认即可释放。待核实：该拒单行的原始状态拼写（页面显示 Rejected，原始 JSON 未导出，若实际为 `failed` 等则本修复不生效）；`/api/orders/new/market` 即时回执里拒单的字段形态；`failed`、`canceled`、`expired` 的真实字段形态。
+
 ### v0.152.0 新增待实测（相关套利仓位与执行账户资产只读核对）
 
 只在四所替身与模拟账户验证过，部署后在真实账户连接 `#/native-spread` 核对以下只读返回与口径：

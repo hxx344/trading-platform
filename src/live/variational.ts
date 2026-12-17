@@ -788,7 +788,7 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     return fields;
   }
 
-  function parseOrderRow(rawRow: unknown, symbol: string, base: string, clientOrderId: string, identity: VarOrderIdentity, expectedSide?: 'buy' | 'sell', expectedQuantity?: string, expectedInstrumentType: ExpectedOrderInstrumentType = 'perpetual_future'): VarOrderReport {
+  function parseOrderRow(rawRow: unknown, symbol: string, base: string, clientOrderId: string, identity: VarOrderIdentity, expectedSide?: 'buy' | 'sell', expectedQuantity?: string, expectedInstrumentType: ExpectedOrderInstrumentType = 'perpetual_future', origin: 'receipt' | 'history' = 'receipt'): VarOrderReport {
     const row = record(rawRow, 'Variational 委托回报');
     const inst = orderInstrument(row);
     if (inst.underlying !== undefined && inst.underlying !== base) throw new ShapeError('Variational 委托回报合约与请求不一致');
@@ -811,7 +811,12 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     if (!status) throw new ShapeError(`Variational 委托状态 ${String(row.status).slice(0, 32)} 无法识别`);
     const terminal = statusRaw ? Object.hasOwn(TERMINAL_STATUS, statusRaw) : false;
     const cumulative = reportedOrderAmount(row, ['filled_qty', 'executed_qty', 'filledQty'], '累计成交数量', 'nonnegative');
-    const filledQuantity = cumulative ?? (status === 'filled' ? reportedQuantity : undefined);
+    // Real Omni /orders/v2 rows carry no cumulative amount on any status. Only a raw `rejected` history
+    // row (e.g. "Max slippage exceeded") is read as never traded. A send receipt of that shape has no
+    // real sample and stays acknowledged until the history lookup; `failed`, `canceled` and `expired`
+    // keep requiring an explicit amount (L093/L212).
+    const filledQuantity = cumulative
+      ?? (status === 'filled' ? reportedQuantity : statusRaw === 'rejected' && origin === 'history' ? '0' : undefined);
     if (filledQuantity === undefined) throw new MissingOrderFill('Variational 缺少可核对的累计成交数量');
     if (cmp(filledQuantity, quantity) > 0) throw new ShapeError('Variational 成交数量超过委托数量');
     if (status === 'filled' && cmp(filledQuantity, quantity) !== 0) throw new ShapeError('Variational 已成交委托成交数量不足');
@@ -1521,7 +1526,7 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
             yield { rows: [], more: false, error };
           }
         }
-        const parse: ParseHistoryOrder = (row, identity) => parseOrderRow(row, request.symbol, base, request.clientOrderId, identity, request.side, request.quantity, expectedInstrumentType);
+        const parse: ParseHistoryOrder = (row, identity) => parseOrderRow(row, request.symbol, base, request.clientOrderId, identity, request.side, request.quantity, expectedInstrumentType, 'history');
         const found = known
           ? await lookupKnownOrder(known, filters, pages, parse, varPersistedFill, varDisputedFill)
           : await lookupLegacyOrder(remoteId, base, varCreateWindow, filters, pages, parse);

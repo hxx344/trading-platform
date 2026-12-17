@@ -150,6 +150,9 @@ test('Variational 即时回执和原号查单以一致的累计数量证明成�
     { status: 'filled', qty: undefined, execution_price: '100' }, { status: 'filled', filled_qty: '', execution_price: '100' },
     { status: 'filled', quantity: '1', execution_price: '100' }, { status: 'canceled', filled_qty: '0', execution_price: '100' },
     { status: 'rejected', filled_qty: '1', execution_price: '100' },
+    // Only a raw `rejected` with no amount field at all is zero; damaged amounts and fill prices stay fail-closed.
+    { status: 'rejected', filled_qty: null }, { status: 'rejected', filled_qty: '' }, { status: 'rejected', executed_qty: 'bad' },
+    { status: 'rejected', execution_price: '100' }, { status: 'rejected', avg_price: '100', price: '100' },
     { status: 'cleared' }, { status: 'cleared', price: '' }, { status: 'cleared', price: null },
     { status: 'cleared', price: '0' }, { status: 'cleared', price: 0 }, { status: 'cleared', price: '-1' },
     { status: 'cleared', price: 'bad' }, { status: 'cleared', qty: undefined, price: '100' },
@@ -167,6 +170,7 @@ test('Variational 即时回执和原号查单以一致的累计数量证明成�
     [{ status: 'canceled', filled_qty: '0' }, '0', null, true],
     [{ status: 'canceled', filled_qty: '0', price: '100' }, '0', null, true],
     [{ status: 'expired', filledQty: 0 }, '0', null, true],
+    [{ status: 'rejected', filled_qty: '0' }, '0', null, true],
     [{ status: 'cancelled', filled_qty: '0.5', filledQty: 0.5, execution_price: '100' }, '0.5', '100', true],
     [{ status: 'partially_filled', executed_qty: '0.5', avg_price: '100' }, '0.5', '100', false],
     [{ status: 'cleared', execution_price: '100' }, '2', '100', true],
@@ -180,6 +184,15 @@ test('Variational 即时回执和原号查单以一致的累计数量证明成�
     for (const result of [await h.place(), await h.queryOrderId(base.order_id)]) {
       assert.deepEqual([result?.remoteId, result?.filledQuantity, result?.averagePrice, result?.terminal], [base.order_id, filled, avgPrice, terminal]);
     }
+  }
+  // Omni rows never carry a cumulative amount. A "Max slippage exceeded" rejection read from history is zero;
+  // the same shape in a send receipt has no real sample and only keeps the order id for the history lookup.
+  for (const row of [{ status: 'rejected' }, { status: 'REJECTED', price: '100', reject_reason: 'Max slippage exceeded' }]) {
+    replies.receipt = replies.history = { ...base, ...row };
+    const ack = await h.place();
+    assert.deepEqual([ack.remoteId, ack.status, ack.terminal, ack.filledQuantity], [base.order_id, 'acknowledged', false, '0'], JSON.stringify(row));
+    const result = await h.queryOrderId(base.order_id);
+    assert.deepEqual([result?.status, result?.filledQuantity, result?.averagePrice, result?.terminal], ['rejected', '0', null, true], JSON.stringify(row));
   }
 });
 

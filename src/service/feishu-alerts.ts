@@ -52,6 +52,7 @@ export const ALERT_CATEGORIES = [
   { id: 'health-outage', group: 'system', name: '依赖不可用', detail: '行情服务、DEX 价差服务、页面控制面不可用，永续行情断流，以及“仍未恢复”的重复提醒', critical: true },
   { id: 'health-recovery', group: 'system', name: '依赖恢复与重启', detail: '上述依赖恢复；行情服务、DEX 价差服务已重启', critical: false },
   { id: 'read-token', group: 'system', name: '只读令牌到期提醒', detail: '只读接口令牌到期前 7 天与 1 天的提醒', critical: false },
+  { id: 'key-rotation', group: 'system', name: '密钥与钱包轮换提醒', detail: '交易所 API Key 与热钱包超过轮换周期的按周期去重提醒', critical: false },
   { id: 'crowdsec-fault', group: 'crowdsec', name: 'CrowdSec 攻击与采集异常', detail: 'SSH/HTTP 暴力破解突增、封禁告警激增与采集快照断源或过期', critical: true },
   { id: 'crowdsec-info', group: 'crowdsec', name: 'CrowdSec 封禁恢复与汇总', detail: '采集恢复正常、封禁概览与常规安全提示', critical: false },
   { id: 'cex-wick-fault', group: 'cex-wick', name: 'CEX 接针异常与熔断', detail: '对冲失败、裸露敞口转人工、日亏熔断、连亏暂停、行情/私有流断连急撤、一键急停、重启自动恢复拦截', critical: true },

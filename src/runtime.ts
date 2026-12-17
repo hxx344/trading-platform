@@ -13,6 +13,7 @@ import { writeAccessUrl } from './data-dir.ts';
 import type { SessionStore } from './sessions.ts';
 import type { PasswordHash } from './login-password.ts';
 import type { ReadTokens } from './read-token.ts';
+import type { SecurityHttpBridge } from './security/types.ts';
 import type { WebApp } from './web-assets.ts';
 
 const TICK_MS = 1_000;
@@ -61,6 +62,8 @@ export interface RunOptions {
   imports?: ImportChannel;
   /** The read-only API token (docs/mcp.md); absent, a request with a token gets 401. */
   readTokens?: ReadTokens;
+  /** 安全加固桥接：2FA、持久化防爆破、高危二次校验、审计链与 /api/security/*（docs/security-audit.md）。 */
+  security?: SecurityHttpBridge;
   /** The service's own read-only views; the status one is shown under the run's health (start, database, loops). */
   views?: ExecutorViews;
   moduleHttp?: RegisteredModuleHttp;
@@ -92,7 +95,7 @@ export function checkSocketOptions(socketPath: string, port: number): void {
   if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('使用 --socket 时需要有效的页面端口');
 }
 
-export function runExecutor({ executor, store, dir, port, socketPath, executionBuild, configBuild, listen, password, listenRetry, page, app, sessions, imports, readTokens, views, moduleHttp, tradeRequests, shell, passes = ['jobs'], startedMessage, background, onStatusSource, onStopping, onStopped, log = line => process.stderr.write(`${line}\n`), drainMs = 0 }: RunOptions): { shutdown(reason?: string, detail?: string): Promise<void>; done: Promise<void> } {
+export function runExecutor({ executor, store, dir, port, socketPath, executionBuild, configBuild, listen, password, listenRetry, page, app, sessions, imports, readTokens, security, views, moduleHttp, tradeRequests, shell, passes = ['jobs'], startedMessage, background, onStatusSource, onStopping, onStopped, log = line => process.stderr.write(`${line}\n`), drainMs = 0 }: RunOptions): { shutdown(reason?: string, detail?: string): Promise<void>; done: Promise<void> } {
   if (socketPath !== undefined) checkSocketOptions(socketPath, port);
   let stopping = false;
   let finished!: () => void;
@@ -171,7 +174,7 @@ export function runExecutor({ executor, store, dir, port, socketPath, executionB
   onStatusSource?.(status);
   const ready = (): boolean => notReady() === null;
   const server = createExecutorServer({ executor, accessToken, log, ready, moduleHttp, tradeRequests, shell, ...(listen ? { host: listen.urlHost } : {}), ...(password ? { password } : {}),
-    ...(socketPath !== undefined ? { browserPort: port, executionBuild, configBuild } : { page: page || undefined, app }), ...(sessions ? { sessions } : {}), ...(imports ? { imports } : {}), ...(readTokens ? { readTokens } : {}), views: { ...views, status } });
+    ...(socketPath !== undefined ? { browserPort: port, executionBuild, configBuild } : { page: page || undefined, app }), ...(sessions ? { sessions } : {}), ...(imports ? { imports } : {}), ...(readTokens ? { readTokens } : {}), ...(security ? { security } : {}), views: { ...views, status } });
   const publishAccess = (bound: number) => {
     try { process.stdout.write(`${startedMessage}，登录链接已写入 ${writeAccessUrl(dir, bound, accessToken, listen?.urlHost)}\n`); }
     catch (error) { log(`写入登录链接失败：${message(error)}`); process.exitCode = 1; void shutdown('listen-failed', message(error)); }

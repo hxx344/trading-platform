@@ -1,0 +1,494 @@
+// 只追加、SHA-256 哈希链不可篡改操作审计流水（security-audit.sqlite / audit_log，docs/security-audit.md）：
+// - 逐行链式哈希 prev_hash -> entry_hash（含 seq 与全字段），提供 verifyChain() 全量防篡改核验；
+// - 落库前强制清洗密码、API Key、私钥、Webhook、Token、otpauth:// 与 URL 凭据；
+// - 支持多维筛选查询、游标分页与防公式注入的 CSV / JSON 导出。
+import { createHash } from 'node:crypto';
+import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import { redactDiagnostic } from '../redact-diagnostic.ts';
+import type {
+  AuditChainVerification,
+  AuditExportResult,
+  AuditLogEntry,
+  AuditOutcome,
+  AuditQueryParams,
+  AuditQueryResult,
+} from './types.ts';
+
+export const AUDIT_GENESIS_HASH = '0'.repeat(64);
+export const AUDIT_MAX_QUERY_LIMIT = 200;
+export const AUDIT_DEFAULT_QUERY_LIMIT = 50;
+export const AUDIT_MAX_EXPORT_LIMIT = 2_000;
+export const AUDIT_DEFAULT_EXPORT_LIMIT = 1_000;
+
+const SENSITIVE_KV_RE = /\b(password|passwd|secret|api[_-]?key|api[_-]?secret|passphrase|private[_-]?key|operatorPrivateKey|flashbotsIdentityKey|bot[_-]?token|control[_-]?token|access[_-]?token|webhook(?:Url)?|rpc[_-]?urls?|ws[_-]?rpc[_-]?url|send[_-]?rpc[_-]?url|totp|recovery[_-]?codes?|mnemonic|cookie|authorization|x-pa-stepup-token)\b(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&}]+)/gi;
+
+export function hashAuditSessionId(sessionId: string | null | undefined): string {
+  if (!sessionId) return 'anonymous';
+  if (sessionId === 'read-token') return 'read-token';
+  return createHash('sha256').update(`audit-session:${sessionId}`).digest('hex').slice(0, 16);
+}
+
+/** 强制清洗自由文本中的所有密钥、私钥、密码、Token、Webhook 与 URL 凭据。 */
+export function redactAuditText(raw: string, maxLen = 360): string {
+  let out = raw.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ' ');
+  out = out.replace(/otpauth:\/\/[^\s<>"'`]+/gi, '[REDACTED_OTPAUTH]');
+  out = out.replace(/\bBearer\s+[^\s,;]+/gi, 'Bearer [REDACTED]');
+  out = out.replace(/\btpr_[A-Za-z0-9_-]{12,}/g, '[REDACTED_TOKEN]');
+  out = out.replace(/\btps_[A-Za-z0-9_-]{12,}/g, '[REDACTED_STEPUP]');
+  out = out.replace(/\bbot\d{5,16}:[A-Za-z0-9_-]{8,}/gi, 'bot[REDACTED]');
+  out = out.replace(/\b\d{5,16}:[A-Za-z0-9_-]{20,100}\b/g, '[REDACTED_BOT_TOKEN]');
+  out = out.replace(/\b0x[0-9a-fA-F]{64}\b/g, '[REDACTED_HEX64]');
+  out = out.replace(SENSITIVE_KV_RE, '$1$2[REDACTED]');
+  out = redactDiagnostic(out);
+  out = out.trim();
+  if (out.length > maxLen) out = `${out.slice(0, Math.max(0, maxLen - 1))}…`;
+  return out;
+}
+
+/** 路径落库前剥离查询串与片段并清洗潜在敏感值。 */
+export function sanitizeAuditPath(rawPath: string): string {
+  const withoutQuery = rawPath.split(/[?#]/, 1)[0] ?? '/';
+  return redactAuditText(withoutQuery || '/', 200);
+}
+
+const EXACT_ACTIONS: Readonly<Record<string, string>> = {
+  'POST /login': 'auth.login_password',
+  'GET /login': 'auth.login_access_url',
+  'POST /api/session/logout': 'session.logout',
+  'POST /api/session/logout-all': 'session.logout_all',
+  'POST /api/read-token/generate': 'read_token.generate',
+  'POST /api/read-token/revoke': 'read_token.revoke',
+  'POST /api/read-token/lookup': 'read_token.lookup',
+  'POST /api/security/totp/setup': 'security.totp_setup',
+  'POST /api/security/totp/confirm': 'security.totp_confirm',
+  'POST /api/security/totp/disable': 'security.totp_disable',
+  'POST /api/security/totp/regenerate-recovery': 'security.totp_regenerate_recovery',
+  'POST /api/security/step-up': 'security.step_up',
+  'POST /api/security/settings': 'security.settings',
+  'POST /api/security/key-rotation/mark-rotated': 'security.key_rotation_mark',
+  'POST /api/security/key-rotation/register': 'security.key_rotation_register',
+  'POST /api/security/key-rotation/remove': 'security.key_rotation_remove',
+  'POST /api/security/key-rotation/defaults': 'security.key_rotation_defaults',
+  'POST /api/security/audit/verify': 'security.audit_verify',
+  'POST /api/feishu-alerts/fallback': 'alert.fallback_save',
+  'POST /api/feishu-alerts/fallback/remove': 'alert.fallback_remove',
+  'POST /api/feishu-alerts/fallback/test': 'alert.fallback_test',
+  'POST /api/confirm': 'trade.confirm',
+  'POST /api/four-leg/confirm': 'trade.four_leg_confirm',
+  'POST /api/import': 'system.import',
+  'POST /api/update/apply': 'system.update_apply',
+};
+
+export function deriveAuditAction(method: string, cleanPath: string): string {
+  const upper = method.toUpperCase();
+  const exact = EXACT_ACTIONS[`${upper} ${cleanPath}`];
+  if (exact) return exact;
+  const parts = cleanPath.replace(/^\/api\//, '').split('/').filter(Boolean);
+  if (!parts.length) return `${upper.toLowerCase()}.root`;
+  const normalized = parts
+    .slice(0, 3)
+    .map(seg => (/^[0-9a-f-]{16,}$/i.test(seg) ? ':id' : seg.replace(/[^a-zA-Z0-9_-]/g, '_')))
+    .join('.');
+  return normalized || `${upper.toLowerCase()}.api`;
+}
+
+export function deriveAuditTarget(cleanPath: string): string {
+  const parts = cleanPath.replace(/^\/api\//, '').split('/').filter(Boolean);
+  if (!parts.length) return cleanPath;
+  return redactAuditText(parts.slice(0, 2).join('/'), 100);
+}
+
+export function computeAuditEntryHash(entry: Omit<AuditLogEntry, 'entryHash'>): string {
+  const canonical = JSON.stringify([
+    entry.seq,
+    entry.ts,
+    entry.sessionIdHash,
+    entry.ip,
+    entry.method,
+    entry.path,
+    entry.action,
+    entry.target,
+    entry.summaryRedacted,
+    entry.outcome,
+    entry.statusCode,
+    entry.prevHash,
+  ]);
+  return createHash('sha256').update(canonical).digest('hex');
+}
+
+function mapAuditRow(row: Record<string, unknown>): AuditLogEntry {
+  const outcomeRaw = String(row.outcome);
+  const outcome: AuditOutcome = outcomeRaw === 'ok' || outcomeRaw === 'denied' || outcomeRaw === 'error'
+    ? outcomeRaw
+    : 'error';
+  return {
+    seq: Number(row.seq),
+    ts: Number(row.ts),
+    sessionIdHash: String(row.session_id_hash),
+    ip: String(row.ip),
+    method: String(row.method),
+    path: String(row.path),
+    action: String(row.action),
+    target: String(row.target),
+    summaryRedacted: String(row.summary_redacted),
+    outcome,
+    statusCode: Number(row.status_code),
+    prevHash: String(row.prev_hash),
+    entryHash: String(row.entry_hash),
+  };
+}
+
+function escapeLike(raw: string): string {
+  return raw.replace(/[\\%_]/g, ch => `\\${ch}`);
+}
+
+/** CSV 单元格转义并中和公式注入（=、+、-、@、Tab、CR 开头加单引号前缀）。 */
+function csvCell(value: string | number): string {
+  let str = String(value);
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+export interface AppendAuditInput {
+  ts?: number;
+  sessionId: string | null;
+  ip: string;
+  method: string;
+  path: string;
+  action?: string;
+  target?: string;
+  summary?: string;
+  outcome?: AuditOutcome;
+  statusCode: number;
+}
+
+export interface AuditLogStore {
+  append(input: AppendAuditInput): AuditLogEntry;
+  verifyChain(): AuditChainVerification;
+  query(params?: AuditQueryParams): AuditQueryResult;
+  exportEntries(params: AuditQueryParams, format: 'json' | 'csv'): AuditExportResult;
+  head(): { totalEntries: number; lastSeq: number | null; lastTs: number | null; headHash: string | null };
+}
+
+export function createAuditLogStore(
+  db: DatabaseSync,
+  options: { now?: () => number } = {},
+): AuditLogStore {
+  const now = options.now ?? Date.now;
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS audit_log (
+      seq INTEGER PRIMARY KEY,
+      ts INTEGER NOT NULL,
+      session_id_hash TEXT NOT NULL,
+      ip TEXT NOT NULL,
+      method TEXT NOT NULL,
+      path TEXT NOT NULL,
+      action TEXT NOT NULL,
+      target TEXT NOT NULL,
+      summary_redacted TEXT NOT NULL,
+      outcome TEXT NOT NULL,
+      status_code INTEGER NOT NULL,
+      prev_hash TEXT NOT NULL,
+      entry_hash TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log(ts DESC, seq DESC);
+    CREATE INDEX IF NOT EXISTS idx_audit_log_action ON audit_log(action, seq DESC);
+    CREATE INDEX IF NOT EXISTS idx_audit_log_outcome ON audit_log(outcome, seq DESC);
+  `);
+
+  const selectTail = db.prepare('SELECT seq, ts, entry_hash FROM audit_log ORDER BY seq DESC LIMIT 1');
+  const selectCount = db.prepare('SELECT COUNT(*) AS cnt FROM audit_log');
+  const insertRow = db.prepare(`
+    INSERT INTO audit_log (
+      seq, ts, session_id_hash, ip, method, path, action, target,
+      summary_redacted, outcome, status_code, prev_hash, entry_hash
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const selectAllAsc = db.prepare(`
+    SELECT seq, ts, session_id_hash, ip, method, path, action, target,
+           summary_redacted, outcome, status_code, prev_hash, entry_hash
+    FROM audit_log
+    ORDER BY seq ASC
+  `);
+
+  function buildWhere(params: AuditQueryParams): { whereSql: string; bindings: SQLInputValue[] } {
+    const clauses: string[] = [];
+    const bindings: SQLInputValue[] = [];
+    if (params.action && params.action.trim()) {
+      const action = params.action.trim();
+      clauses.push('(action = ? OR action LIKE ? ESCAPE \'\\\')');
+      bindings.push(action, `${escapeLike(action)}.%`);
+    }
+    if (params.outcome) {
+      clauses.push('outcome = ?');
+      bindings.push(params.outcome);
+    }
+    if (params.from !== undefined && Number.isFinite(params.from)) {
+      clauses.push('ts >= ?');
+      bindings.push(Math.floor(params.from));
+    }
+    if (params.to !== undefined && Number.isFinite(params.to)) {
+      clauses.push('ts <= ?');
+      bindings.push(Math.floor(params.to));
+    }
+    if (params.before !== undefined && Number.isSafeInteger(params.before) && params.before > 0) {
+      clauses.push('seq < ?');
+      bindings.push(params.before);
+    }
+    if (params.q && params.q.trim()) {
+      const needle = `%${escapeLike(params.q.trim())}%`;
+      clauses.push('(path LIKE ? ESCAPE \'\\\' OR action LIKE ? ESCAPE \'\\\' OR target LIKE ? ESCAPE \'\\\' OR summary_redacted LIKE ? ESCAPE \'\\\' OR ip LIKE ? ESCAPE \'\\\' OR session_id_hash LIKE ? ESCAPE \'\\\')');
+      bindings.push(needle, needle, needle, needle, needle, needle);
+    }
+    return {
+      whereSql: clauses.length ? `WHERE ${clauses.join(' AND ')}` : '',
+      bindings,
+    };
+  }
+
+  function verifyChain(): AuditChainVerification {
+    const verifiedAt = now();
+    let expectedSeq = 1;
+    let expectedPrev = AUDIT_GENESIS_HASH;
+    let checkedCount = 0;
+    let firstSeq: number | null = null;
+    let lastSeq: number | null = null;
+    let headHash: string | null = null;
+
+    for (const raw of selectAllAsc.iterate()) {
+      const entry = mapAuditRow(raw);
+      checkedCount += 1;
+      if (firstSeq === null) firstSeq = entry.seq;
+      if (entry.seq !== expectedSeq) {
+        return {
+          ok: false,
+          checkedCount,
+          firstSeq,
+          lastSeq: entry.seq,
+          headHash: entry.entryHash,
+          brokenAtSeq: entry.seq,
+          reason: `序号不连续：期望 #${expectedSeq}，实际 #${entry.seq}（疑似删行或篡改序号）`,
+          verifiedAt,
+        };
+      }
+      if (entry.prevHash !== expectedPrev) {
+        return {
+          ok: false,
+          checkedCount,
+          firstSeq,
+          lastSeq: entry.seq,
+          headHash: entry.entryHash,
+          brokenAtSeq: entry.seq,
+          reason: `第 #${entry.seq} 条 prev_hash 与前序链头不匹配`,
+          verifiedAt,
+        };
+      }
+      const recomputed = computeAuditEntryHash({
+        seq: entry.seq,
+        ts: entry.ts,
+        sessionIdHash: entry.sessionIdHash,
+        ip: entry.ip,
+        method: entry.method,
+        path: entry.path,
+        action: entry.action,
+        target: entry.target,
+        summaryRedacted: entry.summaryRedacted,
+        outcome: entry.outcome,
+        statusCode: entry.statusCode,
+        prevHash: entry.prevHash,
+      });
+      if (recomputed !== entry.entryHash) {
+        return {
+          ok: false,
+          checkedCount,
+          firstSeq,
+          lastSeq: entry.seq,
+          headHash: entry.entryHash,
+          brokenAtSeq: entry.seq,
+          reason: `第 #${entry.seq} 条 entry_hash 校验失败（记录内容已被篡改）`,
+          verifiedAt,
+        };
+      }
+      expectedSeq += 1;
+      expectedPrev = entry.entryHash;
+      lastSeq = entry.seq;
+      headHash = entry.entryHash;
+    }
+
+    return {
+      ok: true,
+      checkedCount,
+      firstSeq,
+      lastSeq,
+      headHash,
+      brokenAtSeq: null,
+      reason: null,
+      verifiedAt,
+    };
+  }
+
+  return {
+    append(input: AppendAuditInput): AuditLogEntry {
+      const ts = input.ts ?? now();
+      const method = input.method.toUpperCase().slice(0, 12);
+      const path = sanitizeAuditPath(input.path);
+      const action = redactAuditText(input.action ?? deriveAuditAction(method, path), 80);
+      const target = redactAuditText(input.target ?? deriveAuditTarget(path), 100);
+      const summaryRedacted = redactAuditText(input.summary ?? `${method} ${path} (${input.statusCode})`, 360);
+      const statusCode = Number.isInteger(input.statusCode) ? input.statusCode : 0;
+      const outcome: AuditOutcome = input.outcome ?? (
+        statusCode >= 200 && statusCode < 400
+          ? 'ok'
+          : (statusCode === 401 || statusCode === 403 || statusCode === 429) ? 'denied' : 'error'
+      );
+      const sessionIdHash = hashAuditSessionId(input.sessionId);
+      const ip = redactAuditText(input.ip || '未知地址', 64);
+
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const tail = selectTail.get();
+        const nextSeq = tail ? Number(tail.seq) + 1 : 1;
+        const prevHash = tail ? String(tail.entry_hash) : AUDIT_GENESIS_HASH;
+        const entryHash = computeAuditEntryHash({
+          seq: nextSeq,
+          ts,
+          sessionIdHash,
+          ip,
+          method,
+          path,
+          action,
+          target,
+          summaryRedacted,
+          outcome,
+          statusCode,
+          prevHash,
+        });
+        insertRow.run(
+          nextSeq, ts, sessionIdHash, ip, method, path, action, target,
+          summaryRedacted, outcome, statusCode, prevHash, entryHash,
+        );
+        db.exec('COMMIT');
+        return {
+          seq: nextSeq,
+          ts,
+          sessionIdHash,
+          ip,
+          method,
+          path,
+          action,
+          target,
+          summaryRedacted,
+          outcome,
+          statusCode,
+          prevHash,
+          entryHash,
+        };
+      } catch (error) {
+        try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+        throw error;
+      }
+    },
+
+    verifyChain,
+
+    query(params: AuditQueryParams = {}): AuditQueryResult {
+      const limit = Math.max(1, Math.min(AUDIT_MAX_QUERY_LIMIT, Math.floor(params.limit ?? AUDIT_DEFAULT_QUERY_LIMIT)));
+      const { whereSql, bindings } = buildWhere(params);
+      const countWhere = buildWhere({ ...params, before: undefined });
+      const totalMatched = Number(
+        (db.prepare(`SELECT COUNT(*) AS cnt FROM audit_log ${countWhere.whereSql}`).get(...countWhere.bindings)?.cnt) ?? 0,
+      );
+      const rows = db.prepare(`
+        SELECT seq, ts, session_id_hash, ip, method, path, action, target,
+               summary_redacted, outcome, status_code, prev_hash, entry_hash
+        FROM audit_log
+        ${whereSql}
+        ORDER BY seq DESC
+        LIMIT ?
+      `).all(...bindings, limit + 1);
+      const hasMore = rows.length > limit;
+      const items = (hasMore ? rows.slice(0, limit) : rows).map(mapAuditRow);
+      const nextBefore = hasMore && items.length ? items[items.length - 1]!.seq : null;
+      return {
+        items,
+        nextBefore,
+        totalMatched,
+        chain: verifyChain(),
+      };
+    },
+
+    exportEntries(params: AuditQueryParams, format: 'json' | 'csv'): AuditExportResult {
+      const limit = Math.max(1, Math.min(AUDIT_MAX_EXPORT_LIMIT, Math.floor(params.limit ?? AUDIT_DEFAULT_EXPORT_LIMIT)));
+      const { whereSql, bindings } = buildWhere({ ...params, before: undefined });
+      const rows = db.prepare(`
+        SELECT seq, ts, session_id_hash, ip, method, path, action, target,
+               summary_redacted, outcome, status_code, prev_hash, entry_hash
+        FROM audit_log
+        ${whereSql}
+        ORDER BY seq DESC
+        LIMIT ?
+      `).all(...bindings, limit);
+      const items = rows.map(mapAuditRow);
+      const chain = verifyChain();
+      const stamp = new Date(now()).toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      if (format === 'csv') {
+        const header = [
+          'seq', 'ts_iso', 'ts_ms', 'session_id_hash', 'ip', 'method', 'path',
+          'action', 'target', 'summary_redacted', 'outcome', 'status_code', 'prev_hash', 'entry_hash',
+        ];
+        const lines = [header.join(',')];
+        for (const row of items) {
+          lines.push([
+            csvCell(row.seq),
+            csvCell(new Date(row.ts).toISOString()),
+            csvCell(row.ts),
+            csvCell(row.sessionIdHash),
+            csvCell(row.ip),
+            csvCell(row.method),
+            csvCell(row.path),
+            csvCell(row.action),
+            csvCell(row.target),
+            csvCell(row.summaryRedacted),
+            csvCell(row.outcome),
+            csvCell(row.statusCode),
+            csvCell(row.prevHash),
+            csvCell(row.entryHash),
+          ].join(','));
+        }
+        return {
+          format: 'csv',
+          filename: `audit-log-${stamp}.csv`,
+          mimeType: 'text/csv; charset=utf-8',
+          content: `\uFEFF${lines.join('\r\n')}\r\n`,
+          count: items.length,
+          chain,
+        };
+      }
+      return {
+        format: 'json',
+        filename: `audit-log-${stamp}.json`,
+        mimeType: 'application/json; charset=utf-8',
+        content: `${JSON.stringify({ exportedAt: now(), count: items.length, chain, items }, null, 2)}\n`,
+        count: items.length,
+        chain,
+      };
+    },
+
+    head() {
+      const totalEntries = Number(selectCount.get()?.cnt ?? 0);
+      const tail = selectTail.get();
+      return {
+        totalEntries,
+        lastSeq: tail ? Number(tail.seq) : null,
+        lastTs: tail ? Number(tail.ts) : null,
+        headHash: tail ? String(tail.entry_hash) : null,
+      };
+    },
+  };
+}

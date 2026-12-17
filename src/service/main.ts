@@ -116,6 +116,7 @@ import { createOptionsSupervisor, optionsSwitchBlockers, type OptionsSupervisor 
 import { createOptionsIvService, type OptionsIvServiceOptions } from './options-iv.ts';
 import { createServiceLog, teeStream, type ServiceLog } from './service-log.ts';
 import { createReadTokens } from '../read-token.ts';
+import { createSecurityRuntime } from './security-wiring.ts';
 import { createSummary, type Summary, type SummaryInput, type SummaryModule } from './summary.ts';
 import { oilJobCounts, oilSection, optionsSection, readSection } from './summary-modules.ts';
 import { createWatch, watchLoop, type Watch } from './watch.ts';
@@ -985,6 +986,8 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
   });
   // The read-only API token (docs/mcp.md); without read-token.json no token is accepted.
   const readTokens = createReadTokens({ dir });
+  // 安全加固底座：2FA、持久化防爆破、高危二次校验、不可篡改审计与密钥轮换提醒（docs/security-audit.md）。
+  const security = createSecurityRuntime({ dir, password, secrets, secretsFile: config.secretsFile, log: line => process.stderr.write(`${line}\n`) });
   // MEV 套利（docs/mev.md）：启动后只观察；实盘从页面开始。打不开库只停用本模块。热钱包与 secrets.json 的 Aster 账户
   // （含已下线配对保留的账户）/ Apyx 双向动态互斥。
   const asterWallets = [...secrets.accounts.values()].flatMap(account => [account.user, account.signer]);
@@ -1443,14 +1446,14 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
     boundModules = assembleExecutorModules(moduleManifest, SERVICE_MODULE_KEYS);
   }
   catch (error) {
-    for (const close of [() => crossEx?.close(), () => dailyReport.close(), () => dependencyHistory?.close(), () => optionsIv?.close(), () => mev.shutdown(), () => fundingbook.close(), () => apyx?.drain(), () => capYt?.close(), () => tokenRegime?.close(), () => fundingArb?.close(), () => cexWick?.drain(), () => exdivArb?.drain(), closeBeforeRuntime]) {
+    for (const close of [() => security.close(), () => crossEx?.close(), () => dailyReport.close(), () => dependencyHistory?.close(), () => optionsIv?.close(), () => mev.shutdown(), () => fundingbook.close(), () => apyx?.drain(), () => capYt?.close(), () => tokenRegime?.close(), () => fundingArb?.close(), () => cexWick?.drain(), () => exdivArb?.drain(), closeBeforeRuntime]) {
       try { await close(); }
       catch (cause) { moduleLog(`执行模块装配失败后清理出错：${cause instanceof Error ? cause.message : String(cause)}`); }
     }
     throw error;
   }
   return runExecutor({
-    executor, store, dir, port, socketPath, executionBuild, configBuild, app, sessions, readTokens,
+    executor, store, dir, port, socketPath, executionBuild, configBuild, app, sessions, readTokens, security: security.bridge,
     moduleHttp: boundModules.http,
     onStatusSource: read => { runtimeStatusReader = read; },
     tradeRequests: {
@@ -1510,6 +1513,8 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
         while (!context.stopped()) {
           try { readTokens.dueReminders(text => notifier.notify(text, 'read-token')); }
           catch (error) { process.stderr.write(`只读接口令牌到期提醒失败：${error instanceof Error ? error.message : String(error)}\n`); }
+          try { security.keyRotation.dueReminders(text => notifier.notify(text, 'key-rotation')); }
+          catch (error) { process.stderr.write(`密钥轮换提醒失败：${error instanceof Error ? error.message : String(error)}\n`); }
           try { notifier.poll(); }
           catch (error) { process.stderr.write(`告警巡检失败：${error instanceof Error ? error.message : String(error)}\n`); }
           try { await notifier.flush(); }
@@ -1602,6 +1607,7 @@ async function startWired({ config, configPath, secrets, dir, fetchImpl, notifyF
         },
         ...(monitor ? [{ label: 'settleMonitor', run: () => settleMonitor(monitor) }] : []),
         { label: 'readTokens.flush', run: () => readTokens.flush() },
+        { label: 'security.close', run: () => security.close() },
         { label: 'notifier.close', run: () => notifier.close() },
         { label: 'alertFallback.close', run: () => alertFallback.close() },
         { label: 'alertPolicy.close', run: () => alertPolicy.close() },

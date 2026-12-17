@@ -29,7 +29,7 @@ export function isFourLegConfirmation(value: unknown): boolean {
 }
 
 // A write is a POST unless the route takes another method (e.g. PUT); either way it carries x-pa-executor.
-export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, method = 'POST' }: { body?: unknown; signal?: AbortSignal; timeoutMs?: number; method?: 'POST' | 'PUT' } = {}): Promise<T> {
+export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, method = 'POST', stepUpToken }: { body?: unknown; signal?: AbortSignal; timeoutMs?: number; method?: 'POST' | 'PUT'; stepUpToken?: string } = {}): Promise<T> {
   const controller = new AbortController();
   const verb = body === undefined ? 'GET' : method;
   const requestPathname = path.split('?', 1)[0];
@@ -51,7 +51,11 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
   const timer = setTimeout(() => controller.abort(timeout()), timeoutMs);
   async function request(known?: string): Promise<Response> {
     const headers: Record<string, string> = {};
-    if (verb !== 'GET') { headers['content-type'] = 'application/json'; headers['x-pa-executor'] = '1'; }
+    if (verb !== 'GET') {
+      headers['content-type'] = 'application/json';
+      headers['x-pa-executor'] = '1';
+      if (stepUpToken) headers['x-pa-stepup-token'] = stepUpToken;
+    }
     if (known) headers[READ_CACHE] = known;
     const response = await fetch(path, { method: verb === 'GET' ? undefined : verb, credentials: 'same-origin', signal: controller.signal, headers, body: payload });
     if (response.ok) return response;

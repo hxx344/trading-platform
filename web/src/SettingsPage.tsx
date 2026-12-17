@@ -4,6 +4,7 @@ import { useDialogGuard } from './AppDialog.tsx';
 import { ImportPanel } from './ImportPanel.tsx';
 import { ModuleSwitches } from './ModuleSwitches.tsx';
 import { ReadTokenSettings } from './ReadTokenSettings.tsx';
+import { SecuritySettingsPanel } from './SecuritySettingsPanel.tsx';
 import { READ_TOKEN_PATH, READ_TOKEN_REFRESH_MS, type ReadTokenView } from './read-token-form.ts';
 import { stamp } from './labels.ts';
 import { useLiveResource } from './use-live-resource.ts';
@@ -131,6 +132,7 @@ export function SettingsPage({ onChanged, onExpired }: { onChanged: () => void; 
     <SummarySettings summary={data?.summary} refresh={refresh} />
     <ReadTokenSettings resource={readToken} />
     <SessionSettings onExpired={onExpired} />
+    <SecuritySettingsPanel onExpired={onExpired} />
     {/* Like 运行状态: a service without the shared Aster client (the local previews) has no budget, so no panel. */}
     {data && !data.budget ? null : <Weight budget={data?.budget} />}
   </div>;

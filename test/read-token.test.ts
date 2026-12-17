@@ -115,6 +115,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
       ...['apyx', 'asset', 'cap-yt', 'cex-wick', 'dex', 'exdiv-arb', 'funding-arb', 'fundingbook', 'mev', 'monitor', 'token-regime'].map(module => `../src/${module}/http.ts`),
       '../src/service/funding-ranking.ts', '../src/service/news.ts', '../src/service/var-screener.ts', '../src/service/observer-http.ts',
       '../src/daily-report/http.ts',
+      '../src/security/http.ts',
     ];
     const source = sources.map(path => readFileSync(new URL(path, import.meta.url), 'utf8')).join('\n');
     const literals = [...new Set([...source.matchAll(/'(\/api\/[a-z0-9/_-]+)'/g)].map(match => match[1]!))];

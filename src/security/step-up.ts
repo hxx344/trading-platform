@@ -1,0 +1,429 @@
+// 高危写操作后端分级二次校验（Step-Up Auth，docs/security-audit.md）：
+// - 开启 2FA 后对八大类高危写接口强制要求 x-pa-stepup-token（同时覆盖 /api/trade-requests/v1/write/* 规范路径）；
+// - 令牌通过 POST /api/security/step-up 验证 TOTP/恢复码或当前登录密码签发，5 分钟有效、严格绑定当前会话；
+// - 未开启 2FA 时默认平滑兼容，可在设置页显式开启「未开 2FA 时要求密码二次校验」（需已设置登录密码防自锁）。
+import { createHash, randomBytes } from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
+import { ContractError } from '../contracts.ts';
+import { tradeRequestOriginalWritePath } from '../trade-request.ts';
+import type { PersistentLoginThrottle } from './login-throttle.ts';
+import type { TotpManager } from './totp.ts';
+import { STEP_UP_TTL_MS, type StepUpMethod, type StepUpStatusView } from './types.ts';
+
+const SETTING_REQUIRE_WITHOUT_2FA = 'step_up_require_without_2fa';
+const MAX_ACTIVE_TOKENS = 128;
+const TOKEN_PATTERN = /^tps_[A-Za-z0-9_-]{43}$/;
+
+export interface HighRiskRule {
+  readonly id: string;
+  readonly label: string;
+  readonly requireTotpWhen2fa?: boolean;
+  match(pathname: string): boolean;
+}
+
+export const HIGH_RISK_CATEGORIES: readonly { id: string; label: string }[] = [
+  { id: 'live_start', label: '开实盘 / 确认实盘下单' },
+  { id: 'leverage', label: '调整杠杆' },
+  { id: 'force_unwind', label: '人工强平 / 平仓减险' },
+  { id: 'emergency_stop', label: '急停 / 紧急撤单 / 紧急暂停' },
+  { id: 'wallet_credential', label: '钱包、私钥或交易所凭据导入与移除' },
+  { id: 'vault_deploy_approve', label: '金库授权与部署' },
+  { id: 'security_policy', label: '关闭 2FA、重置恢复码或修改二次校验策略' },
+  { id: 'alert_fallback', label: '修改或移除备用告警通道' },
+];
+
+const EXACT_LIVE_START = new Set<string>([
+  '/api/confirm',
+  '/api/four-leg/confirm',
+  '/api/native-spread/start',
+  '/api/cex-wick/start',
+  '/api/apyx/exec/start',
+  '/api/apyx/flash-loop/start',
+  '/api/apyx/flash-loop/trigger',
+  '/api/mev/live/start',
+  '/api/crossex/start',
+  '/api/exdiv-arb/open',
+  '/api/exdiv-arb/rebalance',
+  '/api/options/tasks',
+  '/api/options/auto-open',
+  '/api/options/rfq/execute',
+]);
+
+const EXACT_LEVERAGE = new Set<string>([
+  '/api/crossex/leverage',
+  '/api/crossex/settle-leverage',
+]);
+
+const EXACT_FORCE_UNWIND = new Set<string>([
+  '/api/apyx/flash-loop/deloop',
+  '/api/exdiv-arb/close',
+]);
+
+const EXACT_EMERGENCY_STOP = new Set<string>([
+  '/api/cex-wick/emergency-cancel',
+  '/api/apyx/exec/emergency-cancel',
+  '/api/apyx/exec/vault/emergency-pause',
+  '/api/apyx/exec/vault/invalidate-orders',
+  '/api/apyx/exec/cancel-kyber-orders',
+  '/api/apyx/exec/advance-kyber-nonce',
+  '/api/apyx/flash-loop/vault/emergency-pause',
+  '/api/mev/live/stop',
+  '/api/crossex/control',
+]);
+
+const EXACT_WALLET_CREDENTIAL = new Set<string>([
+  '/api/apyx/exec/wallet/setup',
+  '/api/apyx/exec/wallet/rotate-operator',
+  '/api/apyx/exec/wallet/reset',
+  '/api/apyx/flash-loop/wallet/setup',
+  '/api/apyx/flash-loop/wallet/rotate-operator',
+  '/api/apyx/flash-loop/wallet/reset',
+  '/api/mev/setup',
+  '/api/mev/setup/reset',
+  '/api/cex-wick/setup',
+  '/api/cex-wick/setup/reset',
+  '/api/crossex/setup',
+  '/api/exdiv-arb/accounts/binance',
+  '/api/exdiv-arb/accounts/binance/reset',
+  '/api/exdiv-arb/accounts/hl',
+  '/api/exdiv-arb/accounts/hl/reset',
+  '/api/native-spread/var-session',
+  '/api/native-spread/var-session/remove',
+  '/api/asset/connections',
+  '/api/asset/disconnect',
+  '/api/asset/evm-key',
+  '/api/asset/evm-key/delete',
+  '/api/asset/aster-account',
+  '/api/asset/aster-account/delete',
+  '/api/asset/variational/session',
+  '/api/asset/variational/session/remove',
+  '/api/import',
+  '/api/read-token/generate',
+]);
+
+const EXACT_VAULT_DEPLOY_APPROVE = new Set<string>([
+  '/api/apyx/exec/wallet/approve',
+  '/api/apyx/exec/vault/owner-calldata',
+  '/api/apyx/flash-loop/vault/owner-calldata',
+  '/api/mev/setup/deploy',
+]);
+
+const EXACT_SECURITY_TOTP_PROTECTED = new Set<string>([
+  '/api/security/totp/disable',
+  '/api/security/totp/regenerate-recovery',
+]);
+
+const EXACT_ALERT_FALLBACK = new Set<string>([
+  '/api/feishu-alerts/fallback',
+  '/api/feishu-alerts/fallback/remove',
+]);
+
+const HIGH_RISK_RULES: readonly HighRiskRule[] = [
+  {
+    id: 'security_policy',
+    label: '关闭 2FA 或重置恢复码',
+    requireTotpWhen2fa: true,
+    match: p => EXACT_SECURITY_TOTP_PROTECTED.has(p),
+  },
+  {
+    id: 'security_policy',
+    label: '修改二次校验策略',
+    match: p => p === '/api/security/settings',
+  },
+  {
+    id: 'alert_fallback',
+    label: '修改或移除备用告警通道',
+    match: p => EXACT_ALERT_FALLBACK.has(p),
+  },
+  {
+    id: 'vault_deploy_approve',
+    label: '金库授权与部署',
+    match: p => EXACT_VAULT_DEPLOY_APPROVE.has(p),
+  },
+  {
+    id: 'wallet_credential',
+    label: '钱包、私钥或交易所凭据导入与移除',
+    match: p => EXACT_WALLET_CREDENTIAL.has(p) || /^\/api\/native-spread\/[a-z0-9-]+-account(?:\/remove)?$/.test(p),
+  },
+  {
+    id: 'leverage',
+    label: '调整杠杆',
+    match: p => EXACT_LEVERAGE.has(p) || /\/leverage(?:\/|$)/.test(p),
+  },
+  {
+    id: 'force_unwind',
+    label: '人工强平 / 平仓减险',
+    match: p => EXACT_FORCE_UNWIND.has(p)
+      || /^\/api\/(?:cex-wick|apyx\/exec)\/positions\/[^/]+\/unwind$/.test(p)
+      || /\/(?:force-unwind|force-close|liquidate)(?:\/|$)/.test(p),
+  },
+  {
+    id: 'emergency_stop',
+    label: '急停 / 紧急撤单 / 紧急暂停',
+    match: p => EXACT_EMERGENCY_STOP.has(p)
+      || /^\/api\/jobs\/[0-9a-f-]{36}\/stop$/i.test(p)
+      || /^\/api\/(?:risk\/)?kill-switch(?:\/|$)/.test(p),
+  },
+  {
+    id: 'live_start',
+    label: '开实盘 / 确认实盘下单',
+    match: p => EXACT_LIVE_START.has(p)
+      || /^\/api\/varlighter\/(?:commands\/)?(?:live|scalp|maker|arb)[/-](?:start|enable)$/.test(p),
+  },
+];
+
+export interface HighRiskMatch {
+  category: string;
+  label: string;
+  canonicalPath: string;
+  requireTotpWhen2fa: boolean;
+}
+
+/** 识别需要高危二次校验的写操作（对版本化写入口先还原规范路径，防止绕过）。 */
+export function classifyHighRiskWrite(method: string, rawPath: string): HighRiskMatch | null {
+  const upper = method.toUpperCase();
+  if (upper === 'GET' || upper === 'HEAD' || upper === 'OPTIONS') return null;
+  const cleanPath = rawPath.split(/[?#]/, 1)[0] ?? '/';
+  const canonicalPath = tradeRequestOriginalWritePath(cleanPath) ?? cleanPath;
+  for (const rule of HIGH_RISK_RULES) {
+    if (rule.match(canonicalPath)) {
+      return {
+        category: rule.id,
+        label: rule.label,
+        canonicalPath,
+        requireTotpWhen2fa: Boolean(rule.requireTotpWhen2fa),
+      };
+    }
+  }
+  return null;
+}
+
+interface ActiveStepUpToken {
+  sessionId: string;
+  method: StepUpMethod;
+  issuedAt: number;
+  expiresAt: number;
+}
+
+const digestToken = (token: string) => createHash('sha256').update(`stepup:${token}`).digest('hex');
+
+export interface StepUpManagerOptions {
+  db: DatabaseSync;
+  totp: TotpManager;
+  throttle: PersistentLoginThrottle;
+  verifyLoginPassword?: (password: string) => Promise<boolean>;
+  hasLoginPassword?: () => boolean;
+  now?: () => number;
+  ttlMs?: number;
+}
+
+export interface StepUpManager {
+  status(sessionId: string): StepUpStatusView;
+  isActive(): boolean;
+  setRequireWithout2fa(enabled: boolean): StepUpStatusView;
+  issue(input: { sessionId: string; ipKey: string; code?: string; password?: string }): Promise<{
+    token: string;
+    expiresAt: number;
+    ttlMs: number;
+    method: StepUpMethod;
+  }>;
+  checkWrite(input: { method: string; path: string; sessionId: string; token: string | undefined }):
+    | { ok: true }
+    | { ok: false; category: string; label: string; methods: readonly ('totp' | 'password')[]; message: string };
+  revokeSession(sessionId: string): void;
+  revokeAll(): void;
+}
+
+export function createStepUpManager({
+  db,
+  totp,
+  throttle,
+  verifyLoginPassword,
+  hasLoginPassword = () => Boolean(verifyLoginPassword),
+  now = Date.now,
+  ttlMs = STEP_UP_TTL_MS,
+}: StepUpManagerOptions): StepUpManager {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS security_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+  `);
+
+  const selectSetting = db.prepare('SELECT value FROM security_settings WHERE key = ?');
+  const upsertSetting = db.prepare(`
+    INSERT INTO security_settings (key, value, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+  `);
+
+  const tokens = new Map<string, ActiveStepUpToken>();
+
+  function readRequireWithout2fa(): boolean {
+    const row = selectSetting.get(SETTING_REQUIRE_WITHOUT_2FA);
+    return row ? String(row.value) === '1' : false;
+  }
+
+  function pruneExpired(): void {
+    const at = now();
+    for (const [key, entry] of tokens) {
+      if (at >= entry.expiresAt) tokens.delete(key);
+    }
+  }
+
+  function availableMethods(requireTotpOnly = false): ('totp' | 'password')[] {
+    const list: ('totp' | 'password')[] = [];
+    if (totp.isEnabled()) list.push('totp');
+    if (!requireTotpOnly && hasLoginPassword()) list.push('password');
+    return list;
+  }
+
+  function isActive(): boolean {
+    return totp.isEnabled() || readRequireWithout2fa();
+  }
+
+  function latestForSession(sessionId: string): ActiveStepUpToken | null {
+    pruneExpired();
+    let best: ActiveStepUpToken | null = null;
+    for (const entry of tokens.values()) {
+      if (entry.sessionId !== sessionId) continue;
+      if (!best || entry.expiresAt > best.expiresAt) best = entry;
+    }
+    return best;
+  }
+
+  function status(sessionId: string): StepUpStatusView {
+    const latest = latestForSession(sessionId);
+    const requireWithout2fa = readRequireWithout2fa();
+    return {
+      active: totp.isEnabled() || requireWithout2fa,
+      requireWithout2fa,
+      hasPassword: hasLoginPassword(),
+      sessionStepUpExpiresAt: latest?.expiresAt ?? null,
+      sessionStepUpMethod: latest?.method ?? null,
+      ttlMs,
+      highRiskCategories: HIGH_RISK_CATEGORIES,
+    };
+  }
+
+  return {
+    status,
+    isActive,
+
+    setRequireWithout2fa(enabled: boolean): StepUpStatusView {
+      if (enabled && !totp.isEnabled() && !hasLoginPassword()) {
+        throw new ContractError(400, 'step_up_no_factor', '当前未设置登录密码且未开启 2FA，请先设置登录密码或启用 2FA 后再开启高危二次校验');
+      }
+      upsertSetting.run(SETTING_REQUIRE_WITHOUT_2FA, enabled ? '1' : '0', now());
+      return status('');
+    },
+
+    async issue({ sessionId, ipKey, code, password }) {
+      const waitMs = throttle.stepUpWaitMs(ipKey);
+      if (waitMs > 0) {
+        throw new ContractError(429, 'step_up_locked', `二次校验失败次数过多，请 ${Math.max(1, Math.ceil(waitMs / 1000))} 秒后再试`);
+      }
+
+      const hasCode = typeof code === 'string' && code.trim().length > 0;
+      const hasPass = typeof password === 'string' && password.length > 0;
+      if (!hasCode && !hasPass) {
+        throw new ContractError(400, 'step_up_input', '请提供 6 位 TOTP 验证码 / 恢复码，或当前登录密码');
+      }
+
+      let verifiedMethod: StepUpMethod | null = null;
+      if (hasCode) {
+        if (!totp.isEnabled()) {
+          throw new ContractError(400, 'totp_not_enabled', '两步验证尚未开启，请改用登录密码进行二次校验');
+        }
+        const check = await totp.verify(code!);
+        if (!check.ok) {
+          throttle.stepUpFailed(ipKey);
+          const locked = throttle.stepUpWaitMs(ipKey);
+          const detail = check.reason === 'replayed'
+            ? '该 6 位验证码已使用过，请等待下一周期新验证码'
+            : check.reason === 'load_error'
+              ? 'totp.json 状态异常，请检查文件权限与内容'
+              : 'TOTP 验证码或恢复码无效';
+          throw new ContractError(401, 'step_up_failed', locked > 0 ? `${detail}，已锁定 ${Math.ceil(locked / 1000)} 秒` : detail);
+        }
+        verifiedMethod = check.method;
+      } else if (hasPass) {
+        if (!verifyLoginPassword || !hasLoginPassword()) {
+          throw new ContractError(400, 'step_up_no_password', '当前服务未设置登录密码，请使用 TOTP 验证码或恢复码');
+        }
+        const ok = await verifyLoginPassword(password!);
+        if (!ok) {
+          throttle.stepUpFailed(ipKey);
+          const locked = throttle.stepUpWaitMs(ipKey);
+          throw new ContractError(401, 'step_up_failed', locked > 0 ? `登录密码错误，已锁定 ${Math.ceil(locked / 1000)} 秒` : '登录密码错误');
+        }
+        verifiedMethod = 'password';
+      }
+
+      if (!verifiedMethod) {
+        throw new ContractError(401, 'step_up_failed', '二次校验失败');
+      }
+
+      throttle.stepUpSucceeded(ipKey);
+      pruneExpired();
+      if (tokens.size >= MAX_ACTIVE_TOKENS) {
+        const oldestKey = tokens.keys().next().value;
+        if (oldestKey !== undefined) tokens.delete(oldestKey);
+      }
+      const token = `tps_${randomBytes(32).toString('base64url')}`;
+      const issuedAt = now();
+      const expiresAt = issuedAt + ttlMs;
+      tokens.set(digestToken(token), { sessionId, method: verifiedMethod, issuedAt, expiresAt });
+      return { token, expiresAt, ttlMs, method: verifiedMethod };
+    },
+
+    checkWrite({ method, path, sessionId, token }) {
+      const matched = classifyHighRiskWrite(method, path);
+      if (!matched) return { ok: true as const };
+      if (!isActive()) return { ok: true as const };
+
+      pruneExpired();
+      const requireTotpOnly = matched.requireTotpWhen2fa && totp.isEnabled();
+      const methods = availableMethods(requireTotpOnly);
+      if (typeof token === 'string' && TOKEN_PATTERN.test(token)) {
+        const entry = tokens.get(digestToken(token));
+        if (entry && entry.sessionId === sessionId && now() < entry.expiresAt) {
+          if (!requireTotpOnly || entry.method === 'totp' || entry.method === 'recovery') {
+            return { ok: true as const };
+          }
+          return {
+            ok: false as const,
+            category: matched.category,
+            label: matched.label,
+            methods,
+            message: `${matched.label}须通过 TOTP 验证码或一次性恢复码完成二次校验`,
+          };
+        }
+      }
+
+      const hint = requireTotpOnly
+        ? '请先输入 6 位 TOTP 验证码或一次性恢复码获取二次校验令牌'
+        : totp.isEnabled()
+          ? '请先输入 6 位 TOTP 验证码或当前登录密码获取二次校验令牌'
+          : '请先输入当前登录密码获取二次校验令牌';
+      return {
+        ok: false as const,
+        category: matched.category,
+        label: matched.label,
+        methods,
+        message: `高危操作「${matched.label}」需要二次校验，${hint}`,
+      };
+    },
+
+    revokeSession(sessionId: string): void {
+      for (const [key, entry] of tokens) {
+        if (entry.sessionId === sessionId) tokens.delete(key);
+      }
+    },
+
+    revokeAll(): void {
+      tokens.clear();
+    },
+  };
+}

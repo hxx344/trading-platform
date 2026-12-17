@@ -3,7 +3,7 @@
 // written to the data directory or for the login password, and requires that cookie plus a custom header on every
 // write, so neither another site nor another process that merely reaches the port can drive it.
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import { gzip } from 'node:zlib';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -22,8 +22,9 @@ import type { ShellView } from './shell-view.ts';
 import { registerModuleHttp, type ModuleJsonReply, type ModuleRequest, type RegisteredModuleHttp, type RegisteredModuleRoute } from './module-routes.ts';
 import { executionHttp } from './http-execution.ts';
 import { tradeRequestStatusHttp, tradeRequestWriteDomain, tradeRequestWriteTarget } from './trade-request-http.ts';
-import { TRADE_REQUEST_WRITE_PREFIX, usesExecutionRequestIds, validTradeRequestId, type TradeRequestDomain, type TradeRequestStatusReaders } from './trade-request.ts';
+import { TRADE_REQUEST_WRITE_PREFIX, tradeRequestOriginalWritePath, usesExecutionRequestIds, validTradeRequestId, type TradeRequestDomain, type TradeRequestStatusReaders } from './trade-request.ts';
 import { operationsHttp, type OperationsViews } from './http-operations.ts';
+import type { SecurityHttpBridge } from './security/types.ts';
 
 export { sessionCookieName } from './http-public.ts';
 
@@ -65,6 +66,9 @@ const LOGIN_STYLE = '<style>'
   + 'button:hover{background:#5CCAF9;border-color:#5CCAF9}'
   + '.notice{margin:14px 0 0;padding:9px 11px;border:1px solid rgba(242,98,107,.35);border-radius:6px;background:rgba(242,98,107,.13);color:#FF9AA1;font-size:12px;line-height:1.6}'
   + '.hint{margin:0;font-size:13px;color:#A3ADB9;line-height:1.7}'
+  + '.hint-gap{margin:0 0 14px}'
+  + '.back-link{display:inline-block;margin-top:12px;color:#38BDF8;font-size:12px;text-decoration:none}'
+  + '.back-link:hover{text-decoration:underline}'
   + '</style>';
 const LOGIN_REQUIRED = '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>需要登录</title>'
   + LOGIN_STYLE + '<main class="card"><div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span><div><h1>统一交易平台</h1><p class="sub">交易服务</p></div></div><p class="hint">请使用数据目录 access-url 中的登录链接打开（用 sudo bash install.sh --set-password 设置登录密码后可直接输入密码）。</p></main>';
@@ -73,6 +77,15 @@ const loginForm = (notice: string): string => '<!doctype html><meta charset="utf
   + '<main class="card"><div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span><div><h1>统一交易平台</h1><p class="sub">登录交易服务</p></div></div>'
   + '<form method="post" action="/login"><label>登录密码<input type="password" name="password" autocomplete="current-password" required autofocus maxlength="' + 2 * MAX_PASSWORD_LENGTH + '"></label><button>登录</button></form>'
   + (notice ? `<p class="notice">${notice}</p>` : '') + '</main>';
+const totpLoginForm = (challenge: string, notice: string): string => '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>两步验证</title>'
+  + LOGIN_STYLE
+  + '<main class="card" data-auth-code="totp_required"><div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span><div><h1>统一交易平台</h1><p class="sub">两步验证（2FA）</p></div></div>'
+  + '<p class="hint hint-gap">登录密码已核验，请输入验证器 6 位动态验证码或 8 位一次性恢复码。</p>'
+  + '<form method="post" action="/login"><input type="hidden" name="challenge" value="' + challenge + '">'
+  + '<label>动态验证码 / 恢复码<input type="text" name="totp" inputmode="text" autocomplete="one-time-code" placeholder="6 位数字或 XXXX-XXXX" required autofocus maxlength="32"></label>'
+  + '<button>验证并登录</button></form>'
+  + (notice ? `<p class="notice">${notice}</p>` : '')
+  + '<a class="back-link" href="/login">返回密码登录</a></main>';
 
 /** The page's workbench import (the ASTER service only): leaves a request for the root helper and reads its answer. */
 export interface ImportChannel { submit(body: unknown): { id: string; at: number }; latest(): unknown; legacyUpdate?(): UpdateView['job'] }
@@ -127,6 +140,8 @@ export interface HttpOptions {
    */
   readTokens?: ReadTokens;
   tokenThrottle?: () => LoginThrottle;
+  /** 安全加固桥接：2FA、持久化防爆破、高危二次校验与不可篡改审计（docs/security-audit.md）。 */
+  security?: SecurityHttpBridge;
   log?: (line: string) => void;
 }
 
@@ -162,7 +177,7 @@ function addressFailures(make: () => LoginThrottle) {
 const sameSecret = (given: string, expected: string): boolean =>
   timingSafeEqual(createHash('sha256').update(given).digest(), createHash('sha256').update(expected).digest());
 
-export function createExecutorServer({ executor, accessToken, sessions: given, session, page, app, imports, views, moduleHttp, tradeRequests, shell, password, host, browserPort, executionBuild = 'development', configBuild, ready, throttle: makeThrottle = limits => new LoginThrottle(Date.now, limits), readTokens, tokenThrottle = () => new LoginThrottle(), log = line => process.stderr.write(`${line}\n`) }: HttpOptions): Server {
+export function createExecutorServer({ executor, accessToken, sessions: given, session, page, app, imports, views, moduleHttp, tradeRequests, shell, password, host, browserPort, executionBuild = 'development', configBuild, ready, throttle: makeThrottle = limits => new LoginThrottle(Date.now, limits), readTokens, tokenThrottle = () => new LoginThrottle(), security, log = line => process.stderr.write(`${line}\n`) }: HttpOptions): Server {
   if (!accessToken) throw new Error('需要访问令牌');
   if (session !== undefined && sameSecret(session, accessToken)) throw new Error('会话值不能与访问令牌相同');
   const sessions = given ?? openSessionStore({ seed: session === undefined ? [] : [session] });
@@ -209,13 +224,57 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
   const loginThrottles = addressFailures(() => makeThrottle());
   const globalThrottle = makeThrottle(GLOBAL_LOGIN_LIMITS);
   const loginWaitMs = (key: string): number => {
+    if (security?.loginThrottle) return security.loginThrottle.waitMs(key);
     const local = loginThrottles.get(key);
     return local?.hasFailures() ? Math.max(local.waitMs(), globalThrottle.waitMs()) : 0;
   };
+  const globalLoginWaitMs = (): number => security?.loginThrottle ? security.loginThrottle.globalWaitMs() : globalThrottle.waitMs();
+  const recordLoginFailure = (key: string): void => {
+    if (security?.loginThrottle) { security.loginThrottle.failed(key); return; }
+    loginThrottles.failed(key); globalThrottle.failed();
+  };
+  const recordLoginSuccess = (key: string): void => {
+    if (security?.loginThrottle) { security.loginThrottle.succeeded(key); return; }
+    loginThrottles.get(key)?.succeeded(); globalThrottle.succeeded();
+  };
+  const clearLoginLockouts = (): void => {
+    if (security?.loginThrottle) { security.loginThrottle.clearAll(); return; }
+    loginThrottles.clear(); globalThrottle.succeeded();
+  };
+  const TOTP_CHALLENGE_TTL_MS = 3 * 60_000;
+  const MAX_TOTP_CHALLENGES = 64;
+  const pendingTotpChallenges = new Map<string, { key: string; expiresAt: number; attempts: number }>();
+  const pruneChallenges = (): void => {
+    const now = Date.now();
+    for (const [id, item] of pendingTotpChallenges) if (now >= item.expiresAt) pendingTotpChallenges.delete(id);
+  };
+  const issueTotpChallenge = (key: string): string => {
+    pruneChallenges();
+    while (pendingTotpChallenges.size >= MAX_TOTP_CHALLENGES) {
+      const oldest = pendingTotpChallenges.keys().next().value;
+      if (oldest === undefined) break;
+      pendingTotpChallenges.delete(oldest);
+    }
+    const id = randomBytes(24).toString('base64url');
+    pendingTotpChallenges.set(id, { key, expiresAt: Date.now() + TOTP_CHALLENGE_TTL_MS, attempts: 0 });
+    return id;
+  };
+  const wantsJson = (request: IncomingMessage): boolean => String(request.headers.accept ?? '').includes('application/json');
   // The form's own page sends its real Origin with the post (no-referrer would make it "null", as sandboxed pages send).
   const loginPage = (response: ServerResponse, status: number, notice = '') => {
     response.writeHead(status, { ...PAGE_HEADERS, 'referrer-policy': 'same-origin' });
     response.end(password ? loginForm(notice) : LOGIN_REQUIRED);
+  };
+  const replyLoginError = (request: IncomingMessage, response: ServerResponse, status: number, code: string, notice: string) => {
+    if (wantsJson(request)) return sendJson(response, status, { code, message: notice });
+    return loginPage(response, status, notice);
+  };
+  const replyTotpRequired = (request: IncomingMessage, response: ServerResponse, challenge: string, notice = '') => {
+    if (wantsJson(request)) {
+      return sendJson(response, 401, { code: 'totp_required', challenge, message: notice || '请输入 6 位 TOTP 验证码或一次性恢复码' }, { 'x-pa-auth-code': 'totp_required' });
+    }
+    response.writeHead(401, { ...PAGE_HEADERS, 'referrer-policy': 'same-origin', 'x-pa-auth-code': 'totp_required' });
+    response.end(totpLoginForm(challenge, notice));
   };
   let verifying = false;
   // The form posts from this page only. Browsers name the fetch site on every post; an older one without it still names
@@ -229,7 +288,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     if (!password) { request.resume(); return loginPage(response, 401); }
     if (!sameOrigin(request) || !String(request.headers['content-type'] ?? '').startsWith('application/x-www-form-urlencoded')) { request.resume(); return loginPage(response, 403, '请从登录页提交'); }
     const address = clientAddress(request), key = throttleAddress(address);
-    const busy = () => loginPage(response, 429, `尝试次数过多，请 ${Math.max(1, Math.ceil(loginWaitMs(key) / 1000))} 秒后再试`);
+    const busy = () => replyLoginError(request, response, 429, 'login_locked', `尝试次数过多，请 ${Math.max(1, Math.ceil(loginWaitMs(key) / 1000))} 秒后再试`);
     if (loginWaitMs(key) > 0) { request.resume(); return busy(); }
     // The body is read before taking the check, so a client that sends it slowly holds up nobody else.
     let form: URLSearchParams;
@@ -242,23 +301,103 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     if (response.destroyed || request.socket.destroyed) return;
     // One check at a time, so parallel guesses cannot outrun the counter.
     if (loginWaitMs(key) > 0 || verifying) return busy();
+
+    const challenge = form.get('challenge')?.trim() ?? '';
+    const totpInput = form.get('totp')?.trim() ?? '';
+    if (challenge) {
+      pruneChallenges();
+      const pending = pendingTotpChallenges.get(challenge);
+      if (!pending || pending.key !== key || Date.now() >= pending.expiresAt) {
+        pendingTotpChallenges.delete(challenge);
+        security?.audit?.record({ sessionId: null, ip: address, method: 'POST', path: '/login', action: 'auth.login_totp_expired', target: 'login', summary: '2FA 登录挑战已过期或来源不匹配', outcome: 'denied', statusCode: 401 });
+        return replyLoginError(request, response, 401, 'totp_challenge_expired', '两步验证已过期，请重新输入登录密码');
+      }
+      if (!security?.totp?.isEnabled()) {
+        pendingTotpChallenges.delete(challenge);
+        return replyLoginError(request, response, 401, 'totp_disabled', '两步验证状态已变更，请重新输入登录密码');
+      }
+      verifying = true;
+      let checked: { ok: true; method: 'totp' | 'recovery' } | { ok: false; reason: string };
+      try {
+        if (globalLoginWaitMs() > 0) await delay(500);
+        checked = await security.totp.verify(totpInput);
+      } finally { verifying = false; }
+      if (!checked.ok) {
+        recordLoginFailure(key);
+        pending.attempts += 1;
+        const locked = loginWaitMs(key);
+        const detail = checked.reason === 'replayed' ? '该验证码已使用，请等待下一周期新验证码' : '动态验证码或恢复码错误';
+        security?.audit?.record({ sessionId: null, ip: address, method: 'POST', path: '/login', action: 'auth.login_totp_failed', target: 'login', summary: `${detail}${locked ? `，已锁定 ${Math.ceil(locked / 1000)} 秒` : ''}`, outcome: 'denied', statusCode: locked ? 429 : 401 });
+        log(`页面登录 2FA 验证失败（来自 ${address}，${checked.reason}）${locked ? `，已锁定 ${Math.ceil(locked / 1000)} 秒` : ''}`);
+        if (locked > 0) {
+          pendingTotpChallenges.delete(challenge);
+          return replyLoginError(request, response, 429, 'login_locked', `${detail}，已锁定 ${Math.ceil(locked / 1000)} 秒`);
+        }
+        if (pending.attempts >= 3) {
+          pendingTotpChallenges.delete(challenge);
+          return replyLoginError(request, response, 401, 'totp_challenge_expired', `${detail}，请重新输入登录密码`);
+        }
+        return replyTotpRequired(request, response, challenge, detail);
+      }
+      pendingTotpChallenges.delete(challenge);
+      recordLoginSuccess(key);
+      const cookie = sessionCookie(request);
+      security?.audit?.record({ sessionId: null, ip: address, method: 'POST', path: '/login', action: 'auth.login_success', target: 'login', summary: `密码 + ${checked.method === 'recovery' ? '恢复码' : 'TOTP'} 登录成功`, outcome: 'ok', statusCode: 303 });
+      log(`页面密码 + ${checked.method === 'recovery' ? '恢复码' : '2FA'} 登录成功（来自 ${address}，当前 ${sessions.count()} 个会话）`);
+      response.writeHead(303, { ...PAGE_HEADERS, location: '/', 'set-cookie': cookie });
+      response.end();
+      return;
+    }
+
     verifying = true;
     let ok: boolean;
     try {
       // Fresh prefixes can still authenticate under global backoff. Bound the cost even if every table slot is locked.
-      if (globalThrottle.waitMs() > 0) await delay(500);
+      if (globalLoginWaitMs() > 0) await delay(500);
       ok = await verifyPassword(form.get('password') ?? '', password);
     }
     finally { verifying = false; }
     if (!ok) {
-      loginThrottles.failed(key); globalThrottle.failed();
+      recordLoginFailure(key);
       const locked = loginWaitMs(key);
+      security?.audit?.record({ sessionId: null, ip: address, method: 'POST', path: '/login', action: 'auth.login_password_failed', target: 'login', summary: locked ? `密码错误，已锁定 ${Math.ceil(locked / 1000)} 秒` : '密码错误', outcome: 'denied', statusCode: 401 });
       log(`页面登录密码错误（来自 ${address}）${locked ? `，已锁定 ${Math.ceil(locked / 1000)} 秒` : ''}`);
-      return loginPage(response, 401, locked ? `密码错误，已锁定 ${Math.ceil(locked / 1000)} 秒` : '密码错误');
+      return replyLoginError(request, response, 401, 'invalid_password', locked ? `密码错误，已锁定 ${Math.ceil(locked / 1000)} 秒` : '密码错误');
     }
-    loginThrottles.get(key)?.succeeded();
-    globalThrottle.succeeded();
+    const totpLoadError = security?.totp?.loadError() ?? null;
+    if (totpLoadError) {
+      security?.audit?.record({ sessionId: null, ip: address, method: 'POST', path: '/login', action: 'auth.login_totp_error', target: 'login', summary: 'totp.json 状态异常，拒绝降级放行', outcome: 'error', statusCode: 503 });
+      log(`页面登录已拒绝：totp.json 异常（${totpLoadError}）`);
+      return replyLoginError(request, response, 503, 'totp_unavailable', '两步验证配置文件 totp.json 异常，请检查权限或通过本机 access-url 登录处理');
+    }
+    if (security?.totp?.isEnabled()) {
+      if (totpInput) {
+        verifying = true;
+        let checked: { ok: true; method: 'totp' | 'recovery' } | { ok: false; reason: string };
+        try { checked = await security.totp.verify(totpInput); } finally { verifying = false; }
+        if (!checked.ok) {
+          recordLoginFailure(key);
+          const locked = loginWaitMs(key);
+          const detail = checked.reason === 'replayed' ? '该验证码已使用，请等待下一周期新验证码' : '动态验证码或恢复码错误';
+          security?.audit?.record({ sessionId: null, ip: address, method: 'POST', path: '/login', action: 'auth.login_totp_failed', target: 'login', summary: detail, outcome: 'denied', statusCode: locked ? 429 : 401 });
+          if (locked > 0) return replyLoginError(request, response, 429, 'login_locked', `${detail}，已锁定 ${Math.ceil(locked / 1000)} 秒`);
+          return replyTotpRequired(request, response, issueTotpChallenge(key), detail);
+        }
+        recordLoginSuccess(key);
+        const cookie = sessionCookie(request);
+        security?.audit?.record({ sessionId: null, ip: address, method: 'POST', path: '/login', action: 'auth.login_success', target: 'login', summary: `密码 + ${checked.method === 'recovery' ? '恢复码' : 'TOTP'} 登录成功`, outcome: 'ok', statusCode: 303 });
+        log(`页面密码 + ${checked.method === 'recovery' ? '恢复码' : '2FA'} 登录成功（来自 ${address}，当前 ${sessions.count()} 个会话）`);
+        response.writeHead(303, { ...PAGE_HEADERS, location: '/', 'set-cookie': cookie });
+        response.end();
+        return;
+      }
+      const nextChallenge = issueTotpChallenge(key);
+      security?.audit?.record({ sessionId: null, ip: address, method: 'POST', path: '/login', action: 'auth.login_totp_challenge', target: 'login', summary: '密码核验通过，等待 2FA 动态验证码', outcome: 'denied', statusCode: 401 });
+      return replyTotpRequired(request, response, nextChallenge, '');
+    }
+    recordLoginSuccess(key);
     const cookie = sessionCookie(request);
+    security?.audit?.record({ sessionId: null, ip: address, method: 'POST', path: '/login', action: 'auth.login_success', target: 'login', summary: '页面密码登录成功', outcome: 'ok', statusCode: 303 });
     log(`页面密码登录成功（来自 ${address}，当前 ${sessions.count()} 个会话）`);
     response.writeHead(303, { ...PAGE_HEADERS, location: '/', 'set-cookie': cookie });
     response.end();
@@ -271,6 +410,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
   const readViews = new ReadViewCache();
   const negotiated = new WeakMap<ServerResponse, { key: string; known: string }>();
   const moduleReplyGuards = new WeakMap<ServerResponse, () => ModuleJsonReply | undefined>();
+  const responseErrorCodes = new WeakMap<ServerResponse, string>();
   function negotiate(request: IncomingMessage, response: ServerResponse, url: URL, body?: unknown): void {
     const known = request.headers[READ_CACHE];
     if (typeof known !== 'string' || (known !== '1' && versionLength(known) < 0) || !isDisplayRead(request.method!, url.pathname)) return;
@@ -288,6 +428,9 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
   const send = (response: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}, validate = true): void => {
     const refusal = validate ? checkReply(response, status) : undefined;
     if (refusal) ({ status, body } = refusal);
+    if (body && typeof body === 'object' && !Array.isArray(body) && typeof (body as { code?: unknown }).code === 'string') {
+      responseErrorCodes.set(response, (body as { code: string }).code.slice(0, 64));
+    }
     const answer = tokenAnswers.get(response);
     if (!answer) {
       const read = negotiated.get(response);
@@ -448,11 +591,16 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     if (request.method === 'GET' && url.pathname === '/login') {
       const token = url.searchParams.get('token');
       // Without a token it is the password form (or the access-url notice when no password is set).
-      if (token === null || !sameSecret(token, accessToken)) return loginPage(response, token === null && password ? 200 : 401, token === null ? '' : '登录链接无效或已过期');
+      if (token === null || !sameSecret(token, accessToken)) {
+        if (token !== null) {
+          security?.audit?.record({ sessionId: null, ip: clientAddress(request), method: 'GET', path: '/login', action: 'auth.login_access_url_failed', target: 'login', summary: 'access-url 登录令牌无效', outcome: 'denied', statusCode: 401 });
+        }
+        return loginPage(response, token === null && password ? 200 : 401, token === null ? '' : '登录链接无效或已过期');
+      }
       // Whoever reads access-url may lift a lockout a guesser left, anywhere.
-      loginThrottles.clear();
-      globalThrottle.succeeded();
+      clearLoginLockouts();
       const cookie = sessionCookie(request);
+      security?.audit?.record({ sessionId: null, ip: clientAddress(request), method: 'GET', path: '/login', action: 'auth.login_access_url', target: 'login', summary: 'access-url 登录成功并清除锁定', outcome: 'ok', statusCode: 303 });
       log(`登录链接登录成功（来自 ${clientAddress(request)}，当前 ${sessions.count()} 个会话）`);
       response.writeHead(303, { ...PAGE_HEADERS, location: '/', 'set-cookie': cookie });
       response.end();
@@ -491,7 +639,46 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     }
     if (!url.pathname.startsWith('/api/')) return send(response, 404, { code: 'not_found', message: '不存在' });
     if (!authorized(request)) return send(response, 401, { code: 'session', message: password ? '会话无效，请刷新页面重新登录' : '会话无效，请使用数据目录 access-url 中的登录链接重新打开' });
-    if (request.method !== 'GET' && request.method !== 'HEAD' && (request.headers['x-pa-executor'] !== '1' || !String(request.headers['content-type'] ?? '').startsWith('application/json'))) return send(response, 403, { code: 'csrf', message: '缺少本页面请求标记' });
+    const activeSession = requestSessions.get(request)!.session;
+    const reqAddress = clientAddress(request);
+    security?.observeClientIp?.(activeSession.id, reqAddress);
+    const isWriteRequest = request.method !== 'GET' && request.method !== 'HEAD';
+    if (isWriteRequest && security?.audit) {
+      const writeMethod = request.method ?? 'POST';
+      const canonicalAuditPath = tradeRequestOriginalWritePath(url.pathname) ?? url.pathname;
+      response.once('finish', () => {
+        const errCode = responseErrorCodes.get(response);
+        const statusCode = response.statusCode;
+        security.audit!.record({
+          sessionId: activeSession.id,
+          ip: reqAddress,
+          method: writeMethod,
+          path: canonicalAuditPath,
+          summary: errCode ? `${writeMethod} ${canonicalAuditPath} (${statusCode} ${errCode})` : `${writeMethod} ${canonicalAuditPath} (${statusCode})`,
+          statusCode,
+        });
+      });
+    }
+    if (isWriteRequest && (request.headers['x-pa-executor'] !== '1' || !String(request.headers['content-type'] ?? '').startsWith('application/json'))) return send(response, 403, { code: 'csrf', message: '缺少本页面请求标记' });
+    if (isWriteRequest && security?.stepUp) {
+      const rawStepUp = request.headers['x-pa-stepup-token'];
+      const stepUpToken = typeof rawStepUp === 'string' ? rawStepUp.trim() : undefined;
+      const stepUpResult = security.stepUp.checkWrite({
+        method: request.method ?? 'POST',
+        path: url.pathname,
+        sessionId: activeSession.id,
+        token: stepUpToken,
+      });
+      if (!stepUpResult.ok) {
+        return send(response, 403, {
+          code: 'step_up_required',
+          category: stepUpResult.category,
+          label: stepUpResult.label,
+          methods: stepUpResult.methods,
+          message: stepUpResult.message,
+        });
+      }
+    }
     if ((request.method === 'GET' || isDisplayRead(request.method ?? '', url.pathname)) && acceptsGzip(request.headers['accept-encoding'])) {
       sessionGzip.add(response);
     }
@@ -503,6 +690,8 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     if (request.method === 'POST' && (url.pathname === '/api/session/logout' || url.pathname === '/api/session/logout-all')) {
       exactKeys(await readJson(request), []);
       const all = url.pathname.endsWith('-all');
+      if (all) security?.stepUp?.revokeAll();
+      else security?.stepUp?.revokeSession(activeSession.id);
       const removed = all ? sessions.removeAll() : Number(sessions.remove(requestSessions.get(request)!.value));
       // The sessions are gone from this process either way, so the cookie is cleared either way. Only a removal on disk
       // is reported as done: otherwise a restart would bring them back (sessions.ts persisted()).
@@ -650,6 +839,8 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       path: url.pathname, kind, request, response, imports, update: views?.update, privateSocket,
       token: tokenAnswers.has(response), send, handOff,
     })) return;
+    const securityRoute = security?.routes?.match(method, url.pathname);
+    if (securityRoute) return serveModule(request, response, url, method, securityRoute);
     const moduleRoute = moduleHttp?.match(method, url.pathname);
     if (moduleRoute) return serveModule(request, response, url, method, moduleRoute);
     return send(response, 404, { code: 'not_found', message: '不存在' });

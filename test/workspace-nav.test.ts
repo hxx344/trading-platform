@@ -25,7 +25,7 @@ test('every address keeps its entry and gets the workspace of the plan', () => {
     ['#/funding-arb', 'funding-arb', '策略与风险'], ['#/funding-arb/crypto/CAP', 'funding-arb', '策略与风险'], ['#/funding-arb/equity/AAPL', 'funding-arb', '策略与风险'], ['#/funding-arb/invalid/CAP', 'status', '系统'],
     ['#/options', 'options', '期权'], ['#/options/rfq', 'options', '期权'], ['#/options/performance', 'options', '期权'], ['#/options/iv', 'options', '期权'],
     ['#/xyz-lab', 'xyz-lab', '研究室'],
-    ['#/status', 'status', '系统'], ['#/logs', 'logs', '系统'], ['#/feishu-alerts', 'feishu-alerts', '系统'], ['#/settings', 'settings', '系统'], ['#/unknown', 'status', '系统'],
+    ['#/status', 'status', '系统'], ['#/logs', 'logs', '系统'], ['#/crowdsec', 'crowdsec', '系统'], ['#/audit', 'audit', '系统'], ['#/feishu-alerts', 'feishu-alerts', '系统'], ['#/settings', 'settings', '系统'], ['#/unknown', 'status', '系统'],
   ];
   for (const [hash, entry, workspace] of cases) {
     const route = parseRoute(hash);
@@ -45,7 +45,7 @@ test('groups follow the plan order and leave out workspaces without an entry', (
   assert.deepEqual(all.find(group => group.id === 'onchain')!.entries, ['mev', 'chain-arb', 'apyx', 'cap-yt']);
   assert.deepEqual(all.find(group => group.id === 'strategy')!.entries, ['fundingbook', 'funding-arb'], '策略与风险包含资金费组合与跨所资金费套利监控');
   assert.deepEqual(all[0]!.entries, ['asset', 'positions', 'daily-report'], '持仓在资产之后，AI 每日汇报在持仓之后');
-  assert.deepEqual(all.at(-1)!.entries, ['status', 'logs', 'crowdsec', 'feishu-alerts', 'settings']);
+  assert.deepEqual(all.at(-1)!.entries, ['status', 'logs', 'crowdsec', 'audit', 'feishu-alerts', 'settings']);
   assert.deepEqual(all.find(group => group.id === 'trading')!.entries, ['oil', 'hynix', 'goldoil', 'native-spread', 'crossex', 'native-accounts', 'varlighter', 'cex-wick', 'exdiv-arb'], '海力士在原油之后，金油之后是原生跨所、CrossEx 与交易账户，随后是 DEX 价差、CEX 接针与除息套利');
   assert.deepEqual(all.map(group => group.id), ['overview', 'market', 'trading', 'strategy', 'options', 'onchain', 'research', 'system']);
   // A service with no module configured (an empty config.json is valid since the pairs were retired).

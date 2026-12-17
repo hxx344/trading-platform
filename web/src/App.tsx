@@ -54,6 +54,7 @@ const CapYtPage = lazy(() => import('./CapYtPage.tsx').then(m => ({ default: mem
 const OptionsPage = lazy(() => import('./OptionsPage.tsx').then(m => ({ default: m.OptionsPage })));
 const XyzLabPage = lazy(() => import('./XyzLabPage.tsx').then(m => ({ default: memo(m.XyzLabPage) })));
 const CrowdSecPage = lazy(() => import('./CrowdSecPage.tsx').then(m => ({ default: memo(m.CrowdSecPage) })));
+const AuditLogPage = lazy(() => import('./AuditLogPage.tsx').then(m => ({ default: memo(m.AuditLogPage) })));
 const LogsPage = lazy(() => import('./LogsPage.tsx').then(m => ({ default: memo(m.LogsPage) })));
 const FeishuAlertsPage = lazy(() => import('./FeishuAlertsPage.tsx').then(m => ({ default: memo(m.FeishuAlertsPage) })));
 const SettingsPage = lazy(() => import('./SettingsPage.tsx').then(m => ({ default: memo(m.SettingsPage) })));
@@ -76,7 +77,7 @@ const RETAINED_MODULES = [
   { key: 'tokenRegime', disabledMessage: '本服务未启用币种阶段研判模块', invalidate: invalidateTokenRegimeDisplay },
 ] as const;
 
-const ALWAYS: readonly NavEntry[] = ['daily-report', 'native-accounts', 'chain-arb', 'xyz-lab', 'status', 'logs', 'crowdsec', 'feishu-alerts', 'settings'];
+const ALWAYS: readonly NavEntry[] = ['daily-report', 'native-accounts', 'chain-arb', 'xyz-lab', 'status', 'logs', 'crowdsec', 'audit', 'feishu-alerts', 'settings'];
 export function App() {
   const route = useRoute();
   const [expired, setExpired] = useState(false);
@@ -176,7 +177,7 @@ export function App() {
   const changed = useCallback(() => { void refresh(); }, [refresh]);
   const stale = isStale(shell);
   const failed = status === 'error' || status === 'offline';
-  const aster = ['daily-report', 'xyz-lab', 'status', 'logs', 'crowdsec', 'feishu-alerts', 'settings', 'news', 'var-screener', 'token-regime', 'funding-arb', 'apyx', 'cap-yt'].includes(route.page);
+  const aster = ['daily-report', 'xyz-lab', 'status', 'logs', 'crowdsec', 'audit', 'feishu-alerts', 'settings', 'news', 'var-screener', 'token-regime', 'funding-arb', 'apyx', 'cap-yt'].includes(route.page);
   const serviceTone = failed || state?.retired ? 'danger' : stale ? 'amber' : state ? 'mint' : '';
   const serviceLabel = status === 'offline' ? '网络离线' : status === 'error' ? '连接异常' : state?.retired ? '已失去写入权' : stale ? (status === 'paused' ? '已暂停' : '数据陈旧') : state ? '服务正常' : '连接中';
 
@@ -186,6 +187,7 @@ export function App() {
       case 'daily-report': return <DailyReportPage onExpired={onExpired} />;
       case 'xyz-lab': return <XyzLabPage onExpired={onExpired} />;
       case 'crowdsec': return <CrowdSecPage onExpired={onExpired} />;
+      case 'audit': return <AuditLogPage onExpired={onExpired} />;
       case 'logs': return <LogsPage onExpired={onExpired} />;
       case 'feishu-alerts': return <FeishuAlertsPage onExpired={onExpired} />;
       case 'news': return <NewsPage onExpired={onExpired} />;

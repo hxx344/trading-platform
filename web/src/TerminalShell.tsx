@@ -1,6 +1,6 @@
 import {
   Activity, ArrowLeftRight, BellRing, CalendarClock, ChevronRight, Coins, Compass, Cpu, Crosshair, FileText,
-  FlaskConical, KeyRound, Landmark, Layers, LayoutGrid, Link2, Menu, Newspaper, PanelLeftClose,
+  FlaskConical, KeyRound, Landmark, Layers, LayoutGrid, Link2, Lock, Menu, Newspaper, PanelLeftClose,
   PanelLeftOpen, Percent, Plus, Scale, ScrollText, Server, Settings2, ShieldCheck, Sigma,
   SlidersHorizontal, Wallet, Waves, X, Zap, type LucideIcon,
 } from 'lucide-react';
@@ -9,7 +9,7 @@ import type { Route } from './route.ts';
 import { UpdateStatus } from './UpdateStatus.tsx';
 import { navEntries, tabHref, workspaceGroups, workspaceLabels, type NavEntry, type WorkspaceId } from './workspace-nav.ts';
 
-const ICONS: Record<NavEntry, LucideIcon> = { 'native-spread': ArrowLeftRight, crossex: Layers, 'native-accounts': KeyRound, asset: Wallet, positions: Layers, 'daily-report': FileText, monitor: Activity, news: Newspaper, 'var-screener': SlidersHorizontal, 'token-regime': Compass, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, varlighter: Waves, 'cex-wick': Crosshair, 'exdiv-arb': CalendarClock, fundingbook: Percent, 'funding-arb': Scale, options: Sigma, mev: Zap, 'chain-arb': Link2, apyx: Landmark, 'cap-yt': Coins, 'xyz-lab': FlaskConical, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, crowdsec: ShieldCheck, settings: Settings2 };
+const ICONS: Record<NavEntry, LucideIcon> = { 'native-spread': ArrowLeftRight, crossex: Layers, 'native-accounts': KeyRound, asset: Wallet, positions: Layers, 'daily-report': FileText, monitor: Activity, news: Newspaper, 'var-screener': SlidersHorizontal, 'token-regime': Compass, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, varlighter: Waves, 'cex-wick': Crosshair, 'exdiv-arb': CalendarClock, fundingbook: Percent, 'funding-arb': Scale, options: Sigma, mev: Zap, 'chain-arb': Link2, apyx: Landmark, 'cap-yt': Coins, 'xyz-lab': FlaskConical, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, crowdsec: ShieldCheck, audit: Lock, settings: Settings2 };
 
 const RAIL: Record<WorkspaceId, [string, LucideIcon]> = {
   overview: ['资产', Wallet], market: ['行情', Activity], trading: ['交易', ArrowLeftRight],

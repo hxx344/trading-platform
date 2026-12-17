@@ -75,6 +75,33 @@ function amount(value: unknown, sign: 'any' | 'positive' | 'nonnegative' = 'any'
 }
 const cmp = (x: string, y: string) => new Decimal(x).cmp(y);
 
+// Fail-soft display-only parsers. Malformed optional fee/role fields must never break
+// live order settlement (lookup/matchOrder) or missing-order trade exclusion (proveMissing).
+function optionalDecimal(value: unknown): string | undefined {
+  if (absent(value) || typeof value !== 'string') return undefined;
+  if (!/^-?\d{1,30}(?:\.\d{1,36})?(?:[eE][+-]?\d{1,2})?$/.test(value)) return undefined;
+  try {
+    const n = new Decimal(value);
+    if (!n.isFinite() || n.abs().gt('1e30')) return undefined;
+    const out = n.isZero() ? '0' : n.toFixed();
+    return out.length <= 80 ? out : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function optionalCoin(value: unknown): string | undefined {
+  if (absent(value) || typeof value !== 'string') return undefined;
+  const coin = value.trim().toUpperCase();
+  return /^[A-Z0-9_-]{1,20}$/.test(coin) ? coin : undefined;
+}
+
+function optionalRole(value: unknown): 'MAKER' | 'TAKER' | undefined {
+  if (absent(value) || typeof value !== 'string') return undefined;
+  const role = value.trim().toUpperCase();
+  return role === 'MAKER' || role === 'TAKER' ? role : undefined;
+}
+
 function id(value: unknown): string {
   check(typeof value === 'string' && /^[1-9]\d{0,39}$/.test(value));
   return value;
@@ -119,19 +146,27 @@ function parseOrder(row: Row, venue: Venue): Order {
   check(cmp(filled, qty) <= 0 && (state !== 'FILLED' || qty === filled));
   check((state !== 'FAIL' && state !== 'REJECT') || filled === '0');
   check(state !== 'PARTIALLY_FILLED' || (filled !== '0' && filled !== qty));
+  let executedAmount: string | undefined;
+  let fee: string | undefined;
+  let feeCoin: string | undefined;
   // A zero fill cannot override conflicting or unreadable execution evidence in the same report.
   if (filled === '0') {
     for (const key of EXECUTION_FIELDS) {
       if (!absent(row[key])) check(amount(row[key]) === '0');
     }
   } else {
-    if (!absent(row.executed_amount)) amount(row.executed_amount, 'positive');
+    if (!absent(row.executed_amount)) executedAmount = amount(row.executed_amount, 'positive');
     if (!absent(row.last_executed_qty)) check(cmp(amount(row.last_executed_qty, 'nonnegative'), filled) <= 0);
+    fee = optionalDecimal(row.fee);
+    if (fee !== undefined) feeCoin = optionalCoin(row.fee_coin);
   }
   return {
     venue, side, text, id: id(row.order_id), qty, filled, average,
     price: amount(row.price, 'nonnegative'), reduceOnly: reduce_only === 'true',
     status: state, terminal: FINISHED.has(state), at: timestamp(row.update_time),
+    ...(executedAmount !== undefined ? { executedAmount } : {}),
+    ...(fee !== undefined ? { fee } : {}),
+    ...(feeCoin !== undefined ? { feeCoin } : {}),
   };
 }
 
@@ -141,18 +176,26 @@ function parseTrade(row: Row, venue: Venue): Trade {
   const text = row.text === '' ? row.client_order_id ?? '' : row.text ?? row.client_order_id;
   if (text != null) check(typeof text === 'string' && /^[A-Za-z0-9_-]{0,128}$/.test(text) &&
     (row.client_order_id == null || row.client_order_id === '' || row.client_order_id === text));
+  const fee = optionalDecimal(row.fee);
+  const feeCoin = fee !== undefined ? optionalCoin(row.fee_coin) : undefined;
+  const feeRate = optionalDecimal(row.fee_rate);
+  const role = optionalRole(row.match_role);
   return {
     id: id(row.transaction_id), venue, side, qty: amount(row.qty, 'positive'),
     ...(text ? { text } : {}), ...(row.order_id == null ? {} : { orderId: id(row.order_id) }),
     price: amount(row.price, 'positive'), at: timestamp(row.create_time),
+    ...(fee !== undefined ? { fee } : {}),
+    ...(feeCoin !== undefined ? { feeCoin } : {}),
+    ...(feeRate !== undefined ? { feeRate } : {}),
+    ...(role !== undefined ? { role } : {}),
   };
 }
 
-function readList<T extends Order | Trade>(raw: unknown, uid: string | undefined, max: number,
+function readRows<T extends Order | Trade>(rawRows: readonly Row[], uid: string | undefined,
   parse: (row: Row, venue: Venue) => T): T[] {
   const records: T[] = [];
   const seen = new Set<string>();
-  for (const row of rows(raw, max)) {
+  for (const row of rawRows) {
     const venue = koru(row, uid);
     if (!venue) continue;
     const record = parse(row, venue);
@@ -161,6 +204,23 @@ function readList<T extends Order | Trade>(raw: unknown, uid: string | undefined
     records.push(record);
   }
   return records.sort((a, b) => b.at - a.at);
+}
+
+function readList<T extends Order | Trade>(raw: unknown, uid: string | undefined, max: number,
+  parse: (row: Row, venue: Venue) => T): T[] {
+  return readRows(rows(raw, max), uid, parse);
+}
+
+function isTruncated(rawCount: number, headers: Headers, limit: number): boolean {
+  if (rawCount >= limit) return true;
+  const total = headers.get('x-pagination-total');
+  if (total !== null && (!/^\d+$/.test(total) || Number(total) > rawCount)) return true;
+  const offset = headers.get('x-pagination-offset');
+  if (offset !== null && offset !== '0') return true;
+  const pageLimit = headers.get('x-pagination-limit');
+  if (pageLimit !== null && (!/^[1-9]\d*$/.test(pageLimit) || Number(pageLimit) <= rawCount)) return true;
+  if (headers.has('content-range')) return true;
+  return false;
 }
 
 function parseAccount(at: number, uid: string | undefined, account: unknown, positions: unknown,
@@ -509,15 +569,17 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     }
     return data;
   }
-  async function list(path: 'open_orders' | 'history_orders' | 'history_trades', query: string, watch?: ReadWatch, timeoutMs = 6000) {
+  async function listReply(path: 'open_orders' | 'history_orders' | 'history_trades', query: string, watch?: ReadWatch, timeoutMs = 6000) {
     try {
       const reply = await request(path, query, undefined, timeoutMs);
       observe(watch, reply.data, path === 'history_trades' ? 'trades' : 'orders');
-      return dataOf(reply);
+      return { data: dataOf(reply), headers: reply.headers };
     } finally {
       if (path === 'open_orders' && watch && 'capture' in watch) watch.openOrdersDone();
     }
   }
+  const list = async (path: 'open_orders' | 'history_orders' | 'history_trades', query: string, watch?: ReadWatch, timeoutMs = 6000) =>
+    (await listReply(path, query, watch, timeoutMs)).data;
   // A replacement key has not yet proved its UID. Do not accept anonymous rows
   // under that key until the sibling account response independently binds it.
   async function candidateAccount(watch: ReadWatch) {
@@ -569,13 +631,17 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       bound(watch);
       // A bounded display window only. An absent row here cannot settle an outstanding order.
       const query = 'page=1&limit=' + HISTORY_LIMIT;
-      const [orders, trades] = await collect([
-        list('history_orders', query, watch, 4000),
-        list('history_trades', query, watch, 4000),
-      ]);
+      const [orderReply, tradeReply] = await collect([
+        listReply('history_orders', query, watch, 4000),
+        listReply('history_trades', query, watch, 4000),
+      ]) as [{ data: unknown; headers: Headers }, { data: unknown; headers: Headers }];
+      const rawOrders = rows(orderReply.data, HISTORY_LIMIT);
+      const rawTrades = rows(tradeReply.data, HISTORY_LIMIT);
       const result = {
-        orders: readList(orders, uid, HISTORY_LIMIT, parseOrder),
-        trades: readList(trades, uid, HISTORY_LIMIT, parseTrade),
+        orders: readRows(rawOrders, uid, parseOrder),
+        trades: readRows(rawTrades, uid, parseTrade),
+        ordersTruncated: isTruncated(rawOrders.length, orderReply.headers, HISTORY_LIMIT),
+        tradesTruncated: isTruncated(rawTrades.length, tradeReply.headers, HISTORY_LIMIT),
       };
       if (watch) {
         capturedLists.set(result.orders, watch);

@@ -2516,3 +2516,26 @@ test('CrossEx 未决杠杆期间运行或暂停只减平仓任务时，调度按
   assert.equal(state.job?.status, 'completed');
   assert.equal(state.pendingLeverage, null);
 });
+
+test('CrossEx state 透传历史截断标记，并在未加载、失败或并发变更失效时重置为 false', async t => {
+  const f = await fixture(t);
+  f.flags.reads.history = async () => ({
+    orders: [], trades: [], ordersTruncated: true, tradesTruncated: true,
+  });
+  const loaded = await f.service.state('BINANCE', subject, { history: true });
+  assert.equal(loaded.historyLoaded, true);
+  assert.equal(loaded.ordersTruncated, true);
+  assert.equal(loaded.tradesTruncated, true);
+
+  const skipped = await f.service.state('BINANCE', subject, { history: false });
+  assert.equal(skipped.historyLoaded, false);
+  assert.equal(skipped.ordersTruncated, false);
+  assert.equal(skipped.tradesTruncated, false);
+
+  f.flags.reads.history = async () => { throw new Error('CrossEx 历史读取超时'); };
+  const failed = await f.service.state('BINANCE', subject, { history: true });
+  assert.equal(failed.historyLoaded, false);
+  assert.equal(failed.ordersTruncated, false);
+  assert.equal(failed.tradesTruncated, false);
+  assert.match(failed.historyError!, /超时/);
+});

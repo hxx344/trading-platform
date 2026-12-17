@@ -19,10 +19,14 @@ export interface Order extends Intent {
   filled: string;
   average: string | null;
   at: number;
+  executedAmount?: string;
+  fee?: string;
+  feeCoin?: string;
 }
 export interface Trade {
   id: string; venue: Venue; side: 'BUY' | 'SELL'; qty: string; price: string; at: number;
   text?: string; orderId?: string;
+  fee?: string; feeCoin?: string; feeRate?: string; role?: 'MAKER' | 'TAKER';
 }
 export interface Account {
   uid: string;
@@ -56,7 +60,12 @@ export interface ReadBatch {
 export type ReadWatch = EvidenceWatch | ReadBatch;
 export interface CrossExClient {
   account(watch?: ReadWatch): Promise<Account>;
-  history(watch?: ReadWatch): Promise<{orders: Order[]; trades: Trade[]}>;
+  history(watch?: ReadWatch): Promise<{
+    orders: Order[];
+    trades: Trade[];
+    ordersTruncated?: boolean;
+    tradesTruncated?: boolean;
+  }>;
   place(intent: Intent, watch?: EvidenceWatch): Promise<string>;
   lookup(intent: Intent, orderId?: string | null, watch?: EvidenceWatch): Promise<Order | null>;
   proveMissing(intent: Intent, sentAt: number, watch?: EvidenceWatch): Promise<void>;
@@ -117,6 +126,8 @@ export interface State {
   historyLoaded?: boolean;
   orders: Order[];
   trades: Trade[];
+  ordersTruncated?: boolean;
+  tradesTruncated?: boolean;
   owned: Record<Venue, string>;
   job: Job | null;
   notice: string | null;

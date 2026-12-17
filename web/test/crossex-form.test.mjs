@@ -4,8 +4,9 @@ import { compareDepth, evaluatePricing } from '../../src/crossex/pricing.ts';
 import { displayBook } from '../src/use-crossex-books.ts';
 import {
   availableToClose, canArchiveMissing, canSettleLeverage, checkRemainingMargin, computeRemainingMargin,
-  confirmedRefusal, credentialsInputError, DEFAULT_DRAFT, leverageDraft, ownershipError, refusalHint, remainingMargin,
-  resumeScope, STATE_PATH, summary, toClose, toPlan,
+  confirmedRefusal, costTone, costUnavailableText, credentialsInputError, DEFAULT_DRAFT, formatDecimal,
+  formatFee, formatFeeSummary, leverageDraft, ownershipError, refusalHint, remainingMargin,
+  resumeScope, spreadTone, STATE_PATH, summary, toClose, toPlan,
 } from '../src/crossex-form.ts';
 
 const market = {
@@ -244,4 +245,39 @@ test('credentialsInputError 校验空白、非可见 ASCII 及超长密钥', () 
   ]) {
     assert.ok(credentialsInputError(key, secret));
   }
+});
+
+test('成交历史手续费、极小额、分币种汇总与差价损失格式化与配色口径', () => {
+  assert.equal(formatDecimal('1234.56789', 4, { signed: true }), '+1,234.5679');
+  assert.equal(formatDecimal('-0.5', 4, { signed: true }), '-0.5');
+  assert.equal(formatDecimal('0', 4, { signed: true }), '0');
+  assert.equal(formatDecimal('0.0000004', 6, { minPrecision: 10 }), '0.0000004');
+  assert.equal(formatDecimal('bad', 4), '—');
+  assert.equal(formatFee('0.0322', 'USDT', '0.0005'), '0.0322 USDT (5 bp)');
+  assert.equal(formatFee('-0.000325', 'USDT', '-0.0001'), '-0.000325 USDT (-1 bp)');
+  assert.equal(formatFee('0.0000004', 'USDT'), '0.0000004 USDT');
+  assert.equal(formatFee('0.02'), '0.02 未知币种');
+  assert.equal(formatFee('0'), '0');
+  assert.equal(formatFee(undefined, 'USDT'), '—');
+  assert.equal(formatFeeSummary({
+    byCoin: { USDT: '0.05', GT: '0.02' }, complete: true, hasNonUsdt: true, hasUnknownCoin: false, unknownCoinAmount: null,
+  }), '0.05 USDT + 0.02 GT');
+  assert.equal(formatFeeSummary({
+    byCoin: { USDT: '0.05' }, complete: false, hasNonUsdt: false, hasUnknownCoin: false, unknownCoinAmount: null,
+  }), '0.05 USDT（部分缺费）');
+  assert.equal(formatFeeSummary({
+    byCoin: {}, complete: false, hasNonUsdt: false, hasUnknownCoin: false, unknownCoinAmount: null,
+  }), '—');
+  assert.equal(formatFeeSummary({
+    byCoin: {}, complete: true, hasNonUsdt: false, hasUnknownCoin: false, unknownCoinAmount: null,
+  }), '0');
+  assert.equal(costUnavailableText('missing-fee'), '缺少部分手续费');
+  assert.equal(costUnavailableText('non-usdt-fee'), '含非 USDT 手续费');
+  assert.equal(costUnavailableText('unknown-fee-coin'), '存在未知币种手续费');
+  assert.equal(costUnavailableText(null), null);
+  assert.equal(costTone('0.2'), 'down');
+  assert.equal(costTone('-0.2'), 'up');
+  assert.equal(costTone('0'), undefined);
+  assert.equal(spreadTone('15'), 'up');
+  assert.equal(spreadTone('-15'), 'down');
 });

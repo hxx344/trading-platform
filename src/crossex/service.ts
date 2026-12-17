@@ -51,6 +51,8 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     historyLoaded: boolean;
     orders: State['orders'];
     trades: State['trades'];
+    ordersTruncated: boolean;
+    tradesTruncated: boolean;
   };
   const inflightStates = new Map<string, Promise<StateSnapshot>>();
   try { markRestart(book, now()); } catch (error) { book.close(); throw error; }
@@ -107,6 +109,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     async function fetchSnapshot(): Promise<StateSnapshot> {
       let accountError: string | null = null, historyError: string | null = null, historyLoaded = false;
       let orders: State['orders'] = [], trades: State['trades'] = [];
+      let ordersTruncated = false, tradesTruncated = false;
       async function privateView(): Promise<State['account']> {
         try {
           if (!binding && !readCredentials(dir)) return null;
@@ -134,6 +137,8 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
             if (balance.status === 'rejected') accountError = reason(balance.reason);
             if (history.status === 'fulfilled') {
               ({ orders, trades } = history.value);
+              ordersTruncated = Boolean(history.value.ordersTruncated);
+              tradesTruncated = Boolean(history.value.tradesTruncated);
               historyLoaded = true;
             } else historyError = reason(history.reason);
             return balance.status === 'fulfilled' ? balance.value : null;
@@ -143,12 +148,14 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           if (loadHistory) {
             historyError = accountError;
             historyLoaded = false;
+            ordersTruncated = false;
+            tradesTruncated = false;
           }
           return null;
         }
       }
       const [quotes, account] = await Promise.all([market.read(short, false), privateView()]);
-      return { quotes, account, accountError, historyError, historyLoaded, orders, trades };
+      return { quotes, account, accountError, historyError, historyLoaded, orders, trades, ordersTruncated, tradesTruncated };
     }
     let result: StateSnapshot;
     if (coalesce) {
@@ -165,12 +172,14 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       result = await fetchSnapshot();
     }
     const { quotes } = result;
-    let { account, accountError, historyError, historyLoaded, orders, trades } = result;
+    let { account, accountError, historyError, historyLoaded, orders, trades, ordersTruncated, tradesTruncated } = result;
     if (revision !== book.revision) {
       if (retry) return state(short, subject, opts, false);
       account = null;
       orders = [];
       trades = [];
+      ordersTruncated = false;
+      tradesTruncated = false;
       historyLoaded = false;
       accountError = historyError = '任务或账户正在变化，等待最新现场';
     } else if (account && (account.at > now() || now() - account.at >= 6000)) {
@@ -190,7 +199,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       pendingId: evidence.pendingId, pendingFill: evidence.pendingFill,
       pendingPositive: evidence.pendingPositive, pendingConflict: evidence.pendingConflict,
       now: now(), configured: Boolean(binding), market: quotes, account, accountError,
-      historyError, historyLoaded, orders, trades, owned: s.owned, job: s.job,
+      historyError, historyLoaded, orders, trades, ordersTruncated, tradesTruncated, owned: s.owned, job: s.job,
       notice: blocked() ? '执行账本暂不可写，已拦截所有新委托，恢复后须人工核对' : s.notice,
     };
   }

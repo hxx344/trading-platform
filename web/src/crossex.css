@@ -20,7 +20,12 @@
 .cx-metrics{grid-template-columns:repeat(4,minmax(0,1fr));padding:var(--space-md) 14px;border-bottom:1px solid var(--surface-4)}
 .cx-metric{display:flex;flex-direction:column;gap:var(--space-xs);font-size:.75rem;color:var(--text-secondary)}
 .cx-metric strong{font:600 .95rem/1.4 var(--font-number);color:var(--text-primary)}
+.cx-metric small{font-size:.6875rem;color:var(--text-secondary)}
 .cx-summary .cx-metric strong{font-size:1.125rem}
+.cx-history-trades{display:grid;gap:var(--space-md);min-width:0}
+.cx-history-metrics{border:1px solid var(--surface-4);border-radius:var(--radius-sm);background:var(--surface-1)}
+.cx-subhead{margin-top:var(--space-xs)}
+.cx-cell-note{display:block;font-size:.6875rem;color:var(--text-secondary);font-weight:400}
 .cx-up{color:var(--emerald)}
 .cx-down{color:var(--error)}
 .cx-warn{color:var(--warning)}

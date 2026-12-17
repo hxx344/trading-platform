@@ -1,9 +1,11 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
+import { analyzeCrossExHistory, type FeeSummary } from '../../src/crossex/history.ts';
 import type { Job, Order, State, Venue } from '../../src/crossex/types.ts';
 import Decimal from '../../src/vendor/decimal.mjs';
 import {
   availableToClose, canArchiveMissing, canSettleLeverage, checkRemainingMargin, computeRemainingMargin,
-  credentialsInputError, leverageBarrier, leverageDraft, num, resumeScope, summary, toClose, VENUE,
+  costTone, costUnavailableText, credentialsInputError, formatDecimal, formatFee, formatFeeSummary,
+  leverageBarrier, leverageDraft, num, resumeScope, spreadTone, summary, toClose, VENUE,
 } from './crossex-form.ts';
 import { Callout, TableEmpty } from './StateViews.tsx';
 import { stamp } from './labels.ts';
@@ -70,15 +72,27 @@ export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: S
   </section>;
 }
 
-function OrderRows({ rows }: { rows: Order[] }) {
+function OrderRows({ rows, fees }: { rows: Order[]; fees?: ReadonlyMap<string, FeeSummary> }) {
   if (!rows.length) return <TableEmpty>暂无委托记录</TableEmpty>;
   return <div className="table-wrap"><table className="data">
-    <thead><tr><th>时间</th><th>场所</th><th>方向</th><th>委托 / 已成（股）</th><th>限价 / 均价</th><th>状态</th><th>订单号 / 原号</th></tr></thead>
-    <tbody>{rows.map(o => <tr key={o.venue + o.id}>
-      <td>{stamp(o.at)}</td><td>{VENUE[o.venue]}</td><td>{side[o.side]}{o.reduceOnly ? ' · 只减' : ''}</td>
-      <td>{o.qty} / {o.filled}</td><td>{o.price} / {o.average ?? '—'}</td><td>{o.status}</td><td>{o.id} / {o.text}</td>
-    </tr>)}</tbody>
+    <thead><tr><th>时间</th><th>场所</th><th>方向</th><th>委托 / 已成（股）</th><th>限价 / 均价</th><th>手续费</th><th>状态</th><th>订单号 / 原号</th></tr></thead>
+    <tbody>{rows.map(o => {
+      const resolved = fees?.get(o.id);
+      const feeText = o.filled === '0' ? '—' : resolved ? formatFeeSummary(resolved) : formatFee(o.fee, o.feeCoin);
+      return <tr key={o.venue + o.id}>
+        <td>{stamp(o.at)}</td><td>{VENUE[o.venue]}</td><td>{side[o.side]}{o.reduceOnly ? ' · 只减' : ''}</td>
+        <td>{o.qty} / {o.filled}</td><td>{o.price} / {o.average ?? '—'}</td><td>{feeText}</td><td>{o.status}</td><td>{o.id} / {o.text}</td>
+      </tr>;
+    })}</tbody>
   </table></div>;
+}
+
+function HistoryMetric({ name, value, note, tone }: { name: string; value: ReactNode; note?: ReactNode; tone?: 'up' | 'down' | 'warn' }) {
+  return <div className="cx-metric">
+    <span>{name}</span>
+    <strong className={tone && 'cx-' + tone}>{value}</strong>
+    {note ? <small>{note}</small> : null}
+  </div>;
 }
 
 function CredentialsForm({ vm, version }: { vm: CrossExVM; version: string }) {
@@ -181,7 +195,26 @@ export function History({ state, open, onToggle }: { state: State; open: boolean
   const labels = { open: '当前挂单', orders: '近期委托', trades: '近期成交' };
   const openCount = state.account ? String(state.account.openOrders.length) : '—';
   const unloaded = state.historyLoaded === false;
-  const rowsEmpty = tab === 'orders' ? !state.orders.length : !state.trades.length;
+  const analysis = useMemo(
+    () => open && !unloaded
+      ? analyzeCrossExHistory(state.orders, state.trades, {
+          ordersTruncated: state.ordersTruncated,
+          tradesTruncated: state.tradesTruncated,
+        })
+      : null,
+    [open, unloaded, state.orders, state.trades, state.ordersTruncated, state.tradesTruncated],
+  );
+  const hasTradeView = Boolean(state.trades.length || analysis?.pairs.length);
+  const rowsEmpty = tab === 'orders' ? !state.orders.length : !hasTradeView;
+  const s = analysis?.summary;
+  const truncatedList = s ? [s.ordersTruncated && '历史委托', s.tradesTruncated && '逐笔成交'].filter(Boolean).join('、') : '';
+  const feeValue = s ? (s.pairedCount > 0 ? formatFeeSummary(s.pairedFees) : formatFeeSummary(s.allFees)) : '—';
+  const feeNote = s && s.pairedCount > 0
+    ? (costUnavailableText(s.costUnavailableReason) ?? '两腿实收合计')
+    : s && s.unmatchedCount > 0 ? '未配对单腿合计' : null;
+  const costNote = s && s.pairedCount > 0
+    ? (costUnavailableText(s.costUnavailableReason) ?? '差价损失 + 配对手续费')
+    : null;
   return <details className="panel cx-history" open={open} onToggle={e => onToggle(e.currentTarget.open)}>
     <summary className="panel-heading">
       <h2>账户记录 · KORU</h2>
@@ -198,12 +231,84 @@ export function History({ state, open, onToggle }: { state: State; open: boolean
       {tab === 'open' ? state.account ? <OrderRows rows={state.account.openOrders} /> : <TableEmpty>挂单读取失败</TableEmpty>
         : state.historyError && rowsEmpty ? <TableEmpty>历史记录读取失败，请刷新重试</TableEmpty>
           : !state.historyError && unloaded ? <TableEmpty>{open ? '正在加载最近 100 条委托与成交…' : '展开后加载最近 100 条委托与成交'}</TableEmpty>
-            : tab === 'orders' ? <OrderRows rows={state.orders} />
-              : state.trades.length ? <div className="table-wrap"><table className="data">
-                <thead><tr><th>时间</th><th>场所</th><th>方向</th><th>成交股数</th><th>成交价格</th><th>成交号</th></tr></thead>
-                <tbody>{state.trades.map(row => <tr key={row.venue + row.id}><td>{stamp(row.at)}</td><td>{VENUE[row.venue]}</td>
-                  <td>{side[row.side]}</td><td>{row.qty}</td><td>{row.price}</td><td>{row.id}</td></tr>)}</tbody>
-              </table></div> : <TableEmpty>暂无成交记录</TableEmpty>}
+            : tab === 'orders' ? <OrderRows rows={state.orders} fees={analysis?.orderFees} />
+              : hasTradeView && analysis && s ? <div className="cx-history-trades">
+                {truncatedList && <Callout tone="warning">
+                  {truncatedList}已达单页 100 条上限，更早记录可能被截断，以下仅汇总当前窗口内的完整配对。
+                  {s.truncatedBoundaryCount > 0 ? `另有 ${s.truncatedBoundaryCount} 笔位于截断尾部且无委托佐证的逐笔组已排除自动配对。` : ''}
+                </Callout>}
+                {s.unmatchedCount > 0 && <Callout tone="warning">
+                  窗口内有 {s.unmatchedCount} 笔未配对单腿成交（残腿、非终态、超出配对窗口或截断尾部），不计入配对差价损失
+                  {Object.keys(s.unmatchedFees.byCoin).length > 0 || s.unmatchedFees.hasUnknownCoin
+                    ? `；单腿手续费 ${formatFeeSummary(s.unmatchedFees)}` : ''}。
+                </Callout>}
+                <div className="cx-metrics cx-history-metrics">
+                  <HistoryMetric
+                    name="已配对批次"
+                    value={`${s.pairedCount} 批 · ${formatDecimal(s.pairedQty, 8)} 股`}
+                    note={s.unmatchedCount > 0 ? `未配对 ${s.unmatchedCount} 笔` : '双腿等股配对'}
+                  />
+                  <HistoryMetric
+                    name="差价损失"
+                    value={s.totalSpreadLoss !== null ? `${formatDecimal(s.totalSpreadLoss, 4, { signed: true })} USDT` : '—'}
+                    tone={costTone(s.totalSpreadLoss)}
+                    note={s.weightedSpreadBps !== null ? `加权价差 ${formatDecimal(s.weightedSpreadBps, 2, { signed: true })} bp` : '暂无配对'}
+                  />
+                  <HistoryMetric
+                    name={s.pairedCount > 0 ? '配对实收手续费' : '窗口内手续费'}
+                    value={feeValue}
+                    note={feeNote}
+                  />
+                  <HistoryMetric
+                    name="合计执行成本"
+                    value={s.totalCostUsdt !== null ? `${formatDecimal(s.totalCostUsdt, 4, { signed: true })} USDT` : '—'}
+                    tone={costTone(s.totalCostUsdt)}
+                    note={costNote}
+                  />
+                </div>
+                {analysis.pairs.length > 0 && <>
+                  <div className="cx-line cx-subhead">
+                    <b>双腿配对明细</b>
+                    <span>正数 = 损失 / 成本 · 负数 = 收益 / 返佣</span>
+                  </div>
+                  <div className="table-wrap"><table className="data cx-pairs">
+                    <thead><tr><th>时间</th><th>方向 / 空腿</th><th>股数</th><th>Gate / 空腿均价</th><th>实际价差</th><th>差价损失</th><th>两腿手续费</th><th>合计成本</th></tr></thead>
+                    <tbody>{analysis.pairs.map(p => {
+                      const sTone = spreadTone(p.spreadBps);
+                      const lTone = costTone(p.spreadLoss);
+                      const cTone = costTone(p.totalCostUsdt);
+                      return <tr key={p.id}>
+                        <td>{stamp(p.at)}</td>
+                        <td>{p.action === 'open' ? '开仓' : '平仓'} · {VENUE[p.shortVenue]}</td>
+                        <td>{p.qty}</td>
+                        <td>{formatDecimal(p.gatePrice, 6)} / {formatDecimal(p.shortPrice, 6)}</td>
+                        <td className={sTone && 'cx-' + sTone}>{formatDecimal(p.spreadBps, 2, { signed: true })} bp</td>
+                        <td className={lTone && 'cx-' + lTone}>{formatDecimal(p.spreadLoss, 4, { signed: true })} USDT</td>
+                        <td>{formatFeeSummary(p.fee)}</td>
+                        <td className={cTone && 'cx-' + cTone}>
+                          {p.totalCostUsdt !== null ? `${formatDecimal(p.totalCostUsdt, 4, { signed: true })} USDT` : '—'}
+                          {p.costUnavailableReason ? <small className="cx-cell-note">{costUnavailableText(p.costUnavailableReason)}</small> : null}
+                        </td>
+                      </tr>;
+                    })}</tbody>
+                  </table></div>
+                </>}
+                <div className="cx-line cx-subhead">
+                  <b>逐笔成交明细</b>
+                  <span>{state.trades.length ? `共 ${state.trades.length} 笔` : '逐笔未返回，以上按终态委托统计'}</span>
+                </div>
+                {state.trades.length > 0 && <div className="table-wrap"><table className="data cx-trades">
+                  <thead><tr><th>时间</th><th>场所</th><th>方向</th><th>成交股数</th><th>成交价格</th><th>手续费</th><th>角色</th><th>成交号 / 订单号</th></tr></thead>
+                  <tbody>{state.trades.map(row => <tr key={row.venue + row.id}>
+                    <td>{stamp(row.at)}</td><td>{VENUE[row.venue]}</td><td>{side[row.side]}</td>
+                    <td>{row.qty}</td><td>{row.price}</td>
+                    <td>{formatFee(row.fee, row.feeCoin, row.feeRate)}</td>
+                    <td>{row.role === 'MAKER' ? 'Maker' : row.role === 'TAKER' ? 'Taker' : '—'}</td>
+                    <td>{row.orderId ? `${row.id} / ${row.orderId}` : row.id}</td>
+                  </tr>)}</tbody>
+                </table></div>}
+                <small className="muted">仅统计最近 100 条委托与成交；差价损失 = 买入金额 − 卖出金额（正为损失、负为收益），实际价差 =（卖出 − 买入）÷ 买入；手续费按交易所原符号统计（正为扣费、负为返佣），缺费或非 USDT 币种不折算计入合计成本，不含资金费率与股息。</small>
+              </div> : <TableEmpty>暂无成交记录</TableEmpty>}
     </div>
   </details>;
 }

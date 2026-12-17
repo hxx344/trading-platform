@@ -1,4 +1,5 @@
 import type { Account, Plan, ShortVenue, State, Venue } from '../../src/crossex/types.ts';
+import type { CostUnavailableReason, FeeSummary } from '../../src/crossex/history.ts';
 import { computePricing, evaluatePricing, leverageCheck, qtyForAmount, type PricingBase } from '../../src/crossex/pricing.ts';
 import Decimal from '../../src/vendor/decimal.mjs';
 
@@ -205,6 +206,89 @@ export function toPlan(draft: Draft, market: State['market'], account: Account |
 export function num(value: string | number | undefined | null, digits = 4): string {
   if (value == null || value === '' || !Number.isFinite(Number(value))) return '—';
   return Number(value).toLocaleString('zh-CN', { maximumFractionDigits: digits });
+}
+
+export function formatDecimal(
+  value: string | number | undefined | null,
+  digits = 4,
+  opts: { signed?: boolean; minPrecision?: number } = {},
+): string {
+  if (value == null || value === '') return '—';
+  let d: InstanceType<typeof Decimal>;
+  try { d = new Decimal(value); } catch { return '—'; }
+  if (!d.isFinite()) return '—';
+  if (d.isZero()) return '0';
+  let effDigits = digits;
+  if (digits > 0 && d.abs().lt(new Decimal(10).pow(-digits))) {
+    effDigits = opts.minPrecision ?? Math.max(digits, 10);
+  }
+  const rounded = d.toDecimalPlaces(effDigits);
+  if (rounded.isZero()) return '0';
+  const sign = rounded.isNegative() ? '-' : opts.signed ? '+' : '';
+  const [intRaw, fracRaw] = rounded.abs().toFixed().split('.');
+  const intPart = intRaw.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  const fracPart = fracRaw ? fracRaw.replace(/0+$/, '') : '';
+  return sign + intPart + (fracPart ? '.' + fracPart : '');
+}
+
+export function formatFee(fee?: string | null, coin?: string | null, feeRate?: string | null): string {
+  if (fee == null || fee === '') return '—';
+  let d: InstanceType<typeof Decimal>;
+  try { d = new Decimal(fee); } catch { return '—'; }
+  if (!d.isFinite()) return '—';
+  const amountText = formatDecimal(fee, 6, { minPrecision: 10 });
+  if (amountText === '—') return '—';
+  const coinText = coin ? ' ' + coin : d.isZero() ? '' : ' 未知币种';
+  let rateText = '';
+  if (feeRate != null && feeRate !== '') {
+    try {
+      const rateDec = new Decimal(feeRate);
+      if (rateDec.isFinite()) {
+        rateText = ` (${formatDecimal(rateDec.mul(10_000).toFixed(), 2)} bp)`;
+      }
+    } catch { /* ignore invalid rate */ }
+  }
+  return amountText + coinText + rateText;
+}
+
+export function formatFeeSummary(fee: FeeSummary, emptyZero = true): string {
+  const parts: string[] = [];
+  for (const [coin, amount] of Object.entries(fee.byCoin)) {
+    const formatted = formatDecimal(amount, 6, { minPrecision: 10 });
+    if (formatted !== '—') parts.push(`${formatted} ${coin}`);
+  }
+  if (fee.hasUnknownCoin) {
+    parts.push(fee.unknownCoinAmount !== null
+      ? `${formatDecimal(fee.unknownCoinAmount, 6, { minPrecision: 10 })} 未知币种`
+      : '未知币种');
+  }
+  if (!parts.length) return fee.complete ? (emptyZero ? '0' : '—') : '—';
+  return parts.join(' + ') + (fee.complete ? '' : '（部分缺费）');
+}
+
+export function costUnavailableText(reason: CostUnavailableReason | null): string | null {
+  if (reason === 'missing-fee') return '缺少部分手续费';
+  if (reason === 'non-usdt-fee') return '含非 USDT 手续费';
+  if (reason === 'unknown-fee-coin') return '存在未知币种手续费';
+  return null;
+}
+
+export function costTone(value: string | null | undefined): 'up' | 'down' | undefined {
+  if (value == null || value === '') return undefined;
+  try {
+    const d = new Decimal(value);
+    if (!d.isFinite() || d.isZero()) return undefined;
+    return d.gt(0) ? 'down' : 'up';
+  } catch { return undefined; }
+}
+
+export function spreadTone(value: string | null | undefined): 'up' | 'down' | undefined {
+  if (value == null || value === '') return undefined;
+  try {
+    const d = new Decimal(value);
+    if (!d.isFinite() || d.isZero()) return undefined;
+    return d.gt(0) ? 'up' : 'down';
+  } catch { return undefined; }
 }
 
 export function summary(plan: Plan) {

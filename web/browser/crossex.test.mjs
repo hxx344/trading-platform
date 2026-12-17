@@ -900,3 +900,130 @@ test('CrossEx 历史失败与在途态、展开保预览、确认窗过期与切
   assert.equal(await page.getByText('100,000').count(), 0);
   await page.unroute(okxMatcher, okx401);
 });
+
+test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、缺费降级、残腿与截断提示，1280 / 390', async t => {
+  const browser = await launchBrowser();
+  const now = Date.now();
+  const baseOrders = [
+    // Batch 1 (open): Gate buy 100 @ 10.01 (notional 1001, fee from split trades: +0.30 - 0.05 = 0.25 USDT)
+    // Binance sell 100 @ 10.00 (notional 1000, fee 0.50 USDT) => spreadLoss +1 USDT, total fee 0.75 USDT, totalCost +1.75 USDT
+    {
+      id: '101', venue: 'GATE', side: 'BUY', qty: '100', price: '10.05', reduceOnly: false, text: 'cx-open-g',
+      status: 'FILLED', terminal: true, filled: '100', average: '10.01', at: now - 30_000,
+    },
+    {
+      id: '102', venue: 'BINANCE', side: 'SELL', qty: '100', price: '9.99', reduceOnly: false, text: 'cx-open-b',
+      status: 'FILLED', terminal: true, filled: '100', average: '10.00', at: now - 29_500, fee: '0.5', feeCoin: 'USDT',
+    },
+    // Batch 2 (close): Gate sell 50 @ 10.10 (505, fee 0.02 GT), OKX buy 50 @ 10.00 (500, fee 0.25 USDT)
+    // => spreadLoss -5 USDT (gain), non-USDT fee => totalCost unavailable
+    {
+      id: '103', venue: 'GATE', side: 'SELL', qty: '50', price: '10.05', reduceOnly: true, text: 'cx-close-g',
+      status: 'FILLED', terminal: true, filled: '50', average: '10.10', at: now - 10_000, fee: '0.02', feeCoin: 'GT',
+    },
+    {
+      id: '104', venue: 'OKX', side: 'BUY', qty: '50', price: '10.05', reduceOnly: true, text: 'cx-close-o',
+      status: 'FILLED', terminal: true, filled: '50', average: '10.00', at: now - 9_600, fee: '0.25', feeCoin: 'USDT',
+    },
+    // Unmatched residual leg (no matching short leg)
+    {
+      id: '105', venue: 'GATE', side: 'BUY', qty: '20', price: '10.00', reduceOnly: false, text: 'cx-res-g',
+      status: 'FILLED', terminal: true, filled: '20', average: '10.00', at: now - 2_000, fee: '0.1', feeCoin: 'USDT',
+    },
+  ];
+  const baseTrades = [
+    { id: 't101a', orderId: '101', venue: 'GATE', side: 'BUY', qty: '60', price: '10.00', at: now - 30_100, fee: '0.3', feeCoin: 'USDT', feeRate: '0.0005', role: 'TAKER' },
+    { id: 't101b', orderId: '101', venue: 'GATE', side: 'BUY', qty: '40', price: '10.025', at: now - 30_000, fee: '-0.05', feeCoin: 'USDT', feeRate: '-0.0001', role: 'MAKER' },
+    { id: 't102', orderId: '102', venue: 'BINANCE', side: 'SELL', qty: '100', price: '10.00', at: now - 29_500, fee: '0.5', feeCoin: 'USDT', feeRate: '0.0005', role: 'TAKER' },
+    { id: 't103', orderId: '103', venue: 'GATE', side: 'SELL', qty: '50', price: '10.10', at: now - 10_000, fee: '0.02', feeCoin: 'GT', role: 'TAKER' },
+    { id: 't104', orderId: '104', venue: 'OKX', side: 'BUY', qty: '50', price: '10.00', at: now - 9_600, fee: '0.25', feeCoin: 'USDT', role: 'TAKER' },
+    { id: 't105', orderId: '105', venue: 'GATE', side: 'BUY', qty: '20', price: '10.00', at: now - 2_000, fee: '0.1', feeCoin: 'USDT', role: 'TAKER' },
+  ];
+  let service;
+  const site = await serve(t, h => {
+    service = openCrossEx({
+      dir: h.dir, assertWriter() {}, holdLocks: async () => ({ release() {} }),
+      now: () => now,
+      market: { read: async short => ({ gate: quote('GATE', now), short: quote(short, now) }) },
+      clientFactory: () => ({
+        async account() {
+          return {
+            at: now, uid: '8899', available: '100000', initialMargin: '0', equity: '100000',
+            leverage: { GATE: '25', BINANCE: '20', OKX: '12' },
+            positions: { GATE: '0', BINANCE: '0', OKX: '0' },
+            risks: {}, openOrders: [], openBlocked: null,
+          };
+        },
+        async history() {
+          return { orders: baseOrders, trades: baseTrades, ordersTruncated: false, tradesTruncated: true };
+        },
+        async setLeverage() {},
+        async place() { throw new Error('unused'); },
+        async lookup() { return null; },
+        async proveMissing() {},
+      }),
+    });
+    t.after(() => service.close());
+    return {
+      shell: () => ({ modules: { crossExKoru: true }, monitor: null }),
+      moduleHttp: registerModuleHttp([crossExModule(service, mockBooks()).http]),
+      tradeRequests: { crossex: crossExTradeRequests(service) },
+    };
+  });
+  await service.command('setup', {
+    confirm: true, requestId: 'hist-setup',
+    bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'hist-session');
+  t.after(async () => browser.close());
+
+  const page = await openPage(t, browser, site, viewport);
+  await page.goto(site.origin + '/#/crossex');
+  await page.getByRole('button', { name: '账户与杠杆', exact: true }).click();
+  await page.getByText('Gate CrossEx · UID 8899').waitFor();
+  await page.locator('.cx-history > summary').click();
+  await page.locator('.cx-history > summary').getByText('当前挂单 0 · 委托 5 · 成交 6').waitFor();
+
+  // Orders tab displays resolved fee column (order 101 resolves 0.25 USDT from its two fills)
+  await page.getByRole('button', { name: '近期委托', exact: true }).click();
+  const orderRow101 = page.locator('.cx-history tbody tr').filter({ hasText: '101 / cx-open-g' });
+  await orderRow101.waitFor();
+  assert.match(await orderRow101.innerText(), /0\.25 USDT/);
+
+  // Trades tab renders summary strip, truncation & unmatched warnings, paired table, and detailed trades table
+  await page.getByRole('button', { name: '近期成交', exact: true }).click();
+  await page.locator('.cx-history-metrics').waitFor();
+  const historyText = await page.locator('.cx-history').innerText();
+  assert.match(historyText, /逐笔成交已达单页 100 条上限/);
+  assert.match(historyText, /1 笔未配对单腿成交/);
+  assert.match(historyText, /单腿手续费 0\.1 USDT/);
+  assert.match(historyText, /2 批 · 150 股/);
+  assert.match(historyText, /-4 USDT/);
+  assert.match(historyText, /1 USDT \+ 0\.02 GT/);
+  assert.match(historyText, /含非 USDT 手续费/);
+
+  const pairRows = page.locator('.cx-history table.cx-pairs tbody tr');
+  assert.equal(await pairRows.count(), 2);
+  // Row 0: close OKX (-5 USDT spread gain, 0.25 USDT + 0.02 GT, cost unavailable)
+  const closeText = await pairRows.nth(0).innerText();
+  assert.match(closeText, /平仓 · OKX/);
+  assert.match(closeText, /-5 USDT/);
+  assert.match(closeText, /0\.25 USDT \+ 0\.02 GT/);
+  assert.match(closeText, /含非 USDT 手续费/);
+  // Row 1: open Binance (+1 USDT spread loss, 0.75 USDT fee, +1.75 USDT total cost)
+  const openText = await pairRows.nth(1).innerText();
+  assert.match(openText, /开仓 · Binance/);
+  assert.match(openText, /\+1 USDT/);
+  assert.match(openText, /0\.75 USDT/);
+  assert.match(openText, /\+1\.75 USDT/);
+
+  const tradeRows = page.locator('.cx-history table.cx-trades tbody tr');
+  assert.equal(await tradeRows.count(), 6);
+  const makerRow = tradeRows.filter({ hasText: 't101b / 101' });
+  assert.match(await makerRow.innerText(), /-0\.05 USDT \(-1 bp\)/);
+  assert.match(await makerRow.innerText(), /Maker/);
+
+  await layout(page, '1280-history-fees');
+  await page.setViewportSize(mobile);
+  await layout(page, '390-history-fees');
+});

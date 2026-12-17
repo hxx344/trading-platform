@@ -145,6 +145,99 @@ test('CrossEx reads all three actual leverages, signed positions, specific tiers
   const detailed = await fixture({ history_trades: [{ ...fixtures.history_trades[0], text: order.text, order_id: order.order_id }] }).client.history();
   assert.deepEqual(detailed.trades, [{ ...history.trades[0], text: order.text, orderId: order.order_id }]);
   assert.deepEqual(history.orders.map(o => [o.id, o.filled, o.average]), [[order.order_id, '0.1', '6.44']]);
+  assert.equal(history.ordersTruncated, false);
+  assert.equal(history.tradesTruncated, false);
+});
+
+test('CrossEx 解析可选手续费/角色字段、保持坏展示字段不阻断实盘结清与查无归档，并按过滤前条目数判定截断', async () => {
+  const filledOrder = {
+    ...order, executed_amount: '0.64400', fee: '1e-6', fee_coin: 'usdt',
+  };
+  const rebateTrade = {
+    ...fixtures.history_trades[0], order_id: order.order_id, text: order.text,
+    fee: '-0.000325', fee_coin: 'gt', fee_rate: '-0.0001', match_role: 'maker',
+  };
+  const zeroNegTrade = {
+    ...fixtures.history_trades[0], transaction_id: '1201', order_id: order.order_id,
+    fee: '-0.00', fee_coin: 'USDT', fee_rate: '0.0005', match_role: 'TAKER',
+  };
+  const parsed = await fixture({
+    history_orders: [filledOrder],
+    history_trades: [rebateTrade, zeroNegTrade],
+  }).client.history();
+  assert.equal(parsed.orders[0].executedAmount, '0.644');
+  assert.equal(parsed.orders[0].fee, '0.000001');
+  assert.equal(parsed.orders[0].feeCoin, 'USDT');
+  assert.equal(parsed.trades[0].fee, '-0.000325');
+  assert.equal(parsed.trades[0].feeCoin, 'GT');
+  assert.equal(parsed.trades[0].feeRate, '-0.0001');
+  assert.equal(parsed.trades[0].role, 'MAKER');
+  assert.equal(parsed.trades[1].fee, '0');
+  assert.equal(parsed.trades[1].feeCoin, 'USDT');
+  assert.equal(parsed.trades[1].feeRate, '0.0005');
+  assert.equal(parsed.trades[1].role, 'TAKER');
+
+  // Malformed display-only fee/coin/rate/role must never block lookup() settlement or history()
+  for (const bad of [
+    { fee: 'bad', fee_coin: 'USDT' },
+    { fee: '1e99', fee_coin: 'USDT' },
+    { fee: '1e-99', fee_coin: 'USDT' },
+    { fee: 0.05, fee_coin: 'USDT' },
+    { fee: '', fee_coin: 'USDT' },
+    { fee: null, fee_coin: null },
+  ]) {
+    const settled = await missingFixture({ [detailPath]: { ...order, ...bad } }).client.lookup(intent);
+    assert.equal(settled?.filled, '0.1');
+    assert.equal(settled?.fee, undefined);
+    assert.equal(settled?.feeCoin, undefined);
+  }
+  const badCoinOrder = await missingFixture({ [detailPath]: { ...order, fee: '0.05', fee_coin: 'bad coin!' } }).client.lookup(intent);
+  assert.equal(badCoinOrder?.fee, '0.05');
+  assert.equal(badCoinOrder?.feeCoin, undefined);
+
+  // proveMissing excludeTrades must tolerate malformed optional display fields on unrelated trades
+  const sent = Number(stamp);
+  const messyOther = {
+    ...otherTrade, create_time: String(sent),
+    fee: 'bad', fee_coin: 123, fee_rate: '1e99', match_role: 'UNKNOWN',
+  };
+  const nowSpy = Date.now;
+  Date.now = () => sent + 180_000;
+  try {
+    await missingFixture({ history_trades: [messyOther] }).client.proveMissing(intent, sent);
+  } finally {
+    Date.now = nowSpy;
+  }
+
+  // Truncation is detected BEFORE filtering non-KORU rows and also via pagination headers
+  const nonKoruOrders = Array.from({ length: 99 }, (_, i) => ({
+    ...order, order_id: String(5000 + i), symbol: 'GATE_FUTURE_ETH_USDT',
+  }));
+  const nonKoruTrades = Array.from({ length: 99 }, (_, i) => ({
+    ...fixtures.history_trades[0], transaction_id: String(8000 + i), symbol: 'GATE_FUTURE_ETH_USDT',
+  }));
+  const fullPage = await fixture({
+    history_orders: [order, ...nonKoruOrders],
+    history_trades: [fixtures.history_trades[0], ...nonKoruTrades],
+  }).client.history();
+  assert.equal(fullPage.orders.length, 1);
+  assert.equal(fullPage.trades.length, 1);
+  assert.equal(fullPage.ordersTruncated, true);
+  assert.equal(fullPage.tradesTruncated, true);
+
+  const byHeader = await fixture({
+    history_orders: Response.json([order], { headers: { 'X-Pagination-Total': '120' } }),
+    history_trades: Response.json([fixtures.history_trades[0]], { headers: { 'X-Pagination-Limit': '1' } }),
+  }).client.history();
+  assert.equal(byHeader.ordersTruncated, true);
+  assert.equal(byHeader.tradesTruncated, true);
+
+  const exactHeader = await fixture({
+    history_orders: Response.json([order], { headers: { 'X-Pagination-Total': '1', 'X-Pagination-Offset': '0', 'X-Pagination-Limit': '100' } }),
+    history_trades: Response.json([fixtures.history_trades[0]], { headers: { 'X-Pagination-Total': '1', 'X-Pagination-Offset': '0', 'X-Pagination-Limit': '100' } }),
+  }).client.history();
+  assert.equal(exactHeader.ordersTruncated, false);
+  assert.equal(exactHeader.tradesTruncated, false);
 });
 
 test('CrossEx 持仓上限与身份只认非零实仓，换仓可检测，乱序和坏上限不影响只减读仓', async () => {

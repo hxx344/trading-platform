@@ -36,6 +36,7 @@ export interface ExecutionQualityCollectors {
   now?: () => number;
   ipcTimeoutMs?: number;
   storeDb?: DatabaseSync | null;
+  readLegs?: ((windowStartMs: number | null) => LegsWindowSnapshot) | null;
   oilEnabled?: boolean;
   hynixEnabled?: boolean;
   goldoilEnabled?: boolean;
@@ -814,7 +815,7 @@ async function collectDexExecRows(
 
   const out: ModuleExecutionInternal[] = [];
 
-  // 1. dex-live
+  // 1. dex-live（合并去重 trades 与 tradedMore: LivePosition[]）
   if (liveRes.status === 'rejected' || !isObj(liveRes.value)) {
     missingSources.push('dex-live');
     out.push(emptyExec('dex-live', 'DEX 价差实盘', '#/varlighter', true, 'unavailable', [
@@ -822,8 +823,20 @@ async function collectDexExecRows(
     ]));
   } else {
     const raw = liveRes.value;
-    const trades = (Array.isArray(raw.trades) ? raw.trades.filter(isObj) : [])
-      .filter(t => inWindow(finiteNum(t.closedAt) ?? finiteNum(t.openedAt), windowStartMs));
+    const rawTrades = Array.isArray(raw.trades) ? raw.trades.filter(isObj) : [];
+    const rawMore = Array.isArray(raw.tradedMore) ? raw.tradedMore.filter(isObj) : [];
+    const seenIds = new Set<string>();
+    const mergedHistory: JsonObj[] = [];
+    for (const item of [...rawTrades, ...rawMore]) {
+      const id = strOrNull(item.id);
+      if (id) {
+        if (seenIds.has(id)) continue;
+        seenIds.add(id);
+      }
+      if (inWindow(finiteNum(item.closedAt) ?? finiteNum(item.openedAt), windowStartMs)) {
+        mergedHistory.push(item);
+      }
+    }
     const active = Array.isArray(raw.positions) ? raw.positions.filter(isObj) : [];
     const latencySamples: number[] = [];
     const slippageSamples: number[] = [];
@@ -832,7 +845,7 @@ async function collectDexExecRows(
     let partialOrders = 0;
     let stuckOrders = 0;
 
-    for (const item of [...trades, ...active]) {
+    for (const item of [...mergedHistory, ...active]) {
       const orders = Array.isArray(item.orders) ? item.orders.filter(isObj) : [];
       for (const ord of orders) {
         orderCount += 1;
@@ -849,20 +862,27 @@ async function collectDexExecRows(
       }
     }
 
-    const singleLegTrades = trades.filter(t => t.singleLeg === true).length;
+    const tradedHistory = mergedHistory.filter(t => {
+      const legA = isObj(t.a) ? t.a : null;
+      const legB = isObj(t.b) ? t.b : null;
+      const qtyA = legA ? (finiteNum(legA.qty) ?? 0) : 0;
+      const qtyB = legB ? (finiteNum(legB.qty) ?? 0) : 0;
+      return qtyA > 0 || qtyB > 0 || finiteNum(t.netUsd) !== null;
+    });
+    const singleLegTrades = tradedHistory.filter(t => t.singleLeg === true).length;
     const outcomes = isObj(raw.outcomes) && isObj(raw.outcomes.total) ? raw.outcomes.total : null;
     const outTraded = outcomes ? (finiteNum(outcomes.traded) ?? 0) : 0;
     const outNotFilled = outcomes ? (finiteNum(outcomes.notFilled) ?? 0) : 0;
     const outOther = outcomes ? (finiteNum(outcomes.other) ?? 0) : 0;
     const outSingle = outcomes ? (finiteNum(outcomes.singleLeg) ?? 0) : 0;
-    const outTotal = outTraded + outNotFilled + outOther + outSingle;
+    const outTotal = outTraded + outNotFilled + outOther;
 
     const useOrderStats = orderCount > 0;
     const effectiveOrderCount = useOrderStats ? orderCount : outTotal;
     const fillNum = useOrderStats ? filledOrders : outTraded;
     const fillDenom = useOrderStats ? orderCount : outTotal;
-    const residNum = trades.length > 0 ? singleLegTrades : outSingle;
-    const residDenom = trades.length > 0 ? trades.length : outTotal;
+    const residNum = tradedHistory.length > 0 ? singleLegTrades : outSingle;
+    const residDenom = tradedHistory.length > 0 ? tradedHistory.length : outTraded;
     const stuckNum = useOrderStats ? stuckOrders : outOther;
     const stuckDenom = useOrderStats ? orderCount : outTotal;
 
@@ -1126,7 +1146,14 @@ export async function collectExecutionQuality(
   const notes: string[] = [];
 
   let legsSnapshot: LegsWindowSnapshot | null = null;
-  if (collectors.storeDb) {
+  if (collectors.readLegs) {
+    try {
+      legsSnapshot = collectors.readLegs(windowStartMs);
+    } catch (error) {
+      missingSources.push('executor-store');
+      notes.push(`双腿执行主库读取失败：${errorSummary(error)}`);
+    }
+  } else if (collectors.storeDb) {
     try {
       legsSnapshot = readLegsWindow(collectors.storeDb, windowStartMs);
     } catch (error) {

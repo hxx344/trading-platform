@@ -117,6 +117,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
       '../src/daily-report/http.ts',
       '../src/replay/http.ts',
       '../src/security/http.ts',
+      '../src/service/analytics/http.ts',
     ];
     const source = sources.map(path => readFileSync(new URL(path, import.meta.url), 'utf8')).join('\n');
     const literals = [...new Set([...source.matchAll(/'(\/api\/[a-z0-9/_-]+)'/g)].map(match => match[1]!))];
@@ -137,7 +138,8 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
       '/api/token-regime/state', '/api/token-regime/detail', '/api/token-regime/search', '/api/token-regime/alerts',
       '/api/crowdsec',
       '/api/daily-report', '/api/daily-report/reports/0123456789abcdef',
-      '/api/replay/datasets', '/api/replay/run', '/api/replay/runs', '/api/replay/runs/0123456789abcdef', '/api/replay/runs/0123456789abcdef/export'];
+      '/api/replay/datasets', '/api/replay/run', '/api/replay/runs', '/api/replay/runs/0123456789abcdef', '/api/replay/runs/0123456789abcdef/export',
+      '/api/analytics/overview', '/api/analytics/attribution', '/api/analytics/execution', '/api/analytics/export?kind=attribution&range=30d&format=csv'];
     assert.ok(literals.length > 30, `路由里的路径字面量：${literals.length}`);
     for (const path of [...literals, ...dynamic]) {
       if (path === '/api/read-token/self') continue;   // the token's own route, below

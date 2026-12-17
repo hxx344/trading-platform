@@ -1,6 +1,7 @@
 // 策略级归因分析、组合绩效与统一执行质量共享类型及基础纯工具（docs/analytics.md）。
 // - 纯本地只读聚合，不发起外网请求，不修改任何现有交易主库表结构
 // - 任一模块未记录的分项诚实输出 null，并在 dataQuality / notes 注明口径，绝不编造或静默填 0 冒充实测
+import { anySignal } from '../../any-signal.mjs';
 import { redactClientAddresses, redactDiagnostic } from '../../redact-diagnostic.ts';
 
 export const ANALYTICS_RANGES = ['7d', '30d', '90d', 'all'] as const;
@@ -313,35 +314,37 @@ export function errorSummary(error: unknown): string {
 }
 
 /**
- * 带上限的本地 IPC / 异步读取（遵守 L206：严禁使用 AbortSignal.any()）。
+ * 带上限的本地 IPC / 异步读取（遵守 L206：复用仓库 anySignal，并在调用完成后立即释放计时器与父信号监听）。
  */
 export async function boundedLocalRead<T>(
   fn: (signal: AbortSignal) => Promise<T>,
   timeoutMs: number,
   parentSignal?: AbortSignal,
 ): Promise<T> {
-  const controller = new AbortController();
-  let timedOut = false;
-  const onParentAbort = () => controller.abort();
-  if (parentSignal) {
-    if (parentSignal.aborted) {
-      controller.abort();
-    } else {
-      parentSignal.addEventListener('abort', onParentAbort, { once: true });
-    }
-  }
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, Math.max(100, timeoutMs));
-  timer.unref?.();
+  const safeTimeoutMs = Math.max(100, Math.trunc(timeoutMs));
+  const done = new AbortController();
+  const sig = anySignal([parentSignal, done.signal], safeTimeoutMs);
+  let onAbort: (() => void) | null = null;
   try {
-    return await fn(controller.signal);
+    return await new Promise<T>((resolve, reject) => {
+      if (sig.aborted) {
+        reject(sig.reason ?? new Error('aborted'));
+        return;
+      }
+      onAbort = () => reject(sig.reason ?? new Error('aborted'));
+      sig.addEventListener('abort', onAbort, { once: true });
+      Promise.resolve().then(() => fn(sig)).then(resolve, reject);
+    });
   } catch (error) {
-    if (timedOut) throw new Error(`本地读取超时（${timeoutMs}ms）`);
+    const reason = sig.reason;
+    const isTimeout = (reason instanceof DOMException && reason.name === 'TimeoutError')
+      || (error instanceof DOMException && error.name === 'TimeoutError');
+    if (isTimeout) {
+      throw new Error(`本地读取超时（${safeTimeoutMs}ms）`);
+    }
     throw error;
   } finally {
-    clearTimeout(timer);
-    if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
+    if (onAbort) sig.removeEventListener('abort', onAbort);
+    done.abort();
   }
 }

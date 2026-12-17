@@ -4,7 +4,7 @@
 
 本模块为平台补齐纯本地只读的组合级归因分析、风险调整绩效与跨策略执行质量监控层：
 
-- **纯本地只读（0 阻塞外网请求）**：只读本进程 SQLite 账本（`asset.sqlite`、`executor-live.sqlite`、`oil-pnl.sqlite`）、各模块本地内存/视图快照与 DEX 本地 IPC（`DexForward.page(..., { noFetch: true })`，有界超时 `1,500ms`，严禁使用 `AbortSignal.any()` 遵守 L206）。
+- **纯本地只读（0 阻塞外网请求）**：只读本进程 SQLite 账本（`asset.sqlite` 异步 `await asset.history()`、`executor-live.sqlite`、`oil-pnl.sqlite`）、各模块本地内存/视图快照与 DEX 本地 IPC（`DexForward.page(..., { noFetch: true })`，基于仓库统一 `anySignal` 有界超时 `1,500ms`，遵守 L206）；`overview()` 单次请求内对共享本地源与 DEX `live`/`maker` IPC 做请求级去重。
 - **零主库表结构改动**：不修改任何现有交易主库或策略库迁移脚本，回滚无需迁移数据。
 - **严守四进程隔离**：`src/service/analytics/**` 严禁导入 `src/varlighter/**`，所有 DEX 价差数据仅通过 `DexForward` IPC 读取。
 - **诚实口径（不臆造、不补 0）**：任一模块账本未记录的分项（如手续费明细缺证、资金费、美元滑点、ACK 毫秒延迟）严格输出 `null`，并在 `dataQuality` 与 `notes` 中如实注明统计口径；纯模拟盘策略（`fundingbook`）显式标注 `paperOnly: true` 并排除在实盘合计之外。
@@ -37,15 +37,15 @@
 | --- | --- | --- | --- |
 | `oil` | `oilPnl.read({ range })` (`oil-pnl.sqlite`) | `grossPnlUsd` (`realized`), `feesUsd` (`-fee`), `fundingUsd` (`funding`), `netPnlUsd` | `slippageUsd`、`tradeCount`、`winRate` 为 `null`（交易所分笔流水不含回合胜率）；`all` 窗口受本地 90 天保留期限制按 `90d` 统计 |
 | `hynix` / `goldoil` / `native-spread` | `executor-live.sqlite` (`jobs` 表，经 `marketOfSymbols` 归类) | `tradeCount`（已完成任务数） | 全部 PnL / 手续费 / 资金费 / 滑点 / 胜率为 `null`（执行库未独立归集已实现盈亏账本） |
-| `crossex` | `crossEx.readonlyState()` (`job.lastOrders`) | `tradeCount` (`job.done`), `feesUsd`（当前任务全部已成交回执均为 USD/USDT/USDC 计价时） | 全部 PnL / 资金费 / 滑点 / 胜率为 `null`（本地仅保留当前任务摘要） |
+| `crossex` | `crossEx.readonlyState()` (`job.batches`, `job.lastOrders`) | `tradeCount`（当前任务批次数 `job.batches`）, `feesUsd`（当前任务全部已成交回执均为 USD/USDT/USDC 计价时） | 全部 PnL / 资金费 / 滑点 / 胜率为 `null`（本地仅保留当前任务摘要；`job.done` 为股数字符串非笔数） |
 | `cex-wick` | `cexWick.views.state()` + `history()`（分页最多 500 笔） | 实盘 `grossPnlUsd` (`realizedPnlUsd`), `feesUsd`, `netPnlUsd`, `tradeCount`, `winRate` + `paperVsLive` (`shadow` vs `live`) | `fundingUsd`、`slippageUsd` 为 `null`（滑点 bps 见执行质量）；缺少成交均价证据的平仓不计入金额汇总 |
-| `exdiv-arb` | `exdivArb.engine.stateView({ readonly: true })` (`positions` + `recentJobs`) | 实盘 `netPnlUsd` (`realizedPnlUsd`), 关联任务逐腿 `feeUsd` 齐全时的 `feesUsd`/`grossPnlUsd`, `tradeCount`, `winRate` + `paperVsLive` (`shadow` vs `live`) | `fundingUsd`、`slippageUsd` 为 `null`；任一实盘平仓缺少逐腿 `feeUsd` 时 `feesUsd`/`grossPnlUsd` 如实为 `null` |
+| `exdiv-arb` | `exdivArb.engine.stateView({ readonly: true })` (`positions` + `recentJobs`) | 实盘 `grossPnlUsd`（`pos.realizedPnlUsd` 为两腿未扣手续费毛价差）, 关联任务逐腿 `feeUsd` 齐全时的 `feesUsd` 与 `netPnlUsd = gross - fees`, `tradeCount`, 扣费净 `winRate` + `paperVsLive` (`shadow` vs `live`) | `fundingUsd`、`slippageUsd` 为 `null`；`ExDivJobLeg.filledQty` 为十进制字符串；任一实盘平仓缺少逐腿 `feeUsd` 时 `feesUsd`/`netPnlUsd`/净 `winRate` 如实留空（仅输出毛盈亏） |
 | `apyx-exec` | `apyx.views.exec.stateView({ touch: false })` + `historyView()` | 实盘 `netPnlUsd` (`realizedPnlUsd`), `feesUsd` (`hedgeFeeUsd`), `grossPnlUsd`, `tradeCount`, `winRate` + `paperVsLive` (`observe` vs `live`) | `feesUsd` 仅计 Binance STRC 对冲手续费（CoW/Kyber 盈余/燃气内嵌成交价）；`fundingUsd`、`slippageUsd` 为 `null` |
 | `apyx-flash-loop` | `apyx.views.flashLoop.stateView()` + `historyView()` | 实盘 `netPnlUsd` (`realizedPnlUsdc`), `feesUsd` (`hedgeFeeUsdc`), `grossPnlUsd`, `tradeCount`, `winRate` + `paperVsLive` (`observe` vs `live`) | USDC 按 1:1 折算 USD；链上 ETH Gas 未折算并入 `feesUsd`；`fundingUsd`、`slippageUsd` 为 `null` |
 | `options` | `options.views.performance()` (`groups`) | `netPnlUsd` (`netPnl`), 开平仓/交割费完整时的 `feesUsd`/`grossPnlUsd`, `tradeCount`, `winRate` | 期权无永续资金费（`fundingUsd: null`），无滑点账本（`slippageUsd: null`），无模拟盘 |
-| `fundingbook` | `fundingbook.views.state()` (`book`) | `grossPnlUsd` (`realized`), `feesUsd` (`fees`), `fundingUsd` (`funding`), `netPnlUsd`, `tradeCount` (`rounds`) | `paperOnly: true`（纯模拟盘自开账累计，非按窗口切片），**不计入实盘合计**；滑点与手续费合并在 `feesUsd` |
-| `mev` | `mev.views.state()` (`transactions`, `opportunities`, `tokens`) | `grossPnlUsd` (`profitUsd`), WETH 现价可用时的 `feesUsd` (`(feeEth+bribeEth)*ethPrice`) 与 `netPnlUsd`, `paperVsLive` (`opportunities` vs `transactions`) | 无 WETH 现价时 `feesUsd`/`netPnlUsd` 为 `null`；`fundingUsd`、`slippageUsd` 为 `null` |
-| `dex-live` | DEX IPC `GET live` (`noFetch: true`) | `netPnlUsd`, `feesUsd` (`a.feesUsd + b.feesUsd`), `grossPnlUsd`, `tradeCount`, `winRate` | `fundingUsd`、`slippageUsd` 为 `null`；`tradedMore=true` 时标明截断 |
+| `fundingbook` | `fundingbook.views.state()` (`book`, `rounds[]`) | `grossPnlUsd` (`realized`), `feesUsd` (`fees`), `fundingUsd` (`funding`), `netPnlUsd`, `tradeCount` (`rounds.length`) | `paperOnly: true`（纯模拟盘自开账累计，非按窗口切片），**不计入实盘合计**；滑点与手续费合并在 `feesUsd` |
+| `mev` | `mev.views.state()` (`transactions`, `opportunities`, `tokens`) | 成功交易 `tx.profitUsd` 链上已扣 `bribeEth`，按 `gross = profitUsd + bribeEth*px`、`fees = (feeEth + bribeEth)*px`、`net = profitUsd - feeEth*px` 保持 `gross - fees === net`（`reverted` 记 `gross=0, fees=feeEth*px, net=-fees`）；`paperVsLive` (`opportunities` vs `transactions`) | 无 WETH 现价时无法折算非零 Gas/Bribe，对应金额项为 `null`；`fundingUsd`、`slippageUsd` 为 `null` |
+| `dex-live` | DEX IPC `GET live` (`noFetch: true`) | 按 `id` 合并去重 `trades` 与 `tradedMore: LivePosition[]` 并剔除零成交 `not_filled` 记录，输出 `netPnlUsd`, `feesUsd` (`a.feesUsd + b.feesUsd`), `grossPnlUsd`, `tradeCount`, `winRate` | `fundingUsd`、`slippageUsd` 为 `null`；当 `totals.trades` 大于视图保留数（最多 50 笔有成交）时标明截断 |
 | `dex-scalp` | DEX IPC `GET scalp/profit?hours=<h>&points=0` | `grossPnlUsd`, `feesUsd`（扣返佣净费）, `netPnlUsd`, `tradeCount`, `winRate` | `fundingUsd`、`slippageUsd` 为 `null`；`all` 传 `hours=0` 查全量保留窗口（最多 90 天）；`scalp/telemetry` 最多保留 14 天（336h） |
 | `dex-maker` | DEX IPC `GET maker` (`trades`) | 实盘 `grossPnlUsd`, `feesUsd`, `netPnlUsd`, `tradeCount`, `winRate` + `paperVsLive` (`observe` vs `live`) | `fundingUsd`、`slippageUsd` 为 `null` |
 

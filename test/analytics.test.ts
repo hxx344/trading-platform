@@ -126,7 +126,8 @@ test('策略级 PnL 归因：按真实账本字段聚合，未记录分项诚实
       job: {
         id: 'cx-1',
         status: 'completed',
-        done: 4,
+        done: '20',
+        batches: 4,
         createdAt: NOW_MS - DAY_MS,
         updatedAt: NOW_MS - DAY_MS,
         lastOrders: [
@@ -152,15 +153,15 @@ test('策略级 PnL 归因：按真实账本字段聚合，未记录分项诚实
     exdivArb: {
       state: () => ({
         positions: [
-          { id: 'ex-1', mode: 'live', status: 'closed', openedAt: NOW_MS - 3 * DAY_MS, closedAt: NOW_MS - 2 * DAY_MS, realizedPnlUsd: 80.0 },
+          { id: 'ex-1', mode: 'live', status: 'closed', openedAt: NOW_MS - 3 * DAY_MS, closedAt: NOW_MS - 2 * DAY_MS, realizedPnlUsd: 86.0 },
           { id: 'ex-s1', mode: 'shadow', status: 'closed', openedAt: NOW_MS - 3 * DAY_MS, closedAt: NOW_MS - 2 * DAY_MS, realizedPnlUsd: 95.0 },
         ],
         recentJobs: [
           {
             id: 'exj-1', positionId: 'ex-1', status: 'completed', createdAt: NOW_MS - 2 * DAY_MS,
             legs: [
-              { filledQty: 10, feeUsd: 3.5, status: 'filled' },
-              { filledQty: 10, feeUsd: 2.5, status: 'filled' },
+              { filledQty: '10', feeUsd: 3.5, status: 'filled' },
+              { filledQty: '10', feeUsd: 2.5, status: 'filled' },
             ],
           },
         ],
@@ -195,7 +196,7 @@ test('策略级 PnL 归因：按真实账本字段聚合，未记录分项诚实
     },
     fundingbookState: () => ({
       running: true,
-      rounds: 12,
+      rounds: Array.from({ length: 12 }, (_, i) => ({ id: i + 1, at: NOW_MS - i * 3_600_000 })),
       book: { startedAt: NOW_MS - 10 * DAY_MS, initialCapital: 10_000, realized: 20, funding: 150, fees: 15 },
     }),
     mevState: () => ({
@@ -211,9 +212,14 @@ test('策略级 PnL 归因：按真实账本字段聚合，未记录分项诚实
     }),
     dex: {
       readLive: async () => ({
-        tradedMore: false,
+        totals: { trades: 2, netUsd: 33.0, wins: 2 },
         trades: [
-          { openedAt: NOW_MS - 2 * DAY_MS, closedAt: NOW_MS - DAY_MS, netUsd: 33.0, a: { feesUsd: 1.5 }, b: { feesUsd: 1.5 } },
+          { id: 'dl-0', state: 'not_filled', openedAt: NOW_MS - DAY_MS, closedAt: NOW_MS - DAY_MS, netUsd: null, a: { qty: 0, feesUsd: 0 }, b: { qty: 0, feesUsd: 0 } },
+          { id: 'dl-1', state: 'closed', openedAt: NOW_MS - 2 * DAY_MS, closedAt: NOW_MS - DAY_MS, netUsd: 20.0, a: { qty: 1, feesUsd: 1.0 }, b: { qty: 1, feesUsd: 1.0 } },
+        ],
+        tradedMore: [
+          { id: 'dl-1', state: 'closed', openedAt: NOW_MS - 2 * DAY_MS, closedAt: NOW_MS - DAY_MS, netUsd: 20.0, a: { qty: 1, feesUsd: 1.0 }, b: { qty: 1, feesUsd: 1.0 } },
+          { id: 'dl-2', state: 'closed', openedAt: NOW_MS - 3 * DAY_MS, closedAt: NOW_MS - 2 * DAY_MS, netUsd: 13.0, a: { qty: 1, feesUsd: 0.5 }, b: { qty: 1, feesUsd: 0.5 } },
         ],
       }),
       readScalpProfit: async () => ({
@@ -269,11 +275,13 @@ test('策略级 PnL 归因：按真实账本字段聚合，未记录分项诚实
   assert.equal(wick.paperVsLive?.liveNetPnlUsd, 40);
   assert.equal(wick.paperVsLive?.deltaUsd, 10);
 
-  // ExDiv Arb：fees=6, gross=86, net=80, paperVsLive delta = -15
+  // ExDiv Arb：realizedPnlUsd=86 为未扣手续费毛盈亏，扣逐腿 feeUsd(6) 得 net=80，paperVsLive delta = 80 - 95 = -15
   const exdiv = byMod.get('exdiv-arb')!;
   assert.equal(exdiv.feesUsd, 6);
   assert.equal(exdiv.grossPnlUsd, 86);
   assert.equal(exdiv.netPnlUsd, 80);
+  assert.equal(exdiv.winCount, 1);
+  assert.equal(exdiv.winRate, 1);
   assert.equal(exdiv.paperVsLive?.deltaUsd, -15);
 
   // Apyx Exec & Flash-Loop
@@ -288,27 +296,38 @@ test('策略级 PnL 归因：按真实账本字段聚合，未记录分项诚实
   assert.equal(opt.grossPnlUsd, 120);
   assert.equal(opt.netPnlUsd, 112);
 
-  // MEV: 25 - (0.003 * 3000 = 9) = 16
+  // MEV: profitUsd=25 已扣 bribe($6)，还原 gross=25+6=31，fees=gas($3)+bribe($6)=9，net=25-3=22（gross-fees===net）
   const mev = byMod.get('mev')!;
-  assert.equal(mev.grossPnlUsd, 25);
+  assert.equal(mev.grossPnlUsd, 31);
   assert.equal(mev.feesUsd, 9);
-  assert.equal(mev.netPnlUsd, 16);
+  assert.equal(mev.netPnlUsd, 22);
+  assert.equal(mev.grossPnlUsd! - mev.feesUsd!, mev.netPnlUsd);
   assert.equal(mev.paperVsLive?.paperNetPnlUsd, 40);
-  assert.equal(mev.paperVsLive?.deltaUsd, -24);
+  assert.equal(mev.paperVsLive?.deltaUsd, -18);
 
-  // FundingBook：纯模拟盘（net = 20 + 150 - 15 = 155），严禁混入实盘 totals
+  // FundingBook：rounds 数组长度为 12；纯模拟盘（net = 20 + 150 - 15 = 155），严禁混入实盘 totals
   const fb = byMod.get('fundingbook')!;
   assert.equal(fb.paperOnly, true);
+  assert.equal(fb.tradeCount, 12);
+  assert.equal(fb.paperVsLive?.paperTradeCount, 12);
   assert.equal(fb.netPnlUsd, 155);
   assert.deepEqual(report.totals.excludedPaperModules, ['fundingbook']);
+
+  // DEX Live：合并去重 trades 与 tradedMore，剔除零成交 not_filled（计 2 笔而非 3 笔）
+  const dexLive = byMod.get('dex-live')!;
+  assert.equal(dexLive.tradeCount, 2);
+  assert.equal(dexLive.grossPnlUsd, 36);
+  assert.equal(dexLive.feesUsd, 3);
+  assert.equal(dexLive.netPnlUsd, 33);
+  assert.equal(dexLive.dataQuality, 'complete');
 
   // DEX Maker 只有观察盘：live net 诚实为 null，paperVsLive 保留观察盘 11
   const maker = byMod.get('dex-maker')!;
   assert.equal(maker.netPnlUsd, null);
   assert.equal(maker.paperVsLive?.paperNetPnlUsd, 11);
 
-  // 实盘净盈亏合计 = oil(124) + wick(40) + exdiv(80) + apyxExec(45) + apyxFl(28) + opt(112) + mev(16) + dexLive(33) + dexScalp(50) = 528
-  assert.equal(report.totals.netPnlUsd, 528);
+  // 实盘净盈亏合计 = oil(124) + wick(40) + exdiv(80) + apyxExec(45) + apyxFl(28) + opt(112) + mev(22) + dexLive(33) + dexScalp(50) = 534
+  assert.equal(report.totals.netPnlUsd, 534);
   // 所有模块均无美元滑点账本 -> totals.slippageUsd 必须为 null，绝不能填 0
   assert.equal(report.totals.slippageUsd, null);
 });
@@ -634,7 +653,7 @@ test('多页历史翻页与 DEX 窗口上限：兼容 cex-wick/apyx-flash-loop �
       },
     },
     dex: {
-      readLive: async () => ({ trades: [], tradedMore: false }),
+      readLive: async () => ({ trades: [], tradedMore: [] }),
       readScalpProfit: async hours => {
         seenScalpProfitHours = hours;
         return { summary: { trades: 0, wins: 0, losses: 0, winRate: null, grossUsd: 0, feesUsd: 0, netUsd: 0 } };
@@ -663,7 +682,7 @@ test('HTTP 权限与零外网请求：401 未登录、全 scope 只读令牌一�
   const analytics = openAnalytics({
     now: () => NOW_MS,
     asset: {
-      history: () => ({
+      history: async () => ({
         imported: true,
         dataKind: 'personal',
         today: '2026-12-18',
@@ -817,4 +836,285 @@ test('HTTP 权限与零外网请求：401 未登录、全 scope 只读令牌一�
     const res = await fetch(`${baseUrl}${bad}`, { headers: { cookie } });
     assert.equal(res.status, 400, `${bad} 应返回 400`);
   }
+});
+
+test('回归[P1-1/P2-2]：异步 asset.history() 数值型 missingValues 标缺、异常降级，且 overview() 共享源单次去重', async () => {
+  let assetCalls = 0;
+  let crossExCalls = 0;
+  let wickStateCalls = 0;
+  let wickHistoryCalls = 0;
+  let exdivCalls = 0;
+  let mevCalls = 0;
+  let dexLiveCalls = 0;
+  let dexMakerCalls = 0;
+
+  const runtime = openAnalytics({
+    now: () => NOW_MS,
+    asset: {
+      history: async () => {
+        assetCalls += 1;
+        return {
+          imported: true,
+          dataKind: 'personal',
+          today: '2026-12-18',
+          trend: [
+            { id: 1, date: '2026-12-15', time: NOW_MS - 3 * DAY_MS, total: 10_000, withdrawn: 0, held: 10_000, adjusted: 10_000, missingValues: 0 },
+            { id: 2, date: '2026-12-16', time: NOW_MS - 2 * DAY_MS, total: 10_100, withdrawn: 0, held: 10_100, adjusted: 10_100, missingValues: 2 },
+            { id: 3, date: '2026-12-17', time: NOW_MS - DAY_MS, total: 10_050, withdrawn: 0, held: 10_050, adjusted: 10_050, missingValues: 0 },
+            { id: 4, date: '2026-12-18', time: NOW_MS, total: 10_200, withdrawn: 0, held: 10_200, adjusted: 10_200, missingValues: 0 },
+          ],
+        };
+      },
+    },
+    crossEx: () => ({
+      readonlyState: () => {
+        crossExCalls += 1;
+        return { configured: true, job: null };
+      },
+    }),
+    cexWick: {
+      views: {
+        state: () => {
+          wickStateCalls += 1;
+          return { status: 'running', mode: 'live', positions: [] };
+        },
+        history: () => {
+          wickHistoryCalls += 1;
+          return { items: [], hasMore: false, nextBefore: null };
+        },
+        telemetry: () => ({ hedgeCount: 0, recentSamples: [] }),
+      },
+    },
+    exdivArb: {
+      degradedReason: null,
+      engine: {
+        stateView: () => {
+          exdivCalls += 1;
+          return { positions: [], recentJobs: [] };
+        },
+      },
+    },
+    mev: {
+      views: {
+        state: () => {
+          mevCalls += 1;
+          return { mode: 'live', setup: { stage: 'ready', remote: false, error: null }, tokens: [], transactions: [], opportunities: [] };
+        },
+      },
+    },
+    dexForward: {
+      async page(req) {
+        assert.equal(req.noFetch, true, 'analytics 读 DEX IPC 必须带 noFetch=true');
+        if (req.path === 'live') {
+          dexLiveCalls += 1;
+          return { status: 200, body: { trades: [], tradedMore: [], positions: [], totals: { trades: 0 } } };
+        }
+        if (req.path === 'maker') {
+          dexMakerCalls += 1;
+          return { status: 200, body: { mode: 'observe', trades: [], recentOrders: [] } };
+        }
+        return { status: 200, body: { summary: { trades: 0 }, orders: [] } };
+      },
+    },
+  });
+
+  const ac = new AbortController();
+  const ov = await runtime.views.overview('30d', ac.signal);
+  assert.equal(assetCalls, 1);
+  assert.equal(ov.portfolio.imported, true);
+  assert.equal(ov.portfolio.available, true);
+  assert.equal(ov.portfolio.dataQuality.partial, true);
+  assert.equal(ov.portfolio.series.find(p => p.date === '2026-12-16')?.partial, true);
+  assert.equal(ov.portfolio.series.find(p => p.date === '2026-12-15')?.partial, false);
+  // 单次 overview() 中归因与执行质量共享底层本地源与 DEX live/maker IPC，各仅读取 1 次
+  assert.equal(crossExCalls, 1);
+  assert.equal(wickStateCalls, 1);
+  assert.equal(wickHistoryCalls, 1);
+  assert.equal(exdivCalls, 1);
+  assert.equal(mevCalls, 1);
+  assert.equal(dexLiveCalls, 1);
+  assert.equal(dexMakerCalls, 1);
+
+  // 异步 asset.history() 拒绝时须优雅降级，不触发未捕获异常
+  const broken = openAnalytics({
+    now: () => NOW_MS,
+    asset: {
+      history: async () => {
+        throw new Error('SQLITE_BUSY /var/lib/trading-platform/asset.sqlite');
+      },
+    },
+  });
+  const brokenOv = await broken.views.overview('7d', ac.signal);
+  assert.equal(brokenOv.portfolio.available, false);
+  assert.ok(brokenOv.portfolio.dataQuality.missingSources.includes('asset'));
+  assert.ok(!brokenOv.portfolio.dataQuality.notes.join(' ').includes('/var/lib/trading-platform/asset.sqlite'));
+});
+
+test('回归[P1-2/P1-6]：除息套利字符串 filledQty 扣费翻转净胜率，且缺费时诚实留空净盈亏', async () => {
+  // 1. 毛盈利 4、手续费 6 -> 扣费后净亏损 -2，净胜率必须为 0 而非按毛盈亏误算为 1
+  const lossReport = await collectPnlAttribution({
+    now: () => NOW_MS,
+    exdivArb: {
+      state: () => ({
+        positions: [
+          { id: 'ex-loss', mode: 'live', status: 'closed', openedAt: NOW_MS - 2 * DAY_MS, closedAt: NOW_MS - DAY_MS, realizedPnlUsd: 4.0 },
+        ],
+        recentJobs: [
+          {
+            id: 'exj-loss', positionId: 'ex-loss', status: 'completed', createdAt: NOW_MS - DAY_MS,
+            legs: [
+              { filledQty: '5', feeUsd: 3.5, status: 'filled' },
+              { filledQty: '5', feeUsd: 2.5, status: 'filled' },
+            ],
+          },
+        ],
+      }),
+    },
+  }, '30d');
+  const lossRow = lossReport.modules.find(m => m.module === 'exdiv-arb')!;
+  assert.equal(lossRow.grossPnlUsd, 4);
+  assert.equal(lossRow.feesUsd, 6);
+  assert.equal(lossRow.netPnlUsd, -2);
+  assert.equal(lossRow.winCount, 0);
+  assert.equal(lossRow.winRate, 0);
+  assert.equal(lossRow.dataQuality, 'complete');
+
+  // 2. 任一已成交腿缺少 feeUsd -> 仅输出毛盈亏，手续费/净盈亏/净胜率均诚实为 null
+  const missingFeeReport = await collectPnlAttribution({
+    now: () => NOW_MS,
+    exdivArb: {
+      state: () => ({
+        positions: [
+          { id: 'ex-nf', mode: 'live', status: 'closed', openedAt: NOW_MS - 2 * DAY_MS, closedAt: NOW_MS - DAY_MS, realizedPnlUsd: 10.0 },
+        ],
+        recentJobs: [
+          {
+            id: 'exj-nf', positionId: 'ex-nf', status: 'completed', createdAt: NOW_MS - DAY_MS,
+            legs: [
+              { filledQty: '3', feeUsd: 1.5, status: 'filled' },
+              { filledQty: '3', feeUsd: null, status: 'filled' },
+            ],
+          },
+        ],
+      }),
+    },
+  }, '30d');
+  const missingRow = missingFeeReport.modules.find(m => m.module === 'exdiv-arb')!;
+  assert.equal(missingRow.grossPnlUsd, 10);
+  assert.equal(missingRow.feesUsd, null);
+  assert.equal(missingRow.netPnlUsd, null);
+  assert.equal(missingRow.winCount, null);
+  assert.equal(missingRow.winRate, null);
+  assert.equal(missingRow.dataQuality, 'partial');
+});
+
+test('回归[P1-3]：DEX 实盘 tradedMore 数组截断识别与执行质量残腿分母剔除未成交', async () => {
+  const attr = await collectPnlAttribution({
+    now: () => NOW_MS,
+    dex: {
+      readLive: async () => ({
+        totals: { trades: 80, netUsd: 250, wins: 50 },
+        trades: [
+          { id: 'nf-1', state: 'not_filled', openedAt: NOW_MS - DAY_MS, closedAt: NOW_MS - DAY_MS, netUsd: null, a: { qty: 0, feesUsd: 0 }, b: { qty: 0, feesUsd: 0 } },
+          { id: 't-1', state: 'closed', openedAt: NOW_MS - DAY_MS, closedAt: NOW_MS - DAY_MS, netUsd: 15, a: { qty: 1, feesUsd: 1 }, b: { qty: 1, feesUsd: 1 } },
+        ],
+        tradedMore: [
+          { id: 't-2', state: 'closed', openedAt: NOW_MS - 2 * DAY_MS, closedAt: NOW_MS - 2 * DAY_MS, netUsd: 10, a: { qty: 1, feesUsd: 0.5 }, b: { qty: 1, feesUsd: 0.5 } },
+        ],
+      }),
+      readScalpProfit: async () => ({ summary: { trades: 0 } }),
+      readMaker: async () => ({ mode: 'observe', trades: [] }),
+    },
+  }, '30d');
+  const liveAttr = attr.modules.find(m => m.module === 'dex-live')!;
+  assert.equal(liveAttr.tradeCount, 2);
+  assert.equal(liveAttr.netPnlUsd, 25);
+  assert.equal(liveAttr.dataQuality, 'partial');
+  assert.match(liveAttr.notes.join(' '), /80/);
+
+  // 执行质量：合并 trades 与 tradedMore，且 residualLegRate 分母仅计实际成交持仓（排除 zero-fill not_filled）
+  const execWithHistory = await collectExecutionQuality({
+    now: () => NOW_MS,
+    dex: {
+      readLive: async () => ({
+        trades: [
+          { id: 'nf-1', state: 'not_filled', closedAt: NOW_MS - DAY_MS, a: { qty: 0 }, b: { qty: 0 }, singleLeg: false, orders: [] },
+          { id: 'nf-2', state: 'not_filled', closedAt: NOW_MS - DAY_MS, a: { qty: 0 }, b: { qty: 0 }, singleLeg: false, orders: [] },
+          { id: 't-1', state: 'closed', closedAt: NOW_MS - DAY_MS, netUsd: 10, a: { qty: 1 }, b: { qty: 1 }, singleLeg: false, orders: [] },
+        ],
+        tradedMore: [
+          { id: 't-2', state: 'closed', closedAt: NOW_MS - 2 * DAY_MS, netUsd: -2, a: { qty: 1 }, b: { qty: 0 }, singleLeg: true, orders: [] },
+        ],
+        positions: [],
+        outcomes: { total: { traded: 2, notFilled: 2, other: 0, singleLeg: 1 } },
+      }),
+      readScalpTelemetry: async () => ({ summary: { sent: 0 }, orders: [] }),
+      readMaker: async () => ({ mode: 'observe', funnel: { submitted: 0, placed: 0, filledNormal: 0, filledDuringCancel: 0 }, recentOrders: [] }),
+    },
+  }, '30d');
+  const liveExecHist = execWithHistory.modules.find(m => m.module === 'dex-live')!;
+  assert.equal(liveExecHist.residualLegRate, 0.5);
+
+  // 执行质量回退 outcomes.total 时：singleLeg 为 traded 子集，不重复计入 outTotal
+  const execOutcomes = await collectExecutionQuality({
+    now: () => NOW_MS,
+    dex: {
+      readLive: async () => ({
+        trades: [],
+        tradedMore: [],
+        positions: [],
+        outcomes: { total: { traded: 8, notFilled: 2, other: 0, singleLeg: 2 } },
+      }),
+      readScalpTelemetry: async () => ({ summary: { sent: 0 }, orders: [] }),
+      readMaker: async () => ({ mode: 'observe', funnel: { submitted: 0, placed: 0, filledNormal: 0, filledDuringCancel: 0 }, recentOrders: [] }),
+    },
+  }, '30d');
+  const liveExecOut = execOutcomes.modules.find(m => m.module === 'dex-live')!;
+  assert.equal(liveExecOut.fillRate, 0.8);
+  assert.equal(liveExecOut.residualLegRate, 0.25);
+});
+
+test('回归[P1-7]：MEV 成功含贿赂不重复扣减、回滚扣 Gas 计负收益，且缺 WETH 现价留空', async () => {
+  const mixed = await collectPnlAttribution({
+    now: () => NOW_MS,
+    mevState: () => ({
+      mode: 'live',
+      setup: { stage: 'ready', remote: false, error: null },
+      tokens: [{ symbol: 'WETH', priceUsd: 3000 }],
+      transactions: [
+        // success: profitUsd=10 已扣 bribe($6) -> gross=16, fees=gas($3)+bribe($6)=9, net=10-3=7
+        { createdAt: NOW_MS - 2 * DAY_MS, settledAt: NOW_MS - 2 * DAY_MS, status: 'success', profitUsd: 10, feeEth: 0.001, bribeEth: 0.002 },
+        // reverted: gross=0, fees=gas($3)=3, net=-3
+        { createdAt: NOW_MS - DAY_MS, settledAt: NOW_MS - DAY_MS, status: 'reverted', profitUsd: null, feeEth: 0.001, bribeEth: 0 },
+      ],
+      opportunities: [],
+    }),
+  }, '30d');
+  const mevRow = mixed.modules.find(m => m.module === 'mev')!;
+  assert.equal(mevRow.grossPnlUsd, 16);
+  assert.equal(mevRow.feesUsd, 12);
+  assert.equal(mevRow.netPnlUsd, 4);
+  assert.equal(mevRow.grossPnlUsd! - mevRow.feesUsd!, mevRow.netPnlUsd);
+  assert.equal(mevRow.winCount, 1);
+  assert.equal(mevRow.winRate, 0.5);
+
+  // 缺 WETH 现价且有非零 bribeEth -> gross/fees/net 均诚实为 null
+  const noPx = await collectPnlAttribution({
+    now: () => NOW_MS,
+    mevState: () => ({
+      mode: 'live',
+      setup: { stage: 'ready', remote: false, error: null },
+      tokens: [],
+      transactions: [
+        { createdAt: NOW_MS - DAY_MS, settledAt: NOW_MS - DAY_MS, status: 'success', profitUsd: 10, feeEth: 0.001, bribeEth: 0.002 },
+      ],
+      opportunities: [],
+    }),
+  }, '30d');
+  const noPxRow = noPx.modules.find(m => m.module === 'mev')!;
+  assert.equal(noPxRow.grossPnlUsd, null);
+  assert.equal(noPxRow.feesUsd, null);
+  assert.equal(noPxRow.netPnlUsd, null);
+  assert.equal(noPxRow.winCount, null);
+  assert.equal(noPxRow.winRate, null);
 });

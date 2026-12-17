@@ -55,7 +55,8 @@ function parseTrendPoints(raw: unknown): RawTrendPoint[] {
     const adjusted = finiteNum(item.adjusted);
     if (!date || time === null || adjusted === null) continue;
     const held = finiteNum(item.held);
-    const partial = item.partial === true || item.missingValues === true;
+    const missingCount = finiteNum(item.missingValues);
+    const partial = item.partial === true || (missingCount !== null && missingCount > 0) || item.missingValues === true;
     const prev = byDate.get(date);
     if (!prev || time >= prev.time) {
       byDate.set(date, { date, time, adjusted, held, partial });

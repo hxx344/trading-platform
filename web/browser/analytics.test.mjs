@@ -56,7 +56,7 @@ function buildAnalyticsFixture() {
     now: () => NOW_MS,
     storeDb: store.db,
     asset: {
-      history: () => ({
+      history: async () => ({
         imported: true,
         dataKind: 'personal',
         today: '2026-12-18',
@@ -160,7 +160,7 @@ function buildAnalyticsFixture() {
       views: {
         state: () => ({
           running: true,
-          rounds: 24,
+          rounds: Array.from({ length: 24 }, (_, idx) => ({ id: idx + 1, at: NOW_MS - idx * 3_600_000 })),
           book: { startedAt: NOW_MS - 20 * DAY_MS, initialCapital: 25_000, realized: 45, funding: 380, fees: 28 },
         }),
       },
@@ -169,10 +169,12 @@ function buildAnalyticsFixture() {
       views: {
         state: () => ({
           mode: 'live',
+          setup: { stage: 'ready', remote: false, error: null },
           tokens: [{ symbol: 'WETH', priceUsd: 3_200 }],
           builders: [{ avgLatencyMs: 64 }],
           transactions: [
-            { createdAt: NOW_MS - 2 * DAY_MS, settledAt: NOW_MS - 2 * DAY_MS, status: 'success', profitUsd: 140, feeEth: 0.004, bribeEth: 0.006 },
+            // profitUsd=120.8 已扣 bribeEth=0.006*3200=19.2 -> gross=140, fees=(0.004+0.006)*3200=32, net=120.8-12.8=108
+            { createdAt: NOW_MS - 2 * DAY_MS, settledAt: NOW_MS - 2 * DAY_MS, status: 'success', profitUsd: 120.8, feeEth: 0.004, bribeEth: 0.006 },
           ],
           opportunities: [
             { at: NOW_MS - 2 * DAY_MS, netUsd: 165, outcome: 'observed' },

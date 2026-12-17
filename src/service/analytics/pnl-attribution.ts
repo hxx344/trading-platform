@@ -38,6 +38,7 @@ export interface PnlAttributionCollectors {
   now?: () => number;
   ipcTimeoutMs?: number;
   storeDb?: DatabaseSync | null;
+  readLegs?: ((windowStartMs: number | null) => LegsWindowSnapshot) | null;
   oilEnabled?: boolean;
   oilPnl?: ((range: '7d' | '30d' | '90d') => unknown) | null;
   hynixEnabled?: boolean;
@@ -335,13 +336,14 @@ function collectCrossExAttribution(
   const job = isObj(raw.job) ? raw.job : null;
   let tradeCount: number | null = 0;
   let feesUsd: number | null = null;
-  const notes = ['CrossEx 本地仅保留当前任务与最近委托摘要，不含跨周期已实现盈亏与资金费账本'];
+  const notes = ['CrossEx 本地仅保留当前任务与最近委托摘要（tradeCount 为当前任务已完成批次数 job.batches），不含跨周期已实现盈亏与资金费账本'];
 
   if (job) {
     const jobAt = finiteNum(job.updatedAt) ?? finiteNum(job.createdAt);
     if (inWindow(jobAt, windowStartMs)) {
-      const done = finiteNum(job.done);
-      tradeCount = done !== null ? done : null;
+      // src/crossex/types.ts: Job.done 为已完成股数字符串，Job.batches 为已执行批次数
+      const batches = finiteNum(job.batches);
+      tradeCount = batches !== null ? batches : null;
       const lastOrders = Array.isArray(job.lastOrders) ? job.lastOrders.filter(isObj) : [];
       const filledOrders = lastOrders.filter(o => (parseDecimalNum(o.filled) ?? 0) > 0 && inWindow(finiteNum(o.at) ?? jobAt, windowStartMs));
       if (filledOrders.length > 0) {
@@ -552,13 +554,13 @@ function collectExDivAttribution(
   const positions = Array.isArray(raw.positions) ? raw.positions.filter(isObj) : [];
   const jobs = Array.isArray(raw.recentJobs) ? raw.recentJobs.filter(isObj) : [];
 
-  // 汇总每个 positionId 在 recentJobs 中的明确手续费
+  // 汇总每个 positionId 在 recentJobs 中的明确手续费（src/exdiv-arb/types.ts: ExDivJobLeg.filledQty 为十进制字符串）
   const feeByPosition = new Map<string, { feeUsd: number; complete: boolean }>();
   for (const job of jobs) {
     const posId = strOrNull(job.positionId);
     if (!posId) continue;
     const legs = Array.isArray(job.legs) ? job.legs.filter(isObj) : [];
-    const filledLegs = legs.filter(l => (finiteNum(l.filledQty) ?? 0) > 0);
+    const filledLegs = legs.filter(l => (parseDecimalNum(l.filledQty) ?? 0) > 0);
     if (filledLegs.length === 0) continue;
     const cur = feeByPosition.get(posId) ?? { feeUsd: 0, complete: true };
     for (const leg of filledLegs) {
@@ -572,16 +574,17 @@ function collectExDivAttribution(
     feeByPosition.set(posId, cur);
   }
 
+  // src/exdiv-arb/executor.ts: pos.realizedPnlUsd 为两腿价差（+模拟分红）的未扣手续费毛盈亏
   let liveCount = 0;
   let livePriced = 0;
-  let liveNet = 0;
-  let liveWins = 0;
+  let liveGross = 0;
   let liveFeesSum = 0;
   let liveFeesComplete = true;
+  const livePosGrossAndFee: Array<{ gross: number; fee: number | null }> = [];
 
   let shadowCount = 0;
   let shadowPriced = 0;
-  let shadowNet = 0;
+  let shadowGross = 0;
 
   for (const pos of positions) {
     if (pos.status !== 'closed') continue;
@@ -593,35 +596,42 @@ function collectExDivAttribution(
       shadowCount += 1;
       if (realized !== null) {
         shadowPriced += 1;
-        shadowNet += realized;
+        shadowGross += realized;
       }
       continue;
     }
     if (mode === 'live') {
       liveCount += 1;
-      if (realized !== null) {
-        livePriced += 1;
-        liveNet += realized;
-        if (realized > 0) liveWins += 1;
-      }
       const posId = strOrNull(pos.id);
       const feeEntry = posId ? feeByPosition.get(posId) : undefined;
-      if (feeEntry && feeEntry.complete) {
-        liveFeesSum += feeEntry.feeUsd;
-      } else {
-        liveFeesComplete = false;
+      const posFee = feeEntry && feeEntry.complete ? feeEntry.feeUsd : null;
+      if (realized !== null) {
+        livePriced += 1;
+        liveGross += realized;
+        livePosGrossAndFee.push({ gross: realized, fee: posFee });
+        if (posFee !== null) {
+          liveFeesSum += posFee;
+        } else {
+          liveFeesComplete = false;
+        }
       }
     }
   }
 
   const hasLivePnl = livePriced > 0;
+  const grossPnlUsd = hasLivePnl ? round2(liveGross) : null;
   const feesUsd = hasLivePnl && liveFeesComplete ? round2(liveFeesSum) : null;
-  const grossPnlUsd = hasLivePnl && feesUsd !== null ? round2(liveNet + feesUsd) : null;
+  const netPnlUsd = hasLivePnl && feesUsd !== null ? round2(liveGross - feesUsd) : null;
+  let liveWins: number | null = null;
+  if (hasLivePnl && liveFeesComplete) {
+    liveWins = livePosGrossAndFee.filter(item => item.gross - (item.fee ?? 0) > 0).length;
+  }
+
   const notes: string[] = [
-    '除息套利已实现净盈亏来自本地平仓仓位；资金费与美元滑点未单独分项记账',
+    'pos.realizedPnlUsd 为两腿未扣手续费毛价差盈亏；净盈亏按逐腿实测 feeUsd 扣减得出，资金费与美元滑点未单独拆分',
   ];
   if (hasLivePnl && !liveFeesComplete) {
-    notes.push('部分平仓关联任务缺少完整逐腿 feeUsd，手续费与毛盈亏如实留空');
+    notes.push('部分实盘平仓关联任务缺少完整逐腿 feeUsd，手续费、净盈亏与净胜率如实留空（仅输出毛盈亏）');
   }
   if (liveCount === 0 && shadowCount > 0) {
     notes.push(`窗口内无实盘平仓（仅模拟盘有 ${shadowCount} 笔）`);
@@ -629,11 +639,11 @@ function collectExDivAttribution(
 
   const paperVsLive = (liveCount > 0 || shadowCount > 0)
     ? buildPaperVsLive({
-      paperNet: shadowPriced > 0 ? shadowNet : null,
-      liveNet: hasLivePnl ? liveNet : null,
+      paperNet: shadowPriced > 0 ? shadowGross : null,
+      liveNet: netPnlUsd,
       paperCount: shadowCount,
       liveCount,
-      note: '实盘（live）对比模拟盘（shadow）窗口内已平仓净盈亏',
+      note: '实盘扣费后净盈亏对比模拟盘（shadow）已平仓收益（shadow 账本未扣逐腿手续费）',
     })
     : null;
 
@@ -647,10 +657,10 @@ function collectExDivAttribution(
     feesUsd,
     fundingUsd: null,
     slippageUsd: null,
-    netPnlUsd: hasLivePnl ? round2(liveNet) : null,
+    netPnlUsd,
     tradeCount: liveCount,
-    winCount: hasLivePnl ? liveWins : null,
-    winRate: hasLivePnl ? round4(liveWins / livePriced) : null,
+    winCount: liveWins,
+    winRate: liveWins !== null && livePriced > 0 ? round4(liveWins / livePriced) : null,
     paperVsLive,
     dataQuality: hasLivePnl && liveFeesComplete && livePriced === liveCount ? 'complete' : 'partial',
     notes,
@@ -1013,7 +1023,8 @@ function collectFundingBookAttribution(
   const realized = finiteNum(book.realized);
   const funding = finiteNum(book.funding);
   const fees = finiteNum(book.fees);
-  const rounds = finiteNum(raw.rounds);
+  // src/fundingbook/views.ts: StateView.rounds 为轮次摘要数组
+  const rounds = Array.isArray(raw.rounds) ? raw.rounds.length : null;
   const net = realized !== null && funding !== null && fees !== null
     ? round2(realized + funding - fees)
     : null;
@@ -1089,10 +1100,18 @@ function collectMevAttribution(
   const txs = Array.isArray(raw.transactions) ? raw.transactions.filter(isObj) : [];
   const opps = Array.isArray(raw.opportunities) ? raw.opportunities.filter(isObj) : [];
 
+  // contracts/MevExecutor.sol + src/mev/engine.ts:
+  // 成功交易的 tx.profitUsd 为链上已扣 bribeEth 后的归 owner 净利（尚未扣 operator Gas feeEth）。
+  // 为保持 gross - fees === net 恒等式：
+  //   success: gross = profitUsd + bribeEth*px, fees = (feeEth + bribeEth)*px, net = profitUsd - feeEth*px
+  //   reverted: gross = 0, fees = feeEth*px, net = -feeEth*px
   let liveCount = 0;
   let grossSum = 0;
-  let totalEthCost = 0;
+  let feesSum = 0;
+  let netSum = 0;
   let allGrossKnown = true;
+  let allFeesKnown = true;
+  let allNetKnown = true;
   let wins = 0;
   let winsMeasurable = true;
 
@@ -1103,21 +1122,52 @@ function collectMevAttribution(
     const ts = finiteNum(tx.settledAt) ?? finiteNum(tx.createdAt);
     if (!inWindow(ts, windowStartMs)) continue;
     liveCount += 1;
-    const profit = status === 'success' ? finiteNum(tx.profitUsd) : 0;
-    if (profit === null) {
-      allGrossKnown = false;
-    } else {
-      grossSum += profit;
-    }
-    const feeEth = parseDecimalNum(tx.feeEth) ?? 0;
-    const bribeEth = parseDecimalNum(tx.bribeEth) ?? 0;
-    const txEthCost = Math.abs(feeEth) + Math.abs(bribeEth);
-    totalEthCost += txEthCost;
 
-    if (profit !== null && (txEthCost === 0 || ethPriceUsd !== null)) {
-      const txNet = profit - txEthCost * (ethPriceUsd ?? 0);
+    const feeEth = Math.abs(parseDecimalNum(tx.feeEth) ?? 0);
+    const bribeEth = status === 'success' ? Math.abs(parseDecimalNum(tx.bribeEth) ?? 0) : 0;
+    const feeUsd = feeEth === 0 ? 0 : (ethPriceUsd !== null ? feeEth * ethPriceUsd : null);
+    const bribeUsd = bribeEth === 0 ? 0 : (ethPriceUsd !== null ? bribeEth * ethPriceUsd : null);
+
+    if (status === 'reverted') {
+      if (feeUsd !== null) {
+        feesSum += feeUsd;
+        netSum -= feeUsd;
+      } else {
+        allFeesKnown = false;
+        allNetKnown = false;
+      }
+      continue;
+    }
+
+    const profitAfterBribe = finiteNum(tx.profitUsd);
+    if (profitAfterBribe === null) {
+      allGrossKnown = false;
+      allNetKnown = false;
+      winsMeasurable = false;
+      if (feeUsd !== null && bribeUsd !== null) {
+        feesSum += feeUsd + bribeUsd;
+      } else {
+        allFeesKnown = false;
+      }
+      continue;
+    }
+
+    if (bribeUsd !== null) {
+      grossSum += profitAfterBribe + bribeUsd;
+    } else {
+      allGrossKnown = false;
+    }
+    if (feeUsd !== null && bribeUsd !== null) {
+      feesSum += feeUsd + bribeUsd;
+    } else {
+      allFeesKnown = false;
+    }
+    if (feeUsd !== null) {
+      const txNet = profitAfterBribe - feeUsd;
+      netSum += txNet;
       if (txNet > 0) wins += 1;
     } else {
+      allNetKnown = false;
       winsMeasurable = false;
     }
   }
@@ -1137,16 +1187,15 @@ function collectMevAttribution(
   }
 
   const hasLive = liveCount > 0;
-  const feesKnown = !hasLive || totalEthCost === 0 || ethPriceUsd !== null;
-  const feesUsd = hasLive && feesKnown ? round2(totalEthCost * (ethPriceUsd ?? 0)) : null;
+  const feesUsd = hasLive && allFeesKnown ? round2(feesSum) : null;
   const grossPnlUsd = hasLive && allGrossKnown ? round2(grossSum) : null;
-  const netPnlUsd = grossPnlUsd !== null && feesUsd !== null ? round2(grossPnlUsd - feesUsd) : null;
+  const netPnlUsd = hasLive && allNetKnown ? round2(netSum) : null;
 
   const notes: string[] = [
-    '仅统计近期已落盘交易明细（transactions）；Gas 与 Builder 贿赂按 WETH 现价折算为 feesUsd；链上原子套利无资金费与独立滑点账本',
+    '仅统计近期已落盘交易明细（transactions）；成功交易 profitUsd 链上已扣贿赂，按 gross=profit+bribe、fees=gas+bribe、net=profit-gas 还原恒等式；无资金费与独立滑点账本',
   ];
-  if (hasLive && !feesKnown) {
-    notes.push('缺少 WETH 美元现价，无法将链上 Gas/Bribe（ETH）折算为美元，feesUsd 与 netPnlUsd 留空');
+  if (hasLive && (!allFeesKnown || !allNetKnown || !allGrossKnown)) {
+    notes.push('缺少 WETH 美元现价或利润明细，无法完整折算链上 Gas/Bribe（ETH），相关金额项如实留空');
   }
   if (!hasLive && obsCount > 0) {
     notes.push(`窗口内无实盘上链交易（仅观察模式发现 ${obsCount} 笔机会）`);
@@ -1208,7 +1257,7 @@ async function collectDexAttributionRows(
 
   const rows: StrategyAttributionRow[] = [];
 
-  // 1. dex-live
+  // 1. dex-live（src/varlighter/views.ts: trades 含未成交记录，tradedMore 为更早有成交持仓 LivePosition[]）
   if (liveRes.status === 'rejected') {
     missingSources.push('dex-live');
     rows.push(emptyRow('dex-live', 'DEX 价差实盘', '#/varlighter', true, false, 'unavailable', [
@@ -1221,8 +1270,31 @@ async function collectDexAttributionRows(
     ]));
   } else {
     const raw = liveRes.value;
-    const trades = Array.isArray(raw.trades) ? raw.trades.filter(isObj) : [];
-    const tradedMore = raw.tradedMore === true;
+    const rawTrades = Array.isArray(raw.trades) ? raw.trades.filter(isObj) : [];
+    const rawMore = Array.isArray(raw.tradedMore) ? raw.tradedMore.filter(isObj) : [];
+    const merged: JsonObj[] = [];
+    const seenIds = new Set<string>();
+    for (const item of [...rawTrades, ...rawMore]) {
+      const id = strOrNull(item.id);
+      if (id) {
+        if (seenIds.has(id)) continue;
+        seenIds.add(id);
+      }
+      merged.push(item);
+    }
+
+    const isTraded = (tr: JsonObj): boolean => {
+      const legA = isObj(tr.a) ? tr.a : null;
+      const legB = isObj(tr.b) ? tr.b : null;
+      const qtyA = legA ? (finiteNum(legA.qty) ?? 0) : 0;
+      const qtyB = legB ? (finiteNum(legB.qty) ?? 0) : 0;
+      return qtyA > 0 || qtyB > 0 || finiteNum(tr.netUsd) !== null;
+    };
+
+    const allTraded = merged.filter(isTraded);
+    const totalTradedAllTime = isObj(raw.totals) ? finiteNum(raw.totals.trades) : null;
+    const mayBeTruncated = totalTradedAllTime !== null && totalTradedAllTime > allTraded.length;
+
     let count = 0;
     let priced = 0;
     let netSum = 0;
@@ -1230,7 +1302,7 @@ async function collectDexAttributionRows(
     let allFeesKnown = true;
     let wins = 0;
 
-    for (const tr of trades) {
+    for (const tr of allTraded) {
       const ts = finiteNum(tr.closedAt) ?? finiteNum(tr.openedAt);
       if (!inWindow(ts, windowStartMs)) continue;
       count += 1;
@@ -1254,8 +1326,10 @@ async function collectDexAttributionRows(
     const hasPnl = priced > 0;
     const feesUsd = hasPnl && allFeesKnown ? round2(feeSum) : null;
     const grossPnlUsd = hasPnl && feesUsd !== null ? round2(netSum + feesUsd) : null;
-    const notes = ['经本地 DEX IPC 只读读取；资金费与美元滑点未单独拆分（滑点 bps 见执行质量）'];
-    if (tradedMore) notes.push('DEX 实盘 trades 视图仅包含最近保留页（tradedMore=true），长窗口可能截断');
+    const notes = ['经本地 DEX IPC 合并去重 trades 与 tradedMore（仅计有成交持仓，剔除未成交记录）；资金费与美元滑点未单独拆分'];
+    if (mayBeTruncated) {
+      notes.push(`DEX 实盘视图最多保留最近 50 笔有成交持仓（累计 ${totalTradedAllTime} 笔），长窗口可能截断`);
+    }
     rows.push({
       module: 'dex-live',
       label: 'DEX 价差实盘',
@@ -1271,7 +1345,7 @@ async function collectDexAttributionRows(
       winCount: hasPnl ? wins : null,
       winRate: hasPnl ? round4(wins / priced) : null,
       paperVsLive: null,
-      dataQuality: tradedMore || !allFeesKnown || priced < count ? 'partial' : 'complete',
+      dataQuality: mayBeTruncated || !allFeesKnown || priced < count ? 'partial' : 'complete',
       notes,
     });
   }
@@ -1512,7 +1586,14 @@ export async function collectPnlAttribution(
   const topNotes: string[] = [];
 
   let legsSnapshot: LegsWindowSnapshot | null = null;
-  if (collectors.storeDb) {
+  if (collectors.readLegs) {
+    try {
+      legsSnapshot = collectors.readLegs(windowStartMs);
+    } catch (error) {
+      missingSources.push('executor-store');
+      topNotes.push(`双腿执行库只读读取失败：${errorSummary(error)}`);
+    }
+  } else if (collectors.storeDb) {
     try {
       legsSnapshot = readLegsWindow(collectors.storeDb, windowStartMs);
     } catch (error) {

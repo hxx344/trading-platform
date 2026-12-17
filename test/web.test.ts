@@ -62,18 +62,18 @@ test('页面文件：仓库里的构建产物能通过同一检查', { skip: exi
   assert.doesNotThrow(() => checkIndexHtml(app.index.toString('utf8')));
 });
 
-test('页面文件：资源数量达到 192 上限可加载，超过上限时拒绝', () => {
+test('页面文件：资源数量达到 256 上限可加载，超过上限时拒绝', () => {
   const okDir = fixture(dir => {
-    for (let i = 0; i < 190; i++) writeFileSync(join(dir, 'assets', `extra-${i}.js`), '');
+    for (let i = 0; i < 254; i++) writeFileSync(join(dir, 'assets', `extra-${i}.js`), '');
   });
   try {
-    assert.equal(loadWebApp(okDir).assets.size, 192);
+    assert.equal(loadWebApp(okDir).assets.size, 256);
   } finally {
     rmSync(okDir, { recursive: true, force: true });
   }
   refused(dir => {
-    for (let i = 0; i < 191; i++) writeFileSync(join(dir, 'assets', `extra-${i}.js`), '');
-  }, /页面文件过多（193 个）/);
+    for (let i = 0; i < 255; i++) writeFileSync(join(dir, 'assets', `extra-${i}.js`), '');
+  }, /页面文件过多（257 个）/);
 });
 
 test('HTTP：构建出的页面与 /assets 须登录，页面 CSP 不放行内联脚本和样式', async () => {

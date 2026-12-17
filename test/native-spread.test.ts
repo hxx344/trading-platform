@@ -2045,6 +2045,33 @@ test('Variational 原生连接器：首腿与对冲开平、动态币种、未�
       assert.equal(job.legs[1].operation?.note, null);
     });
 
+    await t.test('Var 首腿先 pending 无成交量保号，转为无 filled_qty 的 rejected 后按零成交结案、零对冲并解锁', async () => {
+      positions.splice(0); fakeBn.net.set('KAITOUSDT', 0); history = () => [];
+      const rfqId = 'lead-rejected-slippage-rfq', before = marketCalls, hedgeBefore = fakeBn.orders.size;
+      receipt = () => ({ rfq_id: rfqId });
+      // Shape seen on the real account: status + qty + price, no cumulative amount or execution price.
+      const row = {
+        rfq_id: rfqId,
+        instrument: { underlying: 'KAITO', instrument_type: 'perpetual_future', settlement_asset: 'USDC' },
+        side: 'buy', qty: '10', price: '70.12', status: 'pending', updated_at: new Date(now).toISOString(),
+      };
+      history = q => q.get('rfq_id') === rfqId ? { result: [row], total: 1 } : { result: [], total: 0 };
+      const plan = await ex.nativePreview(leadTicket, SESSION);
+      const jobId = ex.confirm(confirm(plan.id), SESSION).job.id;
+      for (let i = 0; i < 10 && ex.jobView(jobId).legs[0].operation?.note == null; i++) { await ex.tick(); advance(1_000); }
+      const pending = ex.jobView(jobId);
+      assert.deepEqual([pending.locked, pending.legs[0].operation?.state, pending.legs[0].filledQuantity, fakeBn.orders.size],
+        [true, 'open', '0', hedgeBefore]);
+      assert.match(pending.legs[0].operation?.note ?? '', /缺少可核对的累计成交数量/);
+      Object.assign(row, { status: 'rejected', reject_reason: 'Max slippage exceeded', updated_at: new Date(now).toISOString() });
+      const job = await settle({ ex, advance } as Harness, jobId);
+      assert.deepEqual([job.locked, job.legs[0].operation?.state, job.legs[0].filledQuantity, job.legs[0].averagePrice,
+        job.legs[1].filledQuantity, job.legs[1].operation, marketCalls, fakeBn.orders.size],
+      [false, 'rejected', '0', null, '0', null, before + 1, hedgeBefore]);
+      assert.equal(job.legs[0].operation?.note, null);
+      assert.notEqual(job.status, 'attention');
+    });
+
     for (const foreign of [false, true]) {
       await t.test(foreign ? '对冲账户截然不同的同名字段保留外部委托拦截' : 'Var 对冲首单已补出双编号，活动视图短时只回 RFQ 编号仍能补余量', async () => {
         // Start each independent venue scenario flat after the preceding matched exposure.

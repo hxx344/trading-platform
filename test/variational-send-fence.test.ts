@@ -150,6 +150,9 @@ test('Variational 即时回执和原号查单以一致的累计数量证明成�
     { status: 'filled', qty: undefined, execution_price: '100' }, { status: 'filled', filled_qty: '', execution_price: '100' },
     { status: 'filled', quantity: '1', execution_price: '100' }, { status: 'canceled', filled_qty: '0', execution_price: '100' },
     { status: 'rejected', filled_qty: '1', execution_price: '100' },
+    // Only a raw `rejected` with no amount field at all is zero; damaged amounts and fill prices stay fail-closed.
+    { status: 'rejected', filled_qty: null }, { status: 'rejected', filled_qty: '' }, { status: 'rejected', executed_qty: 'bad' },
+    { status: 'rejected', execution_price: '100' }, { status: 'rejected', avg_price: '100', price: '100' },
     { status: 'cleared' }, { status: 'cleared', price: '' }, { status: 'cleared', price: null },
     { status: 'cleared', price: '0' }, { status: 'cleared', price: 0 }, { status: 'cleared', price: '-1' },
     { status: 'cleared', price: 'bad' }, { status: 'cleared', qty: undefined, price: '100' },
@@ -167,6 +170,10 @@ test('Variational 即时回执和原号查单以一致的累计数量证明成�
     [{ status: 'canceled', filled_qty: '0' }, '0', null, true],
     [{ status: 'canceled', filled_qty: '0', price: '100' }, '0', null, true],
     [{ status: 'expired', filledQty: 0 }, '0', null, true],
+    // Real Omni "Max slippage exceeded" rejection: no filled_qty or execution price on the row.
+    [{ status: 'rejected' }, '0', null, true],
+    [{ status: 'REJECTED', price: '100' }, '0', null, true],
+    [{ status: 'rejected', filled_qty: '0' }, '0', null, true],
     [{ status: 'cancelled', filled_qty: '0.5', filledQty: 0.5, execution_price: '100' }, '0.5', '100', true],
     [{ status: 'partially_filled', executed_qty: '0.5', avg_price: '100' }, '0.5', '100', false],
     [{ status: 'cleared', execution_price: '100' }, '2', '100', true],

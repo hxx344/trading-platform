@@ -112,17 +112,17 @@ const DUPLICATE_LABELS = new Set(['DUPLICATE_ORDER', 'ORDER_EXISTS', 'CLIENT_ORD
 const TRANSIENT_LABELS = new Set([
   'TOO_MANY_REQUESTS', 'TOO_BUSY', 'INTERNAL', 'SERVER_ERROR', 'INTERNAL_SERVER_ERROR', 'SERVER_TIMEOUT',
 ]);
+const PRICE_REJECTIONS = new Set(['ORDER_PRICE_TOO_HIGH', 'ORDER_PRICE_TOO_LOW', 'PRICE_EXCEED_LIMIT', 'IOC_NOT_FILL']);
 /** HTTP 400/422 下明确表示交易所未受理委托的参数/风控/余额类拒单标签。 */
 const REJECTED_LABELS = new Set([
   'INVALID_PARAM_VALUE', 'INVALID_ARGUMENT', 'INVALID_PROTOCOL', 'INVALID_CONTENT_TYPE',
   'MISSING_REQUIRED_PARAM', 'BAD_REQUEST', 'CONTRACT_NOT_FOUND', 'CONTRACT_NO_COUNTER', 'CONTRACT_IN_DELISTING',
   'INSUFFICIENT_AVAILABLE', 'USER_BALANCE_NOT_ENOUGH', 'MARGIN_NOT_ENOUGH', 'BALANCE_NOT_ENOUGH',
   'POSITION_NOT_FOUND', 'POSITION_EMPTY', 'POSITION_CROSS_MARGIN', 'POSITION_IN_LIQUIDATION', 'POSITION_IN_CLOSE',
-  'ORDER_SIZE_TOO_SMALL', 'ORDER_SIZE_TOO_LARGE', 'ORDER_PRICE_TOO_HIGH', 'ORDER_PRICE_TOO_LOW',
+  'ORDER_SIZE_TOO_SMALL', 'ORDER_SIZE_TOO_LARGE', ...PRICE_REJECTIONS,
   'RISK_LIMIT_EXCEEDED', 'LEVERAGE_TOO_HIGH', 'REDUCE_ONLY_CONFLICT', 'INCREASE_POSITION',
   'LIQUIDATE_IMMEDIATELY', 'AUTO_SIZE_NOT_SUPPORTED', 'DUAL_MODE_REQUIRED', 'SINGLE_MODE_REQUIRED',
-  'PRICE_EXCEED_LIMIT', 'POC_FILL', 'ORDER_POC_IMMEDIATE', 'POST_ONLY_REJECT', 'ORDER_WOULD_TAKE',
-  'FOK_NOT_FILL', 'IOC_NOT_FILL',
+  'POC_FILL', 'ORDER_POC_IMMEDIATE', 'POST_ONLY_REJECT', 'ORDER_WOULD_TAKE', 'FOK_NOT_FILL',
 ]);
 
 const KNOWN_FINISH_AS = new Set([
@@ -172,9 +172,11 @@ function classify(reply: ParsedReply): Outcome {
 const failureText = (reply: ParsedReply): string =>
   `HTTP ${reply.status}${reply.label ? ` ${reply.label}` : ''}${reply.message ? `：${reply.message}` : ''}`;
 
-function writeFailure(reply: ParsedReply, outcome: Outcome, what: string): VenueError {
+function writeFailure(reply: ParsedReply, outcome: Outcome, what: '委托' | '撤单'): VenueError {
   const definite = outcome === 'denied' || outcome === 'timestamp' || outcome === 'rejected';
-  return new VenueError(definite ? 'rejected' : 'uncertain', `Gate ${definite ? '拒绝' : '未确认'}${what}（${failureText(reply)}）`);
+  const priceMoved = what === '委托' && outcome === 'rejected' && reply.label !== null && PRICE_REJECTIONS.has(reply.label);
+  return new VenueError(definite ? 'rejected' : 'uncertain', `Gate ${definite ? '拒绝' : '未确认'}${what}（${failureText(reply)}）`,
+    priceMoved ? { reasonCode: 'price_moved' } : undefined);
 }
 
 const positionSideOf = (side: 'buy' | 'sell', reduceOnly: boolean): PositionSide =>

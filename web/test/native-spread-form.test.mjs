@@ -4,7 +4,7 @@ import {
   balanceCurrencyLabel, blankLevel, checkNativePreview, emptyLadder, formatFundingRate, formatNativeMoney, formatNativePercent, formatNativePrice, formatNativeQty, hasOkxMarginMismatch,
   matchNativeSymbols, nativeFundingKey, nativeFundingPath,
   isPortfolioStale, makeNativeTicket, nativeAssetClassLabel, nativeMarginModeLabel, nativeOpportunity, nativePair, nativeReadState,
-  prefillNativeClose, prepareNativeSpreadImport, prepareVarNativeSpreadImport, resetNativeRepeat, varScreenerNativeHref,
+  prefillNativeClose, prepareNativeSpreadImport, prepareVarNativeSpreadImport, resetNativeRepeat, setNativeTimed, varScreenerNativeHref,
 } from '../src/native-spread-form.ts';
 import { parseRoute } from '../src/route-parse.ts';
 
@@ -356,6 +356,52 @@ test('金额梯度只发送用户档位，忽略旧数量并逐档核对服务�
     assert.equal('clientKey' in lvl, false);
     assert.deepEqual(Object.keys(lvl), ['openPercent', 'closePercent', 'targetUsdt']);
   }
+});
+
+test('分时只提交所选方向的计划，平仓带入保留匹配量并清除旧计划', () => {
+  const single = { symbol: 'ETHUSDT', longVenue: 'binance', shortVenue: 'bybit', mode: 'open', quantity: '0.60',
+    slippage: '12', open: '0.5', close: '0', budget: '100', rounds: '3', openStrategy: 'sustained-30s', sizingMode: 'ladder' };
+  const form = setNativeTimed(single, true);
+  Object.assign(form.timed, { maxQuantity: ' 0.20', intervalSec: '86400', spreadPercent: ' -0.02 ', maxLegUsdt: '2000.00' });
+  const ticket = makeNativeTicket(form);
+  assert.deepEqual(ticket, { symbol: single.symbol, longVenue: single.longVenue, shortVenue: single.shortVenue,
+    action: 'open', slippageBps: 12, quantity: '0', automation: { timed: {
+      totalQuantity: '0.6', maxQuantity: '0.2', intervalSec: 86400, spreadPercent: '-0.02', maxLegUsdt: '2000',
+    } } });
+  assert.throws(() => makeNativeTicket({ ...form, mode: 'auto' }));
+  assert.throws(() => makeNativeTicket({ ...form, funding: {} }));
+  for (const fields of [{ maxLegUsdt: '' }, { spreadPercent: '-100' }, { totalQuantity: '0' }, { maxQuantity: '0' },
+    ...['0', '1.5', '1e2', '86401'].map(intervalSec => ({ intervalSec }))]) {
+    assert.throws(() => makeNativeTicket({ ...form, timed: { ...form.timed, ...fields } }));
+  }
+  assert.equal(setNativeTimed(form, false).quantity, '', '分时总量不能变成单次委托量');
+  const close = prefillNativeClose(form, { ...single, matchedQuantity: '0.35' });
+  assert.equal(close.timed, undefined);
+  assert.equal(makeNativeTicket(close).automation, undefined);
+  const split = setNativeTimed(close, true);
+  assert.equal(split.timed.spreadPercent, '');
+  Object.assign(split.timed, { maxQuantity: '0.1', intervalSec: '1', spreadPercent: '-0.01' });
+  assert.deepEqual(makeNativeTicket(split), { ...ticket, action: 'close', automation: { timed: {
+    totalQuantity: '0.35', maxQuantity: '0.1', intervalSec: 1, spreadPercent: '-0.01',
+  } } });
+});
+
+test('分时首批可小于上限，但须为正且不超过每批上限和总量，确认前核对完整计划', () => {
+  const timed = { totalQuantity: '0.9', maxQuantity: '0.4', intervalSec: 5, spreadPercent: '0.3', maxLegUsdt: '1000' };
+  const sent = { symbol: 'ETHUSDT', longVenue: 'binance', shortVenue: 'bybit', action: 'open',
+    slippageBps: 10, quantity: '0', automation: { timed } };
+  const received = { ...sent, quantity: '0.3' };
+  checkNativePreview(sent, received);
+  assert.equal(received.quantity, '0.3');
+  for (const quantity of ['0', '-0.1', '0.400000000000000001']) {
+    assert.throws(() => checkNativePreview(sent, { ...sent, quantity }));
+  }
+  const small = { ...sent, automation: { timed: { ...timed, totalQuantity: '0.2' } } };
+  assert.throws(() => checkNativePreview(small, { ...small, quantity: '0.200000000000000001' }));
+  for (const patch of [{ totalQuantity: '1' }, { maxQuantity: '0.45' }, { intervalSec: 6 }, { spreadPercent: '-1' }, { maxLegUsdt: '1001' }]) {
+    assert.throws(() => checkNativePreview(sent, { ...received, automation: { timed: { ...timed, ...patch } } }));
+  }
+  assert.throws(() => checkNativePreview(sent, { ...received, automation: undefined }));
 });
 
 test('手动平仓与自动开平仓请求各自校验适用的参数', () => {

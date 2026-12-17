@@ -83,7 +83,7 @@ function endpoints(accountMode: string) {
   };
 }
 
-type Failure = { kind: 'timestamp' | 'not-found' | 'rejected' | 'unknown'; message: string };
+type Failure = { kind: 'timestamp' | 'not-found' | 'rejected' | 'unknown'; message: string; code?: number };
 function classify(reply: HttpReply): Failure | null {
   const data = reply.data;
   const coded = data !== null && typeof data === 'object' && !Array.isArray(data) && Object.hasOwn(data, 'code');
@@ -94,7 +94,7 @@ function classify(reply: HttpReply): Failure | null {
   if (reply.status >= 500 || code === undefined) return { kind: 'unknown', message };
   if (code === TIMESTAMP_CODE) return { kind: 'timestamp', message };
   if (code === NOT_FOUND_CODE) return { kind: 'not-found', message };
-  return { kind: KNOWN_REJECTIONS.has(code) ? 'rejected' : 'unknown', message };
+  return { kind: KNOWN_REJECTIONS.has(code) ? 'rejected' : 'unknown', message, code };
 }
 
 interface RuleCatalog { instruments: Map<string, Instrument>; failures: Map<string, unknown>; bySymbol: Map<string, unknown[]>; expiresAt: number }
@@ -195,6 +195,9 @@ export function createBinanceConnector(options: BinanceConnectorOptions): VenueC
         continue;
       }
       if (failure.kind === 'not-found' && !mutation) return null;
+      if (endpoint.method === 'POST' && failure.kind === 'rejected' && (failure.code === -4016 || failure.code === -4024)) {
+        throw new VenueError('rejected', failure.message, { reasonCode: 'price_moved' });
+      }
       throw new VenueError(mutation ? (failure.kind === 'rejected' || failure.kind === 'timestamp' ? 'rejected' : 'uncertain') : 'read-failed', failure.message);
     }
   }

@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createBybitConnector } from '../src/live/bybit.ts';
-import { parseOrderReport, parseStrategyReport } from '../src/connector.ts';
+import { VenueError, parseOrderReport, parseStrategyReport } from '../src/connector.ts';
 import { ContractError, parseAccountSnapshot, parseInstrument, parseQuote } from '../src/contracts.ts';
 import { createExecutor } from '../src/executor.ts';
 import { createHarness } from './harness.ts';
@@ -118,7 +118,9 @@ test('Bybit 连接器：下单参数按持仓模式带 positionIdx；回执后�
 });
 
 test('Bybit 连接器：只有明确拒绝码才算已拒绝；5xx、未知码、超时与发出后中止都算结果未知；发送前拒绝算未发送', async () => {
-  const cases: [Response, string][] = [
+  const cases: [Response, string, 'price_moved'?][] = [
+    [fail(110003, 'Order price exceeds the allowable range'), 'rejected', 'price_moved'],
+    [fail(110003, 'Order price exceeds the allowable range', 503), 'uncertain'],
     [fail(110007, 'ab not enough for new order'), 'rejected'],
     [fail(10001, 'params error'), 'rejected'],
     [fail(110072, 'OrderLinkedID is duplicate'), 'uncertain'],
@@ -126,13 +128,15 @@ test('Bybit 连接器：只有明确拒绝码才算已拒绝；5xx、未知码�
     [json({ retMsg: 'no code' }), 'uncertain'],
     [json({ retCode: 0, retMsg: 'OK', result: [] }), 'uncertain'],
   ];
-  for (const [reply, expected] of cases) {
+  for (const [reply, expected, reasonCode] of cases) {
     const { venue, connector } = setup();
     venue.script('POST /v5/order/create', () => reply.clone());
-    await assert.rejects(connector.place(binding(), order(), send()), kind(expected), `${expected}`);
+    await assert.rejects(connector.place(binding(), order(), send()),
+      (error: unknown) => error instanceof VenueError && error.kind === expected && error.reasonCode === reasonCode, expected);
     const read = setup();
     read.venue.script('GET /v5/order/realtime', () => reply.clone());
-    await assert.rejects(read.connector.query(binding(), order(), { signal: signal() }), kind('read-failed'));
+    await assert.rejects(read.connector.query(binding(), order(), { signal: signal() }),
+      (error: unknown) => error instanceof VenueError && error.kind === 'read-failed' && error.reasonCode === undefined);
   }
   const guarded = setup();
   await assert.rejects(guarded.connector.place(binding(), order(), send(() => { throw new Error('租约已丢失'); })), kind('not-sent'));

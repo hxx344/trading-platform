@@ -1,4 +1,5 @@
 import { CEX_VENUES, VENUES, VENUE_SETTLE_ASSET, type CexVenue, type SettleAsset, type Venue } from '../../src/contracts.ts';
+import { cmp } from '../../src/decimal.ts';
 import { NATIVE_FUNDING_MAX_PAIRS, parseNativeTicket, type NativeLadder, type NativeLevel, type NativeOpenStrategyId, type NativePair, type NativeTicket } from '../../src/native-contracts.ts';
 import type { NativePositionAssetClass } from '../../src/connector.ts';
 import type { BalanceCurrency, NativeReadSlot, NativeSpreadPositionPair } from '../../src/dual-leg/native-portfolio.ts';
@@ -268,6 +269,7 @@ export interface NativeLadderDraft {
 }
 export interface NativeForm extends NativePair {
   mode: 'open' | 'close' | 'auto'; quantity: string; slippage: string; open: string; close: string; budget: string; rounds: string;
+  timed?: { totalQuantity: string; maxQuantity: string; intervalSec: string; spreadPercent: string; maxLegUsdt: string };
   openStrategy?: NativeOpenStrategyId;
   sizingMode?: 'fixed' | 'ladder';
   ladder?: NativeLadderDraft;
@@ -287,9 +289,34 @@ export const emptyLadder = (): NativeLadderDraft => ({ levels: [blankLevel(), bl
 export function resetNativeRepeat(form: NativeForm): NativeForm {
   return form.ladder?.repeat ? { ...form, ladder: { ...form.ladder, repeat: false }, rounds: '1' } : form;
 }
+
+/** A plan's total must never become the next single order quantity. */
+export function setNativeTimed(form: NativeForm, enable: boolean): NativeForm {
+  if (!enable || form.mode === 'auto') {
+    if (!form.timed) return form;
+    const next = { ...form };
+    delete next.timed;
+    return next;
+  }
+  return { ...form, quantity: '', timed: {
+    totalQuantity: form.quantity, maxQuantity: '', intervalSec: '60', spreadPercent: '', maxLegUsdt: '',
+  } };
+}
+
 export function makeNativeTicket(form: NativeForm) {
   const draft = form.mode === 'auto' && form.sizingMode === 'ladder' ? form.ladder ?? emptyLadder() : undefined;
   if (form.funding && (draft || form.mode !== 'auto')) throw new Error('资金费条件仅适用于固定数量自动规则。');
+  const common = { symbol: form.symbol.trim().toUpperCase(), longVenue: form.longVenue, shortVenue: form.shortVenue,
+    action: form.mode === 'close' ? 'close' : 'open', slippageBps: Number(form.slippage) };
+  if (form.timed) {
+    if (form.mode === 'auto') throw new Error('分时计划只能选择一个开平仓方向。');
+    const { totalQuantity, maxQuantity, intervalSec, spreadPercent, maxLegUsdt } = form.timed;
+    if (!/^\d+$/.test(intervalSec.trim())) throw new Error('最短间隔须为 1 至 86400 秒的整数。');
+    return parseNativeTicket({ ...common, quantity: '0', automation: { timed: {
+      totalQuantity: totalQuantity.trim(), maxQuantity: maxQuantity.trim(), intervalSec: Number(intervalSec),
+      spreadPercent: spreadPercent.trim(), ...(form.mode === 'open' ? { maxLegUsdt: maxLegUsdt.trim() } : {}),
+    } } });
+  }
   const percent = (value: string) => {
     if (!/^-?\d+(?:\.\d+)?$/.test(value.trim())) throw new Error('请完整填写开仓和平仓的年化费差百分数。');
     return Number(value);
@@ -304,18 +331,24 @@ export function makeNativeTicket(form: NativeForm) {
     })),
     minOrderUsdt: draft.minOrderUsdt.trim(), maxOrderUsdt: draft.maxOrderUsdt.trim(), repeat: draft.repeat,
   };
-  return parseNativeTicket({ symbol: form.symbol.trim().toUpperCase(), longVenue: form.longVenue, shortVenue: form.shortVenue, action: form.mode === 'close' ? 'close' : 'open',
-    quantity: ladder ? '0' : form.quantity.trim(), slippageBps: Number(form.slippage), ...(form.mode === 'auto' ? { automation: {
+  return parseNativeTicket({ ...common, quantity: ladder ? '0' : form.quantity.trim(), ...(form.mode === 'auto' ? { automation: {
       openPercent: ladder?.levels[0]?.openPercent ?? form.open.trim(), closePercent: ladder?.levels[0]?.closePercent ?? form.close.trim(),
       maxLegUsdt: ladder?.levels.at(-1)?.targetUsdt ?? form.budget.trim(), rounds: ladder?.repeat ? 1 : Number(form.rounds),
       openStrategy: form.openStrategy, ...(ladder ? { ladder } : {}), ...(funding ? { funding } : {}),
     } } : {}) });
 }
 
-/** Compare normalized contracts. Only the amount conversion belongs to the execution service. */
+/** The executor may size the first batch but must echo every user-supplied condition. */
 export function checkNativePreview(sent: NativeTicket, received: NativeTicket) {
   const response = parseNativeTicket(received);
-  if (sent.automation?.ladder) {
+  const timed = sent.automation?.timed;
+  if (timed) {
+    if (!response.automation?.timed || cmp(response.quantity, '0') <= 0 ||
+        cmp(response.quantity, timed.totalQuantity) > 0 || cmp(response.quantity, timed.maxQuantity) > 0) {
+      throw new Error('分时首批数量无效或超过计划上限，请重新预览。');
+    }
+    response.quantity = '0';
+  } else if (sent.automation?.ladder) {
     if (!response.automation?.ladder?.sizing) throw new Error('服务未确认梯度数量，请重新预览。');
     delete response.automation.ladder.sizing;
     response.quantity = '0';
@@ -425,7 +458,7 @@ export function prefillNativeClose(
   prev: NativeForm,
   pair: Pick<NativeSpreadPositionPair, 'symbol' | 'longVenue' | 'shortVenue' | 'matchedQuantity'>,
 ): NativeForm {
-  return { ...prev, mode: 'close', symbol: pair.symbol, longVenue: pair.longVenue, shortVenue: pair.shortVenue, quantity: pair.matchedQuantity };
+  return { ...setNativeTimed(prev, false), mode: 'close', symbol: pair.symbol, longVenue: pair.longVenue, shortVenue: pair.shortVenue, quantity: pair.matchedQuantity };
 }
 
 export function hasOkxMarginMismatch(venue: Venue, accountMode: string, positionMarginMode: string | null): boolean {

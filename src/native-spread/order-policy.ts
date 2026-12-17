@@ -1,7 +1,8 @@
 import { nearestBarrels, quantityForBarrels } from '../barrels.ts';
 import { reject, VENUE_NAMES } from '../contracts.ts';
-import { cmp, isZero, min, units } from '../decimal.ts';
+import { cmp, isZero, min, mul, units } from '../decimal.ts';
 import { splitExposureBatches, type PairExecutionPolicy } from '../legs/pair-policy.ts';
+import { timedOpenCap } from './timed.ts';
 
 export const nativePairPolicy: PairExecutionPolicy = {
   // Both legs use the same physical grid in the contract's base asset.
@@ -21,6 +22,17 @@ export const nativePairPolicy: PairExecutionPolicy = {
   checkPreview(intent, { legs, notional }) {
     const automation = intent.native?.automation;
     if (!automation) return;
+    if (automation.timed) {
+      const timed = automation.timed;
+      if (intent.action === 'close') {
+        if (legs.some(leg => cmp(mul(leg.baseline, leg.instrument.contractSize), timed.totalQuantity) < 0)) {
+          reject('close_exceeds_position', '分时平仓总量超过一侧可平持仓', 409);
+        }
+      } else if (cmp(notional, timedOpenCap(timed, intent.native!.quantity, timed.totalQuantity)) > 0) {
+        reject('native_budget', '按当前价格估算的分时总量超出每腿开仓额度', 409);
+      }
+      return;
+    }
     if (legs.some(leg => !isZero(leg.baseline))) reject('native_position', '启动自动规则需要两腿的同方向持仓均为零', 409);
     const ladder = automation.ladder;
     const cap = ladder ? min(ladder.maxOrderUsdt, ladder.levels[0]!.targetUsdt) : automation.maxLegUsdt;
@@ -60,7 +72,8 @@ export const nativePairPolicy: PairExecutionPolicy = {
         reject('native_budget', `发送前 ${VENUE_NAMES[leg.venue]} 名义额超过每腿开仓上限 ${job.nativeOpenCap} USDT，未发送`, 409);
       }
     },
-    leadEndCode: code => code === 'native_budget' ? code : undefined,
+    leadEndCode: code => code === 'native_budget' ? code
+      : ['quote_stale', 'quote_incomplete', 'quote_future', 'quote_window'].includes(code) ? 'native_quote' : undefined,
     hedgeWaitReason: code => ['quote_stale', 'quote_incomplete', 'quote_future'].includes(code) ? '合约最小名义额的新盘口' : undefined,
   },
 };

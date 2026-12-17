@@ -9,8 +9,7 @@ const ceil = (n: bigint, d: bigint) => (n + d - 1n) / d;
 const lots = (amount: string, price: string, step: bigint) => units(amount) * scale / (units(price) * step);
 const smallest = (...values: bigint[]) => values.reduce((a, b) => a < b ? a : b);
 
-/** Freeze the approved base-asset ceilings. Lower prices must never grow these ceilings. */
-export function sizeLadder(instruments: readonly [Instrument, Instrument], books: NativeBooks, slippageBps: number): LadderSizing {
+export function quantityGrid(instruments: readonly [Instrument, Instrument]): Omit<LadderSizing, 'price'> {
   const [long, short] = instruments;
   if (instruments.some(i => units(i.quantityStep) * units(i.contractSize) % scale !== 0n)) {
     return reject('native_step', '合约数量步长超出可精确换算范围');
@@ -19,8 +18,15 @@ export function sizeLadder(instruments: readonly [Instrument, Instrument], books
   const step = sub(next, minQuantity);
   const legLimit = (i: Instrument) => units(min(i.maxQuantity, i.maxMarketQuantity)) * units(i.contractSize) / scale;
   const maxQuantity = fromUnits(smallest(legLimit(long), legLimit(short)) / units(step) * units(step));
+  return { step, minQuantity, maxQuantity, longMinimum: long.minNotional, shortMinimum: short.minNotional };
+}
+
+/** Freeze the approved base-asset ceilings. Lower prices must never grow these ceilings. */
+export function sizeLadder(instruments: readonly [Instrument, Instrument], books: NativeBooks, slippageBps: number): LadderSizing {
+  const [long] = instruments;
+  const grid = quantityGrid(instruments);
   const price = max(max(books[0].ask, books[1].ask), bandEdge(books[0].ask, slippageBps, 'up', long.tickSize));
-  return { price, step, minQuantity, maxQuantity, longMinimum: long.minNotional, shortMinimum: short.minNotional };
+  return { price, ...grid };
 }
 
 export function ladderTargets(ladder: NativeLadder) {

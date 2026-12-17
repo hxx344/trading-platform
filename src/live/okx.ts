@@ -92,7 +92,7 @@ function okxNativeAssetClass(instId: string, symbol: string, row: Record<string,
 }
 
 type Mode = 'one-way' | 'hedge';
-type Failure = { kind: 'timestamp' | 'not-found' | 'rejected' | 'unknown'; message: string };
+type Failure = { kind: 'timestamp' | 'not-found' | 'rejected' | 'unknown'; message: string; code?: string };
 /** A write that fails answers code 1 with its one row's sCode; that code is the one that counts. */
 function classify(reply: HttpReply): Failure | null {
   const data = isRecord(reply.data) ? reply.data : null;
@@ -105,7 +105,7 @@ function classify(reply: HttpReply): Failure | null {
   if (reply.status >= 500 || effective === undefined) return { kind: 'unknown', message };
   if (effective === TIMESTAMP_CODE) return { kind: 'timestamp', message };
   if (effective === NOT_FOUND_CODE) return { kind: 'not-found', message };
-  return { kind: KNOWN_REJECTIONS.has(effective) ? 'rejected' : 'unknown', message };
+  return { kind: KNOWN_REJECTIONS.has(effective) ? 'rejected' : 'unknown', message, code: effective };
 }
 const sideOf = (value: unknown): 'buy' | 'sell' => value === 'buy' || value === 'sell' ? value : (() => { throw new ShapeError('方向无效'); })();
 /** The position a one-way order acts on follows from its side and reduceOnly. */
@@ -241,6 +241,9 @@ export function createOkxConnector(options: OkxConnectorOptions): VenueConnector
         continue;
       }
       if (failure.kind === 'not-found' && !mutation) return null;
+      if (mutation && path === '/api/v5/trade/order' && failure.kind === 'rejected' && failure.code === '51006') {
+        throw new VenueError('rejected', failure.message, { reasonCode: 'price_moved' });
+      }
       throw new VenueError(mutation ? (failure.kind === 'rejected' || failure.kind === 'timestamp' ? 'rejected' : 'uncertain') : 'read-failed', failure.message);
     }
   }

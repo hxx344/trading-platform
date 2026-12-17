@@ -1,4 +1,4 @@
-import { VENUES, decimalField, exactKeys, integer, oneOf, reject, type Action, type PairIntent, type Venue } from './contracts.ts';
+import { VENUES, decimalField, exactKeys, integer, isObject, oneOf, reject, type Action, type PairIntent, type Venue } from './contracts.ts';
 import { cmp, fromUnits, units } from './decimal.ts';
 import { isNativeSymbol } from './live/native-symbols.ts';
 
@@ -19,10 +19,22 @@ export interface NativeFundingGuard {
   exitSpreadCapPercent: string;
 }
 export const FUNDING_RULE_VENUES: readonly Venue[] = ['binance', 'bybit', 'okx', 'bitget', 'gate', 'aster'];
-export interface NativeAutomation {
+export interface NativeTimed {
+  totalQuantity: string;
+  maxQuantity: string;
+  intervalSec: number;
+  spreadPercent: string;
+  maxLegUsdt?: string;
+}
+export type NativeAutomation = {
+  timed: NativeTimed;
+  funding?: never; ladder?: never; openStrategy?: never;
+  openPercent?: never; closePercent?: never; maxLegUsdt?: never; rounds?: never;
+} | {
+  timed?: never;
   funding?: NativeFundingGuard;
   openPercent: string; closePercent: string; maxLegUsdt: string; rounds: number; openStrategy?: NativeOpenStrategyId; ladder?: NativeLadder;
-}
+};
 export interface NativeTicket extends NativePair { action: Action; quantity: string; slippageBps: number; automation?: NativeAutomation }
 
 function parseLadder(value: unknown): NativeLadder {
@@ -70,6 +82,23 @@ export function parseNativeTicket(input: unknown): NativeTicket {
   const action = oneOf(row.action, ['open', 'close'] as const, '开平仓');
   const ticket: NativeTicket = { symbol, longVenue, shortVenue, action, quantity: decimalField(row.quantity, '每腿基础币数量', row.automation === undefined ? 'positive' : 'nonnegative'), slippageBps: integer(row.slippageBps, 1, 1000, '价格保护基点') };
   if (row.automation === undefined) return ticket;
+  if (isObject(row.automation) && Object.hasOwn(row.automation, 'timed')) {
+    const rule = exactKeys(row.automation, ['timed']);
+    const params = exactKeys(rule.timed, ['totalQuantity', 'maxQuantity', 'intervalSec', 'spreadPercent',
+      ...(action === 'open' ? ['maxLegUsdt'] : [])]);
+    const timed: NativeTimed = {
+      totalQuantity: decimalField(params.totalQuantity, '每腿计划总量'),
+      maxQuantity: decimalField(params.maxQuantity, '每批数量上限'),
+      intervalSec: integer(params.intervalSec, 1, 86400, '批次间隔秒数'),
+      spreadPercent: decimalField(params.spreadPercent, '分时价差', 'any'),
+      ...(action === 'open' ? { maxLegUsdt: decimalField(params.maxLegUsdt, '每腿开仓额度') } : {}),
+    };
+    if (cmp(timed.spreadPercent, '-100') <= 0) reject('native_threshold', '分时价差须大于 -100%');
+    if (cmp(ticket.quantity, timed.maxQuantity) > 0 || cmp(ticket.quantity, timed.totalQuantity) > 0) {
+      reject('native_timed', '首批数量超出计划总量或每批上限');
+    }
+    return { ...ticket, automation: { timed } };
+  }
   const rule = exactKeys(row.automation, ['openPercent', 'closePercent', 'maxLegUsdt', 'rounds'], ['openStrategy', 'ladder', 'funding']);
   const openStrategy = rule.openStrategy === undefined ? 'immediate' : oneOf(rule.openStrategy, NATIVE_OPEN_STRATEGIES, '开仓触发方式');
   const openPercent = decimalField(rule.openPercent, '开仓价差', 'any'), closePercent = decimalField(rule.closePercent, '平仓价差', 'any');

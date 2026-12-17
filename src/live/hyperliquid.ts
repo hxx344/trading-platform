@@ -219,7 +219,8 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
       else if (isZero(remaining)) status = 'filled';
       else if (state === 'filled') throw new ShapeError('全部成交的委托仍有剩余数量');
       else status = isZero(filledQuantity) && /Rejected$|^rejected$/.test(state) ? 'rejected' : 'canceled';
-      return { clientOrderId: request.clientOrderId, remoteId: id, symbol: request.symbol, side: request.side, quantity, filledQuantity, averagePrice: fills.averagePrice, status, terminal, updatedAt };
+      return { clientOrderId: request.clientOrderId, remoteId: id, symbol: request.symbol, side: request.side, quantity, filledQuantity, averagePrice: fills.averagePrice, status, terminal, updatedAt,
+        ...(status === 'rejected' && state === 'iocCancelRejected' ? { reasonCode: 'price_moved' as const } : {}) };
     } catch (error) {
       if (error instanceof ShapeError) throw new VenueError(kind, `${profile.label} 委托回报无法使用：${error.message}`);
       if (error instanceof VenueError && error.kind === 'read-failed' && kind === 'uncertain' && error.constructor === VenueError) throw new VenueError('uncertain', error.message);
@@ -337,7 +338,11 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
       const status = statusesOf(await send(binding, key, action, { signal, beforeSend }), 'order', '委托')[0];
       const base = { clientOrderId: request.clientOrderId, symbol: request.symbol, side: request.side, quantity: request.quantity };
       try {
-        if (isRecord(status) && typeof status.error === 'string') throw new VenueError('rejected', `${profile.label} 拒绝委托：${scrub(status.error)}`);
+        if (isRecord(status) && typeof status.error === 'string') {
+          const miss = 'Order could not immediately match against any resting orders.';
+          const priceMoved = Object.keys(status).length === 1 && (status.error === miss || status.error === `${miss} asset=${contract.asset}`);
+          throw new VenueError('rejected', `${profile.label} 拒绝委托：${scrub(status.error)}`, priceMoved ? { reasonCode: 'price_moved' } : undefined);
+        }
         if (isRecord(status) && isRecord(status.filled)) {
           const remoteId = identifier(status.filled.oid, '交易所订单号'), filled = amount(status.filled.totalSz, '成交数量', 'nonnegative');
           if (cmp(filled, request.quantity) > 0) throw new ShapeError('成交数量超过委托数量');

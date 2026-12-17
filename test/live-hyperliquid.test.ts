@@ -221,9 +221,15 @@ test('Hyperliquid 下单：对冲腿读盘口按 5% 保护价发 IOC；部分成
 });
 
 test('Hyperliquid 下单应答分类：明确拒绝是 rejected，读不懂、超量与 5xx 是 uncertain', async () => {
-  const cases: [string, () => Response, string, RegExp?][] = [
+  const unmatched = (asset: number) => `Order could not immediately match against any resting orders. asset=${asset}`;
+  const statusReply = (status: Row) => () => json({ status: 'ok', response: { type: 'order', data: { statuses: [status] } } });
+  const cases: [string, () => Response, string, RegExp?, 'price_moved'?][] = [
     ['整体 err', () => json({ status: 'err', response: 'User or API Wallet 0x1234567890abcdef1234567890abcdef12345678 does not exist.' }), 'rejected', /0x…/],
-    ['单笔 error', () => json({ status: 'ok', response: { type: 'order', data: { statuses: [{ error: 'Order could not immediately match against any resting orders. asset=1' }] } } }), 'rejected', /immediately match/],
+    ['本合约 IOC 未成交', statusReply({ error: unmatched(1) }), 'rejected', /immediately match/, 'price_moved'],
+    ['单笔 IOC 未成交', statusReply({ error: 'Order could not immediately match against any resting orders.' }), 'rejected', /immediately match/, 'price_moved'],
+    ['其他合约 IOC 未成交', statusReply({ error: unmatched(0) }), 'rejected'],
+    ['未成交说明带有额外信息', statusReply({ error: `${unmatched(1)} unknown` }), 'rejected'],
+    ['同时存在挂单信息', statusReply({ error: unmatched(1), resting: { oid: 1 } }), 'rejected'],
     ['HTTP 429 纯文本', () => text('rate limited', 429), 'rejected', /HTTP 429/],
     ['HTTP 422 纯文本', () => text('Failed to deserialize the JSON body', 422), 'rejected'],
     ['HTTP 400 JSON', () => json({ error: 'bad' }, 400), 'rejected'],
@@ -236,10 +242,11 @@ test('Hyperliquid 下单应答分类：明确拒绝是 rejected，读不懂、�
     ['成交量超过委托量', filledReply(5, '0.6', '3000'), 'uncertain', /超过委托数量/],
     ['全成但没有均价', () => json({ status: 'ok', response: { type: 'order', data: { statuses: [{ filled: { oid: 5, totalSz: '0.5' } }] } } }), 'uncertain'],
   ];
-  for (const [name, reply, expected, pattern] of cases) {
+  for (const [name, reply, expected, pattern, reasonCode] of cases) {
     const { venue, connector } = setup();
     venue.exchangeReplies.push(reply);
-    await assert.rejects(connector.place(binding(), order(), send()), kind(expected, pattern), name);
+    await assert.rejects(connector.place(binding(), order(), send()),
+      (error: unknown) => error instanceof VenueError && kind(expected, pattern)(error) && error.reasonCode === reasonCode, name);
     assert.equal(venue.count('exchange'), 1, `${name}：不重发`);
   }
   // 错误说明不带控制字符与完整地址。
@@ -348,7 +355,10 @@ test('Hyperliquid 查单：只有 unknownOid 才算查无；成交量须与逐�
   assert.deepEqual(await fresh.connector.query(binding(), order(), { signal: signal() }).then(row => [row!.status, row!.terminal, row!.filledQuantity, row!.averagePrice]), ['filled', true, '0.5', '3000.8']);
   const rejected = setup();
   rejected.venue.addOrder(2, {}, 'perpMarginRejected', '0.5');
-  assert.deepEqual(await rejected.connector.query(binding(), order(), { signal: signal() }).then(row => [row!.status, row!.terminal]), ['rejected', true]);
+  assert.deepEqual(await rejected.connector.query(binding(), order(), { signal: signal() }).then(row => [row!.status, row!.terminal, row!.reasonCode]), ['rejected', true, undefined]);
+  const miss = setup();
+  miss.venue.addOrder(3, {}, 'iocCancelRejected', '0.5');
+  assert.deepEqual(await miss.connector.query(binding(), order(), { signal: signal() }).then(row => [row!.status, row!.terminal, row!.reasonCode]), ['rejected', true, 'price_moved']);
   // 读取失败与凭据缺失都是 read-failed，不是查无。
   rejected.venue.queueInfo('orderStatus', () => json({ error: 'x' }, 500));
   await assert.rejects(rejected.connector.query(binding(), order(), { signal: signal() }), kind('read-failed'));

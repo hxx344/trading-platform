@@ -231,6 +231,10 @@ export async function requestVariational(path, token, { fetcher, body, signal, a
   }
 }
 
+export function isVariationalSlippageRejection(reason) {
+  return typeof reason === 'string' && reason.trim().toLowerCase() === 'max slippage exceeded';
+}
+
 /** Authenticated write call for POST /api/orders/new/market, preserving explicit 400/422 refusal vs uncertain transport errors. */
 export async function requestVariationalWrite(path, token, { fetcher, body, signal, address } = {}) {
   if (path !== '/orders/new/market') throw Error('不支持的 Variational 下单接口。');
@@ -257,13 +261,15 @@ export async function requestVariationalWrite(path, token, { fetcher, body, sign
     const challenged = response.headers.get('cf-mitigated') === 'challenge' || /text\/html/i.test(contentType);
     if (!challenged && (response.status === 400 || response.status === 422) && /json/i.test(contentType)) {
       let detail = '';
+      let slippageRejected = false;
       try {
         const errBody = await readBoundedJson(response);
         const msg = errBody && typeof errBody === 'object' ? (errBody.message ?? errBody.error ?? errBody.detail) : '';
+        slippageRejected = isVariationalSlippageRejection(msg);
         if (typeof msg === 'string') detail = msg.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 120);
       } catch { /* fall through as uncertain if response body unreadable */ }
       if (detail) {
-        throw Object.assign(Error(`Variational 拒绝委托（${detail}）`), { orderRejected: true, blocked: false, rejected: false, variational: true });
+        throw Object.assign(Error(`Variational 拒绝委托（${detail}）`), { orderRejected: true, slippageRejected, blocked: false, rejected: false, variational: true });
       }
     }
     if (!response.ok || challenged) {

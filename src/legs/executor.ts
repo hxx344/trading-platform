@@ -167,7 +167,7 @@ interface JobBase {
    * Why a job that filled nothing ended, when a caller may act on it: 'price_moved' (a book past its bound before the first
    * lead was sent) or 'lead_unfilled' (the protected market lead's IOC expired unfilled). Absent otherwise and in older rows.
    */
-  endCode?: 'price_moved' | 'lead_unfilled' | 'native_budget';
+  endCode?: 'price_moved' | 'lead_unfilled' | 'native_budget' | 'native_price_rejected' | 'native_quote' | 'native_not_created';
   createdAt: number;
   deadlineAt: number;
   previewId: string;
@@ -1656,7 +1656,9 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       else if (answer && 'report' in answer) applyStrategy(current, answer.report);
       else if (answer && 'unread' in answer) Object.assign(current, { state: 'open', remoteId: strategyId, strategyStatus: null, identityVerifiedAt: null, lastCheckedAt: now(), note: answer.unread });
       else if (failure instanceof VenueError && failure.kind === 'not-sent') Object.assign(current, { state: 'not-sent', note: failure.message.slice(0, 200), ...(failure.reasonCode ? { reasonCode: failure.reasonCode } : {}) });
-      else if (failure instanceof VenueError && failure.kind === 'rejected') Object.assign(current, { state: 'rejected', note: failure.message.slice(0, 200) });
+      else if (failure instanceof VenueError && failure.kind === 'rejected') Object.assign(current, {
+        state: 'rejected', note: failure.message.slice(0, 200), ...(failure.reasonCode ? { reasonCode: failure.reasonCode } : {}),
+      });
       // Any other outcome, including a report that fails validation, leaves the result unknown.
       else if (isStrategy(current)) Object.assign(current, { state: 'unknown', note: `追价策略创建结果未知（${answer && 'orphan' in answer ? answer.orphan : failure instanceof Error ? failure.message.slice(0, 120) : '无回报'}）；交易所无客户编号，不重发` });
       else if (!hasClientOrderId(current.venue)) Object.assign(current, { state: 'unknown', note: `${VENUE_NAMES[current.venue]} 委托结果未知（接口无客户订单号，不自动重发）：${failure instanceof Error ? failure.message.slice(0, 140) : '无回报'}` });
@@ -1711,6 +1713,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const state: OpState = report.status === 'filled' ? 'filled' : report.terminal ? (report.status === 'rejected' && isZero(report.filledQuantity) ? 'rejected' : 'canceled') : 'open';
     const working = report.status === 'new' || report.status === 'partially-filled';
     if (working) op.verifiedWorking = true;
+    if (report.reasonCode) op.reasonCode = report.reasonCode;
     if (report.varOrderIdentity) op.varOrderIdentity = report.varOrderIdentity;
     Object.assign(op, { state, remoteId: report.remoteId, filledQuantity: report.filledQuantity, averagePrice: report.averagePrice, venueStatus: report.status, lastCheckedAt: now(), absentChecks: 0, absentAt: null });
     noteReportedShortLead(op);
@@ -2444,8 +2447,12 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       const expired = job.legs[0].orderType === 'market' && leadsOf.length > 0 && leadsOf.every(item => item.state === 'canceled' && isZero(item.filledQuantity));
       const priceMoved = job.legs[0].orderType === 'market' && leadsOf.length > 0 && leadsOf.every(item => item.state === 'not-sent' && item.reasonCode === 'price_moved' && isZero(item.filledQuantity));
       const stopped = stopRequested(job.id) || !!job.peerHalt;
-      const refusal = lead?.state === 'not-sent' ? lead.note : undefined;
-      finish(job, stopped ? 'stopped' : 'failed', `首腿未成交（${note ?? refusal ?? lead?.state ?? '未发送'}），未发送对冲腿`, !stopped ? (expired ? 'lead_unfilled' : priceMoved ? 'price_moved' : undefined) : undefined);
+      const nativeIoc = job.market === 'native' && job.legs[0].orderType === 'market' && leadsOf.length === 1 && !refused && lead && isZero(lead.filledQuantity);
+      const nativeCode = nativeIoc && lead.state === 'rejected' && lead.reasonCode === 'price_moved' ? 'native_price_rejected'
+        : nativeIoc && lead.state === 'not-created' ? 'native_not_created' : undefined;
+      const refusal = lead?.state === 'not-sent' ? lead.note : nativeIoc && lead.state === 'rejected'
+        ? nativeCode === 'native_price_rejected' ? '交易所因价格或 IOC 未成交拒单' : '交易所拒绝，未确认是价格原因' : undefined;
+      finish(job, stopped ? 'stopped' : 'failed', `首腿未成交（${note ?? refusal ?? lead?.state ?? '未发送'}），未发送对冲腿`, !stopped ? (expired ? 'lead_unfilled' : priceMoved ? 'price_moved' : nativeCode) : undefined);
       return;
     }
     const pairExposure = pairs[marketOfJob(job)].exposure;

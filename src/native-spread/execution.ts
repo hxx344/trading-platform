@@ -1,4 +1,4 @@
-import { reject, type Confirm, type Instrument, type Quote, type Venue } from '../contracts.ts';
+import { reject, type Action, type Confirm, type Instrument, type Quote, type Venue } from '../contracts.ts';
 import type { NativePair, NativeTicket } from '../native-contracts.ts';
 
 interface NativeRulePlanLeg {
@@ -8,7 +8,8 @@ interface NativeRulePlanLeg {
   accountKey: string;
   credentialVersion: number;
   accountMode: string;
-  instrument: Pick<Instrument, 'contractSize' | 'quantityStep' | 'assetClass'>;
+  instrument: Instrument;
+  positionMode: 'one-way' | 'hedge';
 }
 
 export interface NativeRulePreview {
@@ -21,10 +22,11 @@ export interface NativeRulePreview {
 }
 
 interface NativeRuleResult {
+  action: Action;
   status: string;
   reason: string | null;
   endCode?: string | null;
-  legs: readonly { venue: string; symbol: string; side: string; filledBarrels: string }[];
+  legs: readonly { venue: string; symbol: string; side: string; filledBarrels: string; plannedBarrels: string }[];
 }
 
 /** A refusal throws. An unknown reply still requires a positive receipt for the original command. */

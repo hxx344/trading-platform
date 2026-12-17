@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createBinanceConnector } from '../src/live/binance.ts';
-import { OrderOwnerConflict, parseOrderReport } from '../src/connector.ts';
+import { OrderOwnerConflict, VenueError, parseOrderReport } from '../src/connector.ts';
 import { ContractError, parseAccountSnapshot, parseInstrument, parseQuote } from '../src/contracts.ts';
 import { createExecutor } from '../src/executor.ts';
 import { createHarness } from './harness.ts';
@@ -215,7 +215,11 @@ test('Binance 连接器：双向持仓用 positionSide 表达开平且不带 red
 });
 
 test('Binance 连接器：只有清单内的拒绝码算明确拒绝；其余错误码、5xx、坏应答、断线、超时与发送后中止都按结果未知', async () => {
-  const cases: [string, (call: Call) => Response | Promise<Response>, string][] = [
+  const cases: [string, (call: Call) => Response | Promise<Response>, string, 'price_moved'?][] = [
+    ['超出价格上限', () => json({ code: -4016 }, 400), 'rejected', 'price_moved'],
+    ['低于价格下限', () => json({ code: -4024 }, 400), 'rejected', 'price_moved'],
+    ['价格精度错误', () => json({ code: -4014 }, 400), 'rejected'],
+    ['5xx 带价格码', () => json({ code: -4016 }, 502), 'uncertain'],
     ['保证金不足', () => json({ code: -2019, msg: 'Margin is insufficient.' }, 400), 'rejected'],
     ['限流', () => json({ code: -1003, msg: 'Too many requests' }, 429), 'rejected'],
     ['清单外错误码', () => json({ code: -1007, msg: 'Timeout waiting for response from backend server.' }, 408), 'uncertain'],
@@ -228,10 +232,11 @@ test('Binance 连接器：只有清单内的拒绝码算明确拒绝；其余错
     ['断线', () => { throw new TypeError('fetch failed'); }, 'uncertain'],
     ['重定向', () => new Response(null, { status: 302, headers: { location: 'https://example.invalid' } }), 'uncertain'],
   ];
-  for (const [label, reply, expected] of cases) {
+  for (const [label, reply, expected, reasonCode] of cases) {
     const { venue, connector } = setup();
     venue.script('POST /fapi/v1/order', reply);
-    await assert.rejects(connector.place(binding(), order(), send()), kind(expected), label);
+    await assert.rejects(connector.place(binding(), order(), send()),
+      (error: unknown) => error instanceof VenueError && error.kind === expected && error.reasonCode === reasonCode, label);
   }
   // Cancel of an order the venue no longer knows (already filled) is not a refusal: it stays uncertain and is re-read.
   const { connector } = setup();

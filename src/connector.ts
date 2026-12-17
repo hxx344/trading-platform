@@ -92,12 +92,14 @@ export interface OrderReport {
   filledQuantity: string;
   averagePrice: string | null;
   status: OrderStatus;
+  /** Only for a definitive zero-fill rejection, including a later query of the original order. */
+  reasonCode?: 'price_moved';
   terminal: boolean;
   updatedAt: number;
 }
 
 export function parseOrderReport(value: unknown, request: Pick<OrderRequest, 'clientOrderId' | 'symbol' | 'side' | 'quantity'>, expectedRemoteId: string | null = null, { matchClientOrderId = true }: { matchClientOrderId?: boolean } = {}): OrderReport {
-  const raw = exactKeys(value, ['clientOrderId', 'remoteId', 'symbol', 'side', 'quantity', 'filledQuantity', 'averagePrice', 'status', 'terminal', 'updatedAt'], ['varOrderIdentity']);
+  const raw = exactKeys(value, ['clientOrderId', 'remoteId', 'symbol', 'side', 'quantity', 'filledQuantity', 'averagePrice', 'status', 'terminal', 'updatedAt'], ['varOrderIdentity', 'reasonCode']);
   const report: OrderReport = {
     clientOrderId: text(raw.clientOrderId, '客户订单号'),
     remoteId: text(raw.remoteId, '交易所订单号'),
@@ -120,6 +122,12 @@ export function parseOrderReport(value: unknown, request: Pick<OrderRequest, 'cl
   if (report.status === 'acknowledged' && cmp(report.filledQuantity, '0') !== 0) reject('report_fill', '仅有订单受理编号的回报不能确认成交', 502);
   if (report.status === 'fill-observed' && (expectedRemoteId === null || !report.varOrderIdentity || report.filledQuantity === '0')) reject('report_fill', '待核对的成交下限需要已归属的原号和正成交量', 502);
   if (report.terminal !== ['filled', 'canceled', 'rejected', 'expired'].includes(report.status)) reject('report_terminal', '委托终态与状态不一致', 502);
+  if (raw.reasonCode !== undefined) {
+    if (raw.reasonCode !== 'price_moved' || report.status !== 'rejected' || report.filledQuantity !== '0') {
+      reject('report_shape', '价格拒绝标记与委托状态或成交量不符', 502);
+    }
+    report.reasonCode = 'price_moved';
+  }
   if ((report.averagePrice === null) !== (cmp(report.filledQuantity, '0') === 0)) reject('report_price', '成交均价与成交数量不一致', 502);
   return report;
 }

@@ -1,7 +1,8 @@
 import { ArrowLeftRight, ChevronDown, CircleAlert, KeyRound, RefreshCw } from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { VENUES, VENUE_NAMES, type Venue } from '../../src/contracts.ts';
-import { NATIVE_PORTFOLIO_READ_MS, spreadPercent, type NativePair, type NativeTicket } from '../../src/native-contracts.ts';
+import { sub } from '../../src/decimal.ts';
+import { NATIVE_PORTFOLIO_READ_MS, meetsThreshold, spreadPercent, type NativePair, type NativeTicket } from '../../src/native-contracts.ts';
 import type { NativeAccountPortfolioView, NativePortfolioView, NativeSpreadPositionPair } from '../../src/dual-leg/native-portfolio.ts';
 import { NATIVE_BASES, NATIVE_SYMBOLS, isNativeSymbol, nativeBaseOf, nativeVenueSymbol, normalizeNativeSymbol } from '../../src/live/native-symbols.ts';
 import { api, ApiError, writeTradeRequest } from './api.ts';
@@ -17,7 +18,7 @@ import { StatePanel } from './StateViews.tsx';
 import { useLiveResource } from './use-live-resource.ts';
 import {
   balanceCurrencyLabel, checkNativePreview, emptyLadder, formatFundingRate, formatNativeMoney, formatNativePercent, formatNativePrice, formatNativeQty, hasOkxMarginMismatch, makeNativeTicket,
-  nativeAssetClassLabel, nativeFundingKey, nativeFundingPath, nativeFundingSummary, nativeMarginModeLabel, nativeReadState, prefillNativeClose, resetNativeRepeat, VENUE_SETTLE, type NativeForm, type NativeSlotState,
+  nativeAssetClassLabel, nativeFundingKey, nativeFundingPath, nativeFundingSummary, nativeMarginModeLabel, nativeReadState, prefillNativeClose, resetNativeRepeat, setNativeTimed, VENUE_SETTLE, type NativeForm, type NativeSlotState,
 } from './native-spread-form.ts';
 import { peekFundingDraft, releaseFundingDraft } from './funding-arb-portfolio-draft.ts';
 import { isNativeCommand, nativeAcceptedId, nativeCommandStore, nativePreview, type NativeCommand, type NativePreview } from './native-spread-requests.ts';
@@ -28,6 +29,7 @@ import type { NativePairFunding, NativeSpreadFunding } from '../../src/native-sp
 
 const phases = { waiting: '等待开仓', holding: '等待平仓', working: '委托执行中', review: '需人工核对', ended: '已结束' };
 const modes = { open: '手动开仓', close: '手动平仓', auto: '自动开平仓' };
+const timedModes = { open: '分时开仓', close: '分时平仓' };
 const openStrategies = [['immediate', '即时'], ['sustained-30s', '持续 30 秒']] as const;
 const READ_STATUS_TEXT: Record<NativeSlotState, string> = { live: '实时', stale: '已过期', loading: '读取中', error: '读取失败' };
 const time = (at: number) => new Date(at).toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
@@ -39,6 +41,7 @@ const moneyWithCurrency = (value: string | null | undefined, currency: string | 
 };
 interface RuleView {
   closeOnly?: boolean;
+  nextAt?: number;
   id: string; ticket: NativeTicket; phase: keyof typeof phases; held: string; completed: number; stopping: boolean; note: string;
   positionVerified: boolean; jobId: string | null; observation: { percent: string; at: number; action: 'open' | 'close' } | null;
 }
@@ -66,6 +69,17 @@ function orderText(ticket: NativeTicket) {
   const base = baseOfSymbol(ticket.symbol);
   const cross = VENUE_SETTLE[ticket.longVenue] !== VENUE_SETTLE[ticket.shortVenue];
   const hold = rule?.openStrategy === 'sustained-30s' ? ' 且持续 30 秒' : '';
+  if (rule?.timed) {
+    const { totalQuantity, maxQuantity, intervalSec, spreadPercent, maxLegUsdt } = rule.timed;
+    const open = ticket.action === 'open';
+    return [
+      `${timedModes[ticket.action]} · ${VENUE_NAMES[ticket.longVenue]}（${VENUE_SETTLE[ticket.longVenue]}）多 / ${VENUE_NAMES[ticket.shortVenue]}（${VENUE_SETTLE[ticket.shortVenue]}）空。${cross ? '两腿结算币不同，未折算汇率。' : ''}`,
+      `每腿共 ${totalQuantity} ${base}，每批最多 ${maxQuantity} ${base}，首批预估 ${ticket.quantity} ${base}。每批结清后至少间隔 ${intervalSec} 秒。`,
+      `每批须满足毛价差 ${open ? '≥' : '≤'} ${spreadPercent}%，价格保护 ${ticket.slippageBps} bp。未达标时持续等待，达标后从剩余数量继续。`,
+      open ? `按本计划累计数量和最新报价核对每腿开仓额度 ${maxLegUsdt} U，对冲可能超额。开完即结束，不自动平仓。`
+        : '两腿只减仓，平完计划数量即结束。',
+    ].join('\n');
+  }
   if (rule?.ladder) {
     const ladder = rule.ladder;
     return [
@@ -78,6 +92,20 @@ function orderText(ticket: NativeTicket) {
   return `${VENUE_NAMES[ticket.longVenue]}（${VENUE_SETTLE[ticket.longVenue]}）多 / ${VENUE_NAMES[ticket.shortVenue]}（${VENUE_SETTLE[ticket.shortVenue]}）空，每腿 ${ticket.quantity} ${base}。\n`
     + (cross ? `提示：两腿分别为 ${VENUE_SETTLE[ticket.longVenue]} 与 ${VENUE_SETTLE[ticket.shortVenue]} 结算。\n` : '')
     + (rule ? `${nativeFundingSummary(rule)}，最多 ${rule.rounds} 轮。发出首腿前按两所报价核对每腿开仓上限 ${rule.maxLegUsdt} U。首腿成交后的市价对冲可能超过此额度。` : ticket.action === 'open' ? '两腿开仓。' : '两腿只减仓。');
+}
+
+function TimedProgress({ rule, base }: { rule: RuleView; base: string }) {
+  const timed = rule.ticket.automation?.timed;
+  if (!timed) return null;
+  const open = rule.ticket.action === 'open';
+  const other = sub(timed.totalQuantity, rule.held);
+  const [filled, remaining] = open ? [rule.held, other] : [other, rule.held];
+  return <>
+    <p>每腿已{open ? '开' : '平'} <strong>{filled} / {timed.totalQuantity} {base}</strong> · 剩余 {remaining} {base} · 已成交 {rule.completed} 批{!rule.positionVerified && ' · 实际持仓待核对'}</p>
+    <p>毛价差 {open ? '≥' : '≤'} {timed.spreadPercent}% · 每批最多 {timed.maxQuantity} {base} · 最短间隔 {timed.intervalSec} 秒 · 价格保护 {rule.ticket.slippageBps} bp{open && ` · 本计划每腿开仓额度 ${timed.maxLegUsdt} U`}</p>
+    {rule.nextAt !== undefined && rule.nextAt > Date.now() && !rule.stopping && (rule.phase === 'waiting' || rule.phase === 'holding') &&
+      <p>下批最早 {new Date(rule.nextAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })} 北京时间</p>}
+  </>;
 }
 
 const OverviewStrip = memo(function OverviewStrip({ portfolio }: { portfolio: NativePortfolioView }) {
@@ -611,7 +639,7 @@ function Ticket({
     if (sending.current || lookup) return;
     if (pending) { setPlan(null); setLookup(pending); return; }
     if (!await dialog.confirm((state.transport === 'live' ? '实盘账户。' : '模拟账户。') + orderText(ticket),
-    { title: auto ? '启动自动开平仓规则' : '确认原生双腿委托', confirmLabel: '确定发送', tone: 'danger' })) return;
+    { title: ticket.automation?.timed ? `启动${timedModes[ticket.action]}` : auto ? '启动自动开平仓规则' : '确认原生双腿委托', confirmLabel: '确定发送', tone: 'danger' })) return;
     if (!here(epoch) || sending.current || planRef.current?.id !== current.id) return;
     if (current.expiresAt <= Date.now()) {
       setMessage({ tone: 'err', text: '预览已过期，请返回修改后重新预览。' });
@@ -633,7 +661,8 @@ function Ticket({
       if (!here(epoch)) return;
       onAccepted(auto ? null : id);
       if (!clear(command)) return;
-      setMessage({ tone: 'ok', text: `${auto ? '规则已启动' : '委托已受理'} · ${id.slice(0, 8)}` });
+      const accepted = ticket.automation?.timed ? timedModes[ticket.action] + '已启动' : auto ? '规则已启动' : '委托已受理';
+      setMessage({ tone: 'ok', text: `${accepted} · ${id.slice(0, 8)}` });
     } catch (cause) {
       if (!here(epoch)) return;
       setPlan(null);
@@ -669,9 +698,17 @@ function Ticket({
     return funding && <label className="execution-choice">{title}<input required inputMode="decimal" value={funding[key]}
       onChange={event => set('funding', { ...funding, [key]: event.target.value })} /></label>;
   }
+  const timed = form.timed;
+  function timedInput(key: keyof NonNullable<NativeForm['timed']>, title: string) {
+    return timed && <label className="execution-choice">{title}<input required
+      inputMode={key === 'intervalSec' ? 'numeric' : key === 'spreadPercent' ? 'text' : 'decimal'} value={timed[key]}
+      onChange={event => set('timed', { ...timed, [key]: event.target.value })} /></label>;
+  }
   const requireFixed = () => setMessage({ tone: 'err', text: '切换前请先取消资金费条件。手动委托和金额梯度都不核对资金费差。' });
   const expired = plan !== null && Date.now() >= plan.expiresAt;
   const planTicket = plan?.intent.native, planBase = planTicket ? baseOfSymbol(planTicket.symbol) : '';
+  const timedPlan = planTicket?.automation?.timed;
+  const planName = !planTicket ? '' : timedPlan ? timedModes[planTicket.action] : modes[planTicket.automation ? 'auto' : planTicket.action];
   const planUnavailable = !!state.error || !!planTicket && (!state.venues.includes(planTicket.longVenue) || !state.venues.includes(planTicket.shortVenue));
   const includesVar = form.longVenue === 'variational' || form.shortVenue === 'variational';
   const includesHl = form.longVenue === 'hyperliquid' || form.shortVenue === 'hyperliquid' || form.longVenue === 'hl-xyz' || form.shortVenue === 'hl-xyz';
@@ -727,8 +764,19 @@ function Ticket({
           </div>
           {form.mode === 'auto' && <div className="ns-span-all"><Choice label="仓位管理" value={form.sizingMode ?? 'fixed'}
             options={[['fixed', '固定数量'], ['ladder', '金额梯度']] as const} onChange={value => form.funding ? requireFixed() : set('sizingMode', value)} /></div>}
+          {form.mode !== 'auto' && <div className="ns-span-all"><Choice label="拆单方式" value={timed ? 'timed' : 'single'}
+            options={[['single', '单次'], ['timed', '分时']] as const} onChange={value => {
+              setForm(prev => setNativeTimed(prev, value === 'timed'));
+              setMessage(null);
+            }} /></div>}
           {ladder ? <NativeLadderEditor value={ladder} change={value => set('ladder', value)} />
-            : input('quantity', validSymbol ? `每腿数量（${base}）` : '每腿基础币数量')}
+            : timed ? <>
+              {timedInput('totalQuantity', validSymbol ? `每腿总量（${base}）` : '每腿总量（基础币）')}
+              {timedInput('maxQuantity', validSymbol ? `每批上限（${base}）` : '每批上限（基础币）')}
+              {timedInput('intervalSec', '最短间隔（秒）')}
+              {timedInput('spreadPercent', form.mode === 'open' ? '开仓价差 ≥（%）' : '平仓价差 ≤（%）')}
+              {form.mode === 'open' && timedInput('maxLegUsdt', '每腿开仓额度（U）')}
+            </> : input('quantity', validSymbol ? `每腿数量（${base}）` : '每腿基础币数量')}
           {input('slippage', '价格保护（bp）')}
           {form.mode === 'auto' && !ladder && <>{input('open', '开仓价差 ≥（%）')}{input('close', '平仓价差 ≤（%）')}{input('budget', '每腿开仓上限（U）')}</>}
           {form.mode === 'auto' && !ladder?.repeat && input('rounds', '完整开平轮数')}
@@ -743,6 +791,10 @@ function Ticket({
             <p className="muted ns-span-all">开仓须同时满足价差和费差。常规价差达标可直接平仓，费差收窄时也可在退出价差上限内平仓。年化费差按空腿减多腿计算。仅支持双腿 USDT 加密永续。请核对每腿数量、步长和账户，预览并确认后才会启动。</p>
           </>}
         </div>
+        {timed && <p className="muted">
+          {form.mode === 'open' ? '按空腿买一与多腿卖一计算毛价差。开完即结束，不自动平仓。' : '按空腿卖一与多腿买一计算毛价差。两腿只减仓。'}
+          每批结清后开始计时。价差未达标时服务端持续等待，计划不会因等待过期，达标后按剩余数量继续。
+        </p>}
         {form.mode === 'auto' && <div className="execution-row"><Choice label="开仓触发" value={form.openStrategy ?? 'immediate'} options={openStrategies} onChange={value => set('openStrategy', value)} /></div>}
         {form.mode === 'auto' && <p className="muted">开仓比较空腿买一与多腿卖一，平仓比较空腿卖一与多腿买一。两项毛价差均以多腿价格为分母，未扣手续费和资金费。规则在服务端运行。</p>}
         {crossSettle && <p className="ns-settlement-note" role="status">跨币结算提醒：{VENUE_NAMES[form.longVenue]} 结算币种为 {VENUE_SETTLE[form.longVenue]}，{VENUE_NAMES[form.shortVenue]} 为 {VENUE_SETTLE[form.shortVenue]}，请注意 {VENUE_SETTLE[form.longVenue]}/{VENUE_SETTLE[form.shortVenue]} 汇率基差及双边保证金独立管理。</p>}
@@ -750,23 +802,25 @@ function Ticket({
         {includesHl && <p className="muted">Hyperliquid（含 XYZ）腿只发 IOC 限价单（交易所没有市价单）：首腿按保护价，对冲腿按对手价外加 5% 保护；未成交部分立即撤销，由任务按实际成交量继续处理。</p>}
         {includesLighter && <p className="muted">Lighter / Lighter RH 腿仅发 IOC 滑点保护市价单（不可撤单）；若本机同时启用 DEX 价差服务，请务必使用独立子账户。</p>}
         {unavailable && <p className="notice" role="status">{unavailable} {missingPageConfigurable.map(venue => <a key={venue} className="callout-action" href={`#/native-accounts/${venue}`}>去配置 {VENUE_NAMES[venue]} 账户</a>)} {missingManagedCex.length > 0 ? <a className="callout-action" href="#/settings">设置 → 从工作台导入 → 原油执行账户</a> : null}</p>}
-        <button type="submit" className="button primary" disabled={!!unavailable || stale || !validSymbol || form.longVenue === form.shortVenue}>{busy && !plan ? '正在读取两所盘口…' : form.mode === 'auto' ? '预览自动规则' : '预览双腿委托'}</button>
+        <button type="submit" className="button primary" disabled={!!unavailable || stale || !validSymbol || form.longVenue === form.shortVenue}>{busy && !plan ? '正在读取两所盘口…' : form.mode === 'auto' ? '预览自动规则' : timed ? `预览${timedModes[form.mode]}` : '预览双腿委托'}</button>
         {!validSymbol && <span role="status"> 请输入有效的 1:1 加密或股票/ETF 线性永续合约（如 BTCUSDT、INTCUSDT）。</span>}
         {form.longVenue === form.shortVenue && <span role="status"> 请选择两个不同交易所。</span>}
       </fieldset>
     </form>}
     {plan && <section className="execution-review ns-plan-review" aria-label="原生交易预览">
-      <div className="execution-review-title"><div><h3>{modes[plan.intent.native.automation ? 'auto' : plan.intent.native.action]}预览</h3><p>有效至 {time(plan.expiresAt)} 北京时间</p></div></div>
+      <div className="execution-review-title"><div><h3>{planName}预览</h3><p>预览有效至 {time(plan.expiresAt)} 北京时间</p></div></div>
       <p className="ns-order-text">{orderText(plan.intent.native)}</p>
       {plan.intent.native.automation?.ladder && <p>下表按首档首笔试算。实际每笔按已成交仓位、当前价差与可用额度重新计算。</p>}
-      <p>当前可成交毛价差 <strong>{pct(spreadPercent(plan.intent.native.action, [plan.legs[0].quote, plan.legs[1].quote]))}</strong> · 每腿最大预估名义额 {plan.notional} U</p>
+      <p>{timedPlan ? '首批预览毛价差' : '当前可成交毛价差'} <strong>{pct(spreadPercent(plan.intent.native.action, [plan.legs[0].quote, plan.legs[1].quote]))}</strong> · 每腿最大预估名义额 {plan.notional} U</p>
+      {timedPlan && <p>{meetsThreshold(plan.intent.native.action, [plan.legs[0].quote, plan.legs[1].quote], timedPlan.spreadPercent)
+        ? '预览时价差达标，发单前将重新核对。' : '预览时价差未达标，启动后将等待价差达标。'}下表仅展示首批。</p>}
       <div className="execution-table-wrap"><table className="execution-progress-table"><thead><tr><th scope="col">交易腿 / 账户</th><th scope="col">合约数量</th><th scope="col">买一 / 卖一</th><th scope="col">价格界限</th></tr></thead><tbody>{plan.legs.map((leg, i) => <tr key={leg.venue}>
         <th scope="row">{i === 0 ? '多腿' : '空腿'} · {VENUE_NAMES[leg.venue]}<small>{nativeVenueSymbol(leg.venue, planBase)} · {VENUE_SETTLE[leg.venue]} · {leg.accountId}</small></th>
         <td data-label="合约数量">{leg.orderSide === 'buy' ? '买' : '卖'} {leg.quantity}<small>每单位 {leg.instrument.contractSize} {planBase}{leg.reduceOnly ? ' · 只减仓' : ''}</small></td>
         <td data-label="买一 / 卖一">{leg.quote.bid} / {leg.quote.ask} {VENUE_SETTLE[leg.venue]}<small>{time(leg.quote.receivedAt)} 北京时间</small></td><td data-label="价格界限">{leg.priceBound} {VENUE_SETTLE[leg.venue]}</td>
       </tr>)}</tbody></table></div>
       <p>首腿以保护价 IOC 下单，成交部分由另一所市价对冲。对冲成交价可能越过预览界限。</p>
-      <div className="execution-actions"><button type="button" className="button primary" disabled={busy || !!lookup || expired || stale || planUnavailable || typeof record === 'string'} onClick={() => void confirm(plan)}>{expired ? '预览已过期' : pending ? '按原请求编号确认' : plan.intent.native.automation ? '确认启动规则' : '确认双腿委托'}</button>
+      <div className="execution-actions"><button type="button" className="button primary" disabled={busy || !!lookup || expired || stale || planUnavailable || typeof record === 'string'} onClick={() => void confirm(plan)}>{expired ? '预览已过期' : pending ? '按原请求编号确认' : timedPlan ? `确认启动${planName}` : plan.intent.native.automation ? '确认启动规则' : '确认双腿委托'}</button>
         {!pending && <button type="button" className="button secondary" disabled={busy} onClick={() => { setPlan(null); setMessage(null); }}>返回修改</button>}</div>
     </section>}
     {message && <p role="status" className={message.tone === 'err' ? 'execution-message warning' : 'execution-message'}>{message.text}</p>}
@@ -823,7 +877,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
       const changedVenues = next.longVenue !== prev.longVenue || next.shortVenue !== prev.shortVenue;
       if (changedVenues) venuesSynced.current = true;
       return changedVenues || next.symbol !== prev.symbol || next.mode !== prev.mode || next.sizingMode !== prev.sizingMode
-        ? resetNativeRepeat(next) : next;
+        ? resetNativeRepeat(setNativeTimed(next, false)) : next;
     });
   }, []);
   useEffect(() => {
@@ -844,7 +898,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
   const refresh = desk.refresh;
   const staleStatus = !desk.data || !!desk.error || desk.status === 'offline' || desk.status === 'paused';
   const accepted = useCallback((id: string | null) => {
-    if (id === null) setForm(prev => resetNativeRepeat(prev.openStrategy === 'sustained-30s' ? { ...prev, openStrategy: 'immediate' } : prev));
+    if (id === null) setForm(prev => setNativeTimed(resetNativeRepeat(prev.openStrategy === 'sustained-30s' ? { ...prev, openStrategy: 'immediate' } : prev), false));
     track(id);
     void refresh();
   }, [refresh]);
@@ -880,10 +934,13 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
   }
 
   async function stop(rule: RuleView, closeOnly = false) {
-    const label = closeOnly ? '只平不开' : '停止规则';
+    const timed = rule.ticket.automation?.timed;
+    const label = closeOnly ? '只平不开' : timed ? '停止计划' : '停止规则';
     const message = closeOnly ? '停止新增加仓。在途任务继续结清，已有仓位等原减仓条件达标后分批平仓，清零后结束。切换后无法恢复加仓。'
+      : timed ? `${rule.ticket.symbol} · ${VENUE_NAMES[rule.ticket.longVenue]} 多 / ${VENUE_NAMES[rule.ticket.shortVenue]} 空。停止后不再发起新批次，已受理的批次继续结清。剩余仓位交由手动管理。`
       : '停止新的开平仓触发，在途任务继续结清。剩余仓位交由手动管理。';
-    if (!await dialog.confirm(message, { title: closeOnly ? '切换为只平不开' : '停止这条自动规则', confirmLabel: label, tone: 'danger' }) || !dialog.isAlive()) return;
+    const title = closeOnly ? '切换为只平不开' : timed ? '停止' + timedModes[rule.ticket.action] : '停止这条自动规则';
+    if (!await dialog.confirm(message, { title, confirmLabel: label, tone: 'danger' }) || !dialog.isAlive()) return;
     try {
       await tradeRequests.submit({ slot: (closeOnly ? 'native-close-only:' : 'native-stop:') + rule.id, label: closeOnly ? '原生规则只平不开' : '停止原生规则', domain: 'execution', operation: 'native-stop' }, async requestId => {
         const result = await writeTradeRequest<RuleView>('/api/native-spread/stop', { id: rule.id, requestId, ...(closeOnly ? { closeOnly: true } : {}) });
@@ -954,7 +1011,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
         symbol={form.symbol}
         longVenue={form.longVenue}
         shortVenue={form.shortVenue}
-        quantity={form.mode === 'auto' && form.sizingMode === 'ladder' ? '' : form.quantity}
+        quantity={form.mode === 'auto' && form.sizingMode === 'ladder' ? '' : form.timed?.maxQuantity ?? form.quantity}
         refreshTrigger={0}
         onExpired={sessionExpired}
       />
@@ -969,16 +1026,16 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, onExpire
         const rBase = baseOfSymbol(rule.ticket.symbol);
         const spec = rule.ticket.automation, ladder = spec?.ladder;
         const rSettle = VENUE_SETTLE[rule.ticket.longVenue] === VENUE_SETTLE[rule.ticket.shortVenue] ? VENUE_SETTLE[rule.ticket.longVenue] : `${VENUE_SETTLE[rule.ticket.longVenue]}/${VENUE_SETTLE[rule.ticket.shortVenue]}`;
-        return <article key={rule.id} className="execution-job"><header><div><h3>{rule.ticket.symbol} · {VENUE_NAMES[rule.ticket.longVenue]} 多 / {VENUE_NAMES[rule.ticket.shortVenue]} 空</h3>
+        return <article key={rule.id} className="execution-job"><header><div><h3>{spec?.timed && `${timedModes[rule.ticket.action]} · `}{rule.ticket.symbol} · {VENUE_NAMES[rule.ticket.longVenue]} 多 / {VENUE_NAMES[rule.ticket.shortVenue]} 空</h3>
           <p>{ladder && rule.phase === 'holding' ? '持仓中' : phases[rule.phase]} · {rule.note}</p></div>{rule.phase !== 'ended' && <div className="execution-actions">
             {ladder && !rule.closeOnly && rule.phase !== 'review' && <button type="button" className="button secondary" disabled={rule.stopping || stale} onClick={() => void stop(rule, true)}>只平不开</button>}
-            <button type="button" className="button secondary" disabled={rule.stopping || stale} onClick={() => void stop(rule)}>停止规则</button></div>}</header>
+            <button type="button" className="button secondary" disabled={rule.stopping || stale} onClick={() => void stop(rule)}>{spec?.timed ? '停止计划' : '停止规则'}</button></div>}</header>
           <div className="ns-rule-body">
-          {ladder ? <>
+          {spec?.timed ? <TimedProgress rule={rule} base={rBase} /> : ladder ? <>
             <p>金额梯度 · {rule.closeOnly ? '只平不开' : spec?.openStrategy === 'sustained-30s' ? '持续 30 秒开仓' : '即时开仓'} · 已完成 {rule.completed} {rule.closeOnly || rule.phase === 'ended' ? '轮' : ladder.repeat ? '轮 · 持续循环' : `/ ${spec?.rounds} 轮`}</p>
             <NativeLadderSummary ladder={ladder} base={rBase} />
           </> : <p>{spec?.funding ? nativeFundingSummary(spec) : `开仓 ≥ ${spec?.openPercent}%${spec?.openStrategy === 'sustained-30s' ? ' 持续 30 秒' : ''} · 平仓 ≤ ${spec?.closePercent}%`} · 已完成 {rule.completed} / {spec?.rounds} 轮</p>}
-          <p>{!ladder && `每腿目标 ${rule.ticket.quantity} ${rBase} · `}{rule.positionVerified === true ? `上次核对每腿 ${rule.held} ${rBase}` : '两腿实际持仓待核对'} · 开仓上限 {spec?.maxLegUsdt} U（{rSettle}）</p>
+          {!spec?.timed && <p>{!ladder && `每腿目标 ${rule.ticket.quantity} ${rBase} · `}{rule.positionVerified === true ? `上次核对每腿 ${rule.held} ${rBase}` : '两腿实际持仓待核对'} · 开仓上限 {spec?.maxLegUsdt} U（{rSettle}）</p>}
           {rule.observation && <p>上次{rule.observation.action === 'open' ? '开仓' : '平仓'}毛价差 {pct(rule.observation.percent)} · {time(rule.observation.at)} 北京时间</p>}
           {rule.jobId && <button type="button" className="button secondary" title={rule.jobId} onClick={() => track(rule.jobId)}>查看最近任务 {rule.jobId.slice(0, 8)}</button>}
           </div>

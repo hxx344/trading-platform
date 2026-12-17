@@ -773,7 +773,11 @@ test('Gate 下单应答分类：400/422 明确拒单标签为 rejected；429/5xx
   };
   const connector = createGateConnector({ credentials: () => creds(), fetchImpl, now: () => clock, timeoutMs: 200 });
 
-  for (const [status, label] of [
+  for (const [status, label, reasonCode] of [
+    [400, 'IOC_NOT_FILL', 'price_moved'],
+    [422, 'PRICE_EXCEED_LIMIT', 'price_moved'],
+    [400, 'ORDER_PRICE_TOO_HIGH', 'price_moved'],
+    [400, 'ORDER_PRICE_TOO_LOW', 'price_moved'],
     [400, 'INSUFFICIENT_AVAILABLE'],
     [422, 'ORDER_SIZE_TOO_SMALL'],
     [400, 'REDUCE_ONLY_CONFLICT'],
@@ -782,7 +786,7 @@ test('Gate 下单应答分类：400/422 明确拒单标签为 rejected；429/5xx
     postAction = async () => jsonReply(status, { label, message: 'denied' });
     await assert.rejects(
       connector.place(binding(), orderReq(), { signal: signal(), beforeSend: () => undefined, ackOnly: true }),
-      kind('rejected'),
+      (error: unknown) => error instanceof VenueError && error.kind === 'rejected' && error.reasonCode === reasonCode,
       `${status}:${label}`,
     );
   }
@@ -790,6 +794,7 @@ test('Gate 下单应答分类：400/422 明确拒单标签为 rejected；429/5xx
   for (const [name, fn] of [
     ['429', async () => jsonReply(429, { label: 'TOO_MANY_REQUESTS', message: 'slow down' })],
     ['500', async () => jsonReply(500, { label: 'INTERNAL', message: 'err' })],
+    ['502 价格标签', async () => jsonReply(502, { label: 'IOC_NOT_FILL' })],
     ['html-502', async () => textReply(502, '<html>bad gateway</html>')],
     ['unknown-400', async () => jsonReply(400, { label: 'UNCLASSIFIED_NEW_LABEL', message: 'mystery' })],
     ['duplicate', async () => jsonReply(400, { label: 'DUPLICATE_ORDER', message: 'dup' })],
@@ -800,7 +805,7 @@ test('Gate 下单应答分类：400/422 明确拒单标签为 rejected；429/5xx
     postAction = fn;
     await assert.rejects(
       connector.place(binding(), orderReq(), { signal: signal(), beforeSend: () => undefined, ackOnly: true }),
-      kind('uncertain'),
+      (error: unknown) => error instanceof VenueError && error.kind === 'uncertain' && error.reasonCode === undefined,
       name,
     );
   }

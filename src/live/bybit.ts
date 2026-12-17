@@ -87,7 +87,7 @@ const LEDGER_TYPES = new Set(['SETTLEMENT', 'TRADE', 'LIQUIDATION', 'ADL']);
 const BASE_COINS: Record<string, string> = { BZUSDT: 'BZ', CLUSDT: 'CL' };
 
 type Mode = 'one-way' | 'hedge';
-type Failure = { kind: 'timestamp' | 'rejected' | 'unknown'; message: string };
+type Failure = { kind: 'timestamp' | 'rejected' | 'unknown'; message: string; code?: number };
 function classify(reply: HttpReply): Failure | null {
   const data = reply.data, raw = data !== null && typeof data === 'object' && !Array.isArray(data) ? (data as { retCode?: unknown }).retCode : undefined;
   const code = Number.isSafeInteger(raw) ? raw as number : undefined;
@@ -96,7 +96,7 @@ function classify(reply: HttpReply): Failure | null {
   const message = `Bybit HTTP ${reply.status}${code === undefined ? '' : ` 错误码 ${code}`}${typeof text === 'string' ? `：${text.slice(0, 120)}` : ''}`;
   if (reply.status >= 500 || code === undefined) return { kind: 'unknown', message };
   if (code === TIMESTAMP_CODE) return { kind: 'timestamp', message };
-  return { kind: KNOWN_REJECTIONS.has(code) ? 'rejected' : 'unknown', message };
+  return { kind: KNOWN_REJECTIONS.has(code) ? 'rejected' : 'unknown', message, code };
 }
 const sideText = (side: 'buy' | 'sell'): string => side === 'buy' ? 'Buy' : 'Sell';
 const sideOf = (value: unknown): 'buy' | 'sell' => value === 'Buy' ? 'buy' : value === 'Sell' ? 'sell' : (() => { throw new ShapeError('方向无效'); })();
@@ -181,6 +181,9 @@ export function createBybitConnector(options: BybitConnectorOptions): ChaseConne
       if (failure.kind === 'timestamp' && attempt === 0) {
         try { await syncClock(signal); } catch (error) { throw new VenueError(mutation ? 'rejected' : 'read-failed', `${failure.message}；时钟同步失败：${describe(error)}`); }
         continue;
+      }
+      if (mutation && path === '/v5/order/create' && failure.kind === 'rejected' && failure.code === 110003) {
+        throw new VenueError('rejected', failure.message, { reasonCode: 'price_moved' });
       }
       throw new VenueError(mutation ? (failure.kind === 'unknown' ? 'uncertain' : 'rejected') : 'read-failed', failure.message);
     }

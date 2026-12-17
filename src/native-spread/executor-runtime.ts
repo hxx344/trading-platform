@@ -9,7 +9,8 @@ import { nativeIntent, NATIVE_PORTFOLIO_READ_MS, parseNativeTicket, type NativeP
 import type { Store } from '../store.ts';
 import type { createNativeRules as CreateNativeRules } from './rules.ts';
 import type { NativeOpenBudget } from './execution.ts';
-import { initialLadderQuantity, sizeLadder } from './ladder.ts';
+import { initialLadderQuantity, quantityGrid, sizeLadder } from './ladder.ts';
+import { timedQuantity } from './timed.ts';
 
 type Core = ReturnType<typeof createExecutorCore>;
 const VAR_PREVIEW_TIMEOUT_MS = 55_000;
@@ -57,8 +58,28 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       const sized = { ...ladder, sizing: sizeLadder([instruments[0]!, instruments[1]!], books, ticket.slippageBps) };
       ticket = { ...ticket, quantity: initialLadderQuantity(sized, books), automation: { ...ticket.automation!, ladder: sized } };
     }
+    const timed = ticket.automation?.timed;
+    if (timed) {
+      if (ticket.quantity !== '0') reject('native_timed', '请由执行服务换算分时首批数量');
+      const instruments = await Promise.all([
+        pairExecution.readInstrument(ticket.longVenue, ticket.symbol, signal),
+        pairExecution.readInstrument(ticket.shortVenue, ticket.symbol, signal),
+      ]);
+      ticket = { ...ticket, quantity: timedQuantity(timed, quantityGrid(instruments), timed.totalQuantity) };
+    }
     // Obtain a fresh quote for the exact first order, including size-dependent RFQs.
-    const pair = await planPair(nativeIntent(ticket, bounds), onQuoteRead, signal);
+    let pair = await planPair(nativeIntent(ticket, bounds), onQuoteRead, signal);
+    if (timed) {
+      for (let attempt = 1; ; attempt++) {
+        const [long, short] = pair.plan.legs;
+        const quantity = timedQuantity(timed, quantityGrid([long.instrument, short.instrument]), timed.totalQuantity,
+          ticket.action === 'open' ? pair.quoteEvidence : undefined);
+        if (quantity === ticket.quantity) break;
+        if (attempt >= 3) reject('native_timed', '首批询价时最小下单量变化，请重新预览', 409);
+        ticket = { ...ticket, quantity };
+        pair = await planPair(nativeIntent(ticket), onQuoteRead, signal);
+      }
+    }
     signal?.throwIfAborted();
     if (ticket.automation?.ladder?.sizing) {
       const [long, short] = pair.plan.legs;

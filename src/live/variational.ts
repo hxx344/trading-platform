@@ -13,7 +13,7 @@ import { cmp, isMultiple, isZero, mul, sub, units } from '../decimal.ts';
 import type { VariationalSession, VariationalTradingCredentials } from '../monitor/variational-session.ts';
 import { isDedicatedCommodityBase, isDynamicNativeSymbol, knownEquityTickerOf, nativeBaseOf } from './native-symbols.ts';
 import {
-  VARIATIONAL_ADDRESS_PATTERN, VARIATIONAL_USER_AGENT, requestVariational, requestVariationalWrite, type VariationalFetcher,
+  VARIATIONAL_ADDRESS_PATTERN, VARIATIONAL_USER_AGENT, isVariationalSlippageRejection, requestVariational, requestVariationalWrite, type VariationalError, type VariationalFetcher,
 } from '../vendor/variational-market.mjs';
 import { VAR_STATS_V2_URL, parseVarStats } from '../vendor/variational-stats.ts';
 import { exchange, type FetchLike } from './http.ts';
@@ -520,9 +520,10 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
   };
 
   function handleRequestError(error: unknown, creds: VariationalTradingCredentials, mutation: boolean, verb: string): never {
-    const err = error as { rejected?: boolean; blocked?: boolean; orderRejected?: boolean; message?: string; variational?: boolean };
+    const err = error as Partial<VariationalError>;
     if (err?.orderRejected) {
-      throw new VenueError('rejected', err.message || `Variational ${verb}被拒绝`);
+      throw new VenueError('rejected', err.message || `Variational ${verb}被拒绝`,
+        mutation && err.slippageRejected === true ? { reasonCode: 'price_moved' } : undefined);
     }
     if (err?.rejected) {
       session.report(creds.revision, 'rejected');
@@ -832,7 +833,10 @@ export function createVariationalConnector(options: VariationalConnectorOptions)
     if (!isZero(filledQuantity) && averagePrice === null) throw new ShapeError('Variational 有成交但没有成交均价');
     const updatedRaw = row.updated_at ?? row.executed_at ?? row.created_at ?? row.timestamp;
     const updatedAt = updatedRaw !== undefined && updatedRaw !== null ? timestampMs(updatedRaw, '委托更新时间') : now();
-    return { clientOrderId, remoteId, varOrderIdentity: identity, symbol, side, quantity, filledQuantity, averagePrice, status, terminal, updatedAt };
+    const slippageRejected = statusRaw === 'rejected' && isZero(filledQuantity)
+      && isVariationalSlippageRejection(row.reject_reason);
+    return { clientOrderId, remoteId, varOrderIdentity: identity, symbol, side, quantity, filledQuantity, averagePrice, status, terminal, updatedAt,
+      ...(slippageRejected ? { reasonCode: 'price_moved' as const } : {}) };
   }
 
   async function lookupLegacyOrder(remoteId: string, base: string, window: OrderLookupOptions['varCreateWindow'], filters: Record<string, string>[], read: ReadOrderPages, parse: ParseHistoryOrder) {

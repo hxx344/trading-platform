@@ -7,7 +7,8 @@ import { meetsThreshold, parseNativeTicket, sameNativePair, spreadPercent, sprea
 import { createQuoteClock, crossedClockStep, type QuoteClockBasis } from './clock.ts';
 import { acceptNativeIntent, type NativeRuleBooks, type NativeRuleHooks, type NativeRulePreview } from './execution.ts';
 import { decodeRule, encodeRule, gateReviewNote, unverifiedGateUnits, type Phase, type Principal, type Rule, type RuleTicket } from './records.ts';
-import { closeCandidates, openCandidate, ladderTargets, type LadderMove } from './ladder.ts';
+import { closeCandidates, openCandidate, ladderTargets, quantityGrid, type LadderMove } from './ladder.ts';
+import { timedOpenCap, timedQuantity, timedVarBound } from './timed.ts';
 import { checkOpenSource, coversNextObservation, nativeOpenStrategy, type NativeOpenTime } from './strategy.ts';
 
 type Strategy = ReturnType<typeof nativeOpenStrategy>;
@@ -38,19 +39,29 @@ const principal = (leg: NativeRulePreview['legs'][number]): Principal => ({
   quantityStep: leg.instrument.quantityStep, assetClass: leg.instrument.assetClass ?? 'crypto',
   ...(leg.venue === 'gate' ? { gateQuantityUnit: 'base' } : {}),
 });
-function validatePlan(rule: Pick<Rule, 'principals' | 'held' | 'ticket'>, plan: NativeRulePreview, action: Action): void {
+const timedWaiting = (action: Action) => action === 'open' ? '等待开仓价差达标' : '等待平仓价差达标';
+function validatePlan(rule: Rule, plan: NativeRulePreview, action: Action): void {
+  const spec = rule.ticket.automation;
+  if (spec.timed) {
+    const grid = quantityGrid([plan.legs[0].instrument, plan.legs[1].instrument]);
+    if (action !== rule.ticket.action || JSON.stringify(grid) !== JSON.stringify(rule.timedGrid)) {
+      reject('native_binding', '分时计划方向或两所数量限制变化，请重新核对', 409);
+    }
+  }
   for (const [i, leg] of plan.legs.entries()) {
     const binding = rule.principals[i];
     if (!binding || binding.accountKey !== leg.accountKey || binding.credentialVersion !== leg.credentialVersion || binding.accountMode !== leg.accountMode
       || binding.contractSize !== leg.instrument.contractSize || leg.venue !== (i === 0 ? rule.ticket.longVenue : rule.ticket.shortVenue) || leg.symbol !== rule.ticket.symbol
       || (leg.venue === 'gate' && (binding.gateQuantityUnit !== 'base' || leg.instrument.contractSize !== '1'))
       || (rule.ticket.automation.funding && binding.assetClass !== 'crypto')
-      || ((rule.ticket.automation.ladder || rule.ticket.automation.funding || leg.venue === 'gate') && (binding.quantityStep !== leg.instrument.quantityStep || binding.assetClass !== (leg.instrument.assetClass ?? 'crypto')))) {
+      || (spec.timed && binding.positionMode !== leg.positionMode)
+      || ((spec.timed || spec.ladder || spec.funding || leg.venue === 'gate') && (binding.quantityStep !== leg.instrument.quantityStep || binding.assetClass !== (leg.instrument.assetClass ?? 'crypto')))) {
       reject('native_binding', '原生规则的账户、合约或面值已变化，请核对', 409);
     }
-    if (cmp(mul(leg.baseline, leg.instrument.contractSize), rule.held) !== 0) reject('native_position', '交易所同方向持仓与规则持有数量不符，请核对', 409);
+    const expected = spec.timed ? add(binding.offset!, rule.held) : rule.held;
+    if (cmp(mul(leg.baseline, leg.instrument.contractSize), expected) !== 0) reject('native_position', '交易所同方向持仓与规则持有数量不符，请核对', 409);
   }
-  if (action === 'open' && cmp(plan.notional, rule.ticket.automation.maxLegUsdt) > 0) reject('native_budget', '预览每腿名义额超过规则上限', 409);
+  if (!spec.timed && action === 'open' && cmp(plan.notional, spec.maxLegUsdt) > 0) reject('native_budget', '预览每腿名义额超过规则上限', 409);
 }
 export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
   db.exec(`CREATE TABLE IF NOT EXISTS native_spread_rules (
@@ -65,7 +76,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     return row ? decode(row) : reject('native_rule', '找不到这条原生规则', 404);
   };
   const update = (rule: Rule) => {
-    const generation = inFlight(rule.phase) && !rule.stopping && (rule.ticket.automation.funding || rule.ticket.automation.ladder || rule.ticket.automation.openStrategy === 'sustained-30s')
+    const generation = inFlight(rule.phase) && !rule.stopping && (rule.ticket.automation.timed || rule.ticket.automation.funding || rule.ticket.automation.ladder || rule.ticket.automation.openStrategy === 'sustained-30s')
       ? (db.prepare('SELECT generation FROM writer WHERE id=1').get() as { generation: number } | undefined)?.generation : undefined;
     db.prepare('UPDATE native_spread_rules SET ended=?,json=? WHERE id=?').run(rule.phase === 'ended' ? 1 : 0, encodeRule(rule, generation), rule.id);
   };
@@ -79,7 +90,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     const monotonicAt = monotonicNow();
     return { wallAt: hooks.now(), monotonicAt };
   };
-  const view = ({ principals: _principals, fundingIdentity: _identity, pending, renewContinuation: _renewContinuation, ...rule }: Rule) => ({
+  const view = ({ principals: _principals, fundingIdentity: _identity, timedGrid: _grid, pending, renewContinuation: _renewContinuation, ...rule }: Rule) => ({
     ...rule, positionVerified: rule.positionVerified && !inFlight(rule.phase), jobId: pending?.jobId ?? rule.lastJob, observation: observations.get(rule.id) ?? null,
   });
   /** Called again inside the executor's confirm transaction, including for manual previews issued before the rule started. */
@@ -105,10 +116,24 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       if (active().length >= 12) reject('native_limit', '最多同时管理 12 条原生规则', 409);
       const rule: Rule = { id: plan.id, ticket, principals: plan.legs.map(principal), positionVerified: true, held: '0', completed: 0, phase: 'waiting',
         stopping: false, pending: null, lastJob: null, note: '等待开仓阈值', createdAt: hooks.now() };
+      const timed = ticket.automation.timed;
+      if (timed) {
+        if (ticket.quantity === '0') reject('native_preview', '请重新预览分时计划', 409);
+        rule.held = ticket.action === 'close' ? timed.totalQuantity : '0';
+        rule.phase = ticket.action === 'close' ? 'holding' : 'waiting';
+        rule.note = timedWaiting(ticket.action);
+        rule.nextAt = 0;
+        rule.timedGrid = quantityGrid([plan.legs[0].instrument, plan.legs[1].instrument]);
+        rule.principals = plan.legs.map(leg => {
+          const offset = sub(mul(leg.baseline, leg.instrument.contractSize), rule.held);
+          if (cmp(offset, '0') < 0) reject('close_exceeds_position', '分时平仓总量超过可平持仓', 409);
+          return { ...principal(leg), offset, positionMode: leg.positionMode };
+        });
+      }
       if (ticket.automation.funding && rule.principals.some(p => p.assetClass !== 'crypto')) {
         return reject('native_preview', '资金费规则仅支持加密永续，请重新预览', 409);
       }
-      validatePlan(rule, plan, 'open');
+      validatePlan(rule, plan, ticket.action);
       if (ticket.automation.funding) {
         const signal = hooks.funding?.(ticket);
         if (!signal?.identity || !Number.isFinite(signal.gapPct)) return reject('native_preview', '请先启用合约行情监控并核实两腿 USDT 加密永续、周期和新鲜资金费', 409);
@@ -125,7 +150,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     rule.phase = 'ended'; observations.delete(rule.id); openChecks.delete(rule.id); sources.delete(rule.id);
     // Stop does not read exchange accounts. The user may have changed a leg since the last fill.
     if (rule.stopping) rule.positionVerified = false;
-    rule.note = rule.positionVerified ? (rule.closeOnly ? '只平不开已结束，规则持仓已清零' : '已完成设定轮数') : '已停止自动触发，请在两家交易所核对持仓。' + reviewNote;
+    rule.note = rule.positionVerified ? (rule.ticket.automation.timed ? '分时计划已完成' : rule.closeOnly ? '只平不开已结束，规则持仓已清零' : '已完成设定轮数') : '已停止自动触发，请在两家交易所核对持仓。' + reviewNote;
   }
   function stop(id: string, request?: { requestId: string; session: string; closeOnly?: true }) {
     const apply = () => {
@@ -174,8 +199,15 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       || long.symbol !== rule.ticket.symbol || short.symbol !== rule.ticket.symbol || job.status === 'attention' || cmp(long.filledBarrels, short.filledBarrels) !== 0) {
       review(rule, job.reason ?? '成交或合约身份需要人工核对'); return;
     }
+    const spec = rule.ticket.automation, timed = spec.timed;
+    if (timed && (!pending.quantity || pending.action !== rule.ticket.action || job.action !== pending.action ||
+      job.legs.some(leg => cmp(leg.plannedBarrels, pending.quantity!) !== 0) ||
+      cmp(long.filledBarrels, pending.quantity) > 0 || cmp(pending.quantity, timed.maxQuantity) > 0)) {
+      review(rule, '分时任务方向或数量与原计划不符，请核对'); return;
+    }
     const empty = job.status === 'failed' && cmp(long.filledBarrels, '0') === 0
-      && ['price_moved', 'lead_unfilled', 'native_budget'].includes(job.endCode ?? '');
+      && (['price_moved', 'lead_unfilled', 'native_budget'].includes(job.endCode ?? '')
+        || (!!timed && ['native_price_rejected', 'native_not_created', 'native_quote'].includes(job.endCode ?? '')));
     if (!empty) {
       if (job.status !== 'completed' || cmp(long.filledBarrels, '0') <= 0) {
         review(rule, job.reason ?? '任务未完成，请在两家交易所核对'); return;
@@ -189,12 +221,34 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
         !isMultiple(remaining, ladder.sizing!.step) || cmp(remaining, ladderTargets(ladder).at(-1)!) > 0)) {
         review(rule, '梯度成交量超出委托、共同步长或目标上限，请核对两所持仓'); return;
       }
+      if (timed && (!isMultiple(remaining, rule.timedGrid!.step) || cmp(remaining, timed.totalQuantity) > 0)) {
+        review(rule, '分时成交量超出共同步长或计划总量，请核对'); return;
+      }
       rule.held = remaining;
-      if (pending.action === 'close' && rule.held === '0') rule.completed++;
+      if (timed || (pending.action === 'close' && rule.held === '0')) rule.completed++;
     }
     rule.positionVerified = true;
+    if (timed) {
+      const action = rule.ticket.action;
+      const left = action === 'open' ? sub(timed.totalQuantity, rule.held) : rule.held;
+      rule.phase = action === 'open' ? 'waiting' : 'holding';
+      rule.nextAt = 0;
+      if (rule.stopping || left === '0') end(rule);
+      else {
+        try { timedQuantity(timed, rule.timedGrid!, left); }
+        catch { review(rule, '分时余量无法按两所最小数量和每批上限继续拆分，请核对'); return; }
+        rule.nextAt = hooks.now() + timed.intervalSec * 1000;
+        const reason = job.endCode === 'native_price_rejected' ? '交易所价格或 IOC 拒单'
+          : job.endCode === 'native_not_created' ? '原单已核实未创建'
+          : job.endCode === 'price_moved' ? '盘口越过保护价，未发送'
+          : job.endCode === 'native_quote' ? '盘口失效，未发送'
+          : job.endCode === 'native_budget' ? '超出开仓额度，未发送' : '首腿零成交';
+        rule.note = (empty ? reason + '，' : '') + timedWaiting(action);
+      }
+      save(rule);
+      return;
+    }
     rule.phase = rule.held === '0' ? 'waiting' : 'holding';
-    const spec = rule.ticket.automation;
     if (rule.stopping || (rule.closeOnly && rule.held === '0') || (!spec.ladder?.repeat && rule.completed >= spec.rounds)) end(rule);
     else rule.note = rule.phase === 'waiting' ? '等待开仓阈值' : rule.closeOnly ? '只平不开，等待减仓价差'
       : spec.ladder ? '按实际成交量等待下一档开平条件' : '等待平仓阈值';
@@ -298,7 +352,8 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
   async function evaluate(rule: Rule, strategy: Strategy, running: () => boolean) {
     if (inFlight(rule.phase)) { reconcile(rule); return; }
     if (rule.phase === 'review') return;
-    const spec = rule.ticket.automation, ladder = spec.ladder;
+    const spec = rule.ticket.automation, ladder = spec.ladder, timed = spec.timed;
+    if (timed && hooks.now() < rule.nextAt!) return;
     const observeOpen = strategy.needsContinuity && (rule.phase === 'waiting' || (!!ladder && !rule.closeOnly));
     // Variational 的询价与 Hyperliquid、Aster、Bitget 的盘口都是逐次 REST 读取，按同一间隔节流。
     if ([rule.ticket.longVenue, rule.ticket.shortVenue].some(venue => !isCexVenue(venue))) {
@@ -316,10 +371,24 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       return !latest.stopping && latest.phase === rule.phase && latest.closeOnly === rule.closeOnly;
     };
     const closes = ladder ? closeCandidates(ladder, rule.held) : [];
-    const obsQuantity = closes[0]?.quantity ?? (rule.held === '0' ? rule.ticket.quantity : rule.held);
+    const left = timed && rule.ticket.action === 'open' ? sub(timed.totalQuantity, rule.held) : rule.held;
+    let obsQuantity = timed ? timedQuantity(timed, rule.timedGrid!, left)
+      : closes[0]?.quantity ?? (rule.held === '0' ? rule.ticket.quantity : rule.held);
     if (observeOpen) quoteClock.observe(sampleClock());
     let incoming = await hooks.books(rule.ticket, obsQuantity);
     if (!current()) return;
+    if (timed && rule.ticket.action === 'open') {
+      const tried = new Set<string>();
+      for (;;) {
+        tried.add(obsQuantity);
+        const exact = timedQuantity(timed, rule.timedGrid!, left, incoming);
+        if (exact === obsQuantity) break;
+        if (tried.has(exact) || tried.size >= 3) reject('quote_incomplete', '本批数量随报价变化，等待重新询价', 409);
+        obsQuantity = exact;
+        incoming = await hooks.books(rule.ticket, exact);
+        if (!current()) return;
+      }
+    }
     let move: LadderMove | null = null;
     if (ladder) {
       const rfq = [rule.ticket.longVenue, rule.ticket.shortVenue].includes('variational');
@@ -368,12 +437,18 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
         return;
       }
     }
-    const action = move?.action ?? (rule.phase === 'holding' ? 'close' : 'open');
+    const action = timed ? rule.ticket.action : move?.action ?? (rule.phase === 'holding' ? 'close' : 'open');
     const continuous = action === 'open' && strategy.needsContinuity;
-    const level = move && ladder ? ladder.levels[move.index]! : spec;
+    const level = timed ? { openPercent: timed.spreadPercent, closePercent: timed.spreadPercent }
+      : move && ladder ? ladder.levels[move.index]! : spec;
     const { books, advanced, timing } = continuous ? checkSources(rule.id, incoming, true)
       : { books: incoming, advanced: true, timing: { wallAt: hooks.now(), wallValidUntil: Infinity, monotonicAt: 0, monotonicValidUntil: Infinity } };
     observations.set(rule.id, { percent: spreadPercent(action, books), at: timing.wallAt, action });
+    if (timed && !meetsThreshold(action, books, timed.spreadPercent)) {
+      const note = timedWaiting(action);
+      if (rule.note !== note) { rule.note = note; save(rule); }
+      return;
+    }
     const guard = spec.funding;
     const fundingExit = !!guard && action === 'close' && !meetsThreshold(action, books, level.closePercent);
     // Regular price-based exits remain available if the funding feed is interrupted.
@@ -390,7 +465,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     if (action === 'open') {
       checkFunding();
       let activeCheck = openChecks.get(rule.id);
-      const key = level.openPercent + '/' + (move?.quantity ?? rule.ticket.quantity);
+      const key = level.openPercent + '/' + (move?.quantity ?? obsQuantity);
       if (activeCheck?.key !== key) {
         activeCheck = { key, check: strategy.create(level.openPercent) };
         openChecks.set(rule.id, activeCheck);
@@ -405,14 +480,23 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       checkFunding();
       bounds = spreadPrices(action, books);
     }
+    if (timed && rule.ticket.longVenue === 'variational') {
+      bounds[0] = timedVarBound(action, bounds, timed.spreadPercent, rule.ticket.slippageBps);
+    }
     const { automation: _spec, ...fixed } = rule.ticket;
     const ticket = { ...fixed, action, quantity: move?.quantity ?? obsQuantity };
     const session = ruleSession(rule.id);
     const observePreviewClock = continuous ? watchPreviewClock(timing) : undefined;
-    const openCap = action === 'open' ? move?.openCap ?? spec.maxLegUsdt : undefined;
-    const plan = await hooks.preview(ticket, session, bounds, openCap ? { cap: openCap, floor: ladder?.minOrderUsdt } : undefined, observePreviewClock);
+    const openCap = action === 'close' ? undefined : timed ? timedOpenCap(timed, ticket.quantity, add(rule.held, ticket.quantity)) : move?.openCap ?? spec.maxLegUsdt;
+    const plan = await hooks.preview(ticket, session, bounds, openCap ? { cap: openCap, floor: timed ? '0' : ladder?.minOrderUsdt } : undefined, observePreviewClock);
     if (!current()) return;
     validatePlan(rule, plan, action);
+    if (timed && openCap) {
+      if (cmp(plan.notional, openCap) > 0) reject('native_budget', '当前价格超出分时计划开仓额度，等待新报价', 409);
+      if (!plan.quoteEvidence || timedQuantity(timed, rule.timedGrid!, left, plan.quoteEvidence) !== ticket.quantity) {
+        reject('quote_incomplete', '开仓最小下单量变化，等待重新询价', 409);
+      }
+    }
     if (ladder && openCap && (cmp(plan.notional, openCap) > 0 || !plan.quoteEvidence ||
       plan.quoteEvidence.some(quote => units(quote.bid) * units(ticket.quantity) < units(ladder.minOrderUsdt) * units('1')))) {
       reject('native_budget', '最新盘口下的梯度委托超出单笔金额范围或累计额度，等待下一次报价', 409);
@@ -422,7 +506,8 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       checkFunding();
       const sampleAcceptanceTime = observePreviewClock && continuousAcceptanceTime(rule.id, books, timing, observePreviewClock, plan.quoteEvidence);
       const jobId = acceptNativeIntent(hooks, { previewId: plan.id, requestId: randomUUID(), confirmLive: true }, session, sampleAcceptanceTime);
-      rule.pending = { jobId, action, ...(move ? { quantity: ticket.quantity } : {}) }; rule.lastJob = jobId;
+      rule.pending = { jobId, action, ...(move || timed ? { quantity: ticket.quantity } : {}) }; rule.lastJob = jobId;
+      if (timed) rule.nextAt = 0;
       rule.phase = 'working'; rule.note = (move ? `第 ${move.index + 1} 档 · ${move.quantity} · ` : '') + (action === 'open' ? '开仓执行中' : fundingExit ? '费差收窄，平仓执行中' : '平仓执行中');
       // A job cannot survive without its owning rule's progress, or vice versa.
       update(rule);
@@ -455,6 +540,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
           continue;
         }
         const transient = error instanceof ContractError && (['quote_window', 'quote_stale', 'quote_incomplete', 'quote_future', 'price_moved', 'native_budget', 'venue_read_failed'].includes(error.code)
+          || (!!latest.ticket.automation.timed && error.code === 'min_notional')
           || (!!latest.ticket.automation.ladder && (error.code === 'min_notional' || error.code === 'notional_total_cap'
             || (error.code === 'notional_job_cap' && observations.get(rule.id)?.action === 'open'))));
         if (!transient) review(latest, note);

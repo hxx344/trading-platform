@@ -1,6 +1,6 @@
 import { isExecutionRequestId, isObject, UUID, type Venue } from '../../src/contracts.ts';
 import { tradeRequestIdForDomain } from '../../src/trade-request.ts';
-import { decimal } from '../../src/decimal.ts';
+import { decimal, units } from '../../src/decimal.ts';
 import { parseNativeTicket, type NativeTicket } from '../../src/native-contracts.ts';
 import { newRequestId } from './request-ids.ts';
 
@@ -73,8 +73,12 @@ export function nativePreview(raw: unknown): NativePreview {
       || leg.orderSide !== (buy ? 'buy' : 'sell') || leg.reduceOnly !== (ticket.action === 'close')
       || typeof leg.accountId !== 'string' || !isObject(leg.instrument) || !isObject(leg.quote)
       || typeof leg.quote.receivedAt !== 'number' || !Number.isSafeInteger(leg.quote.receivedAt)) throw invalid();
-    return { venue, orderSide: buy ? 'buy' : 'sell', reduceOnly: ticket.action === 'close', quantity: decimal(leg.quantity, 'positive'), accountId: leg.accountId,
-      priceBound: decimal(leg.priceBound, 'positive'), instrument: { contractSize: decimal(leg.instrument.contractSize, 'positive') },
+    const quantity = decimal(leg.quantity, 'positive'), contractSize = decimal(leg.instrument.contractSize, 'positive');
+    if (ticket.automation?.timed && units(quantity) * units(contractSize) !== units(ticket.quantity) * units('1')) {
+      throw new Error('分时首批合约数量与每腿基础币数量不一致，请重新预览。');
+    }
+    return { venue, orderSide: buy ? 'buy' : 'sell', reduceOnly: ticket.action === 'close', quantity, accountId: leg.accountId,
+      priceBound: decimal(leg.priceBound, 'positive'), instrument: { contractSize },
       quote: { bid: decimal(leg.quote.bid, 'positive'), ask: decimal(leg.quote.ask, 'positive'), receivedAt: leg.quote.receivedAt } };
   };
   return { id: raw.id, expiresAt: raw.expiresAt, notional: decimal(raw.notional, 'positive'), intent: { native: ticket },

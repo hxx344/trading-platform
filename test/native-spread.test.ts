@@ -635,6 +635,38 @@ for (const [longVenue, shortVenue] of [['variational', 'binance'], ['binance', '
   }
 }
 
+test('分时尾批按余量向 Var 询价，价差未达标保留任务，等尾批报价恢复', t => variationalPairFixture(async (h, variational) => {
+  const quantities: (string | undefined)[] = [];
+  let tailReady = false;
+  const quote = variational.quote.bind(variational);
+  t.mock.method(variational as VenueConnector, 'quote', async (symbol: string, options: QuoteOptions) => {
+    quantities.push(options.quantity);
+    variational.setBook(symbol, options.quantity === '0.002' && !tailReady
+      ? { bid: '99700', ask: '99701' } : { bid: '99992', ask: '99993' });
+    return quote(symbol, options);
+  });
+  const preview = await h.ex.nativePreview({ ...manual, shortVenue: 'variational', quantity: '0',
+    automation: { timed: { totalQuantity: '0.006', maxQuantity: '0.004', intervalSec: 5, spreadPercent: '1', maxLegUsdt: '700' } } }, SESSION);
+  h.ex.startNative(confirm(preview.id), SESSION);
+  await h.ex.tickNative();
+  assert.equal((await settle(h, h.ex.nativeState().jobs[0]!.id)).status, 'completed');
+  await h.ex.tickNative();
+  assert.deepEqual([...new Set(quantities)], ['0.004']);
+  quantities.length = 0;
+  h.advance(5_000);
+  await h.ex.tickNative();
+  assert.deepEqual(quantities, ['0.002']);
+  assert.equal(h.ex.nativeState().jobs.length, 1);
+  tailReady = true;
+  h.advance(5_000);
+  await h.ex.tickNative();
+  const next = h.ex.nativeState().jobs.find(job => job.status === 'accepted')!;
+  assert.equal((await settle(h, next.id)).status, 'completed');
+  await h.ex.tickNative();
+  assert.deepEqual([...new Set(quantities)], ['0.002']);
+  assert.equal(h.ex.nativeState().rules[0]!.phase, 'ended');
+}));
+
 test('Var 梯度以实际补仓量的报价判定开仓，整笔与余量报价达标方向互换', t => variationalPairFixture(async (h, variational) => {
   const level = { openPercent: '1', closePercent: '0.2', targetUsdt: '1000' };
   const ladder = { levels: [level], minOrderUsdt: '10', maxOrderUsdt: '600', repeat: false };
@@ -2069,9 +2101,43 @@ test('Variational 原生连接器：首腿与对冲开平、动态币种、未�
         job.legs[1].filledQuantity, job.legs[1].operation, marketCalls, fakeBn.orders.size],
       [false, 'rejected', '0', null, '0', null, before + 1, hedgeBefore]);
       assert.equal(job.legs[0].operation?.note, null);
-      // No end code: an automatic rule goes to review instead of retrying.
-      assert.deepEqual([job.status, job.endCode], ['failed', null]);
+      // Only one-direction timed plans consume this reason to wait for another opportunity.
+      assert.deepEqual([job.status, job.endCode], ['failed', 'native_price_rejected']);
       assert.match(job.reason ?? '', /首腿未成交.*未发送对冲腿/);
+    });
+
+    await t.test('分时 Var 首腿滑点拒单保留余量，在原报价不变时也能按阈值内保护价继续', async () => {
+      positions.splice(0); fakeBn.net.set('KAITOUSDT', 0);
+      const before = marketCalls, hedgeBefore = fakeBn.orders.size;
+      const rfqId = 'timed-rejected-slippage';
+      receipt = () => ({ rfq_id: rfqId });
+      history = q => q.get('rfq_id') === rfqId ? { result: [{
+        rfq_id: rfqId, status: 'rejected', reject_reason: 'Max slippage exceeded', qty: '10', side: 'buy',
+        instrument: { underlying: 'KAITO', instrument_type: 'perpetual_future', settlement_asset: 'USDC' },
+        updated_at: new Date(now).toISOString(),
+      }], total: 1 } : { result: [], total: 0 };
+      const plan = await ex.nativePreview({ ...leadTicket, quantity: '0', automation: { timed: {
+        totalQuantity: '10', maxQuantity: '10', maxLegUsdt: '800', intervalSec: 10, spreadPercent: '-0.1',
+      } } }, SESSION);
+      ex.startNative(confirm(plan.id), SESSION);
+      await ex.tickNative();
+      const first = ex.nativeState().rules.find(r => r.id === plan.id)!;
+      const miss = await settle({ ex, advance } as Harness, first.jobId!);
+      assert.equal(miss.endCode, 'native_price_rejected');
+      assert.equal(miss.legs[0].priceBound, '70.17017017');
+      await ex.tickNative();
+      const waiting = ex.nativeState().rules.find(r => r.id === plan.id)!;
+      assert.deepEqual([waiting.phase, waiting.held, marketCalls, fakeBn.orders.size], ['waiting', '0', before + 1, hedgeBefore]);
+      advance(10_000);
+      receipt = undefined; history = () => [];
+      await ex.tickNative();
+      const next = ex.nativeState().rules.find(r => r.id === plan.id)!;
+      assert.notEqual(next.jobId, first.jobId);
+      const done = await settle({ ex, advance } as Harness, next.jobId!);
+      assert.equal(done.status, 'completed', done.reason ?? '');
+      await ex.tickNative();
+      const ended = ex.nativeState().rules.find(r => r.id === plan.id)!;
+      assert.deepEqual([ended.phase, ended.held, marketCalls, fakeBn.orders.size], ['ended', '10', before + 2, hedgeBefore + 1]);
     });
 
     await t.test('Var 首腿 pending 超过收尾等待转人工后才拒单：委托按零成交结清，任务保持 attention 与锁，零对冲', async () => {

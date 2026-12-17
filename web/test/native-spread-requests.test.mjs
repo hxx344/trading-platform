@@ -46,6 +46,28 @@ for (const kind of ['manual', 'auto']) test(`${kind} 发送前保存身份，刷
   assert.deepEqual(reopened.read(), next);
 });
 
+test('分时平仓用原规则编号恢复，逐腿核对首批实际数量与只减仓标记', () => {
+  const command = tab().mount().begin('auto', randomUUID(), null);
+  const preview = openPreview(command.previewId, false);
+  const native = preview.intent.native;
+  native.action = 'close';
+  native.quantity = '0.1';
+  native.automation = { timed: { totalQuantity: '0.5', maxQuantity: '0.1', intervalSec: 3, spreadPercent: '-0.2' } };
+  const [long, short] = preview.legs;
+  Object.assign(long, { orderSide: 'sell', reduceOnly: true, quantity: '10', instrument: { contractSize: '0.01' } });
+  Object.assign(short, { orderSide: 'buy', reduceOnly: true, quantity: '0.1' });
+  const resolve = () => nativeResolution(command, { state: 'available', preview });
+  assert.deepEqual(resolve().preview.intent.native, native);
+  long.quantity = '10.000000000000000001';
+  assert.throws(resolve, /首批合约数量/);
+  long.quantity = '10';
+  short.reduceOnly = false;
+  assert.throws(resolve);
+  short.reduceOnly = true;
+  short.quantity = '0.5';
+  assert.throws(resolve, /首批合约数量/);
+});
+
 test('损坏记录须主动放弃，存储不可读或写入失败时阻止发送', () => {
   const page = tab(), store = page.mount();
   const pending = store.begin('manual', randomUUID(), null);

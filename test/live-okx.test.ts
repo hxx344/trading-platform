@@ -241,15 +241,18 @@ test('OKX 连接器：只挂单发 post_only；会立即成交被交易所撤销
 });
 
 test('OKX 连接器：50011 限频与清单内拒绝码按已拒绝且不重发；5xx、未知码、坏回执、断线与超时按结果未知；守卫拒绝按未发送', async () => {
-  for (const [reply, expected] of [
+  for (const [reply, expected, reasonCode] of [
+    [() => failWrite('51006'), 'rejected', 'price_moved'], [() => fail('51006'), 'rejected', 'price_moved'],
+    [() => failWrite('51006', 'price limit', 502), 'uncertain'],
     [() => failWrite('50011', 'Too Many Requests', 429), 'rejected'], [() => fail('50011', 'Too Many Requests', 429), 'rejected'], [() => failWrite('51008', 'Insufficient balance'), 'rejected'],
     [() => failWrite('51016', 'Duplicated clOrdId'), 'uncertain'], [() => fail('50001', 'Service temporarily unavailable', 503), 'uncertain'], [() => failWrite('51008', 'x', 502), 'uncertain'],
     [() => json({ code: '0', msg: '', data: [] }), 'uncertain'], [() => json({ code: '0', msg: '', data: [{ clOrdId: NATIVE, ordId: '1', sCode: '1' }] }), 'uncertain'],
     [() => { throw new TypeError('socket hang up'); }, 'uncertain'],
-  ] as [() => Response, string][]) {
+  ] as [() => Response, string, 'price_moved'?][]) {
     const { venue, connector } = setup();
     venue.script('POST /api/v5/trade/order', reply);
-    await assert.rejects(connector.place(binding(), order(), send()), kind(expected), `${expected}`);
+    await assert.rejects(connector.place(binding(), order(), send()),
+      (error: unknown) => error instanceof VenueError && error.kind === expected && error.reasonCode === reasonCode, expected);
     assert.equal(venue.count('POST /api/v5/trade/order'), 1, '不重发');
     assert.equal(venue.count('GET /api/v5/trade/order'), 0);
   }

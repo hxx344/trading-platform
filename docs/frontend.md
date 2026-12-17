@@ -47,8 +47,8 @@
 
 **入口脚本、样式与更新弹窗瘦身（2026-12-17，R2，回滚版本 v0.302.0）**
 
-- 将路由与导航依赖的请求编号校验、`VENUES` 与 `isNativeSymbol` 规则下沉至轻量共享模块（`src/trade-request.ts`、`src/core/venues.ts`、`src/live/native-symbol-rules.ts`、`web/src/native-pair-route.ts`），从首屏 `index` 剥离 `native-spread-form`、`contracts` 与 `perpetual-equities` 静态表（`index.js` 解压 `179,423 B -> 107,681 B`）。
-- 按模块把 `web/src/styles.css` 中的专用样式拆入对应页面/组件样式表，仅保留布局壳、设计令牌、`table.data`、`.visually-hidden` 与跨模块共用的系统页规则（入口 CSS 解压 `192,601 B -> 51,162 B`，gzip `28,971 B -> 9,895 B`）；多所共有或带局部覆盖关系的样式按原有层叠顺序在组件末端或父级之后导入。
+- 将路由与导航依赖的请求编号校验、`VENUES` 与 `isNativeSymbol` 规则下沉至轻量共享模块（`src/trade-request.ts`、`src/core/venues.ts`、`src/live/native-symbol-rules.ts`、`web/src/native-pair-route.ts`），从首屏 `index` 剥离 `native-spread-form`、`contracts` 与 `perpetual-equities` 静态表（最终 `index.js` 解压 `179,423 B -> 108,944 B`）。
+- 按模块把 `web/src/styles.css` 中的专用样式拆入对应页面/组件样式表，仅保留布局壳、设计令牌、`table.data`、`.visually-hidden` 与跨模块共用的系统页规则（最终入口 CSS 解压 `192,601 B -> 51,214 B`，gzip `28,971 B -> 9,912 B`）；多所共有或带局部覆盖关系的样式按原有层叠顺序在组件末端或父级之后导入。
 - 系统更新弹窗正文（`UpdateDialog.tsx` 与 `updates-dialog.css`）改在点击打开时经 `Suspense` + `LazyBoundary` 懒加载，导航栏仅保留轮询与状态摘要。
 - 生产构建入口总字节由 `583,535 B`（gzip `154,951 B`）降至 `371,669 B`（gzip `113,402 B`），且不增加额外首屏 HTTP 分块；回退仅需按原升级流程切回 v0.302.0，无需迁移配置或数据。
 

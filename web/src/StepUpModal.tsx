@@ -10,6 +10,7 @@ import {
   completeStepUp,
   failStepUp,
   parseStepUpLockSeconds,
+  resolveStepUpExpiresAt,
   type ActiveStepUpPrompt,
   type StepUpFactor,
 } from './step-up-client.ts';
@@ -102,7 +103,7 @@ export function StepUpModal({ prompt }: StepUpModalProps) {
   function handleCancel() {
     if (submittingRef.current) return;
     setCredential('');
-    cancelStepUp();
+    cancelStepUp(undefined, prompt.id);
   }
 
   async function handleSubmit() {
@@ -111,19 +112,23 @@ export function StepUpModal({ prompt }: StepUpModalProps) {
     setSubmitting(true);
     setErrorMessage(null);
 
+    const flightId = prompt.id;
     const body = mode === 'totp' ? { code: credential.trim() } : { password: credential };
     try {
       const issued = await api<StepUpIssueReply>('/api/security/step-up', { body });
       if (!aliveRef.current) return;
       setCredential('');
-      completeStepUp({ token: issued.token, expiresAt: issued.expiresAt, method: issued.method });
+      completeStepUp(
+        { token: issued.token, expiresAt: resolveStepUpExpiresAt(issued), method: issued.method },
+        flightId,
+      );
     } catch (error) {
       if (!aliveRef.current) return;
       if (error instanceof ApiError) {
         // Fail-closed：totp.json 异常不可恢复，立刻关闭弹窗并将错误交回原调用方展示，绝不循环弹窗。
         if (error.code === 'totp_file_invalid') {
           setCredential('');
-          failStepUp(error);
+          failStepUp(error, flightId);
           return;
         }
         // 真实会话失效已由 api.ts 触发 invalidateStepUpSession 清理并关闭弹窗。

@@ -1,6 +1,6 @@
 import { RefreshCw } from 'lucide-react';
 import { TerminalShell } from './TerminalShell.tsx';
-import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Component, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react';
 import { shellMarkets, type MarketScope, type MonitorScopes, type ShellView } from '../../src/shell-view.ts';
 import { AppDialogHost } from './AppDialog.tsx';
 import { LazyBoundary } from './LazyBoundary.tsx';
@@ -18,7 +18,7 @@ import {
 } from './use-live-resource.ts';
 import { readAccessDenied, type ResourceSnapshot } from './live-resource.ts';
 import { ApiError } from './api.ts';
-import { attachStepUpHost, cancelStepUp, failStepUp, type ActiveStepUpPrompt } from './step-up-client.ts';
+import { attachStepUpHost, failStepUp, type ActiveStepUpPrompt } from './step-up-client.ts';
 import { TradeRequestsPanel } from './TradeRequestsPanel.tsx';
 import { breadcrumbOf, entryOf, type NavEntry } from './workspace-nav.ts';
 
@@ -32,14 +32,6 @@ const READ_TIMEOUT_MS = 10_000;
 // (their props stay stable, and any local time-dependent text uses server timestamps or its own timer).
 const OverviewPage = lazy(() => import('./OverviewPage.tsx').then(m => ({ default: memo(m.OverviewPage) })));
 const KillSwitchDialog = lazy(() => import('./KillSwitchDialog.tsx').then(m => ({ default: m.KillSwitchDialog })));
-const StepUpModal = lazy(() =>
-  import('./StepUpModal.tsx')
-    .then(m => ({ default: m.StepUpModal }))
-    .catch(error => {
-      failStepUp(new Error('二次校验弹窗加载失败，可能是服务刚升级或网络中断，请刷新页面后重试'));
-      throw error;
-    }),
-);
 const AssetPage = lazy(() => import('./AssetPage.tsx').then(m => ({ default: m.AssetPage })));
 const AssetPositions = lazy(() => import('./AssetPositions.tsx').then(m => ({ default: memo(m.AssetPositions) })));
 const MonitorPage = lazy(() => import('./MonitorPage.tsx').then(m => ({ default: m.MonitorPage })));
@@ -89,15 +81,54 @@ const RETAINED_MODULES = [
 
 const ALWAYS: readonly NavEntry[] = ['overview', 'daily-report', 'native-accounts', 'chain-arb', 'xyz-lab', 'status', 'logs', 'crowdsec', 'audit', 'feishu-alerts', 'settings'];
 
+type StepUpModalComponent = ComponentType<{ readonly prompt: ActiveStepUpPrompt }>;
+const STEP_UP_LOAD_ERROR = '二次校验弹窗加载失败，可能是服务刚升级或网络中断，请刷新页面后重试';
+
+/** 专用错误边界：绝不在顶层 <dialog> 背后渲染不可达降级 div，立即 failStepUp 结算并把错误交回原调用方。 */
+class StepUpModalErrorBoundary extends Component<
+  { promptId: number; onFailure: (promptId: number) => void; children: ReactNode },
+  { failed: boolean }
+> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  componentDidCatch() {
+    this.props.onFailure(this.props.promptId);
+  }
+  render() {
+    return this.state.failed ? null : this.props.children;
+  }
+}
+
 const StepUpModalHost = memo(function StepUpModalHost() {
   const [prompt, setPrompt] = useState<ActiveStepUpPrompt | null>(null);
+  const [ModalComponent, setModalComponent] = useState<StepUpModalComponent | null>(null);
+
   useEffect(() => attachStepUpHost(setPrompt), []);
-  if (!prompt) return null;
-  return <LazyBoundary key={prompt.id} what="高危操作二次校验" onDismiss={() => cancelStepUp()}>
-    <Suspense fallback={null}>
-      <StepUpModal prompt={prompt} />
-    </Suspense>
-  </LazyBoundary>;
+
+  // 按需动态加载 StepUpModal（不走模块级 React.lazy 永久缓存失败）：首次或瞬时断网失败每次都干净 failStepUp，
+  // 且下次触发可重新尝试 import()，彻底避免顶层 KillSwitchDialog 永久死锁。
+  const promptId = prompt?.id ?? null;
+  useEffect(() => {
+    if (promptId === null || ModalComponent) return undefined;
+    let cancelled = false;
+    import('./StepUpModal.tsx')
+      .then(mod => {
+        if (!cancelled) setModalComponent(() => mod.StepUpModal);
+      })
+      .catch(() => {
+        if (!cancelled) failStepUp(new Error(STEP_UP_LOAD_ERROR), promptId);
+      });
+    return () => { cancelled = true; };
+  }, [promptId, ModalComponent]);
+
+  const handleBoundaryFailure = useCallback((failedPromptId: number) => {
+    failStepUp(new Error(STEP_UP_LOAD_ERROR), failedPromptId);
+  }, []);
+
+  if (!prompt || !ModalComponent) return null;
+  return <StepUpModalErrorBoundary key={prompt.id} promptId={prompt.id} onFailure={handleBoundaryFailure}>
+    <ModalComponent prompt={prompt} />
+  </StepUpModalErrorBoundary>;
 });
 
 export function App() {

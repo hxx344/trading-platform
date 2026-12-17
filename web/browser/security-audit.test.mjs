@@ -154,7 +154,8 @@ for (const size of [viewport, mobile]) {
   });
 
   test(`全局 Step-Up 弹窗桥接（急停 2FA 原号重放、取消保留 requestId 与 totp_file_invalid fail-closed） ${size.width}`, async t => {
-    let clockMs = Date.UTC(2026, 11, 18, 6, 0, 0);
+    // 刻意让服务端时钟落后浏览器 10 分钟，顺带验证客户端按相对 ttlMs 折算本地缓存过期时间不受时钟偏差影响。
+    let clockMs = Date.now() - 10 * 60_000;
     const secDir = mkdtempSync(join(tmpdir(), 'tp-stepup-browser-'));
     const runtime = createSecurityRuntime({
       dir: secDir,
@@ -336,6 +337,19 @@ for (const size of [viewport, mobile]) {
     });
     assert.equal(storageLeak, false, 'x-pa-stepup-token 严禁写入 localStorage / sessionStorage / cookie');
 
+    // Even with server clock 10m behind browser clock, relative ttlMs keeps token valid in memory:
+    // a subsequent kill-switch reuses the cached token directly (200) without popping up StepUpModal again.
+    await ksDialog.locator('[data-ks-submit]').click();
+    await page.waitForFunction(() => true);
+    await ksDialog.getByText(/全部目标模块已确认停止或处于空闲/).waitFor();
+    // Wait until the 5th request finishes and verify it reused the cached token without opening StepUpModal.
+    await page.waitForTimeout(100);
+    assert.equal(await stepUpModal.count(), 0, '有效内存令牌未过期时不应重复弹窗（含跨时钟偏差 ttlMs 折算）');
+    assert.equal(ksNetworkLog.length, 5);
+    assert.equal(ksNetworkLog[4].status, 200);
+    assert.equal(ksNetworkLog[4].stepUpHeader, ksNetworkLog[3].stepUpHeader);
+    assert.equal(ksBackendCalls.length, 2);
+
     // 4. Corrupt totp.json on disk & test fail-closed: both real empty-methods 403 AND explicit totp_file_invalid MUST NOT loop StepUpModal!
     writeFileSync(join(secDir, TOTP_FILE), '{corrupted_totp_json', { mode: 0o600 });
     const countBeforeCorrupt = ksNetworkLog.length;
@@ -357,3 +371,111 @@ for (const size of [viewport, mobile]) {
     assert.equal(ksNetworkLog.length, countBeforeCorrupt + 2);
   });
 }
+
+test('P1 回归：StepUpModal 分块 404 连续两次重试不锁死顶层急停弹窗、保留原 requestId 且恢复后可完成', async t => {
+  let clockMs = Date.now();
+  const secDir = mkdtempSync(join(tmpdir(), 'tp-stepup-chunk404-'));
+  const runtime = createSecurityRuntime({
+    dir: secDir,
+    password: PASSWORD_HASH,
+    now: () => clockMs,
+    log() {},
+  });
+  t.after(() => {
+    runtime.close();
+    rmSync(secDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  const pendingSetup = runtime.totp.beginSetup('chunk-seed');
+  const secretBase32 = pendingSetup.secretBase32;
+  await runtime.totp.confirmSetup('chunk-seed', generateTotp(secretBase32, clockMs));
+  clockMs += 30_000;
+
+  const site = await serve(t, h => {
+    const ks = createKillSwitchController({
+      dir: h.dir,
+      now: () => clockMs,
+      targets: [
+        {
+          module: 'native-spread',
+          label: '原生跨所套利',
+          enabled: () => true,
+          execute: async () => ({ status: 'paused', pausedCount: 1, message: '已暂停 1 条规则' }),
+        },
+      ],
+      alert: { notify: () => 1 },
+      log() {},
+    });
+    t.after(() => ks.close());
+    return {
+      password: PASSWORD_HASH,
+      security: runtime.bridge,
+      moduleHttp: registerModuleHttp([cockpitHttp({
+        overview: async () => ({
+          generatedAt: clockMs,
+          overallLevel: 'normal',
+          asset: { available: false, imported: false, dataKind: null, totalUsd: null, adjustedUsd: null, dailyChangeUsd: null, dailyChangePct: null, dailyChangeDate: null, stale: false, missingValues: 0, partial: false, lastSyncAt: null, staleReason: null, error: null },
+          strategySummary: { totalEnabled: 1, running: 1, paused: 0, stopped: 0, error: 0, attention: 0, idle: 0, attentionTotal: 0, pendingTotal: 0 },
+          strategies: [{ key: 'native-spread', label: '原生跨所套利', href: '#/native-spread', enabled: true, state: 'running', level: 'normal', activeCount: 1, attentionCount: 0, pendingCount: 0, summary: '正常', canKillSwitch: true }],
+          risk: { level: 'normal', totalGrossNotionalUsd: 0, totalNetDeltaUsd: 0, symbolExposures: [], venueMargins: [], defiHealth: [], dataQuality: { partial: false, missingSources: [], note: null } },
+          alerts: { available: true, unackedCounts: { total: 0, p0: 0, p1: 0 }, recentUnacked: [], quietActive: false, quietUntil: null },
+          l205: { available: false, updatedAt: null, failClosed: false, degradedProviderCount: 0, providerCount: 0, claimCount: 0, conflictCount: 0, quotaCount: 0, activeReservationCount: 0, conflicts: [] },
+          killSwitch: ks.snapshot(5),
+        }),
+        killSwitch: (input, sessionId) => ks.trigger(input, sessionId),
+        killSwitchHistory: limit => ks.history(limit),
+      })]),
+    };
+  });
+
+  const page = await openPage(t, browser, site, viewport);
+  const ksLog = [];
+  page.on('response', res => {
+    if (new URL(res.url()).pathname !== '/api/risk/kill-switch') return;
+    const body = res.request().postDataJSON();
+    ksLog.push({ requestId: body?.requestId ?? null, status: res.status() });
+  });
+
+  const stepUpChunkPattern = /\/assets\/StepUpModal-[\w-]+\.js$/;
+  const failChunk = route => route.fulfill({ status: 404, body: 'missing chunk' });
+  await page.route(stepUpChunkPattern, failChunk);
+
+  await page.goto(site.origin + '/#/overview');
+  await page.locator('[data-overview-cockpit]').waitFor();
+  await page.locator('[data-kill-switch-trigger="topbar"]').click();
+  const ksDialog = page.locator('[data-kill-switch-dialog]');
+  await ksDialog.waitFor({ state: 'visible' });
+  await ksDialog.locator('[data-ks-confirm-input]').fill('EMERGENCY-STOP');
+
+  // 第 1 次点击：分块 404 -> 立即报错收口，提交按钮恢复可用，保留原 requestId。
+  const submitBtn = ksDialog.locator('[data-ks-submit]');
+  await submitBtn.click();
+  await ksDialog.getByText(/二次校验弹窗加载失败/).waitFor();
+  assert.equal(await submitBtn.isDisabled(), false, '首次分块加载失败后急停弹窗不得锁死');
+  assert.equal(ksLog.length, 1);
+  const keptRequestId = ksLog[0].requestId;
+  assert.ok(typeof keptRequestId === 'string' && keptRequestId.length >= 16);
+
+  // 第 2 次点击（分块仍 404）：必须再次干净收口报错、绝不死锁顶层急停弹窗、仍保留同一 requestId！
+  await submitBtn.click();
+  await ksDialog.getByText(/二次校验弹窗加载失败/).waitFor();
+  await page.waitForTimeout(150);
+  assert.equal(await submitBtn.isDisabled(), false, '二次重试分块加载失败后急停弹窗必须仍可交互不死锁');
+  assert.equal(ksLog.length, 2);
+  assert.equal(ksLog[1].requestId, keptRequestId, '二次重试仍须保留原 requestId');
+
+  // 解除分块故障模拟瞬时网络恢复，第 3 次点击可重新 import() 加载弹窗并以同一 requestId 完成急停！
+  await page.unroute(stepUpChunkPattern, failChunk);
+  await submitBtn.click();
+  const stepUpModal = page.locator('[data-stepup-modal]');
+  await stepUpModal.waitFor({ state: 'visible' });
+  await stepUpModal.locator('[data-stepup-modal-input]').fill(generateTotp(secretBase32, clockMs));
+  await stepUpModal.locator('[data-stepup-modal-submit]').click();
+  await stepUpModal.waitFor({ state: 'hidden' });
+  await ksDialog.getByText(/全部目标模块已确认停止或处于空闲/).waitFor();
+
+  assert.equal(ksLog.length, 4);
+  assert.equal(ksLog[2].requestId, keptRequestId);
+  assert.equal(ksLog[3].requestId, keptRequestId, '恢复后自动重放必须仍使用最初的 requestId');
+  assert.equal(ksLog[3].status, 200);
+});

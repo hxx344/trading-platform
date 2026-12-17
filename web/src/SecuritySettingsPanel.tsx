@@ -15,6 +15,7 @@ import { Callout } from './StateViews.tsx';
 import {
   clearStepUpToken,
   getStepUpToken,
+  resolveStepUpExpiresAt,
   setStepUpToken,
   subscribeStepUpToken,
 } from './step-up-client.ts';
@@ -135,9 +136,9 @@ export const SecuritySettingsPanel = memo(function SecuritySettingsPanel({ onExp
       return;
     }
     const body = useTotp ? { code: raw } : { password: stepUpInput };
-    const issued = await api<{ token: string; expiresAt: number; method: StepUpMethod }>('/api/security/step-up', { body });
+    const issued = await api<{ token: string; expiresAt: number; ttlMs?: number; method: StepUpMethod }>('/api/security/step-up', { body });
     if (!dialog.isAlive()) return;
-    setStepUpToken(issued.token, issued.expiresAt, issued.method);
+    setStepUpToken(issued.token, resolveStepUpExpiresAt(issued), issued.method);
     setStepUpInput('');
     setMessage({ tone: 'ok', text: `二次校验已通过（${stepUpMethodLabel(issued.method)}），5 分钟内可执行高危操作。` });
   });

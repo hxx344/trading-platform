@@ -97,6 +97,14 @@ export function parseStepUpLockSeconds(message: string, status?: number): number
   return status === 429 ? 30 : 0;
 }
 
+/** 优先以服务端返回的相对 ttlMs 折算本地过期时刻，避免浏览器与服务端时钟偏差导致新令牌误判过期。 */
+export function resolveStepUpExpiresAt(issued: { expiresAt: number; ttlMs?: number }, nowMs = Date.now()): number {
+  if (typeof issued.ttlMs === 'number' && Number.isFinite(issued.ttlMs) && issued.ttlMs > 0) {
+    return nowMs + issued.ttlMs;
+  }
+  return issued.expiresAt;
+}
+
 interface StepUpWaiter {
   readonly requiredMethods: readonly StepUpFactor[];
   readonly resolve: (record: StepUpTokenRecord) => void;
@@ -265,22 +273,32 @@ export function createStepUpClient(options: StepUpClientOptions = {}) {
     });
   }
 
-  function completeStepUp(record: StepUpTokenRecord): void {
+  function completeStepUp(record: StepUpTokenRecord, expectedFlightId?: number): boolean {
+    if (expectedFlightId !== undefined && (!activeFlight || activeFlight.id !== expectedFlightId)) {
+      return false;
+    }
     setStepUpToken(record.token, record.expiresAt, record.method);
     const flight = activeFlight;
     activeFlight = null;
     emitHost();
     if (flight) settleAll(flight, { ok: true, record });
+    return true;
   }
 
-  function cancelStepUp(message?: string): void {
+  function cancelStepUp(message?: string, expectedFlightId?: number): void {
+    if (expectedFlightId !== undefined && (!activeFlight || activeFlight.id !== expectedFlightId)) {
+      return;
+    }
     const flight = activeFlight;
     activeFlight = null;
     emitHost();
     if (flight) settleAll(flight, { ok: false, error: new StepUpCancelledError(message) });
   }
 
-  function failStepUp(error: unknown): void {
+  function failStepUp(error: unknown, expectedFlightId?: number): void {
+    if (expectedFlightId !== undefined && (!activeFlight || activeFlight.id !== expectedFlightId)) {
+      return;
+    }
     const flight = activeFlight;
     activeFlight = null;
     emitHost();

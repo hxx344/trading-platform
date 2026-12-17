@@ -69,7 +69,8 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
     if (known) headers[READ_CACHE] = known;
     const response = await fetch(path, { method: verb === 'GET' ? undefined : verb, credentials: 'same-origin', signal: controller.signal, headers, body: payload });
     if (response.ok) {
-      if (isLogoutEndpoint || isTotpDisableEndpoint) clearStepUpToken();
+      if (isLogoutEndpoint) invalidateStepUpSession();
+      else if (isTotpDisableEndpoint) clearStepUpToken();
       return response;
     }
     const data = await response.json().catch(() => null) as { message?: unknown; code?: unknown } | null;

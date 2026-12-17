@@ -47,6 +47,7 @@ import {
   methodSatisfies,
   parseStepUpChallenge,
   parseStepUpLockSeconds,
+  resolveStepUpExpiresAt,
   StepUpCancelledError,
 } from '../web/src/step-up-client.ts';
 import { RequestIds } from '../web/src/request-ids.ts';
@@ -1220,13 +1221,41 @@ test('前端 step-up-client 单飞协调、方法收窄、取消保留 requestId
   await assert.rejects(w2, /caller2-aborted/);
   assert.equal(latestPrompt, null);
 
-  // 5. Session invalidation clears cached token and rejects any open flight.
+  // 5. Session invalidation clears cached token and rejects any open flight; stale flightId completions MUST be ignored.
   client.setStepUpToken('tps_live', 10_000, 'password');
   const w3 = client.requestStepUp({ methods: ['totp'] });
+  const invalidatedId = latestPrompt!.id;
   client.invalidateStepUpSession(new Error('session-expired'));
   await assert.rejects(w3, /session-expired/);
   assert.equal(client.getStepUpToken(1_500), null);
   assert.equal(latestPrompt, null);
+  assert.equal(
+    client.completeStepUp({ token: 'tps_stale_late', expiresAt: 99_999, method: 'totp' }, invalidatedId),
+    false,
+    '会话失效后的迟到 completeStepUp(flightId) 不得复活令牌',
+  );
+  assert.equal(client.getStepUpToken(1_500), null);
+
+  // Stale flightId cancel/fail MUST NOT disturb a newer flight.
+  const w4 = client.requestStepUp({ methods: ['totp'] });
+  const freshId = latestPrompt!.id;
+  client.cancelStepUp('stale', invalidatedId);
+  client.failStepUp(new Error('stale'), invalidatedId);
+  assert.equal(latestPrompt!.id, freshId);
+  assert.equal(client.completeStepUp({ token: 'tps_fresh_ok', expiresAt: 20_000, method: 'totp' }, freshId), true);
+  assert.equal((await w4).token, 'tps_fresh_ok');
+
+  // 6. Clock skew resilience: resolveStepUpExpiresAt prefers relative ttlMs over server absolute expiresAt.
+  const skewedBrowserNow = 2_000_000_000;
+  assert.equal(
+    resolveStepUpExpiresAt({ expiresAt: skewedBrowserNow - 60_000, ttlMs: 300_000 }, skewedBrowserNow),
+    skewedBrowserNow + 300_000,
+  );
+  assert.equal(
+    resolveStepUpExpiresAt({ expiresAt: skewedBrowserNow + 123_000 }, skewedBrowserNow),
+    skewedBrowserNow + 123_000,
+  );
+
   assert.ok(prompts.length > 0);
   detach();
 });

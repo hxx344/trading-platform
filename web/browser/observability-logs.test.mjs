@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -258,15 +259,17 @@ for (const size of [viewport, mobile]) {
       await page.screenshot({ path: process.env.TP_OBS_LOGS_SHOT });
     }
 
-    // 验证 CSV 与 JSON 导出请求均返回 200 且下载产物包含全部 4 个进程（含控制面）
+    // 验证 CSV 与 JSON 导出请求均返回 200 且下载产物包含全部 4 个进程（含控制面）；使用 saveAs 兼容远端 Playwright
+    const dlDir = mkdtempSync(join(tmpdir(), 'tp-obs-dl-'));
+    t.after(() => rmSync(dlDir, { recursive: true, force: true }));
     const csvReq = page.waitForResponse(res => res.url().includes('/api/logs?') && res.url().includes('format=csv'));
     const csvDownloadPromise = page.waitForEvent('download');
     await logs.locator('[data-log-export="csv"]').click();
     const [csvRes, csvDownload] = await Promise.all([csvReq, csvDownloadPromise]);
     assert.equal(csvRes.status(), 200);
     assert.match(csvRes.headers()['content-type'] ?? '', /^text\/csv/i);
-    const csvPath = await csvDownload.path();
-    assert.ok(csvPath);
+    const csvPath = join(dlDir, 'service-logs.csv');
+    await csvDownload.saveAs(csvPath);
     const csvText = readFileSync(csvPath, 'utf8');
     assert.equal(csvText.trimEnd().split('\n').length, 5, 'CSV 导出应含表头 + 跨 4 进程共 4 行');
     assert.ok(csvText.includes('控制面转发原油下单'), 'CSV 导出应合并控制面链路日志');
@@ -276,8 +279,8 @@ for (const size of [viewport, mobile]) {
     await logs.locator('[data-log-export="json"]').click();
     const [jsonRes, jsonDownload] = await Promise.all([jsonReq, jsonDownloadPromise]);
     assert.equal(jsonRes.status(), 200);
-    const jsonPath = await jsonDownload.path();
-    assert.ok(jsonPath);
+    const jsonPath = join(dlDir, 'service-logs.json');
+    await jsonDownload.saveAs(jsonPath);
     const exported = JSON.parse(readFileSync(jsonPath, 'utf8'));
     assert.equal(exported.count, 4);
     assert.deepEqual(exported.items.map(item => item.source).sort(), ['control', 'dex', 'executor', 'market']);

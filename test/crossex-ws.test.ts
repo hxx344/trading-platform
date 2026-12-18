@@ -49,8 +49,8 @@ async function exchange(t: TestContext) {
   };
   const ids = { GATE: '10', BINANCE: '11', OKX: '12' };
   const hooks = {
-    reply: undefined as undefined | Record<string, unknown>,
-    beforeAccount: async () => {}, afterAccount: () => {}, beforeDepth: async () => {},
+    reply: undefined as undefined | Record<string, unknown>, beforeReject: (_payload: Row) => {},
+    beforeAccount: async () => {}, afterAccount: () => {}, beforeDepth: async () => {}, omitId: false,
   };
   const position = (v: Venue) => ({
     user_id: uid, symbol: symbol(v), position_id: ids[v], position_side: 'NONE', position_qty: qty[v],
@@ -151,7 +151,7 @@ async function exchange(t: TestContext) {
       if (channel !== 'place_order' || typeof payload.reduce_only !== 'boolean' || payload.position_side !== 'NONE' ||
           payload.type !== 'LIMIT') errors.push('wrong order');
       dispatched.push(payload);
-      if (hooks.reply) { ws.push({ ...ack, ...hooks.reply }); return; }
+      if (hooks.reply) { hooks.beforeReject(payload); ws.push({ ...ack, ...hooks.reply }); return; }
       if (flags.denied === payload.time_in_force) {
         ws.push({ ...ack, result: { code: '100002', label: 'TRADE_ORDER_TICK_SIZE_ERROR' } });
         return;
@@ -204,7 +204,8 @@ async function exchange(t: TestContext) {
         maintenance_margin: '0', initial_margin: '0', initial_margin_rate: '0', maintenance_margin_rate: '0',
         available_margin: flags.blocked ? '0' : '100000', margin_balance: '100000', assets: [asset()] });
     }
-    if (path === 'positions') return json(venues.filter(v => qty[v] !== '0').map(position));
+    if (path === 'positions') return json(venues.filter(v => qty[v] !== '0').map(v =>
+      hooks.omitId ? { ...position(v), position_id: undefined } : position(v)));
     if (path === 'positions/leverage') return json(Object.fromEntries(venues.map(v => [symbol(v), '10'])));
     if (path === 'open_orders') return json(orders.filter(o => o.state === 'OPEN' || o.state === 'PARTIALLY_FILLED'));
     if (path === 'history_orders' || path === 'history_trades') return json([]);
@@ -752,4 +753,115 @@ test('synchronous WS cancel send failure cannot re-enter withdrawal and immediat
   assert.equal(f.flags.cancels, 1);
   assert.ok(f.rest.includes('GET orders/100'));
   assert.equal(f.rest.filter(v => v.startsWith('DELETE')).length, 0);
+});
+
+test('unbound WS trade before explicit rejection keeps the original intent for reconciliation', async t => {
+  const f = await exchange(t);
+  f.hooks.reply = { result: { code: '100005', label: 'TRADE_RPI_USER_NOT_SUPPORT' } };
+  f.hooks.beforeReject = p => f.push('usertrades', { user_id: uid, symbol: p.symbol, order_id: '888', side: p.side, qty: '3',
+    price: p.price, create_time: String(Date.now()), transaction_id: '959' });
+  await f.start({ mode: 'rpi' });
+  const s = await f.tick();
+  assert.equal(s.job?.status, 'review');
+  const l = f.ledger();
+  assert.equal(l.job?.pending?.text, f.dispatched[0].text);
+  assert.ok(l.pendingAliases?.some(a => a.tradeId === '959' && a.filled === '3'));
+  assert.equal(f.dispatched.length, 1);
+});
+
+for (const changed of [true, false]) test(`settled IOC remembers trades that arrived before text binding, changed=${changed}`, async t => {
+  const f = await exchange(t);
+  f.flags.onMaker = o => f.fill(o, '6');
+  f.flags.onIoc = o => {
+    if (o.qty !== '6') { f.fill(o, o.qty); return; }
+    const at = Date.now();
+    const trade = { user_id: uid, symbol: o.symbol, order_id: o.order_id, side: o.side, qty: '6', price: o.price,
+      transaction_id: '990', create_time: String(at) };
+    f.push('usertrades', trade);
+    f.fill(o, o.qty, at);
+    setImmediate(() => {
+      f.push('usertrades', { ...trade, text: o.text, qty: changed ? '5' : '6' });
+      f.fill(f.orders[0], '10');
+    });
+  };
+  await f.start();
+  const s = await f.tick();
+  if (changed) {
+    assert.equal(s.job?.status, 'review');
+    assert.equal(f.ledger().pendingConflict, true);
+    assert.deepEqual(f.orders.map(o => o.qty), ['10', '6']);
+  } else {
+    assert.equal(s.job?.status, 'completed', s.job?.message);
+    assert.deepEqual(f.orders.map(o => o.qty), ['10', '6', '4']);
+  }
+});
+
+for (const scenario of ['third-leg', 'unowned-short', 'trade-only-old-asset', 'tracking-asset', 'maintenance', 'changed-leverage', 'limit-without-asset'] as const) {
+  test(`WS private evidence overrides stale REST in ${scenario}`, async t => {
+    const f = await exchange(t);
+    f.flags.onMaker = o => {
+      if (scenario === 'tracking-asset') {
+        f.push('order', o);
+        f.hooks.beforeAccount = async () => {
+          f.hooks.beforeAccount = async () => {};
+          await delay(5);
+          f.push('asset', { ...f.asset(), available_balance: '0' });
+        };
+        return;
+      }
+      if (scenario === 'trade-only-old-asset') {
+        const time_ms = Date.now();
+        f.ws.push({ channel: 'asset', event: 'subscribe', payload: f.asset(), time_ms });
+        f.flags.skipAsset = f.flags.blocked = true;
+        f.flags.skipPush = 'POC';
+        f.fill(o, o.qty, time_ms);
+        return;
+      }
+      if (scenario === 'maintenance') {
+        f.fill(o, o.qty);
+        f.push('asset', { ...f.asset(), futures_maintenance_margin: '100000' });
+        return;
+      }
+      if (scenario === 'limit-without-asset' || scenario === 'changed-leverage') {
+        f.flags.skipAsset = true;
+        f.fill(o, o.qty);
+        f.push('position', { ...f.position('BINANCE'), ...(scenario === 'changed-leverage' ? { leverage: '5' } : { max_leverage: '1' }) });
+        return;
+      }
+      f.flags.skipPosition = true;
+      f.hooks.beforeAccount = async () => {
+        f.hooks.beforeAccount = async () => {};
+        await delay(5);
+        f.push('position', { ...f.position(scenario === 'third-leg' ? 'OKX' : 'BINANCE'), position_qty: '-5', position_value: '50' });
+      };
+      f.fill(o, o.qty);
+    };
+    await f.start();
+    const s = await f.tick();
+    assert.equal(f.dispatched.length, 1);
+    if (scenario === 'tracking-asset') {
+      assert.equal(f.flags.cancels, 1);
+      assert.ok(f.rest.filter(v => v === 'GET accounts').length < 10);
+    } else {
+      assert.equal(s.job?.status, 'review', s.job?.message);
+      assert.equal(f.ledger().owned.GATE, '10');
+    }
+  });
+}
+
+test('CrossEx WS fills missing identity fields once and blocks a subsequent same-size replacement', async t => {
+  const f = await exchange(t);
+  await f.start();
+  assert.equal((await f.tick()).job?.status, 'completed');
+  f.hooks.omitId = true;
+  await f.start({ action: 'close' });
+  f.flags.onMaker = o => {
+    f.push('position', f.position('BINANCE'));
+    f.push('position', { ...f.position('BINANCE'), position_id: '111' });
+    f.fill(o, o.qty);
+  };
+  const s = await f.tick();
+  assert.equal(s.job?.status, 'review');
+  assert.equal(f.dispatched.length, 3);
+  assert.equal(s.owned.BINANCE, '-10');
 });

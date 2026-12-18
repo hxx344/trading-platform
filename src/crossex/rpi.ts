@@ -99,12 +99,13 @@ function sameMaker(intent: Intent, order: Order, id: string | null) {
 // Only exact, authenticated order reports authorize changes to owned quantities.
 // A maker can credit several increments. Its final report credits only the remaining delta.
 // Each IOC credits its terminal quantity once, never the requested amount.
-function applyReport({ book, now }: Runtime, slot: Slot, order: Order) {
+function applyReport({ book, now, link }: Runtime, slot: Slot, order: Order) {
   validateReport(book, order, slot);
   const maker = slot === 'pending';
   const delta = new D(order.filled).minus(maker ? book.state.job!.makerFilled! : '0');
   if (delta.lt(0) || (!maker && delta.gt(gap(book.state)))) throw conflict('成交回退或对冲量超出未配对数量');
   if (!order.terminal && (!maker || delta.isZero())) return;
+  if (order.terminal) link?.remember?.(order, (maker ? book.evidence : book.iocEvidence!).pendingTrades);
   book.update(s => {
     const job = s.job!;
     s.owned[order.venue] = new D(s.owned[order.venue]).plus(order.side === 'BUY' ? delta : delta.neg()).toFixed();
@@ -615,10 +616,13 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
         const interrupted = new Promise<null>(resolve => {
           wake = () => { if (needsLookup() || withdrawing) resolve(null); };
         });
-        const revision = fast?.revision;
+        let revision = fast?.revision;
         const account = liveAccount(rt, maker, a => {
           fast?.checkRest(a);
-          fast?.refresh(a, revision!);
+          if (fast && revision === fast.revision) {
+            fast.refresh(a, revision);
+            revision = fast.revision;
+          }
         }).then(a => {
           if (!observeAccount(a)) requireOwned(book.state, a, now());
           return a;
@@ -641,9 +645,10 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
         const m = link?.prices.latest(prior, plan) ?? prior;
         if (needsLookup() && withinMaker(rt, maker, a)) continue;
         requireOwned(book.state, a, now());
+        if (revision !== fast?.revision) withdraw();
         if (withdrawing) continue;
         const remaining = new D(maker.qty).minus(book.state.job!.makerFilled!).plus(gap(book.state));
-        if (!trackMaker(m, plan, now(), a, maker.price, limit, remaining.toFixed(), job.startOwned ?? '0')) {
+        if (!trackMaker(m, plan, now(), fast?.restrict(a) ?? a, maker.price, limit, remaining.toFixed(), job.startOwned ?? '0')) {
           withdraw();
           continue;
         }

@@ -366,6 +366,8 @@ test('Variational 账户快照和原号查单要求完整数组，后续页的�
       { result: [], total: '0' }, { result: [], has_more: 0 }, { result: [], next_offset: -1 }, { result: [], pagination: { offset: 10 } },
       { result: [closed[0]], next_offset: 2 }, { result: [closed[0]], total: 1, pagination: { total: 2 } },
       { result: [], orders: [external] },
+      { result: [closed[0]], pagination: { next_page: { limit: '50', offset: '2' } } }, { result: [], pagination: { next_page: 2 } },
+      { result: [closed[0]], total: 1, pagination: { object_count: 2 } }, { result: [closed[0]], pagination: { object_count: 1, next_page: { offset: '1' } } },
     ]) {
       orders = () => reply;
       await assert.rejects(connector.account(binding, [symbol], options), readFailed);
@@ -373,12 +375,20 @@ test('Variational 账户快照和原号查单要求完整数组，后续页的�
     }
     orders = q => q.has('rfq_id') ? { result: [closed[0]], has_more: true } : [];
     await assert.rejects(lookup(), readFailed);
-    for (const metadata of [{ total: 50 }, { has_more: false }, { next_offset: null }]) {
+    for (const metadata of [{ total: 50 }, { has_more: false }, { next_offset: null }, { object_count: 50, next_page: null, last_page: { limit: '100', offset: '0' } }]) {
       orders = () => ({ orders: closed, pagination: metadata });
       reads.length = 0;
       await connector.account(binding, [symbol], options);
       assert.deepEqual(reads, ['0', 'positions']);
     }
+    // Omni web format once the account history exceeds one page.
+    orders = q => q.has('rfq_id') ? [] : q.get('offset') === '0'
+      ? { result: closed, pagination: { next_page: { limit: '50', offset: '50' }, last_page: { limit: '50', offset: '50' }, object_count: 51 } }
+      : { result: [external], pagination: { next_page: null, last_page: { limit: '50', offset: '50' }, object_count: 51 } };
+    reads.length = 0;
+    assert.equal((await connector.account(binding, [symbol], options)).openOrders[0]?.remoteId, 'external');
+    assert.deepEqual(reads, ['0', '50', '0', '50', 'positions']);
+    assert.equal((await lookup())?.remoteId, 'external');
   });
 
   await t.test('相关持仓缺少底层标识、结算币或类型时拦截开仓和持仓展示', async () => {

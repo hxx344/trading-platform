@@ -291,15 +291,26 @@ function orderPage(payload: unknown, offset: number, limit: number) {
     if (more !== undefined && more !== value) invalid();
     more = value;
   };
+  const expectTotal = (count: unknown) => {
+    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0 || (rows.length && count < end) || (total !== undefined && count !== total)) return invalid();
+    total = count;
+    expectMore(count > end);
+  };
+  // Omni web pagination reports `object_count` and `next_page: { limit, offset } | null`; integers may arrive as text.
+  const venueInteger = (value: unknown) => typeof value === 'string' && /^\d{1,15}$/.test(value) ? Number(value) : value;
   if (!Array.isArray(payload)) {
     const envelope = record(payload, 'Variational 委托列表');
     const metadata = envelope.pagination == null ? [envelope] : [envelope, record(envelope.pagination, 'Variational 委托分页')];
     for (const page of metadata) {
-      if (Object.hasOwn(page, 'total')) {
-        const count = page.total;
-        if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0 || (rows.length && count < end) || (total !== undefined && count !== total)) return invalid();
-        total = count;
-        expectMore(count > end);
+      if (Object.hasOwn(page, 'total')) expectTotal(page.total);
+      if (Object.hasOwn(page, 'object_count')) expectTotal(venueInteger(page.object_count));
+      if (Object.hasOwn(page, 'next_page')) {
+        const next = page.next_page;
+        if (next === null) expectMore(false);
+        else {
+          if (typeof next !== 'object' || Array.isArray(next) || venueInteger((next as Record<string, unknown>).offset) !== end || end <= offset) return invalid();
+          expectMore(true);
+        }
       }
       if (Object.hasOwn(page, 'has_more')) {
         if (typeof page.has_more !== 'boolean') return invalid();
@@ -310,7 +321,7 @@ function orderPage(payload: unknown, offset: number, limit: number) {
         expectMore(page.next_offset !== null);
       }
       if (Object.hasOwn(page, 'offset') && page.offset !== offset) return invalid();
-      if (page.next_cursor != null || page.next_page != null || page.next != null) return invalid();
+      if (page.next_cursor != null || page.next != null) return invalid();
     }
   }
   if (more === true && !rows.length) return invalid();

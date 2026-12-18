@@ -98,7 +98,7 @@
   - `POST /api/cap-yt/alerts/test`（经 `monitorRobot` 发送公开市场测试 Card 2.0，60 秒冷却）
 - **核心文件**：
   - 后端：`src/cap-yt/{contracts,model,alerts,clients,store,feed,http,module}.ts`、`src/service/cap-yt.ts`、`src/asset/store.ts`（只读 `evmWalletAddresses()`）、`src/shell-view.ts`、`src/read-view.ts`、`src/service/{executor-modules,main}.ts`
-  - 前端：`web/src/{CapYtPage.tsx,CapYtAlertsPanel.tsx,cap-yt-form.ts,cap-yt-alerts-form.ts,styles.css,workspace-nav.ts,route-parse.ts,App.tsx,api.ts}`
+  - 前端：`web/src/cap-yt/{CapYtPage.tsx,CapYtHedgePlanPanel.tsx,CapYtAlertsPanel.tsx,cap-yt-form.ts,cap-yt-hedge-plan.ts,cap-yt-alerts-form.ts,cap-yt.css}`、`web/src/{workspace-nav.ts,route-parse.ts,App.tsx,api.ts}`
   - 预览与测试：`scripts/dev-cap-yt.ts`、`test/cap-yt.test.ts`、`test/cap-yt-alerts.test.ts`、`web/test/cap-yt-form.test.mjs`、`web/test/cap-yt-alerts-form.test.mjs`、`web/browser/cap-yt.test.mjs`
 - **验收结果（2026-12-11）**：`pnpm check`、`pnpm build:web`、`test/cap-yt.test.ts`、`test/cap-yt-alerts.test.ts`、`web/test/cap-yt-form.test.mjs`、`web/test/cap-yt-alerts-form.test.mjs`、`test/read-view.test.ts`、`test/read-token.test.ts`、`test/executor-modules.test.ts` 与 `web/browser/cap-yt.test.mjs`（无头 Chrome `1280×800` & `390×844`，生产严格 CSP，含 Morpho 借贷池面板与飞书告警展开/保存/测试流程）全部通过。
 
@@ -186,3 +186,17 @@
 
 - 页面顶部 KPI 上方新增全宽「YT 到期进度」卡片（原生 `<progress>`，零内联 `style=`），按服务端同步时钟（`sourceNow`）相对起息时间（`2026-11-26 09:00 UTC`）至到期时间（`2027-03-18 00:00 UTC`）实时展示已过/剩余百分比、已过/总天数与距到期剩余时长（天/小时/分钟），并覆盖活动未开始与已到期状态。
 - 仅改动 `web/src/{cap-yt-form.ts,CapYtPage.tsx,styles.css}` 与 `web/test/cap-yt-form.test.mjs`、`web/browser/cap-yt.test.mjs`，不改后端接口、配置或数据库结构；回滚到 `v0.295.0` 无需迁移。
+
+## 四分区子路由布局重构（2026-12-18，R2，回滚版本 `v0.319.1`）
+
+将原单页堆叠的 11 个面板重构为「顶部持久总览 + 4 个 URL 哈希分区子路由」，减少首屏视觉干扰与按需停用离页轮询，零后端接口、数据库结构、凭据或实盘下单改动。
+
+- **URL 子路由与外壳集成**：新增 `#/cap-yt`（仓位与收益）、`#/cap-yt/hedge`（对冲方案与空单）、`#/cap-yt/market`（全网与市场）、`#/cap-yt/alerts`（告警与配置），未知子路径回落总览驾驶舱；`web/src/route-parse.ts` 仅做 `import type { CapYtTab }` 保持首页 `index` 分块零额外体积，`TerminalShell` 与 `workspace-nav.ts` 自动按单模块去重顶部已开页签并记忆子路由。
+- **顶部持久框架**：紧凑页头将 10 项数据源健康胶囊收敛为单一「数据源 X/Y 状态」折叠抽屉按钮（支持 `Escape` 关闭，`unconfigured` 自动持仓在过期或首轮同步前如实透出异常/同步中）；将「YT 到期进度」与「`$65M` 扩容门槛进度」合并为单行双原生 `<progress>` 细条（零内联 `style=`）；保留 4 张核心 KPI 卡与 4 分区导航条（仅在方案有效时于 KPI #4 与对冲页签展示建议加空/减空/已到位徽标）。
+- **四分区职责与按需轮询**：
+  - `仓位与收益`（`#/cap-yt`）：6 格市场速览条、稀释与 `$CAP` 价格情景矩阵、按钱包仓位与投入成本（USDC）行内编辑表；首屏不轮询 `/api/cap-yt/history` 与 `/api/cap-yt/alerts`。
+  - `对冲方案与空单`（`#/cap-yt/hedge`）：建议对冲区重构为单行参数条、3 列「核心对冲结论卡」与原地分段子表切换（`日期对冲节奏表` / `时间 × 价格双维度表` ↔ `币价压力表`）；下方两栏为「已对冲空单明细」（默认折叠手动对冲表单、仅在持仓与本地库均可靠且有空单时展示 `tfoot` 合计行）与「多所 CAP 永续资金费率」。
+  - `全网与市场`（`#/cap-yt/market`）：Pendle 市场参数与全网活动指标双栏卡片、切入本页签才轮询的 `SvgPlot` 历史曲线（切离即停）与 Morpho Blue 借贷池表。
+  - `告警与配置`（`#/cap-yt/alerts`）：飞书监控告警面板直展（3 组分类阈值 `<fieldset>` + 触发历史），连同完整 10 源健康明细与主网合约说明；`alertsRes`（`enabled: tab === 'alerts'`）、写操作并发锁、代次序号与 L089 编辑器状态托管在父页 `CapYtPage`，切离即停 15 秒轮询、切回保留未保存草稿与在途保存锁定态，写成功后无条件 `commit` 中止在途旧 GET 且通过单调修订号防止低版本 GET 回滚。
+- **R3 时效保护与样式**：`capYtDisplayAt` 补全价格过期时聚合 `hedgedUnrealizedPnlUsd`（含手动单时）与 `lockedCapValueUsd`（缺均价时）清空；价格失效、自动持仓过期、本地库降级或空钱包时，KPI #4 动作、对冲页签徽标、建议方案与空单合计行同步撤下。专属样式收敛于 `web/src/cap-yt/cap-yt.css`（全用 `tokens.css` 令牌、零 `!important`、零内联 `style=`，修复与 `aster.css` 表单/表格层叠特异性）。
+- **文件与回滚**：改动 `web/src/cap-yt/{CapYtPage.tsx,CapYtHedgePlanPanel.tsx,CapYtAlertsPanel.tsx,cap-yt-form.ts,cap-yt-hedge-plan.ts,cap-yt.css}`、`web/src/{route-parse.ts,App.tsx}`、`test/{web,workspace-nav}.test.ts`、`web/test/{cap-yt-form,cap-yt-hedge-plan}.test.mjs`、`web/browser/cap-yt.test.mjs`。独立审查记录见 [2026-12-18-cap-yt-layout.md](reviews/2026-12-18-cap-yt-layout.md)。回滚至 **`v0.319.1`**（`1d876cab`）无需数据或配置迁移，旧版页面忽略子路由并正常读取现有 `cap-yt.sqlite` 与 `localStorage`。

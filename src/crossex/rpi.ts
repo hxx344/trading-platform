@@ -144,21 +144,33 @@ async function readOrder(rt: Runtime, slot: Slot, identified?: (order: Order) =>
   return order;
 }
 
+interface LiveDrain {
+  cancel(id: string): void;
+  inFlight(): Promise<void> | undefined;
+  validate(order: Order): void;
+  needsLookup(): boolean;
+  wait(ms: number): Promise<void>;
+  onLive(tradeCount: number): Promise<void>;
+}
+
 // A successful DELETE only acknowledges the request. A terminal lookup and evidence fence
 // are mandatory even if the account is flat. A fresh live report is required for a retry.
-async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false, onLive?: (tradeCount: number) => Promise<void>) {
+async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false, live?: LiveDrain) {
   const job = rt.book.state.job!;
   requireIntent(job, slot, job[slot]!);
   let cancels = Number(cancelSent);
-  const maxCancels = onLive ? 3 : 2;
-  const lastAttempt = onLive ? 4 : 2;
+  const maxCancels = live ? 3 : 2;
+  const lastAttempt = live ? 4 : 2;
   for (let attempt = 0; attempt <= lastAttempt; attempt++) {
-    if (attempt) await rt.pause(200 * attempt);
+    if (attempt) await (live ? live.wait(200 * attempt) : rt.pause(200 * attempt));
     let active: Order | undefined;
     let confirmed = false;
-    const tradeCount = onLive ? Object.keys(rt.book.evidence.pendingTrades).length : 0;
+    const tradeCount = live ? Object.keys(rt.book.evidence.pendingTrades).length : 0;
     try {
-      const order = await readOrder(rt, slot, o => { if (!o.terminal) active = o; });
+      const order = await readOrder(rt, slot, o => {
+        if (!o.terminal) active = o;
+        live?.validate(o);
+      });
       if (order.terminal) return order;
       confirmed = true;
     } catch (error) {
@@ -175,17 +187,21 @@ async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false, onLive?:
         }
       }
     }
-    const shouldCancel = active && cancels < maxCancels && (!cancelSent || attempt > 0);
+    const shouldCancel = active && !live?.inFlight() && cancels < maxCancels && (!cancelSent || attempt > 0);
     if (active && shouldCancel) {
-      await rt.cancelMaker(rt.book.state.job!.pending!, active.id).catch(() => {});
+      if (live) live.cancel(active.id);
+      else await rt.cancelMaker(rt.book.state.job!.pending!, active.id).catch(() => {});
       cancels++;
     }
-    if (confirmed && onLive && !rt.stopping()) await onLive(tradeCount);
-    if (shouldCancel && attempt === lastAttempt) {
+    if (confirmed && live && !rt.stopping()) await live.onLive(tradeCount);
+    if (attempt === lastAttempt && (shouldCancel || live?.inFlight() || live?.needsLookup())) {
+      // One bounded last check after a late execution or cancellation. Do not
+      // issue another DELETE or delay the confirmed hedge above for its reply.
+      await live?.inFlight();
       const lastCount = Object.keys(rt.book.evidence.pendingTrades).length;
-      const last = await readOrder(rt, slot);
+      const last = await readOrder(rt, slot, live?.validate);
       if (last.terminal) return last;
-      if (onLive && !rt.stopping()) await onLive(lastCount);
+      if (live && !rt.stopping()) await live.onLive(lastCount);
     }
   }
   throw conflict(slot === 'pending' ? 'Gate 撤单终态未确认，请立即到 CrossEx 核对余单' : 'IOC 终态未确认，未再次对冲');
@@ -222,12 +238,12 @@ function withinMaker(rt: Runtime, maker: Intent, a: Account) {
     venues.every(v => v === 'GATE' || new D(a.positions[v]).eq(owned[v]));
 }
 
-async function confirmedAccount(rt: Runtime, maker: Intent, previous: Account['positions'], advanced?: () => boolean) {
+async function confirmedAccount(rt: Runtime, maker: Intent, previous: Account['positions'], advanced?: (a: Account) => boolean) {
   for (const wait of [0, 150, 350]) {
     if (wait) await rt.pause(wait);
     const a = await liveAccount(rt, maker);
     requireCurrent(a, rt.now());
-    if (advanced?.() && withinMaker(rt, maker, a)) {
+    if (advanced?.(a) && withinMaker(rt, maker, a)) {
       return a; // New maker fills require a new lookup before this snapshot is usable.
     }
     try { requireOwned(rt.book.state, a, rt.now()); return a; }
@@ -254,6 +270,7 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
   let previous = book.state.owned;
   let disconnected = false, withdrawing = false, closed = false, draining = false;
   let verified: Order | undefined, cancellation: Promise<void> | undefined;
+  let cancelInFlight: Promise<void> | undefined;
   let wake: (() => void) | undefined;
   let exposedAt: number | undefined, expires = price.expiresAt;
   let deadline = 0;
@@ -261,7 +278,11 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
   // calls for another lookup even when the sum of trades is below the REST total.
   let checkedTrades = 0;
   const trades = () => Object.values(book.evidence.pendingTrades);
-  const more = () => book.state.job?.pending?.text === maker.text && new D(book.evidence.pendingFill).gt(book.state.job.makerFilled!);
+  // A fully filled order can disappear from open_orders before its final push.
+  // This is a consistency requirement for the next exact lookup, never a fill.
+  let observed = new D(0);
+  const requiredFill = () => D.max(observed, book.evidence.pendingFill);
+  const more = () => book.state.job?.pending?.text === maker.text && requiredFill().gt(book.state.job.makerFilled!);
   const needsLookup = () => more() || (book.state.job?.pending?.text === maker.text && trades().length > checkedTrades);
   const readShort = async () => market.readQuote
     ? market.readQuote(plan.short, { fresh: true, capacity: !closing, funding: false })
@@ -274,13 +295,42 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
     const tradeQty = !cumulative && entries.length === checkedTrades + 1 ? entries[checkedTrades].filled : undefined;
     if (!cumulative && !tradeQty) return;
     if (cumulative) exposedAt ??= now();
-    prefetched = { filled: book.evidence.pendingFill, tradeQty, at: now(), quote: readShort().catch(() => null) };
+    prefetched = { filled: requiredFill().toFixed(), tradeQty, at: now(), quote: readShort().catch(() => null) };
+  }
+  function observeAccount(a: Account) {
+    requireCurrent(a, now());
+    if (book.state.job?.pending?.text !== maker.text || !withinMaker(rt, maker, a)) return false;
+    const extra = new D(a.positions.GATE).minus(book.state.owned.GATE).times(closing ? -1 : 1);
+    if (extra.gt(0)) observed = D.max(observed, new D(book.state.job.makerFilled!).plus(extra));
+    if (needsLookup()) { prefetch(); wake?.(); }
+    return more();
+  }
+  function validateObserved(o: Order) {
+    if (new D(o.filled).lt(observed)) throw conflict('原单成交尚不能解释 Gate 持仓变化');
+  }
+  function startCancel(id: string) {
+    if (cancelInFlight) return;
+    cancellation = cancelInFlight = rt.cancelMaker(maker, id).catch(() => {}).finally(() => { cancelInFlight = undefined; });
+  }
+  async function waitForFill(ms: number) {
+    if (!draining && needsLookup()) return;
+    const before = requiredFill(), count = trades().length;
+    try {
+      const signal = new Promise<void>(resolve => {
+        wake = () => {
+          if (!draining || requiredFill().gt(before) || trades().length > count) resolve();
+        };
+      });
+      // Only the next cancellation retry waits for acknowledgement. A new
+      // execution pre-empts both the delay and the outstanding DELETE.
+      await Promise.race([signal, Promise.all([rt.pause(ms), cancelInFlight])]);
+    } finally { wake = undefined; }
   }
   const withdraw = () => {
     withdrawing = true;
     wake?.();
-    if (!cancellation && verified && !verified.terminal && book.state.job?.pending?.text === maker.text) {
-      cancellation = rt.cancelMaker(maker, verified.id).catch(() => {});
+    if (!draining && !cancellation && verified && !verified.terminal && book.state.job?.pending?.text === maker.text) {
+      startCancel(verified.id);
     }
   };
   const lost = () => { disconnected = true; withdraw(); };
@@ -314,6 +364,7 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
   const identified = (o: Order) => {
     verified = o;
     if (withdrawing) withdraw();
+    validateObserved(o);
   };
 
   async function hedge() {
@@ -342,12 +393,14 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
         return await Promise.race([early.quote, expiry]);
       } finally { clearTimeout(timer); }
     }
-    const [quote, a] = await Promise.all([getQuote(), confirmedAccount(rt, maker, previous, needsLookup)]);
-    if (needsLookup()) return;
+    const [quote, a] = await Promise.all([getQuote(), confirmedAccount(rt, maker, previous, observeAccount)]);
+    // An unseen trade ID prompts rechecking, but may already be included in
+    // this report. Only a higher bound can defer a verified, position-matched IOC.
+    if (more()) return;
     const q = !quote || (usable && (now() < early.at || now() - early.at >= MAKER_DUST_MS ||
       quote.at < early.at || !freshHedgeQuote(quote, plan, now())))
       ? await readShort() : quote;
-    if (needsLookup()) return;
+    if (more()) return;
     const bound = makerHedgeLimit(q, plan, maker.price, limit);
     const qty = hedgeSize(q, plan, delta.toFixed(), bound);
     if (qty === '0') return;
@@ -384,25 +437,31 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
       monitor();
       prefetch();
       if (withdrawing) {
-        await cancellation;
         // A single online drain owns every cancellation retry and any late fills.
         // If a hedge fails, continue checking the maker, never retry that hedge.
         draining = true;
         const failures: unknown[] = [];
-        final = await finishOrder(rt, 'pending', !!cancellation, async tradeCount => {
-          checkedTrades = tradeCount;
-          if (failures.length) return;
-          if (gap(book.state).gt(0)) exposedAt ??= checkedAt;
-          try { await hedge(); } catch (error) { failures.push(error); }
+        final = await finishOrder(rt, 'pending', !!cancellation, {
+          cancel: startCancel, inFlight: () => cancelInFlight, validate: validateObserved, needsLookup, wait: waitForFill,
+          async onLive(tradeCount) {
+            checkedTrades = tradeCount;
+            if (failures.length) return;
+            if (gap(book.state).gt(0)) exposedAt ??= checkedAt;
+            try { await hedge(); } catch (error) { failures.push(error); }
+          },
         });
         if (failures.length) throw failures[0];
       } else {
         try {
           // The outstanding account read may have overtaken the parallel detail.
           // Refresh a superseded same-order snapshot, never discard a conflict.
+          if (!fetched && observed.gt(book.state.job!.makerFilled!)) {
+            checkedTrades = trades().length;
+            fetched = await lookupOrder(rt, 'pending');
+          }
           const e = book.evidence;
           if (fetched && !e.pendingConflict && sameMaker(maker, fetched, e.pendingId) &&
-              (new D(fetched.filled).lt(e.pendingFill) || fetched.at < e.pendingUpdate || trades().length > checkedTrades)) {
+              (new D(fetched.filled).lt(requiredFill()) || fetched.at < e.pendingUpdate || trades().length > checkedTrades)) {
             fetched = undefined;
             prefetched = undefined;
             prefetch();
@@ -429,7 +488,7 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
           wake = () => { if (needsLookup() || withdrawing) resolve(null); };
         });
         const account = liveAccount(rt, maker).then(a => {
-          if (needsLookup()) { prefetch(); wake?.(); }
+          if (!observeAccount(a)) requireOwned(book.state, a, now());
           return a;
         });
         const tracking = Promise.all([market.read(plan.short, true), account]);
@@ -459,30 +518,10 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
           Math.min(q.at + 6000, q.ruleAt + 30_000, q.markAt + 12_000, closing ? Infinity : q.capacityAt + 6000)));
         nextTrack = now() + 1000;
       }
-      if (!needsLookup() && !withdrawing) {
-        try {
-          await Promise.race([new Promise<void>(resolve => { wake = resolve; }), rt.pause(500)]);
-        } finally { wake = undefined; }
-      }
+      if (!withdrawing) await waitForFill(500);
     }
     if (!final) throw conflict('Gate 回报频率异常，已停止挂单');
     if (!matched(book.state.owned, plan.short)) {
-      const residual = gap(book.state);
-      if (residual.gt(0) && !book.state.job?.pending && !book.state.job?.ioc) {
-        book.update(s => {
-          s.job!.pendingHedge = {
-            batchId: batch,
-            gateFilled: residual.toFixed(),
-            gateAvgPrice: final!.average ?? maker.price,
-            hedgedQty: '0',
-            startedAt: now(),
-            attempts: 0,
-            consecutiveRejects: 0,
-            lastKind: 'partial',
-            lastReason: label + ' 存在未对冲残腿，可一键平衡或继续等价差补对冲',
-          };
-        });
-      }
       throw conflict('存在未对冲零头或残腿，请使用一键平衡、继续等价差补对冲或到 CrossEx 处理后核对');
     }
     await confirmedAccount(rt, maker, previous);
@@ -503,13 +542,15 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
     }
     if (!book.state.job?.pending && !book.state.job?.ioc && !book.blocked && !matched(book.state.owned, plan.short)) {
       const residual = gap(book.state);
-      if (residual.gt(0)) {
+      const settled = book.state.job?.lastOrders.find(o => o.text === maker.text && o.terminal && o.venue === 'GATE');
+      const average = settled?.average;
+      if (residual.gt(0) && average && new D(average).gt(0)) {
         try {
           book.update(s => {
             s.job!.pendingHedge = {
               batchId: batch,
               gateFilled: residual.toFixed(),
-              gateAvgPrice: verified?.average ?? maker.price,
+              gateAvgPrice: average,
               hedgedQty: '0',
               startedAt: now(),
               attempts: 0,
@@ -526,6 +567,7 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
     closed = true;
     clearInterval(watchdog);
     rt.stopMaker = undefined;
+    await cancellation;
     disconnect();
   }
 }

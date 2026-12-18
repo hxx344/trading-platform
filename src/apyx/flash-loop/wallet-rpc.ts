@@ -753,7 +753,7 @@ export async function refreshWalletOnchainState(eng: FlashLoopEngineHost,
         return Boolean(next.positionState && !next.error);
       }
     } catch (error) {
-      if (epoch !== eng.walletEpoch) return false;
+      if (epoch !== eng.walletEpoch || signal.aborted) return false;
       eng.onchainError = sanitizeFlashLoopError(error);
       if (minBlockNumber === undefined || i === retryDelaysMs.length - 1) return false;
     }

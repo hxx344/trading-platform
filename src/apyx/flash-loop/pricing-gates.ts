@@ -1063,9 +1063,11 @@ export async function liveTestPreview(
   );
   const reqSignal = anySignal([signal, eng.ioStopCtrl.signal], 18_000);
   const throwIfAborted = (): void => {
-    if (reqSignal.aborted) {
-      throw Object.assign(new Error('live_test_preview_aborted'), { name: 'AbortError' });
+    if (!reqSignal.aborted) return;
+    if (!signal?.aborted && !eng.ioStopCtrl.signal.aborted) {
+      throw new ContractError(504, 'preview_timeout', '只读预检超时（>18s），请检查主网 RPC 或路由节点状态后重试');
     }
+    throw Object.assign(new Error('live_test_preview_aborted'), { name: 'AbortError' });
   };
   const blockers: string[] = [];
   const warnings: string[] = [];
@@ -1158,6 +1160,7 @@ export async function liveTestPreview(
           rules = await eng.hedger.readRules(reqSignal);
           book = await eng.hedger.readBook(reqSignal, STRC_MAX_STALE_MS);
         } catch (err) {
+          throwIfAborted();
           pushUniqueMsg(blockers, `Binance STRCUSDT 预检失败：${sanitizeFlashLoopError(err)}`);
         }
         l205Blocked = await eng.checkL205StatusReadOnly(reqSignal);
@@ -2084,6 +2087,7 @@ export async function liveTestPreview(
     try {
       rulesForUnwind = await eng.hedger.readRules(reqSignal);
     } catch {
+      throwIfAborted();
       // best effort in preview
     }
   }

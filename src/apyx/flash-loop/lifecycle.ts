@@ -164,21 +164,21 @@ export function busy(eng: FlashLoopEngineHost): string[] {
   if (unsettledHedges.length > 0) {
     reasons.push(`Apyx 循环贷仍有 ${unsettledHedges.length} 笔未结清实盘 STRC 对冲单`);
   }
-  if (eng.inFlightLiveTestOpenCount > 0) {
+  if (eng.inFlightLiveTestOpenCount > 0 || eng.liveTestOpenAbortCtrls.size > 0) {
     reasons.push('Apyx 循环贷正在执行小额实盘试单');
   }
   return reasons;
 }
 
-/** 同步抢占在途主网实盘试单（Kill-Switch / stop 前置调用）：先递增 controlEpoch 并中止签名前控制器，再回报当前在途链上交易与未结对冲计数。 */
+/** 同步抢占在途与已排队主网实盘试单（Kill-Switch / stop 前置调用）：先递增 controlEpoch 并中止签名前控制器，再回报当前在途链上交易与未结对冲计数。 */
 export function preemptInFlightLiveTestOpens(eng: FlashLoopEngineHost): {
   preempted: boolean;
   inFlightLiveTestOpens: number;
   pendingLiveTxs: number;
   unsettledLiveHedges: number;
 } {
-  const inFlightLiveTestOpens = eng.inFlightLiveTestOpenCount;
-  const hadInFlight = inFlightLiveTestOpens > 0 || eng.liveTestOpenAbortCtrls.size > 0;
+  const inFlightLiveTestOpens = Math.max(eng.inFlightLiveTestOpenCount, eng.liveTestOpenAbortCtrls.size);
+  const hadInFlight = inFlightLiveTestOpens > 0;
   if (hadInFlight) {
     eng.controlEpoch++;
     for (const ctrl of eng.liveTestOpenAbortCtrls) {
@@ -721,7 +721,25 @@ export function manualTrigger(eng: FlashLoopEngineHost, input: {
  * - 完整走 forMode='live' 实盘安全门禁、冷启动恢复、L207 磁盘钱包复验、L205 临时占号锁、跨金库账本核查、
  *   confirmWallet / confirmBinanceAccount 二次确认、白名单路由比价、maxBuyPrice 护栏前置校验与链上建仓/对冲闭环。
  */
-export function liveTestOpen(eng: FlashLoopEngineHost, input: {
+async function awaitWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    throw new ContractError(409, 'session_changed', '试单准备期间已被急停或状态变更抢占中止（L202）');
+  }
+  let onAbort: (() => void) | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        onAbort = () => reject(new ContractError(409, 'session_changed', '试单准备期间已被急停或状态变更抢占中止（L202）'));
+        signal.addEventListener('abort', onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  }
+}
+
+export async function liveTestOpen(eng: FlashLoopEngineHost, input: {
   requestId: string;
   expectedRevision: unknown;
   confirmWallet: unknown;
@@ -730,211 +748,234 @@ export function liveTestOpen(eng: FlashLoopEngineHost, input: {
   confirmBinanceAccount?: unknown;
   expectedSessionId?: unknown;
 }, subject: string): Promise<FlashLoopStateView> {
-  return runIdempotent(eng, 'fl-live-test-open', input.requestId, subject, input, 'apyx-fl-tx', async markDispatched => {
-    if (eng.closed || eng.draining || eng.loopStopCtrl.signal.aborted) {
-      throw new ContractError(503, 'stopping', '服务正在停止，禁止执行主网实盘试单');
-    }
-    if (typeof input.expectedRevision !== 'number' || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1) {
-      throw new ContractError(400, 'invalid_revision', 'expectedRevision 须为正整数');
-    }
-    if (input.expectedRevision !== eng.configState.revision) {
-      throw new ContractError(409, 'config_changed', '页面所见参数版本已过期，请刷新后重新确认');
-    }
-    if (input.expectedSessionId !== undefined && input.expectedSessionId !== null) {
-      const sid = requireSessionIdToken(input.expectedSessionId);
-      if (eng.sessionId !== sid) {
-        throw new ContractError(409, 'session_mismatch', '循环贷会话编号已变更，请刷新核对');
-      }
-    }
-    if (eng.status === 'halted') {
-      throw new ContractError(409, 'halted', `当前处于熔断停机状态（${eng.haltReason ?? '未知原因'}），请先排查`);
-    }
-    if (eng.pendingAutoResume !== null) {
-      throw new ContractError(409, 'auto_resume_pending', '循环贷正在等待重启自动恢复，请等待恢复完成或先取消自动恢复');
-    }
-    if (eng.status === 'running' && eng.mode === 'observe') {
-      throw new ContractError(409, 'observe_running', '当前正以观察模式自动运行，请先暂停或停止观察会话再执行主网实盘试单');
-    }
-    if (typeof input.confirmWallet !== 'string' || !input.confirmWallet.trim()) {
-      throw new ContractError(400, 'invalid_confirm', '缺少 confirmWallet 确认地址');
-    }
-    const B = FLASH_LOOP_LIVE_TEST_EQUITY_BOUNDS;
-    if (typeof input.equityUsdc !== 'number' || !Number.isFinite(input.equityUsdc) || input.equityUsdc < B.min || input.equityUsdc > B.max) {
-      throw new ContractError(400, 'invalid_amount', `主网实盘试单 equityUsdc 须介于 ${B.min} 与 ${B.max} 之间`);
-    }
-    const equityUsdc = input.equityUsdc;
-
-    let routerPreference = eng.configState.config.routerPreference;
-    if (input.routerPreference !== undefined) {
-      if (
-        input.routerPreference !== 'auto'
-        && input.routerPreference !== 'paraswap'
-        && input.routerPreference !== 'pendle'
-        && input.routerPreference !== 'curve_ng'
-        && input.routerPreference !== 'adapter'
-      ) {
-        throw new ContractError(400, 'invalid_router', 'routerPreference 须为 auto / paraswap / pendle / curve_ng / adapter（仅执行白名单路由器）');
-      }
-      routerPreference = input.routerPreference;
-    }
-
-    const expectedEpoch = eng.controlEpoch;
-    const expectedSessionId = eng.sessionId;
-    const useHedge = eng.hedgeActiveForCurrentConfig('live');
-    const l205AccKey = useHedge && eng.binanceBinding ? hedgeAccountKey(eng.binanceBinding) : null;
-    const l205Extra = { readLocalL205: eng.readLocalL205, peerBusySymbols: eng.peerBusySymbols };
-    let tempL205Token: symbol | null = null;
-    const liveTestCtrl = new AbortController();
-    const onIoAbort = () => liveTestCtrl.abort();
+  // P0-R2-1：在入队 lifecycleQueue 之前同步捕获 entryEpoch 并登记签名前中止控制器，
+  // 确保任何已在队列中等待的 liveTestOpen 同样被 Kill-Switch / stop() / shutdown() 同步抢占，绝不漏网签发。
+  const entryEpoch = eng.controlEpoch;
+  const isFresh = isFreshCommandRequest(eng, input.requestId, subject);
+  const liveTestCtrl = new AbortController();
+  const onIoAbort = () => liveTestCtrl.abort();
+  let registered = false;
+  const ensureRegistered = (): void => {
+    if (registered) return;
+    registered = true;
     if (eng.ioStopCtrl.signal.aborted) {
       liveTestCtrl.abort();
     } else {
       eng.ioStopCtrl.signal.addEventListener('abort', onIoAbort, { once: true });
     }
     eng.liveTestOpenAbortCtrls.add(liveTestCtrl);
+  };
+  if (isFresh) ensureRegistered();
 
-    eng.inFlightLiveTestOpenCount++;
-    try {
-      // 同步占号锁：当未处于实盘会话持锁态时，在任何 await 之前先申请临时 L205 占号，防与 CoW 并发 TOCTOU
-      if (useHedge && eng.l205Coordinator && l205AccKey && eng.l205ActivationToken === null) {
-        const claim = eng.l205Coordinator.beginActivation('flash_loop', l205AccKey, l205Extra);
-        if (!claim.ok) {
-          throw new ContractError(409, 'l205_blocked', claim.reason);
+  try {
+    return await runIdempotent(eng, 'fl-live-test-open', input.requestId, subject, input, 'apyx-fl-tx', async markDispatched => {
+      ensureRegistered();
+      if (liveTestCtrl.signal.aborted || eng.controlEpoch !== entryEpoch) {
+        throw new ContractError(409, 'session_changed', '试单排队期间已被急停、停机或状态变更抢占中止（L202）');
+      }
+      if (eng.closed || eng.draining || eng.loopStopCtrl.signal.aborted) {
+        throw new ContractError(503, 'stopping', '服务正在停止，禁止执行主网实盘试单');
+      }
+      if (typeof input.expectedRevision !== 'number' || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1) {
+        throw new ContractError(400, 'invalid_revision', 'expectedRevision 须为正整数');
+      }
+      if (input.expectedRevision !== eng.configState.revision) {
+        throw new ContractError(409, 'config_changed', '页面所见参数版本已过期，请刷新后重新确认');
+      }
+      if (input.expectedSessionId !== undefined && input.expectedSessionId !== null) {
+        const sid = requireSessionIdToken(input.expectedSessionId);
+        if (eng.sessionId !== sid) {
+          throw new ContractError(409, 'session_mismatch', '循环贷会话编号已变更，请刷新核对');
         }
-        tempL205Token = claim.token;
+      }
+      if (eng.status === 'halted') {
+        throw new ContractError(409, 'halted', `当前处于熔断停机状态（${eng.haltReason ?? '未知原因'}），请先排查`);
+      }
+      if (eng.pendingAutoResume !== null) {
+        throw new ContractError(409, 'auto_resume_pending', '循环贷正在等待重启自动恢复，请等待恢复完成或先取消自动恢复');
+      }
+      if (eng.status === 'running' && eng.mode === 'observe') {
+        throw new ContractError(409, 'observe_running', '当前正以观察模式自动运行，请先暂停或停止观察会话再执行主网实盘试单');
+      }
+      if (typeof input.confirmWallet !== 'string' || !input.confirmWallet.trim()) {
+        throw new ContractError(400, 'invalid_confirm', '缺少 confirmWallet 确认地址');
+      }
+      const B = FLASH_LOOP_LIVE_TEST_EQUITY_BOUNDS;
+      if (typeof input.equityUsdc !== 'number' || !Number.isFinite(input.equityUsdc) || input.equityUsdc < B.min || input.equityUsdc > B.max) {
+        throw new ContractError(400, 'invalid_amount', `主网实盘试单 equityUsdc 须介于 ${B.min} 与 ${B.max} 之间`);
+      }
+      const equityUsdc = input.equityUsdc;
+
+      let routerPreference = eng.configState.config.routerPreference;
+      if (input.routerPreference !== undefined) {
+        if (
+          input.routerPreference !== 'auto'
+          && input.routerPreference !== 'paraswap'
+          && input.routerPreference !== 'pendle'
+          && input.routerPreference !== 'curve_ng'
+          && input.routerPreference !== 'adapter'
+        ) {
+          throw new ContractError(400, 'invalid_router', 'routerPreference 须为 auto / paraswap / pendle / curve_ng / adapter（仅执行白名单路由器）');
+        }
+        routerPreference = input.routerPreference;
       }
 
-      if (!eng.bootRecovered) {
-        await eng.recoverOnBoot(liveTestCtrl.signal);
-      }
-      if (liveTestCtrl.signal.aborted || eng.controlEpoch !== expectedEpoch) {
-        throw new ContractError(409, 'session_changed', '试单准备期间已被急停或状态变更抢占中止（L202）');
-      }
-      if (!eng.bootRecovered) {
-        throw new ContractError(409, 'recovery_incomplete', `冷启动恢复尚未完成：${eng.bootRecoveryError ?? '未知原因'}`);
-      }
-      if (!eng.wallet) {
-        throw new ContractError(409, 'wallet_missing', '请先绑定通用循环贷金库（MorphoLoopVault）');
-      }
-      const liveWallet = eng.ensureWalletOnDisk(eng.wallet);
-      if (!liveWallet) {
-        throw new ContractError(409, 'wallet_revoked', '磁盘循环贷热钱包已移除（L207）');
-      }
-      const vaultAddr = flashLoopVaultAddress(liveWallet);
-      if (lower(input.confirmWallet.trim()) !== vaultAddr) {
-        throw new ContractError(409, 'wallet_mismatch', '二次确认的循环贷金库地址与当前服务端地址不一致');
-      }
-      const marketMismatch = eng.checkLiveMarketConfigMismatch();
-      if (marketMismatch) {
-        throw new ContractError(409, 'market_mismatch', marketMismatch);
-      }
-      const foreign = eng.findForeignLiveState(vaultAddr);
-      if (foreign.foreignPosCount > 0 || foreign.foreignTxCount > 0 || foreign.foreignHedgeCount > 0) {
-        throw new ContractError(
-          409,
-          'foreign_live_state',
-          `检测到旧金库存在未结清实盘状态（持仓 ${foreign.foreignPosCount} / 在途交易 ${foreign.foreignTxCount} / 未结对冲 ${foreign.foreignHedgeCount}），请先处理旧金库账本`,
-        );
-      }
+      const expectedEpoch = entryEpoch;
+      const expectedSessionId = eng.sessionId;
+      const useHedge = eng.hedgeActiveForCurrentConfig('live');
+      const l205AccKey = useHedge && eng.binanceBinding ? hedgeAccountKey(eng.binanceBinding) : null;
+      const l205Extra = { readLocalL205: eng.readLocalL205, peerBusySymbols: eng.peerBusySymbols };
+      let tempL205Token: symbol | null = null;
 
-      if (useHedge) {
-        if (!eng.hedger.configured() || !eng.binanceBinding) {
-          throw new ContractError(409, 'binance_missing', '已启用 Binance 对冲但未配置 Binance 执行账户');
-        }
-        const confirmedAcc = typeof input.confirmBinanceAccount === 'string' ? input.confirmBinanceAccount.trim() : '';
-        if (!confirmedAcc || confirmedAcc !== eng.binanceBinding.accountId) {
-          throw new ContractError(409, 'binance_mismatch', '启用 Binance 对冲执行主网实盘试单时，必须二次确认当前 Binance 执行账户编号');
-        }
-        try {
-          await eng.hedger.readRules(liveTestCtrl.signal, true);
-          await eng.hedger.readBook(liveTestCtrl.signal, STRC_MAX_STALE_MS);
-        } catch (error) {
-          if (liveTestCtrl.signal.aborted || eng.controlEpoch !== expectedEpoch) {
-            throw new ContractError(409, 'session_changed', '试单预检期间已被急停或状态变更抢占中止（L202）');
+      eng.inFlightLiveTestOpenCount++;
+      try {
+        // 同步占号锁：当未处于实盘会话持锁态时，在任何 await 之前先申请临时 L205 占号，防与 CoW 并发 TOCTOU
+        if (useHedge && eng.l205Coordinator && l205AccKey && eng.l205ActivationToken === null) {
+          const claim = eng.l205Coordinator.beginActivation('flash_loop', l205AccKey, l205Extra);
+          if (!claim.ok) {
+            throw new ContractError(409, 'l205_blocked', claim.reason);
           }
-          throw new ContractError(502, 'binance_unavailable', `Binance STRCUSDT 预检失败：${sanitizeFlashLoopError(error)}`);
+          tempL205Token = claim.token;
         }
-        await eng.refreshL205Status(liveTestCtrl.signal, true);
+
+        // P2-R2-2：不把单次试单的 liveTestCtrl.signal 传进共享 recoverOnBoot，仅在等待层竞速中止，避免误杀全局冷启动恢复
+        if (!eng.bootRecovered) {
+          const bootP = eng.recoverOnBoot(eng.ioStopCtrl.signal);
+          void bootP.catch(() => undefined);
+          await awaitWithAbort(bootP, liveTestCtrl.signal);
+        }
         if (liveTestCtrl.signal.aborted || eng.controlEpoch !== expectedEpoch) {
-          throw new ContractError(409, 'session_changed', '试单 L205 核验期间已被急停或状态变更抢占中止（L202）');
+          throw new ContractError(409, 'session_changed', '试单准备期间已被急停或状态变更抢占中止（L202）');
         }
-        if (eng.l205BlockedReason) {
-          throw new ContractError(409, 'l205_blocked', eng.l205BlockedReason);
+        if (!eng.bootRecovered) {
+          throw new ContractError(409, 'recovery_incomplete', `冷启动恢复尚未完成：${eng.bootRecoveryError ?? '未知原因'}`);
+        }
+        if (!eng.wallet) {
+          throw new ContractError(409, 'wallet_missing', '请先绑定通用循环贷金库（MorphoLoopVault）');
+        }
+        const liveWallet = eng.ensureWalletOnDisk(eng.wallet);
+        if (!liveWallet) {
+          throw new ContractError(409, 'wallet_revoked', '磁盘循环贷热钱包已移除（L207）');
+        }
+        const vaultAddr = flashLoopVaultAddress(liveWallet);
+        if (lower(input.confirmWallet.trim()) !== vaultAddr) {
+          throw new ContractError(409, 'wallet_mismatch', '二次确认的循环贷金库地址与当前服务端地址不一致');
+        }
+        const marketMismatch = eng.checkLiveMarketConfigMismatch();
+        if (marketMismatch) {
+          throw new ContractError(409, 'market_mismatch', marketMismatch);
+        }
+        const foreign = eng.findForeignLiveState(vaultAddr);
+        if (foreign.foreignPosCount > 0 || foreign.foreignTxCount > 0 || foreign.foreignHedgeCount > 0) {
+          throw new ContractError(
+            409,
+            'foreign_live_state',
+            `检测到旧金库存在未结清实盘状态（持仓 ${foreign.foreignPosCount} / 在途交易 ${foreign.foreignTxCount} / 未结对冲 ${foreign.foreignHedgeCount}），请先处理旧金库账本`,
+          );
+        }
+
+        if (useHedge) {
+          if (!eng.hedger.configured() || !eng.binanceBinding) {
+            throw new ContractError(409, 'binance_missing', '已启用 Binance 对冲但未配置 Binance 执行账户');
+          }
+          const confirmedAcc = typeof input.confirmBinanceAccount === 'string' ? input.confirmBinanceAccount.trim() : '';
+          if (!confirmedAcc || confirmedAcc !== eng.binanceBinding.accountId) {
+            throw new ContractError(409, 'binance_mismatch', '启用 Binance 对冲执行主网实盘试单时，必须二次确认当前 Binance 执行账户编号');
+          }
+          try {
+            await eng.hedger.readRules(liveTestCtrl.signal, true);
+            await eng.hedger.readBook(liveTestCtrl.signal, STRC_MAX_STALE_MS);
+          } catch (error) {
+            if (liveTestCtrl.signal.aborted || eng.controlEpoch !== expectedEpoch) {
+              throw new ContractError(409, 'session_changed', '试单预检期间已被急停或状态变更抢占中止（L202）');
+            }
+            throw new ContractError(502, 'binance_unavailable', `Binance STRCUSDT 预检失败：${sanitizeFlashLoopError(error)}`);
+          }
+          await eng.refreshL205Status(liveTestCtrl.signal, true);
+          if (liveTestCtrl.signal.aborted || eng.controlEpoch !== expectedEpoch) {
+            throw new ContractError(409, 'session_changed', '试单 L205 核验期间已被急停或状态变更抢占中止（L202）');
+          }
+          if (eng.l205BlockedReason) {
+            throw new ContractError(409, 'l205_blocked', eng.l205BlockedReason);
+          }
+        }
+
+        const refreshed = await eng.refreshWalletOnchainState(liveTestCtrl.signal, true);
+        if (liveTestCtrl.signal.aborted || eng.controlEpoch !== expectedEpoch) {
+          throw new ContractError(409, 'session_changed', '试单链上核对期间已被急停或状态变更抢占中止（L202）');
+        }
+        if (!refreshed || eng.onchainError || !eng.onchainStatus || eng.onchainStatus.error) {
+          throw new ContractError(502, 'rpc_unavailable', `无法核对循环贷金库最新链上状态：${eng.onchainError ?? eng.onchainStatus?.error ?? '节点不可用'}`);
+        }
+
+        const snap = eng.getMonitorSnapshot();
+        const marketMeta = eng.activeMarketMeta('live');
+        const strc = marketMeta.requiresStrcHedge
+          ? await eng.sampleStrcPrice(snap, liveTestCtrl.signal, 'live')
+          : { price: null, fresh: true, fromBinanceConnector: false };
+        if (liveTestCtrl.signal.aborted || eng.controlEpoch !== expectedEpoch) {
+          throw new ContractError(409, 'session_changed', '试单采样期间已被急停或状态变更抢占中止（L202）');
+        }
+        const ctx = eng.deriveMarketContext(snap, strc.price, 'live', strc.fromBinanceConnector);
+        const gate = eng.checkOpenSafetyGates(snap, strc.fresh, ctx, eng.now(), {
+          checkOpportunity: false,
+          forMode: 'live',
+          routerPreferenceOverride: routerPreference,
+          binanceAccountConfirmed: useHedge,
+        });
+        if (!gate.ok) {
+          if (gate.halt) eng.scheduleHalt(gate.message, gate.haltKind ?? 'security', 'live');
+          throw new ContractError(409, gate.code, gate.message);
+        }
+
+        const recheckL205BeforeSign = (): void => {
+          if (!useHedge) return;
+          if (eng.l205BlockedReason) {
+            throw new ContractError(409, 'l205_blocked', eng.l205BlockedReason);
+          }
+          if (eng.l205Coordinator && l205AccKey) {
+            const degraded = eng.l205Coordinator.degradedReason('flash_loop', l205AccKey);
+            if (degraded) throw new ContractError(409, 'l205_blocked', degraded);
+            const ext = eng.l205Coordinator.checkExternalConflict(l205Extra, l205AccKey);
+            if (ext) throw new ContractError(409, 'l205_blocked', ext);
+          } else if (eng.peerBusySymbols?.().has(APYX_HEDGE_SYMBOL)) {
+            throw new ContractError(409, 'l205_blocked', `L205 冲突：${APYX_HEDGE_SYMBOL} 正在被兄弟模块占用`);
+          }
+        };
+
+        const blockNum = eng.lastBlockNumber ?? eng.onchainStatus?.blockNumber ?? snap.blockNumber ?? 0;
+        const res = await eng.executeOpenLoop({
+          blockNumber: blockNum,
+          snap,
+          ctx,
+          routerPreference,
+          equityUsdc,
+          expectedEpoch,
+          expectedSessionId,
+          signal: liveTestCtrl.signal,
+          submitSignal: eng.ioStopCtrl.signal,
+          manual: true,
+          targetMode: 'live',
+          minEquityRawOverride: minFlashLoopLiveTestEquityRaw(marketMeta.loanDecimals),
+          minEquityLabelOverride: `${B.min} ${marketMeta.loanSymbol}`,
+          standaloneLiveTest: true,
+          recheckL205BeforeSign,
+          markDispatched,
+        });
+        return { referenceId: res.tx.txHash, value: eng.stateView() };
+      } finally {
+        eng.inFlightLiveTestOpenCount = Math.max(0, eng.inFlightLiveTestOpenCount - 1);
+        if (tempL205Token !== null && eng.l205Coordinator) {
+          eng.l205Coordinator.releaseActivation('flash_loop', tempL205Token);
         }
       }
-
-      const refreshed = await eng.refreshWalletOnchainState(liveTestCtrl.signal, true);
-      if (liveTestCtrl.signal.aborted || eng.controlEpoch !== expectedEpoch) {
-        throw new ContractError(409, 'session_changed', '试单链上核对期间已被急停或状态变更抢占中止（L202）');
-      }
-      if (!refreshed || eng.onchainError || !eng.onchainStatus || eng.onchainStatus.error) {
-        throw new ContractError(502, 'rpc_unavailable', `无法核对循环贷金库最新链上状态：${eng.onchainError ?? eng.onchainStatus?.error ?? '节点不可用'}`);
-      }
-
-      const snap = eng.getMonitorSnapshot();
-      const marketMeta = eng.activeMarketMeta('live');
-      const strc = marketMeta.requiresStrcHedge
-        ? await eng.sampleStrcPrice(snap, liveTestCtrl.signal, 'live')
-        : { price: null, fresh: true, fromBinanceConnector: false };
-      if (liveTestCtrl.signal.aborted || eng.controlEpoch !== expectedEpoch) {
-        throw new ContractError(409, 'session_changed', '试单采样期间已被急停或状态变更抢占中止（L202）');
-      }
-      const ctx = eng.deriveMarketContext(snap, strc.price, 'live', strc.fromBinanceConnector);
-      const gate = eng.checkOpenSafetyGates(snap, strc.fresh, ctx, eng.now(), {
-        checkOpportunity: false,
-        forMode: 'live',
-        routerPreferenceOverride: routerPreference,
-        binanceAccountConfirmed: useHedge,
-      });
-      if (!gate.ok) {
-        if (gate.halt) eng.scheduleHalt(gate.message, gate.haltKind ?? 'security', 'live');
-        throw new ContractError(409, gate.code, gate.message);
-      }
-
-      const recheckL205BeforeSign = (): void => {
-        if (!useHedge) return;
-        if (eng.l205BlockedReason) {
-          throw new ContractError(409, 'l205_blocked', eng.l205BlockedReason);
-        }
-        if (eng.l205Coordinator && l205AccKey) {
-          const degraded = eng.l205Coordinator.degradedReason('flash_loop', l205AccKey);
-          if (degraded) throw new ContractError(409, 'l205_blocked', degraded);
-          const ext = eng.l205Coordinator.checkExternalConflict(l205Extra, l205AccKey);
-          if (ext) throw new ContractError(409, 'l205_blocked', ext);
-        } else if (eng.peerBusySymbols?.().has(APYX_HEDGE_SYMBOL)) {
-          throw new ContractError(409, 'l205_blocked', `L205 冲突：${APYX_HEDGE_SYMBOL} 正在被兄弟模块占用`);
-        }
-      };
-
-      const blockNum = eng.lastBlockNumber ?? eng.onchainStatus?.blockNumber ?? snap.blockNumber ?? 0;
-      const res = await eng.executeOpenLoop({
-        blockNumber: blockNum,
-        snap,
-        ctx,
-        routerPreference,
-        equityUsdc,
-        expectedEpoch,
-        expectedSessionId,
-        signal: liveTestCtrl.signal,
-        submitSignal: eng.ioStopCtrl.signal,
-        manual: true,
-        targetMode: 'live',
-        minEquityRawOverride: minFlashLoopLiveTestEquityRaw(marketMeta.loanDecimals),
-        minEquityLabelOverride: `${B.min} ${marketMeta.loanSymbol}`,
-        standaloneLiveTest: true,
-        recheckL205BeforeSign,
-        markDispatched,
-      });
-      return { referenceId: res.tx.txHash, value: eng.stateView() };
-    } finally {
+    });
+  } finally {
+    if (registered) {
       eng.liveTestOpenAbortCtrls.delete(liveTestCtrl);
       eng.ioStopCtrl.signal.removeEventListener('abort', onIoAbort);
-      eng.inFlightLiveTestOpenCount = Math.max(0, eng.inFlightLiveTestOpenCount - 1);
-      if (tempL205Token !== null && eng.l205Coordinator) {
-        eng.l205Coordinator.releaseActivation('flash_loop', tempL205Token);
-      }
     }
-  });
+  }
 }
 
 export function manualDeLoop(eng: FlashLoopEngineHost, input: {
@@ -1096,7 +1137,7 @@ export function manualDeLoop(eng: FlashLoopEngineHost, input: {
     const hasLiveToClose = eng.store.listActivePositions('live').some(p => (
       vaultAddr ? eng.positionBelongsToMarket(p, vaultAddr, liveMarketIdLower) : true
     )) || Boolean(eng.wallet && eng.onchainStatus?.positionState && eng.onchainStatus.positionState.collateral > 0n);
-    const isLiveOp = targetPos ? targetPos.mode === 'live' : (eng.mode === 'live' || hasLiveToClose);
+    const isLiveOp = targetPos ? targetPos.mode === 'live' : (eng.mode === 'live' || hasLiveToClose || confirmedLiveWallet);
     if (isLiveOp) {
       let liveOnchainOk = freshOnchainOk;
       if (!eng.bootRecovered) {
@@ -1561,6 +1602,9 @@ export function tick(eng: FlashLoopEngineHost, signal?: AbortSignal): Promise<vo
 export function shutdown(eng: FlashLoopEngineHost): void {
   eng.draining = true;
   eng.controlEpoch++;
+  for (const ctrl of eng.liveTestOpenAbortCtrls) {
+    ctrl.abort();
+  }
   eng.stopBlockWatcher();
   eng.stopMevShareStream();
   if (!eng.loopStopCtrl.signal.aborted) {

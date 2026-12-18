@@ -19395,7 +19395,52 @@ test('主网实盘试单 R3 审查回归：Kill-Switch/stop 签名前抢占、�
     assert.equal(engine.store.listRecentTxs(10).length, 0, 'Kill-Switch 签名前抢占不得落盘任何交易');
     assert.equal(engine.busy().length, 0);
 
-    // 3) P0-1b: running + live 在途 liveTestOpen 被 stop() 同步抢占，签名前拦截
+    // 2b) P0-R2-1a: lifecycleQueue 中排队等候的 liveTestOpen 同样被 Kill-Switch preemptInFlightLiveTestOpens() 同步抢占，零签名零广播
+    let enteredQueueA!: () => void;
+    let releaseQueueA!: () => void;
+    const enteredQueueAP = new Promise<void>(r => { enteredQueueA = r; });
+    const releaseQueueAP = new Promise<void>(r => { releaseQueueA = r; });
+    quotePauseHook = async sig => {
+      enteredQueueA();
+      await new Promise<void>((resolve, reject) => {
+        if (sig?.aborted) { reject(Object.assign(new Error('aborted'), { name: 'AbortError' })); return; }
+        const onAbort = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+        sig?.addEventListener('abort', onAbort, { once: true });
+        void releaseQueueAP.then(() => { sig?.removeEventListener('abort', onAbort); resolve(); });
+      });
+    };
+    const openQueuedA = engine.liveTestOpen({
+      requestId: 'r3-queue-ks-a',
+      expectedRevision: 1,
+      confirmWallet: VAULT_ADDR,
+      confirmBinanceAccount: BINANCE_BINDING.accountId,
+      equityUsdc: 25,
+      routerPreference: 'paraswap',
+    }, 'sess-r3');
+    await enteredQueueAP;
+    // 命令 B 在命令 A 占着 lifecycleQueue 时入队等待
+    const openQueuedB = engine.liveTestOpen({
+      requestId: 'r3-queue-ks-b',
+      expectedRevision: 1,
+      confirmWallet: VAULT_ADDR,
+      confirmBinanceAccount: BINANCE_BINDING.accountId,
+      equityUsdc: 25,
+      routerPreference: 'paraswap',
+    }, 'sess-r3');
+    const preemptQueuedRes = engine.preemptInFlightLiveTestOpens();
+    assert.equal(preemptQueuedRes.preempted, true);
+    assert.equal(preemptQueuedRes.inFlightLiveTestOpens, 2, 'Kill-Switch 必须同时感知运行中与排队中的 liveTestOpen');
+    releaseQueueA();
+    await assert.rejects(() => openQueuedA);
+    await assert.rejects(
+      () => openQueuedB,
+      (e: unknown) => e instanceof ContractError && e.status === 409 && e.code === 'session_changed',
+    );
+    assert.equal(builderCalls.length, 0, '排队中的 liveTestOpen 被 Kill-Switch 抢占后绝不得签发广播');
+    assert.equal(engine.store.listRecentTxs(10).length, 0);
+    assert.equal(engine.busy().length, 0);
+
+    // 3) P0-1b + P0-R2-1b: running + live 下运行中与排队中（且未传 expectedSessionId）的 liveTestOpen 均被 stop() 同步抢占
     const runSt1 = await engine.start({
       requestId: 'r3-start-for-stop',
       mode: 'live',
@@ -19426,13 +19471,26 @@ test('主网实盘试单 R3 审查回归：Kill-Switch/stop 签名前抢占、�
       routerPreference: 'paraswap',
     }, 'sess-r3');
     await enteredP2;
+    const openP2QueuedNoSid = engine.liveTestOpen({
+      requestId: 'r3-stop-preempt-queued-nosid',
+      expectedRevision: 1,
+      confirmWallet: VAULT_ADDR,
+      confirmBinanceAccount: BINANCE_BINDING.accountId,
+      equityUsdc: 25,
+      routerPreference: 'paraswap',
+    }, 'sess-r3');
     const stopPromise = engine.stop({ requestId: 'r3-stop-1', expectedSessionId: runSt1.sessionId! }, 'sess-r3');
     releasePause2();
     await assert.rejects(() => openP2);
+    await assert.rejects(
+      () => openP2QueuedNoSid,
+      (e: unknown) => e instanceof ContractError && e.status === 409 && e.code === 'session_changed',
+    );
     const afterStop = await stopPromise;
     assert.equal(afterStop.status, 'stopped');
-    assert.equal(builderCalls.length, 0, 'stop() 同步抢占不得签名广播在途试单');
+    assert.equal(builderCalls.length, 0, 'stop() 同步抢占不得签名广播运行中或排队中的在途试单');
     assert.equal(engine.store.listRecentTxs(10).length, 0);
+    assert.equal(internal.onchainError, null, 'P2-R2-2: 抢占中止试单不得污染共享 onchainError');
 
     // 4) P1-2: 开仓预检在真实路由报价比 spot 更差时二次重算 sizing 并收敛（对齐 open-loop.ts）
     snap = makeSnapshot({ now: nowMs, blockNumber: blk, cappedCr: 0.99, apxBuy: 0.85, apxSell: 0.85, strcMark: 100, morphoLiquidityUsdc: 500_000 });

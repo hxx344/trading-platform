@@ -4190,4 +4190,16 @@ test('主网实盘开平仓试单表单门禁、小额格式化与确认文案�
   assert.match(flTabSrc, /liveTestActionLockRef/);
   assert.match(flTabSrc, /buildLivePositionsDigest/);
   assert.match(flTabSrc, /unmountAbortRef/);
+  assert.match(flTabSrc, /buildOpenPreviewKey\(beforeState,/);
+  assert.match(flTabSrc, /buildClosePreviewKey\(\s*beforeState,/);
+  const openHandlerIdx = flTabSrc.indexOf('const handleLiveTestOpen = async () => {');
+  const closeHandlerIdx = flTabSrc.indexOf('const handleLiveTestClose = async () => {');
+  assert.ok(openHandlerIdx > 0 && closeHandlerIdx > openHandlerIdx);
+  const openHandlerBody = flTabSrc.slice(openHandlerIdx, closeHandlerIdx);
+  const closeHandlerEndIdx = flTabSrc.indexOf('\n  const ', closeHandlerIdx + 40);
+  const closeHandlerBody = flTabSrc.slice(closeHandlerIdx, closeHandlerEndIdx > closeHandlerIdx ? closeHandlerEndIdx : closeHandlerIdx + 8000);
+  assert.match(openHandlerBody, /liveTestOpenPreview\.key === beforeOpenKey/);
+  assert.doesNotMatch(openHandlerBody, /liveTestOpenPreview\.key === liveTestOpenKey/);
+  assert.match(closeHandlerBody, /liveTestClosePreview\.key === beforeCloseKey/);
+  assert.doesNotMatch(closeHandlerBody, /liveTestClosePreview\.key === liveTestCloseKey/);
 });

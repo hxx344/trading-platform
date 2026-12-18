@@ -1281,6 +1281,9 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
           error: mevRes.error,
         };
       } else {
+        const submitRpc = cfg.submitMode === 'public_rpc'
+          ? (params.submitSignal && params.submitSignal !== signal ? eng.createExecutionRpc(liveWallet, submitSignal) : liveRpc)
+          : undefined;
         submitRes = await submitFlashLoopTransaction({
           rawTx: signed.raw,
           txHash: signed.hash,
@@ -1289,7 +1292,7 @@ export async function executeOpenLoop(eng: FlashLoopEngineHost, params: {
           submitMode: cfg.submitMode,
           builderEndpoints: cfg.builderEndpoints,
           identityPrivateKey: flashLoopIdentityPrivateKey(liveWallet),
-          fallbackRpc: cfg.submitMode === 'public_rpc' ? liveRpc : undefined,
+          fallbackRpc: submitRpc,
           blockSpan: bundleSpan,
           fetchImpl: eng.fetchImpl,
           signal: submitSignal,

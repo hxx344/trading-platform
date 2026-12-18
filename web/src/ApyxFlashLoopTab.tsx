@@ -754,6 +754,7 @@ export function ApyxFlashLoopTab({
     return [
       s.wallet.vaultAddress ?? '',
       String(s.revision),
+      s.binance.account ?? '',
       rawToString(vsLocal?.maxEquityPerTx) ?? '',
       rawToString(vsLocal?.maxBuyPrice) ?? '',
       String(vsLocal?.maxLtvBps ?? ''),
@@ -998,8 +999,9 @@ export function ApyxFlashLoopTab({
 
       const beforeLoanBal = rawToString(beforeState.wallet.onchain?.positionState?.loanBalance);
       const beforeBudget = rawToString(beforeState.wallet.onchain?.vaultState?.remainingEquityBudget);
+      const beforeOpenKey = buildOpenPreviewKey(beforeState, liveTestOpenEquity.trim(), liveTestOpenRouter);
       let preview = liveTestOpenPreview
-        && liveTestOpenPreview.key === liveTestOpenKey
+        && liveTestOpenPreview.key === beforeOpenKey
         && (Date.now() - liveTestOpenPreview.data.quotedAt <= 15_000)
         && liveTestOpenPreview.data.vaultAddress === beforeState.wallet.vaultAddress
         && liveTestOpenPreview.data.vaultLoanBalanceRaw === beforeLoanBal
@@ -1200,8 +1202,16 @@ export function ApyxFlashLoopTab({
 
       const beforeCol = rawToString(beforeState.wallet.onchain?.positionState?.collateral);
       const beforeShares = rawToString(beforeState.wallet.onchain?.positionState?.borrowShares);
+      const beforeCloseKey = buildClosePreviewKey(
+        beforeState,
+        liveTestCloseMode,
+        liveTestClosePosId,
+        liveTestCloseRouter,
+        liveTestCustomWithdrawApy.trim(),
+        liveTestCustomRepayShares.trim(),
+      );
       let preview = liveTestClosePreview
-        && liveTestClosePreview.key === liveTestCloseKey
+        && liveTestClosePreview.key === beforeCloseKey
         && (Date.now() - liveTestClosePreview.data.quotedAt <= 15_000)
         && liveTestClosePreview.data.vaultAddress === beforeState.wallet.vaultAddress
         && liveTestClosePreview.data.vaultCollateralRaw === beforeCol

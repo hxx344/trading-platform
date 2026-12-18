@@ -76,7 +76,22 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
   const waiters = new Set<() => void>();
   let funds: Margin | undefined, disabled = false, external = false, revision = 0;
   let gateAt = 0, shortAt = 0;
-  const fresh = (t: number) => Number.isSafeInteger(t) && t >= base.at - 1000 && t <= Date.now() + 1000 && Date.now() - t < 6000;
+  // Positive proof must agree with the latest REST baseline. Restrictions have
+  // their own source clock: a poll must neither erase them nor renew their TTL.
+  const recent = (t: number) => Number.isSafeInteger(t) && t > 0 && t <= Date.now() + 1000 && Date.now() - t < 6000;
+  const fresh = (t: number) => recent(t) && t >= base.at - 1000;
+  type Limit = Venue | 'available';
+  const limits = new Map<Limit, { newest: number; values: Map<number, string> }>();
+  function observeLimit(key: Limit, at: number, value: string) {
+    if (!recent(at)) return;
+    const prior = limits.get(key);
+    if (!prior || at > prior.newest) {
+      limits.set(key, { newest: at, values: new Map([[at, value]]) });
+      return;
+    }
+    // Neither equal-time nor out-of-order values can relax a restriction.
+    prior.values.set(at, D.min(value, prior.values.get(at) ?? value).toFixed());
+  }
   const available = () => link.ws.alive && !disabled;
   function invalidate() {
     disabled = true;
@@ -111,6 +126,7 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
         typeof row.position_id !== 'string' || !/^[1-9]\d{0,39}$/.test(row.position_id)) throw new Error();
     const at = stamp(row.update_time), created = String(stamp(row.create_time));
     const prior = positions.get(venue), id = row.position_id, max = decimal(row.max_leverage);
+    if (max.gt(0)) observeLimit(venue, at, max.toFixed());
     if (!fresh(at) || at < (prior?.at ?? 0) || !max.gt(0) || (qty.isZero() && !decimal(row.position_value).isZero())) throw new Error();
     if (!qty.isZero()) bindPosition(venue, [id, created]);
     if (prior && qty.minus(prior.qty).times(sign).lt(0)) {
@@ -202,8 +218,10 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
     try {
       if (channel === 'position') position(row);
       else if (channel === 'asset') {
+        const update = margin(row, time, base);
+        observeLimit('available', time, update.available);
         if (!fresh(time) || time < (funds?.at ?? 0)) throw new Error();
-        funds = margin(row, time, base);
+        funds = update;
         assetRevision = revision;
       } else orderEvent(row, channel === 'usertrades');
     } catch {
@@ -245,7 +263,7 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
     if (!maker.reduceOnly) {
       if (!meta?.singleUsdt || !funds || !fresh(funds.at) || funds.at < Math.max(gateAt, shortAt) ||
           assetRevision <= fillRevision || base.positionMaxLeverage?.[plan.short] === null) return;
-      Object.assign(a, funds, { at: base.at });
+      Object.assign(a, funds, { at: base.at, available: D.min(base.available, funds.available).toFixed() });
     }
     return a;
   }
@@ -283,13 +301,15 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
     },
     restrict(a: Account) {
       if (maker.reduceOnly) return a;
-      for (const [v, p] of positions) {
-        if (fresh(p.at) && new D(p.max).lt(a.leverage[v])) {
-          return { ...a, openBlocked: '推送的实时杠杆上限不足' };
+      let available = new D(a.available);
+      for (const [key, samples] of limits) {
+        for (const [at, value] of samples.values) {
+          if (!recent(at)) continue;
+          if (key === 'available') available = D.min(available, value);
+          else if (new D(value).lt(a.leverage[key])) return { ...a, openBlocked: '推送的实时杠杆上限不足' };
         }
       }
-      if (funds && fresh(funds.at)) return { ...a, available: D.min(funds.available, a.available).toFixed() };
-      return a;
+      return { ...a, available: available.toFixed() };
     },
     waitReport: (slot: Slot, ms: number) => wait(() => report(slot), ms),
     waitAccount: (changed: () => boolean) => wait(account, 65, changed),

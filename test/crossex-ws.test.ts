@@ -865,3 +865,65 @@ test('CrossEx WS fills missing identity fields once and blocks a subsequent same
   assert.equal(f.dispatched.length, 3);
   assert.equal(s.owned.BINANCE, '-10');
 });
+
+for (const source of ['asset', 'leverage'] as const) {
+  test(`CrossEx WS ${source} veto predating tracking survives a stale REST refresh and a fill during withdrawal`, async t => {
+    const f = await exchange(t);
+    let tracks = 0;
+    f.flags.onMaker = o => {
+      f.push('order', o);
+      const at = Date.now() - 300;
+      if (source === 'asset') f.ws.push({ channel: 'asset', event: 'subscribe', time_ms: at, payload: { ...f.asset(), available_balance: '0' } });
+      else f.push('position', { ...f.position('BINANCE'), update_time: String(at), max_leverage: '1' });
+      f.flags.skipAsset = true;
+      f.hooks.beforeAccount = async () => {
+        // A second tracking pass without withdrawal would be quoting on the
+        // stale REST budget. Make this failure bounded, even on a slow machine.
+        if (++tracks === 2 && o.state === 'OPEN') f.fill(o, o.qty);
+      };
+    };
+    f.flags.onCancel = o => { f.fill(o, '4'); f.cancel(o); };
+    await f.start();
+    const s = await f.tick();
+    assert.equal(f.flags.cancels, 1);
+    assert.equal(s.job?.status, 'review');
+    assert.deepEqual(f.orders.map(o => o.time_in_force), ['POC']);
+    assert.equal(s.owned.GATE, '4');
+    assert.equal(s.job?.pendingHedge?.gateFilled, '4');
+  });
+}
+
+for (const age of [5999, 6000]) test(`CrossEx risk source clock at ${age} ms is independent of REST and later duplicates`, async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  f.flags.onMaker = o => {
+    const old = Date.now();
+    f.push('asset', { ...f.asset(), available_balance: '0' });
+    t.mock.timers.tick(age);
+    f.ws.push({ channel: 'asset', event: 'subscribe', time_ms: old, payload: f.asset() });
+    f.flags.skipAsset = true;
+    f.publish('BINANCE');
+    f.fill(o, o.qty);
+  };
+  await f.start();
+  const s = await f.tick();
+  assert.equal(s.owned.GATE, '10');
+  assert.equal(f.dispatched.length, age === 5999 ? 1 : 2, s.job?.message);
+  assert.equal(s.owned.BINANCE, age === 5999 ? '0' : '-10');
+});
+
+test('later arrival of an older asset update cannot restore a blocked budget', async t => {
+  const f = await exchange(t);
+  f.flags.onMaker = o => {
+    const at = Date.now();
+    f.ws.push({ channel: 'asset', event: 'subscribe', time_ms: at, payload: { ...f.asset(), available_balance: '0' } });
+    f.ws.push({ channel: 'asset', event: 'subscribe', time_ms: at - 1, payload: f.asset() });
+    f.flags.skipAsset = true;
+    f.fill(o, o.qty);
+  };
+  await f.start();
+  const s = await f.tick();
+  assert.equal(s.job?.status, 'review');
+  assert.equal(s.job?.pendingHedge?.gateFilled, '10');
+  assert.equal(f.dispatched.length, 1);
+});

@@ -499,3 +499,17 @@ const ASSET_CLASS_LABELS: Record<NativePositionAssetClass, string> = {
 export function nativeAssetClassLabel(assetClass: NativePositionAssetClass | null | undefined): string {
   return assetClass ? ASSET_CLASS_LABELS[assetClass] ?? assetClass : '加密永续';
 }
+
+export type NativeLegPositionStatus = 'ok' | 'unbound' | 'unavailable' | 'error';
+
+/** 区分正常空仓（0）、未绑定与读取失败/连接器不可用，避免把持仓读取异常误显示为 0（L228）。 */
+export function formatNativeLegPosition(
+  leg: { bound: boolean; position: { side: 'long' | 'short'; quantity: string } | null; positionStatus?: NativeLegPositionStatus },
+  base: string,
+): string {
+  if (leg.position) return `${leg.position.side === 'long' ? '多' : '空'} ${leg.position.quantity} ${base}`;
+  if (leg.positionStatus === 'unbound') return '未绑定';
+  if (leg.positionStatus === 'unavailable' || leg.positionStatus === 'error') return '读取失败';
+  if (leg.positionStatus === 'ok') return '0';
+  return leg.bound ? '0' : '未绑定';
+}

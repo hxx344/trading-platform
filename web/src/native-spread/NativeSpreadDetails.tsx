@@ -2,6 +2,7 @@ import { memo, useEffect, useRef, useState } from 'react';
 import type { Venue } from '../../../src/contracts.ts';
 import type { DepthLevel, NativeLegDetail, NativeSpreadDetails as NativeSpreadDetailsView } from '../../../src/native-spread/details.ts';
 import { isDynamicNativeSymbol, normalizeNativeSymbol } from '../../../src/live/native-symbols.ts';
+import { formatNativeLegPosition } from './native-spread-form.ts';
 import { useLiveResource } from '../use-live-resource.ts';
 
 function timeLabel(at: number | null): string {
@@ -163,7 +164,7 @@ function LegDetailCard({ leg, base }: { leg: NativeLegDetail; base: string }) {
       <div>
         <dt>合约规格 / 当前持仓</dt>
         <dd className="mono">
-          面值 {leg.spec.contractSize ?? '—'} · 步长 {leg.spec.quantityStep ?? '—'} · 持仓 {leg.position ? `${leg.position.side === 'long' ? '多' : '空'} ${leg.position.quantity} ${base}` : leg.bound ? '0' : '未绑定'}
+          面值 {leg.spec.contractSize ?? '—'} · 步长 {leg.spec.quantityStep ?? '—'} · 持仓 {formatNativeLegPosition(leg, base)}
         </dd>
       </div>
       {leg.varMarket ? <div>

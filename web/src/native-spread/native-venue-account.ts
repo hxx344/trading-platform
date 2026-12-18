@@ -345,3 +345,8 @@ export function parseCexAccountsView(raw: unknown): CexAccountsView {
   }
   return out;
 }
+
+/** 仅非 408 的 4xx 且带错误码才属于明确拒收；5xx / 408 / 无错误码按结果未确认处理（L204）。 */
+export function isDefinitiveAccountRejection(status: number, code: string | undefined): boolean {
+  return Boolean(code) && status >= 400 && status < 500 && status !== 408;
+}

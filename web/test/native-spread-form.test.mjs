@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  balanceCurrencyLabel, blankLevel, checkNativePreview, emptyLadder, formatFundingRate, formatNativeMoney, formatNativePercent, formatNativePrice, formatNativeQty, hasOkxMarginMismatch,
+  balanceCurrencyLabel, blankLevel, checkNativePreview, emptyLadder, formatFundingRate, formatNativeLegPosition, formatNativeMoney, formatNativePercent, formatNativePrice, formatNativeQty, hasOkxMarginMismatch,
   matchNativeSymbols, nativeFundingKey, nativeFundingPath,
   isPortfolioStale, makeNativeTicket, nativeAssetClassLabel, nativeMarginModeLabel, nativeOpportunity, nativePair, nativeReadState,
   prefillNativeClose, prepareNativeSpreadImport, prepareVarNativeSpreadImport, resetNativeRepeat, setNativeTimed, varScreenerNativeHref,
@@ -538,4 +538,13 @@ test('prepareVarNativeSpreadImport 支持含 Variational 的资金费行并严�
   assert.ok(prepareVarNativeSpreadImport(makeVarMeta({ varItem: { symbol: 'BRK.B', category: 'equity' }, extSymbol: 'BRK.BUSDT', extQuote: quote('binance', 'BRK.BUSDT', { base: 'EQUITY:BRK.B', assetClass: 'equity' }) }), { connected: true, now: NOW }).reason);
   assert.ok(prepareVarNativeSpreadImport(makeVarMeta({ varItem: { symbol: 'NVDA', category: 'equity' }, extVenue: 'hyperliquid', extSymbol: 'NVDA', extQuote: quote('hyperliquid', 'NVDA', { base: 'EQUITY:NVDA', quoteCurrency: 'USDC', assetClass: 'equity' }) }), { connected: true, now: NOW }).reason);
   assert.match(prepareVarNativeSpreadImport(makeVarMeta({ extQuote: quote('binance', 'KAITOUSDT', { base: 'KAITO', fundingRate: null, fundingAt: null }) }), { connected: true, now: NOW }).reason, /资金费/);
+});
+
+test('Web P1-5：formatNativeLegPosition 区分正常空仓 0、未绑定与读取失败/连接器不可用', () => {
+  assert.equal(formatNativeLegPosition({ bound: true, position: { side: 'long', quantity: '5' }, positionStatus: 'ok' }, 'INTC'), '多 5 INTC');
+  assert.equal(formatNativeLegPosition({ bound: true, position: { side: 'short', quantity: '2.5' }, positionStatus: 'ok' }, 'BTC'), '空 2.5 BTC');
+  assert.equal(formatNativeLegPosition({ bound: true, position: null, positionStatus: 'ok' }, 'BTC'), '0');
+  assert.equal(formatNativeLegPosition({ bound: true, position: null, positionStatus: 'error' }, 'BTC'), '读取失败');
+  assert.equal(formatNativeLegPosition({ bound: true, position: null, positionStatus: 'unavailable' }, 'BTC'), '读取失败');
+  assert.equal(formatNativeLegPosition({ bound: false, position: null, positionStatus: 'unbound' }, 'BTC'), '未绑定');
 });

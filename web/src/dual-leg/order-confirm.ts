@@ -141,3 +141,50 @@ export async function leaveOrderPreview(options: LeaveOrderPreviewOptions): Prom
   }
   onClear();
 }
+
+export interface OrderPreviewController {
+  busy: boolean;
+  seq: number;
+}
+
+export interface OrderPreviewOptions<R> {
+  controller: OrderPreviewController;
+  dialog: Pick<DialogConfirmGuard, 'isAlive'>;
+  getFormVersion: () => number;
+  setBusy: (busy: boolean) => void;
+  setPreview: (preview: R | null) => void;
+  setMessage: (message: OrderConfirmMessage | null) => void;
+  run: () => Promise<R>;
+}
+
+/** 同步占锁并按请求序号隔离的预览执行器：阻止双击并发、阻止确认在途被迟到预览解锁或覆写（L089）。 */
+export async function executeOrderPreview<R>(options: OrderPreviewOptions<R>): Promise<void> {
+  const { controller, dialog, getFormVersion, setBusy, setPreview, setMessage, run } = options;
+  if (controller.busy) return;
+  const seq = ++controller.seq;
+  controller.busy = true;
+  setBusy(true);
+  setMessage({ tone: 'muted', text: '预览中…' });
+  setPreview(null);
+  const asked = getFormVersion();
+  const isLatest = (): boolean => seq === controller.seq && dialog.isAlive();
+  const stale = (): boolean => {
+    if (!isLatest()) return true;
+    if (asked !== getFormVersion()) {
+      setMessage({ tone: 'muted', text: '表单在预览期间改过，请重新预览' });
+      return true;
+    }
+    return false;
+  };
+  try {
+    const result = await run();
+    if (!stale()) { setPreview(result); setMessage(null); }
+  } catch (error) {
+    if (!stale()) setMessage({ tone: 'err', text: errorText(error) });
+  } finally {
+    if (seq === controller.seq) {
+      controller.busy = false;
+      if (dialog.isAlive()) setBusy(false);
+    }
+  }
+}

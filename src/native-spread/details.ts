@@ -66,6 +66,8 @@ export interface LegPositionDetail {
   quantity: string;
 }
 
+export type LegPositionStatus = 'ok' | 'unbound' | 'unavailable' | 'error';
+
 export interface VarOlpTierDetail {
   tier: 'base' | '1k' | '100k';
   label: string;
@@ -130,6 +132,7 @@ export interface NativeLegDetail {
   funding: LegFundingDetail;
   spec: LegSpecDetail;
   position: LegPositionDetail | null;
+  positionStatus: LegPositionStatus;
   assetClass?: 'crypto' | 'equity' | null;
   warnings: string[];
 }
@@ -497,14 +500,20 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
     }
   }
 
-  async function getPositionCached(venue: Venue, binding: AccountBinding | undefined, symbol: string, signal: AbortSignal, warnings: string[]): Promise<LegPositionDetail | null> {
-    if (!binding) return null;
+  async function getPositionCached(
+    venue: Venue,
+    binding: AccountBinding | undefined,
+    symbol: string,
+    signal: AbortSignal,
+    warnings: string[],
+  ): Promise<{ position: LegPositionDetail | null; status: LegPositionStatus }> {
+    if (!binding) return { position: null, status: 'unbound' };
     const connector = connectorMap.get(venue);
-    if (!connector || connector.available?.() === false) return null;
+    if (!connector || connector.available?.() === false) return { position: null, status: 'unavailable' };
     const key = `${venue}:${binding.accountId}:${binding.credentialVersion}:${symbol}`;
     const time = now();
     const hit = positionCache.get(key);
-    if (hit && time < hit.expiresAt) return hit.position;
+    if (hit && time < hit.expiresAt) return { position: hit.position, status: 'ok' };
     try {
       const snapshot = await connector.account(binding, [symbol], { signal: anySignal([signal], timeoutMs) });
       const matching = snapshot.positions.filter(p => p.symbol === symbol);
@@ -518,10 +527,10 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
         }
       }
       positionCache.set(key, { position, expiresAt: now() + ACCOUNT_POS_TTL_MS });
-      return position;
+      return { position, status: 'ok' };
     } catch (error) {
       warnings.push(`${VENUE_NAMES[venue]} 持仓读取失败：${describe(error)}`);
-      return null;
+      return { position: null, status: 'error' };
     }
   }
 
@@ -639,7 +648,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
     const warnings: string[] = [];
     const monitor = monitorQuoteOf(venue, venueSymbol, base);
 
-    const [instrument, position, bookAndFund] = await Promise.all([
+    const [instrument, posResult, bookAndFund] = await Promise.all([
       getInstrumentCached(venue, symbol, signal, warnings),
       getPositionCached(venue, binding, symbol, signal, warnings),
       (async () => {
@@ -938,6 +947,19 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
       funding = { ...nums, nextAt: monitor.nextFundingAt, source: 'monitor' };
     }
 
+    // OKX account() reports raw contracts; convert using verified contractSize to base units (D1).
+    let position: LegPositionDetail | null = posResult.position;
+    let positionStatus: LegPositionStatus = posResult.status;
+    if (venue === 'okx' && position !== null) {
+      if (contractSize !== null) {
+        position = { side: position.side, quantity: mul(position.quantity, contractSize) };
+      } else {
+        position = null;
+        positionStatus = 'error';
+        warnings.push('OKX 合约面值未确认，暂无法换算当前持仓数量');
+      }
+    }
+
     const effectiveSize = contractSize ?? '1';
     const parsedBids = rawBids && contractSize ? parseBookSide(rawBids, effectiveSize, true) : [];
     const parsedAsks = rawAsks && contractSize ? parseBookSide(rawAsks, effectiveSize, false) : [];
@@ -1032,6 +1054,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
       funding,
       spec,
       position,
+      positionStatus,
       assetClass: instrument?.assetClass === 'crypto' || instrument?.assetClass === 'equity' ? instrument.assetClass : null,
       warnings,
     };
@@ -1231,7 +1254,9 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
             }
           : { rate: null, intervalHours: null, rate8h: null, annualized: null, nextAt: null, source: null });
 
-    const position = posRes.status === 'fulfilled' ? posRes.value : null;
+    const posResult = posRes.status === 'fulfilled' ? posRes.value : { position: null, status: 'error' as const };
+    const position = posResult.position;
+    const positionStatus: LegPositionStatus = !binding ? 'unbound' : !hasSession ? 'unavailable' : posResult.status;
 
     return {
       side,
@@ -1280,6 +1305,7 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
         tickSize: inst?.tickSize ?? '0.00000001',
       },
       position,
+      positionStatus,
       assetClass: inst?.assetClass === 'crypto' || inst?.assetClass === 'equity' ? inst.assetClass : varAssetClass,
       warnings,
     };

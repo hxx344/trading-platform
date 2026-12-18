@@ -652,3 +652,42 @@ test('预算：首腿与对冲腿委托序号最多三位，追价参数在启�
     assert.throws(() => createHarness({ budgets }), code('budget'), JSON.stringify(budgets));
   }
 });
+
+test('P1-3 对冲腿追价超时后撤单连续 not-sent 超限时，在 deadlineAt 前主动升级 attention（并先撤在挂首腿）', () => withHarness(async h => {
+  const base = sameChase('2');
+  const intent = {
+    ...base,
+    timeoutMs: 600_000,
+    legs: [
+      base.legs[0],
+      { ...base.legs[1], orderType: 'local-chase' as const, chaseTimeoutMs: 3_000 },
+    ],
+  };
+  const { jobId } = await previewAndConfirm(h, intent);
+  await tick(h);
+  const lead = lastOrder(h.binance);
+  assert.equal(lead.status, 'new');
+  // 首腿部分成交触发对冲腿（Binance BZUSDT）post-only 挂单
+  h.binance.fillResting(lead.request.clientOrderId, '1');
+  await tick(h);
+  const hedge = [...h.binance.orders.values()].find(o => o.request.symbol === 'BZUSDT')!;
+  assert.ok(hedge, '应已发出 BZUSDT 追价对冲挂单');
+  assert.equal(hedge.status, 'new');
+
+  // 对冲腿追价超时，仅对冲单撤单连续 not-sent（首腿挂单仍可正常撤销）
+  h.binance.inject({ operation: 'cancel', mode: 'not-sent', times: 50, clientOrderId: hedge.request.clientOrderId });
+  h.advance(3_000);
+  await tick(h);
+  assert.equal(h.ex.jobView(jobId).status, 'running');
+
+  // 推进超过 notSentLimit（cancelAttempts*cancelRetryMs + unresolvedGraceMs = 3*1000 + 2000 = 5000ms），仍远早于 deadlineAt(600s)
+  for (let i = 0; i < 8; i++) {
+    h.advance(1_000);
+    await tick(h);
+  }
+  const view = h.ex.jobView(jobId);
+  assert.ok(h.clock.now < view.deadlineAt, '应在 deadlineAt 之前升级');
+  assert.equal(view.status, 'attention');
+  assert.match(view.reason ?? '', /对冲腿追价挂单撤单连续未能发送/);
+  assert.equal(lead.status, 'canceled', '升级时已先撤销在挂首腿');
+}, { budgets: { cancelAttempts: 3, cancelRetryMs: 1_000, unresolvedGraceMs: 2_000 } }));

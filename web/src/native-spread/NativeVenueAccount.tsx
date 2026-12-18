@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { ApiError, api } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { utc } from '../monitor/MonitorFundingHistory.tsx';
-import { VENUE_ACCOUNT_SPECS, VENUE_ACCOUNT_STATUS_LABELS, parseVenueAccountView, type NativeAccountVenue, type VenueAccountView } from './native-venue-account.ts';
+import { VENUE_ACCOUNT_SPECS, VENUE_ACCOUNT_STATUS_LABELS, isDefinitiveAccountRejection, parseVenueAccountView, type NativeAccountVenue, type VenueAccountView } from './native-venue-account.ts';
 
 // 原生跨所账户配置卡片（Aster / Bitget 与 Hyperliquid 共用）：输入值只留在 DOM 输入框里，不进 React 状态、浏览器存储或网址，
 // 保存、移除、收起和离开页面时清空。
@@ -110,9 +110,13 @@ export function NativeAccountCard<V extends { available: boolean; configured: bo
       if (controller.signal.aborted) return;
       if (reason instanceof ApiError && reason.status === 401) { latest.current.onExpired(); return; }
       if (kind === 'loading') { setError('账户状态读取失败，请刷新后重试。'); setNeedsReload(true); return; }
-      // 服务端带错误码的拒绝说明没有改动；没有错误码的应答（超时、网关）结果未知，先刷新再说。
-      if (reason instanceof ApiError && reason.code) setError(reason.message || '操作失败，请稍后重试。');
-      else { setError('操作结果未确认，请刷新状态后再重试。'); setNeedsReload(true); }
+      // 仅非 408 的 4xx 且带错误码的拒绝说明没有改动；5xx / 408 / 无错误码的应答结果未知，须先刷新再重试（L204）。
+      if (reason instanceof ApiError && isDefinitiveAccountRejection(reason.status, reason.code)) {
+        setError(reason.message || '操作失败，请稍后重试。');
+      } else {
+        setError('操作结果未确认，请刷新状态后再重试。');
+        setNeedsReload(true);
+      }
     } finally {
       if (!controller.signal.aborted && pending.current === controller) { pending.current = null; setBusy(null); }
     }

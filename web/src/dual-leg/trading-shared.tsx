@@ -16,7 +16,7 @@ import { groupJobs, groupStatus, isFourLegPreview, type FourLegConfirmResult, ty
 import { tradeAcceptanceText, tradeRequests } from '../shared/trade-request-client.ts';
 import {
   LEAVE_UNANSWERED_CONFIRM, acceptedFourLegText, acceptedJobText, confirmPendingStop, errorText,
-  executeOrderConfirm, leaveOrderPreview, statusOf,
+  executeOrderConfirm, executeOrderPreview, leaveOrderPreview, statusOf, type OrderPreviewController,
 } from './order-confirm.ts';
 import { StatePanel } from '../StateViews.tsx';
 import { useLiveResource, type LiveResource } from '../use-live-resource.ts';
@@ -656,8 +656,7 @@ export function useDualLegOrder<
   const reviewRef = useRef<HTMLDivElement>(null);
   const previewRef = useRef(preview);
   previewRef.current = preview;
-  const busyRef = useRef(busy);
-  busyRef.current = busy;
+  const flightRef = useRef<OrderPreviewController>({ busy: false, seq: 0 });
   const formVersion = useRef(0);
   const changed = (): void => { formVersion.current++; setPreview(null); };
 
@@ -704,22 +703,28 @@ export function useDualLegOrder<
   useEffect(() => { if (preview) reviewRef.current?.querySelector<HTMLElement>('.execution-review')?.focus(); }, [preview]);
 
   async function runPreview(): Promise<void> {
+    if (flightRef.current.busy) return;
     const built = buildIntent(form);
     if ('error' in built) { setMessage({ tone: 'err', text: built.error }); setPreview(null); return; }
-    setBusy(true); setMessage({ tone: 'muted', text: '预览中…' }); setPreview(null);
-    const asked = formVersion.current;
-    const stale = (): boolean => asked !== formVersion.current && (setMessage({ tone: 'muted', text: '表单在预览期间改过，请重新预览' }), true);
     const hasVar = built.intent.preset === 'four-leg' && (form.venue === 'variational' || form.hedgeVenue === 'variational');
-    try {
-      const result = (built.intent.preset === 'four-leg'
-        ? await api<FourLegPreview<I4>>('/api/four-leg/preview', { body: built.intent, ...(hasVar ? { timeoutMs: 60_000 } : {}) })
-        : await api<P>('/api/preview', { body: built.intent })) as DualLegPreviewState<P, I4>;
-      if (!stale()) { setPreview(result); setMessage(null); }
-    } catch (error) { if (!stale()) setMessage({ tone: 'err', text: errorText(error) }); }
-    finally { setBusy(false); }
+    await executeOrderPreview<DualLegPreviewState<P, I4>>({
+      controller: flightRef.current,
+      dialog,
+      getFormVersion: () => formVersion.current,
+      setBusy,
+      setPreview,
+      setMessage,
+      run: () => (built.intent.preset === 'four-leg'
+        ? api<FourLegPreview<I4>>('/api/four-leg/preview', { body: built.intent, ...(hasVar ? { timeoutMs: 60_000 } : {}) })
+        : api<P>('/api/preview', { body: built.intent })) as Promise<DualLegPreviewState<P, I4>>,
+    });
   }
 
-  const setConfirmBusy = (next: boolean): void => { busyRef.current = next; if (next || dialog.isAlive()) setBusy(next); };
+  const setConfirmBusy = (next: boolean): void => {
+    if (next) flightRef.current.seq++;
+    flightRef.current.busy = next;
+    if (next || dialog.isAlive()) setBusy(next);
+  };
   const previewIdOf = (): string | undefined => previewRef.current?.id;
 
   async function runConfirm(current: DualLegPreviewState<P, I4>): Promise<void> {
@@ -728,7 +733,7 @@ export function useDualLegOrder<
         previewId: current.id,
         confirmText: fourLegConfirmText(current),
         confirmTitle: '确认四腿实盘执行',
-        dialog, slot, label: fourLegLabel, operation: 'confirm-four-leg', isBusy: () => busyRef.current, setBusy: setConfirmBusy, currentPreviewId: previewIdOf,
+        dialog, slot, label: fourLegLabel, operation: 'confirm-four-leg', isBusy: () => flightRef.current.busy, setBusy: setConfirmBusy, currentPreviewId: previewIdOf,
         send: requestId => writeTradeRequest<FourLegConfirmResult>('/api/four-leg/confirm', { previewId: current.id, requestId, confirmLive: true }),
         formatAccepted: acceptedFourLegText,
         onAccepted: result => onAccepted(result.jobs[0]!),
@@ -741,7 +746,7 @@ export function useDualLegOrder<
       previewId: two.id,
       confirmText: twoLegConfirmText(two),
       confirmTitle: '确认实盘执行',
-      dialog, slot, label: twoLegLabel, operation: 'confirm', isBusy: () => busyRef.current, setBusy: setConfirmBusy, currentPreviewId: previewIdOf,
+      dialog, slot, label: twoLegLabel, operation: 'confirm', isBusy: () => flightRef.current.busy, setBusy: setConfirmBusy, currentPreviewId: previewIdOf,
       send: requestId => writeTradeRequest<OilConfirmResult>('/api/confirm', { previewId: two.id, requestId, confirmLive: true }),
       formatAccepted: result => acceptedJobText(result, label(JOB_STATUS, result?.job?.status ?? '')),
       onAccepted: result => onAccepted(result.job),
@@ -751,7 +756,7 @@ export function useDualLegOrder<
 
   async function leave(): Promise<void> {
     await leaveOrderPreview({
-      dialog, isBusy: () => busyRef.current, currentPreviewId: previewIdOf, unansweredId: unanswered,
+      dialog, isBusy: () => flightRef.current.busy, currentPreviewId: previewIdOf, unansweredId: unanswered,
       onClear: () => { changed(); setMessage(null); setUnanswered(null); },
     });
   }

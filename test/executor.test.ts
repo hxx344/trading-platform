@@ -1042,3 +1042,77 @@ test('#8 停服排水：stopSending 拒绝新确认与四腿确认，且停发�
   assert.equal(opState(h, acceptedLead.jobId, 0), 'not-sent');
   assert.equal((await settle(h, hedgedLead.jobId)).status, 'completed', '已成交首腿在 draining 下仍允许发出对冲腿');
 }));
+
+test('P1-1 连接器移除后：已成交首腿可继续补发对冲完成；unknown/open 首腿在宽限后安全转 attention 不抛 venue_unavailable', () => withHarness(async h => {
+  bindAccounts(h.ex);
+
+  // 1) 首腿已成交，重启执行器仅保留对冲所连接器（移除 binance）：progress() 不抛 venue_unavailable，安全转 attention
+  const first = await previewAndConfirm(h);
+  // 首腿成交后当轮 tick 只发首腿，下一轮才补发对冲腿
+  await h.ex.tick();
+  assert.equal(opState(h, first.jobId, 0), 'filled');
+  assert.equal(opState(h, first.jobId, 1), null);
+  h.ex.close();
+  const bybitOnly1 = createExecutor({ store: h.store, connectors: [h.bybit], now: () => h.clock.now, budgets: h.ex.budgets });
+  try {
+    assert.equal(bybitOnly1.acquire(), true);
+    const att1 = await settle({ ...h, ex: bybitOnly1 } as Harness, first.jobId);
+    assert.equal(att1.status, 'attention', att1.reason ?? '');
+    assert.match(att1.reason ?? '', /Binance 连接器不可用/);
+    await bybitOnly1.acknowledge(first.jobId, randomUUID(), SESSION);
+  } finally { bybitOnly1.close(); }
+
+  // 2) 首腿为 unknown 且移除 binance 连接器：不抛 venue_unavailable，超过观察窗+宽限后转 attention
+  h.restart();
+  assert.equal(h.ex.acquire(), true);
+  const second = await previewAndConfirm(h);
+  h.binance.inject({ operation: 'place', mode: 'lost-response' });
+  await h.ex.tick();
+  assert.equal(opState(h, second.jobId, 0), 'unknown');
+  h.ex.close();
+  const bybitOnly2 = createExecutor({ store: h.store, connectors: [h.bybit], now: () => h.clock.now, budgets: h.ex.budgets });
+  try {
+    assert.equal(bybitOnly2.acquire(), true);
+    await bybitOnly2.tickJobs();
+    assert.equal(bybitOnly2.jobView(second.jobId).status, 'running');
+    h.clock.now += 25_000;
+    assert.equal(bybitOnly2.acquire(), true);
+    await bybitOnly2.tickJobs();
+    const att = bybitOnly2.jobView(second.jobId);
+    assert.equal(att.status, 'attention');
+    assert.equal(att.locked, true);
+  } finally { bybitOnly2.close(); }
+
+  // 3) 首腿为 open 挂单且移除 binance 连接器：不抛 venue_unavailable，超过 unresolvedGraceMs 后转 attention
+  h.restart();
+  assert.equal(h.ex.acquire(), true);
+  await h.ex.acknowledge(second.jobId, randomUUID(), SESSION);
+  const third = await previewAndConfirm(h, openIntent({ orderType: 'limit', limitPrice: '69.00', timeoutMs: 600_000 }));
+  await h.ex.tick();
+  assert.equal(opState(h, third.jobId, 0), 'open');
+  h.ex.close();
+  const bybitOnly3 = createExecutor({ store: h.store, connectors: [h.bybit], now: () => h.clock.now, budgets: h.ex.budgets });
+  try {
+    assert.equal(bybitOnly3.acquire(), true);
+    await bybitOnly3.tickJobs();
+    assert.equal(bybitOnly3.jobView(third.jobId).status, 'running');
+    h.clock.now += h.ex.budgets.unresolvedGraceMs + 1_000;
+    await bybitOnly3.tickJobs();
+    const att3 = bybitOnly3.jobView(third.jobId);
+    assert.equal(att3.status, 'attention');
+    assert.match(att3.reason ?? '', /连接器不可用/);
+  } finally { bybitOnly3.close(); }
+}, { budgets: { createObserveMs: 1_000, createArrivalMarginMs: 1_000, unresolvedGraceMs: 2_000 } }));
+
+test('P1-2 市价首腿零成交带 reasonCode=non_ioc 撤单时不得归为 lead_unfilled', () => withHarness(async h => {
+  bindAccounts(h.ex);
+  const { jobId } = await previewAndConfirm(h);
+  const origPlace = h.binance.place.bind(h.binance);
+  h.binance.place = async (binding, request, options) => {
+    const rep = await origPlace(binding, request, options);
+    return { ...rep, status: 'canceled', terminal: true, filledQuantity: '0', averagePrice: null, reasonCode: 'non_ioc' };
+  };
+  const view = await settle(h, jobId);
+  assert.equal(view.status, 'failed');
+  assert.notEqual(view.endCode, 'lead_unfilled');
+}));

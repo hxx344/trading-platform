@@ -182,3 +182,12 @@ ASTER 配对已在 v0.244.0 下线（[pair-removal.md](pair-removal.md)）。迁
 ## 交易请求原号核对
 
 交易确认与任务操作共用原编号，受理后仍通过原业务状态结算。版本化写入、查询和回退见[交易请求回执 v1](trade-requests.md)。
+
+## 连接器、双腿执行器与策略审计加固（R3，基线 `v0.326.1`）
+
+- **用户可见行为**：
+  - 实盘连接器修复 3 项阻断缺陷：Lighter `/api/v1/trades` 改按真实字段 `bid_id`/`ask_id`（含 `*_str`）与 `*_client_id` 核对 64 位整数成交，避免成交单永久卡 `read-failed`；Variational `lookupKnownOrder` 前置 `compareTerminals`，已落盘 `varPersistedFill`、`disputed` 及 `increasedTerminal` 遇矛盾终态严格触发 `VarTerminalConflict` 冻结；Gate 无 `label` 的 401/403（如 WAF HTML 403）归 `unknown`、`TIMESTAMP_LABELS` 前置且仅 `GATE_DENIED_LABELS` 锁账户，同时经典逐仓下总权益与保证金不再被 `cross_*="0"` 遮蔽。
+  - 双腿执行器与策略加固：移除连接器时未结委托不再因 `venue_unavailable` 循环失败，按宽限安全转 `attention`；市价首腿 `reasonCode='non_ioc'` 不再归为 `lead_unfilled` 并取消原生非分时 `native_non_ioc` 豁免；追价对冲超时撤单连续 `not-sent` 超限时在 `deadlineAt` 前主动 `escalate()`；原油 `act()` 省略 `requestId` 的 `live`/`enable` 同样入 `BEGIN IMMEDIATE` 并校验 `assertWriter()`；单进程 `market-reader` 独立检测推送流存活；海力士三所共存同向对家不可用时返回 `unavailable`；原油/海力士/金油前端预览通过 `executeOrderPreview` 同步占锁与序号隔离阻止双击并发及确认在途被迟到预览解锁。
+- **影响面与改动文件**：`src/live/{http,lighter,lighter-market,variational,gate,gate-account,gate-market,bitget-market,bybit,public-books,binance,okx,hyperliquid}.ts`、`src/legs/executor.ts`、`src/oil/rules.ts`、`src/dual-leg/market-reader.ts`、`src/hynix/market.ts`、`web/src/dual-leg/{order-confirm.ts,trading-shared.tsx}` 及对应测试。零 SQLite 表结构变更。
+- **失败路径与回滚版本**：所有异常回执、身份冲突、分页截断与不可确认错误均 fail-closed 保留待核对态或转人工；无数据库迁移，如需回滚可直接切回 `v0.326.1`（`3729d78e`）。
+- **范围外事项**：不触碰 `src/crossex/*`、`src/varlighter/*`、`src/apyx/*`、`src/exdiv-arb/*`、`src/options/*` 与 `src/service/*`；Gate 外部服务层 `gate-margin-cache.ts` 与其他模块 P0/P1 由独立专项处理。

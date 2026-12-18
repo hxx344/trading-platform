@@ -355,3 +355,14 @@ Var 仅在备用规格的询价回显、数量、价格和数量限制均通过�
 - **后端**：`src/live/okx-account.ts`（新增）、`src/live/okx.ts`、`src/native-spread/{module-http,module}.ts`、`src/service/{main,rollback-rules,rollback-preview}.ts`。
 - **前端与替身**：`web/src/NativeAccountsPage.tsx`（新增）、`web/src/{native-venue-account,NativeVenueAccount,NativeSpreadPage,route-parse,workspace-nav,App,styles}.ts(x|css)`、`scripts/dev-var-screener.ts`。
 - **测试与文档**：`test/live-okx-account.test.ts`（新增）、`test/{native-spread-venues,workspace-nav,rollback-preview}.test.ts`、`web/test/native-venue-account.test.mjs`、`scripts/test.ts`、`docs/{native-spread,frontend}.md`、`README.md`。
+
+## 原生跨所规则、详情与资金费审计加固（R3，基线 `v0.326.1`）
+
+- **用户可见行为**：
+  - 原生详情页 OKX 持仓按已核验 `contractSize` 换算为基础币数量（面值未确认时置 `null` 并提示告警），并通过 `positionStatus`（`ok` / `unbound` / `unavailable` / `error`）与 `formatNativeLegPosition` 严格区分正常空仓 `0` 与 `读取失败`，避免读取异常误显 `0`。
+  - 交易账户卡片（`NativeVenueAccount.tsx`）仅将非 408 的 4xx 且带错误码视为明确拒收，5xx / 408 / 无错误码统一置 `needsReload=true` 要求刷新复核。
+  - 原生非分时规则不再豁免 `native_non_ioc`，统一转人工 `review`；非 CEX 规则在 `holding` 等待平仓时对墙钟回拨免疫（结合单调钟且仅在 `elapsed >= 0` 节流，终结/复核/关闭时清理 `lastVarPollAt`）。
+  - 资金费接口 `binanceInterval()` 的共享 `/fapi/v1/fundingInfo` 下载改用独立超时并按调用方 `signal` 竞速，单请求中止或超时不再写入 30 秒空表负缓存。
+- **影响面与改动文件**：`src/native-spread/{rules,details,funding}.ts`、`web/src/native-spread/{NativeSpreadDetails.tsx,native-spread-form.ts,NativeVenueAccount.tsx,native-venue-account.ts}` 及对应单测。零 SQLite 表结构变更。
+- **失败路径与回滚版本**：OKX 合约面值缺失、账户读取失败、连接器不可用与非 4xx 账户写操作均 fail-closed 提示；无持久化迁移，可直接回滚至 `v0.326.1`（`3729d78e`）。
+- **范围外事项**：不改动服务层路由装配、其他策略模块及浏览器端外部 API 契约。

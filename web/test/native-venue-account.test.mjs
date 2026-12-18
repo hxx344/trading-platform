@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { NATIVE_ACCOUNT_VENUES, VENUE_ACCOUNT_SPECS, parseCexAccountsView, parseVenueAccountView, venueAccountSummary } from '../src/native-spread/native-venue-account.ts';
+import { NATIVE_ACCOUNT_VENUES, VENUE_ACCOUNT_SPECS, isDefinitiveAccountRejection, parseCexAccountsView, parseVenueAccountView, venueAccountSummary } from '../src/native-spread/native-venue-account.ts';
 
 const USER = `0x${'Ab'.repeat(20)}`, SIGNER = `0x${'cd'.repeat(20)}`, KEY = '11'.repeat(32);
 const asterReady = { available: true, configured: true, status: 'ready', userMasked: '0xabab…abab', signerMasked: '0xcdcd…cdcd', savedAt: 1_796_700_000_000, credentialVersion: 2, error: '' };
@@ -143,4 +143,18 @@ test('OKX 账户视图、托管只读态、表单校验与主 CEX 托管视图',
   assert.equal(cex.binance.accountIdMasked, 'bn12…7890');
   assert.equal(cex.bybit.managedByOil, false);
   assert.throws(() => parseCexAccountsView({}), /状态无法识别/);
+});
+
+test('Web P1-6：isDefinitiveAccountRejection 仅非 408 的 4xx 且带 code 判明确拒收，5xx/408/无 code 按结果未确认处理', () => {
+  assert.equal(isDefinitiveAccountRejection(400, 'invalid_value'), true);
+  assert.equal(isDefinitiveAccountRejection(409, 'account_busy'), true);
+  assert.equal(isDefinitiveAccountRejection(422, 'bad_key'), true);
+  assert.equal(isDefinitiveAccountRejection(429, 'rate_limited'), true);
+  // 5xx / 408 即使带 code 也不得视为明确拒收，须触发 needsReload
+  assert.equal(isDefinitiveAccountRejection(500, 'internal_error'), false);
+  assert.equal(isDefinitiveAccountRejection(503, 'service_unavailable'), false);
+  assert.equal(isDefinitiveAccountRejection(504, 'gateway_timeout'), false);
+  assert.equal(isDefinitiveAccountRejection(408, 'request_timeout'), false);
+  assert.equal(isDefinitiveAccountRejection(400, undefined), false);
+  assert.equal(isDefinitiveAccountRejection(400, ''), false);
 });

@@ -145,3 +145,14 @@ test('连接器忽略中止时，盘口与持仓各自按时结束并保留最�
   assert.deepEqual(reader.positionsView().accounts[0], { ...position, failedAt: clock.now, error: '读取超过 20 毫秒' });
   slow.release();
 });
+
+test('P1-19 单进程无 marketEpoch 时，推送流失效或撤销后 slot() 立即标错不返回过期推送盘口', async () => {
+  let push: PushedBook | null = { bid: '70.50', ask: '70.55', at: start };
+  let isLive = true;
+  const pushed = Object.assign(() => push, { live: () => isLive });
+  const { reader, book } = fixture({ pushed });
+  await reader.refreshQuotes();
+  assert.deepEqual([book().bid, book().source, book().error], ['70.50', 'pushed', null]);
+  isLive = false;
+  assert.match(book().error ?? '', /原盘口来源已失效/);
+});

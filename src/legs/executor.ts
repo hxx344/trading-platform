@@ -443,7 +443,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const connector = venues.get(venue);
     return connector !== undefined && connector.available?.() !== false;
   }
-  const hasClientOrderId = (venue: Venue): boolean => connectorFor(venue).capabilities.clientOrderId !== false;
+  const hasClientOrderId = (venue: Venue): boolean => {
+    const connector = venues.get(venue);
+    return connector ? connector.capabilities.clientOrderId !== false : venue !== 'variational';
+  };
   const chaseConnector = (venue: Venue): ChaseConnector => {
     const connector = connectorFor(venue);
     return supportsChase(connector) ? connector : reject('chase_unsupported', `${VENUE_NAMES[venue]} 连接器不支持原生追价策略`, 409);
@@ -1865,7 +1868,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     if (rows.length !== 1 || rows[0].accepted !== 1 || typeof at !== 'number' || !Number.isSafeInteger(at) || at < op.sentAt) return;
     return { from: op.sentAt - budgets.adoptSkewMs, to: at + budgets.adoptSkewMs };
   }
-  const createSettledAt = (op: Operation): number => (op.sentAt ?? op.preparedAt) + Math.max(budgets.createObserveMs, budgets.callTimeoutMs + budgets.createArrivalMarginMs, connectorFor(op.venue).capabilities.requestValidityMs + budgets.createArrivalMarginMs);
+  const createSettledAt = (op: Operation): number => {
+    const requestValidityMs = venues.get(op.venue)?.capabilities.requestValidityMs ?? 0;
+    return (op.sentAt ?? op.preparedAt) + Math.max(budgets.createObserveMs, budgets.callTimeoutMs + budgets.createArrivalMarginMs, requestValidityMs + budgets.createArrivalMarginMs);
+  };
 
   /**
    * A prepared or sending row that this process is not sending was interrupted by a failed write.
@@ -2054,7 +2060,8 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   }
 
   const canCancel = (op: Operation): boolean => {
-    const connector = connectorFor(op.venue);
+    const connector = venues.get(op.venue);
+    if (!connector) return false;
     return isStrategy(op) ? supportsChase(connector) : connector.capabilities.cancelable !== false;
   };
   const cancelDue = (op: Operation): boolean => op.cancelSent < budgets.cancelAttempts && (op.cancelRequestedAt === null || now() - op.cancelRequestedAt >= budgets.cancelRetryMs);
@@ -2172,10 +2179,12 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const deviation = job.leadDeviation ?? null;
     if (FINAL_JOB.has(job.status)) return;
     const ops = withdrawals.length ? opsOf(job.id) : reconciled;
-    const uncancelable = ops.find(item => item.state === 'open' && wantsStop(item, withdraw) && !canCancel(item)
+    const uncancelable = ops.find(item => item.state === 'open' && (wantsStop(item, withdraw) || !venues.has(item.venue)) && !canCancel(item)
       && now() >= Math.max(item.sentAt ?? item.preparedAt, heldSince) + budgets.unresolvedGraceMs);
     if (uncancelable) {
-      const reason = `${VENUE_NAMES[uncancelable.venue]} 委托不支持撤单且超过 ${budgets.unresolvedGraceMs} 毫秒仍未确认终态，需人工核对`;
+      const reason = !venues.has(uncancelable.venue)
+        ? `${VENUE_NAMES[uncancelable.venue]} 连接器不可用且委托超过 ${budgets.unresolvedGraceMs} 毫秒仍未确认终态，需人工核对`
+        : `${VENUE_NAMES[uncancelable.venue]} 委托不支持撤单且超过 ${budgets.unresolvedGraceMs} 毫秒仍未确认终态，需人工核对`;
       write(() => finish(readJob(job.id), 'attention', job.leadWithdraw ? `${job.leadWithdraw}。${reason}` : reason));
       return;
     }
@@ -2289,6 +2298,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       // A post whose cancels all went unconfirmed may still rest: the lead stops and a person checks it, rather than waiting for the deadline.
       if (canCancel(postedHedge) && postedHedge.cancelSent >= budgets.cancelAttempts && postedHedge.cancelRequestedAt !== null && now() - postedHedge.cancelRequestedAt >= budgets.cancelRetryMs) {
         await escalate(`对冲腿追价挂单撤单 ${postedHedge.cancelSent} 次仍未确认，委托可能仍在挂单；首腿敞口保留，需人工核对`);
+        return;
+      }
+      if (canCancel(postedHedge) && !hedgeChasing && postedHedge.cancelNotSentSince != null && now() >= Math.max(postedHedge.cancelNotSentSince, heldSince) + notSentLimit) {
+        await escalate(`对冲腿追价挂单撤单连续未能发送超过 ${notSentLimit} 毫秒（${(postedHedge.note ?? '').slice(0, 120)}），委托仍在挂单；首腿敞口保留，需人工核对`);
         return;
       }
       // Its time is up: withdrawn first, and the next pass sends the rest to market. Otherwise it follows the book and the lead's fills.
@@ -2539,7 +2552,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     return true;
   }
   const orphanReason = (orphan: Operation): string => `${VENUE_NAMES[orphan.venue]} 追价策略创建结果未知（交易所无客户编号，无法自动核对；${(orphan.note ?? '无回报').slice(0, 100)}），不再发送；需人工填写策略编号认领、在观察窗后确认未创建，或强制释放`;
-  const isUnverifiableOrder = (op: Operation): boolean => op.kind === 'order' && !hasClientOrderId(op.venue) && op.state === 'unknown' && op.remoteId === null && op.releasedAt == null;
+  const isUnverifiableOrder = (op: Operation): boolean => op.kind === 'order' && op.state === 'unknown' && op.remoteId === null && op.releasedAt == null && !hasClientOrderId(op.venue);
   const unverifiableOrderReason = (op: Operation): string => `${VENUE_NAMES[op.venue]} 委托结果未知（接口无客户订单号，无法自动核对；${(op.note ?? '无回报').slice(0, 100)}），不再发送；请先在交易所核对实际持仓与成交后再人工确认`;
   /** Stops at once and escalates to manual review when a venue without clientOrderId leaves an unknown create without remoteId (L039/L093/L212). */
   function holdUnverifiableOrder(jobId: string, ops = opsOf(jobId)): boolean {
@@ -2579,7 +2592,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     }
     if (isZero(leadExposure) && isZero(hedgeExposure)) {
       // A protected market lead is an IOC at its bound: every lead order expiring unfilled says the book was past it.
-      const expired = job.legs[0].orderType === 'market' && leadsOf.length > 0 && leadsOf.every(item => item.state === 'canceled' && isZero(item.filledQuantity));
+      const expired = job.legs[0].orderType === 'market' && leadsOf.length > 0 && leadsOf.every(item => item.state === 'canceled' && item.reasonCode !== 'non_ioc' && isZero(item.filledQuantity));
       const priceMoved = job.legs[0].orderType === 'market' && leadsOf.length > 0 && leadsOf.every(item => item.state === 'not-sent' && item.reasonCode === 'price_moved' && isZero(item.filledQuantity));
       const stopped = stopRequested(job.id) || !!job.peerHalt;
       const nativeIoc = job.market === 'native' && job.legs[0].orderType === 'market' && leadsOf.length === 1 && !refused && lead && isZero(lead.filledQuantity);

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ApiError } from '../src/api.ts';
-import { acceptedFourLegText, acceptedJobText, confirmPendingStop, executeOrderConfirm, leaveOrderPreview } from '../src/dual-leg/order-confirm.ts';
+import { acceptedFourLegText, acceptedJobText, confirmPendingStop, executeOrderConfirm, executeOrderPreview, leaveOrderPreview } from '../src/dual-leg/order-confirm.ts';
 import { createTradeRequestTracker, pendingTradeRequests, TradeRequestPending } from '../src/shared/trade-request-client.ts';
 
 const STORAGE_KEY = 'trading-platform:trade-requests:v1';
@@ -704,4 +704,56 @@ test('执行器拒绝已过期的新预览，原号核对暂不可读时保留�
   assert.equal(s.state().currentId, undefined);
   assert.match(s.state().message.text, /已核实原请求被拒绝/);
   assert.deepEqual(s.persisted(), [{ ...original, retained: true }]);
+});
+
+test('Web P1-8：executeOrderPreview 同步占锁阻止双击并发，且在确认抢占后迟到预览不得覆写或解锁 busy', async () => {
+  const controller = { busy: false, seq: 0 };
+  let alive = true, formVersion = 0, busyState = false, preview = null, message = null;
+  let calls = 0;
+  let releaseFirst;
+  const firstGate = new Promise(resolve => { releaseFirst = resolve; });
+
+  const runA = executeOrderPreview({
+    controller, dialog: { isAlive: () => alive }, getFormVersion: () => formVersion,
+    setBusy: v => { busyState = v; }, setPreview: v => { preview = v; }, setMessage: v => { message = v; },
+    run: async () => { calls++; await firstGate; return { id: 'preview-A' }; },
+  });
+  // 双击：在首个预览尚未完成（甚至 React 尚未重渲染）时第二次调用被同步 busy 拦截
+  await executeOrderPreview({
+    controller, dialog: { isAlive: () => alive }, getFormVersion: () => formVersion,
+    setBusy: v => { busyState = v; }, setPreview: v => { preview = v; }, setMessage: v => { message = v; },
+    run: async () => { calls++; return { id: 'preview-B' }; },
+  });
+  assert.equal(calls, 1, '双击不得并发发出第二次预览');
+  assert.equal(controller.busy, true);
+  assert.equal(busyState, true);
+
+  // 模拟确认已开始（递增 seq 并持有 busy）：即使旧预览此时返回，也不得覆写 preview 或把 busy 解锁为 false
+  controller.seq++;
+  controller.busy = true;
+  busyState = true;
+  preview = { id: 'active-confirm' };
+  releaseFirst();
+  await runA;
+  assert.deepEqual(preview, { id: 'active-confirm' }, '迟到预览不得覆写确认态预览');
+  assert.equal(controller.busy, true, '迟到预览不得解锁确认态 busy');
+  assert.equal(busyState, true);
+
+  // 确认结束后恢复空闲，表单修改期间返回的预览提示过期并正常解锁
+  controller.busy = false;
+  busyState = false;
+  let releaseSecond;
+  const secondGate = new Promise(resolve => { releaseSecond = resolve; });
+  const runC = executeOrderPreview({
+    controller, dialog: { isAlive: () => alive }, getFormVersion: () => formVersion,
+    setBusy: v => { busyState = v; }, setPreview: v => { preview = v; }, setMessage: v => { message = v; },
+    run: async () => { await secondGate; return { id: 'preview-C' }; },
+  });
+  formVersion++;
+  releaseSecond();
+  await runC;
+  assert.equal(preview, null);
+  assert.match(message.text, /表单在预览期间改过/);
+  assert.equal(controller.busy, false, '表单改动后旧预览结束应正常解锁');
+  assert.equal(busyState, false);
 });

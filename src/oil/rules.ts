@@ -861,7 +861,18 @@ function rulesOn(db: DatabaseSync, venues: readonly Venue[], books: () => readon
     const numbered = OIL_RULE_TRADE_OPERATIONS.some(operation => operation === action);
     const raw = exactKeys(body, ['revision'], [...(confirming ? ['confirmLive'] : []), ...(numbered ? ['requestId'] : [])]);
     if (raw.requestId === undefined) {
-      applyAction(id, action, raw, confirming)();
+      let applied: (() => void) | undefined;
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        if (confirming) assertWriter?.();
+        applied = applyAction(id, action, raw, confirming);
+        if (confirming) assertWriter?.();
+        db.exec('COMMIT');
+      } catch (error) {
+        if (db.isTransaction) db.exec('ROLLBACK');
+        throw error;
+      }
+      applied?.();
       return view();
     }
     const requestId = raw.requestId;

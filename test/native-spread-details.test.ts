@@ -1069,3 +1069,113 @@ test('跨所详情：Variational 28800s/14400s 资金费换算、1:1 股票/ETF 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('P1-21 & Web P1-5：OKX 持仓按 contractSize 换算为基础币量，面值未确认/读仓失败/连接器不可用与空仓通过 positionStatus 严格区分', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-ns-det-p121-'));
+  let now = Date.UTC(2026, 11, 15, 10, 0);
+  const okVenue = new ok.FakeOkx();
+  okVenue.clock = now;
+  okVenue.instruments = [
+    ok.instrumentRow('INTC-USDT-SWAP', { ctValCcy: 'INTC', ctVal: '0.1', ctMult: '1', instCategory: '3', ruleType: 'normal', expTime: '' }),
+  ];
+  // 50 张 × ctVal 0.1 = 5 INTC
+  okVenue.positions = [
+    { instType: 'SWAP', instId: 'INTC-USDT-SWAP', mgnMode: 'cross', posSide: 'net', pos: '50', avgPx: '59.1', markPx: '59.2', upl: '0.5', ccy: 'USDT' },
+  ];
+  const okConn = createOkxConnector({ nativeSpreads: true, credentials: () => ok.CREDENTIALS, fetchImpl: okVenue.fetch, now: () => now, billSpacingMs: 0 });
+  const okBinding: AccountBinding = ok.binding();
+
+  let bnAccountFail = false;
+  let bnAvailable = true;
+  const fakeBn = new bn.FakeBinance();
+  fakeBn.clock = now;
+  fakeBn.info = [
+    bn.symbolInfo({ symbol: 'INTCUSDT', baseAsset: 'INTC', contractType: 'TRADIFI_PERPETUAL', underlyingType: 'EQUITY', underlyingSubType: ['TradFi'], deliveryDate: 4_133_404_800_000 }),
+  ];
+  const baseBnConn = createBinanceConnector({ nativeSpreads: true, credentials: () => ({ apiKey: bn.KEY, apiSecret: bn.SECRET }), fetchImpl: fakeBn.fetch, now: () => now });
+  const bnConn = {
+    ...baseBnConn,
+    available: () => bnAvailable,
+    async account(...args: Parameters<typeof baseBnConn.account>) {
+      if (bnAccountFail) throw new Error('network timeout');
+      return baseBnConn.account(...args);
+    },
+  };
+  const bnBinding: AccountBinding = bn.binding();
+
+  let failOkxMeta = false;
+  const fetchImpl = async (url: string) => {
+    const u = new URL(url);
+    if (u.hostname === 'www.okx.com' && u.pathname === '/api/v5/public/instruments') {
+      if (failOkxMeta) return json({ code: '50001', msg: 'down' }, 500);
+      return json({ code: '0', data: [{ instId: 'INTC-USDT-SWAP', instType: 'SWAP', ctType: 'linear', settleCcy: 'USDT', state: 'live', expTime: '', ctValCcy: 'INTC', ctVal: '0.1', ctMult: '1', lotSz: '1', minSz: '1', tickSz: '0.01', maxMktSz: '10000' }] });
+    }
+    if (u.hostname === 'www.okx.com' && u.pathname === '/api/v5/market/books') return json({ code: '0', data: [{ ts: String(now), bids: [['59.11', '500']], asks: [['59.13', '500']] }] });
+    if (u.hostname === 'www.okx.com' && u.pathname === '/api/v5/public/funding-rate') return json({ code: '0', data: [{ instId: 'INTC-USDT-SWAP', fundingRate: '0.00005', fundingTime: String(now + 3600_000), nextFundingTime: String(now + 32400_000) }] });
+    if (u.hostname === 'www.okx.com' && u.pathname === '/api/v5/public/mark-price') return json({ code: '0', data: [{ instId: 'INTC-USDT-SWAP', markPx: '59.12', ts: String(now) }] });
+    if (u.hostname === 'fapi.binance.com' && u.pathname === '/fapi/v1/depth') return json({ E: now, T: now, bids: [['59.12', '50']], asks: [['59.14', '50']] });
+    if (u.hostname === 'fapi.binance.com' && u.pathname === '/fapi/v1/premiumIndex') return json({ symbol: 'INTCUSDT', markPrice: '59.13', indexPrice: '59.13', lastFundingRate: '0.0001', nextFundingTime: now + 3600_000 });
+    if (u.hostname === 'fapi.binance.com' && u.pathname === '/fapi/v1/fundingInfo') return json([]);
+    return json({}, 404);
+  };
+  const session = createVariationalSession({ dir, fetcher: (async () => json({})) as never, now: () => now, log: () => {} });
+
+  try {
+    let activeAccounts: AccountBinding[] = [okBinding, bnBinding];
+    const readDetails = createNativeSpreadDetails({
+      fetchImpl: fetchImpl as never,
+      variationalFetch: (async () => json({})) as never,
+      variationalSession: session,
+      connectors: [okConn, bnConn],
+      accounts: () => activeAccounts,
+      now: () => now,
+    });
+
+    // 1) 正常读取：OKX 50 张 × 0.1 = 5 INTC（绝非 50），Binance 空仓 -> positionStatus='ok'
+    const d1 = await readDetails({ symbol: 'INTCUSDT', longVenue: 'okx', shortVenue: 'binance' });
+    assert.deepEqual(d1.long.position, { side: 'long', quantity: '5' });
+    assert.equal(d1.long.positionStatus, 'ok');
+    assert.equal(d1.short.position, null);
+    assert.equal(d1.short.positionStatus, 'ok');
+
+    // 2) Binance 账户读取失败 -> position: null, positionStatus: 'error'
+    now += 20_000;
+    bnAccountFail = true;
+    const d2 = await readDetails({ symbol: 'INTCUSDT', longVenue: 'okx', shortVenue: 'binance' });
+    assert.equal(d2.short.position, null);
+    assert.equal(d2.short.positionStatus, 'error');
+    bnAccountFail = false;
+
+    // 3) Binance 连接器不可用 -> position: null, positionStatus: 'unavailable'
+    now += 20_000;
+    bnAvailable = false;
+    const d3 = await readDetails({ symbol: 'INTCUSDT', longVenue: 'okx', shortVenue: 'binance' });
+    assert.equal(d3.short.position, null);
+    assert.equal(d3.short.positionStatus, 'unavailable');
+    bnAvailable = true;
+
+    // 4) 未绑定账户 -> positionStatus: 'unbound'
+    activeAccounts = [okBinding];
+    const d4 = await readDetails({ symbol: 'INTCUSDT', longVenue: 'okx', shortVenue: 'binance' });
+    assert.equal(d4.short.positionStatus, 'unbound');
+
+    // 5) OKX contractSize 未确认（instrument 与 public/instruments 均失败）-> position: null, positionStatus: 'error' 并带告警
+    failOkxMeta = true;
+    const brokenOkConn = { ...okConn, async instrument() { throw new Error('inst down'); } };
+    const readBroken = createNativeSpreadDetails({
+      fetchImpl: fetchImpl as never,
+      variationalFetch: (async () => json({})) as never,
+      variationalSession: session,
+      connectors: [brokenOkConn, bnConn],
+      accounts: () => [okBinding],
+      now: () => now,
+    });
+    const d5 = await readBroken({ symbol: 'INTCUSDT', longVenue: 'okx', shortVenue: 'binance' });
+    assert.equal(d5.long.position, null);
+    assert.equal(d5.long.positionStatus, 'error');
+    assert.ok(d5.long.warnings.some(w => /合约面值未确认.*持仓/.test(w)));
+  } finally {
+    session.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

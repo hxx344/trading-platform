@@ -878,3 +878,21 @@ test('废弃 CEX 槽位不污染平衡，且外部对家凭据失效从 nativePo
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('P1-20 三所共存时同向对家 C 不可用导致 A 出现虚假跨所抵扣时，A 必须返回 unavailable 不得误报失衡或锁死调平', async () => {
+  const v = venues();
+  // A (Binance): 内部平衡（多 SKHYUSDT 10，空 SKHYNIXUSDT 1 -> 名义约等）
+  v.binance.setPosition(SIM_ACCOUNTS.binance, 'SKHYUSDT', 'long', '10');
+  v.binance.setPosition(SIM_ACCOUNTS.binance, 'SKHYNIXUSDT', 'short', '1');
+  // B (Bybit): 空 SKHYUSDT 10（原本与 C 的多 SKHYUSDT 10 跨所对冲）
+  v.bybit.setPosition(SIM_ACCOUNTS.bybit, 'SKHYUSDT', 'short', '10');
+  await v.read();
+  // C (Variational): 与 A 同向（多 SKHYUSDT 10），但此刻读取失败
+  const peerCDown: CrossVenuePeerSnapshot = {
+    venue: 'variational', ok: false, neverRead: false, reason: '读取超时',
+    holdings: { SKHYUSDT: { long: '10', short: '0' }, SKHYNIXUSDT: { long: '0', short: '0' } },
+  };
+  const rowA = row(v.market.balanceView(WIDE, [peerCDown]), 'binance');
+  assert.equal(rowA.status, 'unavailable', '同向对家不可用使 B 错抵扣 A 时必须报 unavailable');
+  assert.match(reason(rowA), /Variational（读取超时）/);
+});

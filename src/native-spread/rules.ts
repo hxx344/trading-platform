@@ -164,6 +164,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
   function end(rule: Rule) {
     timedDeadlines.delete(rule.id);
     liveTimedGrids.delete(rule.id);
+    lastVarPollAt.delete(rule.id);
     const reviewNote = rule.phase === 'review' ? rule.note : '';
     rule.phase = 'ended'; observations.delete(rule.id); openChecks.delete(rule.id); sources.delete(rule.id);
     // Stop does not read exchange accounts. The user may have changed a leg since the last fill.
@@ -201,6 +202,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
   function review(rule: Rule, reason: string) {
     timedDeadlines.delete(rule.id);
     liveTimedGrids.delete(rule.id);
+    lastVarPollAt.delete(rule.id);
     openChecks.delete(rule.id); sources.delete(rule.id);
     rule.phase = 'review'; rule.positionVerified = false; rule.stopping = false; rule.note = reason;
     save(rule);
@@ -226,8 +228,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       review(rule, '分时任务方向或数量与原计划不符，请核对'); return;
     }
     const empty = job.status === 'failed' && cmp(long.filledBarrels, '0') === 0
-      && (['price_moved', 'lead_unfilled', 'native_budget', 'native_price_rejected', 'native_not_created', 'native_quote', 'native_pre_send'].includes(job.endCode ?? '')
-        || (!timed && job.endCode === 'native_non_ioc'));
+      && ['price_moved', 'lead_unfilled', 'native_budget', 'native_price_rejected', 'native_not_created', 'native_quote', 'native_pre_send'].includes(job.endCode ?? '');
     if (!empty) {
       if (job.status !== 'completed' || cmp(long.filledBarrels, '0') <= 0) {
         review(rule, job.reason ?? '任务未完成，请在两家交易所核对'); return;
@@ -388,8 +389,9 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       const currentAt = { wallAt: hooks.now(), monotonicAt: monotonicNow() };
       const prevAt = lastVarPollAt.get(rule.id);
       if (prevAt) {
-        const elapsed = observeOpen ? currentAt.monotonicAt - prevAt.monotonicAt : currentAt.wallAt - prevAt.wallAt;
-        if (elapsed < VAR_POLL_INTERVAL_MS && (!observeOpen || elapsed >= 0)) return;
+        const monoElapsed = currentAt.monotonicAt - prevAt.monotonicAt;
+        const elapsed = observeOpen ? monoElapsed : currentAt.wallAt - prevAt.wallAt;
+        if (elapsed >= 0 && elapsed < VAR_POLL_INTERVAL_MS && monoElapsed >= 0 && monoElapsed < VAR_POLL_INTERVAL_MS) return;
       }
       lastVarPollAt.set(rule.id, currentAt);
     }
@@ -616,6 +618,6 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
         && rule.ticket.automation?.openStrategy === 'sustained-30s');
       return waiting ? Math.max(1, RULE_POLL_INTERVAL_MS - elapsedMs) : RULE_POLL_INTERVAL_MS;
     },
-    close() { closed = true; resetOpenObservations(); observations.clear(); sources.clear(); liveTimedGrids.clear(); },
+    close() { closed = true; resetOpenObservations(); observations.clear(); sources.clear(); liveTimedGrids.clear(); lastVarPollAt.clear(); },
   };
 }

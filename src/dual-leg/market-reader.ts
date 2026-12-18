@@ -46,9 +46,12 @@ export function createMarketReader({ connectors, accounts, symbols, now = Date.n
     const key = `${venue}:${symbol}`;
     let found = books.get(key);
     if (!found) { found = { bid: null, ask: null, receivedAt: null, source: null, failedAt: null, error: null }; books.set(key, found); }
-    if (marketEpoch && found.receivedAt !== null && !found.error) {
-      const epoch = marketEpoch();
-      if (!epoch || origins.get(found)?.epoch !== epoch || (found.source === 'pushed' && !pushedLive(venue, symbol))) {
+    if (found.receivedAt !== null && !found.error) {
+      const epochLost = marketEpoch !== undefined && (() => {
+        const epoch = marketEpoch();
+        return !epoch || origins.get(found)?.epoch !== epoch;
+      })();
+      if (epochLost || (found.source === 'pushed' && !pushedLive(venue, symbol))) {
         found.error = '原盘口来源已失效，等待新盘口';
       }
     }

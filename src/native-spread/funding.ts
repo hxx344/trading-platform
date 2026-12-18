@@ -103,28 +103,50 @@ export function createNativeSpreadFunding(deps: NativeSpreadFundingDeps) {
     return null;
   }
 
+  function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+    if (signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+    return new Promise<T>((resolve, rejectPromise) => {
+      const onAbort = () => rejectPromise(new DOMException('Aborted', 'AbortError'));
+      signal.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        value => { signal.removeEventListener('abort', onAbort); resolve(value); },
+        error => { signal.removeEventListener('abort', onAbort); rejectPromise(error); },
+      );
+    });
+  }
+
   async function binanceInterval(symbol: string, signal: AbortSignal): Promise<number> {
+    if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
     if (!binanceIntervals || now() >= binanceIntervals.expiresAt) {
-      // One shared download for every Binance leg of a round; a failure is not retried for 30 seconds.
+      // One shared download with its own timeout, decoupled from caller signals; aborts never write a negative cache.
       binanceIntervalsReading ??= (async () => {
+        const own = anySignal([], timeoutMs);
         const map = new Map<string, number>();
-        let ttl = BINANCE_FUNDING_INFO_RETRY_MS;
         try {
-          const data = await publicJson('https://fapi.binance.com/fapi/v1/fundingInfo', signal, 2 * 1024 * 1024);
+          const reply = await exchange(fetchImpl, timeoutMs, {
+            url: 'https://fapi.binance.com/fapi/v1/fundingInfo', method: 'GET', maxBytes: 2 * 1024 * 1024,
+            headers: { Accept: 'application/json', 'User-Agent': VARIATIONAL_USER_AGENT },
+          }, { signal: own });
+          if (reply.status !== 200) throw new Error(`HTTP ${reply.status}`);
+          const data = reply.data;
           for (const item of Array.isArray(data) ? data : []) {
             const row = item && typeof item === 'object' ? item as Record<string, unknown> : null;
             const hours = row ? finiteNumber(row.fundingIntervalHours) : null;
             if (row && typeof row.symbol === 'string' && hours !== null && Number.isInteger(hours) && hours >= 1 && hours <= 24) map.set(row.symbol, hours);
           }
-          ttl = BINANCE_FUNDING_INFO_TTL_MS;
-        } catch {
-          // Keep the previous table, if any, for the retry window.
-          if (binanceIntervals) for (const [key, hours] of binanceIntervals.map) map.set(key, hours);
+          binanceIntervals = { map, expiresAt: now() + BINANCE_FUNDING_INFO_TTL_MS };
+        } catch (error) {
+          const aborted = own.aborted || (error instanceof Error && error.name === 'AbortError');
+          if (aborted) return;
+          // Keep the previous table, if any, for the retry window; never write an empty negative cache.
+          if (binanceIntervals) {
+            binanceIntervals = { map: new Map(binanceIntervals.map), expiresAt: now() + BINANCE_FUNDING_INFO_RETRY_MS };
+          }
         }
-        binanceIntervals = { map, expiresAt: now() + ttl };
       })().finally(() => { binanceIntervalsReading = null; });
-      await binanceIntervalsReading;
+      await raceAbort(binanceIntervalsReading, signal);
     }
+    if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
     // Symbols absent from fundingInfo settle on the venue's default 8-hour schedule.
     return binanceIntervals?.map.get(symbol) ?? 8;
   }

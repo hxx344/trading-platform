@@ -941,3 +941,34 @@ test('原油和海力士停用保留规则修订与权威编号约束', () => wi
   }
   assert.deepEqual(rows(rules).map(rule => rule.live!.enabled), [false, false]);
 }));
+
+test('P1-18 act() 省略 requestId 时 live/enable 仍入事务并校验单写者租约围栏，失租拒绝不写库', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tp-oil-p1-18-'));
+  const file = join(dir, 'rules.sqlite');
+  const r = rig(), ex = new FakeExecutor(r);
+  let hasLease = true;
+  const rules = createOilRules({
+    file, venues: ['binance'], books: () => r.books, now: () => r.now, executor: ex,
+    assertWriter() { if (!hasLease) throw new ContractError(409, 'writer_lost', '写入租约已失去'); },
+  });
+  try {
+    rules.create({ config: settings() });
+    const id = first(rules).id;
+    hasLease = false;
+    assert.throws(() => rules.act(id, 'live', { revision: first(rules).revision, confirmLive: true }), code('writer_lost'));
+    assert.equal(first(rules).mode, 'observe', '失租时不得将观察规则改为实盘');
+
+    hasLease = true;
+    rules.act(id, 'live', { revision: first(rules).revision, confirmLive: true });
+    assert.equal(live(rules).enabled, true);
+    rules.act(id, 'disable', { revision: first(rules).revision });
+    assert.equal(live(rules).enabled, false);
+
+    hasLease = false;
+    assert.throws(() => rules.act(id, 'enable', { revision: first(rules).revision, confirmLive: true }), code('writer_lost'));
+    assert.equal(live(rules).enabled, false, '失租时不得无 requestId 启用实盘规则');
+  } finally {
+    rules.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

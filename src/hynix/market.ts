@@ -216,7 +216,7 @@ export function createHynixMarket(options: HynixMarketOptions) {
       });
       const balance = pairBalance(held(HYNIX_ADR, adr, adrRules!), held(HYNIX_ORDINARY, ordinary, ordinaryRules!));
       const otherUnhealthy = unhealthyPeers.filter(peer => peer.venue !== venue);
-      if (balance.status === 'unpaired' && otherUnhealthy.length > 0) {
+      if (otherUnhealthy.length > 0 && (balance.status === 'unpaired' || net.offsets.length > 0)) {
         return unavailable(formatPeerUnavailable(otherUnhealthy));
       }
       if (balance.status === 'paired' && otherUnhealthy.length > 0) {

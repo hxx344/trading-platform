@@ -139,3 +139,76 @@ test('查询参数校验', async () => {
   }
   assert.deepEqual(fake.calls, []);
 });
+
+test('P1-22 Binance fundingInfo 共享下载与首请求 signal 解耦：首请求中止既不取消共享下载，也不写入 30s 空表负缓存', async () => {
+  const start = Date.UTC(2026, 11, 6);
+  let infoCalls = 0;
+  let releaseInfo!: () => void;
+  let infoEntered!: () => void;
+  const infoReady = new Promise<void>(resolve => { infoEntered = resolve; });
+  const infoGate = new Promise<void>(resolve => { releaseInfo = resolve; });
+  let infoSignalAborted = false;
+
+  const publicFetch = async (url: string, init?: { signal?: AbortSignal }) => {
+    const u = new URL(url);
+    const symbol = u.searchParams.get('symbol') ?? u.searchParams.get('instId')!;
+    if (u.pathname === '/fapi/v1/premiumIndex') return json({ symbol, lastFundingRate: '0.0001', nextFundingTime: start + HOUR });
+    if (u.pathname === '/fapi/v1/fundingInfo') {
+      infoCalls++;
+      infoEntered();
+      await infoGate;
+      infoSignalAborted = Boolean(init?.signal?.aborted);
+      return json([{ symbol: 'BTCUSDT', fundingIntervalHours: 4 }]);
+    }
+    if (u.pathname === '/v5/market/tickers') return json({ retCode: 0, result: { list: [{ symbol, fundingRate: '0.00005', fundingIntervalHour: '8', nextFundingTime: String(start + 2 * HOUR) }] } });
+    return json({}, 404);
+  };
+  const read = createNativeSpreadFunding({ fetchImpl: publicFetch as never, variationalFetch: (async () => json({})) as never, now: () => start });
+
+  // 首请求 A 与并发请求 B 同时拉取；A 主动中止后，共享下载继续完成，B 与后续请求都拿到正确的 4h 周期而非 8h
+  const acA = new AbortController();
+  const acB = new AbortController();
+  const reqA = read({ pairs: 'BTCUSDT:binance:bybit' }, acA.signal);
+  await infoReady;
+  const reqB = read({ pairs: 'BTCUSDT:binance:bybit' }, acB.signal);
+  acA.abort();
+  const resA = await reqA;
+  assert.equal(resA.pairs[0]!.long.rate, null, '已中止的请求 A 不应写出假费率');
+  releaseInfo();
+  const resB = await reqB;
+  assert.equal(infoSignalAborted, false, '首请求 A 中止不得传导取消共享 fundingInfo 下载');
+  assert.equal(infoCalls, 1);
+  assert.equal(resB.pairs[0]!.long.intervalHours, 4);
+  close(resB.pairs[0]!.long.rate8h, 0.0002);
+
+  // 超时失败也不得写入 30s 空表负缓存：下一次请求立即重拉并恢复 4h
+  let now = start;
+  let infoAttempt = 0;
+  const timeoutFetch = async (url: string, init?: { signal?: AbortSignal }) => {
+    const u = new URL(url);
+    const symbol = u.searchParams.get('symbol')!;
+    if (u.pathname === '/fapi/v1/premiumIndex') return json({ symbol, lastFundingRate: '0.0001', nextFundingTime: now + HOUR });
+    if (u.pathname === '/fapi/v1/fundingInfo') {
+      infoAttempt++;
+      if (infoAttempt === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+        });
+      }
+      return json([{ symbol: 'BTCUSDT', fundingIntervalHours: 1 }]);
+    }
+    if (u.pathname === '/v5/market/tickers') return json({ retCode: 0, result: { list: [{ symbol, fundingRate: '0.00005', fundingIntervalHour: '8', nextFundingTime: String(now + 2 * HOUR) }] } });
+    return json({}, 404);
+  };
+  const readTimeout = createNativeSpreadFunding({ fetchImpl: timeoutFetch as never, variationalFetch: (async () => json({})) as never, now: () => now, timeoutMs: 30 });
+  await readTimeout({ pairs: 'BTCUSDT:binance:bybit' });
+  now += 50_000; // 过 legCache 45s，但仅过 50ms -> 若写了空表缓存仍会卡在 30s 内；实测 1s 后验证：
+  const readTimeout2 = createNativeSpreadFunding({ fetchImpl: timeoutFetch as never, variationalFetch: (async () => json({})) as never, now: () => now, timeoutMs: 30 });
+  infoAttempt = 0;
+  const first = await readTimeout2({ pairs: 'ETHUSDT:binance:bybit' });
+  assert.equal(first.pairs[0]!.long.intervalHours, 8);
+  // 紧接着查 BTCUSDT（未超过 30s，且未命中 BTCUSDT legCache）：由于超时未写 30s 空表负缓存，应立即重拉拿到 1h！
+  const second = await readTimeout2({ pairs: 'BTCUSDT:binance:bybit' });
+  assert.equal(infoAttempt, 2);
+  assert.equal(second.pairs[0]!.long.intervalHours, 1);
+});

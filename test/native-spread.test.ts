@@ -4064,3 +4064,69 @@ test('原生手动持仓边界：不完整快照禁止新标但可取消、余�
     h.store.db.exec = origExec;
   }
 }));
+
+test('P1-2 原生非分时规则首腿遇 native_non_ioc 撤单必须转人工复核 review（删除原豁免）', () => fixture(async h => {
+  h.binance.setBook('BTCUSDT', { bid: '99990', ask: '100000' });
+  h.bybit.setBook('BTCUSDT', { bid: '101100', ask: '101110' });
+  const plan = await h.ex.nativePreview(auto, SESSION);
+  h.ex.startNative(confirm(plan.id), SESSION);
+
+  const origPlace = h.binance.place.bind(h.binance);
+  h.binance.place = async (binding, request, options) => {
+    const rep = await origPlace(binding, request, options);
+    return { ...rep, status: 'canceled', terminal: true, filledQuantity: '0', averagePrice: null, reasonCode: 'non_ioc' };
+  };
+  await h.ex.tickNative();
+  const working = h.ex.nativeState().rules.find(r => r.id === plan.id)!;
+  assert.equal(working.phase, 'working');
+  const job = await settle(h, working.jobId!);
+  assert.deepEqual([job.status, job.endCode], ['failed', 'native_non_ioc']);
+  await h.ex.tickNative();
+  const after = h.ex.nativeState().rules.find(r => r.id === plan.id)!;
+  assert.equal(after.phase, 'review', '非分时规则遇到 native_non_ioc 必须转 review，不能静默回 waiting 重发');
+}));
+
+test('P1-17 非 CEX 规则持仓等待平仓时遭遇 NTP 墙钟回拨不得冻结轮询与平仓退出', () => fixture(async h => {
+  let mono = 10_000;
+  const now = () => h.clock.now;
+  const variational = new SimulatedVenue('variational', now);
+  const { symbol } = manual;
+  const accountId = 'VAR1003';
+  variational.listInstrument({ ...h.binance.instruments.get(symbol)!, settleAsset: 'USDC' }, { bid: '101100', ask: '101110' });
+  variational.openAccount(accountId, { [symbol]: 'one-way' });
+  h.binance.setBook(symbol, { bid: '99990', ask: '100000' });
+  h.ex.close();
+  h.ex = createExecutor({
+    store: h.store,
+    connectors: [h.binance, h.bybit, variational],
+    now,
+    nativeRules: (db, hooks) => createNativeRules(db, { ...hooks, monotonicNow: () => mono }),
+  });
+  assert.equal(h.ex.acquire(), true);
+  h.ex.registerAccount({ venue: 'variational', environment: 'simulated', accountId, accountMode: 'one-way', credentialVersion: 1 });
+
+  const varAuto = { ...auto, shortVenue: 'variational' as const };
+  const plan = await h.ex.nativePreview(varAuto, SESSION);
+  h.ex.startNative(confirm(plan.id), SESSION);
+  // 首轮开仓成交，进入 holding 等待平仓
+  await h.ex.tickNative();
+  const openedJobId = h.ex.nativeState().rules.find(r => r.id === plan.id)!.jobId!;
+  assert.equal((await settle(h, openedJobId)).status, 'completed');
+  await h.ex.tickNative();
+  assert.equal(h.ex.nativeState().rules.find(r => r.id === plan.id)!.phase, 'holding');
+
+  // 在 holding 下先触发一次未达平仓阈值的轮询，记录 lastVarPollAt
+  mono += 5_000;
+  h.clock.now += 5_000;
+  await h.ex.tickNative();
+  assert.equal(h.ex.nativeState().rules.find(r => r.id === plan.id)!.phase, 'holding');
+
+  // 模拟 NTP 墙钟大幅回拨 60 秒（单调钟仅前进 5 秒），同时盘口满足平仓阈值（closePercent <= 0.2%）
+  h.clock.now -= 60_000;
+  mono += 5_000;
+  h.binance.setBook(symbol, { bid: '100000', ask: '100010' });
+  variational.setBook(symbol, { bid: '100000', ask: '100010' });
+  await h.ex.tickNative();
+  const closingRule = h.ex.nativeState().rules.find(r => r.id === plan.id)!;
+  assert.equal(closingRule.phase, 'working', '墙钟回拨后不得被节流冻结，应立即评估并触发平仓');
+}));

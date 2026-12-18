@@ -46,6 +46,27 @@ function rpiBatch() {
   return { gate, first, second };
 }
 
+test('POC 按同批多笔 IOC 汇总，模式、原号、回报或终态缺失不与附近双 FOK 猜配', () => {
+  const { gate, first, second } = rpiBatch();
+  const maker: Order = { ...gate, tif: 'POC', text: gate.text.replace('koru-r-', 'koru-m-') };
+  const [pair] = analyzeCrossExHistory([maker, first, second], []).pairs;
+  assert.deepEqual([pair.mode, pair.qty, pair.shortPrice, pair.totalCostUsdt], ['maker', '10', '10.08', '-0.76']);
+  const short = makeOrder({ id: 'fok', venue: 'BINANCE', side: 'SELL', tif: 'FOK' });
+  const fok = [
+    makeOrder({ id: 'g', venue: 'GATE', side: 'BUY', text: 'koru-f1501893-0123-4abc-8020-fedcba987654' }),
+    { ...short, text: 'koru-f1501893-0123-4abc-8020-fedcba987655' },
+  ];
+  assert.deepEqual(analyzeCrossExHistory([maker, first, second, ...fok], []).pairs.map(p => p.mode), ['maker', 'fok']);
+  for (const patch of [{ text: gate.text }, { text: '' }, { text: '', tif: undefined }, { tif: 'RPI' }, { tif: undefined },
+    { tif: 'FOK' }, { status: 'PARTIALLY_FILLED', terminal: false }] as Partial<Order>[]) {
+    const result = analyzeCrossExHistory([{ ...maker, ...patch }, first, second, short], []);
+    assert.equal(result.pairs.length, 0, JSON.stringify(patch));
+  }
+  const orphan = makeTrade({ id: 'only', text: maker.text, orderId: maker.id, venue: 'GATE', side: 'BUY' });
+  assert.equal(analyzeCrossExHistory([short], [orphan]).pairs.length, 0);
+  assert.equal(analyzeCrossExHistory([maker, gate, first, second].map((o, i) => ({ ...o, id: String(i) })), []).pairs.length, 0);
+});
+
 test('RPI 撤余后按已成数量汇总同批多张 IOC，逐笔去重、缺行回退委托，返佣与价差只计一次', () => {
   const { gate, first, second } = rpiBatch();
   const fills = [
@@ -111,7 +132,7 @@ test('截断、缺腿、仅逐笔和活动 RPI 都不推断配对，也不借用
   assert.equal(analyzeCrossExHistory([fokGate, gate], [anonymousIoc]).pairs.length, 0);
   const live = { ...gate, terminal: false, status: 'PARTIALLY_FILLED' };
   assert.equal(analyzeCrossExHistory([fokGate], [anonymousIoc], { openOrders: [live] }).pairs.length, 0);
-  assert.equal(analyzeCrossExHistory([fokGate], [anonymousIoc], { rpiJob: true }).pairs.length, 0);
+  assert.equal(analyzeCrossExHistory([fokGate], [anonymousIoc], { makerJob: true }).pairs.length, 0);
   for (const row of [live, gate]) {
     const result = analyzeCrossExHistory([row, first, second], [], { openOrders: [live] });
     assert.equal(result.pairs.length, 0);
@@ -526,7 +547,7 @@ test('双 FOK 延迟/分片补对冲（koru-f-/koru-h-）跨分钟按批次精�
     makeOrder({ id: 'df-h2', text: 'koru-h-' + batchId + '-0000000000000003', venue: 'BINANCE', side: 'SELL', qty: '4', filled: '4', average: '6.245', fee: '0.012', feeCoin: 'USDT', at: T0 + 605_000 }),
   ], []);
   assert.equal(delayed.pairs.length, 1);
-  assert.equal(delayed.pairs[0].mode, undefined);
+  assert.equal(delayed.pairs[0].mode, 'fok');
   assert.equal(delayed.pairs[0].qty, '10');
   assert.equal(delayed.pairs[0].gatePrice, '6.237');
   assert.equal(delayed.pairs[0].shortPrice, '6.242');
@@ -547,7 +568,7 @@ test('双 FOK 延迟/分片补对冲（koru-f-/koru-h-）跨分钟按批次精�
     makeOrder({ id: 'rpi-m', text: 'koru-r-' + rpiBatchId, tif: 'RPI', venue: 'GATE', side: 'BUY', qty: '10', filled: '10', average: '6.230', fee: '0.01', feeCoin: 'USDT', at: T0 }),
     makeOrder({ id: 'rpi-i', text: 'koru-i-' + rpiBatchId + '-0000000000000001', tif: 'IOC', venue: 'BINANCE', side: 'SELL', qty: '4', filled: '4', average: '6.240', fee: '0.01', feeCoin: 'USDT', at: T0 + 1_000 }),
     makeOrder({ id: 'rpi-h', text: 'koru-h-' + rpiBatchId + '-0000000000000002', tif: 'FOK', venue: 'BINANCE', side: 'SELL', qty: '6', filled: '6', average: '6.250', fee: '0.02', feeCoin: 'USDT', at: T0 + 600_000 }),
-  ], [], { rpiJob: true });
+  ], [], { makerJob: true });
   assert.equal(rpiDelayed.pairs.length, 1);
   assert.equal(rpiDelayed.pairs[0].mode, 'rpi');
   assert.equal(rpiDelayed.pairs[0].qty, '10');

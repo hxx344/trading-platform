@@ -1,11 +1,12 @@
 import { useMemo, useState, type ReactNode } from 'react';
 import { analyzeCrossExHistory, type FeeSummary } from '../../../src/crossex/history.ts';
 import type { BalanceStrategy, Job, Order, State, Venue } from '../../../src/crossex/types.ts';
+import { isJobFok, isMakerMode, isMakerTif, MAKER_MODES } from '../../../src/crossex/types.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import {
   availableToClose, balanceBarrier, canArchiveMissing, canSettleLeverage, checkRemainingMargin, computeRemainingMargin,
   costTone, costUnavailableText, credentialsInputError, formatDecimal, formatFee, formatFeeSummary, inferGateAvgPrice,
-  leverageBarrier, leverageDraft, num, positionMetrics, residualSummary, resumeHedgeScope, resumeScope, spreadTone,
+  leverageBarrier, leverageDraft, modeLabel, num, positionMetrics, residualSummary, resumeHedgeScope, resumeScope, spreadTone,
   summary, toClose, VENUE, type ResidualSummary,
 } from './crossex-form.ts';
 import { Callout, TableEmpty } from '../StateViews.tsx';
@@ -18,14 +19,14 @@ const STATUS = { running: '执行中', paused: '已暂停', review: '待核对',
 const side = { BUY: '买', SELL: '卖' };
 const hasOwned = (state: State) => VENUES.some(v => !new Decimal(state.owned[v]).isZero());
 
-function RpiProgress({ job, state }: { job: Job; state: State }) {
+function MakerProgress({ job, state }: { job: Job; state: State }) {
   const { pending, ioc, status, makerFilled } = job;
-  if (!pending && !ioc) return null;
+  if (!isMakerMode(job.plan.mode) || (!pending && !ioc)) return null;
   const conflict = state.pendingConflict || state.iocConflict;
   const net = new Decimal(state.owned.GATE).plus(state.owned[job.plan.short]);
   return <Callout tone={conflict || status === 'review' ? 'error' : 'warning'}>
     {pending && <>
-      <p>Gate RPI {side[pending.side]} {pending.qty} 股，挂单价 {pending.price}，原号 {pending.text}，订单号 {state.pendingId ?? '待核实'}。</p>
+      <p>Gate {MAKER_MODES[job.plan.mode].label} {side[pending.side]} {pending.qty} 股，挂单价 {pending.price}，原号 {pending.text}，订单号 {state.pendingId ?? '待核实'}。</p>
       <p>{state.pendingConflict ? '挂单回报冲突，实际成交量待核' : state.pendingPositive && state.pendingFill === '0'
         ? '挂单有成交迹象，数量待核' : '挂单已知成交下限 ' + state.pendingFill + ' 股'}，本单已入账 {makerFilled ?? '—'} 股。</p>
     </>}
@@ -41,7 +42,7 @@ function RpiProgress({ job, state }: { job: Job; state: State }) {
 
 export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: State }) {
   const { plan, status, pending } = job;
-  const rpi = plan.mode === 'rpi', unsettled = !!pending || !!job.ioc;
+  const maker = isMakerMode(plan.mode), unsettled = !!pending || !!job.ioc;
   const locked = vm.unavailable || vm.busy;
   const review = status === 'review';
   const waitingHedge = status === 'running' && Boolean(job.pendingHedge) && !unsettled;
@@ -59,10 +60,10 @@ export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: S
   );
   const canClose = !vm.busyJob && availableToClose(state, plan.short);
   const fokArchiveVisible = review && !!pending && !job.ioc &&
-    (rpi ? pending.tif === 'FOK' : (!pending.tif || pending.tif === 'FOK')) &&
+    isJobFok(plan.mode, pending) &&
     !state.pendingPositive && !state.pendingConflict && state.absentAfter != null;
   function fillClose() {
-    vm.edit({ ...toClose(state, plan.short), short: plan.short, timed: plan.qty !== plan.slice,
+    vm.edit({ ...toClose(state, plan.short), short: plan.short, mode: plan.mode ?? 'fok', timed: plan.qty !== plan.slice,
       slice: plan.slice, intervalSec: String(plan.intervalSec), spreadBps: '0', slippageBps: plan.slippageBps });
     document.querySelector('.cx-ticket')?.scrollIntoView({ block: 'start' });
   }
@@ -71,7 +72,7 @@ export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: S
   }
   return <section className="panel cx-progress">
     <div className="panel-heading">
-      <h2>{plan.action === 'open' ? '开仓' : '只减平仓'} · Gate / {VENUE[plan.short]} · {rpi ? 'RPI + IOC' : '双 FOK'} <span className={review ? 'err' : 'cx-warn'}>{waitingHedge ? '待补对冲' : STATUS[status]}</span></h2>
+      <h2>{plan.action === 'open' ? '开仓' : '只减平仓'} · Gate / {VENUE[plan.short]} · {modeLabel(plan.mode)} <span className={review ? 'err' : 'cx-warn'}>{waitingHedge ? '待补对冲' : STATUS[status]}</span></h2>
       <div className="toolbar">
         {status === 'running' && <button className="button secondary" disabled={vm.stopBusy} onClick={() => void vm.control('pause')}>暂停</button>}
         {status === 'paused' && !showResumeHedge && <button className="button primary" disabled={locked || !canResume} onClick={() => void vm.control('resume')}>继续执行</button>}
@@ -84,7 +85,7 @@ export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: S
       </div>
     </div>
     <div className="panel-body">
-      <div className="cx-line"><b>已配对 {job.done} / {plan.qty} 股{plan.action === 'open' && job.startOwned && !new Decimal(job.startOwned).isZero() ? '（起仓 ' + job.startOwned + ' 股）' : ''} · {rpi ? 'Gate 已结成交单 ' + job.batches + ' 笔' : job.batches + ' 批'}</b>
+      <div className="cx-line"><b>已配对 {job.done} / {plan.qty} 股{plan.action === 'open' && job.startOwned && !new Decimal(job.startOwned).isZero() ? '（起仓 ' + job.startOwned + ' 股）' : ''} · {maker ? 'Gate 已结成交单 ' + job.batches + ' 笔' : job.batches + ' 批'}</b>
         <span>每批最多 {plan.slice} 股 · 间隔 {plan.intervalSec} 秒 · 最低价差 {plan.spreadBps} bp · 滑点 {plan.slippageBps} bp</span>
         {status === 'running' && <span>{!unsettled && job.nextAt ? '下次检查 ' + stamp(job.nextAt) + ' · ' : ''}有效至 {stamp(job.validUntil)}</span>}
       </div>
@@ -98,7 +99,7 @@ export function Progress({ vm, job, state }: { vm: CrossExVM; job: Job; state: S
       {status === 'paused' && !canResume && !canResumeHedge && <Callout tone="warning">请核对最新账户、委托和持仓。未核实前不能继续执行。</Callout>}
       {status === 'paused' && canResumeHedge && <Callout tone="warning">已暂停自动补对冲，当前仍有未对冲残腿 {canResumeHedge.residualQty} 股。可点击「继续等价差补对冲」，或在下方「当前持仓情况」使用一键平衡。</Callout>}
       {review && !unsettled && !residual.isZero() && <Callout tone="error">本模块有{residual.gt(0) ? '多' : '空'}头残腿 {residual.abs().toFixed()} 股。{showResumeHedge ? '可点击「继续等价差补对冲」等待价差恢复，或' : '可'}在下方「当前持仓情况」使用「双腿一键平衡」立即拉平；如已在 CrossEx 人工全平三腿，确认后选择「已在外部全平」。</Callout>}
-      {rpi && (pending?.tif === 'RPI' || !!job.ioc) ? <RpiProgress job={job} state={state} /> : pending && <Callout tone={state.pendingConflict ? 'error' : 'warning'}>
+      {maker && (isMakerTif(pending?.tif) || !!job.ioc) ? <MakerProgress job={job} state={state} /> : pending && <Callout tone={state.pendingConflict ? 'error' : 'warning'}>
         <p>待查 {VENUE[pending.venue]} {side[pending.side]} {pending.qty} 股，限价 {pending.price}，原号 {pending.text}，订单号 {state.pendingId ?? '待核实'}。</p>
         <p>{state.pendingConflict ? '委托或成交回报冲突，无法确认成交数量，不能结清，请到 CrossEx 核实'
           : state.pendingPositive && state.pendingFill === '0' ? '有成交迹象，数量待核'
@@ -401,7 +402,7 @@ export function History({ state, open, onToggle }: { state: State; open: boolean
           ordersTruncated: state.ordersTruncated,
           tradesTruncated: state.tradesTruncated,
           openOrders: state.account?.openOrders,
-          rpiJob: state.job?.plan.mode === 'rpi',
+          makerJob: isMakerMode(state.job?.plan.mode),
         })
       : null,
     [canAnalyze, state.orders, state.trades, state.ordersTruncated, state.tradesTruncated, state.account?.openOrders, state.job?.plan.mode],
@@ -486,7 +487,7 @@ export function History({ state, open, onToggle }: { state: State; open: boolean
                       const cTone = costTone(p.totalCostUsdt);
                       return <tr key={p.id}>
                         <td>{stamp(p.at)}</td>
-                        <td>{p.action === 'open' ? '开仓' : '平仓'} · {VENUE[p.shortVenue]}{p.mode === 'rpi' && <small className="cx-cell-note">RPI + IOC</small>}</td>
+                        <td>{p.action === 'open' ? '开仓' : '平仓'} · {VENUE[p.shortVenue]}{p.mode && <small className="cx-cell-note">{modeLabel(p.mode)}</small>}</td>
                         <td>{p.qty}</td>
                         <td>{formatDecimal(p.gatePrice, 6)} / {formatDecimal(p.shortPrice, 6)}</td>
                         <td className={sTone && 'cx-' + sTone}>{formatDecimal(p.spreadBps, 2, { signed: true })} bp</td>
@@ -514,7 +515,7 @@ export function History({ state, open, onToggle }: { state: State; open: boolean
                     <td>{row.orderId ? `${row.id} / ${row.orderId}` : row.id}</td>
                   </tr>)}</tbody>
                 </table></div>}
-                <small className="muted">仅统计最近 100 条委托与成交。RPI 挂单与关联 IOC 按原号汇总，终态或等股数量不全时不配对。差价损失 = 买入金额 − 卖出金额（正为损失、负为收益），实际价差 =（卖出 − 买入）÷ 买入。手续费按交易所原符号统计（正为扣费、负为返佣），缺费或非 USDT 币种不折算计入合计成本，不含资金费率与股息。</small>
+                <small className="muted">仅统计最近 100 条委托与成交。普通 Maker、RPI 挂单与关联 IOC 按原号汇总，终态或等股数量不全时不配对。差价损失 = 买入金额 − 卖出金额（正为损失、负为收益），实际价差 =（卖出 − 买入）÷ 买入。手续费按交易所原符号统计（正为扣费、负为返佣），缺费或非 USDT 币种不折算计入合计成本，不含资金费率与股息。</small>
               </div> : state.historyError ? <TableEmpty>历史记录读取失败，请刷新重试</TableEmpty>
                 : truncatedList ? <div className="cx-history-trades">
                   <Callout tone="warning">

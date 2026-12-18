@@ -1,4 +1,5 @@
 import type { Account, BalanceStrategy, Job, Plan, Preview, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
+import { isFokMode, isJobFok, isMakerMode, MAKER_MODES } from '../../../src/crossex/types.ts';
 import type { CostUnavailableReason, FeeSummary } from '../../../src/crossex/history.ts';
 import { computePricing, evaluatePricing, leverageCheck, qtyForAmount, type PricingBase } from '../../../src/crossex/pricing.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
@@ -156,7 +157,7 @@ export function canSettleLeverage(state: State, now: number) {
 export function canArchiveMissing(state: State, now: number) {
   const { job, account, absentAfter } = state;
   const pending = job?.pending;
-  const fokPending = !!pending && (job?.plan?.mode === 'rpi' ? pending.tif === 'FOK' : (!pending.tif || pending.tif === 'FOK'));
+  const fokPending = !!pending && isJobFok(job?.plan?.mode, pending);
   return job?.status === 'review' && !job.ioc && fokPending &&
     Number.isFinite(absentAfter) && absentAfter !== null &&
     !state.pendingId && !state.pendingPositive && !state.pendingConflict && state.pendingFill === '0' &&
@@ -250,7 +251,7 @@ export function resumeHedgeScope(state: State, now: number) {
   if (job.plan.action === 'open') {
     if (state.pendingLeverage || account.openBlocked) return null;
     if (!new Decimal(account.leverage[job.plan.short]).eq(job.plan.shortLeverage)) return null;
-    if (job.plan.mode !== 'rpi' && new Decimal(job.done).plus(res.residualQty).lt(job.plan.qty) &&
+    if (isFokMode(job.plan.mode) && new Decimal(job.done).plus(res.residualQty).lt(job.plan.qty) &&
         !new Decimal(account.leverage.GATE).eq(job.plan.gateLeverage)) return null;
   }
   return { uid: account.uid, residualQty: res.residualQty, revision: state.revision, gateAvgPrice, mode: job.plan.mode ?? 'fok' };
@@ -383,8 +384,9 @@ export function resumeScope(state: State, now: number) {
 
 // Preserve the original request and receipt shape for FOK, including plans from earlier versions.
 export function confirmMode(plan: Pick<Plan, 'mode'>) {
-  if (plan.mode !== undefined && plan.mode !== 'fok' && plan.mode !== 'rpi') throw new Error('委托模式无效，请重新核对');
-  return plan.mode === 'rpi' ? { mode: plan.mode } : {};
+  if (isFokMode(plan.mode)) return {};
+  if (!isMakerMode(plan.mode)) throw new Error('委托模式无效，请重新核对');
+  return { mode: plan.mode };
 }
 
 export function toClose(state: Pick<State, 'owned'>, short: ShortVenue): Partial<Draft> {
@@ -414,7 +416,7 @@ export function toPlan(draft: Draft, market: State['market'], account: Account |
   return {
     action, short, ...confirmMode(draft), qty, slice: Decimal.min(slice, qty).toFixed(), intervalSec,
     spreadBps: field(draft.spreadBps, '最低价差', -10000, 10000),
-    slippageBps: field(draft.slippageBps, draft.mode === 'rpi' ? '对冲滑点上限' : '单腿滑点上限', 0, 500),
+    slippageBps: field(draft.slippageBps, isMakerMode(draft.mode) ? '对冲滑点上限' : '单腿滑点上限', 0, 500),
     capital: account ? DEFAULT_DRAFT.capital : field(draft.capital, '模拟本金', 0.00000001),
     gateLeverage: account?.leverage.GATE ?? field(draft.gateLeverage, 'Gate 模拟杠杆', 1, undefined, true),
     shortLeverage: account?.leverage[short] ?? field(draft.shortLeverage, '空腿模拟杠杆', 1, undefined, true),
@@ -542,20 +544,24 @@ export function spreadTone(value: string | null | undefined): 'up' | 'down' | un
   } catch { return undefined; }
 }
 
+export function modeLabel(mode: Plan['mode']) {
+  return isMakerMode(mode) ? MAKER_MODES[mode].label + ' + IOC' : isFokMode(mode) ? '双 FOK' : '未知模式';
+}
+
 export function summary(plan: Plan) {
   const opening = plan.action === 'open';
-  const rpi = plan.mode === 'rpi';
+  const maker = isMakerMode(plan.mode) && MAKER_MODES[plan.mode].label;
   return [
     opening ? '开仓 · 买入 Gate，卖出 ' + VENUE[plan.short] : '只减平仓 · 卖出 Gate，买入 ' + VENUE[plan.short],
-    rpi ? 'Gate RPI 挂单，' + VENUE[plan.short] + ' 按实际成交增量用限价 IOC 对冲' : '双腿限价 FOK',
+    maker ? 'Gate ' + maker + ' 挂单，' + VENUE[plan.short] + ' 按实际成交增量用限价 IOC 对冲' : '双腿限价 FOK',
     '每腿 ' + plan.qty + ' 股 KORU，' + (new Decimal(plan.qty).gt(plan.slice)
-      ? '每批最多 ' + plan.slice + ' 股，间隔 ' + plan.intervalSec + ' 秒' : rpi ? '单批上限为总股数' : '单次委托'),
-    '最低价差 ' + plan.spreadBps + ' bp，' + (rpi ? '对冲' : '单腿') + '滑点上限 ' + plan.slippageBps + ' bp',
+      ? '每批最多 ' + plan.slice + ' 股，间隔 ' + plan.intervalSec + ' 秒' : maker ? '单批上限为总股数' : '单次委托'),
+    '最低价差 ' + plan.spreadBps + ' bp，' + (maker ? '对冲' : '单腿') + '滑点上限 ' + plan.slippageBps + ' bp',
   ].join('\n');
 }
 
 export function previewLimits({ plan, pricing }: Preview) {
-  const rpi = plan.mode === 'rpi';
-  return '预览首批 ' + pricing.next + ' 股，Gate ' + (rpi ? 'RPI 挂单价 ' : '限价 ') + pricing.gateLimit +
-    '，' + VENUE[plan.short] + (rpi ? ' IOC 保护价 ' : ' 限价 ') + pricing.shortLimit + ' USDT。';
+  const maker = isMakerMode(plan.mode) && MAKER_MODES[plan.mode].label;
+  return '预览首批 ' + pricing.next + ' 股，Gate ' + (maker ? maker + ' 挂单价 ' : '限价 ') + pricing.gateLimit +
+    '，' + VENUE[plan.short] + (maker ? ' IOC 保护价 ' : ' 限价 ') + pricing.shortLimit + ' USDT。';
 }

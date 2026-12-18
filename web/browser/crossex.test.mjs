@@ -212,6 +212,86 @@ test('CrossEx 双盘口独立推送、同批深度、断源回退与切腿，实
   await Promise.all([books.closed('OKX'), page.goto(site.origin + '/#/status')]);
 });
 
+test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平、暂停继续与历史，1280 / 390', { timeout: 30000 }, async t => {
+  const { site, service, orders, positions } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true, requestId: 'maker-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site);
+  const button = name => page.getByRole('button', { name, exact: true });
+  const click = name => button(name).click();
+  const refresh = () => page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  const preview = page.locator('.cx-preview'), progress = page.locator('.cx-progress');
+  const dialog = page.getByRole('dialog'), maker = '普通 Maker 挂单 + IOC 对冲';
+  await page.goto(site.origin + '/#/crossex');
+  await click('按股数');
+  await page.getByLabel('每腿总股数').fill('5');
+  await page.getByLabel('每批上限').fill('3');
+  await page.getByLabel('批次间隔').fill('1');
+  await click('预览实盘开仓');
+  await preview.getByText(/双腿限价 FOK/).waitFor();
+  await click(maker);
+  assert.equal(await preview.count(), 0);
+  await page.getByText(/普通限价只挂单（POC），无需 RPI 权限/).waitFor();
+  await click('预览实盘开仓');
+  await preview.getByText(/普通 Maker 挂单价.*Binance IOC 保护价/).waitFor();
+  await click('RPI 挂单 + IOC 对冲');
+  assert.equal(await preview.count(), 0);
+  assert.ok(await button('预览实盘开仓').isDisabled());
+  await click(maker);
+  for (const closing of [false, true]) {
+    if (closing) {
+      await click('双 FOK');
+      await click('填入平仓计划');
+    }
+    assert.equal(await button(maker).getAttribute('aria-pressed'), 'true');
+    await click(closing ? '预览实盘平仓' : '预览实盘开仓');
+    await preview.getByText(/普通 Maker 挂单价.*Binance IOC 保护价/).waitFor();
+    assert.match(await preview.innerText(), /每批最多 3 股，间隔 1 秒/);
+    if (!closing) {
+      await layout(page, '1280-maker');
+      await page.setViewportSize(mobile);
+      await layout(page, '390-maker');
+    }
+    await click('确认实盘计划');
+    assert.match(await dialog.innerText(), /Gate 普通 Maker 挂单，Binance.*限价 IOC 对冲/);
+    if (closing) assert.match(await dialog.innerText(), /只减平仓.*卖出 Gate，买入 Binance/);
+    await click('确认发送实盘委托');
+    await progress.getByText('执行中', { exact: true }).waitFor();
+    assert.match(await progress.locator('h2').innerText(), /Gate \/ Binance · 普通 Maker \+ IOC/);
+    await service.tick();
+    await refresh();
+    await progress.getByText(/已配对 3 \/ 5 股/).waitFor();
+    if (!closing) {
+      await click('暂停');
+      assert.match(await dialog.innerText(), /撤销 Gate 普通 Maker 余单/);
+      await click('确认暂停');
+      await click('继续执行');
+      assert.match(await dialog.innerText(), /每腿剩余 2 股.*[\s\S]*Gate 普通 Maker 挂单，Binance/);
+      await click('确认继续实盘');
+      await progress.getByText('执行中', { exact: true }).waitFor();
+    }
+    const due = service.readonlyState().job.nextAt;
+    if (due > Date.now()) await new Promise(resolve => setTimeout(resolve, due - Date.now() + 5));
+    await service.tick();
+    await refresh();
+    await progress.getByText('已完成', { exact: true }).waitFor();
+    assert.deepEqual(orders.slice(-4).map(o => [o.venue, o.side, o.tif, o.qty, o.reduceOnly]), ['3', '2'].flatMap(qty => [
+      ['GATE', closing ? 'SELL' : 'BUY', 'POC', qty, closing], ['BINANCE', closing ? 'BUY' : 'SELL', 'IOC', qty, closing],
+    ]));
+  }
+  assert.deepEqual(positions, { GATE: '0', BINANCE: '0', OKX: '0' });
+  await page.locator('.cx-history > summary').click();
+  await click('近期成交');
+  const pairs = page.locator('.cx-pairs tbody tr').filter({ hasText: '普通 Maker + IOC' });
+  await pairs.nth(3).waitFor();
+  assert.equal(await pairs.count(), 4);
+  await layout(page, '390-maker-history');
+});
+
 test('CrossEx 明确选择 RPI，预览防串、暂停恢复、OKX 等股开平与双未决提示，1280 / 390', async t => {
   const { site, service, orders, flags } = await tradingSite(t);
   await service.command('setup', {

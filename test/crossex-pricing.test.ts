@@ -4,7 +4,7 @@ import { parsePlan } from '../src/crossex/guards.ts';
 import { createMarket, parseTiers, type Market } from '../src/crossex/market.ts';
 import {
   checkHedge, computePricing, evaluatePricing, hedgeLimitForFill, hedgeSize, leverageCheck, planHedgeSlice, priceBalance,
-  pricePlan, qtyForAmount, rpiHedgeLimit, trackRpi,
+  pricePlan, qtyForAmount, makerHedgeLimit, trackMaker,
 } from '../src/crossex/pricing.ts';
 import type { Account, Plan } from '../src/crossex/types.ts';
 
@@ -79,7 +79,7 @@ test('RPI 挂单只抵扣已冻结的 IM，Gate 标记价偏离后的增量浮�
   assert.deepEqual(p.errors, []);
   assert.equal(p.requiredMargin, '20.3');
   account.available = '10.25';
-  const track = () => trackRpi(market, request, now, account, p.gateLimit!, p.shortLimit!, '10');
+  const track = () => trackMaker(market, request, now, account, p.gateLimit!, p.shortLimit!, '10');
   assert.equal(track(), true);
   market.gate.mark = '9.98';
   assert.equal(track(), false);
@@ -87,7 +87,7 @@ test('RPI 挂单只抵扣已冻结的 IM，Gate 标记价偏离后的增量浮�
   assert.equal(track(), true);
 });
 
-test('仅显式 RPI 且 Gate 合约明确支持才可挂单，空腿能力不能替代，旧计划和显式双 FOK 一致', async () => {
+test('仅 RPI 模式要求 Gate 合约支持 RPI，空腿能力不能替代，旧计划和显式双 FOK 一致', async () => {
   const { feed, payloads, now } = source();
   const contracts = payloads.symbols as Record<string, unknown>[];
   contracts[1].support_rpi = 'true';
@@ -95,7 +95,7 @@ test('仅显式 RPI 且 Gate 合约明确支持才可挂单，空腿能力不能
   assert.deepEqual(parsePlan(plan), plan);
   assert.deepEqual(pricePlan(old, parsePlan({ ...plan, mode: 'fok' }), now, null), pricePlan(old, plan, now, null));
   assert.deepEqual(parsePlan(maker), maker);
-  for (const mode of [null, 'RPI', '', false, 'ioc']) {
+  for (const mode of [null, 'RPI', '', false, 'ioc', 'POC', ['maker']]) {
     assert.throws(() => parsePlan({ ...plan, mode }), /执行模式/);
   }
   assert.match(pricePlan(old, maker, now, null).errors.join(), /Gate KORU 支持 RPI/);
@@ -104,8 +104,32 @@ test('仅显式 RPI 且 Gate 合约明确支持才可挂单，空腿能力不能
     const market = await feed.read('BINANCE', true);
     const supported = value === 'true' || value === true;
     assert.equal(pricePlan(market, maker, now, null).errors.length === 0, supported);
+    assert.deepEqual(pricePlan(market, parsePlan({ ...maker, mode: 'maker' }), now, null).errors, []);
     assert.deepEqual(pricePlan(market, plan, now, null).errors, []);
   }
+});
+
+test('普通 Maker 按整批末档与价差限价，买卖均不穿普通盘口，不追自己的同侧报价，支持无 RPI 规则跟踪', async () => {
+  const { feed, now, account } = source();
+  const market = await feed.read('BINANCE', true);
+  delete market.gate.rule!.supportRpi;
+  const request: Plan = { ...maker, mode: 'maker', spreadBps: '0', qty: '1000' };
+  const p = pricePlan(market, request, now, account);
+  assert.deepEqual([p.errors, p.gateLimit, p.shortLimit], [[], '9.999', '9.999']);
+  market.gate.bid = market.gate.bids[0][0] = p.gateLimit!;
+  const track = () => trackMaker(market, request, now, account, p.gateLimit!, p.shortLimit!, '1000');
+  assert.ok(track());
+  market.short.bids = [['10', '999.99'], ['9.99', '0.01']];
+  assert.equal(track(), false);
+  assert.equal(pricePlan(market, request, now, account).gateLimit, '9.99');
+  assert.match(pricePlan(market, { ...request, slippageBps: '9' }, now, account).errors.join(), /滑点/);
+  account.positions = { GATE: '1000', BINANCE: '-1000', OKX: '0' };
+  const close: Plan = { ...request, action: 'close', spreadBps: '-100' };
+  const end = pricePlan(market, close, now, account);
+  assert.deepEqual([end.errors, end.gateLimit], [[], '10']);
+  assert.ok(trackMaker(market, close, now, account, end.gateLimit!, end.shortLimit!, '1000'));
+  account.positions.BINANCE = '-999.99';
+  assert.match(checkHedge(market.short, close, now, '1000', end.shortLimit!, account).join(), /超出实际可平/);
 });
 
 test('RPI 建仓按空腿本批末档反推被动买价，Gate 仅防穿价，空腿不足、错腿、跨档或过期拒绝', async () => {
@@ -146,10 +170,10 @@ test('RPI 平仓卖 Gate 买 OKX，按整批末档向上取价，只减不依赖
   assert.deepEqual(checkHedge(market.short, close, now, '0.5', p.shortLimit!, account), []);
   account.positions.OKX = '-0.49';
   assert.match(checkHedge(market.short, close, now, '0.5', p.shortLimit!, account).join(), /超出实际可平/);
-  assert.equal(rpiHedgeLimit(market.short, close, p.gateLimit!, '10.2'), '10.02');
-  assert.equal(rpiHedgeLimit(market.short, close, p.gateLimit!, '10.015'), '10.015');
+  assert.equal(makerHedgeLimit(market.short, close, p.gateLimit!, '10.2'), '10.02');
+  assert.equal(makerHedgeLimit(market.short, close, p.gateLimit!, '10.015'), '10.015');
   market.short.ask = '9.9';
-  assert.equal(rpiHedgeLimit(market.short, close, p.gateLimit!, p.shortLimit!), '9.919');
+  assert.equal(makerHedgeLimit(market.short, close, p.gateLimit!, p.shortLimit!), '9.919');
 });
 
 test('RPI 成交增量按当前空腿步长向下取整，低于起订累积；IOC 按价差、滑点和初始保护价最严者收紧', async () => {
@@ -162,15 +186,15 @@ test('RPI 成交增量按当前空腿步长向下取整，低于起订累积；I
   short.rule!.step = '0.03';
   assert.equal(hedgeSize(short, maker, '0.5', '10'), '0');
   assert.equal(hedgeSize(short, maker, '0.52', '10'), '0.51');
-  assert.equal(rpiHedgeLimit(short, maker, '9.98', '9.98'), '9.99');
-  assert.equal(rpiHedgeLimit(short, maker, '9.98', '9.995'), '9.995');
+  assert.equal(makerHedgeLimit(short, maker, '9.98', '9.98'), '9.99');
+  assert.equal(makerHedgeLimit(short, maker, '9.98', '9.995'), '9.995');
   short.bid = '10.02';
-  assert.equal(rpiHedgeLimit(short, maker, '9.98', '9.995'), '10');
+  assert.equal(makerHedgeLimit(short, maker, '9.98', '9.995'), '10');
   short.bids = [['10.02', '0.3'], ['9.999', '0.21']];
   assert.match(checkHedge(short, maker, now, '0.51', '10', account).join(), /对冲深度/);
   account.leverage.BINANCE = '5';
   assert.match(checkHedge(short, maker, now, '0.51', '9.999', account).join(), /杠杆已变化/);
-  assert.throws(() => rpiHedgeLimit({ ...short, rule: null }, maker, '9.98', '9.995'), /规则缺失/);
+  assert.throws(() => makerHedgeLimit({ ...short, rule: null }, maker, '9.98', '9.995'), /规则缺失/);
 });
 
 test('RPI 分批按实际可能挂价预留 Gate 最低名义额，不能按更高的普通卖一估计', async () => {
@@ -192,7 +216,7 @@ test('RPI 跟踪只复查 Gate 剩单容量，不重复预留已冻结金额；�
   market.gate.capacity = '4000';
   // 空腿 257.5，Gate 剩 400 股的持仓 IM 和费用 165.997，减冻结挂单 IM 165.834。
   account.available = '257.5';
-  const track = () => trackRpi(market, maker, now, account, p.gateLimit!, p.shortLimit!, '500');
+  const track = () => trackMaker(market, maker, now, account, p.gateLimit!, p.shortLimit!, '500');
   assert.equal(track(), false);
   account.available = '257.663';
   assert.equal(track(), true);
@@ -225,7 +249,7 @@ test('RPI 只减跟踪不因开仓条件变化撤单，原 IOC 上限内失去�
   account.available = '-1';
   account.openBlocked = '禁止开仓';
   market.gate.capacityError = '断源';
-  const track = () => trackRpi(market, close, now, account, '9.991', '10.01', '600');
+  const track = () => trackMaker(market, close, now, account, '9.991', '10.01', '600');
   assert.equal(track(), true);
   market.short.ask = market.short.asks[0][0] = '10.011';
   assert.equal(track(), false);
@@ -913,7 +937,7 @@ test('已有归属配对持仓继续开仓：合并档位与持仓保证金、�
   }
 });
 
-test('trackRpi 在已有归属配对持仓上继续开仓校验起仓基准、总量上限、异腿与持仓杠杆上限', async () => {
+test('trackMaker 在已有归属配对持仓上继续开仓校验起仓基准、总量上限、异腿与持仓杠杆上限', async () => {
   const { feed, now, account } = source();
   const market = await feed.read('BINANCE', true);
   market.gate.rule!.supportRpi = true;
@@ -925,7 +949,7 @@ test('trackRpi 在已有归属配对持仓上继续开仓校验起仓基准、�
   const p = pricePlan(market, req, now, account, '0', '2000');
   assert.deepEqual(p.errors, []);
   const track = (acct = account, remaining = '50', base = '2000') =>
-    trackRpi(market, req, now, acct, p.gateLimit!, p.shortLimit!, remaining, base);
+    trackMaker(market, req, now, acct, p.gateLimit!, p.shortLimit!, remaining, base);
   assert.equal(track(), true);
   // 挂单部分成交 20 股尚未对冲：held=2020, covered=2000, unhedged=20, outstanding=30, held+outstanding=2050<=2100
   assert.equal(track({ ...account, positions: { GATE: '2020', BINANCE: '-2000', OKX: '0' } }), true);

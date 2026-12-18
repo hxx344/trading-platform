@@ -3,10 +3,40 @@ import type { Pricing } from './pricing.ts';
 
 export type Venue = 'GATE' | 'BINANCE' | 'OKX';
 export type ShortVenue = Exclude<Venue, 'GATE'>;
-export const RPI_TTL_MS = 12_000, RPI_DUST_MS = 2000;
+export const MAKER_TTL_MS = 12_000, MAKER_DUST_MS = 2000;
+export const MAKER_MODES = {
+  maker: { tif: 'POC', prefix: 'koru-m-', label: '普通 Maker' },
+  rpi: { tif: 'RPI', prefix: 'koru-r-', label: 'RPI' },
+} as const;
+export type MakerMode = keyof typeof MAKER_MODES;
+type MakerTif = typeof MAKER_MODES[MakerMode]['tif'];
+export const isMakerMode = (mode: unknown): mode is MakerMode => mode === 'maker' || mode === 'rpi';
+export const isFokMode = (mode: unknown): mode is 'fok' | undefined => mode === undefined || mode === 'fok';
+export const isMakerTif = (tif: unknown): tif is MakerTif => tif === 'POC' || tif === 'RPI';
+export const incremental = (tif: unknown): tif is MakerTif | 'IOC' => isMakerTif(tif) || tif === 'IOC';
+
+// Reserve even malformed batch references so they never fall through to FOK matching.
+export const batchPrefix = /^koru-[mri]-/;
+// Delayed hedges and balance orders are FOK even on a maker job. Legacy
+// dual-FOK jobs may omit the TIF. Never archive a maker/IOC as missing FOK.
+export function isJobFok(mode: unknown, intent: Pick<Intent, 'tif' | 'text'>) {
+  if (batchPrefix.test(intent.text)) return false;
+  if (isFokMode(mode)) return intent.tif === undefined || intent.tif === 'FOK';
+  return isMakerMode(mode) && intent.tif === 'FOK' && /^koru-(?:h|br|bh)-/.test(intent.text);
+}
+export function makerBatch(text: string, tif: unknown) {
+  if (!isMakerTif(tif)) return;
+  const mode = tif === 'POC' ? 'maker' : 'rpi';
+  const { prefix } = MAKER_MODES[mode];
+  const id = text.slice(prefix.length);
+  if (text.startsWith(prefix) && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id)) return { mode, id } as const;
+}
+export const iocBatch = (text: string) =>
+  text.match(/^koru-i-([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})-[0-9a-f]{16}$/)?.[1];
+
 export interface Credentials { key: string; secret: string }
 export interface Intent {
-  tif?: 'FOK' | 'IOC' | 'RPI';
+  tif?: 'FOK' | 'IOC' | MakerTif;
   venue: Venue;
   side: 'BUY' | 'SELL';
   qty: string;
@@ -93,7 +123,7 @@ export interface CrossExClient {
   setLeverage(venue: Venue, leverage: string): Promise<void>;
 }
 export interface Plan {
-  mode?: 'fok' | 'rpi';
+  mode?: 'fok' | MakerMode;
   action: 'open' | 'close';
   short: ShortVenue;
   qty: string;

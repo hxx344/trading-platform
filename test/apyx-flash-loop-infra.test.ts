@@ -11,6 +11,7 @@ import { RpcError, RpcTransportError } from '../src/mev/rpc.ts';
 import { FailoverBroadcastError } from '../src/apyx/wallet.ts';
 import { selector } from '../src/mev/codec.ts';
 import { ABI_SELECTORS, encodeAdaptiveCurveRateAtTarget } from '../src/apyx/abi.ts';
+import { readDependencies } from './architecture-graph.ts';
 import { APYX_CONTRACTS, CURVE_TOKEN_EXCHANGE_TOPIC } from '../src/apyx/contracts.ts';
 import {
   APYX_MORPHO_APY_APX_MARKET_PARAMS,
@@ -5584,6 +5585,16 @@ test('Wave 4 结构拆分守护：门面行数、零 as unknown as、零循环�
     assert.equal(content.includes('as unknown as'), false, `${rel} 严禁出现 as unknown as`);
     assert.equal(/\bas\s+any\b/.test(content), false, `${rel} 严禁出现 as any`);
     assert.equal(/@ts-(?:ignore|expect-error|nocheck)\b/.test(content), false, `${rel} 严禁出现 @ts-* 抑制指令`);
+  }
+
+  // 两份宿主契约 context.ts 必须保持纯类型定义、零运行时依赖（仅允许 import type）
+  for (const ctxRel of ['src/apyx/flash-loop/context.ts', 'src/apyx/exec/context.ts']) {
+    const ctxText = readFileSync(join(root, ctxRel), 'utf8');
+    const deps = readDependencies(ctxRel, ctxText);
+    assert.deepEqual([...deps.values], [], `${ctxRel} 严禁包含运行时值导入`);
+    assert.deepEqual([...deps.dynamic], [], `${ctxRel} 严禁包含动态导入`);
+    const nonTypeImports = ctxText.split(/\r?\n/).filter(l => /^import\s+(?!type\b)/.test(l.trim()));
+    assert.deepEqual(nonTypeImports, [], `${ctxRel} 仅允许 import type 导入`);
   }
 
   // 核对运行时导出符号与拆分前完全一致

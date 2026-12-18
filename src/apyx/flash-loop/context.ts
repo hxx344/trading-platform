@@ -3,7 +3,7 @@ import type { VenueConnector } from '../../connector.ts';
 import type { AccountBinding, PageCursor } from '../../contracts.ts';
 import type { FetchLike, RpcClient } from '../../mev/rpc.ts';
 import type { SubmitFlashLoopTxResult } from '../flash-loop-builder.ts';
-import { estimateAccruedMorphoDebt } from '../flash-loop-math.ts';
+import type { estimateAccruedMorphoDebt } from '../flash-loop-math.ts';
 import type { FlashLoopReceipt as RpcTxReceipt, LoopSettlement } from '../flash-loop-receipt.ts';
 import type { DirectQuoteProvider } from '../flash-loop-router.ts';
 import type { ApyxFlashLoopStore, FlashLoopCommandRecord, FlashLoopConfigState, FlashLoopPositionRecord, FlashLoopTxFinalityState, FlashLoopTxRecord } from '../flash-loop-store.ts';

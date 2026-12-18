@@ -279,8 +279,9 @@ test('当前仓库全量扫描通过且基线数据无越界，package/CI/测试
   assert.ok(res.baselines.asUnknownAs.actual <= Object.values(AS_UNKNOWN_AS_BASELINE).reduce((a, b) => a + b, 0));
   assert.ok(res.baselines.explicitAny.actual <= Object.values(EXPLICIT_ANY_BASELINE).reduce((a, b) => a + b, 0));
   assert.equal(Object.hasOwn(EXPLICIT_ANY_BASELINE, 'src/asset/sources/http.ts'), false);
+  assert.equal(Object.hasOwn(AS_UNKNOWN_AS_BASELINE, 'src/apyx/flash-loop-engine.ts'), false);
   const nonApyxBackendKeys = Object.keys(AS_UNKNOWN_AS_BASELINE).filter(
-    key => !key.startsWith('src/apyx/') && key !== 'src/service/main.ts' && !key.startsWith('web/src/'),
+    key => !key.startsWith('src/apyx/') && !key.startsWith('web/src/'),
   );
   assert.deepEqual(nonApyxBackendKeys, []);
   assert.ok(res.oversized.top.length === 20);

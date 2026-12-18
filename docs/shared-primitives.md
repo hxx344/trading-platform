@@ -135,6 +135,6 @@
 
 - **`as unknown as` 基线压降**：
   - 切片范围内（后端 `src/` 排除 `src/apyx/**` 与 `src/service/main.ts`，及全部 `tools/`）：**89 → 0**（**47 → 0 文件，100% 清零**），通过强类型 SQLite 行解码器、运行时类型守卫 / 窄解析器、`adaptNativeWebSocket` + `LowLatencyWebSocket` 类适配器与 `Reflect` 运行时守卫替换全部双重强转。
-  - 全仓 `scripts/lint-ts.mjs` 基线总额：**114 → 25**（**63 → 16 文件**）；保留的 25 处均位于本切片零冲突禁改边界内（`src/apyx/*` 6 处、`src/service/main.ts` 3 处、`web/src/*` 16 处），未做任何修改以便多分支零冲突合并。
+  - 全仓 `scripts/lint-ts.mjs` 基线总额：本切片单独收紧 **114 → 25**（**63 → 16 文件**）；与 `w4-split-apyx`（消除 `src/apyx/flash-loop-engine.ts` 1 处）及 `w4-modular-assembly`（消除 `src/service/main.ts` 3 处与 `web/src/*` 6 处）合入并统一收紧后，Wave 4 最终压降至 **15 处 / 10 文件**（`src/apyx/*` 5 处 + `web/src/*` 10 处，0 可收紧余量）。
 - **遗留显式 `any` 基线压降**：**2 → 1**（消除 `src/asset/sources/http.ts` 的 `Record<string, any>` 并升级全部调用方为 `Record<string, unknown>`；保留 `src/vendor/decimal.d.mts` 1 处上游 `decimal.js` v10.6.0 原样 MIT 类型声明）。
 - **`tsconfig.json` 严格编译选项加固**：在既有 `strict: true`、`noFallthroughCasesInSwitch: true`、`erasableSyntaxOnly: true`、`verbatimModuleSyntax: true` 基础上，零回归启用 `noImplicitOverride: true`（补齐 `src/varlighter/lead-streams.ts` 4 处 `override` 修饰符）、`forceConsistentCasingInFileNames: true`、`allowUnreachableCode: false`、`allowUnusedLabels: false`。

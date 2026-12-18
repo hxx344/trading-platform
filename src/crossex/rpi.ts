@@ -6,7 +6,7 @@ import { D, matched, requireCurrent, requireOwned } from './guards.ts';
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
 import { makerState } from './maker-state.ts';
 import type { Quote } from './market.ts';
-import { checkHedge, checkMarketHedge, freshHedgeQuote, hedgeSize, makerHedgeLimit, marketHedgeSize, trackMaker, type Pricing } from './pricing.ts';
+import { checkHedge, checkMarketHedge, freshHedgeQuote, hedgeSize, makerHedgeLimit, marketHedgeDebit, marketHedgeSize, trackMaker, type Pricing } from './pricing.ts';
 import {
   iocBatch, isMakerMode, isMakerTif, isMarketOrder, makerBatch, MAKER_DUST_MS, MAKER_MODES, MAKER_TTL_MS, usesMarketHedge,
   type Account, type Intent, type Job, type Order,
@@ -139,7 +139,7 @@ async function lookupOrder(rt: Runtime, slot: Slot) {
 }
 
 async function readOrder(rt: Runtime, slot: Slot, identified?: (order: Order) => void, fetched?: Order,
-  cancelUnverified?: () => boolean) {
+  cancelUnverified?: () => boolean, creditOnly = false) {
   const { book } = rt;
   const trades = () => Object.keys(book.evidence.pendingTrades).length;
   const before = slot === 'pending' ? trades() : 0;
@@ -149,6 +149,13 @@ async function readOrder(rt: Runtime, slot: Slot, identified?: (order: Order) =>
     // A crash during a read or conflicting fill amounts veto accounting. They do
     // not invalidate a unique live identity. Conflicting identities veto both.
     if (!book.evidence.pendingIdentityConflict) identified?.(order);
+    // A complete Gate push can credit an increment while a private view is
+    // being fetched. Keep the original intent until all readers settle.
+    if (creditOnly && fetched && order.terminal && order.status === 'FILLED' && usesMarketHedge(book.state.job!.plan)) {
+      const retained = { ...order, terminal: false };
+      applyReport(rt, slot, retained);
+      return retained;
+    }
   }
   if (order.terminal) return rt.reads.settle(order.text, () => {
     // Credit a verified increment promptly, but retain the identity until a
@@ -282,8 +289,13 @@ function withinMaker(rt: Runtime, maker: Intent, a: Account) {
     venues.every(v => v === 'GATE' || new D(a.positions[v]).eq(owned[v]));
 }
 
+function betweenFills(positions: Account['positions'], before: Account['positions'], after: Account['positions']) {
+  return venues.every(v => new D(positions[v]).gte(D.min(before[v], after[v])) &&
+    new D(positions[v]).lte(D.max(before[v], after[v])));
+}
+
 async function confirmedAccount(rt: Runtime, maker: Intent, previous: Account['positions'], advanced?: (a: Account) => boolean,
-  check?: (a: Account) => void) {
+  check?: (a: Account) => void, start?: Account['positions']) {
   for (const wait of [0, 150, 350]) {
     if (wait) await rt.pause(wait);
     const a = await liveAccount(rt, maker, check);
@@ -293,13 +305,16 @@ async function confirmedAccount(rt: Runtime, maker: Intent, previous: Account['p
     }
     try { requireOwned(rt.book.state, a, rt.now()); return a; }
     catch (error) {
-      if (wait === 350 || rt.stopping() || venues.some(v => !new D(a.positions[v]).eq(previous[v]))) throw error;
+      // During asynchronous reconciliation each leg can reflect a different
+      // prefix of this batch. Only an exact final match can release the batch.
+      const lag = start && betweenFills(a.positions, start, rt.book.state.owned);
+      if (wait === 350 || rt.stopping() || (!lag && venues.some(v => !new D(a.positions[v]).eq(previous[v])))) throw error;
     }
   }
   throw conflict('未确认成交后的持仓');
 }
 
-export async function executeMaker(rt: Runtime, price: Pricing, guard: () => void, base: Account) {
+export async function executeMaker(rt: Runtime, price: Pricing, guard: () => void, base: Account, gate: Quote) {
   const { book, now, market, link } = rt;
   const job = book.state.job!, { plan } = job, closing = plan.action === 'close';
   if (!isMakerMode(plan.mode)) throw conflict('挂单模式无效');
@@ -328,6 +343,8 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
   // calls for another lookup even when the sum of trades is below the REST total.
   let checkedTrades = 0;
   let fast: ReturnType<typeof makerState> | undefined;
+  let trackingError: Error | undefined;
+  let pendingTrack: Promise<void> | undefined;
   const trades = () => Object.values(book.evidence.pendingTrades);
   // A fully filled order can disappear from open_orders before its final push.
   // This is a consistency requirement for the next exact lookup, never a fill.
@@ -404,7 +421,7 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
       }
     } catch { lost(); }
   };
-  if (link) fast = makerState(link, book, base, maker, () => {
+  if (link) fast = makerState(link, book, base, maker, gate, () => {
     const position = fast?.gatePosition();
     if (position && book.state.job?.pending?.text === maker.text) {
       const increment = new D(position).minus(base.positions.GATE).times(closing ? -1 : 1);
@@ -441,7 +458,8 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
   async function readPositions(advanced?: (a: Account) => boolean) {
     for (let attempt = 0; attempt < 3; attempt++) {
       const version = fast?.revision;
-      const a = await confirmedAccount(rt, maker, previous, advanced, fast?.checkRest);
+      const a = await confirmedAccount(rt, maker, previous, advanced, fast?.checkRest,
+        marketHedge && fast ? base.positions : undefined);
       if (version === fast?.revision || more()) return { a, version };
     }
     throw conflict('账户读取期间专户持续变化，请核对归属');
@@ -477,8 +495,9 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
       }
       const ready = link?.prices.hedge(plan);
       const readAccount = () => readPositions(observeAccount);
-      const account = fast ? fast.waitAccount(more).then(snapshot => snapshot || more() ? undefined : readAccount()) : readAccount();
-      const [quote, checked] = await Promise.all([ready ?? getQuote(), account]);
+      const reserved = marketHedge && ready && !fast?.account() ? fast?.dispatch() : undefined;
+      const snapshot = () => fast ? fast.waitAccount(more).then(a => a || more() ? undefined : readAccount()) : readAccount();
+      const [quote, checked] = reserved ? [ready, undefined] : await Promise.all([ready ?? getQuote(), snapshot()]);
       // An unseen trade ID prompts rechecking, but may already be included in
       // this report. Only a higher bound can defer a verified, position-matched hedge.
       if (more()) return;
@@ -487,8 +506,8 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
         ? await readShort() : quote);
       if (more()) return;
       const verifiedAccount = checked ? (checked.version === fast?.revision ? checked.a : undefined) : fast?.account();
-      const latest = verifiedAccount ? { a: verifiedAccount, version: fast?.revision } : await readAccount();
-      const a = fast?.restrict(latest.a) ?? latest.a;
+      let latest = reserved ? { a: undefined, version: fast?.revision } :
+        verifiedAccount ? { a: verifiedAccount, version: fast?.revision } : await readAccount();
       if (more()) return;
       q = link?.prices.hedge(plan) ?? q;
       const origin = q;
@@ -510,19 +529,33 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
       if (q.capacityAt > capacityUpdated) capacityUsed = new D(0);
       const qty = marketHedge ? marketHedgeSize(q, plan, delta.toFixed()) : hedgeSize(q, plan, delta.toFixed(), bound!);
       if (qty === '0') return;
+      if (reserved && !closing && !reserved.openBlocked) {
+        // A new balance may already reflect frozen Gate IM or the previous
+        // hedge. Resolve potential double counting only with matched holdings.
+        const need = marketHedgeDebit(q, plan, reserved, qty, q.bid);
+        if (need && new D(reserved.available).lt(need)) {
+          latest = await readAccount();
+          if (more()) return;
+        }
+      }
+      const actual = latest.a && (fast?.restrict(latest.a) ?? latest.a);
+      const risk = actual ?? reserved;
+      if (!risk) throw conflict('缺少本批对冲账户授权');
       const capPrice = marketHedge ? q.bid! : bound!;
       const guardHedge = () => {
+        if (trackingError) throw trackingError;
         fast?.guard();
         if (latest.version !== fast?.revision) throw conflict('对冲临发前专户状态已变化');
         link?.prices.guard(origin);
-        requireOwned(book.state, a, now());
+        if (actual) requireOwned(book.state, actual, now());
+        else if (!reserved || !fast?.dispatch()) throw conflict('本批市价对冲授权已失效');
         if (rt.stopping() || book.state.job?.id !== job.id || book.evidence.pendingConflict || book.evidence.pendingReads ||
             now() < exposedAt! || now() - exposedAt! >= 10_000 || !gap(book.state).eq(delta)) {
           throw conflict('即时对冲窗口或委托证据已失效');
         }
         const errors = marketHedge
-          ? checkMarketHedge(q, plan, now(), qty, a)
-          : checkHedge(q, plan, now(), qty, bound!, a);
+          ? checkMarketHedge(q, plan, now(), qty, risk)
+          : checkHedge(q, plan, now(), qty, bound!, actual);
         if (errors.length) throw conflict(errors[0]);
         if (!closing && link && q.capacity !== null && capacityUsed.plus(new D(qty).times(D.max(q.mark!, q.bid!, capPrice))).gt(q.capacity)) {
           throw conflict('空腿本批可用开仓容量不足');
@@ -550,6 +583,7 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
       usedDepth = usedDepth.plus(qty);
       usedAt = Math.max(q.at, result.at, usedAt);
       if (!closing) {
+        if (marketHedge) fast?.debit(q, risk, result);
         capacityUsed = capacityUsed.plus(new D(qty).times(D.max(q.mark!, q.bid!, capPrice, result.average ?? capPrice)));
         capacityUpdated = now();
       }
@@ -576,7 +610,10 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
       if (gap(book.state).isZero()) previous = book.state.owned;
       monitor();
       prefetch();
+      if (trackingError) throw trackingError;
       if (withdrawing) {
+        await pendingTrack;
+        if (trackingError) throw trackingError;
         // A single online drain owns every cancellation retry and any late fills.
         // If a hedge fails, continue checking the maker, never retry that hedge.
         draining = true;
@@ -606,6 +643,8 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
               if (pushed.terminal) terminalPush = pushed;
             }
           }
+          if (!fetched && pendingTrack) await pendingTrack;
+          if (trackingError) throw trackingError;
           if (!fetched && observed.gt(book.state.job!.makerFilled!)) {
             checkedTrades = trades().length;
             fetched = await lookupOrder(rt, 'pending');
@@ -618,8 +657,12 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
             prefetched = undefined;
             prefetch();
           }
-          if (!fetched) checkedTrades = trades().length;
-          const report = await readOrder(rt, 'pending', identified, fetched, () => !!cancellation || !!terminalPush);
+          if (!fetched) {
+            if (pendingTrack) await pendingTrack;
+            if (trackingError) throw trackingError;
+            checkedTrades = trades().length;
+          }
+          const report = await readOrder(rt, 'pending', identified, fetched, () => !!cancellation || !!terminalPush, !!terminalPush);
           if (report.terminal) final = report;
         } catch {
           // A missing or older snapshot cannot authorize a hedge or continued quoting.
@@ -634,31 +677,50 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
       // A terminal push may arrive before an IOC, concurrent trade or cancel.
       // Keep the Gate intent and all vetoes until that work has been drained.
       if (terminalPush && !withdrawing && !needsLookup() && fast?.report('pending') === terminalPush) {
+        if (pendingTrack) await pendingTrack;
+        if (trackingError) throw trackingError;
+        if (withdrawing || needsLookup() || fast?.report('pending') !== terminalPush) continue;
         const report = await readOrder(rt, 'pending', identified, terminalPush, () => !!cancellation);
         if (report.terminal) final = report;
       }
       if (final) break;
       if (needsLookup() || withdrawing || terminalPush) continue;
-      if (now() >= nextTrack) {
-        // A new fill pre-empts slow public tracking. Still collect and verify the private
-        // account read, which may contain conflicting evidence about the same live order.
+      if (!pendingTrack && now() >= nextTrack) {
+        // Keep ownership of the interrupted read through settlement. A verified
+        // Binance increment may pre-empt it, never the next batch.
         const interrupted = new Promise<null>(resolve => {
           wake = () => { if (needsLookup() || withdrawing) resolve(null); };
         });
-        let revision = fast?.revision;
+        const revision = fast?.revision, before = book.state.owned;
+        let raw: Account | undefined, interruptedRead = false;
         const account = liveAccount(rt, maker, a => {
           fast?.checkRest(a);
-          if (fast && revision === fast.revision) {
-            fast.refresh(a, revision);
-            revision = fast.revision;
-          }
+          raw = a;
         }).then(a => {
-          if (!observeAccount(a)) requireOwned(book.state, a, now());
+          if (!interruptedRead && !observeAccount(a)) requireOwned(book.state, a, now());
           return a;
         });
         const tracking = Promise.all([link ? link.prices.read(market, plan) : market.read(plan.short, true), account]);
         const result = await Promise.race([interrupted, tracking]).finally(() => { wake = undefined; });
         if (!result) {
+          const pushed = marketHedge && !withdrawing && more() && fast?.report('pending');
+          if (pushed && new D(pushed.filled).gte(requiredFill()) && link?.prices.hedge(plan)) {
+            interruptedRead = true;
+            // The old response can veto writes but cannot replenish the budget
+            // or replace the new ledger with pre-fill quantities.
+            pendingTrack = account.then(a => {
+              requireCurrent(a, now());
+              fast!.audit(raw!);
+              if (!betweenFills(a.positions, before, book.state.owned) && !observeAccount(a)) {
+                throw conflict('跟踪时发现无法由本批成交解释的持仓');
+              }
+            }).catch(() => {
+              trackingError = conflict('跟踪期间专户状态异常，请核对挂单与实仓');
+              withdraw();
+            }).finally(() => { pendingTrack = undefined; });
+            nextTrack = now() + 1000;
+            continue;
+          }
           // Overlap the exact lookup with the outstanding private read. Both must settle
           // before applying a fill. The hedge still needs a subsequent position snapshot.
           const query = needsLookup() && !withdrawing;
@@ -681,17 +743,23 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
           withdraw();
           continue;
         }
+        if (fast && revision !== undefined && raw) fast.refresh(raw, revision, m.gate);
         expires = Math.min(a.at + 6000, ...[m.gate, m.short].map(q =>
           Math.min(q.at + 6000, q.ruleAt + 30_000, q.markAt + 12_000, closing ? Infinity : q.capacityAt + 6000)));
         nextTrack = now() + 1000;
       }
       if (!withdrawing) await waitForFill(500);
     }
+    if (pendingTrack) await pendingTrack;
+    if (trackingError) throw trackingError;
     if (!final) throw conflict('Gate 回报频率异常，已停止挂单');
     if (!matched(book.state.owned, plan.short)) {
       throw conflict('存在未对冲零头或残腿，请使用一键平衡、继续等价差补对冲或到 CrossEx 处理后核对');
     }
     fast?.guard();
+    if (marketHedge && fast && !withdrawing && !disconnected && !fast.account()) {
+      await fast.waitAccount(() => withdrawing || rt.stopping());
+    }
     if (!fast?.account() || withdrawing || disconnected) await readPositions();
     fast?.guard();
     if (final.rejection || ['FAIL', 'REJECT'].includes(final.status)) {
@@ -703,6 +771,7 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
     return { pause: false, message: label + ' 余单及成交已核实，按间隔重算剩余数量和价格' };
   } catch (error) {
     withdraw();
+    await pendingTrack;
     await cancellation;
     if (book.state.job?.pending) {
       if (draining) throw conflict('Gate ' + label + ' 余单未核清，请立即到 CrossEx 按原号查撤');

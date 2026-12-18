@@ -41,11 +41,12 @@ async function exchange(t: TestContext) {
   const created = String(Date.now() - 5000);
   const qty = flat(), orders: Row[] = [], rest: string[] = [], dispatched: Row[] = [];
   const elapsed: number[] = [], reads: string[][] = [];
+  const delayedFrames = new Set<ReturnType<typeof setTimeout>>();
   const flags = {
     login: 0, cancels: 0, writer: true, closing: false, lag: 0, missing: '', slow: false,
     badAck: '', noAck: '', throwAfter: '', restIoc: false, denied: '', delayedAck: 0,
     onMaker: (o: Row) => fill(o, o.qty), onIoc: (o: Row) => fill(o, o.qty), onCancel: (o: Row) => cancel(o),
-    asset: '100000', skipAsset: false, skipPosition: false, depth: '10000', skipPush: '', blocked: false, capacity: '', maxMarket: '1000',
+    asset: '100000', margin: '100000', skipAsset: false, skipPosition: false, depth: '10000', skipPush: '', blocked: false, capacity: '', maxMarket: '1000',
   };
   const ids = { GATE: '10', BINANCE: '11', OKX: '12' };
   const hooks = {
@@ -82,15 +83,22 @@ async function exchange(t: TestContext) {
       executed_avg_price: fillPrice, update_time: String(at) });
     if (v === 'GATE') {
       if (flags.restIoc) privateWs.bufferedAmount = 1;
-      firstFill = performance.now();
       reads.push([]);
     }
+    // Freeze the original connection, source times and quantities. A delayed
+    // frame cannot borrow the next fill's positions or a reconnected socket.
+    const socket = privateWs, time_ms = Date.now();
+    const pos = !flags.skipPosition && position(v), funds = !flags.skipAsset && asset();
     const account = () => {
-      if (!flags.skipPosition) push('position', position(v));
-      if (!flags.skipAsset) push('asset', asset());
+      if (pos) socket.push({ channel: 'position', event: 'subscribe', time_ms, payload: pos });
+      if (funds) socket.push({ channel: 'asset', event: 'subscribe', time_ms, payload: funds });
     };
     const delayed = flags.lag && v === 'GATE';
-    if (delayed) setTimeout(account, flags.lag);
+    if (delayed) {
+      const timer = setTimeout(() => { delayedFrames.delete(timer); account(); }, flags.lag);
+      delayedFrames.add(timer);
+    }
+    if (v === 'GATE') firstFill = performance.now();
     if (flags.skipPush !== o.time_in_force) push('order', o);
     else push('usertrades', { user_id: uid, order_id: o.order_id, text: o.text, symbol: o.symbol, side: o.side,
       transaction_id: o.order_id, price: fillPrice, qty: change.abs().toFixed(), create_time: o.update_time });
@@ -209,7 +217,7 @@ async function exchange(t: TestContext) {
       hooks.afterAccount();
       return json({ user_id: uid, account_mode: 'CROSS_EXCHANGE', position_mode: 'SINGLE', exchange_type: 'CROSSEX',
         maintenance_margin: '0', initial_margin: '0', initial_margin_rate: '0', maintenance_margin_rate: '0',
-        available_margin: flags.blocked ? '0' : '100000', margin_balance: '100000', assets: [asset()] });
+        available_margin: flags.blocked ? '0' : flags.margin, margin_balance: '100000', assets: [asset()] });
     }
     if (path === 'positions') return json(venues.filter(v => qty[v] !== '0').map(v =>
       hooks.omitId ? { ...position(v), position_id: undefined } : position(v)));
@@ -241,7 +249,10 @@ async function exchange(t: TestContext) {
     holdLocks: async () => { assert.ok(!locked); locked = true; return { release() { locked = false; } }; },
   };
   let service = openCrossEx(options);
-  t.after(() => { service.close(); rmSync(dir, { recursive: true, force: true }); assert.deepEqual(errors, []); });
+  t.after(() => {
+    for (const timer of delayedFrames) clearTimeout(timer);
+    service.close(); rmSync(dir, { recursive: true, force: true }); assert.deepEqual(errors, []);
+  });
   const command = (op: Operation, params: object) => service.command(op, { requestId: randomUUID(), confirm: true, ...params }, 'session');
   const state = () => service.state('BINANCE');
   await command('setup', { bindingVersion: (await state()).bindingVersion, credentials });
@@ -346,6 +357,9 @@ if (process.env.CROSSEX_WS_BENCH === '1') test('CrossEx WS receive to Binance se
               f.push('order', o);
               f.hooks.beforeAccount = async () => {
                 f.hooks.beforeAccount = async () => {};
+                // All sibling requests from the same periodic poll are in
+                // flight before measuring work caused by the new fill.
+                await Promise.resolve();
                 f.publish('GATE'); f.publish('BINANCE');
                 f.fill(o, o.qty);
               };
@@ -359,7 +373,7 @@ if (process.env.CROSSEX_WS_BENCH === '1') test('CrossEx WS receive to Binance se
           assert.deepEqual(s.owned, f.qty);
         }
       }
-      if (lag >= 0) assert.deepEqual(f.reads.flat(), []);
+      if (lag !== -1) assert.deepEqual(f.reads.flat(), []);
       else for (const paths of f.reads) {
         assert.ok(paths.some(p => p.startsWith('orders/')));
         if (lag === -1) assert.ok(paths.includes('accounts') && paths.some(p => p.endsWith('/depth')));
@@ -429,19 +443,25 @@ for (const kind of ['stale', 'trade-only', 'unbound', 'no-position', 'no-asset',
     if (kind === 'no-position') f.flags.skipPosition = true;
     if (kind === 'no-asset') f.flags.skipAsset = true;
     if (kind === 'late-ack') f.flags.delayedAck = 30;
+    const accountReads: number[] = [];
     f.flags.onMaker = o => {
+      f.hooks.beforeAccount = async () => { accountReads.push(f.dispatched.length); };
       f.fill(o, o.qty);
       if (kind === 'disconnect') f.ws.close();
       if (kind === 'stale') f.push('order', { ...o, state: 'OPEN', executed_qty: '0', executed_avg_price: '0', update_time: String(Number(o.update_time) - 100) });
       if (kind === 'unbound') f.push('order', { ...o, text: undefined, time_in_force: undefined });
     };
     await f.start();
-    const s = await f.tick();
+    await f.service.tick();
+    if (kind === 'no-position' || kind === 'no-asset') {
+      assert.deepEqual(f.reads[0], []);
+      assert.deepEqual(accountReads, [2], 'reconcile by REST after sending and before completing the batch');
+    }
+    const s = await f.state();
     assert.equal(s.job?.done, '10', s.job?.message);
     assert.deepEqual(f.orders.map(o => o.time_in_force), ['POC', 'IOC']);
     if (kind === 'disconnect') assert.equal(f.rest.filter(x => x === 'POST orders').length, 1);
-    else if (kind === 'no-position' || kind === 'no-asset') assert.ok(f.reads[0].includes('accounts'));
-    else if (kind !== 'late-ack') assert.ok(f.reads[0].includes('orders/100'));
+    else if (!['late-ack', 'no-position', 'no-asset'].includes(kind)) assert.ok(f.reads[0].includes('orders/100'));
     assert.deepEqual(s.owned, f.qty);
   });
 }
@@ -618,6 +638,7 @@ for (const risk of ['slow-asset', 'slow-position', 'same-ms-asset', 'same-positi
         };
       }
       if (risk === 'slow-position') {
+        f.prices.close(); // Exercise the original pre-send REST fallback.
         f.flags.skipPosition = true;
         f.hooks.beforeAccount = async () => {
           f.hooks.beforeAccount = async () => {};
@@ -629,7 +650,7 @@ for (const risk of ['slow-asset', 'slow-position', 'same-ms-asset', 'same-positi
       if (closing) {
         f.ids.BINANCE = '111';
         if (risk === 'same-position-size') f.push('position', f.position('BINANCE'));
-        else f.flags.skipPosition = true;
+        else { f.prices.close(); f.flags.skipPosition = true; }
       }
       f.fill(o, o.qty, at);
     };
@@ -837,6 +858,7 @@ for (const scenario of ['third-leg', 'unowned-short', 'trade-only-old-asset', 't
         f.push('position', { ...f.position('BINANCE'), ...(scenario === 'changed-leverage' ? { leverage: '5' } : { max_leverage: '1' }) });
         return;
       }
+      f.prices.close(); // When the book is missing the pre-send REST guard remains mandatory.
       f.flags.skipPosition = true;
       f.hooks.beforeAccount = async () => {
         f.hooks.beforeAccount = async () => {};
@@ -1086,3 +1108,189 @@ for (const depth of ['10', '8'] as const) {
     }
   });
 }
+
+for (const mode of ['maker', 'rpi'] as const) {
+  test(`CrossEx ${mode} sends Binance before releasing Gate position and asset on open, add and reduce`, async t => {
+    const f = await exchange(t);
+    f.flags.skipPosition = f.flags.skipAsset = true;
+    const intents: string[] = [];
+    f.flags.onMaker = o => {
+      f.fill(o, o.qty);
+      f.push('order', o);
+    };
+    f.flags.onIoc = o => {
+      intents.push(f.ledger().job!.ioc!.text);
+      f.fill(o, o.qty);
+      // No account push exists until the real WS write has entered send().
+      setImmediate(() => {
+        f.push('position', f.position('GATE'));
+        f.push('position', f.position('BINANCE'));
+        f.push('asset', f.asset());
+      });
+    };
+    for (const action of ['open', 'open', 'close', 'close'] as const) {
+      await f.start({ mode, action });
+      const s = await f.tick();
+      assert.equal(s.job?.status, 'completed', s.job?.message);
+      assert.deepEqual(s.owned, f.qty);
+    }
+    assert.deepEqual(f.reads, [[], [], [], []]);
+    assert.equal(new Set(intents).size, 4);
+    assert.deepEqual(f.orders.filter(o => o.type === 'MARKET').map(o => [o.text, o.side, o.reduce_only]),
+      intents.map((text, i) => [text, i < 2 ? 'SELL' : 'BUY', i < 2 ? 'false' : 'true']));
+    assert.equal(f.rest.filter(r => r.startsWith('POST')).length, 0);
+  });
+}
+
+test('two authenticated increments drain once without any position or asset, even when the tail precedes the first hedge fill', async t => {
+  const f = await exchange(t);
+  f.flags.skipPosition = f.flags.skipAsset = true;
+  f.flags.onMaker = o => f.fill(o, '6');
+  const progress: string[][] = [];
+  f.flags.onIoc = o => {
+    const job = f.ledger().job!;
+    progress.push([job.makerFilled!, job.done, job.ioc!.qty]);
+    if (o.qty === '6') {
+      const gate = f.orders[0];
+      f.fill(gate, '10', Number(gate.update_time));
+      f.push('order', gate);
+      const fact = { ...gate, qty: '4', transaction_id: '4001', create_time: gate.update_time };
+      f.push('usertrades', fact); f.push('usertrades', fact);
+    }
+    f.fill(o, o.qty);
+  };
+  await f.start();
+  const s = await f.tick();
+  assert.equal(s.job?.status, 'completed', s.job?.message);
+  assert.deepEqual(progress, [['6', '0', '6'], ['10', '6', '4']]);
+  assert.deepEqual(f.orders.map(o => o.qty), ['10', '6', '4']);
+  assert.deepEqual(f.reads.flat(), []);
+  assert.deepEqual(s.owned, f.qty);
+});
+
+for (const scenario of ['two-fills', 'late-error'] as const) {
+  test(`CrossEx Binance pre-empts a blocked account poll and drains it before settlement: ${scenario}`, async t => {
+    const f = await exchange(t);
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let timedOut = false, checkedPending = false;
+    let timer: ReturnType<typeof setTimeout>;
+    t.after(() => clearTimeout(timer));
+    f.flags.skipAsset = f.flags.skipPosition = true;
+    f.flags.onMaker = o => {
+      f.push('order', o);
+      f.hooks.beforeAccount = async () => {
+        f.hooks.beforeAccount = async () => {};
+        await Promise.resolve();
+        f.publish('GATE'); f.publish('BINANCE');
+        f.fill(o, scenario === 'two-fills' ? '6' : '10');
+        timer = setTimeout(() => { timedOut = true; release(); }, 1800);
+        await held;
+        clearTimeout(timer);
+        checkedPending = f.ledger().job?.pending?.text === o.text;
+        if (scenario === 'late-error') throw new Error('interrupted account failed');
+      };
+    };
+    f.flags.onIoc = o => {
+      f.fill(o, o.qty);
+      if (o.qty === '6') setImmediate(() => f.fill(f.orders[0], '10'));
+      else setImmediate(release);
+    };
+    await f.start();
+    const s = await f.tick();
+    assert.equal(timedOut, false, 'the sends must not wait on the periodic account poll');
+    assert.equal(checkedPending, true, 'retain the original identity through the poll');
+    assert.equal(s.job?.status, scenario === 'late-error' ? 'review' : 'completed', s.job?.message);
+    assert.deepEqual(f.orders.map(o => o.qty), scenario === 'late-error' ? ['10', '10'] : ['10', '6', '4']);
+    assert.deepEqual(f.reads.flat(), []);
+    assert.deepEqual(s.owned, f.qty);
+  });
+}
+
+for (const signal of ['third-leg', 'reduced-short', 'same-size-replacement', 'stale-rest', 'lagged-rest'] as const) {
+  test(`asynchronous position verification after Binance send: ${signal}`, async t => {
+    const f = await exchange(t);
+    const closing = signal === 'same-size-replacement';
+    if (closing) {
+      await f.start();
+      assert.equal((await f.tick()).job?.status, 'completed');
+    }
+    f.flags.skipAsset = f.flags.skipPosition = true;
+    const reads: number[] = [];
+    f.flags.onIoc = o => {
+      f.fill(o, o.qty);
+      if (closing) f.ids.BINANCE = '1001';
+      f.hooks.beforeAccount = async () => {
+        reads.push(f.dispatched.length);
+        if (signal === 'stale-rest' || signal === 'lagged-rest') {
+          f.qty.GATE = signal === 'lagged-rest' && reads.length >= 3 ? '10' : reads.length === 1 ? '0' : '6';
+          return;
+        }
+        f.hooks.beforeAccount = async () => {};
+        if (closing) return;
+        await delay(2);
+        f.push('position', { ...f.position(signal === 'third-leg' ? 'OKX' : 'BINANCE'), position_qty: '-5', position_value: '50' });
+      };
+    };
+    await f.start(closing ? { action: 'close', qty: '5', slice: '5' } : {});
+    await f.service.tick();
+    const s = f.ledger();
+    assert.equal(reads[0], closing ? 4 : 2);
+    assert.equal(s.job?.status, signal === 'lagged-rest' ? 'completed' : 'review', s.job?.message);
+    assert.equal(f.dispatched.length, closing ? 4 : 2);
+    assert.equal(s.owned.GATE, closing ? '5' : '10');
+    assert.equal(s.owned.BINANCE, closing ? '-5' : '-10');
+    if (signal.endsWith('rest')) assert.equal(reads.length, 3);
+    assert.deepEqual(f.reads.flat(), []);
+  });
+}
+
+for (const outcome of ['rest-confirms', 'rest-denies', 'budget-spent', 'asset-veto'] as const) {
+  test(`CrossEx asynchronous hedge budget: ${outcome}`, async t => {
+    const f = await exchange(t);
+    f.flags.skipAsset = f.flags.skipPosition = true;
+    f.flags.margin = '22'; // covers the two initial legs, not an adverse first execution
+    const split = outcome === 'budget-spent' || outcome === 'asset-veto';
+    f.flags.onMaker = o => {
+      f.fill(o, split ? '6' : '10');
+      if (!split) {
+        // The cap can already include frozen Gate IM. Only an exact post-fill
+        // account may resolve whether the conservative reserve counted it twice.
+        f.flags.margin = outcome === 'rest-confirms' ? '11' : '9';
+        f.push('asset', { ...f.asset(), available_balance: '11' });
+      }
+    };
+    f.flags.onIoc = o => {
+      if (!split || o.qty !== '6') { f.fill(o, o.qty); return; }
+      f.qty.BINANCE = '-6';
+      Object.assign(o, { state: 'FILLED', executed_qty: '6', executed_avg_price: outcome === 'budget-spent' ? '9.5' : '10', update_time: String(Date.now()) });
+      f.push('order', o);
+      if (outcome === 'asset-veto') f.push('asset', { ...f.asset(), available_balance: '0' });
+      else f.flags.margin = '2';
+      setImmediate(() => f.fill(f.orders[0], '10'));
+    };
+    await f.start();
+    await f.service.tick();
+    const s = f.ledger();
+    if (outcome === 'rest-confirms') {
+      assert.equal(s.job?.status, 'completed', s.job?.message);
+      assert.deepEqual(f.orders.map(o => o.qty), ['10', '10']);
+    } else {
+      assert.equal(s.job?.status, 'review');
+      assert.equal(s.job?.pendingHedge?.gateFilled, split ? '4' : '10');
+      assert.deepEqual(f.orders.map(o => o.qty), split ? ['10', '6'] : ['10']);
+    }
+    if (outcome !== 'asset-veto') assert.ok(f.reads.at(-1)!.includes('accounts'), 'insufficient reservation requires an exact account');
+    if (split) assert.deepEqual(f.reads[0], []);
+  });
+}
+
+test('OKX retains its pre-send position check when a complete Gate push has no matching account pushes', async t => {
+  const f = await exchange(t);
+  f.flags.skipAsset = f.flags.skipPosition = true;
+  await f.start({ mode: 'rpi', short: 'OKX' });
+  const s = await f.tick();
+  assert.equal(s.job?.status, 'completed', s.job?.message);
+  assert.ok(f.reads[0].includes('accounts'));
+  assert.deepEqual(f.orders.map(o => o.type), ['LIMIT', 'LIMIT']);
+});

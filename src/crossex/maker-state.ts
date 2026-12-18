@@ -2,8 +2,10 @@ import { classify, makerBase, pushedOrder } from './client.ts';
 import { capturePush, validateReport, watchEvidence } from './evidence.ts';
 import { D } from './guards.ts';
 import { conflict, venues, type Book, type PendingEvidence } from './ledger.ts';
+import type { Quote } from './market.ts';
+import { makerReservation, marketHedgeDebit, type MarketHedgeRisk } from './pricing.ts';
 import type { PrivatePush } from './private-stream.ts';
-import type { Account, CrossExClient, Intent, Order, Venue } from './types.ts';
+import { usesMarketHedge, type Account, type CrossExClient, type Intent, type Order, type Venue } from './types.ts';
 
 type Open = NonNullable<CrossExClient['openMaker']>;
 export type MakerLink = Awaited<ReturnType<Open>> & {
@@ -50,8 +52,13 @@ function margin(row: Row, at: number, base: Account): Margin {
   return { at, available: available.toFixed(), equity: equity.toFixed(), initialMargin: im.toFixed(), maintenanceMargin: mm.toFixed() };
 }
 
-export function makerState(link: MakerLink, book: Book, base: Account, maker: Intent, signal: () => void, lost: () => void) {
+export function makerState(link: MakerLink, book: Book, base: Account, maker: Intent, gate: Quote, signal: () => void, lost: () => void) {
   const plan = book.state.job!.plan, initial = base;
+  const startDone = book.state.job!.done, batchDirection = maker.reduceOnly ? -1 : 1;
+  const direct = usesMarketHedge(plan);
+  let reserved = direct ? makerReservation(gate, plan, base, maker.price, maker.qty) : null;
+  let budgetExpires = Math.min(gate.ruleAt + 30_000, gate.markAt + 12_000);
+  let interruptedLimit: string | undefined;
   let meta = makerBase(base);
   const identities = { ...meta?.positions };
   const uncertainOrigin = venues.some(v => !new D(initial.positions[v]).isZero() && !identities[v]);
@@ -133,7 +140,9 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
     observeLimit(venue, at, max.toFixed(), () => {
       if (!fresh(at) || at < (prior?.at ?? 0) || !max.gt(0) || (qty.isZero() && !decimal(row.position_value).isZero())) throw new Error();
       if (!qty.isZero()) bindPosition(venue, [id, created]);
-      if (prior && qty.minus(prior.qty).times(sign).lt(0)) {
+      const creditedAt = venue === 'GATE' ? gateAt : shortAt;
+      if ((prior && qty.minus(prior.qty).times(sign).lt(0)) ||
+          (direct && creditedAt && at >= creditedAt && qty.minus(owned[venue]).times(sign).lt(0))) {
         changedPosition = true;
         throw new Error();
       }
@@ -225,7 +234,11 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
       else if (channel === 'asset') {
         const update = margin(row, time, base);
         observeLimit('available', time, update.available, () => {
-          if (!fresh(time) || time < (funds?.at ?? 0)) throw new Error();
+          if (!fresh(time)) throw new Error();
+          // The Gate balance may arrive after the hedge's newer balance.
+          // Its veto was retained above. It cannot displace the newer proof.
+          if (direct && time < (funds?.at ?? 0)) return;
+          if (time < (funds?.at ?? 0)) throw new Error();
           funds = update;
           assetRevision = revision;
         });
@@ -273,6 +286,50 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
     }
     return a;
   }
+  // This view is only valid for the next serialized Binance request. Derive
+  // both legs independently from authenticated order totals, never a position
+  // delta, a trade hint, the size requested, or a previous batch's progress.
+  function dispatch(): MarketHedgeRisk | undefined {
+    const { job, owned, binding, bindingVersion } = book.state;
+    if (!direct || reserved === null || uncertainOrigin || changedPosition || external ||
+        !job || job.id !== link.job || bindingVersion !== link.binding || binding?.uid !== base.uid ||
+        job.pending?.text !== maker.text || !gateAt || Date.now() < base.at || Date.now() - base.at >= 6000) return;
+    const order = report('pending');
+    if (!order || order.at !== gateAt || order.filled !== job.makerFilled ||
+        (order.status !== 'PARTIALLY_FILLED' && order.status !== 'FILLED')) return;
+    if (!maker.reduceOnly && (Date.now() >= budgetExpires || !meta?.singleUsdt || base.openBlocked ||
+        base.positionMaxLeverage?.BINANCE === null || base.positionMaxLeverage?.GATE === null ||
+        (funds && funds.at >= gateAt && assetRevision <= fillRevision))) return;
+    const filled = new D(order.filled), hedged = new D(job.done).minus(startDone);
+    if (hedged.lt(0) || hedged.gte(filled) || filled.gt(maker.qty) || !new D(owned.OKX).isZero() ||
+        !new D(initial.positions.GATE).plus(filled.times(batchDirection)).eq(owned.GATE) ||
+        !new D(initial.positions.BINANCE).minus(hedged.times(batchDirection)).eq(owned.BINANCE) ||
+        new D(owned.GATE).lt(0) || new D(owned.BINANCE).gt(0)) return;
+    for (const v of ['GATE', 'BINANCE'] as const) {
+      const p = positions.get(v);
+      if (!p || new D(p.qty).eq(owned[v])) continue;
+      // A lagging leg can be behind, never ahead of the credited amount.
+      const at = v === 'GATE' ? gateAt : shortAt;
+      if (!at || p.at >= at || new D(p.qty).minus(owned[v]).times(v === 'GATE' ? batchDirection : -batchDirection).gt(0)) return;
+    }
+    const risk = restrict(base);
+    return {
+      positions: { ...owned }, leverage: risk.leverage, risks: risk.risks, openBlocked: risk.openBlocked,
+      positionMaxLeverage: risk.positionMaxLeverage, available: new D(risk.available).minus(reserved).toFixed(),
+    };
+  }
+  function restrict(a: Account) {
+    if (maker.reduceOnly) return a;
+    let available = D.min(a.available, interruptedLimit ?? a.available);
+    for (const [key, samples] of limits) {
+      for (const [at, value] of samples.values) {
+        if (!recent(at)) continue;
+        if (key === 'available') available = D.min(available, value);
+        else if (new D(value).lt(a.leverage[key])) return { ...a, openBlocked: '推送的实时杠杆上限不足' };
+      }
+    }
+    return { ...a, available: available.toFixed() };
+  }
   async function wait<T>(read: () => T | undefined, ms: number, superseded?: () => boolean) {
     const now = read();
     if (now || !available() || !ms || superseded?.()) return now;
@@ -287,15 +344,36 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
     });
   }
   return {
-    report, account, invalidate, checkRest,
+    report, account, dispatch, restrict, invalidate, checkRest,
+    audit(a: Account) {
+      if (maker.reduceOnly) return;
+      if (a.openBlocked || !makerBase(a)?.singleUsdt ||
+          (['GATE', 'BINANCE'] as const).some(v => !new D(a.leverage[v]).eq(base.leverage[v]) ||
+            a.positionMaxLeverage?.[v] === null || new D(a.positionMaxLeverage?.[v] ?? a.leverage[v]).lt(a.leverage[v]))) {
+        throw conflict('挂单跟踪期间专户风险已变化');
+      }
+      interruptedLimit = D.min(interruptedLimit ?? a.available, a.available).toFixed();
+      revision++;
+    },
+    debit(q: Quote, risk: MarketHedgeRisk, result: Order) {
+      if (reserved === null || maker.reduceOnly) return;
+      const cost = marketHedgeDebit(q, plan, risk, result.filled, result.average);
+      reserved = cost === null ? null : new D(reserved).plus(cost).toFixed();
+    },
     gatePosition: () => positions.get('GATE')?.qty,
     get revision() { return revision; },
     // Never let an in-flight poll extend the lease of an older account.
-    refresh(a: Account, before: number) {
+    refresh(a: Account, before: number, gate: Quote) {
       if (before !== revision || !available() || a.at <= base.at || a.uid !== base.uid ||
           venues.some(v => !new D(a.positions[v]).eq(book.state.owned[v]))) return;
       meta = makerBase(a);
       base = { ...a, openOrders: [] };
+      if (direct) {
+        const left = new D(maker.qty).minus(book.state.job!.makerFilled!);
+        reserved = makerReservation(gate, plan, base, maker.price, left.toFixed());
+        budgetExpires = Math.min(gate.ruleAt + 30_000, gate.markAt + 12_000);
+        interruptedLimit = undefined;
+      }
       revision++;
     },
     guard() {
@@ -304,18 +382,6 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
             !book.state.job?.lastOrders.some(o => o.id === id)) throw conflict('专户推送原号尚未核清');
       }
       if (changedPosition || external) throw conflict('专户持仓或委托身份已变化，请核对归属');
-    },
-    restrict(a: Account) {
-      if (maker.reduceOnly) return a;
-      let available = new D(a.available);
-      for (const [key, samples] of limits) {
-        for (const [at, value] of samples.values) {
-          if (!recent(at)) continue;
-          if (key === 'available') available = D.min(available, value);
-          else if (new D(value).lt(a.leverage[key])) return { ...a, openBlocked: '推送的实时杠杆上限不足' };
-        }
-      }
-      return { ...a, available: available.toFixed() };
     },
     waitReport: (slot: Slot, ms: number) => wait(() => report(slot), ms),
     waitAccount: (changed: () => boolean) => wait(account, 65, changed),

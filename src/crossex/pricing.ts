@@ -635,9 +635,31 @@ export function checkHedge(market: Market | Quote, plan: Plan, now: number, qty:
   return errors;
 }
 
+// A reservation cannot satisfy requireOwned or settle a batch.
+export type MarketHedgeRisk = Pick<Account, 'openBlocked' | 'leverage' | 'positions' | 'risks' | 'positionMaxLeverage' | 'available'>;
+
+export function makerReservation(gate: Quote, plan: Plan, account: Account, limit: string, remaining: string) {
+  if (plan.action === 'close') return '0';
+  if (!usesMarketHedge(plan) || gate.venue !== 'GATE' || !gate.rule || !gate.mark) return null;
+  // Reserve all outstanding Gate shares. Never rely on a refund of frozen IM.
+  return requiredForLeg(gate, new D(limit), new D(remaining), new D(account.positions.GATE),
+    new D(account.leverage.GATE), account.risks.GATE ?? gate.rule.tiers, plan.feeBps)?.toFixed() ?? null;
+}
+
+export function marketHedgeDebit(q: Quote, plan: Plan, risk: MarketHedgeRisk, qty: string, average: string | null) {
+  if (plan.action === 'close') return '0';
+  const shares = new D(qty), depth = fill(q.bids, shares);
+  if (!average || !depth || !q.mark || !q.bid || !q.rule) return null;
+  const held = new D(risk.positions.BINANCE).neg(), leverage = new D(risk.leverage.BINANCE);
+  const tiers = risk.risks.BINANCE ?? q.rule.tiers;
+  // High sale prices increase notional, low ones increase loss at the mark.
+  return requiredForMarketShort({ ...q, bid: D.max(q.bid, average).toFixed() }, D.min(depth.last, average),
+    shares, held, leverage, tiers, plan.feeBps, plan.slippageBps)?.toFixed() ?? null;
+}
+
 // Gate 挂单已成交后的 Binance 市价对冲复核：不再因价格越过 spreadBps/slippageBps 拒单，
 // 但仍严格核对行情新鲜度、规则与数量步长/最小名义额/maxMarket、盘口深度覆盖、持仓与保证金/风险档位/容量。
-export function checkMarketHedge(market: Market | Quote, plan: Plan, now: number, qty: string, account?: Account): string[] {
+export function checkMarketHedge(market: Market | Quote, plan: Plan, now: number, qty: string, account?: MarketHedgeRisk): string[] {
   const q = 'short' in market ? market.short : market;
   const opening = plan.action === 'open';
   const errors = quoteErrors(q, now, opening);

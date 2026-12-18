@@ -13,6 +13,7 @@ const byChannel = new Map([
 export type ExecutionPrices = ReturnType<typeof executionPrices>;
 export function executionPrices(socket: (url: string) => WebSocket = url => new WebSocket(url)) {
   const books = new Map<Venue, Book>(), marks = new Map<Venue, { mark: string; markAt: number }>();
+  const pushed = new WeakSet<Quote>();
   let ws: WebSocket | undefined, heartbeat: ReturnType<typeof setInterval> | undefined;
   let protection: Market | undefined;
   let generation = 0;
@@ -82,11 +83,32 @@ export function executionPrices(socket: (url: string) => WebSocket = url => new 
     const depth = books.get(q.venue), mark = marks.get(q.venue), now = Date.now();
     if (!depth || !mark || now - depth.at >= 1000 || now - mark.markAt >= 12_000 ||
         now - q.ruleAt >= 30_000 || (opening && (q.capacityError || now - q.capacityAt >= 6000))) return;
-    return { ...q, ...depth, ...mark, bid: depth.bids[0][0], ask: depth.asks[0][0] };
+    const current = { ...q, ...depth, ...mark, bid: depth.bids[0][0], ask: depth.asks[0][0] };
+    pushed.add(current);
+    return current;
+  }
+  function latest(q: Quote, opening: boolean) {
+    const live = quote(q, opening);
+    if (live && live.at >= q.at) return live;
+    if (pushed.has(q)) throw new Error('CrossEx 执行盘口已失效');
+    return q;
   }
   connect();
   return {
     close() { closed = true; disconnect(); },
+    latest(m: Market, plan: Plan) {
+      const opening = plan.action === 'open';
+      return { gate: latest(m.gate, opening), short: latest(m.short, opening) };
+    },
+    guard(...quotes: Quote[]) {
+      for (const q of quotes) {
+        if (!pushed.has(q)) continue;
+        const depth = books.get(q.venue), mark = marks.get(q.venue);
+        if (depth?.bids !== q.bids || mark?.mark !== q.mark || Date.now() - q.at >= 1000) {
+          throw new Error('CrossEx 执行盘口已变化');
+        }
+      }
+    },
     async read(feed: MarketFeed, plan: Plan, initial = false): Promise<Market> {
       const ticket = ++generation;
       connect();

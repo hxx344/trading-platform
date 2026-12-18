@@ -1,4 +1,4 @@
-import { makerBase, pushedOrder } from './client.ts';
+import { classify, makerBase, pushedOrder } from './client.ts';
 import { capturePush, validateReport, watchEvidence } from './evidence.ts';
 import { D } from './guards.ts';
 import { conflict, venues, type Book } from './ledger.ts';
@@ -52,8 +52,24 @@ function margin(row: Row, at: number, base: Account): Margin {
 export function makerState(link: MakerLink, book: Book, base: Account, maker: Intent, signal: () => void, lost: () => void) {
   const plan = book.state.job!.plan, initial = base;
   let meta = makerBase(base);
+  const identities = { ...meta?.positions };
+  let changedPosition = false, fillRevision = -1, assetRevision = -1;
+  function bindPosition(venue: Venue, pair?: [string, string]) {
+    const old = identities[venue];
+    if (old && old.some((value, i) => value && value !== pair?.[i])) changedPosition = true;
+    if (!old && pair) identities[venue] = pair;
+    if (changedPosition) throw conflict('专户持仓身份已变化，请核对归属');
+  }
+  function checkRest(a: Account) {
+    const ids = makerBase(a)?.positions;
+    for (const v of venues) {
+      if (!new D(a.positions[v]).isZero()) bindPosition(v, ids?.[v]);
+    }
+  }
   const positions = new Map<Venue, Position>();
   const reports = new Map<string, { order: Order; trades: number }>();
+  const aliases = new Set<string>();
+  const fills = new Map<string, Map<string, { qty: string; price: string; at: number }>>();
   const waiters = new Set<() => void>();
   let funds: Margin | undefined, disabled = false, external = false, revision = 0;
   let gateAt = 0, shortAt = 0;
@@ -73,9 +89,7 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
     const at = stamp(row.update_time), created = String(stamp(row.create_time)), qty = decimal(row.position_qty);
     const prior = positions.get(venue), id = row.position_id, max = decimal(row.max_leverage);
     if (!fresh(at) || at < (prior?.at ?? 0) || !max.gt(0) || (qty.isZero() && !decimal(row.position_value).isZero())) throw new Error();
-    const identity = meta?.positions[venue];
-    if ((prior && (prior.id !== id || prior.created !== created)) || (identity && (identity[0] !== id || identity[1] !== created)) ||
-        (!identity && !new D(base.positions[venue]).isZero())) throw new Error();
+    if (!qty.isZero()) bindPosition(venue, [id, created]);
     const direction = venue === 'GATE' ? 1 : -1;
     const changed = qty.minus(initial.positions[venue]).times(direction * (maker.reduceOnly ? -1 : 1));
     if (qty.times(direction).lt(0) || changed.lt(0) || changed.gt(maker.qty) ||
@@ -84,6 +98,14 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
     positions.set(venue, { at, qty: qty.toFixed(), max: max.toFixed(), id, created });
   }
   const count = (slot: Slot) => Object.keys((slot === 'pending' ? book.evidence : book.iocEvidence)?.pendingTrades ?? {}).length;
+  function tradeMatches(id: string, trade: string, qty: string, price: string, at: number, limit: string) {
+    const known = fills.get(id) ?? new Map<string, { qty: string; price: string; at: number }>();
+    const old = known.get(trade);
+    if (old) return old.qty === qty && old.price === price && old.at === at;
+    known.set(trade, { qty, price, at });
+    fills.set(id, known);
+    return [...known.values()].reduce((n, v) => n.plus(v.qty), new D(0)).lte(limit);
+  }
   function orderEvent(row: Row, trade: boolean) {
     capturePush(book, row, trade);
     const slot = (['pending', 'ioc'] as const).find(slot => {
@@ -94,15 +116,47 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
     if (!slot) {
       // A delayed duplicate of a settled fill is harmless. Unknown orders or
       // trades cannot participate in a fast account snapshot.
-      const known = book.state.job?.lastOrders.find(o => o.id === row.order_id && o.text === row.text);
-      if (known && row.symbol === known.venue + '_FUTURE_KORU_USDT' && row.side === known.side &&
-          (trade ? stamp(row.create_time) <= known.at :
-            stamp(row.update_time) <= known.at && decimal(row.executed_qty).lte(known.filled))) return;
+      const known = book.state.job?.lastOrders.find(o => o.id === row.order_id && row.symbol === o.venue + '_FUTURE_KORU_USDT');
+      if (!known && !row.text && !row.client_order_id && typeof row.order_id === 'string' &&
+          (['pending', 'ioc'] as const).some(slot => watchEvidence(book, slot)?.orderId === null)) {
+        // Missing text before the ACK: capturePush has already staged aliases
+        // durably. Authorize nothing until that exact ID is independently bound.
+        aliases.add(row.order_id);
+        invalidate();
+        return;
+      }
+      if (known && row.symbol === known.venue + '_FUTURE_KORU_USDT' && row.side === known.side) {
+        const watch = { uid: base.uid, intent: known, orderId: known.id, record() {} };
+        const { seen, conflict } = classify(watch, [{ row, trade }]);
+        const [fact] = seen;
+        if (!conflict && fact?.at && fact.at <= known.at && fact.filled && new D(fact.filled).lte(known.filled)) {
+          if (trade && fact.tradeId && fact.tradePrice && new D(fact.filled).gt(0) &&
+              tradeMatches(known.id, fact.tradeId, fact.filled, fact.tradePrice, fact.at, known.filled)) return;
+          if (!trade) {
+            try {
+              const past = pushedOrder(row, watch);
+              if (past.terminal ? past.status === known.status && past.filled === known.filled && past.average === known.average :
+                past.at < known.at) return;
+            } catch { /* Not a verified duplicate. */ }
+          }
+        }
+      }
+      // A contradiction to a settled hedge disputes the remaining batch,
+      // including after process restart. Preserve the live maker's identity
+      // so that a verified cancellation is still possible.
+      if (known) (watchEvidence(book) ?? watchEvidence(book, 'ioc'))?.record([{ conflict: true }]);
       external = true;
       throw new Error();
     }
     const watch = watchEvidence(book, slot)!;
-    if (trade) return;
+    if (trade) {
+      const [fact] = classify(watch, [{ row, trade }]).seen;
+      if (fact?.orderId && fact.tradeId && fact.tradePrice && fact.filled && fact.at &&
+          !tradeMatches(fact.orderId, fact.tradeId, fact.filled, fact.tradePrice, fact.at, watch.intent.qty)) {
+        watch.record([{ conflict: true }]);
+      }
+      return;
+    }
     const order = pushedOrder(row, watch);
     if (!fresh(order.at)) throw new Error();
     validateReport(book, order, slot);
@@ -112,8 +166,9 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
       throw new Error();
     }
     const covered = reports.get(order.text)?.trades;
-    const duplicate = prior && prior.filled === order.filled && prior.at === order.at;
-    reports.set(order.text, { order, trades: duplicate && covered !== undefined ? covered : count(slot) });
+    const advanced = new D(order.filled).gt(prior?.filled ?? (slot === 'pending' ? book.state.job!.makerFilled! : '0'));
+    if (advanced) fillRevision = revision;
+    reports.set(order.text, { order, trades: advanced ? count(slot) : covered ?? 0 });
   }
   function wake() {
     revision++;
@@ -127,10 +182,11 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
       else if (channel === 'asset') {
         if (!fresh(time) || time < (funds?.at ?? 0)) throw new Error();
         funds = margin(row, time, base);
+        assetRevision = revision;
       } else orderEvent(row, channel === 'usertrades');
     } catch {
       invalidate();
-      if (external || book.blocked) lost();
+      if (changedPosition || external || book.blocked) lost();
     }
     wake();
   };
@@ -140,6 +196,9 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
     const intent = book.state.job?.[slot];
     const current = intent && reports.get(intent.text);
     if (!current || !fresh(current.order.at) || (slot === 'ioc' && !current.order.terminal)) return;
+    // A cancellation can race a last fill with the same millisecond stamp.
+    // Only a completely filled terminal has no possible tail left to query.
+    if (current.order.terminal && current.order.filled !== current.order.qty) return;
     // A new transaction ID can represent the missing tail even if its quantity
     // is smaller than the cumulative total. An older report cannot consume it.
     if (current.trades !== count(slot) && current.order.filled !== current.order.qty) return;
@@ -163,7 +222,7 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
     }
     if (!maker.reduceOnly) {
       if (!meta?.singleUsdt || !funds || !fresh(funds.at) || funds.at < Math.max(gateAt, shortAt) ||
-          base.positionMaxLeverage?.[plan.short] === null) return;
+          assetRevision <= fillRevision || base.positionMaxLeverage?.[plan.short] === null) return;
       Object.assign(a, funds, { at: base.at });
     }
     return a;
@@ -182,7 +241,7 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
     });
   }
   return {
-    report, account, invalidate, available,
+    report, account, invalidate, checkRest,
     gatePosition: () => available() ? positions.get('GATE')?.qty : undefined,
     get revision() { return revision; },
     // Never let an in-flight poll extend the lease of an older account.
@@ -194,7 +253,17 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
       funds = undefined;
       revision++;
     },
-    guard() { if (external) throw conflict('专户存在其他委托或成交，请核对归属'); },
+    guard() {
+      for (const id of aliases) {
+        if (id !== book.evidence.pendingId && id !== book.iocEvidence?.pendingId &&
+            !book.state.job?.lastOrders.some(o => o.id === id)) throw conflict('专户推送原号尚未核清');
+      }
+      if (changedPosition || external) throw conflict('专户持仓或委托身份已变化，请核对归属');
+    },
+    restrict(a: Account) {
+      if (!maker.reduceOnly && funds && fresh(funds.at)) return { ...a, available: D.min(funds.available, a.available).toFixed() };
+      return a;
+    },
     waitReport: (slot: Slot, ms: number) => wait(() => report(slot), ms),
     waitAccount: (changed: () => boolean) => wait(account, 65, changed),
     credit(order: Order) {

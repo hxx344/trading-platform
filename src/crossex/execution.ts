@@ -734,10 +734,11 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
     if (!sameJob()) return {};
     const link = isMakerMode(plan.mode) ? runtime.link : undefined;
     const version = link?.version;
-    const [snapshot, account] = await Promise.all([
+    const [initial, account] = await Promise.all([
       link ? link.prices.read(market, plan, true) : market.read(plan.short, true), client().account(),
     ]);
     if (!sameJob()) return {};
+    const snapshot = link?.prices.latest(initial, plan) ?? initial;
     requireWindow();
     const base = job.startOwned ?? '0';
     requirePlan(book.state, account, plan, now(), job.done, base);
@@ -758,6 +759,7 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
         requireWindow();
         requirePlan(book.state, account, plan, now(), job.done, base);
         if (link && (!link.ws.alive || link.version !== version)) throw conflict('挂单前专户状态有变化，请重新核对');
+        link?.prices.guard(snapshot.gate, snapshot.short);
         if (!sameJob() || now() >= price.expiresAt) throw conflict(label + ' 发送条件失效');
       }, account);
       book.update(s => {

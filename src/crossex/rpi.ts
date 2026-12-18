@@ -273,10 +273,11 @@ function withinMaker(rt: Runtime, maker: Intent, a: Account) {
     venues.every(v => v === 'GATE' || new D(a.positions[v]).eq(owned[v]));
 }
 
-async function confirmedAccount(rt: Runtime, maker: Intent, previous: Account['positions'], advanced?: (a: Account) => boolean) {
+async function confirmedAccount(rt: Runtime, maker: Intent, previous: Account['positions'], advanced?: (a: Account) => boolean,
+  check?: (a: Account) => void) {
   for (const wait of [0, 150, 350]) {
     if (wait) await rt.pause(wait);
-    const a = await liveAccount(rt, maker);
+    const a = await liveAccount(rt, maker, check);
     requireCurrent(a, rt.now());
     if (advanced?.(a) && withinMaker(rt, maker, a)) {
       return a; // New maker fills require a new lookup before this snapshot is usable.
@@ -306,11 +307,12 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
   let disconnected = false, withdrawing = false, closed = false, draining = false;
   let verified: Order | undefined, cancellation: Promise<void> | undefined;
   let cancelInFlight: Promise<void> | undefined;
-  let cancelSettled = 0;
+  let cancelSettled = 0, sendingCancel = false;
   let wake: (() => void) | undefined;
   let exposedAt: number | undefined, expires = price.expiresAt;
   let capacityUsed = new D(0);
   let capacityUpdated = 0;
+  let usedDepth = new D(0), usedAt = 0;
   let deadline = 0;
   // A trade feed can start after a REST-only fill. A new transaction ID then
   // calls for another lookup even when the sum of trades is below the REST total.
@@ -348,11 +350,14 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
     if (new D(o.filled).lt(observed)) throw conflict('原单成交尚不能解释 Gate 持仓变化');
   }
   function startCancel(id: string) {
-    if (cancelInFlight) return;
-    cancellation = cancelInFlight = rt.cancelMaker(maker, id).catch(() => {}).finally(() => {
-      cancelSettled++;
-      cancelInFlight = undefined;
-    });
+    if (sendingCancel || cancelInFlight) return;
+    sendingCancel = true;
+    try {
+      cancellation = cancelInFlight = rt.cancelMaker(maker, id).catch(() => {}).finally(() => {
+        cancelSettled++;
+        cancelInFlight = undefined;
+      });
+    } finally { sendingCancel = false; }
   }
   const markDrain = (): DrainMark => ({ floor: requiredFill().toFixed(), trades: trades().length, settled: cancelSettled });
   const changed = (mark: DrainMark) => (more() && requiredFill().gt(mark.floor)) || trades().length > mark.trades;
@@ -421,6 +426,17 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
     fast?.credit(o);
   };
 
+  // Keep the private generation across the whole read, including parallel
+  // prices. A late HTTP response cannot supersede a newer account change.
+  async function readPositions(advanced?: (a: Account) => boolean) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const version = fast?.revision;
+      const a = await confirmedAccount(rt, maker, previous, advanced, fast?.checkRest);
+      if (version === fast?.revision || more()) return { a, version };
+    }
+    throw conflict('账户读取期间专户持续变化，请核对归属');
+  }
+
   async function hedge() {
     const delta = gap(book.state);
     if (delta.isZero()) {
@@ -448,24 +464,44 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
       } finally { clearTimeout(timer); }
     }
     const ready = link?.prices.hedge(plan);
-    const readAccount = () => confirmedAccount(rt, maker, previous, observeAccount);
+    const readAccount = () => readPositions(observeAccount);
     const account = fast ? fast.waitAccount(more).then(snapshot => snapshot || more() ? undefined : readAccount()) : readAccount();
     const [quote, checked] = await Promise.all([ready ?? getQuote(), account]);
     // An unseen trade ID prompts rechecking, but may already be included in
     // this report. Only a higher bound can defer a verified, position-matched IOC.
     if (more()) return;
-    const q = link?.prices.hedge(plan) ?? (ready || !quote || (usable && (now() < early.at || now() - early.at >= MAKER_DUST_MS ||
+    let q = link?.prices.hedge(plan) ?? (ready || !quote || (usable && (now() < early.at || now() - early.at >= MAKER_DUST_MS ||
       quote.at < early.at || !freshHedgeQuote(quote, plan, now())))
       ? await readShort() : quote);
     if (more()) return;
-    const a = checked ?? fast?.account() ?? await readAccount();
+    const verifiedAccount = checked ? (checked.version === fast?.revision ? checked.a : undefined) : fast?.account();
+    const latest = verifiedAccount ? { a: verifiedAccount, version: fast?.revision } : await readAccount();
+    const a = fast?.restrict(latest.a) ?? latest.a;
     if (more()) return;
+    q = link?.prices.hedge(plan) ?? q;
+    const origin = q;
+    // An IOC may already have consumed the best levels in this frame.
+    // A later increment cannot spend the same displayed shares twice.
+    if (link && q.at <= usedAt && usedDepth.gt(0)) {
+      let left = usedDepth;
+      const side = closing ? 'asks' : 'bids';
+      const levels: Quote['bids'] = [];
+      for (const [px, size] of q[side]) {
+        const consumed = D.min(left, size);
+        left = left.minus(consumed);
+        if (consumed.lt(size)) levels.push([px, new D(size).minus(consumed).toFixed()]);
+      }
+      if (!levels.length) throw conflict('上笔 IOC 已用尽该帧深度，请核对残腿');
+      q = { ...q, [side]: levels, [closing ? 'ask' : 'bid']: levels[0][0] };
+    } else usedDepth = new D(0);
     const bound = makerHedgeLimit(q, plan, maker.price, limit);
     if (q.capacityAt > capacityUpdated) capacityUsed = new D(0);
     const qty = hedgeSize(q, plan, delta.toFixed(), bound);
     if (qty === '0') return;
     const guardHedge = () => {
       fast?.guard();
+      if (latest.version !== fast?.revision) throw conflict('对冲临发前专户状态已变化');
+      link?.prices.guard(origin);
       requireOwned(book.state, a, now());
       if (rt.stopping() || book.state.job?.id !== job.id || book.evidence.pendingConflict || book.evidence.pendingReads ||
           now() < exposedAt! || now() - exposedAt! >= 10_000 || !gap(book.state).eq(delta)) {
@@ -486,6 +522,8 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
     const result = await finishOrder(rt, 'ioc', false, undefined, confirmedIoc);
     fast?.credit(result);
     if (!new D(result.filled).eq(qty)) throw conflict('IOC 未足额成交，已停止追单，请核对残腿');
+    usedDepth = usedDepth.plus(qty);
+    usedAt = Math.max(q.at, result.at, usedAt);
     if (!closing) {
       capacityUsed = capacityUsed.plus(new D(qty).times(D.max(q.mark!, q.bid!, bound, result.average ?? bound)));
       capacityUpdated = now();
@@ -578,7 +616,10 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
           wake = () => { if (needsLookup() || withdrawing) resolve(null); };
         });
         const revision = fast?.revision;
-        const account = liveAccount(rt, maker, a => fast?.refresh(a, revision!)).then(a => {
+        const account = liveAccount(rt, maker, a => {
+          fast?.checkRest(a);
+          fast?.refresh(a, revision!);
+        }).then(a => {
           if (!observeAccount(a)) requireOwned(book.state, a, now());
           return a;
         });
@@ -596,7 +637,8 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
           else fetched = detail.value;
           continue;
         }
-        const [m, a] = result;
+        const [prior, a] = result;
+        const m = link?.prices.latest(prior, plan) ?? prior;
         if (needsLookup() && withinMaker(rt, maker, a)) continue;
         requireOwned(book.state, a, now());
         if (withdrawing) continue;
@@ -616,7 +658,7 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
       throw conflict('存在未对冲零头或残腿，请使用一键平衡、继续等价差补对冲或到 CrossEx 处理后核对');
     }
     fast?.guard();
-    if (!fast?.account() || withdrawing || disconnected) await confirmedAccount(rt, maker, previous);
+    if (!fast?.account() || withdrawing || disconnected) await readPositions();
     fast?.guard();
     if (final.rejection || ['FAIL', 'REJECT'].includes(final.status)) {
       return { pause: true, message: final.rejection ?? (tif === 'RPI'

@@ -794,6 +794,10 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       const result = reply.result, data = reply.payload;
       check(isRecord(result));
       const placing = channel === 'place_order';
+      if (orderSignal(result) || orderSignal(reply) || (result.code === '100000' && !absent(result.label))) {
+        watch.record([{ conflict: true, identityConflict: true }]);
+        throw new OrderEvidence();
+      }
       if (isRecord(data) && typeof data.reduce_only === 'boolean') data.reduce_only = String(data.reduce_only);
       if (data != null) {
         // A correlated response has one owner. Do not ignore a contradictory
@@ -812,8 +816,13 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
           watch.record([{ conflict: true }]);
           throw new OrderEvidence();
         }
-        if (placing && typeof result.label === 'string' && (REFUSED.has(result.label) || DENIED.has(result.label))) {
-          throw new OrderRejected(orderRefusal(result, watch.intent.tif)?.message ?? 'CrossEx 拒绝委托，请核对权限、规则与保证金');
+        // 100004 (timeout) and 100007 (network error) are ambiguous even
+        // when accompanied by a recognizable exchange error label.
+        const refusal = orderRefusal(result, watch.intent.tif);
+        if (placing && refusal && typeof result.code === 'string' &&
+            ['100001', '100002', '100005', '100006'].includes(result.code) &&
+            (data == null || (isRecord(data) && !Object.keys(data).length))) {
+          throw new OrderRejected(refusal.message, refusal.fatal);
         }
         throw new OrderEvidence();
       }

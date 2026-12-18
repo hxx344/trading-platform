@@ -43,7 +43,7 @@ async function exchange(t: TestContext) {
   const elapsed: number[] = [], reads: string[][] = [];
   const delayedFrames = new Set<ReturnType<typeof setTimeout>>();
   const flags = {
-    login: 0, cancels: 0, writer: true, closing: false, lag: 0, missing: '', slow: false,
+    login: 0, cancels: 0, writer: true, closing: false, lag: 0, missing: '', slow: false, trackRisk: '',
     badAck: '', noAck: '', throwAfter: '', restIoc: false, denied: '', delayedAck: 0,
     onMaker: (o: Row) => fill(o, o.qty), onIoc: (o: Row) => fill(o, o.qty), onCancel: (o: Row) => cancel(o),
     asset: '100000', margin: '100000', skipAsset: false, skipPosition: false, depth: '10000', skipPush: '', blocked: false, capacity: '', maxMarket: '1000',
@@ -51,6 +51,7 @@ async function exchange(t: TestContext) {
   const ids = { GATE: '10', BINANCE: '11', OKX: '12' };
   const hooks = {
     reply: undefined as undefined | Record<string, unknown>, beforeReject: (_payload: Row) => {},
+    beforePositions: async () => {},
     beforeAccount: async () => {}, afterAccount: () => {}, beforeDepth: async () => {}, omitId: false,
   };
   const position = (v: Venue) => ({
@@ -216,12 +217,20 @@ async function exchange(t: TestContext) {
       if (firstFill && flags.slow) await delay(30);
       hooks.afterAccount();
       return json({ user_id: uid, account_mode: 'CROSS_EXCHANGE', position_mode: 'SINGLE', exchange_type: 'CROSSEX',
-        maintenance_margin: '0', initial_margin: '0', initial_margin_rate: '0', maintenance_margin_rate: '0',
-        available_margin: flags.blocked ? '0' : flags.margin, margin_balance: '100000', assets: [asset()] });
+        maintenance_margin: flags.trackRisk === 'blocked' ? '1' : '0', initial_margin: '0', initial_margin_rate: '0', maintenance_margin_rate: '0',
+        available_margin: flags.blocked || flags.trackRisk === 'empty-margin' ? '0' : flags.margin, margin_balance: '100000', assets: [asset()] });
     }
-    if (path === 'positions') return json(venues.filter(v => qty[v] !== '0').map(v =>
-      hooks.omitId ? { ...position(v), position_id: undefined } : position(v)));
-    if (path === 'positions/leverage') return json(Object.fromEntries(venues.map(v => [symbol(v), '10'])));
+    if (path === 'positions') {
+      await hooks.beforePositions();
+      return json(venues.filter(v => qty[v] !== '0').map(v =>
+      hooks.omitId ? { ...position(v), position_id: undefined } : flags.trackRisk === 'tier' && v === 'BINANCE' ?
+        { ...position(v), risk_limits: [{ symbol: symbol(v), tiers: [{
+          tier: '1', min_risk_limit_value: '0', max_risk_limit_value: '999999', leverage_max: '2',
+          maintenance_rate: '0.01', quick_cal_amount: '0',
+        }] }] } : position(v)));
+    }
+    if (path === 'positions/leverage') return json(Object.fromEntries(venues.map(v =>
+      [symbol(v), flags.trackRisk === 'leverage' && v === 'BINANCE' ? '5' : '10'])));
     if (path === 'open_orders') return json(orders.filter(o => o.state === 'OPEN' || o.state === 'PARTIALLY_FILLED'));
     if (path === 'history_orders' || path === 'history_trades') return json([]);
     if (path.startsWith('orders/')) {
@@ -1168,7 +1177,7 @@ test('two authenticated increments drain once without any position or asset, eve
   assert.deepEqual(s.owned, f.qty);
 });
 
-for (const scenario of ['two-fills', 'late-error'] as const) {
+for (const scenario of ['two-fills', 'late-error', 'trade-first'] as const) {
   test(`CrossEx Binance pre-empts a blocked account poll and drains it before settlement: ${scenario}`, async t => {
     const f = await exchange(t);
     let release!: () => void;
@@ -1183,7 +1192,10 @@ for (const scenario of ['two-fills', 'late-error'] as const) {
         f.hooks.beforeAccount = async () => {};
         await Promise.resolve();
         f.publish('GATE'); f.publish('BINANCE');
-        f.fill(o, scenario === 'two-fills' ? '6' : '10');
+        if (scenario === 'trade-first') {
+          f.push('usertrades', { ...o, transaction_id: '321', qty: '10', create_time: String(Date.now()) });
+          setTimeout(() => f.fill(o, '10'), 5);
+        } else f.fill(o, scenario === 'two-fills' ? '6' : '10');
         timer = setTimeout(() => { timedOut = true; release(); }, 1800);
         await held;
         clearTimeout(timer);
@@ -1201,7 +1213,7 @@ for (const scenario of ['two-fills', 'late-error'] as const) {
     assert.equal(timedOut, false, 'the sends must not wait on the periodic account poll');
     assert.equal(checkedPending, true, 'retain the original identity through the poll');
     assert.equal(s.job?.status, scenario === 'late-error' ? 'review' : 'completed', s.job?.message);
-    assert.deepEqual(f.orders.map(o => o.qty), scenario === 'late-error' ? ['10', '10'] : ['10', '6', '4']);
+    assert.deepEqual(f.orders.map(o => o.qty), scenario === 'two-fills' ? ['10', '6', '4'] : ['10', '10']);
     assert.deepEqual(f.reads.flat(), []);
     assert.deepEqual(s.owned, f.qty);
   });
@@ -1294,3 +1306,126 @@ test('OKX retains its pre-send position check when a complete Gate push has no m
   assert.ok(f.reads[0].includes('accounts'));
   assert.deepEqual(f.orders.map(o => o.type), ['LIMIT', 'LIMIT']);
 });
+
+for (const risk of ['empty-margin', 'blocked', 'leverage', 'tier'] as const) {
+  test(`CrossEx tracking ${risk} survives withdrawal and a late fill with no account pushes`, async t => {
+    const f = await exchange(t);
+    f.flags.skipPosition = f.flags.skipAsset = true;
+    if (risk === 'tier') {
+      await f.start();
+      assert.equal((await f.tick()).job?.status, 'completed');
+    }
+    f.flags.onMaker = o => {
+      f.push('order', o);
+      f.hooks.beforeAccount = async () => {
+        f.hooks.beforeAccount = async () => {};
+        f.flags.trackRisk = risk;
+        f.publish('GATE'); f.publish('BINANCE');
+      };
+    };
+    f.flags.onCancel = o => {
+      // A subsequent REST read that has not caught up cannot erase the veto.
+      f.flags.trackRisk = '';
+      f.fill(o, o.qty);
+    };
+    await f.start({ mode: 'rpi' });
+    const s = await f.tick();
+    assert.equal(f.flags.cancels, 1);
+    assert.equal(s.job?.status, 'review', s.job?.message);
+    assert.equal(s.job?.pendingHedge?.gateFilled, '10', s.job?.message);
+    assert.deepEqual(f.orders.map(o => o.time_in_force), risk === 'tier' ? ['POC', 'IOC', 'RPI'] : ['RPI']);
+  });
+}
+
+for (const scenario of ['in-flight', 'too-far', 'new-tier'] as const) {
+  test(`CrossEx interrupted positions distinguish the in-flight Binance order: ${scenario}`, async t => {
+    const f = await exchange(t);
+    f.flags.skipPosition = f.flags.skipAsset = true;
+    let resume!: () => void;
+    const hold = new Promise<void>(r => { resume = r; });
+    let expired = false, timeout: ReturnType<typeof setTimeout>;
+    t.after(() => clearTimeout(timeout));
+    f.flags.onMaker = gate => {
+      f.push('order', gate);
+      f.hooks.beforePositions = async () => {
+        f.hooks.beforePositions = async () => {};
+        await Promise.resolve();
+        f.publish('GATE'); f.publish('BINANCE');
+        f.fill(gate, '6');
+        timeout = setTimeout(() => { expired = true; resume(); }, 1800);
+        await hold;
+        clearTimeout(timeout);
+      };
+    };
+    f.flags.onIoc = o => {
+      if (o.qty !== '6') { f.fill(o, o.qty); return; }
+      if (scenario === 'new-tier') {
+        f.fill(o, '6');
+        f.flags.trackRisk = 'tier';
+        setImmediate(resume);
+        setTimeout(() => f.fill(f.orders[0], '10'), 40);
+        return;
+      }
+      f.qty.BINANCE = scenario === 'too-far' ? '-7' : '-6';
+      f.fill(f.orders[0], '10');
+      resume();
+      setTimeout(() => {
+        f.qty.BINANCE = '-6';
+        Object.assign(o, { state: 'FILLED', executed_qty: '6', executed_avg_price: '10', update_time: String(Date.now()) });
+        f.push('order', o);
+      }, 40);
+    };
+    f.flags.onCancel = o => { if (o.executed_qty !== '10') f.fill(o, '10'); };
+    await f.start();
+    const s = await f.tick();
+    assert.equal(expired, false);
+    assert.equal(s.job?.status, scenario === 'in-flight' ? 'completed' : 'review', s.job?.message);
+    assert.deepEqual(f.orders.map(o => o.qty), scenario === 'in-flight' ? ['10', '6', '4'] : ['10', '6']);
+    if (scenario !== 'in-flight') assert.equal(s.job?.pendingHedge?.gateFilled, '4');
+  });
+}
+
+test('CrossEx a REST budget used by one fill cannot be spent again on the tail', async t => {
+  const f = await exchange(t);
+  f.flags.skipPosition = f.flags.skipAsset = true;
+  f.flags.onMaker = gate => {
+    const time_ms = Date.now();
+    f.ws.push({ channel: 'asset', event: 'subscribe', time_ms, payload: f.asset() });
+    f.flags.margin = '6.2';
+    f.fill(gate, '6', time_ms);
+  };
+  f.flags.onIoc = o => {
+    f.fill(o, o.qty);
+    f.flags.margin = '0';
+    if (o.qty === '6') setImmediate(() => f.fill(f.orders[0], '10'));
+  };
+  await f.start();
+  const s = await f.tick();
+  assert.ok(f.reads[0].includes('accounts'));
+  assert.deepEqual(f.orders.map(o => o.qty), ['10', '6']);
+  assert.equal(s.job?.pendingHedge?.gateFilled, '4');
+});
+
+for (const risk of ['gate-mark', 'held-short'] as const) {
+  test(`CrossEx reprices the reservation at the latest mark before dispatch: ${risk}`, async t => {
+    const f = await exchange(t);
+    if (risk === 'held-short') {
+      await f.start();
+      assert.equal((await f.tick()).job?.status, 'completed');
+    }
+    f.flags.margin = '22';
+    f.flags.skipPosition = f.flags.skipAsset = true;
+    f.flags.onMaker = o => {
+      const venue = risk === 'gate-mark' ? 'GATE' : 'BINANCE';
+      f.prices.push({ event: 'update', channel: 'mark_price', result: { s: symbol(venue), mp: risk === 'gate-mark' ? '9.75' : '10.1' } });
+      f.flags.margin = '8';
+      f.fill(o, o.qty);
+    };
+    await f.start();
+    await f.service.tick();
+    const s = f.ledger();
+    assert.deepEqual(f.orders.map(o => o.type), risk === 'gate-mark' ? ['LIMIT'] : ['LIMIT', 'MARKET', 'LIMIT']);
+    assert.ok(f.reads.at(-1)!.includes('accounts'));
+    assert.equal(s.job?.pendingHedge?.gateFilled, '10');
+  });
+}

@@ -763,7 +763,7 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
         if (link && (!link.ws.alive || link.version !== version)) throw conflict('挂单前专户状态有变化，请重新核对');
         link?.prices.guard(snapshot.gate, snapshot.short);
         if (!sameJob() || now() >= price.expiresAt) throw conflict(label + ' 发送条件失效');
-      }, account, snapshot.gate);
+      }, account, snapshot);
       book.update(s => {
         const current = s.job!;
         s.inBatch = false;

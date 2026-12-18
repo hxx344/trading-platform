@@ -646,6 +646,28 @@ export function makerReservation(gate: Quote, plan: Plan, account: Account, limi
     new D(account.leverage.GATE), account.risks.GATE ?? gate.rule.tiers, plan.feeBps)?.toFixed() ?? null;
 }
 
+// Charge only adverse changes. The Gate reserve already covers every new
+// long. Each completed short also needs revaluation after its initial debit.
+export function reserveChange(m: Market, base: Account, priorGate: string, lowShort: string, heldShort: string) {
+  let loss = new D(0);
+  for (const [q, prior, shares] of [
+    [m.gate, priorGate, new D(base.positions.GATE)], [m.short, lowShort, new D(heldShort).neg()],
+  ] as const) {
+    if (shares.isZero()) continue;
+    if (!q.mark || !q.rule || shares.lt(0)) return null;
+    const from = shares.times(prior), to = shares.times(q.mark);
+    if (from.eq(to)) continue;
+    const tiers = base.risks[q.venue] ?? q.rule.tiers;
+    const first = tiers[tierAt(tiers, from)], last = tiers[tierAt(tiers, to)];
+    const leverage = new D(base.leverage[q.venue]);
+    if (!first || !last || leverage.gt(last.leverage)) return null;
+    const im = positionIM(to, leverage).minus(positionIM(from, leverage));
+    const mm = positionMM(to, last).minus(positionMM(from, first));
+    loss = loss.plus(D.max(0, im, mm)).plus(D.max(0, q.venue === 'GATE' ? from.minus(to) : to.minus(from)));
+  }
+  return loss.toFixed();
+}
+
 export function marketHedgeDebit(q: Quote, plan: Plan, risk: MarketHedgeRisk, qty: string, average: string | null) {
   if (plan.action === 'close') return '0';
   const shares = new D(qty), depth = fill(q.bids, shares);

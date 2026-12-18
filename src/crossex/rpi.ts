@@ -5,7 +5,7 @@ import type { Runtime } from './execution.ts';
 import { D, matched, requireCurrent, requireOwned } from './guards.ts';
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
 import { makerState } from './maker-state.ts';
-import type { Quote } from './market.ts';
+import type { Market, Quote } from './market.ts';
 import { checkHedge, checkMarketHedge, freshHedgeQuote, hedgeSize, makerHedgeLimit, marketHedgeDebit, marketHedgeSize, trackMaker, type Pricing } from './pricing.ts';
 import {
   iocBatch, isMakerMode, isMakerTif, isMarketOrder, makerBatch, MAKER_DUST_MS, MAKER_MODES, MAKER_TTL_MS, usesMarketHedge,
@@ -314,7 +314,7 @@ async function confirmedAccount(rt: Runtime, maker: Intent, previous: Account['p
   throw conflict('未确认成交后的持仓');
 }
 
-export async function executeMaker(rt: Runtime, price: Pricing, guard: () => void, base: Account, gate: Quote) {
+export async function executeMaker(rt: Runtime, price: Pricing, guard: () => void, base: Account, basis: Market) {
   const { book, now, market, link } = rt;
   const job = book.state.job!, { plan } = job, closing = plan.action === 'close';
   if (!isMakerMode(plan.mode)) throw conflict('挂单模式无效');
@@ -373,6 +373,23 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
     if (needsLookup()) { prefetch(); wake?.(); }
     return more();
   }
+  function checkInterrupted(a: Account, before: Account['positions']) {
+    requireCurrent(a, now());
+    const { owned, job } = book.state;
+    const sign = closing ? -1 : 1;
+    // This poll began before the current writes. A position can reflect an
+    // in-flight market order but cannot credit it. Only its original report
+    // can do so; a partial or unknown result still stops the batch.
+    const end = { ...owned };
+    end.GATE = new D(base.positions.GATE).plus(new D(maker.qty).times(sign)).toFixed();
+    if (job?.ioc && job.ioc.venue === 'BINANCE') {
+      end.BINANCE = new D(owned.BINANCE).minus(new D(job.ioc.qty).times(sign)).toFixed();
+    }
+    if (!betweenFills(a.positions, before, end)) throw conflict('跟踪时发现无法由本批成交解释的持仓');
+    const gate = new D(a.positions.GATE).minus(base.positions.GATE).times(sign);
+    observed = D.max(observed, gate);
+    if (needsLookup()) { prefetch(); wake?.(); }
+  }
   function validateObserved(o: Order) {
     if (new D(o.filled).lt(observed)) throw conflict('原单成交尚不能解释 Gate 持仓变化');
   }
@@ -421,7 +438,7 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
       }
     } catch { lost(); }
   };
-  if (link) fast = makerState(link, book, base, maker, gate, () => {
+  if (link) fast = makerState(link, book, base, maker, basis, () => {
     const position = fast?.gatePosition();
     if (position && book.state.job?.pending?.text === maker.text) {
       const increment = new D(position).minus(base.positions.GATE).times(closing ? -1 : 1);
@@ -547,14 +564,15 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
         fast?.guard();
         if (latest.version !== fast?.revision) throw conflict('对冲临发前专户状态已变化');
         link?.prices.guard(origin);
+        const dispatchRisk = actual ?? fast?.dispatch();
         if (actual) requireOwned(book.state, actual, now());
-        else if (!reserved || !fast?.dispatch()) throw conflict('本批市价对冲授权已失效');
+        if (!dispatchRisk) throw conflict('本批市价对冲授权已失效');
         if (rt.stopping() || book.state.job?.id !== job.id || book.evidence.pendingConflict || book.evidence.pendingReads ||
             now() < exposedAt! || now() - exposedAt! >= 10_000 || !gap(book.state).eq(delta)) {
           throw conflict('即时对冲窗口或委托证据已失效');
         }
         const errors = marketHedge
-          ? checkMarketHedge(q, plan, now(), qty, risk)
+          ? checkMarketHedge(q, plan, now(), qty, dispatchRisk)
           : checkHedge(q, plan, now(), qty, bound!, actual);
         if (errors.length) throw conflict(errors[0]);
         if (!closing && link && q.capacity !== null && capacityUsed.plus(new D(qty).times(D.max(q.mark!, q.bid!, capPrice))).gt(q.capacity)) {
@@ -703,17 +721,14 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
         const tracking = Promise.all([link ? link.prices.read(market, plan) : market.read(plan.short, true), account]);
         const result = await Promise.race([interrupted, tracking]).finally(() => { wake = undefined; });
         if (!result) {
-          const pushed = marketHedge && !withdrawing && more() && fast?.report('pending');
-          if (pushed && new D(pushed.filled).gte(requiredFill()) && link?.prices.hedge(plan)) {
+          const pushed = marketHedge && !withdrawing && needsLookup() && await fast?.waitIncrement();
+          if (pushed && !withdrawing && new D(pushed.filled).gte(requiredFill()) && link?.prices.hedge(plan)) {
             interruptedRead = true;
             // The old response can veto writes but cannot replenish the budget
             // or replace the new ledger with pre-fill quantities.
             pendingTrack = account.then(a => {
-              requireCurrent(a, now());
               fast!.audit(raw!);
-              if (!betweenFills(a.positions, before, book.state.owned) && !observeAccount(a)) {
-                throw conflict('跟踪时发现无法由本批成交解释的持仓');
-              }
+              checkInterrupted(a, before);
             }).catch(() => {
               trackingError = conflict('跟踪期间专户状态异常，请核对挂单与实仓');
               withdraw();
@@ -743,7 +758,7 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
           withdraw();
           continue;
         }
-        if (fast && revision !== undefined && raw) fast.refresh(raw, revision, m.gate);
+        if (fast && revision !== undefined && raw) fast.refresh(raw, revision, m);
         expires = Math.min(a.at + 6000, ...[m.gate, m.short].map(q =>
           Math.min(q.at + 6000, q.ruleAt + 30_000, q.markAt + 12_000, closing ? Infinity : q.capacityAt + 6000)));
         nextTrack = now() + 1000;

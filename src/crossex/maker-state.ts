@@ -2,8 +2,8 @@ import { classify, makerBase, pushedOrder } from './client.ts';
 import { capturePush, validateReport, watchEvidence } from './evidence.ts';
 import { D } from './guards.ts';
 import { conflict, venues, type Book, type PendingEvidence } from './ledger.ts';
-import type { Quote } from './market.ts';
-import { makerReservation, marketHedgeDebit, type MarketHedgeRisk } from './pricing.ts';
+import type { Market, Quote } from './market.ts';
+import { makerReservation, marketHedgeDebit, reserveChange, type MarketHedgeRisk } from './pricing.ts';
 import type { PrivatePush } from './private-stream.ts';
 import { usesMarketHedge, type Account, type CrossExClient, type Intent, type Order, type Venue } from './types.ts';
 
@@ -52,13 +52,13 @@ function margin(row: Row, at: number, base: Account): Margin {
   return { at, available: available.toFixed(), equity: equity.toFixed(), initialMargin: im.toFixed(), maintenanceMargin: mm.toFixed() };
 }
 
-export function makerState(link: MakerLink, book: Book, base: Account, maker: Intent, gate: Quote, signal: () => void, lost: () => void) {
+export function makerState(link: MakerLink, book: Book, base: Account, maker: Intent, basis: Market, signal: () => void, lost: () => void) {
   const plan = book.state.job!.plan, initial = base;
   const startDone = book.state.job!.done, batchDirection = maker.reduceOnly ? -1 : 1;
   const direct = usesMarketHedge(plan);
-  let reserved = direct ? makerReservation(gate, plan, base, maker.price, maker.qty) : null;
-  let budgetExpires = Math.min(gate.ruleAt + 30_000, gate.markAt + 12_000);
-  let interruptedLimit: string | undefined;
+  let remaining = maker.qty, lowShort = basis.short.mark;
+  let reserved = direct ? makerReservation(basis.gate, plan, base, maker.price, remaining) : null;
+  let readLimit: string | undefined, blockedByRead = false;
   let meta = makerBase(base);
   const identities = { ...meta?.positions };
   const uncertainOrigin = venues.some(v => !new D(initial.positions[v]).isZero() && !identities[v]);
@@ -74,6 +74,18 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
     for (const v of venues) {
       if (!new D(a.positions[v]).isZero()) bindPosition(v, ids?.[v]);
     }
+    if (!direct || maker.reduceOnly) return;
+    // Apply a veto when the read returns, *before* deciding whether to
+    // refresh, withdraw, or credit a concurrent fill. An older observation
+    // may tighten the budget but cannot create a new authorization.
+    readLimit = D.min(readLimit ?? a.available, a.available).toFixed();
+    blockedByRead ||= !!a.openBlocked || (['GATE', 'BINANCE'] as const).some(v => {
+      const limit = a.positionMaxLeverage?.[v];
+      const tiers = base.risks[v] ?? (v === 'GATE' ? basis.gate : basis.short).rule?.tiers;
+      return !new D(a.leverage[v]).eq(base.leverage[v]) || limit === null ||
+        (limit !== undefined && new D(limit).lt(a.leverage[v])) ||
+        (a.risks[v] !== undefined && JSON.stringify(a.risks[v]) !== JSON.stringify(tiers));
+    });
   }
   const positions = new Map<Venue, Position>();
   const reports = new Map<string, { order: Order; trades: number }>();
@@ -297,7 +309,7 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
     const order = report('pending');
     if (!order || order.at !== gateAt || order.filled !== job.makerFilled ||
         (order.status !== 'PARTIALLY_FILLED' && order.status !== 'FILLED')) return;
-    if (!maker.reduceOnly && (Date.now() >= budgetExpires || !meta?.singleUsdt || base.openBlocked ||
+    if (!maker.reduceOnly && (!meta?.singleUsdt || base.openBlocked ||
         base.positionMaxLeverage?.BINANCE === null || base.positionMaxLeverage?.GATE === null ||
         (funds && funds.at >= gateAt && assetRevision <= fillRevision))) return;
     const filled = new D(order.filled), hedged = new D(job.done).minus(startDone);
@@ -313,14 +325,25 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
       if (!at || p.at >= at || new D(p.qty).minus(owned[v]).times(v === 'GATE' ? batchDirection : -batchDirection).gt(0)) return;
     }
     const risk = restrict(base);
+    let budget = new D(risk.available).minus(reserved);
+    if (!maker.reduceOnly) {
+      const live = link.prices.reservation();
+      if (!live || !basis.gate.mark || !lowShort) return;
+      const held = reserveChange(live, base, basis.gate.mark, lowShort, owned.BINANCE);
+      const initialNeed = makerReservation(basis.gate, plan, base, maker.price, remaining);
+      const currentNeed = makerReservation(live.gate, plan, base, maker.price, remaining);
+      if (held === null || initialNeed === null || currentNeed === null) return;
+      budget = budget.minus(held).minus(D.max(0, new D(currentNeed).minus(initialNeed)));
+    }
     return {
       positions: { ...owned }, leverage: risk.leverage, risks: risk.risks, openBlocked: risk.openBlocked,
-      positionMaxLeverage: risk.positionMaxLeverage, available: new D(risk.available).minus(reserved).toFixed(),
+      positionMaxLeverage: risk.positionMaxLeverage, available: budget.toFixed(),
     };
   }
   function restrict(a: Account) {
     if (maker.reduceOnly) return a;
-    let available = D.min(a.available, interruptedLimit ?? a.available);
+    if (blockedByRead) return { ...a, openBlocked: '专户保证金、杠杆或专属档位已变化' };
+    let available = D.min(a.available, readLimit ?? a.available);
     for (const [key, samples] of limits) {
       for (const [at, value] of samples.values) {
         if (!recent(at)) continue;
@@ -347,32 +370,33 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
     report, account, dispatch, restrict, invalidate, checkRest,
     audit(a: Account) {
       if (maker.reduceOnly) return;
-      if (a.openBlocked || !makerBase(a)?.singleUsdt ||
-          (['GATE', 'BINANCE'] as const).some(v => !new D(a.leverage[v]).eq(base.leverage[v]) ||
-            a.positionMaxLeverage?.[v] === null || new D(a.positionMaxLeverage?.[v] ?? a.leverage[v]).lt(a.leverage[v]))) {
+      if (blockedByRead || !makerBase(a)?.singleUsdt) {
         throw conflict('挂单跟踪期间专户风险已变化');
       }
-      interruptedLimit = D.min(interruptedLimit ?? a.available, a.available).toFixed();
       revision++;
     },
     debit(q: Quote, risk: MarketHedgeRisk, result: Order) {
-      if (reserved === null || maker.reduceOnly) return;
+      if (!direct || maker.reduceOnly) return;
       const cost = marketHedgeDebit(q, plan, risk, result.filled, result.average);
-      reserved = cost === null ? null : new D(reserved).plus(cost).toFixed();
+      if (cost === null) { reserved = null; return; }
+      if (q.mark && lowShort) lowShort = D.min(q.mark, lowShort).toFixed();
+      if (readLimit !== undefined) readLimit = new D(readLimit).minus(cost).toFixed();
+      if (reserved !== null) reserved = new D(reserved).plus(cost).toFixed();
     },
     gatePosition: () => positions.get('GATE')?.qty,
     get revision() { return revision; },
     // Never let an in-flight poll extend the lease of an older account.
-    refresh(a: Account, before: number, gate: Quote) {
+    refresh(a: Account, before: number, market: Market) {
       if (before !== revision || !available() || a.at <= base.at || a.uid !== base.uid ||
           venues.some(v => !new D(a.positions[v]).eq(book.state.owned[v]))) return;
       meta = makerBase(a);
       base = { ...a, openOrders: [] };
       if (direct) {
-        const left = new D(maker.qty).minus(book.state.job!.makerFilled!);
-        reserved = makerReservation(gate, plan, base, maker.price, left.toFixed());
-        budgetExpires = Math.min(gate.ruleAt + 30_000, gate.markAt + 12_000);
-        interruptedLimit = undefined;
+        basis = market;
+        remaining = new D(maker.qty).minus(book.state.job!.makerFilled!).toFixed();
+        lowShort = market.short.mark;
+        reserved = makerReservation(market.gate, plan, base, maker.price, remaining);
+        readLimit = undefined;
       }
       revision++;
     },
@@ -384,6 +408,10 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
       if (changedPosition || external) throw conflict('专户持仓或委托身份已变化，请核对归属');
     },
     waitReport: (slot: Slot, ms: number) => wait(() => report(slot), ms),
+    waitIncrement: () => wait(() => {
+      const order = report('pending');
+      if (order && new D(order.filled).gt(book.state.job!.makerFilled!)) return order;
+    }, 65),
     waitAccount: (changed: () => boolean) => wait(account, 65, changed),
     credit(order: Order) {
       if (!new D(order.filled).gt(0)) return;

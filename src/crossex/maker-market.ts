@@ -129,5 +129,14 @@ export function executionPrices(socket: (url: string) => WebSocket = url => new 
       const q = quote(protection?.short, plan.action === 'open');
       return q && freshHedgeQuote(q, plan, Date.now()) ? q : undefined;
     },
+    // A filled maker no longer needs Gate depth to hedge. Its live mark
+    // and risk tiers still affect the amount reserved for that leg.
+    reservation() {
+      const gate = protection?.gate, mark = marks.get('GATE');
+      const short = quote(protection?.short, true);
+      if (!gate?.rule || !mark || !short?.rule || short.venue !== 'BINANCE' ||
+          Date.now() - gate.ruleAt >= 30_000 || Date.now() - mark.markAt >= 12_000) return;
+      return { gate: { ...gate, ...mark }, short };
+    },
   };
 }

@@ -237,7 +237,31 @@ export function makerConfigToForm(cfg: MakerConfig, candidates: MakerView['candi
 }
 
 export function sameMakerConfigForm(a: MakerConfigForm, b: MakerConfigForm): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
+  if (a.on !== b.on || a.mode !== b.mode) return false;
+  if (JSON.stringify(a.limits) !== JSON.stringify(b.limits)) return false;
+  if (JSON.stringify(a.paper) !== JSON.stringify(b.paper)) return false;
+  const keysA = Object.keys(a.pairs);
+  const keysB = Object.keys(b.pairs);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!(key in b.pairs)) return false;
+    if (JSON.stringify(a.pairs[key]) !== JSON.stringify(b.pairs[key])) return false;
+  }
+  return true;
+}
+
+function backfillMissingMakerPairs(
+  target: MakerConfigForm,
+  source: MakerConfigForm,
+): MakerConfigForm {
+  let pairs: Record<string, MakerPairForm> | null = null;
+  for (const [key, value] of Object.entries(source.pairs)) {
+    if (!(key in target.pairs)) {
+      pairs ??= { ...target.pairs };
+      pairs[key] = value;
+    }
+  }
+  return pairs ? { ...target, pairs } : target;
 }
 
 export function mergeMakerServerIntoDraft(
@@ -246,7 +270,15 @@ export function mergeMakerServerIntoDraft(
   candidates: MakerView['candidates'],
 ): MakerDraftState {
   const nextServer = makerConfigToForm(cfg, candidates);
-  return mergeServerDraft(prev, JSON.stringify(cfg), nextServer, sameMakerConfigForm);
+  return mergeServerDraft(prev, JSON.stringify(cfg), nextServer, sameMakerConfigForm, {
+    onSameServer: (current, nextBase) => {
+      const base = backfillMissingMakerPairs(current.base, nextBase);
+      const form = backfillMissingMakerPairs(current.form, nextBase);
+      if (base === current.base && form === current.form) return current;
+      return { ...current, base, form };
+    },
+    patchDirtyForm: (prevForm, nextBase) => backfillMissingMakerPairs(prevForm, nextBase),
+  });
 }
 
 export function parseMakerConfigForm(form: MakerConfigForm): Parsed<MakerConfig> {

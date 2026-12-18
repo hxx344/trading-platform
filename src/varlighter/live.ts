@@ -16,11 +16,11 @@ import { effectiveBookDepth, type DepthSnapshot } from './feeds.ts';
 import type { LighterPrivateStatus } from './lighter-private.ts';
 import { accountHashOf, effectiveEntropyKey, keyVenueOf, type EntropyKey, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
 import { VENUE_NAMES, hyperliquidCoinOf, isHyperliquidVenue, parsePairKey, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Regime, type Sample } from './model.ts';
-import { cloidOf, scrub, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type ResolveOutcome, type VenueTrader } from './orders.ts';
+import { cloidOf, ORDER_EXPIRY_MS, scrub, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type ResolveOutcome, type VenueTrader } from './orders.ts';
 import { floorTo, hedgeBound, limitPrice, orderPlan, type OrderPlan } from './plan.ts';
 import { inspectL2SourceLag, quantizeBoundedPairQty, quantizePairQty } from './l2-arb.ts';
 import { FIRST_LEG_MISSED_NOTE, createLiveSummary, summaryRowOf } from './live-summary.ts';
-import { freshAccountAt, pendingVenueOrder, PositionMismatchTracker, recoverFromAccount, stepOf, validateOrderOutcome, type PositionMismatch } from './live-recovery.ts';
+import { freshAccountAt, isAccountRecoveryBlocked, pendingVenueOrder, PositionMismatchTracker, recoverFromAccount, stepOf, validateOrderOutcome, type PositionMismatch } from './live-recovery.ts';
 import { startCommittedOrders } from './live-send.ts';
 import { COOLDOWN_KEY, type LiveSummaryRow } from './store.ts';
 import { COST_BLOCK, openEconomics, openEconomicsBlock, THIN_BLOCK, type Direction } from './strategy.ts';
@@ -1698,7 +1698,7 @@ export function createLiveTrader(deps: LiveDeps) {
     // 目录、Agent 与传输排队都可能晚于规划。仅双腿平衡的机会减仓检查最新行情和原 IOC 上限；
     // 已升级紧急减仓或单腿先成交后的失衡修复不能被开仓条件挡住（L084）。
     const guardRollingUnwind = () => {
-      if (!committed[0]?.rollingGuard || position.closeReason !== 'rolling_unwind') return;
+      if (!committed[0]?.rollingGuard || position.closeReason !== 'rolling_unwind' || committed.length < 2) return;
       const [a, b] = committed;
       const problem = l2QuoteLagProblem(a.info, b.info)
         ?? quoteProblem(a.info, a.pend.side, a.pend.limit)
@@ -1741,7 +1741,7 @@ export function createLiveTrader(deps: LiveDeps) {
         const prevCred = keyVenueOf(entry.venue, keys), nextCred = keyVenueOf(entry.venue, current);
         if (bindingProblem(position, current) || prevCred !== nextCred || current[nextCred]?.privateKey !== keys[prevCred]?.privateKey) throw new Error('发送前交易凭据已变化');
         if (deps.stopped?.()) throw new Error('服务正在停止');
-        guardRollingUnwind();
+        if (!anyPassedBeforeSend) guardRollingUnwind();
         if (entry.openGuard) {
           for (const venue of [position.a.venue, position.b.venue]) {
             if (!isHyperliquidVenue(venue)) continue;
@@ -1830,7 +1830,7 @@ export function createLiveTrader(deps: LiveDeps) {
     try { queried = validateOrderOutcome(await deps.trader(venue, keys).resolve(pendingVenueOrder(pending, info), pending.sentAt, deps.signalFor), pending, info); }
     catch (error) { queried = { kind: 'unknown', reason: `查单失败：${scrub(message(error))}` }; }
     let outcome: OrderOutcome = queried.kind === 'done' ? queried : { kind: 'unknown', reason: queried.reason };
-    if (queried.kind !== 'done' && age >= POSITION_CHECK_MS[venue]) {
+    if (queried.kind !== 'done' && !isAccountRecoveryBlocked(queried) && age >= Math.max(POSITION_CHECK_MS[venue], ORDER_EXPIRY_MS[venue])) {
       // 账户读回后才计算账本当前净仓，同批另一腿的确认可能已在等待期间入账。
       try {
         const snapshot = await deps.readAccount(venue, deps.signalFor(), keys);

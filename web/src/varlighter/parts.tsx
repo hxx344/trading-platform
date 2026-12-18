@@ -2,6 +2,7 @@
 import { useCallback, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ApiError } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
+import { StepUpCancelledError } from '../shared/step-up-client.ts';
 import { SvgPlot, type PlotLayer } from '../svg-plot.tsx';
 import { niceAxis } from '../svg-plot-geometry.ts';
 import { formatCurrencyAmount, signedCurrencyAmount, signedUsd } from './varlighter-form.ts';
@@ -29,6 +30,7 @@ export function useWrite() {
       return result;
     } catch (error) {
       if (error instanceof ApiError) setMessage({ tone: 'error', text: error.message });
+      else if (error instanceof StepUpCancelledError) setMessage({ tone: 'warning', text: error.message });
       else setMessage({ tone: 'warning', text: `${error instanceof Error ? error.message : String(error)}（结果未知，请刷新核对）` });
       return null;
     } finally { busyRef.current = null; setBusy(null); }

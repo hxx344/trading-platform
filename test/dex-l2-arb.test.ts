@@ -2021,7 +2021,7 @@ for (const scenario of ['fresh', 'age', 'delivery', 'stream', 'skew', 'limit', '
     assert.equal(sent.length, scenario === 'fresh' || expectClosed ? 2 : 0);
     assert.ok(sent.every(o => o.r));
     if (expectClosed) {
-      if (scenario === 'split-filled') assert.equal(prepared, 3, '等待中的机会单未发出，按失衡仓位补平剩余一腿');
+      if (scenario === 'split-filled') assert.equal(prepared, 2, 'P1-1：首腿已过发包复核并成交后，第二腿不再被 guardRollingUnwind 误撤，直接同批完成对冲');
       assert.equal(store.liveClosed(1)[0]?.closeReason, scenario === 'escalate' ? 'margin_guardian' : reason);
     } else {
       const pos = store.liveActive()[0]!;

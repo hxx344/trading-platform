@@ -1783,8 +1783,10 @@ test('Entropy 远价 ALO 挂撤测速全路径：正常链上拆解与校准、�
       (err: unknown) => err instanceof OrderBenchError && err.status === 409,
     );
 
-    // 11. 驻留期间进程停机（stopSignal 中止）：必须升级为 unknown 并保留 pending 账本
+    // 11. P1-8：驻留期间进程停机（stopSignal 中止）：独立撤单宽限窗自动撤单并核对零成交，不遗留孤儿 ALO 挂单！
     scenario = 'normal';
+    cancelCalls = 0;
+    statusCalls = 0;
     holdDwell = true;
     dwellGate = new Promise<void>(resolve => { dwellEntered = resolve; });
     bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', probeType: 'far_alo_cancel', cancelDelayMs: 300, count: 1, intervalMs: 500, offsetBps: 300 });
@@ -1793,11 +1795,152 @@ test('Entropy 远价 ALO 挂撤测速全路径：正常链上拆解与校准、�
     holdDwell = false;
     await bencher.idle();
     const vShutdown = bencher.view();
-    assert.equal(vShutdown.history[0]!.probes[0]!.classification, 'unknown');
-    assert.equal(vShutdown.pending.length, 1);
-    assert.ok(bencher.liveBlock('entropy', 'NVDA'));
+    assert.ok(cancelCalls >= 1, '停服宽限窗必须执行 cancelByCloid 撤回在簿 ALO 单');
+    assert.ok(statusCalls >= 1, '停服撤单后必须执行 orderStatus 核对终态');
+    assert.equal(vShutdown.history[0]!.status, 'stopped');
+    assert.equal(vShutdown.history[0]!.probes[0]!.classification, 'ok');
+    assert.equal(vShutdown.pending.length, 0, '宽限窗内撤单并确认零成交后不应残留 pending');
+    assert.equal(bencher.liveBlock('entropy', 'NVDA'), null);
   } finally {
     ac.abort();
     store.close();
   }
+}));
+
+test('P1-8：ALO 停服撤单超时有界退出保留 pending；reconcile 透出活动挂单并支持 cancel=true 撤单结清与意外成交保护', () => withTempDir('tp-dex-bench-p1-8-', async dir => {
+  const store = openVarLighterStore(path.join(dir, VARLIGHTER_FILE));
+  const keys = setupKeys(dir);
+  let wall = T0;
+  let mono = 20_000;
+
+  // 1) 停服期间撤单挂起超过 shutdownCancelTimeoutMs：必须按有界超时退出、保留 pending 与 liveBlock
+  {
+    const ac = new AbortController();
+    let dwellEntered = () => {};
+    const dwellGate = new Promise<void>(resolve => { dwellEntered = resolve; });
+    let cancelSignalsAborted = 0;
+    const bencher = createOrderBencher({
+      store,
+      keys,
+      now: () => wall,
+      monoNow: () => mono,
+      log: () => {},
+      shutdownCancelTimeoutMs: 60,
+      fetchImpl: (async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { type?: string };
+        if (body.type === 'perpDexs') return Response.json([null, { name: 'io' }]);
+        if (body.type === 'userAbstraction') return Response.json('default');
+        return Response.json({});
+      }) as typeof fetch,
+      pause: async (ms, signal) => {
+        if (ms === 300) {
+          dwellEntered();
+          await new Promise<void>(resolve => {
+            if (signal.aborted) { resolve(); return; }
+            signal.addEventListener('abort', () => resolve(), { once: true });
+          });
+          return !signal.aborted;
+        }
+        return !signal.aborted;
+      },
+      trader: () => ({
+        async place() { return { kind: 'done', filledQty: 0, avgPrice: null, note: 'ok' }; },
+        async resolve() { return { kind: 'absent', reason: 'noop' }; },
+        async placeAlo() {
+          return { kind: 'resting', oid: 7001, note: '已挂入簿', sendAt: wall, ackAt: wall + 50, prepMs: 5, httpMs: 45, totalMs: 50, submitTransport: 'ws' };
+        },
+        async cancelByCloid(_req, signalFor) {
+          const sig = signalFor();
+          await new Promise<void>(resolve => {
+            if (sig.aborted) { cancelSignalsAborted++; resolve(); return; }
+            sig.addEventListener('abort', () => { cancelSignalsAborted++; resolve(); }, { once: true });
+          });
+          return { kind: 'unknown', reason: '撤单宽限超时' };
+        },
+        async queryOrderStatus() { return { kind: 'unknown', reason: '宽限已结束' }; },
+      }),
+      venueProblem: () => null,
+      markets: () => [MARKET_NVDA('entropy')],
+      market: () => MARKET_NVDA('entropy'),
+      quote: () => ({ bid: 182.1, ask: 182.2, at: wall - 500 }),
+      hasActivePosition: () => false,
+      entropyWsReady: () => true,
+      privateWsSubscribed: () => false,
+      stopped: () => false,
+      stopSignal: ac.signal,
+    });
+    bencher.start({ confirmed: true, venue: 'entropy', symbol: 'NVDA', probeType: 'far_alo_cancel', cancelDelayMs: 300, count: 1, intervalMs: 500, offsetBps: 300 });
+    await dwellGate;
+    ac.abort();
+    await bencher.idle();
+    const v = bencher.view();
+    assert.ok(cancelSignalsAborted >= 1, '撤单挂起必须被 shutdownCancelTimeoutMs 有界中止');
+    assert.equal(v.history[0]!.probes[0]!.classification, 'unknown');
+    assert.equal(v.pending.length, 1);
+    assert.ok(bencher.liveBlock('entropy', 'NVDA'));
+  }
+
+  // 2) 重启后 reconcile：活动挂单返回 409 order_still_open（透出「这笔单还挂着」）；带 cancel:true 后撤单并核对零成交结清
+  {
+    const ac = new AbortController();
+    let orderState: 'open' | 'canceled' | 'filled' = 'open';
+    let reconcileCancels = 0;
+    const bencher = createOrderBencher({
+      store,
+      keys,
+      now: () => wall,
+      monoNow: () => mono,
+      log: () => {},
+      fetchImpl: (async () => Response.json({})) as typeof fetch,
+      trader: () => ({
+        async place() { return { kind: 'done', filledQty: 0, avgPrice: null, note: 'ok' }; },
+        async resolve() {
+          if (orderState === 'open') return { kind: 'unknown', reason: '这笔单还挂着', active: true };
+          if (orderState === 'filled') return { kind: 'done', filledQty: 0.1, avgPrice: 176.6, note: '已成交' };
+          return { kind: 'done', filledQty: 0, avgPrice: null, note: '已撤单' };
+        },
+        async cancelByCloid() {
+          reconcileCancels++;
+          orderState = 'canceled';
+          return { kind: 'canceled', note: '已撤单' };
+        },
+        async queryOrderStatus(ord) {
+          if (orderState === 'open') {
+            return { kind: 'order', status: 'open', working: true, terminalCanceled: false, filledQty: 0, origQty: ord.qty, oid: 7001, placeChainAt: wall - 1000, statusChainAt: wall - 1000, note: 'open' };
+          }
+          if (orderState === 'filled') {
+            return { kind: 'order', status: 'filled', working: false, terminalCanceled: false, filledQty: ord.qty, origQty: ord.qty, oid: 7001, placeChainAt: wall - 1000, statusChainAt: wall - 100, note: 'filled' };
+          }
+          return { kind: 'order', status: 'canceled', working: false, terminalCanceled: true, filledQty: 0, origQty: ord.qty, oid: 7001, placeChainAt: wall - 1000, statusChainAt: wall - 100, note: 'canceled' };
+        },
+      }),
+      venueProblem: () => null,
+      markets: () => [MARKET_NVDA('entropy')],
+      market: () => MARKET_NVDA('entropy'),
+      quote: () => ({ bid: 182.1, ask: 182.2, at: wall - 500 }),
+      hasActivePosition: () => false,
+      entropyWsReady: () => true,
+      privateWsSubscribed: () => false,
+      stopped: () => false,
+      stopSignal: ac.signal,
+    });
+    const pending = bencher.view().pending[0]!;
+    assert.ok(pending);
+
+    // 仅查单：必须明确报 order_still_open 并透出「这笔单还挂着」，不静默吞掉
+    await assert.rejects(
+      () => bencher.reconcile({ venue: pending.venue, symbol: pending.symbol, clientId: pending.clientId }),
+      (err: unknown) => err instanceof OrderBenchError && err.status === 409 && err.code === 'order_still_open' && /这笔单还挂着/.test(err.message),
+    );
+    assert.equal(reconcileCancels, 0);
+    assert.equal(bencher.view().pending.length, 1);
+
+    // 带 cancel:true：执行撤单 + 终态复核，零成交自动结清并解除 liveBlock
+    const afterCancel = await bencher.reconcile({ venue: pending.venue, symbol: pending.symbol, clientId: pending.clientId, cancel: true });
+    assert.equal(reconcileCancels, 1);
+    assert.equal(afterCancel.pending.length, 0);
+    assert.equal(bencher.liveBlock('entropy', 'NVDA'), null);
+    ac.abort();
+  }
+  store.close();
 }));

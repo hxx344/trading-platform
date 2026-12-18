@@ -4,6 +4,7 @@ import { DEX_COMMAND_PATH, canonicalJson, formatDexCommandId, isDexCommandId, is
 import { TRADE_REQUEST_STATUS_PATH, type TradeRequestStatus } from '../../../src/trade-request.ts';
 import { api, ApiError } from '../api.ts';
 import { newRequestId } from '../shared/request-ids.ts';
+import { StepUpCancelledError } from '../shared/step-up-client.ts';
 import { VARLIGHTER_BASE } from './varlighter-form.ts';
 
 type Input = Record<string, unknown>;
@@ -117,25 +118,45 @@ export function dexCommandStatusUrl({ operation, requestId }: PendingDexCommand)
   return `${TRADE_REQUEST_STATUS_PATH}?${new URLSearchParams({ domain: 'dex', operation, requestId })}`;
 }
 
-export async function submitDexCommand(operation: DexOperation, body: object, timeoutMs?: number): Promise<Accepted> {
-  const { requestId, input } = dexPendingCommands.begin(operation, body);
+// P1-9：命中认证/CSRF/只读/二次校验门禁时请求在控制面网关已被拦截、从未转发至 DEX 执行器，
+// 应立即释放本地待核对槽位并向上抛出原始错误，避免用户取消二次校验或会话过期后被误锁。
+const PRE_DISPATCH_FORBIDDEN_CODES = new Set(['step_up_required', 'csrf', 'read_only']);
+
+function isPreDispatchAuthRejection(error: ApiError): boolean {
+  if (error.status === 401) return true;
+  if (error.status !== 403) return false;
+  const code = error.code ?? (error.body as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && PRE_DISPATCH_FORBIDDEN_CODES.has(code);
+}
+
+export async function submitDexCommand(
+  operation: DexOperation,
+  body: object,
+  timeoutMs?: number,
+  pending = dexPendingCommands,
+): Promise<Accepted> {
+  const { requestId, input } = pending.begin(operation, body);
   try {
     const result = await api<unknown>(`${VARLIGHTER_BASE}/${DEX_COMMAND_PATH}${operation}`, { body: { requestId, input }, timeoutMs });
     if (!isDexTradeStatus(result, operation, requestId) || result.state !== 'accepted') throw new Error('待核对 DEX 原请求');
-    dexPendingCommands.clear(requestId);
+    pending.clear(requestId);
     return result;
   } catch (error) {
+    if (error instanceof StepUpCancelledError) {
+      pending.clear(requestId);
+      throw error;
+    }
     if (error instanceof ApiError) {
       const evidence = error.body as { rejectedRequestId?: unknown; notSentRequestId?: unknown } | null;
-      if (evidence?.rejectedRequestId === requestId) {
-        dexPendingCommands.clear(requestId);
+      if (evidence?.rejectedRequestId === requestId || isPreDispatchAuthRejection(error)) {
+        pending.clear(requestId);
         throw error;
       }
       if (evidence?.notSentRequestId === requestId) throw new Error(`本次转发未派发，保留原编号 ${requestId} 供核对`);
     }
     throw new Error(`未取得 DEX 受理确认，请查询原编号 ${requestId}`);
   } finally {
-    dexPendingCommands.sent(requestId);
+    pending.sent(requestId);
   }
 }
 

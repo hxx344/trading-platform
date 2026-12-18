@@ -11,7 +11,7 @@ import { DEX_COMMANDS, dexCommandOperation, isDexCommandId, isDexTradeStatus } f
 export { DEX_PROTOCOL } from './protocol.ts';
 export type { DexAccountsState, DexPageAnswer, DexPageRequest, DexStatus, DexTokenPush } from './protocol.ts';
 
-const DEX_AGENT_CHECK_PATHS = new Set(['scalp/config', 'live/settings', 'live/keys', 'pair-mode', 'arb/config']);
+const DEX_AGENT_CHECK_PATHS = new Set(['scalp/config', 'live/settings', 'live/keys', 'pair-mode', 'arb/config', 'order-bench/reconcile']);
 export function pageTimeoutMs(input: Pick<DexPageRequest, 'method' | 'path'>): number {
   if (input.method !== 'POST') return DEX_READ_TIMEOUT_MS;
   if (input.path === 'backtest' || input.path === 'arb/backtest') return DEX_BACKTEST_TIMEOUT_MS;

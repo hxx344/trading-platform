@@ -4,6 +4,7 @@ import { useRef, useState } from 'react';
 import { Ban, Download, LoaderCircle, Pencil, Plus, RefreshCw, Save, X } from 'lucide-react';
 import { api } from '../api.ts';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
+import { readFailure } from '../live-resource.ts';
 import { useLiveResource } from '../use-live-resource.ts';
 import type { RebateAccountKey, RebateEntryView, RebateLedgerView, RebatePeriodView, RebateSource, RebateSourceView, RebateWriteResult } from '../../../src/varlighter/rebate-ledger.ts';
 import { Badge, Metric, stampText, useWrite } from './parts.tsx';
@@ -25,6 +26,7 @@ export function RebateLedgerPanel({ onExpired }: { onExpired: () => void }) {
   // 写入应答换到新选择（如刚保存的结算期）时，新路径的首次读取完成前先显示应答里的视图。
   const [staged, setStaged] = useState<{ path: string; view: RebateLedgerView } | null>(null);
   const data = resource.data ?? (staged?.path === path ? staged.view : null);
+  const failure = readFailure(resource);
   const write = useWrite();
   const [periodForm, setPeriodForm] = useState({ from: '', to: '' });
   const [editing, setEditing] = useState<Editing>(null);
@@ -93,8 +95,9 @@ export function RebateLedgerPanel({ onExpired }: { onExpired: () => void }) {
     </div>
     {write.message ? <div className="vl-actions vl-pause"><Callout tone={write.message.tone}>{write.message.text}</Callout></div> : null}
     {formError ? <div className="vl-actions vl-pause"><Callout tone="warning">{formError}</Callout></div> : null}
+    {data && failure ? <div className="vl-actions vl-pause"><Callout tone="warning" role="status">刷新返佣对账凭证失败：{failure}（停留在 {resource.receivedAt ? new Date(resource.receivedAt).toLocaleTimeString() : '—'}）</Callout></div> : null}
     {!data
-      ? resource.error ? <StatePanel kind="error" title="读取返佣对账凭证失败" detail={resource.error.message} /> : <StatePanel kind="loading" title="加载中…" />
+      ? failure ? <StatePanel kind="error" title="读取返佣对账凭证失败" detail={failure} /> : <StatePanel kind="loading" title="加载中…" />
       : !data.available
         ? <div className="vl-actions vl-pause"><Callout tone="error">返佣对账凭证暂不可用：{data.error ?? '表未建立'}</Callout></div>
         : !hash

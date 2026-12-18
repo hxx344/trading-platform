@@ -111,7 +111,7 @@ function setupNetEngineHarness(opts: {
   let fillScript: ((order: { venue: LiveVenue; coin?: string; side: 'buy' | 'sell'; qty: number; limit: number; reduceOnly: boolean; batch: boolean }) =>
     { kind?: 'done' | 'unknown'; filledQty?: number; avgPrice?: number; note?: string; reason?: string }) | null = null;
   let resolveScript: ((order: { clientId?: number; coin?: string; side: 'buy' | 'sell'; qty: number }) =>
-    { kind: 'done'; filledQty: number; avgPrice: number | null; note: string } | { kind: 'absent'; reason: string }) | null = null;
+    { kind: 'done'; filledQty: number; avgPrice: number | null; note: string } | { kind: 'absent'; reason: string } | { kind: 'unknown'; reason: string }) | null = null;
 
   const mkSocket = (): SocketLike => {
     const s: SocketLike = {
@@ -590,6 +590,8 @@ test('需求2 顺序链路 & 异常：未跨零强制 hedgeReduceOnly=true、同
   const hGuard = setupNetEngineHarness({ profile: 'l2_band', clipUsd: 60, maxPairNotionalUsd: 200, marginUsedPct: 10, l2ShortVolMult: 0 });
   t.after(() => hGuard.close());
   await hGuard.start();
+  // P0-2 fail-closed：首轮保证金评估完成（10% normal）后才允许开新仓
+  await hGuard.engine.guardianTick();
   hGuard.clock += 5_000;
   hGuard.pushL2Symbol('NVDA', [[100.10, 1.0]], [[100.12, 1.0]], [[99.98, 1.0]], [[100.00, 1.0]]);
   await hGuard.engine.live()!.idle();
@@ -641,10 +643,11 @@ test('需求2 顺序链路 & 异常：未跨零强制 hedgeReduceOnly=true、同
     'MarginGuardian 跳过 closingBy 锁定中的瞬态切片',
   );
 
-  // 崩溃重启并越过 POSITION_CHECK_MS -> recoverFromAccount 自动还原 1.5 并晋升 P_new=0.5！
+  // 崩溃重启且查单持续超时（unknown）并越过 ORDER_EXPIRY_MS.entropy（60s，P1-7）-> recoverFromAccount 自动还原 1.5 并晋升 P_new=0.5！
   hCrash.fillScript = null;
+  hCrash.resolveScript = () => ({ kind: 'unknown', reason: 'query_timeout' });
   await hCrash.restart();
-  hCrash.clock += 25_000;
+  hCrash.clock += 65_000;
   await hCrash.engine.refreshAccounts(() => new AbortController().signal);
   hCrash.engine.live()!.tick();
   await hCrash.engine.live()!.idle();
@@ -678,8 +681,9 @@ test('需求2 顺序链路 & 异常：未跨零强制 hedgeReduceOnly=true、同
     'slotA 已先落盘且 A 不重查，仅保留 slotB pendingB');
 
   hCrash2.fillScript = null;
+  hCrash2.resolveScript = () => ({ kind: 'unknown', reason: 'query_timeout' });
   await hCrash2.restart();
-  hCrash2.clock += 25_000;
+  hCrash2.clock += 65_000;
   await hCrash2.engine.refreshAccounts(() => new AbortController().signal);
   hCrash2.engine.live()!.tick();
   await hCrash2.engine.live()!.idle();

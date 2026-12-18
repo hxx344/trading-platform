@@ -23,6 +23,7 @@ import {
   parseMakerConfigForm,
   parseMakerTelemetryView,
   parseMakerView,
+  sameMakerConfigForm,
 } from '../src/varlighter/varlighter-maker-form.ts';
 
 test('前端参数边界常量与后端 maker-types.ts 严格一致', () => {
@@ -81,6 +82,67 @@ test('mergeMakerServerIntoDraft 保护脏草稿不被后台刷新覆盖', () => 
   const d2 = mergeMakerServerIntoDraft(edited, cfg2, []);
   assert.equal(d2.diverged, true);
   assert.equal(d2.form.paper.simPlaceLatencyMs, '650');
+});
+
+test('P1-12：mergeMakerServerIntoDraft 在 cfg 未变或脏草稿下无损回填晚到候选标的，且不触发误 diverged', () => {
+  const makeCand = (pairKey, symbol) => ({
+    pairKey,
+    symbol,
+    config: { ...DEFAULT_MAKER_PAIR, enabled: false, notionalUsd: 200 },
+  });
+  const candA = makeCand('lighter:NVDA|entropy:NVDA', 'NVDA');
+  const candB = makeCand('lighter:AAPL|entropy:AAPL', 'AAPL');
+  const candC = makeCand('lighter:TSLA|entropy:TSLA', 'TSLA');
+  const cfg = { ...DEFAULT_MAKER_CONFIG, pairs: {} };
+
+  // 1) 初始候选为空，随后 cfg 未变但新候选晚到 -> onSameServer 同时补齐 base 与 form，不脏不 diverged
+  const d0 = mergeMakerServerIntoDraft(null, cfg, []);
+  assert.deepEqual(Object.keys(d0.form.pairs), []);
+  const d1 = mergeMakerServerIntoDraft(d0, cfg, [candA]);
+  assert.equal(d1.diverged, false);
+  assert.equal(sameMakerConfigForm(d1.form, d1.base), true);
+  assert.equal(d1.form.pairs[candA.pairKey]?.notionalUsd, '200');
+  assert.equal(d1.base.pairs[candA.pairKey]?.notionalUsd, '200');
+
+  // 2) 无新候选且 cfg 未变 -> 返回原引用避免无效重渲染
+  assert.equal(mergeMakerServerIntoDraft(d1, cfg, [candA]), d1);
+
+  // 3) 用户已编辑 candA（脏草稿），cfg 未变时 candB 晚到 -> 保留用户编辑，补齐 candB 到 base 与 form，不误设 diverged
+  const dirty = {
+    ...d1,
+    form: {
+      ...d1.form,
+      pairs: {
+        ...d1.form.pairs,
+        [candA.pairKey]: { ...d1.form.pairs[candA.pairKey], notionalUsd: '450' },
+      },
+    },
+  };
+  const d2 = mergeMakerServerIntoDraft(dirty, cfg, [candA, candB]);
+  assert.equal(d2.diverged, false);
+  assert.equal(d2.form.pairs[candA.pairKey]?.notionalUsd, '450', '不得覆盖用户对已有标的的未保存编辑');
+  assert.equal(d2.form.pairs[candB.pairKey]?.notionalUsd, '200', '晚到候选须补齐到 form');
+  assert.equal(d2.base.pairs[candB.pairKey]?.notionalUsd, '200', '晚到候选须补齐到 base');
+  assert.equal(sameMakerConfigForm(d2.form, d2.base), false, '仅因用户编辑 candA 仍保持 dirty');
+
+  // 4) 用户脏草稿期间服务端 cfg 变更且同时出现新候选 candC（顺序倒置）-> patchDirtyForm 补齐 candC，保留用户编辑并标记 diverged
+  const cfgChanged = { ...cfg, limits: { ...cfg.limits, maxOpen: 5 } };
+  const d3 = mergeMakerServerIntoDraft(d2, cfgChanged, [candC, candB, candA]);
+  assert.equal(d3.diverged, true);
+  assert.equal(d3.form.pairs[candA.pairKey]?.notionalUsd, '450');
+  assert.equal(d3.form.pairs[candC.pairKey]?.notionalUsd, '200');
+  assert.equal(d3.base.limits.maxOpen, '5');
+
+  // 5) sameMakerConfigForm 对 pairs 键顺序不敏感
+  const reordered = {
+    ...d3.base,
+    pairs: {
+      [candA.pairKey]: d3.base.pairs[candA.pairKey],
+      [candB.pairKey]: d3.base.pairs[candB.pairKey],
+      [candC.pairKey]: d3.base.pairs[candC.pairKey],
+    },
+  };
+  assert.equal(sameMakerConfigForm(d3.base, reordered), true);
 });
 
 test('遥测 URL、视图解析与漏斗/Markout/滑点格式化', () => {

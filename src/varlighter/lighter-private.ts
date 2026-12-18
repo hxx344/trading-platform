@@ -3,7 +3,7 @@
 // 严格脱敏：任何错误文案、日志与视图状态均不带 auth token、私钥与账户索引（L207）；不使用 AbortSignal.any（L206）。
 import { LIGHTER_ENDPOINTS, type Connect, type SocketLike } from './feeds.ts';
 import type { LighterSigner } from './lighter-signer.ts';
-import { AUTH_RENEW_MS, AUTH_TTL_SEC, lighterFinal, scrub, type OrderOutcome } from './orders.ts';
+import { AUTH_RENEW_MS, AUTH_TTL_SEC, isLighterClientRejectCode, lighterFinal, scrub, type OrderOutcome } from './orders.ts';
 
 export type LighterPrivateVenue = 'lighter' | 'rh';
 
@@ -32,6 +32,9 @@ export type LighterWsSendResult =
 export interface PrivateOrderEvent {
   clientId: number;
   marketId: number | null;
+  ownerAccountIndex: number | null;
+  isAsk: boolean | null;
+  initialBaseAmount: number | null;
   outcome: Extract<OrderOutcome, { kind: 'done' }> & { confirmAt: number; confirmSource: 'ws' };
   confirmAt: number;
 }
@@ -54,6 +57,7 @@ export interface LighterPrivateOptions {
 const PING_MS = 25_000;
 const SILENCE_MS = 60_000;
 const CONNECT_TIMEOUT_MS = 15_000;
+const SUBSCRIBE_TIMEOUT_MS = 15_000;
 const RETRY_MIN_MS = 1_000;
 const RETRY_MAX_MS = 30_000;
 const RECENT_MAX = 200;
@@ -89,6 +93,7 @@ export class LighterPrivateStream {
   private closed = false;
   private attempt = 0;
   private connectingAt: number | null = null;
+  private subscribeRequestedAt: number | null = null;
   private lastPingAt: number | null = null;
   private subscribedAt: number | null = null;
   private auth: { token: string; at: number } | null = null;
@@ -173,6 +178,7 @@ export class LighterPrivateStream {
       this.state.connected = true;
       this.state.connectedAt = time;
       this.state.lastMessageAt = time;
+      this.subscribeRequestedAt = time;
       this.attempt = 0;
       void this.subscribeSocket(socket);
     };
@@ -206,11 +212,10 @@ export class LighterPrivateStream {
     this.auth = null;
   }
 
-  /** 发单前提前登记 waiter，避免 sendTx HTTP 往返期间推送已到但错过事件。 */
+  /** 发单前提前登记 waiter，仅接收发单后到达的 WS 推送，不命中发单前已存在的 recent 历史事件（L093/L212）。 */
   prepareWait(clientId: number): LighterOrderWaiter {
-    const pre = this.recent.get(clientId) ?? null;
-    const entry: PendingWait = { clientId, event: pre, wake: null, settled: pre !== null };
-    if (!pre) this.waiters.set(clientId, entry);
+    const entry: PendingWait = { clientId, event: null, wake: null, settled: false };
+    this.waiters.set(clientId, entry);
 
     const cancel = () => {
       entry.settled = true;
@@ -221,7 +226,7 @@ export class LighterPrivateStream {
     };
 
     const wait = async (waitMs: number, signalFor: () => AbortSignal): Promise<PrivateOrderEvent | null> => {
-      const early = entry.event ?? this.recent.get(clientId);
+      const early = entry.event;
       if (early) {
         cancel();
         this.state.wsHits++;
@@ -256,7 +261,7 @@ export class LighterPrivateStream {
           // 注册瞬间可能已被回调唤醒，立即再核对一遍。
           if (entry.event || entry.settled || !this.isSubscribed() || signal.aborted) finish();
         });
-        hit = entry.event ?? this.recent.get(clientId) ?? null;
+        hit = entry.event ?? null;
       } finally {
         cancel();
       }
@@ -360,7 +365,9 @@ export class LighterPrivateStream {
         ? this.auth.token
         : await this.getToken(forceRefresh);
       if (this.socket !== socket || this.closed || socket.readyState !== 1) return;
-      this.subscribedAt = this.now();
+      const nowAt = this.now();
+      this.subscribedAt = nowAt;
+      this.subscribeRequestedAt ??= nowAt;
       socket.send(JSON.stringify({
         type: 'subscribe',
         channel: `account_all_orders/${this.options.accountIndex}`,
@@ -396,6 +403,10 @@ export class LighterPrivateStream {
       this.drop('连接超时');
       return;
     }
+    if (this.state.connected && !this.state.subscribed && this.subscribeRequestedAt !== null && time - this.subscribeRequestedAt > SUBSCRIBE_TIMEOUT_MS) {
+      this.drop('私有流订阅超时，准备重连');
+      return;
+    }
     if (this.state.connected && time - (this.lastPingAt ?? 0) >= PING_MS) {
       this.lastPingAt = time;
       this.send({ type: 'ping' });
@@ -403,10 +414,11 @@ export class LighterPrivateStream {
     if (this.state.connected && this.state.subscribed && this.subscribedAt !== null && time - this.subscribedAt >= AUTH_RENEW_MS) {
       this.state.subscribed = false;
       this.subscribedAt = time;
+      this.subscribeRequestedAt = time;
       const socket = this.socket;
       if (socket) {
         this.send({ type: 'unsubscribe', channel: `account_all_orders/${this.options.accountIndex}` });
-        void this.subscribeSocket(socket, true);
+        if (this.socket === socket) void this.subscribeSocket(socket, true);
       }
     }
   }
@@ -456,7 +468,9 @@ export class LighterPrivateStream {
         entry.resolve({ kind: 'unknown', reason: cleanMsg || 'WS 下单不被支持' });
         return;
       }
-      if (code !== null && code !== 408 && code !== 499 && ((code >= 20_000 && code < 29_000) || (code >= 400 && code < 500))) {
+      const hasTxHash = (typeof parsed.tx_hash === 'string' && parsed.tx_hash.trim() !== '')
+        || (dataObj !== null && typeof dataObj.tx_hash === 'string' && dataObj.tx_hash.trim() !== '');
+      if (code !== null && isLighterClientRejectCode(code) && !hasTxHash) {
         entry.resolve({ kind: 'rejected', code, message: cleanMsg });
         return;
       }
@@ -470,6 +484,8 @@ export class LighterPrivateStream {
         this.auth = null;
         this.state.subscribed = false;
         this.drop('私有流鉴权失败，准备重连');
+      } else if (!this.state.subscribed) {
+        this.drop('私有流订阅失败，准备重连');
       }
       return;
     }
@@ -478,7 +494,8 @@ export class LighterPrivateStream {
       if (channel !== `account_all_orders:${this.options.accountIndex}` && channel !== `account_all_orders/${this.options.accountIndex}`) return;
       if (type === 'subscribed/account_all_orders') {
         this.state.subscribed = true;
-        this.subscribedAt ??= time;
+        this.subscribedAt = time;
+        this.subscribeRequestedAt = null;
         this.state.lastError = null;
       }
       const rawOrders = parsed.orders;
@@ -489,14 +506,21 @@ export class LighterPrivateStream {
           if (!isRecord(row) || !lighterFinal(row.status)) continue;
           const groupMarket = numberOf(key), rowMarket = numberOf(row.market_index);
           if (groupMarket !== null && rowMarket !== null && rowMarket !== groupMarket) continue;
-          if (row.owner_account_index !== undefined && numberOf(row.owner_account_index) !== this.options.accountIndex) continue;
+          const ownerAccountIndex = numberOf(row.owner_account_index);
+          if (row.owner_account_index !== undefined && ownerAccountIndex !== this.options.accountIndex) continue;
+          const isAsk = typeof row.is_ask === 'boolean' ? row.is_ask : null;
+          const initialBaseAmount = numberOf(row.initial_base_amount);
           const clientId = numberOf(row.client_order_index);
           const filled = numberOf(row.filled_base_amount);
           const quote = numberOf(row.filled_quote_amount);
           if (clientId === null || !Number.isSafeInteger(clientId) || clientId <= 0) continue;
           if (filled === null || filled < 0) continue;
           const event: PrivateOrderEvent = {
-            clientId, marketId: rowMarket ?? groupMarket,
+            clientId,
+            marketId: rowMarket ?? groupMarket,
+            ownerAccountIndex,
+            isAsk,
+            initialBaseAmount,
             confirmAt: time,
             outcome: {
               kind: 'done',
@@ -550,6 +574,7 @@ export class LighterPrivateStream {
     this.state.connected = false;
     this.state.subscribed = false;
     this.connectingAt = null;
+    this.subscribeRequestedAt = null;
     this.subscribedAt = null;
     if (reason) {
       this.state.lastError = this.cleanText(reason);

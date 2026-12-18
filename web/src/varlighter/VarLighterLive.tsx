@@ -5,6 +5,7 @@ import { Download, KeyRound, LoaderCircle, Play, RefreshCw, Save, Trash2, X } fr
 import { ApiError, api } from '../api.ts';
 import { dexCommand } from './dex-trade-requests.ts';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
+import { readFailure } from '../live-resource.ts';
 import { useLiveResource } from '../use-live-resource.ts';
 import type { LiveExecSettings, LivePosition, LiveState } from '../../../src/varlighter/live.ts';
 import type { EntropyCostAccountFilter, EntropyCostView, LiveView, StateView } from '../../../src/varlighter/views.ts';
@@ -44,16 +45,22 @@ export function VarLighterLive({ part, stateView, onStateChanged, onExpired }: {
   const live = useLiveResource<LiveView>(LIVE_PATH, { intervalMs: part === 'live' ? 5_000 : 30_000, timeoutMs: 15_000, onExpired });
   const [statsOpen, setStatsOpen] = useState(false);
   const data = live.data;
+  const failure = readFailure(live);
+  const liveReady = live.status === 'ready';
   if (!data) return <section className="panel" aria-label={part === 'live' ? '实盘' : '下单凭据'}>
     <div className="panel-heading"><h2>{part === 'live' ? '实盘' : '下单凭据'}</h2></div>
-    {live.error ? <StatePanel kind="error" title="读取实盘状态失败" detail={live.error.message} /> : <StatePanel kind="loading" title="加载中…" />}
+    {failure ? <StatePanel kind="error" title="读取实盘状态失败" detail={failure} /> : <StatePanel kind="loading" title="加载中…" />}
   </section>;
   const refresh = async () => { await Promise.all([live.refresh(), onStateChanged?.() ?? Promise.resolve()]); };
-  if (part === 'keys') return <KeysPanel view={data} onChanged={refresh} />;
+  if (part === 'keys') return <>
+    {failure ? <Callout tone="warning" role="status">凭据状态刷新失败：{failure}（停留在 {live.receivedAt ? new Date(live.receivedAt).toLocaleTimeString() : '—'}）</Callout> : null}
+    <KeysPanel view={data} onChanged={refresh} />
+  </>;
   const traded = tradedPositions(data);
   return <>
-    {data.halt ? <ResumeBar view={data} onChanged={refresh} /> : null}
-    <SwitchPanel stateView={stateView} view={data} onChanged={refresh} />
+    {failure ? <Callout tone="warning" role="status">实盘状态刷新失败：{failure}（停留在 {live.receivedAt ? new Date(live.receivedAt).toLocaleTimeString() : '—'}；开仓与设置变更已暂停，关闭实盘、停用配对与手动平仓仍可用）</Callout> : null}
+    {data.halt ? <ResumeBar view={data} liveReady={liveReady} onChanged={refresh} /> : null}
+    <SwitchPanel stateView={stateView} view={data} liveReady={liveReady} onChanged={refresh} />
     <PositionsPanel view={data} onChanged={refresh} />
     <TradesPanel view={data} traded={traded} />
     <section className="panel" aria-label="更多统计">
@@ -70,29 +77,39 @@ export function VarLighterLive({ part, stateView, onStateChanged, onExpired }: {
   </>;
 }
 
-function ResumeBar({ view, onChanged }: { view: LiveView; onChanged: () => Promise<void> }) {
+function ResumeBar({ view, liveReady, onChanged }: { view: LiveView; liveReady: boolean; onChanged: () => Promise<void> }) {
   const haltRef = useRef(view.halt);
   haltRef.current = view.halt;
+  const liveReadyRef = useRef(liveReady);
+  liveReadyRef.current = liveReady;
   const write = useGuardedWrite();
   const resume = () => write.confirmAndRun({
     key: 'resume',
-    canRun: () => Boolean(haltRef.current),
+    canRun: () => Boolean(haltRef.current) && liveReadyRef.current,
     confirm: { message: '确认已在交易所核对过账户持仓，恢复实盘开仓？', title: '恢复实盘开仓', confirmLabel: '确认恢复', tone: 'danger' },
-    afterConfirm: () => Boolean(haltRef.current),
+    afterConfirm: () => {
+      if (!liveReadyRef.current) {
+        void write.dialog.alert('实盘状态当前未就绪或刷新失败，已取消恢复，请等待刷新成功后再试', { title: '数据未就绪', tone: 'warning' });
+        return false;
+      }
+      return Boolean(haltRef.current);
+    },
     send: () => dexCommand('live-resume', {}),
     done: () => { void onChanged(); return '实盘已恢复'; },
   });
   return <Callout tone="error">实盘已停止，不再开新仓：{view.halt}
-    <div className="vl-live-inline"><button type="button" className="button secondary" disabled={write.busy !== null} onClick={() => void resume()}>{write.busy ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}核对后恢复</button>
+    <div className="vl-live-inline"><button type="button" className="button secondary" disabled={write.busy !== null || !liveReady} onClick={() => void resume()}>{write.busy ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}核对后恢复</button>
       {write.message ? <span className={write.message.tone === 'success' ? 'muted' : 'vl-down'}>{write.message.text}</span> : null}</div>
   </Callout>;
 }
 
 /** 总开关、当前实盘配对摘要与限额/执行参数：配对启停已在「价差总览」统一联动。 */
-function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; view: LiveView; onChanged: () => Promise<void> }) {
+function SwitchPanel({ stateView, view, liveReady, onChanged }: { stateView?: StateView; view: LiveView; liveReady: boolean; onChanged: () => Promise<void> }) {
   const write = useGuardedWrite();
   const stateViewRef = useRef(stateView);
   stateViewRef.current = stateView;
+  const liveReadyRef = useRef(liveReady);
+  liveReadyRef.current = liveReady;
   const saved = view.settings;
   const savedExec: LiveExecSettings = view.exec;
   const savedText = JSON.stringify({ limits: saved.limits, exec: savedExec });
@@ -149,9 +166,10 @@ function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; vi
     await onChanged().catch(() => {});
   };
   const send = (body: Record<string, unknown>, done: string) => { void write.run('settings', () => postSettings(body), () => done); };
-  const save = (done: string) => { if (parsed.ok && parsedExec.ok) send({ limits: parsed.value, exec: parsedExec.value }, done); };
+  const save = (done: string) => { if (liveReadyRef.current && parsed.ok && parsedExec.ok) send({ limits: parsed.value, exec: parsedExec.value }, done); };
   const changePairMode = (key: string, mode: 'off' | 'normal' | 'adaptive', done: string, label?: string) => {
     if (write.busyRef.current !== null) return;
+    if (mode !== 'off' && !liveReadyRef.current) return;
     const baseRevision = stateViewRef.current?.settings.revision;
     const liveOnBefore = savedOnRef.current;
     const stateRow = mode !== 'off' ? stateViewRef.current?.rows.find(r => r.key === key) : undefined;
@@ -169,6 +187,10 @@ function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; vi
       key: `mode:${key}`,
       confirm: confirmOpts ? { message: confirmOpts.message, title: confirmOpts.title, confirmLabel: confirmOpts.confirmLabel, tone: confirmOpts.tone } : undefined,
       afterConfirm: () => {
+        if (mode !== 'off' && !liveReadyRef.current) {
+          void write.dialog.alert('实盘状态在确认期间已离线或刷新失败，已取消操作，请等待刷新成功后再试', { title: '数据未就绪', tone: 'warning' });
+          return false;
+        }
         if (savedOnRef.current === liveOnBefore) return true;
         void write.dialog.alert('实盘总开关状态在确认期间已变化，请核对后再试', { title: '状态已变更', tone: 'warning' });
         return false;
@@ -184,7 +206,7 @@ function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; vi
     });
   };
   const clearOrphans = () => {
-    if (!catalogReady || write.busyRef.current !== null) return;
+    if (!liveReadyRef.current || !catalogReady || write.busyRef.current !== null) return;
     const keysBefore = [...activePairKeysRef.current];
     void write.confirmAndRun({
       key: 'settings',
@@ -195,6 +217,10 @@ function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; vi
         tone: 'default',
       },
       afterConfirm: () => {
+        if (!liveReadyRef.current) {
+          void write.dialog.alert('实盘状态在确认期间已离线或刷新失败，已取消清理，请等待刷新成功后再试', { title: '数据未就绪', tone: 'warning' });
+          return false;
+        }
         if (JSON.stringify(keysBefore) === JSON.stringify(activePairKeysRef.current)) return true;
         void write.dialog.alert('生效实盘配对在确认期间已更新，已取消清理，请核对后再试', { title: '配置已变更', tone: 'warning' });
         return false;
@@ -205,7 +231,7 @@ function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; vi
   };
   const turnOn = () => {
     const activeKeys = activePairKeysRef.current;
-    if (!activeKeys.length || !parsed.ok || !parsedExec.ok || write.busyRef.current !== null) return;
+    if (!liveReadyRef.current || !activeKeys.length || !parsed.ok || !parsedExec.ok || write.busyRef.current !== null) return;
     const confirmedPairs = [...activeKeys], confirmedLimits = parsed.value, confirmedExec = parsedExec.value;
     const samePairs = (a: readonly string[], b: readonly string[]) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
     const lines = active.map(item => `${item.symbol}（${venueShort(item.a.venue)}↔${venueShort(item.b.venue)}·${item.mode === 'adaptive' ? '自适应' : '普通'}）`).join('、');
@@ -219,6 +245,10 @@ function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; vi
         tone: 'danger',
       },
       afterConfirm: () => {
+        if (!liveReadyRef.current) {
+          void write.dialog.alert('实盘状态在确认期间已离线或刷新失败，已取消打开，请等待刷新成功后再试', { title: '数据未就绪', tone: 'warning' });
+          return false;
+        }
         if (savedOnRef.current) return false;
         const latestPairs = activePairKeysRef.current, latestParsed = parsedRef.current, latestExec = parsedExecRef.current;
         if (!latestParsed.ok || !latestExec.ok || !samePairs(latestPairs, confirmedPairs) || JSON.stringify(latestParsed.value) !== JSON.stringify(confirmedLimits) || JSON.stringify(latestExec.value) !== JSON.stringify(confirmedExec)) {
@@ -244,8 +274,8 @@ function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; vi
       {saved.on ? view.halt ? <Badge tone="bad">已停止</Badge> : <Badge tone="ok">实盘运行中</Badge> : <Badge tone="warn">实盘关闭</Badge>}
       {saved.on
         ? <button type="button" className="button secondary" disabled={write.busy !== null} onClick={() => send({ on: false }, '实盘已关闭：不再开新仓，已有实盘持仓仍按策略平仓')}>关闭实盘</button>
-        : <button type="button" className="button primary" disabled={write.busy !== null || !parsed.ok || !parsedExec.ok || !active.length} onClick={() => void turnOn()}><Play size={14} aria-hidden="true" />打开实盘</button>}
-      <span className="muted">{saved.on ? '关闭只停开新仓，已有实盘持仓照常按策略平仓' : active.length ? '打开前先确认两边账户有足够保证金' : '先在「总览」启用至少一个双行情流配对'}</span>
+        : <button type="button" className="button primary" disabled={write.busy !== null || !liveReady || !parsed.ok || !parsedExec.ok || !active.length} onClick={() => void turnOn()}><Play size={14} aria-hidden="true" />打开实盘</button>}
+      <span className="muted">{saved.on ? '关闭只停开新仓，已有实盘持仓照常按策略平仓' : !liveReady ? '实盘状态未就绪，请等待刷新成功后再打开' : active.length ? '打开前先确认两边账户有足够保证金' : '先在「总览」启用至少一个双行情流配对'}</span>
     </div>
     <section className="vl-metrics" aria-label="实盘汇总">
       <Metric label="实盘累计净盈亏" value={signedUsd(view.totals.netUsd)} tone={tone(view.totals.netUsd)} foot={`${view.totals.trades} 笔，胜率 ${view.totals.trades ? percent(view.totals.wins / view.totals.trades) : '—'}`} />
@@ -280,7 +310,7 @@ function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; vi
     {legacyUnlinked.length ? <div className="vl-actions vl-pause"><Callout tone="warning">
       检测到旧版配置中有 {legacyUnlinked.length} 个已启用策略的双行情流配对尚未纳入实盘白名单（不会开实盘单）：
       <div className="vl-live-inline">
-        {legacyUnlinked.map(item => <button key={item.key} type="button" className="button secondary" disabled={write.busy !== null} onClick={() => void changePairMode(item.key, item.mode, `${item.symbol}（${venueShort(item.a.venue)}↔${venueShort(item.b.venue)}）已纳入实盘白名单`, `${item.symbol}（${venueShort(item.a.venue)}↔${venueShort(item.b.venue)}）`)}>
+        {legacyUnlinked.map(item => <button key={item.key} type="button" className="button secondary" disabled={write.busy !== null || !liveReady} onClick={() => void changePairMode(item.key, item.mode, `${item.symbol}（${venueShort(item.a.venue)}↔${venueShort(item.b.venue)}）已纳入实盘白名单`, `${item.symbol}（${venueShort(item.a.venue)}↔${venueShort(item.b.venue)}）`)}>
           纳入实盘：{item.symbol}（{venueShort(item.a.venue)}↔{venueShort(item.b.venue)}）
         </button>)}
       </div>
@@ -288,7 +318,7 @@ function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; vi
     {catalogReady && legacyOrphanKeys.length ? <div className="vl-actions vl-pause"><Callout tone="info">
       检测到 {legacyOrphanKeys.length} 个未启用策略或已不在目录中的遗留实盘白名单项（{legacyOrphanKeys.map(k => `${pairLabel(k).symbol}（${pairLabel(k).short}）`).join('、')}）。
       <div className="vl-live-inline">
-        <button type="button" className="button secondary" disabled={write.busy !== null} onClick={() => void clearOrphans()}>清理无效白名单</button>
+        <button type="button" className="button secondary" disabled={write.busy !== null || !liveReady} onClick={() => void clearOrphans()}>清理无效白名单</button>
       </div>
     </Callout></div> : null}
     <details className="vl-help" open={paramsOpen} onToggle={event => setParamsOpen(event.currentTarget.open)}>
@@ -323,7 +353,7 @@ function SwitchPanel({ stateView, view, onChanged }: { stateView?: StateView; vi
     </details>
     <div className="vl-actions">
       {diverged && dirty ? <Callout tone="warning" role="status" action={{ label: '放弃修改，载入服务器设置', onClick: loadServer }}>服务器上的实盘设置已更新，这里的修改还没保存；保存会以这里为准。</Callout> : null}
-      <button type="button" className="button primary" disabled={!parsed.ok || !parsedExec.ok || !dirty || write.busy !== null} onClick={() => save('实盘限额与执行参数已保存')}>{write.busy === 'settings' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Save size={14} aria-hidden="true" />}保存限额与执行参数</button>
+      <button type="button" className="button primary" disabled={!liveReady || !parsed.ok || !parsedExec.ok || !dirty || write.busy !== null} onClick={() => save('实盘限额与执行参数已保存')}>{write.busy === 'settings' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Save size={14} aria-hidden="true" />}保存限额与执行参数</button>
       {!parsed.ok ? <Callout tone="warning" role="status">{parsed.error}</Callout> : !parsedExec.ok ? <Callout tone="warning" role="status">{parsedExec.error}</Callout> : null}
     </div>
     <p className="vl-note">实盘只用专门的账户：这些账户上不要手动开仓，也不要让别的程序交易，否则持仓对不上会自动停止。第二腿在等待时限内重试后仍没补齐时，第一腿多出的部分会反向平掉（记一次单腿）；同一配对连续两次单腿会暂停该配对。</p>
@@ -644,6 +674,7 @@ function EntropyCostPanel({ onExpired }: { onExpired: () => void }) {
   }, [range, account, mountNow]);
   const resource = useLiveResource<EntropyCostView>(path, { intervalMs: 30_000, timeoutMs: 15_000, onExpired });
   const data = resource.data;
+  const failure = readFailure(resource);
   const write = useWrite();
   const [payoutHype, setPayoutHype] = useState('');
   const [payoutPrice, setPayoutPrice] = useState('');
@@ -724,10 +755,11 @@ function EntropyCostPanel({ onExpired }: { onExpired: () => void }) {
       </button>
     </div>
     {write.message ? <div className="vl-actions vl-pause"><Callout tone={write.message.tone}>{write.message.text}</Callout></div> : null}
+    {data && failure ? <div className="vl-actions vl-pause"><Callout tone="warning" role="status">刷新 Entropy 成本记录失败：{failure}（停留在 {resource.receivedAt ? new Date(resource.receivedAt).toLocaleTimeString() : '—'}）</Callout></div> : null}
     {data?.sync.error ? <div className="vl-actions"><Callout tone="warning">最近采集异常：{data.sync.error}</Callout></div> : null}
     {data?.sync.incomplete ? <div className="vl-actions"><Callout tone="warning">本次同步达到请求上限或窗口未拉全，可点「立即同步」继续补齐。</Callout></div> : null}
     {!data
-      ? resource.error ? <StatePanel kind="error" title="读取 Entropy 成本记录失败" detail={resource.error.message} /> : <StatePanel kind="loading" title="加载中…" />
+      ? failure ? <StatePanel kind="error" title="读取 Entropy 成本记录失败" detail={failure} /> : <StatePanel kind="loading" title="加载中…" />
       : !data.configured
         ? <>
           <TableEmpty>{account === 'entropy_scalp'

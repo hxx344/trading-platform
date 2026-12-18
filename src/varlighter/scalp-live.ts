@@ -8,7 +8,7 @@ import { isSeparateHlMode, type AccountSnapshot } from './accounts.ts';
 import { ENTROPY_MAX_REBATE_RATE } from './entropy-cost.ts';
 import type { EntropyExecStatus } from './entropy-exec.ts';
 import { LiveError, SKIP_EVENT_MS, type LiveAlert, type LiveBlock, type LiveStore } from './live.ts';
-import { freshAccountAt, PositionMismatchTracker, type PositionMismatch } from './live-recovery.ts';
+import { freshAccountAt, isAccountRecoveryBlocked, PositionMismatchTracker, type PositionMismatch } from './live-recovery.ts';
 import { accountHashOf, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
 import { IDENTITY_MAX_GAP_BPS, type LegInfo, type LiveVenue, type MarketSpec } from './model.ts';
 import { ORDER_EXPIRY_MS, cloidOf, scrub, type OrderConfirmSource, type OrderOutcome, type OrderSubmitTransport, type ResolveOutcome, type VenueOrder, type VenueTrader } from './orders.ts';
@@ -589,22 +589,26 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
       history: Boolean(keys.history || dirtyKeys.history),
       summary: Boolean(keys.summary || dirtyKeys.summary),
     };
-    if (!req.runtime && !req.active && !req.history && !req.summary) return true;
+    if (!command && !req.runtime && !req.active && !req.history && !req.summary) return true;
     const withOpenMisses = dirtyKeys.openMisses;
-    try {
-      const write = () => {
-        if (withOpenMisses) saveStateDirect(SCALP_LIVE_OPEN_MISSES_KEY, openMisses, at);
-        if (req.runtime) saveStateDirect(SCALP_LIVE_RUNTIME_KEY, runtime, at);
-        if (req.active) saveStateDirect(SCALP_LIVE_ACTIVE_KEY, activeList(), at);
-        if (req.history) saveStateDirect(SCALP_LIVE_HISTORY_KEY, history, at);
-        if (req.summary) saveStateDirect(SCALP_LIVE_SUMMARY_KEY, summary, at);
-      };
-      writeDexChange(command, reference, () => store.writeLiveTransaction(write));
+    const write = () => {
+      if (withOpenMisses) saveStateDirect(SCALP_LIVE_OPEN_MISSES_KEY, openMisses, at);
+      if (req.runtime) saveStateDirect(SCALP_LIVE_RUNTIME_KEY, runtime, at);
+      if (req.active) saveStateDirect(SCALP_LIVE_ACTIVE_KEY, activeList(), at);
+      if (req.history) saveStateDirect(SCALP_LIVE_HISTORY_KEY, history, at);
+      if (req.summary) saveStateDirect(SCALP_LIVE_SUMMARY_KEY, summary, at);
+    };
+    const clearDirty = () => {
       if (req.runtime) dirtyKeys.runtime = false;
       if (req.active) dirtyKeys.active = false;
       if (req.history) dirtyKeys.history = false;
       if (req.summary) dirtyKeys.summary = false;
       if (withOpenMisses) dirtyKeys.openMisses = false;
+    };
+    try {
+      if (command) writeDexChange(command, reference, () => store.writeLiveTransaction(write));
+      else store.writeLiveTransaction(write);
+      clearDirty();
       return true;
     } catch (error) {
       if (req.runtime) dirtyKeys.runtime = true;
@@ -753,6 +757,7 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     if (!config.on) return wait('剥头皮总开关未开');
     if (!pairCfg.enabled) return wait('该配对未启用剥头皮');
     if (runtime.halt) return act(`剥头皮已停止：${runtime.halt}`);
+    if (hasDirty()) return act('剥头皮账本或状态尚未完成落盘，暂不开新仓');
     if (runtime.paused[candidate.pairKey]) return act(`该配对已自动暂停：${runtime.paused[candidate.pairKey]}`);
     if (config.limits.requireGrowthMode && candidate.entropy.market.growthMode === 'disabled') {
       return wait('Entropy 合约未开启 growthMode（10× 费率），禁止开仓');
@@ -1180,11 +1185,22 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     position.updatedAt = at;
     active.set(position.id, position);
 
+    const flushHistory = dirtyKeys.history;
+    const flushSummary = dirtyKeys.summary;
+    const flushOpenMisses = dirtyKeys.openMisses;
     try {
       store.writeLiveTransaction(() => {
+        if (flushOpenMisses) saveStateDirect(SCALP_LIVE_OPEN_MISSES_KEY, openMisses, at);
         saveStateDirect(SCALP_LIVE_RUNTIME_KEY, runtime, at);
         saveStateDirect(SCALP_LIVE_ACTIVE_KEY, activeList(), at);
+        if (flushHistory) saveStateDirect(SCALP_LIVE_HISTORY_KEY, history, at);
+        if (flushSummary) saveStateDirect(SCALP_LIVE_SUMMARY_KEY, summary, at);
       });
+      dirtyKeys.runtime = false;
+      dirtyKeys.active = false;
+      if (flushHistory) dirtyKeys.history = false;
+      if (flushSummary) dirtyKeys.summary = false;
+      if (flushOpenMisses) dirtyKeys.openMisses = false;
     } catch (error) {
       runtime.lastClientId = prevLastId;
       position.pending = prevPending;
@@ -1334,13 +1350,17 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
 
     const queryNote = queried.kind === 'done' ? '' : (queried.kind === 'unknown' ? queried.reason : '查无此单');
     let outcome: OrderOutcome = queried.kind === 'done' ? queried : { kind: 'unknown', reason: queryNote };
-    if (outcome.kind === 'unknown' && age >= SCALP_POSITION_CHECK_MS) {
+    if (queried.kind !== 'done' && !isAccountRecoveryBlocked(queried) && age >= Math.max(SCALP_POSITION_CHECK_MS, ORDER_EXPIRY_MS.entropy)) {
       try {
         const snapshot = await deps.readAccount(deps.signalFor(), keys);
         const tol = stepOf(position.market) / 2;
         const delta = (actualOnExchange(snapshot, position.entropySymbol) - expectedOnExchange(position.entropySymbol)) * (pending.side === 'buy' ? 1 : -1);
         if (delta > tol && delta <= pending.qty + tol) {
-          outcome = { kind: 'done', filledQty: Math.min(pending.qty, delta), avgPrice: null, note: '按账户持仓核对', confirmAt: now() };
+          if (queried.kind === 'absent') {
+            outcome = { kind: 'unknown', reason: `交易所查无此单但账户持仓出现变化，禁止按持仓差额结单（${queryNote}）` };
+          } else {
+            outcome = { kind: 'done', filledQty: Math.min(pending.qty, delta), avgPrice: null, note: '按账户持仓核对', confirmAt: now() };
+          }
         } else if (Math.abs(delta) <= tol) {
           if (now() - pending.sentAt >= ORDER_EXPIRY_MS.entropy && queried.kind === 'absent') {
             outcome = { kind: 'done', filledQty: 0, avgPrice: null, note: '查无此单且账户持仓无变化', confirmAt: now() };
@@ -2055,13 +2075,21 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     position.closeReason = 'manual';
     position.closeSignalAt = time;
     position.retryAt = 0;
-    if (!persistState({ active: true }, time, command, position.id)) {
+    const rollbackClose = () => {
       position.state = prevState;
       position.closeReason = prevReason;
       position.closeSignalAt = prevSignal;
       position.retryAt = prevRetry;
       dirtyKeys.active = wasActiveDirty;
-      throw new LiveError('storage_unavailable', '保存剥头皮平仓指令失败', 503);
+    };
+    try {
+      if (!persistState({ active: true }, time, command, position.id)) {
+        rollbackClose();
+        throw new LiveError('storage_unavailable', '保存剥头皮平仓指令失败', 503);
+      }
+    } catch (error) {
+      rollbackClose();
+      throw error;
     }
     kick();
     return { ok: true };
@@ -2080,15 +2108,23 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     const prevHistory = history;
     const prevLastOp = lastOperationAt;
     const prevDirty = { ...dirtyKeys };
-    const committed = recordClosed(position, 'dismissed', time, undefined, { abortOnSaveFail: true, command });
-    if (!committed) {
+    const rollbackDismiss = () => {
       active.set(position.id, position);
       runtime = prevRuntime;
       summary = prevSummary;
       history = prevHistory;
       lastOperationAt = prevLastOp;
       Object.assign(dirtyKeys, prevDirty);
-      throw new LiveError('storage_unavailable', '保存人工结清状态失败，未改变持仓记录', 503);
+    };
+    try {
+      const committed = recordClosed(position, 'dismissed', time, undefined, { abortOnSaveFail: true, command });
+      if (!committed) {
+        rollbackDismiss();
+        throw new LiveError('storage_unavailable', '保存人工结清状态失败，未改变持仓记录', 503);
+      }
+    } catch (error) {
+      rollbackDismiss();
+      throw error;
     }
     if (hadPending) {
       event(position.pairKey, `人工结清卡住持仓（遗留未决单 #${hadPending.clientId}，已在交易所确认）`, time);
@@ -2108,10 +2144,18 @@ export function createScalpTrader(deps: ScalpLiveDeps) {
     const prevRuntime = runtime;
     const prevDirtyRuntime = dirtyKeys.runtime;
     runtime = { ...runtime, halt: null, paused: {}, errors: {} };
-    if (!persistState({ runtime: true }, time, command)) {
+    const rollbackResume = () => {
       runtime = prevRuntime;
       dirtyKeys.runtime = prevDirtyRuntime;
-      throw new LiveError('storage_unavailable', '保存恢复状态失败', 503);
+    };
+    try {
+      if (!persistState({ runtime: true }, time, command)) {
+        rollbackResume();
+        throw new LiveError('storage_unavailable', '保存恢复状态失败', 503);
+      }
+    } catch (error) {
+      rollbackResume();
+      throw error;
     }
     mismatches.reset();
     nextReconcileAt = time + SCALP_RECONCILE_MS;

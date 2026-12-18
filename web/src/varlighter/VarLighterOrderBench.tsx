@@ -8,7 +8,8 @@ import { readOrderBenchReceipt } from '../../../src/dex/order-bench-receipt.ts';
 import { api } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
-import { useLiveResource } from '../use-live-resource.ts';
+import { readFailure } from '../live-resource.ts';
+import { useCoarseNow, useLiveResource } from '../use-live-resource.ts';
 import type { OrderBenchMethod, OrderBenchPendingView, OrderBenchReceiptView, OrderBenchRunView, OrderBenchVenue, OrderBenchVenueView, OrderBenchView } from '../../../src/varlighter/views.ts';
 import { Badge, Metric, stampMsText, stampText, useWrite } from './parts.tsx';
 import { dexCommand, submitDexCommand } from './dex-trade-requests.ts';
@@ -65,6 +66,27 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
     onExpired,
   });
   const data = live.data;
+  const failure = readFailure(live);
+  const liveReady = live.status === 'ready';
+  const clockNow = useCoarseNow(1_000, live.receivedAt);
+  // P1-10：以单调时钟 + 本地墙钟较大值追踪快照已过时长，避免轮询失败、离线或系统回拨时钟时旧报价仍显示新鲜。
+  const receivedAnchorRef = useRef<{ receivedAt: number | null; mono: number | null }>({ receivedAt: null, mono: null });
+  if (receivedAnchorRef.current.receivedAt !== live.receivedAt) {
+    receivedAnchorRef.current = {
+      receivedAt: live.receivedAt,
+      mono: live.receivedAt === null ? null : (typeof performance !== 'undefined' ? performance.now() : null),
+    };
+  }
+  const computeExtraAgeMs = (nowWall: number): number => {
+    const { receivedAt, mono } = receivedAnchorRef.current;
+    if (receivedAt === null) return Infinity;
+    const wallElapsed = Math.max(0, nowWall - receivedAt);
+    const monoElapsed = mono !== null && typeof performance !== 'undefined'
+      ? Math.max(0, performance.now() - mono)
+      : 0;
+    return Math.max(wallElapsed, monoElapsed);
+  };
+  const extraAgeMs = computeExtraAgeMs(clockNow);
   const write = useWrite();
   const dialog = useDialogGuard();
 
@@ -120,16 +142,16 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
     [selectedVenueView, form.symbol],
   );
   const preview = useMemo(
-    () => previewProbeOrder(form.venue, selectedMarket, form.offsetBps),
-    [form.venue, selectedMarket, form.offsetBps],
+    () => previewProbeOrder(form.venue, selectedMarket, form.offsetBps, extraAgeMs),
+    [form.venue, selectedMarket, form.offsetBps, extraAgeMs],
   );
   const startProblem = data?.keysProblem ?? (data?.legacy ? '请先核对旧版测速记录' : null);
   const validation = useMemo(
-    () => validateOrderBenchForm(form, selectedVenueView, startProblem, Boolean(activeRun)),
-    [form, selectedVenueView, startProblem, activeRun],
+    () => validateOrderBenchForm(form, selectedVenueView, startProblem, Boolean(activeRun), extraAgeMs, liveReady),
+    [form, selectedVenueView, startProblem, activeRun, extraAgeMs, liveReady],
   );
 
-  // 确认弹窗期间可能轮询刷新过盘口或任务状态，引用最新快照二次核对后再发请求。
+  // 确认弹窗期间可能轮询刷新过盘口、断网或任务状态，引用最新快照二次核对后再发请求。
   const formRef = useRef(form);
   formRef.current = form;
   const venuesRef = useRef(venues);
@@ -138,6 +160,8 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
   keysProblemRef.current = startProblem;
   const activeRunRef = useRef(activeRun);
   activeRunRef.current = activeRun;
+  const liveReadyRef = useRef(liveReady);
+  liveReadyRef.current = liveReady;
   const writeBusyRef = useRef(write.busy);
   writeBusyRef.current = write.busy;
 
@@ -169,8 +193,8 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
   );
 
   if (!data) {
-    return <>{recovery}{live.error
-      ? <StatePanel kind="error" title="读取下单测速失败" detail={live.error.message} />
+    return <>{recovery}{failure
+      ? <StatePanel kind="error" title="读取下单测速失败" detail={failure} />
       : <StatePanel kind="loading" title="加载下单测速中…" />}</>;
   }
 
@@ -186,7 +210,7 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
       ...current,
       venue,
       probeType: venue === 'entropy' ? current.probeType : 'far_ioc',
-      symbol: defaultBenchSymbol(view),
+      symbol: defaultBenchSymbol(view, extraAgeMs),
     }));
   };
 
@@ -196,7 +220,7 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
   };
 
   const handleStart = async () => {
-    if (!validation.ok || savedRequest !== null || writeBusyRef.current !== null) return;
+    if (!validation.ok || !liveReadyRef.current || savedRequest !== null || writeBusyRef.current !== null) return;
     const confirmedBody = validation.body;
     const msg = orderBenchConfirmText(validation.venueView.name, validation.market, confirmedBody, validation.preview);
     if (!await dialog.confirm(msg, { title: '确认启动下单测速', confirmLabel: '确认发送探针', tone: 'danger' })) return;
@@ -208,6 +232,8 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
       latestVenue,
       keysProblemRef.current,
       Boolean(activeRunRef.current),
+      computeExtraAgeMs(Date.now()),
+      liveReadyRef.current,
     );
     if (!recheck.ok) {
       void dialog.alert(recheck.error, { title: '测速条件已变化', tone: 'warning' });
@@ -273,17 +299,32 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
     );
   };
 
-  const handlePending = async (item: OrderBenchPendingView, manual: boolean) => {
+  const handlePending = async (item: OrderBenchPendingView, action: 'reconcile' | 'cancel' | 'manual') => {
     if (writeBusyRef.current !== null) return;
-    if (manual && !await dialog.confirm(`已在原账户核对 ${item.venue} ${item.symbol} 订单 ${item.clientId}，并已处理对应成交与持仓？确认后将解除这笔订单的阻塞。`, {
+    if (action === 'manual' && !await dialog.confirm(`已在原账户核对 ${item.venue} ${item.symbol} 订单 ${item.clientId}，并已处理对应成交与持仓？确认后将解除这笔订单的阻塞。`, {
       title: '人工结清测速单', confirmLabel: '已核对并结清', tone: 'danger',
     })) return;
+    if (action === 'cancel' && !await dialog.confirm(`向 ${item.venue} 发起撤单并核对 ${item.symbol} 挂单 ${item.clientId}？若撤单确认零成交将自动结清；若已成交请在原账户处理敞口后人工结清。`, {
+      title: '撤单并核对测速单', confirmLabel: '确认撤单并核对', tone: 'danger',
+    })) return;
     if (!dialog.isAlive() || writeBusyRef.current !== null) return;
-    const body = { venue: item.venue, symbol: item.symbol, clientId: item.clientId, ...(manual && { confirm: String(item.clientId) }) };
-    void write.run(`pending-${item.clientId}`, () => dexCommand<OrderBenchView>(manual ? 'order-bench-settle' : 'order-bench-reconcile', body), res => {
-      live.commit(res);
-      return res.pending.some(p => p.clientId === item.clientId) ? '已核实成交，请在原账户处理敞口后人工结清' : '该测速单已结清';
-    });
+    const body = {
+      venue: item.venue,
+      symbol: item.symbol,
+      clientId: item.clientId,
+      ...(action === 'manual' ? { confirm: String(item.clientId) } : {}),
+      ...(action === 'cancel' ? { cancel: true } : {}),
+    };
+    void write.run(
+      `pending-${action}-${item.clientId}`,
+      () => dexCommand<OrderBenchView>(action === 'manual' ? 'order-bench-settle' : 'order-bench-reconcile', body),
+      res => {
+        live.commit(res);
+        const still = res.pending.find(p => p.clientId === item.clientId);
+        if (!still) return '该测速单已结清';
+        return still.status === 'filled' ? '已核实成交，请在原账户处理敞口后人工结清' : '该测速单仍待核对，请刷新或前往原账户处理';
+      },
+    );
   };
 
   const gap = data.legacy;
@@ -304,9 +345,9 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
   return <>
     {recovery}
     {recoveredRunId ? <Callout tone="success">已按原请求编号找回测速，运行结果见下方记录。</Callout> : null}
-    {live.error ? (
+    {failure ? (
       <p className="vl-note err" role="status">
-        刷新失败：{live.error.message}（停留在 {live.receivedAt ? new Date(live.receivedAt).toLocaleTimeString() : '—'}）
+        刷新失败：{failure}（停留在 {live.receivedAt ? new Date(live.receivedAt).toLocaleTimeString() : '—'}）
       </p>
     ) : null}
 
@@ -336,14 +377,17 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
         <p>订单 {item.clientId} · {stampText(item.sentAt)} · 买入 {item.qty}，限价 {price(item.limit)}</p>
         <p>原账户指纹 {item.accountHash ?? '旧记录未保存'} · {item.status === 'filled' ? `已成交 ${item.filledQty ?? '数量待核实'}` : '结果待核对'}</p>
         <div className="vl-actions vl-bench-head-actions">
-          <button type="button" className="button secondary" disabled={busy || activeRun?.venue === item.venue || !item.accountHash} onClick={() => void handlePending(item, false)}>查询原订单</button>
-          <button type="button" className="button danger" disabled={busy || activeRun?.venue === item.venue} onClick={() => void handlePending(item, true)}>人工结清</button>
+          <button type="button" className="button secondary" disabled={busy || activeRun?.venue === item.venue || !item.accountHash} onClick={() => void handlePending(item, 'reconcile')}>查询原订单</button>
+          {item.venue === 'entropy' && item.status !== 'filled' ? (
+            <button type="button" className="button secondary" disabled={busy || activeRun?.venue === item.venue || !item.accountHash} onClick={() => void handlePending(item, 'cancel')}>撤单并核对</button>
+          ) : null}
+          <button type="button" className="button danger" disabled={busy || activeRun?.venue === item.venue} onClick={() => void handlePending(item, 'manual')}>人工结清</button>
         </div>
       </div>)}
     </section>}
 
     <section className="vl-bench-venues" aria-label="各场所测速就绪状态">
-      {data.venues.map(venue => <VenueReadyCard key={venue.venue} venue={venue} activeVenue={activeRun?.venue ?? null} />)}
+      {data.venues.map(venue => <VenueReadyCard key={venue.venue} venue={venue} activeVenue={activeRun?.venue ?? null} extraAgeMs={extraAgeMs} />)}
     </section>
 
     <section className="panel" aria-label="发起下单测速">
@@ -404,14 +448,14 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
             {selectedVenueView?.markets.length
               ? selectedVenueView.markets.map(m => (
                   <option key={m.symbol} value={m.symbol}>
-                    {m.symbol}{m.bid !== null && m.ask !== null ? ` · ${price(m.bid)} / ${price(m.ask)}${isFreshBenchMarket(m) ? '' : '（过期）'}` : ' · 暂无报价'}
+                    {m.symbol}{m.bid !== null && m.ask !== null ? ` · ${price(m.bid)} / ${price(m.ask)}${isFreshBenchMarket(m, extraAgeMs) ? '' : '（过期）'}` : ' · 暂无报价'}
                   </option>
                 ))
               : <option value="">暂无可用标的</option>}
           </select>
           <small>
             {selectedMarket
-              ? `步长精度 价${selectedMarket.priceDecimals}/量${selectedMarket.sizeDecimals} · 最小名义 $${selectedMarket.minQuote}${selectedMarket.quoteAgeMs !== null ? ` · 行情 ${Math.round(selectedMarket.quoteAgeMs / 1000)}s 前` : ''}`
+              ? `步长精度 价${selectedMarket.priceDecimals}/量${selectedMarket.sizeDecimals} · 最小名义 $${selectedMarket.minQuote}${selectedMarket.quoteAgeMs !== null ? (Number.isFinite(extraAgeMs) ? ` · 行情 ${Math.round((selectedMarket.quoteAgeMs + extraAgeMs) / 1000)}s 前` : ' · 行情时间未知') : ''}`
               : '等待场所市场目录与盘口流就绪'}
           </small>
         </label>
@@ -612,9 +656,9 @@ export function VarLighterOrderBench({ onExpired }: { onExpired: () => void }) {
   </>;
 }
 
-function VenueReadyCard({ venue, activeVenue }: { venue: OrderBenchVenueView; activeVenue: OrderBenchVenue | null }) {
+function VenueReadyCard({ venue, activeVenue, extraAgeMs }: { venue: OrderBenchVenueView; activeVenue: OrderBenchVenue | null; extraAgeMs: number }) {
   const modeBadge = venue.venue === 'entropy' ? entropyAccountModeBadge(venue.accountMode) : null;
-  const freshCount = venue.markets.filter(m => isFreshBenchMarket(m)).length;
+  const freshCount = venue.markets.filter(m => isFreshBenchMarket(m, extraAgeMs)).length;
   return <section className="panel vl-bench-venue" aria-label={`${venue.name} 测速就绪`}>
     <div className="vl-bench-venue-head">
       <strong>{venue.name}</strong>

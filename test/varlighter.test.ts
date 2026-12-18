@@ -3559,7 +3559,7 @@ test('开关关闭后再重启不复用已关闭的旧私有流与陈旧 traderC
   const privByVenue: Record<'rh' | 'lighter', FakeSocket[]> = { rh: [], lighter: [] };
   const market = { symbol: 'BTC', market_id: 1, market_type: 'perp', status: 'active', size_decimals: 4, price_decimals: 2, min_base_amount: '0.001', min_quote_amount: '10', taker_fee: '0', mark_price: '100' };
   const account = (index: number) => ({ code: 200, accounts: [{ account_index: index, collateral: '1000', available_balance: '1000', total_asset_value: '1000', positions: [] }] });
-  let clock = T0, sendCount = 0, signedClientId = 0, accountOrdersCalls = 0;
+  let clock = T0, sendCount = 0, signedOrder = { clientOrderIndex: 0, isAsk: false, baseAmount: 0 }, accountOrdersCalls = 0;
   const engine = createVarLighterEngine({
     store, now: () => clock,
     fetchImpl: async (url: string) => {
@@ -3569,12 +3569,23 @@ test('开关关闭后再重启不复用已关闭的旧私有流与陈旧 traderC
         sendCount++;
         const v: 'rh' | 'lighter' = url.includes('api.rh.lighter.xyz') ? 'rh' : 'lighter';
         const acc = v === 'rh' ? 11 : 12;
-        const cid = signedClientId;
+        const snap = { ...signedOrder };
         setImmediate(() => {
           privByVenue[v].at(-1)?.push({
             type: 'update/account_all_orders',
             channel: `account_all_orders:${acc}`,
-            orders: { '1': [{ client_order_index: cid, status: 'canceled', filled_base_amount: '0', filled_quote_amount: '0' }] },
+            orders: {
+              '1': [{
+                client_order_index: snap.clientOrderIndex,
+                market_index: 1,
+                owner_account_index: acc,
+                is_ask: snap.isAsk,
+                initial_base_amount: String(snap.baseAmount / 10 ** 4),
+                status: 'canceled',
+                filled_base_amount: '0',
+                filled_quote_amount: '0',
+              }],
+            },
           });
         });
         return Response.json({ code: 200 });
@@ -3590,7 +3601,10 @@ test('开关关闭后再重启不复用已关闭的旧私有流与陈旧 traderC
     },
     liveKeys: keys, signerProblem: () => null,
     lighterSigner: async () => ({
-      signCreateOrder: input => { signedClientId = input.clientOrderIndex; return { txType: 14, txInfo: '{}', txHash: '0x1' }; },
+      signCreateOrder: input => {
+        signedOrder = { clientOrderIndex: input.clientOrderIndex, isAsk: input.isAsk, baseAmount: input.baseAmount };
+        return { txType: 14, txInfo: '{}', txHash: '0x1' };
+      },
       createAuthToken: () => 'auth-tok',
     }),
   });

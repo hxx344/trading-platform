@@ -194,7 +194,10 @@ export function parseLighterAccount(value: unknown, accountIndex: number): Accou
   const unrealizedPnl = sumOptional(positions.map(item => item.unrealizedPnl));
   const totalAssetValue = optionalNumber(account.total_asset_value);
   const equity = totalAssetValue !== null ? totalAssetValue : unrealizedPnl !== null ? collateral + unrealizedPnl : collateral;
-  const marginUsed = positions.length === 0 ? 0 : sumOptional(allocatedMargins);
+  // 防御空仓挂单/锁仓占用或全仓 allocated_margin:"0" 遮蔽真实占用：取 max(equity - available, allocatedMarginSum)。
+  const derivedMargin = Math.max(0, equity - available);
+  const allocatedTotal = positions.length === 0 ? 0 : sumOptional(allocatedMargins);
+  const marginUsed = allocatedTotal !== null ? Math.max(derivedMargin, allocatedTotal) : null;
   return { collateral, available, positions, equity, marginUsed, unrealizedPnl, assets };
 }
 

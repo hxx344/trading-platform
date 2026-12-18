@@ -561,24 +561,35 @@ test('Lighter 查单：没查成（接口报错、鉴权失败、断网）不是
   assert.equal(broken.calls.length, 0);
 });
 
-test('Lighter 查单：交易所有这笔单但还没有最终状态时只报 absent，不能当成有了结果', async () => {
+test('Lighter 查单：交易所有这笔单但还没有最终状态时返回 unknown（active），不得误报 absent（P1-2）', async () => {
   for (const state of ['open', 'pending', 'in-progress']) {
     const h = lighterHarness();
     h.fallback = orders(lighterOrder(1401, state, '0.3', '30'));
     h.clock = T0 + ORDER_EXPIRY_MS.lighter + 60_000;
-    absentOnly(await h.trader.resolve(order(M7, 1401), T0, signalFor), `状态 ${state}`);
+    const outcome = await h.trader.resolve(order(M7, 1401), T0, signalFor);
+    unknownOnly(outcome, `状态 ${state}`);
+    if (outcome.kind === 'unknown') {
+      assert.match(outcome.reason, /这笔单还挂着/, `状态 ${state}`);
+      assert.equal(outcome.active, true, `状态 ${state}`);
+    }
   }
 });
 
-test('Lighter 下单串行：两笔并发时第二笔等第一笔查到结果后才取 nonce 与发送，前一笔失败不卡住后一笔', async () => {
+test('Lighter 下单串行：nonce 与 sendTx 保持串行，确认轮询移出 serial() 不再队头阻塞后序单（P1-4）', async () => {
   const h = lighterHarness();
   h.fallback = () => json({ code: 200, orders: [] });
-  // 第一笔查三次才有结果，第二笔一次就有。
-  h.lookups.push(orders(), orders(), orders(lighterOrder(1501, 'filled', '0.5', '50')), orders(lighterOrder(1502, 'filled', '0.25', '25')));
+  // 第一笔查三次才有结果，第二笔一次就有：sendTx:1502 不必等 1501 的 REST poll 结束，仍严格拿递增 nonce 41。
+  h.lookups.push(
+    orders(),
+    orders(lighterOrder(1502, 'filled', '0.25', '25')),
+    orders(),
+    orders(lighterOrder(1501, 'filled', '0.5', '50')),
+  );
   const [first, second] = await Promise.all([h.trader.place(order(M7, 1501), signalFor), h.trader.place(order(M7, 1502, { qty: 0.25 }), signalFor)]);
   assert.deepEqual([first.kind === 'done' && first.filledQty, second.kind === 'done' && second.filledQty], [0.5, 0.25]);
-  assert.deepEqual(h.calls.map(call => `${call.kind}${call.tag ? `:${call.tag}` : ''}`),
-    ['nextNonce', 'sendTx:1501', 'accountOrders:1501', 'accountOrders:1501', 'accountOrders:1501', 'sendTx:1502', 'accountOrders:1502']);
+  const callTags = h.calls.map(call => `${call.kind}${call.tag ? `:${call.tag}` : ''}`);
+  assert.equal(callTags.indexOf('sendTx:1502') > callTags.indexOf('sendTx:1501'), true, 'sendTx 严格按顺序发出');
+  assert.equal(callTags.indexOf('sendTx:1502') < callTags.lastIndexOf('accountOrders:1501'), true, 'sendTx:1502 不应被 1501 确认轮询队头阻塞');
   assert.deepEqual(h.signed.map(item => [item.clientOrderIndex, item.nonce]), [[1501, 40], [1502, 41]], 'nonce 不重复、不跳号');
 
   // 三笔并发，第一笔发送时断网：后两笔照常，且重新读 nonce。
@@ -588,8 +599,12 @@ test('Lighter 下单串行：两笔并发时第二笔等第一笔查到结果后
   g.lookups.push(orders(lighterOrder(1602, 'filled', '0.5', '50')), orders(lighterOrder(1603, 'filled', '0.5', '50')));
   const results = await Promise.all([1601, 1602, 1603].map(id => g.trader.place(order(M7, id), signalFor)));
   assert.deepEqual(results.map(item => item.kind), ['unknown', 'done', 'done']);
-  assert.deepEqual(g.calls.map(call => `${call.kind}${call.tag ? `:${call.tag}` : ''}`),
-    ['nextNonce', 'sendTx:1601', 'nextNonce', 'sendTx:1602', 'accountOrders:1602', 'sendTx:1603', 'accountOrders:1603']);
+  const gTags = g.calls.map(call => `${call.kind}${call.tag ? `:${call.tag}` : ''}`);
+  assert.equal(gTags[0], 'nextNonce');
+  assert.equal(gTags[1], 'sendTx:1601');
+  assert.equal(gTags[2], 'nextNonce');
+  assert.equal(gTags[3], 'sendTx:1602');
+  assert.ok(gTags.includes('sendTx:1603') && gTags.includes('accountOrders:1602') && gTags.includes('accountOrders:1603'));
   assert.deepEqual(g.signed.map(item => item.clientOrderIndex), [1601, 1602, 1603], '每笔只签一次、只发一次');
 });
 
@@ -1757,8 +1772,9 @@ test('计时口径：beforeSend 复核计入 prepMs 不混入 httpMs，Lighter �
   });
 
   const M7 = market('lighter', 7);
-  // 并发发两笔：第 1 笔签(4)+nextNonce(10)+beforeSend(6)=20 prep，WS sendTx(15)+WS确认等待(50)=65 => 合计推进 85；
-  // 第 2 笔排在 serial() 后等待了 85 ms，加上自身签(4)+beforeSend(6)=10 => prep=95, httpMs=15, total=130
+  // P1-4：并发发两笔时确认等待移出 serial()：
+  // 第 1 笔签(4)+nextNonce(10)+beforeSend(6)=20 prep，WS sendTx(15) 完成后立刻释放 serial()；
+  // 第 2 笔仅等第 1 笔 sendTx 结束（35ms），加上自身签(4)+beforeSend(6)=10 => prep=45（不再等待第 1 笔 50ms WS 确认）。
   const lp1 = lTrader.place(order(M7, 8201, { beforeSend: () => { mono += 6; } }), signalFor);
   const lp2 = lTrader.place(order(M7, 8202, { beforeSend: () => { mono += 6; } }), signalFor);
   await new Promise(resolve => setImmediate(resolve));
@@ -1766,14 +1782,15 @@ test('计时口径：beforeSend 复核计入 prepMs 不混入 httpMs，Lighter �
   mono += 15;
   lSock.push({ type: 'jsonapi/sendtx', id: tx1.data.id, code: 200 });
   await new Promise(resolve => setImmediate(resolve));
+  // 此时 lp2 已进入 serial() 并发出 tx2（mono 已额外推进 4+6=10，到 45）
+  const tx2 = JSON.parse(lSock.sent.at(-1)!) as { data: { id: string } };
+  assert.notEqual(tx2.data.id, tx1.data.id, 'P1-4：第 2 笔必须在第 1 笔确认回报前发出 sendTx');
   mono += 50;
   lSock.push({ type: 'update/account_all_orders', channel: `account_all_orders:${ACCOUNT}`, orders: { '7': [{ order_index: 11, client_order_index: 8201, market_index: 7, status: 'canceled-too-much-slippage', filled_base_amount: '0', filled_quote_amount: '0' }] } });
   const lr1 = await lp1;
   assert.equal(lr1.kind, 'done');
-  assert.deepEqual([lr1.prepMs, lr1.httpMs, lr1.totalMs, lr1.submitTransport], [20, 15, 85, 'ws']);
+  assert.deepEqual([lr1.prepMs, lr1.httpMs, lr1.totalMs, lr1.submitTransport], [20, 15, 95, 'ws']);
 
-  await new Promise(resolve => setImmediate(resolve));
-  const tx2 = JSON.parse(lSock.sent.at(-1)!) as { data: { id: string } };
   mono += 15;
   lSock.push({ type: 'jsonapi/sendtx', id: tx2.data.id, code: 200 });
   await new Promise(resolve => setImmediate(resolve));
@@ -1781,7 +1798,7 @@ test('计时口径：beforeSend 复核计入 prepMs 不混入 httpMs，Lighter �
   lSock.push({ type: 'update/account_all_orders', channel: `account_all_orders:${ACCOUNT}`, orders: { '7': [{ order_index: 12, client_order_index: 8202, market_index: 7, status: 'canceled-too-much-slippage', filled_base_amount: '0', filled_quote_amount: '0' }] } });
   const lr2 = await lp2;
   assert.equal(lr2.kind, 'done');
-  assert.deepEqual([lr2.prepMs, lr2.httpMs, lr2.totalMs, lr2.submitTransport], [95, 15, 130, 'ws']);
+  assert.deepEqual([lr2.prepMs, lr2.httpMs, lr2.totalMs, lr2.submitTransport], [45, 65, 130, 'ws']);
 
   // Lighter HTTP 路径 beforeSend 推进计入 prepMs、不计入 httpMs
   sendTxAllowWs = false;
@@ -1835,12 +1852,12 @@ test('计时口径：beforeSend 复核计入 prepMs 不混入 httpMs，Lighter �
   lSock.push({ type: 'update/account_all_orders', channel: `account_all_orders:${ACCOUNT}`, orders: { '7': [{ order_index: 15, client_order_index: 8205, market_index: 7, status: 'canceled-too-much-slippage', filled_base_amount: '0', filled_quote_amount: '0' }] } });
   const rQ1 = await lq1;
   assert.equal(rQ1.kind, 'done');
-  assert.deepEqual([rQ1.prepMs, rQ1.httpMs, rQ1.totalMs], [20, 15, 80]);
+  // P1-4：lq2 在 lq1 的 sendTx 完成后即进入 serial() 并推进 4+5=9ms（不再等待 lq1 的 45ms WS 确认），故 lq1 total=20+15+9+45=89，lq2 prep=35+4+5=44
+  assert.deepEqual([rQ1.prepMs, rQ1.httpMs, rQ1.totalMs], [20, 15, 89]);
   const rQ2 = await lq2;
   assert.equal(rQ2.kind, 'done');
   assert.match(rQ2.note, /^没有发出：/);
-  // 等待 lq1(80) + 自身签名(4) + beforeSend(5) = 89
-  assert.deepEqual([rQ2.prepMs, rQ2.totalMs], [89, 89]);
+  assert.deepEqual([rQ2.prepMs, rQ2.totalMs], [44, 44]);
   assert.equal(nextNonceCalls, 1);
 
   // 因 rQ2 cancelUnsent 将 nonce 置空，下一笔须重新请求 nextNonce(10)
@@ -2079,4 +2096,271 @@ test('Entropy ALO 挂单、cancelByCloid 撤单与 queryOrderStatus 链上时间
   h.status = () => json({ status: 'unknownOid' });
   const qAbsent = await h.trader.queryOrderStatus!(target, signalFor);
   assert.equal(qAbsent.kind, 'absent');
+});
+
+test('P0-1：Lighter HTTP /sendTx 仅白名单明确客户端拒单码判拒单，5xx/408/499/未知码/带 tx_hash 均保守判 unknown', async () => {
+  // 1) 必须保守判 unknown 并作废 nonce 缓存的场景
+  const unknownCases: Array<[string, () => Response]> = [
+    ['HTTP 200 code=500', () => json({ code: 500, message: 'internal error' }, 200)],
+    ['HTTP 200 code=502', () => json({ code: 502, message: 'bad gateway' }, 200)],
+    ['HTTP 200 code=503', () => json({ code: 503, message: 'service unavailable' }, 200)],
+    ['HTTP 200 code=504', () => json({ code: 504, message: 'gateway timeout' }, 200)],
+    ['HTTP 200 code=408', () => json({ code: 408, message: 'request timeout' }, 200)],
+    ['HTTP 200 code=499', () => json({ code: 499, message: 'client closed' }, 200)],
+    ['HTTP 200 code=30000', () => json({ code: 30000, message: 'unknown server code' }, 200)],
+    ['HTTP 408 + client code 21104', () => json({ code: 21104, message: 'timeout' }, 408)],
+    ['HTTP 499 + client code 21104', () => json({ code: 21104, message: 'closed' }, 499)],
+    ['HTTP 400 + client code 21104 + tx_hash', () => json({ code: 21104, tx_hash: '0xdeadbeef', message: 'already submitted' }, 400)],
+  ];
+  for (const [label, answer] of unknownCases) {
+    const h = lighterHarness();
+    h.sendAnswer = answer;
+    const res = await h.trader.place(order(M7, 9101), signalFor);
+    unknownOnly(res, label);
+    // 验证 nonce 缓存已作废：下一笔须重新取 nextNonce
+    h.sendAnswer = () => json({ code: 200 });
+    h.lookups.push(orders(lighterOrder(9102, 'filled', '0.5', '50')));
+    const next = await h.trader.place(order(M7, 9102), signalFor);
+    assert.equal(next.kind, 'done', `${label} 后下一笔应成功`);
+    assert.equal(h.calls.filter(c => c.kind === 'nextNonce').length, 2, `${label} 后必须重取 nextNonce`);
+  }
+
+  // 2) 白名单明确客户端拒单（20000..28999 或 400/422/429，无 tx_hash，HTTP < 500 且非 408/499）判确定零成交
+  for (const [status, code] of [[400, 21104], [200, 21104], [400, 400], [422, 422], [429, 429]] as const) {
+    const h = lighterHarness();
+    h.sendAnswer = () => json({ code, message: 'invalid nonce' }, status);
+    const res = await h.trader.place(order(M7, 9110), signalFor);
+    assert.equal(res.kind, 'done', `HTTP ${status} code=${code} 应判确定拒单`);
+    assert.equal(res.filledQty, 0);
+  }
+});
+
+test('P1-2：Lighter REST lookup 先核对身份与重号再判状态，明确区分 absent 与 unknown', async () => {
+  // 1) 非终态订单但身份不符（方向错）-> 必须先触发 verifyIdentity 报 conflict=true，而非误报 absent
+  const hMismatch = lighterHarness();
+  hMismatch.fallback = orders({
+    ...lighterOrder(9201, 'open', '0', '0'),
+    is_ask: true, // 原单 buy -> 期望 is_ask=false
+    initial_base_amount: '0.5',
+    owner_account_index: ACCOUNT,
+  });
+  const resMismatch = await hMismatch.trader.resolve(order(M7, 9201, { verifyIdentity: true }), T0, signalFor);
+  unknownOnly(resMismatch, '非终态订单身份不符');
+  if (resMismatch.kind === 'unknown') {
+    assert.equal(resMismatch.conflict, true);
+    assert.match(resMismatch.reason, /与原账户、市场或委托不符/);
+  }
+
+  // 2) 同 client_order_index 出现多笔重复订单行 -> 报 conflict=true，严禁静默取首条
+  const hDup = lighterHarness();
+  hDup.fallback = orders(
+    lighterOrder(9202, 'filled', '0.5', '50'),
+    lighterOrder(9202, 'canceled', '0', '0'),
+  );
+  const resDup = await hDup.trader.resolve(order(M7, 9202, { verifyIdentity: true }), T0, signalFor);
+  unknownOnly(resDup, '重复 client_order_index');
+  if (resDup.kind === 'unknown') {
+    assert.equal(resDup.conflict, true);
+    assert.match(resDup.reason, /多笔同自编号/);
+  }
+
+  // 3) 未知非标准状态 -> 报 unknown（active=true），绝不误报 absent
+  const hUnknownStatus = lighterHarness();
+  hUnknownStatus.fallback = orders(lighterOrder(9203, 'queued-mystery', '0', '0'));
+  const resUnknownStatus = await hUnknownStatus.trader.resolve(order(M7, 9203), T0, signalFor);
+  unknownOnly(resUnknownStatus, '未知状态');
+  if (resUnknownStatus.kind === 'unknown') assert.equal(resUnknownStatus.active, true);
+
+  // 4) 确实无匹配行 -> 报 absent
+  const hAbsent = lighterHarness();
+  hAbsent.fallback = orders(lighterOrder(9999, 'filled', '0.5', '50'));
+  absentOnly(await hAbsent.trader.resolve(order(M7, 9204), T0, signalFor), '无匹配行');
+});
+
+test('P1-3：Lighter WS 事件校验 ownerAccountIndex/isAsk/initialBaseAmount 且 prepareWait 禁命中发单前 recent 历史回放', async t => {
+  const sock = makeMockSocket();
+  let clock = T0;
+  const signer = async (): Promise<LighterSigner> => ({
+    signCreateOrder: input => ({ txType: 14, txInfo: JSON.stringify({ cid: input.clientOrderIndex, nonce: input.nonce }), txHash: '0x1' }),
+    createAuthToken: d => `t-${d}`,
+  });
+  const priv = new LighterPrivateStream({
+    venue: 'lighter',
+    accountIndex: ACCOUNT,
+    connect: () => sock,
+    signer,
+    now: () => clock,
+  });
+  t.after(() => priv.close());
+  priv.start();
+  sock.triggerOpen();
+  await new Promise(resolve => setImmediate(resolve));
+
+  // 1) 发单前 subscribed/account_all_orders 回放已包含同 clientId=9301 的历史终态订单：
+  //    prepareWait 绝不能命中发单前 recent，应继续等待本次真实回报或回退 REST！
+  sock.push({
+    type: 'subscribed/account_all_orders',
+    channel: `account_all_orders:${ACCOUNT}`,
+    orders: {
+      '7': [{
+        order_index: 1, client_order_index: 9301, market_index: 7, owner_account_index: ACCOUNT,
+        is_ask: false, initial_base_amount: '0.5', status: 'filled', filled_base_amount: '0.5', filled_quote_amount: '50',
+      }],
+    },
+  });
+
+  let restLookups = 0;
+  const trader = createLighterTrader({
+    venue: 'lighter',
+    key: { accountIndex: ACCOUNT, apiKeyIndex: 5, privateKey: LIGHTER_KEY },
+    now: () => clock,
+    signer,
+    privateStream: priv,
+    wsWaitMs: 25,
+    wsSendTx: false,
+    fetchImpl: async url => {
+      if (url.includes('/nextNonce')) return json({ code: 200, nonce: 70 });
+      if (url.includes('/sendTx')) return json({ code: 200 });
+      if (url.includes('/accountOrders')) {
+        restLookups++;
+        return json({
+          code: 200,
+          orders: [{
+            ...lighterOrder(9301, 'canceled', '0', '0'),
+            owner_account_index: ACCOUNT,
+            is_ask: false,
+            initial_base_amount: '0.5',
+          }],
+        });
+      }
+      return json({ code: 200, orders: [] });
+    },
+  });
+
+  const r1 = await trader.place(order(M7, 9301, { verifyIdentity: true }), signalFor);
+  assert.equal(r1.kind, 'done');
+  assert.equal(r1.filledQty, 0, '严禁直接命中发单前 recent 里的旧 filled=0.5 订单');
+  assert.ok(restLookups >= 1, '忽略发单前 recent 后应正常回退 REST 核对');
+
+  // 2) verifyIdentity=true 下收到身份不符的 WS 事件（is_ask 相反 / 缺少 initial_base_amount / 错 owner）：
+  //    WS 不得采信，必须回退 REST！
+  const p2 = trader.place(order(M7, 9302, { verifyIdentity: true }), signalFor);
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  sock.push({
+    type: 'update/account_all_orders',
+    channel: `account_all_orders:${ACCOUNT}`,
+    orders: {
+      '7': [{
+        order_index: 2, client_order_index: 9302, market_index: 7, owner_account_index: ACCOUNT,
+        is_ask: true, // 方向不符！
+        initial_base_amount: '0.5',
+        status: 'filled', filled_base_amount: '0.5', filled_quote_amount: '50',
+      }],
+    },
+  });
+  const r2 = await p2;
+  // REST 只返回 9301，9302 查不到 -> absent -> unknown（绝不能采信方向错配的 WS 成交！）
+  unknownOnly(r2, 'verifyIdentity=true 收到错配 WS 事件时必须拒绝采信');
+
+  // 3) verifyIdentity=true 下收到全字段一致的 WS 事件 -> 正常秒确认
+  const p3 = trader.place(order(M7, 9303, { verifyIdentity: true }), signalFor);
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  sock.push({
+    type: 'update/account_all_orders',
+    channel: `account_all_orders:${ACCOUNT}`,
+    orders: {
+      '7': [{
+        order_index: 3, client_order_index: 9303, market_index: 7, owner_account_index: ACCOUNT,
+        is_ask: false,
+        initial_base_amount: '0.5',
+        status: 'filled', filled_base_amount: '0.5', filled_quote_amount: '50',
+      }],
+    },
+  });
+  const r3 = await p3;
+  assert.equal(r3.kind, 'done');
+  assert.equal(r3.filledQty, 0.5);
+  assert.equal(r3.confirmSource, 'ws');
+});
+
+test('P1-5：LighterPrivateStream 已连未订阅超时 15s 与 !subscribed 收到非鉴权错误均主动 drop() 重连', async t => {
+  class FakePrivateSocket implements SocketLike {
+    readyState = 0;
+    onopen: ((event: unknown) => void) | null = null;
+    onmessage: ((event: { data: unknown }) => void) | null = null;
+    onclose: ((event: unknown) => void) | null = null;
+    onerror: ((event: unknown) => void) | null = null;
+    sent: unknown[] = [];
+    closed = false;
+    open() { this.readyState = 1; this.onopen?.({}); }
+    push(msg: unknown) { this.onmessage?.({ data: JSON.stringify(msg) }); }
+    send(data: string) { this.sent.push(JSON.parse(data)); }
+    close() { this.closed = true; this.readyState = 3; this.onclose?.({}); }
+  }
+  let clock = T0;
+  const sockets: FakePrivateSocket[] = [];
+  const priv = new LighterPrivateStream({
+    venue: 'lighter',
+    accountIndex: ACCOUNT,
+    connect: () => {
+      const s = new FakePrivateSocket();
+      sockets.push(s);
+      return s;
+    },
+    signer: async () => ({
+      signCreateOrder: () => ({ txType: 14, txInfo: '{}', txHash: '0x1' }),
+      createAuthToken: d => `t-${d}`,
+    }),
+    now: () => clock,
+  });
+  t.after(() => priv.close());
+  const tickPriv = () => (priv as unknown as { tick(): void }).tick();
+
+  // 1) 建连后持续收到 ping/pong 但超过 15s 未收到 subscribed -> tick() 必须 drop() 触发重连
+  priv.start();
+  const s1 = sockets[0]!;
+  s1.open();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(priv.status().connected, true);
+  assert.equal(priv.status().subscribed, false);
+  // 10s 时收到 ping 刷新 lastMessageAt，不该重置 subscribeRequestedAt
+  clock += 10_000;
+  s1.push({ type: 'ping' });
+  tickPriv();
+  assert.equal(s1.closed, false, '10s 时未满 15s 订阅超时');
+  // 再过 6s（累计 16s > 15s）-> 触发订阅超时 drop()
+  clock += 6_000;
+  tickPriv();
+  assert.equal(s1.closed, true, '已连未订阅超 15s 即使有 ping 也必须主动断开重连');
+  assert.match(priv.status().lastError ?? '', /订阅超时/);
+
+  // 2) !subscribed 期间收到非鉴权类错误（如 already subscribed / 协议错误）-> 立即 drop() 断开并计重连，不死锁
+  const sockets2: FakePrivateSocket[] = [];
+  const priv2 = new LighterPrivateStream({
+    venue: 'lighter',
+    accountIndex: ACCOUNT,
+    connect: () => {
+      const s = new FakePrivateSocket();
+      sockets2.push(s);
+      return s;
+    },
+    signer: async () => ({
+      signCreateOrder: () => ({ txType: 14, txInfo: '{}', txHash: '0x1' }),
+      createAuthToken: d => `t-${d}`,
+    }),
+    now: () => clock,
+  });
+  t.after(() => priv2.close());
+  priv2.start();
+  const s2 = sockets2[0]!;
+  s2.open();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(priv2.status().connected, true);
+  assert.equal(priv2.status().subscribed, false);
+  s2.push({ type: 'error', error: { code: 20011, message: 'already subscribed' } });
+  assert.equal(s2.closed, true, '!subscribed 期间收到非鉴权错误必须主动断开重连，不能死锁在 connected=true/subscribed=false');
+  assert.equal(priv2.status().connected, false);
+  assert.equal(priv2.status().reconnects, 1);
 });

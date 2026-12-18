@@ -6156,7 +6156,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     /** 测试用：立即执行一次后台补核检查（定时器每 AGENT_TICK_MS 执行的同一函数）。 */
     entropyAgentTick: agentRefreshTick,
     /** 测试用：立即执行一轮跨所保证金守卫巡检（强制先刷新最新快照，再滞回触发/减仓/恢复）。 */
-    guardianTick: () => marginGuardian.runCycle(arbConfig, anySignal([liveStop.signal], REQUEST_TIMEOUT_MS)),
+    guardianTick: () => marginGuardian.runCycle(arbConfig, liveStop.signal),
     commands: createDexCommandStore(store, now),
     commandResult(operation: DexOperation, id: string): unknown {
       switch (DEX_COMMANDS[operation].reference) {
@@ -6271,7 +6271,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
           if (time >= nextGuardian && arbConfig.enabled && arbConfig.guardianEnabled && !busy.has('guardian')) {
             const intervalMs = Math.max(10_000, (arbConfig.guardianIntervalSec ?? 30) * 1_000);
             nextGuardian = time + intervalMs;
-            background('guardian', () => marginGuardian.runCycle(arbConfig, request()).then(() => undefined));
+            background('guardian', () => marginGuardian.runCycle(arbConfig, stop.signal).then(() => undefined));
           }
           if (time >= nextEntropyCost && !busy.has('entropy-cost')) {
             nextEntropyCost = time + ENTROPY_COST_POLL_MS;
@@ -6367,7 +6367,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       historyWorkers.clear();
       liveStop.abort();
       void scalpTrader?.idle();
-      void orderBencher.idle();
+      void orderBencher.idle(true);
       void recording.close();
       if (tickReader) { try { tickReader.close(); } catch { /* 正在关闭 */ } tickReader = null; }
       closeAllSigners();

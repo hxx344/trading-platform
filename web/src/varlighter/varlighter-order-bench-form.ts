@@ -157,22 +157,24 @@ function parseIntField(raw: string, label: string, min: number, max: number): nu
 }
 
 export function isFreshBenchMarket(market: OrderBenchMarketOption, extraAgeMs = 0): boolean {
+  const extra = Number.isFinite(extraAgeMs) ? Math.max(0, extraAgeMs) : Infinity;
   return (
     market.bid !== null &&
     market.ask !== null &&
     market.bid > 0 &&
     market.ask > market.bid &&
     market.quoteAgeMs !== null &&
-    market.quoteAgeMs + Math.max(0, extraAgeMs) <= ORDER_BENCH_QUOTE_MAX_AGE_MS
+    Number.isFinite(market.quoteAgeMs) &&
+    market.quoteAgeMs + extra <= ORDER_BENCH_QUOTE_MAX_AGE_MS
   );
 }
 
 /** 选出该场所默认的测速标的：优先新鲜报价的 NVDA，其次首个新鲜报价标的。 */
-export function defaultBenchSymbol(venueView: OrderBenchVenueView | null): string {
+export function defaultBenchSymbol(venueView: OrderBenchVenueView | null, extraAgeMs = 0): string {
   if (!venueView || !venueView.markets.length) return '';
-  const nvdaFresh = venueView.markets.find(m => m.symbol === 'NVDA' && isFreshBenchMarket(m));
+  const nvdaFresh = venueView.markets.find(m => m.symbol === 'NVDA' && isFreshBenchMarket(m, extraAgeMs));
   if (nvdaFresh) return nvdaFresh.symbol;
-  const firstFresh = venueView.markets.find(m => isFreshBenchMarket(m));
+  const firstFresh = venueView.markets.find(m => isFreshBenchMarket(m, extraAgeMs));
   if (firstFresh) return firstFresh.symbol;
   const firstQuoted = venueView.markets.find(m => m.bid !== null && m.ask !== null && m.bid > 0 && m.ask > m.bid);
   return firstQuoted?.symbol ?? venueView.markets[0]!.symbol;
@@ -199,8 +201,9 @@ export function previewProbeOrder(
   if (market.bid === null || market.ask === null || !(market.bid > 0) || !(market.ask > market.bid)) {
     return { ok: false, reason: `${label} 暂无有效买卖一档报价` };
   }
-  const ageMs = market.quoteAgeMs === null ? null : market.quoteAgeMs + Math.max(0, extraAgeMs);
-  if (ageMs === null || ageMs > ORDER_BENCH_QUOTE_MAX_AGE_MS) {
+  const extra = Number.isFinite(extraAgeMs) ? Math.max(0, extraAgeMs) : Infinity;
+  const ageMs = market.quoteAgeMs === null || !Number.isFinite(market.quoteAgeMs) ? null : market.quoteAgeMs + extra;
+  if (ageMs === null || !Number.isFinite(ageMs) || ageMs > ORDER_BENCH_QUOTE_MAX_AGE_MS) {
     return { ok: false, reason: `${label} 报价已过期或未就绪，请等待行情刷新` };
   }
   const rawLimit = market.bid * (1 - offsetBps / 10_000);
@@ -240,8 +243,10 @@ export function validateOrderBenchForm(
   keysProblem: string | null,
   activeRunning: boolean,
   extraAgeMs = 0,
+  liveReady = true,
 ): OrderBenchFormValidation {
   if (activeRunning) return { ok: false, error: '已有下单测速任务正在运行，请等待完成或先停止' };
+  if (!liveReady) return { ok: false, error: '当前页面数据未就绪或已离线，请等待刷新成功后再启动测速' };
   if (keysProblem) return { ok: false, error: keysProblem };
   if (!venueView) return { ok: false, error: '找不到目标场所信息' };
   if (!venueView.hasKey) return { ok: false, error: `${venueView.name} 未录入实盘下单凭据，请先到设置页录入` };

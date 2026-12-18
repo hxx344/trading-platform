@@ -4,7 +4,9 @@ import {
   DEFAULT_ORDER_BENCH_FORM,
   benchMethodLabel,
   formatSignedBenchMs,
+  isFreshBenchMarket,
   orderBenchConfirmText,
+  previewProbeOrder,
   validateOrderBenchForm,
 } from '../src/varlighter/varlighter-order-bench-form.ts';
 
@@ -97,4 +99,28 @@ test('order-bench 格式化辅助：模式短标签与带符号链上延时', ()
   assert.equal(formatSignedBenchMs(214.4), '214 ms');
   assert.equal(formatSignedBenchMs(-18.6), '-19 ms');
   assert.equal(formatSignedBenchMs(null), '—');
+});
+
+test('P1-10：order-bench 表单在非 ready 或快照自然老化（extraAgeMs）时 fail-closed 拦截启动', () => {
+  const form = { ...DEFAULT_ORDER_BENCH_FORM, venue: 'entropy', symbol: 'NVDA', probeType: 'far_ioc' };
+
+  // 1) liveReady=false（离线/刷新失败/加载中）一律拒绝启动
+  const notReady = validateOrderBenchForm(form, ENTROPY_VENUE, null, false, 0, false);
+  assert.equal(notReady.ok, false);
+  if (!notReady.ok) assert.match(notReady.error, /未就绪或已离线/);
+
+  // 2) 快照停留超过 15s 阈值（quoteAgeMs=1_000 + extraAgeMs=14_500 > 15_000）：preview / freshness / validate 均拦截
+  assert.equal(isFreshBenchMarket(MARKET, 14_000), true);
+  assert.equal(isFreshBenchMarket(MARKET, 14_001), false);
+  assert.equal(isFreshBenchMarket(MARKET, Infinity), false);
+  assert.equal(isFreshBenchMarket(MARKET, Number.NaN), false);
+
+  const stalePreview = previewProbeOrder('entropy', MARKET, 300, 14_500);
+  assert.equal(stalePreview.ok, false);
+  const nanPreview = previewProbeOrder('entropy', MARKET, 300, Number.NaN);
+  assert.equal(nanPreview.ok, false);
+
+  const staleValidate = validateOrderBenchForm(form, ENTROPY_VENUE, null, false, 14_500, true);
+  assert.equal(staleValidate.ok, false);
+  if (!staleValidate.ok) assert.match(staleValidate.error, /报价已过期/);
 });

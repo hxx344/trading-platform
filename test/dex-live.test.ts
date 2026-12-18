@@ -749,58 +749,62 @@ for (const bindingChanges of [false, true]) {
       assert.deepEqual(stopped.orders, saved.orders);
       assert.equal(s.sent.length, sends);
     } else {
+      // P1-7：未满 ORDER_EXPIRY_MS.entropy 前不走账户差额结单；满过期窗后按账户差额核对并继续平另一腿。
       await h.step(recovered, CHECK_ENTROPY_MS);
+      assert.deepEqual(s.reads, []);
+      await h.step(recovered, ORDER_EXPIRY_MS.entropy - CHECK_ENTROPY_MS);
       assert.deepEqual(s.reads, ['entropy']);
       assert.deepEqual(h.orders(sends), ['lighter buy 0.6 R']);
       const trade = h.trades(recovered)[0]!;
       assert.deepEqual([trade.a.exitQty, trade.b.exitQty, trade.pending, trade.pendingB], [1, 1, null, null]);
       assert.deepEqual(trade.orders?.filter(order => order.clientId === pending.clientId).map(order => order.confirmSource), ['account']);
     }
-    assert.deepEqual(s.resolved.map(({ venue, clientId, sentAt }) => [venue, clientId, sentAt]), [['entropy', pending.clientId, pending.sentAt]]);
-    assert.deepEqual(s.queriedOrders, [{
+    const lastResolved = s.resolved.at(-1)!;
+    assert.deepEqual([lastResolved.venue, lastResolved.clientId, lastResolved.sentAt], ['entropy', pending.clientId, pending.sentAt]);
+    assert.deepEqual(s.queriedOrders.at(-1), {
       market: NVDA.b.market, side: pending.side, qty: pending.qty, limit: pending.limit,
       reduceOnly: true, clientId: pending.clientId, verifyIdentity: true,
-    }]);
+    });
     h.check();
   });
 }
 
-test('查单一直不明：到时限后按账户持仓的差量判定（成交、没成交、部分成交），之前不读账户', async t => {
-  // Lighter 的第一腿：实际全部成交，60 秒后按持仓认定。
+test('查单一直不明：满 ORDER_EXPIRY_MS 后按账户持仓的差量判定（成交、没成交、部分成交），过期前不读账户（P1-7）', async t => {
+  // Lighter 的第一腿：实际全部成交，满 ORDER_EXPIRY_MS.lighter（11 分钟）后按持仓认定，之前不读账户。
   const h = harness(t), live = h.boot(), s = h.s;
   h.enable(live, [NVDA]);
   s.place.lighter.push(lost('all'));
   await h.open(live, NVDA);
-  await h.run(live, CHECK_LIGHTER_MS - 3_000);
-  assert.deepEqual([s.sent.length, s.reads.length, h.position(live).pending !== null], [1, 0, true], '60 秒之前不按持仓判定');
-  await h.run(live, 6_000);
+  await h.run(live, ORDER_EXPIRY_MS.lighter - 10_000, 5_000);
+  assert.deepEqual([s.sent.length, s.reads.length, h.position(live).pending !== null], [1, 0, true], '过期之前不按持仓判定');
+  await h.run(live, 15_000, 5_000);
   assert.deepEqual([s.reads, h.orders()], [['lighter'], ['lighter sell 1', 'entropy buy 1']]);
   assert.deepEqual([h.position(live).state, h.position(live).a.qty, h.position(live).a.estimated], ['open', 1, true]);
   near(h.position(live).a.entryQuote, 100.25);
   h.check();
 
-  // 实际没有成交：按持仓认定为 0，放弃。
+  // 实际没有成交：过期前不读账户，过期之后按持仓认定为 0，放弃。
   const g = harness(t), second = g.boot();
   g.enable(second, [NVDA]);
   g.s.place.lighter.push(lost(0));
   await g.open(second, NVDA);
   await g.run(second, ORDER_EXPIRY_MS.lighter - 10_000, 5_000);
-  assert.ok(g.s.reads.length > 50, '到时限后每轮现读账户');
+  assert.equal(g.s.reads.length, 0, '未过 ORDER_EXPIRY_MS.lighter 前不读账户核对');
   assert.deepEqual([g.orders(), g.position(second).state, g.position(second).pending?.clientId, second.view().halt], [['lighter sell 1'], 'opening', g.s.sent[0]!.clientId, null],
     'Lighter 的交易过期（约 11 分钟）之前，持仓没变不能算没成交：它还可能被打包');
   await g.run(second, 20_000, 5_000);
   assert.deepEqual([g.orders(), second.view().positions.length, g.trades(second)[0]!.closeReason], [['lighter sell 1'], 0, 'not_filled'], '过期之后账户仍没有变化才放弃');
   g.check();
 
-  // 过期之前这笔单晚到成交了：按持仓认定，接着对冲（不会留下没人管的仓位）。
+  // 过期之前这笔单晚到成交了：满过期窗后按持仓认定，接着对冲（不会留下没人管的仓位）。
   const late = harness(t), lateLive = late.boot();
   late.enable(lateLive, [NVDA]);
   late.s.place.lighter.push(lost(0));
   await late.open(lateLive, NVDA);
-  await late.run(lateLive, 5 * 60_000, 5_000);
+  await late.run(lateLive, 5 * 60_000, 10_000);
   assert.equal(late.s.sent.length, 1);
   late.s.book.set('lighter:NVDA', -1);
-  await late.run(lateLive, 10_000, 5_000);
+  await late.run(lateLive, ORDER_EXPIRY_MS.lighter - 5 * 60_000 + 10_000, 10_000);
   assert.deepEqual([late.orders(), late.position(lateLive).state, late.position(lateLive).a.qty], [['lighter sell 1', 'entropy buy 1'], 'open', 1]);
   late.check();
 
@@ -827,14 +831,14 @@ test('查单一直不明：到时限后按账户持仓的差量判定（成交�
   assert.deepEqual([early.s.sent.length, early.position(earlyLive).pending?.leg], [2, 'b']);
   early.check();
 
-  // Entropy 的第二腿：20 秒后按持仓认定成交了 0.4，A 回补 0.6。
+  // Entropy 的第二腿：满 ORDER_EXPIRY_MS.entropy（60 秒）后按持仓认定成交了 0.4，A 回补 0.6。
   const e = harness(t), third = e.boot();
   e.enable(third, [NVDA]);
   e.s.place.entropy.push(lost(0.4));
   await e.open(third, NVDA);
-  await e.run(third, CHECK_ENTROPY_MS - 3_000);
+  await e.run(third, ORDER_EXPIRY_MS.entropy - 5_000, 5_000);
   assert.deepEqual([e.s.sent.length, e.s.reads.length], [2, 0]);
-  await e.run(third, 6_000);
+  await e.run(third, 10_000, 5_000);
   assert.deepEqual([e.s.reads, e.orders(2)], [['entropy'], ['lighter buy 0.6 R']]);
   assert.deepEqual([e.position(third).state, e.position(third).b.qty, e.position(third).b.estimated, e.position(third).singleLeg], ['open', 0.4, true, true]);
   e.check();
@@ -846,7 +850,7 @@ test('查单一直不明：到时限后按账户持仓的差量判定（成交�
   c.s.place.lighter.push(lost('all'));
   await c.closeSignal(fourth, NVDA);
   assert.deepEqual(c.orders(2), ['lighter buy 1 R', 'entropy sell 1 R']);
-  await c.run(fourth, CHECK_LIGHTER_MS + 3_000);
+  await c.run(fourth, ORDER_EXPIRY_MS.lighter + 3_000, 10_000);
   assert.deepEqual([c.orders(4), fourth.view().positions.length, c.trades(fourth)[0]!.a.exitQty, c.trades(fourth)[0]!.a.estimated], [[], 0, 1, true]);
   c.check();
 });
@@ -864,7 +868,7 @@ test('查单不明且账户持仓对不上或读不到：不猜、不重发，15
     arrange(s);
     await h.run(live, UNKNOWN_STUCK_MS - 10_000, 5_000);
     assert.deepEqual([s.sent.length, h.position(live).state, live.view().halt], [1, 'opening', null], `${label}：15 分钟之前继续等`);
-    assert.ok(s.reads.length > 100 && s.reads.every(venue => venue === 'lighter'), `${label}：到时限后每轮都现读账户`);
+    assert.ok(s.reads.length > 40 && s.reads.every(venue => venue === 'lighter'), `${label}：过 ORDER_EXPIRY_MS 后每轮都现读账户`);
     await h.run(live, 20_000, 5_000);
     const position = h.position(live);
     assert.deepEqual([s.sent.length, position.state, position.pending?.clientId, position.a.qty], [1, 'stuck', s.sent[0]!.clientId, 0], `${label}：转人工，在途的意图留着供人核对`);
@@ -1850,7 +1854,7 @@ test('成交量超过委托量的回报不可信：按结果未知处理，不�
   s.resolve.lighter.push(done(100, 100.25));
   await h.run(live, 10_000);
   assert.deepEqual([s.sent.length, h.position(live).a.qty], [1, 0]);
-  await h.run(live, CHECK_LIGHTER_MS, 5_000);
+  await h.run(live, ORDER_EXPIRY_MS.lighter, 10_000);
   assert.deepEqual([h.orders(), h.position(live).state, h.position(live).a.qty, h.position(live).b.qty], [['lighter sell 1', 'entropy buy 1'], 'open', 1, 1]);
   // 负数、NaN 的成交量一样不信。
   await h.closeSignal(live, NVDA);
@@ -2797,10 +2801,10 @@ test('第 23 节 先发 B 腿与等待窗口里的重启：第一腿结果未知
   const waiting = h.store.liveActive()[0]!;
   assert.deepEqual([waiting.step, waiting.first, waiting.pending?.leg, waiting.pending?.purpose], ['b', 'b', 'b', 'open'], '步骤与在途的单同一次落库');
   const reborn = h.boot();
-  await h.run(reborn, CHECK_ENTROPY_MS - RETRY_MS, RETRY_MS);
-  assert.deepEqual([h.orders(), h.position(reborn).pending?.leg], [['entropy buy 1'], 'b'], '结果未知：只查，不重发第一腿，也不发第二腿');
+  await h.run(reborn, ORDER_EXPIRY_MS.entropy - RETRY_MS, RETRY_MS);
+  assert.deepEqual([h.orders(), h.position(reborn).pending?.leg], [['entropy buy 1'], 'b'], '结果未知：过期前只查，不重发第一腿，也不发第二腿');
   assert.ok(h.resolvedCount() > 0);
-  // 过了按持仓判定的时刻：账户里多出 1，记第一腿成交（价格按限价估），再按它发第二腿；估的价格不用来算经济边界。
+  // 过了按持仓判定的时刻（满 ORDER_EXPIRY_MS.entropy）：账户里多出 1，记第一腿成交（价格按限价估），再按它发第二腿；估的价格不用来算经济边界。
   await h.run(reborn, 2 * RETRY_MS, RETRY_MS);
   const opened = h.position(reborn);
   assert.deepEqual([sentRows(s), opened.state, opened.singleLeg, opened.a.qty, opened.b.qty, opened.b.estimated], [['entropy buy 1 @ 100.05', 'lighter sell 1 @ 99.98'], 'open', false, 1, 1, true]);
@@ -3864,4 +3868,125 @@ test('阶段 2：配置独立 xyz 账户后同池不误做 unifiedAccount 对半
   assert.equal(live.active().length, 1);
   assert.equal(live.active()[0]!.a.accountHash, accountHashOf('xyz', { xyz: { address: XYZ_ADDR } }));
   assert.equal(live.active()[0]!.b.accountHash, accountHashOf('entropy', { entropy: { address: ADDRESS } }));
+});
+
+test('P1-1：individual 分发 rolling_unwind 中第一腿已通过 beforeSend 推动盘口后，第二腿不再被 guardRollingUnwind 中止', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dex-live-p1-1-'));
+  const store = openVarLighterStore(path.join(dir, 'varlighter.sqlite'));
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  const XYZ_ADDR = '0x00000000000000000000000000000000000000ef';
+  const XYZ_PK = '0x' + '33'.repeat(32);
+  const keys: LiveKeys = { ...ALL_KEYS, xyz: { address: XYZ_ADDR, privateKey: XYZ_PK } };
+  const xyzLeg: LegInfo = {
+    venue: 'xyz', symbol: 'NVDA',
+    market: { venue: 'xyz', symbol: 'NVDA', name: 'NVDA', id: 21, coin: 'xyz:NVDA', growthMode: 'enabled', mark: 180, index: null, fundingHourly: 0, sizeDecimals: 2, priceDecimals: 2, minBase: 0.01, minQuote: 10, takerFeeBps: 0 },
+  };
+  const ioLeg = leg('entropy', 'NVDA', 3);
+  const xyzPair = pairOf(xyzLeg, ioLeg);
+  let clock = T0;
+  let xyzQuote = { bid: 179.75, ask: 179.80, at: clock, changedAt: clock - 1_000 };
+  let ioQuote = { bid: 180.00, ask: 180.05, at: clock, changedAt: clock - 1_000 };
+
+  const xyzHash = accountHashOf('xyz', keys)!;
+  const ioHash = accountHashOf('entropy', keys)!;
+  store.saveLive({
+    id: 'p1-1-pos', paperId: 'p1-1-pos', symbol: xyzPair.key, direction: 'a_rich', ratio: 1,
+    state: 'open', step: 'settle', openMode: 'parallel_ioc',
+    openedAt: clock - 20_000, updatedAt: clock - 20_000, closedAt: null,
+    a: { venue: 'xyz', symbol: 'xyz:NVDA', accountHash: xyzHash, side: 'sell', qty: 1, entryQuote: 180.2, exitQty: 0, exitQuote: 0, feesUsd: 0.16, estimated: false },
+    b: { venue: 'entropy', symbol: 'io:NVDA', accountHash: ioHash, side: 'buy', qty: 1, entryQuote: 180.0, exitQty: 0, exitQuote: 0, feesUsd: 0.04, estimated: false },
+    plan: { qty: 1, limit: 180.2 }, pending: null, tries: 0, retryAt: 0, closeReason: null, singleLeg: false, netUsd: 0, note: '',
+    strategy: { notionalUsd: 180, entrySpread: 5, entryBaseline: 0, entryRegime: 'rth', aFeeBps: 0.9, bFeeBps: 0.2, estimated: false, arb: true, l2Band: true, l2IocSlippageBps: 10 },
+  });
+
+  const sentVenues: LiveVenue[] = [];
+  const makeTrader = (venue: LiveVenue): VenueTrader => ({
+    async place(o) {
+      if (venue === 'entropy') {
+        // 模拟第二腿略慢进入 beforeSend：第一腿已通过 beforeSend 并发单扫穿盘口导致 xyz 卖一恶化越过保护限价
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      o.beforeSend?.();
+      sentVenues.push(venue);
+      if (venue === 'xyz') {
+        // Leg 1 通过 beforeSend 后立即把盘口推坏（超过 179.80 * 1.001 = 179.98 保护限价）
+        xyzQuote = { bid: 181.50, ask: 181.60, at: clock, changedAt: clock };
+      }
+      return { kind: 'done', filledQty: o.qty, avgPrice: o.limit, note: 'filled' };
+    },
+    async resolve() { return { kind: 'absent', reason: 'none' }; },
+  });
+
+  const live = createLiveTrader({
+    store,
+    stopped: () => false,
+    now: () => clock,
+    log: () => {},
+    keys: { read: () => ({ keys, problem: null }), view: () => ({ lighter: true, rh: true, entropy: true, xyz: true, entropy_scalp: false }), accounts: () => ({}), set() {}, remove() {} },
+    trader: venue => makeTrader(venue),
+    venueProblem: () => null,
+    verifyEntropy: async () => () => {},
+    pairOf: key => key === xyzPair.key ? xyzPair : undefined,
+    quote: info => info.venue === 'xyz' ? xyzQuote : ioQuote,
+    takerFeeBps: () => 0.2,
+    account: () => ({ at: clock, snapshot: { collateral: 10_000, available: 9_000, accountMode: 'disabled', positions: [] } }),
+    readAccount: async () => ({ collateral: 10_000, available: 9_000, accountMode: 'disabled', positions: [] }),
+    signalFor: () => new AbortController().signal,
+  });
+  live.update({ on: true, pairs: [xyzPair.key], limits: { perTradeUsd: 500, maxOpen: 2, dailyLossUsd: 50, slippageBps: 60 } }, key => key === xyzPair.key);
+
+  const accepted = live.signalClosePosition('p1-1-pos', 'rolling_unwind', clock, {
+    aQty: 1, bQty: 1, aExpected: 179.80, bExpected: 180.00, iocSlippageBps: 10,
+  });
+  assert.equal(accepted, true);
+  live.tick();
+  await live.idle();
+
+  assert.deepEqual(sentVenues.sort(), ['entropy', 'xyz'], 'Leg 1 已放行发单后，Leg 2 不得被 guardRollingUnwind 反向中止造成单腿裸敞口');
+  assert.equal(live.active().length, 0, '双腿滚动减仓应完整平清');
+});
+
+test('P1-7：活动单、身份冲突与查无叠加外部仓位变化时，严禁按账户差额结单', async t => {
+  // 1) 查单明确返回活动单（active=true / 这笔单还挂着）即使满 ORDER_EXPIRY_MS 且账户已有仓位差额，也不得按账户差额结单
+  {
+    const h = harness(t), live = h.boot(), s = h.s;
+    h.enable(live, [NVDA]);
+    s.place.entropy.push(lost('all'));
+    await h.open(live, NVDA);
+    for (let i = 0; i < 30; i++) s.resolve.entropy.push({ kind: 'unknown', reason: '这笔单还挂着', active: true });
+    await h.run(live, ORDER_EXPIRY_MS.entropy + 30_000, 10_000);
+    assert.equal(s.reads.length, 0, '活动单禁止走账户差额核对');
+    assert.equal(h.position(live).state, 'opening');
+    assert.ok(h.position(live).pending !== null);
+  }
+
+  // 2) 查单返回身份冲突（conflict=true）即使满过期窗也禁止走账户差额结单
+  {
+    const h = harness(t), live = h.boot(), s = h.s;
+    h.enable(live, [NVDA]);
+    s.place.entropy.push(lost('all'));
+    await h.open(live, NVDA);
+    for (let i = 0; i < 30; i++) s.resolve.entropy.push({ kind: 'unknown', reason: '交易所返回的订单身份与原订单不符', conflict: true });
+    await h.run(live, ORDER_EXPIRY_MS.entropy + 30_000, 10_000);
+    assert.equal(s.reads.length, 0, '身份冲突单禁止走账户差额核对');
+    assert.equal(h.position(live).state, 'opening');
+    assert.ok(h.position(live).pending !== null);
+  }
+
+  // 3) 交易所查无此单（absent）但账户出现同向正向差额（外部/ADL 变动）：严禁将外部仓位误记为本单成交
+  {
+    const h = harness(t), live = h.boot(), s = h.s;
+    h.enable(live, [NVDA]);
+    s.place.entropy.push(lost(0));
+    await h.open(live, NVDA);
+    // 订单未成交，但外部手动开仓在 entropy 上出现同向 +1 仓位
+    s.book.set('entropy:io:NVDA', 1);
+    for (let i = 0; i < 30; i++) s.resolve.entropy.push(absent());
+    await h.run(live, ORDER_EXPIRY_MS.entropy + 30_000, 10_000);
+    assert.ok(s.reads.length >= 1, '满过期窗后读了账户');
+    assert.equal(h.position(live).state, 'opening', 'absent + 正向差额不得按本单成交结单');
+    assert.equal(h.position(live).b.qty, 0);
+    assert.ok(h.position(live).pending !== null);
+  }
 });

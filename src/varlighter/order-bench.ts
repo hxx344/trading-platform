@@ -56,6 +56,7 @@ export const ORDER_BENCH_HISTORY_LIMIT = 30;
 export const ORDER_BENCH_QUOTE_MAX_AGE_MS = 15_000;
 export const BENCH_CLIENT_ID_BASE = 2 ** 46;
 const PROBE_TIMEOUT_MS = 15_000;
+const SHUTDOWN_CANCEL_GRACE_MS = 4_000;
 const BASELINE_TIMEOUT_MS = 8_000;
 const MAX_CONSECUTIVE_REJECTED = 3;
 const MAX_ALERTS = 20;
@@ -132,6 +133,8 @@ export interface OrderBenchDeps {
   cachedAccountMode?: () => string | null;
   syncPrivateStreams?: () => void;
   pause?: (ms: number, signal: AbortSignal) => Promise<boolean>;
+  /** 停服时为已挂入簿 ALO 订单保留的独立撤单保护窗毫秒数（默认 4000ms，3–5s）。 */
+  shutdownCancelTimeoutMs?: number;
   stopped: () => boolean;
   stopSignal: AbortSignal;
 }
@@ -762,8 +765,30 @@ export function createOrderBencher(deps: OrderBenchDeps) {
   let activeRun: OrderBenchRunView | null = null;
   let activeStop: AbortController | null = null;
   let activeShutdownStop: AbortController | null = null;
+  let activeShutdownGraceTimer: ReturnType<typeof setTimeout> | null = null;
   let activeStopRequested = false;
   let activePromise: Promise<void> | null = null;
+  const shutdownCancelGraceMs = Math.max(100, deps.shutdownCancelTimeoutMs ?? SHUTDOWN_CANCEL_GRACE_MS);
+  const clearShutdownGraceTimer = () => {
+    if (activeShutdownGraceTimer) {
+      clearTimeout(activeShutdownGraceTimer);
+      activeShutdownGraceTimer = null;
+    }
+  };
+  const armShutdownGrace = (run: OrderBenchRunView | null, shutdownCtrl: AbortController | null, immediate = false) => {
+    if (!shutdownCtrl || shutdownCtrl.signal.aborted) return;
+    if (immediate || run?.method !== 'far_alo_cancel') {
+      clearShutdownGraceTimer();
+      shutdownCtrl.abort();
+      return;
+    }
+    if (activeShutdownGraceTimer) return;
+    activeShutdownGraceTimer = setTimeout(() => {
+      activeShutdownGraceTimer = null;
+      shutdownCtrl.abort();
+    }, shutdownCancelGraceMs);
+    activeShutdownGraceTimer.unref?.();
+  };
   const benchAlerts: LiveAlert[] = [];
   if (legacy) pushAlert('orderbench:legacy', '【DEX 测速单待核对】旧版测速缺少订单记录，请到下单测速页核对原账户');
   for (const item of pending) pushAlert(`orderbench:pending:${item.clientId}`, `【DEX 测速单待核对】${VENUE_NAMES[item.venue]} ${item.symbol} 自编号 ${item.clientId}，请在下单测速页核对`);
@@ -849,7 +874,12 @@ export function createOrderBencher(deps: OrderBenchDeps) {
   }> {
     const { seq, req, curMarket, curKeys, orderSpec, order, clientId, sentAt, tProbeStart, runStop, shutdownStop, accountHash } = args;
     const trader = deps.trader(req.venue, curKeys);
-    const cancelSignal = () => anySignal([stopSignal, shutdownStop.signal], PROBE_TIMEOUT_MS);
+    const placeSignal = () => anySignal([stopSignal, shutdownStop.signal], PROBE_TIMEOUT_MS);
+    // 停服期间已挂入簿或结果不明的 ALO 订单仅受 shutdownStop 与短超时保护窗约束，不绑 stopSignal，确保尽力撤单。
+    const cancelSignal = () => anySignal(
+      stopSignal.aborted ? [shutdownStop.signal] : [stopSignal, shutdownStop.signal],
+      stopSignal.aborted ? Math.min(PROBE_TIMEOUT_MS, shutdownCancelGraceMs) : PROBE_TIMEOUT_MS,
+    );
     const cancelOrder: Pick<VenueOrder, 'market' | 'clientId' | 'beforeSend'> = {
       market: curMarket,
       clientId,
@@ -858,8 +888,8 @@ export function createOrderBencher(deps: OrderBenchDeps) {
         if (!current || accountHashOf(req.venue, current) !== accountHash || current[req.venue]?.privateKey !== curKeys[req.venue]?.privateKey) {
           throw new Error('撤单前交易凭据已变化');
         }
-        if (stopSignal.aborted || shutdownStop.signal.aborted) {
-          throw new Error('服务正在停止');
+        if (shutdownStop.signal.aborted) {
+          throw new Error('服务停机撤单保护窗已结束');
         }
       },
     };
@@ -871,7 +901,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
       if (!trader.placeAlo || !trader.cancelByCloid || !trader.queryOrderStatus) {
         throw new Error('当前场所连接器不支持远价 ALO 挂撤测速');
       }
-      placeRes = await trader.placeAlo(order, cancelSignal);
+      placeRes = await trader.placeAlo(order, placeSignal);
     } catch (error) {
       placeRes = { kind: 'unknown', reason: scrub(error instanceof Error ? error.message : String(error)) };
     }
@@ -943,10 +973,10 @@ export function createOrderBencher(deps: OrderBenchDeps) {
 
     if (placeRes.kind === 'unknown') {
       let inspect: OrderStatusInspect | null = null;
-      if (trader.queryOrderStatus && !stopSignal.aborted && !shutdownStop.signal.aborted) {
+      if (trader.queryOrderStatus && !shutdownStop.signal.aborted) {
         for (const delay of ALO_UNKNOWN_POLL_DELAYS_MS) {
           if (delay > 0 && !(await sleep(delay, shutdownStop.signal))) break;
-          if (stopSignal.aborted || shutdownStop.signal.aborted) break;
+          if (shutdownStop.signal.aborted) break;
           try { inspect = await trader.queryOrderStatus(order, cancelSignal); }
           catch (error) { inspect = { kind: 'unknown', reason: scrub(error instanceof Error ? error.message : String(error)) }; }
           if (inspect.kind === 'order') break;
@@ -970,13 +1000,13 @@ export function createOrderBencher(deps: OrderBenchDeps) {
       let cancelAckMs: number | null = null;
       const confirmedNonWorking = inspect?.kind === 'order' && !inspect.working;
       const wasConfirmedWorking = inspect?.kind === 'order' && inspect.working;
-      if (!confirmedNonWorking && trader.cancelByCloid && !stopSignal.aborted && !shutdownStop.signal.aborted) {
+      if (!confirmedNonWorking && trader.cancelByCloid && !shutdownStop.signal.aborted) {
         // 挂单返回未知且查单未证实已终结（仍在挂单中、索引滞后查无或查单同样失败）：立即发一次幂等减险补撤，防止遗留幽灵挂单，同时仍标 unknown 保留 pending。
         const prefix = wasConfirmedWorking ? '查单发现挂单在簿' : '查单未确认终态，已发防御性补撤';
         const tEmergCancelStart = monoNow();
         for (let attempt = 0; attempt < ALO_CANCEL_MAX_ATTEMPTS; attempt++) {
           if (attempt > 0 && !(await sleep(ALO_CANCEL_RETRY_DELAYS_MS[attempt - 1]!, shutdownStop.signal))) break;
-          if (stopSignal.aborted || shutdownStop.signal.aborted) break;
+          if (shutdownStop.signal.aborted) break;
           cancelAttempts++;
           let cRes: CancelOutcome;
           try { cRes = await trader.cancelByCloid(cancelOrder, cancelSignal); }
@@ -984,7 +1014,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
           if (cRes.kind === 'canceled') {
             cancelAckMs = Math.max(0, Math.round(monoNow() - tEmergCancelStart));
             extraNote = `；${prefix}，已立即补撤成功`;
-            if (trader.queryOrderStatus && !stopSignal.aborted && !shutdownStop.signal.aborted) {
+            if (trader.queryOrderStatus && !shutdownStop.signal.aborted) {
               try {
                 const post = await trader.queryOrderStatus(order, cancelSignal);
                 if (post.kind === 'order') {
@@ -1059,11 +1089,11 @@ export function createOrderBencher(deps: OrderBenchDeps) {
       };
     }
 
-    // 挂单已确认 resting：驻留 cancelDelayMs；用户点击停止（runStop）仅缩短驻留等待，绝不跳过撤单。
+    // 挂单已确认 resting：驻留 cancelDelayMs；用户停止或停服（runStop）仅立即结束驻留，在独立撤单保护窗内绝不跳过撤单（L212）。
     const dwellMs = req.cancelDelayMs ?? ORDER_BENCH_DEFAULT_CANCEL_DELAY_MS;
     await sleep(dwellMs, runStop.signal);
 
-    if (stopSignal.aborted || shutdownStop.signal.aborted) {
+    if (shutdownStop.signal.aborted) {
       return {
         probe: buildProbe({
           classification: 'unknown',
@@ -1090,7 +1120,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
 
     for (let attempt = 0; attempt < ALO_CANCEL_MAX_ATTEMPTS; attempt++) {
       if (attempt > 0 && !(await sleep(ALO_CANCEL_RETRY_DELAYS_MS[attempt - 1]!, shutdownStop.signal))) break;
-      if (stopSignal.aborted || shutdownStop.signal.aborted) break;
+      if (shutdownStop.signal.aborted) break;
       cancelAttempts++;
       let cRes: CancelOutcome;
       try { cRes = await trader.cancelByCloid!(cancelOrder, cancelSignal); }
@@ -1174,10 +1204,10 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     // 撤单已确认：必须再经 orderStatus 证实终态已撤销且零成交（部分成交后 cancelByCloid 对余量仍会返回 success），同时采集链上时间戳。
     let lastInspectError: string | null = null;
     const hasCompleteChain = finalInspect?.kind === 'order' && finalInspect.terminalCanceled && finalInspect.filledQty === 0 && finalInspect.statusChainAt !== null;
-    if (!hasCompleteChain && !stopSignal.aborted && !shutdownStop.signal.aborted) {
+    if (!hasCompleteChain && !shutdownStop.signal.aborted) {
       for (const delay of ALO_STATUS_POLL_DELAYS_MS) {
         if (delay > 0 && !(await sleep(delay, shutdownStop.signal))) break;
-        if (stopSignal.aborted || shutdownStop.signal.aborted) break;
+        if (shutdownStop.signal.aborted) break;
         let ins: OrderStatusInspect;
         try { ins = await trader.queryOrderStatus!(order, cancelSignal); }
         catch (error) { ins = { kind: 'unknown', reason: scrub(error instanceof Error ? error.message : String(error)) }; }
@@ -1235,8 +1265,8 @@ export function createOrderBencher(deps: OrderBenchDeps) {
 
     // 失败默认拒绝（L054/L093/L212）：必须取得 orderStatus 确凿证明 terminalCanceled && filledQty === 0 才允许判 ok 并从 pending 销账。
     if (!(finalInspect?.kind === 'order' && finalInspect.terminalCanceled && finalInspect.filledQty === 0)) {
-      const detail = stopSignal.aborted || shutdownStop.signal.aborted
-        ? '撤单回执已收但服务停机跳过终态零成交核验，请核对交易所'
+      const detail = shutdownStop.signal.aborted
+        ? '撤单回执已收但服务停机保护窗结束，尚未完成终态零成交核验，请核对交易所'
         : finalInspect?.kind === 'order'
           ? `查单未确认零成交撤单终态（${finalInspect.status}）`
           : `撤单回执已收但查单未能证实零成交取消（${lastInspectError ?? '未返回有效订单记录'}）`;
@@ -1740,7 +1770,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     const shutdownStop = new AbortController();
     const onParentAbort = () => {
       runStop.abort();
-      shutdownStop.abort();
+      armShutdownGrace(run, shutdownStop, false);
     };
     if (stopSignal.aborted) onParentAbort();
     else stopSignal.addEventListener('abort', onParentAbort, { once: true });
@@ -1756,6 +1786,7 @@ export function createOrderBencher(deps: OrderBenchDeps) {
         log(`varlighter: 下单测速异常退出：${scrub(error instanceof Error ? error.message : String(error))}`);
       })
       .finally(() => {
+        clearShutdownGraceTimer();
         stopSignal.removeEventListener('abort', onParentAbort);
       });
 
@@ -1784,10 +1815,11 @@ export function createOrderBencher(deps: OrderBenchDeps) {
     return view();
   }
 
-  async function idle(): Promise<void> {
+  async function idle(immediate = false): Promise<void> {
     activeStop?.abort();
-    activeShutdownStop?.abort();
+    armShutdownGrace(activeRun, activeShutdownStop, immediate);
     if (activePromise) await activePromise;
+    clearShutdownGraceTimer();
   }
 
   function liveBlock(venue: OrderBenchVenue, symbol: string): { reason: string; attention: boolean } | null {
@@ -1837,18 +1869,52 @@ export function createOrderBencher(deps: OrderBenchDeps) {
       settlePending(item, '已人工核对并结清', command);
       return view();
     }
+    const cancel = !manual && isRecord(raw) && raw.cancel === true;
     const keys = deps.keys?.read().keys;
     if (!keys || !item.accountHash || accountHashOf(item.venue, keys) !== item.accountHash) fail(409, 'account_mismatch', '请配置原账户凭据；旧记录没有账户指纹时请在交易所人工核对并结清');
     const market = findMarket(item.venue, item.symbol);
     if (!market || market.id !== item.marketId || (market.coin ?? null) !== item.coin) fail(409, 'market_mismatch', '当前目录无法核实原标的，请在交易所人工核对');
+    const trader = deps.trader(item.venue, keys);
+    if (cancel && !trader.cancelByCloid) fail(400, 'cancel_unsupported', '当前场所暂不支持按自编号撤单，请在交易所手动处理后再核对');
     checking.add(item.clientId);
     try {
-      const result = await deps.trader(item.venue, keys).resolve({ market, side: 'buy', qty: item.qty, limit: item.limit, reduceOnly: false, clientId: item.clientId, verifyIdentity: true }, item.sentAt, () => anySignal([stopSignal], PROBE_TIMEOUT_MS));
+      const orderReq: VenueOrder = { market, side: 'buy', qty: item.qty, limit: item.limit, reduceOnly: false, clientId: item.clientId, verifyIdentity: true };
+      let cancelNote: string | null = null;
+      if (cancel) {
+        const cancelRes = await trader.cancelByCloid!({
+          market,
+          clientId: item.clientId,
+          beforeSend() {
+            const current = deps.keys?.read().keys;
+            if (!current || accountHashOf(item.venue, current) !== item.accountHash || current[item.venue]?.privateKey !== keys[item.venue]?.privateKey) {
+              throw new Error('撤单前交易凭据已变化');
+            }
+            if (stopSignal.aborted) throw new Error('服务正在停止');
+          },
+        }, () => anySignal([stopSignal], PROBE_TIMEOUT_MS));
+        cancelNote = cancelRes.kind === 'canceled'
+          ? '已收到撤单确认'
+          : cancelRes.kind === 'rejected'
+            ? cancelRes.note
+            : cancelRes.reason;
+      }
+      const result = await trader.resolve(orderReq, item.sentAt, () => anySignal([stopSignal], PROBE_TIMEOUT_MS));
       if (accountHashOf(item.venue, deps.keys?.read().keys ?? {}) !== item.accountHash) fail(409, 'account_mismatch', '核对期间账户已变化，请重新配置原账户');
-      if (result.kind !== 'done' || !(result.filledQty >= 0 && result.filledQty <= item.qty)) fail(409, 'order_unconfirmed', '未取得原订单的明确终态，请继续核对原账户');
+      if (result.kind !== 'done' || !(result.filledQty >= 0 && result.filledQty <= item.qty)) {
+        const detail = result.kind === 'done' ? '回报成交量超出委托量' : result.reason;
+        const stillOpen = result.kind === 'unknown' && (result.active === true || /这笔单还挂着|尚未确认订单终态/.test(result.reason));
+        if (stillOpen) {
+          const msg = cancelNote
+            ? `原订单仍未终结（${cancelNote}；当前查单：${detail}），请重试撤单或到交易所处理`
+            : `${detail}，未到终态，请先撤单后再核对`;
+          fail(409, 'order_still_open', msg);
+        }
+        const prefix = cancelNote ? `${cancelNote}，但` : '';
+        fail(409, 'order_unconfirmed', `${prefix}未取得原订单的明确终态（${detail}），请继续核对原账户`);
+      }
       if (result.filledQty > 0) savePending([...without(), { ...item, status: 'filled', filledQty: Math.max(item.filledQty ?? 0, result.filledQty) }], command, String(item.clientId));
       else if (item.status === 'filled') fail(409, 'fill_recorded', '已有成交记录，请在交易所处理敞口后人工结清');
-      else settlePending(item, '原订单终态确认零成交', command);
+      else settlePending(item, cancel ? '撤单并核对确认原订单零成交' : '原订单终态确认零成交', command);
       return view();
     } finally { checking.delete(item.clientId); }
   }

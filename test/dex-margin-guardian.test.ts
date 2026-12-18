@@ -58,8 +58,10 @@ function makePos(id: string, symbol: string, aVenue: LiveVenue, bVenue: LiveVenu
 }
 
 test('Margin Guardian 纯函数：使用率口径、unified/separate 池划分、poolKey 脱敏与最大名义切片/温和单升级', () => {
-  // 1) 非统一模式：marginUsed 优先；缺省时回退 equity - available；equity <= 0 返回 null；夹紧 [0, 100]
-  assert.equal(computeMarginUsagePct({ equity: 1000, collateral: 1000, available: 200, marginUsed: 750 }).usagePct, 75);
+  // 1) 防御修复：统一取 Math.max(equity - available, finiteMargin)；缺省回退 equity - available；equity <= 0 返回 null；夹紧 [0, 100]
+  assert.equal(computeMarginUsagePct({ equity: 1000, collateral: 1000, available: 300, marginUsed: 750 }).usagePct, 75);
+  assert.equal(computeMarginUsagePct({ equity: 1000, collateral: 1000, available: 200, marginUsed: 750 }).usagePct, 80);
+  assert.equal(computeMarginUsagePct({ equity: 1000, collateral: 1000, available: 150, marginUsed: 0 }).usagePct, 85);
   assert.equal(computeMarginUsagePct({ equity: 1000, collateral: 1000, available: 220, marginUsed: null }).usagePct, 78);
   assert.equal(computeMarginUsagePct({ equity: 0, collateral: 0, available: 0, marginUsed: 0 }).usagePct, null);
   assert.equal(computeMarginUsagePct({ equity: 100, collateral: 100, available: -50, marginUsed: 150 }).usagePct, 100);
@@ -606,5 +608,161 @@ test('Margin Guardian P0/P1 边界：separate 同址分池隔离、arbConfig.ena
   refreshDelayRelease();
   await waitGate;
   await inflight;
-  assert.equal(guardian.blockReason(cfgRaised, 'xyz'), null, '旧阈值周期被 configEpoch 作废，不得按旧 75% 写入触发态');
+  refreshDelayRelease = null;
+  // P0-2 fail-closed：cfgArbOff 清态且旧周期被 configEpoch 作废后，在完成 cfgRaised 首轮新鲜评估前不得放行开仓，但旧 75% 未写入触发态且未触发减仓。
+  assert.deepEqual(closedCalls, ['p-xyz'], '旧周期作废后不得按旧 75% 追加减仓');
+  assert.match(guardian.blockReason(cfgRaised, 'xyz') ?? '', /快照过期或拉取失败|未完成有效评估/);
+  await guardian.runCycle(cfgRaised, new AbortController().signal);
+  assert.equal(guardian.blockReason(cfgRaised, 'xyz'), null, '按新阈值 90% 完成新鲜评估后，85% 直接正常放行（证明旧 75% 未留触发态）');
+});
+
+test('Margin Guardian P0-2：未首轮评估、快照超龄（interval>180s）、读错与单所挂起均 fail-closed，且单所挂起不中断同轮健康所减仓', async () => {
+  let clock = T0;
+  let lighterRead: { at: number; snapshot: { collateral: number; available: number; equity: number; marginUsed: number | null; positions: never[] } | null; error: string | null } = {
+    at: T0,
+    snapshot: { collateral: 1000, available: 150, equity: 1000, marginUsed: 850, positions: [] },
+    error: null,
+  };
+  let entRead: { at: number; snapshot: { collateral: number; available: number; equity: number; marginUsed: number | null; accountMode?: string; positions: never[] } | null; error: string | null } = {
+    at: T0,
+    snapshot: { collateral: 1000, available: 800, equity: 1000, marginUsed: 200, accountMode: 'disabled', positions: [] },
+    error: null,
+  };
+  const positions: LivePosition[] = [
+    makePos('p-l1', 'lighter:NVDA|entropy:NVDA', 'lighter', 'entropy', 800, T0),
+  ];
+  const closedCalls: string[] = [];
+  let hangEntropy = false;
+
+  const cfgLongInterval = readArbConfig({ enabled: true, guardianEnabled: true, guardianTriggerPct: 75, guardianRecoverPct: 65, guardianIntervalSec: 300 });
+  const guardian = createMarginGuardian({
+    now: () => clock,
+    maxAgeMs: 180_000,
+    refreshTimeoutMs: 40,
+    activeVenues: () => ['lighter', 'entropy'],
+    accounts: () => ({ lighter: { accountIndex: 1 }, entropy: { address: MAIN_ADDR } }),
+    readAccount: venue => venue === 'lighter' ? lighterRead : entRead,
+    refreshAccounts: async signal => {
+      // 模拟 engine.ts refreshAccounts 的逐所隔离：健康所立刻完成，挂起所等内部 refreshTimeoutMs 中止并记错误。
+      if (hangEntropy) {
+        await new Promise<void>(resolve => {
+          if (signal.aborted) { resolve(); return; }
+          signal.addEventListener('abort', () => resolve(), { once: true });
+        });
+        entRead = { at: clock, snapshot: entRead.snapshot, error: '刷新超时' };
+      }
+      lighterRead = { at: clock, snapshot: lighterRead.snapshot, error: null };
+    },
+    openPositions: () => positions,
+    requestClosePosition: id => { closedCalls.push(id); return true; },
+  });
+
+  // 1) 首轮评估前 fail-closed（即使 poolState 为空也不得放行新开仓）
+  assert.match(guardian.blockReason(cfgLongInterval, 'lighter') ?? '', /快照过期或拉取失败|未完成有效评估/);
+  assert.equal(guardian.view(cfgLongInterval).blockedVenues.includes('lighter'), true);
+
+  // 2) 首轮健康评估：两个场所都在 50% -> normal
+  lighterRead = { at: clock, snapshot: { collateral: 1000, available: 500, equity: 1000, marginUsed: 500, positions: [] }, error: null };
+  await guardian.runCycle(cfgLongInterval, new AbortController().signal);
+  assert.equal(guardian.blockReason(cfgLongInterval, 'lighter'), null);
+  assert.equal(guardian.blockReason(cfgLongInterval, 'entropy'), null);
+
+  // 3) 时钟推进 200s（> maxAgeMs=180s，且 guardianIntervalSec=300 尚未触发下一轮）：必须立即 fail-closed 拦开仓并在 view() 体现 stale
+  clock += 200_000;
+  assert.match(guardian.blockReason(cfgLongInterval, 'lighter') ?? '', /快照过期或拉取失败/);
+  assert.equal(guardian.view(cfgLongInterval).activeVenues.find(v => v.venue === 'lighter')?.status, 'stale');
+  assert.equal(guardian.view(cfgLongInterval).blockedVenues.includes('lighter'), true);
+
+  // 4) 快照新鲜但 read.error !== null：即使此前 runtime 是 normal，blockReason() 与 view() 也必须 fail-closed
+  lighterRead = { at: clock, snapshot: lighterRead.snapshot, error: 'HTTP 503' };
+  assert.match(guardian.blockReason(cfgLongInterval, 'lighter') ?? '', /快照过期或拉取失败/);
+  assert.equal(guardian.view(cfgLongInterval).activeVenues.find(v => v.venue === 'lighter')?.status, 'stale');
+
+  // 5) 单所挂起超过 refreshTimeoutMs（parentSignal 仅绑定停服信号未中止）：
+  //    runCycle 不早退，挂起所标记 stale + 告警，同时同轮健康所 Lighter 85% 照常触发并执行减仓！
+  hangEntropy = true;
+  lighterRead = { at: clock, snapshot: { collateral: 1000, available: 150, equity: 1000, marginUsed: 850, positions: [] }, error: null };
+  const stopAc = new AbortController();
+  const viewAfterHang = await guardian.runCycle(cfgLongInterval, stopAc.signal);
+  assert.equal(viewAfterHang.activeVenues.find(v => v.venue === 'entropy')?.status, 'stale', '挂起所必须标 stale');
+  assert.equal(viewAfterHang.activeVenues.find(v => v.venue === 'lighter')?.status, 'triggered', '同轮健康所仍须触发');
+  assert.deepEqual(closedCalls, ['p-l1'], '同轮健康所超阈值减仓不得被另一所挂起跳过');
+  assert.ok(guardian.alerts(cfgLongInterval).some(a => a.text.includes('刷新超时') || a.text.includes('过期')));
+  assert.ok(guardian.alerts(cfgLongInterval).some(a => a.text.includes('Lighter')));
+});
+
+test('Margin Guardian P1-6：HL unified <-> separate 切换模式协同迁移触发态，防绕迟滞与幽灵键残留', async () => {
+  let clock = T0;
+  let entSnap = { collateral: 1000, available: 180, equity: 1000, marginUsed: 820, accountMode: 'unifiedAccount', positions: [] as never[] };
+  let xyzSnap = { collateral: 1000, available: 180, equity: 1000, marginUsed: 820, accountMode: 'unifiedAccount', positions: [] as never[] };
+  let persistedKeys: string[] = [];
+  const stateMap = new Map<string, unknown>();
+  const memStore = {
+    state<T>(key: string): T | null { return (stateMap.get(key) as T | undefined) ?? null; },
+    saveLiveState(key: string, value: unknown): void {
+      stateMap.set(key, value);
+      if (key === 'guardianTriggeredPools' && Array.isArray(value)) persistedKeys = [...value as string[]];
+    },
+  };
+
+  const cfg = readArbConfig({ enabled: true, guardianEnabled: true, guardianTriggerPct: 75, guardianRecoverPct: 65, guardianIntervalSec: 30 });
+  const guardian = createMarginGuardian({
+    now: () => clock,
+    maxAgeMs: 180_000,
+    store: memStore,
+    activeVenues: () => ['entropy', 'xyz'],
+    accounts: () => ({ entropy: { address: MAIN_ADDR } }),
+    readAccount: venue => venue === 'xyz'
+      ? { at: clock, snapshot: xyzSnap, error: null }
+      : { at: clock, snapshot: entSnap, error: null },
+    refreshAccounts: async () => {},
+    openPositions: () => [],
+    requestClosePosition: () => false,
+  });
+
+  // 1) unifiedAccount 82% 触发 -> 持久化共享键 hl:<hash>
+  await guardian.runCycle(cfg, new AbortController().signal);
+  assert.equal(persistedKeys.length, 1);
+  const sharedKey = persistedKeys[0]!;
+  assert.equal(sharedKey.endsWith(':entropy'), false);
+  assert.ok(guardian.blockReason(cfg, 'entropy'));
+  assert.ok(guardian.blockReason(cfg, 'xyz'));
+
+  // 2) 使用率回落到 70%（介于 recover=65% 与 trigger=75% 之间）同时切为 separate（disabled）：
+  //    严禁绕过迟滞解除保护，且将共享键迁移为分池键，不得遗留幽灵共享键。
+  clock += 30_000;
+  entSnap = { collateral: 1000, available: 300, equity: 1000, marginUsed: 700, accountMode: 'disabled', positions: [] };
+  xyzSnap = { collateral: 1000, available: 300, equity: 1000, marginUsed: 700, accountMode: 'disabled', positions: [] };
+  await guardian.runCycle(cfg, new AbortController().signal);
+  assert.ok(guardian.blockReason(cfg, 'entropy'), 'unified->separate 70% 必须维持迟滞拦截');
+  assert.ok(guardian.blockReason(cfg, 'xyz'), 'unified->separate 70% 必须维持迟滞拦截');
+  assert.equal(persistedKeys.includes(sharedKey), false, '迁移后旧共享键不得残留');
+  assert.equal(persistedKeys.length, 2, '应迁移为 entropy/xyz 两个分池键');
+
+  // 3) 仅 entropy 降到 60%（<=65%），xyz 仍在 70%：entropy 解除，xyz 仍拦截，且共享键不复活
+  clock += 30_000;
+  entSnap = { collateral: 1000, available: 400, equity: 1000, marginUsed: 600, accountMode: 'disabled', positions: [] };
+  await guardian.runCycle(cfg, new AbortController().signal);
+  assert.equal(guardian.blockReason(cfg, 'entropy'), null);
+  assert.ok(guardian.blockReason(cfg, 'xyz'));
+  assert.equal(persistedKeys.length, 1);
+  assert.ok(persistedKeys[0]!.endsWith(':xyz'));
+
+  // 4) separate（仅 xyz 触发）切回 unifiedAccount 且使用率 70%：仍维持迟滞拦截并迁移回共享键
+  clock += 30_000;
+  entSnap = { collateral: 1000, available: 300, equity: 1000, marginUsed: 700, accountMode: 'unifiedAccount', positions: [] };
+  xyzSnap = { collateral: 1000, available: 300, equity: 1000, marginUsed: 700, accountMode: 'unifiedAccount', positions: [] };
+  await guardian.runCycle(cfg, new AbortController().signal);
+  assert.ok(guardian.blockReason(cfg, 'entropy'), 'separate->unified 70% 必须继承触发态并拦截');
+  assert.ok(guardian.blockReason(cfg, 'xyz'));
+  assert.deepEqual(persistedKeys, [sharedKey], '应收敛为唯一共享键并清除旧分池键');
+
+  // 5) unifiedAccount 降到 60%（<=65%）：全部关联键清零
+  clock += 30_000;
+  entSnap = { collateral: 1000, available: 400, equity: 1000, marginUsed: 600, accountMode: 'unifiedAccount', positions: [] };
+  xyzSnap = { collateral: 1000, available: 400, equity: 1000, marginUsed: 600, accountMode: 'unifiedAccount', positions: [] };
+  await guardian.runCycle(cfg, new AbortController().signal);
+  assert.equal(guardian.blockReason(cfg, 'entropy'), null);
+  assert.equal(guardian.blockReason(cfg, 'xyz'), null);
+  assert.deepEqual(persistedKeys, []);
 });

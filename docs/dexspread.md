@@ -3658,3 +3658,15 @@ v0.237.0 精简页面时去掉了第 14 节的「账户资产」页签（后端�
 研究扩展以结构化校验异常交给日志入口，只在该入口格式化字段和原因。相同端点及原因限频 5 分钟，最多保留 64 项。轮次越界、未知版本、历史窗口冲突、未来回传时间和测时记录越界分别记录，时间上限随轮询推进不改变限频键。读取异常不回显外部文本，日志写入失败不影响基础采集和执行器摘要。
 
 每行按自身 `sourceAt` 显示盘口年龄，超过 45 秒标过期，缺失标时间未知。任一持仓行过期或未知，或回报过期、页面刷新失败时，保守和理想账本的合计 MTM 保留原值并注明历史估值。仅空仓行缺源不降低其他持仓估值的时效。
+
+## 93. VarLighter 实盘执行、保证金守卫、剥头皮与前端稳定性加固（R3，回滚版本 v0.326.1）
+
+- **用户可见行为**：
+  1. **Lighter 下单与查单语义收紧**：HTTP `/sendTx` 仅在非 408/499 的 `<500` 响应且返回明确客户端拒单码（`20000..28999` 或 `400/422/429`）且无 `tx_hash` 时判拒单，其余一律保持 `unknown`；REST `lookup()` 先核对身份与同号查重，区分「查无此单（`absent`）」与「非终态/身份不符/重号（`unknown`）」；私有 WS 补齐 `ownerAccountIndex`/`isAsk`/`initialBaseAmount` 身份校验且 `prepareWait` 不直接命中发单前旧缓存；`place()` 将 WS/REST 确认等待移出 `serial()` 队列消除队头阻塞；私有流增加 15 秒订阅超时重连及未订阅期错误重连。
+  2. **保证金守卫 fail-closed 与跨模式迟滞收敛**：周期巡检仅向 `runCycle` 传入停服信号，单所 20 秒超时不再导致整轮早退跳过 `stale`/告警与健康所减仓；`blockReason()`、`alerts()`、`view()` 在启用期对未巡检、过期、报错或无可用池一律 fail-closed；Lighter/RH 保证金解析与 `computeMarginUsagePct` 统一取 `Math.max(derivedMargin, finiteMargin)`，防止空仓挂单或全仓 `allocated_margin:"0"` 遮蔽真实占用；Hyperliquid 同址统一/分账模式切换时协同迁移与核验 `hl:<hash>` 及 `hl:<hash>:<venue>` 触发键，防绕过恢复迟滞线与残留幽灵键。
+  3. **剥头皮账本原子性与恢复边界**：`openGate` 在 `hasDirty()` 时禁止新开仓（反手自动降级为只减仓平仓）；`sendOrder` 事务同步刷出脏 `history`/`summary`/`openMisses`（`manualClose`/`dismiss`/`resume` 写盘或回执失败回滚内存并返回 `503 storage_unavailable`）；双腿平衡 `rolling_unwind` 仅在首腿过 `beforeSend` 前校验 `guardRollingUnwind()`；`scalp-live` 与 `live-recovery` 遇活动单/身份冲突或未满 `ORDER_EXPIRY_MS` 时禁止账户持仓差额结单，且 `absent` 叠加持仓变动不冒充本单成交。
+  4. **下单测速停服 ALO 撤单与重启核对**：优雅停服先中止 `runStop` 结束驻留，为已入簿远价 ALO 订单保留 4 秒独立撤单保护窗（不绑 `liveStop`）；`reconcile` 遇在簿活动单透出原因并支持显式撤单核对（`cancel: true`），同步将该路由纳入 `DEX_AGENT_CHECK_PATHS` 放宽 IPC 超时。
+  5. **前端 DEX 交易防自锁与新鲜度门禁**：`submitDexCommand` 在 `StepUpCancelledError` 及未进入 DEX 的前置 401/403（`step_up_required`/`csrf`/`read_only`）时清理 `requestId` 并透传原错；下单测速页接入单调/本地时钟传递 `extraAgeMs` 并在非 `ready` 态禁发及确认后复核，补充陈旧/离线横幅与待核对 ALO 撤单按钮；实盘页与两个折叠成本/返佣面板持续展示 `readFailure()` 并将 `live.status === 'ready'` 接入高危开仓/恢复/保存门禁（保留关闭实盘与人工平仓）；预测挂单 `mergeMakerServerIntoDraft` 通过 `onSameServer`/`patchDirtyForm` 补齐异步候选配对。
+- **影响面与待改文件**：`src/varlighter/{orders,lighter-private,margin-guardian,accounts,engine,scalp-live,live-recovery,live,order-bench}.ts`、`src/dex/ipc.ts`、`web/src/varlighter/{dex-trade-requests,parts,VarLighterOrderBench,varlighter-order-bench-form,VarLighterLive,VarLighterRebateLedger,varlighter-maker-form}.ts(x)`、对应 `test/` 与 `web/test/` 单测及本文档。不改 SQLite 表结构、不改 `config.json` 格式、不新增外部依赖。
+- **失败路径与回滚版本**：所有异常、超时、冲突、写盘失败与陈旧快照路径均保持 fail-closed（不猜零成交、不漏对冲、不放行开新仓，紧急降险与人工平仓通道保持可用）。回滚直接切回 `v0.326.1`（无库结构或配置迁移）。
+- **范围外事项**：不触碰 `src/exdiv-arb/*`、`src/live/*`、`src/crossex/*`、`src/security/*`、`src/service/*` 及非 VarLighter 模块。

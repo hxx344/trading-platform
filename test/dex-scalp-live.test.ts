@@ -1079,15 +1079,24 @@ test('R3 故障路径：写盘失败不发单、重启 unknown 查单与账户�
   assert.equal(trader.active()[0]!.state, 'opening');
 
   const rebooted = build();
+  // P1-7：未满 ORDER_EXPIRY_MS.entropy（60s）前不得按账户差额结单
   state.clock = T0 + 26_000;
   state.resolveQueue.push({ kind: 'unknown', reason: '交易所查询暂时超时' });
   await rebooted.drive();
   assert.equal(state.sent.length, 1);
   assert.equal(state.resolved.length, 1);
+  assert.equal(rebooted.active()[0]!.state, 'opening', '未满 ORDER_EXPIRY_MS.entropy 前保持 opening');
+
+  // 满 ORDER_EXPIRY_MS.entropy 后无活动/冲突证据，方可按账户差额核对结单
+  state.clock = T0 + 5_000 + 61_000;
+  state.resolveQueue.push({ kind: 'unknown', reason: '交易所查询暂时超时' });
+  await rebooted.drive();
+  assert.equal(state.sent.length, 1);
+  assert.equal(state.resolved.length, 2);
   assert.equal(rebooted.active()[0]!.state, 'open');
 
   // 3. 超期 unknown -> stuck -> DISMISS -> resume
-  state.clock = T0 + 27_000;
+  state.clock = T0 + 5_000 + 62_000;
   state.accountAt = state.clock;
   state.placeQueue.push({ outcome: { kind: 'unknown', reason: '一直不明' }, real: 0 });
   rebooted.manualClose({ id: rebooted.active()[0]!.id });
@@ -2716,4 +2725,141 @@ test('v0.176.0 130% 返佣拆账（T3 自返 80% + 推荐全返 50%）：负净�
     (err: unknown) => err instanceof Error && /还没有逐笔录制库/.test(err.message),
     '省略 feeBps 时自动套用 -0.2592 通过参数校验并进入逐笔库检查',
   );
+});
+
+test('P0-3：剥头皮 recordClosed 写盘失败设脏后，openGate 拒开新仓且下次 sendOrder 事务原子刷出脏 history/summary 保住日亏熔断', async t => {
+  const h = setupScalpHarness(t);
+  const { store, state, setLeadQuote, setEntQuote, settle } = h;
+  let failTx = false;
+  const flaky: typeof store = {
+    ...store,
+    writeLiveTransaction(work) {
+      if (failTx) throw new Error('SQLITE_BUSY');
+      store.writeLiveTransaction(work);
+    },
+  };
+  const trader = h.build(flaky);
+  const preset = SCALP_PRESET_MAP.get('sndk_balanced')!;
+  const NVDA_BIN = makeCand('NVDAUSDT', 'NVDA', 102);
+  state.candidates.set(NVDA_BIN.pairKey, NVDA_BIN);
+  trader.updateConfig({
+    on: true,
+    limits: { ...DEFAULT_SCALP_LIVE_LIMITS, dailyLossUsd: 5, maxOpen: 2, maxNotionalUsd: 2_000, requireGrowthMode: true, maxQuoteAgeSec: 5 },
+    pairs: {
+      [SNDK_BIN.pairKey]: { enabled: true, presetId: preset.id, ...preset.params, triggerBps: 8, exitBps: 8, windowMs: 1_000, followShare: 0.5, notionalUsd: 500, cooldownSec: 0, maxHoldSec: 10 },
+      [NVDA_BIN.pairKey]: { enabled: true, presetId: preset.id, ...preset.params, triggerBps: 8, exitBps: 8, windowMs: 1_000, followShare: 0.5, notionalUsd: 500, cooldownSec: 0, maxHoldSec: 60 },
+    },
+  }, k => state.candidates.get(k));
+
+  // 1) 开两笔仓：SNDK 与 NVDA
+  state.clock = T0 + 5_000;
+  state.accountAt = state.clock;
+  setLeadQuote('SNDKUSDT', 100, T0 + 4_000);
+  setEntQuote('SNDK', 100, T0 + 4_000);
+  setLeadQuote('SNDKUSDT', 100.2, T0 + 5_000);
+  setEntQuote('SNDK', 100, T0 + 5_000);
+  trader.onLeadTick(SNDK_BIN, T0 + 5_000);
+  await settle();
+  await trader.idle();
+
+  setLeadQuote('NVDAUSDT', 100, T0 + 4_000);
+  setEntQuote('NVDA', 100, T0 + 4_000);
+  setLeadQuote('NVDAUSDT', 100.2, T0 + 5_000);
+  setEntQuote('NVDA', 100, T0 + 5_000);
+  trader.onLeadTick(NVDA_BIN, T0 + 5_000);
+  await settle();
+  await trader.idle();
+  assert.equal(trader.active().length, 2);
+
+  // 2) SNDK 触发平仓亏损 ~$10（超过 dailyLossUsd=5），回报后写盘遇 SQLITE_BUSY 导致 history/summary 留脏
+  const sndkPos = trader.active().find(p => p.pairKey === SNDK_BIN.pairKey)!;
+  state.clock = T0 + 16_000;
+  state.accountAt = state.clock;
+  setEntQuote('SNDK', 98.0, T0 + 16_000);
+  setLeadQuote('SNDKUSDT', 98.0, T0 + 16_000);
+  state.placeQueue.push({
+    outcome: order => {
+      failTx = true;
+      return { kind: 'done', filledQty: order.qty, avgPrice: 98.0, note: 'filled', ackAt: state.clock, confirmAt: state.clock, confirmSource: 'sync' };
+    },
+    real: order => order.qty,
+  });
+  trader.manualClose({ id: sndkPos.id });
+  await settle();
+  await trader.idle();
+  assert.equal(trader.active().length, 1, 'SNDK 已从内存 active 移除');
+  assert.equal((store.state<unknown[]>(SCALP_LIVE_HISTORY_KEY) ?? []).length, 0, '写盘失败后磁盘尚无平仓记录');
+
+  // 3) 此时仍有脏键未落盘：来新的开仓信号必须被 openGate 拦截，不得覆盖 active 丢账！
+  state.clock = T0 + 17_000;
+  state.accountAt = state.clock;
+  setLeadQuote('SNDKUSDT', 98.0, T0 + 16_000);
+  setEntQuote('SNDK', 98.0, T0 + 16_000);
+  setLeadQuote('SNDKUSDT', 98.2, T0 + 17_000);
+  setEntQuote('SNDK', 98.0, T0 + 17_000);
+  const sendsBeforeGate = state.sent.length;
+  trader.onLeadTick(SNDK_BIN, T0 + 17_000);
+  await settle();
+  await trader.idle();
+  assert.equal(state.sent.length, sendsBeforeGate, 'hasDirty() 期间 openGate 必须拒绝新开仓');
+
+  // 4) 写库恢复后对仍在持的 NVDA 执行平仓 sendOrder：
+  //    sendOrder 落盘事务必须把脏 history/summary 与新 active/runtime 同事务一起刷盘！
+  //    假设发单后立刻崩溃（不等平仓成交），重启后 SNDK 的平仓记录与日亏熔断必须完整保留！
+  failTx = false;
+  state.clock = T0 + 18_000;
+  state.accountAt = state.clock;
+  setEntQuote('NVDA', 100.0, T0 + 18_000);
+  state.placeQueue.push({ outcome: { kind: 'unknown', reason: '进程崩溃前断网' }, real: 0 });
+  trader.manualClose({ id: trader.active()[0]!.id });
+  await settle();
+  await trader.idle();
+
+  const diskHistory = store.state<unknown[]>(SCALP_LIVE_HISTORY_KEY) ?? [];
+  const diskSummary = store.state<{ totals: { trades: number }; dayNetUsd: number }>(SCALP_LIVE_SUMMARY_KEY);
+  assert.equal(diskHistory.length, 1, 'sendOrder 事务必须把此前脏 history 同步落盘');
+  assert.ok(diskSummary && diskSummary.totals.trades === 1 && diskSummary.dayNetUsd < -5, 'sendOrder 事务必须同步落盘脏 summary 并保留日亏');
+
+  const rebooted = h.build(store);
+  assert.equal(rebooted.history().length, 1, '重启后已平仓账本完整保留');
+  assert.ok(rebooted.view().todayNetUsd < -5, '重启后当日已实现亏损不丢失，继续守住日亏熔断');
+});
+
+test('P1-7：剥头皮未知单在活动单、身份冲突与查无叠加外部持仓变化时禁止按账户差额结单', async t => {
+  const cases: Array<[string, ResolveOutcome, number]> = [
+    ['活动单（这笔单还挂着）', { kind: 'unknown', reason: '这笔单还挂着', active: true }, 5],
+    ['身份冲突', { kind: 'unknown', reason: '交易所返回的订单身份与原订单不符', conflict: true }, 5],
+    ['查无此单叠加外部/ADL 同向仓位变化', { kind: 'absent', reason: '交易所查无此单' }, 5],
+  ];
+  for (const [label, resolveOutcome, externalSize] of cases) {
+    const h = setupScalpHarness(t);
+    const { state, setLeadQuote, setEntQuote, settle } = h;
+    const trader = h.build();
+    const preset = SCALP_PRESET_MAP.get('sndk_balanced')!;
+    trader.updateConfig({
+      on: true,
+      limits: DEFAULT_SCALP_LIVE_LIMITS,
+      pairs: { [SNDK_BIN.pairKey]: { enabled: true, presetId: preset.id, ...preset.params, triggerBps: 8, windowMs: 1_000, notionalUsd: 500 } },
+    }, k => state.candidates.get(k));
+
+    state.clock = T0 + 5_000;
+    state.accountAt = state.clock;
+    state.placeQueue.push({ outcome: { kind: 'unknown', reason: '网络抖动' }, real: 0 });
+    setLeadQuote('SNDKUSDT', 100, T0 + 4_000);
+    setEntQuote('SNDK', 100, T0 + 4_000);
+    setLeadQuote('SNDKUSDT', 100.2, T0 + 5_000);
+    setEntQuote('SNDK', 100, T0 + 5_000);
+    trader.onLeadTick(SNDK_BIN, T0 + 5_000);
+    await settle();
+    await trader.idle();
+    assert.equal(trader.active()[0]!.state, 'opening');
+
+    // 模拟交易所账户出现同向持仓差额，并推进时间超过 ORDER_EXPIRY_MS.entropy（60s）
+    state.book.set('SNDK', externalSize);
+    state.clock = T0 + 5_000 + 65_000;
+    state.resolveQueue.push(resolveOutcome);
+    await trader.drive();
+    assert.equal(trader.active()[0]!.state, 'opening', `${label}：严禁按账户差额结单`);
+    assert.ok(trader.active()[0]!.pending !== null, `${label}：必须保留 pending 待核对`);
+  }
 });

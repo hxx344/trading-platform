@@ -150,13 +150,56 @@ test('完整账户解析：Lighter 权益/杠杆/强平价/资产与异常可选
     }],
   }, ACCOUNT);
   assert.deepEqual(lighter, {
-    collateral: 300.25, available: 250.5, equity: 312.8, marginUsed: 35.25, unrealizedPnl: 12.55,
+    collateral: 300.25, available: 250.5, equity: 312.8, marginUsed: 312.8 - 250.5, unrealizedPnl: 12.55,
     assets: [{ symbol: 'USDC', balance: 300.25, locked: 12.5 }],
     positions: [{
       symbol: 'ETH', size: 0.1, valueUsd: 352.5, entryPrice: 3400, unrealizedPnl: 12.55, realizedPnl: 3.2,
       liquidationPrice: null, leverage: 10, marginMode: 'cross', marketId: 0,
     }],
   });
+
+  // 防御修复：空仓挂单/锁仓与全仓 allocated_margin:"0" 不得遮蔽真实占用；allocated_margin 更大时取较大值。
+  const emptyWithOpenOrders = parseLighterAccount({
+    code: 200,
+    accounts: [{
+      account_index: ACCOUNT,
+      collateral: '500',
+      available_balance: '100',
+      total_asset_value: '500',
+      positions: [],
+    }],
+  }, ACCOUNT);
+  assert.equal(emptyWithOpenOrders.marginUsed, 400, '空仓但挂单占满可用余额时 marginUsed 必须反映 equity - available');
+
+  const crossZeroAlloc = parseLighterAccount({
+    code: 200,
+    accounts: [{
+      account_index: ACCOUNT,
+      collateral: '1000',
+      available_balance: '150',
+      total_asset_value: '1000',
+      positions: [{
+        market_id: 0, symbol: 'NVDA', sign: 1, position: '5', avg_entry_price: '100', position_value: '500',
+        unrealized_pnl: '0', initial_margin_fraction: '10', liquidation_price: '80', margin_mode: 0, allocated_margin: '0',
+      }],
+    }],
+  }, ACCOUNT);
+  assert.equal(crossZeroAlloc.marginUsed, 850, '全仓 allocated_margin:"0" 不得覆盖 equity - available');
+
+  const allocHigher = parseLighterAccount({
+    code: 200,
+    accounts: [{
+      account_index: ACCOUNT,
+      collateral: '300',
+      available_balance: '280',
+      total_asset_value: '300',
+      positions: [{
+        market_id: 0, symbol: 'ETH', sign: 1, position: '0.1', avg_entry_price: '3400', position_value: '340',
+        unrealized_pnl: '0', initial_margin_fraction: '10', liquidation_price: '0', margin_mode: 1, allocated_margin: '35.25',
+      }],
+    }],
+  }, ACCOUNT);
+  assert.equal(allocHigher.marginUsed, 35.25, 'allocated_margin 大于 derivedMargin 时取 allocated_margin');
 
   // 可选字段坏值不拖垮持仓读取，保守降级为 null。
   const degraded = parseLighterAccount({

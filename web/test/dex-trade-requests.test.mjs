@@ -132,3 +132,75 @@ test('请求指纹使用将发送的 JSON 快照，保留数组顺序和 Unicode
     + fingerprint('{"limits":{"a":[null,null,0,17],"z":"配对"},"on":false}'));
   assert.equal(Object.hasOwn(JSON.parse(saved)[0], 'input'), false);
 });
+
+test('P1-9：StepUpCancelledError 与前置 401/403（step_up_required/csrf/read_only）释放槽位防自锁，其他失败仍保留原编号', async t => {
+  const { ApiError } = await import('../src/api.ts');
+  const { attachStepUpHost, cancelStepUp, clearStepUpToken, StepUpCancelledError } = await import('../src/shared/step-up-client.ts');
+  const entries = new Map();
+  const pending = createPendingDexCommands(() => ({
+    getItem: key => entries.get(key) ?? null,
+    setItem: (key, value) => entries.set(key, value),
+    removeItem: key => entries.delete(key),
+  }));
+  clearStepUpToken();
+  t.after(() => { clearStepUpToken(); });
+
+  // 1) StepUpCancelledError：挂起弹窗被用户取消 -> 立即清槽、原样抛出 StepUpCancelledError、允许立刻重试
+  const detach = attachStepUpHost(prompt => {
+    if (prompt) queueMicrotask(() => cancelStepUp('用户取消校验', prompt.id));
+  });
+  t.after(detach);
+  let mode = 'step_up_cancel';
+  t.mock.method(globalThis, 'fetch', async () => {
+    if (mode === 'step_up_cancel') {
+      return Response.json({ code: 'step_up_required', message: '需要二次校验', methods: ['totp'] }, { status: 403 });
+    }
+    if (mode === 'step_up_unrecoverable') {
+      return Response.json({ code: 'step_up_required', message: '无可用验证因子', methods: [] }, { status: 403 });
+    }
+    if (mode === 'csrf') {
+      return Response.json({ code: 'csrf', message: '缺少本页面请求标记' }, { status: 403 });
+    }
+    if (mode === 'read_only') {
+      return Response.json({ code: 'read_only', message: '只读令牌不能执行写操作' }, { status: 403 });
+    }
+    if (mode === 'unauthorized') {
+      return Response.json({ code: 'unauthorized', message: '登录已过期' }, { status: 401 });
+    }
+    if (mode === 'forbidden_unknown') {
+      return Response.json({ code: 'upstream_forbidden', message: '上游拒绝' }, { status: 403 });
+    }
+    return Response.json({ code: 'bad_gateway', message: '网关超时' }, { status: 502 });
+  });
+
+  await assert.rejects(
+    submitDexCommand('live-resume', {}, undefined, pending),
+    err => err instanceof StepUpCancelledError && err.message === '用户取消校验',
+  );
+  assert.deepEqual(pending.getSnapshot().items, [], '取消二次校验后必须清空待查槽位');
+
+  // 2) 前置 403 step_up_required（unrecoverable）、csrf、read_only 与 401：均清槽并保留 ApiError 原错
+  for (const [caseMode, expectedStatus] of [
+    ['step_up_unrecoverable', 403],
+    ['csrf', 403],
+    ['read_only', 403],
+    ['unauthorized', 401],
+  ]) {
+    mode = caseMode;
+    await assert.rejects(
+      submitDexCommand('live-resume', {}, undefined, pending),
+      err => err instanceof ApiError && err.status === expectedStatus,
+    );
+    assert.deepEqual(pending.getSnapshot().items, [], `${caseMode} 必须释放槽位`);
+  }
+
+  // 3) 非白名单 403 与 502：不得误清槽位，保留原编号防重复提交
+  mode = 'forbidden_unknown';
+  await assert.rejects(submitDexCommand('live-resume', {}, undefined, pending), /请查询原编号/);
+  assert.equal(pending.getSnapshot().items.length, 1, '未知 403 必须保留原编号');
+  pending.clear(pending.getSnapshot().items[0].requestId);
+
+  mode = 'gateway_502';
+  await assert.rejects(submitDexCommand('live-resume', {}, undefined, pending), /请查询原编号/);
+  assert.equal(pending.getSnapshot().items.length, 1, '502 必须保留原编号');
+});

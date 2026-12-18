@@ -103,9 +103,8 @@ export function guardianSettingsFrom(config: Pick<ArbConfig, 'guardianEnabled' |
 }
 
 /** 计算账户保证金使用率：
- * - Hyperliquid unifiedAccount 下全账户可用余额来自共享现货账本，单 DEX 的 marginUsed 不含其他 HIP-3 盘占用，
- *   因此按 max(equity - available, marginUsed ?? 0) 反映全池真实占用，防止单盘空仓漏报；
- * - 其余模式（separate / Lighter / RH）按 (marginUsed ?? (equity - available)) / equity * 100 夹紧至 [0, 100]。 */
+ * 统一取 max(equity - available, marginUsed ?? 0) 反映真实占用（兼容 Hyperliquid unifiedAccount 共享账本、
+ * 空仓挂单/锁仓占用以及 Lighter/RH 全仓 allocated_margin:"0"），再按 equity 夹紧至 [0, 100]。 */
 export function computeMarginUsagePct(
   snapshot: Pick<AccountSnapshot, 'equity' | 'collateral' | 'available' | 'marginUsed' | 'accountMode'> | null | undefined,
 ): { usagePct: number | null; equityUsd: number | null; availableUsd: number | null; marginUsedUsd: number | null } {
@@ -124,9 +123,7 @@ export function computeMarginUsagePct(
     ? snapshot.marginUsed
     : null;
   const derivedMargin = Math.max(0, rawEquity - avail);
-  const marginUsed = snapshot.accountMode === 'unifiedAccount'
-    ? (finiteMargin !== null ? Math.max(derivedMargin, finiteMargin) : derivedMargin)
-    : (finiteMargin !== null ? finiteMargin : derivedMargin);
+  const marginUsed = finiteMargin !== null ? Math.max(derivedMargin, finiteMargin) : derivedMargin;
   const usagePct = clamp((marginUsed / rawEquity) * 100, 0, 100);
   return { usagePct, equityUsd: rawEquity, availableUsd: avail, marginUsedUsd: marginUsed };
 }
@@ -262,36 +259,95 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
     try { deps.onAuditEvent?.(ev); } catch (error) { deps.log?.(`varlighter: Guardian 审计事件通知失败：${String(error)}`); }
   };
 
-  // 对外 poolKey 保持原样。内部按真实账户区分 Lighter/RH，同一统一账户只保存一份触发状态。
-  function resolvePoolsNow() {
+  interface ResolvedPool extends GuardianPoolInfo {
+    stateKey: string;
+    unified: boolean;
+    walletKey: string | null;
+    aliasKeys: string[];
+    sharedHlVenues: readonly ('entropy' | 'xyz')[];
+  }
+
+  // 对外 poolKey 保持原样。内部按真实账户区分 Lighter/RH；同址 Hyperliquid 统一与分账双键协同识别防绕迟滞与幽灵键。
+  function resolvePoolsNow(): ResolvedPool[] {
     const accounts = deps.accounts(), venues = deps.activeVenues();
     const modes = {
       entropy: deps.readAccount('entropy')?.snapshot?.accountMode,
       xyz: deps.readAccount('xyz')?.snapshot?.accountMode,
     };
     const ent = accounts.entropy?.address, xyz = accounts.xyz?.address ?? ent;
+    const sameHlAddr = Boolean(ent && xyz && ent.toLowerCase() === xyz.toLowerCase());
     // 重启或两路都未读到模式时仍按已触发的同址共享池拦截，等统一模式的新鲜快照再决策。
-    if (!modes.entropy && !modes.xyz && ent && xyz?.toLowerCase() === ent.toLowerCase() && triggered.has(`hl:${hlPoolHash(ent)}`)) {
+    if (!modes.entropy && !modes.xyz && sameHlAddr && ent && triggered.has(`hl:${hlPoolHash(ent)}`)) {
       modes.entropy = 'unifiedAccount';
     }
     return resolveGuardianPools(accounts, venues, modes).map(pool => {
       const venue = pool.primaryVenue;
       if (venue === 'lighter' || venue === 'rh') {
-        return { ...pool, stateKey: `${venue}:${accountHashOf(venue, accounts)}`, unified: false };
+        const stateKey = `${venue}:${accountHashOf(venue, accounts)}`;
+        return { ...pool, stateKey, unified: false, walletKey: null, aliasKeys: [stateKey], sharedHlVenues: [] };
       }
       const address = venue === 'entropy' ? ent : xyz;
-      const wallet = address && `hl:${hlPoolHash(address)}`;
+      const wallet = address ? `hl:${hlPoolHash(address)}` : null;
       const unified = Boolean(wallet && (pool.poolKey === wallet || modes[venue] === 'unifiedAccount'
         || (!modes[venue] && triggered.has(wallet))));
-      return { ...pool, stateKey: unified && wallet ? wallet : pool.poolKey, unified };
+      const stateKey = unified && wallet ? wallet : pool.poolKey;
+      const sharedHlVenues: ('entropy' | 'xyz')[] = sameHlAddr && wallet
+        ? ['entropy', 'xyz']
+        : [venue];
+      const aliasKeys = !wallet
+        ? [stateKey]
+        : unified
+          ? [...new Set([wallet, ...sharedHlVenues.map(v => `${wallet}:${v}`), ...pool.venues.map(v => `${wallet}:${v}`)])]
+          : [...new Set([stateKey, wallet])];
+      return { ...pool, stateKey, unified, walletKey: wallet, aliasKeys, sharedHlVenues };
     });
   }
 
-  function runtimeFor(key: string): PoolRuntimeState | undefined {
-    return poolState.get(key) ?? (triggered.has(key) ? {
+  const isPoolTriggered = (pool: ResolvedPool): boolean => pool.aliasKeys.some(k => triggered.has(k));
+
+  function runtimeFor(pool: ResolvedPool): PoolRuntimeState | undefined {
+    return poolState.get(pool.stateKey) ?? (isPoolTriggered(pool) ? {
       status: 'stale', usagePct: null, equityUsd: null, availableUsd: null,
       marginUsedUsd: null, snapshotAt: null, error: '已触发保护，等待重新核对账户',
     } : undefined);
+  }
+
+  function effectivePoolState(pool: ResolvedPool, time: number): PoolRuntimeState & { initialized: boolean } {
+    const base = runtimeFor(pool);
+    const reads = pool.venues.map(v => deps.readAccount(v));
+    const freshReads = reads.filter((r): r is GuardianAccountRead & { at: number; snapshot: AccountSnapshot } =>
+      r !== null && r.snapshot !== null && r.at !== null && r.error === null
+      && r.at <= time && time - r.at <= deps.maxAgeMs);
+    const modeConflict = pool.unified && freshReads.some(r => {
+      const mode = r.snapshot.accountMode;
+      return mode != null && mode !== 'unifiedAccount';
+    });
+    const validReads = modeConflict ? [] : freshReads.filter(r => !pool.unified || r.snapshot.accountMode === 'unifiedAccount');
+    const readErr = modeConflict
+      ? '同址账户模式不一致，等待重新核对'
+      : reads.map(r => r?.error).find(Boolean) ?? '账户快照过期或拉取失败';
+    if (!base) {
+      return {
+        status: 'stale',
+        usagePct: null,
+        equityUsd: null,
+        availableUsd: null,
+        marginUsedUsd: null,
+        snapshotAt: null,
+        error: validReads.length ? '等待保证金守卫首轮核对' : readErr,
+        initialized: false,
+      };
+    }
+    const runtimeExpired = base.snapshotAt === null || base.snapshotAt > time || time - base.snapshotAt > deps.maxAgeMs;
+    if (base.status === 'stale' || runtimeExpired || validReads.length === 0) {
+      return {
+        ...base,
+        status: 'stale',
+        error: base.error ?? readErr,
+        initialized: true,
+      };
+    }
+    return { ...base, initialized: true };
   }
 
   function syncConfig(config: ArbConfig): void {
@@ -314,10 +370,14 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
   function blockReason(config: ArbConfig, venue: LiveVenue): string | null {
     const settings = guardianSettingsFrom(config);
     if (!isActive(config)) return null;
+    const time = deps.now();
     const pools = resolvePoolsNow();
     const pool = pools.find(p => p.venues.includes(venue));
-    const state = pool ? runtimeFor(pool.stateKey) : undefined;
-    if (!state || state.status === 'normal') return null;
+    if (!pool) {
+      return `保证金守卫：${VENUE_NAMES[venue]} 账户快照未就绪或凭据异常，已暂停新开仓（只减仓）`;
+    }
+    const state = effectivePoolState(pool, time);
+    if (state.status === 'normal') return null;
     if (state.status === 'stale') {
       return `保证金守卫：${VENUE_NAMES[venue]} 账户快照过期或拉取失败，已暂停新开仓（只减仓）`;
     }
@@ -328,10 +388,12 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
   function alerts(config: ArbConfig): { key: string; text: string }[] {
     const settings = guardianSettingsFrom(config);
     if (!isActive(config)) return [];
+    const time = deps.now();
     const out: { key: string; text: string }[] = [];
     for (const pool of resolvePoolsNow()) {
-      const state = runtimeFor(pool.stateKey);
-      if (!state || state.status === 'normal') continue;
+      const state = effectivePoolState(pool, time);
+      if (state.status === 'normal') continue;
+      if (!state.initialized && lastCheckAt === null) continue;
       if (state.status === 'stale') {
         out.push({
           key: `guardian:stale:${pool.poolKey}`,
@@ -355,17 +417,20 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
     const blockedVenues: LiveVenue[] = [];
 
     for (const pool of pools) {
-      const runtime = active ? runtimeFor(pool.stateKey) : undefined;
+      const effective = active ? effectivePoolState(pool, time) : undefined;
+      const runtime = active ? runtimeFor(pool) : undefined;
       for (const venue of pool.venues) {
         const read = deps.readAccount(venue) ?? (venue !== pool.primaryVenue ? deps.readAccount(pool.primaryVenue) : null);
         const computed = computeMarginUsagePct(read?.snapshot);
         const sharedWith = venue !== pool.primaryVenue ? pool.primaryVenue : null;
         const staleRead = active && (
-          !read || read.at === null || read.snapshot === null || read.error !== null || time - read.at > deps.maxAgeMs
+          !read || read.at === null || read.snapshot === null || read.error !== null || read.at > time || time - read.at > deps.maxAgeMs
         );
         const status: GuardianVenueStatus = !active
           ? 'normal'
-          : runtime?.status ?? (staleRead ? 'stale' : 'normal');
+          : effective!.status !== 'normal'
+            ? effective!.status
+            : (!pool.unified && staleRead ? 'stale' : 'normal');
         if (active && status !== 'normal') blockedVenues.push(venue);
         activeVenues.push({
           venue,
@@ -378,7 +443,9 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
           marginUsedUsd: runtime?.marginUsedUsd ?? computed.marginUsedUsd,
           snapshotAt: runtime?.snapshotAt ?? read?.at ?? null,
           status,
-          error: active ? (runtime?.error ?? read?.error ?? null) : (read?.error ?? null),
+          error: active
+            ? (status === 'stale' ? (effective?.error ?? read?.error ?? '账户快照过期或未就绪') : (runtime?.error ?? read?.error ?? null))
+            : (read?.error ?? null),
         });
       }
     }
@@ -429,9 +496,11 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
       }
 
       const openList = deps.openPositions();
+      const wasTriggeredByKey = new Map(pools.map(p => [p.stateKey, isPoolTriggered(p)]));
+      const cycleOutcomes = new Map<string, GuardianVenueStatus>();
       for (const pool of pools) {
         const prev = poolState.get(pool.stateKey);
-        const wasTriggered = triggered.has(pool.stateKey);
+        const wasTriggered = wasTriggeredByKey.get(pool.stateKey) ?? false;
         const prevStatus: GuardianVenueStatus = prev?.status ?? 'normal';
         const candidateReads = pool.venues.map(v => ({ venue: v, read: deps.readAccount(v) }));
         const freshReads = candidateReads
@@ -479,6 +548,7 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
             snapshotAt: anyRead?.at ?? null,
             error: fallbackErr,
           });
+          cycleOutcomes.set(pool.stateKey, 'stale');
           if (prevStatus !== 'stale') {
             pushEvent({
               at: time,
@@ -502,6 +572,7 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
             snapshotAt: chosen.read.at,
             error: '账户权益为 0 或无效',
           });
+          cycleOutcomes.set(pool.stateKey, 'stale');
           if (prevStatus !== 'stale') {
             pushEvent({
               at: time,
@@ -534,11 +605,9 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
           snapshotAt: chosen.read.at,
           error: null,
         });
+        cycleOutcomes.set(pool.stateKey, nextStatus);
 
         if (nextStatus === 'triggered' && !wasTriggered) {
-          triggered.add(pool.stateKey);
-          pendingSave = true;
-          persistRisk();
           pushEvent({
             at: time,
             venue: pool.primaryVenue,
@@ -547,9 +616,6 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
             note: `${VENUE_NAMES[pool.primaryVenue]} 保证金使用率 ${displayPct}% ≥ 触发阈值 ${settings.triggerPct}%，已拦截新开仓`,
           });
         } else if (nextStatus === 'normal' && wasTriggered) {
-          triggered.delete(pool.stateKey);
-          pendingSave = true;
-          persistRisk();
           pushEvent({
             at: time,
             venue: pool.primaryVenue,
@@ -584,6 +650,62 @@ export function createMarginGuardian(deps: MarginGuardianDeps) {
           }
         }
       }
+
+      // 协同更新并迁移 triggered 键：确保 HL 统一/分账切换时既不绕过迟滞恢复线，也不在库中残留旧幽灵键。
+      let riskChanged = false;
+      const addKey = (key: string) => { if (!triggered.has(key)) { triggered.add(key); riskChanged = true; } };
+      const delKey = (key: string) => { if (triggered.delete(key)) riskChanged = true; };
+      const hlByWallet = new Map<string, ResolvedPool[]>();
+      for (const pool of pools) {
+        if (!pool.walletKey) {
+          const outcome = cycleOutcomes.get(pool.stateKey);
+          if (outcome === 'triggered') addKey(pool.stateKey);
+          else if (outcome === 'normal') delKey(pool.stateKey);
+          continue;
+        }
+        const list = hlByWallet.get(pool.walletKey);
+        if (list) list.push(pool);
+        else hlByWallet.set(pool.walletKey, [pool]);
+      }
+      for (const [walletKey, group] of hlByWallet) {
+        if (group.length === 1 && group[0]!.unified) {
+          const pool = group[0]!;
+          const outcome = cycleOutcomes.get(pool.stateKey);
+          if (outcome === 'triggered') {
+            addKey(walletKey);
+            for (const alias of pool.aliasKeys) if (alias !== walletKey) delKey(alias);
+          } else if (outcome === 'normal') {
+            for (const alias of pool.aliasKeys) delKey(alias);
+          }
+          continue;
+        }
+        const anyEvaluated = group.some(p => {
+          const o = cycleOutcomes.get(p.stateKey);
+          return o === 'normal' || o === 'triggered';
+        });
+        const hadUnifiedTrigger = triggered.has(walletKey);
+        if (hadUnifiedTrigger && anyEvaluated) {
+          const represented = new Set(group.map(p => p.stateKey));
+          for (const pool of group) {
+            const outcome = cycleOutcomes.get(pool.stateKey);
+            if (outcome === 'normal') delKey(pool.stateKey);
+            else addKey(pool.stateKey);
+          }
+          for (const v of group[0]!.sharedHlVenues) {
+            const siblingKey = `${walletKey}:${v}`;
+            if (!represented.has(siblingKey)) addKey(siblingKey);
+          }
+          delKey(walletKey);
+        } else {
+          for (const pool of group) {
+            const outcome = cycleOutcomes.get(pool.stateKey);
+            if (outcome === 'triggered') addKey(pool.stateKey);
+            else if (outcome === 'normal') delKey(pool.stateKey);
+          }
+        }
+      }
+      if (riskChanged) pendingSave = true;
+      persistRisk();
       return view(config);
     };
 

@@ -6,10 +6,9 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { FUNDING_ARB_DB_FILE, openFundingArbStore } from '../src/funding-arb/store.ts';
 import { createPerpetualFeed } from '../src/monitor/perpetual-feed.ts';
-import { openCexWick } from '../src/service/cex-wick.ts';
 import { FUNDING_HISTORY_FILE, FUNDING_HISTORY_STEP_MS as STEP, openVarFundingStore } from '../src/var-screener/funding-store.ts';
 import { HISTORY_STEP_MS, MAX_HISTORY_SAMPLES, VarScreenerHistory } from '../src/var-screener/history.ts';
 import type { VarStatsListing } from '../src/var-screener/model.ts';
@@ -30,43 +29,6 @@ function delta(before: NodeJS.MemoryUsage) {
   const after = snapshot();
   return Object.fromEntries((['rss', 'heapUsed', 'external', 'arrayBuffers'] as const)
     .map(key => [key, round((after[key] - before[key]) / 1_048_576)]));
-}
-
-async function worker(dir: string) {
-  const executorDb = new DatabaseSync(':memory:');
-  executorDb.exec('CREATE TABLE locks (resource TEXT PRIMARY KEY, job_id TEXT NOT NULL); CREATE TABLE native_spread_rules (id TEXT PRIMARY KEY, json TEXT NOT NULL, ended INTEGER NOT NULL DEFAULT 0)');
-  const stub = Object.assign(new EventEmitter(), { postMessage() {}, terminate: async () => 1 });
-  const manager = openCexWick({ executorDb }, dir, {
-    engineThread: 'auto', spawnEngineWorker: () => stub,
-  }, { log() {}, notify() {} });
-  let beats = 0;
-  let before: NodeJS.MemoryUsage | undefined;
-  let release!: () => void;
-  const parked = new Promise<void>(resolve => { release = resolve; });
-  const loop = manager.loop({
-    stopped: () => false, notReady: () => null,
-    pause(ms) {
-      if (ms !== 1_000) return parked;
-      if (++beats === 2_000) before = snapshot();
-      return beats < 88_400 ? Promise.resolve() : parked;
-    },
-  });
-  try {
-    await nextTurn();
-    assert.equal(beats, 88_400);
-    assert.ok(before);
-    const MiB = delta(before);
-    const start = performance.now();
-    stub.emit('exit', 1);
-    await nextTurn();
-    assert.equal(manager.views.state().setup.stage, 'error');
-    return { beats: beats - 2_000, MiB, crashMs: round(performance.now() - start) };
-  } finally {
-    release();
-    await manager.drain();
-    await loop;
-    executorDb.close();
-  }
 }
 
 function ring() {
@@ -192,10 +154,10 @@ async function restore(dir: string, market: boolean) {
   }
 }
 
-assert.ok(['worker', 'ring', 'market', 'executor'].includes(scenario), '选择 worker、ring、market 或 executor');
+assert.ok(['ring', 'market', 'executor'].includes(scenario), '选择 ring、market 或 executor');
 const dir = mkdtempSync(join(tmpdir(), 'tp-runtime-memory-'));
 try {
-  const result = scenario === 'worker' ? await worker(dir) : scenario === 'ring' ? ring() : await restore(dir, scenario === 'market');
+  const result = scenario === 'ring' ? ring() : await restore(dir, scenario === 'market');
   console.log(JSON.stringify({ scenario, node: process.version, ...result }));
 } finally {
   rmSync(dir, { recursive: true, force: true });

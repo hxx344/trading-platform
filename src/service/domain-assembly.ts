@@ -6,7 +6,6 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { AiRunner } from '../ai/agy-runner.ts';
 import { ASSET_DB_FILE } from '../asset/db.ts';
 import { createAssetStore, type AssetVariationalSession } from '../asset/store.ts';
-import { readLocalVenueL205 } from '../cex-wick/scanner.ts';
 import { accountKey } from '../contracts.ts';
 import { openCrossEx } from '../crossex/service.ts';
 import { createDailyReportService, type DailyReportService } from '../daily-report/service.ts';
@@ -22,7 +21,6 @@ import type { AlertInfraRuntime } from './alerts-assembly.ts';
 import { openAnalytics, type AnalyticsRuntime } from './analytics/wiring.ts';
 import { openApyx, resolveLiveEthPriceUsd, type ApyxServiceOptions } from './apyx.ts';
 import { openCapYt, type CapYtServiceOptions } from './cap-yt.ts';
-import { openCexWick, type CexWickManager, type CexWickOptions } from './cex-wick.ts';
 import { openCockpit } from './cockpit-wiring.ts';
 import { isDefaultModuleDisabled, type ServiceConfig, type ServiceSecrets } from './config.ts';
 import { readCrowdSec } from './crowdsec.ts';
@@ -36,6 +34,7 @@ import { openFundingBook, perpetualSource, type FundingBookManager } from './fun
 import { createHealthWatch, type HealthWatch } from './health-watch.ts';
 import type { L205Wiring } from './l205-wiring.ts';
 import type { ServiceLifecycle } from './lifecycle.ts';
+import { readLocalVenueL205 } from './local-l205.ts';
 import { openMev, type MevOptions } from './mev.ts';
 import { closeMonitor, monitorOverviewStatus, monitorStatus, openMonitor, settleMonitor, type MonitorRuntime } from './monitor.ts';
 import type { NativeVenuesRuntime } from './native-accounts-assembly.ts';
@@ -50,7 +49,6 @@ import type { prepareObserverModules } from './observer-modules.ts';
 
 export interface LateDomainRefs {
   oilRules?: OilRulesRuntime;
-  cexWick?: CexWickManager;
   apyx?: ReturnType<typeof openApyx>;
   crossEx?: ReturnType<typeof openCrossEx>;
   exdivArb?: ExDivArbManager;
@@ -96,7 +94,6 @@ export interface DomainAssemblyInput {
   readonly fundingArb?: FundingArbServiceOptions;
   readonly exdivArb?: Partial<Omit<ExDivArbServiceOptions, 'dataDir'>>;
   readonly mevOptions?: MevOptions;
-  readonly cexWickOptions?: CexWickOptions;
   readonly dailyReportRunner: AiRunner;
   readonly setCollector: (collector: PerpetualMonitor | null) => void;
   readonly readRuntimeStatus: () => Record<string, unknown>;
@@ -112,7 +109,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     fetchImpl, oilFetch, monitorFetch, notifyFetch,
     optionsIv: optionsIvOptions, apyx: apyxOptions, capYt: capYtOptions,
     tokenRegime: tokenRegimeOptions, fundingArb: fundingArbOptions, exdivArb: exdivArbOptions,
-    mevOptions, cexWickOptions, dailyReportRunner,
+    mevOptions, dailyReportRunner,
     setCollector, readRuntimeStatus, readWatchStatus, log,
   } = input;
 
@@ -354,30 +351,6 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
   if (fundingArb) lifecycle.register('fundingArb.close', () => fundingArb.close(), { phase: 'drain' });
 
   const oilBinanceCredentials = oilBinanceBinding ? secrets.exchanges?.get('binance') : undefined;
-  const cexWick = openCexWick({
-    ...(config.cexWick ? { config: config.cexWick } : {}),
-    ...(secrets.cexWickGate ? { managedGateCredentials: secrets.cexWickGate } : {}),
-    ...(secrets.cexWickBitget ? { managedBitgetCredentials: secrets.cexWickBitget } : {}),
-    ...(secrets.cexWickBinance ? { managedBinanceCredentials: secrets.cexWickBinance } : {}),
-    ...(oilBinanceBinding && oilBinanceCredentials ? { oilBinanceBinding, oilBinanceCredentials } : {}),
-    platformBitgetCredentials: () => venues.bitgetAccount.credentials(),
-    bitgetSignedGet: venues.bitgetSignedGet,
-    bitgetMarket: venues.bitgetMarket,
-    otherBinanceApiKeys: () => (oilBinanceCredentials ? [oilBinanceCredentials.apiKey] : []),
-    otherGateIdentities: () => venues.gateAccount.activeIdentities(),
-    peerBusySymbols: l205.cexWickPeerBusySymbols,
-    platformL205Arbiter: l205.arbiter,
-    executorDb: db,
-  }, dir, {
-    ...(oilFetch ?? fetchImpl ? { fetchImpl: oilFetch ?? fetchImpl } : {}),
-    ...cexWickOptions,
-  }, {
-    log,
-    notify: (category, text) => notifier.notify(text, category),
-  });
-  refs.cexWick = cexWick;
-  lifecycle.register('cexWick.drain', () => cexWick.drain(), { phase: 'drain' });
-
   const exdivFetch = exdivArbOptions?.fetchImpl ?? fetchImpl;
   const exdivArb = exdivArbOptions
     ? openExDivArb({
@@ -451,10 +424,6 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
               ai: () => options.views.ai(),
             } : null,
             optionsIv: optionsIv ? { view: (currency, window) => optionsIv.views.view(currency, window) } : null,
-            cexWick: {
-              state: () => cexWick.views.state(),
-              telemetry: () => cexWick.views.telemetry(24),
-            },
             crossEx: { state: () => crossEx?.readonlyState() ?? null },
             exdivArb: exdivArb ? {
               state: () => exdivArb.engine?.stateView({ readonly: true }) ?? null,
@@ -506,7 +475,6 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     oilRules: oilRules ?? null,
     ...(hynixViewSet ? { hynixState: () => hynixViewSet.overviewState() } : {}),
     ...(goldoilViewSet ? { goldoilState: () => goldoilViewSet.overviewState() } : {}),
-    cexWick: { state: () => cexWick.views.state(), emergencyCancel: (body, sid) => cexWick.views.emergencyCancel(body, sid) },
     apyx: apyx ? { exec: apyx.views.exec, execError: () => apyx.views.execError ?? null, flashLoop: apyx.views.flashLoop, flashLoopError: () => apyx.views.flashLoopError ?? null } : null,
     crossEx: () => crossEx,
     exdivArb: exdivArb ? { degradedReason: () => exdivArb.degradedReason, engine: exdivArb.engine } : null,
@@ -545,7 +513,6 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
         oilEnabled: Boolean(oil),
         hynixEnabled: Boolean(hynixViewSet),
         goldoilEnabled: Boolean(goldoilViewSet),
-        cexWick,
         exdivArb,
         apyx,
         crossEx: () => crossEx,
@@ -588,7 +555,6 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     capYt,
     tokenRegime,
     fundingArb,
-    cexWick,
     exdivArb,
     crossEx,
     dailyReport,

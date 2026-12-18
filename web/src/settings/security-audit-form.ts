@@ -41,7 +41,6 @@ export const AUDIT_ACTION_PRESETS: readonly { value: string; label: string }[] =
   { value: 'trade', label: '实盘确认下单 (trade.*)' },
   { value: 'apyx', label: 'Apyx 执行与金库 (apyx.*)' },
   { value: 'mev', label: 'MEV 执行与部署 (mev.*)' },
-  { value: 'cex-wick', label: 'CEX 接针 (cex-wick.*)' },
   { value: 'crossex', label: 'CrossEx (crossex.*)' },
 ];
 

@@ -182,7 +182,7 @@ export const VENUE_ACCOUNT_SPECS: Record<NativeAccountVenue, VenueAccountSpec> =
       { key: 'apiKey', label: 'API Key', secret: false, maxLength: 128, placeholder: 'Gate APIv4 Key' },
       { key: 'apiSecret', label: 'API Secret', secret: true, maxLength: 256, placeholder: '创建 APIv4 Key 时显示的密钥' },
     ],
-    help: '在 Gate「API 管理」创建 APIv4 密钥，只开「永续合约」读写权限、不开提币权限并建议绑定服务器 IP。须使用经典合约账户（不支持统一账户）且单向持仓；严禁与「CEX 接针」共用同一 Gate 账户或 API Key。密钥只存在服务器 0600 文件，保存时会向 Gate 核实。',
+    help: '在 Gate「API 管理」创建 APIv4 密钥，只开「永续合约」读写权限、不开提币权限并建议绑定服务器 IP。须使用经典合约账户（不支持统一账户）且单向持仓。密钥只存在服务器 0600 文件，保存时会向 Gate 核实。',
     saved: '已保存 Gate 账户，API 权限、经典账户与单向持仓模式已核实。',
     removeConfirm: '移除后立即删除服务器上的 Gate API 密钥并停用 Gate 场所；账户有未结束任务时会被拒绝，须先完成核对。确认移除？',
     build: buildGate,

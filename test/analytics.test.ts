@@ -136,20 +136,6 @@ test('策略级 PnL 归因：按真实账本字段聚合，未记录分项诚实
         ],
       },
     }),
-    cexWick: {
-      state: () => ({ status: 'running', mode: 'live', positions: [] }),
-      history: () => ({
-        items: [
-          // 实盘盈利
-          { id: 'cw-1', mode: 'live', status: 'closed', openedAt: NOW_MS - 2 * DAY_MS, closedAt: NOW_MS - 2 * DAY_MS + 10_000, realizedPnlUsd: '60.00', feesUsd: '6.00', netPnlUsd: '54.00' },
-          // 实盘亏损
-          { id: 'cw-2', mode: 'live', status: 'closed', openedAt: NOW_MS - DAY_MS, closedAt: NOW_MS - DAY_MS + 8_000, realizedPnlUsd: '-10.00', feesUsd: '4.00', netPnlUsd: '-14.00' },
-          // 模拟盘对照
-          { id: 'cw-s1', mode: 'shadow', status: 'closed', openedAt: NOW_MS - DAY_MS, closedAt: NOW_MS - DAY_MS + 5_000, realizedPnlUsd: '35.00', feesUsd: '5.00', netPnlUsd: '30.00' },
-        ],
-        next: null,
-      }),
-    },
     exdivArb: {
       state: () => ({
         positions: [
@@ -263,18 +249,6 @@ test('策略级 PnL 归因：按真实账本字段聚合，未记录分项诚实
   assert.equal(cx.netPnlUsd, null);
   assert.equal(cx.tradeCount, 4);
 
-  // CEX Wick：live 2 笔（54 - 14 = 40），shadow 1 笔（30），delta = +10
-  const wick = byMod.get('cex-wick')!;
-  assert.equal(wick.grossPnlUsd, 50);
-  assert.equal(wick.feesUsd, 10);
-  assert.equal(wick.netPnlUsd, 40);
-  assert.equal(wick.winRate, 0.5);
-  assert.equal(wick.fundingUsd, null);
-  assert.equal(wick.slippageUsd, null);
-  assert.equal(wick.paperVsLive?.paperNetPnlUsd, 30);
-  assert.equal(wick.paperVsLive?.liveNetPnlUsd, 40);
-  assert.equal(wick.paperVsLive?.deltaUsd, 10);
-
   // ExDiv Arb：realizedPnlUsd=86 为未扣手续费毛盈亏，扣逐腿 feeUsd(6) 得 net=80，paperVsLive delta = 80 - 95 = -15
   const exdiv = byMod.get('exdiv-arb')!;
   assert.equal(exdiv.feesUsd, 6);
@@ -326,8 +300,8 @@ test('策略级 PnL 归因：按真实账本字段聚合，未记录分项诚实
   assert.equal(maker.netPnlUsd, null);
   assert.equal(maker.paperVsLive?.paperNetPnlUsd, 11);
 
-  // 实盘净盈亏合计 = oil(124) + wick(40) + exdiv(80) + apyxExec(45) + apyxFl(28) + opt(112) + mev(22) + dexLive(33) + dexScalp(50) = 534
-  assert.equal(report.totals.netPnlUsd, 534);
+  // 实盘净盈亏合计 = oil(124) + exdiv(80) + apyxExec(45) + apyxFl(28) + opt(112) + mev(22) + dexLive(33) + dexScalp(50) = 494
+  assert.equal(report.totals.netPnlUsd, 494);
   // 所有模块均无美元滑点账本 -> totals.slippageUsd 必须为 null，绝不能填 0
   assert.equal(report.totals.slippageUsd, null);
 });
@@ -442,21 +416,6 @@ test('执行质量聚合：汇总真实遥测延迟/滑点/成交率/残腿，�
     storeDb: store.db,
     oilEnabled: true,
     hynixEnabled: true,
-    cexWick: {
-      state: () => ({ status: 'running', positions: [{ status: 'attention', residualQty: '1.5', binanceQty: '0' }] }),
-      telemetry: () => ({
-        hedgeCount: 4,
-        p50RoundTripMs: 120,
-        recentSamples: [
-          { at: NOW_MS - 1_000, roundTripMs: 80, actualSlipBps: 1.5 },
-          { at: NOW_MS - 2_000, roundTripMs: 120, actualSlipBps: 2.5 },
-          { at: NOW_MS - 3_000, roundTripMs: 250, actualSlipBps: 5.0 },
-        ],
-      }),
-      history: () => ({
-        items: [{ closedAt: NOW_MS - 5_000, status: 'closed', residualQty: '0', binanceQty: '5' }],
-      }),
-    },
     apyxExec: {
       state: () => ({
         activePositions: [],
@@ -505,13 +464,6 @@ test('执行质量聚合：汇总真实遥测延迟/滑点/成交率/残腿，�
   assert.equal(hynix.partialFillRate, 0.5);
   assert.equal(hynix.stuckOrderRate, 0.5);
   assert.equal(hynix.residualLegRate, 1);
-
-  // CEX Wick: roundTripMs [80, 120, 250] -> p50=120, p95=250; avgSlip=3.0
-  const wick = byMod.get('cex-wick')!;
-  assert.equal(wick.latencyP50Ms, 120);
-  assert.equal(wick.latencyP95Ms, 250);
-  assert.equal(wick.avgSlippageBps, 3);
-  assert.equal(wick.residualLegRate, 0.5);
 
   // Apyx Exec: ackAt-sentAt [100, 300]
   const apyx = byMod.get('apyx-exec')!;
@@ -583,39 +535,15 @@ test('导出安全：CSV 公式注入中和（含前导空白与换行）、2,00
   assert.equal(parsedJson.rowCount, parsedJson.rows.length);
 });
 
-test('多页历史翻页与 DEX 窗口上限：兼容 cex-wick/apyx-flash-loop 字符串游标、apyx-exec 对象游标与 scalp/profit all->0', async () => {
+test('多页历史翻页与 DEX 窗口上限：兼容 apyx-flash-loop 字符串游标、apyx-exec 对象游标与 scalp/profit all->0', async () => {
   const id1 = '11111111-1111-4111-8111-111111111111';
   const id2 = '22222222-2222-4222-8222-222222222222';
-  let wickCalls = 0;
   let apyxCalls = 0;
   let flCalls = 0;
   let seenScalpProfitHours: number | null = null;
 
   const report = await collectPnlAttribution({
     now: () => NOW_MS,
-    cexWick: {
-      state: () => ({ status: 'running', mode: 'live', positions: [] }),
-      history: query => {
-        wickCalls += 1;
-        if (!query.before) {
-          return {
-            items: [
-              { id: id1, mode: 'live', status: 'closed', openedAt: NOW_MS - DAY_MS, closedAt: NOW_MS - DAY_MS, realizedPnlUsd: '20', feesUsd: '2', netPnlUsd: '18' },
-            ],
-            hasMore: true,
-            nextBefore: pageCursor(NOW_MS - DAY_MS, id1),
-          };
-        }
-        assert.equal(query.before.id, id1);
-        return {
-          items: [
-            { id: id2, mode: 'live', status: 'closed', openedAt: NOW_MS - 2 * DAY_MS, closedAt: NOW_MS - 2 * DAY_MS, realizedPnlUsd: '15', feesUsd: '1', netPnlUsd: '14' },
-          ],
-          hasMore: false,
-          nextBefore: null,
-        };
-      },
-    },
     apyxExec: {
       state: () => ({ status: 'running', activePositions: [], recentHedges: [] }),
       history: query => {
@@ -662,11 +590,9 @@ test('多页历史翻页与 DEX 窗口上限：兼容 cex-wick/apyx-flash-loop �
     },
   }, 'all');
 
-  assert.equal(wickCalls, 2);
   assert.equal(apyxCalls, 2);
   assert.equal(flCalls, 2);
   assert.equal(seenScalpProfitHours, 0, 'all 窗口须传 hours=0 避免触发 scalp/profit 2160h 上限 400');
-  assert.equal(report.modules.find(m => m.module === 'cex-wick')!.netPnlUsd, 32);
   assert.equal(report.modules.find(m => m.module === 'apyx-exec')!.netPnlUsd, 30);
   assert.equal(report.modules.find(m => m.module === 'apyx-flash-loop')!.netPnlUsd, 20);
 });
@@ -699,22 +625,6 @@ test('HTTP 权限与零外网请求：401 未登录、全 scope 只读令牌一�
     oilEnabled: true,
     oilPnl: {
       read: () => ({ currency: 'USDT', range: '30d', status: 'ready', totals: { realized: '250', funding: '10', fee: '-20' } }),
-    },
-    cexWick: {
-      views: {
-        state: () => ({ status: 'running', mode: 'live', positions: [] }),
-        history: () => ({
-          items: [
-            { id: 'w1', mode: 'live', status: 'closed', openedAt: NOW_MS - DAY_MS, closedAt: NOW_MS - 1_000, realizedPnlUsd: '50', feesUsd: '5', netPnlUsd: '45' },
-          ],
-          hasMore: false,
-          nextBefore: null,
-        }),
-        telemetry: () => ({
-          hedgeCount: 1,
-          recentSamples: [{ at: NOW_MS - 1_000, roundTripMs: 95, actualSlipBps: 1.2 }],
-        }),
-      },
     },
   });
 
@@ -785,7 +695,7 @@ test('HTTP 权限与零外网请求：401 未登录、全 scope 只读令牌一�
     const ac = new AbortController();
     const overviewDirect = await analytics.views.overview('30d', ac.signal);
     assert.equal(overviewDirect.portfolio.cumulativeReturnUsd, 4_000);
-    assert.equal(overviewDirect.attribution.totals.netPnlUsd, 285);
+    assert.equal(overviewDirect.attribution.totals.netPnlUsd, 240);
     const exportedDirect = formatAnalyticsExport(overviewDirect, 'attribution', 'csv');
     assert.ok(exportedDirect.body.includes('oil'));
     assert.equal(outboundCalls, 0, '分析聚合与导出严禁发起外网请求');
@@ -797,15 +707,15 @@ test('HTTP 权限与零外网请求：401 未登录、全 scope 只读令牌一�
   const ovRes = await fetch(`${baseUrl}/api/analytics/overview?range=30d`, { headers: { cookie } });
   assert.equal(ovRes.status, 200);
   const ovBody = await ovRes.json() as { portfolio: { sharpeRatio: number | null }; attribution: { totals: { netPnlUsd: number } } };
-  assert.equal(ovBody.attribution.totals.netPnlUsd, 285);
+  assert.equal(ovBody.attribution.totals.netPnlUsd, 240);
   assert.ok(ovBody.portfolio.sharpeRatio !== null);
 
-  const attrRes = await fetch(`${baseUrl}/api/analytics/attribution?range=30d&module=cex-wick`, { headers: { cookie } });
+  const attrRes = await fetch(`${baseUrl}/api/analytics/attribution?range=30d&module=oil`, { headers: { cookie } });
   assert.equal(attrRes.status, 200);
   const attrBody = await attrRes.json() as { module: string; modules: { module: string; netPnlUsd: number }[] };
-  assert.equal(attrBody.module, 'cex-wick');
+  assert.equal(attrBody.module, 'oil');
   assert.equal(attrBody.modules.length, 1);
-  assert.equal(attrBody.modules[0]!.netPnlUsd, 45);
+  assert.equal(attrBody.modules[0]!.netPnlUsd, 240);
 
   const execRes = await fetch(`${baseUrl}/api/analytics/execution?range=30d`, { headers: { cookie } });
   assert.equal(execRes.status, 200);
@@ -830,6 +740,7 @@ test('HTTP 权限与零外网请求：401 未登录、全 scope 只读令牌一�
     '/api/analytics/overview?range=1y',
     '/api/analytics/overview?unknown=1',
     '/api/analytics/attribution?module=not-a-module',
+    '/api/analytics/attribution?module=cex-wick',
     '/api/analytics/export?kind=bad&format=csv',
     '/api/analytics/export?kind=daily&format=xlsx',
   ]) {
@@ -841,8 +752,6 @@ test('HTTP 权限与零外网请求：401 未登录、全 scope 只读令牌一�
 test('回归[P1-1/P2-2]：异步 asset.history() 数值型 missingValues 标缺、异常降级，且 overview() 共享源单次去重', async () => {
   let assetCalls = 0;
   let crossExCalls = 0;
-  let wickStateCalls = 0;
-  let wickHistoryCalls = 0;
   let exdivCalls = 0;
   let mevCalls = 0;
   let dexLiveCalls = 0;
@@ -872,19 +781,6 @@ test('回归[P1-1/P2-2]：异步 asset.history() 数值型 missingValues 标缺�
         return { configured: true, job: null };
       },
     }),
-    cexWick: {
-      views: {
-        state: () => {
-          wickStateCalls += 1;
-          return { status: 'running', mode: 'live', positions: [] };
-        },
-        history: () => {
-          wickHistoryCalls += 1;
-          return { items: [], hasMore: false, nextBefore: null };
-        },
-        telemetry: () => ({ hedgeCount: 0, recentSamples: [] }),
-      },
-    },
     exdivArb: {
       degradedReason: null,
       engine: {
@@ -928,8 +824,6 @@ test('回归[P1-1/P2-2]：异步 asset.history() 数值型 missingValues 标缺�
   assert.equal(ov.portfolio.series.find(p => p.date === '2026-12-15')?.partial, false);
   // 单次 overview() 中归因与执行质量共享底层本地源与 DEX live/maker IPC，各仅读取 1 次
   assert.equal(crossExCalls, 1);
-  assert.equal(wickStateCalls, 1);
-  assert.equal(wickHistoryCalls, 1);
   assert.equal(exdivCalls, 1);
   assert.equal(mevCalls, 1);
   assert.equal(dexLiveCalls, 1);

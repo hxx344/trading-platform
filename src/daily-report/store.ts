@@ -54,7 +54,7 @@ export interface DailyReportStore {
 
 const SNAPSHOT_ALLOWED_KEYS = [
   'netWorth', 'positions', 'system', 'dualLeg', 'options',
-  'cexWick', 'dex', 'mev', 'apyx', 'fundingbook', 'market',
+  'dex', 'mev', 'apyx', 'fundingbook', 'market',
   'crossEx', 'exdivArb', 'capYt', 'fundingArb', 'tokenRegime', 'crowdsec',
 ] as const;
 
@@ -156,7 +156,7 @@ function fitMemory(memory: DailyReportMemory): DailyReportMemory {
   // Tier 5: drop non-netWorth sub-blocks of metricsSnapshot while preserving netWorth baseline
   if (byteSize() > MAX_MEMORY_BYTES && copy.metricsSnapshot) {
     const dropOrder: (keyof DailyReportMetricsSnapshot)[] = [
-      'crowdsec', 'tokenRegime', 'fundingArb', 'market', 'fundingbook', 'capYt', 'mev', 'cexWick', 'exdivArb', 'crossEx', 'apyx', 'options', 'dualLeg', 'dex', 'positions', 'system',
+      'crowdsec', 'tokenRegime', 'fundingArb', 'market', 'fundingbook', 'capYt', 'mev', 'exdivArb', 'crossEx', 'apyx', 'options', 'dualLeg', 'dex', 'positions', 'system',
     ];
     for (const key of dropOrder) {
       if (byteSize() <= MAX_MEMORY_BYTES) break;

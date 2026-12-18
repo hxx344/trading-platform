@@ -42,11 +42,6 @@ export interface ExecutionQualityCollectors {
   goldoilEnabled?: boolean;
   nativeEnabled?: () => boolean;
   crossExState?: (() => unknown) | null;
-  cexWick?: {
-    state(): unknown;
-    telemetry(hours: number, mode: 'all'): unknown | Promise<unknown>;
-    history(query: { limit: number; mode: 'all'; venue: 'all' }): unknown | Promise<unknown>;
-  } | null;
   exdivArb?: {
     degradedReason?(): string | null;
     state(): unknown;
@@ -287,126 +282,6 @@ function collectCrossExExec(
     residualDenominator: residualDenom,
     stuckNumerator: stuck,
     stuckDenominator: orderCount,
-  };
-}
-
-async function collectCexWickExec(
-  collectors: ExecutionQualityCollectors,
-  range: AnalyticsRange,
-  windowStartMs: number | null,
-  timeoutMs: number,
-  missingSources: string[],
-  signal?: AbortSignal,
-): Promise<ModuleExecutionInternal> {
-  if (!collectors.cexWick) {
-    return emptyExec('cex-wick', 'CEX 接针', '#/cex-wick', false, 'unavailable', ['CEX 接针模块未启用']);
-  }
-  let stateRaw: unknown;
-  try {
-    stateRaw = collectors.cexWick.state();
-  } catch (error) {
-    missingSources.push('cex-wick');
-    return emptyExec('cex-wick', 'CEX 接针', '#/cex-wick', true, 'unavailable', [
-      `CEX 接针状态读取失败：${errorSummary(error)}`,
-    ]);
-  }
-  if (!isObj(stateRaw) || !strOrNull(stateRaw.status)) {
-    return emptyExec('cex-wick', 'CEX 接针', '#/cex-wick', false, 'unavailable', ['CEX 接针未配置或未就绪']);
-  }
-
-  // src/cex-wick/store.ts: telemetrySummary 上限 336 小时（14 天）
-  const hours = Math.min(336, rangeHours(range));
-  const [telRes, histRes] = await Promise.allSettled([
-    boundedLocalRead(async () => await Promise.resolve(collectors.cexWick!.telemetry(hours, 'all')), timeoutMs, signal),
-    boundedLocalRead(async () => await Promise.resolve(collectors.cexWick!.history({ limit: 100, mode: 'all', venue: 'all' })), timeoutMs, signal),
-  ]);
-
-  if (telRes.status === 'rejected') {
-    missingSources.push('cex-wick');
-    return emptyExec('cex-wick', 'CEX 接针', '#/cex-wick', true, 'unavailable', [
-      `CEX 接针遥测读取失败：${errorSummary(telRes.reason)}`,
-    ]);
-  }
-
-  const tel = isObj(telRes.value) ? telRes.value : null;
-  const recentSamples = tel && Array.isArray(tel.recentSamples) ? tel.recentSamples.filter(isObj) : [];
-  const latencySamples: number[] = [];
-  const slippageSamples: number[] = [];
-
-  for (const sample of recentSamples) {
-    const ts = finiteNum(sample.at) ?? finiteNum(sample.ts);
-    if (ts !== null && !inWindow(ts, windowStartMs)) continue;
-    const rt = finiteNum(sample.roundTripMs);
-    if (rt !== null && rt >= 0) latencySamples.push(rt);
-    const slip = finiteNum(sample.actualSlipBps);
-    if (slip !== null) slippageSamples.push(slip);
-  }
-
-  const p50 = latencySamples.length > 0
-    ? percentile(latencySamples, 0.5)
-    : (tel ? finiteNum(tel.p50RoundTripMs) : null);
-  const p95 = latencySamples.length > 0 ? percentile(latencySamples, 0.95) : null;
-  const avgSlip = slippageSamples.length > 0
-    ? meanFinite(slippageSamples)
-    : (tel ? finiteNum(tel.avgSlipBps) : null);
-
-  const activePositions = Array.isArray(stateRaw.positions) ? stateRaw.positions.filter(isObj) : [];
-  const closedPositions = histRes.status === 'fulfilled' && isObj(histRes.value) && Array.isArray(histRes.value.items)
-    ? histRes.value.items.filter(isObj).filter(p => inWindow(finiteNum(p.closedAt) ?? finiteNum(p.openedAt), windowStartMs))
-    : [];
-  const allPositions = [...activePositions, ...closedPositions];
-
-  let hedgedOk = 0;
-  let residualCount = 0;
-  let stuckCount = 0;
-  for (const pos of allPositions) {
-    const status = strOrNull(pos.status);
-    const residual = parseDecimalNum(pos.residualQty) ?? 0;
-    const binQty = parseDecimalNum(pos.binanceQty) ?? 0;
-    if (status === 'attention' || Math.abs(residual) > 1e-12) residualCount += 1;
-    if (status === 'hedging' || status === 'attention') stuckCount += 1;
-    if ((binQty > 0 || status === 'closed') && status !== 'attention') hedgedOk += 1;
-  }
-
-  const hedgeCount = tel ? finiteNum(tel.hedgeCount) : null;
-  const orderCount = hedgeCount !== null ? Math.max(hedgeCount, allPositions.length) : allPositions.length;
-  const notes = [
-    '延迟取接针触发至 Binance 对冲往返毫秒（roundTripMs）；成交率按已接仓位完成对冲口径统计（挂单撤单为正常防毒流行为，不计失败）',
-  ];
-  if (p95 === null && tel && finiteNum(tel.p90RoundTripMs) !== null) {
-    notes.push(`遥测摘要仅提供 p90（${round2(finiteNum(tel.p90RoundTripMs)!)} ms），近期样本为空时 p95 留空`);
-  }
-  if (range !== '7d') {
-    notes.push('接针遥测明细本地最多保留 14 天（336h）');
-  }
-
-  return {
-    row: {
-      module: 'cex-wick',
-      label: 'CEX 接针',
-      href: '#/cex-wick',
-      enabled: true,
-      orderCount,
-      fillRate: allPositions.length > 0 ? round4(hedgedOk / allPositions.length) : null,
-      latencyP50Ms: p50 !== null ? round2(p50) : null,
-      latencyP95Ms: p95,
-      avgSlippageBps: avgSlip !== null ? round2(avgSlip) : null,
-      partialFillRate: null,
-      residualLegRate: allPositions.length > 0 ? round4(residualCount / allPositions.length) : null,
-      stuckOrderRate: allPositions.length > 0 ? round4(stuckCount / allPositions.length) : null,
-      dataQuality: tel ? 'complete' : 'partial',
-      notes,
-    },
-    latencySamplesMs: latencySamples,
-    slippageSamplesBps: slippageSamples,
-    filledNumerator: hedgedOk,
-    fillDenominator: allPositions.length,
-    partialNumerator: 0,
-    partialDenominator: 0,
-    residualNumerator: residualCount,
-    residualDenominator: allPositions.length,
-    stuckNumerator: stuckCount,
-    stuckDenominator: allPositions.length,
   };
 }
 
@@ -1164,10 +1039,7 @@ export async function collectExecutionQuality(
 
   const nativeEnabled = Boolean(collectors.nativeEnabled?.());
 
-  const [cexWickItem, dexItems] = await Promise.all([
-    collectCexWickExec(collectors, range, windowStartMs, timeoutMs, missingSources, signal),
-    collectDexExecRows(collectors, range, windowStartMs, timeoutMs, missingSources, signal),
-  ]);
+  const dexItems = await collectDexExecRows(collectors, range, windowStartMs, timeoutMs, missingSources, signal);
 
   const items: ModuleExecutionInternal[] = [
     collectLegsExec('oil', '原油双腿', '#/oil', Boolean(collectors.oilEnabled), legsSnapshot),
@@ -1175,7 +1047,6 @@ export async function collectExecutionQuality(
     collectLegsExec('goldoil', '金油双腿', '#/goldoil', Boolean(collectors.goldoilEnabled), legsSnapshot),
     collectLegsExec('native-spread', '原生跨所', '#/native-spread', nativeEnabled, legsSnapshot),
     collectCrossExExec(collectors, windowStartMs, missingSources),
-    cexWickItem,
     collectExDivExec(collectors, windowStartMs, missingSources),
     collectApyxExecQuality(collectors, windowStartMs, missingSources),
     collectApyxFlashLoopQuality(collectors, windowStartMs, missingSources),

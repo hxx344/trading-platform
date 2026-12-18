@@ -2,7 +2,7 @@
 // 存在 <data>/gate-account.json（服务账户、600、临时文件改名写入）。从磁盘删除该文件即吊销：每个读写入口都先核对文件身份
 // （设备、inode、权限、修改时间、大小），文件不在或被换过就清空内存里的密钥（L201、L207）。
 // Secret 只在本文件与连接器的签名调用里出现；视图、日志、错误都只带打码的 API Key 与用户编号。
-// 支持与「CEX 接针」等其他 Gate 模块严格互斥：保存前按 apiKey 预检，核验取得 userId 后复检，并在运行时实时停用冲突账户。
+// 支持与其他 Gate 模块严格互斥：保存前按 apiKey 预检，核验取得 userId 后复检，并在运行时实时停用冲突账户。
 import { ContractError, exactSecretKeys } from '../contracts.ts';
 import { gateAuthHeaders, type GateCredentials } from '../vendor/gate.mjs';
 import { GATE_FUTURES_PREFIX, GATE_HOST } from './gate-market.ts';
@@ -227,7 +227,7 @@ const DEFAULT_RESERVED_FALLBACK = '原生跨所的 Gate 账户须与其他模块
 export interface GateAccountOptions extends VenueAccountBaseOptions<GateAccountTarget> {
   /** 向 Gate 核对凭据；抛 GateAccountDenied 表示明确不能用，其他错误表示暂时无法核实。 */
   verify: (key: GateCredentials, signal: AbortSignal) => Promise<GateVerified>;
-  /** 互斥检测（如与 CEX 接针互斥）：返回非空原因字符串表示冲突并拒绝/停用。 */
+  /** 互斥检测（如与其他 Gate 执行模块互斥）：返回非空原因字符串表示冲突并拒绝/停用。 */
   reserved?: (candidate: GateReservedCandidate) => string | null;
 }
 
@@ -336,7 +336,7 @@ export function createGateAccount({ verify, reserved, ...base }: GateAccountOpti
 
   return {
     ...store.account,
-    /** 当前已载入及正在保存预占中的账户标识，供其他模块（如 CEX 接针）双向互斥检查。 */
+    /** 当前已载入及正在保存预占中的账户标识，供其他 Gate 模块双向互斥检查。 */
     activeIdentities(): GateReservedCandidate[] {
       const current = store.currentState();
       const list: GateReservedCandidate[] = [];

@@ -66,17 +66,17 @@
 | 50 | **P1** | Entropy 远价 ALO 挂撤测速与预测挂单即时撤单（`dexspread.md` §26.6/§66.11，v0.230.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-order-bench.test.ts`、`test/dex-maker-paper.test.ts` + 浏览器验收） | `far_alo_cancel` 需主网私有签名挂撤（300bp 零成交意向），顺核模拟盘撤单与 MCP `oid` 脱敏 | **零成交探针**：在 `#/varlighter/order-bench` 跑 3–5 笔 300bp/300ms ALO 挂撤并核对 MCP `acct-*` |
 | 51 | **P1** | EVM 钱包 Zerion 免费档（`asset.md`，v0.247.0） | 资产账本（`asset`） | 已覆盖（`test/asset-sources-zerion.test.ts`、`test/asset-evm-wallets.test.ts` + 浏览器验收） | 需真实免费 Key 验证每日 2000 次与高级请求 25% 限额、无效 Key 401 及多链 DeFi 估值 | **0 资金**：先测无效 Key 拒收，再配免费 Key 抽样 1 个含 DeFi 借贷的地址核对净值与响应头 |
 | 52 | **P2** | 预测挂单利润放大优化（`dexspread.md` §66.12，v0.250.0） | DEX 价差（`varlighter`） | 已覆盖（`test/dex-maker-signal.test.ts`、`test/dex-maker-paper.test.ts`） | 纯模拟盘策略，需在生产实时行情流连续观察 2–4h 核对锁归属、平仓留利与打穿率 | **0 资金**：升级后经 `varlighter(view="maker"\|"maker_telemetry")` 观察 2–4 小时并回填 |
-| 53 | **P0** | CEX 接针（Gate + Bitget -> Binance，`cex-wick.md`，v0.259.0） | CEX 接针（`cex-wick`） | 已覆盖（`test/cex-wick*.test.ts` + `scripts/dev-cex-wick.ts`） | 涉及 Gate/Bitget 私有 WS 推流、Day-1 模拟盘费率校准、平台 Bitget 复用 L205 与三所实盘 | 先开 24h 免实单模拟盘校准；授权后再以单档 `$50–$100`、总名义 `$500` 实盘并测急停全撤 |
 | 54 | **P0** | 原生跨所接入 Gate / Lighter / Lighter RH / Hyperliquid XYZ（`native-spread.md`，v0.268.0） | 原生跨所（`native-spread`） | 已覆盖（`test/live-gate.test.ts`、`test/live-lighter.test.ts`、`test/live-hyperliquid.test.ts`、`test/native-spread-venues.test.ts`） | 涉及四所真实账户保存核验、`quanto_multiplier`/WASM 签名、48-bit 查单、地址互斥与一键带入 | 先在 `#/native-accounts` 完成四所绑定与互斥拦截，再各用最小单量跑 1 笔开平与机会表带入 |
 
-### 已下线归档待实测项（9 项，记录保留、不再执行）
+### 已下线归档待实测项（10 项，记录保留、不再执行）
 
-以下 9 项对应模块已整体下线，下方原始小节仅作历史与回滚参照，不再计入活跃待实测：
+以下 10 项对应模块已整体下线，下方原始小节仅作历史与回滚参照，不再计入活跃待实测：
 
 | 归档类别 | 原待实测条目（下方小节） | 下线版本与替代 |
 | --- | --- | --- |
 | ASTER 双边挂单平仓（3 项） | `v0.131.0` GTX 拆单、`v0.132.0` WS 盘口+HIDDEN 隐藏单、`v0.135.0` 100ms 合并流与防毒流 | `v0.244.0` 随 ASTER 配对整体下线（[pair-removal.md](pair-removal.md)、[archive/aster-unwind.md](archive/aster-unwind.md)） |
-| Aster 接针（6 项） | `v0.180.0–v0.246.0` 主清单、`v0.239.0` 原生改单、`v0.240.0` Binance 3 路竞速、`v0.241.0` 工作线程、`v0.245.0` 预算铺网与杠杆降档、`v0.246.0` 复用原油 L205 裁决 | `v0.259.0` 整体下线并由「CEX 接针」替代（[archive/aster-wick.md](archive/aster-wick.md)、[cex-wick.md](cex-wick.md)） |
+| Aster 接针（6 项） | `v0.180.0–v0.246.0` 主清单、`v0.239.0` 原生改单、`v0.240.0` Binance 3 路竞速、`v0.241.0` 工作线程、`v0.245.0` 预算铺网与杠杆降档、`v0.246.0` 复用原油 L205 裁决 | `v0.259.0` 整体下线（[archive/aster-wick.md](archive/aster-wick.md)） |
+| CEX 接针（1 项） | `v0.259.0` Gate + Bitget -> Binance 接针（原第 53 项） | `v0.322.0` 彻底下线归档（[archive/cex-wick.md](archive/cex-wick.md)、[archive/cex-wick-recording.md](archive/cex-wick-recording.md)） |
 
 ---
 
@@ -664,7 +664,9 @@ v0.271.0 的金额梯度已完成模拟验证。实盘仍待核实不同委托�
 - **平仓留利与超时占比**：对比优化前基线（开仓平均 `+3.00 bps`、平仓吐回 `-2.35 bps`、毛利 `+0.65 bps`），核实平仓回吐是否明显收窄，且 `max_hold` 强平占比与平均持仓时长未失控抬升。
 - **改挂打穿占比与小时净利**：核实 `filled_during_cancel` 占比是否较优化前（`29%`）下降，以及返佣前/后每小时净盈亏是否同步放大。
 
-## 待实测：CEX 接针（Gate + Bitget -> Binance，[cex-wick.md](cex-wick.md)，v0.259.0）
+## 待实测：CEX 接针（已于 v0.322.0 下线归档，[archive/cex-wick.md](archive/cex-wick.md)）
+
+> 该模块已于 `v0.322.0` 彻底下线归档，本节仅保留供历史回滚参照，不再执行。
 
 只在替身 Gate APIv4 / Bitget V2 / Binance 连接器、本地双所预览服务 `scripts/dev-cex-wick.ts` 与自动化单元测试上验证过，尚未连过真实 Gate / Bitget / Binance 实盘资金账户。上线后先开模拟盘并再小额单档实盘核对，结果回填本节与 [cex-wick.md](cex-wick.md)：
 

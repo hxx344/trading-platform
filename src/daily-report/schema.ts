@@ -284,14 +284,6 @@ export interface DailyReportMetricsSnapshot {
     ethDvol: number | null;
     ethIvPct365: number | null;
   };
-  cexWick?: {
-    mode: string | null;
-    status: string | null;
-    liveTrades: number | null;
-    liveNetPnlUsd: number | null;
-    shadowTrades: number | null;
-    shadowNetPnlUsd: number | null;
-  };
   dex?: {
     livePositionCount: number | null;
     liveTodayNetUsd: number | null;

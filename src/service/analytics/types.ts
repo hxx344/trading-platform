@@ -19,7 +19,6 @@ export const ANALYTICS_MODULE_KEYS = [
   'goldoil',
   'native-spread',
   'crossex',
-  'cex-wick',
   'exdiv-arb',
   'apyx-exec',
   'apyx-flash-loop',

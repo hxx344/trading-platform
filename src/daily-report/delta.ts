@@ -191,22 +191,6 @@ export function extractMetricsSnapshot(collected: CollectedDailyContext): DailyR
     };
   }
 
-  const cexWick = isObj(strategies.cexWick) ? strategies.cexWick : null;
-  if (cexWick) {
-    const todayStats = isObj(cexWick.todayStats) ? cexWick.todayStats : null;
-    const liveStats = (todayStats && isObj(todayStats.live) ? todayStats.live : null)
-      ?? (isObj(cexWick.liveTodayStats) ? cexWick.liveTodayStats : null);
-    const shadowStats = todayStats && isObj(todayStats.shadow) ? todayStats.shadow : null;
-    snapshot.cexWick = {
-      mode: str(cexWick.mode),
-      status: str(cexWick.status),
-      liveTrades: liveStats ? num(liveStats.trades) : null,
-      liveNetPnlUsd: liveStats ? round(num(liveStats.netPnlUsd), 2) : null,
-      shadowTrades: shadowStats ? num(shadowStats.trades) : null,
-      shadowNetPnlUsd: shadowStats ? round(num(shadowStats.netPnlUsd), 2) : null,
-    };
-  }
-
   const dex = isObj(strategies.dex) ? strategies.dex : null;
   if (dex) {
     const state = isObj(dex.state) ? dex.state : null;
@@ -548,25 +532,6 @@ function scanIssues(collected: CollectedDailyContext) {
     }
   }
 
-  const cexWick = isObj(strategies.cexWick) ? strategies.cexWick : null;
-  if (cexWick) {
-    textFault('cexWick', 'cexWick:halt', 'CEX 接针已停机', 'high', cexWick.haltReason);
-    textFault('cexWick', 'cexWick:pause', 'CEX 接针已暂停', 'medium', cexWick.pauseReason);
-    clear('cexWick', 'cexWick:margin_guard', cexWick.marginGuarded === false);
-    clear('cexWick', 'cexWick:ws_guard', cexWick.wsOutageGuarded === false);
-    clear('cexWick', 'cexWick:setup_err', cexWick.setupError === null && !str(cexWick.error));
-    const wickAttn = num(cexWick.attentionPositionCount);
-    clear('cexWick', 'cexWick:attention', wickAttn === 0);
-    if (wickAttn !== null && wickAttn > 0) {
-      push({ key: 'cexWick:attention', title: 'CEX 接针存在待核对异常仓位', severity: 'high', metric: `${wickAttn} 笔`, magnitude: wickAttn });
-    }
-    if (cexWick.marginGuarded === true) push({ key: 'cexWick:margin_guard', title: 'CEX 接针触发保证金守卫', severity: 'high', metric: 'marginGuarded', magnitude: 1 });
-    if (cexWick.wsOutageGuarded === true) push({ key: 'cexWick:ws_guard', title: 'CEX 接针触发 WS 断流守卫', severity: 'high', metric: 'wsOutageGuarded', magnitude: 1 });
-    if (str(cexWick.setupError) || str(cexWick.error)) {
-      push({ key: 'cexWick:setup_err', title: 'CEX 接针初始化或配置异常', severity: 'medium', metric: str(cexWick.setupError) ?? str(cexWick.error)!, magnitude: 1 });
-    }
-  }
-
   const dex = isObj(strategies.dex) ? strategies.dex : null;
   if (dex) {
     const state = isObj(dex.state) ? dex.state : null;
@@ -882,13 +847,6 @@ export function computeDailyDelta(collected: CollectedDailyContext, memory: Dail
     metricChanges.push({
       label: 'DEX 剥头皮今日净盈亏',
       detail: fmtUsdSigned(currentSnapshot.dex.scalpTodayNetUsd),
-      significant: true,
-    });
-  }
-  if (currentSnapshot.cexWick?.liveNetPnlUsd !== null && currentSnapshot.cexWick?.liveNetPnlUsd !== undefined && Math.abs(currentSnapshot.cexWick.liveNetPnlUsd) >= 20) {
-    metricChanges.push({
-      label: 'CEX 接针今日实盘盈亏',
-      detail: `${fmtUsdSigned(currentSnapshot.cexWick.liveNetPnlUsd)}（${currentSnapshot.cexWick.liveTrades ?? 0} 笔）`,
       significant: true,
     });
   }

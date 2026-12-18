@@ -861,7 +861,7 @@ test('CrossEx 连接换版、原号封存、未决杠杆及查无委托的独立
   const current = () => page.evaluate(key => sessionStorage.getItem(key), key);
   await page.goto(site.origin + '/#/crossex');
   await click('连接账户');
-  await page.evaluate(() => sessionStorage.setItem('tp:pending-trade:v1:/:cex-wick', 'keep'));
+  await page.evaluate(() => sessionStorage.setItem('tp:pending-trade:v1:/:apyx', 'keep'));
   const fill = async () => {
     await page.getByLabel('Gate API Key').fill('fixture-key');
     await page.getByLabel('Gate API Secret').fill('fixture-secret');
@@ -890,7 +890,7 @@ test('CrossEx 连接换版、原号封存、未决杠杆及查无委托的独立
   await confirm('确认核查并封存');
   await page.getByText(/已封存原号/).waitFor();
   assert.equal(await current(), null);
-  assert.equal(await page.evaluate(() => sessionStorage.getItem('tp:pending-trade:v1:/:cex-wick')), 'keep');
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('tp:pending-trade:v1:/:apyx')), 'keep');
   const late = await page.request.post(site.origin + '/api/trade-requests/v1/write/crossex/setup', {
     headers: { 'x-pa-executor': '1' }, data: original,
   });

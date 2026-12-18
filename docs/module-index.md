@@ -11,7 +11,7 @@
 | 执行器语义 | [docs/executor.md](executor.md) |
 | ASTER 配对整体下线（v0.244.0：划转、ADL、拆单、导入与配置兼容、回滚；原说明归档） | [docs/pair-removal.md](pair-removal.md)，归档 [docs/archive/aster-pairs.md](archive/aster-pairs.md)、[docs/archive/aster-unwind.md](archive/aster-unwind.md) |
 | CrossEx 跨所全仓 KORU 分时开平仓、专用账户、同 UID 锁、双 FOK、普通 Maker 与 RPI 常驻 WS 挂撤及批内自动追价、Gate 成交触发 Binance 市价对冲（含参考价回显兼容）、异步核仓、OKX 限价 IOC、REST 核对、冲突委托人工结清与外部全平交接、补对冲、一键平衡与残腿交接 | [docs/crossex.md](crossex.md) |
-| CEX 接针（Gate + Bitget 并行远档挂单接针 + Binance 同步对冲、L205 隔离、Day-1 真实模拟盘；原 `aster-wick` 已下线归档至 [docs/archive/aster-wick.md](archive/aster-wick.md)） | [docs/cex-wick.md](cex-wick.md) |
+| CEX 接针（已下线归档，旧配置与历史库静默兼容；原 `aster-wick` 一并归档） | 归档 [docs/archive/cex-wick.md](archive/cex-wick.md)、[docs/archive/cex-wick-recording.md](archive/cex-wick-recording.md)、[docs/archive/aster-wick.md](archive/aster-wick.md) |
 | 除息套利（路径 A 杠杆 ETF+正股、路径 B 站内多空双空、路径 C Hyperliquid `xyz:`+Binance 1:1；监控、模拟盘、双腿实盘与自动规则） | [docs/exdiv-arb.md](exdiv-arb.md) |
 | 原油双腿 | [docs/oil.md](oil.md) |
 | 海力士双腿交易 | [docs/hynix.md](hynix.md) |
@@ -74,7 +74,7 @@
 | 多 RPC/WS 高水位防毒化三层同步自愈与无时间戳锚点保护 | L208 L213 L223 |
 | Kyber 碎单合仓、双资产账本、整仓对冲与重组回滚 | L093 L213 L224 |
 | CoW 终局盈余、Morpho 本金及撤押净售出、直接还款与链重组核账 | L213 L225 |
-| 多所并行接针（Gate/Bitget -> Binance）、平台 Bitget 复用与不可原地改单 | L205 L207 L226 |
+| 多所并行接针（已下线归档；复用平台账户与不可原地改单历史经验） | L205 L207 L226 |
 | 双腿分档开平仓、最小量拆分、按委托数量询价 | L100 L227 |
 | 保证金守卫迟滞、远端心跳与快照时效、滚动告警缺口 | L228 |
 | 人工强平、急停与撤单并发，未受理请求的状态与原号重试 | L229 |

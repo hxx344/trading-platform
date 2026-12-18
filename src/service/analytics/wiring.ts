@@ -38,13 +38,6 @@ export interface AnalyticsWiringInput {
   oilEnabled?: boolean;
   hynixEnabled?: boolean;
   goldoilEnabled?: boolean;
-  cexWick?: {
-    views: {
-      state(): unknown;
-      history(options: { before?: PageCursor | null; limit: number; mode?: 'all'; venue?: 'all' }): unknown;
-      telemetry(hours: number, mode?: 'all'): unknown;
-    };
-  } | null;
   exdivArb?: {
     degradedReason: string | null;
     engine?: {
@@ -167,19 +160,6 @@ function buildCollectorPair(
   const crossExState = input.crossEx
     ? (dedupe ? memoSync(() => input.crossEx!()?.readonlyState() ?? null) : () => input.crossEx!()?.readonlyState() ?? null)
     : null;
-  const cexWickState = input.cexWick
-    ? (dedupe ? memoSync(() => input.cexWick!.views.state()) : () => input.cexWick!.views.state())
-    : null;
-  let cexWickFirstPage: Promise<unknown> | null = null;
-  const cexWickHistory = input.cexWick
-    ? (q: { before?: PageCursor | null; limit: number; mode?: 'all'; venue?: 'all' }) => {
-      if (dedupe && !q.before && q.limit === 100 && q.mode === 'all' && q.venue === 'all') {
-        if (!cexWickFirstPage) cexWickFirstPage = Promise.resolve().then(() => input.cexWick!.views.history(q));
-        return cexWickFirstPage;
-      }
-      return input.cexWick!.views.history(q);
-    }
-    : null;
   const exdivState = input.exdivArb
     ? (dedupe
       ? memoSync(() => input.exdivArb!.engine?.stateView({ readonly: true }) ?? null)
@@ -210,10 +190,6 @@ function buildCollectorPair(
     goldoilEnabled: Boolean(input.goldoilEnabled),
     nativeEnabled: () => Boolean(input.executor?.nativeConfigured()),
     crossExState,
-    cexWick: input.cexWick && cexWickState && cexWickHistory ? {
-      state: cexWickState,
-      history: cexWickHistory,
-    } : null,
     exdivArb: input.exdivArb && exdivState ? {
       degradedReason: () => input.exdivArb!.degradedReason,
       state: exdivState,
@@ -247,11 +223,6 @@ function buildCollectorPair(
     goldoilEnabled: Boolean(input.goldoilEnabled),
     nativeEnabled: () => Boolean(input.executor?.nativeConfigured()),
     crossExState,
-    cexWick: input.cexWick && cexWickState && cexWickHistory ? {
-      state: cexWickState,
-      telemetry: (hours, mode) => input.cexWick!.views.telemetry(hours, mode),
-      history: cexWickHistory,
-    } : null,
     exdivArb: input.exdivArb && exdivState ? {
       degradedReason: () => input.exdivArb!.degradedReason,
       state: exdivState,

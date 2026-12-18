@@ -62,7 +62,7 @@ export function homeOverview(dataset, now = Date.UTC(2026, 10, 13, 8, 15)) {
     },
     strategies: rows ? [
       { key: 'native-spread', label: '原生跨所套利', href: '#/native-spread', enabled: true, state: 'running', level: 'normal', activeCount: 1, attentionCount: 0, pendingCount: 0, summary: '规则启用 1 · 活跃归属 1', canKillSwitch: true },
-      { key: 'cex-wick', label: 'CEX 接针', href: '#/cex-wick', enabled: true, state: 'idle', level: 'normal', activeCount: 0, attentionCount: 0, pendingCount: 0, summary: '无活跃挂单', canKillSwitch: true },
+      { key: 'crossex', label: 'CrossEx', href: '#/crossex', enabled: true, state: 'idle', level: 'normal', activeCount: 0, attentionCount: 0, pendingCount: 0, summary: '无活跃挂单', canKillSwitch: true },
     ] : [],
     risk: {
       level: 'normal',

@@ -322,7 +322,6 @@ test('采集器与真实模块接线：单日快照实时口径隔离、全部�
         alertsSummary: { enabled: true, recentCount: 2 },
       }),
     },
-    cexWick: { state: () => ({ setup: { stage: 'none', error: null } }) },
     dexForward: async req => {
       if (req.path === 'state') return { status: 200, body: { rows: [{ key: 'k1', symbol: 'NVDA', enabled: true, mid: 12.5, gate: { blocker: '保证金不足', attention: true, reached: true, deviation: 18, expectedNetBps: 7 }, position: null }], orphans: [], trading: { on: true, pairs: ['k1'], open: 1, openNotionalUsd: 2000, todayNetUsd: 42 } } };
       if (req.path === 'live') return { status: 200, body: { settings: { on: true }, halt: null, paused: {}, positions: [{ id: 'pos-1', symbol: 'NVDA', direction: 'shortA', state: 'open', step: 'settle', singleLeg: false, netUsd: null, note: '', cloid: '0x11112222333344445555666677778888' }], marks: { 'pos-1': { netUsd: 12.5, pnlBps: 6.2, entrySpread: 19.4 } }, todayNetUsd: 42, totals: { trades: 2, netUsd: 42, wins: 2 } } };
@@ -406,8 +405,7 @@ test('采集器与真实模块接线：单日快照实时口径隔离、全部�
   // Dependency history only counts state==='open' as ongoing (unknown restart-closed is excluded)
   assert.equal((collected.payload.system?.dependencyEvents24h as { ongoing: number }).ongoing, 1);
 
-  // Unconfigured cexWick & mev are marked disabled
-  assert.equal(collected.facts.sources.find(s => s.id === 'cexWick')?.status, 'disabled');
+  // Unconfigured mev is marked disabled
   assert.equal(collected.facts.sources.find(s => s.id === 'mev')?.status, 'disabled');
 
   // Verify real module structures are faithfully projected
@@ -1150,117 +1148,6 @@ test('日报持仓与日志二期修复：跨所多空对冲全量归并防截�
   assert.ok(bigBinance.scopes[1]!.topPositions.length > 0, '期权仓位必须保留');
 });
 
-test('日报采集对免 API 观察模式空闲停机 cexWick 标记 disabled，对活跃模拟盘正常采集', async () => {
-  const baseHost = async () => ({ cpu: { usagePercent: 5 }, memory: { usedPercent: 20 }, disks: [], process: { rssBytes: 1e8, loopDelayMs: { p99: 2 } }, connections: [] });
-  const baseStatus = () => ({ health: { walBytes: 1024, loops: [] }, dependencies: { incidents: [] }, feishu: { pending: 0, retrying: 0, lastError: null } });
-  const idleWired = buildDailyReportCollectors({
-    host: baseHost,
-    status: baseStatus,
-    cexWick: {
-      state: () => ({
-        observeOnly: true,
-        status: 'stopped',
-        mode: 'shadow',
-        todayStats: { live: { trades: 0, netPnlUsd: 0 }, shadow: { trades: 0, netPnlUsd: 0 } },
-        setup: { stage: 'ready', observeOnly: true, liveReady: false, error: null },
-      }),
-    },
-  });
-  const idleRes = await collectDailyReportContext(idleWired, {
-    includeNews: false,
-    includeOpportunities: false,
-    now: NOW,
-    signal: new AbortController().signal,
-  });
-  assert.equal(idleRes.facts.sources.find(s => s.id === 'cexWick')?.status, 'disabled');
-
-  const activeWired = buildDailyReportCollectors({
-    host: baseHost,
-    status: baseStatus,
-    cexWick: {
-      state: () => ({
-        observeOnly: true,
-        status: 'shadow',
-        mode: 'shadow',
-        haltReason: null,
-        pauseReason: null,
-        marginGuarded: false,
-        wsOutageGuarded: false,
-        positions: [],
-        attentionPositions: [],
-        activeQuotes: [],
-        todayStats: { live: { trades: 0, netPnlUsd: 0 }, shadow: { trades: 2, netPnlUsd: 5.5 } },
-        setup: { stage: 'ready', observeOnly: true, liveReady: false, error: null },
-      }),
-    },
-  });
-  const activeRes = await collectDailyReportContext(activeWired, {
-    includeNews: false,
-    includeOpportunities: false,
-    now: NOW,
-    signal: new AbortController().signal,
-  });
-  assert.equal(activeRes.facts.sources.find(s => s.id === 'cexWick')?.status, 'ok');
-
-  // 当日有过实盘成交或存在 blocked 恢复拦截时，即使退回空闲观察态也不得静默省略
-  const liveHistoryWired = buildDailyReportCollectors({
-    host: baseHost,
-    status: baseStatus,
-    cexWick: {
-      state: () => ({
-        observeOnly: true,
-        status: 'stopped',
-        mode: 'shadow',
-        haltReason: null,
-        pauseReason: null,
-        marginGuarded: false,
-        wsOutageGuarded: false,
-        positions: [],
-        attentionPositions: [],
-        activeQuotes: [],
-        todayStats: { live: { trades: 1, netPnlUsd: 12.3 }, shadow: { trades: 0, netPnlUsd: 0 } },
-        setup: { stage: 'ready', observeOnly: true, liveReady: false, error: null },
-      }),
-    },
-  });
-  const liveHistRes = await collectDailyReportContext(liveHistoryWired, {
-    includeNews: false,
-    includeOpportunities: false,
-    now: NOW,
-    signal: new AbortController().signal,
-  });
-  assert.equal(liveHistRes.facts.sources.find(s => s.id === 'cexWick')?.status, 'ok');
-
-  const blockedNoticeWired = buildDailyReportCollectors({
-    host: baseHost,
-    status: baseStatus,
-    cexWick: {
-      state: () => ({
-        observeOnly: true,
-        status: 'stopped',
-        mode: 'shadow',
-        haltReason: null,
-        pauseReason: null,
-        marginGuarded: false,
-        wsOutageGuarded: false,
-        positions: [],
-        attentionPositions: [],
-        activeQuotes: [],
-        recoveryNotice: { kind: 'blocked', message: '停机前为实盘模式，已拦截自动恢复' },
-        todayStats: { live: { trades: 0, netPnlUsd: 0 }, shadow: { trades: 0, netPnlUsd: 0 } },
-        setup: { stage: 'ready', observeOnly: true, liveReady: false, error: null },
-      }),
-    },
-  });
-  const blockedRes = await collectDailyReportContext(blockedNoticeWired, {
-    includeNews: false,
-    includeOpportunities: false,
-    now: NOW,
-    signal: new AbortController().signal,
-  });
-  assert.equal(blockedRes.facts.sources.find(s => s.id === 'cexWick')?.status, 'ok');
-});
-
 test('提示词注入确定性多日变动与防复读追踪段：平静日与持续旧项降噪提示在超大记忆下仍遵守字节预算', async () => {
   const wired = buildDailyReportCollectors({
     host: async () => ({ cpu: { usagePercent: 12 }, memory: { usedPercent: 38 }, disks: [], process: { rssBytes: 1e8, loopDelayMs: { p99: 4 } }, connections: [] }),
@@ -1332,25 +1219,6 @@ test('全模块补齐接线与确定性摘要：6 个新模块采集、残腿/�
   const wired = buildDailyReportCollectors({
     host: async () => ({ cpu: { usagePercent: 18 }, memory: { usedPercent: 40 }, disks: [], process: { rssBytes: 1e8, loopDelayMs: { p99: 6 } }, connections: [] }),
     status: () => ({ health: { walBytes: 2048, loops: [] }, dependencies: { incidents: [] }, feishu: { pending: 0, failed: 0, lastError: null } }),
-    cexWick: {
-      state: () => ({
-        observeOnly: false,
-        status: 'running',
-        mode: 'live',
-        haltReason: null,
-        pauseReason: null,
-        marginGuarded: false,
-        wsOutageGuarded: false,
-        positions: [{ id: 'p1', venue: 'gate', symbol: 'ALTUSDT' }],
-        attentionPositions: [{ id: 'p2', venue: 'bitget', symbol: 'MEMEUSDT', mode: 'live', status: 'attention', residualQty: '12', attentionReason: `对冲残腿 ${secretAddr}` }],
-        venues: {
-          gate: { configured: true, liveReady: true, enabled: true, accountName: 'SECRET-GATE-ACCT', accountId: 'gate-uid-123', streamHealthy: true, wsOutageGuarded: false, marginGuarded: false, activeOrders: 2, openPositions: 1, availableUsd: 5000, freeRatio: 0.8, pausedReason: null },
-        },
-        todayStats: { live: { trades: 4, netPnlUsd: 88.5 }, shadow: { trades: 1, netPnlUsd: 5 } },
-        setup: { stage: 'ready', observeOnly: false, liveReady: true, confirmToken: 'SECRET-CONFIRM-XYZ', error: null },
-      }),
-      telemetry: () => ({ hours: 24, hedgeCount: 4, avgSlipBps: 22.5, avgAdverseSelectionBps: 12.1, p90RoundTripMs: 420, gtxRejectCount: 1, wsOutageCount: 0 }),
-    },
     crossEx: {
       state: () => ({
         now: NOW, revision: 3, configured: true, bindingVersion: 'v1', accountUid: 'cx-uid-999',
@@ -1462,16 +1330,14 @@ test('全模块补齐接线与确定性摘要：6 个新模块采集、残腿/�
   assert.equal(faProj.topPairs[0]?.paybackDays, 1.5, 'fundingArb topPairs 须读真实 cost.paybackDays');
   assert.equal(faProj.topPairs[1]?.paybackDays, 2, 'cost.paybackDays 为空时回退 economics.paybackHours / 24');
 
-  assert.ok((collected.facts.executionReview?.length ?? 0) >= 5, '应提取 CrossEx/ExDiv/CexWick/DEX 异常复盘项');
+  assert.ok((collected.facts.executionReview?.length ?? 0) >= 3, '应提取 CrossEx/ExDiv/DEX 异常复盘项');
   assert.ok(collected.facts.executionReview!.some(i => i.module === 'crossEx' && i.kind === 'residual_leg'));
   assert.ok(collected.facts.executionReview!.some(i => i.module === 'exdivArb' && i.kind === 'residual_leg'));
-  assert.ok(collected.facts.executionReview!.some(i => i.module === 'cexWick' && i.kind === 'slippage'));
   const dexScalpReview = collected.facts.executionReview!.find(i => i.module === 'dex' && i.kind === 'slippage');
   assert.ok(dexScalpReview, 'DEX 剥头皮低成交率须按 ordersSent/historyTrades 触发复盘');
   assert.equal(dexScalpReview.count, 12);
   assert.ok(collected.facts.pnlAttribution!.some(r => r.module === 'exdivArb' && r.realizedUsd === 120));
   assert.ok(collected.facts.pnlAttribution!.some(r => r.module === 'capYt' && r.netUsd === 750));
-  assert.ok(collected.facts.pnlAttribution!.some(r => r.module === 'cexWick' && r.netUsd === 88.5));
   assert.ok(collected.facts.strategyOverview!.some(s => s.id === 'crowdsec' && s.activeCount === 42));
   assert.ok(collected.facts.strategyOverview!.some(s => s.id === 'tokenRegime' && s.activeCount === 4));
 
@@ -1489,7 +1355,7 @@ test('全模块补齐接线与确定性摘要：6 个新模块采集、残腿/�
   assert.equal(built.prompt.includes('已下线模块（如 `ASTER 配对`）'), true);
 
   const combined = JSON.stringify(collected) + built.prompt;
-  for (const leak of [secretAddr, 'SECRET-GATE-ACCT', 'SECRET-CONFIRM-XYZ', 'SECRET-OIL-LABEL', 'SECRET-WALLET-NAME', 'gate-uid-123', 'cx-uid-999', 'cx-ord-123', 'ord-raw-1', '203.0.113.55']) {
+  for (const leak of [secretAddr, 'SECRET-OIL-LABEL', 'SECRET-WALLET-NAME', 'cx-uid-999', 'cx-ord-123', 'ord-raw-1', '203.0.113.55']) {
     assert.equal(combined.includes(leak), false, `绝不能泄露原值 ${leak}`);
   }
 });

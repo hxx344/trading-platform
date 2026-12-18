@@ -308,9 +308,6 @@ test('高危写接口分类器：覆盖全部 8 类高危路径与版本化写�
     '/api/trade-requests/v1/write/crossex/leverage',
     '/api/crossex/balance',
     '/api/trade-requests/v1/write/crossex/balance',
-    '/api/cex-wick/emergency-cancel',
-    '/api/trade-requests/v1/write/cex-wick/emergency-cancel',
-    '/api/cex-wick/positions/pos-1/unwind',
     '/api/apyx/exec/wallet/setup',
     '/api/apyx/exec/wallet/approve',
     '/api/apyx/flash-loop/vault/emergency-pause',
@@ -593,7 +590,19 @@ test('密钥与热钱包轮换追踪：元数据自动发现、超期按周期�
       log() {},
     });
 
+    // Pre-seed retired cex-wick rotation rows: must stay untouched on disk for lossless rollback,
+    // while remaining hidden from view() and producing zero dueReminders().
+    runtime.database.db.prepare(`
+      INSERT INTO key_rotation_records (
+        id, kind, label, source, created_at, last_rotated_at, cycle_days,
+        last_reminded_at, last_reminded_cycle, note, updated_at
+      ) VALUES (?, 'api_key', '已下线接针 Gate Key', 'secrets.json', ?, ?, 90, NULL, NULL, NULL, ?)
+    `).run('secrets:cex-wick:gate', now - 200 * DAY, now - 200 * DAY, now - 200 * DAY);
+
     const view1 = runtime.keyRotation.view();
+    assert.equal(view1.items.some(i => i.id === 'secrets:cex-wick:gate'), false, '已下线模块历史轮换行须在视图中静默隐藏');
+    const persistedLegacy = runtime.database.db.prepare("SELECT count(*) AS cnt FROM key_rotation_records WHERE id = 'secrets:cex-wick:gate'").get() as { cnt: number };
+    assert.equal(persistedLegacy.cnt, 1, '已下线模块历史轮换行须保留在库内支持无损回滚');
     assert.ok(view1.items.some(i => i.id === 'asset:conn:binance' && i.overdue), '超过 90 天的资产账本连接应标记超期');
     assert.ok(view1.items.some(i => i.id === 'wallet:apyx:cow' && i.kind === 'hot_wallet'));
     assert.ok(view1.items.some(i => i.id === 'wallet:mev:local' && i.kind === 'hot_wallet'));

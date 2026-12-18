@@ -1,6 +1,6 @@
 // 平台级 L205 账户/标的占用锁与跨策略保证金/名义配额仲裁器（docs/l205-arbiter.md）。
 // 职责：
-// 1) 统一归一化键 (venue, accountKey, symbol)，聚合 8 类执行域（oil/hynix/goldoil、native-spread、cex-wick、
+// 1) 统一归一化键 (venue, accountKey, symbol)，聚合 7 类执行域（oil/hynix/goldoil、native-spread、
 //    apyx、exdiv-arb、crossex、options、fundingbook）的同步只读占用声明；
 // 2) 确定性冲突仲裁（checkSymbolConflict / listBusySymbols），严格 fail-closed：任一已注册提供方抛错或处于
 //    未知/降级未决态时拒绝放行并发新单，返回脱敏冲突来源与原因；
@@ -22,11 +22,10 @@ export const MAX_QUOTA_NOTIONAL_USD = 1_000_000_000;
 const BUSY_TIMEOUT_MS = 5_000;
 const EPSILON_USD = 1e-9;
 
-/** 8 类执行域的规范提供方键。 */
+/** 7 类执行域的规范提供方键。 */
 export const L205_DOMAIN_KEYS = [
   'oil',
   'native-spread',
-  'cex-wick',
   'apyx',
   'exdiv-arb',
   'crossex',
@@ -41,7 +40,6 @@ export const L205_MODULE_KEYS = [
   'hynix',
   'goldoil',
   'native-spread',
-  'cex-wick',
   'apyx',
   'exdiv-arb',
   'crossex',
@@ -51,6 +49,8 @@ export const L205_MODULE_KEYS = [
 export type L205ModuleKey = (typeof L205_MODULE_KEYS)[number];
 
 const MODULE_KEY_SET = new Set<string>(L205_MODULE_KEYS);
+/** 已下线模块键：读取历史 SQLite 配额行时静默跳过，避免升级后误触 fail-closed，同时保留磁盘原行供回滚。 */
+const RETIRED_L205_MODULES = new Set<string>(['cex-wick']);
 const VENUE_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const KNOWN_ACCOUNT_MODES = new Set([
   'standard',
@@ -309,7 +309,7 @@ function normalizeRawAccountId(id: string): string {
 /**
  * 归一化账户键为 `<venue>:<env>:<accountId>` 或 `'*'`：
  * - 自动剥离 Apyx `hedgeAccountKey` 尾部的 `:standard` / `:portfolio-margin` 等模式后缀，
- *   确保 Apyx 与 oil/native-spread/cex-wick/exdiv-arb 在同一 Binance UID 上严格对齐；
+ *   确保 Apyx 与 oil/native-spread/exdiv-arb 在同一 Binance UID 上严格对齐；
  * - 统一小写 venue/env 与 EVM 地址，保留交易所 UID 原语义，不同账户绝不误合并。
  */
 export function normalizeL205AccountKey(venue: string, rawAccountKey: string): string {
@@ -1589,7 +1589,7 @@ export class L205Arbiter {
         throw new ContractError(400, 'invalid_scope', 'scopeId 无效');
       }
       const existingRaw = stmts.getQuotaById.get(input.scopeId.trim()) as Record<string, unknown> | undefined;
-      if (!existingRaw) {
+      if (!existingRaw || RETIRED_L205_MODULES.has(rowStr(existingRaw, 'module_key'))) {
         if (input.maxNotionalUsd === null) {
           return { updatedAt: at, cleared: false, quota: null, quotas: this.getQuotas() };
         }
@@ -1735,7 +1735,8 @@ export class L205Arbiter {
     const at = this.now();
     try {
       this.stmts.purgeExpired.run(at);
-      const rows = this.stmts.listQuotas.all() as Record<string, unknown>[];
+      const rows = (this.stmts.listQuotas.all() as Record<string, unknown>[])
+        .filter(row => !RETIRED_L205_MODULES.has(rowStr(row, 'module_key')));
       return rows.map(row => this.toQuotaView(this.stmts!, decodeQuotaRow(row), at));
     } catch (error) {
       this.log(`l205-arbiter: 读取配额列表失败：${sanitizeL205Reason(error)}`);
@@ -1830,7 +1831,8 @@ export class L205Arbiter {
         // 纯只读快照不执行 DELETE 写盘；countActiveReservations 与 readScopeUsage 均带 expires_at > ? 过滤。
         const cntRow = this.stmts.countActiveReservations.get(updatedAt) as Record<string, unknown> | undefined;
         activeReservationCount = cntRow ? Math.max(0, Math.trunc(rowNum(cntRow, 'cnt'))) : 0;
-        const rows = this.stmts.listQuotas.all() as Record<string, unknown>[];
+        const rows = (this.stmts.listQuotas.all() as Record<string, unknown>[])
+          .filter(row => !RETIRED_L205_MODULES.has(rowStr(row, 'module_key')));
         const zeroUsage = activeReservationCount === 0;
         quotas = rows.map(row => this.toQuotaView(this.stmts!, decodeQuotaRow(row), updatedAt, zeroUsage));
       } catch (error) {

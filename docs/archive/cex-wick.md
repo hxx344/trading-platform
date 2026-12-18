@@ -1,16 +1,18 @@
 # CEX 接针（`cex-wick`，Gate + Bitget 双所并行接针 / Binance 对冲）
 
+> **归档说明（2026-12-18）**：CEX 接针（`cex-wick`）模块已彻底下线并从运行时、前端与接口移除（回滚基线 `v0.321.1`）。旧服务器 `config.json` 中的 `cexWick`、`disabledModules` 中的 `cexWick`/`cex-wick`、`secrets.json` 中的 `cexWickGate`/`cexWickBitget`/`cexWickBinance` 以及数据目录中的 `cex-wick*.sqlite`、`cex-wick-credentials.json`、`cex-wick-account.json` 均宽容保留不阻断升级；如需核对旧账本或紧急恢复可回退至 `v0.321.1`。本文仅作历史归档与回滚依据保留。
+
 ## 2026-12-18 常驻 Worker 等待与内存（R3）
 
 - **目标**　执行器长时间运行时，每代接针 Worker 只保留一次退出订阅。照常每秒续约，退出、换代和停机都能立即结束等待。
-- **范围**　仅改 `src/service/cex-wick.ts` 的常驻等待和 `test/cex-wick-thread.test.ts` 的隔离验证。同批优化的行情与执行器只读历史索引见 [运行指标](observability.md)，不向 Worker 传递新数据。
+- **范围**　仅改 `src/service/cex-wick.ts` 的常驻等待和 `test/cex-wick-thread.test.ts` 的隔离验证。同批优化的行情与执行器只读历史索引见 [运行指标](../observability.md)，不向 Worker 传递新数据。
 - **失败与回滚**　验证无心跳返回时崩溃、停机以及正常换代。异常退出仍须核对挂单与占用，等到本代退出和清理完成才释放锁。若唤醒、续约或清理异常，按既有停机流程排空并核对在途状态，回退 `v0.319.0`，无需迁移数据。
 - **边界**　不调整 Worker 数量、堆限制、报价链路、心跳周期、强退期限、账户隔离、下单和撤单对冲逻辑。
 
-> 状态：**阶段 1–4 代码与本地自测已完成（已打出功能基线待 R3 独立审查与发布）**
+> 状态：**已下线归档**
 > 等级：**R3 高风险**（跨所实盘 GTX 挂单/改单/撤单与市价对冲、双所凭据与账号复用 L205 隔离、新独立 SQLite 账本与录制库、旧 `aster-wick` 整模块下线及配置兼容）
 > 回滚基线：`v0.258.2`（发布前以 `main` 最新正式标签核对为准；回滚命令 `sudo bash install.sh --version v0.258.2`）
-> 前身归档：[docs/archive/aster-wick.md](archive/aster-wick.md)（已于 `v0.259.0` 归档）
+> 前身归档：[docs/archive/aster-wick.md](aster-wick.md)（已于 `v0.259.0` 归档）
 
 ---
 

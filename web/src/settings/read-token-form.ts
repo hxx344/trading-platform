@@ -6,7 +6,7 @@ export const READ_SCOPES: readonly ReadScope[] = ['public', 'system', 'portfolio
 export const READ_SCOPE_TEXT: Record<ReadScope, { name: string; detail: string }> = {
   public: { name: '公开行情', detail: '行情监控报价/资金费/K 线、合约价差与资金费排行、跨所资金费套利、币种阶段研判、Apyx 公开监控、Var 标的筛选、Deribit IV、EQN 快讯与异动' },
   system: { name: '系统状态', detail: '模块清单、运行状态（不含飞书消息原文与各监控摘要）、飞书告警开关、服务器负载、CrowdSec 拦截统计、永续行情诊断、在线更新' },
-  portfolio: { name: '账户与策略', detail: '日志、执行器与任务、原油/海力士/金油、CrossEx KORU、除息套利、Cap YT、CEX 接针、Apyx 执行摘要、原生跨所、资金费组合、MEV、期权、DEX 价差、资产账本实时持仓' },
+  portfolio: { name: '账户与策略', detail: '日志、执行器与任务、原油/海力士/金油、CrossEx KORU、除息套利、Cap YT、Apyx 执行摘要、原生跨所、资金费组合、MEV、期权、DEX 价差、资产账本实时持仓' },
 };
 
 export interface ReadTokenItem {

@@ -58,16 +58,16 @@ function buildCockpitOverview(now, ksSnapshot, { embeddedL205 = true } = {}) {
         canKillSwitch: true,
       },
       {
-        key: 'cex-wick',
-        label: 'CEX 接针',
-        href: '#/cex-wick',
+        key: 'crossex',
+        label: 'CrossEx 跨所',
+        href: '#/crossex',
         enabled: true,
         state: 'attention',
         level: 'danger',
         activeCount: 4,
         attentionCount: 1,
         pendingCount: 0,
-        summary: 'Gate + Bitget 挂单中，1 笔待人工核查残腿',
+        summary: 'Gate CrossEx 运行中，1 笔待人工核查残腿',
         canKillSwitch: true,
       },
       {
@@ -146,7 +146,7 @@ function buildCockpitOverview(now, ksSnapshot, { embeddedL205 = true } = {}) {
           netDeltaUsd: 0,
           grossNotionalUsd: 90_000,
           hedgeRatioPct: 100,
-          sources: ['native-spread', 'cex-wick'],
+          sources: ['native-spread', 'crossex'],
           level: 'normal',
           manualNetUsd: -44_500,
         },
@@ -225,8 +225,8 @@ function buildCockpitOverview(now, ksSnapshot, { embeddedL205 = true } = {}) {
           id: 902,
           createdAt: now - 180_000,
           severity: 'P1',
-          category: 'cex-wick',
-          title: 'Gate 接针存在 1 笔待人工残腿',
+          category: 'crossex',
+          title: 'CrossEx 存在 1 笔待人工残腿',
           text: 'WIFUSDT 对冲腿部分未成交，请尽快核对',
         },
       ],
@@ -249,7 +249,7 @@ function buildCockpitOverview(now, ksSnapshot, { embeddedL205 = true } = {}) {
             venue: 'binance',
             accountMasked: 'bn***01',
             symbol: 'BTCUSDT',
-            modules: ['native-spread', 'cex-wick'],
+            modules: ['native-spread', 'crossex'],
             reason: '同账户同标的占用重叠',
           }],
         }
@@ -282,7 +282,7 @@ describe('overview cockpit and global kill-switch', { concurrency: 1 }, () => {
   for (const [label, size] of [['desktop-1280', viewport], ['mobile-390', mobile]]) {
     test(`${label}：默认首页总览驾驶舱、一键全局急停部分失败与重试闭环、运行状态页 intact`, async t => {
       const now = Date.UTC(2026, 11, 17, 14, 30, 0);
-      let failWickOnce = true;
+      let failCrossExOnce = true;
       let unknownDexOnce = true;
       const ksRequests = [];
 
@@ -304,15 +304,15 @@ describe('overview cockpit and global kill-switch', { concurrency: 1 }, () => {
               execute: async () => ({ status: 'cancelled', pausedCount: 2, cancelledCount: 1, message: '已暂停规则并中止 1 个任务' }),
             },
             {
-              module: 'cex-wick',
-              label: 'CEX 接针',
+              module: 'crossex',
+              label: 'CrossEx 跨所',
               enabled: () => true,
               execute: async () => {
-                if (failWickOnce) {
-                  failWickOnce = false;
+                if (failCrossExOnce) {
+                  failCrossExOnce = false;
                   throw new Error('Gate 撤单接口返回 503');
                 }
-                return { status: 'cancelled', pausedCount: 1, cancelledCount: 3, message: '重试已暂停并撤销 3 笔接针挂单' };
+                return { status: 'cancelled', pausedCount: 1, cancelledCount: 3, message: '重试已暂停并撤销 3 笔跨所挂单' };
               },
             },
             {
@@ -342,7 +342,7 @@ describe('overview cockpit and global kill-switch', { concurrency: 1 }, () => {
         const statusViews = homeViews('nonempty', now);
         return {
           views: { status: statusViews.status, dependencyHistory: statusViews.dependencyHistory, metricsHistory: statusViews.metricsHistory },
-          shell: () => ({ modules: { asset: true, oil: true, cexWick: true, nativeSpread: true, apyx: true, varlighter: true }, monitor: { perpetual: { enabled: true, revision: 1 } } }),
+          shell: () => ({ modules: { asset: true, oil: true, crossex: true, nativeSpread: true, apyx: true, varlighter: true }, monitor: { perpetual: { enabled: true, revision: 1 } } }),
           moduleHttp: registerModuleHttp([cockpitHttp({
             overview: async () => buildCockpitOverview(now, ks.snapshot(10), { embeddedL205: true }),
             killSwitch: async (input, sessionId) => {
@@ -422,7 +422,7 @@ describe('overview cockpit and global kill-switch', { concurrency: 1 }, () => {
       // 3. 首轮部分失败 + 未知结果：严禁谎报成功，必须标红并展示定点重试按钮
       await dialog.locator('[data-ks-result]').waitFor();
       await dialog.getByText('存在未确认停止的模块！').waitFor();
-      await dialog.locator('[data-ks-module-row="cex-wick"][data-ks-module-status="failed"]').waitFor();
+      await dialog.locator('[data-ks-module-row="crossex"][data-ks-module-status="failed"]').waitFor();
       await dialog.locator('[data-ks-module-row="dex"][data-ks-module-status="unknown"]').waitFor();
       await dialog.locator('[data-ks-module-row="oil-rules"][data-ks-module-status="paused"]').waitFor();
       await assertCleanLayout(page, `${label}:kill-switch-partial`);
@@ -438,7 +438,7 @@ describe('overview cockpit and global kill-switch', { concurrency: 1 }, () => {
       await retryBtn.click();
       await dialog.getByText(/全部目标模块已确认停止或处于空闲/).waitFor();
       assert.equal(ksRequests.length, 2);
-      assert.deepEqual(ksRequests[1].modules, ['cex-wick', 'dex']);
+      assert.deepEqual(ksRequests[1].modules, ['crossex', 'dex']);
       assert.notEqual(ksRequests[0].requestId, ksRequests[1].requestId);
 
       // 关闭弹窗并确认总览历史刷新出本次急停记录
@@ -507,9 +507,9 @@ describe('overview cockpit and global kill-switch', { concurrency: 1 }, () => {
           failClosed: true,
           storeAvailable: true,
           storeError: null,
-          providers: [{ module: 'cex-wick', status: 'ok', claimCount: 2 }],
-          claims: [{ module: 'cex-wick', venue: 'binance', accountMasked: 'bn***77', symbol: 'ETHUSDT', kind: 'position', reason: 'hedge' }],
-          conflicts: [{ kind: 'quota_exceeded', venue: 'binance', accountMasked: 'bn***77', symbol: 'ETHUSDT', modules: ['cex-wick', 'native-spread'], reason: '共享账号保证金配额超限' }],
+          providers: [{ module: 'crossex', status: 'ok', claimCount: 2 }],
+          claims: [{ module: 'crossex', venue: 'binance', accountMasked: 'bn***77', symbol: 'ETHUSDT', kind: 'position', reason: 'hedge' }],
+          conflicts: [{ kind: 'quota_exceeded', venue: 'binance', accountMasked: 'bn***77', symbol: 'ETHUSDT', modules: ['crossex', 'native-spread'], reason: '共享账号保证金配额超限' }],
           quotas: [{ venue: 'binance' }],
           activeReservationCount: 2,
         },

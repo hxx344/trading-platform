@@ -1,4 +1,4 @@
-// Dedicated CrossEx connection, following cex-wick/setup.ts. Never fall back to Gate keys from other modules.
+// Dedicated CrossEx connection. Never fall back to Gate keys from other modules.
 import { randomBytes } from 'node:crypto';
 import {
   closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync,

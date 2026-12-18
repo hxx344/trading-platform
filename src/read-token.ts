@@ -15,7 +15,6 @@ export {
   readTokenApyxFlashLoopView,
   readTokenCapYtHistoryView,
   readTokenCapYtView,
-  readTokenCexWickStateView,
   readTokenCrossExStateView,
   readTokenCrowdSecView,
   readTokenExDivStateView,
@@ -468,10 +467,6 @@ export const READ_TOKEN_ROUTES: readonly { path: string | RegExp; scope: ReadSco
   // Apyx 执行端只读摘要（portfolio 范围，0 外网请求，经显式白名单投影隐藏私钥/RPC/原始委托号）。
   { path: '/api/apyx/exec/state', scope: 'portfolio', query: [] },
   { path: '/api/apyx/flash-loop/state', scope: 'portfolio', query: [] },
-  // CEX 接针实时状态只读摘要、历史与遥测（portfolio 范围，0 外网请求，显式剔除 confirmToken 与账户原名）。
-  { path: '/api/cex-wick/state', scope: 'portfolio', query: [] },
-  { path: '/api/cex-wick/history', scope: 'portfolio', query: ['before', 'limit', 'mode', 'venue'] },
-  { path: '/api/cex-wick/telemetry', scope: 'portfolio', query: ['hours', 'mode'] },
   // CrossEx KORU 本地状态只读摘要（portfolio 范围，仅读本地账本，0 外网请求；SSE 与全部 POST 仍 403）。
   { path: '/api/crossex/state', scope: 'portfolio', query: [] },
   // 除息套利本地只读状态（portfolio 范围，跳过写恢复，0 外网请求、0 库写入；全部 POST 仍 403）。

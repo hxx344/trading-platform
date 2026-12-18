@@ -44,10 +44,6 @@ export interface CockpitWiringInput {
   } | null;
   hynixState?: () => unknown;
   goldoilState?: () => unknown;
-  cexWick?: {
-    state(): unknown;
-    emergencyCancel(input: { requestId: string; expectedSessionId?: string; reason?: string }, sessionId: string): Promise<unknown>;
-  } | null;
   apyx?: {
     view?(): unknown;
     exec?: {
@@ -281,68 +277,7 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
     },
   });
 
-  // 4. CEX 接针（暂停新挂单 + 撤销全部挂单与 Maker 平仓单）
-  targets.push({
-    module: 'cex-wick',
-    label: 'CEX 接针',
-    enabled: () => Boolean(input.cexWick),
-    async execute(ctx): Promise<KillSwitchModuleOutcome> {
-      const cw = input.cexWick!;
-      const raw = cw.state();
-      if (!isObj(raw)) return { status: 'failed', message: '无法读取 CEX 接针状态', error: 'invalid_state' };
-      const setup = isObj(raw.setup) ? raw.setup : null;
-      const status = strOrNull(raw.status);
-      if (!status) {
-        if (!setup || setup.stage === 'none') return { status: 'idle', message: '未配置 CEX 接针账户' };
-        return {
-          status: 'failed',
-          message: 'CEX 接针处于初始化或降级状态，无法确认撤单',
-          error: strOrNull(setup.error) ?? `stage=${strOrNull(setup.stage) ?? 'unknown'}`,
-        };
-      }
-      const venues = isObj(raw.venues) ? raw.venues : null;
-      let activeOrders = 0;
-      if (venues) {
-        for (const v of Object.values(venues)) {
-          if (isObj(v)) activeOrders += numOrNull(v.activeOrders) ?? 0;
-        }
-      }
-      const positions = Array.isArray(raw.positions) ? raw.positions.filter(isObj) : [];
-      const unwindingCount = positions.filter(p => p.status === 'unwinding').length;
-      const runtimeObj = isObj(raw.runtime) ? raw.runtime : null;
-      const hasCooldown = numOrNull(raw.lossCooldownUntil) !== null
-        || (runtimeObj !== null && numOrNull(runtimeObj.lossCooldownUntil) !== null);
-      // 仅确认处于终态 stopped / halted、无挂单、无 Maker 平仓单且无自动恢复冷却时返回 idle；
-      // running / shadow / paused / pausing / draining 或存在平仓/冷却一律执行 emergencyCancel 确认终态。
-      if ((status === 'stopped' || status === 'halted') && activeOrders === 0 && unwindingCount === 0 && !hasCooldown) {
-        return { status: 'idle', message: `接针已处于 ${status} 且无挂单或平仓单` };
-      }
-      try {
-        await cw.emergencyCancel(
-          { requestId: ctx.deriveUuid('emergency'), ...(ctx.reason ? { reason: ctx.reason } : {}) },
-          ctx.sessionId,
-        );
-        const totalCancelled = activeOrders + unwindingCount;
-        return {
-          status: totalCancelled > 0 ? 'cancelled' : 'paused',
-          pausedCount: 1,
-          cancelledCount: totalCancelled,
-          message: totalCancelled > 0
-            ? `已暂停接针并撤回 ${activeOrders} 笔挂单${unwindingCount ? `及 ${unwindingCount} 笔平仓挂单` : ''}`
-            : '已暂停接针并清除自动恢复/过渡态',
-        };
-      } catch (error) {
-        return {
-          status: 'failed',
-          pausedCount: 1,
-          message: '已尝试急停 CEX 接针，但撤单未全部确认，请立即核对两所挂单',
-          error: errMessage(error),
-        };
-      }
-    },
-  });
-
-  // 5. Apyx 脱锚执行（冻结新开仓 + 紧急撤销在途 CoW 买单 + 中止自动恢复）
+  // 4. Apyx 脱锚执行（冻结新开仓 + 紧急撤销在途 CoW 买单 + 中止自动恢复）
   targets.push({
     module: 'apyx-exec',
     label: 'Apyx 脱锚执行',
@@ -953,7 +888,6 @@ export function openCockpit(input: CockpitWiringInput): CockpitRuntime {
     nativeState: input.executor && input.executor.nativeConfigured()
       ? () => (input.executor!.nativeOverviewState ? input.executor!.nativeOverviewState() : input.executor!.nativeState())
       : undefined,
-    cexWickState: input.cexWick ? () => input.cexWick!.state() : undefined,
     apyx: input.apyx ? {
       ...(input.apyx.view ? { view: () => input.apyx!.view!() } : {}),
       ...(input.apyx.exec ? {

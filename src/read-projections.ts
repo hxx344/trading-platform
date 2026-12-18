@@ -5,9 +5,6 @@
 import type { ApyxExecStateView } from './apyx/exec-engine.ts';
 import type { FlashLoopStateView } from './apyx/flash-loop-engine.ts';
 import type { CapYtHistoryView, CapYtSnapshotView } from './cap-yt/model.ts';
-import type { WickStateView } from './cex-wick/engine.ts';
-import type { CexWickThreadView } from './cex-wick/http.ts';
-import type { CexWickSetupView, UnsettledDbReport } from './cex-wick/setup.ts';
 import type { CrossExLocalSnapshot } from './crossex/service.ts';
 import type { ExDivStateView } from './exdiv-arb/types.ts';
 import type { BackfillDetails, FundingArbDetailView, FundingArbStateView } from './funding-arb/types.ts';
@@ -1073,99 +1070,5 @@ export function readTokenApyxFlashLoopView(view: FlashLoopStateView): unknown {
     })),
     unlockCount: view.unlocks.length,
     ...(view.autoResume ? { autoResume: view.autoResume } : {}),
-  };
-}
-
-/**
- * Read-only summary projection for GET /api/cex-wick/state (portfolio scope, 0 network calls).
- * Explicitly strips `setup.confirmToken`, raw account names/IDs/masks, and any unknown future fields.
- */
-export function readTokenCexWickStateView(
-  raw: (WickStateView & CexWickThreadView & { setup: CexWickSetupView })
-    | { setup: CexWickSetupView; legacyAsterNotice?: UnsettledDbReport | null }
-    | WickStateView,
-): unknown {
-  const rec = raw as Partial<WickStateView & CexWickThreadView & { setup: CexWickSetupView; legacyAsterNotice?: UnsettledDbReport | null }>;
-  const setup = rec.setup ? {
-    stage: rec.setup.stage,
-    managed: rec.setup.managed,
-    observeOnly: rec.setup.observeOnly,
-    liveReady: rec.setup.liveReady,
-    gateConfigured: rec.setup.gate.configured,
-    gateSource: rec.setup.gate.source,
-    bitgetConfigured: rec.setup.bitget.configured,
-    bitgetSource: rec.setup.bitget.source,
-    binanceSource: rec.setup.binanceSource,
-    binanceAccountMode: rec.setup.binanceAccountMode,
-    engineHalted: rec.setup.engineHalted,
-    error: rec.setup.error,
-    updatedAt: rec.setup.updatedAt,
-  } : undefined;
-
-  if (rec.status === undefined) {
-    return {
-      ...(setup ? { setup } : {}),
-      ...(rec.legacyAsterNotice !== undefined ? { legacyAsterNotice: rec.legacyAsterNotice } : {}),
-    };
-  }
-
-  const projectVenue = (v: WickStateView['venues']['gate']) => ({
-    venue: v.venue,
-    configured: v.configured,
-    liveReady: v.liveReady,
-    enabled: v.enabled,
-    accountId: v.accountId ? `${v.venue}:${v.accountId}` : null,
-    source: v.source,
-    availableUsd: v.availableUsd,
-    marginUsd: v.marginUsd,
-    freeRatio: v.freeRatio,
-    balanceUpdatedAt: v.balanceUpdatedAt,
-    streamHealthy: v.streamHealthy,
-    wsOutageGuarded: v.wsOutageGuarded,
-    marginGuarded: v.marginGuarded,
-    publicFeedHealth: v.publicFeedHealth,
-    privateStreamHealth: v.privateStreamHealth,
-    activeOrders: v.activeOrders,
-    activeOrderNotionalUsd: v.activeOrderNotionalUsd,
-    openPositions: v.openPositions,
-    dailyStats: v.dailyStats,
-    budgetSummary: v.budgetSummary,
-    pausedReason: v.pausedReason,
-  });
-
-  return {
-    observeOnly: rec.observeOnly,
-    mode: rec.mode,
-    status: rec.status,
-    configRevision: rec.configRevision,
-    haltReason: rec.haltReason ?? null,
-    pauseReason: rec.pauseReason ?? null,
-    lossCooldownUntil: rec.lossCooldownUntil ?? null,
-    recoveryNotice: rec.recoveryNotice ?? null,
-    legacyAsterNotice: rec.legacyAsterNotice ?? null,
-    wsOutageGuarded: rec.wsOutageGuarded,
-    marginGuarded: rec.marginGuarded,
-    account: rec.account ? {
-      gateSource: rec.account.gateSource,
-      bitgetSource: rec.account.bitgetSource,
-      binanceSource: rec.account.binanceSource,
-    } : undefined,
-    venues: rec.venues ? {
-      gate: projectVenue(rec.venues.gate),
-      bitget: projectVenue(rec.venues.bitget),
-    } : undefined,
-    balances: rec.balances,
-    health: rec.health,
-    universe: rec.universe,
-    activeQuotes: rec.activeQuotes,
-    positions: rec.positions,
-    attentionPositions: rec.attentionPositions,
-    dailyStats: rec.dailyStats,
-    todayStats: rec.todayStats,
-    marginBudget: rec.marginBudget,
-    recording: rec.recording,
-    ...(rec.thread ? { thread: rec.thread } : {}),
-    ...(setup ? { setup } : {}),
-    updatedAt: rec.updatedAt,
   };
 }

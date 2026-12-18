@@ -36,7 +36,7 @@
 - **Apyx 监控与实盘执行**：涉及专用链上金库合约、Safe 授权与循环贷状态机，边界由独立域维护（[apyx.md](apyx.md)），不进通用模块开关。
 - **除息套利（`exdivArb`）**：自有路径 A/B/C 执行引擎、自动规则与多所仓位归属，在模块页内管理启停，不进通用模块开关（[exdiv-arb.md](exdiv-arb.md)）。
 - **MEV 套利**：在自己的页面启用、停止实盘和移除热钱包，命令行是 `--set-mev` / `--unset-mev`（[mev.md](mev.md)）。
-- **CEX 接针**：在自己的页面录入专用账户、启停策略和移除凭据（或由 `config.json` 托管，[cex-wick.md](cex-wick.md)；原 `aster-wick` 已于 v0.259.0 下线并归档至 [archive/aster-wick.md](archive/aster-wick.md)）。
+- **CEX 接针（已下线）**：已彻底移除并归档至 [archive/cex-wick.md](archive/cex-wick.md)（原 `aster-wick` 归档至 [archive/aster-wick.md](archive/aster-wick.md)）；旧 `config.json` 中残留的 `cexWick` 块平滑忽略，不进开关。
 - **资金费组合**：在自己的页面设置里开关，不需要重启。
 - **未配置的模块**：`config.json` 里没有对应的块，面板显示「未配置 / 先导入」，接入仍走「从工作台导入」（[module-import.md](module-import.md)）。开关不替用户生成配置或密钥。
 

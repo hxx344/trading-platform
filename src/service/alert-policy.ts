@@ -42,7 +42,6 @@ const P0_CATEGORIES = new Set<AlertCategory>([
   'service-fault',
   'job-fault',
   'apyx-fault',
-  'cex-wick-fault',
   'exdiv-arb-fault',
   'dex-live',
   'mev-fault',
@@ -336,7 +335,7 @@ function loadStoredConfig(raw: string): AlertPolicyConfig {
 }
 
 function isAutoResumeProgress(title: string, category?: AlertCategory): boolean {
-  if (category !== 'apyx-progress' && category !== 'cex-wick-progress' && category !== 'health-recovery') return false;
+  if (category !== 'apyx-progress' && category !== 'health-recovery') return false;
   return /(?:已自动恢复|已重启)$/.test(title);
 }
 

@@ -8,7 +8,7 @@ import type { createNativeRules } from './rules.ts';
 export interface NativeExecutionOptions {
   /** The process that owns native-spread accounts lends its rule journal to the execution entry. */
   nativeRules?: typeof createNativeRules;
-  /** Optional L205 reverse collision guard (e.g. cex-wick sharing the same Binance / Bitget account). */
+  /** Optional L205 reverse collision guard for peer modules sharing the same exchange account. */
   checkExternalNativeConflict?: (symbol: string, venues: readonly Venue[], action?: Action) => void;
 }
 

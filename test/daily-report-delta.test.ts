@@ -340,7 +340,6 @@ test('指标快照提取：兼容真实与桩结构的期权 Greeks 与原油盈
           eth: { current: { dvol: 61.5, percentile365d: 88.2 } },
         },
       },
-      cexWick: { mode: 'live', status: 'running', todayStats: { live: { trades: 4, netPnlUsd: 65.4 }, shadow: { trades: 12, netPnlUsd: 180.1 } } },
       dex: {
         state: { orphanCount: 0 },
         live: { positionCount: 2, todayNetUsd: 35.5, totals: { netUsd: 420.2 } },
@@ -369,7 +368,6 @@ test('指标快照提取：兼容真实与桩结构的期权 Greeks 与原油盈
   assert.equal(snap.options?.theta, -85.1);
   assert.equal(snap.options?.btcDvol, 48.2);
   assert.equal(snap.options?.ethIvPct365, 88.2);
-  assert.equal(snap.cexWick?.liveNetPnlUsd, 65.4);
   assert.equal(snap.dex?.liveTodayNetUsd, 35.5);
   assert.equal(snap.mev?.todayProfitUsd, 27.75);
   assert.equal(snap.apyx?.apxToCrDiscountPct, -0.65);
@@ -420,7 +418,6 @@ test('活跃故障检测：忽略未配置与跨所对冲等良性状态，准�
         native: { reviewRuleCount: 1, portfolio: { unmatchedCount: 1, accountErrors: ['超时'] } },
       },
       options: { bybit: { running: true, state: { health: { maintenanceMarginRate: 0.78 }, market: { stale: true } } } },
-      cexWick: { marginGuarded: true },
       dex: { live: { halt: '风控停机', positions: [{ singleLeg: true }] }, state: { orphanCount: 1 } },
       mev: { consecutiveReverts: 4 },
       apyx: { flashLoop: { anchor: { oracleSkewDetected: true } } },
@@ -431,7 +428,7 @@ test('活跃故障检测：忽略未配置与跨所对冲等良性状态，准�
   for (const expected of [
     'src:system', 'src:dex', 'oil:review_rules', 'oil:blocked_rules', 'hynix:unpaired:bybit',
     'native:review_rules', 'native:unmatched', 'native:account_errors',
-    'options:high_mmr', 'options:market_stale', 'cexWick:margin_guard',
+    'options:high_mmr', 'options:market_stale',
     'dex:live_halt', 'dex:single_leg', 'dex:orphans', 'mev:reverts', 'apyx:oracle_skew', 'fundingbook:round_err',
   ]) {
     assert.ok(keys.has(expected), `missing detected issue ${expected}`);
@@ -782,10 +779,9 @@ test('新模块跨日演化、§8 恢复证据与 8 KiB 记忆上限：降级时
     { id: 'fundingArb', label: '跨所资金费套利', status: 'ok' as const, note: null },
     { id: 'tokenRegime', label: '币种阶段研判', status: 'ok' as const, note: null },
     { id: 'crowdsec', label: 'CrowdSec', status: 'ok' as const, note: null },
-    { id: 'cexWick', label: 'CEX 接针', status: 'ok' as const, note: null },
   ];
 
-  // Day 1: active issues across CrossEx, ExDiv, CapYT, CrowdSec, CexWick
+  // Day 1: active issues across CrossEx, ExDiv, CapYT, CrowdSec
   const day1 = makeCollected('2026-12-08', {
     sources: okSources,
     strategies: {
@@ -795,12 +791,11 @@ test('新模块跨日演化、§8 恢复证据与 8 KiB 记忆上限：降级时
       fundingArb: { multiVenueAssets: 80, highStabilityPairs: 10, strongGapPairs: 4, bestNetAnn: 0.45, storageAvailable: true, storageError: null },
       tokenRegime: { radarCandidateCount: 20, watchedCount: 5, highRiskOrSqueezeCount: 1, alerts24hCount: 2, storageAvailable: true, storageError: null },
       crowdsec: { state: 'ok', firewallRunning: false, activeBans: 15, sshAlerts24h: 10, droppedPackets: 100 },
-      cexWick: { status: 'running', mode: 'live', haltReason: null, pauseReason: null, marginGuarded: false, wsOutageGuarded: false, attentionPositionCount: 1, todayStats: { live: { trades: 1, netPnlUsd: 10 }, shadow: { trades: 0, netPnlUsd: 0 } } },
     },
   });
   const d1 = computeDailyDelta(day1, emptyDailyReportMemory());
   const keys1 = d1.newIssues.map(i => i.key);
-  for (const expected of ['crossex:review', 'exdiv:attention', 'cap_yt:stale', 'crowdsec:firewall_down', 'cexWick:attention']) {
+  for (const expected of ['crossex:review', 'exdiv:attention', 'cap_yt:stale', 'crowdsec:firewall_down']) {
     assert.ok(keys1.includes(expected), `应检测到 ${expected}，实际：${keys1.join(', ')}`);
   }
   const mem1 = updateMemoryWithReport(emptyDailyReportMemory(), makeRecord('2026-12-08', day1, { overallStatus: 'warning' }), day1, Date.UTC(2026, 11, 8, 4, 0, 0));
@@ -813,17 +808,15 @@ test('新模块跨日演化、§8 恢复证据与 8 KiB 记忆上限：降级时
       { id: 'exdivArb', label: '除息套利', status: 'degraded', note: '锁冲突' },
       { id: 'capYt', label: 'Cap YT', status: 'unavailable', note: '超时' },
       { id: 'crowdsec', label: 'CrowdSec', status: 'unavailable', note: '读取失败' },
-      { id: 'cexWick', label: 'CEX 接针', status: 'degraded', note: '线程重启' },
     ],
     strategies: {
       exdivArb: { degradedReason: '库锁超时', attentionCount: 0 },
-      cexWick: { status: 'running', attentionPositionCount: 0 },
     },
   });
   const d2 = computeDailyDelta(day2Degraded, mem1);
   assert.deepEqual(d2.resolvedIssues, [], '来源降级/不可用时不得把既有故障误判为已恢复');
 
-  // Day 3: explicit clean observations across all 5 modules + significant metric shifts -> resolves all 5 & surfaces deltas
+  // Day 3: explicit clean observations across all 4 modules + significant metric shifts -> resolves all 4 & surfaces deltas
   const day3Clean = makeCollected('2026-12-10', {
     sources: okSources,
     strategies: {
@@ -833,12 +826,11 @@ test('新模块跨日演化、§8 恢复证据与 8 KiB 记忆上限：降级时
       fundingArb: { multiVenueAssets: 90, highStabilityPairs: 15, strongGapPairs: 9, bestNetAnn: 0.72, storageAvailable: true, storageError: null },
       tokenRegime: { radarCandidateCount: 25, watchedCount: 6, highRiskOrSqueezeCount: 3, alerts24hCount: 6, storageAvailable: true, storageError: null },
       crowdsec: { state: 'ok', firewallRunning: true, activeBans: 20, sshAlerts24h: 45, droppedPackets: 500 },
-      cexWick: { status: 'running', mode: 'live', haltReason: null, pauseReason: null, marginGuarded: false, wsOutageGuarded: false, attentionPositionCount: 0, todayStats: { live: { trades: 2, netPnlUsd: 25 }, shadow: { trades: 0, netPnlUsd: 0 } } },
     },
   });
   const d3 = computeDailyDelta(day3Clean, mem1);
   const resolvedKeys = d3.resolvedIssues.map(i => i.key);
-  for (const expected of ['crossex:review', 'exdiv:attention', 'cap_yt:stale', 'crowdsec:firewall_down', 'cexWick:attention']) {
+  for (const expected of ['crossex:review', 'exdiv:attention', 'cap_yt:stale', 'crowdsec:firewall_down']) {
     assert.ok(resolvedKeys.includes(expected), `明确恢复观测应消项 ${expected}，实际：${resolvedKeys.join(', ')}`);
   }
   assert.ok(d3.metricChanges.some(m => m.label === '除息套利已实现盈亏'));

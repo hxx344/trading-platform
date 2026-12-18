@@ -76,7 +76,6 @@
 | `oil-rules` | 原油 / 海力士自动规则 | 停用全部已启用实盘规则（`disable`）并停止观察规则（`stop`） | 规则库不可用或任一停用失败即标 `failed` |
 | `native-spread` | 原生跨所自动规则 | 对全部未结束规则调用 `stopNative`（带派生 `requestId`） | 全部已停标 `paused`，任一失败标 `failed` |
 | `executor-jobs` | 执行器未结束双腿任务 | 对 `executor.unfinished()` 逐一 `requestStop` | 有停止请求成功标 `cancelled`，任一失败标 `failed` |
-| `cex-wick` | CEX 接针（Gate/Bitget→Binance） | 运行/暂停/有挂单时调用 `emergencyCancel`（停开新单 + 全撤挂单 + 撤 Maker 平仓单） | 出现 `cancel_pending` 或撤单残余明确标 `failed` |
 | `apyx-exec` | Apyx 脱锚执行（CoW/Kyber） | 运行/暂停/待自动恢复/有在途买单时调用 `emergencyCancel` | 进入 `halted` 且撤单完成标 `cancelled`，不可用/抛错标 `failed` |
 | `apyx-flash-loop` | Apyx 循环贷（Morpho） | 运行/暂停时调用 `stop`；待自动恢复时调用 `cancelAutoResume` | 确认停机标 `paused`，不可用/抛错标 `failed` |
 | `crossex` | CrossEx 跨所全仓 | 活动任务调用 `control(action: 'stop')` 并中止 RPI 挂单 | 账本阻塞或失败标 `failed` |
@@ -97,8 +96,8 @@
 
 ### 4.1 不计入的模拟模块与手动仓位
 
-- 模拟、观察、影子运行的模块仍列在健康度矩阵里，灰显并标“不计入”（`simulated: true`），不进入 `strategySummary` 的各项计数，也不参与策略定级；`strategySummary.simulated` 是这类模块的个数。判定口径：CEX 接针 `mode !== 'live'` 或 `observeOnly` 且无实盘仓；Apyx 脱锚与循环贷为观察模式、未 `halted` 且无实盘仓、无实盘挂单、无在途链上交易（`pendingApproves`/`pendingVaultTxs`/`pendingFinalityTxCount` 及循环贷实盘 `prepared`/`inflight` 交易）、无读取或链上/钱包错误（含循环贷 `wallet.lastError`，循环贷另需链上健康因子正常且未陈旧）；MEV 非实盘且无故障、无非手动停机（`haltReason` 为空或「用户停止」）、无未结链上交易或预留 Gas；资金费组合始终是模拟组合。仍有实盘残留、真实停机或链上未决时照常计入并保留保证金/守卫/错误告警。
-- 影子、观察模式下的挂单、持仓、规则和任务一律不计未决、待人工或敞口；CEX 接针无实盘残留的影子模式不上报保证金水位，停用的交易所不计。除息套利只统计 `mode !== 'shadow'` 的仓位、规则和任务。
+- 模拟、观察、影子运行的模块仍列在健康度矩阵里，灰显并标“不计入”（`simulated: true`），不进入 `strategySummary` 的各项计数，也不参与策略定级；`strategySummary.simulated` 是这类模块的个数。判定口径：Apyx 脱锚与循环贷为观察模式、未 `halted` 且无实盘仓、无实盘挂单、无在途链上交易（`pendingApproves`/`pendingVaultTxs`/`pendingFinalityTxCount` 及循环贷实盘 `prepared`/`inflight` 交易）、无读取或链上/钱包错误（含循环贷 `wallet.lastError`，循环贷另需链上健康因子正常且未陈旧）；MEV 非实盘且无故障、无非手动停机（`haltReason` 为空或「用户停止」）、无未结链上交易或预留 Gas；资金费组合始终是模拟组合。仍有实盘残留、真实停机或链上未决时照常计入并保留保证金/守卫/错误告警。
+- 影子、观察模式下的挂单、持仓、规则和任务一律不计未决、待人工或敞口；除息套利只统计 `mode !== 'shadow'` 的仓位、规则和任务。
 - 原生跨所在页面标记为手动的未配对仓位（`unmatched[].manual === true`），仍计入分标的净 Delta 和总敞口，在 `symbolExposures[].manualNetUsd` 单列，但敞口定级按扣除手动部分后的净额计算，也不计入“未配对/待核”。资产账本缓存同所同向的仓位照常去重（`hyperliquid` `xyz` 匹配 `hl-xyz`/`xyz`、`io` 匹配 `entropy`/`hyperliquid`、`rh-lighter` 匹配 `rh-lighter`/`rh`），不会把手动或策略仓位重复计入。
 
 ---

@@ -41,11 +41,12 @@ export async function readTradeRequest(
 
 const knownDomain = (domain: unknown): domain is TradeRequestDomain => (TRADE_REQUEST_DOMAINS as readonly unknown[]).includes(domain);
 /**
- * Domains this page no longer has: the retired ASTER pairs' `aster` and `aster-gtx` (docs/pair-removal.md). Only these
- * are dropped; any other unknown domain (say, one a newer version added before a rollback) still makes the store
- * unreadable, so its original is checked rather than silently forgotten.
+ * Domains this page no longer has: the retired ASTER pairs' `aster` and `aster-gtx` (docs/pair-removal.md), and the
+ * retired `cex-wick` module (docs/archive/cex-wick.md). Only these are dropped; any other unknown domain (say, one a
+ * newer version added before a rollback) still makes the store unreadable, so its original is checked rather than
+ * silently forgotten.
  */
-const RETIRED_DOMAINS: ReadonlySet<string> = new Set(['aster', 'aster-gtx']);
+const RETIRED_DOMAINS: ReadonlySet<string> = new Set(['aster', 'aster-gtx', 'cex-wick']);
 const retiredDomain = (record: unknown): boolean => typeof record === 'object' && record !== null &&
   RETIRED_DOMAINS.has((record as { domain?: unknown }).domain as string);
 

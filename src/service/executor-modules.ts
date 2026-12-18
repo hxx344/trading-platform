@@ -10,14 +10,14 @@ export type ExecutorModuleManifest = Readonly<Record<string, ExecutorModuleRegis
 
 export const SERVICE_MODULE_KEYS = [
   'oil', 'hynix', 'goldoil', 'native', 'variationalSession', 'monitor', 'fundingRanking', 'asset',
-  'options', 'optionsIv', 'news', 'varScreener', 'dex', 'mev', 'fundingbook', 'apyx', 'capYt', 'tokenRegime', 'fundingArb', 'cexWick', 'exdivArb', 'crossExKoru', 'dailyReport', 'cockpit', 'replay', 'analytics',
+  'options', 'optionsIv', 'news', 'varScreener', 'dex', 'mev', 'fundingbook', 'apyx', 'capYt', 'tokenRegime', 'fundingArb', 'exdivArb', 'crossExKoru', 'dailyReport', 'cockpit', 'replay', 'analytics',
 ] as const;
 export type ServiceModuleManifest = Readonly<Record<typeof SERVICE_MODULE_KEYS[number], ExecutorModuleRegistration>>;
 
 const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const shellKeys = {
   oil: true, options: true, optionsIv: true, asset: true, news: true, varlighter: true,
-  mev: true, fundingbook: true, nativeSpread: true, varScreener: true, cexWick: true, apyx: true, capYt: true, exdivArb: true, crossExKoru: true, tokenRegime: true, fundingArb: true,
+  mev: true, fundingbook: true, nativeSpread: true, varScreener: true, apyx: true, capYt: true, exdivArb: true, crossExKoru: true, tokenRegime: true, fundingArb: true,
   dailyReport: true, analytics: true, replay: true,
 } satisfies Record<keyof ShellView['modules'], true>;
 const checks = {

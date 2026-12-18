@@ -5,7 +5,6 @@ import type { DatabaseSync } from 'node:sqlite';
 import { apyxModule } from '../apyx/module.ts';
 import type { assetModule as assetModuleFactory } from '../asset/module.ts';
 import { capYtModule } from '../cap-yt/module.ts';
-import { cexWickModule } from '../cex-wick/module.ts';
 import { crossExModule } from '../crossex/module.ts';
 import { dailyReportModule } from '../daily-report/module.ts';
 import type { DailyReportService } from '../daily-report/service.ts';
@@ -188,7 +187,7 @@ export function buildServiceModuleManifest(input: ModuleManifestInput): ServiceM
     dex, asset, monitor, oilRules, oilPnl, hynixCheck,
     oilViewSet, hynixViewSet, goldoilViewSet,
     mev, fundingbook, optionsIv, apyx, capYt, tokenRegime, fundingArb,
-    cexWick, exdivArb, crossEx, dailyReport, cockpit, replaySim, analytics,
+    exdivArb, crossEx, dailyReport, cockpit, replaySim, analytics,
   } = domains;
 
   const { modules: observers, varDirectory } = observation;
@@ -288,7 +287,6 @@ export function buildServiceModuleManifest(input: ModuleManifestInput): ServiceM
           db,
           oilRules,
           () => [
-            ...cexWick.oilSwitchBlockers(),
             ...(apyx ? apyx.busy() : []),
             ...(exdivArb ? exdivArb.oilSwitchBlockers() : []),
           ],
@@ -420,9 +418,6 @@ export function buildServiceModuleManifest(input: ModuleManifestInput): ServiceM
       http: 'crossExKoru', configKey: 'crossExKoru', switchKey: 'crossExKoru', shell: 'crossExKoru',
       run: crossExLifecycle, beginStop: crossExLifecycle, busy: crossExLifecycle,
     }, crossExModule(crossEx)),
-    cexWick: declareExecutorModule('executor', {
-      http: 'cexWick', configKey: 'cexWick', shell: 'cexWick', run: 'required', beginStop: 'required',
-    }, cexWickModule(cexWick)),
     exdivArb: declareExecutorModule('executor', {
       http: 'exdivArb', shell: 'exdivArb', run: exdivArbLifecycle, beginStop: exdivArbLifecycle,
     }, exdivArbModule(exdivArb)),

@@ -203,7 +203,7 @@ async function startWired(
     rhLighterFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsAiRunner, dailyReportAiRunner,
     optionsIv: optionsIvOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions,
     apyx: apyxOptions, capYt: capYtOptions, tokenRegime: tokenRegimeOptions, fundingArb: fundingArbOptions,
-    exdivArb: exdivArbOptions, dexSocketPath, mevOptions, cexWickOptions,
+    exdivArb: exdivArbOptions, dexSocketPath, mevOptions,
   } = options;
 
   const moduleLog = (line: string): void => { process.stderr.write(`${line}\n`); };
@@ -247,7 +247,6 @@ async function startWired(
         const uid = venuesRef?.gateAccount.activeIdentities()[0]?.userId;
         return uid ? `gate:mainnet:${uid}` : undefined;
       },
-      cexWick: () => refs.cexWick,
       apyx: () => refs.apyx,
       exdivArb: () => refs.exdivArb,
       crossEx: () => refs.crossEx,
@@ -312,7 +311,6 @@ async function startWired(
       varDirectory: observation.varDirectory, fetchImpl, oilFetch, okxFetch, monitorFetch,
       variationalFetch, hyperliquidFetch, bitgetFetch, gateFetch, lighterFetch, rhLighterFetch,
       getExecutor: () => executorRef,
-      getCexWick: () => refs.cexWick,
       getExdivArb: () => refs.exdivArb,
       getPerpetual: () => refs.monitor?.perpetual,
       notifyJobFault,
@@ -353,7 +351,7 @@ async function startWired(
         return current ? deadline : null;
       },
       alertGroups: () => new Set<AlertGroup>([
-        'system', 'crowdsec', 'cex-wick', 'mev', 'fundingbook',
+        'system', 'crowdsec', 'mev', 'fundingbook',
         ...(refs.crossEx ? ['crossex' as const] : []),
         ...(oil || executor.nativeConfigured() ? ['trading' as const] : []),
         ...(refs.apyx ? ['apyx' as const] : []),
@@ -383,7 +381,7 @@ async function startWired(
       lifecycle, refs, varDirectory: observation.varDirectory, readNewsFlash: observation.readNewsFlash,
       readVarScreener: observation.readVarScreener, fetchImpl, oilFetch, monitorFetch, notifyFetch,
       optionsIv: optionsIvOptions, apyx: apyxOptions, capYt: capYtOptions, tokenRegime: tokenRegimeOptions,
-      fundingArb: fundingArbOptions, exdivArb: exdivArbOptions, mevOptions, cexWickOptions,
+      fundingArb: fundingArbOptions, exdivArb: exdivArbOptions, mevOptions,
       dailyReportRunner: gatedDailyReportRunner,
       setCollector: next => { collector = next; },
       readRuntimeStatus: () => runtimeStatusReader(),
@@ -413,7 +411,6 @@ async function startWired(
         asset: () => domains.asset?.cachedHeldPositions?.() ?? null,
         nativePortfolio: () => (executor.nativeConfigured() ? executor.nativePortfolioAccounts() : null),
         crossEx: () => domains.crossEx?.readonlyState() ?? null,
-        cexWick: () => domains.cexWick.views.state(),
         exdivArb: () => domains.exdivArb?.engine?.heldPositionsSummary() ?? null,
         options: () => (optionsSupervisor
           ? { running: () => optionsSupervisor.running(), state: () => optionsSupervisor.views.state() }
@@ -433,7 +430,7 @@ async function startWired(
       onStatusSource: read => { runtimeStatusReader = read; },
       tradeRequests: {
         ...independentTradeRequestReaders({
-          crossEx: domains.crossEx, cexWick: domains.cexWick.views,
+          crossEx: domains.crossEx,
           apyx: domains.apyx?.views.exec, apyxFlashLoop: domains.apyx?.views.flashLoop,
           options: optionsSupervisor?.views, mev: domains.mev.views, exdivArb: domains.exdivArb?.engine,
         }),

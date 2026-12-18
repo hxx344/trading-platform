@@ -1,5 +1,5 @@
 // The page's numbered-request store (web/src/trade-request-client.ts): originals of a retired domain left in the browser
-// session (the ASTER pairs' `aster` and `aster-gtx`, docs/pair-removal.md) are dropped without an error.
+// session (the ASTER pairs' `aster` / `aster-gtx` and retired `cex-wick`) are dropped without an error.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createTradeRequestTracker, pendingTradeRequests, readTradeRequest, storedTradeRequests } from '../src/shared/trade-request-client.ts';
@@ -8,6 +8,7 @@ const KEY = 'trading-platform:trade-requests:v1';
 const retired = () => [
   { slot: 'transfer:xau', domain: 'aster', operation: 'transfer-switch', requestId: 'exec-v1-' + crypto.randomUUID(), label: '配对开关' },
   { slot: 'unwind:xau', domain: 'aster-gtx', operation: 'start', requestId: crypto.randomUUID(), label: '双边拆单' },
+  { slot: 'cex-wick:start', domain: 'cex-wick', operation: 'start', requestId: crypto.randomUUID(), label: 'CEX 接针启动' },
 ];
 
 function store(raw) {
@@ -15,9 +16,9 @@ function store(raw) {
   return { values, storage: () => ({ getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: key => values.delete(key) }) };
 }
 
-test('会话存储里已下线域（aster、aster-gtx）的待核对原号被静默丢弃，其他域照常保留；格式错误仍按无法读取处理', () => {
+test('会话存储里已下线域（aster、aster-gtx、cex-wick）的待核对原号被静默丢弃，其他域照常保留；格式错误仍按无法读取处理', () => {
   const kept = { slot: 'job:1:stop', domain: 'execution', operation: 'stop', requestId: 'exec-v1-' + crypto.randomUUID(), label: '合约任务' };
-  assert.deepEqual(storedTradeRequests(JSON.stringify([...retired(), kept])), { records: [kept], dropped: 2 });
+  assert.deepEqual(storedTradeRequests(JSON.stringify([...retired(), kept])), { records: [kept], dropped: 3 });
   assert.deepEqual(pendingTradeRequests(JSON.stringify(retired())), []);
   assert.deepEqual(storedTradeRequests(null), { records: [], dropped: 0 });
   assert.throws(() => pendingTradeRequests(JSON.stringify([{ ...kept, requestId: 'not-a-number' }])), /无法读取本地交易请求/);

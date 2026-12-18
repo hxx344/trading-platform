@@ -8,7 +8,6 @@ import type { FeishuCard } from './feishu-card.ts';
 export type AlertGroup =
   | 'system'
   | 'crowdsec'
-  | 'cex-wick'
   | 'crossex'
   | 'apyx'
   | 'cap-yt'
@@ -24,7 +23,6 @@ export type AlertGroup =
 export const ALERT_GROUPS: Record<AlertGroup, string> = {
   system: '系统与服务',
   crowdsec: '拦截统计（CrowdSec）',
-  'cex-wick': 'CEX 接针',
   crossex: 'CrossEx 跨所全仓',
   apyx: 'Apyx 脱锚执行',
   'cap-yt': 'Cap YT 监控',
@@ -55,8 +53,6 @@ export const ALERT_CATEGORIES = [
   { id: 'key-rotation', group: 'system', name: '密钥与钱包轮换提醒', detail: '交易所 API Key 与热钱包超过轮换周期的按周期去重提醒', critical: false },
   { id: 'crowdsec-fault', group: 'crowdsec', name: 'CrowdSec 攻击与采集异常', detail: 'SSH/HTTP 暴力破解突增、封禁告警激增与采集快照断源或过期', critical: true },
   { id: 'crowdsec-info', group: 'crowdsec', name: 'CrowdSec 封禁恢复与汇总', detail: '采集恢复正常、封禁概览与常规安全提示', critical: false },
-  { id: 'cex-wick-fault', group: 'cex-wick', name: 'CEX 接针异常与熔断', detail: '对冲失败、裸露敞口转人工、日亏熔断、连亏暂停、行情/私有流断连急撤、一键急停、重启自动恢复拦截', critical: true },
-  { id: 'cex-wick-progress', group: 'cex-wick', name: 'CEX 接针启动与成交', detail: '账户录入与移除、启动与重启自动恢复、接针成交并完成对冲、回归平仓收益汇总', critical: false },
   { id: 'crossex-fault', group: 'crossex', name: 'CrossEx 异常与人工核对', detail: 'KORU 跨所全仓分时开平仓残腿交接、FOK 未成交/部分成交转人工、同 UID 锁冲突、保证金与风控异常', critical: true },
   { id: 'crossex-progress', group: 'crossex', name: 'CrossEx 建仓与平仓进度', detail: 'KORU 分时开仓、平仓任务确认、完成与常规状态通知', critical: false },
   { id: 'apyx-fault', group: 'apyx', name: 'Apyx 执行异常与熔断', detail: 'STRC 对冲失败、裸露敞口转人工、急跌撤单熔断、CR 骤降或下限熔断、基本面异常熔断、健康因子预警与紧急降杠杆、链上重组孤立、Morpho 外部强平、日亏熔断、CoW 连续异常与一键急停', critical: true },

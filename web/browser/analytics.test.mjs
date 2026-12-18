@@ -75,34 +75,6 @@ function buildAnalyticsFixture() {
       }),
     },
     hynixEnabled: true,
-    cexWick: {
-      views: {
-        state: () => ({
-          status: 'running',
-          mode: 'live',
-          positions: [{ status: 'hedged', residualQty: '0', binanceQty: '10' }],
-        }),
-        history: () => ({
-          items: [
-            { id: 'cw-1', mode: 'live', status: 'closed', openedAt: NOW_MS - 2 * DAY_MS, closedAt: NOW_MS - 2 * DAY_MS + 12_000, binanceQty: '10', residualQty: '0', realizedPnlUsd: '520.00', feesUsd: '48.00', netPnlUsd: '472.00' },
-            { id: 'cw-2', mode: 'live', status: 'closed', openedAt: NOW_MS - 5 * DAY_MS, closedAt: NOW_MS - 5 * DAY_MS + 9_000, binanceQty: '8', residualQty: '0', realizedPnlUsd: '310.00', feesUsd: '32.00', netPnlUsd: '278.00' },
-            { id: 'cw-s1', mode: 'shadow', status: 'closed', openedAt: NOW_MS - 2 * DAY_MS, closedAt: NOW_MS - 2 * DAY_MS + 8_000, binanceQty: '10', residualQty: '0', realizedPnlUsd: '680.00', feesUsd: '50.00', netPnlUsd: '630.00' },
-          ],
-          hasMore: false,
-          nextBefore: null,
-        }),
-        telemetry: () => ({
-          hedgeCount: 18,
-          p50RoundTripMs: 92,
-          avgSlipBps: 1.4,
-          recentSamples: [
-            { at: NOW_MS - DAY_MS, roundTripMs: 74, actualSlipBps: 0.9 },
-            { at: NOW_MS - 2 * DAY_MS, roundTripMs: 92, actualSlipBps: 1.4 },
-            { at: NOW_MS - 3 * DAY_MS, roundTripMs: 168, actualSlipBps: 2.2 },
-          ],
-        }),
-      },
-    },
     apyx: {
       views: {
         exec: {
@@ -222,9 +194,9 @@ describe('analytics page', { concurrency: 2 }, () => {
     assert.equal(await page.locator('[data-chart="equity"] svg').count(), 1);
     assert.equal(await page.locator('[data-chart="drawdown"] svg').count(), 1);
     assert.equal(await page.locator('[data-attr-row="oil"]').count(), 1);
-    assert.equal(await page.locator('[data-attr-row="cex-wick"]').count(), 1);
+    assert.equal(await page.locator('[data-attr-row="apyx-exec"]').count(), 1);
     assert.equal(await page.locator('[data-attr-row="fundingbook"]').count(), 1);
-    assert.equal(await page.locator('[data-exec-row="cex-wick"]').count(), 1);
+    assert.equal(await page.locator('[data-exec-row="apyx-exec"]').count(), 1);
 
     // 悬停 SVG 曲线验证联动读数且仍保持 0 内联 style=
     const equitySvg = page.locator('[data-chart="equity"] svg');
@@ -264,7 +236,7 @@ describe('analytics page', { concurrency: 2 }, () => {
     await csvDownload.saveAs(csvTarget);
     const csvBody = readFileSync(csvTarget, 'utf8');
     assert.ok(csvBody.startsWith('module,label,enabled,'));
-    assert.ok(csvBody.includes('cex-wick'));
+    assert.ok(csvBody.includes('apyx-exec'));
 
     const [jsonDownload] = await Promise.all([
       page.waitForEvent('download'),

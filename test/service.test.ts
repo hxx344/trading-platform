@@ -586,7 +586,7 @@ test('服务进程：旧配置的配对被忽略；本机页面与状态接口�
     assert.equal((await get('/api/feishu-alerts', {})).status, 401);
     assert.equal((await post('/api/feishu-alerts', { category: 'service-lifecycle', enabled: false }, { cookie, 'content-type': 'application/json' })).status, 403);
     const alerts = await get('/api/feishu-alerts');
-    assert.deepEqual([alerts.status, alerts.body.available, alerts.body.robot, alerts.body.groups.map((group: { id: string }) => group.id)], [200, true, false, ['system', 'crowdsec', 'cex-wick', 'crossex', 'fundingbook', 'mev']], '包含新补齐常驻模块分组且没有 ASTER 配对组');
+    assert.deepEqual([alerts.status, alerts.body.available, alerts.body.robot, alerts.body.groups.map((group: { id: string }) => group.id)], [200, true, false, ['system', 'crowdsec', 'crossex', 'fundingbook', 'mev']], '包含新补齐常驻模块分组且没有已下线模块组');
     assert.deepEqual([(await post('/api/feishu-alerts', { category: 'nope', enabled: false })).body.code, (await post('/api/feishu-alerts', { category: 'margin', enabled: false })).body.code, (await post('/api/feishu-alerts', { category: 'service-lifecycle' })).status], ['alert_category', 'alert_category', 400]);
     const muted = await post('/api/feishu-alerts', { category: 'service-lifecycle', enabled: false });
     assert.equal(muted.status, 200);

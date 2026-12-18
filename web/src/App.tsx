@@ -45,7 +45,6 @@ const HynixPage = lazy(() => import('./dual-leg/HynixPage.tsx').then(m => ({ def
 const GoldOilPage = lazy(() => import('./dual-leg/GoldOilPage.tsx').then(m => ({ default: m.GoldOilPage })));
 const VarLighterPage = lazy(() => import('./varlighter/VarLighterPage.tsx').then(m => ({ default: memo(m.VarLighterPage) })));
 const CrossExPage = lazy(() => import('./crossex/CrossExPage.tsx').then(m => ({ default: memo(m.CrossExPage) })));
-const CexWickPage = lazy(() => import('./cex-wick/CexWickPage.tsx').then(m => ({ default: memo(m.CexWickPage) })));
 const ExDivArbPage = lazy(() => import('./exdiv-arb/ExDivArbPage.tsx').then(m => ({ default: memo(m.ExDivArbPage) })));
 const MevPage = lazy(() => import('./mev/MevPage.tsx').then(m => ({ default: memo(m.MevPage) })));
 const FundingBookPage = lazy(() => import('./fundingbook/FundingBookPage.tsx').then(m => ({ default: memo(m.FundingBookPage) })));
@@ -232,7 +231,6 @@ export function App() {
       if (modules.varScreener) next.add('var-screener');
       if (modules.tokenRegime) next.add('token-regime');
       if (modules.crossExKoru) next.add('crossex');
-      if (modules.cexWick) next.add('cex-wick');
       if (modules.exdivArb) next.add('exdiv-arb');
       if (modules.apyx) next.add('apyx');
       if (modules.capYt) next.add('cap-yt');
@@ -249,7 +247,7 @@ export function App() {
   }, [
     Boolean(modules), modules?.oil, modules?.options, modules?.asset, modules?.news, modules?.varlighter,
     modules?.mev, modules?.fundingbook, modules?.optionsIv, modules?.varScreener, modules?.tokenRegime,
-    modules?.crossExKoru, modules?.cexWick, modules?.exdivArb, modules?.apyx, modules?.capYt, modules?.fundingArb, modules?.nativeSpread,
+    modules?.crossExKoru, modules?.exdivArb, modules?.apyx, modules?.capYt, modules?.fundingArb, modules?.nativeSpread,
     modules?.dailyReport, modules?.analytics, modules?.replay,
     hasPerpetualMonitor, hasMonitor,
   ]);
@@ -292,7 +290,6 @@ export function App() {
       case 'crossex': return !state ? <StatePanel kind="loading" title="正在核对 CrossEx 模块状态…" />
         : state.modules.crossExKoru && !expired ? <CrossExPage onExpired={onExpired} retired={state.retired} />
           : <StatePanel kind="empty" title={expired ? '请重新登录' : 'CrossEx 未启用'} />;
-      case 'cex-wick': return <CexWickPage tab={route.tab} onExpired={onExpired} />;
       case 'exdiv-arb': return <ExDivArbPage tab={route.tab} onExpired={onExpired} />;
       case 'mev': return <MevPage tab={route.tab} onExpired={onExpired} />;
       case 'fundingbook': return <FundingBookPage tab={route.tab} onExpired={onExpired} />;

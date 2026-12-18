@@ -187,7 +187,7 @@ for (const size of [viewport, mobile]) {
       strategySummary: { totalEnabled: 2, running: 2, paused: 0, stopped: 0, error: 0, attention: 0, idle: 0, attentionTotal: 0, pendingTotal: 0 },
       strategies: [
         { key: 'native-spread', label: '原生跨所套利', href: '#/native-spread', enabled: true, state: 'running', level: 'normal', activeCount: 2, attentionCount: 0, pendingCount: 0, summary: '活跃规则 2，持仓正常', canKillSwitch: true },
-        { key: 'cex-wick', label: 'CEX 接针', href: '#/cex-wick', enabled: true, state: 'running', level: 'warn', activeCount: 3, attentionCount: 0, pendingCount: 0, summary: 'Gate + Bitget 挂单运行中', canKillSwitch: true },
+        { key: 'crossex', label: 'CrossEx 跨所', href: '#/crossex', enabled: true, state: 'running', level: 'warn', activeCount: 3, attentionCount: 0, pendingCount: 0, summary: 'Gate CrossEx 策略运行中', canKillSwitch: true },
       ],
       risk: {
         level: 'normal', totalGrossNotionalUsd: 80_000, totalNetDeltaUsd: 0,
@@ -214,10 +214,10 @@ for (const size of [viewport, mobile]) {
             execute: async () => ({ status: 'paused', pausedCount: 2, message: '已暂停 2 条跨所自动规则' }),
           },
           {
-            module: 'cex-wick',
-            label: 'CEX 接针',
+            module: 'crossex',
+            label: 'CrossEx 跨所',
             enabled: () => true,
-            execute: async () => ({ status: 'cancelled', pausedCount: 1, cancelledCount: 3, message: '已撤销 3 笔接针挂单' }),
+            execute: async () => ({ status: 'cancelled', pausedCount: 1, cancelledCount: 3, message: '已撤销 3 笔跨所挂单' }),
           },
         ],
         alert: { notify: () => 1 },

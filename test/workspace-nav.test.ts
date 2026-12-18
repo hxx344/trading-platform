@@ -13,8 +13,8 @@ test('every address keeps its entry and gets the workspace of the plan', () => {
     ['#/native-spread', 'native-spread', '交易中心'], ['#/native-spread/BTCUSDT/binance/okx', 'native-spread', '交易中心'], ['#/native-spread/BTCUSDT/binance/rh-lighter', 'native-spread', '交易中心'], ['#/native-spread/KAITOUSDT/binance/variational', 'native-spread', '交易中心'],
     ['#/native-accounts', 'native-accounts', '交易中心'], ['#/native-accounts/okx', 'native-accounts', '交易中心'], ['#/native-accounts/rh-lighter', 'native-accounts', '交易中心'], ['#/native-accounts/unknown', 'overview', '总览与资产'],
     ['#/varlighter', 'varlighter', '交易中心'], ['#/varlighter/detail/var:AAPL|rh:AAPL', 'varlighter', '交易中心'], ['#/varlighter/paper', 'varlighter', '交易中心'], ['#/varlighter/ready', 'varlighter', '交易中心'],
-    ['#/cex-wick', 'cex-wick', '交易中心'], ['#/cex-wick/universe', 'cex-wick', '交易中心'], ['#/cex-wick/settings', 'cex-wick', '交易中心'], ['#/cex-wick/history', 'cex-wick', '交易中心'], ['#/cex-wick/unknown', 'overview', '总览与资产'],
-    // 已下线的 #/aster-wick 与未知地址一样回落到总览驾驶舱。
+    // 已下线的 #/cex-wick 与 #/aster-wick 均回落到总览驾驶舱。
+    ['#/cex-wick', 'overview', '总览与资产'], ['#/cex-wick/universe', 'overview', '总览与资产'], ['#/cex-wick/settings', 'overview', '总览与资产'], ['#/cex-wick/history', 'overview', '总览与资产'], ['#/cex-wick/unknown', 'overview', '总览与资产'],
     ['#/aster-wick', 'overview', '总览与资产'], ['#/aster-wick/settings', 'overview', '总览与资产'],
     ['#/crossex', 'crossex', '交易中心'], ['#/exdiv-arb', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/desk', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/positions', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/settings', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/unknown', 'overview', '总览与资产'],
     ['#/mev', 'mev', '链上'], ['#/mev/opportunities', 'mev', '链上'], ['#/mev/transactions', 'mev', '链上'], ['#/mev/pools', 'mev', '链上'], ['#/mev/settings', 'mev', '链上'], ['#/mev/deploy', 'mev', '链上'], ['#/mev/unknown', 'overview', '总览与资产'],
@@ -46,7 +46,7 @@ test('groups follow the plan order and leave out workspaces without an entry', (
   assert.deepEqual(all.find(group => group.id === 'strategy')!.entries, ['fundingbook', 'funding-arb'], '策略与风险包含资金费组合与跨所资金费套利监控');
   assert.deepEqual(all[0]!.entries, ['overview', 'analytics', 'asset', 'positions', 'daily-report'], '总览驾驶舱在总览与资产首位，随后依次为绩效归因、资产、持仓与 AI 每日汇报');
   assert.deepEqual(all.at(-1)!.entries, ['status', 'logs', 'crowdsec', 'audit', 'feishu-alerts', 'settings']);
-  assert.deepEqual(all.find(group => group.id === 'trading')!.entries, ['oil', 'hynix', 'goldoil', 'native-spread', 'crossex', 'native-accounts', 'varlighter', 'cex-wick', 'exdiv-arb'], '海力士在原油之后，金油之后是原生跨所、CrossEx 与交易账户，随后是 DEX 价差、CEX 接针与除息套利');
+  assert.deepEqual(all.find(group => group.id === 'trading')!.entries, ['oil', 'hynix', 'goldoil', 'native-spread', 'crossex', 'native-accounts', 'varlighter', 'exdiv-arb'], '海力士在原油之后，金油之后是原生跨所、CrossEx 与交易账户，随后是 DEX 价差与除息套利');
   assert.deepEqual(all.map(group => group.id), ['overview', 'market', 'trading', 'strategy', 'options', 'onchain', 'research', 'system']);
   // A service with no module configured (an empty config.json is valid since the pairs were retired).
   const bare = workspaceGroups(new Set<NavEntry>(['status', 'logs', 'settings']));

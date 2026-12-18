@@ -78,7 +78,7 @@ export function busy(eng: ExecEngineHost): string[] {
   return reasons;
 }
 
-/** 供 native-spread 与 cex-wick L205 双向隔离使用。 */
+/** 供 native-spread 与平台级 L205 双向隔离使用。 */
 export function busySymbols(eng: ExecEngineHost): ReadonlySet<string> {
   if (eng.busy().length > 0) return new Set([APYX_HEDGE_SYMBOL]);
   return new Set();

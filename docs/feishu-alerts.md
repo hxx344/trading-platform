@@ -4,6 +4,8 @@
 
 v0.244.0 起 ASTER 配对下线（[pair-removal.md](pair-removal.md)），「ASTER 配对」组的七类（`transfer-fault`、`transfer-audit`、`margin`、`adl-fault`、`adl-done`、`unwind-fault`、`unwind-progress`）一起去掉；`notify.sqlite` 里这些类别的旧开关行保留并被忽略，回退到下线前的版本时原开关仍然生效。
 
+v0.322.0 起 CEX 接针彻底下线并归档至 [archive/cex-wick.md](archive/cex-wick.md)，「CEX 接针」组的两类（`cex-wick-fault`、`cex-wick-progress`）一起移除；`notify.sqlite` 里的旧开关行同样保留并被忽略。
+
 ## 0 值班治理与备用通道升级（R3，回滚版本 `v0.306.0`）
 
 > 本次改动涉及独立凭据文件（`alert-fallback.json`，`0o600` + L207 磁盘身份核验）、防 SSRF 外部投递白名单、会话专属管理接口与 `notify.sqlite` 增量建表，按 [code-review.md](code-review.md) 定级 **R3**，回滚版本 **`v0.306.0`**。
@@ -35,7 +37,7 @@ v0.244.0 起 ASTER 配对下线（[pair-removal.md](pair-removal.md)），「AST
 
 ## 2 用户可见行为
 
-- 左侧栏「系统」工作区多一页「飞书告警」（`#/feishu-alerts`，总是显示）。按模块分组，每类一行：名称、包含的消息、最近修改时间、开关。只列出本服务接入的模块：系统与服务、CEX 接针（`v0.259.0` 起替换原 Aster 接针）、MEV 套利总是列出；Apyx 脱锚执行、双腿交易（配了原油执行账户或原生跨所）、期权、DEX 价差按是否接入。
+- 左侧栏「系统」工作区多一页「飞书告警」（`#/feishu-alerts`，总是显示）。按模块分组，每类一行：名称、包含的消息、最近修改时间、开关。只列出本服务接入的模块：系统与服务、MEV 套利等常驻模块总是列出；Apyx 脱锚执行、双腿交易（配了原油执行账户或原生跨所）、期权、DEX 价差按是否接入。
 - 默认全部开启。关闭一类后立即生效，重启保留。关闭期间这类消息不进发件箱，只在日志里留一行「告警：…（「分组 · 类别」的飞书通知已关闭，未发送）」，「日志」页的「告警与问题」里看得到。重新开启后只发之后的消息，不补发关闭期间的。
 - 标着「资金与安全」的类别关闭前要确认。每次修改都会发一条【飞书告警设置】通知并写日志。
 - 没配飞书机器人时页面提示所有告警只写日志，开关仍可保存。
@@ -53,8 +55,6 @@ v0.244.0 起 ASTER 配对下线（[pair-removal.md](pair-removal.md)），「AST
 | 系统与服务 | 只读令牌到期提醒 `read-token` | 只读接口令牌即将到期 | |
 | 拦截统计（CrowdSec） | CrowdSec 攻击与采集异常 `crowdsec-fault` | SSH/HTTP 暴力破解突增、封禁告警激增与采集快照断源或过期 | 是 |
 | 拦截统计（CrowdSec） | CrowdSec 封禁恢复与汇总 `crowdsec-info` | 采集恢复正常、封禁概览与常规安全提示 | |
-| CEX 接针 | CEX 接针异常与熔断 `cex-wick-fault` | 对冲失败、裸露敞口转人工、日亏熔断、连亏暂停、行情/用户流断连急撤、一键急停、重启自动恢复拦截 | 是 |
-| CEX 接针 | CEX 接针启动与成交 `cex-wick-progress` | 账户录入与移除、启动与重启自动恢复、接针成交并完成对冲、回归平仓收益汇总 | |
 | CrossEx 跨所全仓 | CrossEx 异常与人工核对 `crossex-fault` | KORU 跨所全仓分时开平仓残腿交接、FOK 未成交/部分成交转人工、同 UID 锁冲突、保证金与风控异常 | 是 |
 | CrossEx 跨所全仓 | CrossEx 建仓与平仓进度 `crossex-progress` | KORU 分时开仓、平仓任务确认、完成与常规状态通知 | |
 | Apyx 脱锚执行 | Apyx 执行异常与熔断 `apyx-fault` | STRC 对冲失败、裸露敞口转人工、急跌撤单熔断、CR 骤降或下限熔断、基本面异常熔断、健康因子预警与紧急降杠杆、链上重组孤立、Morpho 外部强平、日亏熔断、CoW 连续异常与一键急停 | 是 |

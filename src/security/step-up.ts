@@ -37,7 +37,6 @@ const EXACT_LIVE_START = new Set<string>([
   '/api/confirm',
   '/api/four-leg/confirm',
   '/api/native-spread/start',
-  '/api/cex-wick/start',
   '/api/apyx/exec/start',
   '/api/apyx/flash-loop/start',
   '/api/apyx/flash-loop/trigger',
@@ -84,7 +83,6 @@ const EXACT_FORCE_UNWIND = new Set<string>([
 ]);
 
 const EXACT_EMERGENCY_STOP = new Set<string>([
-  '/api/cex-wick/emergency-cancel',
   '/api/apyx/exec/emergency-cancel',
   '/api/apyx/exec/vault/emergency-pause',
   '/api/apyx/exec/vault/invalidate-orders',
@@ -108,8 +106,6 @@ const EXACT_WALLET_CREDENTIAL = new Set<string>([
   '/api/apyx/flash-loop/wallet/reset',
   '/api/mev/setup',
   '/api/mev/setup/reset',
-  '/api/cex-wick/setup',
-  '/api/cex-wick/setup/reset',
   '/api/crossex/setup',
   '/api/exdiv-arb/accounts/binance',
   '/api/exdiv-arb/accounts/binance/reset',
@@ -187,7 +183,7 @@ const HIGH_RISK_RULES: readonly HighRiskRule[] = [
     id: 'force_unwind',
     label: '人工强平 / 平仓减险',
     match: p => EXACT_FORCE_UNWIND.has(p)
-      || /^\/api\/(?:cex-wick|apyx\/exec)\/positions\/[^/]+\/unwind$/.test(p)
+      || /^\/api\/apyx\/exec\/positions\/[^/]+\/unwind$/.test(p)
       || /\/(?:force-unwind|force-close|liquidate)(?:\/|$)/.test(p),
   },
   {

@@ -179,8 +179,8 @@ test('全局急停：部分模块失败、超时与未知结果绝不谎报完�
       execute: async () => ({ status: 'idle', message: '未启用' }),
     },
     {
-      module: 'cex-wick',
-      label: 'CEX 接针',
+      module: 'exdiv-arb',
+      label: '除息套利',
       enabled: () => true,
       execute: async () => {
         if (failOnce) {
@@ -242,11 +242,11 @@ test('全局急停：部分模块失败、超时与未知结果绝不谎报完�
   assert.equal(first.summary.failed, 1);
   assert.equal(first.summary.unknown, 2);
 
-  const wickRes = first.modules.find(m => m.module === 'cex-wick');
+  const exdivRes = first.modules.find(m => m.module === 'exdiv-arb');
   const crossexRes = first.modules.find(m => m.module === 'crossex');
   const dexRes = first.modules.find(m => m.module === 'dex');
-  assert.equal(wickRes?.status, 'failed');
-  assert.ok(!wickRes?.error?.includes('sk_secret_token_99999999'), '错误信息必须脱敏，严禁泄漏令牌');
+  assert.equal(exdivRes?.status, 'failed');
+  assert.ok(!exdivRes?.error?.includes('sk_secret_token_99999999'), '错误信息必须脱敏，严禁泄漏令牌');
   assert.equal(crossexRes?.status, 'unknown');
   assert.equal(dexRes?.status, 'unknown');
   assert.match(dexRes?.error ?? '', /超时/);
@@ -271,11 +271,11 @@ test('全局急停：部分模块失败、超时与未知结果绝不谎报完�
     confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
     requestId: 'ks-partial-retry-002',
     reason: '定点重试未确认模块',
-    modules: ['cex-wick', 'dex'],
+    modules: ['exdiv-arb', 'dex'],
   }, 'sess-ops-1');
   assert.equal(retry.allConfirmedStopped, true);
   assert.equal(retry.status, 'completed');
-  assert.deepEqual(retry.targetModules, ['cex-wick', 'dex']);
+  assert.deepEqual(retry.targetModules, ['dex', 'exdiv-arb']);
   assert.equal(retry.modules.length, 2);
   assert.equal(controller.history(10).items.length, 2);
 });
@@ -300,7 +300,7 @@ test('全局急停：进程重启自动收口遗留 in_progress 记录为 unknow
       Date.now() - 5_000,
       JSON.stringify({ total: 1, paused: 0, cancelled: 0, idle: 0, failed: 0, unknown: 1 }),
       JSON.stringify([{
-        module: 'cex-wick', label: 'CEX 接针', enabled: true, status: 'unknown',
+        module: 'exdiv-arb', label: '除息套利', enabled: true, status: 'unknown',
         pausedCount: 0, cancelledCount: 0, durationMs: 0, message: '执行中', error: null,
       }]),
     );
@@ -389,7 +389,7 @@ test('全局风险总览：0 外网请求、跨策略多空轧差/去重、保�
           longVenue: 'binance',
           shortVenue: 'okx',
           long: { venue: 'binance', matchedNotional: 15_000 },
-          short: { venue: 'okx', matchedNotional: 10_000 },
+          short: { venue: 'okx', matchedNotional: 15_000 },
         }],
         unmatched: [],
         accounts: [
@@ -408,16 +408,6 @@ test('全局风险总览：0 外网请求、跨策略多空轧差/去重、保�
           },
         ],
       },
-    }),
-    cexWickState: () => ({
-      status: 'running',
-      mode: 'live',
-      marginGuarded: true,
-      positions: [
-        { symbol: 'BTCUSDT', venue: 'gate', side: 'short', notionalUsd: 5_000 },
-      ],
-      attentionPositions: [],
-      venues: { gate: { activeOrders: 2 }, bitget: { activeOrders: 1 } },
     }),
     apyx: {
       view: () => ({}),
@@ -455,7 +445,7 @@ test('全局风险总览：0 外网请求、跨策略多空轧差/去重、保�
       failClosed: true,
       providers: [
         { module: 'native-spread', status: 'ok', claimCount: 2 },
-        { module: 'cex-wick', status: 'degraded', claimCount: 0, error: 'timeout' },
+        { module: 'exdiv-arb', status: 'degraded', claimCount: 0, error: 'timeout' },
       ],
       claims: [{ module: 'native-spread', venue: 'binance', accountMasked: 'bn***01', symbol: 'BTCUSDT', kind: 'position', reason: 'active' }],
       conflicts: [{
@@ -463,7 +453,7 @@ test('全局风险总览：0 外网请求、跨策略多空轧差/去重、保�
         venue: 'binance',
         accountMasked: 'bn***01',
         symbol: 'BTCUSDT',
-        modules: ['native-spread', 'cex-wick'],
+        modules: ['native-spread', 'exdiv-arb'],
         reason: '同账户标的占用重叠',
       }],
       quotas: [],
@@ -478,7 +468,7 @@ test('全局风险总览：0 外网请求、跨策略多空轧差/去重、保�
   assert.equal(overview.asset.totalUsd, 320_000);
   assert.equal(overview.asset.dailyChangeUsd, 3_000);
 
-  // BTC: native-spread (+15000 - 10000) + cex-wick (-5000) => 净 Delta = 0（资产缓存 BTC 已去重）
+  // BTC: native-spread (+15000 - 15000) => 净 Delta = 0（资产缓存 BTC 已去重）
   const btc = overview.risk.symbolExposures.find(s => s.symbol === 'BTC');
   assert.ok(btc, '应聚合 BTC 跨策略敞口');
   assert.equal(btc.longNotionalUsd, 15_000);
@@ -662,8 +652,8 @@ test('前端总览纯模型：确认短语、重试目标提取、L205 兼容解
     { confirmPhrase: 'EMERGENCY-STOP', requestId: 'req-12345678', reason: '异常行情' },
   );
   assert.deepEqual(
-    buildKillSwitchBody({ confirmPhrase: 'EMERGENCY-STOP', requestId: 'req-12345678', reason: '', modules: ['dex', 'cex-wick'] }),
-    { confirmPhrase: 'EMERGENCY-STOP', requestId: 'req-12345678', modules: ['dex', 'cex-wick'] },
+    buildKillSwitchBody({ confirmPhrase: 'EMERGENCY-STOP', requestId: 'req-12345678', reason: '', modules: ['dex', 'exdiv-arb'] }),
+    { confirmPhrase: 'EMERGENCY-STOP', requestId: 'req-12345678', modules: ['dex', 'exdiv-arb'] },
   );
 
   assert.deepEqual(
@@ -673,20 +663,20 @@ test('前端总览纯模型：确认短语、重试目标提取、L205 兼容解
       summary: { total: 3, paused: 1, cancelled: 0, idle: 0, failed: 1, unknown: 1 },
       modules: [
         { module: 'oil-rules', label: '原油', enabled: true, status: 'paused', pausedCount: 1, cancelledCount: 0, durationMs: 10, message: 'ok', error: null },
-        { module: 'cex-wick', label: '接针', enabled: true, status: 'failed', pausedCount: 0, cancelledCount: 0, durationMs: 12, message: 'fail', error: 'err' },
+        { module: 'exdiv-arb', label: '除息', enabled: true, status: 'failed', pausedCount: 0, cancelledCount: 0, durationMs: 12, message: 'fail', error: 'err' },
         { module: 'dex', label: 'DEX', enabled: true, status: 'unknown', pausedCount: 0, cancelledCount: 0, durationMs: 8000, message: 'timeout', error: 'timeout' },
       ],
       alertSent: true, persisted: true, persistError: null,
     }),
-    ['cex-wick', 'dex'],
+    ['exdiv-arb', 'dex'],
   );
 
   const parsedL205 = parseExternalL205({
     updatedAt: 1_700_000_000_000,
     failClosed: false,
-    providers: [{ module: 'cex-wick', status: 'ok', claimCount: 1 }, { module: 'apyx', status: 'degraded', claimCount: 0 }],
-    claims: [{ module: 'cex-wick', venue: 'binance', accountMasked: 'bn***88', symbol: 'ETHUSDT', kind: 'position', reason: 'hedge' }],
-    conflicts: [{ kind: 'quota_exceeded', venue: 'binance', accountMasked: 'bn***88', symbol: 'ETHUSDT', modules: ['cex-wick', 'native-spread'], reason: '超配额' }],
+    providers: [{ module: 'exdiv-arb', status: 'ok', claimCount: 1 }, { module: 'apyx', status: 'degraded', claimCount: 0 }],
+    claims: [{ module: 'exdiv-arb', venue: 'binance', accountMasked: 'bn***88', symbol: 'ETHUSDT', kind: 'position', reason: 'hedge' }],
+    conflicts: [{ kind: 'quota_exceeded', venue: 'binance', accountMasked: 'bn***88', symbol: 'ETHUSDT', modules: ['exdiv-arb', 'native-spread'], reason: '超配额' }],
     quotas: [{ venue: 'binance' }],
     activeReservationCount: 2,
   });
@@ -800,13 +790,12 @@ test('cockpit-wiring：DEX IPC 急停在未配置子引擎时不误发写请求�
   }
 });
 
-test('cockpit-wiring 真实契约回归：CrossEx confirm:true/在途批次、Options 数组任务/RFQ、MEV 远端失联、ExDiv events.autoRule/closing、Apyx Kyber、CEX 接针过渡态', async t => {
+test('cockpit-wiring 真实契约回归：CrossEx confirm:true/在途批次、Options 数组任务/RFQ、MEV 远端失联、ExDiv events.autoRule/closing、Apyx Kyber', async t => {
   const tmp = makeTempDir();
   const crossExPayloads: unknown[] = [];
   const optionsStopped: string[] = [];
   const optionsRfqCancelled: string[] = [];
   const exdivSavedRules: unknown[] = [];
-  let cexWickCancelCalls = 0;
   let apyxCancelCalls = 0;
 
   let crossExAfterInBatch = true;
@@ -817,12 +806,6 @@ test('cockpit-wiring 真实契约回归：CrossEx confirm:true/在途批次、Op
     worker: { mode: 'remote', status: 'offline', stale: true, error: '远端心跳超时' },
   };
   let apyxKyberAfter: unknown[] = [{ id: 'kyber-stuck-1' }];
-  let cexWickStateObj: unknown = {
-    status: 'pausing',
-    mode: 'live',
-    venues: { gate: { activeOrders: 0 }, bitget: { activeOrders: 0 } },
-    positions: [{ id: 'p1', status: 'unwinding' }],
-  };
 
   const runtime = openCockpit({
     dir: tmp.dir,
@@ -898,17 +881,13 @@ test('cockpit-wiring 真实契约回归：CrossEx confirm:true/在途批次、Op
         emergencyCancel: async () => { apyxCancelCalls += 1; return { ok: true }; },
       },
     },
-    cexWick: {
-      state: () => cexWickStateObj,
-      emergencyCancel: async () => { cexWickCancelCalls += 1; return { ok: true }; },
-    },
   });
   t.after(() => { runtime.close(); tmp.cleanup(); });
 
   const r1 = await runtime.views.killSwitch({
     confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
     requestId: 'real-contracts-001',
-    modules: ['crossex', 'options', 'mev', 'exdiv-arb', 'apyx-exec', 'cex-wick'],
+    modules: ['crossex', 'options', 'mev', 'exdiv-arb', 'apyx-exec'],
   }, 'sess-real');
 
   assert.equal(r1.allConfirmedStopped, false);
@@ -937,65 +916,28 @@ test('cockpit-wiring 真实契约回归：CrossEx confirm:true/在途批次、Op
   assert.equal(byMod.get('apyx-exec')?.status, 'failed');
   assert.match(byMod.get('apyx-exec')?.error ?? '', /remaining_kyber=1/);
 
-  // P0-4 / P1-2 CEX 接针: pausing + unwinding 持仓必须调用 emergencyCancel
-  assert.equal(cexWickCancelCalls, 1);
-  assert.equal(byMod.get('cex-wick')?.status, 'cancelled');
-
-  // 额外 fail-closed 边界：Options CreationUnknown（无 rfqId）-> unknown；MEV 本地库损坏 -> failed；CEX 冷却期 -> emergencyCancel
+  // 额外 fail-closed 边界：Options CreationUnknown（无 rfqId）-> unknown；MEV 本地库损坏 -> failed
   optionsRfqState = { rfq: { rfqId: null, status: 'CreationUnknown' }, finished: false };
   mevStateObj = { setup: { stage: 'ready', remote: false, error: '打不开 mev.sqlite' } };
-  cexWickStateObj = {
-    status: 'stopped',
-    mode: 'live',
-    lossCooldownUntil: Date.now() + 60_000,
-    venues: { gate: { activeOrders: 0 } },
-    positions: [],
-  };
   apyxKyberAfter = [];
   crossExAfterInBatch = false;
 
   const r2 = await runtime.views.killSwitch({
     confirmPhrase: KILL_SWITCH_CONFIRM_PHRASE,
     requestId: 'real-contracts-002',
-    modules: ['options', 'mev', 'cex-wick', 'crossex'],
+    modules: ['options', 'mev', 'crossex'],
   }, 'sess-real');
   const byMod2 = new Map(r2.modules.map(m => [m.module, m]));
   assert.equal(byMod2.get('options')?.status, 'unknown');
   assert.equal(byMod2.get('mev')?.status, 'failed');
-  assert.equal(cexWickCancelCalls, 2);
   assert.equal(byMod2.get('crossex')?.status, 'cancelled');
 });
 
-test('全局风险总览：6 大策略真实生产持仓结构、影子仓过滤、重复去重、单边 DEX 剥头皮与 MEV 异常暴露', async () => {
+test('全局风险总览：5 大策略真实生产持仓结构、影子仓过滤、单边 DEX 剥头皮与 MEV 异常暴露', async () => {
   const now = Date.UTC(2026, 11, 17, 15, 0, 0);
-  const sharedWickAttention = {
-    id: 'wick-live-1',
-    venue: 'gate',
-    mode: 'live',
-    symbol: 'WIFUSDT',
-    direction: 'short_catch',
-    status: 'attention',
-    catchQty: '1000',
-    catchClosedQty: '200',
-    catchAvgPrice: '2.5',       // 剩余空头 800 * 2.5 = 2,000
-    binanceQty: '800',
-    binanceClosedQty: '0',
-    binanceAvgPrice: '2.5',     // 对冲多头 800 * 2.5 = 2,000 -> 净 Delta = 0
-  };
 
   const overview = await collectGlobalRiskOverview({
     now: () => now,
-    cexWickState: () => ({
-      status: 'running',
-      mode: 'live',
-      venues: { gate: { activeOrders: 1 } },
-      // 模拟真实 listActivePositions 已包含 attentionPositions，按 id 去重不得双算；且 shadow 仓必须过滤
-      positions: [
-        sharedWickAttention,
-        { id: 'wick-shadow-2', venue: 'bitget', mode: 'shadow', symbol: 'DOGEUSDT', direction: 'long_catch', status: 'hedged', catchQty: '100000', catchClosedQty: '0', catchAvgPrice: '0.5', binanceQty: '0', binanceClosedQty: '0' },
-      ],
-      attentionPositions: [sharedWickAttention],
-    }),
     apyx: {
       view: () => ({}),
       execState: () => ({
@@ -1143,13 +1085,6 @@ test('全局风险总览：6 大策略真实生产持仓结构、影子仓过滤
     }),
   });
 
-  // CEX 接针：去重后 WIF 应为 2,000 多 + 2,000 空（非 4,000），shadow DOGE 必须过滤
-  const wif = overview.risk.symbolExposures.find(s => s.symbol === 'WIF');
-  assert.ok(wif);
-  assert.equal(wif.longNotionalUsd, 2_000);
-  assert.equal(wif.shortNotionalUsd, 2_000);
-  assert.equal(overview.risk.symbolExposures.find(s => s.symbol === 'DOGE'), undefined, 'shadow 模拟仓不得计入真实敞口');
-
   // Apyx Exec + Flash-Loop：真实 raw 换算与 DeFi 抵押/债务
   const apxUsd = overview.risk.symbolExposures.find(s => s.symbol === 'APXUSD');
   assert.ok(apxUsd);
@@ -1231,14 +1166,6 @@ test('全局风险总览：模拟/观察/影子模块不计入健康度计数与
   const now = Date.UTC(2026, 11, 18, 13, 0, 0);
   const overview = await collectGlobalRiskOverview({
     now: () => now,
-    cexWickState: () => ({
-      status: 'halted',
-      mode: 'shadow',
-      marginGuarded: true,
-      venues: { gate: { configured: true, activeOrders: 4, freeRatio: 0.01, marginGuarded: true } },
-      positions: [{ id: 'w-shadow', mode: 'shadow', symbol: 'DOGEUSDT', status: 'attention', catchQty: '1', catchAvgPrice: '1' }],
-      attentionPositions: [],
-    }),
     apyx: {
       view: () => ({}),
       execState: () => ({
@@ -1263,11 +1190,7 @@ test('全局风险总览：模拟/观察/影子模块不计入健康度计数与
   });
 
   const byKey = (key: string) => overview.strategies.find(s => s.key === key);
-  const wick = byKey('cex-wick');
-  assert.equal(wick?.simulated, true);
-  assert.equal(wick?.pendingCount, 0);
-  assert.equal(wick?.attentionCount, 0);
-  assert.equal(overview.risk.venueMargins.length, 0, '影子模式不上报保证金水位');
+  assert.equal(overview.risk.venueMargins.length, 0, '观察/模拟模式不上报保证金水位');
   const apyx = byKey('apyx-exec');
   assert.equal(apyx?.simulated, true);
   assert.equal(apyx?.pendingCount, 0, '观察模式挂单不算未决');
@@ -1292,17 +1215,10 @@ test('全局风险总览：模拟/观察/影子模块不计入健康度计数与
   assert.equal(overview.risk.level, 'normal');
 });
 
-test('全局风险总览：实盘 Apyx 的嵌套 kyber.activeOrders 计入未决，CEX 接针实盘残腿照常计入', async () => {
+test('全局风险总览：实盘 Apyx 的嵌套 kyber.activeOrders 计入未决', async () => {
   const now = Date.UTC(2026, 11, 18, 13, 0, 0);
   const overview = await collectGlobalRiskOverview({
     now: () => now,
-    cexWickState: () => ({
-      status: 'running',
-      mode: 'live',
-      venues: { gate: { configured: true, activeOrders: 2, freeRatio: 0.5 }, bitget: { configured: true, enabled: false, activeOrders: 9 } },
-      positions: [],
-      attentionPositions: [{ id: 'w-live', mode: 'live', symbol: 'WIFUSDT', direction: 'long_catch', status: 'hedged', catchQty: '10', catchAvgPrice: '2' }],
-    }),
     apyx: {
       view: () => ({}),
       execState: () => ({
@@ -1315,17 +1231,12 @@ test('全局风险总览：实盘 Apyx 的嵌套 kyber.activeOrders 计入未决
       }),
     },
   });
-  const wick = overview.strategies.find(s => s.key === 'cex-wick');
-  assert.equal(wick?.simulated, undefined);
-  assert.equal(wick?.attentionCount, 1, 'attentionPositions 里的实盘仓按残腿计');
-  assert.equal(wick?.pendingCount, 2, '停用的交易所不计挂单');
-  assert.deepEqual(overview.risk.venueMargins.map(m => m.venue), ['gate']);
   const apyx = overview.strategies.find(s => s.key === 'apyx-exec');
   assert.equal(apyx?.pendingCount, 2, '两处 Kyber 列表按哈希去重，观察单不计');
   assert.equal(apyx?.simulated, undefined);
 });
 
-test('全局风险总览：模拟/观察模式下出现真实风险（MEV异常停机/未结交易、接针实盘残留、Apyx停机/链上在途）不得被排除', async () => {
+test('全局风险总览：模拟/观察模式下出现真实风险（MEV异常停机/未结交易、Apyx停机/链上在途）不得被排除', async () => {
   const now = Date.UTC(2026, 11, 18, 13, 0, 0);
   const overview = await collectGlobalRiskOverview({
     now: () => now,
@@ -1334,13 +1245,6 @@ test('全局风险总览：模拟/观察模式下出现真实风险（MEV异常�
       haltReason: '连续回滚达上限',
       transactions: [{ hash: '0x1', status: 'sent' }],
       today: { reservedEth: 0.05 },
-    }),
-    cexWickState: () => ({
-      status: 'halted',
-      mode: 'shadow',
-      marginGuarded: true,
-      venues: { gate: { configured: true, activeOrders: 7, freeRatio: 0.05, marginGuarded: true } },
-      positions: [{ id: 'w-live', mode: 'live', symbol: 'ETHUSDT', direction: 'long_catch', status: 'hedged', catchQty: '2', catchAvgPrice: '2000' }],
     }),
     apyx: {
       view: () => ({}),
@@ -1366,13 +1270,6 @@ test('全局风险总览：模拟/观察模式下出现真实风险（MEV异常�
   assert.equal(mev?.level, 'danger');
   assert.equal(mev?.attentionCount, 1);
   assert.equal(mev?.pendingCount, 1);
-
-  const wick = byKey('cex-wick');
-  assert.equal(wick?.simulated, undefined, '接针影子模式仍有实盘仓时必须计入');
-  assert.equal(wick?.state, 'error');
-  assert.equal(wick?.level, 'danger');
-  assert.equal(wick?.pendingCount, 0, '影子模式不计虚拟挂单');
-  assert.equal(overview.risk.venueMargins.length, 1, '有实盘仓残留时保留保证金水位');
 
   const apyx = byKey('apyx-exec');
   assert.equal(apyx?.simulated, undefined, '观察模式有链上在途交易时必须计入');

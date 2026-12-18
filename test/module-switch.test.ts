@@ -37,8 +37,7 @@ test('配置：disabledModules 里的模块照常校验，但服务启动用的�
   assert.throws(() => parseServiceConfig({ ...base, asset: {}, disabledModules: ['oil'] }), /oil 没有对应的配置块/);
   assert.throws(() => parseServiceConfig({ ...base, asset: {}, disabledModules: ['asset', 'asset'] }), /重复/);
   assert.throws(() => parseServiceConfig({ ...base, asset: {}, disabledModules: ['mev'] }), /disabledModules 须为列表/);
-  assert.throws(() => parseServiceConfig({ ...base, asset: {}, disabledModules: ['cexWick'] }), /disabledModules 须为列表/);
-  assert.equal(parseServiceConfig({ ...base, asset: {}, disabledModules: ['asterWick', 'aster-wick'] }).disabledModules, undefined);
+  assert.equal(parseServiceConfig({ ...base, asset: {}, disabledModules: ['cexWick', 'cex-wick', 'asterWick', 'aster-wick'] }).disabledModules, undefined);
   assert.throws(() => parseServiceConfig({ ...base, asset: {}, disabledModules: 'asset' }), /disabledModules 须为列表/);
 
   // Newly switchable default-on modules stored via disabledModules (no config block required, backward compatible).

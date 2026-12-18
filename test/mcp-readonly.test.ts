@@ -2010,7 +2010,7 @@ test('MCP 传输加速：platformGet 支持在途去重、有界并发信号量�
   assert.equal(lruLastInm, null, '超过 64 条上限后最旧的 ETag 已淘汰');
 });
 
-test('MCP module_state 全模块补齐：CrossEx/ExDiv/CapYT/FundingArb/TokenRegime/CrowdSec/Apyx(exec/flash_loop)/CexWick(state) 范围校验与 90 KiB 裁剪', async () => {
+test('MCP module_state 全模块补齐：CrossEx/ExDiv/CapYT/FundingArb/TokenRegime/CrowdSec/Apyx(exec/flash_loop) 范围校验与 90 KiB 裁剪', async () => {
   const seen: string[] = [];
   const pad = 'P'.repeat(2500);
   const fakeGet: Get = async path => {
@@ -2070,26 +2070,18 @@ test('MCP module_state 全模块补齐：CrossEx/ExDiv/CapYT/FundingArb/TokenReg
     }
     if (path === '/api/apyx/exec/state') return { available: true, status: 'running', activeOrders: [], activePositions: [] };
     if (path === '/api/apyx/flash-loop/state') return { status: 'running', activePositions: [] };
-    if (path === '/api/cex-wick/state') {
-      return {
-        status: 'running', mode: 'live',
-        activeQuotes: Array.from({ length: 80 }, (_, i) => ({ symbol: `Q${i}`, pad })),
-        positions: [{ id: 'p1' }],
-      };
-    }
-    if (path.startsWith('/api/cex-wick/history')) return { items: [{ id: 'h1' }], next: null };
-    if (path.startsWith('/api/cex-wick/telemetry')) return { hours: 24, hedgeCount: 2 };
     throw new Error(`unexpected path: ${path}`);
   };
 
-  // Scope checks: public-only denied on crowdsec (system) & crossex/apyx exec/cex_wick (portfolio)
+  // Scope checks: public-only denied on crowdsec (system) & crossex/apyx exec (portfolio)
   assert.match((await call(fakeGet, 'module_state', { module: 'crowdsec' }, async () => ['public'])).result!.content[0]!.text, /没有 system 范围/);
   assert.match((await call(fakeGet, 'module_state', { module: 'crossex' }, async () => ['public'])).result!.content[0]!.text, /没有 portfolio 范围/);
   assert.match((await call(fakeGet, 'module_state', { module: 'exdiv_arb' }, async () => ['public'])).result!.content[0]!.text, /没有 portfolio 范围/);
   assert.match((await call(fakeGet, 'module_state', { module: 'cap_yt' }, async () => ['public'])).result!.content[0]!.text, /没有 portfolio 范围/);
   assert.match((await call(fakeGet, 'module_state', { module: 'apyx', view: 'exec' }, async () => ['public'])).result!.content[0]!.text, /没有 portfolio 范围/);
   assert.match((await call(fakeGet, 'module_state', { module: 'apyx', view: 'flash_loop' }, async () => ['public'])).result!.content[0]!.text, /没有 portfolio 范围/);
-  assert.match((await call(fakeGet, 'module_state', { module: 'cex_wick', view: 'state' }, async () => ['public'])).result!.content[0]!.text, /没有 portfolio 范围/);
+  // Retired cex_wick module is rejected as invalid input.
+  assert.equal((await call(fakeGet, 'module_state', { module: 'cex_wick', view: 'state' }, async () => ['public', 'system', 'portfolio'])).result?.isError, true);
   // System-only allowed on crowdsec, denied on public funding_arb / token_regime
   assert.equal((await call(fakeGet, 'module_state', { module: 'crowdsec' }, async () => ['system'])).result?.isError, undefined);
   assert.match((await call(fakeGet, 'module_state', { module: 'funding_arb' }, async () => ['system'])).result!.content[0]!.text, /没有 public 范围/);
@@ -2113,9 +2105,6 @@ test('MCP module_state 全模块补齐：CrossEx/ExDiv/CapYT/FundingArb/TokenReg
     [{ module: 'apyx', view: 'history', range: '7d' }, '/api/apyx/history?range=7d'],
     [{ module: 'apyx', view: 'exec' }, '/api/apyx/exec/state'],
     [{ module: 'apyx', view: 'flash_loop' }, '/api/apyx/flash-loop/state'],
-    [{ module: 'cex_wick', view: 'state' }, '/api/cex-wick/state'],
-    [{ module: 'cex_wick', view: 'history', limit: 10 }, '/api/cex-wick/history?limit=10'],
-    [{ module: 'cex_wick', view: 'telemetry', hours: 24 }, '/api/cex-wick/telemetry?hours=24&mode=all'],
   ];
   for (const [args, expectedPath] of calls) {
     const ans = await call(fakeGet, 'module_state', args, async () => ['public', 'system', 'portfolio']);

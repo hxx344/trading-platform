@@ -851,19 +851,6 @@ function projectDualSeriesHistory(raw: unknown, primaryKey: string, secondaryKey
   return out;
 }
 
-function projectCexWickState(raw: unknown): unknown {
-  if (!isPlainObject(raw) || Buffer.byteLength(JSON.stringify(raw)) <= BUDGET_BYTES) return raw;
-  const { activeQuotes, positions, ...rest } = raw;
-  let out: Record<string, unknown> = { ...rest };
-  if (Array.isArray(positions)) {
-    out = fitArrayBudget(out, 'positions', positions, Math.floor(BUDGET_BYTES * 0.65));
-  }
-  if (Array.isArray(activeQuotes)) {
-    return fitArrayBudget(out, 'activeQuotes', activeQuotes, BUDGET_BYTES);
-  }
-  return out;
-}
-
 function projectMevState(raw: unknown): unknown {
   if (!isPlainObject(raw)) return raw;
   if (Buffer.byteLength(JSON.stringify(raw)) <= BUDGET_BYTES) return raw;
@@ -991,11 +978,11 @@ const PERPETUAL_VIEW_SCOPE: Record<typeof PERPETUAL_VIEWS[number], Scope> = {
 
 const MODULE_STATE_MODULES = [
   'options', 'native_spread', 'fundingbook', 'mev',
-  'crossex', 'exdiv_arb', 'cap_yt', 'funding_arb', 'token_regime', 'crowdsec', 'apyx', 'cex_wick',
+  'crossex', 'exdiv_arb', 'cap_yt', 'funding_arb', 'token_regime', 'crowdsec', 'apyx',
 ] as const;
 const MODULE_STATE_VIEWS = [
   'state', 'performance', 'rfq', 'market', 'iv', 'symbols', 'round',
-  'history', 'detail', 'backfill', 'exec', 'flash_loop', 'telemetry',
+  'history', 'detail', 'backfill', 'exec', 'flash_loop',
 ] as const;
 const MODULE_ID_RE = /^[a-zA-Z0-9:_-]{1,64}$/;
 const MODULE_VENUE_RE = /^[a-z0-9_-]{1,24}$/;
@@ -1110,7 +1097,7 @@ export const TOOLS: readonly Tool[] = [
     name: 'module_state', scope: ['public', 'system', 'portfolio'],
     annotations: READONLY_ANNOTATIONS,
     outputHint: '请缩小 limit/page/range 或查单项 detail/roundId',
-    description: `各独立模块只读状态：options(state|performance|rfq|market|iv)、native_spread(state|symbols)、fundingbook(state|round)、mev(state)、crossex(state)、exdiv_arb(state)、cap_yt(state|history)、funding_arb(state|detail|backfill，public)、token_regime(state|detail，public)、crowdsec(state，system)、apyx(state|history 属 public；exec|flash_loop 属 portfolio)、cex_wick(state|history|telemetry)。${SHORT_NOTE}`,
+    description: `各独立模块只读状态：options(state|performance|rfq|market|iv)、native_spread(state|symbols)、fundingbook(state|round)、mev(state)、crossex(state)、exdiv_arb(state)、cap_yt(state|history)、funding_arb(state|detail|backfill，public)、token_regime(state|detail，public)、crowdsec(state，system)、apyx(state|history 属 public；exec|flash_loop 属 portfolio)。${SHORT_NOTE}`,
     inputSchema: schema({
       module: { type: 'string', enum: [...MODULE_STATE_MODULES] },
       view: { type: 'string', enum: [...MODULE_STATE_VIEWS] },
@@ -1125,7 +1112,6 @@ export const TOOLS: readonly Tool[] = [
       venue: { type: 'string' },
       longVenue: { type: 'string' },
       shortVenue: { type: 'string' },
-      mode: { type: 'string', enum: ['all', 'live', 'shadow'] },
       filter: { type: 'string' },
       sort: { type: 'string' },
       hours: { type: 'integer', minimum: 1, maximum: 168 },
@@ -1342,25 +1328,7 @@ export const TOOLS: readonly Tool[] = [
         if (view === 'exec') return optional(get, '/api/apyx/exec/state');
         return optional(get, '/api/apyx/flash-loop/state');
       }
-      // cex_wick
-      if (view !== 'state' && view !== 'history' && view !== 'telemetry') {
-        throw new ToolInputError('cex_wick 的 view 须为 state、history 或 telemetry');
-      }
-      if (view === 'state') return projectCexWickState(await optional(get, '/api/cex-wick/state'));
-      if (view === 'history') {
-        const qs = new URLSearchParams({ limit: String(int(args, 'limit', 1, 100, 30)) });
-        if (args.mode !== undefined) qs.set('mode', pick(args, 'mode', ['all', 'live', 'shadow'] as const, 'all'));
-        if (args.venue !== undefined) qs.set('venue', pick(args, 'venue', ['all', 'gate', 'bitget'] as const, 'all'));
-        const raw = await optional(get, `/api/cex-wick/history?${qs.toString()}`);
-        if (isPlainObject(raw) && Array.isArray(raw.items)) {
-          const { items, ...rest } = raw;
-          return fitArrayBudget(rest, 'items', items, BUDGET_BYTES);
-        }
-        return raw;
-      }
-      const hours = int(args, 'hours', 1, 168, 24);
-      const mode = pick(args, 'mode', ['all', 'live', 'shadow'] as const, 'all');
-      return optional(get, `/api/cex-wick/telemetry?hours=${hours}&mode=${mode}`);
+      throw new ToolInputError(`不支持的模块：${String(module)}`);
     },
   },
   {

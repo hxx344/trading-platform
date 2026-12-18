@@ -45,10 +45,6 @@ export interface PnlAttributionCollectors {
   goldoilEnabled?: boolean;
   nativeEnabled?: () => boolean;
   crossExState?: (() => unknown) | null;
-  cexWick?: {
-    state(): unknown;
-    history(query: { before: PageCursor | null; limit: number; mode: 'all'; venue: 'all' }): unknown | Promise<unknown>;
-  } | null;
   exdivArb?: {
     degradedReason?(): string | null;
     state(): unknown;
@@ -133,7 +129,7 @@ function inWindow(ts: number | null, windowStartMs: number | null): boolean {
 }
 
 function extractNextCursor(raw: JsonObj): PageCursor | null {
-  // apyx-exec 返回 nextCursor: { at, id }；apyx-flash-loop 返回 nextCursor: "<at>.<uuid>"；cex-wick 返回 nextBefore: "<at>.<uuid>"
+  // apyx-exec 返回 nextCursor: { at, id }；apyx-flash-loop 返回 nextCursor: "<at>.<uuid>"
   for (const candidate of [raw.nextCursor, raw.nextBefore, raw.next]) {
     if (isObj(candidate)) {
       const at = finiteNum(candidate.at) ?? finiteNum(candidate.time);
@@ -382,139 +378,6 @@ function collectCrossExAttribution(
     winRate: null,
     paperVsLive: null,
     dataQuality: 'partial',
-    notes,
-  };
-}
-
-async function collectCexWickAttribution(
-  collectors: PnlAttributionCollectors,
-  windowStartMs: number | null,
-  timeoutMs: number,
-  missingSources: string[],
-  signal?: AbortSignal,
-): Promise<StrategyAttributionRow> {
-  if (!collectors.cexWick) {
-    return emptyRow('cex-wick', 'CEX 接针', '#/cex-wick', false, false, 'unavailable', [
-      'CEX 接针模块未启用',
-    ]);
-  }
-  let stateRaw: unknown;
-  try {
-    stateRaw = collectors.cexWick.state();
-  } catch (error) {
-    missingSources.push('cex-wick');
-    return emptyRow('cex-wick', 'CEX 接针', '#/cex-wick', true, false, 'unavailable', [
-      `CEX 接针状态读取失败：${errorSummary(error)}`,
-    ]);
-  }
-  if (!isObj(stateRaw) || !strOrNull(stateRaw.status)) {
-    const setup = isObj(stateRaw) && isObj(stateRaw.setup) ? stateRaw.setup : null;
-    const stage = setup ? strOrNull(setup.stage) : null;
-    return emptyRow('cex-wick', 'CEX 接针', '#/cex-wick', false, false, 'unavailable', [
-      stage && stage !== 'none' ? `CEX 接针处于 ${stage} 阶段，尚未就绪` : 'CEX 接针尚未配置账户',
-    ]);
-  }
-
-  let paged: { items: JsonObj[]; truncated: boolean };
-  try {
-    paged = await paginateHistory(
-      before => collectors.cexWick!.history({ before, limit: HISTORY_PAGE_LIMIT, mode: 'all', venue: 'all' }),
-      item => finiteNum(item.closedAt) ?? finiteNum(item.openedAt),
-      windowStartMs,
-      timeoutMs,
-      signal,
-    );
-  } catch (error) {
-    missingSources.push('cex-wick');
-    return emptyRow('cex-wick', 'CEX 接针', '#/cex-wick', true, false, 'unavailable', [
-      `CEX 接针历史账本读取失败：${errorSummary(error)}`,
-    ]);
-  }
-
-  let liveCount = 0;
-  let livePriced = 0;
-  let liveGross = 0;
-  let liveFees = 0;
-  let liveNet = 0;
-  let liveWins = 0;
-  let liveMissingEvidence = 0;
-  let liveAllHaveGrossAndFee = true;
-
-  let shadowCount = 0;
-  let shadowPriced = 0;
-  let shadowNet = 0;
-
-  for (const pos of paged.items) {
-    const mode = strOrNull(pos.mode);
-    const gross = parseDecimalNum(pos.realizedPnlUsd);
-    const fee = parseDecimalNum(pos.feesUsd);
-    const net = parseDecimalNum(pos.netPnlUsd);
-    if (mode === 'shadow') {
-      shadowCount += 1;
-      if (net !== null) {
-        shadowPriced += 1;
-        shadowNet += net;
-      }
-      continue;
-    }
-    if (mode === 'live') {
-      liveCount += 1;
-      if (net !== null) {
-        livePriced += 1;
-        liveNet += net;
-        if (net > 0) liveWins += 1;
-        if (gross !== null && fee !== null) {
-          liveGross += gross;
-          liveFees += fee;
-        } else {
-          liveAllHaveGrossAndFee = false;
-        }
-      } else {
-        liveMissingEvidence += 1;
-      }
-    }
-  }
-
-  const notes: string[] = [
-    '四腿毛盈亏与手续费来自本地已平仓账本；资金费与美元滑点未单独拆分（滑点 bps 见执行质量）',
-  ];
-  if (paged.truncated) {
-    notes.push(`窗口内平仓笔数超过 ${MAX_HISTORY_PAGES * HISTORY_PAGE_LIMIT} 笔上限，已截断`);
-  }
-  if (liveMissingEvidence > 0) {
-    notes.push(`有 ${liveMissingEvidence} 笔实盘平仓缺少完整成交均价证据，未计入金额汇总`);
-  }
-  if (liveCount === 0 && shadowCount > 0) {
-    notes.push(`窗口内无实盘平仓（仅模拟盘有 ${shadowCount} 笔）`);
-  }
-
-  const paperVsLive = (liveCount > 0 || shadowCount > 0)
-    ? buildPaperVsLive({
-      paperNet: shadowPriced > 0 ? shadowNet : null,
-      liveNet: livePriced > 0 ? liveNet : null,
-      paperCount: shadowCount,
-      liveCount,
-      note: '实盘（live）对比模拟盘（shadow）窗口内已平仓净盈亏',
-    })
-    : null;
-
-  const hasLivePnl = livePriced > 0;
-  return {
-    module: 'cex-wick',
-    label: 'CEX 接针',
-    href: '#/cex-wick',
-    enabled: true,
-    paperOnly: false,
-    grossPnlUsd: hasLivePnl && liveAllHaveGrossAndFee ? round2(liveGross) : null,
-    feesUsd: hasLivePnl && liveAllHaveGrossAndFee ? round2(liveFees) : null,
-    fundingUsd: null,
-    slippageUsd: null,
-    netPnlUsd: hasLivePnl ? round2(liveNet) : null,
-    tradeCount: liveCount,
-    winCount: hasLivePnl ? liveWins : null,
-    winRate: hasLivePnl ? round4(liveWins / livePriced) : null,
-    paperVsLive,
-    dataQuality: paged.truncated || liveMissingEvidence > 0 || !liveAllHaveGrossAndFee ? 'partial' : 'complete',
     notes,
   };
 }
@@ -1604,8 +1467,7 @@ export async function collectPnlAttribution(
 
   const nativeEnabled = Boolean(collectors.nativeEnabled?.());
 
-  const [cexWickRow, apyxExecRow, apyxFlRow, dexRows] = await Promise.all([
-    collectCexWickAttribution(collectors, windowStartMs, timeoutMs, missingSources, signal),
+  const [apyxExecRow, apyxFlRow, dexRows] = await Promise.all([
     collectApyxExecAttribution(collectors, windowStartMs, timeoutMs, missingSources, signal),
     collectApyxFlashLoopAttribution(collectors, windowStartMs, timeoutMs, missingSources, signal),
     collectDexAttributionRows(collectors, range, windowStartMs, timeoutMs, missingSources, signal),
@@ -1617,7 +1479,6 @@ export async function collectPnlAttribution(
     collectLedgerlessLegsModule('goldoil', '金油双腿', '#/goldoil', Boolean(collectors.goldoilEnabled), legsSnapshot),
     collectLedgerlessLegsModule('native-spread', '原生跨所', '#/native-spread', nativeEnabled, legsSnapshot),
     collectCrossExAttribution(collectors, windowStartMs, missingSources),
-    cexWickRow,
     collectExDivAttribution(collectors, windowStartMs, missingSources),
     apyxExecRow,
     apyxFlRow,

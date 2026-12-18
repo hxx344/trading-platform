@@ -14,7 +14,6 @@ import type { WebApp } from '../web-assets.ts';
 import type { createAlertInfra } from './alerts-assembly.ts';
 import type { ApyxServiceOptions } from './apyx.ts';
 import type { CapYtServiceOptions } from './cap-yt.ts';
-import type { CexWickOptions } from './cex-wick.ts';
 import type { ServiceConfig, ServiceSecrets } from './config.ts';
 import type { DomainRuntimes } from './domain-assembly.ts';
 import type { ExDivArbServiceOptions } from './exdiv-arb.ts';
@@ -110,8 +109,6 @@ export interface StartOptions {
   mevOptions?: MevOptions;
   /** Deribit 期权 IV 监控（docs/options.md）；不给就不启。命令行入口默认开启。 */
   optionsIv?: OptionsIvServiceOptions;
-  /** 测试替换 CEX 接针模块的连接器、锁与时钟。 */
-  cexWickOptions?: CexWickOptions;
 }
 
 type BackgroundContext = Parameters<NonNullable<Parameters<typeof runExecutor>[0]['background']>>[0];

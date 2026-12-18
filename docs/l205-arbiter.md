@@ -1,26 +1,25 @@
 # 平台级 L205 账户/标的占用锁与跨策略名义配额仲裁（R3）
 
-本文档记录平台级 L205 仲裁层的 R3 设计、8 类执行域覆盖矩阵、配额持久化结构、受控 HTTP 契约以及回滚基线。
+本文档记录平台级 L205 仲裁层的 R3 设计、7 类在用执行域覆盖矩阵（原 `cex-wick` 已于 `v0.322.0` 下线，库中遗留配额行静默跳过不触发 fail-closed）、配额持久化结构、受控 HTTP 契约以及回滚基线。
 
 ## 1. R3 四项说明
 
 ### 1.1 用户可见行为变化
 
-- **跨策略标的占用统一仲裁**：原先分散在 `src/service/main.ts`、`src/service/cex-wick-claims.ts`、`src/apyx/l205-coordinator.ts` 中的点对点互锁收敛到平台级 `L205Arbiter`，并补齐 **`crossex`**、**`options`**、**`fundingbook`** 与 **`oil`/`hynix`/`goldoil`** 双腿执行器双向互锁，全部 8 类执行域在同一 `(venue, accountKey, symbol)` 上自动互斥。
+- **跨策略标的占用统一仲裁**：原先分散在 `src/service/main.ts`、`src/apyx/l205-coordinator.ts` 中的点对点互锁收敛到平台级 `L205Arbiter`，并补齐 **`crossex`**、**`options`**、**`fundingbook`** 与 **`oil`/`hynix`/`goldoil`** 双腿执行器双向互锁，全部 7 类在用执行域在同一 `(venue, accountKey, symbol)` 上自动互斥（本地执行库合约锁与原生跨所规则读取抽离至 `src/service/local-l205.ts`）。
 - **Fail-Closed 故障阻断与 L084 平仓保护**：开仓路径下任一已注册 L205 提供方读取抛错、状态库降级、畸形合约锁、账户锁缺失或初始化未核实时，默认拒绝同账户（或全局）新开仓/发单请求，返回明确冲突来源与脱敏原因，不静默放行；减险平仓（`action='close'`）与已成交期权的永续对冲仍核查同账户实际占标与明确共享该账户的异常状态，但绝不被无关模块的全局故障或开仓配额阻断（守 L084 / L227）。
-- **跨策略名义配额仲裁（8 域全覆盖）**：新增单策略、账户级或「策略 + 账户」三档名义配额上限（`maxNotionalUsd`）。默认不配置任何上限时**不额外拦截已有策略**；配置后覆盖全部 8 类执行域（含 `oil`/`hynix`/`goldoil`、`native-spread`、`cex-wick`、`apyx`、`exdiv-arb`、`crossex`、`options`、`fundingbook`），在预览/开仓前同步预留并防并发超扣（跨所双腿对冲按策略级计一次单边名义、各账户分腿计各自实际名义，绝不 2× 双扣），事务回滚或任务终态时主动释放预留。减险/平仓单（`close` / `reduce`）不受开仓配额阻断（守 L084）。
+- **跨策略名义配额仲裁（7 域全覆盖）**：新增单策略、账户级或「策略 + 账户」三档名义配额上限（`maxNotionalUsd`）。默认不配置任何上限时**不额外拦截已有策略**；配置后覆盖全部 7 类执行域（含 `oil`/`hynix`/`goldoil`、`native-spread`、`apyx`、`exdiv-arb`、`crossex`、`options`、`fundingbook`；旧库中已下线 `cex-wick` 配额行静默跳过并保留磁盘），在预览/开仓前同步预留并防并发超扣（跨所双腿对冲按策略级计一次单边名义、各账户分腿计各自实际名义，绝不 2× 双扣），事务回滚或任务终态时主动释放预留。减险/平仓单（`close` / `reduce`）不受开仓配额阻断（守 L084）。
 - **受控只读与配额接口**：新增 `GET /api/risk/l205`（全字段脱敏，供页面总览与驾驶舱读取）与 `POST /api/risk/l205/quotas`（设置/清除名义配额上限），均仅对登录页面会话开放，只读 API 令牌一律返回 `403 read_only`。
 
 ### 1.2 影响面
 
 - **新增模块与文档**：
   - `src/service/l205-arbiter.ts`：归一化键、提供方注册表、确定性 fail-closed 仲裁、`l205-arbiter.sqlite` 配额与 TTL 预留槽位存储、脱敏快照。
-  - `src/service/l205-wiring.ts`：全部 8 类执行域提供方注册与发单前钩子封装。
+  - `src/service/l205-wiring.ts`、`src/service/local-l205.ts`：全部 7 类在用执行域提供方注册、本地执行库 L205 读取与发单前钩子封装。
   - `docs/l205-arbiter.md`、`test/l205-arbiter.test.ts`。
 - **接入接线与最小钩子**：
   - `src/service/main.ts`：以极简接线调用 `wireL205Arbiter`，移除内联分散互调，停服与异常启动路径均关闭 `l205-arbiter.sqlite`。
   - `src/http-operations.ts`：挂载 `GET /api/risk/l205` 与 `POST /api/risk/l205/quotas`（均二次校验 `access === 'session'`，不在 `READ_TOKEN_ROUTES`）。
-  - `src/service/cex-wick-claims.ts`、`src/service/cex-wick.ts`：在保留 Gate+Bitget 共享 oil Binance 引用计数、`ready`/`shrinkTo` 语义基础上接入 `platformArbiter`。
   - `src/apyx/l205-coordinator.ts`、`src/service/apyx.ts`：在保留 CoW/Flash-Loop 共享 STRCUSDT 子账本、串行对冲队列与 ADL 减仓上限公式基础上接入 `platformConflictCheck` 与 `l205Status()`。
   - `src/crossex/service.ts`、`src/crossex/execution.ts`：新增纯本地只读 `l205Claims()` 与开仓前 `checkL205` 钩子（不动 RPI 挂单/撤单/IOC 对冲/恢复状态机）。
   - `src/options/engine.ts`、`src/service/options.ts`：新增纯本地只读 `l205Claims()` 与开仓/永续对冲前 `checkL205Order` 钩子。
@@ -52,7 +51,7 @@
 ### 2.1 键归一化 `(venue, accountKey, symbol)`
 
 - **`venue`**：统一小写（如 `binance`、`bybit`、`okx`、`gate`、`bitget`、`hyperliquid`、`hl-xyz`、`variational`、`aster`、`lighter`、`rh-lighter`、`deribit`、`gate-crossex`），通配符为 `'*'`。
-- **`accountKey`**：统一为 `<venue>:<env>:<accountId>`（EVM `0x...` 地址转小写），自动剥离 Apyx `hedgeAccountKey` 尾部模式后缀（`:standard` / `:portfolio-margin` / `:unified` / `:cross` / `:isolated` / `:one-way`），使 Apyx 与 oil / native-spread / cex-wick / exdiv-arb 在同一 Binance UID 上严格对齐；不同账户 UID 永不合并。
+- **`accountKey`**：统一为 `<venue>:<env>:<accountId>`（EVM `0x...` 地址转小写），自动剥离 Apyx `hedgeAccountKey` 尾部模式后缀（`:standard` / `:portfolio-margin` / `:unified` / `:cross` / `:isolated` / `:one-way`），使 Apyx 与 oil / native-spread / exdiv-arb 在同一 Binance UID 上严格对齐；不同账户 UID 永不合并。
 - **`symbol`**：
   - 剥离 CrossEx 前缀（`GATE_FUTURE_` / `BINANCE_FUTURE_` / `OKX_FUTURE_`）；
   - 保留 HIP-3 带前缀合约（`XYZ:NVDA`）与期权合约（`BTC-25DEC26-100000-C`），不与永续合约混淆；
@@ -67,13 +66,12 @@
 
 ---
 
-## 3. 8 类执行域覆盖矩阵
+## 3. 7 类执行域覆盖矩阵
 
 | 执行域 | 提供方键 | 占用声明来源 | 发单前仲裁点 | 异常 / 未决 fail-closed | 原有 L205 语义保留 |
 | --- | --- | --- | --- | --- | --- |
 | 原油 / 海力士 / 金油 | `oil`（覆盖 `oil`/`hynix`/`goldoil`） | `executor-live.sqlite` 非 native `locks`（按前 3 冒号解析保留 HIP-3 `XYZ:NVDA`）、`oil-rules.sqlite` 活跃/持仓/待核实规则 | `legs/executor.ts` `planPair`/`previewRebalance`/`previewFourLeg` 预览配额与 `confirm`/`confirmFourLeg` 事务预留（失败回滚、终态释放） | `oil-rules` 不可用或 `locks` 含畸形锁行时 fail-closed | 保留 `locks`、`checkHynixRebalance` 与四腿确认原子事务；平仓不受无关模块故障与开仓配额阻断 |
-| 原生跨所 | `native-spread` | `executor-live.sqlite` `native` 锁（完整保留 `hl-xyz` 含冒号标的）、`native_spread_rules (ended=0)` | `prepareNative`、`startNative`、`checkManualOwnership`（透传 `action`）、预览/确认配额预留 | 规则 JSON 损坏、缺少 `symbol` 或 `locks` 畸形时触发 fail-closed | 保留 `cex_wick_starting` / `cex_wick_busy` / `apyx_busy` / `exdiv_arb_busy` 409 错误码与 L084 平仓豁免 |
-| CEX 接针 | `cex-wick` | `WickClaimArbiter` 持仓/挂单占用 + `busySymbols()`（Binance/Gate/Bitget） | 实盘 `start`/`saveConfig` 按会话总预算 `maxTotalNotionalUsd` 原子预留配额并心跳续期（因单笔远档挂单在 worker 线程内高速改价，采用会话级预算预留 + `WickClaimArbiter.decide` 新标复核上限与坏库 fail-closed）；已占标回平豁免 | `isStartingOrUnverified()` 时对复用/活跃账户 `status='unknown'` fail-closed；坏库时拒绝新标占用 | 保留 Gate+Bitget 共享 oil Binance 引用计数、`ready` 重叠告警与 `shrinkTo(preserveVenues)` |
+| 原生跨所 | `native-spread` | `executor-live.sqlite` `native` 锁（完整保留 `hl-xyz` 含冒号标的）、`native_spread_rules (ended=0)` | `prepareNative`、`startNative`、`checkManualOwnership`（透传 `action`）、预览/确认配额预留 | 规则 JSON 损坏、缺少 `symbol` 或 `locks` 畸形时触发 fail-closed | 保留 `apyx_busy` / `exdiv_arb_busy` 409 错误码与 L084 平仓豁免 |
 | Apyx（STRC/Morpho） | `apyx` | `ApyxManager.l205Status()`（CoW + Flash-Loop `busySymbols` 与绑定账户） | `ApyxL205Coordinator` 激活校验（`beginActivation`/`commitActivation`）+ CoW 买单梯队预检与下单预留 + Flash-Loop 开仓预检与广播前原子预留（卖单/还款/减杠杆/平空豁免） | CoW 或 Flash-Loop 降级/账本离线或配额库不可用时 fail-closed | 保留双引擎共享 STRCUSDT 子账本、按账户串行对冲队列与 `computeSafeCloseShortCap` |
 | 除息套利 | `exdiv-arb` | `ExDivArbManager.busySymbols()`（复用 oil Binance 的活跃持仓/在途任务/待核异常） | `exdivExternalOilConflicts`（透传 `action`）+ `exdivQuotaCheck` 实盘开仓预览只读校验与确认事务预留（事务失败回滚、执行结束释放；平仓豁免） | `exdiv-arb.sqlite` 或配额库降级时对共享 oil Binance fail-closed | 保留远端 Binance 持仓/挂单核查与 HL-XYZ 签名器隔离 |
 | CrossEx | `crossex` | `CrossExService.l205Claims()`（Gate/CrossEx 同 UID `KORUUSDT` 持仓/任务/挂单/杠杆） | `command('start')`、`command('control','resume')`、`executeBatch` 开仓前（FOK & RPI） | 账本不可写或同 UID 账户锁缺失时对 `gate` & `gate-crossex` fail-closed | 不阻断平仓与已成首腿的即时对冲，不动 RPI 撤单与恢复状态机 |
@@ -119,10 +117,10 @@
       { "module": "crossex", "venue": "gate", "accountMasked": "gate:mainnet:***8899", "accountRef": "acct-...", "symbol": "KORUUSDT", "kind": "position", "reason": "..." }
     ],
     "conflicts": [
-      { "kind": "overlap", "venue": "binance", "accountMasked": "binance:mainnet:***8899", "accountRef": "acct-...", "symbol": "BTCUSDT", "modules": ["cex-wick", "native-spread"], "reason": "..." }
+      { "kind": "overlap", "venue": "binance", "accountMasked": "binance:mainnet:***8899", "accountRef": "acct-...", "symbol": "BTCUSDT", "modules": ["exdiv-arb", "native-spread"], "reason": "..." }
     ],
     "quotas": [
-      { "scopeId": "module:cex-wick", "scopeKind": "module", "module": "cex-wick", "venue": "*", "accountMasked": "*", "accountRef": "*", "maxNotionalUsd": 50000, "usedNotionalUsd": 10000, "remainingNotionalUsd": 40000, "activeReservations": 1, "updatedAt": 1766000000000 }
+      { "scopeId": "module:exdiv-arb", "scopeKind": "module", "module": "exdiv-arb", "venue": "*", "accountMasked": "*", "accountRef": "*", "maxNotionalUsd": 50000, "usedNotionalUsd": 10000, "remainingNotionalUsd": 40000, "activeReservations": 1, "updatedAt": 1766000000000 }
     ],
     "activeReservationCount": 1
   }
@@ -132,7 +130,7 @@
 
 - **鉴权**：仅登录页面会话 + `x-pa-executor: 1` + `content-type: application/json`；缺头返回 `403 csrf`；只读令牌返回 `403 read_only`。
 - **请求体**（严格 `exactKeys`）：
-  - 设置策略级上限：`{ "module": "cex-wick", "maxNotionalUsd": 50000 }`
+  - 设置策略级上限：`{ "module": "exdiv-arb", "maxNotionalUsd": 50000 }`
   - 设置账户级上限：`{ "venue": "binance", "accountKey": "binance:mainnet:10008899", "maxNotionalUsd": 100000 }`
   - 设置策略+账户上限：`{ "module": "options", "venue": "bybit", "accountKey": "555666", "maxNotionalUsd": 25000 }`
   - 清除上限：`maxNotionalUsd: null`（支持传 `scopeId` 或原范围字段）

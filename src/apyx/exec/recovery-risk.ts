@@ -1382,7 +1382,7 @@ export async function refreshL205Status(eng: ExecEngineHost, signal: AbortSignal
         return;
       }
     }
-    // 2) CEX 接针等兄弟模块忙碌校验
+    // 2) 兄弟模块忙碌校验
     if (eng.peerBusySymbols?.().has(APYX_HEDGE_SYMBOL)) {
       eng.l205BlockedReason = `L205 冲突：${APYX_HEDGE_SYMBOL} 正在被其他模块使用`;
       return;

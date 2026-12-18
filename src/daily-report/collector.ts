@@ -49,7 +49,6 @@ export interface DailyReportCollectors {
   };
   dualLeg?: () => unknown;
   options?: () => unknown;
-  cexWick?: () => Promise<unknown> | unknown;
   crossEx?: () => unknown;
   exdivArb?: () => unknown;
   capYt?: () => unknown;
@@ -918,31 +917,6 @@ function buildExecutionReview(strategies: Record<string, Record<string, unknown>
     }
   }
 
-  // CEX Wick
-  const wick = isObj(strategies.cexWick) ? strategies.cexWick : null;
-  if (wick) {
-    const attn = parseNum(wick.attentionPositionCount) ?? 0;
-    if (attn > 0) {
-      push({ module: 'cexWick', label: 'CEX 接针', kind: 'residual_leg', severity: 'high', count: attn, summary: `${attn} 笔接针仓位待核对（需检查对冲残腿）` });
-    }
-    const tel = isObj(wick.telemetry) ? wick.telemetry : null;
-    const slip = parseNum(tel?.avgSlipBps);
-    const adv = parseNum(tel?.avgAdverseSelectionBps);
-    if ((slip !== null && Math.abs(slip) >= 15) || (adv !== null && adv >= 20)) {
-      push({
-        module: 'cexWick',
-        label: 'CEX 接针',
-        kind: 'slippage',
-        severity: 'medium',
-        count: parseNum(tel?.hedgeCount) ?? 1,
-        summary: `近 24h 平均滑点 ${slip !== null ? `${round(slip, 1)} bps` : '--'}，逆向选择 ${adv !== null ? `${round(adv, 1)} bps` : '--'}`,
-      });
-    }
-    if (typeof wick.haltReason === 'string' && wick.haltReason) {
-      push({ module: 'cexWick', label: 'CEX 接针', kind: 'halt', severity: 'high', count: 1, summary: `已停机：${wick.haltReason}` });
-    }
-  }
-
   // DEX spread
   const dex = isObj(strategies.dex) ? strategies.dex : null;
   if (dex) {
@@ -1086,25 +1060,6 @@ function buildPnlAttribution(strategies: Record<string, Record<string, unknown>>
     }
   }
 
-  const wick = isObj(strategies.cexWick) ? strategies.cexWick : null;
-  if (wick) {
-    const todayStats = isObj(wick.todayStats) ? wick.todayStats : null;
-    const live = (isObj(todayStats?.live) ? todayStats.live : null) ?? (isObj(wick.liveTodayStats) ? wick.liveTodayStats : null);
-    const liveNet = round(parseNum(live?.netPnlUsd), 2);
-    if (liveNet !== null && ((parseNum(live?.trades) ?? 0) > 0 || Math.abs(liveNet) > 0)) {
-      rows.push({
-        module: 'cexWick',
-        label: 'CEX 接针（实盘）',
-        window: '当日',
-        realizedUsd: liveNet,
-        unrealizedUsd: null,
-        fundingUsd: null,
-        netUsd: liveNet,
-        note: `${parseNum(live?.trades) ?? 0} 笔`,
-      });
-    }
-  }
-
   const dex = isObj(strategies.dex) ? strategies.dex : null;
   if (dex) {
     const live = isObj(dex.live) ? dex.live : null;
@@ -1242,10 +1197,6 @@ function buildStrategyOverview(
       activeCount = parseNum(bybitState?.positionCount);
       summary = activeCount !== null ? `在持期权 ${activeCount} 条` : '仅 IV 监控运行';
       if (isObj(data.bybit) && data.bybit.running === false) { hasWarning = true; summary = '期权引擎未启动'; }
-    } else if (src.id === 'cexWick') {
-      activeCount = parseNum(data.openPositionCount) ?? 0;
-      summary = `${String(data.mode ?? '--')}/${String(data.status ?? '--')}，在持 ${activeCount} 笔`;
-      if (data.haltReason || data.marginGuarded || data.wsOutageGuarded) hasWarning = true;
     } else if (src.id === 'crossEx') {
       const st = String(data.status ?? 'idle');
       const res = parseNum(data.residualShares) ?? 0;
@@ -1337,7 +1288,6 @@ export async function collectDailyReportContext(
     systemResult,
     dualLegResult,
     optionsResult,
-    cexWickResult,
     crossExResult,
     exdivArbResult,
     capYtResult,
@@ -1377,7 +1327,6 @@ export async function collectDailyReportContext(
       : Promise.resolve(null),
     collectors.dualLeg ? runBounded(() => collectors.dualLeg!(), totalSignal) : Promise.resolve(null),
     collectors.options ? runBounded(() => collectors.options!(), totalSignal) : Promise.resolve(null),
-    collectors.cexWick ? runBounded(() => collectors.cexWick!(), totalSignal) : Promise.resolve(null),
     collectors.crossEx ? runBounded(() => collectors.crossEx!(), totalSignal) : Promise.resolve(null),
     collectors.exdivArb ? runBounded(() => collectors.exdivArb!(), totalSignal) : Promise.resolve(null),
     collectors.capYt ? runBounded(() => collectors.capYt!(), totalSignal) : Promise.resolve(null),
@@ -1453,7 +1402,6 @@ export async function collectDailyReportContext(
   const strategyEntries: readonly [string, string, typeof dualLegResult, string?][] = [
     ['dualLeg', '双腿与原生跨所（原油/海力士/金油）', dualLegResult],
     ['options', '期权与 IV 监控', optionsResult],
-    ['cexWick', 'CEX 接针', cexWickResult],
     ['crossEx', 'CrossEx KORU', crossExResult, '/api/crossex/state'],
     ['exdivArb', '除息套利', exdivArbResult],
     ['capYt', 'Cap Pendle YT-stcUSD', capYtResult],

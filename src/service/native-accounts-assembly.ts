@@ -34,7 +34,6 @@ import { createNativeSpreadDetails, type NativeVenueMarket } from '../native-spr
 import { createNativeSpreadFunding } from '../native-spread/funding.ts';
 import type { NativeAccountVenue } from '../native-spread/module-http.ts';
 import type { VariationalFetcher } from '../vendor/variational-market.mjs';
-import type { CexWickManager } from './cex-wick.ts';
 import type { ServiceConfig, ServiceSecrets } from './config.ts';
 import type { ExDivArbManager } from './exdiv-arb.ts';
 import { useMarketBooks } from './market-books.ts';
@@ -173,7 +172,6 @@ export interface NativeVenuesAssemblyInput {
   readonly lighterFetch?: (url: string, init: RequestInit) => Promise<Response>;
   readonly rhLighterFetch?: (url: string, init: RequestInit) => Promise<Response>;
   readonly getExecutor: () => Executor | null;
-  readonly getCexWick: () => CexWickManager | undefined;
   readonly getExdivArb: () => ExDivArbManager | undefined;
   readonly getPerpetual: () => PerpetualMonitor | null | undefined;
   readonly notifyJobFault: (text: string) => void;
@@ -185,7 +183,7 @@ export function assembleNativeVenues(input: NativeVenuesAssemblyInput) {
     config, secrets, dir, db, oil, configuredOilAccounts, marketClient, varDirectory,
     fetchImpl, oilFetch, okxFetch, monitorFetch, variationalFetch, hyperliquidFetch,
     bitgetFetch, gateFetch, lighterFetch, rhLighterFetch,
-    getExecutor, getCexWick, getExdivArb, getPerpetual, notifyJobFault, log,
+    getExecutor, getExdivArb, getPerpetual, notifyJobFault, log,
   } = input;
 
   const varFetch = variationalFetch ?? createVariationalFetch();
@@ -357,48 +355,19 @@ export function assembleNativeVenues(input: NativeVenuesAssemblyInput) {
 
   const bitgetMarket = createBitgetMarket(bitgetFetch ? { fetchImpl: bitgetFetch } : {});
   const bitgetSignedGet = createBitgetSignedGet({ market: bitgetMarket, ...(bitgetFetch ? { fetchImpl: bitgetFetch } : {}) });
-  const bitgetHooks = venueAccountHooks('bitget');
   const bitgetAccount = createBitgetAccount({
-    ...bitgetHooks,
+    ...venueAccountHooks('bitget'),
     verify: (key, signal) => verifyBitgetAccount(bitgetSignedGet, key, signal),
-    beforeChange: () => {
-      bitgetHooks.beforeChange();
-      const wick = getCexWick();
-      if (wick?.usesPlatformBitget()) {
-        const blockers = wick.platformBitgetChangeBlockers();
-        if (blockers.length > 0) {
-          throw new ContractError(409, 'account_busy', `该 Bitget 账户正在被「CEX 接针」复用：${blockers[0]}`);
-        }
-      }
-    },
-    onChange: target => {
-      venueAccountChanged('bitget', target);
-      getCexWick()?.notifyPlatformBitgetChanged();
-    },
+    onChange: target => venueAccountChanged('bitget', target),
   });
   const bitgetConnector = createBitgetConnector({ credentials: bitgetAccount.credentials, market: bitgetMarket, ...(bitgetFetch ? { fetchImpl: bitgetFetch } : {}) });
 
-  // Gate 经典 USDT 永续账户：与「CEX 接针」严格互斥（不共享同一 Gate UID 或 API Key）。
+  // Gate 经典 USDT 永续账户。
   const gateMarket = createGateMarket(gateFetch ? { fetchImpl: gateFetch } : {});
   const gateAccount = createGateAccount({
     ...venueAccountHooks('gate'),
     verify: (key, signal) => verifyGateAccount(key, signal, gateFetch ? { fetchImpl: gateFetch } : {}),
     onChange: target => venueAccountChanged('gate', target),
-    reserved: candidate => {
-      const wickGates = getCexWick()?.gateIdentities() ?? (secrets.cexWickGate ? [{
-        apiKey: secrets.cexWickGate.apiKey,
-        ...(config.cexWick?.gate?.accountId ? { userId: config.cexWick.gate.accountId } : {}),
-      }] : []);
-      for (const used of wickGates) {
-        if (used.apiKey && used.apiKey === candidate.apiKey) {
-          return '该 Gate API Key 已被「CEX 接针」模块占用，请使用独立 Gate 子账户与专用 API Key';
-        }
-        if (candidate.userId && used.userId && used.userId === candidate.userId) {
-          return '该 Gate 账户 UID 已被「CEX 接针」模块占用，请使用独立 Gate 子账户';
-        }
-      }
-      return null;
-    },
   });
   const gateConnector = createGateConnector({ credentials: gateAccount.credentials, market: gateMarket, ...(gateFetch ? { fetchImpl: gateFetch } : {}) });
 

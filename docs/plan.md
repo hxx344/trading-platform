@@ -25,7 +25,6 @@
 | 原生跨所套利与交易账户 | `oil` / 页面独立账户（`#/native-accounts`） | v0.144.0（独立账户页 v0.269.0） | 支持 Binance、Bybit、OKX、Variational、Hyperliquid（主盘与 `xyz:`）、Aster、Bitget、Gate、Lighter、Lighter RH 等多所手动/自动规则、金额梯度（v0.271.0）、1:1 股票/ETF 永续、资金费开平条件（v0.292.0）与持仓归属；交易账户集中管理于 `#/native-accounts`，多所真实账户首次开平仓仍待实测 | [native-spread.md](native-spread.md) |
 | CrossEx（KORU 等股对冲） | `crossExKoru`（默认开启；旧 `crossex` 已于 v0.214.0 移除） | v0.303.0（双盘口 v0.305.0、成交历史手续费与差价损失 v0.306.0） | 独立全仓模块（`#/crossex`，`crossex-koru.sqlite`），Gate 多 KORU 对 Binance/OKX 空同股永续，支持单次/分时限价 FOK 开平仓、专用 UID 锁、逐腿带仓调杠杆（v0.304.0）、Gate 普通/含 RPI 双盘口 SSE 对照与成交历史配对成本统计；实盘专户与成交回报待实测 | [crossex.md](crossex.md) |
 | DEX 价差（原 Var / Lighter 价差回归） | `varLighter`（默认开启，支持 `false` / `"external"`） | v0.80.0（v0.88.0 推广两腿、v0.90.0 独立 `dex` 进程） | 覆盖 Var、Lighter 主网、Lighter RH、Entropy、XYZ 等多场所价差采集、逐笔录制（含 Binance/Arcus 参考腿）、自适应套利、预测挂单（Maker）、下单测速、单边剥头皮与返佣对账凭证；支持 `"external"` 交由外部原型机托管 | [varlighter.md](varlighter.md)、[dexspread.md](dexspread.md) |
-| CEX 接针 | `cexWick`（默认免 API 观察模式，支持页面热录入或复用平台账户） | v0.259.0（替代原 `aster-wick`） | Gate + Bitget 并行远档挂单接针 + Binance 同步对冲，独立工作线程、L205 同账户防撞、Day-1 真实成交模拟盘与逐笔录制；实盘小额链路与双所 WS 保活待实测 | [cex-wick.md](cex-wick.md)、[cex-wick-recording.md](cex-wick-recording.md) |
 | 除息套利 | 无（页面常驻只读，实盘显式启用，`exdiv-arb.sqlite`） | v0.257.0（KORU/EWY 自动调仓 v0.302.0） | 路径 A（杠杆 ETF+正股）、路径 B（站内多空双空）、路径 C（Hyperliquid `xyz:`+Binance 1:1）机会监控、Shadow 模拟盘、双腿实盘与 KORU/EWY 仅 EWY 侧美股收盘前自动/手动单腿调仓 | [exdiv-arb.md](exdiv-arb.md) |
 | 期权 Greeks | `options`（及 Deribit IV 监控） | v0.11.0（M50 v0.99.0、M50+BTC 永续 v0.137.0） | G1/G2a–G2c、Deribit IV 监控、AI 方案与 M50 均线择边/同开 BTC 永续已发布；G1d 与 M50 实盘待用户实测 | [options.md](options.md) |
 | 资金费组合 | 无（页面开关，参数在 `fundingbook.sqlite`） | v0.105.0 | P1：多所多账户资金费套利的只读规划器与模拟盘（已结算资金费、安全距离求解与路径规划），默认不启用，不读账户、不下单；真实账户读取与执行后置 | [fundingbook.md](fundingbook.md) |
@@ -49,7 +48,8 @@
 | 可观测性与服务器状态 | 无（内建） | v0.75.0 | 四进程崩溃兜底与 `last-crash.json` 报告、依赖巡检、`GET /api/host` 负载/事件循环延迟与读索引 | [observability.md](observability.md) |
 | 从工作台导入与模块开关 | `disabledModules`（模块开关） | 导入 v0.2.0/v0.3.0；开关 v0.155.0 | 设置页经 root 导入助手导入原油、期权、行情监控与资产账本，并在模块不忙时动态开关已配置模块（配对导入已于 v0.244.0 移除） | [module-import.md](module-import.md)、[module-switch.md](module-switch.md) |
 | ASTER 保证金平衡、ADL 与双边拆单（已下线） | `pairs`（已下线，平滑忽略） | v0.1.0 | 已于 v0.244.0 整体下线，双边 GTX 拆单一并下线；`pairs`、`budget.adlReserve` 与三账户凭据平滑忽略，旧库表与 `aster-unwind.sqlite`/`samples.sqlite` 保留不读，回退版本 v0.243.1 | [pair-removal.md](pair-removal.md)、[archive/aster-pairs.md](archive/aster-pairs.md)、[archive/aster-unwind.md](archive/aster-unwind.md) |
-| Aster 接针（已下线） | `asterWick`（已下线） | v0.180.0 | 已于 v0.259.0 下线并由 CEX 接针（`cex-wick`）替代，路由 `#/aster-wick` 回落运行状态，回退版本 v0.258.2 | [archive/aster-wick.md](archive/aster-wick.md)、[cex-wick.md](cex-wick.md) |
+| CEX 接针（已下线） | `cexWick`（已下线，平滑忽略） | v0.259.0 | 已于 v0.322.0 彻底移除（旧 `config.json`/`secrets.json`/历史库平滑忽略，路由 `#/cex-wick*` 回落总览页，回退版本 v0.321.1） | [archive/cex-wick.md](archive/cex-wick.md)、[archive/cex-wick-recording.md](archive/cex-wick-recording.md) |
+| Aster 接针（已下线） | `asterWick`（已下线） | v0.180.0 | 已于 v0.259.0 下线，原替代模块 `cex-wick` 亦已于 v0.322.0 下线 | [archive/aster-wick.md](archive/aster-wick.md)、[archive/cex-wick.md](archive/cex-wick.md) |
 | Ondo 挂单奖励（已移除） | `ondo`（已移除，平滑忽略） | v0.60.0 | 已于 v0.212.0 移除（旧 `config.json`/`secrets.json`/`disabledModules` 残留键平滑忽略，回退版本 v0.211.1） | 已移除 |
 
 页面与地址见 [frontend.md](frontend.md)《页面一览》；回退到旧版本前要做的事见 [README](../README.md)《回退到旧版本》。下面第 1–7 节是第一阶段（ASTER）的方案与记录（第 3 节的目录树已含后续模块）；配对下线后其中关于配对的内容只作历史记录，项目形态、运行形态、导入助手与页面会话等条目仍适用于整个服务。

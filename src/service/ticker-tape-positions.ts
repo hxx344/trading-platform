@@ -123,7 +123,6 @@ export interface TickerHeldPositionSources {
   asset?: () => CachedHeldPositionsSnapshot | null | undefined;
   nativePortfolio?: () => NativePortfolioAccountsSnapshot | null | undefined;
   crossEx?: () => unknown;
-  cexWick?: () => unknown;
   exdivArb?: () => unknown;
   options?: () => { running(): unknown; state(): unknown } | null | undefined;
   oilPositions?: () => unknown;
@@ -223,27 +222,7 @@ export function collectHeldTickerSymbols(
     }
   }
 
-  // 4. CEX 接针（排除 shadow 模拟仓与已平仓；仅实盘模式或实际提取到实盘持仓才计为就绪）
-  const cexWickRaw = safeSync(sources.cexWick);
-  if (isObj(cexWickRaw) && strOrNull(cexWickRaw.status)) {
-    const topMode = strOrNull(cexWickRaw.mode) ?? 'shadow';
-    if (cexWickRaw.observeOnly !== true) {
-      if (topMode === 'live') ready = true;
-      const list = [
-        ...(Array.isArray(cexWickRaw.positions) ? cexWickRaw.positions : []),
-        ...(Array.isArray(cexWickRaw.attentionPositions) ? cexWickRaw.attentionPositions : []),
-      ];
-      for (const pos of list) {
-        if (!isObj(pos)) continue;
-        const mode = strOrNull(pos.mode) ?? topMode;
-        if (mode === 'shadow' || pos.status === 'closed') continue;
-        ready = true;
-        add(strOrNull(pos.symbol), strOrNull(pos.venue) ?? '');
-      }
-    }
-  }
-
-  // 5. 除息套利（排除 shadow 模拟仓与零仓腿；仅实盘账户已就绪或存在实盘活动持仓才计为就绪）
+  // 4. 除息套利（排除 shadow 模拟仓与零仓腿；仅实盘账户已就绪或存在实盘活动持仓才计为就绪）
   const exdivRaw = safeSync(sources.exdivArb);
   if (isObj(exdivRaw) && Array.isArray(exdivRaw.positions)) {
     const settingsObj = isObj(exdivRaw.settings) ? exdivRaw.settings : null;

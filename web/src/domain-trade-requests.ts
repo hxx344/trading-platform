@@ -2,9 +2,9 @@ import type { TradeRequestDomain, TradeRequestResolution } from '../../src/trade
 import { newRequestId } from './shared/request-ids.ts';
 import { readTradeRequest as readSharedTradeRequest } from './shared/trade-request-client.ts';
 
-// The retired ASTER pairs' `aster-gtx` domain is gone (docs/pair-removal.md): its session key is never read again, so a
-// leftover original there is dropped with the tab and blocks nothing.
-type Domain = Extract<TradeRequestDomain, 'cex-wick' | 'apyx' | 'options' | 'mev' | 'exdiv-arb' | 'crossex'>;
+// The retired ASTER pairs' `aster-gtx` and retired `cex-wick` domains are gone: their session keys are never read again,
+// so any leftover original there is dropped with the tab and blocks nothing.
+type Domain = Extract<TradeRequestDomain, 'apyx' | 'options' | 'mev' | 'exdiv-arb' | 'crossex'>;
 export type PendingDomainRequest = {
   operation: string; requestId: string; stopTarget?: string; retained?: boolean; volatile?: boolean;
   sessionScope?: string;

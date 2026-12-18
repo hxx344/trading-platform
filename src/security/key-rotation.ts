@@ -18,6 +18,13 @@ const SETTING_API_CYCLE = 'key_rotation_api_cycle_days';
 const SETTING_WALLET_CYCLE = 'key_rotation_wallet_cycle_days';
 const MANUAL_PREFIX = 'manual:';
 const MAX_MANUAL_ENTRIES = 64;
+/** 已下线模块的自动发现密钥编号：保留 SQLite 历史行支持无损回滚，但对外视图与到期提醒静默隐藏。 */
+const RETIRED_AUTO_KEY_IDS = new Set([
+  'secrets:cex-wick:gate',
+  'secrets:cex-wick:bitget',
+  'secrets:cex-wick:binance',
+  'file:cex-wick-accounts.json',
+]);
 const CONTROL_RE = /[\u0000-\u001f\u007f]/;
 const FORBIDDEN_SECRET_RE = /\b(?:0x[0-9a-fA-F]{64}|tpr_[A-Za-z0-9_-]{16,}|tps_[A-Za-z0-9_-]{16,}|bot\d{5,16}:[A-Za-z0-9_-]{8,})\b/;
 
@@ -165,7 +172,7 @@ export function createKeyRotationTracker(
   function syncDiscovered(items: readonly DiscoveredKeyMetadata[]): void {
     const at = now();
     for (const item of items) {
-      if (!item.id || item.id.startsWith(MANUAL_PREFIX)) continue;
+      if (!item.id || item.id.startsWith(MANUAL_PREFIX) || RETIRED_AUTO_KEY_IDS.has(item.id)) continue;
       const existing = selectById.get(item.id);
       const safeLabel = redactAuditText(item.label, 80);
       const safeSource = redactAuditText(item.source, 64);
@@ -232,7 +239,7 @@ export function createKeyRotationTracker(
   function view(): KeyRotationView {
     refreshDiscovery();
     const at = now();
-    const rows = selectAll.all().map(mapRotationRow);
+    const rows = selectAll.all().map(mapRotationRow).filter(row => !RETIRED_AUTO_KEY_IDS.has(row.id));
     const items = rows.map(row => buildItem(row, at));
     items.sort((a, b) => Number(b.overdue) - Number(a.overdue)
       || Number(b.warnSoon) - Number(a.warnSoon)
@@ -258,6 +265,9 @@ export function createKeyRotationTracker(
       refreshDiscovery(true);
       if (typeof id !== 'string' || !id.trim()) {
         throw new ContractError(400, 'invalid_id', '缺少有效的凭据条目编号');
+      }
+      if (RETIRED_AUTO_KEY_IDS.has(id)) {
+        throw new ContractError(404, 'key_rotation_unknown', '未找到对应的密钥/钱包轮换条目');
       }
       const existingRaw = selectById.get(id);
       if (!existingRaw) throw new ContractError(404, 'key_rotation_unknown', '未找到对应的密钥/钱包轮换条目');
@@ -319,7 +329,7 @@ export function createKeyRotationTracker(
     dueReminders(send?: (text: string) => void): string[] {
       refreshDiscovery(true);
       const at = now();
-      const rows = selectAll.all().map(mapRotationRow);
+      const rows = selectAll.all().map(mapRotationRow).filter(row => !RETIRED_AUTO_KEY_IDS.has(row.id));
       const texts: string[] = [];
       for (const row of rows) {
         const cycleMs = row.cycle_days * DAY_MS;

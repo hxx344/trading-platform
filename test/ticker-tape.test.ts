@@ -629,10 +629,9 @@ test('normalizeHeldTickerSymbol 与 collectHeldTickerSymbols 正确归一并过�
   assert.equal(normalizeHeldTickerSymbol('USDCUSDT', 'binance'), null);
   assert.equal(normalizeHeldTickerSymbol('ASTER:AI:CONTRACT', 'aster'), null);
 
-  // 未配置实盘的常驻 exdivArb 与 shadow 模式 cexWick 不得误把 sourcesReady 置为 true（P1-3）
+  // 未配置实盘的常驻 exdivArb 不得误把 sourcesReady 置为 true（P1-3）
   const notReady = collectHeldTickerSymbols({
     asset: () => ({ ready: false, positions: [] }),
-    cexWick: () => ({ status: 'stopped', mode: 'shadow', observeOnly: false, positions: [], attentionPositions: [] }),
     exdivArb: () => ({ liveReady: false, positions: [] }),
   }, BASE_NOW);
   assert.deepEqual(notReady, { symbols: [], ready: false });
@@ -675,19 +674,6 @@ test('normalizeHeldTickerSymbol 与 collectHeldTickerSymbols 正确归一并过�
       ],
     } as unknown as NativePortfolioAccountsSnapshot),
     crossEx: () => ({ configured: true, owned: { GATE: '10', BINANCE: '-10', OKX: '0' } }),
-    cexWick: () => ({
-      status: 'running',
-      mode: 'live',
-      observeOnly: false,
-      positions: [
-        { symbol: 'WIFUSDT', venue: 'gate', mode: 'live', status: 'open' },
-        { symbol: 'SHADOWUSDT', venue: 'gate', mode: 'shadow', status: 'open' },
-        { symbol: 'CLOSEDUSDT', venue: 'gate', mode: 'live', status: 'closed' },
-      ],
-      attentionPositions: [
-        { symbol: 'SUIUSDT', venue: 'bitget', mode: 'live', status: 'attention' },
-      ],
-    }),
     exdivArb: () => ({
       liveReady: true,
       positions: [
@@ -729,7 +715,7 @@ test('normalizeHeldTickerSymbol 与 collectHeldTickerSymbols 正确归一并过�
   }, now);
 
   assert.equal(collected.ready, true);
-  assert.deepEqual(collected.symbols, ['AMD', 'NVDA', 'HYPE', 'KORU', 'WIF', 'SUI', 'TSLL', 'TSLA', 'BTC', 'CL', 'STRC', 'MSTR']);
+  assert.deepEqual(collected.symbols, ['AMD', 'NVDA', 'HYPE', 'KORU', 'TSLL', 'TSLA', 'BTC', 'CL', 'STRC', 'MSTR']);
   assert.ok(!collected.symbols.includes('AMDSTOCK'));
 });
 

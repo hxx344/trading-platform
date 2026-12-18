@@ -30,7 +30,6 @@ const DYNAMIC_CREDENTIAL_FILES: readonly { file: string; id: string; kind: 'api_
   { file: 'hl-xyz-account.json', id: 'file:hl-xyz-account.json', kind: 'hot_wallet', label: 'Hyperliquid XYZ Agent 签名钱包' },
   { file: 'lighter-account.json', id: 'file:lighter-account.json', kind: 'api_key', label: 'Lighter 主网交易凭据' },
   { file: 'rh-lighter-account.json', id: 'file:rh-lighter-account.json', kind: 'api_key', label: 'Lighter RH 交易凭据' },
-  { file: 'cex-wick-accounts.json', id: 'file:cex-wick-accounts.json', kind: 'api_key', label: 'CEX 接针动态交易所凭据' },
   { file: 'exdiv-arb-accounts.json', id: 'file:exdiv-arb-accounts.json', kind: 'api_key', label: '除息套利动态交易所凭据' },
 ];
 
@@ -109,33 +108,6 @@ export function discoverRuntimeKeyMetadata({
       id: 'secrets:options:bybit',
       kind: 'api_key',
       label: '期权 Bybit API Key',
-      source: 'secrets.json',
-      createdAt: secretsMtime,
-    });
-  }
-  if (secrets?.cexWickGate) {
-    discovered.push({
-      id: 'secrets:cex-wick:gate',
-      kind: 'api_key',
-      label: 'CEX 接针 Gate API Key',
-      source: 'secrets.json',
-      createdAt: secretsMtime,
-    });
-  }
-  if (secrets?.cexWickBitget) {
-    discovered.push({
-      id: 'secrets:cex-wick:bitget',
-      kind: 'api_key',
-      label: 'CEX 接针 Bitget API Key',
-      source: 'secrets.json',
-      createdAt: secretsMtime,
-    });
-  }
-  if (secrets?.cexWickBinance) {
-    discovered.push({
-      id: 'secrets:cex-wick:binance',
-      kind: 'api_key',
-      label: 'CEX 接针 Binance API Key',
       source: 'secrets.json',
       createdAt: secretsMtime,
     });

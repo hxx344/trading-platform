@@ -106,7 +106,6 @@
 | 交易中心 | CrossEx | `#/crossex` | 服务开启 CrossEx（`modules.crossExKoru`，默认开启，可在模块开关停用） | 《CrossEx 分时等股对冲（R3，回滚 v0.302.1）》，做法见 [crossex.md](crossex.md) |
 | 交易中心 | 交易账户 | `#/native-accounts`（聚焦单所 `#/native-accounts/<venue>`） | 总是显示 | 《交易账户独立模块与原生跨所页精简（`#/native-accounts`，v0.269.0，R3，回滚版本 v0.268.0）》 |
 | 交易中心 | DEX 价差 | `#/varlighter`，子页 `#/varlighter/ready`（实盘）、`#/varlighter/settings`（设置）、`#/varlighter/arb`（自适应套利）、`#/varlighter/maker`（预测挂单）、`#/varlighter/order-bench`（下单测速）、`#/varlighter/accounts`（资产，v0.249.0）；v0.237.0 起其余旧子页地址回到总览 | 服务开启该模块（`modules.varlighter`，默认开启，`"varLighter": false` 或 `"external"` 关闭） | 《DEX 价差页》（以最上面三条「v0.249.0 资产」「v0.238.0 恢复」「v0.237.0 精简」为准，下面各条是历史做法），内容见 [varlighter.md](varlighter.md) 第 10 节、[dexspread.md](dexspread.md) 第 10–49 节 |
-| 交易中心 | CEX 接针 | `#/cex-wick`，子页 `#/cex-wick/universe`（选币与挂单网）、`#/cex-wick/settings`（参数与风控）、`#/cex-wick/history`（历史与录制）；原 `#/aster-wick` 回落运行状态 | 启用 CEX 接针（`modules.cexWick`，默认开启；未配置账户时进入免 API 观察模式，仅凭据损坏或存在未结清实盘账本时展示接入/恢复向导） | 《CEX 接针页（`#/cex-wick`，v0.259.0，R3，回滚版本 v0.258.2）》，内容见 [cex-wick.md](cex-wick.md) |
 | 交易中心 | 除息套利 | `#/exdiv-arb`，子页 `#/exdiv-arb/desk`、`#/exdiv-arb/positions`、`#/exdiv-arb/settings` | 启用除息套利（`modules.exdivArb`，默认开启；常驻只读监控，实盘需显式切换并录入/复用账户） | 《除息套利页（`#/exdiv-arb`，R3，回滚版本 v0.256.0）》，内容见 [exdiv-arb.md](exdiv-arb.md) |
 | 策略与风险 | 资金费组合 | `#/fundingbook`，子页 `#/fundingbook/plan`、`#/fundingbook/paper`、`#/fundingbook/settings` | 启用资金费组合（`modules.fundingbook`，默认显示入口但策略关闭，在本页设置里打开） | 《资金费组合页》，内容见 [fundingbook.md](fundingbook.md) |
 | 策略与风险 | 资金费套利 | `#/funding-arb`（单币详情 `#/funding-arb/<crypto\|equity>/<SYMBOL>`） | 命令行入口默认启用（`modules.fundingArb` 为真时显示） | 《跨所资金费套利监控页（`#/funding-arb`，R2，回滚版本 v0.287.1）》，做法见 [funding-arb.md](funding-arb.md) |
@@ -1444,7 +1443,9 @@ DEX 价差详情在采集缺口处断开价差、基线和入场带。图形限�
 - **回滚**：`sudo bash install.sh --version v0.256.0`（不修改 `config.json`、`secrets.json` 与 `executor-live.sqlite`；独立库 `exdiv-arb.sqlite` 与 600 凭据文件留存磁盘且旧版不读）。
 - **KORU 实物穿透监控与 EWY 实盘单腿调仓（R3，回滚版本 v0.301.0）**：在「机会榜与日历」页签顶部的「KORU 实物穿透监控（2026-12-29）」卡片中展示 4 格响应式指标（`1040px` 转 2 列、`640px` 转 1 列，样式收敛在 `exdiv-arb.css` `.exdiv-koru-*`，零内联 `style=`）与自动调仓状态条（开/关、今日结果、实仓交叉核对摘要）；提供「预览 EWY 调仓」（仅实盘模式单笔持仓可用，20 秒本地倒计时确认框展示双腿指数价、本地/币安实仓、可用保证金、拆单计划与护栏截断/警示，预览 30s / 提交 60s 独立超时并在设置、配置或持仓修订变化及失败时自动作废）与折叠式「自动调仓设置」（含 L089 `commit` 单调修订防倒灌、保存期编辑保护与 `expectedRevision` 冲突重载）；「双腿预览与自动规则」页签补充「分批冷却（秒）」字段；「持仓、任务与核对」页签执行流水标题为「最近执行流水」且合并全部在途/异常任务，区分「EWY 调仓」，并为无未决异常任务的实盘待核对持仓提供「按币安实仓同步并恢复」操作。离线替身 `scripts/dev-exdiv-arb.ts` 预置 `KORU.csv`、币安实仓/余额替身与 live KORU/EWY 样例持仓。详见 [exdiv-arb.md](exdiv-arb.md)。
 
-## CEX 接针页（`#/cex-wick`，v0.259.0，R3，回滚版本 v0.258.2）
+## CEX 接针页（`#/cex-wick`，v0.259.0，R3，已于 v0.322.0 下线归档）
+
+> `v0.322.0` 起已彻底下线并归档至 [docs/archive/cex-wick.md](archive/cex-wick.md)，旧 `#/cex-wick*` 路由回落至默认总览驾驶舱页；以下为历史记录。
 
 - **对照与定位**：工作台无同功能页面；替代原 `#/aster-wick` 页面，沿用 `.vl-page`、`.vl-tabs`、`.panel`、`StateViews.tsx`、`use-live-resource.ts`、`DomainTradeRecovery.tsx`、`EquityChart`（`SvgPlot`）与设计令牌，专属样式位于 `web/src/styles.css` 中的 `.cw-*` 小节（1080px 与 640px 响应式断点，宽表 `.table-wrap` 内部横向滚动），零内联 `style=` 与 `<script>`。归属左侧栏「交易中心」工作区，总是显示；未配置账户时渲染多所接入向导（`web/src/CexWickSetup.tsx`），激活后即时切换 4 页签控制台。
 - **多所向导与页面结构（`web/src/CexWickPage.tsx` / `web/src/CexWickSetup.tsx` / `web/src/cex-wick-form.ts`）**：

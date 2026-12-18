@@ -49,7 +49,7 @@ test('旧版完整配置照常解析：pairs 与 budget.adlReserve 静默忽略�
 
 test('只有 pairs、没有任何模块的旧配置可以启动；密钥文件里的配对账户照常载入、原样保留', () => {
   const config = parseServiceConfig({ secretsFile, pairs: PAIRS.slice(0, 1) });
-  assert.deepEqual([config.oil, config.options, config.monitor, config.asset, config.cexWick, config.mev], [undefined, undefined, undefined, undefined, undefined, undefined]);
+  assert.deepEqual([config.oil, config.options, config.monitor, config.asset, config.mev], [undefined, undefined, undefined, undefined, undefined]);
   assert.deepEqual(activeConfig(config), config);
   const secrets = loadServiceSecrets(config, reads({ accounts: pairSecrets, feishu: null }));
   assert.deepEqual([...secrets.accounts.keys()], ['main', 'a', 'b']);
@@ -82,33 +82,36 @@ test('budget.limitPerMinute 默认 1200，须为 100 至 IP 上限的整数', ()
   assert.throws(() => parseServiceConfig({ secretsFile, budget: { limitPerMinute: 99, adlReserve: 0 } }), /每分钟请求权重上限/, '旧字段不放宽上限的检查');
 });
 
-test('旧版 asterWick、disabledModules[asterWick] 与 secrets.asterWickBinance 宽容接受并忽略，不影响新服务启动与 cexWick 配置', () => {
+test('旧版 asterWick、cexWick、disabledModules 与对应旧密钥宽容接受并忽略，不影响新服务启动', () => {
   const legacyWick = parseServiceConfig({
     secretsFile,
     oil: OIL,
     asterWick: { asterAccount: 'wick', binanceSource: 'dedicated', anythingElse: true },
-    disabledModules: ['asterWick', 'aster-wick'],
+    cexWick: { gate: { source: 'dedicated', accountId: 'g-1' }, bitget: { source: 'platform' }, binanceSource: 'oil', extraLegacyField: 123 },
+    disabledModules: ['asterWick', 'aster-wick', 'cexWick', 'cex-wick'],
   });
-  assert.equal(legacyWick.cexWick, undefined);
   assert.equal(legacyWick.disabledModules, undefined);
   assert.equal(Object.hasOwn(legacyWick, 'asterWick'), false);
+  assert.equal(Object.hasOwn(legacyWick, 'cexWick'), false);
   assert.equal(Object.hasOwn(legacyWick, 'retiredAsterWick'), false);
 
   const secretsWithLegacy = loadServiceSecrets(legacyWick, reads({
     accounts: { main: MAIN },
     binance,
     asterWickBinance: { apiKey: KEY, apiSecret: SECRET },
+    cexWickBinance: { apiKey: KEY, apiSecret: SECRET },
+    cexWickGate: { apiKey: KEY, apiSecret: SECRET },
+    cexWickBitget: { apiKey: KEY, apiSecret: SECRET, passphrase: 'p' },
   }));
   assert.equal(secretsWithLegacy.accounts.size, 1);
+  assert.deepEqual(secretsWithLegacy.exchanges?.get('binance'), binance);
 
-  const cexCfg = parseServiceConfig({
+  // 即使只有旧 cexWick 配置块且没有任何有效模块，旧服务器升级后仍可正常启动
+  const onlyLegacyCex = parseServiceConfig({
     secretsFile,
-    oil: OIL,
-    cexWick: { gate: { source: 'dedicated', accountId: 'g-1' }, bitget: { source: 'platform' }, binanceSource: 'oil' },
+    cexWick: { gate: { source: 'dedicated' }, badNested: [null, 'ignored'] },
   });
-  assert.equal(cexCfg.cexWick?.gate?.accountId, 'g-1');
-  assert.equal(cexCfg.cexWick?.bitget?.source, 'platform');
-  assert.equal(cexCfg.cexWick?.binanceSource, 'oil');
+  assert.deepEqual(Object.keys(onlyLegacyCex).sort(), ['budget', 'host', 'port', 'secretsFile']);
 });
 
 test('旧版 notify.sqlite 里已下线配对告警类别的开关行：读时忽略、原样保留，不能再保存', () => {
@@ -168,7 +171,7 @@ test('formatConfigSummary：精简单行摘要，不含模块细项与已下线�
   const line = formatConfigSummary(full, { accountCount: 3, feishu: true, password: true, assetCount: 144 });
   assert.equal(
     line,
-    '配置有效：3 个账户，端口 4720，飞书已配置，监听 127.0.0.1 与 [2001:db8::1]，登录密码已设置，页面 144 个文件，模块：原油、期权、CEX 接针、MEV、巡检心跳，DEX 待机，已关闭：行情监控、资产账本',
+    '配置有效：3 个账户，端口 4720，飞书已配置，监听 127.0.0.1 与 [2001:db8::1]，登录密码已设置，页面 144 个文件，模块：原油、期权、MEV、巡检心跳，DEX 待机，已关闭：行情监控、资产账本',
   );
   assert.ok(line.length < 200, `摘要长度 ${line.length} 应远低于 update-helper 300 字符上限`);
   assert.doesNotMatch(line, /ASTER 配对已下线|流通股|凭据版本|最大亏损上限/);

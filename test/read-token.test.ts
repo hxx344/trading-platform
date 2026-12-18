@@ -9,7 +9,7 @@ import { closeServer, listenServer, loginCookie } from './helpers/http-server.ts
 import { makeTempDir, removeTempDir, withTempDir } from './helpers/temp-dir.ts';
 import { CONTROL_HEADER, EXECUTION_HEADER, LEGACY_UPDATE_HEADER } from '../src/http-public.ts';
 import { LoginThrottle } from '../src/login-password.ts';
-import { READ_SCOPES, READ_TOKEN_BULK_PER_MINUTE, READ_TOKEN_BULK_ROUTES, READ_TOKEN_CONCURRENT, READ_TOKEN_FILE, READ_TOKEN_MAX, READ_TOKEN_PER_MINUTE, READ_TOKEN_ROUTES, READ_TOKEN_TOTAL_CONCURRENT, READ_TOKEN_TTL_MS, createReadTokens, readTokenAllows, readTokenApyxExecView, readTokenApyxFlashLoopView, readTokenAssetPositionsView, readTokenCapYtView, readTokenCexWickStateView, readTokenCrossExStateView, readTokenCrowdSecView, readTokenExDivStateView, readTokenFundingArbBackfillView, readTokenFundingArbDetailView, readTokenFundingArbStateView, readTokenHostView, readTokenScope, readTokenSystemStatus, readTokenTokenRegimeDetailView, type ReadScope } from '../src/read-token.ts';
+import { READ_SCOPES, READ_TOKEN_BULK_PER_MINUTE, READ_TOKEN_BULK_ROUTES, READ_TOKEN_CONCURRENT, READ_TOKEN_FILE, READ_TOKEN_MAX, READ_TOKEN_PER_MINUTE, READ_TOKEN_ROUTES, READ_TOKEN_TOTAL_CONCURRENT, READ_TOKEN_TTL_MS, createReadTokens, readTokenAllows, readTokenApyxExecView, readTokenApyxFlashLoopView, readTokenAssetPositionsView, readTokenCapYtView, readTokenCrossExStateView, readTokenCrowdSecView, readTokenExDivStateView, readTokenFundingArbBackfillView, readTokenFundingArbDetailView, readTokenFundingArbStateView, readTokenHostView, readTokenScope, readTokenSystemStatus, readTokenTokenRegimeDetailView, type ReadScope } from '../src/read-token.ts';
 import { ASSET_DB_FILE, openAssetDb } from '../src/asset/db.ts';
 import { CREDENTIAL_KEY_FILE } from '../src/asset/credentials.ts';
 import { createAssetStore } from '../src/asset/store.ts';
@@ -112,7 +112,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
       ...['goldoil', 'hynix', 'native-spread', 'oil', 'options'].map(module => `../src/${module}/module-http.ts`),
       '../src/options/iv-http.ts',
       '../src/crossex/module.ts',
-      ...['apyx', 'asset', 'cap-yt', 'cex-wick', 'dex', 'exdiv-arb', 'funding-arb', 'fundingbook', 'mev', 'monitor', 'token-regime'].map(module => `../src/${module}/http.ts`),
+      ...['apyx', 'asset', 'cap-yt', 'dex', 'exdiv-arb', 'funding-arb', 'fundingbook', 'mev', 'monitor', 'token-regime'].map(module => `../src/${module}/http.ts`),
       '../src/service/funding-ranking.ts', '../src/service/news.ts', '../src/service/var-screener.ts', '../src/service/observer-http.ts',
       '../src/daily-report/http.ts',
       '../src/replay/http.ts',
@@ -237,8 +237,10 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     assert.equal(readTokenScope(new URL('/api/apyx/flash-loop/state', 'http://x')), 'portfolio');
     assert.equal(readTokenAllows(new URL('/api/apyx/exec/history', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/apyx/flash-loop/history', 'http://x')), false);
-    assert.equal(readTokenScope(new URL('/api/cex-wick/state', 'http://x')), 'portfolio');
-    assert.equal(readTokenAllows(new URL('/api/cex-wick/universe', 'http://x')), false);
+    // Retired cex-wick endpoints are permanently off the read-token whitelist.
+    for (const retiredWick of ['/api/cex-wick/state', '/api/cex-wick/universe', '/api/cex-wick/history', '/api/cex-wick/telemetry']) {
+      assert.equal(readTokenAllows(new URL(retiredWick, 'http://x')), false, retiredWick);
+    }
     assert.equal(readTokenAllows(new URL('/api/daily-report', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/daily-report/reports/0123456789abcdef', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/monitor/perpetual/crossex-settings', 'http://x')), false);
@@ -1721,7 +1723,7 @@ test('只读令牌：拆分模式旧更新交接（CONTROL_HEADER=1）即使 >=4
   }
 }));
 
-test('只读令牌：全模块新增白名单投影（CrowdSec/CrossEx/ExDiv/CapYT/FundingArb/TokenRegime/Apyx/CexWick）彻底剥离未知字段、敏感原值、确认令牌与私有引用', () => {
+test('只读令牌：全模块新增白名单投影（CrowdSec/CrossEx/ExDiv/CapYT/FundingArb/TokenRegime/Apyx）彻底剥离未知字段、敏感原值、确认令牌与私有引用', () => {
   const redactor = createRedactor(Buffer.alloc(32, 0x5a));
   const PRIVATE_SECRET = 'SECRET-UNEXPECTED-TOKEN-XYZ';
   const CHECK = (name: string, projected: unknown, forbidden: readonly string[]) => {
@@ -2005,23 +2007,4 @@ test('只读令牌：全模块新增白名单投影（CrowdSec/CrossEx/ExDiv/Cap
     unlocks: [],
     extra: PRIVATE_SECRET,
   } as never), ['secret-eth-rpc.internal', 'secret-builder.internal', 'eth-private.rpc.internal', 'ws-private.rpc.internal', 'bn-fl-888', 'expectedCodeHash', 'codeHashActual', 'adapterAddress', 'pendingOwner']);
-
-  // 8) CexWick state: confirmToken & raw venue accountName/accountId masked/stripped
-  CHECK('cex-wick-state', readTokenCexWickStateView({
-    observeOnly: false, mode: 'live', status: 'running', configRevision: 1, haltReason: null, pauseReason: null,
-    wsOutageGuarded: false, marginGuarded: false,
-    account: { gateSource: 'dedicated', bitgetSource: 'platform', binanceSource: 'oil', gateAccountName: 'PRIV-GATE-NAME', bitgetAccountName: 'PRIV-BG-NAME' },
-    venues: {
-      gate: { venue: 'gate', configured: true, liveReady: true, enabled: true, accountId: 'gate-uid-777', accountName: 'PRIV-GATE-ACCT', source: 'dedicated', availableUsd: 1000, marginUsd: 100, freeRatio: 0.9, balanceUpdatedAt: 1, streamHealthy: true, wsOutageGuarded: false, marginGuarded: false, publicFeedHealth: {}, privateStreamHealth: {}, activeOrders: 0, activeOrderNotionalUsd: 0, openPositions: 0, dailyStats: {}, budgetSummary: {}, pausedReason: null },
-      bitget: { venue: 'bitget', configured: true, liveReady: true, enabled: true, accountId: 'bg-uid-888', accountName: 'PRIV-BG-ACCT', source: 'platform', availableUsd: 1000, marginUsd: 100, freeRatio: 0.9, balanceUpdatedAt: 1, streamHealthy: true, wsOutageGuarded: false, marginGuarded: false, publicFeedHealth: {}, privateStreamHealth: {}, activeOrders: 0, activeOrderNotionalUsd: 0, openPositions: 0, dailyStats: {}, budgetSummary: {}, pausedReason: null },
-    },
-    setup: {
-      stage: 'ready', managed: true, observeOnly: false, liveReady: true, confirmToken: 'CONFIRM-TOKEN-SECRET-999',
-      gate: { configured: true, source: 'dedicated', accountId: 'gate-uid-777', masked: '***777' },
-      bitget: { configured: true, source: 'platform', accountId: 'bg-uid-888', masked: '***888' },
-      binanceSource: 'oil', binanceAccountMode: 'hedge', engineHalted: false, error: null, updatedAt: 1,
-    },
-    positions: [], attentionPositions: [], activeQuotes: [], updatedAt: 1,
-    extra: PRIVATE_SECRET,
-  } as never), ['CONFIRM-TOKEN-SECRET-999', 'PRIV-GATE-NAME', 'PRIV-BG-NAME', 'PRIV-GATE-ACCT', 'PRIV-BG-ACCT', 'gate-uid-777', 'bg-uid-888', '***777', '***888']);
 });

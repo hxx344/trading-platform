@@ -125,7 +125,7 @@
 | P2 | `src/cap-yt/alerts.ts` | `alert-hysteresis.ts`（`createAlertHysteresis`） | **已完成** | 全部 6 条阈值告警规则统一复用 `createAlertHysteresis`，保持 `CapYtAlertRuleState` 持久化快照与 L228 `evidenceComplete` 守卫（`pt_buy_window`） |
 | P2 | `src/funding-arb/alerts.ts` | `alert-hysteresis.ts`（`createAlertHysteresis`） | **已完成（2d 价差规则）** | 2d 节自选开/平仓价差规则（`watch:open` / `watch:close`）迁至 `createAlertHysteresis`（`sourceAvailable: !row.book.ratioGuarded`），保持 `StoredAlertRuleState` 快照兼容；1/2a/2b/2c 节因含严格 `<`、90s 断档重置、回滚兼容 `flipCount` 与 L230 多候选逻辑，保持原专用实现 |
 | P2 | `src/varlighter/margin-guardian.ts` | `alert-hysteresis.ts` | 待后续波次 | 含多级强平保护与杠杆动作耦合，留待专项验证后迁移 |
-| P2 | `src/cex-wick/engine.ts`、`src/crossex/engine.ts`、`src/exdiv-arb/engine.ts` | `safety-primitives.ts`（`CommandOutbox`、`BrandedUnits`） | 待后续波次 | 涉及实盘状态机持久化格式，留待独立 R3 专项迁移 |
+| P2 | `src/crossex/engine.ts`、`src/exdiv-arb/engine.ts` | `safety-primitives.ts`（`CommandOutbox`、`BrandedUnits`） | 待后续波次 | 涉及实盘状态机持久化格式，留待独立 R3 专项迁移 |
 | P2 | `src/dual-leg/market-reader.ts`、`src/apyx/flash-loop-watcher.ts`、`src/varlighter/recorder.ts` | `safety-primitives.ts`（`HighWaterGuard`） | 待后续波次 | 留待后续波次统一接入 |
 | P3 | `src/store.ts`（`executor-live.sqlite`） | 仅在独立 R3 专项评审并验证相邻正式包双向接管后接入 | **禁止触碰** | Wave 4 严格零触碰主执行库 |
 

@@ -57,10 +57,6 @@ export interface DailyReportWiringInput {
   optionsIv?: {
     view(currency: 'BTC' | 'ETH', window: '30d' | '90d' | '180d' | '365d'): unknown;
   } | null;
-  cexWick?: {
-    state(): unknown;
-    telemetry?: () => Promise<unknown> | unknown;
-  } | null;
   crossEx?: {
     state(): unknown;
   } | null;
@@ -1060,93 +1056,6 @@ export function buildDailyReportCollectors(input: DailyReportWiringInput): Daily
         };
       }
       return Object.keys(out).length ? out : null;
-    };
-  }
-
-  if (input.cexWick) {
-    collectors.cexWick = async () => {
-      const state = safeCall(() => input.cexWick!.state());
-      if (!isObj(state)) return null;
-      const setup = isObj(state.setup) ? state.setup : null;
-      if (typeof state.status !== 'string') {
-        if (!setup || setup.stage === 'none' || (setup.observeOnly === true && setup.stage === 'starting' && !cleanText(setup.error))) return null;
-        return {
-          _degraded: true,
-          stage: strOrNull(setup.stage),
-          error: cleanText(setup.error),
-        };
-      }
-      const setupError = setup ? cleanText(setup.error) : null;
-      if (state.observeOnly === true && state.status === 'stopped' && !setupError) {
-        const todayShadow = isObj(state.todayStats) && isObj(state.todayStats.shadow) ? state.todayStats.shadow : null;
-        const todayLive = isObj(state.todayStats) && isObj(state.todayStats.live) ? state.todayStats.live : null;
-        const shadowTrades = typeof todayShadow?.trades === 'number' ? todayShadow.trades : 0;
-        const liveTrades = typeof todayLive?.trades === 'number' ? todayLive.trades : 0;
-        const recoveryKind = isObj(state.recoveryNotice) ? strOrNull(state.recoveryNotice.kind) : null;
-        if (shadowTrades === 0 && liveTrades === 0 && recoveryKind !== 'blocked') return null;
-      }
-      const positions = Array.isArray(state.positions) ? state.positions.filter(isObj) : [];
-      const attentionPositions = Array.isArray(state.attentionPositions) ? state.attentionPositions.filter(isObj) : [];
-      let telemetrySummary: Record<string, unknown> | null = null;
-      if (input.cexWick!.telemetry) {
-        try {
-          const tel = await Promise.resolve(input.cexWick!.telemetry());
-          if (isObj(tel)) {
-            telemetrySummary = {
-              hours: numOrNull(tel.hours),
-              hedgeCount: numOrNull(tel.hedgeCount),
-              avgSlipBps: numOrNull(tel.avgSlipBps),
-              avgAdverseSelectionBps: numOrNull(tel.avgAdverseSelectionBps),
-              p90RoundTripMs: numOrNull(tel.p90RoundTripMs),
-              gtxRejectCount: numOrNull(tel.gtxRejectCount),
-              wsOutageCount: numOrNull(tel.wsOutageCount),
-            };
-          }
-        } catch { /* non-fatal */ }
-      }
-      const rawVenues = isObj(state.venues) ? state.venues : null;
-      const venuesProjected = rawVenues ? Object.fromEntries(
-        Object.entries(rawVenues).slice(0, 4).map(([k, v]) => [
-          k,
-          isObj(v) ? {
-            configured: boolOrNull(v.configured),
-            liveReady: boolOrNull(v.liveReady),
-            enabled: boolOrNull(v.enabled),
-            streamHealthy: boolOrNull(v.streamHealthy),
-            wsOutageGuarded: boolOrNull(v.wsOutageGuarded),
-            marginGuarded: boolOrNull(v.marginGuarded),
-            activeOrders: numOrNull(v.activeOrders),
-            openPositions: numOrNull(v.openPositions),
-            availableUsd: numOrNull(v.availableUsd),
-            freeRatio: numOrNull(v.freeRatio),
-            pausedReason: cleanText(v.pausedReason, 100),
-          } : null,
-        ]),
-      ) : null;
-      return {
-        status: state.status,
-        mode: strOrNull(state.mode),
-        haltReason: faultText(state.haltReason),
-        pauseReason: faultText(state.pauseReason),
-        marginGuarded: boolOrNull(state.marginGuarded),
-        wsOutageGuarded: boolOrNull(state.wsOutageGuarded),
-        openPositionCount: positions.length,
-        attentionPositionCount: attentionPositions.length,
-        attentionPositions: attentionPositions.slice(0, 5).map(p => ({
-          venue: strOrNull(p.venue),
-          symbol: strOrNull(p.symbol),
-          mode: strOrNull(p.mode),
-          status: strOrNull(p.status),
-          residualQty: strOrNull(p.residualQty),
-          attentionReason: cleanText(p.attentionReason, 120),
-        })),
-        venues: venuesProjected,
-        exposure: isObj(state.exposure) ? state.exposure : null,
-        todayStats: isObj(state.todayStats) ? state.todayStats : null,
-        liveTodayStats: isObj(state.liveTodayStats) ? state.liveTodayStats : null,
-        ...(telemetrySummary ? { telemetry: telemetrySummary } : {}),
-        setupError,
-      };
     };
   }
 

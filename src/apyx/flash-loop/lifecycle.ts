@@ -193,7 +193,7 @@ export function preemptInFlightLiveTestOpens(eng: FlashLoopEngineHost): {
   };
 }
 
-/** 供 CoW ApyxExecEngine、native-spread 与 cex-wick L205 双向防撞使用（P1-7 加固）。 */
+/** 供 CoW ApyxExecEngine 与 native-spread L205 双向防撞使用（P1-7 加固）。 */
 export function busySymbols(eng: FlashLoopEngineHost): ReadonlySet<string> {
   if (eng.busy().length > 0 && eng.hedgeActiveForCurrentConfig('live')) {
     return new Set([APYX_HEDGE_SYMBOL]);

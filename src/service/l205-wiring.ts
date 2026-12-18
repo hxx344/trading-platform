@@ -1,5 +1,5 @@
-// 平台级 L205 仲裁器 8 域装配层（docs/l205-arbiter.md）。
-// 将 oil/hynix/goldoil、native-spread、cex-wick、apyx、exdiv-arb、crossex、options、fundingbook
+// 平台级 L205 仲裁器 7 域装配层（docs/l205-arbiter.md）。
+// 将 oil/hynix/goldoil、native-spread、apyx、exdiv-arb、crossex、options、fundingbook
 // 统一接入 L205Arbiter，保持 main.ts 极简接线并 100% 保留原有细粒度 L205 语义与错误码兼容。
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { APYX_HEDGE_SYMBOL } from '../apyx/contracts.ts';
@@ -11,7 +11,6 @@ import type { FundingBookL205OrderCheck } from '../fundingbook/engine.ts';
 import type { ExternalConflictCheck } from '../legs/executor.ts';
 import type { OptionsL205OrderCheck } from '../options/engine.ts';
 import type { ApyxManager } from './apyx.ts';
-import type { CexWickManager } from './cex-wick.ts';
 import type { ExDivArbManager } from './exdiv-arb.ts';
 import type { FundingBookManager } from './fundingbook.ts';
 import {
@@ -36,7 +35,6 @@ export interface L205WiringSources {
   readonly oilBinanceBinding: () => AccountBinding | undefined;
   readonly platformBitgetAccountKey?: () => string | undefined;
   readonly platformGateAccountKey?: () => string | undefined;
-  readonly cexWick: () => CexWickManager | undefined;
   readonly apyx: () => ApyxManager | undefined;
   readonly exdivArb: () => ExDivArbManager | undefined;
   readonly crossEx: () => CrossExService | undefined;
@@ -57,7 +55,6 @@ export interface L205Wiring {
   readonly apyxPlatformConflictCheck: (accKey: string, symbol: string) => string | null;
   readonly apyxPlatformQuotaCheck: (input: ApyxL205QuotaCheckInput) => ApyxL205QuotaCheckResult;
   readonly apyxPeerBusySymbols: () => ReadonlySet<string>;
-  readonly cexWickPeerBusySymbols: () => ReadonlySet<string>;
   readonly exdivExternalOilConflicts: (symbols: readonly string[], action?: 'open' | 'close') => string[];
   readonly exdivQuotaCheck: (input: ExDivL205QuotaCheck) => (() => void) | void;
   readonly crossExCheck: (input: CrossExL205CheckInput) => (() => void) | void;
@@ -414,91 +411,7 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     },
   });
 
-  // 3. cex-wick 执行域提供方
-  arbiter.registerProvider({
-    module: 'cex-wick',
-    scopedAccounts(): L205AffectedAccount[] {
-      const wick = sources.cexWick();
-      if (!wick) return [];
-      const keys = wick.accountKeys();
-      const oilBin = sources.oilBinanceBinding();
-      const out: L205AffectedAccount[] = [];
-      const binAcc = keys.binance ?? (wick.usesOilBinance() && oilBin ? accountKey(oilBin) : undefined);
-      const gateAcc = keys.gate ?? (wick.usesPlatformGate() ? sources.platformGateAccountKey?.() : undefined);
-      const bgAcc = keys.bitget ?? (wick.usesPlatformBitget() ? sources.platformBitgetAccountKey?.() : undefined);
-      if (binAcc) out.push({ venue: 'binance', accountKey: binAcc });
-      if (gateAcc) out.push({ venue: 'gate', accountKey: gateAcc });
-      if (bgAcc) out.push({ venue: 'bitget', accountKey: bgAcc });
-      return out;
-    },
-    read(): L205ProviderReading {
-      const wick = sources.cexWick();
-      if (!wick) return { status: 'ok', claims: [] };
-      const keys = wick.accountKeys();
-      const oilBin = sources.oilBinanceBinding();
-      const oilBinKey = oilBin ? accountKey(oilBin) : undefined;
-      const platBgKey = sources.platformBitgetAccountKey?.();
-      const platGateKey = sources.platformGateAccountKey?.();
-
-      const binAcc = keys.binance ?? (wick.usesOilBinance() ? oilBinKey : undefined);
-      const gateAcc = keys.gate ?? (wick.usesPlatformGate() ? platGateKey : undefined);
-      const bgAcc = keys.bitget ?? (wick.usesPlatformBitget() ? platBgKey : undefined);
-
-      const busy = wick.busySymbols();
-      const claims: L205Claim[] = [];
-      if (wick.usesOilBinance() || binAcc) {
-        for (const sym of busy.binance) {
-          claims.push({
-            venue: 'binance',
-            accountKey: binAcc ?? '*',
-            symbol: sym,
-            kind: 'order',
-            reason: `${normalizeL205Symbol(sym, 'binance')} 正在「CEX 接针」中使用同一 Binance 账户挂单或持仓（L205 隔离）`,
-          });
-        }
-      }
-      if (wick.usesPlatformGate() || gateAcc) {
-        for (const sym of busy.gate) {
-          claims.push({
-            venue: 'gate',
-            accountKey: gateAcc ?? '*',
-            symbol: sym,
-            kind: 'order',
-            reason: `${normalizeL205Symbol(sym, 'gate')} 正在「CEX 接针」中使用同一 Gate 账户挂单或持仓（L205 隔离）`,
-          });
-        }
-      }
-      if (wick.usesPlatformBitget() || bgAcc) {
-        for (const sym of busy.bitget) {
-          claims.push({
-            venue: 'bitget',
-            accountKey: bgAcc ?? '*',
-            symbol: sym,
-            kind: 'order',
-            reason: `${normalizeL205Symbol(sym, 'bitget')} 正在「CEX 接针」中使用同一 Bitget 账户挂单或持仓（L205 隔离）`,
-          });
-        }
-      }
-
-      if (wick.isStartingOrUnverified()) {
-        const affected: L205AffectedAccount[] = [];
-        if (wick.usesOilBinance() || binAcc) affected.push({ venue: 'binance', accountKey: binAcc ?? '*' });
-        if (wick.usesPlatformBitget() || bgAcc) affected.push({ venue: 'bitget', accountKey: bgAcc ?? '*' });
-        if (wick.usesPlatformGate() || gateAcc) affected.push({ venue: 'gate', accountKey: gateAcc ?? '*' });
-        if (affected.length > 0) {
-          return {
-            status: 'unknown',
-            error: 'CEX 接针正在初始化或异常降级后尚未核实同账户实盘占用（L205 隔离），请检查 CEX 接针状态后重试',
-            affectedAccounts: affected,
-            claims,
-          };
-        }
-      }
-      return { status: 'ok', claims };
-    },
-  });
-
-  // 4. apyx（STRC / Morpho）执行域提供方
+  // 3. apyx（STRC / Morpho）执行域提供方
   arbiter.registerProvider({
     module: 'apyx',
     scopedAccounts(): L205AffectedAccount[] {
@@ -735,12 +648,6 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
       const accKey = resolveVenueAccountKey(venue);
       const check = arbiter.checkSymbolConflict('native-spread', venue, accKey, normalized, { action });
       if (check.ok) continue;
-      if (check.blockerModule === 'cex-wick') {
-        if (check.failClosed) {
-          throw new ContractError(409, 'cex_wick_starting', check.reason ?? 'CEX 接针状态未核实（L205 隔离）');
-        }
-        throw new ContractError(409, 'cex_wick_busy', check.reason ?? `${normalized} 正在被 CEX 接针占用（L205 隔离）`);
-      }
       if (check.blockerModule === 'apyx') {
         throw new ContractError(409, 'apyx_busy', check.reason ?? `${normalized} 正在被 Apyx 占用（L205 隔离）`);
       }
@@ -845,21 +752,7 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     const res = arbiter.listBusySymbols('apyx', 'binance', binKey);
     const busy = new Set<string>(res.symbols.keys());
     if (res.failClosed) busy.add(APYX_HEDGE_SYMBOL);
-    const wick = sources.cexWick();
-    if (wick?.usesOilBinance() && wick.isStartingOrDegraded()) {
-      busy.add(APYX_HEDGE_SYMBOL);
-    }
     return busy;
-  };
-
-  const cexWickPeerBusySymbols = (): ReadonlySet<string> => {
-    const oilBin = sources.oilBinanceBinding();
-    const binKey = oilBin ? accountKey(oilBin) : '*';
-    const res = arbiter.listBusySymbols('cex-wick', 'binance', binKey);
-    if (res.failClosed) {
-      throw new Error(res.failClosedReason ?? '平台 L205 仲裁器 Binance 状态未核实（fail-closed）');
-    }
-    return new Set<string>(res.symbols.keys());
   };
 
   const exdivExternalOilConflicts = (symbols: readonly string[], action: 'open' | 'close' = 'open'): string[] => {
@@ -1001,7 +894,6 @@ export function wireL205Arbiter(sources: L205WiringSources, options: L205Arbiter
     apyxPlatformConflictCheck,
     apyxPlatformQuotaCheck,
     apyxPeerBusySymbols,
-    cexWickPeerBusySymbols,
     exdivExternalOilConflicts,
     exdivQuotaCheck,
     crossExCheck,

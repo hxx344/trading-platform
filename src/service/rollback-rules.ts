@@ -371,17 +371,17 @@ export const ROLLBACK_RULES: readonly RollbackRule[] = [
   {
     id: 'cex-wick-config', before: CEX_WICK_IN, verdict: 'blocking', title: 'CEX 接针配置与密钥块',
     detail: '旧版本不认识 config.json cexWick 及 secrets.json cexWickGate / cexWickBitget / cexWickBinance，配置检查失败',
-    steps: ['在「CEX 接针」页急停全撤并结清 Gate / Bitget / Binance 全部实盘持仓', '删去 config.json 的 cexWick 与 secrets.json 的 cexWickGate / cexWickBitget / cexWickBinance'],
+    steps: ['当前版本已下线「CEX 接针」页；如需核对旧实盘持仓可先回退至 v0.321.1 或直接在 Gate / Bitget / Binance 核实无剩余挂单与持仓', '删去 config.json 的 cexWick 与 secrets.json 的 cexWickGate / cexWickBitget / cexWickBinance'],
     when: facts => anyKey(facts, [['cexWick']], ['cexWickGate', 'cexWickBitget', 'cexWickBinance']),
-    sources: [readme(CEX_WICK_IN), src('docs/cex-wick.md', '若在 `config.json` 手工配置了 `cexWick` 托管块')],
+    sources: [readme(CEX_WICK_IN), src('docs/archive/cex-wick.md', '若在 `config.json` 手工配置了 `cexWick` 托管块')],
   },
   {
     id: 'cex-wick-page', before: CEX_WICK_IN, verdict: 'manual', title: 'CEX 接针页面凭据与在途敞口',
     detail: '旧版本忽略 cex-wick-credentials.json 与 cex-wick.sqlite，页面不再管理 Gate / Bitget 接针与 Binance 对冲持仓',
-    steps: ['回退前在「CEX 接针」页点击「急停全撤」，核实 Gate / Bitget / Binance 无剩余挂单与持仓', '如需移除托管密钥，可在回退前先在「CEX 接针」页移除账户凭据'],
-    unknownHint: '在「CEX 接针」页与 Gate / Bitget / Binance 账户核对挂单与持仓',
+    steps: ['当前版本已下线「CEX 接针」页；回退前请确认 Gate / Bitget / Binance 无剩余接针挂单与持仓（必要时先回退至 v0.321.1 核对）', '如需清理托管密钥，确认无残留敞口后再移除数据目录中的 cex-wick-credentials.json'],
+    unknownHint: '在 Gate / Bitget / Binance 账户核对是否残留旧 CEX 接针挂单与持仓（必要时回退至 v0.321.1 核对）',
     when: filesState(['cex-wick-credentials.json', 'cex-wick-account.json'], 'CEX 接针挂单与持仓'),
-    sources: [readme(CEX_WICK_IN), src('docs/cex-wick.md', '执行「急停全撤」并结清 Gate / Bitget / Binance 全部实盘挂单与持仓')],
+    sources: [readme(CEX_WICK_IN), src('docs/archive/cex-wick.md', '执行「急停全撤」并结清 Gate / Bitget / Binance 全部实盘挂单与持仓')],
   },
   {
     id: 'retired-pairs-accounts', before: PAIRS_RETIRED_IN, verdict: 'blocking', title: '已下线配对引用的账户密钥',

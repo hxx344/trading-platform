@@ -80,13 +80,13 @@ test('仅同一原号已核实拒绝才使用白名单提示，不回显拼接�
   assert.equal(confirmedRefusal('this-id', hint, new Error('仍在核对原请求 this-id')), null);
 });
 
-test('旧委托保持双 FOK，只有明确选择的 RPI 进入预览、启动及继续确认，单批也可分笔对冲', () => {
+test('旧委托保持双 FOK，明确选择 RPI 进入预览、启动及继续确认，单批也可分笔对冲', () => {
   const draft = { ...DEFAULT_DRAFT, timed: false, qty: '5', unit: 'quantity' };
   const fok = toPlan(draft, market, null);
   assert.equal(fok.mode, undefined);
   assert.deepEqual(confirmMode(fok), {});
   assert.match(summary(fok), /双腿限价 FOK/);
-  assert.throws(() => toPlan({ ...draft, mode: 'maker' }, market, null), /模式无效/);
+  for (const mode of ['POC', 'Maker', null, ['maker']]) assert.throws(() => toPlan({ ...draft, mode }, market, null), /模式无效/);
   const owned = { GATE: '5', BINANCE: '-5', OKX: '0' };
   const plan = toPlan({ ...draft, mode: 'rpi', ...toClose({ owned }, 'BINANCE') }, market, null);
   assert.equal(plan.mode, 'rpi');
@@ -99,6 +99,21 @@ test('旧委托保持双 FOK，只有明确选择的 RPI 进入预览、启动�
   const state = { revision: 8, job, account, owned };
   assert.deepEqual(resumeScope(state, 10000), { uid: '42', remaining: '5', revision: 8, mode: 'rpi' });
   assert.equal(resumeScope({ ...state, job: { ...job, ioc: {} } }, 10000), null);
+});
+
+test('普通 Maker 分时开仓和平仓预览、启动、继续确认携带原模式，显示真实对冲场所与保护价', () => {
+  const draft = { ...DEFAULT_DRAFT, mode: 'maker', slice: '3', intervalSec: '15', qty: '5', unit: 'quantity' };
+  const owned = { GATE: '5', BINANCE: '-5', OKX: '0' };
+  const account = { uid: '42', positions: owned, at: 10000, openOrders: [] };
+  for (const action of ['open', 'close']) {
+    const plan = toPlan({ ...draft, action }, market, null);
+    assert.deepEqual(confirmMode(plan), { mode: 'maker' });
+    assert.match(summary(plan), /Gate 普通 Maker 挂单，Binance.*限价 IOC 对冲\n.*每批最多 3 股，间隔 15 秒/);
+    assert.match(previewLimits({ plan, pricing: { next: '3', gateLimit: '10', shortLimit: '9.99' } }),
+      /普通 Maker 挂单价 10，Binance IOC 保护价 9\.99/);
+    const job = { status: 'paused', plan, done: '0', startOwned: '5' };
+    assert.deepEqual(resumeScope({ revision: 8, job, account, owned }, 10000), { uid: '42', remaining: '5', revision: 8, mode: 'maker' });
+  }
 });
 
 test('空输入、越界、组合切换期间的旧盘口均不生成计划', () => {
@@ -170,7 +185,8 @@ test('人工核实未决杠杆允许已核对的持仓，查无委托仍须空�
     { absentAfter: null }, { absentAfter: now + 1 }, { absentAfter: now - 86400000 + 120000 },
     { account: { ...account, openOrders: [{}] } }, { account: { ...account, positions: { ...account.positions, OKX: '-0.1' } } },
     { job: { status: 'review', pending: null } }, { pendingFill: '0.1' }, { pendingId: '123' },
-    { job: { ...state.job, plan: { mode: 'rpi' } } }, { job: { ...state.job, ioc: {} } },
+    { job: { ...state.job, plan: { mode: 'rpi' } } }, { job: { ...state.job, plan: { mode: 'maker' } } },
+    { job: { ...state.job, ioc: {} } },
     { pendingPositive: true }, { pendingConflict: true },
   ]) assert.equal(canArchiveMissing({ ...state, ...patch }, now), false);
 });

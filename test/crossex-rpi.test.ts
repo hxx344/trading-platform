@@ -27,11 +27,12 @@ async function fixture(t: TestContext) {
     now: Date.now(), locked: false, writer: true, connected: false, failWs: false, refuse: false, postLost: false,
     ioc: '', iocUnknown: false, ackOnly: false, noDetail: false, bid: '10.01', stale: false,
     notify: (_data: unknown, _trade: boolean) => {}, lost: () => {},
-    placing: (_o: Order) => {}, onCancel: () => {}, onAccount: () => {}, onSleep: async () => {},
+    placing: (_o: Order) => {}, onCancel: () => {}, onAccount: (): void | Promise<void> => {}, onSleep: async () => {},
     beforeAck: null as ((o: Order) => Promise<void>) | null,
     page: null as { orders: Order[]; trades: Trade[] } | null,
     report: (o: Order) => o,
-    lockHeld: false, beforeLookup: async () => {}, misses: 0,
+    lockHeld: false, beforeLookup: async () => {}, misses: 0, supportRpi: true,
+    onRead: async () => {}, onShort: async (q: Quote) => q,
   };
   const quote = (venue: Venue): Quote => {
     const bid = venue === 'GATE' ? '9.99' : flags.bid, ask = venue === 'GATE' ? '10' : '10.02';
@@ -39,11 +40,11 @@ async function fixture(t: TestContext) {
       venue, at: flags.now - (flags.stale ? 8000 : 0), bid, ask, bids: [[bid, '10000']], asks: [[ask, '10000']],
       mark: '10', markAt: flags.now, capacity: null, capacityAt: flags.now, capacityError: null,
       funding: '0', nextFunding: flags.now + 90000, ruleAt: flags.now, error: null,
-      rule: { supportRpi: true, min: '0.1', minNotional: '5', step: '0.1', maxLimit: '50000', maxMarket: '1000', tick: '0.001',
+      rule: { supportRpi: flags.supportRpi, min: '0.1', minNotional: '5', step: '0.1', maxLimit: '50000', maxMarket: '1000', tick: '0.001',
         defaultLeverage: '5', tiers: [{ min: '0', max: '999999', leverage: '25', maintenance: '0.01', deduction: '0' }] },
     };
   };
-  const maker = () => orders.filter(o => o.tif === 'RPI').at(-1)!;
+  const maker = () => orders.filter(o => o.venue === 'GATE').at(-1)!;
   function fill(o: Order, qty: string, terminal = qty === o.qty) {
     const delta = new D(qty).minus(o.filled);
     a.positions[o.venue] = new D(a.positions[o.venue]).plus(o.side === 'BUY' ? delta : delta.neg()).toFixed();
@@ -60,10 +61,21 @@ async function fixture(t: TestContext) {
       flags.locked = true;
       return { release() { flags.locked = false; } };
     },
-    market: { async read(short) { return { gate: quote('GATE'), short: quote(short) }; } },
+    market: {
+      async read(short, fresh) {
+        if (fresh) await flags.onRead();
+        return { gate: quote('GATE'), short: quote(short) };
+      },
+      async readQuote(venue, options) {
+        assert.equal(options?.fresh, true);
+        assert.equal(options.funding, false);
+        assert.equal(options.capacity, !maker().reduceOnly);
+        return flags.onShort(quote(venue));
+      },
+    },
     clientFactory: (_credentials, _fetch, guard) => ({
       async account() {
-        flags.onAccount();
+        await flags.onAccount();
         const active = (flags.page?.orders ?? orders).filter(o => !o.terminal);
         return structuredClone({ ...a, at: flags.now, openOrders: [...active, ...a.openOrders] });
       },
@@ -97,7 +109,7 @@ async function fixture(t: TestContext) {
         assert.ok(flags.locked);
         const o = maker();
         assert.equal(id, o.id);
-        assert.deepEqual([intent.text, intent.tif], [o.text, 'RPI']);
+        assert.deepEqual([intent.text, intent.tif], [o.text, o.tif]);
         canceled.push(id);
         flags.onCancel();
         if (!flags.ackOnly) fill(o, o.filled, true);
@@ -117,10 +129,127 @@ async function fixture(t: TestContext) {
     control: (action: string, fields = {}) => command('control', { jobId, action, ...fields }),
     async start(changes: Partial<Plan> = {}) {
       const view = await service.preview({ ...plan, ...changes }, 'session');
-      jobId = (await command('start', { previewId: view.previewId, mode: 'rpi' })).jobId!;
+      jobId = (await command('start', { previewId: view.previewId, mode: view.plan.mode })).jobId!;
     },
     async tick(ms = 0) { flags.now += ms; await service.tick(); return state(); },
   };
+}
+
+test('普通 Maker 无需 RPI 权限，预览、启动与继续显式确认模式，POC 拒绝不改发 FOK 或 RPI', async t => {
+  const f = await fixture(t);
+  f.flags.supportRpi = false;
+  await assert.rejects(f.service.preview(plan, 'session'), /RPI/);
+  const view = await f.service.preview({ ...plan, mode: 'maker' }, 'session');
+  for (const mode of [undefined, 'fok', 'rpi', 'POC']) {
+    await assert.rejects(f.command('start', { previewId: view.previewId, mode }), /模式/);
+  }
+  await f.start({ mode: 'maker' });
+  await f.control('pause');
+  const fields = { uid: '42', remaining: '10', revision: (await f.state()).revision };
+  for (const mode of [undefined, 'fok', 'rpi']) await assert.rejects(f.control('resume', { ...fields, mode }), /模式/);
+  await f.control('resume', { ...fields, mode: 'maker' });
+  f.flags.placing = o => Object.assign(o, { terminal: true, status: 'REJECT' });
+  const state = await f.tick();
+  assert.equal(state.job!.status, 'paused');
+  assert.match(state.job!.message, /普通 Maker.*未切换/);
+  assert.deepEqual(f.orders.map(o => o.tif), ['POC']);
+});
+
+test('普通 Maker 分时开仓、已有配对继续开仓、分时只减平仓，按每次核实增量发 Binance IOC', async t => {
+  const f = await fixture(t);
+  f.flags.supportRpi = false;
+  f.flags.placing = o => { if (o.tif === 'POC') f.fill(o, '2'); };
+  f.flags.onSleep = async () => f.fill(f.maker(), f.maker().qty);
+  await f.start({ mode: 'maker', slice: '5' });
+  const first = await f.tick();
+  assert.equal(first.job!.done, '5');
+  assert.match(f.maker().text, /^koru-m-/);
+  assert.deepEqual(f.orders.map(o => [o.venue, o.tif, o.side, o.qty, o.reduceOnly]), [
+    ['GATE', 'POC', 'BUY', '5', false], ['BINANCE', 'IOC', 'SELL', '2', false], ['BINANCE', 'IOC', 'SELL', '3', false],
+  ]);
+  assert.ok(f.orders.slice(1).every(o => o.text.startsWith('koru-i-' + f.maker().text.slice(7) + '-')));
+  assert.equal((await f.tick(2999)).job!.done, '5');
+  assert.equal((await f.tick(1)).job!.status, 'completed');
+  await f.start({ mode: 'maker', qty: '5', slice: '5' });
+  const added = await f.tick();
+  assert.equal(added.job!.startOwned, '10');
+  assert.deepEqual(added.owned, { GATE: '15', BINANCE: '-15', OKX: '0' });
+  await f.start({ action: 'close', mode: 'maker', qty: '15', slice: '8' });
+  assert.equal((await f.tick()).job!.done, '8');
+  const end = await f.tick(3000);
+  assert.deepEqual(f.orders.slice(-6).map(o => [o.tif, o.side, o.qty, o.reduceOnly]), [
+    ['POC', 'SELL', '8', true], ['IOC', 'BUY', '2', true], ['IOC', 'BUY', '6', true],
+    ['POC', 'SELL', '7', true], ['IOC', 'BUY', '2', true], ['IOC', 'BUY', '5', true],
+  ]);
+  assert.deepEqual(end.owned, flat());
+  assert.equal(end.job!.status, 'completed');
+});
+
+for (const wait of ['idle', 'tracking', 'tracking-private']) {
+  test('普通 Maker 成交推送唤醒 ' + wait + '，不等慢刷新，Binance 询价与原单核对并行且成交核实前不对冲', async t => {
+    const f = await fixture(t), x = f.flags;
+    x.supportRpi = false;
+    await f.start({ mode: 'maker', intervalSec: 3600 });
+    let releaseSlow!: () => void, releaseDetail!: () => void, releaseAccount!: () => void;
+    const slow = new Promise<void>(resolve => { releaseSlow = resolve; });
+    const detail = new Promise<void>(resolve => { releaseDetail = resolve; });
+    const account = new Promise<void>(resolve => { releaseAccount = resolve; });
+    const calls: string[] = [];
+    const push = async () => {
+      const o = f.maker();
+      f.fill(o, '10');
+      x.beforeLookup = async () => { calls.push('detail'); await detail; };
+      const event = { user_id: '42', order_id: o.id, transaction_id: '7', qty: o.qty, price: o.price, create_time: String(x.now) };
+      x.notify(event, true);
+      x.notify(event, true);
+      await slow;
+    };
+    if (wait === 'idle') x.onSleep = push;
+    else x.onRead = async () => { if (f.orders.length) await push(); };
+    if (wait === 'tracking-private') x.onAccount = () => { if (f.orders.length) return account; };
+    x.onShort = async q => { calls.push(q.venue); return q; };
+    const tick = f.tick();
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(calls, ['BINANCE', 'detail']);
+      assert.equal(f.orders.length, 1);
+      releaseDetail();
+      await new Promise(resolve => setImmediate(resolve));
+      if (wait === 'tracking-private') {
+        assert.equal(f.orders.length, 1);
+        releaseAccount();
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      assert.deepEqual(f.orders.map(o => [o.tif, o.qty]), [['POC', '10'], ['IOC', '10']]);
+      assert.deepEqual(calls, ['BINANCE', 'detail', 'detail']);
+    } finally { releaseSlow(); releaseDetail(); releaseAccount(); await tick; }
+    assert.equal((await tick).job!.status, 'completed');
+  });
+}
+
+for (const kind of ['failed', 'old', 'advanced', 'risk']) {
+  test('Binance 预取报价仅用于本次已核实增量，失效重读，账户异常禁发 ' + kind, async t => {
+    const f = await fixture(t);
+    await f.start({ mode: 'maker' });
+    let reads = 0;
+    f.flags.onShort = async q => {
+      if (++reads > 1) return q;
+      if (kind === 'failed') throw new Error('quote failed');
+      if (kind === 'old') q.at--;
+      return q;
+    };
+    f.flags.placing = o => {
+      if (o.tif === 'IOC') return;
+      f.fill(o, '10');
+      f.flags.notify({ user_id: '42', text: o.text, order_id: o.id,
+        executed_qty: kind === 'advanced' ? '2' : '10', update_time: String(o.at) }, false);
+      if (kind === 'risk') f.a.openBlocked = '风险变化';
+    };
+    const s = await f.tick();
+    assert.equal(reads, kind === 'risk' ? 1 : 2);
+    assert.equal(s.job!.status, kind === 'risk' ? 'review' : 'completed');
+    assert.equal(f.orders.length, kind === 'risk' ? 1 : 2);
+  });
 }
 
 test('RPI 要求模式二次确认，预览与继续都防旧版确认，私有流未就绪时不下单', async t => {
@@ -204,9 +333,10 @@ test('显式拒绝不会降级，未达到最小量超时撤余单且保留残�
 });
 
 for (const action of ['pause', 'stop', 'disconnect', 'shutdown', 'reprice', 'timeout']) {
-  test('撤后核实末笔，不重复对冲或提前重挂 ' + action, async t => {
+  for (const mode of ['maker', 'rpi'] as const) test(mode + ' 撤后核实末笔，不重复对冲或提前重挂 ' + action, async t => {
     const f = await fixture(t);
-    await f.start();
+    f.flags.supportRpi = mode === 'rpi';
+    await f.start({ mode });
     let once = true;
     f.flags.onSleep = async () => {
       if (!once) return;
@@ -234,10 +364,10 @@ for (const action of ['pause', 'stop', 'disconnect', 'shutdown', 'reprice', 'tim
 }
 
 for (const qty of ['0', '1.2']) {
-  test('IOC 未足额只记真实成交，撤余单并保留残腿 ' + qty, async t => {
+  for (const mode of ['maker', 'rpi'] as const) test(mode + ' IOC 未足额只记真实成交，撤余单并保留残腿 ' + qty, async t => {
     const f = await fixture(t);
-    await f.start();
-    f.flags.placing = o => { if (o.tif === 'RPI') f.fill(o, '2'); };
+    await f.start({ mode });
+    f.flags.placing = o => { if (o.venue === 'GATE') f.fill(o, '2'); };
     f.flags.ioc = qty;
     const state = await f.tick();
     assert.equal(state.owned.BINANCE, qty === '0' ? '0' : '-1.2');
@@ -249,10 +379,10 @@ for (const qty of ['0', '1.2']) {
   });
 }
 
-test('撤单仅受理且 IOC 未知，双原号独立跨重启恢复，不追加任何订单', async t => {
+for (const mode of ['maker', 'rpi'] as const) test(mode + ' 撤单仅受理且 IOC 未知，双原号独立跨重启恢复，不追加任何订单', async t => {
   const f = await fixture(t);
-  await f.start();
-  f.flags.placing = o => { if (o.tif === 'RPI') f.fill(o, '2'); };
+  await f.start({ mode });
+  f.flags.placing = o => { if (o.venue === 'GATE') f.fill(o, '2'); };
   f.flags.ackOnly = f.flags.iocUnknown = true;
   const state = await f.tick();
   assert.ok(state.job!.pending && state.job!.ioc);
@@ -263,6 +393,7 @@ test('撤单仅受理且 IOC 未知，双原号独立跨重启恢复，不追加
   assert.equal(state.absentAfter, null);
   assert.equal(state.job!.done, '0');
   await assert.rejects(f.control('handoff'), /在途/);
+  await assert.rejects(f.control('archive-missing', { pendingText: state.job!.pending!.text }), /不能归档/);
   f.restart();
   f.flags.ackOnly = f.flags.iocUnknown = false;
   const resolved = await f.tick();
@@ -323,9 +454,9 @@ test('详情缺失时靠同 UID 精确挂单撤余，不用撤单回执或空仓
   assert.equal(f.orders.length, 1);
 });
 
-async function interrupted(t: TestContext) {
+async function interrupted(t: TestContext, mode: 'maker' | 'rpi' = 'rpi') {
   const f = await fixture(t);
-  await f.start();
+  await f.start({ mode });
   f.flags.onSleep = async () => { f.flags.writer = false; f.flags.lost(); };
   await f.tick();
   assert.equal(f.canceled.length, 0);
@@ -357,8 +488,28 @@ test('崩溃遗留读取或逐笔冲突只禁结清，重启精确查撤，身�
   }
 });
 
-test('证据落盘失败遗留的 .hold 跨重启阻断撤单与结清', async t => {
-  const f = await interrupted(t);
+test('普通 Maker 重启时计划模式与 POC 不一致，禁止查无、撤单与结清', async t => {
+  for (const mode of ['rpi', 'fok', 'unknown']) {
+    const f = await interrupted(t, 'maker');
+    f.service.close();
+    const db = new DatabaseSync(join(f.dir, 'crossex-koru.sqlite'));
+    try {
+      const saved = JSON.parse(String(db.prepare('SELECT payload FROM ledger').get()!.payload));
+      saved.job.plan.mode = mode;
+      db.prepare('UPDATE ledger SET payload=?').run(JSON.stringify(saved));
+    } finally { db.close(); }
+    f.restart();
+    const state = await f.tick();
+    assert.equal(state.job!.status, 'review');
+    assert.equal(state.absentAfter, null);
+    assert.equal(state.job!.pending!.tif, 'POC');
+    assert.deepEqual(f.canceled, []);
+    assert.equal(f.orders.length, 1);
+  }
+});
+
+for (const mode of ['maker', 'rpi'] as const) test(mode + ' 证据落盘失败遗留的 .hold 跨重启阻断撤单与结清', async t => {
+  const f = await interrupted(t, mode);
   const o = f.maker();
   writeFileSync(join(f.dir, 'crossex-koru-' + digest(o.text) + '.hold'), '');
   f.restart();
@@ -372,8 +523,8 @@ test('证据落盘失败遗留的 .hold 跨重启阻断撤单与结清', async t
   assert.equal(f.orders.length, 1);
 });
 
-test('新租约先于旧 UID 锁释放，重取锁后才可核对撤单', async t => {
-  const f = await interrupted(t);
+for (const mode of ['maker', 'rpi'] as const) test(mode + ' 新租约先于旧 UID 锁释放，重取锁后才可核对撤单', async t => {
+  const f = await interrupted(t, mode);
   f.flags.lockHeld = true;
   f.restart();
   assert.equal((await f.tick()).job!.status, 'review');
@@ -575,7 +726,7 @@ test('已有归属配对持仓发起 RPI 继续开仓：1s 跟踪、增量对冲
   assert.equal(first.job!.startOwned, undefined);
   assert.deepEqual(first.owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
 
-  // 2. 在已有 10 股基础上继续 RPI 开仓 10 股（每批 5 股），先经过 1s trackRpi 再分两次成交对冲
+  // 2. 在已有 10 股基础上继续 RPI 开仓 10 股（每批 5 股），先经过 1s trackMaker 再分两次成交对冲
   await f.start({ qty: '10', slice: '5' });
   assert.equal((await f.state()).job!.startOwned, '10');
   let sleeps = 0;
@@ -607,7 +758,7 @@ test('已有归属配对持仓发起 RPI 继续开仓：1s 跟踪、增量对冲
   assert.equal(recovered.job!.startOwned, '10');
   assert.deepEqual(recovered.owned, { GATE: '17', BINANCE: '-17', OKX: '0' });
 
-  // 4. 恢复剩余 3 股，挂单期间合并仓位（20 股 = 200 USDT）触发 Gate 风险档位收紧，1s trackRpi 自动撤单
+  // 4. 恢复剩余 3 股，挂单期间合并仓位（20 股 = 200 USDT）触发 Gate 风险档位收紧，1s trackMaker 自动撤单
   await f.control('resume', { uid: '42', remaining: '3', revision: recovered.revision, mode: 'rpi' });
   const beforeOrders = f.orders.length;
   f.flags.placing = () => {};

@@ -1,5 +1,5 @@
 import Decimal from '../vendor/decimal.mjs';
-import type { Order, ShortVenue, Trade, Venue } from './types.ts';
+import { incremental, iocBatch, makerBatch, type MakerMode, type Order, type ShortVenue, type Trade, type Venue } from './types.ts';
 
 const D = Decimal.clone({ precision: 64 });
 type Dec = InstanceType<typeof D>;
@@ -9,6 +9,7 @@ const MAX_PAIR_BACKWARD_MS = 1_000;
 const TRUNCATED_TAIL_GUARD_MS = 5_000;
 const ORPHAN_TEXT_SPLIT_MS = 60_000;
 const EXECUTED_AMOUNT_TOLERANCE = new D('0.001');
+const fokReference = /^koru-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 
 export type CostUnavailableReason = 'missing-fee' | 'non-usdt-fee' | 'unknown-fee-coin';
 export type UnmatchedReason =
@@ -46,7 +47,7 @@ export interface LegExecution {
 }
 
 export interface PairedExecution {
-  mode?: 'rpi';
+  mode?: MakerMode | 'fok';
   id: string;
   action: 'open' | 'close';
   shortVenue: ShortVenue;
@@ -92,7 +93,7 @@ export interface HistoryAnalysis {
 }
 
 export interface AnalyzeOptions {
-  rpiJob?: boolean;
+  makerJob?: boolean;
   ordersTruncated?: boolean;
   tradesTruncated?: boolean;
   openOrders?: readonly Order[];
@@ -266,7 +267,7 @@ function matchSameQty(
   action: 'open' | 'close',
   gateLegs: InternalLeg[],
   shortLegs: InternalLeg[],
-  linked?: 'rpi' | 'fok',
+  linked?: MakerMode | 'fok',
 ): { pairs: PairedExecution[]; unmatched: LegExecution[] } {
   if (!gateLegs.length) return { pairs: [], unmatched: shortLegs.map(leg => toPublicLeg(leg, 'unpaired')) };
   if (!shortLegs.length) return { pairs: [], unmatched: gateLegs.map(leg => toPublicLeg(leg, 'unpaired')) };
@@ -345,8 +346,11 @@ function matchSameQty(
       ? normalizeZero(spreadLossDec.plus(fee.byCoin.USDT ?? '0'))
       : null;
 
+    // Label only the module's own FOK references. Other historical time matches
+    // need not come from this execution mode.
+    const mode = linked ?? (fokReference.test(gate.text ?? '') && fokReference.test(short.text ?? '') ? 'fok' : undefined);
     return {
-      ...(linked === 'rpi' ? { mode: 'rpi' as const } : {}),
+      ...(mode ? { mode } : {}),
       id: `${action}:${gate.key}:${short.key}`,
       action,
       shortVenue: short.venue as ShortVenue,
@@ -405,49 +409,41 @@ function matchAction(
   return { pairs, unmatched };
 }
 
-// Linked batch orders (RPI + IOC and Dual-FOK first + delayed/sliced hedges) share an opaque batch id.
+// Linked batch orders (POC/RPI + IOC and Dual-FOK first + delayed/sliced hedges) share an opaque batch id.
 // One-click balance orders (koru-br-/koru-bh-) are standalone repair legs excluded from time-based guess pairing.
-const linkedPrefix = /^koru-[rifh]-/;
+const linkedPrefix = /^koru-[mrifh]-/;
 const balancePrefix = /^koru-b[rh]-/;
 function linkedPair(group: InternalLeg[], orders: Map<string, Order>, live: Set<string>): PairedExecution | undefined {
   const makers = group.filter(l => l.venue === 'GATE');
   const hedges = group.filter(l => l.venue !== 'GATE');
   if (makers.length !== 1 || !hedges.length || group.some(l => l.incomplete || !l.orderId || live.has(l.orderId))) return;
   const gate = makers[0], first = hedges[0], closing = gate.side === 'SELL';
-  const rpiId = gate.text?.match(/^koru-r-([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/)?.[1];
+  const tif = orders.get(gate.orderId!)?.tif;
+  const maker = makerBatch(gate.text ?? '', tif);
   const fokId = gate.text?.match(/^koru-f-([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/)?.[1];
-  const id = rpiId ?? fokId;
-  const isRpi = Boolean(rpiId);
-  if (!id || gate.reduceOnly !== closing || new Set(hedges.map(h => h.text)).size !== hedges.length) return;
-  if (isRpi) {
-    if (orders.get(gate.orderId!)?.tif !== 'RPI' ||
-        hedges.some(h => {
-          const hTif = orders.get(h.orderId!)?.tif;
-          const isIoc = hTif === 'IOC' && Boolean(h.text?.startsWith('koru-i-' + id + '-'));
-          const isDelayedFok = (hTif ?? 'FOK') === 'FOK' && Boolean(h.text?.startsWith('koru-h-' + id + '-'));
-          return h.venue !== first.venue || h.side === gate.side || h.reduceOnly !== closing ||
-            (!isIoc && !isDelayedFok) || !/^[0-9a-f]{16}$/.test(h.text!.slice(44));
-        })) return;
-  } else {
-    const gateTif = orders.get(gate.orderId!)?.tif ?? 'FOK';
-    if (gateTif !== 'FOK' ||
-        hedges.some(h => h.venue !== first.venue || h.side === gate.side || h.reduceOnly !== closing ||
-          (orders.get(h.orderId!)?.tif ?? 'FOK') !== 'FOK' || !h.text?.startsWith('koru-h-' + id + '-') ||
-          !/^[0-9a-f]{16}$/.test(h.text.slice(44)))) return;
-  }
+  const id = maker?.id ?? fokId;
+  const mode = maker?.mode ?? 'fok';
+  if (!id || (!maker && (tif ?? 'FOK') !== 'FOK') || gate.reduceOnly !== closing ||
+      new Set(hedges.map(h => h.text)).size !== hedges.length) return;
+  if (hedges.some(h => {
+    if (h.venue !== first.venue || h.side === gate.side || h.reduceOnly !== closing) return true;
+    const hedgeTif = orders.get(h.orderId!)?.tif ?? 'FOK';
+    if (hedgeTif === 'IOC') return !maker || iocBatch(h.text ?? '') !== id;
+    return hedgeTif !== 'FOK' || !h.text?.startsWith('koru-h-' + id + '-') || !/^[0-9a-f]{16}$/.test(h.text.slice(44));
+  })) return;
   const qty = hedges.reduce((n, h) => n.plus(h.qtyDec), new D(0));
   if (!qty.eq(gate.qtyDec)) return;
   const value = hedges.reduce((n, h) => n.plus(h.notionalDec), new D(0));
-  const hedgePrefix = isRpi ? 'koru-i-' : 'koru-h-';
+  const hedgePrefix = maker ? 'koru-i-' : 'koru-h-';
   const short: InternalLeg = hedges.length === 1 ? first : {
-    ...first, key: (isRpi ? 'ioc:' : 'hedge:') + id, text: hedgePrefix + id, orderId: undefined,
+    ...first, key: (maker ? 'ioc:' : 'hedge:') + id, text: hedgePrefix + id, orderId: undefined,
     qty: qty.toFixed(), qtyDec: qty, notional: value.toFixed(), notionalDec: value,
     vwap: value.div(qty).toDecimalPlaces(12).toFixed(), fee: combineFeeSummaries(hedges.map(h => h.fee)),
     fillCount: hedges.reduce((n, h) => n + h.fillCount, 0),
     at: Math.max(...hedges.map(h => h.at)), earliestAt: Math.min(...hedges.map(h => h.earliestAt)),
     source: hedges.every(h => h.source === 'trades') ? 'trades' : 'order',
   };
-  return matchSameQty(closing ? 'close' : 'open', [gate], [short], isRpi ? 'rpi' : 'fok').pairs[0];
+  return matchSameQty(closing ? 'close' : 'open', [gate], [short], mode).pairs[0];
 }
 
 export function analyzeCrossExHistory(
@@ -858,8 +854,8 @@ export function analyzeCrossExHistory(
     }
   }
 
-  const hasRpi = opts.rpiJob || [...uniqueOrders, ...opts.openOrders ?? []].some(o =>
-    o.tif === 'RPI' || o.tif === 'IOC' || linkedPrefix.test(o.text) || balancePrefix.test(o.text)) ||
+  const hasMaker = opts.makerJob || [...uniqueOrders, ...opts.openOrders ?? []].some(o =>
+    incremental(o.tif) || linkedPrefix.test(o.text) || balancePrefix.test(o.text)) ||
     uniqueTrades.some(t => linkedPrefix.test(t.text ?? '') || balancePrefix.test(t.text ?? ''));
   for (const [key, fills] of orphanGroups) {
     const first = fills[0];
@@ -876,7 +872,7 @@ export function analyzeCrossExHistory(
     const truncatedBoundary = Boolean(
       !fromOpenOrder && tradesTruncated && minKoruTradeAt !== null && summed.earliestAt <= minKoruTradeAt + TRUNCATED_TAIL_GUARD_MS,
     );
-    const ambiguous = fills.some(f => !f.text && (ordersTruncated || hasRpi || f.role === 'MAKER'));
+    const ambiguous = fills.some(f => !f.text && (ordersTruncated || hasMaker || f.role === 'MAKER'));
     const incomplete = !uniform || fromOpenOrder || truncatedBoundary || ambiguous;
     const reason: UnmatchedReason | undefined = !uniform
       ? 'inconsistent'
@@ -919,15 +915,17 @@ export function analyzeCrossExHistory(
       unmatched.push(toPublicLeg(leg, leg.reason ?? 'unpaired'));
       continue;
     }
-    if (linkedPrefix.test(leg.text ?? '') || tif === 'RPI' || tif === 'IOC') {
+    if (linkedPrefix.test(leg.text ?? '') || incremental(tif)) {
       const key = leg.text?.slice(7, 43) ?? '';
       const group = groups.get(key) ?? [];
       group.push(leg);
       groups.set(key, group);
       continue;
     }
-    if (leg.incomplete) {
-      unmatched.push(toPublicLeg(leg));
+    // A stripped order in a maker window lacks both the original reference and
+    // the TIF needed to tell a partial maker/IOC from a time-matched FOK.
+    if (leg.incomplete || (hasMaker && !leg.text && !tif)) {
+      unmatched.push(toPublicLeg(leg, leg.reason ?? 'unpaired'));
       continue;
     }
     if (leg.venue === 'GATE') {

@@ -1,7 +1,7 @@
 import { exactKeys } from '../contracts.ts';
 import Decimal from '../vendor/decimal.mjs';
 import { conflict, venues, type Ledger } from './ledger.ts';
-import type { Account, BalanceStrategy, Plan, ShortVenue, Venue } from './types.ts';
+import { isFokMode, isMakerMode, type Account, type BalanceStrategy, type Plan, type ShortVenue, type Venue } from './types.ts';
 
 export const D = Decimal.clone({ precision: 64 });
 export const active = (s: Ledger) => s.inBatch || !!s.job?.pending || ['running', 'review', 'paused'].includes(s.job?.status ?? '');
@@ -148,7 +148,7 @@ export function parseShort(raw: unknown): ShortVenue {
 export function parsePlan(raw: unknown): Plan {
   const p = exactKeys(raw, ['action', 'short', 'qty', 'slice', 'intervalSec', 'slippageBps', 'spreadBps',
     'capital', 'gateLeverage', 'shortLeverage', 'feeBps', 'dividend'], ['mode']);
-  if (p.mode !== undefined && p.mode !== 'fok' && p.mode !== 'rpi') throw conflict('执行模式仅支持双 FOK 或 RPI 挂单加 IOC 对冲');
+  if (!isFokMode(p.mode) && !isMakerMode(p.mode)) throw conflict('执行模式仅支持双 FOK、普通 Maker + IOC 或 RPI + IOC');
   if (p.action !== 'open' && p.action !== 'close') throw conflict('须指定开仓或平仓');
   if (typeof p.intervalSec !== 'number' || !Number.isInteger(p.intervalSec) || p.intervalSec < 1 || p.intervalSec > 86400) {
     throw conflict('间隔须为 1 至 86400 秒的整数');

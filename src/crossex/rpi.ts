@@ -4,10 +4,33 @@ import { capturePush, rememberEvidence, validateReport, watchEvidence } from './
 import type { Runtime } from './execution.ts';
 import { D, matched, requireCurrent, requireOwned } from './guards.ts';
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
-import { checkHedge, hedgeSize, rpiHedgeLimit, trackRpi, type Pricing } from './pricing.ts';
-import { RPI_DUST_MS, RPI_TTL_MS, type Account, type Intent, type Order } from './types.ts';
+import type { Quote } from './market.ts';
+import { checkHedge, freshHedgeQuote, hedgeSize, makerHedgeLimit, trackMaker, type Pricing } from './pricing.ts';
+import {
+  iocBatch, isMakerMode, isMakerTif, makerBatch, MAKER_DUST_MS, MAKER_MODES, MAKER_TTL_MS,
+  type Account, type Intent, type Job, type Order,
+} from './types.ts';
 
 type Slot = 'pending' | 'ioc';
+export function matchesMaker(job: Job, intent: Intent) {
+  const { mode, action } = job.plan;
+  return isMakerMode(mode) && intent.venue === 'GATE' && makerBatch(intent.text, intent.tif)?.mode === mode &&
+    intent.reduceOnly === (action === 'close') && intent.side === (action === 'close' ? 'SELL' : 'BUY');
+}
+function requireIntent(job: Job, slot: Slot, intent: Intent) {
+  if (slot === 'pending') {
+    if (!matchesMaker(job, intent)) throw conflict('挂单与计划模式或方向不符');
+    return;
+  }
+  // Once the maker is terminal its last report replaces the live intent.
+  const gate = job.pending ?? job.lastOrders.find(o => o.venue === 'GATE');
+  if (!gate || !matchesMaker(job, gate) || intent.tif !== 'IOC' || intent.venue !== job.plan.short ||
+      intent.side === gate.side || intent.reduceOnly !== gate.reduceOnly ||
+      iocBatch(intent.text) !== makerBatch(gate.text, gate.tif)!.id) {
+    throw conflict('IOC 与原挂单批次或方向不符');
+  }
+}
+
 const gap = (s: Ledger) => {
   const plan = s.job!.plan;
   return new D(s.owned.GATE).plus(s.owned[plan.short]).times(plan.action === 'open' ? 1 : -1);
@@ -29,6 +52,7 @@ async function send(rt: Runtime, slot: Slot, intent: Intent, guard: () => void) 
   guard();
   book.update(s => {
     const job = s.job!;
+    requireIntent(job, slot, intent);
     job.updatedAt = now();
     if (slot === 'pending') {
       if (s.inBatch || job.pending || job.ioc) throw conflict('上批尚未核清');
@@ -36,7 +60,7 @@ async function send(rt: Runtime, slot: Slot, intent: Intent, guard: () => void) 
       job.makerFilled = '0';
       s.pendingAt = job.updatedAt;
       Object.assign(s, emptyEvidence());
-      job.message = 'Gate RPI 挂单，按已成交股数对冲';
+      job.message = 'Gate ' + (intent.tif === 'POC' ? '普通 Maker' : 'RPI') + ' 挂单，按已成交股数对冲';
     } else {
       if (!s.inBatch || job.ioc || gap(s).lt(intent.qty)) throw conflict('对冲数量或原号已变化');
       s.iocEvidence = emptyEvidence();
@@ -65,7 +89,7 @@ async function send(rt: Runtime, slot: Slot, intent: Intent, guard: () => void) 
 }
 
 function sameMaker(intent: Intent, order: Order, id: string | null) {
-  return intent.tif === 'RPI' && intent.venue === 'GATE' && order.tif === 'RPI' && order.venue === 'GATE' &&
+  return isMakerTif(intent.tif) && intent.venue === 'GATE' && order.tif === intent.tif && order.venue === 'GATE' &&
     order.id === id && order.text === intent.text && order.side === intent.side && order.reduceOnly === intent.reduceOnly &&
     new D(order.qty).eq(intent.qty) && new D(order.price).eq(intent.price);
 }
@@ -97,13 +121,20 @@ function applyReport({ book, now }: Runtime, slot: Slot, order: Order) {
   }, undefined, order.terminal ? order : undefined);
 }
 
-async function readOrder(rt: Runtime, slot: Slot, identified?: (order: Order) => void) {
+async function lookupOrder(rt: Runtime, slot: Slot) {
   const { book } = rt, watch = watchEvidence(book, slot)!;
+  requireIntent(book.state.job!, slot, watch.intent);
   const order = await rt.client().lookup(watch.intent, watch.orderId, watch);
   if (!order) throw conflict('未查到原委托，禁止重发');
   rememberEvidence(watch, [order]);
+  return order;
+}
+
+async function readOrder(rt: Runtime, slot: Slot, identified?: (order: Order) => void, fetched?: Order) {
+  const { book } = rt;
+  const order = fetched ?? await lookupOrder(rt, slot);
   if (slot === 'pending') {
-    if (!sameMaker(watch.intent, order, watch.orderId)) throw new OrderEvidence();
+    if (!sameMaker(book.state.job!.pending!, order, book.evidence.pendingId)) throw new OrderEvidence();
     // A crash during a read or conflicting fill amounts veto accounting. They do
     // not invalidate a unique live identity. Conflicting identities veto both.
     if (!book.evidence.pendingIdentityConflict) identified?.(order);
@@ -116,6 +147,8 @@ async function readOrder(rt: Runtime, slot: Slot, identified?: (order: Order) =>
 // A successful DELETE only acknowledges the request. A terminal lookup and evidence fence
 // are mandatory even if the account is flat. A fresh live report is required for a retry.
 async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false, onLive?: () => Promise<void>) {
+  const job = rt.book.state.job!;
+  requireIntent(job, slot, job[slot]!);
   let cancels = Number(cancelSent);
   const maxCancels = onLive ? 3 : 2;
   const lastAttempt = onLive ? 4 : 2;
@@ -153,11 +186,11 @@ async function finishOrder(rt: Runtime, slot: Slot, cancelSent = false, onLive?:
       if (onLive && !rt.stopping()) await onLive();
     }
   }
-  throw conflict(slot === 'pending' ? 'RPI 撤单终态未确认，请立即到 CrossEx 核对余单' : 'IOC 终态未确认，未再次对冲');
+  throw conflict(slot === 'pending' ? 'Gate 撤单终态未确认，请立即到 CrossEx 核对余单' : 'IOC 终态未确认，未再次对冲');
 }
 
 // Re-entry after restart, manual reconcile or a failed batch. Never submit a new order.
-export async function recoverRpi(rt: Runtime) {
+export async function recoverMaker(rt: Runtime) {
   try {
     if (rt.book.state.job?.pending) await finishOrder(rt, 'pending');
   } finally {
@@ -203,14 +236,16 @@ async function confirmedAccount(rt: Runtime, maker: Intent, previous: Account['p
   throw conflict('未确认成交后的持仓');
 }
 
-export async function executeRpi(rt: Runtime, price: Pricing, guard: () => void) {
+export async function executeMaker(rt: Runtime, price: Pricing, guard: () => void) {
   const { book, now, market } = rt;
   const job = book.state.job!, { plan } = job, closing = plan.action === 'close';
+  if (!isMakerMode(plan.mode)) throw conflict('挂单模式无效');
+  const { tif, prefix, label } = MAKER_MODES[plan.mode];
   const api = rt.client();
-  if (!api.subscribe || !api.cancel) throw conflict('当前连接缺少 RPI 私有推送或撤单能力');
+  if (!api.subscribe || !api.cancel) throw conflict('当前连接缺少挂单所需的私有推送或撤单能力');
   const batch = randomUUID();
   const maker: Intent = {
-    venue: 'GATE', tif: 'RPI', text: 'koru-r-' + batch, qty: price.next, price: price.gateLimit!,
+    venue: 'GATE', tif, text: prefix + batch, qty: price.next, price: price.gateLimit!,
     reduceOnly: closing, side: closing ? 'SELL' : 'BUY',
   };
   const limit = price.shortLimit!;
@@ -220,6 +255,17 @@ export async function executeRpi(rt: Runtime, price: Pricing, guard: () => void)
   let wake: (() => void) | undefined;
   let exposedAt: number | undefined, expires = price.expiresAt;
   let deadline = 0;
+  const more = () => book.state.job?.pending?.text === maker.text && new D(book.evidence.pendingFill).gt(book.state.job.makerFilled!);
+  const readShort = async () => market.readQuote
+    ? market.readQuote(plan.short, { fresh: true, capacity: !closing, funding: false })
+    : (await market.read(plan.short, true)).short;
+  // Only a newly observed fill can start this read. Never reuse the pre-fill tracking snapshot.
+  let prefetched: { filled: string; at: number; quote: Promise<Quote | null> } | undefined;
+  function prefetch() {
+    if (!more() || prefetched || rt.stopping() || book.evidence.pendingConflict) return;
+    exposedAt ??= now();
+    prefetched = { filled: book.evidence.pendingFill, at: now(), quote: readShort().catch(() => null) };
+  }
   const withdraw = () => {
     withdrawing = true;
     wake?.();
@@ -233,7 +279,10 @@ export async function executeRpi(rt: Runtime, price: Pricing, guard: () => void)
     try {
       const revision = book.revision;
       capturePush(book, data, trade);
-      if (revision !== book.revision) wake?.();
+      if (revision !== book.revision) {
+        prefetch();
+        wake?.();
+      }
     } catch { lost(); }
   };
   const disconnect = await api.subscribe(book.state.binding!.uid, notify, lost).catch(() => {
@@ -246,7 +295,7 @@ export async function executeRpi(rt: Runtime, price: Pricing, guard: () => void)
     if (new D(e.pendingFill).gt(s.job.makerFilled!) || gap(s).gt(0)) exposedAt ??= now();
     if (rt.stopping() || s.job.status !== 'running' || e.pendingConflict || book.iocEvidence?.pendingConflict ||
         now() >= deadline || now() >= expires || now() < s.pendingAt! ||
-        (exposedAt !== undefined && now() - exposedAt >= RPI_DUST_MS)) withdraw();
+        (exposedAt !== undefined && now() - exposedAt >= MAKER_DUST_MS)) withdraw();
   };
   rt.stopMaker = withdraw;
   // Do not depend on the REST loop returning promptly to initiate cancellation.
@@ -255,20 +304,22 @@ export async function executeRpi(rt: Runtime, price: Pricing, guard: () => void)
     verified = o;
     if (withdrawing) withdraw();
   };
-  const more = () => !!book.state.job?.pending && new D(book.evidence.pendingFill).gt(book.state.job.makerFilled!);
 
   async function hedge() {
     const delta = gap(book.state);
     if (delta.isZero()) { exposedAt = undefined; return; }
     if (delta.lt(0) || delta.gt(maker.qty) || book.state.job?.ioc) throw conflict('对冲进度异常，未追加委托');
     exposedAt ??= now();
-    const [q, a] = await Promise.all([
-      market.readQuote ? market.readQuote(plan.short, { fresh: true, capacity: !closing, funding: false }) :
-        market.read(plan.short, true).then(m => m.short),
-      confirmedAccount(rt, maker, previous, more),
-    ]);
+    const early = prefetched;
+    prefetched = undefined;
+    const usable = early && early.filled === book.state.job?.makerFilled && now() >= early.at && now() - early.at < MAKER_DUST_MS;
+    const [quote, a] = await Promise.all([usable ? early.quote : readShort(), confirmedAccount(rt, maker, previous, more)]);
     if (more()) return;
-    const bound = rpiHedgeLimit(q, plan, maker.price, limit);
+    const q = !quote || (usable && (now() < early.at || now() - early.at >= MAKER_DUST_MS ||
+      quote.at < early.at || !freshHedgeQuote(quote, plan, now())))
+      ? await readShort() : quote;
+    if (more()) return;
+    const bound = makerHedgeLimit(q, plan, maker.price, limit);
     const qty = hedgeSize(q, plan, delta.toFixed(), bound);
     if (qty === '0') return;
     const guardHedge = () => {
@@ -291,17 +342,18 @@ export async function executeRpi(rt: Runtime, price: Pricing, guard: () => void)
   }
 
   try {
-    deadline = Math.min(now() + RPI_TTL_MS, job.validUntil);
+    deadline = Math.min(now() + MAKER_TTL_MS, job.validUntil);
     await send(rt, 'pending', maker, () => {
       guard();
-      if (withdrawing || now() >= deadline) throw conflict('RPI 私有连接或挂单授权失效');
+      if (withdrawing || now() >= deadline) throw conflict('私有连接或挂单授权失效');
     });
     let nextTrack = now() + 1000;
-    let final: Order | undefined;
+    let final: Order | undefined, fetched: Order | undefined;
     for (let round = 0; round < 80; round++) {
       const checkedAt = now();
       if (gap(book.state).isZero()) previous = book.state.owned;
       monitor();
+      prefetch();
       if (withdrawing) {
         await cancellation;
         // A single online drain owns every cancellation retry and any late fills.
@@ -316,14 +368,14 @@ export async function executeRpi(rt: Runtime, price: Pricing, guard: () => void)
         if (failures.length) throw failures[0];
       } else {
         try {
-          const report = await readOrder(rt, 'pending', identified);
+          const report = await readOrder(rt, 'pending', identified, fetched);
           if (report.terminal) final = report;
         } catch {
           // A missing or older snapshot cannot authorize a hedge or continued quoting.
           // Cancel and query the same identity, including any late fills, on the next pass.
           lost();
           continue;
-        }
+        } finally { fetched = undefined; }
       }
       if (gap(book.state).gt(0)) exposedAt ??= checkedAt;
       monitor();
@@ -331,12 +383,32 @@ export async function executeRpi(rt: Runtime, price: Pricing, guard: () => void)
       if (final) break;
       if (more() || withdrawing) continue;
       if (now() >= nextTrack) {
-        const [m, a] = await Promise.all([market.read(plan.short, true), liveAccount(rt, maker)]);
+        // A new fill pre-empts slow public tracking. Still collect and verify the private
+        // account read, which may contain conflicting evidence about the same live order.
+        const interrupted = new Promise<null>(resolve => {
+          wake = () => { if (more() || withdrawing) resolve(null); };
+        });
+        const account = liveAccount(rt, maker);
+        const tracking = Promise.all([market.read(plan.short, true), account]);
+        const result = await Promise.race([interrupted, tracking]).finally(() => { wake = undefined; });
+        if (!result) {
+          // Overlap the exact lookup with the outstanding private read. Both must settle
+          // before applying a fill. The hedge still needs a subsequent position snapshot.
+          const [prior, detail] = await Promise.allSettled([
+            account, more() && !withdrawing ? lookupOrder(rt, 'pending') : undefined,
+          ]);
+          if (prior.status === 'rejected') throw prior.reason;
+          if (!more() || !withinMaker(rt, maker, prior.value)) requireOwned(book.state, prior.value, now());
+          if (detail.status === 'rejected') lost();
+          else fetched = detail.value;
+          continue;
+        }
+        const [m, a] = result;
         if (more() && withinMaker(rt, maker, a)) continue;
         requireOwned(book.state, a, now());
         if (withdrawing) continue;
         const remaining = new D(maker.qty).minus(book.state.job!.makerFilled!).plus(gap(book.state));
-        if (!trackRpi(m, plan, now(), a, maker.price, limit, remaining.toFixed(), job.startOwned ?? '0')) {
+        if (!trackMaker(m, plan, now(), a, maker.price, limit, remaining.toFixed(), job.startOwned ?? '0')) {
           withdraw();
           continue;
         }
@@ -346,11 +418,11 @@ export async function executeRpi(rt: Runtime, price: Pricing, guard: () => void)
       }
       if (!more() && !withdrawing) {
         try {
-          await Promise.race([rt.pause(500), new Promise<void>(resolve => { wake = resolve; })]);
+          await Promise.race([new Promise<void>(resolve => { wake = resolve; }), rt.pause(500)]);
         } finally { wake = undefined; }
       }
     }
-    if (!final) throw conflict('RPI 回报频率异常，已停止挂单');
+    if (!final) throw conflict('Gate 回报频率异常，已停止挂单');
     if (!matched(book.state.owned, plan.short)) {
       const residual = gap(book.state);
       if (residual.gt(0) && !book.state.job?.pending && !book.state.job?.ioc) {
@@ -364,7 +436,7 @@ export async function executeRpi(rt: Runtime, price: Pricing, guard: () => void)
             attempts: 0,
             consecutiveRejects: 0,
             lastKind: 'partial',
-            lastReason: 'RPI 存在未对冲残腿，可一键平衡或继续等价差补对冲',
+            lastReason: label + ' 存在未对冲残腿，可一键平衡或继续等价差补对冲',
           };
         });
       }
@@ -372,18 +444,19 @@ export async function executeRpi(rt: Runtime, price: Pricing, guard: () => void)
     }
     await confirmedAccount(rt, maker, previous);
     if (final.rejection || ['FAIL', 'REJECT'].includes(final.status)) {
-      return { pause: true, message: final.rejection ?? 'Gate 拒绝 RPI 挂单，请核对做市权限，未切换模式' };
+      return { pause: true, message: final.rejection ?? (tif === 'RPI'
+        ? 'Gate 拒绝 RPI 挂单，请核对做市权限，未切换模式' : 'Gate 拒绝普通 Maker 挂单，请核对原单，未切换模式') };
     }
     if (disconnected || rt.stopping()) return { pause: true, message: '私有连接中断或服务停止，余单已核实，计划暂停' };
-    if (!withdrawing && new D(final.filled).lt(maker.qty)) return { pause: true, message: 'Gate RPI 提前结束，已核对成交，请检查原单' };
-    return { pause: false, message: 'RPI 余单及成交已核实，按间隔重算剩余数量和价格' };
+    if (!withdrawing && new D(final.filled).lt(maker.qty)) return { pause: true, message: 'Gate ' + label + ' 提前结束，已核对成交，请检查原单' };
+    return { pause: false, message: label + ' 余单及成交已核实，按间隔重算剩余数量和价格' };
   } catch (error) {
     withdraw();
     await cancellation;
     if (book.state.job?.pending) {
-      if (draining) throw conflict('Gate RPI 余单未核清，请立即到 CrossEx 按原号查撤');
+      if (draining) throw conflict('Gate ' + label + ' 余单未核清，请立即到 CrossEx 按原号查撤');
       try { await finishOrder(rt, 'pending', !!cancellation); }
-      catch { throw conflict('Gate RPI 余单未核清，请立即到 CrossEx 按原号查撤'); }
+      catch { throw conflict('Gate ' + label + ' 余单未核清，请立即到 CrossEx 按原号查撤'); }
     }
     if (!book.state.job?.pending && !book.state.job?.ioc && !book.blocked && !matched(book.state.owned, plan.short)) {
       const residual = gap(book.state);
@@ -399,7 +472,7 @@ export async function executeRpi(rt: Runtime, price: Pricing, guard: () => void)
               attempts: 0,
               consecutiveRejects: 0,
               lastKind: 'partial',
-              lastReason: 'RPI 对冲中止留下残腿，可一键平衡或继续等价差补对冲',
+              lastReason: label + ' 对冲中止留下残腿，可一键平衡或继续等价差补对冲',
             };
           });
         } catch { /* preserve original error */ }

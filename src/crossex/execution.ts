@@ -6,7 +6,8 @@ import { rememberEvidence, validateReport, watchEvidence, type privateReads } fr
 import { conflict, emptyEvidence, flat, venues, type Book, type Ledger } from './ledger.ts';
 import type { MarketFeed } from './market.ts';
 import { planHedgeSlice, priceBalance, pricePlan } from './pricing.ts';
-import { executeRpi, recoverRpi } from './rpi.ts';
+import { executeMaker, recoverMaker } from './rpi.ts';
+import { isFokMode, isJobFok, isMakerMode, isMakerTif, MAKER_MODES } from './types.ts';
 import type { Account, BalancePreview, CrossExClient, Intent, Job, Order, PendingHedge, Venue } from './types.ts';
 
 const samePositions = (a: Record<Venue, string>, b: Record<Venue, string>) =>
@@ -115,7 +116,7 @@ function recordTerminal(book: Book, order: Order, now: number) {
             const nextHedged = new D(job.pendingHedge.hedgedQty).plus(filled);
             job.pendingHedge.hedgedQty = nextHedged.toFixed();
             if (nextHedged.gte(job.pendingHedge.gateFilled) && matched(s.owned, job.plan.short)) {
-              job.batches++;
+              if (isFokMode(job.plan.mode)) job.batches++;
             }
           }
         } else if (job.pendingHedge) {
@@ -150,7 +151,7 @@ function recordTerminal(book: Book, order: Order, now: number) {
         job.pendingHedge.consecutiveRejects = 0;
         if (nextHedged.gte(job.pendingHedge.gateFilled) && matched(s.owned, job.plan.short)) {
           job.pendingHedge = null;
-          if (job.plan.mode !== 'rpi') job.batches++;
+          if (isFokMode(job.plan.mode)) job.batches++;
         } else {
           job.pendingHedge.lastKind = 'partial';
           job.pendingHedge.lastReason = '已补对冲 ' + nextHedged.toFixed() + ' / ' + job.pendingHedge.gateFilled + ' 股，继续等待剩余对冲';
@@ -233,11 +234,13 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent) {
 export async function verifyReconcile(runtime: Runtime): Promise<(s: Ledger) => void> {
   const { book, now } = runtime;
   const client = runtime.client();
-  if (book.state.job?.plan.mode === 'rpi' && (book.state.job.pending?.tif === 'RPI' || book.state.job.ioc)) {
-    await recoverRpi(runtime);
-  } else if (book.state.job?.pending) {
-    await resolvePending(runtime, client);
-  }
+  const job = book.state.job!;
+  if (isMakerMode(job.plan.mode) && (job.ioc || isMakerTif(job.pending?.tif))) {
+    await recoverMaker(runtime);
+  } else if (job.ioc || (!isFokMode(job.plan.mode) && !isMakerMode(job.plan.mode)) ||
+      (job.pending && !isJobFok(job.plan.mode, job.pending))) {
+    throw conflict('执行模式与在途委托不符，请人工核对');
+  } else if (job.pending) await resolvePending(runtime, client);
   // Read after lookup, never settle a pending order from a position delta alone.
   const account = await client.account();
   requireCurrent(account, now());
@@ -264,8 +267,7 @@ const SETTLEMENT_DELAY = 120_000;
 export function absentAfter(state: Ledger) {
   const at = state.pendingAt;
   const pending = state.job?.pending;
-  const fokPending = pending && (state.job?.plan.mode === 'rpi' ? pending.tif === 'FOK' : (!pending.tif || pending.tif === 'FOK'));
-  return state.job?.status === 'review' && !state.job.ioc && state.inBatch && fokPending &&
+  return state.job?.status === 'review' && !state.job.ioc && state.inBatch && pending && isJobFok(state.job.plan.mode, pending) &&
     !state.pendingId && state.pendingFill === '0' && state.orderEvidence === false &&
     at !== null && Number.isSafeInteger(at) ? at + SETTLEMENT_DELAY : null;
 }
@@ -435,9 +437,9 @@ export async function executeHedgeTick(
         s.inBatch = false;
         s.job!.pendingHedge = null;
         if (new D(s.job!.done).eq(plan.qty)) transition(s, 'completed', '计划已完成，两腿成交与持仓已核对', now());
-        else if (s.job!.status === 'running' && s.job!.plan.mode !== 'rpi') transition(s, 'running', '本批已核对，等待下一批', now());
+        else if (s.job!.status === 'running' && isFokMode(s.job!.plan.mode)) transition(s, 'running', '本批已核对，等待下一批', now());
         else transition(s, postMatchedStatus(s.job!, s.owned),
-          s.job!.plan.mode === 'rpi' ? '残腿已补对冲并核对，RPI 任务已暂停，如需继续挂单请手动确认继续执行' : '两腿已核对，不再追加委托', now());
+          isMakerMode(s.job!.plan.mode) ? '残腿已补对冲并核对，' + MAKER_MODES[s.job!.plan.mode].label + ' 任务已暂停，如需继续挂单请手动确认继续执行' : '两腿已核对，不再追加委托', now());
       });
       return {};
     }
@@ -597,9 +599,9 @@ export async function executeHedgeTick(
         s.inBatch = false;
         s.job!.pendingHedge = null;
         if (new D(s.job!.done).eq(plan.qty)) transition(s, 'completed', '计划已完成，两腿成交与持仓已核对', now());
-        else if (s.job!.status === 'running' && s.job!.plan.mode !== 'rpi') transition(s, 'running', '本批已核对，等待下一批', now());
+        else if (s.job!.status === 'running' && isFokMode(s.job!.plan.mode)) transition(s, 'running', '本批已核对，等待下一批', now());
         else transition(s, postMatchedStatus(s.job!, s.owned),
-          s.job!.plan.mode === 'rpi' ? '残腿已补对冲并核对，RPI 任务已暂停，如需继续挂单请手动确认继续执行' : '在途批次已核对，不再追加委托', now());
+          isMakerMode(s.job!.plan.mode) ? '残腿已补对冲并核对，' + MAKER_MODES[s.job!.plan.mode].label + ' 任务已暂停，如需继续挂单请手动确认继续执行' : '在途批次已核对，不再追加委托', now());
       });
       return {};
     }
@@ -724,7 +726,7 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
   let releaseL205Quota: (() => void) | undefined;
   try {
     requireWindow();
-    if (book.state.inBatch || job.pending) throw conflict('上批尚未结清');
+    if (book.state.inBatch || job.pending || job.ioc) throw conflict('上批尚未结清');
     const [snapshot, account] = await Promise.all([market.read(plan.short, true), client().account()]);
     if (!sameJob()) return {};
     requireWindow();
@@ -741,21 +743,23 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
       const releaseFn = runtime.checkL205BeforeOpen(plan, Number.isFinite(est) && est > 0 ? est : null);
       if (typeof releaseFn === 'function') releaseL205Quota = releaseFn;
     }
-    if (plan.mode === 'rpi') {
-      const outcome = await executeRpi(runtime, price, () => {
+    if (isMakerMode(plan.mode)) {
+      const { label } = MAKER_MODES[plan.mode];
+      const outcome = await executeMaker(runtime, price, () => {
         requireWindow();
         requirePlan(book.state, account, plan, now(), job.done, base);
-        if (!sameJob() || now() >= price.expiresAt) throw conflict('RPI 发送条件失效');
+        if (!sameJob() || now() >= price.expiresAt) throw conflict(label + ' 发送条件失效');
       });
       book.update(s => {
         const current = s.job!;
         s.inBatch = false;
-        if (new D(current.done).eq(plan.qty)) transition(s, 'completed', '计划已完成，RPI、IOC 与双腿持仓已核对', now());
+        if (new D(current.done).eq(plan.qty)) transition(s, 'completed', '计划已完成，' + label + '、IOC 与双腿持仓已核对', now());
         else if (current.status !== 'running') transition(s, current.status, '余单与两腿已核实，不再追加委托', now());
         else transition(s, outcome.pause ? 'paused' : 'running', outcome.message, now());
       });
       return {};
     }
+    if (!isFokMode(plan.mode)) throw conflict('执行模式无效');
     const started = now(), qty = price.next;
     const batchId = randomUUID();
     const beforeGate = { ...book.state.owned };

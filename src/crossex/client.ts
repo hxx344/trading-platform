@@ -7,6 +7,7 @@ import { gateAuthHeaders } from '../vendor/gate.mjs';
 import { validateCredentials } from './credentials.ts';
 import { parseTiers } from './market.ts';
 import { subscribePrivate } from './private-stream.ts';
+import { batchPrefix, incremental, iocBatch, isMakerTif, makerBatch } from './types.ts';
 import type { Account, Credentials, CrossExClient, EvidenceWatch, Intent, Observation, Order, PositionDetail, ReadWatch, Trade, Venue } from './types.ts';
 
 const HOST = 'https://api.gateio.ws';
@@ -17,7 +18,6 @@ const FINISHED = new Set(['FILLED', 'FAIL', 'REJECT', 'CANCELLED']);
 const PENDING = new Set(['NEW', 'OPEN', 'PARTIALLY_FILLED']);
 const HISTORY_LIMIT = 100;
 const LIVE_LEG_TIMEOUT = 2000;
-const incremental = (tif: unknown): tif is 'RPI' | 'IOC' => tif === 'RPI' || tif === 'IOC';
 const DENIED = new Set(['INVALID_KEY', 'INVALID_CREDENTIALS', 'INVALID_SIGNATURE', 'IP_FORBIDDEN',
   'READ_ONLY', 'FORBIDDEN', 'REQUEST_EXPIRED', 'ACCOUNT_LOCKED']);
 // Explicit validation/risk refusals only. In particular, duplicate text does not rule out a fill.
@@ -410,10 +410,12 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
 
 function validIntent(intent: Intent): void {
   check(VENUES.includes(intent.venue) && typeof intent.reduceOnly === 'boolean');
-  check(intent.tif === undefined || intent.tif === 'FOK' || intent.tif === (intent.venue === 'GATE' ? 'RPI' : 'IOC'));
   const buy = (intent.venue === 'GATE') !== intent.reduceOnly;
   check(intent.side === (buy ? 'BUY' : 'SELL'));
   check(typeof intent.text === 'string' && /^[a-z0-9_-]{1,63}$/.test(intent.text));
+  if (intent.tif === undefined || intent.tif === 'FOK') check(!batchPrefix.test(intent.text));
+  else if (intent.venue === 'GATE') check(makerBatch(intent.text, intent.tif));
+  else check(intent.tif === 'IOC' && iocBatch(intent.text));
   amount(intent.qty, 'positive');
   amount(intent.price, 'positive');
 }
@@ -809,7 +811,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     },
     async cancel(intent, orderId) {
       validIntent(intent);
-      check(intent.tif === 'RPI' && id(uid) && beforeSubmit, 'CrossEx 仅可撤销本任务的 Gate RPI 挂单');
+      check(isMakerTif(intent.tif) && id(uid) && beforeSubmit, 'CrossEx 仅可撤销本任务的 Gate 挂单');
       // The caller binds this exchange ID to the exact intent before authorizing
       // DELETE. The acknowledgement alone never proves cancellation or zero fill.
       const { status, data } = await request('DELETE', 'orders/' + id(orderId), '', undefined, LIVE_LEG_TIMEOUT);

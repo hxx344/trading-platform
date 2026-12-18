@@ -11,7 +11,8 @@ import { active, D, isFlat, matched, parseBalanceStrategy, parsePlan, parseShort
 import { conflict, digest, emptyEvidence, openLedger, venues, type Command, type Ledger } from './ledger.ts';
 import { createMarket, type MarketFeed } from './market.ts';
 import { leverageCheck, priceBalance, pricePlan } from './pricing.ts';
-import { recoverRpi } from './rpi.ts';
+import { matchesMaker, recoverMaker } from './rpi.ts';
+import { isFokMode, isMakerMode, isMakerTif } from './types.ts';
 import type { Account, BalancePreview, Credentials, Intent, Preview, Receipt, ShortVenue, State, Venue } from './types.ts';
 
 const fingerprint = ({ key, secret }: Credentials) => digest(JSON.stringify([key, secret]));
@@ -158,15 +159,16 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
       const guard = () => {
         assertWriter();
         const job = book.state.job;
-        if (job?.plan.mode !== 'rpi' || job.pending?.text !== intent.text || intent.venue !== 'GATE' ||
-            intent.tif !== 'RPI' || book.evidence.pendingId !== orderId || book.evidence.pendingIdentityConflict ||
+        if (!job?.pending || !matchesMaker(job, intent) || !matchesMaker(job, job.pending) ||
+            job.pending.text !== intent.text || job.pending.price !== intent.price || job.pending.qty !== intent.qty ||
+            book.evidence.pendingId !== orderId || book.evidence.pendingIdentityConflict ||
             fingerprint(connected()) !== fingerprint(credentials) || held?.uid !== uid) {
-          throw conflict('RPI 撤单身份已变化');
+          throw conflict('Gate 挂单身份已变化，不能撤单');
         }
       };
       guard();
       const api = clientFactory(credentials, undefined, guard, uid);
-      if (!api.cancel) throw conflict('当前连接无法撤销 RPI');
+      if (!api.cancel) throw conflict('当前连接无法撤销 Gate 挂单');
       await api.cancel(intent, orderId);
     },
   };
@@ -433,7 +435,9 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     const prior = book.replay(cmd);
     if (prior) return prior;
     const confirmMode = (expected: Preview['plan']['mode']) => {
-      if ((body.mode === undefined ? 'fok' : body.mode) !== (expected ?? 'fok')) throw conflict('请重新确认执行模式');
+      if (isFokMode(expected) ? !isFokMode(body.mode) : !isMakerMode(expected) || body.mode !== expected) {
+        throw conflict('请重新确认执行模式');
+      }
     };
     assertActive();
     if (commanding) {
@@ -514,7 +518,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
             if (!new D(job.plan.shortLeverage).eq(account.leverage[job.plan.short])) {
               throw conflict('空腿实际杠杆已变化，请先核对杠杆或改用一键平衡');
             }
-            if (job.plan.mode !== 'rpi' && new D(job.done).plus(unhedged).lt(job.plan.qty) &&
+            if (isFokMode(job.plan.mode) && new D(job.done).plus(unhedged).lt(job.plan.qty) &&
                 !new D(job.plan.gateLeverage).eq(account.leverage.GATE)) {
               throw conflict('Gate 实际杠杆已变化，请先核对杠杆或改用一键平衡');
             }
@@ -824,7 +828,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         try { await acquireRecoveryLock(); await reconcile(runtime); }
         catch { book.update(s => transition(s, 'review', '重启后未能结清，请核对委托和残腿', now())); }
       } else if (needsRecovery() && now() >= nextCheck) {
-        try { await acquireRecoveryLock(); await recoverRpi(runtime); }
+        try { await acquireRecoveryLock(); await recoverMaker(runtime); }
         catch { /* Keep review and original IDs. Each pass must re-identify the live order. */ }
         nextCheck = now() + (held ? 30_000 : 3000);
       } else if (leverage && !active(book.state) && now() >= nextCheck) {
@@ -867,7 +871,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
   }
   function needsRecovery() {
     const job = book.state.job;
-    return job?.status === 'review' && job.plan.mode === 'rpi' && (job.pending?.tif === 'RPI' || Boolean(job.ioc));
+    return job?.status === 'review' && isMakerMode(job.plan.mode) && (isMakerTif(job.pending?.tif) || Boolean(job.ioc));
   }
   // A retired writer may still be draining when this instance acquires its lease.
   // Only reacquire the persisted UID for recovery, never switch accounts or resume.
@@ -1002,7 +1006,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         } finally { commandDone = undefined; clearTimeout(timer); }
       }
       if (needsRecovery() && !commanding && !working) {
-        try { await recoverRpi(runtime); } catch { /* Original IDs survive into the next lease. */ }
+        try { await recoverMaker(runtime); } catch { /* Original IDs survive into the next lease. */ }
       }
     },
     beginStop() { stopping = true; runtime.stopMaker?.(); wake(); },

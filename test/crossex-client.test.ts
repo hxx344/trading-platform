@@ -388,13 +388,14 @@ const knownTrade = { ...otherTrade, order_id: order.order_id, text: intent.text,
 
 const uuid = 'e7caf318-01be-49ed-84f8-f4ef404b284e';
 const maker: Intent = { ...intent, text: 'koru-r-' + uuid, tif: 'RPI' };
+const ordinary: Intent = { ...intent, text: 'koru-m-' + uuid, tif: 'POC' };
 const hedge: Intent = { ...intent, side: 'SELL', venue: 'OKX', text: 'koru-i-' + uuid + '-0123456789abcdef', tif: 'IOC' };
 const makerRow = { ...order, text: maker.text, time_in_force: 'RPI', state: 'PARTIALLY_FILLED', executed_qty: '0.03' };
 const ack = { text: maker.text, order_id: order.order_id };
 const byId = 'orders/' + ack.order_id;
 
-test('CrossEx signs Gate RPI and short-leg IOC only for their own directions, including both reduce-only exits', async () => {
-  for (const base of [maker, hedge, { ...hedge, venue: 'BINANCE' as const }]) {
+test('CrossEx signs Gate POC/RPI and short-leg IOC only for their own directions, including both reduce-only exits', async () => {
+  for (const base of [ordinary, maker, hedge, { ...hedge, venue: 'BINANCE' as const }]) {
     for (const reduceOnly of [false, true]) {
       const side = (base.venue === 'GATE') !== reduceOnly ? 'BUY' : 'SELL';
       const target: Intent = { ...base, side, reduceOnly };
@@ -406,13 +407,40 @@ test('CrossEx signs Gate RPI and short-leg IOC only for their own directions, in
         symbol: base.venue + '_FUTURE_KORU_USDT', text: target.text, side, qty: '0.1', price: '6.45', type: 'LIMIT',
         time_in_force: target.tif, position_side: 'NONE', reduce_only: String(reduceOnly),
       });
-      for (const tif of [null, 'GTC', 'POC', base.tif === 'IOC' ? 'RPI' : 'IOC']) {
+      for (const tif of [null, undefined, 'GTC', 'FOK', 'POC', 'RPI', 'IOC'].filter(tif => tif !== base.tif)) {
         await assert.rejects(client.place({ ...target, tif } as Intent), OrderRejected);
       }
+      await assert.rejects(client.place({ ...target, text: target.text.slice(0, -1) }), OrderRejected);
+      await assert.rejects(client.place({ ...target, venue: base.venue === 'GATE' ? 'OKX' : 'GATE',
+        side: side === 'SELL' ? 'BUY' : 'SELL' }), OrderRejected);
       await assert.rejects(client.place(target, { ...tracker().watch, intent: { ...target, tif: 'FOK' } }), OrderEvidence);
       await assert.rejects(client.proveMissing(target, Date.now() - 180_000), /双 FOK/);
       assert.equal(calls.length, 1);
     }
+  }
+});
+
+test('普通 Maker 只按专户 POC 原单采证和撤单，RPI 或异号回报不能确认为本单', async () => {
+  const row = { ...makerRow, text: ordinary.text, time_in_force: 'POC' };
+  const { client, calls } = fixture({ [byId]: row, history_orders: [row] }, () => {}, '19');
+  const { watch, seen } = tracker(ack.order_id);
+  watch.intent = ordinary;
+  const partial = await client.lookup(ordinary, ack.order_id, watch);
+  assert.equal(partial?.tif, 'POC');
+  assert.equal(partial?.filled, '0.03');
+  assert.deepEqual((await client.history()).orders, [partial]);
+  await client.cancel!(ordinary, ack.order_id);
+  assert.deepEqual(calls.at(-1), { method: 'DELETE', path: byId, query: '', body: '' });
+  for (const bad of [{ time_in_force: 'RPI' }, { text: maker.text }, { user_id: '20' }]) {
+    const f = fixture({ [byId]: { ...row, ...bad } }, () => {}, '19');
+    await assert.rejects(f.client.lookup(ordinary, ack.order_id, watch), OrderEvidence);
+    await assert.rejects(f.client.cancel!(ordinary, ack.order_id), OrderEvidence);
+  }
+  assert.ok(seen.some(o => o.identityConflict));
+  for (const f of [fixture({}, () => {}, undefined), fixture({}, undefined, '19')]) {
+    await assert.rejects(f.client.place(ordinary), OrderRejected);
+    await assert.rejects(f.client.cancel!(ordinary, ack.order_id));
+    assert.equal(f.calls.length, 0);
   }
 });
 

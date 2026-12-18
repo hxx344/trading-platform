@@ -1,6 +1,7 @@
 import { alreadyCaptured, classify, collectEvidence, evidenceRows, type EvidenceRow } from './client.ts';
 import { D } from './guards.ts';
 import { conflict, type Book, type PendingEvidence } from './ledger.ts';
+import { incremental, isMakerMode } from './types.ts';
 import type { EvidenceWatch, Observation, Order, ReadBatch, ReadWatch, Trade } from './types.ts';
 
 type Slot = 'pending' | 'ioc';
@@ -184,7 +185,7 @@ export function privateReads(book: Book) {
         const target = current();
         if (!target) return;
         const rows = evidenceRows(data, trade);
-        if (target.intent.tif === 'RPI' || target.intent.tif === 'IOC') {
+        if (incremental(target.intent.tif)) {
           collectEvidence(target, rows);
           return;
         }
@@ -226,7 +227,7 @@ export function privateReads(book: Book) {
 
   function begin() {
     const first = beginSlot('pending');
-    if (!first || book.state.job?.plan.mode !== 'rpi') return first;
+    if (!first || !isMakerMode(book.state.job?.plan.mode)) return first;
     const second = beginSlot('ioc')!;
     const both = (fn: (read: typeof second) => void) => {
       try { fn(first); } finally { fn(second); }

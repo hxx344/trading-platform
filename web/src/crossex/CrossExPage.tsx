@@ -1,11 +1,11 @@
 import './crossex.css';
 import { useState } from 'react';
 import { KeyRound, RefreshCw } from 'lucide-react';
-import { RPI_DUST_MS, RPI_TTL_MS, type ShortVenue, type State } from '../../../src/crossex/types.ts';
+import { isMakerMode, MAKER_DUST_MS, MAKER_TTL_MS, type ShortVenue, type State } from '../../../src/crossex/types.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import { Account, History, PendingLeverage, Positions, Progress } from './CrossExAccount.tsx';
 import { Dividend, Quotes, Risk } from './CrossExMarket.tsx';
-import { availableToClose, type Draft, num, previewLimits, summary, toClose, VENUE } from './crossex-form.ts';
+import { availableToClose, type Draft, modeLabel, num, previewLimits, summary, toClose, VENUE } from './crossex-form.ts';
 import { useCrossEx, type CrossExVM } from './use-crossex.ts';
 import { clock } from '../labels.ts';
 import { Callout, StatePanel } from '../StateViews.tsx';
@@ -16,7 +16,7 @@ type TextField = Exclude<keyof Draft, 'timed' | 'unit' | 'action' | 'short' | 'm
 function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
   const { preview, draft, edit, estimate, busy, deny, now } = vm;
   const opening = draft.action === 'open', amount = opening && draft.unit === 'amount';
-  const rpi = draft.mode === 'rpi';
+  const maker = isMakerMode(draft.mode);
   const live = !!state.account;
   const p = estimate?.pricing;
   const remaining = preview ? Math.min(30, Math.ceil((preview.expiresAt - now) / 1000)) : 0;
@@ -33,7 +33,7 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
     edit({ short, shortLeverage: short === 'BINANCE' ? '20' : '12', ...(opening ? {} : toClose(state, short)) });
   }
   return <section className="panel cx-ticket">
-    <div className="panel-heading"><h2>双腿委托{vm.busyJob ? '草稿' : ''}</h2><small className={live ? 'cx-warn' : 'muted'}>{live ? '实盘 · 全仓' : '公开试算'} · {rpi ? 'RPI + IOC' : '限价 FOK'}</small></div>
+    <div className="panel-heading"><h2>双腿委托{vm.busyJob ? '草稿' : ''}</h2><small className={live ? 'cx-warn' : 'muted'}>{live ? '实盘 · 全仓' : '公开试算'} · {modeLabel(draft.mode)}</small></div>
     <div className="panel-body">
       <fieldset disabled={busy} aria-label="委托参数">
         <div className="cx-seg">
@@ -45,10 +45,11 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
             <button key={v} aria-pressed={draft.short === v} onClick={() => setShort(v)}>{VENUE[v]}</button>)}</div>
         </div>
         <div className="cx-seg" role="group" aria-label="执行模式">
-          <button aria-pressed={!rpi} onClick={() => edit({ mode: 'fok' })}>双 FOK</button>
-          <button aria-pressed={rpi} onClick={() => edit({ mode: 'rpi' })}>RPI 挂单 + IOC 对冲</button>
+          <button aria-pressed={draft.mode === 'fok'} onClick={() => edit({ mode: 'fok' })}>双 FOK</button>
+          <button aria-pressed={draft.mode === 'maker'} aria-label="普通 Maker 挂单 + IOC 对冲" onClick={() => edit({ mode: 'maker' })}>普通 Maker + IOC</button>
+          <button aria-pressed={draft.mode === 'rpi'} aria-label="RPI 挂单 + IOC 对冲" onClick={() => edit({ mode: 'rpi' })}>RPI + IOC</button>
         </div>
-        {rpi && <small className="muted">Gate 需 RPI 做市权限，拒单不换模式。按已成交股数在 {VENUE[draft.short]} 吃单对冲。挂单满 {RPI_TTL_MS / 1000} 秒或改价时先撤单核实，零头最多累计 {RPI_DUST_MS / 1000} 秒。</small>}
+        {maker && <small className="muted">{draft.mode === 'maker' ? 'Gate 普通限价只挂单（POC），无需 RPI 权限。' : 'Gate 需 RPI 做市权限。'}拒单不换模式。每次核实新成交后立即在 {VENUE[draft.short]} 吃单对冲，不等下一批。挂单满 {MAKER_TTL_MS / 1000} 秒或改价时先撤单核实，零头最多累计 {MAKER_DUST_MS / 1000} 秒。</small>}
         <div className="cx-line">
           {opening ? <div className="cx-seg">
             <button aria-pressed={amount} onClick={() => edit({ unit: 'amount' })}>按金额折算</button>
@@ -62,13 +63,13 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
         {amount ? field('amount', '每腿参考金额', 'USDT') : field('qty', '每腿总股数', 'KORU')}
         {amount && <small className="muted">按较高标记价向下取整，{preview ? '预览锁定' : '当前'}每腿 <b>{estimate?.plan?.qty ?? '—'}</b> 股。实际金额随成交价变化。</small>}
         {draft.timed && <div className="cx-two">{field('slice', '每批上限', '股')}{field('intervalSec', '批次间隔', '秒')}</div>}
-        <div className="cx-two">{field('spreadBps', '最低价差', 'bp')}{field('slippageBps', rpi ? '对冲滑点上限' : '单腿滑点上限', 'bp')}</div>
-        <small className="muted">{rpi ? '按空腿普通深度、滑点和最低价差推算 Gate 挂单价，含 RPI 深度仅供参考。' : '按买一或卖一限制滑点，用两腿限价核对最低价差。'}1 bp = 0.01%。</small>
+        <div className="cx-two">{field('spreadBps', '最低价差', 'bp')}{field('slippageBps', maker ? '对冲滑点上限' : '单腿滑点上限', 'bp')}</div>
+        <small className="muted">{maker ? '按空腿普通深度、滑点和最低价差推算 Gate 挂单价，含 RPI 深度仅供参考。' : '按买一或卖一限制滑点，用两腿限价核对最低价差。'}1 bp = 0.01%。</small>
         {!live && <>{field('capital', '模拟本金', 'USDT')}<div className="cx-two">{field('gateLeverage', 'Gate 模拟杠杆', '×')}{field('shortLeverage', '空腿模拟杠杆', '×')}</div></>}
         <div className="cx-two">{field('feeBps', '每腿单程费率假设', 'bp')}{field('dividend', '每股股息差假设', 'USDT')}</div>
       </fieldset>
       <div className="cx-line"><span>预计 {p?.batches ?? '—'} 批</span><span>限价最差价差 <b>{num(p?.worstBps, 2)} bp</b></span></div>
-      {rpi && !preview && p?.gateLimit && p.shortLimit && p.expiresAt > now && !p.errors.length && !vm.unavailable &&
+      {maker && !preview && p?.gateLimit && p.shortLimit && p.expiresAt > now && !p.errors.length && !vm.unavailable &&
         <div className="cx-line"><span>试算挂单价 <b>{p.gateLimit}</b></span><span>{VENUE[draft.short]} IOC 保护价 <b>{p.shortLimit}</b> USDT</span></div>}
       {live && <div className="cx-line"><span>可用 <b>{num(state.account?.available, 2)} USDT</b></span>
         <span>当前杠杆 <b>{state.account?.leverage.GATE}× / {state.account?.leverage[draft.short]}×</b></span></div>}
@@ -80,7 +81,7 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
         <p className="cx-pre">{summary(preview.plan)}</p>
         {opening && vm.existingQty && <p>当前持仓 {vm.existingQty} 股，本次开仓 {preview.plan.qty} 股，完成后每腿合计 {new Decimal(vm.existingQty).plus(preview.plan.qty).toFixed()} 股。</p>}
         <p>{previewLimits(preview)}</p>
-        {rpi && <p>每次重新挂单前按最新盘口定价。单批最多可能有 {preview.plan.slice} 股尚未对冲，IOC 部分成交或零头不足起订时可能留下残腿。</p>}
+        {maker && <p>每次重新挂单前按最新盘口定价。单批最多可能有 {preview.plan.slice} 股尚未对冲，IOC 部分成交或零头不足起订时可能留下残腿。</p>}
         <p>可用保证金 {num(preview.account.available, 2)}，挂单 IM {num(preview.pricing.orderIM, 2)} USDT。</p>
         {opening && <p>含缓冲所需保证金 {num(preview.pricing.requiredMargin, 2)} USDT。</p>}
         <div className="toolbar">

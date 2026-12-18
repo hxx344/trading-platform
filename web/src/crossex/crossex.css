@@ -69,7 +69,7 @@
 .cx-desk .data td{white-space:nowrap}
 .cx-desk .data td:last-child{white-space:normal;min-width:120px}
 .cx-desk .cx-pos-table td:last-child{white-space:nowrap;min-width:0}
-.cx-positions-panel .panel-body{display:grid;gap:var(--space-md);min-width:0}
+.cx-positions-panel .panel-body{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--space-md);min-width:0}
 .cx-balance{padding:var(--space-md);border:1px solid var(--warning-border);border-radius:var(--radius-sm);background:var(--surface-1);scroll-margin-top:var(--topbar-height)}
 .cx-balance-form{grid-template-columns:minmax(0,220px) auto;align-items:end;justify-content:start}
 @media(max-width:1200px){

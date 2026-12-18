@@ -127,7 +127,7 @@ export function CrossExPage({ onExpired, retired }: { onExpired: () => void; ret
     {state.accountError && <Callout tone="error">{state.accountError}</Callout>}
     <PendingLeverage vm={vm} state={state} />
     {state.job && <Progress vm={vm} job={state.job} state={state} />}
-    {state.configured && <Positions vm={vm} state={state} />}
+    {state.configured && <Positions key={state.sessionScope + ':' + state.bindingVersion} vm={vm} state={state} />}
     {settings && <Account key={state.sessionScope + ':' + state.bindingVersion} vm={vm} state={state} />}
     <div className="cx-grid">
       <Quotes key={state.sessionScope} market={state.market} pricing={pricing} now={now} preview={vm.preview}

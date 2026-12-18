@@ -150,7 +150,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     book, market, client, now, reads,
     pause: pause ?? (ms => context ? context.pause(ms) : new Promise(resolve => setTimeout(resolve, ms))),
     stopping: () => stopping || Boolean(context?.stopped()),
-    ...(checkL205 ? { checkL205BeforeOpen: (plan, notionalUsd) => guardL205Open(plan.short, notionalUsd, true) } : {}),
+    ...(checkL205 ? { checkL205BeforeOpen: (plan, notionalUsd, reserve = true) => guardL205Open(plan.short, notionalUsd, reserve) } : {}),
     // During drain only this exact cancellation is authorized. The writer and account lock
     // are still required, even after a disk failure or the stop signal.
     async cancelMaker(intent, orderId) {
@@ -418,7 +418,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
     // Keep old, flat-only commands replayable with their original digest.
     const scope = operation === 'leverage' ? ['revision', 'expectedPosition', 'positionVersion']
       : operation === 'settle-leverage' ? ['revision', 'positionVersion'] : [];
-    const mode = operation === 'start' || action === 'resume' ? ['mode'] : [];
+    const mode = operation === 'start' || action === 'resume' || action === 'resume-hedge' ? ['mode'] : [];
     const body = exactSecretKeys(raw, ['requestId', 'confirm', ...options[operation], ...extra], ['sessionScope', ...scope, ...mode]);
     if (body.sessionScope !== undefined && body.sessionScope !== sessionScope(subject)) throw conflict('登录会话已变化，请重新确认');
     if (!validTradeRequestId(body.requestId) || !subject || body.confirm !== true) throw conflict('须携带请求编号并明确确认操作');
@@ -498,6 +498,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           if (working || job.pending || job.ioc || job.stopRequested || !['paused', 'review'].includes(job.status)) {
             throw conflict('当前状态不能继续等价差补对冲');
           }
+          confirmMode(job.plan.mode);
           const account = await client().account();
           requireOwned(s, account, now());
           const inferred = inferPendingHedge(s, now());
@@ -512,6 +513,10 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
             if (account.openBlocked) throw conflict(account.openBlocked);
             if (!new D(job.plan.shortLeverage).eq(account.leverage[job.plan.short])) {
               throw conflict('空腿实际杠杆已变化，请先核对杠杆或改用一键平衡');
+            }
+            if (job.plan.mode !== 'rpi' && new D(job.done).plus(unhedged).lt(job.plan.qty) &&
+                !new D(job.plan.gateLeverage).eq(account.leverage.GATE)) {
+              throw conflict('Gate 实际杠杆已变化，请先核对杠杆或改用一键平衡');
             }
             guardL205Open(job.plan.short, null, false);
           }
@@ -607,20 +612,26 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
         if (spec.venue !== view.venue || spec.side !== view.side || spec.reduceOnly !== view.reduceOnly || info.residualQty !== view.residualQty) {
           throw conflict('残腿持仓已变化，请重新预览一键平衡');
         }
+        if (!view.reduceOnly && !new D(account.leverage[view.venue]).eq(view.account.leverage[view.venue])) {
+          throw conflict('目标腿杠杆已变化，请重新预览一键平衡');
+        }
         const freshPricing = priceBalance(targetQuote, {
           strategy: view.strategy, side: view.side, reduceOnly: view.reduceOnly, qty: view.residualQty,
           slippageBps: view.slippageBps, feeBps: book.state.job!.plan.feeBps,
         }, now(), account);
-        if (freshPricing.errors.length || freshPricing.qty !== view.qty || !freshPricing.worstPrice) {
+        if (freshPricing.errors.length || freshPricing.qty !== view.qty || !freshPricing.worstPrice || !freshPricing.limitPrice) {
           throw conflict(freshPricing.errors.join('；') || '盘口条件已变化，请重新预览一键平衡');
         }
+        const actualLimit = view.side === 'BUY'
+          ? D.min(view.limitPrice, freshPricing.limitPrice).toFixed()
+          : D.max(view.limitPrice, freshPricing.limitPrice).toFixed();
         const priceExceeded = view.side === 'BUY'
-          ? new D(freshPricing.worstPrice).gt(view.limitPrice)
-          : new D(freshPricing.worstPrice).lt(view.limitPrice);
+          ? new D(freshPricing.worstPrice).gt(actualLimit)
+          : new D(freshPricing.worstPrice).lt(actualLimit);
         if (priceExceeded) throw conflict('最新盘口已超出预览保护价，请重新预览一键平衡');
         let releaseL205Quota: (() => void) | undefined;
         if (!view.reduceOnly) {
-          const est = Number(new D(view.qty).times(view.limitPrice).toFixed(2));
+          const est = Number(new D(view.qty).times(actualLimit).toFixed(2));
           const releaseFn = guardL205Open(view.shortVenue, Number.isFinite(est) && est > 0 ? est : null, true);
           if (typeof releaseFn === 'function') releaseL205Quota = releaseFn;
         }
@@ -631,7 +642,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           venue: view.venue,
           side: view.side,
           qty: view.qty,
-          price: view.limitPrice,
+          price: actualLimit,
           reduceOnly: view.reduceOnly,
           text: (view.strategy === 'reduce' ? 'koru-br-' : 'koru-bh-') + randomUUID(),
         };
@@ -656,17 +667,18 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
             }
             requireOwned(book.state, account, now());
           };
-          const outcome = await executeAcceptedBalance(runtime, view, intent, beforeBalance, guardDispatch);
-          if (outcome.status === 'rejected') {
-            book.rejectAccepted(cmd.requestId, outcome.message, draft => {
+          const outcome = await executeAcceptedBalance(runtime, view, intent, beforeBalance, guardDispatch, msg => {
+            book.rejectAccepted(cmd.requestId, msg, draft => {
               draft.job!.pending = null;
               draft.pendingAt = null;
               Object.assign(draft, emptyEvidence());
-              draft.job!.message = outcome.message;
+              draft.job!.message = msg;
               draft.job!.updatedAt = now();
             });
             accepted = undefined;
             alreadyRecorded = true;
+          });
+          if (outcome.status === 'rejected') {
             throw conflict(outcome.message);
           }
           if (outcome.status === 'done' && outcome.matched) {
@@ -674,7 +686,7 @@ export function openCrossEx({ dir, assertWriter, now = Date.now, market = create
           }
           return { message: outcome.message, jobId };
         } finally {
-          if (releaseL205Quota && (!acceptedBalance || !book.state.inBatch || alreadyRecorded)) {
+          if (releaseL205Quota && (!acceptedBalance || (!book.state.job?.pending && !book.state.job?.ioc) || alreadyRecorded)) {
             try { releaseL205Quota(); } catch { /* best effort */ }
           }
         }

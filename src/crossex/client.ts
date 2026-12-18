@@ -35,7 +35,13 @@ const REFUSED = new Set([
   'TRADE_NOT_SUPPORT_SYMBOLS_ERROR',
 ]);
 
-export class OrderRejected extends Error {}
+export class OrderRejected extends Error {
+  readonly fatal: boolean;
+  constructor(message: string, fatal = true) {
+    super(message);
+    this.fatal = fatal;
+  }
+}
 class ReadFailure extends Error {}
 /** Even an inconsistent order response bars an operator from later declaring it absent. */
 export class OrderEvidence extends Error {
@@ -664,7 +670,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       if (DENIED.has(error.label)) throw new OrderRejected('CrossEx 拒绝授权，请检查密钥、交易权限与时间');
       if (path === 'orders') {
         const refusal = orderRefusal(error, payload.time_in_force);
-        if (refusal) throw new OrderRejected(refusal.message);
+        if (refusal) throw new OrderRejected(refusal.message, refusal.fatal);
       }
       if (REFUSED.has(error.label)) throw new OrderRejected(path === 'orders'
         ? 'CrossEx 拒绝委托，请核对合约限制、持仓和可用保证金'

@@ -22,7 +22,7 @@ const plan: Plan = {
 const credentials = { key: 'fictional-key', secret: 'fictional-secret' };
 const subject = 'fixture-session';
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'tp-crossex-'));
   const a: Account = {
     uid: '42', at: 0, available: '100000', equity: '100000', initialMargin: '0', positions: flat(), openOrders: [], risks: {},
@@ -45,6 +45,7 @@ async function fixture(t: TestContext) {
     writer: undefined as (() => void) | undefined,
     reads: {} as Partial<Pick<CrossExClient, 'lookup' | 'history' | 'account'>>,
     lookup: undefined as ((order: Order) => Order) | undefined,
+    syncNonFatalHedge: false,
   };
   const quote = (venue: Venue): Quote => {
     const bid = venue === 'GATE' ? '9.99' : flags.shortBid, ask = venue === 'GATE' ? '10' : '10.02';
@@ -85,6 +86,9 @@ async function fixture(t: TestContext) {
         assert.ok(flags.locked);
         await flags.onBeforePlace?.(intent);
         if (flags.absent) throw new Error('request never arrived');
+        if (intent.venue !== 'GATE' && flags.syncNonFatalHedge) {
+          throw new OrderRejected('目标价位流动性不足，FOK/IOC 未成交', false);
+        }
         if (intent.venue !== 'GATE' && flags.rejectHedge) throw new OrderRejected('交易所拒绝');
         const filled = intent.venue === 'GATE' && flags.gateFill ? flags.gateFill : intent.qty;
         const order: Order = {
@@ -118,6 +122,7 @@ async function fixture(t: TestContext) {
         a.leverage[venue] = leverage;
       },
     }),
+    ...extraOpts,
   };
   let service = openCrossEx(opts);
   t.after(() => { service.close(); rmSync(dir, { recursive: true, force: true }); });
@@ -3034,4 +3039,140 @@ test('CrossEx 一键平衡边界：平仓残腿、FOK 0成交可重试、同步�
   assert.equal(settled.job!.status, 'completed');
   assert.equal(settled.job!.done, '15');
   assert.deepEqual(settled.owned, flat());
+
+  // 2. 价格漂移拦截、有利价收紧保护价、预览过期、hedge 杠杆漂移拦截
+  const fDrift = await fixture(t);
+  fDrift.flags.onPlace = async () => { if (fDrift.orders.length === 1) fDrift.flags.shortBid = '9.0'; };
+  await fDrift.start({ qty: '15', slice: '15', spreadBps: '-10', slippageBps: '10' });
+  await fDrift.tick();
+  await fDrift.control('pause');
+  fDrift.flags.shortBid = '10.01';
+  // 2a. 价格向不利方向漂移超出预览保护价 -> 拒绝（Binance SELL limitPrice ~ 10.000，盘口骤跌到 9.50）
+  const bpDrift = await fDrift.service.balancePreview({ strategy: 'hedge', slippageBps: '10' }, subject);
+  fDrift.flags.shortBid = '9.50';
+  await assert.rejects(fDrift.send('balance', { previewId: bpDrift.previewId }, 'bal-drift-1'), /超出预览保护价/);
+  assert.equal(fDrift.orders.length, 1);
+
+  // 2b. 预览 30 秒过期拦截
+  fDrift.flags.shortBid = '10.01';
+  const bpExp = await fDrift.service.balancePreview({ strategy: 'hedge', slippageBps: '10' }, subject);
+  fDrift.flags.now += 31_000;
+  await assert.rejects(fDrift.send('balance', { previewId: bpExp.previewId }, 'bal-exp-1'), /预览失效/);
+
+  // 2c. hedge 策略下预览后目标腿杠杆漂移 -> 拦截
+  const bpLev = await fDrift.service.balancePreview({ strategy: 'hedge', slippageBps: '10' }, subject);
+  fDrift.a.leverage.BINANCE = '10';
+  await assert.rejects(fDrift.send('balance', { previewId: bpLev.previewId }, 'bal-lev-1'), /目标腿杠杆已变化/);
+  fDrift.a.leverage.BINANCE = '20';
+
+  // 2d. 盘口向有利方向移动（shortBid 从 10.01 涨到 10.20）-> 实际发单保护价应按安全方向收紧至不低于 freshPricing.limitPrice
+  const bpTight = await fDrift.service.balancePreview({ strategy: 'hedge', slippageBps: '10' }, subject);
+  fDrift.flags.shortBid = '10.20';
+  await fDrift.send('balance', { previewId: bpTight.previewId }, 'bal-tight-1');
+  const sentOrder = fDrift.orders.at(-1)!;
+  assert.equal(sentOrder.venue, 'BINANCE');
+  assert.ok(Number(sentOrder.price) > Number(bpTight.limitPrice), '有利行情应向安全方向收紧限价');
+});
+
+test('CrossEx R3 复核回归：L205 配额不泄漏、postHedge 读失败不撕裂状态、同步 422 流动性拒单走退避、连续 10 次盘口故障封顶', async t => {
+  // 1. L205 配额上限仅够 1 批（$160）：首腿成交进 pendingHedge 即释放配额，多次补对冲重试与 balance hedge 零成重试均不泄漏自锁
+  let activeReserved = 0;
+  let maxObservedReserved = 0;
+  const QUOTA_CAP = 160;
+  const checkL205: ServiceOptions['checkL205'] = input => {
+    if (input.reserve && input.notionalUsd) {
+      if (activeReserved + input.notionalUsd > QUOTA_CAP) {
+        throw new ContractError(409, 'l205_quota_exceeded', 'L205 配额超限');
+      }
+      activeReserved += input.notionalUsd;
+      maxObservedReserved = Math.max(maxObservedReserved, activeReserved);
+      let released = false;
+      return () => {
+        if (!released) { released = true; activeReserved -= input.notionalUsd!; }
+      };
+    }
+  };
+  const fL205 = await fixture(t, { checkL205 });
+  fL205.flags.onPlace = async () => { if (fL205.orders.length === 1) fL205.flags.shortBid = '9.0'; };
+  await fL205.start({ qty: '15', slice: '15', spreadBps: '-10', slippageBps: '10' });
+  await fL205.tick();
+  assert.equal(activeReserved, 0, '首腿成交转入 pendingHedge 后无在途委托，应立即释放 L205 预留配额');
+
+  // 同步 422 非致命流动性拒单（OrderRejected fatal=false）走统一退避重试，且不占额外 L205 配额
+  fL205.flags.shortBid = '10.01';
+  fL205.flags.syncNonFatalHedge = true;
+  await fL205.tick(2000);
+  const afterSyncRej = await fL205.read();
+  assert.equal(afterSyncRej.job!.status, 'running');
+  assert.equal(afterSyncRej.job!.pending, null);
+  assert.equal(afterSyncRej.job!.pendingHedge!.consecutiveRejects, 1);
+  assert.equal(activeReserved, 0);
+
+  // 退避 2s 后关闭同步拒单，自动补对冲成交完成
+  fL205.flags.syncNonFatalHedge = false;
+  await fL205.tick(2000);
+  const doneL205 = await fL205.read();
+  assert.equal(doneL205.job!.status, 'completed');
+  assert.equal(activeReserved, 0);
+  assert.ok(maxObservedReserved <= QUOTA_CAP);
+
+  // balance strategy=hedge FOK 0-fill 后立即释放 L205 配额，二次重试不再被自己幽灵占额锁死
+  const fBalQuota = await fixture(t, { checkL205 });
+  fBalQuota.flags.onPlace = async () => { if (fBalQuota.orders.length === 1) fBalQuota.flags.shortBid = '9.0'; };
+  await fBalQuota.start({ qty: '15', slice: '15', spreadBps: '-10', slippageBps: '10' });
+  await fBalQuota.tick();
+  await fBalQuota.control('pause');
+  fBalQuota.flags.shortBid = '10.01';
+  let zeroBal = true;
+  fBalQuota.flags.lookup = order => {
+    if (zeroBal && order.text.startsWith('koru-bh-')) {
+      zeroBal = false;
+      fBalQuota.a.positions.BINANCE = '0';
+      return { ...order, filled: '0', average: null, status: 'CANCELLED', rejection: '目标价位流动性不足，FOK/IOC 未成交' };
+    }
+    return order;
+  };
+  const bpQ1 = await fBalQuota.service.balancePreview({ strategy: 'hedge', slippageBps: '10' }, subject);
+  await fBalQuota.send('balance', { previewId: bpQ1.previewId }, 'bal-q-1');
+  assert.equal(activeReserved, 0, 'balance hedge FOK 零成后应立即释放 L205 配额');
+  const bpQ2 = await fBalQuota.service.balancePreview({ strategy: 'hedge', slippageBps: '10' }, subject);
+  await fBalQuota.send('balance', { previewId: bpQ2.previewId }, 'bal-q-2');
+  assert.equal((await fBalQuota.read()).job!.status, 'completed');
+  assert.equal(activeReserved, 0);
+
+  // 2. postHedge 复读持仓瞬时失败：不能归类为 transientQuoteError 造成 pendingHedge=null & inBatch=true 撕裂，应明确转 review
+  const fPost = await fixture(t);
+  fPost.flags.onPlace = async () => { if (fPost.orders.length === 1) fPost.flags.shortBid = '9.0'; };
+  await fPost.start({ qty: '15', slice: '15', spreadBps: '-10', slippageBps: '10' });
+  await fPost.tick();
+  fPost.flags.shortBid = '10.01';
+  let postFailOnce = true;
+  fPost.flags.onPlace = async () => {
+    if (postFailOnce && fPost.orders.length === 2) {
+      postFailOnce = false;
+      fPost.flags.readFailed = true;
+    }
+  };
+  await fPost.tick(2000);
+  fPost.flags.readFailed = false;
+  const postReview = await fPost.read();
+  assert.equal(postReview.job!.status, 'review');
+  assert.match(postReview.job!.message, /持仓复核暂失败/);
+  await fPost.control('reconcile');
+  assert.equal((await fPost.read()).job!.status, 'completed');
+
+  // 3. 等待补对冲期间连续 10 次盘口不可用（过期）-> 封顶转 review
+  const fStale = await fixture(t);
+  fStale.flags.onPlace = async () => { if (fStale.orders.length === 1) fStale.flags.shortBid = '9.0'; };
+  await fStale.start({ qty: '15', slice: '15', spreadBps: '-10', slippageBps: '10' });
+  await fStale.tick();
+  fStale.flags.stale = true;
+  for (let i = 0; i < 9; i++) {
+    await fStale.tick(2000);
+    assert.equal((await fStale.read()).job!.status, 'running');
+  }
+  await fStale.tick(2000);
+  const staleReview = await fStale.read();
+  assert.equal(staleReview.job!.status, 'review');
+  assert.match(staleReview.job!.message, /连续多次盘口不可用/);
 });

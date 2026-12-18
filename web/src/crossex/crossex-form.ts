@@ -47,6 +47,17 @@ for (const message of [
   '合约规则或风险档位缺失或过期', '标记价缺失或过期', '账户保证金率不足，暂不能带仓调整杠杆', '实际持仓超出风险档位',
   '目标杠杆须为 1 至 999 的整数', '当前杠杆无效，请重新核对', '目标杠杆超过当前风险档位上限', '可用保证金不足以降低杠杆',
   '持仓杠杆上限无效，请刷新后核对',
+  '账户或任务已变化，请重新预览', '目标腿杠杆已变化，请重新预览一键平衡', 'Gate 实际杠杆已变化，请先核对杠杆或改用一键平衡',
+  '杠杆变更结果待核对', '请重新确认执行模式', '维持保证金率不高于 100%，禁止开仓', '初始保证金率低于 100%，禁止开仓',
+  '账户现场已过期', '残腿股数不符合合约步长', '无法按当前滑点生成有效限价', '目标方向盘口深度不足以覆盖平衡股数',
+  '单腿滑点上限内的深度不足，可适当调高滑点后重试', '实际可平仓位不足', '无法核实补齐所需保证金档位',
+  '可用保证金不足以补齐缺失腿，请改用只减平仓模式',
+  'GATE 剩余开仓容量不足', 'BINANCE 剩余开仓容量不足', 'OKX 剩余开仓容量不足',
+  'GATE 杠杆或委托名义额超出风险档位上限', 'BINANCE 杠杆或委托名义额超出风险档位上限', 'OKX 杠杆或委托名义额超出风险档位上限',
+  '目标价位流动性不足，FOK/IOC 未成交', 'CrossEx 鉴权或账户权限受限，委托已拒绝', '可用保证金不足，委托已拒绝',
+  '超出合约名义额或风险档位上限，委托已拒绝', '委托价格或数量不符合合约规则，委托已拒绝',
+  '只减平仓数量、方向或价格不符，委托已拒绝', '合约或账户风控禁止开仓，委托已拒绝',
+  'CrossEx 拒绝委托，请核对合约限制、持仓和可用保证金',
 ]) refusalHints.set(message, message + '。');
 export function refusalHint(status: number, code: string | undefined, text: string) {
   return status === 409 && code === 'precondition_failed' ? refusalHints.get(text) : undefined;
@@ -239,8 +250,10 @@ export function resumeHedgeScope(state: State, now: number) {
   if (job.plan.action === 'open') {
     if (state.pendingLeverage || account.openBlocked) return null;
     if (!new Decimal(account.leverage[job.plan.short]).eq(job.plan.shortLeverage)) return null;
+    if (job.plan.mode !== 'rpi' && new Decimal(job.done).plus(res.residualQty).lt(job.plan.qty) &&
+        !new Decimal(account.leverage.GATE).eq(job.plan.gateLeverage)) return null;
   }
-  return { uid: account.uid, residualQty: res.residualQty, revision: state.revision, gateAvgPrice };
+  return { uid: account.uid, residualQty: res.residualQty, revision: state.revision, gateAvgPrice, mode: job.plan.mode ?? 'fok' };
 }
 
 export function balanceBarrier(state: State, now: number, strategy: BalanceStrategy, fallbackShort?: ShortVenue): string | null {
@@ -267,7 +280,7 @@ export function formatMarginRate(rate?: string | null, margin?: string | null): 
   if (!rate || !margin) return '—';
   try {
     const m = new Decimal(margin), r = new Decimal(rate);
-    if (!m.isFinite() || m.lte(0) || !r.isFinite() || r.lte(0)) return '—';
+    if (!m.isFinite() || m.lte(0) || !r.isFinite()) return '—';
     return formatDecimal(r.times(100).toFixed(), 1) + '%';
   } catch { return '—'; }
 }
@@ -310,6 +323,7 @@ export function positionMetrics(state: State, fallbackShort?: ShortVenue) {
     totalUnrealizedPnl,
     pnlPartial: activeCount > 0 && pnlCount > 0 && pnlCount < activeCount,
     totalNotional,
+    notionalPartial: activeCount > 0 && notionalCount > 0 && notionalCount < activeCount,
     imrText: formatMarginRate(account?.initialMarginRate, account?.initialMargin),
     mmrText: formatMarginRate(account?.maintenanceMarginRate, account?.maintenanceMargin),
   };

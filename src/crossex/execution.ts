@@ -30,7 +30,7 @@ export interface Runtime {
   stopping: () => boolean;
   stopMaker?: () => void;
   /** 可选平台级 L205 发单前仲裁检查钩子（仅开仓批次触发，返回可选配额释放回调）。 */
-  checkL205BeforeOpen?: (plan: Job['plan'], notionalUsd: number | null) => (() => void) | void;
+  checkL205BeforeOpen?: (plan: Job['plan'], notionalUsd: number | null, reserve?: boolean) => (() => void) | void;
 }
 
 export function transition(state: Ledger, status: Job['status'], message: string, now: number) {
@@ -150,7 +150,7 @@ function recordTerminal(book: Book, order: Order, now: number) {
         job.pendingHedge.consecutiveRejects = 0;
         if (nextHedged.gte(job.pendingHedge.gateFilled) && matched(s.owned, job.plan.short)) {
           job.pendingHedge = null;
-          job.batches++;
+          if (job.plan.mode !== 'rpi') job.batches++;
         } else {
           job.pendingHedge.lastKind = 'partial';
           job.pendingHedge.lastReason = '已补对冲 ' + nextHedged.toFixed() + ' / ' + job.pendingHedge.gateFilled + ' 股，继续等待剩余对冲';
@@ -210,6 +210,7 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent) {
           if (intent.venue === 'GATE' && matched(s.owned, s.job!.plan.short)) s.inBatch = false;
         });
       });
+      if (!error.fatal) throw error;
       throw conflict(error.message);
     }
     if (error instanceof OrderEvidence) {
@@ -423,17 +424,20 @@ export async function executeHedgeTick(
       throw conflict('本次授权已满 24 小时或时钟异常，已停止自动补对冲。可点击「继续等价差补对冲」重新授权，或使用一键平衡');
     }
   };
-  let releaseL205Quota: (() => void) | undefined;
+  let submitted = false;
   try {
     if (!immediate) requireWindow();
     const info = residualInfo(book.state.owned, plan.short);
     if (info.kind === 'matched') {
+      const acc = await client().account();
+      requireOwned(book.state, acc, now());
       book.update(s => {
         s.inBatch = false;
         s.job!.pendingHedge = null;
         if (new D(s.job!.done).eq(plan.qty)) transition(s, 'completed', '计划已完成，两腿成交与持仓已核对', now());
-        else if (s.job!.status === 'running') transition(s, 'running', '本批已核对，等待下一批', now());
-        else transition(s, postMatchedStatus(s.job!, s.owned), '两腿已核对，不再追加委托', now());
+        else if (s.job!.status === 'running' && s.job!.plan.mode !== 'rpi') transition(s, 'running', '本批已核对，等待下一批', now());
+        else transition(s, postMatchedStatus(s.job!, s.owned),
+          s.job!.plan.mode === 'rpi' ? '残腿已补对冲并核对，RPI 任务已暂停，如需继续挂单请手动确认继续执行' : '两腿已核对，不再追加委托', now());
       });
       return {};
     }
@@ -501,10 +505,9 @@ export async function executeHedgeTick(
     if (slice.waitForSpread) return recordSpreadWait(slice.targetPrice);
     if (slice.errors.length || !slice.qty || !slice.limit) throw conflict(slice.errors[0] ?? '对冲条件未满足');
 
+    // Per L084/L205: hedging an already-filled Gate first leg reduces net exposure; check symbol conflict only, do not reserve duplicate open quota.
     if (!immediate && !closing && runtime.checkL205BeforeOpen) {
-      const est = Number(new D(slice.qty).times(slice.limit).toFixed(2));
-      const releaseFn = runtime.checkL205BeforeOpen(plan, Number.isFinite(est) && est > 0 ? est : null);
-      if (typeof releaseFn === 'function') releaseL205Quota = releaseFn;
+      runtime.checkL205BeforeOpen(plan, null, false);
     }
 
     const started = opts.startedAt ?? now();
@@ -524,28 +527,13 @@ export async function executeHedgeTick(
         throw conflict(check.errors[0] ?? '对冲条件已变化');
       }
     };
-    guardHedge();
-    const beforeHedge = { ...book.state.owned };
-    const batchId = book.state.job!.pendingHedge!.batchId;
-    const hedge = await submit(runtime, client(guardHedge), {
-      venue: plan.short,
-      tif: 'FOK',
-      side: closing ? 'BUY' : 'SELL',
-      qty: slice.qty,
-      price: slice.limit,
-      reduceOnly: closing,
-      text: 'koru-h-' + batchId + '-' + randomBytes(8).toString('hex'),
-    });
-
-    if (new D(hedge.filled).isZero()) {
-      if (isFatalOrderRejection(hedge.rejection)) throw conflict(hedge.rejection!);
+    const handleNonFatalReject = (reasonText: string): HedgeTickOutcome => {
       const cur = book.state.job!;
       if (cur.status !== 'running' || cur.stopRequested) {
-        throw conflict('对冲委托未成交（' + (hedge.rejection ?? hedge.status) + '），且任务已暂停或停止');
+        throw conflict('对冲委托未成交（' + reasonText + '），且任务已暂停或停止');
       }
       const nextRejects = (cur.pendingHedge?.consecutiveRejects ?? 0) + 1;
       const nextAttempts = (cur.pendingHedge?.attempts ?? 0) + 1;
-      const reasonText = hedge.rejection ?? ('对冲委托 ' + hedge.status + ' 未成交，等待价差与深度恢复');
       if (nextRejects >= MAX_CONSECUTIVE_REJECTS) {
         book.update(s => {
           if (s.job?.pendingHedge) {
@@ -572,6 +560,32 @@ export async function executeHedgeTick(
         current.updatedAt = now();
       });
       return { retryAfterMs: backoff };
+    };
+    guardHedge();
+    const beforeHedge = { ...book.state.owned };
+    const batchId = book.state.job!.pendingHedge!.batchId;
+    submitted = true;
+    let hedge: Order;
+    try {
+      hedge = await submit(runtime, client(guardHedge), {
+        venue: plan.short,
+        tif: 'FOK',
+        side: closing ? 'BUY' : 'SELL',
+        qty: slice.qty,
+        price: slice.limit,
+        reduceOnly: closing,
+        text: 'koru-h-' + batchId + '-' + randomBytes(8).toString('hex'),
+      });
+    } catch (error) {
+      if (error instanceof OrderRejected && !error.fatal && !book.state.job?.pending) {
+        return handleNonFatalReject(error.message);
+      }
+      throw error;
+    }
+
+    if (new D(hedge.filled).isZero()) {
+      if (isFatalOrderRejection(hedge.rejection)) throw conflict(hedge.rejection!);
+      return handleNonFatalReject(hedge.rejection ?? ('对冲委托 ' + hedge.status + ' 未成交，等待价差与深度恢复'));
     }
 
     const postHedge = await waitOwned(
@@ -583,8 +597,9 @@ export async function executeHedgeTick(
         s.inBatch = false;
         s.job!.pendingHedge = null;
         if (new D(s.job!.done).eq(plan.qty)) transition(s, 'completed', '计划已完成，两腿成交与持仓已核对', now());
-        else if (s.job!.status === 'running') transition(s, 'running', '本批已核对，等待下一批', now());
-        else transition(s, postMatchedStatus(s.job!, s.owned), '在途批次已核对，不再追加委托', now());
+        else if (s.job!.status === 'running' && s.job!.plan.mode !== 'rpi') transition(s, 'running', '本批已核对，等待下一批', now());
+        else transition(s, postMatchedStatus(s.job!, s.owned),
+          s.job!.plan.mode === 'rpi' ? '残腿已补对冲并核对，RPI 任务已暂停，如需继续挂单请手动确认继续执行' : '在途批次已核对，不再追加委托', now());
       });
       return {};
     }
@@ -600,16 +615,15 @@ export async function executeHedgeTick(
     });
     return { retryAfterMs: HEDGE_POLL_MS };
   } catch (error) {
-    const reason = error instanceof ContractError ? error.message : '账户、盘口或委托暂时无法核实';
-    if (!immediate && !(error instanceof ContractError) && !book.state.job?.pending) {
+    const reason = (error instanceof ContractError || error instanceof OrderRejected) ? error.message : '账户、盘口或委托暂时无法核实';
+    if (!immediate && !submitted && !(error instanceof ContractError) && !(error instanceof OrderRejected) && !book.state.job?.pending) {
       return { retryAfterMs: HEDGE_POLL_MS, transientQuoteError: reason };
     }
-    if (book.state.inBatch) book.update(s => transition(s, 'review', reason + '。请核对实际持仓和未决委托', now()));
+    const reviewMsg = submitted && !book.state.job?.pending && !(error instanceof ContractError) && !(error instanceof OrderRejected)
+      ? '对冲已成交但持仓复核暂失败，请核对订单与持仓'
+      : reason + '。请核对实际持仓和未决委托';
+    if (book.state.inBatch) book.update(s => transition(s, 'review', reviewMsg, now()));
     return {};
-  } finally {
-    if (releaseL205Quota && !book.state.inBatch) {
-      try { releaseL205Quota(); } catch { /* best effort */ }
-    }
   }
 }
 
@@ -619,6 +633,7 @@ export async function executeAcceptedBalance(
   intent: Intent,
   beforeBalance: Record<Venue, string>,
   guardDispatch: () => void,
+  onRejected?: (message: string) => void,
 ): Promise<{ status: 'rejected'; message: string } | { status: 'pending'; message: string } | { status: 'done'; matched: boolean; message: string }> {
   const { book, now } = runtime;
   const watch = watchEvidence(book)!;
@@ -635,6 +650,7 @@ export async function executeAcceptedBalance(
       try {
         await runtime.reads.settle(intent.text, () => {
           if (book.state.orderEvidence || book.state.pendingId) throw conflict('委托拒绝与已见证据不符，保留原号');
+          onRejected?.(error.message);
           rejected = true;
         });
       } catch {
@@ -763,12 +779,12 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
     // or enter persisted pendingHedge wait if spread/liquidity is temporarily insufficient.
     return await executeHedgeTick(runtime, { immediate: true, beforeGate, startedAt: started });
   } catch (error) {
-    const reason = error instanceof ContractError ? error.message : '账户、盘口或委托暂时无法核实';
+    const reason = (error instanceof ContractError || error instanceof OrderRejected) ? error.message : '账户、盘口或委托暂时无法核实';
     if (book.state.inBatch) book.update(s => transition(s, 'review', reason + '。请核对实际持仓和未决委托', now()));
     else if (sameJob()) book.update(s => transition(s, 'paused', reason, now()));
     return {};
   } finally {
-    if (releaseL205Quota && !book.state.inBatch) {
+    if (releaseL205Quota && !book.state.job?.pending && !book.state.job?.ioc) {
       try { releaseL205Quota(); } catch { /* best effort */ }
     }
   }

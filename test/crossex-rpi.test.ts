@@ -680,3 +680,41 @@ test('RPI 残腿写入 pendingHedge 并支持 FOK 一键平衡，RPI 任务上�
   assert.deepEqual(clean.owned, { GATE: '0', BINANCE: '0', OKX: '0' });
   assert.equal(clean.job!.status, 'paused');
 });
+
+test('RPI 残腿 resume-hedge 须显式确认 mode=rpi，补齐后暂停不自动续挂新 RPI 且不重复累加 batches', async t => {
+  const f = await fixture(t);
+  f.flags.ioc = '0';
+  f.flags.placing = o => {
+    if (o.tif === 'RPI') f.fill(o, '4', true);
+  };
+  await f.start({ qty: '10', slice: '4', spreadBps: '-50' });
+  const review = await f.tick();
+  assert.equal(review.job!.status, 'review');
+  assert.equal(review.job!.batches, 1);
+  assert.deepEqual(review.owned, { GATE: '4', BINANCE: '0', OKX: '0' });
+
+  // 缺 mode 或传 mode='fok' 均拒绝，防止旧页面静默恢复 RPI
+  await assert.rejects(
+    f.control('resume-hedge', { uid: '42', residualQty: '4', revision: review.revision }),
+    /重新确认执行模式/,
+  );
+  await assert.rejects(
+    f.control('resume-hedge', { uid: '42', residualQty: '4', revision: review.revision, mode: 'fok' }),
+    /重新确认执行模式/,
+  );
+
+  // 显式传 mode='rpi' 后仅发 FOK koru-h- 补齐残腿，完成后转 paused 且 batches 维持 1，后续 tick 不自动挂新 RPI
+  f.flags.placing = o => {
+    if (o.text.startsWith('koru-h-')) f.fill(o, '4', true);
+  };
+  await f.control('resume-hedge', { uid: '42', residualQty: '4', revision: review.revision, mode: 'rpi' });
+  const hedged = await f.tick();
+  assert.equal(hedged.job!.status, 'paused');
+  assert.equal(hedged.job!.done, '4');
+  assert.equal(hedged.job!.batches, 1);
+  assert.equal(hedged.job!.pendingHedge, null);
+  assert.deepEqual(hedged.owned, { GATE: '4', BINANCE: '-4', OKX: '0' });
+  const ordersAfterHedge = f.orders.length;
+  await f.tick(60_000);
+  assert.equal(f.orders.length, ordersAfterHedge, 'RPI 补齐残腿暂停后不应自动开启下一笔 RPI 挂单');
+});

@@ -421,9 +421,13 @@ function linkedPair(group: InternalLeg[], orders: Map<string, Order>, live: Set<
   if (!id || gate.reduceOnly !== closing || new Set(hedges.map(h => h.text)).size !== hedges.length) return;
   if (isRpi) {
     if (orders.get(gate.orderId!)?.tif !== 'RPI' ||
-        hedges.some(h => h.venue !== first.venue || h.side === gate.side || h.reduceOnly !== closing ||
-          orders.get(h.orderId!)?.tif !== 'IOC' || !h.text?.startsWith('koru-i-' + id + '-') ||
-          !/^[0-9a-f]{16}$/.test(h.text.slice(44)))) return;
+        hedges.some(h => {
+          const hTif = orders.get(h.orderId!)?.tif;
+          const isIoc = hTif === 'IOC' && Boolean(h.text?.startsWith('koru-i-' + id + '-'));
+          const isDelayedFok = (hTif ?? 'FOK') === 'FOK' && Boolean(h.text?.startsWith('koru-h-' + id + '-'));
+          return h.venue !== first.venue || h.side === gate.side || h.reduceOnly !== closing ||
+            (!isIoc && !isDelayedFok) || !/^[0-9a-f]{16}$/.test(h.text!.slice(44));
+        })) return;
   } else {
     const gateTif = orders.get(gate.orderId!)?.tif ?? 'FOK';
     if (gateTif !== 'FOK' ||

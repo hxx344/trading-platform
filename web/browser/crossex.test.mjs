@@ -69,7 +69,7 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
             maintenanceMargin: flags.maintenanceMargin ?? '0', initialMarginRate: flags.initialMarginRate ?? '0',
             maintenanceMarginRate: flags.maintenanceMarginRate ?? '0', equity: '100000',
             positionVersion: flags.positionVersion, positionDetails: flags.positionDetails,
-            leverage: { ...leverage }, positions: { ...positions }, risks: {}, openOrders: [], openBlocked: null };
+            leverage: { ...leverage }, positions: { ...positions }, risks: {}, openOrders: flags.openOrders ?? [], openBlocked: null };
         },
         async history() {
           flags.historyReads++;
@@ -1360,20 +1360,53 @@ test('CrossEx 常驻持仓情况、拒单后自动待补对冲恢复与双腿一
   await posPanel.getByText(/请先暂停或停止当前任务后再一键平衡/).waitFor();
   await layout(page, '1280-positions-balance');
 
-  // 2. 暂停后可切换「只减平掉多余腿（推荐）」/「补齐缺失腿（新开仓）」并执行一键平衡
+  // 2. 暂停后实际点击「继续等价差补对冲」走完整确认与恢复链路，然后再暂停
   await button('暂停').click();
   await confirm('确认暂停');
   await page.locator('.cx-progress').getByText('已暂停', { exact: true }).waitFor();
   assert.ok(await button('继续等价差补对冲').isEnabled());
+  assert.ok(await button('去一键平衡').isEnabled());
+  await button('去一键平衡').click();
+  await button('继续等价差补对冲').click();
+  await confirm('确认继续等价差补对冲');
+  await page.locator('.cx-progress').getByText('待补对冲', { exact: true }).waitFor();
+  await button('暂停').click();
+  await confirm('确认暂停');
+  await page.locator('.cx-progress').getByText('已暂停', { exact: true }).waitFor();
   assert.ok(await button('预览一键平衡').isEnabled());
 
-  // 切到「补齐缺失腿」预览后再切回默认「只减平掉多余腿」执行平仓平衡
+  // 2b. 实仓与本模块不符（hasMismatch）时，KPI 卡片必须明确告警「实仓与本模块不符」而非绿色已配对
+  positions.BINANCE = '-100';
+  await refresh();
+  await posPanel.getByText('实仓与本模块不符').waitFor();
+  assert.ok(await button('预览一键平衡').isDisabled());
+  positions.BINANCE = '0';
+  await refresh();
+  await posPanel.getByText('残腿 100 股').waitFor();
+
+  // 3. 切到「补齐缺失腿」预览后再切回默认「只减平掉多余腿」预览，并验证确认窗期间出现外部挂单时本地阻断不发单
   await button('补齐缺失腿（新开仓）').click();
   await button('预览一键平衡').click();
   await posPanel.locator('.cx-preview').getByText(/补齐缺失腿：Binance 卖 100 股/).waitFor();
   await button('只减平掉多余腿（推荐）').click();
   await posPanel.locator('.cx-preview').waitFor({ state: 'hidden' });
   await page.getByLabel('平衡滑点上限').fill('15');
+  await button('预览一键平衡').click();
+  await posPanel.locator('.cx-preview').getByText(/只减平掉多余腿：Gate 卖 100 股（只减 · 限价 FOK）/).waitFor();
+
+  const ordersBeforeBlocked = (await service.state('BINANCE')).orders.length;
+  await button('确认一键平衡').click();
+  await page.getByRole('dialog').getByRole('heading', { name: '确认双腿一键平衡' }).waitFor();
+  flags.openOrders = [{ id: 'ext-1', text: 'external', venue: 'GATE', side: 'BUY', qty: '1', price: '10', reduceOnly: false, status: 'OPEN', terminal: false, filled: '0', average: null, at: Date.now() }];
+  // 等待 2 秒轮询刷新或触发一次带外部挂单的刷新后再确认 -> 应被 executeBalance 确认后 balanceBarrier 本地拦截
+  await page.waitForResponse(r => r.url().includes('/api/crossex/state?') && r.ok());
+  await confirm('确认发送一键平衡委托');
+  await page.getByText(/KORU 仍有挂单/).first().waitFor();
+  assert.equal((await service.state('BINANCE')).orders.length, ordersBeforeBlocked, '确认期出现挂单应本地阻断不派发平衡委托');
+  flags.openOrders = [];
+  await refresh();
+
+  // 重新预览并走完整双视口平衡至空仓
   await button('预览一键平衡').click();
   await posPanel.locator('.cx-preview').getByText(/只减平掉多余腿：Gate 卖 100 股（只减 · 限价 FOK）/).waitFor();
 

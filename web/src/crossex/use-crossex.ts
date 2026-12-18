@@ -232,15 +232,20 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     if (!/^\d{1,4}(?:\.\d{1,8})?$/.test(trimmed) || new Decimal(trimmed).lt(0) || new Decimal(trimmed).gt(500)) {
       throw new Error('平衡滑点上限须为 0 至 500 bp 的有效数值');
     }
+    const normalizedSlippage = new Decimal(trimmed).toFixed();
     const token = revision.current;
     const response = await api<BalancePreview>('/api/crossex/balance-preview', {
-      body: { strategy, slippageBps: new Decimal(trimmed).toFixed(), short: state.job?.plan.short ?? draft.short },
+      body: { strategy, slippageBps: normalizedSlippage, short: state.job?.plan.short ?? draft.short },
       timeoutMs: 25000,
     });
-    if (token !== revision.current) return;
-    if (!response?.previewId || response.account.uid !== latest.current.state?.account?.uid ||
-        response.revision !== latest.current.state?.revision || !Number.isFinite(response.expiresAt)) {
-      throw new Error('一键平衡预览与当前账户或任务版本不一致，请重新预览');
+    if (token !== revision.current || latest.current.unavailable) return;
+    const currentState = latest.current.state;
+    if (!response?.previewId || currentState?.bindingVersion !== state.bindingVersion ||
+        response.account.uid !== currentState?.account?.uid ||
+        response.revision !== currentState?.revision || !Number.isFinite(response.expiresAt) ||
+        response.strategy !== strategy || response.reduceOnly !== (strategy === 'reduce') ||
+        !new Decimal(response.slippageBps).eq(normalizedSlippage)) {
+      throw new Error('一键平衡预览与当前账户、任务版本或策略不一致，请重新预览');
     }
     setBalancePreview(response);
   });
@@ -268,10 +273,16 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     ].join('\n');
     if (!await dialog.confirm(message, { title: '确认双腿一键平衡', confirmLabel: '确认发送一键平衡委托', tone: 'danger' })) return;
     const current = latest.current;
-    if (current.unavailable || !current.state || current.balancePreview?.previewId !== bp.previewId ||
+    if (current.unavailable || !current.state || current.state.bindingVersion !== state.bindingVersion ||
+        current.balancePreview?.previewId !== bp.previewId ||
         bp.expiresAt <= current.serverNow() || current.state.revision !== bp.revision) {
       setBalancePreview(null);
       throw new Error('一键平衡预览已失效或状态已变化，请重新预览');
+    }
+    const freshBarrier = balanceBarrier(current.state, current.serverNow(), bp.strategy, bp.shortVenue);
+    if (freshBarrier) {
+      setBalancePreview(null);
+      throw new Error(freshBarrier);
     }
     await write('balance', { previewId: bp.previewId });
   });
@@ -385,7 +396,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const body = resume
       ? { action, jobId: job.id, ...resume }
       : resumeHedge
-        ? { action, jobId: job.id, uid: resumeHedge.uid, residualQty: resumeHedge.residualQty, revision: resumeHedge.revision }
+        ? { action, jobId: job.id, uid: resumeHedge.uid, residualQty: resumeHedge.residualQty, revision: resumeHedge.revision, mode: resumeHedge.mode }
         : { action, jobId: job.id };
     const label = {
       pause: '暂停', resume: '继续实盘', 'resume-hedge': '继续等价差补对冲',
@@ -393,7 +404,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     }[action];
     const rpi = job.plan.mode === 'rpi';
     const what = resume ? '账户 ' + resume.uid + ' · 每腿剩余 ' + resume.remaining + ' 股。继续执行原计划，有效期重新计为 24 小时，仍有单腿成交风险。\n' + summary(job.plan)
-      : resumeHedge ? '账户 ' + resumeHedge.uid + ' · 未对冲残腿 ' + resumeHedge.residualQty + ' 股（参考 Gate 成交均价 ' + resumeHedge.gateAvgPrice + ' USDT）。\n恢复后将按每 2 秒自动巡检 ' + VENUE[job.plan.short] + ' 盘口，待价差与深度达标后自动补对冲，有效期重新计为 24 小时。在残腿完全配平前不会开启新批次。'
+      : resumeHedge ? '账户 ' + resumeHedge.uid + ' · 未对冲残腿 ' + resumeHedge.residualQty + ' 股（参考 Gate 成交均价 ' + resumeHedge.gateAvgPrice + ' USDT）。\n恢复后将按每 2 秒自动巡检 ' + VENUE[job.plan.short] + ' 盘口，待价差与深度达标后自动补对冲，有效期重新计为 24 小时。' + (rpi ? 'RPI 任务补齐残腿后会自动暂停，不会自动挂出下一笔 RPI 委托。' : '在残腿完全配平前不会开启新批次。')
         : action === 'handoff' ? '仅在已人工平掉三个场所全部 KORU 仓位，且任务最后更新已满 10 秒后确认。服务将间隔 3 秒复查空仓，核实后清除本模块持仓并终止原计划。此操作不会下单。'
           : action === 'reconcile' ? (rpi ? '如本任务仍有 RPI 挂单，将尝试撤销余单。' : '') + '按原编号查询委托并与实际持仓核对。此操作不会补单、平仓或清除本地持仓。'
             : '停止追加新批次。' + (rpi ? '将尝试撤销 Gate RPI 余单，撤单期间仍可能成交并触发 IOC 对冲。' : '当前批次可能继续发出对冲腿。') +
@@ -421,7 +432,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       if (resumeHedge) {
         const fresh = resumeHedgeScope(current.state, current.now);
         if (current.state.bindingVersion !== state?.bindingVersion || resumeHedge.uid !== fresh?.uid ||
-            resumeHedge.residualQty !== fresh?.residualQty || resumeHedge.revision !== fresh?.revision) {
+            resumeHedge.residualQty !== fresh?.residualQty || resumeHedge.revision !== fresh?.revision ||
+            resumeHedge.mode !== fresh?.mode) {
           throw new Error('账户、任务或残腿股数已变化，请重新核对');
         }
       }

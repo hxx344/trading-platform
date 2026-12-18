@@ -41,6 +41,14 @@ test('P1-12 契约：src/crossex 全部静态 command 409/OrderRejected/ReadFail
     '须指定开仓或平仓',
     '间隔须为 1 至 86400 秒的整数',
     '总股数和每批股数须大于零且每批不超总量',
+    // v0.328.0 只读历史分页接口（service.history，不走 service.command）
+    '账户连接已变化，请刷新后重试',
+    '尚未连接专用 Gate CrossEx 账户',
+    '账户连接或服务状态已变化，请重试',
+    '当前连接不支持分页查询历史记录',
+    'CrossEx 历史类型无效',
+    'CrossEx 场所参数无效',
+    'CrossEx 分页参数无效',
     // 后台执行循环（executeBatch / executeHedgeTick / maker）写 job.message，不作为 service.command HTTP 409 返回
     '本次授权已满 24 小时或时钟异常，已停止自动补对冲。可点击「继续等价差补对冲」重新授权，或使用一键平衡',
     '首腿成交后已超过即时对冲窗口',
@@ -75,7 +83,7 @@ test('P1-12 契约：src/crossex 全部静态 command 409/OrderRejected/ReadFail
     backendMessages.add(msg);
   }
   for (const msg of extractLiterals('src/crossex/client.ts', /\bcheck\([^;\n]+,\s*'((?:CrossEx|请先在 CrossEx|同一 CrossEx|持仓与实时杠杆)[^']+)'\s*\)/g)) {
-    backendMessages.add(msg);
+    if (!nonCommandOnly.has(msg)) backendMessages.add(msg);
   }
   for (const msg of extractLiterals('src/crossex/credentials.ts', /\bnew Error\(\s*'([^']+)'\s*\)/g)) {
     backendMessages.add(msg);

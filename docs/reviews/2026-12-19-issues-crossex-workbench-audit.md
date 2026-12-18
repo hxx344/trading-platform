@@ -4,7 +4,7 @@
 
 ## 范围与审查
 
-- **提交区间**：`e038294b..b614a67d`（共 18 笔功能/修复提交，外加本审查记录提交）。
+- **提交区间**：`e038294b..c0f0372d`（共 19 笔功能/修复提交，含 Linux 预验 CI `50361744818` 检出的 `c0f0372d` 增量修复，外加本审查记录提交）。
 - **覆盖范围**：
   1. **全部 13 个未关闭 Bug Issues 修复**：`#236`（P0 CrossEx 双 FOK 回号前无原号成交候选持久化）、`#239`（除息套利并行行情延迟重标报价时间）、`#237`（安装器仅改配置绕过部署核对）、`#235`（Cap YT 过期 OI）、`#233`/`#232`/`#234`/`#238`（资金费套利来源判龄、自选换代、幂等告警交接与单腿流动性）、`#230`（Deribit IV 365D 极值门控）、`#229`（AI 日报原油 7 日滚动盈亏）、`#210`（资产日报跨代混读）、`#240`（除息套利 KORU 跨库告警冷却先写）、`#203`（币种阶段 3 块限幅积压收敛）。
   2. **非代码 Issue 核查结论**：`#227`（指向已在 `v0.326.0` 下线归档的 `src/cex-wick/`，无需代码改动，发版后说明关闭）；`#155`（CI 性能退化已完成根因诊断，不改动工作流定义，向用户报告结论）。
@@ -64,6 +64,6 @@
 
 ### 2. 未验证项与门禁安排
 
-- **Linux 全量回归与 `install.sh` 真实 systemd 验收**：因本次修改了 `deploy/install.sh`（`#237` 与二批部署加固）且 Windows 上跳过 POSIX 文件权限、`flock` 进程锁（含 `test/live-okx.test.ts:561`）、`fsync` 目录（`test/mev-config.test.ts`、`test/fundingbook-http.test.ts`）、`symlinkSync`（`test/import-options.test.ts`）与 `deploy/test-platform-systemd.sh`，按 `docs/release.md` 强制推送候选 SHA 至独立预验分支 `codex/preflight-<sha>` 并运行 `gh workflow run ci.yml --ref codex/preflight-<sha> -f install_full=true`，待 Linux 全量分片测试与 9 组真实 systemd 安装验收全部通过后再执行原子发版。
+- **首轮 Linux 预验 CI（`50361744818`，`install_full=true`）**：9 组真实 systemd 安装验收、全部浏览器测试、`shellcheck`/`check`/`lint` 共 25/27 作业一次通过；仅 `test (2)` 与 `test (6)` 检出 2 处真实回归（`src/cap-yt/feed.ts:407` 缺 `row.symbol` 空保护、`test/live-okx-account.test.ts:286` 旧断言未按 OKX `ctVal=0.01` 换算为 `'0.05'`），已于 `c0f0372d` 修复并通过 45/45 定向复测与 `pnpm check`/`pnpm lint:ts`，随后触发第二轮 `install_full=true` 预验门禁。
 - **实盘外部接口未实测**：全部交易所私有接口、链上主网广播与飞书推送均使用隔离数据与替身客户端验收；其中 VarLighter Lighter `account.positions[].allocated_margin` 真实字段语义与 CrossEx 线上真实账户行为留待发版后于受控环境观察。
 - **服务器部署**：按协作规则仅完成 GitHub 正式发版与附件核验，不操作线上服务器。

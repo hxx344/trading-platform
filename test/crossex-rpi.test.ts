@@ -513,7 +513,7 @@ for (const action of ['pause', 'stop', 'disconnect', 'shutdown', 'reprice', 'tim
     const f = await fixture(t);
     f.flags.supportRpi = mode === 'rpi';
     await f.start({ mode });
-    let once = true;
+    let once = true, cancelAt = 0, secondPlaced = false;
     f.flags.onSleep = async () => {
       if (!once) return;
       once = false;
@@ -522,22 +522,51 @@ for (const action of ['pause', 'stop', 'disconnect', 'shutdown', 'reprice', 'tim
       else if (action === 'reprice') f.flags.bid = '9.98';
       else if (action !== 'timeout') await f.control(action);
     };
-    f.flags.onCancel = () => f.fill(f.maker(), '2');
+    f.flags.onCancel = () => {
+      cancelAt ||= f.flags.now;
+      f.fill(f.maker(), '2');
+    };
+    if (action === 'reprice' || action === 'timeout') {
+      f.flags.placing = o => {
+        if (o.venue === 'GATE' && f.orders.length >= 2) {
+          secondPlaced = true;
+          // 第一张撤单终态与对应对冲必须先结清，再以新原号续挂余量。
+          assert.equal(f.orders[0].terminal, true);
+          assert.equal(f.orders[1].orderType, 'MARKET');
+          assert.equal(f.orders[1].filled, '2');
+          assert.equal(o.qty, '8');
+          assert.notEqual(o.text, f.orders[0].text);
+          if (action === 'reprice') assert.ok(Number(o.price) < Number(f.orders[0].price));
+          f.fill(o, '8');
+        }
+      };
+    }
     const at = f.flags.now, state = await f.tick();
     assert.deepEqual(f.canceled, ['1']);
-    assert.equal(state.owned.GATE, '2');
     assert.equal(state.job!.pending, null);
     if (action === 'shutdown') {
+      assert.equal(state.owned.GATE, '2');
       assert.equal(state.job!.status, 'review');
       assert.equal(f.orders.length, 1);
+    } else if (action === 'reprice' || action === 'timeout') {
+      assert.equal(secondPlaced, true);
+      assert.equal(state.job!.done, '10');
+      assert.equal(state.owned.GATE, '10');
+      assert.equal(state.owned.BINANCE, '-10');
+      assert.equal(f.orders.length, 4);
+      assert.equal(f.orders[1].orderType, 'MARKET');
+      assert.equal(f.orders[1].price, '');
+      assert.equal(f.orders[3].orderType, 'MARKET');
+      assert.equal(state.job!.status, 'completed');
+      if (action === 'timeout') assert.equal(cancelAt - at, 45000);
     } else {
+      assert.equal(state.owned.GATE, '2');
       assert.equal(state.job!.done, '2');
       assert.equal(state.owned.BINANCE, '-2');
       assert.equal(f.orders.length, 2);
       assert.equal(f.orders[1].orderType, 'MARKET');
       assert.equal(f.orders[1].price, '');
-      assert.equal(state.job!.status, action === 'stop' ? 'stopped' : action === 'timeout' || action === 'reprice' ? 'running' : 'paused');
-      if (action === 'timeout') assert.equal(f.flags.now - at, 12000);
+      assert.equal(state.job!.status, action === 'stop' ? 'stopped' : 'paused');
     }
   });
 }
@@ -1147,7 +1176,8 @@ test('已有归属配对持仓发起 RPI 继续开仓：1s 跟踪、增量对冲
     }
   };
   const withdrawn = await f.tick(3000);
-  assert.equal(withdrawn.job!.status, 'running');
+  assert.equal(withdrawn.job!.status, 'paused');
+  assert.match(withdrawn.job!.message, /风险档位|杠杆/);
   assert.equal(withdrawn.job!.done, '7');
   assert.equal(f.orders.length, beforeOrders + 1);
   assert.equal(f.maker().terminal, true);
@@ -1996,4 +2026,58 @@ test('resolve-conflict 平仓双槽/全成结清、并发 revision 漂移、sett
     fRace.service.command('control', { ...handoffBody, iocText: 'tampered-text' }, 'session'),
     (e: unknown) => e instanceof ContractError && e.status === 409 && e.code === 'request_reused',
   );
+});
+
+test('批内自动追价：超 20 次零成交追价保留先前成交记录，且受 40 单上限与 10s 限频窗口约束并短间隔续跑', async t => {
+  const f = await fixture(t);
+  await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+  let gateOrders = 0;
+  const gatePlaceTimes: number[] = [];
+  f.flags.placing = o => {
+    if (o.venue !== 'GATE') return;
+    gateOrders++;
+    gatePlaceTimes.push(f.flags.now);
+    if (gateOrders === 1) {
+      // 第一笔部分成交 2 股，后续追价全部 0 成交撤单直到 40 单上限。
+      f.fill(o, '2');
+    }
+  };
+  let lastFlippedOrder = 0;
+  f.flags.onSleep = async () => {
+    if (lastFlippedOrder === gateOrders) return;
+    lastFlippedOrder = gateOrders;
+    f.flags.bid = gateOrders % 2 === 1 ? '9.98' : '10.01';
+  };
+  const s = await f.tick();
+  assert.equal(gateOrders, 40);
+  assert.equal(s.job!.status, 'running');
+  assert.equal(s.job!.done, '2');
+  assert.deepEqual(s.owned, { GATE: '2', BINANCE: '-2', OKX: '0' });
+  // 任意 10s 窗口内 Gate 下单次数严格 ≤ 20
+  for (let i = 0; i < gatePlaceTimes.length; i++) {
+    const inWindow = gatePlaceTimes.filter(ts => ts >= gatePlaceTimes[i] && ts < gatePlaceTimes[i] + 10_000).length;
+    assert.ok(inWindow <= 20, '10s 窗口内下单数 ' + inWindow + ' 超出 20 上限');
+  }
+  // 历经 39 次 0 成交追价撤单后，lastOrders（上限 20）仍完整保留首笔有成交均价的 Gate 订单与对应 Binance 对冲单
+  assert.ok(s.job!.lastOrders.length <= 20);
+  assert.ok(s.job!.lastOrders.some(o => o.venue === 'GATE' && o.filled === '2' && o.average));
+  assert.ok(s.job!.lastOrders.some(o => o.venue === 'BINANCE' && o.filled === '2'));
+});
+
+test('批内 0 成交追价达 40 单上限后使用短 retryAfterMs（不等待 60s intervalSec）', async t => {
+  const f = await fixture(t);
+  await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+  let gateOrders = 0;
+  f.flags.placing = o => { if (o.venue === 'GATE') gateOrders++; };
+  let lastFlippedOrder = 0;
+  f.flags.onSleep = async () => {
+    if (lastFlippedOrder === gateOrders) return;
+    lastFlippedOrder = gateOrders;
+    f.flags.bid = gateOrders % 2 === 1 ? '9.98' : '10.01';
+  };
+  const s = await f.tick();
+  assert.equal(gateOrders, 40);
+  assert.equal(s.job!.status, 'running');
+  assert.equal(s.job!.done, '0');
+  assert.ok(s.job!.nextAt! - f.flags.now <= 2000, '0 成交达上限应使用短重试间隔而非 60s intervalSec');
 });

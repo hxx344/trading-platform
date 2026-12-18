@@ -6,7 +6,14 @@ import type { ExecutionPrices } from './maker-market.ts';
 export type Venue = 'GATE' | 'BINANCE' | 'OKX';
 export type ShortVenue = Exclude<Venue, 'GATE'>;
 export type OrderType = 'LIMIT' | 'MARKET';
-export const MAKER_TTL_MS = 12_000, MAKER_DUST_MS = 2000;
+export const MAKER_TTL_MS = 45_000, MAKER_DUST_MS = 2000;
+export const MAKER_CHASE_COOLDOWN_MS = 300, MAKER_CHASE_DEBOUNCE_MS = 150;
+export const MAKER_REPOST_MIN_GAP_MS = 250;
+export const MAKER_PLACE_WINDOW_MS = 10_000, MAKER_PLACE_WINDOW_MAX = 20;
+export const MAKER_ACCOUNT_REFRESH_MS = 2000, MAKER_ACCOUNT_REUSE_MAX_AGE_MS = 3000;
+export const MAKER_WAIT_MARKET_MS = 15_000;
+export const MAKER_MAX_ORDERS_PER_BATCH = 40, MAKER_BATCH_MAX_MS = 180_000;
+export const MAKER_MAX_ENTRY_BOUNCES = 3, MAKER_POST_ONLY_BOUNCE_WINDOW_MS = 2000;
 export const MAKER_MODES = {
   maker: { tif: 'POC', prefix: 'koru-m-', label: '普通 Maker' },
   rpi: { tif: 'RPI', prefix: 'koru-r-', label: 'RPI' },

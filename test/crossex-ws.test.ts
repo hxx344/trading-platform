@@ -8,7 +8,8 @@ import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createClient } from '../src/crossex/client.ts';
 import { D } from '../src/crossex/guards.ts';
-import { flat, venues, type Ledger } from '../src/crossex/ledger.ts';
+import { analyzeCrossExHistory } from '../src/crossex/history.ts';
+import { conflict, flat, venues, type Ledger } from '../src/crossex/ledger.ts';
 import { createMarket } from '../src/crossex/market.ts';
 import { openCrossEx, type Operation, type ServiceOptions } from '../src/crossex/service.ts';
 import type { Plan, Venue } from '../src/crossex/types.ts';
@@ -35,7 +36,7 @@ class Socket {
 
 // Run the real service, signing client, parsers, market and FULL SQLite ledger.
 // Both network constructors terminate at these in-process exchange substitutes.
-async function exchange(t: TestContext, commits?: number[]) {
+async function exchange(t: TestContext, commits?: number[], extraOptions?: Partial<ServiceOptions>) {
   const dir = mkdtempSync(join(tmpdir(), 'tp-crossex-ws-'));
   let privateWs: Socket, publicWs: Socket, locked = false, firstFill = 0;
   const created = String(Date.now() - 5000);
@@ -49,12 +50,14 @@ async function exchange(t: TestContext, commits?: number[]) {
     badAck: '', noAck: '', throwAfter: '', restIoc: false, denied: '', delayedAck: 0,
     onMaker: (o: Row) => fill(o, o.qty), onIoc: (o: Row) => fill(o, o.qty), onCancel: (o: Row) => cancel(o),
     asset: '100000', margin: '100000', skipAsset: false, skipPosition: false, depth: '10000', skipPush: '', blocked: false, capacity: '', maxMarket: '1000',
+    gateBid: '', gateAsk: '', shortBid: '', shortAsk: '',
   };
   const ids = { GATE: '10', BINANCE: '11', OKX: '12' };
   const hooks = {
     reply: undefined as undefined | Record<string, unknown>, beforeReject: (_payload: Row) => {},
     beforePositions: async () => {},
     beforeAccount: async () => {}, afterAccount: () => {}, beforeDepth: async () => {}, omitId: false,
+    onCancelSend: (_at: number) => {}, onPlaceSend: (_payload: Row, _at: number) => {},
   };
   const position = (v: Venue) => ({
     user_id: uid, symbol: symbol(v), position_id: ids[v], position_side: 'NONE', position_qty: qty[v],
@@ -68,7 +71,15 @@ async function exchange(t: TestContext, commits?: number[]) {
   });
   const push = (channel: string, payload: object) => privateWs.push({ channel, event: 'subscribe', payload });
   function depth(v: Venue) {
-    const [bid, ask] = v === 'GATE' ? ['9.99', '10'] : flags.closing ? ['9.97', '9.98'] : ['10.01', '10.02'];
+    if (v === 'GATE') {
+      const bid = flags.gateBid || '9.99';
+      const ask = flags.gateAsk || (flags.gateBid ? new D(bid).plus('0.01').toFixed() : '10');
+      return { bids: [[bid, flags.depth]], asks: [[ask, flags.depth]] };
+    }
+    const bid = flags.shortBid || (flags.closing ? '9.97' : '10.01');
+    const ask = flags.shortAsk && new D(flags.shortAsk).gt(bid)
+      ? flags.shortAsk
+      : new D(bid).plus('0.01').toFixed();
     return { bids: [[bid, flags.depth]], asks: [[ask, flags.depth]] };
   }
   function publish(v: Venue, at = Date.now()) {
@@ -163,6 +174,7 @@ async function exchange(t: TestContext, commits?: number[]) {
       const ack = { event, channel, request_id };
       if (channel === 'cancel_order') {
         flags.cancels++;
+        hooks.onCancelSend(start);
         flags.onCancel(byId(payload));
         if (flags.throwAfter === 'cancel') throw new Error('ambiguous cancellation');
         ws.push(ack);
@@ -174,6 +186,7 @@ async function exchange(t: TestContext, commits?: number[]) {
         : payload.type === 'LIMIT' && typeof payload.price === 'string' && payload.price.length > 0;
       if (channel !== 'place_order' || typeof payload.reduce_only !== 'boolean' || payload.position_side !== 'NONE' ||
           !validType) errors.push('wrong order');
+      hooks.onPlaceSend(payload, start);
       dispatched.push(payload);
       if (hooks.reply) { hooks.beforeReject(payload); ws.push({ ...ack, ...hooks.reply }); return; }
       if (flags.denied === payload.time_in_force) {
@@ -268,6 +281,7 @@ async function exchange(t: TestContext, commits?: number[]) {
     pause: async ms => { if (ms === 500) await delay(ms); },
     assertWriter() { if (!flags.writer) throw new Error('retired'); },
     holdLocks: async () => { assert.ok(!locked); locked = true; return { release() { locked = false; } }; },
+    ...extraOptions,
   };
   let service = openCrossEx(options);
   t.after(() => {
@@ -285,6 +299,14 @@ async function exchange(t: TestContext, commits?: number[]) {
       const db = new DatabaseSync(join(dir, 'crossex-koru.sqlite'), { readOnly: true });
       try { return JSON.parse(String(db.prepare('SELECT payload FROM ledger').get()!.payload)) as Ledger; }
       finally { db.close(); }
+    },
+    mutateLedger(fn: (l: Ledger) => void) {
+      const db = new DatabaseSync(join(dir, 'crossex-koru.sqlite'));
+      try {
+        const current = JSON.parse(String(db.prepare('SELECT payload FROM ledger').get()!.payload)) as Ledger;
+        fn(current);
+        db.prepare('UPDATE ledger SET payload = ?').run(JSON.stringify(current));
+      } finally { db.close(); }
     },
     async start(patch: Partial<Plan> = {}) {
       flags.closing = patch.action === 'close';
@@ -1481,3 +1503,587 @@ for (const risk of ['gate-mark', 'held-short', 'gate-tier'] as const) {
     assert.equal(s.job?.pendingHedge?.gateFilled, '10');
   });
 }
+
+for (const mode of ['maker', 'rpi'] as const) {
+  test(`CrossEx WS ${mode} adverse book move cancels immediately and reposts in-batch with zero extra REST account reads`, async t => {
+    const f = await exchange(t);
+    f.flags.gateAsk = '10.08';
+    f.flags.shortBid = '10.05';
+    f.flags.shortAsk = '10.06';
+    let restAccountsAtOrder1 = 0, order2Price = '', order1Text = '';
+    let gateCount = 0;
+    f.flags.onMaker = o => {
+      gateCount++;
+      if (gateCount === 1) {
+        order1Text = o.text;
+        f.push('order', o);
+        restAccountsAtOrder1 = f.rest.filter(r => r === 'GET accounts').length;
+        setTimeout(() => {
+          f.flags.shortBid = '10.01';
+          f.flags.shortAsk = '10.02';
+          f.publish('BINANCE');
+        }, 20);
+      } else {
+        order2Price = o.price;
+        assert.equal(f.orders[0].state, 'CANCELLED');
+        assert.notEqual(o.text, order1Text);
+        assert.ok(Number(o.price) < Number(f.orders[0].price));
+        assert.equal(f.rest.filter(r => r === 'GET accounts').length, restAccountsAtOrder1, '0 成交追价重挂不得触发额外 REST account 读取');
+        f.fill(o, o.qty);
+      }
+    };
+    const started = performance.now();
+    await f.start({ mode, qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'completed', s.job?.message);
+    assert.equal(gateCount, 2);
+    assert.ok(order2Price);
+    assert.equal(f.flags.cancels, 1);
+    assert.ok(performance.now() - started < 3000, '批内追价不应等待 60s intervalSec');
+    assert.deepEqual(s.owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
+  });
+}
+
+test('CrossEx WS favorable chase ignores sub-150ms flicker and chases sustained move after dwell+debounce', async t => {
+  // 1. 瞬时 1-tick 抖动在 150ms 内回落 -> 0 撤单 0 重挂
+  {
+    const f = await exchange(t);
+    f.flags.gateAsk = '10.10';
+    f.flags.shortBid = '10.02';
+    f.flags.shortAsk = '10.03';
+    f.flags.onMaker = o => {
+      f.push('order', o);
+      setTimeout(() => {
+        f.flags.shortBid = '10.05';
+        f.publish('BINANCE');
+        setTimeout(() => {
+          f.flags.shortBid = '10.02';
+          f.publish('BINANCE');
+          setTimeout(() => f.fill(o, o.qty), 200);
+        }, 40);
+      }, 320);
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'completed', s.job?.message);
+    assert.equal(f.flags.cancels, 0);
+    assert.equal(f.orders.length, 2);
+  }
+  // 2. 持续有利偏移满足最小驻留与防抖 -> 撤单核实并以更高挂单价重挂（零额外 REST account）
+  {
+    const f = await exchange(t);
+    f.flags.gateAsk = '10.10';
+    f.flags.shortBid = '10.02';
+    f.flags.shortAsk = '10.03';
+    let placedAt = 0, cancelElapsed = 0, restAccountsBefore = 0, gateCount = 0;
+    f.flags.onCancel = o => {
+      cancelElapsed = performance.now() - placedAt;
+      f.cancel(o);
+    };
+    f.flags.onMaker = o => {
+      gateCount++;
+      if (gateCount === 1) {
+        placedAt = performance.now();
+        f.push('order', o);
+        restAccountsBefore = f.rest.filter(r => r === 'GET accounts').length;
+        setTimeout(() => {
+          f.flags.shortBid = '10.06';
+          f.publish('BINANCE');
+        }, 50);
+      } else {
+        assert.ok(Number(o.price) > Number(f.orders[0].price), '有利追价应抬高开仓买单挂价');
+        assert.equal(f.rest.filter(r => r === 'GET accounts').length, restAccountsBefore);
+        f.fill(o, o.qty);
+      }
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'completed', s.job?.message);
+    assert.equal(gateCount, 2);
+    assert.ok(cancelElapsed >= 250 && cancelElapsed < 2500, '追价须遵守最小驻留与防抖: ' + cancelElapsed + 'ms');
+  }
+});
+
+test('CrossEx WS partial fill + adverse chase reposts remainder in-batch, enforces intervalSec between batches, and pairs 1:N', async t => {
+  const f = await exchange(t);
+  f.flags.gateAsk = '10.10';
+  f.flags.shortBid = '10.05';
+  f.flags.shortAsk = '10.06';
+  let gateCount = 0, restAccountsAfterFill = 0;
+  f.flags.onMaker = o => {
+    gateCount++;
+    if (gateCount === 1) {
+      f.fill(o, '4');
+    } else {
+      assert.equal(o.qty, '6');
+      assert.notEqual(o.text, f.orders[0].text);
+      assert.ok(f.rest.filter(r => r === 'GET accounts').length > restAccountsAfterFill, '部分成交后重挂前必做 REST 核仓');
+      f.fill(o, '6');
+    }
+  };
+  f.flags.onIoc = ioc => {
+    f.fill(ioc, ioc.qty);
+    if (ioc.qty === '4') {
+      restAccountsAfterFill = f.rest.filter(r => r === 'GET accounts').length;
+      setTimeout(() => {
+        f.flags.shortBid = '10.01';
+        f.publish('BINANCE');
+      }, 20);
+    }
+  };
+  await f.start({ mode: 'maker', qty: '20', slice: '10', intervalSec: 60 });
+  const beforeTick = Date.now();
+  const s = await f.tick();
+  assert.equal(s.job?.status, 'running', s.job?.message);
+  assert.equal(s.job?.done, '10');
+  assert.equal(gateCount, 2);
+  assert.ok(s.job!.nextAt! - beforeTick >= 55_000, '满批后仍应遵守批间 60s intervalSec');
+  assert.deepEqual(s.owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
+  const analysis = analyzeCrossExHistory(s.job!.lastOrders, []);
+  assert.equal(analysis.pairs.length, 2);
+  assert.equal(analysis.unmatched.length, 0);
+});
+
+test('CrossEx WS hedge takes strict priority over voluntary chase when fill and favorable tick arrive together', async t => {
+  const f = await exchange(t);
+  f.flags.gateAsk = '10.10';
+  f.flags.shortBid = '10.02';
+  f.flags.shortAsk = '10.03';
+  const events: string[] = [];
+  let gateCount = 0;
+  f.hooks.onCancelSend = () => events.push('cancel');
+  f.hooks.onPlaceSend = p => { if (p.time_in_force === 'IOC') events.push('hedge-' + p.qty); };
+  f.flags.onMaker = o => {
+    gateCount++;
+    if (gateCount === 1) {
+      f.push('order', o);
+      setTimeout(() => {
+        f.flags.shortBid = '10.06';
+        f.publish('BINANCE');
+        f.fill(o, '4');
+      }, 320);
+    } else {
+      assert.equal(o.qty, '6');
+      f.fill(o, '6');
+    }
+  };
+  await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+  const s = await f.tick();
+  assert.equal(s.job?.status, 'completed', s.job?.message);
+  assert.equal(events[0], 'hedge-4', '对冲必须严格早于主动追价撤单: ' + JSON.stringify(events));
+});
+
+for (const risk of ['available', 'leverage'] as const) {
+  test(`CrossEx WS cross-sub-order ${risk} limit blocks repost even on 0-fill base reuse`, async t => {
+    const f = await exchange(t);
+    f.flags.gateAsk = '10.10';
+    f.flags.shortBid = '10.05';
+    f.flags.onMaker = o => {
+      f.push('order', o);
+      setTimeout(() => {
+        if (risk === 'available') {
+          f.flags.asset = '0';
+          f.flags.margin = '0';
+          f.push('asset', { ...f.asset(), available_balance: '0' });
+        } else {
+          f.push('position', { ...f.position('GATE'), max_leverage: '1' });
+        }
+      }, 20);
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'paused', s.job?.message);
+    assert.equal(f.flags.cancels, 1);
+    assert.equal(f.orders.length, 1, '风控触发撤单后不得续挂第 2 单');
+    assert.deepEqual(s.owned, { GATE: '0', BINANCE: '0', OKX: '0' });
+  });
+}
+
+test('CrossEx WS cross-sub-order cancel-fill race hedges before repost, tolerates late duplicate, and rejects contradiction', async t => {
+  // 1. 撤单竞态成交 4 股 + 对冲结清后重挂 6 股，期间收到第 1 单迟到合法 CANCELLED 副本不误报
+  {
+    const f = await exchange(t);
+    f.flags.gateAsk = '10.10';
+    f.flags.shortBid = '10.05';
+    let gateCount = 0;
+    let firstFinal: Row | undefined;
+    f.flags.onCancel = o => {
+      f.fill(o, '4');
+      o.state = 'CANCELLED';
+      o.update_time = String(Date.now());
+      firstFinal = { ...o };
+      f.push('order', o);
+    };
+    f.flags.onMaker = o => {
+      gateCount++;
+      if (gateCount === 1) {
+        f.push('order', o);
+        setTimeout(() => {
+          f.flags.shortBid = '10.01';
+          f.publish('BINANCE');
+        }, 20);
+      } else {
+        assert.equal(o.qty, '6');
+        assert.equal(f.orders.filter(x => x.time_in_force === 'IOC' && x.state === 'FILLED').length, 1, '第 1 单对冲必须先结清再重挂第 2 单');
+        f.push('order', firstFinal!);
+        f.fill(o, '6');
+      }
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'completed', s.job?.message);
+    assert.equal(gateCount, 2);
+    assert.deepEqual(s.owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
+  }
+  // 2. 第 1 单 0 成交撤单后，第 2 单挂单期间收到第 1 单矛盾成交帧 -> review
+  {
+    const f = await exchange(t);
+    f.flags.gateAsk = '10.10';
+    f.flags.shortBid = '10.05';
+    let gateCount = 0;
+    f.flags.onMaker = o => {
+      gateCount++;
+      if (gateCount === 1) {
+        f.push('order', o);
+        setTimeout(() => {
+          f.flags.shortBid = '10.01';
+          f.publish('BINANCE');
+        }, 20);
+      } else {
+        f.push('order', o);
+        setTimeout(() => {
+          f.push('order', { ...f.orders[0], state: 'FILLED', executed_qty: '10', executed_avg_price: f.orders[0].price, update_time: String(Date.now()) });
+        }, 20);
+      }
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'review', s.job?.message);
+    assert.equal(gateCount, 2);
+  }
+});
+
+test('CrossEx WS waitForRequote recovers when depth returns and vetoes immediately on external position', async t => {
+  // 1. 深度暂薄进入 waitForRequote，WS 恢复深度后自动重挂并成交
+  {
+    const f = await exchange(t);
+    f.flags.gateAsk = '10.10';
+    f.flags.shortBid = '10.05';
+    let gateCount = 0;
+    f.flags.onMaker = o => {
+      gateCount++;
+      if (gateCount === 1) {
+        f.push('order', o);
+        setTimeout(() => {
+          f.flags.depth = '2';
+          f.publish('BINANCE');
+          setTimeout(() => {
+            f.flags.depth = '1000';
+            f.publish('BINANCE');
+          }, 120);
+        }, 20);
+      } else {
+        f.fill(o, o.qty);
+      }
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'completed', s.job?.message);
+    assert.equal(gateCount, 2);
+  }
+  // 2. waitForRequote 期间出现第三腿外部仓位 -> 立即阻断重挂并转 review
+  {
+    const f = await exchange(t);
+    f.flags.gateAsk = '10.10';
+    f.flags.shortBid = '10.05';
+    let gateCount = 0;
+    f.flags.onMaker = o => {
+      gateCount++;
+      f.push('order', o);
+      setTimeout(() => {
+        f.flags.depth = '2';
+        f.publish('BINANCE');
+        setTimeout(() => {
+          f.qty.OKX = '-3';
+          f.push('position', { ...f.position('OKX'), position_qty: '-3', position_value: '30' });
+        }, 80);
+      }, 20);
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'review', s.job?.message);
+    assert.equal(gateCount, 1);
+  }
+});
+
+test('CrossEx WS entry Post-Only bounce retries up to 3 times, pauses on 4th, and pauses immediately after 2s', async t => {
+  // 1. 连续 3 次入场触价撤单后第 4 次成功成交
+  {
+    const f = await exchange(t);
+    let gateCount = 0;
+    f.flags.onMaker = o => {
+      gateCount++;
+      if (gateCount <= 3) setTimeout(() => f.cancel(o), 5);
+      else f.fill(o, o.qty);
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'completed', s.job?.message);
+    assert.equal(gateCount, 4);
+  }
+  // 2. 连续 4 次入场触价撤单 -> paused（不进入 review）
+  {
+    const f = await exchange(t);
+    let gateCount = 0;
+    f.flags.onMaker = o => {
+      gateCount++;
+      setTimeout(() => f.cancel(o), 5);
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'paused', s.job?.message);
+    assert.match(s.job!.message, /连续触价撤单/);
+    assert.equal(gateCount, 4);
+  }
+  // 3. 挂单驻留超过 2s 后被外部撤销 -> 首撤立即 paused，不视作入场反弹重试
+  {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t);
+    let gateCount = 0;
+    f.flags.onMaker = o => {
+      gateCount++;
+      f.push('order', o);
+      setTimeout(() => {
+        t.mock.timers.tick(2500);
+        f.cancel(o);
+      }, 20);
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'paused', s.job?.message);
+    assert.match(s.job!.message, /提前结束/);
+    assert.equal(gateCount, 1);
+  }
+});
+
+test('CrossEx WS concurrent pause interrupts waitForRequote immediately without waiting 15s', async t => {
+  const f = await exchange(t);
+  f.flags.gateAsk = '10.10';
+  f.flags.shortBid = '10.05';
+  const jobId = await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+  f.flags.onMaker = o => {
+    f.push('order', o);
+    setTimeout(() => {
+      f.flags.depth = '2';
+      f.publish('BINANCE');
+      setTimeout(() => { void f.pause(jobId); }, 80);
+    }, 20);
+  };
+  const started = performance.now();
+  const s = await f.tick();
+  assert.equal(s.job?.status, 'paused', s.job?.message);
+  assert.equal(f.orders.length, 1);
+  assert.ok(performance.now() - started < 2000, 'pause 必须立即打断 15s waitForRequote');
+});
+
+test('CrossEx WS per-sub-order L205 quota reserves, releases on cancel/fill, and pauses cleanly on refusal', async t => {
+  // 1. 两次子单各自独立预留与释放
+  {
+    let reserves = 0, releases = 0, gateCount = 0;
+    const f = await exchange(t, undefined, {
+      checkL205: input => {
+        if (!input.reserve) return;
+        reserves++;
+        return () => { releases++; };
+      },
+    });
+    f.flags.gateAsk = '10.10';
+    f.flags.shortBid = '10.05';
+    f.flags.onMaker = o => {
+      gateCount++;
+      if (gateCount === 1) {
+        f.push('order', o);
+        setTimeout(() => {
+          f.flags.shortBid = '10.01';
+          f.publish('BINANCE');
+        }, 20);
+      } else {
+        f.fill(o, o.qty);
+      }
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'completed', s.job?.message);
+    assert.equal(reserves, 2);
+    assert.equal(releases, 2);
+  }
+  // 2. 第 2 子单被 L205 拒放 -> 平滑暂停（不转 review）
+  {
+    let reserves = 0, releases = 0;
+    const f = await exchange(t, undefined, {
+      checkL205: input => {
+        if (!input.reserve) return;
+        reserves++;
+        if (reserves === 2) throw conflict('同账户开仓配额已占满');
+        return () => { releases++; };
+      },
+    });
+    f.flags.gateAsk = '10.10';
+    f.flags.shortBid = '10.05';
+    f.flags.onMaker = o => {
+      f.push('order', o);
+      setTimeout(() => {
+        f.flags.shortBid = '10.01';
+        f.publish('BINANCE');
+      }, 20);
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'paused', s.job?.message);
+    assert.match(s.job!.message, /配额已占满/);
+    assert.equal(reserves, 2);
+    assert.equal(releases, 1);
+    assert.equal(f.orders.length, 1);
+  }
+});
+
+test('CrossEx WS sub-order gap crash recovery (inBatch=true, pending=null) reconciles to paused without auto-placing', async t => {
+  const f = await exchange(t);
+  await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+  f.mutateLedger(l => {
+    l.inBatch = true;
+    l.job!.pending = null;
+    l.job!.ioc = null;
+  });
+  f.restart();
+  const s = await f.tick();
+  assert.equal(s.job?.status, 'paused', s.job?.message);
+  assert.equal(f.ledger().inBatch, false);
+  assert.equal(f.orders.length, 0);
+});
+
+test('CrossEx WS sub-order pre-send book tick seamlessly reprices in-batch and genuine WS rejection pauses cleanly', async t => {
+  // 1. 续单临发前公网盘口更新（prices.guard 触发）：自动按最新盘口重算并继续批内重挂，不暂停不进 review
+  {
+    let l205Calls = 0;
+    let fRef: Awaited<ReturnType<typeof exchange>> | undefined;
+    const f = await exchange(t, undefined, {
+      checkL205: input => {
+        if (!input.reserve) return;
+        l205Calls++;
+        // 子单 #2 刚算完价准备发单时插入一帧公网盘口更新，触发 nextGuard 临发盘口变化
+        if (l205Calls === 2 && fRef) {
+          fRef.flags.shortBid = '10.04';
+          fRef.publish('BINANCE');
+        }
+        return () => {};
+      },
+    });
+    fRef = f;
+    f.flags.gateAsk = '10.10';
+    f.flags.shortBid = '10.05';
+    let gateCount = 0;
+    f.flags.onMaker = o => {
+      gateCount++;
+      if (gateCount === 1) {
+        f.push('order', o);
+        setTimeout(() => {
+          f.flags.shortBid = '10.01';
+          f.publish('BINANCE');
+        }, 30);
+      } else {
+        f.fill(o, o.qty);
+      }
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'completed', s.job?.message);
+    assert.equal(gateCount, 2);
+    assert.equal(l205Calls, 3);
+    const gateOrders = f.orders.filter(o => o.exchange_type === 'GATE');
+    assert.equal(gateOrders.length, 2);
+    assert.ok(Number(gateOrders[1].price) > 10.01, 'sub-order #2 should reprice to 10.04-based target');
+  }
+  // 2. 子单 #1 部分成交并对冲完成后，子单 #2 收到交易所明确 WS 拒单（100002）：双腿齐平且未发单，应干净进入 paused 而非 review
+  {
+    const f = await exchange(t);
+    f.flags.gateAsk = '10.10';
+    f.flags.shortBid = '10.05';
+    let gateCount = 0;
+    f.flags.onMaker = o => {
+      gateCount++;
+      if (gateCount === 1) {
+        f.fill(o, '4');
+        setTimeout(() => {
+          f.flags.shortBid = '10.01';
+          f.publish('BINANCE');
+          // 下一次 Gate POC place_order 返回明确拒单（不影响对冲 IOC）
+          f.flags.denied = 'POC';
+        }, 40);
+      }
+    };
+    await f.start({ mode: 'maker', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'paused', s.job?.message);
+    assert.equal(f.ledger().inBatch, false);
+    assert.equal(s.job?.done, '4');
+    assert.equal(f.qty.GATE, '4');
+    assert.equal(f.qty.BINANCE, '-4');
+  }
+});
+
+if (process.env.CROSSEX_WS_BENCH === '1') test('CrossEx WS auto-chasing adverse cancel & repost latency benchmark', async t => {
+  const cancelLatencies: number[] = [], repostLatencies: number[] = [];
+  const f = await exchange(t);
+  f.flags.gateAsk = '10.10';
+  f.flags.shortBid = '10.05';
+  let adverseAt = 0, cancelDoneAt = 0;
+  f.hooks.onCancelSend = at => {
+    if (adverseAt) { cancelLatencies.push(at - adverseAt); adverseAt = 0; }
+  };
+  f.hooks.onPlaceSend = (payload, at) => {
+    if (payload.symbol.startsWith('GATE_') && cancelDoneAt) {
+      repostLatencies.push(at - cancelDoneAt);
+      cancelDoneAt = 0;
+    }
+  };
+  for (let i = 0; i < 8; i++) {
+    f.flags.shortBid = '10.05';
+    let gateCount = 0;
+    f.flags.onCancel = o => {
+      f.cancel(o);
+      cancelDoneAt = performance.now();
+    };
+    f.flags.onMaker = o => {
+      gateCount++;
+      if (gateCount === 1) {
+        f.push('order', o);
+        // 驻留 260ms 绕过 250ms 重挂最小间隔，测量纯撤单确认到新单发出的延迟。
+        setTimeout(() => {
+          f.flags.shortBid = '10.01';
+          adverseAt = performance.now();
+          f.publish('BINANCE');
+        }, 260);
+      } else {
+        f.fill(o, o.qty);
+      }
+    };
+    await f.start({ mode: i % 2 === 0 ? 'maker' : 'rpi', qty: '10', slice: '10', intervalSec: 60 });
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'completed', s.job?.message);
+  }
+  const pct = (arr: number[], p: number) => {
+    const s = [...arr].sort((a, b) => a - b);
+    return s[Math.ceil(p * s.length) - 1];
+  };
+  assert.equal(cancelLatencies.length, 8);
+  assert.equal(repostLatencies.length, 8);
+  t.diagnostic('auto-chase benchmark ms: ' + JSON.stringify({
+    cancelP50: pct(cancelLatencies, 0.5).toFixed(2),
+    cancelP95: pct(cancelLatencies, 0.95).toFixed(2),
+    repostP50: pct(repostLatencies, 0.5).toFixed(2),
+    repostP95: pct(repostLatencies, 0.95).toFixed(2),
+  }));
+  assert.ok(pct(cancelLatencies, 0.95) < 50, 'adverse cancel P95 exceeded 50ms');
+  assert.ok(pct(repostLatencies, 0.95) < 100, 'repost P95 exceeded 100ms');
+});

@@ -50,7 +50,7 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
           <button aria-pressed={draft.mode === 'maker'} aria-label={'普通 Maker 挂单 + ' + hedgeTag + ' 对冲'} onClick={() => edit({ mode: 'maker' })}>普通 Maker + {hedgeTag}</button>
           <button aria-pressed={draft.mode === 'rpi'} aria-label={'RPI 挂单 + ' + hedgeTag + ' 对冲'} onClick={() => edit({ mode: 'rpi' })}>RPI + {hedgeTag}</button>
         </div>
-        {maker && <small className="muted">{draft.mode === 'maker' ? 'Gate 普通限价只挂单（POC），无需 RPI 权限。' : 'Gate 需 RPI 做市权限。'}拒单不换模式。每次核实新成交后立即在 {VENUE[draft.short]} 用{marketHedge ? '市价单对冲（无保护限价）' : '限价 IOC 吃单对冲'}，不等下一批。挂单满 {MAKER_TTL_MS / 1000} 秒或改价时先撤单核实，零头最多累计 {MAKER_DUST_MS / 1000} 秒。</small>}
+        {maker && <small className="muted">{draft.mode === 'maker' ? 'Gate 普通限价只挂单（POC），无需 RPI 权限。' : 'Gate 需 RPI 做市权限。'}拒单不换模式。每次核实新成交后立即在 {VENUE[draft.short]} 用{marketHedge ? '市价单对冲（无保护限价）' : '限价 IOC 吃单对冲'}，不等下一批。盘口变化时批内先撤单核实再自动追价重挂，单次挂单最长 {MAKER_TTL_MS / 1000} 秒，批次间隔仅用于批间，零头最多累计 {MAKER_DUST_MS / 1000} 秒。</small>}
         <div className="cx-line">
           {opening ? <div className="cx-seg">
             <button aria-pressed={amount} onClick={() => edit({ unit: 'amount' })}>按金额折算</button>

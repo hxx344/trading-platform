@@ -545,15 +545,33 @@ export function pricePlan(market: Market, plan: Plan, now: number, account: Acco
   return evaluatePricing(computePricing(market, plan, account, done, base), market, account, now);
 }
 
+export type MakerWithdrawReason = 'stale' | 'risk' | 'spread-or-depth' | 'cross-book' | 'adverse-price';
+export type MakerDecision =
+  | { action: 'withdraw'; reason: MakerWithdrawReason; targetPrice: string | null; shortEstimate: string | null }
+  | { action: 'hold'; targetPrice: string; shortEstimate: string }
+  | { action: 'chase'; targetPrice: string; shortEstimate: string };
+
+function classifyHedgeErrors(errors: string[]): MakerWithdrawReason {
+  if (errors.some(e => e.includes('深度'))) return 'spread-or-depth';
+  if (errors.some(e => e.includes('过期') || e.includes('缺失'))) return 'stale';
+  return 'risk';
+}
+
 // 账户已核对归属且只移除了本张挂单。remaining 包括未对冲的增量，故 Gate 只需检查尚未成交部分。
-// 挂单 IM 已冻结，空腿按剩余全部敞口查可用额。任何一项不满足都应撤核，不直接按新价改挂。
-export function trackMaker(market: Market, plan: Plan, now: number, account: Account,
-  makerPrice: string, originalLimit: string | null, remaining: string, base = '0'): boolean {
+// 挂单 IM 已冻结，空腿按剩余全部敞口查可用额。区分不利/穿价/风控立即撤单与有利落后追价。
+export function evaluateMaker(market: Market, plan: Plan, now: number, account: Account,
+  makerPrice: string, originalLimit: string | null, remaining: string, base = '0'): MakerDecision {
   const { gate, short } = market, opening = plan.action === 'open';
+  const withdraw = (reason: MakerWithdrawReason, targetPrice: string | null = null, shortEstimate: string | null = null): MakerDecision =>
+    ({ action: 'withdraw', reason, targetPrice, shortEstimate });
   if (!isMakerMode(plan.mode) || gate.venue !== 'GATE' || short.venue !== plan.short
-      || !gate.rule || (plan.mode === 'rpi' && gate.rule.supportRpi !== true) || !short.rule || account.openOrders.length
-      || account.at > now || stale(account.at, now, 6000) || Math.abs(gate.at - short.at) > 2000
-      || quoteErrors(gate, now, opening).length || quoteErrors(short, now, opening).length) return false;
+      || !gate.rule || (plan.mode === 'rpi' && gate.rule.supportRpi !== true) || !short.rule || account.openOrders.length) {
+    return withdraw('risk');
+  }
+  if (account.at > now || stale(account.at, now, 6000) || Math.abs(gate.at - short.at) > 2000
+      || quoteErrors(gate, now, opening).length || quoteErrors(short, now, opening).length) {
+    return withdraw('stale');
+  }
   const shares = new D(remaining), held = new D(account.positions.GATE), covered = new D(account.positions[plan.short]).neg();
   const other = new D(account.positions[plan.short === 'BINANCE' ? 'OKX' : 'BINANCE']);
   const prior = opening ? new D(base) : new D(0);
@@ -561,34 +579,235 @@ export function trackMaker(market: Market, plan: Plan, now: number, account: Acc
   const outstanding = shares.minus(unhedged);
   if (!prior.isFinite() || prior.lt(0) || !other.isZero() || held.lt(0) || covered.lt(0)
       || (opening && covered.lt(prior)) || unhedged.lt(0) || !outstanding.gt(0) || shares.gt(plan.slice)
-      || !outstanding.mod(gate.rule.step).isZero() || outstanding.gt(gate.rule.maxLimit)) return false;
+      || !outstanding.mod(gate.rule.step).isZero() || outstanding.gt(gate.rule.maxLimit)) {
+    return withdraw('risk');
+  }
+  const currentPrice = new D(makerPrice);
+  const rawAccount = account;
+  let hedgeAccount = account;
   if (opening) {
     const errors: string[] = [];
     if (held.plus(outstanding).gt(prior.plus(plan.qty)) || !new D(account.leverage.GATE).eq(plan.gateLeverage)
-        || !margin(gate, makerPrice, plan, account, outstanding, errors, prior) || errors.length) return false;
+        || !margin(gate, makerPrice, plan, account, outstanding, errors, prior) || errors.length) {
+      return withdraw('risk');
+    }
     // Only the live order IM has been frozen. Reserve any excess needed on conversion
     // to a position (fees, mark loss, tier change) before testing the hedge budget.
-    const leverage = new D(account.leverage.GATE), limit = new D(makerPrice);
-    const need = requiredForLeg(gate, limit, outstanding, held, leverage, account.risks.GATE ?? gate.rule.tiers, plan.feeBps);
-    if (!need) return false;
-    const extra = D.max(0, need.minus(orderIM(outstanding.times(limit), leverage)));
-    account = { ...account, available: new D(account.available).minus(extra).toFixed() };
-  } else if (outstanding.gt(held)) return false;
+    const leverage = new D(account.leverage.GATE);
+    const need = requiredForLeg(gate, currentPrice, outstanding, held, leverage, account.risks.GATE ?? gate.rule.tiers, plan.feeBps);
+    if (!need) return withdraw('risk');
+    const extra = D.max(0, need.minus(orderIM(outstanding.times(currentPrice), leverage)));
+    hedgeAccount = { ...account, available: new D(account.available).minus(extra).toFixed() };
+  } else if (outstanding.gt(held)) return withdraw('risk');
+
   const depth = fill(opening ? short.bids : short.asks, shares);
-  if (!depth) return false;
+  if (!depth) return withdraw('spread-or-depth');
   const last = (opening ? down : up)(depth.last, short.rule.tick);
-  if (!makerGatePrice(gate, plan, last).eq(makerPrice)) return false;
-  if (usesMarketHedge(plan)) {
-    const slip = new D(plan.slippageBps).div(10000);
-    const slipLimit = opening
-      ? up(new D(short.bid!).times(new D(1).minus(slip)), short.rule.tick)
-      : down(new D(short.ask!).times(slip.plus(1)), short.rule.tick);
-    if (opening ? last.lt(slipLimit) : last.gt(slipLimit)) return false;
-    return checkMarketHedge(short, plan, now, remaining, account).length === 0;
+  const lastStr = last.toFixed();
+  const target = makerGatePrice(gate, plan, last);
+  const targetStr = target.gt(0) ? target.toFixed() : null;
+  if (!target.gt(0)) return withdraw('spread-or-depth', null, lastStr);
+
+  // 触及或越过 Gate 对侧一档时必须 0ms 立即撤单，避免成为吃单或被搓合穿透。
+  if (opening ? currentPrice.gte(gate.ask!) : currentPrice.lte(gate.bid!)) {
+    return withdraw('cross-book', targetStr, lastStr);
   }
-  if (!originalLimit) return false;
-  const limit = makerHedgeLimit(short, plan, makerPrice, originalLimit);
-  return checkHedge(short, plan, now, remaining, limit, account).length === 0;
+  // 不利偏移（开仓挂价高于当前允许上限、平仓挂价低于当前允许下限）：0ms 立即撤单。
+  if (opening ? currentPrice.gt(target) : currentPrice.lt(target)) {
+    return withdraw('adverse-price', targetStr, lastStr);
+  }
+
+  const slip = new D(plan.slippageBps).div(10000);
+  const slipLimit = opening
+    ? up(new D(short.bid!).times(new D(1).minus(slip)), short.rule.tick)
+    : down(new D(short.ask!).times(slip.plus(1)), short.rule.tick);
+
+  if (usesMarketHedge(plan)) {
+    if (opening ? last.lt(slipLimit) : last.gt(slipLimit)) return withdraw('spread-or-depth', targetStr, lastStr);
+    const errors = checkMarketHedge(short, plan, now, remaining, hedgeAccount);
+    if (errors.length) return withdraw(classifyHedgeErrors(errors), targetStr, lastStr);
+  } else {
+    if (!originalLimit) return withdraw('risk', targetStr, lastStr);
+    const limit = makerHedgeLimit(short, plan, makerPrice, originalLimit);
+    const errors = checkHedge(short, plan, now, remaining, limit, hedgeAccount);
+    if (errors.length) return withdraw(classifyHedgeErrors(errors), targetStr, lastStr);
+  }
+
+  if (target.eq(currentPrice)) return { action: 'hold', targetPrice: target.toFixed(), shortEstimate: lastStr };
+
+  // 有利/跟随追价：先确认新目标价在当前账户风控与保护价下可重挂，避免撤掉安全挂单后无法重挂。
+  if (opening) {
+    const chaseErrors: string[] = [];
+    if (!margin(gate, target.toFixed(), plan, rawAccount, outstanding, chaseErrors, prior) || chaseErrors.length) {
+      return { action: 'hold', targetPrice: target.toFixed(), shortEstimate: lastStr };
+    }
+    const leverage = new D(rawAccount.leverage.GATE);
+    const nextNeed = requiredForLeg(gate, target, outstanding, held, leverage, rawAccount.risks.GATE ?? gate.rule.tiers, plan.feeBps);
+    if (!nextNeed) return { action: 'hold', targetPrice: target.toFixed(), shortEstimate: lastStr };
+    const nextExtra = D.max(0, nextNeed.minus(orderIM(outstanding.times(currentPrice), leverage)));
+    const nextAccount = { ...rawAccount, available: new D(rawAccount.available).minus(nextExtra).toFixed() };
+    if (usesMarketHedge(plan)) {
+      if (checkMarketHedge(short, plan, now, remaining, nextAccount).length) {
+        return { action: 'hold', targetPrice: target.toFixed(), shortEstimate: lastStr };
+      }
+    } else {
+      const nextHedge = makerHedgeLimit(short, plan, target.toFixed(), slipLimit.toFixed());
+      if (last.lt(nextHedge) || checkHedge(short, plan, now, remaining, nextHedge, nextAccount).length) {
+        return { action: 'hold', targetPrice: target.toFixed(), shortEstimate: lastStr };
+      }
+    }
+  } else if (!usesMarketHedge(plan)) {
+    const nextHedge = makerHedgeLimit(short, plan, target.toFixed(), slipLimit.toFixed());
+    if (last.gt(nextHedge) || checkHedge(short, plan, now, remaining, nextHedge, hedgeAccount).length) {
+      return { action: 'hold', targetPrice: target.toFixed(), shortEstimate: lastStr };
+    }
+  }
+  return { action: 'chase', targetPrice: target.toFixed(), shortEstimate: lastStr };
+}
+
+export function trackMaker(market: Market, plan: Plan, now: number, account: Account,
+  makerPrice: string, originalLimit: string | null, remaining: string, base = '0'): boolean {
+  const decision = evaluateMaker(market, plan, now, account, makerPrice, originalLimit, remaining, base);
+  return decision.action === 'hold' && new D(decision.targetPrice).eq(makerPrice);
+}
+
+export type MakerOrderPlan =
+  | { kind: 'ready'; pricing: Pricing }
+  | { kind: 'batch-done' }
+  | { kind: 'wait-market'; reason: string }
+  | { kind: 'error'; error: string; marginOnly?: boolean };
+
+// 批内续挂拆量与定价：按真实 plan.slice 校验尾部可分性，区分“本批余量并入下批”“盘口瞬时等待”与“硬风控暂停”。
+export function priceMakerOrder(market: Market, plan: Plan, now: number, account: Account,
+  done: string, base: string, batchLeft: string): MakerOrderPlan {
+  const { gate, short } = market, opening = plan.action === 'open';
+  if (!isMakerMode(plan.mode)) return { kind: 'error', error: '执行模式无效' };
+  if (gate.venue !== 'GATE' || short.venue !== plan.short) return { kind: 'error', error: '行情与委托组合不一致' };
+  const planRemaining = new D(plan.qty).minus(done);
+  if (!planRemaining.gt(0)) return { kind: 'batch-done' };
+  const prior = opening ? new D(base) : new D(0);
+  if (opening && (!prior.isFinite() || prior.lt(0))) return { kind: 'error', error: '实际持仓与本次开仓进度不一致' };
+  if (account.at > now || stale(account.at, now, 6000)) return { kind: 'error', error: '账户现场已过期' };
+  if (account.openOrders.length) return { kind: 'error', error: '仍有未完成委托' };
+  const long = new D(account.positions.GATE), hedge = new D(account.positions[plan.short]).neg();
+  const other = new D(account.positions[plan.short === 'BINANCE' ? 'OKX' : 'BINANCE']);
+  if (opening) {
+    if (account.openBlocked) return { kind: 'error', error: account.openBlocked };
+    const expected = prior.plus(done);
+    if (!other.isZero() || !long.eq(expected) || !hedge.eq(expected)) return { kind: 'error', error: '实际持仓与本次开仓进度不一致' };
+    if (!new D(plan.gateLeverage).eq(account.leverage.GATE) || !new D(plan.shortLeverage).eq(account.leverage[plan.short])) {
+      return { kind: 'error', error: '实际杠杆已变化' };
+    }
+  } else if (long.lt(planRemaining) || hedge.lt(planRemaining)) {
+    return { kind: 'error', error: '超出可平仓位' };
+  }
+
+  for (const q of [gate, short]) {
+    if (q.error) return { kind: 'error', error: q.venue + ' ' + q.error };
+    if (!q.rule || stale(q.ruleAt, now, 30_000)) return { kind: 'error', error: q.venue + ' 规则缺失或过期' };
+    if (!q.mark || stale(q.markAt, now, 12_000)) return { kind: 'error', error: q.venue + ' 标记价缺失或过期' };
+    if (opening && (q.capacityError || stale(q.capacityAt, now, 6000))) {
+      return { kind: 'error', error: q.venue + ' ' + (q.capacityError ?? '开仓容量过期') };
+    }
+  }
+  if (plan.mode === 'rpi' && gate.rule!.supportRpi !== true) return { kind: 'error', error: '未确认 Gate KORU 支持 RPI 挂单' };
+
+  for (const q of [gate, short]) {
+    if (!q.bid || !q.ask || stale(q.at, now, 6000)) return { kind: 'wait-market', reason: q.venue + ' 盘口缺失或过期' };
+  }
+  if (Math.abs(gate.at - short.at) > 2000) return { kind: 'wait-market', reason: '两腿盘口时间差超过 2 秒' };
+
+  const step = jointStep(gate.rule!, short.rule!);
+  const slice = new D(plan.slice);
+  if (!planRemaining.mod(step).isZero() || !slice.gt(0) || !slice.mod(step).isZero()) {
+    return { kind: 'error', error: '每批与剩余股数须为共同步长 ' + step + ' 的正整数倍' };
+  }
+  const [buy, sell] = opening ? [gate, short] : [short, gate];
+  const slip = new D(plan.slippageBps).div(10000);
+  const maxBuy = down(new D(buy.ask!).times(slip.plus(1)), buy.rule!.tick);
+  const minSell = up(new D(sell.bid!).times(new D(1).minus(slip)), sell.rule!.tick);
+  const minGate = opening ? D.max(gate.rule!.tick, makerGatePrice(gate, plan, minSell)) : new D(gate.ask!);
+  const minShort = opening && usesMarketHedge(plan) && short.mark ? D.min(minSell, short.mark) : minSell;
+  const minOrder = up(D.max(minimum(gate.rule!, minGate, opening), minimum(short.rule!, minShort, opening)), step);
+  const maxSingle = usesMarketHedge(plan)
+    ? down(D.min(gate.rule!.maxLimit, short.rule!.maxMarket), step)
+    : down(D.min(gate.rule!.maxLimit, short.rule!.maxLimit), step);
+
+  if (!maxSingle.gt(0) || planRemaining.lt(minOrder)) {
+    return { kind: 'error', error: '无法按每批上限拆分，每批至少 ' + minOrder.toFixed() + ' 股（含最低名义额）' };
+  }
+  if (!opening) {
+    const minClose = D.max(gate.rule!.min, short.rule!.min);
+    const left = [long, hedge].map(held => held.minus(planRemaining));
+    if (left.some(n => n.gt(0) && (n.lt(minClose) || !n.mod(step).isZero()))) {
+      return { kind: 'error', error: '部分平仓后余量不足最小委托量或不符合共同步长，请调整股数或全部平仓' };
+    }
+  }
+
+  let candidate = down(D.min(new D(batchLeft), planRemaining, slice, maxSingle), step);
+  if (candidate.lt(minOrder)) return { kind: 'batch-done' };
+  const tail = planRemaining.minus(candidate);
+  if (tail.gt(0)) {
+    const tailBatches = tail.div(slice).ceil();
+    if (tailBatches.times(minOrder).gt(tail) || tailBatches.gt(Number.MAX_SAFE_INTEGER)) {
+      const shrunk = down(planRemaining.minus(tailBatches.times(minOrder)), step);
+      if (shrunk.gte(minOrder)) {
+        candidate = shrunk;
+      } else {
+        const fullBatches = planRemaining.div(slice).ceil();
+        if (fullBatches.times(minOrder).lte(planRemaining) && fullBatches.lte(Number.MAX_SAFE_INTEGER)) {
+          return { kind: 'batch-done' };
+        }
+        return { kind: 'error', error: '无法按每批上限拆分，每批至少 ' + minOrder.toFixed() + ' 股（含最低名义额）' };
+      }
+    }
+  }
+  if (usesMarketHedge(plan)) {
+    if (candidate.gt(gate.rule!.maxLimit)) return { kind: 'error', error: '单笔超过限价单上限，请调低每批股数' };
+    if (candidate.gt(short.rule!.maxMarket)) return { kind: 'error', error: '单笔超过市价单上限，请调低每批股数' };
+  } else if (candidate.gt(D.min(gate.rule!.maxLimit, short.rule!.maxLimit))) {
+    return { kind: 'error', error: '单笔超过限价单上限，请调低每批股数' };
+  }
+
+  const result: Pricing = {
+    errors: [], waitForSpread: false, expiresAt: Math.min(expires(gate, opening), expires(short, opening), account.at + 6000),
+    next: candidate.toFixed(), batches: planRemaining.div(slice).ceil().toNumber(), step,
+    gateLimit: null, shortLimit: null, shortEstimate: null, worstBps: null, open: null, close: null,
+    gate: null, short: null, orderIM: null, positionIM: null, positionMM: null, requiredMargin: opening ? null : '0',
+    roundTripFee: null, roundTripPnl: null, dividendPnl: new D(plan.dividend).times(plan.qty).toFixed(),
+  };
+  const gateBuy = fill(gate.asks, candidate), gateSell = fill(gate.bids, candidate);
+  const shortSell = fill(short.bids, candidate), shortBuy = fill(short.asks, candidate);
+  result.open = trade(gateBuy, shortSell, true, candidate, plan.feeBps);
+  result.close = trade(gateSell, shortBuy, false, candidate, plan.feeBps);
+  if (result.open && result.close) {
+    result.roundTripFee = new D(result.open.fee).plus(result.close.fee).toFixed();
+    result.roundTripPnl = new D(result.open.gross).plus(result.close.gross).minus(result.roundTripFee).toFixed();
+  }
+  makerLimits(result, market, plan, opening ? shortSell : shortBuy, opening ? minSell : maxBuy);
+  const marketOnlyErrors = [...result.errors];
+  const hadLimitError = marketOnlyErrors.length > 0;
+  // 盘口深度或滑点暂不足时，仍以当前最优侧参考价复核硬风控（杠杆/风险档/容量），避免在账户已异常时盲等盘口。
+  if (hadLimitError) {
+    const fallbackGate = opening ? gate.bid! : gate.ask!;
+    const fallbackShort = opening ? short.bid! : short.ask!;
+    const riskCheck: Pricing = { ...result, errors: [], gateLimit: fallbackGate, shortLimit: usesMarketHedge(plan) ? null : fallbackShort, shortEstimate: fallbackShort };
+    checkMargin(riskCheck, market, plan, account, planRemaining, prior);
+    if (riskCheck.errors.length) {
+      const marginOnly = riskCheck.errors.every(e => e.startsWith('可用保证金不足'));
+      return { kind: 'error', error: riskCheck.errors[0], marginOnly };
+    }
+    return { kind: 'wait-market', reason: marketOnlyErrors[0] };
+  }
+  checkMargin(result, market, plan, account, planRemaining, prior);
+  if (result.errors.length) {
+    const marginOnly = result.errors.every(e => e.startsWith('可用保证金不足'));
+    return { kind: 'error', error: result.errors[0], marginOnly };
+  }
+  if (!result.gateLimit || (!usesMarketHedge(plan) && !result.shortLimit)) {
+    return { kind: 'wait-market', reason: '本批暂未取得有效挂单价' };
+  }
+  return { kind: 'ready', pricing: result };
 }
 
 // 首腿已成交，按该笔增量核实对冲腿。不因 Gate 盘口变化重新分配价差余量。

@@ -3,8 +3,8 @@ import { test } from 'node:test';
 import { parsePlan } from '../src/crossex/guards.ts';
 import { createMarket, parseTiers, type Market } from '../src/crossex/market.ts';
 import {
-  checkHedge, checkMarketHedge, computePricing, evaluatePricing, hedgeLimitForFill, hedgeSize, leverageCheck,
-  marketHedgeSize, planHedgeSlice, priceBalance, pricePlan, qtyForAmount, makerHedgeLimit, trackMaker,
+  checkHedge, checkMarketHedge, computePricing, evaluateMaker, evaluatePricing, hedgeLimitForFill, hedgeSize, leverageCheck,
+  marketHedgeSize, planHedgeSlice, priceBalance, priceMakerOrder, pricePlan, qtyForAmount, makerHedgeLimit, trackMaker,
 } from '../src/crossex/pricing.ts';
 import type { Account, Plan } from '../src/crossex/types.ts';
 
@@ -1163,4 +1163,162 @@ test('Binance 市价对冲上限、双侧保证金缓冲、动态拆片与成交
   account.available = '100000';
   account.positions.BINANCE = '-5';
   assert.match(checkMarketHedge(bn.short, { ...smallPlan, action: 'close' }, now, '10', account).join(), /超出实际可平/);
+});
+
+test('evaluateMaker 区分 hold / chase / withdraw 并在保证金不足以追价时安全降级为 hold', async () => {
+  const { feed, now, account } = source();
+  const bn = await feed.read('BINANCE', true);
+  bn.gate.rule!.supportRpi = true;
+  bn.gate.bids = [['9.98', '1000']];
+  bn.gate.asks = [['10.05', '1000']];
+  bn.gate.bid = '9.98';
+  bn.gate.ask = '10.05';
+  bn.short.bids = [['10', '1000']];
+  bn.short.asks = [['10.02', '1000']];
+  bn.short.bid = '10';
+  bn.short.ask = '10.02';
+
+  const openPlan: Plan = { ...maker, mode: 'maker', action: 'open', qty: '10', slice: '10', spreadBps: '10', slippageBps: '20' };
+  const p0 = pricePlan(bn, openPlan, now, account);
+  assert.deepEqual(p0.errors, []);
+  const resting = p0.gateLimit!;
+
+  // 1. 盘口未变 -> hold，trackMaker 兼容返回 true
+  const hold = evaluateMaker(bn, openPlan, now, account, resting, null, '10');
+  assert.equal(hold.action, 'hold');
+  assert.equal(trackMaker(bn, openPlan, now, account, resting, null, '10'), true);
+
+  // 2. 空腿买价抬高（有利方向，目标买价上移且不跨卖一）-> chase，trackMaker 保持 false 兼容
+  bn.short.bids = [['10.03', '1000']];
+  bn.short.bid = '10.03';
+  const chase = evaluateMaker(bn, openPlan, now, account, resting, null, '10');
+  assert.equal(chase.action, 'chase');
+  assert.ok(Number(chase.targetPrice) > Number(resting));
+  assert.equal(trackMaker(bn, openPlan, now, account, resting, null, '10'), false);
+
+  // 3. 追价所需保证金超出现有可用额时（但现价仍可承受），安全降级为 hold 不盲撤
+  const tightAvail = (Number(p0.requiredMargin!) - Number(p0.gate!.orderIM!)).toFixed(6);
+  const tightAccount: Account = { ...account, available: tightAvail };
+  bn.short.bids = [['10.08', '1000']];
+  bn.short.bid = '10.08';
+  bn.gate.asks = [['10.20', '1000']];
+  bn.gate.ask = '10.20';
+  assert.equal(evaluateMaker(bn, openPlan, now, account, resting, null, '10').action, 'chase');
+  const downgrade = evaluateMaker(bn, openPlan, now, tightAccount, resting, null, '10');
+  assert.equal(downgrade.action, 'hold');
+
+  // 4. 不利方向：空腿买价下跌 -> withdraw(adverse-price)
+  bn.short.bids = [['9.95', '1000']];
+  bn.short.bid = '9.95';
+  const adverse = evaluateMaker(bn, openPlan, now, account, resting, null, '10');
+  assert.equal(adverse.action, 'withdraw');
+  assert.equal(adverse.reason, 'adverse-price');
+
+  // 5. Gate 卖一压到挂单价及以下 -> withdraw(cross-book)
+  bn.short.bids = [['10', '1000']];
+  bn.short.bid = '10';
+  bn.gate.asks = [[resting, '1000']];
+  bn.gate.ask = resting;
+  const crossed = evaluateMaker(bn, openPlan, now, account, resting, null, '10');
+  assert.equal(crossed.action, 'withdraw');
+  assert.equal(crossed.reason, 'cross-book');
+  bn.gate.asks = [['10.05', '1000']];
+  bn.gate.ask = '10.05';
+
+  // 6. 深度不足或 maxMarket 收紧 -> withdraw(spread-or-depth)
+  bn.short.bids = [['10', '5']];
+  const thin = evaluateMaker(bn, openPlan, now, account, resting, null, '10');
+  assert.equal(thin.action, 'withdraw');
+  assert.equal(thin.reason, 'spread-or-depth');
+  bn.short.bids = [['10', '1000']];
+
+  // 7. 账户硬风控 -> withdraw(risk)
+  const riskBlocked = evaluateMaker(bn, openPlan, now, { ...account, openBlocked: '禁止开仓' }, resting, null, '10');
+  assert.equal(riskBlocked.action, 'withdraw');
+  assert.equal(riskBlocked.reason, 'risk');
+
+  // 8. 盘口过期 -> withdraw(stale)
+  const stale = evaluateMaker(bn, openPlan, now + 6500, account, resting, null, '10');
+  assert.equal(stale.action, 'withdraw');
+  assert.equal(stale.reason, 'stale');
+
+  // 9. 平仓方向对称验证：空腿卖一跌（目标卖价下移可更易成交）-> chase；空腿卖一涨 -> adverse-price；Gate 买一抬至卖单价及以上 -> cross-book
+  const closePlan: Plan = { ...openPlan, action: 'close', spreadBps: '-10' };
+  const closeAccount: Account = { ...account, positions: { GATE: '10', BINANCE: '-10', OKX: '0' } };
+  bn.gate.bids = [['9.90', '1000']];
+  bn.gate.bid = '9.90';
+  bn.short.asks = [['10.00', '1000']];
+  bn.short.ask = '10.00';
+  const cp0 = pricePlan(bn, closePlan, now, closeAccount);
+  assert.deepEqual(cp0.errors, []);
+  const closeRest = cp0.gateLimit!;
+  bn.short.asks = [['9.96', '1000']];
+  bn.short.ask = '9.96';
+  const closeChase = evaluateMaker(bn, closePlan, now, closeAccount, closeRest, null, '10');
+  assert.equal(closeChase.action, 'chase');
+  assert.ok(Number(closeChase.targetPrice) < Number(closeRest));
+  bn.short.asks = [['10.05', '1000']];
+  bn.short.ask = '10.05';
+  const closeAdverse = evaluateMaker(bn, closePlan, now, closeAccount, closeRest, null, '10');
+  assert.equal(closeAdverse.action, 'withdraw');
+  assert.equal(closeAdverse.reason, 'adverse-price');
+  bn.short.asks = [['10.00', '1000']];
+  bn.short.ask = '10.00';
+  bn.gate.bids = [[closeRest, '1000']];
+  bn.gate.bid = closeRest;
+  const closeCross = evaluateMaker(bn, closePlan, now, closeAccount, closeRest, null, '10');
+  assert.equal(closeCross.action, 'withdraw');
+  assert.equal(closeCross.reason, 'cross-book');
+});
+
+test('priceMakerOrder 批内剩余量、尾片防残、深度等待与硬风控区分', async () => {
+  const { feed, now, account } = source();
+  const bn = await feed.read('BINANCE', true);
+  bn.gate.rule!.supportRpi = true;
+  bn.gate.rule!.min = '0.5';
+  bn.gate.rule!.step = '0.1';
+  bn.short.rule!.min = '0.5';
+  bn.short.rule!.step = '0.1';
+  bn.short.rule!.minNotional = '5';
+  bn.short.bids = [['10', '1000']];
+  bn.gate.asks = [['10.05', '1000']];
+  bn.gate.ask = '10.05';
+
+  const p: Plan = { ...maker, mode: 'maker', action: 'open', qty: '10.2', slice: '10', spreadBps: '10', slippageBps: '20' };
+
+  // 1. 本批余量低于最小单量但计划剩余足够 -> batch-done（并入下一批）
+  const done5Account: Account = { ...account, positions: { GATE: '5', BINANCE: '-5', OKX: '0' } };
+  const smallBatchLeft = priceMakerOrder(bn, p, now, done5Account, '5', '0', '0.4');
+  assert.equal(smallBatchLeft.kind, 'batch-done');
+
+  // 2. 计划总剩余不足最小单量 -> error
+  const done99Account: Account = { ...account, positions: { GATE: '9.9', BINANCE: '-9.9', OKX: '0' } };
+  const smallTotal = priceMakerOrder(bn, p, now, done99Account, '9.9', '0', '0.3');
+  assert.equal(smallTotal.kind, 'error');
+
+  // 3. 尾片防残：totalRemaining=10.2, batchLeft=10, minShort=9.98 -> minOrder=0.6 -> 收缩到 9.6 保留 0.6 尾片
+  const tailSafe = priceMakerOrder(bn, p, now, account, '0', '0', '10');
+  assert.equal(tailSafe.kind, 'ready');
+  assert.equal(tailSafe.pricing.next, '9.6');
+
+  // 4. 薄深度但账户无硬风控 -> wait-market
+  bn.short.bids = [['10', '2']];
+  const waitDepth = priceMakerOrder(bn, p, now, account, '0', '0', '5');
+  assert.equal(waitDepth.kind, 'wait-market');
+
+  // 5. 薄深度同时账户有硬风控（openBlocked）-> 不得吞成 wait-market，须返回 error 且非 marginOnly
+  const hardRisk = priceMakerOrder(bn, p, now, { ...account, openBlocked: '禁止开仓' }, '0', '0', '5');
+  assert.equal(hardRisk.kind, 'error');
+  assert.equal(Boolean(hardRisk.marginOnly), false);
+
+  // 6. 仅保证金不足 -> error 且 marginOnly=true（触发 1 次无挂单 REST 复核）
+  bn.short.bids = [['10', '1000']];
+  const marginOnly = priceMakerOrder(bn, p, now, { ...account, available: '1' }, '0', '0', '5');
+  assert.equal(marginOnly.kind, 'error');
+  assert.equal(marginOnly.marginOnly, true);
+
+  // 7. 保证金不足且同时 openBlocked -> 非 marginOnly
+  const marginAndBlocked = priceMakerOrder(bn, p, now, { ...account, available: '1', openBlocked: '禁止开仓' }, '0', '0', '5');
+  assert.equal(marginAndBlocked.kind, 'error');
+  assert.equal(Boolean(marginAndBlocked.marginOnly), false);
 });

@@ -1,14 +1,22 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import { ContractError } from '../contracts.ts';
 import { OrderEvidence, OrderRejected } from './client.ts';
 import { capturePush, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
-import { D, matched, requireCurrent, requireOwned } from './guards.ts';
+import { D, matched, requireCurrent, requireOwned, requirePlan } from './guards.ts';
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
 import { makerState } from './maker-state.ts';
 import type { Market, Quote } from './market.ts';
-import { checkHedge, checkMarketHedge, freshHedgeQuote, hedgeSize, makerHedgeLimit, marketHedgeDebit, marketHedgeSize, trackMaker, type Pricing } from './pricing.ts';
 import {
-  iocBatch, isMakerMode, isMakerTif, isMarketOrder, makerBatch, MAKER_DUST_MS, MAKER_MODES, MAKER_TTL_MS, usesMarketHedge,
+  checkHedge, checkMarketHedge, evaluateMaker, freshHedgeQuote, hedgeSize, makerHedgeLimit,
+  marketHedgeDebit, marketHedgeSize, priceMakerOrder, type Pricing,
+} from './pricing.ts';
+import {
+  iocBatch, isMakerMode, isMakerTif, isMarketOrder, makerBatch, MAKER_ACCOUNT_REFRESH_MS,
+  MAKER_ACCOUNT_REUSE_MAX_AGE_MS, MAKER_BATCH_MAX_MS, MAKER_CHASE_COOLDOWN_MS, MAKER_CHASE_DEBOUNCE_MS,
+  MAKER_DUST_MS, MAKER_MAX_ENTRY_BOUNCES, MAKER_MAX_ORDERS_PER_BATCH, MAKER_MODES,
+  MAKER_PLACE_WINDOW_MAX, MAKER_PLACE_WINDOW_MS, MAKER_POST_ONLY_BOUNCE_WINDOW_MS,
+  MAKER_REPOST_MIN_GAP_MS, MAKER_TTL_MS, MAKER_WAIT_MARKET_MS, usesMarketHedge,
   type Account, type Intent, type Job, type Order,
 } from './types.ts';
 
@@ -53,7 +61,7 @@ function clearIntent(s: Ledger, slot: Slot) {
 
 // The intent and its independent evidence are durable before crossing the network boundary.
 // Even an unknown POST is followed only by a lookup using the original ID.
-async function send(rt: Runtime, slot: Slot, intent: Intent, guard: () => void) {
+async function send(rt: Runtime, slot: Slot, intent: Intent, guard: () => void, continuingBatch = false) {
   const { book, reads, now } = rt;
   const api = rt.client(guard);
   guard();
@@ -62,12 +70,13 @@ async function send(rt: Runtime, slot: Slot, intent: Intent, guard: () => void) 
     requireIntent(job, slot, intent, true);
     job.updatedAt = now();
     if (slot === 'pending') {
-      if (s.inBatch || job.pending || job.ioc) throw conflict('上批尚未核清');
+      if ((continuingBatch ? !s.inBatch : s.inBatch) || job.pending || job.ioc) throw conflict('上批尚未核清');
       s.inBatch = true;
       job.makerFilled = '0';
       s.pendingAt = job.updatedAt;
       Object.assign(s, emptyEvidence());
-      job.message = 'Gate ' + (intent.tif === 'POC' ? '普通 Maker' : 'RPI') + ' 挂单，按已成交股数对冲';
+      job.message = 'Gate ' + (intent.tif === 'POC' ? '普通 Maker' : 'RPI') +
+        (continuingBatch ? ' 批内自动追价挂单，按已成交股数对冲' : ' 挂单，按已成交股数对冲');
     } else {
       if (!s.inBatch || job.ioc || gap(s).lt(intent.qty)) throw conflict('对冲数量或原号已变化');
       s.iocEvidence = emptyEvidence();
@@ -86,14 +95,28 @@ async function send(rt: Runtime, slot: Slot, intent: Intent, guard: () => void) 
         if (e.orderEvidence || e.pendingId) throw conflict('拒绝与委托证据冲突，请核对原号');
         book.update(s => {
           clearIntent(s, slot);
-          if (slot === 'pending') s.inBatch = false;
+          if (slot === 'pending' && !continuingBatch) s.inBatch = false;
         });
       });
-      throw conflict(error.message);
+      throw error;
     }
   }
   if (id) watch.record([{ orderId: id }]);
   return id;
+}
+
+function pushLastOrder(list: Order[], order: Order): Order[] {
+  const next = [order, ...list];
+  if (next.length <= 20) return next;
+  // 优先淘汰最早的 0 成交普通撤单，保留有成交均价（供 inferPendingHedge）与拒单记录。
+  for (let i = next.length - 1; i >= 1; i--) {
+    const o = next[i];
+    if (isMakerTif(o.tif) && new D(o.filled).isZero() && !o.rejection && o.status === 'CANCELLED') {
+      next.splice(i, 1);
+      return next;
+    }
+  }
+  return next.slice(0, 20);
 }
 
 function sameMaker(intent: Intent, order: Order, id: string | null) {
@@ -116,7 +139,7 @@ export function applyMakerTerminalDraft(s: Ledger, slot: Slot, order: Order, at:
     job.done = new D(job.done).plus(delta).toFixed();
     job.message = message ?? (isMarketOrder(order) ? '市价对冲' : 'IOC') + ' 已核实，继续核对 Gate 成交';
   }
-  job.lastOrders = [order, ...job.lastOrders].slice(0, 20);
+  job.lastOrders = pushLastOrder(job.lastOrders, order);
   clearIntent(s, slot);
 }
 
@@ -279,15 +302,15 @@ export async function recoverMaker(rt: Runtime) {
   }
 }
 
-async function liveAccount(rt: Runtime, maker: Intent, refresh?: (a: Account) => void): Promise<Account> {
+async function liveAccount(rt: Runtime, maker: Intent | null, refresh?: (a: Account) => void): Promise<Account> {
   const { book } = rt;
-  const watch = watchEvidence(book);
+  const watch = maker ? watchEvidence(book) : undefined;
   const a = await rt.client().account(watch);
   if (a.uid !== book.state.binding?.uid) throw conflict('账户身份已变化');
-  rememberEvidence(watch, a.openOrders);
+  if (watch) rememberEvidence(watch, a.openOrders);
   if (a.openOrders.length) {
     const [open] = a.openOrders;
-    if (!watch || a.openOrders.length !== 1 || open.terminal || !sameMaker(maker, open, watch.orderId)) {
+    if (!maker || !watch || a.openOrders.length !== 1 || open.terminal || !sameMaker(maker, open, watch.orderId)) {
       throw conflict('存在本任务以外或身份不明的 KORU 挂单');
     }
   }
@@ -307,13 +330,13 @@ function betweenFills(positions: Account['positions'], before: Account['position
     new D(positions[v]).lte(D.max(before[v], after[v])));
 }
 
-async function confirmedAccount(rt: Runtime, maker: Intent, previous: Account['positions'], advanced?: (a: Account) => boolean,
+async function confirmedAccount(rt: Runtime, maker: Intent | null, previous: Account['positions'], advanced?: (a: Account) => boolean,
   check?: (a: Account) => void, start?: Account['positions']) {
   for (const wait of [0, 150, 350]) {
     if (wait) await rt.pause(wait);
     const a = await liveAccount(rt, maker, check);
     requireCurrent(a, rt.now());
-    if (advanced?.(a) && withinMaker(rt, maker, a)) {
+    if (maker && advanced?.(a) && withinMaker(rt, maker, a)) {
       return a; // New maker fills require a new lookup before this snapshot is usable.
     }
     try { requireOwned(rt.book.state, a, rt.now()); return a; }
@@ -327,7 +350,16 @@ async function confirmedAccount(rt: Runtime, maker: Intent, previous: Account['p
   throw conflict('未确认成交后的持仓');
 }
 
-export async function executeMaker(rt: Runtime, price: Pricing, guard: () => void, base: Account, basis: Market) {
+export interface MakerOutcome {
+  pause: boolean;
+  message: string;
+  retryAfterMs?: number;
+}
+
+class PauseMaker extends Error {}
+type WithdrawKind = 'none' | 'adverse' | 'chase' | 'ttl' | 'risk' | 'stop' | 'disconnect' | 'dust' | 'lost';
+
+export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGuard: () => void, initialBase: Account, initialBasis: Market): Promise<MakerOutcome> {
   const { book, now, market, link } = rt;
   const job = book.state.job!, { plan } = job, closing = plan.action === 'close';
   if (!isMakerMode(plan.mode)) throw conflict('挂单模式无效');
@@ -335,505 +367,1055 @@ export async function executeMaker(rt: Runtime, price: Pricing, guard: () => voi
   const marketHedge = usesMarketHedge(plan);
   const api = rt.client();
   if ((!link && !api.subscribe) || !api.cancel) throw conflict('当前连接缺少挂单所需的私有推送或撤单能力');
-  const batch = randomUUID();
-  const maker: Intent = {
-    venue: 'GATE', tif, text: prefix + batch, qty: price.next, price: price.gateLimit!,
-    reduceOnly: closing, side: closing ? 'SELL' : 'BUY',
-  };
-  const limit = price.shortLimit;
-  let previous = book.state.owned;
-  let disconnected = false, withdrawing = false, closed = false, draining = false;
-  let verified: Order | undefined, cancellation: Promise<void> | undefined;
-  let cancelInFlight: Promise<void> | undefined;
-  let cancelSettled = 0, sendingCancel = false;
-  let wake: (() => void) | undefined;
-  let exposedAt: number | undefined, expires = price.expiresAt;
-  let capacityUsed = new D(0);
-  let capacityUpdated = 0;
-  let usedDepth = new D(0), usedAt = 0;
-  let deadline = 0;
-  // A trade feed can start after a REST-only fill. A new transaction ID then
-  // calls for another lookup even when the sum of trades is below the REST total.
-  let checkedTrades = 0;
-  let fast: ReturnType<typeof makerState> | undefined;
-  let trackingError: Error | undefined;
-  let pendingTrack: Promise<void> | undefined;
-  const trades = () => Object.values(book.evidence.pendingTrades);
-  // A fully filled order can disappear from open_orders before its final push.
-  // This is a consistency requirement for the next exact lookup, never a fill.
-  let observed = new D(0);
-  const requiredFill = () => D.max(observed, book.evidence.pendingFill);
-  const more = () => book.state.job?.pending?.text === maker.text && requiredFill().gt(book.state.job.makerFilled!);
-  const needsLookup = () => more() || (book.state.job?.pending?.text === maker.text && trades().length > checkedTrades);
-  const readShort = async () => market.readQuote
-    ? market.readQuote(plan.short, { fresh: true, capacity: !closing, funding: false })
-    : (await market.read(plan.short, true)).short;
-  // Only a newly observed fill can start this read. Never reuse the pre-fill tracking snapshot.
-  let prefetched: { filled: string; tradeQty?: string; at: number; quote: Promise<Quote | null> } | undefined;
-  function prefetch() {
-    if (!needsLookup() || prefetched || rt.stopping() || book.evidence.pendingConflict || link?.prices.hedge(plan)) return;
-    const cumulative = more(), entries = trades();
-    const tradeQty = !cumulative && entries.length === checkedTrades + 1 ? entries[checkedTrades].filled : undefined;
-    if (!cumulative && !tradeQty) return;
-    if (cumulative) exposedAt ??= now();
-    prefetched = { filled: requiredFill().toFixed(), tradeQty, at: now(), quote: readShort().catch(() => null) };
-  }
-  function observeAccount(a: Account) {
-    requireCurrent(a, now());
-    if (book.state.job?.pending?.text !== maker.text || !withinMaker(rt, maker, a)) return false;
-    const extra = new D(a.positions.GATE).minus(book.state.owned.GATE).times(closing ? -1 : 1);
-    if (extra.gt(0)) observed = D.max(observed, new D(book.state.job.makerFilled!).plus(extra));
-    if (needsLookup()) { prefetch(); wake?.(); }
-    return more();
-  }
-  function checkInterrupted(a: Account, before: Account['positions']) {
-    requireCurrent(a, now());
-    const { owned, job } = book.state;
-    const sign = closing ? -1 : 1;
-    // This poll began before the current writes. A position can reflect an
-    // in-flight market order but cannot credit it. Only its original report
-    // can do so; a partial or unknown result still stops the batch.
-    const end = { ...owned };
-    end.GATE = new D(base.positions.GATE).plus(new D(maker.qty).times(sign)).toFixed();
-    if (job?.ioc && job.ioc.venue === 'BINANCE') {
-      end.BINANCE = new D(owned.BINANCE).minus(new D(job.ioc.qty).times(sign)).toFixed();
-    }
-    if (!betweenFills(a.positions, before, end)) throw conflict('跟踪时发现无法由本批成交解释的持仓');
-    const gate = new D(a.positions.GATE).minus(base.positions.GATE).times(sign);
-    observed = D.max(observed, gate);
-    if (needsLookup()) { prefetch(); wake?.(); }
-  }
-  function validateObserved(o: Order) {
-    if (new D(o.filled).lt(observed)) throw conflict('原单成交尚不能解释 Gate 持仓变化');
-  }
-  function startCancel(id: string) {
-    if (sendingCancel || cancelInFlight) return;
-    sendingCancel = true;
-    try {
-      cancellation = cancelInFlight = rt.cancelMaker(maker, id).catch(() => {}).finally(() => {
-        cancelSettled++;
-        cancelInFlight = undefined;
-      });
-    } finally { sendingCancel = false; }
-  }
-  const markDrain = (): DrainMark => ({ floor: requiredFill().toFixed(), trades: trades().length, settled: cancelSettled });
-  const changed = (mark: DrainMark) => (more() && requiredFill().gt(mark.floor)) || trades().length > mark.trades;
-  async function waitForFill(ms: number, mark?: DrainMark) {
-    if (mark ? changed(mark) : needsLookup() || fast?.report('pending')?.terminal) return;
-    try {
-      const signal = new Promise<void>(resolve => {
-        wake = () => {
-          if (!mark || changed(mark)) resolve();
-        };
-      });
-      // Only the next cancellation retry waits for acknowledgement. A new
-      // execution pre-empts both the delay and the outstanding DELETE.
-      const delay = ms ? Promise.all([rt.pause(ms), needsLookup() ? undefined : cancelInFlight]) : cancelInFlight;
-      await Promise.race([signal, delay]);
-    } finally { wake = undefined; }
-  }
-  const withdraw = () => {
-    withdrawing = true;
-    wake?.();
-    if (!draining && !cancellation && verified && !verified.terminal && book.state.job?.pending?.text === maker.text) {
-      startCancel(verified.id);
-    }
-  };
-  const lost = () => { disconnected = true; withdraw(); };
-  const notify = (data: unknown, trade: boolean) => {
-    if (closed) return;
-    try {
-      const revision = book.revision;
-      capturePush(book, data, trade);
-      if (revision !== book.revision || needsLookup()) {
-        prefetch();
-        wake?.();
-      }
-    } catch { lost(); }
-  };
-  if (link) fast = makerState(link, book, base, maker, basis, () => {
-    const position = fast?.gatePosition();
-    if (position && book.state.job?.pending?.text === maker.text) {
-      const increment = new D(position).minus(base.positions.GATE).times(closing ? -1 : 1);
-      observed = D.max(observed, increment);
-    }
-    if (needsLookup()) prefetch();
-    if (needsLookup() || fast?.report('pending')?.terminal || book.evidence.pendingConflict) wake?.();
-  }, lost);
-  const disconnect = fast ? fast.close : await api.subscribe!(book.state.binding!.uid, notify, lost).catch(() => {
-    throw conflict('CrossEx 私有委托和成交通道未就绪，请检查权限与连接，未挂单');
-  });
-  const monitor = () => {
-    const s = book.state;
-    if (s.job?.pending?.text !== maker.text) return;
-    const e = book.evidence;
-    if (needsLookup() && wake) { prefetch(); wake(); }
-    if (new D(e.pendingFill).gt(s.job.makerFilled!) || gap(s).gt(0)) exposedAt ??= now();
-    if (rt.stopping() || s.job.status !== 'running' || e.pendingConflict || book.iocEvidence?.pendingConflict ||
-        now() >= deadline || now() >= expires || now() < s.pendingAt! ||
-        (exposedAt !== undefined && now() - exposedAt >= MAKER_DUST_MS)) withdraw();
-  };
-  rt.stopMaker = withdraw;
-  // Do not depend on the REST loop returning promptly to initiate cancellation.
-  const watchdog = setInterval(monitor, 100);
-  const identified = (o: Order) => {
-    verified = o;
-    if (withdrawing) withdraw();
-    validateObserved(o);
-    fast?.credit(o);
+
+  const linkVersion = link?.version;
+  const batchTarget = new D(initialPrice.next);
+  const batchStartDone = new D(job.done);
+  const batchStartOwned = { ...initialBase.positions };
+  let lastPrevious = { ...initialBase.positions };
+  const batchDeadline = Math.min(now() + MAKER_BATCH_MAX_MS, job.validUntil);
+  let disconnected = false, closed = false, stopBatch = false;
+  let ordersPlaced = 0, lastPlacedAt = 0, lastChaseAt = 0, entryBounces = 0;
+  const placeHistory: number[] = [];
+
+  // Active sub-order callbacks wired into batch-level subscriptions.
+  let activeNotify: ((data: unknown, trade: boolean) => void) | undefined;
+  let activeFastSignal: (() => void) | undefined;
+  let activeWithdraw: ((kind?: WithdrawKind) => void) | undefined;
+  let activeEvaluate: (() => void) | undefined;
+  let activeClearChase: (() => void) | undefined;
+  let wakeBatchWait: (() => void) | undefined;
+
+  const batchLost = () => {
+    disconnected = true;
+    activeWithdraw?.('disconnect');
+    wakeBatchWait?.();
   };
 
-  // Keep the private generation across the whole read, including parallel
-  // prices. A late HTTP response cannot supersede a newer account change.
-  async function readPositions(advanced?: (a: Account) => boolean) {
+  let fast: ReturnType<typeof makerState> | undefined;
+  if (link) {
+    fast = makerState(link, book, initialBase, () => {
+      activeFastSignal?.();
+      wakeBatchWait?.();
+    }, batchLost);
+  }
+  const disconnect = fast ? fast.close : await api.subscribe!(book.state.binding!.uid, (data, trade) => {
+    if (closed) return;
+    activeNotify?.(data, trade);
+  }, batchLost).catch(() => {
+    throw conflict('CrossEx 私有委托和成交通道未就绪，请检查权限与连接，未挂单');
+  });
+
+  const unsubPrices = link?.prices.onUpdate(event => {
+    if (closed) return;
+    if (event === 'disconnect') {
+      activeClearChase?.();
+      wakeBatchWait?.();
+      return;
+    }
+    if (event === 'GATE' || event === plan.short) {
+      activeEvaluate?.();
+      wakeBatchWait?.();
+    }
+  });
+
+  rt.stopMaker = () => {
+    stopBatch = true;
+    activeWithdraw?.('stop');
+    wakeBatchWait?.();
+  };
+
+  async function sleepBatch(ms: number) {
+    if (ms <= 0 || stopBatch || disconnected || rt.stopping() || book.state.job?.status !== 'running') return;
+    if (!link) {
+      await rt.pause(ms);
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await new Promise<void>(resolve => {
+        const done = () => { clearTimeout(timer); wakeBatchWait = undefined; resolve(); };
+        wakeBatchWait = done;
+        timer = setTimeout(done, ms);
+      });
+    } finally {
+      clearTimeout(timer);
+      wakeBatchWait = undefined;
+    }
+  }
+
+  async function waitBookEvent(ms: number) {
+    if (ms <= 0 || stopBatch || disconnected || rt.stopping() || book.state.job?.status !== 'running') return;
+    if (!link) {
+      await rt.pause(ms);
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await new Promise<void>(resolve => {
+        const done = () => { clearTimeout(timer); wakeBatchWait = undefined; resolve(); };
+        wakeBatchWait = done;
+        timer = setTimeout(done, ms);
+      });
+    } finally {
+      clearTimeout(timer);
+      wakeBatchWait = undefined;
+    }
+  }
+
+  async function readIdleAccount(previous: Account['positions'], start: Account['positions'] = batchStartOwned) {
     for (let attempt = 0; attempt < 3; attempt++) {
       const version = fast?.revision;
-      const a = await confirmedAccount(rt, maker, previous, advanced, fast?.checkRest,
-        marketHedge && fast ? base.positions : undefined);
-      if (version === fast?.revision || more()) return { a, version };
+      let raw: Account | undefined;
+      const a = await confirmedAccount(rt, null, previous, undefined, acc => {
+        raw = acc;
+        fast?.checkRest(acc);
+      }, start);
+      fast?.guard();
+      if (version === fast?.revision) {
+        if (raw) fast?.resetBase(raw, false, version);
+        return { a, version: fast?.revision };
+      }
     }
     throw conflict('账户读取期间专户持续变化，请核对归属');
   }
 
-  async function hedge() {
-    const maxSlices = marketHedge ? 8 : 1;
-    for (let slice = 0; slice < maxSlices; slice++) {
-      const delta = gap(book.state);
-      if (delta.isZero()) {
-        if (!needsLookup()) { exposedAt = undefined; prefetched = undefined; }
+  const requireWindow = () => {
+    if (!Number.isSafeInteger(job.validUntil) || now() >= job.validUntil || now() < job.validUntil - 86_400_000) {
+      throw new PauseMaker('本次确认已满 24 小时或时钟异常，已暂停。继续执行须重新确认');
+    }
+  };
+
+  async function runSingleOrder(
+    orderPricing: Pricing,
+    orderBasis: Market,
+    orderBase: Account,
+    orderGuard: () => void,
+    continuingBatch: boolean,
+  ): Promise<{ final: Order; withdrawing: boolean; withdrawReason: WithdrawKind; placedAt: number; hadFill: boolean }> {
+    const batch = randomUUID();
+    const maker: Intent = {
+      venue: 'GATE', tif, text: prefix + batch, qty: orderPricing.next, price: orderPricing.gateLimit!,
+      reduceOnly: closing, side: closing ? 'SELL' : 'BUY',
+    };
+    const limit = orderPricing.shortLimit;
+    let previous = book.state.owned;
+    let withdrawing = false, draining = false, hedging = false, orderActive = false;
+    let withdrawReason: WithdrawKind = 'none';
+    let verified: Order | undefined, cancellation: Promise<void> | undefined;
+    let cancelInFlight: Promise<void> | undefined;
+    let cancelSettled = 0, sendingCancel = false;
+    let wake: (() => void) | undefined;
+    let exposedAt: number | undefined, expires = orderPricing.expiresAt;
+    let capacityUsed = new D(0), capacityUpdated = 0;
+    let usedDepth = new D(0), usedAt = 0;
+    let placedAt = now(), deadline = 0, nextTrack = 0;
+    let checkedTrades = 0;
+    let trackingError: Error | undefined;
+    let pendingTrack: Promise<void> | undefined;
+    let chaseSince: number | undefined;
+    let chaseTimer: ReturnType<typeof setTimeout> | undefined;
+    let postHedgeTimer: ReturnType<typeof setTimeout> | undefined;
+    let releaseOrderL205: (() => void) | undefined;
+
+    const clearChase = () => {
+      chaseSince = undefined;
+      if (chaseTimer) { clearTimeout(chaseTimer); chaseTimer = undefined; }
+      if (postHedgeTimer) { clearTimeout(postHedgeTimer); postHedgeTimer = undefined; }
+    };
+
+    const trades = () => Object.values(book.evidence.pendingTrades);
+    let observed = new D(0);
+    const requiredFill = () => D.max(observed, book.evidence.pendingFill);
+    const more = () => book.state.job?.pending?.text === maker.text && requiredFill().gt(book.state.job.makerFilled!);
+    const needsLookup = () => more() || (book.state.job?.pending?.text === maker.text && trades().length > checkedTrades);
+    const readShort = async () => market.readQuote
+      ? market.readQuote(plan.short, { fresh: true, capacity: !closing, funding: false })
+      : (await market.read(plan.short, true)).short;
+
+    let prefetched: { filled: string; tradeQty?: string; at: number; quote: Promise<Quote | null> } | undefined;
+    function prefetch() {
+      if (!needsLookup() || prefetched || rt.stopping() || book.evidence.pendingConflict || link?.prices.hedge(plan)) return;
+      const cumulative = more(), entries = trades();
+      const tradeQty = !cumulative && entries.length === checkedTrades + 1 ? entries[checkedTrades].filled : undefined;
+      if (!cumulative && !tradeQty) return;
+      if (cumulative) exposedAt ??= now();
+      prefetched = { filled: requiredFill().toFixed(), tradeQty, at: now(), quote: readShort().catch(() => null) };
+    }
+    function observeAccount(a: Account) {
+      requireCurrent(a, now());
+      if (book.state.job?.pending?.text !== maker.text || !withinMaker(rt, maker, a)) return false;
+      const extra = new D(a.positions.GATE).minus(book.state.owned.GATE).times(closing ? -1 : 1);
+      if (extra.gt(0)) observed = D.max(observed, new D(book.state.job.makerFilled!).plus(extra));
+      if (needsLookup()) { clearChase(); prefetch(); wake?.(); }
+      return more();
+    }
+    function checkInterrupted(a: Account, before: Account['positions']) {
+      requireCurrent(a, now());
+      const { owned, job: curJob } = book.state;
+      const sign = closing ? -1 : 1;
+      const end = { ...owned };
+      end.GATE = new D(orderBase.positions.GATE).plus(new D(maker.qty).times(sign)).toFixed();
+      if (curJob?.ioc && curJob.ioc.venue === 'BINANCE') {
+        end.BINANCE = new D(owned.BINANCE).minus(new D(curJob.ioc.qty).times(sign)).toFixed();
+      }
+      if (!betweenFills(a.positions, before, end)) throw conflict('跟踪时发现无法由本批成交解释的持仓');
+      const gate = new D(a.positions.GATE).minus(orderBase.positions.GATE).times(sign);
+      observed = D.max(observed, gate);
+      if (needsLookup()) { clearChase(); prefetch(); wake?.(); }
+    }
+    function validateObserved(o: Order) {
+      if (new D(o.filled).lt(observed)) throw conflict('原单成交尚不能解释 Gate 持仓变化');
+    }
+    function startCancel(id: string) {
+      if (sendingCancel || cancelInFlight) return;
+      sendingCancel = true;
+      try {
+        cancellation = cancelInFlight = rt.cancelMaker(maker, id).catch(() => {}).finally(() => {
+          cancelSettled++;
+          cancelInFlight = undefined;
+        });
+      } finally { sendingCancel = false; }
+    }
+    const markDrain = (): DrainMark => ({ floor: requiredFill().toFixed(), trades: trades().length, settled: cancelSettled });
+    const changed = (mark: DrainMark) => (more() && requiredFill().gt(mark.floor)) || trades().length > mark.trades;
+    async function waitForFill(ms: number, mark?: DrainMark) {
+      if (mark ? changed(mark) : needsLookup() || fast?.report('pending')?.terminal) return;
+      try {
+        const signal = new Promise<void>(resolve => {
+          wake = () => {
+            if (!mark || changed(mark)) resolve();
+          };
+        });
+        const delay = ms ? Promise.all([rt.pause(ms), needsLookup() ? undefined : cancelInFlight]) : cancelInFlight;
+        await Promise.race([signal, delay]);
+      } finally { wake = undefined; }
+    }
+    const withdraw = (reason: WithdrawKind = 'adverse') => {
+      clearChase();
+      if (!withdrawing) withdrawReason = reason;
+      else if (withdrawReason === 'chase' && reason !== 'chase') withdrawReason = reason;
+      withdrawing = true;
+      wake?.();
+      if (!draining && !cancellation && verified && !verified.terminal && book.state.job?.pending?.text === maker.text) {
+        startCancel(verified.id);
+      }
+    };
+    const lost = () => { disconnected = true; withdraw('lost'); };
+
+    const evaluateLiveMarket = (fallbackMarket?: Market) => {
+      if (!orderActive || closed || withdrawing || draining || stopBatch || rt.stopping() ||
+          book.state.job?.status !== 'running' || book.state.job?.pending?.text !== maker.text) {
+        clearChase();
         return;
       }
-      if (delta.lt(0) || delta.gt(maker.qty) || book.state.job?.ioc) throw conflict('对冲进度异常，未追加委托');
-      exposedAt ??= now();
-      const early = slice === 0 ? prefetched : undefined;
-      if (slice === 0) prefetched = undefined;
-      // The hint can only qualify a quote. The signed quantity always comes from
-      // the verified ledger gap, never from adding trades to a cumulative fill.
-      const confirmed = book.state.job!.makerFilled!;
-      const usable = early && (early.tradeQty
-        ? new D(confirmed).minus(early.filled).eq(early.tradeQty)
-        : early.filled === confirmed) && now() >= early.at && now() - early.at < MAKER_DUST_MS;
-      async function getQuote() {
-        if (!early || !usable) return readShort();
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        try {
-          const expiry = new Promise<null>(resolve => {
-            timer = setTimeout(() => resolve(null), early.at + MAKER_DUST_MS - now());
-          });
-          return await Promise.race([early.quote, expiry]);
-        } finally { clearTimeout(timer); }
+      const unfilled = new D(maker.qty).minus(requiredFill());
+      if (!unfilled.gt(0)) { clearChase(); return; }
+      if (needsLookup() || hedging || book.state.job.ioc) { clearChase(); return; }
+      const curGap = gap(book.state);
+      const rem = new D(maker.qty).minus(book.state.job.makerFilled!).plus(curGap);
+      if (!rem.minus(curGap).gt(0)) { clearChase(); return; }
+      const liveMarket = link?.prices.snapshot(plan) ?? fallbackMarket;
+      if (!liveMarket) { clearChase(); return; }
+      const trackAccount = fast?.trackingAccount(now());
+      if (!trackAccount) { clearChase(); return; }
+      const decision = evaluateMaker(liveMarket, plan, now(), trackAccount, maker.price, limit, rem.toFixed(), job.startOwned ?? '0');
+      if (decision.action === 'hold') {
+        clearChase();
+        return;
       }
-      const ready = link?.prices.hedge(plan);
-      const readAccount = () => readPositions(observeAccount);
-      const reserved = marketHedge && ready && !fast?.account() ? fast?.dispatch() : undefined;
-      const snapshot = () => fast ? fast.waitAccount(more).then(a => a || more() ? undefined : readAccount()) : readAccount();
-      const [quote, checked] = reserved ? [ready, undefined] : await Promise.all([ready ?? getQuote(), snapshot()]);
-      // An unseen trade ID prompts rechecking, but may already be included in
-      // this report. Only a higher bound can defer a verified, position-matched hedge.
-      if (more()) return;
-      let q = link?.prices.hedge(plan) ?? (ready || !quote || (usable && (now() < early.at || now() - early.at >= MAKER_DUST_MS ||
-        quote.at < early.at || !freshHedgeQuote(quote, plan, now())))
-        ? await readShort() : quote);
-      if (more()) return;
-      const verifiedAccount = checked ? (checked.version === fast?.revision ? checked.a : undefined) : fast?.account();
-      let latest = reserved ? { a: undefined, version: fast?.revision } :
-        verifiedAccount ? { a: verifiedAccount, version: fast?.revision } : await readAccount();
-      if (more()) return;
-      q = link?.prices.hedge(plan) ?? q;
-      const origin = q;
-      // A prior hedge may already have consumed the best levels in this frame.
-      // A later increment or split slice cannot spend the same displayed shares twice.
-      if (link && q.at <= usedAt && usedDepth.gt(0)) {
-        let left = usedDepth;
-        const side = closing ? 'asks' : 'bids';
-        const levels: Quote['bids'] = [];
-        for (const [px, size] of q[side]) {
-          const consumed = D.min(left, size);
-          left = left.minus(consumed);
-          if (consumed.lt(size)) levels.push([px, new D(size).minus(consumed).toFixed()]);
+      if (decision.action === 'withdraw') {
+        if (decision.reason === 'spread-or-depth' && link?.prices.needsProtection(plan)) {
+          nextTrack = now();
+          wake?.();
+          return;
         }
-        if (!levels.length) throw conflict((marketHedge ? '上笔市价对冲' : '上笔 IOC') + '已用尽该帧深度，请核对残腿');
-        q = { ...q, [side]: levels, [closing ? 'ask' : 'bid']: levels[0][0] };
-      } else usedDepth = new D(0);
-      const bound = marketHedge ? null : makerHedgeLimit(q, plan, maker.price, limit!);
-      if (q.capacityAt > capacityUpdated) capacityUsed = new D(0);
-      const qty = marketHedge ? marketHedgeSize(q, plan, delta.toFixed()) : hedgeSize(q, plan, delta.toFixed(), bound!);
-      if (qty === '0') return;
-      if (reserved && !closing && !reserved.openBlocked) {
-        // A new balance may already reflect frozen Gate IM or the previous
-        // hedge. Resolve potential double counting only with matched holdings.
-        const need = marketHedgeDebit(q, plan, reserved, qty, q.bid);
-        if (need && new D(reserved.available).lt(need)) {
-          latest = await readAccount();
+        withdraw(decision.reason === 'risk' ? 'risk' : 'adverse');
+        return;
+      }
+      // 有利/跟随追价：成交与对冲绝对优先，且须等待 orderId 确认、最小驻留与防抖。
+      if (needsLookup() || curGap.gt(0) || book.state.job.ioc || hedging || !verified ||
+          ordersPlaced >= MAKER_MAX_ORDERS_PER_BATCH || now() >= batchDeadline) {
+        clearChase();
+        return;
+      }
+      const t = now();
+      if (chaseSince === undefined) chaseSince = t;
+      const readyAt = Math.max(
+        placedAt + MAKER_CHASE_COOLDOWN_MS,
+        lastChaseAt + MAKER_CHASE_COOLDOWN_MS,
+        chaseSince + MAKER_CHASE_DEBOUNCE_MS,
+      );
+      const waitMs = readyAt - t;
+      if (waitMs <= 0) {
+        lastChaseAt = t;
+        withdraw('chase');
+      } else if (!chaseTimer) {
+        chaseTimer = setTimeout(() => {
+          chaseTimer = undefined;
+          evaluateLiveMarket(fallbackMarket);
+        }, waitMs);
+      }
+    };
+
+    activeNotify = (data: unknown, trade: boolean) => {
+      if (closed) return;
+      try {
+        const revision = book.revision;
+        capturePush(book, data, trade);
+        if (revision !== book.revision || needsLookup()) {
+          clearChase();
+          prefetch();
+          wake?.();
+        }
+      } catch { lost(); }
+    };
+    activeFastSignal = () => {
+      const position = fast?.gatePosition();
+      if (position && book.state.job?.pending?.text === maker.text) {
+        const increment = new D(position).minus(orderBase.positions.GATE).times(closing ? -1 : 1);
+        observed = D.max(observed, increment);
+      }
+      if (needsLookup()) { clearChase(); prefetch(); }
+      if (needsLookup() || fast?.report('pending')?.terminal || book.evidence.pendingConflict) wake?.();
+      else queueMicrotask(() => evaluateLiveMarket());
+    };
+    activeWithdraw = withdraw;
+    activeEvaluate = evaluateLiveMarket;
+    activeClearChase = clearChase;
+
+    const monitor = () => {
+      const s = book.state;
+      if (s.job?.pending?.text !== maker.text) return;
+      const e = book.evidence;
+      if (needsLookup() && wake) { clearChase(); prefetch(); wake(); }
+      if (new D(e.pendingFill).gt(s.job.makerFilled!) || gap(s).gt(0)) exposedAt ??= now();
+      if (stopBatch || rt.stopping() || s.job.status !== 'running') withdraw('stop');
+      else if (e.pendingConflict || book.iocEvidence?.pendingConflict) withdraw('risk');
+      else if (now() >= deadline) withdraw('ttl');
+      else if (now() >= expires || now() < s.pendingAt!) withdraw('adverse');
+      else if (exposedAt !== undefined && now() - exposedAt >= MAKER_DUST_MS) withdraw('dust');
+    };
+    const watchdog = setInterval(monitor, 100);
+
+    const identified = (o: Order) => {
+      verified = o;
+      if (withdrawing) withdraw(withdrawReason);
+      validateObserved(o);
+      fast?.credit(o);
+      if (!withdrawing) evaluateLiveMarket();
+    };
+
+    async function readPositions(advanced?: (a: Account) => boolean) {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const version = fast?.revision;
+        const a = await confirmedAccount(rt, maker, previous, advanced, fast?.checkRest,
+          marketHedge && fast ? orderBase.positions : undefined);
+        if (version === fast?.revision || more()) return { a, version };
+      }
+      throw conflict('账户读取期间专户持续变化，请核对归属');
+    }
+
+    async function hedge() {
+      hedging = true;
+      clearChase();
+      try {
+        const maxSlices = marketHedge ? 8 : 1;
+        for (let slice = 0; slice < maxSlices; slice++) {
+          const delta = gap(book.state);
+          if (delta.isZero()) {
+            if (!needsLookup()) { exposedAt = undefined; prefetched = undefined; }
+            return;
+          }
+          if (delta.lt(0) || delta.gt(maker.qty) || book.state.job?.ioc) throw conflict('对冲进度异常，未追加委托');
+          exposedAt ??= now();
+          const early = slice === 0 ? prefetched : undefined;
+          if (slice === 0) prefetched = undefined;
+          const confirmed = book.state.job!.makerFilled!;
+          const usable = early && (early.tradeQty
+            ? new D(confirmed).minus(early.filled).eq(early.tradeQty)
+            : early.filled === confirmed) && now() >= early.at && now() - early.at < MAKER_DUST_MS;
+          async function getQuote() {
+            if (!early || !usable) return readShort();
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              const expiry = new Promise<null>(resolve => {
+                timer = setTimeout(() => resolve(null), early.at + MAKER_DUST_MS - now());
+              });
+              return await Promise.race([early.quote, expiry]);
+            } finally { clearTimeout(timer); }
+          }
+          const ready = link?.prices.hedge(plan);
+          const readAccount = () => readPositions(observeAccount);
+          const reserved = marketHedge && ready && !fast?.account() ? fast?.dispatch() : undefined;
+          const snapshot = () => fast ? fast.waitAccount(more).then(a => a || more() ? undefined : readAccount()) : readAccount();
+          const [quote, checked] = reserved ? [ready, undefined] : await Promise.all([ready ?? getQuote(), snapshot()]);
           if (more()) return;
+          let q = link?.prices.hedge(plan) ?? (ready || !quote || (usable && (now() < early.at || now() - early.at >= MAKER_DUST_MS ||
+            quote.at < early.at || !freshHedgeQuote(quote, plan, now())))
+            ? await readShort() : quote);
+          if (more()) return;
+          const verifiedAccount = checked ? (checked.version === fast?.revision ? checked.a : undefined) : fast?.account();
+          let latest = reserved ? { a: undefined, version: fast?.revision } :
+            verifiedAccount ? { a: verifiedAccount, version: fast?.revision } : await readAccount();
+          if (more()) return;
+          q = link?.prices.hedge(plan) ?? q;
+          const origin = q;
+          if (link && q.at <= usedAt && usedDepth.gt(0)) {
+            let left = usedDepth;
+            const side = closing ? 'asks' : 'bids';
+            const levels: Quote['bids'] = [];
+            for (const [px, size] of q[side]) {
+              const consumed = D.min(left, size);
+              left = left.minus(consumed);
+              if (consumed.lt(size)) levels.push([px, new D(size).minus(consumed).toFixed()]);
+            }
+            if (!levels.length) throw conflict((marketHedge ? '上笔市价对冲' : '上笔 IOC') + '已用尽该帧深度，请核对残腿');
+            q = { ...q, [side]: levels, [closing ? 'ask' : 'bid']: levels[0][0] };
+          } else usedDepth = new D(0);
+          const bound = marketHedge ? null : makerHedgeLimit(q, plan, maker.price, limit!);
+          if (q.capacityAt > capacityUpdated) capacityUsed = new D(0);
+          const qty = marketHedge ? marketHedgeSize(q, plan, delta.toFixed()) : hedgeSize(q, plan, delta.toFixed(), bound!);
+          if (qty === '0') return;
+          if (reserved && !closing && !reserved.openBlocked) {
+            const need = marketHedgeDebit(q, plan, reserved, qty, q.bid);
+            if (need && new D(reserved.available).lt(need)) {
+              latest = await readAccount();
+              if (more()) return;
+            }
+          }
+          const actual = latest.a && (fast?.restrict(latest.a) ?? latest.a);
+          const risk = actual ?? reserved;
+          if (!risk) throw conflict('缺少本批对冲账户授权');
+          const capPrice = marketHedge ? q.bid! : bound!;
+          const guardHedge = () => {
+            if (trackingError) throw trackingError;
+            fast?.guard();
+            if (latest.version !== fast?.revision) throw conflict('对冲临发前专户状态已变化');
+            link?.prices.guard(origin);
+            const dispatchRisk = actual ?? fast?.dispatch();
+            if (actual) requireOwned(book.state, actual, now());
+            if (!dispatchRisk) throw conflict('本批市价对冲授权已失效');
+            if (rt.stopping() || book.state.job?.id !== job.id || book.evidence.pendingConflict || book.evidence.pendingReads ||
+                now() < exposedAt! || now() - exposedAt! >= 10_000 || !gap(book.state).eq(delta)) {
+              throw conflict('即时对冲窗口或委托证据已失效');
+            }
+            const errors = marketHedge
+              ? checkMarketHedge(q, plan, now(), qty, dispatchRisk)
+              : checkHedge(q, plan, now(), qty, bound!, actual);
+            if (errors.length) throw conflict(errors[0]);
+            if (!closing && link && q.capacity !== null && capacityUsed.plus(new D(qty).times(D.max(q.mark!, q.bid!, capPrice))).gt(q.capacity)) {
+              throw conflict('空腿本批可用开仓容量不足');
+            }
+          };
+          previous = book.state.owned;
+          lastPrevious = previous;
+          const hedgeIntent: Intent = marketHedge
+            ? {
+              venue: plan.short, orderType: 'MARKET', tif: 'IOC',
+              text: 'koru-i-' + batch + '-' + randomBytes(8).toString('hex'),
+              price: '', qty, side: closing ? 'BUY' : 'SELL', reduceOnly: closing,
+            }
+            : {
+              venue: plan.short, tif: 'IOC',
+              text: 'koru-i-' + batch + '-' + randomBytes(8).toString('hex'),
+              price: bound!, qty, side: closing ? 'BUY' : 'SELL', reduceOnly: closing,
+            };
+          const ack = await send(rt, 'ioc', hedgeIntent, guardHedge);
+          const confirmedIoc = ack && fast ? await fast.waitReport('ioc', 65) : undefined;
+          const result = await finishOrder(rt, 'ioc', false, undefined, confirmedIoc);
+          fast?.credit(result);
+          if (!new D(result.filled).eq(qty)) {
+            throw conflict((marketHedge ? '市价对冲' : 'IOC') + ' 未足额成交，已停止追单，请核对残腿');
+          }
+          usedDepth = usedDepth.plus(qty);
+          usedAt = Math.max(q.at, result.at, usedAt);
+          if (!closing) {
+            if (marketHedge) fast?.debit(q, risk, result);
+            capacityUsed = capacityUsed.plus(new D(qty).times(D.max(q.mark!, q.bid!, capPrice, result.average ?? capPrice)));
+            capacityUpdated = now();
+          }
+          if (gap(book.state).isZero()) {
+            if (!needsLookup()) exposedAt = undefined;
+            return;
+          }
+          if (rt.stopping() || more()) return;
+        }
+      } finally {
+        hedging = false;
+      }
+    }
+
+    let final: Order | undefined;
+    try {
+      // 逐子单预留 L205 开仓配额（单挂上限 45s < 60s 配额有效期），避免批内追价跨 60s 静默失效。
+      if (!closing && rt.checkL205BeforeOpen) {
+        const est = Number(new D(maker.qty).times(maker.price).toFixed(2));
+        try {
+          const fn = rt.checkL205BeforeOpen(plan, Number.isFinite(est) && est > 0 ? est : null);
+          if (typeof fn === 'function') releaseOrderL205 = fn;
+        } catch (error) {
+          throw new PauseMaker(error instanceof ContractError ? error.message : '账户占用或开仓额度受限，已暂停');
         }
       }
-      const actual = latest.a && (fast?.restrict(latest.a) ?? latest.a);
-      const risk = actual ?? reserved;
-      if (!risk) throw conflict('缺少本批对冲账户授权');
-      const capPrice = marketHedge ? q.bid! : bound!;
-      const guardHedge = () => {
+      fast?.beginOrder(maker, orderBasis);
+      placedAt = now();
+      deadline = Math.min(placedAt + MAKER_TTL_MS, job.validUntil);
+      const ack = await send(rt, 'pending', maker, () => {
+        orderGuard();
+        if (stopBatch || withdrawing || now() >= deadline) {
+          throw continuingBatch ? new PauseMaker('私有连接或挂单授权失效') : conflict('私有连接或挂单授权失效');
+        }
+      }, continuingBatch);
+      ordersPlaced++;
+      lastPlacedAt = placedAt;
+      placeHistory.push(placedAt);
+      if (!ack) fast?.invalidate();
+      const trackCadence = link ? MAKER_ACCOUNT_REFRESH_MS : 1000;
+      nextTrack = now() + trackCadence;
+      orderActive = true;
+      evaluateLiveMarket();
+
+      let fetched: Order | undefined;
+      for (let round = 0; round < 600; round++) {
+        let terminalPush: Order | undefined;
+        const checkedAt = now();
+        if (gap(book.state).isZero()) { previous = book.state.owned; lastPrevious = previous; }
+        monitor();
+        prefetch();
         if (trackingError) throw trackingError;
-        fast?.guard();
-        if (latest.version !== fast?.revision) throw conflict('对冲临发前专户状态已变化');
-        link?.prices.guard(origin);
-        const dispatchRisk = actual ?? fast?.dispatch();
-        if (actual) requireOwned(book.state, actual, now());
-        if (!dispatchRisk) throw conflict('本批市价对冲授权已失效');
-        if (rt.stopping() || book.state.job?.id !== job.id || book.evidence.pendingConflict || book.evidence.pendingReads ||
-            now() < exposedAt! || now() - exposedAt! >= 10_000 || !gap(book.state).eq(delta)) {
-          throw conflict('即时对冲窗口或委托证据已失效');
+        if (withdrawing) {
+          await pendingTrack;
+          if (trackingError) throw trackingError;
+          draining = true;
+          clearChase();
+          const failures: unknown[] = [];
+          final = await finishOrder(rt, 'pending', !!cancellation, {
+            cancel: startCancel, inFlight: () => cancelInFlight, validate(o) { validateObserved(o); fast?.credit(o); }, needsLookup, wait: waitForFill,
+            pushed: () => more() ? fast?.report('pending') : undefined,
+            mark: markDrain, changed, settled: () => cancelSettled,
+            async onLive(tradeCount) {
+              checkedTrades = tradeCount;
+              if (failures.length) return;
+              if (gap(book.state).gt(0)) exposedAt ??= checkedAt;
+              try { await hedge(); } catch (error) { failures.push(error); }
+            },
+          });
+          if (failures.length) throw failures[0];
+        } else {
+          try {
+            if (!fetched && fast) {
+              const pushed = await fast.waitReport('pending', !round || needsLookup() ? 65 : 0);
+              if (pushed && new D(pushed.filled).gte(requiredFill()) &&
+                  (pushed.terminal || more() || now() - pushed.at < 1500)) {
+                fetched = pushed;
+                checkedTrades = trades().length;
+                if (pushed.terminal) terminalPush = pushed;
+              }
+            }
+            if (!fetched && pendingTrack) await pendingTrack;
+            if (trackingError) throw trackingError;
+            if (!fetched && observed.gt(book.state.job!.makerFilled!)) {
+              checkedTrades = trades().length;
+              fetched = await lookupOrder(rt, 'pending');
+            }
+            const e = book.evidence;
+            if (fetched && !e.pendingConflict && sameMaker(maker, fetched, e.pendingId) &&
+                (new D(fetched.filled).lt(requiredFill()) || fetched.at < e.pendingUpdate || trades().length > checkedTrades)) {
+              fetched = undefined;
+              terminalPush = undefined;
+              prefetched = undefined;
+              prefetch();
+            }
+            if (!fetched) {
+              if (pendingTrack) await pendingTrack;
+              if (trackingError) throw trackingError;
+              checkedTrades = trades().length;
+            }
+            const report = await readOrder(rt, 'pending', identified, fetched, () => !!cancellation || !!terminalPush, !!terminalPush);
+            if (report.terminal) final = report;
+          } catch {
+            lost();
+            continue;
+          } finally { fetched = undefined; }
         }
-        const errors = marketHedge
-          ? checkMarketHedge(q, plan, now(), qty, dispatchRisk)
-          : checkHedge(q, plan, now(), qty, bound!, actual);
-        if (errors.length) throw conflict(errors[0]);
-        if (!closing && link && q.capacity !== null && capacityUsed.plus(new D(qty).times(D.max(q.mark!, q.bid!, capPrice))).gt(q.capacity)) {
-          throw conflict('空腿本批可用开仓容量不足');
+        if (gap(book.state).gt(0)) exposedAt ??= checkedAt;
+        monitor();
+        const hadGap = gap(book.state).gt(0);
+        if (!rt.stopping()) await hedge();
+        if (hadGap && link && !withdrawing && !needsLookup() && gap(book.state).isZero() && !postHedgeTimer &&
+            new D(maker.qty).gt(book.state.job!.makerFilled!)) {
+          postHedgeTimer = setTimeout(() => {
+            postHedgeTimer = undefined;
+            evaluateLiveMarket();
+          }, 10);
         }
-      };
-      previous = book.state.owned;
-      const hedgeIntent: Intent = marketHedge
-        ? {
-          venue: plan.short, orderType: 'MARKET', tif: 'IOC',
-          text: 'koru-i-' + batch + '-' + randomBytes(8).toString('hex'),
-          price: '', qty, side: closing ? 'BUY' : 'SELL', reduceOnly: closing,
+        if (terminalPush && !withdrawing && !needsLookup() && fast?.report('pending') === terminalPush) {
+          if (pendingTrack) await pendingTrack;
+          if (trackingError) throw trackingError;
+          if (withdrawing || needsLookup() || fast?.report('pending') !== terminalPush) continue;
+          const report = await readOrder(rt, 'pending', identified, terminalPush, () => !!cancellation);
+          if (report.terminal) final = report;
         }
-        : {
-          venue: plan.short, tif: 'IOC',
-          text: 'koru-i-' + batch + '-' + randomBytes(8).toString('hex'),
-          price: bound!, qty, side: closing ? 'BUY' : 'SELL', reduceOnly: closing,
-        };
-      const ack = await send(rt, 'ioc', hedgeIntent, guardHedge);
-      const confirmedIoc = ack && fast ? await fast.waitReport('ioc', 65) : undefined;
-      const result = await finishOrder(rt, 'ioc', false, undefined, confirmedIoc);
-      fast?.credit(result);
-      if (!new D(result.filled).eq(qty)) {
-        throw conflict((marketHedge ? '市价对冲' : 'IOC') + ' 未足额成交，已停止追单，请核对残腿');
+        if (final) break;
+        if (needsLookup() || withdrawing || terminalPush) continue;
+        if (!pendingTrack && now() >= nextTrack) {
+          const interrupted = new Promise<null>(resolve => {
+            wake = () => { if (needsLookup() || withdrawing) resolve(null); };
+          });
+          const revision = fast?.revision, before = book.state.owned, readStart = fast?.debitCount;
+          let raw: Account | undefined, interruptedRead = false;
+          const account = liveAccount(rt, maker, a => {
+            fast?.checkRest(a, readStart);
+            raw = a;
+          }).then(a => {
+            if (!interruptedRead && !observeAccount(a)) requireOwned(book.state, a, now());
+            return a;
+          });
+          const tracking = Promise.all([link ? link.prices.read(market, plan) : market.read(plan.short, true), account]);
+          const result = await Promise.race([interrupted, tracking]).finally(() => { wake = undefined; });
+          if (!result) {
+            const pushed = marketHedge && !withdrawing && needsLookup() && await fast?.waitIncrement();
+            if (pushed && !withdrawing && new D(pushed.filled).gte(requiredFill()) && link?.prices.hedge(plan)) {
+              interruptedRead = true;
+              pendingTrack = account.then(a => {
+                fast!.audit(raw!);
+                checkInterrupted(a, before);
+              }).catch(() => {
+                trackingError = conflict('跟踪期间专户状态异常，请核对挂单与实仓');
+                withdraw('risk');
+              }).finally(() => { pendingTrack = undefined; });
+              nextTrack = now() + trackCadence;
+              continue;
+            }
+            const query = needsLookup() && !withdrawing;
+            if (query) checkedTrades = trades().length;
+            const [prior, detail] = await Promise.allSettled([account, query ? lookupOrder(rt, 'pending') : undefined]);
+            if (prior.status === 'rejected') throw prior.reason;
+            if (!needsLookup() || !withinMaker(rt, maker, prior.value)) requireOwned(book.state, prior.value, now());
+            if (detail.status === 'rejected') lost();
+            else fetched = detail.value;
+            continue;
+          }
+          const [prior, a] = result;
+          const m = link?.prices.latest(prior, plan) ?? prior;
+          if (needsLookup() && withinMaker(rt, maker, a)) continue;
+          requireOwned(book.state, a, now());
+          if (revision !== fast?.revision) withdraw('adverse');
+          if (withdrawing) continue;
+          const remaining = new D(maker.qty).minus(book.state.job!.makerFilled!).plus(gap(book.state));
+          const decision = evaluateMaker(m, plan, now(), fast?.restrict(a) ?? a, maker.price, limit, remaining.toFixed(), job.startOwned ?? '0');
+          if (decision.action === 'withdraw') {
+            withdraw(decision.reason === 'risk' ? 'risk' : 'adverse');
+            continue;
+          }
+          if (decision.action === 'chase') {
+            if (!link && !needsLookup() && gap(book.state).isZero() && verified &&
+                ordersPlaced < MAKER_MAX_ORDERS_PER_BATCH && now() < batchDeadline) {
+              lastChaseAt = now();
+              withdraw('chase');
+              continue;
+            }
+          }
+          if (fast && revision !== undefined && raw) fast.refresh(raw, revision, m);
+          expires = Math.min(a.at + 6000, ...[m.gate, m.short].map(q =>
+            Math.min(q.at + 6000, q.ruleAt + 30_000, q.markAt + 12_000, closing ? Infinity : q.capacityAt + 6000)));
+          nextTrack = now() + trackCadence;
+          if (decision.action === 'chase') evaluateLiveMarket(m);
+        }
+        if (!withdrawing) await waitForFill(500);
       }
-      usedDepth = usedDepth.plus(qty);
-      usedAt = Math.max(q.at, result.at, usedAt);
-      if (!closing) {
-        if (marketHedge) fast?.debit(q, risk, result);
-        capacityUsed = capacityUsed.plus(new D(qty).times(D.max(q.mark!, q.bid!, capPrice, result.average ?? capPrice)));
-        capacityUpdated = now();
+      if (pendingTrack) await pendingTrack;
+      if (trackingError) throw trackingError;
+      if (!final) throw conflict('Gate 回报频率异常，已停止挂单');
+      if (!matched(book.state.owned, plan.short)) {
+        throw conflict('存在未对冲零头或残腿，请使用一键平衡、继续等价差补对冲或到 CrossEx 处理后核对');
       }
-      if (gap(book.state).isZero()) {
-        if (!needsLookup()) exposedAt = undefined;
-        return;
+      fast?.guard();
+      const hadFill = new D(final.filled).gt(0);
+      if (marketHedge && fast && !withdrawing && !disconnected && !fast.account()) {
+        await fast.waitAccount(() => withdrawing || stopBatch || rt.stopping());
       }
-      if (rt.stopping() || more()) return;
+      return { final, withdrawing, withdrawReason, placedAt, hadFill };
+    } catch (error) {
+      if (error instanceof OrderRejected && !book.state.job?.pending && !book.state.job?.ioc && matched(book.state.owned, plan.short)) {
+        throw new PauseMaker(error.message);
+      }
+      if (error instanceof PauseMaker && !book.state.job?.pending && !book.state.job?.ioc && matched(book.state.owned, plan.short)) {
+        throw error;
+      }
+      withdraw('risk');
+      await pendingTrack;
+      await cancellation;
+      if (book.state.job?.pending) {
+        if (draining) throw conflict('Gate ' + label + ' 余单未核清，请立即到 CrossEx 按原号查撤');
+        try { await finishOrder(rt, 'pending', !!cancellation); }
+        catch { throw conflict('Gate ' + label + ' 余单未核清，请立即到 CrossEx 按原号查撤'); }
+      }
+      if (!book.state.job?.pending && !book.state.job?.ioc && !book.blocked && !matched(book.state.owned, plan.short)) {
+        const residual = gap(book.state);
+        const settled = book.state.job?.lastOrders.find(o => o.text === maker.text && o.terminal && o.venue === 'GATE');
+        const average = settled?.average;
+        if (residual.gt(0) && average && new D(average).gt(0)) {
+          try {
+            book.update(s => {
+              s.job!.pendingHedge = {
+                batchId: batch,
+                gateFilled: residual.toFixed(),
+                gateAvgPrice: average,
+                hedgedQty: '0',
+                startedAt: now(),
+                attempts: 0,
+                consecutiveRejects: 0,
+                lastKind: 'partial',
+                lastReason: label + ' 对冲中止留下残腿，可一键平衡或继续等价差补对冲',
+              };
+            });
+          } catch { /* preserve original error */ }
+        }
+      }
+      throw error;
+    } finally {
+      orderActive = false;
+      clearChase();
+      clearInterval(watchdog);
+      activeNotify = undefined;
+      activeFastSignal = undefined;
+      activeWithdraw = undefined;
+      activeEvaluate = undefined;
+      activeClearChase = undefined;
+      await cancellation;
+      fast?.endOrder(final);
+      if (releaseOrderL205 && !book.state.job?.pending && !book.state.job?.ioc) {
+        try { releaseOrderL205(); } catch { /* best effort */ }
+        releaseOrderL205 = undefined;
+      }
     }
   }
 
+  async function settleAccountBeforeExit(skipIfFastMatched = false) {
+    if (skipIfFastMatched && fast?.account() && !disconnected) {
+      fast.guard();
+      return;
+    }
+    await confirmedAccount(rt, null, lastPrevious, undefined, fast?.checkRest, batchStartOwned);
+    fast?.guard();
+  }
+
   try {
-    deadline = Math.min(now() + MAKER_TTL_MS, job.validUntil);
-    const ack = await send(rt, 'pending', maker, () => {
-      guard();
-      if (withdrawing || now() >= deadline) throw conflict('私有连接或挂单授权失效');
-    });
-    if (!ack) fast?.invalidate();
-    let nextTrack = now() + 1000;
-    let final: Order | undefined, fetched: Order | undefined;
-    for (let round = 0; round < 80; round++) {
-      let terminalPush: Order | undefined;
-      const checkedAt = now();
-      if (gap(book.state).isZero()) previous = book.state.owned;
-      monitor();
-      prefetch();
-      if (trackingError) throw trackingError;
-      if (withdrawing) {
-        await pendingTrack;
-        if (trackingError) throw trackingError;
-        // A single online drain owns every cancellation retry and any late fills.
-        // If a hedge fails, continue checking the maker, never retry that hedge.
-        draining = true;
-        const failures: unknown[] = [];
-        final = await finishOrder(rt, 'pending', !!cancellation, {
-          cancel: startCancel, inFlight: () => cancelInFlight, validate(o) { validateObserved(o); fast?.credit(o); }, needsLookup, wait: waitForFill,
-          pushed: () => more() ? fast?.report('pending') : undefined,
-          mark: markDrain, changed, settled: () => cancelSettled,
-          async onLive(tradeCount) {
-            checkedTrades = tradeCount;
-            if (failures.length) return;
-            if (gap(book.state).gt(0)) exposedAt ??= checkedAt;
-            try { await hedge(); } catch (error) { failures.push(error); }
-          },
-        });
-        if (failures.length) throw failures[0];
-      } else {
-        try {
-          // The outstanding account read may have overtaken the parallel detail.
-          // Refresh a superseded same-order snapshot, never discard a conflict.
-          if (!fetched && fast) {
-            const pushed = await fast.waitReport('pending', !round || needsLookup() ? 65 : 0);
-            if (pushed && new D(pushed.filled).gte(requiredFill()) &&
-                (pushed.terminal || more() || now() - pushed.at < 1500)) {
-              fetched = pushed;
-              checkedTrades = trades().length;
-              if (pushed.terminal) terminalPush = pushed;
+    let nextPricing: Pricing | undefined = initialPrice;
+    let nextBasis: Market | undefined = initialBasis;
+    let nextBase: Account | undefined = initialBase;
+    let nextGuard: (() => void) | undefined = initialGuard;
+    let lastHadFill = false;
+    let lastWithdrawReason: WithdrawKind = 'none';
+    let lastWasEntryBounce = false;
+    let preSendRetries = 0;
+    type GuardCause = { kind: 'reprice' } | { kind: 'pause'; message: string } | { kind: 'conflict'; error: unknown };
+    const guardState: { cause?: GuardCause } = {};
+    const readGuardCause = (): GuardCause | undefined => guardState.cause;
+
+    while (true) {
+      const continuingBatch = ordersPlaced > 0;
+      if (continuingBatch) {
+        if (disconnected || rt.stopping()) {
+          await settleAccountBeforeExit(false);
+          return { pause: true, message: '私有连接中断或服务停止，余单已核实，计划暂停' };
+        }
+        if (stopBatch || book.state.job?.status !== 'running') {
+          await settleAccountBeforeExit(false);
+          return { pause: false, message: '余单与两腿已核实，不再追加委托' };
+        }
+        requireWindow();
+        const batchFilled = new D(book.state.job!.done).minus(batchStartDone);
+        const batchLeft = batchTarget.minus(batchFilled);
+        if (batchLeft.lte(0) || new D(book.state.job!.done).eq(plan.qty)) {
+          await settleAccountBeforeExit(false);
+          return { pause: false, message: label + ' 本批已完成并核实，按间隔进入下一批' };
+        }
+        if (ordersPlaced >= MAKER_MAX_ORDERS_PER_BATCH || now() >= batchDeadline) {
+          await settleAccountBeforeExit(false);
+          if (batchFilled.gt(0)) {
+            return { pause: false, message: label + ' 本批已成交 ' + batchFilled.toFixed() + ' 股并核实，按间隔进入下一批' };
+          }
+          return { pause: false, message: label + ' 本轮追价已达单批上限，稍后继续', retryAfterMs: 2000 };
+        }
+
+        // 节流保护：同批重挂最小间隔 250ms + 10s 滑动窗口 ≤ 20 次 Gate 下单（占限频 ≤ 20%）。
+        while (placeHistory.length && now() - placeHistory[0] >= MAKER_PLACE_WINDOW_MS) placeHistory.shift();
+        const minGapWait = Math.max(0, lastPlacedAt + MAKER_REPOST_MIN_GAP_MS - now());
+        const windowWait = placeHistory.length >= MAKER_PLACE_WINDOW_MAX
+          ? Math.max(0, placeHistory[0] + MAKER_PLACE_WINDOW_MS - now()) : 0;
+        const bounceWait = lastWasEntryBounce ? Math.min(500, 150 * entryBounces) : 0;
+        const paceMs = Math.max(minGapWait, windowWait, bounceWait);
+        if (paceMs > 0) {
+          await sleepBatch(paceMs);
+          if (disconnected || rt.stopping()) {
+            await settleAccountBeforeExit(false);
+            return { pause: true, message: '私有连接中断或服务停止，余单已核实，计划暂停' };
+          }
+          if (stopBatch || book.state.job?.status !== 'running') {
+            await settleAccountBeforeExit(false);
+            return { pause: false, message: '余单与两腿已核实，不再追加委托' };
+          }
+        }
+        fast?.guard();
+
+        // 0 成交且私有 WS 健康无冲突且基线未满 3s 时复用账户基线（零 REST）；部分成交或风险撤单必做 REST 核仓。
+        let reusedBase = false;
+        let account: Account;
+        if (!lastHadFill && lastWithdrawReason !== 'risk' && fast?.canReuseBase(now(), MAKER_ACCOUNT_REUSE_MAX_AGE_MS)) {
+          reusedBase = true;
+          account = fast.currentBase();
+        } else {
+          const fresh = await readIdleAccount(book.state.owned);
+          account = fast?.restrict(fresh.a) ?? fresh.a;
+        }
+        fast?.guard();
+
+        const readFreshMarket = async (): Promise<Market> => {
+          if (link) {
+            if (link.prices.needsProtection(plan)) return link.prices.read(market, plan);
+            const snap = link.prices.snapshot(plan, 750);
+            if (snap) return snap;
+            return link.prices.read(market, plan);
+          }
+          return market.read(plan.short, true);
+        };
+
+        let snapshot = await readFreshMarket();
+        let priced = priceMakerOrder(snapshot, plan, now(), account, book.state.job!.done, job.startOwned ?? '0', batchLeft.toFixed());
+        // 若复用的基线在有挂单冻结 IM 时采样导致假保证金不足，补 1 次 REST 核实无挂单可用额。
+        if (priced.kind === 'error' && priced.marginOnly && reusedBase && fast?.hasOpenOrderBase) {
+          const fresh = await readIdleAccount(book.state.owned);
+          reusedBase = false;
+          account = fast.restrict(fresh.a);
+          snapshot = await readFreshMarket();
+          priced = priceMakerOrder(snapshot, plan, now(), account, book.state.job!.done, job.startOwned ?? '0', batchLeft.toFixed());
+        }
+
+        if (priced.kind === 'wait-market') {
+          const waitReason = priced.reason;
+          const waitUntil = Math.min(now() + MAKER_WAIT_MARKET_MS, batchDeadline, job.validUntil);
+          book.update(s => {
+            s.job!.message = label + ' 等待盘口深度或价差恢复后自动重挂（' + waitReason + '）';
+            s.job!.updatedAt = now();
+          });
+          while (priced.kind === 'wait-market' && now() < waitUntil && !stopBatch && !disconnected && !rt.stopping() && book.state.job?.status === 'running') {
+            await waitBookEvent(500);
+            if (stopBatch || disconnected || rt.stopping() || book.state.job?.status !== 'running') break;
+            fast?.guard();
+            if (!fast?.canReuseBase(now(), MAKER_ACCOUNT_REUSE_MAX_AGE_MS)) {
+              const fresh = await readIdleAccount(book.state.owned);
+              reusedBase = false;
+              account = fast?.restrict(fresh.a) ?? fresh.a;
+            } else {
+              account = fast.currentBase();
+            }
+            snapshot = await readFreshMarket();
+            priced = priceMakerOrder(snapshot, plan, now(), account, book.state.job!.done, job.startOwned ?? '0', batchLeft.toFixed());
+            if (priced.kind === 'error' && priced.marginOnly && reusedBase && fast?.hasOpenOrderBase) {
+              const fresh = await readIdleAccount(book.state.owned);
+              reusedBase = false;
+              account = fast.restrict(fresh.a);
+              priced = priceMakerOrder(snapshot, plan, now(), account, book.state.job!.done, job.startOwned ?? '0', batchLeft.toFixed());
             }
           }
-          if (!fetched && pendingTrack) await pendingTrack;
-          if (trackingError) throw trackingError;
-          if (!fetched && observed.gt(book.state.job!.makerFilled!)) {
-            checkedTrades = trades().length;
-            fetched = await lookupOrder(rt, 'pending');
+          if (disconnected || rt.stopping()) {
+            await settleAccountBeforeExit(false);
+            return { pause: true, message: '私有连接中断或服务停止，余单已核实，计划暂停' };
           }
-          const e = book.evidence;
-          if (fetched && !e.pendingConflict && sameMaker(maker, fetched, e.pendingId) &&
-              (new D(fetched.filled).lt(requiredFill()) || fetched.at < e.pendingUpdate || trades().length > checkedTrades)) {
-            fetched = undefined;
-            terminalPush = undefined;
-            prefetched = undefined;
-            prefetch();
+          if (stopBatch || book.state.job?.status !== 'running') {
+            await settleAccountBeforeExit(false);
+            return { pause: false, message: '余单与两腿已核实，不再追加委托' };
           }
-          if (!fetched) {
-            if (pendingTrack) await pendingTrack;
-            if (trackingError) throw trackingError;
-            checkedTrades = trades().length;
+          if (priced.kind === 'wait-market') {
+            await settleAccountBeforeExit(false);
+            if (batchFilled.gt(0)) {
+              return { pause: false, message: label + ' 本批已成交 ' + batchFilled.toFixed() + ' 股，余量按间隔进入下一批' };
+            }
+            return { pause: false, message: label + ' 盘口暂未达挂单条件，稍后复查', retryAfterMs: 3000 };
           }
-          const report = await readOrder(rt, 'pending', identified, fetched, () => !!cancellation || !!terminalPush, !!terminalPush);
-          if (report.terminal) final = report;
-        } catch {
-          // A missing or older snapshot cannot authorize a hedge or continued quoting.
-          // Cancel and query the same identity, including any late fills, on the next pass.
-          lost();
-          continue;
-        } finally { fetched = undefined; }
+        }
+
+        if (priced.kind === 'batch-done') {
+          await settleAccountBeforeExit(false);
+          return { pause: false, message: label + ' 本批已完成并核实，余量并入下一批' };
+        }
+        if (priced.kind === 'error') {
+          await settleAccountBeforeExit(false);
+          return { pause: true, message: priced.error };
+        }
+
+        // 确认挂单前无外部持仓/计划漂移。
+        try {
+          requirePlan(book.state, account, plan, now(), book.state.job!.done, job.startOwned ?? '0');
+        } catch (error) {
+          await settleAccountBeforeExit(false);
+          return { pause: true, message: error instanceof ContractError ? error.message : '账户或计划状态已变化，已暂停' };
+        }
+
+        const readyPricing = priced.pricing;
+        const readySnapshot = snapshot;
+        const readyAccount = account;
+        const readyRevision = fast?.revision;
+        const readyBatchLeft = batchLeft.toFixed();
+        nextPricing = readyPricing;
+        nextBasis = readySnapshot;
+        nextBase = readyAccount;
+        nextGuard = () => {
+          guardState.cause = undefined;
+          try {
+            requireWindow();
+          } catch (error) {
+            const msg = error instanceof ContractError ? error.message : '本次确认已失效，已暂停';
+            guardState.cause = { kind: 'pause', message: msg };
+            throw new PauseMaker(msg);
+          }
+          try {
+            fast?.guard();
+          } catch (error) {
+            guardState.cause = { kind: 'conflict', error };
+            throw error;
+          }
+          const currentAccount = fast ? fast.restrict(readyAccount) : readyAccount;
+          try {
+            requireOwned(book.state, currentAccount, now());
+          } catch (error) {
+            guardState.cause = { kind: 'conflict', error };
+            throw error;
+          }
+          try {
+            requirePlan(book.state, currentAccount, plan, now(), book.state.job!.done, job.startOwned ?? '0');
+          } catch (error) {
+            const msg = error instanceof ContractError ? error.message : '账户或计划状态已变化，已暂停';
+            guardState.cause = { kind: 'pause', message: msg };
+            throw new PauseMaker(msg);
+          }
+          if (link && (!link.ws.alive || link.version !== linkVersion || !fast?.available())) {
+            const msg = '挂单前专户推送连接已变化，已暂停';
+            guardState.cause = { kind: 'pause', message: msg };
+            throw new PauseMaker(msg);
+          }
+          try {
+            link?.prices.guard(readySnapshot.gate, readySnapshot.short);
+          } catch {
+            guardState.cause = { kind: 'reprice' };
+            throw new PauseMaker('挂单前盘口已更新，已暂停');
+          }
+          if (fast && readyRevision !== undefined && fast.revision !== readyRevision) {
+            const recheck = priceMakerOrder(readySnapshot, plan, now(), currentAccount, book.state.job!.done, job.startOwned ?? '0', readyBatchLeft);
+            if (recheck.kind === 'error') {
+              guardState.cause = { kind: 'pause', message: recheck.error };
+              throw new PauseMaker(recheck.error);
+            }
+            if (recheck.kind !== 'ready' || !new D(recheck.pricing.gateLimit!).eq(readyPricing.gateLimit!) ||
+                new D(recheck.pricing.next).lt(readyPricing.next)) {
+              guardState.cause = { kind: 'reprice' };
+              throw new PauseMaker('挂单前专户风险或报价已变化，已暂停');
+            }
+          }
+          if (stopBatch || rt.stopping() || book.state.job?.id !== job.id || book.state.job.status !== 'running') {
+            const msg = label + ' 发送条件失效';
+            guardState.cause = { kind: 'pause', message: msg };
+            throw new PauseMaker(msg);
+          }
+          if (now() >= readyPricing.expiresAt) {
+            guardState.cause = { kind: 'reprice' };
+            throw new PauseMaker(label + ' 发送条件失效');
+          }
+        };
       }
-      if (gap(book.state).gt(0)) exposedAt ??= checkedAt;
-      monitor();
-      if (!rt.stopping()) await hedge();
-      // A terminal push may arrive before an IOC, concurrent trade or cancel.
-      // Keep the Gate intent and all vetoes until that work has been drained.
-      if (terminalPush && !withdrawing && !needsLookup() && fast?.report('pending') === terminalPush) {
-        if (pendingTrack) await pendingTrack;
-        if (trackingError) throw trackingError;
-        if (withdrawing || needsLookup() || fast?.report('pending') !== terminalPush) continue;
-        const report = await readOrder(rt, 'pending', identified, terminalPush, () => !!cancellation);
-        if (report.terminal) final = report;
-      }
-      if (final) break;
-      if (needsLookup() || withdrawing || terminalPush) continue;
-      if (!pendingTrack && now() >= nextTrack) {
-        // Keep ownership of the interrupted read through settlement. A verified
-        // Binance increment may pre-empt it, never the next batch.
-        const interrupted = new Promise<null>(resolve => {
-          wake = () => { if (needsLookup() || withdrawing) resolve(null); };
-        });
-        const revision = fast?.revision, before = book.state.owned, readStart = fast?.debitCount;
-        let raw: Account | undefined, interruptedRead = false;
-        const account = liveAccount(rt, maker, a => {
-          fast?.checkRest(a, readStart);
-          raw = a;
-        }).then(a => {
-          if (!interruptedRead && !observeAccount(a)) requireOwned(book.state, a, now());
-          return a;
-        });
-        const tracking = Promise.all([link ? link.prices.read(market, plan) : market.read(plan.short, true), account]);
-        const result = await Promise.race([interrupted, tracking]).finally(() => { wake = undefined; });
-        if (!result) {
-          const pushed = marketHedge && !withdrawing && needsLookup() && await fast?.waitIncrement();
-          if (pushed && !withdrawing && new D(pushed.filled).gte(requiredFill()) && link?.prices.hedge(plan)) {
-            interruptedRead = true;
-            // The old response can veto writes but cannot replenish the budget
-            // or replace the new ledger with pre-fill quantities.
-            pendingTrack = account.then(a => {
-              fast!.audit(raw!);
-              checkInterrupted(a, before);
-            }).catch(() => {
-              trackingError = conflict('跟踪期间专户状态异常，请核对挂单与实仓');
-              withdraw();
-            }).finally(() => { pendingTrack = undefined; });
-            nextTrack = now() + 1000;
+
+      guardState.cause = undefined;
+      let step: Awaited<ReturnType<typeof runSingleOrder>>;
+      try {
+        step = await runSingleOrder(nextPricing!, nextBasis!, nextBase!, nextGuard!, continuingBatch);
+      } catch (error) {
+        if (continuingBatch && (error instanceof PauseMaker || error instanceof OrderRejected)) {
+          const cause = readGuardCause();
+          if (cause?.kind === 'conflict') throw cause.error;
+          const clean = !book.state.job?.pending && !book.state.job?.ioc && matched(book.state.owned, plan.short);
+          if (clean && cause?.kind === 'reprice' && preSendRetries < 3 &&
+              !disconnected && !rt.stopping() && !stopBatch && book.state.job?.status === 'running') {
+            preSendRetries++;
+            lastWasEntryBounce = false;
+            lastHadFill = false;
+            lastWithdrawReason = 'none';
             continue;
           }
-          // Overlap the exact lookup with the outstanding private read. Both must settle
-          // before applying a fill. The hedge still needs a subsequent position snapshot.
-          const query = needsLookup() && !withdrawing;
-          if (query) checkedTrades = trades().length;
-          const [prior, detail] = await Promise.allSettled([account, query ? lookupOrder(rt, 'pending') : undefined]);
-          if (prior.status === 'rejected') throw prior.reason;
-          if (!needsLookup() || !withinMaker(rt, maker, prior.value)) requireOwned(book.state, prior.value, now());
-          if (detail.status === 'rejected') lost();
-          else fetched = detail.value;
-          continue;
+          if (clean) {
+            await settleAccountBeforeExit(false);
+            const msg = cause?.kind === 'pause'
+              ? cause.message
+              : cause?.kind === 'reprice'
+                ? label + ' 盘口持续波动，临发校验未通过，已核对并暂停'
+                : error.message;
+            return { pause: true, message: msg };
+          }
         }
-        const [prior, a] = result;
-        const m = link?.prices.latest(prior, plan) ?? prior;
-        if (needsLookup() && withinMaker(rt, maker, a)) continue;
-        requireOwned(book.state, a, now());
-        if (revision !== fast?.revision) withdraw();
-        if (withdrawing) continue;
-        const remaining = new D(maker.qty).minus(book.state.job!.makerFilled!).plus(gap(book.state));
-        if (!trackMaker(m, plan, now(), fast?.restrict(a) ?? a, maker.price, limit, remaining.toFixed(), job.startOwned ?? '0')) {
-          withdraw();
-          continue;
-        }
-        if (fast && revision !== undefined && raw) fast.refresh(raw, revision, m);
-        expires = Math.min(a.at + 6000, ...[m.gate, m.short].map(q =>
-          Math.min(q.at + 6000, q.ruleAt + 30_000, q.markAt + 12_000, closing ? Infinity : q.capacityAt + 6000)));
-        nextTrack = now() + 1000;
+        throw error;
       }
-      if (!withdrawing) await waitForFill(500);
+      preSendRetries = 0;
+      const { final, withdrawing, withdrawReason, placedAt, hadFill } = step;
+      lastHadFill = hadFill;
+      lastWithdrawReason = withdrawReason;
+      lastWasEntryBounce = false;
+
+      if (final.rejection || ['FAIL', 'REJECT'].includes(final.status)) {
+        await settleAccountBeforeExit(false);
+        return { pause: true, message: final.rejection ?? (tif === 'RPI'
+          ? 'Gate 拒绝 RPI 挂单，请核对做市权限，未切换模式' : 'Gate 拒绝普通 Maker 挂单，请核对原单，未切换模式') };
+      }
+      if (disconnected || rt.stopping()) {
+        await settleAccountBeforeExit(false);
+        return { pause: true, message: '私有连接中断或服务停止，余单已核实，计划暂停' };
+      }
+      if (stopBatch || book.state.job?.status !== 'running') {
+        await settleAccountBeforeExit(false);
+        return { pause: false, message: '余单与两腿已核实，不再追加委托' };
+      }
+
+      const batchFilled = new D(book.state.job!.done).minus(batchStartDone);
+      const batchLeft = batchTarget.minus(batchFilled);
+      if (new D(book.state.job!.done).eq(plan.qty) || batchLeft.lte(0)) {
+        // 单张全成且 WS 账户已核对时保持零额外 REST 读取。
+        await settleAccountBeforeExit(ordersPlaced === 1 && !withdrawing);
+        return { pause: false, message: label + ' 本批已完成并核实，按间隔进入下一批' };
+      }
+
+      if (!withdrawing && new D(final.filled).lt(nextPricing!.next)) {
+        const entryBounce = final.status === 'CANCELLED' && !hadFill && !final.rejection &&
+          now() - placedAt <= MAKER_POST_ONLY_BOUNCE_WINDOW_MS;
+        if (entryBounce && entryBounces < MAKER_MAX_ENTRY_BOUNCES) {
+          entryBounces++;
+          lastWasEntryBounce = true;
+          continue;
+        }
+        await settleAccountBeforeExit(false);
+        return {
+          pause: true,
+          message: entryBounce
+            ? 'Gate ' + label + ' 连续触价撤单，已核对并暂停，请检查盘口'
+            : 'Gate ' + label + ' 提前结束，已核对成交，请检查原单',
+        };
+      }
+
+      if (hadFill || now() - placedAt > MAKER_POST_ONLY_BOUNCE_WINDOW_MS || withdrawReason === 'chase' || withdrawReason === 'adverse' || withdrawReason === 'ttl') {
+        entryBounces = 0;
+      }
     }
-    if (pendingTrack) await pendingTrack;
-    if (trackingError) throw trackingError;
-    if (!final) throw conflict('Gate 回报频率异常，已停止挂单');
-    if (!matched(book.state.owned, plan.short)) {
-      throw conflict('存在未对冲零头或残腿，请使用一键平衡、继续等价差补对冲或到 CrossEx 处理后核对');
-    }
-    fast?.guard();
-    if (marketHedge && fast && !withdrawing && !disconnected && !fast.account()) {
-      await fast.waitAccount(() => withdrawing || rt.stopping());
-    }
-    if (!fast?.account() || withdrawing || disconnected) await readPositions();
-    fast?.guard();
-    if (final.rejection || ['FAIL', 'REJECT'].includes(final.status)) {
-      return { pause: true, message: final.rejection ?? (tif === 'RPI'
-        ? 'Gate 拒绝 RPI 挂单，请核对做市权限，未切换模式' : 'Gate 拒绝普通 Maker 挂单，请核对原单，未切换模式') };
-    }
-    if (disconnected || rt.stopping()) return { pause: true, message: '私有连接中断或服务停止，余单已核实，计划暂停' };
-    if (!withdrawing && new D(final.filled).lt(maker.qty)) return { pause: true, message: 'Gate ' + label + ' 提前结束，已核对成交，请检查原单' };
-    return { pause: false, message: label + ' 余单及成交已核实，按间隔重算剩余数量和价格' };
   } catch (error) {
-    withdraw();
-    await pendingTrack;
-    await cancellation;
-    if (book.state.job?.pending) {
-      if (draining) throw conflict('Gate ' + label + ' 余单未核清，请立即到 CrossEx 按原号查撤');
-      try { await finishOrder(rt, 'pending', !!cancellation); }
-      catch { throw conflict('Gate ' + label + ' 余单未核清，请立即到 CrossEx 按原号查撤'); }
-    }
-    if (!book.state.job?.pending && !book.state.job?.ioc && !book.blocked && !matched(book.state.owned, plan.short)) {
-      const residual = gap(book.state);
-      const settled = book.state.job?.lastOrders.find(o => o.text === maker.text && o.terminal && o.venue === 'GATE');
-      const average = settled?.average;
-      if (residual.gt(0) && average && new D(average).gt(0)) {
-        try {
-          book.update(s => {
-            s.job!.pendingHedge = {
-              batchId: batch,
-              gateFilled: residual.toFixed(),
-              gateAvgPrice: average,
-              hedgedQty: '0',
-              startedAt: now(),
-              attempts: 0,
-              consecutiveRejects: 0,
-              lastKind: 'partial',
-              lastReason: label + ' 对冲中止留下残腿，可一键平衡或继续等价差补对冲',
-            };
-          });
-        } catch { /* preserve original error */ }
-      }
+    if (error instanceof PauseMaker && !book.state.job?.pending && !book.state.job?.ioc && matched(book.state.owned, plan.short)) {
+      if (ordersPlaced > 0) await settleAccountBeforeExit(false);
+      else fast?.guard();
+      return { pause: true, message: error.message };
     }
     throw error;
   } finally {
     closed = true;
-    clearInterval(watchdog);
     rt.stopMaker = undefined;
-    await cancellation;
+    unsubPrices?.();
     disconnect();
   }
 }

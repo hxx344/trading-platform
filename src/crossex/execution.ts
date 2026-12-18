@@ -951,11 +951,6 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
     if (price.errors.length || !price.gateLimit || (!usesMarketHedge(plan) && !price.shortLimit)) {
       throw conflict(price.errors[0] ?? '本批未取得保护价');
     }
-    if (!closing && runtime.checkL205BeforeOpen) {
-      const est = Number(new D(price.next).times(price.gateLimit).toFixed(2));
-      const releaseFn = runtime.checkL205BeforeOpen(plan, Number.isFinite(est) && est > 0 ? est : null);
-      if (typeof releaseFn === 'function') releaseL205Quota = releaseFn;
-    }
     if (isMakerMode(plan.mode)) {
       const { label } = MAKER_MODES[plan.mode];
       const outcome = await executeMaker(runtime, price, () => {
@@ -970,11 +965,21 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
         s.inBatch = false;
         if (new D(current.done).eq(plan.qty)) {
           transition(s, 'completed', '计划已完成，' + label + '、' + (usesMarketHedge(plan) ? '市价对冲' : 'IOC') + '与双腿持仓已核对', now());
+        } else if (current.status !== 'running') {
+          transition(s, current.status, '余单与两腿已核实，不再追加委托', now());
+        } else {
+          transition(s, outcome.pause ? 'paused' : 'running', outcome.message, now());
+          if (!outcome.pause && outcome.retryAfterMs !== undefined && current.status === 'running') {
+            current.nextAt = now() + Math.min(plan.intervalSec * 1000, outcome.retryAfterMs);
+          }
         }
-        else if (current.status !== 'running') transition(s, current.status, '余单与两腿已核实，不再追加委托', now());
-        else transition(s, outcome.pause ? 'paused' : 'running', outcome.message, now());
       });
       return {};
+    }
+    if (!closing && runtime.checkL205BeforeOpen) {
+      const est = Number(new D(price.next).times(price.gateLimit).toFixed(2));
+      const releaseFn = runtime.checkL205BeforeOpen(plan, Number.isFinite(est) && est > 0 ? est : null);
+      if (typeof releaseFn === 'function') releaseL205Quota = releaseFn;
     }
     if (!isFokMode(plan.mode)) throw conflict('执行模式无效');
     const started = now(), qty = price.next;

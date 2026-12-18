@@ -14,10 +14,16 @@ export type ExecutionPrices = ReturnType<typeof executionPrices>;
 export function executionPrices(socket: (url: string) => WebSocket = url => new WebSocket(url)) {
   const books = new Map<Venue, Book>(), marks = new Map<Venue, { mark: string; markAt: number }>();
   const pushed = new WeakSet<Quote>();
+  const listeners = new Set<(event: Venue | 'disconnect') => void>();
   let ws: WebSocket | undefined, heartbeat: ReturnType<typeof setInterval> | undefined;
   let protection: Market | undefined;
   let generation = 0;
   let retry = 0, until = 0, closed = false;
+  function emit(event: Venue | 'disconnect') {
+    for (const listener of [...listeners]) {
+      try { listener(event); } catch { /* keep execution feed alive */ }
+    }
+  }
   function disconnect() {
     const old = ws;
     ws = undefined;
@@ -28,6 +34,7 @@ export function executionPrices(socket: (url: string) => WebSocket = url => new 
     if (old) {
       old.onopen = old.onclose = old.onmessage = old.onerror = null;
       try { old.close(); } catch { /* already disconnected */ }
+      if (!closed) emit('disconnect');
     }
   }
   function connect() {
@@ -68,12 +75,14 @@ export function executionPrices(socket: (url: string) => WebSocket = url => new 
           if (at < (marks.get(venue)?.markAt ?? 0)) return;
           if (typeof row.mp !== 'string' || !/^\d{1,18}(?:\.\d{1,24})?$/.test(row.mp) || !(Number(row.mp) > 0)) return disconnect();
           marks.set(venue, { mark: row.mp, markAt: at });
+          emit(venue);
         } else {
           if (at < (books.get(venue)?.at ?? 0)) return;
           const valid = (side: unknown) => Array.isArray(side) && side.length <= (venue === 'OKX' ? 5 : 20) &&
             side.every(entry => Array.isArray(entry) && entry.length === 2 && entry.every(v => typeof v === 'string'));
           if (!valid(row.b) || !valid(row.a)) return disconnect();
           books.set(venue, { at, ...bookDepth(row.b, row.a, '1') });
+          emit(venue);
         }
       } catch { disconnect(); }
     };
@@ -95,7 +104,26 @@ export function executionPrices(socket: (url: string) => WebSocket = url => new 
   }
   connect();
   return {
-    close() { closed = true; disconnect(); },
+    close() { closed = true; listeners.clear(); disconnect(); },
+    onUpdate(listener: (event: Venue | 'disconnect') => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    snapshot(plan: Plan, maxBookAgeMs = 1000): Market | undefined {
+      const opening = plan.action === 'open';
+      const gate = quote(protection?.gate, opening), short = quote(protection?.short, opening);
+      if (!gate || !short || short.venue !== plan.short) return undefined;
+      if (maxBookAgeMs < 1000) {
+        const now = Date.now();
+        if (now - gate.at >= maxBookAgeMs || now - short.at >= maxBookAgeMs) return undefined;
+      }
+      return { gate, short };
+    },
+    needsProtection(plan: Plan): boolean {
+      const opening = plan.action === 'open';
+      return !protection || protection.short.venue !== plan.short || [protection.gate, protection.short].some(q =>
+        Date.now() - q.ruleAt >= 15_000 || (opening && Date.now() - q.capacityAt >= 2500));
+    },
     latest(m: Market, plan: Plan) {
       const opening = plan.action === 'open';
       return { gate: latest(m.gate, opening), short: latest(m.short, opening) };

@@ -52,19 +52,28 @@ function margin(row: Row, at: number, base: Account): Margin {
   return { at, available: available.toFixed(), equity: equity.toFixed(), initialMargin: im.toFixed(), maintenanceMargin: mm.toFixed() };
 }
 
-export function makerState(link: MakerLink, book: Book, base: Account, maker: Intent, basis: Market, signal: () => void, lost: () => void) {
-  const plan = book.state.job!.plan, initial = base;
-  const startDone = book.state.job!.done, batchDirection = maker.reduceOnly ? -1 : 1;
+export function makerState(link: MakerLink, book: Book, initialBase: Account, signal: () => void, lost: () => void) {
+  const plan = book.state.job!.plan;
+  const closing = plan.action === 'close', batchDirection = closing ? -1 : 1;
   const direct = usesMarketHedge(plan);
-  let remaining = maker.qty, lowShort = basis.short.mark;
-  let reserved = direct ? makerReservation(basis.gate, plan, base, maker.price, remaining) : null;
+  const batchStartOwned = { ...initialBase.positions };
+  let base: Account = { ...initialBase, openOrders: [] };
+  let baseHasOpenOrder = false;
+  let baseDebitCount = 0;
+  let lastSettledAt = initialBase.at;
+  let currentMaker: Intent | null = null;
+  let initial: Account = base;
+  let startDone = book.state.job!.done;
+  let basis: Market | null = null;
+  let remaining = '0', lowShort: string | null = null;
+  let reserved: string | null = null;
   let readLimit: string | undefined, blockedByRead = false;
-  // The batch is bounded by the maker loop. Keep each debit until settlement
+  // The batch is bounded by the maker loop. Keep each debit until batch exit
   // so a late source cannot make already consumed buying power reappear.
   const debits: { at: number; cost: string }[] = [];
-  let meta = makerBase(base);
+  let meta = makerBase(initialBase);
   const identities = { ...meta?.positions };
-  const uncertainOrigin = venues.some(v => !new D(initial.positions[v]).isZero() && !identities[v]);
+  const uncertainOrigin = venues.some(v => !new D(initialBase.positions[v]).isZero() && !identities[v]);
   let changedPosition = false, fillRevision = -1, assetRevision = -1;
   function bindPosition(venue: Venue, pair?: [string, string]) {
     const old = identities[venue];
@@ -77,7 +86,7 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
     for (const v of venues) {
       if (!new D(a.positions[v]).isZero()) bindPosition(v, ids?.[v]);
     }
-    if (!direct || maker.reduceOnly) return;
+    if (!direct || closing) return;
     // Apply a veto when the read returns, *before* deciding whether to
     // refresh, withdraw, or credit a concurrent fill. An older observation
     // may tighten the budget but cannot create a new authorization.
@@ -85,19 +94,23 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
     readLimit = D.min(readLimit ?? left, left).toFixed();
     blockedByRead ||= !!a.openBlocked || (['GATE', 'BINANCE'] as const).some(v => {
       const limit = a.positionMaxLeverage?.[v];
-      const tiers = base.risks[v] ?? (v === 'GATE' ? basis.gate : basis.short).rule?.tiers;
+      const tiers = base.risks[v] ?? (basis ? (v === 'GATE' ? basis.gate : basis.short).rule?.tiers : undefined);
       return !new D(a.leverage[v]).eq(base.leverage[v]) || limit === null ||
         (limit !== undefined && new D(limit).lt(a.leverage[v])) ||
-        (a.risks[v] !== undefined && JSON.stringify(a.risks[v]) !== JSON.stringify(tiers));
+        (a.risks[v] !== undefined && tiers !== undefined && JSON.stringify(a.risks[v]) !== JSON.stringify(tiers));
     });
   }
   const positions = new Map<Venue, Position>();
   const reports = new Map<string, { order: Order; trades: number }>();
   const aliases = new Set<string>();
   const fills = new Map<string, PendingEvidence['pendingTrades']>();
-  link.remember = (order, trades) => { fills.set(order.text, { ...trades }); };
+  const settledOrders = new Map<string, Order>();
+  link.remember = (order, trades) => {
+    fills.set(order.text, { ...trades });
+    settledOrders.set(order.id, order);
+  };
   const waiters = new Set<() => void>();
-  let funds: Margin | undefined, disabled = false, external = false, revision = 0;
+  let funds: Margin | undefined, streamDisabled = false, orderDisabled = false, external = false, revision = 0;
   let gateAt = 0, shortAt = 0;
   // Positive proof must agree with the latest REST baseline. Restrictions have
   // their own source clock: a poll must neither erase them nor renew their TTL.
@@ -105,7 +118,7 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
   const fresh = (t: number) => recent(t) && t >= base.at - 1000;
   type Limit = Venue | 'available';
   const limits = new Map<Limit, { newest: number; values: Map<number, string> }>();
-  const available = () => link.ws.alive && !disabled;
+  const available = () => link.ws.alive && !streamDisabled && !orderDisabled;
   function observeLimit(key: Limit, at: number, value: string, accept: () => void) {
     if (!recent(at)) throw new Error();
     const prior = limits.get(key);
@@ -120,8 +133,9 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
       values.set(at, value);
     }
   }
-  function invalidate() {
-    disabled = true;
+  function invalidate(permanent = false) {
+    if (permanent) streamDisabled = true;
+    else orderDisabled = true;
     reports.clear();
   }
   function position(row: Row) {
@@ -129,17 +143,27 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
     if (!venue) throw new Error();
     const qty = decimal(row.position_qty);
     const direction = venue === 'GATE' ? 1 : -1;
-    const sign = direction * (maker.reduceOnly ? -1 : 1);
-    const changed = qty.minus(initial.positions[venue]).times(sign);
+    const sign = direction * batchDirection;
     const { owned, job } = book.state;
     const inFlight = job?.ioc?.venue === venue ? job.ioc.qty : '0';
     // Positive evidence of somebody else's position is a veto. Even the
     // next full REST poll can still show the pre-event quantity.
-    if (qty.times(direction).lt(0) || changed.lt(0) || changed.gt(maker.qty) ||
-        (venue !== 'GATE' && venue !== plan.short && !qty.isZero()) ||
-        (venue === plan.short && qty.minus(owned[venue]).times(sign).gt(inFlight))) {
-      changedPosition = true;
-      throw new Error();
+    if (currentMaker) {
+      const changed = qty.minus(initial.positions[venue]).times(sign);
+      if (qty.times(direction).lt(0) || changed.lt(0) || changed.gt(currentMaker.qty) ||
+          (venue !== 'GATE' && venue !== plan.short && !qty.isZero()) ||
+          (venue === plan.short && qty.minus(owned[venue]).times(sign).gt(inFlight))) {
+        changedPosition = true;
+        throw new Error();
+      }
+    } else {
+      const ahead = qty.minus(owned[venue]).times(sign);
+      const fromStart = qty.minus(batchStartOwned[venue]).times(sign);
+      if (qty.times(direction).lt(0) || ahead.gt(0) || fromStart.lt(0) ||
+          (venue !== 'GATE' && venue !== plan.short && !qty.isZero())) {
+        changedPosition = true;
+        throw new Error();
+      }
     }
     if (row.margin_mode === 'ISOLATED' || row.position_mode === 'DUAL' ||
         (typeof row.leverage === 'string' && !decimal(row.leverage).eq(base.leverage[venue]))) {
@@ -158,7 +182,8 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
       if (!qty.isZero()) bindPosition(venue, [id, created]);
       const creditedAt = venue === 'GATE' ? gateAt : shortAt;
       if ((prior && qty.minus(prior.qty).times(sign).lt(0)) ||
-          (direct && creditedAt && at >= creditedAt && qty.minus(owned[venue]).times(sign).lt(0))) {
+          (!currentMaker && at >= lastSettledAt && qty.minus(owned[venue]).times(sign).lt(0)) ||
+          (currentMaker && direct && creditedAt && at >= creditedAt && qty.minus(owned[venue]).times(sign).lt(0))) {
         changedPosition = true;
         throw new Error();
       }
@@ -185,7 +210,9 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
     if (!slot) {
       // A delayed duplicate of a settled fill is harmless. Unknown orders or
       // trades cannot participate in a fast account snapshot.
-      const known = book.state.job?.lastOrders.find(o => o.id === row.order_id && row.symbol === o.venue + '_FUTURE_KORU_USDT');
+      const settled = typeof row.order_id === 'string' ? settledOrders.get(row.order_id) : undefined;
+      const known = (settled && row.symbol === settled.venue + '_FUTURE_KORU_USDT' ? settled : undefined)
+        ?? book.state.job?.lastOrders.find(o => o.id === row.order_id && row.symbol === o.venue + '_FUTURE_KORU_USDT');
       if (!known && !row.text && !row.client_order_id && typeof row.order_id === 'string' &&
           (['pending', 'ioc'] as const).some(slot => watchEvidence(book, slot)?.orderId === null)) {
         // Missing text before the ACK: capturePush has already staged aliases
@@ -243,7 +270,7 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
     for (const waiter of [...waiters]) waiter();
     signal();
   }
-  link.lost = () => { invalidate(); wake(); lost(); };
+  link.lost = () => { invalidate(true); wake(); lost(); };
   link.notify = (channel, row, time) => {
     try {
       if (channel === 'position') position(row);
@@ -261,7 +288,7 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
         });
       } else orderEvent(row, channel === 'usertrades');
     } catch {
-      invalidate();
+      invalidate(true);
       if (changedPosition || external || book.blocked) lost();
     }
     wake();
@@ -296,7 +323,7 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
       }
       if (!new D(a.positions[venue]).eq(book.state.owned[venue])) return;
     }
-    if (!maker.reduceOnly) {
+    if (!closing) {
       if (!meta?.singleUsdt || !funds || !fresh(funds.at) || funds.at < Math.max(gateAt, shortAt) ||
           assetRevision <= fillRevision || base.positionMaxLeverage?.[plan.short] === null) return;
       Object.assign(a, funds, { at: base.at, available: D.min(base.available, funds.available).toFixed() });
@@ -308,17 +335,17 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
   // delta, a trade hint, the size requested, or a previous batch's progress.
   function dispatch(): MarketHedgeRisk | undefined {
     const { job, owned, binding, bindingVersion } = book.state;
-    if (!direct || reserved === null || uncertainOrigin || changedPosition || external ||
+    if (!direct || !currentMaker || !basis || reserved === null || uncertainOrigin || changedPosition || external ||
         !job || job.id !== link.job || bindingVersion !== link.binding || binding?.uid !== base.uid ||
-        job.pending?.text !== maker.text || !gateAt || Date.now() < base.at || Date.now() - base.at >= 6000) return;
+        job.pending?.text !== currentMaker.text || !gateAt || Date.now() < base.at || Date.now() - base.at >= 6000) return;
     const order = report('pending');
     if (!order || order.at !== gateAt || order.filled !== job.makerFilled ||
         (order.status !== 'PARTIALLY_FILLED' && order.status !== 'FILLED')) return;
-    if (!maker.reduceOnly && (!meta?.singleUsdt || base.openBlocked ||
+    if (!closing && (!meta?.singleUsdt || base.openBlocked ||
         base.positionMaxLeverage?.BINANCE === null || base.positionMaxLeverage?.GATE === null ||
         (funds && funds.at >= gateAt && assetRevision <= fillRevision))) return;
     const filled = new D(order.filled), hedged = new D(job.done).minus(startDone);
-    if (hedged.lt(0) || hedged.gte(filled) || filled.gt(maker.qty) || !new D(owned.OKX).isZero() ||
+    if (hedged.lt(0) || hedged.gte(filled) || filled.gt(currentMaker.qty) || !new D(owned.OKX).isZero() ||
         !new D(initial.positions.GATE).plus(filled.times(batchDirection)).eq(owned.GATE) ||
         !new D(initial.positions.BINANCE).minus(hedged.times(batchDirection)).eq(owned.BINANCE) ||
         new D(owned.GATE).lt(0) || new D(owned.BINANCE).gt(0)) return;
@@ -331,12 +358,12 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
     }
     const risk = restrict(base);
     let budget = new D(risk.available).minus(reserved);
-    if (!maker.reduceOnly) {
+    if (!closing) {
       const live = link.prices.reservation();
       if (!live || !basis.gate.mark || !lowShort) return;
       const held = reserveChange(live, base, basis.gate.mark, lowShort, owned.BINANCE);
-      const initialNeed = makerReservation(basis.gate, plan, base, maker.price, remaining);
-      const currentNeed = makerReservation(live.gate, plan, base, maker.price, remaining);
+      const initialNeed = makerReservation(basis.gate, plan, base, currentMaker.price, remaining);
+      const currentNeed = makerReservation(live.gate, plan, base, currentMaker.price, remaining);
       if (held === null || initialNeed === null || currentNeed === null) return;
       budget = budget.minus(held).minus(D.max(0, new D(currentNeed).minus(initialNeed)));
     }
@@ -346,17 +373,86 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
     };
   }
   function restrict(a: Account) {
-    if (maker.reduceOnly) return a;
+    if (closing) return a;
     if (blockedByRead) return { ...a, openBlocked: '专户保证金、杠杆或专属档位已变化' };
-    let available = D.min(a.available, readLimit ?? a.available);
+    let availableAmt = D.min(a.available, readLimit ?? a.available);
     for (const [key, samples] of limits) {
       for (const [at, value] of samples.values) {
         if (!recent(at)) continue;
-        if (key === 'available') available = D.min(available, value);
+        if (key === 'available') availableAmt = D.min(availableAmt, value);
         else if (new D(value).lt(a.leverage[key])) return { ...a, openBlocked: '推送的实时杠杆上限不足' };
       }
     }
-    return { ...a, available: available.toFixed() };
+    return { ...a, available: availableAmt.toFixed() };
+  }
+  function resetBase(a: Account, withOpenOrder: boolean, before?: number) {
+    if (a.uid !== base.uid) throw conflict('账户身份已变化');
+    const ids = makerBase(a)?.positions;
+    for (const v of venues) {
+      if (!new D(a.positions[v]).isZero()) bindPosition(v, ids?.[v]);
+    }
+    const prevAt = base.at;
+    meta = makerBase(a);
+    base = { ...a, openOrders: [] };
+    baseHasOpenOrder = withOpenOrder;
+    baseDebitCount = debits.length;
+    lastSettledAt = Math.max(lastSettledAt, a.at);
+    // Only clear readLimit and per-order REST fallback when the fresh REST read
+    // saw no intervening WS revision, stream is healthy, and all aliases settled.
+    // Never erase streamDisabled, WS `limits`, `debits`, or `blockedByRead`.
+    if (before !== undefined && before === revision && a.at > prevAt) readLimit = undefined;
+    if (!withOpenOrder && !streamDisabled && !changedPosition && !external && before !== undefined && before === revision) {
+      const unresolvedAlias = [...aliases].some(id => !settledOrders.has(id) && !book.state.job?.lastOrders.some(o => o.id === id));
+      if (!unresolvedAlias) orderDisabled = false;
+    }
+    revision++;
+  }
+  function beginOrder(maker: Intent, nextBasis: Market, freshBase?: Account, before?: number) {
+    if (freshBase) resetBase(freshBase, false, before);
+    currentMaker = maker;
+    initial = base;
+    startDone = book.state.job!.done;
+    basis = nextBasis;
+    remaining = maker.qty;
+    lowShort = nextBasis.short.mark;
+    reserved = direct ? makerReservation(nextBasis.gate, plan, base, maker.price, remaining) : null;
+    gateAt = 0;
+    shortAt = 0;
+    reports.clear();
+  }
+  function endOrder(settled?: Order) {
+    if (settled) {
+      settledOrders.set(settled.id, settled);
+      lastSettledAt = Math.max(lastSettledAt, settled.at);
+    }
+    currentMaker = null;
+    basis = null;
+    reserved = null;
+    reports.clear();
+  }
+  function canReuseBase(now: number, maxAgeMs: number) {
+    if (!available() || changedPosition || external || blockedByRead || uncertainOrigin) return false;
+    if (debits.length !== baseDebitCount) return false;
+    if (!Number.isSafeInteger(base.at) || base.at > now || now - base.at >= maxAgeMs) return false;
+    if (venues.some(v => !new D(base.positions[v]).eq(book.state.owned[v]))) return false;
+    for (const id of aliases) {
+      if (!settledOrders.has(id) && !book.state.job?.lastOrders.some(o => o.id === id)) return false;
+    }
+    for (const [venue, p] of positions) {
+      if (p.at >= base.at - 1000 && !new D(p.qty).eq(book.state.owned[venue])) return false;
+    }
+    return true;
+  }
+  function trackingAccount(now: number): Account | undefined {
+    if (!available() || changedPosition || external || !currentMaker) return undefined;
+    const wsAcc = account();
+    if (wsAcc) return restrict(wsAcc);
+    if (base.at > now || now - base.at >= 6000) return undefined;
+    const r = restrict(base);
+    const avail = !closing && debits.length > baseDebitCount
+      ? debits.slice(baseDebitCount).reduce((n, d) => n.minus(d.cost), new D(r.available)).toFixed()
+      : r.available;
+    return { ...r, positions: { ...book.state.owned }, available: avail, openOrders: [] };
   }
   async function wait<T>(read: () => T | undefined, ms: number, superseded?: () => boolean) {
     const now = read();
@@ -373,16 +469,19 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
   }
   return {
     report, account, dispatch, restrict, invalidate, checkRest,
+    beginOrder, endOrder, resetBase, canReuseBase, trackingAccount, available,
+    currentBase: () => restrict(base),
+    get hasOpenOrderBase() { return baseHasOpenOrder; },
     get debitCount() { return debits.length; },
     audit(a: Account) {
-      if (maker.reduceOnly) return;
+      if (closing) return;
       if (blockedByRead || !makerBase(a)?.singleUsdt) {
         throw conflict('挂单跟踪期间专户风险已变化');
       }
       revision++;
     },
     debit(q: Quote, risk: MarketHedgeRisk, result: Order) {
-      if (!direct || maker.reduceOnly) return;
+      if (!direct || closing) return;
       const cost = marketHedgeDebit(q, plan, risk, result.filled, result.average);
       if (cost === null) { reserved = null; blockedByRead = true; return; }
       debits.push({ at: result.at, cost });
@@ -403,12 +502,14 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
       if (before !== revision || !available() || a.at <= base.at || a.uid !== base.uid ||
           venues.some(v => !new D(a.positions[v]).eq(book.state.owned[v]))) return;
       meta = makerBase(a);
+      baseHasOpenOrder = a.openOrders.length > 0;
       base = { ...a, openOrders: [] };
-      if (direct) {
+      baseDebitCount = debits.length;
+      if (direct && currentMaker) {
         basis = market;
-        remaining = new D(maker.qty).minus(book.state.job!.makerFilled!).toFixed();
+        remaining = new D(currentMaker.qty).minus(book.state.job!.makerFilled!).toFixed();
         lowShort = market.short.mark;
-        reserved = makerReservation(market.gate, plan, base, maker.price, remaining);
+        reserved = makerReservation(market.gate, plan, base, currentMaker.price, remaining);
         readLimit = undefined;
       }
       revision++;
@@ -416,7 +517,9 @@ export function makerState(link: MakerLink, book: Book, base: Account, maker: In
     guard() {
       for (const id of aliases) {
         if (id !== book.evidence.pendingId && id !== book.iocEvidence?.pendingId &&
-            !book.state.job?.lastOrders.some(o => o.id === id)) throw conflict('专户推送原号尚未核清');
+            !settledOrders.has(id) && !book.state.job?.lastOrders.some(o => o.id === id)) {
+          throw conflict('专户推送原号尚未核清');
+        }
       }
       if (changedPosition || external) throw conflict('专户持仓或委托身份已变化，请核对归属');
     },
